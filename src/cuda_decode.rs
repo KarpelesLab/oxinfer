@@ -242,6 +242,8 @@ pub(super) struct AttnP {
     pub(super) _q: u32,
     /// Rows of the cache's ring (0: a row per position), [`kv_rings`].
     pub(super) ring: u32,
+    /// 1: the chunks of `dattng_*` ([`gqa_attn`]).
+    pub(super) tile: u32,
 }
 
 #[repr(C)]
@@ -2999,6 +3001,16 @@ fn qsa_fa_on() -> bool {
     *ON.get_or_init(|| std::env::var("OXINFER_CUDA_QSA_FA").map_or(true, |v| v != "0"))
 }
 
+/// Whether the decode attention of `rep` query heads a KV head of `hd` over rows of `fmt` takes
+/// `dattng_4` (and its kernels of a step's tokens and of batched rows): a GQA group of 16 heads
+/// of 128 on half rows, whose block reads each key and value row once for the 16 (Muse Glimmer's
+/// 32 heads on 2; `OXINFER_CUDA_ATTN_GQA=0`: `dattnh_4_4`, as before). An RTX PRO 6000,
+/// `cuda::tests::dattn_bench`, us a layer, `dattnh_4_4` -> `dattng_4`: see `docs/muse-glimmer.md`.
+fn gqa_attn(rep: usize, hd: usize, fmt: KvFmt) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    rep == 16 && hd == 128 && fmt == KvFmt::F16 && *ON.get_or_init(|| std::env::var("OXINFER_CUDA_ATTN_GQA").map_or(true, |v| v != "0"))
+}
+
 /// The query heads a block of the one-token attention takes (`dattn*_{d}_{g}`): the most of a
 /// GQA group's that divide it, at most 16 / d (their sums in registers), and two at heads of
 /// 512, which then read each key and value row once for both (the rows in registers serve the
@@ -3089,6 +3101,17 @@ fn pair_q8_on() -> bool {
         Ok("pair") => true,
         _ => !super::integrated(),
     }
+}
+
+/// Whether a pair of `n_out` x `n_in` takes `mvqpq_K` ([`pair_q8_on`]): up to Llama-3.2-1B's
+/// 8192 x 2048 (`OXINFER_CUDA_EPI_Q8=pair`: every size). Its four rows a warp read the larger
+/// pairs slower than `mvqp_K`'s one, by more than the `dq8_x` launch it saves (an RTX PRO 6000,
+/// `cuda::tests::glimmer_mv_bench`, us, `mvqpq_K` -> `mvqp_K`: Q4_K 8192 x 2048 16.6 -> 13.7,
+/// 12288 x 4096 39.8 -> 37.6, 17408 x 5120 73.3 -> 65.2, 19968 x 6656 114.1 -> 95.8; Q8_0
+/// 19968 x 6656 229.1 -> 178.4; `dq8_x` about 1 us). Muse Glimmer Q4_K_M: 76.1 -> 78.5 tok/s.
+fn pair_q8_fits(n_out: u32, n_in: u32) -> bool {
+    static ANY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    n_out as u64 * n_in as u64 <= 8192 * 2048 || *ANY.get_or_init(|| std::env::var("OXINFER_CUDA_EPI_Q8").is_ok_and(|v| v == "pair"))
 }
 
 fn trace() -> bool {
@@ -4212,7 +4235,9 @@ impl CudaBackend {
                             return None;
                         }
                         part_floats = part_floats.max(nh * ATTN_SPLIT * (hd + 2) * if pf { PF_ATTN } else { tokens });
-                        let grp = attn_grp(nh / nkv, d);
+                        // A GQA group of 16 heads of 128 on half rows: `dattng_4`'s family.
+                        let gqa = gqa_attn(nh / nkv, hd, kv_half[kv]);
+                        let grp = if gqa { 16 } else { attn_grp(nh / nkv, d) };
                         let (window, block) = match block {
                             Some((causal, w, own)) => (w, 1 | (causal as u32) << 1 | (own as u32) << 3),
                             None => (window.unwrap_or(0), 0),
@@ -4223,18 +4248,17 @@ impl CudaBackend {
                             KvFmt::Q8 => "q",
                             _ => "",
                         };
+                        let name = |v: &str| {
+                            if gqa {
+                                format!("dattn{v}g_4")
+                            } else {
+                                format!("dattn{v}{h}_{d}_{grp}")
+                            }
+                        };
                         ops.push(COp::Attn {
-                            f: self.func(&format!("dattn{h}_{d}_{grp}"))?,
-                            ft: if mt {
-                                self.func(&format!("dattnt{h}_{d}_{grp}"))?
-                            } else {
-                                std::ptr::null_mut()
-                            },
-                            fr: if mt && !pf {
-                                self.func(&format!("dattnr{h}_{d}_{grp}"))?
-                            } else {
-                                std::ptr::null_mut()
-                            },
+                            f: self.func(&name(""))?,
+                            ft: if mt { self.func(&name("t"))? } else { std::ptr::null_mut() },
+                            fr: if mt && !pf { self.func(&name("r"))? } else { std::ptr::null_mut() },
                             fa: if (fast_attn || split_attn) && (matches!(hd, 64 | 128 | 256) || (hd == 512 && fattn_512())) {
                                 let f = self.func(&format!("{fa_name}{h}_{hd}"))?;
                                 // (Head dimension 512: its tiles are dynamic shared memory.)
@@ -4270,6 +4294,7 @@ impl CudaBackend {
                                 scale,
                                 _q: 0,
                                 ring: ring[kv] as u32,
+                                tile: gqa as u32,
                             },
                             grp: grp as u32,
                             hd: hd as u32,
@@ -4373,6 +4398,7 @@ impl CudaBackend {
                                 scale,
                                 _q: top as u32,
                                 ring: 0,
+                                tile: 0,
                             },
                             grp: grp as u32,
                             hd: hd as u32,
@@ -7864,7 +7890,14 @@ impl CudaPlan<'_> {
             COp::Gmv { x, .. } => x.at(j),
             _ => return None,
         };
-        if f.is_null() || !self.pair_q8 || self.q8y.0 == 0 || self.combine_q8.is_null() || next_x != y || !self.q8_next(y, 0, n_out, 1) {
+        if f.is_null()
+            || !self.pair_q8
+            || !pair_q8_fits(n_out, n_in)
+            || self.q8y.0 == 0
+            || self.combine_q8.is_null()
+            || next_x != y
+            || !self.q8_next(y, 0, n_out, 1)
+        {
             return None;
         }
         let key = (x, 1, n_in, 1);

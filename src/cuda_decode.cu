@@ -676,6 +676,43 @@ extern "C" __global__ void dnorm_h(const float* x, float* out, const float* w, D
 __device__ __forceinline__ void dadd_norm_body(const float* y, float* x, float* out, const float* wy, const float* wn, unsigned int n,
                                                float eps, float scale, unsigned int has_next) {
     __shared__ float red[32];
+    // Rows of up to 8 values a thread: their values loaded at once into registers, so that each
+    // pass waits for its loads once rather than once a value (the same values, sums and order:
+    // the same bits). Muse Glimmer's 6656 at 1024 threads: 3.5 -> 3.1 us a launch back to back.
+    constexpr unsigned int NPT = 8;
+    if (n <= NPT * blockDim.x) {
+        float yv[NPT], xv[NPT];
+#pragma unroll
+        for (unsigned int r = 0; r < NPT; r++) {
+            unsigned int i = threadIdx.x + r * blockDim.x;
+            yv[r] = i < n ? y[i] : 0.f;
+            xv[r] = i < n ? x[i] : 0.f;
+        }
+        float s = 0.f;
+#pragma unroll
+        for (unsigned int r = 0; r < NPT; r++)
+            if (threadIdx.x + r * blockDim.x < n) s += yv[r] * yv[r];
+        float k = rsqrtf(dblock_sum(s, red) / (float)n + eps);
+        float s2 = 0.f;
+#pragma unroll
+        for (unsigned int r = 0; r < NPT; r++) {
+            unsigned int i = threadIdx.x + r * blockDim.x;
+            if (i < n) {
+                float v = (xv[r] + yv[r] * k * wy[i]) * scale;
+                x[i] = v;
+                xv[r] = v;
+                s2 += v * v;
+            }
+        }
+        if (!has_next) return;
+        float k2 = rsqrtf(dblock_sum(s2, red) / (float)n + eps);
+#pragma unroll
+        for (unsigned int r = 0; r < NPT; r++) {
+            unsigned int i = threadIdx.x + r * blockDim.x;
+            if (i < n) out[i] = xv[r] * k2 * wn[i];
+        }
+        return;
+    }
     float s = 0.f;
     for (unsigned int i = threadIdx.x; i < n; i += blockDim.x) s += y[i] * y[i];
     float k = rsqrtf(dblock_sum(s, red) / (float)n + eps);
@@ -904,7 +941,8 @@ extern "C" __global__ void dkv_pack(const DKP* tab, unsigned char* out, unsigned
 // block 4: QSA (`Op::AttendSel`, Qwen4-Exp): window is the block size r and _q the blocks kept; past
 // _q complete blocks the keys are the len positions listed at idx (`dqsa_topk`), else all.
 // ring: as DQP's.
-struct DAP { unsigned int nh, nkv, window, has_gate, g_stride, block; float scale; unsigned int _q, ring; };
+// tile: `dattng_body`'s chunks (whole tiles of 32 keys), `attn_split`.
+struct DAP { unsigned int nh, nkv, window, has_gate, g_stride, block; float scale; unsigned int _q, ring, tile; };
 // Whether the keys are the positions listed (QSA): then len is their count and lo 0.
 __device__ __forceinline__ bool attn_split(const unsigned int* sp, DAP p, unsigned int& len, unsigned int& lo,
                                            unsigned int& chunk, unsigned int& nsplit) {
@@ -927,7 +965,10 @@ __device__ __forceinline__ bool attn_split(const unsigned int* sp, DAP p, unsign
         lo = window != 0 && len > window ? len - window : 0;
     }
     unsigned int n = len - lo;
-    chunk = max(256u, (((n + 63) / 64) + 255) / 256 * 256);
+    // (`p.tile`: `dattng_body`'s chunks, whole tiles of 32 keys: one tile each up to 1024 keys,
+    // at least two past them.)
+    if (p.tile) chunk = max(n <= 1024 ? 32u : 64u, (((n + 63) / 64) + 31) / 32 * 32);
+    else chunk = max(256u, (((n + 63) / 64) + 255) / 256 * 256);
     nsplit = (n + chunk - 1) / chunk;
     return listed;
 }
@@ -1493,6 +1534,162 @@ __device__ __forceinline__ void dattn_body(const float* q, const KT* kc, const K
     if constexpr (sizeof(KT) == 1 && D <= 8) dattnq_body<D, G>(q, kc, vc, out, gate, part, sp, p);
     else dattn_body_x<D, G, SEL, KT>(q, kc, vc, out, gate, part, sp, p, idx);
 }
+// ---- One query per head over a cache of half rows for a whole GQA group of 16 query heads on one KV
+// head of 128 dimensions (`dattng_4`, `dattntg_4`, `dattnrg_4`; `p.tile`, whose chunks are
+// whole tiles of 32 keys: `attn_split`). A block of 8 warps per (KV head,
+// chunk): the chunk's key and value rows are copied into shared memory a tile of 32 keys at a
+// time (`cp.async`, the next tile while this one is read), so each row is read from memory once
+// for the 16 heads (`dattn_body` reads it once per block of G = 4 heads, and its blocks of 32
+// keys are a warp's, whose scores and products stall on their loads: 461 GB/s at 131072 keys on
+// an RTX PRO 6000). Warp w takes heads 2w and 2w + 1 over every key of the chunk: a lane a key
+// for the scores (the products and sums of `dattn_body`'s short path, the same score bits), the
+// online softmax a tile at a time, then a lane per 8 dimensions of one of the two heads for the
+// values (half a warp a head), keys in order. Its partials and outputs are `dattn_body`'s
+// (`dattn_combine` combines them), and every kernel of the family (one token, a step's tokens,
+// batched rows) runs this body: the same bits for a query whatever the launch.
+#define DG_TK 32u
+#define DG_LD 136u
+__device__ __forceinline__ void dg_cp16(void* dst, const void* src, bool fill) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"((unsigned int)__cvta_generic_to_shared(dst)), "l"(src),
+                 "r"(fill ? 16u : 0u)
+                 : "memory");
+}
+__device__ __forceinline__ void dattng_body(const float* q, const unsigned short* kc, const unsigned short* vc, float* out, const float* gate,
+                                            float* part, const unsigned int* sp, DAP p) {
+    PDL_GO();
+    PDL_WAIT();
+    constexpr unsigned int HD = 128, G = 16;
+    __shared__ __align__(16) unsigned short ks[2][DG_TK * DG_LD];
+    __shared__ __align__(16) unsigned short vs[2][DG_TK * DG_LD];
+    __shared__ __align__(16) float qs[G * HD];
+    __shared__ float es[8][2][DG_TK];
+    unsigned int len, lo, chunk, nsplit;
+    attn_split(sp, p, len, lo, chunk, nsplit);
+    unsigned int split = blockIdx.y;
+    if (split >= nsplit) return;
+    unsigned int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    unsigned int h0 = blockIdx.x * G, kvh = h0 / (p.nh / p.nkv);
+    const float NEG = -__uint_as_float(0x7f800000u);
+    unsigned int j0 = lo + split * chunk, j1 = min(len, j0 + chunk), nt = (j1 - j0 + DG_TK - 1) / DG_TK;
+    // Tile t's rows into buffer b: 32 rows of 16 chunks of 16 bytes, each of the 256 threads two
+    // of the keys' and two of the values' (rows past the chunk zero-filled).
+    auto fetch = [&](unsigned int t, unsigned int b) {
+#pragma unroll
+        for (unsigned int c = tid; c < DG_TK * 16; c += 256) {
+            unsigned int r = c >> 4, x = c & 15, j = j0 + t * DG_TK + r;
+            bool in = j < j1;
+            size_t row = kv_row(in ? j : j0, p.ring);
+            dg_cp16(&ks[b][r * DG_LD + 8 * x], kv_head(kc, row, p.nkv, kvh, HD) + 8 * x, in);
+            dg_cp16(&vs[b][r * DG_LD + 8 * x], kv_head(vc, row, p.nkv, kvh, HD) + 8 * x, in);
+        }
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+    };
+    fetch(0, 0);
+    if (nt > 1) fetch(1, 1);
+    for (unsigned int i = tid; i < G * HD; i += 256) qs[i] = q[h0 * HD + i] * p.scale;
+    const unsigned int ha = 2 * w, sel = lane >> 4, dd = (lane & 15) * 8;
+    float m[2] = {NEG, NEG}, l[2] = {0.f, 0.f}, o[8];
+#pragma unroll
+    for (int d = 0; d < 8; d++) o[d] = 0.f;
+    for (unsigned int t = 0; t < nt; t++) {
+        unsigned int b = t & 1;
+        if (t + 1 < nt) asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+        else asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        __syncthreads();
+        // Scores of key `lane` of the tile for heads ha and ha + 1: `dattn_body`'s short path.
+        const unsigned short* kr = &ks[b][lane * DG_LD];
+        float4 acc[2];
+        for (int g = 0; g < 2; g++) acc[g] = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll 4
+        for (unsigned int d0 = 0; d0 < HD / 8; d0++) {
+            uint4 u = *(const uint4*)(kr + 8 * d0);
+            const unsigned int uw[4] = {u.x, u.y, u.z, u.w};
+            float kk[8];
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                kk[2 * e] = kv_h2f((unsigned short)(uw[e] & 0xffffu));
+                kk[2 * e + 1] = kv_h2f((unsigned short)(uw[e] >> 16));
+            }
+#pragma unroll
+            for (unsigned int e = 0; e < 2; e++) {
+                unsigned int d = d0 * 2 + e;
+                float4 k4 = make_float4(kk[4 * e], kk[4 * e + 1], kk[4 * e + 2], kk[4 * e + 3]);
+#pragma unroll
+                for (int g = 0; g < 2; g++) {
+                    float4 q4 = ((const float4*)(qs + (ha + g) * HD))[d];
+                    acc[g].x = fmaf(k4.x, q4.x, acc[g].x); acc[g].y = fmaf(k4.y, q4.y, acc[g].y);
+                    acc[g].z = fmaf(k4.z, q4.z, acc[g].z); acc[g].w = fmaf(k4.w, q4.w, acc[g].w);
+                }
+            }
+        }
+        bool valid = j0 + t * DG_TK + lane < j1;
+        float a[2];
+#pragma unroll
+        for (int g = 0; g < 2; g++) {
+            float sc = valid ? (acc[g].x + acc[g].y) + (acc[g].z + acc[g].w) : NEG;
+            float mn = fmaxf(m[g], warp_max(sc));
+            a[g] = expf(m[g] - mn);
+            float e = valid ? expf(sc - mn) : 0.f;
+            l[g] = l[g] * a[g] + warp_sum(e);
+            m[g] = mn;
+            es[w][g][lane] = e;
+        }
+        __syncwarp();
+        // The values: lane `lane` takes dimensions dd .. dd + 7 of head ha + sel, keys in order.
+        float al = sel ? a[1] : a[0];
+#pragma unroll
+        for (int d = 0; d < 8; d++) o[d] *= al;
+        const float* er = es[w][sel];
+#pragma unroll 8
+        for (unsigned int k = 0; k < DG_TK; k++) {
+            float e = er[k];
+            uint4 u = *(const uint4*)(&vs[b][k * DG_LD + dd]);
+            const unsigned int uw[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+            for (int x = 0; x < 4; x++) {
+                o[2 * x] = fmaf(e, kv_h2f((unsigned short)(uw[x] & 0xffffu)), o[2 * x]);
+                o[2 * x + 1] = fmaf(e, kv_h2f((unsigned short)(uw[x] >> 16)), o[2 * x + 1]);
+            }
+        }
+        __syncthreads();
+        if (t + 2 < nt) fetch(t + 2, b);
+    }
+    unsigned int h = h0 + ha + sel;
+    float mh = sel ? m[1] : m[0], lh = sel ? l[1] : l[0];
+    if (nsplit > 1) {
+        float* pp = part + ((size_t)h * 64 + split) * (HD + 2);
+#pragma unroll
+        for (int d = 0; d < 8; d++) pp[dd + d] = o[d];
+        if ((lane & 15) == 0) {
+            pp[HD] = mh;
+            pp[HD + 1] = lh;
+        }
+        return;
+    }
+#pragma unroll
+    for (int d = 0; d < 8; d++) {
+        float r = o[d] / lh;
+        if (p.has_gate) r *= dsig(gate[h * p.g_stride + dd + d]);
+        out[h * HD + dd + d] = r;
+    }
+}
+extern "C" __global__ void __launch_bounds__(256) dattng_4(const float* q, const unsigned short* kc, const unsigned short* vc, float* out,
+                                                           const float* gate, float* part, const unsigned int* sp, DAP p) {
+    dattng_body(q, kc, vc, out, gate, part, sp, p);
+}
+extern "C" __global__ void __launch_bounds__(256) dattntg_4(const float* q, const unsigned short* kc, const unsigned short* vc, float* out,
+                                                            const float* gate, float* part, const unsigned int* sp, DAP p, unsigned int qs,
+                                                            unsigned int os, unsigned int gs) {
+    size_t t = blockIdx.z;
+    dattng_body(q + t * qs, kc, vc, out + t * os, gate + t * gs, part + t * p.nh * 64 * (128 + 2), sp + 4 * t, p);
+}
+extern "C" __global__ void __launch_bounds__(256) dattnrg_4(const float* q, const unsigned long long* kvt, float* out, const float* gate,
+                                                            float* part, const unsigned int* sp, DAP p, unsigned int qs, unsigned int os,
+                                                            unsigned int gs) {
+    size_t t = blockIdx.z;
+    dattng_body(q + t * qs, (const unsigned short*)kvt[2 * t], (const unsigned short*)kvt[2 * t + 1], out + t * os, gate + t * gs,
+                part + t * p.nh * 64 * (128 + 2), sp + 4 * t, p);
+}
 // (`dattnh_*`, `dattnth_*`, `dattnrh_*`: the same over caches of half rows, `gpu_kv=f16`; `dattnq_*`,
 // `dattntq_*`, `dattnrq_*` over q8 rows, `gpu_kv=q8`.)
 #define DATTN_K(NAME, KT, D, G, LB) \
@@ -1884,19 +2081,28 @@ extern "C" __global__ void dattn_combine(const float* part, float* out, const fl
     const float NEG = -__uint_as_float(0x7f800000u);
     unsigned int h = blockIdx.x;
     const float* ph = part + (size_t)h * 64 * (hd + 2);
-    float M = NEG;
-    for (unsigned int s = 0; s < nsplit; s++) M = fmaxf(M, ph[s * (hd + 2) + hd]);
-    float L = 0.f;
-    for (unsigned int s = 0; s < nsplit; s++) {
-        float ms = ph[s * (hd + 2) + hd];
-        if (ms != NEG) L += ph[s * (hd + 2) + hd + 1] * expf(ms - M);
+    // The chunks' maxima, sums and factors loaded and computed once a chunk, in parallel (each
+    // chunk's factor the same expression of the same values, the sums in chunk order: the same
+    // bits as a thread's loop over the chunks); the loop over them a dimension takes then loads
+    // its partials only, several at once.
+    __shared__ float cm[64], cl[64], cw[64];
+    for (unsigned int s = threadIdx.x; s < nsplit; s += blockDim.x) {
+        cm[s] = ph[s * (hd + 2) + hd];
+        cl[s] = ph[s * (hd + 2) + hd + 1];
     }
+    __syncthreads();
+    float M = NEG;
+    for (unsigned int s = 0; s < nsplit; s++) M = fmaxf(M, cm[s]);
+    for (unsigned int s = threadIdx.x; s < nsplit; s += blockDim.x) cw[s] = expf(cm[s] - M);
+    __syncthreads();
+    float L = 0.f;
+    for (unsigned int s = 0; s < nsplit; s++)
+        if (cm[s] != NEG) L += cl[s] * cw[s];
     for (unsigned int i = threadIdx.x; i < hd; i += blockDim.x) {
         float acc = 0.f;
-        for (unsigned int s = 0; s < nsplit; s++) {
-            float ms = ph[s * (hd + 2) + hd];
-            if (ms != NEG) acc += ph[s * (hd + 2) + i] * expf(ms - M);
-        }
+#pragma unroll 8
+        for (unsigned int s = 0; s < nsplit; s++)
+            if (cm[s] != NEG) acc += ph[s * (hd + 2) + i] * cw[s];
         float r = acc / L;
         if (p.has_gate) r *= dsig(gate[h * p.g_stride + i]);
         out[h * hd + i] = r;
@@ -2411,19 +2617,28 @@ __device__ __forceinline__ void dattn_combine_body(const float* part, float* out
     const float NEG = -__uint_as_float(0x7f800000u);
     unsigned int h = blockIdx.x;
     const float* ph = part + (size_t)h * 64 * (hd + 2);
-    float M = NEG;
-    for (unsigned int s = 0; s < nsplit; s++) M = fmaxf(M, ph[s * (hd + 2) + hd]);
-    float L = 0.f;
-    for (unsigned int s = 0; s < nsplit; s++) {
-        float ms = ph[s * (hd + 2) + hd];
-        if (ms != NEG) L += ph[s * (hd + 2) + hd + 1] * expf(ms - M);
+    // The chunks' maxima, sums and factors loaded and computed once a chunk, in parallel (each
+    // chunk's factor the same expression of the same values, the sums in chunk order: the same
+    // bits as a thread's loop over the chunks); the loop over them a dimension takes then loads
+    // its partials only, several at once.
+    __shared__ float cm[64], cl[64], cw[64];
+    for (unsigned int s = threadIdx.x; s < nsplit; s += blockDim.x) {
+        cm[s] = ph[s * (hd + 2) + hd];
+        cl[s] = ph[s * (hd + 2) + hd + 1];
     }
+    __syncthreads();
+    float M = NEG;
+    for (unsigned int s = 0; s < nsplit; s++) M = fmaxf(M, cm[s]);
+    for (unsigned int s = threadIdx.x; s < nsplit; s += blockDim.x) cw[s] = expf(cm[s] - M);
+    __syncthreads();
+    float L = 0.f;
+    for (unsigned int s = 0; s < nsplit; s++)
+        if (cm[s] != NEG) L += cl[s] * cw[s];
     for (unsigned int i = threadIdx.x; i < hd; i += blockDim.x) {
         float acc = 0.f;
-        for (unsigned int s = 0; s < nsplit; s++) {
-            float ms = ph[s * (hd + 2) + hd];
-            if (ms != NEG) acc += ph[s * (hd + 2) + i] * expf(ms - M);
-        }
+#pragma unroll 8
+        for (unsigned int s = 0; s < nsplit; s++)
+            if (cm[s] != NEG) acc += ph[s * (hd + 2) + i] * cw[s];
         float r = acc / L;
         if (p.has_gate) r *= dsig(gate[h * p.g_stride + i]);
         out[h * hd + i] = r;

@@ -5747,6 +5747,7 @@ mod tests {
                 scale: 1.0,
                 _q: 0,
                 ring: 0,
+                tile: 0,
             };
             let (hdu, osu, gsu) = (hd as u32, os as u32, gs as u32);
             let ptr = |v: &u64| v as *const _ as *mut c_void;
@@ -7142,6 +7143,7 @@ mod tests {
                 scale: 1.0 / (hd as f32).sqrt(),
                 _q: 0,
                 ring,
+                tile: 0,
             };
             let pl = t * nh * 64 * (hd + 2);
             let (tt, qsu, osu, gsu) = (t as u32, qs as u32, os as u32, gs as u32);
@@ -7238,7 +7240,9 @@ mod tests {
     /// the chunk sizes (256 keys up to 16,384, 512 after): within a few 1e-6 of an f64 reference
     /// over the same values; and a step's tokens (`dattnt*`) and batched rows (`dattnr*`) at
     /// positions on both sides of the thresholds give each position's one-token bits. Every
-    /// head dimension, groupings of 1 to 8, a window, a ring wrapped many times.
+    /// head dimension, groupings of 1 to 8, a window, a ring wrapped many times. The same of
+    /// `dattng_4` and its two (the GQA kernel of 16 heads of 128 on half rows) from 4 positions
+    /// to 70,001, on windows and rings.
     #[test]
     fn decode_attention_long_matches_reference() {
         let Some(be) = backend() else { return };
@@ -7257,22 +7261,37 @@ mod tests {
         // (head dimension, query heads, KV heads, positions with the last token's, window, ring
         // rows, half rows)
         // (`half`: 0 f32 rows, 1 half rows, 2 q8 rows.)
+        // (The last: `dattng_4`, the GQA kernel of 16 heads on half rows: Muse Glimmer's 32 heads
+        // on 2, its sliding layers' window of 2048 on a ring of 2048 rows and its global ones.)
         let mut cases = Vec::new();
         for half in [0u8, 1, 2] {
             for len in [255usize, 1025, 2049, 8193, 16384, 16385, 33000] {
-                cases.push((128usize, 32usize, 8usize, len, 0u32, 0u32, half));
+                cases.push((128usize, 32usize, 8usize, len, 0u32, 0u32, half, false));
             }
-            cases.push((64, 8, 1, 9000, 0, 0, half));
-            cases.push((256, 8, 2, 9000, 0, 0, half));
-            cases.push((512, 4, 1, 5000, 0, 0, half));
-            cases.push((128, 16, 2, 20000, 9000, 0, half));
-            cases.push((128, 16, 2, 20000, 4000, 4096, half));
-            cases.push((128, 16, 2, 20000, 0, 0, half));
+            cases.push((64, 8, 1, 9000, 0, 0, half, false));
+            cases.push((256, 8, 2, 9000, 0, 0, half, false));
+            cases.push((512, 4, 1, 5000, 0, 0, half, false));
+            cases.push((128, 16, 2, 20000, 9000, 0, half, false));
+            cases.push((128, 16, 2, 20000, 4000, 4096, half, false));
+            cases.push((128, 16, 2, 20000, 0, 0, half, false));
         }
-        for (hd, nh, nkv, len, window, ring, half) in cases {
+        for len in [4usize, 33, 64, 65, 97, 255, 2049, 4100, 8193, 33000, 70001] {
+            cases.push((128, 32, 2, len, 0, 0, 1, true));
+        }
+        for (len, window, ring) in [
+            (3000, 2048, 2048),
+            (9000, 2048, 2048),
+            (2047, 2048, 2048),
+            (5000, 2048, 0),
+            (20000, 4000, 4096),
+        ] {
+            cases.push((128, 32, 2, len, window, ring, 1, true));
+        }
+        cases.push((128, 16, 1, 3000, 0, 0, 1, true));
+        for (hd, nh, nkv, len, window, ring, half, gq) in cases {
             let d = hd / 32;
             let rep = nh / nkv;
-            let grp = super::decode::attn_grp(rep, d);
+            let grp = if gq { 16 } else { super::decode::attn_grp(rep, d) };
             let rows = if ring > 0 { ring as usize } else { len };
             let n = rows * nkv * hd;
             // Keys and values (a few larger keys), as half values when half.
@@ -7307,13 +7326,21 @@ mod tests {
                 scale,
                 _q: 0,
                 ring,
+                tile: gq as u32,
             };
             let h = ["", "h", "q"][half as usize];
-            let what = format!("hd {hd}, heads {nh}/{nkv}, {len} positions, window {window}, ring {ring}, rows {h:?}");
+            let name = |kind: &str| {
+                if gq {
+                    format!("dattn{kind}g_4")
+                } else {
+                    format!("dattn{kind}{h}_{d}_{grp}")
+                }
+            };
+            let what = format!("hd {hd}, heads {nh}/{nkv}, {len} positions, window {window}, ring {ring}, rows {h:?}, gqa {gq}");
             // The last t tokens' positions, one launch each.
             let pos0 = len - t;
             let (out, part) = (alloc0(nh * hd * 4), alloc0(nh * 64 * (hd + 2) * 4));
-            let f1 = be.func(&format!("dattn{h}_{d}_{grp}")).unwrap();
+            let f1 = be.func(&name("")).unwrap();
             let comb = be.func("dattn_combine").unwrap();
             let hdu = hd as u32;
             let mut one = Vec::new();
@@ -7388,7 +7415,7 @@ mod tests {
             let (qs, os, gs) = ((nh * hd) as u32, (nh * hd) as u32, 0u32);
             let comb_t = be.func("dattn_combine_t").unwrap();
             for kind in ["t", "r"] {
-                let f = be.func(&format!("dattn{kind}{h}_{d}_{grp}")).unwrap();
+                let f = be.func(&name(kind)).unwrap();
                 let (out, part) = (alloc0(t * nh * hd * 4), alloc0(t * nh * 64 * (hd + 2) * 4));
                 let mut a: Vec<*mut c_void> = if kind == "t" {
                     vec![ptr(&dq), ptr(&dk), ptr(&dv), ptr(&out), ptr(&dq), ptr(&part), ptr(&dsp)]
@@ -7470,6 +7497,7 @@ mod tests {
                 scale: 1.0 / (d as f32).sqrt(),
                 _q: 0,
                 ring: 0,
+                tile: 0,
             };
             let (tt, qs, os, gs) = (t as u32, (nh * d) as u32, (nh * d) as u32, 0u32);
             for kn in kernels.split(',') {
@@ -7561,12 +7589,20 @@ mod tests {
                 scale: 1.0 / (hd as f32).sqrt(),
                 _q: 0,
                 ring: 0,
+                tile: 0,
             };
             let hdu = hd as u32;
             for kn in kernels.split(',') {
-                let grp = grp_env.unwrap_or_else(|| super::decode::attn_grp(nh / nkv, d));
+                // (`dattng`: the GQA kernel of 16 heads of 128 on half rows, its own chunks.)
+                let gq = kn == "dattng";
+                let grp = if gq {
+                    16
+                } else {
+                    grp_env.unwrap_or_else(|| super::decode::attn_grp(nh / nkv, d))
+                };
+                let p = Dap { tile: gq as u32, ..p };
                 let bytes = match kn.chars().last() {
-                    Some('h') => len * nkv * hd * 2,
+                    Some('h') | Some('g') => len * nkv * hd * 2,
                     Some('q') => len * nkv * crate::kv_q8::row_bytes(hd),
                     _ => len * nkv * hd * 4,
                 };
@@ -7584,7 +7620,9 @@ mod tests {
                         (k, v)
                     })
                     .collect();
-                let f = be.func(&format!("{kn}_{d}_{grp}")).unwrap();
+                let f = be
+                    .func(&if gq { "dattng_4".to_string() } else { format!("{kn}_{d}_{grp}") })
+                    .unwrap();
                 let comb = be.func("dattn_combine").unwrap();
                 let mut best = f64::MAX;
                 for _ in 0..10 {
@@ -8177,6 +8215,7 @@ mod tests {
                     scale,
                     _q: 0,
                     ring,
+                    tile: 0,
                 };
                 let (tt, qsu, os, gsu) = (t as u32, qs as u32, (nh * d) as u32, gs as u32);
                 let mut args = [
@@ -8322,6 +8361,7 @@ mod tests {
                 scale,
                 _q: 0,
                 ring: 0,
+                tile: 0,
             };
             let (tt, qsu, os, gsu) = (t as u32, qs as u32, (nh * d) as u32, gs as u32);
             let (topu, rsh, selsu) = (top as u32, r.trailing_zeros(), sels as u32);
@@ -11012,6 +11052,160 @@ mod tests {
             outs[0].iter().zip(&outs[1]).all(|(p, q)| p.to_bits() == q.to_bits()),
             "the reloaded model's results differ"
         );
+    }
+
+    /// The one-token int8 matvecs of Muse Glimmer's shapes (`mvq_K` on 6656 x 19968, 6656 x 4096,
+    /// 4096 x 6656 and the head's 202048 x 6656, `mvqpq_K` on the 19968 x 6656 gate / up pair),
+    /// GB/s of weights read, over copies of the matrices that the L2 cache cannot hold.
+    /// `BENCH_KINDS` (ggml ids, default Q4_K, Q6_K, Q8_0), `BENCH_DEFS`: kernel variants'
+    /// definitions, `|` apart (`OXINFER_GGML_CU`: the kernels from a file).
+    /// `cargo test --profile ci --lib glimmer_mv_bench -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn glimmer_mv_bench() {
+        use crate::ggml::{GgmlType, GgufMatrix, random_blocks};
+        let Some(be) = backend() else { return };
+        assert!(be.bind());
+        let kinds: Vec<u32> = std::env::var("BENCH_KINDS")
+            .map(|v| v.split(',').map(|k| k.parse().unwrap()).collect())
+            .unwrap_or_else(|_| vec![12, 14, 8]);
+        let defs: Vec<String> = std::env::var("BENCH_DEFS")
+            .map(|v| v.split('|').map(|d| d.replace("\\n", "\n")).collect())
+            .unwrap_or_else(|_| vec![String::new()]);
+        let sync = || assert_eq!(unsafe { be.cu.cuCtxSynchronize() }, 0);
+        let mut seed = 5;
+        // (`BENCH_SHAPES`: `OUTxIN` or `OUTxINp` for a pair, comma-separated.)
+        let shapes: Vec<(usize, usize, bool)> = std::env::var("BENCH_SHAPES")
+            .map(|v| {
+                v.split(',')
+                    .map(|s| {
+                        let (a, b) = s.split_once('x').unwrap();
+                        (a.parse().unwrap(), b.trim_end_matches('p').parse().unwrap(), b.ends_with('p'))
+                    })
+                    .collect()
+            })
+            .unwrap_or_else(|_| {
+                vec![
+                    (19968, 6656, true),
+                    (6656, 19968, false),
+                    (6656, 4096, false),
+                    (4096, 6656, false),
+                    (202048, 6656, false),
+                ]
+            });
+        for id in kinds {
+            let kind = GgmlType::from_id(id).unwrap();
+            for (n_out, n_in, pair) in shapes.iter().copied() {
+                let bytes = random_blocks(kind, n_out * n_in / kind.block_size(), &mut seed);
+                let per = bytes.len() * if pair { 2 } else { 1 };
+                let copies = 600_000_000usize.div_ceil(per).clamp(1, 64) * if pair { 2 } else { 1 };
+                let m = GgufMatrix::from_bytes(kind, &bytes, n_out, n_in).unwrap();
+                let cws: Vec<_> = (0..copies).map(|_| be.upload_weight(&WeightRef::Gguf(&m)).unwrap()).collect();
+                let ws: Vec<Wg> = cws.iter().map(|c| Wg::of(c).unwrap().1).collect();
+                let x: Vec<f32> = (0..n_in).map(|_| rnd(&mut seed)).collect();
+                let dx = be.upload_bytes(x.as_ptr() as *const u8, x.len() * 4).unwrap();
+                let (mut dy, mut xq, mut xd, mut oq, mut od) = (0u64, 0u64, 0u64, 0u64, 0u64);
+                for (b, n) in [
+                    (&mut dy, n_out * 4),
+                    (&mut xq, n_in),
+                    (&mut xd, n_in / 32 * 8),
+                    (&mut oq, n_out),
+                    (&mut od, n_out / 32 * 8),
+                ] {
+                    assert_eq!(unsafe { be.cu.cuMemAlloc_v2(b, n) }, 0);
+                }
+                let (ni, no, zero) = (n_in as u32, n_out as u32, 0u32);
+                let mut line = format!("{kind} {n_out} x {n_in}{}:", if pair { " pair" } else { "" });
+                let mut first: Option<Vec<f32>> = None;
+                for d in &defs {
+                    let k = be.gg_compile_id(id, &kind.to_string(), 0, true, d).unwrap();
+                    // (A variant's rows a warp and threads a block: `MVQ_ROWS n`, `//THREADS n`.)
+                    let num = |key: &str, or: u32| {
+                        d.split(key)
+                            .nth(1)
+                            .and_then(|s| s.split_whitespace().next()?.parse().ok())
+                            .unwrap_or(or)
+                    };
+                    let (rows, threads) = (num("MVQ_ROWS ", 1), num("//THREADS ", k.mv_threads));
+                    let mut a = [
+                        &dx as *const _ as *mut c_void,
+                        &ni as *const _ as *mut c_void,
+                        &ni as *const _ as *mut c_void,
+                        &xq as *const _ as *mut c_void,
+                        &xd as *const _ as *mut c_void,
+                    ];
+                    assert!(be.launch(k.dq8_x, ((ni / 32).div_ceil(8), 1), 256, &mut a));
+                    let run = |i: usize| {
+                        if pair {
+                            let (w, w2) = (&ws[2 * (i % (copies / 2))], &ws[2 * (i % (copies / 2)) + 1]);
+                            let mut a = [
+                                w as *const _ as *mut c_void,
+                                w2 as *const _ as *mut c_void,
+                                &xq as *const _ as *mut c_void,
+                                &xd as *const _ as *mut c_void,
+                                &dy as *const _ as *mut c_void,
+                                &ni as *const _ as *mut c_void,
+                                &no as *const _ as *mut c_void,
+                                &no as *const _ as *mut c_void,
+                                &zero as *const _ as *mut c_void,
+                                &oq as *const _ as *mut c_void,
+                                &od as *const _ as *mut c_void,
+                            ];
+                            // (`//PAIR mvqp`: the pair without its rounding, `threads` a block.)
+                            if d.contains("//PAIR mvqp") {
+                                assert!(be.launch(k.mvqp, (no.div_ceil(threads / 32 * rows), 1), threads, &mut a[..9]));
+                            } else {
+                                assert!(be.launch(k.mvqpq, (no.div_ceil(32), 1), 256, &mut a));
+                            }
+                        } else {
+                            let w = &ws[i % copies];
+                            let mut a = [
+                                w as *const _ as *mut c_void,
+                                &xq as *const _ as *mut c_void,
+                                &xd as *const _ as *mut c_void,
+                                &dy as *const _ as *mut c_void,
+                                &ni as *const _ as *mut c_void,
+                                &no as *const _ as *mut c_void,
+                                &no as *const _ as *mut c_void,
+                                &zero as *const _ as *mut c_void,
+                            ];
+                            assert!(be.launch(k.mvq, (no.div_ceil(threads / 32 * rows), 1), threads, &mut a));
+                        }
+                    };
+                    let n = 40usize.max(copies);
+                    let mut best = f64::MAX;
+                    for _ in 0..5 {
+                        sync();
+                        let t0 = Instant::now();
+                        for i in 0..n {
+                            run(i);
+                        }
+                        sync();
+                        best = best.min(t0.elapsed().as_secs_f64() / n as f64);
+                    }
+                    let mut y = vec![0f32; n_out];
+                    unsafe { be.cu.cuMemcpyDtoH_v2(y.as_mut_ptr() as *mut c_void, dy, n_out * 4) };
+                    let same = match &first {
+                        None => {
+                            first = Some(y);
+                            ""
+                        }
+                        Some(f) if f.iter().zip(&y).all(|(a, b)| a.to_bits() == b.to_bits()) => " =",
+                        Some(_) => " DIFFERENT",
+                    };
+                    line += &format!(" {:.1} us ({:.0} GB/s){same};", best * 1e6, per as f64 / best / 1e9);
+                }
+                eprintln!("{line}");
+                for c in &cws {
+                    be.free_weight(c);
+                }
+                unsafe {
+                    for b in [dx, dy, xq, xd, oq, od] {
+                        be.cu.cuMemFree_v2(b);
+                    }
+                }
+            }
+        }
     }
 
     /// Times the matvecs of a step of `BENCH_T` tokens (default 8) per format (`BENCH_KINDS`,
