@@ -1398,6 +1398,7 @@ impl Pipeline {
             }
             let (s, next) = (sigmas[i], sigmas[i + 1]);
             let (vd, ad) = self.predict(ctx, neg, video, audio, geo, (s, None), i, run, &last)?;
+            dump(&format!("{}_x0_{}", run.name.replace(' ', ""), i + 1), &vd);
             if run.guidance.is_some_and(|g| g.video.skip_step != 0 || g.audio.skip_step != 0) {
                 last = Some((vd.clone(), ad.clone()));
             }
@@ -2029,6 +2030,7 @@ impl Pipeline {
         if let Some(r) = &source_rows {
             audio.x = r.clone();
         }
+        load_state("stage1_audio", &mut audio.x);
         let mut planes = slot_rows(&video, &slots1);
         // (DubIt's reference rows dropped.)
         audio.x.truncate(na * ac);
@@ -2087,6 +2089,7 @@ impl Pipeline {
             });
             let s0 = p.stage2_sigmas[0];
             v2.noise(&mut rng, s0);
+            dump("stage2_noised", &v2.x);
             let mut a2 = State::zeros(na, ac);
             a2.x = audio.x.clone();
             // The guided pipeline keeps the first stage's soundtrack (frozen: noised at scale 0,

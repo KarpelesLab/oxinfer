@@ -3,7 +3,7 @@ github.com/Lightricks/LTX-2 at c3a7efb installed with `pip install -e packages/l
 docs/ltx.md's LTX-2.3 verification table comes from these against `ltx_check`.
 
 usage: python tools/ltx23_ref.py PART CKPT OUT [ARGS]
-  (REF_CTX=DIR: pipe's contexts from oxinfer's dump; REF_F64_STAGE=N: pipe's stage N in float64; REF_LOAD=DIR: pipe's upsampled latents from DIR;
+  (REF_CTX=DIR: pipe's contexts from oxinfer's dump; REF_F64_STAGE=N[,M]: pipe's stages N, M in float64; REF_LOAD=DIR: pipe's upsampled latents from DIR;
   REF_JITTER=EPS: pipe's upsampled latents times 1 +- EPS; REF_STREAM=1: dit streams each block's weights; REF_LORA=FILE[:S]: a LoRA fused; REF_F64=1:
   float64 everywhere; REF_BF16W=1: bf16 linear weights upcast at use -- not exact for the
   transformer, whose modules cast some inputs to the weights' dtype: use REF_STREAM there; the
@@ -666,7 +666,7 @@ def pipe(kind: str, ckpt: str, gemma: str, upsampler: str, out: Path, noise: Pat
                 n = sum(1 for k in g.keys() if k.endswith(".lora_A.weight"))
             print("transformer: LoRA pairs in the first file", n, flush=True)
         # REF_F64_STAGE=N: stage N's transformer and its denoising loop in float64.
-        f64 = os.environ.get("REF_F64_STAGE") == str(calls[0] + 1)
+        f64 = str(calls[0] + 1) in os.environ.get("REF_F64_STAGE", "").split(",")
         vm = stream_model(ckpt, md, loras, torch.float64 if f64 else None)
         # REF_DUMP_CALL=STAGE:CALL: that transformer call's inputs and velocities written to
         # OUT/call_STAGE_CALL in `ltx_check dit`'s layout (positions and both sigmas in the dump).
@@ -704,7 +704,7 @@ def pipe(kind: str, ckpt: str, gemma: str, upsampler: str, out: Path, noise: Pat
     loop_call = _ds.euler_denoising_loop
 
     def loop(*args, **kw):
-        if os.environ.get("REF_F64_STAGE") != str(calls[0] + 1):
+        if str(calls[0] + 1) not in os.environ.get("REF_F64_STAGE", "").split(","):
             return loop_call(*args, **kw)
         print(f"stage {calls[0] + 1}: float64", flush=True)
         names = ["sigmas", "video_state", "audio_state", "transformer", "denoiser", "v_context", "a_context"]

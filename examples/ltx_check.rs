@@ -131,6 +131,13 @@ fn main() -> Result<()> {
                     t64: None,
                     sigma64: None,
                 };
+                // (LTX_LORA_FLIP=1: a forward with the switched LoRA off first, as the dev pipeline's
+                // guided first stage runs.)
+                if let (true, Some(sw)) = (std::env::var("LTX_LORA_FLIP").is_ok_and(|v| v == "1"), dit.lora_switch.clone()) {
+                    sw.store(false, std::sync::atomic::Ordering::Relaxed);
+                    let _ = dit.forward(&si(&vx, &vt, f("vsigma"), &pos, &vctx), &si(&ax, &at, f("asigma"), &apos, &actx));
+                    sw.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 let t0 = std::time::Instant::now();
                 let (vo, ao) = dit.forward(&si(&vx, &vt, f("vsigma"), &pos, &vctx), &si(&ax, &at, f("asigma"), &apos, &actx));
                 println!("forward {:.2}s", t0.elapsed().as_secs_f64());
