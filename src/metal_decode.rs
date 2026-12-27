@@ -1887,8 +1887,12 @@ fn fv_ksg_fits(ksg: usize, tt: usize) -> bool {
 /// `tt` tokens: on M3-class GPUs 8 below [`FV_KSG_ROWS`] rows, whose threadgroups of 32 rows
 /// are few for the GPU (`decode_mvk_bench`, M3 Ultra, Q4_K at 8 tokens, 4 / 8 SIMD-groups:
 /// Muse Glimmer's 6656 x 19968 down projections 294.6 / 252.8 us, 4096 x 6656 92.6 / 63.5,
-/// 6656 x 4096 57.6 / 51.7; its 19968 x 6656 pairs 227.9 / 226.0, so they keep 4; 16
-/// SIMD-groups were slower), else 4. `OXINFER_FV_KSG=n` sets it where it fits.
+/// 6656 x 4096 57.6 / 51.7; its 19968 x 6656 pairs 444.1 / 434.7, so they keep 4; 16
+/// SIMD-groups were slower), else 4. The kernels of 8 and of 16 tokens split a row alike, so
+/// that a token's row has the same bits whatever pass it is in
+/// (`decode_fv_rows_do_not_depend_on_the_pass`; 16 tokens on 4 SIMD-groups were faster: Muse
+/// Glimmer's verification of 10 to 15 rows 77-80 ms against 80-83). `OXINFER_FV_KSG=n` sets it
+/// where it fits.
 fn fv_ksg(n_out: usize, tt: usize) -> usize {
     static OVER: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let over = *OVER.get_or_init(|| {
