@@ -7,6 +7,75 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.54](https://github.com/KarpelesLab/oxinfer/compare/v0.0.53...v0.0.54) - 2026-12-27
+
+### Added
+
+- *(cuda)* FP8 E4M3 matrices read in place on a unified-memory device
+- *(ltx)* --profile prints each part's device and time
+- *(metal)* greedy chains read IQ2_XXS and IQ2_S embedding tables
+- *(serve)* SIGHUP restarts serve / web into the binary on disk
+- *(server)* a restart asked for, without the update's idle wait
+- *(web)* the Models page lists one row per model, with filters and a sort
+- *(advisor)* group the catalog's entries by model family
+- *(ltx)* DubIt (--dubit), its audio reference rows
+- *(ltx)* IC-LoRA's tiled stages (--tile)
+- *(ltx)* IC-LoRA in the server API and the C API
+- *(ltx)* IC-LoRA's attention masks, strengths below 1 and source audio
+- *(metal)* the LTX vocoder's whole pass on GPUs without matrix units
+
+### Fixed
+
+- *(advisor)* CUDA takes FP8 weights, MXFP8 too, and decodes them
+- *(gemma)* a prompt pass without the draft's features on the device's plan
+- *(cuda)* routed experts' up rows read with their own FP8 block scales
+- *(ltx)* DubIt's reference in the VAE's default tiles, at the clip's rate
+
+### Other
+
+- *(glimmer)* the default with the drafter's prompts skipped under load
+- *(cuda)* FP8 read in place on the GB10, measured
+- *(engine)* the shared head keeps the drafter's features under load
+- *(dspark)* OXINFER_DRAFT_PLAIN_PROMPTS=0 computes the features as before
+- *(dspark)* a prompt read beside other requests skips the drafter's features
+- *(glimmer)* the CUDA figures again on the tree with the drafter's plans
+- *(cuda)* a fast prefill plan over affine Q4 is made now
+- *(glimmer)* the RTX 5080's AD-IQ2_V2 decode with the new kernels
+- *(glimmer)* CUDA on an RTX PRO 6000, before and after, long contexts, rows
+- *(cuda)* the decode norms load a thread's values at once
+- *(cuda)* the int8 sweeps over a step's tokens take 2 rows a warp, NVFP4's 4
+- *(cuda)* affine Q4 (the INT4 release) on the prefill plans' GEMMs
+- *(cuda)* GQA attention kernel, plain gate / up pairs, faster add-norm and combine
+- *(server)* the Glimmer drafter test in a directory of its own
+- *(glimmer)* the drafters on the device's plans, measured on three machines
+- *(server)* Muse Glimmer's drafter with four requests at once
+- *(dspark)* no probes where no draft round could beat plain steps
+- *(dspark)* DFlash-2 block on CUDA's GEMMs, its head over the drafted slots
+- *(dspark)* probes take a longer block where its verification costs no more
+- *(dspark)* DFlash-2 drafter's block pass on the device's decode plans
+- *(glimmer)* Metal decode, rows and long contexts of December 27
+- *(metal)* Q4_K matvecs make their nibbles through half precision
+- *(metal)* batched Q4_K gate / up pairs unpack their quants through halves
+- *(metal)* long-context decode attention on M3, more threadgroups
+- *(metal)* batched Q4_K rows of several chunks a lane on two packed rows
+- *(metal)* IQ2_XXS / IQ2_S decode matvecs on their own dots
+- *(metal)* fuse Glimmer's post norm with the norm after it in decode plans
+- SIGHUP restarts oxinfer serve / web
+- *(cuda)* FP8 on Qwen3-30B-A3B and Qwen3.8-27B-Heretic, the experts' fix
+- *(cuda)* FP8 E4M3 weights on CUDA, every layout, what ran on real weights
+- *(cuda)* tiny FP8 checkpoints through the decode plans against the CPU
+- *(cuda)* first FP8 uploads from eight threads at once
+- *(cuda)* FP8 weights on the device against the CPU, layout by layout
+- *(ltx)* the dev pipeline's gap is float rounding, amplified (the reference's own float32 run is 0.15 off)
+- *(ltx)* OXINFER_LTX_LOAD takes stage 1's audio too; per-step x0 dumps
+- *(ltx)* per-call dumps of the reference's pipeline, oxinfer's per-step states
+- *(ltx)* IC-LoRA's masks, source audio, tiles and DubIt against the reference
+- *(ltx)* comparisons without the text encoder (OXINFER_LTX_FEATURES, REF_CTX)
+- *(ltx)* ltx_check videoin, the reference's DubIt on oxinfer's decoded video
+- *(ltx)* IC-LoRA's masks, source audio, tiles and DubIt; the reference's float64 stage
+- *(ltx)* the vocoder's Metal pass on M1-M4, its numbers on the M3 Ultra
+- *(glimmer)* AtomicChat's Uncensored :Q8_0 served with CUDA on an RTX PRO 6000
+
 ## [0.0.53](https://github.com/KarpelesLab/oxinfer/compare/v0.0.52...v0.0.53) - 2026-12-27
 
 ### Added
