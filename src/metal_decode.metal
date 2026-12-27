@@ -1048,6 +1048,30 @@ inline float wdot(MGen<NvfW> f, thread const WNvf& w, uint c, thread const X32& 
     for (uint i = 1; i < 8; i++) a = fma(float4(w.v[i]) * w.d[i / 4], xr.v[i], a);
     return hsum(a);
 }
+// Packed (`H` 3): the chunk's four code words as stored and its two scales, the codes made
+// at each use (`e2m1x4`, the same values).
+struct WNvfP { uint u[4]; float d[2]; };
+template <> struct WDec<MGen<NvfW>, 3> { typedef WNvfP T; };
+inline void wdec(MGen<NvfW> f, uint row, uint c, thread WNvfP& w) {
+    device const uchar* B = f.w.q + (ulong)row * f.w.rb + (c / 2) * 36;
+    for (uint i = 0; i < 2; i++) {
+        uint s = 2 * (c % 2) + i;
+        w.d[i] = float(as_type<half>(ushort(ushort(B[s] & 0x7f) << 7))) * (128.f * 32768.f) * f.w.f;
+        w.u[2 * i] = rd32(B + 4 + 8 * s);
+        w.u[2 * i + 1] = rd32(B + 8 + 8 * s);
+    }
+}
+inline float wdot(MGen<NvfW> f, thread const WNvfP& w, uint c, thread const X32& xr) {
+    float4 a = (e2m1x4(w.u[0]) * w.d[0]) * xr.v[0];
+    a = fma(e2m1x4(w.u[1]) * w.d[0], xr.v[1], a);
+    a = fma(e2m1x4(w.u[0] >> 4) * w.d[0], xr.v[2], a);
+    a = fma(e2m1x4(w.u[1] >> 4) * w.d[0], xr.v[3], a);
+    a = fma(e2m1x4(w.u[2]) * w.d[1], xr.v[4], a);
+    a = fma(e2m1x4(w.u[3]) * w.d[1], xr.v[5], a);
+    a = fma(e2m1x4(w.u[2] >> 4) * w.d[1], xr.v[6], a);
+    a = fma(e2m1x4(w.u[3] >> 4) * w.d[1], xr.v[7], a);
+    return hsum(a);
+}
 // The masked nibbles of a word as floats (see nib_acc): low nibbles in `l`, high in `h`.
 template <typename V>
 inline void nib_dec(uint w, thread V& l, thread V& h) {
@@ -1728,14 +1752,19 @@ inline void mma_w(MQ4 f, bool, uint row, uint c, uint fc, thread float4& wl, thr
     wh = q4_dq(u.y >> sh, d, o);
 }
 inline uint mma_xo(MQ4 f, uint c, uint k) { return c * 32 + 4 * k; }
-template <typename W, int KS, int TT, int C>
+// SP > 1 (matrices of few rows, whose threadgroups of 8 rows are too few for the GPU): SP times
+// the SIMD-groups, each running 1 / SP of the batches of lanes; their sums go through
+// threadgroup memory (`xs`) to the first SIMD-groups, which take the butterfly's last steps
+// across all the batches as one SIMD-group does: the same tree.
+template <typename W, int KS, int TT, int C, int SP>
 inline void mvk_mma(W w, W w2, device const float* x, device float* y, device const float* gate, constant MVK& q, uint tg,
-                    uint sg, uint lane, threadgroup float* red, bool aligned) {
+                    uint sg, uint lane, threadgroup float* red, threadgroup float* xs, bool aligned) {
 #pragma clang fp contract(off)
-    constexpr uint NT = TT > 8 ? 2 : 1, LB = 32 / (NT > C ? NT : C);
+    constexpr uint NT = TT > 8 ? 2 : 1, LB = 32 / (NT > C ? NT : C), NB = 32 / LB, NBL = NB / SP;
+    static_assert(NB % SP == 0, "SP divides the batches");
     constant MV& p = q.m;
     const bool pair = p.mode == 2 || p.mode == 3 || p.mode == 6;
-    const uint mat = sg / KS, s = sg % KS;
+    const uint grp = KS * (pair ? 2 : 1), bi = SP > 1 ? sg / grp : 0, mat = (SP > 1 ? sg % grp : sg) / KS, s = sg % KS;
     W wm = mat != 0 ? w2 : w;
     const uint r0 = tg * 8, nch = p.n_in / 32;
     // The lane's elements of an 8x8 matrix: (fr, fc) and (fr, fc + 1).
@@ -1751,10 +1780,10 @@ inline void mvk_mma(W w, W w2, device const float* x, device float* y, device co
             xr[j][0] = x + (ulong)(fc < nt[j] ? tj + fc : t0) * q.sx;
             xr[j][1] = x + (ulong)(fc + 1 < nt[j] ? tj + fc + 1 : t0) * q.sx;
         }
-        constexpr uint NB = 32 / LB;
         float bs[NB][NT][2];
 #pragma unroll
-        for (uint l0 = 0; l0 < 32; l0 += LB) {
+        for (uint lb = 0; lb < NBL; lb++) {
+            const uint l0 = (bi * NBL + lb) * LB;
             float v[LB][NT][2];
 #pragma unroll
             for (uint l = 0; l < LB; l++)
@@ -1799,9 +1828,26 @@ inline void mvk_mma(W w, W w2, device const float* x, device float* y, device co
                     }
 #pragma unroll
             for (uint j = 0; j < NT; j++) {
-                bs[l0 / LB][j][0] = v[0][j][0];
-                bs[l0 / LB][j][1] = v[0][j][1];
+                bs[lb][j][0] = v[0][j][0];
+                bs[lb][j][1] = v[0][j][1];
             }
+        }
+        if (SP > 1) {
+            for (uint lb = 0; lb < NBL; lb++)
+                for (uint j = 0; j < NT; j++) {
+                    threadgroup float* o = xs + (((j * 2 + mat) * KS + s) * NB + bi * NBL + lb) * 64 + fr * 8 + fc;
+                    o[0] = bs[lb][j][0];
+                    o[1] = bs[lb][j][1];
+                }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (bi == 0)
+#pragma unroll
+                for (uint b = 0; b < NB; b++)
+                    for (uint j = 0; j < NT; j++) {
+                        threadgroup const float* o = xs + (((j * 2 + mat) * KS + s) * NB + b) * 64 + fr * 8 + fc;
+                        bs[b][j][0] = o[0];
+                        bs[b][j][1] = o[1];
+                    }
         }
         // The butterfly's last steps, across the batches.
 #pragma unroll
@@ -1813,35 +1859,42 @@ inline void mvk_mma(W w, W w2, device const float* x, device float* y, device co
                     bs[b][j][0] = bs[b][j][0] + bs[b + o][j][0];
                     bs[b][j][1] = bs[b][j][1] + bs[b + o][j][1];
                 }
-        for (uint j = 0; j < NT; j++) {
-            red[((j * 2 + mat) * KS + s) * 64 + fr * 8 + fc] = bs[0][j][0];
-            red[((j * 2 + mat) * KS + s) * 64 + fr * 8 + fc + 1] = bs[0][j][1];
-        }
-        mma_tail<KS, NT>(red, nt, t0, pair, sg, lane, r0, y, gate, q);
+        if (bi == 0)
+            for (uint j = 0; j < NT; j++) {
+                red[((j * 2 + mat) * KS + s) * 64 + fr * 8 + fc] = bs[0][j][0];
+                red[((j * 2 + mat) * KS + s) * 64 + fr * 8 + fc + 1] = bs[0][j][1];
+            }
+        // (The other batches' SIMD-groups write nothing, at the tail's barriers.)
+        mma_tail<KS, NT>(red, nt, t0, pair, bi == 0 ? sg : 4096u, lane, r0, y, gate, q);
     }
 }
+// (`mvk_mma`'s threadgroup memory for the batches' sums: tiles, matrices, SIMD-groups, batches.)
+#define MMA_XS(KS, TT, C) ((TT > 8 ? 2 : 1) * 2 * KS * ((TT > 8 ? 2 : 1) > C ? (TT > 8 ? 2 : 1) : C) * 64)
 #define MVK_NV(NAME, NR, KS, TT, H, G, C) \
 MVK_SIG(NAME) { \
     threadgroup float redm[H == 5 ? (TT > 8 ? 4 : 2) * KS * 64 : 1]; \
+    threadgroup float xsm[H == 5 && G > 1 ? MMA_XS(KS, TT, C) : 1]; \
     if (H == 5) { \
         constant MV& p = q.m; \
         bool al = ((p.w_off | p.w2_off) & 3) == 0; \
-        mvk_mma<NvfW, KS, TT, C>(MK_NVW(wb, sb, p.w_off, p.s_off), MK_NVW(wb2, sb2, p.w2_off, p.s2_off), x, y, gate, q, tg, sg, lane, redm, al); \
+        mvk_mma<NvfW, KS, TT, C, H == 5 ? G : 1>(MK_NVW(wb, sb, p.w_off, p.s_off), MK_NVW(wb2, sb2, p.w2_off, p.s2_off), x, y, gate, q, tg, sg, lane, redm, xsm, al); \
         return; \
     } \
     MVK_G(NR, KS, TT, H, G) \
     MGen<NvfW> f = { MK_NVW(wb, sb, p.w_off, p.s_off) }; MGen<NvfW> f2 = { MK_NVW(wb2, sb2, p.w2_off, p.s2_off) }; \
     mvk_body<MGen<NvfW>, X32, 32, NR, KS, TT, H, C>(f, f2, x, y, q, tg, sg, lane, red, gate); }
 
-#define MVK_Q4KM(NAME, KS, TT, C) \
-MVK_SIG(NAME) { threadgroup float redm[(TT > 8 ? 4 : 2) * KS * 64]; constant MV& p = q.m; \
+#define MVK_Q4KM(NAME, KS, TT, G, C) \
+MVK_SIG(NAME) { threadgroup float redm[(TT > 8 ? 4 : 2) * KS * 64]; threadgroup float xsm[G > 1 ? MMA_XS(KS, TT, C) : 1]; \
+    constant MV& p = q.m; \
     MQ4_K f = { wb + p.w_off, p.gpr }; MQ4_K f2 = { wb2 + p.w2_off, p.gpr }; \
-    mvk_mma<MQ4_K, KS, TT, C>(f, f2, x, y, gate, q, tg, sg, lane, redm, true); }
-#define MVK_Q4M(NAME, KS, TT, C) \
-MVK_SIG(NAME) { threadgroup float redm[(TT > 8 ? 4 : 2) * KS * 64]; constant MV& p = q.m; \
+    mvk_mma<MQ4_K, KS, TT, C, G>(f, f2, x, y, gate, q, tg, sg, lane, redm, xsm, true); }
+#define MVK_Q4M(NAME, KS, TT, G, C) \
+MVK_SIG(NAME) { threadgroup float redm[(TT > 8 ? 4 : 2) * KS * 64]; threadgroup float xsm[G > 1 ? MMA_XS(KS, TT, C) : 1]; \
+    constant MV& p = q.m; \
     MQ4 f = { wb + p.w_off, (device const half*)(sb + p.s_off), p.n_in, (device const ushort*)(ob + p.o_off), p.gpr, p.gk }; \
     MQ4 f2 = { wb2 + p.w2_off, (device const half*)(sb2 + p.s2_off), p.n_in, (device const ushort*)(ob2 + p.o2_off), p.gpr, p.gk }; \
-    mvk_mma<MQ4, KS, TT, C>(f, f2, x, y, gate, q, tg, sg, lane, redm, true); }
+    mvk_mma<MQ4, KS, TT, C, G>(f, f2, x, y, gate, q, tg, sg, lane, redm, xsm, true); }
 
 // ---- RMSNorm over rows of n: out = x * rsqrt(mean(x^2) + eps) * w (w optional; `add`: out += ...).
 // One threadgroup per row.

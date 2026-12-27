@@ -36,11 +36,11 @@ fn mvk_variant_with(fmt: MvFmt, n_out: usize, n_in: usize, ks: usize, tt: usize,
     if mma
         && MvkKind::Mma.ok(fmt)
         && mma_fmt_on(fmt)
-        && n_out >= MVK_FEW_ROWS
-        && tt >= mma_from(fmt, n_out, pair)
+        && n_out >= if pair || !mma_few_on() { MVK_FEW_ROWS } else { MVK_M3_ROWS[0] }
+        && tt >= mma_from(fmt, n_out, n_in, pair)
         && std::env::var_os("OXINFER_MVK_KIND").is_none()
     {
-        return (8, MvkKind::Mma, MVK_MMA_GEO);
+        return (8, MvkKind::Mma, mma_geo(n_out));
     }
     let (nr, kind, g) = if fmt == MvFmt::Gguf(GgmlType::NVFP4) {
         // NVFP4: keep each chunk's codes as half and scales as float (WNvf). Measured
@@ -49,6 +49,14 @@ fn mvk_variant_with(fmt: MvFmt, n_out: usize, n_in: usize, ks: usize, tt: usize,
         // pairs at 5-8 tokens (8 tokens in 1319 us on one). Elsewhere keep WGen.
         if pair && tt > 8 {
             (2, MvkKind::Sweeps, 1)
+        } else if (2..=4).contains(&tt) && !(pair && tt > 2) && crate::metal::gpu_class() == crate::metal::GpuClass::M3 {
+            // The codes packed as stored, made at each use (`WNvfP`), below the SIMD-group
+            // matrices' token counts: Muse Glimmer's 19968 x 6656 pairs at 2 tokens 288.7 us
+            // (half codes 337.0, the matrices 420.4); at 2 / 3 tokens on two rows, 6656 x
+            // 19968 165.0 / (the matrices 212.2), 4096 x 6656 40.8 / 56.5 (55.7 / 67.8 on the
+            // matrices), 6656 x 4096 36.9 / 49.6 (47.5 / 54.8), 256 x 6656 8.5 / 10.9 (half
+            // codes 9.0 / 11.7; 13.0 / 15.0 at 4).
+            (if pair { 1 } else { 2 }, MvkKind::Packed, 1)
         } else if tt >= 2 && crate::metal::gpu_class() == crate::metal::GpuClass::M3 {
             (
                 if pair || tt == 2 { 1 } else { 2 },
@@ -121,15 +129,24 @@ fn mma_fmt_on(fmt: MvFmt) -> bool {
 /// The token count from which the multi-token matvecs of a format with [`MvkKind::Mma`] of
 /// `n_out` rows ([`MVK_FEW_ROWS`] or more) take it (`OXINFER_MVK_MMA_FROM=n`: n for all).
 /// Measured with `decode_mvk_bench` on an M3 Ultra, us, the exact kernels before / these:
-/// - NVFP4: 2, gate / up pairs 3. Muse Glimmer's shapes at 2 / 3 / 8 / 16 tokens: 6656 x 19968
+/// - NVFP4: 3 for rows of more than 8192 values, else 4; gate / up pairs 3 (fewer tokens: the
+///   packed codes, see [`mvk_variant`]). Muse Glimmer's shapes at 2 / 3 / 8 / 16 tokens, before
+///   the packed codes: 6656 x 19968
 ///   241.8 / 200.1, 296.5 / 204.0, 670.1 / 220.4, 1295.0 / 353.4; 19968 x 6656 pairs 334.9 /
 ///   385.3, 494.9 / 389.0, 1093.5 / 402.4, 2901.7 / 649.4; 4096 x 6656 53.1 / 55.7, 88.8 /
 ///   55.7, 165.2 / 57.6, 328.9 / 94.8; 6656 x 4096 51.0 / 47.5, 102.5 / 47.1, 155.8 / 48.8,
 ///   336.4 / 88.1; the 202048 x 6656 head 2087 / 1718, 2488 / 1733, 6567 / 1791, 13612 /
 ///   3237. (The 256-row keys and values have too few threadgroups of 8 rows: 22.0 / 52.6 at 8
 ///   tokens.)
-/// - Q4_K: 3 from 2048 rows (at 2 tokens [`mvk_rows_m3`]'s kernels are faster), 8 below;
-///   pairs 3. At 2 / 3 / 8 / 16 tokens, the
+/// - Below [`MVK_FEW_ROWS`] rows (on [`mma_geo`]'s copies of the SIMD-groups): Q4_K and Q4
+///   from 8, NVFP4 never. Alone they are faster (256 x 6656 at 4 / 6 tokens against the exact
+///   kernels: Q4_K 12.0 / 13.0, 15.9 / 13.9; NVFP4 15.0 / 13.9; Q4 13.4 / 15.0, 19.1 / 14.8;
+///   512 x 6656 at 3: Q4_K 16.0 / 12.6, NVFP4 19.9 / 13.1, Q4 23.0 / 14.1), but beside the
+///   query projections of a step, as Muse Glimmer's keys and values run, NVFP4's lost (see
+///   the code). Pairs only from [`MVK_FEW_ROWS`] rows.
+/// - Q4_K: 3 from 2048 rows (at 2 tokens [`mvk_rows_m3`]'s kernels are faster), 4 below (1024
+///   x 4096 at 2 / 4: 12.4 / 14.5, 16.7 / 15.5 on two copies); pairs 3. At 2 / 3 / 8 / 16
+///   tokens, the
 ///   exact kernels on Q4_K's dequantized values (`q4_k_dot`): Glimmer's 6656 x 19968 238.2 /
 ///   202.6, 330.9 / 207.0, 760.1 / 224.0, 1398.9 / 366.3; 19968 x 6656 pairs 276.4 / (402),
 ///   424.6 / 404.4, (1073.9) / 416.9, (4141.9) / 703.9; 4096 x 6656 76.6 / 60.5, 94.9 / 61.6,
@@ -140,14 +157,28 @@ fn mma_fmt_on(fmt: MvFmt) -> bool {
 /// - oxinfer Q4 (with an offset per 256 values, the INT4 folder's): 2, pairs 3. 6656 x 19968
 ///   349.4 / 255.1, 532.0 / 257.7, 703.3 / 273.3; 19968 x 6656 pairs 382.4 / (476.7), 627.2
 ///   / 481.0, (1472.6) / 499.5; 4096 x 4096 57.1 / 53.4; 1024 x 4096 32.2 / 32.7, 37.3 / 32.2.
-fn mma_from(fmt: MvFmt, n_out: usize, pair: bool) -> usize {
+fn mma_from(fmt: MvFmt, n_out: usize, n_in: usize, pair: bool) -> usize {
     static N: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     if let Some(n) = *N.get_or_init(|| std::env::var("OXINFER_MVK_MMA_FROM").ok().and_then(|v| v.parse().ok())) {
         return n;
     }
+    let nvfp4 = fmt == MvFmt::Gguf(GgmlType::NVFP4);
     match fmt {
         _ if pair => 3,
-        MvFmt::Gguf(GgmlType::Q4_K) if n_out < MVK_M3_ROWS[1] => 8,
+        // (In a step these run beside the query projections: NVFP4's 256-row keys and values
+        // cost Muse Glimmer's 4-row steps 49.4 -> 49.9 ms on the matrix kernels, 8 rows 51.9 ->
+        // 52.2; Q4_K's 8 rows 50.4 -> 50.1.)
+        _ if n_out < MVK_FEW_ROWS && nvfp4 => usize::MAX,
+        _ if n_out < MVK_FEW_ROWS => 8,
+        // (At 2 and 3 tokens two packed rows are faster, at 3 but for long rows.)
+        _ if nvfp4 => {
+            if n_in > 8192 {
+                3
+            } else {
+                4
+            }
+        }
+        MvFmt::Gguf(GgmlType::Q4_K) if n_out < MVK_M3_ROWS[1] => 4,
         MvFmt::Gguf(GgmlType::Q4_K) => 3,
         _ => 2,
     }
@@ -156,6 +187,32 @@ fn mma_from(fmt: MvFmt, n_out: usize, pair: bool) -> usize {
 /// [`MvkKind::Mma`]'s geometry: the lanes' sums in four batches of 8 (`C` 4 in the shader;
 /// fewer registers than 32 or 16 at once: 6656 x 19968 at 8 tokens 261.2 / 231.7 / 220.4 us).
 const MVK_MMA_GEO: MvkGeo = MvkGeo { g: 1, c: 4 };
+/// [`MvkKind::Mma`] for matrices of fewer rows, whose threadgroups of 8 rows are too few for the
+/// GPU: the four batches of lanes on two copies of the SIMD-groups (`MVK_MMA_MID`, below
+/// [`MVK_M3_ROWS`]`[2]` rows) or four (`MVK_MMA_FEW`, below [`MVK_FEW_ROWS`]), the same sums.
+/// `decode_mvk_bench`, M3 Ultra, us at 2 / 4 / 8 tokens, one copy / two / four: Q4_K 1024 x
+/// 4096 26.2 / 14.5 / 14.7, 27.8 / 15.5 / 16.9, 30.5 / 19.1 / 22.3; 2048 x 4096 25.9 / 21.9 /
+/// 22.7, 24.9 / 22.9 / 23.2, 26.5 / 22.9 / 25.1; 1024 x 6656 at 8 39.6 / 22.3 / 22.0; NVFP4
+/// 1024 x 6656 at 8 42.6 / 23.6 / 22.5. Muse Glimmer's 256-row keys and values on four, at 8
+/// tokens against the exact kernels before: Q4_K 20.8 / 14.8, NVFP4 22.2 / 14.9, the INT4
+/// folder's 23.1 / 15.5; at 16 37.6 / 18.1, 40.4 / 18.5, 42.2 / 19.8.
+const MVK_MMA_MID: MvkGeo = MvkGeo { g: 2, c: 4 };
+const MVK_MMA_FEW: MvkGeo = MvkGeo { g: 4, c: 4 };
+
+/// Whether matrices of fewer than [`MVK_FEW_ROWS`] rows take [`MvkKind::Mma`]
+/// (`OXINFER_MVK_MMA_FEW=0`: not).
+fn mma_few_on() -> bool {
+    std::env::var("OXINFER_MVK_MMA_FEW").map_or(true, |v| v != "0")
+}
+
+/// [`MvkKind::Mma`]'s geometry for a matrix of `n_out` rows.
+fn mma_geo(n_out: usize) -> MvkGeo {
+    match n_out {
+        _ if n_out < MVK_FEW_ROWS => MVK_MMA_FEW,
+        _ if n_out < MVK_M3_ROWS[2] => MVK_MMA_MID,
+        _ => MVK_MMA_GEO,
+    }
+}
 
 /// Runs `dec_mma_check` once (the first multi-token plan built on an M3-class GPU, or a test):
 /// 4096 random pairs of 8x8 matrices of mixed magnitudes and signs through one
@@ -372,7 +429,8 @@ impl MvkGeo {
         let c_ok = if kind.per_token() {
             (1..=MVK_MAX_C).contains(&self.c) && tt <= 8
         } else if kind == MvkKind::Mma {
-            self.g == 1 && [1, 2, 4].contains(&self.c) && nr == 8
+            // (g: the SIMD-groups' copies splitting the lanes' batches, `SP` in the shader.)
+            [1, 2, 4].contains(&self.g) && self.g <= self.c.max(1 + (tt > 8) as usize) && [1, 2, 4].contains(&self.c) && nr == 8
         } else {
             self.c == 1
         };
@@ -670,7 +728,7 @@ impl MvFmt {
             _ => None,
         };
         if let (MvkKind::Mma, Some(mac)) = (kind, q4m) {
-            return format!("{mac}({}, {ks}, {tt}, {})", self.mvk_name(nr, ks, tt, kind, g), g.c);
+            return format!("{mac}({}, {ks}, {tt}, {}, {})", self.mvk_name(nr, ks, tt, kind, g), g.g, g.c);
         }
         // (The one-token kernel's weight type: the same chunk arithmetic, see `wdot`.)
         let one = self.instantiate_mv(nr, ks);
@@ -767,7 +825,7 @@ impl MvFmt {
     }
     /// Whether the multi-token kernels have a packed form ([`MvkKind::Packed`]).
     pub(crate) fn packs(self) -> bool {
-        matches!(self, MvFmt::Gguf(GgmlType::Q8_0 | GgmlType::Q4_K))
+        matches!(self, MvFmt::Gguf(GgmlType::Q8_0 | GgmlType::Q4_K | GgmlType::NVFP4))
     }
     fn specialized(self) -> bool {
         !matches!(self, MvFmt::Gguf(k) if !matches!(k, GgmlType::F16 | GgmlType::Q4_0 | GgmlType::Q8_0 | GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K | GgmlType::IQ4_XS | GgmlType::Q2_0 | GgmlType::PQ2_0 | GgmlType::PTQ1_0))
@@ -965,7 +1023,11 @@ pub(crate) fn format_kernels_src(format: &str) -> Option<String> {
                 };
                 // The SIMD-group matrix kernels, whether or not this device takes them.
                 if MvkKind::Mma.ok(f) {
-                    vs.push((8, MvkKind::Mma, MVK_MMA_GEO));
+                    for g in [MVK_MMA_GEO, MVK_MMA_MID, MVK_MMA_FEW] {
+                        if g.valid(8, ks, tt, MvkKind::Mma) {
+                            vs.push((8, MvkKind::Mma, g));
+                        }
+                    }
                 }
                 vs.sort_by_key(|&(nr, kind, g)| (nr, kind as u8, g));
                 vs.dedup();
@@ -2356,8 +2418,8 @@ impl MetalBackend {
             let (nr, kind, mut g) = mvk_variant(fmt, n_out, n_in, ks, tt, pair);
             let mut pipe = self.mvk_pipe(fmt, nr, ks, tt, kind, g)?;
             if kind == MvkKind::Mma {
-                // (8 rows a threadgroup, KS SIMD-groups a matrix.)
-                pipes[i] = (pipe, 8, 32 * ks * (1 + pair as usize));
+                // (8 rows a threadgroup, KS SIMD-groups a matrix, g copies of them.)
+                pipes[i] = (pipe, 8, 32 * ks * (1 + pair as usize) * g.g);
                 continue;
             }
             // The larger groups of NVFP4 pairs need 512 threads. The same kernel with
@@ -13696,7 +13758,7 @@ mod tests {
             (MvFmt::Q4, 8),
             (MvFmt::Gguf(GgmlType::NVFP4), 0),
         ];
-        let shapes = [(1029usize, 6656usize), (1027, 19968), (1031, 4096)];
+        let shapes = [(1029usize, 6656usize), (1027, 19968), (1031, 4096), (263, 6656)];
         const T: usize = 16;
         let mut checked = 0usize;
         for &(fmt, gk) in &fmts {
@@ -13783,11 +13845,12 @@ mod tests {
                         });
                         assert!(ok);
                         let want: Vec<f32> = unsafe { std::slice::from_raw_parts(f.contents(st.y) as *const f32, y0.len()) }.to_vec();
-                        for ntok in 1..=T {
+                        for (ntok, geo) in (1..=T).flat_map(|t| [MVK_MMA_GEO, MVK_MMA_MID, MVK_MMA_FEW].map(|g| (t, g))) {
                             reset();
                             let tt = MVK_CLASSES[mvk_class(ntok)];
-                            let mp = be.mvk_pipe(fmt, 8, ks, tt, MvkKind::Mma, MVK_MMA_GEO).unwrap();
-                            let pick = (mp, 8, 32 * ks * (1 + pair.is_some() as usize));
+                            // (The lanes' batches over more SIMD-groups: the same sums.)
+                            let mp = be.mvk_pipe(fmt, 8, ks, tt, MvkKind::Mma, geo).unwrap();
+                            let pick = (mp, 8, 32 * ks * (1 + pair.is_some() as usize) * geo.g);
                             let (ok, _) = run_concurrent(&be, &f, std::slice::from_ref(&(0..1)), |e, _| {
                                 encode_mvk(e, pick, &wt(0), pair, mode, ntok, (st.x, 0), (st.y, 0), (st.y, n_out * 4), sx, sy);
                             });
@@ -13799,7 +13862,7 @@ mod tests {
                                     assert_eq!(
                                         a.to_bits(),
                                         b.to_bits(),
-                                        "{fmt:?} gk {gk} [{n_out}, {n_in}] {ntok} tokens ks {ks} {mode:?} token {j} row {r}: {a} vs {b}"
+                                        "{fmt:?} gk {gk} [{n_out}, {n_in}] {ntok} tokens ks {ks} {geo:?} {mode:?} token {j} row {r}: {a} vs {b}"
                                     );
                                 }
                             }
@@ -15307,7 +15370,11 @@ mod tests {
                             let w2 = wt((c + 1) % copies);
                             encode_mvk(
                                 e,
-                                (pipe, nr * g.g, 32 * ks * if kind == MvkKind::Mma { 1 + pair as usize } else { g.g }),
+                                (
+                                    pipe,
+                                    nr * if kind == MvkKind::Mma { 1 } else { g.g },
+                                    32 * ks * g.g * if kind == MvkKind::Mma { 1 + pair as usize } else { 1 },
+                                ),
                                 &wt(c),
                                 pair.then_some(&w2),
                                 if pair { MvMode::SiluPair } else { MvMode::Store },
