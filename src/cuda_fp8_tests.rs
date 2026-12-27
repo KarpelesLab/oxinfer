@@ -367,3 +367,201 @@ fn fp8_first_uploads_from_threads() {
         }
     });
 }
+
+/// How a tiny checkpoint's matrices are written as FP8 ([`fp8_checkpoint`]).
+#[derive(Clone, Copy, Debug)]
+enum Ckpt {
+    /// DeepSeek / Qwen FP8 releases: `weight_scale_inv`, f32, one per 128 x 128 block.
+    Blocks128,
+    /// compressed-tensors' `FP8_DYNAMIC` (the Qwen3.8-27B-Heretic-FP8 release): a bf16
+    /// `weight_scale` `[n_out, 1]`.
+    Rows,
+    /// ModelOpt / compressed-tensors per-tensor: a scalar f32 `weight_scale` and an `input_scale`
+    /// (not read).
+    Tensor,
+    /// MXFP8: `weight_scale_inv` as E8M0 bytes `[n_out, n_in / 32]`.
+    Mx,
+}
+
+/// Rewrites the checkpoint in `dir` (`model.safetensors`) with its layers' projections as FP8
+/// E4M3 in `ckpt`'s layout, every other tensor as stored.
+fn fp8_checkpoint(dir: &std::path::Path, ckpt: Ckpt) {
+    let path = dir.join("model.safetensors");
+    let files = crate::safetensors::ModelFiles::open(dir, true).unwrap();
+    let mut names: Vec<String> = files.names().cloned().collect();
+    names.sort();
+    let mut out: Vec<(String, String, Vec<usize>, Vec<u8>)> = Vec::new();
+    let mut quantized = 0;
+    for n in &names {
+        let info = files.info(n).unwrap();
+        let shape = info.shape.clone();
+        let proj = n.contains(".layers.")
+            && n.ends_with("_proj.weight")
+            && !n.contains("in_proj_a")
+            && !n.contains("in_proj_b")
+            && shape.len() == 2
+            && shape[1].is_multiple_of(32);
+        if !proj {
+            out.push((n.clone(), info.dtype.clone(), shape, files.bytes(n).unwrap().to_vec()));
+            continue;
+        }
+        quantized += 1;
+        let (o, i) = (shape[0], shape[1]);
+        let w = files.f32(n).unwrap();
+        let base = n.strip_suffix(".weight").unwrap();
+        // (scale of each weight, the scale tensors)
+        let amax = |r: std::ops::Range<usize>, c: std::ops::Range<usize>| {
+            let mut m = 0f32;
+            for rr in r {
+                for cc in c.clone() {
+                    m = m.max(w[rr * i + cc].abs());
+                }
+            }
+            m.max(1e-12)
+        };
+        let mut sc = vec![0f32; o * i];
+        match ckpt {
+            Ckpt::Blocks128 => {
+                let (br, bc) = (o.div_ceil(128), i.div_ceil(128));
+                let mut s = Vec::with_capacity(br * bc);
+                for a in 0..br {
+                    for b in 0..bc {
+                        let (r, c) = (a * 128..((a + 1) * 128).min(o), b * 128..((b + 1) * 128).min(i));
+                        let v = amax(r.clone(), c.clone()) / 448.0;
+                        for rr in r {
+                            sc[rr * i + c.start..rr * i + c.end].fill(v);
+                        }
+                        s.push(v);
+                    }
+                }
+                let bytes = s.iter().flat_map(|v| v.to_le_bytes()).collect();
+                out.push((format!("{base}.weight_scale_inv"), "F32".into(), vec![br, bc], bytes));
+            }
+            Ckpt::Rows => {
+                let mut bytes = Vec::with_capacity(2 * o);
+                for r in 0..o {
+                    // (bf16 scales, as the release stores them: the rounded value is the scale.)
+                    let v = half::bf16::from_f32(amax(r..r + 1, 0..i) / 448.0);
+                    sc[r * i..(r + 1) * i].fill(v.to_f32());
+                    bytes.extend(v.to_le_bytes());
+                }
+                out.push((format!("{base}.weight_scale"), "BF16".into(), vec![o, 1], bytes));
+            }
+            Ckpt::Tensor => {
+                let v = amax(0..o, 0..i) / 448.0;
+                sc.fill(v);
+                out.push((format!("{base}.weight_scale"), "F32".into(), vec![], v.to_le_bytes().to_vec()));
+                out.push((format!("{base}.input_scale"), "F32".into(), vec![], 0.05f32.to_le_bytes().to_vec()));
+            }
+            Ckpt::Mx => {
+                let mut bytes = Vec::with_capacity(o * i / 32);
+                for r in 0..o {
+                    for b in 0..i / 32 {
+                        // The power of two that puts the run's largest value at or below 448.
+                        let e = (amax(r..r + 1, 32 * b..32 * b + 32) / 448.0).log2().ceil() as i32;
+                        let e = e.clamp(-126, 127);
+                        sc[r * i + 32 * b..r * i + 32 * b + 32].fill((2f32).powi(e));
+                        bytes.push((e + 127) as u8);
+                    }
+                }
+                out.push((format!("{base}.weight_scale_inv"), "F8_E8M0".into(), vec![o, i / 32], bytes));
+            }
+        }
+        let q = w.iter().zip(&sc).map(|(&x, &s)| crate::mistral5::e4m3_from_f32(x / s)).collect();
+        out.push((n.clone(), "F8_E4M3".into(), shape, q));
+    }
+    assert!(quantized > 0);
+    drop(files);
+    // safetensors: the header's length, the header, the data in its order.
+    let mut header = serde_json::Map::new();
+    let mut off = 0usize;
+    for (n, dt, shape, b) in &out {
+        header.insert(
+            n.clone(),
+            serde_json::json!({"dtype": dt, "shape": shape, "data_offsets": [off, off + b.len()]}),
+        );
+        off += b.len();
+    }
+    let mut h = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+    while !h.len().is_multiple_of(8) {
+        h.push(b' ');
+    }
+    let mut f = Vec::with_capacity(8 + h.len() + off);
+    f.extend((h.len() as u64).to_le_bytes());
+    f.extend(h);
+    for (_, _, _, b) in &out {
+        f.extend(b);
+    }
+    std::fs::write(&path, f).unwrap();
+}
+
+/// Installs the CUDA backend for the process (the engine's loads take it), None without one.
+fn install_cuda() -> Option<()> {
+    std::env::var_os("OXINFER_FP8_CUDA_TEST")?;
+    if !crate::gpu::initialized() {
+        let plat = crate::platform::detect();
+        let g = plat.gpus.iter().find(|g| g.kind == crate::platform::GpuKind::Cuda)?;
+        match CudaBackend::new(g.index) {
+            Ok(b) => crate::gpu::install(Some(Box::new(b))),
+            Err(e) if e.to_string().starts_with("libnvrtc") => return None,
+            Err(e) => panic!("{e}"),
+        }
+    }
+    crate::gpu::active().map(|_| ())
+}
+
+/// Tiny Qwen3, Qwen3-MoE and Qwen3.5 checkpoints with their projections in each FP8 layout,
+/// loaded on CUDA (decode plans over the FP8 rows: attention, MLPs, routed experts, Gated
+/// DeltaNet) and compared with the CPU by `oxinfer doctor`'s report (`devcheck::report`): a
+/// short and a long prompt and their decode steps.
+#[test]
+fn fp8_tiny_models_match_cpu() {
+    if install_cuda().is_none() {
+        return;
+    }
+    type Writer = fn(&std::path::Path) -> anyhow::Result<()>;
+    let cases: [(&str, Writer, Ckpt); 5] = [
+        ("qwen3-moe-blocks", crate::qwen::tiny::write_qwen3_moe, Ckpt::Blocks128),
+        ("qwen3-mx", |d| crate::qwen::tiny::write_dense_device(d, false), Ckpt::Mx),
+        ("qwen3-tensor", |d| crate::qwen::tiny::write_dense_device(d, false), Ckpt::Tensor),
+        ("qwen35-rows", |d| crate::qwen::tiny::write(d, false, false), Ckpt::Rows),
+        ("qwen35-moe-blocks", |d| crate::qwen::tiny::write(d, true, false), Ckpt::Blocks128),
+    ];
+    for (name, write, ckpt) in cases {
+        let dir = crate::testdir::path(&format!("cuda-fp8-{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        write(&dir).unwrap();
+        fp8_checkpoint(&dir, ckpt);
+        let mut o = crate::engine::EngineOptions::default();
+        o.set("device", "cuda").unwrap();
+        o.set("lookup", "0").unwrap();
+        o.prompt_cache = None;
+        crate::devcheck::set_mode(crate::devcheck::Mode::Off);
+        let e = crate::engine::Engine::load(dir.to_str().unwrap(), &o).unwrap_or_else(|e| panic!("{name}: {e:#}"));
+        assert!(e.info().device.starts_with("cuda"), "{name}: {}", e.info().device);
+        let (report, ok) = crate::devcheck::report(&e).unwrap();
+        eprintln!("== {name} ({ckpt:?})\n{report}");
+        assert!(ok, "{name}: the device does not compute the model as the CPU does");
+        let rows: Vec<(f64, f64)> = report
+            .lines()
+            .filter(|l| l.contains("nats apart"))
+            .map(|l| {
+                let num = |key: &str| -> f64 {
+                    let at = l.find(key).unwrap();
+                    let s = if key == " nats apart" {
+                        l[..at].rsplit(' ').next().unwrap()
+                    } else {
+                        l[at + key.len()..].split([',', ':']).next().unwrap().trim()
+                    };
+                    s.parse().unwrap()
+                };
+                (num(" nats apart"), num("largest logit difference "))
+            })
+            .collect();
+        assert!(report.contains("  step "), "{name}: no decode step compared");
+        let worst = rows.iter().fold(0f64, |m, r| m.max(r.0));
+        assert!(!rows.is_empty() && worst < 1e-3, "{name}: {worst} nats");
+        drop(e);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
