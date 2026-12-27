@@ -4107,6 +4107,10 @@ impl Model<'_> {
         let hs = self.gpu_prefill(sess, tokens, &cap, &mut rows)?;
         let (nf, nc) = (layers.len(), cap.len());
         feats.clear();
+        // (No layers: a pass without the features, `DsparkDecoder::prefill_plain`.)
+        if nf == 0 {
+            return Some(hs);
+        }
         feats.resize(t * nf * h, 0.0);
         crate::kernels::for_chunks(feats, nf * h, true, |ti, f| {
             for (fi, &l) in layers.iter().enumerate() {

@@ -80,3 +80,79 @@ fn dflash2_block_plan_drafts_as_the_host() {
     assert!(worst < 2e-3, "the block plan's logits {worst:e} from the host's");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// A prompt read without the draft's features (`DsparkDecoder::prefill_plain`: what a request
+/// does on the server beside others that decode) on the device: the target's passes are those
+/// of a prompt read with them (the logits after it bit for bit, in one part and in two), the
+/// reply decodes plainly, and the next prompt runs the tokens again for the draft, after which
+/// the decoder drafts as one that read everything with the features (the same logits, drafts
+/// and tokens).
+#[test]
+fn prompt_without_features_drafts_later() {
+    use oxinfer::dspark::{DsparkDecoder, DsparkOptions};
+    use oxinfer::generate::{self, Flow};
+    use oxinfer::sampler::Sampler;
+    let kind = match cfg!(target_os = "macos") {
+        true => oxinfer::platform::GpuKind::Metal,
+        false => oxinfer::platform::GpuKind::Cuda,
+    };
+    let Ok(Some(_)) = oxinfer::gpu::init(&oxinfer::platform::detect(), oxinfer::platform::DevicePref::Gpu(kind)) else {
+        assert!(std::env::var_os("OXINFER_REQUIRE_CUDA").is_none(), "no device");
+        eprintln!("no device: skipped");
+        return;
+    };
+    let dir = oxinfer::testdir::path("gpu-glimmer-plain-prompt");
+    let _ = std::fs::remove_dir_all(&dir);
+    let config = tiny::tiny_config(tiny::TINY_VOCAB, serde_json::json!({}));
+    tiny::write_tiny(&dir, &config).unwrap();
+    let ddir = dir.join("draft");
+    let mut dcfg = tiny::tiny_draft_config(tiny::TINY_VOCAB);
+    dcfg["head_dim"] = 64.into();
+    tiny::write_tiny_draft(&ddir, &dcfg, tiny::DraftForm::Bf16).unwrap();
+    let files = ModelFiles::open(&dir, true).unwrap();
+    let m = Model::load(oxinfer::config::TextConfig::load(&dir).unwrap(), &files, Quant::Bf16).unwrap();
+    let dfiles = ModelFiles::open(&ddir, true).unwrap();
+    let draft = Dspark::load(&ddir, &dfiles, m.cfg.hidden_size, m.cfg.vocab_size, Quant::Bf16).unwrap();
+    let opts = || {
+        let mut o = DsparkOptions::default();
+        o.draft_tokens = 3;
+        o.cost_aware = false;
+        o
+    };
+    let greedy = || Sampler::new(0.0, 0, 1.0, 1);
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+    let toks = |n: u32, seed: u32| (0..n).map(|i| (i * 37 + seed * 11 + 5) % 250).collect::<Vec<u32>>();
+    let (a1, a2, b) = (toks(30, 1), toks(9, 2), toks(12, 3));
+    let run = |plain: bool| {
+        let mut d = DsparkDecoder::new(&m, &draft, opts());
+        let first = match plain {
+            true => d.prefill_plain(&a1, 512),
+            false => d.prefill(&a1, 512),
+        };
+        let lg = match plain {
+            true => d.prefill_plain(&a2, 512),
+            false => d.prefill(&a2, 512),
+        };
+        assert_eq!(d.drafting(), !plain);
+        let at = d.plain_turn();
+        let r = d.beside_draft(|d| generate::decode(d.model(), &mut d.sess, lg.clone(), &mut greedy(), &[], 20, &mut |_| Flow::Continue));
+        let fed = d.sess.pos - at;
+        d.end_plain_turn(at, &r.tokens[..fed]);
+        let lg2 = d.prefill(&b, 512);
+        assert!(d.drafting());
+        let next = generate::decode_rounds(&mut d, &lg2, &mut greedy(), &[], 40, &mut |_| Flow::Continue);
+        (
+            bits(&first),
+            bits(&lg),
+            r.tokens,
+            bits(&lg2),
+            next.tokens,
+            d.stats.drafted,
+            d.stats.accepted,
+        )
+    };
+    let (with, without) = (run(false), run(true));
+    assert!(with.5 > 0, "no drafts: {with:?}");
+    assert_eq!(without, with, "a prompt read without the features");
+    std::fs::remove_dir_all(&dir).ok();
+}
