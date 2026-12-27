@@ -1540,7 +1540,8 @@ pub struct Inkling2Session {
     /// the session's copies).
     pub(crate) checkpoints: Vec<std::sync::Arc<Checkpoint>>,
     /// The earliest position [`Inkling2Session::truncate`] may go back to: a restored
-    /// checkpoint's (the rings and windows hold nothing older).
+    /// checkpoint's, or [`ROLLBACK`] before the furthest position a pass reached since (the
+    /// rings and windows hold nothing older).
     pub(crate) floor: usize,
 }
 
@@ -1592,6 +1593,12 @@ impl Inkling2Session {
             );
         }
         self.checkpoints.retain(|c| c.pos <= len);
+        // The rings hold the positions up to `ROLLBACK` before the furthest one run, not the
+        // current one's: a second cut back before the next pass gets there goes no further
+        // back than the first could (209 to 168, then 168 to 112 read rows that 145 to 209 had
+        // written over: a prompt read beside other requests, then cut back for the next turn
+        // and run again from its checkpoint, took the wrong states).
+        self.floor = self.floor.max(self.pos.saturating_sub(ROLLBACK));
         if let Some(d) = &mut self.dev {
             if !d.0.truncate(self.pos, len) {
                 bail!("Inkling-2: this device's sessions cannot go back to an earlier position");
@@ -5051,6 +5058,34 @@ mod tests {
                 checkpoint_matches_fresh(m, pass);
             }
         }
+    }
+
+    /// Two cuts back in a row, the second within [`ROLLBACK`] of where the first left the
+    /// session but not of the furthest position run (190 to 160, then 100): the rings no
+    /// longer hold the rows before 126, so the second goes to the checkpoint of 100, and the
+    /// logits from there are a fresh session's, bit for bit (a prompt read beside other
+    /// requests, then cut back for the next turn and run again from its checkpoint, took rows
+    /// that had been written over).
+    #[test]
+    fn second_cut_back_goes_no_further_than_the_rings() {
+        let m = tiny_model("cut-twice", KvCache::F32, false);
+        let (c, past) = (100, 90);
+        let first = tokens(c + past, 0);
+        let next = tokens(30, 3);
+        let mut a = m.new_session();
+        run(m, &mut a, &first[..c], 7);
+        m.checkpoint(&mut a, 2);
+        run(m, &mut a, &first[c..], 7);
+        m.cut_to(&mut a, c + 60).unwrap();
+        assert_eq!(m.reachable(&a, c + 30), c + 30);
+        assert_eq!(m.reachable(&a, c + 10), c);
+        assert!(a.truncate(c).is_err());
+        m.cut_to(&mut a, c).unwrap();
+        let got = run(m, &mut a, &next, 7);
+        let mut b = m.new_session();
+        run(m, &mut b, &first[..c], 7);
+        let want = run(m, &mut b, &next, 7);
+        assert_eq!(bits(&got), bits(&want));
     }
 
     /// The same on the accelerator, when there is one (Metal; skipped otherwise).
