@@ -4764,6 +4764,126 @@ fn glimmer_drafts_concurrent_chats_match_alone() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Each conversation's two replies (token ids) from the server `s` and its model `model`, four
+/// conversations sharing a system prompt: the first turns at once, each started 30 ms after
+/// the one before while those before it decode (`at_once`), or one by one; the second turns
+/// one by one after them.
+fn four_chats(s: &http::Running, model: &str, at_once: bool, max_tokens: usize) -> Vec<[Value; 2]> {
+    let addr = s.addr();
+    let model = model.to_string();
+    let system = json!({"role": "system", "content": "You answer briefly. ".repeat(4)});
+    let prompts: Vec<String> = (0..4)
+        .map(|i| format!("Request {i}. {} Tell me about it.", "The river and the lantern. ".repeat(4 * i + 1)))
+        .collect();
+    let ask = move |messages: Value| {
+        let req = json!({"model": model, "messages": messages, "temperature": 0, "max_tokens": max_tokens, "return_token_ids": true});
+        let (st, body) = request(addr, "POST", "/v1/chat/completions", &req.to_string());
+        assert_eq!(st, 200, "{body}");
+        let v = json_of(&body);
+        (v["choices"][0]["token_ids"].clone(), v["choices"][0]["message"]["content"].clone())
+    };
+    let first = |p: &str| json!([system.clone(), {"role": "user", "content": p}]);
+    let firsts: Vec<(Value, Value)> = if at_once {
+        let hs: Vec<_> = prompts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let (ask, m) = (ask.clone(), first(p));
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(30 * i as u64));
+                    ask(m)
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    } else {
+        prompts.iter().map(|p| ask(first(p))).collect()
+    };
+    prompts
+        .iter()
+        .zip(firsts)
+        .map(|(p, (ids, text))| {
+            let next = json!([system.clone(), {"role": "user", "content": p}, {"role": "assistant", "content": text},
+                {"role": "user", "content": "And tomorrow?"}]);
+            [ids, ask(next).0]
+        })
+        .collect()
+}
+
+/// [`four_chats`] on `models` (with `{parallel}` for the requests at once) at `parallel=4`, its
+/// first turns at once, against `parallel=1`: every reply the same, each model's prompts read
+/// beside the others' without the drafter's features at least once
+/// ([`oxinfer::dspark::plain_prompt_passes`]; the next turn's prompt runs them again).
+fn drafts_under_load_match_alone(models: &str, names: &[&str], max_tokens: usize) {
+    let s = serve(&models.replace("{parallel}", "4"));
+    let together: Vec<_> = names
+        .iter()
+        .map(|n| {
+            let before = oxinfer::dspark::plain_prompt_passes();
+            let r = four_chats(&s, n, true, max_tokens);
+            let passes = oxinfer::dspark::plain_prompt_passes() - before;
+            // (`OXINFER_DRAFT_PLAIN_PROMPTS=0`: the features computed, as before.)
+            let on = std::env::var("OXINFER_DRAFT_PLAIN_PROMPTS").map_or(true, |v| v != "0");
+            assert!(passes > 0 || !on, "{n}: no prompt read without the drafter's features");
+            r
+        })
+        .collect();
+    s.stop().unwrap();
+    let s = serve(&models.replace("{parallel}", "1"));
+    let alone: Vec<_> = names.iter().map(|n| four_chats(&s, n, false, max_tokens)).collect();
+    s.stop().unwrap();
+    for ((n, t), a) in names.iter().zip(&together).zip(&alone) {
+        for (i, (t, a)) in t.iter().zip(a).enumerate() {
+            for turn in 0..2 {
+                assert!(
+                    a[turn].as_array().is_some_and(|x| !x.is_empty()),
+                    "{n}, request {i}, turn {turn}: {}",
+                    a[turn]
+                );
+                assert_eq!(t[turn], a[turn], "{n}, request {i}, turn {turn}");
+            }
+        }
+    }
+}
+
+/// The tiny Qwen3.5 with a DSpark draft and with its MTP head: prompts that arrive while other
+/// requests decode are read without the drafter's features (DSpark) or the layer's rows (MTP),
+/// from a checkpoint of where they start, and every reply is the one it gets alone, the next
+/// turn's too, whose prompt goes back there and runs them again before it drafts.
+#[test]
+fn qwen_prompts_under_load_skip_the_drafters() {
+    let dir = oxinfer::testdir::path("q35-server-plain-prompts");
+    let _ = std::fs::remove_dir_all(&dir);
+    oxinfer::qwen::tiny::write(&dir, false, true).unwrap();
+    let draft = dir.join("dspark-draft");
+    oxinfer::qwen::tiny::write_draft(&draft, 11).unwrap();
+    let models = format!(
+        "model=draft={0},device=cpu,mtp=off,draft={1},draft_fixed=on,draft_device=cpu,parallel={{parallel}}; \
+         model=mtp={0},device=cpu,mtp=on,draft=none,parallel={{parallel}}",
+        dir.display(),
+        draft.display()
+    );
+    drafts_under_load_match_alone(&models, &["draft", "mtp"], 40);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// [`qwen_prompts_under_load_skip_the_drafters`] for Inkling-2 and its MTP drafter (the tiny
+/// checkpoint's `mtp.safetensors`): the session goes back through a checkpoint of where the
+/// prompt read without the features starts.
+#[test]
+fn inkling_prompts_under_load_skip_the_drafter() {
+    let dir = oxinfer::testdir::path("ink-server-plain-prompts");
+    let _ = std::fs::remove_dir_all(&dir);
+    oxinfer::inkling::tiny::write_tiny(&dir, 5).unwrap();
+    oxinfer::inkling::tiny::write_tiny_mtp(&dir, 9, &[0, 2]).unwrap();
+    let models = format!(
+        "model=ink={},device=cpu,mtp=on,draft_fixed=on,draft_device=cpu,parallel={{parallel}}",
+        dir.display()
+    );
+    drafts_under_load_match_alone(&models, &["ink"], 40);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// Replaces `dir/adapter` with a new PEFT folder the way a trainer does: written beside it, then
 /// renamed into place.
 fn put_adapter(profile: &std::path::Path, seed: u64) {
