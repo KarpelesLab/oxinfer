@@ -4693,7 +4693,7 @@ fn qwen_drafts_concurrent_chats_match_alone() {
 #[test]
 fn glimmer_drafts_concurrent_chats_match_alone() {
     use oxinfer::glimmer::tiny;
-    let dir = oxinfer::testdir::path("glimmer-server-parallel");
+    let dir = oxinfer::testdir::path("glimmer-server-drafts");
     let _ = std::fs::remove_dir_all(&dir);
     tiny::write_tiny(&dir, &tiny::tiny_config(tiny::TINY_VOCAB, json!({}))).unwrap();
     let draft = dir.join("dspark-draft");
