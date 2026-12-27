@@ -5019,6 +5019,14 @@ impl<'m, M: Target> DsparkDecoder<'m, M> {
     }
 }
 
+/// Whether a server's prompt read beside other requests skips the draft's features
+/// ([`DsparkDecoder::prefill_plain`]); `OXINFER_DRAFT_PLAIN_PROMPTS=0` computes them as before
+/// (for comparisons).
+pub fn plain_prompts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_DRAFT_PLAIN_PROMPTS").map_or(true, |v| v != "0"))
+}
+
 /// Debug (`OXINFER_SPEC_SWEEP`): rounds verify 0, 1, ... up to the most drafts in turn, every
 /// draft of a round verified, to measure verification costs by length (with
 /// `OXINFER_DEBUG_DRAFT`, which prints each round's).

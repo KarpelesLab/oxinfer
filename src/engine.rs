@@ -2070,7 +2070,9 @@ impl Lm {
             Lm::QwenDspark { dec } => drop(dec.prefill_mm(ids, chunk, over)),
             // (Read beside other requests: its reply decodes plainly with theirs, and the draft's
             // features wait for a prompt that drafts, see `Engine`'s replies.)
-            Lm::GemmaDspark { dec } if over.is_empty() && crate::batch::contended() => drop(dec.prefill_plain(ids, chunk)),
+            Lm::GemmaDspark { dec } if over.is_empty() && crate::dspark::plain_prompts() && crate::batch::contended() => {
+                drop(dec.prefill_plain(ids, chunk))
+            }
             Lm::GemmaDspark { dec } => drop(dec.prefill_mm(ids, chunk, over)),
             Lm::Inkling2 { model, sess } => drop(generate::prefill(*model, sess, ids, chunk, over)),
             Lm::DeepSeek4 { model, sess } => drop(generate::prefill(*model, sess, ids, chunk, over)),
@@ -6477,7 +6479,7 @@ impl PendingTurn {
                 // the target alone, without the draft's features (which the next prompt that
                 // drafts computes, `DsparkDecoder::prefill_plain`), its last token a row of their
                 // next step.
-                let (logits, _row) = if overrides.is_empty() && crate::batch::contended() {
+                let (logits, _row) = if overrides.is_empty() && crate::dspark::plain_prompts() && crate::batch::contended() {
                     match dec.prompt_row_plain(&ids) {
                         Some(r) => r,
                         None => (dec.prefill_plain(&ids, chunk), None),
