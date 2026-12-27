@@ -803,13 +803,9 @@ extern "C" __global__ void __launch_bounds__(256) dq4a_fix(const float* s, float
 // after plane p - 1) and (d, sum of the block's values) per block of 32 (plane p `ds` pairs after
 // plane p - 1; the sum in each); grid ((n / 32) / 8, rows), 256 threads.
 #define Q4A_PLANES 3
-extern "C" __global__ void __launch_bounds__(256) dq8a_x(const float* x, unsigned int n, unsigned int xs, unsigned char* xq, float2* xd,
-                                                         unsigned int np, size_t qs, size_t ds) {
-    const float* r = x + (size_t)blockIdx.y * xs;
-    unsigned int lane = threadIdx.x & 31, nb = n / 32;
-    unsigned int b = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-    if (b >= nb) return;
-    float v = r[32 * b + lane];
+// A warp's 32 values (v, lane `lane`) as `dq8a_x` rounds a block: its np planes' 32 bytes at q
+// (plane p qs bytes after plane p - 1), their (d, sum of the values) at *d (ds pairs apart).
+__device__ __forceinline__ void dq8a_round32(float v, unsigned int lane, unsigned char* q, float2* d, unsigned int np, size_t qs, size_t ds) {
     float sx = warp_sum(v);
     for (unsigned int p = 0; p < np; p++) {
         float amax = warp_max(fabsf(v));
@@ -818,12 +814,43 @@ extern "C" __global__ void __launch_bounds__(256) dq8a_x(const float* x, unsigne
         unsigned int by = (unsigned int)(qi & 255) << (8 * (lane & 3));
         by |= __shfl_xor_sync(0xffffffffu, by, 1);
         by |= __shfl_xor_sync(0xffffffffu, by, 2);
-        if ((lane & 3) == 0) ((unsigned int*)(xq + p * qs + (size_t)blockIdx.y * n + 32 * b))[lane >> 2] = by;
-        float d = __fdiv_rn(amax, 127.f);
-        if (lane == 0) xd[p * ds + (size_t)blockIdx.y * nb + b] = make_float2(d, sx);
+        if ((lane & 3) == 0) ((unsigned int*)(q + p * qs))[lane >> 2] = by;
+        float dd = __fdiv_rn(amax, 127.f);
+        if (lane == 0) d[p * ds] = make_float2(dd, sx);
         // (Not fused: the residual of the value the plane stands for, d q rounded to f32.)
-        v = __fsub_rn(v, __fmul_rn(d, (float)qi));
+        v = __fsub_rn(v, __fmul_rn(dd, (float)qi));
     }
+}
+extern "C" __global__ void __launch_bounds__(256) dq8a_x(const float* x, unsigned int n, unsigned int xs, unsigned char* xq, float2* xd,
+                                                         unsigned int np, size_t qs, size_t ds) {
+    PDL_GO();
+    PDL_WAIT();
+    const float* r = x + (size_t)blockIdx.y * xs;
+    unsigned int lane = threadIdx.x & 31, nb = n / 32;
+    unsigned int b = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (b >= nb) return;
+    dq8a_round32(r[32 * b + lane], lane, xq + (size_t)blockIdx.y * n + 32 * b, xd + (size_t)blockIdx.y * nb + b, np, qs, ds);
+}
+// `dnorm_q8` for the affine Q4 matvecs (`dnorm_q8a`): the norm's rows rounded as `dq8a_x` rounds
+// them, in np planes, in the same launch (its values the norm's, the rounding's operations
+// `dq8a_x`'s).
+extern "C" __global__ void dnorm_q8a(const float* x, float* out, const float* w, DNP p, unsigned int xts, unsigned int ots,
+                                     unsigned char* xq, float2* xd, unsigned int np, size_t qs, size_t ds) {
+    PDL_GO();
+    PDL_WAIT();
+    __shared__ float red[32];
+    const float* xr = x + (size_t)blockIdx.y * xts;
+    float* o = out + (size_t)blockIdx.y * ots;
+    float s = dsq_sum(xr, p.n, p.pre);
+    float k = rsqrtf(dblock_sum(s, red) / (float)p.n + p.eps);
+    unsigned int lane = threadIdx.x & 31, nb = p.n / 32;
+    unsigned int b = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (b >= nb) return;
+    unsigned int i = 32 * b + lane;
+    float v = xr[i] * p.pre * k;
+    if (p.has_w) v *= w[i];
+    o[i] = v;
+    dq8a_round32(v, lane, xq + (size_t)blockIdx.y * p.n + 32 * b, xd + (size_t)blockIdx.y * nb + b, np, qs, ds);
 }
 // One block of 32 of an affine Q4 row: its codes less 8 as int8 (four a word, in the values'
 // order), its scale and its group's offset term.
@@ -857,10 +884,11 @@ struct WQ4A {
 #ifndef Q4AT_ROWS
 #define Q4AT_ROWS 2
 #endif
+// (bx: the block's place among the matrix's; the kernels of three matrices give each its blocks.)
 template <bool PAIR, int NT, int RW>
 __device__ __forceinline__ void dmvq_q4a_body(DW w, DW w2, const unsigned char* xq, const float2* xd, float* y, unsigned int n_in,
                                               unsigned int n_out, unsigned int ys, unsigned int mode, unsigned int nt, unsigned int np,
-                                              size_t qs, size_t ds) {
+                                              size_t qs, size_t ds, unsigned int bx) {
     if constexpr (NT == 1) {
         xq += (size_t)blockIdx.y * n_in;
         xd += (size_t)blockIdx.y * (n_in / 32);
@@ -868,8 +896,16 @@ __device__ __forceinline__ void dmvq_q4a_body(DW w, DW w2, const unsigned char* 
     }
     const size_t tq = n_in, td = n_in / 32;
     unsigned int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    unsigned int r0 = (blockIdx.x * (blockDim.x >> 5) + warp) * RW;
+    unsigned int r0 = (bx * (blockDim.x >> 5) + warp) * RW;
     bool live = r0 < n_out;
+    if (live) {
+        // The warp's rows (their codes) asked into L2 while the grids before this one end (on a
+        // discrete card: `pdl_kernels`; weights: nothing before them writes them).
+        size_t rb = n_in / 2, nr = min((unsigned int)RW, n_out - r0);
+        dprefetch(w.q + r0 * rb, nr * rb, lane);
+        if (PAIR) dprefetch(w2.q + r0 * rb, nr * rb, lane);
+    }
+    PDL_WAIT();
     if (NT == 1 && !live) return;
     unsigned int nb = n_in / 32;
     float a[2][RW][NT];
@@ -952,10 +988,35 @@ __device__ __forceinline__ void dmvq_q4a_body(DW w, DW w2, const unsigned char* 
                                                            unsigned int n_in, unsigned int n_out, unsigned int ys,               \
                                                            unsigned int mode, unsigned int nt, unsigned int np, size_t qs,      \
                                                            size_t ds) {                                                          \
-        dmvq_q4a_body<PAIR, NT, RW>(w, w2, xq, xd, y, n_in, n_out, ys, mode, nt, np, qs, ds);                                   \
+        PDL_GO();                                                                                                                \
+        dmvq_q4a_body<PAIR, NT, RW>(w, w2, xq, xd, y, n_in, n_out, ys, mode, nt, np, qs, ds, blockIdx.x);                       \
     }
-DMVQ_Q4A(dmvq_q4a, false, 1, 1) DMVQ_Q4A(dmvqp_q4a, true, 1, 1) DMVQ_Q4A(dmvqt_q4a, false, 8, Q4AT_ROWS)
+// Rows a warp of the one-token kernels (`q4a1_rows` in `cuda_decode.rs`): each row's sums are the
+// same whatever it is.
+#ifndef Q4A1_ROWS
+#define Q4A1_ROWS 1
+#endif
+DMVQ_Q4A(dmvq_q4a, false, 1, Q4A1_ROWS) DMVQ_Q4A(dmvqp_q4a, true, 1, Q4A1_ROWS) DMVQ_Q4A(dmvqt_q4a, false, 8, Q4AT_ROWS)
 DMVQ_Q4A(dmvqpt_q4a, true, 8, Q4AT_ROWS)
+// Up to three matvecs over one x in one launch (`dmvq3_q4a`, sweeps `dmvq3t_q4a`: the q / k / v of
+// a layer, stores): the grid's blocks are the three's blocks in turn (n2 0: two), each block's
+// sums its own launch's.
+#define DMVQ3_Q4A(NAME, NT, RW)                                                                                                  \
+    extern "C" __global__ void __launch_bounds__(256) NAME(DW w0, DW w1, DW w2, const unsigned char* xq, const float2* xd,       \
+                                                           float* y0, float* y1, float* y2, unsigned int n_in, unsigned int n0,  \
+                                                           unsigned int n1, unsigned int n2, unsigned int ys0, unsigned int ys1, \
+                                                           unsigned int ys2, unsigned int nt, unsigned int np, size_t qs,       \
+                                                           size_t ds) {                                                          \
+        PDL_GO();                                                                                                                \
+        unsigned int rpb = (blockDim.x >> 5) * RW, b0 = (n0 + rpb - 1) / rpb, b1 = (n1 + rpb - 1) / rpb, b = blockIdx.x;        \
+        if (b < b0)                                                                                                              \
+            dmvq_q4a_body<false, NT, RW>(w0, w0, xq, xd, y0, n_in, n0, ys0, 0, nt, np, qs, ds, b);                               \
+        else if (b < b0 + b1)                                                                                                    \
+            dmvq_q4a_body<false, NT, RW>(w1, w1, xq, xd, y1, n_in, n1, ys1, 0, nt, np, qs, ds, b - b0);                          \
+        else                                                                                                                     \
+            dmvq_q4a_body<false, NT, RW>(w2, w2, xq, xd, y2, n_in, n2, ys2, 0, nt, np, qs, ds, b - b0 - b1);                     \
+    }
+DMVQ3_Q4A(dmvq3_q4a, 1, Q4A1_ROWS) DMVQ3_Q4A(dmvq3t_q4a, 8, Q4AT_ROWS)
 
 // ---- Attention inputs of the token: blocks nh query heads, then nkv key heads, then nkv value
 // heads, a thread per dimension. Keys and values go to the caches at sp[0] and to kout / vout.

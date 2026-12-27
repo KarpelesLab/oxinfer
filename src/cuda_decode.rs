@@ -303,12 +303,35 @@ type F = *mut c_void;
 /// Rows a warp of the affine Q4 sweeps (`Q4AT_ROWS` in `cuda_decode.cu`).
 const Q4AT_ROWS: u32 = 2;
 
+/// Rows a warp of the affine Q4 one-token matvecs (`dmvq_q4a`, `dmvqp_q4a`, `dmvq3_q4a`:
+/// `Q4A1_ROWS` in `cuda_decode.cu`, defined from this); each row's sums are the same whatever it
+/// is. `OXINFER_CUDA_Q4A_ROWS` (1 to 4) sets it.
+pub(super) fn q4a1_rows() -> u32 {
+    static R: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *R.get_or_init(|| {
+        std::env::var("OXINFER_CUDA_Q4A_ROWS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .map_or(Q4A1_ROWS, |r: u32| r.clamp(1, 4))
+    })
+}
+
+/// The default of [`q4a1_rows`].
+const Q4A1_ROWS: u32 = 1;
+
 /// Whether decode plans take affine Q4 matrices (the INT4 releases') on int8 rows of x
 /// ([`COp::Mq4a`]) rather than on the f32 matvec (`dmv_q4a`); `OXINFER_CUDA_Q4A_I8=0` keeps the
 /// latter.
 fn q4a_i8_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("OXINFER_CUDA_Q4A_I8").map_or(true, |v| v != "0"))
+}
+
+/// Whether the affine Q4 matvecs' stores over one x (q / k / v) take one launch ([`COp::Mq4a3`]:
+/// `dmvq3_q4a`, `dmvq3t_q4a`, each row's sums the same); `OXINFER_CUDA_Q4A3=0` launches each.
+fn q4a3_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_CUDA_Q4A3").map_or(true, |v| v != "0"))
 }
 
 /// The int8 planes of x for the affine Q4 matvecs of `g`'s plans ([`COp::Mq4a`]): the CPU's
@@ -337,7 +360,7 @@ impl COp {
         match self {
             COp::Mv { fk: Some(_), .. } => "matvec",
             COp::Mv { .. } => "matvec-1",
-            COp::Mq4a { .. } => "matvec-q4a",
+            COp::Mq4a { .. } | COp::Mq4a3 { .. } => "matvec-q4a",
             COp::Gmv { .. } | COp::Gmv3 { .. } => "matvec-ggml",
             COp::Topk { .. } => "topk",
             COp::Experts { .. } => "experts",
@@ -373,6 +396,7 @@ impl COp {
             COp::Gmv3 { n, n_in, .. } => format!("matvec-ggml {} + {} + {} x {n_in}", n[0], n[1], n[2]),
             COp::Mv { n_out, n_in, mode, .. } => format!("matvec {n_out} x {n_in}, mode {mode}"),
             COp::Mq4a { n_out, n_in, mode, .. } => format!("matvec-q4a {n_out} x {n_in}, mode {mode}"),
+            COp::Mq4a3 { n, n_in, .. } => format!("matvec-q4a {} + {} + {} x {n_in}", n[0], n[1], n[2]),
             COp::Ew { kind, n, .. } => format!("ew kind {kind} of {n}"),
             _ => self.kind().to_string(),
         }
@@ -413,6 +437,18 @@ enum COp {
         n_out: u32,
         n_in: u32,
         mode: u32,
+    },
+    /// Two or three [`COp::Mq4a`] stores over one x in one launch (decode plans: q / k / v;
+    /// `dmvq3_q4a`, sweeps `dmvq3t_q4a`, each matrix's sums its own launch's; `n[2]` 0: two).
+    Mq4a3 {
+        quant: F,
+        f: [F; 2],
+        np: u32,
+        w: [Dw; 3],
+        x: P,
+        y: [P; 3],
+        n: [u32; 3],
+        n_in: u32,
     },
     /// A matvec over a ggml block format (`mv_K`): mode 0 stores, 1 adds; every token of the step
     /// in one launch. `fg`: the GEMM (`gemmi_K`) prefill plans take instead.
@@ -765,6 +801,7 @@ impl COp {
             COp::Mv { w, w2, .. } | COp::Mq4a { w, w2, .. } => vec![w.q, w.s, w.o, w2.q, w2.s, w2.o],
             COp::Gmv { w, w2, .. } => wg(w).into_iter().chain(w2.iter().flat_map(wg)).collect(),
             COp::Gmv3 { w, .. } => w.iter().flat_map(wg).collect(),
+            COp::Mq4a3 { w, .. } => w.iter().flat_map(|w| [w.q, w.s, w.o]).collect(),
             COp::QaFix { off, .. } => vec![*off],
             _ => Vec::new(),
         };
@@ -776,6 +813,12 @@ impl COp {
         match self {
             COp::Mv { w, x, y, gate, .. } => vec![&mut w.q, &mut x.a, &mut y.a, &mut gate.a],
             COp::Mq4a { w, x, y, .. } => vec![&mut w.q, &mut x.a, &mut y.a],
+            COp::Mq4a3 {
+                w: [w0, w1, w2],
+                x,
+                y: [a, b, c],
+                ..
+            } => vec![&mut w0.q, &mut w1.q, &mut w2.q, &mut x.a, &mut a.a, &mut b.a, &mut c.a],
             COp::Gmv { x, y, .. } => vec![&mut x.a, &mut y.a],
             COp::Gmv3 { x, y: [a, b, c], .. } => vec![&mut x.a, &mut a.a, &mut b.a, &mut c.a],
             COp::Topk { logits, sel, scale, .. } => vec![&mut logits.a, &mut sel.a, &mut scale.a],
@@ -924,6 +967,8 @@ pub(super) struct CudaPlan<'b> {
     /// `dnorm_q8`: a norm and the int8 rounding of its row for the matvec after it in one
     /// launch ([`CudaPlan::launch_norm_q8`]; null without `q8x` or with `OXINFER_CUDA_NORM_Q8=0`).
     norm_q8: F,
+    /// `dnorm_q8a`: the same for an affine Q4 matvec after it ([`COp::Mq4a`], `dq8a_x`'s rounding).
+    norm_q8a: F,
     /// The planes of the int8 rows ([`act_planes`]), and how far apart the planes of x's rows
     /// are: bytes, and pairs of scales (`dq8_p`).
     planes: u32,
@@ -3111,6 +3156,7 @@ pub(super) fn pdl_kernels(integrated: bool) -> Vec<String> {
         "dnorm",
         "dnorm_rt",
         "dnorm_q8",
+        "dnorm_q8a",
         "dqk_rope",
         "dattn_combine",
         "dattn_combine_q8",
@@ -3132,6 +3178,13 @@ pub(super) fn pdl_kernels(integrated: bool) -> Vec<String> {
                 "dmv_q4a",
                 "dmv_f32",
                 "dmv_f32_t",
+                "dq8a_x",
+                "dmvq_q4a",
+                "dmvqp_q4a",
+                "dmvqt_q4a",
+                "dmvqpt_q4a",
+                "dmvq3_q4a",
+                "dmvq3t_q4a",
             ]
             .map(String::from),
         );
@@ -4196,6 +4249,51 @@ impl CudaBackend {
                         if name == "q4a" && q8 && mode < 4 && q4a_i8_on() {
                             gemm_in_max = gemm_in_max.max(n_in);
                             q4a_np = q4a_planes(g);
+                            // A store after one over the same x (q / k / v): one launch for up to
+                            // three (`Mq4a3`), not across the head.
+                            let (xp, yp, ni, no) = (byte(x), byte(y), n_in as u32, n_out as u32);
+                            let same = |a: &P| a.a == xp.a && a.ts == xp.ts;
+                            if mode == 0 && q4a3_on() && head_from != ops.len() {
+                                match ops.last_mut() {
+                                    Some(&mut COp::Mq4a {
+                                        quant,
+                                        np,
+                                        w: w0,
+                                        x: x0,
+                                        y: y0,
+                                        n_out: n0,
+                                        n_in: i0,
+                                        mode: 0,
+                                        ..
+                                    }) if same(&x0) && i0 == ni && y0.a != xp.a => {
+                                        *ops.last_mut().unwrap() = COp::Mq4a3 {
+                                            quant,
+                                            f: [self.func("dmvq3_q4a")?, self.func("dmvq3t_q4a")?],
+                                            np,
+                                            w: [w0, Dw::of(cw), Dw::default()],
+                                            x: x0,
+                                            y: [y0, yp, P::default()],
+                                            n: [n0, no, 0],
+                                            n_in: ni,
+                                        };
+                                        continue;
+                                    }
+                                    Some(COp::Mq4a3 {
+                                        w: ws,
+                                        x: x0,
+                                        y: ys,
+                                        n,
+                                        n_in: i0,
+                                        ..
+                                    }) if same(x0) && *i0 == ni && n[2] == 0 && ys[1].a != xp.a => {
+                                        ws[2] = Dw::of(cw);
+                                        ys[2] = yp;
+                                        n[2] = no;
+                                        continue;
+                                    }
+                                    _ => {}
+                                }
+                            }
                             ops.push(COp::Mq4a {
                                 np: q4a_np as u32,
                                 quant: self.func("dq8a_x")?,
@@ -5851,6 +5949,11 @@ impl CudaBackend {
             } else {
                 std::ptr::null_mut()
             },
+            norm_q8a: if q8 && norm_q8_on() {
+                self.func("dnorm_q8a").unwrap_or(std::ptr::null_mut())
+            } else {
+                std::ptr::null_mut()
+            },
             planes: planes as u32,
             pf_i8,
             q8p: ((gemm_in_max * tokens) as u64, (gemm_in_max / 32 * tokens) as u64),
@@ -6527,7 +6630,7 @@ impl CudaPlan<'_> {
             COp::Gmv3 { k, w, x, y, n, n_in } => {
                 self.launch_gmv3(&k, w, x.at(j), 1, [y[0].at(j), y[1].at(j), y[2].at(j)], [0; 3], n, n_in, 1)
             }
-            COp::Mq4a { .. } => self.launch_mq4a(op, j, 1),
+            COp::Mq4a { .. } | COp::Mq4a3 { .. } => self.launch_mq4a(op, j, 1),
             COp::Gmv {
                 k,
                 w,
@@ -8240,7 +8343,29 @@ impl CudaPlan<'_> {
         else {
             return None;
         };
-        if self.norm_q8.is_null() || self.pf.is_some() || self.planes != 1 || p.add != 0 || p.n % 32 != 0 || threads % 32 != 0 {
+        if self.pf.is_some() || self.planes != 1 || p.add != 0 || p.n % 32 != 0 || threads % 32 != 0 {
+            return None;
+        }
+        // (An affine Q4 matvec after it: its rows as `dq8a_x` rounds them, `dnorm_q8a`.)
+        if let COp::Mq4a { x: xn, n_in, np, .. } | COp::Mq4a3 { x: xn, n_in, np, .. } = *self.ops.get(self.cur_op.get() + 1)? {
+            if self.norm_q8a.is_null() || n_in != p.n || xn != out {
+                return None;
+            }
+            let tt = t as u32;
+            let (xts, ots) = ((x.ts / 4) as u32, (out.ts / 4) as u32);
+            // (Keyed as `launch_mq4a` keys its rows.)
+            self.q8_last.set((out.a, if t == 1 { 1 } else { ots } | 1 << 31, n_in, tt));
+            self.q8_y.set(false);
+            let ((xq, xd), (qs, ds)) = (self.q8x, self.q8p);
+            let (xa, oa, wa, f) = (x.a, out.a, w.a, self.norm_q8a);
+            return Some(self.be.launch(
+                f,
+                ((p.n / 32).div_ceil(threads / 32), tt),
+                threads,
+                &mut args![xa, oa, wa, p, xts, ots, xq, xd, np, qs, ds],
+            ));
+        }
+        if self.norm_q8.is_null() {
             return None;
         }
         let (n_in, k, xn) = match self.ops.get(self.cur_op.get() + 1)? {
@@ -8295,6 +8420,19 @@ impl CudaPlan<'_> {
     /// int8 rows (once for the matvecs over the same rows in a row: q / k / v), then a grid row
     /// per token for one, sweeps of up to `MVQT` for more.
     fn launch_mq4a(&self, op: &COp, j: usize, t: usize) -> bool {
+        if let COp::Mq4a3 {
+            quant,
+            f,
+            np,
+            w,
+            x,
+            y,
+            n,
+            n_in,
+        } = *op
+        {
+            return self.launch_mq4a3(quant, f, np, w, x, y, n, n_in, j, t);
+        }
         let COp::Mq4a {
             quant,
             f,
@@ -8341,8 +8479,8 @@ impl CudaPlan<'_> {
                 ya + 4 * (j0 * ys) as u64,
             );
             let (k, r) = match (pair, sweep) {
-                (false, false) => (f[0], 1),
-                (true, false) => (f[1], 1),
+                (false, false) => (f[0], q4a1_rows()),
+                (true, false) => (f[1], q4a1_rows()),
                 (false, true) => (f[2], Q4AT_ROWS),
                 (true, true) => (f[3], Q4AT_ROWS),
             };
@@ -8352,6 +8490,50 @@ impl CudaPlan<'_> {
                 grid,
                 32 * rows,
                 &mut args![w, w2, xq, xd, y, n_in, n_out, ys, mode, nt, np, qs, ds],
+            )
+        })
+    }
+
+    /// [`COp::Mq4a3`] over `t` tokens from token `j`: as [`Self::launch_mq4a`], the three
+    /// matrices' blocks in one grid.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_mq4a3(&self, quant: F, f: [F; 2], np: u32, w: [Dw; 3], x: P, y: [P; 3], n: [u32; 3], n_in: u32, j: usize, t: usize) -> bool {
+        let be = self.be;
+        let xa = x.at(j);
+        let xs = if t > 1 { (x.ts / 4) as u32 } else { 1 };
+        let ys: [u32; 3] = std::array::from_fn(|i| if t > 1 { (y[i].ts / 4) as u32 } else { 0 });
+        let ((xq, xd), (qs, ds)) = (self.q8x, self.q8p);
+        let tt = t as u32;
+        let key = (xa, xs | 1 << 31, n_in, tt);
+        if self.q8_last.get() != key
+            && !be.launch(
+                quant,
+                ((n_in / 32).div_ceil(8), tt),
+                256,
+                &mut args![xa, n_in, xs, xq, xd, np, qs, ds],
+            )
+        {
+            return false;
+        }
+        self.q8_last.set(key);
+        self.q8_y.set(false);
+        let rows = 8u32;
+        let sweep = t > 1 && mvqt_on();
+        let step = if sweep { super::MVQT } else { tt };
+        let (k, r) = if sweep { (f[1], Q4AT_ROWS) } else { (f[0], q4a1_rows()) };
+        let blocks: u32 = n.iter().map(|&m| m.div_ceil(rows * r)).sum();
+        let [w0, w1, w2] = w;
+        (0..tt).step_by(step as usize).all(|j0| {
+            let nt = if sweep { (tt - j0).min(step) } else { 1u32 };
+            let (xq, xd) = (xq + (j0 * n_in) as u64, xd + (j0 * (n_in / 32) * 8) as u64);
+            let at = |i: usize| y[i].at(j) + 4 * (j0 * ys[i]) as u64;
+            let (y0, y1, y2) = (at(0), at(1), at(2));
+            let ([n0, n1, n2], [s0, s1, s2]) = (n, ys);
+            be.launch(
+                k,
+                (blocks, if sweep { 1 } else { tt }),
+                32 * rows,
+                &mut args![w0, w1, w2, xq, xd, y0, y1, y2, n_in, n0, n1, n2, s0, s1, s2, nt, np, qs, ds],
             )
         })
     }
@@ -8561,7 +8743,7 @@ impl CudaPlan<'_> {
             return ok;
         }
         match *op {
-            COp::Mq4a { .. } if t > 1 => return self.launch_mq4a(op, 0, t),
+            COp::Mq4a { .. } | COp::Mq4a3 { .. } if t > 1 => return self.launch_mq4a(op, 0, t),
             COp::Mv {
                 fk: Some(fk),
                 w,
@@ -9053,7 +9235,7 @@ impl CudaPlan<'_> {
         self.q8_made.set(false);
         if !matches!(
             self.ops[i],
-            COp::Gmv { .. } | COp::Gmv3 { .. } | COp::GExperts { .. } | COp::Mq4a { .. }
+            COp::Gmv { .. } | COp::Gmv3 { .. } | COp::GExperts { .. } | COp::Mq4a { .. } | COp::Mq4a3 { .. }
         ) {
             self.q8_last.set(Default::default());
             self.q8_y.set(false);
@@ -9073,7 +9255,7 @@ impl CudaPlan<'_> {
     fn after_op(&self, op: &COp, t: usize) {
         let outs: [(P, u32); 3] = match *op {
             COp::Gmv { y, n_out, .. } | COp::Mq4a { y, n_out, .. } => [(y, n_out), Default::default(), Default::default()],
-            COp::Gmv3 { y, n, .. } => [(y[0], n[0]), (y[1], n[1]), (y[2], n[2])],
+            COp::Gmv3 { y, n, .. } | COp::Mq4a3 { y, n, .. } => [(y[0], n[0]), (y[1], n[1]), (y[2], n[2])],
             _ => Default::default(),
         };
         for (y, n_out) in outs.into_iter().filter(|o| o.1 > 0) {

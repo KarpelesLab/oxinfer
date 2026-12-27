@@ -2339,7 +2339,11 @@ impl CudaBackend {
             .and_then(|p| std::fs::read_to_string(p).ok())
             .unwrap_or_else(|| decode_src.to_string());
         let image = nvrtc_image(
-            &format!("#define DPREFETCH {}\n{KERNEL_SRC}{decode_src}", (integrated == 0) as u8),
+            &format!(
+                "#define DPREFETCH {}\n#define Q4A1_ROWS {}\n{KERNEL_SRC}{decode_src}",
+                (integrated == 0) as u8,
+                decode::q4a1_rows()
+            ),
             "oxinfer.cu",
             (major, minor),
         )?;
@@ -11535,7 +11539,7 @@ mod tests {
                         &qs as *const _ as *mut c_void,
                         &ds as *const _ as *mut c_void,
                     ];
-                    let rows = 8 * if sweep { 2 } else { 1 };
+                    let rows = 8 * if sweep { 2 } else { super::decode::q4a1_rows() };
                     assert!(be.launch(f(name), (no.div_ceil(rows), if sweep { 1 } else { t as u32 }), 256, &mut a));
                 }
                 let _ = pair;
