@@ -314,24 +314,38 @@ with its DSpark draft: 14 tok/s in all at 2, 4 and 8 requests before, 21, 38 and
 **A prompt that comes beside other requests** decodes plainly too, so whatever its drafter
 computes over it is for nothing: the DSpark draft's features and context pass, the MTP layer's
 rows. Both paths that read it (its parts between the engine's cuts, `Lm::prefill_only`, and its
-last token with the reply) now read it on the target alone, in the passes it is read in with the
-drafter, its last token a row of the other requests' next step: Muse Glimmer's DFlash-2 drafter
-since December 27 ([muse-glimmer.md](muse-glimmer.md#the-default)), and Qwen's DSpark drafts
-(`DsparkDecoder::prefill_plain_checkpointed`), Qwen's MTP head (`MtpDecoder::prefill_plain`) and
-Inkling-2's drafter since December 28. The tokens wait, with those passes, for the session's next
-prompt that drafts, which goes back to where they start and runs them again with the drafter
-before its own (a cut back on Gemma 4 and Qwen3; a checkpoint taken there on Qwen3.5 / 3.6 / 3.8,
-Qwen4 and Inkling-2; where there is no way back the prompt is read with the drafter as before).
-The head the conversations share keeps its features whoever reads it. Until that prompt the
-session takes no prompt checkpoint over the tokens and writes no snapshot (a restored session
-would have no checkpoint to go back to), so the next turn of such a conversation goes back to
-where they start. `OXINFER_DRAFT_PLAIN_PROMPTS=0` reads every prompt with the drafter, as
-before. The first such prompt of a CUDA server builds the target's own prefill plan beside the
-one that captures the features (Qwen3-4B: 291 MB of VRAM, 0.04 s). Not changed: Mistral 5's
+last token with the reply) now leave the drafter's work on it pending: Muse Glimmer's DFlash-2
+drafter since December 27 ([muse-glimmer.md](muse-glimmer.md#the-default)), and Qwen's DSpark
+drafts, Qwen's MTP head and Inkling-2's drafter since December 28
+(`DsparkDecoder::prefill_plain`, `MtpDecoder::prefill_plain`). The target reads the prompt in
+the passes it is read in with the drafter, on the same kernels, and its last token as a row of
+the other requests' next step. Since December 28 (later) those passes keep what the drafter
+reads (the DSpark draft's features; the MTP layer's input, the main model's hidden states) among
+the decoder's pending ones, and the drafter's own pass over them (the draft's context pass, the
+MTP layer's rows) waits for the session's next round or prompt that drafts, which runs it in the
+passes the prompt was read in (the same bits as when read with the drafter) without reading the
+prompt again. Only the last token, read in a batched step that keeps nothing, and the plain
+reply after it run again, from a checkpoint before that token (Qwen3.5 / 3.6 / 3.8, Qwen4,
+Inkling-2) or by a cut back (Gemma 4, Qwen3). So the session takes its prompt checkpoints and
+writes its snapshots over such a prompt as over any, and the next turn of the conversation keeps
+the whole first prompt but its last token, as alone. (From the morning of December 28 the
+target alone read the prompt without them, and the next prompt that drafted went back to where
+it started and read it again: a conversation's next turn kept only what came before it, and
+its snapshots were not written. On the tiny Qwen4 of `tests/gpu_qwen4_reuse.rs`, CUDA, the next
+turn of a conversation read beside three others kept 80 tokens of its 129-token first prompt
+for 128 alone.) Past 32 MB of them (`dspark::DEFER_BYTES`) the pending ones join the drafter at
+once, as when read with it. The head the conversations share keeps its features whoever reads
+it. `OXINFER_DRAFT_PLAIN_PROMPTS=0` reads every prompt with the drafter, as before.
+`tests/plain_prompt_reuse.rs` checks the next turns on the CPU (Qwen3.5's DSpark draft and MTP
+layer with a prompt cache, Qwen4's MTP layer, Inkling-2's drafter). Not changed: Mistral 5's
 MTP head is fed by every pass, the batched steps included (one layer's key, value and indexer
 projections a token), and GLM-5.x's by each of its passes (a whole layer a token), which their
 plain replies do not use either; Mistral Large 4, DeepSeek V4 / V4.1 and Qwen4-Exp's DSpark
 sessions keep their rounds beside other requests (above), and use the features.
+
+The table below was measured with the target reading such a prompt alone, before its pending
+features (above); those passes now also keep the features the draft reads (a copy from the
+prefill plan), not measured again here.
 
 On mizuki's RTX 5080 (December 28; `oxinfer serve --parallel 8 --prompt-cache none`, the model
 with `lookup=0` and its drafter, `draft=none` / `mtp=0` without, or with
