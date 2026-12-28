@@ -183,7 +183,7 @@ that already has decoded frames, such as an oxideav filter, needs only the types
 ```toml
 [dependencies]
 oxinfer = { version = "0.0.4", default-features = false, features = ["oxideav", "hf", "gpu"] }
-oxideav-core = "0.1.41" # the same 0.1 release oxinfer uses, so the types are the same
+oxideav-core = "0.3" # the same 0.3 release oxinfer uses, so the types are the same
 ```
 
 Chat and multimodal prompts take frames next to file paths (each kind after the files of the
