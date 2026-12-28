@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.55](https://github.com/KarpelesLab/oxinfer/compare/v0.0.54...v0.0.55) - 2026-12-28
+
+### Fixed
+
+- *(advisor)* LookAtMyQuant packs decode on Metal and CUDA, at their measured speed
+
+### Other
+
+- *(glimmer)* a prompt read without the features leaves the decoder drafting
+- *(changelog)* 0.0.54 lists the 43 commits its release PR missed
+
 ## [0.0.54](https://github.com/KarpelesLab/oxinfer/compare/v0.0.53...v0.0.54) - 2026-12-27
 
 ### Added
