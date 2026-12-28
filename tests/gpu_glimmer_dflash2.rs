@@ -115,10 +115,11 @@ fn dflash2_block_plan_drafts_as_the_host() {
 
 /// A prompt read without the draft's features (`DsparkDecoder::prefill_plain`: what a request
 /// does on the server beside others that decode) on the device: the target's passes are those
-/// of a prompt read with them (the logits after it bit for bit, in one part and in two), the
-/// reply decodes plainly, and the next prompt runs the tokens again for the draft, after which
-/// the decoder drafts as one that read everything with the features (the same logits, drafts
-/// and tokens).
+/// of a prompt read with them (the logits after it bit for bit, in one part and in two), its
+/// features wait for the draft (the decoder can still draft: nothing is stale), the reply decodes
+/// plainly, and the next prompt runs the reply's tokens again and the pending features through
+/// the draft, after which the decoder drafts as one that read everything with the features (the
+/// same logits, drafts and tokens).
 #[test]
 fn prompt_without_features_drafts_later() {
     use oxinfer::dspark::{DsparkDecoder, DsparkOptions};
@@ -165,7 +166,8 @@ fn prompt_without_features_drafts_later() {
             true => d.prefill_plain(&a2, 512),
             false => d.prefill(&a2, 512),
         };
-        assert_eq!(d.drafting(), !plain);
+        // (A prompt read without the features leaves them pending, not stale.)
+        assert!(d.drafting());
         let at = d.plain_turn();
         let r = d.beside_draft(|d| generate::decode(d.model(), &mut d.sess, lg.clone(), &mut greedy(), &[], 20, &mut |_| Flow::Continue));
         let fed = d.sess.pos - at;
