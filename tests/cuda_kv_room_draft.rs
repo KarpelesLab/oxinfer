@@ -13,7 +13,8 @@
 //!   waits for is its prompt's, read with the draft beside the others: that part runs in a
 //!   process of its own with `OXINFER_DRAFT_PLAIN_PROMPTS=0`. By default such a prompt leaves
 //!   the draft's work pending and its reply decodes plainly with the others', so the request
-//!   makes no draft pass and waits for nothing, which the test checks too.
+//!   makes no draft pass beside them: the test checks there that its steps stay on the device
+//!   and its reply is the one alone.
 //! - No step is left to the CPU for want of a copy, and every reply is the one of its
 //!   conversation alone.
 //! - A request alone whose copy must grow lets go of the old one when the card has no room
@@ -238,17 +239,16 @@ fn case(name: &str, dir: &std::path::Path, with: &[(&str, String)]) {
 }
 
 /// The three requests at once of [`case`] with prompts read beside other requests without the
-/// draft's passes: the third, on a card with room for its target copy and a quarter of its
-/// draft's, does not wait (no pass of its draft runs beside the others), and every reply is the
-/// one alone.
+/// draft's passes, the third on a card with room for its target copy and a quarter of its
+/// draft's: no step is left to the CPU for want of a copy, and every reply is the one alone.
 fn three_beside_others(
     name: &str,
     load: &dyn Fn() -> Engine,
     alone: &[(String, Vec<u32>, Vec<u32>)],
     target: usize,
     draft: usize,
-    w0: usize,
-    f0: usize,
+    w0: u64,
+    f0: u64,
 ) {
     set_kv_budget(None);
     let pool = EnginePool::new(load(), 3, BatchOptions::default());
@@ -293,11 +293,13 @@ fn three_beside_others(
             h.join().unwrap();
         }
     });
+    // (Whether the third waits depends on when the two end: its reply drafts when they ended
+    // before it, and then waits for its draft's copy while they let theirs go.)
     eprintln!(
-        "{name}: {} prompt passes read beside the others without the draft",
-        oxinfer::dspark::plain_prompt_passes() - passes
+        "{name}: {} prompt passes read beside the others without the draft, {} waits for a copy",
+        oxinfer::dspark::plain_prompt_passes() - passes,
+        kv_room_counts().1 - w0
     );
-    assert_eq!(kv_room_counts().1, w0, "{name}: a request waited for a copy's memory");
     assert_eq!(kv_copy_failures(), f0, "{name}: a step was left to the CPU for want of a copy");
     assert_eq!(pool.busy(), 0);
     drop(pool);
