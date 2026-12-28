@@ -5292,7 +5292,7 @@ impl<M: Target> DsparkDecoder<'_, M> {
     /// whose reply decodes plainly with theirs, see [`crate::batch`]): the target runs the
     /// passes it runs in [`Self::prefill`], so its state is the same, and its features are
     /// captured, but the draft's context pass waits: they stay pending
-    /// ([`Self::run_deferred`]) until the next draft pass or prompt that drafts, which adds them
+    /// (`run_deferred`) until the next draft pass or prompt that drafts, which adds them
     /// without running the target again. The session's position is the target's, so prompt
     /// checkpoints and snapshots are taken over them as over any prompt.
     pub fn prefill_plain(&mut self, tokens: &[u32], chunk: usize) -> Vec<f32> {

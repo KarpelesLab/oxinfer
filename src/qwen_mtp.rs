@@ -1372,7 +1372,7 @@ impl<'m> MtpDecoder<'m> {
     /// states join the pending rows, but the layer does not run them: they wait for the next
     /// round that drafts or prompt that computes the rows, which runs them through the layer
     /// as these passes would have (`pend_groups`) without running the main model again (past
-    /// [`crate::dspark::DEFER_BYTES`] of them, they run now). The session's position is the
+    /// `dspark::DEFER_BYTES` of them, they run now). The session's position is the
     /// main model's, so prompt checkpoints and snapshots are taken over them as over any
     /// prompt. None (nothing run) when the layer is off or drafts nothing: the caller reads
     /// the tokens with [`Self::prefill`].
