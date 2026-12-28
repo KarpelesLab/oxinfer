@@ -1,4 +1,213 @@
-# MAGI-2
+# MAGI-2 (Sand AI)
+
+Sand AI's MAGI-2 family generates video with its soundtrack from a text prompt (and an
+optional reference image) in one transformer that sees video, audio and text tokens in a single
+sequence. Two releases:
+
+| repo | license | what | status here |
+|---|---|---|---|
+| `sand-ai/MAGI-2-preview` | Apache-2.0 | 114B / 6B-active MoE transformer (`preview/`, 228 GB bf16) at 512x896, then a dense 6.7B refiner (`refiner/`, 13.5 GB) to 1088x1920; Qwen3.5-27B text encoder, Wan2.2 VAE, TurboVAED fast decoder, Stable Audio Open's VAE | CPU port with tiny-weight parity against the reference; real weights: see [Status](#status) |
+| `sand-ai/MAGI-2` | MAGI Model Community License (non-commercial) | 482B / 27B-active, 540p / 720p at 25 fps, stereo 44.1 kHz, 16 steps without CFG, no refiner; Qwen/Qwen3.5-27B, MAGI-2-TurboVAED, EAR VAE | config-driven layout from the model card and weight index; **not run with weights** (965 GB bf16) |
+
+The port follows the preview's reference implementation (`SandAI-org/MAGI-2-preview`,
+Apache-2.0, Copyright 2026 SandAI): `inference/model/magi2_preview.py`, `magi2_refiner.py`,
+`inference/pipeline/{inference_engine,sampler,preview_data_proxy,refiner_data_proxy}.py`,
+`inference/model/qwen35.py`. Code: `src/magi2/` (`oxinfer::magi2`), CLI `src/magi2_cli.rs`.
+
+## The math (preview)
+
+### Sizes
+
+Preview transformer (`configs/magi2_preview.json`): 40 layers, hidden `C = 3072`, 24 query heads
+of 128 over 24 key / value heads, 4 hyper-connection streams (the residual is `4 C = 12288`
+wide), one attention sink per head. Layers 0, 1, 38, 39 are "multi-modality" (their norms and
+projections have one weight set per modality: video, audio, text) and dense (SwiGLU 8192);
+layers 2..37 are MoE. Inputs: video latents 48 channels, audio latents 64, text rows 5120.
+
+Refiner (`configs/magi2_refiner.json`): 30 layers of 4096, 32 query heads of 128 over 8 key /
+value heads, dense SwiGLU 10920, multi-modality layers 0, 1, 28, 29, per-head attention gate,
+no sinks, no hyper-connections, block-local attention.
+
+### One sequence for every modality
+
+Per item of a batch (`SingleData` in `preview_data_proxy.py`), concatenated in this order and
+zero-padded to the widest channel count:
+
+1. the video latent `[48, T, H, W]` as `T H W` tokens in `(t, h, w)` raster order (patch 1);
+2. the audio latent rows `[L, 64]`;
+3. the text rows `[n, 5120]`;
+4. per reference image `k`: one row (the prompt's hidden states averaged over the tokens of
+   `<Figure k>`, routed as **text**) then the image latent's `h w` tokens (routed as **video**).
+
+Several items (the conditional and unconditional branches of a step) are packed one after
+another; attention never crosses items (`cu_seqlens`). The modality of each token picks the
+weights in multi-modality layers. Internally the rows are kept stably sorted by modality
+(`ModalityDispatcher`); attention runs in token order.
+
+### Coordinates and the rotary embedding
+
+Each token gets a coordinate row `(t, h, w, T, H, W, T_ref, H_ref, W_ref)` (`get_coords`):
+
+- video: its grid position, size `(T, H, W)`, reference = size (`"extra"`);
+- audio row `i`: `(i, 0, 0)`, size `(L, 1, 1)`, reference `((L - 1) // 8 + 1, 1, 1)`;
+- text row `j` of `n`: `(j - n, 0, 0)`, size `(n, 1, 1)`, reference `(1, 1, 1)`;
+- reference image `k`: its pooled row at `(T + 2 + k, -1, -1)` with size and reference
+  `(1, h, w)`, its tokens on a `(1, h, w)` grid offset to time `T + 2 + k`.
+
+`ElementWiseFourierEmbed(head_dim)`: `B = head_dim / 8 = 16` bands `1 / 10000^(i / B)` (stored
+as `pre_adapter.rope.bands`). Per axis `d`: `scale = (ref - 1) / (size - 1)` (1 when both are
+1), `center = (size - 1) / 2` for height and width (0 for time), angle
+`(x - center) * scale * band`. The table is `[sin(t, h, w bands) | cos(...)]`: 48 + 48 values,
+so text rows (scale 0 in time, 1 x 1 grids) all get the null rotation. It rotates the first
+`96` of each head's 128 channels in the rotate-half layout (`x1 cos - x2 sin`,
+`x2 cos + x1 sin` over the two 48-wide halves); the last 32 channels are not rotated.
+
+### Diffusion time
+
+The transformer has no AdaLN: the time enters as data. Each video and audio token's diffusion
+time `t = timestep / 1000` (text and image tokens: 0) is embedded as
+`sinusoidal_embedding_1d(64, t)`: `[cos(1000 t f_i), sin(1000 t f_i)]`,
+`f_i = 10000^(-i / 32)`, and **overwrites the first 64 channels** of every embedded row.
+
+### Pre-adapter and post-adapter
+
+`x_row = W_m x + b_m` per modality (`video_embedder` 48 -> 12288, `audio_embedder` 64 -> 12288,
+`text_embedder` 5120 -> 12288, float32). The output: video rows through
+`final_norm_video` (RMS norm with weight `1 + w` over 12288) and `final_linear_video` (12288 ->
+48), audio likewise (-> 64): the velocities.
+
+### Norms
+
+Every RMS norm is `x / sqrt(mean(x^2) + 1e-6) * (1 + w_m)` with the modality's weight set
+(`MultiModalityRMSNorm`). The q / k norms run per head (over 128).
+
+### Hyper-connections (mHC)
+
+The residual `s` is `n = 4` streams of `C`. For each sublayer (attention, then MLP) of layer
+`l`, with `phi` `[n C, 2n + n^2]` (`mhc_phi_fused_{attn,mlp}`), scalars `alpha_{pre,post,res}`,
+biases `b_pre` `[n]`, `b_post` `[n]`, `b_res` `[n, n]` and `k = 1 / sqrt(n C)`:
+
+```
+f          = RMSNorm_m(s.flatten(), mhc_norm) @ phi            # [2n + n^2] per token
+h_pre      = sigmoid(alpha_pre  k f[0:n]   + b_pre)
+h_post     = 2 sigmoid(alpha_post k f[n:2n] + b_post)
+h_res      = Sinkhorn(alpha_res k f[2n:] + b_res)               # n x n, 20 iterations
+x          = sum_i h_pre[i] s[i]                                 # the sublayer's input [C]
+y          = sublayer(x)
+s'[i]      = sum_j h_res[i, j] s[j] + h_post[i] y
+```
+
+Sinkhorn: `m = exp(h - max(h))`, then 20 times: divide every column by its sum (+1e-12), then
+every row by its sum (+1e-12). One `mhc_norm` serves both halves of a layer.
+
+### Attention
+
+```
+x      = RMSNorm_m(x, pre_norm)
+g      = linear_g_m(x)                       # one gate logit per query head
+q,k,v  = linear_qkv_m(x)                     # [24 x 128 | 24 x 128 | 24 x 128]
+q, k   = RMSNorm_m(q, q_norm), RMSNorm_m(k, k_norm)   (per head)
+q, k   = rope(q), rope(k)
+o      = softmax(q k^T / sqrt(128) ; sink) v   # within each packed item
+o      = o * sigmoid(g)                      # per head
+out    = linear_proj_m(o)
+```
+
+Sinks (`attention.sinks`, `[1, 24]`, `FA3VarlenFuncWithSink` with `sink_layout="sh"`): one extra
+logit per head in the softmax's denominator with no value, i.e.
+`o = o_plain * exp(lse - logsumexp(lse, sink))` (the reference's FA3 extension is not public in
+source here; this is its documented correction and what the parity tests' stand-in computes).
+
+### Dense MLP
+
+`swiglu7` over interleaved rows of `up_gate_proj` (even columns gate `g`, odd columns value `u`):
+`min(g, 7) * sigmoid(1.702 min(g, 7)) * (clamp(u, -7, 7) + 1)`, then `down_proj`.
+
+### Multi-head MoE (layers 2..37)
+
+```
+x      = RMSNorm_m(x, pre_norm)            # 3 modality weight sets in every MoE layer
+z      = split_linear(x)                   # 3072 -> 3072
+z_h    = z cut into 12 heads of 256
+for each head h:  scores_e = sigmoid(z_h . gate[h, e])        e in 0..256
+                  E_h      = top-6 of (scores + expert_bias[h])   # the bias only selects
+                  p_e      = scores_e / sum_{E_h} scores * 4.9    # route_norm, route_scale
+                  y_h      = sum_{e in E_h} p_e W_down[h,e] swiglu7(W_gate[h,e] z_h, W_up[h,e] z_h)
+moe    = merge_linear(concat_h y_h)
+shared = shared_expert_fc2(swiglu7(shared_expert_fc1(x)))             # 1280 wide
+modal  = ms_fc2_m(swiglu7(ms_fc1_m(x)))                               # per modality, 1280 wide
+out    = moe + shared + modal
+```
+
+`W_gate`, `W_up` are stored `[12 * 256, 256, 1280]` and `W_down` `[12 * 256, 1280, 256]` in the
+`x @ W` orientation (transposed at load). `router.expert_bias_ema` is unused at inference.
+
+### The refiner
+
+Same adapters and coordinates (without the time overwrite), plain residual:
+`h += attn(h); h += mlp(h)` (the residual in float32 after the first MLP). Attention:
+`pre_norm`, `linear_qkv` (32 + 2 x 8 heads), `linear_g` gate, q / k norms, rope, then the block
+window of `Magi2RefinerDataProxy` (`attn_config.mode = "window"`, `level = "block"`,
+`block_mode = "grid"`): video positions are cut into blocks of `8 x 4 x 4` (`t x h x w`, the
+last block of an axis shorter), a video token attends to the video tokens of the blocks within
+2 blocks on every axis (a `5 x 5 x 5` neighbourhood, clipped at the edges) and to every
+non-video token; a non-video token attends to every token. (The reference reorders the tokens
+block by block to express this as ranges for MagiAttention; the result is the same.)
+
+### Text encoding
+
+`Qwen35TextEncoder(skip_layer=2)`: a JSON prompt with a `global_layer` is first rewritten by
+`json_to_compact_markdown` (other prompts as given), tokenized by the release's
+`text_encoder/tokenizer.json` with an extra pre-tokenizer split isolating CJK characters, without
+chat template or special tokens, at most 7000 tokens, through `Qwen3_5TextModel`; the condition
+is `hidden_states[-3]`: the residual after 62 of the 64 layers (`[n, 5120]`). The unconditional
+branch encodes the reference's long negative prompt (`use_negative_prompt`).
+
+### Sampling (preview stage)
+
+- Lengths: `frames = round(25 s)`, `T = (frames - 1) // 8 + 1` latent frames (32 for 10 s),
+  latent `H/16 x W/16`; audio `L = round(25 s)` rows of 64.
+- Noise: video `N(0, 1)` `[48, T, h, w]`, audio `N(0, 1)` `[L, 64]` (no audio input exists).
+- `FlowUniPCMultistepScheduler` (Wan's flow UniPC: order 2, `bh2`, predict x0, lower order on
+  the last step, final sigma 0), `set_timesteps(100, shift=7)`:
+  `sigma = linspace(0.999, 0, 101)[:-1]`, `sigma' = 7 sigma / (1 + 6 sigma)`, integer timesteps
+  `floor(1000 sigma')` (the model sees `t = timestep / 1000`), one scheduler each for video and
+  audio. The model predicts the velocity `v`; `x0 = x - sigma v`.
+- Guidance: the conditional and unconditional items (negative prompt; a reference image stays in
+  both: `use_ref_for_uncond`) in one packed batch; `v = v_u + 5 (v_c - v_u)` for video,
+  `v_u + 7 (v_c - v_u)` for audio. CFG trick, dynamic CFG, skimmed CFG and CFG rescale are off in
+  the shipped config.
+
+### Refiner stage
+
+- The preview's video latent (audio dropped) is upscaled `trilinear, align_corners=True` to
+  `2 T - 1` frames at `1088/16 x 1920/16 = 68 x 120`.
+- Renoised: `x = x sigma + noise sqrt(1 - sigma^2)` with `sigma` the zero-SNR DDPM schedule's
+  value at index 220 (`ZeroSNRDDPMDiscretization`: betas `linspace(sqrt(0.00085), sqrt(0.012),
+  1000)^2`, `sqrt(cumprod(1 - beta))` rescaled to end at 0).
+- 5 UniPC steps at shift 5, guidance 2 (one pass per branch), no audio tokens.
+
+### Decoding
+
+TurboVAED (`turbo_vae/`) decodes the latent (`4 (T - 1) + 1` frames; preview only: 12.5 fps,
+with the refiner: 25 fps). Audio: Stable Audio Open's Oobleck VAE decodes `[64, L]` (2048
+samples per latent) and the waveform is stretched to 44.1 kHz (`resample(audio, 441 / 512)`;
+see [Audio VAEs](#audio-vaes)).
+
+## The VAE interface
+
+The VAEs are separate ports (`src/magi2/wan_vae.rs`, `turbo_vaed.rs`, `audio_vae.rs`,
+`ear_vae.rs`) reached through traits in `src/magi2/mod.rs`:
+
+- `VideoDecoder::decode(&self, latent: &[f32] /* [48, t, h, w] */, t, h, w) -> Result<Frames>`
+  (RGB8 frames of `16 h x 16 w`, `4 (t - 1) + 1` of them);
+- `ImageEncoder::encode_image(&self, rgb: &[f32] /* [3, h, w] in [-1, 1] */, h, w) -> Result<Vec<f32>>`
+  (`[48, h / 16, w / 16]`);
+- `AudioDecoder::decode(&self, rows: &[f32] /* [l, c] */, l) -> Result<Audio>` (44.1 kHz;
+  implemented by `audio_vae::SaoAudioVae` through `decode_preview` and by `ear_vae::EarVae`
+  through `decode_normalized`, see [Audio VAEs](#audio-vaes));
+- loaders `load_video_decoder(dir, VideoDecoderKind)`, `load_image_encoder(dir)` (stubs until
+  the video VAE ports land), `load_audio_decoder(dir, AudioDecoderKind)`.
 
 ## Video VAE
 
@@ -176,7 +385,7 @@ memory (four frames of 256 channels at 544x960 per tensor); MAGI-2 decodes with 
 - The CPU path is 4 to 7 times slower than PyTorch's on the same machine (float32 as bf16 pairs
   for the Wan2.2 VAE, unfolded convolutions).
 
-## Audio VAE
+## Audio VAEs
 
 Both MAGI-2 models carry their soundtrack as latents of 64 channels; an Oobleck autoencoder
 (Stable Audio's convolutional VAE: SnakeBeta activations, weight-normalized convolutions, no
@@ -253,3 +462,15 @@ in 1.34 s). PyTorch 2.16 CPU (32 threads) takes 3.39 s and 3.56 s for the same d
 of a check run (both networks loaded, 10 s of audio) is 1.5 GB. At ~0.15 s per second of audio
 the decode is a small part of a clip's generation, so there is no CUDA / Metal path; one would
 follow `src/cuda_ltx_voc.rs` (the convolutions as GEMMs over device buffers).
+
+## Verification
+
+Tiny random checkpoints (`src/magi2/tiny.rs`) run through the reference's own Python modules
+(`tools/magi2_tiny_ref.py`: float32, pure-torch stand-ins for the Triton / FlashAttention
+kernels) give `tests/data/magi2_tiny_ref.json`; `cargo test --lib magi2::` compares:
+
+PARITY_TABLE
+
+## Status
+
+STATUS_TEXT

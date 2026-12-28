@@ -1,0 +1,200 @@
+//! The two-stage generation (`inference/pipeline/inference_engine.py`, `Magi2InferenceEngine`):
+//!
+//! 1. the prompt and the negative prompt through the text encoder (then freed);
+//! 2. the transformer from Gaussian video latents (`[48, T, H/16, W/16]` with
+//!    `T = (25 s - 1) / 8 + 1`) and audio latents (`[25 s, 64]`), `steps` UniPC steps under
+//!    classifier-free guidance (video 5, audio 7: the conditional and unconditional branches
+//!    packed in one batch);
+//! 3. optionally the refiner: the video latents upscaled (trilinear, corners aligned) to
+//!    `2 T - 1` frames at the refiner's size, renoised to the zero-SNR schedule's level 220, then
+//!    5 UniPC steps (shift 5) under guidance 2 (one pass per branch), without audio;
+//! 4. the video decoder and the audio decoder (its waveform, made at 25 latents x 2048 samples
+//!    per second, resampled to 44.1 kHz).
+
+use super::config::SampleConfig;
+use super::data::{self, Dims, Item, RefImage};
+use super::dit::Packed;
+use super::sampler::{UniPc, cfg, renoise, zero_snr_sigmas};
+use anyhow::Result;
+
+/// A transformer pass: the velocities of a packed sequence (`[tokens, cout]`).
+pub type Forward<'f> = dyn Fn(&Packed) -> Result<Vec<f32>> + 'f;
+
+/// Deterministic Gaussian noise (splitmix64, Box-Muller).
+pub struct Noise(u64);
+
+impl Noise {
+    pub fn new(seed: u64) -> Self {
+        Self(seed ^ 0x9E37_79B9_7F4A_7C15)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    pub fn gauss(&mut self, n: usize) -> Vec<f32> {
+        let mut out = Vec::with_capacity(n + 1);
+        while out.len() < n {
+            let u1 = ((self.next_u64() >> 11) as f64 + 0.5) / (1u64 << 53) as f64;
+            let u2 = ((self.next_u64() >> 11) as f64) / (1u64 << 53) as f64;
+            let r = (-2.0 * u1.ln()).sqrt();
+            let a = 2.0 * std::f64::consts::PI * u2;
+            out.push((r * a.cos()) as f32);
+            out.push((r * a.sin()) as f32);
+        }
+        out.truncate(n);
+        out
+    }
+}
+
+/// The text conditions of a run.
+pub struct Cond {
+    /// `[n, text_dim]`.
+    pub text: Vec<f32>,
+    /// The unconditional branch's (the negative prompt's, or none).
+    pub null: Vec<f32>,
+    pub images: Vec<RefImage>,
+}
+
+/// Stage 2: the first stage's sampling loop. `video` / `audio` start as noise and are returned
+/// denoised. `progress(step, steps)`.
+#[allow(clippy::too_many_arguments)]
+pub fn sample_preview(
+    model: &Forward,
+    cout: usize,
+    cond: &Cond,
+    d: &Dims,
+    mut video: Vec<f32>,
+    mut audio: Vec<f32>,
+    s: &SampleConfig,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<(Vec<f32>, Vec<f32>)> {
+    let mut sv = UniPc::new(s.steps, s.shift);
+    let mut sa = UniPc::new(s.steps, s.shift);
+    let guided = s.video_cfg != 1.0 || s.audio_cfg != 1.0;
+    let n = sv.steps();
+    for i in 0..n {
+        let t = sv.timesteps[i] as f32 / 1000.0;
+        let mut items = vec![Item {
+            video: &video,
+            audio: &audio,
+            text: &cond.text,
+            images: &cond.images,
+            t,
+        }];
+        if guided {
+            // `use_ref_for_uncond`: the reference images stay in the unconditional branch.
+            items.push(Item {
+                video: &video,
+                audio: &audio,
+                text: &cond.null,
+                images: &cond.images,
+                t,
+            });
+        }
+        let p = data::pack_preview(&items, d);
+        let out = model(&p)?;
+        let mut br = data::unpack_preview(&out, cout, &p, d);
+        let (vv, va) = if guided {
+            let (vu, au) = br.pop().unwrap();
+            let (vc, ac) = br.pop().unwrap();
+            (cfg(&vc, &vu, s.video_cfg), cfg(&ac, &au, s.audio_cfg))
+        } else {
+            br.pop().unwrap()
+        };
+        video = sv.step(&vv, &video);
+        if !audio.is_empty() {
+            audio = sa.step(&va, &audio);
+        }
+        progress(i + 1, n);
+    }
+    Ok((video, audio))
+}
+
+/// `F.interpolate(mode="trilinear", align_corners=True)` of `[c, t, h, w]` to `[c, ot, oh, ow]`.
+pub fn trilinear(x: &[f32], c: usize, [t, h, w]: [usize; 3], [ot, oh, ow]: [usize; 3]) -> Vec<f32> {
+    let taps = |n: usize, on: usize| -> Vec<(usize, usize, f32)> {
+        (0..on)
+            .map(|i| {
+                let src = if on > 1 { i as f32 * (n - 1) as f32 / (on - 1) as f32 } else { 0.0 };
+                let i0 = (src.floor() as usize).min(n - 1);
+                let i1 = (i0 + 1).min(n - 1);
+                (i0, i1, src - i0 as f32)
+            })
+            .collect()
+    };
+    let (tt, th, tw) = (taps(t, ot), taps(h, oh), taps(w, ow));
+    let mut out = vec![0f32; c * ot * oh * ow];
+    crate::kernels::for_chunks(&mut out, ot * oh * ow, c > 1, |ch, o| {
+        let xc = &x[ch * t * h * w..(ch + 1) * t * h * w];
+        let at = |a: usize, b: usize, cc: usize| xc[(a * h + b) * w + cc];
+        for (oi, &(t0, t1, ft)) in tt.iter().enumerate() {
+            for (oj, &(h0, h1, fh)) in th.iter().enumerate() {
+                for (ok, &(w0, w1, fw)) in tw.iter().enumerate() {
+                    let l = |a: usize| {
+                        let r0 = at(a, h0, w0) * (1.0 - fw) + at(a, h0, w1) * fw;
+                        let r1 = at(a, h1, w0) * (1.0 - fw) + at(a, h1, w1) * fw;
+                        r0 * (1.0 - fh) + r1 * fh
+                    };
+                    o[(oi * oh + oj) * ow + ok] = l(t0) * (1.0 - ft) + l(t1) * ft;
+                }
+            }
+        }
+    });
+    out
+}
+
+/// Stage 3: the refiner. `video` (`[c, t, h, w]` of the first stage) is upscaled to `2 t - 1`
+/// frames of `rh x rw` latents, renoised with `noise`, and denoised; returns the refined latents.
+#[allow(clippy::too_many_arguments)]
+pub fn refine(
+    model: &Forward,
+    cout: usize,
+    text: &[f32],
+    null: &[f32],
+    video: &[f32],
+    d: &Dims,
+    (rh, rw): (usize, usize),
+    s: &SampleConfig,
+    noise: &mut Noise,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<Vec<f32>> {
+    let ot = 2 * d.t - 1;
+    let mut x = trilinear(video, d.c, [d.t, d.h, d.w], [ot, rh, rw]);
+    if s.refiner_noise_value != 0 {
+        let sig = zero_snr_sigmas()[s.refiner_noise_value];
+        let n = noise.gauss(x.len());
+        renoise(&mut x, &n, sig);
+    }
+    let rd = Dims {
+        t: ot,
+        h: rh,
+        w: rw,
+        time_channels: 0,
+        ..*d
+    };
+    let mut sch = UniPc::new(s.refiner_steps, s.refiner_shift);
+    let steps = sch.steps();
+    let nv = ot * rh * rw;
+    let velocity = |txt: &[f32], x: &[f32]| -> Result<Vec<f32>> {
+        let p = data::pack_refiner(x, &[], txt, &rd);
+        let out = model(&p)?;
+        Ok(data::latent_of(&out[..nv * cout], cout, d.c, nv))
+    };
+    for i in 0..steps {
+        let v = if s.refiner_video_cfg == 0.0 {
+            velocity(null, &x)?
+        } else {
+            let c = velocity(text, &x)?;
+            let u = velocity(null, &x)?;
+            cfg(&c, &u, s.refiner_video_cfg)
+        };
+        x = sch.step(&v, &x);
+        progress(i + 1, steps);
+    }
+    Ok(x)
+}
