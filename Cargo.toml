@@ -236,6 +236,16 @@ oxideav-pipeline = "0.1.13"
 oxideav-image = "0.0.5"
 oxideav-mjpeg = "0.1.13"
 
+# Local `cargo test` / `cargo build`: line tables only (backtraces keep file:line), none for
+# dependencies. With full debug info every test binary, binary and example (about ninety, each
+# linking the whole library) came out at 500-750 MB, and a test run wrote tens of GB through
+# the linker.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 opt-level = 3
 lto = "fat"
