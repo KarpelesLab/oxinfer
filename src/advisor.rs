@@ -297,6 +297,12 @@ pub struct Model {
     /// ("": that reading): the entries of one family (its quantizations, formats and
     /// derivatives such as uncensored builds) are one model to choose a variant of.
     pub family: &'static str,
+    /// Decoding speed measured on each backend's reference device ([`GPU_REFS`]), tokens/s:
+    /// `[Metal, CUDA]`, 0 where not measured. For a model the bandwidth model does not describe:
+    /// a LookAtMyQuant pack decodes its codes as it goes and reads cold experts from storage, so
+    /// its bytes per token over the device's rate would be several times its speed. On another
+    /// device of the backend it is scaled as the rates are.
+    pub gpu_tok_s: [f64; 2],
 }
 
 impl Model {
@@ -317,7 +323,13 @@ impl Model {
             active_b: 0.0,
             config: "",
             family: "",
+            gpu_tok_s: [0.0, 0.0],
         }
+    }
+    /// Measured decoding speed on the Metal and CUDA reference devices (see [`Model::gpu_tok_s`]).
+    const fn gpu_measured(mut self, metal: f64, cuda: f64) -> Model {
+        self.gpu_tok_s = [metal, cuda];
+        self
     }
     /// The family this entry belongs to, by name (see [`Model::family`](Model#structfield.family)).
     const fn family(mut self, name: &'static str) -> Model {
@@ -624,8 +636,10 @@ pub const CATALOG: &[Model] = &[
         .speed(1.31, 40)
         .moe()
         .memory(3.5)
+        .gpu_measured(29.0, 46.5)
         .note("2.9 GB of hot weights in memory, cold experts (8.6 GB) and the n-gram table (6.9 GB) read from storage as \
-             needed; --router-mode stock|fast; M3 Ultra CPU 18 tok/s decoding (Metal: prompt GEMMs only); no images"),
+             needed; --router-mode stock|fast; decoding on Metal 29 tok/s (M3 Ultra; its CPU 17-18), on CUDA 46-47 \
+             (RTX 5080); no images, no MTP"),
     // Ripple-65B: the NVFP4 checkpoint ran (its bytes per token are the loader's); the bf16 one
     // was never downloaded (a token reads all of it but the embedding table).
     Model::new("ricursiveAI/Ripple-65B-Preview-NVFP4", Kind::Chat, 65.0, 57.2, AGENT)
@@ -2124,7 +2138,16 @@ impl Row {
                     // the CPU decodes.)
                     let plan = m.kind != Kind::Chat
                         || (family_decodes(g.kind, None, m.repo) != Some(false) && gpu_takes(g.kind, format, &label, m.repo));
-                    let s = speed(token_gb, r.rates[format.index()] * scale, m.layers, r.layer_ms)?;
+                    let measured = match g.kind {
+                        GpuKind::Metal => m.gpu_tok_s[0],
+                        GpuKind::Cuda => m.gpu_tok_s[1],
+                        _ => 0.0,
+                    };
+                    let s = if measured > 0.0 {
+                        measured * scale
+                    } else {
+                        speed(token_gb, r.rates[format.index()] * scale, m.layers, r.layer_ms)?
+                    };
                     (fits && plan && (r.moe || !m.moe)).then_some((s, scaled))
                 });
                 let (runs, tok_s, basis) = match (in_ram, gpu, cpu) {
@@ -2836,9 +2859,13 @@ fn ternary(lower: &str) -> bool {
 /// Raon, Ripple build no plan; CUDA has no DeepSeek V4.1 plan, which Metal has (Nemotron-H's,
 /// with its Mamba-2 blocks and grouped norms, CUDA takes since December 2026); Ergo runs on the CPU alone; Vulkan has no decode plan.
 pub fn family_decodes(kind: GpuKind, arch: Option<&str>, source: &str) -> Option<bool> {
-    // LookAtMyQuant packs (Qwen4 by their model_type): no decode plan, the prompt's GEMMs on Metal.
-    if kind == GpuKind::Vulkan || source.to_ascii_lowercase().contains("lookatmyquant") {
+    // LookAtMyQuant packs (Qwen4 by their model_type): plans of their own on Metal and CUDA
+    // (`lamq_metal.rs`, `lamq_cuda.rs`).
+    if kind == GpuKind::Vulkan {
         return Some(false);
+    }
+    if source.to_ascii_lowercase().contains("lookatmyquant") {
+        return Some(true);
     }
     let metal = kind == GpuKind::Metal;
     if let Some(mt) = arch.filter(|a| !a.is_empty()) {
@@ -3838,6 +3865,26 @@ mod tests {
         assert_eq!(j["models"][0]["accelerator"], "CPU");
         assert!(j["hardware"]["accelerators"].is_array());
         assert_eq!(j["hardware"]["neural_engine"], false);
+    }
+
+    #[test]
+    fn a_lookatmyquant_pack_decodes_on_the_gpu_at_its_measured_speed() {
+        let repo = "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB";
+        let mut ultra = hw(192.0, Some((GpuKind::Metal, "Apple M3 Ultra", 144.0)), 500.0);
+        ultra.gpu.as_mut().unwrap().unified = true;
+        let rows = survey(&ultra);
+        let v = &row(&rows, repo).variants[0];
+        assert_eq!(v.runs, Runs::Gpu);
+        assert!((v.tok_s.unwrap() - 29.0).abs() < 1e-9, "{:?}", v.tok_s);
+        let rows = survey(&hw(64.0, Some((GpuKind::Cuda, "NVIDIA GeForce RTX 5080", 16.0)), 500.0));
+        let v = &row(&rows, repo).variants[0];
+        assert_eq!(v.runs, Runs::Gpu);
+        assert!((v.tok_s.unwrap() - 46.5).abs() < 1e-9, "{:?}", v.tok_s);
+        // An 18 GB Mac keeps its 3.5 GB in memory.
+        let mut pro = hw(18.0, Some((GpuKind::Metal, "Apple M3 Pro", 12.0)), 500.0);
+        pro.gpu.as_mut().unwrap().unified = true;
+        let rows = survey(&pro);
+        assert_ne!(row(&rows, repo).variants[0].runs, Runs::Streamed);
     }
 
     fn unified(ram: f64, gpu: f64) -> Hardware {
