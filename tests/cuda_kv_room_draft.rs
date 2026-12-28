@@ -9,7 +9,11 @@
 //!   took the targets' of two sessions where one session's copies were enough.)
 //! - A request that waits for a copy's memory holds none: not the target's while it waits for
 //!   the draft's (`gpu::decode::beside`). (It kept that one: requests that each held one copy
-//!   and waited for the other went on on the CPU once they all waited.)
+//!   and waited for the other went on on the CPU once they all waited.) The draft's pass it
+//!   waits for is its prompt's, read with the draft beside the others: that part runs in a
+//!   process of its own with `OXINFER_DRAFT_PLAIN_PROMPTS=0`. By default such a prompt leaves
+//!   the draft's work pending and its reply decodes plainly with the others', so the request
+//!   makes no draft pass and waits for nothing, which the test checks too.
 //! - No step is left to the CPU for want of a copy, and every reply is the one of its
 //!   conversation alone.
 //! - A request alone whose copy must grow lets go of the old one when the card has no room
@@ -162,7 +166,15 @@ fn case(name: &str, dir: &std::path::Path, with: &[(&str, String)]) {
 
     // Three requests at once on fresh sessions. Two stop at their third token; the card then
     // has room for the third's target copy and not for its draft's beside it, so the third
-    // waits before its draft's first pass, and holds nothing while it does.
+    // waits before its draft's first pass, and holds nothing while it does. That pass is its
+    // prompt's context pass (MTP: the layer's rows) where the prompt is read with the draft
+    // (`OXINFER_DRAFT_PLAIN_PROMPTS=0`, the process the test starts for it); by default a
+    // prompt read beside other requests leaves the draft's work pending and decodes plainly,
+    // so the third makes no draft pass and needs no copy of the draft's: it waits for nothing.
+    if oxinfer::dspark::plain_prompts() {
+        three_beside_others(name, &load, &alone, target, draft, w0, f0);
+        return;
+    }
     set_kv_budget(None);
     let pool = EnginePool::new(load(), 3, BatchOptions::default());
     let started = AtomicUsize::new(0);
@@ -225,6 +237,73 @@ fn case(name: &str, dir: &std::path::Path, with: &[(&str, String)]) {
     set_kv_budget(None);
 }
 
+/// The three requests at once of [`case`] with prompts read beside other requests without the
+/// draft's passes: the third, on a card with room for its target copy and a quarter of its
+/// draft's, does not wait (no pass of its draft runs beside the others), and every reply is the
+/// one alone.
+fn three_beside_others(
+    name: &str,
+    load: &dyn Fn() -> Engine,
+    alone: &[(String, Vec<u32>, Vec<u32>)],
+    target: usize,
+    draft: usize,
+    w0: usize,
+    f0: usize,
+) {
+    set_kv_budget(None);
+    let pool = EnginePool::new(load(), 3, BatchOptions::default());
+    let every = Duration::from_millis(20);
+    let started = AtomicUsize::new(0);
+    let passes = oxinfer::dspark::plain_prompt_passes();
+    std::thread::scope(|s| {
+        let hs: Vec<_> = (0..3)
+            .map(|i| {
+                let (pool, started) = (&pool, &started);
+                s.spawn(move || {
+                    if i == 2 {
+                        let t0 = Instant::now();
+                        while started.load(Ordering::SeqCst) < 2 && t0.elapsed() < Duration::from_secs(30) {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        set_kv_budget(Some(kv_copies_bytes() + target + draft / 4));
+                    }
+                    let mut polls = 0;
+                    let mut g = pool
+                        .acquire(&first(i), every, &mut || {
+                            polls += 1;
+                            polls < 3000
+                        })
+                        .unwrap();
+                    let mut n = 0;
+                    let a = g
+                        .chat(&first(i), &mut |_: &Delta| {
+                            n += 1;
+                            if i < 2 && n == 3 {
+                                started.fetch_add(1, Ordering::SeqCst);
+                            }
+                            Flow::Continue
+                        })
+                        .unwrap();
+                    assert!(a.tokens == alone[i].1, "{name}: reply {i} beside the others");
+                    g.remember(&first(i));
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+    });
+    eprintln!(
+        "{name}: {} prompt passes read beside the others without the draft",
+        oxinfer::dspark::plain_prompt_passes() - passes
+    );
+    assert_eq!(kv_room_counts().1, w0, "{name}: a request waited for a copy's memory");
+    assert_eq!(kv_copy_failures(), f0, "{name}: a step was left to the CPU for want of a copy");
+    assert_eq!(pool.busy(), 0);
+    drop(pool);
+    set_kv_budget(None);
+}
+
 /// A request alone whose copy must grow, on a card with room for the larger copy and not for
 /// it beside the old one (a copy that grows is made beside the one it replaces): the old one
 /// goes first and the reply stays on the device. (It went on on the CPU: nothing but a wait
@@ -280,6 +359,23 @@ fn drafted_sessions_share_the_memory_a_card_has_for_kv_copies() {
         eprintln!("no CUDA device: skipped");
         return;
     };
+    // (The requests that wait for their draft's copy: with prompts read with the draft, in a
+    // process of their own.)
+    if std::env::var_os("OXINFER_DRAFT_PLAIN_PROMPTS").is_none() {
+        let again = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "drafted_sessions_share_the_memory_a_card_has_for_kv_copies",
+                "--nocapture",
+            ])
+            .env("OXINFER_DRAFT_PLAIN_PROMPTS", "0")
+            .status()
+            .unwrap();
+        assert!(
+            again.success(),
+            "with prompts read with the draft (OXINFER_DRAFT_PLAIN_PROMPTS=0): {again}"
+        );
+    }
     let dir = std::env::temp_dir().join(format!("oxinfer-cuda-kv-room-draft-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     // The tiny Qwen3.5 with its DSpark draft.
