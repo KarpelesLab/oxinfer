@@ -1033,9 +1033,7 @@ impl Engine {
                         .map(|(p, e)| (p - skip, e.clone()))
                         .collect();
                     let t = Instant::now();
-                    let max_cps = if checkpoints { cap } else { 0 };
-                    self.lm
-                        .prefill_only(&ids[skip..b], self.prefill_chunk, &over, b <= shared, max_cps)?;
+                    self.lm.prefill_only(&ids[skip..b], self.prefill_chunk, &over, b <= shared)?;
                     pre_secs += t.elapsed().as_secs_f64();
                     self.history.extend_from_slice(&ids[skip..b]);
                     self.history_media.extend(media.marks.iter().filter(|m| m.0 >= skip && m.0 < b));

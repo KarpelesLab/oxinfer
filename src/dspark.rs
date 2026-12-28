@@ -4161,6 +4161,11 @@ pub struct DsparkDecoder<'m, M: Target> {
     /// they join it before the next draft pass, so rounds without a draft cost no context pass
     /// and consecutive ones share one.
     pending: (Vec<f32>, usize),
+    /// The passes of a prompt read beside other requests among the pending features
+    /// ([`Self::prefill_plain`]: `(first, count)`, positions within `pending`): each joins the
+    /// context in one pass, as the prompt read with the draft adds it; the others in passes of
+    /// [`Self::FLUSH`].
+    pend_whole: Vec<(usize, usize)>,
     /// Prompt lookup ([`crate::lookup`]): when its context holds the target's tokens, a long
     /// context match supplies a round's drafts instead of the draft model when it promises more
     /// tokens per second. The caller keeps its context in step through `prefill` (it appends the
@@ -4173,13 +4178,13 @@ pub struct DsparkDecoder<'m, M: Target> {
     /// leaves the round to [`Self::step`]).
     planned: Option<(usize, LookupPick)>,
     /// Positions the target ran without the draft's features (a plain turn,
-    /// [`Self::plain_turn`]; a prompt read beside other requests, [`Self::prefill_plain`]); the
+    /// [`Self::plain_turn`]; a prompt's last token read as a row, [`Self::prompt_row_plain`]); the
     /// next prefill that computes them runs these tokens again, from where they start.
     stale: Option<Stale>,
 }
 
 /// Tokens the target ran that the draft has not seen ([`DsparkDecoder::plain_turn`],
-/// [`DsparkDecoder::prefill_plain`]): from position `at`, in `parts` of `(length, whole)`. A
+/// [`DsparkDecoder::prompt_row_plain`]): from position `at`, in `parts` of `(length, whole)`. A
 /// whole part is a pass of a prompt, which runs again as that one pass (the same lengths, so
 /// the same keys and values as the plain read); the others (a plain turn's steps) run again
 /// with the next prompt, in its chunks. (Qwen's MTP decoder keeps its own,
@@ -4241,6 +4246,7 @@ struct DraftMark {
     rnn: Vec<f32>,
     rnn_start: usize,
     pending: (Vec<f32>, usize),
+    pend_whole: Vec<(usize, usize)>,
 }
 
 /// The cost-aware draft length policy ([`DsparkOptions::cost_aware`]), in two steps per round:
@@ -4634,6 +4640,7 @@ impl<'m, M: Target> DsparkDecoder<'m, M> {
                 ..Adaptive::default()
             },
             pending: (Vec::new(), 0),
+            pend_whole: Vec::new(),
             lookup: None,
             marks: Vec::new(),
             planned: None,
@@ -4708,21 +4715,69 @@ impl<'m, M: Target> DsparkDecoder<'m, M> {
     fn flush(&mut self) {
         if self.pending.1 == 0 {
             self.pending.0.clear();
+            self.pend_whole.clear();
             return;
+        }
+        // (Inkling-2's drafter on the accelerator, as [`Self::run`] makes it, before a prompt's
+        // features read beside other requests join the context: the target ran them.)
+        if !self.pend_whole.is_empty()
+            && let Some(d) = &self.draft.ink
+        {
+            d.warm(self.model);
         }
         self.beside_target(Self::flush_passes);
     }
 
-    /// [`Self::flush`]'s passes.
+    /// [`Self::flush`]'s passes: a prompt's passes read beside other requests one each, as
+    /// [`Self::run`] adds them, the rest in passes of [`Self::FLUSH`] positions.
     fn flush_passes(&mut self) {
         let (feats, n) = std::mem::take(&mut self.pending);
+        let whole = std::mem::take(&mut self.pend_whole);
         if let Some(nf) = feats.len().checked_div(n) {
-            for c in feats.chunks(Self::FLUSH * nf) {
-                self.draft.inject(&mut self.dsess, c, c.len() / nf);
+            let mut at = 0;
+            for (first, count) in whole.into_iter().chain([(n, 0)]) {
+                for c in feats[at * nf..first * nf].chunks(Self::FLUSH * nf) {
+                    self.draft.inject(&mut self.dsess, c, c.len() / nf);
+                }
+                if count > 0 {
+                    self.draft.inject(&mut self.dsess, &feats[first * nf..(first + count) * nf], count);
+                }
+                at = first + count;
             }
         }
         self.pending = (feats, 0);
         self.pending.0.clear();
+    }
+
+    /// Cuts the pending features back to `n` positions.
+    fn cut_pending(&mut self, n: usize) {
+        let nf = self.pending.0.len() / self.pending.1.max(1);
+        self.pending.1 = n;
+        self.pending.0.truncate(n * nf);
+        self.pend_whole.retain_mut(|(first, count)| {
+            *count = (*count).min(n.saturating_sub(*first));
+            *count > 0
+        });
+    }
+
+    /// A pass of a prompt read beside other requests ([`Self::prefill_plain`]): the target's
+    /// pass of [`Self::run`], its features captured (the same kernels, so the same state), but
+    /// left among the pending ones, which the next draft pass or prompt that drafts adds to
+    /// the context; past [`DEFER_BYTES`] of them, they join it now.
+    fn run_deferred(&mut self, tokens: &[u32]) -> Vec<f32> {
+        let mut feats = Vec::new();
+        let hs = self.beside_draft(|d| {
+            d.model
+                .prefill_feats(&mut d.sess, tokens, &[], &d.draft.cfg.target_layers, &mut feats)
+        });
+        self.pend_whole.push((self.pending.1, tokens.len()));
+        self.pending.0.extend_from_slice(&feats);
+        self.pending.1 += tokens.len();
+        count_plain_pass();
+        if self.pending.0.len() * std::mem::size_of::<f32>() > DEFER_BYTES {
+            self.flush();
+        }
+        hs
     }
 
     /// Positions of one context pass when the pending features are added (the GPU context
@@ -4768,13 +4823,15 @@ impl<'m, M: Target> DsparkDecoder<'m, M> {
     /// `prefill` with multimodal soft tokens replacing the embeddings at some positions of
     /// `tokens` (`(index in tokens, embedding)`).
     pub fn prefill_mm(&mut self, tokens: &[u32], chunk: usize, overrides: &[(usize, Vec<f32>)]) -> Vec<f32> {
-        crate::kernels::lm_prefill(|| self.prefill_mm_inner(tokens, chunk, overrides))
+        crate::kernels::lm_prefill(|| self.prefill_mm_inner(tokens, chunk, overrides, false))
     }
 
-    fn prefill_mm_inner(&mut self, tokens: &[u32], chunk: usize, overrides: &[(usize, Vec<f32>)]) -> Vec<f32> {
+    /// [`Self::prefill_mm`]; `defer`: the features left pending ([`Self::run_deferred`]).
+    fn prefill_mm_inner(&mut self, tokens: &[u32], chunk: usize, overrides: &[(usize, Vec<f32>)], defer: bool) -> Vec<f32> {
         assert!(!tokens.is_empty());
-        // After a plain turn or a prompt read without the features: those tokens again, from
-        // where they start, for the draft's features (a prompt's passes as they were read).
+        // After a plain turn or a prompt's last token read as a row of a batched step: those
+        // tokens again, from where they start, for the draft's features (a prompt's passes as
+        // they were read).
         if let Some(st) = self.stale.take() {
             self.model.cut_back(&mut self.sess, st.at);
             self.next = None;
@@ -4787,19 +4844,19 @@ impl<'m, M: Target> DsparkDecoder<'m, M> {
                     continue;
                 }
                 if !again.is_empty() {
-                    drop(self.prefill_mm_inner(&std::mem::take(&mut again), chunk, &[]));
+                    drop(self.prefill_mm_inner(&std::mem::take(&mut again), chunk, &[], defer));
                 }
                 crate::batch::yield_now();
                 if let Some(lk) = &mut self.lookup {
                     lk.truncate(self.model.session_len(&self.sess));
                     lk.extend(part);
                 }
-                drop(self.run(part, &[]));
+                drop(if defer { self.run_deferred(part) } else { self.run(part, &[]) });
             }
             let shift = again.len();
             again.extend_from_slice(tokens);
             let over: Vec<(usize, Vec<f32>)> = overrides.iter().map(|(p, e)| (p + shift, e.clone())).collect();
-            return self.prefill_mm_inner(&again, chunk, &over);
+            return self.prefill_mm_inner(&again, chunk, &over, defer);
         }
         self.next = None;
         if let Some(lk) = &mut self.lookup {
@@ -4826,10 +4883,11 @@ impl<'m, M: Target> DsparkDecoder<'m, M> {
                 .map(|(p, e)| (p - start, e.as_slice()))
                 .collect();
             let tr = crate::clock::Instant::now();
-            let hs = self.run(c, &local);
+            let hs = if defer { self.run_deferred(c) } else { self.run(c, &local) };
             if crate::batch::trace() {
                 eprintln!(
-                    "[prompt chunk (dspark): {} tokens at {start} of {}, waited {:.2} ms, ran in {:.2} ms]",
+                    "[prompt chunk (dspark{}): {} tokens at {start} of {}, waited {:.2} ms, ran in {:.2} ms]",
+                    if defer { ", its features left pending" } else { "" },
                     c.len(),
                     tokens.len(),
                     waited.as_secs_f64() * 1e3,
@@ -5028,6 +5086,11 @@ pub fn plain_prompts() -> bool {
     *ON.get_or_init(|| std::env::var("OXINFER_DRAFT_PLAIN_PROMPTS").map_or(true, |v| v != "0"))
 }
 
+/// The most bytes of a decoder's features (Qwen's MTP decoder: main hidden states) a prompt read
+/// beside other requests leaves pending ([`DsparkDecoder::prefill_plain`]); past them they join
+/// the draft's context (the layer's cache) at once, as when read with the draft.
+pub(crate) const DEFER_BYTES: usize = 32 << 20;
+
 /// The prompt passes read without a drafter's features so far in this process (DSpark's
 /// [`DsparkDecoder::prefill_plain`], [`DsparkDecoder::prompt_row_plain`], Qwen's MTP
 /// decoder's), for the tests that check a server took that path.
@@ -5072,13 +5135,19 @@ where
             }
         }
         w.f32s("dspark.pending", &self.pending.0)?;
+        // (The passes of a prompt read beside other requests among them: where each starts and
+        // its length.)
+        if !self.pend_whole.is_empty() {
+            let v: Vec<u64> = self.pend_whole.iter().flat_map(|&(f, c)| [f as u64, c as u64]).collect();
+            w.u64s("dspark.pending_whole", &v)?;
+        }
         // Inkling-2's drafter: its head's context rows.
         if self.draft.ink.is_some() {
             w.u64s("dspark.rnn_pos", &[d.rnn_start as u64, d.rnn_w as u64])?;
             w.f32s("dspark.rnn", &d.rnn)?;
         }
-        // The tokens the draft has not seen (a plain turn, a prompt read without the
-        // features): where they start, then each part's length and kind, then the tokens.
+        // The tokens the draft has not seen (a plain turn, a prompt's last token read as a
+        // row): where they start, then each part's length and kind, then the tokens.
         if let Some(st) = &self.stale {
             let mut v = vec![st.at as u64, st.parts.len() as u64];
             v.extend(st.parts.iter().map(|&(n, whole)| ((n as u64) << 1) | u64::from(whole)));
@@ -5116,6 +5185,20 @@ where
         d.len = len;
         let nf = self.draft.cfg.target_layers.len() * self.model.hidden_size();
         self.pending = (r.f32s("dspark.pending", pend * nf)?, pend);
+        self.pend_whole.clear();
+        if r.next_is("dspark.pending_whole") {
+            let v = r.u64s("dspark.pending_whole", 2 * pend)?;
+            let mut at = 0;
+            for p in v.chunks(2) {
+                let &[f, c] = p else { bail!("snapshot: bad pending passes") };
+                let (f, c) = (f as usize, c as usize);
+                if f < at || c == 0 || f.checked_add(c).is_none_or(|e| e > pend) {
+                    bail!("snapshot: bad pending passes");
+                }
+                self.pend_whole.push((f, c));
+                at = f + c;
+            }
+        }
         if self.draft.ink.is_some() {
             let p = r.u64s_exact("dspark.rnn_pos", 2)?;
             let (rs, rw) = (p[0] as usize, p[1] as usize);
@@ -5170,11 +5253,9 @@ impl<M: Target> DsparkDecoder<'_, M> {
         self.model.truncate(&mut self.sess, len);
         let dl = self.dsess.len;
         if len >= dl {
-            let nf = self.pending.0.len() / self.pending.1.max(1);
-            self.pending.1 = len - dl;
-            self.pending.0.truncate(self.pending.1 * nf);
+            self.cut_pending(len - dl);
         } else {
-            self.pending = (Vec::new(), 0);
+            self.cut_pending(0);
             self.dsess.truncate(len);
         }
         self.next = None;
@@ -5193,7 +5274,7 @@ impl<M: Target> DsparkDecoder<'_, M> {
     /// Ends a plain turn started at `at` that ran `fed` on the target: the next prefill runs them
     /// again with the draft's features (a cut back into them keeps the part before the cut).
     pub fn end_plain_turn(&mut self, at: usize, fed: &[u32]) {
-        // (After a prompt read without the features, the turn's tokens follow its own.)
+        // (After a prompt's last token read as a row, the turn's tokens follow it.)
         if self.stale.as_ref().is_some_and(|st| st.at + st.tokens.len() != at) {
             self.stale = None;
         }
@@ -5201,65 +5282,29 @@ impl<M: Target> DsparkDecoder<'_, M> {
     }
 
     /// Whether the draft has seen every position the target ran, so that a round can draft:
-    /// false after a prompt read without the features ([`Self::prefill_plain`]) or a plain
+    /// false after a prompt's last token read as a row ([`Self::prompt_row_plain`]) or a plain
     /// turn, until a prefill computes them.
     pub fn drafting(&self) -> bool {
         self.stale.is_none()
     }
 
-    /// [`Self::prefill`] on the target alone, without the draft's features: for a prompt that
-    /// will not draft (one read while other requests decode, whose reply decodes plainly with
-    /// theirs, see [`crate::batch`]). The target runs the passes it runs in
-    /// [`Self::prefill`], so its state is the same; the tokens join those the next prefill that
-    /// computes the features runs again ([`Self::drafting`] is false until then). For a target
-    /// whose session cuts back to any position (a checkpointed one keeps
-    /// [`Self::plain_turn_checkpointed`]).
+    /// [`Self::prefill`] for a prompt that will not draft (one read while other requests decode,
+    /// whose reply decodes plainly with theirs, see [`crate::batch`]): the target runs the
+    /// passes it runs in [`Self::prefill`], so its state is the same, and its features are
+    /// captured, but the draft's context pass waits: they stay pending
+    /// ([`Self::run_deferred`]) until the next draft pass or prompt that drafts, which adds them
+    /// without running the target again. The session's position is the target's, so prompt
+    /// checkpoints and snapshots are taken over them as over any prompt.
     pub fn prefill_plain(&mut self, tokens: &[u32], chunk: usize) -> Vec<f32> {
-        crate::kernels::lm_prefill(|| self.prefill_plain_inner(tokens, chunk))
-    }
-
-    fn prefill_plain_inner(&mut self, tokens: &[u32], chunk: usize) -> Vec<f32> {
-        assert!(!tokens.is_empty());
-        self.next = None;
         self.planned = None;
-        if let Some(lk) = &mut self.lookup {
-            lk.truncate(self.model.session_len(&self.sess));
-            lk.extend(tokens);
-        }
-        let h = self.model.hidden_size();
-        let mut last = Vec::new();
-        let mut start = 0;
-        let chunk = self.model.prefill_chunk(chunk).max(1);
-        while start < tokens.len() {
-            if start > 0 {
-                crate::batch::set_remaining(tokens.len() - start);
-                crate::batch::yield_now();
-            }
-            let end = (start + crate::batch::chunk_for(chunk).max(1)).min(tokens.len());
-            let c = &tokens[start..end];
-            let at = self.model.session_len(&self.sess);
-            let tr = crate::clock::Instant::now();
-            // (The pass with the features' kernels, none captured: the same state.)
-            let hs = self.beside_draft(|d| d.model.prefill_feats(&mut d.sess, c, &[], &[], &mut Vec::new()));
-            Stale::push(&mut self.stale, at, c, true);
-            count_plain_pass();
-            if crate::batch::trace() {
-                eprintln!(
-                    "[prompt chunk (dspark, no features): {} tokens at {start} of {}, ran in {:.2} ms]",
-                    c.len(),
-                    tokens.len(),
-                    tr.elapsed().as_secs_f64() * 1e3
-                );
-            }
-            start = end;
-            last = hs[hs.len() - h..].to_vec();
-        }
-        self.model.first_logits(&last)
+        crate::kernels::lm_prefill(|| self.prefill_mm_inner(tokens, chunk, &[], true))
     }
 
     /// A prompt's last token as a row of the other requests' next step
-    /// ([`crate::generate::prompt_row`]) on the target alone, without the draft's features (as
-    /// [`Self::prefill_plain`]); None (nothing run) where it is not one.
+    /// ([`crate::generate::prompt_row`]) on the target alone, without the draft's features (a
+    /// batched step captures none): the token joins those the next prefill that computes the
+    /// features runs again, from where it is ([`Self::drafting`] is false until then). None
+    /// (nothing run) where it is not one.
     pub fn prompt_row_plain(&mut self, ids: &[u32]) -> Option<(Vec<f32>, Option<crate::batch::Decoding>)> {
         let at = self.model.session_len(&self.sess);
         let lk_len = self.lookup.as_ref().map(|_| at);
@@ -5341,6 +5386,7 @@ impl<M: CheckpointTarget> DsparkDecoder<'_, M> {
                 rnn: d.rnn.clone(),
                 rnn_start: d.rnn_start,
                 pending: self.pending.clone(),
+                pend_whole: self.pend_whole.clone(),
             };
             let at = self.marks.partition_point(|m| m.pos < pos);
             self.marks.insert(at, mark);
@@ -5361,17 +5407,12 @@ impl<M: CheckpointTarget> DsparkDecoder<'_, M> {
         self.plain_turn()
     }
 
-    /// [`Self::prefill_plain`] for a target that cannot cut back to any position (Inkling-2;
-    /// Qwen3.5 / 3.6 / 3.8's recurrent layers): the prefill that computes the features goes
-    /// back to where the tokens start, through a checkpoint there (one taken now when `max` is
-    /// above 0 and none is, keeping at most `max`) unless the tokens follow others the draft has
-    /// not seen, or the session cuts back to any position (`back`). None (nothing run) when it
-    /// could not go back there: the caller reads them with the features.
-    pub fn prefill_plain_checkpointed(&mut self, tokens: &[u32], chunk: usize, max: usize, back: bool) -> Option<Vec<f32>> {
-        self.plain_way_back(max, back).then(|| self.prefill_plain(tokens, chunk))
-    }
-
-    /// [`Self::prompt_row_plain`] with the way back of [`Self::prefill_plain_checkpointed`].
+    /// [`Self::prompt_row_plain`] for a target that cannot cut back to any position (Inkling-2;
+    /// Qwen3.5 / 3.6 / 3.8's recurrent layers): the prefill that computes the token's features
+    /// goes back to where it is, through a checkpoint there (one taken now when `max` is above
+    /// 0 and none is, keeping at most `max`), unless it follows other tokens the draft has not
+    /// seen, or the session cuts back to any position (`back`). None (nothing run) when it could
+    /// not go back there: the caller reads it with [`Self::prefill_plain`].
     pub fn prompt_row_plain_checkpointed(
         &mut self,
         ids: &[u32],
@@ -5385,7 +5426,7 @@ impl<M: CheckpointTarget> DsparkDecoder<'_, M> {
     }
 
     /// Whether the prefill that computes the features can go back to the current position
-    /// (see [`Self::prefill_plain_checkpointed`]), after a checkpoint of it.
+    /// (see [`Self::prompt_row_plain_checkpointed`]), after a checkpoint of it.
     fn plain_way_back(&mut self, max: usize, back: bool) -> bool {
         if self.stale.is_some() || back {
             return true;
@@ -5452,11 +5493,9 @@ impl<M: CheckpointTarget> DsparkDecoder<'_, M> {
             // Within what the draft's cache cuts back (as `truncate_to`).
             let dl = self.dsess.len;
             if len >= dl {
-                let nf = self.pending.0.len() / self.pending.1.max(1);
-                self.pending.1 = len - dl;
-                self.pending.0.truncate(self.pending.1 * nf);
+                self.cut_pending(len - dl);
             } else {
-                self.pending = (Vec::new(), 0);
+                self.cut_pending(0);
                 self.dsess.truncate(len);
             }
             return Ok(());
@@ -5474,6 +5513,7 @@ impl<M: CheckpointTarget> DsparkDecoder<'_, M> {
             d.rnn_start = m.rnn_start;
         }
         self.pending = m.pending;
+        self.pend_whole = m.pend_whole;
         Ok(())
     }
 }
@@ -6317,10 +6357,12 @@ mod tests {
         }
     }
 
-    /// A prompt read without the draft's features ([`DsparkDecoder::prefill_plain`], in two
-    /// parts) and a plain turn after it: the next prefill runs them again, the prompt in its
-    /// passes, and the decoder then drafts as one that read them with the features (the same
-    /// draft context, the same rounds, the same tokens).
+    /// A prompt read without the draft's context pass ([`DsparkDecoder::prefill_plain`], in two
+    /// parts: its features left pending, each pass a part) and a plain turn after it: the next
+    /// prefill runs the turn's tokens again, from the prompt's end (not the prompt: the target
+    /// keeps it), adds the prompt's features to the context in its passes, and the decoder then
+    /// drafts as one that read it with the draft (the same draft context, the same rounds, the
+    /// same tokens).
     #[test]
     fn prompt_read_plainly_gets_its_features_later() {
         let path = crate::testdir::path("dspark-plain-prompt.gguf");
@@ -6341,8 +6383,9 @@ mod tests {
             let lg = if plain {
                 dec.prefill_plain(&[5, 9], 2);
                 let lg = dec.prefill_plain(&[13, 2, 7], 2);
-                assert!(!dec.drafting());
-                assert_eq!(dec.stale.as_ref().unwrap().parts, [(2, true), (2, true), (1, true)]);
+                assert!(dec.drafting() && dec.stale.is_none());
+                assert_eq!((dec.dsess.len, dec.pending.1), (0, 5));
+                assert_eq!(dec.pend_whole, [(0, 2), (2, 2), (4, 1)]);
                 lg
             } else {
                 dec.prefill(&[5, 9], 2);
@@ -6355,7 +6398,7 @@ mod tests {
             dec.end_plain_turn(at, &first.tokens[..fed]);
             if plain {
                 let st = dec.stale.as_ref().unwrap();
-                assert_eq!((st.at, st.parts.last().copied()), (0, Some((fed, false))));
+                assert_eq!((st.at, st.parts.clone()), (5, vec![(fed, false)]));
             }
             let lg = dec.prefill(&[20, 21], 2);
             assert!(dec.drafting());

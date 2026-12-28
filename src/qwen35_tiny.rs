@@ -1496,11 +1496,13 @@ mod tests {
 
     /// A prompt read without the MTP layer's rows ([`MtpDecoder::prefill_plain`]: what a
     /// request does beside others on the server), in two parts after a head read with them,
-    /// and a plain turn after it: the next prefill goes back to the head's checkpoint and runs
-    /// them again, the prompt in its passes, and the decoder then drafts as one that read them
-    /// with the rows: the logits after each part and after the next prompt, the plain turn's
-    /// tokens, the rounds' drafts and acceptances and their tokens, bit for bit. Qwen3.5 dense
-    /// and MoE (Gated DeltaNet checkpoints) and Qwen4-Exp.
+    /// and a plain turn after it: the prompt's hidden states wait, the session takes a
+    /// checkpoint of the prompt's end as any, the next prefill goes back there (not to the
+    /// head: the main model keeps the prompt) and runs the turn's tokens again, the layer runs
+    /// the prompt's rows as its passes would have, and the decoder then drafts as one that read
+    /// them with the rows: the logits after each part and after the next prompt, the plain
+    /// turn's tokens, the rounds' drafts and acceptances and their tokens, bit for bit. Qwen3.5
+    /// dense and MoE (Gated DeltaNet checkpoints) and Qwen4-Exp.
     #[test]
     fn mtp_prompt_read_plainly_gets_its_rows_later() {
         use crate::generate::{self, Flow};
@@ -1536,20 +1538,26 @@ mod tests {
                 for p in [&p1, &p2] {
                     // (Passes of 4: the prompt in several.)
                     lg = if plain {
-                        d.prefill_plain(p, 4, 0).expect("the head's checkpoint")
+                        d.prefill_plain(p, 4).expect("the layer drafts")
                     } else {
                         d.prefill(p, 4)
                     };
-                    assert_eq!(d.sees_all(), !plain, "{name}");
+                    assert!(d.sees_all(), "{name}");
                     logits.push(bits(&lg));
                 }
-                let at = d.plain_turn(3);
+                // (A prompt checkpoint over the plain prompt, the next prompt's way back.)
+                d.checkpoint(4);
+                let end = d.sess.pos;
+                assert!(d.has_checkpoint(end), "{name}");
+                let at = d.plain_turn(4);
+                assert_eq!(at, end, "{name}");
                 assert!(d.drafting(), "{name}");
                 let first = generate::decode(m, &mut d.sess, lg, &mut greedy(), &[], N, &mut |_| Flow::Continue);
                 let fed = d.sess.pos - at;
                 d.end_plain_turn(at, &first.tokens[..fed]);
                 let lg = d.prefill(&b, 512);
-                assert!(d.sees_all(), "{name}");
+                assert!(d.sees_all() && d.has_checkpoint(end), "{name}");
+                assert_eq!(d.reachable(end), end, "{name}");
                 logits.push(bits(&lg));
                 let before = d.stats.drafted;
                 let next = generate::decode_mtp(&mut d, &lg, &mut greedy(), &[], N, &mut |_| Flow::Continue).tokens;
