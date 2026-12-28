@@ -123,6 +123,7 @@ pub mod lookup;
 pub mod lora;
 pub mod lora_train;
 pub mod ltx;
+pub mod magi2;
 #[cfg(feature = "media")]
 pub mod media;
 #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
