@@ -62,6 +62,7 @@ mod lfm3_omni_cli;
 mod longcat_avatar_cli;
 mod lora_train_cli;
 mod ltx_cli;
+mod magi2_cli;
 mod minimax_h3_cli;
 mod minimax_h3_video_cli;
 mod models_cli;
@@ -331,6 +332,7 @@ struct Args {
     avatar: longcat_avatar_cli::AvatarArgs,
     // LTX-2.5 and LTX-2.3.
     ltx: ltx_cli::LtxArgs,
+    magi2: magi2_cli::Magi2Args,
     // Stable Diffusion 3 / 3.5.
     sd3: sd3_cli::Sd3Args,
     // BAGEL.
@@ -640,6 +642,13 @@ fn usage() -> ! {
          \x20 --text-encoder FILE, --vae FILE, --audio-vae FILE, --upsampler FILE, --duration-head FILE\n\
          \x20 --sigmas a,b,..,0, --stage2-sigmas a,..,0, --eta F (ancestral noise; 1 LTX-2.5 distilled, else 0), --noise torch\n\
          \x20 --exact-attention    the GPU's video attention on float32 operands (else half)\n\
+         \n\
+         MAGI-2-preview (sand-ai/MAGI-2-preview or its folder; see docs/magi2.md): text to video with\n\
+         a stereo soundtrack (-p, -o, --size WxH (multiples of 16, default 896x512), --steps (100),\n\
+         --seed, --negative, --quant bf16|q8|q4 for the transformers):\n\
+         \x20 --seconds S          clip length (default 10)\n\
+         \x20 --refine WxH         the refiner to that size (1920x1088), --refiner-steps N (5)\n\
+         \x20 --save-latents FILE  the final latents as safetensors\n\
          \n\
          MOSS-Image (lodestones/Kromoss, OpenMOSS-Team/MOSS-Image-*; see docs/moss-image.md): text to\n\
          image (-o, --steps, --guidance, --negative, --size, --seed, --lora as above):\n\
@@ -1098,6 +1107,7 @@ fn parse_args() -> Result<Args> {
         nemo_image: Default::default(),
         avatar: Default::default(),
         ltx: Default::default(),
+        magi2: Default::default(),
         sd3: Default::default(),
         bagel: Default::default(),
         ocr: Default::default(),
@@ -1494,6 +1504,7 @@ fn parse_args() -> Result<Args> {
             _ if a.nemo_image.parse(&k, &mut val)? => {}
             _ if a.avatar.parse(&k, &mut val)? => {}
             _ if a.ltx.parse(&k, &mut val)? => {}
+            _ if a.magi2.parse(&k, &mut val)? => {}
             _ if a.flux.parse(&k, &mut val)? => {}
             _ if a.flux2.parse(&k, &mut val)? => {}
             _ if a.ksr.parse(&k, &mut val)? => {}
@@ -2145,6 +2156,9 @@ fn cli() -> Result<()> {
         args.model.clone()
     } else if spec.ends_with(".safetensors") {
         resolve_file(&spec, args.cache_dir.as_deref())?
+    } else if !args.model.exists() && oxinfer::magi2::is_repo(&spec) {
+        // MAGI-2: its loader fetches the parts a run reads.
+        args.model.clone()
     } else if !args.model.exists() && oxinfer::ltx::is_repo(&spec) {
         // LTX-2.5 and LTX-2.3: their loader fetches the parts a run reads (LTX-2.5's from the
         // public mirror).
@@ -2210,6 +2224,9 @@ fn cli() -> Result<()> {
         }
         if ltx_cli::wants(&args) {
             return ltx_cli::run(&args);
+        }
+        if magi2_cli::wants(&args) {
+            return magi2_cli::run(&args);
         }
         if moss_image_cli::wants(&args) {
             return moss_image_cli::run(&args);
@@ -2811,6 +2828,9 @@ fn run(mut args: Args) -> Result<()> {
     }
     if ltx_cli::wants(&args) {
         return ltx_cli::run(&args);
+    }
+    if magi2_cli::wants(&args) {
+        return magi2_cli::run(&args);
     }
     if moss_image_cli::wants(&args) {
         return moss_image_cli::run(&args);

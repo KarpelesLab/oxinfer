@@ -25,9 +25,9 @@ impl Rng {
     }
 }
 
-/// Float32 tensors of one safetensors file.
+/// Float32 tensors of one safetensors file (also how the CLI saves latents).
 #[derive(Default)]
-pub(crate) struct Tensors {
+pub struct Tensors {
     pub(crate) list: Vec<(String, Vec<usize>, Vec<f32>)>,
 }
 
@@ -38,11 +38,11 @@ impl Tensors {
         self.list.push((name.to_string(), shape.to_vec(), v));
     }
 
-    pub(crate) fn put(&mut self, name: &str, shape: &[usize], v: Vec<f32>) {
+    pub fn put(&mut self, name: &str, shape: &[usize], v: Vec<f32>) {
         self.list.push((name.to_string(), shape.to_vec(), v));
     }
 
-    pub(crate) fn write(&self, path: &Path) -> Result<()> {
+    pub fn write(&self, path: &Path) -> Result<()> {
         let mut head = serde_json::Map::new();
         let mut off = 0usize;
         for (n, s, v) in &self.list {

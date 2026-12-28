@@ -15,6 +15,7 @@ use super::config::SampleConfig;
 use super::data::{self, Dims, Item, RefImage};
 use super::dit::Packed;
 use super::sampler::{UniPc, cfg, renoise, zero_snr_sigmas};
+use crate::model::Quant;
 use anyhow::Result;
 
 /// A transformer pass: the velocities of a packed sequence (`[tokens, cout]`).
@@ -197,4 +198,201 @@ pub fn refine(
         progress(i + 1, steps);
     }
     Ok(x)
+}
+
+/// The reference's negative prompt (`DEFAULT_NEGATIVE_PROMPT` of `inference_engine.py`: video,
+/// audio and voice defects).
+pub const NEGATIVE_PROMPT: &str = concat!(
+    "Bright tones, overexposed, static, blurred details, subtitles, style, works, paintings, ",
+    "images, static, overall gray, worst quality, low quality, JPEG compression residue, ",
+    "ugly, incomplete, extra fingers, poorly drawn hands, poorly drawn faces, deformed, ",
+    "disfigured, misshapen limbs, fused fingers, still picture, messy background, three legs,",
+    " many people in the background, walking backwards, low quality, worst quality, poor ",
+    "quality, noise, background noise, hiss, hum, buzz, crackle, static, compression ",
+    "artifacts, MP3 artifacts, digital clipping, distortion, muffled, muddy, unclear, echo, ",
+    "reverb, room echo, over-reverberated, hollow sound, distant, washed out, harsh, shrill, ",
+    "piercing, grating, tinny, thin sound, boomy, bass-heavy, flat EQ, over-compressed, ",
+    "abrupt cut, jarring transition, sudden silence, looping artifact, music, instrumental, ",
+    "sirens, alarms, crowd noise, unrelated sound effects, chaotic, disorganized, messy, ",
+    "cheap sound, emotionless, flat delivery, deadpan, lifeless, apathetic, robotic, ",
+    "mechanical, monotone, flat intonation, undynamic, boring, reading from a script, AI ",
+    "voice, synthetic, text-to-speech, TTS, insincere, fake emotion, exaggerated, overly ",
+    "dramatic, melodramatic, cheesy, cringey, hesitant, unconfident, tired, weak voice, ",
+    "stuttering, stammering, mumbling, slurred speech, mispronounced, bad articulation, lisp,",
+    " vocal fry, creaky voice, mouth clicks, lip smacks, wet mouth sounds, heavy breathing, ",
+    "audible inhales, plosives, p-pops, coughing, clearing throat, sneezing, speaking too ",
+    "fast, rushed, speaking too slow, dragged out, unnatural pauses, awkward silence, choppy,",
+    " disconnected, multiple speakers, two voices, background talking, out of tune, off-key, ",
+    "autotune artifacts",
+);
+
+/// A run's settings.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Params {
+    pub prompt: String,
+    /// The unconditional branch's prompt (None: [`NEGATIVE_PROMPT`] when the release uses one).
+    pub negative: Option<String>,
+    pub seconds: f32,
+    /// The first stage's size (pixels, multiples of 16).
+    pub width: usize,
+    pub height: usize,
+    /// The refiner's size (None: no refiner).
+    pub refine: Option<(usize, usize)>,
+    pub steps: Option<usize>,
+    pub refiner_steps: Option<usize>,
+    pub seed: u64,
+    /// The transformers' weights: bf16 as stored or quantized at load.
+    pub quant: Quant,
+    /// The text encoder's weights.
+    pub text_quant: Quant,
+}
+
+impl Params {
+    /// The reference's 540p preset (896x512, 10 s, no refiner).
+    pub fn new(prompt: &str) -> Self {
+        Self {
+            prompt: prompt.to_string(),
+            negative: None,
+            seconds: 10.0,
+            width: 896,
+            height: 512,
+            refine: None,
+            steps: None,
+            refiner_steps: None,
+            seed: 42,
+            quant: Quant::Bf16,
+            text_quant: Quant::Bf16,
+        }
+    }
+}
+
+/// What a run makes: the latents (always), and the decoded clip when the decoders could load.
+pub struct Generated {
+    /// `[48, t, h, w]`.
+    pub video_latent: Vec<f32>,
+    pub latent_shape: [usize; 4],
+    /// `[l, 64]`.
+    pub audio_latent: Vec<f32>,
+    pub frames: Option<super::Frames>,
+    pub fps: f32,
+    pub audio: Option<super::Audio>,
+    /// Why the clip was not decoded.
+    pub decode_error: Option<String>,
+}
+
+/// A MAGI-2-preview release folder (the Hugging Face repository's layout).
+pub struct Release {
+    pub dir: std::path::PathBuf,
+}
+
+impl Release {
+    pub fn new(dir: &std::path::Path) -> Self {
+        Self { dir: dir.to_path_buf() }
+    }
+
+    /// The whole run (see the module docs). `progress(stage, step, steps)`.
+    pub fn generate(&self, p: &Params, progress: &mut dyn FnMut(&str, usize, usize)) -> Result<Generated> {
+        use super::config::{DitConfig, RefinerConfig};
+        use crate::safetensors::ModelFiles;
+        use anyhow::{Context, bail};
+        let mut s = SampleConfig::preview();
+        if let Some(n) = p.steps {
+            s.steps = n;
+        }
+        if let Some(n) = p.refiner_steps {
+            s.refiner_steps = n;
+        }
+        if p.width % 16 != 0 || p.height % 16 != 0 || p.width == 0 || p.height == 0 {
+            bail!("MAGI-2: the size must be a multiple of 16 (got {}x{})", p.width, p.height);
+        }
+        // 1. Text.
+        let te = super::text::TextEncoder::new(&self.dir.join("text_encoder"))?;
+        let negative = match &p.negative {
+            Some(n) => n.clone(),
+            None if s.negative_prompt => NEGATIVE_PROMPT.to_string(),
+            None => String::new(),
+        };
+        progress("text", 0, 1);
+        let mut enc = te.encode(&[&p.prompt, &negative], p.text_quant)?;
+        let null = enc.pop().unwrap();
+        let text = enc.pop().unwrap();
+        if text.is_empty() {
+            bail!("MAGI-2: empty prompt");
+        }
+        progress("text", 1, 1);
+        // 2. The first stage.
+        let files = ModelFiles::open(&self.dir.join("preview"), false)?;
+        let cfg = DitConfig::from_files(&files, DitConfig::preview())?;
+        let (t, at) = s.lengths(p.seconds);
+        let d = Dims {
+            c: cfg.video_in,
+            t,
+            h: p.height / s.spatial_stride,
+            w: p.width / s.spatial_stride,
+            audio_c: cfg.audio_in,
+            text_dim: cfg.text_in,
+            time_channels: cfg.time_channels,
+        };
+        let mut noise = Noise::new(p.seed);
+        let v0 = noise.gauss(d.c * d.t * d.h * d.w);
+        let a0 = noise.gauss(at * d.audio_c);
+        let cout = cfg.video_in.max(cfg.audio_in);
+        let (video, audio) = {
+            let dit = super::dit::Dit::load(cfg, &files, p.quant).context("MAGI-2 transformer")?;
+            let f = |x: &Packed| dit.forward(x);
+            let cond = Cond {
+                text: text.clone(),
+                null: null.clone(),
+                images: Vec::new(),
+            };
+            sample_preview(&f, cout, &cond, &d, v0, a0, &s, &mut |i, n| progress("preview", i, n))?
+        };
+        drop(files);
+        let mut shape = [d.c, d.t, d.h, d.w];
+        let mut video = video;
+        let mut fps = s.fps;
+        // 3. The refiner.
+        if let Some((rw, rh)) = p.refine {
+            let (rh, rw) = (rh / s.refiner_spatial_stride, rw / s.refiner_spatial_stride);
+            let files = ModelFiles::open(&self.dir.join("refiner"), false)?;
+            let rc = RefinerConfig::from_files(&files, RefinerConfig::release())?;
+            let rf = super::refiner::Refiner::load(rc, &files, p.quant).context("MAGI-2 refiner")?;
+            let grid = [2 * d.t - 1, rh, rw];
+            let f = |x: &Packed| rf.forward(x, grid);
+            video = refine(&f, cout, &text, &null, &video, &d, (rh, rw), &s, &mut noise, &mut |i, n| {
+                progress("refiner", i, n)
+            })?;
+            shape = [d.c, grid[0], rh, rw];
+            fps *= 2.0;
+        }
+        // 4. Decoding.
+        let mut out = Generated {
+            video_latent: video,
+            latent_shape: shape,
+            audio_latent: audio,
+            frames: None,
+            fps,
+            audio: None,
+            decode_error: None,
+        };
+        match super::load_video_decoder(&self.dir, super::VideoDecoderKind::TurboPreview)
+            .and_then(|dec| dec.decode(&out.video_latent, shape[1], shape[2], shape[3]))
+        {
+            Ok(f) => out.frames = Some(f),
+            Err(e) => out.decode_error = Some(format!("{e:#}")),
+        }
+        if !out.audio_latent.is_empty() {
+            match super::load_audio_decoder(&self.dir.join("stable-audio-open-1.0"), super::AudioDecoderKind::StableAudio)
+                .and_then(|dec| dec.decode(&out.audio_latent, out.audio_latent.len() / d.audio_c))
+            {
+                Ok(a) => out.audio = Some(a),
+                Err(e) => {
+                    let m = format!("audio: {e:#}");
+                    out.decode_error = Some(out.decode_error.take().map_or(m.clone(), |v| format!("{v}; {m}")));
+                }
+            }
+        }
+        Ok(out)
+    }
 }

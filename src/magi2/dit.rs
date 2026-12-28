@@ -7,14 +7,14 @@
 //! latents after a pooled text row. The pre-adapter embeds each modality into the residual of
 //! `streams * hidden` channels (12288 for the preview: four hyper-connection streams of 3072) and
 //! writes the per-token diffusion time's sinusoid over its first 64 channels. Every layer then
-//! runs, between hyper-connections ([`Mhc`]):
+//! runs, between hyper-connections (`Mhc`):
 //!
 //! 1. attention: per-modality RMS norm (in the multi-modality layers, else one), per-modality q /
 //!    k / v projections, q / k RMS norms per head, the element-wise Fourier rotary embedding on
 //!    the first 96 channels of each head, softmax attention within each packed sequence with one
 //!    sink logit per head, then a per-head `sigmoid(linear_g(x))` gate and the output projection;
 //! 2. the MLP: a dense clamped SwiGLU in the first and last two layers, otherwise the multi-head
-//!    MoE ([`Moe`]: a split projection, 12 heads of 256 each routed over 256 experts of their own,
+//!    MoE (`Moe`: a split projection, 12 heads of 256 each routed over 256 experts of their own,
 //!    6 per token, the merge projection) plus a shared and a per-modality shared expert.
 //!
 //! The post-adapter normalizes the video and audio rows and projects them to the velocities.

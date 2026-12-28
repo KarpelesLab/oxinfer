@@ -1369,6 +1369,19 @@ pub const CATALOG: &[Model] = &[
              files; 768x512, 121 frames (two stages) in 115 s on an M3 Ultra (the Metal session), 24 min on a GB10's \
              CPU (docs/ltx.md#ltx-23)",
         ),
+    Model::new("sand-ai/MAGI-2-preview", Kind::Video, 148.0, 302.0, &[TextToVideo])
+        .note(
+            "114B / 6B-active MoE audio-video transformer (preview/, 228 GB bf16) + the dense 6.7B refiner (refiner/, 13.5 GB, \
+             --refine 1920x1088) + Qwen3.5-27B text encoder (54 GB) + TurboVAED and Stable Audio Open's VAE; 10 s clips with \
+             sound, 100 guided steps then 5; CPU port matching the reference on tiny weights (docs/magi2.md); not yet run \
+             with the real weights",
+        ),
+    Model::new("sand-ai/MAGI-2", Kind::Video, 509.0, 1020.0, &[TextToVideo, ImageToVideo])
+        .note(
+            "482B / 27B-active MoE audio-video transformer (965 GB bf16, non-commercial MAGI license) with Qwen/Qwen3.5-27B, \
+             sand-ai/MAGI-2-TurboVAED and earlab/EAR_VAE; 16 steps without guidance; layout built from the preview's code, \
+             the model card and the weight index: not run with weights (docs/magi2.md)",
+        ),
     Model::new("inworld/voice-isolator", Kind::Audio, 0.064, 0.49, &[VoiceIsolation]).note(
         "48 kHz voice isolation (oxinfer isolate, /v1/audio/isolations): voice-isolator-v1 offline (64M, 256 MB; 2.4x real \
          time on an M5 Max with Metal), --mode streaming the realtime one (58M, 233 MB; 63 ms latency, about real time \

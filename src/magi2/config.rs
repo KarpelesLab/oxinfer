@@ -3,7 +3,7 @@
 //! Neither Hugging Face repository ships an architecture file: the values here are those of the
 //! preview's reference configs (`configs/magi2_preview.json`, `configs/magi2_refiner.json` of
 //! `SandAI-org/MAGI-2-preview`, Apache-2.0), checked against the checkpoint's tensor shapes at
-//! load ([`DitConfig::check`]). MAGI-2 (full) gets its own from its public model card and weight
+//! load ([`DitConfig::from_files`]). MAGI-2 (full) gets its own from its public model card and weight
 //! index ([`DitConfig::magi2`], docs/magi2.md).
 
 use crate::safetensors::ModelFiles;
