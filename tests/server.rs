@@ -4768,7 +4768,7 @@ fn glimmer_drafts_concurrent_chats_match_alone() {
 /// conversations sharing a system prompt: the first turns at once, each started 30 ms after
 /// the one before while those before it decode (`at_once`), or one by one; the second turns
 /// one by one after them.
-fn four_chats(s: &http::Running, model: &str, at_once: bool, max_tokens: usize) -> Vec<[Value; 2]> {
+fn four_chats(s: &http::Running, model: &str, at_once: bool, max_tokens: usize) -> Vec<[Value; 3]> {
     let addr = s.addr();
     let model = model.to_string();
     let system = json!({"role": "system", "content": "You answer briefly. ".repeat(4)});
@@ -4780,10 +4780,14 @@ fn four_chats(s: &http::Running, model: &str, at_once: bool, max_tokens: usize) 
         let (st, body) = request(addr, "POST", "/v1/chat/completions", &req.to_string());
         assert_eq!(st, 200, "{body}");
         let v = json_of(&body);
-        (v["choices"][0]["token_ids"].clone(), v["choices"][0]["message"]["content"].clone())
+        (
+            v["choices"][0]["token_ids"].clone(),
+            v["choices"][0]["message"]["content"].clone(),
+            json!([v["usage"]["prompt_tokens"], v["usage"]["prompt_tokens_details"]["cached_tokens"]]),
+        )
     };
     let first = |p: &str| json!([system.clone(), {"role": "user", "content": p}]);
-    let firsts: Vec<(Value, Value)> = if at_once {
+    let firsts: Vec<(Value, Value, Value)> = if at_once {
         let hs: Vec<_> = prompts
             .iter()
             .enumerate()
@@ -4802,18 +4806,22 @@ fn four_chats(s: &http::Running, model: &str, at_once: bool, max_tokens: usize) 
     prompts
         .iter()
         .zip(firsts)
-        .map(|(p, (ids, text))| {
+        .map(|(p, (ids, text, usage))| {
             let next = json!([system.clone(), {"role": "user", "content": p}, {"role": "assistant", "content": text},
                 {"role": "user", "content": "And tomorrow?"}]);
-            [ids, ask(next).0]
+            let (next_ids, _, next_usage) = ask(next);
+            // (The first turn's prompt tokens, the next turn's cached ones.)
+            [ids, next_ids, json!([usage[0], next_usage[1]])]
         })
         .collect()
 }
 
 /// [`four_chats`] on `models` (with `{parallel}` for the requests at once) at `parallel=4`, its
 /// first turns at once, against `parallel=1`: every reply the same, each model's prompts read
-/// beside the others' without the drafter's features at least once
-/// ([`oxinfer::dspark::plain_prompt_passes`]; the next turn's prompt runs them again).
+/// beside the others' without the drafter's context pass at least once
+/// ([`oxinfer::dspark::plain_prompt_passes`]), and each next turn keeps as much of the
+/// conversation as a session that read it alone (the whole first prompt but its last token:
+/// not where the prompt read beside the others starts).
 fn drafts_under_load_match_alone(models: &str, names: &[&str], max_tokens: usize) {
     let s = serve(&models.replace("{parallel}", "4"));
     let together: Vec<_> = names
@@ -4842,6 +4850,8 @@ fn drafts_under_load_match_alone(models: &str, names: &[&str], max_tokens: usize
                 );
                 assert_eq!(t[turn], a[turn], "{n}, request {i}, turn {turn}");
             }
+            let len = t[2][0].as_u64().unwrap();
+            assert_eq!(t[2][1], len - 1, "{n}, request {i}: the next turn keeps the first turn's prompt");
         }
     }
 }
