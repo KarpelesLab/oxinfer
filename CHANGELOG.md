@@ -26,6 +26,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- *(deps)* the oxideav crates on their latest releases, all on oxideav-core 0.3
+- *(engine)* a prompt read under load keeps its prompt checkpoints and snapshots
+- *(qwen)* a prompt pass without the draft's features on the prefill plan
+- *(inkling)* a second cut back goes no further than the rings hold
+- *(test)* the FP8 tiny-model CUDA test runs in its own process
+- *(ltx)* ltx23_ref.py's float64 stage keeps the denoise mask's value table
 - *(advisor)* CUDA takes FP8 weights, MXFP8 too, and decodes them
 - *(gemma)* a prompt pass without the draft's features on the device's plan
 - *(cuda)* routed experts' up rows read with their own FP8 block scales
@@ -33,6 +39,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- *(dspark)* prefill_plain's docs name private items without links
+- *(cuda)* the KV room test's default run counts waits, its types compile
+- *(spec)* a prompt read under load keeps its prompt, its drafter's work pending
+- *(cuda)* the KV room test's waiting request reads its prompt with the draft
+- a conversation read under load keeps its prompt on the next turn
+- line tables only in local debug builds, none for dependencies
+- *(glimmer)* NVFP4's attention on the tensor cores, the INT4 folder's launches, the Spark again
+- *(cuda)* the int8 sweeps take one row a warp on a unified-memory device
+- *(cuda)* NVFP4's attention projections take their integer sums from the tensor cores
+- *(cuda)* the INT4 folder's q / k / v in one launch, its norms round x
+- *(glimmer)* the bf16 form on the Mac's server, with and without its drafter
+- *(glimmer)* Q4_K's and the INT4 folder's rows on SIMD-group matrices
+- *(metal)* few-row matrices on the SIMD-group matrices up to 8 tokens only
+- *(metal)* Muse Glimmer's rows are its one-token steps, bit for bit
+- *(metal)* Muse Glimmer's Q4_K verifies up to 8 rows on the exact kernels
+- *(metal)* the INT4 folder's 2- and 3-row steps on packed blocks
+- *(metal)* NVFP4's 2-row steps on packed codes, fewer rows on the matrices
+- *(metal)* Q4_K and oxinfer Q4 rows on SIMD-group matrices, exactly
+- *(spec)* prompts beside other requests skip Qwen's and Inkling-2's drafters
+- *(server)* prompts under load skip Qwen's and Inkling-2's drafters
+- *(engine)* Qwen's MTP and DSpark, and Inkling-2, read prompts plainly under load
+- *(mtp)* a prompt read beside other requests skips the MTP layer's rows
+- *(dspark)* prompts read without the features on checkpointed targets
+- *(glimmer)* NVFP4's rows, the INT4 folder's steps and the norms on CUDA
+- *(cuda)* affine Q4 (the INT4 folder) decodes on int8 rows of x
+- *(cuda)* NVFP4 matvecs read an MLP's quantized input as exact integers
+- *(glimmer)* NVFP4 rows on SIMD-group matrices, the drafter on Metal again
+- *(metal)* why the fast verification matmuls of 8 and 16 tokens split rows alike
+- revert: the 16-token fast verification matmuls split rows as the 8-token ones
+- *(metal)* the 16-token fast verification matmuls keep 4 SIMD-groups
+- revert: NVFP4's first quantizer back in a dispatch of its own
+- *(metal)* decode_mvk_bench times fast verification pairs as pairs
+- *(metal)* NVFP4's multi-token matvecs on SIMD-group matrices, exactly
+- *(metal)* fast verification matmuls split short matrices over 8 SIMD-groups
+- *(metal)* quantize an NVFP4 MLP's input in the AddNorm before it
+- *(metal)* chain a DFlash-2 drafter's plain rounds as plain decoding
+- *(ltx)* ltx23_ref.py dit in float64 with REF_F64 (its inputs cast too)
 - *(glimmer)* the default with the drafter's prompts skipped under load
 - *(cuda)* FP8 read in place on the GB10, measured
 - *(engine)* the shared head keeps the drafter's features under load
