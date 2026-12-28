@@ -4764,14 +4764,95 @@ fn glimmer_drafts_concurrent_chats_match_alone() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Requests to the model `model` of the server at `addr` one after the other (streamed, each
+/// sent again when it ends: the tiny models' replies stop on their own) until [`Load::stop`],
+/// for the requests sent meanwhile to arrive while one decodes: [`Load::start`] returns once
+/// the first has written tokens.
+struct Load {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    reader: std::thread::JoinHandle<()>,
+}
+
+impl Load {
+    fn start(addr: SocketAddr, model: &str) -> Load {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let req = json!({"model": model, "messages": [{"role": "user", "content": "Count the stone and the river. Again. "}],
+            "temperature": 0, "max_tokens": 3500, "stream": true})
+        .to_string();
+        let send = move || {
+            let mut s = std::net::TcpStream::connect(addr).unwrap();
+            write!(
+                s,
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{req}",
+                req.len()
+            )
+            .unwrap();
+            s.set_read_timeout(Some(std::time::Duration::from_millis(20))).unwrap();
+            s
+        };
+        let (stop, started) = (
+            std::sync::Arc::new(AtomicBool::new(false)),
+            std::sync::Arc::new(AtomicBool::new(false)),
+        );
+        let (st, go) = (stop.clone(), started.clone());
+        // (Read all along: a client that does not read would hold the other requests' batched
+        // steps back once the socket's buffers are full.)
+        let reader = std::thread::spawn(move || {
+            let (mut s, mut seen, mut buf) = (send(), Vec::new(), [0u8; 4096]);
+            while !st.load(Ordering::SeqCst) {
+                match s.read(&mut buf) {
+                    Ok(0) => {
+                        // (Its reply ended: the next one.)
+                        assert!(go.load(Ordering::SeqCst), "the load request wrote no tokens");
+                        s = send();
+                    }
+                    // (Until it has written a few tokens: its role, then text.)
+                    Ok(n) if !go.load(Ordering::SeqCst) => {
+                        seen.extend_from_slice(&buf[..n]);
+                        if String::from_utf8_lossy(&seen).matches("\"content\":\"").count() >= 3 {
+                            go.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                    Err(e) => panic!("{e}"),
+                }
+            }
+            // (Gone: the server cancels the request at its next token.)
+            drop(s);
+        });
+        let t0 = std::time::Instant::now();
+        while !started.load(Ordering::SeqCst) {
+            assert!(!reader.is_finished(), "the load request failed");
+            assert!(t0.elapsed().as_secs() < 120, "the load request decodes nothing");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        Load { stop, reader }
+    }
+
+    fn stop(self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.reader.join().unwrap();
+    }
+}
+
 /// Each conversation's two replies (token ids) from the server `s` and its model `model`, four
-/// conversations sharing a system prompt: the first turns at once, each started 30 ms after
-/// the one before while those before it decode (`at_once`), or one by one; the second turns
-/// one by one after them.
+/// conversations: the first turns at once, each started 30 ms after the one before, all while
+/// another request decodes ([`Load`]; `at_once`), or one by one; the second turns one by one
+/// after them.
+///
+/// Each has a system prompt of its own: a new conversation whose system prompt is the same as
+/// the one of a conversation on an idle session takes that session (whole messages shared,
+/// see `EnginePool::take`), and the first one's next turn then finds only the system prompt
+/// in the cache. The first turns at once would give each its own session only when each comes
+/// before the ones before it end, which fast replies do not (`--profile ci`: 40 tokens in under
+/// 30 ms).
 fn four_chats(s: &http::Running, model: &str, at_once: bool, max_tokens: usize) -> Vec<[Value; 3]> {
     let addr = s.addr();
-    let model = model.to_string();
-    let system = json!({"role": "system", "content": "You answer briefly. ".repeat(4)});
+    let (model, model_name) = (model.to_string(), model.to_string());
+    let systems: Vec<Value> = (0..4)
+        .map(|i| json!({"role": "system", "content": format!("Helper {i}. {}", "You answer briefly. ".repeat(4))}))
+        .collect();
     let prompts: Vec<String> = (0..4)
         .map(|i| format!("Request {i}. {} Tell me about it.", "The river and the lantern. ".repeat(4 * i + 1)))
         .collect();
@@ -4786,28 +4867,32 @@ fn four_chats(s: &http::Running, model: &str, at_once: bool, max_tokens: usize) 
             json!([v["usage"]["prompt_tokens"], v["usage"]["prompt_tokens_details"]["cached_tokens"]]),
         )
     };
-    let first = |p: &str| json!([system.clone(), {"role": "user", "content": p}]);
+    let first = |i: usize| json!([systems[i].clone(), {"role": "user", "content": prompts[i].clone()}]);
     let firsts: Vec<(Value, Value, Value)> = if at_once {
-        let hs: Vec<_> = prompts
-            .iter()
-            .enumerate()
-            .map(|(i, p)| {
-                let (ask, m) = (ask.clone(), first(p));
+        // (Another request decoding all along: every prompt is read beside it, however fast
+        // the replies are.)
+        let load = Load::start(addr, &model_name);
+        let hs: Vec<_> = (0..prompts.len())
+            .map(|i| {
+                let (ask, m) = (ask.clone(), first(i));
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_millis(30 * i as u64));
                     ask(m)
                 })
             })
             .collect();
-        hs.into_iter().map(|h| h.join().unwrap()).collect()
+        let firsts = hs.into_iter().map(|h| h.join().unwrap()).collect();
+        load.stop();
+        firsts
     } else {
-        prompts.iter().map(|p| ask(first(p))).collect()
+        (0..prompts.len()).map(|i| ask(first(i))).collect()
     };
     prompts
         .iter()
+        .zip(&systems)
         .zip(firsts)
-        .map(|(p, (ids, text, usage))| {
-            let next = json!([system.clone(), {"role": "user", "content": p}, {"role": "assistant", "content": text},
+        .map(|((p, system), (ids, text, usage))| {
+            let next = json!([system, {"role": "user", "content": p}, {"role": "assistant", "content": text},
                 {"role": "user", "content": "And tomorrow?"}]);
             let (next_ids, _, next_usage) = ask(next);
             // (The first turn's prompt tokens, the next turn's cached ones.)
@@ -4816,14 +4901,15 @@ fn four_chats(s: &http::Running, model: &str, at_once: bool, max_tokens: usize) 
         .collect()
 }
 
-/// [`four_chats`] on `models` (with `{parallel}` for the requests at once) at `parallel=4`, its
-/// first turns at once, against `parallel=1`: every reply the same, each model's prompts read
+/// [`four_chats`] on `models` (with `{parallel}` for the requests at once) at `parallel=5` (a
+/// session for each conversation and the [`Load`]), its first turns at once, against
+/// `parallel=1`: every reply the same, each model's prompts read
 /// beside the others' without the drafter's context pass at least once
 /// ([`oxinfer::dspark::plain_prompt_passes`]), and each next turn keeps as much of the
 /// conversation as a session that read it alone (the whole first prompt but its last token:
 /// not where the prompt read beside the others starts).
 fn drafts_under_load_match_alone(models: &str, names: &[&str], max_tokens: usize) {
-    let s = serve(&models.replace("{parallel}", "4"));
+    let s = serve(&models.replace("{parallel}", "5"));
     let together: Vec<_> = names
         .iter()
         .map(|n| {

@@ -2,8 +2,9 @@
 //! turn, on the CPU, for the drafters that skip their work on such a prompt
 //! (`oxinfer::dspark::plain_prompts`): Qwen3.5's DSpark draft and MTP layer, Qwen4's MTP layer
 //! and Inkling-2's drafter, the tiny random checkpoints. Four conversations start together on
-//! a pool of four sessions (some of their prompts read while the others decode, their replies
-//! in batched plain steps), then each next turn comes alone on the session that holds its
+//! a pool of four sessions, each on its own, beside one more member of the pool's group (all
+//! their prompts read as beside other requests, however fast the replies are, their replies in
+//! batched plain steps), then each next turn comes alone on the session that holds its
 //! conversation: it keeps the whole first prompt but its last token (`cached_tokens`), as a
 //! session that read it alone does, and its reply is the one of a session that held nothing.
 //! The prompt read beside the others had its drafter's work left pending, not the target's: a
@@ -56,6 +57,10 @@ fn keeps_its_prompt(name: &str, load: &dyn Fn(Option<&std::path::Path>) -> Engin
     let before = oxinfer::dspark::plain_prompt_passes();
     let pool = EnginePool::new(load(cache), ROWS, BatchOptions::default());
     let every = std::time::Duration::from_millis(20);
+    // (Another request all along, which reads nothing: each prompt is read as beside it.
+    // Each conversation takes its session before any starts: one that ended first would
+    // leave its session to the next, which shares its system prompt.)
+    let other = oxinfer::batch::join(pool.group(), 0);
     let start = std::sync::Barrier::new(ROWS);
     let got: Vec<_> = std::thread::scope(|s| {
         let hs: Vec<_> = (0..ROWS)
@@ -63,8 +68,8 @@ fn keeps_its_prompt(name: &str, load: &dyn Fn(Option<&std::path::Path>) -> Engin
                 let (pool, start) = (&pool, &start);
                 s.spawn(move || {
                     let m = first(i);
-                    start.wait();
                     let mut g = pool.acquire(&m, every, &mut || true).unwrap();
+                    start.wait();
                     let r = g.chat(&m, &mut quiet).unwrap();
                     g.remember(&m);
                     r.tokens
@@ -73,6 +78,7 @@ fn keeps_its_prompt(name: &str, load: &dyn Fn(Option<&std::path::Path>) -> Engin
             .collect();
         hs.into_iter().map(|h| h.join().unwrap()).collect()
     });
+    drop(other);
     let passes = oxinfer::dspark::plain_prompt_passes() - before;
     assert!(passes > 0, "{name}: no prompt read beside the others without the drafter");
     for (i, (g, a)) in got.iter().zip(&alone).enumerate() {
