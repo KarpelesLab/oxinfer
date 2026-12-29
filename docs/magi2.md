@@ -119,15 +119,41 @@ frames; PSNR on `[0, 1]`):
 
 Both TurboVAED releases give the same numbers.
 
+### On the GPU
+
+On CUDA, TurboVAED's decode runs whole on the device (`cuda_vae`'s engine, the frames
+kept on the card, weights as float16 times a power of two per layer (exact for the bf16 weights),
+activations as two halves; `OXINFER_MAGI2_VAE_GPU=0` keeps it on the host). The norms are
+`vrms` with an epsilon and a ReLU variant. The decode streams its output frames to the caller
+one at a time, so neither the device nor the host holds the clip. The Wan2.2 VAE has no
+whole-pass device path yet: its convolutions go to the accelerator layer by layer (`Conv::forward`,
+float32 products), the rest on the host.
+
+Device against host on the tiny decoder (`turbo_vaed::dev::tests::device_matches_host`, two
+windows and a padded one): max |diff| 3.3e-6. On the released weights at 256x256
+(`magi2_vae_check`, RTX 5080): TurboVAED 2.3e-6 max abs against the float32 reference (143.6 dB),
+64.7 dB against the pipeline's bfloat16 run; the Wan2.2 encode and decode as on the CPU (3.6e-5,
+2.1e-5).
+
 ### Speed
 
-mizuki (Threadripper 9970X), 33 frames of 256x256 (9 latent frames), the CPU path:
+mizuki (Threadripper 9970X, RTX 5080 16 GB), `magi2_vae_check`:
 
-| | oxinfer | PyTorch 2.16 CPU (16 threads) |
-|---|---|---|
-| Wan2.2 encode | 32.9 s | 4.8 s |
-| Wan2.2 decode | 100.0 s | 22.4 s |
-| TurboVAED decode | 39.6 s | 8.1 s (float32), 6.8 s (bfloat16) |
+| | CPU | CUDA | PyTorch 2.16 CPU (16 threads) |
+|---|---|---|---|
+| Wan2.2 encode, 33 frames 256x256 | 32.9 s | 8.0 s (per layer) | 4.8 s |
+| Wan2.2 decode, 9 latent frames to 256x256 | 100.0 s | 17.0 s (per layer) | 22.4 s |
+| TurboVAED, 9 latent frames to 33 frames 256x256 | 39.6 s | 0.80 s | 8.1 s (float32), 6.8 s (bfloat16) |
+| Wan2.2 encode, one 512x896 image | | 1.8 s (per layer) | |
+| Wan2.2 encode, one 1088x1920 image | | 16.8 s (per layer) | |
+| TurboVAED, 15 latent frames to 57 frames 1088x1920 | | 23.7 s | |
+| TurboVAED, 63 latent frames to 249 frames 1088x1920 (10 s at 25 fps) | | 79.2 s | |
+
+The 1088x1920 TurboVAED decodes take 11.9 GB of device buffers (the pass's high-water mark,
+whatever the length). `OXINFER_VAE_GPU_HALF=1` (one float16 product a step) is only 10% faster
+(21.2 s for the 15 frames) for 1.4e-3 max abs (90.0 dB against the float32 reference), so the
+default stays. The Wan2.2 decode of one latent frame at 1088x1920 needs more than 12 GB of host
+memory (four frames of 256 channels at 544x960 per tensor); MAGI-2 decodes with TurboVAED.
 
 ## Audio VAE
 

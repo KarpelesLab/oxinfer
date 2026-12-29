@@ -4,7 +4,10 @@
 //! ```text
 //! magi2_vae_check REF_DIR WAN_PTH TURBO_DIR   # encode, Wan2.2 decode, TurboVAED decode
 //! magi2_vae_check turbo TURBO_DIR T H W       # TurboVAED decode speed of random latents
+//! magi2_vae_check wan WAN_PTH T H W           # Wan2.2 encode + decode speed of a random clip
 //! ```
+//!
+//! `MAGI2_COMPARE_CPU=1`: the speed modes also run the CPU path and compare.
 //!
 //! REF_DIR holds the script's outputs; TURBO_DIR is the preview's `turbo_vae/` or
 //! sand-ai/MAGI-2-TurboVAED. `MAGI2_SKIP_WAN_DECODE=1` leaves the (slow) Wan2.2 decode out.
@@ -71,6 +74,7 @@ fn main() -> Result<()> {
         "accelerator: {}",
         oxinfer::gpu::active().map_or("none".to_string(), |b| b.name().to_string())
     );
+    let cmp = std::env::var("MAGI2_COMPARE_CPU").is_ok();
     if args.first().map(String::as_str) == Some("turbo") {
         let [_, dir, t, h, w] = &args[..] else {
             bail!("usage: magi2_vae_check turbo TURBO_DIR T H W")
@@ -79,11 +83,16 @@ fn main() -> Result<()> {
         let v = TurboVaed::load_dir(Path::new(dir))?;
         let mut rng = oxinfer::sd::ops::Rng::new(7);
         let z = Latents::new(48, t, h, w, rng.normals(48 * t * h * w))?;
+        let mut last = Vec::new();
         for i in 0..2 {
             let t0 = Instant::now();
             let mut n = 0;
-            v.decode_with(&z, &mut |_, _, _, _| {
+            last.clear();
+            v.decode_with(&z, &mut |_, f, _, _| {
                 n += 1;
+                if cmp {
+                    last.extend_from_slice(f);
+                }
                 Ok(())
             })?;
             println!(
@@ -93,6 +102,39 @@ fn main() -> Result<()> {
                 if i == 0 { " (first)" } else { "" },
                 t0.elapsed().as_secs_f64()
             );
+        }
+        if cmp {
+            let t0 = Instant::now();
+            let host = oxinfer::gpu::on_cpu(|| v.decode(&z))?;
+            println!("TurboVAED decode on the CPU: {:.2} s", t0.elapsed().as_secs_f64());
+            compare("TurboVAED decode vs the CPU", &last, &host.data);
+        }
+        return Ok(());
+    }
+    if args.first().map(String::as_str) == Some("wan") {
+        let [_, pth, t, h, w] = &args[..] else {
+            bail!("usage: magi2_vae_check wan WAN_PTH T H W")
+        };
+        let (t, h, w): (usize, usize, usize) = (t.parse()?, h.parse()?, w.parse()?);
+        let vae = WanVae::load(Path::new(pth), true)?;
+        let mut rng = oxinfer::sd::ops::Rng::new(9);
+        let clip = Clip::new(
+            t,
+            h,
+            w,
+            rng.normals(t * h * w * 3).into_iter().map(|v| (v * 0.5).clamp(-1.0, 1.0)).collect(),
+        )?;
+        let t0 = Instant::now();
+        let lat = vae.encode(&clip)?;
+        println!("Wan2.2 encode of {t} frames of {w}x{h}: {:.2} s", t0.elapsed().as_secs_f64());
+        let t0 = Instant::now();
+        let dec = vae.decode(&lat, &mut |_, _| {})?;
+        println!("Wan2.2 decode of {} latent frames: {:.2} s", lat.t, t0.elapsed().as_secs_f64());
+        if cmp {
+            let host = oxinfer::gpu::on_cpu(|| vae.encode(&clip))?;
+            compare("Wan2.2 encode vs the CPU", &lat.data, &host.data);
+            let host = oxinfer::gpu::on_cpu(|| vae.decode(&lat, &mut |_, _| {}))?;
+            compare("Wan2.2 decode vs the CPU", &dec.data, &host.data);
         }
         return Ok(());
     }

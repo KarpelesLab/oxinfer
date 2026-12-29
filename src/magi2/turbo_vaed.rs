@@ -707,6 +707,44 @@ mod dev {
             self.0.upload(x, c)
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::super::super::wan_vae::tests::{close, data, wave};
+        use super::*;
+        use crate::cuda::CudaBackend;
+
+        /// The device decode against the host's on the tiny decoder (skipped without an NVIDIA
+        /// GPU): two windows and a padded one.
+        #[test]
+        fn device_matches_host() {
+            let Ok(be) = CudaBackend::new(0) else { return };
+            let e = Engine::build(&be).unwrap();
+            let mut v = TurboVaed::load(&data().join("turbo_tiny.json"), &data().join("turbo_tiny.safetensors")).unwrap();
+            v.mean = MEAN[..4].to_vec();
+            v.std = STD[..4].to_vec();
+            for t in [5, 2] {
+                let z = Latents::new(4, t, 2, 3, wave(4 * t * 6, t).iter().map(|v| v * 2.0).collect()).unwrap();
+                let mut host = Vec::new();
+                v.decode_on(&mut Host, &z, &mut |_, f, _, _| {
+                    host.extend_from_slice(f);
+                    Ok(())
+                })
+                .unwrap();
+                let dev = e
+                    .pass(|p| {
+                        let mut out = Vec::new();
+                        v.decode_on(&mut Dev(p), &z, &mut |_, f, _, _| {
+                            out.extend_from_slice(f);
+                            Ok(())
+                        })?;
+                        Ok(out)
+                    })
+                    .expect("the engine declined");
+                close(&format!("device decode of {t} latent frames"), &dev, &host, 1e-4);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
