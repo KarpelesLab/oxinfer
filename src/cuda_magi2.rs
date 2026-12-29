@@ -7,18 +7,20 @@
 //!
 //! Per layer and sublayer, chunk by chunk of rows: the mHC coefficients (the norm of the streams
 //! times `phi`, sigmoids and the 20 Sinkhorn iterations) and the sublayer's input
-//! (`m2_mhc_pre`), the sublayer's RMS norm (per modality) into the f16 rows of the GEMMs
-//! (`gemmh*_K`, f16 rows against the weights' values as f16, f32 sums, as LTX's session runs
-//! them: the dense projections bf16 or quantized), then the stream mixing with the output
-//! (`m2_mhc_post`). Attention: q / k RMS norms per head and the rotary embedding into half planes
-//! in token order (`m2_heads`), MiniMax-H3's flash kernel (no score matrix) once per packed
-//! sequence with one sink logit per head in the softmax's denominator (`FLASH_SINK`), the gate
-//! and the return to modality order (`m2_attn_out`). The MoE: the router on the device
-//! (`m2_route`: float32 scores, sigmoid, top-k with `expert_bias`, the weights), the entries
-//! grouped by expert (`m2_group`), the experts' gate / up and down products as grouped GEMMs
-//! over their device copies (`gemmhx_K`, one launch each for all experts; Q4 / Q8 / bf16 as
-//! loaded), the activation in between (`m2_moe_act`), the weighted sum (`m2_moe_comb`), the
-//! merge, the shared and the per-modality experts.
+//! (`m2_mhc_pre`), the sublayer's RMS norm (per modality) into the f16 rows of the GEMMs (f16
+//! rows against the weights' values as f16, f32 sums: the bf16 projections on `m2hg_store` of
+//! `cuda_magi2_gemm.cu`, quantized ones on the backend's `gemmh*_K`), then the stream mixing
+//! with the output (`m2_mhc_post`). Attention: q / k RMS norms per head and the rotary embedding
+//! into half planes in token order (`m2_heads`), FlashAttention-2's layout once per packed
+//! sequence (`m2_fa256`: 32 queries a warp; `m2_fa`: 16, its value products summed per step in
+//! f32) with one sink logit per head in the softmax's denominator, query heads over shared key /
+//! value heads, the gate and the return to modality order (`m2_attn_out`). The MoE: the router
+//! on the device (`m2_route`: float32 scores, sigmoid, top-k with `expert_bias`, the weights),
+//! the entries grouped by expert (`m2_group`), the experts' gate / up product with the clamped
+//! SwiGLU in its epilogue and the down product as grouped GEMMs over their device copies
+//! (`gemmhxa_K`, `gemmhx_K`, one launch each for all experts, tiles of 64 or 128 entries; Q4 /
+//! Q8 / bf16 as loaded), the weighted sum (`m2_moe_comb`), the merge, the shared and the
+//! per-modality experts.
 //!
 //! Declined (the caller runs the host path, after one line saying why): streams other than 4,
 //! heads other than 128 wide, query heads not a multiple of the key / value heads, a layer
@@ -124,17 +126,26 @@ struct Funcs {
     v_planes: F,
     /// [half, split]; null when the device does not give a block its shared memory.
     attn: [F; 2],
-    /// `m2_fa` (FlashAttention-2's layout, f16 operands); null as above.
+    /// `m2_fa` and `m2_fa256` (FlashAttention-2's layout, f16 operands); null as above.
     fa: F,
+    fa256: F,
+    /// `m2hg_store` of `cuda_magi2_gemm.cu` (the bf16 projections; null as above, or
+    /// `OXINFER_MAGI2_HGEMM=0`: the backend's `gemmh*_K`).
+    hg: F,
 }
 
-/// Shared memory of a block of `m2_fa` (`M2_FA_SMEM`).
+/// Shared memory of a block of `m2_fa` (`M2_FA_SMEM`) and of `m2_fa256` (`M2_FA256_SMEM`).
 const FA_SMEM: u32 = 128 * 256 + 2 * 64 * 256 + 2 * 128 * 64 * 2;
+const FA256_SMEM: u32 = 256 * 256 + 2 * 32 * 256 + 2 * 128 * 32 * 2;
 
-/// Whether the attention with f16 operands runs on `m2_fa` (`OXINFER_MAGI2_FA=old`: MiniMax-H3's
-/// flash kernel).
-fn fa_on() -> bool {
-    std::env::var("OXINFER_MAGI2_FA").map_or(true, |v| v != "old")
+/// Which kernel runs the attention with f16 operands (`OXINFER_MAGI2_FA`: `old` MiniMax-H3's
+/// flash kernel, `128` `m2_fa`; else `m2_fa256`).
+fn fa_mode() -> usize {
+    match std::env::var("OXINFER_MAGI2_FA").as_deref() {
+        Ok("old") => 0,
+        Ok("128") => 1,
+        _ => 2,
+    }
 }
 
 /// The session's device buffers.
@@ -199,6 +210,8 @@ struct L {
     w: Wg,
     n_out: u32,
     n_in: u32,
+    /// bf16 rows (`m2hg_store` takes it).
+    bf16: bool,
 }
 
 fn lin(be: &CudaBackend, l: &Lin) -> Option<L> {
@@ -211,6 +224,7 @@ fn lin(be: &CudaBackend, l: &Lin) -> Option<L> {
         w,
         n_out: l.n_out as u32,
         n_in: l.n_in as u32,
+        bf16: matches!(l.w, WeightRef::Bf16(_)),
     })
 }
 
@@ -340,9 +354,10 @@ impl Drop for CudaMagi2 {
 
 fn module(be: &CudaBackend) -> Option<*mut c_void> {
     let src = format!(
-        "#define FLASH_SINK 1\n{}\n{}",
+        "#define FLASH_SINK 1\n{}\n{}\n{}",
         include_str!("minimax_h3/cuda.cu"),
-        include_str!("cuda_magi2.cu")
+        include_str!("cuda_magi2.cu"),
+        include_str!("cuda_magi2_gemm.cu")
     );
     match be.cached_module(&src, "magi2-{sm}", "magi2.cu") {
         Ok(m) => Some(m),
@@ -398,6 +413,15 @@ impl CudaMagi2 {
             attn: [flash("m2_attn_half", 128, 1), flash("m2_attn_split", 64, 2)],
             fa: get("m2_fa")
                 .filter(|&f| unsafe { be.cu.cuFuncSetAttribute(f, MAX_DYNAMIC_SHARED, FA_SMEM as c_int) } == 0)
+                .unwrap_or(std::ptr::null_mut()),
+            fa256: get("m2_fa256")
+                .filter(|&f| unsafe { be.cu.cuFuncSetAttribute(f, MAX_DYNAMIC_SHARED, FA256_SMEM as c_int) } == 0)
+                .unwrap_or(std::ptr::null_mut()),
+            hg: std::env::var("OXINFER_MAGI2_HGEMM")
+                .map_or(true, |v| v != "0")
+                .then(|| get("m2hg_store"))
+                .flatten()
+                .filter(|&f| unsafe { be.cu.cuFuncSetAttribute(f, MAX_DYNAMIC_SHARED, crate::cuda::magi2_refiner::HG_SMEM as c_int) } == 0)
                 .unwrap_or(std::ptr::null_mut()),
         };
         Some(Self {
@@ -581,6 +605,28 @@ impl Run<'_> {
         let be = self.s.be;
         let (n_in, n_out, w) = (l.n_in, l.n_out, l.w);
         let rows = rows as u32;
+        if l.bf16 && !self.s.f.hg.is_null() && n_out >= 64 && w.rb == 2 * n_in as u64 {
+            let p = crate::cuda::magi2_refiner::M2Hg {
+                xh,
+                w: w.q,
+                y,
+                rs: 0,
+                rows,
+                n_out,
+                n_in,
+                lda: n_in,
+                ldy: n_out,
+                f: w.f,
+            };
+            let hs = crate::cuda::magi2_refiner::HG_SMEM;
+            return be.launch_shm(
+                self.s.f.hg,
+                crate::cuda::magi2_refiner::hg_grid(n_out, rows),
+                256,
+                hs,
+                &mut args![p],
+            );
+        }
         let p = GemmH {
             xh,
             y,
@@ -1061,10 +1107,12 @@ impl CudaMagi2 {
         if crate::magi2::nn::trace() {
             let attn = if split {
                 "split"
-            } else if self.f.fa.is_null() || !fa_on() {
-                "flash"
+            } else if fa_mode() == 2 && !self.f.fa256.is_null() {
+                "fa2 256"
+            } else if fa_mode() >= 1 && !self.f.fa.is_null() {
+                "fa2 128"
             } else {
-                "fa2"
+                "flash"
             };
             eprintln!(
                 "[magi2 cuda: whole pass of {t} rows in {:.1} ms; attention {attn}, experts' activation {}]",
@@ -1166,7 +1214,7 @@ impl Run<'_> {
     ) -> bool {
         let mut ok = true;
         let (hqd, hvd) = (hq * hd, hkv * hd);
-        let fa = fa_on();
+        let fa = fa_mode();
         let chunks: Vec<(usize, usize)> = (0..t).step_by(r).map(|r0| (r0, r.min(t - r0))).collect();
         for (l, lc) in ll.iter().zip(offs) {
             if !ok {
@@ -1248,7 +1296,13 @@ impl Run<'_> {
                 sink: lc.sink.map_or(0, |o| self.cf(o)),
             };
             let group = (hq / hkv) as u32;
-            let ffa = if split || !fa { std::ptr::null_mut() } else { self.s.f.fa };
+            // (m2_fa256, else m2_fa, else MiniMax-H3's kernel.)
+            let (ffa, fq_a, smem_a) = match fa {
+                _ if split => (std::ptr::null_mut(), 0, 0),
+                2 if !self.s.f.fa256.is_null() => (self.s.f.fa256, 256, FA256_SMEM),
+                1 | 2 => (self.s.f.fa, 128, FA_SMEM),
+                _ => (std::ptr::null_mut(), 0, 0),
+            };
             for wnd in cu.windows(2) {
                 let (lo, hi) = (wnd[0] as u32, wnd[1] as u32);
                 if hi <= lo {
@@ -1258,9 +1312,9 @@ impl Run<'_> {
                     ok = ok
                         && self.s.be.launch_shm(
                             ffa,
-                            ((hi - lo).div_ceil(128), hq as u32, 1),
+                            ((hi - lo).div_ceil(fq_a), hq as u32, 1),
                             256,
-                            FA_SMEM,
+                            smem_a,
                             &mut args![p, lo, hi, group],
                         );
                 } else if group == 1 {
