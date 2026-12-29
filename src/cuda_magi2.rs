@@ -1,8 +1,9 @@
 //! Whole MAGI-2-preview transformer passes on CUDA ([`Session`], `crate::magi2::dit`): the
 //! residual (four hyper-connection streams of every token, modality order) stays in an f32
-//! device buffer through every layer; only the embedded rows, the permutation to token order and
-//! the rotary tables go up, and the residual after the last layer comes down for the
-//! post-adapter.
+//! device buffer from the embedders through every layer to the output heads; only each
+//! modality's input rows, the time rows, the permutation to token order and the rotary tables go
+//! up, and the velocities come down. The embedders and heads are f32 tiled products
+//! (`m2_sgemm`), the final norms in place (`m2_rms_rows`).
 //!
 //! Per layer and sublayer, chunk by chunk of rows: the mHC coefficients (the norm of the streams
 //! times `phi`, sigmoids and the 20 Sinkhorn iterations) and the sublayer's input
@@ -20,9 +21,10 @@
 //! merge, the shared and the per-modality experts.
 //!
 //! Declined (the caller runs the host path, after one line saying why): streams other than 4,
-//! heads other than 128 wide, grouped-query attention, a layer without device kernels (its
-//! format or VRAM), more than 256 experts a head or heads wider than 256, not enough device
-//! memory for the activations, a pass whose activations are not finite.
+//! heads other than 128 wide, query heads not a multiple of the key / value heads, a layer
+//! without device kernels (its format or VRAM), more than 256 experts a head or MoE heads wider
+//! than 512, not enough device memory for the activations, a pass whose activations are not
+//! finite.
 
 use super::{F, MAX_DYNAMIC_SHARED, flash_smem, weight_kernels};
 use crate::cuda::{CudaBackend, CudaWeight, GemmH, GgKernels, MoeDev, Wg};
@@ -104,13 +106,17 @@ struct AttP {
 struct Funcs {
     mhc_pre: F,
     mhc_post: F,
+    sgemm: F,
+    put_time: F,
+    rms_rows: F,
     norm_half: F,
     half: F,
     swiglu: F,
     heads: F,
     gate_fin: F,
     attn_out: F,
-    route: F,
+    /// MoE heads of at most 256 and 512.
+    route: [F; 2],
     group: F,
     moe_act: F,
     moe_comb: F,
@@ -118,6 +124,17 @@ struct Funcs {
     v_planes: F,
     /// [half, split]; null when the device does not give a block its shared memory.
     attn: [F; 2],
+    /// `m2_fa` (FlashAttention-2's layout, f16 operands); null as above.
+    fa: F,
+}
+
+/// Shared memory of a block of `m2_fa` (`M2_FA_SMEM`).
+const FA_SMEM: u32 = 128 * 256 + 2 * 64 * 256 + 2 * 128 * 64 * 2;
+
+/// Whether the attention with f16 operands runs on `m2_fa` (`OXINFER_MAGI2_FA=old`: MiniMax-H3's
+/// flash kernel).
+fn fa_on() -> bool {
+    std::env::var("OXINFER_MAGI2_FA").map_or(true, |v| v != "old")
 }
 
 /// The session's device buffers.
@@ -169,6 +186,9 @@ enum B {
     Stat,
     Fix,
     Flag,
+    In,
+    Time,
+    Out,
     N,
 }
 
@@ -221,11 +241,23 @@ fn expert_wg(be: &CudaBackend, w: &WeightRef, cw: &CudaWeight, n_in: usize) -> O
 
 /// A MoE layer's expert tables on the device (`Wg` per expert, global expert order) and their
 /// grouped GEMMs.
+#[derive(Clone, Copy)]
 struct Ex {
     tab_gu: u64,
     tab_d: u64,
     gx_gu: F,
     gx_d: F,
+    /// `gemmhxa_K` of the gate / up format (null: none).
+    gx_a: F,
+    /// The down GEMM and the fused gate / up in tiles of 128 entries (null: none).
+    gx_d2: F,
+    gx_a2: F,
+}
+
+/// Whether the experts' gate / up GEMM runs fused with its activation (`gemmhxa_K`;
+/// `OXINFER_MAGI2_MOE_FUSED=0`: f32 outputs, then `m2_moe_act`).
+fn moe_fused() -> bool {
+    std::env::var("OXINFER_MAGI2_MOE_FUSED").map_or(true, |v| v != "0")
 }
 
 /// Float offsets into the constants of one mHC half.
@@ -255,6 +287,14 @@ struct LayerC {
     router: Option<(usize, usize)>,
 }
 
+/// The adapters' constants: per modality the embedder's weight, bias and n_in; for video and
+/// audio the final norm, the head's weight and n_out.
+#[derive(Clone, Copy, Default)]
+struct AdaptC {
+    embed: [(usize, usize, usize); 3],
+    head: [(usize, usize, usize); 2],
+}
+
 #[derive(Default)]
 struct Consts(Vec<f32>);
 
@@ -272,7 +312,7 @@ pub(in crate::cuda) struct CudaMagi2 {
     f: Funcs,
     bufs: [(u64, usize); B::N as usize],
     /// The constants of the model last run (its key) and their offsets.
-    stat: Option<(usize, Vec<LayerC>)>,
+    stat: Option<(usize, Vec<LayerC>, AdaptC)>,
     /// By the address of the experts' device state.
     experts: HashMap<usize, Ex>,
 }
@@ -340,19 +380,25 @@ impl CudaMagi2 {
         let f = Funcs {
             mhc_pre: get("m2_mhc_pre")?,
             mhc_post: get("m2_mhc_post")?,
+            sgemm: get("m2_sgemm")?,
+            put_time: get("m2_put_time")?,
+            rms_rows: get("m2_rms_rows")?,
             norm_half: get("m2_norm_half")?,
             half: get("m2_half")?,
             swiglu: get("m2_swiglu")?,
             heads: get("m2_heads")?,
             gate_fin: get("m2_gate_fin")?,
             attn_out: get("m2_attn_out")?,
-            route: get("m2_route")?,
+            route: [get("m2_route")?, get("m2_route512")?],
             group: get("m2_group")?,
             moe_act: get("m2_moe_act")?,
             moe_comb: get("m2_moe_comb")?,
             vs_fin: get("m2_vs_fin")?,
             v_planes: get("v_planes")?,
             attn: [flash("m2_attn_half", 128, 1), flash("m2_attn_split", 64, 2)],
+            fa: get("m2_fa")
+                .filter(|&f| unsafe { be.cu.cuFuncSetAttribute(f, MAX_DYNAMIC_SHARED, FA_SMEM as c_int) } == 0)
+                .unwrap_or(std::ptr::null_mut()),
         };
         Some(Self {
             be,
@@ -412,10 +458,10 @@ impl CudaMagi2 {
     }
 
     /// The expert tables of a MoE layer (made once).
-    fn experts_of(&mut self, m: &crate::magi2::dit::dev::Moe, d_head: usize) -> Option<(u64, u64, F, F)> {
+    fn experts_of(&mut self, m: &crate::magi2::dit::dev::Moe, d_head: usize) -> Option<Ex> {
         let key = m.experts as *const _ as *const u8 as usize;
         if let Some(e) = self.experts.get(&key) {
-            return Some((e.tab_gu, e.tab_d, e.gx_gu, e.gx_d));
+            return Some(*e);
         }
         let be = self.be;
         let md = m.experts.downcast_ref::<MoeDev>()?;
@@ -426,12 +472,13 @@ impl CudaMagi2 {
         let de = m.d_expert;
         let mut tg = Vec::with_capacity(ne);
         let mut td = Vec::with_capacity(ne);
-        let (mut fg, mut fd) = (std::ptr::null_mut(), std::ptr::null_mut());
+        let null = std::ptr::null_mut;
+        let (mut fg, mut fd, mut fa, mut fd2, mut fa2) = (null(), null(), null(), null(), null());
         for e in 0..ne {
             let (kg, wg) = expert_wg(be, &m.gate_up[e].as_ref(), &md.gu[e], d_head)?;
             let (kd, wd) = expert_wg(be, &m.down[e].as_ref(), &md.down[e], de)?;
             if e == 0 {
-                (fg, fd) = (kg.gemmhx, kd.gemmhx);
+                (fg, fd, fa, fd2, fa2) = (kg.gemmhx, kd.gemmhx, kg.gemmhxa, kd.gemmhx2, kg.gemmhxa2);
             }
             if fg.is_null() || fd.is_null() || kg.gemmhx != fg || kd.gemmhx != fd {
                 return None;
@@ -445,16 +492,17 @@ impl CudaMagi2 {
             crate::cuda::mem_free(&be.cu, tab_gu);
             return None;
         };
-        self.experts.insert(
-            key,
-            Ex {
-                tab_gu,
-                tab_d,
-                gx_gu: fg,
-                gx_d: fd,
-            },
-        );
-        Some((tab_gu, tab_d, fg, fd))
+        let ex = Ex {
+            tab_gu,
+            tab_d,
+            gx_gu: fg,
+            gx_d: fd,
+            gx_a: fa,
+            gx_d2: fd2,
+            gx_a2: fa2,
+        };
+        self.experts.insert(key, ex);
+        Some(ex)
     }
 }
 
@@ -473,7 +521,7 @@ struct MoeL {
     modal_up: Vec<L>,
     modal_down: Vec<L>,
     halves: bool,
-    ex: (u64, u64, F, F),
+    ex: Ex,
     heads: usize,
     ne: usize,
     k: usize,
@@ -650,10 +698,24 @@ impl CudaMagi2 {
         if m.layers.is_empty() || t == 0 {
             return Err(String::new());
         }
-        if n != 4 || hd != 128 || hq != hkv || hq > 64 || !half.is_multiple_of(4) || 2 * half > hd || !c.is_multiple_of(256) {
+        if n != 4
+            || hd != 128
+            || hkv == 0
+            || !hq.is_multiple_of(hkv)
+            || hq > 64
+            || !half.is_multiple_of(4)
+            || 2 * half > hd
+            || !c.is_multiple_of(256)
+        {
             return Err(format!("streams {n}, heads {hq} / {hkv} of {hd}, hidden {c}"));
         }
-        if x.s.len() != t * w
+        let ad = &m.adapters;
+        let ins = ad.embed.map(|e| e.2);
+        let cout = ad.head.iter().map(|h| h.2).max().unwrap_or(0);
+        if x.x.len() != x.counts.iter().zip(ins).map(|(c, n)| c * n).sum::<usize>()
+            || !(x.time.is_empty() || (x.time.len() == t * x.time_channels && x.time_channels <= w))
+            || ad.embed.iter().any(|e| e.0.len() != w * e.2 || e.1.len() != w)
+            || ad.head.iter().any(|h| h.0.len() != w || h.1.len() != w * h.2)
             || x.cos.len() != t * half
             || x.sin.len() != t * half
             || x.counts.iter().sum::<usize>() != t
@@ -714,7 +776,7 @@ impl CudaMagi2 {
                     }
                     let dh = sp / nh;
                     if ne > 256
-                        || dh > 256
+                        || dh > 512
                         || !dh.is_multiple_of(32)
                         || !de.is_multiple_of(32)
                         || k == 0
@@ -773,9 +835,15 @@ impl CudaMagi2 {
         let r = t.min(ch);
         let split = m.split_attention || self.f.attn[0].is_null();
         let plane = hq * t * hd * 2;
+        let kplane = hkv * t * hd * 2;
         let tk = t.next_multiple_of(64);
-        let vplane = hqd * tk * 2;
+        let vplane = hkv * hd * tk * 2;
         let (sp, ek, de, dh) = moe_dims.unwrap_or((0, 0, 0, 0));
+        let fused = moe_fused()
+            && ll.iter().all(|l| match &l.mlp {
+                ML::Moe(mo) => !mo.ex.gx_a.is_null() && mo.de.is_multiple_of(64),
+                ML::Dense { .. } => true,
+            });
         let ents = r * ek;
         let maxt = if ek > 0 {
             ents.div_ceil(MOE_BM as usize)
@@ -798,13 +866,16 @@ impl CudaMagi2 {
         }
         let need = [
             (B::S, t * w * 4),
+            (B::In, x.x.len() * 4),
+            (B::Time, x.time.len() * 4),
+            (B::Out, t * cout * 4),
             (B::Coef, t * 20 * 4),
             (B::G, t * hq * 4),
             (B::Qp, plane),
-            (B::Kp, plane),
+            (B::Kp, kplane),
             (B::QpL, if split { plane } else { 0 }),
-            (B::KpL, if split { plane } else { 0 }),
-            (B::V, t * hqd * 4),
+            (B::KpL, if split { kplane } else { 0 }),
+            (B::V, t * hkv * hd * 4),
             (B::Vp, vplane),
             (B::VpL, if split { vplane } else { 0 }),
             (B::Vs, 64 * 4),
@@ -835,7 +906,7 @@ impl CudaMagi2 {
             (B::SelW, ents * 4),
             (B::List, ents * 4),
             (B::Tiles, (1 + 3 * maxt) * 4),
-            (B::Raw, ents * 2 * de * 4),
+            (B::Raw, if fused { 0 } else { ents * 2 * de * 4 }),
             (B::Acth, ents * de * 2),
             (B::Rsa, ents * 4),
             (B::D, ents * dh * 4),
@@ -924,14 +995,22 @@ impl CudaMagi2 {
                     router,
                 });
             }
+            let mut adc = AdaptC::default();
+            for (i, e) in ad.embed.iter().enumerate() {
+                adc.embed[i] = (k.put(e.0), k.put(e.1), e.2);
+            }
+            for (i, h) in ad.head.iter().enumerate() {
+                adc.head[i] = (k.put(h.0), k.put(h.1), h.2);
+            }
             if !self.upload(B::Stat, &k.0) {
                 return Err("no device memory for the constants".into());
             }
-            self.stat = Some((m.key, offs));
+            self.stat = Some((m.key, offs, adc));
         }
         let prof = crate::gpu::profiling();
         let t0 = Instant::now();
-        let ok = self.upload(B::S, x.s)
+        let ok = self.upload(B::In, x.x)
+            && self.upload(B::Time, x.time)
             && self.upload(B::Perm, x.perm)
             && self.upload(B::Cos, x.cos)
             && self.upload(B::Sin, x.sin)
@@ -942,6 +1021,7 @@ impl CudaMagi2 {
             return Err("no device memory for the inputs".into());
         }
         let offs = std::mem::take(&mut self.stat.as_mut().unwrap().1);
+        let adc = self.stat.as_ref().unwrap().2;
         let [cv, ca, ct] = x.counts;
         let mut run = Run {
             s: self,
@@ -954,7 +1034,9 @@ impl CudaMagi2 {
             segs: [(0, cv), (cv, ca), (cv + ca, ct)],
         };
         run.mark(0);
-        let ok = run.layers(&ll, &offs, t, r, c, hq, hd, half, split, x.cu);
+        let ok = run.embed(&adc, w, x.time_channels, !x.time.is_empty())
+            && run.layers(&ll, &offs, t, r, c, (hq, hkv), hd, half, split, (fused, m.moe_tile), x.cu)
+            && run.head(&adc, w, cout);
         self.stat.as_mut().unwrap().1 = offs;
         if !ok {
             unsafe { be.cu.cuCtxSynchronize() };
@@ -962,9 +1044,9 @@ impl CudaMagi2 {
             return Err("a kernel launch failed".into());
         }
         out.clear();
-        out.resize(t * w, 0.0);
+        out.resize(t * cout, 0.0);
         let td = Instant::now();
-        if !be.dtoh(out, self.at(B::S)) {
+        if !be.dtoh(out, self.at(B::Out)) {
             self.release();
             return Err("a copy from the device failed".into());
         }
@@ -977,13 +1059,95 @@ impl CudaMagi2 {
         PASSES.fetch_add(1, Relaxed);
         PASS_NS.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
         if crate::magi2::nn::trace() {
-            eprintln!("[magi2 cuda: whole pass of {t} rows in {:.1} ms]", t0.elapsed().as_secs_f64() * 1e3);
+            let attn = if split {
+                "split"
+            } else if self.f.fa.is_null() || !fa_on() {
+                "flash"
+            } else {
+                "fa2"
+            };
+            eprintln!(
+                "[magi2 cuda: whole pass of {t} rows in {:.1} ms; attention {attn}, experts' activation {}]",
+                t0.elapsed().as_secs_f64() * 1e3,
+                if fused { "fused" } else { "apart" }
+            );
         }
         Ok(())
     }
 }
 
 impl Run<'_> {
+    /// `y[rows][n_out] (ldy) = x[rows][n_in] (ldx) W^T + b` in f32 (b 0: none).
+    #[allow(clippy::too_many_arguments)]
+    fn sgemm(&self, x: u64, ldx: usize, w: u64, b: u64, n_out: usize, n_in: usize, rows: usize, y: u64, ldy: usize) -> bool {
+        if rows == 0 {
+            return true;
+        }
+        let (ldx, no, ni, ro, ldy) = (ldx as u32, n_out as u32, n_in as u32, rows as u32, ldy as u32);
+        self.launch(
+            self.s.f.sgemm,
+            (no.div_ceil(64), ro.div_ceil(64)),
+            256,
+            &mut args![x, ldx, w, b, no, ni, ro, y, ldy],
+        )
+    }
+
+    /// The pre-adapter: each modality's rows through its embedder into S, the time rows over
+    /// their first channels.
+    fn embed(&mut self, a: &AdaptC, w: usize, tc: usize, time: bool) -> bool {
+        let mut ok = true;
+        let mut off = 0u64;
+        for (m, &(wo, bo, nin)) in a.embed.iter().enumerate() {
+            let (r0, len) = self.segs[m];
+            ok = ok
+                && self.sgemm(
+                    self.at(B::In) + 4 * off,
+                    nin,
+                    self.cf(wo),
+                    self.cf(bo),
+                    w,
+                    nin,
+                    len,
+                    self.at(B::S) + (r0 * w * 4) as u64,
+                    w,
+                );
+            off += (len * nin) as u64;
+        }
+        let t = self.segs[2].0 + self.segs[2].1;
+        if time && t > 0 {
+            let (s, wu, tm, tcu, tu) = (self.at(B::S), w as u32, self.at(B::Time), tc as u32, t as u32);
+            ok = ok
+                && self.launch(
+                    self.s.f.put_time,
+                    ((t * tc).div_ceil(256) as u32, 1),
+                    256,
+                    &mut args![s, wu, tm, tcu, tu],
+                );
+        }
+        self.mark(0);
+        ok
+    }
+
+    /// The post-adapter: the video and audio rows of S RMS-normed in place with their final
+    /// norm, then their heads into Out (rows of `cout`, text rows and the columns past a head's
+    /// n_out zero).
+    fn head(&mut self, a: &AdaptC, w: usize, cout: usize) -> bool {
+        let t = self.segs[2].0 + self.segs[2].1;
+        let mut ok = unsafe { self.s.be.cu.cuMemsetD8_v2(self.at(B::Out), 0, t * cout * 4) } == 0;
+        for (m, &(no, wo, nout)) in a.head.iter().enumerate() {
+            let (r0, len) = self.segs[m];
+            if len == 0 {
+                continue;
+            }
+            let (x, wu, nw, eps) = (self.at(B::S) + (r0 * w * 4) as u64, w as u32, self.cf(no), self.eps);
+            ok = ok
+                && self.launch(self.s.f.rms_rows, (len as u32, 1), 256, &mut args![x, wu, nw, eps])
+                && self.sgemm(x, w, self.cf(wo), 0, nout, w, len, self.at(B::Out) + (r0 * cout * 4) as u64, cout);
+        }
+        self.mark(0);
+        ok
+    }
+
     /// Every layer over the residual in S.
     #[allow(clippy::too_many_arguments)]
     fn layers(
@@ -993,14 +1157,16 @@ impl Run<'_> {
         t: usize,
         r: usize,
         c: usize,
-        hq: usize,
+        (hq, hkv): (usize, usize),
         hd: usize,
         half: usize,
         split: bool,
+        (fused, moe_tile): (bool, usize),
         cu: &[usize],
     ) -> bool {
         let mut ok = true;
-        let hqd = hq * hd;
+        let (hqd, hvd) = (hq * hd, hkv * hd);
+        let fa = fa_on();
         let chunks: Vec<(usize, usize)> = (0..t).step_by(r).map(|r0| (r0, r.min(t - r0))).collect();
         for (l, lc) in ll.iter().zip(offs) {
             if !ok {
@@ -1016,10 +1182,11 @@ impl Run<'_> {
                     && self.mgemm(&l.qkv, r0, n, self.at(B::Xh), self.at(B::Y))
                     && self.mgemm(&l.gate, r0, n, self.at(B::Xh), self.at(B::Gl));
                 self.mark(3);
-                let (gl, rs, hqu, nu, g) = (
+                let (gl, rs, hqu, hkvu, nu, g) = (
                     self.at(B::Gl),
                     self.at(B::Rs),
                     hq as u32,
+                    hkv as u32,
                     n as u32,
                     self.at(B::G) + (r0 * hq * 4) as u64,
                 );
@@ -1041,21 +1208,21 @@ impl Run<'_> {
                         (n as u32, 1),
                         256,
                         &mut args![
-                            y, rs, hqu, hqu, qn, kn, nws, c0, c1, row0, eps, cs, sn, halfu, perm, np, qh, ql, kh, kl, v, vmax
+                            y, rs, hqu, hkvu, qn, kn, nws, c0, c1, row0, eps, cs, sn, halfu, perm, np, qh, ql, kh, kl, v, vmax
                         ],
                     );
                 self.mark(2);
             }
             // The values' planes, scaled per head, then each packed sequence's attention.
-            let (vmax, hqu, vs, v) = (self.at(B::Vmax), hq as u32, self.at(B::Vs), self.at(B::V));
+            let (vmax, hkvu, vs, v) = (self.at(B::Vmax), hkv as u32, self.at(B::Vs), self.at(B::V));
             let tk = t.next_multiple_of(64);
-            let (xs, z, hdu, nu, nku) = (hqd as u64, 0u32, hd as u32, t as u32, tk as u32);
+            let (xs, z, hdu, nu, nku) = (hvd as u64, 0u32, hd as u32, t as u32, tk as u32);
             let (vh, vl) = (self.at(B::Vp), if split { self.at(B::VpL) } else { 0 });
             ok = ok
-                && self.launch(self.s.f.vs_fin, (1, 1), 64, &mut args![vmax, hqu, vs])
+                && self.launch(self.s.f.vs_fin, (1, 1), 64, &mut args![vmax, hkvu, vs])
                 && self.launch(
                     self.s.f.v_planes,
-                    (tk.div_ceil(2).div_ceil(256) as u32, hqd as u32),
+                    (tk.div_ceil(2).div_ceil(256) as u32, hvd as u32),
                     256,
                     &mut args![v, xs, z, hdu, hdu, nu, nku, vs, vh, vl],
                 );
@@ -1080,9 +1247,23 @@ impl Run<'_> {
                 pad: 0,
                 sink: lc.sink.map_or(0, |o| self.cf(o)),
             };
+            let group = (hq / hkv) as u32;
+            let ffa = if split || !fa { std::ptr::null_mut() } else { self.s.f.fa };
             for wnd in cu.windows(2) {
                 let (lo, hi) = (wnd[0] as u32, wnd[1] as u32);
-                if hi > lo {
+                if hi <= lo {
+                    continue;
+                }
+                if !ffa.is_null() {
+                    ok = ok
+                        && self.s.be.launch_shm(
+                            ffa,
+                            ((hi - lo).div_ceil(128), hq as u32, 1),
+                            256,
+                            FA_SMEM,
+                            &mut args![p, lo, hi, group],
+                        );
+                } else if group == 1 {
                     ok = ok
                         && !f.is_null()
                         && self.s.be.launch_shm(
@@ -1092,6 +1273,35 @@ impl Run<'_> {
                             flash_smem(hd, fq as usize, planes),
                             &mut args![p, lo, hi],
                         );
+                } else {
+                    // `flash_body` reads key head `blockIdx.y`: one launch per query head, the
+                    // planes offset to its key / value head.
+                    for h in 0..hq {
+                        let kv = (h / (hq / hkv)) as u64;
+                        let off = |a: u64, per: u64| if a == 0 { 0 } else { a + per };
+                        let (qp, kp, vp) = ((t * hd * 2) as u64, (t * hd * 2) as u64, (hd * tk * 2) as u64);
+                        let ph = AttP {
+                            qh: off(p.qh, h as u64 * qp),
+                            ql: off(p.ql, h as u64 * qp),
+                            kh: off(p.kh, kv * kp),
+                            kl: off(p.kl, kv * kp),
+                            vh: off(p.vh, kv * vp),
+                            vl: off(p.vl, kv * vp),
+                            vs: p.vs + 4 * kv,
+                            out: p.out + (h * hd * 4) as u64,
+                            sink: off(p.sink, 4 * h as u64),
+                            ..p
+                        };
+                        ok = ok
+                            && !f.is_null()
+                            && self.s.be.launch_shm(
+                                f,
+                                ((hi - lo).div_ceil(fq), 1, 1),
+                                4 * fq,
+                                flash_smem(hd, fq as usize, planes),
+                                &mut args![ph, lo, hi],
+                            );
+                    }
                 }
             }
             self.mark(4);
@@ -1187,17 +1397,37 @@ impl Run<'_> {
                         let (sel, selw, mh, rsm, flag) =
                             (self.at(B::Sel), self.at(B::SelW), self.at(B::Mh), self.at(B::Rsm), self.at(B::Flag));
                         let ents = (n * heads * k) as u32;
-                        let (nexp, bm, list, tiles) = ((heads * ne) as u32, MOE_BM, self.at(B::List), self.at(B::Tiles));
+                        // Tiles of 128 entries when the experts average that many (each
+                        // expert's weights then unpacked half as often).
+                        let nexp = (heads * ne) as u32;
+                        let big = fused
+                            && !ex.gx_a2.is_null()
+                            && !ex.gx_d2.is_null()
+                            && match moe_tile {
+                                64 => false,
+                                128 => true,
+                                _ => ents >= 2 * MOE_BM * nexp,
+                            };
+                        let (bm, list, tiles) = (if big { 2 * MOE_BM } else { MOE_BM }, self.at(B::List), self.at(B::Tiles));
                         ok =
                             ok && self.launch(
-                                self.s.f.route,
+                                self.s.f.route[usize::from(dh > 256)],
                                 (n.div_ceil(16) as u32, nh),
                                 256,
                                 &mut args![mi_p, rs, rows, nh, dhu, gtp, ebp, neu, ku, sig, nrm, sc, sel, selw, mh, rsm, flag],
                             ) && self.launch(self.s.f.group, (1, 1), 1024, &mut args![sel, ents, nexp, bm, list, tiles]);
                         self.mark(5);
-                        let maxt = (ents as usize).div_ceil(MOE_BM as usize) as u32 + nexp;
-                        let (tab_gu, tab_d, gx_gu, gx_d) = *ex;
+                        let maxt = ents.div_ceil(bm) + nexp;
+                        let Ex {
+                            tab_gu,
+                            tab_d,
+                            gx_gu,
+                            gx_d,
+                            gx_a,
+                            gx_d2,
+                            gx_a2,
+                        } = *ex;
+                        let (gx_a, gx_d) = if big { (gx_a2, gx_d2) } else { (gx_a, gx_d) };
                         let (raw, acth, rsa, d) = (self.at(B::Raw), self.at(B::Acth), self.at(B::Rsa), self.at(B::D));
                         let deu = *de as u32;
                         let pg = GemmH {
@@ -1222,9 +1452,19 @@ impl Run<'_> {
                         };
                         let one = 1u32;
                         let mo = self.at(B::Mo);
+                        let gu_grid = ((2 * deu).div_ceil(128), maxt);
                         ok = ok
-                            && self.launch(gx_gu, ((2 * deu).div_ceil(128), maxt), 256, &mut args![tab_gu, pg, list, tiles, ku])
-                            && self.launch(self.s.f.moe_act, (ents, 1), 256, &mut args![raw, rsm, ku, deu, acth, rsa, flag])
+                            && if fused {
+                                // The activation in the GEMM's epilogue: f16 rows of de times
+                                // 2^8 (no per-row scale: rsa null).
+                                let pa = GemmH { y: acth, ys: deu, ..pg };
+                                self.launch(gx_a, gu_grid, 256, &mut args![tab_gu, pa, list, tiles, ku, rsm, ku])
+                            } else {
+                                self.launch(gx_gu, gu_grid, 256, &mut args![tab_gu, pg, list, tiles, ku])
+                                    && self.launch(self.s.f.moe_act, (ents, 1), 256, &mut args![raw, rsm, ku, deu, acth, rsa, flag])
+                            };
+                        let rsa = if fused { 0 } else { rsa };
+                        ok = ok
                             && self.launch(gx_d, (dhu.div_ceil(128), maxt), 256, &mut args![tab_d, pd, list, tiles, one])
                             && self.launch(self.s.f.moe_comb, (n as u32 * nh, 1), 256, &mut args![d, rsa, selw, ku, dhu, mo]);
                         self.mark(6);

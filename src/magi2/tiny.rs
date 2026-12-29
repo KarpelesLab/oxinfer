@@ -425,24 +425,82 @@ pub(crate) fn full_layout_of(c: &DitConfig, t: &Tensors) -> Tensors {
 /// hidden size), dense layers 0 and 3 (multi-modality), MoE layers 1 and 2.
 #[cfg(test)]
 pub(crate) fn full_tensors(seed: u64) -> Tensors {
+    full_tensors_sized(seed, &FullDims::default())
+}
+
+/// The sizes of [`full_tensors_sized`].
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) struct FullDims {
+    pub hidden: usize,
+    pub head_dim: usize,
+    pub q_heads: usize,
+    pub kv_heads: usize,
+    /// MoE split width, heads, experts per head, expert width, shared / per-modality width.
+    pub split: usize,
+    pub moe_heads: usize,
+    pub experts: usize,
+    pub expert_inter: usize,
+    pub shared_inter: usize,
+    /// The dense layers' SwiGLU width.
+    pub ffn: usize,
+    /// Video, audio and text input channels.
+    pub inputs: [usize; 3],
+}
+
+#[cfg(test)]
+impl Default for FullDims {
+    fn default() -> Self {
+        Self {
+            hidden: 64,
+            head_dim: 16,
+            q_heads: 8,
+            kv_heads: 2,
+            split: 128,
+            moe_heads: 2,
+            experts: 4,
+            expert_inter: 16,
+            shared_inter: 16,
+            ffn: 128,
+            inputs: [8, 6, 12],
+        }
+    }
+}
+
+/// [`full_tensors`] of other sizes.
+#[cfg(test)]
+pub(crate) fn full_tensors_sized(seed: u64, d: &FullDims) -> Tensors {
     let mut t = Tensors::default();
     let r = &mut Rng(seed);
-    let (h, n, hd, hq, hkv) = (64usize, 4usize, 16usize, 8usize, 2usize);
+    let (h, n, hd, hq, hkv) = (d.hidden, 4usize, d.head_dim, d.q_heads, d.kv_heads);
     let (w, k) = (n * h, 2 * n + n * n);
-    let (split, mh, ex, de, si) = (128usize, 2usize, 4usize, 16usize, 16usize);
-    for (m, cin) in [("video", 8usize), ("audio", 6), ("text", 12)] {
+    let (split, mh, ex, de, si) = (d.split, d.moe_heads, d.experts, d.expert_inter, d.shared_inter);
+    let sh = 1.5 / (h as f32).sqrt();
+    for (m, cin) in [("video", d.inputs[0]), ("audio", d.inputs[1]), ("text", d.inputs[2])] {
         t.add(r, &format!("pre_adapter.{m}_embedder.weight"), &[w, cin], 0.6, 0.0);
         t.add(r, &format!("pre_adapter.{m}_embedder.bias"), &[w], 0.2, 0.0);
     }
-    t.add(r, "post_adapter.final_linear_video.weight", &[8, w], 1.0 / (w as f32).sqrt(), 0.0);
-    t.add(r, "post_adapter.final_linear_audio.weight", &[6, w], 1.0 / (w as f32).sqrt(), 0.0);
+    t.add(
+        r,
+        "post_adapter.final_linear_video.weight",
+        &[d.inputs[0], w],
+        1.0 / (w as f32).sqrt(),
+        0.0,
+    );
+    t.add(
+        r,
+        "post_adapter.final_linear_audio.weight",
+        &[d.inputs[1], w],
+        1.0 / (w as f32).sqrt(),
+        0.0,
+    );
     for l in 0..4 {
         let p = format!("block.layers.{l}");
         let nm = if l == 0 || l == 3 { 3 } else { 1 };
         let a = format!("{p}.attention");
         t.add(r, &format!("{a}.pre_norm.weight"), &[nm * h], 0.3, 0.0);
-        t.add(r, &format!("{a}.linear_qkv.weight"), &[nm * (hq + 2 * hkv) * hd, h], 1.5 / 8.0, 0.0);
-        t.add(r, &format!("{a}.linear_g.weight"), &[nm * hq, h], 1.5 / 8.0, 0.0);
+        t.add(r, &format!("{a}.linear_qkv.weight"), &[nm * (hq + 2 * hkv) * hd, h], sh, 0.0);
+        t.add(r, &format!("{a}.linear_g.weight"), &[nm * hq, h], sh, 0.0);
         t.add(
             r,
             &format!("{a}.linear_proj.weight"),
@@ -468,7 +526,7 @@ pub(crate) fn full_tensors(seed: u64) -> Tensors {
         if l == 1 || l == 2 {
             let ne = mh * ex;
             let dh = split / mh;
-            t.add(r, &format!("{mp}.split_linear.weight"), &[split, h], 1.5 / 8.0, 0.0);
+            t.add(r, &format!("{mp}.split_linear.weight"), &[split, h], sh, 0.0);
             t.add(
                 r,
                 &format!("{mp}.merge_linear.weight"),
@@ -476,10 +534,16 @@ pub(crate) fn full_tensors(seed: u64) -> Tensors {
                 1.0 / (split as f32).sqrt(),
                 0.0,
             );
-            t.add(r, &format!("{mp}.shared_gate_up_proj.weight"), &[2 * si, h], 1.5 / 8.0, 0.0);
-            t.add(r, &format!("{mp}.shared_down_proj.weight"), &[h, si], 0.25, 0.0);
-            t.add(r, &format!("{mp}.modality_gate_up_proj.weight"), &[3 * 2 * si, h], 1.5 / 8.0, 0.0);
-            t.add(r, &format!("{mp}.modality_down_proj.weight"), &[3 * h, si], 0.25, 0.0);
+            t.add(r, &format!("{mp}.shared_gate_up_proj.weight"), &[2 * si, h], sh, 0.0);
+            t.add(r, &format!("{mp}.shared_down_proj.weight"), &[h, si], 1.0 / (si as f32).sqrt(), 0.0);
+            t.add(r, &format!("{mp}.modality_gate_up_proj.weight"), &[3 * 2 * si, h], sh, 0.0);
+            t.add(
+                r,
+                &format!("{mp}.modality_down_proj.weight"),
+                &[3 * h, si],
+                1.0 / (si as f32).sqrt(),
+                0.0,
+            );
             t.add(r, &format!("{mp}.moe_mlp.router.weight"), &[ne, dh], 0.5, 0.0);
             t.add(r, &format!("{mp}.moe_mlp.router.expert_bias"), &[ne], 0.1, 0.0);
             t.add(
@@ -489,10 +553,16 @@ pub(crate) fn full_tensors(seed: u64) -> Tensors {
                 1.5 / (dh as f32).sqrt(),
                 0.0,
             );
-            t.add(r, &format!("{mp}.moe_mlp.W_down"), &[ne, dh, de], 0.25, 0.0);
+            t.add(r, &format!("{mp}.moe_mlp.W_down"), &[ne, dh, de], 1.0 / (de as f32).sqrt(), 0.0);
         } else {
-            t.add(r, &format!("{mp}.gate_up_proj.weight"), &[nm * 2 * 128, h], 1.5 / 8.0, 0.0);
-            t.add(r, &format!("{mp}.down_proj.weight"), &[nm * h, 128], 1.0 / (128f32).sqrt(), 0.0);
+            t.add(r, &format!("{mp}.gate_up_proj.weight"), &[nm * 2 * d.ffn, h], sh, 0.0);
+            t.add(
+                r,
+                &format!("{mp}.down_proj.weight"),
+                &[nm * h, d.ffn],
+                1.0 / (d.ffn as f32).sqrt(),
+                0.0,
+            );
         }
     }
     t

@@ -2812,9 +2812,13 @@ __device__ __forceinline__ GhSmem<BM, BN>& gh_smem() {
     }
 }
 // MAP (`gemmhx_K`): tile row i reads activation row map[i] / adiv and writes output row map[i].
-template <int K, int BM, int BN, int NTH = 256, bool MAP = false>
+// EPI 1 (`gemmhxa_K`, with MAP): a gate / up pair fused with its clamped SwiGLU (`swiglu7`):
+// the matrix holds de gate rows then de up rows (p.n_out = 2 de), the tile's 16-column groups
+// take 8 gate rows and the 8 up rows of the same outputs, and output j of row map[i] is the f16
+// swiglu7(g a, u a) 2^8 (a = ers[map[i] / ek]; |swiglu7| <= 56) at ((u16*)p.y)[map[i] p.ys + j].
+template <int K, int BM, int BN, int NTH = 256, bool MAP = false, int EPI = 0>
 __device__ __forceinline__ void gemmh_seg(const W& w, const GemmH& p, u32 m0, u32 n0, u32 kb0, u32 kb1, float* fix,
-                                          const u32* map = nullptr, u32 adiv = 1) {
+                                          const u32* map = nullptr, u32 adiv = 1, const float* ers = nullptr, u32 ek = 1, u32 de = 0) {
     // NTH / 32 warps, 4 along the outputs; each warp RPW rows x BN / 4 outputs.
     // NTH / 32 warps, WNW along the outputs (2 for the 256-row tile on 8 warps: 64 x 64 warp
     // tiles, fewer fragment loads per MMA; 1 for the 512 x 64 tile, the same warp tiles), else 4.
@@ -2842,6 +2846,7 @@ __device__ __forceinline__ void gemmh_seg(const W& w, const GemmH& p, u32 m0, u3
     bool bthr = br < BN;
     u32 wr = n0 + br;
     bool bok = bthr && wr < p.n_out;
+    if constexpr (EPI == 1) wr = (wr & 8u) ? de + (wr >> 4) * 8 + (wr & 7u) : (wr >> 4) * 8 + (wr & 7u);
     const u8* wrow = w.q + (u64)min(wr, p.n_out - 1) * w.rb;
     auto load_a = [&](u32 b, u32 st) {
 #pragma unroll
@@ -2956,6 +2961,33 @@ __device__ __forceinline__ void gemmh_seg(const W& w, const GemmH& p, u32 m0, u3
         __syncthreads();
     }
     u32 g = lane >> 2, c4 = lane & 3;
+    if constexpr (EPI == 1) {
+        static_assert(MAP && NT % 2 == 0 && (BN / WNW) % 16 == 0, "gemmh_seg: EPI 1 tiles");
+#pragma unroll
+        for (int mt = 0; mt < MT; mt++)
+#pragma unroll
+            for (int h = 0; h < 2; h++) {
+                u32 rr = m0 + wm + 16 * mt + g + 8 * h;
+                if (rr >= p.rows) continue;
+                u32 e = map[rr];
+                float a = ers[e / ek] * w.f;
+                u32* o = (u32*)((u16*)p.y + (u64)e * p.ys);
+#pragma unroll
+                for (int nt = 0; nt < NT; nt += 2) {
+                    u32 j = (n0 + wn + 8 * nt) / 2 + 2 * c4;
+                    if (j >= de) continue;
+                    float r2[2];
+#pragma unroll
+                    for (int c = 0; c < 2; c++) {
+                        float gv = fminf(acc[mt][nt][2 * h + c] * a, 7.f);
+                        float uv = fminf(fmaxf(acc[mt][nt + 1][2 * h + c] * a, -7.f), 7.f);
+                        r2[c] = gv / (1.f + expf(-1.702f * gv)) * (uv + 1.f) * 256.f;
+                    }
+                    o[j / 2] = pack_h2(r2[0], r2[1]);
+                }
+            }
+        return;
+    }
 #pragma unroll
     for (int mt = 0; mt < MT; mt++)
 #pragma unroll
@@ -2996,6 +3028,18 @@ __device__ __forceinline__ void gemmhx_body(const W* tab, GemmH p, const u32* li
     if (n0 >= p.n_out) return;
     p.rows = d[2];
     gemmh_seg<K, BM, BN, 256, true>(tab[d[0]], p, 0, n0, 0, p.n_in / 32, nullptr, list + d[1], adiv);
+}
+// `gemmhx_body` over gate / up pairs fused with their activation (`gemmh_seg`'s EPI 1; p.n_out
+// = 2 de, p.ys = de, outputs f16).
+template <int K, int BM, int BN>
+__device__ __forceinline__ void gemmhxa_body(const W* tab, GemmH p, const u32* list, const u32* tiles, u32 adiv, const float* ers, u32 ek) {
+    u32 tile = blockIdx.y;
+    if (tile >= tiles[0]) return;
+    const u32* d = tiles + 1 + 3 * tile;
+    u32 n0 = blockIdx.x * BN;
+    if (n0 >= p.n_out) return;
+    p.rows = d[2];
+    gemmh_seg<K, BM, BN, 256, true, 1>(tab[d[0]], p, 0, n0, 0, p.n_in / 32, nullptr, list + d[1], adiv, ers, ek, p.n_out / 2);
 }
 // Stream-K (`gemmhk_K`): the grid's blocks (a persistent grid of what the GPU holds at once)
 // take equal shares of all 128 x 128 tiles' 32-wide steps, tiles in order (rows fastest). A
@@ -4293,6 +4337,17 @@ struct PkJob {
     extern "C" __global__ void __launch_bounds__(256, 3) gemmhm_##K(W w, GemmH p) { gemmh_body<K, 64, 128>(w, p); }                 \
     extern "C" __global__ void __launch_bounds__(256, 3) gemmhx_##K(const W* tab, GemmH p, const u32* list, const u32* tiles, u32 adiv) { \
         gemmhx_body<K, 64, 128>(tab, p, list, tiles, adiv);                                                                         \
+    }                                                                                                                                  \
+    extern "C" __global__ void __launch_bounds__(256, 3)                                                                               \
+        gemmhxa_##K(const W* tab, GemmH p, const u32* list, const u32* tiles, u32 adiv, const float* ers, u32 ek) {                    \
+        gemmhxa_body<K, 64, 128>(tab, p, list, tiles, adiv, ers, ek);                                                                  \
+    }                                                                                                                                  \
+    extern "C" __global__ void __launch_bounds__(256, 2) gemmhx2_##K(const W* tab, GemmH p, const u32* list, const u32* tiles, u32 adiv) { \
+        gemmhx_body<K, 128, 128>(tab, p, list, tiles, adiv);                                                                        \
+    }                                                                                                                                  \
+    extern "C" __global__ void __launch_bounds__(256, 2)                                                                               \
+        gemmhxa2_##K(const W* tab, GemmH p, const u32* list, const u32* tiles, u32 adiv, const float* ers, u32 ek) {                   \
+        gemmhxa_body<K, 128, 128>(tab, p, list, tiles, adiv, ers, ek);                                                                 \
     }                                                                                                                                  \
     extern "C" __global__ void __launch_bounds__(256, 3) gemmhs_##K(W w, GemmH p) { gemmh_body<K, 64, 64>(w, p); }                 \
     extern "C" __global__ void __launch_bounds__(256, 2) gemmhk_##K(W w, GemmH p, float* fix) { gemmhk_body<K, 128, 256>(w, p, fix); } \

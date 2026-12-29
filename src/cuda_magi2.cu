@@ -348,13 +348,13 @@ extern "C" __global__ void __launch_bounds__(256) m2_attn_out(const float* att, 
 // the probabilities (over their sum with `norm`) times `scale`, written in that order:
 // sel[hr k + j] = h ne + e, selw[...] the weight, hr = r nh + h. Also the head-row as an f16 row
 // mh[hr] (dh) after its power of two (rsm[hr]). Grid (rows / M2_RB, nh); ne at most 256, dh at
-// most 256, k at most 32.
+// most DH (`m2_route`: 256, `m2_route512`: 512), k at most 32.
 #define M2_RB 16
-extern "C" __global__ void __launch_bounds__(256) m2_route(const float* mi, const float* rs, u32 rows, u32 nh, u32 dh, const float* gt, const float* bias,
-                                                           u32 ne, u32 k, u32 sig, u32 norm, float scale, u32* sel, float* selw, u16* mh, float* rsm,
-                                                           u32* flag) {
-    __shared__ float xs[M2_RB][256];
-    __shared__ float sc[M2_RB][257];
+template <int DH>
+__device__ __forceinline__ void m2_route_body(const float* mi, const float* rs, u32 rows, u32 nh, u32 dh, const float* gt, const float* bias, u32 ne,
+                                              u32 k, u32 sig, u32 norm, float scale, u32* sel, float* selw, u16* mh, float* rsm, u32* flag) {
+    __shared__ float xs[M2_RB][DH];
+    __shared__ float sc[M2_RB][DH == 256 ? 257 : 256];
     u32 tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     u32 h = blockIdx.y, r0 = blockIdx.x * M2_RB;
     for (u32 i = tid; i < M2_RB * dh; i += 256) {
@@ -458,6 +458,16 @@ extern "C" __global__ void __launch_bounds__(256) m2_route(const float* mi, cons
         }
     }
 }
+extern "C" __global__ void __launch_bounds__(256) m2_route(const float* mi, const float* rs, u32 rows, u32 nh, u32 dh, const float* gt, const float* bias,
+                                                           u32 ne, u32 k, u32 sig, u32 norm, float scale, u32* sel, float* selw, u16* mh, float* rsm,
+                                                           u32* flag) {
+    m2_route_body<256>(mi, rs, rows, nh, dh, gt, bias, ne, k, sig, norm, scale, sel, selw, mh, rsm, flag);
+}
+extern "C" __global__ void __launch_bounds__(256) m2_route512(const float* mi, const float* rs, u32 rows, u32 nh, u32 dh, const float* gt,
+                                                              const float* bias, u32 ne, u32 k, u32 sig, u32 norm, float scale, u32* sel, float* selw,
+                                                              u16* mh, float* rsm, u32* flag) {
+    m2_route_body<512>(mi, rs, rows, nh, dh, gt, bias, ne, k, sig, norm, scale, sel, selw, mh, rsm, flag);
+}
 
 // ---- the routed experts' entries (head-row hr's slot j is hr k + j, its expert sel[...])
 // grouped by expert as `gemmhx_K` takes them: list[] the entries by expert (any order within
@@ -507,14 +517,14 @@ extern "C" __global__ void __launch_bounds__(256) m2_moe_act(const float* raw, c
 }
 
 // ---- out[hr][c] = sum_j selw[hr k + j] d[hr k + j][c] rsa[hr k + j] (the down GEMM's rows of
-// dh, slots in order). One block per head-row.
+// dh, slots in order; rsa null: 2^-8, `gemmhxa_K`'s activations). One block per head-row.
 extern "C" __global__ void __launch_bounds__(256) m2_moe_comb(const float* d, const float* rsa, const float* selw, u32 k, u32 dh, float* out) {
     u64 hr = blockIdx.x;
     for (u32 c = threadIdx.x; c < dh; c += 256) {
         float acc = 0.f;
         for (u32 j = 0; j < k; j++) {
             u64 e = hr * k + j;
-            acc += selw[e] * (d[e * dh + c] * rsa[e]);
+            acc += selw[e] * (d[e * dh + c] * (rsa ? rsa[e] : 1.f / 256.f));
         }
         out[hr * dh + c] = acc;
     }
@@ -525,3 +535,247 @@ extern "C" __global__ void __launch_bounds__(256) m2_moe_comb(const float* d, co
 // blocks of 128 queries; `split`: pairs of halves, blocks of 64.
 extern "C" __global__ void __launch_bounds__(512) m2_attn_half(AttP p, u32 lo, u32 hi) { flash_body<128, 1, 128>(p, lo, hi, lo, hi); }
 extern "C" __global__ void __launch_bounds__(256) m2_attn_split(AttP p, u32 lo, u32 hi) { flash_body<128, 3>(p, lo, hi, lo, hi); }
+
+// ---- attention as FlashAttention-2 lays it out (f16 operands, heads of 128): one block of 8
+// warps per 128 queries of a head, 16 queries a warp, the queries' fragments read from shared
+// memory by `ldmatrix`, the scores and the softmax in the warp's registers (no shared memory
+// between the products), the probabilities handed to the second product as its A fragments.
+// Keys go 64 a step, the step's keys and values double-buffered in shared memory by cp.async
+// (rows swizzled: the 16-byte piece c of row r at c ^ (r & 7)). The product with the values goes
+// into accumulators of its own per step, added to the outputs in float32 (the tensor cores'
+// additions truncate: over 57k keys their sum drifts; one step's four are fine). Query head h
+// reads key / value head h / group.
+// p.scale: 1 / sqrt(128). Shared memory: 96 KiB (`M2_FA_SMEM`).
+#define M2_FA_Q 128
+#define M2_FA_K 64
+#define M2_FA_SMEM (M2_FA_Q * 256 + 2 * M2_FA_K * 256 + 2 * 128 * M2_FA_K * 2)
+
+__device__ __forceinline__ void m2_cp16(u32 dst, const void* src, bool ok) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(dst), "l"(src), "r"(ok ? 16 : 0));
+}
+__device__ __forceinline__ void m2_cp_commit() { asm volatile("cp.async.commit_group;"); }
+template <int N>
+__device__ __forceinline__ void m2_cp_wait() {
+    asm volatile("cp.async.wait_group %0;" ::"n"(N));
+}
+__device__ __forceinline__ void m2_ldm4(u32* r, u32 addr) {
+    asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(addr));
+}
+
+extern "C" __global__ void __launch_bounds__(256) m2_fa(AttP p, u32 lo, u32 hi, u32 group) {
+    extern __shared__ __align__(128) u8 fsm[];
+    const u32 tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, c4 = lane & 3;
+    const u32 head = blockIdx.y, kvh = head / group;
+    const u32 q0 = lo + blockIdx.x * M2_FA_Q;
+    if (q0 >= hi) return;
+    const u32 sQ = smem_addr(fsm), sK = sQ + M2_FA_Q * 256, sV = sK + 2 * M2_FA_K * 256;
+    const u32 HW = 64; // words of a row of 128 halves
+    const u32 hnk = p.nk / 2;
+    // The block's queries: 128 rows of 16 pieces.
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+        u32 j = tid + 256 * i, r = j >> 4, c = j & 15;
+        u32 q = q0 + r;
+        const u32* src = p.qh + ((u64)head * p.n + min(q, p.n - 1)) * HW + 4 * c;
+        m2_cp16(sQ + r * 256 + ((c ^ (r & 7)) << 4), src, q < hi);
+    }
+    auto load = [&](u32 k0, u32 buf) {
+        u32 kb = sK + buf * (M2_FA_K * 256), vb = sV + buf * (128 * M2_FA_K * 2);
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            u32 j = tid + 256 * i, r = j >> 4, c = j & 15;
+            u32 k = k0 + r;
+            const u32* src = p.kh + ((u64)kvh * p.n + min(k, p.n - 1)) * HW + 4 * c;
+            m2_cp16(kb + r * 256 + ((c ^ (r & 7)) << 4), src, k < p.n);
+        }
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            u32 j = tid + 256 * i, r = j >> 3, c = j & 7;
+            const u32* src = p.vh + ((u64)kvh * 128 + r) * hnk + k0 / 2 + 4 * c;
+            m2_cp16(vb + r * 128 + ((c ^ (r & 7)) << 4), src, true);
+        }
+    };
+    const u32 kfirst = lo / M2_FA_K * M2_FA_K;
+    load(kfirst, 0);
+    m2_cp_commit();
+    const float ninf = -__int_as_float(0x7f800000);
+    const float sl2 = p.scale * 1.4426950408889634f;
+    float o[16][4], m[2] = {ninf, ninf}, l[2] = {0.f, 0.f};
+#pragma unroll
+    for (int a = 0; a < 16; a++)
+#pragma unroll
+        for (int b = 0; b < 4; b++) o[a][b] = 0.f;
+    const u32 wq = warp * 16;
+    // ldmatrix rows of this lane: A (queries) row wq + lane % 16, piece 2 ks + lane / 16; B
+    // (keys or value channels) row 16 np + 8 (lane / 16) + lane % 8, piece 2 ks + (lane / 8) % 2.
+    const u32 ar = wq + (lane & 15), ah = lane >> 4;
+    const u32 br = 8 * (lane >> 4) + (lane & 7), bh = (lane >> 3) & 1;
+    u32 it = 0;
+    for (u32 k0 = kfirst; k0 < hi; k0 += M2_FA_K, it++) {
+        const u32 buf = it & 1;
+        if (k0 + M2_FA_K < hi) load(k0 + M2_FA_K, buf ^ 1);
+        m2_cp_commit();
+        m2_cp_wait<1>();
+        __syncthreads();
+        const u32 kb = sK + buf * (M2_FA_K * 256), vb = sV + buf * (128 * M2_FA_K * 2);
+        // Scores: 16 queries x 64 keys (8 tiles of 8 keys).
+        float s[8][4];
+#pragma unroll
+        for (int a = 0; a < 8; a++)
+#pragma unroll
+            for (int b = 0; b < 4; b++) s[a][b] = 0.f;
+#pragma unroll
+        for (int ks = 0; ks < 8; ks++) {
+            u32 af[4];
+            u32 pc = 2 * ks + ah;
+            m2_ldm4(af, sQ + ar * 256 + ((pc ^ (ar & 7)) << 4));
+#pragma unroll
+            for (int np = 0; np < 4; np++) {
+                u32 r = 16 * np + br, pk = 2 * ks + bh, bf[4];
+                m2_ldm4(bf, kb + r * 256 + ((pk ^ (r & 7)) << 4));
+                mma16816(s[2 * np], af, bf);
+                mma16816(s[2 * np + 1], af, bf + 2);
+            }
+        }
+        // Keys outside lo..hi: -inf (only the first and the last step have any).
+        const bool edge = k0 < lo || k0 + M2_FA_K > hi;
+        float mx[2] = {m[0], m[1]};
+#pragma unroll
+        for (int nt = 0; nt < 8; nt++)
+#pragma unroll
+            for (int q = 0; q < 4; q++) {
+                float v = s[nt][q] * sl2;
+                if (edge) {
+                    u32 kc = k0 + 8 * nt + 2 * c4 + (q & 1);
+                    if (kc < lo || kc >= hi) v = ninf;
+                }
+                s[nt][q] = v;
+                mx[q >> 1] = fmaxf(mx[q >> 1], v);
+            }
+        float alpha[2];
+#pragma unroll
+        for (int h = 0; h < 2; h++) {
+            mx[h] = fmaxf(mx[h], __shfl_xor_sync(0xffffffffu, mx[h], 1));
+            mx[h] = fmaxf(mx[h], __shfl_xor_sync(0xffffffffu, mx[h], 2));
+            alpha[h] = exp2f(m[h] - mx[h]);
+            m[h] = mx[h];
+        }
+        // Probabilities 2^14 as the A fragments of the product with the values.
+        u32 pa[4][4];
+        float sum[2] = {0.f, 0.f};
+#pragma unroll
+        for (int nt = 0; nt < 8; nt++) {
+            float e0 = exp2f(s[nt][0] - m[0]), e1 = exp2f(s[nt][1] - m[0]);
+            float e2 = exp2f(s[nt][2] - m[1]), e3 = exp2f(s[nt][3] - m[1]);
+            sum[0] += e0 + e1;
+            sum[1] += e2 + e3;
+            pa[nt >> 1][(nt & 1) * 2] = pack_h2(e0 * 16384.f, e1 * 16384.f);
+            pa[nt >> 1][(nt & 1) * 2 + 1] = pack_h2(e2 * 16384.f, e3 * 16384.f);
+        }
+#pragma unroll
+        for (int h = 0; h < 2; h++) l[h] = l[h] * alpha[h] + sum[h];
+        float f[16][4];
+#pragma unroll
+        for (int a = 0; a < 16; a++)
+#pragma unroll
+            for (int b = 0; b < 4; b++) f[a][b] = 0.f;
+#pragma unroll
+        for (int ks = 0; ks < 4; ks++)
+#pragma unroll
+            for (int np = 0; np < 8; np++) {
+                u32 r = 16 * np + br, pk = 2 * ks + bh, bf[4];
+                m2_ldm4(bf, vb + r * 128 + ((pk ^ (r & 7)) << 4));
+                mma16816(f[2 * np], pa[ks], bf);
+                mma16816(f[2 * np + 1], pa[ks], bf + 2);
+            }
+#pragma unroll
+        for (int a = 0; a < 16; a++)
+#pragma unroll
+            for (int b = 0; b < 4; b++) o[a][b] = o[a][b] * alpha[b >> 1] + f[a][b];
+        __syncthreads();
+    }
+    // The row sums over the quad, the sink, the scale of the values.
+#pragma unroll
+    for (int h = 0; h < 2; h++) {
+        l[h] += __shfl_xor_sync(0xffffffffu, l[h], 1);
+        l[h] += __shfl_xor_sync(0xffffffffu, l[h], 2);
+#ifdef FLASH_SINK
+        if (p.sink) l[h] += exp2f(p.sink[head] * 1.4426950408889634f - m[h]);
+#endif
+    }
+    const float f = p.vs[kvh] * (1.f / 16384.f);
+#pragma unroll
+    for (int h = 0; h < 2; h++) {
+        u32 q = q0 + wq + g + 8 * h;
+        if (q >= hi) continue;
+        float sc = f / l[h];
+        float* out = p.out + (u64)q * p.os + (u64)head * 128 + 2 * c4;
+#pragma unroll
+        for (int nt = 0; nt < 16; nt++) *(float2*)(out + 8 * nt) = make_float2(o[nt][2 * h] * sc, o[nt][2 * h + 1] * sc);
+    }
+}
+
+
+// ---- y[r][o] = b[o] + sum_k x[r][k] w[o][k] in f32 (b null: none; x rows ldx apart, y rows ldy
+// apart): the embedders and the output heads (`rf_sgemm` of `cuda_magi2_refiner.cu`). A
+// 256-thread block computes 64 rows x 64 outputs in 16-wide steps, 4 x 4 per thread.
+extern "C" __global__ void __launch_bounds__(256) m2_sgemm(const float* x, u32 ldx, const float* w, const float* b, u32 n_out, u32 n_in, u32 rows, float* y,
+                                                           u32 ldy) {
+    __shared__ float xs[16][65];
+    __shared__ float ws[16][65];
+    u32 tid = threadIdx.x, tr = tid / 16, tc = tid % 16;
+    u32 r0 = blockIdx.y * 64, o0 = blockIdx.x * 64;
+    float acc[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+#pragma unroll
+        for (int j = 0; j < 4; j++) acc[i][j] = 0.f;
+    for (u32 k0 = 0; k0 < n_in; k0 += 16) {
+        for (u32 i = tid; i < 64 * 16; i += 256) {
+            u32 rr = i / 16, kk = i % 16;
+            u32 gr = r0 + rr, gk = k0 + kk, go = o0 + rr;
+            xs[kk][rr] = gr < rows && gk < n_in ? x[(u64)gr * ldx + gk] : 0.f;
+            ws[kk][rr] = go < n_out && gk < n_in ? w[(u64)go * n_in + gk] : 0.f;
+        }
+        __syncthreads();
+#pragma unroll
+        for (u32 kk = 0; kk < 16; kk++) {
+            float a[4], c[4];
+#pragma unroll
+            for (int i = 0; i < 4; i++) a[i] = xs[kk][tr + 16 * i], c[i] = ws[kk][tc + 16 * i];
+#pragma unroll
+            for (int i = 0; i < 4; i++)
+#pragma unroll
+                for (int j = 0; j < 4; j++) acc[i][j] += a[i] * c[j];
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        u32 gr = r0 + tr + 16 * i;
+        if (gr >= rows) continue;
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            u32 go = o0 + tc + 16 * j;
+            if (go < n_out) y[(u64)gr * ldy + go] = acc[i][j] + (b ? b[go] : 0.f);
+        }
+    }
+}
+
+// ---- s[r][0..tc] = time[r][..] (rows of s w wide). One thread a value.
+extern "C" __global__ void __launch_bounds__(256) m2_put_time(float* s, u32 w, const float* time, u32 tc, u32 rows) {
+    u64 i = (u64)blockIdx.x * 256 + threadIdx.x;
+    if (i >= (u64)rows * tc) return;
+    s[(i / tc) * w + i % tc] = time[i];
+}
+
+// ---- rows of x (n wide) RMS-normed in place with weights (1 + w). One block per row.
+extern "C" __global__ void __launch_bounds__(256) m2_rms_rows(float* x, u32 n, const float* w, float eps) {
+    __shared__ float red[256];
+    float* row = x + (u64)blockIdx.x * n;
+    float s = 0.f;
+    for (u32 i = threadIdx.x; i < n; i += 256) s += row[i] * row[i];
+    float inv = 1.f / sqrtf(block_sum256(s, red) / (float)n + eps);
+    for (u32 i = threadIdx.x; i < n; i += 256) row[i] = row[i] * inv * (1.f + w[i]);
+}
+

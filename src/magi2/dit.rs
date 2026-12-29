@@ -34,8 +34,11 @@ pub mod dev;
 /// One packed forward's inputs (what `Magi2DataProxy.process_input` hands the model).
 #[derive(Clone, Debug, Default)]
 pub struct Packed {
-    /// `[t, cin]`: each token's features (video / audio latents, text rows), zero-padded to `cin`.
+    /// Each token's features (video / audio latents, text rows): row `i` is
+    /// `x[off[i]..off[i + 1]]`, as wide as its modality's (the values past it to `cin` zero);
+    /// `off` empty: rows of `cin`.
     pub x: Vec<f32>,
+    pub off: Vec<usize>,
     pub cin: usize,
     pub coords: Vec<Coord>,
     pub modality: Vec<u8>,
@@ -52,6 +55,35 @@ impl Packed {
 
     pub fn is_empty(&self) -> bool {
         self.modality.is_empty()
+    }
+
+    /// Whether `x` holds every row (`off` of `len + 1` rising offsets, or rows of `cin`).
+    pub fn rows_ok(&self) -> bool {
+        let t = self.len();
+        if self.off.is_empty() {
+            return self.x.len() == t * self.cin;
+        }
+        self.off.len() == t + 1
+            && self.off[0] == 0
+            && self.off[t] == self.x.len()
+            && self.off.windows(2).all(|w| w[0] <= w[1] && w[1] - w[0] <= self.cin)
+    }
+
+    /// Row `i`'s stored values (the rest of its `cin` zeros).
+    pub fn row(&self, i: usize) -> &[f32] {
+        if self.off.is_empty() {
+            &self.x[i * self.cin..(i + 1) * self.cin]
+        } else {
+            &self.x[self.off[i]..self.off[i + 1]]
+        }
+    }
+
+    /// Row `i`'s first `n` values (zeros past the stored ones) appended to `out`.
+    pub fn row_into(&self, i: usize, n: usize, out: &mut Vec<f32>) {
+        let r = self.row(i);
+        let k = r.len().min(n);
+        out.extend_from_slice(&r[..k]);
+        out.resize(out.len() + n - k, 0.0);
     }
 }
 
@@ -96,7 +128,7 @@ impl<'a> Adapters<'a> {
     /// The embedded rows (`[t, width]`, token order) and the rotary tables.
     pub(crate) fn embed(&self, p: &Packed, width: usize) -> Result<(Vec<f32>, Rope)> {
         let t = p.len();
-        if p.x.len() != t * p.cin || p.coords.len() != t {
+        if !p.rows_ok() || p.coords.len() != t {
             bail!(
                 "MAGI-2: {} feature values and {} coordinates for {t} tokens",
                 p.x.len(),
@@ -115,9 +147,9 @@ impl<'a> Adapters<'a> {
             if l.n_in > p.cin {
                 bail!("MAGI-2: {} input channels for an embedder of {}", p.cin, l.n_in);
             }
-            let mut xs = vec![0f32; idx.len() * l.n_in];
-            for (r, &i) in idx.iter().enumerate() {
-                xs[r * l.n_in..(r + 1) * l.n_in].copy_from_slice(&p.x[i * p.cin..i * p.cin + l.n_in]);
+            let mut xs = Vec::with_capacity(idx.len() * l.n_in);
+            for &i in &idx {
+                p.row_into(i, l.n_in, &mut xs);
             }
             let y = l.forward(&xs, idx.len());
             for (r, &i) in idx.iter().enumerate() {
@@ -792,6 +824,31 @@ pub struct Dit<'a> {
     /// The device's whole-pass session (asked for at the first pass on an accelerator; None
     /// inside: it has none).
     session: std::sync::Mutex<Option<Option<Box<dyn dev::Session>>>>,
+    /// The adapters' weights as float32 for the session (made at its first pass).
+    adapters_f32: std::sync::OnceLock<Option<AdaptersF32>>,
+}
+
+/// [`Adapters`]' weights as float32: the embedders' weights and biases, the final norms and the
+/// heads' weights.
+struct AdaptersF32 {
+    embed: [(Vec<f32>, Vec<f32>); 3],
+    head: [(Vec<f32>, Vec<f32>); 2],
+}
+
+impl AdaptersF32 {
+    /// None for a weight whose rows cannot be read (Hadamard-folded).
+    fn new(a: &Adapters) -> Option<Self> {
+        let w = |l: &DLin| {
+            let rows: Vec<u32> = (0..l.n_out as u32).collect();
+            let mut v = vec![0f32; l.n_out * l.n_in];
+            l.w.rows(&rows, l.n_in, &mut v).then_some(v)
+        };
+        let b = |l: &DLin| l.b.clone().unwrap_or_else(|| vec![0.0; l.n_out]);
+        Some(Self {
+            embed: [(w(&a.video)?, b(&a.video)), (w(&a.audio)?, b(&a.audio)), (w(&a.text)?, b(&a.text))],
+            head: [(a.norm_video.clone(), w(&a.out_video)?), (a.norm_audio.clone(), w(&a.out_audio)?)],
+        })
+    }
 }
 
 impl<'a> Dit<'a> {
@@ -841,6 +898,7 @@ impl<'a> Dit<'a> {
             adapters,
             layers,
             session: std::sync::Mutex::new(None),
+            adapters_f32: std::sync::OnceLock::new(),
         })
     }
 
@@ -854,40 +912,34 @@ impl<'a> Dit<'a> {
     /// is one (None: one operation at a time); whether they were.
     pub fn forward_on(&self, p: &Packed, opts: Option<dev::Opts>) -> Result<(Vec<f32>, bool)> {
         let width = self.cfg.width();
-        let (mut x, rope) = self.adapters.embed(p, width)?;
         let tc = self.cfg.time_channels;
+        if !p.time.is_empty() && p.time.len() != p.len() * tc {
+            bail!("MAGI-2: {} time values for {} tokens of {tc}", p.time.len(), p.len());
+        }
+        let ord = Order::new(&p.modality);
+        if let Some(v) = opts.and_then(|o| self.device_pass(p, &ord, o)) {
+            return Ok((v, true));
+        }
+        let (mut x, rope) = self.adapters.embed(p, width)?;
         if !p.time.is_empty() {
-            if p.time.len() != p.len() * tc {
-                bail!("MAGI-2: {} time values for {} tokens of {tc}", p.time.len(), p.len());
-            }
             for (r, tr) in x.chunks_mut(width).zip(p.time.chunks(tc)) {
                 r[..tc].copy_from_slice(tr);
             }
         }
-        let ord = Order::new(&p.modality);
         let mut s = ord.sort(&x, width);
         drop(x);
         let keys = Keys::Segments(&p.cu);
-        let on = match opts.and_then(|o| self.device_pass(&s, &ord, &rope, &p.cu, o)) {
-            Some(out) => {
-                s = out;
-                true
-            }
-            None => false,
-        };
-        if !on {
-            for layer in &self.layers {
-                s = self.layer(layer, &s, &ord, &rope, &keys);
-            }
+        for layer in &self.layers {
+            s = self.layer(layer, &s, &ord, &rope, &keys);
         }
         let x = ord.unsort(&s, width);
-        Ok((self.adapters.head(&x, &p.modality, width), on))
+        Ok((self.adapters.head(&x, &p.modality, width), false))
     }
 
-    /// Every layer in one pass of the device's session (`dev::Session`), the residual `s`
-    /// (`[t, n C]`, modality order) in and out; None when there is none, it declined or
-    /// `OXINFER_MAGI2_SESSION=0` (the layers then run one operation at a time).
-    fn device_pass(&self, s: &[f32], ord: &Order, rope: &Rope, cu: &[usize], opts: dev::Opts) -> Option<Vec<f32>> {
+    /// The whole forward in one pass of the device's session (`dev::Session`: the embedders,
+    /// every layer and the heads), the velocities in token order; None when there is none, it
+    /// declined or `OXINFER_MAGI2_SESSION=0` (the caller then runs one operation at a time).
+    fn device_pass(&self, p: &Packed, ord: &Order, opts: dev::Opts) -> Option<Vec<f32>> {
         if !opts.on {
             return None;
         }
@@ -895,17 +947,41 @@ impl<'a> Dit<'a> {
         let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
         let sess = sess.get_or_insert_with(|| be.magi2_session()).as_mut()?;
         let mut model = self.dev_model(be)?;
-        (model.chunk, model.split_attention) = (opts.chunk, opts.split_attention);
+        (model.chunk, model.split_attention, model.moe_tile) = (opts.chunk, opts.split_attention, opts.moe_tile);
+        let a = &self.adapters;
+        let ins = [a.video.n_in, a.audio.n_in, a.text.n_in];
+        if !p.rows_ok() || p.coords.len() != p.len() || ins.iter().any(|&n| n > p.cin) {
+            return None;
+        }
+        let rope = Rope::new(&p.coords, &a.bands).ok()?;
         let perm: Vec<u32> = ord.perm.iter().map(|&i| i as u32).collect();
         let (cos, sin) = (
             nn::gather(&rope.cos, rope.half, &ord.perm),
             nn::gather(&rope.sin, rope.half, &ord.perm),
         );
+        drop(rope);
+        // Each modality's rows (their embedder's n_in values), in sorted order.
+        let mut x = Vec::with_capacity(ord.counts.iter().zip(ins).map(|(c, n)| c * n).sum());
+        let mut r0 = 0;
+        for (m, &c) in ord.counts.iter().enumerate() {
+            for &tok in &ord.perm[r0..r0 + c] {
+                p.row_into(tok, ins[m], &mut x);
+            }
+            r0 += c;
+        }
+        let tc = self.cfg.time_channels;
+        let time = if p.time.is_empty() {
+            Vec::new()
+        } else {
+            nn::gather(&p.time, tc, &ord.perm)
+        };
         let input = dev::Input {
-            s,
+            x: &x,
+            time: &time,
+            time_channels: tc,
             counts: ord.counts,
             perm: &perm,
-            cu,
+            cu: &p.cu,
             cos: &cos,
             sin: &sin,
         };
@@ -918,7 +994,16 @@ impl<'a> Dit<'a> {
                 if ok { "device" } else { "declined" }
             );
         }
-        ok.then_some(out)
+        if !ok {
+            return None;
+        }
+        // Back to token order.
+        let cout = a.out_video.n_out.max(a.out_audio.n_out);
+        let mut v = vec![0f32; out.len()];
+        for (i, &tok) in ord.perm.iter().enumerate() {
+            v[tok * cout..(tok + 1) * cout].copy_from_slice(&out[i * cout..(i + 1) * cout]);
+        }
+        Some(v)
     }
 
     /// The layers as a device session takes them (None: a weight has no device copy).
@@ -1005,8 +1090,15 @@ impl<'a> Dit<'a> {
                 },
             });
         }
+        let af = self.adapters_f32.get_or_init(|| AdaptersF32::new(&self.adapters)).as_ref()?;
+        let a = &self.adapters;
+        let adapters = dev::Adapters {
+            embed: [0, 1, 2].map(|i| (&af.embed[i].0[..], &af.embed[i].1[..], [a.video.n_in, a.audio.n_in, a.text.n_in][i])),
+            head: [0, 1].map(|i| (&af.head[i].0[..], &af.head[i].1[..], [a.out_video.n_out, a.out_audio.n_out][i])),
+        };
         Some(dev::Model {
             layers,
+            adapters,
             streams: self.cfg.streams,
             hidden: self.cfg.hidden,
             heads: self.cfg.heads(),
@@ -1016,6 +1108,7 @@ impl<'a> Dit<'a> {
             key: self.layers.as_ptr() as usize,
             chunk: 0,
             split_attention: false,
+            moe_tile: 0,
         })
     }
 
@@ -1145,18 +1238,75 @@ mod dev_tests {
             let dit = Dit::load_with(c.clone(), &files, Quant::Bf16, experts, None).unwrap();
             let (host, on) = crate::gpu::on_cpu(|| dit.forward_on(&p, None)).unwrap();
             assert!(!on);
-            for (chunk, split) in [(0, false), (40, false), (0, true)] {
+            for (chunk, split, moe_tile) in [(0, false, 0), (40, false, 0), (0, true, 0), (0, false, 128)] {
                 let o = dev::Opts {
                     on: true,
                     chunk,
                     split_attention: split,
+                    moe_tile,
                 };
                 let (out, on) = dit.forward_on(&p, Some(o)).unwrap();
                 assert!(on, "the device declined the pass");
                 let (l2, mx) = rel(&out, &host);
-                eprintln!("magi2 device pass ({experts:?} experts, chunk {chunk}, split {split}): rel L2 {l2:.2e}, max {mx:.2e}");
+                eprintln!(
+                    "magi2 device pass ({experts:?} experts, chunk {chunk}, split {split}, expert tiles {moe_tile}): rel L2 {l2:.2e}, max {mx:.2e}"
+                );
                 assert!(l2 < 2e-3 && mx < 5e-3, "rel L2 {l2:.2e}, max {mx:.2e}");
             }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MAGI-2 (full)'s layout and proportions (`tiny::full_tensors_sized`): 8 query heads of
+    /// 128 over 2 key / value heads (grouped-query attention), MoE heads of 512 (wider than the
+    /// hidden size), the fused mHC projections; every expert active. The device pass against
+    /// the host's, f16 and split attention operands.
+    #[test]
+    fn device_pass_full_layout_matches_host() {
+        crate::gpu::with_test_gpu(device_pass_full)
+    }
+
+    fn device_pass_full() {
+        if !cuda_on() {
+            return;
+        }
+        let d = super::super::tiny::FullDims {
+            hidden: 512,
+            head_dim: 128,
+            q_heads: 8,
+            kv_heads: 2,
+            split: 1024,
+            moe_heads: 2,
+            experts: 4,
+            expert_inter: 128,
+            shared_inter: 128,
+            ffn: 256,
+            inputs: [16, 16, 64],
+        };
+        let dir = std::env::temp_dir().join(format!("oxinfer-magi2-full-dev-{}", std::process::id()));
+        let path = dir.join("model.safetensors");
+        super::super::tiny::full_tensors_sized(31, &d).write(&path).unwrap();
+        let files = ModelFiles::open(&dir, false).unwrap();
+        let mut c = DitConfig::from_files(&files, DitConfig::magi2()).unwrap();
+        assert_eq!((c.q_heads, c.kv_heads, c.head_dim, c.moe.split, c.moe.heads), (8, 2, 128, 1024, 2));
+        c.moe.top_k = 4;
+        c.time_channels = 64;
+        let p = batch(&c);
+        let dit = Dit::load_with(c.clone(), &files, Quant::Bf16, Quant::Bf16, None).unwrap();
+        let (host, on) = crate::gpu::on_cpu(|| dit.forward_on(&p, None)).unwrap();
+        assert!(!on);
+        for split in [false, true] {
+            let o = dev::Opts {
+                on: true,
+                chunk: 0,
+                split_attention: split,
+                moe_tile: 0,
+            };
+            let (out, on) = dit.forward_on(&p, Some(o)).unwrap();
+            assert!(on, "the device declined the pass");
+            let (l2, mx) = rel(&out, &host);
+            eprintln!("magi2 device pass, MAGI-2 layout (split {split}): rel L2 {l2:.2e}, max {mx:.2e}");
+            assert!(l2 < 2e-3 && mx < 5e-3, "rel L2 {l2:.2e}, max {mx:.2e}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1192,6 +1342,7 @@ mod dev_tests {
                 on: true,
                 chunk: 0,
                 split_attention: false,
+                moe_tile: 0,
             };
             let (out, on) = dit.forward_on(&p, Some(o)).unwrap();
             assert!(on, "the device declined the pass");

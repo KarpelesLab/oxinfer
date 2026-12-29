@@ -1668,6 +1668,12 @@ struct GgKernels {
     /// `gemmhx_K`: the routed experts of a prefill step grouped by expert, a launch for all of
     /// them over the tiles `dmoe_group` lists (null when absent).
     pub(crate) gemmhx: *mut c_void,
+    /// `gemmhxa_K`: `gemmhx_K` over gate / up pairs fused with their clamped SwiGLU, f16 outputs
+    /// (MAGI-2's routed experts, `cuda_magi2.rs`; null when absent).
+    pub(crate) gemmhxa: *mut c_void,
+    /// `gemmhx_K` / `gemmhxa_K` in tiles of 128 entries (null when absent).
+    pub(crate) gemmhx2: *mut c_void,
+    pub(crate) gemmhxa2: *mut c_void,
     /// `gemmix_K`: the same on the exact GEMM (`gemmi_K`'s products: the stored integers against
     /// the rows' two f16 halves), for the plans of a graph with planes; 64 x 64 tiles.
     pub(crate) gemmix: *mut c_void,
@@ -2955,6 +2961,9 @@ impl CudaBackend {
                     #[cfg(test)]
                     mq_dump: get(format!("mq_dump_{id}")).unwrap_or(std::ptr::null_mut()),
                     gemmhx: get(format!("gemmhx_{id}")).unwrap_or(std::ptr::null_mut()),
+                    gemmhxa: get(format!("gemmhxa_{id}")).unwrap_or(std::ptr::null_mut()),
+                    gemmhx2: get(format!("gemmhx2_{id}")).unwrap_or(std::ptr::null_mut()),
+                    gemmhxa2: get(format!("gemmhxa2_{id}")).unwrap_or(std::ptr::null_mut()),
                     gemmix: get(format!("gemmix_{id}")).unwrap_or(std::ptr::null_mut()),
                     gemmqx: get(format!("gemmqx_{id}"))
                         .filter(|&f| {
