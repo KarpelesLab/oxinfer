@@ -467,7 +467,10 @@ mod tests {
     fn structured_prompts_read_as_the_reference_writes_them() {
         let d = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/");
         let raw = std::fs::read_to_string(format!("{d}magi2_prompt.json")).unwrap();
-        let want = std::fs::read_to_string(format!("{d}magi2_prompt.md")).unwrap();
+        // A Windows checkout may turn the fixture's line ends into CRLF.
+        let want = std::fs::read_to_string(format!("{d}magi2_prompt.md"))
+            .unwrap()
+            .replace("\r\n", "\n");
         assert_eq!(normalize(&raw), want);
         assert_eq!(normalize("A red fox in snow"), "A red fox in snow");
     }
