@@ -448,3 +448,16 @@ pub fn is_gigaam(dir: &Path) -> bool {
 pub fn is_gigaam_asr(dir: &Path) -> bool {
     is_gigaam(dir) && peek_kind(dir).is_ok_and(|k| k == Kind::Asr)
 }
+
+/// The files of a GigaAM repository listing a fetch takes beside the weights and configs: the
+/// SentencePiece models of its decodings (a repository with `modeling_gigaam.py`).
+pub fn repo_files(names: &[&str]) -> Vec<String> {
+    if !names.contains(&"modeling_gigaam.py") {
+        return Vec::new();
+    }
+    names
+        .iter()
+        .filter(|n| matches!(**n, "tokenizer.model" | "e2e_tokenizer.model" | "raw_tokenizer.model"))
+        .map(|n| n.to_string())
+        .collect()
+}

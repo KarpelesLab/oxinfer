@@ -529,7 +529,8 @@ impl Transcriber {
                 decoder_layers: g.heads.iter().map(|h| usize::from(!h.head.is_ctc())).max().unwrap_or(0),
                 n_mels: g.features.n_mels(),
                 vocab_size: g.heads[0].head.classes(),
-                multilingual: g.name.contains("multilingual"),
+                // (Not English-only: Russian, or many languages.)
+                multilingual: true,
                 encoder: Precision::F32,
                 decoder: Precision::F32,
                 device: "cpu".to_string(),
@@ -692,6 +693,7 @@ impl Transcriber {
             })?;
             let audio_secs = pcm.len() as f64 / rate;
             let total_secs = started.elapsed().as_secs_f64();
+            let n_segments = segments.len();
             let text = segments
                 .iter()
                 .map(|s| s.text.as_str())
@@ -707,6 +709,8 @@ impl Transcriber {
                 stats: TranscribeStats {
                     audio_secs,
                     total_secs,
+                    encode_secs: total_secs,
+                    windows: n_segments,
                     rtf: total_secs / audio_secs.max(1e-9),
                     ..Default::default()
                 },

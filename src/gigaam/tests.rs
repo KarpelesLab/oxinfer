@@ -282,3 +282,38 @@ fn real_checkpoints() {
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
+
+#[test]
+fn tiny_through_the_transcriber() {
+    // A CDN-style folder (config.json pointing at the checkpoint), loaded as any speech model.
+    let dir = crate::testdir::path("gigaam-tiny-transcriber");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(data("gigaam_tiny_relpos_rnnt.ckpt"), dir.join("tiny.ckpt")).unwrap();
+    std::fs::write(
+        dir.join("config.json"),
+        r#"{"model_type": "gigaam", "model_name": "tiny_rnnt", "checkpoint": "tiny.ckpt"}"#,
+    )
+    .unwrap();
+    assert!(is_gigaam_asr(&dir));
+    let lo = crate::whisper::TranscriberOptions {
+        device: crate::platform::DevicePref::Cpu,
+        ..Default::default()
+    };
+    let t = crate::whisper::Transcriber::load_dir(&dir, &lo).unwrap();
+    assert_eq!(t.info().family, "gigaam");
+    let pcm = wav(&data("gigaam_tiny.wav"));
+    let o = crate::whisper::TranscribeOptions {
+        word_timestamps: true,
+        ..Default::default()
+    };
+    let r = t.transcribe_with(&pcm, &o, &mut |_| crate::engine::Flow::Continue).unwrap();
+    assert_eq!(r.text, reference()["relpos_rnnt"]["text"].as_str().unwrap());
+    assert_eq!(r.segments.len(), 1);
+    assert!(!r.segments[0].words.is_empty());
+    let bad = crate::whisper::TranscribeOptions {
+        transcript_mode: Some("raw".into()),
+        ..Default::default()
+    };
+    assert!(t.transcribe_with(&pcm, &bad, &mut |_| crate::engine::Flow::Continue).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
