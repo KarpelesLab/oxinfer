@@ -1,0 +1,83 @@
+{
+ "encoder": {
+  "in_channels": 16,
+  "frontend_channels": "4,8,8",
+  "downsampling_factor": "1,2,1",
+  "encoder_dim": "16,24,16",
+  "num_encoder_layers": "3,2,3",
+  "num_heads": "2,2,2",
+  "query_head_dim": "8,8,8",
+  "value_head_dim": "6,10,6",
+  "feedforward_multiple": "2,3,2",
+  "conv_params": "5,3,5",
+  "causal_frontend": true,
+  "chunk_size": [
+   -1,
+   4,
+   8,
+   16
+  ],
+  "window_size": [
+   [
+    -1,
+    -1
+   ],
+   [
+    8,
+    0
+   ],
+   [
+    8,
+    0
+   ],
+   [
+    8,
+    0
+   ]
+  ],
+  "dual_mode": true,
+  "max_seq_len": 200
+ },
+ "language_conditioning": {
+  "default_tag": null,
+  "embedding_dim": 6,
+  "num_slots": 8,
+  "init": "normal",
+  "languages": [
+   "ru",
+   "en",
+   "kk",
+   "de"
+  ],
+  "film": {
+   "enabled": true,
+   "every_n": 2,
+   "layers": null,
+   "placement": "every_n"
+  },
+  "late_fusion": {
+   "activation": "relu",
+   "dropout": 0.0,
+   "enabled": true,
+   "fusion": "mlp",
+   "hidden": 12
+  },
+  "unknown_policy": "raise"
+ },
+ "streaming": {
+  "contexts": [
+   {
+    "future_context_ms": 160,
+    "left_context": 8
+   },
+   {
+    "future_context_ms": 320,
+    "left_context": 8
+   },
+   {
+    "future_context_ms": 640,
+    "left_context": 8
+   }
+  ]
+ }
+}

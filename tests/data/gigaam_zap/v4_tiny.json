@@ -1,0 +1,58 @@
+{
+ "encoder": {
+  "in_channels": 16,
+  "frontend_channels": "4,8,8",
+  "downsampling_factor": "1,2,1",
+  "encoder_dim": "16,24,16",
+  "num_encoder_layers": "2,2,2",
+  "num_heads": "2,3,2",
+  "query_head_dim": "8,8,8",
+  "value_head_dim": "8,8,8",
+  "feedforward_multiple": "2,2,2",
+  "conv_params": "5,0,5",
+  "causal_frontend": true,
+  "chunk_size": [
+   -1,
+   4,
+   8,
+   16
+  ],
+  "window_size": [
+   [
+    -1,
+    -1
+   ],
+   [
+    8,
+    0
+   ],
+   [
+    8,
+    0
+   ],
+   [
+    8,
+    0
+   ]
+  ],
+  "dual_mode": true,
+  "activation": "SiLU",
+  "max_seq_len": 200
+ },
+ "streaming": {
+  "contexts": [
+   {
+    "future_context_ms": 160,
+    "left_context": 8
+   },
+   {
+    "future_context_ms": 320,
+    "left_context": 8
+   },
+   {
+    "future_context_ms": 640,
+    "left_context": 8
+   }
+  ]
+ }
+}

@@ -53,10 +53,14 @@ pub mod config;
 pub mod conformer;
 pub mod features;
 pub mod heads;
+pub mod language;
+pub mod stream;
 pub mod timestamps;
 pub mod tokenizer;
 pub mod vad;
 pub mod weights;
+pub mod zap_glue;
+pub mod zapformer;
 
 #[cfg(test)]
 mod tests;
@@ -124,7 +128,7 @@ pub fn load_encoder(cfg: &Value, w: &Weights) -> Result<Box<dyn Encoder>> {
         return Ok(Box::new(conformer::Conformer::load(section, w, "encoder.")?));
     }
     if target.ends_with("ZapformerEncoder") {
-        bail!("the Zapformer encoder (GigaAM v4, multilingual v2) is not supported in this build");
+        return Ok(Box::new(zap_glue::ZapEncoder::load(cfg, w)?));
     }
     bail!("encoder {target}: not a GigaAM encoder")
 }
@@ -335,7 +339,7 @@ impl GigaAm {
     }
 
     /// The heads a transcription decodes.
-    fn chosen(&self, head: Option<&str>) -> Result<Vec<&AsrHead>> {
+    pub(crate) fn chosen(&self, head: Option<&str>) -> Result<Vec<&AsrHead>> {
         if self.heads.is_empty() {
             bail!("{}: not a speech recognition model ({:?})", self.name, self.kind);
         }
