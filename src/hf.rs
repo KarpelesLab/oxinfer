@@ -1172,6 +1172,40 @@ pub fn fetch_url(label: &str, dir: &Path, name: &str, url: &str) -> Result<PathB
     Ok(path)
 }
 
+/// [`fetch_url`] for a file whose publisher gives its MD5 (`md5`, 32 hex digits): a download is
+/// checked against it, fetched once more from the start when it does not match, and refused
+/// (nothing kept) when it does not match twice, as a file with a SHA-256 in a hub's listing is.
+/// A file already in the cache is checked once (read whole; then recorded, as a verified hub
+/// file is): one that does not have the sum is removed and fetched again.
+pub fn fetch_url_md5(label: &str, dir: &Path, name: &str, url: &str, md5: &str) -> Result<PathBuf> {
+    let sum = integrity::unhex::<16>(md5)
+        .map(Sum::Md5)
+        .with_context(|| format!("{label}/{name}: bad md5 {md5:?}"))?;
+    let path = dir.join(name);
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 0) {
+        if integrity::recorded(dir, name) == Some(sum) {
+            return Ok(path);
+        }
+        let got = integrity::sum_of_file(&path, &sum, &mut |_, _| {}).with_context(|| format!("read {}", path.display()))?;
+        if got == sum {
+            // (A cache that cannot be written to any more keeps the file and has no record.)
+            let _ = integrity::record(dir, name, &sum);
+            return Ok(path);
+        }
+        eprintln!(
+            "note: {label}/{name} in the cache does not have the md5 its publisher gives ({md5}, it has {}); removed, fetching it again",
+            got.hex()
+        );
+        integrity::forget(dir, name);
+        std::fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
+    }
+    if offline() {
+        bail!("{label}/{name}: not in the cache ({}) and the client is offline", dir.display());
+    }
+    fetch_file(label, dir, name, None, &Source::Url(url.to_string(), Some(Check::Sum(sum))), 1, 1)?;
+    Ok(path)
+}
+
 thread_local! {
     /// This thread serves from the cache alone ([`cache_only`]).
     static CACHE_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -2267,7 +2301,7 @@ fn fetch_file(repo: &str, dir: &Path, name: &str, expected: Option<u64>, src: &S
             // rsurl checks a SHA-256 itself; any other sum is checked here, on a download made
             // beside the lock file (the one place of this folder that is not the repository's)
             // and given its final name after.
-            Some(s @ Sum::GitSha1(_)) => {
+            Some(s @ (Sum::GitSha1(_) | Sum::Md5(_))) => {
                 let stage = lock::stage(dir, name);
                 let out = request.download_resumable(&stage, options(None))?;
                 let got = integrity::sum_of_file(&stage, &s, &mut |_, _| {}).with_context(|| format!("read {}", stage.display()))?;

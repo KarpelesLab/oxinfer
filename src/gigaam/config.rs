@@ -48,6 +48,38 @@ pub const CDN_MODELS: &[&str] = &[
     "vad",
 ];
 
+/// The MD5 of each CDN checkpoint (`gigaam/__init__.py`'s `_MODEL_HASHES`): a download is
+/// checked against it ([`fetch_cdn`]).
+pub const CDN_MD5: &[(&str, &str)] = &[
+    ("vad", "de4f63d34555b07278c7e3022e2b4b7f"),
+    ("emo", "7ce76f9535cb254488985057c0d33006"),
+    ("v1_ctc", "f027f199e590a391d015aeede2e66174"),
+    ("v1_rnnt", "02c758999bcdc6afcb2087ef256d47ef"),
+    ("v1_ssl", "dc7f7b231f7f91c4968dc21910e7b396"),
+    ("v2_ctc", "e00f59cb5d39624fb30d1786044795bf"),
+    ("v2_rnnt", "547460139acfebd842323f59ed54ab54"),
+    ("v2_ssl", "cd4cf819c8191a07b9d7edcad111668e"),
+    ("v3_ctc", "73413e7be9c6a5935827bfab5c0dd678"),
+    ("v3_rnnt", "0fd2c9a1ff66abd8d32a3a07f7592815"),
+    ("v3_e2e_ctc", "367074d6498f426d960b25f49531cf68"),
+    ("v3_e2e_rnnt", "2730de7545ac43ad256485a462b0a27a"),
+    ("v3_ssl", "70cbf5ed7303a0ed242ddb257e9dc6a6"),
+    ("multilingual_ctc", "5379d887c53ccd9cb95981e2a1832720"),
+    ("multilingual_ssl", "af54fed7a0337eeae7c4a25b2f8779c8"),
+    ("multilingual_large_ctc", "79a9adde50dd7f35bbf70927cb6557d0"),
+    ("multilingual_large_ssl", "2ef65a2ca413f6e1f99a4df0e86c1cee"),
+    ("v4_ctc", "7f81bb7c82588bf3f6956e9ca6ce9451"),
+    ("v4_rnnt", "af1027b4fa8b306c7aa1974e4b740fe0"),
+    ("v4_ssl", "22f509eba66cd723e06995e650ae99e8"),
+    ("multilingual_v2_rnnt", "4c24acddcf2f81d512563067b40ca36d"),
+    ("multilingual_v2_ssl", "ea8a54fb545b2e0f89a7f23dd9bcd807"),
+];
+
+/// The MD5 the reference checks CDN checkpoint `name` against.
+pub fn cdn_md5(name: &str) -> Option<&'static str> {
+    CDN_MD5.iter().find(|(n, _)| *n == name).map(|(_, h)| *h)
+}
+
 /// The model configuration inside a `config.json` (`cfg.model.cfg`, `cfg`, or the file itself
 /// when it has an `encoder` section).
 pub fn model_section(config: &Value) -> Option<&Value> {
@@ -207,7 +239,13 @@ pub fn fetch_cdn(name: &str, cache_dir: Option<&Path>) -> Result<PathBuf> {
         .join(format!("gigaam--{name}"));
     std::fs::create_dir_all(&dir)?;
     let ckpt = format!("{name}.ckpt");
-    crate::hf::fetch_url(&format!("gigaam:{name}"), &dir, &ckpt, &format!("{CDN}/{ckpt}"))?;
+    // Checked against the reference's MD5 (a download that does not match is fetched again, and
+    // refused when it does not match twice; a cached one is checked once, then recorded).
+    let (label, url) = (format!("gigaam:{name}"), format!("{CDN}/{ckpt}"));
+    match cdn_md5(name) {
+        Some(md5) => crate::hf::fetch_url_md5(&label, &dir, &ckpt, &url, md5)?,
+        None => crate::hf::fetch_url(&label, &dir, &ckpt, &url)?,
+    };
     let mut toks = Vec::new();
     if cdn_tokenizer(name) {
         toks.push(format!("{name}_tokenizer.model"));
@@ -240,6 +278,10 @@ mod tests {
         let vad = serde_json::json!({"model_name": "vad", "encoder": {"y": 2}});
         assert_eq!(model_section(&vad).unwrap()["encoder"]["y"], 2);
         assert!(model_section(&serde_json::json!({"model_type": "gigaam"})).is_none());
+        // Every CDN checkpoint has the reference's MD5.
+        for n in CDN_MODELS {
+            assert!(cdn_md5(n).is_some_and(|h| h.len() == 32), "{n}");
+        }
         let r = resolve_interpolations(&serde_json::json!({"labels": ["a", "b"], "decoding": {"vocabulary": "${labels}"}}));
         assert_eq!(r["decoding"]["vocabulary"], serde_json::json!(["a", "b"]));
         assert_eq!(

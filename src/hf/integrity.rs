@@ -15,14 +15,14 @@
 //! - The wait for a writer that holds no lock ([`settle`]: an older `oxinfer`).
 
 use super::*;
-use purecrypto::hash::{Digest, Sha1, Sha256};
+use purecrypto::hash::{Digest, Md5, Sha1, Sha256};
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
 /// The record of the verified files of a repository's cache folder: a JSON object,
-/// `{"version": 1, "files": {NAME: {"size": N, "mtime_ns": T, "sha256" | "git_sha1": HEX}}}`.
+/// `{"version": 1, "files": {NAME: {"size": N, "mtime_ns": T, "sha256" | "git_sha1" | "md5": HEX}}}`.
 /// Written whole and renamed into place under its own lock; not a file of the repository.
 pub(super) const RECORDS: &str = ".oxinfer-verified";
 
@@ -34,6 +34,9 @@ pub(super) enum Sum {
     /// The id of the content as a git blob: the SHA-1 of `blob <length>\0` and the content
     /// (a file kept in git itself: configurations, tokenizers).
     GitSha1([u8; 20]),
+    /// The MD5 of the content: what a file's publisher gives beside it, outside a hub (Sber's
+    /// CDN for the GigaAM checkpoints, the reference's `_MODEL_HASHES`).
+    Md5([u8; 16]),
 }
 
 impl Sum {
@@ -42,6 +45,7 @@ impl Sum {
         match self {
             Sum::Sha256(_) => "sha256",
             Sum::GitSha1(_) => "git sha1",
+            Sum::Md5(_) => "md5",
         }
     }
 
@@ -50,6 +54,7 @@ impl Sum {
         match self {
             Sum::Sha256(_) => "sha256",
             Sum::GitSha1(_) => "git_sha1",
+            Sum::Md5(_) => "md5",
         }
     }
 
@@ -57,6 +62,7 @@ impl Sum {
         let bytes: &[u8] = match self {
             Sum::Sha256(h) => h,
             Sum::GitSha1(h) => h,
+            Sum::Md5(h) => h,
         };
         bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
@@ -79,6 +85,7 @@ pub(super) fn unhex<const N: usize>(hex: &str) -> Option<[u8; N]> {
 enum Hasher {
     Sha256(Sha256),
     GitSha1(Sha1),
+    Md5(Md5),
 }
 
 impl Hasher {
@@ -91,6 +98,7 @@ impl Hasher {
                 h.update(format!("blob {len}\0").as_bytes());
                 Hasher::GitSha1(h)
             }
+            Sum::Md5(_) => Hasher::Md5(Md5::new()),
         }
     }
 
@@ -98,6 +106,7 @@ impl Hasher {
         match self {
             Hasher::Sha256(h) => h.update(b),
             Hasher::GitSha1(h) => h.update(b),
+            Hasher::Md5(h) => h.update(b),
         }
     }
 
@@ -105,6 +114,7 @@ impl Hasher {
         match self {
             Hasher::Sha256(h) => Sum::Sha256(h.finalize()),
             Hasher::GitSha1(h) => Sum::GitSha1(h.finalize()),
+            Hasher::Md5(h) => Sum::Md5(h.finalize()),
         }
     }
 }
@@ -202,10 +212,11 @@ pub(super) fn recorded(dir: &Path, name: &str) -> Option<Sum> {
     let at = stamp(&dir.join(name))?;
     let all = records(dir);
     let e = all.get(name).filter(|e| is_of(e, at))?;
-    match (e["sha256"].as_str(), e["git_sha1"].as_str()) {
-        (Some(h), _) => unhex(h).map(Sum::Sha256),
-        (None, Some(h)) => unhex(h).map(Sum::GitSha1),
-        (None, None) => None,
+    match (e["sha256"].as_str(), e["git_sha1"].as_str(), e["md5"].as_str()) {
+        (Some(h), _, _) => unhex(h).map(Sum::Sha256),
+        (None, Some(h), _) => unhex(h).map(Sum::GitSha1),
+        (None, None, Some(h)) => unhex(h).map(Sum::Md5),
+        (None, None, None) => None,
     }
 }
 

@@ -778,6 +778,60 @@ fn a_download_with_other_content_is_not_kept() {
     }
 }
 
+/// A file whose publisher gives its MD5 ([`fetch_url_md5`], GigaAM's CDN checkpoints): a
+/// download that does not have it is fetched once more and refused the second time, and a
+/// cached file that does not have it (an earlier download damaged without a word) is removed
+/// and fetched again; a cached file that has it is read once, then recorded.
+#[test]
+fn a_download_is_checked_against_its_md5() {
+    let body: Arc<Vec<u8>> = Arc::new((0..50_000u32).map(|i| (i % 249) as u8 + 3).collect());
+    let md5: String = purecrypto::hash::md5(&body).iter().map(|b| format!("{b:02x}")).collect();
+    for bad in [0, 1, 2] {
+        let gets = Arc::new(AtomicUsize::new(0));
+        let (data, count) = (body.clone(), gets.clone());
+        let (host, _) = serve(move |_, s| {
+            if count.fetch_add(1, Ordering::SeqCst) < bad {
+                let mut other = data.to_vec();
+                other[100] ^= 1;
+                reply(s, "200 OK", "Accept-Ranges: bytes\r\n", &other)
+            } else {
+                reply(s, "200 OK", "Accept-Ranges: bytes\r\n", &data)
+            }
+        });
+        let (root, dir) = cache(&format!("md5-{bad}"), "gigaam--x");
+        let at = dir.join("x.ckpt");
+        let url = format!("http://{host}/x.ckpt");
+        net::with_cfg(cfg_of(host), || {
+            let r = fetch_url_md5("gigaam:x", &dir, "x.ckpt", &url, &md5);
+            if bad < 2 {
+                assert_eq!(r.unwrap(), at);
+                assert!(std::fs::read(&at).unwrap() == *body);
+                assert_eq!(integrity::recorded(&dir, "x.ckpt"), integrity::unhex::<16>(&md5).map(Sum::Md5));
+            } else {
+                let e = format!("{:#}", r.unwrap_err());
+                assert!(e.contains("x.ckpt") && e.contains(&md5), "{e}");
+                assert!(!at.exists());
+            }
+        });
+        assert_eq!(gets.load(Ordering::SeqCst), bad.min(1) + 1);
+        // A cached copy that was damaged: removed and fetched again.
+        if bad == 0 {
+            let mut damaged = body.to_vec();
+            damaged[7] ^= 0x40;
+            std::fs::write(&at, &damaged).unwrap();
+            net::with_cfg(cfg_of(host), || fetch_url_md5("gigaam:x", &dir, "x.ckpt", &url, &md5).unwrap());
+            assert!(std::fs::read(&at).unwrap() == *body);
+            assert_eq!(gets.load(Ordering::SeqCst), 2);
+            // A good cached copy without a record: checked, recorded, not fetched.
+            integrity::forget(&dir, "x.ckpt");
+            net::with_cfg(cfg_of(host), || fetch_url_md5("gigaam:x", &dir, "x.ckpt", &url, &md5).unwrap());
+            assert_eq!(gets.load(Ordering::SeqCst), 2);
+            assert!(integrity::recorded(&dir, "x.ckpt").is_some());
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
 /// A repository that lists one content under several names (builds that share parts): the
 /// second name is a link to the first, verified, file and is not downloaded, and the plan
 /// counts it as there. A file that changed since it was verified is not linked to.
