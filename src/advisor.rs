@@ -303,6 +303,11 @@ pub struct Model {
     /// its bytes per token over the device's rate would be several times its speed. On another
     /// device of the backend it is scaled as the rates are.
     pub gpu_tok_s: [f64; 2],
+    /// The bf16 size, in GB, of the part `--quant` quantizes in a model where it quantizes only
+    /// part of the weights (MAGI-2: the routed experts; the dense projections and the text
+    /// encoder stay bf16), 0 for any other. With [`Model::memory_gb`] the bf16 run's resident
+    /// size, its variants are `bf16`, `--quant q8` and the default `--quant q4`.
+    pub quant_gb: f64,
 }
 
 impl Model {
@@ -324,7 +329,13 @@ impl Model {
             config: "",
             family: "",
             gpu_tok_s: [0.0, 0.0],
+            quant_gb: 0.0,
         }
+    }
+    /// `--quant` quantizes `gb` of the weights (see [`Model::quant_gb`]).
+    const fn quantizes(mut self, gb: f64) -> Model {
+        self.quant_gb = gb;
+        self
     }
     /// Measured decoding speed on the Metal and CUDA reference devices (see [`Model::gpu_tok_s`]).
     const fn gpu_measured(mut self, metal: f64, cuda: f64) -> Model {
@@ -1369,18 +1380,26 @@ pub const CATALOG: &[Model] = &[
              files; 768x512, 121 frames (two stages) in 115 s on an M3 Ultra (the Metal session), 24 min on a GB10's \
              CPU (docs/ltx.md#ltx-23)",
         ),
-    Model::new("sand-ai/MAGI-2-preview", Kind::Video, 148.0, 302.0, &[TextToVideo])
+    Model::new("sand-ai/MAGI-2-preview", Kind::Video, 148.0, 302.0, &[TextToVideo, ImageToVideo])
+        .memory(228.0)
+        .quantizes(217.4)
         .note(
-            "114B / 6B-active MoE audio-video transformer (preview/, 228 GB bf16) + the dense 6.7B refiner (refiner/, 13.5 GB, \
-             --refine 1920x1088) + Qwen3.5-27B text encoder (54 GB) + TurboVAED and Stable Audio Open's VAE; 10 s clips with \
-             sound, 100 guided steps then 5; matches the reference on real layers; CUDA with the experts Q4 at load: \
-             448x256, 2 s, 20 steps in 20.5 min on an RTX PRO 6000 (docs/magi2.md)",
+            "114B / 6B-active MoE audio-video transformer (preview/, 228 GB bf16, 217 GB of it routed experts) + the dense \
+             6.7B refiner (refiner/, 13.5 GB, --refine 1920x1088) + Qwen3.5-27B text encoder (54 GB, run first and freed) + \
+             TurboVAED, Stable Audio Open's VAE and the Wan2.2 encoder (--image); 10 s clips with sound, 100 guided steps \
+             then 5; matches the reference on real layers. --quant picks the experts' format: q4 (default) keeps 72 GB and \
+             fits a 96 GB card, q8 133 GB and bf16 228 GB fit no single card (the experts past its memory run on the CPU; \
+             not measured). CUDA, q4: 448x256, 2 s, 20 steps in 14-20 min on an RTX PRO 6000, ~38 s a guided step \
+             (docs/magi2.md)",
         ),
     Model::new("sand-ai/MAGI-2", Kind::Video, 509.0, 1020.0, &[TextToVideo, ImageToVideo])
+        .memory(965.0)
+        .quantizes(927.7)
         .note(
-            "482B / 27B-active MoE audio-video transformer (965 GB bf16, non-commercial MAGI license) with Qwen/Qwen3.5-27B, \
-             sand-ai/MAGI-2-TurboVAED and earlab/EAR_VAE; 16 steps without guidance; layout built from the preview's code, \
-             the model card and the weight index: not run with weights (docs/magi2.md)",
+            "482B / 27B-active MoE audio-video transformer (965 GB bf16, 928 GB of it routed experts; non-commercial MAGI \
+             license) with Qwen/Qwen3.5-27B, sand-ai/MAGI-2-TurboVAED and earlab/EAR_VAE; 16 steps without guidance; layout \
+             built from the preview's code, the model card and the weight index: not run with weights (docs/magi2.md). \
+             Would keep 298 GB with the experts q4, 561 GB q8, 965 GB bf16: several GPUs' worth",
         ),
     Model::new("inworld/voice-isolator", Kind::Audio, 0.064, 0.49, &[VoiceIsolation]).note(
         "48 kHz voice isolation (oxinfer isolate, /v1/audio/isolations): voice-isolator-v1 offline (64M, 256 MB; 2.4x real \
@@ -2069,6 +2088,16 @@ fn variants_of(m: &Model) -> Vec<(String, Format, &'static str, f64, f64)> {
         Source::Fixed(f, label) => {
             let memory = if m.memory_gb > 0.0 { m.memory_gb } else { m.download_gb };
             vec![(label.to_string(), f, "", memory, m.token_gb)]
+        }
+        // `--quant` quantizes part of the weights (MAGI-2's routed experts, q4 unless told).
+        Source::Safetensors if m.quant_gb > 0.0 => {
+            let full = if m.memory_gb > 0.0 { m.memory_gb } else { m.download_gb };
+            let at = |r: f64| full - m.quant_gb + m.quant_gb * r;
+            vec![
+                ("bf16".to_string(), Format::Bf16, "--quant bf16", full, 0.0),
+                ("--quant q8".to_string(), Format::Q8, "--quant q8", at(Q8_OF_BF16), 0.0),
+                ("--quant q4 (default)".to_string(), Format::Q4, "", at(Q4_OF_BF16), 0.0),
+            ]
         }
         // Mixture of experts: every expert is quantized, so the whole checkpoint shrinks even
         // where the bytes per token (and so the speed) are not known.
@@ -3690,6 +3719,19 @@ mod tests {
         assert_eq!(decode_of(repo, Some("q4"), 17.8).token_gb, 2.85);
         assert!((decode_of(repo, Some("q8"), 35.7).token_gb - 6.44 * Q8_OF_BF16).abs() < 1e-9);
         assert_eq!(decode_of(repo, None, 63.2).token_gb, 6.44);
+    }
+
+    /// MAGI-2's `--quant` quantizes only the routed experts: bf16, q8 and the default q4 keep
+    /// what docs/magi2.md lists.
+    #[test]
+    fn magi2_variants_quantize_the_experts() {
+        let m = CATALOG.iter().find(|m| m.repo == "sand-ai/MAGI-2-preview").unwrap();
+        let v = variants_of(m);
+        let gb: Vec<(&str, i64)> = v.iter().map(|v| (v.2, v.3.round() as i64)).collect();
+        assert_eq!(gb, [("--quant bf16", 228), ("--quant q8", 133), ("", 72)]);
+        let full = CATALOG.iter().find(|m| m.repo == "sand-ai/MAGI-2").unwrap();
+        let gb: Vec<i64> = variants_of(full).iter().map(|v| v.3.round() as i64).collect();
+        assert_eq!(gb, [965, 561, 298]);
     }
 
     #[test]
