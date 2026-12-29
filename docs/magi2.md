@@ -714,6 +714,58 @@ checkpoint, one guided packed batch of random latents and text rows):
 | 3605 | CUDA (RTX PRO 6000) dense projections and sink attention, bf16 experts | 7.8e-4 | 2.6e-5 | 2.69 s |
 | 3605 | the same, Q4 experts | 1.6e-3 | 1.6e-3 | 2.54 s |
 
+#### All 40 layers on a real batch
+
+`examples/magi2_parity.rs` + `tools/magi2_layers_ref.py` on shiro (RTX PRO 6000, PyTorch 2.16
+CPU): `magi2_parity prep` encodes the fox prompt of [A real run](#a-real-run) and the negative
+prompt with the real text encoder (28 and 429 rows) and samples 20 guided steps at 448x256 2 s
+with the whole-pass session (Q4 experts), keeping the inputs of steps 0, 10 and 19 (t = 0.999,
+0.874, 0.269; 6829 tokens in the two packed items). The reference's own `TransformerLayer`s run
+each batch on the CPU in float32 (the weights as stored), one layer loaded at a time (29 GB),
+writing every layer's output, routed selections and selection margins (the 6th biased score
+minus the 7th). `magi2_parity layers` loads one layer at a time too and runs each on the three
+paths: the CPU, CUDA layer by layer (`OXINFER_MAGI2_SESSION=0`'s path) and the whole-pass
+session over that one layer. Chained, the per-layer session is the whole pass: its post-adapter
+output equals `prep`'s 40-layer pass bit for bit at all three steps. Each layer is run twice:
+from the reference's input to it ("own error": what the layer itself adds) and from the path's
+own previous output ("free": what a whole forward accumulates).
+
+| step 10, bf16 experts | CPU | CUDA layer by layer | session |
+|---|---|---|---|
+| own error per layer, rel. L2: dense / MoE | 6e-7 to 1.2e-6 / 3e-7 to 4.5e-4 | 6e-7 to 1.1e-6 / 3e-7 to 4.6e-4 | 5.5e-5 to 1.5e-4 / 6.2e-4 to 2.8e-3 |
+| own selections equal to the reference's (head-rows) | 99.999% | 99.999% | 99.80% |
+| the reference's margin at those that differ (median per layer; over all head-rows 3e-3 to 5.5e-3) | 0 to 8e-7 | 0 to 4e-7 | 1.1e-5 to 2.6e-5 |
+| free, after layer 2 / 9 / 20 / 39 | 1.1e-4 / 1.8e-2 / 2.8e-2 / 2.8e-2 | 9.8e-5 / 1.6e-2 / 2.7e-2 / 2.9e-2 | 1.5e-3 / 2.7e-2 / 3.3e-2 / 3.1e-2 |
+| free selections equal, layers 2 / 9 / 20 / 29 | 100% / 87% / 68% / 27% | 100% / 90% / 70% / 28% | 99.6% / 77% / 65% / 25% |
+| velocities (post-adapter), rel. L2 | 3.4e-2 | 3.6e-2 | 3.6e-2 |
+| guided x0 prediction (`x - sigma v`, CFG 5 / 7), video / audio | 0.19 / 0.064 | 0.20 / 0.063 | 0.20 / 0.075 |
+
+The reference itself in bfloat16 (`--dtype bfloat16`: its residual and layers in bfloat16 as on
+its GPUs) against its float32, same batch: rel. L2 4.1e-3 after layer 0, 4.3e-2 after layer 10,
+0.10 after layer 25, velocities 3.6e-2, guided x0 0.20 (video) / 0.11 (audio); its selections
+equal float32's for 96% of the head-rows at layer 2, 62% at layer 10, 21% at layer 32.
+
+With Q4 experts (the default) each MoE layer's own error is the quantization's, 3.6e-3 to 2.4e-2
+on every path alike; free, the velocities' rel. L2 against the float32 reference:
+
+| step (t) | CPU | layer by layer | session | session's guided x0, video / audio |
+|---|---|---|---|---|
+| 0 (0.999) | 1.2e-2 | 1.1e-2 | 9.4e-3 | 2.3e-2 / 0.12 |
+| 10 (0.874) | 4.0e-2 | 3.9e-2 | 4.0e-2 | 0.23 / 0.087 |
+| 19 (0.269) | 2.7e-2 | 2.8e-2 | 2.7e-2 | 5.0e-2 / 2.2e-2 |
+
+So there is no systematic error: every layer's own error is at its arithmetic's level (float32
+sums: 1e-6; the session's f16 operands: 1e-4 dense, 1e-3 MoE), and a selection differs only
+where the reference's own margin is within that rounding (1e-7 for the CPU, which flips exact
+ties only; 1e-5 to 3e-5 for the session, against a typical margin of 4e-3). The network then amplifies
+any difference, whatever its source, about twofold a layer until layer 10 or so: the CPU path,
+whose layers match the reference to 1e-6, ends as far from it (velocities 3.4e-2) as the
+session (3.6e-2) and as the reference's own bfloat16 run (3.6e-2). Classifier-free guidance
+(scale 5) multiplies the difference of the two branches into the x0 prediction (0.2 in the
+middle of the schedule, for the reference's bfloat16 run too). The session over one chunk of
+6829 rows (the run its selections are read from) differs from its default chunks of 4096 by
+3e-4 to 6e-4 a layer: the GEMMs' rounding moves a few near-tie selections.
+
 ### The transformer on CUDA
 
 On CUDA the preview's transformer runs as whole passes (`src/cuda_magi2.rs`,
@@ -851,7 +903,8 @@ differ (same seed): rel. L2 0.40 on the video latent and 0.095 on the audio's af
 steps; both clips show the same forest, light and fox, its pose and track in the snow different
 (frames 0, 12 and 24 compared).
 
-The difference is the network's own sensitivity, not the session's error: one forward of all 40
+The difference is the network's own sensitivity, not the session's error (checked against the
+reference on all 40 layers: [All 40 layers on a real batch](#all-40-layers-on-a-real-batch)): one forward of all 40
 layers on the batch of the real-weights check above (7022 tokens) moves by rel. L2 6.7e-2
 between the session and the layer-by-layer path, and by 6.5e-2 between the session with f16
 attention operands and with pairs of halves (about float32), every other operation alike; over
@@ -869,6 +922,49 @@ At the reference's preview size, `--size 896x512 --seconds 10 --steps 3` (latent
 141 s, then 54 s and 49 s per step; the process's peak on the card 84.6 GB (87.2 GB on the card
 with the live server's), the whole command 263 s with the 125-frame clip written. The flash
 attention over two 57k-token sequences in each of the 40 layers is most of a step.
+
+The full two-stage run at the reference's defaults (100 preview steps, 5 refiner steps), one
+command, same machine (the card shared with the live server, a warm page cache), binary of
+1ad5cf94:
+
+```text
+oxinfer --model sand-ai/MAGI-2-preview \
+    -p "A red fox trots through fresh snow in a quiet pine forest at dawn, its breath visible in the cold air, soft crunching footsteps." \
+    --size 896x512 --seconds 10 --refine 1920x1088 --seed 42 --save-latents full.safetensors -o full.mp4
+```
+
+| stage | wall |
+|---|---|
+| text encoding (both prompts) | 22.6 s |
+| loading the transformer (Q4 experts) and the first step | 159 s |
+| preview steps 2 to 100 (115k tokens a guided step) | 48.1 s a step, 79.4 min |
+| loading the refiner and its first step / steps 2 to 5 (1920x1088, 63 latent frames) | 149 s / 123.6 s a step |
+| TurboVAED (249 frames 1920x1088), audio decode, the H.264 + AAC file | 57 s |
+| the whole command | 94.1 min |
+
+Peak on the card 84.6 GB (the process; the preview stage), peak RSS 238 GB (most of it the mapped
+checkpoint). The process also spent 122,000 s of system time (22 cores' worth on average;
+user 13,100 s), which points at waiting threads rather than work. `full.mp4`: H.264 1920x1088,
+249 frames at 25 fps (9.96 s), AAC stereo 44.1 kHz (10.03 s). Frames at 0, 2.5, 5, 7.5 and
+9.9 s: a sharp red fox walking right to left across fresh snow between tall pine trunks in blue
+dawn light, the fur, the trunks' bark and the snow's texture sharp at 1080p, the same fox and
+forest throughout as the camera tracks it, its breath a cloud of vapour in the last frames. The
+soundtrack is nearly silent: RMS -73 dB, peak -58 dB (the decoder itself turns unit noise of the
+same length into -23 dB, the 448x256 2 s 20-step run's latents into -32 dB, and a 896x512 2 s
+10-step run's into -48 dB; see [Status](#status)).
+
+The same prompt at `--size 896x512 --seconds 10 --steps 3` on the binary of the session's new
+kernels (693e4405, rebased): 19.8 s and 20.0 s for guided steps 2 and 3 (48.1 s above), the
+first with loading 192 s after a 72.7 s text encoding (a cold page cache), 330 s for the
+command with the 125-frame clip. The drift between the session and the layer-by-layer path was
+not re-measured on that binary (the run was stopped: the machine was needed).
+
+`--quant q8` (`--size 448x256 --seconds 2 --steps 10`, same prompt): loading (the experts
+quantized to Q8 at load, 123 GB) and the first step 520 s after the text, then 55.6 s a step
+(Q4: 1.3 to 1.9 s): the experts do not all fit on the card, which the whole-pass session needs,
+so the layers run one operation at a time, the experts the card cannot hold on the CPU; 17.7 min for the
+command, peak 94.8 GB on the card, RSS 239 GB. The clip shows the fox in the snowy forest; the
+soundtrack RMS -47 dB.
 
 Image to video (`assets/sample_001.jpeg` of the reference, a 2706x1512 clay plate on a clay
 table), same machine and build of the CLI:
@@ -896,7 +992,7 @@ after the transformer is dropped. What the transformer keeps:
 | `--quant` | experts | transformer resident | where it fits |
 |---|---|---|---|
 | `q4` (default) | 61 GB | 72 GB | a 96 GB card (RTX PRO 6000) with its host; the advisor's `--quant q4` |
-| `q8` | 123 GB | 133 GB | no single card: the experts the card cannot hold run on the CPU (not measured) |
+| `q8` | 123 GB | 133 GB | no single card: the experts the card cannot hold run on the CPU (RTX PRO 6000: 55.6 s a step at 448x256 2 s, 94.8 GB on the card) |
 | `bf16` | 217 GB | 228 GB | a host with 256 GB+ of RAM on the CPU (the experts are copied at load, transposed); on a card only the first MoE layers' experts, the rest on the CPU (not measured) |
 
 The checkpoint is memory-mapped while the experts are quantized, so the resident size peaks
@@ -908,7 +1004,9 @@ higher during the load (219 GB RSS on shiro with q4: file pages the kernel can d
 Done:
 - the preview transformer, the refiner, the text conditioning, the token packing, the UniPC and
   zero-SNR schedules, classifier-free guidance and the two-stage pipeline, on the CPU, matching
-  the reference's modules (tiny weights; real layers 0, 2 and 39);
+  the reference's modules (tiny weights; real layers 0, 2 and 39; all 40 real layers one at a
+  time on a real batch, every path, bf16 and Q4 experts:
+  [All 40 layers on a real batch](#all-40-layers-on-a-real-batch));
 - loading the real 228 GB checkpoint with the routed experts quantized at load (Q4 / Q8), on
   CUDA: the dense projections through the backend's GEMMs, the routed experts through its MoE
   kernels (GPT-OSS's `swigluoai` added, gathers past 65535 rows), the sink attention through its
@@ -941,10 +1039,16 @@ Left:
   the 60 tiles of a 1088x1920 frame needs a batched convolution in `cuda_vae`'s engine, and
   streaming the frames needs every tile's causal caches at once (tens of GB at 1088x1920); MAGI-2
   decodes with TurboVAED, which streams;
+- the soundtrack of the full 10 s run is nearly silent (-73 dB RMS) while shorter runs have
+  sound (-32 to -48 dB; the decoder turns unit noise into -23 dB, so the latents themselves are
+  quiet); the transformer matches the reference on all 40 layers at 6829 tokens, and at 25,645
+  tokens (896x512 2 s) over the layers checked (0 to 2: the audio rows' error equal to the
+  others'); the reference pipeline cannot run here to compare its own 10 s output;
 - image to video: the reference's prompt enhancement (an external LLM) is not done, nor
   diffusers' EXIF transpose; MAGI-2 (full)'s image path is the preview's by assumption;
-- `--quant q8` / `bf16` with real weights (more than the card holds: the rest on the CPU) not
-  run;
+- `--quant q8` runs (55.6 s a step at 448x256 2 s, no whole-pass session: the experts do not
+  fit on the card); `--quant bf16` with real weights not run end to end (its layers checked
+  one at a time against the reference);
 - MAGI-2 (full) is not run with weights; its inferred semantics (mHC folding, gate / value
   interleave, final norms, `route_scale`) are unverified;
 - the text encoder's hidden states compared with transformers on tiny weights only (the
