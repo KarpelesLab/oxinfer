@@ -380,3 +380,32 @@ impl TextEncoder {
         Ok(out)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The reference's `json_to_compact_markdown` on its own sample structured prompt
+    /// (`assets/sample_enhanced_t2v.json` of MAGI-2-preview, Apache-2.0).
+    #[test]
+    fn structured_prompts_read_as_the_reference_writes_them() {
+        let d = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/");
+        let raw = std::fs::read_to_string(format!("{d}magi2_prompt.json")).unwrap();
+        let want = std::fs::read_to_string(format!("{d}magi2_prompt.md")).unwrap();
+        assert_eq!(normalize(&raw), want);
+        assert_eq!(normalize("A red fox in snow"), "A red fox in snow");
+    }
+
+    /// The CJK split goes in front of the tokenizer's own pre-tokenizer and loads; each CJK
+    /// character becomes a piece of its own.
+    #[test]
+    fn the_cjk_split_isolates_each_character() {
+        let dir = crate::snapshot::test_dir().join("magi2-tokenizer");
+        crate::qwen::tiny::write(&dir, false, false).unwrap();
+        let te = TextEncoder::new(&dir).unwrap();
+        let a = te.tokenize("ab").unwrap();
+        let b = te.tokenize("a漢字b").unwrap();
+        assert!(b.len() > a.len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
