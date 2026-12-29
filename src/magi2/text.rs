@@ -16,17 +16,21 @@ pub const MAX_TOKENS: usize = 7000;
 /// Layers left out at the end (`skip_layer`).
 pub const SKIP_LAYERS: usize = 2;
 
-/// The CJK ranges `Qwen35TextEncoder` isolates before the tokenizer's own pre-tokenizer.
-const CJK: [(u32, u32); 9] = [
+/// The characters `Qwen35TextEncoder`'s split isolates before the tokenizer's own
+/// pre-tokenizer: its CJK ranges as the tokenizers library's regex engine (Oniguruma) reads the
+/// pattern. That engine has no `\U` escape, so the last range of the reference's class,
+/// `\U00020000-\U0002FFFF`, reads as the characters `U 0 0 0 2 0 0 0`, the range `0-U`
+/// (U+0030..U+0055: the digits, `: ; < = > ? @` and the capitals A to U), then `0 0 0 2 F F F
+/// F`: the CJK extension planes are not isolated, and those ASCII characters are (checked
+/// against the reference's tokenizer in `tests::the_condition_is_transformers_hidden_states_minus_3`).
+const CJK: [(u32, u32); 7] = [
     (0x1100, 0x11ff),
     (0x2e80, 0xa4cf),
     (0xa840, 0xd7af),
     (0xf900, 0xfaff),
     (0xfe30, 0xfe4f),
     (0xff65, 0xffdc),
-    (0x20000, 0x2ffff),
-    (0, 0),
-    (0, 0),
+    (0x30, 0x55),
 ];
 
 /// The tokenizer (`tokenizer.json` of the text encoder's folder) with the CJK split.
@@ -35,7 +39,6 @@ pub fn load_tokenizer(dir: &Path) -> Result<Tokenizer> {
     let mut v: Value = serde_json::from_slice(&raw).context("tokenizer.json")?;
     let class: String = CJK
         .iter()
-        .filter(|r| r.1 > 0)
         .map(|&(a, b)| format!("{}-{}", char::from_u32(a).unwrap(), char::from_u32(b).unwrap()))
         .collect();
     let split = json!({"type": "Split", "pattern": {"Regex": format!("([{class}])")}, "behavior": "Isolated", "invert": false});
@@ -297,6 +300,54 @@ pub fn normalize(prompt: &str) -> String {
     }
 }
 
+/// The mean of `rows` of `x` (`[n, dim]`), zeros for none (rows past the end are left out).
+pub fn mean_rows(x: &[f32], dim: usize, rows: &[usize]) -> Vec<f32> {
+    let mut out = vec![0f32; dim];
+    let n = x.len().checked_div(dim).unwrap_or(0);
+    let rows: Vec<usize> = rows.iter().copied().filter(|&r| r < n).collect();
+    if rows.is_empty() {
+        return out;
+    }
+    for &r in &rows {
+        for (o, v) in out.iter_mut().zip(&x[r * dim..(r + 1) * dim]) {
+            *o += v;
+        }
+    }
+    let k = rows.len() as f32;
+    out.iter_mut().for_each(|o| *o /= k);
+    out
+}
+
+/// `Magi2InferenceEngine._ensure_figure_tokens`: the image-to-video prompt. A structured
+/// prompt (a JSON object) gets `reference_layer: ["The first frame refers to <Figure 1>"]`
+/// (re-serialized as Python's `json.dumps(..., ensure_ascii=False)` writes it); any other
+/// prompt the same words glued to its end, as the reference does.
+pub fn figure_prompt(prompt: &str) -> String {
+    const LINE: &str = "The first frame refers to <Figure 1>";
+    match serde_json::from_str::<Value>(prompt) {
+        Ok(Value::Object(mut o)) => {
+            o.insert("reference_layer".into(), json!([LINE]));
+            py_dumps(&Value::Object(o))
+        }
+        _ => format!("{prompt}reference_layer:{LINE}"),
+    }
+}
+
+/// Python's `json.dumps(v, ensure_ascii=False)` (separators `", "` and `": "`).
+fn py_dumps(v: &Value) -> String {
+    match v {
+        Value::Array(a) => format!("[{}]", a.iter().map(py_dumps).collect::<Vec<_>>().join(", ")),
+        Value::Object(m) => format!(
+            "{{{}}}",
+            m.iter()
+                .map(|(k, v)| format!("{}: {}", Value::String(k.clone()), py_dumps(v)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        o => o.to_string(),
+    }
+}
+
 /// Qwen3.5 as MAGI-2's text encoder: tokenizer kept, model loaded per [`Self::encode`] call and
 /// freed after it (the reference keeps it off the card while the transformer runs).
 pub struct TextEncoder {
@@ -325,27 +376,52 @@ impl TextEncoder {
         Ok(ids)
     }
 
+    /// The byte span of the normalized prompt each token covers (the tokenizer's offsets, as
+    /// transformers gives them with `return_offsets_mapping`): from the streamed decoding, the
+    /// tokens of an incomplete UTF-8 sequence spanning the characters the next one completes.
+    pub fn token_spans(&self, ids: &[u32]) -> Result<Vec<(usize, usize)>> {
+        let mut st = self.tok.decode_stream(false);
+        let mut spans = Vec::with_capacity(ids.len());
+        let (mut pos, mut pending) = (0usize, 0usize);
+        for &id in ids {
+            match st.step(id).map_err(|e| anyhow::anyhow!("tokenizer: {e}"))? {
+                Some(s) => {
+                    let end = pos + s.len();
+                    spans.extend(std::iter::repeat_n((pos, end), pending + 1));
+                    (pos, pending) = (end, 0);
+                }
+                None => pending += 1,
+            }
+        }
+        spans.extend(std::iter::repeat_n((pos, pos), pending));
+        Ok(spans)
+    }
+
     /// The token rows covering `target` in the normalized prompt (`get_target_token_indices`:
-    /// the tokens whose text overlaps the first occurrence), from the decoded prefixes.
+    /// the tokens whose text overlaps its first occurrence); None when it does not occur.
     pub fn target_rows(&self, prompt: &str, target: &str) -> Result<Option<Vec<usize>>> {
         let p = normalize(prompt);
+        if target.is_empty() {
+            return Ok(None);
+        }
         let Some(start) = p.find(target) else { return Ok(None) };
         let end = start + target.len();
         let ids = self.tokenize(prompt)?;
-        let mut rows = Vec::new();
-        let mut prev = 0usize;
-        for i in 0..ids.len() {
-            let s = self.tok.decode(&ids[..=i], false).map_err(|e| anyhow::anyhow!("tokenizer: {e}"))?;
-            let cur = s.len();
-            if prev.max(start) < cur.min(end) {
-                rows.push(i);
-            }
-            prev = cur;
-            if prev >= end {
-                break;
-            }
-        }
-        Ok((!rows.is_empty()).then_some(rows))
+        let rows: Vec<usize> = self
+            .token_spans(&ids)?
+            .iter()
+            .enumerate()
+            .filter(|(_, (a, b))| (*a).max(start) < (*b).min(end))
+            .map(|(i, _)| i)
+            .collect();
+        Ok(Some(rows))
+    }
+
+    /// `get_special_token`: the prompt's condition (`hidden`, `[n, dim]`) averaged over the rows
+    /// of `target` (a reference image's `<Figure N>`), zeros when the prompt does not mention it.
+    pub fn special_token(&self, prompt: &str, target: &str, hidden: &[f32], dim: usize) -> Result<Vec<f32>> {
+        let rows = self.target_rows(prompt, target)?.unwrap_or_default();
+        Ok(mean_rows(hidden, dim, &rows))
     }
 
     /// Each prompt's condition (`[n, hidden]`), one model load for all of them. Empty prompts
@@ -394,6 +470,85 @@ mod tests {
         let want = std::fs::read_to_string(format!("{d}magi2_prompt.md")).unwrap();
         assert_eq!(normalize(&raw), want);
         assert_eq!(normalize("A red fox in snow"), "A red fox in snow");
+    }
+
+    fn close(a: &[f32], b: &[f64]) -> f64 {
+        assert_eq!(a.len(), b.len());
+        let m = b.iter().fold(0f64, |m, v| m.max(v.abs()));
+        a.iter().zip(b).fold(0f64, |e, (x, y)| e.max((*x as f64 - y).abs())) / m
+    }
+
+    /// The reference's `Qwen35TextEncoder(skip_layer=2)` (transformers 5.5's `Qwen3_5TextModel`)
+    /// on a tiny random Qwen3.5 in the release's layout (`tools/magi2_text_tiny.py`): the same
+    /// token ids, `hidden_states[-3]` (the residual after all but the last two layers, without
+    /// the final norm), the `<Figure 1>` rows and their pooled row, and the image-to-video
+    /// prompts `_ensure_figure_tokens` writes.
+    #[test]
+    fn the_condition_is_transformers_hidden_states_minus_3() {
+        let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/magi2_text"));
+        let r: Value = serde_json::from_slice(&std::fs::read(dir.join("ref.json")).unwrap()).unwrap();
+        let te = TextEncoder::new(dir).unwrap();
+        let fp = &r["figure_prompts"];
+        assert_eq!(figure_prompt("A red fox trots through fresh snow."), fp["plain"].as_str().unwrap());
+        let structured = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/magi2_prompt.json")).unwrap();
+        assert_eq!(figure_prompt(&structured), fp["structured"].as_str().unwrap());
+        let f64s = |v: &Value| -> Vec<f64> { v.as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect() };
+        let names = ["plain", "cjk", "i2v", "i2v_structured"];
+        let prompts: Vec<String> = names
+            .iter()
+            .map(|k| r["prompts"][k]["prompt"].as_str().unwrap().to_string())
+            .collect();
+        let refs: Vec<&str> = prompts.iter().map(String::as_str).collect();
+        let enc = te.encode(&refs, Quant::Bf16).unwrap();
+        let dim = 64;
+        for (k, (p, h)) in names.iter().zip(prompts.iter().zip(&enc)) {
+            let e = &r["prompts"][k];
+            let ids: Vec<u32> = e["ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
+            assert_eq!(te.tokenize(p).unwrap(), ids, "{k}: token ids");
+            if let Some(want) = e.get("hidden") {
+                let err = close(h, &f64s(want));
+                eprintln!("{k}: {} tokens, hidden_states[-3] rel. max error {err:.2e}", ids.len());
+                assert!(err < 1e-4, "{k}: {err}");
+            }
+            if let Some(rows) = e.get("figure_rows") {
+                let rows: Vec<usize> = rows.as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as usize).collect();
+                assert_eq!(te.target_rows(p, "<Figure 1>").unwrap(), Some(rows.clone()), "{k}: figure rows");
+                let tok = te.special_token(p, "<Figure 1>", h, dim).unwrap();
+                let err = close(&tok, &f64s(&e["figure_token"]));
+                eprintln!("{k}: <Figure 1> rows {rows:?}, pooled rel. max error {err:.2e}");
+                assert!(err < 1e-4, "{k}: {err}");
+            }
+        }
+        // Not the last two hidden states (the next layer's residual, the final norm's output).
+        let h = &enc[0];
+        assert!(close(h, &f64s(&r["plain_hidden_m2"])) > 1e-2);
+        assert!(close(h, &f64s(&r["plain_hidden_m1"])) > 1e-2);
+        assert_eq!(r["num_hidden_states"].as_u64(), Some(9));
+    }
+
+    /// The release's own tokenizer against the reference's (`MAGI2_TOKENIZER_CHECK`: a JSON file
+    /// `{"dir": text_encoder folder, "cases": [{"prompt", "ids", "figure"}]}` written with the
+    /// reference's `Qwen35TextEncoder` tokenizer setup).
+    #[test]
+    #[ignore = "needs the release's tokenizer and the reference's ids in $MAGI2_TOKENIZER_CHECK"]
+    fn the_release_tokenizer_matches_the_reference() {
+        let f = std::env::var("MAGI2_TOKENIZER_CHECK").unwrap();
+        let r: Value = serde_json::from_slice(&std::fs::read(f).unwrap()).unwrap();
+        let te = TextEncoder::new(Path::new(r["dir"].as_str().unwrap())).unwrap();
+        for c in r["cases"].as_array().unwrap() {
+            let p = c["prompt"].as_str().unwrap();
+            let ids: Vec<u32> = c["ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
+            assert_eq!(te.tokenize(p).unwrap(), ids, "{p:?}");
+            let fig: Vec<usize> = c["figure"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().unwrap() as usize)
+                .collect();
+            let got = te.target_rows(p, "<Figure 1>").unwrap().unwrap_or_default();
+            assert_eq!(got, fig, "{p:?}");
+            eprintln!("{} tokens equal, <Figure 1> rows {fig:?}", ids.len());
+        }
     }
 
     /// The CJK split goes in front of the tokenizer's own pre-tokenizer and loads; each CJK
