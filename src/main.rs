@@ -645,7 +645,7 @@ fn usage() -> ! {
          \n\
          MAGI-2-preview (sand-ai/MAGI-2-preview or its folder; see docs/magi2.md): text to video with\n\
          a stereo soundtrack (-p, -o, --size WxH (multiples of 16, default 896x512), --steps (100),\n\
-         --seed, --negative, --quant bf16|q8|q4 for the transformers):\n\
+         --seed, --negative, --quant q8|q4 for the routed experts (default q4)):\n\
          \x20 --seconds S          clip length (default 10)\n\
          \x20 --refine WxH         the refiner to that size (1920x1088), --refiner-steps N (5)\n\
          \x20 --save-latents FILE  the final latents as safetensors\n\

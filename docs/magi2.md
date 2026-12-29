@@ -513,7 +513,27 @@ Tiny random checkpoints (`src/magi2/tiny.rs`) run through the reference's own Py
 (`tools/magi2_tiny_ref.py`: float32, pure-torch stand-ins for the Triton / FlashAttention
 kernels) give `tests/data/magi2_tiny_ref.json`; `cargo test --lib magi2::` compares:
 
-PARITY_TABLE
+| what | max abs error / max magnitude |
+|---|---|
+| preview transformer, one packed guided batch with a reference image (49 tokens, 4 layers: mm dense, 2 MoE, mm dense) | 8.1e-7 |
+| preview sampling: 3 guided UniPC steps (video / audio latents) | 2.5e-6 / 3.6e-6 |
+| refiner, one forward with the block window (75 tokens, 3 layers) | 3.6e-7 |
+| refiner: 2 guided UniPC steps | 3.5e-7 |
+| UniPC timesteps (100 at shift 7, 5 at shift 5), sigmas | equal, < 1e-6 |
+| zero-SNR sigma at 220, trilinear upscale | < 1e-6, < 1e-5 |
+| the tiny preview in MAGI-2's layout (the foldings of [MAGI-2 (full)](#magi-2-full)) against the preview | 5.8e-7 |
+
+Real weights (`tools/magi2_real_ref.py` + `examples/magi2_check.rs` on shiro: the reference's
+modules on the CPU in float32 with layers 0 (multi-modality dense), 2 (MoE) and 39 of the real
+checkpoint, one guided packed batch of random latents and text rows):
+
+| tokens | ours | rel. max | rel. L2 | forward |
+|---|---|---|---|---|
+| 117 | CPU, bf16 experts | 3.7e-6 | 2.6e-6 | 0.52 s |
+| 3605 | CPU, bf16 experts | 7.8e-4 | 2.6e-5 | 3.95 s |
+| 3605 | CUDA (RTX PRO 6000) dense projections and sink attention, bf16 experts | 7.8e-4 | 2.6e-5 | 2.69 s |
+| 3605 | the same, Q4 experts | 1.6e-3 | 1.6e-3 | 2.54 s |
+
 
 ## Status
 

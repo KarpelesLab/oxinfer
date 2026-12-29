@@ -9,6 +9,12 @@ use crate::model::{Lin, Quant};
 use crate::safetensors::ModelFiles;
 use anyhow::{Context, Result, bail};
 
+/// Whether `MAGI2_TRACE` asks for a line per accelerator call taken or declined.
+pub(crate) fn trace() -> bool {
+    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *T.get_or_init(|| std::env::var_os("MAGI2_TRACE").is_some())
+}
+
 /// The modalities, as the reference numbers them (`Modality`); time tokens route as text.
 pub const VIDEO: u8 = 0;
 pub const AUDIO: u8 = 1;
@@ -428,11 +434,17 @@ fn device_attend(q: &[f32], k: &[f32], v: &[f32], hq: usize, hkv: usize, hd: usi
                 let vh = head(v, hkv, h / rep, tk, 1);
                 let qb = vec![sk[h]; tq];
                 if !be.attention_bias(&qh, &kh, &vh, tq, tk + 1, 1, hd, &qb, &kb, &mut oh) {
+                    if trace() {
+                        eprintln!("[magi2 sink attention {tq}x{tk}: device declined]");
+                    }
                     return None;
                 }
                 for r in 0..tq {
                     out[(r * hq + h) * hd..(r * hq + h + 1) * hd].copy_from_slice(&oh[r * hd..(r + 1) * hd]);
                 }
+            }
+            if trace() {
+                eprintln!("[magi2 sink attention {tq}x{tk}x{hq}: device]");
             }
             Some(out)
         }

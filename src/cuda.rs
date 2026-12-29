@@ -32,6 +32,8 @@ pub(crate) mod lamq;
 pub mod train;
 
 const TILE: usize = 64;
+/// The largest grid y dimension a launch takes.
+const GRID_Y_MAX: usize = 65535;
 /// The fewest rows and the least work (2 * rows * outputs * inputs) of a single matrix
 /// product that a pass on the host hands to the card ([`crate::gpu::Backend::wants`]: the
 /// families without a device plan for their prompt passes). A family may run its passes
@@ -3621,21 +3623,27 @@ impl CudaBackend {
             return false;
         }
         let t1 = Instant::now();
-        let (mut p_x, mut p_src, mut p_xs, mut h_u, mut t_u) = (st.mx.0, st.msrc.0, st.mxs.0, h as u32, t as u32);
+        let (mut h_u, mut t_u) = (h as u32, t as u32);
         let cols = (h as u32).div_ceil(256).min(64);
-        if !self.launch(
-            self.moe_funcs[0],
-            (cols, rows as u32),
-            256,
-            &mut [
-                &mut p_x as *mut u64 as *mut c_void,
-                &mut p_src as *mut u64 as *mut c_void,
-                &mut p_xs as *mut u64 as *mut c_void,
-                &mut h_u as *mut u32 as *mut c_void,
-                &mut t_u as *mut u32 as *mut c_void,
-            ],
-        ) {
-            return false;
+        // (In pieces of at most 65535 rows, the grid's y limit: thousands of experts padded to
+        // whole tiles, MAGI-2's 3072 per layer, pass it.)
+        for r0 in (0..rows).step_by(GRID_Y_MAX) {
+            let n = (rows - r0).min(GRID_Y_MAX);
+            let (mut p_x, mut p_src, mut p_xs) = (st.mx.0, st.msrc.0 + (r0 * 4) as u64, st.mxs.0 + (r0 * h * 4) as u64);
+            if !self.launch(
+                self.moe_funcs[0],
+                (cols, n as u32),
+                256,
+                &mut [
+                    &mut p_x as *mut u64 as *mut c_void,
+                    &mut p_src as *mut u64 as *mut c_void,
+                    &mut p_xs as *mut u64 as *mut c_void,
+                    &mut h_u as *mut u32 as *mut c_void,
+                    &mut t_u as *mut u32 as *mut c_void,
+                ],
+            ) {
+                return false;
+            }
         }
         // Gate/up and down GEMMs per expert over its segment (experts with no rows are skipped).
         for e in 0..ne {
@@ -3704,20 +3712,24 @@ impl CudaBackend {
         if !self.htod(st.mx.0, &y[..t * h]) {
             return false;
         }
-        let (mut p_o, mut p_sl, mut p_y, mut k_u) = (st.mo.0, st.mslots.0, st.mx.0, k as u32);
-        if !self.launch(
-            self.moe_funcs[2],
-            (cols, t as u32),
-            256,
-            &mut [
-                &mut p_o as *mut u64 as *mut c_void,
-                &mut p_sl as *mut u64 as *mut c_void,
-                &mut p_y as *mut u64 as *mut c_void,
-                &mut h_u as *mut u32 as *mut c_void,
-                &mut k_u as *mut u32 as *mut c_void,
-            ],
-        ) {
-            return false;
+        let mut k_u = k as u32;
+        for t0 in (0..t).step_by(GRID_Y_MAX) {
+            let n = (t - t0).min(GRID_Y_MAX);
+            let (mut p_o, mut p_sl, mut p_y) = (st.mo.0, st.mslots.0 + (t0 * 2 * k * 4) as u64, st.mx.0 + (t0 * h * 4) as u64);
+            if !self.launch(
+                self.moe_funcs[2],
+                (cols, n as u32),
+                256,
+                &mut [
+                    &mut p_o as *mut u64 as *mut c_void,
+                    &mut p_sl as *mut u64 as *mut c_void,
+                    &mut p_y as *mut u64 as *mut c_void,
+                    &mut h_u as *mut u32 as *mut c_void,
+                    &mut k_u as *mut u32 as *mut c_void,
+                ],
+            ) {
+                return false;
+            }
         }
         if unsafe { self.cu.cuCtxSynchronize() } != 0 {
             return false;

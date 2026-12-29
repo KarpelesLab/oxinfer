@@ -242,8 +242,10 @@ pub struct Params {
     pub steps: Option<usize>,
     pub refiner_steps: Option<usize>,
     pub seed: u64,
-    /// The transformers' weights: bf16 as stored or quantized at load.
+    /// The transformers' dense projections: bf16 as stored or quantized at load.
     pub quant: Quant,
+    /// The routed experts (108B of the preview's 114B): Q4 by default, to fit a 96 GB card.
+    pub expert_quant: Quant,
     /// The text encoder's weights.
     pub text_quant: Quant,
 }
@@ -262,6 +264,7 @@ impl Params {
             refiner_steps: None,
             seed: 42,
             quant: Quant::Bf16,
+            expert_quant: Quant::Q4,
             text_quant: Quant::Bf16,
         }
     }
@@ -339,7 +342,7 @@ impl Release {
         let a0 = noise.gauss(at * d.audio_c);
         let cout = cfg.video_in.max(cfg.audio_in);
         let (video, audio) = {
-            let dit = super::dit::Dit::load(cfg, &files, p.quant).context("MAGI-2 transformer")?;
+            let dit = super::dit::Dit::load_with(cfg, &files, p.quant, p.expert_quant, None).context("MAGI-2 transformer")?;
             let f = |x: &Packed| dit.forward(x);
             let cond = Cond {
                 text: text.clone(),

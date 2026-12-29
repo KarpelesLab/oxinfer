@@ -631,9 +631,11 @@ impl<'a> Moe<'a> {
                 let dn: Vec<_> = self.w_down.iter().map(|l| l.as_ref()).collect();
                 be.upload_moe(&gu, None, &dn, dh, de, crate::gpu::MoeAct::SwigluOai { alpha: 1.702, limit: 7.0 })
             });
-            if let Some(dev) = dev
-                && be.moe(x, rows_n, dh, de, &routes, dev, &mut y)
-            {
+            let ok = dev.as_ref().is_some_and(|dev| be.moe(x, rows_n, dh, de, &routes, dev, &mut y));
+            if super::nn::trace() {
+                eprintln!("[magi2 experts {rows_n} rows: uploaded {}, device {ok}]", dev.is_some());
+            }
+            if ok {
                 return y;
             }
             y.iter_mut().for_each(|v| *v = 0.0);

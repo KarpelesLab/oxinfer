@@ -111,7 +111,10 @@ pub fn run(args: &Args) -> Result<()> {
     p.steps = args.steps;
     p.refiner_steps = a.refiner_steps;
     p.seed = args.seed;
-    p.quant = args.quant;
+    // `--quant`: the routed experts (default Q4); the dense projections stay bf16.
+    if args.quant != oxinfer::model::Quant::Bf16 {
+        p.expert_quant = args.quant;
+    }
     if !args.negative.is_empty() {
         p.negative = Some(args.negative.clone());
     }
@@ -124,6 +127,20 @@ pub fn run(args: &Args) -> Result<()> {
         eprintln!("[latents {:?} written to {}]", g.latent_shape, f.display());
     }
     let Some(frames) = &g.frames else {
+        // The soundtrack alone, when only the audio decoder could load.
+        if let Some(a) = &g.audio {
+            let out = args
+                .output
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("video.mp4"))
+                .with_extension("wav");
+            let s = oxinfer::minimax_h3::video::Soundtrack {
+                sample_rate: a.rate,
+                channels: a.channels.clone(),
+            };
+            std::fs::write(&out, s.to_wav()).with_context(|| format!("write {}", out.display()))?;
+            eprintln!("[the soundtrack written to {}]", out.display());
+        }
         bail!(
             "MAGI-2: the clip was not decoded ({}); --save-latents FILE keeps the latents",
             g.decode_error.as_deref().unwrap_or("no decoder")
