@@ -113,6 +113,8 @@ fn report(p: &Progress) {
 /// repository's vision projector comes along when it has one ([`resolve_with`] with
 /// [`Mmproj::Auto`](crate::pixtral::Mmproj::Auto)), and the DSpark draft the model uses by
 /// default ([`resolve_for`] with [`Fetch::Default`](crate::dspark::Fetch::Default)).
+/// `org/name@revision` fetches a branch, tag or commit ([`split_revision`]); `gigaam:NAME` one of
+/// the GigaAM checkpoints Sber's CDN serves ([`crate::gigaam::config::fetch_cdn`]).
 pub fn resolve(spec: &str, cache_dir: Option<&Path>) -> Result<PathBuf> {
     resolve_with(spec, cache_dir, &crate::pixtral::Mmproj::Auto)
 }
@@ -134,6 +136,10 @@ pub fn resolve_for(spec: &str, cache_dir: Option<&Path>, mmproj: &crate::pixtral
         return Ok(p.to_path_buf());
     }
     crate::gguf::check_magic(p)?;
+    // A GigaAM checkpoint of Sber's CDN by the reference's name (`gigaam:v2_rnnt`).
+    if let Some(name) = spec.strip_prefix("gigaam:") {
+        return crate::gigaam::config::fetch_cdn(name, cache_dir);
+    }
     if let Some((repo, quant)) = spec.split_once(':')
         && repo.split('/').count() == 2
     {
@@ -1386,10 +1392,24 @@ fn list_mirror(cfg: &net::Cfg, repo: &str, total: Duration) -> Result<Option<Lis
     Ok(Some(out))
 }
 
+/// `org/name@revision` split into the repository and the revision (a branch, tag or commit;
+/// None without `@`). A revision's files are cached in their own folder (`org--name@revision`)
+/// and listed on huggingface.co only (the mirror carries the main branch).
+pub fn split_revision(repo: &str) -> (&str, Option<&str>) {
+    match repo.split_once('@') {
+        Some((r, rev)) if !rev.is_empty() => (r, Some(rev)),
+        _ => (repo, None),
+    }
+}
+
 /// Lists `repo` on huggingface.co (or the `HF_ENDPOINT` server) within `total`.
 fn list_hf(cfg: &net::Cfg, repo: &str, total: Duration) -> Result<Listing> {
     let hf = &cfg.hf;
-    let api = format!("{hf}/api/models/{repo}?blobs=true");
+    let (name, rev) = split_revision(repo);
+    let api = match rev {
+        Some(r) => format!("{hf}/api/models/{name}/revision/{}?blobs=true", url_path(r)),
+        None => format!("{hf}/api/models/{repo}?blobs=true"),
+    };
     let resp = net::send(net::request(cfg, &api, true)?, total).with_context(|| api.clone())?;
     match resp.status {
         200 => {}
@@ -1404,7 +1424,7 @@ fn list_hf(cfg: &net::Cfg, repo: &str, total: Duration) -> Result<Listing> {
         .siblings
         .into_iter()
         .map(|s| {
-            let url = format!("{hf}/{repo}/resolve/main/{}", url_path(&s.rfilename));
+            let url = format!("{hf}/{name}/resolve/{}/{}", url_path(rev.unwrap_or("main")), url_path(&s.rfilename));
             let sum = s.sum().map(Check::Sum);
             (s.rfilename, (s.size, Source::Url(url, sum)))
         })
@@ -1454,6 +1474,12 @@ fn listing(cfg: &net::Cfg, repo: &str, total: Duration) -> Result<Listing> {
     let hub = match cfg.hub {
         Some(h) => h,
         None => hub()?,
+    };
+    // A revision is huggingface.co's alone.
+    let hub = if split_revision(repo).1.is_some() && hub == Hub::Auto {
+        Hub::HuggingFace
+    } else {
+        hub
     };
     match hub {
         Hub::HuggingFace => list_hf(cfg, repo, total),

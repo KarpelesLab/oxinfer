@@ -48,6 +48,8 @@ mod fish_cli;
 mod flux2_cli;
 mod flux_cli;
 #[cfg(feature = "media")]
+mod gigaam_cli;
+#[cfg(feature = "media")]
 mod haru_cli;
 mod heretic_cli;
 // SIGHUP restarts `serve` / `web` into the executable on disk.
@@ -2873,6 +2875,12 @@ fn run(mut args: Args) -> Result<()> {
     }
     if oxinfer::sd::is_diffusers(&args.model) {
         return run_image(&args);
+    }
+    if oxinfer::gigaam::is_gigaam(&args.model) {
+        #[cfg(feature = "media")]
+        return gigaam_cli::run(&args);
+        #[cfg(not(feature = "media"))]
+        bail!("GigaAM from the command line needs the `media` feature (audio decoding)");
     }
     if args.embed || oxinfer::embed::is_embedding_model(&args.model) {
         return run_embed(&args);

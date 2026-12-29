@@ -1157,6 +1157,10 @@ pub const CATALOG: &[Model] = &[
         .note("a speech LM (audio encoders in front of Nemotron-H); one segment per file, no timestamps"),
     Model::new("CohereLabs/cohere-transcribe-2.0", Kind::Speech, 2.0, 4.3, &[SpeechToText])
         .note("14 languages, word timestamps, verbatim or clean transcripts"),
+    Model::new("ai-sage/GigaAM-v3@e2e_rnnt", Kind::Speech, 0.24, 0.45, &[SpeechToText])
+        .note("Russian, punctuated and normalized (GigaAM); also @e2e_ctc, @rnnt, @ctc; word timestamps, the GigaAM VAD past 30 s"),
+    Model::new("ai-sage/GigaAM-Multilingual@large_ctc", Kind::Speech, 0.6, 2.3, &[SpeechToText])
+        .note("GigaAM's charwise CTC for 70+ languages (best on Russian, Kazakh, Kyrgyz, Uzbek); @ctc is the 220M one"),
     Model::new("isaiahbjork/orpheus-3b-0.1-ft-Q4_K_M-GGUF:Q4_K_M", Kind::Tts, 3.3, 2.5, &[TextToSpeech])
         .family("orpheus-3b-0.1-ft")
         .note("with hubertsiuzdak/snac_24khz"),

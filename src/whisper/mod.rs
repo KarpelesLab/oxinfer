@@ -356,6 +356,7 @@ enum Core {
     Whisper(Box<WhisperCore>),
     Speech(Box<crate::nemotron_asr::SpeechLm>),
     Cohere(Box<crate::cohere_asr::CohereAsr>),
+    GigaAm(Box<crate::gigaam::asr::Asr>),
 }
 
 /// The parts of a Whisper [`Transcriber`], which its methods reach through `Deref`.
@@ -372,7 +373,7 @@ impl std::ops::Deref for Transcriber {
     fn deref(&self) -> &WhisperCore {
         match &self.core {
             Core::Whisper(w) => w,
-            Core::Speech(_) | Core::Cohere(_) => panic!("not a Whisper model"),
+            Core::Speech(_) | Core::Cohere(_) | Core::GigaAm(_) => panic!("not a Whisper model"),
         }
     }
 }
@@ -510,9 +511,41 @@ impl Transcriber {
                 cancel: Arc::new(AtomicBool::new(false)),
             });
         }
+        if model_type == crate::gigaam::MODEL_TYPE {
+            let m = crate::gigaam::asr::Asr::load(dir, opts.cache_dir.as_deref())?;
+            let g = &m.model;
+            let layers = |k: &str| -> usize {
+                match g.cfg.get("encoder").and_then(|e| e.get(k)) {
+                    Some(serde_json::Value::Number(n)) => n.as_u64().unwrap_or(0) as usize,
+                    // (The Zapformer's per-stack counts, "4,11,4".)
+                    Some(serde_json::Value::String(s)) => s.split(',').filter_map(|x| x.trim().parse::<usize>().ok()).sum(),
+                    _ => 0,
+                }
+            };
+            let info = TranscriberInfo {
+                path: dir.to_path_buf(),
+                d_model: crate::gigaam::Encoder::dim(&*g.encoder),
+                encoder_layers: layers("n_layers").max(layers("num_encoder_layers")),
+                decoder_layers: g.heads.iter().map(|h| usize::from(!h.head.is_ctc())).max().unwrap_or(0),
+                n_mels: g.features.n_mels(),
+                vocab_size: g.heads[0].head.classes(),
+                multilingual: g.name.contains("multilingual"),
+                encoder: Precision::F32,
+                decoder: Precision::F32,
+                device: "cpu".to_string(),
+                threads: pool::threads(),
+                load_secs: t0.elapsed().as_secs_f64(),
+                family: "gigaam".to_string(),
+            };
+            return Ok(Self {
+                core: Core::GigaAm(Box::new(m)),
+                info,
+                cancel: Arc::new(AtomicBool::new(false)),
+            });
+        }
         if model_type != "whisper" {
             bail!(
-                "{}: model_type {model_type} is not a speech-to-text model (Whisper, Nemotron 3.5 Transcribe, Cohere Transcribe 2)",
+                "{}: model_type {model_type} is not a speech-to-text model (Whisper, Nemotron 3.5 Transcribe, Cohere Transcribe 2, GigaAM)",
                 dir.display()
             );
         }
@@ -556,6 +589,7 @@ impl Transcriber {
             Core::Whisper(w) => &w.tok,
             Core::Speech(s) => &s.tok,
             Core::Cohere(c) => &c.tok,
+            Core::GigaAm(g) => &g.tok,
         }
     }
     /// Whisper's special tokens (panics for another family).
@@ -577,6 +611,108 @@ impl Transcriber {
             Core::Cohere(c) => Some(c),
             _ => None,
         }
+    }
+
+    /// The GigaAM model ([`crate::gigaam::asr::Asr`]); None for the others.
+    pub fn gigaam(&self) -> Option<&crate::gigaam::asr::Asr> {
+        match &self.core {
+            Core::GigaAm(g) => Some(g),
+            _ => None,
+        }
+    }
+
+    /// Transcribes with GigaAM: each recording on its own, in one pass up to 30 s, else in the
+    /// segments of the GigaAM VAD; one head (the e2e one of a dual-head model by default, or the
+    /// `transcript_mode`'s).
+    fn transcribe_gigaam(
+        &self,
+        m: &crate::gigaam::asr::Asr,
+        pcms: &[&[f32]],
+        o: &TranscribeOptions,
+        on_segment: &mut dyn FnMut(usize, &Segment) -> Flow,
+    ) -> Result<Vec<Transcript>> {
+        if o.beam_size.is_some() || o.best_of.is_some() || o.patience.is_some() || o.length_penalty.is_some() {
+            bail!("beam_size, best_of, patience and length_penalty are Whisper's: GigaAM decodes greedily (CTC or RNN-T)");
+        }
+        if o.prefix.is_some() || o.initial_prompt.is_some() {
+            bail!("prefix and prompt (initial_prompt) are not supported for GigaAM: its CTC and RNN-T heads take no text");
+        }
+        if o.task == Some(Task::Translate) {
+            bail!("GigaAM transcribes: it does not translate");
+        }
+        if o.condition_on_prev_tokens {
+            bail!("condition_on_prev_tokens is Whisper's: GigaAM decodes each segment on its own");
+        }
+        if o.temperatures.first().is_some_and(|&t| t > 0.0) {
+            bail!("GigaAM decodes greedily: a temperature does not apply");
+        }
+        let head = m.head_for(o.transcript_mode.as_deref())?;
+        let language = o.language.as_deref().map(|l| language_code(l).unwrap_or(l).to_string());
+        let go = crate::gigaam::TranscribeOptions {
+            word_timestamps: o.word_timestamps,
+            encode: crate::gigaam::asr::Asr::encode_options(language.as_deref()),
+            head,
+        };
+        let _run = RUN.lock().unwrap_or_else(|p| p.into_inner());
+        self.cancel.store(false, Ordering::SeqCst);
+        let rate = crate::gigaam::SAMPLE_RATE as f64;
+        let mut outs = Vec::with_capacity(pcms.len());
+        for (i, pcm) in pcms.iter().enumerate() {
+            let started = Instant::now();
+            let mut segments: Vec<Segment> = Vec::new();
+            let mut stopped = false;
+            let cancel = &self.cancel;
+            m.transcribe(pcm, &go, &mut |s| {
+                let Some(h) = s.heads.first() else { return true };
+                let seg = Segment {
+                    id: segments.len(),
+                    start: s.start,
+                    end: s.end,
+                    text: h.text.clone(),
+                    tokens: h.tokens.clone(),
+                    temperature: 0.0,
+                    avg_logprob: 0.0,
+                    compression_ratio: compress::compression_ratio(&h.tokens),
+                    no_speech_prob: 0.0,
+                    words: h
+                        .words
+                        .iter()
+                        .map(|w| Word {
+                            word: w.text.clone(),
+                            start: w.start,
+                            end: w.end,
+                            probability: 1.0,
+                        })
+                        .collect(),
+                };
+                let flow = on_segment(i, &seg);
+                segments.push(seg);
+                stopped = matches!(flow, Flow::Stop) || cancel.load(Ordering::SeqCst);
+                !stopped
+            })?;
+            let audio_secs = pcm.len() as f64 / rate;
+            let total_secs = started.elapsed().as_secs_f64();
+            let text = segments
+                .iter()
+                .map(|s| s.text.as_str())
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            outs.push(Transcript {
+                text,
+                language: language.clone().unwrap_or_default(),
+                language_probability: None,
+                segments,
+                stopped,
+                stats: TranscribeStats {
+                    audio_secs,
+                    total_secs,
+                    rtf: total_secs / audio_secs.max(1e-9),
+                    ..Default::default()
+                },
+            });
+        }
+        Ok(outs)
     }
 
     /// Transcribes with Cohere Transcribe 2: each recording on its own, each chunk of long audio
@@ -850,6 +986,9 @@ impl Transcriber {
         if matches!(self.core, Core::Cohere(_)) {
             bail!("language detection is Whisper's: Cohere Transcribe detects the language as it transcribes, without reporting it");
         }
+        if matches!(self.core, Core::GigaAm(_)) {
+            bail!("language detection is Whisper's: GigaAM does not detect the language");
+        }
         if !self.sp.multilingual {
             bail!("this model is English-only");
         }
@@ -906,8 +1045,11 @@ impl Transcriber {
         o: &TranscribeOptions,
         on_segment: &mut dyn FnMut(usize, &Segment) -> Flow,
     ) -> Result<Vec<Transcript>> {
-        if o.transcript_mode.is_some() && !matches!(self.core, Core::Cohere(_)) {
-            bail!("transcript_mode is Cohere Transcribe's");
+        if o.transcript_mode.is_some() && !matches!(self.core, Core::Cohere(_) | Core::GigaAm(_)) {
+            bail!("transcript_mode is Cohere Transcribe's and GigaAM's (e2e or raw)");
+        }
+        if let Core::GigaAm(m) = &self.core {
+            return self.transcribe_gigaam(m, pcms, o, on_segment);
         }
         if let Core::Speech(lm) = &self.core {
             return self.transcribe_speech(lm, pcms, o, on_segment);
