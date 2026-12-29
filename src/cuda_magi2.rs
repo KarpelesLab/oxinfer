@@ -877,7 +877,7 @@ impl CudaMagi2 {
             ll.push(LL { qkv, gate, proj, mlp });
         }
         // Rows per chunk of the row-wise stages.
-        let ch = if m.chunk > 0 { m.chunk } else { 4096 };
+        let ch = if m.chunk > 0 { m.chunk } else { 8192 };
         let r = t.min(ch);
         let split = m.split_attention || self.f.attn[0].is_null();
         let plane = hq * t * hd * 2;
