@@ -650,6 +650,58 @@ checkpoint, one guided packed batch of random latents and text rows):
 | 3605 | CUDA (RTX PRO 6000) dense projections and sink attention, bf16 experts | 7.8e-4 | 2.6e-5 | 2.69 s |
 | 3605 | the same, Q4 experts | 1.6e-3 | 1.6e-3 | 2.54 s |
 
+### The transformer on CUDA
+
+On CUDA the preview's transformer runs as whole passes (`src/cuda_magi2.rs`,
+`src/cuda_magi2.cu`; `Dit::forward` asks the backend's `magi2_session`, the layers described by
+`magi2::dit::dev`): the residual, the four mHC streams of every token in f32 and modality order,
+stays on the card through the 40 layers. The pre-adapter (embedders, the time sinusoid) and the
+post-adapter run on the host: a pass uploads the embedded rows, the permutation to token order
+and the rotary tables, and downloads the residual after the last layer.
+
+- mHC: per half-layer one kernel takes each token's norm of the streams, its 24 coefficients
+  (float32 products with `phi`), the sigmoids and the 20 Sinkhorn iterations, and writes the
+  sublayer's input; after the sublayer another mixes the streams with its output in place.
+- Projections: the backend's fast prefill GEMMs (`gemmh*_K`: f16 input rows after a power of two
+  per row, the weights' values as f16, f32 sums) over the layers' own device copies (the dense
+  projections bf16, as loaded), one per modality over that modality's rows.
+- Attention: the q / k norms per head and the rotary embedding write half planes in token order;
+  MiniMax-H3's flash kernel runs once per packed sequence (no score matrix, so memory grows with
+  the tokens rather than their square), the sink as one more logit in every softmax's denominator
+  (`FLASH_SINK` in `minimax_h3/cuda.cu`); the gate and the return to modality order are one
+  kernel. f16 operands (`OXINFER_MAGI2_ATTN=split`: pairs of halves, about float32, twice the
+  planes' memory).
+- MoE: the router on the device in float32 (sigmoid scores, the top 6 of score + `expert_bias`,
+  ties to the lower expert, the weights), the entries grouped by expert, the experts' gate / up
+  and down products as two grouped GEMMs over all 3072 experts of a layer (`gemmhx_K`, Q4 / Q8 /
+  bf16 as loaded), the clamped SwiGLU between them, the weighted sum, then the merge plus the
+  shared and the per-modality experts.
+- Everything but attention runs in chunks of 4096 rows (`OXINFER_MAGI2_CHUNK`); the experts'
+  gate / up outputs of a chunk (3 GB) are the largest buffer after the residual.
+- `OXINFER_MAGI2_SESSION=0` keeps the layer-by-layer path (each matmul through the backend, the
+  rest on the CPU). The session declines (one line says why) for heads other than 128 wide,
+  grouped-query attention (MAGI-2 full), more than 256 experts a head or heads wider than 256,
+  a layer without device kernels, short VRAM; the caller then runs the layer-by-layer path.
+
+Checks (`cargo test --lib magi2::dit::dev_tests`, with `OXINFER_REQUIRE_CUDA=1` on mizuki's
+RTX 5080; a random 4-layer transformer of the device's shapes, 162 tokens in two packed items,
+against the CPU path):
+
+| | rel. L2 | rel. max |
+|---|---|---|
+| every expert active (8 of 8), bf16 or Q4 experts, one chunk or chunks of 40 rows | 5.1e-4 to 5.3e-4 | 5.7e-4 to 6.0e-4 |
+| the same with split attention operands | 5.0e-4 to 5.1e-4 | 6.7e-4 to 6.9e-4 |
+| 3 of 16 experts, four layers | 5.3e-4 | 6.1e-4 |
+| 3 of 16 experts, layer 1 alone | 1.9e-2 (per token median 3.0e-4) | 1.0e-1 |
+
+(The last: one token of 162 took another expert, its scores within the device's rounding of a
+tie; any change of precision moves such selections.)
+
+Real weights, layers 0, 2 and 39, a guided batch of random latents and text rows at the run
+below's size (7022 tokens in two items), Q4 experts, shiro's RTX PRO 6000
+(`examples/magi2_dev_check.rs`): the session's forward takes 0.36 s against 3.56 s layer by
+layer and 6.25 s on the CPU; against the CPU its rel. L2 is 4.9e-4 (max 5.3e-3 of the largest
+value; layer by layer 3.8e-5).
 
 ### A real run
 
@@ -674,6 +726,35 @@ The same command with the video decoder in (the Rust TurboVAED) wrote the clip i
 (`r2.mp4`: H.264 448x256, 25 frames at 12.5 fps, AAC stereo) in 14.3 min wall with a warm page
 cache (load and first step 139 s, then ~37 s a step); its latents equal the first run's bit for
 bit (same seed).
+
+With the whole-pass session (above; same command, binary of this change, warm page cache, the
+card shared with the live server): text encoding 16 s, loading and the first step 92 s, then
+1.3 to 1.9 s per guided step (20 steps in 30 s after the first, against ~38 s a step layer by
+layer); 2 min 42 s wall for the whole command with the Rust TurboVAED's clip; peak RSS 231 GB
+(the mapped checkpoint). The same command with `OXINFER_MAGI2_SESSION=0`
+(layer by layer, the same binary) took 17 min 51 s (~36 s a step). Its latents and the session's
+differ (same seed): rel. L2 0.40 on the video latent and 0.095 on the audio's after the 20 guided
+steps; both clips show the same forest, light and fox, its pose and track in the snow different
+(frames 0, 12 and 24 compared).
+
+The difference is the network's own sensitivity, not the session's error: one forward of all 40
+layers on the batch of the real-weights check above (7022 tokens) moves by rel. L2 6.7e-2
+between the session and the layer-by-layer path, and by 6.5e-2 between the session with f16
+attention operands and with pairs of halves (about float32), every other operation alike; over
+layers 0 to 9 the same two numbers are 9.4e-3 and 9.5e-3, over layers 0, 2 and 39 4.9e-4. Two
+layer-by-layer passes of the same process differ by 6.3e-2 when the device's memory changes
+which of their operations go to the GPU. A routed expert chosen near a tie (6 of 256 per head
+for each of 84k head-rows a layer) changes with any rounding, and 36 MoE layers compound it.
+Whole pass of the 40 layers with `OXINFER_GPU_PROFILE=1` (each stage then waits for the
+device; 1.26 s against 1.17 s unprofiled): the routed experts 643 ms (grouped GEMMs and the
+activation between them), the other projections 216 ms, mHC 84 ms, attention 65 ms, routing
+44 ms, residual mixing 43 ms, norms and row conversions 32 ms, the copies 24 ms.
+
+At the reference's preview size, `--size 896x512 --seconds 10 --steps 3` (latents 32 x 32 x 56:
+57,344 video tokens an item, about 115k in the guided batch): the first step (with loading) at
+141 s, then 54 s and 49 s per step; the process's peak on the card 84.6 GB (87.2 GB on the card
+with the live server's), the whole command 263 s with the 125-frame clip written. The flash
+attention over two 57k-token sequences in each of the 40 layers is most of a step.
 
 Image to video (`assets/sample_001.jpeg` of the reference, a 2706x1512 clay plate on a clay
 table), same machine and build of the CLI:
@@ -727,15 +808,19 @@ Done:
   the reference's `Qwen35TextEncoder` (tiny random Qwen3.5), the tokenizer split fixed to the
   reference's actual behaviour;
 - the CLI (`--refine`, `--seconds`, `--save-latents`, `--image`, `--quant bf16|q8|q4`), the
-  advisor entries with the per-`--quant` sizes.
+  advisor entries with the per-`--quant` sizes;
+- the preview transformer as whole passes on CUDA ([The transformer on CUDA](#the-transformer-on-cuda)):
+  1.3 to 1.9 s per guided step at 448x256 2 s (from ~38 s), about 50 s per step at the
+  reference's 896x512 10 s within 85 GB of the card.
 
 Left:
-- speed: the CUDA path is per operation (activations go up and down for every matmul, the
-  mHC, norms, routing and rotary run on the CPU); a whole-pass device session like
-  `src/cuda_ltx.rs` would cut a step from ~38 s to a few seconds at 272p, and is what 540p
-  (57k tokens a branch) needs;
-- the refiner: a 10 s refine end to end (it waits for 10 s preview latents); its GEMMs run at
-  about 130 to 180 TFLOP/s and the output projection + MLP are 65% of a pass;
+- speed: the pre- and post-adapter of a pass run on the host (embedding, sort, head: a few
+  hundred ms of a 272p step); the experts' gate / up outputs go through f32 rows (the grouped
+  GEMM has no fused activation); no Metal whole-pass session (Metal runs the layer-by-layer
+  path); MAGI-2 (full)'s grouped-query attention is declined by the session;
+- the refiner: a 10 s refine end to end (now possible: 10 s preview latents take about 50 s a
+  step); its GEMMs run at about 130 to 180 TFLOP/s and the output projection + MLP are 65% of a
+  pass;
 - image to video: the reference's prompt enhancement (an external LLM) is not done, nor
   diffusers' EXIF transpose; MAGI-2 (full)'s image path is the preview's by assumption;
 - `--quant q8` / `bf16` with real weights (more than the card holds: the rest on the CPU) not

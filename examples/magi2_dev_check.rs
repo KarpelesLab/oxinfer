@@ -116,6 +116,21 @@ fn main() -> Result<()> {
         "magi2 dev check: {} tokens, layers {layers:?}, experts {q:?}: session {on} {td:.2}s, layer by layer {th:.2}s; rel L2 {l2:.3e}, max {mx:.3e} of the largest",
         p.len()
     );
+    // The network's own sensitivity: the session with the other attention operands (pairs of
+    // halves, about float32), against the first session and the layer-by-layer path.
+    if a.iter().any(|v| v == "split") {
+        let o = Opts {
+            split_attention: !env.split_attention,
+            ..env
+        };
+        let (other, _, ts) = time(Some(o))?;
+        let (l2s, mxs) = rel(&other, &dev);
+        let (l2h, mxh) = rel(&other, &host);
+        println!(
+            "  session, split attention {} ({ts:.2}s): against the other session rel L2 {l2s:.3e} max {mxs:.3e}; against layer by layer rel L2 {l2h:.3e} max {mxh:.3e}",
+            o.split_attention
+        );
+    }
     if cpu {
         let t1 = Instant::now();
         let (c, _) = oxinfer::gpu::on_cpu(|| dit.forward_on(&p, None))?;
