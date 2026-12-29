@@ -28,6 +28,8 @@ mod decode;
 mod flux;
 #[path = "lamq_cuda.rs"]
 pub(crate) mod lamq;
+#[path = "cuda_magi2_refiner.rs"]
+pub(crate) mod magi2_refiner;
 #[path = "lora_train_cuda.rs"]
 pub mod train;
 
