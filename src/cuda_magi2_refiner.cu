@@ -482,3 +482,356 @@ __device__ __forceinline__ void rf_body(const RfAtt& p) {
 // f16 operands in blocks of 128 queries; pairs of halves in blocks of 64.
 extern "C" __global__ void __launch_bounds__(512) rf_attn_half(RfAtt p) { rf_body<128, 1, 128>(p); }
 extern "C" __global__ void __launch_bounds__(256) rf_attn_split(RfAtt p) { rf_body<128, 3, 64>(p); }
+
+// cp.async of 16 bytes (zeros when !ok) and four 8 x 8 tiles by ldmatrix.
+__device__ __forceinline__ void rf_cp16(u32 dst, const void* src, bool ok) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(dst), "l"(src), "r"(ok ? 16 : 0));
+}
+__device__ __forceinline__ void rf_ldm4(u32* r, u32 addr) {
+    asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(addr));
+}
+
+// ---- the block window's attention as FlashAttention-2 lays it out (`m2_fa` of `cuda_magi2.cu`
+// over a tile's key ranges): one block of 8 warps per (query tile of at most 128, query head),
+// 16 queries a warp, the scores and the softmax in registers, the keys and values of each 64-key
+// step double-buffered in shared memory by cp.async (rows swizzled), the value products summed
+// per step in float32. The steps walk the tile's ranges (a step that two ranges share is taken
+// once for each, its keys masked to the range). f16 operands; the output times the row's gate,
+// f16 rows of hq 128. Shared memory: 96 KiB (`RF_FA_SMEM`).
+#define RF_FA_SMEM (128 * 256 + 2 * 64 * 256 + 2 * 128 * 64 * 2)
+extern "C" __global__ void __launch_bounds__(256) rf_fa(RfAtt p) {
+    extern __shared__ __align__(128) u8 fsm[];
+    const u32 tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, c4 = lane & 3;
+    const RfTile tile = p.tiles[blockIdx.x];
+    const u32 head = blockIdx.y, kvh = head / p.rep;
+    const u32 q0 = tile.q0, qhi = tile.q1;
+    if (q0 >= qhi || tile.r0 >= tile.r1) return;
+    const u32 sQ = smem_addr(fsm), sK = sQ + 128 * 256, sV = sK + 2 * 64 * 256;
+    const u32 HW = 64, hnk = p.nk / 2;
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+        u32 j = tid + 256 * i, r = j >> 4, c = j & 15;
+        u32 q = q0 + r;
+        const u32* src = p.qh + ((u64)head * p.n + min(q, p.n - 1)) * HW + 4 * c;
+        rf_cp16(sQ + r * 256 + ((c ^ (r & 7)) << 4), src, q < qhi);
+    }
+    auto load = [&](u32 k0, u32 buf) {
+        u32 kb = sK + buf * (64 * 256), vb = sV + buf * (128 * 64 * 2);
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            u32 j = tid + 256 * i, r = j >> 4, c = j & 15;
+            u32 k = k0 + r;
+            const u32* src = p.kh + ((u64)kvh * p.n + min(k, p.n - 1)) * HW + 4 * c;
+            rf_cp16(kb + r * 256 + ((c ^ (r & 7)) << 4), src, k < p.n);
+        }
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            u32 j = tid + 256 * i, r = j >> 3, c = j & 7;
+            const u32* src = p.vh + ((u64)kvh * 128 + r) * hnk + k0 / 2 + 4 * c;
+            rf_cp16(vb + r * 128 + ((c ^ (r & 7)) << 4), src, true);
+        }
+    };
+    u32 ri = tile.r0, klo = p.ranges[2 * ri], khi = p.ranges[2 * ri + 1];
+    u32 k0 = klo / 64 * 64;
+    load(k0, 0);
+    asm volatile("cp.async.commit_group;");
+    const float ninf = -__int_as_float(0x7f800000);
+    const float sl2 = p.scale * 1.4426950408889634f;
+    float o[16][4], m[2] = {ninf, ninf}, l[2] = {0.f, 0.f};
+#pragma unroll
+    for (int a = 0; a < 16; a++)
+#pragma unroll
+        for (int b = 0; b < 4; b++) o[a][b] = 0.f;
+    const u32 wq = warp * 16;
+    const u32 ar = wq + (lane & 15), ah = lane >> 4;
+    const u32 br = 8 * (lane >> 4) + (lane & 7), bh = (lane >> 3) & 1;
+    for (u32 it = 0;; it++) {
+        const u32 buf = it & 1;
+        // The next step: the next 64 keys of this range, or the first of the next range.
+        u32 nk0 = k0 + 64, nlo = klo, nhi = khi, nri = ri;
+        if (nk0 >= khi) {
+            nri++;
+            if (nri < tile.r1) {
+                nlo = p.ranges[2 * nri];
+                nhi = p.ranges[2 * nri + 1];
+                nk0 = nlo / 64 * 64;
+            }
+        }
+        const bool more = nri < tile.r1;
+        if (more) load(nk0, buf ^ 1);
+        asm volatile("cp.async.commit_group;");
+        asm volatile("cp.async.wait_group 1;");
+        __syncthreads();
+        const u32 kb = sK + buf * (64 * 256), vb = sV + buf * (128 * 64 * 2);
+        float s[8][4];
+#pragma unroll
+        for (int a = 0; a < 8; a++)
+#pragma unroll
+            for (int b = 0; b < 4; b++) s[a][b] = 0.f;
+#pragma unroll
+        for (int ks = 0; ks < 8; ks++) {
+            u32 af[4];
+            u32 pc = 2 * ks + ah;
+            rf_ldm4(af, sQ + ar * 256 + ((pc ^ (ar & 7)) << 4));
+#pragma unroll
+            for (int np = 0; np < 4; np++) {
+                u32 r = 16 * np + br, pk = 2 * ks + bh, bf[4];
+                rf_ldm4(bf, kb + r * 256 + ((pk ^ (r & 7)) << 4));
+                mma16816(s[2 * np], af, bf);
+                mma16816(s[2 * np + 1], af, bf + 2);
+            }
+        }
+        const bool edge = k0 < klo || k0 + 64 > khi;
+        float mx[2] = {m[0], m[1]};
+#pragma unroll
+        for (int nt = 0; nt < 8; nt++)
+#pragma unroll
+            for (int q = 0; q < 4; q++) {
+                float v = s[nt][q] * sl2;
+                if (edge) {
+                    u32 kc = k0 + 8 * nt + 2 * c4 + (q & 1);
+                    if (kc < klo || kc >= khi) v = ninf;
+                }
+                s[nt][q] = v;
+                mx[q >> 1] = fmaxf(mx[q >> 1], v);
+            }
+        float alpha[2];
+#pragma unroll
+        for (int h = 0; h < 2; h++) {
+            mx[h] = fmaxf(mx[h], __shfl_xor_sync(0xffffffffu, mx[h], 1));
+            mx[h] = fmaxf(mx[h], __shfl_xor_sync(0xffffffffu, mx[h], 2));
+            alpha[h] = exp2f(m[h] - mx[h]);
+            m[h] = mx[h];
+        }
+        u32 pa[4][4];
+        float sum[2] = {0.f, 0.f};
+#pragma unroll
+        for (int nt = 0; nt < 8; nt++) {
+            float e0 = exp2f(s[nt][0] - m[0]), e1 = exp2f(s[nt][1] - m[0]);
+            float e2 = exp2f(s[nt][2] - m[1]), e3 = exp2f(s[nt][3] - m[1]);
+            sum[0] += e0 + e1;
+            sum[1] += e2 + e3;
+            pa[nt >> 1][(nt & 1) * 2] = pack_h2(e0 * 16384.f, e1 * 16384.f);
+            pa[nt >> 1][(nt & 1) * 2 + 1] = pack_h2(e2 * 16384.f, e3 * 16384.f);
+        }
+#pragma unroll
+        for (int h = 0; h < 2; h++) l[h] = l[h] * alpha[h] + sum[h];
+        float f[16][4];
+#pragma unroll
+        for (int a = 0; a < 16; a++)
+#pragma unroll
+            for (int b = 0; b < 4; b++) f[a][b] = 0.f;
+#pragma unroll
+        for (int ks = 0; ks < 4; ks++)
+#pragma unroll
+            for (int np = 0; np < 8; np++) {
+                u32 r = 16 * np + br, pk = 2 * ks + bh, bf[4];
+                rf_ldm4(bf, vb + r * 128 + ((pk ^ (r & 7)) << 4));
+                mma16816(f[2 * np], pa[ks], bf);
+                mma16816(f[2 * np + 1], pa[ks], bf + 2);
+            }
+#pragma unroll
+        for (int a = 0; a < 16; a++)
+#pragma unroll
+            for (int b = 0; b < 4; b++) o[a][b] = o[a][b] * alpha[b >> 1] + f[a][b];
+        __syncthreads();
+        if (!more) break;
+        k0 = nk0, klo = nlo, khi = nhi, ri = nri;
+    }
+#pragma unroll
+    for (int h = 0; h < 2; h++) {
+        l[h] += __shfl_xor_sync(0xffffffffu, l[h], 1);
+        l[h] += __shfl_xor_sync(0xffffffffu, l[h], 2);
+    }
+    const float fv = p.vs[kvh] * (1.f / 16384.f);
+    const u32 ow = p.hq * 128;
+#pragma unroll
+    for (int h = 0; h < 2; h++) {
+        u32 row = q0 + wq + g + 8 * h;
+        if (row >= qhi) continue;
+        float sc = fv / l[h] * p.gate[(u64)row * p.hq + head];
+        u16* out = p.out + (u64)row * ow + (u64)head * 128 + 2 * c4;
+#pragma unroll
+        for (int nt = 0; nt < 16; nt++) *(u32*)(out + 8 * nt) = pack_h2(o[nt][2 * h] * sc, o[nt][2 * h + 1] * sc);
+    }
+}
+
+// ---- `rf_fa` for two query heads of one key head at once (`rf_fa2h`, grouped-query attention
+// with an even `rep`): a block of 8 warps per (query tile of at most 128, pair of query heads
+// 2 j, 2 j + 1), 32 queries a warp (warps 0..3 the first head's tile, 4..7 the second's), keys
+// 32 a step. Each key and value fragment read from shared memory serves two 16-query tiles, and
+// a key head's tiles come from L2 once for both query heads. The value products accumulate in
+// the outputs on the tensor cores. Shared memory: 96 KiB (`RF_FA2H_SMEM`).
+#define RF_FA2H_SMEM (256 * 256 + 2 * 32 * 256 + 2 * 128 * 32 * 2)
+extern "C" __global__ void __launch_bounds__(256, 1) rf_fa2h(RfAtt p) {
+    extern __shared__ __align__(128) u8 fsm[];
+    const u32 tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, c4 = lane & 3;
+    const RfTile tile = p.tiles[blockIdx.x];
+    const u32 h0 = 2 * blockIdx.y, kvh = h0 / p.rep, head = h0 + (warp >> 2);
+    const u32 q0 = tile.q0, qhi = tile.q1;
+    if (q0 >= qhi || tile.r0 >= tile.r1) return;
+    const u32 sQ = smem_addr(fsm), sK = sQ + 256 * 256, sV = sK + 2 * 32 * 256;
+    const u32 HW = 64, hnk = p.nk / 2;
+    // Query rows 0..127 of head h0, then 128..255 of head h0 + 1.
+#pragma unroll
+    for (int i = 0; i < 16; i++) {
+        u32 j = tid + 256 * i, r = j >> 4, c = j & 15;
+        u32 q = q0 + (r & 127), hh = h0 + (r >> 7);
+        const u32* src = p.qh + ((u64)hh * p.n + min(q, p.n - 1)) * HW + 4 * c;
+        rf_cp16(sQ + r * 256 + ((c ^ (r & 7)) << 4), src, q < qhi);
+    }
+    auto load = [&](u32 k0, u32 buf) {
+        u32 kb = sK + buf * (32 * 256), vb = sV + buf * (128 * 64);
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            u32 j = tid + 256 * i, r = j >> 4, c = j & 15;
+            u32 k = k0 + r;
+            const u32* src = p.kh + ((u64)kvh * p.n + min(k, p.n - 1)) * HW + 4 * c;
+            rf_cp16(kb + r * 256 + ((c ^ (r & 7)) << 4), src, k < p.n);
+        }
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            u32 j = tid + 256 * i, r = j >> 2, c = j & 3;
+            const u32* src = p.vh + ((u64)kvh * 128 + r) * hnk + k0 / 2 + 4 * c;
+            rf_cp16(vb + r * 64 + ((c ^ ((r >> 1) & 3)) << 4), src, true);
+        }
+    };
+    u32 ri = tile.r0, klo = p.ranges[2 * ri], khi = p.ranges[2 * ri + 1];
+    u32 k0 = klo / 32 * 32;
+    load(k0, 0);
+    asm volatile("cp.async.commit_group;");
+    const float ninf = -__int_as_float(0x7f800000);
+    const float sl2 = p.scale * 1.4426950408889634f;
+    float o[2][16][4], m[2][2], l[2][2];
+#pragma unroll
+    for (int t = 0; t < 2; t++) {
+#pragma unroll
+        for (int a = 0; a < 16; a++)
+#pragma unroll
+            for (int b = 0; b < 4; b++) o[t][a][b] = 0.f;
+        m[t][0] = m[t][1] = ninf;
+        l[t][0] = l[t][1] = 0.f;
+    }
+    const u32 wq = warp * 32;
+    const u32 ah = lane >> 4;
+    const u32 br = 8 * (lane >> 4) + (lane & 7), bh = (lane >> 3) & 1;
+    for (u32 it = 0;; it++) {
+        const u32 buf = it & 1;
+        u32 nk0 = k0 + 32, nlo = klo, nhi = khi, nri = ri;
+        if (nk0 >= khi) {
+            nri++;
+            if (nri < tile.r1) {
+                nlo = p.ranges[2 * nri];
+                nhi = p.ranges[2 * nri + 1];
+                nk0 = nlo / 32 * 32;
+            }
+        }
+        const bool more = nri < tile.r1;
+        if (more) load(nk0, buf ^ 1);
+        asm volatile("cp.async.commit_group;");
+        asm volatile("cp.async.wait_group 1;");
+        __syncthreads();
+        const u32 kb = sK + buf * (32 * 256), vb = sV + buf * (128 * 64);
+        float s[2][4][4];
+#pragma unroll
+        for (int t = 0; t < 2; t++)
+#pragma unroll
+            for (int a = 0; a < 4; a++)
+#pragma unroll
+                for (int b = 0; b < 4; b++) s[t][a][b] = 0.f;
+#pragma unroll
+        for (int ks = 0; ks < 8; ks++) {
+            u32 bf[2][4];
+#pragma unroll
+            for (int np = 0; np < 2; np++) {
+                u32 r = 16 * np + br, pk = 2 * ks + bh;
+                rf_ldm4(bf[np], kb + r * 256 + ((pk ^ (r & 7)) << 4));
+            }
+#pragma unroll
+            for (int t = 0; t < 2; t++) {
+                u32 af[4];
+                u32 ar = wq + 16 * t + (lane & 15), pc = 2 * ks + ah;
+                rf_ldm4(af, sQ + ar * 256 + ((pc ^ (ar & 7)) << 4));
+#pragma unroll
+                for (int np = 0; np < 2; np++) {
+                    mma16816(s[t][2 * np], af, bf[np]);
+                    mma16816(s[t][2 * np + 1], af, bf[np] + 2);
+                }
+            }
+        }
+        const bool edge = k0 < klo || k0 + 32 > khi;
+        u32 pa[2][2][4];
+#pragma unroll
+        for (int t = 0; t < 2; t++) {
+            float mx[2] = {m[t][0], m[t][1]};
+#pragma unroll
+            for (int nt = 0; nt < 4; nt++)
+#pragma unroll
+                for (int q = 0; q < 4; q++) {
+                    float v = s[t][nt][q] * sl2;
+                    if (edge) {
+                        u32 kc = k0 + 8 * nt + 2 * c4 + (q & 1);
+                        if (kc < klo || kc >= khi) v = ninf;
+                    }
+                    s[t][nt][q] = v;
+                    mx[q >> 1] = fmaxf(mx[q >> 1], v);
+                }
+            float alpha[2];
+#pragma unroll
+            for (int h = 0; h < 2; h++) {
+                mx[h] = fmaxf(mx[h], __shfl_xor_sync(0xffffffffu, mx[h], 1));
+                mx[h] = fmaxf(mx[h], __shfl_xor_sync(0xffffffffu, mx[h], 2));
+                // (A row whose keys so far were all outside the ranges: nothing to rescale.)
+                alpha[h] = mx[h] == ninf ? 1.f : exp2f(m[t][h] - mx[h]);
+                m[t][h] = mx[h];
+            }
+            float sum[2] = {0.f, 0.f};
+#pragma unroll
+            for (int nt = 0; nt < 4; nt++) {
+                float e0 = m[t][0] == ninf ? 0.f : exp2f(s[t][nt][0] - m[t][0]), e1 = m[t][0] == ninf ? 0.f : exp2f(s[t][nt][1] - m[t][0]);
+                float e2 = m[t][1] == ninf ? 0.f : exp2f(s[t][nt][2] - m[t][1]), e3 = m[t][1] == ninf ? 0.f : exp2f(s[t][nt][3] - m[t][1]);
+                sum[0] += e0 + e1;
+                sum[1] += e2 + e3;
+                pa[t][nt >> 1][(nt & 1) * 2] = pack_h2(e0 * 16384.f, e1 * 16384.f);
+                pa[t][nt >> 1][(nt & 1) * 2 + 1] = pack_h2(e2 * 16384.f, e3 * 16384.f);
+            }
+#pragma unroll
+            for (int h = 0; h < 2; h++) l[t][h] = l[t][h] * alpha[h] + sum[h];
+#pragma unroll
+            for (int a = 0; a < 16; a++)
+#pragma unroll
+                for (int b = 0; b < 4; b++) o[t][a][b] *= alpha[b >> 1];
+        }
+#pragma unroll
+        for (int ks = 0; ks < 2; ks++)
+#pragma unroll
+            for (int np = 0; np < 8; np++) {
+                u32 r = 16 * np + br, pk = 2 * ks + bh, bf[4];
+                rf_ldm4(bf, vb + r * 64 + ((pk ^ ((r >> 1) & 3)) << 4));
+#pragma unroll
+                for (int t = 0; t < 2; t++) {
+                    mma16816(o[t][2 * np], pa[t][ks], bf);
+                    mma16816(o[t][2 * np + 1], pa[t][ks], bf + 2);
+                }
+            }
+        __syncthreads();
+        if (!more) break;
+        k0 = nk0, klo = nlo, khi = nhi, ri = nri;
+    }
+    const float fv = p.vs[kvh] * (1.f / 16384.f);
+    const u32 ow = p.hq * 128;
+#pragma unroll
+    for (int t = 0; t < 2; t++)
+#pragma unroll
+        for (int h = 0; h < 2; h++) {
+            float lv = l[t][h];
+            lv += __shfl_xor_sync(0xffffffffu, lv, 1);
+            lv += __shfl_xor_sync(0xffffffffu, lv, 2);
+            u32 row = q0 + ((wq + 16 * t + g + 8 * h) & 127);
+            if (row >= qhi) continue;
+            float sc = fv / lv * p.gate[(u64)row * p.hq + head];
+            u16* out = p.out + (u64)row * ow + (u64)head * 128 + 2 * c4;
+#pragma unroll
+            for (int nt = 0; nt < 16; nt++) *(u32*)(out + 8 * nt) = pack_h2(o[t][nt][2 * h] * sc, o[t][nt][2 * h + 1] * sc);
+        }
+}

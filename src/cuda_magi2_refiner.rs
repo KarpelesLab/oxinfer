@@ -102,6 +102,53 @@ struct Funcs {
     sgemm: F,
     /// (kernel, queries per block, planes).
     attn: (F, usize, usize),
+    /// `m2hg_store`, `m2hg_add`, `m2hg_swiglu` (`cuda_magi2_gemm.cu`; null: the device does not
+    /// give them their shared memory).
+    hg: [F; 3],
+    /// `rf_fa` (f16 operands; null as above, or with `OXINFER_MAGI2_REFINER_FA=0`) and
+    /// `rf_fa2h` (two query heads of a key head a block; null also with
+    /// `OXINFER_MAGI2_REFINER_FA=1`).
+    fa: F,
+    fa2h: F,
+}
+
+/// `RF_FA_SMEM` / `RF_FA2H_SMEM`: the shared memory of a block of `rf_fa` / `rf_fa2h`.
+const FA_SMEM: u32 = 128 * 256 + 2 * 64 * 256 + 2 * 128 * 64 * 2;
+const FA2H_SMEM: u32 = 256 * 256 + 2 * 32 * 256 + 2 * 128 * 32 * 2;
+
+/// `M2Hg` of `cuda_magi2_gemm.cu`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct M2Hg {
+    pub(super) xh: u64,
+    pub(super) w: u64,
+    pub(super) y: u64,
+    pub(super) rs: u64,
+    pub(super) rows: u32,
+    pub(super) n_out: u32,
+    pub(super) n_in: u32,
+    pub(super) lda: u32,
+    pub(super) ldy: u32,
+    pub(super) f: f32,
+}
+
+/// `M2HG_SMEM`: the shared memory of a block of `m2hg_*`.
+pub(super) const HG_SMEM: u32 = 3 * (128 + 256) * 64;
+
+/// The grid of an `m2hg_*` GEMM (1D, in groups of row tiles).
+pub(super) fn hg_grid(n_out: u32, rows: u32) -> (u32, u32, u32) {
+    (n_out.div_ceil(256) * rows.div_ceil(128), 1, 1)
+}
+
+/// What an `m2hg_*` GEMM does with its sums.
+#[derive(Clone, Copy)]
+enum Epi {
+    /// `y[r][c] = acc`.
+    Store = 0,
+    /// `y[r][c] += acc rs[r]`.
+    Add = 1,
+    /// The clamped SwiGLU of interleaved pairs, f16 times 2^8.
+    Swiglu = 2,
 }
 
 /// A bf16 matrix on the device as the GEMMs take it.
@@ -172,6 +219,9 @@ pub(crate) struct Session {
     be: &'static CudaBackend,
     f: Funcs,
     gemm_k: GgKernels,
+    /// Whether the projections run on `m2hg_*` (`OXINFER_MAGI2_REFINER_HGEMM=0`: the backend's
+    /// `gemmh*_K`).
+    hg: bool,
     /// Every weight's device memory, freed on drop.
     allocs: Vec<u64>,
     weight_bytes: usize,
@@ -219,7 +269,12 @@ fn trace() -> bool {
 
 /// The kernels (`minimax_h3/cuda.cu`'s helpers and flash steps, `cuda_magi2_refiner.cu`).
 fn funcs(be: &CudaBackend, split: bool) -> Result<Funcs, String> {
-    let src = format!("{}\n{}", include_str!("minimax_h3/cuda.cu"), include_str!("cuda_magi2_refiner.cu"));
+    let src = format!(
+        "{}\n{}\n{}",
+        include_str!("minimax_h3/cuda.cu"),
+        include_str!("cuda_magi2_refiner.cu"),
+        include_str!("cuda_magi2_gemm.cu")
+    );
     let module = be
         .cached_module(&src, "magi2rf-{sm}", "magi2_refiner.cu")
         .map_err(|e| format!("its kernels did not compile: {e}"))?;
@@ -255,6 +310,22 @@ fn funcs(be: &CudaBackend, split: bool) -> Result<Funcs, String> {
         add: get("rf_add")?,
         sgemm: get("rf_sgemm")?,
         attn: (fa, fq, planes),
+        fa: (!split && std::env::var("OXINFER_MAGI2_REFINER_FA").map_or(true, |v| v != "0"))
+            .then(|| get("rf_fa").ok())
+            .flatten()
+            .filter(|&f| unsafe { be.cu.cuFuncSetAttribute(f, MAX_DYNAMIC_SHARED, FA_SMEM as c_int) } == 0)
+            .unwrap_or(std::ptr::null_mut()),
+        fa2h: (!split && std::env::var("OXINFER_MAGI2_REFINER_FA").map_or(true, |v| v != "0" && v != "1"))
+            .then(|| get("rf_fa2h").ok())
+            .flatten()
+            .filter(|&f| unsafe { be.cu.cuFuncSetAttribute(f, MAX_DYNAMIC_SHARED, FA2H_SMEM as c_int) } == 0)
+            .unwrap_or(std::ptr::null_mut()),
+        hg: ["m2hg_store", "m2hg_add", "m2hg_swiglu"].map(|n| {
+            get(n)
+                .ok()
+                .filter(|&f| unsafe { be.cu.cuFuncSetAttribute(f, MAX_DYNAMIC_SHARED, HG_SMEM as c_int) } == 0)
+                .unwrap_or(std::ptr::null_mut())
+        }),
     })
 }
 
@@ -436,6 +507,7 @@ impl Session {
             be,
             f,
             gemm_k,
+            hg: false,
             allocs: Vec::new(),
             weight_bytes: 0,
             consts: 0,
@@ -456,6 +528,7 @@ impl Session {
             bands: bands.to_vec(),
             bufs: [(0, 0); B::N as usize],
         };
+        s.hg = s.f.hg.iter().all(|f| !f.is_null()) && std::env::var("OXINFER_MAGI2_REFINER_HGEMM").map_or(true, |v| v != "0");
         let t0 = Instant::now();
         let mut c = Consts::default();
         // The embedders and heads.
@@ -632,6 +705,9 @@ impl Session {
 
     /// `y[rows][n_out] = xh[rows][n_in] W^T` (f16 rows, the input's row scale not applied).
     fn gemm(&self, l: &L, xh: u64, rows: usize, y: u64) -> bool {
+        if self.hg {
+            return self.hgemm(Epi::Store, l, xh, rows, y, l.n_out as usize, 0, 1.0);
+        }
         let be = self.be;
         let rows = rows as u32;
         let p = GemmH {
@@ -653,6 +729,29 @@ impl Session {
             let (f, bm, bn) = super::gemmh_tile(k, l.n_out, rows);
             be.launch(f, (l.n_out.div_ceil(bn), rows.div_ceil(bm)), 256, &mut args![w, p])
         }
+    }
+
+    /// `m2hg_*` over `rows` f16 rows `xh` (rows of `l.n_in`): `epi` into `y` (rows of `ldy`),
+    /// the sums times `f` (and `rs[r]`: Add, Swiglu; 0: none).
+    #[allow(clippy::too_many_arguments)]
+    fn hgemm(&self, epi: Epi, l: &L, xh: u64, rows: usize, y: u64, ldy: usize, rs: u64, f: f32) -> bool {
+        if rows == 0 {
+            return true;
+        }
+        let p = M2Hg {
+            xh,
+            w: l.w.q,
+            y,
+            rs,
+            rows: rows as u32,
+            n_out: l.n_out,
+            n_in: l.n_in,
+            lda: l.n_in,
+            ldy: ldy as u32,
+            f: f * l.w.f,
+        };
+        self.be
+            .launch_shm(self.f.hg[epi as usize], hg_grid(l.n_out, rows as u32), 256, HG_SMEM, &mut args![p])
     }
 
     /// `y = x W^T + b` in f32 (`x` rows `ldx` floats apart, `y` rows `ldy` apart).
@@ -679,6 +778,9 @@ impl Session {
         let (n, nv, na, nt) = (p.len(), lay.nv, lay.na, lay.nt);
         let (hidden, hq, hkv, hd) = (self.hidden, self.hq, self.hkv, self.hd);
         let ins = self.adapt.embed;
+        if !p.rows_ok() {
+            return Err("the packed rows' sizes".into());
+        }
         if ins.iter().any(|e| e.2 > p.cin) {
             return Err(format!("{} input channels for embedders of {:?}", p.cin, ins.map(|e| e.2)));
         }
@@ -694,7 +796,7 @@ impl Session {
             in_off[m] = inp.len();
             let nin = ins[m].2;
             for &tok in &lay.perm[s0..s0 + len] {
-                inp.extend_from_slice(&p.x[tok * p.cin..tok * p.cin + nin]);
+                p.row_into(tok, nin, &mut inp);
             }
         }
         let tiles: Vec<u32> = lay.tiles.iter().flatten().copied().collect();
@@ -709,10 +811,10 @@ impl Session {
             && self.ensure(B::Rs, ch * 4)
             && self.ensure(B::T, ch * qkv_w.max(hidden) * 4)
             && self.ensure(B::Gl, ch * 64 * 4)
-            && self.ensure(B::U, ch * 2 * self.ffn * 4)
+            && (self.hg || self.ensure(B::U, ch * 2 * self.ffn * 4))
             && self.ensure(B::Gh, ch * self.ffn_pad * 2)
             && self.ensure(B::GRs, ch * 4)
-            && self.ensure(B::P, ch * hidden * 4)
+            && (self.hg || self.ensure(B::P, ch * hidden * 4))
             && self.ensure(B::Q, n * inner * 2)
             && self.ensure(B::K, n * hkv * hd * 2)
             && (!lo
@@ -745,7 +847,9 @@ impl Session {
             && self.be.htod(self.at(B::Ranges), &lay.ranges)
             && self.be.htod(self.at(B::In), &inp)
             && unsafe { cu.cuMemsetD8_v2(self.at(B::Vmax), 0, 256) } == 0
-            && unsafe { cu.cuMemsetD8_v2(self.at(B::Flag), 0, 256) } == 0;
+            && unsafe { cu.cuMemsetD8_v2(self.at(B::Flag), 0, 256) } == 0
+            // (`m2hg_swiglu` leaves the columns past ffn as they are: zeros.)
+            && (!self.hg || unsafe { cu.cuMemsetD8_v2(self.at(B::Gh), 0, ch * self.ffn_pad * 2) } == 0);
         if !up {
             return Err("an upload failed".into());
         }
@@ -881,19 +985,39 @@ impl Session {
                     256,
                     &mut args![vf, xs, z, hdu, hdu, nu, nkpu, vs, vh, vl],
                 )
-                && self.be.launch_shm(
-                    self.f.attn.0,
-                    (lay.tiles.len() as u32, hq as u32, 1),
-                    4 * fq as u32,
-                    flash_smem(hd, fq, planes),
-                    &mut args![ap],
-                );
+                && if !self.f.fa2h.is_null() && (hq / hkv).is_multiple_of(2) {
+                    let g = (lay.tiles.len() as u32, (hq / 2) as u32, 1);
+                    self.be.launch_shm(self.f.fa2h, g, 256, FA2H_SMEM, &mut args![ap])
+                } else if self.f.fa.is_null() {
+                    self.be.launch_shm(
+                        self.f.attn.0,
+                        (lay.tiles.len() as u32, hq as u32, 1),
+                        4 * fq as u32,
+                        flash_smem(hd, fq, planes),
+                        &mut args![ap],
+                    )
+                } else {
+                    self.be
+                        .launch_shm(self.f.fa, (lay.tiles.len() as u32, hq as u32, 1), 256, FA_SMEM, &mut args![ap])
+                };
             if !ok {
                 return Err(format!("layer {li}: the attention failed"));
             }
             mark(1, self.be);
             let ok = chunks(&mut |m, r0, rows| {
                 let pb = self.at(B::P);
+                if self.hg {
+                    return self.hgemm(
+                        Epi::Add,
+                        &l.proj[m],
+                        row(B::Att, r0, inner * 2),
+                        rows,
+                        row(B::H, r0, hidden * 4),
+                        hidden,
+                        0,
+                        1.0,
+                    );
+                }
                 self.gemm(&l.proj[m], row(B::Att, r0, inner * 2), rows, pb)
                     && self.launch(
                         self.f.add,
@@ -918,6 +1042,17 @@ impl Session {
                 );
                 let x = row(B::H, r0, hidden * 4);
                 let wn = self.cf(l.mlp_norm[m]);
+                if self.hg {
+                    // The SwiGLU in the up projection's epilogue (f16 times 2^8), the residual
+                    // add in the down projection's.
+                    return self.launch(
+                        self.f.rms_half,
+                        (rows as u32, 1),
+                        256,
+                        &mut args![x, hidden_u, wn, eps, xh, rs, flag],
+                    ) && self.hgemm(Epi::Swiglu, &l.up[m], xh, rows, gh, self.ffn_pad, rs, 1.0)
+                        && self.hgemm(Epi::Add, &l.down[m], gh, rows, x, hidden, 0, 1.0 / 256.0);
+                }
                 self.launch(
                     self.f.rms_half,
                     (rows as u32, 1),

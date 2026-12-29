@@ -85,14 +85,18 @@ pub fn latent_of(rows: &[f32], cin: usize, c: usize, n: usize) -> Vec<f32> {
     out
 }
 
+/// Rows of `c` values (tight: `Packed::off`, the rest of `cin` implied zeros).
 fn push_rows(p: &mut Packed, rows: &[f32], c: usize, m: u8) {
     let n = rows.len().checked_div(c).unwrap_or(0);
-    for i in 0..n {
-        let s = p.x.len();
-        p.x.resize(s + p.cin, 0.0);
-        p.x[s..s + c].copy_from_slice(&rows[i * c..(i + 1) * c]);
+    if p.off.is_empty() {
+        p.off.push(p.x.len());
+    }
+    p.x.extend_from_slice(&rows[..n * c]);
+    for _ in 0..n {
+        p.off.push(p.off[p.off.len() - 1] + c);
         p.modality.push(m);
     }
+    debug_assert_eq!(*p.off.last().unwrap(), p.x.len());
 }
 
 /// The preview's packed batch (`Magi2DataProxy.process_input`).
