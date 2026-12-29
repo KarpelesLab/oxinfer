@@ -13,7 +13,9 @@ activity detection.
 ./target/release/oxinfer -m gigaam:v2_rnnt --transcribe long.mp3 --timestamps        # Sber's CDN; VAD past 30 s
 ./target/release/oxinfer -m gigaam:emo --audio talk.wav                              # emotion probabilities
 ./target/release/oxinfer -m ai-sage/GigaAM-v3@ssl --audio talk.wav                   # embeddings (JSON)
+./target/release/oxinfer -m handy-computer/gigaam-v3-e2e-rnnt-gguf:Q8_0 --transcribe talk.wav   # a GGUF conversion
 curl -s localhost:8080/v1/audio/transcriptions -F model=gigaam -F file=@talk.wav -F response_format=verbose_json
+curl -s localhost:8080/v1/audio/transcriptions -F model=gigaam-emo -F file=@talk.wav  # {"text": "neutral", "emotions": {...}}
 ```
 
 ## The models and how to name them
@@ -22,7 +24,10 @@ curl -s localhost:8080/v1/audio/transcriptions -F model=gigaam -F file=@talk.wav
 `org--name@revision`; listed on huggingface.co only, the mirror carrying main branches);
 `gigaam:NAME` fetches one of the reference's checkpoints from Sber's CDN
 (`https://cdn.chatwm.opensmodel.sberdevices.ru/GigaAM/NAME.ckpt`, with its tokenizer) into
-`<cache>/gigaam--NAME/`, with a `config.json` pointing at it. A local folder of either kind works
+`<cache>/gigaam--NAME/`, with a `config.json` pointing at it. A checkpoint is checked against
+the MD5 the reference lists for it (`_MODEL_HASHES`): a download that does not match is fetched
+again and refused when it does not match twice, and a cached one that does not match (read once,
+then recorded as verified) is fetched again. A local folder of either kind works
 as is.
 
 | Model | Name | Encoder | Head | Output |
@@ -34,6 +39,27 @@ as is.
 | v4 | `ai-sage/GigaAM-v4` (main: RNN-T, `@ctc`, `@ssl`) | Zapformer | dual e2e (SentencePiece) / raw heads | Russian and English; streaming |
 | multilingual v2 | `ai-sage/GigaAM-Multilingual-v2` (main: RNN-T, `@ssl`) | Zapformer with language FiLM and late fusion | dual e2e / raw heads | 21 languages; `--language` tags; streaming |
 | VAD | `vad.safetensors` of `ai-sage/GigaAM-v4` (`gigaam:vad` on the CDN) | Conformer 5 x 128 | one class | speech probability every 40 ms |
+
+### Community conversions (GGUF)
+
+The GGUF files of the two C++ runtimes that convert GigaAM are read as the checkpoints they were
+made from (`src/gigaam/gguf.rs`); `org/name:QUANT` picks a file of a repository (the file whose
+name ends in `QUANT.gguf`), a path to a `.gguf` file works too. Block-quantized tensors (Q8_0,
+Q4_K, Q5_K, Q6_K) are dequantized to float32 at load: a quantized file takes the memory of the
+float32 model and gives the transcripts of its rounded weights.
+
+| Writer | Repositories | What is in the file |
+|---|---|---|
+| [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) (`general.architecture = gigaam`) | `handy-computer/gigaam-v3-{e2e-rnnt,e2e-ctc,rnnt,ctc}-gguf`, `handy-computer/gigaam-v4-e2e-rnnt-gguf`, `handy-computer/gigaam-multilingual-v2-e2e-rnnt-gguf` (F32, F16, Q8_0, Q6_K, Q5_K_M, Q4_K_M); `alesha-pro/GigaAM-Dev-GGUF` (a fine-tune of v4's prediction network and joint, Q8_0), `egorsok/gigaam-multilingual-v2-ruen-e2e-rnnt-gguf` (multilingual v2 whose `ru` row is the reference's `ru-en` mix) | its own tensor names, the configuration as `stt.*` metadata, the vocabulary as `tokenizer.ggml.*`; one head (the e2e one of v4 and multilingual v2). Read another way than the reference keeps them: the mel filter bank (transposed), the LSTM's biases (summed), the Zapformer's stack projections (stored scaled, F16 in the F16 files: the one lossy step of those files), its input / residual scales and output norm (metadata), multilingual v2's late fusion matrix (split in two), the rotary tables (left out, recomputed exactly as stored) |
+| [audio.cpp](https://github.com/0xShug0/audio.cpp) (`audiocpp`, family `gigaam_asr`) | `amx-community/GigaAM-v4-GGUF` (`:rnnt-f16`, `:rnnt-q8_0`, `:ctc-f16`, `:ctc-q8_0`), the GigaAM folder of `audio-cpp/audio.cpp-gguf` | the checkpoint's own names (`audiocpp.tensor_names`), its `config.json` and SentencePiece models embedded: both heads of v4 |
+
+Not read: istupakov's ONNX exports (`istupakov/gigaam-v3-onnx`, `gigaam-v2-onnx`, for onnx-asr):
+a graph, not a checkpoint. Their linear layers' weights are anonymous transposed constants
+(`onnx::MatMul_26`) known only through the names of the nodes that use them, the LSTM's gates
+are in ONNX's order, the `int8` files are dynamically quantized (`MatMulInteger`), and the
+weights are those of `ai-sage/GigaAM-v3` / the CDN's v2 checkpoints anyway (a folder of them says
+so when given). The MLX and Core ML conversions are for Apple's runtimes and are not read either
+(the same weights again).
 
 ## What runs
 
@@ -88,6 +114,20 @@ and server route, with these differences:
 | `stream=true` (server) | `transcript.text.delta` events then `transcript.text.done`: a Zapformer model streams (`future_context_ms` 160, 320 or 640; 160 by default) on 100 ms pieces; the Conformers send a delta per segment |
 | `--translate`, `--initial-prompt`, `--prefix`, `--beam`, `--best-of`, `--temp`, `--condition-on-prev` | refused: CTC and RNN-T decode greedily from the audio alone |
 
+The server also serves the other two kinds (any GigaAM model loads as a transcription model):
+
+- **Embeddings** of an SSL encoder at `POST /v1/embeddings`, the audio as the chat messages give
+  it: `{"model": "gigaam-ssl", "input": [{"type": "input_audio", "input_audio": {"data": BASE64,
+  "format": "wav"}}, ...]}`. One `dim`-wide vector per input, the encoder output averaged over
+  its 40 ms frames (`pooling: "mean"`, the default, as the emotion head pools it), or the frames
+  themselves (`pooling: "none"`: `embedding` is a list of vectors; with `encoding_format:
+  base64` their float32 values row after row). Each item has `frames` and `frame_secs`; `usage`
+  counts frames. (Any model of the line gives its encoder output there, the ASR ones too.)
+- **Emotions** of `gigaam:emo` at `POST /v1/audio/transcriptions`: `text` is the most likely
+  emotion and `emotions` the probability of each (`angry`, `sad`, `neutral`, `positive`);
+  `verbose_json` adds `task: "classify"` and `duration`, `text` gives the label alone; several
+  files give an array.
+
 SSL and emotion models take `--audio FILE` (repeatable): the emotion probabilities as text (JSON
 with `--json`), or one JSON line per file with the embeddings (`frames`, `dim`, `frame_secs`,
 `embeddings`). In Rust, `oxinfer::gigaam::GigaAm` (`load`, `transcribe`, `transcribe_longform`,
@@ -114,6 +154,35 @@ a 14.5 s English clip and `long_example.wav` (71.2 s, through the VAD), with
 
 The Zapformer models on `example.wav` against the reference's transcripts (`tools/gigaam_zapformer_ref.py`, `gigaam::tests::zapformer_real`): v4 RNN-T, v4 CTC, multilingual v2 (tags `auto` and `ru-kk`): the same e2e and raw transcripts in full context and at 160 / 320 / 640 ms chunks, and the same streamed pieces (114 pushes of 100 ms and the flush) at every context.
 
+The GGUF conversions against their original checkpoints (`gigaam::tests::gguf_conversions`:
+encoder outputs and transcripts, here both full context, `example.wav` and `long_example.wav` in
+one pass; the Zapformers also streamed at 160 ms). Word differences are word-level edit
+distances against the original's transcript (punctuation and case count):
+
+| File | Encoder max abs (of ~2.5-6.6) | 11.3 s | 71.2 s | Streamed 160 ms |
+|---|---|---|---|---|
+| handy v3 `e2e-rnnt`, `e2e-ctc`, `rnnt`, `ctc` F32 | 0 | same | same | |
+| handy v3 `e2e-rnnt` Q8_0 | 6.6e-2 | same | 1 of 124 words (a comma) | |
+| handy v3 `e2e-rnnt` Q4_K_M | 0.72 | 4 of 26 (case) | 10 of 124 | |
+| handy v3 `e2e-ctc` Q4_K_M | 1.5 | same | 11 of 124 | |
+| handy v3 `rnnt` Q8_0, `ctc` Q8_0 | 3.1e-2 / 0.31 | same | same | |
+| handy v4 `e2e-rnnt` F16 | 2.3e-3 | same | same | same |
+| handy v4 `e2e-rnnt` Q8_0 | 0.12 | same | same | differs on the 71.2 s file |
+| handy v4 `e2e-rnnt` Q4_K_M | 1.2 | 1 of 26 | 13 of 124 | |
+| `alesha-pro/GigaAM-Dev` Q8_0 (a fine-tune) | 0.12 (the encoder is v4's Q8_0) | same | 4 of 124 | |
+| amx v4 `rnnt-f16`, `ctc-f16` (both heads) | 0 | same | same | same |
+| amx v4 `rnnt-q8_0` | 0.12 | same | same | differs on the 71.2 s file |
+| amx v4 `ctc-q8_0` | 3.1 | same | 1 of 124 | |
+| handy multilingual v2 F16 (`auto`, `ru`) | 8.8e-3 | same | same | same |
+| handy multilingual v2 Q4_K_M | 2.5 | 3 of 26 | 8 of 124 | |
+| egorsok `ru` vs the original's `ru-en` (F16) | 7.1e-3 | same | same | same |
+
+The F32 and F16 files that keep the checkpoint's float16 weights as they are (transcribe.cpp's
+F32, audio.cpp's F16) give the original's encoder output bit for bit; transcribe.cpp's F16 files
+store the Zapformer's scaled projections rounded to float16 (the 2.3e-3 / 8.8e-3), with the same
+transcripts. The rotary tables those files leave out are recomputed equal to the stored ones (all
+10000 positions of both widths, `rope_tables_match_the_checkpoints`).
+
 The tiny random checkpoints of `tests/data/gigaam_tiny_*` (`tools/gigaam_tiny.py`, every
 encoder variant: rotary before / after the projections, relative positions, conv1d / conv2d,
 batch / layer norm; CTC, RNN-T, SSL, the VAD) match within 3.3e-5 (features) and 4.2e-7 (encoder),
@@ -136,9 +205,18 @@ On the CPU (DGX Spark, GB10: 20 Arm cores), whole recordings in one pass, load e
 
 Every model runs faster than real time on the CPU (3x for multilingual v2 streamed at 160 ms, 7x to 65x otherwise): there is no GPU path.
 
+Batching the long-form segments through the encoder (the reference's `batch_size`) is not done
+here: it cannot save much. On `long_example.wav` (4 VAD segments, 70.3 s of speech; mizuki,
+Threadripper 9970X, busy, `gigaam::tests::longform_batch_probe`, medians of 5) the segments
+encoded one by one take 0.98 - 1.02 s (v3), 0.92 - 0.97 s (v4), 2.29 - 2.37 s (multilingual v2),
+and the same audio as one sequence (the most a batch could share, with more attention work)
+0.99 - 1.05 s, 0.75 - 0.85 s and 2.20 - 2.46 s: nothing for the Conformers and multilingual v2, at
+most some 15 % of v4's encoder time, for a padded and masked batch path whose transcripts would
+have to be shown equal to these. The VAD takes 0.06 s of it.
+
 ## Not here
 
-The reference's batched long-form inference (and so a VAD long-form of the Zapformer models in one batch) (segments are transcribed one by one; the
-reference's batch-of-16 results were the same here), streaming Conformers
-(`use_causal_conv_chunking`), fine-tuning, ONNX export. Community repacks (GGUF, ONNX, MLX, Core
-ML conversions) are not read: use the original checkpoints.
+Streaming Conformers (`use_causal_conv_chunking`): no released checkpoint sets it (none of the 22
+CDN checkpoints' configurations, nor the `ai-sage` repositories' `config.json`; the reference
+uses it in its tests and its fine-tuning only), so it is refused rather than supported. Also not
+here: fine-tuning, ONNX export, the ONNX / MLX / Core ML conversions (above).
