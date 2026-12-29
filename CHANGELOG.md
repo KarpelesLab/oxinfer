@@ -7,6 +7,66 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.56](https://github.com/KarpelesLab/oxinfer/compare/v0.0.55...v0.0.56) - 2026-12-29
+
+### Added
+
+- *(gigaam)* serve the SSL embeddings and the emotions
+- *(gigaam)* read the community GGUF conversions (transcribe.cpp, audio.cpp)
+- *(gigaam)* the Zapformer glue, server streaming and tiny fixtures the merge carried
+- *(gigaam)* the Zapformer models end to end, streamed transcriptions in the server
+- *(gigaam)* Zapformer streaming transcription API
+- *(gigaam)* GigaAM in the Transcriber, the CLI and the server
+- *(gigaam)* the Zapformer encoder and its language conditioning
+- *(gigaam)* the shared GigaAM pieces and the Conformer encoder
+- *(magi2)* whole-pass CUDA session for the preview transformer
+- *(magi2)* the refiner's whole forward on CUDA
+- *(advisor)* MAGI-2 variants per --quant, honest sizes
+- *(magi2)* image to video (--image) for MAGI-2-preview
+- *(magi2)* the video VAEs wired in; a real MAGI-2-preview run on CUDA
+- *(magi2)* MAGI-2 (full)'s checkpoint layout, config read from its shapes
+- *(magi2)* accelerator paths for the preview's experts and sink attention
+- *(magi2)* the MAGI-2-preview CLI, release pipeline and catalog entries
+- *(magi2)* port MAGI-2-preview's transformer, refiner and sampler to the CPU
+- *(magi2)* Wan2.2 VAE and TurboVAED decoders
+- *(magi2)* the audio VAEs, Stable Audio Open's Oobleck and εar-VAE
+
+### Fixed
+
+- *(qwen_image)* exact text-encoder matmuls scoped to the calling thread
+- *(gigaam)* check the CDN checkpoints against the reference's md5
+- *(gigaam)* fetch the repositories' SentencePiece models, a tiny Transcriber test, docs
+- *(gigaam)* CDN checkpoints' OmegaConf configs, word starts after a lone piece, faster rel_pos
+- *(magi2)* the reference's real tokenizer split; text encoder checked against transformers
+- *(cuda)* routed experts past 65535 gathered rows; MAGI-2 experts on the card
+
+### Other
+
+- *(magi2)* read the prompt fixture with LF line ends on Windows too
+- *(magi2)* 40-layer parity on real weights, the full 10 s two-stage run
+- *(magi2)* the parity probe through the session's device adapters
+- *(magi2)* whole-transformer parity against the reference, one layer at a time
+- *(magi2)* the sessions' new kernels, their speeds and drift
+- *(magi2)* the session's row chunks of 8192 (128-entry expert tiles)
+- *(magi2)* m2_fa256 attention, the session's bf16 projections on m2hg
+- *(magi2)* refiner GEMMs with fused epilogues, FA2 attention, tight rows
+- *(magi2)* FA2 attention, fused expert SwiGLU, adapters on the card
+- *(gigaam)* the GGUF conversions, served embeddings and emotions, md5, long-form batching
+- *(gigaam)* the Zapformer models, streaming, speed; advisor entries for v4 and multilingual v2
+- *(gigaam)* Zapformer encoders on the real checkpoints vs the reference
+- magi2 device tests no longer declined by qwen_image's exact switch
+- GPU tests no longer leave the CUDA backend active for the others
+- *(magi2)* the Wan2.2 VAE on CUDA, its tiled decode, new speeds
+- *(magi2)* Wan2.2 VAE encode and decode whole on CUDA, tiled decode
+- *(magi2)* the transformer's CUDA session, its step times and drift
+- *(magi2)* the refiner on CUDA, verified and timed at 1920x1088
+- *(magi2)* the CLI's real run writes the clip, deterministic across runs
+- *(magi2)* structured prompts read as the reference's compact markdown, CJK split
+- *(magi2)* the video VAEs on Metal, what is left
+- *(magi2)* TurboVAED's CUDA decode against the host, speeds
+- *(magi2)* the audio VAEs on real weights match PyTorch to 120 dB
+- the conversations read under load each keep a session of their own
+
 ## [0.0.55](https://github.com/KarpelesLab/oxinfer/compare/v0.0.54...v0.0.55) - 2026-12-28
 
 ### Fixed
