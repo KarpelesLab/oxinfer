@@ -666,7 +666,7 @@ impl CudaMagi2 {
             return Err("the device context".into());
         }
         if crate::gpu::exact() {
-            return Err(String::new());
+            return Err("exact products asked (gpu::set_exact)".into());
         }
         let no = || "a layer has no device kernels (its format or VRAM)".to_string();
         // The layers' GEMMs and the widest of each buffer.

@@ -809,7 +809,17 @@ pub fn restore_exact(setting: Option<bool>) {
 /// See [`set_exact`] and [`exact_here`].
 pub fn exact() -> bool {
     static ENV: OnceLock<Option<String>> = OnceLock::new();
-    EXACT_HERE.with(|c| c.get()) || switch(&EXACT, &ENV, "OXINFER_METAL_MMA", |v| v == "0", false)
+    if EXACT_HERE.with(|c| c.get()) {
+        return true;
+    }
+    // Tests: a GPU test's thread ([`with_test_gpu`]) does not see the process-wide setting that
+    // another test running beside it switches on for a while (qwen_image's pipelines), only
+    // the environment's.
+    #[cfg(test)]
+    if TEST_GPU_HERE.with(|c| c.get()) {
+        return std::env::var("OXINFER_METAL_MMA").is_ok_and(|v| v == "0");
+    }
+    switch(&EXACT, &ENV, "OXINFER_METAL_MMA", |v| v == "0", false)
 }
 
 thread_local! {
@@ -1338,8 +1348,16 @@ thread_local! {
     allow(dead_code)
 )]
 pub(crate) fn install_for_tests(b: Option<Box<dyn Backend>>) {
-    if ACTIVE.set(b).is_ok() {
-        TEST_SCOPED.store(true, Ordering::Relaxed);
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if ACTIVE.get().is_some() {
+        return;
+    }
+    // (Scoped before it is visible, so that no other thread sees it active meanwhile.)
+    TEST_SCOPED.store(true, Ordering::Relaxed);
+    if ACTIVE.set(b).is_err() {
+        // Someone else's backend, installed with `install` meanwhile: everyone's, as it was.
+        TEST_SCOPED.store(false, Ordering::Relaxed);
     }
 }
 
