@@ -325,7 +325,21 @@ first latent frame the time upsamplers skip their convolution and the `DupUp3D` 
 their first frame, so the first latent frame gives one frame and every other four.
 
 The weights are float32 and the pipeline runs this VAE in float32; the products here are float32
-to about 16 significant bits (each weight as two bfloat16 parts on the CPU).
+to about 16 significant bits (each weight as two bfloat16 parts on the CPU). The clip's last
+chunk stores no causal caches (nothing reads them), so one frame is decoded with its activations
+alone: a 1088x1920 image decodes in less than 12 GB of host memory.
+
+Tiling (`WanVae::tiling`, `Tiling::Auto` by default, `OXINFER_MAGI2_WAN_TILING=on|off` at
+load): the decode in tiles of 16 x 16 latent pixels every 12, as diffusers'
+`AutoencoderKLWan.tiled_decode` with its defaults (256-pixel tiles every 192): each tile is
+decoded alone over the whole clip, blended in place, in raster order, with the tile above and the
+one to its left over their 64-pixel overlap (linear ramps, on the patchified output), and its
+first 192 x 192 pixels kept; then unpatchify and clamp. It is an approximation (each tile's
+attention and padding see only the tile). `Auto` tiles once a latent frame decodes to more
+pixels than one 1088x1920 frame (counting its four frames after the first): a single 1088x1920
+image decodes untiled and exact, a clip at 1088x1920 or 720p in tiles. Memory is then a tile's
+activations and caches plus the clip's output (25 MB a frame at 1088x1920, held until the last
+tile).
 
 ### TurboVAED
 
@@ -450,16 +464,31 @@ On CUDA, TurboVAED's decode runs whole on the device (`cuda_vae`'s engine, the f
 kept on the card, weights as float16 times a power of two per layer (exact for the bf16 weights),
 activations as two halves; `OXINFER_MAGI2_VAE_GPU=0` keeps it on the host). The norms are
 `vrms` with an epsilon and a ReLU variant. The decode streams its output frames to the caller
-one at a time, so neither the device nor the host holds the clip. The Wan2.2 VAE has no
-whole-pass device path yet: its convolutions go to the accelerator layer by layer (`Conv::forward`,
-float32 products), the rest on the host. On Metal both run that way (no whole-pass Metal engine
-for these networks yet): the convolutions on the GPU one layer at a time, the frames on the host.
+one at a time, so neither the device nor the host holds the clip. The Wan2.2 VAE's encode and
+decode run whole on the device too (the same engine, `wan_vae::dev`; `OXINFER_MAGI2_VAE_GPU=0`
+keeps both VAEs on the host): its float32 layers on the tensor cores with the weights as two
+float16 halves (`hi + lo 2^-11`, 22 bits, the float32 weights the layer keeps for the accelerator)
+and the activations as two (`vconv_h3`: three products a step, the low halves' product left
+out), the norms `vrms`, the `AvgDown3D` / `DupUp3D` shortcuts `vfold_down` / `vfold_up`, the
+middle block's single-head attention in float32 (`q k^T` and `p v` on the float32 convolution
+kernel, a row softmax `vsoftmax`), the sums `vadd`; the frames go to the host once (the
+latents, or the decoded frames one at a time). The tiled decode runs every tile in one pass. The
+other models on the engine are unchanged: the float32-weight path is taken only by a pass that
+asks for it (`Pass::split_rows`), and a convolution tap on a zero frame (the causal padding) now
+skips its steps in `vconv` / `vconv_h`, which adds nothing either way (the longcat, qwen_image,
+sd and TurboVAED device tests pass as before). On Metal both run layer by layer (no whole-pass
+Metal engine for these networks yet): the convolutions on the GPU one layer at a time, the frames
+on the host.
 
 Device against host on the tiny decoder (`turbo_vaed::dev::tests::device_matches_host`, two
-windows and a padded one): max |diff| 3.3e-6. On the released weights at 256x256
-(`magi2_vae_check`, RTX 5080): TurboVAED 2.3e-6 max abs against the float32 reference (143.6 dB),
-64.7 dB against the pipeline's bfloat16 run; the Wan2.2 encode and decode as on the CPU (3.6e-5,
-2.1e-5).
+windows and a padded one): max |diff| 3.3e-6. The tiny Wan2.2 VAE on the device
+(`wan_vae::dev::tests::device_matches_host`) against the reference: 2.0e-6 (9-frame encode),
+6.0e-7 (image), 1.5e-5 (decode; the host 2.9e-5); a float32 convolution on `vconv_h3`
+(`float32_weights_on_the_tensor_cores`) 2.4e-7 of the largest value from a float64 sum. On the
+released weights at 256x256 (`magi2_vae_check`, RTX 5080): TurboVAED 2.3e-6 max abs against the
+float32 reference (143.6 dB), 64.7 dB against the pipeline's bfloat16 run; the Wan2.2 encode
+4.3e-6 max abs, rel L2 5.2e-7 (the CPU: 3.6e-5) and decode 2.8e-6, 142.7 dB (the CPU: 2.0e-5,
+126.4 dB) against the float32 reference: the device is the closer one.
 
 ### Speed
 
@@ -467,13 +496,26 @@ mizuki (Threadripper 9970X, RTX 5080 16 GB), `magi2_vae_check`:
 
 | | CPU | CUDA | PyTorch 2.16 CPU (16 threads) |
 |---|---|---|---|
-| Wan2.2 encode, 33 frames 256x256 | 32.9 s | 8.0 s (per layer) | 4.8 s |
-| Wan2.2 decode, 9 latent frames to 256x256 | 100.0 s | 17.0 s (per layer) | 22.4 s |
+| Wan2.2 encode, 33 frames 256x256 | 32.9 s | 0.80 s (5.7 s per layer) | 4.8 s |
+| Wan2.2 decode, 9 latent frames to 256x256 | 100.0 s | 3.03 s (16.0 s per layer) | 22.4 s |
 | TurboVAED, 9 latent frames to 33 frames 256x256 | 39.6 s | 0.80 s | 8.1 s (float32), 6.8 s (bfloat16) |
-| Wan2.2 encode, one 512x896 image | | 1.8 s (per layer) | |
-| Wan2.2 encode, one 1088x1920 image | | 16.8 s (per layer) | |
+| Wan2.2 encode, one 512x896 image | | 0.38 s (1.52 s per layer) | |
+| Wan2.2 encode, one 1088x1920 image | | 0.36 s (6.9 s per layer) | |
+| Wan2.2 decode, one latent frame to 1088x1920 | | 1.64 s (22.3 s per layer) | |
+| Wan2.2 decode, 9 latent frames to 33 frames 512x896 | | 13.3 s (22.5 s tiled) | |
+| Wan2.2 decode, 2 / 9 latent frames to 5 / 33 frames 1088x1920 (tiled) | | 13.6 s / 97.8 s | |
 | TurboVAED, 15 latent frames to 57 frames 1088x1920 | | 23.7 s | |
 | TurboVAED, 63 latent frames to 249 frames 1088x1920 (10 s at 25 fps) | | 79.2 s | |
+
+The Wan2.2 CUDA rows: `magi2_vae_check wan Wan2.2_VAE.pth T H W` with `MAGI2_REPEAT=3`, the
+medians of six runs in two interleaved rounds against `OXINFER_MAGI2_VAE_GPU=0` (the per-layer
+path, four runs); every call uploads the network's weights again (the engine frees them after a
+pass on a discrete card), which is most of the one-image times (0.36 s for 1088x1920 against
+0.38 s for 512x896). On the reference script's synthetic clip (`MAGI2_SMOOTH=1`): one 1088x1920
+image against the CPU path 2.6e-5 max abs (latents, 112.7 dB) and 8.5e-6 (decode, 129.1 dB);
+encode + decode against the input 50.0 dB; tiled against untiled 58.6 dB (that image) and 56.0
+dB (33 frames 512x896, `MAGI2_COMPARE_TILES=1`). The 9-latent-frame 1088x1920 tiled decode ran
+in less than 12 GB of host memory (`memguard.sh 12`).
 
 Mac Studio M3 Ultra, Metal (per layer), against its own CPU path:
 
@@ -487,17 +529,17 @@ Mac Studio M3 Ultra, Metal (per layer), against its own CPU path:
 The 1088x1920 TurboVAED decodes take 11.9 GB of device buffers (the pass's high-water mark,
 whatever the length). `OXINFER_VAE_GPU_HALF=1` (one float16 product a step) is only 10% faster
 (21.2 s for the 15 frames) for 1.4e-3 max abs (90.0 dB against the float32 reference), so the
-default stays. The Wan2.2 decode of one latent frame at 1088x1920 needs more than 12 GB of host
-memory (four frames of 256 channels at 544x960 per tensor); MAGI-2 decodes with TurboVAED.
+default stays. MAGI-2 decodes with TurboVAED; the Wan2.2 decode is for checks and other Wan2.2
+latents.
 
 ### Not done
 
-- A whole-pass device path for the Wan2.2 VAE (CUDA: its float32 layers would need the engine's
-  float32 kernel, which `Conv::rows_f32` does not hand over for split layers; the `AvgDown3D` /
-  `DupUp3D` shortcuts and the attention would go through the host), and Metal engines for both
-  networks (Metal runs them layer by layer).
-- Spatial tiling for the Wan2.2 decode at 1088x1920 (TurboVAED is MAGI-2's decoder; the Wan2.2
-  decode is there for checks and for latents of other Wan2.2 models).
+- Metal engines for both networks (Metal runs them layer by layer).
+- The tiled Wan2.2 decode runs its 16 x 16 latent tiles one after another (60 at 1088x1920),
+  about 2 s per 1088x1920 frame on the RTX 5080; the tiles are independent and could be batched.
+  It holds the clip's output until the last tile (25 MB a frame at 1088x1920).
+- The weights go to the device again at every encode / decode call (as for every model on the
+  engine on a discrete card).
 - The CPU path is 4 to 7 times slower than PyTorch's on the same machine (float32 as bf16 pairs
   for the Wan2.2 VAE, unfolded convolutions).
 
