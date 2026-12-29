@@ -47,6 +47,11 @@ extern "C" __global__ void __launch_bounds__(256) vconv(VConvP p) {
         for (u32 kx = 0; kx < p.k; kx++)
             for (u32 j = 0; j < p.kt; j++) {
                 const float* xf = j == 0 ? p.x0 : (j == 1 ? p.x1 : p.x2);
+                // (A zero frame adds nothing: its steps are skipped, the same for the whole block.)
+                if (!xf) {
+                    b += cb;
+                    continue;
+                }
                 int iy = oy + (int)ky, ix = ox + (int)kx;
                 bool ok = tok_ok && xf && iy >= 0 && ix >= 0 && iy < ih && ix < iw;
                 if (p.up) {
@@ -263,15 +268,20 @@ struct VConvHP {
     float* y;
     float winv;
     u32 h, wd, cin, xstride, xoff, k, kt, stride, pad, up, ow, npix, cout;
+    // `vconv_h3`: the weights' second halves, `f16((w f - hi) 2^11)` (`w`'s planes).
+    const u32* wl;
 };
 
 // LO: the activations as two halves (two products a step, about f32); else one half each
-// (`vconv_h1`, `OXINFER_VAE_GPU_HALF=1`: half the tensor-core work, f16 inputs).
-template <bool LO>
+// (`vconv_h1`, `OXINFER_VAE_GPU_HALF=1`: half the tensor-core work, f16 inputs). WLO (with LO):
+// float32 weights as two halves too (`vconv_h3`, `wl`), three products a step (the two low
+// halves' product, 2^-22 of the result, left out).
+template <bool LO, bool WLO = false>
 __device__ __forceinline__ void vconv_h_body(const VConvHP& p) {
     __shared__ __align__(16) u32 As[64 * HLD];
     __shared__ __align__(16) u32 Al[64 * HLD];
     __shared__ __align__(16) u32 Bs[64 * HLD];
+    __shared__ __align__(16) u32 Bl[WLO ? 64 * HLD : 4];
     const u32 tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const u32 t0 = blockIdx.x * 64, o0 = blockIdx.y * 64;
     const u32 lr = tid >> 1, lh = tid & 1;
@@ -281,6 +291,7 @@ __device__ __forceinline__ void vconv_h_body(const VConvHP& p) {
     const int ih = (int)(p.up ? 2 * p.h : p.h), iw = (int)(p.up ? 2 * p.wd : p.wd);
     const u32 half_k = p.k * p.k * p.kt * p.cin / 2;
     const u32* wr = p.w + (u64)(o0 + lr) * half_k + 8 * lh;
+    const u32* wlr = WLO ? p.wl + (u64)(o0 + lr) * half_k + 8 * lh : nullptr;
     float tot[2][4][4];
 #pragma unroll
     for (int a = 0; a < 2; a++)
@@ -290,10 +301,12 @@ __device__ __forceinline__ void vconv_h_body(const VConvHP& p) {
             for (int c = 0; c < 4; c++) tot[a][b][c] = 0.f;
     const u32 wm = (warp >> 1) * 32, wn = (warp & 1) * 32;
     const u32 ra = (wm + (lane & 15)) * HLD + 4 * (lane >> 4);
-    const u32* lb = Bs + (wn + (lane & 7) + 8 * (lane >> 4)) * HLD + 4 * ((lane >> 3) & 1);
+    const u32 lbo = (wn + (lane & 7) + 8 * (lane >> 4)) * HLD + 4 * ((lane >> 3) & 1);
+    const u32* lb = Bs + lbo;
     u32* ah = As + lr * HLD + 8 * lh;
     u32* al = Al + lr * HLD + 8 * lh;
     uint4* bs = (uint4*)(Bs + lr * HLD + 8 * lh);
+    uint4* bl = (uint4*)(Bl + (WLO ? lr * HLD + 8 * lh : 0));
     const u32 cb = p.cin / 32;
     u32 b = 0;
     for (u32 ky = 0; ky < p.k; ky++)
@@ -301,6 +314,10 @@ __device__ __forceinline__ void vconv_h_body(const VConvHP& p) {
             for (u32 j = 0; j < p.kt; j++) {
                 const float* xf = j == 0 ? p.x0 : (j == 1 ? p.x1 : p.x2);
                 const float* mx = j == 0 ? p.m0 : (j == 1 ? p.m1 : p.m2);
+                if (!xf) {
+                    b += cb;
+                    continue;
+                }
                 float f = 1.f, inv = 1.f;
                 if (xf) pow2_for(*mx, f, inv);
                 int iy = oy + (int)ky, ix = ox + (int)kx;
@@ -335,17 +352,22 @@ __device__ __forceinline__ void vconv_h_body(const VConvHP& p) {
                     }
                     bs[0] = w0;
                     bs[1] = w1;
+                    if (WLO) {
+                        const uint4* pl = (const uint4*)(wlr + (u64)b * 16);
+                        bl[0] = pl[0];
+                        bl[1] = pl[1];
+                    }
                     __syncthreads();
-                    float st[2][4][4], stl[2][4][4];
+                    float st[2][4][4], stl[2][4][4], stw[2][4][4];
 #pragma unroll
                     for (int a = 0; a < 2; a++)
 #pragma unroll
                         for (int bb = 0; bb < 4; bb++)
 #pragma unroll
-                            for (int q = 0; q < 4; q++) st[a][bb][q] = stl[a][bb][q] = 0.f;
+                            for (int q = 0; q < 4; q++) st[a][bb][q] = stl[a][bb][q] = stw[a][bb][q] = 0.f;
 #pragma unroll
                     for (int kk = 0; kk < 2; kk++) {
-                        u32 af[2][4], lf[2][4], bf[4][2];
+                        u32 af[2][4], lf[2][4], bf[4][2], bfl[4][2];
 #pragma unroll
                         for (int mt = 0; mt < 2; mt++) {
                             ldmatrix4(af[mt], As + ra + 16 * mt * HLD + 8 * kk);
@@ -356,6 +378,10 @@ __device__ __forceinline__ void vconv_h_body(const VConvHP& p) {
                             u32 r[4];
                             ldmatrix4(r, lb + 16 * np * HLD + 8 * kk);
                             bf[2 * np][0] = r[0], bf[2 * np][1] = r[1], bf[2 * np + 1][0] = r[2], bf[2 * np + 1][1] = r[3];
+                            if (WLO) {
+                                ldmatrix4(r, Bl + lbo + 16 * np * HLD + 8 * kk);
+                                bfl[2 * np][0] = r[0], bfl[2 * np][1] = r[1], bfl[2 * np + 1][0] = r[2], bfl[2 * np + 1][1] = r[3];
+                            }
                         }
 #pragma unroll
                         for (int mt = 0; mt < 2; mt++)
@@ -363,6 +389,7 @@ __device__ __forceinline__ void vconv_h_body(const VConvHP& p) {
                             for (int nt = 0; nt < 4; nt++) {
                                 mma16816(st[mt][nt], af[mt], bf[nt]);
                                 if (LO) mma16816(stl[mt][nt], lf[mt], bf[nt]);
+                                if (WLO) mma16816(stw[mt][nt], af[mt], bfl[nt]);
                             }
                     }
 #pragma unroll
@@ -370,7 +397,12 @@ __device__ __forceinline__ void vconv_h_body(const VConvHP& p) {
 #pragma unroll
                         for (int bb = 0; bb < 4; bb++)
 #pragma unroll
-                            for (int q = 0; q < 4; q++) tot[a][bb][q] += (st[a][bb][q] + stl[a][bb][q] * (1.f / 2048.f)) * inv;
+                            for (int q = 0; q < 4; q++) {
+                                if (WLO)
+                                    tot[a][bb][q] += (st[a][bb][q] + (stl[a][bb][q] + stw[a][bb][q]) * (1.f / 2048.f)) * inv;
+                                else
+                                    tot[a][bb][q] += (st[a][bb][q] + stl[a][bb][q] * (1.f / 2048.f)) * inv;
+                            }
                     __syncthreads();
                 }
             }
@@ -391,3 +423,99 @@ __device__ __forceinline__ void vconv_h_body(const VConvHP& p) {
 }
 extern "C" __global__ void __launch_bounds__(128) vconv_h(VConvHP p) { vconv_h_body<true>(p); }
 extern "C" __global__ void __launch_bounds__(128) vconv_h1(VConvHP p) { vconv_h_body<false>(p); }
+extern "C" __global__ void __launch_bounds__(128) vconv_h3(VConvHP p) { vconv_h_body<true, true>(p); }
+
+// ---- MAGI-2's Wan2.2 VAE (`magi2::wan_vae`): sums of frames, the parameter-free shortcuts of its
+// down and up blocks, and the pieces of its middle block's attention.
+
+// y = a + b over n floats.
+extern "C" __global__ void __launch_bounds__(256) vadd(const float* a, const float* b, float* y, u64 n) {
+    u64 i = (u64)blockIdx.x * 256 + threadIdx.x;
+    if (i < n) y[i] = a[i] + b[i];
+}
+
+// `AvgDown3D` of one output frame: the input frames `x0`, `x1` (the `ft` frames folded in; null:
+// a zero frame), `xs` floats per pixel, `w` pixels wide; output `ow` x (npix / ow) pixels of `ys`
+// floats, `cout` channels then zeros. Output channel o is the mean of folded values o g .. o g + g
+// (g = cin ft fs^2 / cout), summed in the host's order.
+extern "C" __global__ void __launch_bounds__(256) vfold_down(const float* x0, const float* x1, float* y, u32 w, u32 xs, u32 cin, u32 cout, u32 ys, u32 ft, u32 fs, u32 ow, u32 npix) {
+    u64 i = (u64)blockIdx.x * 256 + threadIdx.x;
+    if (i >= (u64)npix * ys) return;
+    u32 pix = (u32)(i / ys), o = (u32)(i % ys);
+    float s = 0.f;
+    if (o < cout) {
+        u32 oy = pix / ow, ox = pix % ow, fold = ft * fs * fs, g = cin * fold / cout;
+        for (u32 k = 0; k < g; k++) {
+            u32 j = o * g + k, c = j / fold, r = j % fold;
+            u32 a = r / (fs * fs), b = (r / fs) % fs, d = r % fs;
+            const float* xf = a == 0 ? x0 : x1;
+            if (!xf) continue;
+            s += xf[((u64)(oy * fs + b) * w + ox * fs + d) * xs + c];
+        }
+        s *= 1.f / (float)g;
+    }
+    y[i] = s;
+}
+
+// `DupUp3D`: output frame `a` (of `ft`) of input frame x (`w` pixels wide, `xs` floats a pixel),
+// `ow` x (npix / ow) pixels of `ys` floats: output channel o of pixel (yy, xx) is input channel
+// (((o ft + a) fs + yy % fs) fs + xx % fs) / rep of pixel (yy / fs, xx / fs).
+extern "C" __global__ void __launch_bounds__(256) vfold_up(const float* x, float* y, u32 w, u32 xs, u32 cout, u32 ys, u32 ft, u32 fs, u32 rep, u32 a, u32 ow, u32 npix) {
+    u64 i = (u64)blockIdx.x * 256 + threadIdx.x;
+    if (i >= (u64)npix * ys) return;
+    u32 pix = (u32)(i / ys), o = (u32)(i % ys);
+    float v = 0.f;
+    if (o < cout) {
+        u32 yy = pix / ow, xx = pix % ow;
+        v = x[((u64)(yy / fs) * w + xx / fs) * xs + (((o * ft + a) * fs + yy % fs) * fs + xx % fs) / rep];
+    }
+    y[i] = v;
+}
+
+// Part `which` of an attention's `[n][qs]` projections (q, k, v at channels 0, c, 2c): 0 and 1
+// (q, k) as `[rows][cols]` (row r < n, column < c from the projections, zeros elsewhere); 2 (v)
+// transposed, `[rows][cols]` = v[col][row] for row < c, col < n.
+extern "C" __global__ void __launch_bounds__(256) vqkv_part(const float* qkv, float* out, u32 which, u32 rows, u32 cols, u32 n, u32 c, u32 qs) {
+    u64 i = (u64)blockIdx.x * 256 + threadIdx.x;
+    if (i >= (u64)rows * cols) return;
+    u32 r = (u32)(i / cols), col = (u32)(i % cols);
+    float v = 0.f;
+    if (which < 2) {
+        if (r < n && col < c) v = qkv[(u64)r * qs + which * c + col];
+    } else if (r < c && col < n) {
+        v = qkv[(u64)col * qs + 2 * c + r];
+    }
+    out[i] = v;
+}
+
+// In place, the softmax of each of the `rows` rows of s (`stride` floats, n scores) times
+// `scale`; one block a row.
+extern "C" __global__ void __launch_bounds__(256) vsoftmax(float* s, u32 n, u32 stride, float scale) {
+    __shared__ float red[256];
+    float* row = s + (u64)blockIdx.x * stride;
+    u32 tid = threadIdx.x;
+    float m = -3.402823466e38f;
+    for (u32 i = tid; i < n; i += 256) m = fmaxf(m, row[i] * scale);
+    red[tid] = m;
+    __syncthreads();
+    for (u32 o = 128; o > 0; o >>= 1) {
+        if (tid < o) red[tid] = fmaxf(red[tid], red[tid + o]);
+        __syncthreads();
+    }
+    m = red[0];
+    __syncthreads();
+    float sum = 0.f;
+    for (u32 i = tid; i < n; i += 256) {
+        float e = expf(row[i] * scale - m);
+        row[i] = e;
+        sum += e;
+    }
+    red[tid] = sum;
+    __syncthreads();
+    for (u32 o = 128; o > 0; o >>= 1) {
+        if (tid < o) red[tid] += red[tid + o];
+        __syncthreads();
+    }
+    float inv = 1.f / red[0];
+    for (u32 i = tid; i < n; i += 256) row[i] *= inv;
+}

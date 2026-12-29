@@ -7,7 +7,10 @@
 //! magi2_vae_check wan WAN_PTH T H W           # Wan2.2 encode + decode speed of a random clip
 //! ```
 //!
-//! `MAGI2_COMPARE_CPU=1`: the speed modes also run the CPU path and compare.
+//! `MAGI2_COMPARE_CPU=1`: the speed modes also run the CPU path and compare; `MAGI2_REPEAT=n`:
+//! the `wan` mode's encode and decode n times; `MAGI2_COMPARE_TILES=1`: it also decodes with the
+//! tiling switched (`OXINFER_MAGI2_WAN_TILING` sets it) and compares; `MAGI2_SMOOTH=1`: its clip
+//! is the reference script's synthetic one instead of noise (and the decode is compared with it).
 //!
 //! REF_DIR holds the script's outputs; TURBO_DIR is the preview's `turbo_vae/` or
 //! sand-ai/MAGI-2-TurboVAED. `MAGI2_SKIP_WAN_DECODE=1` leaves the (slow) Wan2.2 decode out.
@@ -16,7 +19,7 @@
 
 use anyhow::{Context, Result, bail};
 use oxinfer::magi2::turbo_vaed::TurboVaed;
-use oxinfer::magi2::wan_vae::{Clip, Latents, WanVae};
+use oxinfer::magi2::wan_vae::{Clip, Latents, Tiling, WanVae};
 use std::path::Path;
 use std::time::Instant;
 
@@ -63,6 +66,33 @@ fn compare(name: &str, ours: &[f32], want: &[f32]) {
         (d2 / w2.max(1e-30)).sqrt(),
         10.0 * (1.0 / mse01.max(1e-30)).log10()
     );
+}
+
+/// `tools/magi2_vae_real.py`'s synthetic clip (`[t, h, w, 3]`): drifting colour gradients, a
+/// moving disc, fine stripes.
+fn smooth(t: usize, h: usize, w: usize) -> Vec<f32> {
+    let lin = |i: usize, n: usize| -1.0 + 2.0 * i as f32 / (n.max(2) - 1) as f32;
+    let mut out = Vec::with_capacity(t * h * w * 3);
+    for f in 0..t {
+        let tf = f as f32;
+        let (cx, cy) = (0.5 * (0.2 * tf).sin(), 0.4 * (0.17 * tf).cos());
+        for yi in 0..h {
+            let y = lin(yi, h);
+            for xi in 0..w {
+                let x = lin(xi, w);
+                let disc = if (x - cx).powi(2) + (y - cy).powi(2) < 0.1 { 1.0 } else { 0.0 };
+                let r = 0.6 * (2.0 * x + 0.15 * tf).sin() * (1.5 * y).cos();
+                let g = 0.5 * (3.0 * y - 0.1 * tf).cos() + 0.2 * (20.0 * x).sin();
+                let b = 0.7 * (1.2 * (x + y) + 0.2 * tf).sin();
+                out.extend([
+                    (r + 0.8 * disc).clamp(-1.0, 1.0),
+                    (g - 0.6 * disc).clamp(-1.0, 1.0),
+                    (b + 0.3 * disc).clamp(-1.0, 1.0),
+                ]);
+            }
+        }
+    }
+    out
 }
 
 fn main() -> Result<()> {
@@ -116,25 +146,58 @@ fn main() -> Result<()> {
             bail!("usage: magi2_vae_check wan WAN_PTH T H W")
         };
         let (t, h, w): (usize, usize, usize) = (t.parse()?, h.parse()?, w.parse()?);
-        let vae = WanVae::load(Path::new(pth), true)?;
+        let mut vae = WanVae::load(Path::new(pth), true)?;
         let mut rng = oxinfer::sd::ops::Rng::new(9);
         let clip = Clip::new(
             t,
             h,
             w,
-            rng.normals(t * h * w * 3).into_iter().map(|v| (v * 0.5).clamp(-1.0, 1.0)).collect(),
+            if std::env::var("MAGI2_SMOOTH").is_ok() {
+                smooth(t, h, w)
+            } else {
+                rng.normals(t * h * w * 3).into_iter().map(|v| (v * 0.5).clamp(-1.0, 1.0)).collect()
+            },
         )?;
-        let t0 = Instant::now();
-        let lat = vae.encode(&clip)?;
-        println!("Wan2.2 encode of {t} frames of {w}x{h}: {:.2} s", t0.elapsed().as_secs_f64());
-        let t0 = Instant::now();
-        let dec = vae.decode(&lat, &mut |_, _| {})?;
-        println!("Wan2.2 decode of {} latent frames: {:.2} s", lat.t, t0.elapsed().as_secs_f64());
+        let runs: usize = std::env::var("MAGI2_REPEAT").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
+        let (mut lat, mut dec) = (None, None);
+        for _ in 0..runs {
+            let t0 = Instant::now();
+            lat = Some(vae.encode(&clip)?);
+            println!("Wan2.2 encode of {t} frames of {w}x{h}: {:.2} s", t0.elapsed().as_secs_f64());
+            if std::env::var("MAGI2_SKIP_WAN_DECODE").is_err() {
+                let t0 = Instant::now();
+                let l = lat.as_ref().unwrap();
+                dec = Some(vae.decode(l, &mut |_, _| {})?);
+                println!("Wan2.2 decode of {} latent frames: {:.2} s", l.t, t0.elapsed().as_secs_f64());
+            }
+        }
+        let lat = lat.unwrap();
+        if let (Some(dec), Ok(_)) = (&dec, std::env::var("MAGI2_SMOOTH")) {
+            compare("Wan2.2 encode + decode against the input clip", &dec.data, &clip.data);
+        }
+        if let (Some(dec), Ok(_)) = (&dec, std::env::var("MAGI2_COMPARE_TILES")) {
+            let tiled = vae.tiled(&lat);
+            vae.tiling = if tiled { Tiling::Off } else { Tiling::On };
+            let t0 = Instant::now();
+            let other = vae.decode(&lat, &mut |_, _| {})?;
+            println!(
+                "Wan2.2 decode {}: {:.2} s",
+                if tiled { "untiled" } else { "tiled" },
+                t0.elapsed().as_secs_f64()
+            );
+            compare(
+                "Wan2.2 decode, tiled vs untiled",
+                if tiled { &dec.data } else { &other.data },
+                if tiled { &other.data } else { &dec.data },
+            );
+        }
         if cmp {
             let host = oxinfer::gpu::on_cpu(|| vae.encode(&clip))?;
             compare("Wan2.2 encode vs the CPU", &lat.data, &host.data);
-            let host = oxinfer::gpu::on_cpu(|| vae.decode(&lat, &mut |_, _| {}))?;
-            compare("Wan2.2 decode vs the CPU", &dec.data, &host.data);
+            if let Some(dec) = &dec {
+                let host = oxinfer::gpu::on_cpu(|| vae.decode(&lat, &mut |_, _| {}))?;
+                compare("Wan2.2 decode vs the CPU", &dec.data, &host.data);
+            }
         }
         return Ok(());
     }

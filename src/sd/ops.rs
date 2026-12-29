@@ -875,6 +875,16 @@ impl Conv {
     pub(crate) fn rows_f32(&self) -> Option<(Vec<f32>, Option<&[f32]>)> {
         self.lin.rows_f32()
     }
+
+    /// [`Self::rows_f32`], and for a split float32 layer its float32 rows (kept when an
+    /// accelerator was active at load).
+    #[cfg_attr(
+        not(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))),
+        allow(dead_code)
+    )]
+    pub(crate) fn rows_f32_exact(&self) -> Option<(Vec<f32>, Option<&[f32]>)> {
+        self.lin.rows_f32_exact()
+    }
 }
 
 impl Linear {
@@ -889,6 +899,33 @@ impl Linear {
         let idx: Vec<u32> = (0..self.n_out as u32).collect();
         if self.lo.is_some() || !self.w.rows(&idx, self.n_in, &mut w) {
             return None;
+        }
+        Some((w, self.b.as_deref()))
+    }
+
+    /// [`Self::rows_f32`], and for a split float32 layer its float32 rows: those it keeps for an
+    /// accelerator, else the sum of its bfloat16 pair (what the CPU multiplies with).
+    #[cfg_attr(
+        not(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))),
+        allow(dead_code)
+    )]
+    pub(crate) fn rows_f32_exact(&self) -> Option<(Vec<f32>, Option<&[f32]>)> {
+        let Some(lo) = &self.lo else { return self.rows_f32() };
+        let mut w = vec![0f32; self.n_out * self.n_in];
+        let idx: Vec<u32> = (0..self.n_out as u32).collect();
+        match &self.exact {
+            Some(ex) => {
+                if !ex.rows(&idx, self.n_in, &mut w) {
+                    return None;
+                }
+            }
+            None => {
+                let mut r = vec![0f32; w.len()];
+                if !self.w.rows(&idx, self.n_in, &mut w) || !lo.w.rows(&idx, self.n_in, &mut r) {
+                    return None;
+                }
+                crate::kernels::add_inplace(&mut w, &r);
+            }
         }
         Some((w, self.b.as_deref()))
     }

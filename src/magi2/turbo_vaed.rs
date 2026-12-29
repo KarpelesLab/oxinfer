@@ -639,73 +639,14 @@ fn step<O: Ops>(o: &mut O, s: &Stage, st: &mut State<O::F>, x: Option<O::F>, h: 
 #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
 mod dev {
     //! [`super::TurboVaed::decode_on`] over [`crate::cuda_vae`]'s device frames.
+    use super::super::wan_vae::dev::{Dev, engine, streamed};
     use super::*;
-    use crate::cuda_vae::{DFrame, Engine, Out, Pass};
-
-    /// `OXINFER_MAGI2_VAE_GPU=0` keeps the decode on the host.
-    const OFF: &str = "OXINFER_MAGI2_VAE_GPU";
+    #[cfg(test)]
+    use crate::cuda_vae::Engine;
 
     pub(super) fn decode(v: &TurboVaed, z: &Latents, sink: &mut FrameSink) -> Option<Result<()>> {
-        static ENGINE: std::sync::OnceLock<Option<Engine>> = std::sync::OnceLock::new();
-        // (Nothing active, or inside `gpu::on_cpu`: the host, without deciding the engine.)
-        crate::gpu::active()?;
-        let e = ENGINE.get_or_init(|| Engine::new(OFF)).as_ref()?;
-        // A sink error is the caller's, not the device's: it ends the pass and is returned; so
-        // does a device failure once frames went out (the host would hand them over again).
-        let (mut failed, mut sent) = (None, 0);
-        let r = e.pass(|p| {
-            v.decode_on(&mut Dev(p), z, &mut |i, f, h, w| {
-                sent += 1;
-                sink(i, f, h, w).inspect_err(|e| failed = Some(format!("{e:#}")))
-            })
-        });
-        match (r, failed) {
-            (_, Some(e)) => Some(Err(anyhow::anyhow!(e))),
-            (Some(()), None) => Some(Ok(())),
-            (None, None) if sent > 0 => Some(Err(anyhow::anyhow!("TurboVAED: the device pass failed after {sent} frames"))),
-            (None, None) => None,
-        }
-    }
-
-    pub(crate) struct Dev<'a, 'p, 's>(pub(crate) &'a mut Pass<'p, 's>);
-
-    impl<'p> Ops for Dev<'_, 'p, '_> {
-        type F = DFrame<'p>;
-
-        fn conv(
-            &mut self,
-            c: &Conv,
-            taps: &[Option<&DFrame<'p>>],
-            h: usize,
-            w: usize,
-            stride: usize,
-            up: bool,
-            add: Option<&DFrame<'p>>,
-        ) -> Result<(DFrame<'p>, usize, usize)> {
-            self.0.conv(c, taps, h, w, stride, up, add, Out::Frame)
-        }
-
-        fn conv_halves(&mut self, c: &Conv, taps: &[Option<&DFrame<'p>>], h: usize, w: usize) -> Result<[DFrame<'p>; 2]> {
-            let (y, _, _) = self.0.conv(c, taps, h, w, 1, false, None, Out::Halves)?;
-            Ok([y.half(0), y.half(1)])
-        }
-
-        fn norm(&mut self, n: &Norm, x: &DFrame<'p>, npix: usize) -> Result<DFrame<'p>> {
-            let act = match n.act {
-                Act::None => 0,
-                Act::Silu => 1,
-                Act::Relu => 2,
-            };
-            self.0.rms_eps(&n.g, x, npix, n.eps2, act)
-        }
-
-        fn host(&mut self, x: &DFrame<'p>, npix: usize, c: usize) -> Result<Frame> {
-            self.0.download(x, npix, c)
-        }
-
-        fn put(&mut self, x: &[f32], c: usize) -> Result<DFrame<'p>> {
-            self.0.upload(x, c)
-        }
+        let e = engine()?;
+        streamed(e, sink, "TurboVAED", |p, sink| v.decode_on(&mut Dev(p), z, sink))
     }
 
     #[cfg(test)]

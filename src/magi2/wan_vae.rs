@@ -221,6 +221,19 @@ pub(crate) trait Ops {
         crate::kernels::add_inplace(&mut x, &self.host(b, npix, c)?);
         self.put(&x, c)
     }
+    /// `AvgDown3D` (`down`) or `DupUp3D` of a chunk's frames, each `h` x `w` (`first`: the
+    /// clip's first chunk).
+    #[allow(clippy::too_many_arguments)]
+    fn fold(&mut self, f: &Fold, x: &[Self::F], h: usize, w: usize, down: bool, first: bool) -> Result<Vec<Self::F>> {
+        let hx = x.iter().map(|v| self.host(v, h * w, f.cin)).collect::<Result<Vec<_>>>()?;
+        let y = if down { f.down(&hx, h, w) } else { f.up(&hx, h, w, first) };
+        y.iter().map(|v| self.put(v, f.cout)).collect()
+    }
+    /// The middle block's attention over the pixels of frame `x` (`h` x `w`), plus `x`.
+    fn attn(&mut self, a: &Attn, x: &Self::F, h: usize, w: usize) -> Result<Self::F> {
+        let v = self.host(x, h * w, a.c)?;
+        self.put(&a.host(&v, h, w), a.c)
+    }
 }
 
 /// The host: frames are [`Frame`]s, the convolutions [`Conv::forward`] (which goes to the
@@ -311,6 +324,14 @@ impl Ops for Host {
         crate::kernels::add_inplace(&mut x, b);
         Ok(x)
     }
+
+    fn fold(&mut self, f: &Fold, x: &[Frame], h: usize, w: usize, down: bool, first: bool) -> Result<Vec<Frame>> {
+        Ok(if down { f.down(x, h, w) } else { f.up(x, h, w, first) })
+    }
+
+    fn attn(&mut self, a: &Attn, x: &Frame, h: usize, w: usize) -> Result<Frame> {
+        Ok(a.host(x, h, w))
+    }
 }
 
 /// A 3D kernel `[cout, cin, kt, k, k]` as a 2D one over `kt` frames side by side
@@ -386,11 +407,24 @@ enum Cache<F> {
 struct Caches<F> {
     v: Vec<Cache<F>>,
     at: usize,
+    /// False on the clip's last chunk: no layer stores frames that nothing would read.
+    keep: bool,
 }
 
 impl<F: Clone> Caches<F> {
     fn new() -> Self {
-        Self { v: Vec::new(), at: 0 }
+        Self {
+            v: Vec::new(),
+            at: 0,
+            keep: true,
+        }
+    }
+
+    /// Stores `f` as cache `i` (unless it is the last chunk).
+    fn set(&mut self, i: usize, f: impl FnOnce() -> Vec<F>) {
+        if self.keep {
+            self.v[i] = Cache::Frames(f());
+        }
     }
 
     fn next(&mut self) -> usize {
@@ -485,7 +519,7 @@ impl CConv {
         let i = st.next();
         let prev = st.frames(i);
         let y = self.forward(o, x, prev.as_deref(), h, w, add)?;
-        st.v[i] = Cache::Frames(tail2(x, prev.as_deref()));
+        st.set(i, || tail2(x, prev.as_deref()));
         Ok(y)
     }
 }
@@ -545,12 +579,12 @@ impl Res {
     }
 }
 
-/// `AttentionBlock`: one head over the pixels of each frame (on the host).
-struct Attn {
-    norm: Norm,
-    qkv: Conv,
-    proj: Conv,
-    c: usize,
+/// `AttentionBlock`: one head over the pixels of each frame.
+pub(crate) struct Attn {
+    pub(crate) norm: Norm,
+    pub(crate) qkv: Conv,
+    pub(crate) proj: Conv,
+    pub(crate) c: usize,
 }
 
 impl Attn {
@@ -585,12 +619,7 @@ impl Attn {
     }
 
     fn forward<O: Ops>(&self, o: &mut O, x: Vec<O::F>, h: usize, w: usize) -> Result<Vec<O::F>> {
-        x.iter()
-            .map(|f| {
-                let v = o.host(f, h * w, self.c)?;
-                o.put(&self.host(&v, h, w), self.c)
-            })
-            .collect()
+        x.iter().map(|f| o.attn(self, f, h, w)).collect()
     }
 }
 
@@ -629,13 +658,12 @@ impl Layer {
                     Some(prev) => {
                         let mut seq = vec![prev.last().unwrap().clone()];
                         seq.extend(y);
-                        let keep = seq.last().unwrap().clone();
                         let out = tc.forward(o, &seq, None, oh, ow, None)?;
-                        st.v[i] = Cache::Frames(vec![keep]);
+                        st.set(i, || vec![seq.last().unwrap().clone()]);
                         Ok((out, oh, ow))
                     }
                     None => {
-                        st.v[i] = Cache::Frames(y.clone());
+                        st.set(i, || y.clone());
                         Ok((y, oh, ow))
                     }
                 }
@@ -648,15 +676,22 @@ impl Layer {
                         st.v[i] = Cache::Rep;
                     } else {
                         let prev = st.frames(i);
-                        let mut keep = tail2(&x, prev.as_deref());
-                        if keep.len() < 2 && prev.is_none() {
-                            keep.insert(0, o.put(&vec![0f32; h * w * tc.cin], tc.cin)?);
-                        }
+                        let keep = if st.keep {
+                            let mut keep = tail2(&x, prev.as_deref());
+                            if keep.len() < 2 && prev.is_none() {
+                                keep.insert(0, o.put(&vec![0f32; h * w * tc.cin], tc.cin)?);
+                            }
+                            Some(keep)
+                        } else {
+                            None
+                        };
                         let mut out = Vec::with_capacity(2 * x.len());
                         for taps in tc.taps(&x, prev.as_deref()) {
                             out.extend(o.conv_halves(&tc.conv, &taps, h, w)?);
                         }
-                        st.v[i] = Cache::Frames(keep);
+                        if let Some(keep) = keep {
+                            st.v[i] = Cache::Frames(keep);
+                        }
                         x = out;
                     }
                 }
@@ -672,11 +707,11 @@ impl Layer {
 
 /// `AvgDown3D` / `DupUp3D`: the parameter-free shortcuts of the down / up blocks.
 #[derive(Clone, Copy, Debug)]
-struct Fold {
-    cin: usize,
-    cout: usize,
-    ft: usize,
-    fs: usize,
+pub(crate) struct Fold {
+    pub(crate) cin: usize,
+    pub(crate) cout: usize,
+    pub(crate) ft: usize,
+    pub(crate) fs: usize,
 }
 
 impl Fold {
@@ -773,11 +808,8 @@ impl Block {
         down: bool,
         first: bool,
     ) -> Result<(Vec<O::F>, usize, usize)> {
-        let sc = match self.fold {
-            Some(fold) => {
-                let hx = x.iter().map(|f| o.host(f, h * w, self.cin)).collect::<Result<Vec<_>>>()?;
-                Some(if down { fold.down(&hx, h, w) } else { fold.up(&hx, h, w, first) })
-            }
+        let sc = match &self.fold {
+            Some(fold) => Some(o.fold(fold, &x, h, w, down, first)?),
             None => None,
         };
         let (mut x, mut h, mut w) = (x, h, w);
@@ -789,14 +821,7 @@ impl Block {
             if sc.len() != x.len() {
                 bail!("a block's shortcut gives {} frames for {}", sc.len(), x.len());
             }
-            x = x
-                .iter()
-                .zip(&sc)
-                .map(|(a, b)| {
-                    let b = o.put(b, c)?;
-                    o.add(a, &b, h * w, c)
-                })
-                .collect::<Result<Vec<_>>>()?;
+            x = x.iter().zip(&sc).map(|(a, b)| o.add(a, b, h * w, c)).collect::<Result<Vec<_>>>()?;
         }
         Ok((x, h, w))
     }
@@ -882,6 +907,90 @@ pub(crate) fn unpatchify(x: &[f32], h: usize, w: usize, c: usize) -> Frame {
     y
 }
 
+/// Latent pixels a side of a tile of the tiled decode (diffusers' `tile_sample_min_height` 256
+/// over the 16x compression).
+pub const TILE: usize = 16;
+/// Latent pixels between the tiles' corners (`tile_sample_stride_height` 192 over 16).
+pub const TILE_STRIDE: usize = 12;
+/// [`Tiling::Auto`] tiles once a latent frame decodes to more output pixels than this (all its
+/// frames: four after the first): a 1088x1920 image decodes untiled, the frames of a clip of it
+/// in tiles.
+pub const AUTO_PIXELS: usize = 1088 * 1920;
+
+/// Whether [`WanVae::decode`] tiles the frames in space (an approximation: the tiles are
+/// decoded alone, their overlaps blended; memory is a tile's activations and the clip's output).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Tiling {
+    /// Above [`AUTO_PIXELS`] output pixels per latent frame.
+    #[default]
+    Auto,
+    /// Never (the reference's decode).
+    Off,
+    /// Whenever the latents are larger than a tile.
+    On,
+}
+
+impl Tiling {
+    /// `OXINFER_MAGI2_WAN_TILING` (`on`, `off`; else [`Tiling::Auto`]): what [`WanVae::load`]
+    /// sets.
+    pub fn from_env() -> Self {
+        match std::env::var("OXINFER_MAGI2_WAN_TILING").as_deref() {
+            Ok("on" | "1") => Tiling::On,
+            Ok("off" | "0") => Tiling::Off,
+            _ => Tiling::Auto,
+        }
+    }
+}
+
+/// A decoded tile: patchified frames `[h * w, 12]`.
+struct Tile {
+    h: usize,
+    w: usize,
+    frames: Vec<Frame>,
+}
+
+impl Tile {
+    /// Linear weights of row / column `y` of an overlap of `e` (`1 - y / e` for the other tile's,
+    /// `y / e` for this one's, as PyTorch scales a float32 tensor by a Python float).
+    fn ramp(y: usize, e: usize) -> (f32, f32) {
+        let r = y as f64 / e as f64;
+        ((1.0 - r) as f32, r as f32)
+    }
+
+    /// diffusers' `blend_v`: this tile's first `e` rows blended with the last `e` of `a`, the
+    /// tile above.
+    fn blend_v(&mut self, a: &Tile, e: usize) {
+        let e = e.min(a.h).min(self.h);
+        let n = self.w.min(a.w) * 12;
+        for (fr, fa) in self.frames.iter_mut().zip(&a.frames) {
+            for y in 0..e {
+                let (wa, wb) = Self::ramp(y, e);
+                let src = &fa[(a.h - e + y) * a.w * 12..][..n];
+                for (b, &v) in fr[y * self.w * 12..][..n].iter_mut().zip(src) {
+                    *b = v * wa + *b * wb;
+                }
+            }
+        }
+    }
+
+    /// diffusers' `blend_h`: this tile's first `e` columns blended with the last `e` of `a`, the
+    /// tile to the left.
+    fn blend_h(&mut self, a: &Tile, e: usize) {
+        let e = e.min(a.w).min(self.w);
+        for (fr, fa) in self.frames.iter_mut().zip(&a.frames) {
+            for y in 0..self.h.min(a.h) {
+                for x in 0..e {
+                    let (wa, wb) = Self::ramp(x, e);
+                    let src = &fa[(y * a.w + a.w - e + x) * 12..][..12];
+                    for (b, &v) in fr[(y * self.w + x) * 12..][..12].iter_mut().zip(src) {
+                        *b = v * wa + *b * wb;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The Wan2.2 VAE.
 pub struct WanVae {
     /// Latent channels (48).
@@ -895,6 +1004,8 @@ pub struct WanVae {
     dec: Stack,
     /// `conv2`: the latents into the decoder.
     post_quant: Conv,
+    /// Whether the decode tiles the frames in space.
+    pub tiling: Tiling,
 }
 
 /// The number of `{p}.{i}` prefixes present (`{p}.{i}.{probe}` exists).
@@ -1019,6 +1130,7 @@ impl WanVae {
             quant,
             dec,
             post_quant,
+            tiling: Tiling::from_env(),
         };
         vae.check()?;
         Ok(vae)
@@ -1125,6 +1237,17 @@ impl WanVae {
     /// frame), sides multiples of 16, to the normalized posterior mean `[48, 1 + n, h / 16,
     /// w / 16]` (`Wan2_2_VAE.encode`).
     pub fn encode(&self, clip: &Clip) -> Result<Latents> {
+        #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+        if self.enc.is_some()
+            && let Some(r) = dev::encode(self, clip)
+        {
+            return r;
+        }
+        self.encode_on(&mut Host, clip)
+    }
+
+    /// [`Self::encode`] over `o`.
+    pub(crate) fn encode_on<O: Ops>(&self, o: &mut O, clip: &Clip) -> Result<Latents> {
         let (Some(enc), Some(quant)) = (&self.enc, &self.quant) else {
             bail!("the Wan2.2 VAE was loaded without its encoder");
         };
@@ -1138,29 +1261,31 @@ impl WanVae {
             );
         }
         let (h, w) = (clip.h / 2, clip.w / 2);
-        let frames: Vec<Frame> = (0..clip.t).map(|f| patchify(clip.frame(f), clip.h, clip.w, 3)).collect();
-        let mut o = Host;
+        let z = self.z_dim;
         let mut st = Caches::new();
-        let mut out: Vec<Frame> = Vec::new();
+        let mut mus: Vec<Frame> = Vec::new();
         let (mut lh, mut lw) = (0, 0);
         let mut at = 0;
-        while at < frames.len() {
+        while at < clip.t {
             let n = if at == 0 { 1 } else { st_t };
-            let (y, a, b) = enc.forward(&mut o, &frames[at..at + n], &mut st, h, w, at == 0)?;
+            st.keep = at + n < clip.t;
+            let x = (at..at + n)
+                .map(|f| o.put(&patchify(clip.frame(f), clip.h, clip.w, 3), 12))
+                .collect::<Result<Vec<_>>>()?;
+            let (y, a, b) = enc.forward(o, &x, &mut st, h, w, at == 0)?;
+            drop(x);
             (lh, lw) = (a, b);
-            out.extend(y);
+            for f in &y {
+                let (m, _, _) = o.conv(quant, &[Some(f)], lh, lw, 1, false, None)?;
+                let m = o.host(&m, lh * lw, 2 * z)?;
+                mus.push(
+                    m.chunks(2 * z)
+                        .flat_map(|p| p[..z].iter().enumerate().map(|(c, &v)| (v - self.mean[c]) / self.std[c]))
+                        .collect(),
+                );
+            }
             at += n;
         }
-        let z = self.z_dim;
-        let mus: Vec<Frame> = out
-            .iter()
-            .map(|f| {
-                let (m, _, _) = quant.forward(f, lh, lw, 1);
-                m.chunks(2 * z)
-                    .flat_map(|p| p[..z].iter().enumerate().map(|(c, &v)| (v - self.mean[c]) / self.std[c]))
-                    .collect()
-            })
-            .collect();
         Latents::from_frames(&mus, z, lh, lw)
     }
 
@@ -1182,11 +1307,135 @@ impl WanVae {
     /// as soon as its latent frame is decoded: memory is one latent frame's activations (four
     /// output frames) and the causal caches, whatever the length.
     pub fn decode_with(&self, z: &Latents, progress: &mut dyn FnMut(usize, usize), sink: &mut FrameSink) -> Result<()> {
+        #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+        if let Some(r) = dev::decode(self, z, progress, sink) {
+            return r;
+        }
+        self.decode_on(&mut Host, z, progress, sink)
+    }
+
+    /// [`Self::decode_with`] over `o`.
+    pub(crate) fn decode_on<O: Ops>(
+        &self,
+        o: &mut O,
+        z: &Latents,
+        progress: &mut dyn FnMut(usize, usize),
+        sink: &mut FrameSink,
+    ) -> Result<()> {
         if z.c != self.z_dim {
             bail!("the Wan2.2 VAE decodes {} latent channels, got {}", self.z_dim, z.c);
         }
+        if self.tiled(z) {
+            return self.decode_tiled_on(o, z, progress, sink);
+        }
+        self.decode_patches_on(o, z, progress, &mut |t, g, a, b| {
+            let px: Frame = unpatchify(&g, a, b, 3).into_iter().map(|v| v.clamp(-1.0, 1.0)).collect();
+            sink(t, &px, 2 * a, 2 * b)
+        })
+    }
+
+    /// Whether [`Self::decode`] tiles `z` (see [`Tiling`]).
+    pub fn tiled(&self, z: &Latents) -> bool {
+        match self.tiling {
+            Tiling::Off => false,
+            Tiling::On => z.h > TILE || z.w > TILE,
+            Tiling::Auto => {
+                let per = if z.t > 1 { self.scale_t() } else { 1 };
+                let s = self.scale();
+                (z.h > TILE || z.w > TILE) && per * s * z.h * s * z.w > AUTO_PIXELS
+            }
+        }
+    }
+
+    /// The decode of `z` in overlapping tiles of [`TILE`] latent pixels every [`TILE_STRIDE`]
+    /// (diffusers' `AutoencoderKLWan.tiled_decode`): each tile decoded alone over the whole clip,
+    /// blended into the tile above and the one to its left (in place, in raster order) over
+    /// their overlap with linear ramps, its first `TILE_STRIDE` latent pixels' worth kept; the
+    /// patchified output is then unpatchified and clamped. Holds the clip's output.
+    fn decode_tiled_on<O: Ops>(&self, o: &mut O, z: &Latents, progress: &mut dyn FnMut(usize, usize), sink: &mut FrameSink) -> Result<()> {
+        let s = self.scale() / 2;
+        let (tp, sp) = (TILE * s, TILE_STRIDE * s);
+        let (oh, ow) = (z.h * s, z.w * s);
+        let nfr = (z.t - 1) * self.scale_t() + 1;
+        let rows: Vec<usize> = (0..z.h).step_by(TILE_STRIDE).collect();
+        let cols: Vec<usize> = (0..z.w).step_by(TILE_STRIDE).collect();
+        let total = rows.len() * cols.len() * z.t;
+        let mut out = vec![0f32; nfr * oh * ow * 12];
+        let mut above: Vec<Tile> = Vec::new();
+        let mut done = 0;
+        for &i in &rows {
+            let mut row: Vec<Tile> = Vec::with_capacity(cols.len());
+            for (cj, &j) in cols.iter().enumerate() {
+                let (th, tw) = (TILE.min(z.h - i), TILE.min(z.w - j));
+                let mut data = vec![0f32; z.c * z.t * th * tw];
+                for c in 0..z.c {
+                    for f in 0..z.t {
+                        for y in 0..th {
+                            let src = ((c * z.t + f) * z.h + i + y) * z.w + j;
+                            let dst = ((c * z.t + f) * th + y) * tw;
+                            data[dst..dst + tw].copy_from_slice(&z.data[src..src + tw]);
+                        }
+                    }
+                }
+                let sub = Latents::new(z.c, z.t, th, tw, data)?;
+                let mut tile = Tile {
+                    h: th * s,
+                    w: tw * s,
+                    frames: Vec::with_capacity(nfr),
+                };
+                self.decode_patches_on(
+                    o,
+                    &sub,
+                    &mut |_, _| {
+                        done += 1;
+                        progress(done, total);
+                    },
+                    &mut |_, g, _, _| {
+                        tile.frames.push(g);
+                        Ok(())
+                    },
+                )?;
+                if tile.frames.len() != nfr {
+                    bail!("a tile of the Wan2.2 decode gave {} frames, expected {nfr}", tile.frames.len());
+                }
+                if let Some(a) = above.get(cj) {
+                    tile.blend_v(a, tp - sp);
+                }
+                if let Some(a) = row.last() {
+                    tile.blend_h(a, tp - sp);
+                }
+                let (kh, kw) = (sp.min(tile.h).min(oh - i * s), sp.min(tile.w).min(ow - j * s));
+                for (f, fr) in tile.frames.iter().enumerate() {
+                    for y in 0..kh {
+                        let dst = ((f * oh + i * s + y) * ow + j * s) * 12;
+                        out[dst..dst + kw * 12].copy_from_slice(&fr[y * tile.w * 12..(y * tile.w + kw) * 12]);
+                    }
+                }
+                row.push(tile);
+            }
+            above = row;
+        }
+        drop(above);
+        for f in 0..nfr {
+            let px: Frame = unpatchify(&out[f * oh * ow * 12..(f + 1) * oh * ow * 12], oh, ow, 3)
+                .into_iter()
+                .map(|v| v.clamp(-1.0, 1.0))
+                .collect();
+            sink(f, &px, 2 * oh, 2 * ow)?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::decode_on`] untiled, before the unpatchify: `sink` gets the patchified frames
+    /// (`[a * b, 12]`, `a`, `b`).
+    fn decode_patches_on<O: Ops>(
+        &self,
+        o: &mut O,
+        z: &Latents,
+        progress: &mut dyn FnMut(usize, usize),
+        sink: &mut dyn FnMut(usize, Frame, usize, usize) -> Result<()>,
+    ) -> Result<()> {
         let (h, w) = (z.h, z.w);
-        let mut o = Host;
         let mut st = Caches::new();
         let mut t = 0;
         for f in 0..z.t {
@@ -1195,16 +1444,268 @@ impl WanVae {
                 let c = i % z.c;
                 *v = *v * self.std[c] + self.mean[c];
             }
-            let (x, _, _) = self.post_quant.forward(&x, h, w, 1);
-            let (y, a, b) = self.dec.forward(&mut o, &[x], &mut st, h, w, f == 0)?;
+            let x = o.put(&x, z.c)?;
+            let (x, _, _) = o.conv(&self.post_quant, &[Some(&x)], h, w, 1, false, None)?;
+            st.keep = f + 1 < z.t;
+            let (y, a, b) = self.dec.forward(o, &[x], &mut st, h, w, f == 0)?;
             for g in y {
-                let px: Frame = unpatchify(&g, a, b, 3).into_iter().map(|v| v.clamp(-1.0, 1.0)).collect();
-                sink(t, &px, 2 * a, 2 * b)?;
+                sink(t, o.host(&g, a * b, 12)?, a, b)?;
                 t += 1;
             }
             progress(f + 1, z.t);
         }
         Ok(())
+    }
+}
+
+#[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+pub(crate) mod dev {
+    //! The layers over [`crate::cuda_vae`]'s device frames: [`WanVae::encode_on`] /
+    //! [`WanVae::decode_on`] (and [`super::super::turbo_vaed`]'s decode) as one pass on the card.
+    use super::*;
+    use crate::cuda_vae::{DFrame, Engine, Out, Pass};
+
+    /// `OXINFER_MAGI2_VAE_GPU=0` keeps MAGI-2's video VAEs on the host.
+    const OFF: &str = "OXINFER_MAGI2_VAE_GPU";
+
+    /// The engine both video VAEs share (None: no CUDA backend, or switched off).
+    pub(crate) fn engine() -> Option<&'static Engine> {
+        static ENGINE: std::sync::OnceLock<Option<Engine>> = std::sync::OnceLock::new();
+        // (Nothing active, or inside `gpu::on_cpu`: the host, without deciding the engine.)
+        crate::gpu::active()?;
+        ENGINE.get_or_init(|| Engine::new(OFF)).as_ref()
+    }
+
+    pub(super) fn encode(v: &WanVae, clip: &Clip) -> Option<Result<Latents>> {
+        let e = engine()?;
+        e.pass(|p| {
+            p.split_rows();
+            v.encode_on(&mut Dev(p), clip)
+        })
+        .map(Ok)
+    }
+
+    pub(super) fn decode(v: &WanVae, z: &Latents, progress: &mut dyn FnMut(usize, usize), sink: &mut FrameSink) -> Option<Result<()>> {
+        let e = engine()?;
+        streamed(e, sink, "the Wan2.2 decode", |p, sink| {
+            p.split_rows();
+            v.decode_on(&mut Dev(p), z, progress, sink)
+        })
+    }
+
+    /// A pass `f` handing frames to `sink`. A sink error is the caller's, not the device's: it
+    /// ends the pass and is returned; so does a device failure once frames went out (the host
+    /// would hand them over again). None: the pass declined before any frame (the host runs).
+    pub(crate) fn streamed(
+        e: &Engine,
+        sink: &mut FrameSink,
+        what: &str,
+        f: impl FnOnce(&mut Pass, &mut FrameSink) -> Result<()>,
+    ) -> Option<Result<()>> {
+        let (mut failed, mut sent) = (None, 0);
+        let r = e.pass(|p| {
+            f(p, &mut |i, fr, h, w| {
+                sent += 1;
+                sink(i, fr, h, w).inspect_err(|e| failed = Some(format!("{e:#}")))
+            })
+        });
+        match (r, failed) {
+            (_, Some(e)) => Some(Err(anyhow::anyhow!(e))),
+            (Some(()), None) => Some(Ok(())),
+            (None, None) if sent > 0 => Some(Err(anyhow::anyhow!("{what}: the device pass failed after {sent} frames"))),
+            (None, None) => None,
+        }
+    }
+
+    pub(crate) struct Dev<'a, 'p, 's>(pub(crate) &'a mut Pass<'p, 's>);
+
+    impl<'p> Ops for Dev<'_, 'p, '_> {
+        type F = DFrame<'p>;
+
+        fn conv(
+            &mut self,
+            c: &Conv,
+            taps: &[Option<&DFrame<'p>>],
+            h: usize,
+            w: usize,
+            stride: usize,
+            up: bool,
+            add: Option<&DFrame<'p>>,
+        ) -> Result<(DFrame<'p>, usize, usize)> {
+            self.0.conv(c, taps, h, w, stride, up, add, Out::Frame)
+        }
+
+        fn conv_halves(&mut self, c: &Conv, taps: &[Option<&DFrame<'p>>], h: usize, w: usize) -> Result<[DFrame<'p>; 2]> {
+            let (y, _, _) = self.0.conv(c, taps, h, w, 1, false, None, Out::Halves)?;
+            Ok([y.half(0), y.half(1)])
+        }
+
+        fn norm(&mut self, n: &Norm, x: &DFrame<'p>, npix: usize) -> Result<DFrame<'p>> {
+            let act = match n.act {
+                Act::None => 0,
+                Act::Silu => 1,
+                Act::Relu => 2,
+            };
+            self.0.rms_eps(&n.g, x, npix, n.eps2, act)
+        }
+
+        fn host(&mut self, x: &DFrame<'p>, npix: usize, c: usize) -> Result<Frame> {
+            self.0.download(x, npix, c)
+        }
+
+        fn put(&mut self, x: &[f32], c: usize) -> Result<DFrame<'p>> {
+            self.0.upload(x, c)
+        }
+
+        fn add(&mut self, a: &DFrame<'p>, b: &DFrame<'p>, npix: usize, _c: usize) -> Result<DFrame<'p>> {
+            self.0.add(a, b, npix)
+        }
+
+        fn fold(&mut self, f: &Fold, x: &[DFrame<'p>], h: usize, w: usize, down: bool, first: bool) -> Result<Vec<DFrame<'p>>> {
+            let Fold { cin, cout, ft, fs } = *f;
+            if down {
+                // (As `Fold::down`: zero frames in front up to a multiple of `ft`.)
+                let pad = (ft - x.len() % ft) % ft;
+                (0..(x.len() + pad) / ft)
+                    .map(|t| {
+                        let at = |a: usize| {
+                            if a < ft {
+                                (t * ft + a).checked_sub(pad).map(|i| &x[i])
+                            } else {
+                                None
+                            }
+                        };
+                        self.0.fold_down([at(0), at(1)], h, w, cin, cout, ft, fs)
+                    })
+                    .collect()
+            } else {
+                let mut out = Vec::with_capacity(x.len() * ft);
+                for (i, fr) in x.iter().enumerate() {
+                    for a in 0..ft {
+                        if first && i == 0 && a + 1 < ft {
+                            continue;
+                        }
+                        out.push(self.0.fold_up(fr, h, w, cin, cout, ft, fs, a)?);
+                    }
+                }
+                Ok(out)
+            }
+        }
+
+        fn attn(&mut self, a: &Attn, x: &DFrame<'p>, h: usize, w: usize) -> Result<DFrame<'p>> {
+            let n = h * w;
+            let xn = self.norm(&a.norm, x, n)?;
+            let (qkv, _, _) = self.0.conv(&a.qkv, &[Some(&xn)], h, w, 1, false, None, Out::Frame)?;
+            drop(xn);
+            let o = self.0.attention(&qkv, n, a.c)?;
+            drop(qkv);
+            Ok(self.0.conv(&a.proj, &[Some(&o)], h, w, 1, false, Some(x), Out::Frame)?.0)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::super::tests::{clip_of, close, input, reference, tiny, wave};
+        use super::*;
+        use crate::cuda::CudaBackend;
+
+        /// A float32 convolution (weights not float16 exactly: `vconv_h3`, weights and inputs as
+        /// two halves each) of three frames, one of them zeros, against a float64 sum: about
+        /// float32's own error.
+        #[test]
+        fn float32_weights_on_the_tensor_cores() {
+            let Ok(be) = CudaBackend::new(0) else { return };
+            let e = Engine::build(&be).unwrap();
+            let (cin, cout, k, h, w) = (40, 70, 3, 9, 13);
+            let mut rng = crate::sd::ops::Rng::new(3);
+            let wt: Vec<f32> = rng.normals(cout * 3 * cin * k * k).iter().map(|v| v * 0.05).collect();
+            let bias: Vec<f32> = rng.normals(cout).iter().map(|v| v * 0.1).collect();
+            let conv = Conv::from_kernel_exact(&wt, cout, 3 * cin, k, Some(bias.clone()), true).unwrap();
+            // (Without an active accelerator at load the layer keeps only its bf16 pair, whose sum
+            // the device then takes: about 17 bits, not float16 exactly. The sum is the reference.)
+            let bf = |v: f32| f32::from_bits((crate::sd::ops::f32_to_bf16(v) as u32) << 16);
+            let wt: Vec<f32> = wt.iter().map(|&v| bf(v) + bf(v - bf(v))).collect();
+            let x: Vec<Frame> = (0..2).map(|_| rng.normals(h * w * cin)).collect();
+            let taps = [None, Some(&x[0]), Some(&x[1])];
+            let mut want = vec![0f64; h * w * cout];
+            for (p, o) in (0..h * w).flat_map(|p| (0..cout).map(move |o| (p, o))) {
+                let (py, px) = (p / w, p % w);
+                let mut acc = bias[o] as f64;
+                for (j, tap) in taps.iter().enumerate() {
+                    let Some(f) = tap else { continue };
+                    for (ky, kx) in (0..k).flat_map(|a| (0..k).map(move |b| (a, b))) {
+                        let (iy, ix) = (py as isize + ky as isize - 1, px as isize + kx as isize - 1);
+                        if iy < 0 || ix < 0 || iy >= h as isize || ix >= w as isize {
+                            continue;
+                        }
+                        for c in 0..cin {
+                            let wv = wt[((o * 3 * cin + j * cin + c) * k + ky) * k + kx] as f64;
+                            acc += wv * f[(iy as usize * w + ix as usize) * cin + c] as f64;
+                        }
+                    }
+                }
+                want[p * cout + o] = acc;
+            }
+            let err = |y: &[f32]| y.iter().zip(&want).map(|(&a, &b)| (a as f64 - b).abs()).fold(0f64, f64::max);
+            let scale = want.iter().fold(0f64, |m, v| m.max(v.abs()));
+            let (host, _, _) = Host.conv(&conv, &taps, h, w, 1, false, None).unwrap();
+            let dev = e
+                .pass(|p| {
+                    p.split_rows();
+                    let mut d = Dev(p);
+                    let xs = x.iter().map(|f| d.put(f, cin)).collect::<Result<Vec<_>>>()?;
+                    let (y, _, _) = d.conv(&conv, &[None, Some(&xs[0]), Some(&xs[1])], h, w, 1, false, None)?;
+                    d.host(&y, h * w, cout)
+                })
+                .expect("the engine declined");
+            let (eh, ed) = (err(&host) / scale, err(&dev) / scale);
+            eprintln!("float32 convolution: device {ed:.2e}, host {eh:.2e} of the largest |value| {scale:.2e}");
+            assert!(ed < 1e-6, "device {ed:.2e}");
+        }
+
+        /// The device pass against the host and the reference on the tiny VAE (skipped without
+        /// an NVIDIA GPU): the 9- and 1-frame encodes, a 3-latent-frame decode.
+        #[test]
+        fn device_matches_host() {
+            let Ok(be) = CudaBackend::new(0) else { return };
+            let e = Engine::build(&be).unwrap();
+            let vae = tiny();
+            for t in [9, 1] {
+                let clip = input(t, 32, 48);
+                let host = vae.encode_on(&mut Host, &clip).unwrap();
+                let dev = e
+                    .pass(|p| {
+                        p.split_rows();
+                        vae.encode_on(&mut Dev(p), &clip)
+                    })
+                    .expect("the engine declined");
+                close(&format!("device encode of {t} frames vs the host"), &dev.data, &host.data, 1e-5);
+                let (want, _) = reference(if t == 9 { "wan_enc_video" } else { "wan_enc_image" });
+                close(&format!("device encode of {t} frames"), &dev.data, &want, 1e-5);
+            }
+            let z = Latents::new(4, 3, 1, 2, wave(4 * 3 * 2, 5).iter().map(|v| v * 2.0).collect()).unwrap();
+            let mut host = Vec::new();
+            vae.decode_on(&mut Host, &z, &mut |_, _| {}, &mut |_, f, _, _| {
+                host.extend_from_slice(f);
+                Ok(())
+            })
+            .unwrap();
+            let dev = e
+                .pass(|p| {
+                    p.split_rows();
+                    let mut out = Vec::new();
+                    vae.decode_on(&mut Dev(p), &z, &mut |_, _| {}, &mut |_, f, _, _| {
+                        out.extend_from_slice(f);
+                        Ok(())
+                    })?;
+                    Ok(out)
+                })
+                .expect("the engine declined");
+            // (The host's own difference to the reference, 2.9e-5, is of the same order.)
+            close("device decode of 3 latent frames vs the host", &dev, &host, 1e-4);
+            let (want, shape) = reference("wan_dec");
+            close("device decode of 3 latent frames", &dev, &clip_of(&want, &shape), 1e-4);
+        }
     }
 }
 
@@ -1259,7 +1760,7 @@ pub(crate) mod tests {
         out
     }
 
-    fn tiny() -> WanVae {
+    pub(crate) fn tiny() -> WanVae {
         let mut vae = WanVae::load(&data().join("wan22_tiny.pth"), true).unwrap();
         vae.mean = MEAN[..4].to_vec();
         vae.std = STD[..4].to_vec();
@@ -1267,7 +1768,7 @@ pub(crate) mod tests {
     }
 
     /// `[3, t, h, w]` from the wave as a clip.
-    fn input(t: usize, h: usize, w: usize) -> Clip {
+    pub(crate) fn input(t: usize, h: usize, w: usize) -> Clip {
         let v = wave(3 * t * h * w, 11);
         Clip::new(t, h, w, clip_of(&v, &[3, t, h, w])).unwrap()
     }
@@ -1299,6 +1800,60 @@ pub(crate) mod tests {
         assert_eq!([3, clip.t, clip.h, clip.w], shape[..]);
         // (Spread over every frame, 1e-6 to 3e-5: the deeper decoder's float32 sums.)
         close("wan_dec", &clip.data, &clip_of(&want, &shape), 1e-4);
+    }
+
+    /// The tiled decode: latents within a tile decode as untiled; past the first tile's own
+    /// region the tiles blend; the part only the first tile covers is that tile decoded alone.
+    #[test]
+    fn tiles_follow_diffusers() {
+        let mut vae = tiny();
+        let small = Latents::new(4, 2, 3, 5, wave(4 * 2 * 15, 7).iter().map(|v| v * 2.0).collect()).unwrap();
+        let plain = vae.decode(&small, &mut |_, _| {}).unwrap();
+        vae.tiling = Tiling::On;
+        assert!(!vae.tiled(&small));
+        assert_eq!(vae.decode(&small, &mut |_, _| {}).unwrap(), plain);
+        let (t, h, w) = (2, 20, 14);
+        let z = Latents::new(4, t, h, w, wave(4 * t * h * w, 3).iter().map(|v| v * 2.0).collect()).unwrap();
+        assert!(vae.tiled(&z));
+        let mut steps = 0;
+        let tiled = vae.decode(&z, &mut |d, n| (steps, _) = (d, n)).unwrap();
+        // Tiles at rows 0, 12 and columns 0, 12: four tiles of two latent frames.
+        assert_eq!(steps, 8);
+        assert_eq!((tiled.t, tiled.h, tiled.w), (5, 16 * h, 16 * w));
+        vae.tiling = Tiling::Off;
+        let whole = vae.decode(&z, &mut |_, _| {}).unwrap();
+        let mut corner = vec![0f32; 4 * t * TILE * w];
+        for c in 0..4 {
+            for f in 0..t {
+                for y in 0..TILE {
+                    let src = ((c * t + f) * h + y) * w;
+                    let dst = ((c * t + f) * TILE + y) * w;
+                    corner[dst..dst + w].copy_from_slice(&z.data[src..src + w]);
+                }
+            }
+        }
+        let first = vae.decode(&Latents::new(4, t, TILE, w, corner).unwrap(), &mut |_, _| {}).unwrap();
+        // Output pixels 0 .. 2 * 96 on either side are the first tile's alone.
+        let k = 16 * TILE_STRIDE;
+        let (mut diff, mut seam) = (0f32, 0f32);
+        for f in 0..tiled.t {
+            for y in 0..tiled.h {
+                for x in 0..tiled.w {
+                    for ch in 0..3 {
+                        let at = ((f * tiled.h + y) * tiled.w + x) * 3 + ch;
+                        if y < k && x < k {
+                            assert_eq!(tiled.data[at], first.data[((f * first.h + y) * first.w + x) * 3 + ch]);
+                        }
+                        diff = diff.max((tiled.data[at] - whole.data[at]).abs());
+                        if y >= k || x >= k {
+                            seam = seam.max((tiled.data[at] - whole.data[at]).abs());
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("tiled vs untiled: max |diff| {diff:.3e}, {seam:.3e} past the first tile's own part");
+        assert!(diff > 0.0 && diff <= 2.0);
     }
 
     #[test]

@@ -118,6 +118,7 @@ struct VConvHP {
     ow: u32,
     npix: u32,
     cout: u32,
+    wl: u64,
 }
 
 /// A convolution's weights on the device: rows of `taps * cin` values (`cin`: the layer's
@@ -127,6 +128,8 @@ struct VConvHP {
 #[derive(Clone, Copy)]
 struct DConv {
     w: u64,
+    /// The second halves of float32 weights as two (`vconv_h3`; 0: none).
+    wl: u64,
     half: bool,
     winv: f32,
     bias: u64,
@@ -151,11 +154,19 @@ pub(crate) struct Engine {
     conv_h: F,
     /// `vconv_h1`: the activations as one half each.
     conv_h1: F,
+    /// `vconv_h3`: float32 weights as two halves (passes with [`Pass::split_rows`]).
+    conv_h3: F,
     max: F,
     rms: F,
     gn_part: F,
     gn_fin: F,
     gn: F,
+    /// `magi2::wan_vae`'s: frame sums, `AvgDown3D` / `DupUp3D`, the attention's pieces.
+    add: F,
+    fold_down: F,
+    fold_up: F,
+    qkv_part: F,
+    softmax: F,
     /// Float32 products only.
     f32_only: bool,
     /// One product a step (`OXINFER_VAE_GPU_HALF=1`): the activations rounded to half instead
@@ -289,7 +300,10 @@ impl Engine {
             Ok(f)
         };
         let (conv, conv_h, conv_h1, max, rms) = (get("vconv")?, get("vconv_h")?, get("vconv_h1")?, get("vmax")?, get("vrms")?);
+        let conv_h3 = get("vconv_h3")?;
         let (gn_part, gn_fin, gn) = (get("vgn_part")?, get("vgn_fin")?, get("vgn")?);
+        let (add, fold_down, fold_up) = (get("vadd")?, get("vfold_down")?, get("vfold_up")?);
+        let (qkv_part, softmax) = (get("vqkv_part")?, get("vsoftmax")?);
         let mut stream = std::ptr::null_mut();
         if unsafe { x.cuStreamCreate(&mut stream, 1) } != 0 {
             bail!("cuStreamCreate failed");
@@ -302,11 +316,17 @@ impl Engine {
             conv,
             conv_h,
             conv_h1,
+            conv_h3,
             max,
             rms,
             gn_part,
             gn_fin,
             gn,
+            add,
+            fold_down,
+            fold_up,
+            qkv_part,
+            softmax,
             f32_only: std::env::var("OXINFER_VAE_GPU_F32").is_ok_and(|v| v != "0"),
             one_product: std::env::var("OXINFER_VAE_GPU_HALF").is_ok_and(|v| v != "0"),
             state: Mutex::new(State::default()),
@@ -362,6 +382,7 @@ impl Engine {
                 e: self,
                 pool: &pool,
                 st: &mut st,
+                split_rows: false,
             };
             f(&mut p)
         };
@@ -387,6 +408,8 @@ pub(crate) struct Pass<'p, 's> {
     e: &'p Engine,
     pool: &'p Pool,
     st: &'s mut State,
+    /// [`Pass::conv`] takes a split float32 layer's float32 rows ([`Self::split_rows`]).
+    split_rows: bool,
 }
 
 impl<'p> Pass<'p, '_> {
@@ -570,14 +593,39 @@ impl<'p> Pass<'p, '_> {
                 }
             });
         }
-        let half = !self.e.f32_only && exact.into_inner();
-        if !half && !self.e.f32_only {
+        let mut half = !self.e.f32_only && exact.into_inner();
+        // A pass of float32 layers ([`Self::split_rows`]): their weights as two halves each,
+        // `hi + lo 2^-11` (22 bits; three products a step).
+        let mut wl = 0;
+        if !half && !self.e.f32_only && self.split_rows {
+            let mut lo = vec![0u16; w.len()];
+            {
+                let out = lo.as_mut_ptr() as usize;
+                let (w, hs) = (&w, &halves);
+                crate::pool::run(n_rows, &|r| {
+                    // SAFETY: row r of `lo` belongs to this task alone.
+                    let dst = unsafe { std::slice::from_raw_parts_mut((out as *mut u16).add(r * row_len), row_len) };
+                    for ((l, &v), &h) in dst
+                        .iter_mut()
+                        .zip(&w[r * row_len..(r + 1) * row_len])
+                        .zip(&hs[r * row_len..(r + 1) * row_len])
+                    {
+                        *l = half::f16::from_f32((v * f - half::f16::from_bits(h).to_f32()) * 2048.0).to_bits();
+                    }
+                });
+            }
+            // SAFETY: plain numeric slices.
+            let bytes = unsafe { std::slice::from_raw_parts(lo.as_ptr() as *const u8, lo.len() * 2) };
+            wl = self.e.keep_bytes(self.st, bytes)?;
+            half = true;
+        } else if !half && !self.e.f32_only {
             debug(&format!(
                 "a {}x{} kernel of {} -> {} channels is not float16: float32 products",
                 c.k, c.k, cin, c.cout
             ));
         }
         let d = DConv {
+            wl,
             w: if half {
                 // SAFETY: plain numeric slices.
                 let bytes = unsafe { std::slice::from_raw_parts(halves.as_ptr() as *const u8, halves.len() * 2) };
@@ -628,13 +676,14 @@ impl<'p> Pass<'p, '_> {
         add: Option<&DFrame<'p>>,
         out: Out,
     ) -> Result<(DFrame<'p>, usize, usize)> {
+        let split = self.split_rows;
         let k = Kern {
             key: c as *const Conv as usize,
             k: c.k,
             cin: c.cin,
             cout: c.cout,
             pads,
-            rows: &|| c.rows_f32(),
+            rows: &|| if split { c.rows_f32_exact() } else { c.rows_f32() },
         };
         self.conv_kern(&k, taps, h, w, stride, up, add, out)
     }
@@ -747,8 +796,15 @@ impl<'p> Pass<'p, '_> {
             ow: p.ow,
             npix: p.npix,
             cout: p.cout,
+            wl: d.wl,
         };
-        let f = if self.e.one_product { self.e.conv_h1 } else { self.e.conv_h };
+        let f = if d.wl != 0 {
+            self.e.conv_h3
+        } else if self.e.one_product {
+            self.e.conv_h1
+        } else {
+            self.e.conv_h
+        };
         self.go(f, grid, 128, &mut [&p as *const _ as *mut c_void])?;
         Ok((y, oh, ow))
     }
@@ -886,5 +942,182 @@ impl<'p> Pass<'p, '_> {
         ];
         self.go(self.e.rms, (npix.div_ceil(8) as u32, 1), 256, &mut args)?;
         Ok(y)
+    }
+    /// From now on in this pass, a split float32 layer's convolutions take its float32 rows (the
+    /// float32 kernel, for weights that are not float16 exactly) instead of declining the pass.
+    pub(crate) fn split_rows(&mut self) {
+        self.split_rows = true;
+    }
+
+    fn launch_flat(&self, f: F, n: usize, args: &mut [*mut c_void]) -> Result<()> {
+        self.go(f, (n.div_ceil(256) as u32, 1), 256, args)
+    }
+
+    /// `a + b`, two frames of one layout.
+    pub(crate) fn add(&mut self, a: &DFrame<'p>, b: &DFrame<'p>, npix: usize) -> Result<DFrame<'p>> {
+        if a.off != 0 || b.off != 0 || a.stride != b.stride {
+            bail!("a sum of frames of different layouts");
+        }
+        let n = (npix * a.stride) as u64;
+        let y = self.alloc(n as usize, a.stride)?;
+        let mut args = [
+            &a.buf.p as *const _ as *mut c_void,
+            &b.buf.p as *const _ as *mut c_void,
+            &y.buf.p as *const _ as *mut c_void,
+            &n as *const _ as *mut c_void,
+        ];
+        self.launch_flat(self.e.add, n as usize, &mut args)?;
+        Ok(y)
+    }
+
+    /// `AvgDown3D` of one output frame (`magi2::wan_vae`): `x` the `ft` input frames folded in
+    /// (`None`: a zero frame), each `h` x `w` of `cin` channels, folded `fs` x `fs` in space into
+    /// `cout` channels.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fold_down(
+        &mut self,
+        x: [Option<&DFrame<'p>>; 2],
+        h: usize,
+        w: usize,
+        cin: usize,
+        cout: usize,
+        ft: usize,
+        fs: usize,
+    ) -> Result<DFrame<'p>> {
+        let xs = cin.next_multiple_of(32);
+        if x.iter().flatten().any(|f| f.off != 0 || f.stride != xs) || ft > 2 || ft == 0 || fs == 0 {
+            bail!("an AvgDown3D of another layout");
+        }
+        let (oh, ow, ys) = (h / fs, w / fs, cout.next_multiple_of(32));
+        let y = self.alloc(oh * ow * ys, ys)?;
+        let p = |i: usize| x[i].map_or(0u64, |f| f.buf.p);
+        let (x0, x1) = (p(0), p(1));
+        let v: [u32; 9] = [
+            w as u32,
+            xs as u32,
+            cin as u32,
+            cout as u32,
+            ys as u32,
+            ft as u32,
+            fs as u32,
+            ow as u32,
+            (oh * ow) as u32,
+        ];
+        let mut args: Vec<*mut c_void> = vec![
+            &x0 as *const _ as *mut c_void,
+            &x1 as *const _ as *mut c_void,
+            &y.buf.p as *const _ as *mut c_void,
+        ];
+        args.extend(v.iter().map(|a| a as *const _ as *mut c_void));
+        self.launch_flat(self.e.fold_down, oh * ow * ys, &mut args)?;
+        Ok(y)
+    }
+
+    /// `DupUp3D` (`magi2::wan_vae`): output frame `a` of the `ft` that input frame `x` (`h` x
+    /// `w`, `cin` channels) unfolds to, `fs` x `fs` times larger, `cout` channels.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fold_up(
+        &mut self,
+        x: &DFrame<'p>,
+        h: usize,
+        w: usize,
+        cin: usize,
+        cout: usize,
+        ft: usize,
+        fs: usize,
+        a: usize,
+    ) -> Result<DFrame<'p>> {
+        let xs = cin.next_multiple_of(32);
+        if x.off != 0 || x.stride != xs || a >= ft || fs == 0 {
+            bail!("a DupUp3D of another layout");
+        }
+        let (oh, ow, ys) = (h * fs, w * fs, cout.next_multiple_of(32));
+        let rep = cout * ft * fs * fs / cin;
+        let y = self.alloc(oh * ow * ys, ys)?;
+        let v: [u32; 10] = [
+            w as u32,
+            xs as u32,
+            cout as u32,
+            ys as u32,
+            ft as u32,
+            fs as u32,
+            rep as u32,
+            a as u32,
+            ow as u32,
+            (oh * ow) as u32,
+        ];
+        let mut args: Vec<*mut c_void> = vec![&x.buf.p as *const _ as *mut c_void, &y.buf.p as *const _ as *mut c_void];
+        args.extend(v.iter().map(|a| a as *const _ as *mut c_void));
+        self.launch_flat(self.e.fold_up, oh * ow * ys, &mut args)?;
+        Ok(y)
+    }
+
+    /// `[n][cols]` float32 product `y = x w^T` on the float32 kernel: `x` `[n][cin]` (`cin` a
+    /// multiple of 32), `w` `[rows][cin]` (`rows` a multiple of 64 covering `cols`), `zeros` a
+    /// bias of at least `cols` zeros.
+    fn gemm(&mut self, x: &DFrame<'p>, n: usize, cin: usize, w: u64, cols: usize, zeros: u64) -> Result<DFrame<'p>> {
+        let y = self.alloc(n * cols, cols)?;
+        let p = VConvP {
+            x: [x.buf.p, 0, 0],
+            w,
+            bias: zeros,
+            add: 0,
+            y: y.buf.p,
+            h: 1,
+            wd: n as u32,
+            cin: cin as u32,
+            xstride: cin as u32,
+            xoff: 0,
+            k: 1,
+            kt: 1,
+            stride: 1,
+            pad: 0,
+            up: 0,
+            ow: n as u32,
+            npix: n as u32,
+            cout: cols as u32,
+            pad2: 0,
+        };
+        let grid = (n.div_ceil(64) as u32, cols.div_ceil(64) as u32);
+        self.go(self.e.conv, grid, 256, &mut [&p as *const _ as *mut c_void])?;
+        Ok(y)
+    }
+
+    /// One head of attention over a frame's `n` pixels (`magi2::wan_vae`'s middle block):
+    /// `softmax(q k^T / sqrt(c)) v` from `qkv` (`[n][3c]`, q, k and v side by side), in float32;
+    /// a frame of `c` channels.
+    pub(crate) fn attention(&mut self, qkv: &DFrame<'p>, n: usize, c: usize) -> Result<DFrame<'p>> {
+        if qkv.off != 0 || qkv.stride < 3 * c {
+            bail!("an attention over projections of another layout");
+        }
+        let (cp, n32, n64, c64) = (
+            c.next_multiple_of(32),
+            n.next_multiple_of(32),
+            n.next_multiple_of(64),
+            c.next_multiple_of(64),
+        );
+        let zeros = self.upload(&vec![0f32; n64.max(c64)], 32)?;
+        let part = |p: &mut Self, which: u32, rows: usize, cols: usize| -> Result<DFrame<'p>> {
+            let y = p.alloc(rows * cols, cols)?;
+            let v: [u32; 6] = [which, rows as u32, cols as u32, n as u32, c as u32, qkv.stride as u32];
+            let mut args: Vec<*mut c_void> = vec![&qkv.buf.p as *const _ as *mut c_void, &y.buf.p as *const _ as *mut c_void];
+            args.extend(v.iter().map(|a| a as *const _ as *mut c_void));
+            p.launch_flat(p.e.qkv_part, rows * cols, &mut args)?;
+            Ok(y)
+        };
+        let q = part(self, 0, n, cp)?;
+        let k = part(self, 1, n64, cp)?;
+        let vt = part(self, 2, c64, n32)?;
+        let s = self.gemm(&q, n, cp, k.buf.p, n32, zeros.buf.p)?;
+        drop((q, k));
+        let (nu, su, scale) = (n as u32, n32 as u32, 1.0 / (c as f32).sqrt());
+        let mut args = [
+            &s.buf.p as *const _ as *mut c_void,
+            &nu as *const _ as *mut c_void,
+            &su as *const _ as *mut c_void,
+            &scale as *const _ as *mut c_void,
+        ];
+        self.go(self.e.softmax, (n as u32, 1), 256, &mut args)?;
+        self.gemm(&s, n, n32, vt.buf.p, cp, zeros.buf.p)
     }
 }
