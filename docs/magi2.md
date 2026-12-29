@@ -393,20 +393,38 @@ With CUDA active, a refiner forward runs whole on the card (`src/cuda_magi2_refi
   block by block (`8 x 4 x 4`, raster order inside), then audio, then text. A video block's
   queries then read a few contiguous key ranges (per time and height offset of the `5 x 5 x 5`
   neighbourhood, the width neighbours are one run; touching runs merge) plus the non-video rows;
-- the attention a flash kernel over those ranges (`rf_attn_half`: `flash_body` of
-  `minimax_h3/cuda.cu` with the key loop walking a tile's ranges and grouped-query key heads), f16
-  operands, scores and softmax in f32, no score matrix, the per-head gate applied on its output
-  (`OXINFER_MAGI2_REFINER_SPLIT=1`: operands as pairs of halves);
-- the projections the fast prefill GEMM (f16 rows after a power of two per row against the bf16
-  values, f32 sums) over chunks of 32k rows, per modality in the multi-modality layers; RMS norms,
-  q / k norms with the rotary embedding, swiglu7 and the residual adds are kernels; the MLP's
+- the attention FlashAttention-2's layout over those ranges (`rf_fa2h`: a block of 8 warps per
+  query tile of at most 128 and two query heads of one key head (the 32 over 8 heads share four
+  ways), 32 queries a warp, the scores and the softmax in registers, keys 32 a step walking the
+  tile's ranges, each range's step masked to it, keys and values double-buffered in shared memory
+  by `cp.async`); f16 operands, f32 sums, no score matrix, the per-head gate applied on its
+  output. `OXINFER_MAGI2_REFINER_FA=1`: `rf_fa` (one query head a block, 64-key steps, the value
+  products summed per step in f32; also for an odd grouping); `=0` or
+  `OXINFER_MAGI2_REFINER_SPLIT=1` (operands as pairs of halves): `rf_attn_half` /
+  `rf_attn_split` (`flash_body` of `minimax_h3/cuda.cu` with the key loop walking the ranges);
+- the projections `m2hg_*` (`src/cuda_magi2_gemm.cu`, shared with the transformer's session): f16
+  rows after a power of two per row against the bf16 weights, turned into f16 after `ldmatrix`
+  (what the backend's GEMM does per tile: the same products), f32 sums on the tensor cores; a
+  block of 8 warps per 128 rows x 256 outputs, 64 x 64 a warp, both operands three 32-wide steps
+  ahead in shared memory by `cp.async`, the blocks in groups of 16 row tiles (each group's rows
+  stay in L2 while a weight larger than the L2 streams through once per group). The output
+  projection adds into the residual in its epilogue, the MLP's up projection computes the
+  clamped SwiGLU of its interleaved pairs in its epilogue (f16 times 2^8, no per-row scale:
+  `|swiglu7| <= 56`), the down projection adds into the residual; so no f32 rows of the MLP's
+  21840 values nor of the projections' outputs. Chunks of 32k rows, per modality in the
+  multi-modality layers; RMS norms, q / k norms with the rotary embedding are kernels; the MLP's
   10920 values a row padded to 10944 for the GEMM's 32-wide steps; embedders and heads an f32
-  tiled product.
+  tiled product. `OXINFER_MAGI2_REFINER_HGEMM=0`: the backend's `gemmh*_K`, then `rf_swiglu`
+  and `rf_add`.
+- the packed rows (`data::pack_refiner`) hold each row's own width (48 values a video token, 5120
+  a text row; `Packed::off`) where they were padded to 5120 floats: 0.1 GB at the release's full
+  size instead of 10.5 GB.
 
 Checked: `cuda::magi2_refiner::tests` (a random refiner with 128-wide heads, 4 query heads over
 2 key heads, multi-modality layers, an unaligned MLP; grids with partial blocks, blocks of more
 than 128 tokens, audio and text rows) against the CPU path on an RTX 5080: rel. L2 2.0e-4 to
-2.2e-4 (f16 and split operands alike: the GEMMs' f16 rows dominate); the tiles' key sets equal
+2.3e-4 (f16 and split operands, every attention kernel and either GEMM alike: the GEMMs' f16
+rows dominate); the tiles' key sets equal
 `nn::Window`'s. Real refiner (`examples/magi2_refiner_check.rs`, random latents and text rows, all
 30 layers, RTX PRO 6000):
 
@@ -425,13 +443,17 @@ written clip. The frames are sharp (fur, twigs, snow texture) and follow the pre
 forest frame for frame.
 
 At the release's full size, 1920x1088 x 10 s (`63 x 68 x 120` = 514,080 video tokens + 300 text
-rows, random latents: `magi2_refiner_check -- REFINER 63,68,120 300 device 2`): a forward
-56.9 s (q / k / v 4.4 s, attention 15.4 s over 4083 tiles and 84,634 key ranges, output
-projection and MLP 37.0 s, heads 0.06 s), so about 114 s a guided step and 9.5 min for the 5
-steps; the session holds 13.5 GB of weights + 26.8 GB of rows, 39.1 GB on the card at peak
-(nvidia-smi, the live server's 2.6 GB subtracted). Not yet run end to end at 10 s: that needs
-10 s preview latents (57k tokens a branch), too slow on the preview's current per-operation
-path.
+rows, random latents: `magi2_refiner_check -- REFINER 63,68,120 300 device 2`, RTX PRO 6000,
+the medians of interleaved runs): a forward 30.9 s (q / k / v 3.4 s, attention 10.7 s over 4083
+tiles and 84,634 key ranges, output projection and MLP 16.6 s, heads 0.07 s), so about 62 s a
+guided step and 5.2 min for the 5 steps; the session holds 13.5 GB of weights + 23.4 GB of rows,
+35.9 GB on the card at peak (nvidia-smi, the live server's subtracted). Before `m2hg_*` and
+`rf_fa2h` (the backend's GEMMs, `rf_attn_half`): 57.2 s (q / k / v 4.4 s, attention 15.6 s,
+output projection and MLP 37.0 s), 26.8 GB of rows, 39.1 GB at peak. The attention alone:
+`rf_fa2h` 10.7 s, `rf_fa` 12.0 s, `rf_attn_half` 16.0 s. The output projection and MLP are
+4.65e15 FLOP a forward: 280 TFLOP/s (the GEMM reaches 84% of an RTX 5080's `mma.sync` peak, about
+half of the RTX PRO 6000's 556). Against the CPU on the real refiner (`5 x 8 x 12` + 64 text):
+rel. L2 5.2e-4 (max 8.2e-4 of the largest), as before (5.0e-4).
 
 ## Verification
 
@@ -697,33 +719,58 @@ checkpoint, one guided packed batch of random latents and text rows):
 On CUDA the preview's transformer runs as whole passes (`src/cuda_magi2.rs`,
 `src/cuda_magi2.cu`; `Dit::forward` asks the backend's `magi2_session`, the layers described by
 `magi2::dit::dev`): the residual, the four mHC streams of every token in f32 and modality order,
-stays on the card through the 40 layers. The pre-adapter (embedders, the time sinusoid) and the
-post-adapter run on the host: a pass uploads the embedded rows, the permutation to token order
-and the rotary tables, and downloads the residual after the last layer.
+stays on the card from the embedders through the 40 layers to the output heads. A pass uploads
+each modality's input rows (48 values a video token, 64 an audio row, 5120 a text row), the time
+rows, the permutation to token order and the rotary tables, and downloads the velocities.
+
+- Pre- and post-adapter: the embedders (and their biases) and the two heads as an f32 tiled
+  product (`m2_sgemm`, the refiner's `rf_sgemm`) over float32 copies of the weights made at the
+  first pass, the time sinusoid written over the first 64 channels in place, the final norms in
+  place on the residual before the heads.
 
 - mHC: per half-layer one kernel takes each token's norm of the streams, its 24 coefficients
   (float32 products with `phi`), the sigmoids and the 20 Sinkhorn iterations, and writes the
   sublayer's input; after the sublayer another mixes the streams with its output in place.
-- Projections: the backend's fast prefill GEMMs (`gemmh*_K`: f16 input rows after a power of two
-  per row, the weights' values as f16, f32 sums) over the layers' own device copies (the dense
-  projections bf16, as loaded), one per modality over that modality's rows.
+- Projections: f16 input rows after a power of two per row against the weights' values as f16,
+  f32 sums, one per modality over that modality's rows: the bf16 dense projections (as loaded) on
+  `m2hg_store` (`src/cuda_magi2_gemm.cu`, the refiner's GEMM: the bf16 values turned into f16
+  after `ldmatrix`, the same products as the backend's; `OXINFER_MAGI2_HGEMM=0`), quantized ones
+  on the backend's fast prefill GEMMs (`gemmh*_K`).
 - Attention: the q / k norms per head and the rotary embedding write half planes in token order;
-  MiniMax-H3's flash kernel runs once per packed sequence (no score matrix, so memory grows with
-  the tokens rather than their square), the sink as one more logit in every softmax's denominator
-  (`FLASH_SINK` in `minimax_h3/cuda.cu`); the gate and the return to modality order are one
-  kernel. f16 operands (`OXINFER_MAGI2_ATTN=split`: pairs of halves, about float32, twice the
-  planes' memory).
+  `m2_fa256` runs once per packed sequence, FlashAttention-2's layout: a block of 8 warps per 256
+  queries of a head, 32 queries a warp (each key / value fragment read from shared memory serves
+  two 16-query tiles), keys 32 a step, the scores and the online softmax in the warp's
+  registers (no score matrix, so memory grows with the tokens rather than their square, and no
+  shared memory between the two products), the probabilities times 2^14 handed to the value
+  product as its A fragments, the keys and values of each 64-key step double-buffered in shared
+  memory by `cp.async` (rows swizzled for `ldmatrix`), the value products accumulated on the
+  tensor cores (`OXINFER_MAGI2_FA=128`: `m2_fa`, 128 queries and 64 keys a step, 16 queries a
+  warp, each step's value products summed in their own accumulators and added in float32: the
+  tensor cores' additions truncate, a little closer to float32). The sink is one more logit in every softmax's denominator. Query head
+  `h` reads key / value head `h / (heads / kv_heads)` (MAGI-2 full's grouped-query attention).
+  The gate and the return to modality order are one kernel. f16 operands
+  (`OXINFER_MAGI2_ATTN=split`: pairs of halves, about float32, twice the planes' memory, on
+  MiniMax-H3's flash kernel with `FLASH_SINK`, one launch per query head under grouped-query
+  attention; `OXINFER_MAGI2_FA=old` runs the f16 operands on that kernel too).
 - MoE: the router on the device in float32 (sigmoid scores, the top 6 of score + `expert_bias`,
-  ties to the lower expert, the weights), the entries grouped by expert, the experts' gate / up
-  and down products as two grouped GEMMs over all 3072 experts of a layer (`gemmhx_K`, Q4 / Q8 /
-  bf16 as loaded), the clamped SwiGLU between them, the weighted sum, then the merge plus the
-  shared and the per-modality experts.
-- Everything but attention runs in chunks of 4096 rows (`OXINFER_MAGI2_CHUNK`); the experts'
-  gate / up outputs of a chunk (3 GB) are the largest buffer after the residual.
+  ties to the lower expert, the weights; MoE heads up to 512 wide), the entries grouped by
+  expert, the experts' gate / up and down products as two grouped GEMMs over all 3072 experts of
+  a layer (Q4 / Q8 / bf16 as loaded). The gate / up GEMM computes the clamped SwiGLU in its
+  epilogue (`gemmhxa_K`: each 16-column group of its tile takes 8 gate rows and the 8 up rows of
+  the same outputs, so a thread holds both halves of its pairs; the activations go out as f16
+  times 2^8, which needs no per-row scale since `|swiglu7| <= 56`), then the down GEMM
+  (`gemmhx_K`), the weighted sum, the merge plus the shared and the per-modality experts. When
+  the entries of a chunk average 128 or more per expert the tiles are 128 entries
+  (`gemmhxa2_K` / `gemmhx2_K`: each expert's weights unpacked half as often).
+  `OXINFER_MAGI2_MOE_FUSED=0`: f32 gate / up rows and the activation apart (`m2_moe_act`);
+  `OXINFER_MAGI2_MOE_TILE=64|128` fixes the tile.
+- Everything but attention runs in chunks of 8192 rows (`OXINFER_MAGI2_CHUNK`).
 - `OXINFER_MAGI2_SESSION=0` keeps the layer-by-layer path (each matmul through the backend, the
   rest on the CPU). The session declines (one line says why) for heads other than 128 wide,
-  grouped-query attention (MAGI-2 full), more than 256 experts a head or heads wider than 256,
-  a layer without device kernels, short VRAM; the caller then runs the layer-by-layer path.
+  query heads that are not a multiple of the key / value heads, more than 256 experts a head or
+  MoE heads wider than 512, a layer without device kernels, short VRAM; the caller then runs the
+  layer-by-layer path. MAGI-2 (full)'s shapes (64 query heads over 8 key / value heads, MoE heads
+  of 512) are taken.
 
 Checks (`cargo test --lib magi2::dit::dev_tests`, with `OXINFER_REQUIRE_CUDA=1` on mizuki's
 RTX 5080; a random 4-layer transformer of the device's shapes, 162 tokens in two packed items,
@@ -731,10 +778,11 @@ against the CPU path):
 
 | | rel. L2 | rel. max |
 |---|---|---|
-| every expert active (8 of 8), bf16 or Q4 experts, one chunk or chunks of 40 rows | 5.1e-4 to 5.3e-4 | 5.7e-4 to 6.0e-4 |
+| every expert active (8 of 8), bf16 or Q4 experts, one chunk or chunks of 40 rows, expert tiles of 64 or 128 | 5.1e-4 | 5.9e-4 to 6.1e-4 |
 | the same with split attention operands | 5.0e-4 to 5.1e-4 | 6.7e-4 to 6.9e-4 |
-| 3 of 16 experts, four layers | 5.3e-4 | 6.1e-4 |
+| 3 of 16 experts, four layers | 5.4e-4 | 6.0e-4 |
 | 3 of 16 experts, layer 1 alone | 1.9e-2 (per token median 3.0e-4) | 1.0e-1 |
+| MAGI-2 (full)'s layout (`tiny::full_tensors_sized`: 8 query heads of 128 over 2 key / value heads, MoE heads of 512, fused mHC projections), every expert active | 7.1e-4 (split: 7.0e-4) | 1.0e-3 (9.7e-4) |
 
 (The last: one token of 162 took another expert, its scores within the device's rounding of a
 tie; any change of precision moves such selections.)
@@ -744,6 +792,30 @@ below's size (7022 tokens in two items), Q4 experts, shiro's RTX PRO 6000
 (`examples/magi2_dev_check.rs`): the session's forward takes 0.36 s against 3.56 s layer by
 layer and 6.25 s on the CPU; against the CPU its rel. L2 is 4.9e-4 (max 5.3e-3 of the largest
 value; layer by layer 3.8e-5).
+
+At the reference's preview size (layers 0 and 2, a guided batch of 896x512 10 s: 32 x 32 x 56
+latents, 115,638 tokens in two items; same machine, the medians of interleaved runs): one forward
+(embedders, the two layers, heads) 1.07 s (chunks of 8192 rows), against 7.06 to 7.21 s before
+(the adapters on the host, MiniMax-H3's attention, f32 expert rows, the backend's GEMMs). Per
+pass (`OXINFER_GPU_PROFILE=1`), before -> now: attention 690 -> 445 ms for the two layers (8.1e13
+FLOP a layer: 364 TFLOP/s of the card's 556 for `mma.sync` f16 with f32 sums, measured;
+`m2_fa` 495 ms), the routed experts of layer 2 287 -> 121 ms (185 ms in chunks of 4096 rows,
+where the experts average fewer than 128 entries and keep 64-entry tiles; 115 ms in chunks of
+16384), the other GEMMs 190 -> 147 ms, mHC 70 -> 65 ms, upload, download and adapters 329 ->
+29 ms (plus the adapters' host time before). The session with f16 operands against the session
+with pairs of halves (about float32): rel. L2 1.605e-4 with `m2_fa256`, 1.413e-4 with `m2_fa`
+(its per-step f32 sums), 1.414e-4 with MiniMax-H3's kernel. Two variants of `m2_fa` were
+measured and dropped (no faster): the value products accumulated over every key on the tensor
+cores (1.60e-4), and the next step's scores issued before the softmax. By those per-layer times
+a guided step of the 10 s preview (40 layers over the 115k tokens) is about 19 s of passes,
+against the 48 s a step of the release's run before these changes.
+
+All 40 layers at the 448x256 2 s size (7022 tokens in two items, `magi2_dev_check -- PREVIEW
+all q4 7 16 28`): one forward 0.67 to 0.68 s against 1.50 to 1.55 s before; a profiled pass
+673 ms (routed experts 268 ms, other GEMMs 160 ms, mHC 80 ms, attention 43 ms, residual mixing
+45 ms, routing 35 ms) against 1.26 s (643, 216, 84, 65, 43, 44 ms). Against the layer-by-layer
+path the session's 40-layer output moves by rel. L2 6.3e-2 to 6.5e-2 (before: 6.7e-2), the
+network's sensitivity described under [A real run](#a-real-run).
 
 ### A real run
 
@@ -842,7 +914,8 @@ Done:
   kernels (GPT-OSS's `swigluoai` added, gathers past 65535 rows), the sink attention through its
   biased attention; a full guided run with real weights (above);
 - the refiner's whole forward on CUDA ([The refiner on CUDA](#the-refiner-on-cuda)): 1920x1088
-  refines of real preview latents, about 22 s a guided step for 2 s and 114 s for 10 s;
+  refines of real preview latents, about 22 s a guided step for 2 s (measured before its own
+  GEMMs and attention) and 62 s for 10 s (114 s before);
 - MAGI-2 (full)'s checkpoint layout from its shapes, with the inferred foldings;
 - image to video (`--image`): the reference's prompt rewriting, preprocessing, Wan2.2 encoding
   and `<Figure k>` pooling, checked against its code (above) and run with real weights;
@@ -852,17 +925,22 @@ Done:
 - the CLI (`--refine`, `--seconds`, `--save-latents`, `--image`, `--quant bf16|q8|q4`), the
   advisor entries with the per-`--quant` sizes;
 - the preview transformer as whole passes on CUDA ([The transformer on CUDA](#the-transformer-on-cuda)):
-  1.3 to 1.9 s per guided step at 448x256 2 s (from ~38 s), about 50 s per step at the
-  reference's 896x512 10 s within 85 GB of the card.
+  a 40-layer pass of the 448x256 2 s guided batch in 0.67 s (1.5 s before its FlashAttention-2
+  kernels, fused expert activation, own GEMMs and device adapters; ~38 s layer by layer), about
+  19 s of passes per step at the reference's 896x512 10 s (measured on two layers; 48 s a step
+  before); MAGI-2 (full)'s grouped-query attention and 512-wide MoE heads taken (tiny weights).
 
 Left:
-- speed: the pre- and post-adapter of a pass run on the host (embedding, sort, head: a few
-  hundred ms of a 272p step); the experts' gate / up outputs go through f32 rows (the grouped
-  GEMM has no fused activation); no Metal whole-pass session (Metal runs the layer-by-layer
-  path); MAGI-2 (full)'s grouped-query attention is declined by the session;
-- the refiner: a 10 s refine end to end (now possible: 10 s preview latents take about 50 s a
-  step); its GEMMs run at about 130 to 180 TFLOP/s and the output projection + MLP are 65% of a
-  pass;
+- speed: on the RTX PRO 6000 the attention (`m2_fa256`) and the GEMMs (`m2hg_*`) run at about
+  60% and 50% of the card's `mma.sync` peak (86% and 84% on an RTX 5080, whose tensor cores are
+  half as fast per SM): shared-memory and L2 traffic per product bound them there (thread-block
+  clusters sharing tiles, or larger tiles, are what is left); the routed experts' grouped GEMMs
+  (Q4) are the next largest stage; no Metal whole-pass session (Metal runs the layer-by-layer
+  path); MAGI-2 (full)'s session is checked on tiny weights of its layout only;
+- the Wan2.2 tiled decode runs its tiles one after another and holds the clip's output: batching
+  the 60 tiles of a 1088x1920 frame needs a batched convolution in `cuda_vae`'s engine, and
+  streaming the frames needs every tile's causal caches at once (tens of GB at 1088x1920); MAGI-2
+  decodes with TurboVAED, which streams;
 - image to video: the reference's prompt enhancement (an external LLM) is not done, nor
   diffusers' EXIF transpose; MAGI-2 (full)'s image path is the preview's by assumption;
 - `--quant q8` / `bf16` with real weights (more than the card holds: the rest on the CPU) not
