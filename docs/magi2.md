@@ -6,7 +6,7 @@ sequence. Two releases:
 
 | repo | license | what | status here |
 |---|---|---|---|
-| `sand-ai/MAGI-2-preview` | Apache-2.0 | 114B / 6B-active MoE transformer (`preview/`, 228 GB bf16) at 512x896, then a dense 6.7B refiner (`refiner/`, 13.5 GB) to 1088x1920; Qwen3.5-27B text encoder, Wan2.2 VAE, TurboVAED fast decoder, Stable Audio Open's VAE | CPU port with tiny-weight parity against the reference; real weights: see [Status](#status) |
+| `sand-ai/MAGI-2-preview` | Apache-2.0 | 114B / 6B-active MoE transformer (`preview/`, 228 GB bf16) at 512x896, then a dense 6.7B refiner (`refiner/`, 13.5 GB) to 1088x1920; Qwen3.5-27B text encoder, Wan2.2 VAE, TurboVAED fast decoder, Stable Audio Open's VAE | CPU port matching the reference; real weights on CUDA (experts Q4): [a real run](#a-real-run), [Status](#status) |
 | `sand-ai/MAGI-2` | MAGI Model Community License (non-commercial) | 482B / 27B-active, 540p / 720p at 25 fps, stereo 44.1 kHz, 16 steps without CFG, no refiner; Qwen/Qwen3.5-27B, MAGI-2-TurboVAED, EAR VAE | config-driven layout from the model card and weight index; **not run with weights** (965 GB bf16) |
 
 The port follows the preview's reference implementation (`SandAI-org/MAGI-2-preview`,
@@ -206,8 +206,9 @@ The VAEs are separate ports (`src/magi2/wan_vae.rs`, `turbo_vaed.rs`, `audio_vae
 - `AudioDecoder::decode(&self, rows: &[f32] /* [l, c] */, l) -> Result<Audio>` (44.1 kHz;
   implemented by `audio_vae::SaoAudioVae` through `decode_preview` and by `ear_vae::EarVae`
   through `decode_normalized`, see [Audio VAEs](#audio-vaes));
-- loaders `load_video_decoder(dir, VideoDecoderKind)`, `load_image_encoder(dir)` (stubs until
-  the video VAE ports land), `load_audio_decoder(dir, AudioDecoderKind)`.
+- loaders `load_video_decoder(dir, VideoDecoderKind)` (`turbo_vaed::TurboVaed`,
+  `wan_vae::WanVae`, see [Video VAE](#video-vae)), `load_image_encoder(dir)`,
+  `load_audio_decoder(dir, AudioDecoderKind)`.
 
 ## Video VAE
 
@@ -535,6 +536,48 @@ checkpoint, one guided packed batch of random latents and text rows):
 | 3605 | the same, Q4 experts | 1.6e-3 | 1.6e-3 | 2.54 s |
 
 
+### A real run
+
+shiro (RTX PRO 6000 96 GB, 192 cores, 251 GB RAM; the card shared with a live server),
+`sand-ai/MAGI-2-preview` from the hub cache:
+
+```text
+oxinfer --model sand-ai/MAGI-2-preview \
+    -p "A red fox trots through fresh snow in a quiet pine forest at dawn, its breath visible in the cold air, soft crunching footsteps." \
+    --size 448x256 --seconds 2 --steps 20 --seed 42 --save-latents r1.safetensors -o r1.mp4
+```
+
+Text encoding (Qwen3.5-27B bf16, prompt and negative prompt) 38 s; loading the transformer with
+the experts quantized to Q4 at load (dense projections bf16) and the first step 433 s; then about
+38 s per guided step (the prompt's and the negative prompt's items, about 3.2k and 3.5k tokens, in one batch); 20 steps in 20.5 min wall, peak
+RSS 219 GB (most of it the mapped checkpoint). The 7 x 16 x 28 latents decoded by the
+reference's own TurboVAED (PyTorch, CPU) show the fox trotting along its track through the snowy
+forest, consistent across the 25 frames; the soundtrack decoded by Stable Audio Open's VAE is
+2 s of stereo 44.1 kHz.
+
 ## Status
 
-STATUS_TEXT
+Done:
+- the preview transformer, the refiner, the text conditioning, the token packing, the UniPC and
+  zero-SNR schedules, classifier-free guidance and the two-stage pipeline, on the CPU, matching
+  the reference's modules (tiny weights; real layers 0, 2 and 39);
+- loading the real 228 GB checkpoint with the routed experts quantized at load (Q4 / Q8), on
+  CUDA: the dense projections through the backend's GEMMs, the routed experts through its MoE
+  kernels (GPT-OSS's `swigluoai` added, gathers past 65535 rows), the sink attention through its
+  biased attention; a full guided run with real weights (above);
+- MAGI-2 (full)'s checkpoint layout from its shapes, with the inferred foldings;
+- the CLI (`--refine`, `--seconds`, `--save-latents`), the advisor entries.
+
+Left:
+- speed: the CUDA path is per operation (activations go up and down for every matmul, the
+  mHC, norms, routing and rotary run on the CPU); a whole-pass device session like
+  `src/cuda_ltx.rs` would cut a step from ~38 s to a few seconds at 272p, and is what 540p
+  (57k tokens a branch) needs;
+- the refiner on CUDA at 1088x1920: its window attention gathers each block's keys on the CPU
+  (514k video tokens: impractical); it runs on the tiny checkpoints and at small sizes only;
+- image to video: the packing, coordinates, special-token pooling (`TextEncoder::target_rows`)
+  and the Wan2.2 encoder are there, the CLI does not take `--image` yet;
+- MAGI-2 (full) is not run with weights; its inferred semantics (mHC folding, gate / value
+  interleave, final norms, `route_scale`) are unverified;
+- the text encoder's `hidden_states[-3]` relies on oxinfer's Qwen3.5 (checked against
+  transformers elsewhere) and its capture index; no MAGI-specific comparison with transformers.

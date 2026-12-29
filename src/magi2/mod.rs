@@ -13,7 +13,7 @@
 //! The transformers, the text encoding, the sampler ([`sampler`]), the packing of the sequence
 //! ([`data`]) and the two-stage pipeline ([`pipeline`]) live here; the video and audio VAEs are
 //! reached through [`VideoDecoder`], [`ImageEncoder`] and [`AudioDecoder`] (their ports in
-//! `wan_vae`, `turbo_vaed`, [`audio_vae`] and [`ear_vae`]).
+//! [`wan_vae`], [`turbo_vaed`], [`audio_vae`] and [`ear_vae`]).
 //!
 //! Ported from the preview's reference (`SandAI-org/MAGI-2-preview`, Apache-2.0, Copyright 2026
 //! SandAI).
@@ -31,10 +31,10 @@ pub mod sampler;
 pub mod text;
 #[doc(hidden)]
 pub mod tiny;
-pub mod wan_vae;
 pub mod turbo_vaed;
+pub mod wan_vae;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use std::path::Path;
 
 /// The two Hugging Face repositories.
@@ -138,18 +138,63 @@ pub enum VideoDecoderKind {
     TurboFull,
 }
 
-/// The video decoder of a release folder. The VAE ports live in `wan_vae` / `turbo_vaed`.
+fn frames_of(c: &wan_vae::Clip) -> Frames {
+    let n = c.h * c.w * 3;
+    Frames {
+        width: c.w,
+        height: c.h,
+        frames: c.to_u8().chunks(n).map(<[u8]>::to_vec).collect(),
+    }
+}
+
+fn latents_of(latent: &[f32], t: usize, h: usize, w: usize) -> Result<wan_vae::Latents> {
+    let c = latent.len() / (t * h * w).max(1);
+    wan_vae::Latents::new(c, t, h, w, latent.to_vec())
+}
+
+impl VideoDecoder for turbo_vaed::TurboVaed {
+    fn decode(&self, latent: &[f32], t: usize, h: usize, w: usize) -> Result<Frames> {
+        // The sampler's latents are the normalized ones TurboVAED takes.
+        Ok(frames_of(&turbo_vaed::TurboVaed::decode(self, &latents_of(latent, t, h, w)?)?))
+    }
+}
+
+impl VideoDecoder for wan_vae::WanVae {
+    fn decode(&self, latent: &[f32], t: usize, h: usize, w: usize) -> Result<Frames> {
+        Ok(frames_of(&wan_vae::WanVae::decode(
+            self,
+            &latents_of(latent, t, h, w)?,
+            &mut |_, _| {},
+        )?))
+    }
+}
+
+impl ImageEncoder for wan_vae::WanVae {
+    fn encode_image(&self, rgb: &[f32], h: usize, w: usize) -> Result<Vec<f32>> {
+        // `[3, h, w]` to one `[h, w, 3]` frame.
+        let mut d = vec![0f32; h * w * 3];
+        for c in 0..3 {
+            for i in 0..h * w {
+                d[i * 3 + c] = rgb[c * h * w + i];
+            }
+        }
+        Ok(self.encode(&wan_vae::Clip::new(1, h, w, d)?)?.data)
+    }
+}
+
+/// The video decoder of a release folder: the preview's `turbo_vae/` (or a
+/// `sand-ai/MAGI-2-TurboVAED` folder), or the Wan2.2 VAE's `vae/Wan2.2_VAE.pth`.
 pub fn load_video_decoder(dir: &Path, kind: VideoDecoderKind) -> Result<Box<dyn VideoDecoder>> {
-    // STUB until `src/magi2/turbo_vaed.rs` and `src/magi2/wan_vae.rs` land: wire them here.
-    let _ = (dir, kind);
-    bail!("MAGI-2: the video decoder ({kind:?}) is not part of this build yet (src/magi2/turbo_vaed.rs, src/magi2/wan_vae.rs)")
+    Ok(match kind {
+        VideoDecoderKind::TurboPreview => Box::new(turbo_vaed::TurboVaed::load_dir(&dir.join("turbo_vae"))?),
+        VideoDecoderKind::TurboFull => Box::new(turbo_vaed::TurboVaed::load_dir(dir)?),
+        VideoDecoderKind::Wan => Box::new(wan_vae::WanVae::load(&dir.join("vae").join("Wan2.2_VAE.pth"), false)?),
+    })
 }
 
 /// The Wan2.2 VAE's encoder of a release folder (`vae/Wan2.2_VAE.pth`).
 pub fn load_image_encoder(dir: &Path) -> Result<Box<dyn ImageEncoder>> {
-    // STUB until `src/magi2/wan_vae.rs` lands.
-    let _ = dir;
-    bail!("MAGI-2: the Wan2.2 VAE encoder is not part of this build yet (src/magi2/wan_vae.rs)")
+    Ok(Box::new(wan_vae::WanVae::load(&dir.join("vae").join("Wan2.2_VAE.pth"), true)?))
 }
 
 /// Which audio decoder.

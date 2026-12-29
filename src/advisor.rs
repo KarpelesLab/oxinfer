@@ -1373,8 +1373,8 @@ pub const CATALOG: &[Model] = &[
         .note(
             "114B / 6B-active MoE audio-video transformer (preview/, 228 GB bf16) + the dense 6.7B refiner (refiner/, 13.5 GB, \
              --refine 1920x1088) + Qwen3.5-27B text encoder (54 GB) + TurboVAED and Stable Audio Open's VAE; 10 s clips with \
-             sound, 100 guided steps then 5; CPU port matching the reference on tiny weights (docs/magi2.md); not yet run \
-             with the real weights",
+             sound, 100 guided steps then 5; matches the reference on real layers; CUDA with the experts Q4 at load: \
+             448x256, 2 s, 20 steps in 20.5 min on an RTX PRO 6000 (docs/magi2.md)",
         ),
     Model::new("sand-ai/MAGI-2", Kind::Video, 509.0, 1020.0, &[TextToVideo, ImageToVideo])
         .note(
