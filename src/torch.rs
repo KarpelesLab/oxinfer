@@ -147,6 +147,8 @@ enum V {
     },
     /// A callable that is not run: its name and the arguments it was called with.
     Call(String, Vec<V>),
+    /// A `Call` whose object then got a state (BUILD): name, arguments, state.
+    Built(String, Vec<V>, Box<V>),
     Mark,
     Opaque,
 }
@@ -393,7 +395,17 @@ fn unpickle(p: &[u8]) -> Result<V> {
                 }
             }
             b'b' => {
-                stack.pop(); // BUILD: the state (e.g. a state dict's `_metadata`) is not needed
+                // BUILD: an object made by a call keeps its state (an OmegaConf container's
+                // content); other states (a state dict's `_metadata`) are not needed.
+                let state = pop(&mut stack)?;
+                if let Some(top) = stack.last_mut()
+                    && matches!(top.v, V::Call(..))
+                {
+                    top.holds(&state)?;
+                    if let V::Call(g, a) = std::mem::replace(&mut top.v, V::Opaque) {
+                        top.v = V::Built(g, a, Box::new(state.v));
+                    }
+                }
             }
             b'Q' => {
                 // Persistent id: ('storage', StorageClass, key, location, numel).
@@ -541,6 +553,9 @@ pub enum PyValue {
     Global(String),
     /// `module.name(args)` that was not evaluated (e.g. `fractions.Fraction('39/5')`).
     Call(String, Vec<PyValue>),
+    /// A [`PyValue::Call`] whose object was then given a state (pickle's BUILD, as
+    /// `__setstate__` would take it): an OmegaConf `DictConfig` and its `_content`.
+    Built(String, Vec<PyValue>, Box<PyValue>),
     Tensor(TorchTensor),
     /// Anything else (persistent ids other than storages, objects built from a state).
     Opaque,
@@ -625,6 +640,7 @@ pub fn read_object(bytes: &[u8]) -> Result<PyValue> {
             ),
             V::Global(g) => PyValue::Global(g),
             V::Call(g, a) => PyValue::Call(g, all(a)?),
+            V::Built(g, a, st) => PyValue::Built(g, all(a)?, Box::new(conv(*st, prefix, entries)?)),
             V::Tensor {
                 key,
                 dtype,

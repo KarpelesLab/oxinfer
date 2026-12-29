@@ -14,7 +14,8 @@ pub fn frames_to_words(tok: &Tokenizer, tokens: &[u32], frames: &[usize], frame_
     let mut chars = String::new();
     let mut fr: Vec<usize> = Vec::new();
     let mut commit = |chars: &mut String, fr: &mut Vec<usize>| {
-        if chars.is_empty() {
+        // (Python's list of pieces: an empty piece, a lone `▁`, still counts.)
+        if fr.is_empty() {
             return;
         }
         let text = chars.trim();
@@ -56,5 +57,19 @@ mod tests {
         assert_eq!(w[0].text, "аб");
         assert!((w[0].start - 0.0).abs() < 1e-12 && (w[0].end - 0.12).abs() < 1e-12);
         assert!((w[1].start - 0.2).abs() < 1e-12 && (w[1].end - 0.24).abs() < 1e-12);
+        // A lone `▁` piece opens an empty word that the next word start drops, frames and all.
+        let sp = Tokenizer::SentencePiece(crate::gigaam::tokenizer::SpDecoder {
+            pieces: ["▁a", "▁", "▁b"]
+                .iter()
+                .map(|t| crate::flux::spiece::Piece {
+                    text: t.to_string(),
+                    score: 0.0,
+                    kind: 1,
+                })
+                .collect(),
+        });
+        let w = frames_to_words(&sp, &[0, 1, 2], &[0, 3, 7], 0.04);
+        assert_eq!(w.len(), 2);
+        assert!((w[1].start - 0.28).abs() < 1e-12);
     }
 }

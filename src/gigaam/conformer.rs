@@ -532,39 +532,65 @@ fn rel_positions(t: usize, d: usize) -> Vec<f32> {
 }
 
 /// Transformer-XL attention: `((q + u) . k_j + (q + v) . p_{i - j}) / sqrt(d_k)`, softmax,
-/// over the values. `p` holds the projected relative positions `t-1 .. -(t-1)`.
+/// over the values. `p` holds the projected relative positions `t-1 .. -(t-1)`. Per head, the
+/// two score matrices and the weighted values are matrix products.
 #[allow(clippy::too_many_arguments)]
 fn rel_attention(q: &[f32], k: &[f32], v: &[f32], p: &[f32], u: &[f32], vb: &[f32], t: usize, nh: usize, dk: usize) -> Vec<f32> {
     let d = nh * dk;
+    let np = 2 * t - 1;
     let scale = 1.0 / (dk as f32).sqrt();
     let mut out = vec![0f32; t * d];
-    for_chunks(&mut out, dk, t * nh > 1, |idx, o| {
-        let (i, h) = (idx / nh, idx % nh);
-        let qi = &q[i * d + h * dk..i * d + (h + 1) * dk];
-        let qu: Vec<f32> = qi.iter().zip(&u[h * dk..(h + 1) * dk]).map(|(a, b)| a + b).collect();
-        let qv: Vec<f32> = qi.iter().zip(&vb[h * dk..(h + 1) * dk]).map(|(a, b)| a + b).collect();
-        let mut s: Vec<f32> = (0..t)
-            .map(|j| {
-                let kj = &k[j * d + h * dk..j * d + (h + 1) * dk];
-                let r = t - 1 - i + j;
-                let pj = &p[r * d + h * dk..r * d + (h + 1) * dk];
-                (crate::kernels::dot(&qu, kj) + crate::kernels::dot(&qv, pj)) * scale
-            })
-            .collect();
-        let m = s.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let mut sum = 0f32;
-        for x in s.iter_mut() {
-            *x = (*x - m).exp();
-            sum += *x;
+    let head = |x: &[f32], rows: usize, h: usize| -> Vec<f32> {
+        let mut o = vec![0f32; rows * dk];
+        for r in 0..rows {
+            o[r * dk..(r + 1) * dk].copy_from_slice(&x[r * d + h * dk..r * d + (h + 1) * dk]);
         }
-        o.fill(0.0);
-        for (j, &w) in s.iter().enumerate() {
-            let vj = &v[j * d + h * dk..j * d + (h + 1) * dk];
-            let w = w / sum;
-            for (a, b) in o.iter_mut().zip(vj) {
-                *a += w * b;
+        o
+    };
+    for h in 0..nh {
+        let qh = head(q, t, h);
+        let add = |b: &[f32]| -> Vec<f32> {
+            let mut x = qh.clone();
+            for r in x.chunks_mut(dk) {
+                for (a, c) in r.iter_mut().zip(&b[h * dk..(h + 1) * dk]) {
+                    *a += c;
+                }
+            }
+            x
+        };
+        let (qu, qv) = (add(u), add(vb));
+        let kd = Dense::new(&head(k, t, h), None, t, dk).expect("key matrix");
+        let pd = Dense::new(&head(p, np, h), None, np, dk).expect("position matrix");
+        let ac = kd.forward(&qu, t);
+        let bd = pd.forward(&qv, t);
+        let mut s = vec![0f32; t * t];
+        for_chunks(&mut s, t, t > 64, |i, row| {
+            let (a, b) = (&ac[i * t..(i + 1) * t], &bd[i * np + (t - 1 - i)..][..t]);
+            for ((x, &aa), &bb) in row.iter_mut().zip(a).zip(b) {
+                *x = (aa + bb) * scale;
+            }
+            let m = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut sum = 0f32;
+            for x in row.iter_mut() {
+                *x = (*x - m).exp();
+                sum += *x;
+            }
+            for x in row.iter_mut() {
+                *x /= sum;
+            }
+        });
+        // `[dk, t]`: the head's values transposed, as the weight of the product.
+        let vh = head(v, t, h);
+        let mut vt = vec![0f32; dk * t];
+        for j in 0..t {
+            for c in 0..dk {
+                vt[c * t + j] = vh[j * dk + c];
             }
         }
-    });
+        let o = Dense::new(&vt, None, dk, t).expect("value matrix").forward(&s, t);
+        for r in 0..t {
+            out[r * d + h * dk..r * d + (h + 1) * dk].copy_from_slice(&o[r * dk..(r + 1) * dk]);
+        }
+    }
     out
 }

@@ -26,6 +26,25 @@ from gigaam.preprocess import load_audio  # noqa: E402
 from omegaconf import OmegaConf  # noqa: E402
 
 torch.set_grad_enabled(False)
+
+
+def wav_audio(path, sample_rate=16000):
+    """16-bit mono 16 kHz WAV as ffmpeg's f32le conversion gives it (int16 / 32768), for
+    machines without ffmpeg."""
+    import wave
+    import numpy as np
+    with wave.open(path) as w:
+        assert (w.getnchannels(), w.getsampwidth(), w.getframerate()) == (1, 2, sample_rate), path
+        x = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
+    return torch.from_numpy(x.astype(np.float32) / 32768.0)
+
+
+import gigaam.model  # noqa: E402
+import gigaam.preprocess  # noqa: E402
+
+for mod in (gigaam, gigaam.preprocess, gigaam.model, vu):
+    mod.load_audio = wav_audio
+load_audio = wav_audio
 TARGETS = {
     "FeatureExtractor": "gigaam.preprocess.FeatureExtractor",
     "ConformerEncoder": "gigaam.encoder.ConformerEncoder",

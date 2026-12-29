@@ -81,8 +81,40 @@ pub fn py_to_json(v: &PyValue) -> Value {
             }
             Value::Object(m)
         }
+        // OmegaConf containers and nodes (pickled DictConfig, ListConfig, AnyNode, ...):
+        // their `_content` / `_val`.
+        PyValue::Built(class, _, state) if class.starts_with("omegaconf.") => match (state.get("_content"), state.get("_val")) {
+            (Some(c), _) => py_to_json(c),
+            (None, Some(v)) => py_to_json(v),
+            _ => Value::Null,
+        },
         _ => Value::Null,
     }
+}
+
+/// Resolves OmegaConf's whole-value interpolations (`"${labels}"`, `"${a.b}"`) against `root`.
+pub fn resolve_interpolations(root: &Value) -> Value {
+    fn walk(v: &Value, root: &Value, depth: usize) -> Value {
+        match v {
+            Value::String(s) if depth < 16 => match s.strip_prefix("${").and_then(|r| r.strip_suffix('}')) {
+                Some(path) if !path.contains(['$', '{', '}', ':']) => {
+                    let mut cur = root;
+                    for k in path.split('.') {
+                        match cur.get(k) {
+                            Some(n) => cur = n,
+                            None => return v.clone(),
+                        }
+                    }
+                    walk(cur, root, depth + 1)
+                }
+                _ => v.clone(),
+            },
+            Value::Array(a) => Value::Array(a.iter().map(|x| walk(x, root, depth)).collect()),
+            Value::Object(m) => Value::Object(m.iter().map(|(k, x)| (k.clone(), walk(x, root, depth))).collect()),
+            _ => v.clone(),
+        }
+    }
+    walk(root, root, 0)
 }
 
 /// A JSON list of strings (`id2name`: a list, or a dict of index to name).
@@ -106,7 +138,7 @@ pub fn load_ckpt(path: &Path) -> Result<Checkpoint> {
     let bytes = std::fs::read(path).with_context(|| path.display().to_string())?;
     let obj = crate::torch::read_object(&bytes).with_context(|| path.display().to_string())?;
     drop(bytes);
-    let cfg = obj.get("cfg").map(py_to_json).unwrap_or(Value::Null);
+    let cfg = resolve_interpolations(&obj.get("cfg").map(py_to_json).unwrap_or(Value::Null));
     if cfg.get("encoder").is_none() {
         bail!("{}: no model configuration (cfg) in the checkpoint", path.display());
     }
@@ -208,6 +240,8 @@ mod tests {
         let vad = serde_json::json!({"model_name": "vad", "encoder": {"y": 2}});
         assert_eq!(model_section(&vad).unwrap()["encoder"]["y"], 2);
         assert!(model_section(&serde_json::json!({"model_type": "gigaam"})).is_none());
+        let r = resolve_interpolations(&serde_json::json!({"labels": ["a", "b"], "decoding": {"vocabulary": "${labels}"}}));
+        assert_eq!(r["decoding"]["vocabulary"], serde_json::json!(["a", "b"]));
         assert_eq!(
             string_list(&serde_json::json!({"1": "b", "0": "a"})).unwrap(),
             vec!["a".to_string(), "b".to_string()]

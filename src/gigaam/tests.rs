@@ -201,6 +201,41 @@ fn real_checkpoints() {
                         Kind::Ssl => {
                             line += &format!("{} frames", e.frames);
                         }
+                        Kind::Asr if case.get("segments").is_some() || case.get("segments_e2e").is_some() => {
+                            // Long-form: the VAD of OXINFER_GIGAAM_VAD, segments' bounds and texts.
+                            let vdir = std::env::var_os("OXINFER_GIGAAM_VAD").expect("OXINFER_GIGAAM_VAD for long-form cases");
+                            let v = vad::Vad::load(std::path::Path::new(&vdir)).unwrap();
+                            for h in &m.heads {
+                                let key = if h.name.is_empty() {
+                                    "segments".to_string()
+                                } else {
+                                    format!("segments_{}", h.name)
+                                };
+                                let o = TranscribeOptions {
+                                    head: (!h.name.is_empty()).then(|| h.name.clone()),
+                                    ..Default::default()
+                                };
+                                let segs = m
+                                    .transcribe_longform(&pcm, &v, &vad::SegmentOptions::default(), &o, &mut |_| true)
+                                    .unwrap();
+                                let want = case[&key].as_array().unwrap();
+                                let mut same = 0;
+                                for (s, w) in segs.iter().zip(want) {
+                                    let ok = (s.start - w[0].as_f64().unwrap()).abs() < 1e-6
+                                        && (s.end - w[1].as_f64().unwrap()).abs() < 1e-6
+                                        && s.heads[0].text == w[2].as_str().unwrap();
+                                    if ok {
+                                        same += 1;
+                                    } else {
+                                        failures.push(format!("{name} {key}: {:?} vs {w:?}", (s.start, s.end, &s.heads[0].text)));
+                                    }
+                                }
+                                if segs.len() != want.len() {
+                                    failures.push(format!("{name} {key}: {} segments vs {}", segs.len(), want.len()));
+                                }
+                                line += &format!("[{}] long-form {same}/{} segments identical; ", h.name, want.len());
+                            }
+                        }
                         Kind::Asr => {
                             for h in &m.heads {
                                 let res = h.transcribe(&e, pcm.len(), true, None);
@@ -231,7 +266,9 @@ fn real_checkpoints() {
                                         });
                                     line += &format!("words same {ok} ({n}); ");
                                     if !ok {
-                                        failures.push(format!("{name}: words differ"));
+                                        let got: Vec<(String, f64, f64)> =
+                                            res.words.iter().map(|w| (w.text.clone(), w.start, w.end)).collect();
+                                        failures.push(format!("{name}: words differ: {got:?} vs {ws}"));
                                     }
                                 }
                             }

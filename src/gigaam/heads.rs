@@ -359,16 +359,22 @@ impl EmoHead {
             .filter_map(|n| n.strip_prefix("head.").and_then(|r| r.strip_suffix(".weight")).map(str::to_string))
             .collect();
         names.sort_by_key(|n| n.split('.').filter_map(|p| p.parse::<usize>().ok()).collect::<Vec<_>>());
+        // A single `torch.nn.Linear` (the released `emo`): `head.weight`.
+        let names: Vec<String> = if w.has("head.weight") {
+            vec!["head".to_string()]
+        } else {
+            names.into_iter().map(|n| format!("head.{n}")).collect()
+        };
         if names.is_empty() {
             bail!("emotion head: no head.* weights");
         }
         let mut layers = Vec::new();
         for n in names {
-            let s = w.shape(&format!("head.{n}.weight"))?;
+            let s = w.shape(&format!("{n}.weight"))?;
             if s.len() != 2 {
-                bail!("emotion head: head.{n}.weight has shape {s:?}");
+                bail!("emotion head: {n}.weight has shape {s:?}");
             }
-            layers.push(w.dense(&format!("head.{n}"), s[0], s[1])?);
+            layers.push(w.dense(&n, s[0], s[1])?);
         }
         let classes = layers.last().unwrap().n_out;
         if classes != labels.len() {
