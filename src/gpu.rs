@@ -396,6 +396,11 @@ pub trait Backend: Send + Sync {
     fn ltx_session(&'static self) -> Option<Box<dyn dit::LtxSession>> {
         None
     }
+    /// A session running whole MAGI-2-preview transformer passes on the device
+    /// (`crate::magi2::dit`); None when the backend has none.
+    fn magi2_session(&'static self) -> Option<Box<dyn crate::magi2::dit::dev::Session>> {
+        None
+    }
     /// A session running LTX-2.5 DiffVAE blocks on the device; None when the backend has none.
     fn na_session(&'static self) -> Option<Box<dyn dit::NaSession>> {
         None

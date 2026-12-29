@@ -491,6 +491,11 @@ struct AttP {
     const float* qb;
     const float* kb;
 #endif
+#ifdef FLASH_SINK
+    // One more logit per head in every softmax's denominator, with no value (`sink[head]`, in
+    // the scaled scores' units; null: none): MAGI-2's attention sinks (`cuda_magi2.cu`).
+    const float* sink;
+#endif
 };
 
 __device__ __forceinline__ void put8(u32* d, const u32* s) {
@@ -865,6 +870,14 @@ __device__ __forceinline__ void flash_body(const AttP& p, u32 qlo, u32 qhi, u32 
         __syncthreads();
     }
     float f = p.vs[head] * (1.f / 16384.f);
+#ifdef FLASH_SINK
+    if (p.sink) {
+#pragma unroll
+        for (int mt = 0; mt < 2; mt++)
+#pragma unroll
+            for (int hq = 0; hq < 2; hq++) l[mt][hq] += flash_exp<NP>(p.sink[head] - m[mt][hq]);
+    }
+#endif
 #pragma unroll
     for (int mt = 0; mt < 2; mt++)
 #pragma unroll

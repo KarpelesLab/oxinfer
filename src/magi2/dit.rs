@@ -27,6 +27,10 @@ use crate::model::{Lin, Quant};
 use crate::safetensors::ModelFiles;
 use anyhow::{Context, Result, bail};
 
+#[doc(hidden)]
+#[path = "dit_dev.rs"]
+pub mod dev;
+
 /// One packed forward's inputs (what `Magi2DataProxy.process_input` hands the model).
 #[derive(Clone, Debug, Default)]
 pub struct Packed {
@@ -152,6 +156,8 @@ impl<'a> Adapters<'a> {
 struct MhcHalf<'a> {
     /// One projection, or one per modality (MAGI-2).
     phi: Vec<DLin<'a>>,
+    /// The same as `[sets][n C][2n + n^2]` (`x @ phi`), for a device session.
+    phi_t: Vec<f32>,
     alpha: [f32; 3],
     /// `1 / sqrt(n C)` (the preview's `matmul_scale`; 1 where it is folded into `phi`).
     scale: f32,
@@ -193,6 +199,7 @@ impl<'a> Mhc<'a> {
                     let a = |w: &str| vecf(files, &format!("{p}.mhc_alpha_{w}_{s}"), 1).map(|v| v[0]);
                     Ok(MhcHalf {
                         phi: vec![DLin::from_f32(&t, None, k, n * c)?],
+                        phi_t: phi,
                         alpha: [a("pre")?, a("post")?, a("res")?],
                         scale: 1.0 / ((n * c) as f32).sqrt(),
                         bias_pre: vecf(files, &format!("{p}.mhc_bias_pre_{s}"), n)?,
@@ -216,7 +223,16 @@ impl<'a> Mhc<'a> {
                 let half = |s: &str| -> Result<MhcHalf<'a>> {
                     let w = vecf(files, &format!("{p}.mhc_{s}.proj.weight"), nm * k * n * c)?;
                     let b = vecf(files, &format!("{p}.mhc_{s}.bias"), k)?;
+                    let mut phi_t = vec![0f32; w.len()];
+                    for (src, dst) in w.chunks(k * n * c).zip(phi_t.chunks_mut(k * n * c)) {
+                        for j in 0..k {
+                            for i in 0..n * c {
+                                dst[i * k + j] = src[j * n * c + i];
+                            }
+                        }
+                    }
                     Ok(MhcHalf {
+                        phi_t,
                         phi: w
                             .chunks(k * n * c)
                             .map(|m| DLin::from_f32(m, None, k, n * c))
@@ -582,6 +598,18 @@ impl<'a> Moe<'a> {
         })
     }
 
+    /// The experts' device copies (made at the first ask; None: the device took none).
+    fn device(&self, be: &dyn crate::gpu::Backend) -> Option<&crate::gpu::DeviceWeight> {
+        let (dh, de) = (self.d_head, self.cfg.expert_inter);
+        self.dev
+            .get_or_init(|| {
+                let gu: Vec<_> = self.gate_up.iter().map(|l| l.as_ref()).collect();
+                let dn: Vec<_> = self.w_down.iter().map(|l| l.as_ref()).collect();
+                be.upload_moe(&gu, None, &dn, dh, de, crate::gpu::MoeAct::SwigluOai { alpha: 1.702, limit: 7.0 })
+            })
+            .as_ref()
+    }
+
     /// Each `(token, head)`'s experts and weights (`compute_topk_probs_and_indices`).
     pub(crate) fn route(&self, x: &[f32]) -> Vec<Vec<(usize, f32)>> {
         let (nh, ne, dh) = (self.cfg.heads, self.cfg.experts, self.d_head);
@@ -626,12 +654,8 @@ impl<'a> Moe<'a> {
         let mut y = vec![0f32; rows_n * dh];
         // CUDA: every (token, head) row through its experts in one submission.
         if let Some(be) = crate::gpu::active().filter(|b| b.name().starts_with("cuda")) {
-            let dev = self.dev.get_or_init(|| {
-                let gu: Vec<_> = self.gate_up.iter().map(|l| l.as_ref()).collect();
-                let dn: Vec<_> = self.w_down.iter().map(|l| l.as_ref()).collect();
-                be.upload_moe(&gu, None, &dn, dh, de, crate::gpu::MoeAct::SwigluOai { alpha: 1.702, limit: 7.0 })
-            });
-            let ok = dev.as_ref().is_some_and(|dev| be.moe(x, rows_n, dh, de, &routes, dev, &mut y));
+            let dev = self.device(be);
+            let ok = dev.is_some_and(|dev| be.moe(x, rows_n, dh, de, &routes, dev, &mut y));
             if super::nn::trace() {
                 eprintln!("[magi2 experts {rows_n} rows: uploaded {}, device {ok}]", dev.is_some());
             }
@@ -765,6 +789,9 @@ pub struct Dit<'a> {
     pub cfg: DitConfig,
     adapters: Adapters<'a>,
     layers: Vec<Layer<'a>>,
+    /// The device's whole-pass session (asked for at the first pass on an accelerator; None
+    /// inside: it has none).
+    session: std::sync::Mutex<Option<Option<Box<dyn dev::Session>>>>,
 }
 
 impl<'a> Dit<'a> {
@@ -809,12 +836,23 @@ impl<'a> Dit<'a> {
             let mhc = Mhc::load(files, &p, &cfg, nm).with_context(|| format!("MAGI-2 layer {l} mHC"))?;
             layers.push(Layer { attn, mlp, mhc });
         }
-        Ok(Self { cfg, adapters, layers })
+        Ok(Self {
+            cfg,
+            adapters,
+            layers,
+            session: std::sync::Mutex::new(None),
+        })
     }
 
     /// The velocities of every token (`[t, max(video_in, audio_in)]`, token order; text rows
     /// zero).
     pub fn forward(&self, p: &Packed) -> Result<Vec<f32>> {
+        Ok(self.forward_on(p, Some(dev::Opts::from_env()))?.0)
+    }
+
+    /// [`Self::forward`], the layers in one pass of the device's session with `opts` when there
+    /// is one (None: one operation at a time); whether they were.
+    pub fn forward_on(&self, p: &Packed, opts: Option<dev::Opts>) -> Result<(Vec<f32>, bool)> {
         let width = self.cfg.width();
         let (mut x, rope) = self.adapters.embed(p, width)?;
         let tc = self.cfg.time_channels;
@@ -830,11 +868,155 @@ impl<'a> Dit<'a> {
         let mut s = ord.sort(&x, width);
         drop(x);
         let keys = Keys::Segments(&p.cu);
-        for layer in &self.layers {
-            s = self.layer(layer, &s, &ord, &rope, &keys);
+        let on = match opts.and_then(|o| self.device_pass(&s, &ord, &rope, &p.cu, o)) {
+            Some(out) => {
+                s = out;
+                true
+            }
+            None => false,
+        };
+        if !on {
+            for layer in &self.layers {
+                s = self.layer(layer, &s, &ord, &rope, &keys);
+            }
         }
         let x = ord.unsort(&s, width);
-        Ok(self.adapters.head(&x, &p.modality, width))
+        Ok((self.adapters.head(&x, &p.modality, width), on))
+    }
+
+    /// Every layer in one pass of the device's session (`dev::Session`), the residual `s`
+    /// (`[t, n C]`, modality order) in and out; None when there is none, it declined or
+    /// `OXINFER_MAGI2_SESSION=0` (the layers then run one operation at a time).
+    fn device_pass(&self, s: &[f32], ord: &Order, rope: &Rope, cu: &[usize], opts: dev::Opts) -> Option<Vec<f32>> {
+        if !opts.on {
+            return None;
+        }
+        let be = crate::gpu::active()?;
+        let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        let sess = sess.get_or_insert_with(|| be.magi2_session()).as_mut()?;
+        let mut model = self.dev_model(be)?;
+        (model.chunk, model.split_attention) = (opts.chunk, opts.split_attention);
+        let perm: Vec<u32> = ord.perm.iter().map(|&i| i as u32).collect();
+        let (cos, sin) = (
+            nn::gather(&rope.cos, rope.half, &ord.perm),
+            nn::gather(&rope.sin, rope.half, &ord.perm),
+        );
+        let input = dev::Input {
+            s,
+            counts: ord.counts,
+            perm: &perm,
+            cu,
+            cos: &cos,
+            sin: &sin,
+        };
+        let mut out = Vec::new();
+        let ok = sess.forward(&model, &input, &mut out);
+        if nn::trace() {
+            eprintln!(
+                "[magi2 whole-pass session over {} rows: {}]",
+                perm.len(),
+                if ok { "device" } else { "declined" }
+            );
+        }
+        ok.then_some(out)
+    }
+
+    /// The layers as a device session takes them (None: a weight has no device copy).
+    fn dev_model<'s>(&'s self, be: &dyn crate::gpu::Backend) -> Option<dev::Model<'s>> {
+        fn dl<'s>(l: &'s Lin<'_>, n_out: usize, n_in: usize) -> Option<crate::gpu::dit::Lin<'s>> {
+            Some(crate::gpu::dit::Lin {
+                w: l.as_ref(),
+                dev: l.device_weight_unfolded(n_out, n_in)?,
+                n_out,
+                n_in,
+                bias: None,
+                side: None,
+                side_gains: Vec::new(),
+                rot: None,
+            })
+        }
+        fn ml<'s>(m: &'s MLin<'_>) -> Option<Vec<crate::gpu::dit::Lin<'s>>> {
+            m.w.iter().map(|l| dl(l, m.n_out, m.n_in)).collect()
+        }
+        fn one<'s>(m: &'s MLin<'_>) -> Option<crate::gpu::dit::Lin<'s>> {
+            if m.w.len() != 1 {
+                return None;
+            }
+            dl(&m.w[0], m.n_out, m.n_in)
+        }
+        let half = |h: &'s MhcHalf<'a>| dev::MhcHalf {
+            phi: &h.phi_t,
+            sets: h.phi.len(),
+            alpha: h.alpha.map(|a| a * h.scale),
+            bias: [&h.bias_pre[..], &h.bias_post, &h.bias_res].concat(),
+        };
+        let mut layers = Vec::with_capacity(self.layers.len());
+        for l in &self.layers {
+            let a = &l.attn;
+            let attn = dev::Attn {
+                pre_norm: &a.pre_norm,
+                qkv: ml(&a.qkv)?,
+                gate: ml(a.gate.as_ref()?)?,
+                proj: ml(&a.proj)?,
+                q_norm: &a.q_norm,
+                k_norm: &a.k_norm,
+                sinks: a.sinks.as_deref(),
+            };
+            let mlp = match &l.mlp {
+                Mlp::Dense(d) => dev::Mlp::Dense(dev::Dense {
+                    pre_norm: &d.pre_norm,
+                    up: ml(&d.up)?,
+                    down: ml(&d.down)?,
+                    halves: d.halves,
+                }),
+                Mlp::Moe(m) => {
+                    let e = &m.moe;
+                    dev::Mlp::Moe(Box::new(dev::Moe {
+                        pre_norm: &m.pre_norm,
+                        split: one(&m.split)?,
+                        merge: one(&m.merge)?,
+                        shared_up: one(&m.shared_fc1)?,
+                        shared_down: one(&m.shared_fc2)?,
+                        modal_up: ml(&m.ms_fc1)?,
+                        modal_down: ml(&m.ms_fc2)?,
+                        halves: m.halves,
+                        router: &e.gate,
+                        bias: &e.bias,
+                        experts: e.device(be)?,
+                        gate_up: &e.gate_up,
+                        down: &e.w_down,
+                        heads: e.cfg.heads,
+                        experts_per_head: e.cfg.experts,
+                        top_k: e.cfg.top_k,
+                        d_expert: e.cfg.expert_inter,
+                        route_scale: e.cfg.route_scale,
+                        route_norm: e.cfg.route_norm,
+                        sigmoid: e.cfg.sigmoid,
+                    }))
+                }
+            };
+            layers.push(dev::Layer {
+                attn,
+                mlp,
+                mhc: dev::Mhc {
+                    norm: &l.mhc.norm,
+                    attn: half(&l.mhc.attn),
+                    mlp: half(&l.mhc.mlp),
+                },
+            });
+        }
+        Some(dev::Model {
+            layers,
+            streams: self.cfg.streams,
+            hidden: self.cfg.hidden,
+            heads: self.cfg.heads(),
+            kv_heads: self.cfg.kv_heads,
+            head_dim: self.cfg.head_dim,
+            rope_half: 3 * self.adapters.bands.len(),
+            key: self.layers.as_ptr() as usize,
+            chunk: 0,
+            split_attention: false,
+        })
     }
 
     fn layer(&self, l: &Layer, s: &[f32], ord: &Order, rope: &Rope, keys: &Keys) -> Vec<f32> {
@@ -847,5 +1029,185 @@ impl<'a> Dit<'a> {
             Mlp::Moe(m) => m.forward(&input, &ord.counts),
         };
         l.mhc.post(&s, &m, &post, &res)
+    }
+}
+
+/// The device session's pass against the host's on a small random transformer of the device's
+/// shapes (heads of 128, four streams, MoE heads of 256). It installs the CUDA backend for the
+/// whole test process, so it runs with `OXINFER_MAGI2_CUDA_TEST=1` (or `OXINFER_REQUIRE_CUDA=1`,
+/// which also fails it without an NVIDIA GPU) only: `cargo test --lib magi2::dit::dev_tests`.
+#[cfg(all(test, feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+mod dev_tests {
+    use super::*;
+    use crate::magi2::data::{self, Dims, Item};
+
+    fn cuda_on() -> bool {
+        let require = std::env::var_os("OXINFER_REQUIRE_CUDA").is_some_and(|v| v != "0");
+        if !require && std::env::var_os("OXINFER_MAGI2_CUDA_TEST").is_none() {
+            return false;
+        }
+        if !crate::gpu::initialized() {
+            let plat = crate::platform::detect();
+            let Some(g) = plat.gpus.iter().find(|g| g.kind == crate::platform::GpuKind::Cuda) else {
+                assert!(!require, "OXINFER_REQUIRE_CUDA: no CUDA device");
+                return false;
+            };
+            match crate::cuda::CudaBackend::new(g.index) {
+                Ok(b) => crate::gpu::install(Some(Box::new(b))),
+                Err(e) => panic!("{e}"),
+            }
+        }
+        let on = crate::gpu::active().is_some_and(|b| b.name().starts_with("cuda"));
+        assert!(on || !require, "OXINFER_REQUIRE_CUDA: the CUDA backend is not active");
+        on
+    }
+
+    /// Heads of 128, four streams, MoE heads of 256 over `experts` experts, `top_k` of them.
+    fn config(experts: usize, top_k: usize) -> DitConfig {
+        let mut c = super::super::tiny::preview_config();
+        c.hidden = 512;
+        c.head_dim = 128;
+        c.q_heads = 4;
+        c.kv_heads = 4;
+        c.video_in = 16;
+        c.audio_in = 16;
+        c.text_in = 64;
+        c.ffn = 256;
+        c.time_channels = 64;
+        c.moe.heads = 2;
+        c.moe.split = 512;
+        c.moe.experts = experts;
+        c.moe.top_k = top_k;
+        c.moe.expert_inter = 128;
+        c.moe.shared_inter = 128;
+        c.moe.modality_inter = 128;
+        c.moe.route_scale = 2.5;
+        c
+    }
+
+    fn rel(a: &[f32], b: &[f32]) -> (f64, f64) {
+        assert_eq!(a.len(), b.len());
+        let (mut d, mut w, mut mx, mut mb) = (0f64, 0f64, 0f64, 0f64);
+        for (&x, &y) in a.iter().zip(b) {
+            d += ((x - y) as f64).powi(2);
+            w += (y as f64).powi(2);
+            mx = mx.max((x - y).abs() as f64);
+            mb = mb.max(y.abs() as f64);
+        }
+        ((d / w.max(1e-30)).sqrt(), mx / mb.max(1e-30))
+    }
+
+    /// The guided packed batch of the tests (two items, 72 video tokens, 9 audio rows, 13 and
+    /// 21 text rows).
+    fn batch(c: &DitConfig) -> Packed {
+        let mut r = super::super::tiny::Rng(5);
+        let mut v = |n: usize| (0..n).map(|_| r.next()).collect::<Vec<f32>>();
+        let d = Dims {
+            c: c.video_in,
+            t: 3,
+            h: 4,
+            w: 6,
+            audio_c: c.audio_in,
+            text_dim: c.text_in,
+            time_channels: c.time_channels,
+        };
+        let (video, audio, text, null) = (v(c.video_in * 72), v(c.audio_in * 9), v(c.text_in * 13), v(c.text_in * 21));
+        let item = |text| Item {
+            video: &video,
+            audio: &audio,
+            text,
+            images: &[],
+            t: 0.62,
+        };
+        data::pack_preview(&[item(&text), item(&null)], &d)
+    }
+
+    /// The whole device pass against the host's: every expert active (no selection near a tie
+    /// to flip between the two), the experts bf16 and Q4, the rows in one chunk and in chunks
+    /// of 40, attention operands as halves and as pairs of halves.
+    #[test]
+    fn device_pass_matches_host() {
+        if !cuda_on() {
+            return;
+        }
+        let c = config(8, 8);
+        let dir = std::env::temp_dir().join(format!("oxinfer-magi2-dev-{}", std::process::id()));
+        let path = dir.join("dit.safetensors");
+        super::super::tiny::preview_tensors(&c, 23).write(&path).unwrap();
+        let files = ModelFiles::open_file(&path, false).unwrap();
+        let p = batch(&c);
+        for experts in [Quant::Bf16, Quant::Q4] {
+            let dit = Dit::load_with(c.clone(), &files, Quant::Bf16, experts, None).unwrap();
+            let (host, on) = crate::gpu::on_cpu(|| dit.forward_on(&p, None)).unwrap();
+            assert!(!on);
+            for (chunk, split) in [(0, false), (40, false), (0, true)] {
+                let o = dev::Opts {
+                    on: true,
+                    chunk,
+                    split_attention: split,
+                };
+                let (out, on) = dit.forward_on(&p, Some(o)).unwrap();
+                assert!(on, "the device declined the pass");
+                let (l2, mx) = rel(&out, &host);
+                eprintln!("magi2 device pass ({experts:?} experts, chunk {chunk}, split {split}): rel L2 {l2:.2e}, max {mx:.2e}");
+                assert!(l2 < 2e-3 && mx < 5e-3, "rel L2 {l2:.2e}, max {mx:.2e}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The device's top-k selection: 3 of 16 experts a head, the router's logits small (scores
+    /// spread out, so few selections sit near a tie that the device's rounding could flip):
+    /// one layer at a time and all four.
+    #[test]
+    fn device_routing_matches_host() {
+        if !cuda_on() {
+            return;
+        }
+        let c = config(16, 3);
+        let dir = std::env::temp_dir().join(format!("oxinfer-magi2-route-{}", std::process::id()));
+        let path = dir.join("dit.safetensors");
+        let mut t = super::super::tiny::preview_tensors(&c, 29);
+        for (name, _, v) in t.list.iter_mut() {
+            if name.ends_with("moe_mlp.gate") {
+                v.iter_mut().for_each(|x| *x *= 0.25);
+            }
+        }
+        t.write(&path).unwrap();
+        let files = ModelFiles::open_file(&path, false).unwrap();
+        let p = batch(&c);
+        for only in [Some(&[1usize][..]), Some(&[2]), None] {
+            let dit = Dit::load_with(c.clone(), &files, Quant::Bf16, Quant::Bf16, only).unwrap();
+            let (host, _) = crate::gpu::on_cpu(|| dit.forward_on(&p, None)).unwrap();
+            let o = dev::Opts {
+                on: true,
+                chunk: 0,
+                split_attention: false,
+            };
+            let (out, on) = dit.forward_on(&p, Some(o)).unwrap();
+            assert!(on, "the device declined the pass");
+            let (l2, mx) = rel(&out, &host);
+            // Per token (its velocity row): a selection the device's rounding flipped moves a
+            // few tokens a lot; a wrong selection would move most of them.
+            let w = c.video_in.max(c.audio_in);
+            let mut e: Vec<f64> = out
+                .chunks(w)
+                .zip(host.chunks(w))
+                .filter(|(_, h)| h.iter().any(|&v| v != 0.0))
+                .map(|(o, h)| rel(o, h).0)
+                .collect();
+            e.sort_by(f64::total_cmp);
+            let (med, off) = (e[e.len() / 2], e.iter().filter(|&&v| v > 1e-2).count());
+            eprintln!(
+                "magi2 device routing (layers {only:?}): rel L2 {l2:.2e}, max {mx:.2e}; per token median {med:.2e}, {off} of {} past 1e-2",
+                e.len()
+            );
+            assert!(
+                med < 2e-3 && off * 20 <= e.len(),
+                "median {med:.2e}, {off} of {} tokens past 1e-2",
+                e.len()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

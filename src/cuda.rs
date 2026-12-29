@@ -4847,6 +4847,7 @@ impl Backend for CudaBackend {
             flux::unet::report(),
             flux::cohere::report(),
             flux::ltx::report(),
+            flux::magi2::report(),
             flux::ltx::voc::report(),
             crate::cuda_vae::ltx::report(),
             match VIEW_BYTES.load(Ordering::Relaxed) {
@@ -4900,6 +4901,10 @@ impl Backend for CudaBackend {
 
     fn ltx_session(&'static self) -> Option<Box<dyn crate::gpu::dit::LtxSession>> {
         flux::ltx::CudaLtx::new(self).map(|s| Box::new(s) as Box<dyn crate::gpu::dit::LtxSession>)
+    }
+
+    fn magi2_session(&'static self) -> Option<Box<dyn crate::magi2::dit::dev::Session>> {
+        flux::magi2::CudaMagi2::new(self).map(|s| Box::new(s) as Box<dyn crate::magi2::dit::dev::Session>)
     }
 
     fn na_session(&'static self) -> Option<Box<dyn crate::gpu::dit::NaSession>> {
