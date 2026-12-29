@@ -127,7 +127,8 @@ activations as two halves; `OXINFER_MAGI2_VAE_GPU=0` keeps it on the host). The 
 `vrms` with an epsilon and a ReLU variant. The decode streams its output frames to the caller
 one at a time, so neither the device nor the host holds the clip. The Wan2.2 VAE has no
 whole-pass device path yet: its convolutions go to the accelerator layer by layer (`Conv::forward`,
-float32 products), the rest on the host.
+float32 products), the rest on the host. On Metal both run that way (no whole-pass Metal engine
+for these networks yet): the convolutions on the GPU one layer at a time, the frames on the host.
 
 Device against host on the tiny decoder (`turbo_vaed::dev::tests::device_matches_host`, two
 windows and a padded one): max |diff| 3.3e-6. On the released weights at 256x256
@@ -149,11 +150,31 @@ mizuki (Threadripper 9970X, RTX 5080 16 GB), `magi2_vae_check`:
 | TurboVAED, 15 latent frames to 57 frames 1088x1920 | | 23.7 s | |
 | TurboVAED, 63 latent frames to 249 frames 1088x1920 (10 s at 25 fps) | | 79.2 s | |
 
+Mac Studio M3 Ultra, Metal (per layer), against its own CPU path:
+
+| | Metal | CPU | Metal vs CPU |
+|---|---|---|---|
+| TurboVAED, 3 latent frames to 9 frames 256x256 | 2.13 s | 7.83 s | max abs 5.0e-4, 95.0 dB |
+| TurboVAED, 15 latent frames to 57 frames 1088x1920 | 176.9 s | | |
+| Wan2.2 encode, 5 frames 256x256 / decode | 0.56 s / 1.10 s | | max abs 4.1e-4 / 3.0e-3 |
+| Wan2.2 encode, one 512x896 image / decode | 0.54 s / 1.46 s | | |
+
 The 1088x1920 TurboVAED decodes take 11.9 GB of device buffers (the pass's high-water mark,
 whatever the length). `OXINFER_VAE_GPU_HALF=1` (one float16 product a step) is only 10% faster
 (21.2 s for the 15 frames) for 1.4e-3 max abs (90.0 dB against the float32 reference), so the
 default stays. The Wan2.2 decode of one latent frame at 1088x1920 needs more than 12 GB of host
 memory (four frames of 256 channels at 544x960 per tensor); MAGI-2 decodes with TurboVAED.
+
+### Not done
+
+- A whole-pass device path for the Wan2.2 VAE (CUDA: its float32 layers would need the engine's
+  float32 kernel, which `Conv::rows_f32` does not hand over for split layers; the `AvgDown3D` /
+  `DupUp3D` shortcuts and the attention would go through the host), and Metal engines for both
+  networks (Metal runs them layer by layer).
+- Spatial tiling for the Wan2.2 decode at 1088x1920 (TurboVAED is MAGI-2's decoder; the Wan2.2
+  decode is there for checks and for latents of other Wan2.2 models).
+- The CPU path is 4 to 7 times slower than PyTorch's on the same machine (float32 as bf16 pairs
+  for the Wan2.2 VAE, unfolded convolutions).
 
 ## Audio VAE
 
