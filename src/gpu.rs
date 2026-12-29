@@ -734,8 +734,10 @@ fn switch(a: &AtomicU8, env: &'static OnceLock<Option<String>>, var: &str, on_en
 
 /// Keeps GPU matmuls bit-identical to the CPU: no reduced-precision matrix units (Metal on
 /// M5/A19 converts inputs to half with f32 accumulation, a KL divergence of 1e-7 to 1e-3 from
-/// the CPU). Process-wide, takes effect on the next dispatch. Default: off, or
-/// `OXINFER_METAL_MMA=0`.
+/// the CPU). Process-wide, takes effect on the next dispatch: every thread's, a server's other
+/// requests included (the MAGI-2 CUDA session declines while it is on). For one part of one
+/// request (a text encoder's pass) use [`exact_here`], which leaves the other
+/// threads alone. Default: off, or `OXINFER_METAL_MMA=0`.
 pub fn set_exact(on: bool) {
     EXACT.store(if on { 1 } else { 2 }, Ordering::Relaxed);
 }
@@ -813,8 +815,8 @@ pub fn exact() -> bool {
         return true;
     }
     // Tests: a GPU test's thread ([`with_test_gpu`]) does not see the process-wide setting that
-    // another test running beside it switches on for a while (qwen_image's pipelines), only
-    // the environment's.
+    // another test running beside it switches on for a while (OmniGen2's and Step1X-Edit's
+    // pipelines; Qwen-Image's take [`exact_here`]), only the environment's.
     #[cfg(test)]
     if TEST_GPU_HERE.with(|c| c.get()) {
         return std::env::var("OXINFER_METAL_MMA").is_ok_and(|v| v == "0");
