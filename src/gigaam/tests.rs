@@ -393,3 +393,172 @@ fn zapformer_real() {
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
+
+/// A GGUF conversion against the checkpoint it was made from (`OXINFER_GIGAAM_GGUF`: lines of
+/// `conversion.gguf original-dir [language]`, `OXINFER_GIGAAM_AUDIO`: WAV files separated by
+/// `:`): the encoder outputs' largest difference and each head's transcript (full context,
+/// and streamed at 160 ms for a Zapformer), the conversion's head named as the original's.
+#[test]
+#[ignore = "needs GGUF conversions and their original checkpoints"]
+fn gguf_conversions() {
+    let (Some(list), Some(audio)) = (std::env::var_os("OXINFER_GIGAAM_GGUF"), std::env::var("OXINFER_GIGAAM_AUDIO").ok()) else {
+        return;
+    };
+    let audio: Vec<(String, Vec<f32>)> = audio.split(':').map(|p| (p.to_string(), wav(std::path::Path::new(p)))).collect();
+    // (The last original only: they come in groups.)
+    let mut original: Option<(String, GigaAm)> = None;
+    let mut failures = Vec::new();
+    for line in std::fs::read_to_string(list).unwrap().lines().filter(|l| !l.trim().is_empty()) {
+        let mut parts = line.split_whitespace();
+        let (conv, orig, language) = (parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap_or(""));
+        // `conversion-tag:original-tag` (egorsok's `ru` row is the reference's `ru-en`).
+        let (language, orig_language) = match language.split_once(':') {
+            Some((a, b)) => (Some(a.to_string()), Some(b.to_string())),
+            None if language.is_empty() => (None, None),
+            None => (Some(language.to_string()), Some(language.to_string())),
+        };
+        let t0 = std::time::Instant::now();
+        let g = GigaAm::load(std::path::Path::new(conv)).unwrap();
+        let load = t0.elapsed().as_secs_f64();
+        if original.as_ref().is_none_or(|(p, _)| p != orig) {
+            // (The previous one dropped first.)
+            drop(original.take());
+            original = Some((orig.to_string(), GigaAm::load(std::path::Path::new(orig)).unwrap()));
+        }
+        let o = &original.as_ref().unwrap().1;
+        let eo = EncodeOptions {
+            language: language.clone(),
+            future_context_ms: None,
+        };
+        let base = std::path::Path::new(conv).file_name().unwrap().to_string_lossy().to_string();
+        for (name, pcm) in &audio {
+            let oo = EncodeOptions {
+                language: orig_language.clone(),
+                future_context_ms: None,
+            };
+            let (a, b) = (g.encode(pcm, &eo).unwrap(), o.encode(pcm, &oo).unwrap());
+            let d = max_abs(&a.data, &b.data);
+            let scale = b.data.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let to = TranscribeOptions {
+                encode: eo.clone(),
+                ..Default::default()
+            };
+            let t1 = std::time::Instant::now();
+            let got = g.transcribe(pcm, &to).unwrap();
+            let el = t1.elapsed().as_secs_f64();
+            let want = o
+                .transcribe(
+                    pcm,
+                    &TranscribeOptions {
+                        encode: oo.clone(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let mut line = format!("{base} {name}: load {load:.2}s, encoder max abs {d:.2e} (of {scale:.2}), {el:.2}s");
+            for h in &got {
+                let w = want
+                    .iter()
+                    .find(|w| w.head == h.head || (w.head == "e2e" && h.head.is_empty()))
+                    .unwrap();
+                let (hw, ww): (Vec<&str>, Vec<&str>) = (h.text.split_whitespace().collect(), w.text.split_whitespace().collect());
+                let diff = word_distance(&hw, &ww);
+                line += &format!(
+                    "; head {:?}: {}",
+                    h.head,
+                    if h.text == w.text {
+                        "same text".to_string()
+                    } else {
+                        format!("{diff} of {} words differ: {:?} vs {:?}", ww.len(), h.text, w.text)
+                    }
+                );
+                if h.text != w.text && std::env::var_os("OXINFER_GIGAAM_GGUF_EXACT").is_some() {
+                    failures.push(format!("{base} {name} {}", h.head));
+                }
+            }
+            if g.zapformer().is_some() {
+                let stream = |m: &GigaAm, language: Option<&str>| -> String {
+                    let mut s = m.stream(160, language, Some("e2e")).unwrap();
+                    let mut text = String::new();
+                    for piece in pcm.chunks(1600) {
+                        for p in s.push(piece).unwrap() {
+                            text += &p.text;
+                        }
+                    }
+                    for p in s.flush().unwrap() {
+                        text += &p.text;
+                    }
+                    text
+                };
+                let (sg, so) = (stream(&g, language.as_deref()), stream(o, orig_language.as_deref()));
+                line += &format!("; streamed 160 ms {}", if sg == so { "same" } else { "DIFFERENT" });
+            }
+            eprintln!("{line}");
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// The word-level edit distance of two transcripts.
+fn word_distance(a: &[&str], b: &[&str]) -> usize {
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.iter().enumerate() {
+        let mut cur = vec![i + 1; b.len() + 1];
+        for (j, y) in b.iter().enumerate() {
+            cur[j + 1] = (prev[j] + usize::from(x != y)).min(prev[j + 1] + 1).min(cur[j] + 1);
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+/// What batching the long-form segments through the encoder could save
+/// (`OXINFER_GIGAAM_LONG="MODEL_DIR VAD_DIR WAV"`): the time of the segments encoded one by one,
+/// against the same audio as one sequence (the most a batch of them could share, at more
+/// attention work), medians of 5 interleaved runs.
+#[test]
+#[ignore = "needs a real checkpoint, the VAD and a long recording"]
+fn longform_batch_probe() {
+    let Some(spec) = std::env::var("OXINFER_GIGAAM_LONG").ok() else {
+        return;
+    };
+    let mut p = spec.split_whitespace();
+    let (m, vd, w) = (p.next().unwrap(), p.next().unwrap(), p.next().unwrap());
+    let m = GigaAm::load(std::path::Path::new(m)).unwrap();
+    let v = vad::Vad::load(std::path::Path::new(vd)).unwrap();
+    let pcm = wav(std::path::Path::new(w));
+    let bounds = v.segment(&pcm, &vad::SegmentOptions::default()).unwrap();
+    let segs: Vec<&[f32]> = bounds
+        .iter()
+        .map(|&(s, e)| &pcm[(s * 16000.0).round() as usize..((e * 16000.0).round() as usize).min(pcm.len())])
+        .collect();
+    let joined: Vec<f32> = segs.concat();
+    let o = EncodeOptions::default();
+    let (mut one, mut all) = (Vec::new(), Vec::new());
+    for _ in 0..5 {
+        let t = std::time::Instant::now();
+        for s in &segs {
+            std::hint::black_box(m.encode(s, &o).unwrap());
+        }
+        one.push(t.elapsed().as_secs_f64());
+        let t = std::time::Instant::now();
+        std::hint::black_box(m.encode(&joined, &o).unwrap());
+        all.push(t.elapsed().as_secs_f64());
+    }
+    let med = |v: &mut Vec<f64>| {
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v[v.len() / 2]
+    };
+    let t = std::time::Instant::now();
+    v.segment(&pcm, &vad::SegmentOptions::default()).unwrap();
+    let vad_secs = t.elapsed().as_secs_f64();
+    eprintln!(
+        "{} segments ({:.1} s of {:.1} s): one by one {:.3}s, as one sequence {:.3}s, VAD {:.3}s",
+        segs.len(),
+        joined.len() as f64 / 16000.0,
+        pcm.len() as f64 / 16000.0,
+        med(&mut one),
+        med(&mut all),
+        vad_secs
+    );
+}

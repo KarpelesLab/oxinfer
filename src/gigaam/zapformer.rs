@@ -18,9 +18,9 @@
 //!
 //! Activations are row-major `[frames, width]` float32 throughout.
 
+use super::Weights;
 use super::language::{Film, LanguageConditioning};
 use crate::kernels::{axpy, dot, for_chunks};
-use crate::safetensors::ModelFiles;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 
@@ -252,7 +252,7 @@ pub(crate) struct Linear {
 }
 
 impl Linear {
-    pub(crate) fn load(files: &ModelFiles, p: &str, n_out: usize, n_in: usize, bias: bool) -> Result<Self> {
+    pub(crate) fn load(files: &Weights, p: &str, n_out: usize, n_in: usize, bias: bool) -> Result<Self> {
         Ok(Self {
             w: tensor(files, &format!("{p}.weight"), n_out * n_in)?,
             b: if bias {
@@ -282,10 +282,10 @@ impl Linear {
 }
 
 /// A float32 copy of tensor `name` of `n` values (float16 and bfloat16 checkpoints widened).
-pub(crate) fn tensor(files: &ModelFiles, name: &str, n: usize) -> Result<Vec<f32>> {
-    let info = files.info(name).with_context(|| format!("missing tensor {name}"))?;
-    let have: usize = info.shape.iter().product();
-    ensure!(have == n, "tensor {name} has shape {:?}, expected {n} values", info.shape);
+pub(crate) fn tensor(files: &Weights, name: &str, n: usize) -> Result<Vec<f32>> {
+    let shape = files.shape(name)?;
+    let have: usize = shape.iter().product();
+    ensure!(have == n, "tensor {name} has shape {shape:?}, expected {n} values");
     files.f32(name)
 }
 
@@ -328,7 +328,7 @@ struct Conv2d {
 }
 
 impl Conv2d {
-    fn load(files: &ModelFiles, p: &str, c_in: usize, c_out: usize, k: usize, depthwise: bool) -> Result<Self> {
+    fn load(files: &Weights, p: &str, c_in: usize, c_out: usize, k: usize, depthwise: bool) -> Result<Self> {
         let per = if depthwise { 1 } else { c_in };
         let raw = tensor(files, &format!("{p}.weight"), c_out * per * k * k)?;
         let w = if depthwise {
@@ -453,7 +453,7 @@ struct FrontendCache {
 }
 
 impl Frontend {
-    fn load(files: &ModelFiles, p: &str, c: &ZapformerConfig) -> Result<Self> {
+    fn load(files: &Weights, p: &str, c: &ZapformerConfig) -> Result<Self> {
         let [c1, c2, c3] = c.frontend_channels;
         let k_next = if c.causal_frontend { 3 } else { 7 };
         Ok(Self {
@@ -974,29 +974,67 @@ pub struct Zapformer {
     film: Option<Film>,
 }
 
-fn scalar(files: &ModelFiles, name: &str) -> Result<f32> {
+fn scalar(files: &Weights, name: &str) -> Result<f32> {
     Ok(tensor(files, name, 1)?[0])
 }
 
 /// The rotary table the reference computes (`RoPETable`), for checkpoints without theirs.
+/// The rotary tables of a checkpoint that does not store them (the GGUF conversions), as every
+/// released checkpoint stores them: the reference's `RoPETable` (float32 `inv_freq = 1 /
+/// 10000^(2i/dim)` and angles `t * inv_freq`, the sines and cosines of PyTorch's float32 kernels)
+/// rounded to float16. Here each value is the correctly rounded float32 sine or cosine of the
+/// same float32 angle, rounded to float16, which is the stored value everywhere but where
+/// PyTorch's kernel rounds the other way: those few values ([`ROPE_FIXES`]) are taken as stored.
+/// For the released widths (32 and 64) the tables equal the stored ones, all 10000 positions.
 fn rope_table(dim: usize, len: usize) -> (Vec<f32>, Vec<f32>) {
     let half = dim / 2;
-    let inv: Vec<f32> = (0..half).map(|i| 1.0 / 10000f32.powf((2 * i) as f32 / dim as f32)).collect();
+    let inv: Vec<f32> = (0..half)
+        .map(|i| 1.0 / (10000f64.powf(((2 * i) as f32 / dim as f32) as f64) as f32))
+        .collect();
+    let r16 = |v: f64| half::f16::from_f32(v as f32).to_f32();
     let mut cos = vec![0f32; len * half];
     let mut sin = vec![0f32; len * half];
     for t in 0..len {
         for j in 0..half {
-            let a = t as f32 * inv[j];
-            cos[t * half + j] = a.cos();
-            sin[t * half + j] = a.sin();
+            let a = (t as f32 * inv[j]) as f64;
+            cos[t * half + j] = r16(a.cos());
+            sin[t * half + j] = r16(a.sin());
+        }
+    }
+    for &(d, t, j, is_sin, bits) in ROPE_FIXES {
+        if d == dim && t < len {
+            let v = half::f16::from_bits(bits).to_f32();
+            if is_sin {
+                sin[t * half + j] = v;
+            } else {
+                cos[t * half + j] = v;
+            }
         }
     }
     (cos, sin)
 }
 
+/// The values of the released rotary tables (width, position, pair, sine, float16 bits) where
+/// PyTorch's float32 sine or cosine is not the correctly rounded one after float16 rounding
+/// (found against `ai-sage/GigaAM-v4` and `ai-sage/GigaAM-Multilingual-v2`, whose stacks all
+/// store the same table).
+const ROPE_FIXES: &[(usize, usize, usize, bool, u16)] = &[
+    (32, 5621, 5, false, 0xb5ab),
+    (32, 7462, 8, false, 0x39b2),
+    (32, 825, 1, true, 0xbad5),
+    (32, 942, 1, true, 0x3b78),
+    (64, 971, 11, false, 0xbbf4),
+    (64, 5621, 10, false, 0xb5ab),
+    (64, 7462, 16, false, 0x39b2),
+    (64, 9593, 17, false, 0xbb99),
+    (64, 9710, 19, false, 0xbbf4),
+    (64, 825, 2, true, 0xbad5),
+    (64, 942, 2, true, 0x3b78),
+];
+
 impl Zapformer {
     /// The encoder under `p` (`model.encoder.` in the HF checkpoints).
-    pub fn load(files: &ModelFiles, p: &str, cfg: &ZapformerConfig) -> Result<Self> {
+    pub fn load(files: &Weights, p: &str, cfg: &ZapformerConfig) -> Result<Self> {
         let c = cfg;
         let frontend = Frontend::load(files, &format!("{p}encoder_embed."), c)?;
         let mut stacks = Vec::new();
@@ -1004,8 +1042,17 @@ impl Zapformer {
             let sp = format!("{p}encoder.encoders.{s}.");
             let (dim, input) = (c.dims[s], ds * c.embed_dim);
             let scale = (input as f32).powf(-0.5) / 0.3;
-            let w = tensor(files, &format!("{sp}proj.weight"), dim * input)?;
-            let proj: Vec<f32> = w.iter().map(|v| v * scale).collect();
+            // (A conversion that stores the projection scaled: `proj.weight_scaled`, see
+            // `super::gguf`.)
+            let scaled = format!("{sp}proj.weight_scaled");
+            let proj: Vec<f32> = if files.has(&scaled) {
+                tensor(files, &scaled, dim * input)?
+            } else {
+                tensor(files, &format!("{sp}proj.weight"), dim * input)?
+                    .iter()
+                    .map(|v| v * scale)
+                    .collect()
+            };
             let mut proj_t = vec![0f32; dim * input];
             for o in 0..dim {
                 for i in 0..input {
@@ -1073,7 +1120,7 @@ impl Zapformer {
         for q in qs {
             let name = |w: &str| format!("{p}encoder.rope_bank.tables.ed{q}_S{}_b10000.{w}", c.max_seq_len);
             let half = q / 2;
-            let (cos, sin) = if files.info(&name("cos")).is_some() {
+            let (cos, sin) = if files.has(&name("cos")) {
                 (
                     tensor(files, &name("cos"), c.max_seq_len * half)?,
                     tensor(files, &name("sin"), c.max_seq_len * half)?,

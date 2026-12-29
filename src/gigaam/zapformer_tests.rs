@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::gigaam::language::Languages;
+use crate::safetensors::ModelFiles;
 use std::path::PathBuf;
 
 fn fixture(name: &str) -> PathBuf {
@@ -18,7 +19,10 @@ struct Tiny {
 fn tiny(name: &str) -> Tiny {
     let section: Value = serde_json::from_str(&std::fs::read_to_string(fixture(&format!("{name}_tiny.json"))).unwrap()).unwrap();
     let cfg = ZapformerConfig::from_json(&section["encoder"]).unwrap();
-    let files = ModelFiles::open_file(&fixture(&format!("{name}_tiny.safetensors")), true).unwrap();
+    let files = Weights::new(
+        ModelFiles::open_file(&fixture(&format!("{name}_tiny.safetensors")), true).unwrap(),
+        "",
+    );
     let mut enc = Zapformer::load(&files, "model.encoder.", &cfg).unwrap();
     let lang = Languages::load(
         &files,
@@ -186,7 +190,7 @@ fn real_checkpoint_matches_reference() {
     let config: Value = serde_json::from_str(&std::fs::read_to_string(repo.join("config.json")).unwrap()).unwrap();
     let c = &config["cfg"];
     let cfg = ZapformerConfig::from_json(&c["encoder"]).unwrap();
-    let files = ModelFiles::open(&repo, true).unwrap();
+    let files = Weights::new(ModelFiles::open(&repo, true).unwrap(), "");
     let t0 = std::time::Instant::now();
     let mut enc = Zapformer::load(&files, "model.encoder.", &cfg).unwrap();
     let lang = Languages::load(&files, "model.", c.get("language_conditioning"), &cfg.layer_dims(), cfg.d_model())
@@ -235,5 +239,28 @@ fn real_checkpoint_matches_reference() {
         let el = t0.elapsed().as_secs_f64();
         eprintln!("streamed {ms} ms: {el:.3} s (RTF {:.4})", el / secs);
         t.check(&format!("encstream{ms}"), &all, 1e-4);
+    }
+}
+
+/// The recomputed rotary tables (for the conversions that leave them out) against the stored
+/// ones of real checkpoints (`OXINFER_GIGAAM_ROPE`: folders separated by `:`): equal.
+#[test]
+#[ignore = "needs real checkpoints"]
+fn rope_tables_match_the_checkpoints() {
+    let Ok(dirs) = std::env::var("OXINFER_GIGAAM_ROPE") else {
+        return;
+    };
+    for d in dirs.split(':') {
+        let files = ModelFiles::open(std::path::Path::new(d), true).unwrap();
+        for q in [32usize, 64] {
+            let name = |w: &str| format!("model.encoder.encoder.rope_bank.tables.ed{q}_S10000_b10000.{w}");
+            if files.info(&name("cos")).is_none() {
+                continue;
+            }
+            let (cos, sin) = rope_table(q, 10000);
+            assert!(files.f32(&name("cos")).unwrap() == cos, "{d}: cos of width {q}");
+            assert!(files.f32(&name("sin")).unwrap() == sin, "{d}: sin of width {q}");
+            eprintln!("{d}: width {q}, 10000 positions: equal");
+        }
     }
 }

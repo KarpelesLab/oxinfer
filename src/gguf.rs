@@ -430,8 +430,12 @@ impl Header {
             "inkling2" => "inkling2",
             "inkling2_loop" => "inkling2_loop",
             "muse-glimmer" => crate::glimmer::MODEL_TYPE,
+            // GigaAM conversions: transcribe.cpp's (`gigaam`) and audio.cpp's (`audiocpp`, family
+            // `gigaam_asr`); see `crate::gigaam::gguf`.
+            "gigaam" => crate::gigaam::MODEL_TYPE,
+            "audiocpp" if self.get("audiocpp.model_spec.family").and_then(Value::as_str) == Some("gigaam_asr") => crate::gigaam::MODEL_TYPE,
             a => bail!(
-                "GGUF architecture {a:?} is not supported (qwen35, qwen35moe, qwen4exp, qwen3, qwen3moe, qwen3vl, llama, granite, gemma3, gemma4, mistral-large4, deepseek4, deepseek41, minimax-m2, minimax-m3, glm5-next, glm-dsa, nemotron_h, nemotron_h_moe, nemochonk, mistral5, inkling2, inkling2_loop, muse-glimmer, minicpm5_moe and qwen2 are)"
+                "GGUF architecture {a:?} is not supported (qwen35, qwen35moe, qwen4exp, qwen3, qwen3moe, qwen3vl, llama, granite, gemma3, gemma4, mistral-large4, deepseek4, deepseek41, minimax-m2, minimax-m3, glm5-next, glm-dsa, nemotron_h, nemotron_h_moe, nemochonk, mistral5, inkling2, inkling2_loop, muse-glimmer, minicpm5_moe and qwen2 are, and the GigaAM conversions gigaam and audiocpp)"
             ),
         })
     }
@@ -1921,7 +1925,19 @@ pub(crate) fn own_names(h: &Header) -> bool {
     bare_diffusion
         || matches!(
             h.arch(),
-            "flux" | "sd3" | "qwen_image" | "qwen_image21" | "pig" | "omnigen2" | "moss_image" | "t5encoder" | "clip" | "dflash" | "dspark"
+            "flux"
+                | "sd3"
+                | "qwen_image"
+                | "qwen_image21"
+                | "pig"
+                | "omnigen2"
+                | "moss_image"
+                | "t5encoder"
+                | "clip"
+                | "dflash"
+                | "dspark"
+                | "gigaam"
+                | "audiocpp"
         )
 }
 

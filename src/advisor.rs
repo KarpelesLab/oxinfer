@@ -1157,14 +1157,28 @@ pub const CATALOG: &[Model] = &[
         .note("a speech LM (audio encoders in front of Nemotron-H); one segment per file, no timestamps"),
     Model::new("CohereLabs/cohere-transcribe-2.0", Kind::Speech, 2.0, 4.3, &[SpeechToText])
         .note("14 languages, word timestamps, verbatim or clean transcripts"),
-    Model::new("ai-sage/GigaAM-v4", Kind::Speech, 0.12, 0.49, &[SpeechToText])
+    Model::new("ai-sage/GigaAM-v4", Kind::Speech, 0.24, 0.49, &[SpeechToText])
         .note("Russian and English, punctuated (e2e) or raw (GigaAM Zapformer); streaming at 160-640 ms (stream=true)"),
-    Model::new("ai-sage/GigaAM-Multilingual-v2", Kind::Speech, 0.4, 1.6, &[SpeechToText])
+    Model::new("ai-sage/GigaAM-Multilingual-v2", Kind::Speech, 0.77, 1.6, &[SpeechToText])
         .note("21 languages (GigaAM Zapformer, --language tags), punctuated or raw; streaming at 160-640 ms"),
     Model::new("ai-sage/GigaAM-v3@e2e_rnnt", Kind::Speech, 0.24, 0.45, &[SpeechToText])
         .note("Russian, punctuated and normalized (GigaAM); also @e2e_ctc, @rnnt, @ctc; word timestamps, the GigaAM VAD past 30 s"),
     Model::new("ai-sage/GigaAM-Multilingual@large_ctc", Kind::Speech, 0.6, 2.3, &[SpeechToText])
         .note("GigaAM's charwise CTC for 70+ languages (best on Russian, Kazakh, Kyrgyz, Uzbek); @ctc is the 220M one"),
+    // GigaAM's community GGUF conversions: dequantized to float32 at load (the memory of the
+    // float32 model), the transcripts of the rounded weights (docs/gigaam.md).
+    Model::new("handy-computer/gigaam-v3-e2e-rnnt-gguf:Q8_0", Kind::Speech, 0.24, 0.27, &[SpeechToText])
+        .fixed(Format::GgufQ8, "GGUF Q8_0")
+        .memory(0.95)
+        .note("GigaAM-v3 e2e RNN-T for transcribe.cpp (F16 / F32 files: the original's transcripts); 1 word in 124 differs from the original on the 71 s sample"),
+    Model::new("amx-community/GigaAM-v4-GGUF:rnnt-q8_0", Kind::Speech, 0.24, 0.27, &[SpeechToText])
+        .fixed(Format::GgufQ8, "GGUF Q8_0")
+        .memory(0.96)
+        .note("GigaAM-v4 for audio.cpp, both heads; :rnnt-f16 gives the original's transcripts; streaming at 160-640 ms"),
+    Model::new("handy-computer/gigaam-multilingual-v2-e2e-rnnt-gguf:Q8_0", Kind::Speech, 0.77, 0.83, &[SpeechToText])
+        .fixed(Format::GgufQ8, "GGUF Q8_0")
+        .memory(3.1)
+        .note("GigaAM-Multilingual-v2's e2e head for transcribe.cpp, 21 languages (--language)"),
     Model::new("isaiahbjork/orpheus-3b-0.1-ft-Q4_K_M-GGUF:Q4_K_M", Kind::Tts, 3.3, 2.5, &[TextToSpeech])
         .family("orpheus-3b-0.1-ft")
         .note("with hubertsiuzdak/snac_24khz"),

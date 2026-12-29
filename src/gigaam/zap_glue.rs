@@ -24,13 +24,11 @@ impl ZapEncoder {
     pub fn load(cfg: &Value, w: &Weights) -> Result<Self> {
         let section = cfg.get("encoder").context("configuration: no encoder section")?;
         let zc = ZapformerConfig::from_json(section)?;
-        let p = w.prefix();
-        let mut enc = Zapformer::load(w.files(), &format!("{p}encoder."), &zc)?;
-        let languages =
-            Languages::load(w.files(), p, cfg.get("language_conditioning"), &zc.layer_dims(), zc.d_model())?.map(|(l, film)| {
-                enc.set_film(film);
-                l
-            });
+        let mut enc = Zapformer::load(w, "encoder.", &zc)?;
+        let languages = Languages::load(w, "", cfg.get("language_conditioning"), &zc.layer_dims(), zc.d_model())?.map(|(l, film)| {
+            enc.set_film(film);
+            l
+        });
         let contexts = cfg
             .get("streaming")
             .and_then(|s| s.get("contexts"))

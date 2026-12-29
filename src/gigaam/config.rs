@@ -188,11 +188,23 @@ pub fn load_ckpt(path: &Path) -> Result<Checkpoint> {
 
 /// The configuration and weights of the checkpoint in `dir`.
 pub fn load_config(dir: &Path) -> Result<Checkpoint> {
+    // A GGUF conversion (transcribe.cpp's, audio.cpp's).
+    if crate::gguf::is_gguf(dir) {
+        return super::gguf::load(dir);
+    }
     let cj = dir.join("config.json");
     if crate::fsx::exists(&cj) {
         let raw: Value = serde_json::from_slice(&std::fs::read(&cj)?).with_context(|| cj.display().to_string())?;
         if let Some(ck) = raw.get("checkpoint").and_then(Value::as_str) {
             return load_ckpt(&dir.join(ck));
+        }
+        // istupakov's onnx-asr exports (`gigaam-v3-onnx`, ...) say `model_type: gigaam` too.
+        let onnx = std::fs::read_dir(dir).is_ok_and(|rd| rd.flatten().any(|e| e.path().extension().is_some_and(|x| x == "onnx")));
+        if onnx && model_section(&raw).is_none() {
+            bail!(
+                "{}: an ONNX export of GigaAM (onnx-asr): not read here (its graph, not a checkpoint); the same weights are ai-sage/GigaAM-v3@REVISION (or gigaam:NAME)",
+                dir.display()
+            );
         }
         let cfg = model_section(&raw)
             .with_context(|| format!("{}: no GigaAM model configuration", cj.display()))?

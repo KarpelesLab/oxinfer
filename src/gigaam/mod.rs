@@ -47,11 +47,14 @@
 //!   as JSON, wherever the checkpoint keeps it, and its [`Weights`]).
 //! - [`GigaAm`]: a loaded model (`load(dir)`, `encode`, `transcribe`, `transcribe_longform`,
 //!   `embed`, `emotions`); [`vad::Vad`] for long recordings.
+//! - [`gguf`]: the community GGUF conversions (transcribe.cpp's, audio.cpp's) read as the
+//!   checkpoints they were made from ([`config::load_config`] takes a `.gguf` file too).
 
 pub mod asr;
 pub mod config;
 pub mod conformer;
 pub mod features;
+pub mod gguf;
 pub mod heads;
 pub mod language;
 pub mod stream;
@@ -169,6 +172,25 @@ impl AsrHead {
     /// The tokenizer of a `decoding` section: its `model_path`'s file (by base name) in `dir`, or
     /// its `vocabulary`.
     pub fn tokenizer(decoding: &Value, dir: &Path) -> Result<Tokenizer> {
+        // A SentencePiece model's pieces inlined in the configuration (the GGUF conversions:
+        // `sentencepiece: {pieces, kinds}`).
+        if let Some(sp) = decoding.get("sentencepiece").filter(|v| v.is_object()) {
+            let texts = sp
+                .get("pieces")
+                .and_then(Value::as_array)
+                .context("decoding.sentencepiece.pieces")?;
+            let kinds = sp.get("kinds").and_then(Value::as_array);
+            let pieces = texts
+                .iter()
+                .enumerate()
+                .map(|(i, t)| crate::flux::spiece::Piece {
+                    text: t.as_str().unwrap_or_default().to_string(),
+                    score: 0.0,
+                    kind: kinds.and_then(|k| k.get(i)).and_then(Value::as_u64).unwrap_or(1) as u32,
+                })
+                .collect();
+            return Ok(Tokenizer::SentencePiece(tokenizer::SpDecoder { pieces }));
+        }
         if let Some(p) = decoding.get("model_path").and_then(Value::as_str) {
             let base = Path::new(p).file_name().context("decoding: empty model_path")?;
             let path = dir.join(base);
@@ -286,7 +308,7 @@ impl GigaAm {
     /// Loads the checkpoint in `dir` (a Hugging Face snapshot, or a CDN checkpoint's folder).
     pub fn load(dir: &Path) -> Result<Self> {
         let ck = config::load_config(dir)?;
-        Self::from_checkpoint(ck, dir)
+        Self::from_checkpoint(ck, dir.parent().filter(|_| dir.is_file()).unwrap_or(dir))
     }
 
     /// The model of a configuration and its weights (tokenizers looked up in `dir`).
@@ -429,6 +451,10 @@ fn round3(x: f64) -> f64 {
 /// What the checkpoint in `dir` is, from its configuration alone (no weights read): a CDN
 /// checkpoint's folder by the `model_name` of its `config.json`.
 pub fn peek_kind(dir: &Path) -> Result<Kind> {
+    // The GGUF conversions are all speech recognition models.
+    if gguf::is_conversion(dir) {
+        return Ok(Kind::Asr);
+    }
     let cj = dir.join("config.json");
     let raw: Value = serde_json::from_slice(&std::fs::read(&cj).with_context(|| cj.display().to_string())?)?;
     let cfg = config::model_section(&raw).unwrap_or(&raw);

@@ -12,12 +12,16 @@ use crate::kernels::{for_chunks, scratch};
 use crate::model::{Lin, linear};
 use crate::safetensors::ModelFiles;
 use anyhow::{Context, Result, bail};
+use std::collections::HashMap;
 use std::path::Path;
 
 /// A checkpoint's tensors under the reference module's names.
 pub struct Weights {
     files: ModelFiles,
     prefix: String,
+    /// Tensors made at load (a conversion's tensors the reference keeps another way: values it
+    /// stores as metadata, a matrix it splits), under the reference's names, before the files'.
+    extra: HashMap<String, (Vec<usize>, Vec<f32>)>,
 }
 
 impl Weights {
@@ -27,7 +31,17 @@ impl Weights {
         Self {
             files,
             prefix: prefix.to_string(),
+            extra: HashMap::new(),
         }
+    }
+
+    /// Adds (or replaces) tensor `name` (the reference's name, without the prefix) of `shape`.
+    pub fn insert(&mut self, name: &str, shape: Vec<usize>, data: Vec<f32>) -> Result<()> {
+        if shape.iter().product::<usize>() != data.len() {
+            bail!("tensor {name}: {} values for shape {shape:?}", data.len());
+        }
+        self.extra.insert(name.to_string(), (shape, data));
+        Ok(())
     }
 
     /// The tensors of `files` with the prefix found from where `encoder.` tensors are.
@@ -64,15 +78,23 @@ impl Weights {
     }
 
     pub fn has(&self, name: &str) -> bool {
-        self.files.has(&self.full(name))
+        self.extra.contains_key(name) || self.files.has(&self.full(name))
     }
 
     /// The names (without the prefix) of the tensors.
     pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.files.names().filter_map(|n| n.strip_prefix(self.prefix.as_str()))
+        self.extra.keys().map(String::as_str).chain(
+            self.files
+                .names()
+                .filter_map(|n| n.strip_prefix(self.prefix.as_str()))
+                .filter(|n| !self.extra.contains_key(*n)),
+        )
     }
 
     pub fn shape(&self, name: &str) -> Result<Vec<usize>> {
+        if let Some((s, _)) = self.extra.get(name) {
+            return Ok(s.clone());
+        }
         Ok(self
             .files
             .info(&self.full(name))
@@ -81,8 +103,11 @@ impl Weights {
             .clone())
     }
 
-    /// Tensor `name` as float32, whatever its float type.
+    /// Tensor `name` as float32, whatever its float type (a GGUF block type dequantized).
     pub fn f32(&self, name: &str) -> Result<Vec<f32>> {
+        if let Some((_, d)) = self.extra.get(name) {
+            return Ok(d.clone());
+        }
         self.files.f32(&self.full(name))
     }
 

@@ -8,9 +8,9 @@
 //! There is no language detection: `auto` (the default when the config names no `default_tag`)
 //! is a trained slot, and the model transcribes whatever language it hears with it.
 
+use super::Weights;
 use super::zapformer::{Linear, tensor};
 use crate::kernels::for_chunks;
-use crate::safetensors::ModelFiles;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -121,7 +121,7 @@ impl Languages {
     /// FiLM nor the late fusion is enabled. `p` is the model's prefix (`model.`), `layer_dims`
     /// the encoder's layer widths, `enc_hidden` its output width.
     pub fn load(
-        files: &ModelFiles,
+        files: &Weights,
         p: &str,
         cfg: Option<&Value>,
         layer_dims: &[usize],
