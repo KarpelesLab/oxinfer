@@ -92,6 +92,7 @@ pub mod generate;
 pub mod ggml;
 pub mod ggml_quant;
 pub mod gguf;
+pub mod gigaam;
 pub mod glimmer;
 pub mod glimmer_vision;
 pub mod glm5;

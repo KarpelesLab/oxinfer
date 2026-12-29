@@ -1,0 +1,216 @@
+//! Where a GigaAM checkpoint keeps its configuration (the reference's `cfg`, as JSON here):
+//!
+//! - the Hugging Face repositories: `config.json`, under `cfg.model.cfg` (v3, multilingual) or
+//!   `cfg` (v4, multilingual v2), the weights in `pytorch_model.bin` / `model.safetensors`;
+//! - a CDN checkpoint (`<name>.ckpt`, `torch.save({"cfg": ..., "state_dict": ...})`): the
+//!   pickled configuration beside the weights. Its folder (as [`fetch_cdn`] makes it) has a
+//!   `config.json` of `{"model_type": "gigaam", "checkpoint": "<name>.ckpt"}`;
+//! - the VAD's `vad_config.json` beside `vad.safetensors`.
+
+use super::weights::Weights;
+use crate::torch::PyValue;
+use anyhow::{Context, Result, bail};
+use serde_json::{Map, Value};
+use std::path::{Path, PathBuf};
+
+/// A model configuration and the weights it goes with.
+pub struct Checkpoint {
+    pub cfg: Value,
+    pub weights: Weights,
+}
+
+/// The CDN that hosts the reference's checkpoints (`gigaam/__init__.py`'s `_URL_DIR`).
+pub const CDN: &str = "https://cdn.chatwm.opensmodel.sberdevices.ru/GigaAM";
+
+/// The checkpoints on the CDN (the reference's model names).
+pub const CDN_MODELS: &[&str] = &[
+    "v1_ssl",
+    "emo",
+    "v1_ctc",
+    "v1_rnnt",
+    "v2_ssl",
+    "v2_ctc",
+    "v2_rnnt",
+    "v3_ssl",
+    "v3_ctc",
+    "v3_rnnt",
+    "v3_e2e_ctc",
+    "v3_e2e_rnnt",
+    "multilingual_ssl",
+    "multilingual_ctc",
+    "multilingual_large_ssl",
+    "multilingual_large_ctc",
+    "v4_ssl",
+    "v4_ctc",
+    "v4_rnnt",
+    "multilingual_v2_ssl",
+    "multilingual_v2_rnnt",
+    "vad",
+];
+
+/// The model configuration inside a `config.json` (`cfg.model.cfg`, `cfg`, or the file itself
+/// when it has an `encoder` section).
+pub fn model_section(config: &Value) -> Option<&Value> {
+    let c = config.get("cfg");
+    c.and_then(|c| c.get("model"))
+        .and_then(|m| m.get("cfg"))
+        .filter(|v| v.get("encoder").is_some())
+        .or(c.filter(|v| v.get("encoder").is_some()))
+        .or(Some(config).filter(|v| v.get("encoder").is_some()))
+}
+
+/// A pickled value as JSON: dicts with string keys, lists, numbers; OmegaConf containers as
+/// their content; anything else null.
+pub fn py_to_json(v: &PyValue) -> Value {
+    match v {
+        PyValue::None => Value::Null,
+        PyValue::Bool(b) => Value::Bool(*b),
+        PyValue::Int(i) => Value::from(*i),
+        PyValue::Float(f) => serde_json::Number::from_f64(*f).map_or(Value::Null, Value::Number),
+        PyValue::Str(s) => Value::String(s.clone()),
+        PyValue::List(l) | PyValue::Tuple(l) => Value::Array(l.iter().map(py_to_json).collect()),
+        PyValue::Dict(d) => {
+            let mut m = Map::new();
+            for (k, v) in d {
+                let key = match k {
+                    PyValue::Str(s) => s.clone(),
+                    PyValue::Int(i) => i.to_string(),
+                    _ => continue,
+                };
+                m.insert(key, py_to_json(v));
+            }
+            Value::Object(m)
+        }
+        _ => Value::Null,
+    }
+}
+
+/// A JSON list of strings (`id2name`: a list, or a dict of index to name).
+pub fn string_list(v: &Value) -> Option<Vec<String>> {
+    match v {
+        Value::Array(a) => a.iter().map(|x| x.as_str().map(str::to_string)).collect(),
+        Value::Object(m) => {
+            let mut items: Vec<(usize, String)> = m
+                .iter()
+                .map(|(k, v)| Some((k.parse().ok()?, v.as_str()?.to_string())))
+                .collect::<Option<_>>()?;
+            items.sort();
+            Some(items.into_iter().map(|(_, s)| s).collect())
+        }
+        _ => None,
+    }
+}
+
+/// A CDN checkpoint file: its configuration and weights.
+pub fn load_ckpt(path: &Path) -> Result<Checkpoint> {
+    let bytes = std::fs::read(path).with_context(|| path.display().to_string())?;
+    let obj = crate::torch::read_object(&bytes).with_context(|| path.display().to_string())?;
+    drop(bytes);
+    let cfg = obj.get("cfg").map(py_to_json).unwrap_or(Value::Null);
+    if cfg.get("encoder").is_none() {
+        bail!("{}: no model configuration (cfg) in the checkpoint", path.display());
+    }
+    let files = crate::safetensors::ModelFiles::open_file(path, true)?;
+    let prefix = if files.names().any(|n| n.starts_with("state_dict.")) {
+        "state_dict."
+    } else {
+        ""
+    };
+    Ok(Checkpoint {
+        cfg,
+        weights: Weights::new(files, prefix),
+    })
+}
+
+/// The configuration and weights of the checkpoint in `dir`.
+pub fn load_config(dir: &Path) -> Result<Checkpoint> {
+    let cj = dir.join("config.json");
+    if crate::fsx::exists(&cj) {
+        let raw: Value = serde_json::from_slice(&std::fs::read(&cj)?).with_context(|| cj.display().to_string())?;
+        if let Some(ck) = raw.get("checkpoint").and_then(Value::as_str) {
+            return load_ckpt(&dir.join(ck));
+        }
+        let cfg = model_section(&raw)
+            .with_context(|| format!("{}: no GigaAM model configuration", cj.display()))?
+            .clone();
+        return Ok(Checkpoint {
+            cfg,
+            weights: Weights::open_dir(dir)?,
+        });
+    }
+    // A folder with one CDN checkpoint and no config.json.
+    if let Some(p) = single_ckpt(dir) {
+        return load_ckpt(&p);
+    }
+    bail!("{}: no config.json and no GigaAM checkpoint (.ckpt)", dir.display())
+}
+
+fn single_ckpt(dir: &Path) -> Option<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "ckpt"))
+        .collect();
+    (found.len() == 1).then(|| found.remove(0))
+}
+
+/// Whether the reference downloads a tokenizer beside checkpoint `name`
+/// (`_download_tokenizer`: v1 RNN-T and the e2e models).
+pub fn cdn_tokenizer(name: &str) -> bool {
+    name == "v1_rnnt" || name.contains("e2e")
+}
+
+/// Fetches CDN checkpoint `name` (and its tokenizer) into `<cache>/gigaam--<name>/` with a
+/// `config.json` pointing at it, and returns the folder. The v4 and multilingual v2 dual-head
+/// models' two tokenizers come along too.
+#[cfg(feature = "hf")]
+pub fn fetch_cdn(name: &str, cache_dir: Option<&Path>) -> Result<PathBuf> {
+    if !CDN_MODELS.contains(&name) {
+        bail!("gigaam:{name}: not a GigaAM model name (one of {})", CDN_MODELS.join(", "));
+    }
+    let dir = cache_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(crate::hf::cache_root)
+        .join(format!("gigaam--{name}"));
+    std::fs::create_dir_all(&dir)?;
+    let ckpt = format!("{name}.ckpt");
+    crate::hf::fetch_url(&format!("gigaam:{name}"), &dir, &ckpt, &format!("{CDN}/{ckpt}"))?;
+    let mut toks = Vec::new();
+    if cdn_tokenizer(name) {
+        toks.push(format!("{name}_tokenizer.model"));
+    }
+    if name == "v4_rnnt" || name == "multilingual_v2_rnnt" {
+        toks.push(format!("{name}_raw_tokenizer.model"));
+        toks.push(format!("{name}_e2e_tokenizer.model"));
+    }
+    for t in toks {
+        crate::hf::fetch_url(&format!("gigaam:{name}"), &dir, &t, &format!("{CDN}/{t}"))?;
+    }
+    let cj = dir.join("config.json");
+    if !crate::fsx::exists(&cj) {
+        let v = serde_json::json!({"model_type": super::MODEL_TYPE, "model_name": name, "checkpoint": ckpt});
+        std::fs::write(&cj, serde_json::to_vec_pretty(&v)?)?;
+    }
+    Ok(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sections() {
+        let v3 = serde_json::json!({"model_type": "gigaam", "cfg": {"model": {"cfg": {"encoder": {"n_layers": 16}}}}});
+        assert_eq!(model_section(&v3).unwrap()["encoder"]["n_layers"], 16);
+        let v4 = serde_json::json!({"model_type": "gigaam", "cfg": {"encoder": {"x": 1}}});
+        assert_eq!(model_section(&v4).unwrap()["encoder"]["x"], 1);
+        let vad = serde_json::json!({"model_name": "vad", "encoder": {"y": 2}});
+        assert_eq!(model_section(&vad).unwrap()["encoder"]["y"], 2);
+        assert!(model_section(&serde_json::json!({"model_type": "gigaam"})).is_none());
+        assert_eq!(
+            string_list(&serde_json::json!({"1": "b", "0": "a"})).unwrap(),
+            vec!["a".to_string(), "b".to_string()]
+        );
+    }
+}
