@@ -13,6 +13,10 @@
 //! magi2_parity layers RELEASE_DIR/preview steps.safetensors k refk [q4|q8|bf16] [cpu,layer,session]
 //! ```
 //!
+//! `magi2_parity audio RELEASE_DIR FILE.safetensors [NAME]` decodes an audio latent (`audio` or
+//! NAME, `[l, 64]`) with Stable Audio Open's VAE and prints its RMS and peak, next to the same
+//! for a latent of unit Gaussian noise of that length.
+//!
 //! `layers` loads one layer at a time (bounded memory, any `--quant` of the experts) and runs it
 //! on each path: `cpu` (the host), `layer` (the layer-by-layer CUDA path: the backend's GEMMs and
 //! MoE kernels, the rest on the host), `session` (the whole-pass CUDA session, here over the one
@@ -47,6 +51,7 @@ fn main() -> Result<()> {
     match a.get(1).map(String::as_str) {
         Some("prep") => prep(&a[2..]),
         Some("layers") => layers(&a[2..]),
+        Some("audio") => audio(&a[2..]),
         _ => bail!("usage: magi2_parity prep|layers ... (see the source's docs)"),
     }
 }
@@ -217,6 +222,11 @@ fn err(a: &[f32], b: &[f32], n: usize) -> (f64, f64, f64) {
     )
 }
 
+/// The rows `which` of `x` (rows of `n`).
+fn rows(x: &[f32], which: &[usize], n: usize) -> Vec<f32> {
+    which.iter().flat_map(|&r| x[r * n..(r + 1) * n].iter().copied()).collect()
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Path_ {
     Cpu,
@@ -283,6 +293,7 @@ fn run(dit: &Dit, pr: &dit::Probe, s: &[f32], path: Path_, moe: Option<(usize, u
                 on: true,
                 chunk: 0,
                 split_attention: false,
+                ..Opts::from_env()
             };
             let (out, on) = dit.probe_layers(pr, s, Some(o));
             if !on {
@@ -293,17 +304,20 @@ fn run(dit: &Dit, pr: &dit::Probe, s: &[f32], path: Path_, moe: Option<(usize, u
                     // The selections of the whole batch in one chunk (the default chunk keeps only
                     // the last one's); the rows' results do not depend on the chunk.
                     dit::capture_session_routes(true);
-                    let (again, _) = dit.probe_layers(pr, s, Some(Opts { chunk: t, ..o }));
-                    let flat = dit::take_session_routes().context("no session selections")?;
+                    let (again, one) = dit.probe_layers(pr, s, Some(Opts { chunk: t, ..o }));
+                    let flat = dit::take_session_routes().unwrap_or_default();
                     dit::capture_session_routes(false);
-                    let (l2, _, _) = err(&again, &out, 1 << 20);
-                    if l2 != 0.0 {
-                        eprintln!("  (the session over one chunk moved the layer's output by rel L2 {l2:.2e})");
+                    if !one || flat.len() < t * nh * k {
+                        // (One chunk of every row may not fit on the card: no selections then.)
+                        eprintln!("  (no session selections: the one-chunk pass declined)");
+                        None
+                    } else {
+                        let (l2, _, _) = err(&again, &out, 1 << 20);
+                        if l2 != 0.0 {
+                            eprintln!("  (the session over one chunk moved the layer's output by rel L2 {l2:.2e})");
+                        }
+                        Some(to_sel(&flat[..t * nh * k], nh, ne, k))
                     }
-                    if flat.len() < t * nh * k {
-                        bail!("{} session selections for {t} rows", flat.len());
-                    }
-                    Some(to_sel(&flat[..t * nh * k], nh, ne, k))
                 }
                 None => None,
             };
@@ -391,6 +405,7 @@ fn layers(a: &[String]) -> Result<()> {
     println!(
         "layer kind path       tf_relL2  tf_max   tf_med   free_relL2 free_max free_med  sel_same slots_diff margin_med margin_flip  ms"
     );
+    let audio_rows: Vec<usize> = (0..p.len()).filter(|&t| p.modality[t] == oxinfer::magi2::nn::AUDIO).collect();
     let mut own: Vec<Vec<f32>> = vec![s0.clone(); paths.len()];
     let mut ref_prev = ref_embed;
     for l in 0..cfg.layers {
@@ -421,6 +436,8 @@ fn layers(a: &[String]) -> Result<()> {
             let (tf, tf_sel) = run(&dit, &pr, &ref_prev, path, moe)?;
             let (fr, fr_sel) = run(&dit, &pr, &own[pi], path, moe)?;
             let ms = t1.elapsed().as_secs_f64() * 500.0;
+            let (aud_tf, _, _) = err(&rows(&tf, &audio_rows, width), &rows(&ref_out, &audio_rows, width), width);
+            let (aud_fr, _, _) = err(&rows(&fr, &audio_rows, width), &rows(&ref_out, &audio_rows, width), width);
             let (a, bm, c) = err(&tf, &ref_out, width);
             let (d, e, f) = err(&fr, &ref_out, width);
             let routes = match (&ref_sel, &tf_sel, &fr_sel, moe) {
@@ -432,7 +449,7 @@ fn layers(a: &[String]) -> Result<()> {
                 _ => String::new(),
             };
             println!(
-                "{l:5} {kind:5} {:8} {a:9.2e} {bm:8.2e} {c:8.2e} {d:10.2e} {e:8.2e} {f:8.2e}  {routes} {ms:.0}",
+                "{l:5} {kind:5} {:8} {a:9.2e} {bm:8.2e} {c:8.2e} {d:10.2e} {e:8.2e} {f:8.2e}  {routes} {ms:.0} audio {aud_tf:.2e}/{aud_fr:.2e}",
                 path.name()
             );
             own[pi] = fr;
@@ -470,5 +487,33 @@ fn layers(a: &[String]) -> Result<()> {
         let (la, _, _) = err(&xa, &rx_a, 1 << 20);
         println!("out whole-pass (prep, Q4): velocities rel L2 {l2:.3e}; guided x0 video {lv:.3e}, audio {la:.3e}");
     }
+    Ok(())
+}
+
+fn audio(a: &[String]) -> Result<()> {
+    let root = PathBuf::from(a.first().context("RELEASE_DIR")?);
+    let f = ModelFiles::open_file(Path::new(a.get(1).context("FILE")?), false)?;
+    let name = a.get(2).map_or("audio", String::as_str);
+    let z = f.f32(name)?;
+    let dec = oxinfer::magi2::load_audio_decoder(&root.join("stable-audio-open-1.0"), oxinfer::magi2::AudioDecoderKind::StableAudio)?;
+    let l = z.len() / 64;
+    let stats = |z: &[f32], what: &str| -> Result<()> {
+        let mean = z.iter().map(|&v| v as f64).sum::<f64>() / z.len() as f64;
+        let std = (z.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / z.len() as f64).sqrt();
+        let au = oxinfer::gpu::on_cpu(|| dec.decode(z, l))?;
+        let all: Vec<f32> = au.channels.concat();
+        let rms = (all.iter().map(|&v| (v as f64).powi(2)).sum::<f64>() / all.len().max(1) as f64).sqrt();
+        let peak = all.iter().fold(0f32, |m, v| m.max(v.abs()));
+        println!(
+            "{what}: latent mean {mean:.3} std {std:.3}; {} channels x {} samples at {} Hz, RMS {rms:.2e} ({:.1} dB), peak {peak:.2e}",
+            au.channels.len(),
+            au.channels.first().map_or(0, Vec::len),
+            au.rate,
+            20.0 * rms.max(1e-30).log10()
+        );
+        Ok(())
+    };
+    stats(&z, name)?;
+    stats(&Noise::new(7).gauss(z.len()), "unit noise")?;
     Ok(())
 }

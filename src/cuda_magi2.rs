@@ -1055,6 +1055,15 @@ impl CudaMagi2 {
         }
         let prof = crate::gpu::profiling();
         let t0 = Instant::now();
+        // Parity checks (`magi2::dit::Dit::probe_layers`): a residual in place of the embedders,
+        // the residual after the layers handed back in place of the heads.
+        let probe = crate::magi2::dit::take_probe_residual();
+        if let Some(s0) = &probe
+            && (s0.len() != t * w || !self.upload(B::S, s0))
+        {
+            self.release();
+            return Err("the probe's residual".into());
+        }
         let ok = self.upload(B::In, x.x)
             && self.upload(B::Time, x.time)
             && self.upload(B::Perm, x.perm)
@@ -1080,9 +1089,9 @@ impl CudaMagi2 {
             segs: [(0, cv), (cv, ca), (cv + ca, ct)],
         };
         run.mark(0);
-        let ok = run.embed(&adc, w, x.time_channels, !x.time.is_empty())
+        let ok = (probe.is_some() || run.embed(&adc, w, x.time_channels, !x.time.is_empty()))
             && run.layers(&ll, &offs, t, r, c, (hq, hkv), hd, half, split, (fused, m.moe_tile), x.cu)
-            && run.head(&adc, w, cout);
+            && (probe.is_some() || run.head(&adc, w, cout));
         self.stat.as_mut().unwrap().1 = offs;
         if !ok {
             unsafe { be.cu.cuCtxSynchronize() };
@@ -1090,9 +1099,9 @@ impl CudaMagi2 {
             return Err("a kernel launch failed".into());
         }
         out.clear();
-        out.resize(t * cout, 0.0);
+        out.resize(t * if probe.is_some() { w } else { cout }, 0.0);
         let td = Instant::now();
-        if !be.dtoh(out, self.at(B::Out)) {
+        if !be.dtoh(out, self.at(if probe.is_some() { B::S } else { B::Out })) {
             self.release();
             return Err("a copy from the device failed".into());
         }

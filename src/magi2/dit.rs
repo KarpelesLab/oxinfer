@@ -998,8 +998,9 @@ impl<'a> Dit<'a> {
         if !ok {
             return None;
         }
-        // Back to token order.
-        let cout = a.out_video.n_out.max(a.out_audio.n_out);
+        // Back to token order (rows of the heads' width, or of the residual's for a probe:
+        // `Dit::probe_layers`).
+        let cout = out.len() / ord.perm.len().max(1);
         let mut v = vec![0f32; out.len()];
         for (i, &tok) in ord.perm.iter().enumerate() {
             v[tok * cout..(tok + 1) * cout].copy_from_slice(&out[i * cout..(i + 1) * cout]);
@@ -1134,6 +1135,7 @@ pub struct Probe {
     rope: Rope,
     cu: Vec<usize>,
     modality: Vec<u8>,
+    p: Packed,
 }
 
 /// Each head-row's `(head * experts + expert, weight)`.
@@ -1143,6 +1145,10 @@ thread_local! {
     /// The routed selections of the last MoE layer this thread ran on the host, while kept
     /// ([`capture_routes`]).
     static ROUTES: std::cell::RefCell<Option<Routes>> = const { std::cell::RefCell::new(None) };
+    /// A residual (`[t, streams * hidden]`, modality order) the device session takes in place of
+    /// its embedders, handing back the residual after its layers in place of the heads
+    /// ([`Dit::probe_layers`]).
+    static PROBE_RESIDUAL: std::cell::RefCell<Option<Vec<f32>>> = const { std::cell::RefCell::new(None) };
     /// The device session's (`cuda_magi2`), while kept ([`capture_session_routes`]).
     static SESSION_ROUTES: std::cell::RefCell<Option<Vec<u32>>> = const { std::cell::RefCell::new(None) };
 }
@@ -1182,6 +1188,15 @@ pub fn capture_session_routes(on: bool) {
 #[doc(hidden)]
 pub fn take_session_routes() -> Option<Vec<u32>> {
     SESSION_ROUTES.with(|c| c.borrow_mut().as_mut().map(std::mem::take))
+}
+
+/// See [`Dit::probe_layers`]: the residual a device session takes in place of its embedders.
+#[cfg_attr(
+    not(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))),
+    allow(dead_code)
+)]
+pub(crate) fn take_probe_residual() -> Option<Vec<f32>> {
+    PROBE_RESIDUAL.with(|c| c.borrow_mut().take())
 }
 
 #[cfg_attr(
@@ -1225,6 +1240,7 @@ impl Dit<'_> {
             rope,
             cu: p.cu.clone(),
             modality: p.modality.clone(),
+            p: p.clone(),
         };
         Ok((pr, x))
     }
@@ -1236,22 +1252,20 @@ impl Dit<'_> {
     pub fn probe_layers(&self, pr: &Probe, s: &[f32], opts: Option<dev::Opts>) -> (Vec<f32>, bool) {
         let width = self.cfg.width();
         let mut s = pr.ord.sort(s, width);
-        let on = match opts {
-            Some(o) => match self.device_pass(&s, &pr.ord, &pr.rope, &pr.cu, o) {
-                Some(out) => {
-                    s = out;
-                    true
-                }
-                None => false,
-            },
-            None => {
-                for layer in &self.layers {
-                    s = self.layer(layer, &s, &pr.ord, &pr.rope, &Keys::Segments(&pr.cu));
-                }
-                false
-            }
-        };
-        (pr.ord.unsort(&s, width), on)
+        if let Some(o) = opts {
+            PROBE_RESIDUAL.with(|c| *c.borrow_mut() = Some(s));
+            let out = self.device_pass(&pr.p, &pr.ord, o);
+            let unused = take_probe_residual();
+            return match (out, unused) {
+                (Some(v), None) if v.len() == pr.p.len() * width => (v, true),
+                (_, Some(s)) => (pr.ord.unsort(&s, width), false),
+                _ => (vec![0.0; pr.p.len() * width], false),
+            };
+        }
+        for layer in &self.layers {
+            s = self.layer(layer, &s, &pr.ord, &pr.rope, &Keys::Segments(&pr.cu));
+        }
+        (pr.ord.unsort(&s, width), false)
     }
 
     /// Parity checks: the post-adapter over the residual `s` (token order).
