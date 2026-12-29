@@ -1,5 +1,134 @@
 # MAGI-2
 
+## Video VAE
+
+MAGI-2 (and MAGI-2-preview) work in the latent space of the Wan2.2 video VAE (the VAE of
+Wan2.2-TI2V-5B): 48 channels, 16x in space, 4x in time (`1 + 4 n` frames are `1 + n` latent
+frames). The Wan2.2 VAE encodes the images (I2V's first frame, R2V's references); the clips are
+decoded by TurboVAED, a smaller decoder distilled for the same latents. Both are ported from
+MAGI-2-preview's code (Apache-2.0, Sand AI): `inference/model/vae2_2.py` and
+`inference/model/turbo_vaed.py`. MAGI's `vae2_2.py` has no decode; `WanVae::decode` follows
+upstream Wan2.2's `WanVAE_.decode` (Wan-Video/Wan2.2, Apache-2.0).
+
+### Library
+
+```rust
+use oxinfer::magi2::wan_vae::{Clip, Latents, WanVae};
+use oxinfer::magi2::turbo_vaed::TurboVaed;
+
+// vae/Wan2.2_VAE.pth (a torch.save state dict, read without Python); false: decoder only.
+let vae = WanVae::load(Path::new("vae/Wan2.2_VAE.pth"), true)?;
+// RGB in [-1, 1], [t, h, w, 3], 1 + 4 n frames, sides multiples of 16.
+let clip = Clip::new(1, 512, 896, rgb)?;
+let lat: Latents = vae.encode(&clip)?; // [48, 1 + n, h / 16, w / 16], normalized
+// The decoders take the same normalized latents.
+let video: Clip = vae.decode(&lat, &mut |done, total| {})?; // clamped to [-1, 1]
+let turbo = TurboVaed::load_dir(Path::new("turbo_vae"))?; // either release, see below
+let video: Clip = turbo.decode(&lat)?;
+let rgb8: Vec<u8> = video.to_u8(); // the reference's (x / 2 + 1 / 2) * 255, truncated
+// Long clips: frames handed over one at a time (bounded memory).
+turbo.decode_with(&lat, &mut |i, frame, h, w| Ok(()))?;
+vae.decode_with(&lat, &mut |_, _| {}, &mut |i, frame, h, w| Ok(()))?;
+```
+
+`encode` returns what the reference's `Wan2_2_VAE.encode` returns: the posterior mean with the
+release's per-channel normalization applied (`(mu - mean) / std`, the 48 constants of
+`vae2_2.py`, `wan_vae::MEAN` / `STD`); both decoders undo it first (`z * std + mean`), as
+`TurboVAED._sliding_window_decode` does.
+
+### Wan2.2 VAE
+
+A patchify (2x2 pixels to 12 channels, Wan's `c r q` order), then the encoder: causal 3D
+convolutions (two zero frames in front, the last two input frames of a chunk cached for the next
+one), four down blocks (two residual blocks each, then 2D / 2D+time / 2D+time downsampling
+except the last), each with a parameter-free shortcut (`AvgDown3D`: the block's input folded from
+time and space into channels and averaged in groups to the output width), a middle block (residual,
+single-head attention over a frame's pixels, residual), RMS norm, SiLU and a convolution to 96
+channels, of which `conv1` (1x1x1) keeps the first 48 (the mean). The clip goes through in chunks
+as the reference's: the first frame alone, then four frames at a time. The decoder mirrors it
+(`conv2`, middle, four up blocks of three residual blocks with time+2D / time+2D / 2D upsampling
+and `DupUp3D` shortcuts, the head to 12 channels, unpatchify), one latent frame at a time; on the
+first latent frame the time upsamplers skip their convolution and the `DupUp3D` shortcuts drop
+their first frame, so the first latent frame gives one frame and every other four.
+
+The weights are float32 and the pipeline runs this VAE in float32; the products here are float32
+to about 16 significant bits (each weight as two bfloat16 parts on the CPU).
+
+### TurboVAED
+
+Two releases of one network load with `TurboVaed::load_dir` (or `load(config, weights)`):
+
+| | MAGI-2-preview `turbo_vae/` | sand-ai/MAGI-2-TurboVAED |
+|---|---|---|
+| config | `TurboV3-Wan22-TinyShallow_7_7.json` | `config.json` |
+| weights | `checkpoint.ckpt` (1.9 GB training checkpoint) | `model.safetensors` (0.43 GB) |
+| tensors | `ema_state_dict.module.decoder.*` (80), plus the raw weights, the discriminator, LPIPS, optimizer state | `decoder.*` (80), float32 |
+
+The released safetensors are exactly the preview checkpoint's EMA decoder weights (all 80
+tensors equal bit for bit, checked on the files); `get_turbo_vaed` loads those EMA weights too.
+The preview's json adds only `_class_name`, `in_channels`, `scaling_factor` and the training-only
+`aligned_feature_projection_*` keys (the projection heads are in the checkpoint, never used to
+decode); every architecture key is the same: latent 48, blocks `[64, 128, 256, 512]`, layers
+`[2, 2, 2, 3, 3]`, spatio-temporal scaling `[false, true, true, true]`, spatio-only
+`[false, true, false, false]`, no depthwise blocks, `use_unpatchify`, windows of 7 then 7.
+
+The network (diffusers' `AutoencoderKLTurboVAED`, LTX-Video's decoder layout with Wan's
+resampling): `conv_in` 48 -> 512, three residual blocks, four up blocks (512: 3D upsampler, 3
+blocks; 256: 3D, 2; 128: 2D only, 2; 64: none, 2), RMS norm, SiLU, `conv_out` to 12 channels and
+the 2x2 unpatchify. Residual blocks are RMS norm (eps 1e-8, no gain), SiLU (ReLU in the blocks
+after an upsampler, `is_upsampler_modified`), 3x3x3 convolution, twice, plus the input (through
+`norm3` (eps 1e-6) and a 1x1x1 convolution when the width changes). A 3D upsampler is a 3x1x1
+time convolution to twice the channels read as two frames (the first chunk's very first frame
+dropped), then nearest 2x and a 3x3 convolution.
+
+It is not causal: every 3D convolution repeats the first and last frames for its time padding,
+and the latents are decoded in windows (`_sliding_window_decode`): with `t` latent frames padded
+(the last repeated) to `7 + 7 k`, the first window is latent frames 0..8 (its last 4 output
+frames dropped), then 6..15, 13..22, ... each with one latent frame of context on either side (4
+output frames dropped at each end; the last window has no right context). The windows are the
+reference's, so the output is the reference's (a different window size would change it). Inside a
+window the frames flow through the layers one at a time: a layer emits frame `t` once it has
+frame `t + 1`, so at most a few frames per layer are in memory instead of the window's 36 frames
+at every layer (at 1088x1920 a 64-channel tensor of a window is 4.8 GB).
+
+The pipeline runs TurboVAED in bfloat16 (weights and activations); here the weights are its
+bfloat16 roundings (kernels and biases) and the activations float32.
+
+### Verification
+
+Tiny random weights (`tools/magi2_vae_tiny.py`, run against MAGI-2-preview's own modules on the
+CPU, fixtures in `tests/data/magi2_vae/`, 0.74 MB): a Wan2.2 VAE of width 2 / 4 latent
+channels as a `.pth` (9- and 1-frame encodes at 32x48, a 3-latent-frame decode), and a TurboVAED
+of blocks `[4, 4, 8, 8]` with windows of 3 then 2, as safetensors and as a preview-layout
+checkpoint (`ema_state_dict.module.*` with optimizer state), decoding 5 latent frames (two
+windows) and 2 (one padded window). `cargo test --lib magi2`: max |diff| over the largest |value|
+2.7e-6 (encode), 2.9e-5 (Wan decode, spread over every frame), 2.3e-6 (TurboVAED, both files).
+
+The released weights against the reference on the same weights (`tools/magi2_vae_real.py`, then
+`examples/magi2_vae_check.rs`; PyTorch 2.16 CPU, a synthetic 33-frame 256x256 clip, its 9 latent
+frames; PSNR on `[0, 1]`):
+
+| | max abs | rel L2 | PSNR |
+|---|---|---|---|
+| Wan2.2 encode (latents) vs float32 reference | 3.6e-5 | 4.2e-6 | |
+| Wan2.2 decode vs float32 reference | 2.0e-5 | 2.2e-6 | 126.4 dB |
+| TurboVAED vs float32 reference on the bf16 weights | 6.0e-6 | 7.5e-7 | 135.7 dB |
+| TurboVAED vs the pipeline's bfloat16 run | 1.8e-2 | 2.6e-3 | 64.7 dB |
+| Wan2.2 encode + Wan2.2 decode vs the input clip | | | 39.6 dB |
+| Wan2.2 encode + TurboVAED vs the input clip | | | 38.1 dB |
+
+Both TurboVAED releases give the same numbers.
+
+### Speed
+
+mizuki (Threadripper 9970X), 33 frames of 256x256 (9 latent frames), the CPU path:
+
+| | oxinfer | PyTorch 2.16 CPU (16 threads) |
+|---|---|---|
+| Wan2.2 encode | 32.9 s | 4.8 s |
+| Wan2.2 decode | 100.0 s | 22.4 s |
+| TurboVAED decode | 39.6 s | 8.1 s (float32), 6.8 s (bfloat16) |
+
 ## Audio VAE
 
 Both MAGI-2 models carry their soundtrack as latents of 64 channels; an Oobleck autoencoder

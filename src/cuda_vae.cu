@@ -100,7 +100,9 @@ extern "C" __global__ void __launch_bounds__(256) vconv(VConvP p) {
 }
 
 // ---- out[pixel] = x[pixel] / max(|x[pixel]|, 1e-12) * g (then SiLU): one warp per pixel.
-extern "C" __global__ void __launch_bounds__(256) vrms(const float* x, const float* g, float* out, u32 c, u32 npix, u32 silu) {
+// act: 0 none, 1 SiLU, 2 ReLU; eps2 is added to the sum of squares (0: Wan's F.normalize,
+// C eps: diffusers' x * rsqrt(mean(x^2) + eps) with g = sqrt(C)).
+extern "C" __global__ void __launch_bounds__(256) vrms(const float* x, const float* g, float* out, u32 c, u32 npix, u32 act, float eps2) {
     u32 pix = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (pix >= npix) return;
     const float* row = x + (u64)pix * c;
@@ -108,11 +110,11 @@ extern "C" __global__ void __launch_bounds__(256) vrms(const float* x, const flo
     for (u32 i = lane; i < c; i += 32) s += row[i] * row[i];
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
-    float inv = 1.f / fmaxf(sqrtf(s), 1e-12f);
+    float inv = 1.f / fmaxf(sqrtf(s + eps2), 1e-12f);
     float* o = out + (u64)pix * c;
     for (u32 i = lane; i < c; i += 32) {
         float a = row[i] * inv * g[i];
-        o[i] = silu ? a / (1.f + expf(-a)) : a;
+        o[i] = act == 1 ? a / (1.f + expf(-a)) : act == 2 ? fmaxf(a, 0.f) : a;
     }
 }
 

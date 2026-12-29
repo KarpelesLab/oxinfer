@@ -852,6 +852,11 @@ impl<'p> Pass<'p, '_> {
 
     /// `x / max(|x|, 1e-12) * g` per pixel (`g`: a gain per channel), then SiLU with `silu`.
     pub(crate) fn rms(&mut self, g: &[f32], x: &DFrame<'p>, npix: usize, silu: bool) -> Result<DFrame<'p>> {
+        self.rms_eps(g, x, npix, 0.0, silu as u32)
+    }
+
+    /// `x / max(sqrt(|x|^2 + eps2), 1e-12) * g` per pixel, then `act` (0 none, 1 SiLU, 2 ReLU).
+    pub(crate) fn rms_eps(&mut self, g: &[f32], x: &DFrame<'p>, npix: usize, eps2: f32, act: u32) -> Result<DFrame<'p>> {
         let gains = g;
         let c = gains.len().next_multiple_of(32);
         if x.off != 0 || x.stride != c {
@@ -869,7 +874,7 @@ impl<'p> Pass<'p, '_> {
             }
         };
         let y = self.alloc(npix * c, c)?;
-        let (cu, nu, su) = (c as u32, npix as u32, silu as u32);
+        let (cu, nu, su) = (c as u32, npix as u32, act);
         let mut args = [
             &x.buf.p as *const _ as *mut c_void,
             &g as *const _ as *mut c_void,
@@ -877,6 +882,7 @@ impl<'p> Pass<'p, '_> {
             &cu as *const _ as *mut c_void,
             &nu as *const _ as *mut c_void,
             &su as *const _ as *mut c_void,
+            &eps2 as *const _ as *mut c_void,
         ];
         self.go(self.e.rms, (npix.div_ceil(8) as u32, 1), 256, &mut args)?;
         Ok(y)
