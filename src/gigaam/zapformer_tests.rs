@@ -211,6 +211,9 @@ fn real_checkpoint_matches_reference() {
     eprintln!("full context: {el:.3} s for {secs:.2} s of audio (RTF {:.4})", el / secs);
     t.check("full", &t.finish(x, cond.as_ref()), 1e-3);
     for ms in [160, 320, 640] {
+        if t.refs.info(&format!("chunked{ms}")).is_none() {
+            continue;
+        }
         let chunk = ms / 40;
         let t0 = std::time::Instant::now();
         let (x, _, _) = t.enc.forward_chunked(&feats, frames, frames, chunk, 32, cond.as_ref()).unwrap();
@@ -231,6 +234,6 @@ fn real_checkpoint_matches_reference() {
         all.extend(t.finish(t.enc.stream(&mut state, &[], true, cond.as_ref()).unwrap(), cond.as_ref()));
         let el = t0.elapsed().as_secs_f64();
         eprintln!("streamed {ms} ms: {el:.3} s (RTF {:.4})", el / secs);
-        t.check(&format!("chunked{ms}"), &all, 1e-3);
+        t.check(&format!("encstream{ms}"), &all, 1e-4);
     }
 }

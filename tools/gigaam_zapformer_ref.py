@@ -66,6 +66,18 @@ with torch.inference_mode():
         out[f"chunked{ms}"] = enc[0].T.contiguous()
         if dual:
             meta[f"chunked{ms}"] = {k: v[0] for k, v in model.decode(enc, elen).items()}
+        # The encoder's own stream on the same features, 10 frames (100 ms) per call.
+        emb = model.encode_language(language, 1) if dual else None
+        kw = {"lang_embedding": emb} if emb is not None else {}
+        context = {int(c.future_context_ms): c for c in cfg.streaming.contexts}[ms]
+        st = model.encoder.create_stream_state(int(ms / model.encoder.frame_shift_ms), int(context.left_context))
+        parts, n = [], feats.shape[-1]
+        for s in list(range(0, n, 10)) + [n]:
+            y, _, st = model.encoder(feats[:, :, s : s + 10], torch.tensor([min(10, max(n - s, 0))]), state=st, final=s >= n, **kw)
+            if model.language_fusion is not None:
+                y = model.language_fusion(y, emb)
+            parts.append(y[0].T)
+        out[f"encstream{ms}"] = torch.cat(parts).contiguous()
 if dual:
     step = 16 * piece_ms
     for ms in contexts:
