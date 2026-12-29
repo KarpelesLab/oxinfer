@@ -463,6 +463,50 @@ of a check run (both networks loaded, 10 s of audio) is 1.5 GB. At ~0.15 s per s
 the decode is a small part of a clip's generation, so there is no CUDA / Metal path; one would
 follow `src/cuda_ltx_voc.rs` (the convolutions as GEMMs over device buffers).
 
+## MAGI-2 (full)
+
+`sand-ai/MAGI-2`'s code is under the MAGI license and was **not read**. What is here comes from
+its public model card, its weight index and the safetensors headers of a few shards (HTTP Range
+reads of the first bytes; no shard was downloaded). `DitConfig::from_files` reads every size
+from the shapes; `DitConfig::magi2()` holds what they give:
+
+| | preview | MAGI-2 (from the shapes) |
+|---|---|---|
+| layers, hidden, streams | 40, 3072, 4 | 40, 6144, 4 (`video_embedder` `[24576, 48]`) |
+| query / key-value heads | 24 / 24 of 128 | 64 / 8 of 128 (`linear_qkv` `[3 x 10240, 6144]`, `linear_g` `[3 x 64, 6144]`) |
+| dense layers (SwiGLU) | 0, 1, 38, 39 (8192) | 0, 1, 38, 39 (16384, `gate_up_proj` `[3 x 32768, 6144]`) |
+| MoE split, heads, experts per head, width | 3072, 12 x 256, 256, 1280 | 8192 (`split_linear` `[8192, 6144]`), 16 x 512, 256, 2048 |
+| shared / per-modality expert | 1280 / 1280 | 2048 / 2048 |
+| active experts | 6 | 8 (model card) |
+| sinks | `[1, 24]` | `[64]` |
+
+Layout differences and how they are read (`src/magi2/magi2_full.rs`):
+
+- **mHC (inferred, unverified)**: no `mhc_alpha_*`, `mhc_bias_*` vectors, `mhc_phi_fused_*` or
+  `mhc_norm`; instead `mhc_{attn,mlp}.proj.weight` `[nm x 24, 24576]` (72 rows in the
+  multi-modality layers, 24 elsewhere) and `mhc_{attn,mlp}.bias` `[24]`. Read as the preview's
+  computation with the norm weights (per modality, hence one projection per modality), the
+  alphas and `1 / sqrt(n C)` folded into the projection: `f = rms(s) proj_m^T + bias`,
+  `h_pre = sigmoid(f[0:4])`, `h_post = 2 sigmoid(f[4:8])`, `h_res = Sinkhorn(f[8:24])`.
+- **Fused gate / value rows (inferred)**: `gate_up_proj`, `shared_gate_up_proj`,
+  `modality_gate_up_proj` and the experts' `W_gate_up` `[4096, 4096, 512]` are read with gate and
+  value interleaved, as the preview's `swiglu7` takes `up_gate_proj` (`GateUp::Halves` is the
+  alternative, one switch). The experts are stored `W x` (`W_down` `[4096, 512, 2048]`), not the
+  preview's `x @ W`; the router is `router.weight` `[4096, 512]` (float32) with `expert_bias`.
+- **No final norm weights (inferred)**: `post_adapter` has only the two heads; a weightless RMS
+  norm before them (the preview's weights folded in).
+- No `rope.bands` (the default bands, equal to the preview's stored ones).
+- Not in the checkpoint, taken from the preview: `route_scale` 4.9, the 64-channel time
+  embedding, 20 Sinkhorn iterations, the sampler's shift (the card gives 16 steps without
+  guidance). MAGI-2's audio latents are normalized with `audio_latent_stats.safetensors` (see
+  Audio VAEs).
+
+Checked (`magi2::tiny::tests`): the tiny preview checkpoint rewritten in MAGI-2's layout with
+exactly these foldings gives the preview's output (5.8e-7, rel. max), and a tiny checkpoint in
+MAGI-2's own proportions (query heads wider than the hidden size, a split wider than it) loads
+with every size read from its shapes and runs. This shows the loader implements the inferred
+semantics, not that they are MAGI-2's.
+
 ## Verification
 
 Tiny random checkpoints (`src/magi2/tiny.rs`) run through the reference's own Python modules

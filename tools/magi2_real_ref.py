@@ -38,10 +38,13 @@ def main():
     sys.path.insert(0, os.path.abspath(os.path.expanduser(args.ref)))
     torch.set_grad_enabled(False)
     torch.set_num_threads(min(64, os.cpu_count() or 1))
-    attn_lse = tiny.install_stubs()
-    torch.bfloat16 = torch.float32
+    # (Before bfloat16 is mapped to float32: safetensors builds its dtype tables at import.)
     from safetensors import safe_open
     from safetensors.torch import save_file
+
+    attn_lse = tiny.install_stubs()
+    real_bf16 = torch.bfloat16
+    torch.bfloat16 = torch.float32
 
     import inference.model.magi2_preview as P
     from inference.common.magi2_config import DataProxyConfig, ModelConfig
@@ -102,10 +105,13 @@ def main():
     by_file = {}
     for src in want:
         by_file.setdefault(idx[src], []).append(src)
+    # (safetensors maps BF16 through torch.bfloat16, mapped to float32 for the model above.)
+    torch.bfloat16 = real_bf16
     for f, names in by_file.items():
         with safe_open(os.path.join(args.model, f), "pt") as h:
             for n in names:
                 sd[want[n]] = h.get_tensor(n).float()
+    torch.bfloat16 = torch.float32
     model.load_state_dict(sd, strict=True)
     del sd
 
@@ -127,6 +133,7 @@ def main():
     )
     dp = Magi2DataProxy(DataProxyConfig(time_channel_dim=64))
     out = model(*dp.process_input(mi))
+    torch.bfloat16 = real_bf16
     save_file({"video": video[0].contiguous(), "audio": audio[0].contiguous(), "text": text[0].contiguous(),
                "null": null[0].contiguous(), "t": t.reshape(1), "out": out.contiguous()}, args.out)
     print("wrote", args.out, tuple(out.shape), float(out.abs().max()))

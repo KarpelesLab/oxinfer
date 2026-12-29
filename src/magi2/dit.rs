@@ -19,7 +19,7 @@
 //!
 //! The post-adapter normalizes the video and audio rows and projects them to the velocities.
 
-use super::config::{DitConfig, MhcLayout, MoeConfig};
+use super::config::{DitConfig, GateUp, MhcLayout, MoeConfig};
 use super::nn::{self, Coord, Keys, MLin, Order, Rope, rms_mm, sigmoid, swiglu7, swiglu7_interleaved, vecf};
 use crate::kernels::for_chunks;
 use crate::minimax_h3::dit::DLin;
@@ -51,6 +51,11 @@ impl Packed {
     }
 }
 
+/// A norm's weights, zeros (`x / rms(x)`) when the checkpoint has none.
+fn opt_norm(files: &ModelFiles, name: &str, n: usize) -> Result<Vec<f32>> {
+    if files.has(name) { vecf(files, name, n) } else { Ok(vec![0.0; n]) }
+}
+
 /// Per-modality embedders and the rotary bands (`PreAdapter`), and the output heads
 /// (`PostAdapter`): shared by both transformers.
 pub(crate) struct Adapters<'a> {
@@ -76,8 +81,9 @@ impl<'a> Adapters<'a> {
             audio: DLin::load(files, "pre_adapter.audio_embedder", width, ain, true)?,
             text: DLin::load(files, "pre_adapter.text_embedder", width, tin, true)?,
             bands,
-            norm_video: vecf(files, "post_adapter.final_norm_video.weight", width)?,
-            norm_audio: vecf(files, "post_adapter.final_norm_audio.weight", width)?,
+            // (MAGI-2 stores none: a norm without weight, inferred to be folded into the head.)
+            norm_video: opt_norm(files, "post_adapter.final_norm_video.weight", width)?,
+            norm_audio: opt_norm(files, "post_adapter.final_norm_audio.weight", width)?,
             out_video: DLin::load(files, "post_adapter.final_linear_video", vin, width, false)?,
             out_audio: DLin::load(files, "post_adapter.final_linear_audio", ain, width, false)?,
         })
@@ -144,8 +150,11 @@ impl<'a> Adapters<'a> {
 /// One half (attention or MLP) of a layer's hyper-connection: `phi` maps the normalized
 /// residual (`[n C]`) to the `n` pre-weights, `n` post-weights and the `n x n` stream mixing.
 struct MhcHalf<'a> {
-    phi: DLin<'a>,
+    /// One projection, or one per modality (MAGI-2).
+    phi: Vec<DLin<'a>>,
     alpha: [f32; 3],
+    /// `1 / sqrt(n C)` (the preview's `matmul_scale`; 1 where it is folded into `phi`).
+    scale: f32,
     bias_pre: Vec<f32>,
     bias_post: Vec<f32>,
     bias_res: Vec<f32>,
@@ -183,8 +192,9 @@ impl<'a> Mhc<'a> {
                     }
                     let a = |w: &str| vecf(files, &format!("{p}.mhc_alpha_{w}_{s}"), 1).map(|v| v[0]);
                     Ok(MhcHalf {
-                        phi: DLin::from_f32(&t, None, k, n * c)?,
+                        phi: vec![DLin::from_f32(&t, None, k, n * c)?],
                         alpha: [a("pre")?, a("post")?, a("res")?],
+                        scale: 1.0 / ((n * c) as f32).sqrt(),
                         bias_pre: vecf(files, &format!("{p}.mhc_bias_pre_{s}"), n)?,
                         bias_post: vecf(files, &format!("{p}.mhc_bias_post_{s}"), n)?,
                         bias_res: vecf(files, &format!("{p}.mhc_bias_res_{s}"), n * n)?,
@@ -198,25 +208,34 @@ impl<'a> Mhc<'a> {
                     c,
                 })
             }
-            MhcLayout::Fused => super::magi2_full::load_mhc_fused(files, p, n, c, nm).map(|(norm, a, m)| Self {
-                norm,
-                attn: MhcHalf {
-                    phi: a.0,
-                    alpha: [1.0; 3],
-                    bias_pre: a.1,
-                    bias_post: a.2,
-                    bias_res: a.3,
-                },
-                mlp: MhcHalf {
-                    phi: m.0,
-                    alpha: [1.0; 3],
-                    bias_pre: m.1,
-                    bias_post: m.2,
-                    bias_res: m.3,
-                },
-                n,
-                c,
-            }),
+            MhcLayout::Fused => {
+                // MAGI-2 (inferred, docs/magi2.md): `proj` `[nm k, n C]` maps the weightless
+                // RMS norm of the streams to the coefficients (the preview's norm weights, alphas
+                // and `1 / sqrt(n C)` folded in, one set per modality), `bias` `[k]` holds the
+                // pre, post and mixing biases in that order.
+                let half = |s: &str| -> Result<MhcHalf<'a>> {
+                    let w = vecf(files, &format!("{p}.mhc_{s}.proj.weight"), nm * k * n * c)?;
+                    let b = vecf(files, &format!("{p}.mhc_{s}.bias"), k)?;
+                    Ok(MhcHalf {
+                        phi: w
+                            .chunks(k * n * c)
+                            .map(|m| DLin::from_f32(m, None, k, n * c))
+                            .collect::<Result<_>>()?,
+                        alpha: [1.0; 3],
+                        scale: 1.0,
+                        bias_pre: b[..n].to_vec(),
+                        bias_post: b[n..2 * n].to_vec(),
+                        bias_res: b[2 * n..].to_vec(),
+                    })
+                };
+                Ok(Self {
+                    norm: vec![0.0; n * c],
+                    attn: half("attn")?,
+                    mlp: half("mlp")?,
+                    n,
+                    c,
+                })
+            }
         }
     }
 
@@ -229,8 +248,20 @@ impl<'a> Mhc<'a> {
         let k = 2 * n + n * n;
         let mut x = s.to_vec();
         rms_mm(&mut x, w, &self.norm, counts, 1);
-        let hf = h.phi.forward(&x, t);
-        let scale = 1.0 / ((n * c) as f32).sqrt();
+        let hf = if h.phi.len() == 1 {
+            h.phi[0].forward(&x, t)
+        } else {
+            let mut hf = vec![0f32; t * k];
+            let mut s0 = 0;
+            for (m, &cnt) in counts.iter().enumerate() {
+                if cnt > 0 {
+                    hf[s0 * k..(s0 + cnt) * k].copy_from_slice(&h.phi[m].forward(&x[s0 * w..(s0 + cnt) * w], cnt));
+                }
+                s0 += cnt;
+            }
+            hf
+        };
+        let scale = h.scale;
         let mut post = vec![0f32; t * n];
         let mut res = vec![0f32; t * n * n];
         let mut input = vec![0f32; t * c];
@@ -381,6 +412,16 @@ pub(crate) struct Dense<'a> {
     pub(crate) pre_norm: Vec<f32>,
     pub(crate) up: MLin<'a>,
     pub(crate) down: MLin<'a>,
+    /// Gate rows then value rows (else interleaved).
+    pub(crate) halves: bool,
+}
+
+/// `swiglu7` of rows `2 f` wide in the layout `halves` says.
+fn swiglu7_rows(u: &[f32], f: usize, halves: bool) -> Vec<f32> {
+    if !halves {
+        return swiglu7_interleaved(u, f);
+    }
+    u.chunks(2 * f).flat_map(|r| (0..f).map(move |j| swiglu7(r[j], r[f + j]))).collect()
 }
 
 impl<'a> Dense<'a> {
@@ -389,6 +430,7 @@ impl<'a> Dense<'a> {
             pre_norm: vecf(files, &format!("{p}.pre_norm.weight"), nm * hidden)?,
             up: MLin::load(files, &format!("{p}.{up}"), nm, 2 * ffn, hidden, q)?,
             down: MLin::load(files, &format!("{p}.down_proj"), nm, hidden, ffn, q)?,
+            halves: false,
         })
     }
 
@@ -397,7 +439,7 @@ impl<'a> Dense<'a> {
         let mut xn = x.to_vec();
         rms_mm(&mut xn, hidden, &self.pre_norm, counts, 1);
         let u = self.up.forward(&xn, counts);
-        let h = swiglu7_interleaved(&u, self.down.n_in);
+        let h = swiglu7_rows(&u, self.down.n_in, self.halves);
         self.down.forward(&h, counts)
     }
 }
@@ -461,20 +503,79 @@ pub(crate) fn experts_t<'a>(
     Ok(out.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect())
 }
 
+/// The experts of a `[n_exp, rows, cols]` tensor stored as layers (`W x`), each `[rows, cols]`;
+/// with `deinterleave` the even rows first, then the odd ones (gate rows, then value rows).
+pub(crate) fn experts_rows<'a>(
+    files: &'a ModelFiles,
+    name: &str,
+    n_exp: usize,
+    rows: usize,
+    cols: usize,
+    deinterleave: bool,
+    q: Quant,
+) -> Result<Vec<Lin<'a>>> {
+    if !deinterleave {
+        return crate::model::load_lin_experts(files, name, n_exp, rows, cols, q);
+    }
+    let info = files.info(name).with_context(|| format!("missing tensor {name}"))?;
+    if info.shape != [n_exp, rows, cols] {
+        bail!("tensor {name} has shape {:?}, expected [{n_exp}, {rows}, {cols}]", info.shape);
+    }
+    let w = files.bf16(name)?;
+    let out: Vec<std::sync::Mutex<Option<Lin<'a>>>> = (0..n_exp).map(|_| std::sync::Mutex::new(None)).collect();
+    crate::pool::run(n_exp, &|e| {
+        let src = &w[e * rows * cols..(e + 1) * rows * cols];
+        let mut t = crate::quant::PageVec::<u16>::zeroed(rows * cols);
+        let half = rows / 2;
+        for r in 0..rows {
+            let d = if r % 2 == 0 { r / 2 } else { half + r / 2 };
+            t[d * cols..(d + 1) * cols].copy_from_slice(&src[r * cols..(r + 1) * cols]);
+        }
+        let l = match q {
+            Quant::Q8 => Lin::q8(crate::quant::quantize_bf16(&t, rows, cols)),
+            Quant::Q4 => Lin::q4(crate::quant::quantize_q4(&t, rows, cols)),
+            _ => Lin::bf16_owned(t),
+        };
+        *out[e].lock().unwrap() = Some(l);
+    });
+    Ok(out.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect())
+}
+
 impl<'a> Moe<'a> {
     fn load(files: &'a ModelFiles, p: &str, cfg: &MoeConfig, hidden: usize, q: Quant) -> Result<Self> {
         let d_head = hidden / cfg.heads;
         let ne = cfg.heads * cfg.experts;
         let de = cfg.expert_inter;
+        let full = files.has(&format!("{p}.router.weight"));
+        let (gate_up, w_down) = if full {
+            // MAGI-2: `[E, 2 d_expert, d_head]` and `[E, d_head, d_expert]` (`W x`).
+            (
+                experts_rows(
+                    files,
+                    &format!("{p}.W_gate_up"),
+                    ne,
+                    2 * de,
+                    d_head,
+                    cfg.gate_up == GateUp::Interleaved,
+                    q,
+                )?,
+                experts_rows(files, &format!("{p}.W_down"), ne, d_head, de, false, q)?,
+            )
+        } else {
+            (
+                experts_t(files, &[format!("{p}.W_gate"), format!("{p}.W_up")], ne, d_head, de, q)?,
+                experts_t(files, &[format!("{p}.W_down")], ne, de, d_head, q)?,
+            )
+        };
         Ok(Self {
-            gate: vecf(files, &format!("{p}.gate"), ne * d_head)?,
+            gate: vecf(files, &format!("{p}.{}", if full { "router.weight" } else { "gate" }), ne * d_head)?,
             bias: if files.has(&format!("{p}.router.expert_bias")) {
                 vecf(files, &format!("{p}.router.expert_bias"), ne)?
             } else {
                 vec![0.0; ne]
             },
-            gate_up: experts_t(files, &[format!("{p}.W_gate"), format!("{p}.W_up")], ne, d_head, de, q)?,
-            w_down: experts_t(files, &[format!("{p}.W_down")], ne, de, d_head, q)?,
+            gate_up,
+            w_down,
             dev: std::sync::OnceLock::new(),
             cfg: cfg.clone(),
             d_head,
@@ -592,21 +693,27 @@ struct MoeMlp<'a> {
     shared_fc2: MLin<'a>,
     ms_fc1: MLin<'a>,
     ms_fc2: MLin<'a>,
+    halves: bool,
 }
 
 impl<'a> MoeMlp<'a> {
     fn load(files: &'a ModelFiles, p: &str, cfg: &DitConfig, q: Quant, experts: Quant) -> Result<Self> {
         let (h, m) = (cfg.hidden, &cfg.moe);
+        // MAGI-2's names: `shared_gate_up_proj` / `shared_down_proj`, `modality_gate_up_proj` /
+        // `modality_down_proj` (the preview's `shared_expert_fc1` / `_fc2` and
+        // `modality_specific_shared_expert_fc1` / `_fc2`).
+        let full = files.has(&format!("{p}.shared_gate_up_proj.weight"));
+        let n = |a: &str, b: &str| format!("{p}.{}", if full { a } else { b });
         Ok(Self {
             pre_norm: vecf(files, &format!("{p}.pre_norm.weight"), 3 * h)?,
-            split: MLin::load(files, &format!("{p}.split_linear"), 1, h, h, q)?,
-            merge: MLin::load(files, &format!("{p}.merge_linear"), 1, h, h, q)?,
-            moe: Moe::load(files, &format!("{p}.moe_mlp"), m, h, experts)?,
-            shared_fc1: MLin::load(files, &format!("{p}.shared_expert_fc1"), 1, 2 * m.shared_inter, h, q)?,
-            shared_fc2: MLin::load(files, &format!("{p}.shared_expert_fc2"), 1, h, m.shared_inter, q)?,
+            split: MLin::load(files, &format!("{p}.split_linear"), 1, m.split, h, q)?,
+            merge: MLin::load(files, &format!("{p}.merge_linear"), 1, h, m.split, q)?,
+            moe: Moe::load(files, &format!("{p}.moe_mlp"), m, m.split, experts)?,
+            shared_fc1: MLin::load(files, &n("shared_gate_up_proj", "shared_expert_fc1"), 1, 2 * m.shared_inter, h, q)?,
+            shared_fc2: MLin::load(files, &n("shared_down_proj", "shared_expert_fc2"), 1, h, m.shared_inter, q)?,
             ms_fc1: MLin::load(
                 files,
-                &format!("{p}.modality_specific_shared_expert_fc1"),
+                &n("modality_gate_up_proj", "modality_specific_shared_expert_fc1"),
                 3,
                 2 * m.modality_inter,
                 h,
@@ -614,12 +721,13 @@ impl<'a> MoeMlp<'a> {
             )?,
             ms_fc2: MLin::load(
                 files,
-                &format!("{p}.modality_specific_shared_expert_fc2"),
+                &n("modality_down_proj", "modality_specific_shared_expert_fc2"),
                 3,
                 h,
                 m.modality_inter,
                 q,
             )?,
+            halves: full && m.gate_up == GateUp::Halves,
         })
     }
 
@@ -630,9 +738,9 @@ impl<'a> MoeMlp<'a> {
         let mi = self.split.forward(&xn, counts);
         let mo = self.moe.forward(&mi);
         let mut y = self.merge.forward(&mo, counts);
-        let s = swiglu7_interleaved(&self.shared_fc1.forward(&xn, counts), self.shared_fc2.n_in);
+        let s = swiglu7_rows(&self.shared_fc1.forward(&xn, counts), self.shared_fc2.n_in, self.halves);
         let s = self.shared_fc2.forward(&s, counts);
-        let ms = swiglu7_interleaved(&self.ms_fc1.forward(&xn, counts), self.ms_fc2.n_in);
+        let ms = swiglu7_rows(&self.ms_fc1.forward(&xn, counts), self.ms_fc2.n_in, self.halves);
         let ms = self.ms_fc2.forward(&ms, counts);
         y.iter_mut().zip(s.iter().zip(&ms)).for_each(|(a, (b, c))| *a += b + c);
         y
@@ -691,10 +799,10 @@ impl<'a> Dit<'a> {
                     MoeMlp::load(files, &format!("{p}.mlp"), &cfg, q, experts).with_context(|| format!("MAGI-2 layer {l} MoE"))?,
                 ))
             } else {
-                Mlp::Dense(
-                    Dense::load(files, &format!("{p}.mlp"), cfg.dense_up, cfg.hidden, cfg.ffn, nm, q)
-                        .with_context(|| format!("MAGI-2 layer {l} MLP"))?,
-                )
+                let mut d = Dense::load(files, &format!("{p}.mlp"), cfg.dense_up, cfg.hidden, cfg.ffn, nm, q)
+                    .with_context(|| format!("MAGI-2 layer {l} MLP"))?;
+                d.halves = cfg.mhc == MhcLayout::Fused && cfg.moe.gate_up == GateUp::Halves;
+                Mlp::Dense(d)
             };
             let mhc = Mhc::load(files, &p, &cfg, nm).with_context(|| format!("MAGI-2 layer {l} mHC"))?;
             layers.push(Layer { attn, mlp, mhc });

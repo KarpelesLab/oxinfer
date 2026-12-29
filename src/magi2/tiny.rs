@@ -79,6 +79,7 @@ pub fn preview_config() -> DitConfig {
     c.layers = 4;
     c.hidden = 64;
     c.head_dim = 16;
+    c.q_heads = 4;
     c.kv_heads = 2;
     c.video_in = 8;
     c.audio_in = 6;
@@ -98,6 +99,8 @@ pub fn preview_config() -> DitConfig {
         route_norm: true,
         sigmoid: true,
         layers: vec![1, 2],
+        split: 64,
+        gate_up: super::config::GateUp::Interleaved,
     };
     c.mhc = MhcLayout::Preview;
     c.time_channels = 16;
@@ -307,6 +310,190 @@ pub(crate) fn refiner_tensors(c: &RefinerConfig, seed: u64) -> Tensors {
             0.5 / (c.ffn as f32).sqrt(),
             0.0,
         );
+    }
+    t
+}
+
+/// The tiny preview checkpoint rewritten in MAGI-2's layout (`super::magi2_full`): the
+/// hyper-connections' norm weights, alphas and `1 / sqrt(n C)` folded into per-modality
+/// projections, the final norms into the heads, the experts' `W_gate` / `W_up` interleaved into
+/// `W_gate_up` (`W x` orientation), the renamed shared experts, one-dimensional sinks, no stored
+/// rotary bands. Under the inferred semantics it is the same function as the preview's.
+#[cfg(test)]
+pub(crate) fn full_layout_of(c: &DitConfig, t: &Tensors) -> Tensors {
+    let get = |n: &str| t.list.iter().find(|x| x.0 == n).unwrap_or_else(|| panic!("{n}"));
+    let mut o = Tensors::default();
+    let (n, h) = (c.streams, c.hidden);
+    let (w, k) = (n * h, 2 * n + n * n);
+    for (name, shape, v) in &t.list {
+        if name.starts_with("pre_adapter.") && name != "pre_adapter.rope.bands" {
+            o.put(name, shape, v.clone());
+        }
+    }
+    for m in ["video", "audio"] {
+        let nw = &get(&format!("post_adapter.final_norm_{m}.weight")).2;
+        let (_, sh, lw) = get(&format!("post_adapter.final_linear_{m}.weight"));
+        let f: Vec<f32> = lw.iter().enumerate().map(|(i, &x)| x * (1.0 + nw[i % sh[1]])).collect();
+        o.put(&format!("post_adapter.final_linear_{m}.weight"), sh, f);
+    }
+    for l in 0..c.layers {
+        let p = format!("block.layers.{l}");
+        let nm = c.modalities(l);
+        for (name, shape, v) in &t.list {
+            if let Some(rest) = name.strip_prefix(&format!("{p}.attention.")) {
+                if rest == "sinks" {
+                    o.put(name, &[shape[1]], v.clone());
+                } else {
+                    o.put(name, shape, v.clone());
+                }
+            }
+        }
+        let norm = &get(&format!("{p}.mhc_norm.weight")).2;
+        let scale = 1.0 / (w as f32).sqrt();
+        for s in ["attn", "mlp"] {
+            let phi = &get(&format!("{p}.mhc_phi_fused_{s}")).2;
+            let a: Vec<f32> = ["pre", "post", "res"]
+                .iter()
+                .map(|x| get(&format!("{p}.mhc_alpha_{x}_{s}")).2[0])
+                .collect();
+            let mut proj = vec![0f32; nm * k * w];
+            for m in 0..nm {
+                for j in 0..k {
+                    let al = a[if j < n {
+                        0
+                    } else if j < 2 * n {
+                        1
+                    } else {
+                        2
+                    }];
+                    for i in 0..w {
+                        proj[(m * k + j) * w + i] = phi[i * k + j] * (1.0 + norm[m * w + i]) * al * scale;
+                    }
+                }
+            }
+            o.put(&format!("{p}.mhc_{s}.proj.weight"), &[nm * k, w], proj);
+            let mut b = get(&format!("{p}.mhc_bias_pre_{s}")).2.clone();
+            b.extend_from_slice(&get(&format!("{p}.mhc_bias_post_{s}")).2);
+            b.extend_from_slice(&get(&format!("{p}.mhc_bias_res_{s}")).2);
+            o.put(&format!("{p}.mhc_{s}.bias"), &[k], b);
+        }
+        let mp = format!("{p}.mlp");
+        let cp = |o: &mut Tensors, from: &str, to: &str| {
+            let (_, sh, v) = get(&format!("{mp}.{from}"));
+            o.put(&format!("{mp}.{to}"), sh, v.clone());
+        };
+        cp(&mut o, "pre_norm.weight", "pre_norm.weight");
+        if c.is_moe(l) {
+            let m = &c.moe;
+            let (ne, dh, de) = (m.heads * m.experts, m.split / m.heads, m.expert_inter);
+            cp(&mut o, "split_linear.weight", "split_linear.weight");
+            cp(&mut o, "merge_linear.weight", "merge_linear.weight");
+            cp(&mut o, "shared_expert_fc1.weight", "shared_gate_up_proj.weight");
+            cp(&mut o, "shared_expert_fc2.weight", "shared_down_proj.weight");
+            cp(&mut o, "modality_specific_shared_expert_fc1.weight", "modality_gate_up_proj.weight");
+            cp(&mut o, "modality_specific_shared_expert_fc2.weight", "modality_down_proj.weight");
+            cp(&mut o, "moe_mlp.gate", "moe_mlp.router.weight");
+            cp(&mut o, "moe_mlp.router.expert_bias", "moe_mlp.router.expert_bias");
+            let (g, u, d) = (
+                &get(&format!("{mp}.moe_mlp.W_gate")).2,
+                &get(&format!("{mp}.moe_mlp.W_up")).2,
+                &get(&format!("{mp}.moe_mlp.W_down")).2,
+            );
+            let mut gu = vec![0f32; ne * 2 * de * dh];
+            let mut dn = vec![0f32; ne * dh * de];
+            for e in 0..ne {
+                for r in 0..dh {
+                    for j in 0..de {
+                        gu[(e * 2 * de + 2 * j) * dh + r] = g[(e * dh + r) * de + j];
+                        gu[(e * 2 * de + 2 * j + 1) * dh + r] = u[(e * dh + r) * de + j];
+                        dn[(e * dh + r) * de + j] = d[(e * de + j) * dh + r];
+                    }
+                }
+            }
+            o.put(&format!("{mp}.moe_mlp.W_gate_up"), &[ne, 2 * de, dh], gu);
+            o.put(&format!("{mp}.moe_mlp.W_down"), &[ne, dh, de], dn);
+        } else {
+            cp(&mut o, &format!("{}.weight", c.dense_up), "gate_up_proj.weight");
+            cp(&mut o, "down_proj.weight", "down_proj.weight");
+        }
+    }
+    o
+}
+
+/// A tiny checkpoint written directly in MAGI-2's layout with its own proportions: 8 query
+/// heads of 16 over a hidden size of 64, MoE heads of 64 over a split of 128 (wider than the
+/// hidden size), dense layers 0 and 3 (multi-modality), MoE layers 1 and 2.
+#[cfg(test)]
+pub(crate) fn full_tensors(seed: u64) -> Tensors {
+    let mut t = Tensors::default();
+    let r = &mut Rng(seed);
+    let (h, n, hd, hq, hkv) = (64usize, 4usize, 16usize, 8usize, 2usize);
+    let (w, k) = (n * h, 2 * n + n * n);
+    let (split, mh, ex, de, si) = (128usize, 2usize, 4usize, 16usize, 16usize);
+    for (m, cin) in [("video", 8usize), ("audio", 6), ("text", 12)] {
+        t.add(r, &format!("pre_adapter.{m}_embedder.weight"), &[w, cin], 0.6, 0.0);
+        t.add(r, &format!("pre_adapter.{m}_embedder.bias"), &[w], 0.2, 0.0);
+    }
+    t.add(r, "post_adapter.final_linear_video.weight", &[8, w], 1.0 / (w as f32).sqrt(), 0.0);
+    t.add(r, "post_adapter.final_linear_audio.weight", &[6, w], 1.0 / (w as f32).sqrt(), 0.0);
+    for l in 0..4 {
+        let p = format!("block.layers.{l}");
+        let nm = if l == 0 || l == 3 { 3 } else { 1 };
+        let a = format!("{p}.attention");
+        t.add(r, &format!("{a}.pre_norm.weight"), &[nm * h], 0.3, 0.0);
+        t.add(r, &format!("{a}.linear_qkv.weight"), &[nm * (hq + 2 * hkv) * hd, h], 1.5 / 8.0, 0.0);
+        t.add(r, &format!("{a}.linear_g.weight"), &[nm * hq, h], 1.5 / 8.0, 0.0);
+        t.add(
+            r,
+            &format!("{a}.linear_proj.weight"),
+            &[nm * h, hq * hd],
+            1.0 / ((hq * hd) as f32).sqrt(),
+            0.0,
+        );
+        t.add(r, &format!("{a}.q_norm.weight"), &[nm * hd], 0.3, 0.0);
+        t.add(r, &format!("{a}.k_norm.weight"), &[nm * hd], 0.3, 0.0);
+        t.add(r, &format!("{a}.sinks"), &[hq], 1.0, 0.0);
+        for s in ["attn", "mlp"] {
+            t.add(r, &format!("{p}.mhc_{s}.proj.weight"), &[nm * k, w], 0.1, 0.0);
+            t.add(r, &format!("{p}.mhc_{s}.bias"), &[k], 1.0, 0.0);
+        }
+        let mp = format!("{p}.mlp");
+        t.add(
+            r,
+            &format!("{mp}.pre_norm.weight"),
+            &[if nm == 3 || (1..=2).contains(&l) { 3 } else { 1 } * h],
+            0.3,
+            0.0,
+        );
+        if l == 1 || l == 2 {
+            let ne = mh * ex;
+            let dh = split / mh;
+            t.add(r, &format!("{mp}.split_linear.weight"), &[split, h], 1.5 / 8.0, 0.0);
+            t.add(
+                r,
+                &format!("{mp}.merge_linear.weight"),
+                &[h, split],
+                1.0 / (split as f32).sqrt(),
+                0.0,
+            );
+            t.add(r, &format!("{mp}.shared_gate_up_proj.weight"), &[2 * si, h], 1.5 / 8.0, 0.0);
+            t.add(r, &format!("{mp}.shared_down_proj.weight"), &[h, si], 0.25, 0.0);
+            t.add(r, &format!("{mp}.modality_gate_up_proj.weight"), &[3 * 2 * si, h], 1.5 / 8.0, 0.0);
+            t.add(r, &format!("{mp}.modality_down_proj.weight"), &[3 * h, si], 0.25, 0.0);
+            t.add(r, &format!("{mp}.moe_mlp.router.weight"), &[ne, dh], 0.5, 0.0);
+            t.add(r, &format!("{mp}.moe_mlp.router.expert_bias"), &[ne], 0.1, 0.0);
+            t.add(
+                r,
+                &format!("{mp}.moe_mlp.W_gate_up"),
+                &[ne, 2 * de, dh],
+                1.5 / (dh as f32).sqrt(),
+                0.0,
+            );
+            t.add(r, &format!("{mp}.moe_mlp.W_down"), &[ne, dh, de], 0.25, 0.0);
+        } else {
+            t.add(r, &format!("{mp}.gate_up_proj.weight"), &[nm * 2 * 128, h], 1.5 / 8.0, 0.0);
+            t.add(r, &format!("{mp}.down_proj.weight"), &[nm * h, 128], 1.0 / (128f32).sqrt(), 0.0);
+        }
     }
     t
 }
@@ -574,5 +761,79 @@ mod tests {
         eprintln!("magi2 parity: refiner 2 guided steps {e:.2e}");
         assert!(e < 5e-5, "refiner steps: {e}");
         let _ = s;
+    }
+
+    #[test]
+    fn full_layout_folds_to_the_preview() {
+        let c = preview_config();
+        let dir = crate::snapshot::test_dir().join("magi2-full-fold");
+        let pt = preview_tensors(&c, PREVIEW_SEED);
+        pt.write(&dir.join("preview").join("model.safetensors")).unwrap();
+        full_layout_of(&c, &pt).write(&dir.join("full").join("model.safetensors")).unwrap();
+        inputs(INPUT_SEED).write(&dir.join("inputs").join("model.safetensors")).unwrap();
+        let (pf, ff, inp) = (
+            ModelFiles::open(&dir.join("preview"), false).unwrap(),
+            ModelFiles::open(&dir.join("full"), false).unwrap(),
+            ModelFiles::open(&dir.join("inputs"), false).unwrap(),
+        );
+        let fc = DitConfig::from_files(&ff, DitConfig::magi2()).unwrap();
+        assert_eq!(fc.mhc, MhcLayout::Fused);
+        assert_eq!((fc.layers, fc.hidden, fc.q_heads, fc.kv_heads, fc.streams), (4, 64, 4, 2, 4));
+        assert_eq!((fc.moe.heads, fc.moe.experts, fc.moe.expert_inter, fc.moe.split), (2, 4, 16, 64));
+        assert_eq!((fc.mm_layers.clone(), fc.moe.layers.clone(), fc.ffn), (vec![0, 3], vec![1, 2], 128));
+        let mut fc = fc;
+        fc.moe.top_k = c.moe.top_k;
+        fc.moe.route_scale = c.moe.route_scale;
+        fc.time_channels = c.time_channels;
+        let a = Dit::load(c, &pf, Quant::Bf16).unwrap();
+        let b = Dit::load(fc, &ff, Quant::Bf16).unwrap();
+        let get = |n: &str| inp.f32(n).unwrap();
+        let (video, audio, text) = (get("video"), get("audio"), get("text"));
+        let items = [crate::magi2::data::Item {
+            video: &video,
+            audio: &audio,
+            text: &text,
+            images: &[],
+            t: 0.5,
+        }];
+        let p = crate::magi2::data::pack_preview(&items, &dims());
+        let (ya, yb) = (a.forward(&p).unwrap(), b.forward(&p).unwrap());
+        let e = rel(&yb, &ya);
+        eprintln!("magi2 full layout vs preview: {e:.2e}");
+        assert!(e < 1e-4, "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn full_layout_with_its_own_proportions_loads_and_runs() {
+        let dir = crate::snapshot::test_dir().join("magi2-full-wide");
+        full_tensors(21).write(&dir.join("model.safetensors")).unwrap();
+        let f = ModelFiles::open(&dir, false).unwrap();
+        let mut c = DitConfig::from_files(&f, DitConfig::magi2()).unwrap();
+        assert_eq!((c.q_heads, c.kv_heads, c.head_dim, c.hidden), (8, 2, 16, 64));
+        assert_eq!(
+            (c.moe.split, c.moe.heads, c.moe.experts, c.moe.expert_inter, c.moe.shared_inter),
+            (128, 2, 4, 16, 16)
+        );
+        assert_eq!(c.sink_tokens, 1);
+        c.moe.top_k = 2;
+        c.time_channels = 16;
+        let dit = Dit::load(c, &f, Quant::Bf16).unwrap();
+        let mut r = Rng(5);
+        let video: Vec<f32> = (0..8 * T * H * W).map(|_| r.next()).collect();
+        let audio: Vec<f32> = (0..AUDIO * 6).map(|_| r.next()).collect();
+        let text: Vec<f32> = (0..TEXT * 12).map(|_| r.next()).collect();
+        let items = [crate::magi2::data::Item {
+            video: &video,
+            audio: &audio,
+            text: &text,
+            images: &[],
+            t: 0.3,
+        }];
+        let p = crate::magi2::data::pack_preview(&items, &dims());
+        let y = dit.forward(&p).unwrap();
+        assert!(y.iter().all(|v| v.is_finite()) && y.iter().any(|v| *v != 0.0));
+        assert_eq!(y, dit.forward(&p).unwrap(), "deterministic");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

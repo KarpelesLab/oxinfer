@@ -35,6 +35,7 @@ fn main() -> Result<()> {
         _ => Quant::Bf16,
     };
     oxinfer::gpu::init(&oxinfer::platform::detect(), dev)?;
+    eprintln!("[device: {}]", oxinfer::gpu::active().map_or("cpu", |b| b.name()));
     let r = ModelFiles::open_file(reff, false)?;
     let get = |n: &str| r.f32(n).with_context(|| n.to_string());
     let (video, audio, text, null, t, want) = (get("video")?, get("audio")?, get("text")?, get("null")?, get("t")?[0], get("out")?);

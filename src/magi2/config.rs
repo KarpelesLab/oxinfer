@@ -38,6 +38,19 @@ pub struct MoeConfig {
     /// Sigmoid scores (else softmax).
     pub sigmoid: bool,
     pub layers: Vec<usize>,
+    /// The split projection's width (the MoE heads' total): the hidden size in the preview.
+    pub split: usize,
+    /// How MAGI-2's fused `W_gate_up` / `*gate_up_proj` rows hold gate and value (inferred).
+    pub gate_up: GateUp,
+}
+
+/// The order of gate and value rows in a fused SwiGLU input projection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GateUp {
+    /// Even rows gate, odd rows value (the preview's `up_gate_proj` through `swiglu7`).
+    Interleaved,
+    /// The gate rows, then the value rows.
+    Halves,
 }
 
 /// The audio-video transformer (the preview's 114B MoE, MAGI-2's 482B one).
@@ -47,6 +60,8 @@ pub struct DitConfig {
     pub layers: usize,
     pub hidden: usize,
     pub head_dim: usize,
+    /// Query heads (MAGI-2's 64 of 128 are wider than its hidden size).
+    pub q_heads: usize,
     pub kv_heads: usize,
     pub video_in: usize,
     pub audio_in: usize,
@@ -74,6 +89,7 @@ impl DitConfig {
             layers: 40,
             hidden: 3072,
             head_dim: 128,
+            q_heads: 24,
             kv_heads: 24,
             video_in: 48,
             audio_in: 64,
@@ -93,6 +109,8 @@ impl DitConfig {
                 route_norm: true,
                 sigmoid: true,
                 layers: (2..38).collect(),
+                split: 3072,
+                gate_up: GateUp::Interleaved,
             },
             mhc: MhcLayout::Preview,
             dense_up: "up_gate_proj",
@@ -106,16 +124,22 @@ impl DitConfig {
     pub fn magi2() -> Self {
         let mut c = Self::preview();
         c.hidden = 6144;
-        c.kv_heads = 48;
+        c.q_heads = 64;
+        c.kv_heads = 8;
         c.ffn = 6144 * 4 * 2 / 3 / 128 * 128;
         c.moe.top_k = 8;
+        c.moe.heads = 16;
+        c.moe.split = 8192;
+        c.moe.expert_inter = 2048;
+        c.moe.shared_inter = 2048;
+        c.moe.modality_inter = 2048;
         c.mhc = MhcLayout::Fused;
         c.dense_up = "gate_up_proj";
         c
     }
 
     pub fn heads(&self) -> usize {
-        self.hidden / self.head_dim
+        self.q_heads
     }
 
     /// The residual stream's width (`streams * hidden`).
@@ -154,8 +178,6 @@ impl DitConfig {
         c.video_in = v[1];
         c.audio_in = a[1];
         c.text_in = t[1];
-        let bands = shape("pre_adapter.rope.bands").map_or(c.head_dim / 8, |s| s[0]);
-        c.head_dim = bands * 8;
         let mut layers = 0;
         while files.has(&format!("block.layers.{layers}.attention.linear_qkv.weight")) {
             layers += 1;
@@ -171,9 +193,9 @@ impl DitConfig {
         } else {
             bail!("MAGI-2: no hyper-connection weights in layer 0")
         };
-        // The hidden size: a non-mm layer's pre-norm, else the attention output's columns.
-        let proj = shape("block.layers.0.attention.linear_proj.weight").context("MAGI-2: no linear_proj")?;
-        c.hidden = proj[1];
+        // The hidden size: the attention input's columns.
+        let qkv = shape("block.layers.0.attention.linear_qkv.weight").context("MAGI-2: no linear_qkv")?;
+        c.hidden = qkv[1];
         if !width.is_multiple_of(c.hidden) {
             bail!("MAGI-2: adapter width {width} is not a multiple of the hidden size {}", c.hidden);
         }
@@ -185,15 +207,21 @@ impl DitConfig {
             if pn[0] == 3 * c.hidden {
                 mm.push(l);
             }
-            if files.has(&format!("block.layers.{l}.mlp.moe_mlp.gate")) {
+            if files.has(&format!("block.layers.{l}.mlp.moe_mlp.gate")) || files.has(&format!("block.layers.{l}.mlp.moe_mlp.router.weight"))
+            {
                 moe.push(l);
             }
         }
         c.mm_layers = mm;
         c.moe.layers = moe;
         let nm0 = c.modalities(0);
+        // The head width from the q norm (MAGI-2 stores no rotary bands).
+        let qn = shape("block.layers.0.attention.q_norm.weight").context("MAGI-2: no q_norm")?;
+        c.head_dim = qn[0] / nm0;
+        let g = shape("block.layers.0.attention.linear_g.weight").context("MAGI-2: no linear_g")?;
+        c.q_heads = g[0] / nm0;
         let qkv = shape("block.layers.0.attention.linear_qkv.weight").context("MAGI-2: no linear_qkv")?;
-        let kv = (qkv[0] / nm0 - c.hidden) / 2;
+        let kv = (qkv[0] / nm0 - c.q_heads * c.head_dim) / 2;
         c.kv_heads = kv / c.head_dim;
         if let Some(&l) = (0..layers).find(|l| !c.moe.layers.contains(l)).as_ref() {
             for up in ["up_gate_proj", "gate_up_proj"] {
@@ -204,21 +232,32 @@ impl DitConfig {
             }
         }
         if let Some(&l) = c.moe.layers.first() {
-            let g = shape(&format!("block.layers.{l}.mlp.moe_mlp.gate")).context("MAGI-2: no moe gate")?;
-            let wd = shape(&format!("block.layers.{l}.mlp.moe_mlp.W_down")).context("MAGI-2: no W_down")?;
-            let d_head = g[1];
-            c.moe.heads = c.hidden / d_head;
-            c.moe.experts = g[0] / c.moe.heads;
-            c.moe.expert_inter = wd[1];
-            if let Some(s) = shape(&format!("block.layers.{l}.mlp.shared_expert_fc2.weight")) {
-                c.moe.shared_inter = s[1];
-            }
-            if let Some(s) = shape(&format!("block.layers.{l}.mlp.modality_specific_shared_expert_fc2.weight")) {
-                c.moe.modality_inter = s[1];
+            let p = format!("block.layers.{l}.mlp");
+            let sh = |n: &str| shape(&format!("{p}.{n}")).with_context(|| format!("MAGI-2: no {p}.{n}"));
+            let split = sh("split_linear.weight")?;
+            c.moe.split = split[0];
+            if files.has(&format!("{p}.moe_mlp.router.weight")) {
+                // MAGI-2: `router.weight` [heads * experts, d_head], `W_down` [E, d_head, d_expert].
+                let g = sh("moe_mlp.router.weight")?;
+                let wd = sh("moe_mlp.W_down")?;
+                c.moe.heads = c.moe.split / g[1];
+                c.moe.experts = g[0] / c.moe.heads;
+                c.moe.expert_inter = wd[2];
+                c.moe.shared_inter = sh("shared_down_proj.weight")?[1];
+                c.moe.modality_inter = sh("modality_down_proj.weight")?[1];
+            } else {
+                let g = sh("moe_mlp.gate")?;
+                let wd = sh("moe_mlp.W_down")?;
+                c.moe.heads = c.moe.split / g[1];
+                c.moe.experts = g[0] / c.moe.heads;
+                c.moe.expert_inter = wd[1];
+                c.moe.shared_inter = sh("shared_expert_fc2.weight")?[1];
+                c.moe.modality_inter = sh("modality_specific_shared_expert_fc2.weight")?[1];
             }
         }
         if let Some(s) = shape("block.layers.0.attention.sinks") {
-            c.sink_tokens = s[0];
+            // `[sinks, heads]` (the preview) or `[heads]` (MAGI-2).
+            c.sink_tokens = if s.len() == 2 { s[0] } else { 1 };
         }
         Ok(c)
     }
