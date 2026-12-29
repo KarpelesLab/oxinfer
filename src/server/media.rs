@@ -988,6 +988,29 @@ pub(super) fn transcriptions(api: &Arc<Api>, req: &ApiRequest, translate: bool) 
         }
     }
     api.models.check(&model, Kind::Transcription)?;
+    let stream = matches!(text("stream").as_deref(), Some("true" | "1"));
+    if stream {
+        if files.len() > 1 {
+            return Err(ApiError::bad("stream=true takes one file").param("stream"));
+        }
+        let ms = text("future_context_ms")
+            .map(|v| {
+                v.parse::<u32>()
+                    .map_err(|_| ApiError::bad("future_context_ms must be a positive integer").param("future_context_ms"))
+            })
+            .transpose()?;
+        let pcm = decode_audio(files[0])?;
+        let api = api.clone();
+        let producer = move |sink: Sink| {
+            if let Err(e) = stream_transcription(&api, &model, &pcm, &o, ms, sink) {
+                sink(format!("data: {}\n\n", e.to_json()).as_bytes());
+            }
+        };
+        return Ok(Output::Stream {
+            content_type: "text/event-stream".into(),
+            producer: Box::new(producer),
+        });
+    }
     let pcms: Vec<Vec<f32>> = files.iter().map(|f| decode_audio(f)).collect::<ApiResult<_>>()?;
     let refs: Vec<&[f32]> = pcms.iter().map(|p| &p[..]).collect();
     let mut lease = api.models.acquire(&model, Kind::Transcription)?;
@@ -1005,6 +1028,7 @@ pub(super) fn transcriptions(api: &Arc<Api>, req: &ApiRequest, translate: bool) 
             "transcript_mode",
             "language",
             "Cohere Transcribe",
+            "GigaAM",
             "condition_on_prev_tokens",
         ];
         let msg = format!("{e:#}");
@@ -1062,6 +1086,76 @@ pub(super) fn transcriptions(api: &Arc<Api>, req: &ApiRequest, translate: bool) 
         "srt" | "vtt" => text_body(subtitles(&tr.segments, format == "vtt"), "text/plain; charset=utf-8"),
         _ => ApiResponse::json(200, &object(&tr)),
     }))
+}
+
+/// The streamed form of a transcription (`stream=true`, OpenAI's events): a
+/// `transcript.text.delta` per new piece of text, then `transcript.text.done` with the whole.
+/// A streaming GigaAM model (v4, multilingual v2) transcribes the audio as a stream at
+/// `future_context_ms` (160 by default; 320, 640), fed 100 ms at a time; the other models give a
+/// delta per segment as each is final.
+fn stream_transcription(
+    api: &Arc<Api>,
+    model: &str,
+    pcm: &[f32],
+    o: &crate::whisper::TranscribeOptions,
+    ms: Option<u32>,
+    sink: Sink,
+) -> ApiResult<()> {
+    let err = |e: anyhow::Error| ApiError::new(500, format!("{e:#}"));
+    let mut lease = api.models.acquire(model, Kind::Transcription)?;
+    let Loaded::Transcription(t) = lease.model() else { unreachable!() };
+    let mut send = |v: Value| sink(format!("data: {v}\n\n").as_bytes());
+    if let Some(g) = t.gigaam().filter(|g| g.model.zapformer().is_some()) {
+        let head = g
+            .head_for(o.transcript_mode.as_deref())
+            .map_err(|e| ApiError::bad(format!("{e:#}")))?;
+        let language = o.language.as_deref();
+        let mut s = g
+            .model
+            .stream(ms.unwrap_or(160), language, head.as_deref())
+            .map_err(|e| ApiError::bad(format!("{e:#}")))?;
+        let mut all = String::new();
+        let mut pieces = pcm.chunks(1600).map(Some).chain(std::iter::once(None));
+        for p in &mut pieces {
+            let out = match p {
+                Some(p) => s.push(p).map_err(err)?,
+                None => s.flush().map_err(err)?,
+            };
+            let delta: String = out.into_iter().next().map(|p| p.text).unwrap_or_default();
+            if !delta.is_empty() {
+                all.push_str(&delta);
+                if !send(json!({ "type": "transcript.text.delta", "delta": delta })) {
+                    return Ok(());
+                }
+            }
+        }
+        send(json!({ "type": "transcript.text.done", "text": all }));
+        return Ok(());
+    }
+    if ms.is_some() {
+        return Err(
+            ApiError::bad("future_context_ms: only the streaming GigaAM models (v4, multilingual v2) take it").param("future_context_ms"),
+        );
+    }
+    let mut first = true;
+    let tr = t
+        .transcribe_with(pcm, o, &mut |seg| {
+            let text = seg.text.trim();
+            if text.is_empty() {
+                return Flow::Continue;
+            }
+            let delta = if first { text.to_string() } else { format!(" {text}") };
+            first = false;
+            if send(json!({ "type": "transcript.text.delta", "delta": delta })) {
+                Flow::Continue
+            } else {
+                Flow::Stop
+            }
+        })
+        .map_err(err)?;
+    drop(lease);
+    send(json!({ "type": "transcript.text.done", "text": tr.text.trim() }));
+    Ok(())
 }
 
 /// An uploaded audio file as 16 kHz mono samples.

@@ -50,6 +50,11 @@ impl Weights {
         Self::detect(ModelFiles::open(dir, true)?)
     }
 
+    /// The checkpoint's files (names with the prefix).
+    pub fn files(&self) -> &ModelFiles {
+        &self.files
+    }
+
     pub fn prefix(&self) -> &str {
         &self.prefix
     }

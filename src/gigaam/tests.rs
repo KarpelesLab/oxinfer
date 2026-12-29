@@ -317,3 +317,79 @@ fn tiny_through_the_transcriber() {
     assert!(t.transcribe_with(&pcm, &bad, &mut |_| crate::engine::Flow::Continue).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The Zapformer models end to end against the reference's outputs (`tools/gigaam_zapformer_ref.py`):
+/// `OXINFER_GIGAAM_ZAP="NAME=MODEL_DIR=REF.json;..." cargo test --release --lib
+/// gigaam::tests::zapformer_real -- --ignored`, the audio in `OXINFER_GIGAAM_AUDIO`. Full-context
+/// and chunked transcripts of every head, and the streamed pieces (100 ms pushes, then flush).
+#[test]
+#[ignore]
+fn zapformer_real() {
+    let Some(spec) = std::env::var_os("OXINFER_GIGAAM_ZAP") else {
+        return;
+    };
+    let audio = std::env::var_os("OXINFER_GIGAAM_AUDIO").expect("OXINFER_GIGAAM_AUDIO");
+    let pcm = wav(std::path::Path::new(&audio));
+    let mut failures = Vec::new();
+    for item in spec.to_str().unwrap().split(';').filter(|s| !s.is_empty()) {
+        let mut parts = item.splitn(3, '=');
+        let (name, dir, refp) = (parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap());
+        let r: serde_json::Value = serde_json::from_slice(&std::fs::read(refp).unwrap()).unwrap();
+        let m = GigaAm::load(std::path::Path::new(dir)).unwrap();
+        let language = r["language"].as_str().map(str::to_string);
+        let mut line = format!("{name}:");
+        let run = |ms: Option<u32>| -> std::collections::BTreeMap<String, String> {
+            let o = TranscribeOptions {
+                encode: EncodeOptions {
+                    language: language.clone(),
+                    future_context_ms: ms,
+                },
+                ..Default::default()
+            };
+            m.transcribe(&pcm, &o).unwrap().into_iter().map(|h| (h.head, h.text)).collect()
+        };
+        for (key, ms) in [
+            ("full", None),
+            ("chunked160", Some(160)),
+            ("chunked320", Some(320)),
+            ("chunked640", Some(640)),
+        ] {
+            let Some(want) = r.get(key) else { continue };
+            let t0 = std::time::Instant::now();
+            let got = run(ms);
+            let el = t0.elapsed().as_secs_f64();
+            let mut ok = true;
+            for (h, text) in &got {
+                if want[h].as_str() != Some(text.as_str()) {
+                    ok = false;
+                    failures.push(format!("{name} {key} {h}: {text:?} vs {:?}", want[h]));
+                }
+            }
+            line += &format!(" {key} {} ({el:.2}s)", if ok { "same" } else { "DIFFERENT" });
+        }
+        for ms in [160u32, 320, 640] {
+            let Some(want) = r.get(format!("stream{ms}")).and_then(|v| v.as_array()) else {
+                continue;
+            };
+            let t0 = std::time::Instant::now();
+            let mut s = m.stream(ms, language.as_deref(), None).unwrap();
+            let mut got = Vec::new();
+            for piece in pcm.chunks(1600) {
+                got.push(s.push(piece).unwrap());
+            }
+            got.push(s.flush().unwrap());
+            let el = t0.elapsed().as_secs_f64();
+            let same = got.len() == want.len()
+                && got
+                    .iter()
+                    .zip(want)
+                    .all(|(g, w)| g.iter().all(|p| w[&p.head].as_str() == Some(p.text.as_str())));
+            if !same {
+                failures.push(format!("{name} stream{ms}: pieces differ ({} vs {})", got.len(), want.len()));
+            }
+            line += &format!(" stream{ms} {} ({el:.2}s)", if same { "same" } else { "DIFFERENT" });
+        }
+        eprintln!("{line}");
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
