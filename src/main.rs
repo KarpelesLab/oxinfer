@@ -117,6 +117,8 @@ struct Args {
     preload: bool,
     mmap: bool,
     quant: Quant,
+    /// `--quant` was given (MAGI-2: its routed experts default to q4, not bf16).
+    quant_given: bool,
     kv_cache: Option<oxinfer::inkling::KvCache>,
     profile: bool,
     dump_logits: Option<PathBuf>,
@@ -643,9 +645,11 @@ fn usage() -> ! {
          \x20 --sigmas a,b,..,0, --stage2-sigmas a,..,0, --eta F (ancestral noise; 1 LTX-2.5 distilled, else 0), --noise torch\n\
          \x20 --exact-attention    the GPU's video attention on float32 operands (else half)\n\
          \n\
-         MAGI-2-preview (sand-ai/MAGI-2-preview or its folder; see docs/magi2.md): text to video with\n\
+         MAGI-2-preview (sand-ai/MAGI-2-preview or its folder; see docs/magi2.md): text or image to video with\n\
          a stereo soundtrack (-p, -o, --size WxH (multiples of 16, default 896x512), --steps (100),\n\
-         --seed, --negative, --quant q8|q4 for the routed experts (default q4)):\n\
+         --seed, --negative, --quant bf16|q8|q4 for the routed experts (default q4)):\n\
+         \x20 --image FILE         image to video: the first frame's reference (--init-image works too;\n\
+         \x20                      repeatable: <Figure 1>, <Figure 2>, ...)\n\
          \x20 --seconds S          clip length (default 10)\n\
          \x20 --refine WxH         the refiner to that size (1920x1088), --refiner-steps N (5)\n\
          \x20 --save-latents FILE  the final latents as safetensors\n\
@@ -942,6 +946,7 @@ fn parse_args() -> Result<Args> {
         preload: false,
         mmap: false,
         quant: Quant::Bf16,
+        quant_given: false,
         kv_cache: None,
         profile: false,
         dump_logits: None,
@@ -1178,6 +1183,7 @@ fn parse_args() -> Result<Args> {
             "--preload" => a.preload = true,
             "--mmap" => a.mmap = true,
             "--quant" => {
+                a.quant_given = true;
                 a.quant = match val()?.as_str() {
                     "bf16" => Quant::Bf16,
                     "q8" | "int8" => Quant::Q8,

@@ -200,6 +200,89 @@ pub fn refine(
     Ok(x)
 }
 
+/// `torch.Tensor.to(torch.bfloat16)`: round to nearest, ties to even.
+fn bf16(x: f32) -> f32 {
+    let b = x.to_bits();
+    f32::from_bits(((b + 0x7fff + ((b >> 16) & 1)) >> 16) << 16)
+}
+
+/// An image-to-video reference's pixels as `Magi2InferenceEngine._encode_image` (with
+/// `ref_image_type = "original"`) gives them to the Wan2.2 encoder, for a `width x height`
+/// generation: the long side scaled to the generation's long side (the other one truncated),
+/// fitted into that box with Pillow's LANCZOS and letterboxed on white (`resizepad`), then
+/// diffusers' `VideoProcessor(vae_scale_factor=32).preprocess`: both sides floored to multiples
+/// of 32, LANCZOS again, `2 x / 255 - 1`, and the reference's cast to bfloat16. `rgb`: RGB8
+/// `iw x ih`. Returns `[3, h, w]` and `(h, w)`.
+pub fn image_pixels(rgb: &[u8], iw: usize, ih: usize, width: usize, height: usize) -> Result<(Vec<f32>, usize, usize)> {
+    use crate::resample::resize_lanczos_rgb8;
+    anyhow::ensure!(
+        iw > 0 && ih > 0 && rgb.len() == iw * ih * 3,
+        "MAGI-2: an image of {iw}x{ih} with {} bytes",
+        rgb.len()
+    );
+    let ml = width.max(height);
+    // Python's `int(a * ml / b)`: a float64 quotient, truncated.
+    let (th, tw) = if iw > ih {
+        (((ih * ml) as f64 / iw as f64) as usize, ml)
+    } else {
+        (ml, ((iw * ml) as f64 / ih as f64) as usize)
+    };
+    let (h32, w32) = (th - th % 32, tw - tw % 32);
+    anyhow::ensure!(
+        h32 > 0 && w32 > 0,
+        "MAGI-2: a {iw}x{ih} image scales to {tw}x{th}, below the encoder's 32 pixels"
+    );
+    // `resizepad`.
+    let scale = (tw as f64 / iw as f64).min(th as f64 / ih as f64);
+    let rw = ((iw as f64 * scale).round_ties_even() as usize).clamp(1, tw);
+    let rh = ((ih as f64 * scale).round_ties_even() as usize).clamp(1, th);
+    let small = resize_lanczos_rgb8(rgb, iw, ih, rw, rh);
+    let mut canvas = vec![255u8; tw * th * 3];
+    let (x0, y0) = ((tw - rw) / 2, (th - rh) / 2);
+    for y in 0..rh {
+        let d = ((y0 + y) * tw + x0) * 3;
+        canvas[d..d + rw * 3].copy_from_slice(&small[y * rw * 3..(y + 1) * rw * 3]);
+    }
+    // `VideoProcessor.preprocess`.
+    let img = resize_lanczos_rgb8(&canvas, tw, th, w32, h32);
+    let n = h32 * w32;
+    let mut out = vec![0f32; 3 * n];
+    for (i, px) in img.as_chunks::<3>().0.iter().enumerate() {
+        for c in 0..3 {
+            out[c * n + i] = bf16(2.0 * (px[c] as f32 / 255.0) - 1.0);
+        }
+    }
+    Ok((out, h32, w32))
+}
+
+/// The image-to-video references of a run: each image's Wan2.2 latent (`encoder`) and its
+/// text row, the prompt's condition `text` (of the prompt [`super::text::figure_prompt`]
+/// wrote) pooled over its `<Figure k>` (images numbered from 1, as the reference numbers a
+/// single image).
+pub fn ref_images(
+    encoder: &dyn super::ImageEncoder,
+    te: &super::text::TextEncoder,
+    prompt: &str,
+    text: &[f32],
+    text_dim: usize,
+    images: &[crate::video::RgbImage],
+    (width, height): (usize, usize),
+) -> Result<Vec<RefImage>> {
+    let mut out = Vec::with_capacity(images.len());
+    for (k, im) in images.iter().enumerate() {
+        let (px, h, w) = image_pixels(&im.data, im.width, im.height, width, height)?;
+        let latent = encoder.encode_image(&px, h, w)?;
+        let token = te.special_token(prompt, &format!("<Figure {}>", k + 1), text, text_dim)?;
+        out.push(RefImage {
+            latent,
+            h: h / 16,
+            w: w / 16,
+            token,
+        });
+    }
+    Ok(out)
+}
+
 /// The reference's negative prompt (`DEFAULT_NEGATIVE_PROMPT` of `inference_engine.py`: video,
 /// audio and voice defects).
 pub const NEGATIVE_PROMPT: &str = concat!(
@@ -248,6 +331,9 @@ pub struct Params {
     pub expert_quant: Quant,
     /// The text encoder's weights.
     pub text_quant: Quant,
+    /// Image to video: the reference images (`<Figure 1>`, `<Figure 2>`, ...; the reference's
+    /// `--image`), each encoded by the Wan2.2 VAE at about the generation's size.
+    pub images: Vec<crate::video::RgbImage>,
 }
 
 impl Params {
@@ -266,6 +352,7 @@ impl Params {
             quant: Quant::Bf16,
             expert_quant: Quant::Q4,
             text_quant: Quant::Bf16,
+            images: Vec::new(),
         }
     }
 }
@@ -317,7 +404,13 @@ impl Release {
             None => String::new(),
         };
         progress("text", 0, 1);
-        let mut enc = te.encode(&[&p.prompt, &negative], p.text_quant)?;
+        // Image to video: the prompt tells which image is the first frame.
+        let prompt = if p.images.is_empty() {
+            p.prompt.clone()
+        } else {
+            super::text::figure_prompt(&p.prompt)
+        };
+        let mut enc = te.encode(&[&prompt, &negative], p.text_quant)?;
         let null = enc.pop().unwrap();
         let text = enc.pop().unwrap();
         if text.is_empty() {
@@ -327,6 +420,15 @@ impl Release {
         // 2. The first stage.
         let files = ModelFiles::open(&self.dir.join("preview"), false)?;
         let cfg = DitConfig::from_files(&files, DitConfig::preview())?;
+        let images = if p.images.is_empty() {
+            Vec::new()
+        } else {
+            progress("image", 0, p.images.len());
+            let enc = super::load_image_encoder(&self.dir).context("MAGI-2 image encoder (vae/Wan2.2_VAE.pth)")?;
+            let r = ref_images(&*enc, &te, &prompt, &text, cfg.text_in, &p.images, (p.width, p.height))?;
+            progress("image", p.images.len(), p.images.len());
+            r
+        };
         let (t, at) = s.lengths(p.seconds);
         let d = Dims {
             c: cfg.video_in,
@@ -347,7 +449,7 @@ impl Release {
             let cond = Cond {
                 text: text.clone(),
                 null: null.clone(),
-                images: Vec::new(),
+                images,
             };
             sample_preview(&f, cout, &cond, &d, v0, a0, &s, &mut |i, n| progress("preview", i, n))?
         };
@@ -397,5 +499,53 @@ impl Release {
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    /// The reference's `_encode_image` preprocessing (`resizepad`, diffusers'
+    /// `VideoProcessor.preprocess`, the bfloat16 cast; `tools/magi2_text_tiny.py`) of a random
+    /// 50 x 31 image: landscape and portrait generations, a portrait image.
+    #[test]
+    fn image_pixels_match_the_reference_preprocessing() {
+        let raw = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/magi2_text/ref.json")).unwrap();
+        let r: Value = serde_json::from_slice(&raw).unwrap();
+        let im = &r["image"];
+        let (iw, ih) = (im["width"].as_u64().unwrap() as usize, im["height"].as_u64().unwrap() as usize);
+        let rgb: Vec<u8> = im["rgb"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u8).collect();
+        // The transposed image (`Image.Transpose.TRANSPOSE`: x and y swapped).
+        let mut tr = vec![0u8; rgb.len()];
+        for y in 0..ih {
+            for x in 0..iw {
+                let (s, d) = ((y * iw + x) * 3, (x * ih + y) * 3);
+                tr[d..d + 3].copy_from_slice(&rgb[s..s + 3]);
+            }
+        }
+        for c in im["cases"].as_array().unwrap() {
+            let (gw, gh) = (
+                c["gen_width"].as_u64().unwrap() as usize,
+                c["gen_height"].as_u64().unwrap() as usize,
+            );
+            let (src, w, h) = if c["transposed"].as_bool().unwrap() {
+                (&tr, ih, iw)
+            } else {
+                (&rgb, iw, ih)
+            };
+            let (px, ph, pw) = image_pixels(src, w, h, gw, gh).unwrap();
+            let shape: Vec<usize> = c["shape"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().unwrap() as usize)
+                .collect();
+            assert_eq!([ph, pw], [shape[0], shape[1]], "{gw}x{gh}");
+            let want: Vec<f32> = c["pixels"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap() as f32).collect();
+            let diff = px.iter().zip(&want).filter(|(a, b)| a != b).count();
+            assert_eq!(diff, 0, "{gw}x{gh}: {diff} of {} pixels differ", want.len());
+        }
     }
 }

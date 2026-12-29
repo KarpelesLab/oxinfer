@@ -1,15 +1,17 @@
-//! `oxinfer --model sand-ai/MAGI-2-preview -p "..." -o clip.mp4`: MAGI-2-preview text to video
-//! with its soundtrack (`oxinfer::magi2`; docs/magi2.md).
+//! `oxinfer --model sand-ai/MAGI-2-preview -p "..." -o clip.mp4`: MAGI-2-preview text (or image)
+//! to video with its soundtrack (`oxinfer::magi2`; docs/magi2.md).
 //!
 //! ```text
 //! oxinfer --model sand-ai/MAGI-2-preview -p "A red fox in snow" --size 896x512 -o fox.mp4
 //! oxinfer --model sand-ai/MAGI-2-preview -p "..." --refine 1920x1088 -o fox_1080p.mp4
+//! oxinfer --model sand-ai/MAGI-2-preview --image first.png -p "The fox looks up" -o i2v.mp4
 //! oxinfer --model sand-ai/MAGI-2-preview -p "..." --seconds 4 --steps 30 --quant q4 \
 //!     --save-latents lat.safetensors -o fox.mp4
 //! ```
 //!
 //! Only the parts a run reads are fetched: `preview/`, `text_encoder/`, `turbo_vae/`,
-//! `stable-audio-open-1.0/` and, with `--refine`, `refiner/`. `sand-ai/MAGI-2` (full) is not
+//! `stable-audio-open-1.0/`, with `--refine` `refiner/`, with `--image` `vae/` (the Wan2.2
+//! encoder). `sand-ai/MAGI-2` (full) is not
 //! runnable here (see docs/magi2.md).
 
 use crate::Args;
@@ -72,6 +74,9 @@ fn locate(args: &Args) -> Result<PathBuf> {
         if args.magi2.refine.is_some() {
             parts.push("refiner");
         }
+        if !images(args).is_empty() {
+            parts.push("vae");
+        }
         let mut dir = PathBuf::new();
         for p in parts {
             dir = oxinfer::hf::resolve_prefix(magi2::PREVIEW_REPO, p, args.cache_dir.as_deref())?;
@@ -80,6 +85,11 @@ fn locate(args: &Args) -> Result<PathBuf> {
     }
     #[cfg(not(feature = "hf"))]
     bail!("{spec}: built without the `hf` feature; give the release folder")
+}
+
+/// The image-to-video references: `--init-image` then `--image` files (`<Figure 1>`, ...).
+fn images(args: &Args) -> Vec<&Path> {
+    args.init_images.iter().chain(&args.images).map(PathBuf::as_path).collect()
 }
 
 fn save_latents(path: &Path, g: &pipeline::Generated) -> Result<()> {
@@ -111,9 +121,13 @@ pub fn run(args: &Args) -> Result<()> {
     p.steps = args.steps;
     p.refiner_steps = a.refiner_steps;
     p.seed = args.seed;
-    // `--quant`: the routed experts (default Q4); the dense projections stay bf16.
-    if args.quant != oxinfer::model::Quant::Bf16 {
+    // `--quant`: the routed experts (default Q4; bf16 keeps them as stored); the dense
+    // projections stay bf16.
+    if args.quant_given {
         p.expert_quant = args.quant;
+    }
+    for f in images(args) {
+        p.images.push(crate::flux_cli::load_image(f)?);
     }
     if !args.negative.is_empty() {
         p.negative = Some(args.negative.clone());

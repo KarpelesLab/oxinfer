@@ -158,10 +158,73 @@ block by block to express this as ranges for MagiAttention; the result is the sa
 
 `Qwen35TextEncoder(skip_layer=2)`: a JSON prompt with a `global_layer` is first rewritten by
 `json_to_compact_markdown` (other prompts as given), tokenized by the release's
-`text_encoder/tokenizer.json` with an extra pre-tokenizer split isolating CJK characters, without
-chat template or special tokens, at most 7000 tokens, through `Qwen3_5TextModel`; the condition
-is `hidden_states[-3]`: the residual after 62 of the 64 layers (`[n, 5120]`). The unconditional
-branch encodes the reference's long negative prompt (`use_negative_prompt`).
+`text_encoder/tokenizer.json` with an extra pre-tokenizer split, without chat template or special
+tokens, at most 7000 tokens, through `Qwen3_5TextModel`; the condition is `hidden_states[-3]`:
+the residual after 62 of the 64 layers (`[n, 5120]`), before the final norm (transformers 5.5
+records the embeddings, each layer's output, and puts the final norm's output in the last place,
+so `[-3]` is layer 61's output; oxinfer captures layer `64 - 2 - 1`). The unconditional branch
+encodes the reference's long negative prompt (`use_negative_prompt`).
+
+The extra split is meant to isolate CJK characters, but its pattern's last range,
+`\U00020000-\U0002FFFF`, is not an escape the tokenizers library's regex engine knows: it reads
+as the characters `U 0 0 0 2 0 0 0`, the range `0-U`, then `0 0 0 2 F F F F`. So the reference
+isolates the digits, `: ; < = > ? @` and the capitals `A` to `U` (U+0030..U+0055) and not the
+CJK extension planes; the model was conditioned that way, and oxinfer's split does the same
+(`<Figure 1>` is 7 tokens: `<`, `F`, `igure`, ...). Round 1 had the intended ranges, which gave
+other tokens for any prompt with a digit or a capital past its first letter.
+
+Checked against transformers 5.5.0 (the reference's pin) with the reference's own
+`Qwen35TextEncoder` on a tiny random Qwen3.5 in the release's layout
+(`Qwen3_5ForConditionalGeneration`: Gated DeltaNet and gated attention layers, a vision tower
+the text model leaves out; `tools/magi2_text_tiny.py`, `tests/data/magi2_text/`,
+`magi2::text::tests`): the same token ids (plain, CJK, the image-to-video prompts, a structured
+prompt of 1432 tokens), `hidden_states[-3]` within 2e-6 .. 2.2e-5 (relative max; `[-2]` and the
+final norm's `[-1]` differ by more than 1e-2), the same `<Figure 1>` rows and pooled row
+(< 1.4e-5). The reference's `Qwen3_5TextModel.from_pretrained` does load the language model of
+the `Qwen3_5ForConditionalGeneration` checkpoint (the script checks a weight).
+
+The release's own `text_encoder/tokenizer.json` with the split gives the reference's token ids
+(its `AutoTokenizer` with the same split) for a plain prompt (23 tokens), the image-to-video
+prompt (25; the same 6 `<Figure 1>` rows), a mixed CJK / digits / emoji / tab / newline prompt
+(54) and the structured sample's markdown (537): `magi2::text::tests::the_release_tokenizer_matches_the_reference`
+(ignored; run with `MAGI2_TOKENIZER_CHECK`, on shiro).
+
+### Image to video
+
+`--image FILE` (`--init-image` too; the reference's `--image`; repeated: `<Figure 1>`,
+`<Figure 2>`, ...) runs the reference's image path (`Magi2InferenceEngine.evaluate`,
+`_encode_images`, `get_special_token`):
+
+1. the prompt: `_ensure_figure_tokens` appends `The first frame refers to <Figure 1>`: a
+   structured prompt gets `reference_layer: [that line]` (its compact markdown ends with it),
+   any other the words `reference_layer:The first frame refers to <Figure 1>` glued to its end
+   (no space, as the reference does). The negative prompt is unchanged;
+2. the pixels (`_encode_image`, `ref_image_type = "original"`): the image's long side scaled to
+   the generation's long side (the other side truncated), fitted into that box with Pillow's
+   LANCZOS and letterboxed on white (`resizepad`), then diffusers'
+   `VideoProcessor(vae_scale_factor=32)`: both sides floored to multiples of 32 and LANCZOS
+   again, `2 x / 255 - 1`, cast to bfloat16 (`magi2::pipeline::image_pixels`). The reference
+   image keeps its own aspect: at 448x256 a 2706x1512 photograph becomes 448x224 pixels,
+   `14 x 28` latents (h x w); it is a reference the clip's first frame follows, not the first frame
+   itself;
+3. the Wan2.2 encoder (`vae/Wan2.2_VAE.pth`, fetched with `--image`) to `[48, 1, h/16, w/16]`;
+4. its text row: the prompt's condition averaged over the tokens overlapping `<Figure k>`
+   (`get_target_token_indices` from the tokenizer's offsets; zeros if the prompt does not
+   mention it);
+5. packed after the text rows of both guidance branches (`use_ref_for_uncond`): the pooled row
+   (text), then the latent's tokens (video) at time `T + 2 + k` (see the coordinates above).
+
+Checked: the preprocessing equals the reference's (`resizepad` and diffusers'
+`VideoProcessor.preprocess` run on a random image, landscape and portrait generations, a
+portrait image: every bfloat16 pixel equal, `magi2::pipeline::tests`), the prompt rewriting and
+the pooled row as above, the packing and the transformer with a reference image in
+`magi2::tiny::tests` (8.1e-7), the Wan2.2 encoder in its own tests. Not done: the reference's
+prompt enhancement (an external LLM, for text to video too) and diffusers' EXIF transpose of a
+rotated JPEG (oxinfer reads the pixels as stored).
+
+MAGI-2 (full)'s model card lists image to video (and references) with the Wan2.2 encoder for
+the first frame; its packing is assumed to be the preview's (inferred, its code was not read).
+The same flags are meant for it, but MAGI-2 (full) is not runnable here.
 
 ### Sampling (preview stage)
 
@@ -560,6 +623,39 @@ The same command with the video decoder in (the Rust TurboVAED) wrote the clip i
 cache (load and first step 139 s, then ~37 s a step); its latents equal the first run's bit for
 bit (same seed).
 
+Image to video (`assets/sample_001.jpeg` of the reference, a 2706x1512 clay plate on a clay
+table), same machine and build of the CLI:
+
+```text
+oxinfer --model sand-ai/MAGI-2-preview --image sample_001.jpeg \
+    -p "A small clay figure walks up to the empty white plate on the clay table and looks at it, stop-motion clay animation, soft footsteps." \
+    --size 448x256 --seconds 2 --steps 12 --seed 42 -o i2v.mp4
+```
+
+Text encoding 28 s, the Wan2.2 encoder (CPU) on the 448x224 reference 3.3 s, load and first step
+518 s (cold page cache), then ~40 s a step; 1000 s in all, peak RSS 222 GB. The clip's first
+frame is the photograph (the plate, its blue rim, the yellow lamp behind, the table's edge, at
+the generation's 448x256 framing); a clay figure walks in from the right in the next frames and
+stops by the plate. The soundtrack is 2 s of stereo AAC.
+
+### Memory and `--quant`
+
+`--quant` picks the routed experts' format (217 GB of the preview transformer's 228 GB in bf16);
+the dense projections (11 GB), the refiner and the text encoder stay bf16. The stages run one at
+a time: the text encoder (54 GB) is loaded, run on both prompts and freed before the
+transformer, the Wan2.2 encoder (`--image`) is freed too, the refiner (`--refine`, 13.5 GB) comes
+after the transformer is dropped. What the transformer keeps:
+
+| `--quant` | experts | transformer resident | where it fits |
+|---|---|---|---|
+| `q4` (default) | 61 GB | 72 GB | a 96 GB card (RTX PRO 6000) with its host; the advisor's `--quant q4` |
+| `q8` | 123 GB | 133 GB | no single card: the experts the card cannot hold run on the CPU (not measured) |
+| `bf16` | 217 GB | 228 GB | a host with 256 GB+ of RAM on the CPU (the experts are copied at load, transposed); on a card only the first MoE layers' experts, the rest on the CPU (not measured) |
+
+The checkpoint is memory-mapped while the experts are quantized, so the resident size peaks
+higher during the load (219 GB RSS on shiro with q4: file pages the kernel can drop). MAGI-2
+(full), by the same arithmetic: 928 GB of its 965 GB are experts, 298 GB with q4, 561 GB q8.
+
 ## Status
 
 Done:
@@ -571,7 +667,13 @@ Done:
   kernels (GPT-OSS's `swigluoai` added, gathers past 65535 rows), the sink attention through its
   biased attention; a full guided run with real weights (above);
 - MAGI-2 (full)'s checkpoint layout from its shapes, with the inferred foldings;
-- the CLI (`--refine`, `--seconds`, `--save-latents`), the advisor entries.
+- image to video (`--image`): the reference's prompt rewriting, preprocessing, Wan2.2 encoding
+  and `<Figure k>` pooling, checked against its code (above) and run with real weights;
+- the text encoder's `hidden_states[-3]` and tokenization checked against transformers 5.5 with
+  the reference's `Qwen35TextEncoder` (tiny random Qwen3.5), the tokenizer split fixed to the
+  reference's actual behaviour;
+- the CLI (`--refine`, `--seconds`, `--save-latents`, `--image`, `--quant bf16|q8|q4`), the
+  advisor entries with the per-`--quant` sizes.
 
 Left:
 - speed: the CUDA path is per operation (activations go up and down for every matmul, the
@@ -580,9 +682,11 @@ Left:
   (57k tokens a branch) needs;
 - the refiner on CUDA at 1088x1920: its window attention gathers each block's keys on the CPU
   (514k video tokens: impractical); it runs on the tiny checkpoints and at small sizes only;
-- image to video: the packing, coordinates, special-token pooling (`TextEncoder::target_rows`)
-  and the Wan2.2 encoder are there, the CLI does not take `--image` yet;
+- image to video: the reference's prompt enhancement (an external LLM) is not done, nor
+  diffusers' EXIF transpose; MAGI-2 (full)'s image path is the preview's by assumption;
+- `--quant q8` / `bf16` with real weights (more than the card holds: the rest on the CPU) not
+  run;
 - MAGI-2 (full) is not run with weights; its inferred semantics (mHC folding, gate / value
   interleave, final norms, `route_scale`) are unverified;
-- the text encoder's `hidden_states[-3]` relies on oxinfer's Qwen3.5 (checked against
-  transformers elsewhere) and its capture index; no MAGI-specific comparison with transformers.
+- the text encoder's hidden states compared with transformers on tiny weights only (the
+  release's tokenizer is compared: below).
