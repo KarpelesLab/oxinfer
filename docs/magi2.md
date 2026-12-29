@@ -553,7 +553,12 @@ the experts quantized to Q4 at load (dense projections bf16) and the first step 
 RSS 219 GB (most of it the mapped checkpoint). The 7 x 16 x 28 latents decoded by the
 reference's own TurboVAED (PyTorch, CPU) show the fox trotting along its track through the snowy
 forest, consistent across the 25 frames; the soundtrack decoded by Stable Audio Open's VAE is
-2 s of stereo 44.1 kHz.
+2 s of stereo 44.1 kHz (RMS 0.012).
+
+The same command with the video decoder in (the Rust TurboVAED) wrote the clip itself
+(`r2.mp4`: H.264 448x256, 25 frames at 12.5 fps, AAC stereo) in 14.3 min wall with a warm page
+cache (load and first step 139 s, then ~37 s a step); its latents equal the first run's bit for
+bit (same seed).
 
 ## Status
 
