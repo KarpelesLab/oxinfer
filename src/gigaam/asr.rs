@@ -26,7 +26,8 @@ pub type Segment = LongformSegment;
 impl Asr {
     /// Loads the ASR checkpoint in `dir`; the VAD comes from `cache_dir` (or the default cache).
     pub fn load(dir: &Path, cache_dir: Option<&Path>) -> Result<Self> {
-        let model = GigaAm::load(dir)?;
+        let a = Self::load_any(dir, cache_dir)?;
+        let model = &a.model;
         if model.kind != Kind::Asr {
             bail!(
                 "{}: GigaAM {} is not a speech recognition model ({:?}: {})",
@@ -39,7 +40,17 @@ impl Asr {
                 }
             );
         }
-        let tok = vocab_tokenizer(&model.heads[0].tokenizer)?;
+        Ok(a)
+    }
+
+    /// [`Self::load`] for any GigaAM model: an SSL encoder or the emotion classifier too (the
+    /// server serves their embeddings and emotions, `transcribe` refuses them).
+    pub fn load_any(dir: &Path, cache_dir: Option<&Path>) -> Result<Self> {
+        let model = GigaAm::load(dir)?;
+        let tok = match model.heads.first() {
+            Some(h) => vocab_tokenizer(&h.tokenizer)?,
+            None => vocab_tokenizer(&super::Tokenizer::chars(Vec::new()))?,
+        };
         Ok(Self {
             model,
             vad: OnceLock::new(),
@@ -78,6 +89,11 @@ impl Asr {
                 }
                 .to_string(),
             ),
+            // (A conversion of a dual-head model with its e2e head alone: that head.)
+            Some("e2e" | "clean") if names == ["e2e"] => Some("e2e".to_string()),
+            Some(m) if names == ["e2e"] => {
+                bail!("transcript_mode {m:?}: this GigaAM conversion has the e2e head alone (the original checkpoint has raw too)")
+            }
             Some(m) => bail!("transcript_mode {m:?}: this GigaAM model has one head (only v4 and multilingual v2 have e2e and raw)"),
         })
     }
@@ -85,6 +101,16 @@ impl Asr {
     /// Transcribes 16 kHz mono samples: one pass up to 30 s, else the VAD's segments.
     /// `on_segment` sees each segment when it is done (false stops).
     pub fn transcribe(&self, pcm: &[f32], o: &TranscribeOptions, on_segment: &mut dyn FnMut(&Segment) -> bool) -> Result<Vec<Segment>> {
+        if self.model.kind != Kind::Asr {
+            bail!(
+                "GigaAM {} is not a speech recognition model ({})",
+                self.model.name,
+                match self.model.kind {
+                    Kind::Ssl => "an SSL encoder: its embeddings at /v1/embeddings, from input_audio parts",
+                    _ => "the emotion classifier: its emotions at /v1/audio/transcriptions",
+                }
+            );
+        }
         if pcm.len() <= SHORT_FORM_SAMPLES {
             let heads: Vec<HeadResult> = self.model.transcribe(pcm, o)?;
             let seg = Segment {

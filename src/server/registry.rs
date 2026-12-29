@@ -2070,6 +2070,10 @@ pub(crate) fn detect_path(path: &Path, source: &str) -> (Kind, Option<ImageKind>
         if crate::sd3::is_sd3_gguf(path) {
             return img(ImageKind::Sd3);
         }
+        // GigaAM conversions (transcribe.cpp's, audio.cpp's).
+        if crate::gigaam::gguf::is_conversion(path) {
+            return (Kind::Transcription, None);
+        }
         // Orpheus GGUFs are plain Llama files; their names tell them apart.
         let name = format!("{source} {}", path.display()).to_ascii_lowercase();
         return if name.contains("orpheus") {
@@ -2110,7 +2114,7 @@ pub(crate) fn detect_path(path: &Path, source: &str) -> (Kind, Option<ImageKind>
     } else if crate::whisper::is_whisper(path)
         || crate::nemotron_asr::is_speech_lm(path)
         || crate::cohere_asr::is_cohere_asr(path)
-        || crate::gigaam::is_gigaam_asr(path)
+        || crate::gigaam::is_gigaam(path)
     {
         (Kind::Transcription, None)
     } else if is_orpheus(path) || crate::arktts::is_arktts(path) || crate::haru::is_haru(path) {

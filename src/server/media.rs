@@ -1015,6 +1015,12 @@ pub(super) fn transcriptions(api: &Arc<Api>, req: &ApiRequest, translate: bool) 
     let refs: Vec<&[f32]> = pcms.iter().map(|p| &p[..]).collect();
     let mut lease = api.models.acquire(&model, Kind::Transcription)?;
     let Loaded::Transcription(t) = lease.model() else { unreachable!() };
+    // GigaAM's emotion classifier: its probabilities (the SSL encoders: /v1/embeddings).
+    if let Some(g) = t.gigaam().filter(|g| g.model.kind != crate::gigaam::Kind::Asr) {
+        let out = gigaam_emotions(&g.model, &refs, &format);
+        drop(lease);
+        return out;
+    }
     // Bad search options (patience without beam_size, ...) are the request's fault.
     let mut trs = t.transcribe_batch(&refs, &o).map_err(|e| {
         let bad = [
@@ -1086,6 +1092,159 @@ pub(super) fn transcriptions(api: &Arc<Api>, req: &ApiRequest, translate: bool) 
         "srt" | "vtt" => text_body(subtitles(&tr.segments, format == "vtt"), "text/plain; charset=utf-8"),
         _ => ApiResponse::json(200, &object(&tr)),
     }))
+}
+
+/// `/v1/audio/transcriptions` with GigaAM's emotion classifier (`gigaam:emo`): per file, the
+/// most likely emotion as the `text` and every emotion's probability in `emotions` (`json`,
+/// `verbose_json` with the `duration` too; `text` gives the label alone). An SSL encoder is
+/// refused here: its embeddings are at `/v1/embeddings`.
+fn gigaam_emotions(m: &crate::gigaam::GigaAm, pcms: &[&[f32]], format: &str) -> ApiResult<Output> {
+    if m.kind == crate::gigaam::Kind::Ssl {
+        return Err(ApiError::bad(format!(
+            "GigaAM {} is an SSL encoder: its embeddings are at /v1/embeddings (input as input_audio parts)",
+            m.name
+        ))
+        .param("model"));
+    }
+    if !["json", "verbose_json", "text"].contains(&format) {
+        return Err(ApiError::bad(format!(
+            "response_format {format:?}: the emotion classifier answers json, verbose_json or text"
+        ))
+        .param("response_format"));
+    }
+    let mut out = Vec::with_capacity(pcms.len());
+    for pcm in pcms {
+        let probs = m.emotions(pcm).map_err(|e| ApiError::new(500, format!("{e:#}")))?;
+        let top = probs
+            .iter()
+            .fold(None::<&(String, f32)>, |b, p| if b.is_none_or(|b| p.1 > b.1) { Some(p) } else { b })
+            .map(|p| p.0.clone())
+            .unwrap_or_default();
+        let secs = pcm.len() as f64 / crate::gigaam::SAMPLE_RATE as f64;
+        let emotions: serde_json::Map<String, Value> = probs.iter().map(|(k, v)| (k.clone(), json!(*v as f64))).collect();
+        let mut v = json!({"text": top, "emotions": emotions, "usage": {"type": "duration", "seconds": secs.ceil()}});
+        if format == "verbose_json" {
+            v["task"] = json!("classify");
+            v["duration"] = json!(secs);
+        }
+        out.push(v);
+    }
+    if out.len() > 1 {
+        return Ok(Output::Full(ApiResponse::json(200, &Value::Array(out))));
+    }
+    let v = out.pop().unwrap_or_default();
+    Ok(Output::Full(if format == "text" {
+        ApiResponse {
+            status: 200,
+            content_type: "text/plain; charset=utf-8".into(),
+            body: format!("{}\n", v["text"].as_str().unwrap_or_default()).into_bytes(),
+        }
+    } else {
+        ApiResponse::json(200, &v)
+    }))
+}
+
+/// Whether a `/v1/embeddings` request's `input` is audio (`input_audio` parts, as the chat
+/// messages give it): the GigaAM SSL encoders' embeddings ([`audio_embeddings`]).
+pub(super) fn is_audio_input(body: &Value) -> bool {
+    let part = |v: &Value| v.get("type").and_then(Value::as_str) == Some("input_audio");
+    match body.get("input") {
+        Some(Value::Array(a)) => a.iter().any(part),
+        Some(v) => part(v),
+        None => false,
+    }
+}
+
+/// `POST /v1/embeddings` with audio: a GigaAM encoder's output for each `input_audio` part of
+/// `input` (`{"type": "input_audio", "input_audio": {"data": BASE64, "format": "wav"}}`, one or
+/// a list). The encoder gives a `dim`-wide vector per 40 ms frame: `pooling` `mean` (the
+/// default) averages them into one embedding per input (as the emotion classifier pools them),
+/// `none` gives the frames (`embedding` a list of vectors; with `encoding_format: base64`, their
+/// float32 values row after row). Each item also has `frames` and `frame_secs`; `usage` counts
+/// the frames.
+pub(super) fn audio_embeddings(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
+    let s = |k: &str| body.get(k).and_then(Value::as_str);
+    let model = s("model")
+        .ok_or_else(|| ApiError::bad("model is required").param("model"))?
+        .to_string();
+    let base64 = match s("encoding_format") {
+        None | Some("float") => false,
+        Some("base64") => true,
+        Some(f) => return Err(ApiError::bad(format!("encoding_format {f:?}: expected float or base64")).param("encoding_format")),
+    };
+    let pooled = match s("pooling") {
+        None | Some("mean") => true,
+        Some("none") => false,
+        Some(p) => return Err(ApiError::bad(format!("pooling {p:?}: expected mean or none")).param("pooling")),
+    };
+    let items: Vec<&Value> = match &body["input"] {
+        Value::Array(a) => a.iter().collect(),
+        v => vec![v],
+    };
+    let mut pcms = Vec::with_capacity(items.len());
+    for it in items {
+        let a = it
+            .get("input_audio")
+            .filter(|_| it.get("type").and_then(Value::as_str) == Some("input_audio"))
+            .ok_or_else(|| ApiError::bad("audio embeddings: every input is an input_audio part").param("input"))?;
+        let data = a
+            .get("data")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ApiError::bad("input_audio part without data").param("input"))?;
+        let bytes = crate::b64::decode(data).ok_or_else(|| ApiError::bad("input_audio: bad base64").param("input"))?;
+        let format = a.get("format").and_then(Value::as_str);
+        pcms.push(decode_audio(&Part {
+            name: "file".into(),
+            filename: format.map(|f| format!("audio.{f}")),
+            content_type: None,
+            data: bytes,
+        })?);
+    }
+    api.models.check(&model, Kind::Transcription)?;
+    let mut lease = api.models.acquire(&model, Kind::Transcription)?;
+    let Loaded::Transcription(t) = lease.model() else { unreachable!() };
+    let g = t.gigaam().ok_or_else(|| {
+        ApiError::bad(format!(
+            "{model}: audio embeddings are the GigaAM encoders' (this is not a GigaAM model)"
+        ))
+        .param("model")
+    })?;
+    let (mut data, mut frames_total) = (Vec::new(), 0usize);
+    for (i, pcm) in pcms.iter().enumerate() {
+        let e = g
+            .model
+            .embed(pcm, &crate::gigaam::EncodeOptions::default())
+            .map_err(|e| ApiError::new(500, format!("{e:#}")))?;
+        frames_total += e.frames;
+        let dim = e.dim.max(1);
+        let values: Vec<f32> = if pooled {
+            let mut m = vec![0f32; dim];
+            for row in e.data.chunks(dim) {
+                for (a, b) in m.iter_mut().zip(row) {
+                    *a += b;
+                }
+            }
+            let n = e.frames.max(1) as f32;
+            m.iter_mut().for_each(|v| *v /= n);
+            m
+        } else {
+            e.data.clone()
+        };
+        let embedding = if base64 {
+            let bytes: Vec<u8> = values.iter().flat_map(|x| x.to_le_bytes()).collect();
+            Value::String(crate::b64::encode(&bytes))
+        } else if pooled {
+            json!(values)
+        } else {
+            json!(values.chunks(dim).collect::<Vec<_>>())
+        };
+        data.push(json!({"object": "embedding", "index": i, "embedding": embedding, "frames": e.frames, "frame_secs": 0.04}));
+    }
+    drop(lease);
+    Ok(Output::Full(ApiResponse::json(
+        200,
+        &json!({"object": "list", "data": data, "model": model, "usage": {"prompt_tokens": frames_total, "total_tokens": frames_total}}),
+    )))
 }
 
 /// The streamed form of a transcription (`stream=true`, OpenAI's events): a
@@ -1637,5 +1796,123 @@ mod tests {
         assert_eq!(ImageJob::parse(&|k| bad.get(k).cloned()).err().unwrap().param, Some("size"));
         let bad = json!({"model": "sd", "prompt": "x", "n": 0});
         assert!(ImageJob::parse(&|k| bad.get(k).cloned()).is_err());
+    }
+
+    /// The GigaAM encoders' embeddings at `/v1/embeddings` (audio in `input_audio` parts) and
+    /// the emotion classifier's probabilities at `/v1/audio/transcriptions`, on the tiny SSL
+    /// checkpoint (and an emotion model made of it and a random head).
+    #[test]
+    fn gigaam_embeddings_and_emotions() {
+        let data = |n: &str| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(n);
+        let root = crate::testdir::path("gigaam-server");
+        let _ = std::fs::remove_dir_all(&root);
+        let (ssl, emo) = (root.join("ssl"), root.join("emo"));
+        std::fs::create_dir_all(&ssl).unwrap();
+        std::fs::create_dir_all(&emo).unwrap();
+        std::fs::copy(data("gigaam_tiny_rotary_after_ssl.ckpt"), ssl.join("tiny.ckpt")).unwrap();
+        std::fs::write(
+            ssl.join("config.json"),
+            r#"{"model_type": "gigaam", "model_name": "tiny_ssl", "checkpoint": "tiny.ckpt"}"#,
+        )
+        .unwrap();
+        // The emotion model: the SSL weights, a linear head, a Hugging Face style folder.
+        let ck = crate::gigaam::config::load_ckpt(&data("gigaam_tiny_rotary_after_ssl.ckpt")).unwrap();
+        let w = &ck.weights;
+        let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = w
+            .names()
+            .filter(|n| !n.ends_with("num_batches_tracked"))
+            .map(|n| (n.to_string(), w.shape(n).unwrap(), w.f32(n).unwrap()))
+            .collect();
+        let d = ck.cfg["encoder"]["d_model"].as_u64().unwrap() as usize;
+        tensors.push((
+            "head.weight".into(),
+            vec![4, d],
+            (0..4 * d).map(|i| ((i * 7 % 13) as f32 - 6.0) * 0.1).collect(),
+        ));
+        tensors.push(("head.bias".into(), vec![4], vec![0.1, -0.2, 0.3, 0.0]));
+        let mut header = serde_json::Map::new();
+        let mut off = 0;
+        for (n, shape, v) in &tensors {
+            header.insert(
+                n.clone(),
+                json!({"dtype": "F32", "shape": shape, "data_offsets": [off, off + 4 * v.len()]}),
+            );
+            off += 4 * v.len();
+        }
+        let h = Value::Object(header).to_string();
+        let mut bytes = (h.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(h.as_bytes());
+        for (_, _, v) in &tensors {
+            bytes.extend(v.iter().flat_map(|x| x.to_le_bytes()));
+        }
+        std::fs::write(emo.join("model.safetensors"), bytes).unwrap();
+        let mut cfg = ck.cfg.clone();
+        cfg["model_name"] = json!("tiny_emo");
+        cfg["id2name"] = json!(["angry", "sad", "neutral", "positive"]);
+        std::fs::write(emo.join("config.json"), json!({"model_type": "gigaam", "cfg": cfg}).to_string()).unwrap();
+        let opts = format!(
+            "keys_dir=none; update_check=0; log=0; threads=2; model=ssl={},device=cpu; model=emo={},device=cpu",
+            ssl.display(),
+            emo.display()
+        );
+        let api = Api::new(super::super::ServerOptions::from_pairs(&opts).unwrap()).unwrap();
+        let wav = std::fs::read(data("gigaam_tiny.wav")).unwrap();
+        let ask = |req: ApiRequest| -> (u16, Value) {
+            let r = api.handle(&req).collect();
+            (r.status, serde_json::from_slice(&r.body).unwrap_or(Value::Null))
+        };
+        let audio = json!({"type": "input_audio", "input_audio": {"data": crate::b64::encode(&wav), "format": "wav"}});
+        // Mean-pooled: one vector per input; the frames as they are with `pooling: none`.
+        let (st, v) = ask(ApiRequest::post_json(
+            "/v1/embeddings",
+            &json!({"model": "ssl", "input": [audio, audio]}).to_string(),
+        ));
+        assert_eq!(st, 200, "{v}");
+        let e = &v["data"][0];
+        let frames = e["frames"].as_u64().unwrap() as usize;
+        assert!(frames > 0 && e["embedding"].as_array().unwrap().len() == d, "{e}");
+        assert_eq!(v["data"][1]["embedding"], e["embedding"]);
+        assert_eq!(v["usage"]["prompt_tokens"], json!(2 * frames));
+        let (st, v) = ask(ApiRequest::post_json(
+            "/v1/embeddings",
+            &json!({"model": "ssl", "input": audio, "pooling": "none"}).to_string(),
+        ));
+        assert_eq!(st, 200, "{v}");
+        let rows = v["data"][0]["embedding"].as_array().unwrap();
+        assert_eq!((rows.len(), rows[0].as_array().unwrap().len()), (frames, d));
+        let mean: f64 = rows.iter().map(|r| r[0].as_f64().unwrap()).sum::<f64>() / frames as f64;
+        assert!((mean - e["embedding"][0].as_f64().unwrap()).abs() < 1e-5);
+        let (st, v) = ask(ApiRequest::post_json(
+            "/v1/embeddings",
+            &json!({"model": "ssl", "input": audio, "pooling": "max"}).to_string(),
+        ));
+        assert_eq!((st, v["error"]["param"].as_str()), (400, Some("pooling")));
+        // The emotions at the transcription endpoint; the SSL encoder is refused there.
+        let form = |model: &str, format: &str| {
+            let mut b = Vec::new();
+            for (k, v) in [("model", model), ("response_format", format)] {
+                b.extend_from_slice(format!("--B\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").as_bytes());
+            }
+            b.extend_from_slice(b"--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\n");
+            b.extend_from_slice(&wav);
+            b.extend_from_slice(b"\r\n--B--\r\n");
+            ApiRequest::new("POST", "/v1/audio/transcriptions", Some("multipart/form-data; boundary=B"), b)
+        };
+        let (st, v) = ask(form("emo", "verbose_json"));
+        assert_eq!(st, 200, "{v}");
+        let probs = v["emotions"].as_object().unwrap();
+        assert_eq!(probs.len(), 4);
+        let total: f64 = probs.values().map(|p| p.as_f64().unwrap()).sum();
+        assert!((total - 1.0).abs() < 1e-5, "{v}");
+        let top = probs
+            .iter()
+            .max_by(|a, b| a.1.as_f64().partial_cmp(&b.1.as_f64()).unwrap())
+            .unwrap()
+            .0;
+        assert_eq!(v["text"].as_str(), Some(top.as_str()));
+        assert_eq!(v["task"], "classify");
+        assert_eq!(ask(form("emo", "srt")).0, 400);
+        assert_eq!(ask(form("ssl", "json")).0, 400);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

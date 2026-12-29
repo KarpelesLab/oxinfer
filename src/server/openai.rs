@@ -2432,6 +2432,10 @@ impl Completion {
 /// `POST /v1/embeddings` (`encoding_format` float or base64, `dimensions`; extension:
 /// `prompt_name` for models with named prompts).
 pub(super) fn embeddings(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
+    // Audio (`input_audio` parts): the GigaAM encoders' embeddings.
+    if super::media::is_audio_input(body) {
+        return super::media::audio_embeddings(api, body);
+    }
     let model = string(body, "model")?.ok_or_else(|| ApiError::bad("model is required").param("model"))?;
     let inputs = prompts(body, "input", 2048)?;
     let base64 = match string(body, "encoding_format")? {

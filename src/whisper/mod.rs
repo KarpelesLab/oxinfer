@@ -512,7 +512,9 @@ impl Transcriber {
             });
         }
         if model_type == crate::gigaam::MODEL_TYPE {
-            let m = crate::gigaam::asr::Asr::load(dir, opts.cache_dir.as_deref())?;
+            // (Any GigaAM model: the server serves the SSL encoders' embeddings and the
+            // emotion classifier's emotions beside the transcriptions.)
+            let m = crate::gigaam::asr::Asr::load_any(dir, opts.cache_dir.as_deref())?;
             let g = &m.model;
             let layers = |k: &str| -> usize {
                 match g.cfg.get("encoder").and_then(|e| e.get(k)) {
@@ -528,7 +530,7 @@ impl Transcriber {
                 encoder_layers: layers("n_layers").max(layers("num_encoder_layers")),
                 decoder_layers: g.heads.iter().map(|h| usize::from(!h.head.is_ctc())).max().unwrap_or(0),
                 n_mels: g.features.n_mels(),
-                vocab_size: g.heads[0].head.classes(),
+                vocab_size: g.heads.first().map_or(0, |h| h.head.classes()),
                 // (Not English-only: Russian, or many languages.)
                 multilingual: true,
                 encoder: Precision::F32,
