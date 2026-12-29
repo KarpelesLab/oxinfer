@@ -367,7 +367,59 @@ at every layer (at 1088x1920 a 64-channel tensor of a window is 4.8 GB).
 The pipeline runs TurboVAED in bfloat16 (weights and activations); here the weights are its
 bfloat16 roundings (kernels and biases) and the activations float32.
 
-### Verification
+### The refiner on CUDA
+
+With CUDA active, a refiner forward runs whole on the card (`src/cuda_magi2_refiner.rs`,
+`src/cuda_magi2_refiner.cu`; `OXINFER_MAGI2_REFINER_GPU=0` keeps it on the CPU):
+
+- the weights resident as bf16 (13.5 GB), uploaded from the checkpoint once per load; the
+  residual rows f32 on the card from the embedders to the output heads; only the latent / text
+  rows, the rotary tables and the window's tiles go up, the velocities come down;
+- the rows reordered for the window as the reference's `_build_block_order` does: video tokens
+  block by block (`8 x 4 x 4`, raster order inside), then audio, then text. A video block's
+  queries then read a few contiguous key ranges (per time and height offset of the `5 x 5 x 5`
+  neighbourhood, the width neighbours are one run; touching runs merge) plus the non-video rows;
+- the attention a flash kernel over those ranges (`rf_attn_half`: `flash_body` of
+  `minimax_h3/cuda.cu` with the key loop walking a tile's ranges and grouped-query key heads), f16
+  operands, scores and softmax in f32, no score matrix, the per-head gate applied on its output
+  (`OXINFER_MAGI2_REFINER_SPLIT=1`: operands as pairs of halves);
+- the projections the fast prefill GEMM (f16 rows after a power of two per row against the bf16
+  values, f32 sums) over chunks of 32k rows, per modality in the multi-modality layers; RMS norms,
+  q / k norms with the rotary embedding, swiglu7 and the residual adds are kernels; the MLP's
+  10920 values a row padded to 10944 for the GEMM's 32-wide steps; embedders and heads an f32
+  tiled product.
+
+Checked: `cuda::magi2_refiner::tests` (a random refiner with 128-wide heads, 4 query heads over
+2 key heads, multi-modality layers, an unaligned MLP; grids with partial blocks, blocks of more
+than 128 tokens, audio and text rows) against the CPU path on an RTX 5080: rel. L2 2.0e-4 to
+2.2e-4 (f16 and split operands alike: the GEMMs' f16 rows dominate); the tiles' key sets equal
+`nn::Window`'s. Real refiner (`examples/magi2_refiner_check.rs`, random latents and text rows, all
+30 layers, RTX PRO 6000):
+
+| tokens | device vs CPU: rel. max | rel. L2 | device forward | CPU forward |
+|---|---|---|---|---|
+| 544 (`5 x 8 x 12` + 64 text: one window) | 9.0e-4 | 5.0e-4 | 0.04 s | 3.3 s |
+| 11552 (`17 x 24 x 28` + 128 text: clipped windows) | 4.3e-4 | 1.7e-4 | 0.84 s | 258 s |
+
+A refine of real preview latents (shiro, `examples/magi2_refine.rs`): the preview at 896x512,
+2 s, 12 steps (`--save-latents`; ~230 s a guided step on the current per-operation path), then
+the refiner to 1920x1088: `13 x 68 x 120` latents, 106k video tokens a pass, 5 guided steps of
+two passes in 110.5 s (22.1 s a step; a pass 10.0 s: q / k / v 0.9 s, attention 1.6 s, output
+projection and MLP 7.4 s), card memory 13.5 GB of weights + 9.7 GB of rows, peak 51.5 GB on the
+card with TurboVAED's CUDA decode (49 frames of 1920x1088 in 9.3 s); 145 s from start to the
+written clip. The frames are sharp (fur, twigs, snow texture) and follow the preview's fox and
+forest frame for frame.
+
+At the release's full size, 1920x1088 x 10 s (`63 x 68 x 120` = 514,080 video tokens + 300 text
+rows, random latents: `magi2_refiner_check -- REFINER 63,68,120 300 device 2`): a forward
+56.9 s (q / k / v 4.4 s, attention 15.4 s over 4083 tiles and 84,634 key ranges, output
+projection and MLP 37.0 s, heads 0.06 s), so about 114 s a guided step and 9.5 min for the 5
+steps; the session holds 13.5 GB of weights + 26.8 GB of rows, 39.1 GB on the card at peak
+(nvidia-smi, the live server's 2.6 GB subtracted). Not yet run end to end at 10 s: that needs
+10 s preview latents (57k tokens a branch), too slow on the preview's current per-operation
+path.
+
+## Verification
 
 Tiny random weights (`tools/magi2_vae_tiny.py`, run against MAGI-2-preview's own modules on the
 CPU, fixtures in `tests/data/magi2_vae/`, 0.74 MB): a Wan2.2 VAE of width 2 / 4 latent
@@ -666,6 +718,8 @@ Done:
   CUDA: the dense projections through the backend's GEMMs, the routed experts through its MoE
   kernels (GPT-OSS's `swigluoai` added, gathers past 65535 rows), the sink attention through its
   biased attention; a full guided run with real weights (above);
+- the refiner's whole forward on CUDA ([The refiner on CUDA](#the-refiner-on-cuda)): 1920x1088
+  refines of real preview latents, about 22 s a guided step for 2 s and 114 s for 10 s;
 - MAGI-2 (full)'s checkpoint layout from its shapes, with the inferred foldings;
 - image to video (`--image`): the reference's prompt rewriting, preprocessing, Wan2.2 encoding
   and `<Figure k>` pooling, checked against its code (above) and run with real weights;
@@ -680,8 +734,8 @@ Left:
   mHC, norms, routing and rotary run on the CPU); a whole-pass device session like
   `src/cuda_ltx.rs` would cut a step from ~38 s to a few seconds at 272p, and is what 540p
   (57k tokens a branch) needs;
-- the refiner on CUDA at 1088x1920: its window attention gathers each block's keys on the CPU
-  (514k video tokens: impractical); it runs on the tiny checkpoints and at small sizes only;
+- the refiner: a 10 s refine end to end (it waits for 10 s preview latents); its GEMMs run at
+  about 130 to 180 TFLOP/s and the output projection + MLP are 65% of a pass;
 - image to video: the reference's prompt enhancement (an external LLM) is not done, nor
   diffusers' EXIF transpose; MAGI-2 (full)'s image path is the preview's by assumption;
 - `--quant q8` / `bf16` with real weights (more than the card holds: the rest on the CPU) not
