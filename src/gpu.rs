@@ -55,7 +55,7 @@ pub enum MoeAct {
     SiluClamp(f32),
     /// MiniMax M3's "swigluoai" (GPT-OSS's, gate and up not interleaved): with
     /// `g = min(gate, limit)`, `(clamp(up, -limit, limit) + 1) * g * sigmoid(alpha * g)`.
-    /// CPU only for now: the accelerator paths decline it.
+    /// CUDA's expert kernels run it (`moe_act` kind 3); the other accelerators decline it.
     SwigluOai {
         alpha: f32,
         limit: f32,

@@ -372,12 +372,72 @@ pub fn attention(q: &[f32], k: &[f32], v: &[f32], hq: usize, hkv: usize, hd: usi
         let kg = gather(k, hkv * hd, ks);
         let vg = gather(v, hkv * hd, ks);
         let qg = gather(q, hq * hd, qs);
-        let o = attend(&qg, &kg, &vg, hq, hkv, hd, sinks);
+        let o = device_attend(&qg, &kg, &vg, hq, hkv, hd, sinks).unwrap_or_else(|| attend(&qg, &kg, &vg, hq, hkv, hd, sinks));
         for (i, &r) in qs.iter().enumerate() {
             out[r * hq * hd..(r + 1) * hq * hd].copy_from_slice(&o[i * hq * hd..(i + 1) * hq * hd]);
         }
     }
     out
+}
+
+/// [`attend`] on the accelerator when one is active and the product is big enough: the key
+/// heads repeated for the query heads; a sink is one more key (zero key and value) whose score
+/// is the sink logit, as a rank-one bias, one head at a time. None: run it on the CPU.
+fn device_attend(q: &[f32], k: &[f32], v: &[f32], hq: usize, hkv: usize, hd: usize, sinks: Option<&[f32]>) -> Option<Vec<f32>> {
+    let be = crate::gpu::active()?;
+    let tq = q.len() / (hq * hd);
+    let tk = k.len() / (hkv * hd);
+    if 4.0 * (tq * tk * hq * hd) as f64 <= 1e8 {
+        return None;
+    }
+    let rep = hq / hkv;
+    let head = |x: &[f32], heads: usize, h: usize, rows: usize, extra: usize| -> Vec<f32> {
+        let mut o = vec![0f32; (rows + extra) * hd];
+        for r in 0..rows {
+            o[r * hd..(r + 1) * hd].copy_from_slice(&x[(r * heads + h) * hd..(r * heads + h + 1) * hd]);
+        }
+        o
+    };
+    let mut out = vec![0f32; tq * hq * hd];
+    match sinks {
+        None => {
+            let expand = |x: &[f32]| -> Vec<f32> {
+                let mut o = vec![0f32; tk * hq * hd];
+                for r in 0..tk {
+                    for h in 0..hq {
+                        let kh = h / rep;
+                        o[(r * hq + h) * hd..(r * hq + h + 1) * hd].copy_from_slice(&x[(r * hkv + kh) * hd..(r * hkv + kh + 1) * hd]);
+                    }
+                }
+                o
+            };
+            let (ke, ve) = if rep == 1 {
+                (k.to_vec(), v.to_vec())
+            } else {
+                (expand(k), expand(v))
+            };
+            be.attention(q, &ke, &ve, tq, tk, hq, hd, false, &mut out).then_some(out)
+        }
+        Some(sk) if sk.len() == hq => {
+            let mut kb = vec![0f32; tk + 1];
+            kb[tk] = 1.0;
+            let mut oh = vec![0f32; tq * hd];
+            for h in 0..hq {
+                let qh = head(q, hq, h, tq, 0);
+                let kh = head(k, hkv, h / rep, tk, 1);
+                let vh = head(v, hkv, h / rep, tk, 1);
+                let qb = vec![sk[h]; tq];
+                if !be.attention_bias(&qh, &kh, &vh, tq, tk + 1, 1, hd, &qb, &kb, &mut oh) {
+                    return None;
+                }
+                for r in 0..tq {
+                    out[(r * hq + h) * hd..(r * hq + h + 1) * hd].copy_from_slice(&oh[r * hd..(r + 1) * hd]);
+                }
+            }
+            Some(out)
+        }
+        Some(_) => None,
+    }
 }
 
 /// Every query of `q` over every key of `k`, `v` (see [`attention`]).

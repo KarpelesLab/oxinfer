@@ -411,34 +411,49 @@ pub(crate) struct Moe<'a> {
     /// `[heads * experts, d_head]`.
     gate: Vec<f32>,
     bias: Vec<f32>,
-    /// Per global expert (`head * experts + e`): `[d_expert, d_head]`, `[d_expert, d_head]`,
-    /// `[d_head, d_expert]`.
-    w_gate: Vec<Lin<'a>>,
-    w_up: Vec<Lin<'a>>,
+    /// Per global expert (`head * experts + e`): the gate rows then the up rows
+    /// (`[2 d_expert, d_head]`), and the down projection (`[d_head, d_expert]`).
+    gate_up: Vec<Lin<'a>>,
     w_down: Vec<Lin<'a>>,
+    /// The experts' device copies (CUDA's routed-expert kernels), made at the first pass.
+    dev: std::sync::OnceLock<Option<crate::gpu::DeviceWeight>>,
     cfg: MoeConfig,
     d_head: usize,
 }
 
-/// The experts of a `[n_exp, rows, cols]` tensor (`x @ W`) as `[cols, rows]` layers.
-pub(crate) fn experts_t<'a>(files: &'a ModelFiles, name: &str, n_exp: usize, rows: usize, cols: usize, q: Quant) -> Result<Vec<Lin<'a>>> {
-    let info = files.info(name).with_context(|| format!("missing tensor {name}"))?;
-    if info.shape != [n_exp, rows, cols] {
-        bail!("tensor {name} has shape {:?}, expected [{n_exp}, {rows}, {cols}]", info.shape);
+/// The experts of `[n_exp, rows, cols]` tensors (`x @ W`) as `[cols, rows]` layers, the rows of
+/// each name's expert one after another (`W_gate` then `W_up`: one fused layer).
+pub(crate) fn experts_t<'a>(
+    files: &'a ModelFiles,
+    names: &[String],
+    n_exp: usize,
+    rows: usize,
+    cols: usize,
+    q: Quant,
+) -> Result<Vec<Lin<'a>>> {
+    let mut ws = Vec::new();
+    for name in names {
+        let info = files.info(name).with_context(|| format!("missing tensor {name}"))?;
+        if info.shape != [n_exp, rows, cols] {
+            bail!("tensor {name} has shape {:?}, expected [{n_exp}, {rows}, {cols}]", info.shape);
+        }
+        ws.push(files.bf16(name)?);
     }
-    let w = files.bf16(name)?;
+    let out_rows = cols * ws.len();
     let out: Vec<std::sync::Mutex<Option<Lin<'a>>>> = (0..n_exp).map(|_| std::sync::Mutex::new(None)).collect();
     crate::pool::run(n_exp, &|e| {
-        let src = &w[e * rows * cols..(e + 1) * rows * cols];
-        let mut t = crate::quant::PageVec::<u16>::zeroed(rows * cols);
-        for r in 0..rows {
-            for c in 0..cols {
-                t[c * rows + r] = src[r * cols + c];
+        let mut t = crate::quant::PageVec::<u16>::zeroed(rows * out_rows);
+        for (k, w) in ws.iter().enumerate() {
+            let src = &w[e * rows * cols..(e + 1) * rows * cols];
+            for r in 0..rows {
+                for c in 0..cols {
+                    t[(k * cols + c) * rows + r] = src[r * cols + c];
+                }
             }
         }
         let l = match q {
-            Quant::Q8 => Lin::q8(crate::quant::quantize_bf16(&t, cols, rows)),
-            Quant::Q4 => Lin::q4(crate::quant::quantize_q4(&t, cols, rows)),
+            Quant::Q8 => Lin::q8(crate::quant::quantize_bf16(&t, out_rows, rows)),
+            Quant::Q4 => Lin::q4(crate::quant::quantize_q4(&t, out_rows, rows)),
             _ => Lin::bf16_owned(t),
         };
         *out[e].lock().unwrap() = Some(l);
@@ -458,9 +473,9 @@ impl<'a> Moe<'a> {
             } else {
                 vec![0.0; ne]
             },
-            w_gate: experts_t(files, &format!("{p}.W_gate"), ne, d_head, de, q)?,
-            w_up: experts_t(files, &format!("{p}.W_up"), ne, d_head, de, q)?,
-            w_down: experts_t(files, &format!("{p}.W_down"), ne, de, d_head, q)?,
+            gate_up: experts_t(files, &[format!("{p}.W_gate"), format!("{p}.W_up")], ne, d_head, de, q)?,
+            w_down: experts_t(files, &[format!("{p}.W_down")], ne, de, d_head, q)?,
+            dev: std::sync::OnceLock::new(),
             cfg: cfg.clone(),
             d_head,
         })
@@ -505,8 +520,23 @@ impl<'a> Moe<'a> {
     /// `[t, hidden]` in, `[t, hidden]` out (row order kept).
     pub(crate) fn forward(&self, x: &[f32]) -> Vec<f32> {
         let (nh, dh, de) = (self.cfg.heads, self.d_head, self.cfg.expert_inter);
-        let t = x.len() / (nh * dh);
+        let rows_n = x.len() / dh;
         let routes = self.route(x);
+        let mut y = vec![0f32; rows_n * dh];
+        // CUDA: every (token, head) row through its experts in one submission.
+        if let Some(be) = crate::gpu::active().filter(|b| b.name().starts_with("cuda")) {
+            let dev = self.dev.get_or_init(|| {
+                let gu: Vec<_> = self.gate_up.iter().map(|l| l.as_ref()).collect();
+                let dn: Vec<_> = self.w_down.iter().map(|l| l.as_ref()).collect();
+                be.upload_moe(&gu, None, &dn, dh, de, crate::gpu::MoeAct::SwigluOai { alpha: 1.702, limit: 7.0 })
+            });
+            if let Some(dev) = dev
+                && be.moe(x, rows_n, dh, de, &routes, dev, &mut y)
+            {
+                return y;
+            }
+            y.iter_mut().for_each(|v| *v = 0.0);
+        }
         let ne = nh * self.cfg.experts;
         // (token-head row, weight) per expert.
         let mut per: Vec<Vec<(usize, f32)>> = vec![Vec::new(); ne];
@@ -515,7 +545,6 @@ impl<'a> Moe<'a> {
                 per[e].push((i, w));
             }
         }
-        let mut y = vec![0f32; t * nh * dh];
         let outs: Vec<std::sync::Mutex<Vec<f32>>> = (0..ne).map(|_| std::sync::Mutex::new(Vec::new())).collect();
         let active: Vec<usize> = (0..ne).filter(|&e| !per[e].is_empty()).collect();
         crate::pool::run(active.len(), &|a| {
@@ -526,12 +555,12 @@ impl<'a> Moe<'a> {
             for (r, &(i, _)) in rows.iter().enumerate() {
                 xg[r * dh..(r + 1) * dh].copy_from_slice(&x[i * dh..(i + 1) * dh]);
             }
-            let (mut g, mut u) = (vec![0f32; n * de], vec![0f32; n * de]);
-            crate::gpu::on_cpu(|| {
-                crate::model::linear(&self.w_gate[e], de, dh, &xg, n, &mut g);
-                crate::model::linear(&self.w_up[e], de, dh, &xg, n, &mut u);
-            });
-            let h: Vec<f32> = g.iter().zip(&u).map(|(&a, &b)| swiglu7(a, b)).collect();
+            let mut gu = vec![0f32; n * 2 * de];
+            crate::gpu::on_cpu(|| crate::model::linear(&self.gate_up[e], 2 * de, dh, &xg, n, &mut gu));
+            let h: Vec<f32> = gu
+                .chunks(2 * de)
+                .flat_map(|r| (0..de).map(move |j| swiglu7(r[j], r[de + j])))
+                .collect();
             let mut o = vec![0f32; n * dh];
             crate::gpu::on_cpu(|| crate::model::linear(&self.w_down[e], dh, de, &h, n, &mut o));
             *outs[e].lock().unwrap() = o;
@@ -566,13 +595,13 @@ struct MoeMlp<'a> {
 }
 
 impl<'a> MoeMlp<'a> {
-    fn load(files: &'a ModelFiles, p: &str, cfg: &DitConfig, q: Quant) -> Result<Self> {
+    fn load(files: &'a ModelFiles, p: &str, cfg: &DitConfig, q: Quant, experts: Quant) -> Result<Self> {
         let (h, m) = (cfg.hidden, &cfg.moe);
         Ok(Self {
             pre_norm: vecf(files, &format!("{p}.pre_norm.weight"), 3 * h)?,
             split: MLin::load(files, &format!("{p}.split_linear"), 1, h, h, q)?,
             merge: MLin::load(files, &format!("{p}.merge_linear"), 1, h, h, q)?,
-            moe: Moe::load(files, &format!("{p}.moe_mlp"), m, h, q)?,
+            moe: Moe::load(files, &format!("{p}.moe_mlp"), m, h, experts)?,
             shared_fc1: MLin::load(files, &format!("{p}.shared_expert_fc1"), 1, 2 * m.shared_inter, h, q)?,
             shared_fc2: MLin::load(files, &format!("{p}.shared_expert_fc2"), 1, h, m.shared_inter, q)?,
             ms_fc1: MLin::load(
@@ -632,9 +661,16 @@ impl<'a> Dit<'a> {
     /// Loads `cfg`'s layers from `files` (the checkpoint's names), the projections at `q`
     /// (bf16 as stored, or quantized at load).
     pub fn load(cfg: DitConfig, files: &'a ModelFiles, q: Quant) -> Result<Self> {
+        Self::load_with(cfg, files, q, q, None)
+    }
+
+    /// [`Self::load`] with the routed experts at `experts` (the dense projections at `q`), and
+    /// only the layers `only` (in order; parity checks of a few real layers).
+    pub fn load_with(cfg: DitConfig, files: &'a ModelFiles, q: Quant, experts: Quant, only: Option<&[usize]>) -> Result<Self> {
         let adapters = Adapters::load(files, cfg.width(), cfg.video_in, cfg.audio_in, cfg.text_in, cfg.head_dim)?;
-        let mut layers = Vec::with_capacity(cfg.layers);
-        for l in 0..cfg.layers {
+        let which: Vec<usize> = only.map_or_else(|| (0..cfg.layers).collect(), <[usize]>::to_vec);
+        let mut layers = Vec::with_capacity(which.len());
+        for l in which {
             let p = format!("block.layers.{l}");
             let nm = cfg.modalities(l);
             let attn = Attention::load(
@@ -652,7 +688,7 @@ impl<'a> Dit<'a> {
             .with_context(|| format!("MAGI-2 layer {l} attention"))?;
             let mlp = if cfg.is_moe(l) {
                 Mlp::Moe(Box::new(
-                    MoeMlp::load(files, &format!("{p}.mlp"), &cfg, q).with_context(|| format!("MAGI-2 layer {l} MoE"))?,
+                    MoeMlp::load(files, &format!("{p}.mlp"), &cfg, q, experts).with_context(|| format!("MAGI-2 layer {l} MoE"))?,
                 ))
             } else {
                 Mlp::Dense(

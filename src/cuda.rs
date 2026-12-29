@@ -1392,8 +1392,9 @@ extern "C" __global__ void moe_gather(const float* x, const unsigned int* src, f
         xs[(size_t)r * h + c] = s < t ? x[(size_t)s * h + c] : 0.f;
 }
 // a = act(gate) * up over [rows, mi]: gate and up side by side per row ([rows, 2 mi]), or with
-// `split` gate rows [rows, mi] then up rows [rows, mi]. kind: 0 SiLU, 1 tanh GELU, 2 clamped SiLU.
-extern "C" __global__ void moe_act(const float* gu, float* a, unsigned int rows, unsigned int mi, unsigned int split, unsigned int kind, float limit) {
+// `split` gate rows [rows, mi] then up rows [rows, mi]. kind: 0 SiLU, 1 tanh GELU, 2 clamped SiLU,
+// 3 GPT-OSS's "swigluoai" (`(clamp(u, -l, l) + 1) g sigmoid(alpha g)`, `g = min(gate, l)`).
+extern "C" __global__ void moe_act(const float* gu, float* a, unsigned int rows, unsigned int mi, unsigned int split, unsigned int kind, float limit, float alpha) {
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (size_t)rows * mi) return;
     size_t r = i / mi, j = i % mi;
@@ -1401,7 +1402,11 @@ extern "C" __global__ void moe_act(const float* gu, float* a, unsigned int rows,
     if (split) { g = gu[i]; u = gu[(size_t)rows * mi + i]; }
     else { g = gu[r * 2 * mi + j]; u = gu[r * 2 * mi + mi + j]; }
     float v;
-    if (kind == 1) {
+    if (kind == 3) {
+        g = fminf(g, limit);
+        u = fminf(fmaxf(u, -limit), limit) + 1.f;
+        v = g / (1.f + expf(-alpha * g));
+    } else if (kind == 1) {
         float k = 1.5957692f * (g + 0.044715f * g * g * g);
         v = g / (1.f + expf(-k));
     } else {
@@ -3651,14 +3656,15 @@ impl CudaBackend {
                 return false;
             }
         }
-        let (kind, limit) = match md.act {
-            crate::gpu::MoeAct::Silu => (0u32, 0f32),
-            crate::gpu::MoeAct::GeluTanh => (1, 0.0),
-            crate::gpu::MoeAct::SiluClamp(l) => (2, l),
-            crate::gpu::MoeAct::SwigluOai { .. } | crate::gpu::MoeAct::Situ { .. } => return false,
+        let (kind, limit, alpha) = match md.act {
+            crate::gpu::MoeAct::Silu => (0u32, 0f32, 0f32),
+            crate::gpu::MoeAct::GeluTanh => (1, 0.0, 0.0),
+            crate::gpu::MoeAct::SiluClamp(l) => (2, l, 0.0),
+            crate::gpu::MoeAct::SwigluOai { alpha, limit } => (3, limit, alpha),
+            crate::gpu::MoeAct::Situ { .. } => return false,
         };
-        let (mut p_gu, mut p_a, mut rows_u, mut mi_u, mut split_u, mut kind_u, mut limit_f) =
-            (st.mgu.0, st.ma.0, rows as u32, mi as u32, split as u32, kind, limit);
+        let (mut p_gu, mut p_a, mut rows_u, mut mi_u, mut split_u, mut kind_u, mut limit_f, mut alpha_f) =
+            (st.mgu.0, st.ma.0, rows as u32, mi as u32, split as u32, kind, limit, alpha);
         if !self.launch(
             self.moe_funcs[1],
             ((rows * mi).div_ceil(256) as u32, 1),
@@ -3671,6 +3677,7 @@ impl CudaBackend {
                 &mut split_u as *mut u32 as *mut c_void,
                 &mut kind_u as *mut u32 as *mut c_void,
                 &mut limit_f as *mut f32 as *mut c_void,
+                &mut alpha_f as *mut f32 as *mut c_void,
             ],
         ) {
             return false;
@@ -6631,7 +6638,15 @@ mod tests {
         let Some(be) = backend() else { return };
         let (n_exp, h, mi, k) = (6, 128, 64, 2);
         let mut seed = 11;
-        for (case, act) in [MoeAct::Silu, MoeAct::GeluTanh, MoeAct::SiluClamp(0.4)].into_iter().enumerate() {
+        for (case, act) in [
+            MoeAct::Silu,
+            MoeAct::GeluTanh,
+            MoeAct::SiluClamp(0.4),
+            MoeAct::SwigluOai { alpha: 1.702, limit: 0.4 },
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let split = case > 0;
             // Dense values of each expert's projections next to their storage.
             let (mut gq, mut gd, mut ub, mut ud, mut dq, mut dd) = (vec![], vec![], vec![], vec![], vec![], vec![]);
@@ -6708,7 +6723,11 @@ mod tests {
                                     let (g, l) = (g.min(l as f64), l as f64);
                                     g / (1.0 + (-g).exp()) * u.clamp(-l, l)
                                 }
-                                MoeAct::SwigluOai { .. } | MoeAct::Situ { .. } => unreachable!("not a device activation"),
+                                MoeAct::SwigluOai { alpha, limit } => {
+                                    let (g, l) = (g.min(limit as f64), limit as f64);
+                                    (u.clamp(-l, l) + 1.0) * g / (1.0 + (-(alpha as f64) * g).exp())
+                                }
+                                MoeAct::Situ { .. } => unreachable!("not a device activation"),
                             }
                         })
                         .collect();
