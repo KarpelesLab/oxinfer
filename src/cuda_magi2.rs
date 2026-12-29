@@ -1102,6 +1102,14 @@ impl CudaMagi2 {
         if !self.flag_ok() || out.iter().any(|v| !v.is_finite()) {
             return Err("an activation is not finite".into());
         }
+        // Parity checks (`magi2::dit::capture_session_routes`): the last MoE layer's selections
+        // of its last chunk.
+        if ents > 0 && crate::magi2::dit::session_routes_wanted() {
+            let mut sel = vec![0f32; ents];
+            if be.dtoh(&mut sel, self.at(B::Sel)) {
+                crate::magi2::dit::put_session_routes(sel.iter().map(|v| v.to_bits()).collect());
+            }
+        }
         PASSES.fetch_add(1, Relaxed);
         PASS_NS.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
         if crate::magi2::nn::trace() {

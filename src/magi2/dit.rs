@@ -683,6 +683,7 @@ impl<'a> Moe<'a> {
         let (nh, dh, de) = (self.cfg.heads, self.d_head, self.cfg.expert_inter);
         let rows_n = x.len() / dh;
         let routes = self.route(x);
+        keep_routes(&routes);
         let mut y = vec![0f32; rows_n * dh];
         // CUDA: every (token, head) row through its experts in one submission.
         if let Some(be) = crate::gpu::active().filter(|b| b.name().starts_with("cuda")) {
@@ -1122,6 +1123,148 @@ impl<'a> Dit<'a> {
             Mlp::Moe(m) => m.forward(&input, &ord.counts),
         };
         l.mhc.post(&s, &m, &post, &res)
+    }
+}
+
+/// Parity checks one layer at a time (`examples/magi2_parity.rs`): a pass's tables after the
+/// pre-adapter ([`Dit::probe`]); the residual goes between layers in token order.
+#[doc(hidden)]
+pub struct Probe {
+    ord: Order,
+    rope: Rope,
+    cu: Vec<usize>,
+    modality: Vec<u8>,
+}
+
+/// Each head-row's `(head * experts + expert, weight)`.
+type Routes = Vec<Vec<(usize, f32)>>;
+
+thread_local! {
+    /// The routed selections of the last MoE layer this thread ran on the host, while kept
+    /// ([`capture_routes`]).
+    static ROUTES: std::cell::RefCell<Option<Routes>> = const { std::cell::RefCell::new(None) };
+    /// The device session's (`cuda_magi2`), while kept ([`capture_session_routes`]).
+    static SESSION_ROUTES: std::cell::RefCell<Option<Vec<u32>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn keep_routes(r: &[Vec<(usize, f32)>]) {
+    ROUTES.with(|c| {
+        if let Some(v) = c.borrow_mut().as_mut() {
+            v.clear();
+            v.extend_from_slice(r);
+        }
+    });
+}
+
+/// Parity checks: whether the host's MoE layers on this thread keep their selections from now
+/// on (each head-row's `(head * experts + expert, weight)`, rows in modality order), for
+/// [`take_routes`].
+#[doc(hidden)]
+pub fn capture_routes(on: bool) {
+    ROUTES.with(|c| *c.borrow_mut() = on.then(Vec::new));
+}
+
+/// See [`capture_routes`]: the last MoE layer's selections.
+#[doc(hidden)]
+pub fn take_routes() -> Option<Routes> {
+    ROUTES.with(|c| c.borrow_mut().as_mut().map(std::mem::take))
+}
+
+/// Parity checks: whether the device session keeps the selections of its last MoE layer's last
+/// chunk of rows (`[rows][heads][top_k]` of `head * experts + expert`, modality order), for
+/// [`take_session_routes`].
+#[doc(hidden)]
+pub fn capture_session_routes(on: bool) {
+    SESSION_ROUTES.with(|c| *c.borrow_mut() = on.then(Vec::new));
+}
+
+/// See [`capture_session_routes`].
+#[doc(hidden)]
+pub fn take_session_routes() -> Option<Vec<u32>> {
+    SESSION_ROUTES.with(|c| c.borrow_mut().as_mut().map(std::mem::take))
+}
+
+#[cfg_attr(
+    not(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))),
+    allow(dead_code)
+)]
+pub(crate) fn session_routes_wanted() -> bool {
+    SESSION_ROUTES.with(|c| c.borrow().is_some())
+}
+
+#[cfg_attr(
+    not(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))),
+    allow(dead_code)
+)]
+pub(crate) fn put_session_routes(v: Vec<u32>) {
+    SESSION_ROUTES.with(|c| {
+        if let Some(s) = c.borrow_mut().as_mut() {
+            *s = v;
+        }
+    });
+}
+
+impl Dit<'_> {
+    /// Parity checks: `p` through the pre-adapter; the residual (`[t, streams * hidden]`, token
+    /// order) and the tables [`Self::probe_layers`] needs.
+    #[doc(hidden)]
+    pub fn probe(&self, p: &Packed) -> Result<(Probe, Vec<f32>)> {
+        let width = self.cfg.width();
+        let (mut x, rope) = self.adapters.embed(p, width)?;
+        let tc = self.cfg.time_channels;
+        if !p.time.is_empty() {
+            if p.time.len() != p.len() * tc {
+                bail!("MAGI-2: {} time values for {} tokens of {tc}", p.time.len(), p.len());
+            }
+            for (r, tr) in x.chunks_mut(width).zip(p.time.chunks(tc)) {
+                r[..tc].copy_from_slice(tr);
+            }
+        }
+        let pr = Probe {
+            ord: Order::new(&p.modality),
+            rope,
+            cu: p.cu.clone(),
+            modality: p.modality.clone(),
+        };
+        Ok((pr, x))
+    }
+
+    /// Parity checks: the loaded layers over the residual `s` (token order, in and out), in one
+    /// pass of the device's session with `opts` (None: one operation at a time); whether the
+    /// session ran (when asked and it declines, `s` comes back unchanged).
+    #[doc(hidden)]
+    pub fn probe_layers(&self, pr: &Probe, s: &[f32], opts: Option<dev::Opts>) -> (Vec<f32>, bool) {
+        let width = self.cfg.width();
+        let mut s = pr.ord.sort(s, width);
+        let on = match opts {
+            Some(o) => match self.device_pass(&s, &pr.ord, &pr.rope, &pr.cu, o) {
+                Some(out) => {
+                    s = out;
+                    true
+                }
+                None => false,
+            },
+            None => {
+                for layer in &self.layers {
+                    s = self.layer(layer, &s, &pr.ord, &pr.rope, &Keys::Segments(&pr.cu));
+                }
+                false
+            }
+        };
+        (pr.ord.unsort(&s, width), on)
+    }
+
+    /// Parity checks: the post-adapter over the residual `s` (token order).
+    #[doc(hidden)]
+    pub fn probe_head(&self, pr: &Probe, s: &[f32]) -> Vec<f32> {
+        self.adapters.head(s, &pr.modality, self.cfg.width())
+    }
+
+    /// Parity checks: `perm[i]`, the token at row `i` of modality order (the order of the
+    /// selections [`take_routes`] and [`take_session_routes`] give).
+    #[doc(hidden)]
+    pub fn probe_perm<'p>(&self, pr: &'p Probe) -> &'p [usize] {
+        &pr.ord.perm
     }
 }
 
