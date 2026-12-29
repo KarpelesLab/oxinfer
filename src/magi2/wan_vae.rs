@@ -1621,10 +1621,10 @@ pub(crate) mod dev {
             let wt: Vec<f32> = rng.normals(cout * 3 * cin * k * k).iter().map(|v| v * 0.05).collect();
             let bias: Vec<f32> = rng.normals(cout).iter().map(|v| v * 0.1).collect();
             let conv = Conv::from_kernel_exact(&wt, cout, 3 * cin, k, Some(bias.clone()), true).unwrap();
-            // (Without an active accelerator at load the layer keeps only its bf16 pair, whose sum
-            // the device then takes: about 17 bits, not float16 exactly. The sum is the reference.)
-            let bf = |v: f32| f32::from_bits((crate::sd::ops::f32_to_bf16(v) as u32) << 16);
-            let wt: Vec<f32> = wt.iter().map(|&v| bf(v) + bf(v - bf(v))).collect();
+            // The reference takes the rows the device does: the float32 ones when an accelerator
+            // was active at load, else the sum of the bf16 pair (about 17 bits, not float16
+            // exactly either), whatever another test left installed.
+            let (rows, _) = conv.rows_f32_exact().unwrap();
             let x: Vec<Frame> = (0..2).map(|_| rng.normals(h * w * cin)).collect();
             let taps = [None, Some(&x[0]), Some(&x[1])];
             let mut want = vec![0f64; h * w * cout];
@@ -1639,7 +1639,7 @@ pub(crate) mod dev {
                             continue;
                         }
                         for c in 0..cin {
-                            let wv = wt[((o * 3 * cin + j * cin + c) * k + ky) * k + kx] as f64;
+                            let wv = rows[((o * k + ky) * k + kx) * 3 * cin + j * cin + c] as f64;
                             acc += wv * f[(iy as usize * w + ix as usize) * cin + c] as f64;
                         }
                     }

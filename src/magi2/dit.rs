@@ -1034,7 +1034,8 @@ impl<'a> Dit<'a> {
 
 /// The device session's pass against the host's on a small random transformer of the device's
 /// shapes (heads of 128, four streams, MoE heads of 256). It installs the CUDA backend for the
-/// whole test process, so it runs with `OXINFER_MAGI2_CUDA_TEST=1` (or `OXINFER_REQUIRE_CUDA=1`,
+/// test process (active only inside `gpu::with_test_gpu`, so the CPU tests beside it stay on the
+/// CPU), and runs with `OXINFER_MAGI2_CUDA_TEST=1` (or `OXINFER_REQUIRE_CUDA=1`,
 /// which also fails it without an NVIDIA GPU) only: `cargo test --lib magi2::dit::dev_tests`.
 #[cfg(all(test, feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
 mod dev_tests {
@@ -1053,11 +1054,11 @@ mod dev_tests {
                 return false;
             };
             match crate::cuda::CudaBackend::new(g.index) {
-                Ok(b) => crate::gpu::install(Some(Box::new(b))),
+                Ok(b) => crate::gpu::install_for_tests(Some(Box::new(b))),
                 Err(e) => panic!("{e}"),
             }
         }
-        let on = crate::gpu::active().is_some_and(|b| b.name().starts_with("cuda"));
+        let on = crate::gpu::with_test_gpu(|| crate::gpu::active().is_some_and(|b| b.name().starts_with("cuda")));
         assert!(on || !require, "OXINFER_REQUIRE_CUDA: the CUDA backend is not active");
         on
     }
@@ -1127,6 +1128,10 @@ mod dev_tests {
     /// of 40, attention operands as halves and as pairs of halves.
     #[test]
     fn device_pass_matches_host() {
+        crate::gpu::with_test_gpu(device_pass)
+    }
+
+    fn device_pass() {
         if !cuda_on() {
             return;
         }
@@ -1161,6 +1166,10 @@ mod dev_tests {
     /// one layer at a time and all four.
     #[test]
     fn device_routing_matches_host() {
+        crate::gpu::with_test_gpu(device_routing)
+    }
+
+    fn device_routing() {
         if !cuda_on() {
             return;
         }

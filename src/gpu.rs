@@ -1312,7 +1312,52 @@ pub fn active() -> Option<&'static dyn Backend> {
     if CPU_ONLY.with(|c| c.get()) || DISTRUSTED.load(Ordering::Relaxed) {
         return None;
     }
+    #[cfg(test)]
+    if TEST_SCOPED.load(Ordering::Relaxed) && !TEST_GPU_HERE.with(|c| c.get()) {
+        return None;
+    }
     ACTIVE.get().and_then(|b| b.as_deref())
+}
+
+/// Tests: set by [`install_for_tests`]: the installed backend is active only inside
+/// [`with_test_gpu`], so that the lib tests beside a GPU test keep running on the CPU.
+#[cfg(test)]
+static TEST_SCOPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_GPU_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Tests: [`install`] for the process, the backend [`active`] only on a thread inside
+/// [`with_test_gpu`] (when nothing was installed before: a backend installed with [`install`]
+/// stays everyone's).
+#[cfg(test)]
+#[cfg_attr(
+    not(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))),
+    allow(dead_code)
+)]
+pub(crate) fn install_for_tests(b: Option<Box<dyn Backend>>) {
+    if ACTIVE.set(b).is_ok() {
+        TEST_SCOPED.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Tests: `f` with the backend of [`install_for_tests`] active on this thread.
+#[cfg(test)]
+#[cfg_attr(
+    not(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))),
+    allow(dead_code)
+)]
+pub(crate) fn with_test_gpu<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_GPU_HERE.with(|c| c.set(self.0));
+        }
+    }
+    let _reset = Reset(TEST_GPU_HERE.with(|c| c.replace(true)));
+    f()
 }
 
 /// Whether this thread's passes are the CPU's whatever is installed: inside [`on_cpu`], or
