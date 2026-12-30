@@ -552,9 +552,9 @@ step. The prompt kernels described below also cover the GDP scan and attention.
   of three runs). The expert phase went from 56.9 to 50.2 ms per layer and chunk.
   The recorded selections and 16 steps of logits were byte-identical. Its other
   layers are much smaller than Nano's.
-- **MXFP4 on CUDA.** In a prompt one warp now reads two adjacent
-  output rows of a routed expert, sharing the input. A full group of eight
-  tokens needs no per-token checks in its dot products. On the same generated
+- **MXFP4 on CUDA.** In a prompt one warp reads two adjacent
+  output rows of a routed expert, sharing the input. The first version
+  specialized full groups of eight tokens. On the same generated
   checkpoint as above, in a separate set of three runs each, this took the
   expert phase from 50.2 to 31.7 ms per layer and chunk, and the prompt from
   2844 to 4082 tok/s. The hidden rows, selections and logits matched bit for
@@ -1131,6 +1131,32 @@ The greedy token matched on all 17 rows and the top ten stayed in the same
 order on 11 rows. The maximum absolute logit difference was 0.392 and the
 largest KL divergence was 3.522e-4 nats across these rows. For a bitwise
 comparison, keep the chunk size fixed.
+
+#### Partial groups of MXFP4 experts on CUDA
+
+An expert can receive any number of prompt tokens. The last group often
+contains fewer than eight. With the CUDA change in `556f5261`, a warp reads one 128-element
+section of two output rows per iteration, with separate loops for groups
+of one to four and five to eight tokens. The GPU keeps fewer weights and
+activations in registers. Matrices with an odd output count or a width
+that leaves a partial section still use the previous loop.
+
+On a DGX Spark with Nano's original weights and the `ci` profile,
+`mistral5_check --long` read the benchmark text above with warm files and
+compiled kernels. Each run saved the hidden rows and generated 16 more
+tokens. The second pair ran in reverse order. All rates are tokens/s.
+
+| Prompt | Chunk | Prompt at `637864b0` | Prompt with packed sweeps | Decode before | Decode after |
+|---:|---:|---:|---:|---:|---:|
+| 128 | 128 | 109.9, 113.0 | 117.7, 120.0 | 18.8, 18.9 | 19.2, 19.2 |
+| 512 | 512 | 235.2, 236.6 | 254.1, 255.2 | 18.5, 18.8 | 19.4, 19.2 |
+| 4,096 | 1,024 | 344.0, 344.6, 345.1 | 364.1, 367.9, 367.0 | 18.4, 18.4, 18.3 | 18.6, 18.7, 18.7 |
+
+At 4,096 tokens the median time in matrix-vector submissions fell from
+4.46 to 3.76 seconds. A single 19-token prompt with eight decode steps
+showed little change in prompt rate (35.6 to 35.5 tokens/s). Every hidden
+row, final indexer selection and logit matched byte for byte across builds
+at each length. The generated logits also matched on replay after rewind.
 
 #### Quantizing the trunk
 
