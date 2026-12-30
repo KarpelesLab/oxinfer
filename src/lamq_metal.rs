@@ -1730,6 +1730,8 @@ fn build(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_
                 budget,
                 slot,
                 3 * kx,
+                // Allow for the previous and predicted routes in each size class.
+                3 * kx,
                 count,
             )
             .ok_or("cold-expert cache size overflow")?;

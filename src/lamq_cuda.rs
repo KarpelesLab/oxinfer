@@ -1050,6 +1050,8 @@ fn build(be: &'static CudaBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_>
                 budget,
                 slot,
                 3 * kx,
+                // Synchronous uploads only need the current route in each size class.
+                kx,
                 all,
             )
             .ok_or("cold-expert cache size overflow")?;

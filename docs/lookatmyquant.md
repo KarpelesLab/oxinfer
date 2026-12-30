@@ -563,12 +563,24 @@ measure bytes fetched, including reads served by the OS file cache.
 ### Small GPU caches
 
 When the cache cannot fit a layer of every size class at once, Metal and
-CUDA try a smaller reservation per class, enough for three routing sets
-or the layer's peak, whichever is smaller. The planner keeps uniform
+CUDA try a smaller reservation per class, capped at the layer's peak.
+Metal allows for three routing sets to cover work in flight and predictions.
+CUDA finishes reading a batch's slots before reusing them and needs one
+routing set per class. The minimum for the whole cache stays at three sets
+on both devices, capped at the number of cold experts. The planner keeps uniform
 slots when these minima consume over half the budget or the grouped
 layout would hold fewer experts. A prompt batch ends before any size
 class overflows. The next batch continues in expert order, preserving
 the sums.
+
+On an RTX 5080, the 256 MiB cache for the stock 10.6 GB pack grew
+from 265 to 273 expert slots. Across two sessions with two 128-token
+chunks from `tools/bench/corpus.txt` and 48 greedy steps each, decode
+reads fell from 16.46 to 15.73 GB. Prompt reads rose from 15.59 to
+15.66 GB. With 512-token chunks, decode reads fell from 18.38 to
+17.56 GB and prompt reads rose from 21.00 to 21.07 GB. The returned
+logits matched for both lengths. These numbers describe data movement.
+Elapsed times on the shared host varied between runs.
 
 During decode, an expert can keep its place across a change in routes.
 The GPU cache remembers 32 passes of selections per expert, with the

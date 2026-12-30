@@ -137,15 +137,18 @@ impl ExpertSlots {
     /// Choose a compact layout if it holds at least as many experts as
     /// uniform slots and can fit a decode step. Both layouts reserve all
     /// slots before issuing reads or assigning device addresses.
+    /// `minimum` is the floor for the entire cache. `per_group` counts
+    /// experts that might be in use at once in a single size class.
     pub(crate) fn for_budget(
         layers: impl Iterator<Item = impl Iterator<Item = usize>>,
         budget: usize,
         slot: usize,
         minimum: usize,
+        per_group: usize,
         count: usize,
     ) -> Option<(Self, usize)> {
         let n = (budget / slot.max(1)).max(minimum).min(count);
-        let sizes = cold_slot_sizes(layers, budget, minimum);
+        let sizes = cold_slot_sizes(layers, budget, per_group);
         let mut slots = if let Some(sizes) = sizes.filter(|v| v.len() >= n || v.len() == count) {
             Self::grouped(sizes.into_iter())
         } else {
@@ -373,7 +376,7 @@ mod tests {
     #[test]
     fn prompt_batches_fit_small_mixed_caches_without_reordering() {
         let layers = [[4096, 4096, 4096, 4096, 4096, 8192], [8192, 8192, 8192, 8192, 8192, 4096]];
-        let (mut c, bytes) = ExpertSlots::for_budget(layers.into_iter().map(|l| l.into_iter()), 12 * 4096, 8192, 2, 12).unwrap();
+        let (mut c, bytes) = ExpertSlots::for_budget(layers.into_iter().map(|l| l.into_iter()), 12 * 4096, 8192, 2, 2, 12).unwrap();
         assert!(c.mixed());
         assert_eq!((c.len(), bytes), (8, 12 * 4096));
         let used = [0, 1, 2, 3, 4, 5, 6];
@@ -398,12 +401,46 @@ mod tests {
     }
 
     #[test]
+    fn synchronous_uploads_can_reserve_just_the_current_top_k_per_group() {
+        // Two experts per step. Six slots in total, but no prediction
+        // or previous layer to keep in each group for a synchronous copy.
+        let build = |budget, group| {
+            ExpertSlots::for_budget(
+                [[4096; 8], [8192; 8]].into_iter().map(|l| l.into_iter()),
+                budget,
+                8192,
+                6,
+                group,
+                16,
+            )
+            .unwrap()
+        };
+        let (mut c, bytes) = build(12 * 4096, 2);
+        assert!(c.mixed());
+        assert_eq!((c.len(), bytes), (8, 12 * 4096));
+        for layer in 0..2 {
+            for step in 0..4 {
+                c.advance();
+                for e in 2 * step..2 * step + 2 {
+                    assert!(c.claim_bytes(layer, e, 4096 << layer, false).unwrap().1);
+                }
+            }
+        }
+        let (prefetch, _) = build(12 * 4096, 6);
+        assert!(!prefetch.mixed());
+        assert_eq!(prefetch.len(), 6);
+        let (tiny, bytes) = build(0, 2);
+        assert_eq!((tiny.len(), bytes), (6, 6 * 8192));
+    }
+
+    #[test]
     fn mixed_offsets_are_disjoint_and_protect_prefetches() {
         let fits = |pages: usize| {
             ExpertSlots::for_budget(
                 [[4095, 4095, 4097], [4095, 4097, 4097]].into_iter().map(|l| l.into_iter()),
                 pages * 4096,
                 8192,
+                2,
                 2,
                 6,
             )
