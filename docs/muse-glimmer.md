@@ -216,6 +216,26 @@ the text, tokens, log probabilities and top two alternatives matched
 for all 64 generated tokens. The server reported a maximum batch size of
 four on both.
 
+When every host layer is evicted after use, sharing the read matters
+more than sharing the arithmetic. On the same 12/40 split, four requests
+read about 2.9 GiB per step together, down from 11.8 GiB one at a time.
+The GPU retained its 40 layers and the head throughout.
+
+| Requests | Host layers read per step, serial / batched | Serial tok/s | Batched tok/s |
+| ---: | ---: | ---: | ---: |
+| 2 | 24 / 12 | 1.2 | 2.7 |
+| 4 | 48 / 12 | 1.3 | 5.1 |
+
+```sh
+OXINFER_GPU_SPLIT=40 taskset -c 0-11 "$bench" --rows glimmer-mapped 4 2,4 12 --stream
+```
+
+Add `--serial` for the baseline. The table reports aggregate throughput,
+the median of three runs in alternating order, with two warmups and
+four timed steps per run. The reader counts pages missing from the OS
+cache. Throughput depends on storage speed. The first row's logits
+matched solo decode at all 72 steps.
+
 #### Streaming on discrete CUDA cards
 
 ```sh
