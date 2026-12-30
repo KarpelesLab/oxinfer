@@ -3154,7 +3154,7 @@ impl LamqPlan {
                     return;
                 }
                 let mut p = *p;
-                p[3] = nb as u32;
+                p[3] = pos as u32;
                 e.pipe(*score);
                 e.buf(self.arena, *q, 0);
                 bind(B::Kv(*kv, true), 1);
@@ -3167,7 +3167,7 @@ impl LamqPlan {
                 e.pipe(*topk);
                 e.buf(self.arena, *scores, 0);
                 e.buf(self.arena, *sel, 1);
-                wv(&[nb as u32, *top as u32, *r as u32, pos as u32], 2);
+                wv(&[0, *top as u32, *r as u32, pos as u32], 2);
                 e.dispatch((1, 1), e.fit(1024, 32));
             }
             LOp::Attn {

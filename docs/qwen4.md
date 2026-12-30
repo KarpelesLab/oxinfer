@@ -529,6 +529,19 @@ too (the same rows; `OXINFER_NGRAM_POOL1=1` the pool). Alternated with the build
 remains on prose is the passes' 10 ms against a plain step's 9.6 and the rows the MTP layer
 catches up on before each probe.
 
+**Sparse prompts on Metal, December 31.** After position 2050, a prompt pass
+dispatches one grid for the QSA block scores and one for selection per group
+of queries that fits in the score buffer. Each query still sees only its own
+complete blocks. SIMD lanes scan the score histogram 32 bins at a time and
+break ties by block number.
+
+On the M3 Ultra with UD-Q4_K_M, alternating builds twice on the raw benchmark
+corpus with prompt caching and drafting off, 4,096 / 8,192 / 16,384 tokens
+went from 2,310 / 2,296 / 2,219 to 2,321 / 2,315 / 2,242 prompt tok/s. The 16
+greedy tokens and their top-five log probabilities matched bit for bit at
+each length and at 2,048 and 2,052. In a separate run all 8,708 hidden rows
+matched, including a four-token call crossing into sparse attention.
+
 llama.cpp on the Mac (Homebrew build 5780) does not load `qwen4exp`.
 
 ### CUDA decoding

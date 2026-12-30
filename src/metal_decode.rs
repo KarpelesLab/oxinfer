@@ -3838,11 +3838,11 @@ struct QsaScoreParams {
     nh: u32,
     d: u32,
     half_rot: u32,
-    nb: u32,
+    pos: u32,
     r: u32,
     eps: f32,
     scale: f32,
-    _p: u32,
+    q_stride: u32,
 }
 
 /// Most key chunks a head's attention is split into (`AttnParams::nsplit`).
@@ -7343,11 +7343,11 @@ impl MetalBackend {
                             nh: nh as u32,
                             d: d as u32,
                             half_rot: half_rot as u32,
-                            nb: 0,
+                            pos: 0,
                             r: ratio as u32,
                             eps,
                             scale,
-                            _p: 0,
+                            q_stride: 0,
                         },
                         top,
                         cs: g.rope_halves[..rope].iter().map(|h| 2 * h).sum(),
@@ -9560,27 +9560,27 @@ impl MetalPlan<'_> {
                     if g0 > j0 {
                         e.barrier();
                     }
-                    for j in g0..g1 {
-                        let mut p = *p;
-                        p.nb = ((pos + j + 1) / r) as u32;
-                        e.pipe(*pipe);
-                        e.buf(arena, *q + j * sq, 0);
-                        e.buf(kvb[*kv].1, 0, 1);
-                        e.buf(consts, *w, 2);
-                        e.buf(arena, *scores + (j - g0) * ss, 3);
-                        e.bytes(&p, 4);
-                        e.buf(arena, cs + j * 2 * p.half_rot as usize * 4, 5);
-                        e.dispatch_flat(p.nb as usize, 1, 256);
-                    }
+                    // One row of threadgroups per token. Each row sees
+                    // only the complete blocks at that token's position.
+                    // The kernels use the final row's padded length as
+                    // their stride, bounded by ss for the whole pass.
+                    let mut p = *p;
+                    p.pos = (pos + g0) as u32;
+                    p.q_stride = (sq / 4) as u32;
+                    e.pipe(*pipe);
+                    e.buf(arena, *q + g0 * sq, 0);
+                    e.buf(kvb[*kv].1, 0, 1);
+                    e.buf(consts, *w, 2);
+                    e.buf(arena, *scores, 3);
+                    e.bytes(&p, 4);
+                    e.buf(arena, cs + g0 * 2 * p.half_rot as usize * 4, 5);
+                    e.dispatch_flat((pos + g1) / r, g1 - g0, 256);
                     e.barrier();
-                    for j in g0..g1 {
-                        let nb = (pos + j + 1) / r;
-                        e.pipe(topk);
-                        e.buf(arena, *scores + (j - g0) * ss, 0);
-                        e.buf(arena, sel + j * sl, 1);
-                        e.bytes(&[nb as u32, *top as u32, r as u32, (pos + j) as u32], 2);
-                        e.dispatch((1, 1), e.fit(1024, 32));
-                    }
+                    e.pipe(topk);
+                    e.buf(arena, *scores, 0);
+                    e.buf(arena, sel + g0 * sl, 1);
+                    e.bytes(&[(sl / 4) as u32, *top as u32, r as u32, p.pos], 2);
+                    e.dispatch((1, g1 - g0), e.fit(1024, 32));
                     g0 = g1;
                 }
             }
@@ -11541,7 +11541,7 @@ impl MetalPlan<'_> {
                 let nb = (pos + 1) / p.r as usize;
                 if nb > *top {
                     let mut p = *p;
-                    p.nb = nb as u32;
+                    p.pos = pos as u32;
                     e.pipe(*pipe);
                     e.buf(arena, *q, 0);
                     e.buf(kvb[*kv].1, 0, 1);
@@ -11560,7 +11560,7 @@ impl MetalPlan<'_> {
                     e.pipe(*pipe);
                     e.buf(arena, *scores, 0);
                     e.buf(arena, *sel, 1);
-                    e.bytes(&[nb as u32, *top as u32, *r as u32, pos as u32], 2);
+                    e.bytes(&[0, *top as u32, *r as u32, pos as u32], 2);
                     e.dispatch((1, 1), e.fit(1024, 32));
                 }
             }
@@ -12022,7 +12022,7 @@ impl MetalPlan<'_> {
                     }
                     for (s, &j) in rows.iter().enumerate() {
                         let mut p = *p;
-                        p.nb = nb(j) as u32;
+                        p.pos = poss[j] as u32;
                         e.pipe(*pipe);
                         e.buf(arena, *q + j * sq, 0);
                         e.buf(kvbs[j][*kv].1, 0, 1);
@@ -12037,7 +12037,7 @@ impl MetalPlan<'_> {
                         e.pipe(topk);
                         e.buf(arena, *scores + s * ss, 0);
                         e.buf(arena, sel + j * sl, 1);
-                        e.bytes(&[nb(j) as u32, *top as u32, r as u32, poss[j] as u32], 2);
+                        e.bytes(&[0, *top as u32, r as u32, poss[j] as u32], 2);
                         e.dispatch((1, 1), e.fit(1024, 32));
                     }
                 }

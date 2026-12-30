@@ -3423,7 +3423,9 @@ mod qsa_gpu_tests {
         g.head_from = g.ops.len();
         let plan = be.decode_plan(&g).expect("QSA plan");
         // Cached positions: random raw keys; the pooled key of block b is one of 40 vectors.
-        let start = 8003;
+        // Cross a score-row padding boundary at 2,048 complete blocks.
+        let start = 8189;
+        let t = 9;
         let distinct: Vec<Vec<f32>> = (0..40).map(|_| (0..d).map(|_| lcg(&mut seed)).collect()).collect();
         let mut cache = LayerCache::new(1, d);
         for p in 0..start {
@@ -3441,11 +3443,21 @@ mod qsa_gpu_tests {
         };
         let mut slot = Slot::default();
         let mut ties = 0;
-        for pos in start..start + 4 {
+        let mut batched_cache = cache.clone();
+        let mut inputs = Vec::new();
+        let mut ropes = vec![0f32; t * 4 * half];
+        let mut expected = Vec::new();
+        for pos in start..start + t {
             let x: Vec<f32> = (0..nh * d + d).map(|_| lcg(&mut seed)).collect();
             let (c0, s0) = angles(pos);
             let (c1, s1) = angles((pos + 1).saturating_sub(r));
             let cs: Vec<f32> = [c0.clone(), s0.clone(), c1.clone(), s1.clone()].concat();
+            inputs.extend_from_slice(&x);
+            let i = (pos - start) * 2 * half;
+            for (table, pair) in cs.chunks_exact(2 * half).enumerate() {
+                let off = table * t * 2 * half + i;
+                ropes[off..off + 2 * half].copy_from_slice(pair);
+            }
             let mut hidden = [0f32; 1];
             let mut got = vec![0f32; sel_n];
             let ok = plan.step(
@@ -3495,9 +3507,37 @@ mod qsa_gpu_tests {
             // The boundary inside a tie: a block left out scores as the last one kept.
             let kept: std::collections::HashSet<u32> = want.iter().map(|p| p / r as u32).filter(|&b| (b as usize) < nb).collect();
             let low = kept.iter().map(|&b| sc[b as usize]).fold(f32::INFINITY, f32::min);
+            expected.push(want);
             ties += (0..nb).filter(|b| !kept.contains(&(*b as u32)) && sc[*b] == low).count();
         }
         assert!(ties > 0, "no tie at the budget boundary");
+        // In one pass the queries share a grid, with different numbers
+        // of visible blocks and different tails. The query stride also
+        // includes the key, and the selection stride includes padding.
+        let batch = be.decode_plan_multi(&g, t).expect("multi-row QSA plan");
+        let mut got = vec![0f32; t * sel_n];
+        assert!(batch.step(
+            &mut Slot::default(),
+            Step {
+                pos: start,
+                t,
+                rope_cs: &ropes,
+                x: &inputs,
+                x2: &[],
+                kv: &mut [&mut batched_cache],
+                states: &mut [],
+                hidden: &mut vec![0.; t],
+                logits: None,
+                params: None,
+                capture: Some(&mut got),
+                scratch: false,
+                states_kept: false,
+            },
+        ));
+        for (i, want) in expected.iter().enumerate() {
+            let row = &got[i * sel_n..i * sel_n + want.len()];
+            assert!(row.iter().map(|v| v.to_bits()).eq(want.iter().copied()), "batch row {i}");
+        }
     }
 }
 

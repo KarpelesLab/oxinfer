@@ -69,19 +69,31 @@ kernel void dec_qsa_key(device const float* k [[buffer(0)]], device float* kc [[
     }
 }
 
-struct QSP { uint nh; uint d; uint half_rot; uint nb; uint r; float eps; float scale; uint _p; };
+// The last token has the longest score row. Both grids pad that
+// length to a multiple of 64 floats as in MetalPlan::encode_multi.
+inline uint qsa_stride(uint pos, uint rows, uint r) {
+    return (((pos + rows) / r) + 63u) & ~63u;
+}
+struct QSP { uint nh; uint d; uint half_rot; uint pos; uint r; float eps; float scale; uint q_stride; };
 // Block scores of one token: every threadgroup norms and rotates the queries (thread h < nh sums
 // head h's squares), then thread b scores block b against its pooled key (value row b r + r - 1):
 // per head the 8-accumulator dot of `crate::kernels::dot`, relu, summed over the heads, scaled.
 kernel void dec_qsa_score(device const float* q [[buffer(0)]], device const float* vc [[buffer(1)]], device const float* w [[buffer(2)]],
-                          device float* sc [[buffer(3)]], constant QSP& p [[buffer(4)]], constant float* cs [[buffer(5)]],
-                          uint g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                          uint nt [[threads_per_threadgroup]]) {
+                          device float* sc [[buffer(3)]], constant QSP& p [[buffer(4)]], device const float* cs [[buffer(5)]],
+                          uint2 g [[threadgroup_position_in_grid]], uint2 grid [[threadgroups_per_grid]],
+                          uint tid [[thread_index_in_threadgroup]],
+                          uint2 tgsize [[threads_per_threadgroup]]) {
 #pragma clang fp contract(off)
+    const uint nt = tgsize.x;
     threadgroup float tmp[1024];
     threadgroup float qn[1024];
     threadgroup float qr[8];
+    uint nb = (p.pos + g.y + 1u) / p.r;
+    if (g.x * nt >= nb) return;
     uint d = p.d, n = p.nh * d, hr = p.half_rot;
+    q += (ulong)g.y * p.q_stride;
+    cs += (ulong)g.y * 2u * hr;
+    sc += (ulong)g.y * qsa_stride(p.pos, grid.y, p.r);
     if (tid < p.nh) {
         float ss = 0.f;
         for (uint a = 0; a < d; a++) {
@@ -105,8 +117,8 @@ kernel void dec_qsa_score(device const float* q [[buffer(0)]], device const floa
         qn[i] = v;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint b = g * nt + tid;
-    if (b >= p.nb) return;
+    uint b = g.x * nt + tid;
+    if (b >= nb) return;
     device const float* kb = vc + ((ulong)b * p.r + p.r - 1) * d;
     float s = -0.0f;
     for (uint h = 0; h < p.nh; h++) {
@@ -127,19 +139,24 @@ inline uint qsa_order(float s) {
     if (b == 0x80000000u) b = 0;
     return (b & 0x80000000u) != 0 ? ~b : (b | 0x80000000u);
 }
-struct QTP { uint nb; uint top; uint r; uint pos; };
+struct QTP { uint stride; uint top; uint r; uint pos; };
 // The top blocks of nb scores, ties to the lower block (the CPU path's order), one threadgroup: a
 // radix select (8 bits a pass) finds T, the key of the top-th best block and how many blocks keyed T
 // are taken (`need`, the lowest ones); thread t then takes from its chunk of blocks those keyed above
 // T, and those keyed T while fewer than `need` blocks before took one. The positions go out in
 // block order, `r` per block, then the incomplete tail up to pos.
 kernel void dec_qsa_topk(device const float* sc [[buffer(0)]], device uint* sel [[buffer(1)]], constant QTP& p [[buffer(2)]],
-                         uint tid [[thread_index_in_threadgroup]], uint nt [[threads_per_threadgroup]],
+                         uint2 g [[threadgroup_position_in_grid]], uint2 grid [[threadgroups_per_grid]],
+                         uint tid [[thread_index_in_threadgroup]], uint2 tgsize [[threads_per_threadgroup]],
                          uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint nt = tgsize.x;
     threadgroup atomic_uint hist[256];
     threadgroup uint sh[2];
     threadgroup uint tot[2][32];
-    uint nb = p.nb;
+    uint pos = p.pos + g.y;
+    uint nb = (pos + 1u) / p.r;
+    sc += (ulong)g.y * qsa_stride(p.pos, grid.y, p.r);
+    sel += (ulong)g.y * p.stride;
     uint prefix = 0, mask = 0, need = p.top;
     for (int shift = 24; shift >= 0; shift -= 8) {
         for (uint i = tid; i < 256; i += nt) atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
@@ -149,16 +166,20 @@ kernel void dec_qsa_topk(device const float* sc [[buffer(0)]], device uint* sel 
             if ((k & mask) == prefix) atomic_fetch_add_explicit(&hist[(k >> shift) & 255u], 1u, memory_order_relaxed);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid == 0) {
+        // Count 32 digits at a time from high to low. Exactly one
+        // lane owns the interval containing the requested rank.
+        if (sg == 0) {
             uint acc = 0;
-            for (int dg = 255; dg >= 0; dg--) {
-                uint c = atomic_load_explicit(&hist[dg], memory_order_relaxed);
-                if (acc + c >= need) {
-                    sh[0] = prefix | (uint(dg) << shift);
-                    sh[1] = need - acc;
-                    break;
+            for (int base = 255; base >= 0; base -= 32) {
+                uint dg = uint(base) - lane;
+                uint count = atomic_load_explicit(&hist[dg], memory_order_relaxed);
+                uint before = acc + simd_prefix_exclusive_sum(count);
+                if (before < need && before + count >= need) {
+                    sh[0] = prefix | (dg << shift);
+                    sh[1] = need - before;
                 }
-                acc += c;
+                acc += simd_sum(count);
+                if (acc >= need) break;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -182,10 +203,8 @@ kernel void dec_qsa_topk(device const float* sc [[buffer(0)]], device uint* sel 
         tot[1][sg] = ex + neq;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint s = 0; s < sg; s++) {
-        gx += tot[0][s];
-        ex += tot[1][s];
-    }
+    gx += simd_sum(lane < sg ? tot[0][lane] : 0u);
+    ex += simd_sum(lane < sg ? tot[1][lane] : 0u);
     uint o = gx + min(ex, need);
     uint er = ex;
     uint r = p.r;
@@ -199,7 +218,7 @@ kernel void dec_qsa_topk(device const float* sc [[buffer(0)]], device uint* sel 
         }
     }
     uint tail = nb * r;
-    for (uint q = tail + tid; q <= p.pos; q += nt) sel[p.top * r + q - tail] = q;
+    for (uint q = tail + tid; q <= pos; q += nt) sel[p.top * r + q - tail] = q;
 }
 
 // Prefill attention over a host KV cache (gpu.rs `AttnJob`, QSA-aware): grid (head groups, tokens);
