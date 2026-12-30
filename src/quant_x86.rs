@@ -370,6 +370,41 @@ pub(super) unsafe fn affine_scales<const MLX: bool>(
     super::affine_scales::<MLX>(&s[i..], &b[i..], half, &mut scales[i * repeat..], &mut offsets[i..], repeat);
 }
 
+/// Dense byte and nibble tables with BF16 affine pairs. Each iteration
+/// emits a whole vector without reading beyond the group.
+///
+/// # Safety
+/// AVX2. Each group has a multiple of 16 codes at 4 or 8 bits.
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn mlx_lookup([w, scales, biases]: [&[u8]; 3], group: usize, bits: usize, r: usize, out: &mut [f32]) {
+    let n = out.len();
+    let bytes = group * bits / 8;
+    let base = r * (n / group);
+    let scale = |d: &[u8], g: usize| crate::kernels::bf16_to_f32(u16::from_le_bytes([d[g * 2], d[g * 2 + 1]]));
+    for (i, dst) in out.chunks_exact_mut(group).enumerate() {
+        let g = base + i;
+        let s = _mm256_set1_ps(scale(scales, g));
+        let b = _mm256_set1_ps(scale(biases, g));
+        let codes = &w[g * bytes..(g + 1) * bytes];
+        if bits == 8 {
+            for (o, v) in dst.as_chunks_mut::<8>().0.iter_mut().zip(codes.as_chunks::<8>().0) {
+                let q = _mm_loadl_epi64(v.as_ptr().cast());
+                let x = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(q));
+                _mm256_storeu_ps(o.as_mut_ptr(), _mm256_add_ps(_mm256_mul_ps(x, s), b));
+            }
+        } else {
+            for (o, v) in dst.as_chunks_mut::<16>().0.iter_mut().zip(codes.as_chunks::<8>().0) {
+                let q = _mm_loadl_epi64(v.as_ptr().cast());
+                let z = _mm_and_si128(_mm_unpacklo_epi8(q, _mm_srli_epi16::<4>(q)), _mm_set1_epi8(15));
+                for (j, c) in [(0, z), (8, _mm_srli_si128::<8>(z))] {
+                    let x = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(c));
+                    _mm256_storeu_ps(o.as_mut_ptr().add(j), _mm256_add_ps(_mm256_mul_ps(x, s), b));
+                }
+            }
+        }
+    }
+}
+
 /// # Safety
 /// AVX2. Input and output bounds are checked by q8_rows.
 #[target_feature(enable = "avx2")]

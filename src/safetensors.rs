@@ -36,6 +36,14 @@ pub struct MlxQuant {
     pub(crate) half: [bool; 2],
 }
 
+impl MlxQuant {
+    // The byte decoder handles individual bytes and paired nibbles.
+    // Other widths need a whole number of eight-code chunks.
+    pub(crate) fn byte_groups(self) -> bool {
+        self.bits == 8 || (self.bits == 4 && self.group.is_multiple_of(2)) || self.group.is_multiple_of(8)
+    }
+}
+
 /// MLX checkpoints (mlx-lm / mlx-vlm) name multimodal weights `language_model.model.*`,
 /// `vision_tower.*`, ...; the loaders use the transformers names `model.language_model.*`, ...
 fn mlx_canonical(n: &str) -> String {
@@ -82,20 +90,21 @@ fn floats_to_bf16(data: &[u8], f32_values: bool, dst: &mut [u16]) {
 /// Unpack MLX affine bytes straight into a matrix's BF16 storage. Large
 /// projections (especially the output head) split into independent groups
 /// of rows with no intermediate float matrix or per-row allocation.
-fn mlx8_bf16(w: &[u8], scales: &[u16], biases: &[u16], group: usize, half: [bool; 2], out: &mut [u16]) {
-    assert_eq!(out.len(), w.len());
+fn mlx_dense_bf16(w: &[u8], scales: &[u16], biases: &[u16], q: MlxQuant, out: &mut [u16]) {
+    let group = q.group;
+    let bytes = group * q.bits / 8;
+    assert!(q.byte_groups());
+    assert_eq!(w.len(), scales.len() * bytes);
     assert_eq!(out.len(), scales.len() * group);
     assert_eq!(biases.len(), scales.len());
     let groups_per_job = (128 * 1024 / group).max(1);
     let fill = |first: usize, dst: &mut [u16]| {
         for (g, y) in dst.chunks_exact_mut(group).enumerate() {
             let index = first + g;
-            let s = crate::quant::mlx_f32(scales[index], half[0]);
-            let b = crate::quant::mlx_f32(biases[index], half[1]);
-            let src = &w[index * group..(index + 1) * group];
-            for (v, &q) in y.iter_mut().zip(src) {
-                *v = half::bf16::from_f32(q as f32 * s + b).to_bits();
-            }
+            let s = crate::quant::mlx_f32(scales[index], q.half[0]);
+            let b = crate::quant::mlx_f32(biases[index], q.half[1]);
+            let src = &w[index * bytes..(index + 1) * bytes];
+            crate::quant::mlx_group(src, q.bits, s, b, y, |x| half::bf16::from_f32(x).to_bits());
         }
     };
     if scales.len() <= groups_per_job {
@@ -1802,8 +1811,8 @@ impl ModelFiles {
             );
             let (s, b) = (words::<u16>(&s), words::<u16>(&b));
             let mut out = PageVec::<u16>::zeroed(rows * cols);
-            if m.bits == 8 {
-                mlx8_bf16(&w, &s, &b, m.group, m.half, &mut out);
+            if m.byte_groups() {
+                mlx_dense_bf16(&w, &s, &b, m, &mut out);
             } else {
                 let w = words::<u32>(&w);
                 let (wpr, gpr) = (cols * m.bits / 32, cols / m.group);
@@ -2667,23 +2676,30 @@ mod tests {
     }
 
     #[test]
-    fn mlx8_direct_bf16_matches_reference_on_partial_jobs() {
-        for (groups, group) in [(7, 32), (2048, 64), (4103, 96)] {
-            let n = groups * group;
-            let w: Vec<_> = (0..n).map(|i| (i * 57) as u8).collect();
-            let codes: Vec<_> = w.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).collect();
-            let words = |seed| {
-                (0..groups)
-                    .map(|i| half::bf16::from_f32((i as f32 - seed) * 0.003).to_bits())
-                    .collect::<Vec<_>>()
-            };
-            let (s, b) = (words(1327.), words(4.));
-            let mut y = vec![0; n];
-            mlx8_bf16(&w, &s, &b, group, [false; 2], &mut y);
-            let mut reference = vec![0.; n];
-            crate::quant::mlx_dequant_row(&codes, &s, &b, 8, group, &mut reference);
-            for (&v, x) in y.iter().zip(reference) {
-                assert_eq!(v, half::bf16::from_f32(x).to_bits());
+    fn mlx_direct_bf16_matches_reference_on_partial_jobs() {
+        for bits in 1..=8 {
+            for (groups, group) in [(7, 32), (2048, 64), (4103, 96)] {
+                let n = groups * group;
+                let w: Vec<_> = (0..n * bits / 8).map(|i| (i * 57) as u8).collect();
+                let codes: Vec<_> = w.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).collect();
+                let words = |seed| {
+                    (0..groups)
+                        .map(|i| half::bf16::from_f32((i as f32 - seed) * 0.003).to_bits())
+                        .collect::<Vec<_>>()
+                };
+                let (s, b) = (words(1327.), words(4.));
+                let mut y = vec![0; n];
+                let q = MlxQuant {
+                    bits,
+                    group,
+                    ..Default::default()
+                };
+                mlx_dense_bf16(&w, &s, &b, q, &mut y);
+                let mut reference = vec![0.; n];
+                crate::quant::mlx_dequant_row(&codes, &s, &b, bits, group, &mut reference);
+                for (&v, x) in y.iter().zip(reference) {
+                    assert_eq!(v, half::bf16::from_f32(x).to_bits());
+                }
             }
         }
     }

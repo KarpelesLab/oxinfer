@@ -162,7 +162,7 @@ impl Writer {
                     let first = i * stride / group;
                     let last = first + codes.len() / group;
                     let dst = &mut self.dense[..codes.len()];
-                    super::mlx8_bf16(codes, &scales[first..last], &biases[first..last], group, q.half, dst);
+                    super::mlx_dense_bf16(codes, &scales[first..last], &biases[first..last], q, dst);
                     f.write_all(as_bytes(dst))?;
                 }
                 Self::finished(files, name);

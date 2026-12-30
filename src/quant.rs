@@ -309,6 +309,8 @@ impl QSrc for f32 {
 #[cfg(target_arch = "x86_64")]
 #[path = "quant_x86.rs"]
 mod x86;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use x86::mlx_lookup;
 
 #[cfg(target_arch = "x86_64")]
 trait WeightInput: QSrc + crate::kernels::simd::Load8 {}
@@ -1843,6 +1845,46 @@ fn affine_scales<const MLX: bool>(s: &[u16], b: &[u16], half: [bool; 2], scales:
         };
         slot.fill(d);
         offsets[i] = f32_to_bf16(o);
+    }
+}
+
+/// Read an affine group from bytes without alignment or padding.
+/// Eight adjacent codes always fit in exactly BITS bytes. A chunk can
+/// cross a 32-bit checkpoint word without needing a second word lookup.
+#[inline(always)]
+pub(crate) fn mlx_group<T>(codes: &[u8], bits: usize, s: f32, b: f32, out: &mut [T], cv: impl Fn(f32) -> T) {
+    #[inline(always)]
+    fn unpack<const BITS: usize, T>(codes: &[u8], s: f32, b: f32, out: &mut [T], cv: impl Fn(f32) -> T) {
+        let mask = (1u32 << BITS) - 1;
+        for (chunk, dst) in codes.as_chunks::<BITS>().0.iter().zip(out.as_chunks_mut::<8>().0) {
+            let mut bytes = [0u8; 8];
+            bytes[..BITS].copy_from_slice(chunk);
+            let q = u64::from_le_bytes(bytes);
+            for (j, o) in dst.iter_mut().enumerate() {
+                *o = cv(s * ((q >> (BITS * j)) as u32 & mask) as f32 + b);
+            }
+        }
+    }
+    debug_assert_eq!(codes.len() * 8, out.len() * bits);
+    match bits {
+        8 => {
+            for (o, &c) in out.iter_mut().zip(codes) {
+                *o = cv(s * c as f32 + b);
+            }
+        }
+        4 => {
+            for (pair, &c) in out.as_chunks_mut::<2>().0.iter_mut().zip(codes) {
+                pair[0] = cv(s * (c & 15) as f32 + b);
+                pair[1] = cv(s * (c >> 4) as f32 + b);
+            }
+        }
+        1 => unpack::<1, _>(codes, s, b, out, cv),
+        2 => unpack::<2, _>(codes, s, b, out, cv),
+        3 => unpack::<3, _>(codes, s, b, out, cv),
+        5 => unpack::<5, _>(codes, s, b, out, cv),
+        6 => unpack::<6, _>(codes, s, b, out, cv),
+        7 => unpack::<7, _>(codes, s, b, out, cv),
+        _ => unreachable!(),
     }
 }
 

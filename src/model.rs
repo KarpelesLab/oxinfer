@@ -187,27 +187,36 @@ impl<'a> Table<'a> {
         let [TablePart::Mem(w), TablePart::Mem(scales), TablePart::Mem(biases)] = parts else {
             return false;
         };
-        if q.bits != 8 && !(q.bits == 4 && q.group.is_multiple_of(2)) {
+        if !q.byte_groups() {
             return false;
         }
-        let n = out.len();
-        let bytes = q.group * q.bits / 8;
-        let base = r * (n / q.group);
-        let scale = |d: &[u8], g: usize, half| crate::quant::mlx_f32(u16::from_le_bytes([d[g * 2], d[g * 2 + 1]]), half);
-        for (i, dst) in out.chunks_exact_mut(q.group).enumerate() {
-            let g = base + i;
-            let (s, b) = (scale(scales, g, q.half[0]), scale(biases, g, q.half[1]));
-            let codes = &w[g * bytes..(g + 1) * bytes];
-            if q.bits == 8 {
-                for (x, &c) in dst.iter_mut().zip(codes) {
-                    *x = s * c as f32 + b;
-                }
-            } else {
-                for (pair, &c) in dst.as_chunks_mut::<2>().0.iter_mut().zip(codes) {
-                    pair[0] = s * (c & 15) as f32 + b;
-                    pair[1] = s * (c >> 4) as f32 + b;
-                }
+        // Specialize the two common BF16 layouts once per lookup.
+        // Dispatching on bit width per group costs more than loading
+        // a vector of adjacent bytes.
+        #[inline(always)]
+        fn read([w, scales, biases]: [&[u8]; 3], group: usize, bits: usize, half: [bool; 2], r: usize, out: &mut [f32]) {
+            let n = out.len();
+            let bytes = group * bits / 8;
+            let base = r * (n / group);
+            let scale = |d: &[u8], g: usize, half| crate::quant::mlx_f32(u16::from_le_bytes([d[g * 2], d[g * 2 + 1]]), half);
+            for (i, dst) in out.chunks_exact_mut(group).enumerate() {
+                let g = base + i;
+                let (s, b) = (scale(scales, g, half[0]), scale(biases, g, half[1]));
+                let codes = &w[g * bytes..(g + 1) * bytes];
+                crate::quant::mlx_group(codes, bits, s, b, dst, |x| x);
             }
+        }
+        let data = [*w, *scales, *biases];
+        #[cfg(target_arch = "x86_64")]
+        if !q.half.contains(&true) && matches!(q.bits, 4 | 8) && q.group.is_multiple_of(16) && crate::kernels::simd::avx2() {
+            // SAFETY: AVX2 checked, supported BF16 layout and whole vectors per group.
+            unsafe { crate::quant::mlx_lookup(data, q.group, q.bits, r, out) };
+            return true;
+        }
+        match (q.bits, q.half) {
+            (4, [false, false]) => read(data, q.group, 4, [false; 2], r, out),
+            (8, [false, false]) => read(data, q.group, 8, [false; 2], r, out),
+            _ => read(data, q.group, q.bits, q.half, r, out),
         }
         true
     }
@@ -5279,7 +5288,18 @@ mod tests {
     fn mlx_mapped_rows_match_word_decoder_and_report_all_spans() {
         use crate::safetensors::MlxQuant;
         let n = 256;
-        for (bits, group) in [(4, 64), (8, 32), (5, 128), (4, 1)] {
+        for (bits, group) in [
+            (1, 32),
+            (2, 64),
+            (3, 32),
+            (4, 64),
+            (5, 128),
+            (6, 64),
+            (7, 32),
+            (8, 32),
+            (4, 1),
+            (3, 4),
+        ] {
             let stride = n * bits / 8;
             let groups = n / group;
             let codes: Vec<_> = (0..1 + stride * 3).map(|i| (i * 113 + 42) as u8).collect();
