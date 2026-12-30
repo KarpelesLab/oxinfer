@@ -914,12 +914,23 @@ fn tiny_pack_decodes_on_cuda() {
     if std::env::var_os("OXINFER_LAMQ_CUDA_TEST").is_none() {
         return;
     }
-    // (A device cache of the fewest slots, as the pack's own: evictions.)
-    // SAFETY: an opt-in test, alone in its process.
-    unsafe {
-        std::env::set_var("OXINFER_LAMQ_GPU_CACHE_MB", "0");
-        std::env::set_var("OXINFER_LAMQ_GPU_PROMPT", "1");
-        std::env::set_var("OXINFER_LAMQ_GPU_DENSE", "1");
+    // A larger test selection can include CPU-only loads and other
+    // users of the routing counters. Install CUDA only in the child.
+    const CHILD: &str = "OXINFER_LAMQ_CUDA_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "lamq::tests::tiny_pack_decodes_on_cuda", "--nocapture"])
+            .env(CHILD, "1")
+            // The fewest slots possible, to exercise evictions.
+            .env("OXINFER_LAMQ_GPU_CACHE_MB", "0")
+            .env("OXINFER_LAMQ_GPU_PROMPT", "1")
+            .env("OXINFER_LAMQ_GPU_DENSE", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        eprintln!("{stdout}{}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && stdout.contains("1 passed"), "isolated CUDA test failed");
+        return;
     }
     if !crate::gpu::initialized() {
         let plat = crate::platform::detect();
