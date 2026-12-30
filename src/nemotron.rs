@@ -1703,7 +1703,7 @@ impl<'a> NemotronModel<'a> {
             }
             return;
         }
-        // Each expert's tokens gathered into one segment (padded to whole GEMM tiles), all
+        // Each expert's tokens gathered into one compact segment, all
         // experts as one grouped matmul per projection.
         let mut count = vec![0usize; ne];
         for r in &routes {
@@ -1713,8 +1713,7 @@ impl<'a> NemotronModel<'a> {
         }
         let mut segs = Vec::with_capacity(ne);
         let mut rows = 0;
-        for &n in &count {
-            let len = n.next_multiple_of(TN);
+        for &len in &count {
             segs.push((rows, len));
             rows += len;
         }
@@ -1736,9 +1735,7 @@ impl<'a> NemotronModel<'a> {
             .collect();
         let mut xs = vec![0f32; rows * h];
         for_chunks(&mut xs, h, true, |i, row| {
-            if src[i] != usize::MAX {
-                row.copy_from_slice(&x[src[i] * h..(src[i] + 1) * h]);
-            }
+            row.copy_from_slice(&x[src[i] * h..(src[i] + 1) * h]);
         });
         let ups: Vec<&Lin> = m.up.iter().collect();
         let mut a = vec![0f32; rows * mi];

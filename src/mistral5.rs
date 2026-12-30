@@ -3306,7 +3306,7 @@ impl<'a> Mistral5Model<'a> {
                 }
             }
         } else {
-            // Each expert's tokens gathered into one segment (padded to whole GEMM tiles), all
+            // Each expert's tokens gathered into one compact segment, all
             // experts as one grouped matmul per projection.
             let mut count = vec![0usize; ne];
             for r in &routes {
@@ -3331,7 +3331,7 @@ impl<'a> Mistral5Model<'a> {
             let mut segs = Vec::with_capacity(ne);
             let mut rows = 0;
             for (e, &n) in count.iter().enumerate() {
-                let len = if sparse(e) { 0 } else { n.next_multiple_of(TN) };
+                let len = if sparse(e) { 0 } else { n };
                 segs.push((rows, len));
                 rows += len;
             }
@@ -3354,9 +3354,7 @@ impl<'a> Mistral5Model<'a> {
                 .collect();
             let mut xs = vec![0f32; rows * l];
             for_chunks(&mut xs, l, true, |i, row| {
-                if src[i] != usize::MAX {
-                    row.copy_from_slice(&lat[src[i] * l..(src[i] + 1) * l]);
-                }
+                row.copy_from_slice(&lat[src[i] * l..(src[i] + 1) * l]);
             });
             // (A release's experts read in place: decoded beside the products.)
             let grouped = |which: usize, n_out: usize, n_in: usize, x: &[f32], y: &mut [f32]| {

@@ -516,14 +516,14 @@ fn one_pass(t: usize) -> bool {
 const HYBRID_LAYOUT_THREADS: usize = 16;
 
 /// Work items of a grouped matmul: `(job, row0, row1, token0, token1)`, row blocks of about
-/// `total_bytes / (8 * threads)` bytes and token chunks of at most 64 (whole TN tiles).
+/// `total_bytes / (8 * threads)` bytes and token chunks of at most 64 (a multiple of TN
+/// except the last chunk of each segment).
 fn grouped_blocks(segs: &[(usize, usize)], n_out: usize, row_bytes: usize, rq: usize, threads: usize) -> Vec<(u32, u32, u32, u32, u32)> {
     let total = segs.iter().filter(|s| s.1 > 0).count() * n_out * row_bytes;
     let target = (total / (threads * 8)).max(64 * 1024);
     let rows_per_block = (target / row_bytes).max(rq) / rq * rq;
     let mut blocks = Vec::new();
     for (j, &(s, len)) in segs.iter().enumerate() {
-        debug_assert!(s.is_multiple_of(TN) && len.is_multiple_of(TN));
         let mut c = s;
         while c < s + len {
             let c1 = (c + 64).min(s + len);
@@ -568,15 +568,17 @@ fn line_aligned_rows(y: *const f32, n_out: usize, rows: usize) -> Vec<usize> {
 /// Grouped matmuls over row segments of one input (MoE experts, each with the tokens routed to
 /// it): job `j` multiplies rows `segs[j].0 .. + segs[j].1` of `x` (`[_, n_in]`) by `ws[j]`
 /// (`[n_out, n_in]`) into the same rows of `y` (`[_, n_out]`), all in one parallel region.
-/// Segments start and end on multiples of TN tokens (pad them with zero rows).
+/// Segments are disjoint and may start and end on any row. Only the packed GEMM
+/// panels are padded, so an expert with one token does not need eight input or output rows.
 pub fn matmul_grouped(ws: &[&[u16]], segs: &[(usize, usize)], n_out: usize, n_in: usize, x: &[f32], y: &mut [f32]) {
     assert_eq!(ws.len(), segs.len());
     let rows = x.len() / n_in;
-    assert!(y.len() == rows * n_out && rows.is_multiple_of(TN));
+    assert!(x.len() == rows * n_in && y.len() == rows * n_out);
+    assert!(segs.iter().all(|&(s, len)| s <= rows && len <= rows - s));
     let _timer = prof::start(Cat::Matmul);
     prof::add_bytes(ws.iter().zip(segs).filter(|(_, s)| s.1 > 0).map(|(w, _)| w.len() * 2).sum());
     let blocks = grouped_blocks(segs, n_out, n_in * 2, 16, pool::threads());
-    let xt = pack_xt(x, rows, n_in);
+    let (xt, base) = pack_xt_grouped(x, segs, n_in);
     let yp = SendPtr(y.as_mut_ptr());
     pool::run(blocks.len(), &|b| {
         let (j, r0, r1, c0, c1) = blocks[b];
@@ -587,7 +589,7 @@ pub fn matmul_grouped(ws: &[&[u16]], segs: &[(usize, usize)], n_out: usize, n_in
                 n_out,
                 n_in,
                 &x[c0 * n_in..c1 * n_in],
-                Some(&xt[c0 / TN * n_in * TN..]),
+                Some(&xt[(base[j as usize] + c0 - segs[j as usize].0) * n_in..]),
                 c1 - c0,
                 r0 as usize,
                 r1 as usize,
@@ -602,7 +604,8 @@ pub fn matmul_quant_grouped<M: QMat>(ms: &[&M], segs: &[(usize, usize)], x: &[f3
     assert_eq!(ms.len(), segs.len());
     let (n_out, n_in) = (ms[0].n_out(), ms[0].n_in());
     let rows = x.len() / n_in;
-    assert!(y.len() == rows * n_out && rows.is_multiple_of(TN));
+    assert!(x.len() == rows * n_in && y.len() == rows * n_out);
+    assert!(segs.iter().all(|&(s, len)| s <= rows && len <= rows - s));
     let _timer = prof::start(Cat::Matmul);
     prof::add_bytes(ms.iter().zip(segs).filter(|(_, s)| s.1 > 0).map(|(m, _)| m.bytes()).sum());
     #[cfg(target_arch = "aarch64")]
@@ -696,7 +699,7 @@ pub fn matmul_quant_grouped<M: QMat>(ms: &[&M], segs: &[(usize, usize)], x: &[f3
         return;
     }
     // x86-64 with AVX-512 VNNI, the int8 GEMMs: each segment's tokens in int8 groups of 16 of their own
-    // (segments start on any multiple of TN), jobs of the int8 GEMM's rows and tokens within a
+    // (segments start on any row), jobs of the int8 GEMM's rows and tokens within a
     // segment; a segment's trailing zero rows (its padding) are skipped and get zeros.
     #[cfg(target_arch = "x86_64")]
     if let Some(np) = i8_planes().filter(|_| n_in.is_multiple_of(crate::quant::QBLOCK) && ms.iter().all(|m| m.i8_layout().is_some())) {
@@ -747,7 +750,7 @@ pub fn matmul_quant_grouped<M: QMat>(ms: &[&M], segs: &[(usize, usize)], x: &[f3
         });
         return;
     }
-    let xt = pack_xt(x, rows, n_in);
+    let (xt, base) = pack_xt_grouped(x, segs, n_in);
     let yp = SendPtr(y.as_mut_ptr());
     pool::run(blocks.len(), &|b| {
         let (j, r0, r1, c0, c1) = blocks[b];
@@ -756,7 +759,7 @@ pub fn matmul_quant_grouped<M: QMat>(ms: &[&M], segs: &[(usize, usize)], x: &[f3
             matmul_quant_block_prefill(
                 ms[j as usize],
                 &x[c0 * n_in..c1 * n_in],
-                &xt[c0 / TN * n_in * TN..],
+                &xt[(base[j as usize] + c0 - segs[j as usize].0) * n_in..],
                 c1 - c0,
                 r0 as usize,
                 r1 as usize,
@@ -783,21 +786,32 @@ pub const TN: usize = 8;
 
 /// Packs `x` ([t, n_in]) into token tiles of TN: `xt[tile][k][c] = x[tile*TN + c][k]`, zero padded.
 fn pack_xt(x: &[f32], t: usize, n_in: usize) -> Scratch {
-    let tiles = t.div_ceil(TN);
-    // (A reused buffer: every tile is written whole, the last one's padding as zeros.)
+    pack_panels(x, t.div_ceil(TN), n_in, |tile| (tile * TN, (t - tile * TN).min(TN)))
+}
+
+/// Each segment needs its own last panel. Return its starting row in the packed
+/// array; jobs start a multiple of TN rows from the beginning of their segment.
+fn pack_xt_grouped(x: &[f32], segs: &[(usize, usize)], n_in: usize) -> (Scratch, Vec<usize>) {
+    let mut panels = Vec::new();
+    let mut base = Vec::with_capacity(segs.len());
+    for &(s, len) in segs {
+        base.push(panels.len() * TN);
+        panels.extend((0..len).step_by(TN).map(|c| (s + c, (len - c).min(TN))));
+    }
+    let xt = pack_panels(x, panels.len(), n_in, |i| panels[i]);
+    (xt, base)
+}
+
+fn pack_panels(x: &[f32], tiles: usize, n_in: usize, panel: impl Fn(usize) -> (usize, usize) + Sync) -> Scratch {
+    // A reused buffer: every tile is written whole, its padding as zeros.
     let mut xt = Scratch::new(tiles * n_in * TN);
-    let p = SendPtr(xt.as_mut_ptr());
-    pool::run(tiles, &|tile| {
-        // SAFETY: each tile writes a disjoint range of `xt`.
-        let dst = unsafe { std::slice::from_raw_parts_mut(p.get().add(tile * n_in * TN), n_in * TN) };
-        if (tile + 1) * TN > t {
+    for_chunks(&mut xt, n_in * TN, true, |tile, dst| {
+        let (start, len) = panel(tile);
+        if len < TN {
             dst.fill(0.0);
         }
-        for c in 0..TN {
-            let tok = tile * TN + c;
-            if tok >= t {
-                break;
-            }
+        for c in 0..len {
+            let tok = start + c;
             let src = &x[tok * n_in..(tok + 1) * n_in];
             for k in 0..n_in {
                 dst[k * TN + c] = src[k];
@@ -5178,6 +5192,62 @@ mod tests {
         let mut y = vec![0f32; rows * n_out];
         matmul_quant_grouped(&q.iter().collect::<Vec<_>>(), &segs, &x, &mut y);
         check("grouped q4", &y, &want(&qf));
+    }
+
+    /// A segment starting or ending mid-panel must produce exactly the same real
+    /// rows as a full tile with explicit zero padding, including split jobs.
+    #[test]
+    fn compact_groups_match_padded_tiles() {
+        crate::pool::init(4);
+        let (n_in, n_out) = (256, 72);
+        let mut seed = 123u64;
+        let lengths: [usize; 9] = [1, 0, 2, 7, 8, 9, 16, 65, 3];
+        let mut x = Vec::new();
+        let mut xp = Vec::new();
+        let mut segs = Vec::new();
+        let mut padded = Vec::new();
+        for &len in &lengths {
+            let pad = len.next_multiple_of(TN);
+            segs.push((x.len() / n_in, len));
+            padded.push((xp.len() / n_in, pad));
+            let a: Vec<_> = (0..len * n_in).map(|_| lcg(&mut seed)).collect();
+            x.extend_from_slice(&a);
+            xp.extend_from_slice(&a);
+            xp.resize(xp.len() + (pad - len) * n_in, 0.0);
+        }
+        type Grouped<'a> = dyn Fn(&[(usize, usize)], &[f32], &mut [f32]) + 'a;
+        let compare = |f: &Grouped<'_>| {
+            let mut y = vec![f32::NAN; x.len() / n_in * n_out];
+            let mut yp = vec![f32::NAN; xp.len() / n_in * n_out];
+            f(&segs, &x, &mut y);
+            f(&padded, &xp, &mut yp);
+            for (&(s, len), &(sp, _)) in segs.iter().zip(&padded) {
+                assert_eq!(&y[s * n_out..(s + len) * n_out], &yp[sp * n_out..(sp + len) * n_out]);
+            }
+        };
+        let ws: Vec<Vec<u16>> = lengths
+            .iter()
+            .map(|_| (0..n_in * n_out).map(|_| half::bf16::from_f32(lcg(&mut seed)).to_bits()).collect())
+            .collect();
+        let w: Vec<_> = ws.iter().map(Vec::as_slice).collect();
+        compare(&|s, x, y| matmul_grouped(&w, s, n_out, n_in, x, y));
+        let q: Vec<_> = w.iter().map(|w| quantize_q4(w, n_out, n_in)).collect();
+        let ms: Vec<_> = q.iter().collect();
+        for g in [
+            PrefillGemm::F32,
+            PrefillGemm::Int8,
+            PrefillGemm::Int8x2,
+            PrefillGemm::Int8x3,
+            PrefillGemm::Sme,
+        ] {
+            ThreadSettings {
+                prefill_gemm: gemm_code(g),
+                ..ThreadSettings::current()
+            }
+            .run(|| {
+                compare(&|s, x, y| matmul_quant_grouped(&ms, s, x, y));
+            });
+        }
     }
 
     /// Grouped matmuls in a language model's prompt (`fast`: the int8 GEMM, beside SME where

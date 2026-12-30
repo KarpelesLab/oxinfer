@@ -1035,7 +1035,7 @@ impl<'a> Experts<'a> {
         if hook.is_none() && self.forward_device(x, t, h, routes, y) {
             return;
         }
-        // Prefill: gather each expert's tokens into one segment (padded to whole GEMM tiles) and
+        // Prefill: gather each expert's tokens into one compact segment and
         // run all experts as one grouped matmul.
         let ne = self.n_experts();
         let mut count = vec![0usize; ne];
@@ -1046,8 +1046,7 @@ impl<'a> Experts<'a> {
         }
         let mut segs = Vec::with_capacity(ne);
         let mut rows = 0;
-        for &c in &count {
-            let len = c.next_multiple_of(TN);
+        for &len in &count {
             segs.push((rows, len));
             rows += len;
         }
@@ -1073,11 +1072,7 @@ impl<'a> Experts<'a> {
         use crate::kernels::Scratch;
         let mut xs = Scratch::new(rows * h);
         for_chunks(&mut xs, h, true, |i, row| {
-            if src[i] != usize::MAX {
-                row.copy_from_slice(&x[src[i] * h..(src[i] + 1) * h]);
-            } else {
-                row.fill(0.0);
-            }
+            row.copy_from_slice(&x[src[i] * h..(src[i] + 1) * h]);
         });
         let mut a = Scratch::new(rows * mi);
         match &self.gate_up[0] {
