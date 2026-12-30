@@ -1735,21 +1735,6 @@ went up from pages of the mapped file not yet in the process's page table, at ab
 Qwen4's first 97-token prompt took 42.7 s, now 2.2 s (the 19.2 GB in 1.4 s), MiniCPM5's whole
 CLI run 16.4 s -> 2.2 s.
 
-On a DGX Spark the GPU can now copy GGUF experts from the mapped file into
-the plan's allocation in one kernel. CPU workers first fault the source pages
-in parallel. This skips up to four 32 MiB pinned staging buffers. It requires
-the GB10's access to host page tables, at least 32 MiB to upload and
-16-byte alignment for every source, destination and length. Other copies and
-`OXINFER_CUDA_GATHER=0` use the staging buffers.
-
-For Qwen4-35B-A3B UD-Q4_K_M, 30,720 expert matrices (19,216 MiB, including
-the allocation time) took a median 1.26 s with staging and 1.05 s with the
-GPU copy. The whole `parity_bench` process (64 prompt tokens and eight greedy
-steps) took 4.56 and 4.33 s respectively. These are five runs per setting
-with warm files and kernel caches on a GB10. Tokens and top 20 log
-probabilities for 64 greedy steps after 128, 512 and 2048 prompt tokens
-matched byte for byte.
-
 The other GGUF MoE families on the same card (192 threads, load averages 100-175; 128 greedy
 tokens, prompt lookup off, two prompts; `OXINFER_GPU_DECODE_CHECK=1` over 48 steps of each):
 

@@ -2420,8 +2420,6 @@ pub struct CudaBackend {
     /// other bits than the host once: [`Backend::index_scores`] declines from then on).
     index: std::sync::OnceLock<usize>,
     sparse: sparse::Sparse,
-    /// The copy kernel of [`Self::gather_weights`], compiled only for a large upload.
-    gather: std::sync::OnceLock<Option<usize>>,
     /// The greedy chains' kernels (`cuda_chain.cu`), compiled at their first use (None: they
     /// did not compile).
     chain: std::sync::OnceLock<Option<[usize; 15]>>,
@@ -2595,7 +2593,6 @@ impl CudaBackend {
             packed_why: Mutex::new(String::new()),
             index: std::sync::OnceLock::new(),
             sparse: Default::default(),
-            gather: Default::default(),
             chain: std::sync::OnceLock::new(),
             index_off: std::sync::atomic::AtomicBool::new(false),
             funcs,
@@ -3487,15 +3484,8 @@ impl CudaBackend {
                     return;
                 }
             }
-        } else {
-            let gathered = total >= UP_BUF
-                && self.sm == (12, 1)
-                && host_rows()
-                && std::env::var("OXINFER_CUDA_GATHER").map_or(true, |v| v != "0")
-                && self.gather_weights(&jobs);
-            if !gathered && !self.upload_many(&jobs) {
-                return;
-            }
+        } else if !self.upload_many(&jobs) {
+            return;
         }
         if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
             eprintln!(
@@ -3516,67 +3506,6 @@ impl CudaBackend {
             // Unreferenced until `upload_cached_key` takes it (count 0: as if just made).
             c.insert(key, (cw, 0, Some(block.clone())));
         }
-    }
-
-    /// On a GPU with access to host page tables ([`host_rows`]), gather a
-    /// GGUF expert bank straight into its device allocation. All sources
-    /// live until the copy completes and destinations are disjoint, as
-    /// for [`Self::upload_many`]. A single unaligned range declines the
-    /// entire list before launching the kernel.
-    fn gather_weights(&self, jobs: &[(u64, *const u8, usize)]) -> bool {
-        const SRC: &str = r#"
-            extern "C" __global__ void gather(const unsigned long long *spans) {
-                spans += 3 * blockIdx.x;
-                uint4 *dst = (uint4 *)spans[0];
-                const uint4 *src = (const uint4 *)spans[1];
-                unsigned n = (unsigned)spans[2] / 16;
-                #pragma unroll 4
-                for (unsigned j = threadIdx.x; j < n; j += 256) dst[j] = src[j];
-            }
-        "#;
-        // One block per span. Bound the work of any one block even if a
-        // large matrix occurs beside hundreds of small ones.
-        const PIECE: usize = 256 << 10;
-        let mut spans = Vec::with_capacity(jobs.len());
-        for &(d, s, n) in jobs {
-            if (d as usize | s as usize | n) & 15 != 0 {
-                return false;
-            }
-            for i in (0..n).step_by(PIECE) {
-                spans.push([d + i as u64, s as u64 + i as u64, (n - i).min(PIECE) as u64]);
-            }
-        }
-        if spans.is_empty() || spans.len() > (u32::MAX / 3) as usize {
-            return false;
-        }
-        let Some(f) = *self.gather.get_or_init(|| {
-            let module = self.cached_module(SRC, "gather-{sm}", "gather.cu").ok()?;
-            let mut f = std::ptr::null_mut();
-            // SAFETY: a module of this context and one of its kernel names.
-            (unsafe { self.cu.cuModuleGetFunction(&mut f, module, c"gather".as_ptr()) } == 0).then_some(f as usize)
-        }) else {
-            return false;
-        };
-        // Fill the process page tables before the GPU reads the mapped file.
-        // Each worker touches one span, including a last partial page.
-        crate::pool::run(spans.len(), &|i| {
-            let [_, s, n] = spans[i];
-            for page in (s >> 12)..=((s + n - 1) >> 12) {
-                // SAFETY: the first byte in the intersection of this page
-                // and a nonempty span of one of the live source slices.
-                unsafe { std::ptr::read_volatile((page << 12).max(s) as *const u8) };
-            }
-        });
-        let list = spans.as_ptr() as u64;
-        let ok = self.launch(
-            f as *mut c_void,
-            (spans.len() as u32, 1),
-            256,
-            &mut [&list as *const _ as *mut c_void],
-        );
-        // SAFETY: keep the spans and source pages live until the kernel is done.
-        let done = (unsafe { self.cu.cuCtxSynchronize() }) == 0;
-        done && ok
     }
 
     /// Copies `jobs` (device destination, host source, bytes) through the page-locked buffers:
@@ -7482,36 +7411,6 @@ mod tests {
         assert_eq!(run(&a), Some(want), "not read in place again once memory was given back");
         assert!(run(&b).is_some());
         be.unlock_inplace(&[(a.data.as_ptr() as usize, a.data.len()), (b.data.as_ptr() as usize, b.data.len())]);
-    }
-
-    /// Device gather preserves gaps, repeated sources and the partial
-    /// last block after a 256 KiB span. Misalignment declines the whole job.
-    #[test]
-    fn gather_aligned_uploads() {
-        let Some(be) = backend() else { return };
-        if !host_rows() || !be.bind() {
-            return;
-        }
-        let src: Vec<u128> = (0..16389).map(|i| 0x1234_5678_90ab_cdefu128 * (i + 1u128)).collect();
-        let mut want = vec![0u128; src.len() + 4];
-        let bytes = want.len() * 16;
-        let d = be.upload_bytes(want.as_ptr().cast(), bytes).unwrap();
-        let p = src.as_ptr().cast::<u8>();
-        let tail = d + (bytes - 16) as u64;
-        let span = (d + 16, p, src.len() * 16);
-        assert!(be.gather_weights(&[span, (tail, p, 16)]));
-        want[1..1 + src.len()].copy_from_slice(&src);
-        *want.last_mut().unwrap() = src[0];
-        // The first span would overwrite a gap if a prefix were copied.
-        let first = (d, src[1..].as_ptr().cast(), 16);
-        for bad in [(d + 1, p, 16), (tail, p.wrapping_add(1), 16), (tail, p, 15)] {
-            assert!(!be.gather_weights(&[first, bad]));
-        }
-        let mut got = vec![0u128; want.len()];
-        // SAFETY: both buffers cover bytes and the gather has completed.
-        assert_eq!(unsafe { be.cu.cuMemcpyDtoH_v2(got.as_mut_ptr().cast(), d, bytes) }, 0);
-        mem_free(&be.cu, d);
-        assert!(got == want);
     }
 
     /// The 2048 selected positions of a sparse Mistral 5 prompt on a
