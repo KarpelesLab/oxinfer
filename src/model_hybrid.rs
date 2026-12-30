@@ -561,62 +561,80 @@ impl Model<'_> {
     /// Up to seven columns keep one-token arithmetic even with BF16
     /// matrices. Balance wider batches across groups of at most seven.
     pub(super) fn glimmer_host_rows(&self, hy: Option<&Hybrid>, sess: &mut [&mut Session], tokens: &[u32]) -> Vec<Vec<f32>> {
-        let mut result = Vec::with_capacity(tokens.len());
-        let groups = tokens.len().div_ceil(7);
+        let (b, h) = (tokens.len(), self.cfg.hidden_size);
         let upto = hy.map_or(self.layers.len(), |p| p.from);
-        let mut start = 0;
-        for i in 0..groups {
-            let end = start + tokens.len() / groups + usize::from(i < tokens.len() % groups);
-            let (sessions, ids) = (&mut sess[start..end], &tokens[start..end]);
-            start = end;
-            let h = self.cfg.hidden_size;
-            let mut x = vec![0.; ids.len() * h];
-            for (&tok, row) in ids.iter().zip(x.chunks_mut(h)) {
+        let mut x = vec![0.; b * h];
+        let groups = b.div_ceil(7);
+        let hy = {
+            let _cpu = crate::gpu::cpu_scope(true);
+            let _planes = self.act_planes.map(|p| crate::quant::act_planes_scope_at_least(p.0));
+            let _gemm = crate::kernels::prompt_gemm_scope(self.prompt_gemm);
+            for (&tok, row) in tokens.iter().zip(x.chunks_mut(h)) {
                 self.embed.row(tok as usize, row);
             }
-            {
-                let _cpu = crate::gpu::cpu_scope(true);
-                let _planes = self.act_planes.map(|p| crate::quant::act_planes_scope_at_least(p.0));
-                let _gemm = crate::kernels::prompt_gemm_scope(self.prompt_gemm);
-                self.embed_in(&mut x);
-                let positions: Vec<_> = sessions.iter().map(|s| s.pos).collect();
+            self.embed_in(&mut x);
+            let mut ranges = Vec::with_capacity(groups);
+            let mut start = 0;
+            for i in 0..groups {
+                let end = start + b / groups + usize::from(i < b % groups);
+                let positions: Vec<_> = sess[start..end].iter().map(|s| s.pos).collect();
                 let sliding = crate::kernels::rope_tables(&positions, &self.inv_freq_sliding);
                 let full = crate::kernels::rope_tables(&positions, &self.inv_freq_full);
-                for (l, layer) in self.layers.iter().take(upto).enumerate() {
-                    let rope = if layer.sliding { &sliding } else { &full };
-                    self.layer_forward(l, layer, &mut x, ids.len(), None, sessions, rope, None, None);
+                ranges.push((start..end, sliding, full));
+                start = end;
+            }
+            for (l, layer) in self.layers.iter().take(upto).enumerate() {
+                for (r, sliding, full) in &ranges {
+                    let rope = if layer.sliding { sliding } else { full };
+                    self.layer_forward(
+                        l,
+                        layer,
+                        &mut x[r.start * h..r.end * h],
+                        r.len(),
+                        None,
+                        &mut sess[r.clone()],
+                        rope,
+                        None,
+                        None,
+                    );
                 }
             }
             let Some(hy) = hy else {
                 crate::kernels::rmsnorm_f32w_rows_inplace(&mut x, h, &self.final_norm, self.cfg.rms_norm_eps as f32);
-                for s in sessions {
+                for s in sess {
                     s.pos += 1;
                 }
-                let logits = self.logits(&x, ids.len());
-                result.extend(logits.chunks_exact(self.cfg.vocab_size).map(<[f32]>::to_vec));
-                continue;
-            };
-            // A multi-token plan can keep independent KV slots for the
-            // suffix, just as it does for a wholly device-resident model.
-            // If it cannot, finish each residual separately. Never replay
-            // the CPU layers, whose caches already contain this token.
-            if let Some(plan) = self.hybrid_multi_plan(hy.from, 8, crate::batch::fast_for(ids.len())) {
-                let _timer = crate::prof::start(crate::prof::Cat::Matmul);
-                if let Some(rows) = self.finish_device_rows(&*plan, hy.from, sessions, &x, &[]) {
-                    result.extend(rows);
-                    continue;
+                let mut result = Vec::with_capacity(b);
+                for (r, _, _) in ranges {
+                    let logits = self.logits(&x[r.start * h..r.end * h], r.len());
+                    result.extend(logits.chunks_exact(self.cfg.vocab_size).map(<[f32]>::to_vec));
                 }
+                return result;
+            };
+            hy
+        };
+        // Even when the CPU projections needed two passes, send all
+        // residuals together. Each row still has its own cache and slot.
+        if let Some(plan) = self.hybrid_multi_plan(hy.from, 8, crate::batch::fast_for(b)) {
+            let _timer = crate::prof::start(crate::prof::Cat::Matmul);
+            if let Some(rows) = self.finish_device_rows(&*plan, hy.from, sess, &x, &[]) {
+                return rows;
             }
-            for ((s, &tok), row) in sessions.iter_mut().zip(ids).zip(x.chunks(h)) {
+        }
+        // Never replay the CPU layers, whose caches already contain this
+        // token. The one-token plan can still run if the batched one failed.
+        sess.iter_mut()
+            .zip(tokens)
+            .zip(x.chunks_exact(h))
+            .map(|((s, &tok), row)| {
                 let (hidden, logits) = self.hybrid_finish(hy, s, tok, row, true);
-                result.push(if crate::batch::prompt_head::<Session>(s) {
+                if crate::batch::prompt_head::<Session>(s) {
                     self.logits_device(&hidden, 1)
                 } else {
                     logits.unwrap()
-                });
-            }
-        }
-        result
+                }
+            })
+            .collect()
     }
 
     fn hybrid_finish(&self, hy: &Hybrid, sess: &mut Session, tok: u32, x: &[f32], want_logits: bool) -> (Vec<f32>, Option<Vec<f32>>) {

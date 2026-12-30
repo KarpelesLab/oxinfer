@@ -29,7 +29,7 @@ fn check(path: &Path, split: bool) {
         let got = m.forward_batch(&mut refs, &ids);
         if split {
             let passes = oxinfer::gpu::device_passes().unwrap() - before.unwrap();
-            assert_eq!(passes, n.div_ceil(7) as u64, "{path:?}: {n} rows");
+            assert_eq!(passes, n.div_ceil(8) as u64, "{path:?}: {n} rows");
         }
         assert_eq!(got.len(), n);
         for (j, &tok) in ids.iter().enumerate() {

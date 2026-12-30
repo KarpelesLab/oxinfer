@@ -158,12 +158,15 @@ the prompt length to keep the first layers on CPU during a comparison.
 When several Glimmer sessions decode together, the CPU shares the work
 of reading each projection's weights across up to seven requests at a
 time. Each request keeps its own position and attention cache. On a split
-model the GPU still finishes one request at a time. Batching is automatic
-for ordinary decode. Streamed weights, interventions and captures keep
+model the GPU can process up to eight requests per pass. For eight
+requests the CPU works on two groups of four, then sends all eight
+residuals to the GPU together. Batching is automatic for ordinary decode.
+Streamed weights, interventions and captures keep
 the per-request path.
 
-On the mapped NVFP4 release, these are **total generated tokens per
-second** across the active requests. The split uses a Threadripper 9970X
+The first measurement compared serial decode with batching the CPU
+layers only. These are **total generated tokens per second** across the
+active requests on the mapped NVFP4 release. The split uses a Threadripper 9970X
 for the first 12 layers and an RTX 5080 for the last 40. Both runs use
 logical CPUs 0–11. Compare serial and batched within each device setup.
 The starting contexts differ between setups.
@@ -190,6 +193,19 @@ second run. Timings exclude prompt processing, sampling and HTTP.
 The first request's logits matched its solo run at all 360 steps.
 `tests/glimmer_host_rows.rs` checks every row against its own session
 at unequal positions on tiny BF16, NVFP4, INT4 and GGUF checkpoints.
+
+With GPU batching enabled too, we repeated the comparison against the
+CPU-only batching in `f1f7561e` on the same 12/40 split. This time we
+used 14 timed steps after two warmups and 137 tokens of initial context.
+The results are medians of three runs per version, reversing order for
+the second pair. The first row matched solo decode in all 288 checks.
+Other work on the host varied between runs, especially at two requests.
+
+| Requests | Batch CPU layers only | Batch CPU and CUDA layers |
+| ---: | ---: | ---: |
+| 2 | 15.9 | 17.1 |
+| 4 | 17.0 | 20.6 |
+| 8 | 17.6 | 26.5 |
 
 A separate server check used `--parallel 4 --prompt-cache none` with
 `mmap=1,draft=none,lookup=0` and the same device setups. Four different
