@@ -31,52 +31,6 @@
 #endif
 using namespace metal;
 
-// A group of eight codebook weights. Expert codes can begin at any
-// byte offset, including within a packed cold-cache slot.
-inline uint lq_word(device const uchar* p) {
-    return as_type<uint>(*(device const packed_uchar4*)p);
-}
-
-struct Codes { float4 a; float4 b; };
-template <typename TT>
-inline float4 lq_lookup(TT tab, uint4 i) {
-    return float4(tab[i.x], tab[i.y], tab[i.z], tab[i.w]);
-}
-
-template <typename TT>
-inline Codes lq_rtr(uint k, device const uchar* q, uint rb, uint g, TT tab) {
-    // The lowest 12-bit window is the group's last column. Eight
-    // windows span 12 + 7*k bits, at most five bytes. Near the end
-    // of a row, zero-extend without reading the next row.
-    uint remaining = (g + 1u) * k;
-    device const uchar* p = q + (rb - remaining);
-    uint lo;
-    if (remaining >= 4u) {
-        lo = lq_word(p);
-    } else {
-        lo = uint(p[0]);
-        if (remaining > 1u) lo |= uint(p[1]) << 8;
-        if (remaining > 2u) lo |= uint(p[2]) << 16;
-    }
-    uint next = remaining > 4u ? uint(p[4]) : 0u;
-    uint hi = (lo >> (4u * k)) | (next << (32u - 4u * k));
-    uint4 shifts = uint4(3u, 2u, 1u, 0u) * k;
-    return Codes{lq_lookup(tab, (uint4(hi) >> shifts) & 4095u),
-                 lq_lookup(tab, (uint4(lo) >> shifts) & 4095u)};
-}
-
-template <typename TT>
-inline Codes lq_lm(uint b, device const uchar* q, uint g, TT tab) {
-    // The group occupies b bytes (4 to 8), so its first and last
-    // words hold the first and last four indices respectively.
-    device const uchar* p = q + g * b;
-    uint lo = lq_word(p), hi = lq_word(p + b - 4u) >> (32u - 4u * b);
-    uint4 shifts = uint4(0u, 1u, 2u, 3u) * b;
-    uint mask = (1u << b) - 1u;
-    return Codes{lq_lookup(tab, (uint4(lo) >> shifts) & mask),
-                 lq_lookup(tab, (uint4(hi) >> shifts) & mask)};
-}
-
 inline uint lq_bits(uint k) { return k <= 4u ? k : k - 100u; }
 
 // Bytes of a row of n weights of kind k.
@@ -737,6 +691,21 @@ kernel void lq_hca2(device float* xw [[buffer(0)]], device const float* y [[buff
 
 // ---- The routed experts of a prompt pass (lamq_metal.rs `experts_prompt`): the (expert, token)
 // pairs of a layer grouped by expert, a descriptor per pair (the expert's, `XD`).
+// Share each token's eight inputs between two adjacent rows. Full
+// tiles have no count test in the inner loop.
+template <uint C>
+inline void lq_dot_pair(thread float (&acc)[2][8], thread const Codes (&w)[2],
+                        device const float* thread const (&xs)[8], uint g, uint cnt) {
+#pragma unroll
+    for (uint c = 0; c < C; c++) {
+        if (C < 8u && c >= cnt) break;
+        float4 a = lq_ld4(xs[c] + 8u * g), b = lq_ld4(xs[c] + 8u * g + 4u);
+#pragma unroll
+        for (uint j = 0; j < 2u; j++)
+            acc[j][c] += dot(w[j].a, a) + dot(w[j].b, b);
+    }
+}
+
 // out[p, r] = scale_r * (row r of side `side` (0 gate/up, 1 down) of pair p's expert . x of pair
 // p) for the pairs of a tile (up to 8 consecutive pairs of one expert: `tiles` holds the first
 // pair and the count): each row's codes decoded once for the tile's pairs. x of pair p: row
@@ -765,24 +734,31 @@ kernel void lq_pgemm(device const XD* xd [[buffer(0)]], device const float* tabs
         uint pc = p0 + min(c, cnt - 1u);
         xs[c] = x + (ulong)(p.by_pair != 0u ? pc : ptok[pc]) * n;
     }
-    for (uint j = 0; j < 4u; j++) {
-        uint r = (tg.x * OX_SG + sg) * 4u + j;
-        if (r >= p.n_out) break;
-        device const uchar* row = q + (ulong)r * rb;
-        float acc[8] = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+    uint start = (tg.x * OX_SG + sg) * 4u;
+    for (uint r0 = start; r0 < start + 4u; r0 += 2u) {
+        if (r0 >= p.n_out) break;
+        float acc[2][8] = {};
         for (uint g = lane; g < n / 8u; g += 32u) {
-            Codes decoded = k <= 4u ? lq_rtr(k, row, rb, g, (threadgroup const float*)tt)
-                                    : lq_lm(k - 100u, row, g, (threadgroup const float*)tt);
-            float4 wa = decoded.a, wb = decoded.b;
-            for (uint c = 0; c < 8u; c++) {
-                if (c >= cnt) break;
-                acc[c] += dot(wa, lq_ld4(xs[c] + 8u * g)) + dot(wb, lq_ld4(xs[c] + 8u * g + 4u));
+            Codes w[2];
+#pragma unroll
+            for (uint j = 0; j < 2u; j++) {
+                device const uchar* row = q + (ulong)min(r0 + j, p.n_out - 1u) * rb;
+                w[j] = k <= 4u ? lq_rtr(k, row, rb, g, (threadgroup const float*)tt)
+                              : lq_lm(k - 100u, row, g, (threadgroup const float*)tt);
             }
+            if (cnt == 8u) lq_dot_pair<8>(acc, w, xs, g, cnt);
+            else lq_dot_pair<7>(acc, w, xs, g, cnt);
         }
-        float s = lq_f16u(scl + 2ul * r);
-        for (uint c = 0; c < 8u; c++) {
-            float d = simd_sum(acc[c]);
-            if (lane == 0u && c < cnt) out[(ulong)(p0 + c) * p.n_out + r] = d * s;
+#pragma unroll
+        for (uint j = 0; j < 2u; j++) {
+            uint r = r0 + j;
+            if (r >= p.n_out) break;
+            float scale = lq_f16u(scl + 2ul * r);
+#pragma unroll
+            for (uint c = 0; c < 8u; c++) {
+                float d = simd_sum(acc[j][c]);
+                if (lane == 0u && c < cnt) out[(ulong)(p0 + c) * p.n_out + r] = d * scale;
+            }
         }
     }
 }

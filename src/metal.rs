@@ -156,6 +156,14 @@ inline void load(BfW w, uint row, uint b, thread float4* out) {
 // ---- GEMM ------------------------------------------------------------------------------------
 #define MMA(I, J) simdgroup_multiply_accumulate(c##I##J, a##I, b##J, c##I##J)
 #define ST(I, J) simdgroup_store(c##I##J, y + (ulong)(t0 + sc + J * 8) * p.n_out + o0 + sr + I * 8, p.n_out, ulong2(0, 0), true)
+// A thread writes 16 values. Expensive formats can decode just their
+// assigned half instead of assembling the complete 32-weight block.
+template <typename W>
+inline void load_half(W w, uint row, uint b, uint dhalf, threadgroup float4* wd) {
+    float4 wv[8];
+    load(w, row, b, wv);
+    wd[0] = wv[dhalf * 4]; wd[1] = wv[dhalf * 4 + 1]; wd[2] = wv[dhalf * 4 + 2]; wd[3] = wv[dhalf * 4 + 3];
+}
 template <typename W>
 inline void gemm_body(W w, device const float* x, device float* y, constant P& p, uint2 tg, uint tid, uint sg, threadgroup float* Ws) {
     uint o0 = tg.x * 64, t0 = tg.y * 64;
@@ -166,10 +174,8 @@ inline void gemm_body(W w, device const float* x, device float* y, constant P& p
     uint drow = tid / 2, dhalf = tid % 2;   // each thread dequantizes half a block of one row
     device const float* xs = x + (ulong)(t0 + sc) * p.n_in;
     for (uint b = 0; b < nblk; b++) {
-        float4 wv[8];
-        load(w, o0 + drow, b, wv);
         threadgroup float4* wd = (threadgroup float4*)(Ws + drow * LD + dhalf * 16);
-        wd[0] = wv[dhalf * 4]; wd[1] = wv[dhalf * 4 + 1]; wd[2] = wv[dhalf * 4 + 2]; wd[3] = wv[dhalf * 4 + 3];
+        load_half(w, o0 + drow, b, dhalf, wd);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 #pragma unroll
         for (uint k = 0; k < 32; k += 8) {
@@ -1175,45 +1181,18 @@ GG(Q2_0) GG(PQ2_0) GG(PTQ1_0)
 // trellis width (rtr1-4: weight c is the 12-bit window at bit (n - 1 - c) K of the row's
 // little-endian bit stream, zero past its end) or 100 + bits for the Lloyd-Max codes (lm4: low
 // nibble first; lm5: a bit stream from bit 0; lm6: four in three bytes; lm8: a byte each).
-template <uint K> struct LamqW { device const uchar* q; device const float* sc; device const float* tab; uint rb; uint n; };
-inline uint lq_rd3(device const uchar* r, uint o, uint rb) {
-    uint v = 0;
-    if (o < rb) v = uint(r[o]);
-    if (o + 1 < rb) v |= uint(r[o + 1]) << 8;
-    if (o + 2 < rb) v |= uint(r[o + 2]) << 16;
-    return v;
-}
-template <uint K> inline void load(LamqW<K> w, uint row, uint b, thread float4* out) {
+template <uint K> struct LamqW { device const uchar* q; device const float* sc; device const float* tab; uint rb; };
+template <uint K> inline void load_half(LamqW<K> w, uint row, uint b, uint dhalf, threadgroup float4* out) {
     device const uchar* r = w.q + (ulong)row * w.rb;
-    float v[32];
-    if (K <= 4) {
-        for (uint i = 0; i < 32; i++) {
-            uint bp = (w.n - 1 - (b * 32 + i)) * K;
-            v[i] = w.tab[(lq_rd3(r, bp >> 3, w.rb) >> (bp & 7)) & 4095u];
-        }
-    } else if (K == 108) {
-        for (uint i = 0; i < 32; i++) v[i] = w.tab[r[b * 32 + i]];
-    } else if (K == 104) {
-        for (uint i = 0; i < 16; i++) {
-            uint c = r[b * 16 + i];
-            v[2 * i] = w.tab[c & 15u];
-            v[2 * i + 1] = w.tab[c >> 4];
-        }
-    } else if (K == 106) {
-        for (uint j = 0; j < 8; j++) {
-            uint t = lq_rd3(r, b * 24 + 3 * j, w.rb);
-            for (uint q = 0; q < 4; q++) v[4 * j + q] = w.tab[(t >> (6 * q)) & 63u];
-        }
-    } else {
-        for (uint i = 0; i < 32; i++) {
-            uint bp = 5 * (b * 32 + i);
-            v[i] = w.tab[(lq_rd3(r, bp >> 3, w.rb) >> (bp & 7)) & 31u];
-        }
+    float scale = w.sc[row];
+    for (uint j = 0; j < 2; j++) {
+        uint g = 4 * b + 2 * dhalf + j;
+        Codes c = K <= 4 ? lq_rtr(K, r, w.rb, g, w.tab) : lq_lm(K - 100u, r, g, w.tab);
+        out[2 * j] = c.a * scale;
+        out[2 * j + 1] = c.b * scale;
     }
-    float s = w.sc[row];
-    for (uint i = 0; i < 8; i++) out[i] = float4(v[4 * i], v[4 * i + 1], v[4 * i + 2], v[4 * i + 3]) * s;
 }
-#define MK_LQ(K, BITS) LamqW<K>{ (device const uchar*)qb + p.w_off, (device const float*)sb + p.s_off, (device const float*)sb + p.s_off + p.n_out, p.n_in * BITS / 8, p.n_in }
+#define MK_LQ(K, BITS) LamqW<K>{ (device const uchar*)qb + p.w_off, (device const float*)sb + p.s_off, (device const float*)sb + p.s_off + p.n_out, p.n_in * BITS / 8 }
 #define MK_LQ_RTR1 MK_LQ(1, 1)
 #define MK_LQ_RTR2 MK_LQ(2, 2)
 #define MK_LQ_RTR3 MK_LQ(3, 3)
@@ -3057,7 +3036,11 @@ impl MetalBackend {
         // what the compiler takes (10.3 s of 13.4 s on an M3 Ultra for all 27 formats).
         // `OXINFER_METAL_LIBRARIES=one`: every format's in this library, as before.
         let one_library = std::env::var("OXINFER_METAL_LIBRARIES").as_deref() == Ok("one");
-        let head_src = format!("{SHADER_SRC}{}{GGUF_SHADER_SRC}", gguf_shader_tables());
+        let head_src = format!(
+            "{SHADER_SRC}{}{}{GGUF_SHADER_SRC}",
+            gguf_shader_tables(),
+            include_str!("lamq_codes.metal")
+        );
         let decode_src = if one_library {
             decode::shader_src()
         } else {

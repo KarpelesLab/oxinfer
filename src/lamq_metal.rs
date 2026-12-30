@@ -34,7 +34,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-const SRC: &str = include_str!("lamq_metal.metal");
+const SRC: &str = concat!(include_str!("lamq_codes.metal"), include_str!("lamq_metal.metal"));
 
 /// The plan's own kernels (`lq_*`).
 struct Pipes {

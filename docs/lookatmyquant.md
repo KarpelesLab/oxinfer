@@ -420,6 +420,33 @@ tokens after the first 128 tokens of `tools/bench/corpus.txt`. Both cache
 settings matched the earlier top-five log probabilities bit for bit over
 32 steps after the 128- and 512-token prompts.
 
+### Packed codes on Metal
+
+The dense prompt projections, expert projections and decode kernels share
+a reader for groups of eight codes. It reads unaligned bytes with 32-bit
+loads. At the end of a trellis row it supplies zeros for any missing
+bytes. Two threads split each dense block of 32 weights, decoding 16
+each. In a prompt's routed experts two adjacent rows share the input
+loads for up to eight tokens.
+
+On the M3 Ultra (96 GiB, `ci` profile) with the 3.5-10.6GB split, stock
+router and `--gpu-cache-mb all`, these are median prompt rates over two
+loads in opposite build order. Each load ran the first 128, 512 and
+1,024 raw tokens of `tools/bench/corpus.txt` twice, without a draft,
+lookup or prompt cache. All 32 greedy steps after each prompt matched
+the previous build's token IDs and top-five log probabilities bit for bit.
+
+| Prompt tokens | Before, tok/s | Packed reader and row sharing, tok/s |
+|---:|---:|---:|
+| 128 | 135.9 | 157.2 |
+| 512 | 233.8 | 257.1 |
+| 1,024 | 282.3 | 297.7 |
+
+With the packed reader alone, the same comparison over 128 greedy
+steps gave 57.0 and 57.2 tok/s after 128 and 512 prompt tokens, up from
+55.1 and 56.1. The pack's 22 Metal kernels also use the kernel cache.
+Compiling that library took 103 ms and loading it again took under 1 ms.
+
 ## Decoding on CUDA
 
 `src/lamq_cuda.rs` runs the same one-token graph with kernels of its own (`src/lamq_cuda.cu`:
