@@ -10690,6 +10690,40 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[test]
+    fn nemotron_streamed_sessions_resume_on_the_cpu() {
+        let dir = crate::testdir::path("nemotron-stream-resume");
+        crate::nemotron::tiny::write_engine_model(&dir, serde_json::json!({"torch_dtype": "bfloat16"}));
+        let path = dir.join("stream.oxsnap");
+        let mut o = cpu_options();
+        o.set("lookup", "0").unwrap();
+        o.set("stream", "on").unwrap();
+        o.set("stream_gpu", "on").unwrap();
+        let load = || {
+            let mut e = Engine::load(dir.to_str().unwrap(), &o).unwrap();
+            assert_eq!(e.info().device, "cpu");
+            assert!(e.streamer().unwrap().plan().part_bytes > 0);
+            e.config_mut().max_tokens = 7;
+            e.config_mut().logprobs = Some(16);
+            e
+        };
+        let next = |e: &mut Engine| e.complete(" And then?", &mut quiet).unwrap();
+        let (n, want) = {
+            let mut a = load();
+            a.complete("Counting the boats on the river.", &mut quiet).unwrap();
+            assert!(a.streamer().unwrap().stats().parts > 0);
+            a.save_session(&path).unwrap();
+            (a.context_len(), next(&mut a))
+        };
+        {
+            let mut b = load();
+            assert_eq!(b.load_session(&path).unwrap(), n);
+            assert!(steps(&want) == steps(&next(&mut b)));
+            assert!(b.streamer().unwrap().stats().parts > 0);
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// Two Nemotron-H models loaded with the same backend can name different devices in
     /// ModelInfo (the server's Status view and /v1/cluster).
     #[test]

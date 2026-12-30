@@ -472,8 +472,8 @@ fn usage() -> ! {
          \x20 --mtp-cost           with --mtp, pick each round's draft length (0 to --draft-tokens) from\n\
          \x20                      measured round times and acceptance (default; --no-mtp-cost: grow\n\
          \x20                      after a fully accepted round, shrink after a fully rejected one)\n\
-         \x20 --stream             stream weights from the mapped file (models larger than RAM; Qwen and\n\
-         \x20                      Gemma): a reader thread fetches the next layers while one computes\n\
+         \x20 --stream             stream mapped weights with read-ahead (models larger than RAM)\n\
+         \x20                      Nemotron-H text runs streamed passes on the CPU\n\
          \x20 --cache-budget-gb F  with --stream, page cache the model may use: a resident set of\n\
          \x20                      F - prefetch stays cached, the other layers are dropped after use\n\
          \x20 --memory-limit-gb F  the memory the model may use, as an iOS app's limit (to try a phone's\n\

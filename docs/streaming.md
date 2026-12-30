@@ -11,6 +11,11 @@ up to 8 times, then evenly spaced layers so the reader can work ahead while they
 every other unit is dropped from the cache right after use. The page cache then holds the
 resident set plus the window and nothing else, so each pass reads exactly the streamed bytes.
 
+[Nemotron-H text models](nemotron.md#streaming-weights) also support explicit
+`--stream` on the CPU. This includes Nemotron-Labs Cascade 3 in BF16,
+supported GGUFs and copies made with `--save-quantized`. The model reads
+only the experts selected for the current pass.
+
 Darwin details that decided the design (measured on an M5 Max): a clean file page only leaves
 the cache through `msync(MS_INVALIDATE)` (`madvise(MADV_DONTNEED / MADV_FREE)` leave it cached);
 `fcntl(F_RDADVISE)` and `pread` read at 13-14 GB/s while demand faults from compute threads

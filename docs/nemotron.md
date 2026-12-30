@@ -63,10 +63,34 @@ measured; the default follows NVIDIA's own stack.
 Not done: the multi-token prediction head (`mtp.*`, the `mtp-*` GGUF files: an attention block
 and a MoE block behind `eh_proj(enorm(embedding) | hnorm(hidden))`; transformers does not run it,
 NeMo Automodel's `nemotron_v3/mtp.py` and llama.cpp do, so there is a reference), expert groups
-and the MoE latent projection (no released checkpoint uses them), weight streaming (`--stream`),
+and the MoE latent projection (no released checkpoint uses them),
 and speculative decoding of any kind: verifying a draft means going back to an earlier position
 when it is refuted. Mamba states can only return to saved positions, so prompt-lookup rounds
 are off too.
+
+### Streaming weights
+
+Use `--stream` to read Nemotron-H text weights from a mapped checkpoint.
+Streamed passes run on the CPU even with `--stream-gpu on`. The engine and
+server use `stream=on` and report the model's device as `cpu`. Memory
+mapping alone keeps the usual device selection.
+
+```sh
+./target/release/oxinfer --model nvidia/Nemotron-Labs-Cascade-3-30B-A3B \
+  --stream --cache-budget-gb 8 --prompt "Is 91 a prime number?"
+./target/release/oxinfer --model nvidia/Nemotron-Labs-Cascade-3-30B-A3B \
+  --mmap --quant q4 --save-quantized cascade3-q4
+./target/release/oxinfer --model cascade3-q4 --stream --cache-budget-gb 5 --chat
+```
+
+Use the original BF16 weights, a supported GGUF, or a previously saved
+quantized copy. On-load quantization and the transposed expert stacks
+in NeMo speech checkpoints need separate storage and cannot stream in
+place. The [streamer](streaming.md) reads the dense projections, shared
+experts and output head in execution order. After routing, each layer
+requests the union of experts selected by the current prompt chunk or
+batch. Each expert's two projections share one cache entry. The recurrent
+state and attention caches stay in the session and are saved as usual.
 
 ### Session snapshots
 
