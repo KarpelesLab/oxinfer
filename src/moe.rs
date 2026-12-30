@@ -434,6 +434,20 @@ pub(crate) fn router_logits(router: &[f32], x: &[f32], h: usize, t: usize, logit
     });
 }
 
+/// Pack the comparison score and expert ID together. Selection and
+/// sorting now compare integers without chasing indices into a second
+/// array. The low word keeps ties in file order, also at the cutoff.
+fn top_experts(scores: impl ExactSizeIterator<Item = f32>, k: usize) -> Vec<usize> {
+    assert!(u32::try_from(scores.len()).is_ok(), "expert IDs must fit in u32");
+    let mut keys: Vec<u64> = scores.enumerate().map(|(i, s)| crate::sampler::score_id_key(s, i as u32)).collect();
+    if k < keys.len() {
+        keys.select_nth_unstable(k);
+        keys.truncate(k);
+    }
+    keys.sort_unstable();
+    keys.into_iter().map(|key| key as u32 as usize).collect()
+}
+
 /// Indices and renormalized weights of the top-k experts of one token (softmax over all experts,
 /// top k, divided by their sum: the same as a softmax over the k largest logits). Ties go to the
 /// lower index.
@@ -447,14 +461,7 @@ pub(crate) fn route_top_k(logits: &[f32], k: usize) -> Vec<(usize, f32)> {
 /// exponentials of the differences from the largest logit, summed in order (the chosen ones'
 /// in their order; all of them in index order).
 pub(crate) fn route_softmax(logits: &[f32], k: usize, renorm: bool) -> Vec<(usize, f32)> {
-    let mut idx: Vec<usize> = (0..logits.len()).collect();
-    // A strict total order: the k first after a selection, then sorted, are the full sort's.
-    let ord = |a: &usize, b: &usize| logits[*b].total_cmp(&logits[*a]).then(a.cmp(b));
-    if k < idx.len() {
-        idx.select_nth_unstable_by(k, ord);
-        idx.truncate(k);
-    }
-    idx.sort_by(ord);
+    let idx = top_experts(logits.iter().copied(), k);
     let m = logits[idx[0]];
     let e: Vec<f32> = idx.iter().map(|&i| (logits[i] - m).exp()).collect();
     let s: f32 = if renorm {
@@ -470,14 +477,7 @@ pub(crate) fn route_softmax(logits: &[f32], k: usize, renorm: bool) -> Vec<(usiz
 /// renormalized over the k, times `scale`. Sorted by selection score.
 pub(crate) fn route_sigmoid(logits: &[f32], bias: &[f32], k: usize, scale: f32) -> Vec<(usize, f32)> {
     let s: Vec<f32> = logits.iter().map(|&l| 1.0 / (1.0 + (-l).exp())).collect();
-    let choice: Vec<f32> = s.iter().zip(bias).map(|(s, b)| s + b).collect();
-    let mut idx: Vec<usize> = (0..logits.len()).collect();
-    let ord = |a: &usize, b: &usize| choice[*b].total_cmp(&choice[*a]).then(a.cmp(b));
-    if k < idx.len() {
-        idx.select_nth_unstable_by(k, ord);
-        idx.truncate(k);
-    }
-    idx.sort_by(ord);
+    let idx = top_experts(s.iter().zip(&bias[..s.len()]).map(|(s, b)| s + b), k);
     let sum: f32 = idx.iter().map(|&i| s[i]).sum();
     idx.into_iter().map(|i| (i, s[i] / sum * scale)).collect()
 }
@@ -1342,6 +1342,57 @@ mod tests {
     fn lcg(seed: &mut u64) -> f32 {
         *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         ((*seed >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
+    }
+
+    #[test]
+    fn expert_selection_matches_total_order_at_ties_and_extremes() {
+        let mut seed = 13u64;
+        let special = [
+            f32::NAN,
+            f32::INFINITY,
+            -0.0,
+            f32::NEG_INFINITY,
+            0.0,
+            -f32::NAN,
+            f32::from_bits(0x7fc0_1234),
+            -1.0,
+        ];
+        for n in [1, 16, 33, 128, 512, 1024] {
+            for round in 0..8 {
+                let scores: Vec<f32> = (0..n)
+                    .map(|i| match round {
+                        0 => 0.0,
+                        1 => special[i % special.len()],
+                        _ => (16.0 * lcg(&mut seed)).round(),
+                    })
+                    .collect();
+                let mut want: Vec<_> = (0..n).collect();
+                want.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+                for k in [0, 1, 6, 8, 10, 16, n, n + 1] {
+                    assert_eq!(top_experts(scores.iter().copied(), k), want[..k.min(n)]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sigmoid_routes_preserve_weight_bits_in_selection_order() {
+        let mut seed = 123u64;
+        for (n, k) in [(5, 5), (16, 4), (128, 8), (512, 10), (1024, 16)] {
+            let logits: Vec<f32> = (0..n).map(|_| (8.0 * lcg(&mut seed)).round()).collect();
+            let bias: Vec<f32> = (0..n).map(|_| (3.0 * lcg(&mut seed)).round() / 10.0).collect();
+            let scores: Vec<f32> = logits.iter().map(|&l| 1.0 / (1.0 + (-l).exp())).collect();
+            let mut ids: Vec<_> = (0..n).collect();
+            ids.sort_by(|&a, &b| (scores[b] + bias[b]).total_cmp(&(scores[a] + bias[a])));
+            ids.truncate(k);
+            let sum: f32 = ids.iter().map(|&i| scores[i]).sum();
+            let routes = route_sigmoid(&logits, &bias, k, 3.16);
+            assert_eq!(routes.len(), k);
+            for ((id, weight), i) in routes.into_iter().zip(ids) {
+                assert_eq!(id, i);
+                assert_eq!(weight.to_bits(), (scores[i] / sum * 3.16).to_bits());
+            }
+        }
     }
 
     /// Softmax routing picks the same experts either way; renormalized, their weights are the

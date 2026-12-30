@@ -899,7 +899,15 @@ fn top_tokens(logits: &[f32], k: usize) -> Vec<u32> {
 /// The high word orders by decreasing logit and the low word breaks
 /// ties by increasing token id, exactly as in `rank_cmp`.
 fn rank_key(logit: f32, id: u32) -> u64 {
-    let bits = if logit.is_nan() { f32::NEG_INFINITY } else { logit }.to_bits();
+    score_id_key(if logit.is_nan() { f32::NEG_INFINITY } else { logit }, id)
+}
+
+/// A key for decreasing `f32::total_cmp` order, then increasing ID.
+/// Expert routing keeps the total order even for NaNs. The sampler
+/// substitutes negative infinity before forming its keys.
+#[inline]
+pub(crate) fn score_id_key(score: f32, id: u32) -> u64 {
+    let bits = score.to_bits();
     // Ascending float order flips the sign bit of positive
     // values and every bit of negative values (including -0).
     let ascending = bits ^ (((bits as i32 >> 31) as u32) | 0x8000_0000);
