@@ -7,21 +7,50 @@ use super::{KVALUES_MXFP4, e8m0_half};
 use crate::kernels::simd;
 use std::arch::x86_64::*;
 
-/// One block of 32 weights, on AVX2. The scale is halved because the
-/// table holds twice each E2M1 value.
+/// Every pre-scaled E2M1 value has zeroes in its low 16 bits, including
+/// the subnormal values. Split the upper half into two byte tables so
+/// that two AVX2 shuffles produce 32 exact weights at a time.
+static BYTES: [[u8; 32]; 256] = {
+    let mut v = [[0u8; 32]; 256];
+    let mut s = 0;
+    while s < 256 {
+        let mut c = 0;
+        while c < 16 {
+            let bits = VALUES.0[s][c].to_bits();
+            assert!(bits & 0xffff == 0);
+            v[s][c] = (bits >> 16) as u8;
+            v[s][16 + c] = (bits >> 24) as u8;
+            c += 1;
+        }
+        s += 1;
+    }
+    v
+};
+
+/// One block of 32 weights, on AVX2.
 #[inline(always)]
 unsafe fn weights(p: &[u8; 16], s: u8) -> [__m256; 4] {
-    let tab = _mm_loadu_si128(KVALUES_MXFP4.as_ptr().cast());
-    let c = _mm_loadu_si128(p.as_ptr().cast());
-    let lo = _mm_shuffle_epi8(tab, _mm_and_si128(c, _mm_set1_epi8(15)));
-    let hi = _mm_shuffle_epi8(tab, _mm_and_si128(_mm_srli_epi16::<4>(c), _mm_set1_epi8(15)));
-    let v = [_mm_unpacklo_epi8(lo, hi), _mm_unpackhi_epi8(lo, hi)];
-    let d = _mm256_set1_ps(e8m0_half(s));
-    std::array::from_fn(|i| {
-        let h = v[i / 2];
-        let bytes = if i % 2 == 0 { h } else { _mm_srli_si128::<8>(h) };
-        _mm256_mul_ps(d, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(bytes)))
-    })
+    let table = BYTES[s as usize].as_ptr();
+    let lo = _mm256_broadcastsi128_si256(_mm_loadu_si128(table.cast()));
+    let hi = _mm256_broadcastsi128_si256(_mm_loadu_si128(table.add(16).cast()));
+    // Widen each pair to a word with one nibble in each byte.
+    let c = _mm256_cvtepu8_epi16(_mm_loadu_si128(p.as_ptr().cast()));
+    let codes = _mm256_and_si256(_mm256_or_si256(c, _mm256_slli_epi16::<4>(c)), _mm256_set1_epi8(15));
+    // The two 128-bit lanes unpack separately. Put even groups of
+    // four codes in the low lane and odd groups in the high lane.
+    let ix = _mm256_permutevar8x32_epi32(codes, _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7));
+    let l = _mm256_shuffle_epi8(lo, ix);
+    let h = _mm256_shuffle_epi8(hi, ix);
+    let a = _mm256_unpacklo_epi8(l, h);
+    let b = _mm256_unpackhi_epi8(l, h);
+    let z = _mm256_setzero_si256();
+    [
+        _mm256_unpacklo_epi16(z, a),
+        _mm256_unpackhi_epi16(z, a),
+        _mm256_unpacklo_epi16(z, b),
+        _mm256_unpackhi_epi16(z, b),
+    ]
+    .map(|x| _mm256_castsi256_ps(x))
 }
 
 /// The prompt GEMM unpacks whole rows, including slices of a row,
@@ -64,11 +93,16 @@ static VALUES: Values = {
 #[inline(always)]
 unsafe fn block(p: &[u8; 16], s: u8) -> [__m512; 2] {
     let table = _mm512_load_ps(VALUES.0[s as usize].as_ptr());
-    let c = _mm_loadu_si128(p.as_ptr().cast());
-    let hi = _mm_srli_epi16::<4>(c);
-    let x = _mm512_cvtepu8_epi32(_mm_unpacklo_epi8(c, hi));
-    let y = _mm512_cvtepu8_epi32(_mm_unpackhi_epi8(c, hi));
-    [_mm512_permutexvar_ps(x, table), _mm512_permutexvar_ps(y, table)]
+    // Each word holds eight codes. Broadcast two words at a time
+    // and shift each code into the low bits used by the lookup.
+    let c = _mm512_castsi128_si512(_mm_loadu_si128(p.as_ptr().cast()));
+    let shifts = _mm512_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28, 0, 4, 8, 12, 16, 20, 24, 28);
+    let half = |i, j| {
+        let words = _mm512_setr_epi32(i, i, i, i, i, i, i, i, j, j, j, j, j, j, j, j);
+        let ix = _mm512_srlv_epi32(_mm512_permutexvar_epi32(words, c), shifts);
+        _mm512_permutexvar_ps(ix, table)
+    };
+    [half(0, 1), half(2, 3)]
 }
 
 /// Expansion for the prompt GEMM.
