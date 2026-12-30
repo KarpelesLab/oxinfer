@@ -1,4 +1,4 @@
-//! Times one-token decode matmuls (random weights) the way a decode step streams them: a ring of
+//! Times decode matmuls (random weights) the way a decode step streams them: a ring of
 //! copies larger than the caches, cycled, so every call reads its weights from memory:
 //! `cargo run --release --example matvec_bench -- [TYPE] [THREADS,..] [N_OUTxN_IN,..] [MB]`
 //! (defaults Q8_0, 8 threads, Llama 3.2 1B's shapes, a 1 GB ring). Prints us per call and GB/s,
@@ -7,11 +7,13 @@
 //! read bandwidth for a given split). `X4=1`: the same ring interleaved four rows at a time
 //! (`oxinfer::ggml::repack`) too, timed alternately with the plain one. `Q8K=ab`: each with the
 //! K-quants' activations per 32 and per 256 (`oxinfer::quant::set_act_q8k`), alternated.
-//! `bf16` as TYPE: bf16 weights through `oxinfer::kernels::matmul_multi` (the kernels of bf16
-//! checkpoints; `ROWS=N` tokens at a time, default 1).
+//! Use `bf16`, `OXQ8` or `OXQ4` as TYPE for native checkpoint matrices.
+//! Set `ROWS=N` for N input tokens per call (default 1), e.g.
+//! `ROWS=4 cargo run --release --example matvec_bench -- OXQ4 1 4096x4096 128`.
+//! Bandwidth counts the matrix bytes once per call.
 
 use oxinfer::ggml::{GgmlType, GgufMatrix, random_blocks};
-use oxinfer::kernels::matmul_quant_multi;
+use oxinfer::kernels::{QMat, matmul_quant_multi};
 use std::time::Instant;
 
 fn main() -> anyhow::Result<()> {
@@ -28,19 +30,20 @@ fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|| "2048x2048,512x2048,8192x2048,2048x8192".into())
         .split(',')
         .map(|s| {
-            let (a, b) = s.split_once('x').expect("shape NOUTxNIN");
-            (a.parse().unwrap(), b.parse().unwrap())
+            let (a, b) = s.split_once('x').ok_or_else(|| anyhow::anyhow!("expected NOUTxNIN, got {s}"))?;
+            Ok((a.parse()?, b.parse()?))
         })
-        .collect();
+        .collect::<anyhow::Result<_>>()?;
     let ring_mb: usize = args.next().map_or(Ok(1024), |s| s.parse())?;
-    if kind_name == "bf16" {
-        return bf16(&threads, &shapes, ring_mb);
+    let t: usize = std::env::var("ROWS").map_or(Ok(1), |v| v.parse())?;
+    anyhow::ensure!(
+        t > 0 && ring_mb > 0 && threads.iter().all(|&v| v > 0),
+        "rows, ring and thread counts must be positive"
+    );
+    anyhow::ensure!(shapes.iter().all(|&(a, b)| a > 0 && b > 0), "matrix dimensions must be positive");
+    if kind_name.eq_ignore_ascii_case("bf16") {
+        return bf16(&threads, &shapes, ring_mb, t);
     }
-    let kind = GgmlType::ALL
-        .into_iter()
-        .chain([GgmlType::NVFP4])
-        .find(|k| k.name().eq_ignore_ascii_case(&kind_name))
-        .ok_or_else(|| anyhow::anyhow!("unknown type {kind_name}"))?;
     if std::env::var_os("STREAM").is_some() {
         // Plain streaming reads (sum of u64 words) over a 1 GB buffer, split among the threads.
         let buf: Vec<u64> = (0..(ring_mb << 17)).map(|i| i as u64).collect();
@@ -70,6 +73,12 @@ fn main() -> anyhow::Result<()> {
         }
         return Ok(());
     }
+    let native = kind_name.eq_ignore_ascii_case("OXQ8") || kind_name.eq_ignore_ascii_case("OXQ4");
+    let kind = GgmlType::ALL
+        .into_iter()
+        .chain([GgmlType::NVFP4])
+        .find(|k| k.name().eq_ignore_ascii_case(&kind_name));
+    anyhow::ensure!(native || kind.is_some(), "unknown type {kind_name}");
     for &th in &threads {
         oxinfer::pool::init(th);
         // Empty regions.
@@ -80,6 +89,20 @@ fn main() -> anyhow::Result<()> {
         }
         println!("{th} threads: empty region {:.2} us", t0.elapsed().as_secs_f64() * 1e6 / n as f64);
         for &(n_out, n_in) in &shapes {
+            if native {
+                anyhow::ensure!(
+                    n_in.is_multiple_of(oxinfer::quant::QBLOCK),
+                    "native widths must be multiples of {}",
+                    oxinfer::quant::QBLOCK
+                );
+                if kind_name.eq_ignore_ascii_case("OXQ4") {
+                    native_ring(&kind_name, n_out, n_in, ring_mb, t, oxinfer::quant::quantize_q4_f32);
+                } else {
+                    native_ring(&kind_name, n_out, n_in, ring_mb, t, oxinfer::quant::quantize_f32);
+                }
+                continue;
+            }
+            let kind = kind.unwrap();
             let mut seed = 1u64;
             let one = GgufMatrix::from_bytes(kind, &random_blocks(kind, n_out * n_in / kind.block_size(), &mut seed), n_out, n_in)?;
             let copies = (ring_mb << 20).div_ceil(one.bytes()).max(2);
@@ -89,8 +112,6 @@ fn main() -> anyhow::Result<()> {
                     GgufMatrix::from_bytes(kind, &random_blocks(kind, n_out * n_in / kind.block_size(), &mut s), n_out, n_in).unwrap()
                 })
                 .collect();
-            let x: Vec<f32> = (0..n_in).map(|i| ((i * 7919) % 2001) as f32 / 1000.0 - 1.0).collect();
-            let mut y = vec![0f32; n_out];
             let x4 = std::env::var("X4").is_ok_and(|v| v == "1") && oxinfer::ggml::can_interleave(kind, n_out, n_in);
             let ring4: Vec<GgufMatrix> = if x4 {
                 ring.iter().map(|m| m.to_interleaved().unwrap()).collect()
@@ -113,40 +134,66 @@ fn main() -> anyhow::Result<()> {
                 .iter()
                 .flat_map(|(name, r)| modes.iter().map(move |(q, s)| (format!("{name}{s}"), *r, *q)))
                 .collect();
-            for (_, r, q) in &rings {
-                oxinfer::quant::set_act_q8k(*q);
-                for m in r.iter() {
-                    matmul_quant_multi(&mut [(m, &mut y[..])], &x, 1);
-                }
-            }
-            let mut best = vec![f64::MAX; rings.len()];
-            for _ in 0..5 {
-                for (b, (_, r, q)) in best.iter_mut().zip(&rings) {
-                    oxinfer::quant::set_act_q8k(*q);
-                    let t0 = Instant::now();
-                    for m in r.iter() {
-                        matmul_quant_multi(&mut [(m, &mut y[..])], &x, 1);
-                    }
-                    *b = b.min(t0.elapsed().as_secs_f64() / copies as f64);
-                }
-            }
-            for (b, (name, _, _)) in best.iter().zip(&rings) {
-                println!(
-                    "  {kind_name} {name} {n_out}x{n_in} ({:.1} MB): {:7.1} us  {:6.1} GB/s",
-                    one.bytes() as f64 / 1e6,
-                    b * 1e6,
-                    one.bytes() as f64 / b / 1e9
-                );
-            }
+            time_rings(&kind_name, &rings, t);
         }
     }
     Ok(())
 }
 
+fn native_ring<M: QMat>(name: &str, n_out: usize, n_in: usize, ring_mb: usize, t: usize, make: fn(&[f32], usize, usize) -> M) {
+    let mut seed = 1u64;
+    let mut matrix = || {
+        let w: Vec<_> = (0..n_out * n_in)
+            .map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (seed >> 40) as f32 / 8_388_608.0 - 1.0
+            })
+            .collect();
+        make(&w, n_out, n_in)
+    };
+    let mut ring = vec![matrix()];
+    let copies = (ring_mb << 20).div_ceil(ring[0].bytes()).max(2);
+    ring.extend((1..copies).map(|_| matrix()));
+    time_rings(name, &[(String::new(), &ring, None)], t);
+}
+
+fn time_rings<M: QMat>(kind_name: &str, rings: &[(String, &[M], Option<bool>)], t: usize) {
+    let one = &rings[0].1[0];
+    let (n_out, n_in) = (one.n_out(), one.n_in());
+    let x: Vec<f32> = (0..t * n_in).map(|i| ((i * 7919) % 2001) as f32 / 1000.0 - 1.0).collect();
+    let mut y = vec![0f32; t * n_out];
+    let mut times = vec![[0.0; 5]; rings.len()];
+    for pass in 0..=5 {
+        for (measurements, (_, r, q)) in times.iter_mut().zip(rings) {
+            oxinfer::quant::set_act_q8k(*q);
+            let t0 = Instant::now();
+            for m in r.iter() {
+                matmul_quant_multi(&mut [(m, &mut y[..])], &x, t);
+            }
+            if pass > 0 {
+                measurements[pass - 1] = t0.elapsed().as_secs_f64() / r.len() as f64;
+            }
+        }
+    }
+    let rows = if t == 1 { String::new() } else { format!(" x{t}") };
+    for (measurements, (name, _, _)) in times.iter_mut().zip(rings) {
+        measurements.sort_by(f64::total_cmp);
+        let bytes = one.bytes() as f64;
+        let (best, med) = (measurements[0], measurements[2]);
+        println!(
+            "  {kind_name} {name} {n_out}x{n_in}{rows} ({:.1} MB): {:7.1} us  {:6.1} GB/s, median {:7.1} us {:6.1} GB/s",
+            bytes / 1e6,
+            best * 1e6,
+            bytes / best / 1e9,
+            med * 1e6,
+            bytes / med / 1e9
+        );
+    }
+}
+
 /// bf16 matrices through the native bf16 kernels, `ROWS` tokens per call: the best and the
 /// median of six passes over the ring.
-fn bf16(threads: &[usize], shapes: &[(usize, usize)], ring_mb: usize) -> anyhow::Result<()> {
-    let t: usize = std::env::var("ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+fn bf16(threads: &[usize], shapes: &[(usize, usize)], ring_mb: usize, t: usize) -> anyhow::Result<()> {
     for &th in threads {
         oxinfer::pool::init(th);
         for &(n_out, n_in) in shapes {
