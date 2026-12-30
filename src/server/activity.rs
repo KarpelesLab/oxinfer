@@ -910,6 +910,7 @@ pub(crate) fn kind_of(path: &str) -> Option<&'static str> {
         "/v1/detokenize" => "detokenize",
         "/v1/completions" => "completion",
         "/v1/embeddings" => "embedding",
+        "/v1/rerank" => "rerank",
         "/v1/perturbations" => "perturbation",
         "/v1/systemone" => "decision",
         "/v1/images/generations" | "/v1/images/edits" => "image",

@@ -1559,3 +1559,33 @@ fn hunyuan_world_offline_panorama_to_layered_scene() {
     assert!(!dir.join("bad.ply").exists());
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn rerank_scores_local_documents_as_json() {
+    let root = temp("rerank");
+    let model = root.join("tiny");
+    oxinfer::qwen::tiny::write_dense(&model, false).unwrap();
+    fs::write(model.join("modules.json"), r#"[{"type":"test.LogitScore"}]"#).unwrap();
+    let path = model.join("tokenizer.json");
+    let tokenizer = fs::read_to_string(&path)
+        .unwrap()
+        .replace("<tool_call>", "yes")
+        .replace("</tool_call>", "no");
+    fs::write(path, tokenizer).unwrap();
+    let args = ["--model", "tiny", "--device", "cpu", "-p", "answer"];
+    assert!(run(&root, &args, false).contains("--rerank"));
+    let out = Command::new(env!("CARGO_BIN_EXE_oxinfer"))
+        .current_dir(&root)
+        .args(["--offline", "--cache-dir", "cache"])
+        .args(args)
+        .args(["--rerank", "question", "--rank-instruction", "find answer", "--top-n", "1"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["results"][0]["index"], 0);
+    let score = value["results"][0]["relevance_score"].as_f64().unwrap();
+    assert!((0.0..=1.0).contains(&score));
+    assert!(value["usage"]["prompt_tokens"].as_u64().unwrap() > 100);
+    fs::remove_dir_all(root).unwrap();
+}

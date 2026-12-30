@@ -1562,7 +1562,9 @@ impl Api {
             return out;
         }
         let path = req.path.trim_end_matches('/');
-        let path = if path.starts_with("/v1/") || path == "/health" {
+        let path = if path == "/v2/rerank" {
+            "/v1/rerank".to_owned()
+        } else if path.starts_with("/v1/") || path == "/health" {
             path.to_string()
         } else {
             // Clients configured without the /v1 prefix.
@@ -1660,6 +1662,7 @@ impl Api {
                 | "/v1/detokenize"
                 | "/v1/completions"
                 | "/v1/embeddings"
+                | "/v1/rerank"
                 | "/v1/perturbations"
                 | "/v1/systemone"
                 | "/v1/images/generations"
@@ -2269,6 +2272,7 @@ impl Api {
             "/v1/tokenize" if post => openai::tokenize::encode(self, &json_body(req)?),
             "/v1/detokenize" if post => openai::tokenize::decode(self, &json_body(req)?),
             "/v1/completions" if post => openai::completions(self, &json_body(req)?),
+            "/v1/rerank" if post => openai::rerank::run(self, &json_body(req)?),
             "/v1/embeddings" if post => openai::embeddings(self, &json_body(req)?),
             "/v1/perturbations" if post => openai::perturbations(self, &json_body(req)?),
             "/v1/systemone" if post => systemone::systemone(self, &json_body(req)?),
@@ -2295,6 +2299,7 @@ impl Api {
             | "/v1/detokenize"
             | "/v1/completions"
             | "/v1/embeddings"
+            | "/v1/rerank"
             | "/v1/perturbations"
             | "/v1/systemone"
             | "/v1/images/generations"

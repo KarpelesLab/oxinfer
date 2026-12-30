@@ -255,6 +255,9 @@ struct Args {
     update: bool,
     force: bool,
     embed: bool,
+    rerank: Option<String>,
+    rank_instruction: Option<String>,
+    top_n: Option<usize>,
     prompt_name: Option<String>,
     similarity: bool,
     sparse: bool,
@@ -797,6 +800,10 @@ fn usage() -> ! {
          \x20                      tools/coreml_convert.py packages without recurrent state) | batch |\n\
          \x20                      pad (batch + padded last batch: fastest, not bit-exact) | single\n\
          \n\
+         retrieval (Qwen3-Reranker):\n\
+         \x20 --rerank QUERY       rank one document per stdin line, or one -p document, as JSON\n\
+         \x20 --rank-instruction S describe the retrieval task (default web search)\n\
+         \x20 --top-n N            number of ranked results to keep (default all)\n\
          embeddings (sentence-transformers models are detected; --embed forces it):\n\
          \x20 --embed              embed the prompt, or each stdin line: one JSON array per line\n\
          \x20 --prompt-name NAME   the model's prompt to prepend (e.g. query, document)\n\
@@ -1055,6 +1062,9 @@ fn parse_args() -> Result<Args> {
         update: false,
         force: false,
         embed: false,
+        rerank: None,
+        rank_instruction: None,
+        top_n: None,
         prompt_name: None,
         similarity: false,
         sparse: false,
@@ -1470,6 +1480,9 @@ fn parse_args() -> Result<Args> {
             }
             "--dump-logits" => a.dump_logits = Some(PathBuf::from(val()?)),
             "--embed" => a.embed = true,
+            "--rerank" => a.rerank = Some(val()?),
+            "--rank-instruction" => a.rank_instruction = Some(val()?),
+            "--top-n" => a.top_n = Some(val()?.parse()?),
             "--prompt-name" => a.prompt_name = Some(val()?),
             "--similarity" => a.similarity = true,
             "--sparse" => a.sparse = true,
@@ -2201,6 +2214,12 @@ fn cli() -> Result<()> {
     // explicit opt-out through dispatch so ordinary generation cannot turn it back on.
     let cache_off = matches!(args.prompt_cache.as_deref(), Some("" | "off" | "none" | "0"));
     let session = (args.prompt_cache.is_some() && !cache_off) || args.save_session.is_some() || args.load_session.is_some();
+    if args.rerank.is_none() && (args.top_n.is_some() || args.rank_instruction.is_some()) {
+        bail!("--top-n and --rank-instruction go with --rerank QUERY");
+    }
+    if args.rerank.is_some() && (args.embed || args.similarity || args.decide.is_some() || args.decide_json.is_some()) {
+        bail!("--rerank cannot be combined with embedding or decision mode");
+    }
     if session {
         if cache_off {
             args.prompt_cache = None;
@@ -2342,7 +2361,7 @@ fn cli() -> Result<()> {
     // (the default system prompt's, and the one a chat template writes itself), in every loop
     // below, those that render the conversation again at each turn included.
     let _date = oxinfer::clock::prompt_dated(oxinfer::clock::today());
-    if session {
+    if session || args.rerank.is_some() {
         return run_session(&args);
     }
     if args.doctor {
@@ -2376,6 +2395,7 @@ fn validate_session(args: &Args) -> Result<()> {
         (args.iv.make_direction.is_some(), "--make-direction"),
         (args.iv.capture.is_some(), "--capture-activations"),
         (args.embed || args.similarity, "--embed / --similarity"),
+        (args.rerank.is_some(), "--rerank"),
         (
             args.decide.is_some() || args.decide_json.is_some() || args.decision_from.is_some(),
             "--decide / --decide-json / --decision-from",
@@ -2485,6 +2505,23 @@ fn run_session(args: &Args) -> Result<()> {
     let mut e = Engine::load(&args.model.to_string_lossy(), &opts)?;
     if let Some(text) = &args.iv.calibrate_text {
         e.calibrate(text)?;
+    }
+    if let Some(query) = &args.rerank {
+        let docs = if let Some(p) = &args.prompt {
+            vec![p.clone()]
+        } else {
+            std::io::stdin().lock().lines().collect::<std::io::Result<Vec<_>>>()?
+        };
+        let documents = docs.iter().map(String::as_str).collect::<Vec<_>>();
+        let mut rank = oxinfer::rerank::RerankOptions::default();
+        rank.instruction = args.rank_instruction.as_deref();
+        rank.top_n = args.top_n;
+        let r = e.rerank(query, &documents, rank)?;
+        println!(
+            "{}",
+            serde_json::json!({"results":r.results,"usage":{"prompt_tokens":r.prompt_tokens,"total_tokens":r.prompt_tokens}})
+        );
+        return Ok(());
     }
     let info = e.info().clone();
     eprintln!(
@@ -2962,6 +2999,9 @@ fn run(mut args: Args) -> Result<()> {
         return gigaam_cli::run(&args);
         #[cfg(not(feature = "media"))]
         bail!("GigaAM from the command line needs the `media` feature (audio decoding)");
+    }
+    if oxinfer::rerank::is_reranker(&args.model) {
+        bail!("Qwen3-Reranker takes --rerank QUERY and documents on stdin, one per line");
     }
     if args.embed || oxinfer::embed::is_embedding_model(&args.model) {
         return run_embed(&args);

@@ -51,6 +51,7 @@ img = client.images.generate(model="sd", prompt="a lighthouse at dusk", size="51
 | `POST /v1/messages`, `/v1/messages/count_tokens` | chat | Anthropic's Messages API (Claude Code, the `anthropic` SDKs): see [below](#anthropic-messages-api) |
 | `POST /v1/tokenize`, `POST /v1/detokenize` | chat | [Inspect the tokenizer](#tokenization) for raw text, a chat prompt or token IDs |
 | `POST /v1/completions` | chat | raw continuations and fill-in-the-middle with `suffix`, `prompt` as text, texts or token ids, `echo`, `stop`, `stream` |
+| `POST /v1/rerank` | chat | [Rank documents](#document-reranking) for a query with Qwen3-Reranker |
 | `POST /v1/embeddings` | embedding | `encoding_format` float / base64, `dimensions` (Matryoshka); `prompt_name` (extension) |
 | `POST /v1/perturbations` | chat (CellGemma) | CellGemma's predicted expression response of a control cell to a perturbation: `decoder`, `perturbation` / `drug` / `knockdown`, `control` (a sample cell or a cell given in full), `temperature`, `top_k`, `top_p`, `seed`, `max_tokens`, `text` (decode a given output), `top`, `vectors`: see [CellGemma](cellgemma.md#server-library-c-api) |
 | `POST /v1/systemone` | chat (Clef-2) | the Jev / SystemOne decision request: `state`, `questions` (`choice`, `score`, `noul`), `images` / `videos` as URLs; the response's `answers` per question and `usage`: see [Clef-2](clef.md) |
@@ -103,6 +104,44 @@ one, each choice gets a distinct sampler state, including when `seed` is zero.
 Spoken replies, image progress and video jobs are described below; in the library they are
 `Api::handle` on their paths, in C `oxi_server_handle` (and the direct entry points named in each
 section).
+
+### Document reranking
+
+For a short list of search results, Qwen3-Reranker reads each document together with
+the query. The CLI takes one document per line on stdin or a single document with `-p`.
+
+```sh
+printf '%s\n' 'Paris is in France.' 'Tokyo is the capital of Japan.' |
+  oxinfer --model Qwen/Qwen3-Reranker-0.6B --rerank 'What is the capital of Japan?' --top-n 1
+
+oxinfer serve --model rank=Qwen/Qwen3-Reranker-0.6B
+```
+
+Send `POST /v1/rerank` (also `/rerank` or `/v2/rerank`) with a body like this one.
+
+```json
+{
+  "model": "rank",
+  "query": "What is the capital of Japan?",
+  "documents": ["Paris is in France.", {"text": "Tokyo is the capital of Japan.", "id": 42}],
+  "top_n": 1,
+  "return_documents": true
+}
+```
+
+The first result has `index` 1, the original zero-based position. Each `relevance_score`
+is the probability of “yes” among the model's “yes” and “no” answers. Scores are independent
+across documents. Results are sorted highest first, preserving input order on ties.
+`return_documents` adds a `document` object to each result, keeping any metadata.
+Only its `text` is scored. `usage.prompt_tokens` counts all pairs, including the template
+and documents outside `top_n`. By default all results are returned without documents.
+
+The server accepts 1 to 128 documents. Each full pair must fit `max_length` (default
+8192 tokens or the model's context if smaller). An overlong pair fails the request.
+Set `instruction` (CLI `--rank-instruction`) to describe a retrieval task other than web
+search. For Rust callers, see `Engine::rerank` and `oxinfer::rerank::RerankOptions`.
+Use the original model folder with its `modules.json` and tokenizer. The server loads
+it as a chat model and selects its scoring head for this endpoint.
 
 ### Spoken replies (LFM3-Omni, Haru)
 
@@ -2468,7 +2507,7 @@ from loopback addresses. Every user of the machine is local too.
 
 - Every inference endpoint: `POST /v1/chat/completions`, `/v1/responses`,
   `/v1/responses/input_tokens`, `/v1/messages`,
-  `/v1/messages/count_tokens`, `/v1/completions`, `/v1/embeddings`, `/v1/perturbations`, `/v1/systemone`,
+  `/v1/messages/count_tokens`, `/v1/completions`, `/v1/embeddings`, `/v1/rerank`, `/v1/perturbations`, `/v1/systemone`,
   `/v1/images/generations`, `/v1/images/edits`, `/v1/images/depth`, `/v1/audio/transcriptions`,
   `/v1/audio/translations`, `/v1/audio/speech`, `/v1/audio/isolations`, `/v1/ocr`, `/v1/videos`,
   `/v1/videos/generations`, `/v1/videos/depth`; `GET /v1/audio/voices`; the video jobs (`GET /v1/videos`, and `GET`,

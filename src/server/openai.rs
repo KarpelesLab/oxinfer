@@ -1,5 +1,6 @@
 //! Chat completions, Responses, Anthropic Messages, legacy completions and embeddings.
 
+pub(super) mod rerank;
 pub(super) mod responses;
 pub(super) mod tokenize;
 
@@ -2668,6 +2669,72 @@ mod tests {
         let b = request(&api, "/v1/completions", req, 200);
         assert_ne!(a["choices"][0]["logprobs"], a["choices"][1]["logprobs"]);
         assert_eq!(a["choices"], b["choices"]);
+    }
+
+    #[test]
+    fn rerank_sorts_by_relevance_keeps_ties_and_counts_all_pairs() {
+        let dir = TempDir::new("rerank");
+        crate::qwen::tiny::write_dense(&dir.0, false).unwrap();
+        let opts = format!(
+            "keys_dir=none; update_check=0; log=0; threads=2; model=m={},device=cpu,lookup=0",
+            dir.0.display()
+        );
+        let server = || Api::new(ServerOptions::from_pairs(&opts).unwrap()).unwrap();
+        let path = "/v1/rerank";
+        let base = json!({"model":"m","query":"A","documents":["A","A"]});
+        assert_eq!(request(&server(), path, base.clone(), 400)["error"]["param"], "model");
+        let modules = dir.0.join("modules.json");
+        std::fs::write(&modules, r#"[{"type":"sentence_transformers.models.Pooling"}]"#).unwrap();
+        assert!(crate::embed::is_embedding_model(&dir.0));
+        std::fs::write(
+            &modules,
+            r#"[{"type":"sentence_transformers.cross_encoder.modules.logit_score.LogitScore"}]"#,
+        )
+        .unwrap();
+        assert!(crate::rerank::is_reranker(&dir.0));
+        assert!(!crate::embed::is_embedding_model(&dir.0));
+        let mut special = crate::qwen::tiny::SPECIAL;
+        special[5..].copy_from_slice(&["yes", "no"]);
+        let tok = crate::inkling::tiny::byte_tokenizer(&special, 256);
+        std::fs::write(dir.0.join("tokenizer.json"), serde_json::to_vec(&tok).unwrap()).unwrap();
+        let api = server();
+        let all = request(&api, path, base.clone(), 200);
+        assert_eq!(all["results"][0]["index"], 0);
+        assert_eq!(all["results"][1]["index"], 1);
+        assert_eq!(all["results"][0]["relevance_score"], all["results"][1]["relevance_score"]);
+        assert!((0.0..=1.0).contains(&all["results"][0]["relevance_score"].as_f64().unwrap()));
+        assert!(all["results"][0].get("document").is_none());
+        let n = all["usage"]["total_tokens"].as_u64().unwrap();
+        assert!(n > 100);
+        let mut body = base.clone();
+        body["top_n"] = json!(1);
+        body["return_documents"] = json!(true);
+        body["documents"][0] = json!({"text":"A","source":"local"});
+        let top = request(&api, "/v2/rerank", body, 200);
+        assert_eq!(top["results"].as_array().unwrap().len(), 1);
+        assert_eq!(top["results"][0]["document"], json!({"text":"A","source":"local"}));
+        assert_eq!(top["usage"], all["usage"]);
+        let mut body = base.clone();
+        body["documents"] = json!(["B", "A", "A"]);
+        let sorted = request(&api, "/rerank", body, 200);
+        let hits = sorted["results"].as_array().unwrap();
+        assert!(
+            hits.windows(2)
+                .all(|w| w[0]["relevance_score"].as_f64() >= w[1]["relevance_score"].as_f64())
+        );
+        for (key, bad) in [
+            ("documents", json!([])),
+            ("documents", json!([{"title":"no text"}])),
+            ("query", json!(null)),
+            ("max_length", json!(4)),
+            ("top_n", json!(0)),
+            ("instruction", json!(" ")),
+            ("return_documents", json!("yes")),
+        ] {
+            let mut body = base.clone();
+            body[key] = bad;
+            request(&api, path, body, 400);
+        }
     }
 
     #[test]

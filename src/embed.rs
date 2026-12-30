@@ -226,7 +226,7 @@ fn sibling_heads(dir: &Path, path: &str, n_in: usize, n_out: usize) -> Vec<Head>
 
 /// Whether `dir` holds a sentence-transformers model (or another embedding-only checkpoint).
 pub fn is_embedding_model(dir: &Path) -> bool {
-    crate::fsx::exists(&dir.join("modules.json"))
+    crate::fsx::exists(&dir.join("modules.json")) && !crate::rerank::is_reranker(dir)
 }
 
 impl<'a> Embedder<'a> {

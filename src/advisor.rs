@@ -177,6 +177,8 @@ pub enum Cap {
     Tools,
     /// Typed decisions (`--decide`, `/v1/decide`).
     Decisions,
+    /// Score query and document pairs with a cross-encoder.
+    Rerank,
     Embeddings,
     TextToImage,
     ImageToImage,
@@ -204,7 +206,7 @@ pub enum Cap {
 }
 
 impl Cap {
-    pub const ALL: [Cap; 23] = [
+    pub const ALL: [Cap; 24] = [
         Cap::Text,
         Cap::ImageInput,
         Cap::VideoInput,
@@ -212,6 +214,7 @@ impl Cap {
         Cap::Thinking,
         Cap::Tools,
         Cap::Decisions,
+        Cap::Rerank,
         Cap::Embeddings,
         Cap::TextToImage,
         Cap::ImageToImage,
@@ -238,6 +241,7 @@ impl Cap {
             Cap::Thinking => "thinking",
             Cap::Tools => "tools",
             Cap::Decisions => "decisions",
+            Cap::Rerank => "rerank",
             Cap::Embeddings => "embeddings",
             Cap::TextToImage => "text-to-image",
             Cap::ImageToImage => "image-to-image",
@@ -452,6 +456,8 @@ pub const CATALOG: &[Model] = &[
     Model::new("taobao-mnn/MNN-Pocket-0.3B", Kind::Chat, 0.36, 0.72, &[Text])
         .speed(0.61, 28)
         .note("a small Qwen3 without a thinking block"),
+    Model::new("Qwen/Qwen3-Reranker-0.6B", Kind::Chat, 0.6, 1.2, &[Rerank])
+        .note("score documents with --rerank QUERY or POST /v1/rerank"),
     Model::new("Qwen/Qwen3.5-0.8B", Kind::Chat, 0.8, 1.7, QWEN_VL).speed(1.50, 24),
     Model::new("bartowski/Llama-3.2-1B-Instruct-GGUF:Q4_K_M", Kind::Chat, 1.2, 0.8, &[Text])
         .fixed(Format::GgufQ4K, "GGUF Q4_K_M")
@@ -3853,7 +3859,7 @@ mod tests {
             assert!(
                 match m.kind {
                     // A decision-only model (Clef-2) scores options and writes no text.
-                    Kind::Chat => has(Cap::Text) || has(Cap::Decisions),
+                    Kind::Chat => has(Cap::Text) || has(Cap::Decisions) || has(Cap::Rerank),
                     Kind::Embedding => has(Cap::Embeddings),
                     Kind::Speech => has(Cap::SpeechToText),
                     Kind::Tts => has(Cap::TextToSpeech),
