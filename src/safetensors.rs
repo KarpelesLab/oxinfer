@@ -2308,6 +2308,26 @@ impl ModelFiles {
         Ok(self)
     }
 
+    /// Once a tensor is written, let the OS reclaim its input pages.
+    /// Only do this inside a one-shot conversion with no live inference
+    /// model. The in-memory loader and the public writer also serve
+    /// callers who keep running inference after saving.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    fn finish_input(&self, name: &str) {
+        #[cfg(unix)]
+        if self.defer_quantization
+            && let Some(&i) = self.index.get(name)
+            && let Storage::Mmap(m, _) = &self.shards[i].mmap
+            && let Some(t) = self.shards[i].info(name)
+            && t.end - t.start >= 256 << 10
+        {
+            let b = &m[t.start..t.end];
+            release_copied(b.as_ptr() as usize, b.len());
+        }
+        #[cfg(not(unix))]
+        let _ = name;
+    }
+
     /// Writes a checkpoint holding exactly the tensors the loader read: quantized ones as
     /// `{name}.q8|q4` + scales, the rest as stored. Tensors only ever read as lookup tables (never
     /// as a matmul weight) go to a second shard, `model-tables.safetensors`, which a browser host
@@ -2550,7 +2570,10 @@ impl ModelFiles {
         for o in &layout {
             match &o.src {
                 Source::Pad => f.write_all(&vec![0u8; o.bytes])?,
-                Source::Copy => f.write_all(self.raw(&o.name)?)?,
+                Source::Copy => {
+                    f.write_all(self.raw(&o.name)?)?;
+                    self.finish_input(&o.name);
+                }
                 Source::Mlx(part) => scratch.mlx.write(self, part, &mut f)?,
                 Source::Nvfp4 => {
                     let blocks = &mut scratch.blocks;
@@ -2565,6 +2588,9 @@ impl ModelFiles {
                         crate::model::nvfp4_repack(pairs, scales, &mut blocks[..n]);
                         f.write_all(&blocks[..n])?;
                     }
+                    self.finish_input(&o.name);
+                    let base = o.name.strip_suffix(".weight").unwrap_or(&o.name);
+                    self.finish_input(&format!("{base}.weight_scale"));
                 }
                 Source::Quantize { name, kind: k, scales } => {
                     if *scales {
@@ -2577,6 +2603,7 @@ impl ModelFiles {
                         let t = self.info(name).unwrap();
                         let width = *t.shape.last().context("expected a matrix")?;
                         scratch.quantize(&mut f, self.raw(name)?, &t.dtype, width, *k)?;
+                        self.finish_input(name);
                     }
                 }
             }
@@ -2780,6 +2807,48 @@ mod tests {
             drop((files, saved));
             std::fs::remove_dir_all(dir).ok();
         }
+    }
+
+    #[test]
+    fn one_shot_save_releases_only_finished_input_pages() {
+        use crate::model::{Quant, load_lin};
+        let dir = crate::testdir::path("oneshot-save");
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        // The two inputs share an edge page. The first covers several
+        // whole pages and the second has only a few rows.
+        let (rows, cols) = (1025, 128);
+        let split = rows * cols;
+        let x: Vec<_> = (0..split + 3 * cols)
+            .map(|i| half::bf16::from_f32((i % 97) as f32 / 79. - 0.5).to_bits())
+            .collect();
+        let header = serde_json::json!({
+            "a":{"dtype":"BF16","shape":[rows,cols],"data_offsets":[0,split*2]},
+            "b":{"dtype":"BF16","shape":[3,cols],"data_offsets":[split*2,x.len()*2]},
+        });
+        let mut h = serde_json::to_vec(&header).unwrap();
+        h.resize(h.len().next_multiple_of(8), b' ');
+        let mut data = (h.len() as u64).to_le_bytes().to_vec();
+        data.extend(h);
+        data.extend_from_slice(as_bytes(&x));
+        std::fs::write(dir.join("model.safetensors"), data).unwrap();
+        let source = ModelFiles::open(&dir, false)
+            .unwrap()
+            .plan_quantized(|f| {
+                load_lin(f, "a", rows, cols, Quant::Q4)?;
+                load_lin(f, "b", 3, cols, Quant::Q8)?;
+                f.write_quantized(&out, &[("oxinfer_quant", "q4")])?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(source.bytes("a").unwrap(), as_bytes(&x[..split]));
+        let saved = ModelFiles::open(&out, false).unwrap();
+        let a = quantize_q4(&x[..split], rows, cols);
+        let b = quantize_bf16(&x[split..], 3, cols);
+        assert_eq!(saved.bytes("a.q4").unwrap(), &a.q[..]);
+        assert_eq!(saved.bytes("b.q8").unwrap(), as_bytes(&b.q));
+        drop((source, saved));
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

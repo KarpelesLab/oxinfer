@@ -3804,13 +3804,13 @@ fn run_qwen(mut args: Args) -> Result<()> {
         if !args.loras.is_empty() || args.loop_adapter.is_some() || args.mtp_from.is_some() {
             bail!("--save-quantized: repack the MLX checkpoint without adapters or an external MTP layer");
         }
-        return save_quantized(&args.model, out, &files, args.quant);
+        return save_planned(&args, out, files, |_| Ok(()));
     }
     if let Some(out) = &args.save_quantized
         && can_plan_save(&args, &files)
     {
         load_tokenizer(&args.model)?;
-        let files = files.plan_quantized(|source| {
+        return save_planned(&args, out, files, |source| {
             let model = qwen::QwenModel::load(cfg, source, args.quant)?;
             if args.mtp || oxinfer::qwen_mtp::mtp_prefix(source).is_some() {
                 model.load_mtp(source)?;
@@ -3819,8 +3819,7 @@ fn run_qwen(mut args: Args) -> Result<()> {
                 oxinfer::qwen_vision::QwenVisionTower::load(qc.vision, source)?;
             }
             Ok(())
-        })?;
-        return save_quantized(&args.model, out, &files, args.quant);
+        });
     }
     let mut model = qwen::QwenModel::load(cfg, &files, args.quant)?;
     if let Some(kv) = args.kv_cache {
@@ -4831,8 +4830,21 @@ fn run_inkling(mut args: Args) -> Result<()> {
     r
 }
 
-/// Nemotron-H (`nemotron_h`), and the language model of a NeMo speech LM as a text model (see
-/// `oxinfer::nemotron`; `--transcribe` runs its audio side).
+// Consume the source mapping for this conversion. The temporary model
+// must be gone before the writer releases the pages it has finished.
+fn save_planned(
+    args: &Args,
+    out: &std::path::Path,
+    files: safetensors::ModelFiles,
+    load: impl FnOnce(&safetensors::ModelFiles) -> Result<()>,
+) -> Result<()> {
+    files.plan_quantized(|source| {
+        load(source)?;
+        save_quantized(&args.model, out, source, args.quant)
+    })?;
+    Ok(())
+}
+
 // The save path records which tensors the loader needs. Leave
 // prepacked formats and adapter-specific loads to their own handlers.
 fn can_plan_save(args: &Args, files: &safetensors::ModelFiles) -> bool {
@@ -4851,6 +4863,8 @@ fn can_plan_save(args: &Args, files: &safetensors::ModelFiles) -> bool {
         })
 }
 
+/// Nemotron-H (`nemotron_h`), and the language model of a NeMo speech LM as a text model (see
+/// `oxinfer::nemotron`; `--transcribe` runs its audio side).
 fn run_nemotron(mut args: Args) -> Result<()> {
     let t0 = Instant::now();
     if args.mtp || args.draft.is_some() {
@@ -4864,11 +4878,10 @@ fn run_nemotron(mut args: Args) -> Result<()> {
         && can_plan_save(&args, &files)
     {
         load_tokenizer(&args.model)?;
-        let files = files.plan_quantized(|source| {
+        return save_planned(&args, out, files, |source| {
             oxinfer::nemotron::NemotronModel::load(cfg, source, args.quant)?;
             Ok(())
-        })?;
-        return save_quantized(&args.model, out, &files, args.quant);
+        });
     }
     let (model, streamer) = if args.stream {
         let (m, s) = oxinfer::nemotron::NemotronModel::load_streamed(cfg, &files, args.quant, stream_options(&args))?;
@@ -6001,14 +6014,14 @@ fn run_gemma(mut args: Args) -> Result<()> {
         if args.draft.is_some() || !mm_request(&args).is_empty() || !args.loras.is_empty() {
             bail!("--save-quantized: repack the NVFP4 release without a draft, attachments or LoRA adapters");
         }
-        return save_quantized(&args.model, out, &files, args.quant);
+        return save_planned(&args, out, files, |_| Ok(()));
     }
     if let Some(out) = &args.save_quantized
         && can_plan_save(&args, &files)
         && mm_request(&args).is_empty()
     {
         load_tokenizer(&args.model)?;
-        let files = files.plan_quantized(|source| {
+        return save_planned(&args, out, files, |source| {
             let model = Model::load(cfg, source, args.quant)?;
             if model.cfg.glimmer
                 && let Some(vc) = oxinfer::glimmer_vision::GlimmerVisionConfig::load(&args.model)?
@@ -6016,8 +6029,7 @@ fn run_gemma(mut args: Args) -> Result<()> {
                 oxinfer::glimmer_vision::GlimmerVision::load(vc, source, model.cfg.hidden_size)?;
             }
             Ok(())
-        })?;
-        return save_quantized(&args.model, out, &files, args.quant);
+        });
     }
     let mut model = Model::load(cfg, &files, args.quant)?;
     attach_loras(&args, &mut model)?;

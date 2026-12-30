@@ -130,6 +130,14 @@ pub(super) struct Writer {
 }
 
 impl Writer {
+    fn finished(files: &ModelFiles, name: &str) {
+        let base = name.strip_suffix(".weight").unwrap_or(name);
+        files.finish_input(name);
+        for suffix in ["scales", "biases"] {
+            files.finish_input(&format!("{base}.{suffix}"));
+        }
+    }
+
     pub(super) fn write(&mut self, files: &ModelFiles, part: &Part, f: &mut impl Write) -> Result<()> {
         match part {
             Part::Dense(name) => {
@@ -153,6 +161,7 @@ impl Writer {
                     super::mlx8_bf16(codes, &scales[first..last], &biases[first..last], group, dst);
                     f.write_all(as_bytes(dst))?;
                 }
+                Self::finished(files, name);
             }
             Part::Down(name) => {
                 let [ne, rows, cols] = files.info(name).unwrap().shape[..] else {
@@ -161,6 +170,7 @@ impl Writer {
                 for m in files.mlx_q5_experts(name, ne, rows, cols)?.context("MLX down projection")? {
                     f.write_all(&m.data)?;
                 }
+                Self::finished(files, name);
             }
             Part::Fused(prefix, field) => {
                 if self.fused.as_ref().is_none_or(|(p, _)| p != prefix) {
@@ -173,6 +183,8 @@ impl Writer {
                         .mlx_q4_experts_fused(&gate, &up, ne, rows, cols)?
                         .context("MLX gate/up projection")?;
                     self.fused = Some((prefix.clone(), bank));
+                    Self::finished(files, &gate);
+                    Self::finished(files, &up);
                 }
                 for m in &self.fused.as_ref().unwrap().1 {
                     f.write_all(match field {

@@ -13727,6 +13727,28 @@ result instead, so later runs (and browsers) load the int8 / int4 blocks as they
 ./target/release/oxinfer --model models/gemma-4-E4B-it-q4 -p "Hello"     # precision comes from the file
 ```
 
+For plain Qwen, Gemma and Nemotron-H checkpoints with BF16, F16 or F32
+matrices, the CLI plans the Q4 or Q8 conversion against the mapped inputs.
+It quantizes rows in stripes as it writes each shard. It also supports
+[Qwen4 mixed-bit MLX](qwen4.md) and [Glimmer NVFP4](muse-glimmer.md)
+as separate conversions preserving their packed formats.
+
+On Unix the one-shot writer releases mapped input pages after finishing
+each large tensor. Here are peak resident process sizes on x86-64 Linux
+with 12 CPU threads. These figures exclude filesystem cache and disk
+space for the output. Every output tensor shard matched byte for byte.
+
+| Conversion | Before page release | With page release |
+|---|---:|---:|
+| NVIDIA Cascade 3 30B A3B, BF16 to Q4 | 27,875 MiB | 778 MiB |
+| Qwen4 35B A3B MLX 4bit to mapped weights | 32,325 MiB | 709 MiB |
+| Muse Glimmer 1.5 30B NVFP4 to mapped weights | 16,548 MiB | 791 MiB |
+
+The memory saving can cost time. On a machine also compiling and running
+inference tests, Cascade 3 took 102 seconds with page release versus 77
+seconds before it. Source tensor sizes and concurrent I/O affect both
+measurements. Later inference uses the same saved files.
+
 The output is ordinary safetensors: each quantized matrix `X` becomes `X.q8` (I8) + `X.q8s` (F32
 scales) or `X.q4` (U8, two nibbles per byte) + `X.q4s` (F16 scales), in exactly the in-memory
 layout of the kernels, so the loader borrows them without copying (`QBuf`). Only the tensors the
