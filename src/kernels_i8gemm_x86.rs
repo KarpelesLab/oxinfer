@@ -165,7 +165,9 @@ impl I8Act {
         );
         // Tasks of one group and a range of its blocks (two per thread, of 8 blocks or more): a
         // short prompt has fewer groups than the pool has threads.
-        let chunks = (2 * crate::pool::threads()).div_ceil(groups).min(nb / 8).max(1);
+        // Skipping the zero tails of grouped inputs can leave no live rows
+        // (for example after ReLU). In that case there are no packing tasks.
+        let chunks = (2 * crate::pool::threads()).div_ceil(groups.max(1)).min(nb / 8).max(1);
         let run = |task: usize| {
             let p = &p;
             let (g, c) = (task / chunks, task % chunks);

@@ -5421,6 +5421,10 @@ mod tests {
                     "{kind}: padding rows"
                 );
             }
+            // No live rows in any segment. Still overwrite the output.
+            y.fill(f32::NAN);
+            lm_prefill(|| matmul_quant_grouped(&ms.iter().collect::<Vec<_>>(), &segs, &vec![0.; x.len()], &mut y));
+            assert!(y.iter().all(|&v| v == 0.), "{kind}: all zero input");
         }
     }
 
