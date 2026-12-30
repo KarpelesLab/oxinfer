@@ -4,6 +4,9 @@
 // The kernels and model code index several fixed-size register tiles and buffers in lockstep with
 // one loop counter; iterator chains there obscure the access pattern and can defeat unrolling.
 #![allow(clippy::needless_range_loop)]
+// Clippy 1.101 diagnoses even `thread_local! { static X: ... = const { ... }; }`
+// in Android's fallback TLS implementation. Other targets check the initializers.
+#![cfg_attr(target_os = "android", allow(clippy::missing_const_for_thread_local))]
 
 /// The oxideav-core version oxinfer's API uses (the `oxideav` feature), for hosts that want to
 /// name the same types.
