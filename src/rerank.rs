@@ -6,6 +6,7 @@
 //! [model card](https://huggingface.co/Qwen/Qwen3-Reranker-0.6B).
 
 use crate::engine::Engine;
+use crate::qwen::QwenModel;
 use crate::tokenizer::Tokenizer;
 use anyhow::{Context, Result, ensure};
 use std::path::Path;
@@ -112,9 +113,81 @@ fn probability(yes: f32, no: f32) -> Result<f32> {
     Ok((1.0 / (1.0 + (f64::from(no) - f64::from(yes)).exp())) as f32)
 }
 
+/// Keep one token for the forward pass that supplies each score. Compare
+/// token IDs after encoding the complete pair because BPE can join the
+/// last space of the template to the first word of a document.
+fn common_prefix(prompts: &[Vec<u32>]) -> usize {
+    if prompts.len() < 2 || prompts[1..].iter().all(|p| *p == prompts[0]) {
+        return 0;
+    }
+    let mut prefix = prompts[0].as_slice();
+    for ids in &prompts[1..] {
+        let n = prefix.iter().zip(ids).take_while(|(a, b)| a == b).count();
+        prefix = &prefix[..n];
+    }
+    prefix.len().min(prompts.iter().map(Vec::len).min().unwrap().saturating_sub(1))
+}
+
+/// The 0.6B head occupies 311 MB. When its rows are plain BF16 we only
+/// need two of them. Keep the full projection for quantized activations,
+/// streaming, packed heads, runtime adapters or modified logits.
+fn binary_logits(model: &QwenModel<'_>, hidden: &[f32], labels: [usize; 2]) -> [f32; 2] {
+    let head = &model.lm_head;
+    if model.stream.is_none()
+        && model.lamq_head.is_none()
+        && head.fold.is_none()
+        && head.lora_delta().is_none()
+        && model.cfg.granite_scales().is_none()
+        && model.cfg.suppress_tokens.is_empty()
+        && let crate::model::Weight::Bf16(w, _) = &head.w
+    {
+        let h = hidden.len();
+        return labels.map(|i| crate::kernels::dot_bf16(&w[i * h..(i + 1) * h], hidden));
+    }
+    let row = model.logits(hidden, 1);
+    labels.map(|i| row[i])
+}
+
+fn shared_scores(
+    model: &QwenModel<'_>,
+    chunk: usize,
+    prompts: &[Vec<u32>],
+    labels: [usize; 2],
+    mut progress: impl FnMut(usize, usize) -> Result<()>,
+) -> Result<Vec<RankedDocument>> {
+    let _run = crate::engine::run_lock();
+    let mut session = model.new_session();
+    let common = common_prefix(prompts);
+    let mut results = Vec::with_capacity(prompts.len());
+    let mut scores = std::collections::HashMap::new();
+    for (index, ids) in prompts.iter().enumerate() {
+        progress(index, prompts.len())?;
+        let tail = &ids[common..];
+        let score = if let Some(&score) = scores.get(tail) {
+            score
+        } else {
+            if index == 0 && common != 0 {
+                crate::generate::prefill(model, &mut session, &ids[..common], chunk, &[]);
+            }
+            session.cut_to(common)?;
+            let hs = crate::generate::prefill(model, &mut session, tail, chunk, &[]);
+            let [yes, no] = binary_logits(model, &hs[hs.len() - model.cfg.hidden_size..], labels);
+            let score = probability(yes, no)?;
+            scores.insert(tail, score);
+            score
+        };
+        results.push(RankedDocument {
+            index,
+            relevance_score: score,
+        });
+    }
+    Ok(results)
+}
+
 impl Engine {
     /// Rerank documents with Qwen3-Reranker. An overlong pair returns an
-    /// error. Each pair has a fresh context and leaves the chat session intact.
+    /// error. Pairs share a read-only prefix within this request. The chat
+    /// session is left intact.
     pub fn rerank(&mut self, query: &str, documents: &[&str], options: RerankOptions<'_>) -> Result<Ranking> {
         self.rerank_with(query, documents, options, |_, _| Ok(()))
     }
@@ -142,20 +215,30 @@ impl Engine {
             prompt_tokens += ids.len();
             prompts.push(ids);
         }
-        let mut results = Vec::with_capacity(documents.len());
-        for (index, ids) in prompts.iter().enumerate() {
-            progress(index, documents.len())?;
-            let logits = self.next_logits_ids(std::slice::from_ref(ids))?;
-            let row = logits.first().context("missing reranker output")?;
-            let score = probability(
-                *row.get(yes).context("missing yes logit")?,
-                *row.get(no).context("missing no logit")?,
-            )?;
-            results.push(RankedDocument {
-                index,
-                relevance_score: score,
-            });
-        }
+        let mut results = if let Some((model, chunk)) = self.rerank_model() {
+            let vocab = model.cfg.vocab_size;
+            ensure!(yes < vocab && no < vocab, "reranker class outside the vocabulary");
+            for ids in &prompts {
+                self.tokenizer().validate_ids(ids, vocab)?;
+            }
+            shared_scores(model, chunk, &prompts, [yes, no], progress)?
+        } else {
+            let mut results = Vec::with_capacity(documents.len());
+            for (index, ids) in prompts.iter().enumerate() {
+                progress(index, documents.len())?;
+                let logits = self.next_logits_ids(std::slice::from_ref(ids))?;
+                let row = logits.first().context("missing reranker output")?;
+                let score = probability(
+                    *row.get(yes).context("missing yes logit")?,
+                    *row.get(no).context("missing no logit")?,
+                )?;
+                results.push(RankedDocument {
+                    index,
+                    relevance_score: score,
+                });
+            }
+            results
+        };
         results.sort_by(|a, b| b.relevance_score.total_cmp(&a.relevance_score));
         results.truncate(keep);
         Ok(Ranking { results, prompt_tokens })
@@ -165,6 +248,61 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefix_keeps_a_scoring_token_and_avoids_splitting_a_single_unique_pair() {
+        assert_eq!(common_prefix(&[vec![1, 2]]), 0);
+        assert_eq!(common_prefix(&[vec![1, 2], vec![1, 2]]), 0);
+        assert_eq!(common_prefix(&[vec![1, 2, 3], vec![1, 2], vec![1, 2, 4]]), 1);
+        assert_eq!(common_prefix(&[vec![1, 2, 3], vec![1, 2, 4], vec![1, 2, 4, 5]]), 2);
+        assert_eq!(common_prefix(&[vec![1, 2], vec![3, 4]]), 0);
+    }
+
+    #[test]
+    fn rerank_matches_separate_passes_and_can_cancel_between_documents() {
+        use crate::engine::EngineOptions;
+        use crate::model::Quant;
+        let dir = crate::testdir::path("rerank-prefix");
+        crate::qwen::tiny::write_dense(&dir, false).unwrap();
+        let mut special = crate::qwen::tiny::SPECIAL;
+        special[5..].copy_from_slice(&["yes", "no"]);
+        let tok = crate::inkling::tiny::byte_tokenizer(&special, 256);
+        std::fs::write(dir.join("tokenizer.json"), serde_json::to_vec(&tok).unwrap()).unwrap();
+        std::fs::write(dir.join("modules.json"), r#"[{"type":"cross_encoder.LogitScore"}]"#).unwrap();
+        for quant in [Quant::Bf16, Quant::Q8] {
+            let mut options = EngineOptions::default();
+            options.set("device", "cpu").unwrap();
+            options.prompt_cache = None;
+            options.prefill_chunk = Some(32);
+            options.quant = quant;
+            let mut engine = Engine::load(dir.to_str().unwrap(), &options).unwrap();
+            assert!(engine.rerank_model().is_some());
+            let docs = ["A", "A different text", "B", "A"];
+            let pair = Pair::new(engine.tokenizer(), "Where?", None, 8192).unwrap();
+            let ids = docs.iter().map(|doc| pair.encode(doc).unwrap()).collect::<Vec<_>>();
+            let (yes, no) = (pair.yes, pair.no);
+            let expected = engine.next_logits_ids(&ids).unwrap();
+            let ranking = engine.rerank("Where?", &docs, RerankOptions::default()).unwrap();
+            assert_eq!(ranking.prompt_tokens, ids.iter().map(Vec::len).sum::<usize>());
+            for doc in ranking.results {
+                let logits = &expected[doc.index];
+                let reference = probability(logits[yes], logits[no]).unwrap();
+                assert!(
+                    (reference - doc.relevance_score).abs() < 1e-4,
+                    "{quant:?}: {doc:?}, expected {reference}"
+                );
+            }
+            let mut seen = 0;
+            let result = engine.rerank_with("Where?", &docs, RerankOptions::default(), |index, total| {
+                seen += 1;
+                assert_eq!(total, docs.len());
+                ensure!(index == 0, "cancelled");
+                Ok(())
+            });
+            assert_eq!(seen, 2);
+            assert_eq!(result.unwrap_err().to_string(), "cancelled");
+        }
+    }
 
     #[test]
     fn binary_scores_are_stable() {

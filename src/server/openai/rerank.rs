@@ -1,5 +1,5 @@
 //! Local Qwen3-Reranker requests. The ordinary chat lease keeps the
-//! model resident while each document runs in its own fresh context.
+//! model resident. Documents share only their common token prefix.
 use super::*;
 use crate::rerank::RerankOptions;
 

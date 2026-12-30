@@ -130,8 +130,7 @@ Send `POST /v1/rerank` (also `/rerank` or `/v2/rerank`) with a body like this on
 ```
 
 The first result has `index` 1, the original zero-based position. Each `relevance_score`
-is the probability of “yes” among the model's “yes” and “no” answers. Scores are independent
-across documents. Results are sorted highest first, preserving input order on ties.
+is the probability of “yes” among the model's “yes” and “no” answers. Each pair is scored separately. Results are sorted highest first, preserving input order on ties.
 `return_documents` adds a `document` object to each result, keeping any metadata.
 Only its `text` is scored. `usage.prompt_tokens` counts all pairs, including the template
 and documents outside `top_n`. By default all results are returned without documents.
@@ -142,6 +141,23 @@ Set `instruction` (CLI `--rank-instruction`) to describe a retrieval task other 
 search. For Rust callers, see `Engine::rerank` and `oxinfer::rerank::RerankOptions`.
 Use the original model folder with its `modules.json` and tokenizer. The server loads
 it as a chat model and selects its scoring head for this endpoint.
+
+The engine reuses the common token prefix within a request and scores identical pairs
+once. With a plain BF16 output head it reads only the two answer rows. As with other
+prompt passes, changing the batch shape can slightly change rounding. On the 0.6B
+checkpoint, 14 English and Japanese pairs across four queries ranked in the same order
+as Transformers in float32. The maximum absolute score difference was under 0.000002
+on CPU and 0.0005 on an RTX 5080 and a DGX Spark.
+
+For eight distinct short documents (702 tokens total), the following are median
+request times in milliseconds in two runs per version, in alternating order. The
+local HTTP server and weights were warm. CPU and RTX shared a busy workstation.
+
+| Device | Separate passes | Shared prefix and two output rows |
+|---|---:|---:|
+| Threadripper 9970X, 10 threads | 1452, 1657 | 838, 990 |
+| RTX 5080 | 147, 145 | 74, 60 |
+| DGX Spark | 152, 149 | 115, 113 |
 
 ### Spoken replies (LFM3-Omni, Haru)
 

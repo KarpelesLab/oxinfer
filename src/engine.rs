@@ -5161,6 +5161,25 @@ impl Engine {
         self.next_logits_ids(&ids)
     }
 
+    /// An ordinary causal Qwen can share a prefix across independent reranking
+    /// inputs. Interventions can depend on the position of the last token or
+    /// need calibration, and a split model owns state on its worker as well.
+    pub(crate) fn rerank_model(&self) -> Option<(&QwenModel<'_>, usize)> {
+        let Lm::Qwen { model, .. } = &self.lm else {
+            return None;
+        };
+        if self.iv.spec.is_some()
+            || self.iv.compiled.is_some()
+            || model.is_front()
+            || model.cfg.bidirectional
+            || !(0..model.cfg.num_hidden_layers).all(|l| model.cfg.is_full(l))
+            || model.cfg.is_exp()
+        {
+            return None;
+        }
+        Some((model, self.prefill_chunk))
+    }
+
     /// [`Engine::next_logits`] for prompts given as token ids, fed as they are (the ids of a
     /// chat prompt: [`Engine::prompt_ids`]).
     pub fn next_logits_ids(&mut self, ids: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
