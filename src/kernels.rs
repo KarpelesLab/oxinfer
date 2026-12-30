@@ -565,6 +565,37 @@ fn line_aligned_rows(y: *const f32, n_out: usize, rows: usize) -> Vec<usize> {
     v
 }
 
+/// Every grouped kernel writes its segment through a shared raw output pointer.
+/// Check disjointness before dispatch. Routed experts are already in row order,
+/// so only a caller passing out-of-order segments needs a temporary and a sort.
+fn check_groups(segs: &[(usize, usize)], n_out: usize, n_in: usize, x: &[f32], y: &[f32]) -> usize {
+    assert!(n_out > 0 && n_in > 0 && x.len().is_multiple_of(n_in), "invalid grouped shape");
+    let rows = x.len() / n_in;
+    assert_eq!(rows.checked_mul(n_out), Some(y.len()), "grouped output shape mismatch");
+    // The task list stores job indices and row and token endpoints as u32.
+    assert!(
+        segs.len().max(n_out).max(rows) <= u32::MAX as usize,
+        "grouped shape exceeds task index range"
+    );
+    let mut end = 0;
+    let mut ordered = true;
+    for &(s, len) in segs {
+        assert!(s <= rows && len <= rows - s, "grouped segment out of bounds");
+        if len != 0 {
+            ordered &= s >= end;
+            end = s + len;
+        }
+    }
+    if !ordered {
+        let mut ranges: Vec<_> = segs.iter().copied().filter(|&(_, len)| len != 0).collect();
+        ranges.sort_unstable();
+        for pair in ranges.windows(2) {
+            assert!(pair[0].0 + pair[0].1 <= pair[1].0, "overlapping grouped segments");
+        }
+    }
+    n_out.checked_mul(n_in).expect("grouped weight dimensions overflow")
+}
+
 /// Grouped matmuls over row segments of one input (MoE experts, each with the tokens routed to
 /// it): job `j` multiplies rows `segs[j].0 .. + segs[j].1` of `x` (`[_, n_in]`) by `ws[j]`
 /// (`[n_out, n_in]`) into the same rows of `y` (`[_, n_out]`), all in one parallel region.
@@ -572,9 +603,8 @@ fn line_aligned_rows(y: *const f32, n_out: usize, rows: usize) -> Vec<usize> {
 /// panels are padded, so an expert with one token does not need eight input or output rows.
 pub fn matmul_grouped(ws: &[&[u16]], segs: &[(usize, usize)], n_out: usize, n_in: usize, x: &[f32], y: &mut [f32]) {
     assert_eq!(ws.len(), segs.len());
-    let rows = x.len() / n_in;
-    assert!(x.len() == rows * n_in && y.len() == rows * n_out);
-    assert!(segs.iter().all(|&(s, len)| s <= rows && len <= rows - s));
+    let size = check_groups(segs, n_out, n_in, x, y);
+    assert!(ws.iter().all(|w| w.len() >= size), "short grouped weight matrix");
     let _timer = prof::start(Cat::Matmul);
     prof::add_bytes(ws.iter().zip(segs).filter(|(_, s)| s.1 > 0).map(|(w, _)| w.len() * 2).sum());
     let blocks = grouped_blocks(segs, n_out, n_in * 2, 16, pool::threads());
@@ -602,10 +632,15 @@ pub fn matmul_grouped(ws: &[&[u16]], segs: &[(usize, usize)], n_out: usize, n_in
 /// [`matmul_grouped`] with quantized weights.
 pub fn matmul_quant_grouped<M: QMat>(ms: &[&M], segs: &[(usize, usize)], x: &[f32], y: &mut [f32]) {
     assert_eq!(ms.len(), segs.len());
-    let (n_out, n_in) = (ms[0].n_out(), ms[0].n_in());
+    let first = ms.first().expect("grouped matmul requires at least one matrix");
+    let (n_out, n_in) = (first.n_out(), first.n_in());
+    check_groups(segs, n_out, n_in, x, y);
+    #[cfg(target_arch = "aarch64")]
     let rows = x.len() / n_in;
-    assert!(x.len() == rows * n_in && y.len() == rows * n_out);
-    assert!(segs.iter().all(|&(s, len)| s <= rows && len <= rows - s));
+    assert!(
+        ms.iter().all(|m| m.n_in() == n_in && m.n_out() == n_out),
+        "mismatched grouped matrix dimensions"
+    );
     let _timer = prof::start(Cat::Matmul);
     prof::add_bytes(ms.iter().zip(segs).filter(|(_, s)| s.1 > 0).map(|(m, _)| m.bytes()).sum());
     #[cfg(target_arch = "aarch64")]
@@ -5192,6 +5227,33 @@ mod tests {
         let mut y = vec![0f32; rows * n_out];
         matmul_quant_grouped(&q.iter().collect::<Vec<_>>(), &segs, &x, &mut y);
         check("grouped q4", &y, &want(&qf));
+    }
+
+    #[test]
+    fn grouped_matmuls_check_shapes_and_disjoint_outputs() {
+        let (n_in, n_out) = (32, 8);
+        let x = vec![1f32; 4 * n_in];
+        let w = vec![half::bf16::from_f32(1.0).to_bits(); n_out * n_in];
+        let q = quantize_q4(&w, n_out, n_in);
+        let wrong = quantize_q4(&w, n_out / 2, n_in * 2);
+        let run = |segs: &[(usize, usize)], quant: bool| {
+            let mut y = vec![f32::NAN; 4 * n_out];
+            if quant {
+                matmul_quant_grouped(&vec![&q; segs.len()], segs, &x, &mut y);
+            } else {
+                matmul_grouped(&vec![w.as_slice(); segs.len()], segs, n_out, n_in, &x, &mut y);
+            }
+            y
+        };
+        for quant in [false, true] {
+            assert_eq!(run(&[(2, 2), (3, 0), (0, 2)], quant), run(&[(0, 2), (2, 2)], quant));
+            for segs in [[(0, 3), (2, 2)], [(3, 2), (0, 1)], [(1, usize::MAX), (0, 0)]] {
+                assert!(std::panic::catch_unwind(|| run(&segs, quant)).is_err());
+            }
+        }
+        let segs = [(0, 2), (2, 2)];
+        assert!(std::panic::catch_unwind(|| matmul_quant_grouped(&[&q, &wrong], &segs, &x, &mut [0.; 32])).is_err());
+        assert!(std::panic::catch_unwind(|| matmul_grouped(&[&w, &w[..n_in]], &segs, n_out, n_in, &x, &mut [0.; 32])).is_err());
     }
 
     /// A segment starting or ending mid-panel must produce exactly the same real
