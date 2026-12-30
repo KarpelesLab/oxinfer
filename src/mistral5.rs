@@ -2327,7 +2327,7 @@ impl<'a> Mistral5Model<'a> {
                 .map(|l| match &l.mixer {
                     Mixer::Gdp(_) => BlockState::Gdp {
                         conv: PageVec::zeroed((c.gdp.kernel - 1) * c.gdp.channels()),
-                        state: PageVec::zeroed(c.gdp.state()),
+                        state: PageVec::zeroed_state(c.gdp.state()),
                     },
                     Mixer::Attn(_) => {
                         let mut kv = LayerCache::new(c.n_kv_heads, c.head_dim);
