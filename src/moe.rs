@@ -177,6 +177,71 @@ impl GateUp<'_> {
     }
 }
 
+/// Decode jobs in expert order and the slots to read back in route order.
+/// An expert sees each token at most once, even if a route repeats the expert.
+pub(crate) struct ExpertRows {
+    pub used: Vec<usize>,
+    pub tokens: Vec<Vec<usize>>,
+    slots: Vec<(usize, usize, usize, f32)>,
+}
+
+impl ExpertRows {
+    pub fn new(routes: &[Vec<(usize, f32)>]) -> Self {
+        let mut used: Vec<usize> = routes.iter().flatten().map(|r| r.0).collect();
+        let mut slots = Vec::with_capacity(used.len());
+        used.sort_unstable();
+        used.dedup();
+        let mut tokens = vec![Vec::new(); used.len()];
+        for (ti, route) in routes.iter().enumerate() {
+            for &(e, weight) in route {
+                let group = used.binary_search(&e).unwrap();
+                let rows = &mut tokens[group];
+                if rows.last() != Some(&ti) {
+                    rows.push(ti);
+                }
+                slots.push((ti, group, rows.len() - 1, weight));
+            }
+        }
+        Self { used, tokens, slots }
+    }
+
+    /// Quantized inputs and the index for each expert. Experts reading all
+    /// tokens share input 0. Those reading just one token share its gathered
+    /// row, including all activation planes and their SIMD layouts.
+    pub fn inputs(&self, xa: crate::quant::QAct) -> (Vec<crate::quant::QAct>, Vec<usize>) {
+        let t = xa.t;
+        let mut xs = Vec::with_capacity(if t == 1 { 1 } else { 1 + self.used.len() });
+        xs.push(xa);
+        let mut one = if t > 1 { vec![0usize; t] } else { Vec::new() };
+        let indices = self
+            .tokens
+            .iter()
+            .map(|rows| {
+                if rows.len() == t {
+                    return 0;
+                }
+                if let &[ti] = rows.as_slice() {
+                    if one[ti] == 0 {
+                        one[ti] = xs.len();
+                        xs.push(xs[0].gather_range(ti..ti + 1));
+                    }
+                    return one[ti];
+                }
+                xs.push(xs[0].gather(rows));
+                xs.len() - 1
+            })
+            .collect();
+        (xs, indices)
+    }
+
+    /// Add experts to each token in the same order as single-token steps.
+    pub fn add(&self, outs: &[Vec<f32>], y: &mut [f32], h: usize) {
+        for &(ti, group, row, weight) in &self.slots {
+            axpy(&mut y[ti * h..(ti + 1) * h], weight, &outs[group][row * h..(row + 1) * h]);
+        }
+    }
+}
+
 /// The routed experts of one layer.
 pub(crate) struct Experts<'a> {
     pub gate_up: Vec<GateUp<'a>>, // per expert
@@ -557,50 +622,26 @@ impl<'a> Experts<'a> {
     /// bit-identical to running the experts one at a time (activations are quantized per row,
     /// and the decode kernels are batch-invariant). The update of an active LoRA is added per
     /// expert after each batch, from the float rows that expert read (as the per-expert path
-    /// does, so the two still agree bit for bit). False, with nothing done, when some expert
-    /// would not take the CPU decode kernels (see [`crate::model::cpu_decode_kernels`]): an
-    /// accelerator or float weights then get the per-expert path, so a matmul handled elsewhere
-    /// never consumes these quantized inputs.
+    /// does, so the two still agree bit for bit). [`Self::batch`] has checked all the
+    /// selected matrices take the CPU decode kernels.
     #[allow(clippy::too_many_arguments)]
     fn forward_batched(
         &self,
         x: &[f32],
         t: usize,
         h: usize,
-        routes: &[Vec<(usize, f32)>],
+        batch: &ExpertRows,
         y: &mut [f32],
         hook: Option<&crate::intervene::NeuronHook>,
         shared: Option<&Shared>,
         extra: Option<Extra>,
-    ) -> bool {
+    ) {
         use crate::intervene::Target;
         use crate::model::linear_batch_q;
         let mi = self.inter;
-        let mut used: Vec<usize> = routes.iter().flatten().map(|r| r.0).collect();
-        used.sort_unstable();
-        used.dedup();
-        let toks: Vec<Vec<usize>> = used
-            .iter()
-            .map(|&e| (0..t).filter(|&ti| routes[ti].iter().any(|r| r.0 == e)).collect())
-            .collect();
-        if !self.batched_ok(t, h, routes, shared) {
-            return false;
-        }
-        // Inputs: all of x (experts that every token uses), then each other expert's rows.
+        let (used, toks) = (&batch.used, &batch.tokens);
         let xa = crate::quant::quantize_act_n(x, t, h, crate::quant::act_planes(crate::quant::ActUse::ExpertIn));
-        let mut xs = vec![];
-        let input: Vec<usize> = toks
-            .iter()
-            .map(|tk| {
-                if tk.len() == t {
-                    0
-                } else {
-                    xs.push(xa.gather(tk));
-                    xs.len()
-                }
-            })
-            .collect();
-        xs.insert(0, xa);
+        let (mut xs, input) = batch.inputs(xa);
         // The extra matmul's input (see `Extra`), last.
         let ex_i = xs.len();
         let mut extra = extra.map(|(l, q, y)| {
@@ -616,7 +657,13 @@ impl<'a> Experts<'a> {
         let shared_fits = shared.is_none_or(|s| {
             s.inter == mi && s.act == self.act && s.hook.is_none() && [s.gate, s.up, s.down].iter().all(|l| l.active_lora().is_none())
         });
-        if hook.is_none() && shared_fits && !self.interleaved && !self.lora_active() {
+        if hook.is_none()
+            && shared_fits
+            && !self.interleaved
+            && !used
+                .iter()
+                .any(|&e| self.down[e].active_lora().is_some() || self.gate_up[e].lora_active())
+        {
             let mut glu: Vec<(&Lin, usize, &Lin, usize, usize)> = used
                 .iter()
                 .zip(&input)
@@ -634,7 +681,7 @@ impl<'a> Experts<'a> {
             }
             if let Some(aq) = crate::model::linear_glu_batch_q(&xs, &glu, mi, self.act, &mut plain, None) {
                 drop(plain);
-                return self.down_batched(&aq, &toks, &used, h, routes, y, shared);
+                return self.down_batched(&aq, batch, t, h, y, shared);
             }
         }
         if let Some((l, ey)) = extra {
@@ -672,7 +719,7 @@ impl<'a> Experts<'a> {
                 }
             }
         }
-        for ((&e, tk), o) in used.iter().zip(&toks).zip(gu.iter_mut()) {
+        for ((&e, tk), o) in used.iter().zip(toks).zip(gu.iter_mut()) {
             self.gate_up[e].apply_lora(x, h, tk, t, o);
         }
         // Activations of all experts, one after another ([sum n, mi]), and the shared expert's,
@@ -728,7 +775,7 @@ impl<'a> Experts<'a> {
             });
         }
         if let Some(k) = hook {
-            for ((&e, tk), &o) in used.iter().zip(&toks).zip(&offs) {
+            for ((&e, tk), &o) in used.iter().zip(toks).zip(&offs) {
                 k.apply_rows(Target::Expert(e), &mut a[o * mi..(o + tk.len()) * mi], mi, tk);
             }
         }
@@ -777,7 +824,7 @@ impl<'a> Experts<'a> {
         drop(jobs);
         // LoRA updates of the output projections, from the float activations.
         let mut row = 0;
-        for ((&e, tk), o) in used.iter().zip(&toks).zip(outs.iter_mut()) {
+        for ((&e, tk), o) in used.iter().zip(toks).zip(outs.iter_mut()) {
             let n = tk.len();
             if let Some(d) = self.down[e].active_lora() {
                 d.apply(&a[row * mi..(row + n) * mi], n, o);
@@ -790,58 +837,35 @@ impl<'a> Experts<'a> {
             }
             s.apply_scale(t, h, y);
         }
-        for (ti, r) in routes.iter().enumerate() {
-            let yr = &mut y[ti * h..(ti + 1) * h];
-            for &(e, w) in r {
-                let j = used.binary_search(&e).unwrap();
-                let i = toks[j].iter().position(|&x| x == ti).unwrap();
-                axpy(yr, w, &outs[j][i * h..(i + 1) * h]);
-            }
-        }
-        true
+        batch.add(&outs, y, h);
     }
 
-    /// Whether [`Experts::forward_batched`] takes these routes (every matrix on the CPU decode
-    /// kernels).
-    fn batched_ok(&self, t: usize, h: usize, routes: &[Vec<(usize, f32)>], shared: Option<&Shared>) -> bool {
+    /// Group selected rows once for all projections. A job that needs float
+    /// weights or a device takes the regular per-expert path instead.
+    fn batch(&self, t: usize, h: usize, routes: &[Vec<(usize, f32)>], shared: Option<&Shared>) -> Option<ExpertRows> {
         use crate::model::cpu_decode_kernels;
         let mi = self.inter;
-        let mut used: Vec<usize> = routes.iter().flatten().map(|r| r.0).collect();
-        used.sort_unstable();
-        used.dedup();
-        let toks: Vec<Vec<usize>> = used
-            .iter()
-            .map(|&e| (0..t).filter(|&ti| routes[ti].iter().any(|r| r.0 == e)).collect())
-            .collect();
+        let batch = ExpertRows::new(routes);
         let mut ok = shared.is_none_or(|s| {
             let si = s.inter;
             cpu_decode_kernels(s.gate, si, h, t) && cpu_decode_kernels(s.up, si, h, t) && cpu_decode_kernels(s.down, h, si, t)
         });
-        for (&e, tk) in used.iter().zip(&toks) {
+        for (&e, tk) in batch.used.iter().zip(&batch.tokens) {
             let n = tk.len();
             ok &= match &self.gate_up[e] {
                 GateUp::Fused(l) => cpu_decode_kernels(l, 2 * mi, h, n),
                 GateUp::Split(g, u) => cpu_decode_kernels(g, mi, h, n) && cpu_decode_kernels(u, mi, h, n),
             } && cpu_decode_kernels(&self.down[e], h, mi, n);
         }
-        ok
+        ok.then_some(batch)
     }
 
     /// The down projections of [`Experts::forward_batched`]'s fused path: `aq` holds every
     /// expert's activations (its tokens' rows, experts in the order of `used`, then the shared
     /// expert's `t` rows if there is one), quantized.
     #[allow(clippy::too_many_arguments)]
-    fn down_batched(
-        &self,
-        aq: &crate::quant::QAct,
-        toks: &[Vec<usize>],
-        used: &[usize],
-        h: usize,
-        routes: &[Vec<(usize, f32)>],
-        y: &mut [f32],
-        shared: Option<&Shared>,
-    ) -> bool {
-        let t = routes.len();
+    fn down_batched(&self, aq: &crate::quant::QAct, batch: &ExpertRows, t: usize, h: usize, y: &mut [f32], shared: Option<&Shared>) {
+        let (used, toks) = (&batch.used, &batch.tokens);
         let mut row = 0;
         let mut xs: Vec<crate::quant::QAct> = toks
             .iter()
@@ -870,15 +894,7 @@ impl<'a> Experts<'a> {
         if let Some(s) = shared {
             s.apply_scale(t, h, y);
         }
-        for (ti, r) in routes.iter().enumerate() {
-            let yr = &mut y[ti * h..(ti + 1) * h];
-            for &(e, w) in r {
-                let j = used.binary_search(&e).unwrap();
-                let i = toks[j].iter().position(|&x| x == ti).unwrap();
-                axpy(yr, w, &outs[j][i * h..(i + 1) * h]);
-            }
-        }
-        true
+        batch.add(&outs, y, h);
     }
 
     /// [`Experts::forward`] of a decode step (or a short pass) with one more matmul of its own
@@ -897,9 +913,12 @@ impl<'a> Experts<'a> {
         hook: Option<&crate::intervene::NeuronHook>,
         extra: Extra,
     ) {
-        if need.is_none() && decode_rows(t) && crate::kernels::moe_batched() && self.batched_ok(t, h, routes, None) {
-            let done = self.forward_batched(x, t, h, routes, y, hook, None, Some(extra));
-            debug_assert!(done);
+        if need.is_none()
+            && decode_rows(t)
+            && crate::kernels::moe_batched()
+            && let Some(batch) = self.batch(t, h, routes, None)
+        {
+            self.forward_batched(x, t, h, &batch, y, hook, None, Some(extra));
             return;
         }
         let (l, q, ey) = extra;
@@ -935,7 +954,11 @@ impl<'a> Experts<'a> {
         }
         let mi = self.inter;
         let act = self.act;
-        if decode_rows(t) && crate::kernels::moe_batched() && self.forward_batched(x, t, h, routes, y, hook, shared, None) {
+        if decode_rows(t)
+            && crate::kernels::moe_batched()
+            && let Some(batch) = self.batch(t, h, routes, shared)
+        {
+            self.forward_batched(x, t, h, &batch, y, hook, shared, None);
             return;
         }
         if let Some(s) = shared {
@@ -1131,6 +1154,26 @@ impl<'a> Experts<'a> {
 mod tests {
     use super::*;
     use crate::ggml::{GgmlType, GgufMatrix, random_blocks};
+
+    #[test]
+    fn expert_rows_share_inputs_and_restore_route_order() {
+        let routes = [
+            vec![(9, 1.0), (2, 1.0), (5, 1.0), (8, 0.25), (8, 0.5)],
+            vec![(4, 0.5), (5, 2.0)],
+            vec![(5, 0.5), (4, 1.0)],
+        ];
+        let batch = ExpertRows::new(&routes);
+        assert_eq!(batch.used, [2, 4, 5, 8, 9]);
+        assert_eq!(batch.tokens, [vec![0], vec![1, 2], vec![0, 1, 2], vec![0], vec![0]]);
+        let (xs, input) = batch.inputs(crate::quant::quantize_act(&[0.5; 96], 3, 32));
+        assert_eq!(xs.len(), 3);
+        assert_eq!(input, [1, 2, 0, 1, 1]);
+        // The large terms cancel before the small terms are added.
+        let out = [vec![-1e20], vec![4.0, 8.0], vec![3.0, 2.0, 4.0], vec![4.0], vec![1e20]];
+        let mut y = [0.0; 3];
+        batch.add(&out, &mut y, 1);
+        assert_eq!(y, [6.0, 6.0, 10.0]);
+    }
 
     fn lcg(seed: &mut u64) -> f32 {
         *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -1394,7 +1437,8 @@ mod tests {
                             if t < TN {
                                 switch.store(true, std::sync::atomic::Ordering::SeqCst);
                                 let mut y = vec![0.5f32; t * h];
-                                assert!(ex.forward_batched(&x, t, h, &routes, &mut y, None, None, None), "{what} t={t}");
+                                let batch = ex.batch(t, h, &routes, None).expect("quantized expert batch");
+                                ex.forward_batched(&x, t, h, &batch, &mut y, None, None, None);
                                 assert!(on.iter().zip(&y).all(|(a, b)| a.to_bits() == b.to_bits()), "{what} t={t}");
                             }
                             continue;
@@ -1553,7 +1597,8 @@ mod tests {
                         let run = |batched: bool| {
                             let mut y = vec![0.5f32; t * h];
                             if batched {
-                                assert!(ex.forward_batched(&x, t, h, &routes, &mut y, None, shared.as_ref(), None));
+                                let batch = ex.batch(t, h, &routes, shared.as_ref()).expect("quantized expert batch");
+                                ex.forward_batched(&x, t, h, &batch, &mut y, None, shared.as_ref(), None);
                             } else {
                                 crate::kernels::set_moe_batched(false);
                                 ex.forward(&x, t, h, &routes, &mut y, None, None, shared.as_ref());

@@ -1772,23 +1772,9 @@ impl<'a> NemotronModel<'a> {
             return false;
         }
         let (h, mi, t) = (self.cfg.hidden_size, self.cfg.moe_intermediate_size, routes.len());
-        // Each output goes back to its original route slot. Traversing the slots in
-        // token and route order below preserves the single-session sum exactly.
-        let mut by_id = vec![usize::MAX; m.up.len()];
-        let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
-        let mut slots = Vec::new();
-        for (ti, route) in routes.iter().enumerate() {
-            for &(e, w) in route {
-                if by_id[e] == usize::MAX {
-                    by_id[e] = groups.len();
-                    groups.push((e, Vec::new()));
-                }
-                let id = by_id[e];
-                slots.push((ti, id, groups[id].1.len(), w));
-                groups[id].1.push(ti);
-            }
-        }
-        for (e, rows) in &groups {
+        let batch = crate::moe::ExpertRows::new(routes);
+        let groups = || batch.used.iter().zip(&batch.tokens);
+        for (e, rows) in groups() {
             for (l, n_out, n_in) in [(&m.up[*e], mi, h), (&m.down[*e], h, mi)] {
                 if l.active_lora().is_some() || !cpu_decode_kernels(l, n_out, n_in, rows.len()) {
                     return false;
@@ -1798,32 +1784,27 @@ impl<'a> NemotronModel<'a> {
         // Both projections normally run as plain linear()s with the model's dense
         // activation precision. Keep that precision including any caller override.
         let np = act_planes(ActUse::Dense);
-        let mut xs = vec![quantize_act_n(x, t, h, np)];
-        let mut a: Vec<_> = groups.iter().map(|(_, rows)| vec![0f32; rows.len() * mi]).collect();
-        let mut jobs = Vec::with_capacity(groups.len());
-        for ((e, rows), out) in groups.iter().zip(&mut a) {
-            let i = if rows.len() == t {
-                0
-            } else {
-                xs.push(xs[0].gather(rows));
-                xs.len() - 1
-            };
-            jobs.push((&m.up[*e], i, out.as_mut_slice()));
-        }
+        let (mut xs, inputs) = batch.inputs(quantize_act_n(x, t, h, np));
+        let mut a: Vec<_> = batch.tokens.iter().map(|rows| vec![0f32; rows.len() * mi]).collect();
+        let mut jobs: Vec<_> = batch
+            .used
+            .iter()
+            .zip(inputs)
+            .zip(&mut a)
+            .map(|((&e, i), out)| (&m.up[e], i, out.as_mut_slice()))
+            .collect();
         linear_batch_q(&xs, &mut jobs);
         drop(jobs);
-        let mut jobs = Vec::with_capacity(groups.len());
         xs.clear();
-        let mut outs: Vec<_> = groups.iter().map(|(_, rows)| vec![0f32; rows.len() * h]).collect();
-        for (((e, rows), v), out) in groups.iter().zip(&mut a).zip(&mut outs) {
+        let mut jobs = Vec::with_capacity(batch.used.len());
+        let mut outs: Vec<_> = batch.tokens.iter().map(|rows| vec![0f32; rows.len() * h]).collect();
+        for (((e, rows), v), out) in groups().zip(&mut a).zip(&mut outs) {
             relu2(v);
             jobs.push((&m.down[*e], xs.len(), out.as_mut_slice()));
             xs.push(quantize_act_n(v, rows.len(), mi, np));
         }
         linear_batch_q(&xs, &mut jobs);
-        for (ti, id, i, w) in slots {
-            axpy(&mut y[ti * h..(ti + 1) * h], w, &outs[id][i * h..(i + 1) * h]);
-        }
+        batch.add(&outs, y, h);
         true
     }
 
