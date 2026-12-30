@@ -1944,6 +1944,15 @@ pub trait QMat: Sync {
     unsafe fn rows_t1(&self, xa: &QAct, c: usize, y: *mut f32, r0: usize, r1: usize);
     /// Decode: rows `r0..r1` against activation rows `c0..c0+tc` (tc in 2..=4), into `y[(c0+c)*n_out + r]`.
     unsafe fn rows_tc(&self, xa: &QAct, c0: usize, tc: usize, y: *mut f32, r0: usize, r1: usize);
+    /// [`QMat::rows_tc`] with its output starting at row zero: `y[c*n_out + r]`.
+    /// Wide projections reuse the same temporary for each token's planes.
+    ///
+    /// # Safety
+    /// The caller owns rows `r0..r1` of `tc` output vectors, with `tc` in 2..=4,
+    /// and the input has at least `c0 + tc` rows.
+    unsafe fn rows_tc_into(&self, xa: &QAct, c0: usize, tc: usize, y: *mut f32, r0: usize, r1: usize) {
+        unsafe { self.rows_tc(&xa.gather_range(c0..c0 + tc), 0, tc, y, r0, r1) }
+    }
     /// Whether the decode kernels read the activations' per-256 form ([`crate::quant::Q8K`])
     /// when they have it (and so need no per-32 form).
     fn q8k(&self) -> bool {
@@ -2102,6 +2111,9 @@ impl QMat for QMatrix {
         }
     }
     unsafe fn rows_tc(&self, xa: &QAct, c0: usize, tc: usize, y: *mut f32, r0: usize, r1: usize) {
+        self.rows_tc_impl(xa, c0, tc, y.add(c0 * self.n_out), r0, r1)
+    }
+    unsafe fn rows_tc_into(&self, xa: &QAct, c0: usize, tc: usize, y: *mut f32, r0: usize, r1: usize) {
         self.rows_tc_impl(xa, c0, tc, y, r0, r1)
     }
 }
@@ -2119,14 +2131,14 @@ impl QMatrix {
                     let mut r = r0;
                     #[cfg(target_arch = "x86_64")]
                     {
-                        r = simd::native_rows::<$TC, _>(self, xq, xs, std::ptr::null(), y.add(c0 * self.n_out), r, r1);
+                        r = simd::native_rows::<$TC, _>(self, xq, xs, std::ptr::null(), y, r, r1);
                     }
                     while r + 2 <= r1 {
                         let o =
                             simd::q8_dot_rows_tc::<2, $TC>(self.q.as_ptr().add(r * n_in), self.scales.as_ptr().add(r * bpr), n_in, xq, xs);
                         for rr in 0..2 {
                             for c in 0..$TC {
-                                *y.add((c0 + c) * self.n_out + r + rr) = o[rr][c];
+                                *y.add(c * self.n_out + r + rr) = o[rr][c];
                             }
                         }
                         r += 2;
@@ -2135,7 +2147,7 @@ impl QMatrix {
                         let o =
                             simd::q8_dot_rows_tc::<1, $TC>(self.q.as_ptr().add(r * n_in), self.scales.as_ptr().add(r * bpr), n_in, xq, xs);
                         for c in 0..$TC {
-                            *y.add((c0 + c) * self.n_out + r) = o[0][c];
+                            *y.add(c * self.n_out + r) = o[0][c];
                         }
                     }
                 }};
@@ -2151,7 +2163,7 @@ impl QMatrix {
         {
             let _ = (xq, xs);
             for c in 0..tc {
-                self.rows_t1(xa, c0 + c, y.add((c0 + c) * self.n_out), r0, r1);
+                self.rows_t1(xa, c0 + c, y.add(c * self.n_out), r0, r1);
             }
         }
     }
@@ -2171,7 +2183,7 @@ impl Q4Matrix {
                     let mut r = r0;
                     #[cfg(target_arch = "x86_64")]
                     {
-                        r = simd::native_rows::<$TC, _>(self, xq, xs, xsums, y.add(c0 * self.n_out), r, r1);
+                        r = simd::native_rows::<$TC, _>(self, xq, xs, xsums, y, r, r1);
                     }
                     while r + 2 <= r1 {
                         let o = simd::q4_dot_rows_tc::<2, $TC>(
@@ -2184,7 +2196,7 @@ impl Q4Matrix {
                         );
                         for rr in 0..2 {
                             for c in 0..$TC {
-                                *y.add((c0 + c) * self.n_out + r + rr) = o[rr][c];
+                                *y.add(c * self.n_out + r + rr) = o[rr][c];
                             }
                         }
                         r += 2;
@@ -2199,7 +2211,7 @@ impl Q4Matrix {
                             xsums,
                         );
                         for c in 0..$TC {
-                            *y.add((c0 + c) * self.n_out + r) = o[0][c];
+                            *y.add(c * self.n_out + r) = o[0][c];
                         }
                     }
                 }};
@@ -2212,14 +2224,14 @@ impl Q4Matrix {
             }
         }
         #[cfg(has_simd)]
-        for c in c0..c0 + tc {
-            self.add_offsets(xa, c, y.add(c * self.n_out), r0, r1);
+        for c in 0..tc {
+            self.add_offsets(xa, c0 + c, y.add(c * self.n_out), r0, r1);
         }
         #[cfg(not(has_simd))]
         {
             let _ = (xq, xs, xsums);
             for c in 0..tc {
-                self.rows_t1(xa, c0 + c, y.add((c0 + c) * self.n_out), r0, r1);
+                self.rows_t1(xa, c0 + c, y.add(c * self.n_out), r0, r1);
             }
         }
     }
@@ -2361,6 +2373,9 @@ impl QMat for Q4Matrix {
         }
     }
     unsafe fn rows_tc(&self, xa: &QAct, c0: usize, tc: usize, y: *mut f32, r0: usize, r1: usize) {
+        self.rows_tc_impl(xa, c0, tc, y.add(c0 * self.n_out), r0, r1)
+    }
+    unsafe fn rows_tc_into(&self, xa: &QAct, c0: usize, tc: usize, y: *mut f32, r0: usize, r1: usize) {
         self.rows_tc_impl(xa, c0, tc, y, r0, r1)
     }
     #[cfg(target_arch = "aarch64")]
@@ -3370,9 +3385,9 @@ unsafe fn decode_rows<M: QMat>(m: &M, xa: &QAct, pairs: Option<&PairAct>, multi:
     let np = w.t / t;
     // All the rows at once on the multi-token kernels (several tokens whose rows they take),
     // else a token's rows at a time. Where the outputs are too wide for a buffer of every row
-    // (a vocabulary's, several tokens): a token's rows at a time, gathered, or a row at a time.
+    // (a vocabulary's, several tokens): a token's rows at a time, or a row at a time.
     let cap = PLANES_TMP_MAX.load(std::sync::atomic::Ordering::Relaxed);
-    let whole = w.t * n_out <= cap;
+    let fits = w.t * n_out <= cap;
     // A pass's rows ([`plane_runs`]): all at once on the multi-token kernels, in runs of whole
     // tokens that fit them ([`QAct::row_groups`], each over a tile of weight rows while it is
     // in the cache), or a token's rows at a time on the kernels of a few activation rows. A
@@ -3384,19 +3399,22 @@ unsafe fn decode_rows<M: QMat>(m: &M, xa: &QAct, pairs: Option<&PairAct>, multi:
         plane_runs(w.t)
     };
     let most = runs.unwrap_or(MULTI_MAX);
-    let grouped = whole && runs.is_some() && w.t > most;
+    let grouped = fits && runs.is_some() && w.t > most;
     // A single multi-plane token can fill an SMMLA tile too. Use the pairs
     // prepared for its planes when this matrix takes them. Other jobs sharing
     // these inputs keep their fixed-width kernel.
     let paired = t == 1 && pairs.is_some() && multi && m.multi(np) == Some(true);
     let per_token = !grouped && !paired && (t == 1 || !multi || runs.is_none()) && (2..=4).contains(&np);
-    let gathered = !whole && (2..=4).contains(&np) && np * n_out <= cap;
+    // One token's planes can go into a compact result buffer at any input offset.
+    // Keep them in place: gathering here would copy every plane for every row tile.
+    let whole = fits && !per_token;
+    let one_token = !whole && (2..=4).contains(&np) && np * n_out <= cap;
     PLANES_TMP.with(|tmp| {
         let mut tmp = tmp.borrow_mut();
         let need = if whole {
             w.t * n_out
         } else {
-            n_out * if gathered { np } else { 1 }
+            n_out * if one_token { np } else { 1 }
         };
         if tmp.len() < need {
             tmp.resize(need, 0.0);
@@ -3419,31 +3437,27 @@ unsafe fn decode_rows<M: QMat>(m: &M, xa: &QAct, pairs: Option<&PairAct>, multi:
                     }
                     ta = tb;
                 }
-            } else if whole && !per_token {
+            } else if whole {
                 decode_rows_plane(m, w, pairs, multi, p, r0, r1);
             }
             for c in 0..t {
                 let yr = std::slice::from_raw_parts_mut(y.add(c * n_out + r0), n);
                 let row = |k: usize| std::slice::from_raw_parts(p.add(k * n_out + r0), n);
                 if whole {
-                    if per_token {
-                        m.rows_tc(w, np * c, np, p, r0, r1);
-                    }
                     yr.copy_from_slice(row(np * c));
-                } else if gathered {
-                    let rows: Vec<usize> = (np * c..np * (c + 1)).collect();
-                    m.rows_tc(&w.gather(&rows), 0, np, p, r0, r1);
+                } else if one_token {
+                    m.rows_tc_into(w, np * c, np, p, r0, r1);
                     yr.copy_from_slice(row(0));
                 } else {
                     m.rows_t1(w, np * c, y.add(c * n_out), r0, r1);
                 }
                 for k in 1..np {
-                    if !whole && !gathered {
+                    if !whole && !one_token {
                         m.rows_t1(w, np * c + k, p, r0, r1);
                     }
                     let at = if whole {
                         np * c + k
-                    } else if gathered {
+                    } else if one_token {
                         k
                     } else {
                         0
@@ -5407,6 +5421,43 @@ mod tests {
             let mut y = vec![0f32; t * n_out];
             matmul_quant_multi(&mut [(&q4, &mut y[..])], &x, t);
             check(&format!("q4 t={t}"), &y, &yr);
+        }
+    }
+
+    #[test]
+    fn compact_plane_outputs_match_nonzero_input_rows() {
+        let (n_out, n_in, t) = (37, 544, 9);
+        let mut seed = 17u64;
+        let w: Vec<f32> = (0..n_out * n_in).map(|_| lcg(&mut seed)).collect();
+        let x: Vec<f32> = (0..t * n_in).map(|_| lcg(&mut seed)).collect();
+        let xa = quantize_act(&x, t, n_in);
+        let q8 = crate::quant::quantize_f32(&w, n_out, n_in);
+        let q4 = crate::quant::quantize_q4_f32(&w, n_out, n_in);
+        let mut affine = crate::quant::quantize_q4_f32(&w, n_out, n_in);
+        let mut offsets = crate::quant::PageVec::<u16>::zeroed(n_out * n_in / 32);
+        offsets.fill(half::bf16::from_f32(0.25).to_bits());
+        affine.offsets = Some(crate::quant::Offsets {
+            v: offsets.into(),
+            group: 32,
+        });
+        for m in [&q8 as &dyn QMat, &q4, &affine] {
+            for tc in 2..=4 {
+                let c0 = t - tc;
+                // Keep a sentinel tail after the compact output, and before and
+                // after the same rows in a full output with nonzero start.
+                let mut got = vec![1.0f32; t * n_out];
+                let mut want = got.clone();
+                let mut full = vec![1.0f32; 2 * t * n_out];
+                // SAFETY: the last tc input vectors and their complete output buffers.
+                unsafe {
+                    m.rows_tc_into(&xa, c0, tc, got.as_mut_ptr(), 1, n_out);
+                    m.rows_tc(&xa.gather_range(c0..t), 0, tc, want.as_mut_ptr(), 1, n_out);
+                    m.rows_tc(&xa, c0, tc, full.as_mut_ptr(), 1, n_out);
+                }
+                assert_eq!(got, want);
+                assert_eq!(&full[c0 * n_out..(c0 + t) * n_out], &want);
+                assert!(full[..c0 * n_out].iter().all(|&v| v == 1.0));
+            }
         }
     }
 

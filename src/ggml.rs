@@ -1894,7 +1894,10 @@ impl QMat for GgufMatrix {
         }
     }
     unsafe fn rows_tc(&self, xa: &QAct, c0: usize, tc: usize, y: *mut f32, r0: usize, r1: usize) {
-        let (n, y) = (self.n_out, unsafe { y.add(c0 * self.n_out) });
+        unsafe { self.rows_tc_into(xa, c0, tc, y.add(c0 * self.n_out), r0, r1) }
+    }
+    unsafe fn rows_tc_into(&self, xa: &QAct, c0: usize, tc: usize, y: *mut f32, r0: usize, r1: usize) {
+        let n = self.n_out;
         unsafe {
             match tc {
                 2 => self.rows_impl::<2>(xa, c0, y, n, r0, r1),
