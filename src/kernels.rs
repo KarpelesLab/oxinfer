@@ -3857,28 +3857,35 @@ pub(crate) fn matmul_quant_glu_batch<M: QMat>(
     let target = (all / (pool::threads() * 8)).max(128 * 1024);
     // Output rows: job `j`'s start, and the gate / up outputs of each job (`[t, n_out]` of the
     // whole matrix, as the decode kernels write them; one buffer when gate and up are one).
+    // All jobs use disjoint slices of one scratch buffer. Reuse it across
+    // layers even as the distribution of tokens over the experts changes.
+    let sizes = |j: &GluJob<M>| {
+        let t = xs[j.x].t;
+        let g = t * j.gate.n_out();
+        let u = if std::ptr::eq(j.gate, j.up) { 0 } else { t * j.up.n_out() };
+        (g, u)
+    };
     let mut row0 = Vec::with_capacity(glu.len());
-    let mut rows = 0;
+    let (mut rows, mut values) = (0, 0);
     for j in glu {
         row0.push(rows);
         rows += xs[j.x].t;
+        let (g, u) = sizes(j);
+        values += g + u;
     }
-    let mut bufs: Vec<(Vec<f32>, Vec<f32>)> = glu
+    let mut buf = scratch_local(values);
+    let mut rest = &mut buf[..];
+    let mut take = |n| {
+        let (head, tail) = std::mem::take(&mut rest).split_at_mut(n);
+        rest = tail;
+        SendPtr(head.as_mut_ptr())
+    };
+    let ptrs: Vec<_> = glu
         .iter()
         .map(|j| {
-            let t = xs[j.x].t;
-            let same = std::ptr::eq(j.gate, j.up);
-            (
-                scratch(t * j.gate.n_out()),
-                if same { Vec::new() } else { scratch(t * j.up.n_out()) },
-            )
-        })
-        .collect();
-    let ptrs: Vec<(SendPtr, SendPtr)> = bufs
-        .iter_mut()
-        .map(|(g, u)| {
-            let gp = SendPtr(g.as_mut_ptr());
-            (gp, if u.is_empty() { gp } else { SendPtr(u.as_mut_ptr()) })
+            let (g, u) = sizes(j);
+            let gp = take(g);
+            (gp, if u == 0 { gp } else { take(u) })
         })
         .collect();
     // Write directly into the activations for each down projection. This avoids a
@@ -3999,12 +4006,7 @@ pub(crate) fn matmul_quant_glu_batch<M: QMat>(
             }
         }
     });
-    for (g, u) in bufs {
-        recycle(g);
-        if !u.is_empty() {
-            recycle(u);
-        }
-    }
+    recycle_local(buf);
     fills.into_iter().map(crate::quant::QActFill::finish).collect()
 }
 

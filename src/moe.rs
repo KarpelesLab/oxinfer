@@ -234,10 +234,27 @@ impl ExpertRows {
         (xs, indices)
     }
 
+    pub fn rows(&self) -> usize {
+        self.tokens.iter().map(Vec::len).sum()
+    }
+
+    /// One row per token of each active expert, in the order of the jobs.
+    /// Lend each job a disjoint part of one reusable layer buffer.
+    pub fn outputs<'a>(&self, mut buf: &'a mut [f32], width: usize) -> Vec<&'a mut [f32]> {
+        let mut outs = Vec::with_capacity(self.used.len());
+        for tk in &self.tokens {
+            let (out, rest) = buf.split_at_mut(tk.len() * width);
+            outs.push(out);
+            buf = rest;
+        }
+        debug_assert!(buf.is_empty());
+        outs
+    }
+
     /// Add experts to each token in the same order as single-token steps.
-    pub fn add(&self, outs: &[Vec<f32>], y: &mut [f32], h: usize) {
+    pub fn add(&self, outs: &[impl AsRef<[f32]>], y: &mut [f32], h: usize) {
         for &(ti, group, row, weight) in &self.slots {
-            axpy(&mut y[ti * h..(ti + 1) * h], weight, &outs[group][row * h..(row + 1) * h]);
+            axpy(&mut y[ti * h..(ti + 1) * h], weight, &outs[group].as_ref()[row * h..(row + 1) * h]);
         }
     }
 }
@@ -676,7 +693,7 @@ impl<'a> Experts<'a> {
         // Gate / up, activation and quantization for the down projections in one region (with
         // the extra matmul), when nothing has to see the float activations in between: the
         // same rows as below, so the same bits.
-        let total: usize = toks.iter().map(|tk| tk.len()).sum();
+        let total = batch.rows();
         // (A shared expert joins them when it is as wide, with the same activation: its rows
         // come after the routed experts', as below.)
         let shared_fits = shared.is_none_or(|s| {
@@ -713,7 +730,8 @@ impl<'a> Experts<'a> {
             linear_batch_q(&xs, &mut [(l, ex_i, ey)]);
         }
         // Gate/up: per expert [n, 2 mi] (fused: rows of gate then up) or gate [n, mi] then up [n, mi].
-        let mut gu: Vec<Vec<f32>> = toks.iter().map(|tk| vec![0f32; tk.len() * 2 * mi]).collect();
+        let mut gu_buf = scratch_local(total * 2 * mi);
+        let mut gu = batch.outputs(&mut gu_buf, 2 * mi);
         // The shared expert's gate then up ([t, inter] each).
         let mut sgu = vec![0f32; shared.map_or(0, |s| 2 * t * s.inter)];
         let mut jobs: Vec<(&Lin, usize, &mut [f32])> = Vec::with_capacity(2 * used.len() + 2);
@@ -805,6 +823,7 @@ impl<'a> Experts<'a> {
             }
         }
         drop(gu);
+        recycle_local(gu_buf);
         if let Some(s) = shared {
             if let Some(k) = s.hook {
                 k.apply(Target::Shared, &mut sgu[..t * s.inter], s.inter);
@@ -835,7 +854,8 @@ impl<'a> Experts<'a> {
                 crate::quant::quantize_act_n(&sgu, t, s.inter, np)
             });
         }
-        let mut outs: Vec<Vec<f32>> = toks.iter().map(|tk| vec![0f32; tk.len() * h]).collect();
+        let mut buf = scratch_local(batch.rows() * h);
+        let mut outs = batch.outputs(&mut buf, h);
         let mut jobs: Vec<(&Lin, usize, &mut [f32])> = used
             .iter()
             .zip(outs.iter_mut())
@@ -863,6 +883,7 @@ impl<'a> Experts<'a> {
             s.apply_scale(t, h, y);
         }
         batch.add(&outs, y, h);
+        recycle_local(buf);
     }
 
     /// Group selected rows once for all projections. A job that needs float
@@ -888,9 +909,10 @@ impl<'a> Experts<'a> {
     /// The fused gate/up stage filled the down projections' inputs directly,
     /// in expert order followed by the shared expert, if any.
     fn down_batched(&self, xs: &[crate::quant::QAct], batch: &ExpertRows, t: usize, h: usize, y: &mut [f32], shared: Option<&Shared>) {
-        let (used, toks) = (&batch.used, &batch.tokens);
+        let used = &batch.used;
         debug_assert_eq!(xs.len(), used.len() + usize::from(shared.is_some()));
-        let mut outs: Vec<Vec<f32>> = toks.iter().map(|tk| vec![0f32; tk.len() * h]).collect();
+        let mut buf = scratch_local(batch.rows() * h);
+        let mut outs = batch.outputs(&mut buf, h);
         let mut jobs: Vec<(&Lin, usize, &mut [f32])> = used
             .iter()
             .zip(outs.iter_mut())
@@ -907,6 +929,7 @@ impl<'a> Experts<'a> {
             s.apply_scale(t, h, y);
         }
         batch.add(&outs, y, h);
+        recycle_local(buf);
     }
 
     /// [`Experts::forward`] of a decode step (or a short pass) with one more matmul of its own
@@ -1165,7 +1188,9 @@ mod tests {
         assert_eq!(xs.len(), 3);
         assert_eq!(input, [1, 2, 0, 1, 1]);
         // The large terms cancel before the small terms are added.
-        let out = [vec![-1e20], vec![4.0, 8.0], vec![3.0, 2.0, 4.0], vec![4.0], vec![1e20]];
+        let mut rows = [-1e20, 4.0, 8.0, 3.0, 2.0, 4.0, 4.0, 1e20];
+        assert_eq!(batch.rows(), rows.len());
+        let out = batch.outputs(&mut rows, 1);
         let mut y = [0.0; 3];
         batch.add(&out, &mut y, 1);
         assert_eq!(y, [6.0, 6.0, 10.0]);
