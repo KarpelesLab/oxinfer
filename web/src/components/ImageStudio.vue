@@ -8,7 +8,7 @@ import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue';
 import { Oxinfer, WebGpuHost, hasJspi } from '../lib/oxinfer.js';
 import { cachedBytes, loadDiffusersFromFolder, loadDiffusersFromUrl, loadLoras, sourceBase } from '../lib/loader.js';
 import { HttpImage, WasmImage } from '../lib/image.js';
-import { store } from '../lib/native.js';
+import { store, modelsOf } from '../lib/native.js';
 import ModelPicker from './ModelPicker.vue';
 
 const props = defineProps({
@@ -90,7 +90,21 @@ const nativeLine = computed(() => {
   return 'Starting on the server…';
 });
 const nativeModel = computed({ get: () => store.chosen.image || '', set: (v) => (store.chosen.image = v) });
+const world = computed(() => props.native && modelsOf('image').find((m) => m.id === nativeModel.value)?.world_mode);
+const worldHeight = ref(960);
+const trueCfg = ref('');
+const inpaint = computed(() => editKind.value === 'inpaint' || world.value === 'scene' || world.value === 'sky');
+const masked = computed(() => world.value && (inpaint.value || maskImg.value));
+const needsPrompt = computed(() => !world.value || world.value === 'text');
+
 if (props.native) {
+  watch(world, (mode, prev) => {
+    if (mode || prev) {
+      clearInput();
+      error.value = '';
+      trueCfg.value = '';
+    }
+  });
   steps.value = '';
   guidance.value = '';
   editKind.value = 'any';
@@ -182,11 +196,15 @@ function friendly(e) {
   return m;
 }
 
-// An image file (any format the browser decodes) as RGB8, the longer side at most 1024 pixels
-// (the pipeline scales it to the model's size anyway).
+// Keep a panorama and its mask on the original pixel grid. Other pipelines resize
+// the input. Only the in-browser engine needs a separate copy of the RGB bytes.
 async function decodeImage(file) {
   const bmp = await createImageBitmap(file);
-  const k = Math.min(1, 1024 / Math.max(bmp.width, bmp.height));
+  if (world.value && Math.max(bmp.width, bmp.height) > 4096) {
+    bmp.close();
+    throw new Error('Choose an image no larger than 4096 pixels on either side.');
+  }
+  const k = world.value ? 1 : Math.min(1, 1024 / Math.max(bmp.width, bmp.height));
   const w = Math.max(1, Math.round(bmp.width * k));
   const h = Math.max(1, Math.round(bmp.height * k));
   const c = document.createElement('canvas');
@@ -194,6 +212,8 @@ async function decodeImage(file) {
   c.height = h;
   const ctx = c.getContext('2d');
   ctx.drawImage(bmp, 0, 0, w, h);
+  bmp.close();
+  if (props.native) return { width: w, height: h, url: c.toDataURL('image/png') };
   const rgba = ctx.getImageData(0, 0, w, h).data;
   const rgb = new Uint8Array(w * h * 3);
   for (let i = 0, j = 0; j < rgb.length; i += 4, j += 3) {
@@ -204,11 +224,18 @@ async function decodeImage(file) {
   return { width: w, height: h, rgb, url: c.toDataURL('image/png') };
 }
 
-async function pick(e, target) {
+async function pick(e, isMask) {
   const f = e.target.files?.[0];
   if (!f) return;
+  e.target.value = '';
   try {
-    target.value = await decodeImage(f);
+    const target = isMask ? maskImg : inputImg;
+    const mode = world.value;
+    const img = await decodeImage(f);
+    if (world.value === mode) {
+      target.value = img;
+      error.value = '';
+    }
   } catch (err) {
     error.value = `That file could not be read as an image (${err.message || err}).`;
   }
@@ -228,14 +255,29 @@ const runSteps = computed(() =>
 );
 
 async function generate() {
-  if (!session.value || phase.value !== 'ready' || !prompt.value.trim()) return;
+  if (!session.value || phase.value !== 'ready' || (needsPrompt.value && !prompt.value.trim())) return;
+  if (world.value && world.value !== 'text' && !inputImg.value) {
+    error.value = world.value === 'image' ? 'Choose a starting photo.' : 'Choose a panorama and a mask.';
+    return;
+  }
   if (needsImage.value && !inputImg.value) {
     error.value = editKind.value === 'instruct' ? 'This model edits images: choose an image first.' : 'This inpainting model needs an image and a mask.';
     return;
   }
-  if (editKind.value === 'inpaint' && !maskImg.value) {
+  if (inpaint.value && !maskImg.value) {
     error.value = 'This inpainting model needs a mask (white where to repaint).';
     return;
+  }
+  if (masked.value) {
+    const { width, height } = inputImg.value;
+    if (width !== 2 * height || height < 64 || height > 2048 || height % 16) {
+      error.value = 'Use a 2:1 panorama with a height of 64 to 2048 pixels, divisible by 16.';
+      return;
+    }
+    if (maskImg.value.width !== width || maskImg.value.height !== height) {
+      error.value = `Choose a mask that matches the ${width} × ${height} panorama.`;
+      return;
+    }
   }
   error.value = '';
   phase.value = 'generating';
@@ -246,7 +288,9 @@ async function generate() {
   await pause();
   const t0 = performance.now();
   try {
-    const side = editing.value ? 0 : size.value;
+    // Masked edits inherit their input size. A perspective photo needs an explicit
+    // panorama size even though the request uses the image edits endpoint.
+    const height = world.value && !masked.value ? worldHeight.value : editing.value ? 0 : size.value;
     const img = await session.value.generate(
       {
         prompt: prompt.value,
@@ -254,12 +298,13 @@ async function generate() {
         steps: props.native && steps.value === '' ? null : runSteps.value,
         guidance: props.native && guidance.value === '' ? null : guidance.value,
         seed: seed.value,
-        width: side,
-        height: side,
+        width: world.value ? 2 * height : height,
+        height,
+        trueCfg: world.value ? trueCfg.value : null,
         ancestral: ancestral.value,
         image: inputImg.value,
         mask: usesStrength.value ? maskImg.value : null,
-        strength: usesStrength.value ? strength.value : 0,
+        strength: world.value ? 1 : usesStrength.value ? strength.value : 0,
         imageGuidance: imageGuidance.value,
       },
       (i, n) => {
@@ -395,9 +440,16 @@ onMounted(async () => {
         <p v-if="error" class="error" role="alert">{{ error }}</p>
       </section>
 
-      <section v-if="phase === 'ready' || phase === 'generating'" aria-labelledby="img-edit-h">
-        <h2 id="img-edit-h">{{ editKind === 'instruct' ? 'Image to edit' : 'Start from an image' }}</h2>
-        <p class="hint">
+      <p v-if="native && error" class="error" role="alert">{{ error }}</p>
+      <section v-if="world === 'text'" aria-labelledby="img-world-h">
+        <h2 id="img-world-h">360° panorama</h2>
+        <p class="hint">Describe the whole scene, including what should be behind you.</p>
+      </section>
+      <section v-else-if="phase === 'ready' || phase === 'generating'" aria-labelledby="img-edit-h">
+        <h2 id="img-edit-h">{{ world ? '360° panorama' : editKind === 'instruct' ? 'Image to edit' : 'Start from an image' }}</h2>
+        <p v-if="world === 'image'" class="hint">Choose a perspective photo to extend into a panorama, or a 2:1 panorama and a matching mask. White areas are repainted.</p>
+        <p v-else-if="world" class="hint">Choose a 2:1 panorama and a matching mask. Paint the parts of the {{ world }} to complete in white.</p>
+        <p v-else class="hint">
           {{
             editKind === 'instruct'
               ? 'Choose a picture, then say what to change.'
@@ -409,16 +461,16 @@ onMounted(async () => {
           }}
         </p>
         <label class="block">Image
-          <input class="field" type="file" accept="image/*" :disabled="busy" @change="(e) => pick(e, inputImg)" />
+          <input class="field" type="file" accept="image/*" :disabled="busy" @change="pick($event, false)" />
         </label>
         <img v-if="inputImg" class="thumb" :src="inputImg.url" :alt="`Input image, ${inputImg.width}×${inputImg.height}`" />
         <template v-if="usesStrength">
-          <label class="block">Mask ({{ editKind === 'inpaint' ? 'required' : 'optional' }})
-            <input class="field" type="file" accept="image/*" :disabled="busy" @change="(e) => pick(e, maskImg)" />
+          <label class="block">Mask ({{ inpaint ? 'required' : 'optional' }})
+            <input class="field" type="file" accept="image/*" :disabled="busy" @change="pick($event, true)" />
           </label>
           <img v-if="maskImg" class="thumb" :src="maskImg.url" alt="Mask" />
-          <label class="inline">Strength <input v-model.number="strength" class="num" type="number" min="0.05" max="1" step="0.05" /></label>
-          <p class="hint">How much of the picture is redrawn: low keeps it, 1 starts from noise.</p>
+          <label v-if="!world" class="inline">Strength <input v-model.number="strength" class="num" type="number" min="0.05" max="1" step="0.05" /></label>
+          <p v-if="!world" class="hint">How much of the picture is redrawn: low keeps it, 1 starts from noise.</p>
         </template>
         <template v-else>
           <label class="inline">Image guidance <input v-model.number="imageGuidance" class="num" type="number" min="1" max="5" step="0.1" /></label>
@@ -430,15 +482,22 @@ onMounted(async () => {
       <section v-if="phase === 'ready' || phase === 'generating'" aria-labelledby="img-set-h">
         <h2 id="img-set-h">Settings</h2>
         <label class="inline">Steps <input v-model.number="steps" class="num" type="number" min="1" max="100" :placeholder="native ? 'default' : ''" /></label>
-        <label class="inline">Guidance <input v-model.number="guidance" class="num" type="number" min="0" max="20" step="0.5" :placeholder="native ? 'default' : ''" /></label>
-        <p v-if="native" class="hint">Empty: the model’s own defaults.</p>
+        <label class="inline">Guidance <input v-model.number="guidance" class="num" type="number" min="0" :max="world ? 50 : 20" step="0.5" :placeholder="native ? 'default' : ''" /></label>
+        <label v-if="world" class="inline">True CFG scale <input v-model.number="trueCfg" class="num" type="number" min="0" step="0.5" placeholder="default" /></label>
+        <p v-if="native" class="hint">Leave fields blank for the model’s defaults.</p>
         <label v-if="!native" class="inline">Sampler
           <select v-model="ancestral">
             <option :value="false">Euler</option>
             <option :value="true">Euler ancestral</option>
           </select>
         </label>
-        <label v-if="!editing" class="inline">Size
+        <label v-if="world && !masked" class="inline">Panorama size
+          <select v-model.number="worldHeight">
+            <option v-for="h in [256, 512, 768, 960, 1024, 2048]" :key="h" :value="h">{{ 2 * h }} × {{ h }}</option>
+          </select>
+        </label>
+        <p v-else-if="masked && inputImg" class="hint">Output size matches the {{ inputImg.width }} × {{ inputImg.height }} input.</p>
+        <label v-else-if="!world && !editing" class="inline">Size
           <select v-model.number="size">
             <option :value="256">256 × 256</option>
             <option :value="384">384 × 384</option>
@@ -451,7 +510,7 @@ onMounted(async () => {
         <label class="block">Leave out
           <input v-model="negative" class="field" type="text" placeholder="blurry, text" aria-label="Negative prompt" />
         </label>
-        <p class="hint">Leaving things out needs a guidance above 1.</p>
+        <p class="hint">Leaving things out needs {{ world ? 'a true CFG scale' : 'guidance' }} above 1.</p>
       </section>
     </aside>
 
@@ -481,13 +540,13 @@ onMounted(async () => {
         <textarea
           v-model="prompt"
           rows="2"
-          :placeholder="phase === 'idle' ? 'Load a model first' : editKind === 'instruct' ? 'Say what to change, e.g. make it winter' : 'Describe the image'"
+          :placeholder="phase === 'idle' ? 'Load a model first' : !needsPrompt ? 'Optional description of the panorama' : editKind === 'instruct' ? 'Say what to change, e.g. make it winter' : 'Describe the image'"
           :aria-label="editKind === 'instruct' ? 'Edit instruction' : 'Image description'"
           :disabled="!session"
           @keydown="onKey"
         ></textarea>
         <div class="actions">
-          <button type="submit" class="primary" :disabled="phase !== 'ready' || !prompt.trim()">{{ editing ? 'Edit' : 'Generate' }}</button>
+          <button type="submit" class="primary" :disabled="phase !== 'ready' || (needsPrompt && !prompt.trim())">{{ editing ? 'Edit' : 'Generate' }}</button>
         </div>
       </form>
     </section>

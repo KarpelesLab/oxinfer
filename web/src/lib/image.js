@@ -58,6 +58,14 @@ export class HttpImage {
   async generate(p, onStep, onStage) {
     this.ctl = new AbortController();
     const opt = (k, v) => (v === null || v === undefined || v === '' || Number.isNaN(v) ? {} : { [k]: v });
+    const settings = {
+      ...opt('negative_prompt', p.negative),
+      ...opt('steps', p.steps),
+      ...opt('guidance', p.guidance),
+      ...opt('true_cfg_scale', p.trueCfg),
+      ...opt('seed', p.seed),
+      ...(p.width && p.height ? { size: `${p.width}x${p.height}` } : {}),
+    };
     let r;
     if (p.image) {
       const f = new FormData();
@@ -67,7 +75,7 @@ export class HttpImage {
       if (p.mask) f.append('mask', await pngBlob(p.mask), 'mask.png');
       f.append('response_format', 'b64_json');
       f.append('stream', 'true');
-      for (const [k, v] of Object.entries({ ...opt('negative_prompt', p.negative), ...opt('steps', p.steps), ...opt('guidance', p.guidance), ...opt('seed', p.seed), ...opt('strength', p.strength) })) {
+      for (const [k, v] of Object.entries({ ...settings, ...opt('strength', p.strength) })) {
         f.append(k, String(v));
       }
       r = await this.api.raw('v1/images/edits', { method: 'POST', body: f, signal: this.ctl.signal });
@@ -77,14 +85,10 @@ export class HttpImage {
         json: {
           model: this.model,
           prompt: p.prompt,
-          size: `${p.width}x${p.height}`,
+          ...settings,
           n: 1,
           response_format: 'b64_json',
           stream: true,
-          ...opt('negative_prompt', p.negative),
-          ...opt('steps', p.steps),
-          ...opt('guidance', p.guidance),
-          ...opt('seed', p.seed),
         },
         signal: this.ctl.signal,
       });

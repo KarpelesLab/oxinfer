@@ -1942,6 +1942,12 @@ mod tests {
             dir.display()
         );
         let api = Api::new(super::super::ServerOptions::from_pairs(&opts).unwrap()).unwrap();
+        let models = api.models_local_json();
+        for (id, mode) in [("pano", "text"), ("sky", "sky")] {
+            let m = models.iter().find(|m| m["id"] == id).unwrap();
+            assert_eq!(m["world_mode"], mode);
+            assert_eq!(m["loaded"], false);
+        }
         let check = |req: ApiRequest, param: &str| {
             let r = api.handle(&req).collect();
             let v: Value = serde_json::from_slice(&r.body).unwrap();

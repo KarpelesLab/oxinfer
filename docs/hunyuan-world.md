@@ -123,6 +123,14 @@ oxinfer serve --listen 127.0.0.1:8080 --no-auto-models \
     --model repaint=tencent/HunyuanWorld-1,world_mode=scene
 ```
 
+In the local web interface, open **Create → Image** and choose the registered
+model. For text and perspective photos, choose a 2:1 output size. The default
+is 1920 × 960. For scene and sky edits, supply a panorama and a matching
+white-to-repaint mask. Masked edits keep the input dimensions. You can leave
+the description blank for edits and use the adapter defaults for guidance,
+true CFG scale and steps. The model lists expose the selected adapter as
+`world_mode`, including when the server hides the model path from a user key.
+
 Use JSON for text generation and multipart uploads for edits. The examples
 save the returned PNGs using `jq` and `base64`.
 

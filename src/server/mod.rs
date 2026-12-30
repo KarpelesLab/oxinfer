@@ -2603,6 +2603,11 @@ impl Api {
                     "kind": kind.map(Kind::as_str),
                     "loaded": loaded,
                 });
+                if kind == Some(Kind::Image)
+                    && let Some(mode) = self.models.panorama_mode(&id)
+                {
+                    m["world_mode"] = json!(mode);
+                }
                 if kind == Some(Kind::Rerank) {
                     m["capabilities"] = json!(["rerank"]);
                     return m;

@@ -106,6 +106,7 @@ function remoteEntry(c) {
     options: c.options,
     kind: c.kind,
     audio_out: c.audio_out,
+    world_mode: c.world_mode,
     loaded: c.loaded.length > 0,
     busy: false,
     memory: at?.memory || 0,

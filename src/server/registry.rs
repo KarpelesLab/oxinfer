@@ -1026,6 +1026,17 @@ impl Registry {
         }
     }
 
+    /// The input contract for a registered panorama model, including when
+    /// the client is a user key and cannot read model paths or options.
+    pub(super) fn panorama_mode(&self, id: &str) -> Option<&'static str> {
+        Some(match self.check_image(id).ok()?? {
+            WorldMode::Text => "text",
+            WorldMode::Image => "image",
+            WorldMode::Scene => "scene",
+            WorldMode::Sky => "sky",
+        })
+    }
+
     /// [`wrong_kind`], and for a chat request to an Orpheus checkpoint (a Llama that the server
     /// lists as a speech model) what to do instead.
     fn wrong_kind(&self, e: &Entry, kind: Kind, want: Kind) -> ApiError {

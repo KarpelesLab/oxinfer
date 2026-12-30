@@ -1,6 +1,7 @@
 // Headless model loader and tool cancellation checks. Only browser I/O and the engines are fakes.
 import assert from 'node:assert/strict';
 import { gzipSync } from 'node:zlib';
+import { HttpImage } from '../src/lib/image.js';
 import { HttpChat, WasmChat } from '../src/lib/chat.js';
 import { loadFromFolder, loadModel } from '../src/lib/loader.js';
 
@@ -86,5 +87,36 @@ for (const stop of [true, false]) {
     assert.equal(next, stop ? 0 : 1);
   }
   assert.deepEqual(http.messages[1].tool_calls.map((c) => c.id), http.messages.filter((m) => m.role === 'tool').map((m) => m.tool_call_id));
+}
+// The panorama adapter is part of the registered model, never a request
+// field. Only text and perspective photo inputs set the output dimensions.
+{
+  const sent = [];
+  const session = new HttpImage({
+    async raw(path, init) {
+      sent.push([path, init.json || Object.fromEntries(init.body)]);
+      throw new Error('request captured');
+    },
+  }, 'pano');
+  const image = { url: 'data:image/png;base64,iVBORw0KGgo=' };
+  const options = { prompt: 'lake', width: 1024, height: 512, trueCfg: 2 };
+  await assert.rejects(session.generate(options), /request captured/);
+  await assert.rejects(session.generate({ ...options, image, strength: 1 }), /request captured/);
+  await assert.rejects(session.generate({ prompt: '', image, mask: image, strength: 1 }), /request captured/);
+  const [[generate, text], [edit, photo], [, masked]] = sent;
+  assert.equal(generate, 'v1/images/generations');
+  assert.equal(edit, 'v1/images/edits');
+  assert.equal(text.size, '1024x512');
+  assert.equal(photo.size, text.size);
+  assert.equal(text.true_cfg_scale, 2);
+  assert.equal(photo.true_cfg_scale, '2');
+  assert.equal(photo.strength, '1');
+  assert.equal(masked.prompt, '');
+  assert.ok(masked.mask.size > 0);
+  assert.equal(masked.size, undefined);
+  for (const [, body] of sent) {
+    assert.equal(body.model, 'pano');
+    assert.equal(body.world_mode, undefined);
+  }
 }
 console.log('browser loader and chat checks passed');

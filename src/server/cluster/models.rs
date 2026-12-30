@@ -514,6 +514,7 @@ fn catalogue(api: &Api) -> Value {
         id: String,
         kind: Option<String>,
         audio_out: Option<String>,
+        world_mode: Option<String>,
         source: Option<String>,
         options: Vec<(String, String)>,
         listed: bool,
@@ -533,6 +534,7 @@ fn catalogue(api: &Api) -> Value {
                         id: id.to_string(),
                         kind: None,
                         audio_out: None,
+                        world_mode: None,
                         source: None,
                         options: Vec::new(),
                         listed: true,
@@ -544,6 +546,7 @@ fn catalogue(api: &Api) -> Value {
             let row = &mut rows[at];
             row.kind = row.kind.take().or_else(|| own(m, "kind"));
             row.audio_out = row.audio_out.take().or_else(|| own(m, "audio_out"));
+            row.world_mode = row.world_mode.take().or_else(|| own(m, "world_mode"));
             if row.source.is_none() {
                 row.source = own(m, "source");
                 row.options = m
@@ -583,6 +586,7 @@ fn catalogue(api: &Api) -> Value {
                 any = true;
                 row.kind = row.kind.take().or_else(|| own(d, "kind"));
                 row.audio_out = row.audio_out.take().or_else(|| own(d, "audio_out"));
+                row.world_mode = row.world_mode.take().or_else(|| own(d, "world_mode"));
                 match row.at.iter_mut().find(|(seat, _)| *seat == n) {
                     Some((_, v)) => {
                         if v["disk"].is_null() {
@@ -609,6 +613,7 @@ fn catalogue(api: &Api) -> Value {
                     id: spec.to_string(),
                     kind: own(d, "kind"),
                     audio_out: own(d, "audio_out"),
+                    world_mode: own(d, "world_mode"),
                     source: Some(spec.to_string()),
                     options: Vec::new(),
                     listed: false,
@@ -666,6 +671,7 @@ fn catalogue(api: &Api) -> Value {
                 "id": r.id,
                 "kind": r.kind,
                 "audio_out": r.audio_out,
+                "world_mode": r.world_mode,
                 "source": source,
                 "options": r.options.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>(),
                 "listed": r.listed,
