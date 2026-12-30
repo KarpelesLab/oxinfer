@@ -832,26 +832,13 @@ fn grouped(ls: &[Dense], x: &[f32], t: usize) -> Buf {
     grouped_lins(&lins, x, t, ls[0].n_out, ls[0].n_in)
 }
 
-/// [`grouped`] over bare weights of one shape (blocks padded to the GEMM's row tile).
+/// [`grouped`] over bare weights of one shape.
 fn grouped_lins(lins: &[&Lin], x: &[f32], t: usize, n_out: usize, n_in: usize) -> Buf {
     let _p = crate::prof::phase(0, "vi matmul");
     let nb = lins.len();
-    let tp = t.next_multiple_of(crate::kernels::TN);
-    let segs: Vec<(usize, usize)> = (0..nb).map(|b| (b * tp, tp)).collect();
-    let mut yp = Buf::zeroed(nb * tp * n_out);
-    if tp == t {
-        crate::model::linear_grouped(lins, &segs, n_out, n_in, x, &mut yp);
-        return yp;
-    }
-    let mut xp = Buf::zeroed(nb * tp * n_in);
-    for b in 0..nb {
-        xp[b * tp * n_in..(b * tp + t) * n_in].copy_from_slice(&x[b * t * n_in..(b + 1) * t * n_in]);
-    }
-    crate::model::linear_grouped(lins, &segs, n_out, n_in, &xp, &mut yp);
+    let segs: Vec<_> = (0..nb).map(|b| (b * t, t)).collect();
     let mut y = Buf::new(nb * t * n_out);
-    for b in 0..nb {
-        y[b * t * n_out..(b + 1) * t * n_out].copy_from_slice(&yp[b * tp * n_out..(b * tp + t) * n_out]);
-    }
+    crate::model::linear_grouped(lins, &segs, n_out, n_in, x, &mut y);
     y
 }
 

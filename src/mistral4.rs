@@ -388,19 +388,10 @@ fn lin_f32(l: &Lin, n_out: usize, n_in: usize) -> Vec<f32> {
 /// goes through `ls[h]` (`[n_out, n_in]`); returns `nh` blocks of `t` rows of `n_out`.
 pub(crate) fn per_head(ls: &[Lin], x: &[f32], t: usize, n_in: usize, n_out: usize) -> Vec<f32> {
     let nh = ls.len();
-    let tp = t.next_multiple_of(TN);
-    let mut xp = vec![0f32; nh * tp * n_in];
-    for h in 0..nh {
-        xp[h * tp * n_in..(h * tp + t) * n_in].copy_from_slice(&x[h * t * n_in..(h + 1) * t * n_in]);
-    }
-    let segs: Vec<(usize, usize)> = (0..nh).map(|h| (h * tp, tp)).collect();
+    let segs: Vec<_> = (0..nh).map(|h| (h * t, t)).collect();
     let refs: Vec<&Lin> = ls.iter().collect();
-    let mut yp = vec![0f32; nh * tp * n_out];
-    linear_grouped(&refs, &segs, n_out, n_in, &xp, &mut yp);
     let mut y = vec![0f32; nh * t * n_out];
-    for h in 0..nh {
-        y[h * t * n_out..(h + 1) * t * n_out].copy_from_slice(&yp[h * tp * n_out..(h * tp + t) * n_out]);
-    }
+    linear_grouped(&refs, &segs, n_out, n_in, x, &mut y);
     y
 }
 
