@@ -513,25 +513,61 @@ unsafe impl Send for Arena<'_> {}
 unsafe impl Sync for Arena<'_> {}
 
 impl Arena<'_> {
-    /// Rows `0..rows` of `tb`, their first `n` floats each, one after the other.
-    pub(crate) fn get(&self, tb: Tb, rows: usize, n: usize) -> Vec<f32> {
-        assert!(n <= tb.n && rows <= RMAX && tb.t(rows) <= self.bytes);
-        let mut v = vec![0f32; rows * n];
-        for (j, o) in v.chunks_mut(n.max(1)).enumerate() {
-            // SAFETY: inside the arena (checked above).
-            unsafe { std::ptr::copy_nonoverlapping(self.base.add(tb.t(j)) as *const f32, o.as_mut_ptr(), n) };
+    /// Visit arena spans and the range each occupies in a packed host
+    /// buffer. Unpadded rows are a single copy, including the logits.
+    fn spans(&self, tb: Tb, first: usize, rows: usize, n: usize, mut f: impl FnMut(*mut f32, std::ops::Range<usize>)) {
+        assert!(first <= RMAX && rows <= RMAX - first && n <= tb.n);
+        if rows == 0 || n == 0 {
+            return;
         }
+        assert!(tb.at <= self.bytes && first + rows <= (self.bytes - tb.at) / 4 / tb.n);
+        let count = if n == tb.n { rows } else { 1 };
+        for j in (0..rows).step_by(count) {
+            let p = self.base.wrapping_add(tb.t(first + j)).cast::<f32>();
+            f(p, j * n..(j + count) * n);
+        }
+    }
+
+    /// Append a rectangular slice of the pass, skipping any padding.
+    pub(crate) fn append(&self, tb: Tb, first: usize, rows: usize, n: usize, v: &mut Vec<f32>) {
+        self.spans(tb, first, rows, n, |p, r| {
+            // SAFETY: spans checks the bounds. The producing device work
+            // has finished, and a parallel island uses disjoint buffers.
+            v.extend_from_slice(unsafe { std::slice::from_raw_parts(p, r.len()) });
+        });
+    }
+
+    /// `rows` of `tb` from `first`, their first `n` floats each.
+    pub(crate) fn get_rows(&self, tb: Tb, first: usize, rows: usize, n: usize) -> Vec<f32> {
+        let mut v = Vec::with_capacity(rows.checked_mul(n).unwrap());
+        self.append(tb, first, rows, n, &mut v);
         v
     }
 
-    /// Writes `v` (`[rows, n]`) to the first `n` floats of rows `0..rows` of `tb`.
+    pub(crate) fn get(&self, tb: Tb, rows: usize, n: usize) -> Vec<f32> {
+        self.get_rows(tb, 0, rows, n)
+    }
+
+    /// Writes packed rows at a row offset, leaving any padding alone.
+    pub(crate) fn put_at(&self, tb: Tb, first: usize, n: usize, v: &[f32]) {
+        assert!(v.is_empty() || (n != 0 && v.len().is_multiple_of(n)));
+        self.spans(tb, first, v.len() / n.max(1), n, |p, r| {
+            let src = &v[r];
+            // SAFETY: spans checks the bounds. The source is a host
+            // buffer separate from the pass's activation arena.
+            unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), p, src.len()) };
+        });
+    }
+
     pub(crate) fn put(&self, tb: Tb, n: usize, v: &[f32]) {
-        let rows = v.len() / n.max(1);
-        assert!(n <= tb.n && rows <= RMAX && tb.t(rows) <= self.bytes);
-        for (j, o) in v.chunks(n.max(1)).enumerate() {
-            // SAFETY: inside the arena (checked above).
-            unsafe { std::ptr::copy_nonoverlapping(o.as_ptr(), self.base.add(tb.t(j)) as *mut f32, n) };
-        }
+        self.put_at(tb, 0, n, v);
+    }
+
+    pub(crate) fn zero(&self, tb: Tb, rows: usize, n: usize) {
+        self.spans(tb, 0, rows, n, |p, r| {
+            // SAFETY: spans checks the bounds. All-zero bits are +0.0.
+            unsafe { std::ptr::write_bytes(p, 0, r.len()) };
+        });
     }
 }
 
@@ -1189,6 +1225,54 @@ pub(crate) fn pass_ran(rows: &mut [f32]) {
 mod tests {
     use super::*;
     use crate::quant::PageVec;
+
+    #[test]
+    fn arena_row_ranges_leave_padding_intact() {
+        for n in [1, 33, 64] {
+            let mut data = vec![-1f32; 64 * (RMAX + 2)];
+            let a = Arena {
+                base: data.as_mut_ptr().cast(),
+                bytes: data.len() * 4,
+                _e: std::marker::PhantomData,
+            };
+            let tb = Tb { at: 256, n: 64 };
+            let values: Vec<_> = (0..n * RMAX).map(|i| i as f32 + 0.5).collect();
+            a.put(tb, n, &values);
+            for start in 0..=RMAX {
+                for end in start..=RMAX {
+                    assert_eq!(a.get_rows(tb, start, end - start, n), values[start * n..end * n]);
+                }
+            }
+            // Interleaved records can append individual rows, and
+            // replay can restore a subrange directly from a record.
+            let mut saved = Vec::new();
+            for i in (0..RMAX).rev() {
+                a.append(tb, i, 1, n, &mut saved);
+            }
+            a.zero(tb, RMAX, n);
+            a.put_at(tb, 2, n, &saved[..3 * n]);
+            let got = a.get(tb, RMAX, n);
+            assert_eq!(&got[2 * n..5 * n], &saved[..3 * n]);
+            assert_eq!(&got[2 * n..3 * n], &values[(RMAX - 1) * n..]);
+            assert!(got[..2 * n].iter().chain(&got[5 * n..]).all(|&x| x.to_bits() == 0));
+            for (i, row) in data.as_chunks::<64>().0.iter().enumerate() {
+                let first = if i == 0 || i > RMAX { 0 } else { n };
+                assert!(row[first..].iter().all(|&x| x == -1.0));
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic]
+    fn arena_rejects_incomplete_rows_before_copying() {
+        let mut data = vec![0f32; 64 * RMAX];
+        let a = Arena {
+            base: data.as_mut_ptr().cast(),
+            bytes: data.len() * 4,
+            _e: std::marker::PhantomData,
+        };
+        a.put(Tb { at: 0, n: 64 }, 8, &[1.0; 9]);
+    }
 
     fn lcg(s: &mut u64) -> f32 {
         *s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);

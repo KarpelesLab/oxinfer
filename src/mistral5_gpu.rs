@@ -1109,7 +1109,7 @@ impl Mistral5Model<'_> {
             Island::Gdp { l, p, z } => {
                 let _p = prof::phase(16, "steps on the device: the host's recurrences");
                 let Mixer::Gdp(gd) = &self.layers[*l].mixer else { unreachable!() };
-                let v: Vec<Vec<f32>> = p.iter().zip(sizes).map(|(tb, n)| a.get(*tb, rows, n)).collect();
+                let v: [Vec<f32>; 6] = std::array::from_fn(|j| a.get(p[j], rows, sizes[j]));
                 let mut r = rec.as_deref_mut().map(|r| {
                     r.gdp.push(GdpRecord::default());
                     r.gdp.last_mut().unwrap()
@@ -1132,12 +1132,9 @@ impl Mistral5Model<'_> {
             Island::Attn { l, xa, q, k, v, att } => {
                 let _p = prof::phase(17, "steps on the device: the host's indexers and attention");
                 let Mixer::Attn(at) = &self.layers[*l].mixer else { unreachable!() };
-                let (xa, q, k, v) = (a.get(*xa, rows, h), a.get(*q, rows, aq), a.get(*k, rows, akv), a.get(*v, rows, akv));
-                let mut out = Vec::with_capacity(rows * aq);
                 let mut r0 = 0;
                 for ss in sess.chunks_mut(per) {
                     let n = if seq { rows } else { ss.len() };
-                    let r = r0..r0 + n;
                     let mut seqs: Vec<(usize, usize, &mut LayerCache)> = ss
                         .iter_mut()
                         .map(|s| match &mut s.blocks[*l] {
@@ -1145,31 +1142,31 @@ impl Mistral5Model<'_> {
                             _ => unreachable!("session of another model"),
                         })
                         .collect();
-                    out.extend(self.attn_mix(
+                    let out = self.attn_mix(
                         at,
-                        &xa[r.start * h..r.end * h],
-                        q[r.start * aq..r.end * aq].to_vec(),
-                        &k[r.start * akv..r.end * akv],
-                        &v[r.start * akv..r.end * akv],
+                        &a.get_rows(*xa, r0, n, h),
+                        a.get_rows(*q, r0, n, aq),
+                        &a.get_rows(*k, r0, n, akv),
+                        &a.get_rows(*v, r0, n, akv),
                         n,
                         &mut seqs,
-                    ));
+                    );
+                    a.put_at(*att, r0, aq, &out);
                     r0 += n;
                 }
-                a.put(*att, aq, &out);
             }
             Island::Routed { l, sc, lat, y } => {
                 let Ffn::Moe(me, ..) = &self.layers[*l].ffn else { unreachable!() };
                 let _unit = crate::stream::enter(&self.stream, *l);
                 let _p = prof::phase(10, "routed experts (router, latent projections, experts)");
                 let la = c.moe.latent;
-                let (sc, lat) = (a.get(*sc, rows, h), a.get(*lat, rows, la));
-                let out: Vec<f32> = sc
-                    .chunks(per * h)
-                    .zip(lat.chunks(per * la))
-                    .flat_map(|(x, lat)| self.routed_from(*l, me, x, Some(lat.to_vec()), x.len() / h, None))
-                    .collect();
-                a.put(*y, la, &out);
+                for r0 in (0..rows).step_by(per) {
+                    let n = (rows - r0).min(per);
+                    let x = a.get_rows(*sc, r0, n, h);
+                    let lat = a.get_rows(*lat, r0, n, la);
+                    let out = self.routed_from(*l, me, &x, Some(lat), n, None);
+                    a.put_at(*y, r0, la, &out);
+                }
             }
             Island::Capture { l, x } => {
                 let xs = a.get(*x, rows, ns * h);
@@ -1204,17 +1201,12 @@ impl Mistral5Model<'_> {
                         .gdp
                         .iter()
                         .map(|p| {
-                            let (q, k, v) = (
-                                a.get(p[0], rows, sizes[0]),
-                                a.get(p[1], rows, sizes[1]),
-                                a.get(p[2], rows, sizes[2]),
-                            );
-                            let raw = (0..rows)
-                                .flat_map(|i| {
-                                    let part = |v: &[f32], n: usize| v[i * n..(i + 1) * n].to_vec();
-                                    [part(&q, sizes[0]), part(&k, sizes[1]), part(&v, sizes[2])].concat()
-                                })
-                                .collect();
+                            let mut raw = Vec::with_capacity(rows * g.channels());
+                            for i in 0..rows {
+                                for j in 0..3 {
+                                    a.append(p[j], i, 1, sizes[j], &mut raw);
+                                }
+                            }
                             [raw, a.get(p[4], rows, sizes[4]), a.get(p[5], rows, sizes[5])]
                         })
                         .collect(),
@@ -1263,11 +1255,12 @@ impl Mistral5Model<'_> {
                 |a| {
                     for (p, rec) in plan.gdp.iter().zip(recs) {
                         let raw = &rec.raw[t0 * ch..(t0 + rows) * ch];
-                        let part = |from: usize, to: usize| -> Vec<f32> { raw.chunks(ch).flat_map(|row| row[from..to].to_vec()).collect() };
-                        a.put(p[0], nq, &part(0, nq));
-                        a.put(p[1], nk, &part(nq, nq + nk));
-                        a.put(p[2], ch - nq - nk, &part(nq + nk, ch));
-                        a.put(p[3], inner, &vec![0f32; rows * inner]);
+                        for (i, row) in raw.chunks_exact(ch).enumerate() {
+                            a.put_at(p[0], i, nq, &row[..nq]);
+                            a.put_at(p[1], i, nk, &row[nq..nq + nk]);
+                            a.put_at(p[2], i, ch - nq - nk, &row[nq + nk..]);
+                        }
+                        a.zero(p[3], rows, inner);
                         a.put(p[4], nh, &rec.decay[t0 * nh..(t0 + rows) * nh]);
                         a.put(p[5], nh * r, &rec.beta[t0 * nh * r..(t0 + rows) * nh * r]);
                     }
