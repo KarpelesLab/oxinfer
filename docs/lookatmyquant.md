@@ -305,6 +305,23 @@ top-five log probabilities matched bit for bit at all five budgets.
 | 6,144 | 4,884 | 6,689 | 10.63 | 7.49 |
 | 8,192 | 6,512 | 8,895 | 8.03 | 7.46 |
 
+With smaller reservations per size class and priority for frequently
+selected experts, the same M3 Ultra held 265 slots at 256 MiB and 545 at
+512 MiB. The stock router took the first 128 tokens of
+`tools/bench/corpus.txt` followed by 64 greedy tokens. The table compares
+two runs per budget and build, reversing budget order. Checksums of all
+generated IDs and top-five log probabilities matched.
+
+| Budget, MiB | Slots | GB read per request | Prompt tok/s | Decode tok/s |
+|---:|---:|---:|---:|---:|
+| 256 | 203 → 265 | 22.74 → 22.55 | 115.0 → 112.1 | 26.9 → 28.7 |
+| 512 | 407 → 545 | 23.39 → 17.66 | 115.4 → 117.7 | 26.9 → 29.8 |
+
+These reads exclude loading and include bytes served from the OS file
+cache. Subtracting a separate run with one output token, the 63 additional
+tokens accounted for 18.11 → 17.91 GB at 256 MiB and 18.91 → 13.15 GB
+at 512 MiB.
+
 ### Hadamard transforms on Metal
 
 Compiling separate one-, two- and three-stage butterfly passes keeps the
