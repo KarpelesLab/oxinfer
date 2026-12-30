@@ -788,6 +788,21 @@ unsafe fn mx_scales(p: *const u8) -> __m256 {
     _mm256_castsi256_ps(_mm256_blendv_epi8(normal, tiny, _mm256_cmpgt_epi32(_mm256_set1_epi32(2), e)))
 }
 
+/// Codes and scales of eight consecutive MXFP4 blocks.
+#[inline(always)]
+unsafe fn mx_block(p: *const u8, bias: i8) -> ([__m512i; 4], __m256) {
+    let t = _mm_xor_si128(_mm_loadu_si128(KVALUES_MXFP4.as_ptr().cast()), _mm_set1_epi8(bias));
+    let lut = _mm512_broadcast_i32x4(t);
+    let mut w = [_mm512_setzero_si512(); 4];
+    for (i, v) in w.iter_mut().enumerate() {
+        let q = p.add(i * 34 + 1);
+        let a = _mm_loadu_si128(q.cast());
+        let b = _mm_loadu_si128(q.add(17).cast());
+        *v = map_nibbles::<false>(_mm256_set_m128i(b, a), lut);
+    }
+    (w, mx_scales(p))
+}
+
 /// Eight consecutive Q8_0 or MXFP4 blocks, keeping both 16-value dot products of
 /// each block separate until after applying the float scale. Flipping the
 /// high bit adds 128 to each signed byte for `vpdpbusd`. `n32h` supplies
@@ -809,16 +824,7 @@ unsafe fn rows_symmetric<const TC: usize, const MX: bool>(m: &GgufMatrix, x: &Ac
         for (sb, b) in m.row(r).chunks_exact(8 * ts).enumerate() {
             let p = b.as_ptr();
             let (w, s) = if MX {
-                let t = _mm_xor_si128(_mm_loadu_si128(KVALUES_MXFP4.as_ptr().cast()), _mm_set1_epi8(-128));
-                let lut = _mm512_broadcast_i32x4(t);
-                let mut w = [_mm512_setzero_si512(); 4];
-                for (i, v) in w.iter_mut().enumerate() {
-                    let q = p.add(i * 34 + 1);
-                    let a = _mm_loadu_si128(q.cast());
-                    let b = _mm_loadu_si128(q.add(17).cast());
-                    *v = map_nibbles::<false>(_mm256_set_m128i(b, a), lut);
-                }
-                (w, mx_scales(p))
+                mx_block(p, -128)
             } else {
                 let d: [u16; 8] = std::array::from_fn(|i| p.add(i * 34).cast::<u16>().read_unaligned());
                 let s = _mm256_cvtph_ps(_mm_loadu_si128(d.as_ptr().cast()));
@@ -897,24 +903,60 @@ unsafe fn nvfp4_block(b: &[u8; 4 * 36], bias: i8) -> ([__m512i; 4], __m512) {
     (w, _mm512_mask_sub_ps(f, sub, f, _mm512_set1_ps(1.0 / 128.0)))
 }
 
-fn can_unpack_nvfp4(kind: GgmlType, blocks: &[u8]) -> bool {
-    kind == GgmlType::NVFP4 && blocks.len().is_multiple_of(4 * 36) && crate::kernels::i8gemm::available()
+/// Which formats have a full 256 weights at a time for `unpack_wide`.
+/// A partial group of 32- or 64-weight blocks takes the AVX2 fallback.
+fn wide_unpack(kind: GgmlType, blocks: &[u8]) -> bool {
+    use GgmlType::*;
+    match kind {
+        Q3_K | IQ4_XS => {}
+        MXFP4 if blocks.len().is_multiple_of(8 * 17) => {}
+        NVFP4 if blocks.len().is_multiple_of(4 * 36) => {}
+        _ => return false,
+    }
+    crate::kernels::i8gemm::available()
 }
 
-/// The same unpacking for the int8 GEMM and for groups of tokens using
-/// [`rows_lanes`]. Four NVFP4 blocks (256 values) per iteration.
+/// The same unpacking as the dot products, for the int8 GEMM and for
+/// groups of tokens using [`rows_lanes`]. Write the signed bytes of
+/// `decode_i8`, undoing any bias for unsigned dot products.
 ///
 /// # Safety
-/// AVX-512 BW. `blocks` contains whole groups of four, `q` has room for
-/// their values and `s` for the scales (one per 16 values).
+/// AVX-512 BW. `wide_unpack(kind, blocks)` is true. `q` has room for
+/// the weights and `s` for the scales (one per 16 values).
 #[target_feature(enable = "avx512f,avx512bw,avx2,fma,f16c")]
-unsafe fn unpack_nvfp4(blocks: &[u8], q: *mut i8, s: *mut f32) {
-    for (i, b) in blocks.as_chunks::<{ 4 * 36 }>().0.iter().enumerate() {
-        let (w, sc) = nvfp4_block(b, 0);
+unsafe fn unpack_wide(kind: GgmlType, blocks: &[u8], q: *mut i8, s: *mut f32) {
+    use GgmlType::*;
+    #[inline(always)]
+    unsafe fn store(q: *mut i8, s: *mut f32, i: usize, block: ([__m512i; 4], __m512), bias: i8) {
+        let (w, sc) = block;
         for (j, v) in w.iter().enumerate() {
-            _mm512_storeu_si512(q.add(QK_K * i + 64 * j).cast(), *v);
+            _mm512_storeu_si512(q.add(QK_K * i + 64 * j).cast(), _mm512_sub_epi8(*v, _mm512_set1_epi8(bias)));
         }
         _mm512_storeu_ps(s.add(16 * i), sc);
+    }
+    match kind {
+        Q3_K => {
+            for (i, b) in blocks.as_chunks::<110>().0.iter().enumerate() {
+                store(q, s, i, q3_block(b), 4);
+            }
+        }
+        IQ4_XS => {
+            for (i, b) in blocks.as_chunks::<136>().0.iter().enumerate() {
+                store(q, s, i, iq4xs_block(b), -128);
+            }
+        }
+        MXFP4 => {
+            for (i, b) in blocks.as_chunks::<{ 8 * 17 }>().0.iter().enumerate() {
+                let (w, sc) = mx_block(b.as_ptr(), 0);
+                store(q, s, i, (w, per16(sc)), 0);
+            }
+        }
+        NVFP4 => {
+            for (i, b) in blocks.as_chunks::<{ 4 * 36 }>().0.iter().enumerate() {
+                store(q, s, i, nvfp4_block(b, 0), 0);
+            }
+        }
+        _ => unreachable!(),
     }
 }
 
@@ -2622,10 +2664,10 @@ impl LaneRow {
 #[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn unpack_blocks(kind: GgmlType, blocks: &[u8], u: &mut LaneRow, starts: bool) -> bool {
     use GgmlType::*;
-    let nvfp4 = can_unpack_nvfp4(kind, blocks);
-    if nvfp4 || grid_unpack(kind) {
-        if nvfp4 {
-            unpack_nvfp4(blocks, u.q.as_mut_ptr(), u.s.as_mut_ptr());
+    let wide = wide_unpack(kind, blocks);
+    if wide || grid_unpack(kind) {
+        if wide {
+            unpack_wide(kind, blocks, u.q.as_mut_ptr(), u.s.as_mut_ptr());
         } else {
             unpack_grid(kind, blocks, u.q.as_mut_ptr(), u.s.as_mut_ptr());
         }
@@ -2867,8 +2909,8 @@ pub(super) fn i8_layout(kind: GgmlType) -> Option<(bool, bool)> {
 #[target_feature(enable = "avx2,fma,f16c")]
 pub(super) unsafe fn unpack_cols_i8(kind: GgmlType, blocks: &[u8], q: *mut i8, s: *mut f32, m: *mut f32) {
     use GgmlType::*;
-    if can_unpack_nvfp4(kind, blocks) {
-        return unpack_nvfp4(blocks, q, s);
+    if wide_unpack(kind, blocks) {
+        return unpack_wide(kind, blocks, q, s);
     }
     if grid_unpack(kind) {
         return unpack_grid(kind, blocks, q, s);
@@ -3062,46 +3104,53 @@ mod tests {
         }
     }
 
-    /// Include every byte as a scale, also subnormal scales, 0x7f
-    /// (zero) and the unused encodings with bit 7 set.
+    /// The prefill unpackers and their partial-group fallback, with
+    /// guards on all outputs. Include every FP4 scale byte.
     #[test]
-    fn nvfp4_unpack_matches_decode_i8() {
+    fn wide_unpack_matches_decode_i8() {
+        use GgmlType::*;
         if !crate::kernels::i8gemm::available() {
             return;
         }
-        let mut seed = 0x1752;
-        let mut raw = random_blocks(GgmlType::NVFP4, 64, &mut seed);
-        let mut want_q = [0i8; 64 * 64];
-        let mut want_s = [0f32; 256];
-        for (i, blk) in raw.as_chunks_mut::<36>().0.iter_mut().enumerate() {
-            for (j, x) in blk[..4].iter_mut().enumerate() {
-                *x = (4 * i + j) as u8;
-            }
-            decode_i8(
-                GgmlType::NVFP4,
-                blk,
-                &mut want_q[i * 64..][..64],
-                &mut want_s[i * 4..][..4],
-                &mut [0f32; 4],
-            );
-        }
-        for nb in [1, 3, 4, 5, 64] {
-            let mut q = [0x55i8; 64 * 64];
-            let mut s = [f32::NAN; 256];
-            // SAFETY: feature check above and room for 64 blocks. No offsets.
-            unsafe {
-                unpack_cols_i8(
-                    GgmlType::NVFP4,
-                    &raw[..nb * 36],
-                    q.as_mut_ptr(),
-                    s.as_mut_ptr(),
-                    std::ptr::null_mut(),
+        for kind in [NVFP4, MXFP4, Q2_K, Q3_K, Q6_K, IQ4_XS] {
+            let (bs, ts) = (kind.block_size(), kind.type_size());
+            let n = if kind == MXFP4 { 256 } else { 64 };
+            let mut seed = 0x1752;
+            let mut raw = random_blocks(kind, n, &mut seed);
+            let mut want_q = vec![0i8; bs * n];
+            let mut want_s = vec![0f32; bs * n / 16];
+            let mut want_m = vec![0f32; bs * n / 16];
+            for (i, blk) in raw.chunks_exact_mut(ts).enumerate() {
+                if matches!(kind, NVFP4 | MXFP4) {
+                    let count = if kind == NVFP4 { 4 } else { 1 };
+                    for (j, x) in blk[..count].iter_mut().enumerate() {
+                        *x = (count * i + j) as u8;
+                    }
+                }
+                let has_min = decode_i8(
+                    kind,
+                    blk,
+                    &mut want_q[i * bs..][..bs],
+                    &mut want_s[i * bs / 16..][..bs / 16],
+                    &mut want_m[i * bs / 16..][..bs / 16],
                 );
+                assert_eq!(has_min, kind == Q2_K);
             }
-            assert_eq!(q[..nb * 64], want_q[..nb * 64]);
-            assert_eq!(s[..nb * 4], want_s[..nb * 4]);
-            assert!(q[nb * 64..].iter().all(|&v| v == 0x55));
-            assert!(s[nb * 4..].iter().all(|v| v.is_nan()));
+            for nb in [1, 3, 4, 5, 8, 9, n] {
+                let k = nb * bs;
+                let mut q = vec![0x55i8; k + 256];
+                let mut s = vec![f32::NAN; k / 16 + 16];
+                let mut m = s.clone();
+                // SAFETY: feature check above and room for all outputs.
+                unsafe { unpack_cols_i8(kind, &raw[..nb * ts], q.as_mut_ptr(), s.as_mut_ptr(), m.as_mut_ptr()) };
+                let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+                assert_eq!(q[..k], want_q[..k], "{kind}: values");
+                assert_eq!(bits(&s[..k / 16]), bits(&want_s[..k / 16]), "{kind}: scales");
+                let end = if kind == Q2_K { k / 16 } else { 0 };
+                assert_eq!(bits(&m[..end]), bits(&want_m[..end]), "{kind}: offsets");
+                assert!(q[k..].iter().all(|&v| v == 0x55));
+                assert!(s[k / 16..].iter().chain(&m[end..]).all(|v| v.is_nan()));
+            }
         }
     }
 
