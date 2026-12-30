@@ -81,7 +81,11 @@ pub trait Load8: Copy {
     /// 8 consecutive weights as f32 lanes.
     unsafe fn load8(p: *const Self) -> __m256;
     /// 16 consecutive weights as f32 lanes. Requires AVX-512F.
-    unsafe fn load16(p: *const Self) -> __m512;
+    unsafe fn load16(p: *const Self) -> __m512 {
+        let lo = _mm256_castps_si256(Self::load8(p));
+        let hi = _mm256_castps_si256(Self::load8(p.add(8)));
+        _mm512_castsi512_ps(_mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi))
+    }
     fn to_f32(self) -> f32;
 }
 impl Load8 for u16 {
