@@ -109,7 +109,7 @@ impl ExpertSlots {
     /// Plain LRU then evicts the next chunk's hits just before they are needed.
     /// Keep each layer's busiest experts at normal priority. Reuse the other
     /// slots first, leaving room for up to a layer (at most half the cache).
-    /// Nothing is pinned. A decode hit restores normal LRU priority.
+    /// Nothing is pinned. A decode hit gives at least normal LRU priority.
     pub(crate) fn finish_prompt(&mut self, layer: usize, layers: usize, by: &[Vec<(u32, f32)>]) {
         let scratch = by.len().min(self.len() / 2);
         let keep = (self.len() - scratch) / layers;
@@ -125,10 +125,23 @@ impl ExpertSlots {
                 Some((std::cmp::Reverse(rows.len()), e, s))
             })
             .collect();
+        let active = used.len();
         if used.len() > keep {
             used.select_nth_unstable(keep);
             for &(_, _, s) in &used[keep..] {
                 self.prioritize(s, 1);
+            }
+            used.truncate(keep);
+        }
+        // In mixed-size caches each group has fewer eviction candidates, and
+        // some groups can be crowded even while others have spare slots. Give
+        // the busiest entries up to eight extra passes within their own group.
+        // In trace replays, retaining old priorities could crowd out new hits
+        // if a layer could keep less than a fifth of its active experts.
+        if active.div_ceil(5) <= keep && self.slots.first().is_some_and(|s| s.group != 0) {
+            for (std::cmp::Reverse(count), _, s) in used {
+                let extra = (count - 1).min(8) * layers;
+                self.prioritize(s, self.slots[s].priority.max(self.clock + extra as u64));
             }
         }
     }
@@ -169,6 +182,24 @@ impl ExpertSlots {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_prompt_routes_break_a_tie_in_a_crowded_group() {
+        let mut c = ExpertSlots::grouped([4, 4, 8, 8, 8, 8, 8, 8].into_iter());
+        c.advance();
+        c.claim_group((0, 0), 4, false).unwrap();
+        c.claim_group((0, 1), 4, false).unwrap();
+        let by = vec![vec![(0, 1.0); 5], vec![(0, 1.0)], vec![], vec![]];
+        c.finish_prompt(0, 2, &by);
+        c.advance();
+        assert_eq!(c.claim_group((1, 2), 4, false), Some((1, true)));
+        assert_eq!(c.claim_group((0, 0), 4, false), Some((0, false)));
+        for _ in 0..20 {
+            c.advance();
+        }
+        c.claim_group((1, 2), 4, false).unwrap();
+        assert_eq!(c.claim_group((1, 3), 4, false), Some((0, true)));
+    }
 
     #[test]
     fn groups_evict_only_their_own_slots() {

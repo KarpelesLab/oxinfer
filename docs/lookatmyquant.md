@@ -218,6 +218,15 @@ each chunk and generated token matched byte for byte.
 | fast | Prompt | 8,872 (8.65 GB) | 5,783 (5.72 GB) |
 | fast | Decode | 1,263 (1.19 GB) | 397 (0.38 GB) |
 
+Within a size group, CUDA can also give an expert one extra pass of
+eviction priority per repeat in a prompt chunk, capped at eight. Only
+the layer's busiest experts qualify, and only where its share of the
+cache holds at least a fifth of the active cold experts. Replaying the
+five sessions' recorded routes through the slot allocator at 3,072 MiB
+reduced total prompt and decode reads from 26.46 to 21.41 GB with the
+stock router, and 14.60 to 13.46 GB with fast routing. These figures
+measure bytes fetched, including reads served by the OS file cache.
+
 ### CUDA kernel measurements
 
 The CUDA kernels now keep the Hadamard butterflies in registers, read
