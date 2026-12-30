@@ -132,10 +132,12 @@ pub fn resolve_with(spec: &str, cache_dir: Option<&Path>, mmproj: &crate::pixtra
 /// ([`resolve_gguf_for`]).
 pub fn resolve_for(spec: &str, cache_dir: Option<&Path>, mmproj: &crate::pixtral::Mmproj, draft: crate::dspark::Fetch) -> Result<PathBuf> {
     let p = Path::new(spec);
-    if p.is_dir() || crate::gguf::is_gguf(p) {
+    if p.is_dir() {
         return Ok(p.to_path_buf());
     }
-    crate::gguf::check_magic(p)?;
+    if let Some(model) = crate::gguf::local_model(p)? {
+        return Ok(model);
+    }
     // A GigaAM checkpoint of Sber's CDN by the reference's name (`gigaam:v2_rnnt`).
     if let Some(name) = spec.strip_prefix("gigaam:") {
         return crate::gigaam::config::fetch_cdn(name, cache_dir);

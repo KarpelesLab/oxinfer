@@ -7066,10 +7066,11 @@ pub fn resolve_model_for(
     {
         let _ = (cache_dir, mmproj, draft);
         let p = PathBuf::from(spec);
-        if p.is_dir() || crate::gguf::is_gguf(&p) {
+        if p.is_dir() {
             Ok(p)
+        } else if let Some(model) = crate::gguf::local_model(&p)? {
+            Ok(model)
         } else {
-            crate::gguf::check_magic(&p)?;
             bail!("{spec}: not a directory or GGUF file (built without the `hf` feature, so repo ids cannot be fetched)")
         }
     }

@@ -2127,6 +2127,21 @@ pub fn split_name(name: &str) -> Option<(&str, usize, usize, usize)> {
     Some((prefix, idx.parse().ok()?, count.parse().ok()?, idx.len()))
 }
 
+/// Resolve a local GGUF model for a load. The weights can be opened
+/// through any numbered part, but the config, tokenizer, chat template and
+/// draft lookup all need the first one, even before the weights are opened.
+pub(crate) fn local_model(path: &Path) -> Result<Option<std::path::PathBuf>> {
+    if !is_gguf(path) {
+        check_magic(path)?;
+        return Ok(None);
+    }
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if split_name(name).is_some_and(|(_, i, n, _)| (2..=n).contains(&i)) {
+        return Ok(split_files(path)?.into_iter().next());
+    }
+    Ok(Some(path.to_path_buf()))
+}
+
 /// All files of the GGUF model `path` belongs to, in order: `path` alone, or for a split model
 /// (`split.count` > 1, files `name-00001-of-00009.gguf` ...) every part, given any of them.
 pub fn split_files(path: &Path) -> Result<Vec<std::path::PathBuf>> {
@@ -2681,6 +2696,9 @@ mod tests {
         write_table(&q8, 1, Q8_0);
         assert_eq!(split_files(&first).unwrap(), vec![first.clone(), q8]);
         std::fs::copy(bf16, &second).unwrap();
+        for file in [&first, &second, &dir] {
+            assert_eq!(crate::engine::resolve_model(file.to_str().unwrap(), None).unwrap(), first);
+        }
         assert_eq!(split_files(&first).unwrap(), vec![first, second]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
