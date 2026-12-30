@@ -574,12 +574,19 @@ stream still has 2,688 values even where a matrix stores 2,816 columns.
 Only the matrix inputs grow. The device plans require the original
 widths, so this layout runs on the CPU, including with `--stream`.
 
-The Cascade 3 recipeM layout was checked with its real header and
-zero-filled tensor data. With BoldingBuilds' Lightning 30B IQ3_XXS
-ShimQuant weights (12.6 GB), a greedy two-sentence answer about the
-color of the sky matched across a memory-mapped run and a streamed run
-with a 3 GB cache budget (85 prompt and 56 decode tokens). Tests also
-compare a small model before and after padding with nonzero values,
+Two BoldingBuilds conversions ran on a Threadripper 9970X with 12 threads.
+The same 85-token prompt asked for two sentences on why the sky looks
+blue. For each file the greedy answer matched byte for byte between
+`--mmap` and `--mmap --stream --cache-budget-gb 3`.
+
+| Community checkpoint | File size | Decode tokens |
+|---|---:|---:|
+| Cascade3-30B-A3B-Abliterated-recipeM-ShimQuant | 11.2 GB | 67 |
+| Nemotron-3.5-Lightning-30B-A3B-ShimQuant-IQ3_XXS | 12.6 GB | 56 |
+
+The abliterated checkpoint has modified weights. The NVIDIA Cascade 3
+results elsewhere on this page refer to the original model. Unit tests
+also compare a small model before and after padding with nonzero values,
 including Q8_0 experts and simultaneous sessions.
 
 Jpluethe's Q4_K_M (24.5 GB; 25

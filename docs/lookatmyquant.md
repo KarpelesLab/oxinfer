@@ -146,6 +146,19 @@ ROWS_CHECK=1 OXINFER_ROWS_CPU=1 OXINFER_ROWS_CTX=12 OXINFER_ROWS_EXPERT_MB=256 \
 cargo run --profile ci --all-features --example rows_bench -- "$pack" 3 2,4,8,15
 ```
 
+For throughput, omit `ROWS_CHECK` and time five steps after the warmup.
+`OXINFER_ROWS_SERIAL=1` runs the sessions one at a time. These are the
+ranges from two runs per mode on a shared Threadripper 9970X with twelve
+pinned threads. Throughput varied with the other jobs. Read volume was
+much more stable and counts expert file reads even when the OS cached
+the data.
+
+| Sessions | Serial tok/s | Batched tok/s | Serial MiB/step | Batched MiB/step |
+|---|---:|---:|---:|---:|
+| 2 | 2.2–3.3 | 5.2–8.3 | 264 | 256 |
+| 4 | 2.8–3.3 | 6.6–10.3 | 682–683 | 638 |
+| 8 | 3.4–4.1 | 8.8–9.0 | 1,198–1,199 | 960–961 |
+
 ## Decoding on Metal
 
 A pack's decode steps run on a plan of their own (`src/lamq_metal.rs`, kernels in
