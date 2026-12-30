@@ -2236,6 +2236,12 @@ fn deepseek_requests_follow_the_encoder() {
             anthropic(json!([user("Hi")]), format.clone()),
             hi + (header.len() + written.len()) as u64
         );
+        let native = json!({"output_config":{"format":{"type":"json_schema","schema":schema}}});
+        assert_eq!(
+            anthropic(json!([user("Hi")]), native),
+            hi + (header.len() + written.len()) as u64,
+            "Messages output_config, v41 {v41}"
+        );
         // Without a system message: one that holds the section alone. V4.1 writes it after
         // its `<｜System｜>` token, V4 right after the beginning of the sentence.
         // (V4 writes the blank line before the section only after something.)

@@ -1735,6 +1735,37 @@ fn anthropic_to_openai(v: &Value, signer: Option<&super::sign::ThinkingSigner>) 
             out[to] = x.clone();
         }
     }
+    // Messages and count_tokens must pass exactly the same schema and
+    // effort to the chat template. The beta API called this output_format.
+    let config = &v["output_config"];
+    if !config.is_null() && !config.is_object() {
+        return Err(bad("output_config must be an object", "output_config"));
+    }
+    let effort = &config["effort"];
+    if !effort.is_null() {
+        if !matches!(effort.as_str(), Some("low" | "medium" | "high" | "xhigh" | "max")) {
+            return Err(bad(
+                "output_config.effort must be low, medium, high, xhigh or max",
+                "output_config.effort",
+            ));
+        }
+        out["reasoning_effort"] = effort.clone();
+    }
+    for (path, format) in [("output_config.format", &config["format"]), ("output_format", &v["output_format"])] {
+        if format.is_null() {
+            continue;
+        }
+        if !out["response_format"].is_null() {
+            return Err(bad(
+                "specify only one of output_config.format, output_format and response_format",
+                path,
+            ));
+        }
+        if format["type"] != "json_schema" || !format["schema"].is_object() {
+            return Err(bad(&format!("{path} requires type json_schema and a schema object"), path));
+        }
+        out["response_format"] = json!({"type": "json_schema", "schema": format["schema"]});
+    }
     match v.pointer("/thinking/type").and_then(Value::as_str) {
         Some("enabled" | "adaptive") => out["think"] = true.into(),
         Some("disabled") => out["think"] = false.into(),
@@ -3183,6 +3214,40 @@ mod tests {
         assert_eq!(m.parts, [Part::Text("a".into()), Part::Image, Part::Text("b".into())]);
         assert_eq!(m.content, "a\nb");
         assert!(Message::from_json(&json!({"role": "assistant", "parts": ["a"]})).is_err());
+    }
+
+    #[test]
+    fn anthropic_structured_outputs_and_effort() {
+        let parse = |mut v: Value| {
+            v["model"] = json!("m");
+            v["messages"] = json!([{"role":"user","content":"hi"}]);
+            anthropic_request(&v, None)
+        };
+        let schema = json!({"type":"object","properties":{"label":{"enum":["yes","no"]}},"required":["label"]});
+        let format = json!({"type":"json_schema","schema":schema});
+        for v in [
+            json!({"output_config":{"format":format,"effort":"xhigh"}}),
+            json!({"output_format":format,"output_config":{"format":null,"effort":"xhigh"}}),
+        ] {
+            let r = parse(v).unwrap();
+            assert_eq!(r.response_format, ResponseFormat::JsonSchema(schema.clone()));
+            assert_eq!(r.effort, Some(ReasoningEffort::XHigh));
+        }
+        let r = parse(json!({"output_config":{"effort":"low"},"thinking":{"type":"disabled"}})).unwrap();
+        assert_eq!((r.think, r.effort), (Some(false), Some(ReasoningEffort::Low)));
+        let r = parse(json!({"output_config":{"format":null,"effort":null},"output_format":null})).unwrap();
+        assert_eq!((r.think, r.effort, r.response_format), (None, None, ResponseFormat::Text));
+        for bad in [
+            json!({"output_config":true}),
+            json!({"output_config":{"effort":"extreme"}}),
+            json!({"output_config":{"format":{}}}),
+            json!({"output_format":{"type":"text","schema":schema}}),
+            json!({"output_format":{"type":"json_schema","schema":{"type":"string","pattern":"^a"}}}),
+            json!({"output_config":{"format":format},"output_format":format}),
+            json!({"output_format":format,"response_format":{"type":"text"}}),
+        ] {
+            assert_eq!(parse(bad).unwrap_err().status, 400);
+        }
     }
 
     #[test]

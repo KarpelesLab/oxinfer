@@ -319,7 +319,37 @@ message after the results, see [Images from clients](#images-from-clients)); `to
 (`name`, `description`, `input_schema`; Anthropic's server tools such as web search are left
 out) and `tool_choice` (`auto`, `any`, `tool`, `none`); `thinking` (`enabled` or `adaptive`:
 thinking on, `disabled`: off, absent: the model's default); `max_tokens` (required, as with
-Anthropic), `temperature`, `top_p`, `top_k`, `stop_sequences`. Consecutive messages of one role
+Anthropic), `temperature`, `top_p`, `top_k`, `stop_sequences`.
+
+For structured replies, supply `output_config.format` with
+`type: "json_schema"` and a `schema` object. The same schema applies to
+streamed and ordinary replies and appears in the token count for models
+that include it in the prompt. The beta spelling `output_format` is also
+accepted. Supply only one format per request, including the
+`response_format` extension. The [supported keywords](#structured-outputs-forced-tool-calls-and-log-probabilities)
+are the same as for Chat Completions.
+
+```python
+from anthropic import Anthropic
+from pydantic import BaseModel
+
+class Book(BaseModel):
+    title: str
+    year: int
+
+client = Anthropic(base_url="http://127.0.0.1:8080", api_key="local")
+reply = client.messages.parse(
+    model="qwen", max_tokens=128, output_format=Book,
+    messages=[{"role": "user", "content": "Extract the book from 'Emma was published in 1815.'"}],
+)
+print(reply.parsed_output)
+```
+
+`output_config.effort` accepts `low`, `medium`, `high`, `xhigh` and
+`max` and uses the chat model's `reasoning_effort` mapping. An explicit
+`thinking` setting takes precedence for enabling or disabling reasoning.
+
+Consecutive messages of one role
 are one turn, as with Anthropic. Extensions for DeepSeek V4 / V4.1, passed on to the chat
 request as they are: messages of role `latest_reminder`, a message's `task`, `drop_thinking`
 (and the Nemotron-H templates' name for it, `truncate_history_thinking`)
