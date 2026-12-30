@@ -483,6 +483,7 @@ pub(crate) struct LamqPlan {
     /// Attention partials in the arena.
     part: usize,
     cold: Option<std::sync::Arc<crate::lamq::ColdStore>>,
+    _allocation: Option<crate::lamq::slots::Allocation>,
     cache: Arc<Mutex<Option<ColdCache>>>,
     /// Steps run one at a time (one arena).
     busy: Mutex<()>,
@@ -1470,7 +1471,8 @@ fn build(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_
     unsafe { std::ptr::copy_nonoverlapping(bd.consts.as_ptr(), f.contents(consts), bd.consts.len()) };
     let tables = new_buffer(be, bd.tables.len() * 4).ok_or("no tables")?;
     unsafe { std::ptr::copy_nonoverlapping(bd.tables.as_ptr(), f.contents(tables) as *mut f32, bd.tables.len()) };
-    // The device cold-expert cache: the pack's cache size in slots of the largest entry.
+    let mut allocation = None;
+    // The device cold-expert cache.
     let cache: Option<ColdCache> = match &cold_store {
         Some(store) => {
             let slot = layers
@@ -1482,6 +1484,7 @@ fn build(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_
             let budget = store.cached().1;
             let n = (budget / slot.max(1)).max(3 * kx);
             let buf = new_buffer(be, n * slot).ok_or("no cold-expert cache")?;
+            allocation = Some(crate::lamq::slots::Allocation::new(store, n * slot, n, false));
             Some(ColdCache {
                 buf,
                 base: f.contents(buf) as usize,
@@ -1541,6 +1544,7 @@ fn build(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_
         );
     }
     Ok(LamqPlan {
+        _allocation: allocation,
         be,
         f,
         id,

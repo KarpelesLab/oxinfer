@@ -254,7 +254,7 @@ fn stream_json(s: &crate::stream::Streamer) -> Value {
     })
 }
 
-/// Traffic includes device cache lookups. Memory figures are for the host alone.
+/// Traffic includes device cache lookups. Report host usage and device capacity separately.
 fn cold_experts_json(store: &crate::lamq::ColdStore) -> Value {
     let s = store.stats();
     json!({
@@ -265,6 +265,9 @@ fn cold_experts_json(store: &crate::lamq::ColdStore) -> Value {
         "host_cached_bytes": s.cached_bytes,
         "host_spare_bytes": store.spare_bytes(),
         "host_budget": s.budget,
+        "device_bytes": s.device.bytes,
+        "device_slots": s.device.slots,
+        "device_preloaded": s.device.preloaded,
     })
 }
 

@@ -437,8 +437,11 @@ onUnmounted(() => {
                       <div v-if="m.stream.budget" class="hint">page-cache budget {{ fmtBytes(m.stream.budget) }}</div>
                     </template>
                     <div v-if="m.cold_experts">
-                      Cold experts on CPU
-                      <div class="hint">{{ fmtBytes(m.cold_experts.host_cached_bytes) }} of {{ fmtBytes(m.cold_experts.host_budget) }} cached<template v-if="m.cold_experts.host_spare_bytes">, {{ fmtBytes(m.cold_experts.host_spare_bytes) }} spare</template></div>
+                      Cold experts
+                      <div v-if="m.cold_experts.device_slots" class="hint">
+                        {{ fmtBytes(m.cold_experts.device_bytes) }} on device, {{ m.cold_experts.device_slots }} slots<template v-if="m.cold_experts.device_preloaded">, {{ m.cold_experts.device_preloaded }} preloaded</template>
+                      </div>
+                      <div class="hint">{{ fmtBytes(m.cold_experts.host_cached_bytes) }} of {{ fmtBytes(m.cold_experts.host_budget) }} cached on host<template v-if="m.cold_experts.host_spare_bytes">, {{ fmtBytes(m.cold_experts.host_spare_bytes) }} spare</template></div>
                       <div class="hint" title="Totals across CPU and GPU since the model loaded">
                         {{ fmtBytes(m.cold_experts.bytes_read) }} read<template v-if="m.cold_experts.hit_ratio != null">, {{ Math.round(100 * m.cold_experts.hit_ratio) }}% hits</template>
                       </div>

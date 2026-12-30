@@ -953,6 +953,14 @@ fn tiny_pack_gpu_check(dev: &str) {
             let cfg = crate::config::QwenConfig::load(&split).unwrap();
             let m = crate::qwen::QwenModel::load(cfg, &files, crate::model::Quant::Bf16).unwrap();
             let on = m.gpu_decode_available();
+            let device = || files.lamq().unwrap().cold().unwrap().stats().device;
+            if on {
+                assert!(device().bytes > 0 && device().slots > 0);
+                #[cfg(not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))]
+                if crate::cuda::lamq::FORCE_RESIDENT.load(std::sync::atomic::Ordering::Relaxed) {
+                    assert_eq!(device().slots, device().preloaded);
+                }
+            }
             let mut s = m.new_session();
             let mut out = vec![m.forward(&mut s, &prompt)];
             let mut fed = Vec::new();
@@ -961,6 +969,8 @@ fn tiny_pack_gpu_check(dev: &str) {
                 fed.push(t);
                 out.push(m.forward(&mut s, &[t]));
             }
+            drop((s, m));
+            assert_eq!(device(), DeviceCacheStats::default());
             (out, fed, on)
         };
         // (The CPU's sessions on the device's cache precision: `gpu::on_cpu_alike`.)
@@ -1152,6 +1162,9 @@ fn cold_experts_on_the_status_page() {
     let n = |key: &str| first[key].as_u64().unwrap();
     assert!(n("misses") > 0 && n("bytes_read") > 0 && n("host_cached_bytes") > 0);
     assert_eq!(n("host_budget"), 1 << 20);
+    for key in ["device_bytes", "device_slots", "device_preloaded"] {
+        assert_eq!(n(key), 0);
+    }
     assert_eq!(
         first["hit_ratio"].as_f64().unwrap(),
         n("hits") as f64 / (n("hits") + n("misses")) as f64
@@ -1295,6 +1308,29 @@ fn device_cache_options_are_per_pack_and_independent_of_host_budget() {
         files
     };
     let a = open(GpuCache::All);
+    let handle = a.lamq().unwrap().cold.as_ref().unwrap();
+    let first = slots::Allocation::new(handle, 4096, 1, false);
+    let second = slots::Allocation::new(handle, 16384, 4, true);
+    assert_eq!(
+        handle.stats().device,
+        DeviceCacheStats {
+            slots: 5,
+            preloaded: 4,
+            bytes: 20480
+        }
+    );
+    handle.trim();
+    drop(first);
+    assert_eq!(
+        handle.stats().device,
+        DeviceCacheStats {
+            slots: 4,
+            preloaded: 4,
+            bytes: 16384
+        }
+    );
+    drop(second);
+    assert_eq!(handle.stats().device, DeviceCacheStats::default());
     let b = open(GpuCache::MiB(256));
     for (f, mode) in [(&a, GpuCache::All), (&b, GpuCache::MiB(256))] {
         let store = f.lamq().unwrap().cold().unwrap();

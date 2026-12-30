@@ -428,6 +428,7 @@ pub(crate) struct LamqPlan {
     xs: [u64; 5],
     tables: u64,
     cold: Option<Arc<crate::lamq::ColdStore>>,
+    _allocation: Option<crate::lamq::slots::Allocation>,
     cache: Arc<Mutex<Option<ColdCache>>>,
     busy: Mutex<()>,
     fns: &'static Funcs,
@@ -1052,6 +1053,7 @@ fn build(be: &'static CudaBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_>
     for l in layers.iter_mut() {
         l.signs = fix(l.signs);
     }
+    let mut allocation = None;
     // The device cold-expert cache.
     let cache = match &cold_store {
         Some(store) => {
@@ -1115,6 +1117,7 @@ fn build(be: &'static CudaBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_>
                 unsafe { be.cu.cuMemFree_v2(base) };
                 return Err("no page-locked staging".into());
             }
+            allocation = Some(crate::lamq::slots::Allocation::new(store, bytes, slots.len(), preload));
             let mut cache = ColdCache {
                 base,
                 slot,
@@ -1213,6 +1216,7 @@ fn build(be: &'static CudaBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_>
         }
     }
     Ok(LamqPlan {
+        _allocation: allocation,
         be,
         id,
         owned: std::mem::take(&mut bd.owned),

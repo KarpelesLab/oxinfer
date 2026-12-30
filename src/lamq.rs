@@ -1842,6 +1842,7 @@ pub struct ColdStore {
     dims: Vec<(usize, usize)>,
     cache: Mutex<HostCache>,
     gpu_cache: Mutex<Option<GpuCache>>,
+    device: Mutex<DeviceCacheStats>,
     /// Memory of experts that left the cache, reused for the next ones read (no new pages to
     /// fault in and zero for each read).
     free: Mutex<Vec<Box<[u64]>>>,
@@ -1917,6 +1918,20 @@ impl HostCache {
     }
 }
 
+/// Storage allocated for cold experts by live CUDA or Metal plans.
+/// Counts include padding, exclude staging buffers and describe capacity
+/// even before demand-loaded slots receive their first expert.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DeviceCacheStats {
+    /// Bytes reserved by the device cache.
+    pub bytes: u64,
+    /// Slots in the active plans, including preloaded experts.
+    pub slots: u64,
+    /// Slots holding experts permanently for the lifetime of a plan.
+    pub preloaded: u64,
+}
+
 /// Cold expert reads across the host and device plans since load. Resident
 /// experts bypass this store and do not contribute to the counts.
 #[derive(Clone, Copy, Debug, Default)]
@@ -1928,8 +1943,10 @@ pub struct ColdStats {
     pub bytes_read: u64,
     /// Bytes in the host cache. Device caches have their own buffers.
     pub cached_bytes: u64,
-    /// Configured cache budget in bytes.
+    /// Configured host cache budget in bytes.
     pub budget: u64,
+    /// Live device allocations, separate from the host cache.
+    pub device: DeviceCacheStats,
 }
 
 impl ColdStats {
@@ -1986,6 +2003,7 @@ impl ColdStore {
             unrotated: layers.iter().map(|l| l.unrotated.clone()).collect(),
             dims: layers.iter().map(|l| (l.exp.1, l.exp.2)).collect(),
             gpu_cache: Mutex::new(None),
+            device: Mutex::default(),
             cache: Mutex::new(HostCache {
                 recent: HashMap::new(),
                 by_priority: BTreeSet::new(),
@@ -2144,6 +2162,7 @@ impl ColdStore {
             bytes_read: self.read.load(Relaxed),
             cached_bytes: cache.bytes as u64,
             budget: cache.budget as u64,
+            device: *self.device.lock().unwrap(),
         }
     }
 

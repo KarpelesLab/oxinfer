@@ -42,7 +42,11 @@ cache size can fall to zero when the device keeps its own cache.
 
 In Rust, `Engine::cold_expert_stats()` returns these counts across the sessions
 sharing the model. `ColdStats::hit_ratio()` gives the fraction of cold lookups
-served from cache, or `None` before the first lookup.
+served from cache, or `None` before the first lookup. `ColdStats::device`
+reports the actual capacity of active CUDA and Metal plans. The CLI and
+[server status page](server.md) show how many slots the plans allocated,
+how many are preloaded and how much memory they reserved for those slots.
+A demand-loaded cache can be partly empty while still reserving its full size.
 
 ## How it is read
 

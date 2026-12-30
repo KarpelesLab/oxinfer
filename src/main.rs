@@ -1883,8 +1883,19 @@ fn report_cold_experts(stats: oxinfer::lamq::ColdStats) {
         .hit_ratio()
         .map(|r| format!(" ({:.1}% hit rate)", r * 100.))
         .unwrap_or_default();
+    let d = stats.device;
+    let device = if d.slots == 0 {
+        String::new()
+    } else {
+        format!(
+            " | {:.2} MiB on device ({} slots, {} preloaded)",
+            mib(d.bytes),
+            d.slots,
+            d.preloaded
+        )
+    };
     eprintln!(
-        "[cold experts since load | {} hits, {} misses{rate} | {:.2} MiB read | {:.2} MiB in host cache | {:.2} MiB budget]",
+        "[cold experts since load | {} hits, {} misses{rate} | {:.2} MiB read | {:.2} MiB in host cache | {:.2} MiB budget{device}]",
         stats.hits,
         stats.misses,
         mib(stats.bytes_read),

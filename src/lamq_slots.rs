@@ -5,6 +5,42 @@ use std::collections::{BTreeSet, HashMap};
 
 type Key = (u32, u32);
 
+/// One lease per plan, regardless of how many prompt or decode sessions
+/// share it. Failed builds and dropped plans release their counts.
+pub(crate) struct Allocation {
+    store: std::sync::Weak<super::ColdStore>,
+    size: super::DeviceCacheStats,
+}
+
+impl Allocation {
+    pub(crate) fn new(store: &std::sync::Arc<super::ColdStore>, bytes: usize, slots: usize, preload: bool) -> Self {
+        let size = super::DeviceCacheStats {
+            bytes: bytes as u64,
+            slots: slots as u64,
+            preloaded: if preload { slots as u64 } else { 0 },
+        };
+        let mut total = store.device.lock().unwrap();
+        total.bytes += size.bytes;
+        total.slots += size.slots;
+        total.preloaded += size.preloaded;
+        Self {
+            store: std::sync::Arc::downgrade(store),
+            size,
+        }
+    }
+}
+
+impl Drop for Allocation {
+    fn drop(&mut self) {
+        if let Some(store) = self.store.upgrade() {
+            let mut total = store.device.lock().unwrap_or_else(|e| e.into_inner());
+            total.bytes -= self.size.bytes;
+            total.slots -= self.size.slots;
+            total.preloaded -= self.size.preloaded;
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct Slot {
     /// Slots in one group are interchangeable. Uniform caches have just group zero.
