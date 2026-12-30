@@ -15,7 +15,9 @@
 //! `IDS_FILE`). `--compare` reports, per step, both top tokens and the largest log-probability
 //! difference over the first file's top 10.
 //!
-//! `--all` writes a row for every prompt position (not only the last), `--exact` runs the
+//! `--all` writes every prompt position, including across `--chunk` boundaries.
+//! The output head projects the earlier positions together and the final position on its own.
+//! `--exact` runs the
 //! accelerator's exact kernels (`oxinfer::gpu::set_exact`). `--kl` compares two files row by row
 //! after skipping `REF_SKIP` / `RUN_SKIP` rows (a run's rows against a float pass over the
 //! prompt and the run's own tokens, written with `--all`): per row the KL divergence of the
@@ -129,6 +131,21 @@ fn kl(a: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Retain earlier chunks only when their logits are requested. Reuse
+/// the first forward's allocation for the common single-chunk case.
+fn collect_hidden(ids: &[u32], chunk: usize, all: bool, mut forward: impl FnMut(&[u32]) -> Vec<f32>) -> Vec<f32> {
+    let mut hs = Vec::new();
+    for c in ids.chunks(chunk.max(1)) {
+        let next = forward(c);
+        if all && !hs.is_empty() {
+            hs.extend(next);
+        } else {
+            hs = next;
+        }
+    }
+    hs
+}
+
 fn main() -> Result<()> {
     let a: Vec<String> = std::env::args().skip(1).collect();
     if a.first().map(String::as_str) == Some("--compare") {
@@ -204,16 +221,14 @@ fn main() -> Result<()> {
             next = vec![t];
             continue;
         }
-        let mut hs = Vec::new();
-        for c in next.chunks(chunk.max(1)) {
-            // (The prompt as the engine reads it: with the prompt's kernels.)
-            hs = if step == 0 {
+        let hs = collect_hidden(&next, chunk, all && step == 0, |c| {
+            if step == 0 {
                 oxinfer::kernels::lm_prefill(|| m.forward_hidden_mm(&mut sess, c, &[]))
             } else {
                 m.forward_hidden_mm(&mut sess, c, &[])
-            };
-        }
-        if all && step == 0 && chunk == usize::MAX && hs.len() > h {
+            }
+        });
+        if all && step == 0 && hs.len() > h {
             let before = m.logits(&hs[..hs.len() - h], hs.len() / h - 1);
             rows.extend(before.iter().flat_map(|v| v.to_le_bytes()));
         }
@@ -229,4 +244,17 @@ fn main() -> Result<()> {
     std::fs::write(out, rows)?;
     println!("{}", chosen.iter().map(u32::to_string).collect::<Vec<_>>().join(" "));
     Ok(())
+}
+
+#[test]
+fn all_includes_every_prompt_chunk() {
+    let ids = [2, 7, 4, 1, 8];
+    let forward = |c: &[u32]| c.iter().flat_map(|&id| [id as f32, -(id as f32)]).collect::<Vec<_>>();
+    for size in [1, 2, 3, ids.len(), usize::MAX] {
+        assert_eq!(collect_hidden(&ids, size, true, forward), forward(&ids));
+        assert_eq!(
+            collect_hidden(&ids, size, false, forward),
+            forward(ids.chunks(size).next_back().unwrap())
+        );
+    }
 }
