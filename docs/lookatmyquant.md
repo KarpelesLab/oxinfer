@@ -86,8 +86,12 @@ decoded 8 weights per 64-bit read, fused with the dot product, f32 activations) 
 on the f32 path's tiled GEMM over decoded rows. On Metal the prompt's dense GEMMs run on
 `gemm_LAMQ_*` (the generic GEMMs with a decoder per kind, within 1e-4 of the CPU's rows), the
 input rotated on the CPU; a prompt's routed experts and decoding run on the GPU (below). On
-CUDA decoding and a prompt's routed experts run on the GPU (below); a prompt's dense linears
-stay on the CPU.
+CUDA the decode plan also lends its packed weights to prompt passes longer
+than eight tokens. The device can run the routed experts, input rotations
+and dense table-code projections. Where both LoRA factors are available,
+CUDA applies the adapter to the original input. Other updates stay on the
+host. Set `OXINFER_LAMQ_GPU_DENSE=0` for the CPU dense path or
+`OXINFER_LAMQ_GPU_PROMPT=0` to disable both packed GPU prompt paths.
 
 ## CPU table products on x86-64 (December 30)
 

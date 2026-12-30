@@ -916,7 +916,11 @@ fn tiny_pack_decodes_on_cuda() {
     }
     // (A device cache of the fewest slots, as the pack's own: evictions.)
     // SAFETY: an opt-in test, alone in its process.
-    unsafe { std::env::set_var("OXINFER_LAMQ_GPU_CACHE_MB", "0") };
+    unsafe {
+        std::env::set_var("OXINFER_LAMQ_GPU_CACHE_MB", "0");
+        std::env::set_var("OXINFER_LAMQ_GPU_PROMPT", "1");
+        std::env::set_var("OXINFER_LAMQ_GPU_DENSE", "1");
+    }
     if !crate::gpu::initialized() {
         let plat = crate::platform::detect();
         let g = plat.gpus.iter().find(|g| g.kind == crate::platform::GpuKind::Cuda);
@@ -992,6 +996,11 @@ fn tiny_pack_gpu_check(dev: &str) {
         // The tiny pack mixes table codes with a hot nvfp4r gate/up and a cold
         // nvfp4r down projection. Both should complete on the GPU in the prompt.
         assert_eq!(crate::cuda::lamq::NV_PROMPT_SIDES.load(Relaxed), 3);
+
+        // The attention projections include rank-four adapters. Exercise
+        // both the packed base and the update on the original input.
+        assert!(crate::cuda::lamq::DENSE_OPS.load(Relaxed) > 0);
+        assert!(crate::cuda::lamq::DENSE_ADAPTERS.load(Relaxed) > 0);
 
         // Poison the first state after it comes down. The session must be replayed
         // on the host and its next steps must start from the recovered position.

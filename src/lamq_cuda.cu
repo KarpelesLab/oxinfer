@@ -255,10 +255,11 @@ extern "C" __global__ void __launch_bounds__(256) lq_mv(const unsigned char* w, 
 // sqrt(block); signs: none (has 0), per value (1), one block's for every block (2).
 extern "C" __global__ void lq_fold(const float* x, float* out, const float* signs, u32 block, u32 has, float scale) {
     extern __shared__ float v[];
-    u32 b0 = blockIdx.x * block;
+    // During prompt projection each token has the same signs.
+    u64 b0 = ((u64)blockIdx.y * gridDim.x + blockIdx.x) * block;
     for (u32 i = threadIdx.x; i < block; i += blockDim.x) {
         float a = x[b0 + i];
-        v[i] = has != 0u ? a * signs[has == 2u ? i : b0 + i] : a;
+        v[i] = has != 0u ? a * signs[has == 2u ? i : blockIdx.x * block + i] : a;
     }
     __syncthreads();
     lq_fwht(v, block, block);
@@ -941,16 +942,9 @@ __device__ __forceinline__ void lq_trellis_weights(float* w, const float* tab, L
 // a tile (up to 8 consecutive pairs of one expert: tiles holds the first pair and the count),
 // each row's codes decoded once for the tile. x of pair p: row ptok[p] (by_pair 0) or row p.
 // Grid (n_out / 32, tiles), 256 threads, 4 rows a warp. Table-code kinds only.
-extern "C" __global__ void __launch_bounds__(256) lq_pgemm(const XD* xd, const float* tabs, const float* x, float* out, u32 n_out, u32 n_in,
-                                                           u32 side, u32 by_pair, const u32* tiles, const u32* ptok) {
-    __shared__ float tt[4096];
-    const u32 p0 = tiles[2u * blockIdx.y], cnt = tiles[2u * blockIdx.y + 1u];
-    const XD& e = xd[p0];
-    const u32 k = side == 0u ? e.gk : e.dk;
-    if (k == LQ_NV) return;
-    const unsigned char* q = side == 0u ? e.gq : e.dq;
-    const unsigned char* scl = side == 0u ? e.gs : e.ds;
-    const float* tab = tabs + (side == 0u ? e.gt : e.dt);
+__device__ __forceinline__ void lq_tile(const unsigned char* q, const unsigned char* scl, const float* scales, const float* tab,
+                                       const float* x, float* out, u32 n_out, u32 n_in, u32 k, u32 by_pair,
+                                       const u32* ptok, u32 p0, u32 cnt, float* tt) {
     u32 tl = k <= 4u ? 4096u : (1u << (k - 100u));
     for (u32 i = threadIdx.x; i < tl; i += 256u) tt[i] = tab[i];
     __syncthreads();
@@ -984,13 +978,65 @@ extern "C" __global__ void __launch_bounds__(256) lq_pgemm(const XD* xd, const f
                 acc[c] += lq_pair8(w, xs[c] + 8u * g);
             }
         }
-        float s = f16u(scl + 2ull * r);
+        float s = scales ? scales[r] : f16u(scl + 2ull * r);
         for (u32 c = 0; c < 8u; c++) {
             float d = warp_sum(acc[c]);
             if (lane == 0u && c < cnt) out[(u64)(p0 + c) * n_out + r] = d * s;
         }
     }
 }
+
+extern "C" __global__ void __launch_bounds__(256) lq_pgemm(const XD* xd, const float* tabs, const float* x, float* out, u32 n_out, u32 n_in,
+                                                           u32 side, u32 by_pair, const u32* tiles, const u32* ptok) {
+    __shared__ float tt[4096];
+    const u32 p0 = tiles[2u * blockIdx.y], cnt = tiles[2u * blockIdx.y + 1u];
+    const XD& e = xd[p0];
+    const u32 k = side == 0u ? e.gk : e.dk;
+    if (k == LQ_NV) return;
+    const unsigned char* q = side == 0u ? e.gq : e.dq;
+    const unsigned char* scl = side == 0u ? e.gs : e.ds;
+    const float* tab = tabs + (side == 0u ? e.gt : e.dt);
+    lq_tile(q, scl, nullptr, tab, x, out, n_out, n_in, k, by_pair, ptok, p0, cnt, tt);
+}
+
+// Dense prompt projections use the same packed rows as the decode plan.
+// The scales are float and the table follows them. Inputs are in token order.
+extern "C" __global__ void __launch_bounds__(256) lq_dense(const unsigned char* q, const float* scales, const float* x, float* out,
+                                                          u32 n_out, u32 n_in, u32 k, u32 tokens) {
+    __shared__ float tt[4096];
+    u32 p0 = 8u * blockIdx.y;
+    lq_tile(q, nullptr, scales, scales + n_out, x, out, n_out, n_in, k, 1u, nullptr, p0, min(8u, tokens - p0), tt);
+}
+
+// Low-rank prompt updates. Each warp writes one component of A x using
+// the original input. The up projection reads contiguous rows of B transposed.
+extern "C" __global__ void lq_pdown(const float* a, const float* x, float* u, u32 n, u32 r, float scale) {
+    u32 k = blockIdx.x * 8u + (threadIdx.x >> 5);
+    if (k >= r) return;
+    u32 t = blockIdx.y, lane = threadIdx.x & 31u;
+    const float4* ax = (const float4*)(a + (u64)k * n);
+    const float4* xx = (const float4*)(x + (u64)t * n);
+    float acc = 0.f;
+    for (u32 i = lane; i < n / 4u; i += 32u) {
+        float4 q = ax[i], v = xx[i];
+        acc += q.x * v.x;
+        acc += q.y * v.y;
+        acc += q.z * v.z;
+        acc += q.w * v.w;
+    }
+    float d = warp_sum(acc);
+    if (!lane) u[(u64)t * r + k] = d * scale;
+}
+
+extern "C" __global__ void lq_pup(const float* bt, const float* u, float* y, u32 n, u32 r) {
+    u32 i = blockIdx.x * 256u + threadIdx.x;
+    if (i >= n) return;
+    u32 t = blockIdx.y;
+    float v = y[(u64)t * n + i];
+    for (u32 k = 0; k < r; ++k) v += bt[(u64)k * n + i] * u[(u64)t * r + k];
+    y[(u64)t * n + i] = v;
+}
+
 // The nvfp4r tiles of the same batch. Both sides take rotated inputs by pair.
 // Apply each 16-value block's scale to the two octets as in lq_dot_nv.
 extern "C" __global__ void __launch_bounds__(256) lq_pnv(const XD* xd, const float* x, float* out, u32 n_out, u32 n_in,

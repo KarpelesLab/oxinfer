@@ -51,6 +51,9 @@ struct Funcs {
     qsa_topk: *mut c_void,
     attn: *mut c_void,
     pgemm: *mut c_void,
+    dense: *mut c_void,
+    pdown: *mut c_void,
+    pup: *mut c_void,
     pnv: *mut c_void,
     pcomb: *mut c_void,
 }
@@ -98,6 +101,9 @@ fn funcs(be: &CudaBackend) -> Option<&'static Funcs> {
             qsa_topk: get(c"k_qsa_topk")?,
             attn: get(c"k_attn")?,
             pgemm: get(c"lq_pgemm")?,
+            dense: get(c"lq_dense")?,
+            pdown: get(c"lq_pdown")?,
+            pup: get(c"lq_pup")?,
             pnv: get(c"lq_pnv")?,
             pcomb: get(c"lq_pcomb")?,
         })
@@ -263,6 +269,10 @@ pub(crate) fn slot_take_failed(s: &mut (dyn std::any::Any + Send + Sync)) -> boo
 pub(crate) static FORCE_RESIDENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[cfg(test)]
 pub(crate) static RESIDENT_STEPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+pub(crate) static DENSE_ADAPTERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+pub(crate) static DENSE_OPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 #[cfg(test)]
 pub(crate) static FAIL_STATE_DOWNLOAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -455,6 +465,7 @@ struct Build {
     seen: HashMap<(usize, usize), usize>,
     tables: Vec<f32>,
     table_at: HashMap<usize, u32>,
+    dense: HashMap<DenseKey, (u64, u64)>,
 }
 
 impl Drop for Build {
@@ -576,6 +587,9 @@ fn weight(bd: &mut Build, w: &WeightRef, n_out: usize, n_in: usize) -> Option<(u
         _ => return None,
     };
     let code = kind_code(kind)?;
+    if let (WeightRef::Gguf(m), Some(scale)) = (w, sc) {
+        bd.dense.insert(DenseKey::of(m)?, (data, scale));
+    }
     let rb = match kind {
         GgmlType::BF16 | GgmlType::F16 => 2 * n_in,
         GgmlType::F32 => 4 * n_in,
@@ -717,6 +731,7 @@ fn build(be: &'static CudaBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_>
         seen: HashMap::new(),
         tables: Vec::new(),
         table_at: HashMap::new(),
+        dense: HashMap::new(),
     };
     // The pack's files, copied up once.
     for &(a, l) in head.spans() {
@@ -1162,7 +1177,21 @@ fn build(be: &'static CudaBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_>
     let id = PLAN_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let layers = Arc::new(layers);
     let cache = Arc::new(Mutex::new(cache));
+    for (_, scale) in bd.dense.values_mut() {
+        *scale = fix(*scale);
+    }
+    if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
+        eprintln!("[LookAtMyQuant cuda dense: {} matrices]", bd.dense.len());
+    }
+    let arrays = bd
+        .seen
+        .iter()
+        .map(|(&key, &off)| (key, consts + off as u64))
+        .chain(bd.spans.iter().map(|&(start, end, ptr)| ((start, end - start), ptr)))
+        .collect();
     let core = Arc::new(PromptCore {
+        arrays,
+        dense: std::mem::take(&mut bd.dense),
         be,
         fns,
         tables,
@@ -2407,6 +2436,10 @@ impl DecodePlan for LamqPlan {
 /// tables, the cold-expert cache), and an arena of their own.
 struct PromptCore {
     be: &'static CudaBackend,
+    /// Uploaded float arrays keyed by their host pointer and byte length.
+    arrays: HashMap<(usize, usize), u64>,
+    /// Packed data and row scale addresses in the decode plan's uploads.
+    dense: HashMap<DenseKey, (u64, u64)>,
     fns: &'static Funcs,
     tables: u64,
     layers: Arc<Vec<LayerX>>,
@@ -2417,6 +2450,64 @@ struct PromptCore {
 }
 unsafe impl Send for PromptCore {}
 unsafe impl Sync for PromptCore {}
+
+struct PromptAdapter {
+    a: u64,
+    bt: u64,
+    rank: usize,
+    scale: f32,
+}
+
+impl PromptCore {
+    /// Prompt kernels have no session-dependent arguments.
+    fn launch<const N: usize>(&self, f: *mut c_void, grid: (u32, u32, u32), block: u32, shmem: u32, args: [A; N]) -> bool {
+        let mut vals = args.map(|a| match a {
+            A::P(v) => v,
+            A::U(v) => v as u64,
+            A::F(v) => v.to_bits() as u64,
+            _ => unreachable!("session argument in prompt kernel"),
+        });
+        let mut ptrs = vals.each_mut().map(|v| v as *mut u64 as *mut c_void);
+        self.be.launch_shm(f, grid, block, shmem, &mut ptrs)
+    }
+
+    fn uploaded(&self, v: &[f32]) -> Option<u64> {
+        self.arrays.get(&(v.as_ptr() as usize, std::mem::size_of_val(v))).copied()
+    }
+
+    /// A single adapter with both original factors already on the device.
+    /// Chained updates can have a different layout in the decode graph.
+    fn adapter(&self, d: &crate::lora::LoraDelta, n_in: usize, n_out: usize) -> Option<PromptAdapter> {
+        let (a, bt, rank) = d.factors();
+        if rank == 0 || d.shape() != (n_out, n_in) || d.links().nth(1).is_some() {
+            return None;
+        }
+        let (a, bt) = (self.uploaded(a)?, self.uploaded(bt)?);
+        // The down projection reads four floats per lane.
+        a.is_multiple_of(16).then_some(PromptAdapter {
+            a,
+            bt,
+            rank,
+            scale: d.strength(),
+        })
+    }
+
+    fn buffer(&self, bytes: usize) -> Option<std::sync::MutexGuard<'_, (u64, usize)>> {
+        let mut ar = self.arena.lock().unwrap_or_else(|e| e.into_inner());
+        if ar.1 < bytes {
+            if ar.0 != 0 {
+                unsafe { self.be.cu.cuMemFree_v2(ar.0) };
+                *ar = (0, 0);
+            }
+            let mut d = 0;
+            if unsafe { self.be.cu.cuMemAlloc_v2(&mut d, bytes) } != 0 {
+                return None;
+            }
+            *ar = (d, bytes);
+        }
+        Some(ar)
+    }
+}
 
 impl Drop for PromptCore {
     fn drop(&mut self) {
@@ -2439,6 +2530,188 @@ struct PromptEntry {
 /// The pack layers whose prompt passes can run their routed experts on the device (the plans
 /// register theirs; a plan's drop takes them out before its memory goes).
 static PROMPTS: Mutex<Vec<PromptEntry>> = Mutex::new(Vec::new());
+
+/// Host identity and shape of a packed matrix in a live plan. A scale table
+/// can change independently of the code bytes, so both pointers matter.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct DenseKey {
+    bytes: usize,
+    scale: usize,
+    kind: u32,
+    n_in: usize,
+    n_out: usize,
+}
+
+impl DenseKey {
+    fn of(m: &crate::ggml::GgufMatrix) -> Option<Self> {
+        if m.x4 || !m.kind.is_lamq() {
+            return None;
+        }
+        Some(Self {
+            bytes: m.data.as_ptr() as usize,
+            scale: m.block_scales.as_ref()?.s.as_ptr() as usize,
+            kind: kind_code(m.kind)?,
+            n_in: m.n_in,
+            n_out: m.n_out,
+        })
+    }
+}
+
+/// Dense prompt jobs sharing a fold. Apply each adapter to the original input.
+/// A decline reruns the entire group with the host transform and adapters.
+pub(crate) fn dense_prompt(
+    jobs: &mut [(&crate::model::Lin, usize, &mut [f32])],
+    n_in: usize,
+    x: &[f32],
+    t: usize,
+    fold: &crate::hadamard::Fold,
+) -> bool {
+    if t <= crate::lamq::DECODE_MAX_T
+        || t > 65535
+        || fold.perm.is_some()
+        || fold.regular
+        || !fold.block.is_power_of_two()
+        || fold.block > 8192
+        || !n_in.is_multiple_of(fold.block)
+        || fold.signs.len() != n_in
+        || n_in == 0
+        || !n_in.is_multiple_of(32)
+        || x.len() < t * n_in
+        || std::env::var("OXINFER_LAMQ_GPU_PROMPT").is_ok_and(|v| v == "0")
+        || std::env::var("OXINFER_LAMQ_GPU_DENSE").is_ok_and(|v| v == "0")
+    {
+        return false;
+    }
+    // Hold the registry while using device addresses. Plan destruction removes
+    // its entries under this lock before releasing their allocations.
+    let reg = PROMPTS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut core: Option<&PromptCore> = None;
+    let mut projections = Vec::with_capacity(jobs.len());
+    let mut widest = 0;
+    for (l, n_out, y) in jobs.iter() {
+        let crate::model::Weight::Gguf(m) = &l.w else {
+            return false;
+        };
+        let Some(key) = DenseKey::of(m) else {
+            return false;
+        };
+        if key.n_in != n_in || *n_out != key.n_out || *n_out == 0 || y.len() < t * n_out {
+            return false;
+        }
+        if core.is_none() {
+            core = reg.iter().find(|e| e.core.dense.contains_key(&key)).map(|e| e.core.as_ref());
+        }
+        let Some(&(codes, scales)) = core.and_then(|c| c.dense.get(&key)) else {
+            return false;
+        };
+        widest = widest.max(*n_out);
+        projections.push((codes, scales, key.kind));
+    }
+    let Some(core) = core else {
+        return false;
+    };
+    let Some(signs) = core.uploaded(&fold.signs) else {
+        return false;
+    };
+    let updates: Vec<_> = jobs
+        .iter()
+        .map(|(l, n, _)| l.active_lora().and_then(|d| core.adapter(d, n_in, *n)))
+        .collect();
+    let rank = updates.iter().flatten().map(|v| v.rank).max().unwrap_or(0);
+    let _timer = crate::prof::start(crate::prof::Cat::Matmul);
+    let be = core.be;
+    if !be.bind() {
+        return false;
+    }
+    let Some(ar) = core.buffer(t * (2 * n_in + widest + rank) * 4) else {
+        return false;
+    };
+    let (raw, input, out) = (ar.0, ar.0 + 4 * (n_in * t) as u64, ar.0 + 8 * (n_in * t) as u64);
+    let u = out + 4 * (widest * t) as u64;
+    // SAFETY: the sizes above cover the inputs, adapter scratch and every output.
+    // Each readback on the default stream completes before its buffer is reused.
+    if unsafe { be.cu.cuMemcpyHtoD_v2(raw, x.as_ptr() as *const c_void, 4 * n_in * t) } != 0 {
+        return false;
+    }
+    let block = fold.block as u32;
+    let fns = core.fns;
+    let (nin, tokens) = (n_in as u32, t as u32);
+    if !core.launch(
+        fns.fold,
+        (nin / block, tokens, 1),
+        (block / 2).clamp(32, 1024),
+        block * 4,
+        [
+            A::P(raw),
+            A::P(input),
+            A::P(signs),
+            A::U(block),
+            A::U(1),
+            A::F(1.0 / (block as f32).sqrt()),
+        ],
+    ) {
+        return false;
+    }
+    for (((_, n_out, y), (codes, scales, kind)), update) in jobs.iter_mut().zip(projections).zip(&updates) {
+        let nout = *n_out as u32;
+        if !core.launch(
+            fns.dense,
+            (nout.div_ceil(32), tokens.div_ceil(8), 1),
+            256,
+            0,
+            [
+                A::P(codes),
+                A::P(scales),
+                A::P(input),
+                A::P(out),
+                A::U(nout),
+                A::U(nin),
+                A::U(kind),
+                A::U(tokens),
+            ],
+        ) {
+            return false;
+        }
+        if let Some(d) = update {
+            let rank = d.rank as u32;
+            if !core.launch(
+                fns.pdown,
+                (rank.div_ceil(8), tokens, 1),
+                256,
+                0,
+                [A::P(d.a), A::P(raw), A::P(u), A::U(nin), A::U(rank), A::F(d.scale)],
+            ) || !core.launch(
+                fns.pup,
+                (nout.div_ceil(256), tokens, 1),
+                256,
+                0,
+                [A::P(d.bt), A::P(u), A::P(out), A::U(nout), A::U(rank)],
+            ) {
+                return false;
+            }
+        }
+        if unsafe { be.cu.cuMemcpyDtoH_v2(y.as_mut_ptr() as *mut c_void, out, 4 * *n_out * t) } != 0 {
+            return false;
+        }
+    }
+    drop(ar);
+    drop(reg);
+    drop(_timer);
+    #[cfg(test)]
+    DENSE_ADAPTERS.fetch_add(updates.iter().flatten().count(), std::sync::atomic::Ordering::Relaxed);
+    // Chained or packed factors may have a different representation on the
+    // device. In that case apply their original host update just once.
+    for ((l, _, y), update) in jobs.iter_mut().zip(updates) {
+        if update.is_none()
+            && let Some(d) = l.active_lora()
+        {
+            d.apply(x, t, y);
+        }
+    }
+    #[cfg(test)]
+    DENSE_OPS.fetch_add(jobs.len(), std::sync::atomic::Ordering::Relaxed);
+    true
+}
 
 /// The routed experts of a prompt pass of `t` tokens added to `y` on the device of the decode
 /// plan of the model `ex` belongs to (as the Metal plan's `experts_prompt`: pairs of (expert,
@@ -2511,18 +2784,9 @@ pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usiz
         take(4 * pmax * h),
     );
     let (tlo, tpo) = (take(8 * pmax), take(8 * t * k));
-    let mut ar = core.arena.lock().unwrap_or_else(|e| e.into_inner());
-    if ar.1 < lay {
-        if ar.0 != 0 {
-            unsafe { cu.cuMemFree_v2(ar.0) };
-        }
-        let mut d = 0u64;
-        if unsafe { cu.cuMemAlloc_v2(&mut d, lay) } != 0 {
-            *ar = (0, 0);
-            return false;
-        }
-        *ar = (d, lay);
-    }
+    let Some(ar) = core.buffer(lay) else {
+        return false;
+    };
     let base = ar.0;
     let at = |o: usize| base + o as u64;
     unsafe {
@@ -2531,26 +2795,13 @@ pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usiz
         }
     }
     let fns = core.fns;
-    let go_k = |f: *mut c_void, grid: (u32, u32, u32), block: u32, shmem: u32, args: &[A]| -> bool {
-        let mut vals: Vec<u64> = args
-            .iter()
-            .map(|a| match *a {
-                A::P(v) => v,
-                A::U(v) => v as u64,
-                A::F(v) => v.to_bits() as u64,
-                _ => 0,
-            })
-            .collect();
-        let mut ptrs: Vec<*mut c_void> = vals.iter_mut().map(|v| v as *mut u64 as *mut c_void).collect();
-        be.launch_shm(f, grid, block, shmem, &mut ptrs)
-    };
     let (h32, mi32, k32) = (h as u32, mi as u32, k as u32);
-    let mut ok = go_k(
+    let mut ok = core.launch(
         fns.fold,
         (t as u32, 1, 1),
         (h32 / 2).min(1024),
         4 * h32,
-        &[
+        [
             A::P(at(xo)),
             A::P(at(xro)),
             A::P(lx.signs),
@@ -2636,12 +2887,12 @@ pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usiz
             let grid = (nout.div_ceil(32), nt, 1);
             let mut ok = true;
             if batch.iter().any(|&e| lx.kinds[e][side] != 300) {
-                ok &= go_k(
+                ok &= core.launch(
                     fns.pgemm,
                     grid,
                     256,
                     0,
-                    &[
+                    [
                         A::P(at(xdo)),
                         A::P(core.tables),
                         A::P(at(input)),
@@ -2657,23 +2908,23 @@ pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usiz
             }
             if batch.iter().any(|&e| lx.kinds[e][side] == 300) {
                 let rotated = if side == 0 {
-                    ok &= go_k(
+                    ok &= core.launch(
                         fns.xnv,
                         ((h32 / 16).div_ceil(64), np32, 1),
                         64,
                         0,
-                        &[A::P(at(xdo)), A::P(at(xo)), A::P(at(dout)), A::U(h32), A::P(at(pto))],
+                        [A::P(at(xdo)), A::P(at(xo)), A::P(at(dout)), A::U(h32), A::P(at(pto))],
                     );
                     dout
                 } else {
                     input
                 };
-                ok &= go_k(
+                ok &= core.launch(
                     fns.pnv,
                     grid,
                     256,
                     0,
-                    &[
+                    [
                         A::P(at(xdo)),
                         A::P(at(rotated)),
                         A::P(at(output)),
@@ -2687,12 +2938,12 @@ pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usiz
             ok
         };
         ok &= project(0, 2 * mi32, h32, xro, go);
-        ok &= go_k(
+        ok &= core.launch(
             fns.xmid,
             (np32, 1, 1),
             mi32.min(1024),
             0,
-            &[
+            [
                 A::P(at(xdo)),
                 A::P(at(go)),
                 A::P(at(ao)),
@@ -2702,19 +2953,19 @@ pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usiz
             ],
         );
         ok &= project(1, h32, mi32, ao, dout);
-        ok &= go_k(
+        ok &= core.launch(
             fns.xunf,
             (np32, 1, 1),
             (h32 / 2).min(1024),
             0,
-            &[A::P(at(xdo)), A::P(at(dout)), A::U(h32), A::F(1.0 / (h as f32).sqrt())],
+            [A::P(at(xdo)), A::P(at(dout)), A::U(h32), A::F(1.0 / (h as f32).sqrt())],
         );
-        ok &= go_k(
+        ok &= core.launch(
             fns.pcomb,
             (h32.div_ceil(256), t as u32, 1),
             256,
             0,
-            &[A::P(at(dout)), A::P(at(yo)), A::P(at(tpo)), A::U(h32), A::U(k32)],
+            [A::P(at(dout)), A::P(at(yo)), A::P(at(tpo)), A::U(h32), A::U(k32)],
         );
         if !ok {
             return false;

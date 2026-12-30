@@ -1399,7 +1399,7 @@ impl<'a> Lin<'a> {
 }
 
 /// Fused matmuls over one shared input (any mix of storage formats), plus the update of any
-/// active runtime LoRA (on the CPU, after the base matmul).
+/// active runtime LoRA (after the base matmul).
 pub(crate) fn linear_multi(jobs: &mut [(&Lin, usize, &mut [f32])], n_in: usize, x: &[f32], t: usize) {
     if jobs.is_empty() {
         return;
@@ -1408,7 +1408,11 @@ pub(crate) fn linear_multi(jobs: &mut [(&Lin, usize, &mut [f32])], n_in: usize, 
         linear_multi_folded(jobs, n_in, x, t);
     } else {
         linear_multi_base(jobs, n_in, x, t);
+        linear_updates(jobs, x, t);
     }
+}
+
+fn linear_updates(jobs: &mut [(&Lin, usize, &mut [f32])], x: &[f32], t: usize) {
     for (l, _, y) in jobs.iter_mut() {
         if let Some(d) = l.active_lora() {
             d.apply(x, t, y);
@@ -1445,7 +1449,7 @@ pub(crate) fn linear_multi_post(jobs: &mut [(&Lin, usize, &mut [f32])], n_in: us
 }
 
 /// [`linear_multi_base`] with Hadamard-folded weights among the jobs (see [`crate::hadamard`]):
-/// the jobs of each transform run on the CPU over the input transformed once; the others as usual.
+/// the jobs of each transform share one transformed input. Adapters take the original input.
 fn linear_multi_folded(jobs: &mut [(&Lin, usize, &mut [f32])], n_in: usize, x: &[f32], t: usize) {
     let key = |l: &Lin| l.fold.as_ref().map(std::sync::Arc::as_ptr);
     let mut keys: Vec<Option<*const crate::hadamard::Fold>> = Vec::new();
@@ -1463,12 +1467,17 @@ fn linear_multi_folded(jobs: &mut [(&Lin, usize, &mut [f32])], n_in: usize, x: &
             .collect();
         match sub[0].0.fold.clone() {
             Some(f) => {
+                #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+                if crate::gpu::active().is_some() && crate::cuda::lamq::dense_prompt(&mut sub, n_in, x, t, &f) {
+                    continue;
+                }
                 xf.resize(t * n_in, 0f32);
                 f.apply(&x[..t * n_in], n_in, &mut xf);
                 linear_multi_lamq_device(&mut sub, n_in, &xf, t);
             }
             None => linear_multi_base(&mut sub, n_in, x, t),
         }
+        linear_updates(&mut sub, x, t);
     }
 }
 
