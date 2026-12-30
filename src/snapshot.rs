@@ -283,6 +283,9 @@ pub(crate) fn hash_f32(v: &[f32]) -> u64 {
 pub struct SnapWriter<W: Write> {
     w: W,
     off: u64,
+    /// The sizing pass for a shared in-memory state counts section
+    /// bytes and constructs the footer without reading the arrays.
+    sizing: bool,
     sum: Checksum,
     sections: Vec<Section>,
     /// For each large section, the checksum after each full page
@@ -291,6 +294,15 @@ pub struct SnapWriter<W: Write> {
     index: Option<std::collections::BTreeMap<usize, Vec<u64>>>,
     /// KV caches written by [`write_kv`]: half ones, f32 ones, q8 ones (the footer's `kv`).
     kv: (usize, usize, usize),
+}
+
+impl SnapWriter<std::io::Sink> {
+    /// Size an unindexed snapshot before reserving shared memory.
+    pub(crate) fn measure() -> Result<Self> {
+        let mut w = Self::new(std::io::sink())?;
+        w.sizing = true;
+        Ok(w)
+    }
 }
 
 impl<W: Write> SnapWriter<W> {
@@ -304,6 +316,7 @@ impl<W: Write> SnapWriter<W> {
             sum,
             sections: Vec::new(),
             kv: (0, 0, 0),
+            sizing: false,
             index: None,
         })
     }
@@ -317,31 +330,33 @@ impl<W: Write> SnapWriter<W> {
         if self.sections.iter().any(|s| s.name == name) {
             bail!("snapshot: section {name} written twice");
         }
-        let b = as_bytes(v);
-        if let Some(index) = &mut self.index
-            && b.len() > PAGE
-            && matches!(kind, Kind::F32 | Kind::U16 | Kind::I8)
-        {
-            let mut marks = Vec::with_capacity(b.len() / PAGE + 4);
-            let (pages, tail) = b.as_chunks::<PAGE>();
-            for page in pages {
-                self.sum.update(page);
-                marks.push(self.sum.finish());
+        if !self.sizing {
+            let b = as_bytes(v);
+            if let Some(index) = &mut self.index
+                && b.len() > PAGE
+                && matches!(kind, Kind::F32 | Kind::U16 | Kind::I8)
+            {
+                let mut marks = Vec::with_capacity(b.len() / PAGE + 4);
+                let (pages, tail) = b.as_chunks::<PAGE>();
+                for page in pages {
+                    self.sum.update(page);
+                    marks.push(self.sum.finish());
+                }
+                self.sum.update(tail);
+                marks.extend(self.sum.lanes);
+                index.insert(self.sections.len(), marks);
+            } else {
+                self.sum.update(&b);
             }
-            self.sum.update(tail);
-            marks.extend(self.sum.lanes);
-            index.insert(self.sections.len(), marks);
-        } else {
-            self.sum.update(&b);
+            self.w.write_all(&b)?;
         }
-        self.w.write_all(&b)?;
         self.sections.push(Section {
             name: name.to_string(),
             kind,
             offset: self.off,
             count: v.len() as u64,
         });
-        self.off += b.len() as u64;
+        self.off += std::mem::size_of_val(v) as u64;
         Ok(())
     }
 

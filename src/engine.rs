@@ -4409,18 +4409,42 @@ impl Engine {
     /// interventions active or in their history cannot be saved (see [`Engine::set_interventions`]).
     pub fn save_session(&mut self, path: &Path) -> Result<u64> {
         let _run = run_lock();
-        if !self.lm.snapshots() {
-            bail!("session snapshots are not supported for this model");
-        }
-        if self.iv.spec.is_some() || self.iv.edited {
-            bail!("cannot save a session with interventions; remove them and start a fresh conversation");
-        }
+        self.can_save_session()?;
         let path = if path.is_relative() {
             Path::new(".").join(path)
         } else {
             path.to_path_buf()
         };
         crate::snapshot::write_atomic(&path, |f| self.write_snapshot(f))
+    }
+
+    fn can_save_session(&self) -> Result<()> {
+        if !self.lm.snapshots() {
+            bail!("session snapshots are not supported for this model");
+        }
+        if self.iv.spec.is_some() || self.iv.edited {
+            bail!("cannot save a session with interventions; remove them and start a fresh conversation");
+        }
+        Ok(())
+    }
+
+    /// Saves the conversation to a shared byte buffer, with the same
+    /// model state and checks as [`Self::save_session`]. This omits the
+    /// optional on-disk prefix index. Cloning the returned [`Arc`] lets
+    /// multiple sessions resume from one immutable copy of the state.
+    /// The snapshot contains the conversation and can be large.
+    pub fn save_session_bytes(&mut self) -> Result<Arc<[u8]>> {
+        let _run = run_lock();
+        self.can_save_session()?;
+        self.shared_snapshot(u64::MAX)?.context("snapshot too large")
+    }
+
+    /// Restores a complete snapshot from [`Self::save_session_bytes`] or
+    /// the bytes of a file written by [`Self::save_session`]. Returns the
+    /// number of tokens restored. The model and options must match.
+    pub fn load_session_bytes(&mut self, bytes: Arc<[u8]>) -> Result<usize> {
+        let _run = run_lock();
+        self.read_snapshot_bytes(bytes, None)
     }
 
     /// Restores a session written by [`Engine::save_session`] (or a prompt-cache snapshot of
@@ -4500,13 +4524,18 @@ impl Engine {
     }
 
     fn write_snapshot<W: std::io::Write>(&self, f: W) -> Result<()> {
-        let toks = self.session_tokens();
-        if toks.is_empty() && self.context_len() > 0 {
-            bail!("the tokens in the cache are not known (a turn failed?)");
-        }
         let mut w = crate::snapshot::SnapWriter::new(f)?;
         if self.lm.truncatable() {
             w.index_prefixes();
+        }
+        self.serialize_snapshot(w)?;
+        Ok(())
+    }
+
+    fn serialize_snapshot<W: std::io::Write>(&self, mut w: crate::snapshot::SnapWriter<W>) -> Result<(W, u64)> {
+        let toks = self.session_tokens();
+        if toks.is_empty() && self.context_len() > 0 {
+            bail!("the tokens in the cache are not known (a turn failed?)");
         }
         w.u32s("tokens", toks)?;
         self.lm.write_state(&mut w)?;
@@ -4523,8 +4552,7 @@ impl Engine {
             // first (see `Engine::unfed`).
             "unfed": self.unfed,
         });
-        w.finish(meta)?;
-        Ok(())
+        w.finish(meta)
     }
 
     /// Replaces the session with a snapshot's (on failure the conversation starts over).
@@ -4552,11 +4580,24 @@ impl Engine {
         self.read_snapshot_from(r, "a state kept in memory", prefix)
     }
 
-    /// The session's snapshot in memory, as [`Engine::save_session`] writes it to a file.
-    pub(crate) fn snapshot_bytes(&self) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
-        self.write_snapshot(&mut out)?;
-        Ok(out)
+    /// A shared state is normally consumed whole by requests that asked
+    /// for this same cut. Omit the optional disk index so we know the
+    /// exact footer length without hashing the arrays twice.
+    fn shared_snapshot(&self, room: u64) -> Result<Option<Arc<[u8]>>> {
+        use crate::snapshot::SnapWriter;
+        let (_, size) = self.serialize_snapshot(SnapWriter::measure()?)?;
+        if size > room {
+            return Ok(None);
+        }
+        // SAFETY: zero is a valid u8. The writer fills the entire new
+        // allocation before another session can get a reference.
+        let mut bytes = unsafe { Arc::<[u8]>::new_zeroed_slice(usize::try_from(size)?).assume_init() };
+        let out = Arc::get_mut(&mut bytes).unwrap();
+        let (rest, _) = self.serialize_snapshot(SnapWriter::new(out)?)?;
+        if !rest.is_empty() {
+            bail!("snapshot size changed while sharing a prompt");
+        }
+        Ok(Some(bytes))
     }
 
     fn read_snapshot_from(&mut self, mut r: crate::snapshot::SnapReader, from: &str, prefix: Option<CachedPrefix<'_>>) -> Result<usize> {
@@ -10266,6 +10307,9 @@ mod tests {
             let saved = a.session_tokens().to_vec();
             assert!(!saved.is_empty());
             a.save_session(&path).unwrap();
+            let memory = a.save_session_bytes().unwrap();
+            assert!(a.shared_snapshot(memory.len() as u64 - 1).unwrap().is_none());
+            assert_eq!(a.shared_snapshot(memory.len() as u64).unwrap().unwrap(), memory);
             let mut b = load();
             b.complete_cached("Other boats on a different river.", &mut quiet).unwrap();
             assert_eq!(b.load_session(&path).unwrap(), saved.len(), "{name}");
@@ -10274,6 +10318,10 @@ mod tests {
             let want = next(&mut a);
             assert!(!want.tokens.is_empty());
             assert!(steps(&want) == steps(&next(&mut b)), "{name}: different reply after restore");
+            assert_eq!(b.load_session_bytes(memory.clone()).unwrap(), saved.len(), "{name}");
+            assert!(steps(&want) == steps(&next(&mut b)), "{name}: shared snapshot");
+            assert_eq!(b.load_session_bytes(std::fs::read(&path).unwrap().into()).unwrap(), saved.len());
+            std::fs::write(&path, &memory).unwrap();
             // Loading again must clear any later state. A failed read clears it too.
             b.load_session(&path).unwrap();
             assert!(steps(&want) == steps(&next(&mut b)), "{name}: second restore");

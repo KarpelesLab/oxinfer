@@ -1142,22 +1142,21 @@ impl Engine {
         let cap = crate::platform::available_memory()
             .map_or(u64::MAX, |a| a / 8)
             .min(g.options().prompt_share);
-        let need = self.cache_bytes().unwrap_or(0);
-        if share.bytes() as u64 + need > cap {
-            if crate::batch::trace() {
-                eprintln!(
-                    "[prompt share: {at} tokens not kept for {} requests: {} MB beside {} MB kept, {} MB allowed]",
-                    wanted.len(),
-                    need >> 20,
-                    share.bytes() >> 20,
-                    cap >> 20
-                );
-            }
-            return;
-        }
+        let room = cap.saturating_sub(share.bytes() as u64);
         let t0 = Instant::now();
-        let bytes = match self.snapshot_bytes() {
-            Ok(b) => b,
+        let bytes = match self.shared_snapshot(room) {
+            Ok(Some(b)) => b,
+            Ok(None) => {
+                if crate::batch::trace() {
+                    eprintln!(
+                        "[prompt share: {at} tokens not kept for {} requests, {} MB of {} MB available]",
+                        wanted.len(),
+                        room >> 20,
+                        cap >> 20
+                    );
+                }
+                return;
+            }
             Err(e) => {
                 eprintln!("[prompt share: {e:#}]");
                 return;
@@ -1177,7 +1176,7 @@ impl Engine {
             media: self.session_media().to_vec(),
             passes: self.passes.clone(),
             pass_keys: self.pass_keys.clone(),
-            bytes: bytes.into(),
+            bytes,
         });
         for (member, left) in wanted {
             if let Some(m) = member {
