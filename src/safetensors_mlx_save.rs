@@ -59,8 +59,11 @@ impl ModelFiles {
             };
             let base = name.strip_suffix(".weight").unwrap_or(name);
             for suffix in ["scales", "biases"] {
-                if !self.info(&format!("{base}.{suffix}")).is_some_and(|s| s.dtype == "BF16") {
-                    bail!("{name}: expected MLX BF16 {suffix}");
+                if !self
+                    .info(&format!("{base}.{suffix}"))
+                    .is_some_and(|s| matches!(s.dtype.as_str(), "BF16" | "F16"))
+                {
+                    bail!("{name}: expected MLX BF16 or F16 {suffix}");
                 }
             }
             match (t.shape.as_slice(), q.bits) {
@@ -142,7 +145,8 @@ impl Writer {
         match part {
             Part::Dense(name) => {
                 let t = files.info(name).unwrap();
-                let group = t.mlx.unwrap().group;
+                let q = t.mlx.unwrap();
+                let group = q.group;
                 let base = name.strip_suffix(".weight").unwrap_or(name);
                 let w = files.bytes(name)?;
                 let scales = words::<u16>(files.bytes(&format!("{base}.scales"))?);
@@ -158,7 +162,7 @@ impl Writer {
                     let first = i * stride / group;
                     let last = first + codes.len() / group;
                     let dst = &mut self.dense[..codes.len()];
-                    super::mlx8_bf16(codes, &scales[first..last], &biases[first..last], group, dst);
+                    super::mlx8_bf16(codes, &scales[first..last], &biases[first..last], group, q.half, dst);
                     f.write_all(as_bytes(dst))?;
                 }
                 Self::finished(files, name);
@@ -209,7 +213,18 @@ mod tests {
     use serde_json::json;
     use std::fs;
 
-    fn fixture(dir: &Path) {
+    // Vary the dtype independently for the scale and bias. Even the two
+    // parts of one fused projection can use different storage.
+    fn affine(i: usize, group: usize, bias: bool, mixed: bool) -> (&'static str, u16) {
+        let value = (i + group) as f32 * 0.02 + if bias { -3. } else { 7. };
+        if mixed && (i % 3 == 2 || i % 3 == usize::from(bias)) {
+            ("F16", half::f16::from_f32(value).to_bits())
+        } else {
+            ("BF16", half::bf16::from_f32(value).to_bits())
+        }
+    }
+
+    fn fixture(dir: &Path, mixed: bool) {
         fs::create_dir_all(dir).unwrap();
         let mut header = json!({"__metadata__":{"format":"mlx"}});
         let mut data = Vec::new();
@@ -253,11 +268,11 @@ mod tests {
             let shape = |n| if expert { vec![2, 3, n] } else { vec![6, n] };
             let w: Vec<_> = (0..6 * 128 * bits / 8).map(|j| (j * 73 + i * 11) as u8).collect();
             add(&format!("{base}.weight"), "U32", &shape(128 * bits / 32), &w);
-            for (k, bias) in [("scales", 7.), ("biases", -3.)] {
+            for (k, bias) in [("scales", false), ("biases", true)] {
                 let v: Vec<_> = (0..6 * 128 / group)
-                    .flat_map(|j| half::bf16::from_f32((i + j) as f32 * 0.02 + bias).to_bits().to_le_bytes())
+                    .flat_map(|j| affine(i, j, bias, mixed).1.to_le_bytes())
                     .collect();
-                add(&format!("{base}.{k}"), "BF16", &shape(128 / group), &v);
+                add(&format!("{base}.{k}"), affine(i, 0, bias, mixed).0, &shape(128 / group), &v);
             }
         }
         let mut h = serde_json::to_vec(&header).unwrap();
@@ -271,8 +286,34 @@ mod tests {
 
     #[test]
     fn mlx_save_preserves_experts_tables_vision_and_mtp() {
-        let dir = crate::testdir::path("mlx-save");
-        fixture(&dir);
+        check_save(false);
+        check_save(true);
+    }
+
+    fn check_save(mixed: bool) {
+        let dir = crate::testdir::path(if mixed { "mlx-save-mixed" } else { "mlx-save" });
+        fixture(&dir, mixed);
+        let parameter = |i, group, bias| {
+            let (dtype, bits) = affine(i, group, bias, mixed);
+            if dtype == "F16" {
+                half::f16::from_bits(bits).to_f32()
+            } else {
+                half::bf16::from_bits(bits).to_f32()
+            }
+        };
+        let value = |i: usize, col: usize| {
+            let (per, group) = if i == 1 { (2, 32) } else { (1, 64) };
+            let byte = (col / per * 73 + i * 11) as u8;
+            let code = if per == 2 { (byte >> (4 * (col % 2))) & 15 } else { byte };
+            parameter(i, col / group, false) * code as f32 + parameter(i, col / group, true)
+        };
+        let check_q4 = |m: &Q4Matrix, i, g, offset| {
+            let sc = parameter(i, g, false);
+            let b = parameter(i, g, true);
+            let o = m.offsets.as_ref().unwrap();
+            assert_eq!(m.scales[offset * o.group / 32], half::f16::from_f32(sc).to_bits());
+            assert_eq!(o.v[offset], half::bf16::from_f32(b + 8. * sc).to_bits());
+        };
         let dest = dir.join("mapped");
         let src = ModelFiles::open(&dir, false).unwrap();
         crate::engine::save_quantized(&dir, &dest, &src, Quant::Q4).unwrap();
@@ -281,16 +322,22 @@ mod tests {
         assert!(saved.write_qwen4_mlx(&dest, &[]).is_err());
         let head = "lm_head.weight";
         assert_eq!(src.bf16(head).unwrap(), saved.bf16(head).unwrap());
+        for (j, &bits) in saved.bf16(head).unwrap().iter().enumerate() {
+            assert_eq!(bits, half::bf16::from_f32(value(2, j)).to_bits());
+        }
         for name in [
             "model.visual.layers.2.norm.weight",
             "model.language_model.layers.1.ple.ple_embedding.layer_multipliers",
         ] {
             assert_eq!(src.bytes(name).unwrap(), saved.bytes(name).unwrap());
         }
-        for name in [
+        for (i, name) in [
             "model.language_model.embed_tokens.weight",
             "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight",
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let mut y = [[0.; 128]; 2];
             for (dst, files) in y.iter_mut().zip([&src, &saved]) {
                 let t = Table::load(files, name, 6, 128, Quant::Bf16).unwrap();
@@ -298,6 +345,13 @@ mod tests {
                 t.row(4, dst);
             }
             assert_eq!(y[0], y[1]);
+            for (j, &x) in y[0].iter().enumerate() {
+                assert_eq!(x, value(i, 4 * 128 + j));
+            }
+            if i == 1 {
+                let m = src.mlx_q4(name, 6, 128).unwrap().unwrap();
+                check_q4(&m, i, 3, 3);
+            }
         }
         for prefix in ["model.language_model.layers.1.mlp.experts", "mtp.layers.0.mlp.experts"] {
             let name = format!("{prefix}.down_proj");
@@ -317,6 +371,11 @@ mod tests {
             .mlx_q4_experts_fused(&format!("{prefix}.gate_proj"), &format!("{prefix}.up_proj"), 2, 3, 128)
             .unwrap()
             .unwrap();
+        for (side, i, offset) in [("gate", 3, 0), ("up", 4, 6)] {
+            let banks = src.mlx_q4_experts(&format!("{prefix}.{side}_proj"), 2, 3, 128).unwrap().unwrap();
+            check_q4(&banks[1], i, 8, 2);
+            check_q4(&orig[1], i, 8, offset + 2);
+        }
         let mapped = load_lin_experts(&saved, &gate, 2, 6, 128, Quant::Bf16).unwrap();
         assert_eq!(mapped.len(), 2);
         for (a, b) in orig.iter().zip(&mapped) {

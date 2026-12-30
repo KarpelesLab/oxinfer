@@ -1710,31 +1710,32 @@ fn quantize_q4_from<T: WeightInput>(w: &[T], n_out: usize, n_in: usize) -> Q4Mat
 /// `offsets` float16 `[n_out, n_in / group]`; a weight is `(code + offset) * scale`) as Q4 with
 /// offsets: the block scale is the group's, the group's term `(8 + offset) * scale` in bf16.
 pub fn from_packed_q4(packed: &[u8], scales: &[u16], offsets: &[u16], n_out: usize, n_in: usize, group: usize) -> Q4Matrix {
-    affine_q4::<false>(1, |_| (packed, scales, offsets), n_out, n_in, group)
+    affine_q4::<false>(1, |_| (packed, scales, offsets, [true; 2]), n_out, n_in, group)
 }
 
 /// Repacks an MLX affine 4-bit matrix (`w = scale * q + bias` per group of `group` elements, eight
 /// nibbles per little-endian u32, low nibble first) into Q4_0 layout plus per-group offsets:
 /// `scale * q + bias = scale * (q - 8) + (bias + 8 * scale)`. The nibbles carry over unchanged.
 pub fn from_mlx_q4(w: &[u32], scales: &[u16], biases: &[u16], n_out: usize, n_in: usize, group: usize) -> Q4Matrix {
-    from_mlx_q4_parts(&[(w, scales, biases)], n_out, n_in, group)
+    from_mlx_q4_parts(&[(w, scales, biases, [false; 2])], n_out, n_in, group)
 }
 
-type MlxQ4Part<'a> = (&'a [u32], &'a [u16], &'a [u16]);
+// Packed codes, scales, biases, and whether each affine parameter is F16.
+type AffinePart<'a, W> = (&'a [W], &'a [u16], &'a [u16], [bool; 2]);
 
 /// Write the parts in row order to a single Q4 matrix, each part
 /// shaped `[rows, n_in]`. In particular the expert gate and up rows
 /// share the destination without concatenating their checkpoint data.
-pub(crate) fn from_mlx_q4_parts(parts: &[MlxQ4Part<'_>], rows: usize, n_in: usize, group: usize) -> Q4Matrix {
+pub(crate) fn from_mlx_q4_parts(parts: &[AffinePart<'_, u32>], rows: usize, n_in: usize, group: usize) -> Q4Matrix {
     #[cfg(target_endian = "big")]
     let bytes: Vec<Vec<u8>> = parts
         .iter()
-        .map(|(w, _, _)| w.iter().flat_map(|x| x.to_le_bytes()).collect())
+        .map(|(w, _, _, _)| w.iter().flat_map(|x| x.to_le_bytes()).collect())
         .collect();
     affine_q4::<true>(
         parts.len(),
         |i| {
-            let (w, s, b) = parts[i];
+            let (w, s, b, half) = parts[i];
             #[cfg(target_endian = "little")]
             // SAFETY: u32 has no padding, all its bytes are initialized
             // and the byte slice shares its lifetime and needs no alignment.
@@ -1744,7 +1745,7 @@ pub(crate) fn from_mlx_q4_parts(parts: &[MlxQ4Part<'_>], rows: usize, n_in: usiz
                 let _ = w;
                 bytes[i].as_slice()
             };
-            (codes, s, b)
+            (codes, s, b, half)
         },
         rows,
         n_in,
@@ -1752,11 +1753,11 @@ pub(crate) fn from_mlx_q4_parts(parts: &[MlxQ4Part<'_>], rows: usize, n_in: usiz
     )
 }
 
-/// Both formats store adjacent codes in one byte. MLX stores BF16
-/// scales and biases, Glimmer stores F16 scales and code offsets.
+/// Both formats store adjacent codes in one byte. MLX stores F16
+/// or BF16 scales and biases, Glimmer stores F16 scales and code offsets.
 fn affine_q4<'a, const MLX: bool>(
     count: usize,
-    part: impl Fn(usize) -> (&'a [u8], &'a [u16], &'a [u16]) + Sync,
+    part: impl Fn(usize) -> AffinePart<'a, u8> + Sync,
     rows: usize,
     n_in: usize,
     group: usize,
@@ -1766,7 +1767,7 @@ fn affine_q4<'a, const MLX: bool>(
     let n_out = count.checked_mul(rows).expect("too many Q4 rows");
     let n_weights = n_out.checked_mul(n_in).expect("Q4 dimensions overflow");
     for i in 0..count {
-        let (p, s, b) = part(i);
+        let (p, s, b, _) = part(i);
         assert_eq!(p.len(), rows * n_in / 2);
         assert_eq!(s.len(), rows * gpr);
         assert_eq!(b.len(), rows * gpr);
@@ -1779,7 +1780,7 @@ fn affine_q4<'a, const MLX: bool>(
     let tasks = rows.div_ceil(per);
     pool::run(count * tasks, &|task| {
         let i = task / tasks;
-        let (p, s, b) = part(i);
+        let (p, s, b, half) = part(i);
         let r = task % tasks * per;
         let n = (rows - r).min(per);
         let start = i * rows + r;
@@ -1801,12 +1802,12 @@ fn affine_q4<'a, const MLX: bool>(
             // for codes, scales and offsets as constructed above.
             unsafe {
                 x86::repack(src, codes);
-                x86::affine_scales::<MLX>(s, b, scales, offsets, repeat);
+                x86::affine_scales::<MLX>(s, b, half, scales, offsets, repeat);
             }
             return;
         }
         repack(src, codes);
-        affine_scales::<MLX>(s, b, scales, offsets, repeat);
+        affine_scales::<MLX>(s, b, half, scales, offsets, repeat);
     });
     Q4Matrix {
         q: q.into(),
@@ -1826,11 +1827,17 @@ fn repack(src: &[u8], dst: &mut [u8]) {
     }
 }
 
-fn affine_scales<const MLX: bool>(s: &[u16], b: &[u16], scales: &mut [u16], offsets: &mut [u16], repeat: usize) {
+#[inline]
+pub(crate) fn mlx_f32(x: u16, half: bool) -> f32 {
+    if half { f16_to_f32(x) } else { bf16_to_f32(x) }
+}
+
+fn affine_scales<const MLX: bool>(s: &[u16], b: &[u16], half: [bool; 2], scales: &mut [u16], offsets: &mut [u16], repeat: usize) {
     for (i, slot) in scales.chunks_exact_mut(repeat).enumerate() {
         let (d, o) = if MLX {
-            let scale = bf16_to_f32(s[i]);
-            (f32_to_f16(scale), bf16_to_f32(b[i]) + 8.0 * scale)
+            let scale = mlx_f32(s[i], half[0]);
+            let d = if half[0] { s[i] } else { f32_to_f16(scale) };
+            (d, mlx_f32(b[i], half[1]) + 8.0 * scale)
         } else {
             (s[i], (8.0 + f16_to_f32(b[i])) * f16_to_f32(s[i]))
         };
@@ -1842,10 +1849,22 @@ fn affine_scales<const MLX: bool>(s: &[u16], b: &[u16], scales: &mut [u16], offs
 /// Dequantizes one row of an MLX affine matrix. Codes occupy consecutive
 /// bits, including 3-, 5- and 6-bit codes that straddle two packed words.
 pub fn mlx_dequant_row(w: &[u32], scales: &[u16], biases: &[u16], bits: usize, group: usize, out: &mut [f32]) {
+    mlx_dequant_row_typed(w, scales, biases, bits, group, [false; 2], out)
+}
+
+pub(crate) fn mlx_dequant_row_typed(
+    w: &[u32],
+    scales: &[u16],
+    biases: &[u16],
+    bits: usize,
+    group: usize,
+    half: [bool; 2],
+    out: &mut [f32],
+) {
     let mask = (1u32 << bits) - 1;
     for (g, chunk) in out.chunks_mut(group).enumerate() {
-        let s = bf16_to_f32(scales[g]);
-        let b = bf16_to_f32(biases[g]);
+        let s = mlx_f32(scales[g], half[0]);
+        let b = mlx_f32(biases[g], half[1]);
         for (i, o) in chunk.iter_mut().enumerate() {
             let bit = (g * group + i) * bits;
             let (word, shift) = (bit / 32, bit % 32);
@@ -2327,6 +2346,7 @@ mod affine_tests {
                         &words[i * count / 8..][..count / 8],
                         &s[i * rows * groups..][..rows * groups],
                         &b[i * rows * groups..][..rows * groups],
+                        [false; 2],
                     )
                 })
                 .collect();
@@ -2364,15 +2384,15 @@ mod affine_tests {
         if !crate::kernels::simd::avx2() {
             return;
         }
-        fn compare<const MLX: bool>(s: &[u16], b: &[u16]) {
+        fn compare<const MLX: bool>(s: &[u16], b: &[u16], half: [bool; 2]) {
             let mut sc = vec![0; s.len() * 2];
             let mut off = vec![0; s.len()];
             let mut vs = sc.clone();
             let mut vo = off.clone();
-            affine_scales::<MLX>(s, b, &mut sc, &mut off, 2);
+            affine_scales::<MLX>(s, b, half, &mut sc, &mut off, 2);
             // SAFETY: AVX2 and F16C checked. Two scales per group.
             unsafe {
-                x86::affine_scales::<MLX>(s, b, &mut vs, &mut vo, 2);
+                x86::affine_scales::<MLX>(s, b, half, &mut vs, &mut vo, 2);
             }
             for i in 0..s.len() {
                 assert_eq!(sc[2 * i], vs[2 * i], "scale {i} (MLX {MLX})");
@@ -2381,9 +2401,11 @@ mod affine_tests {
         }
         let all: Vec<_> = (0u16..=u16::MAX).collect();
         let one = vec![0x3c00; all.len()];
-        compare::<true>(&all, &one);
-        compare::<true>(&one, &all);
-        compare::<false>(&all, &one);
-        compare::<false>(&one, &all);
+        for half in [[false, false], [false, true], [true, false], [true, true]] {
+            compare::<true>(&all, &one, half);
+            compare::<true>(&one, &all, half);
+        }
+        compare::<false>(&all, &one, [true; 2]);
+        compare::<false>(&one, &all, [true; 2]);
     }
 }

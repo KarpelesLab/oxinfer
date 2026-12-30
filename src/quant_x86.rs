@@ -314,7 +314,14 @@ unsafe fn bf16x8(v: __m256) -> __m128i {
 /// AVX2 and F16C. Inputs and offsets cover the same groups. Output
 /// scales hold `repeat` copies of each scale.
 #[target_feature(enable = "avx2,fma,f16c")]
-pub(super) unsafe fn affine_scales<const MLX: bool>(s: &[u16], b: &[u16], scales: &mut [u16], offsets: &mut [u16], repeat: usize) {
+pub(super) unsafe fn affine_scales<const MLX: bool>(
+    s: &[u16],
+    b: &[u16],
+    half: [bool; 2],
+    scales: &mut [u16],
+    offsets: &mut [u16],
+    repeat: usize,
+) {
     debug_assert_eq!(s.len(), b.len());
     debug_assert_eq!(s.len(), offsets.len());
     debug_assert_eq!(scales.len(), s.len() * repeat);
@@ -325,9 +332,18 @@ pub(super) unsafe fn affine_scales<const MLX: bool>(s: &[u16], b: &[u16], scales
             let a = _mm_loadu_si128(s.as_ptr().add(i).cast());
             let bias = _mm_loadu_si128(b.as_ptr().add(i).cast());
             let (d, o) = if MLX {
-                let scale = _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(a)));
-                let b = _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(bias)));
-                (_mm256_cvtps_ph::<0>(scale), _mm256_add_ps(b, _mm256_mul_ps(eight, scale)))
+                let scale = if half[0] {
+                    _mm256_cvtph_ps(a)
+                } else {
+                    _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(a)))
+                };
+                let b = if half[1] {
+                    _mm256_cvtph_ps(bias)
+                } else {
+                    _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(bias)))
+                };
+                let d = if half[0] { a } else { _mm256_cvtps_ph::<0>(scale) };
+                (d, _mm256_add_ps(b, _mm256_mul_ps(eight, scale)))
             } else {
                 (a, _mm256_mul_ps(_mm256_add_ps(eight, _mm256_cvtph_ps(bias)), _mm256_cvtph_ps(a)))
             };
@@ -351,7 +367,7 @@ pub(super) unsafe fn affine_scales<const MLX: bool>(s: &[u16], b: &[u16], scales
             i += 8;
         }
     }
-    super::affine_scales::<MLX>(&s[i..], &b[i..], &mut scales[i * repeat..], &mut offsets[i..], repeat);
+    super::affine_scales::<MLX>(&s[i..], &b[i..], half, &mut scales[i * repeat..], &mut offsets[i..], repeat);
 }
 
 /// # Safety

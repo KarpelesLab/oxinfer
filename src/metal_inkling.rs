@@ -2266,7 +2266,7 @@ impl InkMetal {
                             crate::safetensors::TablePart::Mem(bi),
                         ],
                     q,
-                } if matches!(q.bits, 2 | 4 | 8) && q.group > 0 && h.is_multiple_of(q.group) => (
+                } if !q.half.contains(&true) && matches!(q.bits, 2 | 4 | 8) && q.group > 0 && h.is_multiple_of(q.group) => (
                     "ink_embed_mlx".to_string(),
                     wr(d.as_ptr(), d.len())?,
                     wr(sc.as_ptr(), sc.len())?,

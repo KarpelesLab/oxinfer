@@ -32,6 +32,8 @@ pub struct TensorInfo {
 pub struct MlxQuant {
     pub bits: usize,
     pub group: usize,
+    /// Scale and bias respectively, true for F16 and false for BF16.
+    pub(crate) half: [bool; 2],
 }
 
 /// MLX checkpoints (mlx-lm / mlx-vlm) name multimodal weights `language_model.model.*`,
@@ -80,7 +82,7 @@ fn floats_to_bf16(data: &[u8], f32_values: bool, dst: &mut [u16]) {
 /// Unpack MLX affine bytes straight into a matrix's BF16 storage. Large
 /// projections (especially the output head) split into independent groups
 /// of rows with no intermediate float matrix or per-row allocation.
-fn mlx8_bf16(w: &[u8], scales: &[u16], biases: &[u16], group: usize, out: &mut [u16]) {
+fn mlx8_bf16(w: &[u8], scales: &[u16], biases: &[u16], group: usize, half: [bool; 2], out: &mut [u16]) {
     assert_eq!(out.len(), w.len());
     assert_eq!(out.len(), scales.len() * group);
     assert_eq!(biases.len(), scales.len());
@@ -88,8 +90,8 @@ fn mlx8_bf16(w: &[u8], scales: &[u16], biases: &[u16], group: usize, out: &mut [
     let fill = |first: usize, dst: &mut [u16]| {
         for (g, y) in dst.chunks_exact_mut(group).enumerate() {
             let index = first + g;
-            let s = crate::kernels::bf16_to_f32(scales[index]);
-            let b = crate::kernels::bf16_to_f32(biases[index]);
+            let s = crate::quant::mlx_f32(scales[index], half[0]);
+            let b = crate::quant::mlx_f32(biases[index], half[1]);
             let src = &w[index * group..(index + 1) * group];
             for (v, &q) in y.iter_mut().zip(src) {
                 *v = half::bf16::from_f32(q as f32 * s + b).to_bits();
@@ -1595,7 +1597,8 @@ impl ModelFiles {
             }
             w.shape[last] = n_in;
             w.dtype = "BF16".into();
-            w.mlx = Some(MlxQuant { bits, group });
+            let half = [scales, biases].map(|p| p.is_some_and(|(d, _)| d == "F16"));
+            w.mlx = Some(MlxQuant { bits, group, half });
         }
         Ok(())
     }
@@ -1629,10 +1632,8 @@ impl ModelFiles {
             self.bytes_cow(&format!("{base}.scales"))?,
             self.bytes_cow(&format!("{base}.biases"))?,
         );
-        Ok(Some(crate::quant::from_mlx_q4(
-            &words::<u32>(&w),
-            &words::<u16>(&s),
-            &words::<u16>(&b),
+        Ok(Some(crate::quant::from_mlx_q4_parts(
+            &[(&words::<u32>(&w), &words::<u16>(&s), &words::<u16>(&b), m.half)],
             n_out,
             n_in,
             m.group,
@@ -1660,11 +1661,6 @@ impl ModelFiles {
         let base = name.strip_suffix(".weight").unwrap_or(name);
         let scale = format!("{base}.scales");
         let bias = format!("{base}.biases");
-        let half = |n: &str| -> Result<bool> {
-            let d = &self.info(n).with_context(|| format!("missing tensor {n}"))?.dtype;
-            Ok(d == "F16")
-        };
-        let is_half = [half(&scale)?, half(&bias)?];
         self.touch(name);
         let (w, s, b) = (self.bytes_cow(name)?, self.bytes_cow(&scale)?, self.bytes_cow(&bias)?);
         let (s, b) = (words::<u16>(&s), words::<u16>(&b));
@@ -1678,7 +1674,7 @@ impl ModelFiles {
                 &w[e * blocks * 20..(e + 1) * blocks * 20],
                 &s[e * groups..(e + 1) * groups],
                 &b[e * groups..(e + 1) * groups],
-                is_half,
+                q.half,
                 q.group / 32,
                 &mut data,
             );
@@ -1717,10 +1713,8 @@ impl ModelFiles {
         Ok(Some(
             (0..n_exp)
                 .map(|e| {
-                    crate::quant::from_mlx_q4(
-                        &w[e * wn..(e + 1) * wn],
-                        &s[e * gn..(e + 1) * gn],
-                        &b[e * gn..(e + 1) * gn],
+                    crate::quant::from_mlx_q4_parts(
+                        &[(&w[e * wn..(e + 1) * wn], &s[e * gn..(e + 1) * gn], &b[e * gn..(e + 1) * gn], m.half)],
                         n_out,
                         n_in,
                         m.group,
@@ -1767,7 +1761,10 @@ impl ModelFiles {
                 .map(|e| {
                     let (w, s) = (e * wn..(e + 1) * wn, e * gn..(e + 1) * gn);
                     crate::quant::from_mlx_q4_parts(
-                        &[(&gw[w.clone()], &gs[s.clone()], &gb[s.clone()]), (&uw[w], &us[s.clone()], &ub[s])],
+                        &[
+                            (&gw[w.clone()], &gs[s.clone()], &gb[s.clone()], mg.half),
+                            (&uw[w], &us[s.clone()], &ub[s], mu.half),
+                        ],
                         n_out,
                         n_in,
                         mg.group,
@@ -1806,18 +1803,19 @@ impl ModelFiles {
             let (s, b) = (words::<u16>(&s), words::<u16>(&b));
             let mut out = PageVec::<u16>::zeroed(rows * cols);
             if m.bits == 8 {
-                mlx8_bf16(&w, &s, &b, m.group, &mut out);
+                mlx8_bf16(&w, &s, &b, m.group, m.half, &mut out);
             } else {
                 let w = words::<u32>(&w);
                 let (wpr, gpr) = (cols * m.bits / 32, cols / m.group);
                 let mut row = vec![0f32; cols];
                 for r in 0..rows {
-                    crate::quant::mlx_dequant_row(
+                    crate::quant::mlx_dequant_row_typed(
                         &w[r * wpr..(r + 1) * wpr],
                         &s[r * gpr..(r + 1) * gpr],
                         &b[r * gpr..(r + 1) * gpr],
                         m.bits,
                         m.group,
+                        m.half,
                         &mut row,
                     );
                     for (o, &v) in out[r * cols..(r + 1) * cols].iter_mut().zip(&row) {
@@ -2681,7 +2679,7 @@ mod tests {
             };
             let (s, b) = (words(1327.), words(4.));
             let mut y = vec![0; n];
-            mlx8_bf16(&w, &s, &b, group, &mut y);
+            mlx8_bf16(&w, &s, &b, group, [false; 2], &mut y);
             let mut reference = vec![0.; n];
             crate::quant::mlx_dequant_row(&codes, &s, &b, 8, group, &mut reference);
             for (&v, x) in y.iter().zip(reference) {

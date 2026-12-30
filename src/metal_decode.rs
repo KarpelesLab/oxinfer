@@ -8313,7 +8313,14 @@ impl MetalBackend {
                 let aligned = (d.as_ptr() as usize).is_multiple_of(4)
                     && (sc.as_ptr() as usize).is_multiple_of(2)
                     && (bi.as_ptr() as usize).is_multiple_of(2);
-                if !matches!(q.bits, 2 | 4 | 8) || q.group == 0 || !q.group.is_multiple_of(32) || !n.is_multiple_of(q.group) || !aligned {
+                // The device table kernel reads both affine terms as BF16.
+                if q.half.contains(&true)
+                    || !matches!(q.bits, 2 | 4 | 8)
+                    || q.group == 0
+                    || !q.group.is_multiple_of(32)
+                    || !n.is_multiple_of(q.group)
+                    || !aligned
+                {
                     return None;
                 }
                 e.kind = 22;
@@ -14295,7 +14302,11 @@ mod tests {
                 format!("mlx {bits}-bit"),
                 Table::Mlx {
                     parts: [Mem(wb), Mem(sb), Mem(bb)],
-                    q: crate::safetensors::MlxQuant { bits, group },
+                    q: crate::safetensors::MlxQuant {
+                        bits,
+                        group,
+                        ..Default::default()
+                    },
                 },
             ));
         }

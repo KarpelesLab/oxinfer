@@ -179,10 +179,10 @@ impl<'a> Table<'a> {
         let n = out.len();
         let bytes = q.group * q.bits / 8;
         let base = r * (n / q.group);
-        let scale = |d: &[u8], g: usize| bf16_to_f32(u16::from_le_bytes([d[g * 2], d[g * 2 + 1]]));
+        let scale = |d: &[u8], g: usize, half| crate::quant::mlx_f32(u16::from_le_bytes([d[g * 2], d[g * 2 + 1]]), half);
         for (i, dst) in out.chunks_exact_mut(q.group).enumerate() {
             let g = base + i;
-            let (s, b) = (scale(scales, g), scale(biases, g));
+            let (s, b) = (scale(scales, g, q.half[0]), scale(biases, g, q.half[1]));
             let codes = &w[g * bytes..(g + 1) * bytes];
             if q.bits == 8 {
                 for (x, &c) in dst.iter_mut().zip(codes) {
@@ -235,7 +235,7 @@ impl<'a> Table<'a> {
                 if let Err(e) = ok {
                     panic!("table row {r}: {e}");
                 }
-                crate::quant::mlx_dequant_row(&w, &sb, &bb, q.bits, q.group, out);
+                crate::quant::mlx_dequant_row_typed(&w, &sb, &bb, q.bits, q.group, q.half, out);
             }
             &Table::Host {
                 qf,
@@ -5278,7 +5278,11 @@ mod tests {
             };
             let (s, scales) = encode(4.0);
             let (b, biases) = encode(27.0);
-            let q = MlxQuant { bits, group };
+            let q = MlxQuant {
+                bits,
+                group,
+                ..Default::default()
+            };
             let table = Table::Mlx {
                 parts: [&codes, &s, &b].map(|v| TablePart::Mem(&v[1..])),
                 q,
