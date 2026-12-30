@@ -882,10 +882,13 @@ pub fn load_lin_experts<'a>(files: &'a ModelFiles, full: &str, n_exp: usize, n_o
             })
             .collect());
     }
-    // MLX 4-bit: repacked as affine Q4 per expert whatever `q` asks for (other widths dequantize
-    // to bf16 below).
+    // MLX 4-bit: repacked as affine Q4 per expert. MLX 5-bit maps to Q5_1.
+    // Other widths dequantize to bf16 below.
     if let Some(v) = files.mlx_q4_experts(full, n_exp, n_out, n_in)? {
         return Ok(v.into_iter().map(Lin::q4).collect());
+    }
+    if let Some(v) = files.mlx_q5_experts(full, n_exp, n_out, n_in)? {
+        return Ok(v.into_iter().map(Lin::gguf).collect());
     }
     let info = files.info(full).with_context(|| format!("missing tensor {full}"))?;
     // `[n_exp * n_out, n_in]` is the same memory: a fused projection (gate rows, then up rows)

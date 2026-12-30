@@ -1167,6 +1167,15 @@ impl<'a> Loader<'a, '_> {
     /// Small parameter vectors are stored as BF16 in some checkpoints and F32 in others.
     pub fn getf(&self, full: &str, shape: &[usize]) -> Result<Vec<f32>> {
         let info = self.files.info(full).with_context(|| format!("missing tensor {full}"))?;
+        // A depthwise MLX convolution is [channels, taps, 1]. Moving
+        // the singleton channel axis leaves the flat order unchanged.
+        if let [c, 1, k] = shape
+            && full.ends_with(".conv1d.weight")
+            && self.files.is_mlx()
+            && info.shape == [*c, *k, 1]
+        {
+            return self.files.f32(full);
+        }
         if info.shape != shape {
             bail!("tensor {full} has shape {:?}, expected {:?}", info.shape, shape);
         }
@@ -1174,7 +1183,14 @@ impl<'a> Loader<'a, '_> {
     }
 
     pub fn lin(&self, full: &str, n_out: usize, n_in: usize) -> Result<Lin<'a>> {
-        load_lin(self.files, full, n_out, n_in, self.quant)
+        // MLX Qwen4 keeps the dense projections and head in eight bits.
+        // Use their decoded BF16 values without a second Q4 quantization.
+        let q = if self.cfg.is_exp() && self.files.mlx(full).is_some_and(|m| m.bits == 8) {
+            Quant::Bf16
+        } else {
+            self.quant
+        };
+        load_lin(self.files, full, n_out, n_in, q)
     }
 
     /// An RMSNorm weight of `n` as applied (`1 + w` when zero-centered), read in f32 (GGUF stores

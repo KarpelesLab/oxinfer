@@ -63,6 +63,41 @@ fn mlx_canonical(n: &str) -> String {
     n.to_string()
 }
 
+/// Repack MLX's consecutive 5-bit codes into ggml's high-bit plane
+/// followed by paired nibbles (values j and j+16 in byte j).
+fn mlx_q5_blocks(w: &[u8], s: &[u16], b: &[u16], half: [bool; 2], per_group: usize, out: &mut [u8]) {
+    let fp16 = |x: u16, already_half: bool| {
+        if already_half {
+            x
+        } else {
+            half::f16::from_f32(crate::kernels::bf16_to_f32(x)).to_bits()
+        }
+        .to_le_bytes()
+    };
+    let unpack = |p: &[u8]| {
+        let lo = u32::from_le_bytes(p[..4].try_into().unwrap()) as u64;
+        lo | (p[4] as u64) << 32
+    };
+    for (i, (src, dst)) in w.as_chunks::<20>().0.iter().zip(out.as_chunks_mut::<24>().0).enumerate() {
+        let g = i / per_group;
+        dst[..2].copy_from_slice(&fp16(s[g], half[0]));
+        dst[2..4].copy_from_slice(&fp16(b[g], half[1]));
+        let mut high = 0u32;
+        for k in 0..2 {
+            let a = unpack(&src[k * 5..]);
+            let b = unpack(&src[k * 5 + 10..]);
+            for j in 0..8 {
+                let (lo, hi) = ((a >> (5 * j)) as u8, (b >> (5 * j)) as u8);
+                let n = 8 * k + j;
+                dst[8 + n] = (lo & 15) | (hi << 4);
+                high |= ((lo as u32 >> 4) & 1) << n;
+                high |= ((hi as u32 >> 4) & 1) << (16 + n);
+            }
+        }
+        dst[4..8].copy_from_slice(&high.to_le_bytes());
+    }
+}
+
 /// Reinterprets little-endian bytes as `T` words, borrowing when aligned.
 fn words<T: Copy>(b: &[u8]) -> std::borrow::Cow<'_, [T]>
 where
@@ -1286,6 +1321,9 @@ impl ModelFiles {
                 .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
                 .unwrap_or_default();
             files.annotate_mlx(&cfg)?;
+            if cfg["model_type"].as_str().is_some_and(crate::qwen4exp::is_model_type) {
+                files.rename(crate::qwen4exp::mlx_name);
+            }
         }
         // Mistral 5 in Mistral's own layout: its names, but for the vision tower's and the
         // MXFP4 experts' (see `crate::mistral5::native_name`).
@@ -1382,7 +1420,16 @@ impl ModelFiles {
                 true => format!("{base}.weight"),
                 false => base.to_string(),
             };
-            let (bits, group) = overrides.get(base).copied().unwrap_or((bits, group));
+            // A multimodal MLX release can store language_model.model.* in
+            // the weights but key its per-module overrides by model.*.
+            let (bits, group) = overrides
+                .get(base)
+                .or_else(|| {
+                    let module = base.strip_prefix("model.language_model.")?;
+                    overrides.get(&format!("model.{module}"))
+                })
+                .copied()
+                .unwrap_or((bits, group));
             let Some(&i) = self.index.get(&wn) else { continue };
             // The dequantizers slice the scales and biases by the matrix's rows and groups:
             // both must be 16-bit words of the matrix's rows by `s_cols`.
@@ -1457,6 +1504,58 @@ impl ModelFiles {
             n_in,
             m.group,
         )))
+    }
+
+    /// MLX's 5-bit expert banks can keep the codes in Q5_1. Expand each
+    /// affine pair over its 32-value blocks, without a BF16 copy or a
+    /// second (lossy) quantization to four bits.
+    pub(crate) fn mlx_q5_experts(
+        &self,
+        name: &str,
+        n_exp: usize,
+        n_out: usize,
+        n_in: usize,
+    ) -> Result<Option<Vec<crate::ggml::GgufMatrix>>> {
+        let Some(q) = self.mlx(name) else { return Ok(None) };
+        if q.bits != 5 || !q.group.is_multiple_of(32) {
+            return Ok(None);
+        }
+        let info = self.info(name).unwrap();
+        if info.shape != [n_exp, n_out, n_in] {
+            bail!("tensor {name} has shape {:?}, expected [{n_exp}, {n_out}, {n_in}]", info.shape);
+        }
+        let base = name.strip_suffix(".weight").unwrap_or(name);
+        let scale = format!("{base}.scales");
+        let bias = format!("{base}.biases");
+        let half = |n: &str| -> Result<bool> {
+            let d = &self.info(n).with_context(|| format!("missing tensor {n}"))?.dtype;
+            Ok(d == "F16")
+        };
+        let is_half = [half(&scale)?, half(&bias)?];
+        self.touch(name);
+        let (w, s, b) = (self.bytes_cow(name)?, self.bytes_cow(&scale)?, self.bytes_cow(&bias)?);
+        let (s, b) = (words::<u16>(&s), words::<u16>(&b));
+        let blocks = n_out * n_in / 32;
+        let groups = blocks / (q.group / 32);
+        let mut bank = Vec::with_capacity(n_exp);
+        bank.resize_with(n_exp, std::sync::OnceLock::new);
+        pool::run(n_exp, &|e| {
+            let mut data = PageVec::<u8>::zeroed(blocks * 24);
+            mlx_q5_blocks(
+                &w[e * blocks * 20..(e + 1) * blocks * 20],
+                &s[e * groups..(e + 1) * groups],
+                &b[e * groups..(e + 1) * groups],
+                is_half,
+                q.group / 32,
+                &mut data,
+            );
+            let _ = bank[e].set(data);
+        });
+        let matrices = bank
+            .into_iter()
+            .map(|data| crate::ggml::GgufMatrix::new(crate::ggml::GgmlType::Q5_1, data.into_inner().unwrap().into(), n_out, n_in))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some(matrices))
     }
 
     /// The experts of an MLX 4-bit `[n_exp, n_out, n_in]` tensor (MoE `switch_glu` projections),
@@ -2383,6 +2482,67 @@ mod tests {
             out.extend(d.iter().flat_map(|v| v.to_le_bytes()));
         }
         std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn mlx_qwen4_experts_keep_five_bit_codes_and_per_module_overrides() {
+        use crate::model::{Quant, Weight, load_lin_experts};
+        let dir = crate::testdir::path("mlx-qwen4-switch");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut header = serde_json::json!({"__metadata__": {"format": "mlx"}});
+        let mut cfg = serde_json::json!({"model_type": "qwen4_moe", "quantization": {"bits": 4, "group_size": 64}});
+        let mut buf = Vec::new();
+        let mut add = |n: String, dtype: &str, shape: Vec<usize>, data: &[u8]| {
+            let start = buf.len();
+            buf.extend_from_slice(data);
+            header[n] = serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [start, buf.len()]});
+        };
+        let mut packed = [0u8; 2 * 3 * 80];
+        for i in 0..2 * 3 * 128 {
+            for j in 0..5 {
+                let bit = i * 5 + j;
+                packed[bit / 8] |= ((((i + i / 73) >> j) & 1) as u8) << (bit % 8);
+            }
+        }
+        for prefix in ["language_model.model", "mtp"] {
+            let p = format!("{prefix}.layers.1.mlp.switch_mlp.down_proj");
+            cfg["quantization"][p.trim_start_matches("language_model.")] = serde_json::json!({"bits": 5});
+            add(format!("{p}.weight"), "U32", vec![2, 3, 20], &packed);
+            for (suffix, first, second) in [("scales", -0.5, 0.25), ("biases", 8., -4.)] {
+                let v = [first, second]
+                    .map(|x| half::bf16::from_f32(x).to_bits().to_le_bytes())
+                    .concat()
+                    .repeat(6);
+                add(format!("{p}.{suffix}"), "BF16", vec![2, 3, 2], &v);
+            }
+        }
+        let h = serde_json::to_vec(&header).unwrap();
+        let mut data = (h.len() as u64).to_le_bytes().to_vec();
+        data.extend(h);
+        data.extend(buf);
+        std::fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+        std::fs::write(dir.join("model.safetensors"), data).unwrap();
+        {
+            let files = ModelFiles::open(&dir, false).unwrap();
+            for prefix in ["model.language_model", "mtp"] {
+                let n = format!("{prefix}.layers.1.mlp.experts.down_proj");
+                assert_eq!(files.mlx(&n).unwrap().bits, 5);
+                let experts = load_lin_experts(&files, &n, 2, 3, 128, Quant::Q4).unwrap();
+                for (e, l) in experts.iter().enumerate() {
+                    let Weight::Gguf(m) = &l.w else { panic!("expected Q5_1") };
+                    assert_eq!(m.kind, crate::ggml::GgmlType::Q5_1);
+                    let mut y = [0.; 3 * 128];
+                    m.dequantize_rows(0, 3, &mut y);
+                    for (j, &v) in y.iter().enumerate() {
+                        let i = e * y.len() + j;
+                        let code = ((i + i / 73) % 32) as f32;
+                        assert_eq!(v, if j % 128 < 64 { 8. - 0.5 * code } else { 0.25 * code - 4. });
+                    }
+                }
+            }
+            assert!(files.dequantized.lock().unwrap().is_empty());
+        }
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

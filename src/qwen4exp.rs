@@ -625,6 +625,19 @@ fn i64s(files: &ModelFiles, name: &str) -> Result<Vec<u64>> {
     Ok(b.as_chunks::<8>().0.iter().map(|c| i64::from_le_bytes(*c) as u64).collect())
 }
 
+/// Qwen4 MLX uses mlx-lm's stacked switch projections for both the
+/// language model and the separate MTP shard. Apply aliases after
+/// resolving the per-module quantization overrides under the source names.
+pub(crate) fn mlx_name(n: &str) -> Option<String> {
+    if let Some((p, k)) = n.split_once(".mlp.switch_mlp.") {
+        return Some(format!("{p}.mlp.experts.{}", k.strip_suffix(".weight").unwrap_or(k)));
+    }
+    if let Some((p, k)) = n.split_once(".ngram_embedding.shards.") {
+        return Some(format!("{p}.ngram_embedding.shard_{k}"));
+    }
+    n.strip_prefix("model.vision_tower.").map(|k| format!("model.visual.{k}"))
+}
+
 fn load_ple<'a>(ld: &Loader<'a, '_>, files: &'a ModelFiles, prefix: &str, layer: usize, h: usize) -> Result<Ple<'a>> {
     let cfg = ld.cfg;
     let hc = cfg.hc_count;
@@ -654,16 +667,18 @@ fn load_ple<'a>(ld: &Loader<'a, '_>, files: &'a ModelFiles, prefix: &str, layer:
     let dim = e / heads;
     // The table: one GGUF tensor, or the checkpoint's row shards (or a LookAtMyQuant pack's).
     let mut parts = Vec::new();
+    let mut total = 0;
     let lamq = files.lamq().and_then(|p| p.ple_arc());
     if let Some(t) = &lamq {
+        total = t.rows();
         if t.dim() != dim {
             bail!("the pack's n-gram table has rows of {}, the config needs {dim}", t.dim());
         }
     } else if let Some(info) = files.info("model.ngram_embedding.weight") {
         let rows = info.shape[0];
+        total = rows;
         parts.push((0, Table::load(files, "model.ngram_embedding.weight", rows, dim, Quant::Bf16)?));
     } else {
-        let mut row = 0;
         for i in 0.. {
             let name = format!("{ep}ngram_embedding.shard_{i}.weight");
             let Some(info) = files.info(&name) else { break };
@@ -673,20 +688,13 @@ fn load_ple<'a>(ld: &Loader<'a, '_>, files: &'a ModelFiles, prefix: &str, layer:
             } else {
                 Table::load(files, &name, rows, dim, Quant::Bf16)?
             };
-            parts.push((row, part));
-            row += rows;
+            parts.push((total, part));
+            total = total.checked_add(rows).context("n-gram row count overflow")?;
         }
     }
     if parts.is_empty() && lamq.is_none() {
         bail!("missing the n-gram embedding table");
     }
-    let total: usize = match &lamq {
-        Some(t) => t.rows(),
-        None => files
-            .info("model.ngram_embedding.weight")
-            .map(|i| i.shape[0])
-            .unwrap_or_else(|| parts.iter().map(|(r, t)| r + table_rows(t, dim)).max().unwrap_or(0)),
-    };
     let need = (0..heads).map(|i| offsets[i] + sizes[i]).max().unwrap_or(0) as usize;
     if total < need {
         bail!("the n-gram table has {total} rows, the hash needs {need}");
@@ -726,14 +734,6 @@ fn dense_conv(w: &[f32], c: usize, k: usize, dil: usize) -> Vec<f32> {
         }
     }
     d
-}
-
-fn table_rows(t: &Table, dim: usize) -> usize {
-    match t {
-        Table::Bf16(w) => w.len() / dim,
-        Table::Gguf(m) => m.n_out,
-        _ => 0,
-    }
 }
 
 /// A shard of an FP8 n-gram table (Qwen/Qwen4-35B-A3B-FP8: E4M3 rows, one scale `scale` for
