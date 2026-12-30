@@ -1623,17 +1623,19 @@ impl<'a> NemotronModel<'a> {
                 Mixer::Mamba(m) => {
                     let inner = c.mamba_inner();
                     let pw = inner + c.conv_dim() + c.mamba_num_heads;
-                    let mut proj = vec![0f32; b * pw];
+                    let mut proj = scratch_local(b * pw);
                     linear(&m.in_proj, pw, h, &hn, b, &mut proj);
-                    let mut z = vec![0f32; b * inner];
+                    let mut z = scratch_local(b * inner);
                     for ((s, pr), zr) in sess.iter_mut().zip(proj.chunks(pw)).zip(z.chunks_mut(inner)) {
                         let dt_limit = (s.dt_min, s.dt_max);
                         let LayerState::Mamba { conv, ssm } = &mut s.layers[l] else {
                             unreachable!("session of another model")
                         };
-                        zr.copy_from_slice(&self.mamba_core(m, pr, 1, dt_limit, conv, ssm));
+                        self.mamba_core(m, pr, dt_limit, conv, ssm, zr);
                     }
                     linear(&m.out_proj, h, inner, &z, b, &mut o);
+                    recycle_local(z);
+                    recycle_local(proj);
                 }
                 Mixer::Attn(a) => {
                     let (nh, nkv, hd) = (c.num_attention_heads, c.num_key_value_heads, c.head_dim);
@@ -1872,32 +1874,41 @@ impl<'a> NemotronModel<'a> {
         let c = &self.cfg;
         let (h, inner) = (c.hidden_size, c.mamba_inner());
         let pw = inner + c.conv_dim() + c.mamba_num_heads;
-        let mut proj = vec![0f32; t * pw];
+        let mut proj = scratch_local(t * pw);
         linear(&m.in_proj, pw, h, xa, t, &mut proj);
-        let z = self.mamba_core(m, &proj, t, dt_limit, conv, ssm);
+        let mut z = scratch_local(t * inner);
+        self.mamba_core(m, &proj, dt_limit, conv, ssm, &mut z);
         linear(&m.out_proj, h, inner, &z, t, out);
+        recycle_local(z);
+        recycle_local(proj);
     }
 
     /// Mamba-2 between its two projections: `proj` (`[t, inner + conv_dim + heads]`, the input
-    /// projection of a session's next `t` tokens) to the gated, normed states `[t, inner]` the
-    /// output projection reads, updating `conv` and `ssm`.
-    fn mamba_core(&self, m: &Mamba, proj: &[f32], t: usize, dt_limit: (f32, f32), conv: &mut [f32], ssm: &mut [f32]) -> Vec<f32> {
+    /// projection of a session's next `t` tokens) to the gated, normed states `z` (`[t, inner]`)
+    /// the output projection reads, updating `conv` and `ssm`.
+    fn mamba_core(&self, m: &Mamba, proj: &[f32], dt_limit: (f32, f32), conv: &mut [f32], ssm: &mut [f32], z: &mut [f32]) {
         let c = &self.cfg;
         let (nh, hd, ng, ns, kn) = (c.mamba_num_heads, c.mamba_head_dim, c.n_groups, c.ssm_state_size, c.conv_kernel);
         let (inner, cd) = (c.mamba_inner(), c.conv_dim());
         let pw = inner + cd + nh;
         let _timer = prof::start(Cat::Attention);
-        // The causal depthwise convolution over `x | B | C` (history first), then SiLU.
-        let mut seq = Vec::with_capacity(conv.len() + t * cd);
-        seq.extend_from_slice(conv);
-        for ti in 0..t {
-            seq.extend_from_slice(&proj[ti * pw + inner..ti * pw + inner + cd]);
-        }
-        let mut xbc = vec![0f32; t * cd];
+        let t = z.len() / inner;
+        let history = kn - 1;
+        debug_assert_eq!(proj.len(), t * pw);
+        debug_assert_eq!(conv.len(), history * cd);
+        // Read x | B | C directly from the history and the projected rows.
+        // Every token sees the history as it stood on entry to the pass.
+        let projected = |ti: usize| &proj[ti * pw + inner..ti * pw + inner + cd];
+        let mut xbc = scratch_local(t * cd);
         for_chunks(&mut xbc, cd, t > 1, |ti, row| {
             row.copy_from_slice(&m.conv_b);
             for j in 0..kn {
-                let src = &seq[(ti + j) * cd..(ti + j + 1) * cd];
+                let k = ti + j;
+                let src = if k < history {
+                    &conv[k * cd..(k + 1) * cd]
+                } else {
+                    projected(k - history)
+                };
                 let wj = &m.conv_w[j * cd..(j + 1) * cd];
                 for ((o, &x), &w) in row.iter_mut().zip(src).zip(wj) {
                     *o += w * x;
@@ -1907,12 +1918,16 @@ impl<'a> NemotronModel<'a> {
                 *o = silu(*o);
             }
         });
-        conv.copy_from_slice(&seq[t * cd..]);
-        debug_assert_eq!(conv.len(), (kn - 1) * cd);
+        // Keep any older rows still in range and append only the new tail.
+        let keep = t.min(history);
+        conv.copy_within(keep * cd.., 0);
+        for (dst, ti) in conv[(history - keep) * cd..].chunks_mut(cd).zip(t - keep..t) {
+            dst.copy_from_slice(projected(ti));
+        }
         // The recurrence, head by head over the tokens: `S <- exp(dt A) S + dt x B^T`, read
         // `S C + D x`.
         let per_group = nh / ng;
-        let mut y = vec![0f32; nh * t * hd];
+        let mut y = scratch_local(nh * t * hd);
         let sp = SendPtr(ssm.as_mut_ptr());
         // Cascade 3 updates 2 MiB per layer even for one token. Distribute
         // independent heads for large states on single-token steps too.
@@ -1933,11 +1948,11 @@ impl<'a> NemotronModel<'a> {
                 }
             }
         });
+        recycle_local(xbc);
         // Gated, RMS-normed per group: [nh][t][hd] -> [t][inner].
         let gs = inner / ng;
         let eps = c.layer_norm_epsilon as f32;
-        let mut z = vec![0f32; t * inner];
-        for_chunks(&mut z, inner, t > 1, |ti, row| {
+        for_chunks(z, inner, t > 1, |ti, row| {
             let gate = &proj[ti * pw..ti * pw + inner];
             for hh in 0..nh {
                 for p in 0..hd {
@@ -1951,7 +1966,7 @@ impl<'a> NemotronModel<'a> {
                 }
             }
         });
-        z
+        recycle_local(y);
     }
 }
 
@@ -3301,11 +3316,11 @@ pub(crate) mod tests {
             let files = ModelFiles::open(&dir, true).unwrap();
             let m = NemotronModel::load(cfg, &files, Quant::Bf16).unwrap();
             let v = m.cfg.vocab_size;
-            // One pass, against chunks of 5 (the grouped expert path) and single tokens.
+            // Chunks longer and shorter than the convolution history, and single tokens.
             let mut s = m.new_session();
             let hs = m.forward_hidden(&mut s, &ids);
             let whole = m.logits(&hs, ids.len());
-            for chunk in [5usize, 1] {
+            for chunk in [5usize, 2, 1] {
                 let mut s = m.new_session();
                 let mut got = Vec::new();
                 for c in ids.chunks(chunk) {
