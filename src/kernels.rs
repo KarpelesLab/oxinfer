@@ -3381,7 +3381,11 @@ unsafe fn decode_rows<M: QMat>(m: &M, xa: &QAct, pairs: Option<&PairAct>, multi:
     };
     let most = runs.unwrap_or(MULTI_MAX);
     let grouped = whole && runs.is_some() && w.t > most;
-    let per_token = !grouped && (t == 1 || !multi || runs.is_none()) && (2..=4).contains(&np);
+    // A single multi-plane token can fill an SMMLA tile too. Use the pairs
+    // prepared for its planes when this matrix takes them. Other jobs sharing
+    // these inputs keep their fixed-width kernel.
+    let paired = t == 1 && pairs.is_some() && multi && m.multi(np) == Some(true);
+    let per_token = !grouped && !paired && (t == 1 || !multi || runs.is_none()) && (2..=4).contains(&np);
     let gathered = !whole && (2..=4).contains(&np) && np * n_out <= cap;
     PLANES_TMP.with(|tmp| {
         let mut tmp = tmp.borrow_mut();

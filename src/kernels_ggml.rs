@@ -506,31 +506,39 @@ impl Sb16 for Q3K {
     }
 }
 
+/// One IQ2_XXS sub-block: the four grid bytes and four packed sign indices.
+#[inline(always)]
+unsafe fn iq2xxs_codes(q: u64) -> (int8x16_t, int8x16_t) {
+    use super::tables::IQ2XXS_GRID as G;
+    let g = |i: usize| G.as_ptr().add(((q >> (8 * i)) & 255) as usize);
+    let k = |i: usize| KSIGNS_PM.as_ptr().add(((q >> (32 + 7 * i)) & 127) as usize);
+    (
+        signs_pm(grid2_ld(g(0), g(1)), k(0), k(1)),
+        signs_pm(grid2_ld(g(2), g(3)), k(2), k(3)),
+    )
+}
+
 /// IQ2_XXS: 8-value grid entries (256) with 7-bit sign patterns, a 4-bit scale per 32.
 struct Iq2Xxs;
 impl Sb16 for Iq2Xxs {
     const TSZ: usize = 66;
     #[inline(always)]
     unsafe fn unpack(b: *const u8, w: &mut [int8x16_t; 16], sc: &mut [i8; 16]) -> f32 {
-        use super::tables::IQ2XXS_GRID as G;
         unroll8!(ib, {
-            let (a0, a1) = (rd32(b.add(2 + 8 * ib)), rd32(b.add(6 + 8 * ib)));
-            let s = (2 * (a1 >> 28) + 1) as i8;
+            let q = rd64(b.add(2 + 8 * ib));
+            let s = (2 * (q >> 60) + 1) as i8;
             sc[2 * ib] = s;
             sc[2 * ib + 1] = s;
-            for h in 0..2 {
-                let g = grid2(
-                    *G.get_unchecked(((a0 >> (16 * h)) & 255) as usize),
-                    *G.get_unchecked(((a0 >> (16 * h + 8)) & 255) as usize),
-                );
-                let m = grid2(
-                    *KSIGNS64.get_unchecked(((a1 >> (14 * h)) & 127) as usize),
-                    *KSIGNS64.get_unchecked(((a1 >> (14 * h + 7)) & 127) as usize),
-                );
-                w[2 * ib + h] = apply_signs(g, m);
-            }
+            (w[2 * ib], w[2 * ib + 1]) = iq2xxs_codes(q);
         });
         f16p(b) * 0.125
+    }
+
+    #[inline(always)]
+    unsafe fn half<const H: usize>(b: *const u8, w: &mut [int8x16_t; 8]) {
+        unroll4!(i, 0, {
+            (w[2 * i], w[2 * i + 1]) = iq2xxs_codes(rd64(b.add(2 + 32 * H + 8 * i)));
+        });
     }
 }
 
@@ -957,9 +965,6 @@ static KSIGNS_PM: [u64; 128] = {
 /// bytes); the activation vectors are loaded once for the `R` rows.
 #[inline(always)]
 unsafe fn iq2xxs_rows<const R: usize>(rows: [*const u8; R], n_in: usize, x: &Act) -> [f32; R] {
-    use super::tables::IQ2XXS_GRID as G;
-    let gp = G.as_ptr();
-    let kp = KSIGNS_PM.as_ptr();
     let mut acc = [vdupq_n_f32(0.0); R];
     let zero = vdupq_n_s32(0);
     for sb in 0..n_in / QK_K {
@@ -973,13 +978,7 @@ unsafe fn iq2xxs_rows<const R: usize>(rows: [*const u8; R], n_in: usize, x: &Act
             let (x0, x1) = (vld1q_s8(xq.add(32 * ib)), vld1q_s8(xq.add(32 * ib + 16)));
             for r in 0..R {
                 let q = rd64(b[r].add(2 + 8 * ib));
-                let (a0, a1) = (q as usize, (q >> 32) as usize);
-                let g = |l: usize| gp.add((a0 >> (8 * l)) & 255);
-                let k = |l: usize| kp.add((a1 >> (7 * l)) & 127);
-                let ld = |p: *const u64, p2: *const u64| vreinterpretq_s8_u64(vcombine_u64(vld1_u64(p), vld1_u64(p2)));
-                let (g0, g1) = (ld(g(0), g(1)), ld(g(2), g(3)));
-                let (k0, k1) = (ld(k(0), k(1)), ld(k(2), k(3)));
-                let (w0, w1) = (vmulq_s8(g0, k0), vmulq_s8(g1, k1));
+                let (w0, w1) = iq2xxs_codes(q);
                 s[r][ib] = sdot(sdot(zero, w0, x0), w1, x1);
             }
         });
@@ -3068,10 +3067,15 @@ unsafe fn multi_mm<F: Multi>(m: &GgufMatrix, x: &Act, p: &PairAct, t: usize, y: 
     }
 }
 
-/// Fewest tokens for which the SMMLA variant beats the SDOT one (formats with integer scales per
-/// 16 only: with per-32 f32 scales SDOT needs few enough extra instructions that SMMLA, at half
-/// SDOT's issue rate on Apple's cores for twice the work, does not pay off).
-const SMMLA_MIN_TOKENS: usize = 4;
+/// The SMMLA kernels take formats with integer scales per 16. On Cortex-X925
+/// and A725 these formats also benefit at three rows (one Qwen4 token with
+/// three activation planes), despite the unused lane in the last pair.
+/// Apple's cores issue SMMLA at half the rate of SDOT. Keep their cutoff.
+#[inline]
+fn smmla_wanted(kind: GgmlType, t: usize) -> bool {
+    use GgmlType::*;
+    t >= 4 || (cfg!(target_os = "linux") && t == 3 && matches!(kind, IQ2_XXS | IQ2_XS | IQ2_S | IQ3_XXS | IQ3_S | Q6_K))
+}
 
 /// Whether `kind` has multi-token kernels (`Some`), and whether they use SMMLA for `t` tokens
 /// with the pair-interleaved activations (`Some(true)`).
@@ -3080,7 +3084,7 @@ pub(super) fn multi_kind(kind: GgmlType, t: usize) -> Option<bool> {
         return Some(false);
     }
     let sc16 = !matches!(kind, GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::IQ4_XS);
-    has_multi(kind).then_some(sc16 && t >= SMMLA_MIN_TOKENS)
+    has_multi(kind).then_some(sc16 && smmla_wanted(kind, t))
 }
 
 /// The blocks-of-32 formats, whose one-token kernels take a compile-time token count: their
@@ -3209,7 +3213,7 @@ pub(super) unsafe fn rows_multi(
     macro_rules! go {
         ($F:ty) => {
             match p {
-                Some(p) if <$F>::SC16 && t >= SMMLA_MIN_TOKENS => multi_mm::<$F>(m, x, p, t, y, ys, r0, r1),
+                Some(p) if <$F>::SC16 && smmla_wanted(m.kind, t) => multi_mm::<$F>(m, x, p, t, y, ys, r0, r1),
                 _ => multi_dot::<$F>(m, x, t, y, ys, r0, r1),
             }
         };
