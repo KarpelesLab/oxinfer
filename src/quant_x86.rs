@@ -1,27 +1,9 @@
-//! AVX2 weight and activation quantization. The scalar implementations
+//! AVX2 and AVX-512F weight and activation quantization. The scalar implementations
 //! define the scale, rounding, and choice of the signed maximum for Q4.
 #![allow(unsafe_op_in_unsafe_fn)]
 
-use super::{QBLOCK, WeightInput};
+use super::{QBLOCK, RowOut, WeightInput};
 use std::arch::x86_64::*;
-
-/// One input block and its absolute maximum. A NaN does not change a
-/// running maximum (`f32::max`). Keep the maximum as the second
-/// operand so that `vmaxps` ignores NaNs in the first.
-#[inline(always)]
-unsafe fn block<T: WeightInput>(p: *const T) -> ([__m256; 4], f32) {
-    let mut v = [_mm256_setzero_ps(); 4];
-    let mut m = _mm256_setzero_ps();
-    for (j, slot) in v.iter_mut().enumerate() {
-        let x = T::load8(p.add(j * 8));
-        *slot = x;
-        m = _mm256_max_ps(_mm256_andnot_ps(_mm256_set1_ps(-0.0), *slot), m);
-    }
-    let m = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps::<1>(m));
-    let m = _mm_max_ps(m, _mm_movehl_ps(m, m));
-    let peak = _mm_cvtss_f32(_mm_max_ss(m, _mm_shuffle_ps::<1>(m, m)));
-    (v, peak)
-}
 
 /// Add with the sign of x, then truncate to round ties away. This is
 /// the f32 just below 0.5. At a half-integer the sum rounds to the
@@ -30,29 +12,97 @@ unsafe fn block<T: WeightInput>(p: *const T) -> ([__m256; 4], f32) {
 /// 0.5 itself would incorrectly round 0.49999997 to 1.
 const BIAS: f32 = f32::from_bits(0x3eff_ffff);
 
-/// Clip to an integer interval, then round half away from zero as
-/// `f32::round`. A NaN (including infinity times zero) casts to zero.
-#[inline(always)]
-unsafe fn pack(v: [__m256; 4], inv: f32, lo: f32, hi: f32) -> __m256i {
-    let sign = _mm256_set1_ps(-0.0);
-    let mut r = [_mm256_setzero_si256(); 4];
-    for (a, z) in v.into_iter().zip(&mut r) {
-        let x = _mm256_mul_ps(a, _mm256_set1_ps(inv));
-        let x = _mm256_and_ps(x, _mm256_cmp_ps::<_CMP_ORD_Q>(x, x));
-        let x = _mm256_min_ps(_mm256_set1_ps(hi), _mm256_max_ps(x, _mm256_set1_ps(lo)));
-        let adj = _mm256_or_ps(_mm256_set1_ps(BIAS), _mm256_and_ps(x, sign));
-        *z = _mm256_cvttps_epi32(_mm256_add_ps(x, adj));
-    }
-    let w = _mm256_packs_epi16(_mm256_packs_epi32(r[0], r[1]), _mm256_packs_epi32(r[2], r[3]));
-    _mm256_permutevar8x32_epi32(w, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7))
+/// One block of 32 inputs, four 256-bit or two 512-bit registers.
+trait Block: Copy {
+    /// Inputs and their absolute maximum. Keep the running maximum
+    /// second in vmaxps so NaNs do not change it, as for f32::max.
+    unsafe fn load<T: WeightInput>(p: *const T) -> (Self, f32);
+    /// For the sign of Q4's maximum, the bits of all tied positions.
+    unsafe fn mask(self, peak: f32) -> u32;
+    /// Clip, round half away from zero and narrow. A NaN (including
+    /// infinity times zero) casts to zero.
+    unsafe fn pack(self, inv: f32, lo: f32, hi: f32) -> __m256i;
 }
-
+impl Block for [__m256; 4] {
+    #[inline(always)]
+    unsafe fn load<T: WeightInput>(p: *const T) -> (Self, f32) {
+        let mut v = [_mm256_setzero_ps(); 4];
+        let mut m = _mm256_setzero_ps();
+        for (j, slot) in v.iter_mut().enumerate() {
+            let x = T::load8(p.add(j * 8));
+            *slot = x;
+            m = _mm256_max_ps(_mm256_andnot_ps(_mm256_set1_ps(-0.0), *slot), m);
+        }
+        let m = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps::<1>(m));
+        let m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+        let peak = _mm_cvtss_f32(_mm_max_ss(m, _mm_shuffle_ps::<1>(m, m)));
+        (v, peak)
+    }
+    #[inline(always)]
+    unsafe fn mask(self, peak: f32) -> u32 {
+        let mut mask = 0u32;
+        for (j, a) in self.iter().enumerate() {
+            let abs = _mm256_andnot_ps(_mm256_set1_ps(-0.0), *a);
+            let eq = _mm256_cmp_ps::<_CMP_EQ_OQ>(abs, _mm256_set1_ps(peak));
+            mask |= (_mm256_movemask_ps(eq) as u32) << (8 * j);
+        }
+        mask
+    }
+    #[inline(always)]
+    unsafe fn pack(self, inv: f32, lo: f32, hi: f32) -> __m256i {
+        let sign = _mm256_set1_ps(-0.0);
+        let mut r = [_mm256_setzero_si256(); 4];
+        for (a, z) in self.into_iter().zip(&mut r) {
+            let x = _mm256_mul_ps(a, _mm256_set1_ps(inv));
+            let x = _mm256_and_ps(x, _mm256_cmp_ps::<_CMP_ORD_Q>(x, x));
+            let x = _mm256_min_ps(_mm256_set1_ps(hi), _mm256_max_ps(x, _mm256_set1_ps(lo)));
+            let adj = _mm256_or_ps(_mm256_set1_ps(BIAS), _mm256_and_ps(x, sign));
+            *z = _mm256_cvttps_epi32(_mm256_add_ps(x, adj));
+        }
+        let w = _mm256_packs_epi16(_mm256_packs_epi32(r[0], r[1]), _mm256_packs_epi32(r[2], r[3]));
+        _mm256_permutevar8x32_epi32(w, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7))
+    }
+}
+impl Block for [__m512; 2] {
+    #[inline(always)]
+    unsafe fn load<T: WeightInput>(p: *const T) -> (Self, f32) {
+        let v = [T::load16(p), T::load16(p.add(16))];
+        let mut m = _mm512_setzero_ps();
+        for x in v {
+            m = _mm512_max_ps(_mm512_abs_ps(x), m);
+        }
+        (v, _mm512_reduce_max_ps(m))
+    }
+    #[inline(always)]
+    unsafe fn mask(self, peak: f32) -> u32 {
+        let mut mask = 0u32;
+        for (j, a) in self.iter().enumerate() {
+            let abs = _mm512_abs_ps(*a);
+            let eq = _mm512_cmp_ps_mask::<_CMP_EQ_OQ>(abs, _mm512_set1_ps(peak));
+            mask |= (eq as u32) << (16 * j);
+        }
+        mask
+    }
+    #[inline(always)]
+    unsafe fn pack(self, inv: f32, lo: f32, hi: f32) -> __m256i {
+        let mut r = [_mm_setzero_si128(); 2];
+        for (a, z) in self.into_iter().zip(&mut r) {
+            let x = _mm512_mul_ps(a, _mm512_set1_ps(inv));
+            let x = _mm512_maskz_mov_ps(_mm512_cmp_ps_mask::<_CMP_ORD_Q>(x, x), x);
+            let x = _mm512_min_ps(_mm512_set1_ps(hi), _mm512_max_ps(x, _mm512_set1_ps(lo)));
+            let sign = _mm512_and_si512(_mm512_set1_epi32(i32::MIN), _mm512_castps_si512(x));
+            let adj = _mm512_castsi512_ps(_mm512_or_si512(_mm512_set1_epi32(BIAS.to_bits() as i32), sign));
+            *z = _mm512_cvtsepi32_epi8(_mm512_cvttps_epi32(_mm512_add_ps(x, adj)));
+        }
+        _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(r[0]), r[1])
+    }
+}
 /// Signed int8 values and, for activations, their two integer sums.
 #[inline(always)]
-unsafe fn q8_block<T: WeightInput, const ACT: bool>(p: *const T, q: *mut i8) -> (f32, [i32; 2]) {
-    let (v, peak) = block(p);
+unsafe fn q8_block<B: Block, T: WeightInput, const ACT: bool>(p: *const T, q: *mut i8) -> (f32, [i32; 2]) {
+    let (v, peak) = B::load(p);
     let inv = if peak > 0.0 { 127.0 / peak } else { 0.0 };
-    let w = pack(v, inv, if ACT { -128.0 } else { -127.0 }, 127.0);
+    let w = v.pack(inv, if ACT { -128.0 } else { -127.0 }, 127.0);
     _mm256_storeu_si256(q.cast(), w);
     let mut sums = [0; 2];
     if ACT {
@@ -69,10 +119,24 @@ unsafe fn q8_block<T: WeightInput, const ACT: bool>(p: *const T, q: *mut i8) -> 
 /// AVX2 and F16C. All slices cover the same whole Q8 blocks.
 #[target_feature(enable = "avx2,f16c,fma")]
 pub(super) unsafe fn q8<T: WeightInput>(row: &[T], q: &mut [i8], s: &mut [f32]) {
+    if crate::kernels::simd::avx512() {
+        q8_wide(row, q, s);
+    } else {
+        q8_row::<[__m256; 4], _>(row, q, s);
+    }
+}
+
+#[target_feature(enable = "avx2,f16c,fma,avx512f")]
+unsafe fn q8_wide<T: WeightInput>(row: &[T], q: &mut [i8], s: &mut [f32]) {
+    q8_row::<[__m512; 2], _>(row, q, s);
+}
+
+#[inline(always)]
+unsafe fn q8_row<B: Block, T: WeightInput>(row: &[T], q: &mut [i8], s: &mut [f32]) {
     debug_assert_eq!(row.len(), s.len() * QBLOCK);
     debug_assert_eq!(q.len(), row.len());
     for (b, d) in s.iter_mut().enumerate() {
-        let (peak, _) = q8_block::<_, false>(row.as_ptr().add(b * QBLOCK), q.as_mut_ptr().add(b * QBLOCK));
+        let (peak, _) = q8_block::<B, _, false>(row.as_ptr().add(b * QBLOCK), q.as_mut_ptr().add(b * QBLOCK));
         *d = peak / 127.0;
     }
 }
@@ -81,19 +145,28 @@ pub(super) unsafe fn q8<T: WeightInput>(row: &[T], q: &mut [i8], s: &mut [f32]) 
 /// AVX2 and F16C. All slices cover the same whole Q4 blocks.
 #[target_feature(enable = "avx2,f16c,fma")]
 pub(super) unsafe fn q4<T: WeightInput>(row: &[T], q: &mut [u8], s: &mut [u16]) {
+    if crate::kernels::simd::avx512() {
+        q4_wide(row, q, s);
+    } else {
+        q4_row::<[__m256; 4], _>(row, q, s);
+    }
+}
+
+#[target_feature(enable = "avx2,f16c,fma,avx512f")]
+unsafe fn q4_wide<T: WeightInput>(row: &[T], q: &mut [u8], s: &mut [u16]) {
+    q4_row::<[__m512; 2], _>(row, q, s);
+}
+
+#[inline(always)]
+unsafe fn q4_row<B: Block, T: WeightInput>(row: &[T], q: &mut [u8], s: &mut [u16]) {
     debug_assert_eq!(row.len(), s.len() * QBLOCK);
     debug_assert_eq!(q.len() * 2, row.len());
     for (b, d) in s.iter_mut().enumerate() {
         let p = row.as_ptr().add(b * QBLOCK);
-        let (v, peak) = block(p);
+        let (v, peak) = B::load(p);
         // For equal magnitudes the first element chooses the sign.
         // An all-zero block leaves the initial +0 unchanged.
-        let mut mask = 0u32;
-        for (j, a) in v.iter().enumerate() {
-            let abs = _mm256_andnot_ps(_mm256_set1_ps(-0.0), *a);
-            let eq = _mm256_cmp_ps::<_CMP_EQ_OQ>(abs, _mm256_set1_ps(peak));
-            mask |= (_mm256_movemask_ps(eq) as u32) << (8 * j);
-        }
+        let mask = v.mask(peak);
         let vmax = if peak == 0.0 {
             0.0
         } else {
@@ -103,7 +176,7 @@ pub(super) unsafe fn q4<T: WeightInput>(row: &[T], q: &mut [u8], s: &mut [u16]) 
         *d = _mm_cvtsi128_si32(h) as u16;
         let scale = _mm_cvtss_f32(_mm_cvtph_ps(h));
         let inv = if scale != 0.0 { 1.0 / scale } else { 0.0 };
-        let w = _mm256_add_epi8(pack(v, inv, -8.0, 7.0), _mm256_set1_epi8(8));
+        let w = _mm256_add_epi8(v.pack(inv, -8.0, 7.0), _mm256_set1_epi8(8));
         let lo = _mm256_castsi256_si128(w);
         let hi = _mm256_extracti128_si256::<1>(w);
         _mm_storeu_si128(q.as_mut_ptr().add(b * 16).cast(), _mm_or_si128(lo, _mm_slli_epi16::<4>(hi)));
@@ -116,7 +189,108 @@ pub(super) unsafe fn q4<T: WeightInput>(row: &[T], q: &mut [u8], s: &mut [u16]) 
 pub(super) unsafe fn activation(x: &[f32], q: &mut [i8]) -> (f32, [i32; 2]) {
     debug_assert_eq!(x.len(), QBLOCK);
     debug_assert_eq!(q.len(), QBLOCK);
-    q8_block::<_, true>(x.as_ptr(), q.as_mut_ptr())
+    q8_block::<[__m256; 4], _, true>(x.as_ptr(), q.as_mut_ptr())
+}
+
+/// # Safety
+/// AVX2. All output slices cover the same complete blocks as the input.
+#[target_feature(enable = "avx2,f16c,fma")]
+pub(super) unsafe fn quantize_row(row: &[f32], o: RowOut) {
+    if crate::kernels::simd::avx512() {
+        activations_wide(row, o);
+    } else {
+        activations::<[__m256; 4]>(row, o);
+    }
+}
+
+#[target_feature(enable = "avx2,f16c,fma,avx512f")]
+unsafe fn activations_wide(row: &[f32], o: RowOut) {
+    activations::<[__m512; 2]>(row, o);
+}
+
+#[inline(always)]
+unsafe fn activations<B: Block>(row: &[f32], o: RowOut) {
+    debug_assert_eq!(row.len(), o.scales.len() * QBLOCK);
+    debug_assert_eq!(row.len(), o.q.len());
+    debug_assert_eq!(o.fsums.len(), o.scales.len());
+    debug_assert_eq!(o.hsums.len(), 2 * o.scales.len());
+    let RowOut {
+        q,
+        scales,
+        sums,
+        fsums,
+        hsums,
+        neg8,
+        neg32h,
+    } = o;
+    let nb = row.len() / QBLOCK;
+    for b in 0..nb {
+        let (amax, [s0, s1]) = q8_block::<B, _, true>(row.as_ptr().add(b * QBLOCK), q.as_mut_ptr().add(b * QBLOCK));
+        scales[b] = amax / 127.0;
+        sums[b] = s0 + s1;
+        neg8[b] = -8 * (s0 + s1);
+        neg32h[2 * b] = -32 * s0;
+        neg32h[2 * b + 1] = -32 * s1;
+    }
+
+    // Each block needs three exact left-to-right sums, two halves
+    // and the whole. Run eight blocks independently in eight lanes.
+    let mut b0 = 0;
+    while b0 + 8 <= nb {
+        let p = row.as_ptr().add(b0 * QBLOCK);
+        let mut h0 = _mm256_set1_ps(-0.0);
+        let mut h1 = h0;
+        for i in [0, 8] {
+            for v in transpose(p.add(i)) {
+                h0 = _mm256_add_ps(h0, v);
+            }
+        }
+        // Continue the chain from h0 for the full sum.
+        let mut f = h0;
+        for i in [16, 24] {
+            for v in transpose(p.add(i)) {
+                h1 = _mm256_add_ps(h1, v);
+                f = _mm256_add_ps(f, v);
+            }
+        }
+        _mm256_storeu_ps(fsums.as_mut_ptr().add(b0), f);
+        let lo = _mm256_unpacklo_ps(h0, h1);
+        let hi = _mm256_unpackhi_ps(h0, h1);
+        _mm256_storeu_ps(hsums.as_mut_ptr().add(2 * b0), _mm256_permute2f128_ps::<0x20>(lo, hi));
+        _mm256_storeu_ps(hsums.as_mut_ptr().add(2 * b0 + 8), _mm256_permute2f128_ps::<0x31>(lo, hi));
+        b0 += 8;
+    }
+    for b in b0..nb {
+        let blk = &row[b * QBLOCK..(b + 1) * QBLOCK];
+        let (h0, h1): (f32, f32) = (blk[..16].iter().sum(), blk[16..].iter().sum());
+        hsums[2 * b] = h0;
+        hsums[2 * b + 1] = h1;
+        fsums[b] = blk.iter().sum();
+    }
+}
+
+/// The eight columns of an 8 x 8 tile with row stride QBLOCK.
+#[inline(always)]
+unsafe fn transpose(p: *const f32) -> [__m256; 8] {
+    let mut a = [_mm256_setzero_ps(); 8];
+    let mut b = a;
+    for i in (0..8).step_by(2) {
+        let x = _mm256_loadu_ps(p.add(i * QBLOCK));
+        let y = _mm256_loadu_ps(p.add((i + 1) * QBLOCK));
+        a[i] = _mm256_unpacklo_ps(x, y);
+        a[i + 1] = _mm256_unpackhi_ps(x, y);
+    }
+    for i in [0, 4] {
+        b[i] = _mm256_shuffle_ps::<0x44>(a[i], a[i + 2]);
+        b[i + 1] = _mm256_shuffle_ps::<0xee>(a[i], a[i + 2]);
+        b[i + 2] = _mm256_shuffle_ps::<0x44>(a[i + 1], a[i + 3]);
+        b[i + 3] = _mm256_shuffle_ps::<0xee>(a[i + 1], a[i + 3]);
+    }
+    for i in 0..4 {
+        a[i] = _mm256_permute2f128_ps::<0x20>(b[i], b[i + 4]);
+        a[i + 4] = _mm256_permute2f128_ps::<0x31>(b[i], b[i + 4]);
+    }
+    a
 }
 
 #[cfg(test)]
@@ -166,7 +340,7 @@ mod tests {
     }
 
     #[test]
-    fn avx2_quantization_matches_scalar_bit_for_bit() {
+    fn quantization_matches_scalar_bit_for_bit() {
         if !crate::kernels::simd::avx2() {
             return;
         }
@@ -220,13 +394,17 @@ mod tests {
         compare(&w);
         let bits: Vec<_> = w.iter().map(|v| (v.to_bits() >> 16) as u16).collect();
         compare(&bits);
-        for blk in w.as_chunks::<QBLOCK>().0 {
+        let xa = crate::quant::quantize_act_with(&w, 1, w.len(), true, false);
+        for (b, blk) in w.as_chunks::<QBLOCK>().0.iter().enumerate() {
             let mut q = [0i8; QBLOCK];
             // SAFETY: as above, one complete activation block.
             let (peak, sums) = unsafe { activation(blk, &mut q) };
             let amax = blk.iter().fold(0.0f32, |a, x| a.max(x.abs()));
             let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
             assert_eq!(peak.to_bits(), amax.to_bits());
+            assert_eq!(&xa.q[b * QBLOCK..][..QBLOCK], &q);
+            assert_eq!(xa.scales[b].to_bits(), (amax / 127.0).to_bits());
+            assert_eq!(xa.sums[b], sums[0] + sums[1]);
             assert!(blk.iter().zip(q).all(|(x, y)| (*x * inv).round() as i8 == y));
             for (v, s) in q.as_chunks::<16>().0.iter().zip(sums) {
                 assert_eq!(v.iter().map(|&x| x as i32).sum::<i32>(), s);

@@ -953,6 +953,11 @@ struct RowOut<'a> {
 
 /// Quantizes one row of `x` (`n_in = q.len()` values) into its slices of a `QAct`.
 fn quantize_row(row: &[f32], o: RowOut) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::kernels::simd::avx2() {
+        // SAFETY: feature check above and one row of whole blocks.
+        return unsafe { x86::quantize_row(row, o) };
+    }
     let RowOut {
         q,
         scales,
@@ -2122,11 +2127,12 @@ mod plane_tests {
 #[cfg(test)]
 mod act_sum_tests {
     /// The activation sums against `Iterator::sum` of each block and half block, bit for bit
-    /// (rows of several lengths: the four-block NEON path and the remainder; signed zeros).
+    /// over several lengths, including the four-block NEON and eight-block x86 loops,
+    /// their remainders and signed zeros.
     #[test]
     fn act_sums_match_sequential_sums() {
         let mut seed = 3u64;
-        for n in [32usize, 96, 128, 2048, 8192 + 96] {
+        for n in [32usize, 96, 128, 224, 256, 288, 480, 2048, 8192 + 96] {
             let x: Vec<f32> = (0..n)
                 .map(|i| {
                     seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
