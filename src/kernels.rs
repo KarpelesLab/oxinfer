@@ -519,11 +519,18 @@ fn one_pass(t: usize) -> bool {
 const HYBRID_LAYOUT_THREADS: usize = 16;
 
 /// Work items of a grouped matmul: `(job, row0, row1, token0, token1)`, row blocks of about
-/// `total_bytes / (8 * threads)` bytes and token chunks of at most 64 (a multiple of TN
-/// except the last chunk of each segment).
-fn grouped_blocks(segs: &[(usize, usize)], n_out: usize, row_bytes: usize, rq: usize, threads: usize) -> Vec<(u32, u32, u32, u32, u32)> {
+/// `total_bytes / (8 * threads)` bytes up to `max_bytes` (rounded to whole row groups)
+/// and token chunks of at most 64 (a multiple of TN except the last in each segment).
+fn grouped_blocks(
+    segs: &[(usize, usize)],
+    n_out: usize,
+    row_bytes: usize,
+    rq: usize,
+    threads: usize,
+    max_bytes: usize,
+) -> Vec<(u32, u32, u32, u32, u32)> {
     let total = segs.iter().filter(|s| s.1 > 0).count() * n_out * row_bytes;
-    let target = (total / (threads * 8)).max(64 * 1024);
+    let target = (total / (threads * 8)).clamp(64 * 1024, max_bytes);
     let rows_per_block = (target / row_bytes).max(rq) / rq * rq;
     let mut blocks = Vec::new();
     for (j, &(s, len)) in segs.iter().enumerate() {
@@ -610,7 +617,7 @@ pub fn matmul_grouped(ws: &[&[u16]], segs: &[(usize, usize)], n_out: usize, n_in
     assert!(ws.iter().all(|w| w.len() >= size), "short grouped weight matrix");
     let _timer = prof::start(Cat::Matmul);
     prof::add_bytes(ws.iter().zip(segs).filter(|(_, s)| s.1 > 0).map(|(w, _)| w.len() * 2).sum());
-    let blocks = grouped_blocks(segs, n_out, n_in * 2, 16, pool::threads());
+    let blocks = grouped_blocks(segs, n_out, n_in * 2, 16, pool::threads(), usize::MAX);
     let (xt, base) = pack_xt_grouped(x, segs, n_in);
     let yp = SendPtr(y.as_mut_ptr());
     pool::run(blocks.len(), &|b| {
@@ -664,7 +671,7 @@ pub fn matmul_quant_grouped<M: QMat>(ms: &[&M], segs: &[(usize, usize)], x: &[f3
         } else {
             HYBRID_LAYOUT_THREADS
         };
-        let blocks = grouped_blocks(segs, n_out, (ms[0].bytes() / n_out).max(1), 32, layout);
+        let blocks = grouped_blocks(segs, n_out, (ms[0].bytes() / n_out).max(1), 32, layout, usize::MAX);
         let on_sme = |b: usize| share == 16 || b * share / 16 != (b + 1) * share / 16;
         // Each segment's tokens as their own 32-token panels (chunks of 64 tokens from the
         // segment start, so whole panels).
@@ -776,9 +783,22 @@ pub fn matmul_quant_grouped<M: QMat>(ms: &[&M], segs: &[(usize, usize)], x: &[f3
         }
         return;
     }
-    let blocks = grouped_blocks(segs, n_out, (ms[0].bytes() / n_out).max(1), 16, pool::threads());
+    // The blocked NEON GEMM visits each row once per column block and
+    // keeps partial sums for every row of the job. Limit how far it
+    // strides through an expert before revisiting its earliest rows.
+    // Shorter jobs also share experts with many tokens across cores.
     #[cfg(target_arch = "aarch64")]
-    if let Some(np) = i8_planes().filter(|_| ms.iter().all(|m| m.i8_layout().is_some())) {
+    let planes = i8_planes().filter(|_| ms.iter().all(|m| m.i8_layout().is_some()));
+    let max_bytes = usize::MAX;
+    #[cfg(target_arch = "aarch64")]
+    let max_bytes = if planes.is_none() && gemm_tuning().is_some() {
+        192 * 1024
+    } else {
+        max_bytes
+    };
+    let blocks = grouped_blocks(segs, n_out, (ms[0].bytes() / n_out).max(1), 16, pool::threads(), max_bytes);
+    #[cfg(target_arch = "aarch64")]
+    if let Some(np) = planes {
         let xa = i8gemm::I8Act::grouped(x, rows, n_in, np, segs);
         let yp = SendPtr(y.as_mut_ptr());
         pool::run(blocks.len(), &|b| {
