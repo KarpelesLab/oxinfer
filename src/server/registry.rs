@@ -493,6 +493,10 @@ pub(crate) struct ChatLease<'a> {
 }
 
 impl ChatLease<'_> {
+    pub fn context(&self) -> Option<usize> {
+        lock(&self.entry.caps).as_ref().and_then(|c| c.context)
+    }
+
     pub fn spec(&self) -> &ModelSpec {
         &self.entry.spec
     }

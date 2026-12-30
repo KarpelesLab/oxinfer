@@ -906,6 +906,8 @@ pub(crate) fn kind_of(path: &str) -> Option<&'static str> {
     Some(match path {
         "/v1/chat/completions" | "/v1/messages" | "/v1/responses" => "chat",
         "/v1/messages/count_tokens" | "/v1/responses/input_tokens" => "count_tokens",
+        "/v1/tokenize" => "tokenize",
+        "/v1/detokenize" => "detokenize",
         "/v1/completions" => "completion",
         "/v1/embeddings" => "embedding",
         "/v1/perturbations" => "perturbation",

@@ -78,6 +78,59 @@ fn serve(opts: &str) -> http::Running {
 }
 
 #[test]
+fn tokenize_uses_chat_templates_and_preserves_raw_token_ids() {
+    let dir = oxinfer::testdir::path("server-tokenize");
+    oxinfer::qwen::tiny::write(&dir, false, false).unwrap();
+    let s = serve(&format!("model=m={},device=cpu,max_context=4096", dir.display()));
+    let post = |path: &str, mut v: Value, expect| {
+        v["model"] = json!("m");
+        let (status, response) = request(s.addr(), "POST", path, &v.to_string());
+        assert_eq!(status, expect, "{path}: {response}");
+        serde_json::from_str::<Value>(&response).unwrap()
+    };
+    let text = "Hello, café! 東京\n";
+    let tok = oxinfer::engine::load_tokenizer(&dir).unwrap();
+    let expected = tok.encode(text, false).unwrap();
+    let raw = post("/tokenize", json!({"prompt":text,"return_token_strs":true}), 200);
+    assert_eq!(raw["count"], expected.len());
+    assert_eq!(raw["tokens"], json!(expected.get_ids()));
+    assert_eq!(raw["token_strs"].as_array().unwrap().len(), expected.len());
+    assert_eq!(
+        post("/detokenize", json!({"tokens":raw["tokens"]}), 200)["prompt"],
+        tok.decode(expected.get_ids(), false).unwrap()
+    );
+    assert_eq!(
+        post("/v1/tokenize", json!({"content":"","add_special":false}), 200)["tokens"],
+        json!([])
+    );
+    assert_eq!(post("/v1/detokenize", json!({"tokens":[]}), 200)["content"], "");
+    let chat = json!({
+        "messages":[{"role":"system","content":"be brief"},{"role":"user","content":text}],
+        "tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{}}}}],
+        "enable_thinking":false,"max_tokens":1,"temperature":0
+    });
+    let prompt = post("/v1/tokenize", chat.clone(), 200);
+    let reply = post("/v1/chat/completions", chat, 200);
+    assert_eq!(prompt["count"], reply["usage"]["prompt_tokens"]);
+    assert_eq!(prompt["count"], prompt["tokens"].as_array().unwrap().len());
+    assert!(prompt["count"].as_u64().unwrap() > raw["count"].as_u64().unwrap());
+    for bad in [
+        json!({}),
+        json!({"prompt":1}),
+        json!({"messages":[]}),
+        json!({"prompt":"hi","content":"other"}),
+        json!({"prompt":"hi","return_token_strs":1}),
+        json!({"prompt":"hi","add_special":true,"parse_special":false}),
+        json!({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"file:///does-not-exist"}}]}]}),
+    ] {
+        post("/v1/tokenize", bad, 400);
+    }
+    for tokens in [json!([1.5]), json!([-1]), json!([4294967296u64]), json!([u32::MAX]), json!("x")] {
+        post("/v1/detokenize", json!({"tokens":tokens}), 400);
+    }
+}
+
+#[test]
 fn prometheus_metrics_do_not_load_models_or_expose_sources() {
     let s = serve("model=m=/nonexistent/private_model_path; api_key=k; local_admin=0");
     let a = s.addr();

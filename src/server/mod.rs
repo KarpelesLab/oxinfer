@@ -1656,6 +1656,8 @@ impl Api {
                 | "/v1/responses/input_tokens"
                 | "/v1/messages"
                 | "/v1/messages/count_tokens"
+                | "/v1/tokenize"
+                | "/v1/detokenize"
                 | "/v1/completions"
                 | "/v1/embeddings"
                 | "/v1/perturbations"
@@ -2264,6 +2266,8 @@ impl Api {
             "/v1/responses" if post => openai::responses::create(self, req, json_body(req)?),
             "/v1/messages" if post => openai::messages(self, &json_body(req)?, req.session.as_deref()),
             "/v1/messages/count_tokens" if post => openai::count_tokens(self, &json_body(req)?),
+            "/v1/tokenize" if post => openai::tokenize::encode(self, &json_body(req)?),
+            "/v1/detokenize" if post => openai::tokenize::decode(self, &json_body(req)?),
             "/v1/completions" if post => openai::completions(self, &json_body(req)?),
             "/v1/embeddings" if post => openai::embeddings(self, &json_body(req)?),
             "/v1/perturbations" if post => openai::perturbations(self, &json_body(req)?),
@@ -2287,6 +2291,8 @@ impl Api {
             | "/v1/responses/input_tokens"
             | "/v1/messages"
             | "/v1/messages/count_tokens"
+            | "/v1/tokenize"
+            | "/v1/detokenize"
             | "/v1/completions"
             | "/v1/embeddings"
             | "/v1/perturbations"

@@ -49,6 +49,7 @@ img = client.images.generate(model="sd", prompt="a lighthouse at dusk", size="51
 | `POST /v1/chat/completions` | chat (Gemma 4 / 3, Qwen 3.5 / 3.8 / 3, Llama 3, Mistral Large 4, DeepSeek V4, Core ML) | system / developer, multi-turn, `image_url` (data: or http(s) URLs) and `video_url` parts (vision checkpoints; [other clients' image parts and what a text model answers](#images-from-clients)), `input_audio` (Gemma 4), `tools` / `tool_choice` (`auto`, `none`, `required` or a function: forced calls) with `tool_calls` out, `response_format` (`json_object`, `json_schema`: constrained decoding), `logprobs` / `top_logprobs`, `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `no_repeat_ngram_size` (an extension, as transformers' `generate`: no n-gram of that many tokens twice in the context, the prompt included), `max_tokens` / `max_completion_tokens`, `stop`, `seed`, `n`, `stream` (SSE, `stream_options.include_usage`), thinking with `reasoning_effort` (`none` off, anything else on; DeepSeek V4.1 also takes it as its reasoning budget: a number from 1 to 100, `low` / `minimal` 50, `medium` / `high` / `xhigh` 75, `max` 100, and DeepSeek V4 `max`), `enable_thinking` or `chat_template_kwargs.enable_thinking`, returned as `reasoning_content`; an assistant message's `reasoning_content` sent back (written where the model's template keeps it: DeepSeek V4 / V4.1 for the turns their encoder keeps the reasoning of, after the last user message and all of them with tools; most others in the current tool loop or in every past reply, see [the formats against their templates](tool-calling.md#the-chat-formats-against-the-models-templates)); tools with a `namespace` (declared and called as `NAMESPACE::NAME`, DeepSeek V4.1's naming; such calls come back with their `namespace`); for DeepSeek V4 / V4.1, their encoder's other inputs under its own names ([details](deepseek-v4.md#reminders-tasks-response-format-and-kept-reasoning)): messages of role `latest_reminder`, `task` on a user or assistant message (`action`, `query`, `authority`, `domain`, `title`, `read_url`), `drop_thinking` (`false` keeps the reasoning of past replies in the prompt; also read from `chat_template_kwargs`; `truncate_history_thinking`, the Nemotron-H templates' name, is read the same way, and `true` makes [Nemotron-Labs Cascade 3](nemotron.md#chat-format) drop the reasoning of the replies before the last user message, which its template keeps by default), `response_format` also written in the system message, and for V4.1 `image_url` parts in a `tool` message's content (other models refuse images in a tool result, a reminder or a task); `modalities: ["text", "audio"]` with `audio` (LFM3-Omni, Haru: a spoken reply, [below](#spoken-replies-lfm3-omni-haru)) |
 | `POST /v1/responses`, `/v1/responses/input_tokens` | chat | [Responses API](#responses-api), including streamed events, structured output, function tools and input token counts |
 | `POST /v1/messages`, `/v1/messages/count_tokens` | chat | Anthropic's Messages API (Claude Code, the `anthropic` SDKs): see [below](#anthropic-messages-api) |
+| `POST /v1/tokenize`, `POST /v1/detokenize` | chat | [Inspect the tokenizer](#tokenization) for raw text, a chat prompt or token IDs |
 | `POST /v1/completions` | chat | raw continuations (no template): `prompt` as text, texts or token ids, `echo`, `stop`, `stream` |
 | `POST /v1/embeddings` | embedding | `encoding_format` float / base64, `dimensions` (Matryoshka); `prompt_name` (extension) |
 | `POST /v1/perturbations` | chat (CellGemma) | CellGemma's predicted expression response of a control cell to a perturbation: `decoder`, `perturbation` / `drug` / `knockdown`, `control` (a sample cell or a cell given in full), `temperature`, `top_k`, `top_p`, `seed`, `max_tokens`, `text` (decode a given output), `top`, `vectors`: see [CellGemma](cellgemma.md#server-library-c-api) |
@@ -200,6 +201,49 @@ and `inputs` (its projections' inputs: `half`, the default, or `split`: hi + lo 
 default with a LoRA, [video.md](video.md#on-metal)). In the library the pipeline is `minimax_h3::video::VideoPipeline`
 (`VideoParams::cancel` stops it), the files `minimax_h3::encode`; in C `oxi_video_load`,
 `oxi_video_generate` and `oxi_video_free`.
+
+### Tokenization
+
+`POST /tokenize` (also `/v1/tokenize`) returns token IDs for the requested
+chat model. It can load that model. It uses the tokenizer shared by its
+sessions, without checking out a generation session or starting a turn.
+
+```sh
+curl http://127.0.0.1:8080/tokenize -H 'Content-Type: application/json' \
+  -d '{"model":"chat","prompt":"hello","return_token_strs":true}'
+curl http://127.0.0.1:8080/v1/tokenize -H 'Content-Type: application/json' \
+  -d '{"model":"chat","messages":[{"role":"user","content":"hello"}],"enable_thinking":false}'
+```
+
+The fields `tokens`, `count` and `max_model_len` give the IDs, their count
+and the model's context length (`null` when unknown). The optional
+`token_strs` are vocabulary spellings. A single ID may hold only part
+of a UTF-8 character.
+
+- For raw text use `prompt` or `content`. By default the tokenizer
+  recognizes added tokens in the input and adds no special tokens.
+  Set `add_special_tokens` (also `add_special`) to true to enable its
+  post-processor's special tokens. Set `parse_special` to false for
+  literal text without added-token matching. These modes are exclusive.
+- For a chat prompt pass the same text `messages`, tools, thinking and
+  formatting options as for `/v1/chat/completions`. The model's chat
+  template supplies the generation prompt. Media and custom templates
+  are unsupported. Tokenization can use a conversation's existing date
+  and leaves the cluster's routing decision unchanged.
+
+`POST /detokenize` (also `/v1/detokenize`) accepts a model and a flat
+integer array in `tokens`. It decodes the sequence as a whole and
+returns the string as both `prompt` and `content`. Unknown IDs give a
+400 error. Set `skip_special_tokens` to true to omit special tokens.
+
+```sh
+curl http://127.0.0.1:8080/detokenize -H 'Content-Type: application/json' \
+  -d '{"model":"chat","tokens":[42,123]}'
+```
+
+Both directions accept up to 1,048,576 IDs. Returned vocabulary
+spellings, spellings submitted for decoding and decoded text each
+have an 8 MiB limit.
 
 ### Responses API
 

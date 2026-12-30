@@ -1,6 +1,7 @@
 //! Chat completions, Responses, Anthropic Messages, legacy completions and embeddings.
 
 pub(super) mod responses;
+pub(super) mod tokenize;
 
 use super::media::{TempFiles, random_seed, to_file};
 use super::registry::{Kind, Loaded, OnStage, Stage};
@@ -2165,15 +2166,24 @@ fn exact_count(api: &Api, oa: &Value) -> ApiResult<Option<usize>> {
     req.model = super::learn::resolve(api, &req.name)?.0;
     api.models.check(&req.model, Kind::Chat)?;
     let lease = api.models.acquire_chat(&req.model, None)?;
-    let (fmt, spec) = (lease.pool.chat_format(), lease.spec().clone());
-    if req.has_images() && fmt.conversation_prompt(&crate::chat::Conversation::default()).is_none() {
+    if req.has_images()
+        && lease
+            .pool
+            .chat_format()
+            .conversation_prompt(&crate::chat::Conversation::default())
+            .is_none()
+    {
         return Ok(None);
     }
-    // (The images' files live until they are counted.)
+    Ok(prompt_tokens(api, &lease, &req).ok().map(|ids| ids.len()))
+}
+
+/// Follow the chat engine's settings and date without starting a turn.
+/// Both count endpoints and /tokenize use the same rendering.
+fn prompt_tokens(api: &Api, lease: &super::registry::ChatLease<'_>, req: &ChatRequest) -> ApiResult<Vec<u32>> {
+    let (fmt, spec) = (lease.pool.chat_format(), lease.spec().clone());
     let mut temp = TempFiles::default();
-    let Ok(messages) = req.messages(api, &mut temp) else {
-        return Ok(None);
-    };
+    let messages = req.messages(api, &mut temp)?;
     let mut c = ChatConfig::default();
     configure_chat(&mut c, &spec, req.think, &req.tools, req.params.max_tokens);
     req.configure_effort(fmt, &mut c, &spec);
@@ -2184,13 +2194,13 @@ fn exact_count(api: &Api, oa: &Value) -> ApiResult<Option<usize>> {
         .or_else(super::activity::conversation_time)
         .unwrap_or_else(|| api.opts.prompt_clock.now());
     let _date = crate::clock::prompt_dated(started);
-    let count = crate::engine::count_prompt(fmt, lease.pool.tokenizer(), &c, &messages, &mut |media| {
+    crate::engine::encode_prompt(fmt, lease.pool.tokenizer(), &c, &messages, &mut |media| {
         lease
             .pool
             .media_placeholders(media)?
             .ok_or_else(|| anyhow::anyhow!("this model's attachments are counted by its encoder"))
-    });
-    Ok(count.ok())
+    })
+    .map_err(|e| ApiError::bad(format!("could not encode prompt: {e}")).param("messages"))
 }
 
 // ---- completions ------------------------------------------------------------------------------

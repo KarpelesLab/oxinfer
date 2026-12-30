@@ -1005,7 +1005,7 @@ impl Tokenizer {
         self.token_str(id).map(str::to_string)
     }
 
-    fn token_str(&self, id: u32) -> Option<&str> {
+    pub(crate) fn token_str(&self, id: u32) -> Option<&str> {
         let (first, last) = self.added_bounds;
         if (first..=last).contains(&id)
             && let Some(a) = self.added.get(&id)

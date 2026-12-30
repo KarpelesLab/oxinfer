@@ -1790,7 +1790,7 @@ mod coreml_lm;
 #[path = "engine_chat.rs"]
 mod conversation;
 #[cfg(feature = "server")]
-pub(crate) use conversation::count_prompt;
+pub(crate) use conversation::encode_prompt;
 #[cfg(all(test, feature = "server", has_test_data))]
 pub(crate) use conversation::render_conversation;
 pub use conversation::{Message, Part, Role, conversation_ids, conversation_ids_with, hoist_tool_media, shared_prefix_len};

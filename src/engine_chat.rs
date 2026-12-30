@@ -1987,25 +1987,25 @@ impl<'a> PromptCuts<'a> {
     }
 }
 
-/// Count without checking out a generation session. For a template that
+/// Tokenize without checking out a generation session. For a template that
 /// renders one turn at a time, use the same renderer as Engine::render_prompt.
 /// Counting media still needs a model-specific way to size the placeholders.
 #[cfg(feature = "server")]
-pub(crate) fn count_prompt(
+pub(crate) fn encode_prompt(
     fmt: &dyn ChatFormat,
     tok: &Tokenizer,
     c: &ChatConfig,
     messages: &[Message],
     media: &mut dyn FnMut(&Attachments) -> Result<String>,
-) -> Result<usize> {
+) -> Result<Vec<u32>> {
     if let Some(ids) = conversation_ids_with(fmt, tok, c, messages, media)? {
-        return Ok(ids.len());
+        return Ok(ids);
     }
     let system = || crate::tools::default_system_prompt(!c.tools.is_empty());
     let prompt = render_turns(fmt, c, messages, &system, &mut |a| {
         if a.is_empty() { Ok(String::new()) } else { media(a) }
     })?;
-    Ok(prompt.encode(tok)?.len())
+    prompt.encode(tok)
 }
 
 /// The tokens of the prompt [`Engine::chat`] feeds for `messages` under the settings `c`,

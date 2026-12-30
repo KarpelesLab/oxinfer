@@ -2204,7 +2204,10 @@ fn fnv(h: &mut u64, bytes: &[u8]) {
 /// A count may use a conversation's date and choice of machine. It must not
 /// start a conversation or claim to have built the prompt cache there.
 fn counting(path: &str) -> bool {
-    matches!(path, "/v1/messages/count_tokens" | "/v1/responses/input_tokens")
+    matches!(
+        path,
+        "/v1/messages/count_tokens" | "/v1/responses/input_tokens" | "/v1/tokenize" | "/v1/detokenize"
+    )
 }
 
 /// Derive the routing key and whether this is a continuation from a single
@@ -2218,7 +2221,12 @@ fn conversation(req: &ApiRequest, path: &str, model: &str) -> (Option<u64>, Opti
         h
     });
     let responses = matches!(path, "/v1/responses" | "/v1/responses/input_tokens");
-    if !(responses || matches!(path, "/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens")) {
+    if !(responses
+        || matches!(
+            path,
+            "/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens" | "/v1/tokenize"
+        ))
+    {
         return (named, None);
     }
     let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
@@ -4202,6 +4210,12 @@ mod tests {
     fn conversation_counts_only_read_a_continuations_date() {
         let peers = Peers::new(&Default::default()).unwrap();
         for (path, count, opening, next) in [
+            (
+                "/v1/chat/completions",
+                "/v1/tokenize",
+                json!({"messages":[{"role":"user","content":"hi"}]}),
+                json!({"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"},{"role":"user","content":"hi"}]}),
+            ),
             (
                 "/v1/messages",
                 "/v1/messages/count_tokens",
