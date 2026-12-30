@@ -6,7 +6,8 @@
 //! `integer`, `boolean`, `null`), `properties` with `required` (properties that are not required
 //! may be left out) and `additionalProperties` (`false`, or absent next to `properties`: only
 //! the declared keys; `true` or a schema without `properties`: any keys), `items`, `minItems`,
-//! `maxItems`, `minLength`, `maxLength`, `enum`, `const`, `anyOf`, `$ref` to `#`, `#/$defs/...` or any other place of the
+//! `maxItems`, `minLength`, `maxLength`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`
+//! (integer bounds), `enum`, `const`, `anyOf`, `$ref` to `#`, `#/$defs/...` or any other place of the
 //! document (recursion included), and the annotations (`title`, `description`, `default`,
 //! `examples`, `format`, ...), which constrain nothing. Any other keyword is an error: a schema
 //! is never partly applied.
@@ -58,6 +59,10 @@ const KEYWORDS: &[&str] = &[
     "maxItems",
     "minLength",
     "maxLength",
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
     "enum",
     "const",
     "anyOf",
@@ -144,6 +149,12 @@ pub(crate) fn bare_is_string(root: &Value, key: &str, parsed: &Value) -> bool {
             ),
             None => (true, true),
         };
+        if json
+            && parsed.is_number()
+            && let Some((lo, hi)) = Compiler::integer_bounds(o, "#").ok()?
+        {
+            json = parsed.as_i64().is_some_and(|n| (lo..=hi).contains(&n));
+        }
         if let Some(v) = o.get("const") {
             text &= v.is_string();
             json &= v == parsed;
@@ -332,6 +343,101 @@ impl<'a> Compiler<'a> {
             c.g.add_alt(r, vec![zero]);
             c.g.add_alt(r, many);
         })
+    }
+
+    /// Integer ranges use the same 15-digit domain as unconstrained
+    /// integers. Intersect all four bounds before constructing rules.
+    fn integer_bounds(o: &Map<String, Value>, path: &str) -> Result<Option<(i64, i64)>> {
+        const LIMIT: i64 = 999_999_999_999_999;
+        let (mut lo, mut hi) = (-LIMIT, LIMIT);
+        let mut any = false;
+        for (key, lower, exclusive) in [
+            ("minimum", true, false),
+            ("maximum", false, false),
+            ("exclusiveMinimum", true, true),
+            ("exclusiveMaximum", false, true),
+        ] {
+            let Some(v) = o.get(key) else { continue };
+            any = true;
+            let n = v
+                .as_i64()
+                .filter(|n| (-LIMIT..=LIMIT).contains(n))
+                .with_context(|| format!("{path}: {key} must be an integer of at most 15 digits"))?;
+            if lower {
+                lo = lo.max(n + i64::from(exclusive));
+            } else {
+                hi = hi.min(n - i64::from(exclusive));
+            }
+        }
+        if !any {
+            return Ok(None);
+        }
+        if !Self::types(o, path)?.is_some_and(|types| types.contains(&"integer") && !types.contains(&"number")) {
+            bail!("{path}: integer bounds require type integer and do not support type number");
+        }
+        if lo > hi {
+            bail!("{path}: no integer satisfies the bounds");
+        }
+        Ok(Some((lo, hi)))
+    }
+
+    /// Digits of a fixed-width interval. Split off at most the first
+    /// and last incomplete decimal blocks. Every middle block shares
+    /// a leading digit class and an unrestricted suffix. Below the
+    /// first digit, leading zeros are significant (e.g. 100 through 109).
+    fn interval(g: &mut Grammar, lo: u64, hi: u64, place: u64) -> RuleId {
+        let (a, b) = ((lo / place) as u8, (hi / place) as u8);
+        let (l, h) = (lo % place, hi % place);
+        let mut alts = Vec::new();
+        if place > 1 && a == b {
+            let rest = Self::interval(g, l, h, place / 10);
+            alts.push(vec![g.byte(b'0' + a), Sym::Rule(rest)]);
+        } else {
+            if l != 0 {
+                let rest = Self::interval(g, l, place - 1, place / 10);
+                alts.push(vec![g.byte(b'0' + a), Sym::Rule(rest)]);
+            }
+            if h != place - 1 {
+                let rest = Self::interval(g, 0, h, place / 10);
+                alts.push(vec![g.byte(b'0' + b), Sym::Rule(rest)]);
+            }
+            let start = a + u8::from(l != 0);
+            let end = b - u8::from(h != place - 1);
+            if start <= end {
+                let mut full = vec![g.class(&[(b'0' + start, b'0' + end)])];
+                let digit = g.class(&[(b'0', b'9')]);
+                full.extend(std::iter::repeat_n(digit, place.ilog10() as usize));
+                alts.push(full);
+            }
+        }
+        g.rule(alts)
+    }
+
+    fn integer_of(&mut self, o: &Map<String, Value>, path: &str) -> Result<RuleId> {
+        let Some((lo, hi)) = Self::integer_bounds(o, path)? else {
+            return Ok(self.integer());
+        };
+        let mut alts = Vec::new();
+        if lo <= 0 && hi >= 0 {
+            alts.push(vec![self.g.byte(b'0')]);
+        }
+        // Treat the signs separately and reverse negative endpoints.
+        for (neg, min, max) in [(true, -hi, -lo), (false, lo, hi)] {
+            let mut place = 1i64;
+            while place <= max {
+                let (first, last) = (min.max(place), max.min(place * 10 - 1));
+                if first <= last {
+                    let mut seq = Vec::new();
+                    if neg {
+                        seq.push(self.g.byte(b'-'));
+                    }
+                    seq.push(Sym::Rule(Self::interval(self.g, first as u64, last as u64, place as u64)));
+                    alts.push(seq);
+                }
+                place *= 10;
+            }
+        }
+        Ok(self.g.rule(alts))
     }
 
     /// A number: at most 15 integer digits, 16 fraction digits and 2 exponent digits (every
@@ -523,6 +629,7 @@ impl<'a> Compiler<'a> {
         if o.contains_key("minLength") || o.contains_key("maxLength") {
             Self::bounds(o, path, "minLength", "maxLength")?;
         }
+        Self::integer_bounds(o, path)?;
         Ok(Some(o))
     }
 
@@ -581,6 +688,12 @@ impl<'a> Compiler<'a> {
 
     fn accepts_type(&self, o: &Map<String, Value>, v: &Value, path: &str) -> Result<bool> {
         if Self::types(o, path)?.is_some_and(|ts| !ts.iter().any(|t| is_type(v, t))) {
+            return Ok(false);
+        }
+        if v.is_number()
+            && let Some((lo, hi)) = Self::integer_bounds(o, path)?
+            && !v.as_i64().is_some_and(|n| (lo..=hi).contains(&n))
+        {
             return Ok(false);
         }
         if let Value::String(s) = v {
@@ -693,7 +806,7 @@ impl<'a> Compiler<'a> {
                 "array" => vec![Sym::Rule(self.array_of(o, path)?)],
                 "string" => vec![Sym::Rule(self.string_of(o, path)?)],
                 "number" => vec![Sym::Rule(self.number())],
-                "integer" => vec![Sym::Rule(self.integer())],
+                "integer" => vec![Sym::Rule(self.integer_of(o, path)?)],
                 "boolean" => {
                     let (t, f) = (self.g.lit(b"true"), self.g.lit(b"false"));
                     vec![Sym::Rule(self.g.rule(vec![t, f]))]
@@ -1205,6 +1318,55 @@ mod tests {
     }
 
     #[test]
+    fn integer_ranges_span_signs_widths_and_partial_blocks() {
+        for (lo, hi) in [
+            (-120, -99),
+            (-2012, 741),
+            (-1, 1),
+            (0, 0),
+            (1, 12),
+            (8, 10),
+            (108, 214),
+            (110, 119),
+            (124, 129),
+            (301, 301),
+            (319, 2004),
+        ] {
+            let schema = json!({"type":"integer","minimum":lo,"maximum":hi});
+            let (g, r) = grammar(&schema);
+            for n in -2050..=2050 {
+                let text = n.to_string();
+                assert_eq!(Matcher::matches(&g, r, text.as_bytes()).0, n >= lo && n <= hi, "{lo}..={hi} at {n}");
+            }
+        }
+        check_sets(
+            json!({"type":["integer","null"],"minimum":-5,"exclusiveMinimum":-3,"maximum":102,"exclusiveMaximum":101}),
+            &["null", "-2", "0", "1", "9", "10", "99", "100"],
+            &["-3", "-0", "01", "101", "102", "100.0", "1e2"],
+        );
+        check_sets(
+            json!({"type":"integer","minimum":999_999_999_999_997i64}),
+            &["999999999999997", "999999999999999"],
+            &["999999999999996", "1000000000000000", "-999999999999999"],
+        );
+        check_sets(
+            json!({"type":"integer","exclusiveMaximum":-999_999_999_999_997i64}),
+            &["-999999999999998", "-999999999999999"],
+            &["-999999999999997", "-1000000000000000", "0"],
+        );
+        check_sets(
+            json!({"type":"array","items":{"$ref":"#/$defs/n"},"$defs":{"n":{"type":"integer","minimum":0,"maximum":10,"enum":[-1,0,8,11]}}}),
+            &["[0,8]", "[]"],
+            &["[-1]", "[1]", "[11]"],
+        );
+        check_sets(
+            json!({"type":"object","properties":{"n":{"type":"integer","maximum":5}},"enum":[{"n":4},{"n":6}]}),
+            &[r#"{"n":4}"#],
+            &[r#"{"n":6}"#],
+        );
+    }
+
+    #[test]
     fn lengths_count_decoded_characters() {
         check_sets(
             json!({"type":"string","minLength":2,"maxLength":3}),
@@ -1292,10 +1454,18 @@ mod tests {
         let err = |s: Value| check(&s).unwrap_err().to_string();
         assert!(err(json!({"type": "string", "pattern": "^a"})).contains("\"pattern\" is not supported"));
         assert!(
-            err(json!({"type": "object", "properties": {"n": {"type": "integer", "minimum": 0}}}))
-                .contains("#/properties/n: schema keyword \"minimum\"")
+            err(json!({"type": "object", "properties": {"n": {"type": "integer", "multipleOf": 2}}}))
+                .contains("#/properties/n: schema keyword \"multipleOf\"")
         );
         for s in [
+            json!({"type":"integer","minimum":2,"maximum":1}),
+            json!({"type":"integer","minimum":2,"exclusiveMaximum":2}),
+            json!({"type":"integer","exclusiveMinimum":999_999_999_999_999i64}),
+            json!({"type":"integer","maximum":1.5}),
+            json!({"type":"integer","exclusiveMinimum":true}),
+            json!({"type":"integer","minimum":2,"const":1}),
+            json!({"type":"number","minimum":1}),
+            json!({"type":["integer","number"],"maximum":1}),
             json!({"oneOf": [{"type": "string"}]}),
             json!({"allOf": [{"type": "string"}]}),
             json!({"not": {}}),

@@ -505,7 +505,24 @@ a call in a syntax of their own, `<function=calculate>` or `<|tool_calls>`, whic
 that is the model, not the prompt. At the first position of the reply the reference's two
 best logits are `<` (24.46) and `The` (24.42), `<tool_call>` has a probability of 0.056, and
 the reference's own greedy reply is a malformed call (`<|tool_call>>`, then the end token).
-The model card runs tools with thinking on: do the same.
+For automatic tool choice, keep thinking on as in the model card.
+
+When a call is mandatory, set `tool_choice` to `"required"` or name the
+function. Constrained decoding then enforces the call syntax and the
+supported part of the [parameter schema](server.md#structured-outputs-forced-tool-calls-and-log-probabilities).
+On the converted Cascade 3 Q4 weights on a Threadripper 9970X, three
+greedy requests with thinking off each produced one complete call and
+an end-of-turn token. The test used `NemotronModel::forward` with the
+Cascade 3 template, one tool per request and a required call.
+
+| Request | Constraint | Parsed arguments |
+|---|---|---|
+| Calculate 17 × 23 + 5 | Expression of 1–72 characters | `{"expression":"17 * 23 + 5"}` |
+| Get the 3-day forecast for Paris | City of 2–30 characters, integer days from 1 to 7 | `{"city":"Paris","days":3}` |
+| Look up ZIP code 75001 | Five-character string through a local `$ref` | `{"zip":"75001"}` |
+
+The test stopped at the parsed calls. The application runs each tool
+and sends its result back to the model.
 
 ### GGUF conversions
 

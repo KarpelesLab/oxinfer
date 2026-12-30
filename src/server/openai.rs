@@ -2929,10 +2929,12 @@ mod tests {
         );
         assert_eq!(with(json!({"tool_choice": "required"})).unwrap_err().param, Some("tool_choice"));
         // A forced call needs a parameter schema the grammar can follow.
-        let odd = json!([{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {"a": {"type": "integer", "minimum": 1}}}}}]);
+        let bounded = json!([{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {"a": {"type": "integer", "minimum": 1}}}}}]);
+        assert!(with(json!({"tools": bounded, "tool_choice": "required"})).is_ok());
+        let odd = json!([{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {"a": {"type": "integer", "multipleOf": 2}}}}}]);
         let e = with(json!({"tools": odd, "tool_choice": "required"})).unwrap_err();
         assert!(
-            e.param == Some("tools") && e.status == 400 && e.message.contains("\"minimum\" is not supported"),
+            e.param == Some("tools") && e.status == 400 && e.message.contains("\"multipleOf\" is not supported"),
             "{}",
             e.message
         );

@@ -435,10 +435,11 @@ fn tokens_accepted(c: &Arc<Compiled>, tokens: &[u32]) -> Option<bool> {
 }
 
 #[test]
-fn string_lengths_apply_to_forced_tool_arguments() {
+fn string_and_integer_bounds_apply_to_forced_tool_arguments() {
     let v = vocab();
     let mut tool = weather();
     tool.parameters["properties"]["city"] = json!({"$ref":"#/$defs/name"});
+    tool.parameters["properties"]["days"] = json!({"type":"integer","minimum":1,"exclusiveMaximum":3});
     tool.parameters["$defs"] = json!({"name":{"minLength":2,"maxLength":3}});
     let tools = [tool];
     let formats: [&dyn ChatFormat; 8] = [
@@ -458,6 +459,14 @@ fn string_lengths_apply_to_forced_tool_arguments() {
                 .unwrap()
                 .unwrap(),
         );
+        for (days, ok) in [(0, false), (1, true), (2, true), (3, false)] {
+            let call = ToolCall::new("get_weather", json!({"city":"東京","days":days}).as_object().unwrap().clone());
+            let text = fmt.assistant_text("", std::slice::from_ref(&call));
+            assert_eq!(call_accepts(&c, &text) == Some(true), ok, "{syntax:?} {text:?}");
+            if ok {
+                assert_eq!(fmt.parse_tool_calls_for(&text, &tools), vec![call]);
+            }
+        }
         for (city, ok) in [
             ("東京", true),
             ("A🚀", true),
@@ -476,6 +485,33 @@ fn string_lengths_apply_to_forced_tool_arguments() {
             if ok {
                 assert_eq!(fmt.parse_tool_calls_for(&text, &tools), vec![call], "{syntax:?} {text:?}");
             }
+        }
+    }
+}
+
+#[test]
+fn cascade3_forced_call_without_thinking_keeps_typed_arguments() {
+    let fmt = &chat::NEMOTRON_CASCADE3;
+    assert!(fmt.user_turn("Check the weather", false).ends_with("<think></think>"));
+    let mut tool = weather();
+    tool.parameters["properties"]["city"] = json!({"$ref":"#/$defs/zip"});
+    tool.parameters["$defs"] = json!({"zip":{"type":"string","minLength":5,"maxLength":5}});
+    tool.parameters["properties"]["days"] = json!({"type":"integer","minimum":1,"maximum":7});
+    let tools = [tool];
+    let c = Arc::new(
+        compile(&vocab(), &ResponseFormat::Text, &ToolChoice::Required, &tools, fmt.tool_syntax())
+            .unwrap()
+            .unwrap(),
+    );
+    for (zip, days, ok) in [("75001", 3, true), ("7500", 3, false), ("75001", 8, false)] {
+        let call = ToolCall::new("get_weather", json!({"city":zip,"days":days}).as_object().unwrap().clone());
+        // The template surrounds past calls with newlines. A forced
+        // call starts and ends at the tool-call tags.
+        let text = fmt.assistant_text("", std::slice::from_ref(&call));
+        let text = text.trim_matches('\n');
+        assert_eq!(call_accepts(&c, text) == Some(true), ok, "{text:?}");
+        if ok {
+            assert_eq!(fmt.parse_tool_calls_for(text, &tools), vec![call]);
         }
     }
 }
@@ -608,7 +644,7 @@ fn forced_calls_need_tools_a_syntax_and_a_supported_schema() {
     let odd = [ToolSpec {
         name: "odd".into(),
         description: String::new(),
-        parameters: json!({"type": "object", "properties": {"n": {"type": "integer", "minimum": 0}}}),
+        parameters: json!({"type": "object", "properties": {"n": {"type": "integer", "multipleOf": 2}}}),
     }];
     for syntax in [
         ToolSyntax::QwenJson,
@@ -621,7 +657,7 @@ fn forced_calls_need_tools_a_syntax_and_a_supported_schema() {
         ToolSyntax::Glimmer,
     ] {
         let e = err(ToolChoice::Required, &odd, Some(syntax));
-        assert!(e.contains("tool \"odd\"") && e.contains("\"minimum\" is not supported"), "{e}");
+        assert!(e.contains("tool \"odd\"") && e.contains("\"multipleOf\" is not supported"), "{e}");
         // With a response format and no forced call, the model picks the document or a call; a
         // tool whose schema is not supported takes any arguments.
         let c = Arc::new(
