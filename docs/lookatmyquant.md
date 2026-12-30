@@ -103,6 +103,14 @@ ports:
   `ple_ngram_index.bin` (a bucket byte per row, read with `pread`; the per-block bucket counts,
   3.3 MB, kept in memory) and read with `pread`, then decoded and rotated back. Nothing of the
   6.9 GB is mapped, so its pages never count in the process's memory.
+  With more than 64 lookups in a pass, repeated n-grams can copy a decoded row from
+  the same pass. A small index records the output offsets and checks the full row
+  number before reuse. It is discarded after the pass. On the 10.6 GB pack with
+  the stock router, two 128-token chunks from the start of `tools/bench/corpus.txt`
+  took 4,021 row reads instead of 4,096. Repeating “The quick brown fox jumps over
+  the lazy dog.” on separate lines took 841 reads for the same number of tokens.
+  The prompt logits and six greedy steps matched the previous build bit for bit
+  on each backend tested (x86 CPU and RTX 5080 with a 512 MiB expert cache).
 - **The rest** (norms, gates, routers, the hyper-connections' inject weights, the final mixer,
   convolutions, the QSA indexer) is bf16 under transformers' names in `steering.safetensors`,
   which the checkpoint opens as its ordinary tensors: the model is then
