@@ -89,6 +89,35 @@ input rotated on the CPU; a prompt's routed experts and decoding run on the GPU 
 CUDA decoding and a prompt's routed experts run on the GPU (below); a prompt's dense linears
 stay on the CPU.
 
+## CPU table products on x86-64 (December 30)
+
+With AVX-512F and a width divisible by 32, the CPU looks up packed weights in
+registers. Two to eight tokens share the same decoded values and each keeps
+eight running sums in the original order. This saves a temporary float row
+and a separate dot product per token. LM4, LM5, LM6 and LM8 also use this
+path for one token. A single token on an RTR matrix keeps the scalar table
+lookup, which was faster in the one-token test.
+
+The table gives **nanoseconds per 256 weights per token** before and after
+the change. A one-thread kernel test alternated seven passes per version on
+each of three Threadripper 9970X cores. Each entry is the median of the three
+median thread CPU times. The matrices used 4,096 rows of 2,048 columns from
+the 10.6 GB split pack's output head, repeating LM8's 2,048 rows twice, with
+synthetic inputs and row scales.
+
+| Format | 1 token | 2 tokens | 4 tokens | 8 tokens |
+|---|---:|---:|---:|---:|
+| LM6 | 78.0 → 47.2 | 69.8 → 25.9 | 44.9 → 17.1 | 32.2 → 12.2 |
+| LM8 | 64.0 → 37.1 | 65.0 → 23.7 | 42.3 → 15.0 | 31.1 → 11.4 |
+| RTR2 | unchanged | 111.2 → 81.1 | 73.8 → 45.3 | 46.4 → 27.3 |
+| RTR3 | unchanged | 118.2 → 83.7 | 72.3 → 45.3 | 48.1 → 28.8 |
+| RTR4 | unchanged | 117.0 → 89.3 | 73.4 → 46.3 | 47.2 → 28.4 |
+
+Every output matched the previous kernel bit for bit. The full split pack
+also gave byte-identical logits with four-token chunks on the prompt
+`Once upon a time` and three greedy steps. Whole-model throughput varied
+with other work on the host and the cost of bringing in experts from disk.
+
 ## Decoding on Metal
 
 A pack's decode steps run on a plan of their own (`src/lamq_metal.rs`, kernels in
