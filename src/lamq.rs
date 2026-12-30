@@ -1815,6 +1815,7 @@ struct Lru {
 pub struct ColdStats {
     pub hits: u64,
     pub misses: u64,
+    /// Bytes read from cold expert files. Excludes unpacked matrices and buffer padding.
     pub bytes_read: u64,
     /// Bytes in the host cache. Device caches have their own buffers.
     pub cached_bytes: u64,
@@ -2063,7 +2064,6 @@ impl ColdStore {
             let now = lru.clock;
             for (j, &i) in miss.iter().enumerate() {
                 let w = Arc::new(loaded[j].lock().unwrap().take().unwrap()?);
-                self.read.fetch_add(w.bytes as u64, Relaxed);
                 lru.bytes += w.bytes;
                 if let Some((old, _)) = lru.map.insert((l as u32, es[i] as u32), (w.clone(), now)) {
                     lru.bytes -= old.bytes;
@@ -2127,6 +2127,7 @@ impl ColdStore {
         let raw = unsafe { std::slice::from_raw_parts_mut(raw_w.as_mut_ptr() as *mut u8, ent.nbytes) };
         let fl = unsafe { std::slice::from_raw_parts_mut(fl_w.as_mut_ptr() as *mut f32, gf + df) };
         pread(f, raw, ent.offset).with_context(|| format!("layer {l}: reading cold expert {e}"))?;
+        self.read.fetch_add(ent.nbytes as u64, std::sync::atomic::Ordering::Relaxed);
         let mut parts: HashMap<(&str, &str), (usize, usize)> = HashMap::new();
         let mut pos = 0;
         for p in &ent.parts {
@@ -2196,7 +2197,9 @@ impl ColdStore {
             };
         let (gu, _, gu_out) = side("gu", gk, &ent.gu_fmt, 2 * mi, h, &self.unrotated[l][0], fg)?;
         let (dn, dn_in, dn_out) = side("dn", dk, &ent.dn_fmt, h, mi, &self.unrotated[l][1], fd)?;
-        let bytes = buf.len() * 8 + gu.bytes().max(dn.bytes()) * usize::from(gk.is_none() || dk.is_none());
+        // Code matrices borrow the read buffer. Each NVFP4 side owns its
+        // repacked blocks, including when both projections use that format.
+        let bytes = buf.len() * 8 + if gk.is_none() { gu.bytes() } else { 0 } + if dk.is_none() { dn.bytes() } else { 0 };
         let mut w = ExpertW::new(gu, dn, gu_out, dn_in, dn_out).with_context(|| format!("layer {l}, expert {e}"))?;
         w.bytes = bytes;
         w.backing = Some(buf);

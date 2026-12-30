@@ -1009,6 +1009,20 @@ fn tiny_pack_runs_as_its_dense_twin() {
     let twin2 = base.join("twin2");
     write_tiny_pack(&whole, &twin, false);
     write_tiny_pack(&split, &twin2, true);
+    {
+        let files = ModelFiles::open(&split, false).unwrap();
+        let cold = files.lamq().unwrap().cold().unwrap();
+        let entry = cold.index[0][&2].nbytes as u64;
+        cold.get_many(0, &[2]).unwrap();
+        let first = cold.stats();
+        assert_eq!(first.bytes_read, entry);
+        assert!(first.cached_bytes >= entry);
+        cold.get_many(0, &[2]).unwrap();
+        let repeated = cold.stats();
+        assert_eq!((repeated.hits, repeated.misses, repeated.bytes_read), (1, 1, entry));
+        assert_eq!(cold.trim(), repeated.cached_bytes);
+        assert_eq!(cold.stats().cached_bytes, 0);
+    }
     let w = tiny_logits(&whole, None);
     let t = tiny_logits(&twin, None);
     let s = tiny_logits(&split, None);
