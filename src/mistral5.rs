@@ -3652,7 +3652,7 @@ impl<'a> Mistral5Model<'a> {
             }
             let ranges = self.expert_mem();
             let bytes: u64 = ranges.iter().map(|r| r.1 as u64).sum();
-            if ranges.is_empty() || !be.can_prelock(bytes) || crate::platform::memory_headroom().is_none_or(|h| h / 2 < bytes) {
+            if ranges.is_empty() || !be.can_prelock(bytes) || be.inplace_headroom().is_none_or(|h| h / 2 < bytes) {
                 return None;
             }
             let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -3660,9 +3660,12 @@ impl<'a> Mistral5Model<'a> {
             let thread = std::thread::Builder::new()
                 .name("oxinfer-prelock".into())
                 .spawn(move || {
-                    prelock_ranges(&ranges, bytes, crate::platform::memory_headroom, |part| {
-                        !flag.load(std::sync::atomic::Ordering::Relaxed) && be.lock_inplace(part)
-                    });
+                    prelock_ranges(
+                        &ranges,
+                        bytes,
+                        || be.inplace_headroom(),
+                        |part| !flag.load(std::sync::atomic::Ordering::Relaxed) && be.lock_inplace(part),
+                    );
                 })
                 .ok()?;
             Some(Prelock {

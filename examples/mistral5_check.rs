@@ -357,8 +357,12 @@ fn long(mut args: impl Iterator<Item = String>) -> Result<()> {
             }
         }
         if locks {
-            let bytes = oxinfer::gpu::active().map_or(0, |b| b.locked_inplace());
+            let device = oxinfer::gpu::active();
+            let bytes = device.map_or(0, |b| b.locked_inplace());
             println!("{bytes} bytes of expert weights locked for the device at token {}", sess.pos);
+            if let Some(room) = device.and_then(|b| b.inplace_headroom()) {
+                println!("{room} bytes of host memory available for further locks at token {}", sess.pos);
+            }
         }
         last = hs[hs.len() - h..].to_vec();
         {

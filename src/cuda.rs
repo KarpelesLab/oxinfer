@@ -875,9 +875,9 @@ pub fn set_lock_room(bytes: Option<u64>) {
 /// given back under pressure, as the page cache they were is: without this a model whose
 /// experts no longer fit beside what other processes took since its load would push the
 /// machine into its swap, where it now leaves them to the host's kernels.
-fn lock_room(bytes: u64) -> bool {
+fn lock_room(held: u64, bytes: u64) -> bool {
     match LOCK_ROOM.load(Ordering::Relaxed) {
-        u64::MAX => crate::platform::memory_headroom().is_none_or(|h| h >= bytes),
+        u64::MAX => crate::platform::memory_headroom_after_locks(held).is_none_or(|h| h >= bytes),
         room => room >= bytes,
     }
 }
@@ -2396,6 +2396,14 @@ impl Drop for CacheRefs {
     }
 }
 
+/// The direct-read mappings and their total length. Keeping the sum
+/// here avoids walking every previously seen expert at each lock.
+#[derive(Default)]
+struct LockedWeights {
+    ranges: std::collections::HashMap<usize, usize>,
+    bytes: u64,
+}
+
 pub struct CudaBackend {
     /// Shared with per-session decode state, which frees its buffers on drop.
     cu: std::sync::Arc<Cu>,
@@ -2411,7 +2419,7 @@ pub struct CudaBackend {
     gg: GgCache,
     /// The memory [`Backend::matvec_packed`] and [`Backend::matvec_inplace`] read in place,
     /// by address with its length: its pages are locked ([`CudaBackend::pin_ranges`]).
-    packed_seen: Mutex<std::collections::HashMap<usize, usize>>,
+    packed_seen: Mutex<LockedWeights>,
     /// Set when a lock of such a matrix's pages was refused: no more of them are taken until
     /// locked memory is given back ([`Backend::unlock_inplace`]).
     packed_off: std::sync::atomic::AtomicBool,
@@ -2594,7 +2602,7 @@ impl CudaBackend {
             module,
             wcache: Default::default(),
             gg: gg_cache(),
-            packed_seen: Mutex::new(std::collections::HashMap::new()),
+            packed_seen: Mutex::new(LockedWeights::default()),
             packed_off: std::sync::atomic::AtomicBool::new(false),
             packed_why: Mutex::new(String::new()),
             index: std::sync::OnceLock::new(),
@@ -4835,7 +4843,11 @@ impl CudaBackend {
             return false;
         }
         let mut seen = self.packed_seen.lock().unwrap_or_else(|p| p.into_inner());
-        let mut new: Vec<(usize, usize)> = ranges.iter().copied().filter(|r| r.1 > 0 && !seen.contains_key(&r.0)).collect();
+        let mut new: Vec<(usize, usize)> = ranges
+            .iter()
+            .copied()
+            .filter(|r| r.1 > 0 && !seen.ranges.contains_key(&r.0))
+            .collect();
         if new.is_empty() {
             return true;
         }
@@ -4851,18 +4863,13 @@ impl CudaBackend {
             }
         }
         let bytes: u64 = spans.iter().map(|s| (s.1 - s.0) as u64).sum();
-        // With no explicit cap, avoid rescanning the entire set of
-        // locked matrices for every group of new experts.
-        let over = lock_cap().and_then(|cap| {
-            let held: u64 = seen.values().map(|&l| l as u64).sum();
-            (bytes > cap.saturating_sub(held)).then_some(held)
-        });
-        let refused = if let Some(held) = over {
+        let held = seen.bytes;
+        let refused = if lock_cap().is_some_and(|cap| bytes > cap.saturating_sub(held)) {
             Some(format!(
                 "{} MB of weights are locked for the device already, as many as OXINFER_CUDA_LOCK_MAX_GB allows",
                 held >> 20
             ))
-        } else if !lock_room(bytes) {
+        } else if !lock_room(held, bytes) {
             Some(format!(
                 "no memory to lock {} MB more of the weights the device reads in place",
                 bytes.div_ceil(1 << 20)
@@ -4891,7 +4898,8 @@ impl CudaBackend {
             crate::batch::on_host(&why);
             return false;
         }
-        seen.extend(new);
+        seen.bytes += new.iter().map(|r| r.1 as u64).sum::<u64>();
+        seen.ranges.extend(new);
         true
     }
 
@@ -4916,7 +4924,8 @@ impl CudaBackend {
         let ps = page_size();
         let mut any = false;
         for r in ranges {
-            if let Some(len) = seen.remove(&r.0) {
+            if let Some(len) = seen.ranges.remove(&r.0) {
+                seen.bytes -= len as u64;
                 unpin_span(r.0 / ps * ps, (r.0 + len).next_multiple_of(ps));
                 any = true;
             }
@@ -5556,8 +5565,7 @@ impl Backend for CudaBackend {
     }
 
     fn locked_inplace(&self) -> u64 {
-        let seen = self.packed_seen.lock().unwrap_or_else(|p| p.into_inner());
-        seen.values().map(|&l| l as u64).sum()
+        self.packed_seen.lock().unwrap_or_else(|p| p.into_inner()).bytes
     }
 
     fn router_logits(&self, router: &[f32], x: &[f32], h: usize, t: usize, out: &mut [f32]) -> bool {
@@ -7527,6 +7535,7 @@ mod tests {
             be.matvec_inplace(&mut jobs).then_some(y)
         };
         let want = run(&a).expect("a matrix read in place");
+        assert_eq!(be.locked_inplace(), a.data.len() as u64);
         let lost = crate::batch::host_fallbacks().0;
         set_lock_room(Some(0));
         // A refused background prelock must leave the running request
@@ -7534,6 +7543,7 @@ mod tests {
         assert!(!be.lock_inplace(&[(b.data.as_ptr() as usize, b.data.len())]));
         assert!(be.takes_inplace(kind, 256));
         assert_eq!(run(&a).as_ref(), Some(&want));
+        assert_eq!(be.locked_inplace(), a.data.len() as u64);
         assert!(run(&b).is_none(), "a lock without room was taken");
         assert!(crate::batch::host_fallbacks().0 > lost, "the refused lock was not reported");
         assert!(
@@ -7550,6 +7560,7 @@ mod tests {
         assert_eq!(be.locked_inplace(), 0);
         assert_eq!(run(&a), Some(want), "not read in place again once memory was given back");
         assert!(run(&b).is_some());
+        assert_eq!(be.locked_inplace(), (a.data.len() + b.data.len()) as u64);
         be.unlock_inplace(&[(a.data.as_ptr() as usize, a.data.len()), (b.data.as_ptr() as usize, b.data.len())]);
     }
 

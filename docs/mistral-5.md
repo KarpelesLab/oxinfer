@@ -494,7 +494,8 @@ bytes. Use `cmp before.hidden after.hidden` to check every bit. The other
 files are the end-of-prompt and step logits (`after.logits`) and the last
 prompt token's selected positions (`after.logits.sel`). `--locks` reports
 the bytes of expert weights locked for direct device reads at each
-progress update. The OS may count additional bytes for page alignment.
+progress update, along with the host memory still available for locks after
+the system reserve. The OS may count additional bytes for page alignment.
 
 For throughput measurements omit `--dump-hidden`. Saving hidden rows
 submits one chunk at a time and includes file writes in the reported rate.
@@ -606,6 +607,18 @@ step. The prompt kernels described below also cover the GDP scan and attention.
   the uncapped run bit for bit, including after rewind. Previously the background
   thread exhausted the cap during that step and rewind repeated only 51 of 304
   logit values exactly. The ten highest scores were still in the same order.
+- **Accounting for locked file pages.** A Nano process on Linux 6.17 on
+  GB10 reported 46,792,716 KiB in both `VmLck` and the mappings' `Locked`
+  entries in `smaps`. At the same time `MemAvailable` was 114,883,864 KiB
+  out of 127,600,588 KiB of RAM, and the system-wide `Unevictable` counter
+  was only 217,020 KiB. For further weight locks the device subtracts any
+  bytes it has already locked beyond the system's `Unevictable` count.
+  When that count already covers the locks there is no second deduction.
+  This adjusts the headroom check both before prelocking and during a
+  request. It does not change the general model loading estimate. In the
+  4,096-token Nano check, the adjusted headroom at the end of the prompt
+  was 63.3 GiB with 44.6 GiB of experts locked. Hidden rows, logits and
+  selected positions matched the previous build exactly.
 - **A step's time on a DGX Spark**, as stored, once its experts' pages are locked: 53 ms, of which the recurrent blocks 20.0, the
   routed experts 10.7, the dense feed-forwards and shared experts 9.6, the vocabulary 6.4
   and the attention blocks 2.7 (`--profile`).

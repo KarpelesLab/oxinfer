@@ -165,21 +165,63 @@ pub fn memory_reserve() -> u64 {
 /// memory plus reclaimable page cache); elsewhere what the OS lets this app still use (iOS), else
 /// the physical memory.
 pub fn available_memory() -> Option<u64> {
+    available_with_locks(0)
+}
+
+fn available_with_locks(_held: u64) -> Option<u64> {
     #[cfg(any(target_os = "linux", target_os = "fullrust"))]
     {
-        let s = std::fs::read_to_string("/proc/meminfo").ok()?;
-        let line = s.lines().find(|l| l.starts_with("MemAvailable:"))?;
-        let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
-        return Some(kb * 1024);
+        return available_from_meminfo(&std::fs::read_to_string("/proc/meminfo").ok()?, _held);
     }
     #[allow(unreachable_code)]
     process_available_memory().or_else(total_memory)
 }
 
+/// Some Linux file mappings remain in the reclaimable cache counters
+/// after mlock2. On GB10, Nano held 44.6 GiB in `smaps`'s Locked
+/// entries while all of Unevictable was 212 MiB. Deduct only the
+/// difference that cannot already be in the unevictable count.
+#[cfg(any(target_os = "linux", target_os = "fullrust", test))]
+fn available_from_meminfo(s: &str, held: u64) -> Option<u64> {
+    let bytes = |name: &str| -> Option<u64> {
+        let line = s.lines().find(|l| l.starts_with(name))?;
+        line.split_whitespace().nth(1)?.parse::<u64>().ok()?.checked_mul(1024)
+    };
+    let available = bytes("MemAvailable:")?;
+    if held == 0 {
+        return Some(available);
+    }
+    let missing = bytes("Unevictable:").map_or(0, |accounted| held.saturating_sub(accounted));
+    Some(available.saturating_sub(missing))
+}
+
+#[test]
+fn available_memory_accounts_for_only_missing_locks() {
+    let gb10 = "MemAvailable: 114883864 kB\nMlocked: 208920 kB\nUnevictable: 217020 kB\n";
+    let held = 46_792_716u64 * 1024;
+    assert_eq!(available_from_meminfo(gb10, 0), Some(114_883_864 * 1024));
+    assert_eq!(
+        available_from_meminfo(gb10, held),
+        Some((114_883_864 - 46_792_716 + 217_020) * 1024)
+    );
+    // The OS already excluded this process's locks and 1 MiB more.
+    let accounted = "MemAvailable: 8192 kB\nUnevictable: 46793740 kB\n";
+    assert_eq!(available_from_meminfo(accounted, held), Some(8192 * 1024));
+    assert_eq!(available_from_meminfo("MemAvailable: 8 kB\nUnevictable: 1 kB", held), Some(0));
+    assert_eq!(available_from_meminfo("MemAvailable: 8 kB", held), Some(8 * 1024));
+    assert_eq!(available_from_meminfo("Unevictable: 8 kB", held), None);
+}
+
 /// What a load may still take for itself: [`available_memory`] minus [`memory_reserve`]. None
 /// when the platform reports neither.
 pub fn memory_headroom() -> Option<u64> {
-    available_memory().map(|a| a.saturating_sub(memory_reserve()))
+    memory_headroom_after_locks(0)
+}
+
+/// Remaining room for in-place device weights, taking account of
+/// `held` bytes of known locked mappings.
+pub(crate) fn memory_headroom_after_locks(held: u64) -> Option<u64> {
+    available_with_locks(held).map(|a| a.saturating_sub(memory_reserve()))
 }
 
 /// Whether `bytes` more of process memory leaves the system its reserve.

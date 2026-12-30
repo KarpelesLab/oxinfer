@@ -353,6 +353,11 @@ pub trait Backend: Send + Sync {
     fn locked_inplace(&self) -> u64 {
         0
     }
+    /// Host memory still available to lock for direct device reads,
+    /// after the system reserve and any unaccounted in-place weights.
+    fn inplace_headroom(&self) -> Option<u64> {
+        crate::platform::memory_headroom_after_locks(self.locked_inplace())
+    }
     /// Most rows [`Self::matvec_rows`] takes in one call (4; CUDA 8).
     fn matvec_rows_max(&self) -> usize {
         4
