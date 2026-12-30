@@ -1,4 +1,4 @@
-//! Top-k positions for sparse attention indexers. Find the score at
+//! Top-k positions for sparse attention and draft refinement. Find the score at
 //! the cutoff, then make one pass in position order to emit everything
 //! above it and just enough equal scores to break ties by position.
 
@@ -380,6 +380,18 @@ pub(crate) fn reference(scores: &[f32], k: usize) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn draft_candidates_stay_in_vocabulary_order() {
+        // A vocabulary with the winning scores scattered over its
+        // whole range. Equal scores straddle the cutoff.
+        let n = 248_320;
+        let scores: Vec<_> = (0..n).map(|i| ((i * 31 + 13) % 8191) as f32).collect();
+        let ids = top_positions(&scores, 128);
+        assert_eq!(ids, reference(&scores, 128));
+        assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(top_positions(&scores[..32], 128), (0..32).collect::<Vec<_>>());
+    }
 
     #[test]
     fn a_misleading_sample_still_returns_the_highest_positions() {

@@ -2850,13 +2850,10 @@ impl<'a> Dspark<'a> {
         let c = &self.cfg;
         let h = c.hidden;
         let (cs, r) = (b.cfg.code, b.cfg.rank);
-        let mut idx: Vec<u32> = (0..scores.len() as u32).collect();
-        let k = b.cfg.top_k.min(idx.len());
-        if k < idx.len() {
-            idx.select_nth_unstable_by(k - 1, |a, z| scores[*z as usize].total_cmp(&scores[*a as usize]).then(a.cmp(z)));
-            idx.truncate(k);
-        }
-        idx.sort_unstable();
+        // The indexer's selection returns the best scores in ID order,
+        // also the order in which we want the candidate head rows.
+        let idx = crate::attn::top::top_positions(scores, b.cfg.top_k);
+        let k = idx.len();
         let mut e = vec![0f32; cs];
         b.codebook.row(sender as usize, &mut e);
         scale_inplace(&mut e, (cs as f32).sqrt());
