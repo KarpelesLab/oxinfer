@@ -85,6 +85,22 @@ always verify the entire snapshot. Older files still work and are checked
 in full with a bounded scratch buffer. Models with recurrent state still
 restore complete snapshots.
 
+On Qwen3-4B-Instruct-2507 Q3_K_M, the following are median restore
+times in milliseconds for ten reads of the same 4,097-token snapshot,
+before and after adding the index. Each request changed the token
+immediately after the retained prefix. The restored token count and the
+next generated token agreed on every read. These runs used eight x86-64
+CPU threads on a shared Linux host. The extra footer took 31–100 kB.
+The benefit comes from skipping a long unused suffix. For a nearly
+complete restore the difference was small and went both ways.
+
+| Retained tokens | F32, old → indexed | F16, old → indexed | Q8, old → indexed |
+|---:|---:|---:|---:|
+| 128 | 412 → 26 | 124 → 9 | 85 → 8 |
+| 512 | 408 → 98 | 133 → 34 | 99 → 26 |
+| 2,048 | 565 → 418 | 184 → 142 | 130 → 87 |
+| 4,096 | 840 → 901 | 266 → 276 | 183 → 176 |
+
 `Engine::clear_prompt_cache` removes entries for the current fingerprint
 only.
 
