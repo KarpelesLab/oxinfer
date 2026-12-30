@@ -574,11 +574,12 @@ rank components, not output channels, so the product changes; `--fix-norm-out` s
 the reference (with only that change the two agree, also on 1 + 1 blocks in f32: 1.8e-6). oxinfer
 applies the update as BFL's own code does.
 
-Not run on real weights: FLUX.1 Fill and the 128-channel Canny / Depth transformers (plumbing
-checked on the tiny models only), BFL's 24 GB single files (the same tensors as the GGUF files,
-which load through the same BFL-layout path), whole few-step generations (no picture was
-looked at: the LoRA rows above compare one transformer call), and multi-reference Kontext on the
-real model (the ids are checked, the picture quality of each layout is not). Redux' SigLIP resize
+FLUX.1 Fill dev Q4_0 was exercised with real weights for [HunyuanWorld photo outpainting
+and scene and sky completion](hunyuan-world.md#local-checks). The 128-channel Canny / Depth
+transformers have only been checked with tiny models. Other gaps include BFL's 24 GB
+single files (the same tensors as the GGUF files, which load through the same BFL-layout
+path), end-to-end generations with the few-step LoRAs above and picture quality for
+multi-reference Kontext on the real model. Redux' SigLIP resize
 is Pillow's bicubic (transformers' PIL processor; its torchvision processor antialiases
 differently).
 

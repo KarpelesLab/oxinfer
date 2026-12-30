@@ -51,6 +51,15 @@ run fetches only the adapters it needs. FLUX and the auxiliary models are
 separate downloads. To verify the adapter cache against the hub, use
 `oxinfer --model tencent/HunyuanWorld-1 --verify`.
 
+To prepare the default depth and text mask models for offline reconstruction,
+run these once while connected.
+
+```sh
+oxinfer --model Ruicheng/moge-vitl --download-only
+oxinfer --model CIDAS/clipseg-rd64-refined --download-only
+oxinfer world --offline --panorama coast.png --sky -o coast.glb
+```
+
 For a smaller transformer, [FLUX GGUF support](flux.md) also works here.
 For example, these commands share the text encoders, scheduler, tokenizers
 and VAE. The first uses a 64-channel dev transformer and the second a
@@ -145,7 +154,10 @@ The default depth model is [MoGe v1 ViT-L](https://huggingface.co/Ruicheng/moge-
 or [Depth Pro 2](depth.md), for example `apple/DepthPro2-S`. Each model sees
 twelve overlapping 90° perspective views. oxinfer converts their optical-axis
 depths to radial distances, aligns their scales from the overlaps, and blends
-them across the sphere. Pixels missing from every view go to the far plane.
+them across the sphere. The far plane is the 99.9th percentile of valid
+predictions. Missing and more distant predictions go to this plane to keep
+outliers near the horizon from setting the scale of the sky. Distances
+supplied through `--depth-map` bypass this step.
 MoGe gives relative scene scale. Depth Pro uses the known focal length.
 
 `--foreground LABEL` makes one layer per label, nearest first. `--sky` selects
@@ -209,3 +221,21 @@ in place of the [reference demo's](https://github.com/Tencent-Hunyuan/HunyuanWor
 Grounding DINO and ZIM combination. The alignment, mesh construction and
 optional super-resolution order also differ from that demo. Draco export
 and the Python demo's acceleration extensions are outside this implementation.
+
+## Local checks
+
+These single runs used Tencent's adapters with Q4_0 transformers, a Q8_0 T5
+encoder and eight CPU threads. The times cover panorama generation including
+loading and writing the PNG. Depth, segmentation and mesh export are separate.
+The photo runs use two transformer passes per step.
+
+| Device | Mode | Size | Steps | Input precision | Denoising | Total |
+|---|---|---|---:|---|---:|---:|
+| RTX 5080 16 GB | Text | 1920×960 | 20 | `--inputs half` | 49 s | 58 s |
+| RTX 5080 16 GB | Photo | 1920×960 | 50 | default | 502 s | 517 s |
+| M3 Ultra | Photo | 1024×512 | 26 | `--inputs half` | 118 s | 123 s |
+
+In a separate four-step 512×256 text check on the RTX 5080, denoising
+took 99.65 s with per-operation execution and 2.87 s with the adapter in the
+CUDA pass. Both runs used the same seed and half inputs. The mean absolute
+pixel difference was 0.22 on the 0–255 scale. System load varied between runs.
