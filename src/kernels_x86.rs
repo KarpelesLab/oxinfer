@@ -759,14 +759,18 @@ unsafe fn q8_dot_rows_tc_avx2<const R: usize, const TC: usize>(
 }
 
 /// A pair of the native matrices' 32-value blocks in one register,
-/// unsigned for VNNI. Corresponding scales broadcast over each half.
+/// unsigned for VNNI. Scales are loaded for the full tile of pairs.
 pub(super) trait RowPair {
     const Q4: bool;
     fn shape(&self) -> (usize, usize);
     /// Byte streams for read-ahead, one scale byte per eight code bytes.
     fn streams(&self) -> (*const i8, *const i8);
     /// Requires AVX-512F, AVX-512 BW and F16C. Read blocks `k` and `k + bpr`.
-    unsafe fn pair(&self, k: usize, bpr: usize) -> (__m512i, __m512);
+    unsafe fn pair(&self, k: usize, bpr: usize) -> __m512i;
+    /// With the same features, load a tile of Q4 scales (one per
+    /// row for two or four pairs) or a single pair of Q8 scales
+    /// broadcast over the two halves of the register.
+    unsafe fn scales<const PAIRS: usize>(&self, k: usize, bpr: usize) -> __m512;
 }
 
 impl RowPair for crate::quant::QMatrix {
@@ -782,14 +786,19 @@ impl RowPair for crate::quant::QMatrix {
     }
 
     #[inline(always)]
-    unsafe fn pair(&self, k: usize, bpr: usize) -> (__m512i, __m512) {
+    unsafe fn pair(&self, k: usize, bpr: usize) -> __m512i {
         let p = self.q.as_ptr();
         let a = _mm256_loadu_si256(p.add(k * 32).cast());
         let b = _mm256_loadu_si256(p.add((k + bpr) * 32).cast());
         let v = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(a), b);
+        _mm512_xor_si512(v, _mm512_set1_epi8(-128))
+    }
+
+    #[inline(always)]
+    unsafe fn scales<const PAIRS: usize>(&self, k: usize, bpr: usize) -> __m512 {
+        debug_assert_eq!(PAIRS, 1);
         let d = self.scales.as_ptr().add(k);
-        let ds = _mm512_mask_blend_ps(0xff00, _mm512_set1_ps(*d), _mm512_set1_ps(*d.add(bpr)));
-        (_mm512_xor_si512(v, _mm512_set1_epi8(-128)), ds)
+        _mm512_mask_blend_ps(0xff00, _mm512_set1_ps(*d), _mm512_set1_ps(*d.add(bpr)))
     }
 }
 
@@ -806,16 +815,22 @@ impl RowPair for crate::quant::Q4Matrix {
     }
 
     #[inline(always)]
-    unsafe fn pair(&self, k: usize, bpr: usize) -> (__m512i, __m512) {
+    unsafe fn pair(&self, k: usize, bpr: usize) -> __m512i {
         let p = self.q.as_ptr();
         let a = _mm_loadu_si128(p.add(k * 16).cast());
         let b = _mm_loadu_si128(p.add((k + bpr) * 16).cast());
-        let order = _mm512_setr_epi64(0, 1, 0, 1, 2, 3, 2, 3);
-        let v = _mm512_permutexvar_epi64(order, _mm512_castsi256_si512(_mm256_set_m128i(b, a)));
+        let v = _mm512_mask_broadcast_i32x4(_mm512_broadcast_i32x4(a), 0xff00, b);
         let v = _mm512_mask_srli_epi16::<4>(v, 0xff00_ff00, v);
+        _mm512_and_si512(v, _mm512_set1_epi8(15))
+    }
+
+    #[inline(always)]
+    unsafe fn scales<const PAIRS: usize>(&self, k: usize, bpr: usize) -> __m512 {
+        debug_assert!(matches!(PAIRS, 2 | 4));
         let d = self.scales.as_ptr().add(k);
-        let ds = _mm512_mask_blend_ps(0xff00, _mm512_set1_ps(f16c_to_f32(*d)), _mm512_set1_ps(f16c_to_f32(*d.add(bpr))));
-        (_mm512_and_si512(v, _mm512_set1_epi8(15)), ds)
+        let at = |i: usize| if i < 2 * PAIRS { *d.add(i * bpr) as i16 } else { 0 };
+        let raw = _mm_setr_epi16(at(0), at(1), at(2), at(3), at(4), at(5), at(6), at(7));
+        _mm512_zextps256_ps512(_mm256_cvtph_ps(raw))
     }
 }
 
@@ -838,10 +853,10 @@ pub(super) unsafe fn native_rows<const TC: usize, W: RowPair>(
     if !crate::kernels::i8gemm::available() || r1 - r0 < 4 {
         return r0;
     }
-    // Four Q4 pairs hide the latency of its separate offset sum.
-    // More than two tokens require more registers for accumulators.
+    // Eight Q4 rows share a single scale conversion and correction.
+    // At three tokens, four rows run faster on Zen 5.
     let mut r = r0;
-    if W::Q4 && TC <= 2 && r1 - r >= 8 {
+    if W::Q4 && matches!(TC, 1 | 2 | 4) && r1 - r >= 8 {
         r = native_vnni::<4, TC, W>(m, xq, xs, sums, y, r, r1);
     }
     if r1 - r >= 4 {
@@ -882,7 +897,7 @@ unsafe fn native_vnni<const PAIRS: usize, const TC: usize, W: RowPair>(
         let start = r * bpr * bytes;
         let lead = if end - start >= AHEAD + step * bpr { start + AHEAD } else { start };
         let mut acc = [[_mm512_setzero_ps(); TC]; PAIRS];
-        let mut corr = [[_mm512_setzero_ps(); TC]; PAIRS];
+        let mut corr = [_mm512_setzero_ps(); TC];
         for b in 0..bpr {
             let at = lead + b * step;
             // The full tile is inside the task for either lead.
@@ -902,16 +917,30 @@ unsafe fn native_vnni<const PAIRS: usize, const TC: usize, W: RowPair>(
                     bias[c] = _mm512_sub_epi32(_mm512_setzero_si512(), t);
                 }
             }
+            // One Q4 scale product and one correction per output row
+            // suffice for all eight partial dots of a block.
+            let mut factors = [_mm512_setzero_ps(); TC];
+            if W::Q4 {
+                let scale = m.scales::<PAIRS>(r * bpr + b, bpr);
+                for c in 0..TC {
+                    factors[c] = _mm512_mul_ps(scale, _mm512_set1_ps(*xs.add(c * bpr + b)));
+                    let ss = _mm512_set1_ps(*sums.add(c * bpr + b) as f32);
+                    corr[c] = _mm512_add_ps(corr[c], _mm512_mul_ps(factors[c], ss));
+                }
+            }
             for j in 0..PAIRS {
-                let (w, d) = m.pair((r + 2 * j) * bpr + b, bpr);
+                let k = (r + 2 * j) * bpr + b;
+                let w = m.pair(k, bpr);
                 for c in 0..TC {
                     let p = _mm512_dpbusd_epi32(bias[c], w, xv[c]);
-                    let ds = _mm512_mul_ps(d, _mm512_set1_ps(*xs.add(c * bpr + b)));
+                    let ds = if W::Q4 {
+                        // Broadcast two row scales to their respective halves.
+                        let ix = _mm512_mask_blend_epi32(0xff00, _mm512_set1_epi32((2 * j) as i32), _mm512_set1_epi32((2 * j + 1) as i32));
+                        _mm512_permutexvar_ps(ix, factors[c])
+                    } else {
+                        _mm512_mul_ps(m.scales::<1>(k, bpr), _mm512_set1_ps(*xs.add(c * bpr + b)))
+                    };
                     acc[j][c] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(p), ds, acc[j][c]);
-                    if W::Q4 {
-                        let ss = _mm512_set1_ps(*sums.add(c * bpr + b) as f32);
-                        corr[j][c] = _mm512_add_ps(corr[j][c], _mm512_mul_ps(ds, ss));
-                    }
                 }
             }
         }
@@ -921,8 +950,10 @@ unsafe fn native_vnni<const PAIRS: usize, const TC: usize, W: RowPair>(
                 let mut a = hsum(_mm512_castps512_ps256(v));
                 let mut b = hsum(_mm256_castsi256_ps(_mm512_extracti64x4_epi64::<1>(_mm512_castps_si512(v))));
                 if W::Q4 {
-                    a -= 8.0 * _mm512_cvtss_f32(corr[j][c]);
-                    b -= 8.0 * _mm_cvtss_f32(_mm512_extractf32x4_ps::<2>(corr[j][c]));
+                    let mut values = [0f32; 16];
+                    _mm512_storeu_ps(values.as_mut_ptr(), corr[c]);
+                    a -= 8.0 * values[2 * j];
+                    b -= 8.0 * values[2 * j + 1];
                 }
                 let dst = y.add(c * rows + r + 2 * j);
                 *dst = a;
