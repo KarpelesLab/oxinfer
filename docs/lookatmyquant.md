@@ -390,8 +390,16 @@ gate/up and a cold nvfp4r down projection against CPU logits.
 When a layer needs several batches of cold reads, CUDA can upload one
 batch while the host reads the next. This adds a second page-locked staging
 buffer (10.5 MB on the 3.5-10.6GB pack). If page locking fails, reads and
-uploads use a single buffer in sequence. Single-token decoding still waits
-for each upload, and prefetching the next layer's experts remains off.
+uploads use a single buffer in sequence. CUDA queues a round's uploads
+together and waits once for the round, including on a single decode step.
+It still reads only the experts the current layer selects.
+
+On an RTX 5080 with the 3.5-10.6GB stock router, two 256-token prompts
+each ran for 64 greedy steps. With a 128 MiB cache, median upload time
+per step in `OXINFER_LAMQ_TRACE` dropped from 8.75–8.79 to 7.69–7.79 ms
+in two runs per version. All logits matched for the 128 MiB, 512 MiB
+and fully resident caches. This measures the copies within the step.
+File read times varied with the host's page cache.
 
 RTX 5080 (16 GB, PCIe 4 x16; the local machine, 64-core x86, the files in the page cache, other
 jobs running: load average 35-50), the `-3.5-10.6GB` pack, `--profile ci` builds, the chat

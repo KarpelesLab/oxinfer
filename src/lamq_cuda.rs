@@ -1865,13 +1865,14 @@ fn fill_slots(cu: &super::Cu, store: &crate::lamq::ColdStore, layer: usize, need
             return false;
         }
         let tc = std::time::Instant::now();
-        // On the default stream an upload follows the previous layer's kernels.
-        // Only wait for it after the next group of reads has finished. The last
-        // round (including single-token decode) keeps synchronous uploads.
+        // Queue the whole round on the default stream. With two staging
+        // buffers, read the next round while the device copies this one.
+        // Before reusing either buffer wait for the prior uploads.
         if !upload.wait() {
             return false;
         }
-        upload.active = c.double && i + 1 < rounds;
+        let overlap = c.double && i + 1 < rounds;
+        upload.active = overlap || round.len() > 1;
         for (j, &(s, _, n)) in round.iter().enumerate() {
             let dst = c.address(s);
             let src = (stage + j * slot) as *const c_void;
@@ -1886,6 +1887,11 @@ fn fill_slots(cu: &super::Cu, store: &crate::lamq::ColdStore, layer: usize, need
             if rc != 0 {
                 return false;
             }
+        }
+        // One fence for all experts, including on single-token steps.
+        // For a single staging buffer this must precede the next read.
+        if !overlap && !upload.wait() {
+            return false;
         }
         COPY_NS.fetch_add(tc.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     }
