@@ -642,10 +642,13 @@ impl OutPtr {
 /// Rows `off[j]..off[j + 1]` of `y` (`[_, n_out]`) = those rows of `x` (`[_, n_in]`) times
 /// MXFP4 matrix `ps[j]` read in place, every matrix in one parallel region. An output is one
 /// row of a matrix times one input row, computed alone: it does not depend on the other
-/// rows, jobs or threads.
-fn packed_batch(ps: &[Packed], off: &[usize], n_out: usize, n_in: usize, x: &[f32], y: &mut [f32]) {
+/// rows, jobs or threads. The input scratch is consumed. On ARM we rearrange
+/// it once to match the packed weights, saving two shuffles per row and block.
+fn packed_batch(ps: &[Packed], off: &[usize], n_out: usize, n_in: usize, x: &mut [f32], y: &mut [f32]) {
     let _timer = prof::start(Cat::Matmul);
     prof::add_bytes(ps.iter().map(|p| p.bytes()).sum());
+    #[cfg(target_arch = "aarch64")]
+    crate::ergo::mxfp4_neon::prepare(x);
     let per = (ps.len() * n_out).div_ceil(crate::pool::threads() * 4).max(1);
     let tasks: Vec<(usize, usize)> = (0..ps.len()).flat_map(|j| (0..n_out).step_by(per).map(move |r| (j, r))).collect();
     let yp = OutPtr(y.as_mut_ptr());
@@ -697,7 +700,7 @@ fn packed_batch(ps: &[Packed], off: &[usize], n_out: usize, n_in: usize, x: &[f3
 /// still one row of a matrix times one input row, computed alone. Not (`resident` false)
 /// for a checkpoint streamed from storage: a device reads a page that is not in memory far
 /// slower than the host's read-ahead brings it.
-fn packed_products(ps: &[Packed], off: &[usize], n_out: usize, n_in: usize, x: &[f32], y: &mut [f32], resident: bool) {
+fn packed_products(ps: &[Packed], off: &[usize], n_out: usize, n_in: usize, x: &mut [f32], y: &mut [f32], resident: bool) {
     if resident
         && !ps.is_empty()
         && packed_on_device()
@@ -3230,7 +3233,7 @@ impl<'a> Mistral5Model<'a> {
             }
             crate::kernels::Scratch::from_vec(io)
         };
-        let products = |which: usize, n_out: usize, n_in: usize, x: &[f32], y: &mut [f32]| {
+        let products = |which: usize, n_out: usize, n_in: usize, x: &mut [f32], y: &mut [f32]| {
             if m.packed.is_empty() {
                 let ls: Vec<&Lin> = used.iter().map(|&e| &[&m.w1, &m.w2][which][e]).collect();
                 ggml_products(&ls, &off, n_out, n_in, x, y);
@@ -3241,7 +3244,7 @@ impl<'a> Mistral5Model<'a> {
         };
         self.prelock();
         let mut a = crate::kernels::Scratch::new(n * f);
-        products(0, f, l, &io, &mut a);
+        products(0, f, l, &mut io, &mut a);
         let clamp = self.cfg.clamp;
         for_chunks(&mut a, f, true, |_, r| act(r, clamp));
         if let Some(k) = hook {
@@ -3250,7 +3253,7 @@ impl<'a> Mistral5Model<'a> {
                 k.apply_rows(Target::Expert(e), &mut a[off[j] * f..off[j + 1] * f], f, &src);
             }
         }
-        products(1, l, f, &a, &mut io);
+        products(1, l, f, &mut a, &mut io);
         if !contributions.is_empty() {
             // Independent output rows can be summed in parallel. The
             // gather above recorded their contributions in file order.
@@ -5033,7 +5036,7 @@ pub(crate) mod tests {
         let off = [0usize, 2, 3, 6];
         let x: Vec<f32> = (0..6 * n_in).map(|_| next() as f32 / (1u32 << 23) as f32 - 1.0).collect();
         let mut y = vec![0f32; 6 * n_out];
-        packed_batch(&ps, &off, n_out, n_in, &x, &mut y);
+        packed_batch(&ps, &off, n_out, n_in, &mut x.clone(), &mut y);
         let mut w = vec![0f32; n_out * n_in];
         for (j, p) in ps.iter().enumerate() {
             crate::ergo::mxfp4_row(p.codes, p.scales, &mut w);
@@ -5053,7 +5056,7 @@ pub(crate) mod tests {
                 }
                 // Alone, the same bits.
                 let mut one = vec![0f32; n_out];
-                packed_batch(&ps[j..j + 1], &[0, 1], n_out, n_in, xr, &mut one);
+                packed_batch(&ps[j..j + 1], &[0, 1], n_out, n_in, &mut xr.to_vec(), &mut one);
                 assert!(one == y[ti * n_out..(ti + 1) * n_out], "job {j} token {ti} alone");
             }
         }
