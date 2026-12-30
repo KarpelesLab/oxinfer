@@ -1307,30 +1307,72 @@ unsafe fn axpy_avx2(y: *mut f32, alpha: f32, x: *const f32, n: usize) {
 /// the nibbles minus 8 (low nibbles first in each block of 32), the f16 scales and the offsets.
 ///
 /// # Safety
-/// The CPU has SSE2 and F16C (the int8 GEMM's callers checked more); the pointers have room.
+/// AVX2 and F16C. Whole 32-column blocks within row r. Outputs
+/// cover k1 - k0 codes and one scale and optional offset per 16.
 #[target_feature(enable = "avx2,f16c")]
 pub unsafe fn q4_unpack_cols(m: &crate::quant::Q4Matrix, r: usize, k0: usize, k1: usize, q: *mut i8, s: *mut f32, mn: *mut f32) {
     let (n, bpr) = (m.n_in, m.n_in / 32);
-    let src = m.q.as_ptr().add(r * n / 2);
+    let b0 = k0 / 32;
+    let blocks = k1 / 32 - b0;
+    let src = m.q.as_ptr().add(r * n / 2 + b0 * 16);
+    let sc = &m.scales[r * bpr + b0..r * bpr + b0 + blocks];
+    let mut o = 0;
+    // Unpack eight blocks together so the scales take one F16C
+    // conversion. Each scale is used for two adjacent halves.
+    while o + 8 <= blocks {
+        for b in o..o + 8 {
+            let v = _mm_loadu_si128(src.add(16 * b).cast());
+            let lo = _mm_and_si128(v, _mm_set1_epi8(15));
+            let hi = _mm_and_si128(_mm_srli_epi16::<4>(v), _mm_set1_epi8(15));
+            let pairs = _mm256_set_m128i(hi, lo);
+            _mm256_storeu_si256(q.add(32 * b).cast(), _mm256_sub_epi8(pairs, _mm256_set1_epi8(8)));
+        }
+        let scales = _mm256_cvtph_ps(_mm_loadu_si128(sc.as_ptr().add(o).cast()));
+        let lo = _mm256_permutevar8x32_ps(scales, _mm256_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3));
+        let hi = _mm256_permutevar8x32_ps(scales, _mm256_setr_epi32(4, 4, 5, 5, 6, 6, 7, 7));
+        _mm256_storeu_ps(s.add(2 * o), lo);
+        _mm256_storeu_ps(s.add(2 * o + 8), hi);
+        o += 8;
+    }
     let (m4, eight) = (_mm_set1_epi8(0x0F), _mm_set1_epi8(8));
-    for b in k0 / 32..k1 / 32 {
-        let o = b - k0 / 32;
+    for b in o..blocks {
         let v = _mm_loadu_si128(src.add(16 * b) as *const __m128i);
         let lo = _mm_sub_epi8(_mm_and_si128(v, m4), eight);
         let hi = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16::<4>(v), m4), eight);
-        _mm_storeu_si128(q.add(32 * o) as *mut __m128i, lo);
-        _mm_storeu_si128(q.add(32 * o + 16) as *mut __m128i, hi);
-        let d = f16c_to_f32(m.scales[r * bpr + b]);
-        *s.add(2 * o) = d;
-        *s.add(2 * o + 1) = d;
+        _mm_storeu_si128(q.add(32 * b) as *mut __m128i, lo);
+        _mm_storeu_si128(q.add(32 * b + 16) as *mut __m128i, hi);
+        let d = f16c_to_f32(sc[b]);
+        *s.add(2 * b) = d;
+        *s.add(2 * b + 1) = d;
     }
     if let Some(of) = &m.offsets {
         let gpr = n / of.group;
-        for b in k0 / 32..k1 / 32 {
-            let o = b - k0 / 32;
-            let v = crate::kernels::bf16_to_f32(of.v[r * gpr + b * 32 / of.group]);
-            *mn.add(2 * o) = v;
-            *mn.add(2 * o + 1) = v;
+        // Full groups need no division per block. A column tile
+        // can start or stop partway through a group, so keep the
+        // original indexing for that case.
+        if matches!(of.group, 32 | 64 | 128) && k0.is_multiple_of(of.group) && k1.is_multiple_of(of.group) {
+            let src = &of.v[r * gpr + k0 / of.group..r * gpr + k1 / of.group];
+            match of.group {
+                32 => spread_offsets::<2>(src, mn),
+                64 => spread_offsets::<4>(src, mn),
+                _ => spread_offsets::<8>(src, mn),
+            }
+            return;
+        }
+        for b in 0..blocks {
+            let v = crate::kernels::bf16_to_f32(of.v[r * gpr + (b0 + b) * 32 / of.group]);
+            *mn.add(2 * b) = v;
+            *mn.add(2 * b + 1) = v;
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn spread_offsets<const N: usize>(src: &[u16], out: *mut f32) {
+    for (i, &v) in src.iter().enumerate() {
+        let d = crate::kernels::bf16_to_f32(v);
+        for j in 0..N {
+            *out.add(i * N + j) = d;
         }
     }
 }
@@ -1496,6 +1538,49 @@ mod tests {
                     close(&name, a[r][c], s[r][c], mag, 1e-6);
                     close(&format!("{name} vs f64"), a[r][c], exact as f32, mag, 1e-6);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn q4_column_unpack_matches_blocks() {
+        if !avx2() {
+            return;
+        }
+        let (rows, n) = (3, 1536);
+        let mut seed = 7;
+        let mut m = crate::quant::quantize_q4_f32(&(0..rows * n).map(|_| unit(&mut seed)).collect::<Vec<_>>(), rows, n);
+        for group in [0, 32, 64, 96, 128] {
+            if let Some(count) = (rows * n).checked_div(group) {
+                let mut offsets = crate::quant::PageVec::<u16>::zeroed(count);
+                for d in offsets.iter_mut() {
+                    *d = bf16(unit(&mut seed));
+                }
+                m.offsets = Some(crate::quant::Offsets { v: offsets.into(), group });
+            }
+            for (k0, k1) in [(0, n), (32, 64), (32, 512), (128, 384), (512, 1024), (1184, n)] {
+                let r = 2;
+                let mut q = vec![42; k1 - k0 + 1];
+                let mut s = vec![9.0; (k1 - k0) / 16 + 1];
+                let mut mn = s.clone();
+                // SAFETY: AVX2 and F16C checked, valid whole-block
+                // ranges, and one guard element after each output.
+                unsafe {
+                    q4_unpack_cols(&m, r, k0, k1, q.as_mut_ptr(), s.as_mut_ptr(), mn.as_mut_ptr());
+                }
+                for i in 0..k1 - k0 {
+                    let at = k0 + i;
+                    let block = (r * n + at) / 32;
+                    let byte = m.q[16 * block + at % 16];
+                    let nibble = if at % 32 < 16 { byte & 15 } else { byte >> 4 };
+                    assert_eq!(q[i], nibble as i8 - 8);
+                    assert_eq!(s[i / 16].to_bits(), f16_to_f32(m.scales[block]).to_bits());
+                    let v = m.offsets.as_ref().map_or(9.0, |o| o.v[(r * n + at) / o.group].to_f32());
+                    assert_eq!(mn[i / 16].to_bits(), v.to_bits());
+                }
+                assert_eq!(q.last(), Some(&42));
+                assert_eq!(s.last(), Some(&9.0));
+                assert_eq!(mn.last(), Some(&9.0));
             }
         }
     }
