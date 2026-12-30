@@ -368,6 +368,11 @@ inline float lq_e4m3(uint b) {
 }
 constant float LQ_E2M1[16] = { 0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f, -0.f, -.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f };
 
+inline float4 lq_nv4(uint v) {
+    return float4(LQ_E2M1[v & 15u], LQ_E2M1[(v >> 4) & 15u],
+                  LQ_E2M1[(v >> 8) & 15u], LQ_E2M1[(v >> 12) & 15u]);
+}
+
 // The SIMD-group's dot product of an nvfp4r row (`q`: n / 2 code bytes, `bs`: n / 16 scales) with x.
 inline float lq_dot_nv(device const uchar* q, device const uchar* bs, uint n, float outer, device const float* x, uint lane) {
     float acc = 0.f;
@@ -375,11 +380,23 @@ inline float lq_dot_nv(device const uchar* q, device const uchar* bs, uint n, fl
     for (uint g = lane; g < n / 8u; g += 32u) {
         uint v = uint(lq_rd(rw.w, rw.boff, 32u * g, n * 4u));
         device const float4* x4 = (device const float4*)(x + 8u * g);
-        float4 a = float4(LQ_E2M1[v & 15u], LQ_E2M1[(v >> 4) & 15u], LQ_E2M1[(v >> 8) & 15u], LQ_E2M1[(v >> 12) & 15u]);
-        float4 b = float4(LQ_E2M1[(v >> 16) & 15u], LQ_E2M1[(v >> 20) & 15u], LQ_E2M1[(v >> 24) & 15u], LQ_E2M1[v >> 28]);
+        float4 a = lq_nv4(v), b = lq_nv4(v >> 16);
         acc += (dot(a, x4[0]) + dot(b, x4[1])) * (lq_e4m3(bs[g / 2u]) * outer);
     }
     return simd_sum(acc);
+}
+
+inline void lq_nv_fold(device const uchar* signs, device const float* x, device float* xn) {
+    float v[16];
+    for (uint i = 0; i < 16u; i++) v[i] = x[i] * lq_sign8(signs, i);
+    for (uint hh = 1; hh < 16u; hh *= 2u)
+        for (uint i = 0; i < 8u; i++) {
+            uint a = (i / hh) * 2u * hh + i % hh;
+            float u = v[a], w = v[a + hh];
+            v[a] = u + w;
+            v[a + hh] = u - w;
+        }
+    for (uint i = 0; i < 16u; i++) xn[i] = v[i] * 0.25f;
 }
 
 // The gate/up inputs of the slots whose gate/up side is nvfp4r: x rotated per block of 16 with the
@@ -389,16 +406,18 @@ kernel void lq_xnv(device const XD* xt [[buffer(0)]], device const float* x [[bu
     uint s = tg.y, b = tg.x * 64u + tid, h = p.n_in;
     device const XD& e = xt[s];
     if (e.gk != LQ_NV || b >= h / 16u) return;
-    float v[16];
-    for (uint i = 0; i < 16u; i++) v[i] = x[16u * b + i] * lq_sign8(e.gsi, i);
-    for (uint hh = 1; hh < 16u; hh *= 2u)
-        for (uint i = 0; i < 8u; i++) {
-            uint a = (i / hh) * 2u * hh + i % hh;
-            float u = v[a], w = v[a + hh];
-            v[a] = u + w;
-            v[a + hh] = u - w;
-        }
-    for (uint i = 0; i < 16u; i++) xn[s * h + 16u * b + i] = v[i] * 0.25f;
+    lq_nv_fold(e.gsi, x + 16u * b, xn + s * h + 16u * b);
+}
+
+// A prompt can use the same token with several experts and different
+// block signs. Write one rotated row per (expert, token) pair.
+kernel void lq_pnv_fold(device const XD* xt [[buffer(0)]], device const float* x [[buffer(1)]], device float* xn [[buffer(2)]],
+                        constant XP& p [[buffer(3)]], device const uint* ptok [[buffer(4)]],
+                        uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    uint s = tg.y, b = tg.x * 64u + tid, h = p.n_in;
+    device const XD& e = xt[s];
+    if (e.gk != LQ_NV || b >= h / 16u) return;
+    lq_nv_fold(e.gsi, x + (ulong)ptok[s] * h + 16u * b, xn + (ulong)s * h + 16u * b);
 }
 
 // A float / half at any address (the parts of an expert's entry need not be aligned).
@@ -737,6 +756,7 @@ kernel void lq_pgemm(device const XD* xd [[buffer(0)]], device const float* tabs
     const uint p0 = tiles[2 * tg.y], cnt = tiles[2 * tg.y + 1];
     device const XD& e = xd[p0];
     const uint k = p.side == 0u ? e.gk : e.dk;
+    if (k == LQ_NV) return;
     device const uchar* q = p.side == 0u ? e.gq : e.dq;
     device const uchar* scl = p.side == 0u ? e.gs : e.ds;
     device const float* tab = tabs + (p.side == 0u ? e.gt : e.dt);
@@ -767,6 +787,42 @@ kernel void lq_pgemm(device const XD* xd [[buffer(0)]], device const float* tabs
         for (uint c = 0; c < 8u; c++) {
             float d = simd_sum(acc[c]);
             if (lane == 0u && c < cnt) out[(ulong)(p0 + c) * p.n_out + r] = d * s;
+        }
+    }
+}
+
+// Both nvfp4r projections read rotated inputs by pair. One decode
+// serves up to eight tokens. Scale each group of eight as in lq_dot_nv.
+kernel void lq_pnv(device const XD* xd [[buffer(0)]], device const float* x [[buffer(1)]], device float* out [[buffer(2)]],
+                   constant PG& p [[buffer(3)]], device const uint* tiles [[buffer(4)]],
+                   uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                   uint lane [[thread_index_in_simdgroup]]) {
+    const uint p0 = tiles[2 * tg.y], cnt = tiles[2 * tg.y + 1];
+    device const XD& e = xd[p0];
+    if ((p.side == 0u ? e.gk : e.dk) != LQ_NV) return;
+    device const uchar* q = p.side == 0u ? e.gq : e.dq;
+    device const uchar* scl = p.side == 0u ? e.gs : e.ds;
+    float outer = lq_f32u(p.side == 0u ? e.gso : e.dso);
+    const uint n = p.n_in;
+    for (uint j = 0; j < 4u; j++) {
+        uint r = (tg.x * OX_SG + sg) * 4u + j;
+        if (r >= p.n_out) break;
+        LqRow rw = lq_row(q + (ulong)r * (n / 2u));
+        device const uchar* bs = scl + (ulong)r * (n / 16u);
+        float acc[8] = {};
+        for (uint g = lane; g < n / 8u; g += 32u) {
+            uint v = uint(lq_rd(rw.w, rw.boff, 32u * g, n * 4u));
+            float4 a = lq_nv4(v), b = lq_nv4(v >> 16);
+            float scale = lq_e4m3(bs[g / 2u]) * outer;
+            for (uint c = 0; c < 8u; c++) {
+                if (c >= cnt) break;
+                device const float* t = x + (ulong)(p0 + c) * n + 8u * g;
+                acc[c] += (dot(a, lq_ld4(t)) + dot(b, lq_ld4(t + 4u))) * scale;
+            }
+        }
+        for (uint c = 0; c < 8u; c++) {
+            float d = simd_sum(acc[c]);
+            if (lane == 0u && c < cnt) out[(ulong)(p0 + c) * p.n_out + r] = d;
         }
     }
 }

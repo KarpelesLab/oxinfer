@@ -1006,6 +1006,8 @@ fn tiny_pack_gpu_check(dev: &str) {
     }
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
+        // The tiny pack has a hot nvfp4r gate/up and a cold nvfp4r down.
+        assert_eq!(crate::metal::lamq::NV_PROMPT_SIDES.load(std::sync::atomic::Ordering::Relaxed), 3);
         // With the cold weights in one shared buffer, the device selects
         // the descriptors. Demand loading and the resident path must sum
         // experts in the same order, including nvfp4r and table codes.

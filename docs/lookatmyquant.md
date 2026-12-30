@@ -168,7 +168,12 @@ expert, each expert's codes decoded once for up to 8 of its tokens, the plan's t
 kernels per pair, each token's sum in ascending expert order, in batches of experts the cache
 holds (the cold ones read into it first); the rest of the pass is the CPU path with its dense
 GEMMs on Metal. Its arena grows with the chunk (about 35 MB for 256 tokens, 135 MB for 1024).
-`OXINFER_LAMQ_GPU_PROMPT=0` keeps the experts on the CPU; nvfp4r experts always are.
+Each projection can mix table codes and nvfp4r. For an nvfp4r gate/up
+matrix, each token uses that expert's own block signs in the 16-value
+input transform. These rotated rows share space with the later down
+outputs. The grouped matvec decodes each block once for up to eight
+tokens. The tiny split pack tests both projections, including a cold
+nvfp4r down matrix. `OXINFER_LAMQ_GPU_PROMPT=0` keeps prompt experts on the CPU.
 
 Against the CPU path on the same Mac (`OXINFER_GPU_DECODE_CHECK=1`: every step also run on the
 CPU from the same state; the story prompt, 24 steps): the same argmax at every step, KL at most

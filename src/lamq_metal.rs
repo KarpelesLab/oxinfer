@@ -57,6 +57,8 @@ struct Pipes {
     hca2: Id,
     /// The prompt passes' experts (`lq_pgemm`, `lq_pcomb`).
     pgemm: Id,
+    pnv_fold: Id,
+    pnv: Id,
     pcomb: Id,
 }
 unsafe impl Send for Pipes {}
@@ -117,6 +119,8 @@ fn compile(be: &MetalBackend) -> Option<Pipes> {
         hca1: pipe(c"lq_hca1")?,
         hca2: pipe(c"lq_hca2")?,
         pgemm: pipe(c"lq_pgemm")?,
+        pnv_fold: pipe(c"lq_pnv_fold")?,
+        pnv: pipe(c"lq_pnv")?,
         pcomb: pipe(c"lq_pcomb")?,
     })
 }
@@ -3682,7 +3686,7 @@ static PROMPTS: Mutex<Vec<PromptEntry>> = Mutex::new(Vec::new());
 /// `y`, on the device of the decode plan of the model `ex` belongs to: the pairs of (expert,
 /// token) grouped by expert, the experts' codes decoded once for up to 8 of their tokens, in
 /// batches of experts the cold-expert cache holds (the cold ones read into it first). False
-/// (nothing changed) where the plan cannot (no plan yet, an nvfp4r expert, a device failure).
+/// (nothing changed) where the plan cannot (no plan yet, a device failure).
 pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usize, f32)>], y: &mut [f32]) -> bool {
     let reg = PROMPTS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(ent) = reg.iter().find(|e| e.experts == ex) else {
@@ -3705,9 +3709,6 @@ pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usiz
         }
     }
     let used: Vec<usize> = (0..ne).filter(|&e| !by[e].is_empty()).collect();
-    if used.iter().any(|&e| lx.kinds[e].contains(&300)) {
-        return false;
-    }
     let mut cache = core.cache.lock().unwrap_or_else(|e| e.into_inner());
     let slots = cache.as_ref().map_or(0, |c| c.slots.len());
     // Batches of experts, in ascending order, with at most a cache's worth of cold ones.
@@ -3868,16 +3869,48 @@ pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usiz
                 e.dispatch((t, 1), e.fit((h / 2).min(1024), 32));
                 e.barrier();
             }
-            e.pipe(pipes.pgemm);
-            e.buf(arena, xdo, 0);
-            e.buf(core.tables, 0, 1);
-            e.buf(arena, xro, 2);
-            e.buf(arena, go, 3);
-            wv(&e, &[(2 * mi) as u32, h as u32, 0, 0], 4);
-            e.buf(arena, tlo, 5);
-            e.buf(arena, pto, 6);
-            e.dispatch(((2 * mi).div_ceil(32), nt), 256);
-            e.barrier();
+            // The two formats use disjoint output rows and the same
+            // tiles. The gate/up's per-pair rotation for nvfp4r can use
+            // the down-output area until the next projection starts.
+            let project = |side: usize, n_out: usize, n_in: usize, input: usize, output: usize| {
+                let params = [n_out as u32, n_in as u32, side as u32, side as u32];
+                let grid = (n_out.div_ceil(32), nt);
+                if batch.iter().any(|&id| lx.kinds[id][side] != 300) {
+                    e.pipe(pipes.pgemm);
+                    e.buf(arena, xdo, 0);
+                    e.buf(core.tables, 0, 1);
+                    e.buf(arena, input, 2);
+                    e.buf(arena, output, 3);
+                    wv(&e, &params, 4);
+                    e.buf(arena, tlo, 5);
+                    e.buf(arena, pto, 6);
+                    e.dispatch(grid, 256);
+                }
+                if batch.iter().any(|&id| lx.kinds[id][side] == 300) {
+                    let rotated = if side == 0 {
+                        e.pipe(pipes.pnv_fold);
+                        e.buf(arena, xdo, 0);
+                        e.buf(arena, xo, 1);
+                        e.buf(arena, dout, 2);
+                        wv(&e, &pr(n_out, n_in), 3);
+                        e.buf(arena, pto, 4);
+                        e.dispatch(((h / 16).div_ceil(64), np), 64);
+                        e.barrier();
+                        dout
+                    } else {
+                        input
+                    };
+                    e.pipe(pipes.pnv);
+                    e.buf(arena, xdo, 0);
+                    e.buf(arena, rotated, 1);
+                    e.buf(arena, output, 2);
+                    wv(&e, &params, 3);
+                    e.buf(arena, tlo, 4);
+                    e.dispatch(grid, 256);
+                }
+                e.barrier();
+            };
+            project(0, 2 * mi, h, xro, go);
             e.pipe(pipes.xmid);
             e.buf(arena, xdo, 0);
             e.buf(arena, go, 1);
@@ -3885,16 +3918,7 @@ pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usiz
             wv(&e, &pr(mi, 2 * mi), 3);
             e.dispatch((np, 1), e.fit(mi.min(1024), 32));
             e.barrier();
-            e.pipe(pipes.pgemm);
-            e.buf(arena, xdo, 0);
-            e.buf(core.tables, 0, 1);
-            e.buf(arena, ao, 2);
-            e.buf(arena, dout, 3);
-            wv(&e, &[h as u32, mi as u32, 1, 1], 4);
-            e.buf(arena, tlo, 5);
-            e.buf(arena, pto, 6);
-            e.dispatch((h.div_ceil(32), nt), 256);
-            e.barrier();
+            project(1, h, mi, ao, dout);
             e.pipe(pipes.xunf);
             e.buf(arena, xdo, 0);
             e.buf(arena, dout, 1);
@@ -3926,8 +3950,17 @@ pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usiz
         *o += *v;
     }
     super::decode::pass_ran(&mut y[..t * h]);
+    #[cfg(test)]
+    for side in 0..2 {
+        if used.iter().any(|&id| lx.kinds[id][side] == 300) {
+            NV_PROMPT_SIDES.fetch_or(1 << side, Ordering::Relaxed);
+        }
+    }
     true
 }
+
+#[cfg(test)]
+pub(crate) static NV_PROMPT_SIDES: AtomicUsize = AtomicUsize::new(0);
 
 /// The device addresses of a cold expert's parts in cache slot `sl`.
 fn cold_addrs(c: &ColdCache, sl: usize, cd: &crate::lamq::ColdDesc) -> [u64; 8] {
