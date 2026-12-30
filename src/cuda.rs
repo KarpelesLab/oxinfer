@@ -6432,7 +6432,7 @@ mod tests {
     /// The backend, or None without an NVIDIA GPU. With one, only a missing NVRTC (a driver without
     /// the toolkit) may skip: a kernel that fails to compile or load must fail the tests, since
     /// the backend would otherwise never run anywhere.
-    fn backend() -> Option<CudaBackend> {
+    pub(super) fn backend() -> Option<CudaBackend> {
         let plat = crate::platform::detect();
         let g = plat.gpus.iter().find(|g| g.kind == crate::platform::GpuKind::Cuda)?;
         match CudaBackend::new(g.index) {

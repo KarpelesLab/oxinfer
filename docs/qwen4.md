@@ -572,6 +572,16 @@ integer GEMMs. Against the original 2123 MiB plan, all 21680 hidden
 rows, each chunk's last-token logits and 12 decode steps matched bit
 for bit on the Spark, including calls split at positions 2051 and 2054.
 
+For the four 128-wide indexer heads, groups of 16 queries now share
+64 pooled keys. Each lane accumulates two scores in the same order
+as before. The score kernel alone for 2048 queries at context 4096
+took 2.14 → 0.61 ms on the Spark, and at context 8192 on an RTX 5080
+it took 2.41 → 0.68 ms (full rotary heads). On the Spark, nine
+consecutive 2048-token steps starting after token 2054 went from
+1758 and 1742 to 1851 and 1852 tok/s on the IQ2_S model (two runs
+each, alternating order). Hidden rows and chunk-end logits also
+matched through 65536 tokens in a separate comparison.
+
 RTX PRO 6000 Blackwell (96 GB) in a 192-thread machine with 251 GB, UD-Q4_K_M, shared with other
 jobs (load averages 45 to 80 during the runs, so the figures move by up to a third between runs).
 Decoding, 128 tokens, greedy, prompt lookup off, two runs each:

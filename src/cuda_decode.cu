@@ -2252,6 +2252,85 @@ extern "C" __global__ void dqsa_score_t(const float* q, const float* vc, const f
     dqsa_score_body(q + t * qs, vc, w, sc + t * ss, cs + t * css, sp + 4 * t, p);
 }
 
+// Qwen4's four indexer heads of 128. Sixteen queries share 64
+// transposed pooled keys. Each warp normalizes its own query and each
+// lane keeps the eight ordered partial sums for two of the keys.
+extern "C" __global__ void dqsa_score_tile(const float* q, const float* vc, const float* w, float* sc, const float* cs,
+                                           const unsigned int* sp, DQS p, unsigned int qs, unsigned int ss,
+                                           unsigned int css, unsigned int t) {
+    constexpr int T = 16, M = 2, B = 32 * M;
+    __shared__ float keys[128][B + 1];
+    __shared__ float qn[T][128];
+    const unsigned int b0 = blockIdx.x * B, j0 = blockIdx.y * T;
+    const unsigned int last = j0 + T <= t ? j0 + T - 1 : t - 1;
+    const unsigned int lim = (sp[4 * last] + 1) / p.r;
+    if (lim <= p.top || b0 >= lim) return;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+#pragma unroll
+    for (int r = warp; r < B; r += T) {
+#pragma unroll
+        for (int a = lane; a < 128; a += 32) {
+            keys[a][r] = b0 + r < lim ? vc[((size_t)(b0 + r + 1) * p.r - 1) * 128 + a] : 0.f;
+        }
+    }
+    __syncthreads();
+    unsigned int j = j0 + warp;
+    if (j >= t) return;
+    unsigned int nb = (sp[j * 4] + 1) / p.r;
+    if (nb <= p.top || b0 >= nb) return;
+    q += (size_t)j * qs;
+    cs += (size_t)j * css;
+    const unsigned int hr = p.half_rot;
+    float s[M] = {};
+#pragma unroll
+    for (int h = 0; h < 4; h++) {
+        const float* x = q + h * 128;
+        float sum = 0.f;
+#pragma unroll
+        for (int a = lane; a < 128; a += 32)
+            sum += x[a] * x[a];
+        float norm = rsqrtf(warp_sum(sum) / 128.f + p.eps);
+        __syncwarp();
+#pragma unroll
+        for (unsigned int a = lane; a < 128; a += 32) {
+            float v = (x[a] * norm) * w[a];
+            if (a < 2 * hr) {
+                unsigned int e = a < hr ? a : a - hr;
+                float co = cs[e], si = cs[hr + e];
+                float x1 = (x[e] * norm) * w[e], x2 = (x[e + hr] * norm) * w[e + hr];
+                v = a < hr ? x1 * co - x2 * si : x2 * co + x1 * si;
+            }
+            qn[warp][a] = v;
+        }
+        __syncwarp();
+        float acc[M][8] = {};
+#pragma unroll
+        for (int a = 0; a < 128; a += 8) {
+#pragma unroll
+            for (int l = 0; l < 8; l++) {
+                float v = qn[warp][a + l];
+#pragma unroll
+                for (int m = 0; m < M; m++) {
+                    acc[m][l] = __fadd_rn(acc[m][l], __fmul_rn(v, keys[a + l][m * 32 + lane]));
+                }
+            }
+        }
+#pragma unroll
+        for (int m = 0; m < M; m++) {
+            float dot = 0.f;
+#pragma unroll
+            for (int l = 0; l < 8; l++)
+                dot = __fadd_rn(dot, acc[m][l]);
+            s[m] = __fadd_rn(s[m], fmaxf(dot, 0.f));
+        }
+    }
+#pragma unroll
+    for (int m = 0; m < M; m++) {
+        unsigned int b = b0 + m * 32 + lane;
+        if (b < nb) sc[(size_t)j * ss + b] = s[m] * p.scale;
+    }
+}
+
 // Order-preserving key of a score (-0 as +0: the CPU path's comparison has them equal).
 __device__ __forceinline__ unsigned int qsa_order(float s) {
     unsigned int b = __float_as_uint(s);

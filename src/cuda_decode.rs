@@ -342,6 +342,71 @@ struct QselP {
 
 type F = *mut c_void;
 
+/// Straddle the first sparse query with padded strides, a partial group of queries,
+/// a partial tile of keys, and both full and partial rotary heads. Compare even
+/// the untouched rows and padding to catch a write past a query's complete keys.
+#[test]
+fn qsa_tiled_scores_match_individual_queries() {
+    let Some(be) = super::tests::backend() else { return };
+    let (qs, ss, css, t, end) = (640u32, 576u32, 144u32, 53u32, 2093u32);
+    let upload = |data: &[u32]| be.upload_bytes(data.as_ptr().cast(), std::mem::size_of_val(data)).unwrap();
+    let mut seed = 12345u32;
+    let mut random = |n: u32| {
+        upload(
+            &(0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (seed as i32 as f32 / 2147483648.0).to_bits()
+                })
+                .collect::<Vec<_>>(),
+        )
+    };
+    let (q, vc, w, cs) = (random(t * qs), random(end * 128), random(128), random(t * css));
+    let sp = upload(&(end - t..end).flat_map(|i| [i, 0, 0, 0]).collect::<Vec<_>>());
+    for half_rot in [16, 64] {
+        let p = QselP {
+            nh: 4,
+            d: 128,
+            half_rot,
+            r: 4,
+            top: 512,
+            eps: 1e-6,
+            scale: 0.089,
+            _p: 0,
+        };
+        let run = |tiled: bool| {
+            let mut out = vec![u32::MAX; (ss * t) as usize];
+            let sc = upload(&out);
+            if tiled {
+                let f = be.func("dqsa_score_tile").unwrap();
+                assert!(be.launch(
+                    f,
+                    (ss / 64, t.div_ceil(16)),
+                    512,
+                    &mut args![q, vc, w, sc, cs, sp, p, qs, ss, css, t]
+                ));
+            } else {
+                let f = be.func("dqsa_score_t").unwrap();
+                assert!(be.launch(f, (ss.div_ceil(256), t), 256, &mut args![q, vc, w, sc, cs, sp, p, qs, ss, css]));
+            }
+            // SAFETY: sc is the device copy of the same buffer, still live.
+            assert_eq!(unsafe { be.cu.cuMemcpyDtoH_v2(out.as_mut_ptr().cast(), sc, out.len() * 4) }, 0);
+            super::mem_free(&be.cu, sc);
+            out
+        };
+        let expected = run(false);
+        let got = run(true);
+        assert_eq!(got[0], u32::MAX);
+        assert_ne!(got[((t - 1) * ss) as usize], u32::MAX);
+        for (i, (a, b)) in got.iter().zip(&expected).enumerate() {
+            assert_eq!(a, b, "score {i}, half_rot {half_rot}");
+        }
+    }
+    for addr in [q, vc, w, cs, sp] {
+        super::mem_free(&be.cu, addr);
+    }
+}
+
 /// Rows a warp of the affine Q4 sweeps (`Q4AT_ROWS` in `cuda_decode.cu`).
 const Q4AT_ROWS: u32 = 2;
 
@@ -1633,6 +1698,7 @@ struct PfFuncs {
     /// the n-gram gate (`dple_gate_t`).
     qkey: F,
     qscore: F,
+    qscore_tile: F,
     qtopk: F,
     ple: F,
     /// Gemma's sandwich-norm residual steps for every token at once (`dadd_norm_t`), and norms
@@ -6214,6 +6280,7 @@ impl CudaBackend {
                     topk: self.func("dtopk_t")?,
                     qkey: self.func("dqsa_key_t")?,
                     qscore: self.func("dqsa_score_t")?,
+                    qscore_tile: self.func("dqsa_score_tile")?,
                     qtopk: self.func("dqsa_topk_t")?,
                     ple: self.func("dple_gate_t")?,
                     add_norm: self.func("dadd_norm_t")?,
@@ -8080,8 +8147,18 @@ impl CudaPlan<'_> {
                 (0..t).step_by(rows).all(|j| {
                     let count = rows.min(t - j) as u32;
                     let (qa, ca, sp, la) = (q.at(j), cs.at(j), self.sp + (16 * j) as u64, sel.at(j));
-                    be.launch(pf.qscore, (grid, count), 256, &mut args![qa, vc, wa, sa, ca, sp, p, qs, ss, css])
-                        && be.launch(pf.qtopk, (count, 1), 1024, &mut args![sa, la, sp, top, r, ss, ls])
+                    let ok = if p.nh == 4 && p.d == 128 && count >= 32 {
+                        let keys = ss / 64;
+                        be.launch(
+                            pf.qscore_tile,
+                            (keys, count.div_ceil(16)),
+                            512,
+                            &mut args![qa, vc, wa, sa, ca, sp, p, qs, ss, css, count],
+                        )
+                    } else {
+                        be.launch(pf.qscore, (grid, count), 256, &mut args![qa, vc, wa, sa, ca, sp, p, qs, ss, css])
+                    };
+                    ok && be.launch(pf.qtopk, (count, 1), 1024, &mut args![sa, la, sp, top, r, ss, ls])
                 })
             }
             COp::PleGate { k, q, v, out, n, hc, .. } => {
