@@ -246,6 +246,18 @@ top-five log probabilities matched bit for bit at all five budgets.
 | 6,144 | 4,884 | 6,689 | 10.63 | 7.49 |
 | 8,192 | 6,512 | 8,895 | 8.03 | 7.46 |
 
+### Hadamard transforms on Metal
+
+Compiling separate one-, two- and three-stage butterfly passes keeps the
+intermediate values in registers. Each pass still uses the original
+addition order and one threadgroup barrier. On the M3 Ultra with the
+stock router, decoding went from 28.2 to 31.1 tok/s with the 256 MiB
+cache and from 50.8 to 59.9 with `--gpu-cache-mb all`. These are medians
+of four runs per setting in opposite build order, each with 96 greedy
+tokens after the first 128 tokens of `tools/bench/corpus.txt`. Both cache
+settings matched the earlier top-five log probabilities bit for bit over
+32 steps after the 128- and 512-token prompts.
+
 ## Decoding on CUDA
 
 `src/lamq_cuda.rs` runs the same one-token graph with kernels of its own (`src/lamq_cuda.cu`:

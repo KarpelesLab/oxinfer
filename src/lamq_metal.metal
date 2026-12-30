@@ -125,29 +125,38 @@ inline float lq_dot(uint k, device const uchar* q, uint rb, uint n, TT tab, XT x
 // Three of the transform's stages (bits b .. b + r - 1 of the index, r <= 3) a pass: each
 // thread takes groups of 2^r values 2^b apart and does their stages in registers in the same
 // ascending order (the same arithmetic as one stage a barrier, a third of the barriers).
-inline void lq_fwht_blocks(threadgroup float* v, uint n, uint block, uint tid, uint nt) {
-    uint lb = 0;
-    while ((1u << lb) < block) lb++;
-    for (uint b = 0; b < lb; b += 3u) {
-        uint r = min(3u, lb - b), m = 1u << r;
-        uint lo = (1u << b) - 1u;
-        for (uint gi = tid; gi < n >> r; gi += nt) {
-            uint base = ((gi >> b) << (b + r)) | (gi & lo);
-            float t[8];
-            for (uint j = 0; j < m; j++) t[j] = v[base + (j << b)];
-            for (uint h = 1; h < m; h *= 2u) {
-                for (uint j = 0; j < m; j++) {
-                    if ((j & h) == 0u) {
-                        float u = t[j], w = t[j + h];
-                        t[j] = u + w;
-                        t[j + h] = u - w;
-                    }
+// A fixed trip count lets the compiler keep the butterflies in registers.
+template<uint R>
+inline void lq_pass(threadgroup float* v, uint n, uint b, uint tid, uint nt) {
+    constexpr uint m = 1u << R;
+    uint lo = (1u << b) - 1u;
+    for (uint gi = tid; gi < n >> R; gi += nt) {
+        uint base = ((gi >> b) << (b + R)) | (gi & lo);
+        float t[m];
+        #pragma unroll
+        for (uint j = 0; j < m; j++) t[j] = v[base + (j << b)];
+        #pragma unroll
+        for (uint h = 1; h < m; h *= 2u) {
+            #pragma unroll
+            for (uint j = 0; j < m; j++) {
+                if ((j & h) == 0u) {
+                    float u = t[j], w = t[j + h];
+                    t[j] = u + w;
+                    t[j + h] = u - w;
                 }
             }
-            for (uint j = 0; j < m; j++) v[base + (j << b)] = t[j];
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint j = 0; j < m; j++) v[base + (j << b)] = t[j];
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+inline void lq_fwht_blocks(threadgroup float* v, uint n, uint block, uint tid, uint nt) {
+    uint lb = ctz(max(block, 1u));
+    uint b = 0;
+    for (; b + 3u <= lb; b += 3u) lq_pass<3>(v, n, b, tid, nt);
+    if (lb - b == 2u) lq_pass<2>(v, n, b, tid, nt);
+    if (lb - b == 1u) lq_pass<1>(v, n, b, tid, nt);
 }
 inline void lq_fwht(threadgroup float* v, uint n, uint tid, uint nt) { lq_fwht_blocks(v, n, n, tid, nt); }
 
