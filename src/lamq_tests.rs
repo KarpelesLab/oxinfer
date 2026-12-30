@@ -1188,3 +1188,26 @@ fn cold_cache_preserves_repeated_routes_in_a_small_budget() {
     drop(files);
     std::fs::remove_dir_all(base).ok();
 }
+
+#[test]
+fn cold_cache_recycles_after_the_last_reader_and_discards_failed_batches() {
+    let base = crate::testdir::path("lamq-recycle");
+    let split = base.join("split");
+    write_tiny_pack(&split, &base.join("twin"), true);
+    let files = ModelFiles::open(&split, false).unwrap();
+    let cold = files.lamq().unwrap().cold().unwrap();
+    cold.cache.lock().unwrap().budget = 1;
+    let first = cold.get_many(0, &[(2, 1), (3, 64)], 64).unwrap();
+    assert!(cold.free.lock().unwrap().is_empty());
+    let another = first.clone();
+    cold.recycle(first);
+    assert!(cold.free.lock().unwrap().is_empty());
+    cold.recycle(another);
+    assert_eq!(cold.free.lock().unwrap().len(), 1);
+    let before = cold.stats().cached_bytes;
+    assert!(cold.get_many(1, &[(2, 1), (usize::MAX, 1)], 1).is_err());
+    assert_eq!(cold.stats().cached_bytes, before);
+    assert_eq!(cold.cache.lock().unwrap().map.len(), 1);
+    drop(files);
+    std::fs::remove_dir_all(base).ok();
+}

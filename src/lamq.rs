@@ -1555,21 +1555,6 @@ pub(crate) struct ColdDesc {
     pub x: XDesc,
 }
 
-/// An expert held for a pass.
-enum Held<'s, 'a> {
-    Hot(&'s ExpertW<'a>),
-    Cold(Arc<ExpertW<'static>>),
-}
-
-impl<'a> Held<'_, 'a> {
-    fn get(&self) -> &ExpertW<'_> {
-        match self {
-            Held::Hot(e) => e,
-            Held::Cold(e) => e,
-        }
-    }
-}
-
 /// `y = W x` for each expert of a stage, all in one parallel region of the decode kernel (each
 /// row decoded once for all the expert's tokens). `xs[i]` (`[n_i, n_in]`) and `ys[i]` (`[n_i,
 /// n_out]`) are expert `i`'s input and output.
@@ -1629,14 +1614,13 @@ impl Experts<'_> {
                 .unwrap_or_else(|e| panic!("layer {}: cold experts: {e:#}", self.layer)),
             _ => Vec::new(),
         };
-        let held: Vec<Held> = used
+        // Both lists are sorted by expert. The pass owns each fetched
+        // reference until the last projection, even on immediate eviction.
+        let mut cold_weights = fetched.iter();
+        let ws: Vec<&ExpertW> = used
             .iter()
-            .map(|&e| match &self.hot[e] {
-                Some(w) => Held::Hot(w),
-                None => Held::Cold(fetched[cold.binary_search_by_key(&e, |&(id, _)| id).unwrap()].clone()),
-            })
+            .map(|&e| self.hot[e].as_ref().unwrap_or_else(|| cold_weights.next().unwrap().as_ref()))
             .collect();
-        let ws: Vec<&ExpertW> = held.iter().map(Held::get).collect();
         let ns: Vec<usize> = toks.iter().map(Vec::len).collect();
         // The gate/up input, rotated once; each expert's rows of it.
         let mut xr = vec![0f32; t * h];
@@ -1711,6 +1695,9 @@ impl Experts<'_> {
             } else {
                 (0..ws.len()).for_each(run);
             }
+        }
+        if !fetched.is_empty() {
+            self.cold.as_ref().unwrap().recycle(fetched);
         }
         // The weighted sum, in the experts' order (the same bits whatever ran in parallel).
         for (tk, di) in toks.iter().zip(&d) {
@@ -2125,36 +2112,52 @@ impl ColdStore {
         } else {
             crate::pool::run(miss.len(), &run);
         }
+        // Keep I/O errors outside the lock. Inserting part of a failed
+        // batch could leave the cache over budget until the next miss.
+        let weights = loaded
+            .into_iter()
+            .map(|w| w.into_inner().unwrap().unwrap().map(Arc::new))
+            .collect::<Result<Vec<_>>>()?;
         let mut evicted = Vec::new();
         {
             let mut cache = self.cache.lock().unwrap();
-            for (j, &(i, priority)) in miss.iter().enumerate() {
-                let w = Arc::new(loaded[j].lock().unwrap().take().unwrap()?);
+            for ((i, priority), w) in miss.into_iter().zip(weights) {
                 cache.insert((l as u32, es[i].0 as u32), priority, w.clone());
                 out[i] = Some(w);
             }
-            // The caller holds this pass's experts through both products.
             while let Some(w) = cache.evict() {
                 evicted.push(w);
             }
         }
-        // Their memory back to the free buffers (when no pass holds them any more).
-        let mut free = self.free.lock().unwrap();
-        for w in evicted {
-            if let Ok(mut w) = Arc::try_unwrap(w)
-                && let Some(b) = w.backing.take()
-                && free.len() < FREE_BUFFERS
-            {
-                free.push(b);
+        self.recycle(evicted);
+        Ok(out.into_iter().map(Option::unwrap).collect())
+    }
+
+    /// A low-priority read may be evicted before its first use. Recycle
+    /// its backing allocation on the last release, by either the cache or
+    /// the pass. No active expert can borrow a returned buffer.
+    fn recycle(&self, experts: Vec<Arc<ExpertW<'static>>>) {
+        let mut buffers = experts.into_iter().filter_map(Arc::into_inner).filter_map(|mut w| w.backing.take());
+        if let Some(buf) = buffers.next() {
+            let mut free = self.free.lock().unwrap();
+            if free.len() < FREE_BUFFERS {
+                free.push(buf);
+                let space = FREE_BUFFERS - free.len();
+                free.extend(buffers.take(space));
             }
         }
-        Ok(out.into_iter().map(Option::unwrap).collect())
     }
 
     /// A buffer of at least `words` 64-bit words: a free one if one is large enough.
     fn buffer(&self, words: usize) -> Box<[u64]> {
         let mut free = self.free.lock().unwrap();
-        if let Some(i) = free.iter().position(|b| b.len() >= words && b.len() <= words + words / 4) {
+        if let Some(i) = free
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.len() >= words && b.len() <= words + words / 4)
+            .min_by_key(|(_, b)| b.len())
+            .map(|(i, _)| i)
+        {
             return free.swap_remove(i);
         }
         drop(free);
