@@ -172,7 +172,12 @@ pub fn write_tiny(dir: &Path, layout: usize, j: Value) -> (NemotronConfig, Value
 /// config is read from, and the folder's `tokenizer.json` when it has one). `four`: every
 /// shape with four sizes, ones after the tensor's own, as some converters write them.
 pub fn write_gguf(dir: &Path, path: &Path, c: &NemotronConfig, four: bool) -> Result<()> {
-    use crate::deepseek4::tiny::{Meta, gguf_bytes};
+    write_gguf_rows(dir, path, c, four, false, false)
+}
+
+/// As write_gguf, optionally padding matrices like a ShimQuant release.
+pub(super) fn write_gguf_rows(dir: &Path, path: &Path, c: &NemotronConfig, four: bool, pad: bool, q8: bool) -> Result<()> {
+    use crate::deepseek4::tiny::{Meta, gguf_bytes_as};
     let files = ModelFiles::open(dir, true)?;
     let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
     // (`shape`: PyTorch's order, the reverse of the file's.)
@@ -267,6 +272,41 @@ pub fn write_gguf(dir: &Path, path: &Path, c: &NemotronConfig, four: bool) -> Re
     // The tokenizer, when the folder has one ([`write_engine_model`]'s byte tokenizer): the
     // model vocabulary by id, the added tokens as control tokens, ids past them unused.
     let mut meta: Vec<(String, Meta)> = meta.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    // Leave K and V unchanged, exercising mixed-width QKV.
+    let projection = |name: &str| {
+        matches!(
+            name.strip_prefix("blk.").and_then(|r| r.split_once('.')).map(|(_, k)| k),
+            Some(
+                "ssm_in.weight"
+                    | "attn_q.weight"
+                    | "ffn_up_exps.weight"
+                    | "ffn_down_exps.weight"
+                    | "ffn_up_shexp.weight"
+                    | "ffn_down_shexp.weight"
+                    | "ffn_up.weight"
+                    | "ffn_down.weight"
+            )
+        )
+    };
+    if pad {
+        for (name, shape, values) in &mut tensors {
+            if !projection(name) {
+                continue;
+            }
+            let w = shape.last_mut().unwrap();
+            meta.push((format!("lattice.pad.orig_ne0.{name}"), u(*w)));
+            let padded = w.next_multiple_of(256);
+            let mut out = Vec::new();
+            for row in values.chunks_exact(*w) {
+                out.extend_from_slice(row);
+                // Deliberately nonzero, so the loader cannot rely on the
+                // quantized tail decoding to exactly zero.
+                out.resize(out.len() + padded - *w, 123.);
+            }
+            *values = out;
+            *w = padded;
+        }
+    }
     if let Ok(b) = std::fs::read(dir.join("tokenizer.json")) {
         let tok: Value = serde_json::from_slice(&b)?;
         let mut tokens: Vec<String> = (0..v).map(|i| format!("<unused{i}>")).collect();
@@ -297,5 +337,8 @@ pub fn write_gguf(dir: &Path, path: &Path, c: &NemotronConfig, four: bool) -> Re
         .iter_mut()
         .map(|(k, v)| (k.as_str(), std::mem::replace(v, Meta::Bool(false))))
         .collect();
-    std::fs::write(path, gguf_bytes(&meta, &tensors)).with_context(|| path.display().to_string())
+    let bytes = gguf_bytes_as(&meta, &tensors, &|name, _| {
+        (q8 && projection(name)).then_some(crate::ggml::GgmlType::Q8_0)
+    });
+    std::fs::write(path, bytes).with_context(|| path.display().to_string())
 }

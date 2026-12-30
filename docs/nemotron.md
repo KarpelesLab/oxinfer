@@ -558,15 +558,31 @@ log probabilities for the chosen token and the top five alternatives.
 
 ### GGUF conversions
 
-The 48 conversions found on the hub on December 20 (13 repositories; headers read, the weights
-left out) were each loaded and run on a prompt: 47 give the checkpoint's 52 blocks and the
-template's 17 prompt tokens. Two things had to be fixed for that: shapes written with four
-sizes (`[1, 1, 131072, 2688]`, as in synthetic0x's two-part BF16 file), and a split
-file whose first part does not hold every block (its later blocks were read as Mamba-2). The
-one that does not load is BoldingBuilds' ShimQuant file: a format of a llama.cpp fork (rows
-padded to a multiple of 256 for the K-quants, the true widths in `lattice.pad.*` keys), which
-llama.cpp itself does not read either; it is refused by name. A GGUF's embedded template
-selects Cascade 3's chat format as the release's does. Jpluethe's Q4_K_M (24.5 GB; 25
+In the December 20 survey of 48 conversions (13 repositories, headers
+only), 47 gave the original 52 blocks and the template's 17 prompt tokens.
+Some write four sizes even for a matrix (`[1, 1, 131072, 2688]` in
+synthetic0x's two-part BF16 file). Others have layers whose tensors are
+all outside the first shard. The loader handles both. The embedded
+template selects Cascade 3's chat format.
+
+**ShimQuant on the CPU.** The remaining layout, BoldingBuilds'
+ShimQuant, now loads too. These files pad matrix rows to complete
+256-weight blocks for K and IQ quants. The loader checks the original
+widths in `lattice.pad.orig_ne0.*`, keeps the quantized matrices as
+stored and adds zeroes to each input row. For example, the residual
+stream still has 2,688 values even where a matrix stores 2,816 columns.
+Only the matrix inputs grow. The device plans require the original
+widths, so this layout runs on the CPU, including with `--stream`.
+
+The Cascade 3 recipeM layout was checked with its real header and
+zero-filled tensor data. With BoldingBuilds' Lightning 30B IQ3_XXS
+ShimQuant weights (12.6 GB), a greedy two-sentence answer about the
+color of the sky matched across a memory-mapped run and a streamed run
+with a 3 GB cache budget (85 prompt and 56 decode tokens). Tests also
+compare a small model before and after padding with nonzero values,
+including Q8_0 experts and simultaneous sessions.
+
+Jpluethe's Q4_K_M (24.5 GB; 25
 matrices in Q8_0, 110 in Q5_0, the experts in Q4_K) ran on its real weights (the tables above
 and below); `:Q4_0-experts-Q8_0` of the same repository is 18.9 GB (its name ends in `Q8_0`:
 ask for it by its whole tag). On a DGX Spark's CUDA device the Q4_K_M file's prompts run on

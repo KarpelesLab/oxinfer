@@ -2182,6 +2182,15 @@ impl ModelFiles {
         })())
     }
 
+    /// Scalar metadata from every shard, including repeated declarations.
+    pub(crate) fn metadata_with_prefix<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = (&'a str, &'a str)> {
+        self.shards
+            .iter()
+            .flat_map(|s| s.metadata.iter())
+            .filter(move |(key, _)| key.starts_with(prefix))
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+    }
+
     pub fn metadata(&self, key: &str) -> Option<&str> {
         self.shards.iter().find_map(|s| s.metadata.get(key).map(|v| v.as_str()))
     }

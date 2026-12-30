@@ -58,15 +58,16 @@
 
 use crate::intervene::{NeuronHook, Target};
 use crate::kernels::*;
-use crate::model::{
-    LayerCache, Lin, Quant, Table, attention, attention_prefill, linear, linear_grouped, linear_multi, load_lin, load_lin_experts,
-};
+use crate::model::{LayerCache, Lin, Quant, Table, attention, attention_prefill, load_lin, load_lin_experts};
+#[path = "nemotron_shim.rs"]
+mod shim;
 use crate::moe::route_sigmoid;
 use crate::prof::{self, Cat};
 use crate::quant::{PageVec, quantize_bf16, quantize_q4};
 use crate::safetensors::ModelFiles;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
+use shim::{linear, linear_grouped, linear_multi};
 use std::path::Path;
 
 #[path = "nemotron_hybrid.rs"]
@@ -292,14 +293,7 @@ impl NemotronConfig {
 /// feed-forward width is MoE (a dense MLP when it has no router), the others are Mamba-2.
 pub(crate) fn gguf_config(h: &crate::gguf::Header) -> Result<Value> {
     let arch = h.arch();
-    // ShimQuant (a llama.cpp fork's files): rows zero-padded to a multiple of 256 so that the
-    // K- and I-quants take them, the row lengths before it under `lattice.pad.orig_ne0.*`.
-    if let Some(k) = h.meta.keys().find(|k| k.starts_with("lattice.pad.")) {
-        bail!(
-            "this GGUF file is a ShimQuant build ({k}): its weights' rows are padded to a multiple of 256, a layout \
-             of that llama.cpp fork which llama.cpp itself does not load either; not supported, use another quant"
-        );
-    }
+    shim::validate(h)?;
     let get = |k: &str| h.get(&format!("{arch}.{k}"));
     let opt = |k: &str| get(k).and_then(crate::gguf::Value::as_u64);
     let need = |k: &str| opt(k).with_context(|| format!("GGUF metadata has no {arch}.{k}"));
@@ -838,6 +832,7 @@ struct Loader<'a, 'c> {
     /// float32 release (nvidia/Nemotron-Labs-Image-30B-A3B, 130 GB) is converted to the
     /// precision asked for instead.
     exact_f32: bool,
+    shim: std::collections::HashMap<String, usize>,
 }
 
 /// Checkpoints up to this size keep their float32 matrices as float32.
@@ -855,6 +850,7 @@ impl<'a> Loader<'a, '_> {
     /// A matrix: GGUF blocks as stored, float32 tensors of a small checkpoint exactly, others
     /// through `load_lin`.
     fn lin(&self, full: &str, n_out: usize, n_in: usize) -> Result<Lin<'a>> {
+        let n_in = self.input_width(full, n_in)?;
         if let Some(info) = self.files.info(full)
             && self.exact_f32
             && info.dtype == "F32"
@@ -902,6 +898,7 @@ impl<'a> Loader<'a, '_> {
     fn experts(&self, ep: &str, kind: &str, n: usize, n_out: usize, n_in: usize) -> Result<Vec<Lin<'a>>> {
         let stacked = format!("{ep}{kind}_proj");
         if stored(self.files, &stacked) {
+            let n_in = self.input_width(&stacked, n_in)?;
             // Stacked float32 experts (a tiny reference checkpoint): exact, one view per expert.
             if let Some(info) = self.files.info(&stacked)
                 && self.exact_f32
@@ -1148,6 +1145,7 @@ impl<'a> NemotronModel<'a> {
             cfg: &cfg,
             quant,
             exact_f32: files.total_bytes() <= EXACT_F32_BYTES,
+            shim: shim::widths(files, cfg.blocks.len())?,
         };
         let (h, v) = (cfg.hidden_size, cfg.vocab_size);
         let embed = Table::load(files, names.embed, v, h, saved_table_quant(files, quant).unwrap_or(quant))?;
@@ -1157,6 +1155,7 @@ impl<'a> NemotronModel<'a> {
         for l in 0..cfg.blocks.len() {
             layers.push(ld.layer(names, l).with_context(|| format!("layer {l}"))?);
         }
+        let padded = !ld.shim.is_empty();
         let mut model = Self {
             cfg,
             quant,
@@ -1173,7 +1172,10 @@ impl<'a> NemotronModel<'a> {
             gpu_plans: Default::default(),
             hybrid: Default::default(),
         };
-        model.host_only = model.device_lacks_room();
+        if padded && crate::gpu::active().is_some() {
+            eprintln!("[device: cpu for this model: ShimQuant input padding requires the CPU kernels]");
+        }
+        model.host_only = padded || model.device_lacks_room();
         Ok(model)
     }
 
@@ -1784,10 +1786,12 @@ impl<'a> NemotronModel<'a> {
             return false;
         }
         let (h, mi, t) = (self.cfg.hidden_size, self.cfg.moe_intermediate_size, routes.len());
+        let up_cols = shim::width(&m.up[0], h);
+        let down_cols = shim::width(&m.down[0], mi);
         let batch = crate::moe::ExpertRows::new(routes);
         let groups = || batch.used.iter().zip(&batch.tokens);
         for (e, rows) in groups() {
-            for (l, n_out, n_in) in [(&m.up[*e], mi, h), (&m.down[*e], h, mi)] {
+            for (l, n_out, n_in) in [(&m.up[*e], mi, up_cols), (&m.down[*e], h, down_cols)] {
                 if l.active_lora().is_some() || !cpu_decode_kernels(l, n_out, n_in, rows.len()) {
                     return false;
                 }
@@ -1796,7 +1800,7 @@ impl<'a> NemotronModel<'a> {
         // Both projections normally run as plain linear()s with the model's dense
         // activation precision. Keep that precision including any caller override.
         let np = act_planes(ActUse::Dense);
-        let (mut xs, inputs) = batch.inputs(quantize_act_n(x, t, h, np));
+        let (mut xs, inputs) = batch.inputs(quantize_act_n(&shim::input(x, h, up_cols), t, up_cols, np));
         let mut a: Vec<_> = batch.tokens.iter().map(|rows| vec![0f32; rows.len() * mi]).collect();
         let mut jobs: Vec<_> = batch
             .used
@@ -1813,7 +1817,7 @@ impl<'a> NemotronModel<'a> {
         for (((e, rows), v), out) in groups().zip(&mut a).zip(&mut outs) {
             relu2(v);
             jobs.push((&m.down[*e], xs.len(), out.as_mut_slice()));
-            xs.push(quantize_act_n(v, rows.len(), mi, np));
+            xs.push(quantize_act_n(&shim::input(v, mi, down_cols), rows.len(), down_cols, np));
         }
         linear_batch_q(&xs, &mut jobs);
         batch.add(&outs, y, h);
@@ -1998,7 +2002,7 @@ impl NemotronModel<'_> {
         layers: std::ops::Range<usize>,
     ) -> Option<crate::gpu::decode::Graph<'s>> {
         let (from, upto) = (layers.start, layers.end.min(self.layers.len()));
-        if from > 0 && from >= self.layers.len() {
+        if self.host_only || (from > 0 && from >= self.layers.len()) {
             return None;
         }
         let first = upto < self.layers.len();
@@ -2986,7 +2990,7 @@ pub(crate) mod tests {
     /// The tiny model as llama.cpp's GGUF file is the model of the checkpoint it was written
     /// from (the names, the shapes and the config from the metadata), also with every shape
     /// written with four sizes, as synthetic0x's BF16 files of Nemotron-Labs Cascade 3; a
-    /// ShimQuant file (rows padded for the K-quants, a llama.cpp fork's) is refused by name.
+    /// bad ShimQuant declaration must fail before loading the matrices.
     #[test]
     fn gguf_files_are_the_checkpoint() {
         crate::pool::init(3);
@@ -3024,7 +3028,58 @@ pub(crate) mod tests {
         h.meta
             .insert("lattice.pad.orig_ne0.blk.0.ssm_in.weight".into(), crate::gguf::Value::U(32));
         let e = gguf_config(&h).unwrap_err().to_string();
-        assert!(e.contains("ShimQuant") && e.contains("not supported"), "{e}");
+        assert!(e.contains("ShimQuant"), "{e}");
+    }
+
+    #[test]
+    fn shimquant_padded_matrices_match_the_original_model() {
+        let dir = crate::testdir::path("nemotron-shim");
+        // Multiples of 32 let us compare the same Q8_0 blocks before
+        // and after padding, including the routed decode kernels.
+        let j = super::tiny::tiny_json(
+            48,
+            json!({
+                "intermediate_size": 96, "moe_intermediate_size": 32, "moe_shared_expert_intermediate_size": 64
+            }),
+        );
+        let cfg = super::tiny::write_tiny(&dir, 0, j).0;
+        let run = |path: &Path, padded: bool| {
+            let cfg = NemotronConfig::load(path).unwrap();
+            let files = ModelFiles::open(path, false).unwrap();
+            let model = NemotronModel::load(cfg, &files, Quant::Bf16).unwrap();
+            if padded {
+                assert!(model.host_only);
+                assert!(model.gpu_graph(false, true).is_none());
+            }
+            let mut a = model.new_session();
+            let mut b = model.new_session();
+            let mut logits = model.forward(&mut a, &[3, 7, 11, 13, 17, 19, 22, 34, 26]);
+            logits.extend(model.forward(&mut b, &[4, 10, 26]));
+            logits.extend(model.forward(&mut a, &[5]));
+            for t in 0..6 {
+                for row in model.forward_batch(&mut [&mut a, &mut b], &[t, 2 * t + 4]) {
+                    logits.extend(row);
+                }
+            }
+            logits
+        };
+        crate::gpu::on_cpu(|| {
+            for (four, q8) in [(true, false), (false, true), (true, true)] {
+                let plain = dir.join(format!("plain-{four}-{q8}.gguf"));
+                super::tiny::write_gguf_rows(&dir, &plain, &cfg, four, false, q8).unwrap();
+                let want = run(&plain, false);
+                let path = dir.join(format!("shim-{four}-{q8}.gguf"));
+                super::tiny::write_gguf_rows(&dir, &path, &cfg, four, true, q8).unwrap();
+                let got = run(&path, true);
+                let d = want.iter().zip(&got).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                assert_eq!(got.len(), want.len());
+                assert!(
+                    d < 2e-4 && got.iter().all(|x| x.is_finite()),
+                    "four dimensions {four}, Q8 {q8}: max logit difference {d}"
+                );
+            }
+        });
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A device that shares the host's memory takes a model when its copy leaves an eighth
