@@ -226,9 +226,19 @@ struct CudaLamqSlot {
     states: Vec<(u64, usize)>,
     /// Position after the last completed step whose recurrent states are still on the device.
     state_pos: Option<usize>,
+    /// A failed download may have changed part of the host's recurrent states.
+    failed: bool,
     cu: Arc<super::Cu>,
     ctx: *mut c_void,
 }
+/// Tell the pack's caller to restore the last checkpoint and replay on the host.
+pub(crate) fn slot_take_failed(s: &mut (dyn std::any::Any + Send + Sync)) -> bool {
+    s.downcast_mut::<CudaLamqSlot>().is_some_and(|m| std::mem::take(&mut m.failed))
+}
+
+#[cfg(test)]
+pub(crate) static FAIL_STATE_DOWNLOAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 unsafe impl Send for CudaLamqSlot {}
 unsafe impl Sync for CudaLamqSlot {}
 impl Drop for CudaLamqSlot {
@@ -295,7 +305,7 @@ impl Drop for LamqPlan {
         let cu = &self.be.cu;
         self.be.bind();
         for &d in &self.owned {
-            unsafe { cu.cuMemFree_v2(d) };
+            super::mem_free(cu, d);
         }
         if let Some(c) = self.cache.lock().unwrap_or_else(|e| e.into_inner()).take() {
             unsafe {
@@ -311,12 +321,24 @@ impl Drop for LamqPlan {
 /// What the build accumulates: host bytes copied up (once per address), the constants.
 struct Build {
     be: &'static CudaBackend,
+    /// Device allocations awaiting transfer to the plan.
+    owned: Vec<u64>,
     /// (host start, host end, device address).
     spans: Vec<(usize, usize, u64)>,
     consts: Vec<u8>,
     seen: HashMap<(usize, usize), usize>,
     tables: Vec<f32>,
     table_at: HashMap<usize, u32>,
+}
+
+impl Drop for Build {
+    fn drop(&mut self) {
+        // A partially uploaded pack may fall back to the CPU or another device.
+        // Keep its allocations here until *all* the plan's buffers are ready.
+        for &d in &self.owned {
+            super::mem_free(&self.be.cu, d);
+        }
+    }
 }
 
 impl Build {
@@ -352,6 +374,7 @@ impl Build {
             return Some(s.2 + (ptr - s.0) as u64);
         }
         let d = self.be.upload_bytes(ptr as *const u8, len)?;
+        self.owned.push(d);
         self.spans.push((ptr, ptr + len, d));
         Some(d)
     }
@@ -562,6 +585,7 @@ fn build(be: &'static CudaBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_>
     let head = m.lamq_head.as_ref().ok_or("not a pack")?;
     let mut bd = Build {
         be,
+        owned: Vec::new(),
         spans: Vec::new(),
         consts: vec![0u8; 16],
         seen: HashMap::new(),
@@ -573,6 +597,7 @@ fn build(be: &'static CudaBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_>
         let d = be
             .upload_bytes(a as *const u8, l)
             .ok_or("the pack's files do not fit in device memory")?;
+        bd.owned.push(d);
         bd.spans.push((a, a + l, d));
     }
     // The arena layout (offsets), its address once allocated.
@@ -624,12 +649,12 @@ fn build(be: &'static CudaBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_>
     if unsafe { be.cu.cuMemAlloc_v2(&mut arena, at.max(256)) } != 0 {
         return Err("no arena".into());
     }
-    let mut owned = vec![arena];
+    bd.owned.push(arena);
     let mut csb = 0u64;
     if unsafe { be.cu.cuMemAlloc_v2(&mut csb, (cs_len * 4).max(256)) } != 0 {
         return Err("no rope buffer".into());
     }
-    owned.push(csb);
+    bd.owned.push(csb);
     let byte = |v: View| arena + (off[v.buf] + v.off * 4) as u64;
     let a_at = |o: usize| arena + o as u64;
     let xs = xs_o.map(a_at);
@@ -860,14 +885,16 @@ fn build(be: &'static CudaBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_>
     }
     // The constants and tables, uploaded; their offsets resolved.
     let consts = be.upload_bytes(bd.consts.as_ptr(), bd.consts.len()).ok_or("no constants")?;
-    owned.push(consts);
-    let tables = be
-        .upload_bytes(bd.tables.as_ptr() as *const u8, (bd.tables.len() * 4).max(4))
-        .ok_or("no tables")?;
-    owned.push(tables);
-    for d in bd.spans.iter().map(|s| s.2) {
-        owned.push(d);
+    bd.owned.push(consts);
+    // A pack with only NVFP4 experts has no lookup tables. Give the kernels
+    // a valid address without reading from the dangling pointer of an empty Vec.
+    if bd.tables.is_empty() {
+        bd.tables.push(0.0);
     }
+    let tables = be
+        .upload_bytes(bd.tables.as_ptr() as *const u8, bd.tables.len() * 4)
+        .ok_or("no tables")?;
+    bd.owned.push(tables);
     let fix = |v: u64| if v & CBIT != 0 { consts + (v & !CBIT) } else { v };
     for op in ops.iter_mut().chain(hops.iter_mut()) {
         if let LOp::K(k) = op {
@@ -979,7 +1006,7 @@ fn build(be: &'static CudaBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_>
     Ok(LamqPlan {
         be,
         id,
-        owned,
+        owned: std::mem::take(&mut bd.owned),
 
         csb,
         cs_len,
@@ -1693,6 +1720,7 @@ impl LamqPlan {
                 kv: vec![(0, 0, 0, 0); self.kv.len()],
                 states: Vec::new(),
                 state_pos: None,
+                failed: false,
                 cu: self.be.cu.clone(),
                 ctx: self.be.ctx,
             }));
@@ -1810,6 +1838,7 @@ impl LamqPlan {
             kv: Vec::new(),
             states: Vec::new(),
             state_pos: None,
+            failed: false,
             cu: self.be.cu.clone(),
             ctx: self.be.ctx,
         };
@@ -1922,12 +1951,19 @@ impl DecodePlan for LamqPlan {
                 let cap = (s.pos + 2 + s.pos / 8).next_multiple_of(256);
                 let (mut k, mut v) = (0u64, 0u64);
                 unsafe {
-                    if cu.cuMemAlloc_v2(&mut k, cap * row * 4) != 0 || cu.cuMemAlloc_v2(&mut v, cap * row * 4) != 0 {
+                    if cu.cuMemAlloc_v2(&mut k, cap * row * 4) != 0 {
+                        return false;
+                    }
+                    if cu.cuMemAlloc_v2(&mut v, cap * row * 4) != 0 {
+                        cu.cuMemFree_v2(k);
                         return false;
                     }
                     if m.0 != 0 {
-                        cu.cuMemcpyDtoD_v2(k, m.0, m.3 * row * 4);
-                        cu.cuMemcpyDtoD_v2(v, m.1, m.3 * row * 4);
+                        if cu.cuMemcpyDtoD_v2(k, m.0, m.3 * row * 4) != 0 || cu.cuMemcpyDtoD_v2(v, m.1, m.3 * row * 4) != 0 {
+                            cu.cuMemFree_v2(k);
+                            cu.cuMemFree_v2(v);
+                            return false;
+                        }
                         cu.cuMemFree_v2(m.0);
                         cu.cuMemFree_v2(m.1);
                     }
@@ -1939,8 +1975,11 @@ impl DecodePlan for LamqPlan {
                 let (hk, hv) = c.rows_f32(m.3, c.len);
                 let at = 4 * (m.3 * row) as u64;
                 unsafe {
-                    cu.cuMemcpyHtoD_v2(m.0 + at, hk.as_ptr() as *const c_void, 4 * hk.len());
-                    cu.cuMemcpyHtoD_v2(m.1 + at, hv.as_ptr() as *const c_void, 4 * hv.len());
+                    if cu.cuMemcpyHtoD_v2(m.0 + at, hk.as_ptr() as *const c_void, 4 * hk.len()) != 0
+                        || cu.cuMemcpyHtoD_v2(m.1 + at, hv.as_ptr() as *const c_void, 4 * hv.len()) != 0
+                    {
+                        return false;
+                    }
                 }
                 m.3 = c.len;
             }
@@ -1976,12 +2015,15 @@ impl DecodePlan for LamqPlan {
             {
                 return false;
             }
-            if s.rope_cs.len() >= self.cs_len && self.cs_len > 0 {
-                cu.cuMemcpyHtoD_v2(self.csb, s.rope_cs.as_ptr() as *const c_void, 4 * self.cs_len);
+            if self.cs_len > 0
+                && (s.rope_cs.len() < self.cs_len
+                    || cu.cuMemcpyHtoD_v2(self.csb, s.rope_cs.as_ptr() as *const c_void, 4 * self.cs_len) != 0)
+            {
+                return false;
             }
             let sv: Vec<f32> = self.strengths.iter().map(|x| x.get()).collect();
-            if !sv.is_empty() {
-                cu.cuMemcpyHtoD_v2(self.strengths_at, sv.as_ptr() as *const c_void, 4 * sv.len());
+            if !sv.is_empty() && cu.cuMemcpyHtoD_v2(self.strengths_at, sv.as_ptr() as *const c_void, 4 * sv.len()) != 0 {
+                return false;
             }
         }
         if let Some(c) = &self.cold
@@ -2038,40 +2080,54 @@ impl DecodePlan for LamqPlan {
         if !ok {
             return false;
         }
-        unsafe {
-            let (o, n) = self.hidden;
-            cu.cuMemcpyDtoH_v2(s.hidden.as_mut_ptr() as *mut c_void, o, 4 * n.min(s.hidden.len()));
-            if let (Some((o, n)), Some(c)) = (self.capture, s.capture) {
-                cu.cuMemcpyDtoH_v2(c.as_mut_ptr() as *mut c_void, o, 4 * n.min(c.len()));
+        let down = |(addr, n): (u64, usize), dst: &mut [f32]| {
+            // SAFETY: the plan owns the device buffer and the copy fits in both slices.
+            unsafe { cu.cuMemcpyDtoH_v2(dst.as_mut_ptr() as *mut c_void, addr, 4 * n.min(dst.len())) == 0 }
+        };
+        if !down(self.hidden, s.hidden)
+            || self.capture.zip(s.capture).is_some_and(|(p, h)| !down(p, h))
+            || s.logits.is_some_and(|l| !down(self.logits, l))
+        {
+            return false;
+        }
+        // Do not append to a single host cache until *all* the rows and states have
+        // arrived. The caller can then retry at the original position.
+        let mut rows = Vec::with_capacity(self.kv.len());
+        for (i, m) in st.kv.iter().enumerate() {
+            let row = self.kv[i].0 * self.kv[i].1;
+            let at = 4 * (s.pos * row) as u64;
+            let (mut k, mut v) = (vec![0f32; row], vec![0f32; row]);
+            if !down((m.0 + at, row), &mut k) || !down((m.1 + at, row), &mut v) {
+                return false;
             }
-            if let Some(l) = s.logits {
-                let (o, n) = self.logits;
-                cu.cuMemcpyDtoH_v2(l.as_mut_ptr() as *mut c_void, o, 4 * n.min(l.len()));
+            rows.push((k, v));
+        }
+        let state_start = trace.then(std::time::Instant::now);
+        // From here on a copy failure may leave a mix of old and new states. The
+        // caller must recover the session rather than reuse those host buffers.
+        st.failed = !s.states.is_empty();
+        for (&d, h) in st.states.iter().zip(s.states.iter_mut()) {
+            if !down(d, h) {
+                return false;
             }
-            let state_start = trace.then(std::time::Instant::now);
-            for (d, h) in st.states.iter().zip(s.states.iter_mut()) {
-                if cu.cuMemcpyDtoH_v2(h.as_mut_ptr() as *mut c_void, d.0, h.len() * 4) != 0 {
-                    return false;
-                }
-            }
-            if let (Some(up), Some(start)) = (state_up, state_start) {
-                eprintln!(
-                    "[lamq cuda recurrent states at {}: {:.1} MB, kept {}, {:.2} ms up, {:.2} ms down]",
-                    s.pos,
-                    self.states.iter().sum::<usize>() as f64 * 4e-6,
-                    kept,
-                    up.as_secs_f64() * 1e3,
-                    start.elapsed().as_secs_f64() * 1e3
-                );
+            #[cfg(test)]
+            if FAIL_STATE_DOWNLOAD.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                h.fill(f32::NAN);
+                return false;
             }
         }
-        for (i, (m, c)) in st.kv.iter_mut().zip(s.kv.iter_mut()).enumerate() {
-            let row = self.kv[i].0 * self.kv[i].1;
-            let (mut k, mut v) = (vec![0f32; row], vec![0f32; row]);
-            unsafe {
-                cu.cuMemcpyDtoH_v2(k.as_mut_ptr() as *mut c_void, m.0 + 4 * (s.pos * row) as u64, 4 * row);
-                cu.cuMemcpyDtoH_v2(v.as_mut_ptr() as *mut c_void, m.1 + 4 * (s.pos * row) as u64, 4 * row);
-            }
+        if let (Some(up), Some(start)) = (state_up, state_start) {
+            eprintln!(
+                "[lamq cuda recurrent states at {}: {:.1} MB, kept {}, {:.2} ms up, {:.2} ms down]",
+                s.pos,
+                self.states.iter().sum::<usize>() as f64 * 4e-6,
+                kept,
+                up.as_secs_f64() * 1e3,
+                start.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        st.failed = false;
+        for ((m, c), (k, v)) in st.kv.iter_mut().zip(s.kv.iter_mut()).zip(rows) {
             c.push(&k, &v, 1);
             c.kept = c.len;
             m.3 = c.len;

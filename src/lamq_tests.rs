@@ -986,6 +986,37 @@ fn tiny_pack_gpu_check(dev: &str) {
         eprintln!("step {i}: max |cpu - {dev}| {d:.2e} (range {range:.2})");
         assert!(d <= 2e-3 * range.max(1.0), "step {i}: logits {d} apart (range {range})");
     }
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))]
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        // Poison the first state after it comes down. The session must be replayed
+        // on the host and its next steps must start from the recovered position.
+        crate::cuda::lamq::FAIL_STATE_DOWNLOAD.store(true, Relaxed);
+        let (recovered, _, on) = run(true, &toks);
+        assert!(on && !crate::cuda::lamq::FAIL_STATE_DOWNLOAD.load(Relaxed));
+        for (i, (c, g)) in cpu.iter().zip(&recovered).enumerate() {
+            let range = c.iter().fold(1f32, |m, v| m.max(v.abs()));
+            assert!(
+                c.iter().zip(g).all(|(p, q)| (p - q).abs() <= 2e-3 * range),
+                "after a partial download at step {i}"
+            );
+        }
+
+        // Stop the build just after a weight upload, before the rest of the pack fits.
+        // The fallback must release the allocation and restore the simulated card's room.
+        let mut files = ModelFiles::open(&split, true).unwrap();
+        configure(&mut files, None, Some(1)).unwrap();
+        let cfg = crate::config::QwenConfig::load(&split).unwrap();
+        crate::cuda::set_card(Some(4 << 30), 0);
+        let held = crate::cuda::card_held();
+        crate::cuda::card_spike(1);
+        let m = crate::qwen::QwenModel::load(cfg, &files, crate::model::Quant::Bf16).unwrap();
+        assert!(!m.gpu_decode_available());
+        drop(m);
+        assert!(crate::cuda::card_made() > 0);
+        assert_eq!(crate::cuda::card_held(), held);
+        crate::cuda::set_card(None, 0);
+    }
     let _ = std::fs::remove_dir_all(&base);
 }
 

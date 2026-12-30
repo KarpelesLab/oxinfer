@@ -1965,6 +1965,10 @@ impl Slot {
         if let Some(s) = &mut self.0 {
             return crate::metal::decode::slot_take_failed(&mut **s);
         }
+        #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+        if let Some(s) = &mut self.0 {
+            return crate::cuda::lamq::slot_take_failed(&mut **s);
+        }
         false
     }
 
