@@ -98,6 +98,57 @@ impl Block for [__m512; 2] {
         _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(r[0]), r[1])
     }
 }
+#[inline(always)]
+unsafe fn half_sums(w: __m256i) -> [i32; 2] {
+    let t = _mm256_maddubs_epi16(_mm256_set1_epi8(1), w);
+    let t = _mm256_madd_epi16(t, _mm256_set1_epi16(1));
+    let t = _mm256_add_epi32(t, _mm256_shuffle_epi32::<0x4e>(t));
+    let t = _mm256_add_epi32(t, _mm256_shuffle_epi32::<0xb1>(t));
+    [_mm256_cvtsi256_si32(t), _mm256_extract_epi32::<4>(t)]
+}
+
+/// A Q8_K block uses the same signed byte rounding and half-block sums
+/// as the per-32 form. Compute its eight integer scales and reciprocals
+/// together, preserving both divisions and the scalar ceil and clamp.
+#[inline(always)]
+unsafe fn block_k<B: Block>(blk: &[f32], q: &mut [i8], s: &mut [i32], bs: &mut [i32]) -> f32 {
+    use super::{Q8K_SUB, QK8K};
+    assert!(blk.len() == QK8K && q.len() == QK8K && s.len() == 8 && bs.len() == 16);
+    let p = blk.as_ptr();
+    let a32: [f32; 8] = std::array::from_fn(|j| B::load(p.add(32 * j)).1);
+    let amax = a32.iter().fold(0f32, |m, &v| m.max(v));
+    let base = if amax > 0.0 { 127.0 * Q8K_SUB / amax } else { 0.0 };
+    let den = _mm256_set1_ps(if amax > 0.0 { amax } else { 1.0 });
+    let max = _mm256_set1_ps(Q8K_SUB);
+    let scaled = _mm256_div_ps(_mm256_mul_ps(_mm256_loadu_ps(a32.as_ptr()), max), den);
+    let scale = _mm256_min_ps(max, _mm256_max_ps(_mm256_ceil_ps(scaled), _mm256_set1_ps(1.0)));
+    let mut inv = [0f32; 8];
+    _mm256_storeu_si256(s.as_mut_ptr().cast(), _mm256_cvttps_epi32(scale));
+    _mm256_storeu_ps(inv.as_mut_ptr(), _mm256_div_ps(_mm256_set1_ps(base), scale));
+    for (j, (&sj, inv)) in s.iter().zip(inv).enumerate() {
+        let w = B::load(p.add(32 * j)).0.pack(inv, -128.0, 127.0);
+        _mm256_storeu_si256(q.as_mut_ptr().add(32 * j).cast(), w);
+        let [lo, hi] = half_sums(w);
+        bs[2 * j] = lo * sj;
+        bs[2 * j + 1] = hi * sj;
+    }
+    amax / (127.0 * Q8K_SUB)
+}
+
+/// # Safety
+/// The CPU has AVX2.
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn block_k_avx2(blk: &[f32], q: &mut [i8], s: &mut [i32], bs: &mut [i32]) -> f32 {
+    block_k::<[__m256; 4]>(blk, q, s, bs)
+}
+
+/// # Safety
+/// The CPU has AVX2 and AVX-512F.
+#[target_feature(enable = "avx2,avx512f")]
+pub(super) unsafe fn block_k_avx512(blk: &[f32], q: &mut [i8], s: &mut [i32], bs: &mut [i32]) -> f32 {
+    block_k::<[__m512; 2]>(blk, q, s, bs)
+}
+
 /// Signed int8 values and, for activations, their two integer sums.
 #[inline(always)]
 unsafe fn q8_block<B: Block, T: WeightInput, const ACT: bool>(p: *const T, q: *mut i8) -> (f32, [i32; 2]) {
@@ -107,11 +158,7 @@ unsafe fn q8_block<B: Block, T: WeightInput, const ACT: bool>(p: *const T, q: *m
     _mm256_storeu_si256(q.cast(), w);
     let mut sums = [0; 2];
     if ACT {
-        let t = _mm256_maddubs_epi16(_mm256_set1_epi8(1), w);
-        let t = _mm256_madd_epi16(t, _mm256_set1_epi16(1));
-        let t = _mm256_add_epi32(t, _mm256_shuffle_epi32::<0x4e>(t));
-        let t = _mm256_add_epi32(t, _mm256_shuffle_epi32::<0xb1>(t));
-        sums = [_mm256_cvtsi256_si32(t), _mm256_extract_epi32::<4>(t)];
+        sums = half_sums(w);
     }
     (peak, sums)
 }
