@@ -1501,7 +1501,7 @@ impl Model<'_> {
         let plan = self.gpu_multi_plan(&[], 8, crate::batch::fast_for(b))?;
         let _timer = crate::prof::start(crate::prof::Cat::Matmul);
         let cfg = &self.cfg;
-        let (h, v) = (cfg.hidden_size, cfg.vocab_size);
+        let h = cfg.hidden_size;
         let mut x = Vec::with_capacity(b * h);
         let mut x2: Vec<Vec<f32>> = Vec::with_capacity(b);
         for &tok in tokens {
@@ -1515,37 +1515,44 @@ impl Model<'_> {
                 None => Vec::new(),
             });
         }
-        let cs: Vec<Vec<f32>> = sess
-            .iter()
-            .map(|s| {
-                let mut cs = Vec::new();
-                for f in [&self.inv_freq_sliding, &self.inv_freq_full] {
-                    let (c, sn) = crate::kernels::rope_tables(&[s.pos], f);
-                    cs.extend_from_slice(&c);
-                    cs.extend_from_slice(&sn);
-                }
-                cs
-            })
-            .collect();
+        self.finish_device_rows(&*plan, 0, sess, &x, &x2)
+    }
+
+    /// Finish one token per session on a plan for layers `from..`.
+    /// A split supplies the residuals after the CPU layers and no PLE.
+    /// On failure neither the suffix caches nor the positions advanced.
+    pub(super) fn finish_device_rows(
+        &self,
+        plan: &dyn crate::gpu::decode::DecodePlan,
+        from: usize,
+        sess: &mut [&mut Session],
+        x: &[f32],
+        x2: &[Vec<f32>],
+    ) -> Option<Vec<Vec<f32>>> {
+        let (b, h, v) = (sess.len(), self.cfg.hidden_size, self.cfg.vocab_size);
+        debug_assert_eq!(x.len(), b * h);
+        debug_assert!(x2.is_empty() || x2.len() == b);
+        let cs: Vec<_> = sess.iter().map(|s| self.rope_rows(s.pos, 1)).collect();
         let mut hidden = vec![0f32; b * h];
         let mut logits = vec![0f32; b * v];
         let mut parts: Vec<(&mut crate::gpu::decode::Slot, Vec<&mut LayerCache>, usize)> = sess
             .iter_mut()
             .map(|s| {
                 let Session { caches, gpu, pos, .. } = &mut **s;
-                (gpu, caches.iter_mut().flatten().collect(), *pos)
+                (gpu, caches[from..].iter_mut().flatten().collect(), *pos)
             })
             .collect();
         let mut rows: Vec<crate::gpu::decode::Row> = parts
             .iter_mut()
             .zip(&cs)
-            .zip(x.chunks(h).zip(&x2))
-            .map(|(((slot, kv, pos), cs), (x, x2))| crate::gpu::decode::Row {
+            .zip(x.chunks_exact(h))
+            .enumerate()
+            .map(|(i, (((slot, kv, pos), cs), x))| crate::gpu::decode::Row {
                 slot,
                 pos: *pos,
                 rope_cs: cs,
                 x,
-                x2,
+                x2: x2.get(i).map_or(&[], Vec::as_slice),
                 kv: &mut kv[..],
                 states: &mut [],
                 states_kept: false,

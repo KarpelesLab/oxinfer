@@ -7,7 +7,7 @@
 //! prompts the device's prefill plan after the host's layers over the whole prompt;
 //! speculative verification up to the CPU decode kernels' width the device's multi-token plan
 //! after the host's layers as columns of those kernels (each token its one-token step's bits);
-//! batched Glimmer rows share the host layers' weights. Other passes (short prompts,
+//! batched Glimmer rows share both the CPU projections and the GPU plan. Other passes (short prompts,
 //! interventions, captures) are the host's alone, under `gpu::cpu_scope` so that no host
 //! layer's weights are sent to the card. A pass the device fails finishes its layers on the
 //! host from the residual stream the host's layers gave.
@@ -596,8 +596,17 @@ impl Model<'_> {
                 result.extend(logits.chunks_exact(self.cfg.vocab_size).map(<[f32]>::to_vec));
                 continue;
             };
-            // Once the CPU layers advanced their caches, finish each row
-            // from its own residual even if device memory runs out.
+            // A multi-token plan can keep independent KV slots for the
+            // suffix, just as it does for a wholly device-resident model.
+            // If it cannot, finish each residual separately. Never replay
+            // the CPU layers, whose caches already contain this token.
+            if let Some(plan) = self.hybrid_multi_plan(hy.from, 8, crate::batch::fast_for(ids.len())) {
+                let _timer = crate::prof::start(crate::prof::Cat::Matmul);
+                if let Some(rows) = self.finish_device_rows(&*plan, hy.from, sessions, &x, &[]) {
+                    result.extend(rows);
+                    continue;
+                }
+            }
             for ((s, &tok), row) in sessions.iter_mut().zip(ids).zip(x.chunks(h)) {
                 let (hidden, logits) = self.hybrid_finish(hy, s, tok, row, true);
                 result.push(if crate::batch::prompt_head::<Session>(s) {

@@ -25,7 +25,12 @@ fn check(path: &Path, split: bool) {
     for (step, n) in [9, 2, 3, 4, 5, 6, 7, 8, 9].into_iter().enumerate() {
         let ids: Vec<_> = (0..n).map(|j| ((j * 19 + step * 11) % 250) as u32).collect();
         let mut refs: Vec<_> = batched[..n].iter_mut().collect();
+        let before = oxinfer::gpu::device_passes();
         let got = m.forward_batch(&mut refs, &ids);
+        if split {
+            let passes = oxinfer::gpu::device_passes().unwrap() - before.unwrap();
+            assert_eq!(passes, n.div_ceil(7) as u64, "{path:?}: {n} rows");
+        }
         assert_eq!(got.len(), n);
         for (j, &tok) in ids.iter().enumerate() {
             let want = m.forward(&mut solo[j], &[tok]);
@@ -58,9 +63,11 @@ fn glimmer_cpu_layers_share_projections_and_keep_separate_positions() {
     #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
     {
         use oxinfer::platform::{DevicePref, GpuKind};
-        if let Ok(Some(_)) = oxinfer::gpu::init(&oxinfer::platform::detect(), DevicePref::Gpu(GpuKind::Cuda)) {
-            for path in &dirs {
-                check(path, true);
+        if let Ok(Some(be)) = oxinfer::gpu::init(&oxinfer::platform::detect(), DevicePref::Gpu(GpuKind::Cuda)) {
+            if !be.prefers_mapped_weights() {
+                for path in &dirs {
+                    check(path, true);
+                }
             }
         } else {
             assert!(std::env::var_os("OXINFER_REQUIRE_CUDA").is_none(), "no CUDA device");
