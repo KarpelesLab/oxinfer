@@ -95,7 +95,7 @@ pub struct ModelSpec {
 impl ModelSpec {
     /// Server-side keys of a model, besides those of its loader (for chat models,
     /// [`crate::engine::EngineOptions::KEYS`]):
-    /// - `kind`: `chat`, `embedding`, `image`, `transcription`, `speech`, `video`, `isolation`,
+    /// - `kind`: `chat`, `rerank`, `embedding`, `image`, `transcription`, `speech`, `video`, `isolation`,
     ///   `depth` or `ocr` (default: detected);
     /// - `system`: the system prompt when a request has none (default none; `default` for the
     ///   CLI's prompt with the local date, weekday and time zone);
@@ -265,7 +265,7 @@ impl ModelSpec {
         if let Some(k) = self.option("kind") {
             Kind::parse(k).with_context(|| {
                 format!(
-                    "{}: unknown kind {k:?} (chat, embedding, image, transcription, speech, video, isolation, ocr)",
+                    "{}: unknown kind {k:?} (chat, rerank, embedding, image, transcription, speech, video, isolation, depth, ocr)",
                     self.id
                 )
             })?;
@@ -2603,6 +2603,10 @@ impl Api {
                     "kind": kind.map(Kind::as_str),
                     "loaded": loaded,
                 });
+                if kind == Some(Kind::Rerank) {
+                    m["capabilities"] = json!(["rerank"]);
+                    return m;
+                }
                 // Chat models once loaded: what they take besides text (extra fields, which
                 // OpenAI clients ignore; vision-aware ones read `capabilities` / `modalities`).
                 if let Some(v) = vision {

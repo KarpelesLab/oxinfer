@@ -17,6 +17,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 pub enum Kind {
     /// Text generation: `/v1/chat/completions`, `/v1/completions`.
     Chat,
+    /// Document scoring: `/v1/rerank`.
+    Rerank,
     /// `/v1/embeddings`.
     Embedding,
     /// `/v1/images/generations`, `/v1/images/edits`.
@@ -40,6 +42,7 @@ impl Kind {
     pub fn parse(s: &str) -> Option<Kind> {
         Some(match s {
             "chat" | "text" | "llm" => Kind::Chat,
+            "rerank" => Kind::Rerank,
             "embedding" | "embeddings" | "embed" => Kind::Embedding,
             "image" | "images" => Kind::Image,
             "transcription" | "asr" | "whisper" | "stt" => Kind::Transcription,
@@ -54,6 +57,7 @@ impl Kind {
     pub fn as_str(self) -> &'static str {
         match self {
             Kind::Chat => "chat",
+            Kind::Rerank => "rerank",
             Kind::Embedding => "embedding",
             Kind::Image => "image",
             Kind::Transcription => "transcription",
@@ -126,7 +130,7 @@ pub(crate) struct VideoModel {
 /// A loaded model.
 pub(crate) enum Loaded {
     /// The model's sessions (`parallel` of them, see [`crate::engine::EnginePool`]).
-    Chat(Arc<EnginePool>),
+    Language(Kind, Arc<EnginePool>),
     Embedding(Box<EmbedModel>),
     Image(Box<ImageModel>),
     Transcription(Box<crate::whisper::Transcriber>),
@@ -150,7 +154,7 @@ impl Loaded {
     fn cancel_hook(&self) -> Option<Box<dyn Fn() + Send + Sync>> {
         let h = match self {
             // (Per session: [`ChatLease::engine`].)
-            Loaded::Chat(_) => return None,
+            Loaded::Language(..) => return None,
             Loaded::Speech(s) => s.cancel_handle(),
             Loaded::Zonos(z) => z.cancel_handle(),
             Loaded::Arktts(a) => a.cancel_handle(),
@@ -179,7 +183,7 @@ impl Loaded {
             prompt_cache: None,
             plan_rooms: Vec::new(),
         };
-        if let Loaded::Chat(pool) = self {
+        if let Loaded::Language(_, pool) = self {
             let e = pool.slot(0);
             let i = e.info();
             d.device = Some(i.device.clone());
@@ -198,7 +202,7 @@ impl Loaded {
 
     fn kind(&self) -> Kind {
         match self {
-            Loaded::Chat(_) => Kind::Chat,
+            Loaded::Language(kind, _) => *kind,
             Loaded::Embedding(_) => Kind::Embedding,
             Loaded::Image(_) => Kind::Image,
             Loaded::Transcription(_) => Kind::Transcription,
@@ -295,6 +299,11 @@ impl Entry {
             detected: Mutex::new(
                 local_path(&spec.source, cache_dir)
                     .map(|p| detect_path(&p, &spec.source))
+                    .or_else(|| {
+                        crate::advisor::lookup(&spec.source)
+                            .is_some_and(|m| m.can(crate::advisor::Cap::Rerank))
+                            .then_some((Kind::Rerank, None))
+                    })
                     // Told apart by their names (no config file to probe), as `detect` does.
                     .or_else(|| {
                         let p = Path::new(&spec.source);
@@ -939,7 +948,7 @@ impl Registry {
         let mut out = Vec::new();
         for e in self.active() {
             let pool = match e.slot.try_lock().ok().as_deref() {
-                Some(Some(Loaded::Chat(pool))) => pool.clone(),
+                Some(Some(Loaded::Language(_, pool))) => pool.clone(),
                 _ => continue,
             };
             for r in pool.each_idle(&mut f) {
@@ -1159,9 +1168,18 @@ impl Registry {
     /// sessions of its pool are taken per request ([`ChatLease::engine`]), so that up to
     /// `parallel` requests run at once.
     pub fn acquire_chat(&self, id: &str, on: Option<OnStage<'_, '_>>) -> ApiResult<ChatLease<'_>> {
-        let lease = self.acquire_with(id, Kind::Chat, on)?;
+        self.acquire_language(id, Kind::Chat, on)
+    }
+
+    /// Rerankers use the same session pool, but only answer scoring requests.
+    pub fn acquire_reranker(&self, id: &str) -> ApiResult<ChatLease<'_>> {
+        self.acquire_language(id, Kind::Rerank, None)
+    }
+
+    fn acquire_language(&self, id: &str, kind: Kind, on: Option<OnStage<'_, '_>>) -> ApiResult<ChatLease<'_>> {
+        let lease = self.acquire_with(id, kind, on)?;
         let entry = lease.entry;
-        let Some(Loaded::Chat(pool)) = lease.guard.as_ref() else {
+        let Some(Loaded::Language(_, pool)) = lease.guard.as_ref() else {
             unreachable!()
         };
         let pool = pool.clone();
@@ -1176,7 +1194,7 @@ impl Registry {
     pub fn flush_prompt_cache(&self, id: &str) {
         let Ok(e) = self.find(id) else { return };
         let pool = match lock(&e.slot).as_ref() {
-            Some(Loaded::Chat(pool)) => pool.clone(),
+            Some(Loaded::Language(_, pool)) => pool.clone(),
             _ => return,
         };
         // (A busy session flushes its own when its next conversation moves its cache.)
@@ -1341,7 +1359,7 @@ impl Registry {
         self.active()
             .into_iter()
             .filter_map(|e| match e.slot.try_lock().ok().as_deref() {
-                Some(Some(Loaded::Chat(pool))) => Some((e.spec.id.clone(), pool.clone())),
+                Some(Some(Loaded::Language(_, pool))) => Some((e.spec.id.clone(), pool.clone())),
                 _ => None,
             })
             .collect()
@@ -1531,7 +1549,7 @@ impl Registry {
         let budget = self.budget.unwrap_or(u64::MAX);
         // HunyuanWorld modes each load their own FLUX base. Make room for it
         // before placing weights or an idle panorama can force CPU fallback.
-        let gpu = (kind == Kind::Chat || image == Some(ImageKind::HunyuanWorld))
+        let gpu = (matches!(kind, Kind::Chat | Kind::Rerank) || image == Some(ImageKind::HunyuanWorld))
             && spec.option("device").is_none_or(|d| !d.eq_ignore_ascii_case("cpu"));
         activity::note("unloading idle models to make room");
         self.make_room_for(Some(e), est.min(budget), gpu);
@@ -1573,7 +1591,7 @@ impl Registry {
         let cache = self.cache_dir.as_ref().map(|p| p.to_string_lossy().into_owned());
         let src = spec.source.as_str();
         let loaded = match kind {
-            Kind::Chat => {
+            Kind::Chat | Kind::Rerank => {
                 let mut o = EngineOptions {
                     cache_dir: self.cache_dir.clone(),
                     prompt_cache: self.prompt_cache.clone(),
@@ -1639,7 +1657,7 @@ impl Registry {
                 if let Some(v) = spec.option("max_batch") {
                     b.max_batch = v.parse().map_err(|_| anyhow::anyhow!("max_batch: expected a count, got {v:?}"))?;
                 }
-                Loaded::Chat(Arc::new(EnginePool::new(Engine::load(src, &o)?, n.max(1), b)))
+                Loaded::Language(kind, Arc::new(EnginePool::new(Engine::load(src, &o)?, n.max(1), b)))
             }
             Kind::Embedding => {
                 let mut quant = Quant::Bf16;
@@ -1774,7 +1792,7 @@ impl Registry {
         };
         e.vram.store(vram, Ordering::Relaxed);
         *lock(&e.details) = Some(loaded.details(t0.elapsed().as_secs_f64()));
-        if let Loaded::Chat(pool) = &loaded {
+        if let Loaded::Language(_, pool) = &loaded {
             let engine = pool.slot(0);
             *lock(&e.fingerprint) = Some(engine.prompt_cache_fingerprint().to_string());
             *lock(&e.vision) = Some(engine.accepts_images());
@@ -1802,7 +1820,7 @@ impl Registry {
                 streamer.map_or(String::new(), |s| streamed_text(s.plan()))
             );
             // The adapters a `lora=` option attached (the CLI's line).
-            if let Loaded::Chat(pool) = &loaded {
+            if let Loaded::Language(_, pool) = &loaded {
                 for l in pool.slot(0).loras() {
                     eprintln!("[{}: LoRA {}]", spec.id, l.summary());
                 }
@@ -2190,8 +2208,13 @@ pub(crate) fn detect_path(path: &Path, source: &str) -> (Kind, Option<ImageKind>
         img(ImageKind::Sd)
     } else if crate::janus::is_janus(path) {
         img(ImageKind::Janus)
-    } else if crate::embed::is_embedding_model(path) {
-        (Kind::Embedding, None)
+    } else if crate::fsx::exists(&path.join("modules.json")) {
+        let kind = if crate::rerank::is_reranker(path) {
+            Kind::Rerank
+        } else {
+            Kind::Embedding
+        };
+        (kind, None)
     } else if crate::whisper::is_whisper(path)
         || crate::nemotron_asr::is_speech_lm(path)
         || crate::cohere_asr::is_cohere_asr(path)
@@ -2424,6 +2447,7 @@ mod tests {
     fn kinds() {
         for k in [
             Kind::Chat,
+            Kind::Rerank,
             Kind::Embedding,
             Kind::Image,
             Kind::Transcription,

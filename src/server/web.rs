@@ -1174,6 +1174,7 @@ fn catalog(api: &Arc<Api>, w: &WebState) -> Value {
             m["servable"] = json!(served);
             m["server_kind"] = json!(match row.model.kind {
                 _ if !served => None,
+                _ if row.model.can(crate::advisor::Cap::Rerank) => Some("rerank"),
                 crate::advisor::Kind::Chat => Some("chat"),
                 crate::advisor::Kind::Embedding => Some("embedding"),
                 crate::advisor::Kind::Image => Some("image"),

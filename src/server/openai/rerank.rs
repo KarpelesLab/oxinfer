@@ -1,4 +1,4 @@
-//! Local Qwen3-Reranker requests. The ordinary chat lease keeps the
+//! Local Qwen3-Reranker requests. A language engine lease keeps the
 //! model resident. Documents share only their common token prefix.
 use super::*;
 use crate::rerank::RerankOptions;
@@ -36,14 +36,17 @@ pub(in crate::server) fn run(api: &Api, body: &Value) -> ApiResult<Output> {
     if opts.instruction.is_some_and(|s| s.trim().is_empty()) {
         return Err(ApiError::bad("instruction must contain text").param("instruction"));
     }
-    for k in ["max_tokens_per_doc", "rank_fields", "max_chunks_per_doc"] {
+    if !body["rank_fields"].is_null() && body["rank_fields"] != json!(["text"]) {
+        return Err(ApiError::bad("only the text field can be ranked").param("rank_fields"));
+    }
+    for k in ["max_tokens_per_doc", "max_chunks_per_doc"] {
         if !body[k].is_null() {
             return Err(ApiError::bad(format!("{k} is unsupported, provide complete text pairs")).param(k));
         }
     }
     let echo = boolean(body, "return_documents")?.unwrap_or(false);
     let id = super::super::learn::resolve(api, name)?.0;
-    let lease = api.models.acquire_chat(&id, None)?;
+    let lease = api.models.acquire_reranker(&id)?;
     let mut engine = lease.engine(&[], None, None)?;
     if !crate::rerank::is_reranker(&engine.info().path) {
         return Err(ApiError::bad("use a Qwen3-Reranker checkpoint for this endpoint").param("model"));

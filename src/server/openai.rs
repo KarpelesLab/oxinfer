@@ -2698,7 +2698,16 @@ mod tests {
         let tok = crate::inkling::tiny::byte_tokenizer(&special, 256);
         std::fs::write(dir.0.join("tokenizer.json"), serde_json::to_vec(&tok).unwrap()).unwrap();
         let api = server();
+        let check_kind = || {
+            let models = api.models_local_json();
+            assert_eq!(models[0]["kind"], "rerank");
+            assert_eq!(models[0]["capabilities"], json!(["rerank"]));
+            assert!(models[0].get("modalities").is_none());
+        };
+        check_kind();
+        assert_eq!(api.models.check("m", Kind::Chat).unwrap_err().status, 400);
         let all = request(&api, path, base.clone(), 200);
+        check_kind();
         assert_eq!(all["results"][0]["index"], 0);
         assert_eq!(all["results"][1]["index"], 1);
         assert_eq!(all["results"][0]["relevance_score"], all["results"][1]["relevance_score"]);
@@ -2709,6 +2718,7 @@ mod tests {
         let mut body = base.clone();
         body["top_n"] = json!(1);
         body["return_documents"] = json!(true);
+        body["rank_fields"] = json!(["text"]);
         body["documents"][0] = json!({"text":"A","source":"local"});
         let top = request(&api, "/v2/rerank", body, 200);
         assert_eq!(top["results"].as_array().unwrap().len(), 1);
@@ -2725,6 +2735,7 @@ mod tests {
         for (key, bad) in [
             ("documents", json!([])),
             ("documents", json!([{"title":"no text"}])),
+            ("rank_fields", json!(["title", "text"])),
             ("query", json!(null)),
             ("max_length", json!(4)),
             ("top_n", json!(0)),

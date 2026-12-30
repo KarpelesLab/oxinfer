@@ -3555,7 +3555,7 @@ impl Peers {
 /// The requests a model runs at once: a chat model's sessions ([`super::ServerOptions::parallel`]),
 /// one for the other kinds.
 fn parallel_of(api: &Api, m: &super::registry::EntryStatus) -> usize {
-    if m.kind.is_some_and(|k| k != Kind::Chat) {
+    if m.kind.is_some_and(|k| !matches!(k, Kind::Chat | Kind::Rerank)) {
         return 1;
     }
     m.spec
