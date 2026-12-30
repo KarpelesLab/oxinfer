@@ -128,6 +128,18 @@ fn common_prefix(prompts: &[Vec<u32>]) -> usize {
     prefix.len().min(prompts.iter().map(Vec::len).min().unwrap().saturating_sub(1))
 }
 
+/// Keep the original chunk boundaries after sharing. At the split, either
+/// share whole chunks or leave enough rows on both sides for the prompt
+/// kernel. Short decode passes quantize activations differently on CPUs
+/// without a native int8 prompt GEMM.
+fn prefix_cut(prompts: &[Vec<u32>], chunk: usize, decode: usize) -> usize {
+    let common = common_prefix(prompts);
+    let base = common / chunk * chunk;
+    let end = prompts.iter().map(Vec::len).min().unwrap_or(0).min(base.saturating_add(chunk));
+    let cut = common.min(end.saturating_sub(decode + 1));
+    if cut.saturating_sub(base) > decode { cut } else { base }
+}
+
 /// The 0.6B head occupies 311 MB. When its rows are plain BF16 we only
 /// need two of them. Keep the full projection for quantized activations,
 /// streaming, packed heads, runtime adapters or modified logits.
@@ -157,7 +169,9 @@ fn shared_scores(
 ) -> Result<Vec<RankedDocument>> {
     let _run = crate::engine::run_lock();
     let mut session = model.new_session();
-    let common = common_prefix(prompts);
+    let chunk = crate::batch::chunk_for(model.prefill_chunk(chunk)).max(1);
+    let common = prefix_cut(prompts, chunk, crate::kernels::decode_max_tokens());
+    let first = chunk - common % chunk;
     let mut results = Vec::with_capacity(prompts.len());
     let mut scores = std::collections::HashMap::new();
     for (index, ids) in prompts.iter().enumerate() {
@@ -170,7 +184,15 @@ fn shared_scores(
                 crate::generate::prefill(model, &mut session, &ids[..common], chunk, &[]);
             }
             session.cut_to(common)?;
-            let hs = crate::generate::prefill(model, &mut session, tail, chunk, &[]);
+            // Finish the partially shared chunk before the next full one.
+            // Otherwise a later short final pass could move onto another kernel.
+            let rest = if first < chunk && first < tail.len() {
+                crate::generate::prefill(model, &mut session, &tail[..first], chunk, &[]);
+                &tail[first..]
+            } else {
+                tail
+            };
+            let hs = crate::generate::prefill(model, &mut session, rest, chunk, &[]);
             let [yes, no] = binary_logits(model, &hs[hs.len() - model.cfg.hidden_size..], labels);
             let score = probability(yes, no)?;
             scores.insert(tail, score);
@@ -256,6 +278,22 @@ mod tests {
         assert_eq!(common_prefix(&[vec![1, 2, 3], vec![1, 2], vec![1, 2, 4]]), 1);
         assert_eq!(common_prefix(&[vec![1, 2, 3], vec![1, 2, 4], vec![1, 2, 4, 5]]), 2);
         assert_eq!(common_prefix(&[vec![1, 2], vec![3, 4]]), 0);
+    }
+
+    #[test]
+    fn shared_query_does_not_create_a_decode_sized_prompt_pass() {
+        let cut = |shared, len| {
+            let mut second = vec![0; len];
+            second[shared] = 1;
+            prefix_cut(&[vec![0; len], second], 32, 7)
+        };
+        assert_eq!(cut(7, 60), 0);
+        assert_eq!(cut(8, 60), 8);
+        assert_eq!(cut(29, 60), 24);
+        assert_eq!(cut(31, 32), 24);
+        assert_eq!(cut(33, 40), 32);
+        assert_eq!(cut(47, 48), 40);
+        assert_eq!(cut(47, 67), 47);
     }
 
     #[test]
