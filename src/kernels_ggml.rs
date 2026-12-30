@@ -1611,6 +1611,61 @@ unsafe fn ptq1_0_unpack(b: *const u8) -> [int8x16_t; 8] {
     ]
 }
 
+/// 128 bits following the scale, each read as +1 when set and -1 when clear.
+#[inline(always)]
+unsafe fn q1_0_unpack(b: *const u8) -> [int8x16_t; 8] {
+    let mut w = [vdupq_n_s8(0); 8];
+    let sign = |mask| vbslq_s8(mask, vdupq_n_s8(1), vdupq_n_s8(-1));
+    for i in 0..4 {
+        let (lo, hi) = sign_masks(rd32(b.add(2 + 4 * i)));
+        w[2 * i] = sign(lo);
+        w[2 * i + 1] = sign(hi);
+    }
+    w
+}
+
+/// TQ1_0's 256 trits in runs of 32, 16 and 4 bytes (see `ggml::low_bit_i8`).
+#[inline(always)]
+unsafe fn tq1_0_unpack(b: *const u8) -> [int8x16_t; 16] {
+    let mut w = [vdupq_n_s8(0); 16];
+    let (a, c, e) = (vld1q_u8(b), vld1q_u8(b.add(16)), vld1q_u8(b.add(32)));
+    for (i, p) in [1, 3, 9, 27, 81].into_iter().enumerate() {
+        w[2 * i] = trit16(a, p);
+        w[2 * i + 1] = trit16(c, p);
+        w[10 + i] = trit16(e, p);
+    }
+    let tail = vreinterpret_u8_u32(vdup_n_u32(rd32(b.add(48))));
+    w[15] = vcombine_s8(
+        trit8(tail, vld1_u8([1, 1, 1, 1, 3, 3, 3, 3].as_ptr())),
+        trit8(tail, vld1_u8([9, 9, 9, 9, 27, 27, 27, 27].as_ptr())),
+    );
+    w
+}
+
+/// Four 2-bit fields across each 32-byte run, used by both Q2_K and TQ2_0.
+#[inline(always)]
+unsafe fn fields2(p: *const u8) -> [uint8x16_t; 8] {
+    let (a, b) = (vld1q_u8(p), vld1q_u8(p.add(16)));
+    let mut q = [vdupq_n_u8(0); 8];
+    for k in 0..4 {
+        let shift = vdupq_n_s8(-2 * k as i8);
+        q[2 * k] = vandq_u8(vshlq_u8(a, shift), vdupq_n_u8(3));
+        q[2 * k + 1] = vandq_u8(vshlq_u8(b, shift), vdupq_n_u8(3));
+    }
+    q
+}
+
+#[inline(always)]
+unsafe fn tq2_0_unpack(b: *const u8) -> [int8x16_t; 16] {
+    let mut w = [vdupq_n_s8(0); 16];
+    for half in 0..2 {
+        for (k, q) in fields2(b.add(32 * half)).into_iter().enumerate() {
+            w[8 * half + k] = vsubq_s8(vreinterpretq_s8_u8(q), vdupq_n_s8(1));
+        }
+    }
+    w
+}
+
 /// The eight vectors of a 128-value ternary block (see [`pq2_0_unpack`], [`ptq1_0_unpack`]).
 type Unpack128 = unsafe fn(*const u8) -> [int8x16_t; 8];
 
@@ -3355,6 +3410,13 @@ pub(super) unsafe fn dequant_row(kind: GgmlType, row: *const u8, n: usize, out: 
         GgmlType::Q4_1 => deq_affine32::<false>(row, n, out),
         GgmlType::Q5_1 => deq_affine32::<true>(row, n, out),
         GgmlType::NVFP4 => deq_nvfp4(row, n, out),
+        GgmlType::Q2_K => deq_q2k(row, n, out),
+        GgmlType::Q1_0 => deq_low(row, n, out, 18, 0, q1_0_unpack),
+        GgmlType::Q2_0 => deq_low(row, n, out, 18, 0, q2_0_unpack),
+        GgmlType::PQ2_0 => deq_low(row, n, out, 34, 0, pq2_0_unpack),
+        GgmlType::PTQ1_0 => deq_low(row, n, out, 28, 26, ptq1_0_unpack),
+        GgmlType::TQ1_0 => deq_low(row, n, out, 54, 52, tq1_0_unpack),
+        GgmlType::TQ2_0 => deq_low(row, n, out, 66, 64, tq2_0_unpack),
         _ => return false,
     }
     true
@@ -3452,6 +3514,40 @@ unsafe fn deq_nvfp4(row: *const u8, n: usize, out: *mut f32) {
         let p = row.add(36 * b);
         for (i, v) in nvfp4_unpack(p).into_iter().enumerate() {
             st16(out.add(64 * b + 16 * i), v, lut[*p.add(i) as usize]);
+        }
+    }
+}
+
+/// One half scale per block of 16 * N low-bit codes.
+#[inline(always)]
+unsafe fn deq_low<const N: usize>(
+    row: *const u8,
+    n: usize,
+    out: *mut f32,
+    size: usize,
+    scale_at: usize,
+    unpack: unsafe fn(*const u8) -> [int8x16_t; N],
+) {
+    for b in 0..n / (16 * N) {
+        let p = row.add(b * size);
+        let d = f16p(p.add(scale_at));
+        for (i, v) in unpack(p).into_iter().enumerate() {
+            st16(out.add(16 * (b * N + i)), v, d);
+        }
+    }
+}
+
+unsafe fn deq_q2k(row: *const u8, n: usize, out: *mut f32) {
+    for b in 0..n / QK_K {
+        let p = row.add(b * 84);
+        let (d, min) = (f16p(p.add(80)), f16p(p.add(82)));
+        for half in 0..2 {
+            for (k, q) in fields2(p.add(16 + 32 * half)).into_iter().enumerate() {
+                let j = 8 * half + k;
+                let sm = *p.add(j);
+                // Even with the four-bit sub-block scale, d * scale * q is exact in f32.
+                st16_affine(out.add(b * QK_K + 16 * j), q, d * (sm & 15) as f32, -min * (sm >> 4) as f32);
+            }
         }
     }
 }
@@ -3656,6 +3752,25 @@ mod tests {
         assert!(unsafe { dequant_row(kind, src.as_ptr(), n, got.as_mut_ptr().add(1)) });
         for (i, (x, y)) in got.into_iter().zip(expected).enumerate() {
             assert_eq!(x.to_bits(), y.to_bits(), "{kind} at {i} of {n}: {x} vs {y}");
+        }
+    }
+
+    #[test]
+    fn low_bit_expansion_preserves_signs_runs_and_tails() {
+        let mut seed = 79;
+        for kind in [
+            GgmlType::Q2_K,
+            GgmlType::Q1_0,
+            GgmlType::Q2_0,
+            GgmlType::PQ2_0,
+            GgmlType::PTQ1_0,
+            GgmlType::TQ1_0,
+            GgmlType::TQ2_0,
+        ] {
+            for blocks in [1, 3, 7, 8, 16] {
+                let src = random_blocks(kind, blocks, &mut seed);
+                check_expansion(kind, &src);
+            }
         }
     }
 
