@@ -766,10 +766,10 @@ fn usage() -> ! {
          \x20                      and this executable can be replaced (the next run uses it), else say that\n\
          \x20                      one is available; checked at most once an hour\n\
          \x20 --presets            list the curated presets (base, LoRAs, trigger, settings); --format json\n\
-         \x20 --models             list the tested models with what this machine can run: download size against\n\
+         \x20 --models             list the model catalog and local run estimates, including download size against\n\
          \x20                      the free disk space, memory against RAM and GPU memory, where each decodes\n\
          \x20                      and an estimated tokens/s (CPU kernels are timed for about a second);\n\
-         \x20                      --all lists every precision; --kind chat|embedding|image|speech|tts,\n\
+         \x20                      --all lists every precision; --kind chat|embedding|image|video|speech|tts,\n\
          \x20                      --can CAP[,CAP] (image-input, tools, image-edit, speech-to-text, ...: the\n\
          \x20                      CAN column) and --model TEXT filter; --device cpu ignores the GPU; --json\n\
          \x20 --device D           auto (default) | cpu | cuda | metal | vulkan\n\
@@ -1972,7 +1972,7 @@ fn run_update(_args: &Args) -> Result<()> {
     anyhow::bail!("this build has no self-update (the `update` feature)")
 }
 
-/// `--models`: the catalog of tested models against this machine.
+/// `--models`: the model catalog against this machine.
 fn run_models(args: &Args) -> Result<()> {
     pool::init(args.threads.unwrap_or_else(default_threads));
     let hw = oxinfer::advisor::Hardware::detect(args.device, args.cache_dir.as_deref());

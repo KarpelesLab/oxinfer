@@ -53,12 +53,15 @@ impl Magi2Args {
 }
 
 pub fn wants(args: &Args) -> bool {
-    magi2::is_repo(&args.model.to_string_lossy()) || magi2::is_release_dir(&args.model)
+    magi2::is_repo(&args.model.to_string_lossy()) || magi2::is_release_dir(&args.model) || magi2::is_w3a8(&args.model)
 }
 
 /// The release folder: a local one as is, else the parts a run reads fetched from the hub.
 fn locate(args: &Args) -> Result<PathBuf> {
     let spec = args.model.to_string_lossy().to_string();
+    if magi2::is_w3a8(&args.model) {
+        bail!("{}", magi2::W3A8_STATUS);
+    }
     if args.model.is_dir() {
         return Ok(args.model.clone());
     }

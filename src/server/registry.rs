@@ -1448,6 +1448,12 @@ impl Registry {
         if let Some(d) = *lock(&e.detected) {
             return Ok(d);
         }
+        if crate::magi2::is_repo(&e.spec.source) {
+            if crate::magi2::is_w3a8(Path::new(&e.spec.source)) {
+                bail!("{}", crate::magi2::W3A8_STATUS);
+            }
+            bail!("MAGI-2 has no video server route. Run sand-ai/MAGI-2-preview with the CLI (docs/magi2.md).");
+        }
         let given = e.spec.option("kind").and_then(Kind::parse);
         let d = match given {
             Some(k) if k != Kind::Image => (k, None),

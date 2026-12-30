@@ -2,12 +2,13 @@
 
 Sand AI's MAGI-2 family generates video with its soundtrack from a text prompt (and an
 optional reference image) in one transformer that sees video, audio and text tokens in a single
-sequence. Two releases:
+sequence. The catalog includes the following checkpoints.
 
 | repo | license | what | status here |
 |---|---|---|---|
 | `sand-ai/MAGI-2-preview` | Apache-2.0 | 114B / 6B-active MoE transformer (`preview/`, 228 GB bf16) at 512x896, then a dense 6.7B refiner (`refiner/`, 13.5 GB) to 1088x1920; Qwen3.5-27B text encoder, Wan2.2 VAE, TurboVAED fast decoder, Stable Audio Open's VAE | CPU port matching the reference; real weights on CUDA (experts Q4): [a real run](#a-real-run), [Status](#status) |
 | `sand-ai/MAGI-2` | MAGI Model Community License (non-commercial) | 482B / 27B-active, 540p / 720p at 25 fps, stereo 44.1 kHz, 16 steps without CFG, no refiner; Qwen/Qwen3.5-27B, MAGI-2-TurboVAED, EAR VAE | config-driven layout from the model card and weight index; **not run with weights** (965 GB bf16) |
+| [`AtomicChat/MAGI-2-W3A8`](#atomicchatmagi-2-w3a8) | MAGI Model Community License (non-commercial) | 214.73 GB W3A8 transformer | catalog only |
 
 The port follows the preview's reference implementation (`SandAI-org/MAGI-2-preview`,
 Apache-2.0, Copyright 2026 SandAI): `inference/model/magi2_preview.py`, `magi2_refiner.py`,
@@ -686,6 +687,26 @@ exactly these foldings gives the preview's output (5.8e-7, rel. max), and a tiny
 MAGI-2's own proportions (query heads wider than the hidden size, a split wider than it) loads
 with every size read from its shapes and runs. This shows the loader implements the inferred
 semantics, not that they are MAGI-2's.
+
+### AtomicChat/MAGI-2-W3A8
+
+`oxinfer --models --kind video` lists
+[AtomicChat/MAGI-2-W3A8](https://huggingface.co/AtomicChat/MAGI-2-W3A8)
+under MAGI-2. This is a **catalog-only** text-to-video entry. Atomic Chat
+quantized the full 482B audio-video transformer. Its
+[quantization metadata](https://huggingface.co/AtomicChat/MAGI-2-W3A8/blob/main/quantization.json)
+reports 214,730,047,936 bytes across 41 weight shards. The download size
+covers those shards alone. The text encoder, tokenizer, TurboVAED video
+decoder and EAR audio decoder are separate. The upstream MAGI license
+limits use to non-commercial applications.
+
+W3A8 is a fixed checkpoint format with groups of 16 weights and a
+256-wide rotation. The 72 packed expert banks have their own codebooks
+and scales. The full pipeline and those expert banks have no execution
+path here. The catalog therefore shows no accelerator or memory estimate
+and offers no additional `--quant` settings. Trying to run this repo ID
+returns a diagnostic before fetching weights. For local generation in
+oxinfer, use `sand-ai/MAGI-2-preview`.
 
 ## Verification
 

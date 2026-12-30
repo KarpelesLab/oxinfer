@@ -298,6 +298,10 @@ fn web_gui_and_management_api() {
         models.iter().all(|m| m["cached"] == false),
         "nothing of the catalog is in this cache"
     );
+    let atomic = models.iter().find(|m| m["model"] == oxinfer::magi2::W3A8_REPO).unwrap();
+    assert_eq!(atomic["servable"], false);
+    assert!(atomic["server_kind"].is_null());
+    assert_eq!(atomic["variants"][0]["runs_on"], "catalog-only");
     // Which accelerator each variant uses, and the machine's accelerators.
     assert!(models.iter().all(|m| {
         m["accelerator"].is_string()

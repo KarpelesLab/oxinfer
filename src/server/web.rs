@@ -1166,8 +1166,8 @@ fn catalog(api: &Arc<Api>, w: &WebState) -> Value {
             });
             m["cached"] = json!(cached);
             m["cache_bytes"] = json!(e.map(|e| e.bytes));
-            // (LongCat-Video-Avatar is in the catalog but has no route here.)
-            let served = row.model.repo != crate::longcat_avatar::AVATAR_REPO;
+            // These video models have no server route.
+            let served = row.model.repo != crate::longcat_avatar::AVATAR_REPO && !crate::magi2::is_repo(row.model.repo);
             m["servable"] = json!(served);
             m["server_kind"] = json!(match row.model.kind {
                 _ if !served => None,

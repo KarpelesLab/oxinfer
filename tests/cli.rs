@@ -25,6 +25,24 @@ fn run(root: &Path, args: &[&str], success: bool) -> String {
 }
 
 #[test]
+fn atomic_magi2_is_identified_before_any_download() {
+    let dir = temp("magi2-w3a8");
+    let local = dir.join("renamed");
+    fs::create_dir_all(&local).unwrap();
+    fs::write(
+        local.join("quantization.json"),
+        r#"{"source":"sand-ai/MAGI-2","format":"w3a8_int8"}"#,
+    )
+    .unwrap();
+    for spec in [oxinfer::magi2::W3A8_REPO, "atomicchat/magi-2-w3a8/", "renamed"] {
+        let log = run(&dir, &["--model", spec, "-p", "snow"], false);
+        assert!(log.contains("catalog-only") && log.contains("sand-ai/MAGI-2-preview"), "{log}");
+    }
+    assert!(!dir.join("cache").join("AtomicChat--MAGI-2-W3A8").exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn download_only_resolves_deferred_files() {
     let dir = temp("download");
     let check = |model: &str, success| run(&dir, &["--download-only", "--model", model], success);

@@ -91,9 +91,12 @@ pub enum Format {
     GgufQ4,
     /// GGUF Q2_K / Q3_K mixes (`UD-Q2_K_XL`).
     GgufLow,
+    /// Atomic Chat's prequantized MAGI-2. No calibrated text kernel.
+    W3A8,
 }
 
 impl Format {
+    /// Formats with text decode profiles, in the order of the cluster rate arrays.
     pub const ALL: [Format; 7] = [
         Format::Bf16,
         Format::Q8,
@@ -103,8 +106,11 @@ impl Format {
         Format::GgufQ4,
         Format::GgufLow,
     ];
+    fn profile(self) -> Option<usize> {
+        Format::ALL.iter().position(|f| *f == self)
+    }
     fn index(self) -> usize {
-        Format::ALL.iter().position(|f| *f == self).unwrap()
+        self.profile().expect("calibrated kernel")
     }
     pub fn as_str(self) -> &'static str {
         match self {
@@ -115,6 +121,7 @@ impl Format {
             Format::GgufQ4K => "gguf-q4_k",
             Format::GgufQ4 => "gguf-q4_0",
             Format::GgufLow => "gguf-q2_k",
+            Format::W3A8 => "w3a8",
         }
     }
     /// The GGUF block type timed for this format.
@@ -133,7 +140,7 @@ impl Format {
             Format::Bf16 => 4,
             Format::Q8 | Format::GgufQ8 => 3,
             Format::Q4 | Format::GgufQ4K | Format::GgufQ4 => 2,
-            Format::GgufLow => 1,
+            Format::GgufLow | Format::W3A8 => 1,
         }
     }
 }
@@ -254,7 +261,7 @@ impl Cap {
     }
 }
 
-/// One tested model.
+/// One catalog entry.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct Model {
@@ -265,7 +272,7 @@ pub struct Model {
     /// Total parameters, in billions.
     pub params_b: f64,
     pub source: Source,
-    /// Bytes to download (all the files the model needs), in GB.
+    /// Download size in GB. For catalog-only entries this counts the listed checkpoint alone.
     pub download_gb: f64,
     /// Bytes read per decoded token as stored, in GB (the loader's `streaming N GB/token`); 0
     /// where no speed is estimated (the kinds other than chat, and the chat models whose bytes
@@ -1431,6 +1438,16 @@ pub const CATALOG: &[Model] = &[
              built from the preview's code, the model card and the weight index: not run with weights (docs/magi2.md). \
              Would keep 298 GB with the experts q4, 561 GB q8, 965 GB bf16: several GPUs' worth",
         ),
+    Model::new(crate::magi2::W3A8_REPO, Kind::Video, 509.0, 214.730_047_936, &[TextToVideo])
+        .family("MAGI-2")
+        .moe()
+        .active(27.0)
+        .fixed(Format::W3A8, "W3A8")
+        .note(
+            "Catalog only. Atomic Chat's 41-shard, 3-bit conversion of the full 482B MAGI-2 transformer with stereo audio. \
+             The 214.73 GB covers the transformer alone. The text encoder, tokenizer, TurboVAED and EAR VAE are separate. \
+             Non-commercial MAGI license. oxinfer cannot run the packed expert banks or the full pipeline (docs/magi2.md).",
+        ),
     Model::new("inworld/voice-isolator", Kind::Audio, 0.064, 0.49, &[VoiceIsolation]).note(
         "48 kHz voice isolation (oxinfer isolate, /v1/audio/isolations): voice-isolator-v1 offline (64M, 256 MB; 2.4x real \
          time on an M5 Max with Metal), --mode streaming the realtime one (58M, 233 MB; 63 ms latency, about real time \
@@ -2033,6 +2050,8 @@ pub enum Runs {
     /// Fits in memory; where it computes is not looked at (the kinds without a speed estimate:
     /// they use the GPU backend for their matmuls when there is one).
     InMemory,
+    /// Listed for reference, no execution path in this build.
+    CatalogOnly,
 }
 
 impl Runs {
@@ -2042,6 +2061,7 @@ impl Runs {
             Runs::Cpu => "cpu",
             Runs::Streamed => "streamed",
             Runs::InMemory => "memory",
+            Runs::CatalogOnly => "catalog-only",
         }
     }
 }
@@ -2195,10 +2215,30 @@ impl Row {
         let mut variants: Vec<Variant> = variants_of(m)
             .into_iter()
             .map(|(label, format, args, memory_gb, token_gb)| {
+                let Some(profile) = format.profile() else {
+                    return Variant {
+                        label,
+                        format,
+                        args,
+                        memory_gb,
+                        token_gb,
+                        runs: Runs::CatalogOnly,
+                        tok_s: None,
+                        basis: None,
+                        recommended: false,
+                        accel: Accel {
+                            prefill: Unit::Unavailable,
+                            decode: Unit::Unavailable,
+                            decode_measured: false,
+                            streamed: false,
+                            label: "catalog only".into(),
+                        },
+                    };
+                };
                 let in_ram = hw.memory_budget_gb().is_none_or(|b| memory_gb <= b);
                 let cpu = speed(
                     token_gb,
-                    hw.cpu_rates[format.index()] * CPU_FIT[format.index()],
+                    hw.cpu_rates[profile] * CPU_FIT[profile],
                     m.layers,
                     if m.moe { CPU_MOE_LAYER_MS } else { CPU_LAYER_MS },
                 );
@@ -2218,7 +2258,7 @@ impl Row {
                     let s = if measured > 0.0 {
                         measured * scale
                     } else {
-                        speed(token_gb, r.rates[format.index()] * scale, m.layers, r.layer_ms)?
+                        speed(token_gb, r.rates[profile] * scale, m.layers, r.layer_ms)?
                     };
                     (fits && plan && (r.moe || !m.moe)).then_some((s, scaled))
                 });
@@ -2259,7 +2299,9 @@ impl Row {
             })
             .or_else(|| variants.iter().enumerate().min_by(|a, b| a.1.memory_gb.total_cmp(&b.1.memory_gb)))
             .map(|(i, _)| i);
-        if let Some(i) = pick {
+        if let Some(i) = pick
+            && variants[i].runs != Runs::CatalogOnly
+        {
             variants[i].recommended = true;
         }
         Row {
@@ -2404,6 +2446,7 @@ pub fn family_picks(rows: &[Row]) -> Vec<bool> {
             }
         };
         let in_memory = |r: &Row| r.recommended().runs != Runs::Streamed;
+        cands.retain(|&i| rows[i].recommended().runs != Runs::CatalogOnly);
         keep(&mut cands, &|r| derivative(r.model).is_none());
         keep(&mut cands, &|r| r.disk_short_gb.is_none());
         keep(&mut cands, &|r| r.on_disk && in_memory(r));
@@ -2669,7 +2712,7 @@ const MTP_GAIN_METAL: f64 = 1.13;
 /// Tokens per second of `d` decoding on a CPU that streams at `rates` ([`calibrate`], or
 /// [`guess_cpu_rates`]).
 pub fn cpu_tok_s(d: &Decode, rates: &[f64; 7]) -> Option<f64> {
-    let i = d.format.index();
+    let i = d.format.profile()?;
     let layer_ms = if d.moe { CPU_MOE_LAYER_MS } else { CPU_LAYER_MS };
     let gain = if d.mtp { mtp_gain(None, false) } else { 1.0 };
     speed(d.token_gb, rates[i] * CPU_FIT[i], d.layers, layer_ms).map(|s| s * gain)
@@ -2752,7 +2795,7 @@ pub fn gpu_decodes(kind: GpuKind, d: &Decode, source: &str, arch: Option<&str>) 
 impl GpuRef {
     /// The rate of the reference device for weights of `format`, GB/s (0: not decoded there).
     pub fn rate(&self, format: Format) -> f64 {
-        self.rates[format.index()]
+        format.profile().map_or(0.0, |i| self.rates[i])
     }
 }
 
@@ -2770,6 +2813,8 @@ pub enum Unit {
     Gpu(GpuKind),
     /// Apple's Neural Engine, through Core ML.
     NeuralEngine,
+    /// A model listed for reference only.
+    Unavailable,
 }
 
 impl Unit {
@@ -2779,6 +2824,7 @@ impl Unit {
             Unit::Cpu => "cpu",
             Unit::Gpu(k) => k.as_str(),
             Unit::NeuralEngine => "neural-engine",
+            Unit::Unavailable => "unavailable",
         }
     }
     pub fn label(self) -> &'static str {
@@ -2788,6 +2834,7 @@ impl Unit {
             Unit::Gpu(GpuKind::Cuda) => "GPU (CUDA)",
             Unit::Gpu(GpuKind::Vulkan) => "GPU (Vulkan)",
             Unit::NeuralEngine => "Neural Engine",
+            Unit::Unavailable => "Unavailable",
         }
     }
 }
@@ -3391,7 +3438,12 @@ pub fn render(hw: &Hardware, rows: &[Row], all: bool) -> String {
                 "CAN".into(),
             ]);
         }
-        for (i, v) in r.variants.iter().filter(|v| all || v.recommended).enumerate() {
+        for (i, v) in r
+            .variants
+            .iter()
+            .filter(|v| all || v.recommended || v.runs == Runs::CatalogOnly)
+            .enumerate()
+        {
             let disk = match (r.on_disk, r.disk_short_gb) {
                 (true, _) => "on disk".to_string(),
                 (false, Some(short)) => format!("{} ({} short)", gb(r.model.download_gb), gb(short)),
@@ -3408,7 +3460,7 @@ pub fn render(hw: &Hardware, rows: &[Row], all: bool) -> String {
                 if first { r.model.repo.to_string() } else { String::new() },
                 format!("{}{}", v.label, if all && v.recommended { " *" } else { "" }),
                 if first { disk } else { String::new() },
-                gb(v.memory_gb),
+                if v.runs == Runs::CatalogOnly { "-".into() } else { gb(v.memory_gb) },
                 v.accel.label.clone(),
                 speed,
                 if first {
@@ -3511,7 +3563,7 @@ pub fn to_json(hw: &Hardware, rows: &[Row]) -> serde_json::Value {
                 "label": v.label,
                 "format": v.format.as_str(),
                 "args": v.args,
-                "memory_gb": r(v.memory_gb),
+                "memory_gb": (v.runs != Runs::CatalogOnly).then(|| r(v.memory_gb)),
                 "token_gb": r(v.token_gb),
                 "runs_on": v.runs.as_str(),
                 "decode_tok_s": ro(v.tok_s),
@@ -3762,6 +3814,32 @@ mod tests {
         let full = CATALOG.iter().find(|m| m.repo == "sand-ai/MAGI-2").unwrap();
         let gb: Vec<i64> = variants_of(full).iter().map(|v| v.3.round() as i64).collect();
         assert_eq!(gb, [965, 561, 298]);
+    }
+
+    #[test]
+    fn atomic_magi2_is_a_fixed_catalog_entry() {
+        let h = hw(512.0, Some((GpuKind::Cuda, "GB10", 128.0)), 200.0);
+        let repo = crate::magi2::W3A8_REPO;
+        let m = lookup(repo).unwrap();
+        assert_eq!(family_id(m), family_id(lookup(crate::magi2::FULL_REPO).unwrap()));
+        assert_eq!(m.kind, Kind::Video);
+        assert_eq!(m.caps, &[Cap::TextToVideo]);
+        assert_eq!(packaging(m), "W3A8");
+        let rows = [Row::new(m, &h)];
+        assert_eq!(rows[0].variants.len(), 1);
+        assert!(rows[0].disk_short_gb.is_some_and(|g| (g - 14.73).abs() < 0.01));
+        let entry = &to_json(&h, &rows)["models"][0];
+        let v = &entry["variants"][0];
+        assert_eq!(entry["family_pick"], false);
+        assert_eq!(v["recommended"], false);
+        assert_eq!(v["format"], "w3a8");
+        assert_eq!(v["args"], "");
+        assert_eq!(v["runs_on"], "catalog-only");
+        assert!(v["memory_gb"].is_null());
+        assert!(v["decode_tok_s"].is_null());
+        let table = render(&h, &rows, false);
+        assert!(table.contains(repo) && table.contains("catalog only"));
+        assert!(cpu_tok_s(&decode_of(repo, None, m.download_gb), &h.cpu_rates).is_none());
     }
 
     #[test]
@@ -4081,9 +4159,10 @@ mod tests {
         // No GPU.
         let rows = survey(&hw(128.0, None, 500.0));
         assert!(rows.iter().all(|r| {
-            r.variants
-                .iter()
-                .all(|v| v.accel.prefill == Unit::Cpu && v.accel.decode == Unit::Cpu)
+            r.variants.iter().all(|v| match v.runs {
+                Runs::CatalogOnly => v.accel.prefill == Unit::Unavailable && v.accel.decode == Unit::Unavailable,
+                _ => v.accel.prefill == Unit::Cpu && v.accel.decode == Unit::Cpu,
+            })
         }));
 
         // Core ML packages: the Neural Engine, or a note that it is missing.

@@ -37,9 +37,14 @@ pub mod wan_vae;
 use anyhow::Result;
 use std::path::Path;
 
-/// The two Hugging Face repositories.
+/// Sand AI's two releases.
 pub const PREVIEW_REPO: &str = "sand-ai/MAGI-2-preview";
 pub const FULL_REPO: &str = "sand-ai/MAGI-2";
+/// Atomic Chat's 41-shard quantization of the full transformer.
+pub const W3A8_REPO: &str = "AtomicChat/MAGI-2-W3A8";
+/// Report the limitation before fetching the transformer or any preview components.
+pub const W3A8_STATUS: &str = "AtomicChat/MAGI-2-W3A8 is catalog-only. The full MAGI-2 pipeline and its packed W3A8 expert banks \
+    are unavailable in oxinfer. For local generation use sand-ai/MAGI-2-preview (docs/magi2.md).";
 /// MAGI-2's own text encoder and video decoder repositories.
 pub const FULL_TEXT_REPO: &str = "Qwen/Qwen3.5-27B";
 pub const FULL_DECODER_REPO: &str = "sand-ai/MAGI-2-TurboVAED";
@@ -47,8 +52,27 @@ pub const FULL_AUDIO_REPO: &str = "earlab/EAR_VAE";
 
 /// Whether `spec` names one of MAGI-2's repositories.
 pub fn is_repo(spec: &str) -> bool {
-    let s = spec.trim_end_matches('/').to_ascii_lowercase();
-    s == PREVIEW_REPO.to_ascii_lowercase() || s == FULL_REPO.to_ascii_lowercase()
+    [PREVIEW_REPO, FULL_REPO, W3A8_REPO]
+        .iter()
+        .any(|repo| spec.trim_end_matches('/').eq_ignore_ascii_case(repo))
+}
+
+/// Identify a local copy by the quantizer metadata even if the folder was renamed.
+pub fn is_w3a8(path: &Path) -> bool {
+    if path
+        .to_str()
+        .is_some_and(|s| s.trim_end_matches('/').eq_ignore_ascii_case(W3A8_REPO))
+    {
+        return true;
+    }
+    let quant = path.join("quantization.json");
+    if !quant.metadata().is_ok_and(|m| m.is_file() && m.len() <= 64 * 1024) {
+        return false;
+    }
+    std::fs::read(quant)
+        .ok()
+        .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok())
+        .is_some_and(|meta| meta["source"] == FULL_REPO && meta["format"] == "w3a8_int8")
 }
 
 /// Whether `dir` holds a MAGI-2 release in the preview's layout (a `preview/` transformer and a

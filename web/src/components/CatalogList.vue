@@ -220,6 +220,7 @@ function speedText(m) {
 
 function variantLine(m) {
   const v = recommendedVariant(m);
+  if (v.runs_on === 'catalog-only') return `${fmtGb(m.download_gb)} download · Catalog only`;
   const parts = [`${fmtGb(m.download_gb)} download`, `${fmtGb(v.memory_gb)} in memory`];
   if (v.label && v.label !== m.packaging && v.label !== 'as stored') parts.push(`runs as ${v.label.replace('--quant ', '')}`);
   const s = speedText(m);
