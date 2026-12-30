@@ -1745,12 +1745,13 @@ impl SendPtr {
 }
 
 #[derive(Clone, Copy)]
-struct SendSel(*mut Vec<u32>);
-unsafe impl Send for SendSel {}
-unsafe impl Sync for SendSel {}
-impl SendSel {
+struct SendSel<T>(*mut Vec<T>);
+// SAFETY: workers only write the distinct slots assigned by the caller.
+unsafe impl<T: Send> Send for SendSel<T> {}
+unsafe impl<T: Send> Sync for SendSel<T> {}
+impl<T> SendSel<T> {
     #[inline(always)]
-    fn get(self) -> *mut Vec<u32> {
+    fn get(self) -> *mut Vec<T> {
         self.0
     }
 }
@@ -3276,10 +3277,23 @@ impl<'a> Mistral5Model<'a> {
         let (ne, f, l) = (mc.experts, mc.hidden, mc.latent);
         let mut logits = vec![0f32; t * ne];
         crate::moe::router_logits(&m.router, sc, h, t, &mut logits);
-        let routes: Vec<Vec<(usize, f32)>> = logits
-            .chunks(ne)
-            .map(|lg| route(lg, &m.bias, mc.top_k, mc.scale, mc.bias_on_logits))
-            .collect();
+        let select = |lg: &[f32]| route(lg, &m.bias, mc.top_k, mc.scale, mc.bias_on_logits);
+        let routes: Vec<Vec<(usize, f32)>> = if t >= 32 && logits.len() >= 1 << 14 {
+            // A large prompt can select its rows independently. Keep
+            // each token's sigmoid scores, tie breaks and sums unchanged.
+            let mut routes = vec![Vec::new(); t];
+            let dst = SendSel(routes.as_mut_ptr());
+            crate::pool::run(t.div_ceil(4), &|i| {
+                for r in 4 * i..(4 * i + 4).min(t) {
+                    let row = select(&logits[r * ne..(r + 1) * ne]);
+                    // SAFETY: each task owns its four rows until run returns.
+                    unsafe { *dst.get().add(r) = row };
+                }
+            });
+            routes
+        } else {
+            logits.chunks(ne).map(select).collect()
+        };
         if let Some(s) = &self.stream {
             // (Weight streaming reads the experts a pass routes to before they run.)
             let mut used: Vec<usize> = routes.iter().flatten().map(|r| r.0).collect();
