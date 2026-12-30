@@ -429,6 +429,10 @@ fn dot_row(kind: GgmlType, src: &[u8], table: &[f32], x: &[f32]) -> f32 {
             acc[u] += unsafe { *table.get_unchecked(ix[u] as usize) } * xs[u];
         }
     });
+    sum_lanes(acc)
+}
+
+fn sum_lanes(acc: [f32; 8]) -> f32 {
     (acc[0] + acc[4]) + (acc[1] + acc[5]) + ((acc[2] + acc[6]) + (acc[3] + acc[7]))
 }
 
@@ -443,11 +447,30 @@ pub(crate) fn decode_row(kind: GgmlType, src: &[u8], scale: f32, table: &[f32], 
 /// path's tiled GEMM over decoded rows.
 pub(crate) const DECODE_MAX_T: usize = 8;
 
+thread_local! {
+    static INDEPENDENT_ROWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Preserve a solo step's reduction order when columns belong to
+/// independent sessions. A prompt still uses its original reduction.
+pub(crate) struct IndependentRows(bool);
+
+pub(crate) fn independent_rows() -> IndependentRows {
+    IndependentRows(INDEPENDENT_ROWS.replace(true))
+}
+
+impl Drop for IndependentRows {
+    fn drop(&mut self) {
+        INDEPENDENT_ROWS.set(self.0);
+    }
+}
+
 /// One matmul of [`run_jobs`]: `y[j * n_out + r] = row r . x[j]` for the `t` rows of `x`.
 pub(crate) struct Job<'j> {
     pub m: &'j GgufMatrix,
     pub x: &'j [f32],
     pub t: usize,
+    pub independent: bool,
     pub y: *mut f32,
 }
 unsafe impl Send for Job<'_> {}
@@ -504,7 +527,18 @@ pub(crate) unsafe fn run_jobs(jobs: &[Job]) {
                 }
                 decode_table(m.kind, row, table, &mut w);
                 for c in 0..j.t {
-                    let d = crate::kernels::dot(&w, &j.x[c * n..(c + 1) * n]) * sc[r];
+                    let x = &j.x[c * n..(c + 1) * n];
+                    let d = if j.independent {
+                        let mut acc = [0f32; 8];
+                        for (w, x) in w.as_chunks::<8>().0.iter().zip(x.as_chunks::<8>().0) {
+                            for u in 0..8 {
+                                acc[u] += w[u] * x[u];
+                            }
+                        }
+                        sum_lanes(acc)
+                    } else {
+                        crate::kernels::dot(&w, x)
+                    } * sc[r];
                     // SAFETY: row r of token c of this job's output (the contract).
                     unsafe { *j.y.add(c * no + r) = d };
                 }
@@ -528,6 +562,7 @@ pub(crate) fn matmul_multi(jobs: &mut [(&GgufMatrix, &mut [f32])], x: &[f32], t:
                 m,
                 x,
                 t,
+                independent: INDEPENDENT_ROWS.get(),
                 y: y.as_mut_ptr(),
             }
         })
@@ -1657,6 +1692,7 @@ fn expert_stage(lins: &[&Lin], xs: &[&[f32]], ns: &[usize], ys: &mut [Vec<f32>],
             m,
             x: xs[i],
             t: ns[i],
+            independent: INDEPENDENT_ROWS.get(),
             y: ys[i].as_mut_ptr(),
         });
     }
@@ -1906,7 +1942,10 @@ impl HostCache {
         let (last, count) = self.recent.entry(key).or_default();
         let elapsed = self.clock - *last;
         *last = self.clock;
-        let bonus = if tokens > 1 {
+        // Independent decode rows are one visit per selected expert.
+        // Counting them as a short prompt gives even a one-off selection
+        // the maximum bonus at width two, degenerating into plain LRU.
+        let bonus = if tokens > 1 && !INDEPENDENT_ROWS.get() {
             let uses = (16 * rows as u64 * pass / tokens as u64).min(8 * pass);
             *count = (uses / pass) as u8;
             uses

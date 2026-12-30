@@ -766,8 +766,9 @@ kernels to 15 rows (a DGX Spark's CPU: 26.6 tok/s in all before, 28.0 after:
 Inkling-2's sessions on the CPU run as rows of CPU passes too (AD-Q4_K: 31 / 32 / 28 to 31
 tok/s in all at 2 / 4 / 8 requests before, 34 / 37 / 37 after:
 [inkling.md](inkling.md#several-conversations-in-one-pass-on-metal-and-on-the-cpu-december-17)).
-Not batched: LookAtMyQuant packs
-(one-token plans of their own) and sessions past 262144 positions. With `mtp=1` (not the
+[LookAtMyQuant packs](lookatmyquant.md#concurrent-cpu-sessions) share up to eight
+rows per CPU pass. Their GPU plans still take one session at a time.
+Sessions past 262144 positions run individually. With `mtp=1` (not the
 default for Qwen4) the requests of its MTP decoder took turns (no batched step in
 `OXINFER_BATCH_TRACE`; 62 to 70 tok/s in all at 2, 4 and 8 requests, a late request's first
 token after 8 to 19 s); since its rounds hand over to plain batched steps beside other

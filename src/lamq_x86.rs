@@ -66,7 +66,7 @@ unsafe fn rows<const K: usize, const TR: bool, const TC: usize>(job: &Job, scale
             }
         }
         for (j, a) in sums.iter().enumerate() {
-            *job.y.add(j * job.m.n_out + r) = reduce(*a, TC == 1) * scales[r];
+            *job.y.add(j * job.m.n_out + r) = reduce(*a, TC == 1 || job.independent) * scales[r];
         }
     }
 }
@@ -141,11 +141,7 @@ unsafe fn indices16<const K: usize, const TR: bool>(src: &[u8], start: usize) ->
 unsafe fn reduce(a: __m256, one: bool) -> f32 {
     let mut v = [0f32; 8];
     _mm256_storeu_ps(v.as_mut_ptr(), a);
-    if one {
-        (v[0] + v[4]) + (v[1] + v[5]) + ((v[2] + v[6]) + (v[3] + v[7]))
-    } else {
-        v.iter().sum()
-    }
+    if one { super::sum_lanes(v) } else { v.iter().sum() }
 }
 
 #[cfg(test)]
@@ -185,6 +181,7 @@ mod tests {
                         m: &m,
                         x: &x,
                         t,
+                        independent: false,
                         y: y.as_mut_ptr(),
                     };
                     // SAFETY: output covers all rows, x has eight inputs.

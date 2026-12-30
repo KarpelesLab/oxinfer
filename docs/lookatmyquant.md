@@ -127,6 +127,25 @@ also gave byte-identical logits with four-token chunks on the prompt
 `Once upon a time` and three greedy steps. Whole-model throughput varied
 with other work on the host and the cost of bringing in experts from disk.
 
+### Concurrent CPU sessions
+
+On the CPU, concurrent Qwen4 requests share a pass in groups of up to
+eight. The pass reads each selected cold expert once per layer, even
+when several sessions select it. The cache counts that as one decode
+visit. Each session keeps the same reduction order as a solo decode.
+Longer batches split into balanced groups. The GPU plans continue
+to run one session at a time.
+
+On a 3.5-10.6GB split pack, the stock router and a 256 MiB host cache,
+all logits matched the individual requests at widths 2, 4, 8 and 15.
+These were 12-token synthetic prompts followed by five decode steps
+per session (including two warmup steps). To repeat the comparison:
+
+```sh
+ROWS_CHECK=1 OXINFER_ROWS_CPU=1 OXINFER_ROWS_CTX=12 OXINFER_ROWS_EXPERT_MB=256 \
+cargo run --profile ci --all-features --example rows_bench -- "$pack" 3 2,4,8,15
+```
+
 ## Decoding on Metal
 
 A pack's decode steps run on a plan of their own (`src/lamq_metal.rs`, kernels in

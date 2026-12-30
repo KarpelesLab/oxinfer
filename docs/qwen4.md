@@ -1694,8 +1694,9 @@ of two one-token steps ran in 48.3 to 48.9 ms, 24 ms a step, where a request alo
 ms a token (25.5 tok/s). That was two things of ours, both removed since: a lone request
 now gets 24.6 to 25.3 ms a token
 ([performance.md](performance.md#a-lone-cpu-request-through-the-server-december-17)).
-Streamed weights, LookAtMyQuant packs and sessions with interventions or image
-rows take turns as before.
+On Metal, streamed weights, LookAtMyQuant packs and sessions with interventions or image
+rows take turns. The CPU now batches both [streamed weights](streaming.md)
+and [LookAtMyQuant packs](lookatmyquant.md#concurrent-cpu-sessions).
 
 Not run: the GSQ-RCO builds and the looped model's release through the server on Metal (the
 looped form is in the tests), an M5 (the `m5` kernels ran on the M3 Ultra in the test), more

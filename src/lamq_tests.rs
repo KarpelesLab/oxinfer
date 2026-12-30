@@ -1274,6 +1274,18 @@ fn cold_cache_preserves_repeated_routes_in_a_small_budget() {
         }
     }
     assert!(cold.stats().hits > 0);
+    cold.trim();
+    {
+        let before = cold.stats().hits;
+        let _batch = independent_rows();
+        for step in 0..8 {
+            for l in 0..n {
+                let expert = if l == 0 { 2 } else { 2 + step % 2 };
+                cold.get_many(l, &[(expert, 1)], 2).unwrap();
+            }
+        }
+        assert!(cold.stats().hits > before);
+    }
     for l in 0..n {
         cold.get_many(l, &[(2, 1), (3, 64)], 64).unwrap();
     }
@@ -1390,4 +1402,63 @@ fn packed_matvec_assigns_complete_rows_to_each_block() {
             assert!(groups <= (k / 256).max(1));
         }
     }
+}
+
+/// Each cold expert should be requested once for all rows sharing it.
+/// Later steps use different positions and routes, including QSA selection.
+#[test]
+fn cpu_batches_share_cold_experts_and_preserve_every_logit() {
+    let base = crate::testdir::path("lamq-cpu-rows");
+    let split = base.join("split");
+    write_tiny_pack(&split, &base.join("twin"), true);
+    crate::gpu::on_cpu(|| {
+        let mut files = ModelFiles::open(&split, true).unwrap();
+        configure(&mut files, None, Some(1)).unwrap();
+        let cfg = crate::config::QwenConfig::load(&split).unwrap();
+        let m = crate::qwen::QwenModel::load(cfg, &files, crate::model::Quant::Bf16).unwrap();
+        let store = files.lamq().unwrap().cold().unwrap();
+        let count = || {
+            let s = store.stats();
+            s.hits + s.misses
+        };
+        let mut s = m.new_session();
+        m.forward(&mut s, &[72, 101, 108, 108, 111, 32, 87, 111, 114, 108, 100]);
+        let before = count();
+        let mut solo = s.clone();
+        let first = m.forward(&mut solo, &[33]);
+        let lookups = count() - before;
+        assert!(lookups > 0);
+        let mut rows = vec![s; 16];
+        for b in [2, 4, 8, 15, 16] {
+            let before = count();
+            let mut same = rows.clone();
+            let mut refs: Vec<_> = same[..b].iter_mut().collect();
+            let got = m.forward_batch(&mut refs, &vec![33; b]);
+            let err = got
+                .iter()
+                .flatten()
+                .zip(first.iter().cycle())
+                .fold(0f32, |d, (u, v)| d.max((u - v).abs()));
+            assert!(got.iter().all(|r| r == &first), "width {b}, largest difference {err}");
+            assert_eq!(count() - before, lookups * b.div_ceil(DECODE_MAX_T) as u64, "width {b}");
+        }
+        for (i, s) in rows.iter_mut().enumerate() {
+            if i > 0 {
+                m.forward(s, &vec![64 + i as u32; i]);
+            }
+        }
+        let mut solo = rows.clone();
+        for (step, b) in [16, 15, 8, 4, 2, 8, 16].into_iter().enumerate() {
+            let tokens: Vec<_> = (0..b).map(|i| ((step * 29 + i * 7) % 127) as u32).collect();
+            let mut refs: Vec<_> = rows[..b].iter_mut().collect();
+            let got = m.forward_batch(&mut refs, &tokens);
+            for (i, &tk) in tokens.iter().enumerate() {
+                let want = m.forward(&mut solo[i], &[tk]);
+                let d = want.iter().zip(&got[i]).fold(0f32, |a, (u, v)| a.max((u - v).abs()));
+                assert!(got[i] == want, "step {step} width {b} row {i}, max error {d}");
+                assert_eq!(solo[i].pos, rows[i].pos);
+            }
+        }
+    });
+    let _ = std::fs::remove_dir_all(base);
 }

@@ -204,8 +204,7 @@ impl QwenModel<'_> {
         let (h, v) = (self.cfg.hidden_size, self.cfg.vocab_size);
         // Qwen4: its own rows (`exp_forward_rows` in `qwen4exp.rs`), and the head over them.
         if let Some(ex) = &self.exp {
-            if (self.stream.is_some() && crate::gpu::active().is_some())
-                || self.lamq_head.is_some()
+            if ((self.stream.is_some() || self.lamq_head.is_some()) && crate::gpu::active().is_some())
                 || sess.iter().any(|s| s.exp.is_none() || s.deepstack.is_some())
             {
                 return one_by_one(sess);
@@ -219,7 +218,12 @@ impl QwenModel<'_> {
             // routed experts took the prompt's GEMM from 8 rows whatever the decode kernels'
             // limit was; see `decode_rows` in `moe.rs`.)
             let _wide = self.batch_scope(b);
-            let per = b.div_ceil(b.div_ceil(self.batch_width().max(1)));
+            let pack = self.lamq_head.is_some().then(crate::lamq::independent_rows);
+            let mut width = self.batch_width().max(1);
+            if pack.is_some() {
+                width = width.min(crate::lamq::DECODE_MAX_T);
+            }
+            let per = b.div_ceil(b.div_ceil(width));
             let mut logits = Vec::with_capacity(b);
             for (ss, ts) in sess.chunks_mut(per).zip(tokens.chunks(per)) {
                 // The output mixer and LM head live in the same unit.
