@@ -345,13 +345,13 @@ impl Depth {
         Ok(Self::MoGe(Box::new(moge::MoGe::load(&file)?)))
     }
 
-    fn estimate(&self, pano: &RgbImage) -> Result<Vec<f32>> {
+    fn estimate(&self, pano: &RgbImage, cache: &mut depth::ViewCache) -> Result<Vec<f32>> {
         if let Self::Given(d) = self {
             return Ok(d.clone());
         }
         let start = Instant::now();
         let mut i = 0;
-        let map = depth::estimate(pano, 512, |view| {
+        let map = cache.estimate(pano, 512, |view| {
             i += 1;
             eprint!("\r[depth view {i}/12, {:.1}s]", start.elapsed().as_secs_f64());
             match self {
@@ -364,7 +364,7 @@ impl Depth {
             }
         })?;
         eprintln!(
-            "\n[panorama depth {:.2}s, {} pixels at far plane]",
+            "\n[panorama depth {:.2}s, {i} new views, {} pixels at far plane]",
             start.elapsed().as_secs_f64(),
             map.valid.iter().filter(|&&v| v == 0).count()
         );
@@ -452,13 +452,14 @@ pub fn run(args: &Args) -> Result<()> {
         }
         let masks = selections(args, &pano)?;
         let range = Depth::load(args, pano.width * pano.height)?;
+        let mut cache = depth::ViewCache::default();
         let mut save_depth = f.save_depth.as_deref();
         let scene = scene::reconstruct(
             pano,
             masks,
             f.inpaint,
             |image| {
-                let d = range.estimate(image)?;
+                let d = range.estimate(image, &mut cache)?;
                 if let Some(path) = save_depth.take() {
                     std::fs::write(path, d.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())
                         .with_context(|| format!("write {}", path.display()))?;

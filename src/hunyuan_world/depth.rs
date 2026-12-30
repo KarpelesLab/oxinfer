@@ -91,7 +91,7 @@ impl Camera {
 struct View {
     camera: Camera,
     depth: Vec<f32>,
-    size: usize,
+    image: RgbImage,
 }
 
 impl View {
@@ -108,7 +108,7 @@ impl View {
         if margin <= 0. {
             return None;
         }
-        let n = self.size;
+        let n = self.image.width;
         let px = |u: f32| ((u + 1.) * (0.5 * n as f32) - 0.5).clamp(0., (n - 1) as f32);
         let (u, v) = (px(x), px(y));
         let (x0, y0) = (u as usize, v as usize);
@@ -182,21 +182,49 @@ fn offsets(views: &[View]) -> Vec<f32> {
 /// vertical field of view (focal length = size / 2). Return one optical-axis
 /// depth per input pixel, with non-positive or non-finite values for missing
 /// depth. Scale is relative when using a monocular relative-depth model.
-pub fn estimate(pano: &RgbImage, size: usize, mut infer: impl FnMut(&RgbImage) -> Result<Vec<f32>>) -> Result<RangeMap> {
-    check_panorama(pano)?;
-    ensure!((16..=4096).contains(&size), "perspective view size must be in 16..=4096");
-    let mut views = Vec::new();
-    for (i, camera) in cameras().into_iter().enumerate() {
-        let depth = infer(&camera.render(pano, size)).with_context(|| format!("depth view {}/12", i + 1))?;
-        ensure!(
-            depth.len() == size * size,
-            "expected {} depths for {size}x{size} view, got {}",
-            size * size,
-            depth.len()
-        );
-        views.push(View { camera, depth, size });
+pub fn estimate(pano: &RgbImage, size: usize, infer: impl FnMut(&RgbImage) -> Result<Vec<f32>>) -> Result<RangeMap> {
+    ViewCache::default().estimate(pano, size, infer)
+}
+
+/// Reuse the last twelve predictions for a sequence of inpainted layers.
+/// Use one cache per depth model. Each projected RGB buffer must match byte
+/// for byte before its depth is reused, including changes across the seam.
+#[derive(Default)]
+pub struct ViewCache {
+    views: Vec<View>,
+}
+
+impl ViewCache {
+    /// Like [`estimate`], skipping predictions for unchanged views. Scale
+    /// alignment is always recalculated over the complete set.
+    pub fn estimate(&mut self, pano: &RgbImage, size: usize, mut infer: impl FnMut(&RgbImage) -> Result<Vec<f32>>) -> Result<RangeMap> {
+        check_panorama(pano)?;
+        ensure!((16..=4096).contains(&size), "perspective view size must be in 16..=4096");
+        for (i, camera) in cameras().into_iter().enumerate() {
+            let image = camera.render(pano, size);
+            if self.views.get(i).is_some_and(|old| old.image == image) {
+                continue;
+            }
+            let depth = infer(&image).with_context(|| format!("depth view {}/12", i + 1))?;
+            ensure!(
+                depth.len() == size * size,
+                "expected {} depths for {size}x{size} view, got {}",
+                size * size,
+                depth.len()
+            );
+            let view = View { camera, depth, image };
+            if let Some(v) = self.views.get_mut(i) {
+                *v = view;
+            } else {
+                self.views.push(view);
+            }
+        }
+        stitch(pano, &self.views)
     }
-    let shifts = offsets(&views);
+}
+
+fn stitch(pano: &RgbImage, views: &[View]) -> Result<RangeMap> {
+    let shifts = offsets(views);
     let (w, h) = (pano.width, pano.height);
     let lon: Vec<_> = (0..w).map(|x| (((x as f32 + 0.5) / w as f32 - 0.5) * TAU).sin_cos()).collect();
     let mut distance = Vec::with_capacity(w * h);
@@ -284,6 +312,31 @@ mod tests {
             assert!(dot(cam.right, cam.down).abs() < 1e-6);
             assert!((dot(cam.down, cam.down) - 1.).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn inpainting_reuses_only_unchanged_views() -> Result<()> {
+        let mut cache = ViewCache::default();
+        let mut img = pano();
+        let predict = |im: &RgbImage| Ok(im.data.as_chunks::<3>().0.iter().map(|p| p[0] as f32).collect::<Vec<_>>());
+        let first = cache.estimate(&img, 32, predict)?;
+        let repeated = cache.estimate(&img, 32, |_| unreachable!())?;
+        assert_eq!(first.distance, repeated.distance);
+        // Touch a strip straddling the longitude seam.
+        for y in 28..36 {
+            for x in [126, 127, 0, 1] {
+                img.data[(y * 128 + x) * 3] = 80;
+            }
+        }
+        let mut calls = 0;
+        let refreshed = cache.estimate(&img, 32, |im| {
+            calls += 1;
+            predict(im)
+        })?;
+        assert!((1..12).contains(&calls));
+        assert_ne!(first.distance, refreshed.distance);
+        assert_eq!(estimate(&img, 32, predict)?.distance, refreshed.distance);
+        Ok(())
     }
 
     #[test]
