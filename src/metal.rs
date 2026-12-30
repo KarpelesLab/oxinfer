@@ -2968,6 +2968,38 @@ pub struct MetalBackend {
 unsafe impl Send for MetalBackend {}
 unsafe impl Sync for MetalBackend {}
 
+impl Drop for MetalBackend {
+    fn drop(&mut self) {
+        let st = self.staging.get_mut().unwrap_or_else(|p| p.into_inner());
+        let release: MsgVoid = self.o.msg_send();
+        let ids = [
+            st.x,
+            st.y,
+            st.stats.id,
+            st.gb.id,
+            st.aq.id,
+            st.ak.id,
+            st.av.id,
+            st.asc.id,
+            st.ao.id,
+            st.xh.id,
+            st.rs.id,
+            st.m_src.id,
+            st.m_tiles.id,
+            st.m_slots.id,
+            st.m_gu.id,
+            st.m_ah.id,
+            st.m_rs2.id,
+            st.m_o.id,
+        ];
+        for id in ids.into_iter().filter(|id| !id.is_null()) {
+            // SAFETY: each staging slot owns one buffer and no call
+            // can still have a reference to the backend.
+            unsafe { release(id, self.sels.release) };
+        }
+    }
+}
+
 struct Sels {
     command_buffer: Sel,
     compute_encoder: Sel,
@@ -3724,37 +3756,35 @@ impl MetalBackend {
 
     /// Makes `g` at least `bytes` long (replaced buffers are released).
     fn grow(&self, g: &mut Grow, bytes: usize) -> bool {
-        if g.cap >= bytes && !g.id.is_null() {
+        self.grow_buffer(&mut g.id, &mut g.cap, bytes)
+    }
+
+    /// The queue has completed the last use of this staging buffer.
+    /// Keep the old buffer and capacity if the larger allocation fails.
+    fn grow_buffer(&self, slot: &mut Id, capacity: &mut usize, bytes: usize) -> bool {
+        if *capacity >= bytes && !slot.is_null() {
             return true;
         }
+        let Some(cap) = bytes.max(16).checked_next_multiple_of(PAGE).and_then(|n| n.checked_mul(2)) else {
+            return false;
+        };
         let new_len: MsgNewBufLen = self.o.msg_send();
-        let void: MsgVoid = self.o.msg_send();
-        let cap = bytes.max(16).div_ceil(PAGE) * PAGE * 2;
         let id = unsafe { new_len(self.device, self.sels.new_buffer_len, cap, 0) };
         if id.is_null() {
             return false;
         }
-        if !g.id.is_null() {
-            unsafe { void(g.id, self.sels.release) };
+        if !slot.is_null() {
+            let release: MsgVoid = self.o.msg_send();
+            // SAFETY: one owned reference from newBufferWithLength.
+            unsafe { release(*slot, self.sels.release) };
         }
-        g.id = id;
-        g.cap = cap;
+        *slot = id;
+        *capacity = cap;
         true
     }
 
     fn ensure_staging(&self, st: &mut Staging, x_bytes: usize, y_bytes: usize) -> bool {
-        let new_len: MsgNewBufLen = self.o.msg_send();
-        if st.x_cap < x_bytes {
-            let cap = x_bytes.div_ceil(PAGE) * PAGE * 2;
-            st.x = unsafe { new_len(self.device, self.sels.new_buffer_len, cap, 0) };
-            st.x_cap = if st.x.is_null() { 0 } else { cap };
-        }
-        if st.y_cap < y_bytes {
-            let cap = y_bytes.div_ceil(PAGE) * PAGE * 2;
-            st.y = unsafe { new_len(self.device, self.sels.new_buffer_len, cap, 0) };
-            st.y_cap = if st.y.is_null() { 0 } else { cap };
-        }
-        !st.x.is_null() && !st.y.is_null()
+        self.grow_buffer(&mut st.x, &mut st.x_cap, x_bytes) && self.grow_buffer(&mut st.y, &mut st.y_cap, y_bytes)
     }
 }
 
@@ -6058,6 +6088,23 @@ mod tests {
         }
         b.mma.as_ref()?;
         Some(b)
+    }
+
+    #[test]
+    fn staging_grows_and_survives_a_failed_resize() {
+        let Ok(be) = MetalBackend::new() else { return };
+        let mut st = be.staging.lock().unwrap();
+        assert!(be.ensure_staging(&mut st, PAGE, PAGE));
+        let old = (st.x, st.y);
+        let more = st.x_cap + 1;
+        assert!(be.ensure_staging(&mut st, more, PAGE));
+        assert_ne!(st.x, old.0);
+        assert_eq!(st.y, old.1);
+        let grown = (st.x, st.x_cap, st.y, st.y_cap);
+        assert!(!be.ensure_staging(&mut st, usize::MAX, PAGE));
+        assert!(!be.ensure_staging(&mut st, PAGE, usize::MAX));
+        assert!(be.ensure_staging(&mut st, more, PAGE));
+        assert_eq!((st.x, st.x_cap, st.y, st.y_cap), grown);
     }
 
     fn rnd(seed: &mut u64) -> f32 {
