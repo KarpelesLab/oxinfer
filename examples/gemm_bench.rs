@@ -9,6 +9,15 @@
 //! 512 tokens. Prints GOP/s (two per multiply-add) for the best of
 //! seven interleaved rounds.
 //!
+//! Extra formats include `I8` (row scales), `FP8` (128×128 block scales),
+//! `MXFP8` (32-column E8M0 scales), `NVFP4_SCALED` (one tensor-wide factor),
+//! and LookAtMyQuant's table formats `LM4,LM5,LM6,LM8,RTR1,RTR2,RTR3,RTR4`.
+//! To time float prompts over expanded weights, for example:
+//!
+//! ```text
+//! EXPAND=1 GEMMS=f32 cargo run --release --example gemm_bench -- RTR3,LM6,NVFP4_SCALED 1 1024 2048 128
+//! ```
+//!
 //! `MLX4` includes the native affine Q4 group offsets. Set `GROUP` to
 //! choose their interval. `EXPAND=1` also times single-threaded expansion
 //! of 8×512 weight tiles, independently of the prompt product.
@@ -63,6 +72,8 @@ fn main() -> anyhow::Result<()> {
             } else {
                 bench(&oxinfer::quant::quantize_q4_f32(&wf(), n_out, n_in), t, rounds, expand)
             }
+        } else if let Some(m) = scaled_sample(name, n_out, n_in, &mut seed)? {
+            bench(&m, t, rounds, expand)
         } else {
             let kind = GgmlType::ALL
                 .into_iter()
@@ -150,4 +161,119 @@ fn bench<M: QMat>(m: &M, t: usize, rounds: usize, expand: bool) -> ([f64; 7], Op
         }
     }
     (best, if expand { expansion(m, rounds) } else { None })
+}
+
+/// Synthetic formats that carry scales or a table alongside the packed codes.
+fn scaled_sample(name: &str, rows: usize, cols: usize, seed: &mut u64) -> anyhow::Result<Option<GgufMatrix>> {
+    use oxinfer::ggml::{BlockScales, GgmlType::*};
+    use oxinfer::quant::PageVec;
+
+    let mut next = || {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (*seed >> 32) as u32
+    };
+    let mut bytes = |n| {
+        let mut v = PageVec::<u8>::zeroed(n);
+        for x in v.iter_mut() {
+            *x = next() as u8;
+        }
+        v
+    };
+    let scales = |n| {
+        let mut v = PageVec::<f32>::zeroed(n);
+        for (i, s) in v.iter_mut().enumerate() {
+            *s = (1 + i % 15) as f32 / 1024.0;
+        }
+        v.into()
+    };
+    let name = name.to_ascii_uppercase();
+    let (kind, count) = match name.as_str() {
+        "I8" => return GgufMatrix::i8(bytes(rows * cols).into(), scales(rows), rows, cols).map(Some),
+        "FP8" | "MXFP8" => {
+            let mut data = bytes(rows * cols);
+            for x in data.iter_mut() {
+                // Keep E4M3 finite.
+                if *x & 127 == 127 {
+                    *x -= 1;
+                }
+            }
+            if name == "FP8" {
+                let n = rows.div_ceil(128) * cols.div_ceil(128);
+                return GgufMatrix::fp8(data.into(), scales(n), rows, cols, (128, 128)).map(Some);
+            }
+            let mut power = bytes(rows * cols.div_ceil(32));
+            for x in power.iter_mut() {
+                *x = 119 + *x % 8;
+            }
+            return GgufMatrix::fp8_e8m0(data.into(), power.into(), rows, cols, (1, 32)).map(Some);
+        }
+        "NVFP4_SCALED" => {
+            anyhow::ensure!(
+                cols.is_multiple_of(NVFP4.block_size()),
+                "NVFP4 needs a multiple of {} columns",
+                NVFP4.block_size()
+            );
+            let data = random_blocks(NVFP4, rows * cols / NVFP4.block_size(), seed);
+            let mut m = GgufMatrix::from_bytes(NVFP4, &data, rows, cols)?;
+            m.set_factor(0.125)?;
+            return Ok(Some(m));
+        }
+        "LM4" => (LM4, 16),
+        "LM5" => (LM5, 32),
+        "LM6" => (LM6, 64),
+        "LM8" => (LM8, 256),
+        "RTR1" => (RTR1, 4096),
+        "RTR2" => (RTR2, 4096),
+        "RTR3" => (RTR3, 4096),
+        "RTR4" => (RTR4, 4096),
+        _ => return Ok(None),
+    };
+    anyhow::ensure!(cols.is_multiple_of(32), "LookAtMyQuant needs a multiple of 32 columns");
+    let mut m = GgufMatrix::new(kind, bytes(rows * kind.row_bytes(cols)).into(), rows, cols)?;
+    // These matrices store one scale per row, followed by the shared lookup table.
+    let mut table = PageVec::<f32>::zeroed(rows + count);
+    for (i, s) in table[..rows].iter_mut().enumerate() {
+        *s = (1 + i % 31) as f32 / 32.0;
+    }
+    for level in table[rows..].iter_mut() {
+        *level = (next() % 2001) as f32 / 1000.0 - 1.0;
+    }
+    m.block_scales = Some(BlockScales {
+        s: table.into(),
+        e8m0: None,
+        rows: 1,
+        cols,
+    });
+    Ok(Some(m))
+}
+
+#[test]
+fn extra_formats_have_finite_expandable_weights() {
+    for name in [
+        "I8",
+        "FP8",
+        "MXFP8",
+        "NVFP4_SCALED",
+        "LM4",
+        "LM5",
+        "LM6",
+        "LM8",
+        "RTR1",
+        "RTR2",
+        "RTR3",
+        "RTR4",
+    ] {
+        let m = scaled_sample(name, 5, 576, &mut 1).unwrap().unwrap();
+        let mut rows = vec![0.0; 5 * 576];
+        m.dequantize_rows(0, 5, &mut rows);
+        assert!(rows.iter().all(|x| x.is_finite()), "{name}");
+        let mut tile = vec![0.0; 3 * 512];
+        assert!(m.dequantize_block(1, 4, 64, 576, &mut tile));
+        for (a, b) in tile.chunks_exact(512).zip(rows[576..].chunks_exact(576)) {
+            assert_eq!(a, &b[64..], "{name}");
+        }
+    }
+    assert!(scaled_sample("rtr1", 1, 33, &mut 1).is_err());
+    assert!(scaled_sample("NVFP4_SCALED", 1, 32, &mut 1).is_err());
+    assert!(scaled_sample("Q4_K", 1, 256, &mut 1).unwrap().is_none());
 }
