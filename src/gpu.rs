@@ -487,6 +487,12 @@ pub trait Backend: Send + Sync {
     fn attention_cached(&self, _j: &mut AttnJob) -> bool {
         false
     }
+    /// Mistral 5 prompt attention after the first chunk, with the CPU's
+    /// accumulation order. A dense prefix and sparse suffix use different
+    /// orders. Returns false for the caller's implementation.
+    fn mistral5_attention(&self, _j: &mut AttnJob) -> bool {
+        false
+    }
     /// See [`GdnJob`]. False (the state untouched) when the backend does not run it.
     fn gdn_rule(&self, _j: &mut GdnJob) -> bool {
         false

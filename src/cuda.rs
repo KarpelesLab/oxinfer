@@ -5633,7 +5633,7 @@ impl Backend for CudaBackend {
         true
     }
 
-    fn attention_cached(&self, job: &mut crate::gpu::AttnJob) -> bool {
+    fn mistral5_attention(&self, job: &mut crate::gpu::AttnJob) -> bool {
         self.sparse_mqa(job)
     }
 
@@ -7424,6 +7424,9 @@ mod tests {
         }
         for (heads, rows) in [(16, 33), (32, 131)] {
             sparse_mqa_case(&be, heads, rows, 4096, false);
+            if cfg!(target_arch = "aarch64") {
+                sparse_mqa_case(&be, heads, rows, 1537, false);
+            }
         }
     }
 
@@ -7437,6 +7440,9 @@ mod tests {
         for heads in [16, 32] {
             for rows in [32, 128, 512] {
                 sparse_mqa_case(&be, heads, rows, 65536, true);
+                if cfg!(target_arch = "aarch64") {
+                    sparse_mqa_case(&be, heads, rows, 2048, true);
+                }
             }
         }
     }
@@ -7450,14 +7456,15 @@ mod tests {
         let mut cache = crate::model::LayerCache::new(1, HD);
         cache.push(&k, &v, positions);
         let start = positions - rows;
-        let step = start / 2048;
+        let dense = positions <= 2048;
+        let step = (start / 2048).max(1);
         let sel: Vec<Option<Vec<u32>>> = (0..rows)
             .map(|r| Some((0..2048).map(|i| (r + i * step + ((73 * i + 7 * r) % step)) as u32).collect()))
             .collect();
         let mut want = vec![0f32; q.len()];
         let mut got = vec![0f32; q.len()];
-        let run = |out: &mut [f32], p: &[Option<Vec<u32>>]| {
-            be.attention_cached(&mut crate::gpu::AttnJob {
+        let run = |out: &mut [f32], p: Option<&[Option<Vec<u32>>]>| {
+            be.mistral5_attention(&mut crate::gpu::AttnJob {
                 q: &q,
                 k: &k,
                 v: &v,
@@ -7466,20 +7473,25 @@ mod tests {
                 nh: heads,
                 nkv: 1,
                 hd: HD,
-                sel: Some(p),
+                sel: p,
                 out,
             })
         };
-        assert!(run(&mut got, &sel), "device declined sparse attention");
+        let selected = (!dense).then_some(sel.as_slice());
+        assert!(run(&mut got, selected), "device declined attention");
         for _ in 0..if time { 3 } else { 1 } {
             let ts = Instant::now();
-            crate::qwen4exp::attention_sel(&q, &cache, heads, rows, start, &sel, &mut want);
+            if dense {
+                crate::model::attention_prefill(&q, &cache, heads, rows, start, None, None, &mut want);
+            } else {
+                crate::qwen4exp::attention_sel(&q, &cache, heads, rows, start, &sel, &mut want);
+            }
             let ms = ts.elapsed().as_secs_f64() * 1e3;
             let ts = Instant::now();
-            assert!(run(&mut got, &sel));
+            assert!(run(&mut got, selected));
             if time {
                 eprintln!(
-                    "heads {heads} rows {rows} CPU {ms:.3} ms CUDA {:.3} ms",
+                    "heads {heads} rows {rows} dense {dense} CPU {ms:.3} ms CUDA {:.3} ms",
                     ts.elapsed().as_secs_f64() * 1e3
                 );
             }
@@ -7487,11 +7499,15 @@ mod tests {
                 assert_eq!(a.to_bits(), b.to_bits(), "heads {heads} row item {i}: {a} vs {b}");
             }
         }
+        if dense {
+            return;
+        }
+        assert!(!run(&mut got, None));
         let mut bad = sel;
         bad[0].as_mut().unwrap()[1] = positions as u32;
-        assert!(!run(&mut got, &bad));
+        assert!(!run(&mut got, Some(&bad)));
         bad[0] = None;
-        assert!(!run(&mut got, &bad));
+        assert!(!run(&mut got, Some(&bad)));
     }
 
     /// `index_scores`: every score has the bits of the host's sum (`kernels::dot` of each

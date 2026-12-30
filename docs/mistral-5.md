@@ -744,7 +744,7 @@ matched those selected by the CPU, including the single-query cases.
 | 8 | 65,536 | 130.8 | 48.4 | 36.6 |
 | 8 | 131,072 | 257.9 | 82.2 | 69.9 |
 
-### Sparse prompt attention on CUDA
+### Multi-query prompt attention on CUDA
 
 `OXINFER_MISTRAL5_DEVICE_ATTN=1` lets a CUDA device with direct access to host
 pages compute attention over the 2048 positions the indexer selected for each
@@ -762,10 +762,18 @@ every output bit and includes the host checks in the CUDA times. For 512 queries
 over 65,536 positions the median of three runs on a GB10 with 20 CPU threads was
 349 ms on CPU and 11.3 ms on CUDA with 16 heads, 661 ms and 21.5 ms with 32 heads.
 
+On aarch64 this switch also handles dense chunks after the first one, through
+position 2048. The dense kernel uses one fused multiply-add chain per score
+and per output value, as in the NEON prefill kernel. Each row sees only the
+prefix up to that token. The first chunk retains its separate GEMM path.
+For 512 queries ending at 2048 positions, the same benchmark took 12.2 ms on
+CPU and 7.1 ms on CUDA with 16 heads, 24.2 ms and 12.3 ms with 32 heads.
+
 With a generated checkpoint (width 64, two attention layers, Nano's head counts
 and widths), a 16,384-token prompt in chunks of 512 took 21.2 and 21.8 seconds
 with CPU sparse attention, 1.2 seconds in both runs with CUDA. Both configurations
-used CUDA indexer scoring. All recorded positions and the logits of 16 steps after
+used CUDA indexer scoring and CPU attention on dense chunks after the first.
+All recorded positions and the logits of 16 steps after
 the prompt matched byte for byte. This fixture has much smaller projections and
 experts than Nano and measures the effect of attention in isolation.
 

@@ -1,4 +1,4 @@
-//! Mistral 5's sparse prompt attention over a host KV cache on a unified CUDA device.
+//! Mistral 5's prompt attention over a host KV cache on a unified CUDA device.
 //! The selection and KV rows stay in place. Only the scores use device scratch.
 
 use super::{CudaBackend, decode, host_rows, touch_pages_mut};
@@ -34,8 +34,9 @@ impl CudaBackend {
         })
     }
 
-    /// Only the 2048 selected positions of a 256-wide multi-query head.
-    /// Validate every position before passing the list pointers to the GPU.
+    /// The 2048 selected positions of a 256-wide multi-query head, or the
+    /// causal prefix before selection begins. Validate every position
+    /// before passing the list pointers to the GPU.
     pub(super) fn sparse_mqa(&self, j: &mut AttnJob) -> bool {
         let (n, heads) = (j.t, j.nh);
         if n == 0
@@ -49,18 +50,25 @@ impl CudaBackend {
         {
             return false;
         }
-        let Some(sel) = j.sel.and_then(|s| s.get(..n)) else { return false };
         let Some(end) = j.start.checked_add(n) else { return false };
         if end > j.k.len().min(j.v.len()) / HD || n > j.q.len().min(j.out.len()) / (heads * HD) {
             return false;
         }
-        let mut positions = Vec::with_capacity(n);
-        for (r, list) in sel.iter().enumerate() {
-            let Some(list) = list.as_deref() else { return false };
-            if list.len() != TOP || list.iter().any(|&p| p as usize > j.start + r) {
-                return false;
+        let mut positions = Vec::new();
+        if let Some(lists) = j.sel {
+            let Some(sel) = lists.get(..n) else { return false };
+            positions.reserve(n);
+            for (r, list) in sel.iter().enumerate() {
+                let Some(list) = list.as_deref() else { return false };
+                if list.len() != TOP || list.iter().any(|&p| p as usize > j.start + r) {
+                    return false;
+                }
+                positions.push(list.as_ptr() as u64);
             }
-            positions.push(list.as_ptr() as u64);
+        } else if !cfg!(target_arch = "aarch64") || j.start == 0 || end > TOP || n < 32 {
+            // The first chunk has a different GEMM, the small passes use
+            // the step kernels and the dense kernels here match NEON.
+            return false;
         }
         let Some([score, softmax, values]) = self.sparse_kernels() else {
             return false;
@@ -81,19 +89,23 @@ impl CudaBackend {
         for r in (0..n).step_by(chunk) {
             let rows = chunk.min(n - r) as u32;
             let base = r * heads * HD;
-            let pos = positions[r..].as_ptr() as u64;
+            let (pos, prefix) = if positions.is_empty() {
+                (0u64, (j.start + r) as u32)
+            } else {
+                (positions[r..].as_ptr() as u64, 0u32)
+            };
             let nh = heads as u32;
             ok = self.launch3(
                 score as *mut c_void,
-                (64, rows, nh / 16),
+                (if prefix == 0 { 64 } else { (prefix + rows).div_ceil(32) }, rows, nh / 16),
                 512,
-                &mut args![j.q[base..].as_ptr() as u64, j.k.as_ptr() as u64, pos, sc, nh],
-            ) && self.launch(softmax as *mut c_void, (rows * nh, 1), 256, &mut args![sc])
+                &mut args![j.q[base..].as_ptr() as u64, j.k.as_ptr() as u64, pos, sc, nh, prefix],
+            ) && self.launch(softmax as *mut c_void, (rows * nh, 1), 256, &mut args![sc, nh, prefix])
                 && self.launch(
                     values as *mut c_void,
                     (rows, nh / 16),
                     256,
-                    &mut args![sc, j.v.as_ptr() as u64, pos, out.wrapping_add(base) as u64, nh],
+                    &mut args![sc, j.v.as_ptr() as u64, pos, out.wrapping_add(base) as u64, nh, prefix],
                 );
             if !ok {
                 break;
@@ -112,23 +124,37 @@ impl CudaBackend {
         // The host computes the first and last heads too. A different bit
         // sends the whole pass back to the CPU, including future calls.
         for (row, h) in [(0, 0), (n - 1, heads - 1)] {
-            let pos = sel[row].as_deref().unwrap();
             let start = (row * heads + h) * HD;
             let q = &j.q[start..start + HD];
             let mut scores = [0f32; TOP];
-            for (&p, x) in pos.iter().zip(&mut scores) {
-                let i = p as usize * HD;
-                *x = crate::kernels::dot(q, &j.k[i..i + HD]);
-            }
-            crate::kernels::softmax_inplace(&mut scores);
             let mut want = [0f32; HD];
-            for (&p, &x) in pos.iter().zip(&scores) {
-                let i = p as usize * HD;
-                crate::kernels::axpy(&mut want, x, &j.v[i..i + HD]);
+            if let Some(sel) = j.sel {
+                let pos = sel[row].as_deref().unwrap();
+                for (&p, x) in pos.iter().zip(&mut scores) {
+                    let i = p as usize * HD;
+                    *x = crate::kernels::dot(q, &j.k[i..i + HD]);
+                }
+                crate::kernels::softmax_inplace(&mut scores);
+                for (&p, &x) in pos.iter().zip(&scores) {
+                    let i = p as usize * HD;
+                    crate::kernels::axpy(&mut want, x, &j.v[i..i + HD]);
+                }
+            } else {
+                // attn_prefill's NEON tiles use one FMA chain per result.
+                let scores = &mut scores[..j.start + row + 1];
+                for (k, x) in j.k.as_chunks::<HD>().0.iter().zip(scores.iter_mut()) {
+                    *x = q.iter().zip(k).fold(0., |sum, (&a, &b)| a.mul_add(b, sum));
+                }
+                crate::kernels::softmax_inplace(scores);
+                for (v, &x) in j.v.as_chunks::<HD>().0.iter().zip(scores.iter()) {
+                    for (a, &b) in want.iter_mut().zip(v) {
+                        *a = x.mul_add(b, *a);
+                    }
+                }
             }
             if want.iter().zip(&j.out[start..start + HD]).any(|(a, b)| a.to_bits() != b.to_bits()) {
                 self.sparse.off.store(true, Ordering::Relaxed);
-                crate::batch::on_host("the device's sparse attention differs from the CPU");
+                crate::batch::on_host("the device's Mistral 5 attention differs from the CPU");
                 return false;
             }
         }
