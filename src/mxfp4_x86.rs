@@ -59,43 +59,26 @@ static VALUES: Values = {
     Values(v)
 };
 
-/// Expansion for the prompt GEMM. Only the low four index bits
-/// participate in a permutation of 16 values.
+/// One block of 32 weights in element order. The low four bits of each
+/// index select one of the 16 values for this scale.
+#[inline(always)]
+unsafe fn block(p: &[u8; 16], s: u8) -> [__m512; 2] {
+    let table = _mm512_load_ps(VALUES.0[s as usize].as_ptr());
+    let c = _mm_loadu_si128(p.as_ptr().cast());
+    let hi = _mm_srli_epi16::<4>(c);
+    let x = _mm512_cvtepu8_epi32(_mm_unpacklo_epi8(c, hi));
+    let y = _mm512_cvtepu8_epi32(_mm_unpackhi_epi8(c, hi));
+    [_mm512_permutexvar_ps(x, table), _mm512_permutexvar_ps(y, table)]
+}
+
+/// Expansion for the prompt GEMM.
 #[target_feature(enable = "avx512f,avx2")]
 unsafe fn expand(packed: &[u8], scales: &[u8], out: &mut [f32]) {
     for ((p, &s), o) in packed.as_chunks::<16>().0.iter().zip(scales).zip(out.as_chunks_mut::<32>().0) {
-        let table = _mm512_load_ps(VALUES.0[s as usize].as_ptr());
-        let c = _mm_loadu_si128(p.as_ptr().cast());
-        let hi = _mm_srli_epi16::<4>(c);
-        let x = _mm512_cvtepu8_epi32(_mm_unpacklo_epi8(c, hi));
-        let y = _mm512_cvtepu8_epi32(_mm_unpackhi_epi8(c, hi));
-        _mm512_storeu_ps(o.as_mut_ptr(), _mm512_permutexvar_ps(x, table));
-        _mm512_storeu_ps(o.as_mut_ptr().add(16), _mm512_permutexvar_ps(y, table));
+        let [a, b] = block(p, s);
+        _mm512_storeu_ps(o.as_mut_ptr(), a);
+        _mm512_storeu_ps(o.as_mut_ptr().add(16), b);
     }
-}
-
-/// Blocks at the same position in two rows, one row per half. Keep
-/// the original codes in bits 0..3 and choose the row with bit 4.
-#[inline(always)]
-unsafe fn pair(p: [&[u8; 16]; 2], s: [u8; 2]) -> [__m512; 4] {
-    let a = _mm512_load_ps(VALUES.0[s[0] as usize].as_ptr());
-    let b = _mm512_load_ps(VALUES.0[s[1] as usize].as_ptr());
-    let c = _mm256_set_m128i(_mm_loadu_si128(p[1].as_ptr().cast()), _mm_loadu_si128(p[0].as_ptr().cast()));
-    let hi = _mm256_srli_epi16::<4>(c);
-    let v = [
-        _mm256_permute4x64_epi64::<0xd8>(_mm256_unpacklo_epi8(c, hi)),
-        _mm256_permute4x64_epi64::<0xd8>(_mm256_unpackhi_epi8(c, hi)),
-    ];
-    let select = _mm256_blend_epi32::<0xcc>(_mm256_setzero_si256(), _mm256_set1_epi8(16));
-    let mut out = [_mm512_setzero_ps(); 4];
-    for k in 0..2 {
-        let t = _mm256_or_si256(_mm256_and_si256(v[k], _mm256_set1_epi8(15)), select);
-        let ix0 = _mm512_cvtepu8_epi32(_mm256_castsi256_si128(t));
-        let ix1 = _mm512_cvtepu8_epi32(_mm256_extracti128_si256::<1>(t));
-        out[k * 2] = _mm512_permutex2var_ps(a, ix0, b);
-        out[k * 2 + 1] = _mm512_permutex2var_ps(a, ix1, b);
-    }
-    out
 }
 
 /// 512 blocks of 16 bytes. The four-row loop below consumes one
@@ -118,15 +101,28 @@ unsafe fn pairs<const T: usize, const R: usize>(codes: &[[u8; 16]], scales: &[u8
         }
         for r in 0..R / 2 {
             let p = 2 * r * nb + i;
-            let w = pair(
-                [codes.get_unchecked(p), codes.get_unchecked(p + nb)],
-                [*scales.get_unchecked(p), *scales.get_unchecked(p + nb)],
-            );
-            for (t, a) in acc[r].iter_mut().enumerate() {
-                for (k, w) in w.iter().enumerate() {
-                    let xv = _mm256_loadu_si256(x.as_ptr().add(t * n + 32 * i + 8 * k).cast());
-                    let both = _mm512_castsi512_ps(_mm512_broadcast_i64x4(xv));
-                    *a = _mm512_add_ps(*a, _mm512_mul_ps(both, *w));
+            let a = block(codes.get_unchecked(p), *scales.get_unchecked(p));
+            let b = block(codes.get_unchecked(p + nb), *scales.get_unchecked(p + nb));
+            for k in 0..2 {
+                // Keep each row in eight accumulator lanes, adding positions
+                // 0..8 and then 8..16 in dot's order. With one token, multiply
+                // both rows by the same 16 inputs before pairing the products.
+                if T == 1 {
+                    let xv = _mm512_loadu_ps(x.as_ptr().add(32 * i + 16 * k));
+                    let (u, v) = (_mm512_mul_ps(xv, a[k]), _mm512_mul_ps(xv, b[k]));
+                    acc[r][0] = _mm512_add_ps(acc[r][0], _mm512_shuffle_f32x4::<0x44>(u, v));
+                    acc[r][0] = _mm512_add_ps(acc[r][0], _mm512_shuffle_f32x4::<0xee>(u, v));
+                    continue;
+                }
+                // Several tokens reuse the paired weights.
+                let lo = _mm512_shuffle_f32x4::<0x44>(a[k], b[k]);
+                let hi = _mm512_shuffle_f32x4::<0xee>(a[k], b[k]);
+                for (t, sum) in acc[r].iter_mut().enumerate() {
+                    let xp = x.as_ptr().add(t * n + 32 * i + 16 * k);
+                    let x0 = _mm512_castsi512_ps(_mm512_broadcast_i64x4(_mm256_loadu_si256(xp.cast())));
+                    let x1 = _mm512_castsi512_ps(_mm512_broadcast_i64x4(_mm256_loadu_si256(xp.add(8).cast())));
+                    *sum = _mm512_add_ps(*sum, _mm512_mul_ps(x0, lo));
+                    *sum = _mm512_add_ps(*sum, _mm512_mul_ps(x1, hi));
                 }
             }
         }
