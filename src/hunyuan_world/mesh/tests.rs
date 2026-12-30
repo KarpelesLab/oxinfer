@@ -42,7 +42,9 @@ fn ply_closed_inward_spheres_preserve_colors_and_layer_offsets() -> Result<()> {
     assert!(header.contains("element face 128\n"));
     let (vertices, triangles) = data[start..].split_at(stats.vertices * 15);
     let points: Vec<_> = vertices
-        .chunks_exact(15)
+        .as_chunks::<15>()
+        .0
+        .iter()
         .enumerate()
         .map(|(index, v)| {
             let (radius, color) = if index < 34 { (2.0, 42) } else { (1.0, 7) };
@@ -55,7 +57,7 @@ fn ply_closed_inward_spheres_preserve_colors_and_layer_offsets() -> Result<()> {
     assert_eq!(points[0], [0.0, 0.0, 2.0]);
     assert_eq!(triangles.len(), stats.triangles * 13);
     let mut edges = std::collections::HashMap::new();
-    for (i, f) in triangles.chunks_exact(13).enumerate() {
+    for (i, f) in triangles.as_chunks::<13>().0.iter().enumerate() {
         assert_eq!(f[0], 3);
         let idx = [word(&f[1..]), word(&f[5..]), word(&f[9..])];
         for j in 0..3 {
@@ -125,9 +127,9 @@ fn glb_named_nodes_texture_uvs_and_wrapped_seam() -> Result<()> {
     assert_eq!(view(1).len(), 6);
     assert_eq!(view(2), crate::png::encode_rgb(8, 4, front.rgb));
     assert_eq!(view(5), crate::png::encode_rgb(8, 4, layer().rgb));
-    let uv: Vec<_> = view(3).chunks_exact(20).map(|v| float(&v[12..])).collect();
+    let uv: Vec<_> = view(3).as_chunks::<20>().0.iter().map(|v| float(&v[12..])).collect();
     assert!(uv.iter().any(|&u| u > 1.0));
-    for f in view(4).chunks_exact(6) {
+    for f in view(4).as_chunks::<6>().0 {
         let u = [0, 2, 4].map(|i| uv[u16::from_le_bytes([f[i], f[i + 1]]) as usize]);
         assert!(u.into_iter().reduce(f32::max).unwrap() - u.into_iter().reduce(f32::min).unwrap() <= 0.125);
     }
