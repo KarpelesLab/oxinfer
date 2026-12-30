@@ -494,6 +494,28 @@ on free prose there is rarely a match and the round is a plain one-token step.
   chances over the measured verification time) beat the recent rate of that decoder's rounds (or
   of a plain step when its policy chose one).
 
+The bigram index keeps the most recent occurrence of each pair and a
+link at each token to the previous occurrence. A lookup starts directly
+at the last token's link. A short rewind restores previous occurrences
+and a long rewind rebuilds just the retained prefix.
+
+These timings isolate the host drafter on the first 131,072 tokens of
+`src/engine.rs`. Build includes creating and dropping the drafter. Clone
+includes copying the index and calibration. Restore sets the same
+context again. The final column times appending the next 1,024 tokens
+one at a time, proposing a draft after each, then rewinding. Each cell
+shows the previous and new median over eight alternating runs with
+`rustc -O` on a shared Threadripper 9970X running Linux. Model execution
+and tokenization are excluded. Every proposed draft agreed at the next
+2,048 positions with each tokenizer.
+
+| Tokenizer | Build (ms) | Clone (µs) | Restore (µs) | 1,024 drafts (µs) |
+|---|---:|---:|---:|---:|
+| NemoChonk Nano 95B | 5.26 → 2.21 | 2,286 → 131 | 29.1 → 7.0 | 365 → 272 |
+| Muse Glimmer 1.5 30B | 9.67 → 2.97 | 2,299 → 179 | 51.9 → 7.8 | 765 → 503 |
+| Qwen4-35B-A3B | 7.15 → 2.80 | 2,943 → 151 | 52.0 → 8.1 | 686 → 399 |
+| Nemotron-Labs-Cascade-3-30B-A3B | 5.80 → 2.67 | 2,233 → 95 | 43.4 → 7.9 | 899 → 548 |
+
 On by default (`--no-lookup`, engine / C API / server key `lookup=0`), for every family the
 engine decodes plainly (Gemma 4 / 3, Qwen, Llama 3, Mistral Large 4, DeepSeek V4) and inside
 DSpark and MTP decoding; not with the Gemma 4 assistant drafter or Core ML models. From the

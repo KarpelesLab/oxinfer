@@ -328,8 +328,11 @@ impl Policy {
 #[derive(Clone)]
 pub struct Lookup {
     toks: Vec<u32>,
-    /// Bigram `(a << 32) | b` to the positions of `b` (increasing).
-    index: HashMap<u64, Vec<u32>>,
+    /// Bigram `(a << 32) | b` to the last position of `b`.
+    index: HashMap<u64, u32>,
+    /// Previous end position of the same bigram. Zero cannot end
+    /// a bigram and marks the end of the chain.
+    previous: Vec<u32>,
     memory: Memory,
     pub policy: Policy,
     pub opts: LookupOptions,
@@ -338,6 +341,15 @@ pub struct Lookup {
 
 fn bigram(a: u32, b: u32) -> u64 {
     (u64::from(a) << 32) | u64::from(b)
+}
+
+/// Right-align the last tokens. The caller waits for a full window
+/// before consulting the verification memory.
+fn memory_context(tokens: &[u32]) -> [u32; MEMORY_CONTEXT] {
+    let mut ctx = [0; MEMORY_CONTEXT];
+    let tail = &tokens[tokens.len().saturating_sub(MEMORY_CONTEXT)..];
+    ctx[MEMORY_CONTEXT - tail.len()..].copy_from_slice(tail);
+    ctx
 }
 
 impl Lookup {
@@ -350,6 +362,7 @@ impl Lookup {
         Self {
             toks: Vec::new(),
             index: HashMap::new(),
+            previous: Vec::new(),
             memory: Memory::default(),
             policy: Policy {
                 prior: crate::spec_cost::CostPrior::detect(opts.fast_verify),
@@ -397,45 +410,66 @@ impl Lookup {
         self.toks.is_empty()
     }
 
+    /// Complete the index after an append or a long rewind. Each
+    /// token adds one link regardless of how frequent its bigram is.
+    fn index_tail(&mut self) {
+        self.previous.reserve(self.toks.len() - self.previous.len());
+        if self.previous.is_empty() && !self.toks.is_empty() {
+            self.previous.push(0);
+        }
+        for i in self.previous.len()..self.toks.len() {
+            let k = bigram(self.toks[i - 1], self.toks[i]);
+            self.previous.push(self.index.insert(k, i as u32).unwrap_or(0));
+        }
+    }
+
     /// Appends tokens to the context.
     pub fn extend(&mut self, tokens: &[u32]) {
-        for &t in tokens {
-            if let Some(&p) = self.toks.last() {
-                self.index.entry(bigram(p, t)).or_default().push(self.toks.len() as u32);
-            }
-            self.toks.push(t);
-        }
+        self.toks.extend_from_slice(tokens);
+        self.index_tail();
     }
 
     /// Drops the context from position `len` on.
     pub fn truncate(&mut self, len: usize) {
-        while self.toks.len() > len {
-            let i = self.toks.len() - 1;
-            if i > 0 {
-                let k = bigram(self.toks[i - 1], self.toks[i]);
-                if let Some(v) = self.index.get_mut(&k) {
-                    debug_assert_eq!(v.last().copied(), Some(i as u32));
-                    v.pop();
-                    if v.is_empty() {
-                        self.index.remove(&k);
-                    }
-                }
-            }
-            self.toks.pop();
+        if len >= self.toks.len() {
+            return;
         }
+        if len < self.toks.len() - len {
+            self.toks.truncate(len);
+            self.index.clear();
+            self.previous.clear();
+            self.index_tail();
+            return;
+        }
+        for i in (len..self.toks.len()).rev() {
+            let k = bigram(self.toks[i - 1], self.toks[i]);
+            let head = match self.previous[i] {
+                0 => self.index.remove(&k),
+                p => self.index.insert(k, p),
+            };
+            debug_assert_eq!(head, Some(i as u32));
+        }
+        self.toks.truncate(len);
+        self.previous.truncate(len);
     }
 
     /// A new conversation: the context and the memory are cleared (the calibration and the
     /// measured verification costs are kept: they describe the model and the machine).
     pub fn reset(&mut self) {
         self.toks.clear();
+        self.previous.clear();
         self.index.clear();
         self.memory.clear();
     }
 
     /// Replaces the context (a restored session).
     pub fn set_tokens(&mut self, tokens: &[u32]) {
-        let common = self.toks.iter().zip(tokens).take_while(|(a, b)| a == b).count();
+        let n = self.toks.len().min(tokens.len());
+        let common = if self.toks[..n] == tokens[..n] {
+            n
+        } else {
+            self.toks.iter().zip(tokens).take_while(|(a, b)| a == b).count()
+        };
         self.truncate(common);
         self.extend(&tokens[common..]);
     }
@@ -447,14 +481,18 @@ impl Lookup {
         if n < 3 {
             return None;
         }
-        let cands = self.index.get(&bigram(self.toks[n - 2], self.toks[n - 1]))?;
+        // The suffix itself is the head, so its first predecessor
+        // starts the search directly, with no hash lookup.
+        let mut prior = self.previous[n - 1] as usize;
         let mut best: Option<(usize, usize)> = None;
-        let mut found: Vec<(usize, usize)> = Vec::new();
-        for &p in cands.iter().rev().take(MAX_CANDIDATES + 1) {
-            let p = p as usize;
-            if p + 1 >= n {
-                continue; // the suffix itself
+        let mut found = [(0u32, 0u8); MAX_CANDIDATES];
+        let mut count = 0;
+        for _ in 0..MAX_CANDIDATES {
+            if prior == 0 {
+                break;
             }
+            let p = prior;
+            prior = self.previous[p] as usize;
             let mut m = 2;
             while m < MAX_MATCH && m <= p && self.toks[p - m] == self.toks[n - 1 - m] {
                 m += 1;
@@ -462,15 +500,16 @@ impl Lookup {
             if m < self.opts.min_match {
                 continue;
             }
-            found.push((p, m));
+            found[count] = (self.toks[p + 1], m as u8);
+            count += 1;
             if best.is_none_or(|b| m > b.1) {
                 best = Some((p, m));
             }
         }
         let (p, m) = best?;
         let next = self.toks[p + 1];
-        let floor = m.min(4);
-        let agree = found.iter().filter(|&&(q, mq)| mq >= floor && self.toks[q + 1] == next).count();
+        let floor = m.min(4) as u8;
+        let agree = found[..count].iter().filter(|&&(token, mq)| mq >= floor && token == next).count();
         Some((p, m, agree))
     }
 
@@ -488,9 +527,13 @@ impl Lookup {
         d.matched = m;
         let n = self.toks.len();
         let cons = usize::from(agree >= 2);
-        let mut ctx: Vec<u32> = self.toks[n.saturating_sub(MEMORY_CONTEXT)..].to_vec();
-        for (i, &t) in self.toks[p + 1..n.min(p + 1 + k_max)].iter().enumerate() {
-            if self.opts.memory && ctx.len() == MEMORY_CONTEXT && self.memory.refuted(&ctx, t) {
+        let mut ctx = memory_context(&self.toks);
+        let proposal = &self.toks[p + 1..n.min(p + 1 + k_max)];
+        d.tokens.reserve_exact(proposal.len());
+        d.chances.reserve_exact(proposal.len());
+        d.class.reserve_exact(proposal.len());
+        for (i, &t) in proposal.iter().enumerate() {
+            if self.opts.memory && n + i >= MEMORY_CONTEXT && self.memory.refuted(&ctx, t) {
                 d.vetoed = true;
                 self.stats.vetoed += 1;
                 break;
@@ -499,10 +542,8 @@ impl Lookup {
             d.tokens.push(t);
             d.chances.push(self.policy.chance(class));
             d.class.push(class);
-            if ctx.len() == MEMORY_CONTEXT {
-                ctx.remove(0);
-            }
-            ctx.push(t);
+            ctx.rotate_left(1);
+            ctx[MEMORY_CONTEXT - 1] = t;
         }
         d
     }
@@ -555,14 +596,14 @@ impl Lookup {
             return;
         }
         let n = self.toks.len();
-        let mut ctx: Vec<u32> = self.toks[n.saturating_sub(MEMORY_CONTEXT)..].to_vec();
+        let mut ctx = memory_context(&self.toks);
         for (j, &d) in drafts.iter().enumerate().take(accepted + 1) {
             let Some(&actual) = out.get(j) else { break };
-            if ctx.len() == MEMORY_CONTEXT {
+            if n + j >= MEMORY_CONTEXT {
                 self.memory.observe(&ctx, d, actual);
-                ctx.remove(0);
             }
-            ctx.push(actual);
+            ctx.rotate_left(1);
+            ctx[MEMORY_CONTEXT - 1] = actual;
         }
     }
 
@@ -923,6 +964,65 @@ mod tests {
         assert_eq!(lk.draft(2).tokens, [40, 0]);
         lk.set_tokens(&[8, 1, 2, 3, 40, 0, 5, 2, 3]);
         assert_eq!(lk.draft(2).tokens, [40, 0]);
+    }
+
+    #[test]
+    fn occurrence_chains_follow_rewinds_and_restores() {
+        // Slow reference without an index. Include more matches than
+        // the candidate cap, ties and overlapping repeated suffixes.
+        fn reference(t: &[u32], minimum: usize) -> Option<(usize, usize, usize)> {
+            let n = t.len();
+            if n < 3 {
+                return None;
+            }
+            let matches: Vec<_> = t[..n - 1]
+                .windows(2)
+                .enumerate()
+                .rev()
+                .filter(|(_, w)| *w == &t[n - 2..])
+                .take(MAX_CANDIDATES)
+                .filter_map(|(i, _)| {
+                    let m = t[..i + 2]
+                        .iter()
+                        .rev()
+                        .zip(t.iter().rev())
+                        .take(MAX_MATCH)
+                        .take_while(|(a, b)| a == b)
+                        .count();
+                    (m >= minimum).then_some((i + 1, m))
+                })
+                .collect();
+            let &(p, m) = matches.iter().max_by_key(|&&(p, m)| (m, p))?;
+            let agree = matches.iter().filter(|&&(q, k)| k >= m.min(4) && t[q + 1] == t[p + 1]).count();
+            Some((p, m, agree))
+        }
+        let mut lk = Lookup::new(LookupOptions::default());
+        let mut seed = 99u32;
+        for width in [1, 2, 7, 65] {
+            let tokens: Vec<_> = (0..600)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (seed >> 8) % width
+                })
+                .collect();
+            for min in [2, 4, 32, 65] {
+                lk.opts.min_match = min;
+                lk.reset();
+                for &end in &[0, 1, 3, 20, 180, 520, 510, 315, 2, 0, 99, 512] {
+                    lk.set_tokens(&tokens[..end]);
+                    assert_eq!(lk.tokens(), &tokens[..end]);
+                    assert_eq!(lk.find(), reference(lk.tokens(), min));
+                    let mut branch = lk.clone();
+                    branch.truncate(end.saturating_sub(4));
+                    branch.extend(&tokens[100..106]);
+                    assert_eq!(branch.find(), reference(branch.tokens(), min));
+                    for &t in &tokens[end..end + 8] {
+                        lk.extend(&[t]);
+                        assert_eq!(lk.find(), reference(lk.tokens(), min));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
