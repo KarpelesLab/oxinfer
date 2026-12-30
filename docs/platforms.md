@@ -1553,6 +1553,18 @@ These times exclude opening the model. With OmniCoder-9B Q4_K_M, `pf_check`
 gave identical tokens and top 20 log probabilities for 64 greedy steps after
 64, 256, 511, 512 and 2048 prompt tokens.
 
+For a cold start, `OXINFER_NVRTC_THREADS=8` lets NVRTC split its optimization
+passes across up to eight workers per compilation. The count is capped at the
+available host parallelism. Values below two or an unset variable leave NVRTC
+at its default. Older versions that reject `--split-compile` retry without it.
+Split compilation can produce different machine code, so it is opt-in and has
+separate cache entries (`-split8.bin` for eight workers).
+
+Measured on the same machine with the driver's cache disabled, one cold
+`nvrtcCompileProgram` call took 65.9 s for the main module and 27.4 s with eight
+workers. The Q4_K and Q6_K modules took 12.1 and 9.2 s, down to 5.4 and 3.9 s.
+OmniCoder-9B gave the same token and log probability traces above.
+
 Measured on an RTX 5080 (16 GB, compute capability 12.0) against a 64-core AVX-512 CPU, with a
 3,600-token prompt for the language models; "same" is the CPU path's result compared with `--device
 cuda`.

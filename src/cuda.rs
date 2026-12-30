@@ -3869,7 +3869,7 @@ impl CudaBackend {
 /// Compiles `src` with NVRTC for compute capability `sm` into a native binary (or PTX when NVRTC
 /// cannot give one), NUL-terminated for `cuModuleLoadData`. Without `--use_fast_math` (`fast`
 /// false) single-precision subnormals are not flushed to zero, as some kernels require.
-fn nvrtc_image_as(src: &str, name: &str, sm: (c_int, c_int), fast: bool) -> Result<Vec<u8>> {
+fn nvrtc_image_as(src: &str, name: &str, sm: (c_int, c_int), fast: bool, threads: Option<usize>) -> Result<Vec<u8>> {
     let nvrtc = {
         use dlsym::Bindings;
         // SAFETY: libnvrtc's initialisers have no preconditions.
@@ -3884,9 +3884,20 @@ fn nvrtc_image_as(src: &str, name: &str, sm: (c_int, c_int), fast: bool) -> Resu
         bail!("nvrtcCreateProgram failed ({rc})");
     }
     let arch = CString::new(format!("--gpu-architecture=sm_{}{}", sm.0, sm.1))?;
-    let opts = [arch.as_ptr(), c"--use_fast_math".as_ptr()];
-    let opts = &opts[..if fast { 2 } else { 1 }];
-    let rc = unsafe { nvrtc.nvrtcCompileProgram(prog, opts.len() as c_int, opts.as_ptr()) };
+    let mut opts = vec![arch.as_ptr()];
+    if fast {
+        opts.push(c"--use_fast_math".as_ptr());
+    }
+    let split = threads.map(|n| CString::new(format!("--split-compile={n}")).unwrap());
+    if let Some(flag) = &split {
+        opts.push(flag.as_ptr());
+    }
+    let mut rc = unsafe { nvrtc.nvrtcCompileProgram(prog, opts.len() as c_int, opts.as_ptr()) };
+    if rc == 5 && split.is_some() {
+        // NVRTC_ERROR_INVALID_OPTION. Older NVRTC versions do not know --split-compile.
+        opts.pop();
+        rc = unsafe { nvrtc.nvrtcCompileProgram(prog, opts.len() as c_int, opts.as_ptr()) };
+    }
     if rc != 0 {
         let mut n = 0usize;
         unsafe { nvrtc.nvrtcGetProgramLogSize(prog, &mut n) };
@@ -3943,6 +3954,20 @@ impl CudaBackend {
     }
 }
 
+/// Upper bound on NVRTC's compiler workers. The default leaves its optimization passes alone:
+/// splitting a module can change the generated instructions. Cache those images separately.
+fn nvrtc_threads(requested: &str, available: usize) -> Option<usize> {
+    requested.parse::<usize>().ok().map(|n| n.min(available)).filter(|&n| n > 1)
+}
+
+fn module_name(tag: &str, (ma, mi): (c_int, c_int), threads: Option<usize>) -> String {
+    let tag = tag.replace("{sm}", &format!("sm{ma}{mi}"));
+    match threads {
+        Some(n) => format!("{tag}-split{n}.bin"),
+        None => format!("{tag}.bin"),
+    }
+}
+
 /// The primary context must already be current. Also used during backend construction, before
 /// there is a `CudaBackend` to bind it. `tag` distinguishes compilation options such as fast math.
 fn cached_module_current(cu: &Cu, sm: (c_int, c_int), src: &str, tag: &str, unit: &str, fast: bool) -> Result<*mut c_void> {
@@ -3966,8 +3991,10 @@ fn cached_module_current(cu: &Cu, sm: (c_int, c_int), src: &str, tag: &str, unit
             .ok()
             .map(|h| std::path::Path::new(&h).join(".cache").join("oxinfer").join("kernels")),
     };
-    let (ma, mi) = sm;
-    let name = format!("{}.bin", tag.replace("{sm}", &format!("sm{ma}{mi}")));
+    let threads = std::env::var("OXINFER_NVRTC_THREADS")
+        .ok()
+        .and_then(|v| nvrtc_threads(&v, std::thread::available_parallelism().ok()?.get()));
+    let name = module_name(tag, sm, threads);
     if let Some(d) = &dir
         && let Ok(f) = std::fs::read(d.join(&name))
         && let Some(image) = cached_image(&f, src)
@@ -3975,7 +4002,7 @@ fn cached_module_current(cu: &Cu, sm: (c_int, c_int), src: &str, tag: &str, unit
     {
         return Ok(m);
     }
-    let img = nvrtc_image_as(src, unit, sm, fast)?;
+    let img = nvrtc_image_as(src, unit, sm, fast, threads)?;
     let module = load(&img)?;
     if let Some(d) = &dir {
         let mut f = (src.len() as u64).to_le_bytes().to_vec();
@@ -4017,6 +4044,19 @@ fn write_kernel_cache(dir: &std::path::Path, name: &str, bytes: &[u8]) -> std::i
 
 #[cfg(test)]
 mod kernel_cache_tests {
+    #[test]
+    fn split_compiles_get_a_separate_cache_entry() {
+        use super::{module_name, nvrtc_threads};
+        for value in ["", "bad", "-1", "0", "1"] {
+            assert_eq!(nvrtc_threads(value, 32), None);
+        }
+        assert_eq!(nvrtc_threads("8", 1), None);
+        assert_eq!(nvrtc_threads("8", 16), Some(8));
+        assert_eq!(nvrtc_threads("8", 4), Some(4));
+        assert_eq!(module_name("ggml-{sm}-14", (12, 0), None), "ggml-sm120-14.bin");
+        assert_eq!(module_name("ggml-{sm}-14", (12, 1), Some(4)), "ggml-sm121-14-split4.bin");
+    }
+
     #[test]
     fn image_requires_the_whole_source_and_a_terminated_binary() {
         use super::cached_image;
