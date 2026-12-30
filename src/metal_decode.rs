@@ -10081,6 +10081,9 @@ impl MetalPlan<'_> {
                     if n == 0 {
                         continue;
                     }
+                    // The allocation and grid stay padded. SIMD-group
+                    // stores only need all eight rows of the last block.
+                    let written = if !m.units && tile == 1 { t.next_multiple_of(8) } else { rows };
                     let (pipe, tn) = pipes[tile];
                     e.pipe(pipe);
                     e.buf(*data, 0, 0);
@@ -10093,7 +10096,7 @@ impl MetalPlan<'_> {
                             n_in: *n_in as u32,
                             w_off: *w_off,
                             s_off: *s_off,
-                            rows: rows as u32,
+                            rows: written as u32,
                             _p: [*ldy, start as u32, *add as u32],
                         },
                         4,

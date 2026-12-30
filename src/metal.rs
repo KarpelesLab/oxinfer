@@ -1589,6 +1589,18 @@ inline void mma_tile(W w, device const half* xh, device const float* rs, device 
     constexpr int T = TM > 64 ? 64 : TM;
     for (uint h = 0; h < TM / T; h++) sg_tile<W, T>(w, xh, rs, y, n_out, n_in, rows, o0, t0 + h * T, tid, Ws, ldy, add);
 }
+// The last dense tile can have as few as eight real or padded token
+// rows. Keep the 32-row grid, but only compute its useful SIMD-group
+// blocks. The K loop, row scales and stores are those of the full tile.
+template <>
+inline void mma_tile<NvfW, 32>(NvfW w, device const half* xh, device const float* rs, device float* y, uint n_out, uint n_in, uint rows,
+                                uint o0, uint t0, uint tid, threadgroup half* Ws, uint ldy, uint add) {
+    uint left = rows - t0;
+    if (left <= 8u) sg_tile<NvfW, 8>(w, xh, rs, y, n_out, n_in, rows, o0, t0, tid, Ws, ldy, add);
+    else if (left <= 16u) sg_tile<NvfW, 16>(w, xh, rs, y, n_out, n_in, rows, o0, t0, tid, Ws, ldy, add);
+    else if (left <= 24u) sg_tile<NvfW, 24>(w, xh, rs, y, n_out, n_in, rows, o0, t0, tid, Ws, ldy, add);
+    else sg_tile<NvfW, 32>(w, xh, rs, y, n_out, n_in, rows, o0, t0, tid, Ws, ldy, add);
+}
 // Split over K (prefill plans, narrow outputs: few output tiles leave most of the GPU idle):
 // 32-token tiles, grid z the K part (ks.x inputs each), each part's scaled products into rows of
 // n_out floats ks.y floats after the previous part's; `mma_splitk_sum` adds the parts up. (MAKE
@@ -4437,6 +4449,11 @@ impl MetalBackend {
             (Tile::Dense, MMA_TM)
         };
         let rows = t.next_multiple_of(tm);
+        let written = if tile == Tile::Small && !self.mma.as_ref()?.units {
+            t.next_multiple_of(8)
+        } else {
+            rows
+        };
         let mut plan = Vec::with_capacity(jobs.len());
         let mut y_total = 0;
         for j in jobs.iter() {
@@ -4482,7 +4499,7 @@ impl MetalBackend {
                         n_in: n_in as u32,
                         w_off: (mw.data.offset_bytes / elem_bytes) as u32,
                         s_off: s_off as u32,
-                        rows: rows as u32,
+                        rows: written as u32,
                         _p: [0; 3],
                     },
                     4,
@@ -6287,6 +6304,32 @@ mod tests {
             assert!(be.matmul_mma(&x, t, n_in, &mut jobs) == Some(true));
             let e = row_err(&y, &cpu(w, n_out, n_in, &x, t), n_out);
             assert!(e < 3e-3, "relative error {e}");
+        }
+        // Short last tiles must produce the same rows as the full
+        // 32-token GEMM, including a partial tile after a complete one.
+        if be.mma().is_some_and(|m| !m.units) {
+            let dev = be.upload(&WeightRef::Gguf(&nv), n_out, n_in).unwrap();
+            let x = input(64, n_in, &mut seed);
+            let project = |x: &[f32], t: usize| {
+                let mut y = vec![0.0; t * n_out];
+                let mut jobs = [Job {
+                    w: WeightRef::Gguf(&nv),
+                    dev: &dev,
+                    n_out,
+                    y: &mut y,
+                }];
+                assert_eq!(be.matmul_mma(&x[..t * n_in], t, n_in, &mut jobs), Some(true));
+                y
+            };
+            let full = project(&x, 64);
+            // Clear the reused output arena before each shorter call, so
+            // a missing write cannot pass by leaving a full-tile result.
+            let zero = vec![0.0; x.len()];
+            for t in [5, 11, 21, 27, 37, 43, 53, 59] {
+                project(&zero, 64);
+                let short = project(&x, t);
+                assert!(short.iter().zip(&full).all(|(a, b)| a.to_bits() == b.to_bits()), "{t} rows");
+            }
         }
     }
 

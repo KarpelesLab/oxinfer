@@ -1329,6 +1329,33 @@ under Agreement); the other forms' replies are byte for byte the earlier build's
 `tests/metal_families.rs` (`OXINFER_METAL_GLIMMER_TEST=1`) and the decode kernels' tests
 (`metal::decode::tests`, `decode_mvk_matches_single_token` with Glimmer's Q4_K shapes) pass.
 
+### Short NVFP4 prompts on Metal
+
+On Apple GPUs without matrix units, the last 32-token tile of a dense
+NVFP4 projection now computes only the groups of eight rows that contain
+prompt tokens. Each row keeps its original sum and scaling order. A
+partial tile can also follow one or more complete tiles, as at 41 or 72
+tokens below.
+
+The M3 Ultra (96 GiB, `ci` profile) ran the released NVFP4 checkpoint
+on raw prefixes of `tools/bench/corpus.txt`. These are median prompt
+rates across four runs per build, reversing build order. Every generated
+token ID and top-five log probability matched across all eight greedy
+steps after each prompt. The runs used no draft, lookup or prompt cache.
+
+| Prompt tokens | Before, tok/s | Smaller last tile, tok/s |
+|---:|---:|---:|
+| 8 | 48.3 | 95.8 |
+| 11 | 66.9 | 76.6 |
+| 16 | 97.3 | 111.2 |
+| 17 | 103.3 | 126.2 |
+| 24 | 145.8 | 177.1 |
+| 32 | 193.4 | 194.6 |
+| 41 | 174.8 | 193.3 |
+| 64 | 271.3 | 272.9 |
+| 72 | 232.4 | 276.9 |
+| 128 | 340.1 | 340.6 |
+
 ### Batched NVFP4 decode on M3
 
 The measurements above predate an optimization to the multi-token matvecs on M3-class
