@@ -4332,23 +4332,45 @@ pub(crate) fn gguf_name_fork(name: &str, ne: &[usize], n_layers: usize) -> Optio
 /// file's `pattern`. A special token that is not a control token (`[THINK]`, `[/THINK]`) is
 /// kept in decoded text.
 pub fn tekken_tokenizer(dir: &Path) -> Result<crate::tokenizer::Tokenizer> {
-    let v: Value = serde_json::from_slice(&crate::fsx::read(&dir.join("tekken.json"))?).context("tekken.json")?;
-    with_tekken(&v, |bpe| bpe.build().map_err(|e| anyhow!("tekken.json: {e}")))
+    let bytes = crate::fsx::read(&dir.join("tekken.json"))?;
+    let file = serde_json::from_slice(&bytes).context("tekken.json")?;
+    with_tekken(file, |bpe| bpe.build().map_err(|e| anyhow!("tekken.json: {e}")))
 }
 
 /// The `tokenizer.json` equivalent of a `tekken.json` (see [`tekken_tokenizer`]).
 pub fn tekken_json(v: &Value) -> Result<Value> {
-    with_tekken(v, |bpe| Ok(bpe.into_json()))
+    with_tekken(
+        serde::Deserialize::deserialize(v).context("tekken.json")?,
+        |bpe| Ok(bpe.into_json()),
+    )
 }
 
-fn with_tekken<T>(v: &Value, build: impl FnOnce(crate::tokenizer::BpeSpec<'_>) -> Result<T>) -> Result<T> {
-    let cfg = &v["config"];
+// A full JSON tree holds three strings and a map per token. Borrow the
+// base64 where possible and leave out the redundant Unicode spelling.
+#[derive(serde::Deserialize)]
+struct TekkenFile<'a> {
+    config: Value,
+    #[serde(borrow)]
+    vocab: Vec<TekkenWord<'a>>,
+    #[serde(default)]
+    special_tokens: Value,
+}
+
+#[derive(serde::Deserialize)]
+struct TekkenWord<'a> {
+    rank: u64,
+    #[serde(borrow)]
+    token_bytes: std::borrow::Cow<'a, str>,
+}
+
+fn with_tekken<T>(v: TekkenFile<'_>, build: impl FnOnce(crate::tokenizer::BpeSpec<'_>) -> Result<T>) -> Result<T> {
+    let cfg = &v.config;
     let pattern = cfg["pattern"].as_str().context("tekken.json: no config.pattern")?;
     let n_special = cfg["default_num_special_tokens"]
         .as_u64()
         .context("tekken.json: no default_num_special_tokens")? as usize;
     let size = cfg["default_vocab_size"].as_u64().context("tekken.json: no default_vocab_size")? as usize;
-    let vocab = v["vocab"].as_array().context("tekken.json: no vocab")?;
+    let vocab = v.vocab;
     // (Mistral's have 1000; the reserved names are made for every one of them.)
     ensure!(
         n_special <= 1 << 16,
@@ -4362,11 +4384,8 @@ fn with_tekken<T>(v: &Value, build: impl FnOnce(crate::tokenizer::BpeSpec<'_>) -
     let chars = crate::kimi::byte_chars();
     let mut normal = Vec::with_capacity(size - n_special);
     for (rank, t) in vocab[..size - n_special].iter().enumerate() {
-        ensure!(
-            t["rank"].as_u64() == Some(rank as u64),
-            "tekken.json: the vocabulary is not in rank order at {rank}"
-        );
-        let b64 = t["token_bytes"].as_str().context("tekken.json: a token has no bytes")?;
+        ensure!(t.rank == rank as u64, "tekken.json: the vocabulary is not in rank order at {rank}");
+        let b64 = t.token_bytes.as_ref();
         let bytes = crate::b64::decode(b64).with_context(|| format!("tekken.json: bad base64 {b64:?}"))?;
         normal.push((
             bytes.iter().map(|&b| chars[b as usize]).collect::<String>(),
@@ -4374,7 +4393,8 @@ fn with_tekken<T>(v: &Value, build: impl FnOnce(crate::tokenizer::BpeSpec<'_>) -
         ));
     }
     let mut added: Vec<(String, u32, bool)> = (0..n_special).map(|i| (format!("<SPECIAL_{i}>"), i as u32, true)).collect();
-    for t in v["special_tokens"].as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
+    drop(vocab);
+    for t in v.special_tokens.as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
         let rank = t["rank"].as_u64().context("tekken.json: a special token has no rank")? as usize;
         ensure!(rank < n_special, "tekken.json: special token {rank} of {n_special}");
         let name = t["token_str"].as_str().context("tekken.json: a special token has no name")?;
@@ -4931,7 +4951,8 @@ pub(crate) mod tests {
     #[test]
     fn tekken() {
         let v = tiny::tiny_tekken();
-        let tok = with_tekken(&v, |bpe| bpe.build()).unwrap();
+        let bytes = serde_json::to_vec(&v).unwrap();
+        let tok = with_tekken(serde_json::from_slice(&bytes).unwrap(), |bpe| bpe.build()).unwrap();
         let exported = crate::tokenizer::from_value(&tekken_json(&v).unwrap()).unwrap();
         assert_eq!(tok.get_vocab(true), exported.get_vocab(true));
         for text in [" then thing", "héllo ✓ [INST]1234567[/INST][THINK]"] {
