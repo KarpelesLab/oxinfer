@@ -155,16 +155,68 @@ struct LayerX {
 
 const XD_BYTES: usize = 88;
 
-/// The device cache of cold experts (slots of `slot` bytes), least recently used out, and the
-/// page-locked memory the reads go through.
+/// Where a pack mixes expert sizes, reserve enough slots of each size to hold any one
+/// layer. The prompt can then keep its existing batches, and a miss cannot strand an
+/// expert whose peers are already using the cache. Divide the remaining bytes in
+/// proportion to the footprint of the remaining experts. None keeps uniform slots,
+/// including small caches that need to split a layer into batches.
+fn cold_slot_sizes(layers: impl Iterator<Item = impl Iterator<Item = usize>>, budget: usize) -> Option<Vec<usize>> {
+    let mut counts = std::collections::BTreeMap::<usize, (usize, usize)>::new();
+    for layer in layers {
+        let mut here = std::collections::BTreeMap::<usize, usize>::new();
+        for bytes in layer {
+            *here.entry(bytes.checked_next_multiple_of(4096)?).or_default() += 1;
+        }
+        for (size, n) in here {
+            let (peak, total) = counts.entry(size).or_default();
+            *peak = (*peak).max(n);
+            *total += n;
+        }
+    }
+    if counts.len() < 2 {
+        return None;
+    }
+    let (mut reserve, mut all) = (0usize, 0usize);
+    for (&size, &(peak, total)) in &counts {
+        reserve = reserve.checked_add(size.checked_mul(peak)?)?;
+        all = all.checked_add(size.checked_mul(total)?)?;
+    }
+    let extra = budget.min(all).checked_sub(reserve)?;
+    let mut sizes = Vec::new();
+    for (size, (peak, total)) in counts {
+        let more = (extra as u128 * (total - peak) as u128 / (all - reserve).max(1) as u128) as usize;
+        sizes.extend(std::iter::repeat_n(size, peak + more));
+    }
+    Some(sizes)
+}
+
+/// The device cache of cold experts. The host staging area always uses the largest
+/// expert's slot size. A mixed device layout records the offset of each slot.
 struct ColdCache {
     base: u64,
     slot: usize,
+    offsets: Vec<usize>,
     slots: crate::lamq::slots::ExpertSlots,
     stage: *mut u8,
     stage_bytes: usize,
 }
 unsafe impl Send for ColdCache {}
+
+impl ColdCache {
+    fn claim(&mut self, layer: usize, e: usize, bytes: usize) -> Option<(usize, bool)> {
+        let key = (layer as u32, e as u32);
+        if self.offsets.is_empty() {
+            self.slots.claim(key, false)
+        } else {
+            self.slots.claim_group(key, bytes.next_multiple_of(4096), false)
+        }
+    }
+
+    fn address(&self, s: usize) -> u64 {
+        let offset = if self.offsets.is_empty() { s * self.slot } else { self.offsets[s] };
+        self.base + offset as u64
+    }
+}
 
 /// A step's device KV copy and recurrent states.
 struct CudaLamqSlot {
@@ -852,8 +904,20 @@ fn build(be: &'static CudaBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_>
                 }
             };
             let n = (budget / slot.max(1)).max(3 * kx);
+            let sizes = cold_slot_sizes(layers.iter().map(|l| l.cold.iter().flatten().map(|cd| cd.nbytes)), budget);
+            let mut offsets = Vec::new();
+            let (slots, bytes) = if let Some(sizes) = sizes.filter(|v| v.len() >= n || v.len() == all) {
+                let mut bytes = 0;
+                for &s in &sizes {
+                    offsets.push(bytes);
+                    bytes += s;
+                }
+                (crate::lamq::slots::ExpertSlots::grouped(sizes.into_iter()), bytes)
+            } else {
+                (crate::lamq::slots::ExpertSlots::new(n), n * slot)
+            };
             let mut base = 0u64;
-            if unsafe { be.cu.cuMemAlloc_v2(&mut base, n * slot) } != 0 {
+            if unsafe { be.cu.cuMemAlloc_v2(&mut base, bytes) } != 0 {
                 return Err("no cold-expert cache".into());
             }
             let stage_bytes = kx * slot;
@@ -865,7 +929,8 @@ fn build(be: &'static CudaBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_>
             Some(ColdCache {
                 base,
                 slot,
-                slots: crate::lamq::slots::ExpertSlots::new(n),
+                offsets,
+                slots,
                 stage: stage as *mut u8,
                 stage_bytes,
             })
@@ -879,9 +944,10 @@ fn build(be: &'static CudaBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_>
             at as f64 / 1e6,
             bd.consts.len() as f64 / 1e6,
             bd.spans.len(),
-            cache
-                .as_ref()
-                .map_or("none".into(), |c| format!("{} slots of {} KB", c.slots.len(), c.slot >> 10))
+            cache.as_ref().map_or("none".into(), |c| {
+                let size = if c.offsets.is_empty() { "of" } else { "up to" };
+                format!("{} slots {size} {} KB", c.slots.len(), c.slot >> 10)
+            })
         );
     }
     let id = PLAN_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1587,7 +1653,7 @@ fn fill_slots(cu: &super::Cu, store: &crate::lamq::ColdStore, layer: usize, need
         }
         let tc = std::time::Instant::now();
         for (j, &(s, _, n)) in round.iter().enumerate() {
-            let dst = c.base + (s * c.slot) as u64;
+            let dst = c.address(s);
             if unsafe { cu.cuMemcpyHtoD_v2(dst, (stage + j * slot) as *const c_void, n) } != 0 {
                 return false;
             }
@@ -1599,7 +1665,7 @@ fn fill_slots(cu: &super::Cu, store: &crate::lamq::ColdStore, layer: usize, need
 
 /// The device addresses of a cold expert's parts in cache slot `sl`.
 fn cold_addrs(c: &ColdCache, sl: usize, cd: &crate::lamq::ColdDesc) -> [u64; 8] {
-    let at = c.base + (sl * c.slot) as u64;
+    let at = c.address(sl);
     let d = cd.x;
     // (Part offsets: 0 is the entry's first part, the gate/up codes, never a sign part.)
     let off = |o: usize| if o == 0 { 0 } else { at + o as u64 };
@@ -1685,7 +1751,7 @@ impl LamqPlan {
             let (Some(c), Some(cd)) = (cache.as_mut(), lx.cold[x]) else {
                 return false;
             };
-            let Some((sl, read)) = c.slots.claim((lx.layer as u32, x as u32), false) else {
+            let Some((sl, read)) = c.claim(lx.layer, x, cd.nbytes) else {
                 return false;
             };
             if read {
@@ -2167,7 +2233,7 @@ pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usiz
             let (Some(c), Some(cd)) = (cache.as_mut(), lx.cold[e]) else {
                 return false;
             };
-            let Some((sl, read)) = c.slots.claim((lx.layer as u32, e as u32), false) else {
+            let Some((sl, read)) = c.claim(lx.layer, e, cd.nbytes) else {
                 return false;
             };
             if read {
@@ -2309,4 +2375,31 @@ pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usiz
         *o += *v;
     }
     true
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::cold_slot_sizes;
+
+    #[test]
+    fn mixed_slots_fit_the_budget_and_any_layer() {
+        let sizes = |pages| {
+            cold_slot_sizes(
+                [[4095, 4095, 4097], [4095, 4097, 4097]].into_iter().map(|l| l.into_iter()),
+                pages * 4096,
+            )
+        };
+        assert_eq!(sizes(5), None);
+        assert_eq!(sizes(6), Some(vec![4096, 4096, 8192, 8192]));
+        assert_eq!(sizes(9), Some(vec![4096, 4096, 4096, 8192, 8192, 8192]));
+        assert_eq!(sizes(20), sizes(9));
+        for pages in 6..=9 {
+            let sizes = sizes(pages).unwrap();
+            assert!(sizes.iter().sum::<usize>() <= pages * 4096);
+            for n in [4096, 8192] {
+                assert!(sizes.iter().filter(|&&s| s == n).count() >= 2);
+            }
+        }
+        assert_eq!(cold_slot_sizes(std::iter::once([4000, 4001].into_iter()), 8192), None);
+    }
 }

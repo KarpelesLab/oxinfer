@@ -7,6 +7,8 @@ type Key = (u32, u32);
 
 #[derive(Clone, Copy, Default)]
 struct Slot {
+    /// Slots in one group are interchangeable. Uniform caches have just group zero.
+    group: usize,
     owner: Option<Key>,
     /// Actual use controls when the GPU can safely give up the slot.
     used: u64,
@@ -22,17 +24,22 @@ pub(crate) struct ExpertSlots {
     /// expert. Entries outlive eviction and are bounded by the pack's experts.
     recent: HashMap<Key, (u64, u8)>,
     /// Free slots (0), prompt scratch space (1), then reuse priority.
-    by_use: BTreeSet<(u64, usize)>,
+    by_use: BTreeSet<(usize, u64, usize)>,
 }
 
 impl ExpertSlots {
     pub(crate) fn new(n: usize) -> Self {
+        Self::grouped(std::iter::repeat_n(0, n))
+    }
+
+    pub(crate) fn grouped(groups: impl Iterator<Item = usize>) -> Self {
+        let slots: Vec<_> = groups.map(|group| Slot { group, ..Slot::default() }).collect();
         Self {
-            slots: vec![Slot::default(); n],
-            map: HashMap::with_capacity(n),
+            by_use: slots.iter().enumerate().map(|(s, slot)| (slot.group, 0, s)).collect(),
+            map: HashMap::with_capacity(slots.len()),
+            slots,
             clock: 1,
             recent: HashMap::new(),
-            by_use: (0..n).map(|s| (0, s)).collect(),
         }
     }
 
@@ -47,9 +54,9 @@ impl ExpertSlots {
     fn prioritize(&mut self, s: usize, priority: u64) {
         let slot = &mut self.slots[s];
         if slot.priority != priority {
-            self.by_use.remove(&(slot.priority, s));
+            self.by_use.remove(&(slot.group, slot.priority, s));
             slot.priority = priority;
-            self.by_use.insert((priority, s));
+            self.by_use.insert((slot.group, priority, s));
         }
     }
 
@@ -71,12 +78,24 @@ impl ExpertSlots {
     /// Returns (slot, needs a read). The current pass owns its slots until
     /// the next advance. Metal prefetch also keeps the previous pass in flight.
     pub(crate) fn claim(&mut self, key: Key, keep_previous: bool) -> Option<(usize, bool)> {
+        self.claim_group(key, 0, keep_previous)
+    }
+
+    /// Claim only a slot with the requested layout. Packed GPU caches group slots by byte
+    /// length, so another group's eviction candidate may be too small for this expert.
+    pub(crate) fn claim_group(&mut self, key: Key, group: usize, keep_previous: bool) -> Option<(usize, bool)> {
         if let Some(&s) = self.map.get(&key) {
+            if self.slots[s].group != group {
+                return None;
+            }
             self.touch(s);
             return Some((s, false));
         }
         let keep = self.clock - u64::from(keep_previous);
-        let &(_, s) = self.by_use.iter().find(|&&(_, s)| self.slots[s].used < keep)?;
+        let &(_, _, s) = self
+            .by_use
+            .range((group, 0, 0)..=(group, u64::MAX, usize::MAX))
+            .find(|&&(_, _, s)| self.slots[s].used < keep)?;
         if let Some(old) = self.slots[s].owner.replace(key) {
             self.map.remove(&old);
         }
@@ -150,6 +169,21 @@ impl ExpertSlots {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn groups_evict_only_their_own_slots() {
+        let mut c = ExpertSlots::grouped([4, 8, 8].into_iter());
+        c.advance();
+        assert_eq!(c.claim_group((1, 2), 4, false), Some((0, true)));
+        assert_eq!(c.claim_group((1, 2), 8, false), None);
+        assert_eq!(c.claim_group((1, 3), 4, false), None);
+        assert_eq!(c.claim_group((1, 4), 8, false), Some((1, true)));
+        c.advance();
+        assert_eq!(c.claim_group((1, 3), 4, false), Some((0, true)));
+        assert_eq!(c.claim_group((1, 4), 8, false), Some((1, false)));
+        c.discard(&[(0, 3, 4)]);
+        assert_eq!(c.claim_group((1, 3), 4, false), Some((0, true)));
+    }
 
     #[test]
     fn early_miss_keeps_later_hits_and_the_in_flight_pass() {

@@ -187,6 +187,28 @@ CPU decoding (`tiny_pack_decodes_on_cuda`, `OXINFER_LAMQ_CUDA_TEST=1`, a device 
 slots): within 2e-3 of the logits' range. Not checked: shiro's RTX PRO 6000, the DGX Sparks
 (memory shared with the host), the other builds on CUDA.
 
+### Mixed-size cold experts on CUDA
+
+When a split pack has experts of different sizes, the CUDA cache groups slots
+by expert size rounded up to 4 KiB. It reserves enough slots in each group
+to hold any one layer, then divides the spare bytes in proportion to the
+remaining experts' sizes. Small caches that cannot hold those reservations
+keep uniform slots. The GPU memory budget and the router stay the same.
+
+On an RTX 5080 with the 3.5-10.6GB pack and `OXINFER_LAMQ_GPU_CACHE_MB=4722`,
+the cache held 5,132 experts, up from 3,754. Five sessions each used a different
+256-token prompt from `tools/bench/corpus.txt` in two 128-token chunks and
+generated 64 greedy tokens. These are total cold expert reads across the
+five sessions, including reads that hit the OS file cache. All logits after
+each chunk and generated token matched byte for byte.
+
+| Router | Phase | Uniform slots | Grouped slots |
+|---|---|---:|---:|
+| stock | Prompt | 16,059 (15.44 GB) | 10,053 (9.90 GB) |
+| stock | Decode | 2,683 (2.51 GB) | 852 (0.84 GB) |
+| fast | Prompt | 8,872 (8.65 GB) | 5,783 (5.72 GB) |
+| fast | Decode | 1,263 (1.19 GB) | 397 (0.38 GB) |
+
 ## CPU expert cache in split packs
 
 With the default 256 MiB, cold experts used early in one pass can fall
