@@ -142,6 +142,14 @@ then repeated the runs in reverse build order. Drafting, lookup and
 prompt caching were off. Generated IDs and top-five log probabilities
 matched bit for bit across both prompt lengths and both slices.
 
+The batched kernels use the same packed loads. On the mapped release,
+two sessions together went from 57.0–57.5 to 62.3–62.5 tokens/s, and
+three from 61.8 to 63.0–63.1. Rates at one, four and eight sessions
+changed by less than 1%. This used `glimmer_check --rows MODEL 20
+1,2,3,4,8 17` twice per build with the order reversed. At every batch
+size the first session's logits equaled its logits alone at all 22
+steps, including the two warmups.
+
 #### Long prompts on a shared CUDA card
 
 For a mapped model on a busy card, try

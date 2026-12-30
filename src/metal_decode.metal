@@ -689,18 +689,23 @@ inline float mdot(MGen<W> f, uint row, uint c, thread const X32& xr) {
     return hsum(a);
 }
 
-// Glimmer and Ripple NVFP4. Load four bytes of codes at a time without
-// requiring the matrix to start on a word boundary. Decode in the same
-// order as load(NvfW), including the float tensor factor before each FMA.
+// Glimmer and Ripple NVFP4. A sub-block of 16 codes, four bytes
+// at a time. The matrix can start at any byte offset.
+inline uint2 nv_words(device const uchar* block, uint s) {
+    device const packed_uchar4* codes = (device const packed_uchar4*)(block + 4);
+    return uint2(as_type<uint>(uchar4(codes[2 * s])), as_type<uint>(uchar4(codes[2 * s + 1])));
+}
+
+// Decode in the same order as load(NvfW), including the float tensor
+// factor before each FMA.
 inline float mdot(MGen<NvfW> f, uint row, uint c, thread const X32& xr) {
     device const uchar* block = f.w.q + (ulong)row * f.w.rb + (c / 2) * 36;
-    device const packed_uchar4* codes = (device const packed_uchar4*)(block + 4);
     float4 v[8];
     for (uint i = 0; i < 2; i++) {
         uint s = (c & 1) * 2 + i;
         float d = float(as_type<half>(ushort(ushort(block[s] & 0x7f) << 7))) * (128.f * 32768.f) * f.w.f;
-        uint a = as_type<uint>(uchar4(codes[2 * s]));
-        uint b = as_type<uint>(uchar4(codes[2 * s + 1]));
+        uint2 q = nv_words(block, s);
+        uint a = q.x, b = q.y;
         v[4 * i + 0] = e2m1x4(a) * d;
         v[4 * i + 1] = e2m1x4(b) * d;
         v[4 * i + 2] = e2m1x4(a >> 4) * d;
@@ -1058,7 +1063,8 @@ inline void wdec(MGen<NvfW> f, uint row, uint c, thread WNvf& w) {
     for (uint i = 0; i < 2; i++) {
         uint s = 2 * (c % 2) + i;
         w.d[i] = float(as_type<half>(ushort(ushort(B[s] & 0x7f) << 7))) * (128.f * 32768.f) * f.w.f;
-        uint a = rd32(B + 4 + 8 * s), b = rd32(B + 8 + 8 * s);
+        uint2 q = nv_words(B, s);
+        uint a = q.x, b = q.y;
         w.v[4 * i + 0] = half4(e2m1x4(a));
         w.v[4 * i + 1] = half4(e2m1x4(b));
         w.v[4 * i + 2] = half4(e2m1x4(a >> 4));
@@ -1079,8 +1085,9 @@ inline void wdec(MGen<NvfW> f, uint row, uint c, thread WNvfP& w) {
     for (uint i = 0; i < 2; i++) {
         uint s = 2 * (c % 2) + i;
         w.d[i] = float(as_type<half>(ushort(ushort(B[s] & 0x7f) << 7))) * (128.f * 32768.f) * f.w.f;
-        w.u[2 * i] = rd32(B + 4 + 8 * s);
-        w.u[2 * i + 1] = rd32(B + 8 + 8 * s);
+        uint2 q = nv_words(B, s);
+        w.u[2 * i] = q.x;
+        w.u[2 * i + 1] = q.y;
     }
 }
 inline float wdot(MGen<NvfW> f, thread const WNvfP& w, uint c, thread const X32& xr) {
