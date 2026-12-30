@@ -708,6 +708,20 @@ fn packed_batch(ps: &[Packed], off: &[usize], n_out: usize, n_in: usize, x: &mut
     });
 }
 
+/// The completed first products of one group of packed experts.
+/// Its activation can run while the device multiplies a second group.
+pub struct ExpertActivation<'a> {
+    rows: &'a mut [f32],
+    width: usize,
+    clamp: f32,
+}
+
+impl ExpertActivation<'_> {
+    pub fn finish(self) {
+        for_chunks(self.rows, self.width, true, |_, row| act(row, self.clamp));
+    }
+}
+
 /// [`packed_batch`], on the device where a step's products go there ([`device_steps`]) and
 /// the device reads the experts where the host has them
 /// ([`crate::gpu::Backend::matvec_packed`]: CUDA on a DGX Spark; `OXINFER_MISTRAL5_DEVICE_EXPERTS=0`
@@ -715,8 +729,16 @@ fn packed_batch(ps: &[Packed], off: &[usize], n_out: usize, n_in: usize, x: &mut
 /// still one row of a matrix times one input row, computed alone. Not (`resident` false)
 /// for a checkpoint streamed from storage: a device reads a page that is not in memory far
 /// slower than the host's read-ahead brings it.
-fn packed_products(ps: &[Packed], off: &[usize], n_out: usize, n_in: usize, x: &mut [f32], y: &mut [f32], resident: bool) {
-    if resident
+fn packed_products(
+    ps: &[Packed],
+    off: &[usize],
+    (n_out, n_in): (usize, usize),
+    x: &mut [f32],
+    y: &mut [f32],
+    resident: bool,
+    mut activation: Option<ExpertActivation<'_>>,
+) {
+    let done = if resident
         && ps.first().is_some_and(packed_on_device)
         && let Some(be) = crate::gpu::active()
     {
@@ -743,11 +765,40 @@ fn packed_products(ps: &[Packed], off: &[usize], n_out: usize, n_in: usize, x: &
                 r0 += t;
             }
         }
-        if be.matvec_packed(&mut jobs) {
-            return;
-        }
+        be.matvec_packed_with_activation(&mut jobs, &mut activation)
+    } else {
+        false
+    };
+    // The device may decline either before or after running the
+    // activation. Each group gets its activation exactly once.
+    if let Some(a) = activation {
+        a.finish();
     }
-    packed_batch(ps, off, n_out, n_in, x, y);
+    if !done {
+        packed_batch(ps, off, n_out, n_in, x, y);
+    }
+}
+
+/// Split near half the selected rows at an expert boundary. The CPU
+/// activates group 0 during group 1's first projection, then group 1
+/// during group 0's second projection.
+fn packed_groups(w: &[[Packed<'_>; 2]], off: &[usize], io: &mut [f32], a: &mut [f32], clamp: f32, resident: bool) {
+    let rows = off[w.len()];
+    let (l, f) = (io.len() / rows, a.len() / rows);
+    let j = off.partition_point(|&r| r < rows / 2).clamp(1, w.len() - 1);
+    let mid = off[j];
+    let (i0, i1) = io.split_at_mut(mid * l);
+    let (a0, a1) = a.split_at_mut(mid * f);
+    let (off0, off1) = (&off[..=j], off[j..].iter().map(|r| r - mid).collect::<Vec<_>>());
+    let weights = |which: usize| w.iter().map(|e| e[which]).collect::<Vec<_>>();
+    let up = weights(0);
+    let down = weights(1);
+    packed_products(&up[..j], off0, (f, l), i0, a0, resident, None);
+    let left = ExpertActivation { rows: a0, width: f, clamp };
+    packed_products(&up[j..], &off1, (f, l), i1, a1, resident, Some(left));
+    let right = ExpertActivation { rows: a1, width: f, clamp };
+    packed_products(&down[..j], off0, (l, f), a0, i0, resident, Some(right));
+    packed_products(&down[j..], &off1, (l, f), a1, i1, resident, None);
 }
 
 /// What `OXINFER_MISTRAL5_DEVICE_EXPERTS` says of the routed experts a device may read where
@@ -3353,21 +3404,31 @@ impl<'a> Mistral5Model<'a> {
                 ggml_products(&ls, &off, n_out, n_in, x, y);
             } else {
                 let w: Vec<Packed> = used.iter().map(|&e| m.packed[e][which]).collect();
-                packed_products(&w, &off, n_out, n_in, x, y, self.lockable());
+                packed_products(&w, &off, (n_out, n_in), x, y, self.lockable(), None);
             }
         };
         self.prelock();
         let mut a = crate::kernels::Scratch::new(n * f);
-        products(0, f, l, &mut io, &mut a);
         let clamp = self.cfg.clamp;
-        for_chunks(&mut a, f, true, |_, r| act(r, clamp));
-        if let Some(k) = hook {
-            for (j, &e) in used.iter().enumerate().filter(|(_, e)| k.edits(Target::Expert(**e))) {
-                let src: Vec<usize> = rows[e].iter().map(|r| r.0).collect();
-                k.apply_rows(Target::Expert(e), &mut a[off[j] * f..off[j + 1] * f], f, &src);
+        if n * f >= 1 << 22
+            && used.len() >= 2
+            && hook.is_none()
+            && self.lockable()
+            && m.packed.first().is_some_and(|w| packed_on_device(&w[0]))
+        {
+            let weights: Vec<_> = used.iter().map(|&e| m.packed[e]).collect();
+            packed_groups(&weights, &off, &mut io, &mut a, clamp, true);
+        } else {
+            products(0, f, l, &mut io, &mut a);
+            for_chunks(&mut a, f, true, |_, r| act(r, clamp));
+            if let Some(k) = hook {
+                for (j, &e) in used.iter().enumerate().filter(|(_, e)| k.edits(Target::Expert(**e))) {
+                    let src: Vec<usize> = rows[e].iter().map(|r| r.0).collect();
+                    k.apply_rows(Target::Expert(e), &mut a[off[j] * f..off[j + 1] * f], f, &src);
+                }
             }
+            products(1, l, f, &mut a, &mut io);
         }
-        products(1, l, f, &mut a, &mut io);
         if !contributions.is_empty() {
             // Independent output rows can be summed in parallel. The
             // gather above recorded their contributions in file order.
@@ -5339,6 +5400,33 @@ pub(crate) mod tests {
                 packed_batch(&ps[j..j + 1], &[0, 1], n_out, n_in, &mut xr.to_vec(), &mut one);
                 assert!(one == y[ti * n_out..(ti + 1) * n_out], "job {j} token {ti} alone");
             }
+        }
+    }
+
+    #[test]
+    fn packed_groups_apply_each_activation_once_on_host_fallback() {
+        let (l, f) = (64, 96);
+        let codes = (0..l * f / 2).map(|i| (i * 71) as u8).collect::<Vec<_>>();
+        let scales = vec![121; l * f / 32];
+        let w = Packed {
+            codes: &codes,
+            scales: &scales,
+        };
+        let clamp = 7.;
+        for off in [[0, 3, 4, 12], [0, 4, 6, 12], [0, 9, 11, 12]] {
+            let x = (0..l * off[3]).map(|i| ((i * 83 % 173) as f32 - 86.) * 0.1).collect::<Vec<_>>();
+            let mut activated = vec![0.; off[3] * f];
+            let mut y = vec![0.; x.len()];
+            packed_batch(&[w; 3], &off, f, l, &mut x.clone(), &mut activated);
+            for row in activated.chunks_mut(f) {
+                act(row, clamp);
+            }
+            packed_batch(&[w; 3], &off, l, f, &mut activated, &mut y);
+            let mut io = x;
+            let mut a = vec![0.; activated.len()];
+            packed_groups(&[[w; 2]; 3], &off, &mut io, &mut a, clamp, false);
+            assert_eq!(a, activated);
+            assert_eq!(io, y);
         }
     }
 

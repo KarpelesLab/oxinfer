@@ -567,6 +567,15 @@ step. The prompt kernels described below also cover the GDP scan and attention.
   expert phase from 50.2 to 31.7 ms per layer and chunk, and the prompt from
   2844 to 4082 tok/s. The hidden rows, selections and logits matched bit for
   bit, including on chunks of 19 and 257 tokens.
+- **Overlapping expert activations.** When a prompt's routed MXFP4
+  activations occupy at least 16 MiB, the engine can split the selected
+  experts into two groups. The host applies the squared ReLU to one
+  group while CUDA runs a projection for the other. The split preserves
+  expert order and the host's exact activation. Streaming and neuron
+  edits keep the single group. On a GB10, native Nano read 4,096 tokens
+  in chunks of 1,024 at 432.8 tok/s before and 453.2 after (medians of
+  three runs each). The saved hidden rows, final positions and logits
+  matched at 128, 511, 512 and 4,096 tokens.
 - **The squared ReLU.** Before applying the smooth clamp the host
   collects positive values' offsets in groups of 256. Only these values
   need a hyperbolic tangent. On the same GB10 fixture the expert phase fell

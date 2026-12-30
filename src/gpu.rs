@@ -327,6 +327,16 @@ pub trait Backend: Send + Sync {
     fn matvec_packed(&self, _jobs: &mut [PackedJob]) -> bool {
         false
     }
+    /// [`Self::matvec_packed`] with CPU work on a disjoint group of
+    /// pre-activations. Take the activation only when running it. The
+    /// caller performs any remaining work, even on device refusal.
+    fn matvec_packed_with_activation(
+        &self,
+        jobs: &mut [PackedJob],
+        _activation: &mut Option<crate::mistral5::ExpertActivation<'_>>,
+    ) -> bool {
+        self.matvec_packed(jobs)
+    }
     /// Whether [`Self::matvec_packed`] is there on this device (a caller with many products
     /// chooses between it and its own GEMM before it gathers their rows).
     fn takes_packed(&self) -> bool {

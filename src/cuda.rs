@@ -4931,7 +4931,13 @@ impl CudaBackend {
     /// One launch for the lot where the jobs are one shape (a mixture's experts): a table
     /// entry a job on the format's sweep (`mvj_K`), or a row on its one-row matvec
     /// (`mvjr_K`); else a launch a job.
-    fn rows_in_place(&self, k: RowKernels, jobs: &mut [HostJob], packed: bool) -> bool {
+    fn rows_in_place(
+        &self,
+        k: RowKernels,
+        jobs: &mut [HostJob],
+        packed: bool,
+        activation: &mut Option<crate::mistral5::ExpertActivation<'_>>,
+    ) -> bool {
         let fits = |j: &HostJob| {
             (1..=ROWS_MAX).contains(&j.t)
                 && j.x.len() >= j.t * j.n_in
@@ -5026,12 +5032,16 @@ impl CudaBackend {
                 }
             })
         };
-        if !ok {
-            // (What was launched writes into the caller's buffers: wait for it.)
-            unsafe { self.cu.cuCtxSynchronize() };
-            return false;
-        }
-        if unsafe { self.cu.cuCtxSynchronize() } != 0 {
+        // Finish the CPU work on a disjoint group while the submitted
+        // jobs run. On refusal leave the activation for the caller.
+        let completed = self.with_device_work(|| {
+            ok.then_some(())?;
+            if let Some(a) = activation.take() {
+                a.finish();
+            }
+            Some(())
+        });
+        if completed.is_none() {
             return false;
         }
         self.stats.rows_calls.fetch_add(1, Ordering::Relaxed);
@@ -5767,6 +5777,14 @@ impl Backend for CudaBackend {
     /// (docs/mistral-5.md). Where a lock is refused the matrix and every later one are the
     /// host's ([`Backend::takes_packed`] then says so).
     fn matvec_packed(&self, jobs: &mut [crate::gpu::PackedJob]) -> bool {
+        self.matvec_packed_with_activation(jobs, &mut None)
+    }
+
+    fn matvec_packed_with_activation(
+        &self,
+        jobs: &mut [crate::gpu::PackedJob],
+        activation: &mut Option<crate::mistral5::ExpertActivation<'_>>,
+    ) -> bool {
         let fits = |j: &crate::gpu::PackedJob| {
             j.n_in.is_multiple_of(32) && j.codes.len() == j.n_out * j.n_in / 2 && j.scales.len() == j.n_out * j.n_in / 32
         };
@@ -5795,7 +5813,7 @@ impl Backend for CudaBackend {
                 y: &mut *j.y,
             })
             .collect();
-        self.rows_in_place(k, &mut hj, true)
+        self.rows_in_place(k, &mut hj, true, activation)
     }
 
     fn can_prelock(&self, bytes: u64) -> bool {
@@ -6056,7 +6074,7 @@ impl Backend for CudaBackend {
                 y: &mut *j.y,
             })
             .collect();
-        self.rows_in_place(k.into(), &mut hj, false)
+        self.rows_in_place(k.into(), &mut hj, false, &mut None)
     }
 
     fn matvec_rows(&self, x: &[f32], t: usize, n_in: usize, jobs: &mut [crate::gpu::RowsJob]) -> bool {
