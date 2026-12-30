@@ -76,9 +76,68 @@ __device__ __forceinline__ u32 lq_row_bytes(u32 k, u32 n) {
     return n * lq_bits(k) / 8u;
 }
 
+// Eight trellis values use 7 * bits + 12 consecutive bits in reverse order.
+// With 2-4 bit codes, even a three-byte offset fits in two words. Only group
+// zero needs padding at the high end of the row.
+template <u32 bits>
+__device__ __forceinline__ u64 lq_trellis8(LqRow rw, u32 n, u32 g) {
+    u32 end = rw.boff + n * bits;
+    u32 start = end - 8u * bits * (g + 1u);
+    u32 i = start >> 5;
+    u32 hi = (i + 1u) * 32u < end ? rw.w[i + 1u] : 0u;
+    u64 v = (((u64)hi << 32) | (u64)rw.w[i]) >> (start & 31u);
+    return g ? v : v & (~0ull >> (64u - 8u * bits));
+}
+
+// Eight Lloyd-Max values occupy exactly 'bits' bytes and need no lookahead.
+template <u32 bits>
+__device__ __forceinline__ u64 lq_lm8(const unsigned char* p) {
+    u64 v = 0;
+    #pragma unroll
+    for (u32 i = 0; i < bits; i++) v |= (u64)p[i] << (8u * i);
+    return v;
+}
+
+template <u32 bits, bool trellis>
+__device__ __forceinline__ float lq_acc8(float acc, u64 v, const float* tab, float4 a, float4 b) {
+    const float in[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    constexpr u32 mask = trellis ? 4095u : (1u << bits) - 1u;
+    #pragma unroll
+    for (u32 u = 0; u < 8u; u++) {
+        u32 shift = (trellis ? 7u - u : u) * bits;
+        acc += tab[(u32)(v >> shift) & mask] * in[u];
+    }
+    return acc;
+}
+
+// Two vector loads per stripe with constant code shifts. The accumulation
+// order stays the same as in the scalar path below.
+template <u32 bits, bool trellis>
+__device__ __forceinline__ float lq_dot8(const unsigned char* q, u32 n, const float* tab, const float* x, u32 g0, u32 gs) {
+    LqRow rw = lq_row(q);
+    float acc = 0.f;
+    for (u32 g = g0; g < n / 8u; g += gs) {
+        u64 v = trellis ? lq_trellis8<bits>(rw, n, g) : lq_lm8<bits>(q + bits * g);
+        const float4* xs = (const float4*)(x + 8u * g);
+        acc = lq_acc8<bits, trellis>(acc, v, tab, xs[0], xs[1]);
+    }
+    return acc;
+}
+
 // One lane's part of a row's dot product with x: groups of 8 weights g0, g0 + gs, ...
 __device__ __forceinline__ float lq_dot(u32 k, const unsigned char* q, u32 rb, u32 n, const float* tab, const float* x, u32 g0,
                                         u32 gs) {
+    if (((u64)x & 15ull) == 0ull) {
+        switch (k) {
+        case 2: return lq_dot8<2, true>(q, n, tab, x, g0, gs);
+        case 3: return lq_dot8<3, true>(q, n, tab, x, g0, gs);
+        case 4: return lq_dot8<4, true>(q, n, tab, x, g0, gs);
+        case 104: return lq_dot8<4, false>(q, n, tab, x, g0, gs);
+        case 105: return lq_dot8<5, false>(q, n, tab, x, g0, gs);
+        case 106: return lq_dot8<6, false>(q, n, tab, x, g0, gs);
+        case 108: return lq_dot8<8, false>(q, n, tab, x, g0, gs);
+        }
+    }
     float acc = 0.f;
     u32 ng = n / 8u;
     if (k <= 4u) {
@@ -234,12 +293,42 @@ __device__ __forceinline__ float lq_dot_nv(const unsigned char* q, const unsigne
     }
     return warp_sum(acc);
 }
+// The four rows a warp computes in a routed expert share one input vector.
+template <u32 bits>
+__device__ __forceinline__ void lq_x4(const unsigned char* q, const unsigned char* scl, const float* tab, const float* x,
+                                      float* out, u32 n_out, u32 n_in, u32 s) {
+    u32 wp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    u32 r = (blockIdx.x * 8u + wp) * 4u;
+    if (r >= n_out) return;
+    u32 rb = n_in * bits / 8u;
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    for (u32 g = lane; g < n_in / 8u; g += 32u) {
+        const float4* xs = (const float4*)(x + 8u * g);
+        float4 a = xs[0], b = xs[1];
+        #pragma unroll
+        for (u32 j = 0; j < 4u; j++) {
+            LqRow rw = lq_row(q + (u64)(r + j) * rb);
+            u64 v = lq_trellis8<bits>(rw, n_in, g);
+            acc[j] = lq_acc8<bits, true>(acc[j], v, tab, a, b);
+        }
+    }
+    #pragma unroll
+    for (u32 j = 0; j < 4u; j++) {
+        float d = warp_sum(acc[j]) * f16u(scl + 2ull * (r + j));
+        if (lane == 0u) out[(u64)s * n_out + r + j] = d;
+    }
+}
 // One side's rows of slot s: 256 threads, 4 rows a warp; the side's table in shared memory.
 __device__ void lq_xrows(u32 k, const unsigned char* q, const unsigned char* scl, const unsigned char* nvs, const float* tab,
                          const float* x, float* out, u32 n_out, u32 n_in, u32 s, float* tt) {
     u32 tl = k <= 4u ? 4096u : (k < 200u ? (1u << (k - 100u)) : 0u);
     for (u32 i = threadIdx.x; i < tl; i += 256u) tt[i] = tab[i];
     __syncthreads();
+    if (((u64)x & 15ull) == 0ull && (n_out & 3u) == 0u) {
+        if (k == 2u) return lq_x4<2>(q, scl, tt, x, out, n_out, n_in, s);
+        if (k == 3u) return lq_x4<3>(q, scl, tt, x, out, n_out, n_in, s);
+        if (k == 4u) return lq_x4<4>(q, scl, tt, x, out, n_out, n_in, s);
+    }
     u32 wp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
     for (u32 j = 0; j < 4u; j++) {
         u32 r = (blockIdx.x * 8u + wp) * 4u + j;
