@@ -4457,25 +4457,30 @@ impl InkMetal {
         }
     }
 
-    /// The grouped experts of step `si` (prefill), from the routing read back (`sel`, `[t][2 k]`
-    /// as in the arena): the tokens of each expert gathered into tiles, gate / up GEMMs, SiTU,
+    /// The grouped experts of step `si` (prefill), from the previous
+    /// command buffer's routing: the tokens of each expert gathered
+    /// into tiles, gate / up GEMMs, SiTU,
     /// down GEMMs, and the weighted sum into `o`.
     #[allow(clippy::too_many_arguments)]
-    fn enc_grouped(&self, e: &Pe, c: &Cx, si: usize, t: usize, gr: &Grouped, pb: &PfBufs, pp: &PfPipes, sel: &[f32]) {
+    fn enc_grouped(&self, e: &Pe, c: &Cx, si: usize, t: usize, gr: &Grouped, pb: &PfBufs, pp: &PfPipes) {
         let (h, mi, k) = (self.h, self.inter, self.topk);
         let base = self.f.contents(c.a);
         let ld = &self.layers[self.plan[si].layer];
-        // Rows per expert, in expert order; the row of every (token, slot).
+        // SAFETY: run_prefill waited for the routing command. These
+        // [t][2 k] rows are disjoint from the staging areas below and
+        // are no longer borrowed when the next command is committed.
+        let sel = unsafe { std::slice::from_raw_parts(base.add(c.b.sel * 4) as *const u32, t * 2 * k) };
         let mut count = vec![0usize; self.ne];
         for ti in 0..t {
             for s in 0..k {
-                count[sel[ti * 2 * k + s].to_bits() as usize] += 1;
+                count[sel[ti * 2 * k + s] as usize] += 1;
             }
         }
-        let (tiles, ncls, start, rows) = super::group_tiles(&count);
-        assert!(rows <= pb.max_rows && tiles.len() * 4 <= 4 * (pb.max_rows / 16 + self.ne));
-        let mut fill = start.clone();
+        let layout = super::GroupedRows::new(count);
+        let (ncls, rows, tiles) = (layout.ntiles, layout.rows, layout.tile_count());
+        assert!(rows <= pb.max_rows && tiles <= pb.max_rows / 16 + self.ne);
         unsafe {
+            let mut fill = layout.stage(std::slice::from_raw_parts_mut(base.add(pb.tiles * 4).cast(), tiles));
             let src = std::slice::from_raw_parts_mut(base.add(pb.src * 4) as *mut u32, rows);
             let map = std::slice::from_raw_parts_mut(base.add(pb.map * 4) as *mut u32, t * k);
             let fgu = std::slice::from_raw_parts_mut(base.add(pb.f_gu * 4) as *mut f32, rows);
@@ -4487,7 +4492,7 @@ impl InkMetal {
             fd.fill(0.0);
             for ti in 0..t {
                 for s in 0..k {
-                    let ex = sel[ti * 2 * k + s].to_bits() as usize;
+                    let ex = sel[ti * 2 * k + s] as usize;
                     let r = fill[ex];
                     fill[ex] += 1;
                     src[r] = ti as u32;
@@ -4497,7 +4502,6 @@ impl InkMetal {
                     fd[r] = gr.f_d[ex];
                 }
             }
-            std::ptr::copy_nonoverlapping(tiles.as_ptr() as *const u8, base.add(pb.tiles * 4), tiles.len() * 16);
         }
         #[repr(C)]
         struct Xh {
@@ -4613,25 +4617,17 @@ impl InkMetal {
         let pp = self.pfp.as_ref().expect("prefill kernels");
         let indirect = if self.be.residency.is_some() { &[][..] } else { &self.indirect[..] };
         let n = self.plan.len();
-        let base = self.f.contents(c.a) as *const f32;
-        let k = self.topk;
         let mut ok = true;
         // Step si's experts need its routing: [attn 0] wait [moe 0, attn 1] wait ...
         for si in 0..=n {
             let prev = si.checked_sub(1);
-            let sel: Vec<f32> = match prev {
-                Some(p) if self.layers[self.plan[p].layer].exp.grouped.is_some() => unsafe {
-                    std::slice::from_raw_parts(base.add(c.b.sel), t * 2 * k).to_vec()
-                },
-                _ => Vec::new(),
-            };
             let (r, _) = run_concurrent(self.be, &self.f, std::slice::from_ref(&(0..1)), |e, _| {
                 let e = &Pe::new(e, None);
                 e.use_resources(indirect);
                 if let Some(p) = prev {
                     let gr = self.layers[self.plan[p].layer].exp.grouped.as_ref();
                     if let Some(gr) = gr {
-                        self.enc_grouped(e, c, p, t, gr, pb, pp, &sel);
+                        self.enc_grouped(e, c, p, t, gr, pb, pp);
                     }
                     self.enc_moe(e, c, p, t, pos, dev, gr.is_some());
                 }
@@ -5536,7 +5532,10 @@ mod mxf8_tests {
 
         // Prefill: the grouped GEMMs over 150 rows of expert 0 and 37 of expert 1.
         if lib.mma {
-            let (tiles, ncls, _, rows) = super::super::group_tiles(&[150, 37]);
+            let layout = super::super::GroupedRows::new(vec![150, 37]);
+            let (ncls, rows) = (layout.ntiles, layout.rows);
+            let mut tiles = vec![[0; 4]; layout.tile_count()];
+            layout.stage(&mut tiles);
             let mut outs: Vec<Vec<u32>> = Vec::new();
             for (fmt, sc, sstride) in [("mxf8", sa, sper * 4), ("mxf8b", ea, sper)] {
                 let pipes: Vec<Id> = ["", "_l", "_s"]

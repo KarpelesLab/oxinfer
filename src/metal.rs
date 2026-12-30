@@ -2398,36 +2398,57 @@ const GGUF_MMA_TYPES: [GgmlType; 26] = [
     GgmlType::PTQ1_0,
 ];
 
-/// The grouped GEMM tiles of a MoE layer with `count[e]` rows for expert e: the gathered input
-/// holds one segment per expert, padded to a multiple of 16 rows, cut into tiles of 128 rows while
-/// that many remain, then of `MMA_GTM` (32), then one of 16 for an odd remainder. Returns the
-/// tiles ([expert, segment start, segment length, tile start]) listed by size (128, 32, 16: one
-/// grid each), how many of each, every segment's start and the rows in all. A layer of t tokens
-/// with k experts each has at most `t k + 15 n_exp` rows and a tile per 16 rows.
-pub(crate) fn group_tiles(count: &[usize]) -> (Vec<[u32; 4]>, [usize; 3], Vec<usize>, usize) {
-    let mut cls: [Vec<[u32; 4]>; 3] = Default::default();
-    let mut start = Vec::with_capacity(count.len());
-    let mut rows = 0usize;
-    for (e, &c) in count.iter().enumerate() {
-        start.push(rows);
-        let len = c.next_multiple_of(16);
-        let tile = |t0: usize| [e as u32, rows as u32, len as u32, t0 as u32];
-        let mut t0 = 0;
-        while t0 + 128 <= len {
-            cls[0].push(tile(t0));
-            t0 += 128;
+/// Host layout of a grouped MoE product. Each expert starts a segment
+/// padded to 16 rows. The three tile sizes get one grid each.
+struct GroupedRows {
+    start: Vec<usize>,
+    rows: usize,
+    ntiles: [usize; 3],
+}
+
+impl GroupedRows {
+    /// Reuse the routing counts for the segment starts. With t tokens
+    /// and k experts each, there are at most t k + 15 n_exp rows.
+    fn new(mut count: Vec<usize>) -> Self {
+        let mut rows = 0;
+        let mut ntiles = [0; 3];
+        for v in &mut count {
+            let len = v.next_multiple_of(16);
+            *v = rows;
+            rows += len;
+            ntiles[0] += len / 128;
+            ntiles[1] += len % 128 / MMA_GTM;
+            ntiles[2] += len % 128 % MMA_GTM / 16;
         }
-        while t0 + MMA_GTM <= len {
-            cls[1].push(tile(t0));
-            t0 += MMA_GTM;
+        Self {
+            start: count,
+            rows,
+            ntiles,
         }
-        if t0 < len {
-            cls[2].push(tile(t0));
-        }
-        rows += len;
     }
-    let n = [cls[0].len(), cls[1].len(), cls[2].len()];
-    (cls.concat(), n, start, rows)
+
+    fn tile_count(&self) -> usize {
+        self.ntiles.iter().sum()
+    }
+
+    /// Write [expert, segment start, segment length, tile start]
+    /// directly into the staging buffer, then return the row cursors.
+    fn stage(self, dst: &mut [[u32; 4]]) -> Vec<usize> {
+        assert_eq!(dst.len(), self.tile_count());
+        let mut at = [0, self.ntiles[0], self.ntiles[0] + self.ntiles[1]];
+        for (e, &start) in self.start.iter().enumerate() {
+            let len = self.start.get(e + 1).copied().unwrap_or(self.rows) - start;
+            let mut offset = 0;
+            for (cursor, size) in at.iter_mut().zip([128, MMA_GTM, 16]) {
+                while offset + size <= len {
+                    dst[*cursor] = [e as u32, start as u32, len as u32, offset as u32];
+                    *cursor += 1;
+                    offset += size;
+                }
+            }
+        }
+        self.start
+    }
 }
 
 fn find_kind(v: &[(GgmlType, Id)], k: GgmlType) -> Option<Id> {
@@ -4362,7 +4383,7 @@ impl MetalBackend {
     }
 
     /// The grouped (MoE) pipelines of a weight for tiles of `MMA_GTM`, 128 and 16 rows (see
-    /// [`group_tiles`]); the latter two are built on first use.
+    /// [`GroupedRows`]); the latter two are built on first use.
     fn grouped_pipes(&self, w: &WeightRef, affine: bool, n_out: usize, n_in: usize) -> Option<[Id; 3]> {
         let p = self.mma_pipe(w, affine, n_out, n_in, Tile::Grouped)?.0;
         let mut base = match w {
@@ -5577,28 +5598,15 @@ impl Backend for MetalBackend {
             // Rows per expert, in expert order: the gathered input is one segment per expert, padded
             // to whole tiles (partial tiles take a slower path in the tensor ops; padding rows come
             // from a zero row after the input and are never read back).
-            let mut count: Vec<usize> = Vec::new();
+            let mut count = vec![0usize; md.n_exp];
             for &(e, _) in routes.iter().flatten() {
                 if e >= md.n_exp {
                     return false;
                 }
-                if e >= count.len() {
-                    count.resize(e + 1, 0);
-                }
                 count[e] += 1;
             }
-            let (tiles, ntiles, mut start, rows) = group_tiles(&count);
-            // Gathered row sources, and each token's (row, weight) slots for the combination.
-            let mut src = vec![t as u32; rows];
-            let mut slots = vec![[0u32; 2]; t * k];
-            for (ti, r) in routes.iter().enumerate() {
-                for (j, &(e, w)) in r.iter().enumerate() {
-                    let i = start[e];
-                    start[e] += 1;
-                    src[i] = ti as u32;
-                    slots[ti * k + j] = [i as u32, w.to_bits()];
-                }
-            }
+            let layout = GroupedRows::new(count);
+            let (ntiles, rows, tiles) = (layout.ntiles, layout.rows, layout.tile_count());
             let mut st = self.staging.lock().unwrap_or_else(|p| p.into_inner());
             let st = &mut *st;
             let pad = rows + 128;
@@ -5610,20 +5618,29 @@ impl Backend for MetalBackend {
                 && self.grow(&mut st.m_rs2, pad * 4)
                 && self.grow(&mut st.m_o, rows * h * 4)
                 && self.grow(&mut st.m_src, rows * 4)
-                && self.grow(&mut st.m_tiles, tiles.len() * 16)
-                && self.grow(&mut st.m_slots, slots.len() * 8);
+                && self.grow(&mut st.m_tiles, tiles * 16)
+                && self.grow(&mut st.m_slots, t * k * 8);
             if !ok {
                 return false;
             }
             let t0 = Instant::now();
             // SAFETY: every buffer was just sized for what is copied into it.
             unsafe {
-                let cp = |dst: Id, src: *const u8, n: usize| std::ptr::copy_nonoverlapping(src, self.contents(dst), n);
                 par_copy(self.contents(st.x) as *mut f32, x.as_ptr(), t * h);
                 std::ptr::write_bytes((self.contents(st.x) as *mut f32).add(t * h), 0, h);
-                cp(st.m_src.id, src.as_ptr() as *const u8, rows * 4);
-                cp(st.m_tiles.id, tiles.as_ptr() as *const u8, tiles.len() * 16);
-                cp(st.m_slots.id, slots.as_ptr() as *const u8, slots.len() * 8);
+                let tiles = std::slice::from_raw_parts_mut(self.contents(st.m_tiles.id).cast(), tiles);
+                let mut start = layout.stage(tiles);
+                let src = std::slice::from_raw_parts_mut(self.contents(st.m_src.id) as *mut u32, rows);
+                let slots = std::slice::from_raw_parts_mut(self.contents(st.m_slots.id) as *mut [u32; 2], t * k);
+                src.fill(t as u32);
+                for (ti, r) in routes.iter().enumerate() {
+                    for (j, &(e, w)) in r.iter().enumerate() {
+                        let i = start[e];
+                        start[e] += 1;
+                        src[i] = ti as u32;
+                        slots[ti * k + j] = [i as u32, w.to_bits()];
+                    }
+                }
             }
             let params = |n_out: usize, n_in: usize, s_off: u32| MmaParams {
                 n_out: n_out as u32,
@@ -5895,6 +5912,34 @@ mod tests {
     use super::*;
     use crate::kernels;
     use crate::quant::{quantize_bf16, quantize_q4};
+
+    #[test]
+    fn grouped_rows_stage_ordered_grids_with_padding() {
+        let layout = GroupedRows::new(vec![0, 150, 37, 0, 16, 128, 273]);
+        assert_eq!(layout.rows, 640);
+        assert_eq!(layout.ntiles, [4, 3, 2]);
+        let mut tiles = vec![[u32::MAX; 4]; layout.tile_count()];
+        let starts = layout.stage(&mut tiles);
+        assert_eq!(starts, [0, 0, 160, 208, 208, 224, 352]);
+        assert_eq!(
+            tiles,
+            [
+                [1, 0, 160, 0],
+                [5, 224, 128, 0],
+                [6, 352, 288, 0],
+                [6, 352, 288, 128],
+                [1, 0, 160, 128],
+                [2, 160, 48, 0],
+                [6, 352, 288, 256],
+                [2, 160, 48, 32],
+                [4, 208, 16, 0],
+            ]
+        );
+
+        let layout = GroupedRows::new(vec![0; 3]);
+        assert_eq!(layout.rows, 0);
+        assert_eq!(layout.stage(&mut []), [0; 3]);
+    }
 
     /// The names of a library's functions.
     fn function_names(b: &MetalBackend, lib: Id) -> Vec<String> {

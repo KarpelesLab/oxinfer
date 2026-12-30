@@ -4472,7 +4472,7 @@ struct XLora {
 /// The routed experts of a prefill plan's MoE layer (`MOp::PfExperts`): grouped GEMM pipelines,
 /// the experts' address tables (data, scales), GGUF row bytes, and the activations.
 struct PfExperts {
-    /// Grouped GEMM pipelines (tiles of 32, 128 and 16 rows, see `super::group_tiles`).
+    /// Grouped GEMM pipelines (tiles of 32, 128 and 16 rows, see `super::GroupedRows`).
     pipes: ([Id; 3], [Id; 3]),
     /// The grouped pair GEMMs with the activation in their stores (`mmagp_*`, gate and up in one
     /// tensor, or `mmagq_*`; `OXINFER_PF_XPAIR=0` keeps the gate / up GEMMs and `silu_half`),
@@ -9801,24 +9801,23 @@ impl MetalPlan<'_> {
 impl MetalPlan<'_> {
     /// Prefill plans: the routing of `t` tokens for `x`'s layer, read back from the arena, as
     /// grouped GEMM work in the staging buffer (as `Backend::moe`): each expert's rows gathered
-    /// one segment after another, padded to whole tiles (`super::group_tiles`). Returns the rows
+    /// one segment after another, padded to whole tiles (`super::GroupedRows`). Returns the rows
     /// and the tiles of each size.
     fn pf_route(&self, pf: &PfState, x: &PfExperts, t: usize) -> Option<(usize, [usize; 3])> {
         let base = self.f.contents(self.arena);
         let k = x.k;
-        let mut ids = vec![0u32; t * k];
-        let mut wts = vec![0f32; t * k];
-        for j in 0..t {
-            // SAFETY: selection rows of the arena: k ids (as bits) then k weights per token.
-            let row = unsafe { std::slice::from_raw_parts((base.add(x.sel) as *const f32).add(j * x.sel_stride), 2 * k) };
-            for i in 0..k {
-                ids[j * k + i] = row[i].to_bits();
-                wts[j * k + i] = row[k + i];
-            }
-        }
+        // The preceding routing command has finished. Read both ids
+        // and weight bits in place, skipping any padding between rows.
+        let selection = |j: usize| {
+            // SAFETY: the arena has t selection rows of k ids then k
+            // weights. The destination staging buffer is separate.
+            unsafe { std::slice::from_raw_parts((base.add(x.sel) as *const u32).add(j * x.sel_stride), 2 * k) }
+        };
         let mut count = vec![0usize; x.n_exp];
-        for &e in &ids {
-            *count.get_mut(e as usize)? += 1;
+        for j in 0..t {
+            for &e in &selection(j)[..k] {
+                *count.get_mut(e as usize)? += 1;
+            }
         }
         if let Some(p) = std::env::var_os("OXINFER_PF_ROUTES") {
             // Rows per expert of each layer (u32 tokens, then n_exp counts) for moe_bench.
@@ -9833,8 +9832,9 @@ impl MetalPlan<'_> {
                 .open(p)
                 .and_then(|mut f| f.write_all(&rec));
         }
-        let (tiles, ntiles, mut start, rows) = super::group_tiles(&count);
-        if rows > pf.max_rows || tiles.len() > pf.max_tiles {
+        let layout = super::GroupedRows::new(count);
+        let (ntiles, rows, tiles) = (layout.ntiles, layout.rows, layout.tile_count());
+        if rows > pf.max_rows || tiles > pf.max_tiles {
             return None;
         }
         let sb = self.f.contents(pf.stage);
@@ -9845,17 +9845,18 @@ impl MetalPlan<'_> {
             let rexp = std::slice::from_raw_parts_mut(sb.add(pf.st[9]) as *mut u32, rows);
             rexp.fill(u32::MAX);
             let slots = std::slice::from_raw_parts_mut(sb.add(pf.st[2]) as *mut [u32; 2], t * k);
+            let mut start = layout.stage(std::slice::from_raw_parts_mut(sb.add(pf.st[1]).cast(), tiles));
             for j in 0..t {
+                let row = selection(j);
                 for i in 0..k {
-                    let e = ids[j * k + i] as usize;
+                    let e = row[i] as usize;
                     let r = start[e];
                     start[e] += 1;
                     src[r] = j as u32;
                     rexp[r] = e as u32;
-                    slots[j * k + i] = [r as u32, wts[j * k + i].to_bits()];
+                    slots[j * k + i] = [r as u32, row[k + i]];
                 }
             }
-            std::ptr::copy_nonoverlapping(tiles.as_ptr(), sb.add(pf.st[1]) as *mut [u32; 4], tiles.len());
         }
         Some((rows, ntiles))
     }
