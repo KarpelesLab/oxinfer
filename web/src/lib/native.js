@@ -333,7 +333,17 @@ export function catalogVersion(family, query) {
     const name = [family.name, m.model, m.packaging, m.derivative].join(' ').toLowerCase();
     return words.every((w) => name.includes(w));
   });
-  return matches.length === 1 ? matches[0] : null;
+  if (matches.length === 1) return matches[0];
+  // A search can select a single GGUF repository with several quants
+  // in a larger family. Keep the hardware pick if it belongs to that
+  // repository, otherwise show its first curated quant.
+  if (matches.length && matches.length < family.members.length) {
+    const repo = matches[0].model.split(':')[0];
+    if (matches.every((m) => m.model.startsWith(repo + ':'))) {
+      return matches.includes(family.pick) ? family.pick : matches[0];
+    }
+  }
+  return null;
 }
 
 /// The variant of a catalog entry it runs as here by default (the server's `recommended`).

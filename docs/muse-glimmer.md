@@ -50,6 +50,45 @@ and any GPU copies. The q8 and q4 options quantize the reconstructed weights aga
 which can change the output. The loader maps the source files automatically. It cannot
 stream the reconstructed projections from those files or export them with `--save-quantized`.
 
+The released checkpoint answered a short chat prompt on an x86 CPU in q4 and q8 and
+on a DGX Spark in bf16 with CUDA. The Spark used about 104 GiB of system memory in
+total during generation, including the GPU copy and other processes.
+
+## Unbound and Enpitsu JA
+
+[`nokeepai/Muse-Glimmer-1.5-30B-Unbound`](https://huggingface.co/nokeepai/Muse-Glimmer-1.5-30B-Unbound)
+is an uncensored derivative of Meta's Glimmer. Its 12 bf16 shards (59.6 GB) include
+the vision encoder. The catalog offers bf16, q8 and q4 at load time.
+
+[`yasono-enpitsu/Muse-Glimmer-1.5-30B-Enpitsu-JA-Uncensored`](https://huggingface.co/yasono-enpitsu/Muse-Glimmer-1.5-30B-Enpitsu-JA-Uncensored)
+is a Japanese-focused quantization of Unbound. Search for **日本語** or **Enpitsu** in
+the Models view. On the command line, append a GGUF suffix to select the file.
+
+| Suffix | Main file | Edition |
+|---|---:|---|
+| `:IQ3_S` | 13.59 GB | v1.1, Q8_0 token embedding |
+| `:IQ2_M` | 10.30 GB | v1.0, smallest download |
+| `:Q4_K_M` | 16.92 GB | v1.0, 4-bit |
+
+画像も使う場合は、初回に画像用のファイル（3.85 GB）もダウンロードします。
+テキストだけで使う場合は `--mmproj none` を指定すると、そのダウンロードを省けます。
+
+```sh
+oxinfer --model nokeepai/Muse-Glimmer-1.5-30B-Unbound --quant q4 -p "What causes tides?"
+oxinfer --model yasono-enpitsu/Muse-Glimmer-1.5-30B-Enpitsu-JA-Uncensored:IQ3_S --mmproj none -p "日本の首都を漢字二文字で答えてください。"
+oxinfer --model yasono-enpitsu/Muse-Glimmer-1.5-30B-Enpitsu-JA-Uncensored:IQ3_S --draft auto --image photo.jpg -p "この画像を日本語で説明してください。"
+```
+
+For images, oxinfer fetches the 3.85 GB BF16 projector alongside the main GGUF.
+Use `--mmproj none` for a text-only download. On a fresh cache, `--draft auto`
+adds the compact Japanese Q3_K_M DFlash-2 drafter (1.37 GB). The catalog uses the
+GGUF files. The separate Basalt bundle is unsupported.
+
+On CPU the published IQ3_S model answered the capital question with 「東京」 and
+identified a red circle as 「赤い円」 with the projector and draft enabled.
+For Unbound, the check covered the configuration, index and tensor headers of all
+12 shards. For IQ2_M and Q4_K_M it covered the GGUF headers.
+
 ## The model
 
 The decoder (`glimmer.rs`) is Gemma 3's layer with a few changes, and runs as a variant of the

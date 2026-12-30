@@ -24,6 +24,14 @@ assert.deepEqual(catalogFamilies([vision, ora], 'chat')[0].members, [ora]);
 assert.deepEqual(catalogFamilies([vision, ora], 'vision')[0].members, [vision]);
 assert.equal(catalogFit({ variants: [{ runs_on: 'over-budget' }] }, 8).text, 'Over budget');
 
+const enpitsu = 'yasono-enpitsu/Muse-Glimmer-1.5-30B-Enpitsu-JA-Uncensored';
+const ja = ['IQ3_S', 'IQ2_M', 'Q4_K_M'].map((q) => ({ ...vision, model: enpitsu + ':' + q, family_pick: false, derivative: 'Enpitsu JA (日本語, Uncensored)' }));
+const [glimmer] = catalogFamilies([vision, ora, ...ja]);
+assert.equal(catalogVersion(glimmer, enpitsu), ja[0]);
+assert.equal(catalogVersion(glimmer, '日本語'), ja[0]);
+assert.equal(catalogVersion(glimmer, 'Enpitsu Q4_K_M'), ja[2]);
+assert.equal(catalogVersion(glimmer, 'Muse-Glimmer'), null);
+
 const files = new Map();
 const g = {
   putFileStream(path, size) {

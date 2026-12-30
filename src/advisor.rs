@@ -700,6 +700,29 @@ pub const CATALOG: &[Model] = &[
         .memory(53.37)
         .speed(53.02, 52)
         .note("Ora 1.9 bpw, text only. EXL3 projections expand on load to bf16, q8 or q4. The IQ2_XXS token embedding stays packed. Allow extra memory during loading. Use the root checkpoint."),
+    // Unbound's twelve bf16 shards include the vision tower. Enpitsu JA
+    // quantizes this derivative, with its own Japanese DFlash-2 sidecars.
+    // GGUF sizes exclude the optional projector and drafter. Per-token
+    // reads exclude the token embedding (Q8_0 in IQ3_S).
+    Model::new("nokeepai/Muse-Glimmer-1.5-30B-Unbound", Kind::Chat, 30.0, 59.58, GEMMA_L)
+        .family("Muse-Glimmer-1.5-30B")
+        .speed(53.02, 52)
+        .note("Unbound, nokeep's uncensored Glimmer derivative with vision, reasoning and tools. Full bf16 weights in 12 shards. Also loads with --quant q8 or q4."),
+    Model::new("yasono-enpitsu/Muse-Glimmer-1.5-30B-Enpitsu-JA-Uncensored:IQ3_S", Kind::Chat, 30.0, 13.59, GEMMA_L)
+        .family("Muse-Glimmer-1.5-30B")
+        .fixed(Format::GgufLow, "GGUF IQ3_S (v1.1)")
+        .speed(12.15, 52)
+        .note("日本語向けの軽量版。Japanese-focused quantization of Unbound with a Q8_0 token embedding. Images use the 3.85 GB BF16 projector. draft=auto adds the 1.37 GB Japanese Q3_K_M DFlash-2 drafter."),
+    Model::new("yasono-enpitsu/Muse-Glimmer-1.5-30B-Enpitsu-JA-Uncensored:IQ2_M", Kind::Chat, 30.0, 10.30, GEMMA_L)
+        .family("Muse-Glimmer-1.5-30B")
+        .fixed(Format::GgufLow, "GGUF IQ2_M")
+        .speed(9.53, 52)
+        .note("日本語向けの最小版。The smallest Japanese-focused GGUF of Unbound. Images use the 3.85 GB BF16 projector."),
+    Model::new("yasono-enpitsu/Muse-Glimmer-1.5-30B-Enpitsu-JA-Uncensored:Q4_K_M", Kind::Chat, 30.0, 16.92, GEMMA_L)
+        .family("Muse-Glimmer-1.5-30B")
+        .fixed(Format::GgufQ4K, "GGUF Q4_K_M")
+        .speed(16.16, 52)
+        .note("日本語向けの4ビット版。Japanese-focused GGUF of Unbound. Images use the 3.85 GB BF16 projector. The Q4_K_M drafter is a separate file."),
     // AtomicChat's Uncensored GGUFs of the bf16 release (llama.cpp's conversion, a rank-1
     // refusal-direction edit merged at strength 1.1 into the 105 writers of the residual stream):
     // 20 quants from 7.2 to 29.6 GB, ggml-org's DFlash-2 drafters, a BF16 / F16 projector.
@@ -2393,6 +2416,8 @@ pub fn family_id(m: &Model) -> String {
 pub fn derivative(m: &Model) -> Option<&'static str> {
     let lower = m.repo.to_ascii_lowercase();
     [
+        ("-enpitsu-ja-uncensored", "Enpitsu JA (日本語, Uncensored)"),
+        ("-30b-unbound", "Unbound"),
         ("uncensored", "Uncensored"),
         ("abliterated", "Abliterated"),
         ("heretic", "Heretic"),
@@ -3695,6 +3720,10 @@ mod tests {
                 "meta-models/Muse-Glimmer-1.5-30B-GGUF:Q4_K",
                 "meta-models/Muse-Glimmer-1.5-30B-NVFP4",
                 crate::glimmer::ora::REPO,
+                "nokeepai/Muse-Glimmer-1.5-30B-Unbound",
+                "yasono-enpitsu/Muse-Glimmer-1.5-30B-Enpitsu-JA-Uncensored:IQ3_S",
+                "yasono-enpitsu/Muse-Glimmer-1.5-30B-Enpitsu-JA-Uncensored:IQ2_M",
+                "yasono-enpitsu/Muse-Glimmer-1.5-30B-Enpitsu-JA-Uncensored:Q4_K_M",
                 "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF:Q4_K_M",
             ],
             &[
@@ -3814,6 +3843,17 @@ mod tests {
         assert_eq!(get("bartowski/Llama-3.2-1B-Instruct-GGUF:Q8_0")["family_pick"], true);
         // Not an uncensored build while the release fits.
         assert_eq!(get("AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF:Q4_K_M")["family_pick"], false);
+        let unbound = get("nokeepai/Muse-Glimmer-1.5-30B-Unbound");
+        assert_eq!(unbound["derivative"], "Unbound");
+        assert_eq!(unbound["family_pick"], false);
+        assert_eq!(unbound["variants"].as_array().unwrap().len(), 3);
+        for quant in ["IQ3_S", "IQ2_M", "Q4_K_M"] {
+            let edition = get(&format!("yasono-enpitsu/Muse-Glimmer-1.5-30B-Enpitsu-JA-Uncensored:{quant}"));
+            assert_eq!(edition["family_pick"], false);
+            assert_eq!(edition["derivative"], "Enpitsu JA (日本語, Uncensored)");
+            assert_eq!(edition["capabilities"], unbound["capabilities"]);
+            assert_eq!(edition["variants"].as_array().unwrap().len(), 1);
+        }
     }
 
     #[test]

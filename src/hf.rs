@@ -3098,6 +3098,38 @@ mod tests {
         assert!(!crate::gguf::is_dspark_name(&lora) && !crate::gguf::is_mmproj_name(&lora));
     }
 
+    #[test]
+    fn enpitsu_ja_models_and_sidecars() {
+        let repo = "yasono-enpitsu/Muse-Glimmer-1.5-30B-Enpitsu-JA-Uncensored";
+        let prefix = repo.split_once('/').unwrap().1;
+        let model = |version, q| format!("{prefix}-v{version}-{q}.gguf");
+        let compact = format!("dflash-{}", model("1.0", "Q3_K_M"));
+        let standard = format!("dflash-{}", model("1.0", "Q4_K_M"));
+        let tower = "mmproj-Muse-Glimmer-1.5-30B-BF16.gguf";
+        let list = listing_of(&[
+            &model("1.1", "IQ3_S"),
+            &model("1.0", "IQ2_M"),
+            &model("1.0", "Q4_K_M"),
+            &compact,
+            &standard,
+            tower,
+            "Muse-Glimmer-1.5-30B-Enpitsu-JA-Uncensored-v1.0-NVFP4-DFlash2.basalt",
+        ]);
+        let dir = crate::testdir::TestDir::new("hf-enpitsu-ja");
+        for (q, version) in [("IQ3_S", "1.1"), ("IQ2_M", "1.0"), ("Q4_K_M", "1.0")] {
+            let (selected, _) = gguf_parts(repo, q, &list, None).unwrap();
+            assert_eq!(selected, model(version, q));
+            assert_eq!(
+                gguf_mmproj(&list, &selected, &[], &crate::pixtral::Mmproj::Auto).as_deref(),
+                Some(tower)
+            );
+            assert_eq!(
+                gguf_draft(repo, &list, &dir, &selected, crate::dspark::Fetch::Any).as_ref(),
+                Some(&compact)
+            );
+        }
+    }
+
     /// OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF: models, projector and MTP sidecars at the
     /// top level, the sidecars with the models' quant suffixes.
     #[test]
