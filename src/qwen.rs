@@ -1921,7 +1921,7 @@ impl<'a> QwenModel<'a> {
                 // A `[hd, hd]` state per head, no conv.
                 kv.push(None);
                 gdn.push(Some(GdnState {
-                    s: crate::quant::PageVec::zeroed(cfg.num_attention_heads * cfg.head_dim * cfg.head_dim),
+                    s: crate::quant::PageVec::zeroed_state(cfg.num_attention_heads * cfg.head_dim * cfg.head_dim),
                     conv: crate::quant::PageVec::zeroed(0),
                 }));
             } else {

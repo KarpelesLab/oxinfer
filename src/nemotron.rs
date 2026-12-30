@@ -1208,7 +1208,7 @@ impl<'a> NemotronModel<'a> {
                 .map(|l| match &l.mixer {
                     Mixer::Mamba(_) => LayerState::Mamba {
                         conv: PageVec::zeroed((c.conv_kernel - 1) * c.conv_dim()),
-                        ssm: PageVec::zeroed(c.mamba_inner() * c.ssm_state_size),
+                        ssm: PageVec::zeroed_state(c.mamba_inner() * c.ssm_state_size),
                     },
                     Mixer::Attn(_) => {
                         // (Half where the device's copies are, `crate::gpu::session_kv_half`;

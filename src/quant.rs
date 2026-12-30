@@ -15,8 +15,19 @@ pub struct PageVec<T: Copy> {
     ptr: *mut T,
     len: usize,
     bytes: usize,
+    owner: PageOwner,
+}
+
+enum PageOwner {
+    Heap,
     /// Allocated by the [`PinnedAlloc`] hook ([`PageVec::zeroed_pinned`]), freed by it.
-    pinned: bool,
+    Pinned,
+    /// The page-aligned buffer sits inside this mapping. Keep the mapping
+    /// behind a pointer so ordinary weight buffers stay small.
+    #[cfg(not(target_arch = "wasm32"))]
+    Mapped {
+        _map: Box<memmap2::MmapMut>,
+    },
 }
 
 /// Page-locked host memory from an accelerator backend: `alloc(bytes)` (null when it cannot)
@@ -48,8 +59,17 @@ unsafe impl<T: Copy + Send> Send for PageVec<T> {}
 unsafe impl<T: Copy + Sync> Sync for PageVec<T> {}
 
 impl<T: Copy> PageVec<T> {
+    fn allocation_size(len: usize) -> usize {
+        assert!(std::mem::align_of::<T>() <= PAGE);
+        std::alloc::Layout::array::<T>(len)
+            .expect("layout")
+            .size()
+            .max(1)
+            .next_multiple_of(PAGE)
+    }
+
     pub fn zeroed(len: usize) -> Self {
-        let bytes = (len * std::mem::size_of::<T>()).div_ceil(PAGE).max(1) * PAGE;
+        let bytes = Self::allocation_size(len);
         let layout = std::alloc::Layout::from_size_align(bytes, PAGE).expect("layout");
         let ptr = unsafe { std::alloc::alloc_zeroed(layout) } as *mut T;
         assert!(!ptr.is_null(), "allocation of {bytes} bytes failed");
@@ -57,14 +77,36 @@ impl<T: Copy> PageVec<T> {
             ptr,
             len,
             bytes,
-            pinned: false,
+            owner: PageOwner::Heap,
         }
+    }
+    /// A recurrent state starts at zero and may never be used (idle slots in
+    /// a pool). Large states use demand-zero pages where available. The heap
+    /// allocator can touch every page when asked for 16 KiB alignment.
+    pub(crate) fn zeroed_state(len: usize) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let bytes = Self::allocation_size(len);
+            if bytes >= 512 << 10
+                && let Ok(mut map) = memmap2::MmapMut::map_anon(bytes + PAGE - 1)
+            {
+                let offset = map.as_ptr().align_offset(PAGE);
+                let ptr = map[offset..offset + bytes].as_mut_ptr().cast();
+                return Self {
+                    ptr,
+                    len,
+                    bytes,
+                    owner: PageOwner::Mapped { _map: Box::new(map) },
+                };
+            }
+        }
+        Self::zeroed(len)
     }
     /// [`Self::zeroed`] in page-locked memory when a backend registered an allocator for it
     /// ([`set_pinned_alloc`]) and it has the memory; else as [`Self::zeroed`]. For buffers a
     /// device reads and writes every step (recurrent states). A clone is ordinary memory.
     pub fn zeroed_pinned(len: usize) -> Self {
-        let bytes = (len * std::mem::size_of::<T>()).div_ceil(PAGE).max(1) * PAGE;
+        let bytes = Self::allocation_size(len);
         if let Some(a) = PINNED.get() {
             let ptr = (a.alloc)(bytes);
             if !ptr.is_null() {
@@ -74,11 +116,11 @@ impl<T: Copy> PageVec<T> {
                     ptr: ptr as *mut T,
                     len,
                     bytes,
-                    pinned: true,
+                    owner: PageOwner::Pinned,
                 };
             }
         }
-        Self::zeroed(len)
+        Self::zeroed_state(len)
     }
     /// Size of the underlying page-aligned allocation in bytes.
     pub fn alloc_bytes(&self) -> usize {
@@ -90,12 +132,12 @@ impl<T: Copy> PageVec<T> {
     /// `ptr` must come from `PageVec::<T>::zeroed(len)` with the same `len`, forgotten with
     /// `std::mem::forget`, and must not be rebuilt twice.
     pub unsafe fn from_raw(ptr: *mut T, len: usize) -> Self {
-        let bytes = (len * std::mem::size_of::<T>()).div_ceil(PAGE).max(1) * PAGE;
+        let bytes = Self::allocation_size(len);
         Self {
             ptr,
             len,
             bytes,
-            pinned: false,
+            owner: PageOwner::Heap,
         }
     }
 }
@@ -108,15 +150,20 @@ impl<T: Copy> Clone for PageVec<T> {
 }
 impl<T: Copy> Drop for PageVec<T> {
     fn drop(&mut self) {
-        if self.pinned {
-            self.settle(true);
-            if let Some(a) = PINNED.get() {
-                (a.free)(self.ptr as *mut u8);
+        match self.owner {
+            PageOwner::Heap => {
+                let layout = std::alloc::Layout::from_size_align(self.bytes, PAGE).expect("layout");
+                unsafe { std::alloc::dealloc(self.ptr as *mut u8, layout) };
             }
-            return;
+            PageOwner::Pinned => {
+                self.settle(true);
+                if let Some(a) = PINNED.get() {
+                    (a.free)(self.ptr as *mut u8);
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            PageOwner::Mapped { .. } => {} // MmapMut owns the bytes.
         }
-        let layout = std::alloc::Layout::from_size_align(self.bytes, PAGE).expect("layout");
-        unsafe { std::alloc::dealloc(self.ptr as *mut u8, layout) };
     }
 }
 impl<T: Copy> PageVec<T> {
@@ -124,7 +171,7 @@ impl<T: Copy> PageVec<T> {
     /// takes back what a device kept of it ([`PINNED_PENDING`]); `gone`: it is being freed.
     #[inline]
     fn settle(&self, gone: bool) {
-        if self.pinned
+        if matches!(self.owner, PageOwner::Pinned)
             && PINNED_PENDING.load(std::sync::atomic::Ordering::Acquire)
             && let Some(f) = PINNED_SETTLE.get()
         {
@@ -1754,6 +1801,23 @@ pub fn dequantize_block_q4(m: &Q4Matrix, r0: usize, r1: usize, k0: usize, k1: us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recurrent_state_buffers_are_aligned_zeroed_and_independent() {
+        for len in [0, 1, 131071, 131072, 131073, 786432] {
+            let mut state = PageVec::<f32>::zeroed_state(len);
+            assert_eq!(state.as_ptr().align_offset(PAGE), 0);
+            assert_eq!(state.len(), len);
+            assert_eq!(state.alloc_bytes(), (4 * len).max(1).next_multiple_of(PAGE));
+            assert!(state.iter().all(|x| x.to_bits() == 0));
+            state.device_mut().fill(3.5);
+            let copy = state.clone();
+            state.fill(7.);
+            assert!(copy.iter().all(|&x| x == 3.5));
+            drop(copy);
+            assert!(state.iter().all(|&x| x == 7.));
+        }
+    }
 
     /// The f32 quantizers give the bf16 ones' bytes on bf16-representable weights.
     #[test]
