@@ -360,6 +360,8 @@ fn rss() -> (f64, f64) {
 /// `--dump-hidden` writes every prompt hidden row as little-endian f32s, without a header.
 /// This mode submits one chunk per call and includes disk writes in the prompt time.
 /// `--locks` reports the expert weights locked for in-place device reads after each call.
+/// Time to the first greedy token starts with the model loaded and the prompt tokenized.
+/// Use `--steps 0` to stop there without saving a checkpoint or running a rewind.
 fn long(mut args: impl Iterator<Item = String>) -> Result<()> {
     use std::io::{BufWriter, Write};
     let usage = "--long MODEL TEXT N [--chunk C] [--steps K] [--cpu] [--quant Q] [--dump FILE] [--dump-hidden FILE] [--locks]";
@@ -479,10 +481,13 @@ fn long(mut args: impl Iterator<Item = String>) -> Result<()> {
     let mut sel = oxinfer::mistral5::selection_log(false);
     sel.retain(|(pos, _)| pos + 1 == n);
     let secs = t0.elapsed().as_secs_f64();
-    oxinfer::prof::report(secs, n);
-    if let Some(st) = oxinfer::gpu::active().and_then(|b| b.stats()) {
-        eprintln!("  gpu: {st}");
-    }
+    let mut out = m.logits(&last, 1);
+    let first = oxinfer::sampler::argmax(&out);
+    let ttft = t0.elapsed().as_secs_f64();
+    // The profile includes the output head. Keep prompt throughput
+    // separate so comparing it with earlier builds remains meaningful.
+    oxinfer::prof::report(ttft, n);
+    println!("first greedy token {first} after {:.2} ms from the start of prefill", ttft * 1e3);
     println!(
         "prompt: {n} tokens in {secs:.1} s, {:.1} tok/s; session {:.1} MiB, {:.2} KiB a token",
         n as f64 / secs,
@@ -504,30 +509,31 @@ fn long(mut args: impl Iterator<Item = String>) -> Result<()> {
             s.first().copied().unwrap_or(0)
         );
     }
-    // Steps, then back to the prompt's end and the same steps again: the same bits.
-    sess.checkpoint(4);
-    let mut out = m.logits(&last, 1);
-    let run = |sess: &mut oxinfer::mistral5::Mistral5Session, first: &[f32]| -> (Vec<f32>, f64) {
-        let t0 = std::time::Instant::now();
-        let (mut all, mut next) = (Vec::new(), oxinfer::sampler::argmax(first));
-        for _ in 0..steps {
-            let l = m.forward(sess, &[next]);
-            next = oxinfer::sampler::argmax(&l);
-            all.extend(l);
-        }
-        (all, t0.elapsed().as_secs_f64())
-    };
-    let (a, ta) = run(&mut sess, &out);
-    sess.cut_to(n)?;
-    let (b, tb) = run(&mut sess, &out);
-    let same = a.iter().zip(&b).filter(|(x, y)| x.to_bits() == y.to_bits()).count();
-    println!(
-        "{steps} steps after the prompt: {:.1} tok/s; again after going back to position {n}: {:.1} tok/s, {same} of {} logits the same bits",
-        steps as f64 / ta,
-        steps as f64 / tb,
-        a.len()
-    );
-    out.extend(a);
+    if steps > 0 {
+        // Steps, then back to the prompt's end and the same steps again: the same bits.
+        sess.checkpoint(4);
+        let run = |sess: &mut oxinfer::mistral5::Mistral5Session| -> (Vec<f32>, f64) {
+            let t0 = std::time::Instant::now();
+            let (mut all, mut next) = (Vec::new(), first);
+            for _ in 0..steps {
+                let l = m.forward(sess, &[next]);
+                next = oxinfer::sampler::argmax(&l);
+                all.extend(l);
+            }
+            (all, t0.elapsed().as_secs_f64())
+        };
+        let (a, ta) = run(&mut sess);
+        sess.cut_to(n)?;
+        let (b, tb) = run(&mut sess);
+        let same = a.iter().zip(&b).filter(|(x, y)| x.to_bits() == y.to_bits()).count();
+        println!(
+            "{steps} steps after the prompt: {:.1} tok/s; again after going back to position {n}: {:.1} tok/s, {same} of {} logits the same bits",
+            steps as f64 / ta,
+            steps as f64 / tb,
+            a.len()
+        );
+        out.extend(a);
+    }
     debug_assert_eq!(out.len(), (steps + 1) * vocab);
     if let Some(path) = dump {
         let bytes: Vec<u8> = out.iter().flat_map(|x| x.to_le_bytes()).collect();

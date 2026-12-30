@@ -500,6 +500,16 @@ the system reserve. The OS may count additional bytes for page alignment.
 For throughput measurements omit `--dump-hidden`. Saving hidden rows
 submits one chunk at a time and includes file writes in the reported rate.
 
+The first-token time runs from the start of prefill through the output
+projection and greedy token choice. The model and session already exist
+and the text has been tokenized. Progress reporting, any hidden file writes,
+and locks taken during the prompt are included. The profile includes the
+output head while the prompt rate stops before it.
+
+Use `--steps 0` for a first-token measurement without decode, checkpoint
+or rewind. In that mode `--dump` still saves one row of logits and the
+final selected positions.
+
 ## Steps on a CUDA device
 
 A step still uses the host recurrence and wide residual. Since December 19 a CUDA
