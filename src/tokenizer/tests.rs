@@ -202,6 +202,31 @@ fn added_tokens_that_read_the_same_take_the_first() {
 }
 
 #[test]
+fn reverse_lookup_keeps_holes_empty_tokens_and_sparse_ids() {
+    for (id, missing) in [(3, 4), (u32::MAX, u32::MAX - 1)] {
+        let json = format!(r#"{{"model":{{"type":"BPE","vocab":{{"":0,"a":2,"語":{id}}},"merges":[]}}}}"#);
+        let t = tok(&json);
+        assert_eq!(t.id_to_token(0).as_deref(), Some(""));
+        assert_eq!(t.id_to_token(1), None);
+        assert_eq!(t.id_to_token(2).as_deref(), Some("a"));
+        assert_eq!(t.id_to_token(id).as_deref(), Some("語"));
+        assert_eq!(t.id_to_token(missing), None);
+    }
+    // JSON vocabulary maps use the final entry. Checkpoint BPE
+    // construction has always rejected ambiguous ids instead.
+    let t = tok(r#"{"model":{"type":"WordLevel","vocab":{"a":0,"b":0}}}"#);
+    assert_eq!(t.id_to_token(0).as_deref(), Some("b"));
+    for id in [1, u32::MAX] {
+        let spec = BpeSpec {
+            settings: serde_json::json!({"model":{"type":"BPE"}}),
+            vocab: HashMap::from([("a".to_owned(), id), ("b".to_owned(), id)]),
+            merges: BpeMerges::Pairs(Vec::new()),
+        };
+        assert!(spec.build().err().unwrap().to_string().contains("duplicate BPE token id"));
+    }
+}
+
+#[test]
 fn ids_past_the_limit_are_refused() {
     let mut t = tok(r#"{
         "added_tokens": [{"id": 4, "content": "<|end|>", "special": true, "normalized": false}],

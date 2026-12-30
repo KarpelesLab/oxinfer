@@ -178,10 +178,10 @@ impl Model {
 
     /// The tables come from the checkpoint. The settings are the same as in its JSON export.
     pub(super) fn from_bpe(m: ModelJson, ids: HashMap<String, u32>, merges: super::BpeMerges<'_>) -> Result<Model> {
-        let tokens: HashMap<_, _> = ids.iter().map(|(s, &id)| (id, s.clone())).collect();
+        let (tokens, unique) = TokenTable::new(ids.iter().map(|(s, &id)| (s.as_str(), id)));
         // GGUF and Tekken assign unique ids. A malformed tiktoken.model can
         // give two strings the same rank, leaving decoding order-dependent.
-        if tokens.len() != ids.len() {
+        if !unique {
             bail!("duplicate BPE token id");
         }
         let vocab = Vocab { ids, tokens };
@@ -259,17 +259,58 @@ impl Model {
 #[derive(Clone)]
 pub struct Vocab {
     ids: HashMap<String, u32>,
-    tokens: HashMap<u32, String>,
+    tokens: TokenTable,
+}
+
+/// Reverse lookup. Most vocabularies have consecutive ids. A shared string
+/// and an offset pair per id save a hash and an allocation per token. Keep
+/// a sparse table for files with large gaps or more than 4 GiB of text.
+#[derive(Clone)]
+enum TokenTable {
+    Dense { text: String, spans: Vec<(u32, u32)> },
+    Sparse(HashMap<u32, String>),
+}
+
+impl TokenTable {
+    fn new<'a>(entries: impl ExactSizeIterator<Item = (&'a str, u32)> + Clone) -> (Self, bool) {
+        let n = entries.len();
+        let (max, bytes) = entries.clone().fold((0, 0usize), |(max, bytes), (s, id)| {
+            (max.max(id as usize), bytes.saturating_add(s.len()))
+        });
+        if max >= n.saturating_mul(2) || bytes >= u32::MAX as usize {
+            let map: HashMap<_, _> = entries.map(|(s, id)| (id, s.to_owned())).collect();
+            let unique = map.len() == n;
+            return (Self::Sparse(map), unique);
+        }
+        let mut text = String::with_capacity(bytes);
+        // An inverted span returns None, distinct from an empty token.
+        let mut spans = vec![(1, 0); max + 1];
+        let mut unique = true;
+        for (s, id) in entries {
+            let span = &mut spans[id as usize];
+            unique &= span.0 > span.1;
+            let start = text.len();
+            text.push_str(s);
+            *span = (start as u32, text.len() as u32);
+        }
+        (Self::Dense { text, spans }, unique)
+    }
+
+    fn get(&self, id: u32) -> Option<&str> {
+        match self {
+            Self::Dense { text, spans } => {
+                let &(start, end) = spans.get(id as usize)?;
+                text.get(start as usize..end as usize)
+            }
+            Self::Sparse(map) => map.get(&id).map(String::as_str),
+        }
+    }
 }
 
 impl Vocab {
     fn new(v: Vec<(String, u32)>) -> Vocab {
-        let mut ids = HashMap::with_capacity(v.len());
-        let mut tokens = HashMap::with_capacity(v.len());
-        for (t, id) in v {
-            tokens.insert(id, t.clone());
-            ids.insert(t, id);
-        }
+        let (tokens, _) = TokenTable::new(v.iter().map(|(s, id)| (s.as_str(), *id)));
+        let ids = v.into_iter().collect();
         Vocab { ids, tokens }
     }
 
@@ -278,7 +319,7 @@ impl Vocab {
     }
 
     fn token(&self, id: u32) -> Option<&str> {
-        self.tokens.get(&id).map(String::as_str)
+        self.tokens.get(id)
     }
 
     fn len(&self) -> usize {
