@@ -43,6 +43,7 @@ img = client.images.generate(model="sd", prompt="a lighthouse at dusk", size="51
 
 | Endpoint | Models | Notes |
 |---|---|---|
+| `GET /metrics` | admin | [Prometheus metrics](#prometheus-metrics) from this server, including batching and expert caches |
 | `GET /health` (also `/v1/health`, no key needed) | | `{"status": "ok", "degraded", "warnings"}`: `degraded` is true when the process runs slower than its hardware allows, and `warnings` says why (the GPU's matrix-unit kernels failed to compile, so everything runs on the slower kernels; a kernel's pipeline failed; the GPU backend failed to start and the CPU took over). The same pair is in `GET /api/web/activity`, each warning is printed to the server log as a `[WARNING: ...]` line when it happens, `gpu::warnings()` returns them in the library and `oxi_warnings()` in C |
 | `GET /v1/models`, `/v1/models/{id}` | all | the whitelist, with `kind` and `loaded`; a chat model, once loaded, also has `capabilities` (`["completion", "vision"]` when it takes images, else `["completion"]`) and `modalities` (`{"input": ["text", "image"], "output": ["text"]}`) |
 | `POST /v1/chat/completions` | chat (Gemma 4 / 3, Qwen 3.5 / 3.8 / 3, Llama 3, Mistral Large 4, DeepSeek V4, Core ML) | system / developer, multi-turn, `image_url` (data: or http(s) URLs) and `video_url` parts (vision checkpoints; [other clients' image parts and what a text model answers](#images-from-clients)), `input_audio` (Gemma 4), `tools` / `tool_choice` (`auto`, `none`, `required` or a function: forced calls) with `tool_calls` out, `response_format` (`json_object`, `json_schema`: constrained decoding), `logprobs` / `top_logprobs`, `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `no_repeat_ngram_size` (an extension, as transformers' `generate`: no n-gram of that many tokens twice in the context, the prompt included), `max_tokens` / `max_completion_tokens`, `stop`, `seed`, `n`, `stream` (SSE, `stream_options.include_usage`), thinking with `reasoning_effort` (`none` off, anything else on; DeepSeek V4.1 also takes it as its reasoning budget: a number from 1 to 100, `low` / `minimal` 50, `medium` / `high` / `xhigh` 75, `max` 100, and DeepSeek V4 `max`), `enable_thinking` or `chat_template_kwargs.enable_thinking`, returned as `reasoning_content`; an assistant message's `reasoning_content` sent back (written where the model's template keeps it: DeepSeek V4 / V4.1 for the turns their encoder keeps the reasoning of, after the last user message and all of them with tools; most others in the current tool loop or in every past reply, see [the formats against their templates](tool-calling.md#the-chat-formats-against-the-models-templates)); tools with a `namespace` (declared and called as `NAMESPACE::NAME`, DeepSeek V4.1's naming; such calls come back with their `namespace`); for DeepSeek V4 / V4.1, their encoder's other inputs under its own names ([details](deepseek-v4.md#reminders-tasks-response-format-and-kept-reasoning)): messages of role `latest_reminder`, `task` on a user or assistant message (`action`, `query`, `authority`, `domain`, `title`, `read_url`), `drop_thinking` (`false` keeps the reasoning of past replies in the prompt; also read from `chat_template_kwargs`; `truncate_history_thinking`, the Nemotron-H templates' name, is read the same way, and `true` makes [Nemotron-Labs Cascade 3](nemotron.md#chat-format) drop the reasoning of the replies before the last user message, which its template keeps by default), `response_format` also written in the system message, and for V4.1 `image_url` parts in a `tool` message's content (other models refuse images in a tool result, a reminder or a task); `modalities: ["text", "audio"]` with `audio` (LFM3-Omni, Haru: a spoken reply, [below](#spoken-replies-lfm3-omni-haru)) |
@@ -2008,6 +2009,42 @@ them as `Api::status` (the same JSON), `Api::requests`, `Api::cancel`, `Api::unl
 `Api::clear_prompt_cache` and `Api::free_caches`, and `Engine::clear_prompt_cache` for one
 engine; the C API as `oxi_server_status`, `oxi_server_cancel`, `oxi_server_unload_model`,
 `oxi_server_clear_prompt_cache`, `oxi_server_free_caches` and `oxi_engine_clear_prompt_cache`.
+
+### Prometheus metrics
+
+`GET /metrics` and `GET /v1/metrics` return Prometheus text format 0.0.4.
+The same administrator access as for `/v1/debug/threads` is required.
+On a default loopback listener, run `curl -s http://127.0.0.1:8080/metrics`.
+For a remote scraper, configure a bearer token for an admin key over TLS.
+Scrape each cluster member separately. Reading these counters does not
+load a model, reserve a session or scan snapshots on disk.
+
+All names begin with `oxinfer_`. The `model` label is the configured
+model ID, so use a short alias if the ID would otherwise be a file path.
+The report excludes prompts, request identifiers, API keys and the
+separate model source field.
+
+- Process counters include `requests_total` (finished tracked requests,
+  including cancellations), `cancelled_requests_total` and
+  `generated_tokens_total`. `requests_in_flight` is a gauge.
+- `model_loaded`, `model_busy`, `model_memory_bytes` and
+  `model_vram_bytes` describe each listed model on this server.
+  Additional model counters, such as `decode_batches_total`,
+  `decode_rows_total`, `stream_read_bytes_total` and
+  `stream_stalls_total`, appear for the corresponding loaded models.
+  Model counters reset on reload.
+- Split LookAtMyQuant packs expose host and device cache bytes, slot
+  counts and expert traffic by `phase` (`prompt`, `decode`, `prefetch`,
+  `preload`). For example, this query gives bytes per second read for
+  generation, including reads satisfied by the OS file cache.
+
+  ```promql
+  sum by (model) (rate(oxinfer_expert_read_bytes_total{phase="decode"}[5m]))
+  ```
+
+- The optional Responses store reports `response_store_entries`,
+  `response_store_bytes` and `response_store_limit_bytes`. Byte counts
+  cover serialized history and replies.
 
 ### Profiles, episodes and outcomes
 

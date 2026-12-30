@@ -57,6 +57,7 @@ pub mod keys;
 mod keys_tests;
 mod learn;
 mod media;
+mod metrics;
 mod openai;
 mod peer;
 mod registry;
@@ -1598,6 +1599,15 @@ impl Api {
                 ),
             )
             .code("request_too_large"));
+        }
+        if path == "/v1/metrics" {
+            if access != keys::Access::Admin || !self.admin_for(req) {
+                return Err(ApiError::new(403, "metrics require administrator access").code("forbidden"));
+            }
+            if !req.method.eq_ignore_ascii_case("GET") {
+                return Err(ApiError::new(405, "use GET for metrics"));
+            }
+            return Ok(Output::Full(metrics::response(self)));
         }
         if let Some(id) = path.strip_prefix("/v1/responses/").filter(|id| id.starts_with("resp_")) {
             return openai::responses::store::route(self, req, id);

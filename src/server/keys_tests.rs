@@ -268,6 +268,7 @@ fn an_admin_key_and_a_user_key_on_every_endpoint() {
         (200, Some("m"), Some("m2")),
         "{v}"
     );
+    assert_eq!(call(&a, "GET", "/metrics", "", Some(&user)).0, 403);
     let (status, v) = call(&a, "GET", "/api/web/status", "", Some(&user));
     assert_eq!(
         (status, v["role"].as_str(), v["admin"].as_bool()),

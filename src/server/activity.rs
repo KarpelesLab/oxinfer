@@ -511,6 +511,10 @@ impl Activity {
         }
     }
 
+    pub(super) fn active_count(&self) -> usize {
+        lock(&self.tasks).len()
+    }
+
     /// Whether a request is in flight.
     pub fn any(&self) -> bool {
         !lock(&self.tasks).is_empty()

@@ -78,6 +78,28 @@ fn serve(opts: &str) -> http::Running {
 }
 
 #[test]
+fn prometheus_metrics_do_not_load_models_or_expose_sources() {
+    let s = serve("model=m=/nonexistent/private_model_path; api_key=k; local_admin=0");
+    let a = s.addr();
+    let key = ["Host: localhost", "Authorization: Bearer k"];
+    for path in ["/metrics", "/v1/metrics"] {
+        assert_eq!(request_with(a, "GET", path, &["Host: localhost"], "").0, 401);
+        assert_eq!(request_with(a, "POST", path, &key, "").0, 405);
+        let (status, body) = request_with(a, "GET", path, &key, "");
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("oxinfer_model_loaded{model=\"m\"} 0\n"), "{body}");
+        assert!(body.contains("oxinfer_generated_tokens_total 0\n"), "{body}");
+        assert!(body.contains("oxinfer_requests_total 0\n"), "{body}");
+        assert!(!body.contains("private_model_path"), "{body}");
+    }
+    s.stop().unwrap();
+    let o = options("listen=0.0.0.0:0; local_admin=0").unwrap();
+    let api = Api::new(o).unwrap();
+    let req = oxinfer::server::ApiRequest::new("GET", "/metrics", None, vec![]);
+    assert_eq!(api.handle(&req).collect().status, 403);
+}
+
+#[test]
 fn routing_and_errors() {
     let s = serve("model=m=/nonexistent/model; api_key=k; local_admin=0");
     let (st, body) = request(s.addr(), "GET", "/v1/models", "");

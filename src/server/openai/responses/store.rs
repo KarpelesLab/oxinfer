@@ -41,6 +41,12 @@ fn missing() -> ApiError {
 }
 
 impl Store {
+    /// Total stored responses and the serialized bytes charged to the budget.
+    pub(in crate::server) fn usage(&self) -> (usize, usize) {
+        let entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        (entries.queue.len(), entries.bytes)
+    }
+
     fn insert(&self, entry: Entry, limit: usize) -> ApiResult<()> {
         let size = entry.size();
         if size > limit {
