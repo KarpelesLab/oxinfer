@@ -527,6 +527,27 @@ interleaved runs per build and length on a shared host. Absolute times
 varied with load. The logits returned at both chunk boundaries and every
 decode step matched across these runs.
 
+For chunks of 128 to 2048 tokens, Qwen4 can run the host-driven
+Gated DeltaNet recurrence on CUDA. The CPU computes the gate factors.
+The GPU preserves the order and rounding of the host's sums. While the
+GPU works, the CPU computes two output channels and their final state.
+A mismatch disables this path and retries on the CPU from the old state.
+Shorter chunks stay on the CPU to avoid transferring the recurrent state.
+
+With the same RTX 5080, pack, cache and corpus, two interleaved runs
+per setting gave the following rates in tokens/s (combined time of
+the last three chunks per run). The control enabled all the other
+prompt operations with `OXINFER_PREFILL_GPU=plan,attn,router`.
+
+| Chunk | CPU recurrence | CUDA recurrence |
+|---:|---:|---:|
+| 128 | 199 | 209 |
+| 512 | 219 | 242 |
+| 1024 | 203 | 219 |
+
+Every returned logit matched at the chunk boundaries and through the
+24 greedy tokens per prompt. At 64 tokens the timings overlapped.
+
 ### Keeping every expert on CUDA
 
 Use `--gpu-cache-mb all` to load every cold expert into device memory

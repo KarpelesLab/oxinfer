@@ -26,6 +26,8 @@ use std::time::Instant;
 mod decode;
 #[path = "cuda_flux.rs"]
 mod flux;
+#[path = "cuda_gdn.rs"]
+mod gdn;
 #[path = "cuda_gdp.rs"]
 mod gdp;
 #[path = "lamq_cuda.rs"]
@@ -2477,6 +2479,7 @@ pub struct CudaBackend {
     router_off: std::sync::atomic::AtomicBool,
     sparse: sparse::Sparse,
     gdp: gdp::Gdp,
+    gdn: gdn::Gdn,
     /// The greedy chains' kernels (`cuda_chain.cu`), compiled at their first use (None: they
     /// did not compile).
     chain: std::sync::OnceLock<Option<[usize; 15]>>,
@@ -2642,6 +2645,7 @@ impl CudaBackend {
             router: std::sync::OnceLock::new(),
             router_off: std::sync::atomic::AtomicBool::new(false),
             sparse: Default::default(),
+            gdn: Default::default(),
             gdp: Default::default(),
             chain: std::sync::OnceLock::new(),
             index_off: std::sync::atomic::AtomicBool::new(false),
@@ -5538,6 +5542,9 @@ impl Backend for CudaBackend {
         true
     }
 
+    fn gdn_rule(&self, j: &mut crate::gpu::GdnJob) -> bool {
+        self.scan_gdn(j)
+    }
     fn attention(
         &self,
         q: &[f32],

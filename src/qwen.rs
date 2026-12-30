@@ -5460,7 +5460,14 @@ impl SendPtrF {
     }
 }
 
-#[cfg(all(test, feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+#[cfg(all(
+    test,
+    feature = "gpu",
+    any(
+        all(any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"),
+        not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))
+    )
+))]
 mod prefill_gpu_tests {
     use super::*;
     use crate::gpu::Backend;
@@ -5479,8 +5486,11 @@ mod prefill_gpu_tests {
     /// `Backend::gdn_rule` against `DeltaRule::run` (then the gated norm, as the forward does).
     #[test]
     fn gdn_rule_matches_cpu() {
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         let Ok(be) = crate::metal::MetalBackend::new() else { return };
-        let (nk, nv, hdk, hdv, t) = (2, 6, 128, 128, 70);
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        let Ok(be) = crate::cuda::CudaBackend::new(0) else { return };
+        let (nk, nv, hdk, hdv, t) = (2, 6, 128, 128, 137);
         let mut sd = 5u64;
         let (key_dim, vd) = (nk * hdk, nv * hdv);
         let mut r = |n: usize, s: f32| (0..n).map(|_| s * lcg(&mut sd)).collect::<Vec<f32>>();
@@ -5505,7 +5515,6 @@ mod prefill_gpu_tests {
             let mut s_cpu = s0.clone();
             let mut o_cpu = crate::kernels::zeros(t * vd);
             rule.run(&mut s_cpu, &c, &b, &a, t, Some(&mut o_cpu));
-            gated_norm(&mut o_cpu, &z, &w, 1e-6, sig, false);
             let mut ba = crate::kernels::zeros(t * 2 * nv);
             for (ti, row) in ba.chunks_mut(2 * nv).enumerate() {
                 row[..nv].copy_from_slice(&b[ti * nv..(ti + 1) * nv]);
@@ -5513,7 +5522,7 @@ mod prefill_gpu_tests {
             }
             let mut s_gpu = s0.clone();
             let mut o_gpu = crate::kernels::zeros(t * vd);
-            assert!(be.gdn_rule(&mut crate::gpu::GdnJob {
+            let mut job = crate::gpu::GdnJob {
                 c: &c,
                 ba: &ba,
                 state: &mut s_gpu,
@@ -5526,7 +5535,22 @@ mod prefill_gpu_tests {
                 tiled,
                 decay_coef: &decay,
                 dt_bias: &dt,
-            }));
+            };
+            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+            {
+                for bad in [0, 1, t - 1, usize::MAX] {
+                    job.t = bad;
+                    assert!(!be.gdn_rule(&mut job));
+                    assert_eq!(job.state, s0);
+                }
+                job.t = t;
+            }
+            assert!(be.gdn_rule(&mut job));
+            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+            for (a, b) in s_cpu.iter().chain(&o_cpu).zip(s_gpu.iter().chain(&o_gpu)) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+            gated_norm(&mut o_cpu, &z, &w, 1e-6, sig, false);
             gated_norm(&mut o_gpu, &z, &w, 1e-6, sig, false);
             close(&o_gpu, &o_cpu, 1e-4);
             close(&s_gpu, &s_cpu, 1e-4);
@@ -5534,6 +5558,7 @@ mod prefill_gpu_tests {
     }
 
     /// `Backend::attention_cached` against the CPU attention, dense and over QSA selections.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     #[test]
     fn attention_cached_matches_cpu() {
         let Ok(be) = crate::metal::MetalBackend::new() else { return };
