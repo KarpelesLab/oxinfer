@@ -5,7 +5,7 @@
 //! elements are exact and the f32 operations are those of the portable kernel
 //! (`dot_row_generic`) in the same order, so every result is bit-identical to it: the AVX2 path
 //! changes speed only, and multi-token passes stay bit-identical to one-token ones.
-//! Q6_K and Q8_0 can take VNNI dot products in groups of 16 with the same float sums.
+//! Q6_K, Q8_0 and NVFP4 can take VNNI dot products in groups of 16 with the same float sums.
 //! Q4_K and Q5_K have separate per-256 activation kernels with and without VNNI.
 //!
 //! Dequantization (prefill) reuses the unpacking for the formats whose reference formula is
@@ -608,6 +608,7 @@ pub(super) unsafe fn rows<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32,
         match m.kind {
             // (Any column group: the weights unpacked once for all of its tokens.)
             Q6_K => return rows_q6::<TC>(m, x, y, ys, r0, r1),
+            NVFP4 => return rows_nvfp4::<TC>(m, x, y, ys, r0, r1),
             Q8_0 => return rows_q8::<TC>(m, x, y, ys, r0, r1),
             IQ3_XXS | IQ3_S if !m.x4 && iq3_on() => return rows_iq3::<TC>(m, x, y, ys, r0, r1),
             IQ2_XXS | IQ2_XS | IQ2_S | IQ1_S | IQ1_M if !m.x4 && grid_on() => return rows_grid::<TC>(m, x, y, ys, r0, r1),
@@ -823,6 +824,93 @@ unsafe fn store_cols<const TC: usize>(acc: &[f32; TC], accv: __m256, y: *mut f32
     }
 }
 
+/// Four consecutive NVFP4 blocks, their signed E2M1 values (doubled) plus
+/// `bias` for unsigned dot products, and their 16 scales as in `ue4m3_half`.
+#[inline(always)]
+unsafe fn nvfp4_block(b: &[u8; 4 * 36], bias: i8) -> ([__m512i; 4], __m512) {
+    let p = b.as_ptr();
+    let lut = _mm512_add_epi8(
+        _mm512_broadcast_i32x4(_mm_loadu_si128(KVALUES_MXFP4.as_ptr().cast())),
+        _mm512_set1_epi8(bias),
+    );
+    // Eight code bytes per group, low nibbles first then high nibbles.
+    let w = std::array::from_fn(|i| {
+        let packed = _mm256_loadu_si256(p.add(36 * i + 4).cast());
+        let pairs = _mm512_permutexvar_epi64(_mm512_setr_epi64(0, 0, 1, 1, 2, 2, 3, 3), _mm512_castsi256_si512(packed));
+        let nib = _mm512_mask_srli_epi16::<4>(pairs, 0xf0f0_f0f0, pairs);
+        _mm512_shuffle_epi8(lut, _mm512_and_si512(nib, _mm512_set1_epi8(15)))
+    });
+    // Biased exponent + mantissa line up at bit 20. For subnormals, use
+    // exponent 1 and subtract its implicit leading 1 (2^-7 after halving).
+    // The scale byte 0x7f alone is a special zero, as in ggml.
+    let raw: [i32; 4] = std::array::from_fn(|i| p.add(36 * i).cast::<i32>().read_unaligned());
+    let x = _mm512_cvtepu8_epi32(_mm_loadu_si128(raw.as_ptr().cast()));
+    let x = _mm512_maskz_and_epi32(_mm512_cmpneq_epi32_mask(x, _mm512_set1_epi32(127)), x, _mm512_set1_epi32(127));
+    let sub = _mm512_cmplt_epi32_mask(x, _mm512_set1_epi32(8));
+    let normal = _mm512_mask_add_epi32(x, sub, x, _mm512_set1_epi32(8));
+    let biased = _mm512_add_epi32(normal, _mm512_set1_epi32(119 << 3));
+    let f = _mm512_castsi512_ps(_mm512_slli_epi32::<20>(biased));
+    (w, _mm512_mask_sub_ps(f, sub, f, _mm512_set1_ps(1.0 / 128.0)))
+}
+
+fn can_unpack_nvfp4(kind: GgmlType, blocks: &[u8]) -> bool {
+    kind == GgmlType::NVFP4 && blocks.len().is_multiple_of(4 * 36) && crate::kernels::i8gemm::available()
+}
+
+/// The same unpacking for the int8 GEMM and for groups of tokens using
+/// [`rows_lanes`]. Four NVFP4 blocks (256 values) per iteration.
+///
+/// # Safety
+/// AVX-512 BW. `blocks` contains whole groups of four, `q` has room for
+/// their values and `s` for the scales (one per 16 values).
+#[target_feature(enable = "avx512f,avx512bw,avx2,fma,f16c")]
+unsafe fn unpack_nvfp4(blocks: &[u8], q: *mut i8, s: *mut f32) {
+    for (i, b) in blocks.as_chunks::<{ 4 * 36 }>().0.iter().enumerate() {
+        let (w, sc) = nvfp4_block(b, 0);
+        for (j, v) in w.iter().enumerate() {
+            _mm512_storeu_si512(q.add(QK_K * i + 64 * j).cast(), *v);
+        }
+        _mm512_storeu_ps(s.add(16 * i), sc);
+    }
+}
+
+/// Four blocks of 64 weights against each token. Restore signed dot products
+/// using the activations' sums. Sum a block's four 16-value groups in order,
+/// then the blocks in order, as in [`dot_row`].
+///
+/// # Safety
+/// As [`rows`] for NVFP4 with a multiple of 256 columns. The CPU also has
+/// AVX-512 BW and VNNI.
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx2,fma,f16c")]
+unsafe fn rows_nvfp4<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usize, r0: usize, r1: usize) {
+    let n = m.n_in;
+    for r in r0..r1 {
+        let mut acc = [0f32; TC];
+        for (sb, b) in m.row(r).as_chunks::<{ 4 * 36 }>().0.iter().enumerate() {
+            let (w, s) = nvfp4_block(b, 32);
+            for (c, a) in acc.iter_mut().enumerate() {
+                let at = c * n + sb * QK_K;
+                let off = _mm512_loadu_si512(x.n32h.add(at / 16).cast());
+                let sum = _mm512_add_epi32(dot_16x16(w, x.q.add(at)), off);
+                let xs = per16(_mm256_loadu_ps(x.s.add(at / 32)));
+                let p = _mm512_mul_ps(_mm512_mul_ps(s, xs), _mm512_cvtepi32_ps(sum));
+                // Lane 4b of each successive register holds block b's running sum.
+                let t = _mm512_add_ps(p, _mm512_permute_ps::<0x55>(p));
+                let t = _mm512_add_ps(t, _mm512_permute_ps::<0xaa>(p));
+                let t = _mm512_add_ps(t, _mm512_permute_ps::<0xff>(p));
+                let mut terms = [0f32; 16];
+                _mm512_storeu_ps(terms.as_mut_ptr(), t);
+                for block in terms.as_chunks::<4>().0 {
+                    *a += block[0];
+                }
+            }
+        }
+        for (c, a) in acc.iter().enumerate() {
+            *y.add(c * ys + r) = *a;
+        }
+    }
+}
+
 /// The formats of [`rows_b32`].
 fn b32_kind(kind: GgmlType) -> bool {
     use GgmlType::*;
@@ -830,31 +918,37 @@ fn b32_kind(kind: GgmlType) -> bool {
 }
 
 /// Whether `t` tokens (3 or more) of `kind` go through one column group of the VNNI row kernels
-/// ([`rows_b32`], [`rows_q8`], [`rows_q6`], [`rows_iq3`], [`rows_grid`]) rather than side by side
+/// ([`rows_nvfp4`], [`rows_b32`], [`rows_q8`], [`rows_q6`], [`rows_iq3`], [`rows_grid`]) rather than side by side
 /// in [`rows_lanes`]: up to 7, up to 5 for the grid formats and IQ3 (`OXINFER_COLS`, to compare,
 /// for every format). (One thread, 4096 x 4096, ns per 256 weights and token, column group
 /// against lanes: Q4_0 3 tokens 4.4 / 7.0, 5 3.0 / 4.4, 7 2.9 / 3.2, 8 2.8 / 2.8; Q5_1 3 5.6 /
 /// 9.3, 5 4.1 / 5.5, 7 3.9 / 4.0, 8 3.7 / 3.5; IQ2_XS 5 3.9 / 4.2, 6 3.5 / 3.5, 7 3.5 / 3.0;
 /// IQ1_S 5 4.6 / 4.5, 6 3.9 / 3.7, 7 3.8 / 3.3; IQ3_XXS 6 3.6 / 3.5, 7 3.4 / 3.1.)
-pub(super) fn wide_cols(kind: GgmlType, t: usize) -> bool {
+pub(super) fn wide_cols(m: &GgufMatrix, t: usize) -> bool {
     use GgmlType::*;
+    // The wide row kernels consume full 256-value groups. A shorter
+    // tail keeps the lane kernel (e.g. for NVFP4 widths 64, 128, ...).
+    if !m.n_in.is_multiple_of(QK_K) {
+        return false;
+    }
+    let kind = m.kind;
     static MAX: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let max = *MAX.get_or_init(|| std::env::var("OXINFER_COLS").ok().and_then(|v| v.parse().ok()));
     let grid = (matches!(kind, IQ3_XXS | IQ3_S) && iq3_on()) || (grid_k(kind).is_some() && grid_on());
     t <= max.unwrap_or(if grid { 5 } else { 7 })
         && crate::kernels::i8gemm::available()
-        && (matches!(kind, Q6_K | Q8_0) || (b32_kind(kind) && b32_on()) || grid)
+        && (matches!(kind, Q6_K | Q8_0 | NVFP4) || (b32_kind(kind) && b32_on()) || grid)
 }
 
 /// Whether `t` tokens of `kind` go side by side in [`rows_lanes`] (where [`lanes_on`]): two
 /// tokens only per [`lanes_pair`]; three only for MXFP4, the others' four-row kernels ([`rows4`]) or
 /// VNNI row kernels being faster there; four or more unless [`wide_cols`].
-pub(super) fn lanes_for(kind: GgmlType, t: usize) -> bool {
+pub(super) fn lanes_for(m: &GgufMatrix, t: usize) -> bool {
     match t {
         0 | 1 => false,
         2 => lanes_pair(),
-        _ if wide_cols(kind, t) => false,
-        3 => kind == GgmlType::MXFP4 || std::env::var_os("OXINFER_LANES3").is_some(),
+        _ if wide_cols(m, t) => false,
+        3 => m.kind == GgmlType::MXFP4 || std::env::var_os("OXINFER_LANES3").is_some(),
         _ => true,
     }
 }
@@ -2327,10 +2421,16 @@ impl LaneRow {
 #[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn unpack_blocks(kind: GgmlType, blocks: &[u8], u: &mut LaneRow, starts: bool) -> bool {
     use GgmlType::*;
-    if grid_unpack(kind) {
-        unpack_grid(kind, blocks, u.q.as_mut_ptr(), u.s.as_mut_ptr());
+    let nvfp4 = can_unpack_nvfp4(kind, blocks);
+    if nvfp4 || grid_unpack(kind) {
+        if nvfp4 {
+            unpack_nvfp4(blocks, u.q.as_mut_ptr(), u.s.as_mut_ptr());
+        } else {
+            unpack_grid(kind, blocks, u.q.as_mut_ptr(), u.s.as_mut_ptr());
+        }
         if starts {
-            for b in 0..blocks.len() / kind.type_size() {
+            let n = blocks.len() / kind.type_size() * kind.block_size();
+            for b in 0..n / QK_K {
                 lane_starts(u.q.as_ptr().add(b * QK_K), QK_K, u.st.as_mut_ptr().add(b * 16));
             }
         }
@@ -2344,7 +2444,7 @@ unsafe fn unpack_blocks(kind: GgmlType, blocks: &[u8], u: &mut LaneRow, starts: 
             }
         };
     }
-    of!(Q8_0 Q4_0 Q4_1 Q5_0 Q5_1 Q2_K Q3_K Q4_K Q5_K Q6_K IQ4_XS IQ4_NL IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S IQ1_S IQ1_M MXFP4)
+    of!(Q8_0 Q4_0 Q4_1 Q5_0 Q5_1 Q2_K Q3_K Q4_K Q5_K Q6_K IQ4_XS IQ4_NL IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S IQ1_S IQ1_M MXFP4 NVFP4)
 }
 
 #[inline(always)]
@@ -2462,6 +2562,7 @@ fn dequant_kind(kind: GgmlType) -> bool {
             | Q8_0
             | IQ4_NL
             | MXFP4
+            | NVFP4
             | Q3_K
             | Q4_K
             | Q5_K
@@ -2565,6 +2666,9 @@ pub(super) fn i8_layout(kind: GgmlType) -> Option<(bool, bool)> {
 #[target_feature(enable = "avx2,fma,f16c")]
 pub(super) unsafe fn unpack_cols_i8(kind: GgmlType, blocks: &[u8], q: *mut i8, s: *mut f32, m: *mut f32) {
     use GgmlType::*;
+    if can_unpack_nvfp4(kind, blocks) {
+        return unpack_nvfp4(blocks, q, s);
+    }
     if grid_unpack(kind) {
         return unpack_grid(kind, blocks, q, s);
     }
@@ -2578,7 +2682,7 @@ pub(super) unsafe fn unpack_cols_i8(kind: GgmlType, blocks: &[u8], q: *mut i8, s
             }
         };
     }
-    of!(Q8_0 Q4_0 Q4_1 Q5_0 Q5_1 Q2_K Q3_K Q4_K Q5_K Q6_K IQ4_XS IQ4_NL IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S IQ1_S IQ1_M MXFP4)
+    of!(Q8_0 Q4_0 Q4_1 Q5_0 Q5_1 Q2_K Q3_K Q4_K Q5_K Q6_K IQ4_XS IQ4_NL IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S IQ1_S IQ1_M MXFP4 NVFP4)
 }
 
 #[inline(always)]
@@ -2747,6 +2851,55 @@ mod tests {
     fn wide_q6_rows_match_portable_bit_for_bit() {
         check_wide_rows(GgmlType::Q6_K);
         check_wide_groups(GgmlType::Q6_K);
+    }
+
+    /// Include every byte as a scale, also subnormal scales, 0x7f
+    /// (zero) and the unused encodings with bit 7 set.
+    #[test]
+    fn nvfp4_unpack_matches_decode_i8() {
+        if !crate::kernels::i8gemm::available() {
+            return;
+        }
+        let mut seed = 0x1752;
+        let mut raw = random_blocks(GgmlType::NVFP4, 64, &mut seed);
+        let mut want_q = [0i8; 64 * 64];
+        let mut want_s = [0f32; 256];
+        for (i, blk) in raw.as_chunks_mut::<36>().0.iter_mut().enumerate() {
+            for (j, x) in blk[..4].iter_mut().enumerate() {
+                *x = (4 * i + j) as u8;
+            }
+            decode_i8(
+                GgmlType::NVFP4,
+                blk,
+                &mut want_q[i * 64..][..64],
+                &mut want_s[i * 4..][..4],
+                &mut [0f32; 4],
+            );
+        }
+        for nb in [1, 3, 4, 5, 64] {
+            let mut q = [0x55i8; 64 * 64];
+            let mut s = [f32::NAN; 256];
+            // SAFETY: feature check above and room for 64 blocks. No offsets.
+            unsafe {
+                unpack_cols_i8(
+                    GgmlType::NVFP4,
+                    &raw[..nb * 36],
+                    q.as_mut_ptr(),
+                    s.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                );
+            }
+            assert_eq!(q[..nb * 64], want_q[..nb * 64]);
+            assert_eq!(s[..nb * 4], want_s[..nb * 4]);
+            assert!(q[nb * 64..].iter().all(|&v| v == 0x55));
+            assert!(s[nb * 4..].iter().all(|v| v.is_nan()));
+        }
+    }
+
+    #[test]
+    fn wide_nvfp4_rows_match_portable_bit_for_bit() {
+        check_wide_rows(GgmlType::NVFP4);
+        check_wide_groups(GgmlType::NVFP4);
     }
 
     #[test]
@@ -2970,7 +3123,7 @@ mod tests {
         if skip() {
             return;
         }
-        for kind in GgmlType::ALL.into_iter().filter(|k| !k.is_float()) {
+        for kind in GgmlType::ALL.into_iter().chain([GgmlType::NVFP4]).filter(|k| !k.is_float()) {
             let mut seed = 600 + kind.id() as u64;
             let raw = blocks(kind, &mut seed);
             let n = raw.len() / kind.type_size() * kind.block_size();

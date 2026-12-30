@@ -1809,7 +1809,7 @@ impl QMat for GgufMatrix {
         !self.x4
             && !self.kind.is_float()
             && avx2::lanes_on()
-            && avx2::lanes_for(self.kind, t)
+            && avx2::lanes_for(self, t)
             && !(self.q8k() && crate::quant::want_q8k(self.n_in))
     }
     fn multi(&self, t: usize) -> Option<bool> {
@@ -1872,7 +1872,7 @@ impl QMat for GgufMatrix {
             // size (each row is unpacked once; 7 tokens of 9728 inputs in two groups cost a third
             // more).
             #[cfg(target_arch = "x86_64")]
-            if avx2::wide_cols(self.kind, t) && t <= crate::kernels::COLS_MAX {
+            if avx2::wide_cols(self, t) && t <= crate::kernels::COLS_MAX {
                 macro_rules! go {
                     ($TC:literal) => {
                         unsafe { self.rows_impl::<$TC>(xa, 0, y, n, r0, r1) }
