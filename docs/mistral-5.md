@@ -533,6 +533,14 @@ step. The prompt kernels described below also cover the GDP scan and attention.
   for that: the `oxinfer` binary's (`huge_alloc`) keeps such buffers in large pages, and
   `mistral5_check` without it read a 16,384-token prompt at 50.5 tok/s where it reads 94.1
   with it.
+- **Dense prompt outputs.** When the GPU walks the host's page tables,
+  native dense GEMMs with complete 64-row tiles write to the caller's
+  16-byte-aligned buffers. Inputs still use device staging. Partial tiles,
+  unaligned outputs, GGUF weights and `OXINFER_CUDA_HOST_ROWS=0` keep the
+  output copy. On a DGX Spark, Mistral 5 Nano read 4,096 tokens in chunks
+  of 1,024 at 365.8 tok/s before and 378.2 after (medians of three runs
+  each, alternating order). Decode stayed at 18.6 tok/s. Every hidden row,
+  selection and logit matched byte for byte at 511, 512 and 4,096 tokens.
 - **The release's routed experts**, MXFP4 read where the file stores them, go to the same
   device in the same way (`Backend::matvec_packed`: the Q4 kernel compiled for the release's
   layout of codes and E8M0 scales, one launch for the 10 experts of a mixture), in steps and

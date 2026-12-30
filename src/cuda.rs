@@ -5491,8 +5491,18 @@ impl Backend for CudaBackend {
             }
             y_total += t_pad * j.n_out;
         }
+        // On GB10 the dense kernels can write the caller's output pages.
+        // They store float4s and fill every row of the last tile. Keep
+        // staging for unaligned slices, partial tiles and GGUF kernels.
+        // The input is reused by many warps and stays in device memory.
+        let direct = self.host_rows
+            && t > 0
+            && t == t_pad
+            && jobs
+                .iter()
+                .all(|j| j.n_out > 0 && j.y.as_ptr().addr().is_multiple_of(16) && !matches!(j.w, WeightRef::Gguf(_)));
         let mut st = self.staging.lock().unwrap();
-        if !self.ensure_staging(&mut st, t_pad * n_in * 4, y_total * 4) {
+        if !self.ensure_staging(&mut st, t_pad * n_in * 4, if direct { 0 } else { y_total * 4 }) {
             return false;
         }
         let t0 = Instant::now();
@@ -5511,11 +5521,20 @@ impl Backend for CudaBackend {
                 }
             }
         }
+        if direct {
+            for j in jobs.iter_mut() {
+                touch_pages_mut(&mut j.y[..t * j.n_out]);
+            }
+        }
         let t1 = Instant::now();
         let mut y_off = 0usize;
-        for j in jobs.iter() {
+        for j in jobs.iter_mut() {
             let cw = &j.dev.downcast_ref::<CudaWeightBox>().unwrap().0;
-            let y = st.y + (y_off * 4) as u64;
+            let y = if direct {
+                j.y.as_mut_ptr() as u64
+            } else {
+                st.y + (y_off * 4) as u64
+            };
             let ok = match Wg::of(cw) {
                 // GGUF rows: the tensor-core GEMM over the stored blocks.
                 Some((k, w)) => self.gemm_gg(k, w, st.x, n_in, y, j.n_out, t, 0),
@@ -5525,6 +5544,10 @@ impl Backend for CudaBackend {
                 },
             };
             if !ok {
+                // An earlier job may still be writing the caller's slice.
+                if direct {
+                    unsafe { self.cu.cuCtxSynchronize() };
+                }
                 return false;
             }
             y_off += t_pad * j.n_out;
@@ -5533,12 +5556,14 @@ impl Backend for CudaBackend {
             return false;
         }
         let t2 = Instant::now();
-        let mut y_off = 0usize;
-        for j in jobs.iter_mut() {
-            if !self.dtoh(&mut j.y[..t * j.n_out], st.y + (y_off * 4) as u64) {
-                return false;
+        if !direct {
+            let mut y_off = 0usize;
+            for j in jobs.iter_mut() {
+                if !self.dtoh(&mut j.y[..t * j.n_out], st.y + (y_off * 4) as u64) {
+                    return false;
+                }
+                y_off += t_pad * j.n_out;
             }
-            y_off += t_pad * j.n_out;
         }
         self.stats.calls.fetch_add(1, Ordering::Relaxed);
         self.stats.copy_in_ns.fetch_add((t1 - t0).as_nanos() as u64, Ordering::Relaxed);
@@ -6748,6 +6773,35 @@ mod tests {
                 differ(&c, &fma)
             );
         }
+    }
+
+    #[test]
+    fn dense_outputs_respect_alignment_and_tile_boundaries() {
+        let Some(be) = backend() else { return };
+        let (ni, no, rows) = (256, 128, 128);
+        let mut seed = 7;
+        let weights = bf16(no * ni, &mut seed);
+        let dev = be.upload(&WeightRef::Bf16(&weights), no, ni).unwrap();
+        let x = input(rows, ni, &mut seed);
+        let run = |t: usize, offset: usize| {
+            let mut y = vec![f32::INFINITY; t * no + 16];
+            let first = 4 + y.as_ptr().align_offset(16) + offset;
+            let end = first + t * no;
+            let mut jobs = [Job {
+                w: WeightRef::Bf16(&weights),
+                dev: &dev,
+                n_out: no,
+                y: &mut y[first..end],
+            }];
+            assert!(be.matmul(&x[..t * ni], t, ni, &mut jobs));
+            assert!(y[..first].iter().chain(&y[end..]).all(|v| *v == f32::INFINITY));
+            y[first..end].to_vec()
+        };
+        let full = run(rows, 0);
+        assert_eq!(be.staging.lock().unwrap().y_cap == 0, be.host_rows);
+        assert_eq!(run(rows, 1), full);
+        assert!(be.staging.lock().unwrap().y_cap > 0);
+        assert_eq!(run(rows - 1, 0), full[..(rows - 1) * no]);
     }
 
     /// Several outputs per input in one submission, of different widths and formats, then a bigger
