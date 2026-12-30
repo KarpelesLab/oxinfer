@@ -2137,7 +2137,7 @@ fn pf_planes(g: &Graph) -> usize {
     if let Some((n, _)) = PF_PLANES.with(|c| c.get()) {
         return n.clamp(1, act_planes(g));
     }
-    let n = n.unwrap_or(match prompt_gemm() {
+    let n = n.unwrap_or(match crate::kernels::process_prefill_gemm() {
         G::Exact | G::F32 | G::Int8x3 => MAX_PLANES,
         G::Int8x2 => 2,
         // (MLPs that quantize their inputs, `Ew::Nvfp4Act`, keep the fast prompt too: on a
@@ -2166,20 +2166,14 @@ pub(super) fn with_pf_planes<R>(planes: usize, int8: bool, f: impl FnOnce() -> R
     r
 }
 
-/// The process's prefill GEMM ([`crate::kernels::prefill_gemm`]) without what the calling
-/// thread's pass set for itself (a model's own default for its CPU prompt, a pass run for
-/// another machine): read on a thread of its own, where nothing is set.
-fn prompt_gemm() -> crate::kernels::PrefillGemm {
-    std::thread::scope(|s| s.spawn(crate::kernels::prefill_gemm).join()).unwrap_or(crate::kernels::PrefillGemm::Auto)
-}
-
 /// Whether the precise prompt was asked for on the int8 GEMMs (`int8x2`, `int8x3`: every
 /// matmul once per plane) rather than on the exact ones.
 fn pf_int8() -> bool {
     use crate::kernels::PrefillGemm as G;
-    PF_PLANES
-        .with(|c| c.get())
-        .map_or_else(|| matches!(prompt_gemm(), G::Int8x2 | G::Int8x3), |(_, i)| i)
+    PF_PLANES.with(|c| c.get()).map_or_else(
+        || matches!(crate::kernels::process_prefill_gemm(), G::Int8x2 | G::Int8x3),
+        |(_, i)| i,
+    )
 }
 
 /// Most planes of [`act_planes`] (a float's bits).

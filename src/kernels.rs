@@ -2728,6 +2728,12 @@ pub fn prefill_gemm() -> PrefillGemm {
     if here != 0 {
         return gemm_of(here);
     }
+    process_prefill_gemm()
+}
+
+/// The process's choice, independent of the CPU prompt or split pass running on this thread.
+/// A CUDA plan keeps this choice when shared with other threads.
+pub(crate) fn process_prefill_gemm() -> PrefillGemm {
     let mut v = PREFILL_GEMM.load(std::sync::atomic::Ordering::Relaxed);
     if v == 0 {
         let g = std::env::var("OXINFER_PREFILL_GEMM")
@@ -4730,6 +4736,22 @@ pub fn softmax_inplace(x: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn process_prefill_gemm_ignores_pass_overrides() {
+        let process = process_prefill_gemm();
+        let local = if process == PrefillGemm::Int8 {
+            PrefillGemm::F32
+        } else {
+            PrefillGemm::Int8
+        };
+        PassKernels::current().with_prefill(local).run(|| {
+            assert_eq!(prefill_gemm(), local);
+            assert_eq!(process_prefill_gemm(), process);
+        });
+        assert_eq!(prefill_gemm(), process);
+    }
+
     /// `softmax_rows` gives every row `softmax_inplace`'s bits: rows of different lengths (empty,
     /// shorter than the others, past a group of eight) and groups that are not full.
     #[test]
