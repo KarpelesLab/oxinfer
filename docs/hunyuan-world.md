@@ -100,6 +100,44 @@ longitude margins. Upscaling happens before saving the panorama or
 reconstructing the scene, so any supplied scene masks and distances must
 match the **doubled** dimensions. This step is optional and can be expensive.
 
+## Image API
+
+Give each adapter its own model id in the [local server](server.md).
+`world_mode` is a model setting and defaults to `text`. Server model options
+`base`, `transformer`, `text_encoder`, `vae`, `quant` and `device` work as for
+FLUX. For example, to serve text panoramas and scene completion using the
+official bases with access already granted, run
+
+```sh
+oxinfer serve --listen 127.0.0.1:8080 --no-auto-models \
+    --model pano=tencent/HunyuanWorld-1,world_mode=text \
+    --model repaint=tencent/HunyuanWorld-1,world_mode=scene
+```
+
+Use JSON for text generation and multipart uploads for edits. The examples
+save the returned PNGs using `jq` and `base64`.
+
+```sh
+curl -fsS http://127.0.0.1:8080/v1/images/generations \
+    -H 'Content-Type: application/json' \
+    -d '{"model":"pano","prompt":"A lighthouse on the coast","size":"1024x512","steps":20}' \
+    | jq -r '.data[0].b64_json' | base64 -d > coast.png
+
+# Paint the part to replace white in a matching 1024×512 mask.
+curl -fsS http://127.0.0.1:8080/v1/images/edits \
+    -F model=repaint -F image=@coast.png -F mask=@remove.png -F 'prompt=An empty beach' \
+    | jq -r '.data[0].b64_json' | base64 -d > beach.png
+```
+
+Use `world_mode=image` for photo outpainting or `world_mode=sky` for sky
+completion. Scene and sky require a 2:1 image and matching mask. Photo
+outpainting takes one perspective photo, or a projected panorama with a
+mask. Include `prompt` in every request. Edits accept an empty prompt.
+Masked edits default to the input size. API sizes must be 2:1 with height
+64 to 2048, divisible by 16. You can set `guidance`, `true_cfg_scale`,
+`negative_prompt`, `seed` and `steps`, or request progress with `stream`.
+For 3D export, pass the resulting PNG to `oxinfer world --panorama`.
+
 ## Layers and depth
 
 The default depth model is [MoGe v1 ViT-L](https://huggingface.co/Ruicheng/moge-vitl).
