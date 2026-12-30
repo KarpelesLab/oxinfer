@@ -5,6 +5,8 @@
 
 pub mod depth;
 pub mod mesh;
+pub mod scene;
+pub mod segment;
 
 use crate::video::RgbImage;
 use anyhow::{Result, ensure};

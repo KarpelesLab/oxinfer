@@ -222,6 +222,11 @@ impl ClipText {
     /// `dir` holds `config.json`; `t` is the opened weight file (with any LoRA updates attached).
     pub fn load(dir: &Path, t: Tensors) -> Result<Self> {
         let cfg: serde_json::Value = crate::config::read_config(&dir.join("config.json"))?;
+        Self::from_config(&cfg, t)
+    }
+
+    /// A CLIP encoder embedded in a composite checkpoint, e.g. CLIPSeg.
+    pub(crate) fn from_config(cfg: &serde_json::Value, t: Tensors) -> Result<Self> {
         let hidden = cfg["hidden_size"].as_u64().context("hidden_size")? as usize;
         let heads = cfg["num_attention_heads"].as_u64().context("num_attention_heads")? as usize;
         let n_layers = cfg["num_hidden_layers"].as_u64().context("num_hidden_layers")? as usize;
