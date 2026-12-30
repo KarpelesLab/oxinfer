@@ -28,6 +28,7 @@ use serde_json::{Value as Json, json};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 /// A metadata value.
 #[derive(Clone, Debug)]
@@ -395,20 +396,83 @@ pub fn parse_meta_prefix(head: &[u8]) -> Result<(Header, bool)> {
 pub fn read_header(path: &Path) -> Result<Header> {
     let f = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
     let len = f.metadata()?.len() as usize;
+    read_open_header(path, f, len)
+}
+
+fn read_open_header(path: &Path, f: std::fs::File, len: usize) -> Result<Header> {
     parse_header(std::io::BufReader::with_capacity(1 << 20, f), len).with_context(|| format!("{}", path.display()))
 }
 
-/// [`read_header`], cached per path for the process (the config, tokenizer, template and EOS
-/// lookups all read the same header, vocabulary included).
-pub fn header(path: &Path) -> Result<std::sync::Arc<Header>> {
-    use std::sync::{Arc, Mutex};
-    static CACHE: Mutex<Vec<(std::path::PathBuf, Arc<Header>)>> = Mutex::new(Vec::new());
-    if let Some((_, h)) = CACHE.lock().unwrap().iter().find(|(p, _)| p == path) {
-        return Ok(h.clone());
+#[derive(PartialEq)]
+struct HeaderStamp {
+    len: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+impl HeaderStamp {
+    fn new(meta: &std::fs::Metadata) -> Option<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Some(Self {
+            len: meta.len(),
+            modified: meta.modified().ok()?,
+            #[cfg(unix)]
+            identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+        })
     }
-    let h = Arc::new(read_header(path)?);
-    CACHE.lock().unwrap().push((path.to_path_buf(), h.clone()));
-    Ok(h)
+}
+
+struct CachedHeader {
+    path: std::path::PathBuf,
+    stamp: HeaderStamp,
+    value: Arc<Header>,
+}
+
+// A checkpoint and its sidecars can use several headers during a load.
+// Each can hold tens of MiB of vocabulary long after the model unloads.
+const RECENT_HEADERS: usize = 4;
+
+/// [`read_header`], shared by the config, tokenizer, template and EOS
+/// lookups. Keep only recent files and recheck the opened file on reuse.
+pub fn header(path: &Path) -> Result<Arc<Header>> {
+    static CACHE: Mutex<Vec<CachedHeader>> = Mutex::new(Vec::new());
+    cached_header(path, &CACHE)
+}
+
+fn cached_header(path: &Path, cache: &Mutex<Vec<CachedHeader>>) -> Result<Arc<Header>> {
+    let file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let meta = file.metadata()?;
+    let read = || read_open_header(path, file, meta.len() as usize).map(Arc::new);
+    let Some(stamp) = HeaderStamp::new(&meta) else { return read() };
+    let find = |entries: &mut [CachedHeader]| {
+        let i = entries.iter().position(|e| e.path == path && e.stamp == stamp)?;
+        entries[i..].rotate_left(1);
+        Some(entries.last()?.value.clone())
+    };
+    if let Some(h) = find(&mut cache.lock().unwrap()) {
+        return Ok(h);
+    }
+    let value = read()?;
+    let mut entries = cache.lock().unwrap();
+    // Another load may have finished reading the same file.
+    if let Some(h) = find(&mut entries) {
+        return Ok(h);
+    }
+    let old = entries
+        .iter()
+        .position(|e| e.path == path)
+        .or_else(|| (entries.len() == RECENT_HEADERS).then_some(0));
+    let evicted = old.map(|i| entries.remove(i));
+    entries.push(CachedHeader {
+        path: path.to_path_buf(),
+        stamp,
+        value: value.clone(),
+    });
+    drop(entries);
+    drop(evicted); // releasing all the vocabulary strings can take time
+    Ok(value)
 }
 
 impl Header {
@@ -2573,6 +2637,57 @@ mod tests {
     fn put_str(b: &mut Vec<u8>, s: &str) {
         b.extend((s.len() as u64).to_le_bytes());
         b.extend(s.as_bytes());
+    }
+
+    #[test]
+    fn cached_headers_are_recent_and_track_the_file_at_the_path() {
+        let cache = Mutex::new(Vec::new());
+        let dir = crate::testdir::path("gguf-recent");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |n: usize| dir.join(format!("model-{n}.gguf"));
+        let write = |n, arch: &str| {
+            let mut bytes = b"GGUF".to_vec();
+            bytes.extend(3u32.to_le_bytes());
+            bytes.extend(0u64.to_le_bytes());
+            bytes.extend(1u64.to_le_bytes());
+            put_str(&mut bytes, "general.architecture");
+            bytes.extend(8u32.to_le_bytes());
+            put_str(&mut bytes, arch);
+            std::fs::write(path(n), bytes).unwrap();
+        };
+        let load = |n| cached_header(&path(n), &cache).unwrap();
+        for i in 0..=RECENT_HEADERS {
+            write(i, "qwen3");
+        }
+        let first = load(0);
+        let second = load(1);
+        for i in 2..RECENT_HEADERS {
+            load(i);
+        }
+        assert!(Arc::ptr_eq(&first, &load(0)));
+        load(RECENT_HEADERS);
+        assert_eq!(cache.lock().unwrap().len(), RECENT_HEADERS);
+        assert!(Arc::ptr_eq(&first, &load(0)));
+        assert!(!Arc::ptr_eq(&second, &load(1)));
+        #[cfg(unix)]
+        {
+            // Replace the file while preserving its length and timestamp.
+            write(1, "qwen4");
+            let stamp = std::fs::metadata(path(0)).unwrap().modified().unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(path(1))
+                .unwrap()
+                .set_modified(stamp)
+                .unwrap();
+            std::fs::rename(path(1), path(0)).unwrap();
+            assert_eq!(load(0).arch(), "qwen4");
+        }
+        write(0, "nemotron_h_moe");
+        assert_eq!(load(0).arch(), "nemotron_h_moe");
+        assert_eq!(first.arch(), "qwen3");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(cached_header(&path(0), &cache).is_err());
     }
 
     #[test]
