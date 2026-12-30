@@ -8,9 +8,15 @@
 //! (`oxinfer::ggml::repack`) too, timed alternately with the plain one. `Q8K=ab`: each with the
 //! K-quants' activations per 32 and per 256 (`oxinfer::quant::set_act_q8k`), alternated.
 //! Use `bf16`, `OXQ8` or `OXQ4` as TYPE for native checkpoint matrices.
+//! `MLX4` times native affine Q4, including the per-group offset
+//! correction. Set `GROUP=N` to choose the group size (default 64, or
+//! 32 when the input width is only divisible by 32).
 //! Set `ROWS=N` for N input tokens per call (default 1), e.g.
 //! `ROWS=4 cargo run --release --example matvec_bench -- OXQ4 1 4096x4096 128`.
 //! Bandwidth counts the matrix bytes once per call.
+
+#[path = "common/affine.rs"]
+mod affine;
 
 use oxinfer::ggml::{GgmlType, GgufMatrix, random_blocks};
 use oxinfer::kernels::{QMat, matmul_quant_multi};
@@ -73,7 +79,8 @@ fn main() -> anyhow::Result<()> {
         }
         return Ok(());
     }
-    let native = kind_name.eq_ignore_ascii_case("OXQ8") || kind_name.eq_ignore_ascii_case("OXQ4");
+    let mlx = kind_name.eq_ignore_ascii_case("MLX4");
+    let native = mlx || kind_name.eq_ignore_ascii_case("OXQ8") || kind_name.eq_ignore_ascii_case("OXQ4");
     let kind = GgmlType::ALL
         .into_iter()
         .chain([GgmlType::NVFP4])
@@ -95,7 +102,13 @@ fn main() -> anyhow::Result<()> {
                     "native widths must be multiples of {}",
                     oxinfer::quant::QBLOCK
                 );
-                if kind_name.eq_ignore_ascii_case("OXQ4") {
+                if mlx {
+                    let group = affine::group(n_in)?;
+                    let mut seed = 1;
+                    time_native(&format!("MLX4/g{group}"), ring_mb, t, || {
+                        affine::Sample::new(n_out, n_in, group, &mut seed).repack()
+                    });
+                } else if kind_name.eq_ignore_ascii_case("OXQ4") {
                     native_ring(&kind_name, n_out, n_in, ring_mb, t, oxinfer::quant::quantize_q4_f32);
                 } else {
                     native_ring(&kind_name, n_out, n_in, ring_mb, t, oxinfer::quant::quantize_f32);
@@ -142,7 +155,7 @@ fn main() -> anyhow::Result<()> {
 
 fn native_ring<M: QMat>(name: &str, n_out: usize, n_in: usize, ring_mb: usize, t: usize, make: fn(&[f32], usize, usize) -> M) {
     let mut seed = 1u64;
-    let mut matrix = || {
+    let matrix = || {
         let w: Vec<_> = (0..n_out * n_in)
             .map(|_| {
                 seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -151,6 +164,10 @@ fn native_ring<M: QMat>(name: &str, n_out: usize, n_in: usize, ring_mb: usize, t
             .collect();
         make(&w, n_out, n_in)
     };
+    time_native(name, ring_mb, t, matrix);
+}
+
+fn time_native<M: QMat>(name: &str, ring_mb: usize, t: usize, mut matrix: impl FnMut() -> M) {
     let mut ring = vec![matrix()];
     let copies = (ring_mb << 20).div_ceil(ring[0].bytes()).max(2);
     ring.extend((1..copies).map(|_| matrix()));
