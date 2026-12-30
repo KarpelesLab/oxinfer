@@ -306,6 +306,17 @@ impl QSrc for f32 {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[path = "quant_x86.rs"]
+mod x86;
+
+#[cfg(target_arch = "x86_64")]
+trait WeightInput: QSrc + crate::kernels::simd::Load8 {}
+#[cfg(not(target_arch = "x86_64"))]
+trait WeightInput: QSrc {}
+impl WeightInput for u16 {}
+impl WeightInput for f32 {}
+
 /// Quantizes a bf16 row-major matrix. Symmetric round-to-nearest, scale = absmax / 127 per block.
 pub fn quantize_bf16(w: &[u16], n_out: usize, n_in: usize) -> QMatrix {
     quantize_q8_from(w, n_out, n_in)
@@ -317,7 +328,24 @@ pub fn quantize_f32(w: &[f32], n_out: usize, n_in: usize) -> QMatrix {
     quantize_q8_from(w, n_out, n_in)
 }
 
-fn quantize_q8_from<T: QSrc>(w: &[T], n_out: usize, n_in: usize) -> QMatrix {
+fn quantize_q8_row<T: QSrc>(row: &[T], qrow: &mut [i8], srow: &mut [f32]) {
+    let bpr = srow.len();
+    for b in 0..bpr {
+        let blk = &row[b * QBLOCK..(b + 1) * QBLOCK];
+        let mut amax = 0f32;
+        for &v in blk {
+            amax = amax.max(v.f32().abs());
+        }
+        let scale = amax / 127.0;
+        let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+        srow[b] = scale;
+        for (i, &v) in blk.iter().enumerate() {
+            qrow[b * QBLOCK + i] = (v.f32() * inv).round().clamp(-127.0, 127.0) as i8;
+        }
+    }
+}
+
+fn quantize_q8_from<T: WeightInput>(w: &[T], n_out: usize, n_in: usize) -> QMatrix {
     assert_eq!(w.len(), n_out * n_in);
     assert!(n_in.is_multiple_of(QBLOCK), "n_in must be a multiple of {QBLOCK}");
     let bpr = n_in / QBLOCK;
@@ -327,6 +355,8 @@ fn quantize_q8_from<T: QSrc>(w: &[T], n_out: usize, n_in: usize) -> QMatrix {
     let sp = SendPtr(scales.as_mut_ptr());
     // Rows in chunks so each task is a few hundred KiB.
     let rows_per_task = (256 * 1024 / (n_in * 2)).max(1);
+    #[cfg(target_arch = "x86_64")]
+    let wide = crate::kernels::simd::avx2();
     let ntasks = n_out.div_ceil(rows_per_task);
     pool::run(ntasks, &|task| {
         let r0 = task * rows_per_task;
@@ -336,19 +366,13 @@ fn quantize_q8_from<T: QSrc>(w: &[T], n_out: usize, n_in: usize) -> QMatrix {
             // SAFETY: rows are disjoint between tasks.
             let qrow = unsafe { std::slice::from_raw_parts_mut(qp.get().add(r * n_in), n_in) };
             let srow = unsafe { std::slice::from_raw_parts_mut(sp.get().add(r * bpr), bpr) };
-            for b in 0..bpr {
-                let blk = &row[b * QBLOCK..(b + 1) * QBLOCK];
-                let mut amax = 0f32;
-                for &v in blk {
-                    amax = amax.max(v.f32().abs());
-                }
-                let scale = amax / 127.0;
-                let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
-                srow[b] = scale;
-                for (i, &v) in blk.iter().enumerate() {
-                    qrow[b * QBLOCK + i] = (v.f32() * inv).round().clamp(-127.0, 127.0) as i8;
-                }
+            #[cfg(target_arch = "x86_64")]
+            if wide {
+                // SAFETY: feature check above, one whole row.
+                unsafe { x86::q8(row, qrow, srow) };
+                continue;
             }
+            quantize_q8_row(row, qrow, srow);
         }
     });
     QMatrix {
@@ -875,6 +899,11 @@ unsafe fn quantize_block_k_avx2(blk: &[f32], q: &mut [i8], s: &mut [i32], bs: &m
 /// `amax` and the integer sums of the two halves of 16.
 #[inline(always)]
 fn quantize_block(blk: &[f32], q: &mut [i8]) -> (f32, [i32; 2]) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::kernels::simd::avx2() {
+        // SAFETY: feature check above, one block of 32 entries.
+        return unsafe { x86::activation(blk, q) };
+    }
     #[cfg(target_arch = "aarch64")]
     unsafe {
         use std::arch::aarch64::*;
@@ -1598,7 +1627,31 @@ pub fn quantize_q4_f32(w: &[f32], n_out: usize, n_in: usize) -> Q4Matrix {
     quantize_q4_from(w, n_out, n_in)
 }
 
-fn quantize_q4_from<T: QSrc>(w: &[T], n_out: usize, n_in: usize) -> Q4Matrix {
+fn quantize_q4_row<T: QSrc>(row: &[T], qrow: &mut [u8], srow: &mut [u16]) {
+    let bpr = srow.len();
+    let mut blk = [0f32; QBLOCK];
+    for b in 0..bpr {
+        let mut vmax = 0f32;
+        for (j, &v) in row[b * QBLOCK..(b + 1) * QBLOCK].iter().enumerate() {
+            let f = v.f32();
+            blk[j] = f;
+            if f.abs() > vmax.abs() {
+                vmax = f;
+            }
+        }
+        let d = f16_to_f32(f32_to_f16(vmax / -8.0));
+        srow[b] = f32_to_f16(d);
+        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+        let out = &mut qrow[b * 16..(b + 1) * 16];
+        for j in 0..16 {
+            let lo = ((blk[j] * id).round().clamp(-8.0, 7.0) as i32 + 8) as u8;
+            let hi = ((blk[j + 16] * id).round().clamp(-8.0, 7.0) as i32 + 8) as u8;
+            out[j] = lo | (hi << 4);
+        }
+    }
+}
+
+fn quantize_q4_from<T: WeightInput>(w: &[T], n_out: usize, n_in: usize) -> Q4Matrix {
     assert_eq!(w.len(), n_out * n_in);
     assert!(n_in.is_multiple_of(QBLOCK));
     let bpr = n_in / QBLOCK;
@@ -1607,35 +1660,24 @@ fn quantize_q4_from<T: QSrc>(w: &[T], n_out: usize, n_in: usize) -> Q4Matrix {
     let qp = SendPtr(q.as_mut_ptr());
     let sp = SendPtr(scales.as_mut_ptr());
     let rows_per_task = (256 * 1024 / (n_in * 2)).max(1);
+    #[cfg(target_arch = "x86_64")]
+    let wide = crate::kernels::simd::avx2();
     let ntasks = n_out.div_ceil(rows_per_task);
     pool::run(ntasks, &|task| {
         let r0 = task * rows_per_task;
         let r1 = (r0 + rows_per_task).min(n_out);
-        let mut blk = [0f32; QBLOCK];
         for r in r0..r1 {
             let row = &w[r * n_in..(r + 1) * n_in];
             // SAFETY: rows are disjoint between tasks.
             let qrow = unsafe { std::slice::from_raw_parts_mut(qp.get().add(r * n_in / 2), n_in / 2) };
             let srow = unsafe { std::slice::from_raw_parts_mut(sp.get().add(r * bpr), bpr) };
-            for b in 0..bpr {
-                let mut vmax = 0f32;
-                for (j, &v) in row[b * QBLOCK..(b + 1) * QBLOCK].iter().enumerate() {
-                    let f = v.f32();
-                    blk[j] = f;
-                    if f.abs() > vmax.abs() {
-                        vmax = f;
-                    }
-                }
-                let d = f16_to_f32(f32_to_f16(vmax / -8.0));
-                srow[b] = f32_to_f16(d);
-                let id = if d != 0.0 { 1.0 / d } else { 0.0 };
-                let out = &mut qrow[b * 16..(b + 1) * 16];
-                for j in 0..16 {
-                    let lo = ((blk[j] * id).round().clamp(-8.0, 7.0) as i32 + 8) as u8;
-                    let hi = ((blk[j + 16] * id).round().clamp(-8.0, 7.0) as i32 + 8) as u8;
-                    out[j] = lo | (hi << 4);
-                }
+            #[cfg(target_arch = "x86_64")]
+            if wide {
+                // SAFETY: feature check above, one whole row.
+                unsafe { x86::q4(row, qrow, srow) };
+                continue;
             }
+            quantize_q4_row(row, qrow, srow);
         }
     });
     Q4Matrix {
