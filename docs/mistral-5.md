@@ -928,6 +928,16 @@ state is committed only when those outputs and all 128 elements of both
 channels' final states match the host bit for bit. A mismatch sends this
 and later passes to the CPU. Rewind without output rows stays on the CPU.
 
+For passes of at least 128 tokens the GPU prefetches the next token's
+keys, query, values and factors during each update. The host computes
+its reference channels concurrently with the scan and compares them
+after the kernel returns. On a GB10, a 24-head scan over 1,024 generated
+rows including those checks took 3.25 ms before and 1.49 ms after
+(median of three processes, 26 calls each). Native Nano read 4,096
+prompt tokens in chunks of 1,024 at 378.9 and 383.6 tok/s respectively
+(medians of three runs per build in alternating order). Every hidden
+row, final selection and logit matched at 128, 512 and 4,096 tokens.
+
 On a GB10 a generated checkpoint with 24 recurrent heads of Nano's
 dimensions and a much smaller trunk read 8192 tokens in groups of 512 at
 5422 tok/s on the host scan and 6778 tok/s with the CUDA scan. A recurrent

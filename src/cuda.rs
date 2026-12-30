@@ -7996,12 +7996,17 @@ mod tests {
 
     #[test]
     fn gdp_scan_matches_every_state_and_output() {
-        use crate::kernels::{axpy, dot, scale_inplace};
         let Some(be) = backend() else { return };
         if !be.takes_gdp_scan() {
             return;
         }
-        let (t, nh) = (73, 5);
+        for t in [1, 73, 127, 128, 257] {
+            gdp_scan_case(&be, t, 5);
+        }
+    }
+
+    fn gdp_scan_case(be: &CudaBackend, t: usize, nh: usize) {
+        use crate::kernels::{axpy, dot, scale_inplace};
         let mut seed = 63;
         let mut floats = |n| (0..n).map(|_| rnd(&mut seed)).collect::<Vec<f32>>();
         let mixed = floats(t * nh * 704);

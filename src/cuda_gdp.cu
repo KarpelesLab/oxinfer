@@ -15,6 +15,18 @@ extern "C" __global__ void gdp_scan(const float* mixed, const float* factors, fl
     for (u32 ti = 0; ti < t; ti++) {
         const float* row = mixed + (u64)ti * nh * (128 + 3 * 128 + 3 * 64);
         const float* f = factors + ((u64)ti * nh + h) * 8;
+        // Bring the next keys, query, values and factors into L1 while
+        // working on this token. Each eight-lane group covers 128
+        // floats of one key or query and 64 values (or eight factors).
+        if (t >= 128 && ti + 1 < t) {
+            const float* next = row + nh * 704;
+            u32 group = (threadIdx.x >> 3) & 3;
+            u32 u = update_major ? group * nh + h : h * 3 + group;
+            const float* k = next + (group < 3 ? nh + u : h) * 128 + lane * 16;
+            const float* v = group < 3 ? next + nh * 512 + u * 64 + lane * 8 : f + nh * 8;
+            asm volatile("prefetch.global.L1 [%0];" :: "l"(k));
+            asm volatile("prefetch.global.L1 [%0];" :: "l"(v));
+        }
         // Three normalized keys, then the normalized query.
 #pragma unroll
         for (int j = 0; j < 4; j++) {
