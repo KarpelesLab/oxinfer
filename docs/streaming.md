@@ -150,6 +150,32 @@ same tokens as without streaming. Guessing the next layer's experts from the res
 (`--expert-predict`) hides part of the remaining stall (77% -> 44% of the time) but the wrong
 guesses read 27% more bytes, which the flash cannot afford: 6.9 tok/s, so it is off by default.
 
+**Concurrent Qwen4 requests on the CPU.** Each group of up to 15
+independent sessions reads a layer once. The reader gathers their token
+and n-gram rows together, and reads each selected expert once per group.
+Attention, recurrent states and n-gram histories stay separate. The
+output mixer and language head share one read even for a single session.
+
+On Qwen4-35B-A3B GSQ-RCO IQ2_S with the Q8_0 n-gram table, a 1.6 GB
+cache kept 23 of 41 units resident. These are medians from three
+alternating runs on eight Threadripper 9970X cores. Each session had
+a different ten-token prefix, followed by two warmup steps and five
+timed steps. A step generates one token per session.
+
+| Sessions | Streamed units per step | MiB read per step | Aggregate tok/s |
+|---:|---:|---:|---:|
+| 2 | 36 → 18 | 2,215 → 1,323 | 2.4 → 4.2 |
+| 4 | 72 → 18 | 4,312 → 1,608 | 2.8 → 5.9 |
+
+To reproduce the comparison, run the command again with
+`OXINFER_ROWS_SERIAL=1`. For a separate check against solo logits,
+use `ROWS_CHECK=1` and leave out `OXINFER_ROWS_SERIAL`.
+
+```sh
+OXINFER_ROWS_CPU=1 OXINFER_ROWS_STREAM=1.6 OXINFER_ROWS_CTX=10 \
+  cargo run --profile ci --example rows_bench -- "$MODEL" 5 2,4
+```
+
 **Prediction for Qwen4 and Nemotron-H.** On single-token CPU steps with
 `--expert-predict`, Qwen4 estimates its expert inputs from the residual
 streams before attention. Nemotron-H estimates the next router from the
