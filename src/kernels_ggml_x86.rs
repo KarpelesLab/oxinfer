@@ -608,15 +608,31 @@ pub(super) unsafe fn rows<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32,
         use GgmlType::*;
         match m.kind {
             // (Any column group: the weights unpacked once for all of its tokens.)
-            Q2_K => return rows_q2::<TC>(m, x, y, ys, r0, r1),
-            Q3_K => return rows_scaled::<TC, 110, 4>(m, x, y, ys, r0, r1, |b| q3_block(b)),
-            Q6_K => return rows_scaled::<TC, 210, 32>(m, x, y, ys, r0, r1, |b| q6_block(b)),
-            IQ4_XS => return rows_scaled::<TC, 136, 128>(m, x, y, ys, r0, r1, |b| iq4xs_block(b)),
-            NVFP4 => return rows_nvfp4::<TC>(m, x, y, ys, r0, r1),
-            Q8_0 => return rows_symmetric::<TC, false>(m, x, y, ys, r0, r1),
-            MXFP4 => return rows_symmetric::<TC, true>(m, x, y, ys, r0, r1),
-            IQ3_XXS | IQ3_S if !m.x4 && iq3_on() => return rows_iq3::<TC>(m, x, y, ys, r0, r1),
-            IQ2_XXS | IQ2_XS | IQ2_S | IQ1_S | IQ1_M if !m.x4 && grid_on() => return rows_grid::<TC>(m, x, y, ys, r0, r1),
+            Q2_K => return with_inputs::<TC>(m.kind, x, |packed| rows_q2::<TC>(m, x, y, ys, r0, r1, packed)),
+            Q3_K => {
+                return with_inputs::<TC>(m.kind, x, |packed| {
+                    rows_scaled::<TC, 110, 4>(m, x, y, ys, r0..r1, packed, |b| q3_block(b))
+                });
+            }
+            Q6_K => {
+                return with_inputs::<TC>(m.kind, x, |packed| {
+                    rows_scaled::<TC, 210, 32>(m, x, y, ys, r0..r1, packed, |b| q6_block(b))
+                });
+            }
+            IQ4_XS => {
+                return with_inputs::<TC>(m.kind, x, |packed| {
+                    rows_scaled::<TC, 136, 128>(m, x, y, ys, r0..r1, packed, |b| iq4xs_block(b))
+                });
+            }
+            NVFP4 => return with_inputs::<TC>(m.kind, x, |packed| rows_nvfp4::<TC>(m, x, y, ys, r0, r1, packed)),
+            Q8_0 => return with_inputs::<TC>(m.kind, x, |packed| rows_symmetric::<TC, false>(m, x, y, ys, r0, r1, packed)),
+            MXFP4 => return with_inputs::<TC>(m.kind, x, |packed| rows_symmetric::<TC, true>(m, x, y, ys, r0, r1, packed)),
+            IQ3_XXS | IQ3_S if !m.x4 && iq3_on() => {
+                return with_inputs::<TC>(m.kind, x, |packed| rows_iq3::<TC>(m, x, y, ys, r0, r1, packed));
+            }
+            IQ2_XXS | IQ2_XS | IQ2_S | IQ1_S | IQ1_M if !m.x4 && grid_on() => {
+                return with_inputs::<TC>(m.kind, x, |packed| rows_grid::<TC>(m, x, y, ys, r0, r1, packed));
+            }
             _ if b32_kind(m.kind) && !m.x4 && b32_on() => return rows_b32::<TC>(m, x, y, ys, r0, r1),
             _ => {}
         }
@@ -813,7 +829,15 @@ unsafe fn mx_block(p: *const u8, bias: i8) -> ([__m512i; 4], __m256) {
 /// As `rows` for plain Q8_0 (or MXFP4 for MX) with a multiple of 256
 /// columns. The CPU also has AVX-512 BW and VNNI.
 #[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx2,fma,f16c")]
-unsafe fn rows_symmetric<const TC: usize, const MX: bool>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usize, r0: usize, r1: usize) {
+unsafe fn rows_symmetric<const TC: usize, const MX: bool>(
+    m: &GgufMatrix,
+    x: &Act,
+    y: *mut f32,
+    ys: usize,
+    r0: usize,
+    r1: usize,
+    packed: &[[__m512i; 4]],
+) {
     let twice = _mm512_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7);
     let n = m.n_in;
     let ahead = stream_ahead(m);
@@ -841,10 +865,11 @@ unsafe fn rows_symmetric<const TC: usize, const MX: bool>(m: &GgufMatrix, x: &Ac
                 });
                 (w, s)
             };
+            let w = weight_words::<TC>(w);
             for (c, a) in acc.iter_mut().enumerate() {
                 let at = c * n + sb * QK_K;
                 let off = _mm512_loadu_si512(x.n32h.add(at / 16).cast());
-                let sum = _mm512_add_epi32(dot_16x16(w, x.q.add(at)), _mm512_slli_epi32::<2>(off));
+                let sum = group_dot::<TC>(w, x, packed, at, _mm512_slli_epi32::<2>(off));
                 let xs = _mm256_mul_ps(s, _mm256_loadu_ps(x.s.add(at / 32)));
                 let scales = _mm512_permutexvar_ps(twice, _mm512_castps256_ps512(xs));
                 let p = _mm512_mul_ps(scales, _mm512_cvtepi32_ps(sum));
@@ -1019,21 +1044,28 @@ unsafe fn nvfp4_columns(b: &[u8; 4 * 36]) -> ([__m512i; 4], __m512) {
 /// Each lane accumulates a full group of 16, including the correction
 /// for the bias in the unsigned weights. No horizontal sum is needed.
 #[inline(always)]
-unsafe fn nvfp4_dot(w: [__m512i; 4], q: &[__m512i; 4], mut off: __m512i) -> __m512i {
+unsafe fn packed_dot(w: [__m512i; 4], q: &[__m512i; 4], mut off: __m512i) -> __m512i {
     for i in 0..4 {
         off = _mm512_dpbusd_epi32(off, w[i], q[i]);
     }
     off
 }
 
-/// Transpose the four 32-bit words of each 16-activation group into
-/// the matching lanes of four vectors, once per input row and task.
+/// Read and transpose 256 adjacent activation bytes.
 #[inline(always)]
-unsafe fn nvfp4_input(x: *const i8) -> [__m512i; 4] {
+unsafe fn pack_input(x: *const i8) -> [__m512i; 4] {
     let x0 = _mm512_loadu_si512(x.cast());
     let x1 = _mm512_loadu_si512(x.add(64).cast());
     let x2 = _mm512_loadu_si512(x.add(128).cast());
     let x3 = _mm512_loadu_si512(x.add(192).cast());
+    transpose_words([x0, x1, x2, x3])
+}
+
+/// Four words of each 16-value group go into the same lane of
+/// four vectors. Four VNNI instructions can then add the products
+/// directly into each group's sum.
+#[inline(always)]
+unsafe fn transpose_words([x0, x1, x2, x3]: [__m512i; 4]) -> [__m512i; 4] {
     let a = _mm512_unpacklo_epi32(x0, x1);
     let b = _mm512_unpacklo_epi32(x2, x3);
     let c = _mm512_unpackhi_epi32(x0, x1);
@@ -1047,6 +1079,50 @@ unsafe fn nvfp4_input(x: *const i8) -> [__m512i; 4] {
     ]
 }
 
+/// Use a single transposed copy per task. A single token usually
+/// costs less in the original order. NVFP4 always produces packed
+/// weight words directly, so its activation layout is fixed.
+#[inline(always)]
+unsafe fn with_inputs<const TC: usize>(kind: GgmlType, x: &Act, run: impl FnOnce(&[[__m512i; 4]])) {
+    if TC == 1 && kind != GgmlType::NVFP4 {
+        return run(&[]);
+    }
+    thread_local! {
+        static INPUT: std::cell::RefCell<Vec<[__m512i; 4]>> = const {std::cell::RefCell::new(Vec::new())};
+    }
+    INPUT.with_borrow_mut(|packed| {
+        pack_inputs(x, TC, packed);
+        run(packed);
+    });
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx2")]
+unsafe fn pack_inputs(x: &Act, tokens: usize, packed: &mut Vec<[__m512i; 4]>) {
+    let blocks = tokens * (x.n_in / QK_K);
+    packed.clear();
+    packed.reserve(blocks);
+    for j in 0..blocks {
+        packed.push(pack_input(x.q.add(j * QK_K)));
+    }
+}
+
+#[inline(always)]
+unsafe fn weight_words<const TC: usize>(w: [__m512i; 4]) -> [__m512i; 4] {
+    if TC == 1 { w } else { transpose_words(w) }
+}
+
+/// One dot per group in the same arithmetic order as [`dot_16x16`]
+/// for the floating-point operations that follow.
+#[inline(always)]
+unsafe fn group_dot<const TC: usize>(w: [__m512i; 4], x: &Act, packed: &[[__m512i; 4]], at: usize, bias: __m512i) -> __m512i {
+    if TC == 1 {
+        _mm512_add_epi32(dot_16x16(w, x.q.add(at)), bias)
+    } else {
+        // SAFETY: with_inputs packed every 256-value group of every token.
+        packed_dot(w, packed.get_unchecked(at / QK_K), bias)
+    }
+}
+
 /// Four blocks of 64 weights against each token. Restore signed dot products
 /// using the activations' sums. Sum a block's four 16-value groups in order,
 /// then the blocks in order, as in [`dot_row`].
@@ -1054,30 +1130,10 @@ unsafe fn nvfp4_input(x: *const i8) -> [__m512i; 4] {
 /// # Safety
 /// As [`rows`] for NVFP4 with a multiple of 256 columns. The CPU also has
 /// AVX-512 BW and VNNI.
-unsafe fn rows_nvfp4<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usize, r0: usize, r1: usize) {
-    thread_local! {
-        static NVFP4_INPUT: std::cell::RefCell<Vec<[__m512i; 4]>> = const {std::cell::RefCell::new(Vec::new())};
-    }
-    NVFP4_INPUT.with_borrow_mut(|packed| rows_nvfp4_packed::<TC>(m, x, y, ys, r0, r1, packed));
-}
-
 #[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx2,fma,f16c")]
-unsafe fn rows_nvfp4_packed<const TC: usize>(
-    m: &GgufMatrix,
-    x: &Act,
-    y: *mut f32,
-    ys: usize,
-    r0: usize,
-    r1: usize,
-    packed: &mut Vec<[__m512i; 4]>,
-) {
+unsafe fn rows_nvfp4<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usize, r0: usize, r1: usize, packed: &[[__m512i; 4]]) {
     let n = m.n_in;
     let blocks = n / QK_K;
-    packed.clear();
-    packed.reserve(TC * blocks);
-    for j in 0..TC * blocks {
-        packed.push(nvfp4_input(x.q.add(j * QK_K)));
-    }
     let ahead = stream_ahead(m);
     for r in r0..r1 {
         let future = (r + ahead < r1).then(|| m.row(r + ahead).as_ptr());
@@ -1090,7 +1146,7 @@ unsafe fn rows_nvfp4_packed<const TC: usize>(
                 let off = _mm512_loadu_si512(x.n32h.add(at / 16).cast());
                 // Each of TC inputs has blocks packed entries. sb < blocks
                 // because an NVFP4 row has four 36-byte blocks per 256 values.
-                let sum = nvfp4_dot(w, packed.get_unchecked(c * blocks + sb), off);
+                let sum = packed_dot(w, packed.get_unchecked(c * blocks + sb), off);
                 let xs = per16(_mm256_loadu_ps(x.s.add(at / 32)));
                 let p = _mm512_mul_ps(_mm512_mul_ps(s, xs), _mm512_cvtepi32_ps(sum));
                 // Lane 4b of each successive register holds block b's running sum.
@@ -1436,7 +1492,7 @@ unsafe fn q2_block(b: &[u8; 84]) -> ([__m512i; 4], __m512, __m512) {
 /// # Safety
 /// As `rows` for plain Q2_K rows. The CPU has AVX-512 BW and VNNI.
 #[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx2,fma,f16c")]
-unsafe fn rows_q2<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usize, r0: usize, r1: usize) {
+unsafe fn rows_q2<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usize, r0: usize, r1: usize, packed: &[[__m512i; 4]]) {
     let n = m.n_in;
     let mut products = [[_mm512_setzero_ps(); 8]; TC];
     let mut offsets = [[_mm512_setzero_ps(); 8]; TC];
@@ -1451,10 +1507,11 @@ unsafe fn rows_q2<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usi
             prefetch_step(future, sb, 84);
             let (w, s, min) = q2_block(b);
             let mn = _mm512_sub_ps(_mm512_add_ps(s, s), min);
+            let w = weight_words::<TC>(w);
             for (c, a) in acc.iter_mut().enumerate() {
                 let at = c * n + sb * QK_K;
                 let off = _mm512_loadu_si512(x.n32h.add(at / 16).cast());
-                let sum = _mm512_add_epi32(dot_16x16(w, x.q.add(at)), _mm512_srai_epi32::<4>(off));
+                let sum = group_dot::<TC>(w, x, packed, at, _mm512_srai_epi32::<4>(off));
                 let xs = per16(_mm256_loadu_ps(x.s.add(at / 32)));
                 let p = _mm512_mul_ps(_mm512_mul_ps(s, xs), _mm512_cvtepi32_ps(sum));
                 let q = _mm512_mul_ps(mn, _mm512_loadu_ps(x.h.add(at / 16)));
@@ -1572,8 +1629,8 @@ unsafe fn rows_scaled<const TC: usize, const B: usize, const BIAS: usize>(
     x: &Act,
     y: *mut f32,
     ys: usize,
-    r0: usize,
-    r1: usize,
+    rows: std::ops::Range<usize>,
+    packed: &[[__m512i; 4]],
     unpack: impl Fn(&[u8; B]) -> ([__m512i; 4], __m512),
 ) {
     debug_assert_eq!(m.kind.type_size(), B);
@@ -1581,7 +1638,8 @@ unsafe fn rows_scaled<const TC: usize, const B: usize, const BIAS: usize>(
     // (Every row leaves them empty: set up once.)
     let mut folds = [Folds::new(); TC];
     let ahead = stream_ahead(m);
-    for r in r0..r1 {
+    let r1 = rows.end;
+    for r in rows {
         let future = (r + ahead < r1).then(|| m.row(r + ahead).as_ptr());
         let mut acc = [0f32; TC];
         // Four tokens or more: their sums side by side ([`add_groups_by_column`]).
@@ -1591,6 +1649,7 @@ unsafe fn rows_scaled<const TC: usize, const B: usize, const BIAS: usize>(
         for (sb, b) in m.row(r).as_chunks::<B>().0.iter().enumerate() {
             prefetch_step(future, sb, B);
             let (w, s) = unpack(b);
+            let w = weight_words::<TC>(w);
             for (c, a) in acc.iter_mut().enumerate() {
                 let at = c * n + sb * QK_K;
                 let off = _mm512_loadu_si512(x.n32h.add(at / 16).cast());
@@ -1600,7 +1659,7 @@ unsafe fn rows_scaled<const TC: usize, const B: usize, const BIAS: usize>(
                     128 => _mm512_slli_epi32::<2>(off),
                     _ => unreachable!(),
                 };
-                let sum = _mm512_add_epi32(dot_16x16(w, x.q.add(at)), bias);
+                let sum = group_dot::<TC>(w, x, packed, at, bias);
                 let xs = per16(_mm256_loadu_ps(x.s.add(at / 32)));
                 let p = _mm512_mul_ps(_mm512_mul_ps(s, xs), _mm512_cvtepi32_ps(sum));
                 if TC >= 4 {
@@ -1773,11 +1832,11 @@ const PF_ROWS: usize = 4;
 /// As `rows` for plain IQ3_XXS / IQ3_S rows with a multiple of 256 columns. The CPU also has
 /// AVX-512 BW, VNNI and VBMI.
 #[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx512vbmi,avx2,fma,f16c")]
-unsafe fn rows_iq3<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usize, r0: usize, r1: usize) {
+unsafe fn rows_iq3<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usize, r0: usize, r1: usize, packed: &[[__m512i; 4]]) {
     if m.kind == GgmlType::IQ3_XXS {
-        rows_iq3_of::<TC, true>(m, x, y, ys, r0, r1)
+        rows_iq3_of::<TC, true>(m, x, y, ys, r0, r1, packed)
     } else {
-        rows_iq3_of::<TC, false>(m, x, y, ys, r0, r1)
+        rows_iq3_of::<TC, false>(m, x, y, ys, r0, r1, packed)
     }
 }
 
@@ -1787,7 +1846,15 @@ unsafe fn rows_iq3<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: us
 /// it from 8.5 to 9.0), t2 6.6 -> 5.8. (A [`Folds`] per row for IQ3_S instead: t1 8.35, t2 6.2,
 /// and the same whole-model speeds; December 22, sixth round in docs/performance.md.)
 #[inline(always)]
-unsafe fn rows_iq3_of<const TC: usize, const XXS: bool>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usize, r0: usize, r1: usize) {
+unsafe fn rows_iq3_of<const TC: usize, const XXS: bool>(
+    m: &GgufMatrix,
+    x: &Act,
+    y: *mut f32,
+    ys: usize,
+    r0: usize,
+    r1: usize,
+    packed: &[[__m512i; 4]],
+) {
     let xxs = XXS;
     let ts = m.kind.type_size();
     let twice = _mm512_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7);
@@ -1817,11 +1884,12 @@ unsafe fn rows_iq3_of<const TC: usize, const XXS: bool>(m: &GgufMatrix, x: &Act,
             let wb = [w0, iq3_block(xxs, &m.row(r + rr - 1)[sb * ts..(sb + 1) * ts], planes, order, off)];
             for (k, &(w, sc)) in wb.iter().enumerate().take(rr) {
                 let s = _mm512_permutexvar_ps(twice, _mm512_castps256_ps512(sc));
+                let w = weight_words::<TC>(w);
                 for (c, f) in folds.iter_mut().enumerate() {
                     let at = c * n + sb * QK_K;
                     let o = _mm512_loadu_si512(x.n32h.add(at / 16).cast());
                     let o = if xxs { _mm512_slli_epi32::<1>(o) } else { o };
-                    let sum = _mm512_add_epi32(dot_16x16(w, x.q.add(at)), o);
+                    let sum = group_dot::<TC>(w, x, packed, at, o);
                     let xs = _mm512_permutexvar_ps(twice, _mm512_castps256_ps512(_mm256_loadu_ps(x.s.add(at / 32))));
                     let p = _mm512_mul_ps(_mm512_mul_ps(s, xs), _mm512_cvtepi32_ps(sum));
                     if TC >= 4 {
@@ -2264,19 +2332,27 @@ unsafe fn grid_vals<const K: u8>(
 /// As `rows` for plain rows of these formats with a multiple of 256 columns. The CPU also has
 /// AVX-512 BW, VL, VNNI and VBMI and BMI2 ([`grid_on`]).
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx512vbmi,bmi2,avx2,fma,f16c")]
-unsafe fn rows_grid<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usize, r0: usize, r1: usize) {
+unsafe fn rows_grid<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usize, r0: usize, r1: usize, packed: &[[__m512i; 4]]) {
     match grid_k(m.kind) {
-        Some(G_IQ2XXS) => rows_grid_of::<TC, G_IQ2XXS>(m, x, y, ys, r0, r1),
-        Some(G_IQ2XS) => rows_grid_of::<TC, G_IQ2XS>(m, x, y, ys, r0, r1),
-        Some(G_IQ2S) => rows_grid_of::<TC, G_IQ2S>(m, x, y, ys, r0, r1),
-        Some(G_IQ1S) => rows_grid_of::<TC, G_IQ1S>(m, x, y, ys, r0, r1),
-        Some(G_IQ1M) => rows_grid_of::<TC, G_IQ1M>(m, x, y, ys, r0, r1),
+        Some(G_IQ2XXS) => rows_grid_of::<TC, G_IQ2XXS>(m, x, y, ys, r0, r1, packed),
+        Some(G_IQ2XS) => rows_grid_of::<TC, G_IQ2XS>(m, x, y, ys, r0, r1, packed),
+        Some(G_IQ2S) => rows_grid_of::<TC, G_IQ2S>(m, x, y, ys, r0, r1, packed),
+        Some(G_IQ1S) => rows_grid_of::<TC, G_IQ1S>(m, x, y, ys, r0, r1, packed),
+        Some(G_IQ1M) => rows_grid_of::<TC, G_IQ1M>(m, x, y, ys, r0, r1, packed),
         _ => unreachable!(),
     }
 }
 
 #[inline(always)]
-unsafe fn rows_grid_of<const TC: usize, const K: u8>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usize, r0: usize, r1: usize) {
+unsafe fn rows_grid_of<const TC: usize, const K: u8>(
+    m: &GgufMatrix,
+    x: &Act,
+    y: *mut f32,
+    ys: usize,
+    r0: usize,
+    r1: usize,
+    packed: &[[__m512i; 4]],
+) {
     let ts = m.kind.type_size();
     let twice = _mm512_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7);
     let n = m.n_in;
@@ -2300,10 +2376,11 @@ unsafe fn rows_grid_of<const TC: usize, const K: u8>(m: &GgufMatrix, x: &Act, y:
             prefetch_rows_ahead(m, r, rr, pa, ts);
             let (w, s) = grid_vals::<K>(pa, pb, planes, luts);
             for k in 0..rr {
+                let w = weight_words::<TC>(w[k]);
                 for (c, f) in folds.iter_mut().enumerate() {
                     let at = c * n + sb * QK_K;
                     let o = _mm512_slli_epi32::<1>(_mm512_loadu_si512(x.n32h.add(at / 16).cast()));
-                    let sum = _mm512_add_epi32(dot_16x16(w[k], x.q.add(at)), o);
+                    let sum = group_dot::<TC>(w, x, packed, at, o);
                     let xs = _mm512_permutexvar_ps(twice, _mm512_castps256_ps512(_mm256_loadu_ps(x.s.add(at / 32))));
                     let p = _mm512_mul_ps(_mm512_mul_ps(s[k], xs), _mm512_cvtepi32_ps(sum));
                     if TC >= 4 {
@@ -2527,6 +2604,24 @@ unsafe fn sum_groups_by_column<const TC: usize>(t: &[__m512; TC], mut sum: __m25
         } else {
             _mm512_castsi512_si256(_mm512_castps_si512(x))
         })
+    }
+    // Exactly four columns fill one 128-bit lane. Add each lane in
+    // sequence and skip the interleave with the empty second quad.
+    if TC == 4 {
+        let q = quad(t, 0);
+        let mut h = _mm256_castps256_ps128(sum);
+        for lane in 0..4 {
+            for x in q {
+                let v = match lane {
+                    0 => _mm512_castps512_ps128(x),
+                    1 => _mm512_extractf32x4_ps::<1>(x),
+                    2 => _mm512_extractf32x4_ps::<2>(x),
+                    _ => _mm512_extractf32x4_ps::<3>(x),
+                };
+                h = _mm_add_ps(h, v);
+            }
+        }
+        return _mm256_insertf128_ps::<0>(sum, h);
     }
     let (e0, e1) = (quad(t, 0), quad(t, 1));
     // `v[j][m]`: element 4j + m of the eight columns (columns 0-3 from `e0`, 4-7 from `e1`).
