@@ -36,6 +36,7 @@ fn main() -> anyhow::Result<()> {
         } else {
             let kind = GgmlType::ALL
                 .into_iter()
+                .chain([GgmlType::NVFP4])
                 .find(|k| k.name().eq_ignore_ascii_case(name))
                 .ok_or_else(|| anyhow::anyhow!("unknown type {name}"))?;
             let m = GgufMatrix::from_bytes(kind, &random_blocks(kind, n_out * n_in / kind.block_size(), &mut seed), n_out, n_in)?;

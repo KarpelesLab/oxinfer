@@ -36,7 +36,6 @@ fn main() -> anyhow::Result<()> {
     if kind_name == "bf16" {
         return bf16(&threads, &shapes, ring_mb);
     }
-    // (NVFP4 is no llama.cpp type: random bytes are blocks of it, some of their scales NaN.)
     let kind = GgmlType::ALL
         .into_iter()
         .chain([GgmlType::NVFP4])
