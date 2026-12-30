@@ -606,6 +606,11 @@ impl PartCache {
 struct State {
     /// Position (in `order`) of the unit in use or expected next.
     cur: usize,
+    /// Nonresident units that repeat each pass. A device plan can own
+    /// the suffix, so a pass then wraps at the last host unit.
+    repeat: usize,
+    /// An explicit request can still read a unit outside that prefix.
+    requested: bool,
     loaded: Vec<bool>,
     /// Units in use (several when a GPU pass keeps earlier units busy while it enters the next).
     in_use: Vec<usize>,
@@ -613,6 +618,18 @@ struct State {
     loading: Option<usize>,
     evicting: Option<usize>,
     stop: bool,
+}
+
+impl State {
+    /// How many units to cycle through from `cur`. When every host unit
+    /// is resident, leave the reader idle until an explicit request.
+    fn read_ahead(&self) -> usize {
+        if self.requested && self.cur >= self.repeat {
+            self.loaded.len()
+        } else {
+            self.repeat
+        }
+    }
 }
 
 /// What the reader fetches next.
@@ -811,6 +828,18 @@ impl StreamHook {
     /// that nothing is dropped after use).
     pub fn is_resident(&self, i: usize) -> bool {
         self.s.inner.units.get(self.base + i).is_none_or(|u| u.resident)
+    }
+    /// A split's device plan has its own copies from `upto` onwards.
+    /// Wrap read-ahead at the end of the host prefix. A CPU fallback can
+    /// still enter any unit, including the ones kept on the device.
+    pub(crate) fn prefetch_prefix(&self, upto: usize) {
+        let inner = &self.s.inner;
+        let mut st = inner.st.lock().unwrap();
+        st.repeat = inner.order.partition_point(|&u| u < self.base + upto);
+        if !st.requested && st.cur >= st.repeat {
+            st.cur = 0;
+        }
+        inner.cv.notify_all();
     }
     /// Tells the streamer whether an accelerator reads the streamed units (see
     /// `Inner::device_reads`): then the read-ahead leaves mapping their pages to the device.
@@ -1067,6 +1096,8 @@ impl Streamer {
             page,
             st: Mutex::new(State {
                 cur: 0,
+                repeat: n,
+                requested: false,
                 loaded: vec![false; n],
                 in_use: Vec::new(),
                 loading: None,
@@ -1217,10 +1248,11 @@ impl Streamer {
         };
         inner.c.units.fetch_add(1, Relaxed);
         let mut st = inner.st.lock().unwrap();
-        if st.cur != p {
+        if st.cur != p || (!st.requested && p >= st.repeat) {
             st.cur = p;
             inner.cv.notify_all();
         }
+        st.requested = true;
         if !st.loaded[p] {
             let t = Instant::now();
             inner.c.stalls.fetch_add(1, Relaxed);
@@ -1471,7 +1503,8 @@ impl Streamer {
         }
         // A later unit already entered keeps the read-ahead where it is.
         if st.in_use.is_empty() {
-            st.cur = (p + 1) % inner.order.len();
+            st.cur = if p + 1 < st.repeat { p + 1 } else { 0 };
+            st.requested = false;
         }
         inner.cv.notify_all();
     }
@@ -2029,8 +2062,9 @@ impl Inner {
                     // The window: the current unit and those after it, up to `prefetch_bytes`.
                     let mut want = Vec::new();
                     let mut acc = 0u64;
-                    for k in 0..n {
-                        let p = (st.cur + k) % n;
+                    let count = st.read_ahead();
+                    for k in 0..count {
+                        let p = (st.cur + k) % count;
                         let b = self.units[self.order[p]].bytes;
                         if k > 1 && acc + b > self.opts.prefetch_bytes {
                             break;
@@ -3267,6 +3301,32 @@ mod tests {
         drop(s);
         drop(files);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_read_ahead_wraps_at_last_host_unit_and_allows_fallbacks() {
+        let units = vec![UnitSpec::default(); 6];
+        let reader = Streamer::new(&[], units, Default::default()).unwrap();
+        let hook = StreamHook::new(reader.clone(), 0);
+        let position = || {
+            let st = reader.inner.st.lock().unwrap();
+            (st.cur, st.read_ahead())
+        };
+        hook.prefetch_prefix(3);
+        drop(hook.enter(1));
+        assert_eq!(position(), (2, 3));
+        drop(hook.enter(2));
+        assert_eq!(position(), (0, 3));
+        {
+            let _fallback = hook.enter(4);
+            assert_eq!(position(), (4, 6));
+        }
+        assert_eq!(position(), (0, 3));
+        hook.prefetch_prefix(0);
+        assert_eq!(position(), (0, 0));
+        drop(hook.enter(0));
+        drop(hook.enter(5));
+        assert_eq!(position(), (0, 0));
     }
 
     #[test]

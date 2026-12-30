@@ -73,6 +73,9 @@ fn only_host_layers_stream_after_loading_the_device_layers() {
             got.iter().all(|v| v.is_finite()) && worst < scale * 1e-4,
             "logits {worst} apart at scale {scale}"
         );
+        // A pass that needs the CPU after the split must still be able
+        // to stream every unit, including the device layers and head.
+        assert_eq!(want, gpu::on_cpu(|| pass(false)));
         assert_eq!(got, pass(true));
     }
     let _ = std::fs::remove_dir_all(&root);

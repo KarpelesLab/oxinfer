@@ -362,6 +362,9 @@ impl Model<'_> {
         match built {
             Split::Built((from, (s, p, f))) => {
                 self.hybrid_release(from);
+                if let Some(stream) = &self.stream {
+                    stream.prefetch_prefix(self.layer_unit(from));
+                }
                 eprintln!("[device: {why}: layers {from}..{nl} on the device, 0..{from} on the host]");
                 Split::Built(Hybrid {
                     from,
@@ -430,6 +433,9 @@ impl Model<'_> {
         match built {
             Split::Built((from, (s, p, f))) => {
                 self.hybrid_release(from);
+                if let Some(stream) = &self.stream {
+                    stream.prefetch_prefix(self.layer_unit(from));
+                }
                 eprintln!(
                     "[device: room for more of the model: layers {from}..{nl} on the device, 0..{from} on the host (were {}..{nl})]",
                     cur.from

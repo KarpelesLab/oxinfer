@@ -736,7 +736,14 @@ impl<'a> Model<'a> {
         self.gpu_plans.get(lay.map_or(0, |l| l.signature()), || {
             let be = crate::gpu::active()?;
             let g = self.gpu_graph(lay)?;
-            be.decode_plan(&g)
+            let plan = be.decode_plan(&g)?;
+            if let Some(stream) = &self.stream
+                && self.can_copy_stream()
+            {
+                // Every layer and the head now have device copies.
+                stream.prefetch_prefix(0);
+            }
+            Some(plan)
         })
     }
 

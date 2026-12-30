@@ -227,9 +227,11 @@ With Metal, streamed Qwen3.5 / 3.8 models (dense, MoE and Qwen3.8-Flash-Next) an
 experts) decode on the GPU too, single tokens and multi-token MTP / DSpark verification alike (`--stream-gpu auto|on|off`, engine and
 C API key `stream_gpu`, `gpu::set_stream_decode`). With CUDA, streamed models (dense and MoE)
 decode on the GPU where it reads the host's pageable memory in place (a DGX Spark's GB10,
-`cuda::stream_units`; see "CUDA (DGX Spark)" below); on a card with memory of its own a model
-whose decoder layers stream decodes on the host
-([why](performance.md#streamed-weights-and-cuda-decode-plans-december-23)). On Metal:
+`cuda::stream_units`, see "CUDA (DGX Spark)" below). On a discrete CUDA card
+a model whose decoder layers stream usually decodes on the host
+([why](performance.md#streamed-weights-and-cuda-decode-plans-december-23)).
+Dense Muse Glimmer can keep device copies of all or part of the decoder
+([example](muse-glimmer.md#streaming-on-discrete-cuda-cards)). On Metal:
 
 - The resident set is chosen as for the CPU (the units a round uses most first: the MTP layer,
   the LM head when drafts share it; then whole decoder layers evenly spaced, so the reader works
@@ -275,6 +277,13 @@ a second after its last use), so the evictor checks that a drop worked and tries
 units the GPU reads, since the GPU maps them itself (touching cost the reader ~60 ms per GB: 0.69
 to 0.89 tok/s on Q2_K_P at 8 GB / 3 GB/s). Because of the release lag, the page cache briefly holds
 up to ~0.25 s of reads (750 MB at 3 GB/s) beyond the budget.
+
+**Discrete CUDA cards and Muse Glimmer.** Each upload holds one unit's
+mapped pages until the copy completes. The card keeps the last layers
+and the output projection. The host's cache gives priority to the first
+layers, which run on the CPU when the model spans both devices. The reader
+wraps at the end of those layers and goes idle if they all fit in the host
+cache. A pass that falls back to the CPU can still request any layer.
 
 **CUDA (DGX Spark).** On a unified-memory device whose GPU walks the host's page tables
 (`CU_DEVICE_ATTRIBUTE_INTEGRATED` and `PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES`: the GB10),
