@@ -2934,7 +2934,7 @@ pub struct MetalBackend {
     /// of its kernels are compiled from it ([`guard::kernel_pipeline`]).
     main_src: (String, bool),
     /// The formats' libraries compiled or read so far, by format name (0: it failed).
-    fmt_libs: Mutex<std::collections::HashMap<String, usize>>,
+    fmt_libs: Mutex<std::collections::HashMap<&'static str, usize>>,
     named: Mutex<std::collections::HashMap<String, Id>>,
     /// Expert weight spans wrapped by decode plans, shared by the plans of one model (a model's
     /// single- and multi-token plans would otherwise each wire every expert: 78 GB twice for
@@ -3376,11 +3376,11 @@ impl MetalBackend {
         let (head, metal4) = self.fmt_src.as_ref()?;
         let format = decode::format_of_kernel(kernel)?;
         let mut libs = self.fmt_libs.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(&l) = libs.get(&format) {
+        if let Some(&l) = libs.get(format) {
             return (l != 0).then_some(l as Id);
         }
         let t = Instant::now();
-        let src = format!("{head}{}", decode::format_kernels_src(&format)?);
+        let src = format!("{head}{}", decode::format_kernels_src(format)?);
         let lib = match libcache::library(&self.o, self.device, &src, *metal4) {
             Ok(l) => l,
             Err(e) => {
@@ -5905,8 +5905,8 @@ mod tests {
             assert!(!names.is_empty(), "{format}: an empty library");
             for n in &names {
                 assert_eq!(
-                    decode::format_of_kernel(n).as_deref(),
-                    Some(format.as_str()),
+                    decode::format_of_kernel(n),
+                    Some(format),
                     "{n} is in the library of {format} kernels"
                 );
             }

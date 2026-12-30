@@ -335,7 +335,7 @@ fn mvk_rows_m3(fmt: MvFmt, n_out: usize, long: bool, ks: usize, tt: usize, pair:
     }
     static OFF: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let off = OFF.get_or_init(|| std::env::var("OXINFER_MVK_ROWS_M3").unwrap_or_default());
-    if off == "0" || off.contains(&fmt.name()) {
+    if off == "0" || off.contains(fmt.name()) {
         return None;
     }
     let tall = n_out >= MVK_TALL;
@@ -401,7 +401,7 @@ fn mvk_all_for(f: MvFmt, tt: usize) -> bool {
     }
     let fmt_ok = std::env::var("OXINFER_MVK_FMTS").map_or(true, |v| {
         v.split(',')
-            .any(|n| n == f.name() || n.strip_suffix('a') == Some(&f.name()) || n.strip_suffix("g8") == Some(&f.name()))
+            .any(|n| n == f.name() || n.strip_suffix('a') == Some(f.name()) || n.strip_suffix("g8") == Some(f.name()))
     });
     let t_ok = std::env::var("OXINFER_MVK_T").map_or(true, |v| {
         v.split(',')
@@ -690,12 +690,12 @@ impl MvFmt {
             _ => Self::of(w),
         }
     }
-    pub(crate) fn name(self) -> String {
+    pub(crate) fn name(self) -> &'static str {
         match self {
-            MvFmt::Bf16 => "bf".into(),
-            MvFmt::Q8 => "q8".into(),
-            MvFmt::Q4 => "q4".into(),
-            MvFmt::Gguf(k) => k.name().into(),
+            MvFmt::Bf16 => "bf",
+            MvFmt::Q8 => "q8",
+            MvFmt::Q4 => "q4",
+            MvFmt::Gguf(k) => k.name(),
         }
     }
     /// The instantiation macro call for this format.
@@ -854,10 +854,10 @@ fn iq2_dots() -> bool {
     std::env::var("OXINFER_METAL_IQ2_DOTS").map_or(true, |v| v != "0")
 }
 
-pub(crate) fn all_formats() -> Vec<MvFmt> {
-    let mut v = vec![MvFmt::Bf16, MvFmt::Q8, MvFmt::Q4];
-    v.extend(GGUF_GPU_TYPES.iter().map(|&k| MvFmt::Gguf(k)));
-    v
+pub(crate) fn all_formats() -> impl Iterator<Item = MvFmt> {
+    [MvFmt::Bf16, MvFmt::Q8, MvFmt::Q4]
+        .into_iter()
+        .chain(GGUF_GPU_TYPES.into_iter().map(MvFmt::Gguf))
 }
 
 /// The decode kernels (`metal_decode.metal`); `OXINFER_DECODE_SRC=FILE` takes them from a file
@@ -880,28 +880,26 @@ pub(crate) fn shader_prefix() -> String {
 
 /// The weight formats with matvec kernels of their own, by the name their kernels carry:
 /// [`all_formats`]' and MXFP4 (routed experts only).
-pub(crate) fn kernel_formats() -> Vec<String> {
-    let mut v: Vec<String> = all_formats().into_iter().map(MvFmt::name).collect();
-    v.push("MXFP4".into());
-    v.push("NVFP4".into());
-    v
+pub(crate) fn kernel_formats() -> impl Iterator<Item = &'static str> {
+    all_formats().map(MvFmt::name).chain(["MXFP4", "NVFP4"])
 }
 
 /// The format whose matvec kernels `kernel` is one of, by its name (`mv_Q4_K_2_4`,
 /// `mvx_q8_pair`, `mvxt_Q6_K_64x4_sum`: the format between underscores, the longest that
 /// fits), if it is of the families [`format_kernels_src`] instantiates.
-pub(crate) fn format_of_kernel(kernel: &str) -> Option<String> {
+pub(crate) fn format_of_kernel(kernel: &str) -> Option<&'static str> {
     if kernel.starts_with("dec_nvfp4_act") {
-        return Some(NVFP4_ACT.into());
+        return Some(NVFP4_ACT);
     }
-    let family = kernel.split('_').next()?;
+    let (family, rest) = kernel.split_once('_')?;
     if !matches!(family, "mv" | "mvx" | "mvxt" | "mvxd" | "mvs" | "mvh" | "mvt" | "mvk") {
         return None;
     }
-    let rest = &kernel[family.len()..];
     kernel_formats()
-        .into_iter()
-        .filter(|n| rest.starts_with(&format!("_{n}_")) || rest == format!("_{n}"))
+        .filter(|&n| {
+            rest.strip_prefix(n)
+                .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('_'))
+        })
         .max_by_key(|n| n.len())
 }
 
@@ -924,7 +922,7 @@ pub(crate) fn format_kernels_src(format: &str) -> Option<String> {
     }
     // NVFP4 has the plans' matvecs only (`MvFmt::of_dense`): no expert kernels.
     let nvfp4 = MvFmt::Gguf(GgmlType::NVFP4);
-    let f = all_formats().into_iter().chain([nvfp4]).find(|f| f.name() == format)?;
+    let f = all_formats().chain([nvfp4]).find(|f| f.name() == format)?;
     // MoE experts: `mvx_<fmt>_pair` / `_sum`.
     let (t, x, ch, mk) = f.kernel_types();
     let n = f.name();
@@ -1090,7 +1088,7 @@ pub(crate) fn shader_src() -> String {
     // (MXFP4 first, then the formats in order, as the source always had them.)
     s.push_str(&format_kernels_src("MXFP4").unwrap_or_default());
     for f in all_formats() {
-        s.push_str(&format_kernels_src(&f.name()).unwrap_or_default());
+        s.push_str(&format_kernels_src(f.name()).unwrap_or_default());
     }
     s.push_str(&format_kernels_src("NVFP4").unwrap_or_default());
     s.push_str(&shader_tail());
@@ -13478,7 +13476,7 @@ mod tests {
             .map(|t| (0..8).map(|i| ((i + 3 * t) % ne, (i + 1) as f32 / 36.)).collect())
             .collect();
         let rr: Vec<_> = routes.iter().map(Vec::as_slice).collect();
-        for fmt in all_formats().into_iter().filter(|f| short_sum_format(*f)) {
+        for fmt in all_formats().filter(|f| short_sum_format(*f)) {
             let MvFmt::Gguf(kind) = fmt else { unreachable!() };
             let mut weights = |rows, cols| {
                 (0..ne)
@@ -13571,7 +13569,7 @@ mod tests {
         eprintln!("[f32 SIMD-group multiply-accumulates are fused chains: {}]", mma_chains(&be));
         let mut seed = 5u64;
         // (format, affine offset groups of 32-value blocks: 0 none)
-        let mut fmts: Vec<(MvFmt, u32)> = all_formats().into_iter().map(|f| (f, 0)).collect();
+        let mut fmts: Vec<(MvFmt, u32)> = all_formats().map(|f| (f, 0)).collect();
         fmts.push((MvFmt::Q4, 2));
         fmts.push((MvFmt::Q4, 1));
         // (An offset per 256 values: the INT4 folder's.)
@@ -13930,7 +13928,7 @@ mod tests {
         let f = Fns::new(&be);
         let ew = be.named_pipeline("dec_ew").unwrap();
         let mut seed = 21u64;
-        for fmt in all_formats().into_iter().filter(|f| f.mvh()) {
+        for fmt in all_formats().filter(|f| f.mvh()) {
             for hc in [2usize, 4, 8] {
                 let n_in = 32 / hc * fmt.chunk();
                 if let MvFmt::Gguf(k) = fmt
