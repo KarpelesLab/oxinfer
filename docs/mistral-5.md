@@ -937,6 +937,16 @@ Changing only `OXINFER_MISTRAL5_DEVICE_INDEX=0` in the new build took
 projections, indexer and attention, averaged 25.3 ms with CPU scoring and
 18.7 ms with CUDA scoring. All captured bytes matched.
 
+At 4,096 tokens the new build read 295.4 tok/s with only the GDP scan
+returned to the CPU and 218.4 with only prompt attention returned to the
+CPU. Keeping all three on the CPU, including indexer scoring, gave
+208.9 tok/s. All three runs repeated the default run's hidden rows, selected
+positions and logits exactly.
+
+For timing without the hidden file, two more 4,096-token comparisons ran
+in opposite orders. The baseline read 131.3 and 129.6 tok/s. The new build
+read 312.8 and 311.2 tok/s. Selections and logits still matched.
+
 To repeat the longer comparison, supply the model directory in `MODEL`
 and give each build different output paths.
 
