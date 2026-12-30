@@ -75,7 +75,17 @@ cannot be saved. Remove the interventions before loading a snapshot, or remove t
 **Compatibility after 0.0.38.** The engine now uses a new model fingerprint. Recreate
 explicit session files from the original prompts. The prompt cache skips snapshots made by
 older engines and fills again as requests arrive. The old files count toward the directory
-cap until evicted. `Engine::clear_prompt_cache` removes entries for the current fingerprint
+cap until evicted. On models that can rewind to any token, a cache hit on part of a longer
+snapshot allocates only the retained KV rows. New snapshots include an
+optional checksum index in the footer, with entries every 256 KiB of each
+large cache section. The reader verifies the retained prefix through the
+next boundary and seeks past the unused rows. Corruption confined to skipped
+rows is detected on a full restore. Explicit `Engine::load_session` calls
+always verify the entire snapshot. Older files still work and are checked
+in full with a bounded scratch buffer. Models with recurrent state still
+restore complete snapshots.
+
+`Engine::clear_prompt_cache` removes entries for the current fingerprint
 only.
 
 The fingerprint includes the model path, format, device, precision, cache format, draft and

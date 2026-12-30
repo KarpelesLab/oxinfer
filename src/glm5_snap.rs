@@ -66,16 +66,12 @@ pub(super) fn shape(m: &Glm5Model) -> Arc<Shape> {
 }
 
 impl Shape {
-    /// The lengths of an MLA state of `rows` positions: latents, rotary keys, indexer keys and
-    /// the incomplete pool's keys (and as many gate logits).
-    fn mla_lens(&self, rows: usize, keys: bool, pooled: bool) -> Option<[usize; 4]> {
-        let (lat, dr) = (rows.checked_mul(self.lat)?, rows.checked_mul(self.dr)?);
-        let (k, pend) = match (keys, pooled) {
-            (false, _) => (0, 0),
-            (true, false) => (rows.checked_mul(self.d)?, 0),
-            (true, true) => ((rows / self.pool) * self.d, (rows % self.pool) * self.d),
-        };
-        Some([lat, dr, k, pend])
+    /// The stored position count can exceed the rows we retained from
+    /// a longer snapshot. Use the model's widths for truncation.
+    pub(super) fn truncate_mla(&self, m: &mut MlaState, pos: usize) {
+        m.lat.truncate(pos * self.lat);
+        m.rot.truncate(pos * self.dr);
+        m.keys.truncate(pos * self.d);
     }
 }
 
@@ -95,17 +91,18 @@ fn write_mla<W: std::io::Write>(w: &mut SnapWriter<W>, p: &str, st: &MlaState, k
 }
 
 fn read_mla(r: &mut SnapReader, p: &str, sh: &Shape, rows: usize, keys: bool, pooled: bool) -> Result<MlaState> {
-    let [lat, dr, k, pend] = sh.mla_lens(rows, keys, pooled).context("snapshot: GLM cache size")?;
     let mut st = MlaState {
-        lat: r.f32s(&format!("{p}.k"), lat)?,
-        rot: r.f32s(&format!("{p}.kr"), dr)?,
+        lat: r.rows(&format!("{p}.k"), rows, sh.lat)?,
+        rot: r.rows(&format!("{p}.kr"), rows, sh.dr)?,
         ..Default::default()
     };
     if keys {
-        st.keys = r.f32s(&format!("{p}.idx"), k)?;
+        let count = if pooled { rows / sh.pool } else { rows };
+        st.keys = r.rows(&format!("{p}.idx"), count, sh.d)?;
         if pooled {
-            st.pend_k = r.f32s(&format!("{p}.pk"), pend)?;
-            st.pend_g = r.f32s(&format!("{p}.pg"), pend)?;
+            // Only the full session can be restored for pooled models.
+            st.pend_k = r.rows(&format!("{p}.pk"), rows % sh.pool, sh.d)?;
+            st.pend_g = r.rows(&format!("{p}.pg"), rows % sh.pool, sh.d)?;
         }
     }
     Ok(st)
@@ -186,7 +183,7 @@ impl SessionState for Glm5Session {
                 bail!("snapshot: the MTP layer's state does not match the session");
             }
             let st = read_mla(r, "glm.mtp", &sh, rows, true, sh.mtp_pooled)?;
-            let hid = r.f32s("glm.mtp.hid", hid.checked_mul(sh.h).context("snapshot: MTP size")?)?;
+            let hid = r.rows("glm.mtp.hid", hid, sh.h)?;
             let ms = self.mtp.as_mut().expect("checked above");
             ms.st = st;
             ms.rows = rows;
@@ -278,6 +275,20 @@ mod tests {
                 assert_eq!(bits(&x), bits(&y), "{name}: after the restore");
             }
             if b.truncatable() {
+                let mut full = m.new_session();
+                let mut cut = m.new_session();
+                for (sess, n) in [(&mut full, 41), (&mut cut, 17)] {
+                    let mut rd = SnapReader::open(&path).unwrap();
+                    rd.keep_prefix(n);
+                    sess.read_state(&mut rd).unwrap();
+                    rd.finish().unwrap();
+                    assert!(sess.truncate(17));
+                }
+                assert_eq!(
+                    bits(&m.forward(&mut full, &t[17..22])),
+                    bits(&m.forward(&mut cut, &t[17..22])),
+                    "{name}: prefix restore"
+                );
                 assert!(a.truncate(44) && b.truncate(44));
                 let (x, y) = (m.forward(&mut a, &t[44..53]), m.forward(&mut b, &t[44..53]));
                 assert_eq!(bits(&x), bits(&y), "{name}: going back after the restore");

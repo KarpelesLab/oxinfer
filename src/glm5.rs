@@ -847,13 +847,9 @@ impl Glm5Session {
         if !ok {
             return false;
         }
-        let n = self.pos;
         for l in &mut self.layers {
             if let LayerState::Mla(m) = l {
-                for v in [&mut m.lat, &mut m.rot, &mut m.keys] {
-                    let w = v.len() / n;
-                    v.truncate(pos * w);
-                }
+                self.shape.truncate_mla(m, pos);
             }
         }
         if let Some(ms) = &mut self.mtp {

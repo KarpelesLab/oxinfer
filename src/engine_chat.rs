@@ -886,12 +886,15 @@ impl Engine {
         if let Some((st, n)) = lent {
             self.flush_prompt_cache_logged();
             let t0 = Instant::now();
-            match self.read_snapshot_bytes(st.bytes.clone()) {
+            match self.read_snapshot_bytes(
+                st.bytes.clone(),
+                Some(CachedPrefix {
+                    tokens: &ids[..n],
+                    media: &media.marks,
+                }),
+            ) {
                 Ok(len) => {
-                    if len > n {
-                        self.lm.truncate_to(n);
-                        self.truncate_history(n);
-                    }
+                    debug_assert_eq!(len, n);
                     skip = n;
                     restored = n;
                     self.stats.restore_secs = t0.elapsed().as_secs_f64();
@@ -913,15 +916,18 @@ impl Engine {
         } else if let Some((path, n)) = stored {
             self.flush_prompt_cache_logged();
             let t0 = Instant::now();
-            match self.read_snapshot(&path) {
+            match self.read_snapshot(
+                &path,
+                Some(CachedPrefix {
+                    tokens: &ids[..n],
+                    media: &media.marks,
+                }),
+            ) {
                 Ok(len) => {
                     if let Some(pc) = &mut self.pcache {
                         pc.touch(&path);
                     }
-                    if len > n {
-                        self.lm.truncate_to(n);
-                        self.truncate_history(n);
-                    }
+                    debug_assert_eq!(len, n);
                     skip = n;
                     restored = n;
                     self.stats.restore_secs = t0.elapsed().as_secs_f64();

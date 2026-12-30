@@ -531,6 +531,14 @@ pub struct EngineOptions {
 /// address of each message's attachments, and the default system prompt.
 type EarlierTurns = (bool, Vec<(usize, String)>, Option<String>);
 
+/// The prefix chosen at lookup. A different process might have replaced
+/// the cache file between inspecting the index and opening the snapshot.
+#[derive(Clone, Copy)]
+struct CachedPrefix<'a> {
+    tokens: &'a [u32],
+    media: &'a [(usize, u64)],
+}
+
 /// Default of [`EngineOptions::prompt_checkpoints`].
 pub const DEFAULT_PROMPT_CHECKPOINTS: usize = 2;
 
@@ -4415,7 +4423,7 @@ impl Engine {
     /// tokens restored. Remove any active interventions before loading.
     pub fn load_session(&mut self, path: &Path) -> Result<usize> {
         let _run = run_lock();
-        self.read_snapshot(path)
+        self.read_snapshot(path, None)
     }
 
     /// Stores the conversation waiting for the prompt cache (see
@@ -4490,6 +4498,9 @@ impl Engine {
             bail!("the tokens in the cache are not known (a turn failed?)");
         }
         let mut w = crate::snapshot::SnapWriter::new(f)?;
+        if self.lm.truncatable() {
+            w.index_prefixes();
+        }
         w.u32s("tokens", toks)?;
         self.lm.write_state(&mut w)?;
         let meta = serde_json::json!({
@@ -4510,7 +4521,7 @@ impl Engine {
     }
 
     /// Replaces the session with a snapshot's (on failure the conversation starts over).
-    fn read_snapshot(&mut self, path: &Path) -> Result<usize> {
+    fn read_snapshot(&mut self, path: &Path, prefix: Option<CachedPrefix<'_>>) -> Result<usize> {
         if !self.lm.snapshots() {
             bail!("session snapshots are not supported for this model");
         }
@@ -4518,12 +4529,12 @@ impl Engine {
             bail!("cannot load a session while interventions are active");
         }
         let r = crate::snapshot::SnapReader::open(path)?;
-        self.read_snapshot_from(r, &path.display().to_string())
+        self.read_snapshot_from(r, &path.display().to_string(), prefix)
     }
 
     /// [`Engine::read_snapshot`] of a state another session of the model kept in memory
     /// ([`crate::prompt_share`]).
-    pub(crate) fn read_snapshot_bytes(&mut self, bytes: Arc<[u8]>) -> Result<usize> {
+    fn read_snapshot_bytes(&mut self, bytes: Arc<[u8]>, prefix: Option<CachedPrefix<'_>>) -> Result<usize> {
         if !self.lm.snapshots() {
             bail!("session snapshots are not supported for this model");
         }
@@ -4531,7 +4542,7 @@ impl Engine {
             bail!("cannot load a session while interventions are active");
         }
         let r = crate::snapshot::SnapReader::from_bytes(bytes)?;
-        self.read_snapshot_from(r, "a state kept in memory")
+        self.read_snapshot_from(r, "a state kept in memory", prefix)
     }
 
     /// The session's snapshot in memory, as [`Engine::save_session`] writes it to a file.
@@ -4541,7 +4552,7 @@ impl Engine {
         Ok(out)
     }
 
-    fn read_snapshot_from(&mut self, mut r: crate::snapshot::SnapReader, from: &str) -> Result<usize> {
+    fn read_snapshot_from(&mut self, mut r: crate::snapshot::SnapReader, from: &str, prefix: Option<CachedPrefix<'_>>) -> Result<usize> {
         if r.meta()["model"].as_str() != Some(self.fingerprint.as_str()) {
             bail!(
                 "{from}: the snapshot is of another model or other options ({})",
@@ -4549,6 +4560,15 @@ impl Engine {
             );
         }
         let n = r.meta()["tokens"].as_u64().context("snapshot: no token count")? as usize;
+        // An explicit load always restores the whole file. Only a cache
+        // lookup on a truncatable model can discard rows of a longer state.
+        let keep = prefix.map_or(n, |p| p.tokens.len());
+        if keep > n || (keep < n && !self.lm.truncatable()) {
+            bail!("{from}: cannot reuse {keep} tokens of a {n}-token snapshot");
+        }
+        if keep < n {
+            r.keep_prefix(keep);
+        }
         let turns = r.meta()["turns"].as_u64().unwrap_or(1) as usize;
         // (Each turn holds tokens: the count is added to and must stay below the tokens'.)
         if turns > n.saturating_add(1) {
@@ -4566,9 +4586,12 @@ impl Engine {
         // states. A failed restore below still drops all of the partially read buffers.
         self.start_over();
         let res = (|| -> Result<Vec<u32>> {
-            let toks = r.u32s("tokens", n)?;
+            let mut toks = r.u32s("tokens", n)?;
             if toks.len() != n {
                 bail!("snapshot: token count mismatch");
+            }
+            if prefix.is_some_and(|p| !toks.starts_with(p.tokens) || crate::snapshot::media_agree(&media, p.media, keep) != keep) {
+                bail!("snapshot: cached tokens changed since lookup");
             }
             self.lm.read_state(&mut r)?;
             // Half or q8 rows into caches of another kind: not the rows this session computes
@@ -4586,6 +4609,12 @@ impl Engine {
                 bail!("snapshot: the state holds {} positions, not {n}", self.lm.context_len());
             }
             r.finish()?;
+            // read_state validated all stored dimensions. Finalize the
+            // positions and any non-KV state before exposing this session.
+            if keep < n {
+                self.lm.truncate_to(keep);
+                toks.truncate(keep);
+            }
             Ok(toks)
         })();
         match res {
@@ -4603,8 +4632,12 @@ impl Engine {
                 self.chat_ids = Some(toks);
                 self.turns = turns;
                 self.unfed = unfed;
+                if keep < n {
+                    self.truncate_history(keep);
+                    self.unfed = None;
+                }
                 self.install_iv();
-                Ok(n)
+                Ok(keep)
             }
             Err(e) => {
                 self.reset();
@@ -10220,10 +10253,26 @@ mod tests {
             // Loading again must clear any later state. A failed read clears it too.
             b.load_session(&path).unwrap();
             assert!(steps(&want) == steps(&next(&mut b)), "{name}: second restore");
+            // A replaced entry must still match the selected tokens and attachments.
+            let mut other = saved.clone();
+            other[0] ^= 1;
+            for prefix in [
+                CachedPrefix {
+                    tokens: &other,
+                    media: &[],
+                },
+                CachedPrefix {
+                    tokens: &saved,
+                    media: &[(0, 1)],
+                },
+            ] {
+                assert!(b.read_snapshot(&path, Some(prefix)).is_err());
+                assert_eq!(b.context_len(), 0);
+            }
             let mut bytes = std::fs::read(&path).unwrap();
             let i = bytes.len() / 2;
             bytes[i] ^= 1;
-            assert!(b.read_snapshot_bytes(bytes.into()).is_err());
+            assert!(b.read_snapshot_bytes(bytes.into(), None).is_err());
             assert_eq!(b.context_len(), 0);
             std::fs::remove_dir_all(&dir).ok();
         }

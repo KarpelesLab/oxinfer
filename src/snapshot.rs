@@ -32,6 +32,11 @@ pub const EXT: &str = "oxsnap";
 /// Largest footer accepted (it holds names and offsets only).
 const MAX_FOOTER: u64 = 16 << 20;
 
+/// Optional checkpoints of the running checksum, keyed by section number.
+/// The interval is part of the footer field name. Older readers ignore it.
+const PAGE: usize = 256 << 10;
+const INDEX: &str = "prefix_256k";
+
 /// A checksum over 8-byte words in four independent lanes (fast enough not to slow a read from
 /// memory; it detects torn or corrupted files, it is not a cryptographic hash).
 #[derive(Clone)]
@@ -280,6 +285,10 @@ pub struct SnapWriter<W: Write> {
     off: u64,
     sum: Checksum,
     sections: Vec<Section>,
+    /// For each large section, the checksum after each full page
+    /// and the four lanes after the entire section. The ordinary file
+    /// checksum covers this table along with the rest of the footer.
+    index: Option<std::collections::BTreeMap<usize, Vec<u64>>>,
     /// KV caches written by [`write_kv`]: half ones, f32 ones, q8 ones (the footer's `kv`).
     kv: (usize, usize, usize),
 }
@@ -295,7 +304,13 @@ impl<W: Write> SnapWriter<W> {
             sum,
             sections: Vec::new(),
             kv: (0, 0, 0),
+            index: None,
         })
+    }
+
+    /// Permit prompt-cache readers to seek over unused KV rows.
+    pub(crate) fn index_prefixes(&mut self) {
+        self.index = Some(Default::default());
     }
 
     fn put<T: Copy>(&mut self, name: &str, kind: Kind, v: &[T]) -> Result<()> {
@@ -303,7 +318,22 @@ impl<W: Write> SnapWriter<W> {
             bail!("snapshot: section {name} written twice");
         }
         let b = as_bytes(v);
-        self.sum.update(&b);
+        if let Some(index) = &mut self.index
+            && b.len() > PAGE
+            && matches!(kind, Kind::F32 | Kind::U16 | Kind::I8)
+        {
+            let mut marks = Vec::with_capacity(b.len() / PAGE + 4);
+            let (pages, tail) = b.as_chunks::<PAGE>();
+            for page in pages {
+                self.sum.update(page);
+                marks.push(self.sum.finish());
+            }
+            self.sum.update(tail);
+            marks.extend(self.sum.lanes);
+            index.insert(self.sections.len(), marks);
+        } else {
+            self.sum.update(&b);
+        }
         self.w.write_all(&b)?;
         self.sections.push(Section {
             name: name.to_string(),
@@ -352,7 +382,19 @@ impl<W: Write> SnapWriter<W> {
         if let Some(kv) = kv_precision(self.kv) {
             meta["kv"] = json!(kv);
         }
-        let footer = serde_json::to_vec(&meta)?;
+        if let Some(index) = self.index.filter(|i| !i.is_empty()) {
+            meta[INDEX] = json!(index);
+        }
+        let mut footer = serde_json::to_vec(&meta)?;
+        if footer.len() as u64 > MAX_FOOTER {
+            if let Some(obj) = meta.as_object_mut() {
+                obj.remove(INDEX);
+            }
+            footer = serde_json::to_vec(&meta)?;
+            if footer.len() as u64 > MAX_FOOTER {
+                bail!("snapshot: footer too large");
+            }
+        }
         self.sum.update(&footer);
         let len = footer.len() as u64;
         self.sum.update(&len.to_le_bytes());
@@ -380,6 +422,9 @@ pub struct SnapReader {
     footer: Vec<u8>,
     expect: u64,
     data_end: u64,
+    /// Only the prompt cache sets this, for sessions it can truncate.
+    keep: Option<usize>,
+    scratch: Vec<u8>,
     /// KV caches [`read_kv`] widened (half rows into an f32 cache).
     widened: usize,
 }
@@ -462,6 +507,8 @@ impl SnapReader {
             expect,
             data_end,
             widened: 0,
+            keep: None,
+            scratch: Vec::new(),
         })
     }
 
@@ -519,14 +566,93 @@ impl SnapReader {
         usize::try_from(s.count).context("snapshot: section size")
     }
 
+    /// Read at most this many rows from position-indexed sections.
+    /// The caller truncates the model's position and all other state
+    /// to the same length before using the session.
+    pub(crate) fn keep_prefix(&mut self, len: usize) {
+        self.keep = Some(len);
+    }
+
+    fn retained(&self, rows: usize) -> usize {
+        self.keep.map_or(rows, |n| n.min(rows))
+    }
+
+    /// Consume unneeded bytes of a section after reading its prefix.
+    /// Check the prefix through the next complete page before seeking.
+    /// The four saved lanes cover complete 32-byte blocks of the file.
+    /// Read its partial last block normally to start the next section
+    /// with the same checksum state as a full restore.
+    fn skip_suffix(&mut self, section: usize, used: usize, bytes: u64) -> Result<()> {
+        let used = used as u64;
+        let page = PAGE as u64;
+        let pages = used.div_ceil(page);
+        let boundary = pages * page;
+        let marks = self
+            .meta
+            .get(INDEX)
+            .and_then(|index| index.get(section.to_string()))
+            .and_then(Value::as_array);
+        if used > 0
+            && bytes.saturating_sub(boundary) >= 32
+            && let Some(marks) = marks
+        {
+            let n = usize::try_from(bytes / page)?;
+            if marks.len() != n + 4 {
+                bail!("snapshot: invalid prefix index");
+            }
+            let mut lanes = [0u64; 4];
+            for (lane, mark) in lanes.iter_mut().zip(&marks[n..]) {
+                *lane = mark.as_u64().context("snapshot: invalid checksum lane")?;
+            }
+            let expected = marks[pages as usize - 1].as_u64().context("snapshot: invalid prefix checksum")?;
+            self.consume(boundary - used)?;
+            if self.sum.finish() != expected {
+                bail!("snapshot: prefix checksum mismatch (corrupted file)");
+            }
+            let end = self.sections[section].offset + bytes;
+            let aligned = end & !31;
+            self.f.seek(SeekFrom::Start(aligned))?;
+            self.sum.lanes = lanes;
+            self.sum.tail.clear();
+            self.sum.len = aligned;
+            self.consume(end - aligned)
+        } else {
+            // Legacy snapshots retain full checksum validation. Use only
+            // one page of temporary memory even for a very long suffix.
+            self.consume(bytes - used)
+        }
+    }
+
+    fn consume(&mut self, mut bytes: u64) -> Result<()> {
+        while bytes != 0 {
+            let len = bytes.min(PAGE as u64) as usize;
+            if self.scratch.len() < len {
+                self.scratch.resize(len, 0);
+            }
+            self.f.read_exact(&mut self.scratch[..len])?;
+            self.sum.update(&self.scratch[..len]);
+            bytes -= len as u64;
+        }
+        Ok(())
+    }
+
     /// Read a checked section straight into the session's storage. Verify its checksum
     /// over the stored bytes, before any byte swaps.
     fn read_values<T: Copy>(&mut self, name: &str, out: &mut [T]) -> Result<()> {
+        let section = self.next;
+        let s = &self.sections[section];
+        let bytes = s.count * s.kind.size();
+        if std::mem::size_of_val(out) as u64 > bytes {
+            bail!("snapshot: output larger than section {name}");
+        }
         self.next += 1;
         // SAFETY: only plain numeric slices, without padding and with every bit pattern valid.
         let raw = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, std::mem::size_of_val(out)) };
         self.f.read_exact(raw).with_context(|| format!("snapshot: section {name}"))?;
         self.sum.update(raw);
+        if (raw.len() as u64) < bytes {
+            self.skip_suffix(section, raw.len(), bytes)?;
+        }
         if cfg!(target_endian = "big") {
             let sz = std::mem::size_of::<T>();
             for c in raw.chunks_mut(sz) {
@@ -549,7 +675,15 @@ impl SnapReader {
     }
     /// A cache with a row of `width` floats per position.
     pub(crate) fn rows(&mut self, name: &str, pos: usize, width: usize) -> Result<Vec<f32>> {
-        self.f32s(name, pos.checked_mul(width).context("snapshot: cache row count overflow")?)
+        let total = pos.checked_mul(width).context("snapshot: cache row count overflow")?;
+        self.prefix(name, Kind::F32, total, self.retained(pos) * width)
+    }
+
+    fn prefix<T: Copy + Default>(&mut self, name: &str, kind: Kind, total: usize, kept: usize) -> Result<Vec<T>> {
+        self.check(self.next, name, kind, Some(total as u64), 0)?;
+        let mut out = vec![T::default(); kept];
+        self.read_values(name, &mut out)?;
+        Ok(out)
     }
     /// The next section into `out` (exactly its length).
     pub fn f32s_into(&mut self, name: &str, out: &mut [f32]) -> Result<()> {
@@ -692,6 +826,8 @@ pub(crate) fn read_kv(r: &mut SnapReader, name: &str, c: &mut crate::model::Laye
     } else {
         (KvFmt::F32, "", Kind::F32, n)
     };
+    let stored = len;
+    let len = r.retained(stored);
     let (key, value) = (format!("{name}.k{suffix}"), format!("{name}.v{suffix}"));
     if fmt == c.fmt() {
         // Validate both sections before sizing the cache from the stored position count.
@@ -712,15 +848,17 @@ pub(crate) fn read_kv(r: &mut SnapReader, name: &str, c: &mut crate::model::Laye
             }
         }
     } else if fmt == KvFmt::Q8 {
-        let k = r.i8s(&key, count)?;
-        let v = r.i8s(&value, count)?;
+        let nb = len * c.n_kv * crate::kv_q8::row_bytes(c.hd);
+        let k = r.prefix(&key, Kind::I8, count, nb)?;
+        let v = r.prefix(&value, Kind::I8, count, nb)?;
         r.widened += 1;
         // SAFETY: int8 as bytes, the same size and alignment.
         let u8s = |b: &[i8]| -> &[u8] { unsafe { std::slice::from_raw_parts(b.as_ptr() as *const u8, b.len()) } };
         c.push_q8(u8s(&k), u8s(&v), len);
     } else if fmt == KvFmt::F16 {
-        let k = r.u16s(&key, n)?;
-        let v = r.u16s(&value, n)?;
+        let kept = len * c.n_kv * c.hd;
+        let k: Vec<u16> = r.prefix(&key, Kind::U16, n, kept)?;
+        let v: Vec<u16> = r.prefix(&value, Kind::U16, n, kept)?;
         r.widened += 1;
         c.push_f16(
             half::slice::HalfBitsSliceExt::reinterpret_cast(&k[..]),
@@ -728,14 +866,13 @@ pub(crate) fn read_kv(r: &mut SnapReader, name: &str, c: &mut crate::model::Laye
             len,
         );
     } else {
-        let k = r.f32s(&key, n)?;
-        let v = r.f32s(&value, n)?;
+        let k = r.rows(&key, stored, c.n_kv * c.hd)?;
+        let v = r.rows(&value, stored, c.n_kv * c.hd)?;
         c.push(&k, &v, len);
     }
     if r.next_is(&format!("{name}.aux_dim")) {
         let d = r.u64s_exact(&format!("{name}.aux_dim"), 1)?[0] as usize;
-        let n = len.checked_mul(d).context("snapshot: aux size")?;
-        let a = r.f32s(&format!("{name}.aux"), n)?;
+        let a = r.rows(&format!("{name}.aux"), stored, d)?;
         c.aux_push(&a, d);
     }
     Ok(())
@@ -1243,6 +1380,93 @@ mod tests {
         let d = crate::testdir::path(&format!("snap-{name}"));
         let _ = std::fs::remove_dir_all(&d);
         d
+    }
+
+    #[test]
+    fn snapshot_prefix_checks_the_used_pages_and_footer() {
+        // A section starting and ending inside a checksum block, followed
+        // by another seek and a small ordinary section.
+        let rows = PAGE + 19;
+        let data: Vec<f32> = (0..rows).map(|i| i as f32).collect();
+        for indexed in [false, true] {
+            let mut w = SnapWriter::new(Vec::new()).unwrap();
+            if indexed {
+                w.index_prefixes();
+            }
+            w.u32s("head", &[1, 2, 3]).unwrap();
+            w.f32s("a", &data).unwrap();
+            w.f32s("b", &data).unwrap();
+            w.u64s("tail", &[7]).unwrap();
+            let (bytes, _) = w.finish(json!({"model": "sample"})).unwrap();
+            let read = |b: &[u8], keep: usize| -> Result<()> {
+                let mut r = SnapReader::from_bytes(b.into())?;
+                r.keep_prefix(keep);
+                assert_eq!(r.u32s("head", 3)?, [1, 2, 3]);
+                let a = r.rows("a", rows, 1)?;
+                let b = r.rows("b", rows, 1)?;
+                let tail = r.u64s_exact("tail", 1)?;
+                r.finish()?;
+                assert_eq!(a, &data[..keep]);
+                assert_eq!(b, &data[..keep]);
+                assert_eq!(tail, [7]);
+                Ok(())
+            };
+            for keep in [0, 1, PAGE / 4, PAGE / 4 + 1, rows - 1, rows] {
+                read(&bytes, keep).unwrap();
+            }
+            let mut broken = bytes.clone();
+            broken[22] ^= 1;
+            assert!(read(&broken, 8).is_err());
+            let mut broken = bytes.clone();
+            let i = broken.windows(6).position(|b| b == b"sample").unwrap();
+            broken[i] = b't';
+            assert!(read(&broken, 8).is_err());
+            let mut broken = bytes;
+            // A full restore must still detect corruption in a discarded
+            // portion. Only an indexed prefix restore skips this page.
+            broken[PAGE * 2] ^= 1;
+            assert_eq!(read(&broken, 8).is_ok(), indexed);
+            let mut r = SnapReader::from_bytes(broken.into()).unwrap();
+            r.u32s("head", 3).unwrap();
+            r.rows("a", rows, 1).unwrap();
+            r.rows("b", rows, 1).unwrap();
+            r.u64s_exact("tail", 1).unwrap();
+            assert!(r.finish().is_err());
+        }
+    }
+
+    #[test]
+    fn snapshot_prefix_matches_truncation_for_all_kv_formats() {
+        use crate::model::{KvFmt, LayerCache};
+        let n = 4099;
+        let src: Vec<f32> = (0..n * 128).map(|i| (i % 127) as f32 * 0.03 - 2.0).collect();
+        let bytes = |c: &LayerCache| {
+            let mut w = SnapWriter::new(Vec::new()).unwrap();
+            w.index_prefixes();
+            write_kv(&mut w, "kv", c).unwrap();
+            w.finish(json!({})).unwrap().0
+        };
+        for from in [KvFmt::F32, KvFmt::F16, KvFmt::Q8] {
+            let mut c = LayerCache::new_fmt(2, 64, from);
+            c.push(&src, &src, n);
+            let stored: std::sync::Arc<[u8]> = bytes(&c).into();
+            for to in [KvFmt::F32, KvFmt::F16, KvFmt::Q8] {
+                let mut whole = LayerCache::new_fmt(2, 64, to);
+                let mut prefix = LayerCache::new_fmt(2, 64, to);
+                let restore = |out: &mut LayerCache, keep: usize| {
+                    let mut r = SnapReader::from_bytes(stored.clone()).unwrap();
+                    r.keep_prefix(keep);
+                    read_kv(&mut r, "kv", out, n).unwrap();
+                    r.finish().unwrap();
+                };
+                restore(&mut whole, n);
+                whole.truncate(137);
+                restore(&mut prefix, 137);
+                assert_eq!(prefix.len, 137);
+                assert!(prefix.heap_bytes() < whole.heap_bytes());
+                assert_eq!(bytes(&prefix), bytes(&whole));
+            }
+        }
     }
 
     #[test]
