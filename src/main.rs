@@ -2987,7 +2987,7 @@ fn run(mut args: Args) -> Result<()> {
         "qwen3" | "qwen3_moe" | "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text" | "qwen3_6" | "qwen3_8" | "qwen2"
         | "qwen2_5_vl" | "qwen3_vl" | "lfm3" | "lfm3_omni" => generate(args, run_qwen),
         // Qwen4-Exp and Qwen4.
-        mt if oxinfer::qwen4exp::is_model_type(mt) => run_qwen(args),
+        mt if oxinfer::qwen4exp::is_model_type(mt) => generate(args, run_qwen),
         // The CLI also accepts base models without the chat template the engine requires.
         "llama" if !chat::Llama3Chat::matches_model(&args.model) => run_qwen(args),
         "granite" if !chat::GraniteChat::matches_model(&args.model) => run_qwen(args),

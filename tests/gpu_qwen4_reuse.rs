@@ -220,6 +220,21 @@ fn a_qwen4_reply_does_not_depend_on_what_its_session_held() {
             assert_eq!(r.stats.cached_tokens, 0);
             (steps(&r), r.stats.prompt_tokens)
         };
+        // Restore over an active device slot. Both the n-gram and indexer states
+        // must replace the ones used by the other conversation, including MTP's.
+        if chunk == "48" {
+            let mut a = load();
+            a.chat(&request, &mut quiet).unwrap();
+            let path = dir.join("state.oxsnap");
+            a.save_session(&path).unwrap();
+            let mut b = load();
+            b.chat(&ask("Other libraries?"), &mut quiet).unwrap();
+            b.load_session(&path).unwrap();
+            let next = |e: &mut Engine| steps(&e.complete(" Another?", &mut quiet).unwrap());
+            let want = next(&mut a);
+            assert!(!want.is_empty() && next(&mut b) == want, "{name}: restored session");
+            std::fs::remove_file(path).unwrap();
+        }
         // Two sessions that held nothing agree: a difference below is then what a session
         // kept, not the device's own or the lengths of the rounds.
         assert!(

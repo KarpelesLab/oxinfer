@@ -1987,15 +1987,15 @@ impl MtpDecoder<'_> {
 impl MtpDecoder<'_> {
     pub fn write_state<W: std::io::Write>(&self, w: &mut crate::snapshot::SnapWriter<W>) -> Result<()> {
         use crate::snapshot::SessionState;
-        if self.msess.idx.is_some() {
-            bail!("session snapshots are not supported for Qwen4-Exp models");
-        }
         if self.stale.is_some() || self.off {
             bail!("Qwen MTP: no snapshot right after a plain turn or a prompt row (the layer has not seen their tokens)");
         }
         self.sess.write_state(w)?;
         w.u64s("mtp.len", &[self.msess.len() as u64])?;
         crate::snapshot::write_kv(w, "mtp.kv", &self.msess.kv)?;
+        if let Some(idx) = &self.msess.idx {
+            idx.write_state(w, "mtp.idx")?;
+        }
         let pt = if self.next.is_some() {
             &self.pend_t[..self.pend_t.len().saturating_sub(1)]
         } else {
@@ -2016,17 +2016,23 @@ impl MtpDecoder<'_> {
         use crate::snapshot::SessionState;
         self.sess.read_state(r)?;
         let n = self.sess.pos;
-        let ml = r.u64s_exact("mtp.len", 1)?[0] as usize;
+        let ml = usize::try_from(r.u64s_exact("mtp.len", 1)?[0])?;
         if ml > n {
             bail!("snapshot: the MTP cache is longer than the session");
         }
         crate::snapshot::read_kv(r, "mtp.kv", &mut self.msess.kv, ml)?;
+        if let Some(idx) = &mut self.msess.idx {
+            idx.read_state(r, "mtp.idx", ml, self.msess.ratio)?;
+        }
         let rows = n - ml;
         let pt = r.u32s("mtp.pend_t", rows)?;
         if pt.len() + 1 != rows.max(1) || (rows == 0 && !pt.is_empty()) {
             bail!("snapshot: bad MTP pending rows");
         }
-        self.pend_h = r.f32s("mtp.pend_h", rows * self.model.mtp_width())?;
+        let values = rows
+            .checked_mul(self.model.mtp_width())
+            .context("snapshot: MTP hidden state size")?;
+        self.pend_h = r.f32s("mtp.pend_h", values)?;
         self.pend_groups.clear();
         if r.next_is("mtp.pend_groups") {
             let g = r.u64s("mtp.pend_groups", pt.len())?;

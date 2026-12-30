@@ -5118,12 +5118,12 @@ impl crate::dspark::CheckpointTarget for QwenModel<'_> {
 /// Snapshots ([`crate::snapshot`]): the position, the vision spans, the attention layers' KV
 /// caches and the Gated DeltaNet layers' recurrent and convolution states (copied into the
 /// session's own page-aligned buffers, which GPU decoding uses in place). A restored session
-/// cannot rewind to before the restore point. Qwen4-Exp sessions and explicit positions are not
-/// supported.
+/// cannot rewind to before the restore point. Qwen4 also keeps its indexer keys, n-gram
+/// contexts and convolution history. Explicit positions are unsupported.
 impl crate::snapshot::SessionState for QwenSession {
     fn write_state<W: std::io::Write>(&self, w: &mut crate::snapshot::SnapWriter<W>) -> Result<()> {
-        if self.exp.is_some() || self.positions.is_some() {
-            bail!("session snapshots are not supported for Qwen4-Exp models or explicit positions");
+        if self.positions.is_some() {
+            bail!("session snapshots are not supported for explicit positions");
         }
         if self.split.is_some() {
             bail!("session snapshots are not supported for a model split across two machines");
@@ -5142,16 +5142,16 @@ impl crate::snapshot::SessionState for QwenSession {
                 w.f32s(&format!("qwen.gdn.{l}.conv"), &g.conv)?;
             }
         }
+        if let Some(exp) = &self.exp {
+            exp.write_state(w)?;
+        }
         Ok(())
     }
     fn read_state(&mut self, r: &mut crate::snapshot::SnapReader) -> Result<()> {
-        if self.exp.is_some() {
-            bail!("session snapshots are not supported for Qwen4-Exp models");
-        }
         if self.split.is_some() {
             bail!("session snapshots are not supported for a model split across two machines");
         }
-        let pos = r.u64s_exact("qwen.pos", 1)?[0] as usize;
+        let pos = usize::try_from(r.u64s_exact("qwen.pos", 1)?[0])?;
         let spans = r.u64s("qwen.spans", 3 << 20)?;
         if spans.len() % 3 != 0 {
             bail!("snapshot: bad vision spans");
@@ -5177,6 +5177,9 @@ impl crate::snapshot::SessionState for QwenSession {
                 r.f32s_into(&format!("qwen.gdn.{l}.s"), &mut g.s)?;
                 r.f32s_into(&format!("qwen.gdn.{l}.conv"), &mut g.conv)?;
             }
+        }
+        if let Some(exp) = &mut self.exp {
+            exp.read_state(r, pos)?;
         }
         self.rec_span = None;
         self.gpu_rec = None;

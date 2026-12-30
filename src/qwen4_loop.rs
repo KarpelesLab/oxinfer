@@ -171,6 +171,8 @@ pub struct LoopAdapter {
     /// [`blend`] coefficients (`[0 | 1]`).
     pub(crate) cd: Option<(f32, bool, Vec<f32>)>,
     pub source: PathBuf,
+    /// Metadata and weights the model's session fingerprint must distinguish.
+    pub(crate) snapshot_asset: (Option<u64>, Vec<u64>),
 }
 
 fn f32_lin(w: &[f32], n_out: usize, n_in: usize) -> Result<Lin<'static>> {
@@ -191,8 +193,8 @@ impl LoopAdapter {
     /// model of `cfg`, folded for the depth of `opts`.
     pub fn load(path: &Path, cfg: &QwenConfig, opts: &LoopOptions) -> Result<Self> {
         let meta_path = path.with_extension("json");
-        let meta: serde_json::Value = serde_json::from_slice(&std::fs::read(&meta_path).with_context(|| meta_path.display().to_string())?)
-            .with_context(|| meta_path.display().to_string())?;
+        let bytes = std::fs::read(&meta_path).with_context(|| meta_path.display().to_string())?;
+        let meta: serde_json::Value = serde_json::from_slice(&bytes).with_context(|| meta_path.display().to_string())?;
         if meta["format"].as_str() != Some("looped-qwen4-exp-v1") {
             bail!(
                 "{}: format {:?}, expected \"looped-qwen4-exp-v1\" (the canonical {CKPT})",
@@ -385,6 +387,7 @@ impl LoopAdapter {
             passes,
             cd,
             source: path.to_path_buf(),
+            snapshot_asset: (Some(crate::snapshot::hash_fast(&bytes)), files.snapshot_shards()?),
         })
     }
 

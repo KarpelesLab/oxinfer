@@ -395,11 +395,11 @@ pub struct EngineOptions {
     /// [`crate::snapshot::default_dir`], the native default, empty or `none` to disable).
     /// If the default directory is unavailable, generation continues without disk caching.
     /// Families: Gemma 4 / 3, Qwen
-    /// (Qwen3, Qwen3.5 / 3.6 / 3.8 dense and MoE, Qwen2.5-VL), Llama 3, with or without their
+    /// (Qwen3, Qwen3.5 / 3.6 / 3.8 dense and MoE, Qwen4 and Qwen4-Exp, Qwen2.5-VL), Llama 3, with or without their
     /// DSpark / MTP drafts, Inkling-2 and DeepSeek V4 / V4.1, with or without their drafts (CPU
     /// and Metal), Nemotron-H, Mistral 5, GLM-5.3, GLM-5.3-Flash and GLM-5.4 (with the MTP layer or a
     /// DFlash-2 draft; not a split model);
-    /// not Mistral Large 4, Qwen4-Exp, Core ML, nor the Gemma 4 assistant drafter's state (none:
+    /// not Mistral Large 4, Core ML, nor the Gemma 4 assistant drafter's state (none:
     /// it keeps no cache). Chats with [`EngineOptions::interventions`] bypass this cache.
     pub prompt_cache: Option<PathBuf>,
     /// Dense Qwen-path models (Qwen3, Qwen3.5 / 3.6 / 3.8, Llama), GLM-5.3 and GLM-5.3-Flash:
@@ -1837,9 +1837,9 @@ impl Lm {
     fn snapshots(&self) -> bool {
         match self {
             Lm::Gemma { .. } | Lm::GemmaDspark { .. } => true,
-            Lm::Qwen { sess, .. } => sess.exp.is_none(),
-            Lm::QwenMtp { dec } => dec.sess.exp.is_none(),
-            Lm::QwenDspark { dec } => dec.sess.exp.is_none(),
+            Lm::Qwen { sess, .. } => sess.split.is_none(),
+            Lm::QwenMtp { .. } => true,
+            Lm::QwenDspark { .. } => true,
             Lm::Inkling2 { model, .. } => model.snapshots(),
             Lm::Inkling2Dspark { dec } => dec.model().snapshots(),
             Lm::DeepSeek4 { .. } | Lm::DeepSeek4Dspark { .. } | Lm::Mistral5 { .. } | Lm::Nemotron { .. } => true,
@@ -3318,7 +3318,10 @@ impl Engine {
                         cd_omega: opts.loop_cd,
                     };
                     model.attach_loop(p, &lo)?;
-                    loop_depth = model.loop_adapter().map(|l| l.depth);
+                    if let Some(lp) = model.loop_adapter() {
+                        loop_depth = Some(lp.depth);
+                        arena.snapshot_assets.push(lp.snapshot_asset.clone());
+                    }
                 }
                 let fmt: &'static (dyn ChatFormat + Sync) = if family == Family::Llama {
                     chat::Llama3Chat::for_model(&dir)
@@ -10116,17 +10119,51 @@ mod tests {
         }
     }
 
+    fn resume_options(name: &str, dir: &Path) -> EngineOptions {
+        let mut o = cpu_options();
+        o.set("lookup", "0").unwrap();
+        o.set("mtp", if name.ends_with("-mtp") { "1" } else { "0" }).unwrap();
+        if name == "qwen4-loop" {
+            let adapter = dir.join("loop").join(crate::qwen4_loop::CKPT);
+            o.set("loop", adapter.to_str().unwrap()).unwrap();
+        }
+        o
+    }
+
+    #[test]
+    fn snapshot_keys_track_the_qwen4_loop_adapter() {
+        let dir = crate::testdir::path("snapshot-loop");
+        write_reuse_model("qwen4-loop", &dir);
+        let o = resume_options("qwen4-loop", &dir);
+        let key = || {
+            Engine::load(dir.to_str().unwrap(), &o)
+                .unwrap()
+                .prompt_cache_fingerprint()
+                .to_owned()
+        };
+        let before = key();
+        assert_eq!(before, key());
+        let path = dir.join("loop").join(crate::qwen4_loop::CKPT);
+        crate::qwen::tiny::write_qwen4_loop(&path, (2, 5), &[2, 4], 0.7).unwrap();
+        let updated = key();
+        assert_ne!(before, updated);
+        let mut weights = std::fs::read(&path).unwrap();
+        *weights.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, weights).unwrap();
+        assert_ne!(updated, key());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Load a generated reply over a session with different states and checkpoints.
     /// Its next raw turn must also feed the pending token of the saved reply.
     #[test]
     fn recurrent_session_snapshots_resume_after_generation() {
-        for name in ["nemotron", "nemotron-cascade3"] {
+        for name in ["nemotron", "nemotron-cascade3", "qwen4", "qwen4-mtp", "qwen4-loop"] {
             let dir = crate::testdir::path(&format!("resume-{name}"));
             write_reuse_model(name, &dir);
             let path = dir.join("generated.oxsnap");
             let load = || {
-                let mut o = cpu_options();
-                o.set("lookup", "0").unwrap();
+                let o = resume_options(name, &dir);
                 let mut e = Engine::load(dir.to_str().unwrap(), &o).unwrap();
                 e.config_mut().max_tokens = 8;
                 e.config_mut().logprobs = Some(32);
@@ -11603,18 +11640,23 @@ mod tests {
     /// question after the same system prompt.
     #[test]
     fn a_reply_does_not_depend_on_the_snapshot_it_starts_from() {
-        for name in ["qwen3", "qwen35", "mistral5", "glimmer", "nemotron", "nemotron-cascade3"] {
+        for name in [
+            "qwen3",
+            "qwen35",
+            "mistral5",
+            "glimmer",
+            "nemotron",
+            "nemotron-cascade3",
+            "qwen4",
+            "qwen4-mtp",
+            "qwen4-loop",
+        ] {
             let dir = crate::testdir::path(&format!("reuse-pc-{name}"));
-            match name {
-                "qwen35" => crate::qwen::tiny::write(&dir, false, false).unwrap(),
-                "mistral5" | "glimmer" | "nemotron" | "nemotron-cascade3" => write_reuse_model(name, &dir),
-                _ => crate::qwen::tiny::write_dense(&dir, false).unwrap(),
-            }
+            write_reuse_model(name, &dir);
             let cache = dir.join("cache");
             let load = |cached: bool| {
-                let mut o = cpu_options();
+                let mut o = resume_options(name, &dir);
                 o.set("prefill_chunk", "8").unwrap();
-                o.set("lookup", "0").unwrap();
                 if cached {
                     o.set("prompt_cache", cache.to_str().unwrap()).unwrap();
                     o.set("prompt_cache_min_tokens", "8").unwrap();

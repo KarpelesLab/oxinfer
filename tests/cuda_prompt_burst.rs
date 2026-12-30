@@ -12,7 +12,7 @@
 //!   on sessions whose caches have copies on the device (not Inkling-2's, which live on the
 //!   device and have no snapshot there: its requests share the rows only).
 //!
-//! The tiny random Qwen3.5 (Gated DeltaNet layers: recurrent states on the device), the tiny
+//! The tiny random Qwen3.5 and Qwen4 (recurrent states on the device), the tiny
 //! Gemma and the tiny Inkling-2 (whose prompts keep a pass of their own for the last token
 //! on a device: its rows give no hidden states). Skipped without an NVIDIA GPU.
 //!
@@ -181,6 +181,9 @@ fn a_burst_on_the_device_matches_alone() {
     oxinfer::qwen::tiny::write(&q, false, false).unwrap();
     burst_matches_alone("qwen3.5", &q, 1 << 30, true);
     burst_matches_alone("qwen3.5", &q, 0, true);
+    let q4 = dir.join("qwen4");
+    oxinfer::qwen::tiny::write_qwen4(&q4, false).unwrap();
+    burst_matches_alone("qwen4", &q4, 1 << 30, true);
     let g = dir.join("gemma");
     oxinfer::cellgemma::tiny::write_tiny_sharp(&g, 3).unwrap();
     burst_matches_alone("gemma", &g, 0, true);

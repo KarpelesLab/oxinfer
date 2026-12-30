@@ -177,11 +177,11 @@ fn qwen4_mtp_keeps_the_prompt_read_under_load() {
     let dir = oxinfer::testdir::path("plain-reuse-q4");
     let _ = std::fs::remove_dir_all(&dir);
     oxinfer::qwen::tiny::write_qwen4(&dir, false).unwrap();
-    // (No snapshots of Qwen4-Exp sessions.)
+    let cache = dir.join("cache");
     keeps_its_prompt(
         "Qwen4 with its MTP layer",
         &|c| engine(&dir, &[("mtp", "1"), ("fast_verify", "0")], c),
-        None,
+        Some(&cache),
     );
     std::fs::remove_dir_all(&dir).ok();
 }

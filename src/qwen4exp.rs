@@ -364,6 +364,23 @@ impl IdxCache {
             pooled_n: 0,
         }
     }
+    /// Keep raw keys too, including those of an incomplete last block. On the next
+    /// pass it may be the first block the host pools for the device.
+    pub(crate) fn write_state<W: std::io::Write>(&self, w: &mut crate::snapshot::SnapWriter<W>, name: &str) -> Result<()> {
+        w.u64s(&format!("{name}.pooled"), &[self.pooled_n as u64])?;
+        crate::snapshot::write_kv(w, name, &self.kv)
+    }
+
+    pub(crate) fn read_state(&mut self, r: &mut crate::snapshot::SnapReader, name: &str, pos: usize, ratio: usize) -> Result<()> {
+        let pooled = usize::try_from(r.u64s_exact(&format!("{name}.pooled"), 1)?[0])?;
+        if pooled > pos.checked_div(ratio).context("snapshot: invalid Qwen4 pooling ratio")? {
+            bail!("snapshot: more pooled keys than complete blocks in {name}");
+        }
+        crate::snapshot::read_kv(r, name, &mut self.kv, pos)?;
+        self.pooled_n = pooled;
+        Ok(())
+    }
+
     fn truncate(&mut self, pos: usize, ratio: usize) {
         self.kv.truncate(pos);
         self.pooled_n = self.pooled_n.min(pos / ratio);
@@ -400,6 +417,37 @@ pub struct ExpSession {
 }
 
 impl ExpSession {
+    /// The n-gram history can include image token IDs in place of the tokens fed
+    /// to the model. The last pass's residual streams are only needed until MTP
+    /// takes its pending rows. A restore starts a new pass at the saved position.
+    pub(crate) fn write_state<W: std::io::Write>(&self, w: &mut crate::snapshot::SnapWriter<W>) -> Result<()> {
+        w.u32s("qwen.ple.tokens", &self.toks)?;
+        w.f32s("qwen.ple.conv", &self.ple_conv)?;
+        for (slot, idx) in self.idx.iter().enumerate() {
+            if let Some(c) = idx {
+                c.write_state(w, &format!("qwen.idx.{slot}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read_state(&mut self, r: &mut crate::snapshot::SnapReader, pos: usize) -> Result<()> {
+        self.toks = r.u32s("qwen.ple.tokens", pos)?;
+        if self.toks.len() != pos {
+            bail!("snapshot: Qwen4 n-gram history length differs from the session");
+        }
+        r.f32s_into("qwen.ple.conv", &mut self.ple_conv)?;
+        for (slot, idx) in self.idx.iter_mut().enumerate() {
+            if let Some(c) = idx {
+                c.read_state(r, &format!("qwen.idx.{slot}"), pos, self.ratio)?;
+            }
+        }
+        self.ple_conv0.clear();
+        self.ple_rec.clear();
+        self.last_wide.clear();
+        Ok(())
+    }
+
     /// Whether this session is one of `exp`'s (its layers' indexers and its n-gram block):
     /// [`Self::start_over`] then gives [`Exp::new_session`]'s state.
     pub(crate) fn renews(&self, exp: &Exp) -> bool {
