@@ -8617,6 +8617,60 @@ of Q6_K with the closure change; `wide_grid_rows_match_portable_bit_for_bit`,
 `wide_iq3_rows_match_portable_bit_for_bit`, `wide_q6_rows_match_portable_bit_for_bit` and the other
 ggml tests pass.
 
+#### x86-64 CPU weight conversion and streaming decode (December 30)
+
+The CPU can read native Q4 and Q8 weights and BF16 projections ahead of
+the rows in flight. On AVX-512 systems, the BF16 kernels keep the cached
+loop for matrices below 8 MiB. Native Q4 and Q8 use the new read pattern
+on the VNNI path. Every prefetch stays within the task's assigned rows.
+
+These are single-thread **microseconds per matrix product** on a shared
+Threadripper 9970X running Linux, before and after read-ahead for each
+format. Each entry is the median of six runs across three pinned cores.
+A run takes the median of five passes over a ring of random matrices for
+Q4 and Q8, six passes for BF16. The ring target was 96 MiB for native
+weights and 64 MiB for BF16, with a minimum of two matrices. Other jobs
+on the host affected wall time, especially on the larger rings.
+
+| Type | Output × input | 1 token | 4 tokens |
+|---|---:|---:|---:|
+| OXQ4 | 2048 × 2048 | 659 → 246 | 912 → 454 |
+| OXQ4 | 4096 × 4096 | 2014 → 790 | 2875 → 2325 |
+| OXQ8 | 2048 × 2048 | 677 → 293 | 1117 → 1090 |
+| OXQ8 | 4096 × 4096 | 2894 → 1681 | 5646 → 1784 |
+| BF16 | 8192 × 2048 | 1857 → 1567 | 2508 → 1255 |
+| BF16 | 32768 × 2048 | 9086 → 6077 | 8935 → 5753 |
+
+The `matvec_bench` example also accepts `MLX4` for affine Q4 products,
+including the BF16 offset correction. Set `GROUP` to the group size in
+weights and `ROWS` to the number of input tokens.
+
+```sh
+cargo build --profile ci --no-default-features --example matvec_bench --example quant_bench
+for n in 1 4; do
+    ROWS=$n target/ci/examples/matvec_bench OXQ4 1 2048x2048,4096x4096 96
+    ROWS=$n target/ci/examples/matvec_bench OXQ8 1 2048x2048,4096x4096 96
+    ROWS=$n target/ci/examples/matvec_bench bf16 1 32768x2048,8192x2048,2048x4096 64
+    ROWS=$n GROUP=64 target/ci/examples/matvec_bench MLX4 1 1024x2048,2048x512 96
+done
+target/ci/examples/quant_bench 1 16 4096 101
+```
+
+The last command isolates conversion on a cache-resident input. On the
+same machine the previous AVX2 kernels, revised AVX2 kernels and new
+AVX-512 path processed 2.3, 3.6 and 5.7 billion BF16 values/s for native
+Q8, and 1.4, 2.2 and 3.4 billion/s for Q4. These are medians over six
+runs across three pinned cores. Large conversions also pay for memory
+traffic and allocation.
+
+For Qwen4-35B-A3B-MLX-4bit, loading the routed gate and up matrices now
+writes both parts into the same destination without concatenating their
+codes, scales or biases. On layer 10 alone (256 experts, each projection
+512 × 2048, group 64), two seven-run medians took 227–234 ms before and
+136–150 ms after the change on one thread, and 175–192 ms before and
+109–127 ms after on four. All output codes, scales and offsets matched
+byte for byte, including with `OXINFER_SIMD=scalar`.
+
 #### Inkling-2-Mini decoding on Metal (November 2026)
 
 The goal of this round was the 125 tok/s of decoding (and 1750 of prefill) reported for
