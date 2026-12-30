@@ -114,26 +114,39 @@ __device__ __forceinline__ float lq_dot(u32 k, const unsigned char* q, u32 rb, u
 
 // The transform's butterflies over blocks of `block` of v[0 .. n), three stages a pass, in the
 // CPU's ascending order (`hadamard::fwht` without its final scale); every thread calls it.
+// Keep each lane's two, four or eight values in registers. With a dynamic size
+// the compiler puts t in local memory for every pass, even the full butterflies.
+template <u32 levels>
+__device__ __forceinline__ void lq_fwht_pass(float* v, u32 n, u32 b) {
+    constexpr u32 m = 1u << levels;
+    u32 lo = (1u << b) - 1u;
+    for (u32 gi = threadIdx.x; gi < (n >> levels); gi += blockDim.x) {
+        u32 base = ((gi >> b) << (b + levels)) | (gi & lo);
+        float t[m];
+        #pragma unroll
+        for (u32 j = 0; j < m; j++) t[j] = v[base + (j << b)];
+        #pragma unroll
+        for (u32 h = 1; h < m; h *= 2u) {
+            #pragma unroll
+            for (u32 j = 0; j < m; j++)
+                if ((j & h) == 0u) {
+                    float u = t[j], w = t[j + h];
+                    t[j] = u + w;
+                    t[j + h] = u - w;
+                }
+        }
+        #pragma unroll
+        for (u32 j = 0; j < m; j++) v[base + (j << b)] = t[j];
+    }
+    __syncthreads();
+}
 __device__ void lq_fwht(float* v, u32 n, u32 block) {
     u32 lb = 0;
     while ((1u << lb) < block) lb++;
-    for (u32 b = 0; b < lb; b += 3u) {
-        u32 r = min(3u, lb - b), m = 1u << r, lo = (1u << b) - 1u;
-        for (u32 gi = threadIdx.x; gi < (n >> r); gi += blockDim.x) {
-            u32 base = ((gi >> b) << (b + r)) | (gi & lo);
-            float t[8];
-            for (u32 j = 0; j < m; j++) t[j] = v[base + (j << b)];
-            for (u32 h = 1; h < m; h *= 2u)
-                for (u32 j = 0; j < m; j++)
-                    if ((j & h) == 0u) {
-                        float u = t[j], w = t[j + h];
-                        t[j] = u + w;
-                        t[j + h] = u - w;
-                    }
-            for (u32 j = 0; j < m; j++) v[base + (j << b)] = t[j];
-        }
-        __syncthreads();
-    }
+    u32 b = 0;
+    for (; b + 3u <= lb; b += 3u) lq_fwht_pass<3>(v, n, b);
+    if (b + 2u == lb) lq_fwht_pass<2>(v, n, b);
+    else if (b < lb) lq_fwht_pass<1>(v, n, b);
 }
 
 // ---- y = W x: 256 threads, ks warps a row (8 / ks rows a block). sc: row scales then table.
@@ -517,8 +530,6 @@ extern "C" __global__ void __launch_bounds__(1024) k_gdn_rule(const float* c, co
     u32 part = tid / hdv, j = tid % hdv;
     u64 so = (u64)hv * hdk * hdv + (u64)part * 32u * hdv + j;
     float* S = state + so;
-    float s[32];
-    for (u32 d = 0; d < 32u; d++) s[d] = S[(u64)d * hdv];
     float vj = c[2u * key_dim + hv * hdv + j];
     float zz = tid < hdv ? z[hv * hdv + j] : 0.f;
     float q = 0.f, k = 0.f;
@@ -536,9 +547,10 @@ extern "C" __global__ void __launch_bounds__(1024) k_gdn_rule(const float* c, co
     float ga = a[hv] + cst[nv + hv];
     float sp = ga > 20.f ? ga : logf(1.0f + expf(ga));
     float decay = expf(cst[hv] * sp);
-    float kv = 0.f;
+    // Load the state only once the decay and gate are ready, limiting register spills.
+    float s[32], kv = 0.f;
     for (u32 d = 0; d < 32u; d++) {
-        s[d] = s[d] * decay;
+        s[d] = S[(u64)d * hdv] * decay;
         kv += s[d] * (ks[part * 32u + d] * kinv);
     }
     red[part * hdv + j] = kv;
