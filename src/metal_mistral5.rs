@@ -389,7 +389,6 @@ impl Builder {
     /// without a copy.
     pub(crate) fn wrap(&mut self, ptr: *const u8, len: usize) -> Option<usize> {
         let w = wrap(self.be, ptr, len)?;
-        resident(self.be, &[w], true);
         self.wraps.push((ptr as usize, len, Some(w)));
         Some(self.wraps.len() - 1)
     }
@@ -410,6 +409,11 @@ impl Builder {
         let f = Fns::new(be);
         // SAFETY: the buffer was made for these bytes.
         unsafe { std::ptr::copy_nonoverlapping(self.consts.as_ptr(), f.contents(consts), self.consts.len()) };
+        // As in take_back, register the model's expert spans in one
+        // operation. The queue can spread their pages over its residency
+        // sets and request them in parallel.
+        let ws: Vec<_> = self.wraps.iter().filter_map(|w| w.2).collect();
+        resident(be, &ws, true);
         Some(Engine {
             be,
             f,
@@ -427,9 +431,10 @@ impl Builder {
 
 impl Drop for Builder {
     fn drop(&mut self) {
-        // (An engine that was not finished: its wraps go.)
-        let ws: Vec<Wrap> = self.wraps.iter().filter_map(|w| w.2).collect();
-        unwrap(self.be, &ws);
+        // A failed build has not registered any of its views yet.
+        for (id, _) in self.wraps.iter().filter_map(|w| w.2) {
+            release(self.be, id);
+        }
     }
 }
 
