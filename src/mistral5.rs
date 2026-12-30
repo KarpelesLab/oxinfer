@@ -649,13 +649,28 @@ fn packed_batch(ps: &[Packed], off: &[usize], n_out: usize, n_in: usize, x: &mut
     prof::add_bytes(ps.iter().map(|p| p.bytes()).sum());
     #[cfg(target_arch = "aarch64")]
     crate::ergo::mxfp4_neon::prepare(x);
-    let per = (ps.len() * n_out).div_ceil(crate::pool::threads() * 4).max(1);
-    let tasks: Vec<(usize, usize)> = (0..ps.len()).flat_map(|j| (0..n_out).step_by(per).map(move |r| (j, r))).collect();
+    // Charge once for unpacking a row and once per token using it. A
+    // popular expert may take several times as long as a singleton.
+    // Start with long runs and shrink the last tasks so fast cores can
+    // help finish the pass. Keep whole groups of 16 rows where possible.
+    let shares = crate::pool::threads() * 2;
+    let mut left = (ps.len() + off[ps.len()]) * n_out;
+    let mut tasks = Vec::with_capacity(ps.len().max(shares));
+    for j in 0..ps.len() {
+        let cost = 1 + off[j + 1] - off[j];
+        let mut r = 0;
+        while r < n_out {
+            let rows = left.div_ceil(shares * cost * 16) * 16;
+            let end = (r + rows).min(n_out);
+            tasks.push((j, r, end));
+            left -= (end - r) * cost;
+            r = end;
+        }
+    }
     let yp = OutPtr(y.as_mut_ptr());
     crate::pool::run(tasks.len(), &|i| {
-        let (j, r0) = tasks[i];
+        let (j, r0, r1) = tasks[i];
         let p = &ps[j];
-        let r1 = (r0 + per).min(n_out);
         #[cfg(target_arch = "x86_64")]
         if crate::ergo::mxfp4_x86::rows(
             &p.codes[r0 * n_in / 2..r1 * n_in / 2],
@@ -5242,7 +5257,7 @@ pub(crate) mod tests {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             (seed >> 40) as u32
         };
-        let (n_out, n_in) = (21, 96);
+        let (n_out, n_in) = (53, 96);
         let mats: Vec<(Vec<u8>, Vec<u8>)> = (0..3)
             .map(|_| {
                 (
@@ -5252,10 +5267,10 @@ pub(crate) mod tests {
             })
             .collect();
         let ps: Vec<Packed> = mats.iter().map(|(c, s)| Packed { codes: c, scales: s }).collect();
-        // Jobs of 2, 1 and 3 input rows.
-        let off = [0usize, 2, 3, 6];
-        let x: Vec<f32> = (0..6 * n_in).map(|_| next() as f32 / (1u32 << 23) as f32 - 1.0).collect();
-        let mut y = vec![0f32; 6 * n_out];
+        // Uneven jobs of 2, 1 and 9 input rows, with partial row and token tiles.
+        let off = [0usize, 2, 3, 12];
+        let x: Vec<f32> = (0..off[3] * n_in).map(|_| next() as f32 / (1u32 << 23) as f32 - 1.0).collect();
+        let mut y = vec![0f32; off[3] * n_out];
         packed_batch(&ps, &off, n_out, n_in, &mut x.clone(), &mut y);
         let mut w = vec![0f32; n_out * n_in];
         for (j, p) in ps.iter().enumerate() {
