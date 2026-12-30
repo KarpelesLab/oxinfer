@@ -1933,6 +1933,14 @@ fn index_pairs(scores: &mut [f32], keys: &[f32], q: &[f32], w: &[f32]) {
     debug_assert_eq!(keys.len(), scores.len() * 128);
     debug_assert_eq!(q.len(), w.len() * 128);
     debug_assert!(w.len().is_multiple_of(2));
+    #[cfg(target_arch = "x86_64")]
+    let (scores, keys) = {
+        let done = crate::attn::index::add(scores, keys, 128, q, w);
+        if done == scores.len() {
+            return;
+        }
+        (&mut scores[done..], &keys[done * 128..])
+    };
     let queries = q.as_chunks::<128>().0;
     let keys = keys.as_chunks::<128>().0;
     for (pair, weights) in queries.as_chunks::<2>().0.iter().zip(w.as_chunks::<2>().0) {

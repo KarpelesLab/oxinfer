@@ -778,6 +778,28 @@ fn qsa_score(qn: &[f32], kb: &[f32], d: usize, scale: f32) -> f32 {
     qn.chunks_exact(d).map(|qh| dot(qh, kb).max(0.0)).sum::<f32>() * scale
 }
 
+/// Score consecutive blocks. The pooled key is at the last position
+/// of each block, so adjacent keys are `ratio * d` floats apart.
+fn qsa_scores(qn: &[f32], ic: &IdxCache, ratio: usize, first: usize, scores: &mut [f32], scale: f32) {
+    let d = ic.kv.hd;
+    #[cfg(target_arch = "x86_64")]
+    let done = if d == 128 && qn.len() == 4 * 128 && !scores.is_empty() {
+        let keys = ic.kv.v_from((first + 1) * ratio - 1, 0);
+        let done = crate::attn::index::add(scores, keys, ratio * d, qn, &[1.0; 4]);
+        for s in &mut scores[..done] {
+            *s *= scale;
+        }
+        done
+    } else {
+        0
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let done = 0;
+    for (i, s) in scores.iter_mut().enumerate().skip(done) {
+        *s = qsa_score(qn, ic.pooled(first + i, ratio), d, scale);
+    }
+}
+
 /// Positions the GPU decode plan's QSA scores cover (`Op::QsaSelect::cap` blocks); longer
 /// contexts decode on the CPU.
 pub(crate) const QSA_GPU_MAX_POS: usize = 1 << 18;
@@ -802,17 +824,13 @@ fn qsa_pick(r: usize, top: usize, scores: &[f32], qpos: usize) -> Option<Vec<u32
     if nb <= top {
         return None;
     }
-    let mut idx: Vec<u32> = (0..nb as u32).collect();
-    // Highest scores first, ties to the lower block (torch.topk is unspecified there).
-    idx.select_nth_unstable_by(top - 1, |&a, &b| {
-        scores[b as usize]
-            .partial_cmp(&scores[a as usize])
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.cmp(&b))
-    });
-    let mut blocks = idx[..top].to_vec();
-    blocks.sort_unstable();
-    let mut sel: Vec<u32> = blocks.iter().flat_map(|&b| (b * r as u32)..(b + 1) * r as u32).collect();
+    // ReLU scores are nonnegative. Keep the highest scores,
+    // breaking ties by the smaller block and emitting in block order.
+    let blocks = crate::attn::top::top_positions(&scores[..nb], top);
+    let mut sel = Vec::with_capacity(top * r + (qpos + 1) % r);
+    for b in blocks {
+        sel.extend((b * r as u32)..(b + 1) * r as u32);
+    }
     sel.extend((nb * r) as u32..=qpos as u32);
     Some(sel)
 }
@@ -820,9 +838,12 @@ fn qsa_pick(r: usize, top: usize, scores: &[f32], qpos: usize) -> Option<Vec<u32
 /// Attention of the queries `q` (`[t, nh, hd]`, scaled) over the cached positions `sel[ti]` of
 /// each token (or all up to its own when None).
 pub(crate) fn attention_sel(q: &[f32], cache: &LayerCache, nh: usize, t: usize, start: usize, sel: &[Option<Vec<u32>>], out: &mut [f32]) {
-    let all: Vec<u32> = (0..(start + t) as u32).collect();
+    // Once every token selects blocks, the unfiltered prefix can be
+    // much longer than the selected lists and nobody reads it.
+    let prefix = sel[..t].iter().rposition(Option::is_none).map_or(0, |ti| start + ti + 1);
+    let all: Vec<u32> = (0..prefix as u32).collect();
     let lists: Vec<&[u32]> = (0..t)
-        .flat_map(|ti| std::iter::repeat_n(sel[ti].as_deref().unwrap_or(&all[..=start + ti]), cache.n_kv))
+        .flat_map(|ti| std::iter::repeat_n(sel[ti].as_deref().unwrap_or_else(|| &all[..=start + ti]), cache.n_kv))
         .collect();
     attention_lists(q, cache, nh, t, &lists, out)
 }
@@ -1364,21 +1385,13 @@ impl<'a> QwenModel<'a> {
                 &cos[ti * half..(ti + 1) * half],
                 &sin[ti * half..(ti + 1) * half],
             );
-            let score = |b: usize| qsa_score(&qn, ic.pooled(b, r), d, scale);
-            let scores: Vec<f32> = if split {
-                let mut sc = vec![0f32; nb];
-                let kb = nb.div_ceil(4 * pool::threads()).max(64);
-                let p = SendF(sc.as_mut_ptr());
-                pool::run(nb.div_ceil(kb), &|c| {
-                    for b in c * kb..((c + 1) * kb).min(nb) {
-                        // SAFETY: each task writes its own blocks.
-                        unsafe { *p.get().add(b) = score(b) };
-                    }
-                });
-                sc
+            let mut scores = vec![0f32; nb];
+            let kb = if split {
+                nb.div_ceil(4 * pool::threads()).max(64).next_multiple_of(4)
             } else {
-                (0..nb).map(score).collect()
+                nb
             };
+            for_chunks(&mut scores, kb, split, |c, part| qsa_scores(&qn, ic, r, c * kb, part, scale));
             // SAFETY: each token's entry is written by one call.
             unsafe { *sp.get().add(ti) = qsa_select(cfg, &scores, qpos) };
         };
@@ -3401,5 +3414,63 @@ mod qsa_gpu_tests {
             ties += (0..nb).filter(|b| !kept.contains(&(*b as u32)) && sc[*b] == low).count();
         }
         assert!(ties > 0, "no tie at the budget boundary");
+    }
+}
+
+#[cfg(test)]
+mod qsa_tests {
+    use super::*;
+
+    #[test]
+    fn strided_scores_and_partial_blocks() {
+        let mut seed = 927u64;
+        let mut values = |n: usize| -> Vec<_> {
+            (0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    (seed >> 40) as f32 / 8_388_608.0 - 1.0
+                })
+                .collect()
+        };
+        for (d, heads, ratio) in [(128, 4, 4), (128, 4, 1), (32, 3, 2)] {
+            let mut cache = IdxCache::new(d);
+            let n = 67 * ratio;
+            cache.kv.push(&values(n * d), &values(n * d), n);
+            let qn = values(heads * d);
+            let scale = 1.0 / (d as f32).sqrt();
+            for start in [0, 1, 2, 3, 4, 64, 66] {
+                let mut got = vec![0.0; 67 - start];
+                qsa_scores(&qn, &cache, ratio, start, &mut got, scale);
+                for (b, s) in got.iter().enumerate() {
+                    let key = cache.pooled(start + b, ratio);
+                    let want = qsa_score(&qn, key, d, scale);
+                    assert_eq!(s.to_bits(), want.to_bits());
+                }
+            }
+        }
+        // Blocks 1 and 3 win a tie against block 4. The unfinished
+        // block at positions 20 and 21 is always included.
+        let scores = [0.0, 1.0, 0.0, 1.0, 1.0];
+        assert_eq!(qsa_pick(4, 2, &scores, 21).unwrap(), [4, 5, 6, 7, 12, 13, 14, 15, 20, 21]);
+        assert_eq!(qsa_pick(4, 5, &scores, 21), None);
+    }
+
+    #[test]
+    fn attention_with_a_dense_prefix_or_only_selected_keys() {
+        let mut cache = LayerCache::new(1, 8);
+        let data: Vec<_> = (0..80).map(|i| (i % 7) as f32 * 0.2).collect();
+        cache.push(&data, &data, 10);
+        let q = &data[..24];
+        for prefix in 0..=3 {
+            let mut sel = vec![Some(vec![1, 3]), Some(vec![0, 6]), Some(vec![4, 9])];
+            sel[..prefix].fill(None);
+            let mut got = [0.0; 24];
+            attention_sel(q, &cache, 1, 3, 7, &sel, &mut got);
+            let all: Vec<_> = (0..10u32).collect();
+            let lists: Vec<_> = sel.iter().enumerate().map(|(i, s)| s.as_deref().unwrap_or(&all[..8 + i])).collect();
+            let mut want = [0.0; 24];
+            attention_lists(q, &cache, 1, 3, &lists, &mut want);
+            assert_eq!(got, want);
+        }
     }
 }

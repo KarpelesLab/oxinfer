@@ -26,6 +26,9 @@ use crate::kernels::{KvElem, dot_kv};
 use crate::pool;
 use std::ops::Range;
 
+#[cfg(target_arch = "x86_64")]
+#[path = "attn_index_x86.rs"]
+pub(crate) mod index;
 #[path = "attn_top.rs"]
 pub(crate) mod top;
 
