@@ -29,7 +29,7 @@ const MAGIC: &[u8; 8] = b"OXISNAP1";
 const VERSION: u64 = 1;
 /// Snapshot files in a cache directory end with this.
 pub const EXT: &str = "oxsnap";
-/// Largest footer accepted (it holds names and offsets only).
+/// Largest footer accepted, including optional prefix indexes and chat messages.
 const MAX_FOOTER: u64 = 16 << 20;
 
 /// Optional checkpoints of the running checksum, keyed by section number.
@@ -42,7 +42,8 @@ const INDEX: &str = "prefix_256k";
 #[derive(Clone)]
 struct Checksum {
     lanes: [u64; 4],
-    tail: Vec<u8>,
+    // Bytes at the end of the input that do not fill a block (len % 32).
+    tail: [u8; 32],
     len: u64,
 }
 
@@ -55,7 +56,7 @@ impl Checksum {
                 0x1656_67b1_9e37_79f9,
                 0x85eb_ca77_c2b2_ae63,
             ],
-            tail: Vec::new(),
+            tail: [0; 32],
             len: 0,
         }
     }
@@ -66,23 +67,23 @@ impl Checksum {
     }
 
     fn update(&mut self, mut b: &[u8]) {
+        let filled = self.len as usize % 32;
         self.len += b.len() as u64;
-        if !self.tail.is_empty() {
-            let need = 32 - self.tail.len();
-            let take = need.min(b.len());
-            self.tail.extend_from_slice(&b[..take]);
-            b = &b[take..];
-            if self.tail.len() < 32 {
+        if filled > 0 {
+            let take = (32 - filled).min(b.len());
+            self.tail[filled..filled + take].copy_from_slice(&b[..take]);
+            if filled + take < 32 {
                 return;
             }
-            let t = std::mem::take(&mut self.tail);
-            self.block(&t);
+            let block = self.tail;
+            self.block(&block);
+            b = &b[take..];
         }
         let (chunks, rest) = b.as_chunks::<32>();
         for c in chunks {
             self.block(c);
         }
-        self.tail.extend_from_slice(rest);
+        self.tail[..rest.len()].copy_from_slice(rest);
     }
 
     #[inline(always)]
@@ -98,7 +99,7 @@ impl Checksum {
         for &l in &self.lanes {
             h = Self::mix(h, l);
         }
-        for c in self.tail.chunks(8) {
+        for c in self.tail[..self.len as usize % 32].chunks(8) {
             let mut w = [0u8; 8];
             w[..c.len()].copy_from_slice(c);
             h = Self::mix(h, u64::from_le_bytes(w));
@@ -112,6 +113,14 @@ impl Checksum {
 pub fn hash_fast(bytes: &[u8]) -> u64 {
     let mut c = Checksum::new();
     c.update(bytes);
+    c.finish()
+}
+
+/// The checksum of two consecutive slices, without copying them into one buffer.
+pub(crate) fn hash_pair(first: &[u8], second: &[u8]) -> u64 {
+    let mut c = Checksum::new();
+    c.update(first);
+    c.update(second);
     c.finish()
 }
 
@@ -628,7 +637,6 @@ impl SnapReader {
             let aligned = end & !31;
             self.f.seek(SeekFrom::Start(aligned))?;
             self.sum.lanes = lanes;
-            self.sum.tail.clear();
             self.sum.len = aligned;
             self.consume(end - aligned)
         } else {
@@ -1395,6 +1403,22 @@ mod tests {
         let d = crate::testdir::path(&format!("snap-{name}"));
         let _ = std::fs::remove_dir_all(&d);
         d
+    }
+
+    #[test]
+    fn checksum_ignores_input_boundaries() {
+        let bytes: Vec<u8> = (0..=255).collect();
+        for n in 0..=bytes.len() {
+            let expected = hash_fast(&bytes[..n]);
+            for split in 0..=n {
+                assert_eq!(hash_pair(&bytes[..split], &bytes[split..n]), expected);
+            }
+            let mut sum = Checksum::new();
+            for chunk in bytes[..n].chunks(7) {
+                sum.update(chunk);
+            }
+            assert_eq!(sum.finish(), expected);
+        }
     }
 
     #[test]

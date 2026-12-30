@@ -84,7 +84,13 @@ thread_local! {
 /// one changes nothing: a conversation's date is given once, by the outermost caller (a part
 /// of a conversation rendered on its own, an earlier turn, has the date of the whole).
 pub fn prompt_dated(secs: i64) -> PromptDated {
-    let outermost = DATED.with(|d| d.get().is_none().then(|| d.set(Some(secs))).is_some());
+    prompt_dated_with(|| secs)
+}
+
+/// An inner rendering inherits the outer date. Avoid hashing the conversation
+/// again just to look up a date the outer caller already supplied.
+pub(crate) fn prompt_dated_with(secs: impl FnOnce() -> i64) -> PromptDated {
+    let outermost = DATED.with(|d| d.get().is_none().then(|| d.set(Some(secs()))).is_some());
     PromptDated(outermost, std::marker::PhantomData)
 }
 

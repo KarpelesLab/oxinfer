@@ -257,6 +257,9 @@ impl ChatConfig {
 pub(crate) struct ConversationDates {
     /// A key to its time (seconds since the Unix epoch) and when it was last used.
     kept: std::collections::HashMap<u64, (i64, u64)>,
+    /// Use number and key, oldest first. Eviction and removal of earlier
+    /// requests update this alongside `kept` under the same session lock.
+    order: std::collections::BTreeSet<(u64, u64)>,
     /// Counts the uses.
     used: u64,
     /// Where the dates are written as they come (`KEY SECONDS` lines, the latest of a key
@@ -273,20 +276,36 @@ impl ConversationDates {
     /// The file of a prompt cache's directory.
     pub(crate) const FILE: &'static str = "conversation-dates";
 
+    fn system_key(system: &SystemPrompt) -> u64 {
+        use crate::snapshot::{hash_fast, hash_pair};
+        match system {
+            SystemPrompt::Default => hash_fast(b"default\0"),
+            SystemPrompt::None => hash_fast(b"none\0"),
+            SystemPrompt::Text(t) => hash_pair(b"text\0", t.as_bytes()),
+        }
+    }
+
+    /// Extend the key exactly as in existing conversation-dates files, without
+    /// making a copy of the message. The header holds 16 hex digits, two NULs
+    /// and up to three decimal digits for the role.
+    fn next_key(previous: u64, role: Role, text: &str) -> u64 {
+        use std::io::Write;
+        let mut header = [0u8; 21];
+        let mut out = &mut header[..];
+        write!(out, "{previous:016x}\0{}\0", role as u8).unwrap();
+        let len = 21 - out.len();
+        crate::snapshot::hash_pair(&header[..len], text.as_bytes())
+    }
+
     /// The key of each start of `messages` (`keys[i]`: of `messages[..=i]`) under the
     /// configured system prompt `system`: a hash of the roles and the texts, the same in
     /// every process.
     fn keys(system: &SystemPrompt, messages: &[Message]) -> Vec<u64> {
-        let base = match system {
-            SystemPrompt::Default => "default\u{0}".to_string(),
-            SystemPrompt::None => "none\u{0}".to_string(),
-            SystemPrompt::Text(t) => format!("text\u{0}{t}"),
-        };
-        let mut h = crate::snapshot::hash_fast(base.as_bytes());
+        let mut h = Self::system_key(system);
         messages
             .iter()
             .map(|m| {
-                h = crate::snapshot::hash_fast(format!("{h:016x}\u{0}{}\u{0}{}", m.role as u8, m.content).as_bytes());
+                h = Self::next_key(h, m.role, &m.content);
                 h
             })
             .collect()
@@ -317,22 +336,35 @@ impl ConversationDates {
         dates.lock().unwrap_or_else(|e| e.into_inner()).find(&keys)
     }
 
+    fn remove(&mut self, key: u64) {
+        if let Some((_, used)) = self.kept.remove(&key) {
+            self.order.remove(&(used, key));
+        }
+    }
+
     fn touch(&mut self, key: u64) {
-        self.used += 1;
         if let Some(d) = self.kept.get_mut(&key) {
+            self.order.remove(&(d.1, key));
+            self.used += 1;
             d.1 = self.used;
+            self.order.insert((self.used, key));
         }
     }
 
     /// Keeps `secs` for `key`, the least recently used key making room.
     fn keep(&mut self, key: u64, secs: i64) {
         self.used += 1;
-        let known = self.kept.insert(key, (secs, self.used)).is_some_and(|old| old.0 == secs);
+        let previous = self.kept.insert(key, (secs, self.used));
+        if let Some((_, used)) = previous {
+            self.order.remove(&(used, key));
+        }
+        self.order.insert((self.used, key));
         if self.kept.len() > Self::KEPT
-            && let Some(oldest) = self.kept.iter().min_by_key(|(_, d)| d.1).map(|(k, _)| *k)
+            && let Some((_, oldest)) = self.order.pop_first()
         {
             self.kept.remove(&oldest);
         }
+        let known = previous.is_some_and(|old| old.0 == secs);
         if known {
             return;
         }
@@ -372,15 +404,17 @@ impl ConversationDates {
     /// Writes the file again with what is kept, oldest first: it grew to several times that.
     fn rewrite(&mut self) {
         let Some(file) = &self.file else { return };
-        let mut all: Vec<_> = self.kept.iter().map(|(k, d)| (d.1, *k, d.0)).collect();
-        all.sort_unstable();
-        let text: String = all.iter().map(|(_, k, secs)| format!("{k:016x} {secs}\n")).collect();
+        use std::fmt::Write;
+        let mut text = String::new();
+        for &(_, key) in &self.order {
+            writeln!(text, "{key:016x} {}", self.kept[&key].0).unwrap();
+        }
         let written = crate::snapshot::write_atomic(file, |w| {
             use std::io::Write;
             Ok(w.write_all(text.as_bytes())?)
         });
         if written.is_ok() {
-            self.lines = all.len();
+            self.lines = self.order.len();
         }
     }
 }
@@ -496,14 +530,14 @@ impl Engine {
     /// take position tables of their own, start over when the reused part has any.
     /// With [`Engine::set_interventions`] active, the full prompt runs on every call.
     pub fn chat(&mut self, messages: &[Message], on_delta: &mut dyn FnMut(&Delta) -> Flow) -> Result<Reply> {
-        let (secs, _date) = self.date_conversation(messages);
+        let (secs, request, _date) = self.date_conversation(messages);
         // (The attachments' placeholder texts of this rendering, for the earlier turns'.)
         *self.media_texts.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
         let (prompt, feats) = self.render_prompt(messages)?;
         let reply = self.cached_prompt(&prompt, &feats, Some(messages), on_delta);
         *self.media_texts.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
         let reply = reply?;
-        self.date_reply(messages, &reply, secs);
+        self.date_reply(request, &reply, secs);
         // (What [`Engine::send`] continues, for a format that renders whole conversations.)
         if self.whole_conversations() {
             let mut held = messages.to_vec();
@@ -574,7 +608,7 @@ impl Engine {
     }
 
     fn run_session(&mut self, s: &mut SessionMessages, on_delta: &mut dyn FnMut(&Delta) -> Flow) -> Result<Reply> {
-        let (secs, _date) = self.date_conversation(&s.messages);
+        let (secs, request, _date) = self.date_conversation(&s.messages);
         *self.media_texts.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
         let (messages, held) = (&s.messages, &mut s.media);
         let (mut feats, mut k) = (Vec::new(), 0);
@@ -596,7 +630,7 @@ impl Engine {
         let reply = self.cached_prompt_ids(ids, &feats, Some(messages), on_delta);
         *self.media_texts.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
         if let Ok(r) = &reply {
-            self.date_reply(messages, r, secs);
+            self.date_reply(request, r, secs);
         }
         reply
     }
@@ -1325,7 +1359,7 @@ impl Engine {
     /// `messages` is ([`Engine::conversation_time`]; within a conversation that is dated
     /// already, as that one).
     pub(super) fn dated(&self, messages: &[Message]) -> crate::clock::PromptDated {
-        crate::clock::prompt_dated(self.conversation_time(messages))
+        crate::clock::prompt_dated_with(|| self.conversation_time(messages))
     }
 
     /// Dates the prompts of a conversation that starts now ([`Engine::send`]'s first turn).
@@ -1339,11 +1373,13 @@ impl Engine {
     /// new one and takes today's date; one that opens as an earlier one did then goes on with
     /// the date of the latest such first turn, unless more of it is known (its latest request,
     /// or that request with its reply as the model wrote it).
-    fn date_conversation(&mut self, messages: &[Message]) -> (i64, crate::clock::PromptDated) {
-        let secs = self.conversation_time(messages);
+    fn date_conversation(&mut self, messages: &[Message]) -> (i64, u64, crate::clock::PromptDated) {
         let keys = ConversationDates::keys(&self.config.system, messages);
         let (first, continued) = ConversationDates::opening(messages);
         let mut dates = self.dates.lock().unwrap_or_else(|e| e.into_inner());
+        let secs = if continued { dates.find(&keys) } else { None }
+            .or(self.conversation_time)
+            .unwrap_or_else(|| self.clock.now());
         if let Some(&opening) = first.checked_sub(1).and_then(|i| keys.get(i)) {
             // (The first turn of a conversation that goes on keeps the date it has: another
             // conversation may have opened so since.)
@@ -1356,25 +1392,26 @@ impl Engine {
         if continued && let Some((&whole, earlier)) = keys.split_last() {
             // (Its earlier requests are known by this one from now on.)
             for k in &earlier[first..] {
-                dates.kept.remove(k);
+                dates.remove(*k);
             }
             dates.keep(whole, secs);
         }
         drop(dates);
         // (What the caller knew was of this conversation.)
         self.conversation_time = None;
-        (secs, crate::clock::prompt_dated(secs))
+        let request = keys
+            .last()
+            .copied()
+            .unwrap_or_else(|| ConversationDates::system_key(&self.config.system));
+        (secs, request, crate::clock::prompt_dated(secs))
     }
 
     /// After the reply to `messages`: the conversation with that reply is known too (a client
     /// that sends the reply back as it was given tells its conversation from another that
     /// opened with the same messages on another day).
-    fn date_reply(&mut self, messages: &[Message], reply: &Reply, secs: i64) {
-        let mut all = messages.to_vec();
-        all.push(Message::assistant(reply.text.clone()));
-        if let Some(&key) = ConversationDates::keys(&self.config.system, &all).last() {
-            self.dates.lock().unwrap_or_else(|e| e.into_inner()).keep(key, secs);
-        }
+    fn date_reply(&mut self, request: u64, reply: &Reply, secs: i64) {
+        let key = ConversationDates::next_key(request, Role::Assistant, &reply.text);
+        self.dates.lock().unwrap_or_else(|e| e.into_inner()).keep(key, secs);
     }
 
     /// The time (seconds since the Unix epoch) the next conversation run ([`Engine::chat`],
@@ -2160,6 +2197,63 @@ pub(crate) fn user_content(fmt: &dyn ChatFormat, m: &Message, media: &str) -> Re
 mod tests {
     use super::*;
     use crate::tools::ToolCall;
+
+    #[test]
+    fn conversation_keys_match_earlier_cache_files() {
+        use crate::snapshot::hash_fast;
+        let mut messages = vec![
+            Message::system("setup"),
+            Message::user("English\0日本語"),
+            Message::assistant("𝛑".repeat(1024)),
+            Message::tool("time", "noon"),
+            Message::latest_reminder(""),
+        ];
+        for len in 0..64 {
+            messages.push(Message::user("a".repeat(len)));
+        }
+        for (system, base) in [
+            (SystemPrompt::Default, "default\0"),
+            (SystemPrompt::None, "none\0"),
+            (SystemPrompt::Text("文".into()), "text\0文"),
+        ] {
+            let keys = ConversationDates::keys(&system, &messages);
+            let mut h = hash_fast(base.as_bytes());
+            for (m, key) in messages.iter().zip(keys) {
+                h = hash_fast(format!("{h:016x}\0{}\0{}", m.role as u8, m.content).as_bytes());
+                assert_eq!(key, h);
+            }
+        }
+    }
+
+    #[test]
+    fn conversation_dates_evict_the_least_recent_key_across_rewrites() {
+        let dir = crate::testdir::path("date-lru");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut d = ConversationDates::default();
+        d.open(&dir);
+        let cap = ConversationDates::KEPT as u64;
+        for key in 0..cap {
+            d.keep(key, key as i64);
+        }
+        d.touch(0);
+        d.keep(1, 1);
+        d.keep(2, 42);
+        d.remove(3);
+        d.keep(cap, 70);
+        d.keep(cap + 1, 71);
+        assert_eq!(d.kept.len(), d.order.len());
+        assert_eq!(d.find(&[0, 3, 4]), Some(0));
+        assert_eq!(d.find(&[2]), Some(42));
+        d.rewrite();
+        let mut restored = ConversationDates::default();
+        restored.open(&dir);
+        assert_eq!(restored.order.len(), cap as usize);
+        restored.keep(cap + 2, 72);
+        assert_eq!(restored.find(&[3, 4, 5]), None);
+        assert_eq!(restored.find(&[0, 1, 2]), Some(42));
+        assert_eq!(restored.find(&[cap, cap + 1]), Some(71));
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn assistant_text_round_trips_tool_calls() {
