@@ -2952,6 +2952,9 @@ pub struct MetalBackend {
     /// Keeps MoE expert weights resident (see `new`).
     residency: Option<std::sync::Arc<Residency>>,
     staging: Mutex<Staging>,
+    /// Mistral 5 prompt scoring has stricter floating-point requirements.
+    index_pipe: std::sync::OnceLock<Option<prefill::Owned>>,
+    index_off: std::sync::atomic::AtomicBool,
     sels: Sels,
     /// The compiled shader library, and pipelines made from it on demand (decode kernels).
     lib: Id,
@@ -3353,6 +3356,8 @@ impl MetalBackend {
             fmt_src,
             fmt_libs: formats::Libraries::new(decode::kernel_formats().chain([decode::NVFP4_ACT])),
             named: Mutex::new(std::collections::HashMap::new()),
+            index_pipe: std::sync::OnceLock::new(),
+            index_off: std::sync::atomic::AtomicBool::new(false),
             shared_wraps: Mutex::new(std::collections::HashMap::new()),
             tiled: Mutex::new(std::collections::HashMap::new()),
         })
@@ -4781,6 +4786,39 @@ impl Backend for MetalBackend {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
+    fn takes_index_scores(&self) -> bool {
+        !cfg!(target_abi = "sim") && !self.index_off.load(Ordering::Relaxed) && !matches!(self.index_pipe.get(), Some(None))
+    }
+
+    fn index_scores(
+        &self,
+        q: &[f32],
+        w: &[f32],
+        keys: &[f32],
+        d: usize,
+        ni: usize,
+        counts: &[usize],
+        stride: usize,
+        out: &mut [f32],
+    ) -> bool {
+        self.index_scores_with_selection(q, w, keys, d, ni, counts, stride, out, None)
+    }
+
+    fn index_scores_with_selection(
+        &self,
+        q: &[f32],
+        w: &[f32],
+        keys: &[f32],
+        d: usize,
+        ni: usize,
+        counts: &[usize],
+        stride: usize,
+        out: &mut [f32],
+        previous: Option<crate::mistral5::IndexSelection<'_>>,
+    ) -> bool {
+        self.index_scores_impl(q, w, keys, d, ni, counts, stride, out, previous).is_some()
+    }
+
     fn kv_half_copies(&self) -> bool {
         self.kv_half_on() || self.kv_q8_on()
     }

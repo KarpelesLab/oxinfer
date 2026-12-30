@@ -830,9 +830,9 @@ past 65,536:
 ### Timing the indexer separately
 
 Run `cargo test --profile ci --lib mistral5::tests::index_select_bench -- --ignored --nocapture`
-for the CPU. On a DGX Spark, include the `gpu` feature and set both
+for the CPU. On a DGX Spark or an Apple Silicon Mac, include the `gpu` feature and set both
 `OXINFER_MISTRAL5_DEVICE_INDEX=1` and `OXINFER_MISTRAL5_DEVICE_INDEX_MIN=0`
-to time CUDA as well and compare every chosen position. The second setting
+to time CUDA or Metal as well and compare every chosen position. The second setting
 allows the smallest single-query case to run below the usual product threshold.
 Each measurement includes the host's selection of
 the 2,048 highest scores. The benchmark generates 128-wide keys and queries and measures
@@ -1289,6 +1289,26 @@ grows.
   425.2–426.8 to 489.7–490.4 at 16,384. Each build ran twice in opposite
   order with the same corpus and options as above, with 32 output tokens.
   Checksums of generated IDs and top-five log probabilities matched.
+- **Prompt indexer scoring on Metal.** For 128-wide keys and four or eight
+  heads, a threadgroup shares 32 keys across up to eight queries. The
+  kernel reads the session's cache in place and uses the host dot product's
+  eight partial sums, with contraction and fast math disabled. The CPU
+  selects positions while the GPU scores the next group. It also checks
+  sample scores in the first and last nonempty rows of each launch. A
+  mismatch sends the whole call and subsequent scoring back to the CPU.
+  `OXINFER_MISTRAL5_DEVICE_INDEX=0` keeps scoring on the CPU.
+  Single-token steps and short verification passes stay on the CPU by default.
+
+  The [indexer benchmark](#timing-the-indexer-separately) on the M3 Ultra
+  selected the same positions in every row. For 512 queries over 65,536
+  positions, the median of five runs fell from 31.2 to 22.3 ms with four
+  heads and from 58.3 to 23.0 ms with eight. With four heads and a single
+  query at that length the CPU took 0.20 ms and Metal 1.27 ms.
+
+  One run per build with Nano as stored and the same 32-token test as
+  above gave 490.0 → 499.5 prompt tokens/s at 16,384 and 470.0 → 489.2 at
+  33,792. Both builds shared the selected KV rows. Checksums of generated
+  IDs and top-five log probabilities matched at both lengths.
 - **A token's result does not depend on its pass or on the device's limits.** A sum over a
   row is taken in fixed places (1024 for the streams, 16 a state row in the recurrence),
   each place by one thread whatever the threadgroup's size, and the places are added in one

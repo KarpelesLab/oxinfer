@@ -119,12 +119,21 @@ fn sum(seed: u64, b: &[u8]) -> u64 {
     h ^ (h >> 32)
 }
 
-/// The key of a library: its source, its language version, and the system and GPU it was
-/// compiled on.
-fn key(src: &str, metal4: bool, system: &str, gpu: &str) -> [u8; 16] {
+/// These values are part of the on-disk cache key. Keep the original
+/// language-version byte for the two existing compilation modes.
+#[derive(Clone, Copy, Eq, PartialEq)]
+#[repr(u8)]
+enum Mode {
+    Default = 0,
+    Metal4 = 1,
+    Precise = 2,
+}
+
+/// The key of a library: its source, compile settings, system and GPU.
+fn key(src: &str, mode: Mode, system: &str, gpu: &str) -> [u8; 16] {
     let mut b = Vec::with_capacity(src.len() + system.len() + gpu.len() + 64);
     b.extend_from_slice(MAGIC);
-    b.push(metal4 as u8);
+    b.push(mode as u8);
     for part in [system, gpu, src] {
         b.extend_from_slice(&(part.len() as u64).to_le_bytes());
         b.extend_from_slice(part.as_bytes());
@@ -333,18 +342,27 @@ impl Rt<'_> {
         // SAFETY: `functionNames` returns an NSArray owned by the library.
         unsafe { (self.count)((self.msg0)(lib, self.o.sel(c"functionNames")), self.o.sel(c"count")) }
     }
-    fn compile(&self, src: &str, metal4: bool) -> Result<Id, String> {
+    fn compile(&self, src: &str, mode: Mode) -> Result<Id, String> {
         let ns = self.string(src).ok_or("the kernels' source is not a C string")?;
         let mut opts: Id = std::ptr::null_mut();
-        if metal4 {
+        if mode != Mode::Default {
             // SAFETY: a class lookup by name, and alloc / init of what it returns.
             let cls = unsafe { (self.get_class)(c"MTLCompileOptions".as_ptr()) };
             if cls.is_null() {
                 return Err("no MTLCompileOptions".into());
             }
             opts = unsafe { (self.msg0)((self.msg0)(cls, self.o.sel(c"alloc")), self.o.sel(c"init")) };
-            let set_ver: unsafe extern "C" fn(Id, Sel, u64) = self.o.msg_send();
-            unsafe { set_ver(opts, self.o.sel(c"setLanguageVersion:"), 0x4_0000) }; // MTLLanguageVersion4_0
+            if opts.is_null() {
+                return Err("failed to allocate MTLCompileOptions".into());
+            }
+            if mode == Mode::Metal4 {
+                let set_ver: unsafe extern "C" fn(Id, Sel, u64) = self.o.msg_send();
+                unsafe { set_ver(opts, self.o.sel(c"setLanguageVersion:"), 0x4_0000) }; // MTLLanguageVersion4_0
+            } else {
+                // Equivalent to MTLMathModeSafe, also on systems predating mathMode.
+                let set_fast: unsafe extern "C" fn(Id, Sel, u8) = self.o.msg_send();
+                unsafe { set_fast(opts, self.o.sel(c"setFastMathEnabled:"), 0) };
+            }
         }
         let new_lib: unsafe extern "C" fn(Id, Sel, Id, Id, *mut Id) -> Id = self.o.msg_send();
         let mut err: Id = std::ptr::null_mut();
@@ -407,18 +425,28 @@ impl Rt<'_> {
 /// The library of `src` for `device` (Metal 4's language when `metal4`): from the kernel
 /// cache where it is there, else compiled and stored. The error is the compiler's.
 pub(crate) fn library(o: &Objc, device: Id, src: &str, metal4: bool) -> Result<Id, String> {
+    library_mode(o, device, src, if metal4 { Mode::Metal4 } else { Mode::Default })
+}
+
+/// Compile without fast math. Kernels requiring separate multiply and add
+/// roundings must also disable contraction in their source.
+pub(super) fn precise(o: &Objc, device: Id, src: &str) -> Result<Id, String> {
+    library_mode(o, device, src, Mode::Precise)
+}
+
+fn library_mode(o: &Objc, device: Id, src: &str, mode: Mode) -> Result<Id, String> {
     // `OXINFER_METAL_SALT=text`: a comment at the end of every source, so that neither this
     // cache nor macOS's has the library (to time the compiler: the code is the same).
     if let Some(salt) = std::env::var("OXINFER_METAL_SALT").ok().filter(|s| !s.contains('\n')) {
         let salted = format!("{src}\n// {salt}\n");
-        return library_in(dir().as_deref(), o, device, &salted, metal4).map(|(lib, _)| lib);
+        return library_in(dir().as_deref(), o, device, &salted, mode).map(|(lib, _)| lib);
     }
-    library_in(dir().as_deref(), o, device, src, metal4).map(|(lib, _)| lib)
+    library_in(dir().as_deref(), o, device, src, mode).map(|(lib, _)| lib)
 }
 
 /// [`library`] with the cache at `dir` (None: no cache), and whether the library was read
 /// from it.
-fn library_in(dir: Option<&Path>, o: &Objc, device: Id, src: &str, metal4: bool) -> Result<(Id, bool), String> {
+fn library_in(dir: Option<&Path>, o: &Objc, device: Id, src: &str, mode: Mode) -> Result<(Id, bool), String> {
     let symbol = |e: dlsym::Error| e.to_string();
     // SAFETY: the Objective-C runtime's own functions, by their C signatures.
     let (get_class, push, pop) = unsafe {
@@ -449,16 +477,16 @@ fn library_in(dir: Option<&Path>, o: &Objc, device: Id, src: &str, metal4: bool)
     // library is the caller's.)
     // SAFETY: a pool pushed and popped on this thread, around calls that keep nothing of it.
     let pool = unsafe { push() };
-    let r = cached(&rt, dir, src, metal4);
+    let r = cached(&rt, dir, src, mode);
     unsafe { pop(pool) };
     r
 }
 
-fn cached(rt: &Rt, dir: Option<&Path>, src: &str, metal4: bool) -> Result<(Id, bool), String> {
+fn cached(rt: &Rt, dir: Option<&Path>, src: &str, mode: Mode) -> Result<(Id, bool), String> {
     let trace = std::env::var_os("OXINFER_METAL_TRACE").is_some();
     let t = std::time::Instant::now();
     let Some(dir) = dir else {
-        let lib = rt.compile(src, metal4)?;
+        let lib = rt.compile(src, mode)?;
         if trace {
             eprintln!(
                 "[metal: a library compiled in {:.0} ms (no kernel cache)]",
@@ -475,7 +503,7 @@ fn cached(rt: &Rt, dir: Option<&Path>, src: &str, metal4: bool) -> Result<(Id, b
             rt.o.nsstring_to_string((rt.msg0)(rt.device, rt.o.sel(c"name"))),
         )
     };
-    let key = key(src, metal4, &system, &gpu);
+    let key = key(src, mode, &system, &gpu);
     let name = file_name(&key);
     let path = dir.join(&name);
     if let Ok(file) = std::fs::read(&path) {
@@ -505,7 +533,7 @@ fn cached(rt: &Rt, dir: Option<&Path>, src: &str, metal4: bool) -> Result<(Id, b
             eprintln!("[metal: {} is not a library of this build: removed]", path.display());
         }
     }
-    let lib = rt.compile(src, metal4)?;
+    let lib = rt.compile(src, mode)?;
     let compiled = t.elapsed().as_secs_f64() * 1e3;
     // Stored only as a file that reads back as this library.
     let functions = rt.functions(lib);
@@ -599,19 +627,20 @@ mod tests {
 
     #[test]
     fn a_file_is_taken_whole_and_for_its_key_only() {
-        let k = key("kernel", false, "Version 27.2 (Build 26B131)", "Apple M3 Ultra");
-        for (src, metal4, system, gpu) in [
-            ("kernel ", false, "Version 27.2 (Build 26B131)", "Apple M3 Ultra"),
-            ("kernel", true, "Version 27.2 (Build 26B131)", "Apple M3 Ultra"),
-            ("kernel", false, "Version 27.3 (Build 26C5)", "Apple M3 Ultra"),
-            ("kernel", false, "Version 27.2 (Build 26B131)", "Apple M5 Max"),
+        let k = key("kernel", Mode::Default, "Version 27.2 (Build 26B131)", "Apple M3 Ultra");
+        for (src, mode, system, gpu) in [
+            ("kernel ", Mode::Default, "Version 27.2 (Build 26B131)", "Apple M3 Ultra"),
+            ("kernel", Mode::Precise, "Version 27.2 (Build 26B131)", "Apple M3 Ultra"),
+            ("kernel", Mode::Metal4, "Version 27.2 (Build 26B131)", "Apple M3 Ultra"),
+            ("kernel", Mode::Default, "Version 27.3 (Build 26C5)", "Apple M3 Ultra"),
+            ("kernel", Mode::Default, "Version 27.2 (Build 26B131)", "Apple M5 Max"),
         ] {
-            assert_ne!(k, key(src, metal4, system, gpu));
+            assert_ne!(k, key(src, mode, system, gpu));
         }
         let lib: Vec<u8> = b"MTLB".iter().copied().chain((0..500u32).map(|i| i as u8)).collect();
         let file = pack(&k, 7, &lib);
         assert_eq!(unpack(&file, &k), Some((&lib[..], 7)));
-        let other = key("another", false, "", "");
+        let other = key("another", Mode::Default, "", "");
         assert_eq!(unpack(&file, &other), None, "another key's file");
         assert_eq!(unpack(&file[..file.len() - 1], &k), None, "cut short");
         assert_eq!(unpack(&file[..HEADER], &k), None, "a header alone");
@@ -706,7 +735,7 @@ mod tests {
         };
         let both = ["thrice".to_string(), "twice".to_string()];
         let get = |dir: Option<&Path>, src: &str| {
-            let (lib, read) = library_in(dir, &o, device, src, false).unwrap();
+            let (lib, read) = library_in(dir, &o, device, src, Mode::Default).unwrap();
             (names(&rt, lib), read)
         };
         let dir = dir.path();
@@ -762,7 +791,7 @@ mod tests {
         }
 
         // A source that does not compile gives the compiler's words and no file.
-        let e = library_in(Some(dir), &o, device, "kernel void broken( {", false).unwrap_err();
+        let e = library_in(Some(dir), &o, device, "kernel void broken( {", Mode::Default).unwrap_err();
         assert!(e.contains("error"), "{e}");
         assert_eq!(files().len(), 2);
 

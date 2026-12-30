@@ -6,7 +6,7 @@ use super::decode::{Fns, run_concurrent};
 use super::*;
 
 /// A device buffer released when dropped.
-struct Owned {
+pub(super) struct Owned {
     id: Id,
     release: (MsgVoid, Sel),
 }
@@ -219,5 +219,199 @@ impl MetalBackend {
         }
         self.stats.calls.fetch_add(1, Ordering::Relaxed);
         ok
+    }
+}
+
+impl MetalBackend {
+    /// A separate library so that disabling fast math affects only the
+    /// indexer. Retain the pipeline for as long as the backend lives.
+    fn index_pipeline(&self) -> Option<Id> {
+        let pipe = self.index_pipe.get_or_init(|| {
+            let release = (self.o.msg_send(), self.sels.release);
+            let lib = match super::libcache::precise(&self.o, self.device, include_str!("metal_index.metal")) {
+                Ok(id) => Owned { id, release },
+                Err(text) => {
+                    if std::env::var_os("OXINFER_DEBUG").is_some() {
+                        eprintln!("[Mistral 5 Metal indexer: {text}]");
+                    }
+                    return None;
+                }
+            };
+            let id = super::guard::kernel_pipeline(&self.o, self.device, &self.guard, lib.id, "m5_index", &|_| None).ok()?;
+            Some(Owned { id, release })
+        });
+        pipe.as_ref().map(|p| p.id)
+    }
+
+    /// Compute a group of prompt scores in the caller's buffers, overlapping
+    /// the previous group's selection. Only the CPU picks positions.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn index_scores_impl(
+        &self,
+        q: &[f32],
+        w: &[f32],
+        keys: &[f32],
+        d: usize,
+        ni: usize,
+        counts: &[usize],
+        stride: usize,
+        out: &mut [f32],
+        mut previous: Option<crate::mistral5::IndexSelection<'_>>,
+    ) -> Option<()> {
+        let n = counts.len();
+        let top = counts.iter().copied().max()?;
+        // All shader offsets are in uint elements (float4 for queries and keys).
+        if d != 128
+            || !matches!(ni, 4 | 8)
+            || top == 0
+            || top > stride
+            || n > u32::MAX as usize / (32 * ni)
+            || top > u32::MAX as usize / 32
+            || stride > u32::MAX as usize / n
+            || q.len() < n * ni * d
+            || w.len() < n * ni
+            || keys.len() < top * d
+            || out.len() < n * stride
+            || !self.takes_index_scores()
+        {
+            return None;
+        }
+        let pipe = self.index_pipeline()?;
+        let f = Fns::new(self);
+        let wrap = |ptr: *const u8, bytes: usize| {
+            let buf = self.wrap(ptr, bytes)?;
+            let owner = Owned {
+                id: buf.id,
+                release: (self.o.msg_send(), self.sels.release),
+            };
+            // wrap can fall back to a copy. The device must write the caller's
+            // memory, and copying the entire key cache defeats the speedup.
+            if !std::ptr::eq(f.contents(buf.id).wrapping_add(buf.offset_bytes), ptr) {
+                return None;
+            }
+            Some((owner, buf.offset_bytes))
+        };
+        let sizes: Vec<u32> = counts.iter().map(|&c| c as u32).collect();
+        let buffers = [
+            wrap(q.as_ptr().cast(), n * ni * d * 4)?,
+            wrap(w.as_ptr().cast(), n * ni * 4)?,
+            wrap(keys.as_ptr().cast(), top * d * 4)?,
+            wrap(out.as_mut_ptr().cast(), n * stride * 4)?,
+            wrap(sizes.as_ptr().cast(), n * 4)?,
+        ];
+        let mut selected = Ok(());
+        let (ok, _) = super::decode::run_concurrent_then(
+            self,
+            &f,
+            std::slice::from_ref(&(0..1)),
+            |e, _| {
+                e.pipe(pipe);
+                for (i, (buf, off)) in buffers.iter().enumerate() {
+                    e.buf(buf.id, *off, i);
+                }
+                e.bytes(&[n as u32, stride as u32, ni as u32, top as u32], 5);
+                let threads = e.fit(256, 32);
+                e.dispatch((n.div_ceil(threads / 32), top.div_ceil(32)), threads);
+            },
+            |done| {
+                if done.is_none()
+                    && let Some(p) = previous.take()
+                {
+                    // Even if selection panics, wait before dropping the
+                    // wrappers and releasing the borrowed slices.
+                    selected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.finish()));
+                }
+            },
+        );
+        if let Err(panic) = selected {
+            std::panic::resume_unwind(panic);
+        }
+        if !ok {
+            return None;
+        }
+        super::decode::pass_ran(&mut []);
+        for (row, &count) in out.chunks_exact_mut(stride).zip(counts) {
+            super::decode::make_wrong(&mut row[..count]);
+        }
+        if !crate::mistral5::index_scores_match(q, w, keys, d, ni, counts, stride, out) {
+            self.index_off.store(true, Ordering::Relaxed);
+            crate::batch::on_host("the device's indexer scores are not the host's");
+            return None;
+        }
+        Some(())
+    }
+}
+
+#[cfg(test)]
+mod index_tests {
+    use super::*;
+
+    #[test]
+    fn metal_index_scores_match_host_and_preserve_padding() {
+        let Ok(be) = MetalBackend::new() else { return };
+        if cfg!(target_abi = "sim") {
+            return;
+        }
+        let mut seed = 5u64;
+        let mut floats = |n: usize| -> Vec<_> {
+            (0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    ((seed >> 40) as f32 / (1u64 << 23) as f32) - 1.0
+                })
+                .collect()
+        };
+        for heads in [4, 8] {
+            let counts = [0usize, 1, 513, 512, 67, 9, 0, 256, 498, 0];
+            let (n, d, stride) = (counts.len(), 128, 523);
+            // Include a non-vector-aligned slice, partial position and row
+            // tiles, and an incomplete final key tile next to stride padding.
+            let q = &floats(n * heads * d + 1)[1..];
+            let w = floats(n * heads);
+            let keys = &floats(513 * d + 1)[1..];
+            let mut out = vec![17.0; n * stride];
+            assert!(be.index_scores(q, &w, keys, d, heads, &counts, stride, &mut out));
+            for (r, &count) in counts.iter().enumerate() {
+                for p in 0..stride {
+                    let mut want = 17.0f32;
+                    if p < count {
+                        want = 0.0;
+                        for h in r * heads..(r + 1) * heads {
+                            want += w[h] * crate::kernels::dot(&q[h * d..][..d], &keys[p * d..][..d]).max(0.0);
+                        }
+                    }
+                    assert_eq!(out[r * stride + p].to_bits(), want.to_bits(), "{heads} heads, row {r}, key {p}");
+                }
+            }
+            assert!(!be.index_scores(q, &w, keys, d, heads, &counts, 512, &mut out));
+            assert!(!be.index_scores(q, &w, &keys[1..], d, heads, &counts, stride, &mut out));
+        }
+    }
+    #[test]
+    fn metal_index_selection_overlaps_groups_without_reordering() {
+        let Ok(be) = MetalBackend::new() else { return };
+        if cfg!(target_abi = "sim") {
+            return;
+        }
+        // A 16 MiB group fits 128 queries at this stride. The next
+        // group has three rows with different counts and a narrower stride.
+        let (d, heads, n, positions, topk) = (128, 4, 131, 32768, 64);
+        let mut keys = vec![0.0; positions * d];
+        for (p, row) in keys.chunks_exact_mut(d).enumerate() {
+            row[0] = p as f32;
+        }
+        let mut q = vec![0.0; n * heads * d];
+        for (r, row) in q.chunks_exact_mut(heads * d).enumerate() {
+            row[0] = if r % 2 == 0 { 1.0 } else { -1.0 };
+        }
+        let counts: Vec<_> = (0..n).map(|r| positions - r).collect();
+        let w = vec![1.0; n * heads];
+        let picked = crate::mistral5::index_select_groups(&be, &q, &w, &keys, d, heads, &counts, topk).unwrap();
+        for (r, (row, &count)) in picked.iter().zip(&counts).enumerate() {
+            // Increasing scores pick the last positions. Ties pick the first.
+            let start = if r % 2 == 0 { count - topk } else { 0 };
+            assert_eq!(row.len(), topk);
+            assert!(row.iter().copied().eq(start as u32..(start + topk) as u32));
+        }
     }
 }

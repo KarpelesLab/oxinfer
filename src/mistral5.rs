@@ -1912,6 +1912,48 @@ fn device_index_requested(n: usize, work: usize) -> bool {
     n >= rows && work >= min
 }
 
+/// Check a device launch against the CPU in the first and last nonempty
+/// rows. The backend validates dimensions and a positive maximum count.
+#[cfg(all(
+    feature = "gpu",
+    not(target_arch = "wasm32"),
+    any(not(any(target_os = "macos", target_os = "ios")), target_arch = "aarch64")
+))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn index_scores_match(
+    q: &[f32],
+    w: &[f32],
+    keys: &[f32],
+    d: usize,
+    ni: usize,
+    counts: &[usize],
+    stride: usize,
+    out: &[f32],
+) -> bool {
+    // The host's own sums at a few places of the first and the last row.
+    let host = |r: usize, p: usize| -> f32 {
+        let mut o = 0f32;
+        for h in 0..ni {
+            let qh = &q[(r * ni + h) * d..(r * ni + h + 1) * d];
+            o += w[r * ni + h] * crate::kernels::dot(qh, &keys[p * d..(p + 1) * d]).max(0.0);
+        }
+        o
+    };
+    // A positive maximum above guarantees at least one nonempty row.
+    let first = counts.iter().position(|&c| c > 0).unwrap();
+    let last = counts.iter().rposition(|&c| c > 0).unwrap();
+    for r in [first, last] {
+        let c = counts[r];
+        for p in [0, c / 3, c / 2 + 1, c - 1] {
+            let p = p.min(c - 1);
+            if host(r, p).to_bits() != out[r * stride + p].to_bits() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// The completed scores of one indexer group. Its host selection
 /// can run while the device scores a separate group.
 pub struct IndexSelection<'a> {
@@ -1937,7 +1979,7 @@ impl IndexSelection<'_> {
 }
 
 /// [`index_select`] with the scores computed by the device where it gives the host's bits
-/// ([`crate::gpu::Backend::index_scores`]: a CUDA device that reads the keys where the
+/// ([`crate::gpu::Backend::index_scores`]: a CUDA or Metal device that reads the keys where the
 /// session has them), the rows a group at a time (32 MB of scores at most) and each row's
 /// highest positions then taken by the host's cores. None where the device does not take
 /// them or the call is too small for it ([`device_index_requested`]).
@@ -4989,13 +5031,18 @@ pub(crate) mod tests {
 
     /// Time scoring and selecting positions for one step or a chunk of a long prompt.
     /// Run this test alone (`--ignored --nocapture`). With `OXINFER_MISTRAL5_DEVICE_INDEX=1`
-    /// it installs CUDA for the process and checks all chosen positions against the CPU.
+    /// it installs the native GPU backend for the process and checks all chosen positions against the CPU.
     #[test]
     #[ignore]
     fn index_select_bench() {
-        let cuda = std::env::var("OXINFER_MISTRAL5_DEVICE_INDEX").is_ok_and(|v| v.trim() == "1");
-        if cuda {
-            let pref = crate::platform::DevicePref::Gpu(crate::platform::GpuKind::Cuda);
+        let gpu = std::env::var("OXINFER_MISTRAL5_DEVICE_INDEX").is_ok_and(|v| v.trim() == "1");
+        if gpu {
+            let kind = if cfg!(any(target_os = "macos", target_os = "ios")) {
+                crate::platform::GpuKind::Metal
+            } else {
+                crate::platform::GpuKind::Cuda
+            };
+            let pref = crate::platform::DevicePref::Gpu(kind);
             let be = crate::gpu::init(&crate::platform::detect(), pref).unwrap().unwrap();
             eprintln!("Scoring on {}", be.name());
         }
@@ -5018,7 +5065,7 @@ pub(crate) mod tests {
                     let q = floats(n * ni * d);
                     let w = floats(n * ni);
                     let host = || index_select_host(&q, &w, &keys, d, ni, &counts, k);
-                    let device = || index_select_device(&q, &w, &keys, d, ni, &counts, k).expect("CUDA declined the indexer");
+                    let device = || index_select_device(&q, &w, &keys, d, ni, &counts, k).expect("GPU declined the indexer");
                     let want = host();
                     let measure = |run: &dyn Fn() -> Vec<Vec<u32>>| {
                         let start = crate::clock::Instant::now();
@@ -5027,14 +5074,14 @@ pub(crate) mod tests {
                         assert!(got == want, "{ni} heads, {n} rows, {positions} positions");
                         ms
                     };
-                    if cuda {
+                    if gpu {
                         measure(&device);
                     }
                     let mut cpu_ms = Vec::new();
                     let mut gpu_ms = Vec::new();
                     for _ in 0..if n == 1 { 31 } else { 5 } {
                         cpu_ms.push(measure(&host));
-                        if cuda {
+                        if gpu {
                             gpu_ms.push(measure(&device));
                         }
                     }
@@ -5043,8 +5090,8 @@ pub(crate) mod tests {
                         v[v.len() / 2]
                     };
                     eprint!("{ni} heads, {n} rows to {positions} positions, CPU {:.3} ms", median(cpu_ms));
-                    if cuda {
-                        eprint!(", CUDA {:.3} ms", median(gpu_ms));
+                    if gpu {
+                        eprint!(", GPU {:.3} ms", median(gpu_ms));
                     }
                     eprintln!();
                 }

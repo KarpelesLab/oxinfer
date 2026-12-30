@@ -5798,28 +5798,10 @@ impl Backend for CudaBackend {
                 decode::product_wrong(&mut out[r * stride..r * stride + counts[r]]);
             }
         }
-        // The host's own sums at a few places of the first and the last row.
-        let host = |r: usize, p: usize| -> f32 {
-            let mut o = 0f32;
-            for h in 0..ni {
-                let qh = &q[(r * ni + h) * d..(r * ni + h + 1) * d];
-                o += w[r * ni + h] * crate::kernels::dot(qh, &keys[p * d..(p + 1) * d]).max(0.0);
-            }
-            o
-        };
-        // A positive maximum above guarantees at least one nonempty row.
-        let first = counts.iter().position(|&c| c > 0).unwrap();
-        let last = counts.iter().rposition(|&c| c > 0).unwrap();
-        for r in [first, last] {
-            let c = counts[r];
-            for p in [0, c / 3, c / 2 + 1, c - 1] {
-                let p = p.min(c - 1);
-                if host(r, p).to_bits() != out[r * stride + p].to_bits() {
-                    self.index_off.store(true, Ordering::Relaxed);
-                    crate::batch::on_host("the device's indexer scores are not the host's");
-                    return false;
-                }
-            }
+        if !crate::mistral5::index_scores_match(q, w, keys, d, ni, counts, stride, out) {
+            self.index_off.store(true, Ordering::Relaxed);
+            crate::batch::on_host("the device's indexer scores are not the host's");
+            return false;
         }
         true
     }
