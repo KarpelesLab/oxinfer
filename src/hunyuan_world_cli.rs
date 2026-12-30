@@ -112,6 +112,56 @@ impl Flags {
         Ok(true)
     }
 
+    // Avoid overwriting depth and masks before reconstruction has read them.
+    fn check_paths(&self, out: &Path, images: &[&PathBuf], mask: Option<&Path>) -> Result<()> {
+        let key = |p: &Path| {
+            p.canonicalize().unwrap_or_else(|_| {
+                let parent = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+                parent
+                    .canonicalize()
+                    .unwrap_or_else(|_| parent.into())
+                    .join(p.file_name().unwrap_or_default())
+            })
+        };
+        let mut used: std::collections::HashSet<_> = images
+            .iter()
+            .map(|p| p.as_path())
+            .chain(mask)
+            .chain(self.pano.as_deref())
+            .chain(self.depth_map.as_deref())
+            .chain(self.foreground.iter().chain(&self.sky).filter_map(|s| match s {
+                Selection::Mask(p) => Some(p.as_path()),
+                _ => None,
+            }))
+            .map(key)
+            .collect();
+        for p in std::iter::once(out)
+            .chain(self.save_pano.as_deref())
+            .chain(self.save_depth.as_deref())
+        {
+            ensure!(
+                used.insert(key(p)),
+                "{} is used more than once, choose distinct input and output paths",
+                p.display()
+            );
+        }
+        Ok(())
+    }
+
+    fn configure_fill(&self, from_text: bool, load: &mut oxinfer::flux::LoadOptions) {
+        // The text transformer has only 64 channels. A separately selected
+        // Fill transformer can still share its companion encoders and VAE.
+        if from_text || self.fill_base.is_some() {
+            load.transformer = None;
+            if self.fill_transformer.is_none() || self.fill_base.is_some() {
+                load.base = self.fill_base.clone();
+            }
+        }
+        if let Some(tr) = &self.fill_transformer {
+            load.transformer = Some(tr.clone());
+        }
+    }
+
     fn validate(&self, images: usize, mask: bool, png: bool) -> Result<Option<Mode>> {
         let has_layers = !self.foreground.is_empty() || self.sky.is_some();
         ensure!(
@@ -206,13 +256,7 @@ fn render(args: &Args, mode: Mode, prompt: &str, image: Option<&RgbImage>, mask:
     }
     let mut load = flux_cli::load_options(args, mode != Mode::Text)?;
     if layer {
-        if let Some(base) = &f.fill_base {
-            load.base = Some(base.clone());
-            load.transformer = None;
-        }
-        if let Some(tr) = &f.fill_transformer {
-            load.transformer = Some(tr.clone());
-        }
+        f.configure_fill(f.pano.is_none() && args.init_images.is_empty() && args.images.is_empty(), &mut load);
     }
     eprintln!("[loading HunyuanWorld {mode:?}, {}]", mode.adapter());
     let pipe = world::load(&args.model, mode, load)?;
@@ -321,9 +365,13 @@ impl Depth {
                 path.display(),
                 bytes.len()
             );
-            return Ok(Self::Given(
-                bytes.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect(),
-            ));
+            let d: Vec<_> = bytes.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect();
+            ensure!(
+                d.iter().all(|&x| x > 0. && x.is_finite()),
+                "{} expected finite positive radial distances",
+                path.display()
+            );
+            return Ok(Self::Given(d));
         }
         let spec = f.depth_model.as_deref().unwrap_or("Ruicheng/moge-vitl");
         let path = Path::new(spec);
@@ -383,8 +431,12 @@ fn write_layers(dir: &Path, scene: &scene::Scene, opts: &mesh::MeshOptions) -> R
             data: s.mask.iter().flat_map(|&m| [m; 3]).collect(),
         };
         write_png(&dir.join(format!("{}-mask.png", s.name)), &mask)?;
-        mesh::write_scene(&dir.join(format!("mesh_layer{i}.ply")), w, h, &[s.layer()], opts)
-            .with_context(|| format!("export layer {}", s.name))?;
+        if mesh::write_nonempty(&dir.join(format!("mesh_layer{i}.ply")), w, h, &[s.layer()], opts)
+            .with_context(|| format!("export layer {}", s.name))?
+            .is_none()
+        {
+            eprintln!("[{} has no triangles, skipped PLY]", s.name);
+        }
     }
     Ok(())
 }
@@ -408,10 +460,7 @@ pub fn run(args: &Args) -> Result<()> {
         f.pano.is_none() || args.size.is_none(),
         "--panorama keeps its original size, omit --size"
     );
-    ensure!(
-        f.save_depth.as_deref() != Some(out) && f.save_pano.as_deref() != Some(out),
-        "choose distinct output paths"
-    );
+    f.check_paths(out, &images, args.mask.as_deref())?;
     if args.profile {
         oxinfer::gpu::set_profiling(true);
     }
@@ -489,6 +538,27 @@ pub fn run(args: &Args) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn separate_fill_and_output_files() {
+        let mut f = Flags::default();
+        let mut load = oxinfer::flux::LoadOptions::default();
+        load.base = Some("dev".into());
+        load.transformer = Some("dev.gguf".into());
+        f.configure_fill(true, &mut load);
+        assert!(load.base.is_none() && load.transformer.is_none());
+        f.fill_transformer = Some("fill.gguf".into());
+        load.base = Some("companions".into());
+        f.configure_fill(true, &mut load);
+        assert_eq!(load.transformer.as_deref(), Some("fill.gguf"));
+        assert_eq!(load.base.as_deref(), Some("companions"));
+        f.save_pano = Some("same".into());
+        f.save_depth = Some("./same".into());
+        assert!(f.check_paths(Path::new("scene.glb"), &[], None).is_err());
+        f.save_depth = None;
+        f.foreground.push(Selection::Mask("same".into()));
+        assert!(f.check_paths(Path::new("scene.glb"), &[], None).is_err());
+    }
+
     #[test]
     fn world_mode_follows_inputs() {
         let mut f = Flags::default();

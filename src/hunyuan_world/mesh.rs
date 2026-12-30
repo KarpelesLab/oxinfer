@@ -58,6 +58,13 @@ pub struct MeshStats {
 /// nodes. For a PLY per layer, call with one layer at a time. An empty layer is
 /// skipped, and a scene with no valid triangles is an error.
 pub fn write_scene(path: &Path, width: usize, height: usize, layers: &[Layer<'_>], options: &MeshOptions) -> Result<MeshStats> {
+    write_nonempty(path, width, height, layers, options)?.context("world mesh has no triangles, check depth, masks, stride and depth jump")
+}
+
+/// Like [`write_scene`], but skip creating a file when no triangle survives.
+/// This lets per-layer exports handle tiny isolated selections in the same
+/// way as a combined scene.
+pub fn write_nonempty(path: &Path, width: usize, height: usize, layers: &[Layer<'_>], options: &MeshOptions) -> Result<Option<MeshStats>> {
     let ext = path.extension().and_then(|s| s.to_str()).unwrap_or_default();
     let textured = ext.eq_ignore_ascii_case("glb");
     ensure!(
@@ -90,10 +97,9 @@ pub fn write_scene(path: &Path, width: usize, height: usize, layers: &[Layer<'_>
             scene.push((layer, geometry));
         }
     }
-    ensure!(
-        !scene.is_empty(),
-        "world mesh has no triangles, check depth, masks, stride and depth jump"
-    );
+    if scene.is_empty() {
+        return Ok(None);
+    }
     let stats = MeshStats {
         layers: scene.len(),
         vertices: scene.iter().map(|(_, g)| g.vertices.len()).sum(),
@@ -105,7 +111,7 @@ pub fn write_scene(path: &Path, width: usize, height: usize, layers: &[Layer<'_>
         write_ply(path, &scene, stats)
     }
     .with_context(|| format!("write world mesh {}", path.display()))?;
-    Ok(stats)
+    Ok(Some(stats))
 }
 
 impl Layer<'_> {
