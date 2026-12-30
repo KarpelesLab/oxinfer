@@ -64,9 +64,9 @@ resized (Lanczos, as Pillow's) to the grid nearest its shape of at most 4096 tok
   becomes another code: with these weights the CPU's decode kernels compute their products
   in three int8 planes instead of one (at no cost in speed: 6.2 against 6.0 tok/s; on the
   released weights it makes no measurable difference, see Agreement).
-  `--quant` changes nothing (the weights stay as stored) and `--save-quantized` says the
-  checkpoint is quantized already. The blocks are repacked at the load, so the process holds
-  about 31 GB while it loads (17.4 GB of file, 14.9 GB of blocks). In the vision tower `mlp.fc1` is NVFP4 and the
+  The weights stay in NVFP4 for every `--quant` setting. Loading the original
+  checkpoint repacks the decoder on each open. A [saved copy](#mapped-nvfp4)
+  keeps those blocks on disk. In the vision tower `mlp.fc1` is NVFP4 and the
   other matrices MXFP8 (E4M3 values with a power of two per 32, `weight_scale_inv`); both
   are read as stored.
 - **INT4** (`weight_packed`, `weight_scale`, `weight_offset`: 4-bit codes with a float16
@@ -79,6 +79,29 @@ resized (Lanczos, as Pillow's) to the grid nearest its shape of at most 4096 tok
   holds the tower as `Q4_1` / `Q8_0`, its query and key rows (and biases) in that order of
   pairs too and one patch embedding per frame, and is found beside the model (`--mmproj`
   names another).
+
+### Mapped NVFP4
+
+For repeated runs or [weight streaming](streaming.md), repack the ModelOpt
+release once. Allow about 17.4 GB of additional disk space for the copy.
+
+```sh
+oxinfer --model meta-models/Muse-Glimmer-1.5-30B-NVFP4 --save-quantized glimmer-mapped
+oxinfer --model glimmer-mapped --mmap -p "Why is the sky blue?"
+oxinfer --model glimmer-mapped --stream --cache-budget-gb 6 -p "Why is the sky blue?"
+```
+
+The writer reads the original files through memory maps and interleaves
+codes and scales in a 9 MiB scratch buffer. It keeps the input scales,
+global factors, tokenizer and vision tower. Each saved weight is an array
+of 36-byte blocks for 64 values. The `oxinfer_nvfp4=ggml` metadata identifies
+this layout. The saved directory is for oxinfer.
+
+On Linux x86-64, a seven-token raw prompt on the released model produced
+the same 202,048 FP32 logits byte for byte on the CPU from the original
+release, the mapped copy and the streamed copy with a 6 GB cache budget.
+The test `saved_nvfp4_maps_blocks_and_preserves_vision` also compares
+image features and a decode step on a tiny model.
 
 ## Chat format
 

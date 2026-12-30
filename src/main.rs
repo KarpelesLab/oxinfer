@@ -548,6 +548,7 @@ fn usage() -> ! {
          \x20 --save-quantized DIR write a checkpoint with the weights already quantized to --quant (loads\n\
          \x20                      zero-copy with no quantization pass; for browsers, mmap); Qwen keeps\n\
          \x20                      its vision tower (bf16), Gemma's towers are left out\n\
+         \x20                      Glimmer NVFP4 saves mapped blocks and keeps its vision tower\n\
          \n\
          image generation (a diffusers folder: Stable Diffusion 1.x / 2.x, SD-Turbo, SDXL):\n\
          \x20 -o, --output FILE     PNG to write (default image.png)\n\
