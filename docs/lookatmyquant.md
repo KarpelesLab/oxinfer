@@ -212,6 +212,29 @@ each chunk and generated token matched byte for byte.
 | fast | Prompt | 8,872 (8.65 GB) | 5,783 (5.72 GB) |
 | fast | Decode | 1,263 (1.19 GB) | 397 (0.38 GB) |
 
+### CUDA kernel measurements
+
+The CUDA kernels now keep the Hadamard butterflies in registers, read
+aligned inputs four floats at a time, and use constant shifts for the
+2–4 bit trellis and 4, 5, 6 and 8 bit Lloyd-Max codes. In a routed
+expert, four rows of a trellis matrix share the same input values.
+The order of the dot products is unchanged.
+
+These CUDA event timings use an RTX 5080, the 3.5-10.6GB pack, the stock
+router and a 4,722 MiB cache. The prompt was the first 256 tokens of
+`tools/bench/corpus.txt` in two chunks. The decode rows give median
+time per kernel launch over 16 greedy steps. Timing each launch separately
+adds overhead. The logits matched byte for byte after both chunks and
+every decode step.
+
+| Kernel | Before | After |
+|---|---:|---:|
+| Prompt expert matrix products, all 160 launches | 330 ms | 154 ms |
+| Decode Hadamard transform (`lq_fold`) | 7.10 µs | 6.03 µs |
+| Decode matrix-vector product (`lq_mv`) | 8.83 µs | 8.00 µs |
+| Decode expert gate and up projections (`lq_xgu`) | 44.26 µs | 20.59 µs |
+| Decode expert down projection (`lq_xdn`) | 23.81 µs | 14.27 µs |
+
 ## CPU expert cache in split packs
 
 With the default 256 MiB, cold experts used early in one pass can fall
@@ -236,6 +259,7 @@ system can serve from its file cache.
 | stock | Decode | 81,271 | 53,817 |
 | fast | Prompt | 31,047 | 29,763 |
 | fast | Decode | 38,594 | 37,217 |
+
 
 ## GPU expert cache in split packs (December 21)
 

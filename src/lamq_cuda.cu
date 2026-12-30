@@ -901,6 +901,13 @@ extern "C" __global__ void __launch_bounds__(256) k_attn(const float* q, const f
 }
 
 // ---- A prompt pass's routed experts (see lamq_metal.metal's lq_pgemm / lq_pcomb).
+template <u32 bits>
+__device__ __forceinline__ void lq_trellis_weights(float* w, const float* tab, LqRow rw, u32 n, u32 g) {
+    u64 v = lq_trellis8<bits>(rw, n, g);
+    #pragma unroll
+    for (u32 u = 0; u < 8u; u++) w[u] = tab[(u32)(v >> ((7u - u) * bits)) & 4095u];
+}
+
 // out[p, r] = scale_r * (row r of side `side` of pair p's expert . x of pair p) for the pairs of
 // a tile (up to 8 consecutive pairs of one expert: tiles holds the first pair and the count),
 // each row's codes decoded once for the tile. x of pair p: row ptok[p] (by_pair 0) or row p.
@@ -931,7 +938,10 @@ extern "C" __global__ void __launch_bounds__(256) lq_pgemm(const XD* xd, const f
         float acc[8] = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
         for (u32 g = lane; g < n / 8u; g += 32u) {
             float w[8];
-            if (k <= 4u) {
+            if (k == 2u) lq_trellis_weights<2>(w, tt, rw, n, g);
+            else if (k == 3u) lq_trellis_weights<3>(w, tt, rw, n, g);
+            else if (k == 4u) lq_trellis_weights<4>(w, tt, rw, n, g);
+            else if (k == 1u) {
                 u64 v = lq_rd(rw.w, rw.boff, (n - 8u - 8u * g) * k, rb * 8u);
                 for (u32 u = 0; u < 8u; u++) w[u] = tt[(u32)(v >> ((7u - u) * k)) & 4095u];
             } else {
@@ -941,9 +951,13 @@ extern "C" __global__ void __launch_bounds__(256) lq_pgemm(const XD* xd, const f
             }
             for (u32 c = 0; c < 8u; c++) {
                 if (c >= cnt) break;
-                const float* xv = xs[c] + 8u * g;
+                // The prompt arena is 256-byte aligned, rows a multiple of eight floats.
+                const float4* xv = (const float4*)(xs[c] + 8u * g);
+                float4 l = xv[0], r4 = xv[1];
+                const float v8[8] = {l.x, l.y, l.z, l.w, r4.x, r4.y, r4.z, r4.w};
                 float a = 0.f;
-                for (u32 u = 0; u < 8u; u++) a += w[u] * xv[u];
+                #pragma unroll
+                for (u32 u = 0; u < 8u; u++) a += w[u] * v8[u];
                 acc[c] += a;
             }
         }
