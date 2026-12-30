@@ -3,6 +3,7 @@
 use anyhow::{Result, anyhow, bail};
 use serde::Deserialize;
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
+use std::borrow::Cow;
 use std::collections::{BinaryHeap, HashMap};
 use std::fmt;
 
@@ -40,30 +41,39 @@ impl<'de> Deserialize<'de> for VocabJson {
     }
 }
 
-/// A BPE merge: `"a b"` (legacy) or `["a", "b"]`.
-pub struct MergeJson(pub String, pub String);
+/// A BPE merge: `"a b"` (legacy) or `["a", "b"]`. The spellings are
+/// only needed while building the merge table. Borrow them from the JSON
+/// whenever possible and keep owned text for escaped strings.
+pub struct MergeJson<'a>(pub Cow<'a, str>, pub Cow<'a, str>);
 
 fn merge_pair(s: &str) -> Option<(&str, &str)> {
     let (a, b) = s.split_once(' ')?;
     (!b.contains(' ')).then_some((a, b))
 }
 
-impl<'de> Deserialize<'de> for MergeJson {
+impl<'de: 'a, 'a> Deserialize<'de> for MergeJson<'a> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
         struct V;
         impl<'de> Visitor<'de> for V {
-            type Value = MergeJson;
+            type Value = MergeJson<'de>;
             fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
                 f.write_str("a merge (\"a b\" or [\"a\", \"b\"])")
             }
-            fn visit_str<E: de::Error>(self, s: &str) -> std::result::Result<MergeJson, E> {
+            fn visit_borrowed_str<E: de::Error>(self, s: &'de str) -> std::result::Result<Self::Value, E> {
                 merge_pair(s)
-                    .map(|(a, b)| MergeJson(a.to_string(), b.to_string()))
+                    .map(|(a, b)| MergeJson(a.into(), b.into()))
                     .ok_or_else(|| E::custom(format!("bad merge {s:?}")))
             }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut s: A) -> std::result::Result<MergeJson, A::Error> {
-                let a: String = s.next_element()?.ok_or_else(|| de::Error::custom("empty merge"))?;
-                let b: String = s.next_element()?.ok_or_else(|| de::Error::custom("merge with one part"))?;
+            fn visit_str<E: de::Error>(self, s: &str) -> std::result::Result<Self::Value, E> {
+                merge_pair(s)
+                    .map(|(a, b)| MergeJson(a.to_owned().into(), b.to_owned().into()))
+                    .ok_or_else(|| E::custom(format!("bad merge {s:?}")))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut s: A) -> std::result::Result<Self::Value, A::Error> {
+                #[derive(Deserialize)]
+                struct Part<'a>(#[serde(borrow)] Cow<'a, str>);
+                let Part(a) = s.next_element()?.ok_or_else(|| de::Error::custom("empty merge"))?;
+                let Part(b) = s.next_element()?.ok_or_else(|| de::Error::custom("merge with one part"))?;
                 Ok(MergeJson(a, b))
             }
         }
@@ -73,12 +83,12 @@ impl<'de> Deserialize<'de> for MergeJson {
 
 /// The `model` object of `tokenizer.json`.
 #[derive(Deserialize)]
-pub struct ModelJson {
+pub struct ModelJson<'a> {
     #[serde(rename = "type")]
     ty: Option<String>,
     vocab: Option<VocabJson>,
-    #[serde(default)]
-    merges: Option<Vec<MergeJson>>,
+    #[serde(default, borrow)]
+    merges: Option<Vec<MergeJson<'a>>>,
     #[serde(default)]
     unk_token: Option<String>,
     #[serde(default)]
@@ -111,7 +121,7 @@ pub enum Model {
     WordLevel(WordLevel),
 }
 
-impl ModelJson {
+impl ModelJson<'_> {
     fn bpe_options(self) -> BpeOptions {
         BpeOptions {
             unk_token: self.unk_token,
@@ -127,7 +137,7 @@ impl ModelJson {
 }
 
 impl Model {
-    pub fn from_json(mut m: ModelJson) -> Result<Model> {
+    pub fn from_json(mut m: ModelJson<'_>) -> Result<Model> {
         let ty = match m.ty.as_deref() {
             Some(t) => t.to_string(),
             None => match (&m.vocab, &m.merges) {
@@ -177,7 +187,7 @@ impl Model {
     }
 
     /// The tables come from the checkpoint. The settings are the same as in its JSON export.
-    pub(super) fn from_bpe(m: ModelJson, ids: HashMap<String, u32>, merges: super::BpeMerges<'_>) -> Result<Model> {
+    pub(super) fn from_bpe(m: ModelJson<'_>, ids: HashMap<String, u32>, merges: super::BpeMerges<'_>) -> Result<Model> {
         let (tokens, unique) = TokenTable::new(ids.iter().map(|(s, &id)| (s.as_str(), id)));
         // GGUF and Tekken assign unique ids. A malformed tiktoken.model can
         // give two strings the same rank, leaving decoding order-dependent.

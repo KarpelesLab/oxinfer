@@ -47,6 +47,34 @@ fn byte_level_decodes_across_tokens_and_keeps_literal_tokens_whole() {
 }
 
 #[test]
+fn merges_borrow_plain_text_and_decode_json_escapes() {
+    use models::MergeJson;
+    use std::borrow::Cow;
+    let MergeJson(a, b) = serde_json::from_str(r#""a b""#).unwrap();
+    assert!(matches!(a, Cow::Borrowed("a")));
+    assert!(matches!(b, Cow::Borrowed("b")));
+    let MergeJson(a, b) = serde_json::from_str(r#"["ab","\u0061"]"#).unwrap();
+    assert!(matches!(a, Cow::Borrowed("ab")));
+    assert!(matches!(b, Cow::Owned(ref text) if text == "a"));
+
+    let spec = r#"{"model":{"type":"BPE","vocab":{"a":0,"b":1,"c":2,"ab":3,"aba":4,"abac":5},
+        "merges":["a b",["ab","\u0061"],"aba \u0063"]}}"#;
+    let mut value: Value = serde_json::from_str(spec).unwrap();
+    for t in [tok(spec), from_value(&value).unwrap()] {
+        assert_eq!(t.encode_literal("abacaba").unwrap(), [5, 4]);
+    }
+    for invalid in [
+        serde_json::json!("a b c"),
+        serde_json::json!(["a"]),
+        serde_json::json!(["a", "b", "c"]),
+    ] {
+        value["model"]["merges"][0] = invalid;
+        assert!(Tokenizer::from_bytes(value.to_string()).is_err());
+        assert!(from_value(&value).is_err());
+    }
+}
+
+#[test]
 fn short_bpe_matches_the_heap_for_both_ranking_rules() {
     // Identical merge graphs on two alphabets. Greek letters are beyond
     // the ByteLevel table so the second always uses the general heap.

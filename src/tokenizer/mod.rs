@@ -100,7 +100,7 @@ fn yes() -> bool {
 }
 
 #[derive(Deserialize)]
-struct FileJson {
+struct FileJson<'a> {
     #[serde(default)]
     added_tokens: Vec<AddedTokenJson>,
     #[serde(default)]
@@ -115,7 +115,8 @@ struct FileJson {
     truncation: Option<Value>,
     #[serde(default)]
     padding: Option<Value>,
-    model: ModelJson,
+    #[serde(borrow)]
+    model: ModelJson<'a>,
 }
 
 /// Which end truncation and padding apply to.
@@ -669,7 +670,7 @@ impl BpeSpec<'_> {
     }
 
     pub fn build(self) -> Result<Tokenizer> {
-        let f: FileJson = serde_json::from_value(self.settings).context("tokenizer.json")?;
+        let f = FileJson::deserialize(&self.settings).context("tokenizer.json")?;
         Tokenizer::from_parts(f, |m| Model::from_bpe(m, self.vocab, self.merges))
     }
 }
@@ -683,11 +684,11 @@ impl Tokenizer {
 
     /// Parses the contents of a `tokenizer.json`.
     pub fn from_bytes(bytes: impl AsRef<[u8]>) -> Result<Tokenizer> {
-        let f: FileJson = serde_json::from_slice(bytes.as_ref()).context("tokenizer.json")?;
+        let f: FileJson<'_> = serde_json::from_slice(bytes.as_ref()).context("tokenizer.json")?;
         Self::from_parts(f, Model::from_json)
     }
 
-    fn from_parts(f: FileJson, make_model: impl FnOnce(ModelJson) -> Result<Model>) -> Result<Tokenizer> {
+    fn from_parts<'a>(f: FileJson<'a>, make_model: impl FnOnce(ModelJson<'a>) -> Result<Model>) -> Result<Tokenizer> {
         let model = make_model(f.model)?;
         let some = |v: Option<Value>| v.filter(|v| !v.is_null());
         let normalizer = some(f.normalizer).map(|v| Normalizer::from_json(&v)).transpose()?;
@@ -1466,7 +1467,7 @@ pub fn check_ids(ids: &[u32], vocab: usize, what: &str) -> Result<()> {
 
 /// Builds a tokenizer from a JSON value (as the GGUF and vocabulary converters produce).
 pub fn from_value(v: &Value) -> Result<Tokenizer> {
-    Tokenizer::from_bytes(serde_json::to_vec(v).map_err(|e| anyhow!("tokenizer json: {e}"))?)
+    Tokenizer::from_parts(FileJson::deserialize(v).context("tokenizer.json")?, Model::from_json)
 }
 
 #[cfg(test)]
