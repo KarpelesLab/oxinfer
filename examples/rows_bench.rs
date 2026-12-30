@@ -15,6 +15,10 @@
 //! threads; on a device, streamed decoding forced on); with `OXINFER_ROWS_STREAM_KEEP=1` its
 //! streamed units are left in the page cache after use (read in place every step, nothing read
 //! from storage once they are in: what the device's kernels over the mapped pages cost).
+//! `OXINFER_ROWS_EXPERT_MB=N`: set the streamed expert budget, or the
+//! host cold-expert cache of a split LookAtMyQuant pack, in MiB.
+//! `OXINFER_ROWS_CORPUS=FILE`: tokenize a UTF-8 file and take prompts
+//! from evenly spaced offsets instead of using synthetic token IDs.
 //! `OXINFER_ROWS_CTX=N`: sessions of N tokens instead of 137. `OXINFER_ROWS_KV=f16`: half KV
 //! caches (`kv_cache=f16`), which Qwen-family models keep on the CPU only: with
 //! `OXINFER_ROWS_CPU=1` (on a device the run stops with a line that says so).
@@ -56,7 +60,16 @@ fn main() {
         let plat = oxinfer::platform::detect();
         oxinfer::gpu::init(&plat, DevicePref::Auto).unwrap().expect("a GPU");
     }
-    let files = ModelFiles::open(path, false).unwrap();
+    let mut files = ModelFiles::open(path, false).unwrap();
+    let expert_mb = std::env::var("OXINFER_ROWS_EXPERT_MB")
+        .ok()
+        .map(|s| s.parse::<usize>().expect("OXINFER_ROWS_EXPERT_MB: MiB"));
+    if files.lamq().is_some() {
+        oxinfer::lamq::configure(&mut files, None, expert_mb).unwrap();
+    } else if expert_mb.is_some() && std::env::var_os("OXINFER_ROWS_STREAM").is_none() {
+        panic!("OXINFER_ROWS_EXPERT_MB needs OXINFER_ROWS_STREAM or a split LookAtMyQuant pack");
+    }
+    let cold = files.lamq().and_then(|p| p.cold());
     let cfg = oxinfer::config::QwenConfig::load(path).unwrap();
     let mut model = oxinfer::qwen::QwenModel::load(cfg, &files, oxinfer::model::Quant::Bf16).unwrap();
     if let Err(e) = model.set_kv_half(kv_half) {
@@ -69,6 +82,7 @@ fn main() {
         let gb: f64 = gb.parse().expect("OXINFER_ROWS_STREAM: gigabytes");
         let mut opts = oxinfer::stream::StreamOptions::default();
         opts.cache_budget = Some((gb * 1e9) as u64);
+        opts.part_cache_bytes = expert_mb.map(|mb| (mb as u64).checked_mul(1 << 20).expect("expert budget too large"));
         opts.io_threads = 8;
         opts.evict = std::env::var_os("OXINFER_ROWS_STREAM_KEEP").is_none();
         oxinfer::gpu::set_stream_decode(Some(!on_cpu));
@@ -88,12 +102,27 @@ fn main() {
     let mut alone: Vec<Vec<f32>> = Vec::new();
     // `OXINFER_ROWS_CTX=N`: sessions of N tokens (137 by default).
     let ctx: u32 = std::env::var("OXINFER_ROWS_CTX").ok().and_then(|v| v.parse().ok()).unwrap_or(137);
+    let corpus = std::env::var_os("OXINFER_ROWS_CORPUS").map(|file| {
+        let text = std::fs::read_to_string(file).expect("read prompt corpus");
+        let tok = oxinfer::engine::load_tokenizer(path).expect("load tokenizer");
+        tok.encode(text.as_str(), false).expect("tokenize prompt corpus").get_ids().to_vec()
+    });
+    assert!(
+        ctx > 0 && steps > 0 && !counts.contains(&0),
+        "context, steps and batch widths must be positive"
+    );
     for &b in &counts {
         let mut sess: Vec<_> = (0..b)
             .map(|i| {
                 let mut s = model.new_session();
-                let p: Vec<u32> = (0..ctx).map(|j| (j * 97 + 13 * i as u32 + 5) % 30000).collect();
-                model.forward(&mut s, &p);
+                if let Some(ids) = &corpus {
+                    let offset = i * ids.len() / b;
+                    let prompt = ids.get(offset..offset + ctx as usize).expect("corpus too short for the prompts");
+                    model.forward(&mut s, prompt);
+                } else {
+                    let p: Vec<u32> = (0..ctx).map(|j| (j * 97 + 13 * i as u32 + 5) % 30000).collect();
+                    model.forward(&mut s, &p);
+                }
                 s
             })
             .collect();
@@ -107,11 +136,13 @@ fn main() {
         let profile = std::env::var_os("OXINFER_ROWS_PROFILE").is_some();
         let serial = std::env::var_os("OXINFER_ROWS_SERIAL").is_some();
         let mut before = None;
+        let mut cold_before = None;
         let mut faults0 = None;
         let rows0 = oxinfer::qwen::QwenModel::gpu_row_steps();
         for step in 0..steps + 2 {
             if step == 2 && !check {
                 before = streamer.as_ref().map(|s| s.stats());
+                cold_before = cold.as_ref().map(|s| s.stats());
             }
             if profile && step == 2 {
                 oxinfer::prof::reset();
@@ -173,6 +204,19 @@ fn main() {
                 delta.parts as f64 / steps as f64,
                 delta.bytes_read as f64 / (1048576.0 * steps as f64),
             );
+            if delta.parts > 0 {
+                println!(
+                    "{b} sessions: {} of {} expert requests hit the cache",
+                    delta.parts_cached, delta.parts
+                );
+            }
+        }
+        if let (Some(store), Some(before)) = (&cold, cold_before) {
+            let after = store.stats();
+            let hits = after.hits - before.hits;
+            let misses = after.misses - before.misses;
+            let mib = (after.bytes_read - before.bytes_read) as f64 / (1048576.0 * steps as f64);
+            println!("{b} sessions: {hits} cold expert hits, {misses} misses, {mib:.1} MiB read per timed step");
         }
         if diff.3 > 0 {
             println!(
