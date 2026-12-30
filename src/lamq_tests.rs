@@ -847,6 +847,40 @@ fn tiny_pack_decodes_on_metal() {
         );
     }
     tiny_pack_gpu_check("metal");
+    metal_prompt_with_adapter();
+}
+
+/// Larger than the tiny pack so the prompt exceeds Metal's submission
+/// threshold. Compare the folded product and its unrotated update against
+/// the CPU. A pass counter also catches silently dropping to the host.
+#[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+fn metal_prompt_with_adapter() {
+    let (t, ni, no, rank) = (83, 2048, 1024, 16);
+    let mut r = Rng(92);
+    let kind = GgmlType::RTR3;
+    let mut codes = PageVec::zeroed(no * kind.row_bytes(ni));
+    for c in codes.iter_mut() {
+        *c = r.u() as u8;
+    }
+    let scales: Vec<_> = (0..no).map(|_| r.f() * 0.02).collect();
+    let mut l = Lin::gguf(matrix(kind, codes.into(), &scales, &tiny_table(kind), no, ni).unwrap());
+    l.fold = Some(fold(r.signs(ni)));
+    let a = (0..rank * ni).map(|_| r.f() * 0.02).collect();
+    let b: Vec<_> = (0..no * rank).map(|_| r.f() * 0.25).collect();
+    l.set_lora(Some(Box::new(crate::lora::LoraDelta::fixed(a, &b, rank, ni, no))));
+    let x: Vec<_> = (0..t * ni).map(|_| r.f()).collect();
+    let project = || {
+        let mut y = vec![0.; t * no];
+        crate::model::linear(&l, no, ni, &x, t, &mut y);
+        y
+    };
+    let expected = crate::gpu::on_cpu(project);
+    let passes = crate::gpu::metal_passes();
+    let got = project();
+    assert!(crate::gpu::metal_passes() > passes);
+    for (a, b) in got.iter().zip(expected) {
+        assert!((a - b).abs() < 1e-4, "Metal {a}, CPU {b}");
+    }
 }
 
 /// The tiny split pack on a Metal device that computes something else, and on one that fails

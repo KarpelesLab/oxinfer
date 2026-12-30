@@ -452,6 +452,13 @@ steps gave 57.0 and 57.2 tok/s after 128 and 512 prompt tokens, up from
 55.1 and 56.1. The pack's 22 Metal kernels also use the kernel cache.
 Compiling that library took 103 ms and loading it again took under 1 ms.
 
+A dense projection with a LoRA adapter can also run its base product
+on Metal. The CPU rotates the input for that product and adds the
+adapter update from the original input once the result is back.
+Repeating the 32-step comparison above gave 185.7, 341.5 and 387.0
+prompt tokens/s at 128, 512 and 1,024 tokens, up from 157.1, 258.3 and
+299.5. All output IDs and top-five log probabilities matched bit for bit.
+
 ## Decoding on CUDA
 
 `src/lamq_cuda.rs` runs the same one-token graph with kernels of its own (`src/lamq_cuda.cu`:

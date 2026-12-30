@@ -1558,7 +1558,10 @@ fn linear_multi_lamq_device(jobs: &mut [(&Lin, usize, &mut [f32])], n_in: usize,
     let mut gpu_meta: Vec<(&Lin, usize)> = Vec::new();
     for (l, n, y) in jobs.iter_mut() {
         let dev = match (be, &l.w) {
-            (Some(b), Weight::Gguf(m)) if m.kind.is_lamq() && l.active_lora().is_none() && b.wants(*n, n_in, t) => {
+            // This is only the base product. Even with an adapter, Metal can
+            // multiply the packed weight by xf. The caller adds the LoRA
+            // update once, from the original x, after the readback.
+            (Some(b), Weight::Gguf(m)) if m.kind.is_lamq() && b.wants(*n, n_in, crate::gpu::asked_rows(t)) => {
                 l.device_weight_unfolded(*n, n_in)
             }
             _ => None,
