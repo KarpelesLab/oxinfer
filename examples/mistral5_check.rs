@@ -11,7 +11,7 @@
 //! mistral5_check --plan SPEC CACHE
 //! mistral5_check --vision MODEL MMPROJ.gguf W H
 //! mistral5_check --fp8-grid MODEL
-//! mistral5_check --long MODEL TEXT N [--chunk C] [--steps K] [--cpu] [--quant Q] [--dump FILE]
+//! mistral5_check --long MODEL TEXT N [--chunk C] [--steps K] [--cpu] [--quant Q] [--dump FILE] [--dump-hidden FILE] [--locks]
 //! mistral5_check --compare-dumps A B VOCAB
 //! ```
 //!
@@ -173,18 +173,24 @@ fn rss() -> (f64, f64) {
     (kb("VmRSS:") / 1024.0, kb("RssAnon:") / 1024.0)
 }
 
-/// `--long MODEL TEXT N [--chunk C] [--steps K] [--cpu] [--quant Q] [--dump FILE]`: the first N
+/// `--long MODEL TEXT N [--chunk C] [--steps K] [--cpu] [--quant Q] [--dump FILE] [--dump-hidden FILE] [--locks]`: the first N
 /// tokens of TEXT (after `<s>`) as a prompt in chunks of C (default 1024), then K greedy
 /// steps: the rate of every eighth of the prompt, the session's memory, the indexers' choices
 /// for the prompt's last token, then going back to the prompt's end (a checkpoint) and the
 /// same steps again. `--dump` writes the logits after the prompt and after each step (f32)
 /// and, in `FILE.sel`, each attention block's chosen positions for the prompt's last token.
+/// `--dump-hidden` writes every prompt hidden row as little-endian f32s, without a header.
+/// This mode submits one chunk per call and includes disk writes in the prompt time.
+/// `--locks` reports the expert weights locked for in-place device reads after each call.
 fn long(mut args: impl Iterator<Item = String>) -> Result<()> {
-    let usage = "--long MODEL TEXT N [--chunk C] [--steps K] [--cpu] [--quant Q] [--dump FILE]";
+    use std::io::{BufWriter, Write};
+    let usage = "--long MODEL TEXT N [--chunk C] [--steps K] [--cpu] [--quant Q] [--dump FILE] [--dump-hidden FILE] [--locks]";
     let model = args.next().context(usage)?;
     let text = args.next().context(usage)?;
     let n: usize = args.next().context(usage)?.parse()?;
+    anyhow::ensure!(n > 0, "expected a positive prompt length");
     let (mut chunk, mut steps, mut cpu, mut dump) = (0usize, 16usize, false, None);
+    let (mut hidden, mut locks) = (None, false);
     let mut quant = oxinfer::model::Quant::Bf16;
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -192,9 +198,17 @@ fn long(mut args: impl Iterator<Item = String>) -> Result<()> {
             "--steps" => steps = args.next().context(usage)?.parse()?,
             "--cpu" => cpu = true,
             "--quant" => quant = oxinfer::model::Quant::parse(&args.next().context(usage)?).context("--quant bf16|q8|q4")?,
+            "--dump-hidden" => hidden = Some(args.next().context(usage)?),
+            "--locks" => locks = true,
             "--dump" => dump = Some(args.next().context(usage)?),
             other => anyhow::bail!("unknown argument {other}"),
         }
+    }
+    if let (Some(a), Some(b)) = (&dump, &hidden) {
+        anyhow::ensure!(
+            a != b && format!("{a}.sel") != *b,
+            "give the logits, selections and hidden rows separate files"
+        );
     }
     // (The engine's chunks: 512 tokens on the CPU, 1024 with a device.)
     if chunk == 0 {
@@ -228,16 +242,40 @@ fn long(mut args: impl Iterator<Item = String>) -> Result<()> {
     let (rss0, anon0) = rss();
     let mut sess = m.new_session();
     oxinfer::prof::reset();
+    let mut hidden = hidden
+        .map(|path| {
+            std::fs::File::create(&path)
+                .map(BufWriter::new)
+                .with_context(|| format!("create {path}"))
+        })
+        .transpose()?;
     let t0 = std::time::Instant::now();
     let (mut last, mut mark, mut tm) = (Vec::new(), 0usize, std::time::Instant::now());
     // As the engine reads a prompt (`generate::prefill`: its chunks, and the prompt GEMM of
     // a language model's prompt), an eighth at a time.
-    let chunks: Vec<&[u32]> = ids.chunks(n.div_ceil(8).next_multiple_of(chunk)).collect();
+    // prefill returns only its final chunk. Ask for one at a time
+    // when the caller needs hidden rows for every position.
+    let group = if hidden.is_some() {
+        chunk
+    } else {
+        n.div_ceil(8).next_multiple_of(chunk)
+    };
+    let chunks: Vec<&[u32]> = ids.chunks(group).collect();
     for (i, c) in chunks.iter().enumerate() {
         if i + 1 == chunks.len() {
             oxinfer::mistral5::selection_log(true);
         }
         let hs = oxinfer::generate::prefill(&m, &mut sess, c, chunk, &[]);
+        if let Some(file) = &mut hidden {
+            anyhow::ensure!(hs.len() == c.len() * h, "missing prompt hidden rows ending at {}", sess.pos);
+            for value in &hs {
+                file.write_all(&value.to_le_bytes())?;
+            }
+        }
+        if locks {
+            let bytes = oxinfer::gpu::active().map_or(0, |b| b.locked_inplace());
+            println!("{bytes} bytes of expert weights locked for the device at token {}", sess.pos);
+        }
         last = hs[hs.len() - h..].to_vec();
         {
             let (r, a) = rss();
@@ -251,6 +289,9 @@ fn long(mut args: impl Iterator<Item = String>) -> Result<()> {
             );
             (mark, tm) = (sess.pos, std::time::Instant::now());
         }
+    }
+    if let Some(mut file) = hidden {
+        file.flush()?;
     }
     // (The choices of the prompt's last pass.)
     let mut sel = oxinfer::mistral5::selection_log(false);

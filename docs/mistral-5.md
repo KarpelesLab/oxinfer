@@ -477,6 +477,28 @@ steps and 1.0 / 1.4 → 1.3 / 1.9 after going back to the prompt. The machine wa
 busy (load averages above 70) and page residency varied between runs, so these
 short runs are mainly a check of the results.
 
+## Comparing long prompt runs
+
+Use `mistral5_check --long` with `--dump-hidden` to save every prompt
+position, including the middle of a long prompt. For example, to compare
+two builds, run this command with each and give them different output paths.
+
+```sh
+cargo run --profile ci --example mistral5_check -- --long "$MODEL" "$TEXT" 4096 \
+  --chunk 512 --steps 16 --dump after.logits --dump-hidden after.hidden --locks
+```
+
+`after.hidden` contains the prompt's hidden rows in position order as
+little-endian f32 values with no header. Each Nano row occupies 12,288
+bytes. Use `cmp before.hidden after.hidden` to check every bit. The other
+files are the end-of-prompt and step logits (`after.logits`) and the last
+prompt token's selected positions (`after.logits.sel`). `--locks` reports
+the bytes of expert weights locked for direct device reads at each
+progress update. The OS may count additional bytes for page alignment.
+
+For throughput measurements omit `--dump-hidden`. Saving hidden rows
+submits one chunk at a time and includes file writes in the reported rate.
+
 ## Steps on a CUDA device
 
 There is still no device decode plan for this family (no kernel of its recurrence or its
