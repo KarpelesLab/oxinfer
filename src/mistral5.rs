@@ -3850,6 +3850,40 @@ impl<'a> Mistral5Model<'a> {
         let at = move |hh: usize, j: usize| if update_major { j * nh + hh } else { hh * r + j };
         // The recurrence, head by head over the tokens.
         let qs = (dk as f32).powf(-0.5);
+        let mut y = y;
+        static DEVICE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if t >= 32
+            && (r, dk, dv) == (3, 128, 64)
+            && let Some(out) = y.as_deref_mut()
+            && *DEVICE.get_or_init(|| std::env::var("OXINFER_MISTRAL5_DEVICE_GDP").is_ok_and(|v| v.trim() == "1"))
+            && let Some(be) = crate::gpu::active()
+            && be.takes_gdp_scan()
+        {
+            // Keep the exponentials and normalizations on the host so
+            // the device uses the same factors as the CPU recurrence.
+            let mut factors = crate::kernels::Scratch::new(t * nh * 8);
+            for_chunks(&mut factors, nh * 8, true, |ti, f| {
+                let row = &mixed[ti * ch..(ti + 1) * ch];
+                for (hh, f) in f.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                    let mut lg = m.a[hh] * softplus(decay[ti * nh + hh] + m.dt_bias[hh]);
+                    if let Some(lo) = g.decay_min {
+                        lg = lg.max(lo);
+                    }
+                    f[0] = lg.exp();
+                    for j in 0..3 {
+                        let u = at(hh, j);
+                        let k = &row[nq + u * dk..nq + (u + 1) * dk];
+                        f[1 + j] = sigmoid(beta[ti * nh * r + u]);
+                        f[4 + j] = 1.0 / (dot(k, k) + 1e-6).sqrt();
+                    }
+                    let q = &row[hh * dk..(hh + 1) * dk];
+                    f[7] = qs / (dot(q, q) + 1e-6).sqrt();
+                }
+            });
+            if be.gdp_scan(mixed, &factors, t, update_major, state, out) {
+                return;
+            }
+        }
         let reads = y.is_some();
         let mut none = vec![0f32; if reads { 0 } else { nh }];
         let (y, per) = match y {

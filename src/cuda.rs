@@ -26,6 +26,8 @@ use std::time::Instant;
 mod decode;
 #[path = "cuda_flux.rs"]
 mod flux;
+#[path = "cuda_gdp.rs"]
+mod gdp;
 #[path = "lamq_cuda.rs"]
 pub(crate) mod lamq;
 #[path = "cuda_magi2_refiner.rs"]
@@ -2423,6 +2425,7 @@ pub struct CudaBackend {
     router: std::sync::OnceLock<usize>,
     router_off: std::sync::atomic::AtomicBool,
     sparse: sparse::Sparse,
+    gdp: gdp::Gdp,
     /// The greedy chains' kernels (`cuda_chain.cu`), compiled at their first use (None: they
     /// did not compile).
     chain: std::sync::OnceLock<Option<[usize; 15]>>,
@@ -2598,6 +2601,7 @@ impl CudaBackend {
             router: std::sync::OnceLock::new(),
             router_off: std::sync::atomic::AtomicBool::new(false),
             sparse: Default::default(),
+            gdp: Default::default(),
             chain: std::sync::OnceLock::new(),
             index_off: std::sync::atomic::AtomicBool::new(false),
             funcs,
@@ -5709,6 +5713,14 @@ impl Backend for CudaBackend {
         true
     }
 
+    fn takes_gdp_scan(&self) -> bool {
+        self.gdp_enabled()
+    }
+
+    fn gdp_scan(&self, mixed: &[f32], factors: &[f32], t: usize, update_major: bool, state: &mut [f32], out: &mut [f32]) -> bool {
+        self.scan_gdp(mixed, factors, t, update_major, state, out)
+    }
+
     fn mistral5_attention(&self, job: &mut crate::gpu::AttnJob) -> bool {
         self.sparse_mqa(job)
     }
@@ -7585,6 +7597,64 @@ mod tests {
         assert!(!run(&mut got, Some(&bad)));
         bad[0] = None;
         assert!(!run(&mut got, Some(&bad)));
+    }
+
+    #[test]
+    fn gdp_scan_matches_every_state_and_output() {
+        use crate::kernels::{axpy, dot, scale_inplace};
+        let Some(be) = backend() else { return };
+        if !be.takes_gdp_scan() {
+            return;
+        }
+        let (t, nh) = (73, 5);
+        let mut seed = 63;
+        let mut floats = |n| (0..n).map(|_| rnd(&mut seed)).collect::<Vec<f32>>();
+        let mixed = floats(t * nh * 704);
+        let mut factors = floats(t * nh * 8);
+        for f in factors.as_chunks_mut::<8>().0 {
+            f[0] = 0.9;
+            for v in &mut f[1..4] {
+                *v += 0.5;
+            }
+            for v in &mut f[4..] {
+                *v = 0.2 + *v * 0.1;
+            }
+        }
+        for order in [false, true] {
+            let mut state = floats(nh * 64 * 128);
+            let mut reference = state.clone();
+            let mut out = vec![0.0; nh * t * 64];
+            assert!(!be.gdp_scan(&mixed, &factors[1..], t, order, &mut state, &mut out));
+            assert_eq!(state, reference);
+            assert!(be.gdp_scan(&mixed, &factors, t, order, &mut state, &mut out));
+            for h in 0..nh {
+                let st = &mut reference[h * 8192..(h + 1) * 8192];
+                for (ti, row) in mixed.chunks_exact(nh * 704).enumerate() {
+                    let f = &factors[(ti * nh + h) * 8..];
+                    scale_inplace(st, f[0]);
+                    for j in 0..3 {
+                        let u = if order { j * nh + h } else { h * 3 + j };
+                        let mut k: [f32; 128] = row[(nh + u) * 128..][..128].try_into().unwrap();
+                        scale_inplace(&mut k, f[4 + j]);
+                        let v = &row[nh * 512 + u * 64..];
+                        for (p, s) in st.as_chunks_mut::<128>().0.iter_mut().enumerate() {
+                            let d = (v[p] - dot(s, &k)) * f[1 + j];
+                            axpy(s, d, &k);
+                        }
+                    }
+                    let mut q: [f32; 128] = row[h * 128..][..128].try_into().unwrap();
+                    scale_inplace(&mut q, f[7]);
+                    for (p, s) in st.as_chunks::<128>().0.iter().enumerate() {
+                        assert_eq!(
+                            dot(s, &q).to_bits(),
+                            out[(h * t + ti) * 64 + p].to_bits(),
+                            "head {h}, token {ti}, channel {p}"
+                        );
+                    }
+                }
+            }
+            assert!(state.iter().zip(&reference).all(|(a, b)| a.to_bits() == b.to_bits()));
+        }
     }
 
     #[test]

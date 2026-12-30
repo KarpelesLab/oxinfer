@@ -767,6 +767,27 @@ matched those selected by the CPU, including the single-query cases.
 | 8 | 65,536 | 130.8 | 48.4 | 36.6 |
 | 8 | 131,072 | 257.9 | 82.2 | 69.9 |
 
+### GDP prompt recurrence on CUDA
+
+On a CUDA device with direct access to host pages,
+`OXINFER_MISTRAL5_DEVICE_GDP=1` moves the three-update GDP scan of prompt
+passes of at least 32 tokens to the device. The 128-wide queries and keys
+and 64-wide values stay in place. The CPU supplies decay, update strengths
+and normalization factors. Eight CUDA lanes keep the CPU dot product's order
+of sums, including separate rounding of products. Both checkpoint orders
+are covered by `cuda::tests::gdp_scan_matches_every_state_and_output`.
+
+The first and last value channels are checked on every token. The updated
+state is committed only when those outputs and all 128 elements of both
+channels' final states match the host bit for bit. A mismatch sends this
+and later passes to the CPU. Rewind without output rows stays on the CPU.
+
+On a GB10 a generated checkpoint with 24 recurrent heads of Nano's
+dimensions and a much smaller trunk read 8192 tokens in groups of 512 at
+5422 tok/s on the host scan and 6778 tok/s with the CUDA scan. A recurrent
+block including its projections took 21.2 and 17.1 ms respectively (medians
+of three runs). Captured hidden rows, selections and logits matched exactly.
+
 ### Multi-query prompt attention on CUDA
 
 `OXINFER_MISTRAL5_DEVICE_ATTN=1` lets a CUDA device with direct access to host

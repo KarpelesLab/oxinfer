@@ -241,6 +241,18 @@ pub trait Backend: Send + Sync {
     fn matvec_rows(&self, _x: &[f32], _t: usize, _n_in: usize, _jobs: &mut [RowsJob]) -> bool {
         false
     }
+    /// Whether it is worth preparing the factors for [`Self::gdp_scan`].
+    fn takes_gdp_scan(&self) -> bool {
+        false
+    }
+    /// Mistral 5's three-update recurrence, 128-wide queries and keys,
+    /// 64-wide values. `mixed` holds q, k and v per token. Each head of
+    /// each token has eight factors (decay, three strengths, three key
+    /// scales and a query scale). State is [heads, 64, 128] in and out,
+    /// unchanged on failure. Output is [heads, t, 64].
+    fn gdp_scan(&self, _mixed: &[f32], _factors: &[f32], _t: usize, _update_major: bool, _state: &mut [f32], _out: &mut [f32]) -> bool {
+        false
+    }
     /// A prompt's f32 MoE router. The resident weights and activations
     /// must be readable in place. Return true only for the host dot
     /// product's bits, including its eight independent partial sums.
