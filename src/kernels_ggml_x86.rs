@@ -816,13 +816,16 @@ unsafe fn mx_block(p: *const u8, bias: i8) -> ([__m512i; 4], __m256) {
 unsafe fn rows_symmetric<const TC: usize, const MX: bool>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usize, r0: usize, r1: usize) {
     let twice = _mm512_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7);
     let n = m.n_in;
+    let ahead = stream_ahead(m);
     for r in r0..r1 {
+        let future = (r + ahead < r1).then(|| m.row(r + ahead).as_ptr());
         let mut acc = [0f32; TC];
         // Four tokens or more: their sums side by side ([`add_blocks_by_column`]).
         let mut accv = _mm256_setzero_ps();
         let mut tv = [_mm512_setzero_ps(); TC];
         let ts = if MX { 17 } else { 34 };
         for (sb, b) in m.row(r).chunks_exact(8 * ts).enumerate() {
+            prefetch_step(future, sb, 8 * ts);
             let p = b.as_ptr();
             let (w, s) = if MX {
                 mx_block(p, -128)
@@ -1075,20 +1078,12 @@ unsafe fn rows_nvfp4_packed<const TC: usize>(
     for j in 0..TC * blocks {
         packed.push(nvfp4_input(x.q.add(j * QK_K)));
     }
-    // Keep about 16 KiB of packed weights ahead of the dot products.
-    // Take the pointer from the future row itself. A partial row tile
-    // at the end of a task never prefetches another worker's rows.
-    let ahead = (16_384 / (blocks * 144).max(1)).clamp(1, PF_ROWS);
+    let ahead = stream_ahead(m);
     for r in r0..r1 {
-        let mut acc = [0f32; TC];
         let future = (r + ahead < r1).then(|| m.row(r + ahead).as_ptr());
+        let mut acc = [0f32; TC];
         for (sb, b) in m.row(r).as_chunks::<{ 4 * 36 }>().0.iter().enumerate() {
-            if let Some(f) = future {
-                let pf = f.add(sb * 144);
-                _mm_prefetch::<_MM_HINT_T0>(pf.cast());
-                _mm_prefetch::<_MM_HINT_T0>(pf.add(64).cast());
-                _mm_prefetch::<_MM_HINT_T0>(pf.add(128).cast());
-            }
+            prefetch_step(future, sb, 4 * 36);
             let (w, s) = nvfp4_columns(b);
             for (c, a) in acc.iter_mut().enumerate() {
                 let at = c * n + sb * QK_K;
@@ -1445,12 +1440,15 @@ unsafe fn rows_q2<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usi
     let n = m.n_in;
     let mut products = [[_mm512_setzero_ps(); 8]; TC];
     let mut offsets = [[_mm512_setzero_ps(); 8]; TC];
+    let ahead = stream_ahead(m);
     for r in r0..r1 {
+        let future = (r + ahead < r1).then(|| m.row(r + ahead).as_ptr());
         let mut acc = [0f32; TC];
         let mut accv = _mm256_setzero_ps();
         let mut tv = [_mm512_setzero_ps(); TC];
         let mut mv = [_mm512_setzero_ps(); TC];
         for (sb, b) in m.row(r).as_chunks::<84>().0.iter().enumerate() {
+            prefetch_step(future, sb, 84);
             let (w, s, min) = q2_block(b);
             let mn = _mm512_sub_ps(_mm512_add_ps(s, s), min);
             for (c, a) in acc.iter_mut().enumerate() {
@@ -1582,13 +1580,16 @@ unsafe fn rows_scaled<const TC: usize, const B: usize, const BIAS: usize>(
     let n = m.n_in;
     // (Every row leaves them empty: set up once.)
     let mut folds = [Folds::new(); TC];
+    let ahead = stream_ahead(m);
     for r in r0..r1 {
+        let future = (r + ahead < r1).then(|| m.row(r + ahead).as_ptr());
         let mut acc = [0f32; TC];
         // Four tokens or more: their sums side by side ([`add_groups_by_column`]).
         let mut accv = _mm256_setzero_ps();
         let mut tv = [_mm512_setzero_ps(); TC];
         let nsb = n / QK_K;
         for (sb, b) in m.row(r).as_chunks::<B>().0.iter().enumerate() {
+            prefetch_step(future, sb, B);
             let (w, s) = unpack(b);
             for (c, a) in acc.iter_mut().enumerate() {
                 let at = c * n + sb * QK_K;
@@ -1723,6 +1724,25 @@ unsafe fn iq3_block(xxs: bool, b: &[u8], planes: &[[u8; 512]; 4], order: __m512i
         w[j] = _mm512_mask_sub_epi8(_mm512_add_epi8(off, g[j]), signs[j], off, g[j]);
     }
     (w, sc)
+}
+
+/// Keep about 16 KiB of contiguous rows ahead for the single-row kernels.
+/// The same row limit as the paired kernels bounds the lead for short rows.
+#[inline(always)]
+fn stream_ahead(m: &GgufMatrix) -> usize {
+    (16_384 / m.row_bytes().max(1)).clamp(1, PF_ROWS)
+}
+
+/// If present, the future row has the same number of complete groups
+/// as the current row. Fetch each cache line of group `sb` from it.
+#[inline(always)]
+unsafe fn prefetch_step(future: Option<*const u8>, sb: usize, bytes: usize) {
+    if let Some(f) = future {
+        let pf = f.add(sb * bytes);
+        for i in (0..bytes).step_by(64) {
+            _mm_prefetch::<_MM_HINT_T0>(pf.add(i).cast());
+        }
+    }
 }
 
 /// The super-block at `p` (`ts` bytes) of rows `r..r + rr` fetched [`PF_ROWS`] rows ahead: a decode
