@@ -522,15 +522,22 @@ per request. The engine used 12 CPU threads and mapped weights.
 | Get the 3-day forecast for Paris | City of 2–30 characters, integer days from 1 to 7 | `{"city":"Paris","days":3}` |
 | Look up ZIP code 75001 | Five-character string through a local `$ref` | `{"zip":"75001"}` |
 
-The application runs the tool and returns its result. After the first
-call the test changed the choice to `ToolChoice::Auto` and passed
+With automatic choice, the same three requests produced all three
+calls and the arguments above when thinking was on. With thinking off,
+only the weather request produced a call. The model answered the
+arithmetic question with 400 and said it would look up the ZIP code
+without calling the tool. These were greedy `Engine::send` runs on
+the same CPU Q4 checkpoint, with a fresh conversation for each request.
+
+The application runs the tool and returns its result. After the required
+calculator call the test changed the choice to `ToolChoice::Auto` and passed
 `396` to `Engine::send_tool_results`. The engine reused 309 prompt
 tokens and answered `17 * 23 + 5 = **396**` without another call.
 
 A separate JSON schema request with `no_repeat_ngram_size=8` required
 a city of 2–20 characters and integer days strictly between 0 and 8.
-The engine returned `{"city": "Paris", "days": 3}`. All 120 generated
-tokens across the five replies, including each stop token, had finite
+The engine returned `{"city": "Paris", "days": 3}`. All 120 tokens in the three required calls,
+the reply to the calculator and the JSON reply, including stop tokens, had finite
 log probabilities for the chosen token and the top five alternatives.
 
 ### GGUF conversions
