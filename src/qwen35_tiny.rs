@@ -1706,7 +1706,11 @@ mod tests {
         let mut batch = solo.clone();
         let units = reader.plan().units.iter().filter(|u| !u.2).count() as u64;
         assert!(units > 0);
-        for (step, n) in [2usize, 5, 7, 8, 4].into_iter().enumerate() {
+        let before = reader.stats();
+        let prompt = toks(9, 21);
+        assert_eq!(m.forward(&mut batch[0], &prompt), reference.forward(&mut solo[0], &prompt));
+        assert_eq!((reader.stats() - before).units, units);
+        for (step, n) in [1usize, 2, 5, 7, 8, 4].into_iter().enumerate() {
             let ids = toks(n, step as u32 + 13);
             let mut sessions: Vec<_> = batch[..n].iter_mut().collect();
             let before = reader.stats();
@@ -2087,7 +2091,7 @@ mod tests {
             for s in &mut sess[1..] {
                 s.pos += t;
             }
-            let hs = m.exp_end(ex, &mut sess[0], x, t, false);
+            let (hs, _) = m.exp_end(ex, &mut sess[0], x, t, false);
             out.push(m.logits(&hs[(t - 1) * h..], 1));
         }
         out

@@ -4074,9 +4074,11 @@ impl<'a> QwenModel<'a> {
                 return self.prompt_head(sess, &hidden, l);
             }
         }
-        let hs = self.forward_hidden_mm(sess, tokens, &[]);
+        let (hs, head) = self.forward_pass(sess, tokens, &[], false, true);
         let last = &hs[(t - 1) * self.cfg.hidden_size..];
-        let l = if t == 1 && crate::batch::prompt_head(sess) {
+        let l = if head.is_some() {
+            self.logits_from_unit(last, 1)
+        } else if t == 1 && crate::batch::prompt_head(sess) {
             self.logits_device(last, 1)
         } else {
             self.logits(last, 1)
@@ -4115,6 +4117,19 @@ impl<'a> QwenModel<'a> {
     }
 
     pub(crate) fn forward_impl(&self, sess: &mut QwenSession, tokens: &[u32], mm: &[(usize, &[f32])], record: bool, gpu: bool) -> Vec<f32> {
+        self.forward_pass(sess, tokens, mm, record, gpu).0
+    }
+
+    /// The CPU Qwen4 pass ends with its final mixer in the streamed
+    /// head unit. Hold that unit through an immediately following projection.
+    fn forward_pass(
+        &self,
+        sess: &mut QwenSession,
+        tokens: &[u32],
+        mm: &[(usize, &[f32])],
+        record: bool,
+        gpu: bool,
+    ) -> (Vec<f32>, Option<crate::stream::UnitGuard<'_>>) {
         let t = tokens.len();
         assert!(t > 0);
         // The host layers of a hybrid pass ([`Self::host_front`]): those before `upto` alone.
@@ -4173,7 +4188,7 @@ impl<'a> QwenModel<'a> {
             && sess.capture.is_empty()
             && let Some((hs, _)) = self.gpu_step(sess, tokens[0], false)
         {
-            return hs;
+            return (hs, None);
         }
         if let Some(ex) = &self.exp {
             if gpu
@@ -4181,16 +4196,17 @@ impl<'a> QwenModel<'a> {
                 && exp_plan
                 && let Some(hs) = self.exp_gpu_prefill(ex, sess, tokens, mm)
             {
-                return hs;
+                return (hs, None);
             }
-            return self.exp_forward(ex, sess, tokens, mm, record);
+            let (hs, head) = self.exp_forward(ex, sess, tokens, mm, record);
+            return (hs, self.stream.as_ref().map(|_| head));
         }
         if gpu
             && !record
             && prefill_gpu(t, "plan")
             && let Some(hs) = self.gpu_prefill(sess, tokens, mm, &[], &mut Vec::new())
         {
-            return hs;
+            return (hs, None);
         }
         // A hybrid model's passes that its plans did not take are the host's alone: a product
         // sent to the device would copy a host layer's weights into the room its layers need.
@@ -4349,7 +4365,7 @@ impl<'a> QwenModel<'a> {
         }
         sess.rec_span = if record { Some((start, t)) } else { None };
         sess.pos += t;
-        x
+        (x, None)
     }
 
     #[allow(clippy::too_many_arguments)]

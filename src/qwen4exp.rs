@@ -921,7 +921,7 @@ impl<'a> QwenModel<'a> {
         tokens: &[u32],
         mm: &[(usize, &[f32])],
         record: bool,
-    ) -> Vec<f32> {
+    ) -> (Vec<f32>, crate::stream::UnitGuard<'_>) {
         let t = tokens.len();
         let w = self.cfg.hc_count * self.cfg.hidden_size;
         let (mut x, rope) = self.exp_begin(sess, tokens, mm);
@@ -1279,19 +1279,25 @@ impl<'a> QwenModel<'a> {
     }
 
     /// The end of a Qwen4-Exp forward of `t` tokens: the final mixer of the streams `x` (the
-    /// hidden states the LM head reads), the session advanced.
-    pub(crate) fn exp_end(&self, ex: &Exp<'a>, sess: &mut QwenSession, x: Vec<f32>, t: usize, record: bool) -> Vec<f32> {
+    /// hidden states the LM head reads), the session advanced. The caller
+    /// can use the same streamed weights for the head before releasing them.
+    pub(crate) fn exp_end(
+        &self,
+        ex: &Exp<'a>,
+        sess: &mut QwenSession,
+        x: Vec<f32>,
+        t: usize,
+        record: bool,
+    ) -> (Vec<f32>, crate::stream::UnitGuard<'_>) {
         let cfg = &self.cfg;
         let start = sess.pos;
         let mut out = vec![0f32; t * cfg.hidden_size];
-        {
-            let _unit = crate::stream::enter(&self.stream, self.layers.len());
-            ex.mixer.mix(cfg, &x, t, &mut out, &mut []);
-        }
+        let head = crate::stream::enter(&self.stream, self.layers.len());
+        ex.mixer.mix(cfg, &x, t, &mut out, &mut []);
         sess.exp.as_mut().unwrap().last_wide = x;
         sess.rec_span = if record { Some((start, t)) } else { None };
         sess.pos += t;
-        out
+        (out, head)
     }
 
     /// The QSA indexer of full-attention layer `l` for `t` tokens at `start` (block input `hn`):
@@ -3193,7 +3199,7 @@ impl<'a> QwenModel<'a> {
         if c < t {
             // The rest on the host path.
             let rest: Vec<(usize, &[f32])> = mm.iter().filter(|m| m.0 >= c).map(|&(i, e)| (i - c, e)).collect();
-            let hs = self.exp_forward(ex, sess, &tokens[c..], &rest, false);
+            let (hs, _) = self.exp_forward(ex, sess, &tokens[c..], &rest, false);
             hidden.truncate(c * h);
             hidden.extend_from_slice(&hs);
             let es = sess.exp.as_mut().unwrap();
