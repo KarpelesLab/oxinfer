@@ -17,6 +17,8 @@
 //! semantics (tables, case folding, set operations `&& -- ~~`, POSIX classes) are the same.
 //! Subroutine calls (`\g<1>`, `(?P>name)`) are rejected, as in fancy-regex.
 
+pub(crate) mod split;
+
 use anyhow::{Result, anyhow, bail};
 use regex_syntax::hir::{Class, ClassUnicode, ClassUnicodeRange, HirKind};
 use std::cmp::Ordering;
@@ -1525,6 +1527,7 @@ pub struct Regex {
     n_saves: usize,
     /// The pattern starts with `\A` / `^` (single-line): only position 0 can match.
     anchored: bool,
+    split: Option<split::Ascii>,
 }
 
 fn prev_char(s: &str, ix: usize) -> Option<char> {
@@ -1568,6 +1571,7 @@ impl Regex {
             sets: c.sets,
             n_saves: c.n_saves,
             anchored,
+            split: split::Ascii::for_pattern(pattern),
         })
     }
 
@@ -1581,6 +1585,7 @@ impl Regex {
             sets: Vec::new(),
             n_saves: 2,
             anchored: false,
+            split: None,
         }
     }
 
@@ -1888,6 +1893,15 @@ impl Regex {
         let mut pos = 0;
         let mut last_match: Option<usize> = None;
         while pos <= text.len() {
+            if let Some(split) = self.split
+                && let Some(n) = split.match_len(&text.as_bytes()[pos..])
+            {
+                let end = pos + n;
+                out.push((pos, end));
+                last_match = Some(end);
+                pos = end;
+                continue;
+            }
             let skipped = last_match.is_some_and(|m| pos > m);
             let Ok(Some((s, e))) = self.search(&mut st, text, pos, skipped) else {
                 break;
