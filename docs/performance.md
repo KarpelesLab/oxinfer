@@ -2443,6 +2443,19 @@ recover by returning layers to the CPU. It drops the failed plan and frees
 those copies before building the smaller plan. A running split keeps its
 active layers during a growth attempt.
 
+An automatic split also retries once when the device plans fit but
+the extra plan that sends the CPU layers to CUDA for long prompts
+runs short by at most one layer. This leaves the 512 MiB reserve
+intact. Numeric layer counts skip this optional retry.
+
+For example, setting `OXINFER_CUDA_PREFILL_TOKENS=564` in the
+[mapped Glimmer benchmark](muse-glimmer.md#long-prompts-on-a-shared-cuda-card)
+made that plan fall 1 MiB short on a shared RTX 5080. The retry freed
+259 MiB by moving one of 45 resident layers to the CPU. Rebuilding
+took 90 ms. The median speed for a 512-token prompt rose from 156 to
+967 tok/s while generation fell from 17.6 to 14.8 tok/s. The usual
+512-row chunk fit all 45 resident layers without a retry.
+
 A short diagnostic on a shared RTX 5080 with 13,800 of 15,838 MiB free
 used the mapped Muse Glimmer 30B NVFP4 release, 12 CPU threads, FP32 KV
 and `OXINFER_CUDA_PREFILL_PLANES=3`. The prompt was the first 48 tokens

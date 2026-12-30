@@ -13,7 +13,7 @@
 //! host from the residual stream the host's layers gave.
 
 use super::{LayerCache, Model, Session};
-use crate::gpu::decode::{DecodePlan, Step};
+use crate::gpu::decode::{CardPlan, DecodePlan, HybridPlans, Step};
 use std::sync::Arc;
 
 /// The plans of a split: the device's layers from `from`, one-token and prompt plans.
@@ -27,14 +27,6 @@ pub(crate) struct Hybrid {
     /// What its plans take besides the layers ([`crate::gpu::decode::HybridRoom`]).
     room: crate::gpu::decode::HybridRoom,
 }
-
-/// What a split's build makes ([`Model::hybrid_plans`]): the device layers' one-token and
-/// prompt plans, the host layers' card plan.
-type HybridPlans = (Box<dyn DecodePlan>, Option<Box<dyn DecodePlan>>, Option<CardPlan>);
-
-/// A split's host layers' card plan and the fewest tokens of a prompt it runs
-/// ([`crate::gpu::decode::card_min_tokens`]).
-type CardPlan = (Box<dyn DecodePlan>, usize);
 
 impl Model<'_> {
     /// The layers a model too large for its CUDA card runs there (the others on the host's
@@ -191,8 +183,7 @@ impl Model<'_> {
             .gpu_graph_mode(None, None, false, from..nl, true)
             .and_then(|g| be.decode_plan(&g))
             .map(|s| {
-                // (The host layers' card plan in the arena of the device layers' prompt plan: one
-                // that finds no room leaves the split's long prompts to the host as before.)
+                // The two prompt plans share an arena.
                 let (p, f, short) = crate::gpu::decode::card_pair(
                     card,
                     || {
@@ -235,7 +226,7 @@ impl Model<'_> {
             be.decode_plan_prefill(&g, crate::qwen::prefill_plan_tokens()).map(|p| (p, min))
         });
         if p.is_none() && !crate::gpu::decode::card_measuring() && std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
-            eprintln!("[hybrid: no card plan of layers 0..{upto}: long prompts run them on the host]");
+            eprintln!("[hybrid: no card plan of layers 0..{upto}]");
         }
         p
     }
@@ -260,7 +251,7 @@ impl Model<'_> {
     /// enough for any card), bidirectional models or streamed weights that
     /// the device reads in place.
     fn build_hybrid(&self, be: &'static dyn crate::gpu::Backend) -> crate::gpu::decode::Split<Hybrid> {
-        use crate::gpu::decode::{Build, HybridFit, HybridRoom, Split, hybrid_build, hybrid_last, hybrid_split};
+        use crate::gpu::decode::{HybridFit, HybridRoom, Split, hybrid_initial, hybrid_split};
         let cfg = &self.cfg;
         let nl = cfg.num_hidden_layers;
         let policy = crate::gpu::decode::HybridPolicy::read();
@@ -331,14 +322,7 @@ impl Model<'_> {
         // the free memory again: a split counting the card plan has host layers where the
         // whole model's plans, measured, had sent up every layer's.)
         self.hybrid_release(from);
-        let built = hybrid_build(&counted, from, hybrid_last(nl, None), Some(fit), |from| {
-            match self.hybrid_plans(be, from, room.card) {
-                // (A prompt plan without room: more layers to the host, as for the steps.)
-                (Some((_, None, _)) | None, Some(short)) => Build::Short(short),
-                (None, None) => Build::Never,
-                (Some(p), _) => Build::Plans(p),
-            }
-        });
+        let built = hybrid_initial(&counted, from, Some(fit), policy, |from| self.hybrid_plans(be, from, room.card));
         let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
         let why = match forced {
             Some(_) => "OXINFER_GPU_SPLIT".to_string(),

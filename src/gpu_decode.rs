@@ -1151,15 +1151,18 @@ pub(crate) fn card_measure<T>(front: impl FnOnce() -> Option<T>) -> Option<usize
 /// runs ([`card_min_tokens`]).
 pub(crate) type CardPlan = (Box<dyn DecodePlan>, usize);
 
+/// A split's device step, device prompt and host layers' prompt plans.
+pub(crate) type HybridPlans = (Box<dyn DecodePlan>, Option<Box<dyn DecodePlan>>, Option<CardPlan>);
+
 /// A split's device layers' prompt plan (`prompt`) and, with `card`, its host layers' card
 /// plan (`front`, [`Graph::card`]) in one arena: a prompt's pass runs the card plan over every
 /// chunk, then the device layers' (never both at once), so the card plan's activations and
 /// slots take the memory of the device plan's, which decode steps never touch. The card plan
 /// is measured first ([`card_measure`]), the device plan's arena made as large as the larger
 /// of the two ([`arena_least`]) and lent to the card plan ([`DecodePlan::arena_share`]).
-/// Where the backend lends none, the card plan's buffers are its own, as before. The most
-/// bytes an allocation of the device plan lacked as [`take_alloc_short`] gives them (a card
-/// plan without room: none, the split's long prompts on the host).
+/// Where the backend lends none, the card plan's buffers are its own. Report the shortfall
+/// of the device plan if it failed, otherwise only an allocation failure of the actual card
+/// plan. An unsupported graph or a failed measurement must not shrink a working split.
 pub(crate) fn card_pair(
     card: bool,
     prompt: impl FnOnce() -> Option<Box<dyn DecodePlan>>,
@@ -1167,7 +1170,8 @@ pub(crate) fn card_pair(
 ) -> (Option<Box<dyn DecodePlan>>, Option<CardPlan>, Option<u64>) {
     if !card {
         let p = prompt();
-        return (p, None, take_alloc_short());
+        let short = take_alloc_short().filter(|_| p.is_none());
+        return (p, None, short);
     }
     // (What failed before, kept: the measure's build allocates nothing that counts.)
     let before = take_alloc_short();
@@ -1203,8 +1207,9 @@ pub(crate) fn card_pair(
         CARD_LENT.with(|c| *c.borrow_mut() = back);
         f
     });
-    let _ = take_alloc_short();
-    (p, f, short)
+    let front_short = take_alloc_short().filter(|_| f.is_none());
+    let missing = if p.is_some() { front_short } else { short };
+    (p, f, missing)
 }
 
 /// [`card_keep`]'s choice set by a test: 0 the default (`OXINFER_GPU_CARD_KEEP`), 1 on, 2 off.
@@ -1240,8 +1245,8 @@ pub fn set_card_count_kv(on: Option<bool>) {
 /// Whether a split with a card plan counts its host layers' device copies of their keys and
 /// values in its room ([`HybridRoom::card_extra`], [`HYBRID_KV_TOKENS`] positions each or a
 /// ring's rows), and its card plan makes them for that many positions at once
-/// ([`split_kv_least`]): by default. `OXINFER_GPU_CARD_KV=0`: not counted, a pass that finds no
-/// room for them frees the device layers' copies, which go up again after it.
+/// ([`split_kv_least`]) with `OXINFER_GPU_CARD_KV=1`. By default a pass that finds no room
+/// for them frees the device layers' copies, which go up again after it.
 pub(crate) fn card_count_kv() -> bool {
     static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     match CARD_COUNT_KV.load(std::sync::atomic::Ordering::Relaxed) {
@@ -3422,6 +3427,32 @@ impl HybridFit<'_> {
     }
 }
 
+/// First build of a split. A device step or prompt that runs out of memory
+/// needs a smaller split. If only the optional host layers' card plan ran
+/// short, try once to make room for it with one more layer on the host.
+/// The shared arena can fit while the last upload of constants falls just
+/// below the reserve, leaving every long prompt partly on the CPU. Keep a
+/// working split for numeric overrides, large shortages and minimum splits.
+pub(crate) fn hybrid_initial(
+    layer: &[u64],
+    from: usize,
+    fit: Option<HybridFit>,
+    policy: HybridPolicy,
+    mut plans: impl FnMut(usize) -> (Option<HybridPlans>, Option<u64>),
+) -> Split<(usize, HybridPlans)> {
+    let last = hybrid_last(layer.len(), None);
+    let mut retry_card = policy.forced().is_none();
+    hybrid_build(layer, from, last, fit, |at| match plans(at) {
+        (Some((_, None, _)) | None, Some(short)) => Build::Short(short),
+        (Some((_, Some(_), None)), Some(short)) if retry_card && last.is_some_and(|l| at < l) && (1..=layer[at]).contains(&short) => {
+            retry_card = false;
+            Build::Short(short)
+        }
+        (None, None) => Build::Never,
+        (Some(p), _) => Build::Plans(p),
+    })
+}
+
 /// Builds a split's plans from layer `from` of the model's `layer.len()` (`layer[l]`: what
 /// [`hybrid_split`] counted for layer `l`), as long as the first device layer is `last` at
 /// most ([`hybrid_last`]). Before the first build the card's free memory is looked at again
@@ -3968,6 +3999,63 @@ mod hybrid_tests {
         fn device_bytes(&self) -> Option<(usize, usize)> {
             Some((self.arena, self.kv))
         }
+    }
+
+    #[test]
+    fn only_a_failed_card_allocation_retries_a_working_split() {
+        use HybridPolicy::*;
+        let plan = || -> Box<dyn DecodePlan> {
+            Box::new(Sized {
+                arena: 32,
+                kv: 0,
+                tokens: 512,
+            })
+        };
+        // A successful device plan, then a shortfall in the host layers'
+        // card plan. A failed measurement and a declined graph are separate
+        // cases. Neither should change the number of layers used for decode.
+        for (policy, from, shortage, want) in [
+            (Auto, 7, Some(1), 8),
+            (Free, 7, Some(10), 8),
+            (Auto, 7, Some(11), 7),
+            (Auto, 7, Some(0), 7),
+            (Layers(9), 7, Some(1), 7),
+            (Free, 15, Some(1), 15),
+            (Free, 7, None, 7),
+        ] {
+            let mut attempts = 0;
+            let result = hybrid_initial(&[10; 16], from, None, policy, |_| {
+                attempts += 1;
+                let (p, f, short) = card_pair(
+                    true,
+                    || Some(plan()),
+                    || {
+                        if card_measuring() {
+                            card_measured(64);
+                            alloc_failed_short(0, 99);
+                        } else if let Some(bytes) = shortage {
+                            alloc_failed_short(0, bytes);
+                        }
+                        None
+                    },
+                );
+                assert_eq!(short, shortage);
+                (Some((plan(), p, f)), short)
+            });
+            assert!(matches!(result, Split::Built((at, (_, Some(_), None))) if at == want));
+            assert_eq!(attempts, 1 + want - from);
+            assert_eq!(take_alloc_short(), None);
+        }
+        let (_, _, short) = card_pair(
+            true,
+            || Some(plan()),
+            || {
+                assert!(card_measuring());
+                alloc_failed_short(0, 1);
+                None
+            },
+        );
+        assert_eq!(short, None);
     }
 
     /// The room a split leaves is the plans' buffers but their keys and values, the reserve,

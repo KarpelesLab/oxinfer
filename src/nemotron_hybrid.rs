@@ -15,7 +15,7 @@
 //! add the tokens twice to the host blocks' states).
 
 use super::{LayerState, Mixer, NemotronModel, NemotronSession};
-use crate::gpu::decode::{DecodePlan, Step};
+use crate::gpu::decode::{CardPlan, DecodePlan, HybridPlans, Step};
 use crate::model::LayerCache;
 use std::sync::Arc;
 
@@ -30,14 +30,6 @@ pub(crate) struct Hybrid {
     /// What its plans take besides the blocks ([`crate::gpu::decode::HybridRoom`]).
     room: crate::gpu::decode::HybridRoom,
 }
-
-/// What a split's build makes ([`NemotronModel::hybrid_plans`]): the device blocks' one-token
-/// and prompt plans, the host blocks' card plan.
-type HybridPlans = (Box<dyn DecodePlan>, Option<Box<dyn DecodePlan>>, Option<CardPlan>);
-
-/// A split's host layers' card plan and the fewest tokens of a prompt it runs
-/// ([`crate::gpu::decode::card_min_tokens`]).
-type CardPlan = (Box<dyn DecodePlan>, usize);
 
 impl NemotronModel<'_> {
     /// The blocks a model too large for its CUDA card runs there (the others on the host's
@@ -192,8 +184,7 @@ impl NemotronModel<'_> {
         let t0 = crate::clock::Instant::now();
         let _ = crate::gpu::decode::take_alloc_short();
         let built = self.gpu_graph_from(false, true, from).and_then(|g| be.decode_plan(&g)).map(|s| {
-            // (The host blocks' card plan in the arena of the device blocks' prompt plan: one
-            // that finds no room leaves the split's long prompts to the host as before.)
+            // The two prompt plans share an arena.
             let (p, f, short) = crate::gpu::decode::card_pair(
                 card,
                 || {
@@ -236,7 +227,7 @@ impl NemotronModel<'_> {
             be.decode_plan_prefill(&g, crate::qwen::prefill_plan_tokens()).map(|p| (p, min))
         });
         if p.is_none() && !crate::gpu::decode::card_measuring() && std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
-            eprintln!("[nemotron hybrid: no card plan of blocks 0..{upto}: long prompts run them on the host]");
+            eprintln!("[nemotron hybrid: no card plan of blocks 0..{upto}]");
         }
         p
     }
@@ -259,7 +250,7 @@ impl NemotronModel<'_> {
     /// `OXINFER_GPU_SPLIT=N`: N blocks on the device (0: no hybrid plans). Not on a device that
     /// maps the host's weights (unified memory: [`Self::host_only`] decides there).
     fn build_hybrid(&self, be: &'static dyn crate::gpu::Backend) -> crate::gpu::decode::Split<Hybrid> {
-        use crate::gpu::decode::{Build, HybridFit, HybridRoom, Split, hybrid_build, hybrid_last, hybrid_split};
+        use crate::gpu::decode::{HybridFit, HybridRoom, Split, hybrid_initial, hybrid_split};
         let nl = self.layers.len();
         let policy = crate::gpu::decode::HybridPolicy::read();
         let forced = policy.forced();
@@ -318,14 +309,7 @@ impl NemotronModel<'_> {
         // the free memory again: a split counting the card plan has host blocks where the
         // whole model's plans, measured, had sent up every block's.)
         self.hybrid_release(from);
-        let built = hybrid_build(&counted, from, hybrid_last(nl, None), Some(fit), |from| {
-            match self.hybrid_plans(be, from, room.card) {
-                // (A prompt plan without room: more blocks to the host, as for the steps.)
-                (Some((_, None, _)) | None, Some(short)) => Build::Short(short),
-                (None, None) => Build::Never,
-                (Some(p), _) => Build::Plans(p),
-            }
-        });
+        let built = hybrid_initial(&counted, from, Some(fit), policy, |from| self.hybrid_plans(be, from, room.card));
         let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
         let why = match forced {
             Some(_) => "OXINFER_GPU_SPLIT".to_string(),
