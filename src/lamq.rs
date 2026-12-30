@@ -1784,7 +1784,7 @@ impl ColdStats {
     /// Before the first lookup there is no measured hit ratio.
     pub fn hit_ratio(&self) -> Option<f64> {
         let lookups = self.hits as f64 + self.misses as f64;
-        (lookups > 0.).then(|| self.hits as f64 / lookups)
+        if lookups == 0. { None } else { Some(self.hits as f64 / lookups) }
     }
 }
 
