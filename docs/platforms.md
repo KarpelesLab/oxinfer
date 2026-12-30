@@ -83,6 +83,22 @@ run at 19-22 TFLOP/s at 512-2048 tokens (Q4_K / Q6_K / Q8_0 / Q4_0, 64-token til
 diffusion sessions and Inkling-2's engine stay M5 / A19 only. See
 [M3 Ultra](performance.md#m3-ultra-november-2026).
 
+For dense prompts, a final 32-token tile on SIMD-group matrices computes
+only the 8-row blocks that hold input. A 16-row tile splits its four
+SIMD-groups two ways over tokens and two ways over outputs, so each
+group reuses the same input across 32 weight rows. A split-K projection
+keeps its full tile.
+
+On the M3 Ultra, median prompt tok/s on raw benchmark corpus prefixes,
+eight passes per version in both orders, with drafting and caching off.
+All three greedy IDs and their top-five log probabilities matched at
+each length.
+
+| Model | 11 tokens | 16 tokens | 24 tokens | 45 tokens |
+|---|---:|---:|---:|---:|
+| Qwen4 UD-Q4_K_M | 226 → 245 | 312 → 336 | 419 → 447 | 665 → 708 |
+| Qwen4 GSQ-RCO IQ2_S | 222 → 245 | 306 → 337 | 415 → 445 | 652 → 699 |
+
 Single-token decode runs entirely on the GPU where the model and its weight formats are supported
 (`--gpu-decode on`, the default; `off`, the engine / speaker option `gpu_decode=0` or
 `oxinfer::gpu::set_decode(Some(false))` keep it on the CPU): the model describes one token's

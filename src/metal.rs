@@ -1454,10 +1454,10 @@ inline void mma_bf_tile(device const bfloat* w, device const half* xh, device co
 }
 #else
 // GPUs without matrix units (M1-M4): the same kernels on 8x8 SIMD-group matrices, half operands
-// and f32 accumulators, as on the matrix units. 4 SIMD-groups per threadgroup: 2 x 2 (32 outputs
-// x 32 tokens each) for 64-token tiles, 4 along the outputs (16 outputs each) for 32- and 16-token
-// ones, whose products are then bound by the weights' loads from threadgroup memory rather than
-// by the tokens' (M3 Ultra: 25-40% faster than 2 x 2 there). Per 64-wide K step the 64 weight rows
+// and f32 accumulators, as on the matrix units. Four SIMD-groups per threadgroup in a 2 x 2
+// grid for 64- and 16-token tiles, all four along the outputs for the other sizes. The 16-row
+// tail of a dense Qwen4 prompt projection benefits from reusing the token loads across 32
+// outputs per group. Per 64-wide K step the 64 weight rows
 // are dequantized to half in threadgroup memory and the token rows read straight from device
 // memory with transposed 8x8 loads. Each lane scales the two elements of an 8x8 result it holds
 // (one output row, two tokens: the lane layout of `metal_pfflash.metal`) by their token rows'
@@ -1468,7 +1468,7 @@ template <typename W, int TM>
 inline void sg_tile(W w, device const half* xh, device const float* rs, device float* y, uint n_out, uint n_in, uint rows,
                     uint o0, uint t0, uint tid, threadgroup half* Ws, uint ldy, uint add, uint kb = 0, uint ke = 0) {
     // SGO SIMD-groups along the outputs (NA 8-row blocks each), 4 / SGO along the tokens (NB).
-    constexpr int SGO = TM >= 64 ? 2 : 4, NA = 8 / SGO, NB = TM / (32 / SGO);
+    constexpr int SGO = TM >= 64 || TM == 16 ? 2 : 4, NA = 8 / SGO, NB = TM / (32 / SGO);
     uint sg = tid / 32;
     uint so = (sg % SGO) * (8 * NA), st = (sg / SGO) * (8 * NB);
     simdgroup_float8x8 c[NA * NB];
@@ -1586,20 +1586,18 @@ inline void sg_tile_x(W w, device const half* xh, device const float* rs, device
 template <typename W, int TM>
 inline void mma_tile(W w, device const half* xh, device const float* rs, device float* y, uint n_out, uint n_in, uint rows,
                      uint o0, uint t0, uint tid, threadgroup half* Ws, uint ldy = 0, uint add = 0) {
+    // Dense grids have a short final tile. Keep their full pitch and
+    // only issue matrix products for the useful 8-row blocks.
+    if (TM == 32) {
+        uint left = rows - t0;
+        if (left <= 8u) sg_tile<W, 8>(w, xh, rs, y, n_out, n_in, rows, o0, t0, tid, Ws, ldy, add);
+        else if (left <= 16u) sg_tile<W, 16>(w, xh, rs, y, n_out, n_in, rows, o0, t0, tid, Ws, ldy, add);
+        else if (left <= 24u) sg_tile<W, 24>(w, xh, rs, y, n_out, n_in, rows, o0, t0, tid, Ws, ldy, add);
+        else sg_tile<W, 32>(w, xh, rs, y, n_out, n_in, rows, o0, t0, tid, Ws, ldy, add);
+        return;
+    }
     constexpr int T = TM > 64 ? 64 : TM;
     for (uint h = 0; h < TM / T; h++) sg_tile<W, T>(w, xh, rs, y, n_out, n_in, rows, o0, t0 + h * T, tid, Ws, ldy, add);
-}
-// The last dense tile can have as few as eight real or padded token
-// rows. Keep the 32-row grid, but only compute its useful SIMD-group
-// blocks. The K loop, row scales and stores are those of the full tile.
-template <>
-inline void mma_tile<NvfW, 32>(NvfW w, device const half* xh, device const float* rs, device float* y, uint n_out, uint n_in, uint rows,
-                                uint o0, uint t0, uint tid, threadgroup half* Ws, uint ldy, uint add) {
-    uint left = rows - t0;
-    if (left <= 8u) sg_tile<NvfW, 8>(w, xh, rs, y, n_out, n_in, rows, o0, t0, tid, Ws, ldy, add);
-    else if (left <= 16u) sg_tile<NvfW, 16>(w, xh, rs, y, n_out, n_in, rows, o0, t0, tid, Ws, ldy, add);
-    else if (left <= 24u) sg_tile<NvfW, 24>(w, xh, rs, y, n_out, n_in, rows, o0, t0, tid, Ws, ldy, add);
-    else sg_tile<NvfW, 32>(w, xh, rs, y, n_out, n_in, rows, o0, t0, tid, Ws, ldy, add);
 }
 // Split over K (prefill plans, narrow outputs: few output tiles leave most of the GPU idle):
 // 32-token tiles, grid z the K part (ks.x inputs each), each part's scaled products into rows of
@@ -6331,19 +6329,21 @@ mod tests {
             WeightRef::Gguf(&nv),
         ];
         ws.extend(gg.iter().map(WeightRef::Gguf));
+        fn copy_weight<'a>(w: &WeightRef<'a>) -> WeightRef<'a> {
+            match w {
+                WeightRef::Bf16(v) => WeightRef::Bf16(v),
+                WeightRef::Q8(m) => WeightRef::Q8(m),
+                WeightRef::Q4(m) => WeightRef::Q4(m),
+                WeightRef::Gguf(m) => WeightRef::Gguf(m),
+            }
+        }
         // Dense tiles (with a partial one) and 32-token tiles.
         for (w, t) in ws.iter().flat_map(|w| [(w, 150), (w, 37)]) {
             let x = input(t, n_in, &mut seed);
             let dev = be.upload(w, n_out, n_in).unwrap();
             let mut y = vec![0f32; t * n_out];
-            let wr = match w {
-                WeightRef::Bf16(v) => WeightRef::Bf16(v),
-                WeightRef::Q8(m) => WeightRef::Q8(m),
-                WeightRef::Q4(m) => WeightRef::Q4(m),
-                WeightRef::Gguf(m) => WeightRef::Gguf(m),
-            };
             let mut jobs = [Job {
-                w: wr,
+                w: copy_weight(w),
                 dev: &dev,
                 n_out,
                 y: &mut y,
@@ -6355,27 +6355,29 @@ mod tests {
         // Short last tiles must produce the same rows as the full
         // 32-token GEMM, including a partial tile after a complete one.
         if be.mma().is_some_and(|m| !m.units) {
-            let dev = be.upload(&WeightRef::Gguf(&nv), n_out, n_in).unwrap();
-            let x = input(64, n_in, &mut seed);
-            let project = |x: &[f32], t: usize| {
-                let mut y = vec![0.0; t * n_out];
-                let mut jobs = [Job {
-                    w: WeightRef::Gguf(&nv),
-                    dev: &dev,
-                    n_out,
-                    y: &mut y,
-                }];
-                assert_eq!(be.matmul_mma(&x[..t * n_in], t, n_in, &mut jobs), Some(true));
-                y
-            };
-            let full = project(&x, 64);
-            // Clear the reused output arena before each shorter call, so
-            // a missing write cannot pass by leaving a full-tile result.
-            let zero = vec![0.0; x.len()];
-            for t in [5, 11, 21, 27, 37, 43, 53, 59] {
-                project(&zero, 64);
-                let short = project(&x, t);
-                assert!(short.iter().zip(&full).all(|(a, b)| a.to_bits() == b.to_bits()), "{t} rows");
+            for w in &ws {
+                let dev = be.upload(w, n_out, n_in).unwrap();
+                let x = input(64, n_in, &mut seed);
+                let project = |x: &[f32], t: usize| {
+                    let mut y = vec![0.0; t * n_out];
+                    let mut jobs = [Job {
+                        w: copy_weight(w),
+                        dev: &dev,
+                        n_out,
+                        y: &mut y,
+                    }];
+                    assert_eq!(be.matmul_mma(&x[..t * n_in], t, n_in, &mut jobs), Some(true));
+                    y
+                };
+                let full = project(&x, 64);
+                // Clear the reused output arena before each shorter call, so
+                // a missing write cannot pass by leaving a full-tile result.
+                let zero = vec![0.0; x.len()];
+                for t in [5, 11, 21, 27, 37, 43, 53, 59] {
+                    project(&zero, 64);
+                    let short = project(&x, t);
+                    assert!(short.iter().zip(&full).all(|(a, b)| a.to_bits() == b.to_bits()), "{t} rows");
+                }
             }
         }
     }

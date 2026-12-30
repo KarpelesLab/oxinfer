@@ -1369,6 +1369,12 @@ steps after each prompt. The runs used no draft, lookup or prompt cache.
 | 72 | 232.4 | 276.9 |
 | 128 | 340.1 | 340.6 |
 
+Splitting the 16-row tile into a 2 × 2 grid of SIMD-groups improved
+11 / 16 / 48-token prompts again, from 76.6 / 111.2 / 226.8 to
+92.8 / 134.8 / 247.2 tok/s on the same machine. The four greedy
+tokens and top-five log probabilities matched for every length tested
+(8, 11, 16, 24, 32, 40, 48, 72 and 128).
+
 ### Batched NVFP4 decode on M3
 
 The measurements above predate an optimization to the multi-token matvecs on M3-class
