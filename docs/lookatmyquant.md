@@ -216,7 +216,7 @@ with warm files, in opposite order, and eight decodes per setting.
 | Metal plan | Cold slots | Load, seconds | Decode, tok/s |
 |---|---:|---:|---:|
 | Default (256 MiB) | 203 | 1.45 | 27.8 |
-| `--gpu-cache-mb 4096` | 3,256 | 1.57 | 30.7 |
+| `--gpu-cache-mb 4096` (uniform slots) | 3,256 | 1.57 | 30.7 |
 | Earlier plan with a 13,000 MiB demand cache | 10,335 | 1.91 | 31.3 |
 | `--gpu-cache-mb all` | 8,895 | 2.32 | 52.1 |
 
@@ -224,6 +224,27 @@ Preloading used 8.55 GB, with no further cold reads during either prompt
 or decoding. Every run produced the same token IDs. In a separate check
 of 32 steps after each prompt, all three current settings matched the
 earlier plan's top-five log probabilities bit for bit.
+
+### Mixed-size cold experts on Metal
+
+Metal uses the [same slot planner as CUDA](#mixed-size-cold-experts-on-cuda).
+A slot holds an expert of its own size class. The cache reserves enough of
+each size for any one layer, so a prediction for the next layer can miss
+without evicting an expert still in flight. If the budget is too small for
+those reservations, the plan keeps uniform slots.
+
+On the same split pack and Mac, each run used the two prompts above twice,
+each followed by 32 greedy tokens. The totals include loading and device
+checks, prefetches and reads served by the OS file cache. Token IDs and
+top-five log probabilities matched bit for bit at all five budgets.
+
+| Budget, MiB | Slots before | Slots after | GB read before | GB read after |
+|---:|---:|---:|---:|---:|
+| 256 | 203 | 203 | 61.07 | 61.07 |
+| 1,024 | 814 | 1,085 | 41.31 | 38.59 |
+| 4,096 | 3,256 | 4,447 | 18.29 | 13.39 |
+| 6,144 | 4,884 | 6,689 | 10.63 | 7.49 |
+| 8,192 | 6,512 | 8,895 | 8.03 | 7.46 |
 
 ## Decoding on CUDA
 

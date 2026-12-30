@@ -41,10 +41,47 @@ impl Drop for Allocation {
     }
 }
 
+/// Where a pack mixes expert sizes, reserve enough slots of each size to hold any one
+/// layer. The prompt can then keep its existing batches, and a miss cannot strand an
+/// expert whose peers are already using the cache. Divide the remaining bytes in
+/// proportion to the footprint of the remaining experts. None keeps uniform slots,
+/// including small caches that need to split a layer into batches.
+fn cold_slot_sizes(layers: impl Iterator<Item = impl Iterator<Item = usize>>, budget: usize) -> Option<Vec<usize>> {
+    let mut counts = std::collections::BTreeMap::<usize, (usize, usize)>::new();
+    for layer in layers {
+        let mut here = std::collections::BTreeMap::<usize, usize>::new();
+        for bytes in layer {
+            *here.entry(bytes.checked_next_multiple_of(4096)?).or_default() += 1;
+        }
+        for (size, n) in here {
+            let (peak, total) = counts.entry(size).or_default();
+            *peak = (*peak).max(n);
+            *total += n;
+        }
+    }
+    if counts.len() < 2 {
+        return None;
+    }
+    let (mut reserve, mut all) = (0usize, 0usize);
+    for (&size, &(peak, total)) in &counts {
+        reserve = reserve.checked_add(size.checked_mul(peak)?)?;
+        all = all.checked_add(size.checked_mul(total)?)?;
+    }
+    let extra = budget.min(all).checked_sub(reserve)?;
+    let mut sizes = Vec::new();
+    for (size, (peak, total)) in counts {
+        let more = (extra as u128 * (total - peak) as u128 / (all - reserve).max(1) as u128) as usize;
+        sizes.extend(std::iter::repeat_n(size, peak + more));
+    }
+    Some(sizes)
+}
+
 #[derive(Clone, Copy, Default)]
 struct Slot {
     /// Slots in one group are interchangeable. Uniform caches have just group zero.
     group: usize,
+    /// Byte offset in the Metal or CUDA cache.
+    offset: usize,
     owner: Option<Key>,
     /// Actual use controls when the GPU can safely give up the slot.
     used: u64,
@@ -64,11 +101,11 @@ pub(crate) struct ExpertSlots {
 }
 
 impl ExpertSlots {
-    pub(crate) fn new(n: usize) -> Self {
+    fn new(n: usize) -> Self {
         Self::grouped(std::iter::repeat_n(0, n))
     }
 
-    pub(crate) fn grouped(groups: impl Iterator<Item = usize>) -> Self {
+    fn grouped(groups: impl Iterator<Item = usize>) -> Self {
         let slots: Vec<_> = groups.map(|group| Slot { group, ..Slot::default() }).collect();
         Self {
             by_use: slots.iter().enumerate().map(|(s, slot)| (slot.group, 0, s)).collect(),
@@ -76,6 +113,48 @@ impl ExpertSlots {
             slots,
             clock: 1,
             recent: HashMap::new(),
+        }
+    }
+
+    /// Choose a compact layout if it holds at least as many experts as
+    /// uniform slots and can fit any one layer. Both layouts reserve all
+    /// slots before issuing reads or assigning device addresses.
+    pub(crate) fn for_budget(
+        layers: impl Iterator<Item = impl Iterator<Item = usize>>,
+        budget: usize,
+        slot: usize,
+        minimum: usize,
+        count: usize,
+    ) -> Option<(Self, usize)> {
+        let n = (budget / slot.max(1)).max(minimum).min(count);
+        let sizes = cold_slot_sizes(layers, budget);
+        let mut slots = if let Some(sizes) = sizes.filter(|v| v.len() >= n || v.len() == count) {
+            Self::grouped(sizes.into_iter())
+        } else {
+            Self::new(n)
+        };
+        let mut bytes = 0usize;
+        for entry in &mut slots.slots {
+            entry.offset = bytes;
+            bytes = bytes.checked_add(if entry.group == 0 { slot } else { entry.group })?;
+        }
+        Some((slots, bytes))
+    }
+
+    pub(crate) fn offset(&self, slot: usize) -> usize {
+        self.slots[slot].offset
+    }
+
+    pub(crate) fn mixed(&self) -> bool {
+        self.slots.first().is_some_and(|s| s.group != 0)
+    }
+
+    pub(crate) fn claim_bytes(&mut self, layer: usize, e: usize, bytes: usize, keep_previous: bool) -> Option<(usize, bool)> {
+        let key = (layer as u32, e as u32);
+        if self.mixed() {
+            self.claim_group(key, bytes.checked_next_multiple_of(4096)?, keep_previous)
+        } else {
+            self.claim(key, keep_previous)
         }
     }
 
@@ -113,13 +192,13 @@ impl ExpertSlots {
 
     /// Returns (slot, needs a read). The current pass owns its slots until
     /// the next advance. Metal prefetch also keeps the previous pass in flight.
-    pub(crate) fn claim(&mut self, key: Key, keep_previous: bool) -> Option<(usize, bool)> {
+    fn claim(&mut self, key: Key, keep_previous: bool) -> Option<(usize, bool)> {
         self.claim_group(key, 0, keep_previous)
     }
 
     /// Claim only a slot with the requested layout. Packed GPU caches group slots by byte
     /// length, so another group's eviction candidate may be too small for this expert.
-    pub(crate) fn claim_group(&mut self, key: Key, group: usize, keep_previous: bool) -> Option<(usize, bool)> {
+    fn claim_group(&mut self, key: Key, group: usize, keep_previous: bool) -> Option<(usize, bool)> {
         if let Some(&s) = self.map.get(&key) {
             if self.slots[s].group != group {
                 return None;
@@ -174,7 +253,7 @@ impl ExpertSlots {
         // the busiest entries up to eight extra passes within their own group.
         // In trace replays, retaining old priorities could crowd out new hits
         // if a layer could keep less than a fifth of its active experts.
-        if active.div_ceil(5) <= keep && self.slots.first().is_some_and(|s| s.group != 0) {
+        if active.div_ceil(5) <= keep && self.mixed() {
             for (std::cmp::Reverse(count), _, s) in used {
                 let extra = (count - 1).min(8) * layers;
                 self.prioritize(s, self.slots[s].priority.max(self.clock + extra as u64));
@@ -218,6 +297,59 @@ impl ExpertSlots {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_slots_fit_the_budget_and_any_layer() {
+        let sizes = |pages| {
+            cold_slot_sizes(
+                [[4095, 4095, 4097], [4095, 4097, 4097]].into_iter().map(|l| l.into_iter()),
+                pages * 4096,
+            )
+        };
+        assert_eq!(sizes(5), None);
+        assert_eq!(sizes(6), Some(vec![4096, 4096, 8192, 8192]));
+        assert_eq!(sizes(9), Some(vec![4096, 4096, 4096, 8192, 8192, 8192]));
+        assert_eq!(sizes(20), sizes(9));
+        for pages in 6..=9 {
+            let sizes = sizes(pages).unwrap();
+            assert!(sizes.iter().sum::<usize>() <= pages * 4096);
+            for n in [4096, 8192] {
+                assert!(sizes.iter().filter(|&&s| s == n).count() >= 2);
+            }
+        }
+        assert_eq!(cold_slot_sizes(std::iter::once([4000, 4001].into_iter()), 8192), None);
+    }
+
+    #[test]
+    fn mixed_offsets_are_disjoint_and_protect_prefetches() {
+        let fits = |pages: usize| {
+            ExpertSlots::for_budget(
+                [[4095, 4095, 4097], [4095, 4097, 4097]].into_iter().map(|l| l.into_iter()),
+                pages * 4096,
+                8192,
+                2,
+                6,
+            )
+            .unwrap()
+        };
+        let (small, bytes) = fits(3);
+        assert!(!small.mixed());
+        assert_eq!((small.len(), small.offset(1), bytes), (2, 8192, 16384));
+        let (mut slots, bytes) = fits(6);
+        assert!(slots.mixed());
+        assert_eq!(bytes, 6 * 4096);
+        assert_eq!((0..4).map(|i| slots.offset(i)).collect::<Vec<_>>(), [0, 4096, 8192, 16384]);
+        slots.advance();
+        slots.claim_bytes(0, 0, 4095, false).unwrap();
+        slots.claim_bytes(0, 1, 4095, false).unwrap();
+        slots.claim_bytes(0, 2, 4097, false).unwrap();
+        slots.advance();
+        assert_eq!(slots.claim_bytes(1, 0, 4095, true), None);
+        assert_eq!(slots.claim_bytes(1, 1, 4097, true), Some((3, true)));
+        assert_eq!(slots.claim_bytes(1, 0, 4095, false), Some((0, true)));
+        assert_eq!(slots.claim_bytes(1, 1, 4097, false), Some((3, false)));
+        assert_eq!(slots.claim_bytes(1, 2, 4097, false), Some((2, true)));
+    }
 
     #[test]
     fn repeated_prompt_routes_break_a_tie_in_a_crowded_group() {

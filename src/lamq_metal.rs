@@ -297,7 +297,7 @@ fn read_slots_with(store: &crate::lamq::ColdStore, l: usize, need: &[(usize, usi
         return false;
     };
     let ok = AtomicUsize::new(0);
-    let (cbase, slot) = (c.base, c.slot);
+    let (cbase, slots) = (c.base, &c.slots);
     // Pieces of READ_PIECE bytes, all of them in parallel (a layer's few entries would keep
     // most threads idle: memory copies from the page cache).
     let pieces: Vec<(usize, usize, usize, usize)> = need
@@ -309,7 +309,7 @@ fn read_slots_with(store: &crate::lamq::ColdStore, l: usize, need: &[(usize, usi
         // SAFETY: each read fills its own part of a slot of the cache buffer, which no command
         // buffer in flight reads (`claim` keeps the slots of the experts the device may be
         // running).
-        let buf = unsafe { std::slice::from_raw_parts_mut((cbase + s * slot + at) as *mut u8, n) };
+        let buf = unsafe { std::slice::from_raw_parts_mut((cbase + slots.offset(s) + at) as *mut u8, n) };
         if store.read_entry_at(l, x, at, buf).is_ok() {
             ok.fetch_add(1, Ordering::Relaxed);
         }
@@ -1656,15 +1656,23 @@ fn build(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_
                 _ => default,
             };
             let count: usize = layers.iter().map(|lx| lx.cold.iter().flatten().count()).sum();
-            let n = (budget / slot.max(1)).max(3 * kx).min(count);
-            let buf = bd.owned.buffer(n * slot).ok_or("no cold-expert cache")?;
-            allocation = Some(crate::lamq::slots::Allocation::new(store, n * slot, n, false));
+            let (slots, bytes) = crate::lamq::slots::ExpertSlots::for_budget(
+                layers.iter().map(|l| l.cold.iter().flatten().map(|cd| cd.nbytes)),
+                budget,
+                slot,
+                3 * kx,
+                count,
+            )
+            .ok_or("cold-expert cache size overflow")?;
+            let n = slots.len();
+            let buf = bd.owned.buffer(bytes).ok_or("no cold-expert cache")?;
+            allocation = Some(crate::lamq::slots::Allocation::new(store, bytes, n, false));
             Some(ColdCache {
                 buf,
                 base: f.contents(buf) as usize,
                 gpu: be.buffer_gpu_address(buf),
                 slot,
-                slots: crate::lamq::slots::ExpertSlots::new(n),
+                slots,
                 prefetched: false,
                 pf: vec![false; n],
                 pf_reads: 0,
@@ -1711,7 +1719,10 @@ fn build(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_
             bd.spans.len(),
             cache.lock().unwrap().as_ref().map_or_else(
                 || if resident { "all resident".into() } else { "none".into() },
-                |c| format!("{} slots of {} KB", c.slots.len(), c.slot >> 10)
+                |c| {
+                    let size = if c.slots.mixed() { "up to" } else { "of" };
+                    format!("{} slots {size} {} KB", c.slots.len(), c.slot >> 10)
+                }
             )
         );
     }
@@ -3201,7 +3212,7 @@ impl LamqPlan {
                 continue;
             }
             let Some(cd) = lx.cold[x] else { continue };
-            let Some((s, read)) = c.slots.claim((lx.layer as u32, x as u32), true) else {
+            let Some((s, read)) = c.slots.claim_bytes(lx.layer, x, cd.nbytes, true) else {
                 break;
             };
             if read {
@@ -3257,7 +3268,7 @@ impl LamqPlan {
             let (Some(c), Some(cd)) = (cache.as_mut(), lx.cold[x]) else {
                 return false;
             };
-            let Some((s, read)) = c.slots.claim((lx.layer as u32, x as u32), false) else {
+            let Some((s, read)) = c.slots.claim_bytes(lx.layer, x, cd.nbytes, false) else {
                 return false;
             };
             if read {
@@ -3768,7 +3779,7 @@ pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usiz
             let (Some(c), Some(cd)) = (cache.as_mut(), lx.cold[e]) else {
                 return false;
             };
-            let Some((sl, read)) = c.slots.claim((lx.layer as u32, e as u32), false) else {
+            let Some((sl, read)) = c.slots.claim_bytes(lx.layer, e, cd.nbytes, false) else {
                 return false;
             };
             if read {
@@ -3906,7 +3917,7 @@ pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usiz
 
 /// The device addresses of a cold expert's parts in cache slot `sl`.
 fn cold_addrs(c: &ColdCache, sl: usize, cd: &crate::lamq::ColdDesc) -> [u64; 8] {
-    expert_addrs(c.gpu + (sl * c.slot) as u64, cd)
+    expert_addrs(c.gpu + c.slots.offset(sl) as u64, cd)
 }
 
 fn expert_addrs(at: u64, cd: &crate::lamq::ColdDesc) -> [u64; 8] {
