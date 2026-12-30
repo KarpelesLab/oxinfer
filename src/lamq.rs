@@ -43,6 +43,10 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+#[cfg(target_arch = "x86_64")]
+#[path = "lamq_x86.rs"]
+mod x86;
+
 #[cfg(any(
     test,
     all(
@@ -409,6 +413,11 @@ pub(crate) unsafe fn run_jobs(jobs: &[Job]) {
         // (Rows sliced here: `GgufMatrix::row` works its length out again for every row.)
         let rb = m.row_bytes();
         debug_assert!(!m.x4);
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: this task owns the rows of the job, as below.
+        if unsafe { x86::run(j, sc, table, r0 as usize, r1 as usize) } {
+            return;
+        }
         ROW.with(|w| {
             let mut w = w.borrow_mut();
             w.resize(n, 0.0);
