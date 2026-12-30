@@ -236,6 +236,20 @@ fn a_nemotron_reply_does_not_depend_on_what_its_session_held() {
             steps(&load().chat(&request, &mut quiet).unwrap()) == alone,
             "{name}: two sessions that held nothing give other replies"
         );
+        // A session saved after decode, with device-updated Mamba states, continues
+        // with the same bits after restoring its attention and recurrent buffers.
+        if chunk == "48" {
+            let path = dir.join("state.oxsnap");
+            let mut a = load();
+            a.chat(&request, &mut quiet).unwrap();
+            a.save_session(&path).unwrap();
+            let mut b = load();
+            b.load_session(&path).unwrap();
+            let next = |e: &mut Engine| steps(&e.complete(" Another?", &mut quiet).unwrap());
+            let want = next(&mut a);
+            assert!(!want.is_empty() && next(&mut b) == want, "{name}: restored session");
+            std::fs::remove_file(path).unwrap();
+        }
         // (The device's kernels round otherwise than the CPU's: the engine ran on it.)
         oxinfer::gpu::set_decode(Some(false));
         let cpu = steps(&load().chat(&request, &mut quiet).unwrap());

@@ -657,6 +657,54 @@ impl NemotronSession {
     }
 }
 
+/// The Mamba state at one position and all the attention rows up to it. The host buffers
+/// are current after device steps too, just as for an in-memory checkpoint. The spare set,
+/// device copies and earlier checkpoints can all be left out.
+impl crate::snapshot::SessionState for NemotronSession {
+    fn write_state<W: std::io::Write>(&self, w: &mut crate::snapshot::SnapWriter<W>) -> Result<()> {
+        w.u64s("nemotron.pos", &[self.pos as u64])?;
+        w.f32s("nemotron.dt", &[self.dt_min, self.dt_max])?;
+        for (i, layer) in self.layers.iter().enumerate() {
+            match layer {
+                LayerState::Mamba { conv, ssm } => {
+                    w.f32s(&format!("nemotron.{i}.conv"), conv)?;
+                    w.f32s(&format!("nemotron.{i}.ssm"), ssm)?;
+                }
+                LayerState::Attn(c) => crate::snapshot::write_kv(w, &format!("nemotron.{i}"), c)?,
+                LayerState::None => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn read_state(&mut self, r: &mut crate::snapshot::SnapReader) -> Result<()> {
+        let pos = usize::try_from(r.u64s_exact("nemotron.pos", 1)?[0])?;
+        let dt = r.f32s("nemotron.dt", 2)?;
+        if !(dt[0] >= 0.0 && dt[0].is_finite() && dt[0] <= dt[1]) {
+            bail!("snapshot: invalid Nemotron time step limits");
+        }
+        for (i, layer) in self.layers.iter_mut().enumerate() {
+            match layer {
+                LayerState::Mamba { conv, ssm } => {
+                    r.f32s_into(&format!("nemotron.{i}.conv"), conv)?;
+                    r.f32s_into(&format!("nemotron.{i}.ssm"), ssm)?;
+                }
+                LayerState::Attn(c) => crate::snapshot::read_kv(r, &format!("nemotron.{i}"), c, pos)?,
+                LayerState::None => {}
+            }
+        }
+        self.pos = pos;
+        (self.dt_min, self.dt_max) = (dt[0], dt[1]);
+        self.gpu_kept = false;
+        self.checkpoints.clear();
+        Ok(())
+    }
+
+    fn truncatable(&self) -> bool {
+        false
+    }
+}
+
 /// How a checkpoint names the language model's tensors.
 struct Names {
     /// `backbone.layers.` and the like.

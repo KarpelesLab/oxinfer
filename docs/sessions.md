@@ -1,6 +1,6 @@
 # Session snapshots and the prompt cache
 
-A session (the KV caches, the Gated DeltaNet recurrent and convolution states, Inkling-2's
+A session (the KV caches, the Gated DeltaNet and Mamba-2 recurrent and convolution states, Inkling-2's
 convolution rings and sliding-window caches, DeepSeek V4's windows, compressed keys and
 compressors' rows, GLM's latent caches per layer slot, indexer keys and pools, positions and
 vision spans, the DSpark draft's context cache and pending features, the MTP layer's cache and
@@ -41,7 +41,7 @@ fingerprint (checkpoint, precision, format, device, speculative decoding and its
 token prefix, with a size cap (`prompt_cache_gb`, default 20; least recently used first).
 `Engine::chat` restores the snapshot that saves the most of the prompt: for models without
 recurrent state (Gemma, Qwen3, Llama, with their drafts) any common prefix (the restored caches
-are cut back; GLM-5.3 and GLM-5.4 too), for Qwen3.5 / 3.6 / 3.8, Inkling-2, DeepSeek V4 / V4.1 and
+are cut back; GLM-5.3 and GLM-5.4 too), for Qwen3.5 / 3.6 / 3.8, Nemotron-H, Inkling-2, DeepSeek V4 / V4.1 and
 GLM-5.3-Flash (recurrent, convolution or compressor state cannot be cut back) a whole snapshot
 the prompt starts with. For the models
 without recurrent state it stores each conversation after its reply (left pending so the reply is
@@ -371,7 +371,7 @@ stored. The server's status page lists the snapshots per directory and model and
 [the server](server.md#status-cancelling-and-the-caches)).
 
 Families: Gemma 4 / 3, Qwen3, Qwen3.5 / 3.6 / 3.8 (dense, MoE, Qwen2.5-VL), Llama 3, with DSpark
-or MTP drafts and the Gemma 4 assistant drafter, Inkling-2 (Small and Mini, with or without the
+or MTP drafts and the Gemma 4 assistant drafter, [Nemotron-H](nemotron.md#session-snapshots), Inkling-2 (Small and Mini, with or without the
 MTP / DSpark drafter; on
 the CPU and on Metal, whose session buffers are read in place, the KV caches in their own f32 /
 f16 / q8 format: `src/inkling.rs`, `tests` `snapshot_round_trip_*`; not on CUDA yet), DeepSeek

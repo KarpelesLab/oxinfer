@@ -397,7 +397,7 @@ pub struct EngineOptions {
     /// Families: Gemma 4 / 3, Qwen
     /// (Qwen3, Qwen3.5 / 3.6 / 3.8 dense and MoE, Qwen2.5-VL), Llama 3, with or without their
     /// DSpark / MTP drafts, Inkling-2 and DeepSeek V4 / V4.1, with or without their drafts (CPU
-    /// and Metal), Mistral 5, GLM-5.3, GLM-5.3-Flash and GLM-5.4 (with the MTP layer or a
+    /// and Metal), Nemotron-H, Mistral 5, GLM-5.3, GLM-5.3-Flash and GLM-5.4 (with the MTP layer or a
     /// DFlash-2 draft; not a split model);
     /// not Mistral Large 4, Qwen4-Exp, Core ML, nor the Gemma 4 assistant drafter's state (none:
     /// it keeps no cache). Chats with [`EngineOptions::interventions`] bypass this cache.
@@ -1804,6 +1804,7 @@ impl Lm {
             Lm::GemmaDspark { dec } => dec.write_state(w),
             Lm::Inkling2 { sess, .. } => sess.write_state(w),
             Lm::DeepSeek4 { sess, .. } => sess.write_state(w),
+            Lm::Nemotron { sess, .. } => sess.write_state(w),
             Lm::Mistral5 { sess, .. } => sess.write_state(w),
             Lm::Inkling2Dspark { dec } => dec.write_state(w),
             Lm::DeepSeek4Dspark { dec } => dec.write_state(w),
@@ -1823,6 +1824,7 @@ impl Lm {
             Lm::GemmaDspark { dec } => dec.read_state(r),
             Lm::Inkling2 { sess, .. } => sess.read_state(r),
             Lm::DeepSeek4 { sess, .. } => sess.read_state(r),
+            Lm::Nemotron { sess, .. } => sess.read_state(r),
             Lm::Mistral5 { sess, .. } => sess.read_state(r),
             Lm::Inkling2Dspark { dec } => dec.read_state(r),
             Lm::DeepSeek4Dspark { dec } => dec.read_state(r),
@@ -1840,7 +1842,7 @@ impl Lm {
             Lm::QwenDspark { dec } => dec.sess.exp.is_none(),
             Lm::Inkling2 { model, .. } => model.snapshots(),
             Lm::Inkling2Dspark { dec } => dec.model().snapshots(),
-            Lm::DeepSeek4 { .. } | Lm::DeepSeek4Dspark { .. } | Lm::Mistral5 { .. } => true,
+            Lm::DeepSeek4 { .. } | Lm::DeepSeek4Dspark { .. } | Lm::Mistral5 { .. } | Lm::Nemotron { .. } => true,
             // (Not a model split across two machines: the worker holds its layers' caches.)
             Lm::Glm5 { model, .. } => model.split_client().is_none(),
             Lm::Glm5Dspark { .. } => true,
@@ -2659,10 +2661,20 @@ fn fingerprint_source(info: &ModelInfo, opts: &EngineOptions, arena: &Arena) -> 
     );
     // (`gpu_kv=q8` only when set: the keys of entries made without it stay what they were.)
     let q8 = if opts.gpu_kv_q8 { "|gpu_kv=q8" } else { "" };
-    format!(
+    let mut source = format!(
         "oxinfer-snapshot-2|{model:?}|{draft:?}|{numerics:?}{q8}|{:?}",
         arena.snapshot_assets
-    )
+    );
+    if info.family == Family::Nemotron {
+        // The same q4 load can keep different matrices at higher precision.
+        source += &format!(
+            "|nemotron:{:?}:{:?}:{:?}",
+            crate::nemotron::default_act_planes(),
+            std::env::var("OXINFER_NEMOTRON_KEEP").ok(),
+            std::env::var("OXINFER_TABLE_QUANT").ok()
+        );
+    }
+    source
 }
 
 /// The fingerprint of a loaded model for snapshots: [`fingerprint_source`] and the LoRA
@@ -10102,6 +10114,47 @@ mod tests {
         }
     }
 
+    /// Load a generated reply over a session with different states and checkpoints.
+    /// Its next raw turn must also feed the pending token of the saved reply.
+    #[test]
+    fn recurrent_session_snapshots_resume_after_generation() {
+        for name in ["nemotron", "nemotron-cascade3"] {
+            let dir = crate::testdir::path(&format!("resume-{name}"));
+            write_reuse_model(name, &dir);
+            let path = dir.join("generated.oxsnap");
+            let load = || {
+                let mut o = cpu_options();
+                o.set("lookup", "0").unwrap();
+                let mut e = Engine::load(dir.to_str().unwrap(), &o).unwrap();
+                e.config_mut().max_tokens = 8;
+                e.config_mut().logprobs = Some(32);
+                e
+            };
+            let mut a = load();
+            a.complete_cached("Counting the boats on the river.", &mut quiet).unwrap();
+            let saved = a.session_tokens().to_vec();
+            assert!(!saved.is_empty());
+            a.save_session(&path).unwrap();
+            let mut b = load();
+            b.complete_cached("Other boats on a different river.", &mut quiet).unwrap();
+            assert_eq!(b.load_session(&path).unwrap(), saved.len(), "{name}");
+            assert_eq!(b.session_tokens(), saved, "{name}");
+            let next = |e: &mut Engine| e.complete(" How many?", &mut quiet).unwrap();
+            let want = next(&mut a);
+            assert!(!want.tokens.is_empty());
+            assert!(steps(&want) == steps(&next(&mut b)), "{name}: different reply after restore");
+            // Loading again must clear any later state. A failed read clears it too.
+            b.load_session(&path).unwrap();
+            assert!(steps(&want) == steps(&next(&mut b)), "{name}: second restore");
+            let mut bytes = std::fs::read(&path).unwrap();
+            let i = bytes.len() / 2;
+            bytes[i] ^= 1;
+            assert!(b.read_snapshot_bytes(bytes.into()).is_err());
+            assert_eq!(b.context_len(), 0);
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
     #[test]
     fn interventions_do_not_reuse_or_publish_unedited_snapshots() {
         use crate::intervene::Spec;
@@ -11548,11 +11601,11 @@ mod tests {
     /// question after the same system prompt.
     #[test]
     fn a_reply_does_not_depend_on_the_snapshot_it_starts_from() {
-        for name in ["qwen3", "qwen35", "mistral5", "glimmer"] {
+        for name in ["qwen3", "qwen35", "mistral5", "glimmer", "nemotron", "nemotron-cascade3"] {
             let dir = crate::testdir::path(&format!("reuse-pc-{name}"));
             match name {
                 "qwen35" => crate::qwen::tiny::write(&dir, false, false).unwrap(),
-                "mistral5" | "glimmer" => write_reuse_model(name, &dir),
+                "mistral5" | "glimmer" | "nemotron" | "nemotron-cascade3" => write_reuse_model(name, &dir),
                 _ => crate::qwen::tiny::write_dense(&dir, false).unwrap(),
             }
             let cache = dir.join("cache");

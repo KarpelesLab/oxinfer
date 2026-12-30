@@ -3005,7 +3005,7 @@ fn run(mut args: Args) -> Result<()> {
         "kimi_k3" | "kimi_k31" => run_kimi(args),
         m if oxinfer::mistral5::is_model_type(m) => run_mistral5(args),
         "ergo" => run_ergo(args),
-        m if oxinfer::nemotron::is_model_type(m) => run_nemotron(args),
+        m if oxinfer::nemotron::is_model_type(m) => generate(args, run_nemotron),
         m if oxinfer::inkling::is_model_type(m) => generate(args, run_inkling),
         m if oxinfer::unlimited_ocr::is_model_type(m) || oxinfer::unlimited_svg::is_model_type(m) => unlimited_ocr_cli::run(&args),
         "ricursive" => run_ripple(args),

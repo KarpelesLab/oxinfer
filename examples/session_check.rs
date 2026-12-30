@@ -3,7 +3,7 @@
 //! computation redone from scratch; and times the restore against recomputing the prompt.
 //!
 //! ```text
-//! session_check MODEL PROMPT_FILE [--steps N] [--quant Q] [--cpu] [--dir DIR]
+//! session_check MODEL PROMPT_FILE [--steps N] [--quant Q] [--cpu] [--mmap] [--threads N] [--dir DIR]
 //! ```
 //!
 //! Prefills the chat-formatted prompt into a session (A), writes it to a snapshot in `DIR`
@@ -83,16 +83,19 @@ where
 }
 
 fn main() -> Result<()> {
-    let usage = "usage: session_check MODEL PROMPT_FILE [--steps N] [--quant Q] [--cpu] [--dir DIR]";
+    let usage = "usage: session_check MODEL PROMPT_FILE [--steps N] [--quant Q] [--cpu] [--mmap] [--threads N] [--dir DIR]";
     let mut args = std::env::args().skip(1);
     let model = args.next().context(usage)?;
     let prompt = std::fs::read_to_string(args.next().context(usage)?)?;
     let (mut steps, mut quant, mut cpu, mut dir) = (32usize, Quant::Bf16, false, None::<PathBuf>);
+    let mut mmap = false;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--steps" => steps = args.next().context("--steps N")?.parse()?,
             "--quant" => quant = Quant::parse(&args.next().context("--quant Q")?).context("bad --quant")?,
             "--cpu" => cpu = true,
+            "--mmap" => mmap = true,
+            "--threads" => oxinfer::pool::init(args.next().context("--threads N")?.parse()?),
             "--dir" => dir = Some(PathBuf::from(args.next().context("--dir DIR")?)),
             other => bail!("unknown argument {other}"),
         }
@@ -106,11 +109,13 @@ fn main() -> Result<()> {
     let dir = dir.unwrap_or_else(|| oxinfer::snapshot::default_dir().join("check"));
     oxinfer::snapshot::private_dir(&dir)?;
     let path = oxinfer::engine::resolve_model(&model, None)?;
-    let files = ModelFiles::open(&path, true)?;
+    let files = ModelFiles::open(&path, !mmap)?;
     let tok = oxinfer::engine::load_tokenizer(&path)?;
     let mt = oxinfer::config::model_type(&path)?;
     let fmt: &dyn ChatFormat = if mt.starts_with("gemma") {
         oxinfer::chat::GemmaChat::for_model(&path)
+    } else if oxinfer::nemotron::is_model_type(&mt) {
+        oxinfer::chat::NemotronChat::for_model(&path)
     } else {
         oxinfer::chat::QwenChat::for_model(&path)
     };
@@ -121,6 +126,9 @@ fn main() -> Result<()> {
         .to_vec();
     if mt.starts_with("gemma") {
         let m = oxinfer::model::Model::load(oxinfer::config::TextConfig::load(&path)?, &files, quant)?;
+        check(&m, &ids, steps, &dir)
+    } else if oxinfer::nemotron::is_model_type(&mt) {
+        let m = oxinfer::nemotron::NemotronModel::load(oxinfer::nemotron::NemotronConfig::load(&path)?, &files, quant)?;
         check(&m, &ids, steps, &dir)
     } else {
         let m = oxinfer::qwen::QwenModel::load(oxinfer::config::QwenConfig::load(&path)?, &files, quant)?;

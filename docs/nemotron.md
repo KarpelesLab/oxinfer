@@ -65,8 +65,28 @@ and a MoE block behind `eh_proj(enorm(embedding) | hnorm(hidden))`; transformers
 NeMo Automodel's `nemotron_v3/mtp.py` and llama.cpp do, so there is a reference), expert groups
 and the MoE latent projection (no released checkpoint uses them), weight streaming (`--stream`),
 and speculative decoding of any kind: verifying a draft means going back to an earlier position
-when it is refuted, which the Mamba state cannot do without snapshots, so prompt-lookup rounds
+when it is refuted. Mamba states can only return to saved positions, so prompt-lookup rounds
 are off too.
+
+### Session snapshots
+
+Nemotron-H text generation, including Lightning and Nemotron-Labs Cascade 3, uses
+the [prompt cache](sessions.md) across requests and restarts. Set `--prompt-cache none`
+or `prompt_cache=none` to disable automatic disk storage. To continue one conversation
+explicitly, run both commands with the same model and options.
+
+```sh
+model=nvidia/Nemotron-Labs-Cascade-3-30B-A3B
+oxinfer --model "$model" --mmap --quant q4 --think -p "Is 91 prime?" --save-session prime.oxsnap
+oxinfer --model "$model" --mmap --quant q4 --think --load-session prime.oxsnap -p "And 97?"
+```
+
+Each file holds the position, time step limits, Mamba-2 convolution rows and state matrices,
+attention keys and values, and token history. A restore resumes at the saved position.
+Earlier in-memory checkpoints and device scratch buffers stay out of the file. For a
+branching conversation, the cache can restore a shared system prompt or the preceding
+prompt up to its last token. Changing `OXINFER_NEMOTRON_KEEP`, the activation planes or
+the embedding table setting selects a separate cache entry.
 
 ### On CUDA
 
