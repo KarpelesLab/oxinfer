@@ -173,6 +173,13 @@ With AVX-512F the CPU broadcasts eight inputs across two output rows
 of RTR1, RTR2, RTR3 or RTR4. Each half of the register retains the
 eight running sums of the AVX2 kernel. An odd last row uses AVX2.
 
+For trellis experts receiving more than eight tokens at input widths
+up to 4,096, the paired kernel packs adjacent groups of eight input
+values for up to 24 tokens. The largest tile needs 384 KiB of reusable
+scratch per worker. The lookup and summation order for each token
+stays the same. Shorter batches and wider inputs keep the original
+activation layout.
+
 In a separate A/B/B/A run on the same split pack, the median CLI
 prompt rate went from 43.3 to 49.3 tokens/s with 12 threads on CPUs
 0–11. The runs used the same 119-token prompt and generated 20 greedy

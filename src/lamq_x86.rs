@@ -16,15 +16,26 @@ fn enabled(kind: GgmlType, n: usize) -> bool {
 ///
 /// # Safety
 /// As `run_jobs`. `scales` and `table` belong to the job's matrix.
-pub(super) unsafe fn run(job: &Job, scales: &[f32], table: &[f32], r0: usize, r1: usize) -> bool {
+pub(super) unsafe fn run(job: &Job, scales: &[f32], table: &[f32], mut r0: usize, r1: usize) -> bool {
     let kind = job.m.kind;
     if !enabled(kind, job.m.n_in) || job.t == 0 {
         return false;
     }
     assert!(table.len() >= table_len(kind));
     let wide = crate::kernels::simd::avx512();
+    use GgmlType::*;
+    if wide && job.t > 8 && job.m.n_in <= 4096 && matches!(kind, RTR1 | RTR2 | RTR3 | RTR4) {
+        // Leave an odd last row to the unpaired kernel below.
+        let end = r1 - (r1 - r0) % 2;
+        if r0 < end {
+            packed_trellis(job, scales, table, r0, end);
+            r0 = end;
+        }
+        if r0 == r1 {
+            return true;
+        }
+    }
     let run = |c0, c1, r0, r1| {
-        use GgmlType::*;
         macro_rules! go {
             ($tc:literal) => {
                 match kind {
@@ -36,10 +47,10 @@ pub(super) unsafe fn run(job: &Job, scales: &[f32], table: &[f32], r0: usize, r1
                     LM5 => rows8::<5, false, $tc>(job, scales, table, c0, r0, r1),
                     LM6 => rows8::<6, false, $tc>(job, scales, table, c0, r0, r1),
                     LM8 => rows8::<8, false, $tc>(job, scales, table, c0, r0, r1),
-                    RTR1 if wide => trellis_pairs::<1, $tc>(job, scales, table, c0, r0, r1),
-                    RTR2 if wide => trellis_pairs::<2, $tc>(job, scales, table, c0, r0, r1),
-                    RTR3 if wide => trellis_pairs::<3, $tc>(job, scales, table, c0, r0, r1),
-                    RTR4 if wide => trellis_pairs::<4, $tc>(job, scales, table, c0, r0, r1),
+                    RTR1 if wide => trellis_pairs::<1, $tc>(job, scales, table, c0, r0, r1, &[]),
+                    RTR2 if wide => trellis_pairs::<2, $tc>(job, scales, table, c0, r0, r1, &[]),
+                    RTR3 if wide => trellis_pairs::<3, $tc>(job, scales, table, c0, r0, r1, &[]),
+                    RTR4 if wide => trellis_pairs::<4, $tc>(job, scales, table, c0, r0, r1, &[]),
                     RTR1 => rows8::<1, true, $tc>(job, scales, table, c0, r0, r1),
                     RTR2 => rows8::<2, true, $tc>(job, scales, table, c0, r0, r1),
                     RTR3 => rows8::<3, true, $tc>(job, scales, table, c0, r0, r1),
@@ -163,15 +174,86 @@ unsafe fn rows8<const K: usize, const TR: bool, const TC: usize>(
     }
 }
 
+/// Popular experts can share each weight lookup between up to 24
+/// tokens. Pack their groups of eight input values side by side, so
+/// each pair of output rows streams the inputs in one contiguous read.
+/// The largest pack occupies 384 KiB per worker.
+unsafe fn packed_trellis(job: &Job, scales: &[f32], table: &[f32], r0: usize, r1: usize) {
+    use GgmlType::*;
+    let n = job.m.n_in;
+    // At least nine tokens per tile: a second tile first
+    // appears at 25 tokens, split into groups of 12 and 13.
+    let tiles = job.t.div_ceil(24);
+    super::ROW.with(|buf| {
+        let mut buf = buf.borrow_mut();
+        if buf.len() < n * 24 {
+            *buf = vec![0.0; n * 24];
+        }
+        for i in 0..tiles {
+            let (start, end) = (i * job.t / tiles, (i + 1) * job.t / tiles);
+            let t = end - start;
+            let x = &job.x[start * n..end * n];
+            let packed = &mut buf[..t * n];
+            for (g, dst) in packed.chunks_exact_mut(8 * t).enumerate() {
+                for (v, row) in dst.as_chunks_mut::<8>().0.iter_mut().zip(x.chunks_exact(n)) {
+                    v.copy_from_slice(&row[g * 8..g * 8 + 8]);
+                }
+            }
+            macro_rules! go {
+                ($tc:literal) => {
+                    match job.m.kind {
+                        RTR1 => trellis_pairs::<1, $tc>(job, scales, table, start, r0, r1, packed),
+                        RTR2 => trellis_pairs::<2, $tc>(job, scales, table, start, r0, r1, packed),
+                        RTR3 => trellis_pairs::<3, $tc>(job, scales, table, start, r0, r1, packed),
+                        RTR4 => trellis_pairs::<4, $tc>(job, scales, table, start, r0, r1, packed),
+                        _ => unreachable!(),
+                    }
+                };
+            }
+            match t {
+                9 => go!(9),
+                10 => go!(10),
+                11 => go!(11),
+                12 => go!(12),
+                13 => go!(13),
+                14 => go!(14),
+                15 => go!(15),
+                16 => go!(16),
+                17 => go!(17),
+                18 => go!(18),
+                19 => go!(19),
+                20 => go!(20),
+                21 => go!(21),
+                22 => go!(22),
+                23 => go!(23),
+                24 => go!(24),
+                _ => unreachable!(),
+            }
+        }
+    });
+}
+
 /// Broadcast each group of eight inputs over a pair of output rows.
 /// Each half keeps its own eight accumulators in the AVX2 kernel's
 /// order. A final unpaired row uses the ordinary eight-lane path.
 #[target_feature(enable = "avx2,avx512f")]
-unsafe fn trellis_pairs<const K: usize, const TC: usize>(job: &Job, scales: &[f32], table: &[f32], c0: usize, mut r: usize, r1: usize) {
+unsafe fn trellis_pairs<const K: usize, const TC: usize>(
+    job: &Job,
+    scales: &[f32],
+    table: &[f32],
+    c0: usize,
+    mut r: usize,
+    r1: usize,
+    packed: &[f32],
+) {
     let n = job.m.n_in;
     let groups = n / 8;
     let rb = groups * K;
     let one = job.t == 1 || job.independent;
+    if TC > 8 {
+        debug_assert_eq!(packed.len(), TC * n);
+        debug_assert!((r1 - r).is_multiple_of(2));
+    }
     while r + 1 < r1 {
         let src = &job.m.data[r * rb..(r + 2) * rb];
         let (left, right) = src.split_at(rb);
@@ -184,7 +266,11 @@ unsafe fn trellis_pairs<const K: usize, const TC: usize>(job: &Job, scales: &[f3
                 _mm256_castps_si256(v),
             ));
             for (j, a) in sums.iter_mut().enumerate() {
-                let row = job.x.as_ptr().add((c0 + j) * n + 8 * g);
+                let row = if TC > 8 {
+                    packed.as_ptr().add((g * TC + j) * 8)
+                } else {
+                    job.x.as_ptr().add((c0 + j) * n + 8 * g)
+                };
                 let x = _mm512_castsi512_ps(_mm512_broadcast_i64x4(_mm256_loadu_si256(row.cast())));
                 *a = _mm512_add_ps(*a, _mm512_mul_ps(w, x));
             }
@@ -198,7 +284,7 @@ unsafe fn trellis_pairs<const K: usize, const TC: usize>(job: &Job, scales: &[f3
         }
         r += 2;
     }
-    if r < r1 {
+    if TC <= 8 && r < r1 {
         rows8::<K, true, TC>(job, scales, table, c0, r, r1);
     }
 }
@@ -382,7 +468,11 @@ mod tests {
                     }
                 }
                 let x: Vec<_> = (0..25 * n).map(|_| (next() % 2001) as f32 * 0.001 - 1.0).collect();
-                for (t, independent) in (1..=9).chain([15, 16, 17, 25]).flat_map(|t| [(t, false), (t, true)]) {
+                for (t, independent) in (1..=25).flat_map(|t| [(t, false), (t, true)]) {
+                    // Cover every packed width and a split tile at 512.
+                    if n != 512 && t > 9 && !matches!(t, 15..=17 | 25) {
+                        continue;
+                    }
                     // At this width the tiler handles nine tokens as
                     // 1 + 2 + 2 + 2 + 2. Keep the prompt reduction even
                     // in the one-token group.
