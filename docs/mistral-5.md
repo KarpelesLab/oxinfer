@@ -1220,6 +1220,12 @@ Within each format the builds produced identical hidden rows, final
 selections and logits after 511 and 4,096 prompt tokens. The 16 steps
 after the longer prompt also matched on replay.
 
+If a pass has an odd number of 64-row tiles, only the last now uses the
+original kernel. With the updated expert sweep, a 4,032-token prompt
+read in 960-token chunks went from 416.8 to 456.3 tok/s (medians of
+three runs on Nano as stored). The saved results matched at 65, 129,
+192, 960 and 4,032 tokens, including padded and complete final tiles.
+
 #### Quantizing the trunk
 
 With Nano's MXFP4 experts still in place, the same 4,096-token benchmark

@@ -4125,7 +4125,7 @@ impl CudaBackend {
         ];
         if self.integrated
             && self.sm == (12, 1)
-            && t_pad.is_multiple_of(128)
+            && t_pad >= 128
             && p_w.is_multiple_of(16)
             && n_out / TILE <= GRID_Y_MAX
             && let Some([skinny, wide]) = self.wide_tiles(func)
@@ -4138,7 +4138,20 @@ impl CudaBackend {
             } else {
                 (skinny, 64)
             };
-            return self.launch(f as *mut c_void, (blocks as u32, (n_out / cols) as u32), 256, &mut params);
+            if !self.launch(f as *mut c_void, (blocks as u32, (n_out / cols) as u32), 256, &mut params) {
+                return false;
+            }
+            // For an odd number of 64-row tiles, only the last needs
+            // the narrow kernel. Both layouts have the same row strides.
+            let rows = blocks * 128;
+            if rows == t_pad {
+                return true;
+            }
+            let mut tail_x = x + (rows * n_in * 4) as u64;
+            let mut tail_y = y + (rows * n_out * 4) as u64;
+            params[2] = &raw mut tail_x as *mut c_void;
+            params[3] = &raw mut tail_y as *mut c_void;
+            return self.launch(func, ((n_out / TILE) as u32, 1), 256, &mut params);
         }
         self.launch(func, ((n_out / TILE) as u32, (t_pad / TILE) as u32), 256, &mut params)
     }
@@ -7014,18 +7027,22 @@ mod tests {
     #[test]
     fn wide_prompt_tiles_match_the_narrow_kernels() {
         let Some(be) = backend() else { return };
+        // A refused lazy module forces the original 64-row kernels.
+        let narrow = backend().unwrap();
+        for module in &narrow.wide {
+            module.set(None).unwrap();
+        }
         let mut seed = 13;
         for (t, ni, no) in [(128, 32, 192), (128, 256, 3072), (512, 224, 3072), (512, 128, 4096)] {
             let w = bf16(ni * no, &mut seed);
-            let x = input(t + 1, ni, &mut seed);
+            let x = input(t + TILE, ni, &mut seed);
             let (q8, q4) = (quantize_bf16(&w, no, ni), quantize_q4(&w, no, ni));
             for format in [WeightRef::Bf16(&w), WeightRef::Q8(&q8), WeightRef::Q4(&q4)] {
-                let run = |rows| run_matmul(&be, &format, no, ni, &x, rows);
-                // One extra row pads the pass to 64 modulo 128 and forces
-                // the original kernel. One fewer also exercises staging.
-                let original = run(t + 1);
-                for rows in [t - 1, t] {
-                    let wide = run(rows);
+                let original = run_matmul(&narrow, &format, no, ni, &x, t + TILE);
+                // Both padded and full final tiles, with and without
+                // a 64-row tail.
+                for rows in [t - 1, t, t + 1, t + TILE] {
+                    let wide = run_matmul(&be, &format, no, ni, &x, rows);
                     assert!(wide.iter().zip(&original).all(|(a, b)| a.to_bits() == b.to_bits()));
                 }
             }
