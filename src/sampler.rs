@@ -270,23 +270,110 @@ pub struct TokenLogprob {
     pub content: bool,
 }
 
+/// Exponential of a nonpositive logit offset, with 13 terms after
+/// the constant on [-ln(2)/2, ln(2)/2]. Terms below exp(-100)
+/// contribute much less than f64 rounding to a sum of at least one.
+#[inline(always)]
+fn logprob_exp(delta: f32) -> f64 {
+    let x = if delta < -100. { -100. } else { delta as f64 };
+    // Rounding in units of 1 at 1.5 x 2^52 also gives the low
+    // exponent bits directly. Split ln(2) for range reduction.
+    const BIAS: f64 = 6_755_399_441_055_744.;
+    let biased = x * std::f64::consts::LOG2_E + BIAS;
+    let n = biased - BIAS;
+    let scale = f64::from_bits(biased.to_bits().wrapping_add(1023) << 52);
+    let r = (x - n * 0.693_147_180_369_123_8) - n * 1.908_214_929_270_587_7e-10;
+    // Horner form, starting with 1 / 13!. The first omitted
+    // term is below 5e-18 across the reduced interval.
+    let mut p = 1. / 6_227_020_800.;
+    for c in [
+        479_001_600.,
+        39_916_800.,
+        3_628_800.,
+        362_880.,
+        40_320.,
+        5_040.,
+        720.,
+        120.,
+        24.,
+        6.,
+        2.,
+        1.,
+        1.,
+    ] {
+        p = 1. / c + r * p;
+    }
+    scale * p
+}
+
+/// For log probabilities reported as f32, evaluate the normalization
+/// in parallel f64 lanes. Use the original ordered scalar exp sum when
+/// the rounding of any reported value could depend on the difference.
+fn logprob_normalizer(logits: &[f32], max: f32, token: u32, top: &[(u32, f32)]) -> f64 {
+    if logits.len() >= 1024 && max.is_finite() {
+        let sum = crate::kernels::wide(
+            #[inline(always)]
+            || {
+                let mut lanes = [0.; 32];
+                let (chunks, tail) = logits.as_chunks::<32>();
+                for chunk in chunks {
+                    for (lane, &v) in lanes.iter_mut().zip(chunk) {
+                        *lane += logprob_exp(v - max);
+                    }
+                }
+                lanes.iter().sum::<f64>() + tail.iter().map(|&v| logprob_exp(v - max)).sum::<f64>()
+            },
+        );
+        let lz = max as f64 + sum.ln();
+        // The two reductions can differ by order n * epsilon in
+        // their relative errors. Taking the log makes that absolute.
+        // Include the rounding of the final shift by max, plus room
+        // for the exponential polynomial, log and 32-lane reduction.
+        let err = 4. * f64::EPSILON * (logits.len() as f64 + max.abs() as f64 + 64.);
+        let stable = |l: f32| {
+            let lp = l as f64 - lz;
+            ((lp - err) as f32).to_bits() == ((lp + err) as f32).to_bits()
+        };
+        if lz.is_finite() && logits.get(token as usize).is_none_or(|&l| stable(l)) && top.iter().all(|&(_, l)| stable(l)) {
+            return lz;
+        }
+    }
+    let sum: f64 = logits.iter().map(|&l| ((l - max) as f64).exp()).sum();
+    max as f64 + sum.ln()
+}
+
 impl TokenLogprob {
     /// The entry of `token` for `logits`, with the `top_n` most likely tokens.
     pub fn of(logits: &[f32], token: u32, top_n: usize) -> Self {
-        let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let sum: f64 = logits.iter().map(|&l| ((l - max) as f64).exp()).sum();
-        let lz = max as f64 + sum.ln();
+        let max = logits.get(argmax(logits) as usize).copied().unwrap_or(f32::NEG_INFINITY);
         let top_n = top_n.min(logits.len());
         let mut top: Vec<(u32, f32)> = Vec::with_capacity(top_n + 1);
         if top_n > 0 {
-            for (i, &l) in logits.iter().enumerate() {
-                if top.len() < top_n || l > top[top.len() - 1].1 {
-                    let at = top.partition_point(|t| t.1 >= l);
-                    top.insert(at, (i as u32, l));
-                    top.truncate(top_n);
-                }
-            }
+            // A block can be skipped when none of its logits beats
+            // the current cutoff. Later tokens lose ties, including
+            // signed zero. Use the same comparisons within each block.
+            crate::kernels::wide(
+                #[inline(always)]
+                || {
+                    for (block, chunk) in logits.chunks(32).enumerate() {
+                        if top.len() == top_n {
+                            let floor = top[top_n - 1].1;
+                            if !chunk.iter().fold(false, |any, &l| any | (l > floor)) {
+                                continue;
+                            }
+                        }
+                        for (j, &l) in chunk.iter().enumerate() {
+                            if top.len() < top_n || l > top[top.len() - 1].1 {
+                                let at = top.partition_point(|t| t.1 >= l);
+                                top.insert(at, ((block * 32 + j) as u32, l));
+                                top.truncate(top_n);
+                            }
+                        }
+                    }
+                },
+            );
         }
+        let lz = logprob_normalizer(logits, max, token, &top);
         for t in top.iter_mut() {
             t.1 = (t.1 as f64 - lz) as f32;
         }
@@ -1340,6 +1427,52 @@ mod tests {
         draft.mask(&mut logits);
         assert_eq!(logits[44], f32::NEG_INFINITY);
         assert_eq!(logits[45], 0.);
+    }
+
+    #[test]
+    fn reported_logprobs_round_as_the_scalar_sum() {
+        // Endpoints and points close to both sides of the reduction
+        // boundary over the full exponential input range.
+        for i in 0..=100_000 {
+            let d = -(i as f32) / 1000.;
+            let expected = (d as f64).exp();
+            assert!((logprob_exp(d) - expected).abs() <= expected * 16. * f64::EPSILON, "delta={d}");
+        }
+        let mut seed = 179u32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed
+        };
+        for len in [63, 1023, 1024, 1025, 4097, 32768] {
+            for row in [
+                (0..len).map(|_| (random() % 10000) as f32 / 173. - 36.).collect::<Vec<_>>(),
+                (0..len).map(|i| if i % 17 == 0 { -0. } else { 0. }).collect(),
+                (0..len)
+                    .map(|i| if i % 19 == 0 { i as f32 / 997. } else { f32::NEG_INFINITY })
+                    .collect(),
+                (0..len).map(|i| if i == len - 1 { 35. } else { 0. }).collect(),
+                (0..len).map(|i| if i == 0 { 1000. } else { -1000. }).collect(),
+            ] {
+                let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let sum: f64 = row.iter().map(|&v| ((v - max) as f64).exp()).sum();
+                let z = max as f64 + sum.ln();
+                let bits = |t: u32| ((row[t as usize] as f64 - z) as f32).to_bits();
+                let mut rank: Vec<_> = (0..len as u32).collect();
+                rank.sort_by(|&a, &b| row[b as usize].partial_cmp(&row[a as usize]).unwrap());
+                for (id, n) in [(rank[0], 0), (rank[1], 1), (len as u32 - 1, 20)] {
+                    let result = TokenLogprob::of(&row, id, n);
+                    assert_eq!(result.logprob.to_bits(), bits(id));
+                    assert_eq!(result.top.len(), n);
+                    for (&(t, p), &expected) in result.top.iter().zip(&rank) {
+                        assert_eq!(t, expected);
+                        assert_eq!(p.to_bits(), bits(t));
+                    }
+                }
+            }
+        }
+        assert!(TokenLogprob::of(&[], 0, 3).logprob.is_nan());
+        assert!(TokenLogprob::of(&[f32::NEG_INFINITY; 1024], 0, 3).logprob.is_nan());
+        assert!(TokenLogprob::of(&[f32::NAN; 1024], 0, 3).logprob.is_nan());
     }
 
     #[test]

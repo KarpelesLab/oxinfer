@@ -847,6 +847,29 @@ masks at every token for this schema and for the unrestricted JSON object.
 | Nemotron-Labs-Cascade-3-30B-A3B | 269 ms | 11.1 ms | 95 µs | 4.5 µs |
 | OmniCoder-9B | 343 ms | 14.8 ms | 160 µs | 6.7 µs |
 
+### Reporting log probabilities
+
+`TokenLogprob::of` checks 32 scores at a time for the top alternatives.
+For at least 1,024 logits it also computes the softmax normalizer in
+parallel double-precision lanes. If the error allowance crosses an
+`f32` rounding boundary for the chosen token or any reported alternative,
+it repeats the sum with the original scalar exponentials in token order.
+This path only reports probabilities. It has no effect on the draw.
+
+Time to report token 18 and five alternatives on the saved rows above,
+in µs. Each number is the median of eight alternating runs of three
+calls with `rustc -O` on the same host. One of five Qwen4 rows needed
+the scalar sum. The token IDs and reported values matched the original
+on the seven saved rows and 5,916 synthetic rows of 1,024 to 262,144
+logits, including ties, masks and nearly certain tokens.
+
+| Logits | Before | After |
+|---|---:|---:|
+| NemoChonk Nano 95B | 1,314 | 215 |
+| Muse Glimmer 1.5 30B | 1,010 | 163 |
+| Qwen4-35B-A3B, first row | 1,149 | 196 |
+| Qwen4-35B-A3B, second row with scalar fallback | 1,235 | 1,244 |
+
 ### No-repeat n-grams and speculative drafts
 
 With `no_repeat_ngram_size`, drafts now share the committed tokens and
