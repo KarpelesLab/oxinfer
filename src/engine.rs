@@ -3932,15 +3932,16 @@ impl Engine {
                 if opts.draft.as_deref().is_some_and(|d| d != "none") || mtp {
                     bail!("speculative decoding is not supported for Nemotron-H");
                 }
-                if stream.is_some() {
-                    bail!("weight streaming is not supported for Nemotron-H");
-                }
                 decision = None;
-                let model = arena.keep(NemotronModel::load(
-                    crate::nemotron::NemotronConfig::load(&dir)?,
-                    files,
-                    opts.quant,
-                )?);
+                let cfg = crate::nemotron::NemotronConfig::load(&dir)?;
+                let model = if let Some(so) = stream.clone() {
+                    let (m, s) = NemotronModel::load_streamed(cfg, files, opts.quant, so)?;
+                    streamer = Some(s);
+                    m
+                } else {
+                    NemotronModel::load(cfg, files, opts.quant)?
+                };
+                let model = arena.keep(model);
                 let c = &model.cfg;
                 (
                     Lm::Nemotron {

@@ -4801,18 +4801,23 @@ fn run_inkling(mut args: Args) -> Result<()> {
 
 /// Nemotron-H (`nemotron_h`), and the language model of a NeMo speech LM as a text model (see
 /// `oxinfer::nemotron`; `--transcribe` runs its audio side).
-fn run_nemotron(args: Args) -> Result<()> {
+fn run_nemotron(mut args: Args) -> Result<()> {
     let t0 = Instant::now();
     if args.mtp || args.draft.is_some() {
         bail!("Nemotron-H: speculative decoding (--mtp, --draft) is not supported");
     }
-    if args.stream {
-        bail!("Nemotron-H: weight streaming (--stream) is not supported");
-    }
+    args.mmap |= args.stream;
     let cfg = oxinfer::nemotron::NemotronConfig::load(&args.model)?;
     let eos = config::load_eos_ids(&args.model);
     let files = safetensors::ModelFiles::open(&args.model, !args.mmap)?;
-    let model = oxinfer::nemotron::NemotronModel::load(cfg, &files, args.quant)?;
+    let (model, streamer) = if args.stream {
+        let (m, s) = oxinfer::nemotron::NemotronModel::load_streamed(cfg, &files, args.quant, stream_options(&args))?;
+        eprintln!("[Nemotron-H: streamed passes run on the CPU]");
+        report_stream(&s);
+        (m, Some(s))
+    } else {
+        (oxinfer::nemotron::NemotronModel::load(cfg, &files, args.quant)?, None)
+    };
     // Prompt lookup verifies a draft in one pass and rolls back what the model refutes: the
     // Mamba-2 state cannot go back to an earlier position.
     if model.cfg.blocks.contains(&oxinfer::nemotron::Block::Mamba) {
@@ -4847,7 +4852,16 @@ fn run_nemotron(args: Args) -> Result<()> {
     if !mm_request(&args).is_empty() {
         bail!("Nemotron-H: attachments are not supported in a chat (a speech model transcribes audio with --transcribe FILE)");
     }
-    run_text(&args, &model, &tok, &eos, fmt, Default::default())
+    *STREAM.lock().unwrap() = streamer.clone();
+    TRACE.store(args.stream_trace, std::sync::atomic::Ordering::Relaxed);
+    let r = run_text(&args, &model, &tok, &eos, fmt, Default::default());
+    if let Some(s) = streamer
+        && let Some(c) = s.cached_bytes()
+    {
+        eprintln!("[stream: {:.2} GB of the model files in the page cache at exit]", c as f64 / 1e9);
+    }
+    *STREAM.lock().unwrap() = None;
+    r
 }
 
 /// The DSpark draft of a Qwen or Gemma 4 model: the one given, `auto` for the one beside the
@@ -5072,6 +5086,11 @@ fn start_stream(
     attach: impl FnOnce(oxinfer::stream::StreamOptions) -> Result<std::sync::Arc<oxinfer::stream::Streamer>>,
 ) -> Result<std::sync::Arc<oxinfer::stream::Streamer>> {
     let s = attach(stream_options(args))?;
+    report_stream(&s);
+    Ok(s)
+}
+
+fn report_stream(s: &oxinfer::stream::Streamer) {
     let plan = s.plan();
     let o = s.options();
     let resident: Vec<&str> = plan.units.iter().filter(|u| u.2).map(|u| u.0.as_str()).collect();
@@ -5118,7 +5137,6 @@ fn start_stream(
     if plan.resident_failures > 0 {
         eprintln!("[stream: {} resident units could not be locked or copied]", plan.resident_failures);
     }
-    Ok(s)
 }
 
 /// A part of a prompt fed as passes of its own: the positions in the prompt's ids, the soft
