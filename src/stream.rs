@@ -2313,6 +2313,25 @@ impl Drop for Warm {
     }
 }
 
+/// Ask Darwin for the pages of a matrix before repacking it. Workers
+/// processing separate 256 KiB blocks can otherwise turn a sequential
+/// read into many small reads. Copies, unmapped shards and failed hints
+/// keep the ordinary page-fault path.
+#[cfg(target_os = "macos")]
+pub(crate) fn advise_repack(files: &ModelFiles, ranges: &[(usize, usize)]) {
+    let Some(files) = files.mappings() else { return };
+    let maps: Vec<_> = files.iter().map(|m| (m.bytes.as_ptr() as usize, m.bytes.len())).collect();
+    let page = sys::page_size();
+    for s in row_spans(&maps, ranges, page) {
+        // A one-page probe, as for streamed n-grams. Counting every
+        // page adds a full mincore walk to a warm load.
+        let middle = s.addr + ((s.len / 2) & !(page - 1));
+        if s.len >= 1 << 20 && sys::resident_bytes(middle, page, page) == Some(0) {
+            sys::advise(files[s.file].file, s);
+        }
+    }
+}
+
 /// Whether a whole file mapping is in the page cache. A failed query
 /// keeps the demand reader. Checking residency does not read file data.
 #[cfg(all(feature = "gpu", target_os = "macos", target_arch = "aarch64"))]

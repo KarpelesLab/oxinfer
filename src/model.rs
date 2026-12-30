@@ -859,7 +859,12 @@ unsafe fn nvfp4_matrix(files: &ModelFiles, full: &str, n_out: usize, n_in: usize
         let factor = unsafe { crate::quant::QBuf::borrowed(std::slice::from_raw_parts(f.as_ptr().cast::<f32>(), 1)) };
         return nvfp4_with_scale(data, factor, n_out, n_in);
     }
-    nvfp4_source(files, full, n_out, n_in)?.matrix()
+    let source = nvfp4_source(files, full, n_out, n_in)?;
+    #[cfg(target_os = "macos")]
+    if source.packed.len() >= 1 << 20 {
+        crate::stream::advise_repack(files, &source.mem_ranges());
+    }
+    source.matrix()
 }
 
 /// [`nvfp4_matrix`]'s weight as stored (nothing repacked yet).

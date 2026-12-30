@@ -128,6 +128,19 @@ and prompt caching off. Generated tokens and top-five log probabilities
 matched bit for bit. For Metal, median load time including the self-check
 fell from 2.46 s to 1.84 s across four starts per build.
 
+For the original NVFP4 checkpoint, macOS now reads ahead before
+repacking large mapped tensors. When their middle page is cold, the
+loader asks Darwin for the range in one request before the CPU workers
+start reading separate blocks. A warm matrix needs only a one-page
+residency check. This leaves the saved layout above unchanged.
+
+On the M3 Ultra, median Metal load time for the original release fell
+from 10.88 to 4.25 s on fresh APFS clones. A second process on the
+same files took 2.40 s with both builds. Each build ran twice in
+reverse order with mmap on and preload off. The 128-token raw prompt
+from `tools/bench/corpus.txt` and eight greedy output tokens gave
+identical output IDs and top-five log probabilities in all eight runs.
+
 #### NVFP4 decode on the M3 Ultra
 
 The Metal matvec reads four code bytes at a time with packed byte
