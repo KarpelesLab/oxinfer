@@ -502,19 +502,44 @@ impl DeltaRule {
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     fn head(&self, s: &mut [f32], c: &[f32], b: &[f32], a: &[f32], t: usize, hv: usize, op: Option<SendPtrF>) {
-        let (nk, nv, hdk, hdv) = (self.nk, self.nv, self.hdk, self.hdv);
+        if t == 0 {
+            return;
+        }
+        if self.hdk == 128 && self.hdv == 128 {
+            self.head_inner(s, c, b, a, t, hv, op, [[0.0; 128]; 4], [0.0; 128], [0.0; 128]);
+        } else {
+            let rows = std::array::from_fn(|_| vec![0.0; self.hdk]);
+            self.head_inner(s, c, b, a, t, hv, op, rows, vec![0.0; self.hdv], vec![0.0; self.hdv]);
+        }
+    }
+
+    /// Qwen's 128-wide key and value heads keep six short working
+    /// vectors on the stack. Fixed bounds let the compiler keep the
+    /// running dot products in vector registers across state rows.
+    /// Other shapes take the same recurrence with dynamic dimensions.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn head_inner<B: AsMut<[f32]>>(
+        &self,
+        s: &mut [f32],
+        c: &[f32],
+        b: &[f32],
+        a: &[f32],
+        t: usize,
+        hv: usize,
+        op: Option<SendPtrF>,
+        mut rows: [B; 4],
+        mut kvmem: B,
+        mut delta: B,
+    ) {
+        let [mut qn, mut kn, mut qn2, mut kn2] = rows.each_mut().map(|r| r.as_mut());
+        let (kvmem, delta) = (kvmem.as_mut(), delta.as_mut());
+        let (nk, nv, hdk, hdv) = (self.nk, self.nv, qn.len(), kvmem.len());
         let (key_dim, value_dim) = (nk * hdk, nv * hdv);
         let conv_dim = 2 * key_dim + value_dim;
         let rep = nv / nk;
         let qscale = (hdk as f32).powf(-0.5);
         let hk = if self.tiled { hv % nk } else { hv / rep };
-        if t == 0 {
-            return;
-        }
-        let (mut qn, mut kn) = (vec![0f32; hdk], vec![0f32; hdk]);
-        let (mut qn2, mut kn2) = (vec![0f32; hdk], vec![0f32; hdk]);
-        let mut kvmem = vec![0f32; hdv];
-        let mut delta = vec![0f32; hdv];
         // Token `i`'s normalized query and key, and its (beta, decay).
         let prep = |i: usize, qn: &mut [f32], kn: &mut [f32]| -> (f32, f32) {
             let row = &c[i * conv_dim..(i + 1) * conv_dim];
@@ -531,7 +556,7 @@ impl DeltaRule {
             let softplus = if ga > 20.0 { ga } else { (1.0 + ga.exp()).ln() };
             (beta, (self.decay_coef[hv] * softplus).exp())
         };
-        let (mut beta, decay) = prep(0, &mut qn, &mut kn);
+        let (mut beta, decay) = prep(0, qn, kn);
         // S *= decay; kvmem = k^T S
         for dk in 0..hdk {
             let srow = &mut s[dk * hdv..(dk + 1) * hdv];
@@ -546,7 +571,7 @@ impl DeltaRule {
             for j in 0..hdv {
                 delta[j] = (vv[j] - kvmem[j]) * beta;
             }
-            let next = (i + 1 < t).then(|| prep(i + 1, &mut qn2, &mut kn2));
+            let next = (i + 1 < t).then(|| prep(i + 1, qn2, kn2));
             // SAFETY: each (token, head) output slice is written by this head only.
             let mut o = op.map(|op| unsafe { std::slice::from_raw_parts_mut(op.get().add(i * value_dim + hv * hdv), hdv) });
             if let Some(o) = o.as_deref_mut() {
@@ -605,6 +630,64 @@ impl DeltaRule {
                 std::mem::swap(&mut qn, &mut qn2);
                 std::mem::swap(&mut kn, &mut kn2);
             }
+        }
+    }
+}
+
+#[test]
+fn delta_head_scratch_matches_dynamic_rows() {
+    let mut seed = 735u32;
+    let mut values = |n: usize| {
+        (0..n)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 8) as f32 / 8_388_608.0 - 1.0
+            })
+            .collect::<Vec<_>>()
+    };
+    let (nk, nv) = (2, 4);
+    for (hdk, hdv) in [(128, 128), (48, 32)] {
+        let dim = 2 * nk * hdk + nv * hdv;
+        for (t, tiled) in [(1, false), (3, true), (6, false)] {
+            let rule = DeltaRule {
+                nk,
+                nv,
+                hdk,
+                hdv,
+                tiled,
+                decay_coef: vec![-0.75; nv],
+                dt_bias: values(nv),
+            };
+            let c = values(dim * t);
+            let (a, b) = (values(nv * t), values(nv * t));
+            let initial = values(nv * hdk * hdv);
+            let mut expected = initial.clone();
+            let mut rows = vec![0.0; t * nv * hdv];
+            // Exercise the dynamic buffers even at the specialized width.
+            for (hv, s) in expected.chunks_exact_mut(hdk * hdv).enumerate() {
+                let keys = std::array::from_fn(|_| vec![0.0; hdk]);
+                rule.head_inner(
+                    s,
+                    &c,
+                    &b,
+                    &a,
+                    t,
+                    hv,
+                    Some(SendPtrF(rows.as_mut_ptr())),
+                    keys,
+                    vec![0.0; hdv],
+                    vec![0.0; hdv],
+                );
+            }
+            let mut state = initial.clone();
+            let mut output = vec![0.0; rows.len()];
+            rule.run(&mut state, &c, &b, &a, t, Some(&mut output));
+            let exact = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+            assert!(exact(&state, &expected), "state at {hdk}x{hdv}, t={t}");
+            assert!(exact(&output, &rows), "output at {hdk}x{hdv}, t={t}");
+            let mut state = initial;
+            rule.run(&mut state, &c, &b, &a, t, None);
+            assert!(exact(&state, &expected), "state only at {hdk}x{hdv}, t={t}");
         }
     }
 }
