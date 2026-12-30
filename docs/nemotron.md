@@ -543,6 +543,13 @@ calculator call the test changed the choice to `ToolChoice::Auto` and passed
 `396` to `Engine::send_tool_results`. The engine reused 309 prompt
 tokens and answered `17 * 23 + 5 = **396**` without another call.
 
+Saving a [session snapshot](sessions.md#resuming-a-pending-tool-call)
+after the calculator call and restoring it before supplying the result
+gave the same 16 generated tokens, log probabilities and 377 context
+tokens as the uninterrupted run. The restored run read the 362-token
+prompt again. Without the saved messages the answer text agreed, but
+the history had only 375 tokens and the log probabilities differed.
+
 A separate JSON schema request with `no_repeat_ngram_size=8` required
 a city of 2–20 characters and integer days strictly between 0 and 8.
 The engine returned `{"city": "Paris", "days": 3}`. All 120 tokens in the three required calls,

@@ -558,9 +558,10 @@ nothing is fed again; when a past reply's reasoning goes, the cache is cut back 
 the previous prompt, where it has a checkpoint, and the last reply's text is fed again without
 its reasoning (`engine::tests::deepseek_sessions_follow_the_encoder`: the second turn's prompt
 is `Engine::chat`'s for the same messages, with all of the first prompt but its last token
-reused). The two conflict only there, and the encoder's form wins. A context that came from
-elsewhere (a restored session snapshot, so `--chat` after `--load-session`;
-`Engine::complete`) is continued as it is: the turn is appended to it as the encoder writes a
+reused). Text chats restored with `Engine::load_session` or `Engine::load_session_bytes`
+follow the same rules when the snapshot includes the messages.
+With only the context (`Engine::load_session_context`, `--chat` after `--load-session`,
+older snapshots or `Engine::complete`), the turn is appended as the encoder writes a
 message after a `context` (`Conversation::continues`: no start of text, no system part), with
 `ChatConfig::task` on the message and `ChatConfig::latest_reminder` before the first message
 appended to such a context (`<｜end▁of▁sentence｜><｜latest_reminder｜>Saturday<｜User｜>Bye<｜query｜>`;
