@@ -59,11 +59,8 @@ fn options(opts: &str) -> anyhow::Result<ServerOptions> {
 fn default_prompt_cache() {
     let mut opts = ServerOptions::from_pairs("").unwrap();
     assert_eq!(opts.prompt_cache, Some(oxinfer::snapshot::default_dir()));
-    // (Of this test process, not the user's: `mod isolate`.)
-    let [cache, kernels] = isolate::dirs();
-    assert_eq!(opts.prompt_cache, Some(cache.clone()));
-    let tmp = std::env::temp_dir();
-    assert!(cache.starts_with(&tmp) && kernels.starts_with(&tmp), "{cache:?} {kernels:?}");
+    let [cache, _] = isolate::checked_dirs();
+    assert_eq!(opts.prompt_cache, Some(cache));
     opts.set("prompt_cache", "none").unwrap();
     assert!(opts.prompt_cache.is_none());
     opts.set("prompt_cache", "auto").unwrap();
