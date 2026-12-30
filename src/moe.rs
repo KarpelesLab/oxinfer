@@ -226,7 +226,6 @@ pub(crate) unsafe fn router_chunk(router: &[f32], x: &[f32], h: usize, ne: usize
     }
 }
 
-/// Router logits `[t, ne]` of `t` rows of `x` (`[t, h]`) against `router` (`[ne, h]`, f32):
 /// Whether a pass of `t` rows runs the experts on the batch-invariant decode kernels
 /// ([`Experts::forward_batched`]): up to [`crate::kernels::decode_max_tokens`] rows (7 unless a
 /// speculative decoder or a batched step raised it), as the dense matrices of the same pass do.
@@ -971,9 +970,10 @@ impl<'a> Experts<'a> {
             }
             return;
         }
-        if t < TN {
-            // Short passes (speculative verification): each chosen expert runs over its own tokens
-            // with the decode kernels, so every row matches a one-token forward bit for bit.
+        if t < TN || decode_rows(t) {
+            // Short passes and batched steps where the caller raised the decode limit.
+            // Keep each expert on the same kernels as the dense projections, including
+            // when batching is off or a projection needs the per-expert path.
             let mut used: Vec<usize> = routes.iter().flatten().map(|r| r.0).collect();
             used.sort_unstable();
             used.dedup();
@@ -1525,7 +1525,8 @@ mod tests {
                     wrap_per_pass: std::sync::atomic::AtomicBool::new(false),
                     interleaved: false,
                 };
-                for t in 1..TN {
+                for t in (1..TN).chain([TN, 15]) {
+                    let _scope = (t >= TN).then(|| crate::kernels::decode_max_scope(t));
                     let x: Vec<f32> = (0..t * h).map(|_| lcg(&mut seed)).collect();
                     let routes: Vec<Vec<(usize, f32)>> = (0..t)
                         .map(|_| {
