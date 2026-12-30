@@ -5,6 +5,7 @@
 //!
 //! ```text
 //! mistral5_check MODEL REF.safetensors [--chunk N] [--quant bf16|q8|q4] [--dump FILE] [--cpu] [--mmap] [--rows K] [--batch K] [--runs K]
+//! mistral5_check --cpu-bench MODEL [--threads N] [--tokens N] [--chunks N,...] [--runs N] [--quant Q] [--profile]
 //! mistral5_check --routed-bench [THREADS] [ROUNDS]
 //! mistral5_check --write-tiny DIR [--bf16-experts] [--logit-bias] [--decay-min X]
 //! mistral5_check --tokenize MODEL FILE
@@ -30,6 +31,8 @@
 //! prompt (`-` for TEXT: a fixed sequence of token ids, for a checkpoint without a tokenizer)
 //! and reports its rate, the session's memory and the indexers' choices (see `long`);
 //! `--compare-dumps` compares two of its dumps (CPU against a device).
+//! `--cpu-bench` times a real checkpoint on fixed token IDs. Run zero warms the model.
+//! Every subsequent run checks its logit hash against that chunk size’s warmup.
 //! `--routed-bench` times fresh CPU passes of a synthetic Mistral 5 with
 //! Q4, Q8 and GGUF Q4_K experts. It checks every hidden row for bitwise
 //! equality between independent projections and batched decode.
@@ -93,6 +96,97 @@ fn report(what: &str, ours: &[f32], refs: &[f32], vocab: usize) {
         "{what}: {n} positions, max logit diff {max:.3e} (at {worst}), mean KL {:.3e}, same top-1 {same}/{n}",
         kl / n as f64
     );
+}
+
+/// Time fixed token IDs from a fresh session each run. Hash the logits
+/// outside the timer. A different chunk size changes how many vocabulary
+/// projections run and can also change the kernels and their rounding.
+fn cpu_bench(mut args: impl Iterator<Item = String>) -> Result<()> {
+    use oxinfer::model::Quant;
+    use std::time::Instant;
+
+    let usage = "--cpu-bench MODEL [--threads N] [--tokens N] [--chunks N,...] [--runs N] [--quant bf16|q8|q4] [--profile]";
+    let model = args.next().context(usage)?;
+    let (mut threads, mut n, mut runs) = (oxinfer::pool::default_threads(), 16usize, 3usize);
+    let mut chunks = vec![1usize];
+    let mut quant = Quant::Bf16;
+    let mut profile = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--threads" => threads = args.next().context(usage)?.parse()?,
+            "--tokens" => n = args.next().context(usage)?.parse()?,
+            "--runs" => runs = args.next().context(usage)?.parse()?,
+            "--chunks" => chunks = args.next().context(usage)?.split(',').map(str::parse).collect::<Result<_, _>>()?,
+            "--quant" => quant = Quant::parse(&args.next().context(usage)?).context(usage)?,
+            "--profile" => profile = true,
+            _ => anyhow::bail!(usage),
+        }
+    }
+    anyhow::ensure!(
+        threads > 0 && runs > 0 && n > 0 && chunks.iter().all(|&c| (1..=n).contains(&c)),
+        "{usage}"
+    );
+
+    oxinfer::pool::init(threads);
+    oxinfer::gpu::init(&oxinfer::platform::detect(), oxinfer::platform::DevicePref::Cpu)?;
+    let dir = Path::new(&model);
+    let start = Instant::now();
+    let cfg = Mistral5Config::load(dir)?;
+    let vocab = cfg.vocab_size;
+    anyhow::ensure!(n <= cfg.context, "requested {n} tokens, model context {}", cfg.context);
+    anyhow::ensure!(vocab > 1, "expected at least two tokens in the vocabulary");
+    let files = ModelFiles::open(dir, !oxinfer::mistral5::is_native_dir(dir))?;
+    let m = Mistral5Model::load(cfg, &files, quant)?;
+    println!(
+        "CPU {threads} threads, {n} tokens, {runs} timed runs per chunk size, load {:.3} s",
+        start.elapsed().as_secs_f64()
+    );
+
+    let mut ids = vec![1u32];
+    ids.extend((1..n).map(|i| ((73 + i as u64 * 373) % vocab as u64) as u32));
+    for c in chunks {
+        let mut rates = Vec::new();
+        let mut reference = None;
+        for run in 0..=runs {
+            let mut sess = m.new_session();
+            let mut secs = 0.0;
+            let mut hash = 1u64;
+            if profile && run == 1 {
+                oxinfer::prof::reset();
+            }
+            for tokens in ids.chunks(c) {
+                let start = Instant::now();
+                let logits = m.forward(&mut sess, tokens);
+                secs += start.elapsed().as_secs_f64();
+                anyhow::ensure!(
+                    logits.len() == m.cfg.vocab_size && logits.iter().all(|v| v.is_finite()),
+                    "invalid logits at token {}",
+                    sess.pos
+                );
+                for v in logits {
+                    hash = (hash ^ v.to_bits() as u64).wrapping_mul(0x100000001b3);
+                }
+            }
+            if profile && run == 1 {
+                oxinfer::prof::report(secs, n);
+            }
+            let rate = n as f64 / secs;
+            if let Some(expected) = reference {
+                anyhow::ensure!(
+                    hash == expected,
+                    "chunk {c}, run {run}, logit hash {hash:016x} differs from warmup {expected:016x}"
+                );
+                rates.push(rate);
+            } else {
+                reference = Some(hash);
+            }
+            println!("chunk={c} run={run} tok/s={rate:.3} hash={hash:016x}");
+        }
+        rates.sort_by(f64::total_cmp);
+        let median = (rates[(runs - 1) / 2] + rates[runs / 2]) * 0.5;
+        println!("chunk={c} median={median:.3} tok/s");
+    }
+    Ok(())
 }
 
 /// Compare a batch of routed CPU projections with independent steps on a
@@ -451,6 +545,9 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let usage = "usage: mistral5_check MODEL REF.safetensors [--chunk N] [--quant bf16|q8|q4] [--dump FILE] [--cpu] [--mmap]";
     let model = args.next().context(usage)?;
+    if model == "--cpu-bench" {
+        return cpu_bench(args);
+    }
     if model == "--routed-bench" {
         return routed_bench(args);
     }
