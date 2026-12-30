@@ -496,11 +496,10 @@ extern "C" __global__ void __launch_bounds__(1024) lq_hca1(const float* xw, cons
     lq_fwht(v, 1024u, min(block, 1024u));
     xf[i] = v[threadIdx.x];
 }
-extern "C" __global__ void lq_hca2(float* xw, const float* y, const float* inj, float* xf, u32 h, u32 hc, u32 post, u32 block,
-                                   float fscale) {
-    u32 i = blockIdx.x * blockDim.x + threadIdx.x;
-    u32 n = h * hc, nb = n / 1024u, bb = block / 1024u;
-    if (i >= 1024u) return;
+// Resolve the sizes at the call site so the eight-way butterfly of
+// Qwen4's four 2048-wide streams can stay entirely in registers.
+__device__ __forceinline__ void lq_hca_finish(float* xw, const float* y, const float* inj, float* xf, u32 i, u32 h, u32 hc,
+                                             u32 post, u32 nb, u32 bb, float fscale) {
     float t[8];
     for (u32 b = 0; b < nb; b++) t[b] = xf[b * 1024u + i];
     for (u32 hh = 1; hh < bb; hh *= 2u)
@@ -516,6 +515,16 @@ extern "C" __global__ void lq_hca2(float* xw, const float* y, const float* inj, 
             u32 e = b * 1024u + i, s = e / h;
             xw[e] += y[e - s * h] * (2.0f / (1.0f + expf(-inj[s] * (1.0f / (float)hc))));
         }
+}
+extern "C" __global__ void lq_hca2(float* xw, const float* y, const float* inj, float* xf, u32 h, u32 hc, u32 post, u32 block,
+                                   float fscale) {
+    u32 i = blockIdx.x * blockDim.x + threadIdx.x;
+    u32 n = h * hc, nb = n / 1024u, bb = block / 1024u;
+    if (i >= 1024u) return;
+    if (h == 2048u && hc == 4u && block == 8192u)
+        lq_hca_finish(xw, y, inj, xf, i, 2048u, 4u, post, 8u, 8u, fscale);
+    else
+        lq_hca_finish(xw, y, inj, xf, i, h, hc, post, nb, bb, fscale);
 }
 extern "C" __global__ void __launch_bounds__(256) lq_hcb(const unsigned char* wq, const float* sc, const float* lo, const float* xn,
                                                          float* out, const float* signs, u32 h, u32 hc, u32 lr, u32 kind, u32 rb,

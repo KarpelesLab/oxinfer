@@ -496,6 +496,13 @@ The machine was shared. All four runs produced byte-identical logits
 after both prompt chunks and at every decode step, including after
 sparse attention started selecting blocks.
 
+For the four 2,048-wide streams, the final hyper-connection transform
+now uses a fixed eight-way butterfly. On the same card, the average
+time per `lq_hca2` launch dropped from 10.3–10.4 to 8.3–8.4 µs over
+two pairs of runs. A separate 2,160-step run matched every logit of
+the earlier version. The kernel measurement excludes other operations
+and host wait time.
+
 ## CPU expert cache in split packs
 
 With the default 256 MiB, cold experts used early in one pass can fall
