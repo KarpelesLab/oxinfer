@@ -719,6 +719,27 @@ past 65,536:
   A single query had smaller gains. At 131,072 positions the median of 31 runs went
   from 0.83 to 0.84 ms for four heads and from 1.14 to 0.88 ms for eight. The
   measurements cover only the indexer.
+- **Sparse scoring on ARM.** The NEON kernel shares query loads across four
+  128-wide keys and key loads across two heads. Qwen4 uses the same kernel for its
+  strided keys. For short passes Mistral 5 splits a query into tasks of 256 positions
+  so several cores can start as soon as selection begins. When at most one position
+  in 16 wins, the final scan packs comparisons for 16 scores into two masks, keeping
+  ties in position order.
+
+  On the M3 Ultra with 32 CPU threads, these are milliseconds to score and select
+  2048 positions per query with `mistral5::tests::index_select_bench`, before
+  (79ea2ff8) and after both changes. Each entry is the median of three invocations
+  of the `ci` benchmark on generated data. The benchmark times the indexer alone.
+
+  | Heads | Positions | One query, before → after | 512 queries, before → after |
+  |---|---:|---:|---:|
+  | 4 | 4,096 | 0.111 → 0.023 | 2.90 → 2.37 |
+  | 4 | 16,384 | 0.283 → 0.093 | 11.13 → 9.46 |
+  | 4 | 65,536 | 0.352 → 0.230 | 37.65 → 32.71 |
+  | 4 | 131,072 | 0.491 → 0.444 | 72.13 → 60.34 |
+  | 8 | 65,536 | 0.573 → 0.243 | 66.87 → 59.00 |
+  | 8 | 131,072 | 0.654 → 0.463 | 131.64 → 111.20 |
+
 - **CUDA indexer scoring** is available with `OXINFER_MISTRAL5_DEVICE_INDEX=1` on a
   GPU that can read the host's pages directly. The CPU is still the default. On Nano's
   65,536-token prompt the first CUDA kernel gave 78.2 tok/s against 81.0 and 81.7 with
