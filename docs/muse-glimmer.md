@@ -153,6 +153,52 @@ seven to CUDA changes rounding. The two replies shared the first three
 tokens and diverged on the fourth. Set `OXINFER_GPU_CARD_MIN` above
 the prompt length to keep the first layers on CPU during a comparison.
 
+#### Concurrent decode on CPU and split CUDA
+
+When several Glimmer sessions decode together, the CPU shares the work
+of reading each projection's weights across up to seven requests at a
+time. Each request keeps its own position and attention cache. On a split
+model the GPU still finishes one request at a time. Batching is automatic
+for ordinary decode. Streamed weights, interventions and captures keep
+the per-request path.
+
+On the mapped NVFP4 release, these are **total generated tokens per
+second** across the active requests. The split uses a Threadripper 9970X
+for the first 12 layers and an RTX 5080 for the last 40. Both runs use
+logical CPUs 0–11. Compare serial and batched within each device setup.
+The starting contexts differ between setups.
+
+| Requests | CPU serial | CPU batched | Split serial | Split batched |
+| ---: | ---: | ---: | ---: | ---: |
+| 2 | 3.6 | 5.9 | 12.1 | 18.8 |
+| 4 | 3.5 | 6.9 | 12.2 | 18.6 |
+| 8 | 3.4 | 7.0 | 12.1 | 18.9 |
+
+```sh
+cargo build --profile ci --all-features --example glimmer_check
+bench=target/ci/examples/glimmer_check
+taskset -c 0-11 "$bench" --rows glimmer-mapped 6 2,4,8 7 --cpu
+OXINFER_GPU_SPLIT=40 taskset -c 0-11 "$bench" --rows glimmer-mapped 10 2,4,8 137
+```
+
+Append `--serial` to each benchmark command for the baseline. The benchmark
+skips two warmup steps and takes the median step time over six steps on CPU
+(7 tokens of initial context) or ten on the split (137 tokens). The table
+gives the median throughput of three runs, reversing the order on the
+second run. Timings exclude prompt processing, sampling and HTTP.
+
+The first request's logits matched its solo run at all 360 steps.
+`tests/glimmer_host_rows.rs` checks every row against its own session
+at unequal positions on tiny BF16, NVFP4, INT4 and GGUF checkpoints.
+
+A separate server check used `--parallel 4 --prompt-cache none` with
+`mmap=1,draft=none,lookup=0` and the same device setups. Four different
+prompts went to `/v1/completions` one at a time, then all at once,
+with `temperature=0`, `max_tokens=16` and `logprobs=2`. On each setup
+the text, tokens, log probabilities and top two alternatives matched
+for all 64 generated tokens. The server reported a maximum batch size of
+four on both.
+
 #### Streaming on discrete CUDA cards
 
 ```sh
