@@ -31,6 +31,58 @@ use crate::safetensors::SafeTensors;
 pub use crate::sd::lora::LoraSpec;
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
+use std::path::Path;
+
+/// Check the header of a Tencent HunyuanWorld-1.0 panorama LoRA before loading the FLUX base.
+/// Returns its rank (32 for PanoInpaint-Sky, 128 for PanoDiT-Text, PanoDiT-Image and
+/// PanoInpaint-Scene). The three rank-128 files have the same layout. Only the text adapter
+/// goes on FLUX.1-dev, the others need the wider input projection of FLUX.1-Fill-dev.
+///
+/// The ordinary [`apply`] loader accepts partial adapters. The published panorama adapters
+/// instead cover every attention layer, including the text stream and the single blocks.
+/// This validates that layout, without checking the tensor contents or loading the base.
+pub fn check_hunyuan_world(path: &Path) -> Result<usize> {
+    let st = SafeTensors::open(path, false)?;
+    check_world_layout(&st, 3072, 19, 38).with_context(|| format!("HunyuanWorld LoRA {}", path.display()))
+}
+
+fn check_world_layout(st: &SafeTensors, d: usize, doubles: usize, singles: usize) -> Result<usize> {
+    let first = "double_blocks.0.processor.qkv_lora1.down.weight";
+    let r = st
+        .info(first)
+        .and_then(|i| i.shape.first().copied())
+        .with_context(|| format!("expected the XLabs adapter from tencent/HunyuanWorld-1 (missing {first})"))?;
+    if !matches!(r, 32 | 128) {
+        bail!("expected rank 32 or 128, got {r}");
+    }
+    let pair = |name: String, input: usize, output: usize| -> Result<()> {
+        for (part, shape) in [("down", [r, input]), ("up", [output, r])] {
+            let key = format!("{name}.{part}.weight");
+            let t = st.info(&key).with_context(|| format!("missing {key}"))?;
+            if t.shape != shape || !matches!(t.dtype.as_str(), "BF16" | "F16" | "F32") {
+                bail!("{key}: expected a floating-point matrix {shape:?}, got {} {:?}", t.dtype, t.shape);
+            }
+        }
+        Ok(())
+    };
+    for i in 0..doubles {
+        for stream in [1, 2] {
+            pair(format!("double_blocks.{i}.processor.qkv_lora{stream}"), d, 3 * d)?;
+            pair(format!("double_blocks.{i}.processor.proj_lora{stream}"), d, d)?;
+        }
+    }
+    for i in 0..singles {
+        pair(format!("single_blocks.{i}.processor.qkv_lora"), d, 3 * d)?;
+        // The single-stream output projects the concatenated attention and MLP.
+        pair(format!("single_blocks.{i}.processor.proj_lora"), 5 * d, d)?;
+    }
+    let expected = 8 * doubles + 4 * singles;
+    let count = st.names().count();
+    if count != expected {
+        bail!("expected {expected} attention tensors, got {count}");
+    }
+    Ok(r)
+}
 
 /// A part of a module: the layer (this crate's name for it) and its rows of the module's
 /// output (None: all of them).
@@ -504,6 +556,74 @@ pub fn apply(tr: &mut FluxTransformer, specs: &[LoraSpec]) -> Result<Vec<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn world_adapter() -> Result<()> {
+        use super::super::tiny::{HEAD_DIM, HEADS, Tensors, write_transformer};
+        let dir = crate::testdir::path("flux-world-adapter");
+        write_transformer(&dir, false)?;
+        let file = dir.join("lora.safetensors");
+        // One pair per projection and one shared down matrix per QKV triplet, as in the
+        // published adapters. The two streams must stay in the right order after splitting.
+        let (d, r) = (HEAD_DIM * HEADS, 32);
+        let mut t = Tensors::new(912);
+        for (block, id, input) in [("double", "1", d), ("double", "2", d), ("single", "", 5 * d)] {
+            for (name, n_in, n_out) in [("qkv", d, 3 * d), ("proj", input, d)] {
+                let p = format!("{block}_blocks.0.processor.{name}_lora{id}");
+                t.add(&format!("{p}.down.weight"), &[r, n_in], 0.2, 0.0);
+                t.add(&format!("{p}.up.weight"), &[n_out, r], 0.2, 0.0);
+            }
+        }
+        t.write(&file)?;
+        {
+            let st = SafeTensors::open(&file, false)?;
+            assert_eq!(check_world_layout(&st, d, 1, 1)?, r);
+            assert!(check_world_layout(&st, d + 1, 1, 1).is_err());
+            assert!(check_hunyuan_world(&file).is_err());
+        }
+        let mut tr = FluxTransformer::load(&dir, crate::model::Quant::Bf16)?;
+        let report = apply(
+            &mut tr,
+            &[LoraSpec {
+                path: file.clone(),
+                scale: 1.0,
+            }],
+        )?;
+        assert!(report[0].contains("6 modules applied, rank 32"));
+        let mut layers: HashMap<_, _> = tr.named_layers_mut().into_iter().collect();
+        assert_eq!(layers.values().filter(|l| l.w.has_lora()).count(), 12);
+        for (i, (prefix, suffixes)) in [
+            ("transformer_blocks.0.attn.", ["to_q", "to_k", "to_v", "to_out.0"]),
+            (
+                "transformer_blocks.0.attn.",
+                ["add_q_proj", "add_k_proj", "add_v_proj", "to_add_out"],
+            ),
+            ("single_transformer_blocks.0.", ["attn.to_q", "attn.to_k", "attn.to_v", "proj_out"]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (j, suffix) in suffixes.iter().enumerate() {
+                let l = layers.remove(&format!("{prefix}{suffix}")).unwrap();
+                let (a, bt, rank) = l.w.lora_delta().unwrap().factors();
+                let index = 4 * i + if j == 3 { 2 } else { 0 };
+                assert_eq!(rank, r);
+                assert_eq!(a, t.list[index].2);
+                let off = j % 3 * d * r;
+                let b = &t.list[index + 1].2[off..off + d * r];
+                for k in 0..r {
+                    for o in 0..d {
+                        assert_eq!(bt[k * d + o], b[o * r + k]);
+                    }
+                }
+            }
+        }
+        t.list.pop();
+        t.write(&file)?;
+        let st = SafeTensors::open(&file, false)?;
+        assert!(check_world_layout(&st, d, 1, 1).unwrap_err().to_string().contains("proj_lora.up"));
+        Ok(())
+    }
 
     #[test]
     fn module_parts() {
