@@ -3198,10 +3198,15 @@ impl<'a> Mistral5Model<'a> {
         let n = off[used.len()];
         // The latent input is dead after the first projection. The second
         // writes a full row of the same width, so it can use the same space.
+        let mut contributions = Vec::new();
         let mut io = if n * l >= 1 << 18 {
             let mut src = Vec::with_capacity(n);
+            contributions.resize_with(y.len() / l, || Vec::with_capacity(self.cfg.moe.top_k));
             for &e in &used {
-                src.extend(rows[e].iter().map(|r| r.0));
+                for &(ti, w) in &rows[e] {
+                    contributions[ti].push((src.len(), w));
+                    src.push(ti);
+                }
             }
             let mut io = crate::kernels::Scratch::new(n * l);
             for_chunks(&mut io, l, true, |i, row| {
@@ -3239,6 +3244,16 @@ impl<'a> Mistral5Model<'a> {
             }
         }
         products(1, l, f, &a, &mut io);
+        if !contributions.is_empty() {
+            // Independent output rows can be summed in parallel. The
+            // gather above recorded their contributions in file order.
+            for_chunks(y, l, true, |ti, row| {
+                for &(i, w) in &contributions[ti] {
+                    axpy(row, w, &io[i * l..(i + 1) * l]);
+                }
+            });
+            return;
+        }
         for (j, &e) in used.iter().enumerate() {
             for (i, &(ti, w)) in rows[e].iter().enumerate() {
                 axpy(&mut y[ti * l..(ti + 1) * l], w, &io[(off[j] + i) * l..(off[j] + i + 1) * l]);
@@ -3579,16 +3594,14 @@ impl<'a> Mistral5Model<'a> {
         crate::mistral4::layer_norm_rows(&mut k, d, &ix.k_norm_w, &ix.k_norm_b, ix.cfg.eps);
         cache.aux_push(&k, d);
         let mut sel: Vec<Option<Vec<u32>>> = vec![None; t];
-        let rows: Vec<usize> = (0..t).filter(|&i| start + i + 1 > topk).collect();
-        if rows.is_empty() {
+        // Only a contiguous suffix of the pass can see more than
+        // topk positions. Copy it once for the in-place query norm.
+        let skip = topk.saturating_sub(start).min(t);
+        let n = t - skip;
+        if n == 0 {
             return sel;
         }
-        // The queries and head weights of the rows that select.
-        let n = rows.len();
-        let mut xr = vec![0f32; n * h];
-        for (r, &i) in rows.iter().enumerate() {
-            xr[r * h..(r + 1) * h].copy_from_slice(&xa[i * h..(i + 1) * h]);
-        }
+        let mut xr = xa[skip * h..t * h].to_vec();
         let mut w = vec![0f32; n * ni];
         linear(&ix.w, ni, h, &xr, n, &mut w);
         scale_inplace(&mut w, ((ni * d) as f32).powf(-0.5));
@@ -3596,9 +3609,9 @@ impl<'a> Mistral5Model<'a> {
         let mut q = vec![0f32; n * ni * d];
         linear(&ix.q, ni * d, h, &xr, n, &mut q);
         let _timer = prof::start(Cat::Attention);
-        let counts: Vec<usize> = rows.iter().map(|&i| start + i + 1).collect();
-        for (&i, chosen) in rows.iter().zip(index_select(&q, &w, cache.aux(), d, ni, &counts, topk)) {
-            sel[i] = Some(chosen);
+        let counts: Vec<usize> = (start + skip + 1..=start + t).collect();
+        for (row, chosen) in sel[skip..].iter_mut().zip(index_select(&q, &w, cache.aux(), d, ni, &counts, topk)) {
+            *row = Some(chosen);
         }
         if let Some(log) = SELECTIONS.lock().unwrap_or_else(|p| p.into_inner()).as_mut()
             && let Some(Some(last)) = sel.last()
