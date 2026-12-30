@@ -1787,6 +1787,22 @@ curl -s -X POST -H 'Content-Type: application/json' -d '{}' localhost:8080/api/w
 | `GET /api/web/prompt-cache`, `POST /api/web/prompt-cache/clear` | the snapshots per directory and model; `{"model"}`, `{"fingerprint"}` or `{}` removes them |
 | `POST /api/web/caches/free` | releases host expert caches for streamed models and split LookAtMyQuant packs |
 
+Each loaded chat model in `GET /api/web/activity` has a `batching` object. Divide
+`decode_rows` by `decode_batches` (when nonzero) for the average batch size.
+`decode_widest` gives its peak. For prompts processed together, `prompt_batches`,
+`prompt_rows` and `prompt_widest` count passes, requests and the most requests in
+one pass. `shared_bytes` and `share_limit` give the current memory use and budget
+for shared prompt states in bytes. `published` and `restored` count states made
+available and times another request reused one.
+
+For streamed weights, `stream` includes `bytes_read`, `bytes_cached` (found in
+the page cache) and `bytes_evicted`. `stalls` and `stall_secs` track waits in
+forward passes. `reader_secs` includes throttling in the background reader.
+`throttle_secs` sums bandwidth throttling across threads. `eviction_secs`
+tracks page-cache drops. These times can overlap. `parts_prefetched` and
+`parts_prefetch_used` count experts read on a prediction and how many a pass
+used. The counters start over when the model is reloaded.
+
 For a split [LookAtMyQuant](lookatmyquant.md) model, the status page shows cold expert
 traffic since load under **Streaming and experts**. The model's `cold_experts` object in
 `GET /api/web/activity` includes `hits`, `misses`, `bytes_read` and `hit_ratio` (0 to 1,

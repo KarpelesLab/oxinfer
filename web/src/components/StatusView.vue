@@ -434,6 +434,12 @@ onUnmounted(() => {
                       <div v-if="m.stream.part_cache.cap" class="hint">
                         experts cached: {{ fmtBytes(m.stream.part_cache.used) }} of {{ fmtBytes(m.stream.part_cache.cap) }}<template v-if="m.stream.parts">, {{ Math.round((100 * m.stream.parts_cached) / m.stream.parts) }}% hits</template>
                       </div>
+                      <div v-if="m.stream.bytes_read || m.stream.stalls" class="hint" title="Storage traffic and waits since load">
+                        {{ fmtBytes(m.stream.bytes_read) }} read<template v-if="m.stream.stalls">, {{ fmtSecs(m.stream.stall_secs) }} waiting</template>
+                      </div>
+                      <div v-if="m.stream.parts_prefetched" class="hint">
+                        {{ m.stream.parts_prefetch_used }} of {{ m.stream.parts_prefetched }} predicted experts used
+                      </div>
                       <div v-if="m.stream.budget" class="hint">page-cache budget {{ fmtBytes(m.stream.budget) }}</div>
                     </template>
                     <div v-if="m.cold_experts">
@@ -446,7 +452,13 @@ onUnmounted(() => {
                         {{ fmtBytes(m.cold_experts.bytes_read) }} read<template v-if="m.cold_experts.hit_ratio != null">, {{ Math.round(100 * m.cold_experts.hit_ratio) }}% hits</template>
                       </div>
                     </div>
-                    <template v-if="!m.stream && !m.cold_experts">—</template>
+                    <div v-if="m.batching?.decode_widest > 1" class="hint">
+                      Decode batches of {{ (m.batching.decode_rows / m.batching.decode_batches).toFixed(1) }} rows on average, {{ m.batching.decode_widest }} peak
+                    </div>
+                    <div v-if="m.batching?.published" class="hint">
+                      {{ m.batching.restored }} shared prompt restores<template v-if="m.batching.shared_bytes">, {{ fmtBytes(m.batching.shared_bytes) }} held</template>
+                    </div>
+                    <template v-if="!m.stream && !m.cold_experts && !m.batching?.published && !(m.batching?.decode_widest > 1)">—</template>
                   </td>
                   <td>{{ m.loaded_at ? fmtAgo(m.loaded_at) : '—' }}<div v-if="m.load_secs" class="hint">in {{ fmtSecs(m.load_secs) }}</div></td>
                   <td class="row-actions">

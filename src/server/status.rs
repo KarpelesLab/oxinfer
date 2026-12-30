@@ -249,8 +249,36 @@ fn stream_json(s: &crate::stream::Streamer) -> Value {
         "part_bytes": plan.part_bytes,
         "part_cache": {"used": used, "cap": cap},
         "bytes_read": st.bytes_read,
+        "bytes_cached": st.bytes_cached,
+        "bytes_evicted": st.bytes_evicted,
+        "stalls": st.stalls,
+        "stall_secs": st.stall.as_secs_f64(),
+        "reader_secs": st.io_busy.as_secs_f64(),
+        "throttle_secs": st.throttled.as_secs_f64(),
+        "eviction_secs": st.evict_time.as_secs_f64(),
+        "parts_prefetched": st.parts_prefetched,
+        "parts_prefetch_used": st.parts_prefetch_used,
         "parts": st.parts,
         "parts_cached": st.parts_cached,
+    })
+}
+
+/// Prompt sharing and batching across the sessions of one chat model.
+fn batching_json(group: &crate::batch::Group) -> Value {
+    let s = group.stats();
+    let share = group.share();
+    let (published, restored) = share.counts();
+    json!({
+        "decode_batches": s.batches,
+        "decode_rows": s.rows,
+        "decode_widest": s.widest,
+        "prompt_batches": s.prompt_passes,
+        "prompt_rows": s.prompt_runs,
+        "prompt_widest": s.prompt_widest,
+        "shared_bytes": share.bytes(),
+        "share_limit": group.options().prompt_share,
+        "published": published,
+        "restored": restored,
     })
 }
 
@@ -281,6 +309,7 @@ pub(crate) fn status_json(api: &Api) -> Value {
         .iter()
         .map(|m| {
             let d = m.details.as_ref();
+            let group = d.and_then(|d| d.group.as_ref()).and_then(|w| w.upgrade());
             let stream = d.and_then(|d| d.streamer.as_ref()).and_then(|w| w.upgrade());
             let cold = d.and_then(|d| d.cold.as_ref()).and_then(|w| w.upgrade());
             let running = requests.iter().filter(|r| r.model.as_deref() == Some(m.spec.id.as_str()));
@@ -312,6 +341,7 @@ pub(crate) fn status_json(api: &Api) -> Value {
                 "idle_secs": (!m.busy && m.loaded).then_some(m.idle_secs.round()),
                 "requests": running.count(),
                 "fingerprint": m.fingerprint,
+                "batching": group.as_deref().map(batching_json),
                 "stream": stream.as_deref().map(stream_json),
                 "cold_experts": cold.as_deref().map(cold_experts_json),
             })
@@ -347,4 +377,35 @@ pub(crate) fn status_json(api: &Api) -> Value {
         "prompt_cache": prompt_cache_json(api, &models),
         "peers": api.peers.status_json(),
     })
+}
+
+#[cfg(test)]
+#[test]
+fn streaming_activity_tracks_a_loaded_model_without_retaining_it() {
+    use crate::server::{Api, ApiRequest, ServerOptions};
+    let dir = crate::testdir::path("activity-streams");
+    crate::qwen::tiny::write_qwen3_moe(&dir).unwrap();
+    let spec = format!(
+        "model=tiny={},device=cpu,stream=on,resident_mb=0,expert_cache_mb=1,lookup=0,mtp=0,prompt_cache=none",
+        dir.display()
+    );
+    let api = Api::new(ServerOptions::from_pairs(&spec).unwrap()).unwrap();
+    let status = || api.status()["models"][0].clone();
+    assert!(status()["batching"].is_null());
+    let body = serde_json::json!({"model":"tiny","prompt":"Hello world","temperature":0,"max_tokens":3});
+    let r = api.handle(&ApiRequest::post_json("/v1/completions", &body.to_string())).collect();
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let m = status();
+    let b = &m["batching"];
+    assert!(b["decode_rows"].is_u64() && b["prompt_batches"].is_u64());
+    assert_eq!(b["shared_bytes"], 0);
+    assert_eq!(b["restored"], 0);
+    let s = &m["stream"];
+    assert!(s["parts"].as_u64().unwrap() > 0);
+    assert!(s["stall_secs"].is_number() && s["reader_secs"].is_number());
+    assert_eq!(s["parts_prefetched"], 0);
+    assert!(api.unload("tiny").unwrap());
+    assert!(status()["stream"].is_null() && status()["batching"].is_null());
+    drop(api);
+    std::fs::remove_dir_all(dir).ok();
 }
