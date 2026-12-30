@@ -23,6 +23,13 @@ unsafe fn block<T: WeightInput>(p: *const T) -> ([__m256; 4], f32) {
     (v, peak)
 }
 
+/// Add with the sign of x, then truncate to round ties away. This is
+/// the f32 just below 0.5. At a half-integer the sum rounds to the
+/// next integer in magnitude, even at 0.5 (a tie to even). The f32
+/// just below the half-integer still rounds below that integer. Using
+/// 0.5 itself would incorrectly round 0.49999997 to 1.
+const BIAS: f32 = f32::from_bits(0x3eff_ffff);
+
 /// Clip to an integer interval, then round half away from zero as
 /// `f32::round`. A NaN (including infinity times zero) casts to zero.
 #[inline(always)]
@@ -33,10 +40,8 @@ unsafe fn pack(v: [__m256; 4], inv: f32, lo: f32, hi: f32) -> __m256i {
         let x = _mm256_mul_ps(a, _mm256_set1_ps(inv));
         let x = _mm256_and_ps(x, _mm256_cmp_ps::<_CMP_ORD_Q>(x, x));
         let x = _mm256_min_ps(_mm256_set1_ps(hi), _mm256_max_ps(x, _mm256_set1_ps(lo)));
-        let t = _mm256_round_ps::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(x);
-        let up = _mm256_cmp_ps::<_CMP_GE_OQ>(_mm256_andnot_ps(sign, _mm256_sub_ps(x, t)), _mm256_set1_ps(0.5));
-        let adj = _mm256_and_ps(up, _mm256_or_ps(_mm256_set1_ps(1.0), _mm256_and_ps(x, sign)));
-        *z = _mm256_cvttps_epi32(_mm256_add_ps(t, adj));
+        let adj = _mm256_or_ps(_mm256_set1_ps(BIAS), _mm256_and_ps(x, sign));
+        *z = _mm256_cvttps_epi32(_mm256_add_ps(x, adj));
     }
     let w = _mm256_packs_epi16(_mm256_packs_epi32(r[0], r[1]), _mm256_packs_epi32(r[2], r[3]));
     _mm256_permutevar8x32_epi32(w, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7))
@@ -140,6 +145,24 @@ mod tests {
         unsafe { q4(w, &mut v, &mut d) };
         assert_eq!(q, v);
         assert_eq!(s, d);
+    }
+
+    #[test]
+    fn quantization_preserves_half_integer_boundaries() {
+        // Unit scale makes every input the argument to f32::round.
+        let mut w = Vec::new();
+        for k in 0..127 {
+            let mut blk = [127.0f32; QBLOCK];
+            for (j, x) in blk[1..].iter_mut().enumerate() {
+                let v = f32::from_bits((k as f32 + 0.5).to_bits() + (j / 2) as u32 - 8);
+                *x = if j % 2 == 0 { v } else { -v };
+                assert_eq!((*x + BIAS.copysign(*x)).trunc(), x.round());
+            }
+            w.extend(blk);
+        }
+        if crate::kernels::simd::avx2() {
+            compare(&w);
+        }
     }
 
     #[test]
