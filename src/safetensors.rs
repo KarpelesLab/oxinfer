@@ -976,6 +976,62 @@ pub(crate) fn is_shard_name(name: &str) -> bool {
         .is_some_and(|(a, b)| digits(a) && digits(b))
 }
 
+/// The index repeats the shard name for each tensor (60,861 names for
+/// four shards in NemoChonk Nano). Keep only the distinct names, in order.
+fn indexed_shards(dir: &Path, idx: &Path) -> Result<Vec<PathBuf>> {
+    use serde::de::{MapAccess, Visitor};
+    use std::collections::BTreeSet;
+
+    #[derive(serde::Deserialize)]
+    struct Index {
+        #[serde(deserialize_with = "names")]
+        weight_map: BTreeSet<String>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Name<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
+
+    fn names<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<BTreeSet<String>, D::Error> {
+        struct Names;
+        impl<'de> Visitor<'de> for Names {
+            type Value = BTreeSet<String>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a map of tensor names to shard names")
+            }
+            fn visit_map<M: MapAccess<'de>>(self, mut m: M) -> std::result::Result<Self::Value, M::Error> {
+                let mut out = BTreeSet::new();
+                while m.next_key::<Name<'_>>()?.is_some() {
+                    let Name(name) = m.next_value()?;
+                    if !out.contains(name.as_ref()) {
+                        out.insert(name.into_owned());
+                    }
+                }
+                Ok(out)
+            }
+        }
+        d.deserialize_map(Names)
+    }
+
+    let bytes = crate::fsx::read(idx)?;
+    // Serde also accepts a struct's fields as a sequence.
+    if !bytes.trim_ascii_start().starts_with(b"{") {
+        bail!("{}: expected an index object", idx.display());
+    }
+    let index: Index = serde_json::from_slice(&bytes).with_context(|| format!("{}: weight_map", idx.display()))?;
+    let mut files = Vec::with_capacity(index.weight_map.len());
+    for name in index.weight_map {
+        // A shard is a file beside the index, never a path out of the folder.
+        if !Path::new(&name)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir))
+        {
+            bail!("{}: bad shard name {name:?}", idx.display());
+        }
+        files.push(dir.join(name));
+    }
+    Ok(files)
+}
+
 /// The shards of a checkpoint folder that has no index, in order.
 fn unindexed_shards(dir: &Path) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = std::fs::read_dir(dir).map_or(Vec::new(), |rd| {
@@ -1155,25 +1211,7 @@ impl ModelFiles {
         } else if !crate::fsx::exists(&idx) && crate::fsx::exists(&torch) {
             files.push(torch);
         } else if crate::fsx::exists(&idx) {
-            let v: serde_json::Value = serde_json::from_slice(&crate::fsx::read(&idx)?)?;
-            let map = v["weight_map"].as_object().context("weight_map")?;
-            let mut names: Vec<String> = map
-                .values()
-                .map(|x| {
-                    // A shard is a file beside the index: not a path out of the folder.
-                    x.as_str()
-                        .filter(|n| {
-                            Path::new(n)
-                                .components()
-                                .all(|c| matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir))
-                        })
-                        .map(str::to_string)
-                        .with_context(|| format!("{}: bad shard name {x}", idx.display()))
-                })
-                .collect::<Result<_>>()?;
-            names.sort();
-            names.dedup();
-            files.extend(names.into_iter().map(|n| dir.join(n)));
+            files = indexed_shards(dir, &idx)?;
         } else {
             // Shards without an index (baidu/ERNIE-5.5-Flash-Base ships none).
             files = unindexed_shards(dir);

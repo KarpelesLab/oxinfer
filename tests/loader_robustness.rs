@@ -646,12 +646,16 @@ fn safetensors_index_with_bad_shard_names() {
         let r = bounded("index", 1024, || ModelFiles::open(&dir, false).map(|_| ()));
         assert!(r.is_err(), "{map}");
     }
+    let index = dir.join("model.safetensors.index.json");
+    std::fs::write(&index, r#"[{"w":"model-00001-of-00001.safetensors"}]"#).unwrap();
+    assert!(ModelFiles::open(&dir, false).is_err());
     std::fs::write(
-        dir.join("model.safetensors.index.json"),
-        json!({"weight_map": {"w": "model-00001-of-00001.safetensors"}}).to_string(),
+        &index,
+        r#"{"weight_map":{"w":"model-00001-of-00001.safetensors","n":"model-00001-of-00001.\u0073afetensors"}}"#,
     )
     .unwrap();
-    ModelFiles::open(&dir, false).unwrap();
+    let files = ModelFiles::open(&dir, false).unwrap();
+    assert_eq!(files.total_bytes(), st_valid().len() as u64);
 }
 
 #[test]
