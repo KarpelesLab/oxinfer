@@ -606,7 +606,7 @@ impl Fp4Source<'_> {
     pub fn repack(&self, out: &mut [u8]) {
         debug_assert_eq!(out.len(), self.repacked_bytes());
         match self.nvfp4 {
-            Some(_) => nvfp4_repack(self.packed, self.scales, self.n_in, out),
+            Some(_) => nvfp4_repack(self.packed, self.scales, out),
             None => mxfp4_repack(self.packed, self.scales, out),
         }
     }
@@ -662,16 +662,55 @@ pub(crate) fn mxfp4_source<'a>(files: &'a ModelFiles, full: &str, n_out: usize, 
     })
 }
 
+/// Repack a matrix block by block (P bytes of codes and S bytes of scales
+/// per B-byte block). Large matrices use the pool. A routed expert loaded
+/// inside a pool task stays on the thread loading it.
+fn fp4_blocks<const P: usize, const S: usize, const B: usize>(
+    packed: &[u8],
+    sc: &[u8],
+    out: &mut [u8],
+    pack: impl Fn(&[u8; P], &[u8; S], &mut [u8; B]) + Sync,
+) {
+    let codes = packed.as_chunks::<P>().0;
+    let scales = sc.as_chunks::<S>().0;
+    let blocks = out.as_chunks_mut::<B>().0;
+    let fill = |start: usize, dst: &mut [[u8; B]]| {
+        for ((o, p), s) in dst.iter_mut().zip(&codes[start..]).zip(&scales[start..]) {
+            pack(p, s, o);
+        }
+    };
+    let n = blocks.len();
+    if n * B < 1 << 20 {
+        return fill(0, blocks);
+    }
+    const CHUNK: usize = 8192;
+    let d = blocks.as_mut_ptr() as usize;
+    crate::pool::run(n.div_ceil(CHUNK), &|i| {
+        let start = i * CHUNK;
+        // SAFETY: this job alone writes these blocks, inside `out` for the duration of `run`.
+        let dst = unsafe { std::slice::from_raw_parts_mut((d as *mut [u8; B]).add(start), CHUNK.min(n - start)) };
+        fill(start, dst);
+    });
+}
+
+/// Split the 2N bytes holding adjacent E2M1 pairs into ggml's 2N bytes
+/// holding the first half in the low nibbles and the second half in the
+/// high ones. The two codes from each input byte stay adjacent in memory.
+#[inline(always)]
+fn fp4_codes<const N: usize>(p: &[u8], out: &mut [u8]) {
+    for i in 0..N {
+        out[2 * i] = (p[i] & 15) | (p[N + i] << 4);
+        out[2 * i + 1] = (p[i] >> 4) | (p[N + i] & 0xf0);
+    }
+}
+
 /// MXFP4 codes (`packed`, two a byte, value `2i` in the low nibble of byte `i`) and their E8M0
 /// scales (`sc`, one per 32) into ggml's MXFP4 blocks (`out`, 17 bytes a block).
 pub(crate) fn mxfp4_repack(packed: &[u8], sc: &[u8], out: &mut [u8]) {
-    for ((ob, p), &s) in out.chunks_mut(17).zip(packed.chunks(16)).zip(sc) {
-        ob[0] = s;
-        let nib = |e: usize| (p[e / 2] >> (4 * (e % 2))) & 0xF;
-        for j in 0..16 {
-            ob[1 + j] = nib(j) | (nib(j + 16) << 4);
-        }
-    }
+    fp4_blocks::<16, 1, 17>(packed, sc, out, |p, s, o| {
+        o[0] = s[0];
+        fp4_codes::<8>(p, &mut o[1..]);
+    });
 }
 
 /// Whether `full` is an NVFP4 weight: compressed-tensors' (`.weight_packed`) or ModelOpt's (a
@@ -735,29 +774,19 @@ pub(crate) fn nvfp4_blocks(packed: &[u8], sc: &[u8], factor: f32, n_out: usize, 
         bail!("NVFP4 [{n_out}, {n_in}]: {} value bytes and {} scales", packed.len(), sc.len());
     }
     let mut out = crate::quant::PageVec::<u8>::zeroed(n_out * n_in / 64 * 36);
-    nvfp4_repack(packed, sc, n_in, &mut out);
+    nvfp4_repack(packed, sc, &mut out);
     nvfp4_with_factor(out.into(), factor, n_out, n_in)
 }
 
-/// NVFP4 rows of `n_in` values (`packed`: E2M1 pairs, low nibble first; `sc`: E4M3 scales, one
-/// per 16) into ggml's NVFP4 blocks of 64 (`out`, 36 bytes a block).
-pub(crate) fn nvfp4_repack(packed: &[u8], sc: &[u8], n_in: usize, out: &mut [u8]) {
-    let nb = n_in / 64;
-    for (r, orow) in out.chunks_mut(nb * 36).enumerate() {
-        let prow = &packed[r * n_in / 2..(r + 1) * n_in / 2];
-        let srow = &sc[r * n_in / 16..(r + 1) * n_in / 16];
-        for (b, ob) in orow.chunks_mut(36).enumerate() {
-            for s in 0..4 {
-                ob[s] = srow[4 * b + s] & 0x7F;
-                // Elements 16 * (4b + s) + e: byte e / 2, low nibble for even e.
-                let p = &prow[(64 * b + 16 * s) / 2..(64 * b + 16 * s) / 2 + 8];
-                let nib = |e: usize| (p[e / 2] >> (4 * (e % 2))) & 0xF;
-                for j in 0..8 {
-                    ob[4 + 8 * s + j] = nib(j) | (nib(j + 8) << 4);
-                }
-            }
+/// NVFP4 codes (`packed`: E2M1 pairs, low nibble first) and scales
+/// (`sc`: E4M3, one per 16 values) into ggml's NVFP4 blocks of 64.
+pub(crate) fn nvfp4_repack(packed: &[u8], sc: &[u8], out: &mut [u8]) {
+    fp4_blocks::<32, 4, 36>(packed, sc, out, |p, s, o| {
+        o[..4].copy_from_slice(&s.map(|x| x & 0x7f));
+        for i in 0..4 {
+            fp4_codes::<4>(&p[8 * i..], &mut o[4 + 8 * i..]);
         }
-    }
+    });
 }
 
 /// ggml NVFP4 blocks (`data`) of a `[n_out, n_in]` matrix with its tensor-wide `factor`.
@@ -5079,6 +5108,45 @@ impl SendPtr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Both sides of the parallel threshold, with an incomplete final
+    /// job. Check every code and scale against the checkpoint's layout.
+    #[test]
+    fn repacked_fp4_blocks_preserve_codes() {
+        for blocks in [1, 37, 65539] {
+            for nv in [false, true] {
+                let (codes, scales) = if nv { (32, 4) } else { (16, 1) };
+                let mut seed = 123456u32;
+                let mut bytes = |n| -> Vec<u8> {
+                    (0..n)
+                        .map(|_| {
+                            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                            (seed >> 24) as u8
+                        })
+                        .collect()
+                };
+                let p = bytes(blocks * codes);
+                let s = bytes(blocks * scales);
+                let mut out = vec![0; p.len() + s.len()];
+                if nv {
+                    nvfp4_repack(&p, &s, &mut out);
+                } else {
+                    mxfp4_repack(&p, &s, &mut out);
+                }
+                let half = codes / scales;
+                for (b, o) in out.chunks_exact(codes + scales).enumerate() {
+                    for j in 0..scales {
+                        let g = b * scales + j;
+                        assert_eq!(o[j], s[g] & if nv { 127 } else { 255 });
+                        let nib = |k| (p[g * half + k / 2] >> (4 * (k % 2))) & 15;
+                        for k in 0..half {
+                            assert_eq!(o[scales + j * half + k], nib(k) | nib(k + half) << 4);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     /// A cache past [`PAR_MOVE_BYTES`] that grows (a prompt past its room) moves its rows over
     /// the thread pool: every row as it was, in each format.
