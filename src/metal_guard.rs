@@ -419,6 +419,7 @@ pub(crate) const NARROW_X: &[&str] = &[
     "lq_mvt4",
     "lq_mvt8",
     "lq_pgemm",
+    "lq_pnv",
     "lq_xdn",
     "lq_xgu",
     "pffs_",
@@ -789,6 +790,12 @@ mod tests {
         assert_eq!(narrow_for("dec_attn_4_2", 128).collect::<Vec<_>>(), [4]);
         assert_eq!(narrow_for("dec_attn_4_2", 100).count(), 0);
         assert_eq!(narrow_for("lq_mvt4", 255).collect::<Vec<_>>(), [4]);
+        // Both sides of a mixed pack use the same prompt grid, four rows
+        // per SIMD-group. Each needs twice the x groups at 128 threads.
+        for name in ["lq_pgemm", "lq_pnv"] {
+            assert!(in_list(NARROW_X, name));
+            assert_eq!(narrow_for(name, 128).collect::<Vec<_>>(), [4]);
+        }
         assert_eq!(narrow_for("ink_attn_merge", 128).count(), 0);
         assert_eq!(narrow_for("dec_attn_4_2", 256).count(), 0);
     }
