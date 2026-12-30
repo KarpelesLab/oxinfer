@@ -3148,7 +3148,20 @@ pub(super) fn mvqt_on() -> bool {
 /// Not the matvecs and the Gated DeltaNet kernels on an integrated device: Qwen3.5-0.8B's
 /// one-token steps on a DGX Spark went from 137.7 to 135.4 tok/s with them (129.7 with the
 /// matvecs' prefetch, which such a device does not take: `DPREFETCH`), and level without.
-pub(super) fn pdl_kernels(integrated: bool) -> Vec<String> {
+pub(super) fn pdl_kernels(integrated: bool, hd: usize) -> Vec<String> {
+    if hd != 0 {
+        let mut kernels = Vec::new();
+        let d = hd / 32;
+        for g in [1, 2, 4, 8] {
+            if g * d <= 16 || (d == 16 && g == 2) {
+                kernels.push(format!("dattn_{d}_{g}"));
+                kernels.push(format!("dattnh_{d}_{g}"));
+                kernels.push(format!("dattnq_{d}_{g}"));
+            }
+        }
+        return kernels;
+    }
+
     let mut v: Vec<String> = [
         "dnorm",
         "dnorm_rt",
@@ -3187,12 +3200,6 @@ pub(super) fn pdl_kernels(integrated: bool) -> Vec<String> {
             ]
             .map(String::from),
         );
-    }
-    let dg = [(2, 1), (2, 2), (2, 4), (2, 8), (4, 1), (4, 2), (4, 4), (8, 1), (8, 2), (16, 1)];
-    for (d, g) in dg.into_iter().chain([(16, 2)]) {
-        v.push(format!("dattn_{d}_{g}"));
-        v.push(format!("dattnh_{d}_{g}"));
-        v.push(format!("dattnq_{d}_{g}"));
     }
     v
 }
@@ -3589,6 +3596,28 @@ impl CudaBackend {
         Some(out)
     }
 
+    /// Compile the first attention width alongside the common graph
+    /// kernels when the host has room. A declined worker leaves the
+    /// attention module to its usual first lookup.
+    fn prepare_graph(&self, g: &Graph) -> Option<()> {
+        if self.decode_modules[0].get().is_none()
+            && let Some(hd) = g.ops.iter().find_map(|op| match op {
+                Op::Attend { hd, .. } | Op::AttendSel { hd, .. } => Some(*hd),
+                _ => None,
+            })
+            && let Ok(_guard) = super::WARMUP.try_lock()
+            && self.compile_workers().0 >= 2
+        {
+            return std::thread::scope(|scope| {
+                let _ = std::thread::Builder::new().spawn_scoped(scope, || {
+                    self.decode_module(hd);
+                });
+                self.decode_module(0).map(|_| ())
+            });
+        }
+        self.decode_module(0).map(|_| ())
+    }
+
     fn build_plan_mode(&self, g: &Graph, tokens: usize, pf: bool) -> Option<CudaPlan<'_>> {
         self.build_plan_kind(g, tokens, pf, false)
     }
@@ -3639,7 +3668,7 @@ impl CudaBackend {
         }
         // Resolve the module before allocating the plan's buffers. A
         // failed compile leaves the dense CUDA path available.
-        self.decode_module()?;
+        self.prepare_graph(g)?;
         // The host layers of a split model, their weights sent to the card at each step
         // (`cuda_card.rs`): prompt plans only, in the arena of the device layers' prompt plan
         // where it lends one ([`crate::gpu::decode::card_pair`]).
@@ -4570,11 +4599,19 @@ impl CudaBackend {
                             }
                         };
                         ops.push(COp::Attn {
-                            f: self.func(&name(""))?,
-                            ft: if mt { self.func(&name("t"))? } else { std::ptr::null_mut() },
-                            fr: if mt && !pf { self.func(&name("r"))? } else { std::ptr::null_mut() },
+                            f: self.graph_func(hd, &name(""))?,
+                            ft: if mt {
+                                self.graph_func(hd, &name("t"))?
+                            } else {
+                                std::ptr::null_mut()
+                            },
+                            fr: if mt && !pf {
+                                self.graph_func(hd, &name("r"))?
+                            } else {
+                                std::ptr::null_mut()
+                            },
                             fa: if (fast_attn || split_attn) && (matches!(hd, 64 | 128 | 256) || (hd == 512 && fattn_512())) {
-                                let f = self.func(&format!("{fa_name}{h}_{hd}"))?;
+                                let f = self.graph_func(hd, &format!("{fa_name}{h}_{hd}"))?;
                                 // (Head dimension 512: its tiles are dynamic shared memory.)
                                 let shm = crate::cuda::dfattn_shmem(hd) as std::ffi::c_int;
                                 (shm == 0 || unsafe { self.cu.cuFuncSetAttribute(f, 8, shm) } == 0).then_some(f)?
@@ -4583,7 +4620,7 @@ impl CudaBackend {
                             },
                             fa2_from: fattn2_from(hd),
                             fa2: if fast_attn && matches!(hd, 64 | 128) {
-                                let f = self.func(&format!("dfattn2{h}_{hd}"))?;
+                                let f = self.graph_func(hd, &format!("dfattn2{h}_{hd}"))?;
                                 // Its tiles take more than the 48 KB of shared memory a block
                                 // gets by default.
                                 let shm = crate::cuda::dfattn2_shmem(hd) as std::ffi::c_int;
@@ -4673,22 +4710,22 @@ impl CudaBackend {
                             && ratio <= kt
                             && kt / ratio <= 32;
                         ops.push(COp::Attn {
-                            f: self.func(&format!("dattns_{d}_{grp}"))?,
+                            f: self.graph_func(hd, &format!("dattns_{d}_{grp}"))?,
                             ft: if mt {
-                                self.func(&format!("dattnst_{d}_{grp}"))?
+                                self.graph_func(hd, &format!("dattnst_{d}_{grp}"))?
                             } else {
                                 std::ptr::null_mut()
                             },
                             fr: std::ptr::null_mut(),
                             fa: if sel_fast {
-                                self.func(&format!("{fa_name}_{hd}"))?
+                                self.graph_func(hd, &format!("{fa_name}_{hd}"))?
                             } else {
                                 std::ptr::null_mut()
                             },
                             fa2: std::ptr::null_mut(),
                             fa2_from: usize::MAX,
                             fs: if sel_fast {
-                                self.func(&format!("{fa_name}s_{hd}"))?
+                                self.graph_func(hd, &format!("{fa_name}s_{hd}"))?
                             } else {
                                 std::ptr::null_mut()
                             },

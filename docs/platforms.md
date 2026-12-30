@@ -1552,15 +1552,17 @@ exact head's token).
 ## CUDA
 
 **Startup (December 31).** CUDA loads the dense matrix products and
-convolutions at startup. The first decode or prompt graph loads its own
-module, shared by concurrent requests. Mistral 5 uses the dense kernels
-and its own device paths, so it can skip compiling the graph kernels.
-If the graph module fails to load, CUDA reports the failure once and
-keeps the dense kernels available.
+convolutions at startup. The first decode or prompt graph loads the common
+graph kernels and the attention kernels for the head widths it uses
+(64, 128, 256 or 512). Concurrent requests share these modules. A model
+with mixed widths can load several. Mistral 5 uses the dense kernels and
+its own device paths, so it can skip compiling the graph kernels. If a
+graph module fails to load, CUDA reports the failure once and keeps the
+dense kernels available.
 
-On an RTX 5080 the default cache files are
-`~/.cache/oxinfer/kernels/dense-fast-sm120.bin` and
-`~/.cache/oxinfer/kernels/decode-fast-sm120.bin`.
+On an RTX 5080 the default cache files in `~/.cache/oxinfer/kernels/`
+include `dense-fast-sm120.bin`, `decode-fast-sm120.bin` and, for a model
+with head width 256, `attention-256-fast-sm120.bin`.
 `OXINFER_KERNEL_CACHE=DIR` changes the directory and `OXINFER_KERNEL_CACHE=0`
 disables oxinfer's cache. The file name identifies the compute capability and fast
 math. The source must match byte for byte, including the device's prefetch setting
@@ -1575,11 +1577,20 @@ the medians of six runs per build in alternating order were 215 and
 196 ms. These times exclude opening a model. A graph model still pays
 for compiling its graph kernels on the first cache miss.
 
-On Mistral 5 Nano the graph module stayed unloaded through a 4,096-token
+On Mistral 5 Nano the graph modules stayed unloaded through a 4,096-token
 prompt and 16 steps. Every hidden row, final index selection and logit
 matched the combined module byte for byte. On Qwen4-35B-A3B UD-Q4_K_M,
 which uses graphs, the tokens and top 20 log probabilities matched for
 64 greedy steps after 128, 511 and 2,048 prompt tokens.
+
+On the same GB10, fresh `pf_check` processes with that Qwen4 model,
+128 prompt tokens and 64 greedy steps took 53.44 and 50.76 seconds
+compiling all head widths together, 18.42 and 17.67 seconds with the
+256-wide kernels and common graph kernels compiling in parallel (ABBA).
+The latter took 22.69 seconds when compiled serially. Dense kernels and
+weight formats were cached, the graph caches were empty and the driver's
+cache was off. The two modules use the `OXINFER_CUDA_PRECOMPILE` budget
+below. With fewer than two workers they load serially.
 
 On December 30, on a shared Threadripper 9970X with an RTX 5080 and NVRTC 13.4,
 `CudaBackend::new(0)` took 838 ms before and 123 ms with a cache hit (medians of

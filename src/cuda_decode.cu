@@ -2,6 +2,10 @@
 // decode kernels (`metal_decode.metal`): same arithmetic per op, warps for SIMD-groups.
 // `sp` points at the step's parameters on the device: sp[0] = the token's position.
 
+// Build the common graph kernels once, then only the attention kernels
+// for the head widths a model uses. Attention and its output reduction
+// share the KV row layout and split rule.
+
 __device__ __forceinline__ float dsig(float v) { return 1.0f / (1.0f + expf(-v)); }
 // GELU (tanh form) as a g sigmoid(2 t), which is 0.5 g (1 + tanh t) without its cancellation for
 // negative g, and without tanhf, which `--use_fast_math` makes the hardware's approximation
@@ -31,6 +35,7 @@ __device__ __forceinline__ float dblock_sum(float v, float* red) {
     return t;
 }
 
+#if !ATTN_WIDTH
 // ---- Matrix-vector products. Weight formats: 0 bf16, 1 Q8 (f32 scale per 32), 2 Q4 (f16 scale per
 // 32, value (q - 8) * d), 3 affine Q4 (plus a bf16 offset per group of gk blocks), 4 f32. A row is
 // read in 16-byte chunks (8, 16 or 32 values; f32: 32 bytes, 8 values); rows are 16-byte aligned
@@ -1072,6 +1077,7 @@ DMVQ_Q4A(dmvqpt_q4a, true, 8, Q4AT_ROWS)
     }
 DMVQ3_Q4A(dmvq3_q4a, 1, Q4A1_ROWS) DMVQ3_Q4A(dmvq3t_q4a, 8, Q4AT_ROWS)
 
+#endif
 // ---- Attention inputs of the token: blocks nh query heads, then nkv key heads, then nkv value
 // heads, a thread per dimension. Keys and values go to the caches at sp[0] and to kout / vout.
 // ring: the cache is a ring of that many rows (position p at row p % ring), 0: a row per position.
@@ -1193,6 +1199,7 @@ __device__ __forceinline__ void kv_put(void* c, size_t r, unsigned int nkv, unsi
     else if (fmt == 1) ((unsigned short*)c)[at * hd + i] = kv_f2h(v);
     else ((float*)c)[at * hd + i] = v;
 }
+#if !ATTN_WIDTH
 extern "C" __global__ void dqk_rope(const float* qkv, float* qo, void* kc, void* vc, float* kout, float* vout, const float* qn,
                                     const float* kn, const float* cs, const unsigned int* sp, DQP p) {
     PDL_GO();
@@ -1263,6 +1270,7 @@ extern "C" __global__ void dkv_pack(const DKP* tab, unsigned char* out, unsigned
     else ((float*)row)[i] = v;
 }
 
+#endif
 // ---- Attention of one query per head over cache positions lo .. len - 1 (len = sp[0] + 1, lo from
 // the window). A block of 8 warps per (G query heads sharing a KV head, chunk of keys); warp w
 // takes blocks of 32 keys (`dattn_body`).
@@ -1306,6 +1314,7 @@ __device__ __forceinline__ bool attn_split(const unsigned int* sp, DAP p, unsign
     nsplit = (n + chunk - 1) / chunk;
     return listed;
 }
+#if ATTN_WIDTH
 // From how many keys (len - lo) a block scores its keys a row of lanes each (`dattn_body`'s long
 // path: whole rows read at once) rather than a lane each: fixed per row type and device, so the
 // path is a function of the position alone and a step's tokens, batched rows and chains take a
@@ -1868,6 +1877,7 @@ __device__ __forceinline__ void dattn_body(const float* q, const KT* kc, const K
     if constexpr (sizeof(KT) == 1 && D <= 8) dattnq_body<D, G>(q, kc, vc, out, gate, part, sp, p);
     else dattn_body_x<D, G, SEL, KT>(q, kc, vc, out, gate, part, sp, p, idx);
 }
+#if ATTN_WIDTH == 128
 // ---- One query per head over a cache of half rows for a whole GQA group of 16 query heads on one KV
 // head of 128 dimensions (`dattng_4`, `dattntg_4`, `dattnrg_4`; `p.tile`, whose chunks are
 // whole tiles of 32 keys: `attn_split`). A block of 8 warps per (KV head,
@@ -2024,6 +2034,7 @@ extern "C" __global__ void __launch_bounds__(256) dattnrg_4(const float* q, cons
     dattng_body(q + t * qs, (const unsigned short*)kvt[2 * t], (const unsigned short*)kvt[2 * t + 1], out + t * os, gate + t * gs,
                 part + t * p.nh * 64 * (128 + 2), sp + 4 * t, p);
 }
+#endif
 // (`dattnh_*`, `dattnth_*`, `dattnrh_*`: the same over caches of half rows, `gpu_kv=f16`; `dattnq_*`,
 // `dattntq_*`, `dattnrq_*` over q8 rows, `gpu_kv=q8`.)
 #define DATTN_K(NAME, KT, D, G, LB) \
@@ -2032,14 +2043,22 @@ extern "C" __global__ void LB NAME##_##D##_##G(const float* q, const KT* kc, con
 #define DATTN(D, G) DATTN_K(dattn, float, D, G, ) DATTN_K(dattnh, unsigned short, D, G, ) DATTN_K(dattnq, unsigned char, D, G, DQ8LB_##D)
 // (Heads of 512 two to a block over f32 and half rows: a key or value row's registers then serve
 // both heads, and a KV head's rows are read by half as many blocks.)
-DATTN(2, 1) DATTN(2, 2) DATTN(2, 4) DATTN(2, 8) DATTN(4, 1) DATTN(4, 2) DATTN(4, 4) DATTN(8, 1) DATTN(8, 2) DATTN(16, 1) DATTN(16, 2)
+#if ATTN_WIDTH == 64
+#define DATTN_GROUPS(K) K(2, 1) K(2, 2) K(2, 4) K(2, 8)
+#elif ATTN_WIDTH == 128
+#define DATTN_GROUPS(K) K(4, 1) K(4, 2) K(4, 4)
+#elif ATTN_WIDTH == 256
+#define DATTN_GROUPS(K) K(8, 1) K(8, 2)
+#elif ATTN_WIDTH == 512
+#define DATTN_GROUPS(K) K(16, 1) K(16, 2)
+#endif
+DATTN_GROUPS(DATTN)
 // QSA's attention (`Op::AttendSel`): over the positions `dqsa_topk` listed at idx, or all of them
 // while every block fits the budget.
 #define DATTNS(D, G) \
 extern "C" __global__ void dattns_##D##_##G(const float* q, const float* kc, const float* vc, float* out, const float* gate, float* part, \
                                             const unsigned int* sp, DAP p, const unsigned int* idx) { \
     dattn_body<D, G, true>(q, kc, vc, out, gate, part, sp, p, idx); }
-DATTNS(2, 1) DATTNS(2, 2) DATTNS(2, 4) DATTNS(2, 8) DATTNS(4, 1) DATTNS(4, 2) DATTNS(4, 4) DATTNS(8, 1) DATTNS(8, 2) DATTNS(16, 1)
 // `dattns_*` for every token of a step: grid (head groups, 64 chunks, tokens), as `dattnt_*`, with the
 // token's list of positions `is` apart.
 #define DATTNST(D, G) \
@@ -2049,8 +2068,14 @@ extern "C" __global__ void dattnst_##D##_##G(const float* q, const float* kc, co
     size_t t = blockIdx.z; \
     dattn_body<D, G, true>(q + t * qs, kc, vc, out + t * os, gate + t * gs, part + t * p.nh * 64 * (D * 32 + 2), sp + 4 * t, p, \
                            idx + t * is); }
-DATTNST(2, 1) DATTNST(2, 2) DATTNST(2, 4) DATTNST(2, 8) DATTNST(4, 1) DATTNST(4, 2) DATTNST(4, 4) DATTNST(8, 1) DATTNST(8, 2) DATTNST(16, 1)
+#if ATTN_WIDTH == 512
+DATTNS(16, 1) DATTNST(16, 1)
+#else
+DATTN_GROUPS(DATTNS)
+DATTN_GROUPS(DATTNST)
+#endif
 
+#else // !ATTN_WIDTH
 // ---- Qwen4-Exp's QSA indexer (`Op::QsaKey`, `Op::QsaSelect`; ports of `metal_qsa.metal`'s), one
 // token per launch at position sp[0].
 // Keys: one block of d threads (thread i owns dimension i). The raw key goes to key row pos of the
@@ -2914,6 +2939,8 @@ extern "C" __global__ void dqk_rope_r(const float* qkv, float* qo, const unsigne
     dqk_rope_t_body(qkv, qo, (void*)kvt[2 * blockIdx.y], (void*)kvt[2 * blockIdx.y + 1], kout, vout, qn, kn, cs, sp, p, qs, os);
 }
 
+#endif
+#if ATTN_WIDTH
 // `dattn_*` for a batch of tokens: grid (head groups, 64 chunks, tokens of the batch); q, out,
 // gate and sp point at the batch's first token, `part` holds nh * 64 * (hd + 2) floats per token
 // of the batch.
@@ -2923,7 +2950,7 @@ extern "C" __global__ void LB NAME##_##D##_##G(const float* q, const KT* kc, con
     size_t t = blockIdx.z; \
     dattn_body<D, G, false, KT>(q + t * qs, kc, vc, out + t * os, gate + t * gs, part + t * p.nh * 64 * (D * 32 + 2), sp + 4 * t, p); }
 #define DATTNT(D, G) DATTNT_K(dattnt, float, D, G, ) DATTNT_K(dattnth, unsigned short, D, G, ) DATTNT_K(dattntq, unsigned char, D, G, DQ8LB_##D)
-DATTNT(2, 1) DATTNT(2, 2) DATTNT(2, 4) DATTNT(2, 8) DATTNT(4, 1) DATTNT(4, 2) DATTNT(4, 4) DATTNT(8, 1) DATTNT(8, 2) DATTNT(16, 1) DATTNT(16, 2)
+DATTN_GROUPS(DATTNT)
 // The same over batched rows: token j attends over its own cache (`kvt` as dqk_rope_r's).
 #define DATTNR_K(NAME, KT, D, G, LB) \
 extern "C" __global__ void LB NAME##_##D##_##G(const float* q, const unsigned long long* kvt, float* out, const float* gate, float* part, \
@@ -2932,7 +2959,8 @@ extern "C" __global__ void LB NAME##_##D##_##G(const float* q, const unsigned lo
     dattn_body<D, G, false, KT>(q + t * qs, (const KT*)kvt[2 * t], (const KT*)kvt[2 * t + 1], out + t * os, gate + t * gs, \
                                 part + t * p.nh * 64 * (D * 32 + 2), sp + 4 * t, p); }
 #define DATTNR(D, G) DATTNR_K(dattnr, float, D, G, ) DATTNR_K(dattnrh, unsigned short, D, G, ) DATTNR_K(dattnrq, unsigned char, D, G, DQ8LB_##D)
-DATTNR(2, 1) DATTNR(2, 2) DATTNR(2, 4) DATTNR(2, 8) DATTNR(4, 1) DATTNR(4, 2) DATTNR(4, 4) DATTNR(8, 1) DATTNR(8, 2) DATTNR(16, 1) DATTNR(16, 2)
+DATTN_GROUPS(DATTNR)
+#else // !ATTN_WIDTH
 // Q8: the head's output also rounded to int8 for the int8 matvec after it (`dq8_round32`, hd a
 // multiple of 32 and blockDim of 32: a warp per block of 32), into xq / xd (the step's rows of
 // nh hd bytes and nh hd / 32 scale pairs), also where the attention kernel wrote it (no split).
@@ -3775,6 +3803,8 @@ extern "C" __global__ void dguard_t(const float* x, unsigned int n, unsigned int
     if (top >= 0x47000000u) *flag = 1u;
 }
 
+#endif
+#if ATTN_WIDTH
 // ---- Prefill attention on the tensor cores (`dfattn_D`, prefill plans' fast path): the step's
 // queries (tokens j at positions sp[4 j], consecutive) attend causally over a cache (rows of
 // nkv * D floats, keys at their positions; the last `window` only, if set). A 128-thread block
@@ -4063,11 +4093,9 @@ extern "C" __global__ void __launch_bounds__(128) NAME##_##D(const float* q, con
                                                              unsigned int gs) { dfattn_body<D, KT, false, SPLIT, CT>(q, kc, vc, out, gate, sp, p, t, qs, os, gs); }
 #define DFATTN(D, KT) DFATTN_K(dfattn, float, D, KT, false) DFATTN_K(dfattnh, unsigned short, D, KT, false) \
     DFATTN_K(dfattnq, unsigned char, D, KT, false)
-DFATTN(64, 64) DFATTN(128, 64) DFATTN(256, 32) DFATTN(512, 16)
 // (`fax_kt` in `cuda_decode.rs`: the split kernels' key tiles.)
 #define DFATTNX(D, KT) DFATTN_K(dfattnx, float, D, KT, true) DFATTN_K(dfattnxh, unsigned short, D, KT, true) \
     DFATTN_K(dfattnxq, unsigned char, D, KT, true)
-DFATTNX(64, 64) DFATTNX(128, 32) DFATTNX(256, 16) DFATTNX(512, 16)
 // QSA's sparse attention over a step's tokens on the tensor cores (`Op::AttendSel`, fast prefill
 // plans): `dfattn_D` with each row's blocks from `dqsa_mask_t`.
 #define DFATTNS(D, KT) \
@@ -4075,13 +4103,21 @@ extern "C" __global__ void __launch_bounds__(128) dfattns_##D(const float* q, co
                                                               const unsigned int* sp, DAP p, unsigned int t, unsigned int qs, unsigned int os, \
                                                               unsigned int gs, const unsigned int* msk, unsigned int mw, unsigned int rsh) { \
     dfattn_body<D, KT, true>(q, kc, vc, out, gate, sp, p, t, qs, os, gs, msk, mw, rsh); }
-DFATTNS(64, 64) DFATTNS(128, 64) DFATTNS(256, 32)
 #define DFATTNXS(D, KT) \
 extern "C" __global__ void __launch_bounds__(128) dfattnxs_##D(const float* q, const float* kc, const float* vc, float* out, const float* gate, \
                                                                const unsigned int* sp, DAP p, unsigned int t, unsigned int qs, unsigned int os, \
                                                                unsigned int gs, const unsigned int* msk, unsigned int mw, unsigned int rsh) { \
     dfattn_body<D, KT, true, true>(q, kc, vc, out, gate, sp, p, t, qs, os, gs, msk, mw, rsh); }
-DFATTNXS(64, 64) DFATTNXS(128, 32) DFATTNXS(256, 16)
+#if ATTN_WIDTH == 64
+DFATTN(64, 64) DFATTNX(64, 64) DFATTNS(64, 64) DFATTNXS(64, 64)
+#elif ATTN_WIDTH == 128
+DFATTN(128, 64) DFATTNX(128, 32) DFATTNS(128, 64) DFATTNXS(128, 32)
+#elif ATTN_WIDTH == 256
+DFATTN(256, 32) DFATTNX(256, 16) DFATTNS(256, 32) DFATTNXS(256, 16)
+#elif ATTN_WIDTH == 512
+DFATTN(512, 16) DFATTNX(512, 16)
+#endif
+#else // !ATTN_WIDTH
 // The blocks (of r = 1 << rsh positions) each token of a step attends under QSA, as bits: block j of
 // the grid takes token j (position sp[4 j], its list `dqsa_topk_t` wrote at sel + j * sels), its
 // mw words at msk + j * mw. Every block up to its own while at most `top` are complete (the
@@ -4107,6 +4143,8 @@ extern "C" __global__ void dqsa_mask_t(const unsigned int* sel, const unsigned i
     if (tid == 0 && (nb << rsh) <= pos) atomicOr(&m[nb >> 5], 1u << (nb & 31u));
 }
 
+#endif
+#if ATTN_WIDTH == 64 || ATTN_WIDTH == 128
 // ---- `dfattn2_D`: dfattn with the heads of a GQA group packed into one block and the key /
 // value tiles streamed. A 256-thread block (8 warps of 16 query rows) takes `hb` heads that
 // share a key / value head (hb in 1, 2, 4, 8, dividing the group) times 128 / hb consecutive
@@ -4445,4 +4483,9 @@ extern "C" __global__ void __launch_bounds__(256) NAME##_##D(const float* q, con
                                                               const unsigned int* sp, DAP p, unsigned int t, unsigned int qs, unsigned int os, \
                                                               unsigned int gs, unsigned int hb) { dfattn2_body<D, CT>(q, kc, vc, out, gate, sp, p, t, qs, os, gs, hb); }
 #define DFATTN2(D) DFATTN2_K(dfattn2, float, D) DFATTN2_K(dfattn2h, unsigned short, D) DFATTN2_K(dfattn2q, unsigned char, D)
-DFATTN2(64) DFATTN2(128)
+#if ATTN_WIDTH == 64
+DFATTN2(64)
+#else
+DFATTN2(128)
+#endif
+#endif

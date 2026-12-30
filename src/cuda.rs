@@ -2090,6 +2090,10 @@ fn gg_prepare_formats(ids: &mut Vec<u32>, automatic: bool) {
     }
 }
 
+/// At most one load runs compilers in parallel. Other callers can
+/// still acquire the modules they need individually.
+static WARMUP: Mutex<()> = Mutex::new(());
+
 /// One GiB of host memory headroom per compiler, at most four concurrent compilers.
 /// Account for any NVRTC threads requested inside each compilation as well.
 fn gg_compile_workers(requested: usize, cpus: usize, threads: usize, headroom: Option<u64>) -> usize {
@@ -2416,7 +2420,8 @@ pub struct CudaBackend {
     ctx: *mut c_void,
     /// Graph kernels are optional for models with their own device paths.
     /// A failed compile is cached so successive plan attempts fall back promptly.
-    decode_module: std::sync::OnceLock<Option<usize>>,
+    /// Slot zero holds common operations, the rest one head width each.
+    decode_modules: [std::sync::OnceLock<Option<usize>>; 5],
     /// Device where the graph will run, captured before another backend can initialize.
     integrated: bool,
     /// Expert weights by host address and length: uploaded once, shared by the prefill MoE path
@@ -2594,7 +2599,7 @@ impl CudaBackend {
         Ok(Self {
             cu,
             ctx,
-            decode_module: Default::default(),
+            decode_modules: Default::default(),
             integrated: integrated != 0,
             wcache: Default::default(),
             gg: gg_cache(),
@@ -3335,10 +3340,40 @@ impl CudaBackend {
         })
     }
 
-    /// Load the graph module once, even if several models need it at
-    /// the same time. Publish it only after marking programmatic edges.
-    fn decode_module(&self) -> Option<*mut c_void> {
-        self.decode_module
+    /// Compiler budget shared by graph and GGUF warmup. Automatic
+    /// parallelism is restricted to GB10 with ample host resources.
+    fn compile_workers(&self) -> (usize, bool) {
+        let setting = std::env::var("OXINFER_CUDA_PRECOMPILE").ok();
+        let automatic = setting.is_none() && self.integrated && self.sm == (12, 1);
+        let requested = setting.and_then(|s| s.parse().ok()).unwrap_or(if automatic { 4 } else { 0 });
+        if requested < 2 {
+            return (0, automatic);
+        }
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let threads = std::env::var("OXINFER_NVRTC_THREADS")
+            .ok()
+            .and_then(|v| nvrtc_threads(&v, cpus))
+            .unwrap_or(1);
+        let room = crate::platform::memory_headroom();
+        if automatic && (cpus < 8 || room.unwrap_or(0) < 8 << 30) {
+            return (0, automatic);
+        }
+        (gg_compile_workers(requested, cpus, threads, room), automatic)
+    }
+
+    /// Only compile attention for the head widths the graph uses. A
+    /// model can mix widths and several models can share a backend.
+    /// Mark programmatic edges before publishing each module.
+    fn decode_module(&self, hd: usize) -> Option<*mut c_void> {
+        let (slot, tag) = match hd {
+            0 => (0, "decode-fast-{sm}"),
+            64 => (1, "attention-64-fast-{sm}"),
+            128 => (2, "attention-128-fast-{sm}"),
+            256 => (3, "attention-256-fast-{sm}"),
+            512 => (4, "attention-512-fast-{sm}"),
+            _ => return None,
+        };
+        self.decode_modules[slot]
             .get_or_init(|| {
                 let decode_src = include_str!("cuda_decode.cu");
                 // Tests can take the decode kernels from a file (dgdn_bench).
@@ -3349,17 +3384,17 @@ impl CudaBackend {
                     .unwrap_or_else(|| decode_src.to_string());
                 // Discrete cards prefetch the one-token matvec rows into L2.
                 let src = format!(
-                    "#define DPREFETCH {}\n#define Q4A1_ROWS {}\n{CUDA_COMMON}{decode_src}",
+                    "#define DPREFETCH {}\n#define Q4A1_ROWS {}\n#define ATTN_WIDTH {hd}\n{CUDA_COMMON}{decode_src}",
                     (!self.integrated) as u8,
                     decode::q4a1_rows()
                 );
-                match self.cached_module(&src, "decode-fast-{sm}", "cuda_decode.cu") {
+                match self.cached_module(&src, tag, "cuda_decode.cu") {
                     Ok(module) => {
-                        pdl_mark(&self.cu, module, &decode::pdl_kernels(self.integrated));
+                        pdl_mark(&self.cu, module, &decode::pdl_kernels(self.integrated, hd));
                         Some(module as usize)
                     }
                     Err(e) => {
-                        eprintln!("[cuda: decode plans unavailable ({e})]");
+                        eprintln!("[cuda: could not load {} ({e})]", tag.trim_end_matches("-{sm}"));
                         None
                     }
                 }
@@ -3367,11 +3402,15 @@ impl CudaBackend {
             .map(|m| m as *mut c_void)
     }
 
-    /// A kernel of the graph module by name.
+    /// A kernel of the common graph module.
     fn func(&self, name: &str) -> Option<*mut c_void> {
+        self.graph_func(0, name)
+    }
+
+    fn graph_func(&self, hd: usize, name: &str) -> Option<*mut c_void> {
         let c = CString::new(name).ok()?;
         let mut f = std::ptr::null_mut();
-        let module = self.decode_module()?;
+        let module = self.decode_module(hd)?;
         (unsafe { self.cu.cuModuleGetFunction(&mut f, module, c.as_ptr()) } == 0).then_some(f)
     }
 
@@ -5198,16 +5237,11 @@ impl Backend for CudaBackend {
     }
 
     fn prepare_gguf(&self, kinds: &mut dyn Iterator<Item = u32>) {
-        let setting = std::env::var("OXINFER_CUDA_PRECOMPILE").ok();
-        let automatic = setting.is_none() && integrated() && self.sm == (12, 1);
-        let requested = setting.and_then(|s| s.parse().ok()).unwrap_or(if automatic { 4 } else { 0 });
-        if requested < 2 {
+        let Ok(_guard) = WARMUP.try_lock() else { return };
+        let (workers, automatic) = self.compile_workers();
+        if workers < 2 {
             return;
         }
-        // Allow only one warmup at a time. A concurrent load can still use any modules it
-        // needs on demand, waiting only for its own format if that is compiling already.
-        static WARMUP: Mutex<()> = Mutex::new(());
-        let Ok(_guard) = WARMUP.try_lock() else { return };
         let mut ids: Vec<_> = kinds
             .filter(|id| self.gg.get(id).is_some_and(|cell| cell.get().is_none()))
             .collect();
@@ -5215,19 +5249,7 @@ impl Backend for CudaBackend {
         if ids.len() < 2 {
             return;
         }
-        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let threads = std::env::var("OXINFER_NVRTC_THREADS")
-            .ok()
-            .and_then(|v| nvrtc_threads(&v, cpus))
-            .unwrap_or(1);
-        let room = crate::platform::memory_headroom();
-        if automatic && (cpus < 8 || room.unwrap_or(0) < 8 << 30) {
-            return;
-        }
-        let workers = gg_compile_workers(requested, cpus, threads, room).min(ids.len());
-        if workers < 2 {
-            return;
-        }
+        let workers = workers.min(ids.len());
         let todo = Mutex::new(ids.into_iter().filter_map(crate::ggml::GgmlType::from_id));
         let compile = || {
             if self.bind() {
@@ -6230,7 +6252,7 @@ mod tests {
     #[test]
     fn concurrent_decode_load_is_lazy_and_marks_dependencies_before_use() {
         let Some(be) = backend() else { return };
-        assert!(be.decode_module.get().is_none());
+        assert!(be.decode_modules.iter().all(|m| m.get().is_none()));
         let start = std::sync::Barrier::new(4);
         let load = || {
             start.wait();
@@ -6247,6 +6269,21 @@ mod tests {
     }
 
     #[test]
+    fn attention_modules_are_loaded_by_width() {
+        let Some(be) = backend() else { return };
+        assert!(be.decode_module(96).is_none());
+        let f = be.graph_func(128, "dattn_4_1").unwrap();
+        assert!(pdl_func(f));
+        assert!(be.graph_func(128, "dattn_2_1").is_none());
+        assert_eq!(
+            be.decode_modules.each_ref().map(|m| m.get().is_some()),
+            [false, false, true, false, false]
+        );
+        assert!(be.graph_func(64, "dattn_2_1").is_some());
+        assert_eq!(be.graph_func(128, "dattn_4_1"), Some(f));
+    }
+
+    #[test]
     fn unavailable_decode_module_leaves_dense_products_available() {
         let Some(be) = backend() else { return };
         let mut seed = 9;
@@ -6256,7 +6293,7 @@ mod tests {
         let expected = product();
         // The dense path never asked for the graph kernels. Simulate
         // the cached result of a graph module that failed to load.
-        be.decode_module.set(None).unwrap();
+        be.decode_modules[0].set(None).unwrap();
         assert!(be.func("dnorm").is_none());
         assert_eq!(product(), expected);
     }
@@ -8228,7 +8265,7 @@ mod tests {
             for (kf_name, kh_name) in &kinds {
                 let mut outs = Vec::new();
                 for (name, kc, vc) in [(kf_name, dkf, dvf), (kh_name, dkh, dvh)] {
-                    let f = be.func(name).unwrap();
+                    let f = be.graph_func(hd, name).unwrap();
                     let (out, part) = (alloc0(t * os * 4), alloc0(pl * 4));
                     let ok = if name.starts_with("dattn") {
                         // (The kernel's own grouping: its name's last number.)
@@ -8398,7 +8435,7 @@ mod tests {
             // The last t tokens' positions, one launch each.
             let pos0 = len - t;
             let (out, part) = (alloc0(nh * hd * 4), alloc0(nh * 64 * (hd + 2) * 4));
-            let f1 = be.func(&name("")).unwrap();
+            let f1 = be.graph_func(hd, &name("")).unwrap();
             let comb = be.func("dattn_combine").unwrap();
             let hdu = hd as u32;
             let mut one = Vec::new();
@@ -8473,7 +8510,7 @@ mod tests {
             let (qs, os, gs) = ((nh * hd) as u32, (nh * hd) as u32, 0u32);
             let comb_t = be.func("dattn_combine_t").unwrap();
             for kind in ["t", "r"] {
-                let f = be.func(&name(kind)).unwrap();
+                let f = be.graph_func(hd, &name(kind)).unwrap();
                 let (out, part) = (alloc0(t * nh * hd * 4), alloc0(t * nh * 64 * (hd + 2) * 4));
                 let mut a: Vec<*mut c_void> = if kind == "t" {
                     vec![ptr(&dq), ptr(&dk), ptr(&dv), ptr(&out), ptr(&dq), ptr(&part), ptr(&dsp)]
@@ -8559,7 +8596,7 @@ mod tests {
             };
             let (tt, qs, os, gs) = (t as u32, (nh * d) as u32, (nh * d) as u32, 0u32);
             for kn in kernels.split(',') {
-                let f = be.func(&format!("{kn}_{d}")).unwrap();
+                let f = be.graph_func(d, &format!("{kn}_{d}")).unwrap();
                 let two = kn.starts_with("dfattn2");
                 let hb = dfattn2_heads(nh, nkv);
                 if two {
@@ -8679,7 +8716,7 @@ mod tests {
                     })
                     .collect();
                 let f = be
-                    .func(&if gq { "dattng_4".to_string() } else { format!("{kn}_{d}_{grp}") })
+                    .graph_func(hd, &if gq { "dattng_4".to_string() } else { format!("{kn}_{d}_{grp}") })
                     .unwrap();
                 let comb = be.func("dattn_combine").unwrap();
                 let mut best = f64::MAX;
@@ -9229,7 +9266,7 @@ mod tests {
             let (dq, dg) = (up(&q), up(&gate));
             let mut dout = 0u64;
             assert_eq!(unsafe { be.cu.cuMemAlloc_v2(&mut dout, t * nh * d * 4) }, 0);
-            let f = be.func(&format!("{kn}_{d}")).unwrap();
+            let f = be.graph_func(d, &format!("{kn}_{d}")).unwrap();
             let two = kn == "dfattn2";
             let hb = dfattn2_heads(nh, nkv);
             if two {
@@ -9437,7 +9474,7 @@ mod tests {
             // kernel (two f16 halves an operand: the plans of a graph with planes), which is
             // held to f32's rounding.
             for (name, tol) in [("dfattns", 1e-3), ("dfattnxs", 2e-6)] {
-                let f = be.func(&format!("{name}_{d}")).unwrap();
+                let f = be.graph_func(d, &format!("{name}_{d}")).unwrap();
                 let mut args = [
                     &dq as *const _ as *mut c_void,
                     &dk as *const _ as *mut c_void,
