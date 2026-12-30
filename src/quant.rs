@@ -1195,98 +1195,126 @@ impl QActPtrs {
 }
 
 impl QAct {
-    /// `t` rows of `n_in` (a multiple of [`QBLOCK`]) for a caller that writes every block: a
-    /// buffer set recycled on this thread (its earlier contents) when one is large enough, else
-    /// zeros. Decoding quantizes several inputs a layer; recycling them saves the allocations
-    /// and zero fills of each. With the [`Q8K`] form if `k` (`n_in` a multiple of 256).
-    pub(crate) fn zeroed(t: usize, n_in: usize, k: bool) -> Self {
+    /// Take the backing arrays for a decode input. Their lengths and contents
+    /// are unspecified until the caller resizes them or gathers rows into them.
+    fn buffers(t: usize, n_in: usize, k: bool) -> Self {
         assert!(n_in.is_multiple_of(QBLOCK));
         assert!(!k || n_in.is_multiple_of(QK8K));
-        let nb = t * n_in / QBLOCK;
-        let reused = QACT_FREE.with(|f| {
-            let mut f = f.borrow_mut();
-            // The smallest set that fits: the first one that does may be a larger one, which
-            // is cut down to this size for good and then missing for the input it was made
-            // for (a layer's 4x wider MLP input: allocated and zero-filled again every layer).
-            let i = (0..f.len()).filter(|&i| f[i].q.len() >= t * n_in).min_by_key(|&i| f[i].q.len())?;
-            Some(f.swap_remove(i))
+        let reused = act_bucket(t * n_in).and_then(|b| QACT_FREE.with(|f| f.borrow_mut().take(b)));
+        let mut v = reused.unwrap_or_else(|| QAct {
+            q: Vec::new(),
+            scales: Vec::new(),
+            sums: Vec::new(),
+            fsums: Vec::new(),
+            hsums: Vec::new(),
+            neg8: Vec::new(),
+            neg32h: Vec::new(),
+            t,
+            n_in,
+            per32: true,
+            k: None,
+            planes: None,
+            groups: std::sync::OnceLock::new(),
+            #[cfg(target_arch = "x86_64")]
+            lanes: std::sync::OnceLock::new(),
         });
-        let mut v = if let Some(mut v) = reused {
-            // (Every array's length is proportional to its `q`'s.)
-            v.q.truncate(t * n_in);
-            v.scales.truncate(nb);
-            v.sums.truncate(nb);
-            v.fsums.truncate(nb);
-            v.hsums.truncate(2 * nb);
-            v.neg8.truncate(nb);
-            v.neg32h.truncate(2 * nb);
-            v.t = t;
-            v.n_in = n_in;
-            v.per32 = true;
-            v
+        v.t = t;
+        v.n_in = n_in;
+        if k {
+            v.k.get_or_insert_with(Q8K::new);
         } else {
-            QAct {
-                q: vec![0i8; t * n_in],
-                scales: vec![0f32; nb],
-                sums: vec![0i32; nb],
-                fsums: vec![0f32; nb],
-                hsums: vec![0f32; 2 * nb],
-                neg8: vec![0i32; nb],
-                neg32h: vec![0i32; 2 * nb],
-                t,
-                n_in,
-                per32: true,
-                k: None,
-                planes: None,
-                groups: std::sync::OnceLock::new(),
-                #[cfg(target_arch = "x86_64")]
-                lanes: std::sync::OnceLock::new(),
-            }
-        };
-        #[cfg(target_arch = "x86_64")]
-        {
-            v.lanes = std::sync::OnceLock::new();
-        }
-        if !k {
             v.k = None;
-        } else {
-            // A recycled set's form, resized (its values are all written).
-            v.k.get_or_insert_with(Q8K::new).resize(t * n_in);
+        }
+        v
+    }
+
+    /// `t` rows of `n_in` for a caller that writes every block. Recycled
+    /// arrays keep their earlier contents. New elements start at zero.
+    pub(crate) fn zeroed(t: usize, n_in: usize, k: bool) -> Self {
+        let mut v = Self::buffers(t, n_in, k);
+        let n = t * n_in;
+        let nb = n / QBLOCK;
+        v.q.resize(n, 0);
+        v.scales.resize(nb, 0.0);
+        v.sums.resize(nb, 0);
+        v.fsums.resize(nb, 0.0);
+        v.hsums.resize(2 * nb, 0.0);
+        v.neg8.resize(nb, 0);
+        v.neg32h.resize(2 * nb, 0);
+        if let Some(k) = &mut v.k {
+            k.resize(n);
         }
         v
     }
 }
 
-/// Activation buffers given back on this thread ([`QAct`]'s drop), at most [`QACT_KEEP`] of up
-/// to [`QACT_MAX`] values each (decode-sized: prompts' are not kept).
-const QACT_KEEP: usize = 8;
+/// A decode layer can need dozens of narrow expert rows at once.
+/// Size classes keep those rows from consuming the wider inputs' buffers.
+/// Limit the cache to the same 512k values per thread as eight sets of 64k.
 const QACT_MAX: usize = 1 << 16;
+const QACT_MIN: usize = 512;
+const QACT_CLASSES: usize = (QACT_MAX / QACT_MIN).ilog2() as usize + 1;
+
+fn act_bucket(n: usize) -> Option<usize> {
+    (1..=QACT_MAX)
+        .contains(&n)
+        .then(|| (n.div_ceil(QACT_MIN).next_power_of_two()).ilog2() as usize)
+}
+
+struct ActCache {
+    free: [Vec<QAct>; QACT_CLASSES],
+    used: usize,
+}
+
+impl ActCache {
+    fn take(&mut self, b: usize) -> Option<QAct> {
+        let q = self.free[b].pop()?;
+        self.used -= QACT_MIN << b;
+        Some(q)
+    }
+
+    /// Each class has room for 64k values. The wider classes can borrow
+    /// spare space for up to eight sets, keeping a burst of large gathers
+    /// from repeatedly releasing the allocator's pages.
+    fn reserve(&mut self, b: usize) -> Option<&mut Vec<QAct>> {
+        let n = QACT_MIN << b;
+        let len = self.free[b].len();
+        if len >= (QACT_MAX / n).max(8) {
+            return None;
+        }
+        while self.used + n > QACT_MAX * QACT_CLASSES {
+            if len >= QACT_MAX / n {
+                return None;
+            }
+            let i = (0..QACT_CLASSES).rfind(|&i| self.free[i].len() > QACT_MAX / (QACT_MIN << i))?;
+            // The cache is borrowed, so this set's drop cannot put it back.
+            drop(self.take(i));
+        }
+        self.used += n;
+        Some(&mut self.free[b])
+    }
+}
 
 thread_local! {
     // Already const; clippy (1.100) still flags it on Android's thread-local implementation.
     #[allow(clippy::missing_const_for_thread_local)]
-    static QACT_FREE: std::cell::RefCell<Vec<QAct>> = const { std::cell::RefCell::new(Vec::new()) };
+    static QACT_FREE: std::cell::RefCell<ActCache> = const { std::cell::RefCell::new(ActCache {
+        free: [const { Vec::new() }; QACT_CLASSES],
+        used: 0,
+    }) };
 }
 
 impl Drop for QAct {
     fn drop(&mut self) {
-        let n = self.q.len();
-        if n == 0 || n > QACT_MAX || self.scales.len() * QBLOCK != n || self.neg32h.len() * 16 != n {
+        let Some(b) = act_bucket(self.q.capacity()) else { return };
+        if self.q.is_empty() {
             return;
         }
-        // (`try_with`: nothing is kept while the thread's storage is being torn down.)
+        // Nothing is kept while the thread's storage is being torn down.
         let _ = QACT_FREE.try_with(|f| {
             let Ok(mut f) = f.try_borrow_mut() else { return };
-            // The slot to fill: a free one, else the smallest set if this one is larger.
-            let slot = if f.len() < QACT_KEEP {
-                None
-            } else {
-                match (0..f.len()).min_by_key(|&i| f[i].q.len()) {
-                    Some(i) if f[i].q.len() < n => Some(i),
-                    _ => return,
-                }
-            };
-            let v = QAct {
+            let Some(free) = f.reserve(b) else { return };
+            free.push(QAct {
                 q: std::mem::take(&mut self.q),
                 scales: std::mem::take(&mut self.scales),
                 sums: std::mem::take(&mut self.sums),
@@ -1302,12 +1330,7 @@ impl Drop for QAct {
                 groups: std::sync::OnceLock::new(),
                 #[cfg(target_arch = "x86_64")]
                 lanes: std::sync::OnceLock::new(),
-            };
-            // (The set replaced is dropped while `f` is borrowed, so it is not kept again.)
-            match slot {
-                None => f.push(v),
-                Some(i) => f[i] = v,
-            }
+            });
         });
     }
 }
@@ -1478,18 +1501,15 @@ impl ActRows<'_> {
         }
     }
 
-    fn pick<T: Copy>(&self, v: &[T], per: usize) -> Vec<T> {
-        if v.is_empty() {
-            return Vec::new();
-        }
+    fn copy<T: Copy>(&self, v: &[T], per: usize, out: &mut Vec<T>) {
+        out.clear();
         match self {
-            Self::Range(r) => v[r.start * per..r.end * per].to_vec(),
+            Self::Range(r) => out.extend_from_slice(&v[r.start * per..r.end * per]),
             Self::Indices(ids) => {
-                let mut out = Vec::with_capacity(ids.len() * per);
+                out.reserve(ids.len() * per);
                 for &i in *ids {
                     out.extend_from_slice(&v[i * per..(i + 1) * per]);
                 }
-                out
             }
         }
     }
@@ -1523,31 +1543,31 @@ impl QAct {
     fn gather_rows(&self, rows: &ActRows, stride: usize) -> QAct {
         let n = self.n_in * stride;
         let bpr = n / QBLOCK;
-        QAct {
-            q: rows.pick(&self.q, n),
-            scales: rows.pick(&self.scales, bpr),
-            sums: rows.pick(&self.sums, bpr),
-            fsums: rows.pick(&self.fsums, bpr),
-            hsums: rows.pick(&self.hsums, 2 * bpr),
-            neg8: rows.pick(&self.neg8, bpr),
-            neg32h: rows.pick(&self.neg32h, 2 * bpr),
-            t: rows.len() * stride,
-            n_in: self.n_in,
-            per32: self.per32,
-            k: self.k.as_ref().map(|k| Q8K {
-                q: rows.pick(&k.q, n),
-                d: rows.pick(&k.d, n / QK8K),
-                s: rows.pick(&k.s, n / 32),
-                bs: rows.pick(&k.bs, n / 16),
-            }),
-            planes: self.planes.as_ref().map(|w| {
-                let p = w.t / self.t.max(1);
-                Box::new(w.gather_rows(rows, stride * p))
-            }),
-            groups: std::sync::OnceLock::new(),
-            #[cfg(target_arch = "x86_64")]
-            lanes: std::sync::OnceLock::new(),
+        // Keep the unused per-32 arrays sized for callers that take
+        // their pointers. On the common path all arrays are filled below.
+        let make = if self.per32 { Self::buffers } else { Self::zeroed };
+        let mut out = make(rows.len() * stride, self.n_in, self.k.is_some());
+        out.per32 = self.per32;
+        if self.per32 {
+            rows.copy(&self.q, n, &mut out.q);
+            rows.copy(&self.scales, bpr, &mut out.scales);
+            rows.copy(&self.sums, bpr, &mut out.sums);
+            rows.copy(&self.fsums, bpr, &mut out.fsums);
+            rows.copy(&self.hsums, 2 * bpr, &mut out.hsums);
+            rows.copy(&self.neg8, bpr, &mut out.neg8);
+            rows.copy(&self.neg32h, 2 * bpr, &mut out.neg32h);
         }
+        if let (Some(k), Some(o)) = (&self.k, &mut out.k) {
+            rows.copy(&k.q, n, &mut o.q);
+            rows.copy(&k.d, n / QK8K, &mut o.d);
+            rows.copy(&k.s, n / 32, &mut o.s);
+            rows.copy(&k.bs, n / 16, &mut o.bs);
+        }
+        out.planes = self.planes.as_ref().map(|w| {
+            let p = w.t / self.t.max(1);
+            Box::new(w.gather_rows(rows, stride * p))
+        });
+        out
     }
 }
 
@@ -2046,6 +2066,45 @@ fn q4_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_scratch_separates_expert_widths_and_bounds_retention() {
+        QACT_FREE.with(|f| {
+            let mut f = f.borrow_mut();
+            f.free.iter_mut().for_each(Vec::clear);
+            f.used = 0;
+        });
+        // With spare space a wide class can keep a whole batch.
+        drop((0..8).map(|_| QAct::zeroed(1, QACT_MAX, true)).collect::<Vec<_>>());
+        QACT_FREE.with(|f| assert_eq!(f.borrow().free[QACT_CLASSES - 1].len(), 8));
+        assert_eq!(act_bucket(0), None);
+        assert_eq!(act_bucket(QACT_MAX + 1), None);
+        let mut live = Vec::new();
+        for b in 0..QACT_CLASSES {
+            let n = QACT_MIN << b;
+            for _ in 0..=QACT_MAX / n {
+                live.push(QAct::zeroed(1, n, true));
+            }
+        }
+        drop(live);
+        QACT_FREE.with(|f| {
+            assert_eq!(f.borrow().used, QACT_MAX * QACT_CLASSES);
+            for (b, sets) in f.borrow().free.iter().enumerate() {
+                let n = QACT_MIN << b;
+                assert_eq!(sets.len(), QACT_MAX / n);
+                assert!(sets.iter().all(|v| v.q.capacity() <= n));
+            }
+        });
+        // Shrink and regrow a set within a bucket. All SIMD forms need
+        // their complete number of blocks when next handed to a writer.
+        for n in [1536, 2048] {
+            let q = QAct::zeroed(1, n, true);
+            assert_eq!(q.q.len(), n);
+            assert_eq!(q.scales.len(), n / QBLOCK);
+            assert_eq!(q.hsums.len(), n / 16);
+            assert_eq!(q.k.as_ref().unwrap().d.len(), n / QK8K);
+        }
+    }
 
     #[test]
     fn mlx_codes_can_cross_packed_word_boundaries() {
