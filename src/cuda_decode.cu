@@ -1877,7 +1877,7 @@ __device__ __forceinline__ void dattn_body(const float* q, const KT* kc, const K
     if constexpr (sizeof(KT) == 1 && D <= 8) dattnq_body<D, G>(q, kc, vc, out, gate, part, sp, p);
     else dattn_body_x<D, G, SEL, KT>(q, kc, vc, out, gate, part, sp, p, idx);
 }
-#if ATTN_WIDTH == 128
+#if ATTN_WIDTH == 128 && ATTN_KV == 16
 // ---- One query per head over a cache of half rows for a whole GQA group of 16 query heads on one KV
 // head of 128 dimensions (`dattng_4`, `dattntg_4`, `dattnrg_4`; `p.tile`, whose chunks are
 // whole tiles of 32 keys: `attn_split`). A block of 8 warps per (KV head,
@@ -2040,7 +2040,24 @@ extern "C" __global__ void __launch_bounds__(256) dattnrg_4(const float* q, cons
 #define DATTN_K(NAME, KT, D, G, LB) \
 extern "C" __global__ void LB NAME##_##D##_##G(const float* q, const KT* kc, const KT* vc, float* out, const float* gate, float* part, \
                                             const unsigned int* sp, DAP p) { dattn_body<D, G, false, KT>(q, kc, vc, out, gate, part, sp, p); }
-#define DATTN(D, G) DATTN_K(dattn, float, D, G, ) DATTN_K(dattnh, unsigned short, D, G, ) DATTN_K(dattnq, unsigned char, D, G, DQ8LB_##D)
+// Each graph uses one cache format per attention op. Instantiate only the
+// matching entry points. Sparse attention always reads f32, GQA-16 uses half.
+#if ATTN_KV == 32
+#define ATTN_FORMAT(F, H, Q) F
+#define ATTN_SPARSE(K) K
+#elif ATTN_KV == 16
+#define ATTN_FORMAT(F, H, Q) H
+#define ATTN_SPARSE(K)
+#elif ATTN_KV == 8
+#define ATTN_FORMAT(F, H, Q) Q
+#define ATTN_SPARSE(K)
+#else
+#error Unsupported ATTN_KV
+#endif
+#define DATTN(D, G) ATTN_FORMAT( \
+    DATTN_K(dattn, float, D, G, ), \
+    DATTN_K(dattnh, unsigned short, D, G, ), \
+    DATTN_K(dattnq, unsigned char, D, G, DQ8LB_##D))
 // (Heads of 512 two to a block over f32 and half rows: a key or value row's registers then serve
 // both heads, and a KV head's rows are read by half as many blocks.)
 #if ATTN_WIDTH == 64
@@ -2068,11 +2085,13 @@ extern "C" __global__ void dattnst_##D##_##G(const float* q, const float* kc, co
     size_t t = blockIdx.z; \
     dattn_body<D, G, true>(q + t * qs, kc, vc, out + t * os, gate + t * gs, part + t * p.nh * 64 * (D * 32 + 2), sp + 4 * t, p, \
                            idx + t * is); }
+#if ATTN_KV == 32
 #if ATTN_WIDTH == 512
 DATTNS(16, 1) DATTNST(16, 1)
 #else
 DATTN_GROUPS(DATTNS)
 DATTN_GROUPS(DATTNST)
+#endif
 #endif
 
 #else // !ATTN_WIDTH
@@ -3041,7 +3060,10 @@ extern "C" __global__ void LB NAME##_##D##_##G(const float* q, const KT* kc, con
                                             const unsigned int* sp, DAP p, unsigned int qs, unsigned int os, unsigned int gs) { \
     size_t t = blockIdx.z; \
     dattn_body<D, G, false, KT>(q + t * qs, kc, vc, out + t * os, gate + t * gs, part + t * p.nh * 64 * (D * 32 + 2), sp + 4 * t, p); }
-#define DATTNT(D, G) DATTNT_K(dattnt, float, D, G, ) DATTNT_K(dattnth, unsigned short, D, G, ) DATTNT_K(dattntq, unsigned char, D, G, DQ8LB_##D)
+#define DATTNT(D, G) ATTN_FORMAT( \
+    DATTNT_K(dattnt, float, D, G, ), \
+    DATTNT_K(dattnth, unsigned short, D, G, ), \
+    DATTNT_K(dattntq, unsigned char, D, G, DQ8LB_##D))
 DATTN_GROUPS(DATTNT)
 // The same over batched rows: token j attends over its own cache (`kvt` as dqk_rope_r's).
 #define DATTNR_K(NAME, KT, D, G, LB) \
@@ -3050,7 +3072,10 @@ extern "C" __global__ void LB NAME##_##D##_##G(const float* q, const unsigned lo
     size_t t = blockIdx.z; \
     dattn_body<D, G, false, KT>(q + t * qs, (const KT*)kvt[2 * t], (const KT*)kvt[2 * t + 1], out + t * os, gate + t * gs, \
                                 part + t * p.nh * 64 * (D * 32 + 2), sp + 4 * t, p); }
-#define DATTNR(D, G) DATTNR_K(dattnr, float, D, G, ) DATTNR_K(dattnrh, unsigned short, D, G, ) DATTNR_K(dattnrq, unsigned char, D, G, DQ8LB_##D)
+#define DATTNR(D, G) ATTN_FORMAT( \
+    DATTNR_K(dattnr, float, D, G, ), \
+    DATTNR_K(dattnrh, unsigned short, D, G, ), \
+    DATTNR_K(dattnrq, unsigned char, D, G, DQ8LB_##D))
 DATTN_GROUPS(DATTNR)
 #else // !ATTN_WIDTH
 // Q8: the head's output also rounded to int8 for the int8 matvec after it (`dq8_round32`, hd a
@@ -4183,11 +4208,15 @@ __device__ __forceinline__ void dfattn_body(const float* q, const CT* kc, const 
 extern "C" __global__ void __launch_bounds__(128) NAME##_##D(const float* q, const CT* kc, const CT* vc, float* out, const float* gate, \
                                                              const unsigned int* sp, DAP p, unsigned int t, unsigned int qs, unsigned int os, \
                                                              unsigned int gs) { dfattn_body<D, KT, false, SPLIT, CT>(q, kc, vc, out, gate, sp, p, t, qs, os, gs); }
-#define DFATTN(D, KT) DFATTN_K(dfattn, float, D, KT, false) DFATTN_K(dfattnh, unsigned short, D, KT, false) \
-    DFATTN_K(dfattnq, unsigned char, D, KT, false)
+#define DFATTN(D, KT) ATTN_FORMAT( \
+    DFATTN_K(dfattn, float, D, KT, false), \
+    DFATTN_K(dfattnh, unsigned short, D, KT, false), \
+    DFATTN_K(dfattnq, unsigned char, D, KT, false))
 // (`fax_kt` in `cuda_decode.rs`: the split kernels' key tiles.)
-#define DFATTNX(D, KT) DFATTN_K(dfattnx, float, D, KT, true) DFATTN_K(dfattnxh, unsigned short, D, KT, true) \
-    DFATTN_K(dfattnxq, unsigned char, D, KT, true)
+#define DFATTNX(D, KT) ATTN_FORMAT( \
+    DFATTN_K(dfattnx, float, D, KT, true), \
+    DFATTN_K(dfattnxh, unsigned short, D, KT, true), \
+    DFATTN_K(dfattnxq, unsigned char, D, KT, true))
 // QSA's sparse attention over a step's tokens on the tensor cores (`Op::AttendSel`, fast prefill
 // plans): `dfattn_D` with each row's blocks from `dqsa_mask_t`.
 #define DFATTNS(D, KT) \
@@ -4201,11 +4230,11 @@ extern "C" __global__ void __launch_bounds__(128) dfattnxs_##D(const float* q, c
                                                                unsigned int gs, const unsigned int* msk, unsigned int mw, unsigned int rsh) { \
     dfattn_body<D, KT, true, true>(q, kc, vc, out, gate, sp, p, t, qs, os, gs, msk, mw, rsh); }
 #if ATTN_WIDTH == 64
-DFATTN(64, 64) DFATTNX(64, 64) DFATTNS(64, 64) DFATTNXS(64, 64)
+DFATTN(64, 64) DFATTNX(64, 64) ATTN_SPARSE(DFATTNS(64, 64) DFATTNXS(64, 64))
 #elif ATTN_WIDTH == 128
-DFATTN(128, 64) DFATTNX(128, 32) DFATTNS(128, 64) DFATTNXS(128, 32)
+DFATTN(128, 64) DFATTNX(128, 32) ATTN_SPARSE(DFATTNS(128, 64) DFATTNXS(128, 32))
 #elif ATTN_WIDTH == 256
-DFATTN(256, 32) DFATTNX(256, 16) DFATTNS(256, 32) DFATTNXS(256, 16)
+DFATTN(256, 32) DFATTNX(256, 16) ATTN_SPARSE(DFATTNS(256, 32) DFATTNXS(256, 16))
 #elif ATTN_WIDTH == 512
 DFATTN(512, 16) DFATTNX(512, 16)
 #endif
@@ -4574,7 +4603,10 @@ __device__ __forceinline__ void dfattn2_body(const float* q, const CT* kc, const
 extern "C" __global__ void __launch_bounds__(256) NAME##_##D(const float* q, const CT* kc, const CT* vc, float* out, const float* gate, \
                                                               const unsigned int* sp, DAP p, unsigned int t, unsigned int qs, unsigned int os, \
                                                               unsigned int gs, unsigned int hb) { dfattn2_body<D, CT>(q, kc, vc, out, gate, sp, p, t, qs, os, gs, hb); }
-#define DFATTN2(D) DFATTN2_K(dfattn2, float, D) DFATTN2_K(dfattn2h, unsigned short, D) DFATTN2_K(dfattn2q, unsigned char, D)
+#define DFATTN2(D) ATTN_FORMAT( \
+    DFATTN2_K(dfattn2, float, D), \
+    DFATTN2_K(dfattn2h, unsigned short, D), \
+    DFATTN2_K(dfattn2q, unsigned char, D))
 #if ATTN_WIDTH == 64
 DFATTN2(64)
 #else

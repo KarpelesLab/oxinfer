@@ -1618,6 +1618,16 @@ weight formats were cached, the graph caches were empty and the driver's
 cache was off. The two modules use the `OXINFER_CUDA_PRECOMPILE` budget
 below. With fewer than two workers they load serially.
 
+Each CUDA attention module now covers one head width and one KV cache
+format. The plan uses the effective format after any fallback, including
+f32 for sparse Qwen4 attention. Other widths and formats load when needed.
+For head width 128, compiling just the half-cache attention kernels took
+1.78 s on GB10 and 3.92 s on the shared RTX 5080 host, down from 7.44 s
+and 14.71 s for all formats. These are single NVRTC calls. Their time can
+overlap compilation of the common module. Across all four widths and all
+three cache formats, each of the 158 attention kernels had identical
+machine code before and after on both architectures.
+
 The CUDA kernels for packed MXFP4 expert rows and native BF16 short
 products on GB10 compile separately from the full GGML modules. Native
 BF16 reuses the full module when loaded or when the kernel uses

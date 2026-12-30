@@ -3775,10 +3775,10 @@ impl CudaBackend {
     /// Compile the first attention width alongside the common graph
     /// kernels when the host has room. A declined worker leaves the
     /// attention module to its usual first lookup.
-    fn prepare_graph(&self, g: &Graph) -> Option<()> {
+    fn prepare_graph(&self, g: &Graph, formats: &[KvFmt]) -> Option<()> {
         if self.decode_modules[0].get().is_none()
-            && let Some(hd) = g.ops.iter().find_map(|op| match op {
-                Op::Attend { hd, .. } | Op::AttendSel { hd, .. } => Some(*hd),
+            && let Some((hd, fmt)) = g.ops.iter().find_map(|op| match op {
+                Op::Attend { hd, kv, .. } | Op::AttendSel { hd, kv, .. } => Some((*hd, *formats.get(*kv)?)),
                 _ => None,
             })
             && let Ok(_guard) = super::WARMUP.try_lock()
@@ -3786,12 +3786,12 @@ impl CudaBackend {
         {
             return std::thread::scope(|scope| {
                 let _ = std::thread::Builder::new().spawn_scoped(scope, || {
-                    self.decode_module(hd);
+                    self.decode_module(hd, fmt);
                 });
-                self.decode_module(0).map(|_| ())
+                self.decode_module(0, KvFmt::F32).map(|_| ())
             });
         }
-        self.decode_module(0).map(|_| ())
+        self.decode_module(0, KvFmt::F32).map(|_| ())
     }
 
     fn build_plan_mode(&self, g: &Graph, tokens: usize, pf: bool) -> Option<CudaPlan<'_>> {
@@ -3844,7 +3844,8 @@ impl CudaBackend {
         }
         // Resolve the module before allocating the plan's buffers. A
         // failed compile leaves the dense CUDA path available.
-        self.prepare_graph(g)?;
+        let kv_half = kv_fmts(g);
+        self.prepare_graph(g, &kv_half)?;
         // The host layers of a split model, their weights sent to the card at each step
         // (`cuda_card.rs`): prompt plans only, in the arena of the device layers' prompt plan
         // where it lends one ([`crate::gpu::decode::card_pair`]).
@@ -3859,7 +3860,6 @@ impl CudaBackend {
         }
         let mt = tokens > 1;
         let ring = kv_rings(g, tokens);
-        let kv_half = kv_fmts(g);
         // The matmuls as GEMMs over the step's tokens: a prefill plan's all, a fast multi-token
         // plan's by format.
         let gemm = pf || fast_mt;
@@ -4785,19 +4785,19 @@ impl CudaBackend {
                             }
                         };
                         ops.push(COp::Attn {
-                            f: self.graph_func(hd, &name(""))?,
+                            f: self.graph_func(hd, kv_half[kv], &name(""))?,
                             ft: if mt {
-                                self.graph_func(hd, &name("t"))?
+                                self.graph_func(hd, kv_half[kv], &name("t"))?
                             } else {
                                 std::ptr::null_mut()
                             },
                             fr: if mt && !pf {
-                                self.graph_func(hd, &name("r"))?
+                                self.graph_func(hd, kv_half[kv], &name("r"))?
                             } else {
                                 std::ptr::null_mut()
                             },
                             fa: if (fast_attn || split_attn) && (matches!(hd, 64 | 128 | 256) || (hd == 512 && fattn_512())) {
-                                let f = self.graph_func(hd, &format!("{fa_name}{h}_{hd}"))?;
+                                let f = self.graph_func(hd, kv_half[kv], &format!("{fa_name}{h}_{hd}"))?;
                                 // (Head dimension 512: its tiles are dynamic shared memory.)
                                 let shm = crate::cuda::dfattn_shmem(hd) as std::ffi::c_int;
                                 (shm == 0 || unsafe { self.cu.cuFuncSetAttribute(f, 8, shm) } == 0).then_some(f)?
@@ -4806,7 +4806,7 @@ impl CudaBackend {
                             },
                             fa2_from: fattn2_from(hd),
                             fa2: if fast_attn && matches!(hd, 64 | 128) {
-                                let f = self.graph_func(hd, &format!("dfattn2{h}_{hd}"))?;
+                                let f = self.graph_func(hd, kv_half[kv], &format!("dfattn2{h}_{hd}"))?;
                                 // Its tiles take more than the 48 KB of shared memory a block
                                 // gets by default.
                                 let shm = crate::cuda::dfattn2_shmem(hd) as std::ffi::c_int;
@@ -4896,22 +4896,22 @@ impl CudaBackend {
                             && ratio <= kt
                             && kt / ratio <= 32;
                         ops.push(COp::Attn {
-                            f: self.graph_func(hd, &format!("dattns_{d}_{grp}"))?,
+                            f: self.graph_func(hd, kv_half[kv], &format!("dattns_{d}_{grp}"))?,
                             ft: if mt {
-                                self.graph_func(hd, &format!("dattnst_{d}_{grp}"))?
+                                self.graph_func(hd, kv_half[kv], &format!("dattnst_{d}_{grp}"))?
                             } else {
                                 std::ptr::null_mut()
                             },
                             fr: std::ptr::null_mut(),
                             fa: if sel_fast {
-                                self.graph_func(hd, &format!("{fa_name}_{hd}"))?
+                                self.graph_func(hd, kv_half[kv], &format!("{fa_name}_{hd}"))?
                             } else {
                                 std::ptr::null_mut()
                             },
                             fa2: std::ptr::null_mut(),
                             fa2_from: usize::MAX,
                             fs: if sel_fast {
-                                self.graph_func(hd, &format!("{fa_name}s_{hd}"))?
+                                self.graph_func(hd, kv_half[kv], &format!("{fa_name}s_{hd}"))?
                             } else {
                                 std::ptr::null_mut()
                             },
