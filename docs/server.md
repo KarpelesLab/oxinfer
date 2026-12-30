@@ -50,7 +50,7 @@ img = client.images.generate(model="sd", prompt="a lighthouse at dusk", size="51
 | `POST /v1/responses`, `/v1/responses/input_tokens` | chat | [Responses API](#responses-api), including streamed events, structured output, function tools and input token counts |
 | `POST /v1/messages`, `/v1/messages/count_tokens` | chat | Anthropic's Messages API (Claude Code, the `anthropic` SDKs): see [below](#anthropic-messages-api) |
 | `POST /v1/tokenize`, `POST /v1/detokenize` | chat | [Inspect the tokenizer](#tokenization) for raw text, a chat prompt or token IDs |
-| `POST /v1/completions` | chat | raw continuations (no template): `prompt` as text, texts or token ids, `echo`, `stop`, `stream` |
+| `POST /v1/completions` | chat | raw continuations and fill-in-the-middle with `suffix`, `prompt` as text, texts or token ids, `echo`, `stop`, `stream` |
 | `POST /v1/embeddings` | embedding | `encoding_format` float / base64, `dimensions` (Matryoshka); `prompt_name` (extension) |
 | `POST /v1/perturbations` | chat (CellGemma) | CellGemma's predicted expression response of a control cell to a perturbation: `decoder`, `perturbation` / `drug` / `knockdown`, `control` (a sample cell or a cell given in full), `temperature`, `top_k`, `top_p`, `seed`, `max_tokens`, `text` (decode a given output), `top`, `vectors`: see [CellGemma](cellgemma.md#server-library-c-api) |
 | `POST /v1/systemone` | chat (Clef-2) | the Jev / SystemOne decision request: `state`, `questions` (`choice`, `score`, `noul`), `images` / `videos` as URLs; the response's `answers` per question and `usage`: see [Clef-2](clef.md) |
@@ -72,6 +72,26 @@ vocabulary. Completions feed IDs exactly as supplied, so include any desired sta
 prefixes in memory and on disk. `usage.prompt_tokens_details.cached_tokens` counts reused
 tokens once per prompt, even with multiple choices. For streaming, request
 `stream_options.include_usage` to see this count in the final usage chunk.
+
+A nonempty `suffix` on `/v1/completions` asks for text between the prompt
+and that suffix. For example, with a model trained for infilling, send
+
+```json
+{"model":"coder","prompt":"def twice(x):\n    return ","suffix":"\n\nassert twice(3) == 6\n","max_tokens":16,"stop":"\n","temperature":0}
+```
+
+The tokenizer must have the Qwen (`<|fim_prefix|>`, `<|fim_suffix|>`,
+`<|fim_middle|>`) or StarCoder (`<fim_prefix>`, `<fim_suffix>`, `<fim_middle>`)
+added tokens. The server inserts them in that order around literal text.
+Supplied prefix IDs pass through unchanged. Each prompt in a batch uses
+the same suffix. `echo` includes just the original prefix before the generated
+text. Usage includes both inputs and all three markers. An empty suffix
+keeps ordinary continuation behavior. Marker support alone does not tell
+you how well a model will fill a gap.
+
+To inspect the exact input, send the same text prefix and suffix to
+`/v1/tokenize` without chat messages or extra special tokens. Rust callers
+can use `Tokenizer::encode_infill` or `Tokenizer::encode_infill_ids`.
 
 Embeddings preserve the input IDs while applying
 the model's named prompt, special-token template and truncation. Their `usage.prompt_tokens`

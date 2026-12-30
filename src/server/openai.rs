@@ -2246,9 +2246,7 @@ pub(super) fn completions(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
         .ok_or_else(|| ApiError::bad("model is required").param("model"))?
         .to_string();
     let prompts = prompts(body, "prompt", 32)?;
-    if string(body, "suffix")?.is_some_and(|s| !s.is_empty()) {
-        return Err(ApiError::bad("suffix is not supported").param("suffix"));
-    }
+    let suffix = string(body, "suffix")?.filter(|s| !s.is_empty()).map(str::to_owned);
     if count(body, "best_of")?.is_some_and(|b| b != 1) {
         return Err(ApiError::bad("best_of is not supported").param("best_of"));
     }
@@ -2265,6 +2263,7 @@ pub(super) fn completions(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
     let job = Completion {
         model,
         prompts,
+        suffix,
         params,
         echo,
     };
@@ -2356,6 +2355,7 @@ pub(super) fn completions(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
 struct Completion {
     model: String,
     prompts: Vec<Prompt>,
+    suffix: Option<String>,
     params: Gen,
     echo: bool,
 }
@@ -2394,6 +2394,25 @@ impl Completion {
         let seed = self.params.seed.unwrap_or_else(random_seed);
         let mut out = Vec::new();
         for p in &self.prompts {
+            // Echo the original prefix only. The suffix and control
+            // tokens are model input and contribute to prompt usage.
+            let infill;
+            let input = if let Some(suffix) = self.suffix.as_deref() {
+                let tok = engine.tokenizer();
+                let ids = match p {
+                    Prompt::Text(text) => tok.encode_infill(text, suffix),
+                    Prompt::Tokens(ids) => {
+                        tok.validate_ids(ids, engine.info().vocab_size)
+                            .map_err(|e| ApiError::bad(e.to_string()).param("prompt"))?;
+                        tok.encode_infill_ids(ids, suffix)
+                    }
+                }
+                .map_err(|e| ApiError::bad(e.to_string()).param("suffix"))?;
+                infill = Prompt::Tokens(ids);
+                &infill
+            } else {
+                p
+            };
             let echo = match p {
                 _ if !self.echo => String::new(),
                 Prompt::Text(s) => s.clone(),
@@ -2429,7 +2448,7 @@ impl Completion {
                         gone |= (!t.is_empty() && !emit(k, &t, &logs.take(filter.held.len()))) || super::activity::cancelled();
                         if gone || filter.hit { Flow::Stop } else { Flow::Continue }
                     };
-                    match p {
+                    match input {
                         Prompt::Text(s) => engine.complete_cached(s, &mut delta),
                         Prompt::Tokens(ids) => engine.complete_ids_cached(ids, &mut delta),
                     }
@@ -2549,6 +2568,67 @@ mod tests {
         let v: Value = serde_json::from_slice(&res.body).unwrap();
         assert_eq!(res.status, status, "{body} -> {v}");
         v
+    }
+
+    #[test]
+    fn infill_uses_literal_text_and_exact_ids() {
+        let dir = TempDir::new("infill");
+        crate::qwen::tiny::write_dense(&dir.0, false).unwrap();
+        let opts = format!(
+            "keys_dir=none; update_check=0; log=0; threads=2; model=m={},device=cpu,lookup=0",
+            dir.0.display()
+        );
+        let open = || Api::new(ServerOptions::from_pairs(&opts).unwrap()).unwrap();
+        let base = json!({"model":"m","prompt":"a","suffix":"b","max_tokens":2,"temperature":0});
+        let comp = "/v1/completions";
+        let tokenize = "/v1/tokenize";
+        {
+            let api = open();
+            for path in [comp, tokenize] {
+                assert_eq!(request(&api, path, base.clone(), 400)["error"]["param"], "suffix");
+            }
+        }
+        let mut special = crate::qwen::tiny::SPECIAL;
+        special[4..].copy_from_slice(&["<|fim_prefix|>", "<|fim_suffix|>", "<|fim_middle|>"]);
+        let tok = crate::inkling::tiny::byte_tokenizer(&special, 256);
+        std::fs::write(dir.0.join("tokenizer.json"), serde_json::to_vec(&tok).unwrap()).unwrap();
+        let api = open();
+        let ids = json!([260, 97, 261, 98, 262]);
+        assert_eq!(request(&api, tokenize, base.clone(), 200)["tokens"], ids);
+        let expected = request(&api, comp, json!({"model":"m","prompt":ids,"temperature":0,"max_tokens":2}), 200);
+        for prefix in [json!("a"), json!([97])] {
+            let mut body = base.clone();
+            body["prompt"] = prefix;
+            let reply = request(&api, comp, body, 200);
+            assert_eq!(reply["choices"], expected["choices"]);
+            assert_eq!(reply["usage"]["prompt_tokens"], 5);
+        }
+        let req = json!({"model":"m","prompt":["a","a"],"suffix":"b","temperature":0,"max_tokens":2,"echo":true});
+        let batched = request(&api, comp, req, 200);
+        assert_eq!(batched["usage"]["prompt_tokens"], 10);
+        assert_eq!(batched["choices"].as_array().unwrap().len(), 2);
+        for choice in batched["choices"].as_array().unwrap() {
+            assert_eq!(choice["text"], format!("a{}", expected["choices"][0]["text"].as_str().unwrap()));
+        }
+        let req = json!({"model":"m","prompt":"<|fim_middle|>","suffix":"<|im_end|>"});
+        let ids = request(&api, tokenize, req, 200);
+        assert_eq!(
+            ids["tokens"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|id| id.as_u64().unwrap() >= 256)
+                .count(),
+            3
+        );
+        for body in [
+            json!({"model":"m","messages":[{"role":"user","content":"a"}],"suffix":"b"}),
+            json!({"model":"m","prompt":"a","add_special":true,"suffix":"b"}),
+        ] {
+            assert_eq!(request(&api, tokenize, body, 400)["error"]["param"], "suffix");
+        }
+        let bad = json!({"model":"m","prompt":[12345],"suffix":"b"});
+        assert_eq!(request(&api, comp, bad, 400)["error"]["param"], "prompt");
     }
 
     #[test]

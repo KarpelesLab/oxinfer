@@ -1244,6 +1244,41 @@ impl Tokenizer {
         Ok(ids)
     }
 
+    /// Fill-in-the-middle input for tokenizers with Qwen or StarCoder
+    /// prefix, suffix and middle markers. Treat code on either side
+    /// literally, even when it spells one of the control tokens.
+    pub fn encode_infill(&self, prefix: &str, suffix: &str) -> Result<Vec<u32>> {
+        self.encode_infill_ids(&self.encode_literal(prefix)?, suffix)
+    }
+
+    /// As [`Self::encode_infill`], preserving the prefix's exact token IDs.
+    pub fn encode_infill_ids(&self, prefix: &[u32], suffix: &str) -> Result<Vec<u32>> {
+        let markers = [
+            ["<|fim_prefix|>", "<|fim_suffix|>", "<|fim_middle|>"],
+            ["<fim_prefix>", "<fim_suffix>", "<fim_middle>"],
+        ];
+        let [pre, suf, mid] = markers
+            .into_iter()
+            .find_map(|set| {
+                let [a, b, c] = set.map(|token| self.added_token_to_id(token));
+                let (a, b, c) = (a?, b?, c?);
+                (a != b && b != c && a != c).then_some([a, b, c])
+            })
+            .context("this tokenizer has no supported fill-in-the-middle markers")?;
+        if !prefix.is_empty() {
+            self.validate_ids(prefix, usize::MAX)?;
+            self.check_limit(prefix)?;
+        }
+        let tail = self.encode_literal(suffix)?;
+        let mut ids = Vec::with_capacity(3 + prefix.len() + tail.len());
+        ids.push(pre);
+        ids.extend_from_slice(prefix);
+        ids.push(suf);
+        ids.extend_from_slice(&tail);
+        ids.push(mid);
+        Ok(ids)
+    }
+
     /// Makes encoding refuse an id at or past `n` (None: any id): the rows of the embedding
     /// table the ids index, so that a vocabulary whose ids go past the model's (a damaged or
     /// mismatched `tokenizer.json`) gives an error instead of an index past the table.

@@ -33,18 +33,24 @@ pub(in crate::server) fn encode(api: &Api, body: &Value) -> ApiResult<Output> {
     }
     let add = add.or(alias).unwrap_or(false);
     let parse = boolean(body, "parse_special")?.unwrap_or(true);
+    let suffix = string(body, "suffix")?.filter(|s| !s.is_empty());
+    if suffix.is_some() && (chat || add) {
+        return Err(ApiError::bad("suffix takes a raw prefix without extra special tokens").param("suffix"));
+    }
     let (lease, ids) = if let Some(text) = raw.or(content) {
         if add && !parse {
             return Err(ApiError::bad("literal tokenization cannot also add special tokens").param("add_special_tokens"));
         }
         let lease = model(api, body)?;
         let tok = lease.pool.tokenizer();
-        let ids = if parse {
+        let ids = if let Some(suffix) = suffix {
+            tok.encode_infill(text, suffix)
+        } else if parse {
             tok.encode(text, add).map(|e| e.get_ids().to_vec())
         } else {
             tok.encode_literal(text)
         }
-        .map_err(|e| ApiError::bad(format!("could not encode prompt: {e}")).param("prompt"))?;
+        .map_err(|e| ApiError::bad(format!("could not encode prompt: {e}")).param(if suffix.is_some() { "suffix" } else { "prompt" }))?;
         (lease, ids)
     } else {
         if add

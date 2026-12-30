@@ -5,6 +5,24 @@ fn tok(json: &str) -> Tokenizer {
 }
 
 #[test]
+fn infill_needs_a_complete_set_of_marker_ids() {
+    // Some tokenizers mark the three added tokens as ordinary tokens.
+    let mut t = tok(r#"{
+        "added_tokens": [
+            {"id": 2, "content": "<fim_prefix>", "special":false},
+            {"id": 3, "content": "<fim_suffix>", "special":false},
+            {"id": 4, "content": "<fim_middle>", "special":false}],
+        "model": {"type":"BPE", "vocab":{"a":0,"b":1}, "merges":[]}
+    }"#);
+    assert_eq!(t.encode_infill("ab", "ba").unwrap(), [2, 0, 1, 3, 1, 0, 4]);
+    assert_eq!(t.encode_infill("", "b").unwrap(), [2, 3, 1, 4]);
+    assert_eq!(t.encode_infill_ids(&[1, 0, 1], "").unwrap(), [2, 1, 0, 1, 3, 4]);
+    assert!(t.encode_infill_ids(&[88], "b").is_err());
+    t.set_id_limit(Some(4));
+    assert!(t.encode_infill("ab", "a").is_err());
+}
+
+#[test]
 fn byte_level_bpe_with_added_tokens() {
     let t = tok(r#"{
         "added_tokens": [{"id": 6, "content": "<|end|>", "special": true, "normalized": false}],
