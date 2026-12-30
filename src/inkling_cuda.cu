@@ -4375,13 +4375,21 @@ struct PkJob {
     float* y;
     u64 nt;
 };
+// Target three 256-thread blocks per SM for the GB10's packed MXFP4
+// expert sweep. With NVRTC 13 this reduced the measured time per job
+// even at the same register count. Other formats keep their own limit.
+#if PACKED_MXFP4 && __CUDA_ARCH__ == 1210
+#define MVJ_BOUNDS __launch_bounds__(256, 3)
+#else
+#define MVJ_BOUNDS __launch_bounds__(256)
+#endif
 // `mvj_K`: grid row y is `jobs[y]` as `mvft_K` takes it (each row its one-row launch's bits);
 // `mvjr_K`: grid row y is `jobs[y]`'s one row as `mv_K` takes it (the formats without the
 // sweep: a job of several rows is an entry a row). Several small products (a mixture's routed
 // experts for a step, each a few hundred microseconds of weights) in one launch, where a
 // launch each costs as much as the product.
 #define ROW_KERNELS(K)                                                                                                                     \
-    extern "C" __global__ void __launch_bounds__(256) mvj_##K(const PkJob* jobs, u32 n_in, u32 n_out) {                                    \
+    extern "C" __global__ void MVJ_BOUNDS mvj_##K(const PkJob* jobs, u32 n_in, u32 n_out) {                                                \
         PkJob j = jobs[blockIdx.y];                                                                                                        \
         __builtin_assume(__isGlobal(j.x));                                                                                                 \
         __builtin_assume(__isGlobal(j.y));                                                                                                 \

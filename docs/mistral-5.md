@@ -1190,6 +1190,13 @@ showed little change in prompt rate (35.6 to 35.5 tokens/s). Every hidden
 row, final indexer selection and logit matched byte for byte across builds
 at each length. The generated logits also matched on replay after rewind.
 
+With the wider dense tiles and overlapping activations enabled, a further
+comparison targeted three 256-thread blocks per SM for the packed expert
+sweep on the GB10. NVRTC 13 used the same register count. The median
+4,096-token prompt rate rose from 455.2 to 485.0 tok/s across three
+runs per build. All saved results matched at 19, 128, 512 and 4,096
+tokens.
+
 #### Wider dense products on the GB10
 
 Native BF16, Q8 and symmetric Q4 prompt products reuse each weight across
