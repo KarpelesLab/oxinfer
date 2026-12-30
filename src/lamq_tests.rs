@@ -1310,6 +1310,26 @@ fn snapshot_identity_includes_pack_files_beyond_steering() {
 /// With less room than one pass, ordinary LRU misses on every visit.
 /// Repeated routes survive the cycle, and a changed prompt can replace them.
 #[test]
+fn packed_ngram_gather_reuses_reads_and_checks_slot_collisions() {
+    let base = crate::testdir::path("lamq-ple-gather");
+    let split = base.join("split");
+    write_tiny_pack(&split, &base.join("twin"), true);
+    let files = ModelFiles::open(&split, false).unwrap();
+    let ple = files.lamq().unwrap().ple().unwrap();
+    // Rows 1 and 9 alternate in slot 1. A collision must cause another read.
+    let rows = [1, 2, 1, 9, 2, 9, 1, 1];
+    let mut out = vec![f32::NAN; rows.len() * ple.dim()];
+    ple.gather(&rows, &mut out);
+    assert_eq!(ple.reads(), 4);
+    let mut expected = vec![0.0; ple.dim()];
+    for (row, got) in rows.into_iter().zip(out.chunks_exact(ple.dim())) {
+        ple.row(row, &mut expected).unwrap();
+        assert_eq!(got, expected);
+    }
+    std::fs::remove_dir_all(base).ok();
+}
+
+#[test]
 fn cold_cache_preserves_repeated_routes_in_a_small_budget() {
     let base = crate::testdir::path("lamq-frequency");
     let split = base.join("split");

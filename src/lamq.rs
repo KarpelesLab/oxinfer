@@ -2690,6 +2690,38 @@ impl PleTable {
         self.reads.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Reuse repeated n-grams within one prompt or group of requests. A
+    /// direct-mapped slot names the output row of a real read, never a
+    /// copy. Collisions can only cause an extra read. No cache survives
+    /// the pass or holds decoded embeddings beyond the output itself.
+    pub(crate) fn gather(&self, rows: &[usize], out: &mut [f32]) {
+        let d = self.dim;
+        assert_eq!(out.len(), rows.len() * d);
+        let mask = rows.len().next_power_of_two() - 1;
+        let mut first = vec![usize::MAX; mask + 1];
+        let mut source = Vec::with_capacity(rows.len());
+        for (i, &r) in rows.iter().enumerate() {
+            let slot = &mut first[r & mask];
+            if *slot == usize::MAX || rows[*slot] != r {
+                *slot = i;
+            }
+            source.push(*slot);
+        }
+        crate::kernels::for_chunks(out, d, true, |i, dst| {
+            if source[i] == i {
+                let r = rows[i];
+                if let Err(e) = self.row(r, dst) {
+                    panic!("n-gram table row {r}: {e:#}");
+                }
+            }
+        });
+        for (i, &j) in source.iter().enumerate() {
+            if i != j {
+                out.copy_within(j * d..(j + 1) * d, i * d);
+            }
+        }
+    }
+
     /// Row `r` into `out` (`dim` values).
     pub fn row(&self, r: usize, out: &mut [f32]) -> Result<()> {
         if r >= self.num_rows || out.len() != self.dim {

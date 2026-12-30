@@ -149,6 +149,15 @@ impl NgramTable<'_> {
         let (t, r) = self.part(r);
         t.row(r, out);
     }
+    fn gather(&self, rows: &[usize], out: &mut [f32], parallel: bool) {
+        if rows.len() > 64
+            && let Some(t) = &self.lamq
+        {
+            t.gather(rows, out);
+        } else {
+            for_chunks(out, self.dim, parallel, |i, o| self.row(rows[i], o));
+        }
+    }
     fn row_ranges(&self, r: usize) -> impl Iterator<Item = (usize, usize)> {
         self.lamq
             .is_none()
@@ -228,9 +237,8 @@ impl<'a> Ple<'a> {
             let r: Vec<(usize, usize)> = rows.iter().flat_map(|&r| self.table.row_ranges(r)).collect();
             s.need_ranges(&r);
         }
-        let d = self.table.dim;
         let mut emb = vec![0f32; t * self.e];
-        for_chunks(&mut emb, d, rows.len() > 64, |i, o| self.table.row(rows[i], o));
+        self.table.gather(rows, &mut emb, rows.len() > 64);
         let mut key = vec![0f32; t * w];
         let mut value = vec![0f32; t * h];
         linear_multi(
@@ -3025,14 +3033,14 @@ fn exp_step_refs_of<'s>(
     (caches, v)
 }
 
-/// Whether one token's n-gram rows (`(row, offset)` jobs) are read here rather than on the pool:
+/// Whether one token's n-gram rows can be read inline:
 /// when every page they touch is in the page cache (`mincore`; elsewhere always).
 /// `OXINFER_NGRAM_POOL1=1`: always on the pool; `=0`: always here.
-fn ngram_inline(table: &NgramTable, jobs: &[(usize, usize)]) -> bool {
+fn ngram_inline(table: &NgramTable, rows: &[usize]) -> bool {
     static MODE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     match *MODE.get_or_init(|| std::env::var("OXINFER_NGRAM_POOL1").ok().map(|v| v == "0")) {
         Some(inline) => inline,
-        None => jobs.iter().all(|&(r, _)| table.row_ranges(r).all(|(a, n)| resident(a, n))),
+        None => rows.iter().all(|&r| table.row_ranges(r).all(|(a, n)| resident(a, n))),
     }
 }
 
@@ -3066,35 +3074,19 @@ impl<'a> QwenModel<'a> {
     fn ngram_rows(&self, ex: &Exp<'a>, toks: &[u32], t: usize) -> Vec<f32> {
         let Some(p) = &ex.ple else { return Vec::new() };
         let mut out = vec![0f32; t * p.e];
-        let (mut rows, mut jobs) = (Vec::new(), Vec::new());
+        let mut rows = Vec::with_capacity(t * p.e / p.table.dim);
         for j in 0..t {
-            rows.clear();
             p.rows(toks, toks.len() - t + j, &mut rows);
-            jobs.extend(rows.iter().enumerate().map(|(i, &r)| (r, j * p.e + i * p.table.dim)));
         }
         // On the thread pool: a row is a page fault where the mapped table's page is not mapped
         // yet, a read from storage where it is not in the page cache (Qwen4-35B-A3B on an RTX PRO
         // 6000's host, a verification of 3 tokens: 0.2 ms, at times 2.4 to 16 ms, one row after
         // the other).
-        let (table, dim, base) = (&p.table, p.table.dim, out.as_mut_ptr() as usize);
-        if t == 1 && ngram_inline(table, &jobs) {
-            // One token (a plain step, a speculative round without drafts) whose rows are all in
-            // the page cache: here (waking the pool took longer than the rows: 58-59 us a step
-            // against 83-91 on an RTX PRO 6000's host, 256 steps of Qwen4-35B-A3B). A row read
-            // from storage takes milliseconds: then on the pool, the reads side by side (the same
-            // steps with the table out of the page cache: a median of 5.8-6.9 ms a step one row
-            // after the other, 1.6-1.9 on the pool).
-            for &(r, o) in &jobs {
-                table.row(r, &mut out[o..o + dim]);
-            }
-            return out;
-        }
-        crate::pool::run(jobs.len(), &|k| {
-            let (r, o) = jobs[k];
-            // SAFETY: each job writes its own `dim` floats of `out`.
-            let dst = unsafe { std::slice::from_raw_parts_mut((base as *mut f32).add(o), dim) };
-            table.row(r, dst);
-        });
+        // For a single token whose rows are all resident, waking the pool
+        // costs more than the reads (58-59 us inline vs 83-91 us on a 6000
+        // host). For cold pages the pool wins (1.6-1.9 vs 5.8-6.9 ms).
+        let parallel = t != 1 || !ngram_inline(&p.table, &rows);
+        p.table.gather(&rows, &mut out, parallel);
         out
     }
 
