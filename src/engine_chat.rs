@@ -826,6 +826,24 @@ impl Engine {
         if spans && skip > first_soft {
             skip = 0;
         }
+        // A state another session of the model kept for the requests waiting with this one,
+        // by the same rule: up to a cut of this prompt it was read to in this prompt's passes.
+        let mut lent: Option<(Arc<crate::prompt_share::State>, usize)> = None;
+        if let Some(g) = sharing.filter(|_| exact) {
+            for st in g.share().states(&self.fingerprint) {
+                let n = crate::snapshot::media_agree(&st.media, &media.marks, common(&st.tokens));
+                let whole = |p: usize| truncatable || p == st.tokens.len();
+                let at = cuts.kept(self, &ids, &st.passes, &st.pass_keys, (n.min(ids.len() - 1), n), &whole);
+                if at > skip.max(lent.as_ref().map_or(0, |l| l.1)) && !(spans && at > first_soft) {
+                    lent = Some((st, at));
+                }
+            }
+        }
+        // A different session may have the entire prompt in memory
+        // while a disk snapshot covers only the system message. Prefer
+        // memory for equal coverage and avoid a directory scan when a
+        // longer prefix cannot help.
+        let in_memory = lent.as_ref().map_or(skip, |l| l.1);
         // A stored snapshot that saves more (when another cache of the directory removed the
         // one found since this one indexed it: from the directory read again).
         let mut stored = None;
@@ -840,7 +858,7 @@ impl Engine {
             } else {
                 1
             };
-            if (ids.len() - 1).saturating_sub(skip) < min_gain {
+            if (ids.len() - 1).saturating_sub(in_memory) < min_gain {
                 break;
             }
             if again {
@@ -859,7 +877,7 @@ impl Engine {
             } else {
                 pc.best(&self.fingerprint, &ids, &media.marks, truncatable)
             };
-            match best.filter(|(_, n)| n.saturating_sub(skip) >= min_gain && !(spans && *n > first_soft)) {
+            match best.filter(|(_, n)| n.saturating_sub(in_memory) >= min_gain && !(spans && *n > first_soft)) {
                 Some((e, n)) if e.path.is_file() => {
                     stored = Some((e.path.clone(), n));
                     break;
@@ -869,21 +887,8 @@ impl Engine {
             }
         }
         self.pcache = pcache;
-        // A state another session of the model kept for the requests waiting with this one,
-        // by the same rule: up to a cut of this prompt it was read to in this prompt's passes.
-        let mut lent: Option<(Arc<crate::prompt_share::State>, usize)> = None;
-        if let Some(g) = sharing.filter(|_| exact && stored.is_none()) {
-            for st in g.share().states(&self.fingerprint) {
-                let n = crate::snapshot::media_agree(&st.media, &media.marks, common(&st.tokens));
-                let whole = |p: usize| truncatable || p == st.tokens.len();
-                let at = cuts.kept(self, &ids, &st.passes, &st.pass_keys, (n.min(ids.len() - 1), n), &whole);
-                if at > skip.max(lent.as_ref().map_or(0, |l| l.1)) && !(spans && at > first_soft) {
-                    lent = Some((st, at));
-                }
-            }
-        }
         let mut restored = 0;
-        if let Some((st, n)) = lent {
+        if let Some((st, n)) = lent.filter(|_| stored.is_none()) {
             self.flush_prompt_cache_logged();
             let t0 = Instant::now();
             match self.read_snapshot_bytes(

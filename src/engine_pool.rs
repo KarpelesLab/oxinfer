@@ -1390,7 +1390,13 @@ mod tests {
     /// (`generate::prompt_row`), and each still gets the reply it gets alone, bit for bit.
     fn burst_matches_alone(dir: &std::path::Path, opts: &EngineOptions, share: u64) {
         let pool = |n: usize| {
-            let mut engine = Engine::load(dir.to_str().unwrap(), opts).unwrap();
+            // Individual runs are the uncached reference. A burst can
+            // publish to disk and to waiting sessions at the same cut.
+            let mut opts = opts.clone();
+            if n == 1 {
+                opts.prompt_cache = None;
+            }
+            let mut engine = Engine::load(dir.to_str().unwrap(), &opts).unwrap();
             engine.config_mut().max_tokens = 8;
             engine.config_mut().logprobs = Some(64);
             let batch = BatchOptions {
@@ -1510,6 +1516,12 @@ mod tests {
         opts.set("device", "cpu").unwrap();
         opts.set("lookup", "0").unwrap();
         opts.prompt_cache = None;
+        burst_matches_alone(&dir, &opts, 1 << 30);
+        // Inkling writes its recurrent state at prompt cuts immediately.
+        // Every follower can see the new disk snapshots, but it should
+        // take the shared state with equal or better coverage.
+        opts.prompt_cache = Some(dir.join("snapshots"));
+        opts.prompt_cache_min_tokens = Some(1);
         burst_matches_alone(&dir, &opts, 1 << 30);
         std::fs::remove_dir_all(&dir).ok();
     }
