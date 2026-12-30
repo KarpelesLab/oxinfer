@@ -1175,11 +1175,9 @@ const NVRTC_CANDIDATES: &[&str] = &[
     "nvrtc64_112_0.dll",
 ];
 
-/// Tiled f32 GEMM: a 256-thread block computes 64 (out rows) x 64 (tokens); per 32-wide K block the
-/// weights are dequantized into shared memory (transposed, `[k][row]`) next to the x tile
-/// (`[k][tok]`), then each thread accumulates a 4x4 register tile with float4 shared loads.
-/// The host pads the token count to a multiple of 64.
-const KERNEL_SRC: &str = r#"
+/// Helpers shared by the initial dense module and the on-demand decode module.
+/// Keep unrelated kernels out of each module's source and disk cache key.
+const CUDA_COMMON: &str = r#"
 // Programmatic dependent launch (`PDL_FUNCS` in `cuda.rs`): PDL_GO lets the grids after this one
 // launch, PDL_WAIT waits until the grids before it have ended and their writes are seen (a kernel
 // marked as taking a programmatic edge calls it before it touches memory). Nothing before 9.0, and
@@ -1191,10 +1189,6 @@ const KERNEL_SRC: &str = r#"
 #define PDL_WAIT()
 #define PDL_GO()
 #endif
-struct Q4W { const unsigned char* q; const unsigned short* s; };
-struct Q8W { const signed char* q; const float* s; };
-struct BfW { const unsigned short* w; };
-
 __device__ __forceinline__ float bf16f(unsigned short u) { return __uint_as_float(((unsigned int)u) << 16); }
 __device__ __forceinline__ float f16f(unsigned short h) {
     unsigned int e = (h >> 10) & 31, m = h & 1023, sign = ((unsigned int)(h & 0x8000)) << 16;
@@ -1202,6 +1196,19 @@ __device__ __forceinline__ float f16f(unsigned short h) {
     if (e == 0) return __uint_as_float(sign | __float_as_uint((float)m * 5.9604644775390625e-8f));
     return __uint_as_float(sign | ((e + 112) << 23) | (m << 13));
 }
+
+__device__ __forceinline__ float warp_sum(float v) { for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o); return v; }
+__device__ __forceinline__ float warp_max(float v) { for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o)); return v; }
+"#;
+
+/// Tiled f32 GEMM: a 256-thread block computes 64 (out rows) x 64 (tokens); per 32-wide K block the
+/// weights are dequantized into shared memory (transposed, `[k][row]`) next to the x tile
+/// (`[k][tok]`), then each thread accumulates a 4x4 register tile with float4 shared loads.
+/// The host pads the token count to a multiple of 64.
+const KERNEL_SRC: &str = r#"
+struct Q4W { const unsigned char* q; const unsigned short* s; };
+struct Q8W { const signed char* q; const float* s; };
+struct BfW { const unsigned short* w; };
 
 // 8 consecutive values (k0 .. k0+8, k0 % 8 == 0) of block b of one row.
 __device__ __forceinline__ void load8(Q4W w, unsigned int n_in, unsigned int row, unsigned int b, unsigned int k0, float* out) {
@@ -1332,8 +1339,6 @@ extern "C" __global__ void conv_bf(const unsigned short* wp, const void* unused,
 }
 
 // ---- normalization statistics and softmax (two passes: mean, then mean squared deviation) ----
-__device__ __forceinline__ float warp_sum(float v) { for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o); return v; }
-__device__ __forceinline__ float warp_max(float v) { for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o)); return v; }
 __device__ __forceinline__ float block_sum256(float v, float* red) {
     red[threadIdx.x] = v;
     __syncthreads();
@@ -2409,7 +2414,11 @@ pub struct CudaBackend {
     cu: std::sync::Arc<Cu>,
     /// The primary context; current per thread, so every entry point makes it current (`bind`).
     ctx: *mut c_void,
-    module: *mut c_void,
+    /// Graph kernels are optional for models with their own device paths.
+    /// A failed compile is cached so successive plan attempts fall back promptly.
+    decode_module: std::sync::OnceLock<Option<usize>>,
+    /// Device where the graph will run, captured before another backend can initialize.
+    integrated: bool,
     /// Expert weights by host address and length: uploaded once, shared by the prefill MoE path
     /// and decode plans, freed with the last [`CacheRefs`] holding them (the model's unload).
     wcache: WCache,
@@ -2509,30 +2518,16 @@ impl CudaBackend {
         )?;
         check(&cu, unsafe { cu.cuCtxSetCurrent(ctx) }, "cuCtxSetCurrent")?;
 
-        // Compile the kernels for this device with NVRTC.
-        // (`DPREFETCH`: the one-token matvecs ask their rows into L2 while they wait for the
-        // kernel before them, on a discrete card only: `decode::pdl_kernels`.)
-        let decode_src = include_str!("cuda_decode.cu");
-        // Tests may take the decode kernels from a file (`dgdn_bench`: no rebuild per edit).
-        #[cfg(test)]
-        let decode_src = &std::env::var("OXINFER_DECODE_CU")
-            .ok()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .unwrap_or_else(|| decode_src.to_string());
+        // Start with dense products, convolutions and their helpers. Models
+        // such as Mistral 5 use these without building any decode graph.
         let module = cached_module_current(
             &cu,
             (major, minor),
-            &format!(
-                "#define DPREFETCH {}\n#define Q4A1_ROWS {}\n{KERNEL_SRC}{decode_src}",
-                (integrated == 0) as u8,
-                decode::q4a1_rows()
-            ),
-            "decode-fast-{sm}",
+            &format!("{CUDA_COMMON}{KERNEL_SRC}"),
+            "dense-fast-{sm}",
             "oxinfer.cu",
             true,
         )?;
-        // The decode kernels that wait for the grids before them (`PDL_WAIT` in `cuda_decode.cu`).
-        pdl_mark(&cu, module, &decode::pdl_kernels(integrated != 0));
         let mut funcs = [std::ptr::null_mut(); 3];
         for (i, fname) in [c"gemm_bf", c"gemm_q8", c"gemm_q4"].iter().enumerate() {
             check(
@@ -2599,7 +2594,8 @@ impl CudaBackend {
         Ok(Self {
             cu,
             ctx,
-            module,
+            decode_module: Default::default(),
+            integrated: integrated != 0,
             wcache: Default::default(),
             gg: gg_cache(),
             packed_seen: Mutex::new(LockedWeights::default()),
@@ -3339,11 +3335,44 @@ impl CudaBackend {
         })
     }
 
-    /// A kernel of the module by name.
+    /// Load the graph module once, even if several models need it at
+    /// the same time. Publish it only after marking programmatic edges.
+    fn decode_module(&self) -> Option<*mut c_void> {
+        self.decode_module
+            .get_or_init(|| {
+                let decode_src = include_str!("cuda_decode.cu");
+                // Tests can take the decode kernels from a file (dgdn_bench).
+                #[cfg(test)]
+                let decode_src = &std::env::var("OXINFER_DECODE_CU")
+                    .ok()
+                    .and_then(|p| std::fs::read_to_string(p).ok())
+                    .unwrap_or_else(|| decode_src.to_string());
+                // Discrete cards prefetch the one-token matvec rows into L2.
+                let src = format!(
+                    "#define DPREFETCH {}\n#define Q4A1_ROWS {}\n{CUDA_COMMON}{decode_src}",
+                    (!self.integrated) as u8,
+                    decode::q4a1_rows()
+                );
+                match self.cached_module(&src, "decode-fast-{sm}", "cuda_decode.cu") {
+                    Ok(module) => {
+                        pdl_mark(&self.cu, module, &decode::pdl_kernels(self.integrated));
+                        Some(module as usize)
+                    }
+                    Err(e) => {
+                        eprintln!("[cuda: decode plans unavailable ({e})]");
+                        None
+                    }
+                }
+            })
+            .map(|m| m as *mut c_void)
+    }
+
+    /// A kernel of the graph module by name.
     fn func(&self, name: &str) -> Option<*mut c_void> {
         let c = CString::new(name).ok()?;
         let mut f = std::ptr::null_mut();
-        (unsafe { self.cu.cuModuleGetFunction(&mut f, self.module, c.as_ptr()) } == 0).then_some(f)
+        let module = self.decode_module()?;
+        (unsafe { self.cu.cuModuleGetFunction(&mut f, module, c.as_ptr()) } == 0).then_some(f)
     }
 
     /// No references yet to the shared cache.
@@ -6214,6 +6243,40 @@ mod tests {
             Err(e) if e.to_string().starts_with("libnvrtc") => None,
             Err(e) => panic!("{e}"),
         }
+    }
+
+    #[test]
+    fn concurrent_decode_load_is_lazy_and_marks_dependencies_before_use() {
+        let Some(be) = backend() else { return };
+        assert!(be.decode_module.get().is_none());
+        let start = std::sync::Barrier::new(4);
+        let load = || {
+            start.wait();
+            assert!(be.bind());
+            let f = be.func("dnorm").expect("decode module");
+            assert!(pdl_func(f));
+            f as usize
+        };
+        std::thread::scope(|s| {
+            let jobs: Vec<_> = (0..4).map(|_| s.spawn(load)).collect();
+            let functions: Vec<_> = jobs.into_iter().map(|j| j.join().unwrap()).collect();
+            assert!(functions.windows(2).all(|p| p[0] == p[1]));
+        });
+    }
+
+    #[test]
+    fn unavailable_decode_module_leaves_dense_products_available() {
+        let Some(be) = backend() else { return };
+        let mut seed = 9;
+        let w = bf16(64 * 128, &mut seed);
+        let x = input(64, 128, &mut seed);
+        let product = || run_matmul(&be, &WeightRef::Bf16(&w), 64, 128, &x, 64);
+        let expected = product();
+        // The dense path never asked for the graph kernels. Simulate
+        // the cached result of a graph module that failed to load.
+        be.decode_module.set(None).unwrap();
+        assert!(be.func("dnorm").is_none());
+        assert_eq!(product(), expected);
     }
 
     #[test]

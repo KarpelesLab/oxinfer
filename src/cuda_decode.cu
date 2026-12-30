@@ -1,4 +1,4 @@
-// Single-token decode kernels (`cuda_decode.rs`), appended to the GEMM source. Ports of the Metal
+// Single-token decode kernels (`cuda_decode.rs`), compiled with CUDA_COMMON. Ports of the Metal
 // decode kernels (`metal_decode.metal`): same arithmetic per op, warps for SIMD-groups.
 // `sp` points at the step's parameters on the device: sp[0] = the token's position.
 

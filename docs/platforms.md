@@ -1551,16 +1551,37 @@ exact head's token).
 
 ## CUDA
 
-**Startup (December 30).** The main CUDA module, including the decode kernels, now uses
-the same on-disk cache as the per-format kernels. The default is
-`~/.cache/oxinfer/kernels/decode-fast-sm120.bin` on an RTX 5080.
+**Startup (December 31).** CUDA loads the dense matrix products and
+convolutions at startup. The first decode or prompt graph loads its own
+module, shared by concurrent requests. Mistral 5 uses the dense kernels
+and its own device paths, so it can skip compiling the graph kernels.
+If the graph module fails to load, CUDA reports the failure once and
+keeps the dense kernels available.
+
+On an RTX 5080 the default cache files are
+`~/.cache/oxinfer/kernels/dense-fast-sm120.bin` and
+`~/.cache/oxinfer/kernels/decode-fast-sm120.bin`.
 `OXINFER_KERNEL_CACHE=DIR` changes the directory and `OXINFER_KERNEL_CACHE=0`
 disables oxinfer's cache. The file name identifies the compute capability and fast
 math. The source must match byte for byte, including the device's prefetch setting
 and the affine Q4 row count. A missing file, a source change or a driver refusal
 leads to a new NVRTC compilation.
 
-On a shared Threadripper 9970X with an RTX 5080 and NVRTC 13.4,
+On a DGX Spark (GB10, CUDA 13.0) with the driver's cache disabled,
+`CudaBackend::new(0)` took 48.38 and 48.49 seconds with the original
+combined module and 0.98 and 1.00 seconds with the dense module alone
+(fresh processes and cache directories, `ci` profile). With cache hits,
+the medians of six runs per build in alternating order were 215 and
+196 ms. These times exclude opening a model. A graph model still pays
+for compiling its graph kernels on the first cache miss.
+
+On Mistral 5 Nano the graph module stayed unloaded through a 4,096-token
+prompt and 16 steps. Every hidden row, final index selection and logit
+matched the combined module byte for byte. On Qwen4-35B-A3B UD-Q4_K_M,
+which uses graphs, the tokens and top 20 log probabilities matched for
+64 greedy steps after 128, 511 and 2,048 prompt tokens.
+
+On December 30, on a shared Threadripper 9970X with an RTX 5080 and NVRTC 13.4,
 `CudaBackend::new(0)` took 838 ms before and 123 ms with a cache hit (medians of
 five fresh processes per build in alternating order, driver's own cache warm).
 These times exclude opening the model. With OmniCoder-9B Q4_K_M, `pf_check`

@@ -3637,6 +3637,9 @@ impl CudaBackend {
                 return None;
             }
         }
+        // Resolve the module before allocating the plan's buffers. A
+        // failed compile leaves the dense CUDA path available.
+        self.decode_module()?;
         // The host layers of a split model, their weights sent to the card at each step
         // (`cuda_card.rs`): prompt plans only, in the arena of the device layers' prompt plan
         // where it lends one ([`crate::gpu::decode::card_pair`]).
