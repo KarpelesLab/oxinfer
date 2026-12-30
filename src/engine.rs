@@ -5526,8 +5526,9 @@ impl Engine {
     /// read again (as the model wrote it when the conversation's text only grows: chat mode,
     /// tools, `keep_reasoning`; else its text without its reasoning), so the reply is the one
     /// of an engine that reads the conversation first. With `prompt_reuse=any` all of the
-    /// cache is kept when the conversation's text only grows. A context that came from elsewhere (a restored snapshot,
-    /// [`Engine::complete`]) is continued as it is: the turn is appended to it as the encoders
+    /// cache is kept when the conversation's text only grows. A restored text chat with its
+    /// messages follows the same rules. With only the context (a snapshot without messages,
+    /// [`Engine::complete`]) the turn is appended to it as the encoders
     /// write a message after a context, with [`ChatConfig::task`], and with
     /// [`ChatConfig::latest_reminder`] before the first message appended to such a context.
     pub fn send(&mut self, user: &str, on_delta: &mut dyn FnMut(&Delta) -> Flow) -> Result<Reply> {
@@ -9135,7 +9136,7 @@ mod tests {
     }
 
     /// A turn appended to a context whose messages the engine does not hold (a restored
-    /// snapshot) is written as DeepSeek's encoders write a message after a `context`: the
+    /// snapshot without messages) is written as DeepSeek's encoders write a message after a `context`: the
     /// configured reminder before the first such message, the configured task in place of the
     /// generation prompt. [`Engine::prompt_text`] / [`Engine::prompt_ids`] give what
     /// [`Engine::send`] feeds, in a session the engine holds too (the whole conversation).
@@ -9156,6 +9157,7 @@ mod tests {
             let mut e = load();
             let r1 = e.send("Hi", &mut quiet).unwrap();
             e.save_session(&snap).unwrap();
+            let legacy = e.shared_snapshot(u64::MAX, None).unwrap().unwrap();
 
             // A session the engine holds: the whole conversation, as `send` then feeds it.
             let text = e.prompt_text("Bye");
@@ -9171,10 +9173,18 @@ mod tests {
             assert_eq!(r.stats.cached_tokens + r.stats.prompt_tokens, ids.len(), "v41 {v41}");
             assert_eq!(e.history[..ids.len()], ids[..], "v41 {v41}");
 
-            // The snapshot in another engine: its messages are not known, the turn is appended.
+            // Explicit text snapshots render the same whole conversation in a new engine.
             let mut a = load();
-            a.config_mut().latest_reminder = Some("Saturday".into());
             a.load_session(&snap).unwrap();
+            assert_eq!(a.prompt_text("Bye"), text, "v41 {v41}");
+            assert_eq!(a.prompt_ids("Bye").unwrap(), ids, "v41 {v41}");
+            a.send("Bye", &mut quiet).unwrap();
+            assert_eq!(a.history[..ids.len()], ids[..], "v41 {v41}");
+
+            // Older files and prompt-cache snapshots have no messages. Preserve
+            // the append-only path, even after a session with known messages.
+            a.config_mut().latest_reminder = Some("Saturday".into());
+            a.load_session_bytes(legacy).unwrap();
             let base = a.history.len();
             let id = |t: &str| a.tok.added_token_to_id(t).unwrap();
             let (eos_id, user_id, assistant_id, think_id) = (id(eos), id(user), id(assistant), id("<think>"));
