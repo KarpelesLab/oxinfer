@@ -542,6 +542,15 @@ struct CachedPrefix<'a> {
     media: &'a [(usize, u64)],
 }
 
+/// A prompt-cache lookup always supplies its own conversation. An
+/// explicit load can restore the text chat or request only its context.
+#[derive(Clone, Copy)]
+enum Restore<'a> {
+    Session,
+    Context,
+    Prefix(CachedPrefix<'a>),
+}
+
 /// Default of [`EngineOptions::prompt_checkpoints`].
 pub const DEFAULT_PROMPT_CHECKPOINTS: usize = 2;
 
@@ -4447,7 +4456,7 @@ impl Engine {
     /// number of tokens restored. The model and options must match.
     pub fn load_session_bytes(&mut self, bytes: Arc<[u8]>) -> Result<usize> {
         let _run = run_lock();
-        self.read_snapshot_bytes(bytes, None)
+        self.read_snapshot_bytes(bytes, Restore::Session)
     }
 
     /// Restores a session written by [`Engine::save_session`] (or a prompt-cache snapshot of
@@ -4457,7 +4466,24 @@ impl Engine {
     /// tokens restored. Remove any active interventions before loading.
     pub fn load_session(&mut self, path: &Path) -> Result<usize> {
         let _run = run_lock();
-        self.read_snapshot(path, None)
+        self.read_snapshot(path, Restore::Session)
+    }
+
+    /// Restores the tokens and decoder state of [`Self::save_session`] without
+    /// the transcript. The next [`Self::send`] appends a turn to the saved
+    /// context, preserving the original system prompt and earlier reasoning
+    /// even if the current chat settings differ. This is the CLI's
+    /// `--load-session` behavior. Use [`Self::load_session`] to let the
+    /// template render a saved text conversation again.
+    pub fn load_session_context(&mut self, path: &Path) -> Result<usize> {
+        let _run = run_lock();
+        self.read_snapshot(path, Restore::Context)
+    }
+
+    /// The in-memory equivalent of [`Self::load_session_context`].
+    pub fn load_session_context_bytes(&mut self, bytes: Arc<[u8]>) -> Result<usize> {
+        let _run = run_lock();
+        self.read_snapshot_bytes(bytes, Restore::Context)
     }
 
     /// Stores the conversation waiting for the prompt cache (see
@@ -4575,7 +4601,7 @@ impl Engine {
     }
 
     /// Replaces the session with a snapshot's (on failure the conversation starts over).
-    fn read_snapshot(&mut self, path: &Path, prefix: Option<CachedPrefix<'_>>) -> Result<usize> {
+    fn read_snapshot(&mut self, path: &Path, restore: Restore<'_>) -> Result<usize> {
         if !self.lm.snapshots() {
             bail!("session snapshots are not supported for this model");
         }
@@ -4583,12 +4609,12 @@ impl Engine {
             bail!("cannot load a session while interventions are active");
         }
         let r = crate::snapshot::SnapReader::open(path)?;
-        self.read_snapshot_from(r, &path.display().to_string(), prefix)
+        self.read_snapshot_from(r, &path.display().to_string(), restore)
     }
 
     /// [`Engine::read_snapshot`] of a state another session of the model kept in memory
     /// ([`crate::prompt_share`]).
-    fn read_snapshot_bytes(&mut self, bytes: Arc<[u8]>, prefix: Option<CachedPrefix<'_>>) -> Result<usize> {
+    fn read_snapshot_bytes(&mut self, bytes: Arc<[u8]>, restore: Restore<'_>) -> Result<usize> {
         if !self.lm.snapshots() {
             bail!("session snapshots are not supported for this model");
         }
@@ -4596,7 +4622,7 @@ impl Engine {
             bail!("cannot load a session while interventions are active");
         }
         let r = crate::snapshot::SnapReader::from_bytes(bytes)?;
-        self.read_snapshot_from(r, "a state kept in memory", prefix)
+        self.read_snapshot_from(r, "a state kept in memory", restore)
     }
 
     /// A shared state is normally consumed whole by requests that asked
@@ -4619,7 +4645,7 @@ impl Engine {
         Ok(Some(bytes))
     }
 
-    fn read_snapshot_from(&mut self, mut r: crate::snapshot::SnapReader, from: &str, prefix: Option<CachedPrefix<'_>>) -> Result<usize> {
+    fn read_snapshot_from(&mut self, mut r: crate::snapshot::SnapReader, from: &str, restore: Restore<'_>) -> Result<usize> {
         if r.meta()["model"].as_str() != Some(self.fingerprint.as_str()) {
             bail!(
                 "{from}: the snapshot is of another model or other options ({})",
@@ -4629,6 +4655,10 @@ impl Engine {
         let n = r.meta()["tokens"].as_u64().context("snapshot: no token count")? as usize;
         // An explicit load always restores the whole file. Only a cache
         // lookup on a truncatable model can discard rows of a longer state.
+        let prefix = match restore {
+            Restore::Prefix(p) => Some(p),
+            Restore::Session | Restore::Context => None,
+        };
         let keep = prefix.map_or(n, |p| p.tokens.len());
         if keep > n || (keep < n && !self.lm.truncatable()) {
             bail!("{from}: cannot reuse {keep} tokens of a {n}-token snapshot");
@@ -4675,7 +4705,7 @@ impl Engine {
             if self.lm.context_len() != n {
                 bail!("snapshot: the state holds {} positions, not {n}", self.lm.context_len());
             }
-            let conversation = if prefix.is_none() {
+            let conversation = if matches!(restore, Restore::Session) {
                 r.meta().get("conversation").cloned()
             } else {
                 None
@@ -9185,6 +9215,11 @@ mod tests {
             // the append-only path, even after a session with known messages.
             a.config_mut().latest_reminder = Some("Saturday".into());
             a.load_session_bytes(legacy).unwrap();
+            assert!(!a.session_known());
+            let appended = a.prompt_ids("Bye").unwrap();
+            a.load_session_context_bytes(std::fs::read(&snap).unwrap().into()).unwrap();
+            assert_eq!(a.prompt_ids("Bye").unwrap(), appended, "v41 {v41}");
+            a.load_session_context(&snap).unwrap();
             let base = a.history.len();
             let id = |t: &str| a.tok.added_token_to_id(t).unwrap();
             let (eos_id, user_id, assistant_id, think_id) = (id(eos), id(user), id(assistant), id("<think>"));
@@ -10379,13 +10414,13 @@ mod tests {
                     media: &[(0, 1)],
                 },
             ] {
-                assert!(b.read_snapshot(&path, Some(prefix)).is_err());
+                assert!(b.read_snapshot(&path, Restore::Prefix(prefix)).is_err());
                 assert_eq!(b.context_len(), 0);
             }
             let mut bytes = std::fs::read(&path).unwrap();
             let i = bytes.len() / 2;
             bytes[i] ^= 1;
-            assert!(b.read_snapshot_bytes(bytes.into(), None).is_err());
+            assert!(b.read_snapshot_bytes(bytes.into(), Restore::Session).is_err());
             assert_eq!(b.context_len(), 0);
             std::fs::remove_dir_all(&dir).ok();
         }

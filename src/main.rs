@@ -2476,7 +2476,10 @@ fn run_session(args: &Args) -> Result<()> {
     let loaded = match &args.load_session {
         Some(p) => {
             let t = Instant::now();
-            let n = e.load_session(p)?;
+            // The command promises to append to the saved context. Rendering
+            // older messages here would substitute this invocation's system
+            // prompt and move a new reminder before the original user turn.
+            let n = e.load_session_context(p)?;
             eprintln!("[restored {n} tokens from {} in {:.3}s]", p.display(), t.elapsed().as_secs_f64());
             true
         }

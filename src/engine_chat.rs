@@ -1017,7 +1017,7 @@ impl Engine {
             let t0 = Instant::now();
             match self.read_snapshot_bytes(
                 st.bytes.clone(),
-                Some(CachedPrefix {
+                Restore::Prefix(CachedPrefix {
                     tokens: &ids[..n],
                     media: &media.marks,
                 }),
@@ -1047,7 +1047,7 @@ impl Engine {
             let t0 = Instant::now();
             match self.read_snapshot(
                 &path,
-                Some(CachedPrefix {
+                Restore::Prefix(CachedPrefix {
                     tokens: &ids[..n],
                     media: &media.marks,
                 }),
