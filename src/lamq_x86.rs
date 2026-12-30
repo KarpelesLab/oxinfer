@@ -2,38 +2,43 @@
 //! and share it across the input rows, keeping eight sums per token.
 #![allow(unsafe_op_in_unsafe_fn)]
 
-use super::{GgmlType, Job, is_trellis, table_len};
+use super::{GgmlType, Job, table_len};
 use std::arch::x86_64::*;
 
+#[inline]
+fn enabled(kind: GgmlType, n: usize) -> bool {
+    crate::kernels::simd::avx2() && n.is_multiple_of(32) && kind.row_bytes(n) >= 8
+}
+
 /// Process rows `r0..r1` of a job if its kernel applies. Trellises use
-/// AVX2. Lloyd-Max codes need AVX-512F for the in-register lookup.
+/// AVX2. Lloyd-Max codes use AVX-512F where available.
 ///
 /// # Safety
 /// As `run_jobs`. `scales` and `table` belong to the job's matrix.
 pub(super) unsafe fn run(job: &Job, scales: &[f32], table: &[f32], r0: usize, r1: usize) -> bool {
     let kind = job.m.kind;
-    let enabled = if is_trellis(kind) {
-        crate::kernels::simd::avx2()
-    } else {
-        crate::kernels::simd::avx512()
-    };
-    if !enabled || !job.m.n_in.is_multiple_of(32) || job.m.row_bytes() < 8 || job.t == 0 {
+    if !enabled(kind, job.m.n_in) || job.t == 0 {
         return false;
     }
     assert!(table.len() >= table_len(kind));
+    let wide = crate::kernels::simd::avx512();
     let run = |c0, c1, r0, r1| {
         use GgmlType::*;
         macro_rules! go {
             ($tc:literal) => {
                 match kind {
-                    LM4 => rows::<4, $tc>(job, scales, table, c0, r0, r1),
-                    LM5 => rows::<5, $tc>(job, scales, table, c0, r0, r1),
-                    LM6 => rows::<6, $tc>(job, scales, table, c0, r0, r1),
-                    LM8 => rows::<8, $tc>(job, scales, table, c0, r0, r1),
-                    RTR1 => trellis::<1, $tc>(job, scales, table, c0, r0, r1),
-                    RTR2 => trellis::<2, $tc>(job, scales, table, c0, r0, r1),
-                    RTR3 => trellis::<3, $tc>(job, scales, table, c0, r0, r1),
-                    RTR4 => trellis::<4, $tc>(job, scales, table, c0, r0, r1),
+                    LM4 if wide => rows16::<4, $tc>(job, scales, table, c0, r0, r1),
+                    LM5 if wide => rows16::<5, $tc>(job, scales, table, c0, r0, r1),
+                    LM6 if wide => rows16::<6, $tc>(job, scales, table, c0, r0, r1),
+                    LM8 if wide => rows16::<8, $tc>(job, scales, table, c0, r0, r1),
+                    LM4 => rows8::<4, false, $tc>(job, scales, table, c0, r0, r1),
+                    LM5 => rows8::<5, false, $tc>(job, scales, table, c0, r0, r1),
+                    LM6 => rows8::<6, false, $tc>(job, scales, table, c0, r0, r1),
+                    LM8 => rows8::<8, false, $tc>(job, scales, table, c0, r0, r1),
+                    RTR1 => rows8::<1, true, $tc>(job, scales, table, c0, r0, r1),
+                    RTR2 => rows8::<2, true, $tc>(job, scales, table, c0, r0, r1),
+                    RTR3 => rows8::<3, true, $tc>(job, scales, table, c0, r0, r1),
+                    RTR4 => rows8::<4, true, $tc>(job, scales, table, c0, r0, r1),
                     _ => unreachable!(),
                 }
             };
@@ -52,12 +57,77 @@ pub(super) unsafe fn run(job: &Job, scales: &[f32], table: &[f32], r0: usize, r1
     true
 }
 
-/// The 4,096-entry trellis table fits in L1. Load eight entries with
-/// independent scalar indices, then multiply by eight inputs at once.
-/// Specializing on K keeps each window shift constant. This beats a
-/// 16-lane gather on the tested CPU, including for a single token.
+#[inline(always)]
+unsafe fn lookup8<const K: usize, const TR: bool>(src: &[u8], g: usize, table: &[f32]) -> __m256 {
+    let p = table.as_ptr();
+    if TR {
+        // The codes run backwards. The highest window ends at
+        // bit 7*K+12 (at most 40). read8 zero-fills at the row end.
+        let bits = read8(src, src.len() - (g + 1) * K);
+        let get = |i: usize| *p.add(((bits >> (i * K)) & 4095) as usize);
+        return _mm256_setr_ps(get(7), get(6), get(5), get(4), get(3), get(2), get(1), get(0));
+    }
+    if K == 6 {
+        // Two overlapping four-byte loads cover exactly six bytes.
+        let at = src.as_ptr().add(6 * g);
+        let lo = at.cast::<u32>().read_unaligned();
+        let hi = at.add(2).cast::<u32>().read_unaligned();
+        let get = |v: u32, i: usize| *p.add(((v >> i) & 63) as usize);
+        return _mm256_setr_ps(
+            get(lo, 0),
+            get(lo, 6),
+            get(lo, 12),
+            get(lo, 18),
+            get(hi, 8),
+            get(hi, 14),
+            get(hi, 20),
+            get(hi, 26),
+        );
+    }
+    if K == 8 {
+        let at = src.as_ptr().add(8 * g);
+        let get = |i: usize| *p.add(*at.add(i) as usize);
+        return _mm256_setr_ps(get(0), get(1), get(2), get(3), get(4), get(5), get(6), get(7));
+    }
+    let bits = read8(src, g * K);
+    // LM4 and LM5 fit in two and four registers respectively. The
+    // low three bits select a level and bits 3 and 4 select a register.
+    let ix = if K == 4 {
+        _mm256_srlv_epi32(_mm256_set1_epi32(bits as i32), _mm256_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28))
+    } else {
+        let lo = bits as i32;
+        let hi = (bits >> 20) as i32;
+        _mm256_srlv_epi32(
+            _mm256_setr_epi32(lo, lo, lo, lo, hi, hi, hi, hi),
+            _mm256_setr_epi32(0, 5, 10, 15, 0, 5, 10, 15),
+        )
+    };
+    let bit3 = _mm256_castsi256_ps(_mm256_slli_epi32::<28>(ix));
+    let half = |i: usize| {
+        _mm256_blendv_ps(
+            _mm256_permutevar8x32_ps(_mm256_loadu_ps(p.add(i)), ix),
+            _mm256_permutevar8x32_ps(_mm256_loadu_ps(p.add(i + 8)), ix),
+            bit3,
+        )
+    };
+    if K == 4 {
+        half(0)
+    } else {
+        _mm256_blendv_ps(half(0), half(16), _mm256_castsi256_ps(_mm256_slli_epi32::<27>(ix)))
+    }
+}
+
+/// Build an AVX2 vector per input group. For the 4096-entry
+/// trellis, independent loads avoid the cost of vector gathers.
 #[target_feature(enable = "avx2")]
-unsafe fn trellis<const K: usize, const TC: usize>(job: &Job, scales: &[f32], table: &[f32], c0: usize, r0: usize, r1: usize) {
+unsafe fn rows8<const K: usize, const TR: bool, const TC: usize>(
+    job: &Job,
+    scales: &[f32],
+    table: &[f32],
+    c0: usize,
+    r0: usize,
+    r1: usize,
+) {
     let n = job.m.n_in;
     let groups = n / 8;
     let rb = groups * K;
@@ -66,13 +136,7 @@ unsafe fn trellis<const K: usize, const TC: usize>(job: &Job, scales: &[f32], ta
         let src = &job.m.data[r * rb..(r + 1) * rb];
         let mut sums = [_mm256_setzero_ps(); TC];
         for g in 0..groups {
-            // The codes run backwards. The highest window ends at
-            // bit 7*K+12 (at most 40). read8 zero-fills at the row end.
-            let start = (groups - g - 1) * K;
-            let bits = read8(src, start);
-            let p = table.as_ptr();
-            let get = |i: usize| *p.add(((bits >> (i * K)) & 4095) as usize);
-            let w = _mm256_setr_ps(get(7), get(6), get(5), get(4), get(3), get(2), get(1), get(0));
+            let w = lookup8::<K, TR>(src, g, table);
             for (j, a) in sums.iter_mut().enumerate() {
                 let x = _mm256_loadu_ps(job.x.as_ptr().add((c0 + j) * n + 8 * g));
                 *a = _mm256_add_ps(*a, _mm256_mul_ps(w, x));
@@ -85,7 +149,7 @@ unsafe fn trellis<const K: usize, const TC: usize>(job: &Job, scales: &[f32], ta
 }
 
 #[target_feature(enable = "avx2,avx512f")]
-unsafe fn rows<const K: usize, const TC: usize>(job: &Job, scales: &[f32], table: &[f32], c0: usize, r0: usize, r1: usize) {
+unsafe fn rows16<const K: usize, const TC: usize>(job: &Job, scales: &[f32], table: &[f32], c0: usize, r0: usize, r1: usize) {
     let n = job.m.n_in;
     let groups = n / 16;
     let rb = groups * 2 * K;
@@ -168,6 +232,60 @@ unsafe fn reduce(a: __m256, one: bool) -> f32 {
     if one { super::sum_lanes(v) } else { v.iter().sum() }
 }
 
+/// Expand a packed row directly to scaled floats for the prompt GEMM
+/// and token embedding lookup with the same decoders as the dot products.
+pub(super) fn decode(kind: GgmlType, src: &[u8], scale: f32, table: &[f32], y: &mut [f32]) -> bool {
+    let n = y.len();
+    if !enabled(kind, n) {
+        return false;
+    }
+    let wide = crate::kernels::simd::avx512();
+    let src = &src[..kind.row_bytes(n)];
+    assert!(table.len() >= table_len(kind));
+    use GgmlType::*;
+    // SAFETY: enabled checks the instruction set, minimum row length
+    // and whole groups. src contains all codes for y, and each masked
+    // index is below the table length checked above.
+    unsafe {
+        match kind {
+            LM4 if wide => decode_lm::<4>(src, scale, table, y),
+            LM5 if wide => decode_lm::<5>(src, scale, table, y),
+            LM6 if wide => decode_lm::<6>(src, scale, table, y),
+            LM8 if wide => decode_lm::<8>(src, scale, table, y),
+            LM4 => decode8::<4, false>(src, scale, table, y),
+            LM5 => decode8::<5, false>(src, scale, table, y),
+            LM6 => decode8::<6, false>(src, scale, table, y),
+            LM8 => decode8::<8, false>(src, scale, table, y),
+            RTR1 => decode8::<1, true>(src, scale, table, y),
+            RTR2 => decode8::<2, true>(src, scale, table, y),
+            RTR3 => decode8::<3, true>(src, scale, table, y),
+            RTR4 => decode8::<4, true>(src, scale, table, y),
+            _ => return false,
+        }
+    }
+    true
+}
+
+#[target_feature(enable = "avx2,avx512f")]
+unsafe fn decode_lm<const K: usize>(src: &[u8], scale: f32, table: &[f32], y: &mut [f32]) {
+    let sc = _mm512_set1_ps(scale);
+    for g in 0..y.len() / 16 {
+        let ix = indices16::<K>(src, g * 2 * K);
+        let w = lookup::<K>(table.as_ptr(), ix);
+        _mm512_storeu_ps(y.as_mut_ptr().add(g * 16), _mm512_mul_ps(w, sc));
+    }
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn decode8<const K: usize, const TR: bool>(src: &[u8], scale: f32, table: &[f32], y: &mut [f32]) {
+    let sc = _mm256_set1_ps(scale);
+    let groups = y.len() / 8;
+    for g in 0..groups {
+        let w = lookup8::<K, TR>(src, g, table);
+        _mm256_storeu_ps(y.as_mut_ptr().add(g * 8), _mm256_mul_ps(w, sc));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{decode_table, dot_row, matrix};
@@ -194,6 +312,19 @@ mod tests {
                 let table: Vec<_> = (0..table_len(kind)).map(|_| (next() % 2001) as f32 * 0.001 - 1.0).collect();
                 let scales: Vec<_> = (0..rows).map(|r| r as f32 * 0.131 - 0.5).collect();
                 let m = matrix(kind, codes.into(), &scales, &table, rows, n).unwrap();
+                let mut got = vec![0f32; n];
+                let mut want = vec![0f32; n];
+                for (r, &scale) in scales.iter().enumerate() {
+                    let row = m.row(r);
+                    let used = decode(kind, row, scale, &table, &mut got);
+                    assert_eq!(used, crate::kernels::simd::avx2() && rb >= 8);
+                    if used {
+                        decode_table(kind, row, &table, &mut want);
+                        for (a, b) in got.iter().zip(&want) {
+                            assert_eq!(a.to_bits(), (b * scale).to_bits(), "{kind}, width {n}, row {r}");
+                        }
+                    }
+                }
                 let x: Vec<_> = (0..25 * n).map(|_| (next() % 2001) as f32 * 0.001 - 1.0).collect();
                 for (t, independent) in (1..=9).chain([15, 16, 17, 25]).flat_map(|t| [(t, false), (t, true)]) {
                     // At this width the tiler handles nine tokens as
@@ -213,12 +344,8 @@ mod tests {
                     };
                     // SAFETY: output covers all rows, x has at least t inputs.
                     let used = unsafe { run(&job, &scales, &table, 1, rows) };
-                    let simd = if is_trellis(kind) {
-                        crate::kernels::simd::avx2()
-                    } else {
-                        crate::kernels::simd::avx512()
-                    };
-                    assert_eq!(used, rb >= 8 && simd);
+                    let expected = crate::kernels::simd::avx2() && rb >= 8;
+                    assert_eq!(used, expected);
                     if !used {
                         continue;
                     }

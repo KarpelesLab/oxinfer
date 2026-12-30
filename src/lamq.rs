@@ -439,6 +439,10 @@ fn sum_lanes(acc: [f32; 8]) -> f32 {
 /// Decodes one row of a LookAtMyQuant matrix: `table[index] * scale` per weight (still in the
 /// rotated basis), as the reference's `decode_trellis` / `decode_lm` compute it in f32.
 pub(crate) fn decode_row(kind: GgmlType, src: &[u8], scale: f32, table: &[f32], out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if x86::decode(kind, src, scale, table, out) {
+        return;
+    }
     decode_table(kind, src, table, out);
     out.iter_mut().for_each(|v| *v *= scale);
 }

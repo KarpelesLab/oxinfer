@@ -143,8 +143,15 @@ eight 12-bit indices with constant shifts, reads the table with independent
 loads and multiplies by eight inputs at a time with AVX2. This applies to
 one-token and batched passes. When a routed expert receives more than eight
 tokens, the CPU processes them in groups and reuses its packed weights from
-cache. The same grouping applies to the AVX-512F Lloyd-Max kernels. A tail
-of one token keeps the prompt's reduction order.
+cache. Lloyd-Max codes use the same grouping. A tail of one token keeps
+the prompt's reduction order.
+
+The Lloyd-Max kernels handle 16 weights at a time with AVX-512F and
+eight with AVX2. On AVX2, the 16 or 32 values of LM4 and LM5 fit in
+vector registers. LM6 and LM8 use independent table loads. Long dense
+projections and embedding lookups use the same decoders to expand a
+packed row directly to scaled floats. The portable implementation
+still handles widths that do not form whole groups and CPUs without AVX2.
 
 On the 10.6 GB split pack with the stock router and a 256 MiB host cache,
 the median prompt rate rose from 41.4 to 46.0 tokens/s and decoding from
