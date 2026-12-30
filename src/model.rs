@@ -791,6 +791,7 @@ fn fp4_blocks<const P: usize, const S: usize, const B: usize>(
 /// Split the 2N bytes holding adjacent E2M1 pairs into ggml's 2N bytes
 /// holding the first half in the low nibbles and the second half in the
 /// high ones. The two codes from each input byte stay adjacent in memory.
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
 #[inline(always)]
 fn fp4_codes<const N: usize>(p: &[u8], out: &mut [u8]) {
     for i in 0..N {
@@ -804,7 +805,21 @@ fn fp4_codes<const N: usize>(p: &[u8], out: &mut [u8]) {
 pub(crate) fn mxfp4_repack(packed: &[u8], sc: &[u8], out: &mut [u8]) {
     fp4_blocks::<16, 1, 17>(packed, sc, out, |p, s, o| {
         o[0] = s[0];
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
         fp4_codes::<8>(p, &mut o[1..]);
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        {
+            use std::arch::aarch64::*;
+            // SAFETY: the two halves of p hold eight bytes each and the
+            // 16-byte result fits immediately after the scale.
+            unsafe {
+                let a = vld1_u8(p.as_ptr());
+                let b = vld1_u8(p.as_ptr().add(8));
+                let lo = vorr_u8(vand_u8(a, vdup_n_u8(15)), vshl_n_u8::<4>(b));
+                let hi = vorr_u8(vand_u8(b, vdup_n_u8(240)), vshr_n_u8::<4>(a));
+                vst1q_u8(o.as_mut_ptr().add(1), vcombine_u8(vzip1_u8(lo, hi), vzip2_u8(lo, hi)));
+            }
+        }
     });
 }
 
@@ -901,8 +916,27 @@ pub(crate) fn nvfp4_blocks(packed: &[u8], sc: &[u8], factor: f32, n_out: usize, 
 pub(crate) fn nvfp4_repack(packed: &[u8], sc: &[u8], out: &mut [u8]) {
     fp4_blocks::<32, 4, 36>(packed, sc, out, |p, s, o| {
         o[..4].copy_from_slice(&s.map(|x| x & 0x7f));
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
         for i in 0..4 {
             fp4_codes::<4>(&p[8 * i..], &mut o[4 + 8 * i..]);
+        }
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        {
+            use std::arch::aarch64::*;
+            // Unzip the four groups of eight bytes into two vectors of
+            // four-byte halves, then interleave the low and high codes.
+            // SAFETY: the fixed arrays hold 32 input bytes and 32 bytes
+            // after o's four scales. The byte loads need no alignment.
+            unsafe {
+                let x = vreinterpretq_u32_u8(vld1q_u8(p.as_ptr()));
+                let y = vreinterpretq_u32_u8(vld1q_u8(p.as_ptr().add(16)));
+                let a = vreinterpretq_u8_u32(vuzp1q_u32(x, y));
+                let b = vreinterpretq_u8_u32(vuzp2q_u32(x, y));
+                let lo = vorrq_u8(vandq_u8(a, vdupq_n_u8(15)), vshlq_n_u8::<4>(b));
+                let hi = vorrq_u8(vandq_u8(b, vdupq_n_u8(240)), vshrq_n_u8::<4>(a));
+                vst1q_u8(o.as_mut_ptr().add(4), vzip1q_u8(lo, hi));
+                vst1q_u8(o.as_mut_ptr().add(20), vzip2q_u8(lo, hi));
+            }
         }
     });
 }
@@ -5388,13 +5422,15 @@ mod tests {
                         })
                         .collect()
                 };
-                let p = bytes(blocks * codes);
-                let s = bytes(blocks * scales);
-                let mut out = vec![0; p.len() + s.len()];
+                // Cold expert entries need not start on word boundaries.
+                let p = &bytes(1 + blocks * codes)[1..];
+                let s = &bytes(3 + blocks * scales)[3..];
+                let mut storage = vec![0xa5; 1 + p.len() + s.len() + 1];
+                let out = &mut storage[1..1 + p.len() + s.len()];
                 if nv {
-                    nvfp4_repack(&p, &s, &mut out);
+                    nvfp4_repack(p, s, out);
                 } else {
-                    mxfp4_repack(&p, &s, &mut out);
+                    mxfp4_repack(p, s, out);
                 }
                 let half = codes / scales;
                 for (b, o) in out.chunks_exact(codes + scales).enumerate() {
@@ -5407,6 +5443,8 @@ mod tests {
                         }
                     }
                 }
+                assert_eq!(storage[0], 0xa5);
+                assert_eq!(*storage.last().unwrap(), 0xa5);
             }
         }
     }
