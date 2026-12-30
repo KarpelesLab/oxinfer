@@ -1464,6 +1464,16 @@ grows.
   A separate `mistral5_check --long` run in 513-token chunks matched
   all 4,631 prompt hidden rows, final index selections and 13 logit
   rows byte for byte.
+- **Routing a step on Metal.** Each SIMD lane keeps one winning expert.
+  The lanes rank their IDs in parallel to restore file order, retaining
+  the order in which the weights are summed. For Nano's 768-column
+  MXFP4 projection, a lane reads one block of inputs for four output rows.
+
+  On the same M3 Ultra, Nano's median decode rates rose from 50.3 to
+  52.2 tokens/s after 19 tokens, 50.2 to 51.8 after 128, 49.3 to 50.7
+  after 512 and 46.7 to 48.3 after 4,096. Each build ran twice in
+  opposite orders with the same settings as above. All 96 greedy IDs
+  and top-five log probabilities after each prompt matched bit for bit.
 - **Kept in memory whole, not streamed.** The release (63.3 GB) is more than 60% of 96
   GiB, where the general rule streams a checkpoint (8.3 GB resident, the experts read on
   demand through a 63 GB page cache). A device does not read streamed experts: their pages

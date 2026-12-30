@@ -1526,7 +1526,11 @@ mod tests {
             let w: Vec<f32> = (0..ne * h).map(|_| lcg(s)).collect();
             // (Biases that decide some choices, and equal scores to break by index.)
             let mut bias = rnd(ne, 0.2, s);
-            bias[ne / 2] = bias[ne / 3];
+            // The first row has more equal winners than slots. Exercise
+            // ties across lanes and between entries in the same lane.
+            for b in bias.iter_mut().step_by((ne / (k + 1)).max(1)) {
+                *b = 0.3;
+            }
             let bc = b.consts(&bias);
             let wr = b.consts(&w);
             let eng = b
@@ -1549,7 +1553,8 @@ mod tests {
                     },
                 ])
                 .unwrap();
-            let xs = rnd(RMAX * h, 0.5, s);
+            let mut xs = rnd(RMAX * h, 0.5, s);
+            xs[..h].fill(0.0);
             let logits = rows_alone(&eng, &[(x, h, &xs)], (lg, ne), "router");
             let mut want = vec![0f32; RMAX * ne];
             crate::moe::router_logits(&w[..ne * h], &xs, h, RMAX, &mut want);

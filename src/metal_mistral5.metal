@@ -122,11 +122,10 @@ kernel void m5_router(device const float* w [[buffer(0)]], device const float* x
 // `scale`. To `sel`: the `k` ids in ascending order, then their weights. One SIMD-group a
 // token, lane l holding experts l, l + 32, ...
 struct M5Route { uint ne; uint k; uint ls; uint ss; float scale; uint on_logits; uint _p0; uint _p1; };
-kernel void m5_route(device const float* logits [[buffer(0)]], device const float* bias [[buffer(1)]], device uint* sel [[buffer(2)]],
-                     constant M5Route& p [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]],
-                     uint lane [[thread_index_in_simdgroup]]) {
+template <uint PER>
+inline void m5_route_body(device const float* logits, device const float* bias, device uint* sel,
+                          constant M5Route& p, uint2 tg, uint lane) {
 #pragma clang fp contract(off)
-    const uint PER = 32;
     device const float* lg = logits + (ulong)tg.y * p.ls;
     float sc[PER], v[PER];
     for (uint i = 0; i < PER; i++) {
@@ -134,43 +133,50 @@ kernel void m5_route(device const float* logits [[buffer(0)]], device const floa
         bool ok = e < p.ne;
         float l = ok ? lg[e] : 0.f;
         sc[i] = 1.0f / (1.0f + precise::exp(-l));
-        v[i] = ok ? (p.on_logits != 0 ? l : sc[i]) + bias[e] : -INFINITY;
+        float score = ok ? (p.on_logits != 0 ? l : sc[i]) + bias[e] : 0.f;
+        // Reserve -infinity for masked entries. Even a nonfinite score
+        // must never let an invalid index through to an expert's table.
+        v[i] = ok ? (score > -INFINITY ? score : -FLT_MAX) : -INFINITY;
     }
-    uint chosen[16];
-    float cs[16];
-    for (uint j = 0; j < 16; j++) { chosen[j] = 0; cs[j] = 0.f; }
+    // Keep the j-th winner in lane j. Every lane adds the weights in
+    // selection order, then finds its own rank in file order.
+    uint chosen = 0xffffffffu;
+    float weight = 0.f, tot = 0.f;
     for (uint j = 0; j < p.k; j++) {
         // This lane's best (the lowest index among equals), then the SIMD-group's.
         float b = -INFINITY;
-        uint bi = 0xffffffffu, bs = 0;
+        uint bi = 0xffffffffu;
         for (uint i = 0; i < PER; i++)
-            if (v[i] > b) { b = v[i]; bi = lane + 32 * i; bs = i; }
+            if (v[i] > b) { b = v[i]; bi = lane + 32 * i; }
         float m = simd_max(b);
         uint idx = simd_min(b == m ? bi : 0xffffffffu);
-        if (bi == idx) v[bs] = -INFINITY;
-        chosen[j] = idx;
         float s = 0.f;
-        for (uint i = 0; i < PER; i++) s = (lane + 32 * i == idx) ? sc[i] : s;
-        cs[j] = simd_sum(s);
+        for (uint i = 0; i < PER; i++) {
+            if (lane + 32 * i == idx) {
+                v[i] = -INFINITY;
+                s = sc[i];
+            }
+        }
+        s = simd_sum(s);
+        if (lane == j) {
+            chosen = idx;
+            weight = s;
+        }
+        tot += s;
     }
-    if (lane != 0) return;
-    float t = 0.f;
-    for (uint j = 0; j < p.k; j++) t += cs[j];
-    for (uint j = 0; j < p.k; j++) cs[j] = cs[j] / t * p.scale;
-    // In the order of the file, as the host adds a token's experts.
-    for (uint j = 1; j < p.k; j++) {
-        uint e = chosen[j];
-        float w = cs[j];
-        uint i = j;
-        while (i > 0 && chosen[i - 1] > e) { chosen[i] = chosen[i - 1]; cs[i] = cs[i - 1]; i--; }
-        chosen[i] = e;
-        cs[i] = w;
-    }
+    uint slot = 0;
+    for (uint j = 0; j < p.k; j++) slot += uint(simd_broadcast(chosen, j) < chosen);
+    if (lane >= p.k) return;
     device uint* o = sel + (ulong)tg.y * p.ss;
-    for (uint j = 0; j < p.k; j++) {
-        o[j] = chosen[j];
-        o[p.k + j] = as_type<uint>(cs[j]);
-    }
+    o[slot] = chosen;
+    o[p.k + slot] = as_type<uint>(weight / tot * p.scale);
+}
+
+kernel void m5_route(device const float* logits [[buffer(0)]], device const float* bias [[buffer(1)]], device uint* sel [[buffer(2)]],
+                     constant M5Route& p [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]],
+                     uint lane [[thread_index_in_simdgroup]]) {
+    if (p.ne <= 512) m5_route_body<16>(logits, bias, sel, p, tg, lane);
+    else m5_route_body<32>(logits, bias, sel, p, tg, lane);
 }
 
 // ---- The routed experts of a release where the file stores them: MXFP4, two E2M1 codes a
@@ -184,32 +190,34 @@ kernel void m5_route(device const float* logits [[buffer(0)]], device const floa
 // adds a row's blocks of 32 values l, l + 32, ..., and the lanes' sums are added. `mxfp4_h[b]`
 // is byte b's two values as halves (doubled, the scale halved: ggml's table).
 struct M5Xp { uint n_out; uint n_in; uint xs; uint xrs; uint yrs; uint ss; float clamp; float inv; uint act; uint nr; uint _p1; uint _p2; };
-kernel void m5_xp(device const uchar* base [[buffer(0)]], device const ulong* tab [[buffer(1)]], device const float* x [[buffer(2)]],
-                  device float* y [[buffer(3)]], device const uint* sel [[buffer(4)]], constant M5Xp& p [[buffer(5)]],
-                  device const uchar* base1 [[buffer(6)]],
-                  uint3 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+template <uint ROWS, uint BLOCKS>
+inline void m5_xp_rows(device const uchar* codes, device const uchar* scales, device const float4* xv, device float* y,
+                       constant M5Xp& p, uint group, uint lane) {
 #pragma clang fp contract(off)
-    uint slot = tg.y;
-    ulong row = tg.z;
-    uint e = sel[row * p.ss + slot];
-    device const float4* xv = (device const float4*)(x + row * p.xrs + (ulong)slot * p.xs);
-    uint nb = p.n_in / 32;
-    for (uint j = 0; j < p.nr; j++) {
-        uint r = tg.x * p.nr + j;
+    uint nr = ROWS != 0 ? ROWS : p.nr;
+    uint nb = BLOCKS != 0 ? BLOCKS : p.n_in / 32;
+    // At most one 32-value block per lane. Read its input once
+    // across all four rows, including a partial last group.
+    float4 x[8];
+    if (ROWS == 4 && lane < nb)
+        for (uint i = 0; i < 8; i++) x[i] = xv[8 * lane + i];
+    for (uint j = 0; j < nr; j++) {
+        uint r = group * nr + j;
         bool ok = r < p.n_out;
         float acc = 0.f;
         if (ok) {
-            const ulong tc = tab[2 * e], ts = tab[2 * e + 1], low = 0x7fffffffffffffffUL;
-            device const uchar* C = ((tc >> 63) != 0 ? base1 : base) + (tc & low) + (ulong)r * (p.n_in / 2);
-            device const uchar* S = ((ts >> 63) != 0 ? base1 : base) + (ts & low) + (ulong)r * (p.n_in / 32);
+            device const uchar* C = codes + (ulong)r * (p.n_in / 2);
+            device const uchar* S = scales + (ulong)r * nb;
             for (uint c = lane; c < nb; c += 32) {
                 uint e8 = S[c];
                 float d = e8 < 2 ? as_type<float>(0x00200000u << e8) : as_type<float>((e8 - 1) << 23);
                 float4 s = 0.f, t = 0.f;
                 for (uint i = 0; i < 4; i++) {
                     uchar4 b = uchar4(*(device const packed_uchar4*)(C + 16 * c + 4 * i));
-                    s = fma(float4(as_type<half4>(uint2(mxfp4_h[b.x], mxfp4_h[b.y]))), xv[8 * c + 2 * i], s);
-                    t = fma(float4(as_type<half4>(uint2(mxfp4_h[b.z], mxfp4_h[b.w]))), xv[8 * c + 2 * i + 1], t);
+                    float4 a0 = ROWS == 4 ? x[2 * i] : xv[8 * c + 2 * i];
+                    float4 a1 = ROWS == 4 ? x[2 * i + 1] : xv[8 * c + 2 * i + 1];
+                    s = fma(float4(as_type<half4>(uint2(mxfp4_h[b.x], mxfp4_h[b.y]))), a0, s);
+                    t = fma(float4(as_type<half4>(uint2(mxfp4_h[b.z], mxfp4_h[b.w]))), a1, t);
                 }
                 s += t;
                 acc += d * ((s.x + s.y) + (s.z + s.w));
@@ -220,8 +228,26 @@ kernel void m5_xp(device const uchar* base [[buffer(0)]], device const ulong* ta
             float q = p.clamp * precise::tanh(max(acc, 0.f) * p.inv);
             acc = q * q;
         }
-        if (ok && lane == 0) y[row * p.yrs + (ulong)slot * p.n_out + r] = acc;
+        if (ok && lane == 0) y[r] = acc;
     }
+}
+
+kernel void m5_xp(device const uchar* base [[buffer(0)]], device const ulong* tab [[buffer(1)]], device const float* x [[buffer(2)]],
+                  device float* y [[buffer(3)]], device const uint* sel [[buffer(4)]], constant M5Xp& p [[buffer(5)]],
+                  device const uchar* base1 [[buffer(6)]],
+                  uint3 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+#pragma clang fp contract(off)
+    uint slot = tg.y;
+    ulong row = tg.z;
+    uint e = sel[row * p.ss + slot];
+    device const float4* xv = (device const float4*)(x + row * p.xrs + (ulong)slot * p.xs);
+    const ulong tc = tab[2 * e], ts = tab[2 * e + 1], low = 0x7fffffffffffffffUL;
+    device const uchar* codes = ((tc >> 63) != 0 ? base1 : base) + (tc & low);
+    device const uchar* scales = ((ts >> 63) != 0 ? base1 : base) + (ts & low);
+    y += row * p.yrs + (ulong)slot * p.n_out;
+    if (p.nr == 4 && p.n_in <= 1024) m5_xp_rows<4, 0>(codes, scales, xv, y, p, tg.x, lane);
+    else if (p.nr == 1 && p.n_in == 4096) m5_xp_rows<1, 128>(codes, scales, xv, y, p, tg.x, lane);
+    else m5_xp_rows<0, 0>(codes, scales, xv, y, p, tg.x, lane);
 }
 
 // ---- The same products for the many tokens of a prompt's pass, an expert read once for up to
