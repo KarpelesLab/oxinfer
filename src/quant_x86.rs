@@ -2,7 +2,8 @@
 //! define the scale, rounding, and choice of the signed maximum for Q4.
 #![allow(unsafe_op_in_unsafe_fn)]
 
-use super::{QBLOCK, RowOut, WeightInput};
+use super::{Q4Matrix, QBLOCK, QMatrix, RowOut, WeightInput};
+use crate::kernels::simd::f16c_to_f32;
 use std::arch::x86_64::*;
 
 /// Add with the sign of x, then truncate to round ties away. This is
@@ -351,6 +352,50 @@ pub(super) unsafe fn affine_scales<const MLX: bool>(s: &[u16], b: &[u16], scales
         }
     }
     super::affine_scales::<MLX>(&s[i..], &b[i..], &mut scales[i * repeat..], &mut offsets[i..], repeat);
+}
+
+/// # Safety
+/// AVX2. Input and output bounds are checked by q8_rows.
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn dequant_q8(m: &QMatrix, r0: usize, r1: usize, k0: usize, k1: usize, out: &mut [f32]) {
+    super::q8_rows(m, r0, r1, k0, k1, out);
+}
+
+/// # Safety
+/// AVX2 and F16C. Each callback sees a full 32-weight block.
+#[target_feature(enable = "avx2,f16c")]
+pub(super) unsafe fn dequant_q4(m: &Q4Matrix, r0: usize, r1: usize, k0: usize, k1: usize, out: &mut [f32]) {
+    if crate::kernels::simd::avx512() {
+        return expand_q4_wide(m, r0, r1, k0, k1, out);
+    }
+    super::q4_rows(m, r0, r1, k0, k1, out, |q, d, bias, y| {
+        let scale = _mm256_set1_ps(f16c_to_f32(d));
+        let bias = _mm256_set1_ps(bias);
+        for i in [0, 8] {
+            let v = _mm256_cvtepu8_epi32(_mm_loadl_epi64(q.as_ptr().add(i).cast()));
+            let lo = _mm256_and_si256(v, _mm256_set1_epi32(15));
+            let hi = _mm256_srli_epi32::<4>(v);
+            for (j, x) in [(0, lo), (16, hi)] {
+                let c = _mm256_cvtepi32_ps(_mm256_sub_epi32(x, _mm256_set1_epi32(8)));
+                _mm256_storeu_ps(y.as_mut_ptr().add(i + j), _mm256_add_ps(_mm256_mul_ps(c, scale), bias));
+            }
+        }
+    });
+}
+
+#[target_feature(enable = "avx512f,avx2,f16c")]
+unsafe fn expand_q4_wide(m: &Q4Matrix, r0: usize, r1: usize, k0: usize, k1: usize, out: &mut [f32]) {
+    super::q4_rows(m, r0, r1, k0, k1, out, |q, d, bias, y| {
+        let scale = _mm512_set1_ps(f16c_to_f32(d));
+        let bias = _mm512_set1_ps(bias);
+        let v = _mm512_cvtepu8_epi32(_mm_loadu_si128(q.as_ptr().cast()));
+        let lo = _mm512_and_si512(v, _mm512_set1_epi32(15));
+        let hi = _mm512_srli_epi32::<4>(v);
+        for (j, x) in [(0, lo), (16, hi)] {
+            let c = _mm512_cvtepi32_ps(_mm512_sub_epi32(x, _mm512_set1_epi32(8)));
+            _mm512_storeu_ps(y.as_mut_ptr().add(j), _mm512_add_ps(_mm512_mul_ps(c, scale), bias));
+        }
+    });
 }
 
 #[cfg(test)]

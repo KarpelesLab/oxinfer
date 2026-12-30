@@ -1571,17 +1571,28 @@ pub fn dequantize_rows(m: &QMatrix, r0: usize, r1: usize, out: &mut [f32]) {
 /// Columns `k0..k1` (multiples of [`QBLOCK`]) of rows `r0..r1` of `m` into `out` (f32,
 /// row-major, `(r1-r0) * (k1-k0)`): the values [`dequantize_rows`] gives there.
 pub fn dequantize_block(m: &QMatrix, r0: usize, r1: usize, k0: usize, k1: usize, out: &mut [f32]) {
+    debug_assert!(k0.is_multiple_of(QBLOCK) && k1.is_multiple_of(QBLOCK) && k1 <= m.n_in);
+    #[cfg(target_arch = "x86_64")]
+    if crate::kernels::simd::avx2() {
+        // SAFETY: AVX2 checked. All rows are sliced in q8_rows.
+        return unsafe { x86::dequant_q8(m, r0, r1, k0, k1, out) };
+    }
+    q8_rows(m, r0, r1, k0, k1, out);
+}
+
+// Give the compiler full blocks for widening, including on non-x86 hosts.
+#[inline(always)]
+fn q8_rows(m: &QMatrix, r0: usize, r1: usize, k0: usize, k1: usize, out: &mut [f32]) {
     let n_in = m.n_in;
     let bpr = m.blocks_per_row();
     let (b0, b1, n) = (k0 / QBLOCK, k1 / QBLOCK, k1 - k0);
-    debug_assert!(k0.is_multiple_of(QBLOCK) && k1.is_multiple_of(QBLOCK) && k1 <= n_in);
     for (i, r) in (r0..r1).enumerate() {
         let qrow = &m.q[r * n_in + k0..r * n_in + k1];
         let srow = &m.scales[r * bpr + b0..r * bpr + b1];
         let orow = &mut out[i * n..(i + 1) * n];
-        for (b, &s) in srow.iter().enumerate() {
+        for ((q, &d), y) in qrow.as_chunks::<QBLOCK>().0.iter().zip(srow).zip(orow.as_chunks_mut::<QBLOCK>().0) {
             for j in 0..QBLOCK {
-                orow[b * QBLOCK + j] = qrow[b * QBLOCK + j] as f32 * s;
+                y[j] = q[j] as f32 * d;
             }
         }
     }
@@ -1860,26 +1871,54 @@ pub fn dequantize_rows_q4(m: &Q4Matrix, r0: usize, r1: usize, out: &mut [f32]) {
 /// Columns `k0..k1` (multiples of [`QBLOCK`]) of rows `r0..r1` of `m` into `out` (f32,
 /// row-major, `(r1-r0) * (k1-k0)`): the values [`dequantize_rows_q4`] gives there.
 pub fn dequantize_block_q4(m: &Q4Matrix, r0: usize, r1: usize, k0: usize, k1: usize, out: &mut [f32]) {
+    debug_assert!(k0.is_multiple_of(QBLOCK) && k1.is_multiple_of(QBLOCK) && k1 <= m.n_in);
+    #[cfg(target_arch = "x86_64")]
+    if crate::kernels::simd::avx2() {
+        // SAFETY: AVX2 and F16C checked, q4_rows supplies full blocks.
+        return unsafe { x86::dequant_q4(m, r0, r1, k0, k1, out) };
+    }
+    q4_rows(m, r0, r1, k0, k1, out, |q, d, bias, y| {
+        let scale = f16_to_f32(d);
+        for j in 0..16 {
+            y[j] = ((q[j] & 15) as i32 - 8) as f32 * scale + bias;
+            y[j + 16] = ((q[j] >> 4) as i32 - 8) as f32 * scale + bias;
+        }
+    });
+}
+
+// A column tile can start within a group. Select the offset by its
+// block index in the original matrix, including the skipped columns.
+#[inline(always)]
+fn q4_rows(
+    m: &Q4Matrix,
+    r0: usize,
+    r1: usize,
+    k0: usize,
+    k1: usize,
+    out: &mut [f32],
+    mut expand: impl FnMut(&[u8; 16], u16, f32, &mut [f32; QBLOCK]),
+) {
     let n_in = m.n_in;
     let bpr = n_in / QBLOCK;
     let (b0, b1, n) = (k0 / QBLOCK, k1 / QBLOCK, k1 - k0);
-    debug_assert!(k0.is_multiple_of(QBLOCK) && k1.is_multiple_of(QBLOCK) && k1 <= n_in);
     for (i, r) in (r0..r1).enumerate() {
-        let qrow = &m.q[r * n_in / 2..(r + 1) * n_in / 2];
-        let srow = &m.scales[r * bpr..(r + 1) * bpr];
+        let qrow = &m.q[(r * n_in + k0) / 2..(r * n_in + k1) / 2];
+        let srow = &m.scales[r * bpr + b0..r * bpr + b1];
         let orow = &mut out[i * n..(i + 1) * n];
-        for b in b0..b1 {
-            let d = f16_to_f32(srow[b]);
-            let m = m
-                .offsets
-                .as_ref()
-                .map_or(0.0, |o| bf16_to_f32(o.v[r * (n_in / o.group) + b * QBLOCK / o.group]));
-            let o = &mut orow[(b - b0) * QBLOCK..(b - b0 + 1) * QBLOCK];
-            for j in 0..16 {
-                let byte = qrow[b * 16 + j];
-                o[j] = ((byte & 0x0F) as i32 - 8) as f32 * d + m;
-                o[j + 16] = ((byte >> 4) as i32 - 8) as f32 * d + m;
-            }
+        let ofs = m.offsets.as_ref().map(|o| {
+            let gpr = n_in / o.group;
+            (&o.v[r * gpr..(r + 1) * gpr], o.group)
+        });
+        for (b, ((q, &d), y)) in qrow
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .zip(srow)
+            .zip(orow.as_chunks_mut::<QBLOCK>().0)
+            .enumerate()
+        {
+            let bias = ofs.map_or(0., |(v, group)| bf16_to_f32(v[(b + b0) * QBLOCK / group]));
+            expand(q, d, bias, y);
         }
     }
 }
@@ -1909,6 +1948,51 @@ mod tests {
             let mut got = [0.0; 128];
             mlx_dequant_row(&packed, &[bf(0.25), bf(-0.5)], &[bf(-2.0), bf(6.0)], bits, 64, &mut got);
             assert_eq!(got, want, "{bits} bits");
+        }
+    }
+
+    #[test]
+    fn native_dequantization_reads_partial_rows_and_groups() {
+        let (rows, n) = (5, 1536);
+        let data: Vec<_> = (0..rows * n).map(|i| ((i * 7919 % 1021) as f32 - 510.0) / 43.).collect();
+        let q8 = quantize_f32(&data, rows, n);
+        let mut q4 = quantize_q4_f32(&data, rows, n);
+        for (k0, k1) in [(0, n), (32, 64), (32, 1056), (512, 1024), (992, n)] {
+            let len = (k1 - k0) * 4;
+            let mut y = vec![0f32; len + 1];
+            y[len] = 42.0;
+            dequantize_block(&q8, 1, rows, k0, k1, &mut y);
+            for r in 1..rows {
+                for k in k0..k1 {
+                    let at = r * n + k;
+                    let d = q8.scales[at / QBLOCK];
+                    let want = q8.q[at] as f32 * d;
+                    assert_eq!(y[(r - 1) * (k1 - k0) + k - k0].to_bits(), want.to_bits());
+                }
+            }
+            assert_eq!(y[len], 42.0);
+            for group in [None, Some(32), Some(64), Some(96), Some(128)] {
+                q4.offsets = group.map(|group| {
+                    let mut v = PageVec::<u16>::zeroed(rows * n / group);
+                    for (i, x) in v.iter_mut().enumerate() {
+                        *x = f32_to_bf16(data[i]);
+                    }
+                    Offsets { v: v.into(), group }
+                });
+                dequantize_block_q4(&q4, 1, rows, k0, k1, &mut y);
+                for r in 1..rows {
+                    for k in k0..k1 {
+                        let at = r * n + k;
+                        let d = f16_to_f32(q4.scales[at / QBLOCK]);
+                        let v = q4.q[(at / QBLOCK) * 16 + at % 16];
+                        let code = if at % 32 < 16 { v & 15 } else { v >> 4 };
+                        let bias = q4.offsets.as_ref().map_or(0., |o| bf16_to_f32(o.v[at / o.group]));
+                        let want = (code as i32 - 8) as f32 * d + bias;
+                        assert_eq!(y[(r - 1) * (k1 - k0) + k - k0].to_bits(), want.to_bits());
+                    }
+                }
+                assert_eq!(y[len], 42.0);
+            }
         }
     }
 
