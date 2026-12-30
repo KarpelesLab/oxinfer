@@ -663,29 +663,96 @@ fn top_tokens(logits: &[f32], k: usize) -> Vec<u32> {
     idx
 }
 
-/// On a long list (especially nucleus sampling without top-k), read each
-/// scattered logit once. The high word orders by decreasing logit and the
-/// low word breaks ties by increasing token id, exactly as in `rank_cmp`.
+/// The high word orders by decreasing logit and the low word breaks
+/// ties by increasing token id, exactly as in `rank_cmp`.
+fn rank_key(logit: f32, id: u32) -> u64 {
+    let bits = if logit.is_nan() { f32::NEG_INFINITY } else { logit }.to_bits();
+    // Ascending float order flips the sign bit of positive
+    // values and every bit of negative values (including -0).
+    let ascending = bits ^ (((bits as i32 >> 31) as u32) | 0x8000_0000);
+    ((!ascending as u64) << 32) | id as u64
+}
+
 fn rank_indices(logits: &[f32], idx: &mut [u32]) {
     if idx.len() < 128 {
         idx.sort_unstable_by(|&a, &b| rank_cmp(logits, a, b));
         return;
     }
-    let mut keys: Vec<u64> = idx
-        .iter()
-        .map(|&i| {
-            let l = logits[i as usize];
-            let bits = if l.is_nan() { f32::NEG_INFINITY } else { l }.to_bits();
-            // Ascending float order flips the sign bit of positive
-            // values and every bit of negative values (including -0).
-            let ascending = bits ^ (((bits as i32 >> 31) as u32) | 0x8000_0000);
-            ((!ascending as u64) << 32) | i as u64
-        })
-        .collect();
+    // Read each scattered logit just once.
+    let mut keys: Vec<u64> = idx.iter().map(|&i| rank_key(logits[i as usize], i)).collect();
     keys.sort_unstable();
     for (i, key) in idx.iter_mut().zip(keys) {
         *i = key as u32;
     }
+}
+
+/// Order the shortest prefix reaching the top-p target, or the entire
+/// list when the target cannot be reached. Visit the higher-ranked
+/// half first and add exactly in rank order, so the cut and its f32
+/// weight are identical to those from a full sort.
+fn rank_prefix(keys: &mut [u64], weights: &[f32], target: Option<f32>, sum: &mut f32) -> usize {
+    if let Some(t) = target
+        && keys.len() > 1024
+        && !keys.is_sorted()
+    {
+        let mid = keys.len() / 2;
+        keys.select_nth_unstable(mid);
+        let (head, tail) = keys.split_at_mut(mid);
+        let n = rank_prefix(head, weights, target, sum);
+        if *sum >= t {
+            return n;
+        }
+        return n + rank_prefix(tail, weights, target, sum);
+    }
+    keys.sort_unstable();
+    for (i, &key) in keys.iter().enumerate() {
+        *sum += weights[key as u32 as usize];
+        if target.is_some_and(|t| *sum >= t) {
+            return i + 1;
+        }
+    }
+    keys.len()
+}
+
+/// Without top-k the denominator of top-p is known before sorting.
+fn nucleus(logits: &[f32], inv_t: f32, top_p: f32, min_p: f32, masked: bool) -> (Vec<u32>, Vec<f32>, usize, f32) {
+    let (weights, total) = full_weights(logits, inv_t);
+    // Tokens of weight below (1 - top_p) W / 2n together weigh less
+    // than half of what top-p leaves out. Min-p also supplies a floor.
+    let mut tau = min_p.max(0.0);
+    let target = (top_p < 1.0).then(|| {
+        tau = tau.max(((1.0 - top_p as f64) * total / (2 * logits.len()) as f64) as f32);
+        top_p * total as f32
+    });
+    let mut keys = Vec::new();
+    crate::kernels::wide(
+        #[inline(always)]
+        || {
+            // Filter a block at a time. The set bits are the only
+            // logits we need to read again.
+            for (i, block) in weights.chunks(64).enumerate() {
+                let mut mask = 0u64;
+                for (j, &w) in block.iter().enumerate() {
+                    let keep = if masked && tau == 0.0 { w > 0.0 } else { w >= tau };
+                    mask |= (keep as u64) << j;
+                }
+                while mask != 0 {
+                    let id = i * 64 + mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    keys.push(rank_key(logits[id], id as u32));
+                }
+            }
+        },
+    );
+    if keys.is_empty() {
+        let id = argmax(logits);
+        keys.push(rank_key(logits[id as usize], id));
+    }
+    let mut sum = 0f32;
+    let m = rank_prefix(&mut keys, &weights, target, &mut sum);
+    let idx: Vec<u32> = keys[..m].iter().map(|&key| key as u32).collect();
+    let w = idx.iter().map(|&i| weights[i as usize]).collect();
+    (idx, w, m, sum)
 }
 
 /// The candidates of a draw with top-k, top-p or min-p cuts, in rank order (decreasing logit,
@@ -709,49 +776,24 @@ pub(crate) fn cut_candidates(
 ) -> (Vec<u32>, Vec<f32>, usize, f32) {
     let n = logits.len();
     let kk = if top_k == 0 { n } else { top_k.min(n) };
-    let (mut idx, full, total_w): (Vec<u32>, Vec<f32>, f32) = if kk < n {
-        (top_tokens(logits, kk), Vec::new(), 0.0)
-    } else {
-        // Without top-k, top-p's set is a share of the whole vocabulary's weight W: tokens of
-        // weight below (1 - top_p) W / 2n together weigh less than half of what top-p leaves
-        // out, so the cut is among the others (and min-p's below min_p are cut anyway); only
-        // those are sorted.
-        let (w, total) = full_weights(logits, inv_t);
-        let mut tau = if min_p > 0.0 { min_p } else { 0.0 };
-        if top_p < 1.0 {
-            tau = tau.max(((1.0 - top_p as f64) * total / (2 * n) as f64) as f32);
-        }
-        let idx = (0..n as u32)
-            .filter(|&i| w[i as usize] >= tau && !(masked && w[i as usize] <= 0.0))
-            .collect();
-        (idx, w, total as f32)
-    };
-    if idx.is_empty() {
-        idx.push(argmax(logits));
+    if kk == n {
+        return nucleus(logits, inv_t, top_p, min_p, masked);
     }
+    let mut idx = top_tokens(logits, kk);
     rank_indices(logits, &mut idx);
     let max = logits[idx[0] as usize];
     let w: Vec<f32> = idx
         .iter()
         .map(|&i| {
             let l = logits[i as usize];
-            if kk == n {
-                full[i as usize]
-            } else if l > f32::NEG_INFINITY && max > f32::NEG_INFINITY {
+            if l > f32::NEG_INFINITY && max > f32::NEG_INFINITY {
                 crate::kernels::fast_exp((l - max) * inv_t)
             } else {
                 0.0
             }
         })
         .collect();
-    // Only a top-k set needs an extra sum to find the top-p target.
-    // Without top-k we already have the weight of the whole vocabulary.
-    let target = if top_p < 1.0 {
-        let d = if kk < n { w.iter().fold(0f32, |a, &x| a + x) } else { total_w };
-        Some(top_p * d)
-    } else {
-        None
-    };
+    let target = (top_p < 1.0).then(|| top_p * w.iter().fold(0f32, |a, &x| a + x));
     let mut m = w.len();
     if min_p > 0.0
         && let Some(r) = w.iter().position(|&x| x < min_p)
@@ -1112,6 +1154,58 @@ mod tests {
                         assert_eq!(top, all[..k], "{n} logits, top {k}");
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn partial_nucleus_matches_full_sort_and_sum() {
+        // Exercise the final partial mask word, multiple partition levels,
+        // repeated scores, signed zero, masked entries and the empty fallback.
+        for n in [63, 64, 65, 1023, 1024, 1025, 16389] {
+            let row: Vec<_> = (0..n)
+                .map(|i| match i % 37 {
+                    0 => f32::NAN,
+                    1 => f32::NEG_INFINITY,
+                    2 => -0.0,
+                    3 => 0.0,
+                    _ => ((i * 5137) % 1021) as f32 / 197.0 - 2.5,
+                })
+                .collect();
+            let (weights, total) = full_weights(&row, 1.0);
+            for (p, min, masked) in [
+                (0.01, 0., false),
+                (0.95, 0., false),
+                (0.99, 0.2, true),
+                (1.0, 0., true),
+                (1.0, 0., false),
+                (1.0, 1.1, true),
+            ] {
+                let (ids, w, m, sum) = cut_candidates(&row, 1.0, 0, p, min, masked);
+                let mut sorted: Vec<_> = (0..n as u32)
+                    .filter(|&i| {
+                        let weight = weights[i as usize];
+                        weight >= min && (!masked || weight > 0.0)
+                    })
+                    .collect();
+                if sorted.is_empty() {
+                    sorted.push(argmax(&row));
+                }
+                sorted.sort_unstable_by(|&a, &b| rank_cmp(&row, a, b));
+                let mut acc = 0f32;
+                let mut count = 0;
+                for &i in &sorted {
+                    let weight = weights[i as usize];
+                    acc += weight;
+                    assert_eq!(w[count].to_bits(), weight.to_bits());
+                    count += 1;
+                    if p < 1.0 && acc >= p * total as f32 {
+                        break;
+                    }
+                }
+                assert_eq!(m, count);
+                assert_eq!(ids[..m], sorted[..count]);
+                assert_eq!(sum.to_bits(), acc.to_bits());
             }
         }
     }
