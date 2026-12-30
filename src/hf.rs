@@ -110,7 +110,7 @@ fn report(p: &Progress) {
 
 // Service model IDs are sometimes passed in place of a checkpoint. A
 // directory with the same name or a working repository still takes priority.
-const QWEN_IMAGE_35: &str = "Qwen-Image-3.5 is a hosted QwenCloud model. Local inference requires downloadable weights. For local generation and editing, Qwen/Qwen-Image-2.1 and Qwen/Qwen-Image-2.1-Turbo are separate models.";
+const QWEN_IMAGE_35: &str = "Qwen-Image-3.5 is hosted on QwenCloud. No public 3.5 weights were available at launch for local inference. For local generation or editing, choose Qwen/Qwen-Image-2.1 or Qwen/Qwen-Image-2.1-Turbo.";
 
 /// A local directory is used as is; otherwise `spec` must be a repo id (`org/name`), which is
 /// fetched into the cache (if needed) and its directory returned. For `org/name:QUANT` the
@@ -1601,7 +1601,12 @@ fn with_listing<T>(repo: &str, dir: &Path, f: &dyn Fn(&Listing) -> Result<T>) ->
         const OFFLINE: &str = "offline (HF_HUB_OFFLINE, OXINFER_OFFLINE or --offline)";
         let why = if is_cache_only() { CACHE_ONLY_WHY } else { OFFLINE };
         if cached.is_empty() {
-            bail!("{repo}: {why}, and the repository is not in the cache ({at})");
+            let hint = if split_revision(repo).0.eq_ignore_ascii_case("Qwen/Qwen-Image-3.5") {
+                format!(". {QWEN_IMAGE_35}")
+            } else {
+                String::new()
+            };
+            bail!("{repo}: {why}, and the repository is not in the cache ({at}){hint}");
         }
         return f(&cached).map_err(|e| anyhow!("{repo}: {why}, and the cache ({at}) cannot serve this load: {e:#}"));
     }

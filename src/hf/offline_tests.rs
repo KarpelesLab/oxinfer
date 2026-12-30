@@ -914,7 +914,7 @@ fn qwen_image_service_name_never_substitutes_a_different_model() {
         assert!(path_of(head).starts_with("/api/models/Qwen/Qwen-Image-3.5?"));
         reply(s, "401 Unauthorized", "", b"{}");
     });
-    let (root, _) = cache("hosted-image", "Qwen/Qwen-Image-3.5");
+    let (root, dir) = cache("hosted-image", "Qwen/Qwen-Image-3.5");
     net::with_cfg(cfg_of(at), || {
         let err = resolve("qwen-image-3.5", Some(&root)).unwrap_err();
         assert!(err.to_string().contains("QwenCloud"));
@@ -925,6 +925,19 @@ fn qwen_image_service_name_never_substitutes_a_different_model() {
         let local = root.join("Qwen-Image-3.5");
         std::fs::create_dir_all(&local).unwrap();
         assert_eq!(resolve(local.to_str().unwrap(), Some(&root)).unwrap(), local);
+    });
+    let mut offline = cfg_of(at);
+    offline.offline = true;
+    net::with_cfg(offline, || {
+        for spec in ["Qwen/Qwen-Image-3.5", "qwen/qwen-image-3.5@main"] {
+            let msg = resolve(spec, Some(&root)).unwrap_err().to_string();
+            assert!(
+                msg.contains("offline") && msg.contains("3.5 weights") && msg.contains("2.1-Turbo"),
+                "{msg}"
+            );
+        }
+        cache_model(&dir);
+        assert_eq!(resolve("Qwen/Qwen-Image-3.5", Some(&root)).unwrap(), dir);
     });
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     std::fs::remove_dir_all(root).unwrap();
