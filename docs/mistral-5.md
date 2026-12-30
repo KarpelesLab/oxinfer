@@ -509,6 +509,16 @@ which are nearly all of a step's time:
   (`OXINFER_MISTRAL5_DEVICE_EXPERTS=0`). Only where the device reads the host's memory: on
   a card with its own memory the experts (49.6 GB) do not fit beside the trunk and stay on
   the host, as they do when the checkpoint is streamed from storage.
+- **Prompt buffers for routed experts.** A prompt gathers large groups of latent
+  rows in parallel, keeps the activation buffers for the next layer and lets the
+  second projection overwrite the first projection's input. A 512-token pass on
+  Nano can reuse 80 MiB of activations and a 15 MiB latent buffer, avoiding a
+  second buffer of that size for the output. On a GB10, a generated checkpoint
+  with three routed layers, 512 experts per layer and Nano's expert dimensions
+  read 8192 tokens in chunks of 512 at 2606 tok/s before and 2873 after (medians
+  of three runs). The expert phase went from 56.9 to 50.2 ms per layer and chunk.
+  The recorded selections and 16 steps of logits were byte-identical. Its other
+  layers are much smaller than Nano's.
 - **The experts' pages are locked in memory** before the device first reads them, a matrix
   at its first use (`mlock2` with `MLOCK_ONFAULT` and a read of every page; plain `mlock`
   cost 0.5 ms more a matrix). They are pages of the mapped file, which the system takes back

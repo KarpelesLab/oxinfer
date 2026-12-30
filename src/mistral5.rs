@@ -2492,6 +2492,10 @@ impl<'a> Mistral5Model<'a> {
     ) -> Vec<f32> {
         let t = tokens.len();
         assert!(t > 0);
+        // A prompt uses the same routed expert shapes across layers. Reuse
+        // their activation and row buffers until the pass ends.
+        let _scratch =
+            (t > decode_max_tokens() && self.lockable() && crate::gpu::active().is_some()).then(crate::kernels::ScratchScope::open);
         let c = &self.cfg;
         let (h, ns) = (c.dim, c.streams);
         let start = sess.pos;
@@ -3165,15 +3169,34 @@ impl<'a> Mistral5Model<'a> {
         let (f, l) = (self.cfg.moe.hidden, self.cfg.moe.latent);
         // Job `j`: expert `used[j]` on rows `off[j]..off[j + 1]` of the gathered inputs.
         let used: Vec<usize> = (0..rows.len()).filter(|&e| !rows[e].is_empty()).collect();
-        let mut off = vec![0usize];
-        let mut xs = Vec::new();
+        let mut off = Vec::with_capacity(used.len() + 1);
+        off.push(0usize);
         for &e in &used {
-            for &(ti, _) in &rows[e] {
-                xs.extend_from_slice(&lat[ti * l..(ti + 1) * l]);
-            }
             off.push(off[off.len() - 1] + rows[e].len());
         }
         let n = off[used.len()];
+        // The latent input is dead after the first projection. The second
+        // writes a full row of the same width, so it can use the same space.
+        let mut io = if n * l >= 1 << 18 {
+            let mut src = Vec::with_capacity(n);
+            for &e in &used {
+                src.extend(rows[e].iter().map(|r| r.0));
+            }
+            let mut io = crate::kernels::Scratch::new(n * l);
+            for_chunks(&mut io, l, true, |i, row| {
+                let ti = src[i];
+                row.copy_from_slice(&lat[ti * l..(ti + 1) * l]);
+            });
+            io
+        } else {
+            let mut io = Vec::with_capacity(n * l);
+            for &e in &used {
+                for &(ti, _) in &rows[e] {
+                    io.extend_from_slice(&lat[ti * l..(ti + 1) * l]);
+                }
+            }
+            crate::kernels::Scratch::from_vec(io)
+        };
         let products = |which: usize, n_out: usize, n_in: usize, x: &[f32], y: &mut [f32]| {
             if m.packed.is_empty() {
                 let ls: Vec<&Lin> = used.iter().map(|&e| &[&m.w1, &m.w2][which][e]).collect();
@@ -3184,8 +3207,8 @@ impl<'a> Mistral5Model<'a> {
             }
         };
         self.prelock();
-        let mut a = vec![0f32; n * f];
-        products(0, f, l, &xs, &mut a);
+        let mut a = crate::kernels::Scratch::new(n * f);
+        products(0, f, l, &io, &mut a);
         let clamp = self.cfg.clamp;
         for_chunks(&mut a, f, true, |_, r| act(r, clamp));
         if let Some(k) = hook {
@@ -3194,11 +3217,10 @@ impl<'a> Mistral5Model<'a> {
                 k.apply_rows(Target::Expert(e), &mut a[off[j] * f..off[j + 1] * f], f, &src);
             }
         }
-        let mut o = vec![0f32; n * l];
-        products(1, l, f, &a, &mut o);
+        products(1, l, f, &a, &mut io);
         for (j, &e) in used.iter().enumerate() {
             for (i, &(ti, w)) in rows[e].iter().enumerate() {
-                axpy(&mut y[ti * l..(ti + 1) * l], w, &o[(off[j] + i) * l..(off[j] + i + 1) * l]);
+                axpy(&mut y[ti * l..(ti + 1) * l], w, &io[(off[j] + i) * l..(off[j] + i + 1) * l]);
             }
         }
     }
@@ -3250,10 +3272,10 @@ impl<'a> Mistral5Model<'a> {
         }
         let mut y = vec![0f32; t * l];
         let in_place = !m.packed.is_empty() || self.ggml_on_device(m);
-        if in_place && t <= decode_max_tokens() {
-            // A release's experts where they are stored, in decoding and in the few tokens of
-            // a drafting round's verification: each expert, in the order of the file, on the
-            // tokens that chose it. A row's products do not depend on the rows beside it and
+        if in_place && (t <= decode_max_tokens() || self.experts_by_rows(m)) {
+            // Each expert in file order on the tokens that chose it, in steps
+            // and verification or throughout the prompt on a device reading all
+            // experts in place. A row's products do not depend on its neighbors and
             // a token adds its experts in that same order whatever the pass, so a pass's
             // tokens have the bits of their one-token steps.
             let mut rows: Vec<Vec<(usize, f32)>> = vec![Vec::new(); ne];
@@ -3294,11 +3316,9 @@ impl<'a> Mistral5Model<'a> {
             }
             // Experts read in place that few tokens chose take the row kernel: a tile of the
             // GEMM would decode the whole expert for them and multiply its padding.
-            // On a device that reads them where the host has them, all of them do: each
-            // expert is swept once per few of its rows by the kernels of the steps, where
-            // the host's GEMM is bound by its decoding.
-            let all = self.experts_by_rows(m);
-            let sparse = |e: usize| all || (!m.packed.is_empty() && count[e] <= SPARSE_ROWS);
+            // A pass that uses the row kernel for every expert took the
+            // same path as a step above.
+            let sparse = |e: usize| !m.packed.is_empty() && count[e] <= SPARSE_ROWS;
             if (0..ne).any(|e| count[e] > 0 && sparse(e)) {
                 let mut rows: Vec<Vec<(usize, f32)>> = vec![Vec::new(); ne];
                 for (ti, r) in routes.iter().enumerate() {
