@@ -2728,6 +2728,28 @@ The image prompt against transformers (`tools/ref_vl.py`, float32): pixel values
 image features within 1.4e-4 (1.6e-5 relative), logits within 1.0e-4 (KL 1.0e-7) with the same
 top 10, and the same 64 greedy tokens.
 
+### Exact MoE router logits on the GB10
+
+A CUDA device that reads host pages directly now computes large prompt
+routers in `moe::router_logits`. Each block shares the inputs and f32 weights
+of 32 tokens and 32 experts, preserving the CPU's eight partial sums and
+rounding each multiplication and addition separately. The host checks five
+logits per call. If any bit differs, the CPU recomputes that call and handles
+later calls. Widths must be multiples of 32 and a pass must have at least
+32 tokens and 2²⁴ products. `OXINFER_DEVICE_ROUTER=0` keeps it on the CPU.
+
+These timings cover the router matrix product alone. Run
+`cargo test --profile ci --lib router_logits_bench -- --ignored --nocapture`
+on a DGX Spark to compare every output bit on generated data. Medians of
+eleven runs on one GB10, in microseconds, include the checks on CUDA.
+
+| Tokens | Experts | Width | CPU (20 threads) | CUDA |
+| ---: | ---: | ---: | ---: | ---: |
+| 32 | 256 | 2048 | 264 | 84 |
+| 128 | 128 | 4096 | 669 | 153 |
+| 128 | 512 | 3072 | 2726 | 214 |
+| 512 | 512 | 3072 | 10572 | 605 |
+
 ### CUDA speed and memory on the GB10
 
 Measured on the same machine while two other jobs took turns on it (load averages 3 to 18): each

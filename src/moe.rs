@@ -306,6 +306,17 @@ fn decode_rows(t: usize) -> bool {
 /// the pool, prompts a task per token; the same dot products either way, so the same bits.
 pub(crate) fn router_logits(router: &[f32], x: &[f32], h: usize, t: usize, logits: &mut [f32]) {
     let ne = logits.len() / t.max(1);
+    // With a wide prompt, a unified-memory device can reuse one
+    // router tile across many tokens and retain the exact host sums.
+    static DEVICE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if t >= 32
+        && logits.len().saturating_mul(h) >= 1 << 24
+        && let Some(be) = crate::gpu::active()
+        && *DEVICE.get_or_init(|| std::env::var("OXINFER_DEVICE_ROUTER").map_or(true, |v| v.trim() != "0"))
+        && be.router_logits(router, x, h, t, logits)
+    {
+        return;
+    }
     if router.len() == ne * h && router_chunked(t, ne) {
         let out = LogitsOut(logits.as_mut_ptr());
         // SAFETY: task `i` writes chunk `i` of `logits` alone.

@@ -2419,6 +2419,9 @@ pub struct CudaBackend {
     /// [`INDEX_SRC`]'s kernel, compiled at its first use (0: it did not compile, or gave
     /// other bits than the host once: [`Backend::index_scores`] declines from then on).
     index: std::sync::OnceLock<usize>,
+    /// Exact router for unified-memory prompt passes.
+    router: std::sync::OnceLock<usize>,
+    router_off: std::sync::atomic::AtomicBool,
     sparse: sparse::Sparse,
     /// The greedy chains' kernels (`cuda_chain.cu`), compiled at their first use (None: they
     /// did not compile).
@@ -2592,6 +2595,8 @@ impl CudaBackend {
             packed_off: std::sync::atomic::AtomicBool::new(false),
             packed_why: Mutex::new(String::new()),
             index: std::sync::OnceLock::new(),
+            router: std::sync::OnceLock::new(),
+            router_off: std::sync::atomic::AtomicBool::new(false),
             sparse: Default::default(),
             chain: std::sync::OnceLock::new(),
             index_off: std::sync::atomic::AtomicBool::new(false),
@@ -5535,6 +5540,74 @@ impl Backend for CudaBackend {
         seen.values().map(|&l| l as u64).sum()
     }
 
+    fn router_logits(&self, router: &[f32], x: &[f32], h: usize, t: usize, out: &mut [f32]) -> bool {
+        let ne = out.len() / t.max(1);
+        if t == 0
+            || t > 32 * GRID_Y_MAX
+            || ne == 0
+            || ne > u32::MAX as usize
+            || h == 0
+            || h > u32::MAX as usize
+            || !h.is_multiple_of(32)
+            || out.len() != t * ne
+            || router.len() != ne * h
+            || x.len() < t * h
+            || !host_rows()
+            || self.router_off.load(Ordering::Relaxed)
+            || !self.bind()
+        {
+            return false;
+        }
+        let f = *self.router.get_or_init(|| {
+            let src = include_str!("cuda_router.cu");
+            let Ok(module) = self.cached_module_as(src, "router-{sm}", "router.cu", false) else {
+                return 0;
+            };
+            let mut f = std::ptr::null_mut();
+            // SAFETY: a module of this context and a name of its source.
+            match unsafe { self.cu.cuModuleGetFunction(&mut f, module, c"router_logits".as_ptr()) } {
+                0 => f as usize,
+                _ => 0,
+            }
+        });
+        if f == 0 {
+            return false;
+        }
+        touch_pages_mut(out);
+        let (wp, xp, yp) = (router.as_ptr() as u64, x.as_ptr() as u64, out.as_mut_ptr() as u64);
+        let (h32, ne32, t32) = (h as u32, ne as u32, t as u32);
+        let ok = self.launch(
+            f as *mut c_void,
+            (ne32.div_ceil(32), t32.div_ceil(32)),
+            256,
+            &mut [
+                &wp as *const _ as *mut c_void,
+                &xp as *const _ as *mut c_void,
+                &yp as *const _ as *mut c_void,
+                &h32 as *const _ as *mut c_void,
+                &ne32 as *const _ as *mut c_void,
+                &t32 as *const _ as *mut c_void,
+            ],
+        );
+        // SAFETY: the calling thread owns the context and holds all
+        // three slices alive until the device has finished with them.
+        if (unsafe { self.cu.cuCtxSynchronize() }) != 0 || !ok {
+            return false;
+        }
+        if decode::products_ran() {
+            decode::product_wrong(out);
+        }
+        for (r, e) in [(0, 0), (0, ne - 1), (t / 2, ne / 2), (t - 1, 0), (t - 1, ne - 1)] {
+            let want = crate::kernels::dot(&router[e * h..(e + 1) * h], &x[r * h..(r + 1) * h]);
+            if want.to_bits() != out[r * ne + e].to_bits() {
+                self.router_off.store(true, Ordering::Relaxed);
+                crate::batch::on_host("the device's router logits are not the host's");
+                return false;
+            }
+        }
+        true
+    }
+
     /// On a device that reads the host's memory in place: the keys are read where the
     /// session's cache has them and the scores written where the caller wants them. A few
     /// scores of every call are computed on the host too: they must be the same bits, and
@@ -7512,6 +7585,62 @@ mod tests {
         assert!(!run(&mut got, Some(&bad)));
         bad[0] = None;
         assert!(!run(&mut got, Some(&bad)));
+    }
+
+    #[test]
+    fn router_logits_are_the_hosts_bits() {
+        let Some(be) = backend() else { return };
+        let mut seed = 49;
+        for (t, ne, h) in [(1, 1, 32), (32, 32, 512), (67, 97, 96), (129, 65, 3072)] {
+            let mut w: Vec<f32> = (0..ne * h).map(|_| rnd(&mut seed)).collect();
+            let mut x: Vec<f32> = (0..t * h).map(|_| rnd(&mut seed)).collect();
+            w[..h].fill(-0.0);
+            x[..h].fill(0.0);
+            w[5] = 1e-30;
+            x[5] = 1e-12;
+            let mut out = vec![-7.0; t * ne + 2];
+            assert!(!be.router_logits(&w, &x, h - 1, t, &mut out[1..=t * ne]));
+            assert!(!be.router_logits(&w, &x[1..], h, t, &mut out[1..=t * ne]));
+            if !be.router_logits(&w, &x, h, t, &mut out[1..=t * ne]) {
+                assert!(!host_rows(), "declined exact router on a unified-memory device");
+                return;
+            }
+            assert_eq!((out[0], out[t * ne + 1]), (-7.0, -7.0));
+            for (r, row) in x.chunks_exact(h).enumerate() {
+                for (e, weight) in w.chunks_exact(h).enumerate() {
+                    let want = crate::kernels::dot(weight, row);
+                    assert_eq!(out[1 + r * ne + e].to_bits(), want.to_bits(), "row {r}, expert {e}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn router_logits_bench() {
+        let Some(be) = backend() else { return };
+        assert!(host_rows());
+        let mut seed = 61;
+        for (t, ne, h) in [(32, 256, 2048), (128, 128, 4096), (128, 512, 3072), (512, 512, 3072)] {
+            let w: Vec<f32> = (0..ne * h).map(|_| rnd(&mut seed)).collect();
+            let x: Vec<f32> = (0..t * h).map(|_| rnd(&mut seed)).collect();
+            let mut out = vec![0.0; t * ne];
+            let mut want = vec![0.0; t * ne];
+            let mut host = Vec::new();
+            let mut device = Vec::new();
+            for _ in 0..11 {
+                let start = Instant::now();
+                crate::gpu::on_cpu(|| crate::moe::router_logits(&w, &x, h, t, &mut want));
+                host.push(start.elapsed().as_micros());
+                let start = Instant::now();
+                assert!(be.router_logits(&w, &x, h, t, &mut out));
+                device.push(start.elapsed().as_micros());
+                assert!(out.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()));
+            }
+            host.sort_unstable();
+            device.sort_unstable();
+            eprintln!("{t} tokens, {ne} experts, width {h}, host {} us, CUDA {} us", host[5], device[5]);
+        }
     }
 
     /// `index_scores`: every score has the bits of the host's sum (`kernels::dot` of each

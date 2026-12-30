@@ -241,6 +241,12 @@ pub trait Backend: Send + Sync {
     fn matvec_rows(&self, _x: &[f32], _t: usize, _n_in: usize, _jobs: &mut [RowsJob]) -> bool {
         false
     }
+    /// A prompt's f32 MoE router. The resident weights and activations
+    /// must be readable in place. Return true only for the host dot
+    /// product's bits, including its eight independent partial sums.
+    fn router_logits(&self, _router: &[f32], _x: &[f32], _h: usize, _t: usize, _out: &mut [f32]) -> bool {
+        false
+    }
     /// The scores of an indexer's rows over cached keys, on the device: for row `r` (queries
     /// `q[r]`, `[ni, d]`, and head weights `w[r]`) and each of its first `counts[r]`
     /// positions `p` (keys `[positions, d]`), `out[r * stride + p]` is the sum over the
