@@ -542,6 +542,15 @@ the mapped file: the host gathers each token's 16 rows (8 KB) and sends them up 
 The other weights go to VRAM when the plans are built (27.3 GB of the card in use after them, 1.3
 GB of it another process's; the first run also compiles the kernels).
 
+A CUDA prompt plan reserves up to 32 MiB of QSA scores. Dense
+prefixes skip scoring. Sparse steps reuse the space after each group
+of queries has selected its positions. On a DGX Spark with the
+35B-A3B GSQ IQ2_S GGUF and 2048-token steps, this took the score
+buffer from 512 to 32 MiB and the plan from 2123 to 1643 MiB.
+The first 24 greedy tokens were unchanged on prompts of 119, 1350,
+6594 and 25580 tokens. The last one fills the score buffer more
+than once per step.
+
 RTX PRO 6000 Blackwell (96 GB) in a 192-thread machine with 251 GB, UD-Q4_K_M, shared with other
 jobs (load averages 45 to 80 during the runs, so the figures move by up to a third between runs).
 Decoding, 128 tokens, greedy, prompt lookup off, two runs each:

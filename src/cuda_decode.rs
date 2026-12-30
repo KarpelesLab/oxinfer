@@ -80,6 +80,48 @@ const PF_WIDE_FLOATS: usize = 50_000;
 const PF_TOKENS_MOE: usize = 2048;
 /// Tokens per attention launch of a prefill plan (the split partials are kept per token).
 const PF_ATTN: usize = 32;
+
+/// Qwen4 QSA only needs the raw scores until the corresponding top-k
+/// launch writes the selected positions. Keep up to 32 MiB of rows in
+/// the prompt plan, always enough for at least one full row. As for the
+/// other views the result is floats per planned token.
+fn qsa_workspace(cap: usize, tokens: usize) -> usize {
+    let row = cap.next_multiple_of(64);
+    let budget = ((8usize << 20) / tokens) & !63;
+    row.min(budget.max(row.div_ceil(tokens).next_multiple_of(64)))
+}
+
+/// Packed score rows in a prefill step. Each query uses at most the last
+/// token's number of complete blocks. None means the whole step is dense.
+fn qsa_rows(end: usize, ratio: usize, top: usize, floats: usize) -> Option<(usize, usize)> {
+    let blocks = end / ratio;
+    if blocks <= top {
+        return None;
+    }
+    let stride = blocks.next_multiple_of(64);
+    Some((stride, floats / stride))
+}
+
+#[test]
+fn qsa_prompt_scores_fit_the_workspace() {
+    let cap = 65_536;
+    let room = qsa_workspace(cap, 2048) * 2048;
+    assert_eq!(room * 4, 32 << 20);
+    // No complete block beyond the budget until the 2052nd token.
+    assert_eq!(qsa_rows(2051, 4, 512, room), None);
+    assert_eq!(qsa_rows(2052, 4, 512, room), Some((576, room / 576)));
+    assert_eq!(qsa_rows(262_144, 4, 512, room), Some((cap, 128)));
+    for tokens in [2, 31, 128, 133, 512, 1024, 2048] {
+        let room = qsa_workspace(cap, tokens) * tokens;
+        assert!((cap..=8 << 20).contains(&room));
+        for end in [2052, 4097, 16385, 65521, 262_144] {
+            let (stride, rows) = qsa_rows(end, 4, 512, room).unwrap();
+            assert!(stride.is_multiple_of(64) && stride >= end / 4);
+            assert!(rows > 0 && stride * rows <= room);
+        }
+    }
+}
+
 /// Prefill plans (and the fast multi-token plans) take the GEMM from this many tokens on, a
 /// matvec per token below: 8 on a discrete card (not measured below it there), 2 on a
 /// unified-memory device, whose one-token matvec is bound by the read of the weights and whose
@@ -3716,7 +3758,17 @@ impl CudaBackend {
                 || crate::kernels::process_prefill_gemm() == crate::kernels::PrefillGemm::Int8);
         // The arena: every buffer 256-byte aligned; in a multi-token plan, `tokens` rows of `tsz`
         // floats (256-byte aligned too).
-        let tsz: Vec<usize> = g.bufs.iter().map(|&n| if mt { n.next_multiple_of(64) } else { n }).collect();
+        let mut tsz: Vec<usize> = g.bufs.iter().map(|&n| if mt { n.next_multiple_of(64) } else { n }).collect();
+        if pf {
+            for op in &g.ops {
+                if let Op::QsaSelect { scores, cap, .. } = *op
+                    && scores.off == 0
+                    && cap == g.bufs[scores.buf]
+                {
+                    tsz[scores.buf] = qsa_workspace(cap, tokens);
+                }
+            }
+        }
         let mut total = 0usize;
         let mut region = |bytes: usize| {
             let o = total;
@@ -6875,7 +6927,9 @@ impl CudaPlan<'_> {
                 blocks,
             } => {
                 let vc = slot.kv[kv].v;
-                let (q, w, cs, sc, sel, top, r) = (q.at(j), w.a, cs.at(j), scores.at(j), sel.at(j), p.top, p.r);
+                // Sequential launches finish top-k before the next token
+                // writes the same scratch, including a prompt plan's tail.
+                let (q, w, cs, sc, sel, top, r) = (q.at(j), w.a, cs.at(j), scores.a, sel.at(j), p.top, p.r);
                 be.launch(score, (blocks, 1), 256, &mut args![q, vc, w, sc, cs, sp, p])
                     && be.launch(topk, (1, 1), 1024, &mut args![sc, sel, sp, top, r])
             }
@@ -8008,11 +8062,27 @@ impl CudaPlan<'_> {
                 blocks,
                 ..
             } => {
-                let (vc, sp) = (slot.kv[kv].v, self.sp);
-                let (qa, wa, ca, sa, la, qs, ss, css, ls, top, r) =
-                    (q.a, w.a, cs.a, scores.a, sel.a, st(q), st(scores), st(cs), st(sel), p.top, p.r);
-                be.launch(pf.qscore, (blocks, tt), 256, &mut args![qa, vc, wa, sa, ca, sp, p, qs, ss, css])
-                    && be.launch(pf.qtopk, (tt, 1), 1024, &mut args![sa, la, sp, top, r, ss, ls])
+                // As in AttendSel, the cache is synced through the start
+                // of this prompt step. Multi-token prefill is not recorded
+                // as a graph, so the launch sizes may follow the context.
+                let m = &slot.kv[kv];
+                let (top, r) = (p.top, p.r);
+                let room = self.tokens * st(scores) as usize;
+                let Some((stride, rows)) = qsa_rows(m.synced + t, r as usize, top as usize, room) else {
+                    return Some(true);
+                };
+                let grid = stride.div_ceil(256) as u32;
+                if rows == 0 || grid > blocks {
+                    return Some(false);
+                }
+                let (qs, ss, css, ls) = (st(q), stride as u32, st(cs), st(sel));
+                let (vc, wa, sa) = (m.v, w.a, scores.a);
+                (0..t).step_by(rows).all(|j| {
+                    let count = rows.min(t - j) as u32;
+                    let (qa, ca, sp, la) = (q.at(j), cs.at(j), self.sp + (16 * j) as u64, sel.at(j));
+                    be.launch(pf.qscore, (grid, count), 256, &mut args![qa, vc, wa, sa, ca, sp, p, qs, ss, css])
+                        && be.launch(pf.qtopk, (count, 1), 1024, &mut args![sa, la, sp, top, r, ss, ls])
+                })
             }
             COp::PleGate { k, q, v, out, n, hc, .. } => {
                 let (ka, qa, va, oa, ks, qs, vs, os) = (k.a, q.a, v.a, out.a, st(k), st(q), st(v), st(out));
