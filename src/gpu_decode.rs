@@ -3032,6 +3032,48 @@ pub(crate) fn hybrid_probe_from<K: PartialEq>(kind: &[K]) -> usize {
 /// them (either None where it could not be built).
 pub(crate) type WholePlans = (Option<Box<dyn DecodePlan>>, Option<Box<dyn DecodePlan>>);
 
+/// Which card to size a split for. A model that fits an empty card
+/// normally waits for room for its whole plans. On a shared card, `free`
+/// can use a split immediately, growing it as other users release memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HybridPolicy {
+    Auto,
+    Free,
+    Layers(usize),
+}
+
+impl HybridPolicy {
+    pub fn read() -> Self {
+        Self::parse(&std::env::var("OXINFER_GPU_SPLIT").unwrap_or_default())
+    }
+
+    fn parse(value: &str) -> Self {
+        if value.eq_ignore_ascii_case("free") {
+            Self::Free
+        } else {
+            value.parse().map_or(Self::Auto, Self::Layers)
+        }
+    }
+
+    pub fn forced(self) -> Option<usize> {
+        match self {
+            Self::Layers(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    /// A streamed model already has a bounded host path for any prefix.
+    /// Credit the copies the model owns, counted against free memory.
+    pub fn capacity(self, free: u64, total: u64, resident: &(Vec<u64>, u64), streamed: bool) -> u64 {
+        if streamed || self == Self::Free {
+            let held = resident.0.iter().sum::<u64>() + resident.1;
+            total.min(free.saturating_add(held))
+        } else {
+            total
+        }
+    }
+}
+
 /// A model's first split ([`HybridCell`]): None when its device bytes (`layer[l]`, a layer's
 /// weights and KV copies; `head`) fit an empty card of `total` bytes with what its plans take
 /// (no split); else the first of its device layers on a card with `free` bytes free, and that
@@ -3814,6 +3856,21 @@ mod hybrid_tests {
             hybrid_build(&layer, 2, hybrid_last(16, Some(5)), None, short),
             Split::NoRoom
         ));
+    }
+
+    #[test]
+    fn split_to_free_memory_counts_only_the_models_own_copies() {
+        use HybridPolicy::*;
+        assert_eq!(HybridPolicy::parse("").forced(), None);
+        assert_eq!(HybridPolicy::parse("0").forced(), Some(0));
+        assert_eq!(HybridPolicy::parse("38"), Layers(38));
+        assert_eq!(HybridPolicy::parse("free"), Free);
+        assert_eq!(Free.forced(), None);
+        let owned = (vec![8, 5], 2);
+        assert_eq!(Auto.capacity(30, 100, &owned, false), 100);
+        assert_eq!(Auto.capacity(30, 100, &owned, true), 45);
+        assert_eq!(Free.capacity(30, 100, &owned, false), 45);
+        assert_eq!(Free.capacity(90, 100, &owned, false), 100);
     }
 
     #[test]

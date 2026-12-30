@@ -2411,6 +2411,39 @@ bits as with the copies sent up); `cuda_hybrid`, `cuda_hybrid_boundary`, `cuda_h
 `cuda_hybrid_release`, `cuda_hybrid_release_models`, `cuda_hybrid_two_models`, `cuda_kv_room`
 pass. The `ci` profile's build for every measurement here (release without LTO).
 
+### Using the available memory on a shared CUDA card (December 30)
+
+Use `OXINFER_GPU_SPLIT=free` for models that support a CPU/GPU split
+on the Qwen, Gemma (including Muse Glimmer) and Nemotron-H paths.
+
+```sh
+OXINFER_GPU_SPLIT=free oxinfer --model glimmer-mapped --device cuda --mmap \
+  --threads 12 --no-draft -p "Why is the sky blue?"
+```
+
+By default a model small enough for the entire card waits for room for
+its whole plans. A desktop display or another long-running job can keep
+that memory occupied. With `free`, the split uses the available memory
+plus copies the model already owns. The split can grow as other jobs
+release memory. [Streamed Glimmer](muse-glimmer.md#streaming-on-discrete-cuda-cards)
+uses this policy by default. Numeric layer counts keep their existing
+meaning, including `0` to disable splitting.
+
+If a plan runs short of memory, the next attempt counts the space it can
+recover by returning layers to the CPU. It drops the failed plan and frees
+those copies before building the smaller plan. A running split keeps its
+active layers during a growth attempt.
+
+A short diagnostic on a shared RTX 5080 with 13,800 of 15,838 MiB free
+used the mapped Muse Glimmer 30B NVFP4 release, 12 CPU threads, FP32 KV
+and `OXINFER_CUDA_PREFILL_PLANES=3`. The prompt was the first 48 tokens
+of `tools/bench/corpus.txt`, followed by four teacher-forced steps.
+Ordinary `--mmap` ran all five passes on the host at 1.73 decode tok/s.
+With `free`, the card ran 44 of 52 layers in all five passes at 7.66
+decode tok/s. All five top tokens agreed. CPU and GPU rounding differed,
+with a maximum KL divergence of 0.059. These short runs measure the
+effect of placement and can vary with other jobs on the machine.
+
 ## KV rows down as the copies hold them (December 24)
 
 A CUDA decode step (one token, a verification's tokens), a greedy chain's pass and a batched

@@ -3224,7 +3224,7 @@ impl<'a> QwenModel<'a> {
             Build, HybridFit, Relook, Split, hybrid_better, hybrid_build, hybrid_from, hybrid_kv_need, hybrid_last, hybrid_less,
             kv_copies_held_by,
         };
-        if std::env::var_os("OXINFER_GPU_SPLIT").is_some() {
+        if crate::gpu::decode::HybridPolicy::read().forced().is_some() {
             return Relook::Keep;
         }
         let nl = self.layers.len();
@@ -3301,7 +3301,8 @@ impl<'a> QwenModel<'a> {
     fn build_hybrid(&self, be: &'static dyn crate::gpu::Backend) -> crate::gpu::decode::Split<Hybrid> {
         use crate::gpu::decode::{Build, HybridFit, HybridRoom, Split, hybrid_build, hybrid_last, hybrid_split};
         let nl = self.layers.len();
-        let forced: Option<usize> = std::env::var("OXINFER_GPU_SPLIT").ok().and_then(|v| v.parse().ok());
+        let policy = crate::gpu::decode::HybridPolicy::read();
+        let forced = policy.forced();
         if forced == Some(0)
             || nl < 2
             || self.exp.is_some()
@@ -3323,6 +3324,7 @@ impl<'a> QwenModel<'a> {
         let rows = self.hybrid_kv_rows();
         // (What the device holds before the room's probes, as `free` was read.)
         let resident0 = self.hybrid_resident();
+        let total = policy.capacity(free, total, &resident0, false);
         let (from, room) = match forced {
             Some(n) => (nl.saturating_sub(n), HybridRoom::measure(None, None, &rows)),
             None => match hybrid_split(

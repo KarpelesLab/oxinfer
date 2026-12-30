@@ -263,7 +263,8 @@ impl Model<'_> {
         use crate::gpu::decode::{Build, HybridFit, HybridRoom, Split, hybrid_build, hybrid_last, hybrid_split};
         let cfg = &self.cfg;
         let nl = cfg.num_hidden_layers;
-        let forced: Option<usize> = std::env::var("OXINFER_GPU_SPLIT").ok().and_then(|v| v.parse().ok());
+        let policy = crate::gpu::decode::HybridPolicy::read();
+        let forced = policy.forced();
         if forced == Some(0)
             || nl < 2
             || (self.stream.is_some() && !self.stream_copies())
@@ -284,16 +285,7 @@ impl Model<'_> {
         let rows = self.hybrid_kv_rows();
         // (What the device holds before the room's probes, as `free` was read.)
         let resident0 = self.hybrid_resident();
-        // A streamed run has a bounded host path for any prefix. Split to
-        // fit what is available now, including weights this model already
-        // owns. Waiting for the entire card could leave every layer on the
-        // host indefinitely on a GPU shared with the display or other apps.
-        let total = if self.stream.is_some() {
-            let held = resident0.0.iter().sum::<u64>() + resident0.1;
-            total.min(free.saturating_add(held))
-        } else {
-            total
-        };
+        let total = policy.capacity(free, total, &resident0, self.stream.is_some());
         let (from, room) = match forced {
             Some(n) => (nl.saturating_sub(n), HybridRoom::measure(None, None, &rows)),
             None => match hybrid_split(
@@ -384,7 +376,7 @@ impl Model<'_> {
             Build, HybridFit, Relook, Split, hybrid_better, hybrid_build, hybrid_from, hybrid_kv_need, hybrid_last, hybrid_less,
             kv_copies_held_by,
         };
-        if std::env::var_os("OXINFER_GPU_SPLIT").is_some() {
+        if crate::gpu::decode::HybridPolicy::read().forced().is_some() {
             return Relook::Keep;
         }
         let nl = self.cfg.num_hidden_layers;
