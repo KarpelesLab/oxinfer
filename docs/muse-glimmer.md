@@ -128,6 +128,20 @@ and prompt caching off. Generated tokens and top-five log probabilities
 matched bit for bit. For Metal, median load time including the self-check
 fell from 2.46 s to 1.84 s across four starts per build.
 
+#### NVFP4 decode on the M3 Ultra
+
+The Metal matvec reads four code bytes at a time with packed byte
+vectors. The matrix may start at any byte offset. Each lane multiplies
+the codes by the block scale and tensor factor in the original order.
+
+On the same Mac with the mapped release, median decode speed rose from
+38.0 to 40.6 tokens/s after 128 raw prompt tokens and from 37.4 to
+39.9 after 512. Each comparison used two consecutive slices of
+`tools/bench/corpus.txt` at each length, with 96 greedy output tokens,
+then repeated the runs in reverse build order. Drafting, lookup and
+prompt caching were off. Generated IDs and top-five log probabilities
+matched bit for bit across both prompt lengths and both slices.
+
 #### Long prompts on a shared CUDA card
 
 For a mapped model on a busy card, try

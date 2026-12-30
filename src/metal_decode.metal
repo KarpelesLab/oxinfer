@@ -689,6 +689,28 @@ inline float mdot(MGen<W> f, uint row, uint c, thread const X32& xr) {
     return hsum(a);
 }
 
+// Glimmer and Ripple NVFP4. Load four bytes of codes at a time without
+// requiring the matrix to start on a word boundary. Decode in the same
+// order as load(NvfW), including the float tensor factor before each FMA.
+inline float mdot(MGen<NvfW> f, uint row, uint c, thread const X32& xr) {
+    device const uchar* block = f.w.q + (ulong)row * f.w.rb + (c / 2) * 36;
+    device const packed_uchar4* codes = (device const packed_uchar4*)(block + 4);
+    float4 v[8];
+    for (uint i = 0; i < 2; i++) {
+        uint s = (c & 1) * 2 + i;
+        float d = float(as_type<half>(ushort(ushort(block[s] & 0x7f) << 7))) * (128.f * 32768.f) * f.w.f;
+        uint a = as_type<uint>(uchar4(codes[2 * s]));
+        uint b = as_type<uint>(uchar4(codes[2 * s + 1]));
+        v[4 * i + 0] = e2m1x4(a) * d;
+        v[4 * i + 1] = e2m1x4(b) * d;
+        v[4 * i + 2] = e2m1x4(a >> 4) * d;
+        v[4 * i + 3] = e2m1x4(b >> 4) * d;
+    }
+    float4 a = v[0] * xr.v[0];
+    for (uint i = 1; i < 8; i++) a = fma(v[i], xr.v[i], a);
+    return hsum(a);
+}
+
 // Lane partial sums of rows r0 .. r0 + NR - 1 of f (into acc) and, for a pair, of f2 (rows
 // shifted by r2off, into acc2), times `scale`.
 // The chunks' dot products (`mdot`) are added without contraction: the compiler would fuse the
