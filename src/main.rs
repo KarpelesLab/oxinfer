@@ -392,7 +392,7 @@ fn usage() -> ! {
          \x20                      half scale per 32 values, which also sets --gpu-kv q8 unless given; default f16\n\
          \x20                      where a GPU keeps half device copies, --gpu-kv, else f32)\n\
          \x20 --preload            with --mmap, touch all weight pages before starting\n\
-         \x20 --profile            print per-operation timing breakdown\n\
+         \x20 --profile            print operation timings and cold expert cache statistics\n\
          \x20 --prefill-chunk N    tokens per prefill chunk (default 512 on CPU, 1024 with a GPU backend)\n\
          \x20 --prompt-cut-min N   tokens a prompt has before its first cut (default 0: every cut)\n\
          \x20 --draft DIR          speculative decoding with a DSpark draft (Qwen, Gemma 4, Mistral Large 4,\n\
@@ -1872,6 +1872,22 @@ fn report(prefill_tokens: usize, prefill_secs: f64, decode_tokens: usize, decode
     );
 }
 
+fn report_cold_experts(stats: oxinfer::lamq::ColdStats) {
+    let mib = |bytes: u64| bytes as f64 / (1 << 20) as f64;
+    let rate = stats
+        .hit_ratio()
+        .map(|r| format!(" ({:.1}% hit rate)", r * 100.))
+        .unwrap_or_default();
+    eprintln!(
+        "[cold experts since load | {} hits, {} misses{rate} | {:.2} MiB read | {:.2} MiB in host cache | {:.2} MiB budget]",
+        stats.hits,
+        stats.misses,
+        mib(stats.bytes_read),
+        mib(stats.cached_bytes),
+        mib(stats.budget),
+    );
+}
+
 /// `--check-update` / `--update`: the latest GitHub release against this binary.
 #[cfg(feature = "update")]
 fn run_update(args: &Args) -> Result<()> {
@@ -2503,6 +2519,9 @@ fn run_session(args: &Args) -> Result<()> {
             }
             if args.profile {
                 prof::report(s.prefill_secs + s.decode_secs, s.prompt_tokens + s.generated_tokens);
+                if let Some(stats) = e.cold_expert_stats() {
+                    report_cold_experts(stats);
+                }
             }
             if opts.interventions.is_some() {
                 intervene_cli::print_feature_rows(&e.sae_features(), e.tokenizer(), e.session_tokens());
@@ -3930,6 +3949,11 @@ fn run_qwen(mut args: Args) -> Result<()> {
         (_, Some(d)) => run_dspark(&args, &model, d, &tok, &eos, fmt, streamer.as_deref(), mm),
         _ => run_text(&args, &model, &tok, &eos, fmt, mm),
     };
+    if args.profile
+        && let Some(cold) = files.lamq().and_then(|pack| pack.cold())
+    {
+        report_cold_experts(cold.stats());
+    }
     if let Some(s) = &streamer
         && let Some(c) = s.cached_bytes()
     {

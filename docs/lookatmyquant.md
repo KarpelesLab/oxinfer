@@ -34,6 +34,15 @@ the server takes it per model (`router_mode=fast` among the model's options). A 
 without router sets refuses a mode; the 5.3-13.5GB split lists four (`stock`, `balanced`,
 `sweetspot`, `turbo`), which the option takes as its manifest names them.
 
+Use `--profile` on a split pack to see cold expert hits, misses and MiB read
+since load. The counters include CPU, CUDA and Metal reads. Resident experts
+bypass the cache. The hit rate appears after the first cold lookup. The host
+cache size can fall to zero when the device keeps its own cache.
+
+In Rust, `Engine::cold_expert_stats()` returns these counts across the sessions
+sharing the model. `ColdStats::hit_ratio()` gives the fraction of cold lookups
+served from cache, or `None` before the first lookup.
+
 ## How it is read
 
 The format follows the reference runtime ([ShinMegamiBoson/lookatmyquant](https://github.com/ShinMegamiBoson/lookatmyquant),
