@@ -72,9 +72,11 @@ impl<'a> Hc<'a> {
         let (h, hc, lr) = (cfg.hidden_size, cfg.hc_count, cfg.hc_lowrank);
         let eps = cfg.rms_norm_eps as f32;
         let w = hc * h;
-        let mut xn = vec![0f32; t * w];
+        // The normalizer and both projections write every element. During
+        // prompt processing, reuse these wide buffers across all layers.
+        let mut xn = Scratch::new(t * w);
         grouped_norm(x, &self.norm, h, eps, &mut xn);
-        let mut lo = vec![0f32; t * lr];
+        let mut lo = Scratch::new(t * lr);
         linear(&self.down, lr, w, &xn, t, &mut lo);
         let inv = 1.0 / hc as f32;
         for_chunks(&mut lo, lr, t > 1, |_, row| {
@@ -83,7 +85,7 @@ impl<'a> Hc<'a> {
                 *v = a * sigmoid(a);
             }
         });
-        let mut gate = vec![0f32; t * w];
+        let mut gate = Scratch::new(t * w);
         linear(&self.up, w, lr, &lo, t, &mut gate);
         for_chunks(mixed, h, t > 1, |ti, m| {
             m.fill(0.0);
@@ -961,6 +963,9 @@ impl<'a> QwenModel<'a> {
     ) -> (Vec<f32>, crate::stream::UnitGuard<'_>) {
         let t = tokens.len();
         let w = self.cfg.hc_count * self.cfg.hidden_size;
+        // The shared Qwen forward opens its scope after dispatching
+        // Qwen4 here. Leave streamed models their full working budget.
+        let _scratch = (t > 1 && self.stream.is_none()).then(ScratchScope::open);
         let (mut x, rope) = self.exp_begin(sess, tokens, mm);
         let n_layers = self.layers.len();
         let lp = ex.looped.as_deref();
@@ -1234,8 +1239,8 @@ impl<'a> QwenModel<'a> {
         let t = x.len() / (hc * h);
         let start = sess.pos;
         let (cos, sin) = rope;
-        let mut hn = vec![0f32; t * h];
-        let mut y = vec![0f32; t * h];
+        let mut hn = Scratch::new(t * h);
+        let mut y = Scratch::zeroed(t * h);
         let mut inj = vec![0f32; t * hc];
         let layer = &self.layers[l];
         let _unit = crate::stream::enter(&self.stream, l);

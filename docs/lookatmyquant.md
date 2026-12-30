@@ -483,6 +483,23 @@ CPU decoding (`tiny_pack_decodes_on_cuda`, `OXINFER_LAMQ_CUDA_TEST=1`, a device 
 slots): within 2e-3 of the logits' range. Not checked: shiro's RTX PRO 6000, the DGX Sparks
 (memory shared with the host), the other builds on CUDA.
 
+### Prompt buffers on the host
+
+For multi-token Qwen4 prompts, the host can reuse the wide residual
+projection buffers from layer to layer. This includes LookAtMyQuant
+prompts with CUDA projections. The temporary pool empties after the
+last active pass. A model with layer streaming leaves this pool closed.
+
+On the RTX 5080 with the stock 10.6 GB pack, 12 host threads and a
+4096 MiB device cache, median prompt throughput went from 172 to
+185 tokens/s for 128-token chunks, 157 to 183 for 512 and 106 to 147
+for 1024. Each process read two chunks of each of two prompts from
+`tools/bench/corpus.txt` and generated 24 greedy tokens after each
+prompt. Rates exclude the first chunk and generation. There were three
+interleaved runs per build and length on a shared host. Absolute times
+varied with load. The logits returned at both chunk boundaries and every
+decode step matched across these runs.
+
 ### Keeping every expert on CUDA
 
 Use `--gpu-cache-mb all` to load every cold expert into device memory

@@ -2919,14 +2919,14 @@ pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usiz
             return false;
         }
     }
-    let mut ys = vec![0f32; t * h];
+    let mut ys = crate::kernels::Scratch::new(t * h);
     if unsafe { cu.cuMemcpyDtoH_v2(ys.as_mut_ptr() as *mut c_void, at(yo), 4 * t * h) } != 0 {
         return false;
     }
     if let Some(c) = cache.as_mut() {
         c.slots.finish_prompt(lx.layer, core.layers.len(), &by);
     }
-    for (o, v) in y[..t * h].iter_mut().zip(&ys) {
+    for (o, v) in y[..t * h].iter_mut().zip(ys.iter()) {
         *o += *v;
     }
     #[cfg(test)]
