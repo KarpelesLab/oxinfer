@@ -455,6 +455,10 @@ thread_local! {
 /// independent sessions. A prompt still uses its original reduction.
 pub(crate) struct IndependentRows(bool);
 
+pub(crate) fn in_independent_rows() -> bool {
+    INDEPENDENT_ROWS.get()
+}
+
 pub(crate) fn independent_rows() -> IndependentRows {
     IndependentRows(INDEPENDENT_ROWS.replace(true))
 }

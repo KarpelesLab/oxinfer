@@ -279,7 +279,20 @@ impl LoraDelta {
         // brought into L1 serves the whole group, each register load of it a block.
         const G: usize = 16;
         let groups = t.div_ceil(G);
-        let blocks = |g: usize| (g * G..((g + 1) * G).min(t)).step_by(TB).map(move |i0| (i0, (i0 + TB).min(t)));
+        // The four-row NEON products fuse multiply-add and sum the eight
+        // lanes in a different order. Independent sessions need the exact
+        // one-token arithmetic for both adapter matrices. Decide here, on
+        // the caller's thread, before handing the jobs to pool workers.
+        let width = if cfg!(target_arch = "aarch64") && crate::lamq::in_independent_rows() {
+            1
+        } else {
+            TB
+        };
+        let blocks = |g: usize| {
+            (g * G..((g + 1) * G).min(t))
+                .step_by(width)
+                .map(move |i0| (i0, (i0 + width).min(t)))
+        };
         // u = scale * A x: [t, r], over slices of the input that keep the group's activations
         // in L1 while every rank component reads them.
         const KC: usize = 512;
@@ -2254,6 +2267,16 @@ mod tests {
         assert!(ad.finish().is_ok());
         let mut y = vec![1f32; t * n_out];
         d.apply(&x, t, &mut y);
+        let mut solo = vec![1f32; t * n_out];
+        for (input, row) in x.chunks(n_in).zip(solo.chunks_mut(n_out)) {
+            d.apply(input, 1, row);
+        }
+        let mut batched = vec![1f32; t * n_out];
+        {
+            let _rows = crate::lamq::independent_rows();
+            d.apply(&x, t, &mut batched);
+        }
+        assert!(solo == batched, "batched adapter differs from individual steps");
         for i in 0..t {
             for o in 0..n_out {
                 let mut acc = 0f64;
