@@ -591,6 +591,14 @@ variation. The selections agree with a stable sort, including ties.
 The IQ2_S run through 65536 tokens and a UD-Q4_K_M run through 14948
 tokens both matched the previous hidden rows and logits bit for bit.
 
+On the Spark, a longer IQ2_S comparison used 262,144 prompt tokens
+in 127 chunks of 2,048, then 2,047 and one. Every hidden row, the
+logits at the end of each chunk and the logits for 12 teacher-forced
+steps matched bit for bit. The 2,047-token chunk ran at 301 tok/s
+on `5b6fce62` and 563 tok/s on `adbd91f6`. Wall time went from 494
+to 352 seconds, including loading the model and writing the results.
+These are single runs of each build.
+
 RTX PRO 6000 Blackwell (96 GB) in a 192-thread machine with 251 GB, UD-Q4_K_M, shared with other
 jobs (load averages 45 to 80 during the runs, so the figures move by up to a third between runs).
 Decoding, 128 tokens, greedy, prompt lookup off, two runs each:
