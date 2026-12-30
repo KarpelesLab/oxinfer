@@ -641,7 +641,7 @@ mod dev {
     //! [`super::TurboVaed::decode_on`] over [`crate::cuda_vae`]'s device frames.
     use super::super::wan_vae::dev::{Dev, engine, streamed};
     use super::*;
-    #[cfg(test)]
+    #[cfg(all(test, has_test_data))]
     use crate::cuda_vae::Engine;
 
     pub(super) fn decode(v: &TurboVaed, z: &Latents, sink: &mut FrameSink) -> Option<Result<()>> {
@@ -649,7 +649,7 @@ mod dev {
         streamed(e, sink, "TurboVAED", |p, sink| v.decode_on(&mut Dev(p), z, sink))
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, has_test_data))]
     mod tests {
         use super::super::super::wan_vae::tests::{close, data, wave};
         use super::*;
@@ -688,7 +688,7 @@ mod dev {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, has_test_data))]
 mod tests {
     use super::super::wan_vae::tests::{clip_of, close, data, reference, wave};
     use super::*;

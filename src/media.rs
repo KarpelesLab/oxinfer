@@ -390,12 +390,15 @@ impl AdtsHeader {
 
 #[cfg(test)]
 mod tests {
-    use super::{Media, over};
+    #[cfg(has_test_data)]
+    use super::Media;
+    use super::over;
 
     /// JPEG files decode to the pixels Pillow 13 (libjpeg-turbo) gives, exactly: a 23x19 4:2:0
     /// baseline file and a 4:2:2 progressive one with strong colour edges (the files and their
     /// `Image.open(f).convert("RGB").tobytes()` are in `tests/data`). oxideav's default
     /// reconstruction differs by up to 96 and 61 of 255 on these two.
+    #[cfg(has_test_data)]
     #[test]
     fn jpeg_decodes_as_pillow() {
         let media = Media::new();

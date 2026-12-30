@@ -1313,9 +1313,12 @@ impl<'a> Encoders<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{Value, json};
+    use serde_json::Value;
+    #[cfg(has_test_data)]
+    use serde_json::json;
     use std::path::{Path, PathBuf};
 
+    #[cfg(has_test_data)]
     fn num(x: f64) -> Value {
         if x.is_nan() {
             json!("nan")
@@ -1326,6 +1329,7 @@ mod tests {
         }
     }
 
+    #[cfg(has_test_data)]
     fn frags_json(items: &[Flat]) -> Value {
         Value::Array(
             items
@@ -1339,6 +1343,7 @@ mod tests {
     }
 
     /// The JSON of `tools/ref_compel.py --parse` for a parsed prompt.
+    #[cfg(has_test_data)]
     fn to_json(c: &Conjunction) -> Value {
         let parts: Vec<Value> = c
             .parts
@@ -1356,6 +1361,7 @@ mod tests {
     }
 
     /// Every prompt of a `ref_compel.py --parse` dump parses as compel parsed it.
+    #[cfg(has_test_data)]
     fn check_fixture(text: &str) -> usize {
         let cases: Vec<Value> = serde_json::from_str(text).unwrap();
         let mut bad = Vec::new();
@@ -1384,6 +1390,7 @@ mod tests {
         cases.len()
     }
 
+    #[cfg(has_test_data)]
     #[test]
     fn parses_like_compel() {
         // compel 2.5.1 (pyparsing 3.3.3) on hand-written prompts and 1000 random ones.

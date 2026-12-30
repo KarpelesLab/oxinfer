@@ -1414,6 +1414,6 @@ impl Zapformer {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, has_test_data))]
 #[path = "zapformer_tests.rs"]
 mod tests;

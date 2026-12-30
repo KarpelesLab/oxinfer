@@ -700,7 +700,7 @@ fn read_impl(bytes: &[u8], permuted: bool) -> Result<Vec<(String, TorchTensor)>>
     Ok(out)
 }
 
-#[cfg(test)]
+#[cfg(all(test, has_test_data))]
 mod tests {
     #[test]
     fn reads_a_torch_save_file() {

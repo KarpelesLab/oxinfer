@@ -14,6 +14,13 @@ fn main() {
         println!("cargo:rustc-cfg=has_simd");
     }
     println!("cargo:rerun-if-changed=build.rs");
+    // The source checkout includes reference checkpoints and tokenizer
+    // fixtures. The crates.io archive intentionally omits tests/data.
+    println!("cargo:rustc-check-cfg=cfg(has_test_data)");
+    if std::path::Path::new("tests/data").is_dir() {
+        println!("cargo:rustc-cfg=has_test_data");
+        println!("cargo:rerun-if-changed=tests/data");
+    }
     webui_assets();
 }
 

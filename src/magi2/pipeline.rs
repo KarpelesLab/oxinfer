@@ -502,7 +502,7 @@ impl Release {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, has_test_data))]
 mod tests {
     use super::*;
     use serde_json::Value;

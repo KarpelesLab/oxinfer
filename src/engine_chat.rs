@@ -2309,7 +2309,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, has_test_data))]
 mod nemotron_tests {
     use super::*;
 

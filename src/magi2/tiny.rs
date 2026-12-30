@@ -319,7 +319,7 @@ pub(crate) fn refiner_tensors(c: &RefinerConfig, seed: u64) -> Tensors {
 /// projections, the final norms into the heads, the experts' `W_gate` / `W_up` interleaved into
 /// `W_gate_up` (`W x` orientation), the renamed shared experts, one-dimensional sinks, no stored
 /// rotary bands. Under the inferred semantics it is the same function as the preview's.
-#[cfg(test)]
+#[cfg(all(test, has_test_data))]
 pub(crate) fn full_layout_of(c: &DitConfig, t: &Tensors) -> Tensors {
     let get = |n: &str| t.list.iter().find(|x| x.0 == n).unwrap_or_else(|| panic!("{n}"));
     let mut o = Tensors::default();
@@ -423,7 +423,7 @@ pub(crate) fn full_layout_of(c: &DitConfig, t: &Tensors) -> Tensors {
 /// A tiny checkpoint written directly in MAGI-2's layout with its own proportions: 8 query
 /// heads of 16 over a hidden size of 64, MoE heads of 64 over a split of 128 (wider than the
 /// hidden size), dense layers 0 and 3 (multi-modality), MoE layers 1 and 2.
-#[cfg(test)]
+#[cfg(all(test, has_test_data))]
 pub(crate) fn full_tensors(seed: u64) -> Tensors {
     full_tensors_sized(seed, &FullDims::default())
 }
@@ -619,7 +619,7 @@ pub fn write_fixture(dir: &Path) -> Result<()> {
     inputs(INPUT_SEED).write(&dir.join("inputs").join("model.safetensors"))
 }
 
-#[cfg(test)]
+#[cfg(all(test, has_test_data))]
 mod tests {
     use super::sizes::*;
     use super::*;

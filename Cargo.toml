@@ -13,8 +13,17 @@ license = "MIT"
 readme = "README.md"
 keywords = ["llm", "inference", "gemma", "qwen", "wasm"]
 categories = ["science", "wasm", "command-line-utilities"]
-# Keep model weights, the web app, the reference-check scripts and CI config out of the .crate.
-exclude = ["/models", "/web", "/tools", "/.github", "*.safetensors"]
+# Publish the build inputs, C header and runnable examples. In particular,
+# keep the reference checkpoints and tokenizer fixtures in tests/data in Git.
+include = [
+    "/src/**",
+    "/examples/**",
+    "/include/oxinfer.h",
+    "/.cargo/config.toml",
+    "/build.rs",
+    "/LICENSE",
+    "/README.md",
+]
 
 [lib]
 name = "oxinfer"

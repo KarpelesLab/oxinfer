@@ -1801,6 +1801,7 @@ mod tests {
     /// The GigaAM encoders' embeddings at `/v1/embeddings` (audio in `input_audio` parts) and
     /// the emotion classifier's probabilities at `/v1/audio/transcriptions`, on the tiny SSL
     /// checkpoint (and an emotion model made of it and a random head).
+    #[cfg(has_test_data)]
     #[test]
     fn gigaam_embeddings_and_emotions() {
         let data = |n: &str| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(n);

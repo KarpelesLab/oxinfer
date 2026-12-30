@@ -645,7 +645,7 @@ pub fn resample_fft(x: &[f32], num: usize) -> Vec<f32> {
     out.iter().map(|&(re, _)| (re * scale) as f32).collect()
 }
 
-#[cfg(test)]
+#[cfg(all(test, has_test_data))]
 pub(crate) mod tests {
     use super::*;
 

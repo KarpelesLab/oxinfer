@@ -1881,6 +1881,7 @@ mod tests {
 
     /// The text a reply's ids decode to, extended token by token, is the text of the whole at
     /// every length, also where a character is split across tokens or a token is no UTF-8.
+    #[cfg(has_test_data)]
     #[test]
     fn extended_decoding_is_whole_decoding() {
         let fallback = r#"{

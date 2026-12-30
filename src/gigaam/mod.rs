@@ -65,7 +65,7 @@ pub mod weights;
 pub mod zap_glue;
 pub mod zapformer;
 
-#[cfg(test)]
+#[cfg(all(test, has_test_data))]
 mod tests;
 
 pub use features::{FeatureExtractor, Features, SAMPLE_RATE};

@@ -1603,7 +1603,7 @@ pub(crate) mod dev {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, has_test_data))]
     mod tests {
         use super::super::tests::{clip_of, close, input, reference, tiny, wave};
         use super::*;
@@ -1709,7 +1709,7 @@ pub(crate) mod dev {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, has_test_data))]
 pub(crate) mod tests {
     use super::*;
 

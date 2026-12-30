@@ -4564,6 +4564,7 @@ mod tests {
 
     /// Fails with the place where two renderings part.
     #[track_caller]
+    #[cfg(has_test_data)]
     fn assert_same_text(got: &str, want: &str, name: &serde_json::Value) {
         if got != want {
             let at = got.bytes().zip(want.bytes()).take_while(|(a, b)| a == b).count();
@@ -4573,6 +4574,7 @@ mod tests {
         }
     }
 
+    #[cfg(has_test_data)]
     fn fixture_tools(c: &serde_json::Value) -> Vec<ToolSpec> {
         let tools = c["tools"].as_array().unwrap().iter();
         tools
@@ -4588,6 +4590,7 @@ mod tests {
     /// them (arrays, objects, floats, non-ASCII text): the parser reads what the model writes.
     /// Returns the calls checked. (But for the replies that spell the DSML token in their text
     /// or arguments, which no parser of text can tell from the markup.)
+    #[cfg(has_test_data)]
     fn calls_round_trip(f: &dyn ChatFormat, c: &serde_json::Value) -> usize {
         let mut n = 0;
         for m in c["messages"].as_array().unwrap() {
@@ -4605,6 +4608,7 @@ mod tests {
         n
     }
 
+    #[cfg(has_test_data)]
     fn fixture_effort(c: &serde_json::Value) -> Option<ReasoningEffort> {
         match &c["effort"] {
             serde_json::Value::Null => None,
@@ -4615,6 +4619,7 @@ mod tests {
 
     /// A conversation of `tests/data/deepseek41_tokens.json` rendered as
     /// [`crate::engine::Engine::chat`] renders one ([`ChatFormat::conversation_prompt`]).
+    #[cfg(has_test_data)]
     fn deepseek_case(f: &dyn ChatFormat, c: &serde_json::Value) -> Prompt {
         enum Part {
             System(String),
@@ -4683,6 +4688,7 @@ mod tests {
     /// A conversation of the fixture rendered a turn at a time (`pieces`: the conversations
     /// for which that gives the encoder's text): the `*_prompt` methods and the methods that
     /// give text.
+    #[cfg(has_test_data)]
     fn deepseek_case_by_turn(f: &dyn ChatFormat, c: &serde_json::Value) -> Prompt {
         let think = c["think"].as_bool().unwrap();
         let tools = fixture_tools(c);
@@ -4736,6 +4742,7 @@ mod tests {
     /// output): the text, the control tokens' ranges and the ids (`key`: the fixture's ids for
     /// `tok`). Returns the cases, the cases whose ids are not those of their text encoded as one
     /// string, and the tokens compared.
+    #[cfg(has_test_data)]
     fn deepseek41_against_encoder(tok: &crate::tokenizer::Tokenizer, key: &str) -> (usize, usize, usize) {
         let fixture: serde_json::Value = serde_json::from_str(include_str!("../tests/data/deepseek41_tokens.json")).unwrap();
         let ids = |v: &serde_json::Value| -> Vec<u32> { serde_json::from_value(v.clone()).unwrap() };
@@ -4790,6 +4797,7 @@ mod tests {
     /// blank line and `<` that lead to it are not text of the reply (the encoder's
     /// `parse_message_from_completion_text` cuts at `\n\n<｜DSML｜ calls`), so the content a
     /// client sends back renders as the model wrote it.
+    #[cfg(has_test_data)]
     #[test]
     fn deepseek_calls_are_not_reply_text() {
         let tok = crate::tokenizer::Tokenizer::from_bytes(include_str!("../tests/data/deepseek41_tokenizer_small.json")).unwrap();
@@ -4901,6 +4909,7 @@ mod tests {
 
     /// With the checkpoint's tokenizer cut down to 600 merges and its added tokens
     /// (`tests/data/deepseek41_tokenizer_small.json`), on which the encoder ran too.
+    #[cfg(has_test_data)]
     #[test]
     fn deepseek41_tokens_match_encoder() {
         let tok = crate::tokenizer::Tokenizer::from_bytes(include_str!("../tests/data/deepseek41_tokenizer_small.json")).unwrap();
@@ -4913,6 +4922,7 @@ mod tests {
     /// the fixture's `v4`): the text of the conversations that encoder takes, past replies in
     /// thinking mode, kept and dropped reasoning and arguments of every JSON kind among them.
     /// V4's prompts are their text (no marked parts).
+    #[cfg(has_test_data)]
     #[test]
     fn deepseek4_text_matches_encoder() {
         let fixture: serde_json::Value = serde_json::from_str(include_str!("../tests/data/deepseek41_tokens.json")).unwrap();
@@ -4938,6 +4948,7 @@ mod tests {
     /// With the checkpoint's own tokenizer: `$OXINFER_DS41_TOKENIZER` is its `tokenizer.json`,
     /// or a GGUF file of the model, whose tokenizer is rebuilt from the header as the loader
     /// does ([`crate::engine::load_tokenizer`]).
+    #[cfg(has_test_data)]
     #[test]
     #[ignore = "needs DeepSeek-V4.1-Flash's tokenizer.json or a GGUF file of it"]
     fn deepseek41_tokens_match_encoder_real_tokenizer() {
@@ -5026,6 +5037,7 @@ mod tests {
 
     /// Formats that do not mark their parts: the `*_prompt` methods give the rendered text as
     /// one part, with the ids of that text.
+    #[cfg(has_test_data)]
     #[test]
     fn unmarked_formats_tokenize_the_text() {
         let tok = crate::tokenizer::Tokenizer::from_bytes(include_str!("../tests/data/deepseek41_tokenizer_small.json")).unwrap();

@@ -572,6 +572,7 @@ mod tests {
     /// A `glm_loop` checkpoint's attachments go to this tower, not to Qwen's, whose loader
     /// refuses the SiLU of GLM-5.4's `vision_config` (the releases' config.json: the engine's
     /// images failed on it).
+    #[cfg(has_test_data)]
     #[test]
     fn glm_loop_attachments_take_this_tower() {
         let dir = crate::testdir::path("glm-loop-vision-dispatch");

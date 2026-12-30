@@ -463,6 +463,7 @@ mod tests {
 
     /// The reference's `json_to_compact_markdown` on its own sample structured prompt
     /// (`assets/sample_enhanced_t2v.json` of MAGI-2-preview, Apache-2.0).
+    #[cfg(has_test_data)]
     #[test]
     fn structured_prompts_read_as_the_reference_writes_them() {
         let d = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/");
@@ -475,6 +476,7 @@ mod tests {
         assert_eq!(normalize("A red fox in snow"), "A red fox in snow");
     }
 
+    #[cfg(has_test_data)]
     fn close(a: &[f32], b: &[f64]) -> f64 {
         assert_eq!(a.len(), b.len());
         let m = b.iter().fold(0f64, |m, v| m.max(v.abs()));
@@ -486,6 +488,7 @@ mod tests {
     /// token ids, `hidden_states[-3]` (the residual after all but the last two layers, without
     /// the final norm), the `<Figure 1>` rows and their pooled row, and the image-to-video
     /// prompts `_ensure_figure_tokens` writes.
+    #[cfg(has_test_data)]
     #[test]
     fn the_condition_is_transformers_hidden_states_minus_3() {
         let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/magi2_text"));

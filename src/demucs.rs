@@ -2935,10 +2935,13 @@ pub(crate) mod tests {
     /// A random `HTDemucs` of 30k parameters made by the reference package
     /// (`tools/ref_demucs.py tiny`: nfft 1024, depth 3, 4 channels, GroupNorm from the second
     /// layer on, two transformer layers of width 16), half-precision as the released files.
+    #[cfg(has_test_data)]
     pub(crate) const TINY: &[u8] = include_bytes!("../tests/data/htdemucs_tiny.th");
     /// The reference's `apply_model` output for it on [`tiny_input`], every 1470th sample.
+    #[cfg(has_test_data)]
     const TINY_REF: &str = include_str!("../tests/data/htdemucs_tiny.json");
 
+    #[cfg(has_test_data)]
     pub(crate) fn tiny(bag: &Bag, n: usize) -> Demucs {
         let o = DemucsOptions {
             device: DevicePref::Cpu,
@@ -2947,6 +2950,7 @@ pub(crate) mod tests {
         Demucs::load_bytes("tiny", &vec![TINY; n], bag, &o).unwrap()
     }
 
+    #[cfg(has_test_data)]
     fn single() -> Bag {
         Bag {
             models: vec!["tiny".into()],
@@ -2955,6 +2959,7 @@ pub(crate) mod tests {
     }
 
     /// The input of `tools/ref_demucs.py tiny`: two sines per channel, in f32 as torch makes them.
+    #[cfg(has_test_data)]
     pub(crate) fn tiny_input(seconds: f64) -> Vec<Vec<f32>> {
         let n = (seconds * 44100.0) as usize;
         let w = |f: f64| (2.0 * std::f64::consts::PI * f) as f32;
@@ -2969,6 +2974,7 @@ pub(crate) mod tests {
         ]
     }
 
+    #[cfg(has_test_data)]
     #[test]
     fn reads_the_checkpoint_without_running_it() {
         let obj = crate::torch::read_object(TINY).unwrap();
@@ -3183,6 +3189,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(has_test_data)]
     #[test]
     fn tiny_model_matches_the_reference() {
         let r: serde_json::Value = serde_json::from_str(TINY_REF).unwrap();
@@ -3224,6 +3231,7 @@ pub(crate) mod tests {
         assert!((rest[1][i] - (out.stems[0][1][i] + out.stems[1][1][i] + out.stems[2][1][i])).abs() < 1e-6);
     }
 
+    #[cfg(has_test_data)]
     #[test]
     fn bags_shifts_and_input_forms() {
         let x = tiny_input(0.6);
@@ -3319,6 +3327,7 @@ pub(crate) mod tests {
     }
 
     /// The C API over a checkpoint file: the same stems as the library, and the files.
+    #[cfg(has_test_data)]
     #[test]
     #[cfg(all(feature = "capi", not(target_arch = "wasm32")))]
     fn c_api_separates_pcm_and_files() {

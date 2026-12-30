@@ -2889,8 +2889,16 @@ pub(crate) mod tests {
     /// that tell the releases' templates apart: `tests/data/nemotron_chat.json`).
     pub(crate) fn write_engine_model_cascade3(dir: &Path) {
         write_engine_model(dir);
-        let fixture: Value = serde_json::from_str(include_str!("../tests/data/nemotron_chat.json")).unwrap();
-        std::fs::write(dir.join("chat_template.jinja"), fixture["cascade3"]["digest"].as_str().unwrap()).unwrap();
+        #[cfg(has_test_data)]
+        let template = {
+            let fixture: Value = serde_json::from_str(include_str!("../tests/data/nemotron_chat.json")).unwrap();
+            fixture["cascade3"]["digest"].as_str().unwrap().to_owned()
+        };
+        // The packaged crate can still exercise Cascade 3 session handling
+        // with just the format marker recognized by NemotronChat::for_template.
+        #[cfg(not(has_test_data))]
+        let template = "{%- macro render_tool_as_user() %}{%- endmacro %}";
+        std::fs::write(dir.join("chat_template.jinja"), template).unwrap();
         // (With the releases' start-of-text token, which their tokenizer puts before plain
         // text and no chat template writes: in the place of `<|endoftext|>`, which they lack.)
         let mut special = crate::qwen::tiny::SPECIAL;

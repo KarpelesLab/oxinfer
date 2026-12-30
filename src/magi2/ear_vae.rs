@@ -410,7 +410,7 @@ impl EarVae {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, has_test_data))]
 mod tests {
     use super::*;
     use crate::magi2::audio_vae::tests::{fixture, max_diff};

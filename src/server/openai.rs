@@ -3066,6 +3066,7 @@ mod tests {
     /// images among the content parts of user messages and of tool results, `latest_reminder`
     /// messages, a message's `task`, `response_format` and `drop_thinking`, through both APIs.
     /// The prompt, and the ids for `tok` (`key`: the fixture's). Returns the tokens compared.
+    #[cfg(has_test_data)]
     fn deepseek41_blocks_against_encoder(tok: &crate::tokenizer::Tokenizer, key: &str) -> usize {
         use crate::chat::{DeepSeek41Chat, Prompt};
         const IMAGE: &str = crate::deepseek41_vision::IMAGE_PLACEHOLDER;
@@ -3134,6 +3135,7 @@ mod tests {
     }
 
     /// With the checkpoint's tokenizer cut down to 600 merges and its added tokens.
+    #[cfg(has_test_data)]
     #[test]
     fn deepseek41_content_blocks_match_encoder() {
         let tok = crate::tokenizer::Tokenizer::from_bytes(include_str!("../../tests/data/deepseek41_tokenizer_small.json")).unwrap();
@@ -3143,6 +3145,7 @@ mod tests {
     /// With the checkpoint's own tokenizer: `$OXINFER_DS41_TOKENIZER` is its `tokenizer.json`,
     /// or a GGUF file of the model, whose tokenizer is rebuilt from the header as the loader
     /// does ([`crate::engine::load_tokenizer`]).
+    #[cfg(has_test_data)]
     #[test]
     #[ignore = "needs DeepSeek-V4.1-Flash's tokenizer.json or a GGUF file of it"]
     fn deepseek41_content_blocks_match_encoder_real_tokenizer() {
@@ -3279,6 +3282,7 @@ mod tests {
     /// `reasoning_content`, `enable_thinking` and `truncate_history_thinking` under
     /// `chat_template_kwargs`) and as an Anthropic one (signed thinking blocks, `tool_use` and
     /// `tool_result` blocks), which merges consecutive user messages into one turn.
+    #[cfg(has_test_data)]
     #[test]
     fn nemotron_cascade3_requests_render_as_the_template() {
         let f = &crate::chat::NEMOTRON_CASCADE3;
