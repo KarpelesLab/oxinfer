@@ -67,11 +67,11 @@ weights, and is not reproduced by default: outputs differ from that server's (se
   tower with it), which loads as the same family.
 - **The release's MXFP4 experts are read where they are stored** (two codes a byte in
   `weight`, a scale byte per 32 values in `weight_scale`), with float32
-  activations: in decoding and in passes of up to 7 tokens each output is one stored row
-  times one input row, computed alone (a NEON kernel that multiplies straight from the
-  codes on aarch64), so a token's result does not depend on the pass it is in; in a prompt's
-  passes the grouped GEMM decodes a few rows at a time beside its products; a DGX Spark's
-  CUDA device reads them from the same mapped bytes in both
+  activations. In decoding and in passes of up to 7 tokens, NEON on aarch64 and AVX2 or
+  AVX-512F on x86-64 multiply directly from the codes. Each token keeps its own sums, so
+  a token's result does not depend on the pass it is in. In a prompt's passes the grouped
+  GEMM decodes a few rows at a time beside its products. A DGX Spark's CUDA device reads
+  them from the same mapped bytes in both
   ([Steps on a CUDA device](#steps-on-a-cuda-device)). So the experts
   stay mapped, a release larger than memory is streamed like a GGUF file, and the products
   are the reference's to float32 rounding (see [Agreement](#agreement)).
@@ -447,6 +447,35 @@ routed experts read on demand through a cache of 10.9 GB), Nano gives the same r
 to 5.1 tok/s, reading 0.15 to 0.17 GB a token from storage (half of the time is spent waiting
 for it), on the CPU and with CUDA, and 5.6 tok/s with `--mtp`, where a pass of several tokens
 shares its reads.
+
+### Mapped experts on x86-64
+
+On x86-64 the CPU multiplies up to four input rows with each MXFP4 expert row as
+it decodes the nibbles and E8M0 scales. The previous kernel expanded a row into a
+temporary float buffer and read it back for each token. The new kernel keeps the same
+eight float sums, including on AVX-512F where it processes two weight rows together.
+This also applies to Ergo. The bf16 trunk processes up to four rows and four tokens
+together on AVX-512F, preserving both halves of each AVX2 accumulator pair.
+
+Measured on a Threadripper 9970X with Nano's first 64 routed experts of layer 12
+(`layers.12.experts.0` through `63`), generated float32 inputs and one CPU thread.
+Median ns per 256 weights per token over 11 pairs in alternating order, before → after.
+Every output matched bit for bit.
+
+| Kernel and matrix | 1 token | 2 tokens | 4 tokens |
+|---|---:|---:|---:|
+| AVX-512F, w1 (4096 × 768) | 60.0 → 20.1 | 41.8 → 11.1 | 31.9 → 8.3 |
+| AVX-512F, w2 (768 × 4096) | 70.7 → 30.0 | 46.8 → 10.5 | 36.7 → 10.6 |
+| AVX2, w1 | 73.5 → 22.5 | 48.4 → 14.1 | 35.7 → 10.2 |
+| AVX2, w2 | 61.5 → 28.2 | 42.0 → 16.6 | 31.9 → 10.7 |
+
+For the whole native Nano release (`001e8a39`), `mistral5_check --long MODEL
+tools/bench/corpus.txt 8 --cpu --chunk 4 --steps 8 --dump FILE` produced the same
+2,359,296 float32 logits byte for byte before and after both changes. Two runs in
+opposite orders on cores 10 and 11 gave 0.9 / 1.3 → 1.4 / 1.5 tok/s in the eight
+steps and 1.0 / 1.4 → 1.3 / 1.9 after going back to the prompt. The machine was
+busy (load averages above 70) and page residency varied between runs, so these
+short runs are mainly a check of the results.
 
 ## Steps on a CUDA device
 
