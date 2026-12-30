@@ -20,8 +20,9 @@
 //!
 //! What a token may do is found by walking the vocabulary as a byte trie. Per grammar position
 //! the walk is done once: it gives the tokens accepted whatever lies under that position, and
-//! the few that run past it (a string's closing quote and what follows), which are checked
-//! against the actual stack. Masks are then cached per matcher state, so the tokens of a long
+//! those that run past it (a string's closing quote and what follows), which are checked
+//! against the actual stack. When many tokens run past a position, the walk uses the
+//! actual stack directly. Masks are cached per matcher state, so the tokens of a long
 //! string cost one lookup each.
 
 pub mod grammar;
@@ -308,7 +309,9 @@ struct StateMask {
 
 struct Inner {
     m: Matcher,
-    positions: HashMap<Pos, Arc<PosMask>>,
+    // None means too many tokens depend on this position's parent.
+    // Walk the trie from the full stack for each new state instead.
+    positions: HashMap<Pos, Option<Arc<PosMask>>>,
     states: HashMap<Vec<u32>, Arc<StateMask>>,
 }
 
@@ -328,6 +331,83 @@ fn set(bits: &mut [u64], i: u32) {
 
 fn get(bits: &[u64], i: usize) -> bool {
     bits.get(i >> 6).is_some_and(|w| (w >> (i & 63)) & 1 == 1)
+}
+
+/// Maximum number of tokens to replay individually against the parent stack.
+const REPLAY_LIMIT: usize = 4096;
+
+/// One grammar position walked across the vocabulary trie. Many prefixes
+/// reach the same stacks, especially inside a JSON string. Intern those
+/// stacks and compute each byte transition once during this walk.
+struct Walk<'a> {
+    g: &'a Grammar,
+    v: &'a Vocab,
+    m: &'a mut Matcher,
+    pm: &'a mut PosMask,
+    ids: HashMap<Vec<u32>, usize>,
+    stacks: Vec<Vec<u32>>,
+    steps: Vec<[u16; 256]>,
+}
+
+impl Walk<'_> {
+    fn step(&mut self, id: usize, b: u8) -> usize {
+        if let Some(table) = self.steps.get(id)
+            && table[b as usize] != u16::MAX
+        {
+            return table[b as usize] as usize;
+        }
+        let mut next = Vec::new();
+        self.m.step_byte(self.g, &self.stacks[id], b, &mut next);
+        let child = if let Some(&known) = self.ids.get(&next) {
+            known
+        } else {
+            let child = self.stacks.len();
+            self.stacks.push(next);
+            // Bound temporary tables to 128 KiB. Beyond the limit the
+            // child is private to this subtree and popped on return.
+            if child >= 256 {
+                return child;
+            }
+            self.steps.push([u16::MAX; 256]);
+            self.ids.insert(self.stacks[child].clone(), child);
+            child
+        };
+        if let Some(table) = self.steps.get_mut(id) {
+            table[b as usize] = child as u16;
+        }
+        child
+    }
+
+    fn visit(&mut self, node: u32, id: usize, past: bool) -> Option<()> {
+        let v = self.v;
+        let n = v.nodes[node as usize];
+        // OUT on entry means some parse already left the position's
+        // rule before the next byte, as reported by Matcher::step_byte.
+        let past = past || self.stacks[id].contains(&grammar::OUT);
+        for &(b, child) in &v.edges[n.edges.0 as usize..n.edges.1 as usize] {
+            let next = self.step(id, b);
+            if next == 0 && !past {
+                continue;
+            }
+            let c = v.nodes[child as usize];
+            let ends = &v.ends[c.ends.0 as usize..c.ends.1 as usize];
+            if next == 0 {
+                if self.pm.past.len() + ends.len() > REPLAY_LIMIT {
+                    return None;
+                }
+                self.pm.past.extend_from_slice(ends);
+            } else {
+                for &t in ends {
+                    set(&mut self.pm.accept, t);
+                }
+            }
+            self.visit(child, next, past)?;
+            if next >= self.steps.len() {
+                self.stacks.pop();
+            }
+        }
+        Some(())
+    }
 }
 
 impl Compiled {
@@ -364,10 +444,11 @@ impl Compiled {
             return next;
         }
         let mut state = state.to_vec();
+        let mut next = Vec::new();
         for &b in self.vocab.bytes(token) {
-            let mut next = Vec::new();
+            next.clear();
             m.step_byte(&self.g, &state, b, &mut next);
-            state = next;
+            std::mem::swap(&mut state, &mut next);
             if state.is_empty() {
                 break;
             }
@@ -375,42 +456,39 @@ impl Compiled {
         state
     }
 
-    /// Walks the trie under `node` with the stacks `state` (over the unknown stack
-    /// [`grammar::OUT`]); `past` says a stack already ran out of the rule.
-    fn walk(&self, m: &mut Matcher, node: u32, state: &[u32], past: bool, pm: &mut PosMask) {
-        let v = &self.vocab;
-        let n = v.nodes[node as usize];
-        for &(b, child) in &v.edges[n.edges.0 as usize..n.edges.1 as usize] {
-            let mut next = Vec::new();
-            let past = m.step_byte(&self.g, state, b, &mut next) || past;
-            if next.is_empty() && !past {
-                continue;
-            }
-            let c = v.nodes[child as usize];
-            for &t in &v.ends[c.ends.0 as usize..c.ends.1 as usize] {
-                if !next.is_empty() {
-                    set(&mut pm.accept, t);
-                } else {
-                    pm.past.push(t);
-                }
-            }
-            self.walk(m, child, &next, past, pm);
-        }
-    }
-
-    fn position(&self, inner: &mut Inner, pos: Pos) -> Arc<PosMask> {
-        if let Some(p) = inner.positions.get(&pos) {
-            return p.clone();
-        }
+    fn walk(&self, m: &mut Matcher, top: u32) -> Option<PosMask> {
         let mut pm = PosMask {
             accept: vec![0; self.vocab.len().div_ceil(64)],
             past: Vec::new(),
         };
-        let top = inner.m.at(pos, grammar::OUT);
-        self.walk(&mut inner.m, 0, &[top], false, &mut pm);
-        let pm = Arc::new(pm);
-        inner.positions.insert(pos, pm.clone());
-        pm
+        // Stack set 0 is empty and loops on every byte. Set 1
+        // starts with just the given stack.
+        Walk {
+            g: &self.g,
+            v: &self.vocab,
+            m,
+            pm: &mut pm,
+            ids: HashMap::from([(Vec::new(), 0), (vec![top], 1)]),
+            stacks: vec![Vec::new(), vec![top]],
+            steps: vec![[0; 256], [u16::MAX; 256]],
+        }
+        .visit(0, 1, false)?;
+        Some(pm)
+    }
+
+    fn position(&self, inner: &mut Inner, pos: Pos, stack: u32) -> Arc<PosMask> {
+        let cached = inner.positions.entry(pos).or_insert_with(|| {
+            let top = inner.m.at(pos, grammar::OUT);
+            // A whitespace rule can end after one space. Replaying every
+            // space-prefixed token individually may cost more than another
+            // trie walk, which prunes whole subtrees for the actual parent.
+            self.walk(&mut inner.m, top).map(Arc::new)
+        });
+        cached.clone().unwrap_or_else(|| {
+            // Only OUT can put tokens in the replay list. This stack
+            // ends at DONE, so the walk always completes.
+            Arc::new(self.walk(&mut inner.m, stack).expect("a complete stack has no unknown parent"))
+        })
     }
 
     fn state_mask(&self, state: &[u32]) -> Arc<StateMask> {
@@ -430,19 +508,21 @@ impl Compiled {
                     }
                 }
                 Some((pos, _)) => {
-                    let pm = self.position(inner, pos);
+                    let pm = self.position(inner, pos, s);
                     for (b, a) in bits.iter_mut().zip(&pm.accept) {
                         *b |= a;
                     }
+                    let (mut st, mut next) = (Vec::new(), Vec::new());
                     for &t in &pm.past {
                         if get(&bits, t as usize) {
                             continue;
                         }
-                        let mut st = vec![s];
+                        st.clear();
+                        st.push(s);
                         for &b in self.vocab.bytes(t) {
-                            let mut next = Vec::new();
+                            next.clear();
                             inner.m.step_byte(&self.g, &st, b, &mut next);
-                            st = next;
+                            std::mem::swap(&mut st, &mut next);
                             if st.is_empty() {
                                 break;
                             }
@@ -842,6 +922,40 @@ impl Constraint {
     }
 }
 
+/// Apply the grammar's cached bit mask in 64-token blocks. Report
+/// whether any token in this logit row was allowed, ignoring padding
+/// in the final word and tokens beyond the end of the row.
+fn mask_logits(logits: &mut [f32], bits: &[u64]) -> bool {
+    crate::kernels::wide(
+        #[inline(always)]
+        || {
+            let mut any = false;
+            let (blocks, tail) = logits.as_chunks_mut::<64>();
+            for (i, block) in blocks.iter_mut().enumerate() {
+                let keep = bits.get(i).copied().unwrap_or(0);
+                any |= keep != 0;
+                if keep == 0 {
+                    block.fill(f32::NEG_INFINITY);
+                } else if keep != u64::MAX {
+                    for (j, l) in block.iter_mut().enumerate() {
+                        if keep >> j & 1 == 0 {
+                            *l = f32::NEG_INFINITY;
+                        }
+                    }
+                }
+            }
+            for (i, l) in tail.iter_mut().enumerate() {
+                if get(bits, blocks.len() * 64 + i) {
+                    any = true;
+                } else {
+                    *l = f32::NEG_INFINITY;
+                }
+            }
+            any
+        },
+    )
+}
+
 impl TokenFilter for Constraint {
     fn mask(&mut self, logits: &mut [f32]) {
         let open = self.think.filter(|_| self.phase != Phase::Answer).map(|t| t.0 as usize);
@@ -860,13 +974,11 @@ impl TokenFilter for Constraint {
             .iter()
             .filter_map(|&s| logits.get(s as usize).map(|&l| (s as usize, l)))
             .collect();
-        let mut any = false;
-        for (i, l) in logits.iter_mut().enumerate() {
-            if get(&sm.bits, i) || open == Some(i) {
-                any = true;
-            } else {
-                *l = f32::NEG_INFINITY;
-            }
+        let opening = open.and_then(|i| logits.get(i).map(|&l| (i, l)));
+        let mut any = mask_logits(logits, &sm.bits);
+        if let Some((i, l)) = opening {
+            logits[i] = l;
+            any = true;
         }
         // Nothing can follow (the document is complete, or a dead end): the reply ends.
         if sm.complete || !any {

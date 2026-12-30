@@ -803,6 +803,50 @@ runs after warmup in one process per build on the same Linux host with
 four CPU threads. On the prompt IDs `[1, 63]`, all 262,144 logits matched
 bit for bit.
 
+## Host sampling and JSON constraints (December 30)
+
+Nucleus sampling without a top-k limit now filters 64 weights at a time,
+then partitions the remaining tokens by logit and token ID. It adds the
+weights in rank order and can skip lower partitions once the prefix reaches
+the requested mass. A draw reuses that total. The full softmax interleaves
+four independent 1,024-token sums, keeping the same order of addition.
+
+These are isolated `cut_candidates` timings on a shared Threadripper 9970X
+running Linux, using a saved row of real logits for each model, temperature
+1, top-p 0.95, top-k and min-p off. Each number is the median of seven
+alternating runs of five calls, compiled with `rustc -O`.
+
+| Logits | Before | After |
+|---|---:|---:|
+| NemoChonk Nano 95B | 9.90 ms | 1.24 ms |
+| Muse Glimmer 1.5 30B | 640 µs | 155 µs |
+| Qwen4-35B-A3B | 447 µs | 152 µs |
+
+Top-k 40 at temperature 0.7 took 21–27 µs in both builds. The retained
+IDs, weights, total weight, distributions and seeded draws agreed on seven
+saved rows, three synthetic rows and 2,400 randomized inputs. These timings
+exclude the model forward pass and device sampling.
+
+For JSON constraints, a trie walk reuses transitions between grammar stack
+sets. If over 4,096 tokens need the enclosing rule, a fresh walk uses that
+rule directly. A single space in Qwen4's vocabulary previously left over
+105,000 tokens to check one at a time. The sampler applies each cached
+mask in 64-token blocks.
+
+On the same host the following runs compiled a fresh schema and followed a
+short JSON reply (name, integer age, boolean and a string array, including
+Japanese text). The vocabulary trie was already built. The last two columns
+measure reapplying cached masks per token. Medians are over six alternating
+processes per build, excluding one warmup. Both builds produced identical
+masks at every token for this schema and for the unrestricted JSON object.
+
+| Tokenizer | Fresh before | Fresh after | Cached before | Cached after |
+|---|---:|---:|---:|---:|
+| Qwen4-35B-A3B | 381 ms | 21.8 ms | 159 µs | 7.9 µs |
+| Muse Glimmer 1.5 30B | 328 ms | 17.7 ms | 150 µs | 8.4 µs |
+| Nemotron-Labs-Cascade-3-30B-A3B | 269 ms | 11.1 ms | 95 µs | 4.5 µs |
+| OmniCoder-9B | 343 ms | 14.8 ms | 160 µs | 6.7 µs |
+
 ## Reply text on the host (December 21)
 
 The text a reply streams (`TextStream::delta`) was the decoding of the whole reply again at

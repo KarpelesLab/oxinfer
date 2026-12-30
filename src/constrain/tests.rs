@@ -159,6 +159,76 @@ fn person() -> Value {
 }
 
 #[test]
+fn masks_match_each_logit_even_across_vocabulary_boundaries() {
+    let masks = [0, 1 << 63, u64::MAX, 0x5555_5555_aaaa_aaaa, 1, 0];
+    for bits in [&masks[..], &masks[..2], &masks[1..2], &masks[..0]] {
+        for n in [0, 1, 63, 64, 65, 126, 127, 128, 129, 256, 257, 511] {
+            let mut logits: Vec<_> = (0..n).map(|i| if i % 3 == 0 { f32::NAN } else { i as f32 }).collect();
+            let before = logits.clone();
+            assert_eq!(mask_logits(&mut logits, bits), (0..n).any(|i| get(bits, i)));
+            for i in 0..n {
+                let want = if get(bits, i) { before[i] } else { f32::NEG_INFINITY };
+                assert_eq!(logits[i].to_bits(), want.to_bits());
+            }
+        }
+    }
+    // The opening token is the only possible token in this short
+    // row. If it is out of range, the dead-end stop must be restored.
+    let c = compiled(&vocab(), ResponseFormat::JsonObject);
+    let mut con = Constraint::new(c, Some((1, 2)), false, &[0]);
+    let mut row = [1.0, 2.0];
+    con.mask(&mut row);
+    assert_eq!(row, [f32::NEG_INFINITY, 2.0]);
+    let mut row = [3.0];
+    con.mask(&mut row);
+    assert_eq!(row, [3.0]);
+}
+
+#[test]
+fn large_trie_walks_match_stepping_individual_tokens() {
+    // Every space-prefixed token runs past the whitespace rule. The
+    // shared position must use each parent's own continuation.
+    let mut g = Grammar::new();
+    let space = g.byte(b' ');
+    let ws = g.rule(vec![vec![space]]);
+    let digit = g.class(&[(b'0', b'9')]);
+    let (x, y) = (g.byte(b'x'), g.byte(b'y'));
+    let (a, b) = (g.byte(b'0'), g.byte(b'2'));
+    let root = g.rule(vec![
+        vec![x, Sym::Rule(ws), a, digit, digit, digit],
+        vec![y, Sym::Rule(ws), b, digit, digit, digit],
+    ]);
+    let tokens: Vec<_> = (0..5000)
+        .map(|n| (format!(" {n:04}").into_bytes(), true))
+        .chain([(vec![b'x'], true), (vec![b'y'], true)])
+        .collect();
+    let v = Arc::new(Vocab::from_tokens(tokens, Vec::new()));
+    let c = Compiled::new(g, root, root, v);
+    for (prefix, start) in [(5000, 0), (5001, 2000)] {
+        let state = c.advance(&c.start(false), prefix);
+        let mask = c.state_mask(&state);
+        for id in 0..5000 {
+            assert_eq!(get(&mask.bits, id), (start..start + 1000).contains(&id));
+        }
+    }
+    // More distinct stack sets than the walk's temporary tables.
+    let mut g = Grammar::new();
+    let x = g.byte(b'x');
+    let root = g.rule(vec![vec![x; 280]]);
+    let items = ["x".repeat(255), "x".repeat(280), "x".repeat(281), format!("{}z", "x".repeat(270))];
+    let v = Arc::new(Vocab::from_tokens(
+        items.into_iter().map(|s| (s.into_bytes(), true)).collect(),
+        Vec::new(),
+    ));
+    let c = Compiled::new(g, root, root, v);
+    let state = c.start(false);
+    let mask = c.state_mask(&state);
+    for id in 0..4 {
+        assert_eq!(get(&mask.bits, id), !c.advance(&state, id as u32).is_empty());
+    }
+}
+
+#[test]
 fn masks_are_exact_along_documents() {
     let v = vocab();
     let c = compiled(&v, ResponseFormat::JsonSchema(person()));
