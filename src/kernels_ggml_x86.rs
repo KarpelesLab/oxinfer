@@ -2866,44 +2866,86 @@ unsafe fn st16(o: *mut f32, q: *const i8, s: __m256) {
     }
 }
 
-/// Expand eight blocks at a time for exact float prompts. For Q4_1
-/// and Q5_1 the stored bias can be far smaller than the scale, so
-/// recentering and reversing the offset would lose precision.
+/// Expand a tile of 256 signed codes or unsigned codes centered at
+/// `center`. The scales are per 16, optional affine biases per 32.
+#[inline(always)]
+unsafe fn expand_256(out: *mut f32, w: [__m512i; 4], sc: __m512, center: i8, bias: Option<__m256>) {
+    let center = _mm512_set1_epi8(center);
+    let mut scales = [0f32; 16];
+    let mut offsets = [0f32; 8];
+    _mm512_storeu_ps(scales.as_mut_ptr(), sc);
+    if let Some(mn) = bias {
+        _mm256_storeu_ps(offsets.as_mut_ptr(), mn);
+    }
+    for (j, pair) in w.iter().enumerate() {
+        let v = _mm512_sub_epi8(*pair, center);
+        let groups = [
+            _mm512_castsi512_si128(v),
+            _mm512_extracti32x4_epi32::<1>(v),
+            _mm512_extracti32x4_epi32::<2>(v),
+            _mm512_extracti32x4_epi32::<3>(v),
+        ];
+        for (k, g) in groups.into_iter().enumerate() {
+            let group = 4 * j + k;
+            let codes = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(g));
+            let mut y = _mm512_mul_ps(codes, _mm512_set1_ps(scales[group]));
+            if bias.is_some() {
+                y = _mm512_add_ps(y, _mm512_set1_ps(offsets[group / 2]));
+            }
+            _mm512_storeu_ps(out.add(16 * group), y);
+        }
+    }
+}
+
+/// Float prompts use the same register unpackers as quantized
+/// products. For Q4_1 and Q5_1 keep the original unsigned codes
+/// and the raw bias, which can be much smaller than the scale.
 ///
 /// # Safety
-/// AVX-512F and BW, AVX2 and F16C. Whole eight-block tiles of a
-/// block-of-32 format, with room in out for every weight.
+/// AVX-512F and BW, AVX2 and F16C. Whole tiles of a supported
+/// format, with room in out for every weight.
 #[target_feature(enable = "avx512f,avx512bw,avx2,f16c")]
-unsafe fn dequant_b32(kind: GgmlType, row: &[u8], out: *mut f32) {
+unsafe fn dequant_wide(kind: GgmlType, row: &[u8], out: *mut f32) {
     use GgmlType::*;
-    let center = _mm512_set1_epi8(match kind {
-        Q4_0 => 8,
-        Q5_0 => 16,
-        IQ4_NL => -128,
-        _ => 0,
-    });
-    for (i, b) in row.chunks_exact(8 * kind.type_size()).enumerate() {
-        let (w, sc, mn) = b32_tile::<false>(kind, b.as_ptr());
-        let mut scales = [0f32; 8];
-        let mut offsets = [0f32; 8];
-        _mm256_storeu_ps(scales.as_mut_ptr(), sc);
-        _mm256_storeu_ps(offsets.as_mut_ptr(), mn);
-        for (j, pair) in w.iter().enumerate() {
-            let v = _mm512_sub_epi8(*pair, center);
-            let groups = [
-                _mm512_castsi512_si128(v),
-                _mm512_extracti32x4_epi32::<1>(v),
-                _mm512_extracti32x4_epi32::<2>(v),
-                _mm512_extracti32x4_epi32::<3>(v),
-            ];
-            for (k, g) in groups.into_iter().enumerate() {
-                let block = 2 * j + k / 2;
-                let codes = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(g));
-                let mut y = _mm512_mul_ps(codes, _mm512_set1_ps(scales[block]));
-                if matches!(kind, Q4_1 | Q5_1) {
-                    y = _mm512_add_ps(y, _mm512_set1_ps(offsets[block]));
+    // Keep each unpacker within this target-feature function.
+    macro_rules! tiles {
+        ($n:expr,$center:expr, |$b:ident| $unpack:expr) => {
+            for (i, $b) in row.as_chunks::<$n>().0.iter().enumerate() {
+                let (w, s) = $unpack;
+                expand_256(out.add(i * QK_K), w, s, $center, None);
+            }
+        };
+    }
+    match kind {
+        Q8_0 => {
+            for (i, b) in row.as_chunks::<34>().0.iter().enumerate() {
+                let d = _mm512_set1_ps(f16at(b, 0));
+                for j in [0, 16] {
+                    let v = _mm_loadu_si128(b.as_ptr().add(2 + j).cast());
+                    let c = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(v));
+                    _mm512_storeu_ps(out.add(i * 32 + j), _mm512_mul_ps(c, d));
                 }
-                _mm512_storeu_ps(out.add(i * QK_K + 64 * j + 16 * k), y);
+            }
+        }
+        Q3_K => tiles!(110, 4, |b| q3_block(b)),
+        Q6_K => tiles!(210, 32, |b| q6_block(b)),
+        IQ4_XS => tiles!(136, -128, |b| iq4xs_block(b)),
+        MXFP4 => tiles!(136, 0, |b| {
+            let (w, s) = mx_block(b.as_ptr(), 0);
+            (w, per16(s))
+        }),
+        NVFP4 => tiles!(144, 0, |b| nvfp4_block(b, 0)),
+        _ => {
+            let center = match kind {
+                Q4_0 => 8,
+                Q5_0 => 16,
+                IQ4_NL => -128,
+                _ => 0,
+            };
+            for (i, b) in row.chunks_exact(8 * kind.type_size()).enumerate() {
+                let (w, sc, mn) = b32_tile::<false>(kind, b.as_ptr());
+                let bias = matches!(kind, Q4_1 | Q5_1).then_some(mn);
+                expand_256(out.add(i * QK_K), w, per16(sc), center, bias);
             }
         }
     }
@@ -2954,8 +2996,8 @@ pub(super) unsafe fn dequant_row(kind: GgmlType, row: &[u8], n: usize, out: *mut
     }
     let (bs, ts) = (kind.block_size(), kind.type_size());
     debug_assert_eq!(row.len(), n / bs * ts);
-    if b32_kind(kind) && wide_unpack(kind, row) {
-        dequant_b32(kind, row, out);
+    if wide_unpack(kind, row) || (matches!(kind, GgmlType::Q8_0 | GgmlType::Q6_K) && crate::kernels::i8gemm::available()) {
+        dequant_wide(kind, row, out);
         return true;
     }
     if grid_unpack(kind) {
@@ -3557,6 +3599,38 @@ mod tests {
                     rows_k_wide::<3>(&m, &act, got.as_mut_ptr(), 13, 0, 13);
                     rows_k_wide::<5>(&m, &act.at(3), got.as_mut_ptr().add(3 * 13), 13, 0, 13);
                     assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits), "{kind} width {n}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wide_float_expansion_matches_portable() {
+        use GgmlType::*;
+        if !crate::kernels::i8gemm::available() {
+            return;
+        }
+        let mut seed = 0x192b;
+        for kind in [Q8_0, Q3_K, Q6_K, IQ4_XS, MXFP4, NVFP4] {
+            let bs = kind.block_size();
+            let mut raw = random_blocks(kind, 256, &mut seed);
+            if matches!(kind, MXFP4 | NVFP4) {
+                for (i, b) in raw.chunks_exact_mut(kind.type_size()).enumerate() {
+                    b[0] = i as u8;
+                }
+            }
+            for nb in [1, 5, 8, 16, 256] {
+                let n = nb * bs;
+                let blocks = &raw[..nb * kind.type_size()];
+                let mut want = vec![0f32; n];
+                let mut got = vec![f32::NAN; n + 1];
+                dequantize_row(kind, blocks, &mut want);
+                // SAFETY: AVX2 checked with VNNI and a guard element
+                // follows the output for these whole blocks.
+                assert!(unsafe { dequant_row(kind, blocks, n, got.as_mut_ptr()) });
+                assert!(got[n].is_nan());
+                for i in 0..n {
+                    assert_eq!(want[i].to_bits(), got[i].to_bits(), "{kind} block count {nb} element {i}");
                 }
             }
         }
