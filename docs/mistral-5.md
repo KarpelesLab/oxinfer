@@ -921,6 +921,29 @@ CPU took 109.7 and 198.2 ms respectively (medians of five runs). CUDA and
 CPU chose the same positions in all 20 shapes tested, including single
 queries.
 
+On GB10 the CUDA kernel now reads four floats at once from shared memory
+for 128-wide keys with four or eight query heads. It keeps the same dot
+product order. A single test binary compared the two kernels in alternating
+order, with the same score buffers reused after warmup as in a native
+prompt. Each column gives the mean of two process medians, in milliseconds
+for 512 queries. Each process timed five iterations per shape. Both kernels
+chose the same positions as the CPU for all 20 shapes.
+
+| Heads | Context | Scalar reads | Four floats at once |
+|---|---:|---:|---:|
+| 4 | 16,384 | 2.31 | 2.06 |
+| 4 | 65,536 | 8.07 | 7.09 |
+| 4 | 131,072 | 16.50 | 14.26 |
+| 8 | 16,384 | 4.38 | 3.47 |
+| 8 | 65,536 | 16.08 | 12.66 |
+| 8 | 131,072 | 32.66 | 25.45 |
+
+The device benchmark now reuses the prompt buffers. Allocating them on
+every call varied widely with the host allocator. At 16,384 positions and
+four heads, the two scalar runs with fresh allocations took 2.47 and
+9.39 ms. At 65,536 positions and four heads, fresh allocations reversed
+the result (8.23 ms scalar, 8.67 ms vector).
+
 ### GDP prompt recurrence on CUDA
 
 A CUDA device with direct access to host pages runs the three-update GDP scan

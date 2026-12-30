@@ -4930,9 +4930,15 @@ __device__ __forceinline__ void score_tile(const float* q, const float* w, const
     if (p0 >= top) return;
     u32 np = top - p0 < TP ? top - p0 : TP;
     // In a warp all 32 threads read the same column of 32 keys. At width 128 these
-    // accesses all hit the same shared memory bank. XOR the column with the key's
-    // number (0 to 31), spreading both writes and reads over all 32 banks.
-    for (u32 i = threadIdx.x; i < np * d; i += blockDim.x) sk[wide ? i ^ (i >> 7) : i] = keys[(u64)p0 * d + i];
+    // accesses all hit the same shared memory bank. XOR by the key
+    // number in units of one load. A float4 stays together and each
+    // group of eight lanes covers all 32 banks.
+    constexpr bool vectors = __CUDA_ARCH__ == 1210 && heads != 0;
+    constexpr u32 width = vectors ? 4 : 1;
+    for (u32 i = threadIdx.x; i < np * d; i += blockDim.x) {
+        u32 col = wide ? i ^ ((i >> 7) * width) : i;
+        sk[col] = keys[(u64)p0 * d + i];
+    }
     for (u32 i = threadIdx.x; i < nr * ni * d; i += blockDim.x) sq[i] = q[(u64)r0 * ni * d + i];
     __syncthreads();
     u32 j = threadIdx.x / TP, pp = threadIdx.x % TP;
@@ -4947,14 +4953,36 @@ __device__ __forceinline__ void score_tile(const float* q, const float* w, const
     for (u32 h = 0; h < ni; h += group) {
         const float* qh = sq + (j * ni + h) * d;
         float a[group][8] = {};
-        for (u32 i = 0; i < chunks; i++) {
-            #pragma unroll
-            for (u32 lane = 0; lane < 8; lane++) {
-                u32 col = i * 8 + lane;
-                float v = key[wide ? col ^ pp : col];
+        if constexpr (vectors) {
+            // Read four adjacent elements of each shared row at once.
+            // Keep the eight dot-product accumulators independent.
+            #pragma unroll 4
+            for (u32 i = 0; i < 16; i++) {
                 #pragma unroll
-                for (u32 g = 0; g < group; g++) {
-                    a[g][lane] = __fadd_rn(a[g][lane], __fmul_rn(qh[g * d + col], v));
+                for (u32 lane = 0; lane < 8; lane += 4) {
+                    u32 col = i * 8 + lane;
+                    float4 k4 = *(const float4*)(key + (col ^ (pp * 4)));
+                    float kv[4] = {k4.x, k4.y, k4.z, k4.w};
+                    #pragma unroll
+                    for (u32 g = 0; g < group; g++) {
+                        float4 q4 = *(const float4*)(qh + g * d + col);
+                        float qv[4] = {q4.x, q4.y, q4.z, q4.w};
+                        #pragma unroll
+                        for (u32 l = 0; l < 4; l++)
+                            a[g][lane + l] = __fadd_rn(a[g][lane + l], __fmul_rn(qv[l], kv[l]));
+                    }
+                }
+            }
+        } else {
+            for (u32 i = 0; i < chunks; i++) {
+                #pragma unroll
+                for (u32 lane = 0; lane < 8; lane++) {
+                    u32 col = i * 8 + lane;
+                    float v = key[wide ? col ^ pp : col];
+                    #pragma unroll
+                    for (u32 g = 0; g < group; g++) {
+                        a[g][lane] = __fadd_rn(a[g][lane], __fmul_rn(qh[g * d + col], v));
+                    }
                 }
             }
         }
@@ -4973,7 +5001,8 @@ __device__ __forceinline__ void score_tile(const float* q, const float* w, const
 }
 extern "C" __global__ void index_scores(const float* q, const float* w, const float* keys, float* out,
                                         const u32* counts, u32 d, u32 ni, u32 n, u64 stride) {
-    extern __shared__ float sh[];
+    extern __shared__ float4 storage[];
+    float* sh = (float*)storage;
     if (d == 128 && ni == 4) score_tile<true, 4>(q, w, keys, out, counts, d, ni, n, stride, sh);
     else if (d == 128 && ni == 8) score_tile<true, 8>(q, w, keys, out, counts, d, ni, n, stride, sh);
     else if (d == 128) score_tile<true, 0>(q, w, keys, out, counts, d, ni, n, stride, sh);
