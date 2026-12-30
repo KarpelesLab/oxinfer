@@ -37,7 +37,7 @@ use crate::hadamard::Fold;
 use crate::model::Lin;
 use crate::quant::{PageVec, QBuf, f16_to_f32};
 use crate::safetensors::{ModelFiles, SafeTensors};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -2360,7 +2360,11 @@ impl ColdStore {
     /// its backing allocation on the last release, by either the cache or
     /// the pass. No active expert can borrow a returned buffer.
     fn recycle(&self, experts: Vec<Arc<ExpertW<'static>>>) {
-        let mut buffers = experts.into_iter().filter_map(Arc::into_inner).filter_map(|mut w| w.backing.take());
+        let buffers = experts.into_iter().filter_map(Arc::into_inner).filter_map(|mut w| w.backing.take());
+        self.save_buffers(buffers);
+    }
+
+    fn save_buffers(&self, mut buffers: impl Iterator<Item = Box<[u64]>>) {
         if let Some(buf) = buffers.next() {
             let mut free = self.free.lock().unwrap();
             if free.len() < FREE_BUFFERS {
@@ -2387,8 +2391,8 @@ impl ColdStore {
         vec![0u64; words].into_boxed_slice()
     }
 
-    /// Reads and decodes cold expert `e` of layer `l`: one buffer holds the entry as read (the
-    /// codes stay there, borrowed) and both matrices' scales and tables in f32.
+    /// Reads and decodes cold expert `e` of layer `l`. A single backing allocation
+    /// holds any table codes together with their f32 row scales and tables.
     fn load(&self, l: usize, e: usize, counters: &ColdCounters) -> Result<ExpertW<'static>> {
         let ent = self.index[l]
             .get(&(e as u32))
@@ -2405,13 +2409,36 @@ impl ColdStore {
             }
         };
         let (gk, dk) = (kd(&ent.gu_fmt)?, kd(&ent.dn_fmt)?);
-        let raw_words = ent.nbytes.div_ceil(8);
+        // Both matrices can borrow a single read buffer on a table-only
+        // expert. An NVFP4 side owns repacked blocks instead. Keep only
+        // the *other* side's codes in that case, and return the original
+        // buffer to the reader as soon as both conversions finish.
+        let keep = match (gk, dk) {
+            (Some(_), Some(_)) => None,
+            (Some(k), None) => Some(2 * mi * k.row_bytes(h)),
+            (None, Some(k)) => Some(h * k.row_bytes(mi)),
+            (None, None) => Some(0),
+        };
+        let code_bytes = keep.unwrap_or(ent.nbytes);
+        ensure!(code_bytes <= ent.nbytes, "layer {l}, expert {e}: codes past the entry");
         let (gf, df) = (gk.map_or(0, |k| 2 * mi + table_len(k)), dk.map_or(0, |k| h + table_len(k)));
-        let mut buf = self.buffer(raw_words + (gf + df).div_ceil(2));
-        let (raw_w, fl_w) = buf.split_at_mut(raw_words);
-        // SAFETY: plain bytes and floats over the buffer's words (any bit pattern is valid).
-        let raw = unsafe { std::slice::from_raw_parts_mut(raw_w.as_mut_ptr() as *mut u8, ent.nbytes) };
-        let fl = unsafe { std::slice::from_raw_parts_mut(fl_w.as_mut_ptr() as *mut f32, gf + df) };
+        let mut staging = keep.map(|_| self.buffer(ent.nbytes.div_ceil(8)));
+        let words = code_bytes.div_ceil(8);
+        let mut buf = self.buffer(words + (gf + df).div_ceil(2));
+        let (code_w, fl_w) = buf.split_at_mut(words);
+        fn bytes(words: &mut [u64]) -> &mut [u8] {
+            // SAFETY: the whole slice is initialized, with no padding.
+            // Every byte pattern is valid and the borrow remains exclusive.
+            unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast(), std::mem::size_of_val(words)) }
+        }
+        // SAFETY: fl_w holds at least ceil((gf + df) / 2) u64s, aligned
+        // for f32 and disjoint from code_w. Every f32 bit pattern is valid.
+        let fl = unsafe { std::slice::from_raw_parts_mut(fl_w.as_mut_ptr().cast::<f32>(), gf + df) };
+        let (raw, mut compact) = if let Some(temp) = &mut staging {
+            (&mut bytes(temp)[..ent.nbytes], Some(&mut bytes(code_w)[..code_bytes]))
+        } else {
+            (&mut bytes(code_w)[..ent.nbytes], None)
+        };
         pread(f, raw, ent.offset).with_context(|| format!("layer {l}: reading cold expert {e}"))?;
         counters.note(0, 0, ent.nbytes as u64);
         let mut parts: HashMap<(&str, &str), (usize, usize)> = HashMap::new();
@@ -2425,7 +2452,7 @@ impl ColdStore {
         }
         let (fg, fd) = fl.split_at_mut(gf);
         let raw: &[u8] = raw;
-        let side =
+        let mut side =
             |sd: &str, kind: Option<GgmlType>, fmt: &str, m: usize, n: usize, unrot: &[String], fl: &mut [f32]| -> Result<Side<'static>> {
                 let get = |nm: &str| -> Result<&[u8]> {
                     let (o, len) = parts
@@ -2460,6 +2487,14 @@ impl ColdStore {
                     *o = f16_to_f32(u16::from_le_bytes(*c));
                 }
                 fl[m..].copy_from_slice(table);
+                // With separate staging only one projection at most has
+                // table codes. Copy those before the staging buffer returns.
+                let codes: &[u8] = if let Some(kept) = compact.take() {
+                    kept.copy_from_slice(codes);
+                    kept
+                } else {
+                    codes
+                };
                 // SAFETY: the codes and floats live in the expert's buffer, which the expert keeps
                 // (and does not move: a boxed slice) for as long as its matrices exist.
                 let mut mat = GgufMatrix::new(
@@ -2483,12 +2518,17 @@ impl ColdStore {
             };
         let (gu, _, gu_out) = side("gu", gk, &ent.gu_fmt, 2 * mi, h, &self.unrotated[l][0], fg)?;
         let (dn, dn_in, dn_out) = side("dn", dk, &ent.dn_fmt, h, mi, &self.unrotated[l][1], fd)?;
-        // Code matrices borrow the read buffer. Each NVFP4 side owns its
+        // Code matrices borrow the backing buffer. Each NVFP4 side owns its
         // repacked blocks, including when both projections use that format.
         let bytes = buf.len() * 8 + if gk.is_none() { gu.bytes() } else { 0 } + if dk.is_none() { dn.bytes() } else { 0 };
         let mut w = ExpertW::new(gu, dn, gu_out, dn_in, dn_out).with_context(|| format!("layer {l}, expert {e}"))?;
         w.bytes = bytes;
-        w.backing = Some(buf);
+        if !buf.is_empty() {
+            w.backing = Some(buf);
+        }
+        if let Some(input) = staging {
+            self.save_buffers(std::iter::once(input));
+        }
         Ok(w)
     }
 }

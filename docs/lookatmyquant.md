@@ -92,7 +92,13 @@ ports:
   here (lm5-lm8 and nvfp4r experts in other builds). The hot ones are slabs of the layer files;
   the cold ones are read with `pread` from `layer_XX_cold.bin` (4096-byte aligned entries) into a
   bounded cache. The CPU groups routes in one pass and reads its missing experts in parallel.
-  It reuses buffers from evicted experts.
+  It reuses buffers from evicted experts. For table codes alone, both projections borrow
+  directly from the read buffer. When an expert includes `nvfp4r`, the CPU repacks each
+  such projection into its own blocks, copies any remaining table codes into the cache,
+  and returns the original read buffer for reuse. On the small synthetic split pack,
+  this reduces cached bytes per expert from 32,552 to 27,648 for an `rtr3` gate/up and
+  `nvfp4r` down, and from 27,688 to 13,824 with `nvfp4r` on both sides. The size of the
+  read from disk stays the same.
 - **N-gram table** (`ple_ngram.bin`, 160M rows of 128 in 21 buckets): a row is found through
   `ple_ngram_index.bin` (a bucket byte per row, read with `pread`; the per-block bucket counts,
   3.3 MB, kept in memory) and read with `pread`, then decoded and rotated back. Nothing of the

@@ -279,6 +279,10 @@ fn effective(q: &[f32], m: usize, n: usize, fin: &Fold, fout: Option<&Fold>) -> 
 /// experts 0-1 of each layer in memory with 2-3 in `layer_XX_cold.bin` (`split`) or all four
 /// in memory.
 fn write_tiny_pack(dir: &Path, twin: &Path, split: bool) {
+    write_tiny_pack_with_nv(dir, twin, split, (false, true));
+}
+
+fn write_tiny_pack_with_nv(dir: &Path, twin: &Path, split: bool, (nv_gu, nv_dn): (bool, bool)) {
     let dense = dir.with_extension("dense");
     crate::qwen::tiny::write_qwen4(&dense, false).unwrap();
     let files = ModelFiles::open(&dense, true).unwrap();
@@ -442,7 +446,7 @@ fn write_tiny_pack(dir: &Path, twin: &Path, split: bool) {
         lt.push(("exp.gu.s_in".into(), "I8", vec![h], i8b(&gu_in)));
         let gu_fold = fold(gu_in);
         let gfmt = |e: usize| {
-            if e == 1 {
+            if e == 1 || (e == 3 && nv_gu) {
                 ("nvfp4r", GgmlType::RTR2, 8u8)
             } else if e.is_multiple_of(2) {
                 ("rtr2", GgmlType::RTR2, 1u8)
@@ -451,7 +455,7 @@ fn write_tiny_pack(dir: &Path, twin: &Path, split: bool) {
             }
         };
         let dfmt = |e: usize| {
-            if e == 3 {
+            if e == 3 && nv_dn {
                 ("nvfp4r", GgmlType::RTR2, 8u8)
             } else if e < 2 {
                 ("rtr2", GgmlType::RTR2, 1u8)
@@ -1356,6 +1360,54 @@ fn cold_cache_preserves_repeated_routes_in_a_small_budget() {
 }
 
 #[test]
+fn repacked_cold_experts_release_the_source_immediately() {
+    let root = crate::testdir::path("lamq-nv-buffer");
+    for (nv_gu, nv_dn) in [(false, true), (true, false), (true, true)] {
+        let base = root.join(format!("{nv_gu}-{nv_dn}"));
+        let split = base.join("split");
+        write_tiny_pack_with_nv(&split, &base.join("twin"), true, (nv_gu, nv_dn));
+        let files = ModelFiles::open(&split, false).unwrap();
+        let cold = files.lamq().unwrap().cold().unwrap();
+        let raw = cold.index[0][&3].nbytes;
+        let first = cold.get_many(0, &[(3, 1)], 1).unwrap();
+        let w = &first[0];
+        assert_eq!(w.backing.is_none(), nv_gu && nv_dn);
+        assert_eq!(cold.stats().cached_bytes, w.bytes as u64);
+        assert_eq!(cold.stats().bytes_read, raw as u64);
+        let mut scales = 0;
+        let mut repacked = 0;
+        let mut snapshots = Vec::new();
+        for (lin, nv) in [(&w.gu, nv_gu), (&w.dn, nv_dn)] {
+            let crate::model::Weight::Gguf(mat) = &lin.w else { unreachable!() };
+            let sc = &mat.block_scales.as_ref().unwrap().s;
+            if nv {
+                repacked += lin.bytes();
+            } else {
+                scales += sc.len() * 4;
+            }
+            snapshots.push((mat.data.to_vec(), sc.to_vec()));
+        }
+        assert_eq!(w.bytes, w.gu.bytes() + w.dn.bytes() + scales);
+        // The old cache kept the entire file entry plus the repacked data.
+        let previous = raw.next_multiple_of(8) + scales + repacked;
+        assert!(previous - w.bytes >= repacked);
+        let mut spare = cold.free.lock().unwrap();
+        assert_eq!(spare.len(), 1);
+        // Poison the reusable allocation while the expert is still live.
+        spare[0].fill(u64::MAX);
+        drop(spare);
+        for (lin, (data, sc)) in [&w.gu, &w.dn].into_iter().zip(snapshots) {
+            let crate::model::Weight::Gguf(mat) = &lin.w else { unreachable!() };
+            assert_eq!(&*mat.data, data);
+            assert_eq!(&*mat.block_scales.as_ref().unwrap().s, sc);
+        }
+        let again = cold.get_many(0, &[(3, 1)], 1).unwrap();
+        assert!(Arc::ptr_eq(w, &again[0]));
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn cold_cache_recycles_after_the_last_reader_and_discards_failed_batches() {
     let base = crate::testdir::path("lamq-recycle");
     let split = base.join("split");
@@ -1364,12 +1416,14 @@ fn cold_cache_recycles_after_the_last_reader_and_discards_failed_batches() {
     let cold = files.lamq().unwrap().cold().unwrap();
     cold.cache.lock().unwrap().budget = 1;
     let first = cold.get_many(0, &[(2, 1), (3, 64)], 64).unwrap();
-    assert!(cold.free.lock().unwrap().is_empty());
+    // Expert 3 owns its repacked matrices. Its read buffer may already
+    // have been reused for expert 2, which borrows until the last drop.
+    let spare = cold.free.lock().unwrap().len();
     let another = first.clone();
     cold.recycle(first);
-    assert!(cold.free.lock().unwrap().is_empty());
+    assert_eq!(cold.free.lock().unwrap().len(), spare);
     cold.recycle(another);
-    assert_eq!(cold.free.lock().unwrap().len(), 1);
+    assert_eq!(cold.free.lock().unwrap().len(), spare + 1);
     let before = cold.stats().cached_bytes;
     assert!(cold.get_many(1, &[(2, 1), (usize::MAX, 1)], 1).is_err());
     assert_eq!(cold.stats().cached_bytes, before);
