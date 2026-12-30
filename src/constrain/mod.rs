@@ -36,7 +36,7 @@ use grammar::{DONE, Grammar, Matcher, Pos, RuleId, Sym};
 use schema::{Compiler, Dialect, Prims};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// What the answer of a reply must be ([`crate::engine::ChatConfig::response_format`]).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -903,14 +903,24 @@ impl TokenFilter for Constraint {
 /// An engine's vocabulary and its last compiled constraints (requests often repeat a schema).
 #[derive(Default)]
 pub struct Cache {
-    vocab: Option<Arc<Vocab>>,
+    vocab: Arc<OnceLock<Arc<Vocab>>>,
     compiled: Vec<(String, Arc<Compiled>)>,
 }
 
 impl Cache {
+    /// Another conversation of the same model. Its tokenizer is identical, so
+    /// the first session to need token bytes builds the trie for all of them.
+    /// Keep the request-specific schema cache local to each session.
+    pub(crate) fn fork(&self) -> Self {
+        Self {
+            vocab: self.vocab.clone(),
+            compiled: Vec::new(),
+        }
+    }
+
     /// The vocabulary of `tok` as bytes (computed once).
     pub fn vocab(&mut self, tok: &Tokenizer) -> Arc<Vocab> {
-        self.vocab.get_or_insert_with(|| Arc::new(Vocab::new(tok))).clone()
+        self.vocab.get_or_init(|| Arc::new(Vocab::new(tok))).clone()
     }
 
     /// The constraint of a reply in chat format `fmt`, or None when nothing constrains it.

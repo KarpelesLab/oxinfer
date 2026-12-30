@@ -61,7 +61,7 @@ impl Engine {
             lookup: reset_lookup(self.lookup.clone()),
             history: Vec::new(),
             history_media: Vec::new(),
-            constrain: Default::default(),
+            constrain: self.constrain.fork(),
             token_hook: None,
             pcache,
             pcache_min: self.pcache_min,
@@ -1160,12 +1160,15 @@ mod tests {
         opts.set("device", "cpu").unwrap();
         opts.prompt_cache = None;
         let engine = Engine::load(dir.to_str().unwrap(), &opts).unwrap();
-        let fork = engine.fork().unwrap();
+        let mut fork = engine.fork().unwrap();
         let pool = EnginePool::new(engine, 3, BatchOptions::default());
         assert_eq!(pool.len(), 3);
         assert!(std::ptr::eq(fork.tokenizer(), pool.tokenizer()));
+        let vocab = fork.token_vocab();
         for i in 0..pool.len() {
-            assert!(std::ptr::eq(pool.slot(i).tokenizer(), pool.tokenizer()));
+            let mut session = pool.slot(i);
+            assert!(std::ptr::eq(session.tokenizer(), pool.tokenizer()));
+            assert!(Arc::ptr_eq(&vocab, &session.token_vocab()));
         }
         std::fs::remove_dir_all(&dir).ok();
     }
