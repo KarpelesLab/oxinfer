@@ -34,8 +34,9 @@
 //! `--cpu-bench` times a real checkpoint on fixed token IDs. Run zero warms the model.
 //! Every subsequent run checks its logit hash against that chunk size’s warmup.
 //! `--routed-bench` times fresh CPU passes of a synthetic Mistral 5 with
-//! Q4, Q8 and GGUF Q4_K experts. It checks every hidden row for bitwise
-//! equality between independent projections and batched decode.
+//! MXFP4, Q4, Q8 and GGUF Q4_K experts. It checks every hidden row for
+//! bitwise equality against single-token steps for native MXFP4 and
+//! independent projections for the GGUF and repacked formats.
 
 use anyhow::{Context, Result};
 use oxinfer::mistral5::{Mistral5Config, Mistral5Model};
@@ -223,17 +224,20 @@ fn routed_bench(mut args: impl Iterator<Item = String>) -> Result<()> {
     tiny::write_tiny_gguf_as(gg.path(), &gguf, false, Some(GgmlType::Q4_K))?;
 
     println!("Synthetic Mistral 5, 6 of 16 experts, 512 × 1024, {threads} CPU threads, {rounds} timed ABBA rounds");
+    println!("The single column times one-token steps for MXFP4 and independent expert projections for Q4, Q8 and Q4_K.");
     println!(
         "{:<8} {:>4} {:>12} {:>12} {:>9}",
         "format", "rows", "single µs", "batch µs", "speedup"
     );
     for (name, path, quant, mode) in [
+        ("MXFP4", packed.path(), Quant::Bf16, ExpertsMode::InPlace),
         ("Q4", packed.path(), Quant::Q4, ExpertsMode::Repacked),
         ("Q8", packed.path(), Quant::Q8, ExpertsMode::Repacked),
         ("Q4_K", gguf.as_path(), Quant::Bf16, ExpertsMode::InPlace),
     ] {
         let files = ModelFiles::open(path, false)?;
         let m = Mistral5Model::load_with(Mistral5Config::load(path)?, &files, quant, mode)?;
+        let native = path == packed.path() && mode == ExpertsMode::InPlace;
         for n in [1, 2, 4, 7, 8, 15] {
             let tokens: Vec<u32> = (0..n).map(|i| (73 + i * 373) % 40).collect();
             let mut times = [Vec::new(), Vec::new()];
@@ -243,7 +247,17 @@ fn routed_bench(mut args: impl Iterator<Item = String>) -> Result<()> {
                     set_moe_batched(batched);
                     let mut session = m.new_session();
                     let start = Instant::now();
-                    let hidden = m.forward_hidden(&mut session, &tokens);
+                    // Native packed experts always batch their projections.
+                    // Compare the whole pass with its one-token steps.
+                    let hidden = if native && !batched && n > 1 {
+                        let mut rows = Vec::with_capacity(tokens.len() * m.cfg.dim);
+                        for token in tokens.chunks(1) {
+                            rows.extend(m.forward_hidden(&mut session, token));
+                        }
+                        rows
+                    } else {
+                        m.forward_hidden(&mut session, &tokens)
+                    };
                     let us = start.elapsed().as_secs_f64() * 1e6;
                     let bits: Vec<_> = hidden.iter().map(|v| v.to_bits()).collect();
                     anyhow::ensure!(

@@ -12749,8 +12749,12 @@ experts in route order. Native MXFP4 uses a separate path.
 
 `mistral5_check --routed-bench` generates a synthetic model with six of
 16 experts active per token, a latent width of 512 and an expert hidden
-width of 1024. Its small trunk makes expert costs stand out. The following
-times measure this fixture only. Production throughput also depends on
+width of 1024. Its small trunk makes expert costs stand out. The native
+MXFP4 run checks each hidden row against a one-token step and times the
+whole pass both ways. The other formats compare independent and batched
+expert projections within the same pass.
+
+The following times measure this fixture only. Production throughput also depends on
 trunk size, expert reuse, memory bandwidth and checkpoint layout.
 
 Median microseconds per hidden-state pass on ten DGX Spark Cortex-X925
