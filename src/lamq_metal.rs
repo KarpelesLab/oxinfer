@@ -3773,26 +3773,11 @@ pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usiz
     }
     let used: Vec<usize> = (0..ne).filter(|&e| !by[e].is_empty()).collect();
     let mut cache = core.cache.lock().unwrap_or_else(|e| e.into_inner());
-    let slots = cache.as_ref().map_or(0, |c| c.slots.len());
-    // Batches of experts, in ascending order, with at most a cache's worth of cold ones.
-    let mut batches: Vec<Vec<usize>> = Vec::new();
-    let mut cur: Vec<usize> = Vec::new();
-    let mut cold_in = 0;
-    for &e in &used {
-        let cold = lx.hot[e].is_none();
-        if cold && slots == 0 {
-            return false;
-        }
-        if cold && cold_in == slots {
-            batches.push(std::mem::take(&mut cur));
-            cold_in = 0;
-        }
-        cold_in += cold as usize;
-        cur.push(e);
-    }
-    if !cur.is_empty() {
-        batches.push(cur);
-    }
+    let Some(batches) = crate::lamq::slots::ExpertSlots::prompt_batches(cache.as_ref().map(|c| &c.slots), &used, |e| {
+        lx.cold[e].filter(|_| lx.hot[e].is_none()).map(|cd| cd.nbytes)
+    }) else {
+        return false;
+    };
     let pmax = batches
         .iter()
         .map(|b| b.iter().map(|&e| by[e].len()).sum::<usize>())
@@ -3840,7 +3825,7 @@ pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usiz
         e.bytes_slice(fl, i);
     };
     let mut ok = true;
-    for (bi, batch) in batches.iter().enumerate() {
+    for (bi, &batch) in batches.iter().enumerate() {
         // The batch's experts: in place, or read into the cache.
         let mut addrs: Vec<[u64; 8]> = Vec::with_capacity(batch.len());
         let mut need = Vec::new();

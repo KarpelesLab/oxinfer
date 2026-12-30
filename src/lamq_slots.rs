@@ -41,12 +41,10 @@ impl Drop for Allocation {
     }
 }
 
-/// Where a pack mixes expert sizes, reserve enough slots of each size to hold any one
-/// layer. The prompt can then keep its existing batches, and a miss cannot strand an
-/// expert whose peers are already using the cache. Divide the remaining bytes in
-/// proportion to the footprint of the remaining experts. None keeps uniform slots,
-/// including small caches that need to split a layer into batches.
-fn cold_slot_sizes(layers: impl Iterator<Item = impl Iterator<Item = usize>>, budget: usize) -> Option<Vec<usize>> {
+/// Reserve room in each size group for a whole layer when possible.
+/// Smaller caches still need space for a decode and its in-flight work.
+/// If that too would exceed the budget, use uniform slots.
+fn cold_slot_sizes(layers: impl Iterator<Item = impl Iterator<Item = usize>>, budget: usize, minimum: usize) -> Option<Vec<usize>> {
     let mut counts = std::collections::BTreeMap::<usize, (usize, usize)>::new();
     for layer in layers {
         let mut here = std::collections::BTreeMap::<usize, usize>::new();
@@ -66,6 +64,19 @@ fn cold_slot_sizes(layers: impl Iterator<Item = impl Iterator<Item = usize>>, bu
     for (&size, &(peak, total)) in &counts {
         reserve = reserve.checked_add(size.checked_mul(peak)?)?;
         all = all.checked_add(size.checked_mul(total)?)?;
+    }
+    if reserve > budget {
+        reserve = 0;
+        for (&size, (peak, _)) in &mut counts {
+            *peak = (*peak).min(minimum);
+            reserve = reserve.checked_add(size.checked_mul(*peak)?)?;
+        }
+        // If most of the budget goes to the per-group minima, the
+        // common layouts have too little room after rare ones take
+        // their share. Keep a single eviction queue for tiny caches.
+        if reserve > budget / 2 {
+            return None;
+        }
     }
     let extra = budget.min(all).checked_sub(reserve)?;
     let mut sizes = Vec::new();
@@ -91,11 +102,13 @@ struct Slot {
 
 pub(crate) struct ExpertSlots {
     slots: Vec<Slot>,
+    /// Number of slots per layout, including group zero for uniform slots.
+    capacities: HashMap<usize, usize>,
     map: HashMap<Key, usize>,
     clock: u64,
-    /// For small caches only, last decode use and recent count by cold
-    /// expert. Entries outlive eviction and are bounded by the pack's experts.
-    recent: HashMap<Key, (u64, u8)>,
+    /// Last decode use and a rolling history per cold expert. Entries
+    /// outlive eviction but are bounded by the pack's experts.
+    recent: HashMap<Key, (u64, u32)>,
     /// Free slots (0), prompt scratch space (1), then reuse priority.
     by_use: BTreeSet<(usize, u64, usize)>,
 }
@@ -107,7 +120,12 @@ impl ExpertSlots {
 
     fn grouped(groups: impl Iterator<Item = usize>) -> Self {
         let slots: Vec<_> = groups.map(|group| Slot { group, ..Slot::default() }).collect();
+        let mut capacities = HashMap::new();
+        for slot in &slots {
+            *capacities.entry(slot.group).or_default() += 1;
+        }
         Self {
+            capacities,
             by_use: slots.iter().enumerate().map(|(s, slot)| (slot.group, 0, s)).collect(),
             map: HashMap::with_capacity(slots.len()),
             slots,
@@ -117,7 +135,7 @@ impl ExpertSlots {
     }
 
     /// Choose a compact layout if it holds at least as many experts as
-    /// uniform slots and can fit any one layer. Both layouts reserve all
+    /// uniform slots and can fit a decode step. Both layouts reserve all
     /// slots before issuing reads or assigning device addresses.
     pub(crate) fn for_budget(
         layers: impl Iterator<Item = impl Iterator<Item = usize>>,
@@ -127,7 +145,7 @@ impl ExpertSlots {
         count: usize,
     ) -> Option<(Self, usize)> {
         let n = (budget / slot.max(1)).max(minimum).min(count);
-        let sizes = cold_slot_sizes(layers, budget);
+        let sizes = cold_slot_sizes(layers, budget, minimum);
         let mut slots = if let Some(sizes) = sizes.filter(|v| v.len() >= n || v.len() == count) {
             Self::grouped(sizes.into_iter())
         } else {
@@ -149,13 +167,44 @@ impl ExpertSlots {
         self.slots.first().is_some_and(|s| s.group != 0)
     }
 
-    pub(crate) fn claim_bytes(&mut self, layer: usize, e: usize, bytes: usize, keep_previous: bool) -> Option<(usize, bool)> {
-        let key = (layer as u32, e as u32);
+    fn group(&self, bytes: usize) -> Option<usize> {
         if self.mixed() {
-            self.claim_group(key, bytes.checked_next_multiple_of(4096)?, keep_previous)
+            bytes.checked_next_multiple_of(4096)
         } else {
-            self.claim(key, keep_previous)
+            Some(0)
         }
+    }
+
+    pub(crate) fn claim_bytes(&mut self, layer: usize, e: usize, bytes: usize, keep_previous: bool) -> Option<(usize, bool)> {
+        self.claim_group((layer as u32, e as u32), self.group(bytes)?, keep_previous)
+    }
+
+    /// Keep experts in ascending order so the sums stay identical. A batch
+    /// ends just before the first cold expert that would exceed its group's capacity.
+    /// Resident experts (no cold bytes) need no slot.
+    pub(crate) fn prompt_batches<'a>(
+        cache: Option<&Self>,
+        used: &'a [usize],
+        cold_bytes: impl Fn(usize) -> Option<usize>,
+    ) -> Option<Vec<&'a [usize]>> {
+        let mut batches = Vec::new();
+        let mut counts = HashMap::new();
+        let mut start = 0;
+        for (i, &e) in used.iter().enumerate() {
+            let Some(bytes) = cold_bytes(e) else { continue };
+            let slots = cache?;
+            let group = slots.group(bytes)?;
+            if counts.get(&group) == Some(slots.capacities.get(&group)?) {
+                batches.push(&used[start..i]);
+                counts.clear();
+                start = i;
+            }
+            *counts.entry(group).or_default() += 1;
+        }
+        if start < used.len() {
+            batches.push(&used[start..]);
+        }
+        Some(batches)
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -192,6 +241,7 @@ impl ExpertSlots {
 
     /// Returns (slot, needs a read). The current pass owns its slots until
     /// the next advance. Metal prefetch also keeps the previous pass in flight.
+    #[cfg(test)]
     fn claim(&mut self, key: Key, keep_previous: bool) -> Option<(usize, bool)> {
         self.claim_group(key, 0, keep_previous)
     }
@@ -261,24 +311,23 @@ impl ExpertSlots {
         }
     }
 
-    /// A cache smaller than a decode step can cycle through every slot
-    /// before reaching the same layer again. Give a repeated expert an extra
-    /// pass of priority per recent use, up to eight. Halve the count for
-    /// every four passes absent. Only actual routes count, not predictions.
+    /// Even when a decode step fits, its next routes can push out hot
+    /// experts just before their layer runs. As in the CPU streamer, each
+    /// pair of preceding visits in 32 passes earns one pass of priority,
+    /// with the last three counted twice. Preserve a longer prompt bonus.
+    /// Predictions never earn a bonus.
     pub(crate) fn decoded(&mut self, layer: usize, layers: usize, chosen: &[(u32, f32)]) {
-        if self.len() >= layers * chosen.len() {
-            return;
-        }
         let pass = layers as u64;
         for &(e, _) in chosen {
             let key = (layer as u32, e);
             let Some(&s) = self.map.get(&key) else { continue };
-            let (last, count) = self.recent.entry(key).or_default();
-            let periods = (self.clock - *last) / (4 * pass);
-            let repeats = *count >> periods.min(7);
+            let (last, visits) = self.recent.entry(key).or_default();
+            let age = ((self.clock - *last) / pass).clamp(1, u32::BITS as u64);
             *last = self.clock;
-            *count = (repeats + 1).min(8);
-            self.prioritize(s, self.clock + pass * u64::from(repeats));
+            *visits = visits.checked_shl(age as u32).unwrap_or(0) | 1;
+            let past = *visits >> 1;
+            let bonus = ((past.count_ones() + (past & 7).count_ones()) / 2).min(16);
+            self.prioritize(s, self.slots[s].priority.max(self.clock + pass * u64::from(bonus)));
         }
     }
 
@@ -304,6 +353,7 @@ mod tests {
             cold_slot_sizes(
                 [[4095, 4095, 4097], [4095, 4097, 4097]].into_iter().map(|l| l.into_iter()),
                 pages * 4096,
+                2,
             )
         };
         assert_eq!(sizes(5), None);
@@ -317,7 +367,34 @@ mod tests {
                 assert!(sizes.iter().filter(|&&s| s == n).count() >= 2);
             }
         }
-        assert_eq!(cold_slot_sizes(std::iter::once([4000, 4001].into_iter()), 8192), None);
+        assert_eq!(cold_slot_sizes(std::iter::once([4000, 4001].into_iter()), 8192, 2), None);
+    }
+
+    #[test]
+    fn prompt_batches_fit_small_mixed_caches_without_reordering() {
+        let layers = [[4096, 4096, 4096, 4096, 4096, 8192], [8192, 8192, 8192, 8192, 8192, 4096]];
+        let (mut c, bytes) = ExpertSlots::for_budget(layers.into_iter().map(|l| l.into_iter()), 12 * 4096, 8192, 2, 12).unwrap();
+        assert!(c.mixed());
+        assert_eq!((c.len(), bytes), (8, 12 * 4096));
+        let used = [0, 1, 2, 3, 4, 5, 6];
+        for (l, sizes) in layers.iter().enumerate() {
+            let cold = |e: usize| e.checked_sub(1).map(|i| sizes[i]);
+            let batches = ExpertSlots::prompt_batches(Some(&c), &used, cold).unwrap();
+            assert_eq!(batches, [&used[..5], &used[5..]]);
+            for batch in batches {
+                c.advance();
+                for &e in batch {
+                    if let Some(n) = cold(e) {
+                        assert!(c.claim_bytes(l, e, n, false).unwrap().1);
+                    }
+                }
+            }
+        }
+        assert!(ExpertSlots::prompt_batches(None, &used, |_| Some(4096)).is_none());
+        assert_eq!(ExpertSlots::prompt_batches(None, &used, |_| None).unwrap(), [&used[..]]);
+        let uniform = ExpertSlots::new(3);
+        let batches = ExpertSlots::prompt_batches(Some(&uniform), &used, |_| Some(4096)).unwrap();
+        assert_eq!(batches, [&used[..3], &used[3..6], &used[6..]]);
     }
 
     #[test]
@@ -455,11 +532,37 @@ mod tests {
         assert!(c.claim((0, 2), true).is_none());
         assert!(c.claim((0, 2), false).unwrap().1);
         assert!(c.claim((0, 3), false).is_none());
-        for _ in 0..32 {
+        // Age the routes by a full history of 32 four-layer passes.
+        for _ in 0..32 * 4 {
             c.advance();
         }
         c.decoded(0, 4, &[(0, 1.0)]);
         assert_eq!(c.recent[&(0, 0)].1, 1);
+    }
+
+    #[test]
+    fn rolling_priority_preserves_hot_experts_even_when_one_step_fits() {
+        let mut c = ExpertSlots::new(3);
+        let chosen = &[(0, 1.0)];
+        for i in 0..3 {
+            c.advance();
+            c.claim((0, 0), false).unwrap();
+            c.decoded(0, 2, chosen);
+            c.advance();
+            c.claim((1, i), false).unwrap();
+        }
+        c.advance();
+        c.claim((0, 1), false).unwrap();
+        c.advance();
+        c.claim((1, 3), false).unwrap();
+        c.advance();
+        assert!(!c.claim((0, 0), false).unwrap().1);
+        for _ in 0..64 {
+            c.advance();
+        }
+        let (slot, _) = c.claim((0, 0), false).unwrap();
+        c.decoded(0, 2, chosen);
+        assert_eq!(c.slots[slot].priority, c.clock);
     }
 
     #[test]
