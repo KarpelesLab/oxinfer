@@ -11,7 +11,8 @@ fn enabled(kind: GgmlType, n: usize) -> bool {
 }
 
 /// Process rows `r0..r1` of a job if its kernel applies. Trellises use
-/// AVX2. Lloyd-Max codes use AVX-512F where available.
+/// AVX2, pairing output rows where AVX-512F is available. Lloyd-Max
+/// codes also use AVX-512F for the in-register lookup.
 ///
 /// # Safety
 /// As `run_jobs`. `scales` and `table` belong to the job's matrix.
@@ -35,6 +36,10 @@ pub(super) unsafe fn run(job: &Job, scales: &[f32], table: &[f32], r0: usize, r1
                     LM5 => rows8::<5, false, $tc>(job, scales, table, c0, r0, r1),
                     LM6 => rows8::<6, false, $tc>(job, scales, table, c0, r0, r1),
                     LM8 => rows8::<8, false, $tc>(job, scales, table, c0, r0, r1),
+                    RTR1 if wide => trellis_pairs::<1, $tc>(job, scales, table, c0, r0, r1),
+                    RTR2 if wide => trellis_pairs::<2, $tc>(job, scales, table, c0, r0, r1),
+                    RTR3 if wide => trellis_pairs::<3, $tc>(job, scales, table, c0, r0, r1),
+                    RTR4 if wide => trellis_pairs::<4, $tc>(job, scales, table, c0, r0, r1),
                     RTR1 => rows8::<1, true, $tc>(job, scales, table, c0, r0, r1),
                     RTR2 => rows8::<2, true, $tc>(job, scales, table, c0, r0, r1),
                     RTR3 => rows8::<3, true, $tc>(job, scales, table, c0, r0, r1),
@@ -57,15 +62,25 @@ pub(super) unsafe fn run(job: &Job, scales: &[f32], table: &[f32], r0: usize, r1
     true
 }
 
+/// The codes run backwards. The highest window ends at bit
+/// 7*K + 12 (at most 40). read8 zero-fills at the row end.
+#[inline(always)]
+unsafe fn trellis8<const K: usize, const PAIR: bool>(src: &[u8], g: usize, table: &[f32]) -> __m256 {
+    let bits = read8(src, src.len() - (g + 1) * K);
+    let get = |i: usize| {
+        let p = table.as_ptr().add(((bits >> (i * K)) & 4095) as usize);
+        // Keep eight independent loads. When AVX-512F is enabled LLVM
+        // otherwise turns these into a slower vgatherqps on Zen 5.
+        if PAIR { p.read_volatile() } else { *p }
+    };
+    _mm256_setr_ps(get(7), get(6), get(5), get(4), get(3), get(2), get(1), get(0))
+}
+
 #[inline(always)]
 unsafe fn lookup8<const K: usize, const TR: bool>(src: &[u8], g: usize, table: &[f32]) -> __m256 {
     let p = table.as_ptr();
     if TR {
-        // The codes run backwards. The highest window ends at
-        // bit 7*K+12 (at most 40). read8 zero-fills at the row end.
-        let bits = read8(src, src.len() - (g + 1) * K);
-        let get = |i: usize| *p.add(((bits >> (i * K)) & 4095) as usize);
-        return _mm256_setr_ps(get(7), get(6), get(5), get(4), get(3), get(2), get(1), get(0));
+        return trellis8::<K, false>(src, g, table);
     }
     if K == 6 {
         // Two overlapping four-byte loads cover exactly six bytes.
@@ -145,6 +160,46 @@ unsafe fn rows8<const K: usize, const TR: bool, const TC: usize>(
         for (j, a) in sums.iter().enumerate() {
             *job.y.add((c0 + j) * job.m.n_out + r) = reduce(*a, job.t == 1 || job.independent) * scales[r];
         }
+    }
+}
+
+/// Broadcast each group of eight inputs over a pair of output rows.
+/// Each half keeps its own eight accumulators in the AVX2 kernel's
+/// order. A final unpaired row uses the ordinary eight-lane path.
+#[target_feature(enable = "avx2,avx512f")]
+unsafe fn trellis_pairs<const K: usize, const TC: usize>(job: &Job, scales: &[f32], table: &[f32], c0: usize, mut r: usize, r1: usize) {
+    let n = job.m.n_in;
+    let groups = n / 8;
+    let rb = groups * K;
+    let one = job.t == 1 || job.independent;
+    while r + 1 < r1 {
+        let src = &job.m.data[r * rb..(r + 2) * rb];
+        let (left, right) = src.split_at(rb);
+        let mut sums = [_mm512_setzero_ps(); TC];
+        for g in 0..groups {
+            let u = trellis8::<K, true>(left, g, table);
+            let v = trellis8::<K, true>(right, g, table);
+            let w = _mm512_castsi512_ps(_mm512_inserti64x4::<1>(
+                _mm512_castsi256_si512(_mm256_castps_si256(u)),
+                _mm256_castps_si256(v),
+            ));
+            for (j, a) in sums.iter_mut().enumerate() {
+                let row = job.x.as_ptr().add((c0 + j) * n + 8 * g);
+                let x = _mm512_castsi512_ps(_mm512_broadcast_i64x4(_mm256_loadu_si256(row.cast())));
+                *a = _mm512_add_ps(*a, _mm512_mul_ps(w, x));
+            }
+        }
+        for (j, &a) in sums.iter().enumerate() {
+            let dst = job.y.add((c0 + j) * job.m.n_out + r);
+            let lo = _mm512_castps512_ps256(a);
+            let hi = _mm256_castsi256_ps(_mm512_extracti64x4_epi64::<1>(_mm512_castps_si512(a)));
+            *dst = reduce(lo, one) * scales[r];
+            *dst.add(1) = reduce(hi, one) * scales[r + 1];
+        }
+        r += 2;
+    }
+    if r < r1 {
+        rows8::<K, true, TC>(job, scales, table, c0, r, r1);
     }
 }
 
@@ -300,7 +355,8 @@ mod tests {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             (seed >> 32) as u32
         };
-        let rows = 7;
+        // Starting at row 1 leaves three pairs and one tail.
+        let rows = 8;
         for kind in [LM4, LM5, LM6, LM8, RTR1, RTR2, RTR3, RTR4] {
             for n in [32, 64, 96, 512, 2048, 16384] {
                 let rb = kind.row_bytes(n);

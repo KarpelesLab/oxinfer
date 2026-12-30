@@ -167,6 +167,20 @@ and generated 24 greedy tokens with prompt caching and lookup drafting
 disabled. In a separate comparison, the logits for every position of the
 first 170 bytes and eight greedy steps matched byte for byte.
 
+### Paired trellis rows with AVX-512F (December 31)
+
+With AVX-512F the CPU broadcasts eight inputs across two output rows
+of RTR1, RTR2, RTR3 or RTR4. Each half of the register retains the
+eight running sums of the AVX2 kernel. An odd last row uses AVX2.
+
+In a separate A/B/B/A run on the same split pack, the median CLI
+prompt rate went from 43.3 to 49.3 tokens/s with 12 threads on CPUs
+0–11. The runs used the same 119-token prompt and generated 20 greedy
+tokens. At four threads the prompt rate went from 19.6 to 20.7 tokens/s
+and decoding stayed near 2.6 tokens/s. The host was shared, so timings
+varied. Every prompt and greedy logit in the separate byte comparison
+matched again.
+
 ### Earlier AVX-512F measurements (December 30)
 
 The first AVX-512F implementation handled widths divisible by 32. Two to
