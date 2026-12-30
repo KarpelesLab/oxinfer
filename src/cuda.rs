@@ -2289,7 +2289,7 @@ impl Drop for UpStage {
     }
 }
 
-/// Bytes of each [`UpStage`] buffer, and their number.
+/// Bytes of each [`UpStage`] buffer, and their number, on a discrete GPU.
 const UP_BUF: usize = 32 << 20;
 const UP_BUFS: usize = 4;
 
@@ -3637,17 +3637,21 @@ impl CudaBackend {
     /// driver's own buffers one after the other). False (some copies may have landed) on an
     /// error.
     fn upload_many(&self, jobs: &[(u64, *const u8, usize)]) -> bool {
+        // On unified memory two 8 MiB buffers already keep the copy
+        // engine busy. Pinning 128 MiB at startup costs another 60 ms
+        // on GB10. The layout is fixed for this backend's lifetime.
+        let (capacity, max_bufs) = if self.integrated { (8 << 20, 2) } else { (UP_BUF, UP_BUFS) };
         // The pieces of each buffer: (destination, source, bytes, offset in the buffer).
         let mut fills: Vec<Vec<(u64, usize, usize, usize)>> = vec![Vec::new()];
         let mut used = 0usize;
         for &(d, s, n) in jobs {
             let mut o = 0;
             while o < n {
-                if used == UP_BUF {
+                if used == capacity {
                     fills.push(Vec::new());
                     used = 0;
                 }
-                let len = (n - o).min(UP_BUF - used);
+                let len = (n - o).min(capacity - used);
                 fills.last_mut().unwrap().push((d + o as u64, s as usize + o, len, used));
                 used += len;
                 o += len;
@@ -3660,7 +3664,7 @@ impl CudaBackend {
                 return false;
             }
             *guard = Some(UpStage {
-                bufs: Vec::with_capacity(UP_BUFS),
+                bufs: Vec::with_capacity(max_bufs),
                 stream,
                 cu: self.cu.clone(),
                 ctx: self.ctx,
@@ -3669,9 +3673,9 @@ impl CudaBackend {
         let st = guard.as_mut().unwrap();
         // Pin only as many buffers as the upload can use. If the driver
         // refuses an extra buffer, reuse those already available.
-        while st.bufs.len() < fills.len().min(UP_BUFS) {
+        while st.bufs.len() < fills.len().min(max_bufs) {
             let (mut p, mut e) = (std::ptr::null_mut(), std::ptr::null_mut());
-            if unsafe { self.cu.cuMemAllocHost_v2(&mut p, UP_BUF) } != 0 {
+            if unsafe { self.cu.cuMemAllocHost_v2(&mut p, capacity) } != 0 {
                 break;
             }
             if unsafe { self.cu.cuEventCreate(&mut e, 2) } != 0 {
@@ -6349,6 +6353,40 @@ mod tests {
             Err(e) if e.to_string().starts_with("libnvrtc") => None,
             Err(e) => panic!("{e}"),
         }
+    }
+
+    #[test]
+    fn small_upload_buffers_split_matrices_and_preserve_alignment_gaps() {
+        let Some(mut be) = backend() else { return };
+        // Exercise the small buffers on discrete cards too. Each pass
+        // recycles a buffer in the middle of the second matrix.
+        be.integrated = true;
+        let n = (24 << 20) + 13;
+        let first = (8 << 20) - 31;
+        let skip = 31;
+        let mut data = vec![0u8; n];
+        let mut found = vec![0u8; n];
+        let mut dst = 0;
+        // SAFETY: both jobs and the readback lie inside the allocation.
+        // The sources stay live until upload_many has synchronized.
+        unsafe {
+            assert_eq!(be.cu.cuMemAlloc_v2(&mut dst, n), 0);
+            assert_eq!(be.cu.cuMemsetD8_v2(dst, 0xab, n), 0);
+            for salt in [13, 89] {
+                for (i, chunk) in data.chunks_mut(4096).enumerate() {
+                    chunk.fill((i % 251) as u8 ^ salt);
+                }
+                assert!(be.upload_many(&[
+                    (dst, data.as_ptr(), first),
+                    (dst + (first + skip) as u64, data.as_ptr().add(first + skip), n - first - skip),
+                ]));
+                assert_eq!(be.cu.cuMemcpyDtoH_v2(found.as_mut_ptr().cast(), dst, n), 0);
+                data[first..first + skip].fill(0xab);
+                assert!(found == data);
+            }
+            assert_eq!(be.cu.cuMemFree_v2(dst), 0);
+        }
+        assert!(be.up_stage.lock().unwrap().as_ref().unwrap().bufs.len() <= 2);
     }
 
     #[test]

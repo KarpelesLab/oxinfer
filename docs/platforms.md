@@ -1778,6 +1778,14 @@ went up from pages of the mapped file not yet in the process's page table, at ab
 Qwen4's first 97-token prompt took 42.7 s, now 2.2 s (the 19.2 GB in 1.4 s), MiniCPM5's whole
 CLI run 16.4 s -> 2.2 s.
 
+On a DGX Spark, bulk uploads now reuse two 8 MiB page-locked buffers.
+Discrete GPUs keep up to four 32 MiB buffers. In three warm-file runs
+per setting, the median time to allocate and upload 30,720 routed
+matrices of Qwen4-35B-A3B fell from 1.21 to 1.00 seconds for UD-Q4_K_M
+(19,216 MiB) and from 645 to 538 ms for GSQ-RCO IQ2_S (9,612 MiB).
+Both configurations produced identical greedy text per model. The
+smaller buffers also leave 112 MiB more host memory unpinned.
+
 The other GGUF MoE families on the same card (192 threads, load averages 100-175; 128 greedy
 tokens, prompt lookup off, two prompts; `OXINFER_GPU_DECODE_CHECK=1` over 48 steps of each):
 
