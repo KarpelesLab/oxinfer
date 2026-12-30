@@ -434,16 +434,34 @@ struct Part {
     bytes: u64,
 }
 
-/// The parts kept in the page cache between uses (least recently used out first), and the
-/// parts of the units in use.
+/// Evict the lowest priority first, with ties in least-recently-used order.
+type PartRank = (u64, u64);
+type PartId = (usize, usize);
+
+#[derive(Default)]
+struct PartHistory {
+    last: u64,
+    count: u8,
+    /// A demand read can be released several units later by a GPU pass.
+    /// Do not use its score again for a prediction.
+    active: bool,
+}
+
+/// The parts kept in the page cache between uses, and the parts of
+/// the units in use. Cache entries and device mappings follow actual
+/// admissions. Only small routing counters survive an eviction.
 #[derive(Default)]
 struct PartCache {
     cap: u64,
     used: u64,
     clock: u64,
-    /// `(unit, part)` -> (last use, bytes), and the same keyed by last use.
-    entries: std::collections::HashMap<(usize, usize), (u64, u64)>,
-    by_use: std::collections::BTreeMap<u64, (usize, usize)>,
+    /// Number of units with on-demand parts, and a clock in such visits.
+    layers: u64,
+    visit: u64,
+    /// Last sparse visit and count, bounded by the parts in the model.
+    recent: std::collections::HashMap<PartId, PartHistory>,
+    entries: std::collections::HashMap<PartId, (PartRank, u64)>,
+    by_use: std::collections::BTreeMap<PartRank, PartId>,
     in_use: Vec<(usize, usize)>,
     /// Predicted parts waiting for the reader, the one it is reading, and those it has read and
     /// no pass has used yet.
@@ -465,14 +483,41 @@ struct PartCache {
 }
 
 impl PartCache {
-    /// Marks `k` used now; true if it was cached.
-    fn touch(&mut self, k: (usize, usize)) -> bool {
+    /// A cache too small for one pass through the routed layers can
+    /// miss even an expert used on every token. Give repeated actual
+    /// routes a head start, decaying over time. A large cache keeps
+    /// ordinary recency. Prompt scans still use the model's keep list.
+    fn begin_routes(&mut self, scan: bool, bytes: u64) -> bool {
+        self.visit += 1;
+        !scan && self.cap != 0 && self.layers > 1 && self.cap < bytes.saturating_mul(self.layers)
+    }
+
+    fn route(&mut self, k: PartId) {
+        let h = self.recent.entry(k).or_default();
+        let decay = ((self.visit - h.last) / (4 * self.layers)).min(7);
+        h.count = ((h.count >> decay) + 1).min(9);
+        h.last = self.visit;
+        h.active = true;
+    }
+
+    fn rank(&mut self, k: PartId) -> PartRank {
         self.clock += 1;
+        let score = self
+            .recent
+            .get(&k)
+            .filter(|h| h.active)
+            .map_or(0, |h| h.last + u64::from(h.count - 1) * self.layers);
+        (self.visit.max(score), self.clock)
+    }
+
+    /// Marks `k` used now; true if it was cached.
+    fn touch(&mut self, k: PartId) -> bool {
+        let rank = self.rank(k);
         match self.entries.get_mut(&k) {
             Some(e) => {
                 self.by_use.remove(&e.0);
-                e.0 = self.clock;
-                self.by_use.insert(self.clock, k);
+                e.0 = rank;
+                self.by_use.insert(rank, k);
                 true
             }
             None => false,
@@ -489,9 +534,12 @@ impl PartCache {
         if bytes > self.cap || (scan && self.used + bytes > self.cap) {
             return vec![k];
         }
-        self.clock += 1;
-        self.entries.insert(k, (self.clock, bytes));
-        self.by_use.insert(self.clock, k);
+        let rank = self.rank(k);
+        if self.used + bytes > self.cap && self.by_use.first_key_value().is_some_and(|(&oldest, _)| oldest > rank) {
+            return vec![k];
+        }
+        self.entries.insert(k, (rank, bytes));
+        self.by_use.insert(rank, k);
         self.used += bytes;
         if let Some(l) = &mut self.log {
             l.push((k, true));
@@ -537,6 +585,13 @@ impl PartCache {
         for &k in keep.iter().rev().filter(|k| scan && used.contains(k)) {
             if !self.touch(k) {
                 out.extend(self.admit(k, bytes(k), false));
+            }
+        }
+        if !self.recent.is_empty() {
+            for k in used {
+                if let Some(h) = self.recent.get_mut(k) {
+                    h.active = false;
+                }
             }
         }
         out
@@ -971,6 +1026,7 @@ impl Streamer {
         }
         let n = order.len();
         let n_units = built.len();
+        let layers = built.iter().filter(|u| !u.parts.is_empty()).count() as u64;
         let held_fits = !DeviceMemory::detect().too_big(maps.iter().map(|m| m.1 as u64).sum());
         let rate = AtomicU64::new(opts.flash_bytes_per_sec.map_or(0, f64::to_bits));
         let inner = Arc::new(Inner {
@@ -996,6 +1052,7 @@ impl Streamer {
             c: Counters::default(),
             parts: Mutex::new(PartCache {
                 cap: part_cache,
+                layers,
                 ..Default::default()
             }),
             demand: std::sync::atomic::AtomicUsize::new(0),
@@ -1100,7 +1157,8 @@ impl Streamer {
                 .chain(pc.loading.iter())
                 .copied()
                 .collect();
-            let gone: Vec<((usize, usize), u64, u64)> = pc
+            pc.recent.clear();
+            let gone: Vec<(PartId, PartRank, u64)> = pc
                 .entries
                 .iter()
                 .filter(|(k, _)| !busy.contains(k))
@@ -1183,6 +1241,12 @@ impl Streamer {
             // cached ones as the passes before it left it: what it wants kept, it says
             // (`keep_parts`).
             let scan = scan_pass(ids.len(), unit.parts.len());
+            let bytes = if !scan && pc.cap > 0 && inner.managed && inner.opts.evict {
+                ids.iter().filter_map(|&p| unit.parts.get(p)).map(|p| p.bytes).sum()
+            } else {
+                0
+            };
+            let small = pc.begin_routes(scan, bytes);
             for &p in ids {
                 let Some(part) = unit.parts.get(p) else { continue };
                 if pc.in_use.contains(&(u, p)) {
@@ -1194,6 +1258,9 @@ impl Streamer {
                 if let Some(i) = pc.ready.iter().position(|&k| k == (u, p)) {
                     pc.ready.swap_remove(i);
                     inner.c.parts_prefetch_used.fetch_add(1, Relaxed);
+                }
+                if small {
+                    pc.route((u, p));
                 }
                 if if scan { pc.entries.contains_key(&(u, p)) } else { pc.touch((u, p)) } {
                     inner.c.parts_cached.fetch_add(1, Relaxed);
@@ -1319,8 +1386,7 @@ impl Streamer {
         let mut pc = inner.parts.lock().unwrap();
         pc.keep.retain(|k| k.0 != u);
         // Two thirds of the part cache, a unit's share of it.
-        let units = inner.units.iter().filter(|x| !x.parts.is_empty()).count().max(1) as u64;
-        let mut room = pc.cap / 3 * 2 / units;
+        let mut room = pc.cap / 3 * 2 / pc.layers.max(1);
         for &p in ids {
             let Some(part) = unit.parts.get(p) else { continue };
             if part.bytes > room {
@@ -2702,6 +2768,69 @@ mod tests {
         assert_eq!(pc.admit((3, 0), 10, true), vec![(3, 0)]);
         assert!(pc.entries.contains_key(&(1, 0)) && !pc.entries.contains_key(&(3, 0)));
         assert_eq!(pc.used, 30);
+    }
+
+    #[test]
+    fn smaller_than_a_pass_keeps_frequent_routes_but_follows_a_change() {
+        let mut pc = PartCache {
+            cap: 20,
+            layers: 4,
+            ..Default::default()
+        };
+        for frequent in [0, 1] {
+            let mut hits = 0;
+            for step in 0..24 {
+                for layer in 0..4 {
+                    let k = (layer, if layer < 2 { frequent } else { step % 8 });
+                    assert!(pc.begin_routes(false, 10));
+                    pc.route(k);
+                    if pc.touch(k) && layer < 2 {
+                        hits += 1;
+                    }
+                    pc.settle(&[k], &[], false, &|_| 10);
+                    assert!(pc.used <= pc.cap);
+                    assert_eq!(pc.entries.len(), pc.by_use.len());
+                }
+            }
+            assert!(hits >= 20, "only {hits} repeated hits");
+            assert!(pc.entries.contains_key(&(0, frequent)));
+        }
+        assert!(!pc.begin_routes(true, 1000));
+        assert!(!pc.begin_routes(false, 5));
+        let n = pc.recent.len();
+        // An unused prediction doesn't gain priority even after repeated admissions.
+        for _ in 0..50 {
+            pc.admit((4, 4), 10, false);
+        }
+        assert_eq!(pc.recent.len(), n);
+        assert!(!pc.recent.contains_key(&(4, 4)));
+    }
+
+    #[test]
+    fn delayed_releases_keep_the_score_only_for_the_demand_read() {
+        let mut pc = PartCache {
+            cap: 10,
+            layers: 4,
+            ..Default::default()
+        };
+        let k = (0, 0);
+        for _ in 0..2 {
+            assert!(pc.begin_routes(false, 10));
+            pc.route(k);
+            pc.touch(k);
+            pc.begin_routes(false, 10);
+            pc.settle(&[k], &[], false, &|_| 10);
+        }
+        let (rank, _) = pc.entries[&k];
+        assert!(rank.0 > pc.visit);
+        assert_eq!(pc.rank(k).0, pc.visit);
+        assert_eq!(pc.admit((1, 0), 10, false), vec![(1, 0)]);
+        for _ in 0..4 {
+            pc.begin_routes(false, 10);
+        }
+        assert_eq!(pc.admit((1, 0), 10, false), vec![k]);
+        assert_eq!(pc.admit(k, 10, false), vec![(1, 0)]);
+        assert_eq!(pc.entries[&k].0.0, pc.visit);
     }
 
     /// After a scan the parts it asked to keep are the most recent ones, the most wanted last
