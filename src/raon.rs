@@ -258,6 +258,41 @@ pub struct RaonSession {
     checkpoints: Vec<std::sync::Arc<Checkpoint>>,
 }
 
+/// A restore starts a fresh recording window at the saved position. Earlier
+/// checkpoints are specific to the request that wrote the file.
+impl crate::snapshot::SessionState for RaonSession {
+    fn write_state<W: std::io::Write>(&self, w: &mut crate::snapshot::SnapWriter<W>) -> Result<()> {
+        w.u64s("raon.pos", &[self.pos as u64])?;
+        for (l, state) in self.layers.iter().enumerate() {
+            let key = format!("raon.{l}");
+            match state {
+                LayerState::Rda(k) => k.write_state(w, &key)?,
+                LayerState::Mla(c) => c.write_state(w, &key)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn read_state(&mut self, r: &mut crate::snapshot::SnapReader) -> Result<()> {
+        let pos = usize::try_from(r.u64s_exact("raon.pos", 1)?[0])?;
+        for (l, state) in self.layers.iter_mut().enumerate() {
+            let key = format!("raon.{l}");
+            match state {
+                LayerState::Rda(k) => k.read_state(r, &key)?,
+                LayerState::Mla(c) => c.read_state(r, &key, pos)?,
+            }
+        }
+        self.pos = pos;
+        self.rec = None;
+        self.checkpoints.clear();
+        Ok(())
+    }
+
+    fn truncatable(&self) -> bool {
+        false
+    }
+}
+
 /// What a session cannot rebuild of an earlier position once it has gone further: every RDA
 /// layer's recurrent and convolution states as they were there. The MLA caches keep every
 /// position and are cut back. See [`RaonSession::checkpoint`].
@@ -482,7 +517,7 @@ impl<'a> RaonModel<'a> {
                         s: vec![0.0; d * dm.hd],
                         conv: vec![0.0; 3 * (dm.kc - 1) * d],
                     }),
-                    Attn::Mla(_) => LayerState::Mla(MlaCache::default()),
+                    Attn::Mla(_) => LayerState::Mla(MlaCache::new(self.cfg.kv_lora_rank, self.cfg.qk_rope_head_dim, 0)),
                 })
                 .collect(),
             pos: 0,
@@ -863,8 +898,7 @@ impl<'a> RaonModel<'a> {
             Some(r) if len >= r.pos => r,
             _ => panic!("Raon: the recurrent (RDA) state cannot go back before the last recorded pass"),
         };
-        let c = &self.cfg;
-        let dm = c.rda_dims();
+        let dm = self.cfg.rda_dims();
         let (nh, d) = (dm.nh, dm.nh * dm.hd);
         let n = len - rec.pos;
         for (l, kr) in &mut rec.rda {
@@ -883,9 +917,7 @@ impl<'a> RaonModel<'a> {
         }
         for st in &mut sess.layers {
             if let LayerState::Mla(cache) = st {
-                cache.c.truncate(len * c.kv_lora_rank);
-                cache.r.truncate(len * c.qk_rope_head_dim);
-                cache.len = cache.len.min(len);
+                cache.truncate(len);
             }
         }
         sess.pos = len;
@@ -905,7 +937,6 @@ impl<'a> RaonModel<'a> {
         let Some(cp) = sess.checkpoints.iter().find(|c| c.pos == len).cloned() else {
             bail!("Raon: no checkpoint of position {len} to go back to (at {})", sess.pos);
         };
-        let c = &self.cfg;
         let mut rda = cp.rda.iter();
         for st in &mut sess.layers {
             match st {
@@ -915,9 +946,7 @@ impl<'a> RaonModel<'a> {
                     k.conv.copy_from_slice(&from.conv);
                 }
                 LayerState::Mla(cache) => {
-                    cache.c.truncate(len * c.kv_lora_rank);
-                    cache.r.truncate(len * c.qk_rope_head_dim);
-                    cache.len = cache.len.min(len);
+                    cache.truncate(len);
                 }
             }
         }

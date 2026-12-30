@@ -46,6 +46,7 @@
 use crate::config::YarnParams;
 use crate::intervene::Target;
 use crate::kernels::*;
+use crate::kimi::MlaCache;
 use crate::mistral4::{SendPtrV, layer_norm_rows, load_kv_b, per_head, top_positions};
 use crate::model::{Lin, Quant, Table, linear, linear_multi, load_lin, table_quant};
 use crate::moe::{Act, Experts, NeedExperts};
@@ -461,16 +462,6 @@ struct Oe<'a> {
     ignore: Vec<bool>,
 }
 
-/// An attention's cache: per position the normed (and scaled) latent `[lat]`, the rotated shared
-/// key lanes `[dr]` and, with an indexer, the index key `[D]`.
-#[derive(Clone, Default)]
-struct MlaCache {
-    c: Vec<f32>,
-    r: Vec<f32>,
-    idx: Vec<f32>,
-    len: usize,
-}
-
 /// Decoding state.
 #[derive(Clone)]
 pub struct LongcatSession {
@@ -482,6 +473,33 @@ pub struct LongcatSession {
     pub pos: usize,
     /// Runtime interventions ([`crate::intervene`]).
     pub iv: crate::intervene::State,
+}
+
+impl crate::snapshot::SessionState for LongcatSession {
+    fn write_state<W: std::io::Write>(&self, w: &mut crate::snapshot::SnapWriter<W>) -> Result<()> {
+        w.u64s("longcat.pos", &[self.pos as u64])?;
+        // Zero marks an n-gram boundary. All u32 token IDs fit after the shift.
+        let hist: Vec<u64> = self.hist.iter().map(|&id| (id + 1) as u64).collect();
+        w.u64s("longcat.hist", &hist)?;
+        for (a, cache) in self.caches.iter().enumerate() {
+            cache.write_state(w, &format!("longcat.{a}"))?;
+        }
+        Ok(())
+    }
+
+    fn read_state(&mut self, r: &mut crate::snapshot::SnapReader) -> Result<()> {
+        let pos = usize::try_from(r.u64s_exact("longcat.pos", 1)?[0])?;
+        let hist = r.u64s_exact("longcat.hist", pos)?;
+        if hist.iter().any(|&id| id > u32::MAX as u64 + 1) {
+            bail!("snapshot: invalid LongCat n-gram token");
+        }
+        self.hist = hist.into_iter().map(|id| id as i64 - 1).collect();
+        for (a, cache) in self.caches.iter_mut().enumerate() {
+            cache.read_state(r, &format!("longcat.{a}"), pos)?;
+        }
+        self.pos = pos;
+        Ok(())
+    }
 }
 
 /// The keys each query of a pass attends to: None = every earlier key, or the sorted positions
@@ -778,7 +796,13 @@ impl<'a> LongcatModel<'a> {
 
     pub fn new_session(&self) -> LongcatSession {
         LongcatSession {
-            caches: vec![MlaCache::default(); 2 * self.layers.len()],
+            caches: (0..2 * self.layers.len())
+                .map(|a| {
+                    let cfg = &self.cfg;
+                    let di = cfg.index.as_ref().filter(|_| cfg.has_indexer(a)).map_or(0, |ix| ix.head_dim);
+                    MlaCache::new(cfg.kv_lora_rank, cfg.qk_rope_head_dim, di)
+                })
+                .collect(),
             hist: Vec::new(),
             pos: 0,
             iv: Default::default(),
@@ -1222,13 +1246,8 @@ impl<'a> LongcatModel<'a> {
         if len >= sess.pos {
             return;
         }
-        let c = &self.cfg;
-        let di = c.index.as_ref().map_or(0, |ix| ix.head_dim);
         for cache in &mut sess.caches {
-            cache.c.truncate(len * c.kv_lora_rank);
-            cache.r.truncate(len * c.qk_rope_head_dim);
-            cache.idx.truncate(len * di);
-            cache.len = cache.len.min(len);
+            cache.truncate(len);
         }
         sess.hist.truncate(len);
         sess.pos = len;

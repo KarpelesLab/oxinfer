@@ -3023,15 +3023,15 @@ fn run(mut args: Args) -> Result<()> {
         "mistral_large4" | "mistral_large4_text" => generate(args, run_mistral4),
         "deepseek_v4" | "deepseek_v41" | "ernie5_5_moe" => generate(args, run_deepseek4),
         m if oxinfer::glm5::is_model_type(m) => generate(args, run_glm5),
-        m if oxinfer::longcat::is_model_type(m) => run_longcat(args),
-        "kimi_k3" | "kimi_k31" => run_kimi(args),
+        m if oxinfer::longcat::is_model_type(m) => generate(args, run_longcat),
+        "kimi_k3" | "kimi_k31" => generate(args, run_kimi),
         m if oxinfer::mistral5::is_model_type(m) => run_mistral5(args),
         "ergo" => generate(args, run_ergo),
         m if oxinfer::nemotron::is_model_type(m) => generate(args, run_nemotron),
         m if oxinfer::inkling::is_model_type(m) => generate(args, run_inkling),
         m if oxinfer::unlimited_ocr::is_model_type(m) || oxinfer::unlimited_svg::is_model_type(m) => unlimited_ocr_cli::run(&args),
         "ricursive" => generate(args, run_ripple),
-        "raon1_nano" => run_raon(args),
+        "raon1_nano" => generate(args, run_raon),
         other => bail!("unsupported model_type {other}"),
     }
 }

@@ -424,6 +424,18 @@ pub(crate) struct KdaState {
     pub(crate) conv: Vec<f32>,
 }
 
+impl KdaState {
+    pub(crate) fn write_state<W: std::io::Write>(&self, w: &mut crate::snapshot::SnapWriter<W>, name: &str) -> Result<()> {
+        w.f32s(&format!("{name}.state"), &self.s)?;
+        w.f32s(&format!("{name}.conv"), &self.conv)
+    }
+
+    pub(crate) fn read_state(&mut self, r: &mut crate::snapshot::SnapReader, name: &str) -> Result<()> {
+        r.f32s_into(&format!("{name}.state"), &mut self.s)?;
+        r.f32s_into(&format!("{name}.conv"), &mut self.conv)
+    }
+}
+
 /// An MLA layer's cache: per position the normed latent `[lat]`, the shared key lanes `[dr]` and
 /// (K3.1) the index key `[D]`.
 #[derive(Clone, Default)]
@@ -432,6 +444,50 @@ pub(crate) struct MlaCache {
     pub(crate) r: Vec<f32>,
     pub(crate) idx: Vec<f32>,
     pub(crate) len: usize,
+    /// Per-position widths from the model. An attention without its own
+    /// indexer has no index rows, even if it uses another layer's selection.
+    lat: usize,
+    dr: usize,
+    di: usize,
+}
+
+impl MlaCache {
+    pub(crate) fn new(lat: usize, dr: usize, di: usize) -> Self {
+        Self {
+            lat,
+            dr,
+            di,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn truncate(&mut self, len: usize) {
+        if len < self.len {
+            self.c.truncate(len * self.lat);
+            self.r.truncate(len * self.dr);
+            self.idx.truncate(len * self.di);
+            self.len = len;
+        }
+    }
+
+    pub(crate) fn write_state<W: std::io::Write>(&self, w: &mut crate::snapshot::SnapWriter<W>, name: &str) -> Result<()> {
+        w.f32s(&format!("{name}.latent"), &self.c)?;
+        w.f32s(&format!("{name}.rotary"), &self.r)?;
+        if self.di > 0 {
+            w.f32s(&format!("{name}.index"), &self.idx)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read_state(&mut self, r: &mut crate::snapshot::SnapReader, name: &str, pos: usize) -> Result<()> {
+        self.c = r.rows(&format!("{name}.latent"), pos, self.lat)?;
+        self.r = r.rows(&format!("{name}.rotary"), pos, self.dr)?;
+        if self.di > 0 {
+            self.idx = r.rows(&format!("{name}.index"), pos, self.di)?;
+        }
+        self.len = pos;
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -476,6 +532,41 @@ pub struct KimiSession {
     /// Checkpoints of earlier positions, lowest first ([`KimiSession::checkpoint`]; shared by
     /// the session's copies).
     checkpoints: Vec<std::sync::Arc<Checkpoint>>,
+}
+
+/// A restore starts a fresh recording window at the saved position. Earlier
+/// checkpoints are specific to the request that wrote the file.
+impl crate::snapshot::SessionState for KimiSession {
+    fn write_state<W: std::io::Write>(&self, w: &mut crate::snapshot::SnapWriter<W>) -> Result<()> {
+        w.u64s("kimi.pos", &[self.pos as u64])?;
+        for (l, state) in self.layers.iter().enumerate() {
+            let key = format!("kimi.{l}");
+            match state {
+                LayerState::Kda(k) => k.write_state(w, &key)?,
+                LayerState::Mla(c) => c.write_state(w, &key)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn read_state(&mut self, r: &mut crate::snapshot::SnapReader) -> Result<()> {
+        let pos = usize::try_from(r.u64s_exact("kimi.pos", 1)?[0])?;
+        for (l, state) in self.layers.iter_mut().enumerate() {
+            let key = format!("kimi.{l}");
+            match state {
+                LayerState::Kda(k) => k.read_state(r, &key)?,
+                LayerState::Mla(c) => c.read_state(r, &key, pos)?,
+            }
+        }
+        self.pos = pos;
+        self.rec = None;
+        self.checkpoints.clear();
+        Ok(())
+    }
+
+    fn truncatable(&self) -> bool {
+        false
+    }
 }
 
 /// What a session cannot rebuild of an earlier position once it has gone further: every KDA
@@ -833,7 +924,11 @@ impl<'a> KimiModel<'a> {
                         s: vec![0.0; d * la.head_dim],
                         conv: vec![0.0; 3 * (la.short_conv_kernel_size - 1) * d],
                     }),
-                    Attn::Mla(_) => LayerState::Mla(MlaCache::default()),
+                    Attn::Mla(_) => LayerState::Mla(MlaCache::new(
+                        self.cfg.kv_lora_rank,
+                        self.cfg.qk_rope_head_dim,
+                        self.cfg.dsa_config.as_ref().map_or(0, |dc| dc.index_head_dim),
+                    )),
                 })
                 .collect(),
             pos: 0,
@@ -1557,10 +1652,9 @@ impl KimiSession {
     }
 
     /// Goes back to position `len`, a checkpoint's: the KDA states are copied back and the MLA
-    /// caches cut (`lat`, `dr` and `di`: the widths of a position's latent, key lanes and
-    /// index key). The logits from there are those of a session that ran the same tokens up
-    /// to `len` in the same passes and nothing after, bit for bit.
-    fn cut_to_with(&mut self, len: usize, (lat, dr, di): (usize, usize, usize)) -> Result<()> {
+    /// caches cut. The logits from there are those of a session that ran the same
+    /// tokens up to `len` in the same passes and nothing after, bit for bit.
+    fn cut_to(&mut self, len: usize) -> Result<()> {
         if len >= self.pos {
             return Ok(());
         }
@@ -1576,10 +1670,7 @@ impl KimiSession {
                     k.conv.copy_from_slice(&from.conv);
                 }
                 LayerState::Mla(cache) => {
-                    cache.c.truncate(len * lat);
-                    cache.r.truncate(len * dr);
-                    cache.idx.truncate(len * di);
-                    cache.len = cache.len.min(len);
+                    cache.truncate(len);
                 }
             }
         }
@@ -1620,13 +1711,9 @@ impl KimiModel<'_> {
                 kda_scan(&self.kda_dims(), kd, st, &kr.raw, &kr.f, &kr.beta, &kr.write, n, None);
             }
         }
-        let di = c.dsa_config.as_ref().map_or(0, |dc| dc.index_head_dim);
         for st in &mut sess.layers {
             if let LayerState::Mla(cache) = st {
-                cache.c.truncate(len * c.kv_lora_rank);
-                cache.r.truncate(len * c.qk_rope_head_dim);
-                cache.idx.truncate(len * di);
-                cache.len = cache.len.min(len);
+                cache.truncate(len);
             }
         }
         sess.pos = len;
@@ -1635,11 +1722,9 @@ impl KimiModel<'_> {
         sess.rec = Some(rec);
     }
 
-    /// `KimiSession::cut_to_with` of this model's cache widths: back to a checkpoint.
+    /// Go back to a checkpoint of this session.
     pub fn cut_to(&self, sess: &mut KimiSession, len: usize) -> Result<()> {
-        let c = &self.cfg;
-        let di = c.dsa_config.as_ref().map_or(0, |dc| dc.index_head_dim);
-        sess.cut_to_with(len, (c.kv_lora_rank, c.qk_rope_head_dim, di))
+        sess.cut_to(len)
     }
 }
 
