@@ -2212,6 +2212,25 @@ pub(crate) fn touch_before_download<T: Copy>(dst: &mut [T]) {
 struct UpStage {
     bufs: Vec<(*mut u8, *mut c_void)>,
     stream: *mut c_void,
+    cu: std::sync::Arc<Cu>,
+    ctx: *mut c_void,
+}
+
+impl Drop for UpStage {
+    fn drop(&mut self) {
+        // The last copy can still be in flight after an error.
+        unsafe {
+            if self.cu.cuCtxSetCurrent(self.ctx) != 0 {
+                return;
+            }
+            self.cu.cuStreamSynchronize(self.stream);
+            for &(p, event) in &self.bufs {
+                self.cu.cuEventDestroy_v2(event);
+                self.cu.cuMemFreeHost(p.cast());
+            }
+            self.cu.cuStreamDestroy_v2(self.stream);
+        }
+    }
 }
 
 /// Bytes of each [`UpStage`] buffer, and their number.
@@ -3470,23 +3489,6 @@ impl CudaBackend {
     /// driver's own buffers one after the other). False (some copies may have landed) on an
     /// error.
     fn upload_many(&self, jobs: &[(u64, *const u8, usize)]) -> bool {
-        let mut guard = self.up_stage.lock().unwrap_or_else(|p| p.into_inner());
-        if guard.is_none() {
-            let mut stream = std::ptr::null_mut();
-            if unsafe { self.cu.cuStreamCreate(&mut stream, 1) } != 0 {
-                return false;
-            }
-            let mut bufs = Vec::with_capacity(UP_BUFS);
-            for _ in 0..UP_BUFS {
-                let (mut p, mut e) = (std::ptr::null_mut(), std::ptr::null_mut());
-                if unsafe { self.cu.cuMemAllocHost_v2(&mut p, UP_BUF) } != 0 || unsafe { self.cu.cuEventCreate(&mut e, 2) } != 0 {
-                    return false;
-                }
-                bufs.push((p as *mut u8, e));
-            }
-            *guard = Some(UpStage { bufs, stream });
-        }
-        let st = guard.as_ref().unwrap();
         // The pieces of each buffer: (destination, source, bytes, offset in the buffer).
         let mut fills: Vec<Vec<(u64, usize, usize, usize)>> = vec![Vec::new()];
         let mut used = 0usize;
@@ -3503,11 +3505,42 @@ impl CudaBackend {
                 o += len;
             }
         }
+        let mut guard = self.up_stage.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.is_none() {
+            let mut stream = std::ptr::null_mut();
+            if unsafe { self.cu.cuStreamCreate(&mut stream, 1) } != 0 {
+                return false;
+            }
+            *guard = Some(UpStage {
+                bufs: Vec::with_capacity(UP_BUFS),
+                stream,
+                cu: self.cu.clone(),
+                ctx: self.ctx,
+            });
+        }
+        let st = guard.as_mut().unwrap();
+        // Pin only as many buffers as the upload can use. If the driver
+        // refuses an extra buffer, reuse those already available.
+        while st.bufs.len() < fills.len().min(UP_BUFS) {
+            let (mut p, mut e) = (std::ptr::null_mut(), std::ptr::null_mut());
+            if unsafe { self.cu.cuMemAllocHost_v2(&mut p, UP_BUF) } != 0 {
+                break;
+            }
+            if unsafe { self.cu.cuEventCreate(&mut e, 2) } != 0 {
+                unsafe { self.cu.cuMemFreeHost(p) };
+                break;
+            }
+            st.bufs.push((p as *mut u8, e));
+        }
+        if st.bufs.is_empty() {
+            return false;
+        }
         let mut pending = vec![false; st.bufs.len()];
         for (i, fill) in fills.iter().enumerate() {
             let b = i % st.bufs.len();
             let (buf, ev) = st.bufs[b];
             if pending[b] && unsafe { self.cu.cuEventSynchronize(ev) } != 0 {
+                *guard = None;
                 return false;
             }
             // 1 MB pieces over the pool.
@@ -3522,19 +3555,30 @@ impl CudaBackend {
                 // SAFETY: disjoint pieces of the page-locked buffer, from the callers' sources.
                 unsafe { std::ptr::copy_nonoverlapping(s as *const u8, (base + o) as *mut u8, n) };
             });
-            for &(d, _, n, o) in fill {
+            // Staged bytes are consecutive. A run can cross matrix,
+            // scale and offset boundaries until device alignment adds a gap.
+            for span in fill.chunk_by(|a, b| a.0 + a.2 as u64 == b.0) {
+                let (d, _, _, o) = span[0];
+                let (_, _, last, end) = span[span.len() - 1];
+                let n = end + last - o;
                 // SAFETY: inside the buffer; the event below keeps it until the copy has run.
                 let rc = unsafe { self.cu.cuMemcpyHtoDAsync_v2(d, buf.add(o) as *const c_void, n, st.stream) };
                 if rc != Some(0) {
+                    *guard = None;
                     return false;
                 }
             }
             if unsafe { self.cu.cuEventRecord(ev, st.stream) } != 0 {
+                *guard = None;
                 return false;
             }
             pending[b] = true;
         }
-        unsafe { self.cu.cuStreamSynchronize(st.stream) == 0 }
+        if unsafe { self.cu.cuStreamSynchronize(st.stream) } != 0 {
+            *guard = None;
+            return false;
+        }
+        true
     }
 
     /// Every weight of `groups` through the cache, or none: what this call uploaded is freed again
