@@ -364,7 +364,8 @@ char *oxi_engine_stats_json(OxiEngine *engine);
 
 /* Saves the session (KV caches, recurrent states, positions, draft caches and the tokens) to
  * `path` (mode 0600, replaced atomically). Returns the file size or -1. See docs/sessions.md
- * for supported model families. */
+ * for supported model families. Explicit file and memory snapshots of text chats can
+ * include the messages, reasoning, tool arguments and tool results. */
 int64_t oxi_engine_save_session(OxiEngine *engine, const char *path);
 
 /* Restores a session saved by oxi_engine_save_session from the same model with the same

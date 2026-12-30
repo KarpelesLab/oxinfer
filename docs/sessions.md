@@ -69,6 +69,35 @@ if (saved != NULL) {
 them before freeing the snapshot. `oxi_snapshot_from_bytes(data, length)`
 makes an independent copy. The restore call validates the copy.
 
+### Resuming a pending tool call
+
+For templates that render the whole conversation, explicit file and
+memory snapshots of text chats include the messages the engine holds.
+They can contain the original text, reasoning, typed tool arguments,
+tool results and the conversation date. Protect the bytes as you would
+the chat itself. Automatic prompt-cache and shared prefix entries keep
+their existing token and model state without this additional transcript.
+
+If the last reply requested a tool, save the session before leaving the
+process. On a compatible engine with the same chat settings and tools,
+restore it and supply the result. For example, after the model requests
+a calculation of `17 * 23 + 5`, the application can do the following.
+
+```rust
+engine.save_session(path)?;
+other_engine.load_session(path)?;
+other_engine.config_mut().tool_choice = oxinfer::engine::ToolChoice::Auto;
+let result = oxinfer::tools::ToolResult::new("calculate", "396");
+let reply = other_engine.send_tool_results(&[result], &mut |_| oxinfer::engine::Flow::Continue)?;
+```
+
+The template can change the whitespace or reasoning of earlier replies
+when rendering the next turn. This can require a new prompt pass even
+when the saved state was restored in full. Older snapshots, raw
+completions and chats with attachments have no saved transcript. Use
+`Engine::chat` with the full messages and original attachments when a
+template needs that history. Snapshots never reload external media paths.
+
 ### Reusing prompts across requests
 
 A **prompt cache** (`--prompt-cache DIR|auto`, engine / C API / per-model server key
