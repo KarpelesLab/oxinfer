@@ -92,12 +92,12 @@ pub(crate) fn blocks(t: &mut Tensors, d: usize, hd: usize, doubles: usize, singl
 /// Writes the transformer folder `dir` (`config.json`, `diffusion_pytorch_model.safetensors`):
 /// FLUX.1 with a guidance embedding, or (`chroma`) Chroma with its approximator.
 pub fn write_transformer(dir: &Path, chroma: bool) -> Result<()> {
-    write_transformer_sized(dir, chroma, IN, JOINT, POOLED)
+    write_transformer_sized(dir, chroma, IN, IN, JOINT, POOLED)
 }
 
 /// [`write_transformer`] with `in_ch` latent channels (packed: 4 per latent channel), a text
 /// width of `joint` and a pooled embedding of `pooled`.
-fn write_transformer_sized(dir: &Path, chroma: bool, in_ch: usize, joint: usize, pooled: usize) -> Result<()> {
+pub(super) fn write_transformer_sized(dir: &Path, chroma: bool, in_ch: usize, out_ch: usize, joint: usize, pooled: usize) -> Result<()> {
     let d = HEADS * HEAD_DIM;
     let mut cfg = json!({
         "_class_name": "FluxTransformer2DModel", "patch_size": 1, "in_channels": in_ch, "num_layers": 1,
@@ -108,7 +108,10 @@ fn write_transformer_sized(dir: &Path, chroma: bool, in_ch: usize, joint: usize,
     let mut t = Tensors::new(0xf1);
     t.linear("x_embedder", d, in_ch);
     t.linear("context_embedder", d, joint);
-    t.linear("proj_out", in_ch, d);
+    if in_ch != out_ch {
+        cfg["out_channels"] = json!(out_ch);
+    }
+    t.linear("proj_out", out_ch, d);
     if chroma {
         let (ch, hid) = (16, 24);
         cfg["_class_name"] = json!("ChromaTransformer2DModel");
@@ -186,7 +189,14 @@ pub fn write_pipeline(dir: &Path, chroma: bool) -> Result<()> {
     s3::write_json(&dir.join("model_index.json"), &index)?;
     s3::t5(&dir.join(t5_dir), &dir.join(t5_tok), 0xf175)?;
     s3::vae(&dir.join("vae"), 0xf1fa)?;
-    write_transformer_sized(&dir.join("transformer"), chroma, 4 * s3::LATENT, s3::JOINT, s3::CLIP_L)?;
+    write_transformer_sized(
+        &dir.join("transformer"),
+        chroma,
+        4 * s3::LATENT,
+        4 * s3::LATENT,
+        s3::JOINT,
+        s3::CLIP_L,
+    )?;
     std::fs::create_dir_all(dir.join("scheduler"))?;
     s3::write_json(
         &dir.join("scheduler/scheduler_config.json"),

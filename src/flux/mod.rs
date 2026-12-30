@@ -998,6 +998,17 @@ impl Pipeline {
     ///
     /// The output size defaults to the init / control image's (multiples of 16), else 1024^2.
     pub fn render(&self, prompt: &str, inp: &Inputs, o: &Options, progress: Progress) -> Result<(Image, Timings)> {
+        self.render_inner(prompt, inp, o, progress, None)
+    }
+
+    fn render_inner(
+        &self,
+        prompt: &str,
+        inp: &Inputs,
+        o: &Options,
+        progress: Progress,
+        seam: Option<panorama::Seam>,
+    ) -> Result<(Image, Timings)> {
         self.cancel.store(false, Ordering::Relaxed);
         if self.is_chroma() {
             return self.render_chroma(prompt, inp, o, progress);
@@ -1033,7 +1044,8 @@ impl Pipeline {
             .chain(inp.control)
             .chain(inp.image_prompts)
         {
-            if img.width < 16 || img.height < 16 || img.data.len() != img.width * img.height * 3 {
+            if img.width < 16 || img.height < 16 || img.width.checked_mul(img.height).and_then(|n| n.checked_mul(3)) != Some(img.data.len())
+            {
                 bail!("input images must be RGB8 and at least 16x16");
             }
         }
@@ -1133,13 +1145,21 @@ impl Pipeline {
             grids.push((rlh / 2, rlw / 2));
         }
         // The starting image, the mask and what rides along every noise token.
-        let init_tok = match inp.init {
+        // Compute the schedule on the requested canvas, excluding the seam extension.
+        let plan = self.scheduler.flux_plan(steps, n_noise)?;
+        let mut rng = crate::sd::ops::Rng::new(o.seed);
+        let pixels = inp.init.map(|img| vae::rgb8_to_unit(&Self::resized(img, width, height)));
+        // At full strength Fill starts from pure noise. Only the masked image needs encoding.
+        let pure_noise = extra == Extra::Fill && o.strength.unwrap_or(1.) == 1. && plan.sigmas[0] == 1.;
+        if seam.is_some() && plan.sigmas[0] != 1. {
+            bail!("HunyuanWorld needs a FLUX schedule starting at sigma 1");
+        }
+        let init_tok = match pixels.as_ref().filter(|_| !pure_noise) {
             None => None,
-            Some(img) => {
-                let x = vae::rgb8_to_unit(&Self::resized(img, width, height));
-                let z = self.vae.encode(&x, height, width)?.0;
+            Some(x) => {
+                let z = self.vae.encode(x, height, width)?.0;
                 dump("init_latents.bin", &vae::hwc_to_chw(&z, c, lh, lw));
-                Some((vae::pack(&z, lh, lw, c), x))
+                Some(vae::pack(&z, lh, lw, c))
             }
         };
         let mask = inp.mask.map(|m| binary_mask(m, width, height));
@@ -1149,10 +1169,14 @@ impl Pipeline {
         let mut cond: Vec<f32> = Vec::new();
         match (&extra, &mask) {
             (Extra::Fill, Some(m)) => {
-                let (_, x) = init_tok.as_ref().unwrap();
+                let x = pixels.as_ref().unwrap();
                 // The image with the repainted pixels at mid grey (`image * (1 - mask)`).
                 let masked: Vec<f32> = x.iter().enumerate().map(|(i, &v)| v * (1.0 - m[i / 3])).collect();
-                let z = self.vae.encode(&masked, height, width)?.0;
+                let z = if seam.is_some() {
+                    panorama::tiles::encode(&self.vae, &masked, height, width, &mut rng)?
+                } else {
+                    self.vae.encode(&masked, height, width)?.0
+                };
                 dump("masked_latents.bin", &vae::hwc_to_chw(&z, c, lh, lw));
                 // The mask at full resolution: the f x f pixels of each latent pixel as channels.
                 let mut mc = vec![0f32; lh * lw * f * f];
@@ -1184,26 +1208,33 @@ impl Pipeline {
             dump("control_latents.bin", &vae::hwc_to_chw(&z, c, lh, lw));
             cond = vae::pack(&z, lh, lw, c);
         }
+        drop(pixels);
         tm.encode = t1.elapsed().as_secs_f64();
 
         let t2 = Instant::now();
         let noise = match read_override("latents_in.bin", c * lh * lw)? {
             Some(v) => v,
-            None => crate::sd::ops::Rng::new(o.seed).normals(c * lh * lw),
+            None => rng.normals(c * lh * lw),
         };
-        let noise = vae::pack(&vae::chw_to_hwc(&noise, c, lh, lw), lh, lw, c);
+        let mut noise = vae::pack(&vae::chw_to_hwc(&noise, c, lh, lw), lh, lw, c);
+        if let Some(seam) = seam {
+            noise = seam.extend(&noise, tok);
+            if !cond.is_empty() {
+                cond = seam.extend(&cond, fill_w);
+            }
+        }
+        let n_noise = noise.len() / tok;
         let pos = reference_positions(o.ref_layout, &grids);
         let extra_grids: Vec<rope::Grid> = grids
             .iter()
             .zip(&pos)
             .map(|(&(h, w), &(index, y0, x0))| rope::Grid { index, h, w, y0, x0 })
             .collect();
-        let ids = Rope::flux_ids_at(n_txt, lh / 2, lw / 2, &extra_grids);
+        let ids = Rope::flux_ids_at(n_txt, lh / 2, n_noise / (lh / 2), &extra_grids);
         let rope = Rope::new(&ids, &cfg.axes, cfg.theta);
         let ci = cfg.in_channels;
         let n_img = n_noise + ref_tok.len() / tok;
         tm.tokens = n_txt + n_img;
-        let plan = self.scheduler.flux_plan(steps, n_noise)?;
         // Image to image: skip the first part of the schedule and start from the noised image.
         let first = match &init_tok {
             None => 0,
@@ -1213,7 +1244,7 @@ impl Pipeline {
             bail!("strength {} leaves no denoising step out of {steps}", o.strength.unwrap_or(0.6));
         }
         let mut x = match &init_tok {
-            Some((z, _)) => FlowMatchEuler::scale_noise(z, &noise, plan.sigmas[first]),
+            Some(z) => FlowMatchEuler::scale_noise(z, &noise, plan.sigmas[first]),
             None => noise.clone(),
         };
         let mut input = vec![0f32; n_img * ci];
@@ -1245,7 +1276,10 @@ impl Pipeline {
                 dump("noise_pred0.bin", &v);
             }
             FlowMatchEuler::step(&plan, i, &mut x, &v);
-            if let (Some(m), Some((z, _))) = (&blend_mask, &init_tok) {
+            if let Some(seam) = seam.filter(|s| i < s.steps) {
+                seam.blend(&mut x);
+            }
+            if let (Some(m), Some(z)) = (&blend_mask, &init_tok) {
                 // The kept region follows the image itself, at the noise level just reached.
                 let s = if i + 1 < steps { plan.sigmas[i + 1] } else { 0.0 };
                 for (j, a) in x.iter_mut().enumerate() {
@@ -1260,11 +1294,18 @@ impl Pipeline {
         tm.denoise = t2.elapsed().as_secs_f64();
 
         let t3 = Instant::now();
+        if let Some(seam) = seam {
+            seam.finish(&mut x);
+        }
         let z = vae::unpack(&x, lh, lw, c);
         dump("latents_out.bin", &vae::hwc_to_chw(&z, c, lh, lw));
         // The device pass buffers (about 1 GB at 1024x1024) go before the VAE's frames come.
         self.transformer.release_device();
-        let (px, h, w) = self.vae.decode(&z, lh, lw);
+        let (px, h, w) = if seam.is_some() {
+            panorama::tiles::decode(&self.vae, &z, lh, lw)?
+        } else {
+            self.vae.decode(&z, lh, lw)
+        };
         dump("image.bin", &vae::hwc_to_chw(&px, 3, h, w));
         tm.decode = t3.elapsed().as_secs_f64();
         Ok((
