@@ -1678,6 +1678,8 @@ pub(crate) struct XDesc {
 )]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ColdDesc {
+    /// File-relative address for direct views of cached files on macOS.
+    #[cfg(target_os = "macos")]
     pub offset: u64,
     pub nbytes: usize,
     pub x: XDesc,
@@ -2236,6 +2238,7 @@ impl ColdStore {
             return None;
         }
         Some(ColdDesc {
+            #[cfg(target_os = "macos")]
             offset: ent.offset,
             nbytes: ent.nbytes,
             x: XDesc { gu, dn },

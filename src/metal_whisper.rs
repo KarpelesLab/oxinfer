@@ -218,7 +218,7 @@ struct U8([u32; 8]);
 impl MetalBackend {
     /// Why the matrix-unit library did not compile, if it did not (a broken kernel there leaves
     /// every model on the slower kernels).
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn library_error(&self) -> Option<&str> {
         self.mma_error.as_deref()
     }
