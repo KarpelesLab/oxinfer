@@ -1327,10 +1327,21 @@ pub(crate) struct QActFill {
 impl QActFill {
     /// For `t` rows of `n_in`, in `np` planes ([`QAct::planes`] from 2).
     pub(crate) fn new(t: usize, n_in: usize, np: usize) -> Self {
-        let k = want_q8k(n_in);
+        Self::with_forms(t, n_in, np, true, want_q8k(n_in))
+    }
+
+    /// Fill only the form a single decode matrix reads, as in `decode_act`.
+    pub(crate) fn for_matrix(t: usize, n_in: usize, np: usize, q8k: bool) -> Self {
+        let k = q8k && want_q8k(n_in);
+        Self::with_forms(t, n_in, np, !k, k)
+    }
+
+    fn with_forms(t: usize, n_in: usize, np: usize, per32: bool, k: bool) -> Self {
         let mut xa = QAct::zeroed(t, n_in, k);
+        xa.per32 = per32;
         let planes = (np > 1).then(|| {
             let mut w = Box::new(QAct::zeroed(np * t, n_in, k));
+            w.per32 = per32;
             let p = QActPtrs::new(&mut w);
             xa.planes = Some(w);
             (p, np)
@@ -1366,12 +1377,15 @@ impl QActFill {
     }
 
     /// Quantizes `src`, elements `e0..e0 + src.len()` of row `ti` (whole blocks of 32), in the
-    /// per-32 form ([`QActFill::fill_k`] makes the other).
+    /// per-32 form if requested ([`QActFill::fill_k`] makes the other).
     ///
     /// # Safety
     /// Calls running at the same time cover disjoint blocks.
     pub(crate) unsafe fn fill(&self, ti: usize, e0: usize, src: &[f32]) {
         let n_in = self.xa.n_in;
+        if !self.xa.per32 {
+            return;
+        }
         assert!(ti < self.xa.t && e0.is_multiple_of(QBLOCK) && src.len().is_multiple_of(QBLOCK) && e0 + src.len() <= n_in);
         let (b0, nb) = ((ti * n_in + e0) / QBLOCK, src.len() / QBLOCK);
         // SAFETY: in bounds (checked above); disjoint from other calls' blocks (the caller's

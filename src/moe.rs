@@ -664,16 +664,16 @@ impl<'a> Experts<'a> {
                 .iter()
                 .any(|&e| self.down[e].active_lora().is_some() || self.gate_up[e].lora_active())
         {
-            let mut glu: Vec<(&Lin, usize, &Lin, usize, usize)> = used
+            let mut glu: Vec<_> = used
                 .iter()
                 .zip(&input)
                 .map(|(&e, &i)| match &self.gate_up[e] {
-                    GateUp::Fused(l) => (l, 0, l, mi, i),
-                    GateUp::Split(g, u) => (g, 0, u, 0, i),
+                    GateUp::Fused(l) => (l, 0, l, mi, i, &self.down[e]),
+                    GateUp::Split(g, u) => (g, 0, u, 0, i, &self.down[e]),
                 })
                 .collect();
             if let Some(s) = shared {
-                glu.push((s.gate, 0, s.up, 0, 0));
+                glu.push((s.gate, 0, s.up, 0, 0, s.down));
             }
             let mut plain: Vec<(&Lin, usize, &mut [f32])> = Vec::new();
             if let Some((l, ey)) = extra.as_mut() {
@@ -1542,7 +1542,7 @@ mod tests {
                         }
                     })
                     .collect();
-                let down = (0..ne).map(|_| lin(h, mi)).collect();
+                let mut down: Vec<_> = (0..ne).map(|_| lin(h, mi)).collect();
                 // Shared experts as wide as the routed ones (activations quantized with theirs)
                 // and wider.
                 let sh: Vec<(Lin, Lin, Lin, usize)> = [mi, 2 * mi]
@@ -1550,6 +1550,13 @@ mod tests {
                     .map(|si| (lin(si, h), lin(si, h), lin(h, si), si))
                     .collect();
                 let extra = lin(h, 2 * mi);
+                if fmt == 3 {
+                    // Mix per-32 and Q8K down activations in a single pool region.
+                    for l in down.iter_mut().step_by(2) {
+                        let b = random_blocks(GgmlType::Q8_0, h * mi / 32, &mut seed);
+                        *l = Lin::gguf(GgufMatrix::from_bytes(GgmlType::Q8_0, &b, h, mi).unwrap());
+                    }
+                }
                 let ex = Experts {
                     gate_up,
                     down,

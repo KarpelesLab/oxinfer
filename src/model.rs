@@ -1884,15 +1884,15 @@ pub(crate) fn linear_glu_q(
 }
 
 /// Several gated projections and plain matmuls in one parallel region on the CPU decode kernels
-/// ([`crate::kernels::matmul_quant_glu_batch`]): `glu` lists `(gate, g0, up, u0, x)`, rows
-/// `g0..g0 + inter` of `gate` and `u0..u0 + inter` of `up` against `xs[x]`; `plain` jobs are as
-/// [`linear_batch_q`]'s. Returns the activations quantized for the down projections (one input
-/// per gated job in order), or None, with nothing done, unless every matrix has the same storage and
-/// passes [`cpu_decode_kernels`] and none has an active LoRA.
+/// ([`crate::kernels::matmul_quant_glu_batch`]): `glu` lists `(gate, g0, up, u0, x, down)`, rows
+/// `g0..g0 + inter` of `gate` and `u0..u0 + inter` of `up` against `xs[x]`. `plain` jobs are as
+/// [`linear_batch_q`]'s. Returns one input per gated job quantized for its `down` matrix,
+/// or None, with nothing done, unless every gate, up and plain matrix has the same storage
+/// and passes [`cpu_decode_kernels`] and none has an active LoRA.
 #[allow(clippy::type_complexity)]
 pub(crate) fn linear_glu_batch_q(
     xs: &[crate::quant::QAct],
-    glu: &[(&Lin, usize, &Lin, usize, usize)],
+    glu: &[(&Lin, usize, &Lin, usize, usize, &Lin)],
     inter: usize,
     act: crate::moe::Act,
     plain: &mut [(&Lin, usize, &mut [f32])],
@@ -1923,7 +1923,7 @@ pub(crate) fn linear_glu_batch_q(
     if f0 == 0
         || glu
             .iter()
-            .any(|&(g, _, u, _, x)| fmt(g) != f0 || fmt(u) != f0 || !ok(g, xs[x].t) || !ok(u, xs[x].t))
+            .any(|&(g, _, u, _, x, _)| fmt(g) != f0 || fmt(u) != f0 || !ok(g, xs[x].t) || !ok(u, xs[x].t))
         || plain.iter().any(|(l, i, _)| fmt(l) != f0 || !ok(l, xs[*i].t))
     {
         return None;
@@ -1933,13 +1933,14 @@ pub(crate) fn linear_glu_batch_q(
         ($v:ident) => {{
             let jobs: Vec<GluJob<_>> = glu
                 .iter()
-                .map(|&(g, g0, u, u0, x)| match (&g.w, &u.w) {
+                .map(|&(g, g0, u, u0, x, down)| match (&g.w, &u.w) {
                     (Weight::$v(gm), Weight::$v(um)) => GluJob {
                         gate: gm,
                         g0,
                         up: um,
                         u0,
                         x,
+                        down_q8k: matches!(&down.w, Weight::Gguf(m) if crate::kernels::QMat::q8k(m)),
                     },
                     _ => unreachable!(),
                 })
@@ -4276,7 +4277,7 @@ impl<'a> Model<'a> {
             // SAFETY: task `i` writes chunk `i` of `logits` alone.
             let side = |i: usize| unsafe { crate::moe::router_chunk(&m.router, &xn, h, ne, i, lp) };
             let xq = crate::quant::quantize_act_n(&hn, t, h, crate::quant::act_planes(crate::quant::ActUse::Dense));
-            let jobs = [(&layer.gate, 0, &layer.up, 0, 0)];
+            let jobs = [(&layer.gate, 0, &layer.up, 0, 0, &layer.down)];
             match linear_glu_batch_q(
                 std::slice::from_ref(&xq),
                 &jobs,

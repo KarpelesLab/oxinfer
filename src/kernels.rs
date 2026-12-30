@@ -3692,6 +3692,8 @@ pub(crate) struct GluJob<'m, M> {
     pub up: &'m M,
     pub u0: usize,
     pub x: usize,
+    /// Whether this job's down projection reads Q8K activations when enabled.
+    pub down_q8k: bool,
 }
 
 /// [`matmul_quant_glu`] for several gated projections with their own (quantized) inputs, and the
@@ -3771,7 +3773,10 @@ pub(crate) fn matmul_quant_glu_batch<M: QMat>(
     // Write directly into the activations for each down projection. This avoids a
     // second allocation and copy of all rows, their scales, sums and residual planes.
     let np = crate::quant::act_planes(crate::quant::ActUse::ExpertDown);
-    let fills: Vec<_> = glu.iter().map(|j| crate::quant::QActFill::new(xs[j.x].t, inter, np)).collect();
+    let fills: Vec<_> = glu
+        .iter()
+        .map(|j| crate::quant::QActFill::for_matrix(xs[j.x].t, inter, np, j.down_q8k))
+        .collect();
     use crate::quant::QK8K;
     use std::sync::atomic::{AtomicUsize, Ordering};
     let done: Vec<AtomicUsize> = (0..if fills.iter().any(crate::quant::QActFill::has_k) {
