@@ -17,6 +17,7 @@ pub fn bf16_to_f32(x: u16) -> f32 {
     f32::from_bits((x as u32) << 16)
 }
 
+#[inline(always)]
 pub fn bf16_to_f32_slice(src: &[u16], dst: &mut [f32]) {
     for (d, &s) in dst.iter_mut().zip(src) {
         *d = bf16_to_f32(s);
@@ -1996,6 +1997,20 @@ unsafe fn matmul_block_scalar(w: &[u16], n_out: usize, n_in: usize, x: &[f32], t
     });
 }
 
+// Select the vector width once for the whole tile. This loop widens
+// a 256- or 512-column row on the usual x86 prefill path.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+wide_fn!(fn bf16_block(w: &[u16], n_in: usize, r0: usize, r1: usize, k0: usize, k1: usize, out: &mut [f32]) = bf16_block_inner);
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[inline(always)]
+fn bf16_block_inner(w: &[u16], n_in: usize, r0: usize, r1: usize, k0: usize, k1: usize, out: &mut [f32]) {
+    let n = k1 - k0;
+    for (i, r) in (r0..r1).enumerate() {
+        bf16_to_f32_slice(&w[r * n_in + k0..r * n_in + k1], &mut out[i * n..(i + 1) * n]);
+    }
+}
+
 /// bf16 weights as a float-stored matrix of the quantized driver (its SME prefill path).
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 struct Bf16Mat<'a> {
@@ -2022,10 +2037,7 @@ impl QMat for Bf16Mat<'_> {
         bf16_to_f32_slice(&self.w[r0 * self.n_in..r1 * self.n_in], &mut out[..(r1 - r0) * self.n_in]);
     }
     fn dequantize_block(&self, r0: usize, r1: usize, k0: usize, k1: usize, out: &mut [f32]) -> bool {
-        let n = k1 - k0;
-        for (i, r) in (r0..r1).enumerate() {
-            bf16_to_f32_slice(&self.w[r * self.n_in + k0..r * self.n_in + k1], &mut out[i * n..(i + 1) * n]);
-        }
+        bf16_block(self.w, self.n_in, r0, r1, k0, k1, out);
         true
     }
     unsafe fn rows_t1(&self, _: &QAct, _: usize, _: *mut f32, _: usize, _: usize) {
@@ -5047,6 +5059,24 @@ mod tests {
                 (got as f64 - exact).abs() <= 1e-5 * exact.max(1e-30),
                 "n = {n}: {got} against {exact}"
             );
+        }
+    }
+
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[test]
+    fn bf16_block_preserves_bits_at_row_and_column_offsets() {
+        let (n_in, n_out) = (1024, 67);
+        let w: Vec<_> = (0..n_in * n_out).map(|v| v as u16).collect();
+        let m = Bf16Mat { w: &w, n_in, n_out };
+        for (k0, k1) in [(0, 512), (512, 1024), (5, 262), (29, 32)] {
+            let n = k1 - k0;
+            let mut dst = vec![1.0; 64 * n + 2];
+            assert!(m.dequantize_block(1, 65, k0, k1, &mut dst[1..1 + 64 * n]));
+            assert_eq!((dst[0], dst[1 + 64 * n]), (1.0, 1.0));
+            for (i, v) in dst[1..1 + 64 * n].iter().enumerate() {
+                let at = (1 + i / n) * n_in + k0 + i % n;
+                assert_eq!(v.to_bits(), u32::from(w[at]) << 16);
+            }
         }
     }
 
