@@ -569,6 +569,7 @@ impl Model<'_> {
             let _cpu = crate::gpu::cpu_scope(true);
             let _planes = self.act_planes.map(|p| crate::quant::act_planes_scope_at_least(p.0));
             let _gemm = crate::kernels::prompt_gemm_scope(self.prompt_gemm);
+            self.need_embeddings(tokens);
             for (&tok, row) in tokens.iter().zip(x.chunks_mut(h)) {
                 self.embed.row(tok as usize, row);
             }
@@ -584,6 +585,8 @@ impl Model<'_> {
                 start = end;
             }
             for (l, layer) in self.layers.iter().take(upto).enumerate() {
+                // With streamed weights, keep this layer through every group.
+                let _unit = crate::stream::enter(&self.stream, self.layer_unit(l));
                 for (r, sliding, full) in &ranges {
                     let rope = if layer.sliding { sliding } else { full };
                     self.layer_forward(
@@ -604,9 +607,10 @@ impl Model<'_> {
                 for s in sess {
                     s.pos += 1;
                 }
+                let _unit = crate::stream::enter(&self.stream, self.layer_unit(self.layers.len()));
                 let mut result = Vec::with_capacity(b);
                 for (r, _, _) in ranges {
-                    let logits = self.logits(&x[r.start * h..r.end * h], r.len());
+                    let logits = self.softcap(self.project_logits(&x[r.start * h..r.end * h], r.len()));
                     result.extend(logits.chunks_exact(self.cfg.vocab_size).map(<[f32]>::to_vec));
                 }
                 return result;

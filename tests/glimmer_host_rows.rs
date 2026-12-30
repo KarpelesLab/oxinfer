@@ -7,9 +7,15 @@ use oxinfer::model::{Model, Quant};
 use oxinfer::safetensors::ModelFiles;
 use std::path::Path;
 
-fn check(path: &Path, split: bool) {
-    let files = ModelFiles::open(path, true).unwrap();
-    let m = Model::load(oxinfer::config::TextConfig::load(path).unwrap(), &files, Quant::Bf16).unwrap();
+fn check(path: &Path, split: bool, stream: bool) {
+    let files = ModelFiles::open(path, !stream).unwrap();
+    let mut m = Model::load(oxinfer::config::TextConfig::load(path).unwrap(), &files, Quant::Bf16).unwrap();
+    let reader = stream.then(|| {
+        let mut opts = oxinfer::stream::StreamOptions::default();
+        opts.resident_bytes = Some(0);
+        opts.prefetch_bytes = 0;
+        oxinfer::stream::attach_gemma(&mut m, &files, opts).unwrap()
+    });
     let mut solo = Vec::new();
     // Different positions, including both sides of the sliding window.
     for (i, len) in [1, 3, 5, 8, 12, 21, 33, 40, 66].into_iter().enumerate() {
@@ -26,10 +32,15 @@ fn check(path: &Path, split: bool) {
         let ids: Vec<_> = (0..n).map(|j| ((j * 19 + step * 11) % 250) as u32).collect();
         let mut refs: Vec<_> = batched[..n].iter_mut().collect();
         let before = oxinfer::gpu::device_passes();
+        let units = reader.as_ref().map(|r| r.stats().units);
         let got = m.forward_batch(&mut refs, &ids);
         if split {
             let passes = oxinfer::gpu::device_passes().unwrap() - before.unwrap();
             assert_eq!(passes, n.div_ceil(8) as u64, "{path:?}: {n} rows");
+        }
+        if let Some(ref reader) = reader {
+            // Six layers and the output head, including for two groups.
+            assert_eq!(reader.stats().units - units.unwrap(), 7, "{n} rows");
         }
         assert_eq!(got.len(), n);
         for (j, &tok) in ids.iter().enumerate() {
@@ -58,15 +69,20 @@ fn glimmer_cpu_layers_share_projections_and_keep_separate_positions() {
     tiny::write_tiny_int4(&dirs[2], &cfg, 32, 32).unwrap();
     tiny::write_tiny_gguf(&dirs[1], &dirs[3]).unwrap();
     for path in &dirs {
-        check(path, false);
+        check(path, false, false);
     }
+    let mapped = root.join("mapped");
+    let nvfp4 = ModelFiles::open(&dirs[0], false).unwrap();
+    oxinfer::engine::save_quantized(&dirs[0], &mapped, &nvfp4, Quant::Q4).unwrap();
+    drop(nvfp4);
+    check(&mapped, false, true);
     #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
     {
         use oxinfer::platform::{DevicePref, GpuKind};
         if let Ok(Some(be)) = oxinfer::gpu::init(&oxinfer::platform::detect(), DevicePref::Gpu(GpuKind::Cuda)) {
             if !be.prefers_mapped_weights() {
                 for path in &dirs {
-                    check(path, true);
+                    check(path, true, false);
                 }
             }
         } else {

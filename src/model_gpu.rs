@@ -1458,7 +1458,6 @@ impl Model<'_> {
             && self.cfg.glimmer
             && self.ple.is_none()
             && !self.cfg.bidirectional()
-            && self.stream.is_none()
             && crate::gpu::active().is_none()
             && sess.iter().all(|s| Self::hybrid_session(s))
         {
@@ -1486,7 +1485,7 @@ impl Model<'_> {
         let b = tokens.len();
         if b > 8
             || !self.gpu_decode_on()
-            || self.stream.is_some()
+            || (self.stream.is_some() && !self.stream_copies())
             || crate::gpu::decode::check()
             || self.cfg.bidirectional()
             || sess.iter().any(|s| s.iv.active() || !s.capture.is_empty())
@@ -1502,6 +1501,7 @@ impl Model<'_> {
         let _timer = crate::prof::start(crate::prof::Cat::Matmul);
         let cfg = &self.cfg;
         let h = cfg.hidden_size;
+        self.need_embeddings(tokens);
         let mut x = Vec::with_capacity(b * h);
         let mut x2: Vec<Vec<f32>> = Vec::with_capacity(b);
         for &tok in tokens {

@@ -161,8 +161,9 @@ time. Each request keeps its own position and attention cache. On a split
 model the GPU can process up to eight requests per pass. For eight
 requests the CPU works on two groups of four, then sends all eight
 residuals to the GPU together. Batching is automatic for ordinary decode.
-Streamed weights, interventions and captures keep
-the per-request path.
+Streamed weights can also share a pass on CPU and discrete CUDA.
+Interventions, captures and streamed mappings read directly by a
+unified-memory GPU keep the per-request path.
 
 The first measurement compared serial decode with batching the CPU
 layers only. These are **total generated tokens per second** across the

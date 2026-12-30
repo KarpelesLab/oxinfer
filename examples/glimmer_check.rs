@@ -11,7 +11,7 @@
 //! glimmer_check --logits MODEL IDS_FILE OUT.bin [--chunk N] [--cpu] [--lora FILE[:SCALE]]...
 //! glimmer_check --ppl MODEL TEXT_FILE N_CTX N_CHUNKS [--chunk N] [--cpu] [--lora FILE[:SCALE]]... [--ids-out FILE]
 //! glimmer_check --kl A.bin B.bin
-//! glimmer_check --rows MODEL [STEPS] [ROWS,...] [CTX] [--cpu] [--serial]
+//! glimmer_check --rows MODEL [STEPS] [ROWS,...] [CTX] [--cpu] [--serial] [--stream]
 //! ```
 //!
 //! MODEL: a release folder, a GGUF file or a hub id. Prints, for the prefill (in chunks of N
@@ -400,21 +400,26 @@ fn chat(mut args: impl Iterator<Item = String>) -> Result<()> {
     Ok(())
 }
 
-/// `--rows MODEL [STEPS] [ROWS,...] [CTX] [--cpu] [--serial]`: batched decode steps (`TextLm::forward_batch`, the
+/// `--rows MODEL [STEPS] [ROWS,...] [CTX] [--cpu] [--serial] [--stream]`: batched decode steps (`TextLm::forward_batch`, the
 /// server's concurrent requests) of 1, 2, 4 and 8 sessions of CTX tokens (default 137):
 /// milliseconds a step, the median of STEPS (default 32) after two, and whether the first
 /// session's logits are those of the same steps run alone (bit for bit).
 /// Use `--cpu` to keep the whole model on the host and `--serial` to time one
 /// request at a time with the same inputs and number of active sessions.
+/// With `--stream`, evict host layers after use and count the units read.
 fn rows(mut args: impl Iterator<Item = String>) -> Result<()> {
-    let model = args.next().context("--rows MODEL [STEPS] [ROWS,...] [CTX] [--cpu] [--serial]")?;
+    let model = args
+        .next()
+        .context("--rows MODEL [STEPS] [ROWS,...] [CTX] [--cpu] [--serial] [--stream]")?;
     let mut pref = oxinfer::platform::DevicePref::Auto;
     let mut serial = false;
+    let mut stream = false;
     let mut positional = Vec::new();
     for arg in args {
         match arg.as_str() {
             "--cpu" => pref = oxinfer::platform::DevicePref::Cpu,
             "--serial" => serial = true,
+            "--stream" => stream = true,
             _ if arg.starts_with("--") => anyhow::bail!("unknown --rows option {arg}"),
             _ => positional.push(arg),
         }
@@ -436,7 +441,14 @@ fn rows(mut args: impl Iterator<Item = String>) -> Result<()> {
     let dir = oxinfer::engine::resolve_model(&model, None)?;
     oxinfer::gpu::init(&oxinfer::platform::detect(), pref)?;
     let files = ModelFiles::open(&dir, false)?;
-    let m = oxinfer::model::Model::load(oxinfer::config::TextConfig::load(&dir)?, &files, oxinfer::model::Quant::Bf16)?;
+    let mut m = oxinfer::model::Model::load(oxinfer::config::TextConfig::load(&dir)?, &files, oxinfer::model::Quant::Bf16)?;
+    let reader = if stream {
+        let mut opts = oxinfer::stream::StreamOptions::default();
+        opts.resident_bytes = Some(0);
+        Some(oxinfer::stream::attach_gemma(&mut m, &files, opts)?)
+    } else {
+        None
+    };
     let prompt = |i: usize| -> Vec<u32> { (0..ctx).map(|j| (j * 97 + 13 * i as u32 + 5) % 30000).collect() };
     // The first session alone, for the comparison.
     let mut alone: Vec<Vec<f32>> = Vec::new();
@@ -462,7 +474,11 @@ fn rows(mut args: impl Iterator<Item = String>) -> Result<()> {
         let mut toks: Vec<u32> = (0..b as u32).map(|i| 100 + i).collect();
         let mut times = Vec::with_capacity(steps);
         let mut same = 0;
+        let mut before = None;
         for (step, al) in alone.iter().enumerate() {
+            if step == 2 {
+                before = reader.as_ref().map(|r| r.stats());
+            }
             let t0 = std::time::Instant::now();
             let ls = if serial || b == 1 {
                 sess.iter_mut().zip(&toks).map(|(s, &t)| TextLm::forward(&m, s, &[t])).collect()
@@ -476,6 +492,14 @@ fn rows(mut args: impl Iterator<Item = String>) -> Result<()> {
             }
             same += (ls[0] == *al) as usize;
             toks = ls.iter().map(|l| oxinfer::sampler::argmax(l)).collect();
+        }
+        if let (Some(reader), Some(before)) = (&reader, before) {
+            let delta = reader.stats() - before;
+            println!(
+                "{b} sessions: {:.1} streamed units and {:.1} MiB read from storage per timed step",
+                delta.units as f64 / steps as f64,
+                delta.bytes_read as f64 / (1048576. * steps as f64),
+            );
         }
         times.sort_by(f64::total_cmp);
         let med = times[times.len() / 2];

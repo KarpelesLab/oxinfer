@@ -3719,6 +3719,19 @@ impl<'a> Model<'a> {
         captured.clear();
     }
 
+    /// Ask for all the embedding rows together to avoid faulting them in one at a time.
+    fn need_embeddings(&self, tokens: &[u32]) {
+        if let Some(s) = &self.stream {
+            let h = self.cfg.hidden_size;
+            let mut rows: Vec<(usize, usize)> = tokens.iter().flat_map(|&tk| self.embed.row_spans(tk as usize, h)).collect();
+            if let Some(ple) = &self.ple {
+                let w = self.cfg.num_hidden_layers * self.cfg.hidden_size_per_layer_input;
+                rows.extend(tokens.iter().flat_map(|&tk| ple.embed.row_spans(tk as usize, w)));
+            }
+            s.need_ranges(&rows);
+        }
+    }
+
     /// The main model's input embedding of `tok`, scaled by sqrt(hidden) (as fed to the drafter).
     pub fn embed_scaled(&self, tok: u32) -> Vec<f32> {
         let h = self.cfg.hidden_size;
@@ -3745,13 +3758,18 @@ impl<'a> Model<'a> {
 
     /// Logits `[t, vocab]` for final-normed hidden states `[t, hidden]` before the soft cap.
     pub fn logits_raw(&self, hidden: &[f32], t: usize) -> Vec<f32> {
+        let _unit = crate::stream::enter(&self.stream, self.layer_unit(self.layers.len()));
+        self.project_logits(hidden, t)
+    }
+
+    /// Caller holds the output unit, possibly across several groups of rows.
+    fn project_logits(&self, hidden: &[f32], t: usize) -> Vec<f32> {
         let cfg = &self.cfg;
         let _timer = prof::start(Cat::Head);
         let _planes = self
             .act_planes
             .map(|p| crate::quant::act_planes_scope_at_least(crate::quant::ActPlanes::all(p.1)));
         let mut logits = crate::kernels::zeros_from(t * cfg.vocab_size, 1 << 16);
-        let _unit = crate::stream::enter(&self.stream, self.layer_unit(self.layers.len()));
         linear(&self.head, cfg.vocab_size, cfg.hidden_size, hidden, t, &mut logits);
         logits
     }
@@ -3960,15 +3978,7 @@ impl<'a> Model<'a> {
 
         let par = t > 1;
         let timer = prof::start(Cat::Embed);
-        if let Some(s) = &self.stream {
-            // All rows at once, ahead of the read-ahead, rather than a page fault per lookup.
-            let mut rows: Vec<(usize, usize)> = tokens.iter().flat_map(|&tk| self.embed.row_spans(tk as usize, h)).collect();
-            if let Some(ple) = &self.ple {
-                let w = nl * cfg.hidden_size_per_layer_input;
-                rows.extend(tokens.iter().flat_map(|&tk| ple.embed.row_spans(tk as usize, w)));
-            }
-            s.need_ranges(&rows);
-        }
+        self.need_embeddings(tokens);
         // Token embeddings, scaled by sqrt(hidden) (Muse Glimmer: as stored, normed below).
         let from = back.as_ref().map_or(0, |b| b.0);
         let mut x = match back {

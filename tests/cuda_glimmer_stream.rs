@@ -73,6 +73,31 @@ fn only_host_layers_stream_after_loading_the_device_layers() {
             got.iter().all(|v| v.is_finite()) && worst < scale * 1e-4,
             "logits {worst} apart at scale {scale}"
         );
+        // Warm the plans with unequal positions, then require a single
+        // device pass and a single read of each CPU layer per batch.
+        let mut solo: Vec<_> = [1, 4, 8, 15, 23, 37, 48, 72]
+            .into_iter()
+            .map(|n| {
+                let mut session = model.new_session();
+                model.forward(&mut session, &ids[..n]);
+                session
+            })
+            .collect();
+        let mut batch = solo.clone();
+        for width in [2, 7, 8, 3] {
+            let tokens = &ids[72..72 + width];
+            let mut rows: Vec<_> = batch[..width].iter_mut().collect();
+            let before = reader.stats();
+            let runs = gpu::device_passes().unwrap();
+            let got = model.forward_batch(&mut rows, tokens);
+            assert_eq!(reader.stats().units - before.units, 3, "{width} sessions");
+            assert_eq!(gpu::device_passes().unwrap() - runs, 1);
+            assert_eq!(got.len(), width);
+            for (i, &token) in tokens.iter().enumerate() {
+                assert_eq!(got[i], model.forward(&mut solo[i], &[token]), "row {i} of {width}");
+                assert_eq!(solo[i].pos, batch[i].pos);
+            }
+        }
         // A pass that needs the CPU after the split must still be able
         // to stream every unit, including the device layers and head.
         assert_eq!(want, gpu::on_cpu(|| pass(false)));
