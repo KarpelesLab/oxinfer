@@ -109,6 +109,58 @@ fn is_type(v: &Value, t: &str) -> bool {
     }
 }
 
+/// Bare XML values can have two readings. Keep an apparent JSON value
+/// as text if the declaration allows strings but excludes that JSON
+/// type or literal. Leave ambiguous values to the template's parser.
+pub(crate) fn bare_is_string(root: &Value, key: &str, parsed: &Value) -> bool {
+    fn resolve<'a>(root: &'a Value, mut s: &'a Value) -> Option<&'a Value> {
+        for _ in 0..32 {
+            let Some(r) = s.get("$ref") else { return Some(s) };
+            s = root.pointer(r.as_str()?.strip_prefix('#')?)?;
+        }
+        None
+    }
+    // Unconstrained calls may have unchecked or cyclic schemas.
+    // Bound all visits, including repeated references across branches.
+    fn readings(root: &Value, s: &Value, parsed: &Value, left: &mut usize) -> Option<(bool, bool)> {
+        *left = left.checked_sub(1)?;
+        let o = resolve(root, s)?.as_object()?;
+        if let Some(branches) = o.get("anyOf") {
+            let (mut text, mut json) = (false, false);
+            for b in branches.as_array()? {
+                let (t, j) = readings(root, b, parsed, left)?;
+                text |= t;
+                json |= j;
+                if json {
+                    break;
+                }
+            }
+            return Some((text, json));
+        }
+        let (mut text, mut json) = match Compiler::types(o, "#").ok()? {
+            Some(types) => (
+                types.contains(&"string"),
+                types.iter().any(|t| *t != "string" && is_type(parsed, t)),
+            ),
+            None => (true, true),
+        };
+        if let Some(v) = o.get("const") {
+            text &= v.is_string();
+            json &= v == parsed;
+        }
+        if let Some(values) = o.get("enum") {
+            let values = values.as_array()?;
+            text &= values.iter().any(Value::is_string);
+            json &= values.contains(parsed);
+        }
+        Some((text, json))
+    }
+    let Some(s) = resolve(root, root).and_then(|s| s.get("properties")?.get(key)) else {
+        return false;
+    };
+    readings(root, s, parsed, &mut 64) == Some((true, false))
+}
+
 impl<'a> Compiler<'a> {
     pub fn new(g: &'a mut Grammar, prims: &'a mut Prims, root: &'a Value, dialect: &'a Dialect) -> Self {
         Self {

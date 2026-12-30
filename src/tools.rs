@@ -36,6 +36,24 @@ fn empty_object() -> Value {
     json!({ "type": "object", "properties": {} })
 }
 
+/// The XML formats write string arguments without quotes and other
+/// arguments as JSON. Only Glimmer decodes quoted JSON strings too.
+fn bare_argument(tools: &[ToolSpec], name: &str, key: &str, value: &str, glimmer: bool) -> Value {
+    let text = || Value::String(value.to_string());
+    let schema = tools.iter().find(|t| t.name == name).map(|t| &t.parameters);
+    if schema.and_then(|s| s.get("properties")?.get(key)?.get("type")?.as_str()) == Some("string") {
+        return text();
+    }
+    let Ok(parsed) = serde_json::from_str::<Value>(if glimmer { value } else { value.trim() }) else {
+        return text();
+    };
+    if (!glimmer && parsed.is_string()) || schema.is_some_and(|s| crate::constrain::schema::bare_is_string(s, key, &parsed)) {
+        text()
+    } else {
+        parsed
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ToolCall {
@@ -1265,10 +1283,6 @@ pub mod qwen {
     /// [`parse_calls`] with the declared tools: a parameter whose schema says `"type": "string"`
     /// stays the string the model wrote, also when it reads as JSON (`42`, `true`, `null`).
     pub fn parse_calls_for(raw: &str, tools: &[ToolSpec]) -> Vec<ToolCall> {
-        let declared_string = |tool: &str, key: &str| {
-            let t = tools.iter().find(|t| t.name == tool);
-            t.and_then(|t| t.parameters.get("properties")?.get(key)?.get("type")?.as_str()) == Some("string")
-        };
         let mut calls = Vec::new();
         let mut rest = raw;
         while let Some(start) = rest.find("<tool_call>") {
@@ -1299,10 +1313,7 @@ pub mod qwen {
                     let v = &a[(ke + 1).min(a.len())..];
                     let ve = v.find("</parameter>").unwrap_or(v.len());
                     let raw_v = v[..ve].trim_matches('\n');
-                    let value = serde_json::from_str::<Value>(raw_v.trim())
-                        .ok()
-                        .filter(|j| !j.is_string() && !declared_string(&name, &key))
-                        .unwrap_or_else(|| Value::String(raw_v.to_string()));
+                    let value = bare_argument(tools, &name, &key, raw_v, false);
                     arguments.insert(key, value);
                     params = &v[ve.min(v.len())..];
                 }
@@ -1598,10 +1609,6 @@ pub mod minicpm {
     /// Values are JSON when they parse as JSON (other than a bare string) and the tool does not
     /// declare the parameter a string; strings otherwise.
     pub fn parse_calls_for(raw: &str, tools: &[ToolSpec]) -> Vec<ToolCall> {
-        let declared_string = |tool: &str, key: &str| {
-            let t = tools.iter().find(|t| t.name == tool);
-            t.and_then(|t| t.parameters.get("properties")?.get(key)?.get("type")?.as_str()) == Some("string")
-        };
         let mut calls = Vec::new();
         for block in raw.split("<function name=\"").skip(1) {
             let Some((name, rest)) = block.split_once("\">") else { continue };
@@ -1615,10 +1622,7 @@ pub mod minicpm {
                     Some((v, after)) => (v, after.split_once("</param>").map_or("", |a| a.1)),
                     None => r.split_once("</param>").unwrap_or((r, "")),
                 };
-                let parsed = serde_json::from_str::<Value>(value.trim())
-                    .ok()
-                    .filter(|j| !j.is_string() && !declared_string(name, key));
-                arguments.insert(key.to_string(), parsed.unwrap_or_else(|| Value::String(value.to_string())));
+                arguments.insert(key.to_string(), bare_argument(tools, name, key, value, false));
                 rest = r;
             }
             if !name.is_empty() {
@@ -1665,10 +1669,6 @@ pub mod glm {
     /// string), strings otherwise; a parameter declared `"type": "string"` in `tools` stays the
     /// string the model wrote.
     pub fn parse_calls_for(raw: &str, tools: &[ToolSpec]) -> Vec<ToolCall> {
-        let declared_string = |tool: &str, key: &str| {
-            let t = tools.iter().find(|t| t.name == tool);
-            t.and_then(|t| t.parameters.get("properties")?.get(key)?.get("type")?.as_str()) == Some("string")
-        };
         let mut calls = Vec::new();
         for block in raw.split(MARKER).skip(1) {
             let block = block.split(END).next().unwrap_or(block);
@@ -1683,10 +1683,7 @@ pub mod glm {
                     break;
                 };
                 let (value, r) = r.split_once("</arg_value>").unwrap_or((r, ""));
-                let parsed = serde_json::from_str::<Value>(value.trim())
-                    .ok()
-                    .filter(|j| !j.is_string() && !declared_string(name, key.trim()));
-                arguments.insert(key.trim().to_string(), parsed.unwrap_or_else(|| Value::String(value.to_string())));
+                arguments.insert(key.trim().to_string(), bare_argument(tools, name, key.trim(), value, false));
                 rest = r.trim_start();
             }
             if !name.is_empty() {
@@ -2187,16 +2184,6 @@ pub mod glimmer {
     /// JSON and text otherwise (not trimmed), as the release's response parser has it; one that
     /// `tools` declares a string stays the text the model wrote.
     pub fn parse_calls_for(raw: &str, tools: &[ToolSpec]) -> Vec<ToolCall> {
-        let declared_string = |tool: &str, key: &str| {
-            tools
-                .iter()
-                .find(|t| t.name == tool)
-                .and_then(|t| {
-                    t.parameters
-                        .pointer(&format!("/properties/{}/type", key.replace('~', "~0").replace('/', "~1")))
-                })
-                .is_some_and(|t| t == "string")
-        };
         let mut calls = Vec::new();
         for message in raw.split(START) {
             let Some((header, body)) = message.split_once(MESSAGE) else {
@@ -2222,12 +2209,8 @@ pub mod glimmer {
                     let Some((value, _)) = value.split_once("</atem:parameter>") else {
                         continue;
                     };
-                    let parsed = if declared_string(&name, &key) {
-                        None
-                    } else {
-                        serde_json::from_str::<Value>(value).ok()
-                    };
-                    arguments.insert(key, parsed.unwrap_or_else(|| Value::String(value.to_string())));
+                    let value = bare_argument(tools, &name, &key, value, true);
+                    arguments.insert(key, value);
                 }
                 calls.push(ToolCall { name, arguments });
             }
@@ -2657,7 +2640,6 @@ mod tests {
         );
     }
 
-    /// DeepSeek V4's DSML calls, as its encoder writes them (two calls, string and JSON values).
     #[test]
     fn qwen_string_parameters_stay_strings() {
         let raw =
@@ -2673,6 +2655,60 @@ mod tests {
         assert_eq!(qwen::parse_calls(raw)[0].arguments["zip"], json!(75001));
     }
 
+    #[test]
+    fn bare_tool_arguments_follow_schema_references_and_literals() {
+        let schema = json!({
+            "$ref": "#/$defs/object",
+            "$defs": {
+                "code/~": {"maxLength": 5},
+                "object": {"type":"object","properties": {
+                    "zip": {"$ref": "#/$defs/code~1~0"},
+                    "literal": {"const": "true"},
+                    "choice": {"enum": ["null", "0"]},
+                    "maybe": {"type": ["null", "string"]},
+                    "empty": {"type": ["null", "string"]},
+                    "ref": {"anyOf": [{"$ref": "#/$defs/code~1~0"}, {"type": "boolean"}]},
+                    "flag": {"anyOf": [{"type":"boolean"},{"type":"string"}]},
+                    "n": {"type":"integer"}
+                }}
+            }
+        });
+        let tools = [ToolSpec::new("f", "", schema)];
+        let args = json!({"zip":"75001","literal":"true","choice":"null","maybe":"42","empty":null,"ref":"-1","flag":false,"n":2});
+        let c = ToolCall::new("f", args.as_object().unwrap().clone());
+        let calls = std::slice::from_ref(&c);
+        assert_eq!(qwen::parse_calls_for(&qwen::call(&c, false), &tools), calls);
+        assert_eq!(qwen::parse_calls_for(&qwen::call_qwen4(&c), &tools), calls);
+        assert_eq!(minicpm::parse_calls_for(&minicpm::call(&c), &tools), calls);
+        assert_eq!(glm::parse_calls_for(&glm::calls(calls), &tools), calls);
+        let message = format!(" to=f<|message|>{}", glimmer::call(&c));
+        assert_eq!(glimmer::parse_calls_for(&message, &tools), calls);
+    }
+
+    #[test]
+    fn bare_arguments_keep_template_fallbacks() {
+        // Malformed declarations, cycles or no declaration cannot
+        // disambiguate a number from bare text.
+        let tools = [ToolSpec::new(
+            "f",
+            "",
+            json!({"properties": {
+                "bad": {"$ref": "#/missing"},
+                "loop": {"anyOf": [{"type":"string"}, {"$ref": "#/properties/loop"}]},
+                "either": {"enum": [42,"42"]},
+            }}),
+        )];
+        for key in ["bad", "loop", "either", "untyped"] {
+            assert_eq!(bare_argument(&tools, "f", key, "42", false), json!(42));
+        }
+        let padded = "\u{00a0}42\u{00a0}";
+        assert_eq!(bare_argument(&[], "f", "key", padded, false), json!(42));
+        assert_eq!(bare_argument(&[], "f", "key", padded, true), json!(padded));
+        assert_eq!(bare_argument(&[], "f", "key", r#""quoted""#, false), json!(r#""quoted""#));
+        assert_eq!(bare_argument(&[], "f", "key", r#""quoted""#, true), json!("quoted"));
+    }
+
+    /// DeepSeek V4's DSML calls, as its encoder writes them (two calls, string and JSON values).
     #[test]
     fn deepseek_calls_parse() {
         let raw = "Let me compute.\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"calculate\">\n<｜DSML｜parameter name=\"expression\" string=\"true\">2+2</｜DSML｜parameter>\n</｜DSML｜invoke>\n<｜DSML｜invoke name=\"search\">\n<｜DSML｜parameter name=\"q\" string=\"true\">a \"b\"</｜DSML｜parameter>\n<｜DSML｜parameter name=\"n\" string=\"false\">[1, 2]</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls><｜end▁of▁sentence｜>";

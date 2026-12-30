@@ -133,6 +133,15 @@ system message, which is its system part's instructions; Qwen2.5's tools, which 
 without a word; Llama 3's tools, which were dropped too (oxinfer had no tool calling for Llama
 3). Each has a regression test in `engine_chat.rs` (`template_match`) with the template's text.
 
+### Bare XML arguments
+
+Qwen XML, Nemotron, Glimmer, GLM and MiniCPM write string arguments without
+quotation marks. A postal code such as `75001` stays a string when its schema
+declares a string, including through local `$ref`, `enum`, `const`, string length
+bounds or a union with `null`. When both readings are possible, the parser
+keeps its JSON interpretation. For example, a parameter declared as either
+a string or an integer receives the number `75001`.
+
 ### Llama 3
 
 Llama 3.1 / 3.2 / 3.3 call tools as their template asks: a bare JSON object,

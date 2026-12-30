@@ -438,7 +438,8 @@ fn tokens_accepted(c: &Arc<Compiled>, tokens: &[u32]) -> Option<bool> {
 fn string_lengths_apply_to_forced_tool_arguments() {
     let v = vocab();
     let mut tool = weather();
-    tool.parameters["properties"]["city"] = json!({"type":"string","minLength":2,"maxLength":3});
+    tool.parameters["properties"]["city"] = json!({"$ref":"#/$defs/name"});
+    tool.parameters["$defs"] = json!({"name":{"minLength":2,"maxLength":3}});
     let tools = [tool];
     let formats: [&dyn ChatFormat; 8] = [
         &chat::QWEN3,
