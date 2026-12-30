@@ -1118,6 +1118,14 @@ logits matched byte for byte. Repeating in reverse order without the hidden
 file gave 345.1 tok/s on the CUDA test build and 124.1 tok/s on the baseline.
 Selections and logits matched again.
 
+A final comparison included the CPU changes in `995841bf`. With 1,024-token
+chunks and the hidden file, `02f9012d` read 130.3 tok/s, `995841bf` read
+342.0 tok/s and the earlier CUDA test build read 344.3 tok/s. The first
+16 decode steps ran at 17.6, 18.3 and 18.3 tok/s respectively. All three
+runs matched byte for byte on the 4,096 hidden rows, the final indexer
+selections and every logit. Replaying the 16 steps gave the same bits in
+each run.
+
 Both builds showed the same differences between 512- and 1,024-token chunks.
 The greedy token matched on all 17 rows and the top ten stayed in the same
 order on 11 rows. The maximum absolute logit difference was 0.392 and the
