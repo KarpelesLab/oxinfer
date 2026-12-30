@@ -35,6 +35,7 @@
 
 pub mod chroma;
 pub mod lora;
+pub mod panorama;
 pub mod redux;
 pub mod rope;
 pub mod sched;
