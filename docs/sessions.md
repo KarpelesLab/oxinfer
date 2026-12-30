@@ -35,6 +35,42 @@ In Rust, use `Engine::chat`, `Engine::complete_cached` or `Engine::complete_ids_
 for a fresh request with prefix reuse. The last two take raw text and exact token IDs,
 respectively. Use `Engine::complete` or `Engine::complete_ids` to append to a session.
 
+### Keeping a session in memory
+
+Call `Engine::save_session_bytes()` to keep a conversation at a branch
+point. Each compatible engine can resume it independently. Cloning the
+returned `Arc<[u8]>` keeps one copy of the snapshot bytes.
+
+```rust
+let checkpoint = engine.save_session_bytes()?;
+let restored = other_engine.load_session_bytes(checkpoint.clone())?;
+engine.load_session_bytes(checkpoint)?;
+```
+
+The same calls accept the bytes of a session file. A snapshot saved in
+memory can also be written as an `.oxsnap` file. It omits the optional
+index for reading only a prefix. The model and options must match, and
+the snapshot contains the conversation. Set `prompt_cache=none` when
+you want all session data to stay in memory.
+
+C and Swift callers can keep an immutable `OxiSnapshot` after the engine
+has been freed. `oxi_engine_restore` returns the token count or −1 on error.
+
+```c
+OxiSnapshot *saved = oxi_engine_snapshot(engine);
+if (saved != NULL) {
+    int64_t restored = oxi_engine_restore(other_engine, saved);
+    if (restored < 0) fprintf(stderr, "%s\n", oxi_last_error());
+    oxi_snapshot_free(saved);
+}
+```
+
+`oxi_snapshot_data(saved, &length)` borrows the serialized bytes. Use
+them before freeing the snapshot. `oxi_snapshot_from_bytes(data, length)`
+makes an independent copy. The restore call validates the copy.
+
+### Reusing prompts across requests
+
 A **prompt cache** (`--prompt-cache DIR|auto`, engine / C API / per-model server key
 `prompt_cache`, server-wide `prompt_cache=`) is a directory of such snapshots keyed by model
 fingerprint (checkpoint, precision, format, device, speculative decoding and its options) and
@@ -60,7 +96,9 @@ conversations' larger snapshots in the least-recently-used order. The cap holds 
 directory. Before evicting, a store reads the directory again so snapshots written by other
 engines or processes count too. A pooled session starts with a copy of the existing index
 and checks the directory's modification time before looking up a prefix. Rescans reuse
-token lists from unchanged snapshots. In memory, `Engine::chat` now also keeps the common prefix with the previous
+token lists from unchanged snapshots. When a group of requests also shares
+a prompt in memory, the engine checks its usable length before reading a
+disk snapshot. Equal coverage favors memory. In memory, `Engine::chat` now also keeps the common prefix with the previous
 conversation for these models (it used to start over unless the new conversation extended the
 old one).
 

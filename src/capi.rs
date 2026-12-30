@@ -540,6 +540,106 @@ pub unsafe extern "C" fn oxi_engine_load_session(e: *mut OxiEngine, path: *const
     })
 }
 
+/// Immutable session snapshot. Can outlive the engine it came from.
+pub struct OxiSnapshot(Arc<[u8]>);
+
+/// Saves the current conversation to a new snapshot owned by the caller.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oxi_engine_snapshot(e: *mut OxiEngine) -> *mut OxiSnapshot {
+    guard(std::ptr::null_mut(), || {
+        let bytes = lock(unsafe { engine(e) }?).save_session_bytes()?;
+        Ok(Box::into_raw(Box::new(OxiSnapshot(bytes))))
+    })
+}
+
+/// Restores a snapshot without consuming it. Returns the token count or -1.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oxi_engine_restore(e: *mut OxiEngine, snapshot: *const OxiSnapshot) -> i64 {
+    guard(-1, || {
+        let s = unsafe { snapshot.as_ref() }.context("snapshot is NULL")?;
+        let n = lock(unsafe { engine(e) }?).load_session_bytes(s.0.clone())?;
+        Ok(n as i64)
+    })
+}
+
+/// Borrows the snapshot's bytes until [`oxi_snapshot_free`]. Writes the byte count to `len`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oxi_snapshot_data(snapshot: *const OxiSnapshot, len: *mut usize) -> *const u8 {
+    guard(std::ptr::null(), || {
+        let n = unsafe { len.as_mut() }.context("length pointer is NULL")?;
+        *n = 0;
+        let s = unsafe { snapshot.as_ref() }.context("snapshot is NULL")?;
+        *n = s.0.len();
+        Ok(s.0.as_ptr())
+    })
+}
+
+/// Copies the given bytes into an independent snapshot. The format, model
+/// and checksum are checked when the caller restores it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oxi_snapshot_from_bytes(data: *const u8, len: usize) -> *mut OxiSnapshot {
+    guard(std::ptr::null_mut(), || {
+        if data.is_null() || len == 0 || len > isize::MAX as usize {
+            bail!("expected a nonempty session snapshot");
+        }
+        // SAFETY: the caller supplies a readable buffer of len bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+        Ok(Box::into_raw(Box::new(OxiSnapshot(Arc::from(bytes)))))
+    })
+}
+
+/// Releases a snapshot and invalidates its borrowed data. NULL is ignored.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oxi_snapshot_free(snapshot: *mut OxiSnapshot) {
+    if !snapshot.is_null() {
+        drop(unsafe { Box::from_raw(snapshot) });
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn c_snapshot_outlives_engine_and_round_trips_bytes() {
+    use std::ptr::{null, null_mut};
+    let dir = crate::testdir::path("c-snapshot");
+    crate::qwen::tiny::write_dense(&dir, false).unwrap();
+    let path = CString::new(dir.to_str().unwrap()).unwrap();
+    // SAFETY: use only handles returned by the API, and keep each
+    // snapshot alive through the last read of its bytes.
+    unsafe {
+        let load = || oxi_engine_load(path.as_ptr(), c"device=cpu;lookup=0;prompt_cache=none".as_ptr(), None, null_mut());
+        let e = load();
+        assert!(!e.is_null());
+        assert_eq!(oxi_engine_set(e, c"max_tokens".as_ptr(), c"3".as_ptr()), 0);
+        assert!(oxi_engine_complete(e, c"Over the water".as_ptr(), None, null_mut()) >= 0);
+        let s = oxi_engine_snapshot(e);
+        assert!(!s.is_null());
+        oxi_engine_free(e);
+        let mut n = 0;
+        let b = oxi_snapshot_data(s, &mut n);
+        assert!(!b.is_null() && n > 0);
+        let copy = oxi_snapshot_from_bytes(b, n);
+        let truncated = oxi_snapshot_from_bytes(b, n - 1);
+        oxi_snapshot_free(s);
+        let e = load();
+        let restored = oxi_engine_restore(e, copy);
+        assert!(restored > 0);
+        assert_eq!(oxi_engine_reset(e), 0);
+        assert_eq!(oxi_engine_restore(e, copy), restored);
+        assert_eq!(oxi_engine_restore(e, truncated), -1);
+        assert_eq!(oxi_engine_restore(e, null()), -1);
+        assert!(oxi_snapshot_data(null(), &mut n).is_null());
+        assert_eq!(n, 0);
+        assert!(oxi_snapshot_data(copy, null_mut()).is_null());
+        assert!(oxi_snapshot_from_bytes(null(), 1).is_null());
+        assert!(oxi_engine_snapshot(null_mut()).is_null());
+        oxi_snapshot_free(truncated);
+        oxi_snapshot_free(copy);
+        oxi_snapshot_free(null_mut());
+        oxi_engine_free(e);
+    }
+    std::fs::remove_dir_all(dir).ok();
+}
+
 /// Writes the conversation waiting for the prompt cache (option `prompt_cache`); returns 1 if a
 /// snapshot was written, 0 if none was needed, -1 on error.
 #[unsafe(no_mangle)]

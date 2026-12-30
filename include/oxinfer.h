@@ -29,6 +29,7 @@ extern "C" {
 #endif
 
 typedef struct OxiEngine OxiEngine;
+typedef struct OxiSnapshot OxiSnapshot;
 
 /* Streamed reply text: `len` bytes at `text` (not NUL-terminated), `thinking` non-zero inside a
  * thinking block. Return non-zero to stop generation. */
@@ -183,6 +184,9 @@ int64_t oxi_cache_remove(const char *cache_dir, const char *name);
  *                        earlier run left cached, within the budget) tune it. Inkling-2
  *                        and the other MoE families decide on the app's budget too on iOS,
  *                        counting their caches and activations beside the weights
+ *   cold_cache_mb=N      host cache for LookAtMyQuant cold experts in MiB
+ *   gpu_cache_mb=N|auto|all
+ *                        CUDA cold expert cache in MiB, automatic sizing or preload all if they fit
  *   memory_limit_gb=F    the memory the model may use, as an iOS app's limit (caps
  *                        os_proc_available_memory; on a desktop, a phone's 6-8 GB): decides
  *                        streaming, its budget, and whether Inkling-2's GPU engine maps the
@@ -359,8 +363,8 @@ char *oxi_opencode_remove(const char *id, const char *dir);
 char *oxi_engine_stats_json(OxiEngine *engine);
 
 /* Saves the session (KV caches, recurrent states, positions, draft caches and the tokens) to
- * `path` (mode 0600, replaced atomically). Gemma 4 / 3, Qwen, Llama 3. Returns the file size or
- * -1. */
+ * `path` (mode 0600, replaced atomically). Returns the file size or -1. See docs/sessions.md
+ * for supported model families. */
 int64_t oxi_engine_save_session(OxiEngine *engine, const char *path);
 
 /* Restores a session saved by oxi_engine_save_session from the same model with the same
@@ -368,6 +372,25 @@ int64_t oxi_engine_save_session(OxiEngine *engine, const char *path);
  * it; oxi_engine_chat reuses it when the conversation starts with its tokens). Returns the
  * tokens restored or -1. */
 int64_t oxi_engine_load_session(OxiEngine *engine, const char *path);
+
+/* Save an immutable snapshot in memory. It can outlive the engine and
+ * contains the conversation. Free it with oxi_snapshot_free(). */
+OxiSnapshot *oxi_engine_snapshot(OxiEngine *engine);
+
+/* Resume a snapshot without consuming it. The same snapshot can be used
+ * repeatedly on compatible engines. Returns the tokens restored or -1. */
+int64_t oxi_engine_restore(OxiEngine *engine, const OxiSnapshot *snapshot);
+
+/* Borrow the snapshot data until oxi_snapshot_free(). len must point to a
+ * size_t and receives the byte count. Do not modify or free the bytes. */
+const uint8_t *oxi_snapshot_data(const OxiSnapshot *snapshot, size_t *len);
+
+/* Copies len bytes (an exported snapshot or .oxsnap file). Keep data readable
+ * until the call returns. oxi_engine_restore() checks the contents. */
+OxiSnapshot *oxi_snapshot_from_bytes(const uint8_t *data, size_t len);
+
+/* Frees the snapshot. All uses of it and its data must have ended. NULL is OK. */
+void oxi_snapshot_free(OxiSnapshot *snapshot);
 
 /* With prompt_cache set: writes the conversation oxi_engine_chat left waiting (it does not delay
  * the reply; the next chat or oxi_engine_free also writes it). Returns 1 (written), 0 (nothing
