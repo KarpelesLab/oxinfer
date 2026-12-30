@@ -88,7 +88,12 @@ fn owner(api: &Api, req: &ApiRequest) -> ApiResult<Owner> {
 }
 
 pub(in crate::server) fn route(api: &Api, req: &ApiRequest, id: &str) -> ApiResult<Output> {
+    let items = id.strip_suffix("/input_items");
+    let id = items.unwrap_or(id);
     let delete = req.method.eq_ignore_ascii_case("DELETE");
+    if items.is_some() && !req.method.eq_ignore_ascii_case("GET") {
+        return Err(ApiError::new(405, "response input items take GET"));
+    }
     if !delete && !req.method.eq_ignore_ascii_case("GET") {
         return Err(ApiError::new(405, "a stored response takes GET or DELETE"));
     }
@@ -96,11 +101,113 @@ pub(in crate::server) fn route(api: &Api, req: &ApiRequest, id: &str) -> ApiResu
         return Err(missing());
     }
     let entry = api.responses.find(&owner(api, req)?, id, delete)?;
-    Ok(Output::Full(if delete {
+    Ok(Output::Full(if items.is_some() {
+        input_page(&entry, req)?
+    } else if delete {
         ApiResponse::json(200, &json!({"id":id,"object":"response.deleted","deleted":true}))
     } else {
         ApiResponse::new(200, "application/json", entry.response.to_vec())
     }))
+}
+
+/// Assign cursors in chronological order, before sorting or taking a page.
+/// Keep model-issued IDs and disambiguate repeated client-supplied IDs.
+fn input_page(entry: &Entry, req: &ApiRequest) -> ApiResult<ApiResponse> {
+    let reverse = match req.query_param("order").as_deref() {
+        Some("asc") => false,
+        Some("desc") | None => true,
+        _ => return Err(ApiError::bad("order must be asc or desc").param("order")),
+    };
+    let limit = match req.query_param("limit") {
+        None => 20,
+        Some(s) => s
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..=100).contains(n))
+            .ok_or_else(|| ApiError::bad("limit must be from 1 to 100").param("limit"))?,
+    };
+    let mut items: Vec<Value> = serde_json::from_slice(&entry.input).map_err(|e| ApiError::internal(e.into()))?;
+    let mut seen = HashSet::new();
+    for (index, item) in items.iter_mut().enumerate() {
+        if !item["id"].as_str().is_some_and(|s| !s.is_empty() && seen.insert(s.to_owned())) {
+            let prefix = match item["type"].as_str() {
+                Some("function_call") => "fc",
+                Some("function_call_output") => "fco",
+                Some("reasoning") => "rs",
+                _ => "msg",
+            };
+            let id = format!("{prefix}_{}_{index:x}", entry.id);
+            seen.insert(id.clone());
+            item["id"] = id.into();
+        }
+    }
+    if reverse {
+        items.reverse();
+    }
+    let offset = match req.query_param("after") {
+        None => 0,
+        Some(id) => {
+            items
+                .iter()
+                .position(|v| v["id"] == id)
+                .ok_or_else(|| ApiError::bad("after must name an input item of this response").param("after"))?
+                + 1
+        }
+    };
+    let has_more = items.len() - offset > limit;
+    let mut page: Vec<_> = items.into_iter().skip(offset).take(limit).collect();
+    for item in &mut page {
+        returned_item(item);
+    }
+    Ok(ApiResponse::json(
+        200,
+        &json!({
+            "object":"list", "first_id":page.first().map(|i| &i["id"]), "last_id":page.last().map(|i| &i["id"]),
+            "data":page, "has_more":has_more
+        }),
+    ))
+}
+
+/// Expand shorthand text messages for the SDK's returned-item schema.
+/// Leave the original stored input untouched for future continuations.
+fn returned_item(item: &mut Value) {
+    if item["type"].is_null() {
+        item["type"] = "message".into();
+    }
+    if item["status"].is_null() {
+        item["status"] = "completed".into();
+    }
+    match item["type"].as_str() {
+        Some("message") => {
+            let assistant = item["role"] == "assistant";
+            if item["content"].is_string() {
+                let text = item["content"].take();
+                item["content"] = json!([{"type":"text","text":text}]);
+            }
+            for p in item["content"].as_array_mut().into_iter().flatten() {
+                if p["type"].is_null() || matches!(p["type"].as_str(), Some("text" | "input_text")) {
+                    if assistant {
+                        *p = text_part(p["text"].as_str().unwrap_or_default(), &[]);
+                    } else {
+                        p["type"] = "input_text".into();
+                    }
+                } else if matches!(p["type"].as_str(), Some("input_image" | "image_url")) {
+                    p["type"] = "input_image".into();
+                    let src = if p["image_url"].is_null() { "image" } else { "image_url" };
+                    let mut url = p[src].take();
+                    if p["detail"].is_null() {
+                        p["detail"] = url.get("detail").cloned().unwrap_or_else(|| "auto".into());
+                    }
+                    p["image_url"] = if url.is_object() { url["url"].take() } else { url };
+                }
+            }
+        }
+        Some("function_call") if item["arguments"].is_object() => {
+            item["arguments"] = item["arguments"].to_string().into();
+        }
+        Some("reasoning") if item["summary"].is_null() => item["summary"] = json!([]),
+        _ => {}
+    }
 }
 
 /// A stateful request must run on the server the client addressed. Avoid

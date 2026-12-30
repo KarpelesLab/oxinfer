@@ -6173,6 +6173,28 @@ fn responses_can_continue_count_stream_and_delete_private_history() {
     // The child has an independent copy of the full input.
     let child_url = format!("{create}/{}", child["id"].as_str().unwrap());
     assert_eq!(json_of(&request("GET", &child_url, "one", "", 200)), child);
+    let inputs = format!("{child_url}/input_items");
+    request("DELETE", &inputs, "one", "", 405);
+    request("GET", &inputs, "two", "", 404);
+    for q in ["limit=0", "limit=101", "order=bad", "after=bogus"] {
+        request("GET", &format!("{inputs}?{q}"), "one", "", 400);
+    }
+    let page = |q: &str| json_of(&request("GET", &format!("{inputs}?{q}"), "one", "", 200));
+    let head = page("order=asc&limit=1");
+    assert_eq!(head["has_more"], true);
+    assert_eq!(head["first_id"], head["last_id"]);
+    assert_eq!(head["data"][0]["content"][0], json!({"type":"input_text","text":first["input"]}));
+    let remaining = page(&format!("order=asc&after={}", head["last_id"].as_str().unwrap()));
+    assert_eq!(remaining["has_more"], false);
+    assert_eq!(remaining["data"][0], full["output"][0]);
+    let latest = page("limit=1");
+    assert_eq!(latest["first_id"], remaining["last_id"]);
+    assert_eq!(latest["data"][0]["content"][0]["text"], next["input"]);
+    let empty = page(&format!("after={}", head["first_id"].as_str().unwrap()));
+    assert_eq!(
+        empty,
+        json!({"object":"list","data":[],"has_more":false,"first_id":null,"last_id":null})
+    );
     next["previous_response_id"] = child["id"].clone();
     let n = json_of(&request("POST", count, "one", &next.to_string(), 200));
     assert!(n["input_tokens"].as_u64() > tokens["input_tokens"].as_u64());

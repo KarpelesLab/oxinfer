@@ -267,6 +267,8 @@ print(client.responses.input_tokens.count(**followup).input_tokens)
 with client.responses.stream(**followup, store=True) as stream:
     reply = stream.get_final_response()
 print(client.responses.retrieve(reply.id).output_text)
+for item in client.responses.input_items.list(reply.id, order="asc"):
+    print(item.id, item.type)
 client.responses.delete(first.id)
 client.responses.delete(reply.id)
 ```
@@ -282,6 +284,11 @@ client.responses.delete(reply.id)
   limit or 4,096 entries would be exceeded. If one entry exceeds the limit,
   generation returns HTTP 413 or a streamed `response.failed`. A restart
   clears the store. The [prompt cache](sessions.md) is independent.
+- `GET /v1/responses/ID/input_items` lists the input in reverse chronological
+  order. It includes the earlier turns used for continuation, without
+  `instructions` or the current reply. Use `order=asc` for chronological
+  order, `limit=1` through `100` (default 20), and `after=ITEM_ID` to start
+  after an item in that order. The SDK iterator follows pages automatically.
 - Use the same server and bearer key throughout. Clients sharing a key
   share access to its IDs. Keyless access requires a direct local client.
   Unknown, deleted and other callers' IDs return HTTP 404. Requests with
