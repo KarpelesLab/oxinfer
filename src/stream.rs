@@ -2332,10 +2332,11 @@ pub(crate) fn advise_repack(files: &ModelFiles, ranges: &[(usize, usize)]) {
     }
 }
 
-/// Ask Darwin to bring a whole mapped file into cache. Callers
-/// must check residency separately as a hint can fail.
+/// Preload a whole mapped file on Darwin. A read-ahead hint can
+/// complete only in part. Fault those pages before the caller makes
+/// a final residency check across all its files.
 #[cfg(all(feature = "gpu", target_os = "macos", target_arch = "aarch64"))]
-pub(crate) fn advise_mapping(file: &std::fs::File, map: &memmap2::Mmap) {
+pub(crate) fn preload_mapping(file: &std::fs::File, map: &memmap2::Mmap) {
     let s = Span {
         file: 0,
         addr: map.as_ptr() as usize,
@@ -2343,6 +2344,9 @@ pub(crate) fn advise_mapping(file: &std::fs::File, map: &memmap2::Mmap) {
         off: 0,
     };
     sys::advise(file, s);
+    if !mapped_in_memory(map) {
+        populate(s.addr, s.len, sys::page_size());
+    }
 }
 
 /// Whether a whole file mapping is in the page cache. A failed query

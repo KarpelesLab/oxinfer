@@ -1071,7 +1071,7 @@ fn cached_files(
         let workers = missing.len().min(8);
         crate::pool::run(workers, &|j| {
             for &(i, file, entries, data) in missing.iter().skip(j).step_by(workers) {
-                crate::stream::advise_mapping(file, &maps[i].1);
+                crate::stream::preload_mapping(file, &maps[i].1);
                 store.preload.note(0, entries as u64, data as u64);
             }
         });

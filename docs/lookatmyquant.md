@@ -402,10 +402,12 @@ After both 128 and 512 raw prompt tokens, all 32 greedy outputs and
 top-five log probabilities matched bit for bit across these runs.
 
 The same direct mapping now works on a cold start with
-`--gpu-cache-mb all`. Two more fresh APFS clones per build, in opposite
-orders, gave 4.09 seconds for both the shared buffer and the mapped files.
-The peak process footprint fell from 10.39 to 1.81 GB. The two prompts
-and 32-token decodes above matched bit for bit. A cold start with `auto`
+`--gpu-cache-mb all`. Metal asks macOS for the pages and touches each
+layer that still has pages missing. Three fresh APFS clones took 4.21 to
+4.27 seconds to load, with a median peak process footprint of 1.82 GB.
+Two earlier cold starts with the shared buffer took a median 4.09 seconds
+and 10.39 GB. The two prompts and 32-token decodes above matched bit
+for bit. A cold start with `auto`
 still used the 256 MiB demand cache, and an explicit
 `--cold-cache-mb 256 --gpu-cache-mb all` still used the shared buffer.
 
