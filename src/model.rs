@@ -329,7 +329,8 @@ impl<'a> Table<'a> {
         }
         // (An NVFP4 table, as Muse Glimmer's ModelOpt package stores its embedding.)
         if !files.has(&format!("{full}_packed")) && is_nvfp4(files, full) {
-            return Ok(Table::Gguf(nvfp4_matrix(files, full, rows, cols)?));
+            // SAFETY: Table<'a> cannot outlive the checkpoint.
+            return Ok(Table::Gguf(unsafe { nvfp4_matrix(files, full, rows, cols)? }));
         }
         // SAFETY: the table borrows `files` for 'a, which outlives every model holding it.
         if let Some(st) = unsafe { files.quantized(full, rows, cols)? } {
@@ -406,7 +407,8 @@ fn load_lin_stored<'a>(files: &'a ModelFiles, full: &str, n_out: usize, n_in: us
     }
     // NVFP4 (compressed-tensors or ModelOpt): repacked into ggml's NVFP4 blocks.
     if is_nvfp4(files, full) {
-        return Ok(Lin::gguf(nvfp4_matrix(files, full, n_out, n_in)?));
+        // SAFETY: Lin<'a> cannot outlive the checkpoint.
+        return Ok(Lin::gguf(unsafe { nvfp4_matrix(files, full, n_out, n_in)? }));
     }
     let info = files.info(full).with_context(|| format!("missing tensor {full}"))?;
     if info.shape != [n_out, n_in] {
@@ -725,7 +727,30 @@ pub(crate) fn is_nvfp4(files: &ModelFiles, full: &str) -> bool {
 /// scale per 16) with its tensor-wide scale, repacked into ggml's NVFP4 blocks: compressed-tensors
 /// stores the pairs as `.weight_packed` and a divisor as `.weight_global_scale`, ModelOpt the
 /// pairs as `.weight` and a factor as `.weight_scale_2`.
-pub(crate) fn nvfp4_matrix(files: &ModelFiles, full: &str, n_out: usize, n_in: usize) -> Result<GgufMatrix> {
+///
+/// # Safety
+/// A saved copy borrows its blocks in place. Keep `files` alive as long as the matrix.
+unsafe fn nvfp4_matrix(files: &ModelFiles, full: &str, n_out: usize, n_in: usize) -> Result<GgufMatrix> {
+    if files.metadata("oxinfer_nvfp4") == Some("ggml") {
+        let info = files.info(full).with_context(|| format!("missing tensor {full}"))?;
+        if info.dtype != "U8" || !n_in.is_multiple_of(64) || info.shape != [n_out, n_in / 64, 36] {
+            bail!(
+                "{full}: expected NVFP4 blocks for [{n_out}, {n_in}], got {} {:?}",
+                info.dtype,
+                info.shape
+            );
+        }
+        let scale = format!("{full}_scale_2");
+        let f = files.bytes(&scale)?;
+        if !files.info(&scale).is_some_and(|t| t.dtype == "F32") || f.len() != 4 || !f.as_ptr().cast::<f32>().is_aligned() {
+            bail!("{scale}: expected one aligned F32 NVFP4 scale");
+        }
+        // SAFETY: the factor holds one aligned float and the caller bounds
+        // both borrows by the lifetime of the checkpoint.
+        let data = unsafe { crate::quant::QBuf::borrowed(files.bytes(full)?) };
+        let factor = unsafe { crate::quant::QBuf::borrowed(std::slice::from_raw_parts(f.as_ptr().cast::<f32>(), 1)) };
+        return nvfp4_with_scale(data, factor, n_out, n_in);
+    }
     nvfp4_source(files, full, n_out, n_in)?.matrix()
 }
 
@@ -791,11 +816,15 @@ pub(crate) fn nvfp4_repack(packed: &[u8], sc: &[u8], out: &mut [u8]) {
 
 /// ggml NVFP4 blocks (`data`) of a `[n_out, n_in]` matrix with its tensor-wide `factor`.
 pub(crate) fn nvfp4_with_factor(data: crate::quant::QBuf<u8>, factor: f32, n_out: usize, n_in: usize) -> Result<GgufMatrix> {
-    let mut m = GgufMatrix::new(crate::ggml::GgmlType::NVFP4, data, n_out, n_in)?;
     let mut g = crate::quant::PageVec::<f32>::zeroed(1);
     g[0] = factor;
+    nvfp4_with_scale(data, g.into(), n_out, n_in)
+}
+
+fn nvfp4_with_scale(data: crate::quant::QBuf<u8>, scale: crate::quant::QBuf<f32>, n_out: usize, n_in: usize) -> Result<GgufMatrix> {
+    let mut m = GgufMatrix::new(crate::ggml::GgmlType::NVFP4, data, n_out, n_in)?;
     m.block_scales = Some(crate::ggml::BlockScales {
-        s: g.into(),
+        s: scale,
         e8m0: None,
         rows: n_out,
         cols: n_in,

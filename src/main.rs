@@ -5932,7 +5932,17 @@ fn run_gemma(mut args: Args) -> Result<()> {
     auto_stream(&mut args);
     let cfg = config::TextConfig::load(&args.model)?;
     let eos = config::load_eos_ids(&args.model);
-    let files = safetensors::ModelFiles::open(&args.model, !args.mmap)?;
+    let saving_glimmer = cfg.glimmer && args.save_quantized.is_some();
+    let files = safetensors::ModelFiles::open(&args.model, !args.mmap && !saving_glimmer)?;
+    if cfg.glimmer
+        && let Some(out) = &args.save_quantized
+        && oxinfer::glimmer::is_nvfp4_release(&files)
+    {
+        if args.draft.is_some() || !mm_request(&args).is_empty() || !args.loras.is_empty() {
+            bail!("--save-quantized: repack the NVFP4 release without a draft, attachments or LoRA adapters");
+        }
+        return save_quantized(&args.model, out, &files, args.quant);
+    }
     let mut model = Model::load(cfg, &files, args.quant)?;
     attach_loras(&args, &mut model)?;
     let streamer = if args.stream {

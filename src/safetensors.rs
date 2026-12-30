@@ -921,8 +921,42 @@ struct Planned {
     dtype: &'static str,
     shape: Vec<usize>,
     bytes: usize,
-    /// (source tensor, quantization, scales part); None for padding.
-    src: Option<(String, Option<QKind>, bool)>,
+    src: Source,
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+enum Source {
+    Pad,
+    Copy,
+    Quantize {
+        name: String,
+        kind: QKind,
+        scales: bool,
+    },
+    /// ModelOpt's separate codes and block scales, interleaved once on disk.
+    Nvfp4,
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+impl Planned {
+    fn copy(name: &str, info: &TensorInfo) -> Result<Self> {
+        let dtype = match info.dtype.as_str() {
+            "BF16" => "BF16",
+            "F32" => "F32",
+            "F16" => "F16",
+            "I8" => "I8",
+            "U8" => "U8",
+            "F8_E4M3" => "F8_E4M3",
+            other => bail!("tensor {name}: dtype {other} not supported by the writer"),
+        };
+        Ok(Self {
+            name: name.to_owned(),
+            dtype,
+            shape: info.shape.clone(),
+            bytes: info.end - info.start,
+            src: Source::Copy,
+        })
+    }
 }
 
 /// Where a row table's bytes live: in module memory, or in a host-kept file at an offset.
@@ -2041,21 +2075,7 @@ impl ModelFiles {
             let dst = if table && !lin { &mut tables } else { &mut weights };
             match kind {
                 None => {
-                    let dtype: &'static str = match info.dtype.as_str() {
-                        "BF16" => "BF16",
-                        "F32" => "F32",
-                        "F16" => "F16",
-                        "I8" => "I8",
-                        "U8" => "U8",
-                        other => bail!("tensor {name}: dtype {other} not supported by the writer"),
-                    };
-                    dst.push(Planned {
-                        name: name.clone(),
-                        dtype,
-                        shape: info.shape.clone(),
-                        bytes: info.end - info.start,
-                        src: Some((name.clone(), None, false)),
-                    });
+                    dst.push(Planned::copy(name, &info)?);
                 }
                 Some(k) => {
                     if info.dtype != "BF16" {
@@ -2076,18 +2096,79 @@ impl ModelFiles {
                         dtype: qd,
                         shape: qshape,
                         bytes: qbytes,
-                        src: Some((name.clone(), Some(*k), false)),
+                        src: Source::Quantize {
+                            name: name.clone(),
+                            kind: *k,
+                            scales: false,
+                        },
                     });
                     dst.push(Planned {
                         name: format!("{name}.{}s", k.suffix()),
                         dtype: sd,
                         shape: vec![n_out, bpr],
                         bytes: sbytes,
-                        src: Some((name.clone(), Some(*k), true)),
+                        src: Source::Quantize {
+                            name: name.clone(),
+                            kind: *k,
+                            scales: true,
+                        },
                     });
                 }
             }
         }
+        self.write_shards(dir, weights, tables, metadata)
+    }
+
+    /// Save a ModelOpt Glimmer release without first materializing its decoder or
+    /// expanding the vision tower. Keep every other tensor, including activation
+    /// scales, global factors, and the tower's MXFP8 weights and exponents.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn write_nvfp4(&self, dir: &Path, metadata: &[(&str, &str)]) -> Result<Vec<(PathBuf, u64)>> {
+        if self.metadata("oxinfer_nvfp4").is_some() {
+            bail!("--save-quantized: this checkpoint already contains mapped NVFP4 blocks");
+        }
+        let mut plan = Vec::new();
+        for name in self.names() {
+            if name.ends_with(".weight_scale") && self.has(&format!("{name}_2")) {
+                // Consumed by its matching weight, checked below.
+                continue;
+            }
+            let info = self.info(name).unwrap();
+            if let Some(weight) = name.strip_suffix("_scale_2").filter(|w| w.ends_with(".weight"))
+                && (!self.has(weight) || info.dtype != "F32" || info.end - info.start != 4)
+            {
+                bail!("{name}: expected one F32 scale for a ModelOpt weight");
+            }
+            let mut t = Planned::copy(name, info)?;
+            if name.ends_with(".weight") && self.has(&format!("{name}_scale_2")) {
+                let &[rows, pairs] = info.shape.as_slice() else {
+                    bail!("{name}: expected a ModelOpt matrix")
+                };
+                let cols = pairs.checked_mul(2).context("NVFP4 row too wide")?;
+                if info.dtype != "U8" || rows == 0 || cols == 0 || self.has(&format!("{name}_packed")) {
+                    bail!("{name}: expected non-empty ModelOpt U8 pairs");
+                }
+                let src = crate::model::nvfp4_source(self, name, rows, cols)?;
+                t.bytes = src.repacked_bytes();
+                t.shape = vec![rows, cols / 64, 36];
+                t.src = Source::Nvfp4;
+            }
+            plan.push(t);
+        }
+        // Keep the norms and factors together so opening a mapped checkpoint
+        // does not fault pages next to each of the large weights.
+        plan.sort_unstable_by(|a, b| (a.bytes >= 1 << 20, &a.name).cmp(&(b.bytes >= 1 << 20, &b.name)));
+        self.write_shards(dir, plan, Vec::new(), metadata)
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    fn write_shards(
+        &self,
+        dir: &Path,
+        weights: Vec<Planned>,
+        tables: Vec<Planned>,
+        metadata: &[(&str, &str)],
+    ) -> Result<Vec<(PathBuf, u64)>> {
         // Clear outputs of an earlier run so the loader does not pick a stale layout.
         for e in std::fs::read_dir(dir)? {
             let e = e?;
@@ -2169,7 +2250,7 @@ impl ModelFiles {
                     dtype: "U8",
                     shape: vec![pad],
                     bytes: pad,
-                    src: None,
+                    src: Source::Pad,
                 });
                 off += pad;
             }
@@ -2200,11 +2281,25 @@ impl ModelFiles {
         f.write_all(&(hjson.len() as u64).to_le_bytes())?;
         f.write_all(&hjson)?;
         let mut cache: Option<(String, Vec<u8>, Vec<u8>)> = None; // last quantized tensor: (name, q, scales)
+        let mut blocks = Vec::new();
         for o in &layout {
             match &o.src {
-                None => f.write_all(&vec![0u8; o.bytes])?,
-                Some((name, None, _)) => f.write_all(self.raw(name)?)?,
-                Some((name, Some(k), scales)) => {
+                Source::Pad => f.write_all(&vec![0u8; o.bytes])?,
+                Source::Copy => f.write_all(self.raw(&o.name)?)?,
+                Source::Nvfp4 => {
+                    let src = crate::model::nvfp4_source(self, &o.name, o.shape[0], o.shape[1] * 64)?;
+                    // Even the embedding and head use only one scratch buffer.
+                    const BLOCKS: usize = 1 << 18;
+                    for (pairs, scales) in src.packed.chunks(BLOCKS * 32).zip(src.scales.chunks(BLOCKS * 4)) {
+                        let n = pairs.len() / 32 * 36;
+                        if blocks.len() < n {
+                            blocks.resize(n, 0);
+                        }
+                        crate::model::nvfp4_repack(pairs, scales, &mut blocks[..n]);
+                        f.write_all(&blocks[..n])?;
+                    }
+                }
+                Source::Quantize { name, kind: k, scales } => {
                     if cache.as_ref().map(|c| &c.0) != Some(name) {
                         let info = self.info(name).unwrap();
                         let n_out = info.shape[0];
@@ -2233,7 +2328,11 @@ impl ModelFiles {
         f.flush()?;
         drop(f);
         std::fs::rename(&tmp, out)?;
-        let names = layout.into_iter().filter(|o| o.src.is_some()).map(|o| o.name).collect();
+        let names = layout
+            .into_iter()
+            .filter(|o| !matches!(o.src, Source::Pad))
+            .map(|o| o.name)
+            .collect();
         Ok((std::fs::metadata(out)?.len(), names))
     }
 

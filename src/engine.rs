@@ -7332,11 +7332,17 @@ pub fn save_quantized(src: &Path, out: &Path, files: &ModelFiles, quant: Quant) 
     let t0 = Instant::now();
     // (What the family's load stores its tables as: Nemotron-H keeps them in q8 under q4.)
     let table = crate::nemotron::saved_table_quant(files, quant).unwrap_or_else(|| crate::model::table_quant(quant));
+    let nvfp4 = crate::glimmer::is_nvfp4_release(files);
+    let (weights, tables) = if nvfp4 {
+        ("nvfp4", "nvfp4")
+    } else {
+        (quant.as_str(), table.as_str())
+    };
     let source = src.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     let mut meta = vec![
         ("format", "pt"),
-        ("oxinfer_quant", quant.as_str()),
-        ("oxinfer_table_quant", table.as_str()),
+        ("oxinfer_quant", weights),
+        ("oxinfer_table_quant", tables),
         ("oxinfer_source", source.as_str()),
     ];
     // (A checkpoint in Mistral's layout keeps its vision tower's query / key rows in their
@@ -7344,7 +7350,12 @@ pub fn save_quantized(src: &Path, out: &Path, files: &ModelFiles, quant: Quant) 
     if let Some(naming) = files.metadata("naming") {
         meta.push(("naming", naming));
     }
-    let written = files.write_quantized(out, &meta)?;
+    let written = if nvfp4 {
+        meta.push(("oxinfer_nvfp4", "ggml"));
+        files.write_nvfp4(out, &meta)?
+    } else {
+        files.write_quantized(out, &meta)?
+    };
     let mut copied = Vec::new();
     for e in std::fs::read_dir(src)? {
         let e = e?;
@@ -7363,8 +7374,8 @@ pub fn save_quantized(src: &Path, out: &Path, files: &ModelFiles, quant: Quant) 
     }
     eprintln!(
         "[{} weights, tables {}; copied {}; {:.1}s]",
-        quant.as_str(),
-        table.as_str(),
+        weights,
+        tables,
         copied.join(", "),
         t0.elapsed().as_secs_f64()
     );

@@ -41,6 +41,11 @@ pub fn is_model_type(mt: &str) -> bool {
     matches!(mt, "muse_glimmer" | "muse_glimmer_text")
 }
 
+/// ModelOpt's NVFP4 release, including a copy with the codes and scales already interleaved.
+pub fn is_nvfp4_release(files: &crate::safetensors::ModelFiles) -> bool {
+    files.has("model.language_model.embed_tokens.weight_scale_2") && files.has("lm_head.weight_scale_2")
+}
+
 /// Rewrites a Muse Glimmer `text_config` into the fields [`crate::config::TextConfig`] reads:
 /// one head shape for every layer, no per-layer embeddings, the score scale, and the rotary
 /// parameters per layer type (none on the global layers when `layer_rope_theta` says so).
@@ -459,6 +464,54 @@ mod tests {
     fn worst(a: &[f32], b: &[f32]) -> f32 {
         assert_eq!(a.len(), b.len());
         a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max)
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn saved_nvfp4_maps_blocks_and_preserves_vision() {
+        use crate::glimmer_vision::{GlimmerVision, GlimmerVisionConfig};
+        let dir = crate::testdir::path("glimmer-nvfp4-save");
+        let saved = dir.join("mapped");
+        let config = tiny::tiny_config(tiny::TINY_VOCAB, json!({}));
+        tiny::write_tiny_nvfp4(&dir, &config).unwrap();
+        crate::gpu::on_cpu(|| {
+            let original = ModelFiles::open(&dir, false).unwrap();
+            // No model has been loaded yet. No save-time tensor selection can
+            // discard an activation scale or the optional vision tower.
+            crate::engine::save_quantized(&dir, &saved, &original, Quant::Q4).unwrap();
+            let mapped = ModelFiles::open(&saved, false).unwrap();
+            assert_eq!(mapped.metadata("oxinfer_nvfp4"), Some("ggml"));
+            assert_eq!(mapped.info("lm_head.weight").unwrap().shape[2], 36);
+            assert!(!mapped.has("lm_head.weight_scale"));
+            for n in original.names() {
+                if !n.ends_with(".weight_scale") && !original.has(&format!("{n}_scale_2")) {
+                    assert_eq!(original.bytes(n).unwrap(), mapped.bytes(n).unwrap(), "{n}");
+                }
+            }
+            let probe = |files: &ModelFiles, stream| {
+                let cfg = crate::config::TextConfig::load(&dir).unwrap();
+                let vc = GlimmerVisionConfig::load(&dir).unwrap().unwrap();
+                let tower = GlimmerVision::load(vc, files, cfg.hidden_size).unwrap();
+                let pic = tower.preprocess(&vec![127; 24 * 16 * 3], 24, 16, 128).unwrap();
+                let vision = tower.encode(&pic);
+                let mut model = Model::load(cfg, files, Quant::Bf16).unwrap();
+                if stream {
+                    let s = crate::stream::attach_gemma(&mut model, files, Default::default()).unwrap();
+                    assert!(s.plan().streamed_bytes > 0);
+                    assert_eq!(s.plan().unmapped_bytes, 0);
+                }
+                let mut sess = model.new_session();
+                let prompt = TextLm::forward(&model, &mut sess, &[2, 7, 14, 3, 56, 213]);
+                let step = TextLm::forward(&model, &mut sess, &[10]);
+                (vision, prompt, step)
+            };
+            let want = probe(&original, false);
+            assert_eq!(want, probe(&mapped, false));
+            assert_eq!(want, probe(&mapped, true));
+            let err = crate::engine::save_quantized(&saved, &dir.join("again"), &mapped, Quant::Q4).unwrap_err();
+            assert!(err.to_string().contains("already contains mapped"));
+        });
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The NVFP4 layout: the matrices stay NVFP4 blocks, the MLPs carry their activation
