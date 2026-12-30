@@ -282,6 +282,99 @@ pub(super) unsafe fn pack_panel(src: &[f32], dst: &mut [f32], n_in: usize) {
     }
 }
 
+/// Eight affine rows whose BF16 dot product uses fused multiply-adds.
+/// Two registers per row hold four groups of eight sums. Combine them
+/// in kernel_avx2's order, including the final addition of zero, then
+/// transpose to do all eight horizontal sums at once.
+///
+/// # Safety
+/// AVX-512F, AVX2 and FMA. Each of the y.len() rows of w holds
+/// x.len() elements, a multiple of 32. A nonzero WIDTH equals x.len().
+#[target_feature(enable = "avx2,fma,avx512f")]
+unsafe fn offset_blocks<const WIDTH: usize>(w: &[u16], x: &[f32], y: &mut [f32]) {
+    let width = if WIDTH == 0 { x.len() } else { WIDTH };
+    debug_assert!(width == x.len() && width.is_multiple_of(32));
+    for (r, out) in y.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+        let mut acc = [[_mm512_setzero_ps(); 2]; 8];
+        for i in (0..width).step_by(32) {
+            for g in 0..2 {
+                let v = _mm512_loadu_ps(x.as_ptr().add(i + g * 16));
+                for j in 0..8 {
+                    let q = u16::load16(w.as_ptr().add((r * 8 + j) * width + i + g * 16));
+                    acc[j][g] = _mm512_fmadd_ps(q, v, acc[j][g]);
+                }
+            }
+        }
+        let lo = |v| _mm512_castps512_ps256(v);
+        let hi = |v| _mm256_castsi256_ps(_mm512_extracti64x4_epi64::<1>(_mm512_castps_si512(v)));
+        let mut sums = [_mm256_setzero_ps(); 8];
+        for (s, [a, b]) in sums.iter_mut().zip(acc) {
+            let v = _mm256_add_ps(lo(a), hi(a));
+            let v = _mm256_add_ps(v, lo(b));
+            *s = _mm256_add_ps(_mm256_add_ps(v, hi(b)), _mm256_setzero_ps());
+        }
+        let t = transpose8(sums);
+        let half = |i: usize| _mm256_add_ps(t[i], t[i + 4]);
+        let even = _mm256_add_ps(half(0), half(2));
+        let odd = _mm256_add_ps(half(1), half(3));
+        let v = _mm256_add_ps(_mm256_loadu_ps(out.as_ptr()), _mm256_add_ps(even, odd));
+        _mm256_storeu_ps(out.as_mut_ptr(), v);
+    }
+}
+
+/// For other multiples of eight, dot_bf16 uses separate multiply and
+/// add followed by a left-to-right sum. Each register holds a pair of
+/// rows. The final permutations put the 16 rows in output order.
+///
+/// # Safety
+/// AVX-512F and AVX2. Each of the y.len() rows of w holds x.len()
+/// elements, a multiple of eight. A nonzero WIDTH equals x.len().
+#[target_feature(enable = "avx2,avx512f")]
+unsafe fn offset_pairs<const WIDTH: usize>(w: &[u16], x: &[f32], y: &mut [f32]) {
+    let width = if WIDTH == 0 { x.len() } else { WIDTH };
+    debug_assert!(width == x.len() && width.is_multiple_of(8));
+    for (r, out) in y.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+        let mut a = [_mm512_setzero_ps(); 8];
+        for i in (0..width).step_by(8) {
+            let v = _mm512_castsi512_ps(_mm512_broadcast_i64x4(_mm256_loadu_si256(x.as_ptr().add(i).cast())));
+            for j in 0..8 {
+                let p = w.as_ptr().add((r * 16 + 2 * j) * width + i);
+                let q = if WIDTH == 8 {
+                    u16::load16(p)
+                } else {
+                    let h = _mm256_set_m128i(_mm_loadu_si128(p.add(width).cast()), _mm_loadu_si128(p.cast()));
+                    _mm512_castsi512_ps(_mm512_slli_epi32::<16>(_mm512_cvtepu16_epi32(h)))
+                };
+                a[j] = _mm512_add_ps(a[j], _mm512_mul_ps(q, v));
+            }
+        }
+        // As transpose8, with the lanes of two rows in each register.
+        let mut b = [_mm512_setzero_ps(); 8];
+        for i in (0..8).step_by(2) {
+            b[i] = _mm512_unpacklo_ps(a[i], a[i + 1]);
+            b[i + 1] = _mm512_unpackhi_ps(a[i], a[i + 1]);
+        }
+        for i in [0, 4] {
+            a[i] = _mm512_shuffle_ps::<0x44>(b[i], b[i + 2]);
+            a[i + 1] = _mm512_shuffle_ps::<0xee>(b[i], b[i + 2]);
+            a[i + 2] = _mm512_shuffle_ps::<0x44>(b[i + 1], b[i + 3]);
+            a[i + 3] = _mm512_shuffle_ps::<0xee>(b[i + 1], b[i + 3]);
+        }
+        let lo = _mm512_setr_epi32(0, 8, 1, 9, 2, 10, 3, 11, 16, 24, 17, 25, 18, 26, 19, 27);
+        let hi = _mm512_add_epi32(lo, _mm512_set1_epi32(4));
+        for i in 0..4 {
+            b[i] = _mm512_permutex2var_ps(a[i], lo, a[i + 4]);
+            b[i + 4] = _mm512_permutex2var_ps(a[i], hi, a[i + 4]);
+        }
+        let mut sum = _mm512_set1_ps(-0.0);
+        for v in b {
+            sum = _mm512_add_ps(sum, v);
+        }
+        let v = _mm512_add_ps(_mm512_loadu_ps(out.as_ptr()), sum);
+        _mm512_storeu_ps(out.as_mut_ptr(), v);
+    }
+}
+
 /// Add the BF16 zero point correction for whole rows, keeping
 /// dot_bf16's order of operations for both its reduction paths.
 ///
@@ -291,15 +384,32 @@ pub(super) unsafe fn pack_panel(src: &[f32], dst: &mut [f32], n_in: usize) {
 pub(super) unsafe fn add_offsets(w: &[u16], x: &[f32], y: &mut [f32]) {
     let width = x.len();
     assert_eq!(w.len(), y.len() * width);
+    let mut r = 0;
     if width.is_multiple_of(32) {
-        for (r, out) in y.iter_mut().enumerate() {
-            let p = w.as_ptr().add(r * width);
+        if y.len() >= 8 && avx512() {
+            match width {
+                32 => offset_blocks::<32>(w, x, y),
+                64 => offset_blocks::<64>(w, x, y),
+                _ => offset_blocks::<0>(w, x, y),
+            }
+            r = y.len() / 8 * 8;
+        }
+        for (j, out) in y.iter_mut().enumerate().skip(r) {
+            let p = w.as_ptr().add(j * width);
             *out += kernel_avx2::<u16, 1, 1, 4, 8>(p, 0, x.as_ptr(), 0, width)[0][0];
         }
         return;
     }
-    let mut r = 0;
     if width.is_multiple_of(8) {
+        if y.len() >= 16 && avx512() {
+            match width {
+                8 => offset_pairs::<8>(w, x, y),
+                16 => offset_pairs::<16>(w, x, y),
+                24 => offset_pairs::<24>(w, x, y),
+                _ => offset_pairs::<0>(w, x, y),
+            }
+            r = y.len() / 16 * 16;
+        }
         // Eight independent rows. Transpose for a left-to-right
         // sum of their eight lanes, as in the portable dot product.
         while r + 8 <= y.len() {

@@ -5577,10 +5577,12 @@ mod tests {
     #[cfg(has_simd)]
     #[test]
     fn affine_offsets_match_dot_bf16() {
-        let (rows, t) = (23, 3);
+        // Two sentinel rows at either end, with 16 + 8 + 3 active
+        // rows for the paired and narrower kernels and a scalar tail.
+        let (rows, t) = (31, 3);
         let mut seed = 0x123456;
         for group in [32, 64, 96, 128] {
-            for gpr in [1, 7, 8, 16, 24, 32, 64, 80, 96, 128, 129, 160] {
+            for gpr in [1, 7, 8, 16, 24, 32, 40, 48, 64, 80, 96, 128, 129, 160] {
                 let n = group * gpr;
                 let mut m = quantize_q4(&vec![0; rows * n], rows, n);
                 let mut offsets = crate::quant::PageVec::<u16>::zeroed(rows * gpr);
