@@ -304,6 +304,14 @@ policy dated 2026-12-01). In short, as read:
 
 This is a summary, not advice; the text is short and is the authority.
 
+## Session snapshots
+
+The snapshot keeps keys and values for global and sliding attention, including older
+positions a new branch of the conversation can use.
+[Prompt caching](sessions.md) can write these states and tokens to disk by default.
+Use `--prompt-cache none` to turn it off, or `--save-session` and `--load-session`
+for explicit continuation.
+
 ## Not done
 
 - **A run of the whole model**: no text, no measured speed for 64 layers, no comparison with a

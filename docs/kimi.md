@@ -179,6 +179,14 @@ cargo run --release --example kimi_check -- tiny ref.safetensors --chunk 7
 `CODE_DIR` holds `modeling_kimi_linear.py` of moonshotai/Kimi-K3 and the small files of
 moonshotai/Kimi-K3.1-Pro.
 
+## Session snapshots
+
+A snapshot holds KDA recurrent and convolution states, the latent caches,
+and K3.1's sparse index keys. A restored session can continue at that position.
+[Prompt caching](sessions.md) can write these states and tokens to disk by default.
+Use `--prompt-cache none` to turn it off, or `--save-session` and `--load-session`
+for explicit continuation.
+
 ## Not done
 
 - A run on the real weights: no speed, no text quality, no comparison with llama.cpp on a
@@ -193,8 +201,7 @@ moonshotai/Kimi-K3.1-Pro.
   Hugging Face and are not read). Prompt-lookup rounds run on it: a rejected round replays the
   delta rule over the kept tokens from the recorded inputs (the rollback is unit-tested; lookup
   itself only ran on random weights, where it drafts nothing).
-- Session snapshots, and reusing the cache of an earlier prompt that shares only a prefix (the
-  recurrent states roll back inside the last recorded pass only).
+- Arbitrary rollback of recurrent state between checkpoints.
 - Kimi-Linear-48B (`kimi_linear` with rotary MLA, a low-rank KDA gate and SiLU): refused at load.
 - Runtime interventions use the points around each sublayer on the running sum and the dense
   and shared MLPs' neurons; they were not measured on this architecture, and the routed experts

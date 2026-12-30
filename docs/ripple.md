@@ -161,6 +161,14 @@ cargo run --release --example lm_check -- MODEL_DIR ref.safetensors --layers 10 
   be cut back to any position. A very long context costs memory accordingly (21 GB at 32k
   tokens).
 
+## Session snapshots
+
+The snapshot keeps keys and values for every layer, including positions that
+have left a sliding attention window.
+[Prompt caching](sessions.md) can write these states and tokens to disk by default.
+Use `--prompt-cache none` to turn it off, or `--save-session` and `--load-session`
+for explicit continuation.
+
 ## Not done
 
 - A run of the bf16 checkpoint, and any comparison of the whole model with a float reference
@@ -179,6 +187,5 @@ cargo run --release --example lm_check -- MODEL_DIR ref.safetensors --layers 10 
 - The base model (`Ripple-65B-Base-Preview`) has the same architecture and should load; it was
   not tried.
 - Padded batches and caller-given 4D masks of the modeling code: there are none here.
-- Session snapshots.
 - Runtime interventions use the points around each sublayer and the MLP's neurons; they were
   not measured on this architecture.

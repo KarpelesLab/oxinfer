@@ -162,6 +162,14 @@ included, measured while another job kept 9 CPU cores busy):
 
 Decoding stays on the CPU (this family has no whole-pass GPU decode).
 
+## Session snapshots
+
+Layers with shared attention use a single saved latent cache. Each indexer keeps
+its own keys. A DSpark draft saves its context and any pending features with the model.
+[Prompt caching](sessions.md) can write these states and tokens to disk by default.
+Use `--prompt-cache none` to turn it off, or `--save-session` and `--load-session`
+for explicit continuation.
+
 ## DSpark speculative decoding
 
 The checkpoint's DSpark draft head (`dspark.rs`; llama.cpp's `--spec-type draft-dspark`; unsloth

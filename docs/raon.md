@@ -129,6 +129,14 @@ the check is a switch as for every streamed checkpoint (`OXINFER_GPU_CHECK_STREA
 same pass in 0.56 to 0.60 s, 0.00000 nats, the fault 19.35 and caught, for 22 to 28% of a
 short run (1.65 to 1.67 s without it, 2.01 to 2.12 s with it), which is why it stays one.
 
+## Session snapshots
+
+A snapshot holds the RDA recurrent and convolution states and the latent caches.
+A restored session can continue at that position.
+[Prompt caching](sessions.md) can write these states and tokens to disk by default.
+Use `--prompt-cache none` to turn it off, or `--save-session` and `--load-session`
+for explicit continuation.
+
 ## Not done
 
 - The auxiliary multi-token prediction layer (`mtp/model.safetensors`, one MLA layer of 55M
@@ -144,8 +152,7 @@ short run (1.65 to 1.67 s without it, 2.01 to 2.12 s with it), which is why it s
   `--think` is given.
 - Left-padded batches (the modeling code masks padded rows out of the recurrence): there are no
   padded batches here.
-- Session snapshots, and reusing the cache of an earlier prompt that shares only a prefix (the
-  recurrent states roll back inside the last recorded pass only).
+- Arbitrary rollback of recurrent state between checkpoints.
 - Runtime interventions act on the four streams as on DeepSeek V4's residual copies
   (`State::point_copies`; captures read the mean of the streams, which is what the modeling code
   returns as hidden states) and on the MLP's neurons; they were not measured on this

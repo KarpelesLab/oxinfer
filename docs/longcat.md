@@ -310,6 +310,14 @@ checkpoints.
 A config.json without `model_type` (all of them but LongCat-2.5's) is recognized by its
 `architectures`.
 
+## Session snapshots
+
+The snapshot includes latent caches, sparse index keys and the n-gram history,
+including the boundaries at ignored tokens.
+[Prompt caching](sessions.md) can write these states and tokens to disk by default.
+Use `--prompt-cache none` to turn it off, or `--save-session` and `--load-session`
+for explicit continuation.
+
 ## Not done
 
 - A run of LongCat-2.5 or LongCat-2.0 on the real weights: no speed, no text quality. At 112 GB
@@ -322,7 +330,7 @@ A config.json without `model_type` (all of them but LongCat-2.5's) is recognized
 - An expanded-key attention for long prefill passes (Mistral Large 4 has one): every pass scores
   against the latent cache, which is the slower way for prompts of thousands of tokens.
 - GPU decoding (no whole-pass graph for this family), `--quant q8` / `q4` on checkpoints of this
-  size (the quantization pass holds the weights in memory), session snapshots.
+  size (the quantization pass holds the weights in memory).
 - Runtime interventions: the residual points exist (after the first sublayer and at the end of
   each layer) but no neurons are offered, and nothing was measured.
 - Prompt lookup runs (every pass can be rolled back, unit-tested); it was only exercised on

@@ -39,11 +39,12 @@ A **prompt cache** (`--prompt-cache DIR|auto`, engine / C API / per-model server
 `prompt_cache`, server-wide `prompt_cache=`) is a directory of such snapshots keyed by model
 fingerprint (checkpoint, precision, format, device, speculative decoding and its options) and
 token prefix, with a size cap (`prompt_cache_gb`, default 20; least recently used first).
-`Engine::chat` restores the snapshot that saves the most of the prompt: for models without
-recurrent state (Gemma, Qwen3, Llama, with their drafts) any common prefix (the restored caches
-are cut back; GLM-5.3 and GLM-5.4 too), for Qwen3.5 / 3.6 / 3.8 / 4, Nemotron-H, Inkling-2, DeepSeek V4 / V4.1 and
-GLM-5.3-Flash (recurrent, convolution or compressor state cannot be cut back) a whole snapshot
-the prompt starts with. For the models
+`Engine::chat` restores the snapshot that saves the most of the prompt. Models without
+recurrent state (including Mistral Large 4, Ripple, Ergo and LongCat) can restore any
+common prefix by cutting the caches back. For Qwen3.5 / 3.6 / 3.8 / 4, Nemotron-H,
+Kimi, Raon, Mistral 5, Inkling-2, DeepSeek V4 / V4.1 and GLM-5.3-Flash the prompt
+must start with the full saved prefix. These models
+keep recurrent states, convolutions or compressor rows that cannot roll back arbitrarily. For the models
 without recurrent state it stores each conversation after its reply (left pending so the reply is
 not delayed: the server writes it on another thread once the response is sent; the next request,
 an explicit `Engine::flush_prompt_cache` or the engine's drop also write it), which replaces the
@@ -393,7 +394,16 @@ cycle, the indexers' keys and incomplete pools, GLM-5.3-Flash's KDA states, the 
 state and a DFlash-2 draft's; CPU; not a split model: `src/glm5_snap.rs` tests
 `snapshot_round_trip`, `flash_restored_session_takes_checkpoints`, `engine.rs`
 `glm_prompt_cache_and_sessions_restore`, `drafts_prompt_cache_restores`; see
-[glm.md](glm.md#sessions-and-the-prompt-cache)). Mistral Large 4 and Core ML models lack snapshot support.
+[glm.md](glm.md#sessions-and-the-prompt-cache)). Core ML models lack snapshot support.
+
+Mistral Large 4 stores each latent cache once, including where layers share it,
+and each indexer's keys. Its DSpark draft can be saved alongside the target.
+Ripple and Ergo keep even the rows outside the current sliding window. LongCat
+keeps its n-gram history including boundary markers and the index keys of each
+attention that owns an indexer. Kimi and Raon restore the recurrent and convolution
+states and the latent caches at the saved position. They start a new recording window
+there. The tests in `engine.rs` compare generated tokens and log probabilities after
+restoring a saved reply, a shared system prompt and a previous turn on tiny models.
 
 Checks (M5 Max, Metal; the machine was shared with other jobs at load 30-95, which slowed the
 prefills): `examples/session_check.rs` prefills a ~3000-token prompt, writes the session, reads it

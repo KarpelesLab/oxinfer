@@ -94,6 +94,20 @@ in 10.29 s, wrote a 64.1 MB snapshot in 46 ms and restored it in 54 ms. At each 
 32 greedy steps the original, restored and freshly recomputed sessions gave identical
 logits, bit for bit. These times exclude model loading.
 
+For repeated CLI runs, quantize once and open the saved weights by path.
+
+```sh
+oxinfer --model "$model" --mmap --threads 12 --device cpu --quant q4 --save-quantized cascade3-q4
+oxinfer --model cascade3-q4 --mmap --threads 12 --device cpu --think -p "$(cat prompt.txt)" --max-tokens 16
+```
+
+On the same CPU, writing the 19.1 GB copy took 137 s including the initial load.
+Opening that copy took 2.4 s and then 0.5 s, compared with 92 s and 52 s loading
+and quantizing the original in each process. A repeat of a 460-token prompt restored
+459 tokens in 24 ms. It took 2.88 s end to end with the saved weights, including
+16 generated tokens. Both copies gave identical text (`--no-draft --no-lookup`).
+File cache state and competing workloads affect these timings.
+
 ### On CUDA
 
 Since December 20 the CUDA plans take the model (before, they declined it at its first Mamba-2
