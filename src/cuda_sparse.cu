@@ -10,48 +10,61 @@ constexpr int HD = 256;
 constexpr int HEADS = 16;
 constexpr int N = 2048;
 
-// One warp scores 32 selected keys for a query head. Scatter the same
-// column of different keys across the 32 banks of shared memory.
+// Each warp scores a pair of query heads against 32 keys, sharing
+// each load from the key tile. Run nearby queries over the same range
+// of their sorted positions first to reuse keys across rows in L2.
 extern "C" __global__ void sparse_scores(const float* q, const float* k, const u32* const* positions,
                                          float* scores, u32 heads, u32 prefix) {
     __shared__ float sk[32 * HD];
     __shared__ float sq[HEADS * HD];
-    const u32 tid = threadIdx.x, row = blockIdx.y;
+    const u32 tid = threadIdx.x, row = blockIdx.x;
     const u32 head = row * heads + blockIdx.z * HEADS;
     const u32 count = prefix ? prefix + row + 1 : N;
-    const u32 base = blockIdx.x * 32;
+    const u32 base = blockIdx.y * 32;
     if (base >= count) return;
     const u32* pos = positions ? positions[row] : nullptr;
+    // Scatter the same column of different keys across all 32 banks.
     #pragma unroll
-    for (u32 i = tid; i < 32 * HD; i += 512) {
+    for (u32 i = tid; i < 32 * HD; i += 256) {
         const u32 p = i / HD, index = base + p;
         const u32 key = pos ? pos[index] : index;
         sk[i ^ p] = index < count ? k[(u64)key * HD + i % HD] : 0.f;
     }
     #pragma unroll
-    for (u32 i = tid; i < HEADS * HD; i += 512) sq[i] = q[head * HD + i];
+    for (u32 i = tid; i < HEADS * HD; i += 256) sq[i] = q[head * HD + i];
     __syncthreads();
     const u32 p = tid % 32, h = tid / 32;
     if (base + p >= count) return;
-    float s = 0.f;
+    constexpr int STEP = HEADS / 2;
+    float s[2] = {};
     if (pos) {
-        float a[8] = {};
+        float a[2][8] = {};
         #pragma unroll
         for (int i = 0; i < HD; i += 8) {
             #pragma unroll
             for (int j = 0; j < 8; j++) {
-                a[j] = __fadd_rn(a[j], __fmul_rn(sq[h * HD + i + j], sk[p * HD + ((i + j) ^ p)]));
+                float v = sk[p * HD + ((i + j) ^ p)];
+                #pragma unroll
+                for (int b = 0; b < 2; b++)
+                    a[b][j] = __fadd_rn(a[b][j], __fmul_rn(sq[(h + b * STEP) * HD + i + j], v));
             }
         }
         #pragma unroll
-        for (int j = 0; j < 8; j++) s = __fadd_rn(s, a[j]);
+        for (int b = 0; b < 2; b++) {
+            #pragma unroll
+            for (int j = 0; j < 8; j++) s[b] = __fadd_rn(s[b], a[b][j]);
+        }
     } else {
         // NEON dense prefill uses a single fused chain per score.
         #pragma unroll 32
-        for (int i = 0; i < HD; i++)
-            s = __fmaf_rn(sq[h * HD + i], sk[p * HD + (i ^ p)], s);
+        for (int i = 0; i < HD; i++) {
+            float v = sk[p * HD + (i ^ p)];
+            #pragma unroll
+            for (int b = 0; b < 2; b++) s[b] = __fmaf_rn(sq[(h + b * STEP) * HD + i], v, s[b]);
+        }
     }
-    scores[(head + h) * N + base + p] = s;
+    #pragma unroll
+    for (int b = 0; b < 2; b++) scores[(head + h + b * STEP) * N + base + p] = s[b];
 }
 
 // kernels::fast_exp with separate rounding at every operation.
@@ -124,7 +137,9 @@ extern "C" __global__ void sparse_values(const float* scores, const float* v, co
         for (u32 j = tid; j < HEADS * 32; j += HD)
             weights[j] = scores[(head + j / 32) * N + b + j % 32];
         __syncthreads();
-        #pragma unroll 8
+        // The explicit count matters here. NVRTC 13 otherwise generates
+        // a 96-register kernel on GB10 where the counted loop uses 54.
+        #pragma unroll 32
         for (u32 i = 0; i < 32; i++) {
             if (b + i >= count) break;
             u32 index = pos ? pos[b + i] : b + i;

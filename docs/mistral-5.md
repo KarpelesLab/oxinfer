@@ -962,21 +962,26 @@ heads and at least 32 query rows. The selection lists and cached rows stay in
 host memory. The scores use up to 32 MiB of device scratch. Each group of
 16 heads shares its loads from the keys and values. The kernel keeps the CPU's
 eight partial sums for the scores and position order for both the softmax sum
-and the weighted values. The CPU checks the first and last heads of each call.
-A discrepancy moves this and subsequent calls back to the CPU.
+and the weighted values. Each warp shares the key tile across two query
+heads. Nearby queries score the same part of their sorted lists together to
+reuse cached keys. The CPU computes reference results for the first and
+last heads while the GPU runs. A discrepancy after synchronization moves
+this and subsequent calls back to the CPU.
 
 Run `cargo test --profile ci --lib sparse_mqa_bench -- --ignored --nocapture`
 on a DGX Spark to time these kernels. The test uses generated f32 data, compares
 every output bit and includes the host checks in the CUDA times. For 512 queries
-over 65,536 positions the median of three runs on a GB10 with 20 CPU threads was
-349 ms on CPU and 11.3 ms on CUDA with 16 heads, 661 ms and 21.5 ms with 32 heads.
+over 65,536 positions on a GB10 with 20 CPU threads, pairing the heads and
+overlapping the checks reduced the CUDA time from 11.37 to 6.04 ms with 16
+heads and from 21.11 to 12.37 ms with 32 heads (medians of six runs each).
 
 On aarch64 the GPU also handles dense chunks after the first one, through
 position 2048. The dense kernel uses one fused multiply-add chain per score
 and per output value, as in the NEON prefill kernel. Each row sees only the
 prefix up to that token. The first chunk retains its separate GEMM path.
-For 512 queries ending at 2048 positions, the same benchmark took 12.2 ms on
-CPU and 7.1 ms on CUDA with 16 heads, 24.2 ms and 12.3 ms with 32 heads.
+For 512 queries ending at 2048 positions, the same changes reduced CUDA
+time from 6.54 to 4.44 ms with 16 heads and from 12.15 to 9.09 ms with
+32 heads.
 
 With a generated checkpoint (width 64, two attention layers, Nano's head counts
 and widths), a 16,384-token prompt in chunks of 512 took 21.2 and 21.8 seconds

@@ -85,73 +85,74 @@ impl CudaBackend {
             ($($v:expr),* $(,)?) => { [$( &$v as *const _ as *mut c_void ),*] };
         }
         let out = j.out.as_mut_ptr();
-        let mut ok = true;
-        for r in (0..n).step_by(chunk) {
-            let rows = chunk.min(n - r) as u32;
-            let base = r * heads * HD;
-            let (pos, prefix) = if positions.is_empty() {
-                (0u64, (j.start + r) as u32)
-            } else {
-                (positions[r..].as_ptr() as u64, 0u32)
-            };
-            let nh = heads as u32;
-            ok = self.launch3(
-                score as *mut c_void,
-                (if prefix == 0 { 64 } else { (prefix + rows).div_ceil(32) }, rows, nh / 16),
-                512,
-                &mut args![j.q[base..].as_ptr() as u64, j.k.as_ptr() as u64, pos, sc, nh, prefix],
-            ) && self.launch(softmax as *mut c_void, (rows * nh, 1), 256, &mut args![sc, nh, prefix])
-                && self.launch(
-                    values as *mut c_void,
-                    (rows, nh / 16),
+        let Some(reference) = self.with_device_work(|| {
+            for r in (0..n).step_by(chunk) {
+                let rows = chunk.min(n - r) as u32;
+                let base = r * heads * HD;
+                let (pos, prefix) = if positions.is_empty() {
+                    (0u64, (j.start + r) as u32)
+                } else {
+                    (positions[r..].as_ptr() as u64, 0u32)
+                };
+                let nh = heads as u32;
+                let ok = self.launch3(
+                    score as *mut c_void,
+                    (rows, if prefix == 0 { 64 } else { (prefix + rows).div_ceil(32) }, nh / 16),
                     256,
-                    &mut args![sc, j.v.as_ptr() as u64, pos, out.wrapping_add(base) as u64, nh, prefix],
-                );
-            if !ok {
-                break;
+                    &mut args![j.q[base..].as_ptr() as u64, j.k.as_ptr() as u64, pos, sc, nh, prefix],
+                ) && self.launch(softmax as *mut c_void, (rows * nh, 1), 256, &mut args![sc, nh, prefix])
+                    && self.launch(
+                        values as *mut c_void,
+                        (rows, nh / 16),
+                        256,
+                        &mut args![sc, j.v.as_ptr() as u64, pos, out.wrapping_add(base) as u64, nh, prefix],
+                    );
+                if !ok {
+                    return None;
+                }
             }
-        }
-        // The device may still read the lists or write the caller's rows on
-        // a later launch's failure. Keep them and the scratch until it stops.
-        // SAFETY: this thread remains bound to the context.
-        if (unsafe { self.cu.cuCtxSynchronize() }) != 0 || !ok {
+            // Compute the first and last heads on the host while the device
+            // is busy. The two computations only share read-only inputs.
+            Some([(0, 0), (n - 1, heads - 1)].map(|(row, h)| {
+                let start = (row * heads + h) * HD;
+                let q = &j.q[start..start + HD];
+                let mut scores = [0f32; TOP];
+                let mut want = [0f32; HD];
+                if let Some(sel) = j.sel {
+                    let pos = sel[row].as_deref().unwrap();
+                    for (&p, x) in pos.iter().zip(&mut scores) {
+                        let i = p as usize * HD;
+                        *x = crate::kernels::dot(q, &j.k[i..i + HD]);
+                    }
+                    crate::kernels::softmax_inplace(&mut scores);
+                    for (&p, &x) in pos.iter().zip(&scores) {
+                        let i = p as usize * HD;
+                        crate::kernels::axpy(&mut want, x, &j.v[i..i + HD]);
+                    }
+                } else {
+                    // attn_prefill's NEON tiles use one FMA chain per result.
+                    let scores = &mut scores[..j.start + row + 1];
+                    for (k, x) in j.k.as_chunks::<HD>().0.iter().zip(scores.iter_mut()) {
+                        *x = q.iter().zip(k).fold(0., |sum, (&a, &b)| a.mul_add(b, sum));
+                    }
+                    crate::kernels::softmax_inplace(scores);
+                    for (v, &x) in j.v.as_chunks::<HD>().0.iter().zip(scores.iter()) {
+                        for (a, &b) in want.iter_mut().zip(v) {
+                            *a = x.mul_add(b, *a);
+                        }
+                    }
+                }
+                (start, want)
+            }))
+        }) else {
             return false;
-        }
+        };
         drop(st);
         if decode::products_ran() {
             decode::product_wrong(&mut j.out[..n * heads * HD]);
         }
-        // The host computes the first and last heads too. A different bit
-        // sends the whole pass back to the CPU, including future calls.
-        for (row, h) in [(0, 0), (n - 1, heads - 1)] {
-            let start = (row * heads + h) * HD;
-            let q = &j.q[start..start + HD];
-            let mut scores = [0f32; TOP];
-            let mut want = [0f32; HD];
-            if let Some(sel) = j.sel {
-                let pos = sel[row].as_deref().unwrap();
-                for (&p, x) in pos.iter().zip(&mut scores) {
-                    let i = p as usize * HD;
-                    *x = crate::kernels::dot(q, &j.k[i..i + HD]);
-                }
-                crate::kernels::softmax_inplace(&mut scores);
-                for (&p, &x) in pos.iter().zip(&scores) {
-                    let i = p as usize * HD;
-                    crate::kernels::axpy(&mut want, x, &j.v[i..i + HD]);
-                }
-            } else {
-                // attn_prefill's NEON tiles use one FMA chain per result.
-                let scores = &mut scores[..j.start + row + 1];
-                for (k, x) in j.k.as_chunks::<HD>().0.iter().zip(scores.iter_mut()) {
-                    *x = q.iter().zip(k).fold(0., |sum, (&a, &b)| a.mul_add(b, sum));
-                }
-                crate::kernels::softmax_inplace(scores);
-                for (v, &x) in j.v.as_chunks::<HD>().0.iter().zip(scores.iter()) {
-                    for (a, &b) in want.iter_mut().zip(v) {
-                        *a = x.mul_add(b, *a);
-                    }
-                }
-            }
+        // Compare after completion. A mismatch also moves later calls to the CPU.
+        for (start, want) in reference {
             if want.iter().zip(&j.out[start..start + HD]).any(|(a, b)| a.to_bits() != b.to_bits()) {
                 self.sparse.off.store(true, Ordering::Relaxed);
                 crate::batch::on_host("the device's Mistral 5 attention differs from the CPU");

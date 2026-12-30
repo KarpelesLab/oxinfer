@@ -2706,6 +2706,26 @@ impl CudaBackend {
         true
     }
 
+    /// Run host checks alongside launches on this thread's current CUDA
+    /// context. Keep every buffer the GPU may access outside `work`. Even
+    /// on a launch failure or unwind, wait before those borrows can end.
+    fn with_device_work<T>(&self, work: impl FnOnce() -> Option<T>) -> Option<T> {
+        let mut complete = false;
+        let result = {
+            struct Wait<'a>(&'a CudaBackend, &'a mut bool);
+            impl Drop for Wait<'_> {
+                fn drop(&mut self) {
+                    // SAFETY: this thread remains bound to the context and all
+                    // slices are kept alive outside the guard's scope.
+                    *self.1 = unsafe { self.0.cu.cuCtxSynchronize() == 0 };
+                }
+            }
+            let _wait = Wait(self, &mut complete);
+            work()?
+        };
+        complete.then_some(result)
+    }
+
     /// Launches `f` on the default stream; `params` point at each kernel argument.
     fn launch(&self, f: *mut c_void, grid: (u32, u32), block: u32, params: &mut [*mut c_void]) -> bool {
         self.launch3(f, (grid.0, grid.1, 1), block, params)
@@ -7906,7 +7926,7 @@ mod tests {
         if !be.host_rows {
             return;
         }
-        for (heads, rows) in [(16, 33), (32, 131)] {
+        for (heads, rows) in [(16, 33), (16, 257), (32, 131)] {
             sparse_mqa_case(&be, heads, rows, 4096, false);
             if cfg!(target_arch = "aarch64") {
                 sparse_mqa_case(&be, heads, rows, 1537, false);

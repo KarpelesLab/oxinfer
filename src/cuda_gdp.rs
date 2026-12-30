@@ -69,39 +69,32 @@ impl CudaBackend {
         // Run both host reference channels while the GPU works on its
         // private state. Do not inspect either device output until the
         // kernel finishes, including on failure or an unwind.
-        let mut complete = false;
-        {
-            struct Wait<'a>(&'a CudaBackend, &'a mut bool);
-            impl Drop for Wait<'_> {
-                fn drop(&mut self) {
-                    // SAFETY: this thread remains bound to the context and all
-                    // slices are kept alive outside the guard's scope.
-                    *self.1 = unsafe { self.0.cu.cuCtxSynchronize() == 0 };
+        if self
+            .with_device_work(|| {
+                let ok = self.launch(
+                    f as *mut c_void,
+                    (8, nh32),
+                    64,
+                    &mut [
+                        &xp as *const _ as *mut c_void,
+                        &fp as *const _ as *mut c_void,
+                        &sp as *const _ as *mut c_void,
+                        &yp as *const _ as *mut c_void,
+                        &t32 as *const _ as *mut c_void,
+                        &nh32 as *const _ as *mut c_void,
+                        &order as *const _ as *mut c_void,
+                    ],
+                );
+                if !ok {
+                    return None;
                 }
-            }
-            let _wait = Wait(self, &mut complete);
-            let ok = self.launch(
-                f as *mut c_void,
-                (8, nh32),
-                64,
-                &mut [
-                    &xp as *const _ as *mut c_void,
-                    &fp as *const _ as *mut c_void,
-                    &sp as *const _ as *mut c_void,
-                    &yp as *const _ as *mut c_void,
-                    &t32 as *const _ as *mut c_void,
-                    &nh32 as *const _ as *mut c_void,
-                    &order as *const _ as *mut c_void,
-                ],
-            );
-            if !ok {
-                return false;
-            }
-            for (h, p, channel, values) in &mut samples {
-                reference_channel(mixed, factors, update_major, nh, *h, *p, channel, values);
-            }
-        }
-        if !complete {
+                for (h, p, channel, values) in &mut samples {
+                    reference_channel(mixed, factors, update_major, nh, *h, *p, channel, values);
+                }
+                Some(())
+            })
+            .is_none()
+        {
             return false;
         }
         if decode::products_ran() {
