@@ -232,6 +232,34 @@ __device__ __forceinline__ void dmv(DW w, DW w2, const float* x, float* y, unsig
 extern "C" __global__ void NAME(DW w, DW w2, const float* x, float* y, unsigned int n_out, unsigned int n_in, unsigned int mode, \
                                 const float* gate) { dmv<F>(w, w2, x, y, n_out, n_in, mode, gate); }
 DMV(dmv_bf, 0) DMV(dmv_q8, 1) DMV(dmv_q4, 2) DMV(dmv_q4a, 3) DMV(dmv_f32, 4)
+// Narrow projections such as the two Gated DeltaNet gates and the expert router can
+// leave most SMs idle with four output rows per warp. Use a block per row instead. Store
+// one dot per chunk, then let the first warp reproduce dmv's sums in the same order.
+// Mode 0 only, n_in <= 8192 (1024 chunks of 8). The host uses 256 threads per block.
+template <int F>
+__device__ __forceinline__ void dmv_row(DW w, const float* x, float* y, unsigned int n_in) {
+    PDL_GO();
+    PDL_WAIT();
+    __shared__ float partial[1024];
+    unsigned int row = blockIdx.x;
+    for (unsigned int c = threadIdx.x; c < n_in / 8; c += 256) {
+        float v[8];
+        xload<F>(x, c, v);
+        WC<F> wc;
+        wc.load(w, row, c, n_in);
+        partial[c] = wc.dot(v);
+    }
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        float sum = 0.f;
+        for (unsigned int c = threadIdx.x; c < n_in / 8; c += 32) sum = __fadd_rn(sum, partial[c]);
+        sum = warp_sum(sum);
+        if (threadIdx.x == 0) y[row] = sum;
+    }
+}
+extern "C" __global__ void dmv_row_bf(DW w, const float* x, float* y, unsigned int n_in) { dmv_row<0>(w, x, y, n_in); }
+extern "C" __global__ void dmv_row_f32(DW w, const float* x, float* y, unsigned int n_in) { dmv_row<4>(w, x, y, n_in); }
+
 // `dmv_f32` for every token of a step (prefill plans' routers): grid row j takes token j (x, y and
 // gate `xs`, `ys` and `gs` floats apart), each token's sums the one-token kernel's.
 extern "C" __global__ void dmv_f32_t(DW w, DW w2, const float* x, float* y, unsigned int n_out, unsigned int n_in, unsigned int mode,

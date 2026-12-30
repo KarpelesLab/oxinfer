@@ -8904,6 +8904,59 @@ mod tests {
         }
     }
 
+    /// The narrow GDN gates and router use a block per output. Check partial chunks at
+    /// 2592 columns, the 8192-column shared-memory limit and a streamed bf16 alignment.
+    #[test]
+    fn narrow_float_matvecs_match_one_warp_per_four_rows() {
+        let Some(be) = backend() else { return };
+        assert!(be.bind());
+        macro_rules! args {
+            ($($v:ident),*) => { [$( &$v as *const _ as *mut c_void ),*] };
+        }
+        let mut seed = 29;
+        let (no, mode, gate) = (49u32, 0u32, 0u64);
+        let size = no as usize * 4;
+        for ni in [1024u32, 2592, 5120, 8192] {
+            let n = ni as usize;
+            let x = f32s(n + 1, &mut seed);
+            let dx = be.upload_bytes(x.as_ptr().cast(), 4 * x.len()).unwrap();
+            let mut dy = 0u64;
+            assert_eq!(unsafe { be.cu.cuMemAlloc_v2(&mut dy, size) }, 0);
+            for (name, offset) in [("bf", 0), ("bf", 8), ("f32", 0)] {
+                let count = no as usize * n;
+                let w = if name == "bf" {
+                    be.upload_bytes(bf16(count + 4, &mut seed).as_ptr().cast(), 2 * count + 8)
+                } else {
+                    be.upload_bytes(f32s(count, &mut seed).as_ptr().cast(), 4 * count)
+                }
+                .unwrap();
+                let dw = [w + offset, 0, 0, 0]; // DW with just the data pointer
+                let input = dx + if offset == 0 { 0 } else { 4 };
+                let run = |row: bool| {
+                    let mut v = vec![0u32; no as usize];
+                    assert!(be.htod(dy, &vec![if row { 1f32 } else { 0f32 }; no as usize]));
+                    if row {
+                        let f = be.func(&format!("dmv_row_{name}")).unwrap();
+                        assert!(be.launch(f, (no, 1), 256, &mut args![dw, input, dy, ni]));
+                    } else {
+                        let f = be.func(&format!("dmv_{name}")).unwrap();
+                        assert!(be.launch(f, (no.div_ceil(16), 1), 128, &mut args![dw, dw, input, dy, no, ni, mode, gate]));
+                    }
+                    assert_eq!(unsafe { be.cu.cuMemcpyDtoH_v2(v.as_mut_ptr().cast(), dy, size) }, 0);
+                    v
+                };
+                assert_eq!(run(false), run(true), "{name} {ni} columns, offset {offset}");
+                unsafe {
+                    be.cu.cuMemFree_v2(w);
+                }
+            }
+            unsafe {
+                be.cu.cuMemFree_v2(dx);
+                be.cu.cuMemFree_v2(dy);
+            }
+        }
+    }
+
     /// The decode matvecs (`cuda_decode.cu`): every format and output mode against the f64
     /// definition, and the multi-token kernel bit-identical to the single-token one per token
     /// (what makes a verification pass equal to one-token steps).

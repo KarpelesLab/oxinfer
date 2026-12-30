@@ -2413,6 +2413,20 @@ are not in its cache).
   `prefill_gemm=exact`.
 - *The other ops of a step*: attention is 1.2 to 1.3 of the 5080's 14.9 to 16.2 ms.
 
+#### Narrow Gated DeltaNet projections and routers
+
+A discrete CUDA card uses one block per output row for a single-token bf16
+projection or f32 router with 1024 to 8192 inputs and up to 512 outputs in store
+mode. The block computes the products in parallel, then its first warp sums
+them in the same order as the larger matrices' kernel.
+
+On Qwen3.8-27B-GSQ-RCO-IQ2_XS-mtp.gguf the 96 projections of 48 by 5120 took
+854 µs per step before and 404 µs after (RTX 5080, median over the trace of a
+64-token generation). Full logits on the 30 prompts below matched bit for bit.
+Across ten warm runs of 192 tokens on the shared machine, median generation
+speed rose from 124 to 130 tokens/s on OmniCoder-9B Q4_K_M. Qwen3.8 was within
+the run-to-run variation at 64 and 65 tokens/s.
+
 #### Unpacking Q3_K and Q2_K on CUDA
 
 Q3_K reads two adjacent six-bit scales from two aligned half-words, across the

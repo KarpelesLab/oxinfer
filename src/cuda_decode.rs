@@ -406,6 +406,8 @@ impl COp {
 enum COp {
     Mv {
         f: F,
+        /// The one-token kernel uses a block per output (`dmv_row`, mode 0).
+        row: bool,
         /// The multi-token kernels (multi-token plans) over up to 2, 4 and 8 tokens per launch
         /// (the Q4 formats' register tiles by token count; the other formats' one kernel).
         fk: Option<[F; 3]>,
@@ -3167,6 +3169,8 @@ pub(super) fn pdl_kernels(integrated: bool) -> Vec<String> {
                 "dgdn_rule",
                 "dgdn_rule_r",
                 "dmv_bf",
+                "dmv_row_bf",
+                "dmv_row_f32",
                 "dmv_q8",
                 "dmv_q4",
                 "dmv_q4a",
@@ -3380,6 +3384,14 @@ fn check(be: &CudaBackend, what: impl FnOnce() -> String) {
 }
 
 impl CudaBackend {
+    /// A block per output for small float projections with room for all their products in
+    /// `dmv_row`'s shared memory. Keep the ordinary kernel for gate / up pairs and additions.
+    fn mv_single(&self, name: &str, n_out: usize, n_in: usize, mode: u32) -> Option<(F, bool)> {
+        let row = mode == 0 && matches!(name, "bf" | "f32") && n_out <= 512 && (1024..=8192).contains(&n_in) && !super::integrated();
+        let prefix = if row { "dmv_row" } else { "dmv" };
+        Some((self.func(&format!("{prefix}_{name}"))?, row))
+    }
+
     /// The multi-token matvecs of a native format ([`COp::Mv`]'s `fk`): the Q4 formats' kernels
     /// over up to 2, 4 and 8 tokens (those of gate / up pairs with `pair`), the other formats'
     /// one kernel thrice.
@@ -4316,8 +4328,10 @@ impl CudaBackend {
                             });
                             continue;
                         }
+                        let (f, row) = self.mv_single(name, n_out, n_in, mode)?;
                         ops.push(COp::Mv {
-                            f: self.func(&format!("dmv_{name}"))?,
+                            f,
+                            row,
                             fk: if mt { Some(self.mv_multi(name, cw2.is_some())?) } else { None },
                             ft: std::ptr::null_mut(),
                             w: Dw::of(cw),
@@ -5030,8 +5044,10 @@ impl CudaBackend {
                         let mut w = router.to_vec();
                         w.extend_from_slice(gate.unwrap_or(&[]));
                         let rows = n_exp + gate.is_some() as usize;
+                        let (f, row) = self.mv_single("f32", rows, h, 0)?;
                         ops.push(COp::Mv {
-                            f: self.func("dmv_f32")?,
+                            f,
+                            row,
                             fk: None,
                             ft: if mt { self.func("dmv_f32_t")? } else { std::ptr::null_mut() },
                             w: Dw {
@@ -6612,6 +6628,7 @@ impl CudaPlan<'_> {
         match *op {
             COp::Mv {
                 f,
+                row,
                 w,
                 w2,
                 x,
@@ -6623,6 +6640,9 @@ impl CudaPlan<'_> {
                 ..
             } => {
                 let (x, y, gate) = (x.at(j), y.at(j), gate.at(j));
+                if row {
+                    return be.launch(f, (n_out, 1), 256, &mut args![w, x, y, n_in]);
+                }
                 be.launch(
                     f,
                     (n_out.div_ceil(MV_ROWS * MV_NR), 1),
