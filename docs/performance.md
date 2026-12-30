@@ -795,6 +795,14 @@ eight CPU threads was 1,001 to 1,048 ms on Qwen3.8 and 605 to 561 ms on
 OmniCoder. Load varied substantially. On both models every logit matched
 bit for bit for the prompt and four subsequent greedy steps.
 
+On native NemoChonk Nano 95B MXFP4, creating eight sessions directly
+with `Mistral5Model::new_session` took 64.7 ms before and 10.8 ms with
+demand-zero pages for the GDP states. The eight sessions added 245 MiB
+and 52 MiB of resident memory respectively. These are medians of eight
+runs after warmup in one process per build on the same Linux host with
+four CPU threads. On the prompt IDs `[1, 63]`, all 262,144 logits matched
+bit for bit.
+
 ## Reply text on the host (December 21)
 
 The text a reply streams (`TextStream::delta`) was the decoding of the whole reply again at

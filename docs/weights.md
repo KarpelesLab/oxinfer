@@ -229,6 +229,30 @@ What this does not cover:
 - The lock and its tests ran on Linux, macOS and Windows runners (the lock of another handle,
   as another process holds it, in one test process; two real processes in `tests/cli.rs`).
 
+## Opening safetensors checkpoints
+
+`ModelFiles::open` reads shard names directly from the weight index and
+builds checked tensor descriptors from each mapped header. For a native
+Mistral 5 checkpoint, a byte matrix and its scale can live in different
+shards. The loader collects scale names across the checkpoint first, so
+it can index packed weights directly under their final names.
+
+These medians cover opening local files and indexing tensors. Weight
+conversion, tokenizer loading and inference come later. Each build ran
+in 12 fresh processes in alternating order on a shared Threadripper 9970X
+on Linux, with the `ci` profile, default features and warm files. The
+tensor names, shapes, types and offsets matched between builds.
+
+| Checkpoint | Tensors | Before | Direct parser and index | Plus native Mistral indexing |
+|---|---:|---:|---:|---:|
+| NemoChonk Nano 95B MXFP4 | 60,861 | 459 ms | 280 ms | 193 ms |
+| Nemotron-Labs-Cascade-3-30B-A3B BF16 | 6,243 | 12.3 ms | 7.0 ms | 6.4 ms |
+| Muse-Glimmer-1.5-30B NVFP4 | 2,778 | 5.5 ms | 3.0 ms | 2.7 ms |
+
+The final build also reserves the name index to the known tensor count
+for other models. On Nano the process used 44 MiB of resident memory
+after opening the checkpoint, down from 53 MiB.
+
 ## GGUF files
 
 `--model` also takes llama.cpp GGUF files, as a path or as `org/repo:QUANT` (the one file of a
