@@ -264,6 +264,24 @@ pub(crate) unsafe fn transpose8(v: [__m256; 8]) -> [__m256; 8] {
     a
 }
 
+/// Pack up to eight input rows, transposing one 8x8 square per step.
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn pack_panel(src: &[f32], dst: &mut [f32], n_in: usize) {
+    debug_assert!(n_in.is_multiple_of(8) && src.len() <= 8 * n_in && dst.len() == 8 * n_in);
+    for k in (0..n_in).step_by(8) {
+        let rows = std::array::from_fn(|c| {
+            if c * n_in < src.len() {
+                _mm256_loadu_ps(src.as_ptr().add(c * n_in + k))
+            } else {
+                _mm256_setzero_ps()
+            }
+        });
+        for (j, v) in transpose8(rows).into_iter().enumerate() {
+            _mm256_storeu_ps(dst.as_mut_ptr().add(8 * (k + j)), v);
+        }
+    }
+}
+
 /// Add the BF16 zero point correction for whole rows, keeping
 /// dot_bf16's order of operations for both its reduction paths.
 ///

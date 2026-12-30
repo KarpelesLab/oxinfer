@@ -842,14 +842,24 @@ fn pack_panels(x: &[f32], tiles: usize, n_in: usize, panel: impl Fn(usize) -> (u
     let mut xt = Scratch::new(tiles * n_in * TN);
     for_chunks(&mut xt, n_in * TN, true, |tile, dst| {
         let (start, len) = panel(tile);
+        let src = &x[start * n_in..(start + len) * n_in];
+        #[cfg(target_arch = "x86_64")]
+        if n_in.is_multiple_of(8) && simd::avx2() {
+            // SAFETY: AVX2 detected. The source has len <= TN whole rows,
+            // and the destination is a complete panel, including its padding.
+            return unsafe { simd::pack_panel(src, dst, n_in) };
+        }
+        #[cfg(target_arch = "aarch64")]
+        if len > 1 && n_in.is_multiple_of(4) {
+            // SAFETY: whole vectors, and the same panel bounds as above.
+            return unsafe { simd::pack_panel(src, dst, n_in) };
+        }
         if len < TN {
             dst.fill(0.0);
         }
-        for c in 0..len {
-            let tok = start + c;
-            let src = &x[tok * n_in..(tok + 1) * n_in];
+        for (c, row) in src.chunks_exact(n_in).enumerate() {
             for k in 0..n_in {
-                dst[k * TN + c] = src[k];
+                dst[k * TN + c] = row[k];
             }
         }
     });
@@ -867,6 +877,40 @@ pub mod simd;
 #[cfg(target_arch = "aarch64")]
 pub mod simd {
     use std::arch::aarch64::*;
+
+    /// Pack up to eight input rows, transposing four columns per step.
+    pub(super) unsafe fn pack_panel(src: &[f32], dst: &mut [f32], n_in: usize) {
+        debug_assert!(n_in.is_multiple_of(4) && src.len() <= 8 * n_in && dst.len() == 8 * n_in);
+        for k in (0..n_in).step_by(4) {
+            let rows: [_; 8] = std::array::from_fn(|c| {
+                if c * n_in < src.len() {
+                    vld1q_f32(src.as_ptr().add(c * n_in + k))
+                } else {
+                    vdupq_n_f32(0.0)
+                }
+            });
+            // Store columns by interleaving four pairs, rows (0, 4) through (3, 7).
+            let p = dst.as_mut_ptr().add(8 * k);
+            vst4q_f32(
+                p,
+                float32x4x4_t(
+                    vzip1q_f32(rows[0], rows[4]),
+                    vzip1q_f32(rows[1], rows[5]),
+                    vzip1q_f32(rows[2], rows[6]),
+                    vzip1q_f32(rows[3], rows[7]),
+                ),
+            );
+            vst4q_f32(
+                p.add(16),
+                float32x4x4_t(
+                    vzip2q_f32(rows[0], rows[4]),
+                    vzip2q_f32(rows[1], rows[5]),
+                    vzip2q_f32(rows[2], rows[6]),
+                    vzip2q_f32(rows[3], rows[7]),
+                ),
+            );
+        }
+    }
 
     pub trait Load8: Copy {
         unsafe fn load8(p: *const Self) -> (float32x4_t, float32x4_t);
@@ -5227,6 +5271,22 @@ mod tests {
         let mut y = vec![0f32; rows * n_out];
         matmul_quant_grouped(&q.iter().collect::<Vec<_>>(), &segs, &x, &mut y);
         check("grouped q4", &y, &want(&qf));
+    }
+
+    #[test]
+    fn packed_panels_preserve_bits_and_clear_padding() {
+        for n in [1, 4, 7, 8, 68, 512, 4096] {
+            for t in 1..=2 * TN {
+                let x: Vec<_> = (0..t * n).map(|i| f32::from_bits((i as u32).wrapping_mul(123456789))).collect();
+                let xt = pack_xt(&x, t, n);
+                for c in 0..t.next_multiple_of(TN) {
+                    for k in 0..n {
+                        let want = x.get(c * n + k).map_or(0, |v| v.to_bits());
+                        assert_eq!(xt[(c / TN * n + k) * TN + c % TN].to_bits(), want);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
