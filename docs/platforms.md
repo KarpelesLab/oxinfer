@@ -1583,9 +1583,22 @@ A mixed-format GGUF load can also compile independent formats concurrently.
 `OXINFER_CUDA_PRECOMPILE=4` starts up to four compilers when opening the file,
 before uploading weights. It allows one worker per GiB of host memory
 headroom, up to the CPU count divided by the NVRTC threads per compiler.
-The default compiles on demand. Either way, concurrent requests for the same
-format share one compilation. Preparing all matrix formats may include kernels
-the selected model configuration never uses.
+On a DGX Spark (integrated SM 12.1) with at least eight available CPUs and
+8 GiB of headroom, the default prepares up to four formats at a time when
+at least two formats occur on multiple matrices each. This skips formats
+that appear only once, such as a token embedding that needs no matrix
+product. Set `OXINFER_CUDA_PRECOMPILE=0` to compile on demand, the default
+elsewhere. An explicit value of two or more includes singletons. Concurrent
+requests for the same format share one compilation.
+
+On a GB10 with 20 CPU threads and Qwen4-35B-A3B UD-Q4_K_M, a fresh
+`parity_bench` process reading 64 prompt tokens and generating eight took
+89.9 s on demand and 67.9 s with automatic preparation. Both runs began
+with empty kernel and driver caches and a warm file cache. The next three
+processes per setting took a median 4.33 and 4.32 s respectively. Both
+produced byte-identical kernel cache files. The tokens and top 20 log
+probabilities for 64 greedy steps after 128, 512 and 2048 prompt tokens
+also matched byte for byte.
 
 On that RTX 5080, one fresh process per setting loading
 Qwen3.8-27B-GSQ-RCO-IQ2_XS-mtp.gguf and processing 32 prompt and 64 greedy

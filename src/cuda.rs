@@ -2067,6 +2067,22 @@ fn gg_cache() -> GgCache {
         .collect()
 }
 
+/// Matrix formats worth compiling together. On GB10, automatically prepare
+/// repeated formats only. Singletons can be large embedding tables which the
+/// device never multiplies. An explicit warmup still takes all formats.
+fn gg_prepare_formats(ids: &mut Vec<u32>, automatic: bool) {
+    ids.sort_unstable();
+    if automatic {
+        *ids = ids
+            .chunk_by(|a, b| a == b)
+            .filter(|group| group.len() > 1)
+            .map(|group| group[0])
+            .collect();
+    } else {
+        ids.dedup();
+    }
+}
+
 /// One GiB of host memory headroom per compiler, at most four concurrent compilers.
 /// Account for any NVRTC threads requested inside each compilation as well.
 fn gg_compile_workers(requested: usize, cpus: usize, threads: usize, headroom: Option<u64>) -> usize {
@@ -4163,6 +4179,19 @@ fn write_kernel_cache(dir: &std::path::Path, name: &str, bytes: &[u8]) -> std::i
 #[cfg(test)]
 mod kernel_cache_tests {
     #[test]
+    fn auto_warmup_skips_singletons() {
+        let ids = vec![20, 8, 30, 12, 12, 23, 8, 8, 30, 12, 8, 14];
+        let mut all = ids.clone();
+        super::gg_prepare_formats(&mut all, false);
+        assert_eq!(all, [8, 12, 14, 20, 23, 30]);
+        let mut repeated = ids;
+        super::gg_prepare_formats(&mut repeated, true);
+        assert_eq!(repeated, [8, 12, 30]);
+        super::gg_prepare_formats(&mut repeated, true);
+        assert!(repeated.is_empty());
+    }
+
+    #[test]
     fn gguf_compilers_are_bounded_by_cpus_and_headroom() {
         use super::gg_compile_workers;
         let room = Some(16 << 30);
@@ -5094,10 +5123,9 @@ impl Backend for CudaBackend {
     }
 
     fn prepare_gguf(&self, kinds: &mut dyn Iterator<Item = u32>) {
-        let requested = std::env::var("OXINFER_CUDA_PRECOMPILE")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
+        let setting = std::env::var("OXINFER_CUDA_PRECOMPILE").ok();
+        let automatic = setting.is_none() && integrated() && self.sm == (12, 1);
+        let requested = setting.and_then(|s| s.parse().ok()).unwrap_or(if automatic { 4 } else { 0 });
         if requested < 2 {
             return;
         }
@@ -5108,8 +5136,7 @@ impl Backend for CudaBackend {
         let mut ids: Vec<_> = kinds
             .filter(|id| self.gg.get(id).is_some_and(|cell| cell.get().is_none()))
             .collect();
-        ids.sort_unstable();
-        ids.dedup();
+        gg_prepare_formats(&mut ids, automatic);
         if ids.len() < 2 {
             return;
         }
@@ -5118,7 +5145,11 @@ impl Backend for CudaBackend {
             .ok()
             .and_then(|v| nvrtc_threads(&v, cpus))
             .unwrap_or(1);
-        let workers = gg_compile_workers(requested, cpus, threads, crate::platform::memory_headroom()).min(ids.len());
+        let room = crate::platform::memory_headroom();
+        if automatic && (cpus < 8 || room.unwrap_or(0) < 8 << 30) {
+            return;
+        }
+        let workers = gg_compile_workers(requested, cpus, threads, room).min(ids.len());
         if workers < 2 {
             return;
         }
