@@ -33,9 +33,9 @@ pub fn cpu_has_avx512() -> bool {
     cpu_has_avx2() && is_x86_feature_detected!("avx512f")
 }
 
-/// The kernel level in use (cached): 1 scalar, 2 AVX2 + FMA, 3 the same with the AVX-512 prefill
-/// GEMM. `OXINFER_SIMD=scalar` selects the scalar fallbacks and `OXINFER_SIMD=avx2` keeps the
-/// 256-bit GEMM on a CPU with AVX-512 (to compare the paths).
+/// The kernel level in use (cached): 1 scalar, 2 AVX2 + FMA, 3 the same with AVX-512F.
+/// `OXINFER_SIMD=scalar` selects the scalar fallbacks and `OXINFER_SIMD=avx2` keeps the
+/// 256-bit kernels on a CPU with AVX-512 (to compare the paths).
 #[inline]
 fn level() -> u8 {
     match LEVEL.load(Ordering::Relaxed) {
@@ -62,7 +62,7 @@ pub fn avx2() -> bool {
     level() >= 2
 }
 
-/// True when the AVX-512 prefill GEMM is in use (the other kernels are the AVX2 ones).
+/// True when the AVX-512F kernels are in use.
 #[inline]
 pub fn avx512() -> bool {
     level() == 3
@@ -80,6 +80,8 @@ pub fn level_name() -> &'static str {
 pub trait Load8: Copy {
     /// 8 consecutive weights as f32 lanes.
     unsafe fn load8(p: *const Self) -> __m256;
+    /// 16 consecutive weights as f32 lanes. Requires AVX-512F.
+    unsafe fn load16(p: *const Self) -> __m512;
     fn to_f32(self) -> f32;
 }
 impl Load8 for u16 {
@@ -87,6 +89,11 @@ impl Load8 for u16 {
     unsafe fn load8(p: *const u16) -> __m256 {
         let h = _mm_loadu_si128(p as *const __m128i);
         _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(h)))
+    }
+    #[inline(always)]
+    unsafe fn load16(p: *const u16) -> __m512 {
+        let h = _mm256_loadu_si256(p.cast());
+        _mm512_castsi512_ps(_mm512_slli_epi32::<16>(_mm512_cvtepu16_epi32(h)))
     }
     #[inline(always)]
     fn to_f32(self) -> f32 {
@@ -97,6 +104,10 @@ impl Load8 for f32 {
     #[inline(always)]
     unsafe fn load8(p: *const f32) -> __m256 {
         _mm256_loadu_ps(p)
+    }
+    #[inline(always)]
+    unsafe fn load16(p: *const f32) -> __m512 {
+        _mm512_loadu_ps(p)
     }
     #[inline(always)]
     fn to_f32(self) -> f32 {
@@ -248,10 +259,93 @@ unsafe fn run_tiles<W: Load8, const R: usize, const TC: usize, const G: usize, c
     }
 }
 
+/// Multiply four weight rows by TC activation rows at a time. The low
+/// and high halves of each ZMM hold the two sums of `kernel_avx2`
+/// (A = 2). Reducing those halves first gives the same float bits.
+///
+/// # Safety
+/// As `block_tc`, on a CPU with AVX-512F, AVX2, and FMA.
+#[target_feature(enable = "avx512f,avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn run_wide<W: Load8, const TC: usize>(
+    w: *const W,
+    n_in: usize,
+    x: *const f32,
+    y: *mut f32,
+    n_out: usize,
+    r0: usize,
+    r1: usize,
+    c0: usize,
+) {
+    const R: usize = 4;
+    let mut r = r0;
+    while r + R <= r1 {
+        let mut acc = [[_mm512_setzero_ps(); TC]; R];
+        let mut i = 0;
+        while i < n_in {
+            let mut xv = [_mm512_setzero_ps(); TC];
+            for (c, v) in xv.iter_mut().enumerate() {
+                *v = _mm512_loadu_ps(x.add((c0 + c) * n_in + i));
+            }
+            for (j, row) in acc.iter_mut().enumerate() {
+                let a = W::load16(w.add((r + j) * n_in + i));
+                for (v, b) in row.iter_mut().zip(xv) {
+                    *v = _mm512_fmadd_ps(a, b, *v);
+                }
+            }
+            i += 16;
+        }
+        for (j, row) in acc.iter().enumerate() {
+            for (c, v) in row.iter().enumerate() {
+                let lo = _mm512_castps512_ps256(*v);
+                let hi = _mm256_castsi256_ps(_mm512_extracti64x4_epi64::<1>(_mm512_castps_si512(*v)));
+                *y.add((c0 + c) * n_out + r + j) = hsum(_mm256_add_ps(lo, hi));
+            }
+        }
+        r += R;
+    }
+}
+
 /// Rows `r0..r1` (any count) for `tc` tokens (1..=4) starting at `c0`. Requires `n_in % 32 == 0`.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn block_tc<W: Load8>(
+    w: *const W,
+    n_in: usize,
+    x: *const f32,
+    y: *mut f32,
+    n_out: usize,
+    r0: usize,
+    r1: usize,
+    c0: usize,
+    tc: usize,
+) {
+    let mut r = r0;
+    if avx512() && r + 4 <= r1 {
+        let end = r0 + (r1 - r0) / 4 * 4;
+        macro_rules! wide {
+            ($tc:literal) => {
+                run_wide::<W, $tc>(w, n_in, x, y, n_out, r, end, c0)
+            };
+        }
+        match tc {
+            1 => wide!(1),
+            2 => wide!(2),
+            3 => wide!(3),
+            4 => wide!(4),
+            _ => unreachable!("bad tc {tc}"),
+        }
+        r = end;
+    }
+    if r < r1 {
+        block_tc_narrow(w, n_in, x, y, n_out, r, r1, c0, tc);
+    }
+}
+
+/// AVX2 and scalar variants of [`block_tc`], also used for the last 1-3 rows.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn block_tc_narrow<W: Load8>(
     w: *const W,
     n_in: usize,
     x: *const f32,
@@ -1163,7 +1257,7 @@ mod tests {
     /// within rounding, and is bit-identical to the same token run alone (the property that makes
     /// speculative verification reproduce plain decoding).
     #[test]
-    fn avx2_block_tc_is_batch_invariant() {
+    fn block_tc_is_batch_invariant() {
         if skip() {
             return;
         }
@@ -1176,13 +1270,21 @@ mod tests {
         fn run<W: Load8>(w: &[W], x: &[f32], n_out: usize, n_in: usize, r0: usize, r1: usize, c0: usize, tc: usize) -> Vec<u32> {
             let mut y = vec![0f32; 4 * n_out];
             unsafe { block_tc::<W>(w.as_ptr(), n_in, x.as_ptr(), y.as_mut_ptr(), n_out, r0, r1, c0, tc) };
+            if avx512() {
+                let mut narrow = vec![0f32; 4 * n_out];
+                unsafe { block_tc_narrow::<W>(w.as_ptr(), n_in, x.as_ptr(), narrow.as_mut_ptr(), n_out, r0, r1, c0, tc) };
+                assert!(
+                    y.iter().zip(&narrow).all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "AVX-512 vs AVX2: rows {r0}..{r1}, tc={tc} c0={c0}"
+                );
+            }
             y.iter().map(|v| v.to_bits()).collect()
         }
         if !avx2() {
             eprintln!("skipped: OXINFER_SIMD=scalar");
             return;
         }
-        for (r0, r1) in [(0usize, n_out), (3, 8), (4, 5)] {
+        for (r0, r1) in [(0usize, n_out), (1, 13), (3, 8), (4, 5)] {
             let mut alone = vec![0u32; 4 * n_out];
             for c in 0..4 {
                 let one = run(&w, &x, n_out, n_in, r0, r1, c, 1);
@@ -1201,7 +1303,9 @@ mod tests {
                 }
             }
             // f32 weights (dequantized rows in prefill tails) give the same bits as bf16 ones.
-            assert_eq!(run(&wf, &x, n_out, n_in, r0, r1, 0, 4), run(&w, &x, n_out, n_in, r0, r1, 0, 4));
+            for tc in 1..=4 {
+                assert_eq!(run(&wf, &x, n_out, n_in, r0, r1, 0, tc), run(&w, &x, n_out, n_in, r0, r1, 0, tc));
+            }
             for c in 0..4 {
                 for r in r0..r1 {
                     let s =
