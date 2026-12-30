@@ -312,6 +312,22 @@ fn added_tokens_that_read_the_same_take_the_first() {
 }
 
 #[test]
+fn decoding_tracks_added_tokens_at_both_ends_and_in_the_model() {
+    let mut t = tok(r#"{
+        "decoder": {"type":"ByteLevel"},
+        "model":{"type":"BPE","vocab":{"a":1,"b":2,"c":4},"merges":[]}
+    }"#);
+    let ids = [0, 1, 2, 3, 4, u32::MAX];
+    assert_eq!(t.decode(&ids, false).unwrap(), "abc");
+    t.add_special_tokens_at(&[("b", 2)]).unwrap();
+    assert_eq!(t.decode(&ids, true).unwrap(), "ac");
+    t.add_special_tokens_at(&[("<end>", u32::MAX), ("<start>", 0)]).unwrap();
+    assert_eq!(t.id_to_token(3), None);
+    assert_eq!(t.decode(&ids, false).unwrap(), "<start>abc<end>");
+    assert_eq!(t.decode(&ids, true).unwrap(), "ac");
+}
+
+#[test]
 fn reverse_lookup_keeps_holes_empty_tokens_and_sparse_ids() {
     for (id, missing) in [(3, 4), (u32::MAX, u32::MAX - 1)] {
         let json = format!(r#"{{"model":{{"type":"BPE","vocab":{{"":0,"a":2,"語":{id}}},"merges":[]}}}}"#);

@@ -593,6 +593,9 @@ pub struct Tokenizer {
     post_processor: Option<PostProcessor>,
     decoder: Option<Decoder>,
     added: HashMap<u32, AddedToken>,
+    /// Most checkpoints group added tokens at one end of the vocabulary.
+    /// Outside this range decoding can skip the added-token hash table.
+    added_bounds: (u32, u32),
     /// The ids of `added` in the order they were first added (which of two that read the same
     /// is matched: [`Tokenizer::build_matchers`]).
     added_order: Vec<u32>,
@@ -725,6 +728,7 @@ impl Tokenizer {
             post_processor,
             decoder,
             added: HashMap::new(),
+            added_bounds: (u32::MAX, 0),
             added_order: Vec::new(),
             added_ids: HashMap::new(),
             normalized_cache: HashMap::new(),
@@ -787,6 +791,8 @@ impl Tokenizer {
     /// Adds (or replaces) the added token `id`.
     fn insert_added(&mut self, id: u32, tok: AddedToken) {
         if self.added.insert(id, tok).is_none() {
+            self.added_bounds.0 = self.added_bounds.0.min(id);
+            self.added_bounds.1 = self.added_bounds.1.max(id);
             self.added_order.push(id);
         }
     }
@@ -989,10 +995,13 @@ impl Tokenizer {
     }
 
     fn token_str(&self, id: u32) -> Option<&str> {
-        match self.added.get(&id) {
-            Some(a) => Some(self.normalized_cache.get(&id).map(String::as_str).unwrap_or(&a.content)),
-            None => self.model.id_to_token(id),
+        let (first, last) = self.added_bounds;
+        if (first..=last).contains(&id)
+            && let Some(a) = self.added.get(&id)
+        {
+            return Some(self.normalized_cache.get(&id).map(String::as_str).unwrap_or(&a.content));
         }
+        self.model.id_to_token(id)
     }
 
     /// Caller-supplied IDs must exist in the tokenizer and fit the model's embedding table.
