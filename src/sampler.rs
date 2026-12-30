@@ -841,6 +841,7 @@ pub fn apply_repetition_penalty(logits: &mut [f32], seen: &[u64], penalty: f32) 
     }
 }
 
+#[cfg(test)]
 /// The key a cut draw ranks logits by: decreasing value (NaN as -inf), then increasing token id
 /// ([`f32::total_cmp`]'s order: -0 below +0; devices rank by the same order on the bits).
 fn rank_cmp(logits: &[f32], a: u32, b: u32) -> std::cmp::Ordering {
@@ -851,16 +852,18 @@ fn rank_cmp(logits: &[f32], a: u32, b: u32) -> std::cmp::Ordering {
     key(b).total_cmp(&key(a)).then(a.cmp(&b))
 }
 
-/// The top k tokens (unsorted). Keep only a small working set for the usual k of
-/// a few dozen. Once it fills, its kth logit rules out entire blocks of later
-/// tokens. Ties lose on token ID. NaNs rank as -inf, and +0 can still beat -0.
+/// Keep only the best k keys in a bounded working set. Each partition
+/// gives us a floor for skipping whole blocks of later logits. Ties
+/// lose on token ID. NaN ranks as -inf and +0 can still beat -0.
 fn top_tokens(logits: &[f32], k: usize) -> Vec<u32> {
     let start = (2 * k + 32).min(logits.len());
-    let mut idx = Vec::with_capacity(start);
-    let prune = |idx: &mut Vec<u32>| {
-        idx.select_nth_unstable_by(k - 1, |&a, &b| rank_cmp(logits, a, b));
-        idx.truncate(k);
-        let v = logits[idx[k - 1] as usize];
+    // Prune after a complete 64-token block. The working set can
+    // grow by up to 63 entries above the pruning threshold.
+    let mut keys = Vec::with_capacity(start + 63);
+    let prune = |keys: &mut Vec<u64>| {
+        keys.select_nth_unstable(k - 1);
+        keys.truncate(k);
+        let v = logits[keys[k - 1] as u32 as usize];
         if v.is_nan() {
             f32::NEG_INFINITY
         } else if v.to_bits() == (-0.0f32).to_bits() {
@@ -869,31 +872,39 @@ fn top_tokens(logits: &[f32], k: usize) -> Vec<u32> {
             v
         }
     };
-    idx.extend(0..start as u32);
-    let mut floor = prune(&mut idx);
+    keys.extend(logits[..start].iter().enumerate().map(|(i, &l)| rank_key(l, i as u32)));
+    let mut floor = prune(&mut keys);
     if start < logits.len() {
         crate::kernels::wide(
             #[inline(always)]
             || {
-                for (block, c) in logits[start..].chunks(32).enumerate() {
-                    if c.iter().fold(false, |any, &l| any | (l > floor)) {
-                        for (j, &l) in c.iter().enumerate() {
-                            if l > floor {
-                                idx.push((start + 32 * block + j) as u32);
-                                if idx.len() == start {
-                                    floor = prune(&mut idx);
-                                }
-                            }
-                        }
+                for (block, c) in logits[start..].chunks(64).enumerate() {
+                    // The common case needs only a vector comparison.
+                    // Build an ID mask only for blocks with candidates.
+                    if !c.iter().fold(false, |any, &l| any | (l > floor)) {
+                        continue;
+                    }
+                    let mut mask = 0u64;
+                    for (j, &l) in c.iter().enumerate() {
+                        mask |= ((l > floor) as u64) << j;
+                    }
+                    while mask != 0 {
+                        let j = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        keys.push(rank_key(c[j], (start + 64 * block + j) as u32));
+                    }
+                    if keys.len() >= start {
+                        floor = prune(&mut keys);
                     }
                 }
             },
         );
-        if idx.len() > k {
-            prune(&mut idx);
+        if keys.len() > k {
+            prune(&mut keys);
         }
     }
-    idx
+    keys.sort_unstable();
+    keys.into_iter().map(|key| key as u32).collect()
 }
 
 /// The high word orders by decreasing logit and the low word breaks
@@ -912,19 +923,6 @@ pub(crate) fn score_id_key(score: f32, id: u32) -> u64 {
     // values and every bit of negative values (including -0).
     let ascending = bits ^ (((bits as i32 >> 31) as u32) | 0x8000_0000);
     ((!ascending as u64) << 32) | id as u64
-}
-
-fn rank_indices(logits: &[f32], idx: &mut [u32]) {
-    if idx.len() < 128 {
-        idx.sort_unstable_by(|&a, &b| rank_cmp(logits, a, b));
-        return;
-    }
-    // Read each scattered logit just once.
-    let mut keys: Vec<u64> = idx.iter().map(|&i| rank_key(logits[i as usize], i)).collect();
-    keys.sort_unstable();
-    for (i, key) in idx.iter_mut().zip(keys) {
-        *i = key as u32;
-    }
 }
 
 /// Order the shortest prefix reaching the top-p target, or the entire
@@ -997,7 +995,7 @@ fn nucleus(logits: &[f32], inv_t: f32, top_p: f32, min_p: f32, masked: bool) -> 
 }
 
 /// The candidates of a draw with top-k, top-p or min-p cuts, in rank order (decreasing logit,
-/// then increasing token id: [`rank_cmp`]), with their weights `exp((l - max) * inv_t)`, how
+/// then increasing token id: [`rank_key`]), with their weights `exp((l - max) * inv_t)`, how
 /// many survive the cuts and the sum of their weights:
 ///
 /// - top-k: the first `top_k` (0: all);
@@ -1020,8 +1018,7 @@ pub(crate) fn cut_candidates(
     if kk == n {
         return nucleus(logits, inv_t, top_p, min_p, masked);
     }
-    let mut idx = top_tokens(logits, kk);
-    rank_indices(logits, &mut idx);
+    let idx = top_tokens(logits, kk);
     let max = logits[idx[0] as usize];
     let w: Vec<f32> = idx
         .iter()
@@ -1490,7 +1487,7 @@ mod tests {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
             seed
         };
-        for n in [2, 34, 57, 65, 81, 127, 128, 129, 1024, 4097] {
+        for n in [2, 34, 57, 65, 81, 127, 128, 129, 135, 136, 137, 1024, 4097] {
             for row in [
                 (0..n).map(|i| i as f32).collect::<Vec<_>>(),
                 (0..n).map(|i| -(i as f32)).collect(),
@@ -1504,14 +1501,11 @@ mod tests {
             ] {
                 let cmp = |a: &u32, b: &u32| rank_cmp(&row, *a, *b);
                 let mut all = (0..row.len() as u32).collect::<Vec<_>>();
-                let mut reverse = all.iter().rev().copied().collect::<Vec<_>>();
                 all.sort_unstable_by(cmp);
-                rank_indices(&row, &mut reverse);
-                assert_eq!(reverse, all, "{n} logits");
+                assert_eq!(top_tokens(&row, n), all, "{n} logits");
                 for k in [1, 2, 20, 40, 256, n / 3, n - 1] {
                     if k > 0 && k < n {
-                        let mut top = top_tokens(&row, k);
-                        rank_indices(&row, &mut top);
+                        let top = top_tokens(&row, k);
                         assert_eq!(top, all[..k], "{n} logits, top {k}");
                     }
                 }
