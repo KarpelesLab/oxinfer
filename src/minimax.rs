@@ -143,20 +143,24 @@ impl<'a> Indexer<'a> {
                 for l in 0..local {
                     bs[(nb - 1).saturating_sub(l)] = f32::INFINITY;
                 }
-                let mut idx: Vec<usize> = (0..nb).collect();
-                let ord = |a: &usize, b: &usize| bs[*b].total_cmp(&bs[*a]).then(a.cmp(b));
-                idx.select_nth_unstable_by(topk, ord);
-                idx.truncate(topk);
-                idx.sort_unstable();
-                idx.iter()
-                    .flat_map(|&b| (b * block) as u32..(((b + 1) * block).min(qpos + 1)) as u32)
-                    .collect()
+                top_block_positions(&bs, topk, block, qpos)
             };
             // SAFETY: each task writes its own list.
             unsafe { *lp.get().add(task) = sel };
         });
         Some(lists)
     }
+}
+
+/// Expand the selected blocks in position order. The last block
+/// stops at the query itself, even in a multi-token prompt pass.
+fn top_block_positions(scores: &[f32], topk: usize, block: usize, qpos: usize) -> Vec<u32> {
+    let mut positions = Vec::with_capacity(topk * block);
+    for b in crate::attn::top::top_positions(scores, topk) {
+        let start = b as usize * block;
+        positions.extend(start as u32..(start + block).min(qpos + 1) as u32);
+    }
+    positions
 }
 
 #[derive(Clone, Copy)]
@@ -319,5 +323,31 @@ unsafe impl Sync for SendF {}
 impl SendF {
     fn get(self) -> *mut f32 {
         self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indexer_keeps_local_tail_and_breaks_block_ties_by_position() {
+        let scores = [0., 1., 1., -1., f32::INFINITY];
+        assert_eq!(top_block_positions(&scores, 2, 4, 17), [4, 5, 6, 7, 16, 17]);
+
+        let mut scores: Vec<_> = (0..2049).map(|i| (i % 71) as f32).collect();
+        scores[3] = f32::NAN;
+        scores[2048] = f32::INFINITY;
+        let mut blocks: Vec<_> = (0..scores.len()).collect();
+        blocks.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
+        blocks.truncate(32);
+        blocks.sort_unstable();
+        let qpos = 2048 * 64 + 5;
+        let want: Vec<_> = blocks
+            .into_iter()
+            .flat_map(|b| 64 * b..(64 * b + 64).min(qpos + 1))
+            .map(|i| i as u32)
+            .collect();
+        assert_eq!(top_block_positions(&scores, 32, 64, qpos), want);
     }
 }
