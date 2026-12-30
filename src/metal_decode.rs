@@ -13111,7 +13111,7 @@ impl MetalBackend {
 mod tests {
     use super::*;
     use crate::ggml::GgufMatrix;
-    use crate::quant::{PageVec, Q4Matrix, QBuf, QMatrix};
+    use crate::quant::{PageVec, QBuf};
 
     #[test]
     fn streamed_parts_rollback_unfinished_selections() {
@@ -13201,8 +13201,14 @@ mod tests {
 
     /// A random matrix of `fmt`: its bytes, its scale bytes (oxinfer Q8 / Q4) and its values.
     fn matrix(fmt: MvFmt, n_out: usize, n_in: usize, seed: &mut u64) -> (Vec<u8>, Vec<u8>, Vec<f32>) {
+        matrix_reference(fmt, n_out, n_in, n_out, seed)
+    }
+
+    /// Keep the CPU reference to a prefix for large throughput cases.
+    fn matrix_reference(fmt: MvFmt, n_out: usize, n_in: usize, rows: usize, seed: &mut u64) -> (Vec<u8>, Vec<u8>, Vec<f32>) {
+        assert!(rows <= n_out);
         let w16: Vec<u16> = (0..n_out * n_in).map(|_| (lcg(seed).to_bits() >> 16) as u16).collect();
-        let mut deq = vec![0f32; n_out * n_in];
+        let mut deq = vec![0f32; rows * n_in];
         let (data, scales) = match fmt {
             MvFmt::Bf16 => {
                 deq.iter_mut().zip(&w16).for_each(|(o, &b)| *o = f32::from_bits((b as u32) << 16));
@@ -13210,7 +13216,7 @@ mod tests {
             }
             MvFmt::Q8 => {
                 let m = crate::quant::quantize_bf16(&w16, n_out, n_in);
-                crate::quant::dequantize_rows(&m, 0, n_out, &mut deq);
+                crate::quant::dequantize_rows(&m, 0, rows, &mut deq);
                 (
                     m.q.iter().map(|&v| v as u8).collect(),
                     m.scales.iter().flat_map(|v| v.to_le_bytes()).collect(),
@@ -13218,13 +13224,13 @@ mod tests {
             }
             MvFmt::Q4 => {
                 let m = crate::quant::quantize_q4(&w16, n_out, n_in);
-                crate::quant::dequantize_rows_q4(&m, 0, n_out, &mut deq);
+                crate::quant::dequantize_rows_q4(&m, 0, rows, &mut deq);
                 (m.q.to_vec(), m.scales.iter().flat_map(|v| v.to_le_bytes()).collect())
             }
             // (Its factor is the float the kernels read at the scales' offset.)
             MvFmt::Gguf(GgmlType::NVFP4) => {
                 let m = nvfp4_random(n_out, n_in, seed);
-                m.dequantize_rows(0, n_out, &mut deq);
+                m.dequantize_rows(0, rows, &mut deq);
                 let mut sc = m.block_scales.as_ref().unwrap().s[0].to_le_bytes().to_vec();
                 sc.resize(16, 0);
                 (m.data.to_vec(), sc)
@@ -13233,7 +13239,7 @@ mod tests {
                 let raw = crate::ggml::random_blocks(k, n_out * n_in / k.block_size(), seed);
                 GgufMatrix::from_bytes(k, &raw, n_out, n_in)
                     .unwrap()
-                    .dequantize_rows(0, n_out, &mut deq);
+                    .dequantize_rows(0, rows, &mut deq);
                 (raw, vec![0u8; 16])
             }
         };
@@ -15581,7 +15587,7 @@ mod tests {
     }
 
     /// Kernel throughput over copies of a matrix too large for the caches, and agreement with the
-    /// CPU kernels. `OXINFER_MV_FMTS=Q4_K,q8,...` and `OXINFER_MV_SHAPES=4096x4096,...` pick cases.
+    /// CPU kernels. `OXINFER_MV_FMTS=Q4_K,NVFP4,q8,...` and `OXINFER_MV_SHAPES=4096x4096,...` pick cases.
     #[test]
     #[ignore]
     fn decode_mv_bench() {
@@ -15601,29 +15607,12 @@ mod tests {
                 "bf" => MvFmt::Bf16,
                 "q8" => MvFmt::Q8,
                 "q4" => MvFmt::Q4,
+                "NVFP4" => MvFmt::Gguf(GgmlType::NVFP4),
                 k => MvFmt::Gguf(GGUF_GPU_TYPES.iter().copied().find(|t| t.name() == k).unwrap()),
             };
             for &(n_out, n_in) in &shapes {
-                // One matrix (data, scales), as bytes.
-                let w16: Vec<u16> = (0..n_out * n_in).map(|_| (lcg(&mut seed).to_bits() >> 16) as u16).collect();
-                let (data, scales): (Vec<u8>, Vec<u8>) = match fmt {
-                    MvFmt::Bf16 => (w16.iter().flat_map(|v| v.to_le_bytes()).collect(), vec![0u8; 16]),
-                    MvFmt::Q8 => {
-                        let m = crate::quant::quantize_bf16(&w16, n_out, n_in);
-                        (
-                            m.q.iter().map(|&v| v as u8).collect(),
-                            m.scales.iter().flat_map(|v| v.to_le_bytes()).collect(),
-                        )
-                    }
-                    MvFmt::Q4 => {
-                        let m = crate::quant::quantize_q4(&w16, n_out, n_in);
-                        (m.q.to_vec(), m.scales.iter().flat_map(|v| v.to_le_bytes()).collect())
-                    }
-                    MvFmt::Gguf(k) => (
-                        crate::ggml::random_blocks(k, n_out * n_in / k.block_size(), &mut seed),
-                        vec![0u8; 16],
-                    ),
-                };
+                let nref = n_out.min(2048);
+                let (data, scales, deq) = matrix_reference(fmt, n_out, n_in, nref, &mut seed);
                 let copies = (768usize << 20).div_ceil(data.len()).clamp(1, 64);
                 let dlen = data.len().next_multiple_of(4096);
                 let slen = scales.len().next_multiple_of(4096);
@@ -15635,33 +15624,6 @@ mod tests {
                 }
                 let x: Vec<f32> = (0..n_in).map(|_| lcg(&mut seed) * 2.0).collect();
                 // Exact reference (f64 over dequantized rows) for the first rows of copy 0.
-                let nref = n_out.min(2048);
-                let mut deq = vec![0f32; nref * n_in];
-                match fmt {
-                    MvFmt::Bf16 => deq.iter_mut().zip(&w16).for_each(|(o, &b)| *o = f32::from_bits((b as u32) << 16)),
-                    MvFmt::Q8 => {
-                        let m = QMatrix {
-                            q: unsafe { QBuf::borrowed(std::slice::from_raw_parts(big.as_ptr() as *const i8, n_out * n_in)) },
-                            scales: unsafe { QBuf::borrowed(std::slice::from_raw_parts(bigs.as_ptr() as *const f32, n_out * n_in / 32)) },
-                            n_out,
-                            n_in,
-                        };
-                        crate::quant::dequantize_rows(&m, 0, nref, &mut deq)
-                    }
-                    MvFmt::Q4 => {
-                        let m = Q4Matrix {
-                            q: unsafe { QBuf::borrowed(&big[..n_out * n_in / 2]) },
-                            scales: unsafe { QBuf::borrowed(std::slice::from_raw_parts(bigs.as_ptr() as *const u16, n_out * n_in / 32)) },
-                            n_out,
-                            n_in,
-                            offsets: None,
-                        };
-                        crate::quant::dequantize_rows_q4(&m, 0, nref, &mut deq)
-                    }
-                    MvFmt::Gguf(k) => GgufMatrix::from_bytes(k, &data, n_out, n_in)
-                        .unwrap()
-                        .dequantize_rows(0, nref, &mut deq),
-                }
                 let yr: Vec<f32> = (0..nref)
                     .map(|r| {
                         deq[r * n_in..(r + 1) * n_in]
@@ -15774,6 +15736,12 @@ mod tests {
                     );
                 }
                 println!("{line}");
+                // SAFETY: the timed command buffers have completed. Release
+                // both views before their backing allocations are dropped.
+                let f = Fns::new(&be);
+                for id in [wb.id, sbuf.id] {
+                    unsafe { (f.void)(id, f.s_release) };
+                }
             }
         }
     }
