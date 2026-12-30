@@ -140,24 +140,68 @@ fn prefix_cut(prompts: &[Vec<u32>], chunk: usize, decode: usize) -> usize {
     if cut.saturating_sub(base) > decode { cut } else { base }
 }
 
-/// The 0.6B head occupies 311 MB. When its rows are plain BF16 we only
-/// need two of them. Keep the full projection for quantized activations,
-/// streaming, packed heads, runtime adapters or modified logits.
-fn binary_logits(model: &QwenModel<'_>, hidden: &[f32], labels: [usize; 2]) -> [f32; 2] {
+/// Copy only the two answer rows from a quantized host projection. Preserve
+/// the original codes and scales so the ordinary activation quantization
+/// and dot kernels still apply. Reuse this matrix for the entire request.
+fn quantized_answers(head: &crate::model::Weight<'_>, labels: [usize; 2]) -> Option<crate::model::Lin<'static>> {
+    use crate::model::{Lin, Weight};
+    use crate::quant::{PageVec, Q4Matrix, QBLOCK, QBuf, QMatrix};
+
+    fn pair<T: Copy>(data: &[T], width: usize, labels: [usize; 2]) -> QBuf<T> {
+        let mut result = PageVec::zeroed(2 * width);
+        for (out, i) in result.chunks_exact_mut(width).zip(labels) {
+            out.copy_from_slice(&data[i * width..(i + 1) * width]);
+        }
+        result.into()
+    }
+    match head {
+        Weight::Q8(m) => Some(Lin::q8(QMatrix {
+            q: pair(&m.q, m.n_in, labels),
+            scales: pair(&m.scales, m.n_in / QBLOCK, labels),
+            n_in: m.n_in,
+            n_out: 2,
+        })),
+        Weight::Q4(m) if m.offsets.is_none() => Some(Lin::q4(Q4Matrix {
+            q: pair(&m.q, m.n_in / 2, labels),
+            scales: pair(&m.scales, m.n_in / QBLOCK, labels),
+            offsets: None,
+            n_in: m.n_in,
+            n_out: 2,
+        })),
+        _ => None,
+    }
+}
+
+/// The full 0.6B head reads 311 MB in BF16 or 175 MB in Q8 per document.
+/// Keep the full projection for modified logits, streaming, adapters, and
+/// device quantization that can round activations differently.
+fn binary_projection<'a>(model: &'a QwenModel<'_>, labels: [usize; 2]) -> impl Fn(&[f32]) -> [f32; 2] + 'a {
     let head = &model.lm_head;
-    if model.stream.is_none()
+    let plain = model.stream.is_none()
         && model.lamq_head.is_none()
         && head.fold.is_none()
         && head.lora_delta().is_none()
         && model.cfg.granite_scales().is_none()
-        && model.cfg.suppress_tokens.is_empty()
-        && let crate::model::Weight::Bf16(w, _) = &head.w
-    {
+        && model.cfg.suppress_tokens.is_empty();
+    let host = || !crate::gpu::active().is_some_and(|b| b.wants(model.cfg.vocab_size, model.cfg.hidden_size, crate::gpu::asked_rows(1)));
+    let small = if plain && model.act_planes.is_none() && host() {
+        quantized_answers(&head.w, labels)
+    } else {
+        None
+    };
+    move |hidden| {
         let h = hidden.len();
-        return labels.map(|i| crate::kernels::dot_bf16(&w[i * h..(i + 1) * h], hidden));
+        if let Some(m) = &small {
+            let mut scores = [0.; 2];
+            crate::model::linear(m, 2, h, hidden, 1, &mut scores);
+            return scores;
+        }
+        if plain && let crate::model::Weight::Bf16(w, _) = &head.w {
+            return labels.map(|i| crate::kernels::dot_bf16(&w[i * h..(i + 1) * h], hidden));
+        }
+        let row = model.logits(hidden, 1);
+        labels.map(|i| row[i])
     }
-    let row = model.logits(hidden, 1);
-    labels.map(|i| row[i])
 }
 
 fn shared_scores(
@@ -168,6 +212,7 @@ fn shared_scores(
     mut progress: impl FnMut(usize, usize) -> Result<()>,
 ) -> Result<Vec<RankedDocument>> {
     let _run = crate::engine::run_lock();
+    let binary_logits = binary_projection(model, labels);
     let mut session = model.new_session();
     let chunk = crate::batch::chunk_for(model.prefill_chunk(chunk)).max(1);
     let common = prefix_cut(prompts, chunk, crate::kernels::decode_max_tokens());
@@ -193,7 +238,7 @@ fn shared_scores(
                 tail
             };
             let hs = crate::generate::prefill(model, &mut session, rest, chunk, &[]);
-            let [yes, no] = binary_logits(model, &hs[hs.len() - model.cfg.hidden_size..], labels);
+            let [yes, no] = binary_logits(&hs[hs.len() - model.cfg.hidden_size..]);
             let score = probability(yes, no)?;
             scores.insert(tail, score);
             score
@@ -281,6 +326,29 @@ mod tests {
     }
 
     #[test]
+    fn two_answer_rows_match_the_complete_quantized_projection() {
+        use crate::model::Lin;
+        let (rows, h) = (513, 1024);
+        let data = (0..rows * h)
+            .map(|i| ((i * 113 + i / 7) % 257) as f32 / 128.0 - 1.0)
+            .collect::<Vec<_>>();
+        let x = &data[97..97 + h];
+        for head in [
+            Lin::q8(crate::quant::quantize_f32(&data, rows, h)),
+            Lin::q4(crate::quant::quantize_q4_f32(&data, rows, h)),
+        ] {
+            let mut full = vec![0.; rows];
+            crate::model::linear(&head, rows, h, x, 1, &mut full);
+            for labels in [[73, 2], [rows - 1, 0], [8, 9]] {
+                let proj = quantized_answers(&head.w, labels).unwrap();
+                let mut two = [0.; 2];
+                crate::model::linear(&proj, 2, h, x, 1, &mut two);
+                assert_eq!(two, labels.map(|i| full[i]));
+            }
+        }
+    }
+
+    #[test]
     fn shared_query_does_not_create_a_decode_sized_prompt_pass() {
         let cut = |shared, len| {
             let mut second = vec![0; len];
@@ -307,7 +375,7 @@ mod tests {
         let tok = crate::inkling::tiny::byte_tokenizer(&special, 256);
         std::fs::write(dir.join("tokenizer.json"), serde_json::to_vec(&tok).unwrap()).unwrap();
         std::fs::write(dir.join("modules.json"), r#"[{"type":"cross_encoder.LogitScore"}]"#).unwrap();
-        for quant in [Quant::Bf16, Quant::Q8] {
+        for quant in [Quant::Bf16, Quant::Q8, Quant::Q4] {
             let mut options = EngineOptions::default();
             options.set("device", "cpu").unwrap();
             options.prompt_cache = None;
