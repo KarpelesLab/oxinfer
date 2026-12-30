@@ -2765,7 +2765,9 @@ struct IvState {
 /// A loaded model with one conversation.
 pub struct Engine {
     lm: Lm,
-    tok: Tokenizer,
+    // Frozen after setting the id limit. Sessions share even the large
+    // vocabulary and merge tables, just as they share the model weights.
+    tok: Arc<Tokenizer>,
     fmt: &'static (dyn ChatFormat + Sync),
     stop: Vec<u32>,
     sampler: Sampler,
@@ -4065,7 +4067,7 @@ impl Engine {
         tok.set_id_limit(Some(vocab));
         Ok(Engine {
             lm,
-            tok,
+            tok: Arc::new(tok),
             fmt,
             stop,
             sampler: sampler_for(&sampling),
@@ -4183,7 +4185,7 @@ impl Engine {
         let sampling = SamplingParams::default();
         Ok(Engine {
             lm: Lm::CoreMl(Box::new(l.lm)),
-            tok: l.tok,
+            tok: Arc::new(l.tok),
             fmt: l.fmt,
             stop: l.stop,
             sampler: sampler_for(&sampling),

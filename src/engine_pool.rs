@@ -281,7 +281,7 @@ const EXCLUSIVE: &str = "\0exclusive";
 /// client's conversation keeps its cache; when all are busy it waits for one.
 pub struct EnginePool {
     slots: Arc<Vec<Slot>>,
-    tok: Tokenizer,
+    tok: Arc<Tokenizer>,
     fmt: &'static (dyn crate::chat::ChatFormat + Sync),
     /// Shared with the sessions so a prompt can be counted while they are busy.
     dates: Arc<Mutex<conversation::ConversationDates>>,
@@ -1150,6 +1150,24 @@ mod tests {
 
     fn quiet(_: &Delta) -> Flow {
         Flow::Continue
+    }
+
+    #[test]
+    fn sessions_share_the_loaded_tokenizer() {
+        let dir = crate::testdir::path("pool-tokenizer");
+        crate::qwen::tiny::write_dense(&dir, false).unwrap();
+        let mut opts = EngineOptions::default();
+        opts.set("device", "cpu").unwrap();
+        opts.prompt_cache = None;
+        let engine = Engine::load(dir.to_str().unwrap(), &opts).unwrap();
+        let fork = engine.fork().unwrap();
+        let pool = EnginePool::new(engine, 3, BatchOptions::default());
+        assert_eq!(pool.len(), 3);
+        assert!(std::ptr::eq(fork.tokenizer(), pool.tokenizer()));
+        for i in 0..pool.len() {
+            assert!(std::ptr::eq(pool.slot(i).tokenizer(), pool.tokenizer()));
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Over the budget, the least recently used idle session lets go of its cache, stored in the
