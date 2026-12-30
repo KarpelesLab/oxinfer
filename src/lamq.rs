@@ -23,7 +23,7 @@
 //!   (`embed_packed.safetensors`, `head_packed.safetensors`), each with its own input signs.
 //! - **The routed experts**: the hot ones stay in `layer_XX_packed.safetensors` (slabs per format),
 //!   the cold ones (split checkpoints) are read from `layer_XX_cold.bin` with positional reads into
-//!   a cache of bounded size, least recently used out ([`ColdStore`]).
+//!   a bounded cache that favors frequently routed experts ([`ColdStore`]).
 //! - **The n-gram table** (`ple_ngram.bin`, 6.7 GB) is read a few rows per token with positional
 //!   reads, its rows found through `ple_ngram_index.bin` (a bucket byte per row and per-block
 //!   bucket counts), never mapped: its pages stay out of the process's memory.
@@ -39,7 +39,7 @@ use crate::quant::{PageVec, QBuf, f16_to_f32};
 use crate::safetensors::{ModelFiles, SafeTensors};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -867,7 +867,7 @@ impl Pack {
     /// Sets the cold-expert cache's size in bytes (default 256 MB).
     pub fn set_cold_cache(&self, bytes: usize) {
         if let Some(c) = &self.cold {
-            c.lru.lock().unwrap().budget = bytes.max(1 << 20);
+            c.cache.lock().unwrap().budget = bytes.max(1 << 20);
         }
     }
 
@@ -1603,14 +1603,29 @@ impl Experts<'_> {
             return;
         }
         let (h, mi) = (self.h, self.inter);
-        let mut used: Vec<usize> = routes.iter().flatten().map(|r| r.0).collect();
-        used.sort_unstable();
-        used.dedup();
-        // The cold experts of the pass, read (in parallel) before any runs.
-        let cold: Vec<usize> = used.iter().copied().filter(|&e| self.hot[e].is_none()).collect();
+        // Group in one pass over the routes instead of scanning every token
+        // again for each expert. Keep both sums in their original order.
+        let mut by = vec![Vec::new(); self.hot.len()];
+        for (ti, row) in routes.iter().enumerate() {
+            for &(e, weight) in row {
+                let entries = &mut by[e];
+                if entries.last().is_none_or(|&(last, _)| last != ti) {
+                    entries.push((ti, weight));
+                }
+            }
+        }
+        let (used, toks): (Vec<_>, Vec<_>) = by.into_iter().enumerate().filter(|(_, ts)| !ts.is_empty()).unzip();
+        // Read missing weights in parallel. One cache lookup per distinct
+        // expert, with the number of rows it will serve on this pass.
+        let cold: Vec<_> = used
+            .iter()
+            .zip(&toks)
+            .filter(|(e, _)| self.hot[**e].is_none())
+            .map(|(&e, ts)| (e, ts.len()))
+            .collect();
         let fetched = match (&self.cold, cold.is_empty()) {
             (Some(c), false) => c
-                .get_many(self.layer, &cold)
+                .get_many(self.layer, &cold, t)
                 .unwrap_or_else(|e| panic!("layer {}: cold experts: {e:#}", self.layer)),
             _ => Vec::new(),
         };
@@ -1618,21 +1633,10 @@ impl Experts<'_> {
             .iter()
             .map(|&e| match &self.hot[e] {
                 Some(w) => Held::Hot(w),
-                None => Held::Cold(fetched[cold.binary_search(&e).unwrap()].clone()),
+                None => Held::Cold(fetched[cold.binary_search_by_key(&e, |&(id, _)| id).unwrap()].clone()),
             })
             .collect();
         let ws: Vec<&ExpertW> = held.iter().map(Held::get).collect();
-        // Each expert's tokens and weights.
-        let toks: Vec<Vec<(usize, f32)>> = used
-            .iter()
-            .map(|&e| {
-                routes
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(ti, r)| r.iter().find(|r| r.0 == e).map(|r| (ti, r.1)))
-                    .collect()
-            })
-            .collect();
         let ns: Vec<usize> = toks.iter().map(Vec::len).collect();
         // The gate/up input, rotated once; each expert's rows of it.
         let mut xr = vec![0f32; t * h];
@@ -1785,14 +1789,14 @@ impl Experts<'_> {
 }
 
 /// Cold experts (`layer_XX_cold.bin`), read with positional reads into a cache of bounded size
-/// (least recently used out), shared by the layers.
+/// shared by the layers. The host keeps the weights of frequently routed experts longer.
 pub struct ColdStore {
     files: Vec<Option<std::fs::File>>,
     index: Vec<HashMap<u32, ColdEntry>>,
     tables: HashMap<GgmlType, Vec<f32>>,
     unrotated: Vec<[Vec<String>; 2]>,
     dims: Vec<(usize, usize)>,
-    lru: Mutex<Lru>,
+    cache: Mutex<HostCache>,
     /// Memory of experts that left the cache, reused for the next ones read (no new pages to
     /// fault in and zero for each read).
     free: Mutex<Vec<Box<[u64]>>>,
@@ -1801,11 +1805,71 @@ pub struct ColdStore {
     read: std::sync::atomic::AtomicU64,
 }
 
-struct Lru {
-    map: HashMap<(u32, u32), (Arc<ExpertW<'static>>, u64)>,
+type ExpertKey = (u32, u32);
+
+struct HostCache {
+    map: HashMap<ExpertKey, (Arc<ExpertW<'static>>, u64)>,
+    /// The smallest priority leaves first. A prompt may evict hundreds of
+    /// entries per layer, so avoid scanning the entire map for each one.
+    by_priority: BTreeSet<(u64, ExpertKey)>,
+    /// A bounded count and its last visit, retained even after eviction.
+    /// There is at most one entry per cold expert in the pack.
+    recent: HashMap<ExpertKey, (u64, u8)>,
     bytes: usize,
     budget: usize,
     clock: u64,
+}
+
+impl HostCache {
+    /// Time is measured in layers with cold routes. A layer usually
+    /// reappears after a pass through the model. Reward repeated visits
+    /// for up to eight passes and halve counts every four passes absent.
+    /// On a prompt, use the fraction of rows routed to this expert. A
+    /// single scan over the cold file should not displace every other layer.
+    fn priority(&mut self, key: ExpertKey, layers: usize, rows: usize, tokens: usize) -> u64 {
+        let pass = layers as u64;
+        let (last, count) = self.recent.entry(key).or_default();
+        let elapsed = self.clock - *last;
+        *last = self.clock;
+        let bonus = if tokens > 1 {
+            let uses = (16 * rows as u64 * pass / tokens as u64).min(8 * pass);
+            *count = (uses / pass) as u8;
+            uses
+        } else {
+            let repeats = *count >> (elapsed / (4 * pass)).min(7);
+            *count = (repeats + 1).min(8);
+            u64::from(repeats) * pass
+        };
+        self.clock + bonus
+    }
+
+    fn hit(&mut self, key: ExpertKey, priority: u64) -> Option<Arc<ExpertW<'static>>> {
+        let (w, old) = self.map.get_mut(&key)?;
+        self.by_priority.remove(&(*old, key));
+        *old = priority;
+        self.by_priority.insert((priority, key));
+        Some(w.clone())
+    }
+
+    fn insert(&mut self, key: ExpertKey, priority: u64, w: Arc<ExpertW<'static>>) {
+        // Another session may have completed the same read while the lock
+        // was released. Keep its allocation and its more recent priority.
+        if let std::collections::hash_map::Entry::Vacant(e) = self.map.entry(key) {
+            self.bytes += w.bytes;
+            self.by_priority.insert((priority, key));
+            e.insert((w, priority));
+        }
+    }
+
+    fn evict(&mut self) -> Option<Arc<ExpertW<'static>>> {
+        if self.bytes <= self.budget || self.map.len() <= 1 {
+            return None;
+        }
+        let (_, key) = self.by_priority.pop_first().unwrap();
+        let (w, _) = self.map.remove(&key).unwrap();
+        self.bytes -= w.bytes;
+        Some(w)
+    }
 }
 
 /// Cold expert reads across the host and device plans since load. Resident
@@ -1868,7 +1932,9 @@ impl ColdStore {
             tables: tables.clone(),
             unrotated: layers.iter().map(|l| l.unrotated.clone()).collect(),
             dims: layers.iter().map(|l| (l.exp.1, l.exp.2)).collect(),
-            lru: Mutex::new(Lru {
+            cache: Mutex::new(HostCache {
+                recent: HashMap::new(),
+                by_priority: BTreeSet::new(),
                 map: HashMap::new(),
                 bytes: 0,
                 budget,
@@ -1984,8 +2050,10 @@ impl ColdStore {
     /// Active requests may still hold entries. Device slots have a separate lifetime.
     pub(crate) fn trim(&self) -> u64 {
         let (old, bytes) = {
-            let mut lru = self.lru.lock().unwrap();
-            (std::mem::take(&mut lru.map), std::mem::take(&mut lru.bytes))
+            let mut cache = self.cache.lock().unwrap();
+            cache.recent.clear();
+            cache.by_priority.clear();
+            (std::mem::take(&mut cache.map), std::mem::take(&mut cache.bytes))
         };
         drop(old);
         let buffers = std::mem::take(&mut *self.free.lock().unwrap());
@@ -2008,39 +2076,38 @@ impl ColdStore {
     )]
     /// Bytes the cache holds now and may hold.
     pub(crate) fn cached(&self) -> (usize, usize) {
-        let lru = self.lru.lock().unwrap();
-        (lru.bytes, lru.budget)
+        let cache = self.cache.lock().unwrap();
+        (cache.bytes, cache.budget)
     }
 
     /// Counts since load.
     pub fn stats(&self) -> ColdStats {
         use std::sync::atomic::Ordering::Relaxed;
-        let lru = self.lru.lock().unwrap();
+        let cache = self.cache.lock().unwrap();
         ColdStats {
             hits: self.hits.load(Relaxed),
             misses: self.misses.load(Relaxed),
             bytes_read: self.read.load(Relaxed),
-            cached_bytes: lru.bytes as u64,
-            budget: lru.budget as u64,
+            cached_bytes: cache.bytes as u64,
+            budget: cache.budget as u64,
         }
     }
 
-    /// Experts `es` of layer `l` (sorted, distinct), from the cache or read (in parallel).
-    fn get_many(&self, l: usize, es: &[usize]) -> Result<Vec<Arc<ExpertW<'static>>>> {
+    /// Experts and their row counts (sorted, distinct), from the cache or read in parallel.
+    fn get_many(&self, l: usize, es: &[(usize, usize)], tokens: usize) -> Result<Vec<Arc<ExpertW<'static>>>> {
         use std::sync::atomic::Ordering::Relaxed;
         let mut out: Vec<Option<Arc<ExpertW<'static>>>> = vec![None; es.len()];
         let mut miss = Vec::new();
         {
-            let mut lru = self.lru.lock().unwrap();
-            lru.clock += 1;
-            let now = lru.clock;
-            for (i, &e) in es.iter().enumerate() {
-                match lru.map.get_mut(&(l as u32, e as u32)) {
-                    Some((w, stamp)) => {
-                        *stamp = now;
-                        out[i] = Some(w.clone());
-                    }
-                    None => miss.push(i),
+            let mut cache = self.cache.lock().unwrap();
+            cache.clock += 1;
+            for (i, &(e, rows)) in es.iter().enumerate() {
+                let key = (l as u32, e as u32);
+                let priority = cache.priority(key, self.files.len(), rows, tokens);
+                if let Some(w) = cache.hit(key, priority) {
+                    out[i] = Some(w);
+                } else {
+                    miss.push((i, priority));
                 }
             }
         }
@@ -2051,7 +2118,7 @@ impl ColdStore {
         self.misses.fetch_add(miss.len() as u64, Relaxed);
         let loaded: Vec<Mutex<Option<Result<ExpertW<'static>>>>> = miss.iter().map(|_| Mutex::new(None)).collect();
         let run = |j: usize| {
-            *loaded[j].lock().unwrap() = Some(self.load(l, es[miss[j]]));
+            *loaded[j].lock().unwrap() = Some(self.load(l, es[miss[j].0].0));
         };
         if miss.len() == 1 {
             run(0);
@@ -2060,21 +2127,14 @@ impl ColdStore {
         }
         let mut evicted = Vec::new();
         {
-            let mut lru = self.lru.lock().unwrap();
-            let now = lru.clock;
-            for (j, &i) in miss.iter().enumerate() {
+            let mut cache = self.cache.lock().unwrap();
+            for (j, &(i, priority)) in miss.iter().enumerate() {
                 let w = Arc::new(loaded[j].lock().unwrap().take().unwrap()?);
-                lru.bytes += w.bytes;
-                if let Some((old, _)) = lru.map.insert((l as u32, es[i] as u32), (w.clone(), now)) {
-                    lru.bytes -= old.bytes;
-                }
+                cache.insert((l as u32, es[i].0 as u32), priority, w.clone());
                 out[i] = Some(w);
             }
-            // Least recently used out (those of this pass are held by the caller meanwhile).
-            while lru.bytes > lru.budget && lru.map.len() > 1 {
-                let (&k, _) = lru.map.iter().min_by_key(|(_, (_, s))| *s).unwrap();
-                let (w, _) = lru.map.remove(&k).unwrap();
-                lru.bytes -= w.bytes;
+            // The caller holds this pass's experts through both products.
+            while let Some(w) = cache.evict() {
                 evicted.push(w);
             }
         }

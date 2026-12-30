@@ -1013,11 +1013,11 @@ fn tiny_pack_runs_as_its_dense_twin() {
         let files = ModelFiles::open(&split, false).unwrap();
         let cold = files.lamq().unwrap().cold().unwrap();
         let entry = cold.index[0][&2].nbytes as u64;
-        cold.get_many(0, &[2]).unwrap();
+        cold.get_many(0, &[(2, 1)], 1).unwrap();
         let first = cold.stats();
         assert_eq!(first.bytes_read, entry);
         assert!(first.cached_bytes >= entry);
-        cold.get_many(0, &[2]).unwrap();
+        cold.get_many(0, &[(2, 1)], 1).unwrap();
         let repeated = cold.stats();
         assert_eq!((repeated.hits, repeated.misses, repeated.bytes_read), (1, 1, entry));
         assert_eq!(cold.trim(), repeated.cached_bytes);
@@ -1146,5 +1146,45 @@ fn snapshot_identity_includes_pack_files_beyond_steering() {
         std::fs::write(&file, &bytes).unwrap();
     }
     assert_eq!(key(), before);
+    std::fs::remove_dir_all(base).ok();
+}
+
+/// With less room than one pass, ordinary LRU misses on every visit.
+/// Repeated routes survive the cycle, and a changed prompt can replace them.
+#[test]
+fn cold_cache_preserves_repeated_routes_in_a_small_budget() {
+    let base = crate::testdir::path("lamq-frequency");
+    let split = base.join("split");
+    write_tiny_pack(&split, &base.join("twin"), true);
+    let files = ModelFiles::open(&split, false).unwrap();
+    let cold = files.lamq().unwrap().cold().unwrap();
+    let n = cold.files.len();
+    assert!(n >= 3);
+    // The pack has experts 2 and 3 of each layer in the cold store.
+    // Leave room for one entry (an oversize entry can be used alone).
+    cold.cache.lock().unwrap().budget = 1;
+    for step in 0..8 {
+        for l in 0..n {
+            let expert = if l == 0 { 2 } else { 2 + step % 2 };
+            cold.get_many(l, &[(expert, 1)], 1).unwrap();
+        }
+    }
+    assert!(cold.stats().hits > 0);
+    for l in 0..n {
+        cold.get_many(l, &[(2, 1), (3, 64)], 64).unwrap();
+    }
+    {
+        let cache = cold.cache.lock().unwrap();
+        assert_eq!(cache.map.len(), 1);
+        assert_eq!(cache.by_priority.len(), 1);
+        assert!(cache.map.keys().all(|&(_, e)| e == 3));
+        assert_eq!(cache.recent.len(), 2 * n);
+    }
+    cold.trim();
+    {
+        let cache = cold.cache.lock().unwrap();
+        assert!(cache.map.is_empty() && cache.by_priority.is_empty() && cache.recent.is_empty());
+    }
+    drop(files);
     std::fs::remove_dir_all(base).ok();
 }
