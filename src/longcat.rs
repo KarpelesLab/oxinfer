@@ -715,14 +715,7 @@ fn route(logits: &[f32], bias: &[f32], k: usize, scale: f32) -> Vec<(usize, f32)
     let e: Vec<f32> = logits.iter().map(|&v| (v - m).exp()).collect();
     let s: f32 = e.iter().sum();
     let p: Vec<f32> = e.iter().map(|v| v / s).collect();
-    let choice: Vec<f32> = p.iter().zip(bias).map(|(p, b)| p + b).collect();
-    let mut idx: Vec<usize> = (0..p.len()).collect();
-    let ord = |a: &usize, b: &usize| choice[*b].total_cmp(&choice[*a]).then(a.cmp(b));
-    if k < idx.len() {
-        idx.select_nth_unstable_by(k, ord);
-        idx.truncate(k);
-    }
-    idx.sort_by(ord);
+    let idx = crate::moe::top_experts(p.iter().zip(&bias[..p.len()]).map(|(p, b)| p + b), k);
     idx.into_iter().map(|i| (i, p[i] * scale)).collect()
 }
 

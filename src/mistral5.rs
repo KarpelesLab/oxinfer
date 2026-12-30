@@ -1883,14 +1883,7 @@ fn route(logits: &[f32], bias: &[f32], k: usize, scale: f32, on_logits: bool) ->
     if !on_logits {
         return crate::moe::route_sigmoid(logits, bias, k, scale);
     }
-    let key: Vec<f32> = logits.iter().zip(bias).map(|(l, b)| l + b).collect();
-    let mut idx: Vec<usize> = (0..logits.len()).collect();
-    let ord = |a: &usize, b: &usize| key[*b].total_cmp(&key[*a]).then(a.cmp(b));
-    if k < idx.len() {
-        idx.select_nth_unstable_by(k, ord);
-        idx.truncate(k);
-    }
-    idx.sort_by(ord);
+    let idx = crate::moe::top_experts(logits.iter().zip(&bias[..logits.len()]).map(|(l, b)| l + b), k);
     let s: Vec<f32> = idx.iter().map(|&i| sigmoid(logits[i])).collect();
     let sum: f32 = s.iter().sum();
     idx.into_iter().zip(s).map(|(i, s)| (i, s / sum * scale)).collect()

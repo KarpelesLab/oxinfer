@@ -437,7 +437,7 @@ pub(crate) fn router_logits(router: &[f32], x: &[f32], h: usize, t: usize, logit
 /// Pack the comparison score and expert ID together. Selection and
 /// sorting now compare integers without chasing indices into a second
 /// array. The low word keeps ties in file order, also at the cutoff.
-fn top_experts(scores: impl ExactSizeIterator<Item = f32>, k: usize) -> Vec<usize> {
+pub(crate) fn top_experts(scores: impl ExactSizeIterator<Item = f32>, k: usize) -> Vec<usize> {
     assert!(u32::try_from(scores.len()).is_ok(), "expert IDs must fit in u32");
     let mut keys: Vec<u64> = scores.enumerate().map(|(i, s)| crate::sampler::score_id_key(s, i as u32)).collect();
     if k < keys.len() {
