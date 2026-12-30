@@ -1972,12 +1972,22 @@ pub(crate) fn ranked_bpe<'a>(
     // finding the pairs so the vocabulary itself can serve as the lookup table.
     let mut vocab = std::collections::HashMap::with_capacity(normal.size_hint().0.saturating_add(added.len()));
     vocab.extend(normal.clone().map(|(s, id)| (s.to_string(), id)));
+    // A special spelling already in the ordinary vocabulary keeps its
+    // ordinary splits but uses the final vocabulary's id.
+    for (s, id, _) in added {
+        if let Some(old) = vocab.get_mut(s) {
+            *old = *id;
+        }
+    }
     let mut merges = Vec::with_capacity(vocab.len());
     for (s, _) in normal {
+        let id = vocab[s];
         for (i, _) in s.char_indices().skip(1) {
             let (a, b) = s.split_at(i);
-            if vocab.contains_key(a) && vocab.contains_key(b) {
-                merges.push((a, b));
+            if let Some(&left) = vocab.get(a)
+                && let Some(&right) = vocab.get(b)
+            {
+                merges.push((left, right, id));
             }
         }
     }
@@ -2012,7 +2022,7 @@ pub(crate) fn ranked_bpe<'a>(
     Ok(crate::tokenizer::BpeSpec {
         settings,
         vocab,
-        merges: crate::tokenizer::BpeMerges::Pairs(merges),
+        merges: crate::tokenizer::BpeMerges::Ranked(merges),
     })
 }
 
@@ -2375,6 +2385,29 @@ pub(crate) mod tests {
         assert_eq!(ids("aaaaa"), [256, 257]);
         assert_eq!(ids("ab<|sep|>é"), [a, b'b' as u32, 302, 0xc3, 0xa9]);
         assert_eq!(tok.decode(&ids("aaaa é"), false).unwrap(), "aaaa é");
+    }
+
+    #[test]
+    fn tiktoken_ranks_match_the_export_even_with_an_added_spelling() {
+        let normal = [("a", 0), ("b", 1), ("aa", 2), ("ab", 3), ("aab", 4)];
+        let added = [("aa".into(), 6, false)];
+        let bpe = || ranked_bpe(normal.into_iter(), &added, PRETOKENIZER, false).unwrap();
+        let direct = bpe().build().unwrap();
+        let exported = bpe().into_json();
+        assert_eq!(
+            exported["model"]["merges"],
+            serde_json::json!([["a", "a"], ["a", "b"], ["a", "ab"], ["aa", "b"]])
+        );
+        let from_json = crate::tokenizer::from_value(&exported).unwrap();
+        assert_eq!(direct.get_vocab(true), from_json.get_vocab(true));
+        assert_eq!(direct.encode_literal("aa").unwrap(), [6]);
+        for text in ["aab", "aaa", "aaaaaab", "baabbaa"] {
+            assert_eq!(direct.encode_literal(text).unwrap(), from_json.encode_literal(text).unwrap());
+            assert_eq!(
+                direct.encode(text, false).unwrap().get_ids(),
+                from_json.encode(text, false).unwrap().get_ids()
+            );
+        }
     }
 
     /// A reply's tags never reach the text: the think block is reported as thinking, the

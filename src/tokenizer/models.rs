@@ -193,6 +193,10 @@ impl Model {
                 opts,
             )?,
             super::BpeMerges::Pairs(m) => Bpe::new(vocab, m.into_iter().map(Ok), opts)?,
+            super::BpeMerges::Ranked(m) => {
+                let map = m.into_iter().map(|(a, b, id)| ((a, b), (id, id))).collect();
+                Bpe::from_table(vocab, map, opts)
+            }
             super::BpeMerges::Cows(m) => Bpe::new(vocab, m.into_iter().map(Ok), opts)?,
         }))
     }
@@ -344,16 +348,20 @@ impl Bpe {
                 .ok_or_else(|| anyhow!("merged token {merged:?} is not in the vocabulary"))?;
             map.insert((ia, ib), (if o.rank_by_id { im } else { rank as u32 }, im));
         }
+        Ok(Self::from_table(vocab, map, o))
+    }
+
+    fn from_table(vocab: Vocab, map: HashMap<(u32, u32), (u32, u32)>, o: BpeOptions) -> Bpe {
         let mut bytes = Box::new([None; 256]);
         for (b, slot) in bytes.iter_mut().enumerate() {
             *slot = vocab.id(&format!("<0x{b:02X}>"));
         }
-        Ok(Bpe {
+        Bpe {
             vocab,
             merges: map,
             o,
             bytes,
-        })
+        }
     }
 
     fn tokenize(&self, word: &str, out: &mut Vec<u32>) -> Result<()> {

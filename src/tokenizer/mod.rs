@@ -640,6 +640,8 @@ pub(crate) struct BpeSpec<'a> {
 pub(crate) enum BpeMerges<'a> {
     Text(Vec<&'a str>),
     Pairs(Vec<(&'a str, &'a str)>),
+    /// tiktoken: (left id, right id, merged id). The merged id is the rank.
+    Ranked(Vec<(u32, u32, u32)>),
     /// Pairs some of which are not in the source as they are (Gemma 3 GGUF's user-defined
     /// tokens, stored with spaces for `▁`).
     Cows(Vec<(std::borrow::Cow<'a, str>, std::borrow::Cow<'a, str>)>),
@@ -652,12 +654,17 @@ impl BpeSpec<'_> {
         // table has a randomized iteration order.
         let mut vocab: Vec<_> = self.vocab.into_iter().collect();
         vocab.sort_unstable_by_key(|(_, id)| *id);
-        model["vocab"] = Value::Object(vocab.into_iter().map(|(s, id)| (s, Value::from(id))).collect());
-        model["merges"] = match self.merges {
+        let merges = match self.merges {
             BpeMerges::Text(m) => serde_json::json!(m),
             BpeMerges::Pairs(m) => serde_json::json!(m),
+            BpeMerges::Ranked(m) => {
+                let text: HashMap<_, _> = vocab.iter().map(|(s, id)| (*id, s.as_str())).collect();
+                Value::Array(m.into_iter().map(|(a, b, _)| serde_json::json!([text[&a], text[&b]])).collect())
+            }
             BpeMerges::Cows(m) => serde_json::json!(m),
         };
+        model["vocab"] = Value::Object(vocab.into_iter().map(|(s, id)| (s, Value::from(id))).collect());
+        model["merges"] = merges;
         self.settings
     }
 
