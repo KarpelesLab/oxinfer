@@ -843,6 +843,14 @@ dimensions and a much smaller trunk read 8192 tokens in groups of 512 at
 block including its projections took 21.2 and 17.1 ms respectively (medians
 of three runs). Captured hidden rows, selections and logits matched exactly.
 
+The depthwise convolution now reads query, key and value projections
+directly. Only the short history and any rewind record need concatenated
+rows. A Nano block at 512 tokens avoids one 33 MiB copy. Projections,
+convolution output and recurrence output use reusable scratch buffers.
+With the CUDA scan on the same fixture, a separate comparison measured
+16.8 ms per recurrent block before and 7.6 ms after, or 6874 and 13596
+tok/s respectively (medians of three runs). All saved results matched.
+
 ### Multi-query prompt attention on CUDA
 
 `OXINFER_MISTRAL5_DEVICE_ATTN=1` lets a CUDA device with direct access to host

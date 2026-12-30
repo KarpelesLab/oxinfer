@@ -3749,12 +3749,12 @@ impl<'a> Mistral5Model<'a> {
         let (h, nh, r, dk, dv) = (c.dim, g.heads, g.householder, g.qk_dim, g.v_dim);
         let inner = g.inner();
         let (nq, nk, nv) = (nh * dk, nh * r * dk, nh * r * dv);
-        let mut q = vec![0f32; t * nq];
-        let mut k = vec![0f32; t * nk];
-        let mut v = vec![0f32; t * nv];
-        let mut gate = vec![0f32; t * inner];
-        let mut decay = vec![0f32; t * nh];
-        let mut beta = vec![0f32; t * nh * r];
+        let mut q = crate::kernels::Scratch::new(t * nq);
+        let mut k = crate::kernels::Scratch::new(t * nk);
+        let mut v = crate::kernels::Scratch::new(t * nv);
+        let mut gate = crate::kernels::Scratch::new(t * inner);
+        let mut decay = crate::kernels::Scratch::new(t * nh);
+        let mut beta = crate::kernels::Scratch::new(t * nh * r);
         linear_multi(
             &mut [
                 (&m.q, nq, &mut q[..]),
@@ -3796,21 +3796,35 @@ impl<'a> Mistral5Model<'a> {
             );
             let (conv, state) = (&mut *sq.conv, &mut *sq.state);
             let _timer = prof::start(Cat::Attention);
-            // The causal depthwise convolution over `q | k | v` (history first), then SiLU.
-            let mut seq = vec![0f32; conv.len() + t * ch];
-            seq[..conv.len()].copy_from_slice(conv);
-            for_chunks(&mut seq[conv.len()..], ch, t > 1, |ti, row| {
+            // Read the projections directly after the history. Joining
+            // them into a second sequence costs 33 MiB per block on Nano
+            // at 512 tokens. Only the history and a rewind record need
+            // concatenated rows.
+            let history = kn - 1;
+            let copy_row = |ti: usize, row: &mut [f32]| {
                 row[..nq].copy_from_slice(&q[ti * nq..(ti + 1) * nq]);
                 row[nq..nq + nk].copy_from_slice(&k[ti * nk..(ti + 1) * nk]);
                 row[nq + nk..].copy_from_slice(&v[ti * nv..(ti + 1) * nv]);
-            });
-            let mut mixed = vec![0f32; t * ch];
+            };
+            let mut mixed = crate::kernels::Scratch::new(t * ch);
             for_chunks(&mut mixed, ch, t > 1, |ti, row| {
+                row.fill(0.0);
                 for j in 0..kn {
-                    let src = &seq[(ti + j) * ch..(ti + j + 1) * ch];
-                    let wj = &m.conv_w[j * ch..(j + 1) * ch];
-                    for ((o, &x), &w) in row.iter_mut().zip(src).zip(wj) {
-                        *o += w * x;
+                    let w = &m.conv_w[j * ch..(j + 1) * ch];
+                    let mut add = |offset: usize, src: &[f32]| {
+                        let o = &mut row[offset..offset + src.len()];
+                        for ((y, &x), &a) in o.iter_mut().zip(src).zip(&w[offset..]) {
+                            *y += a * x;
+                        }
+                    };
+                    let i = ti + j;
+                    if i < history {
+                        add(0, &conv[i * ch..(i + 1) * ch]);
+                    } else {
+                        let i = i - history;
+                        add(0, &q[i * nq..(i + 1) * nq]);
+                        add(nq, &k[i * nk..(i + 1) * nk]);
+                        add(nq + nk, &v[i * nv..(i + 1) * nv]);
                     }
                 }
                 for o in row.iter_mut() {
@@ -3820,13 +3834,18 @@ impl<'a> Mistral5Model<'a> {
             if let Some(rec) = sq.rec.as_deref_mut() {
                 rec.s0 = state.to_vec();
                 rec.conv0 = conv.to_vec();
-                rec.raw = seq[conv.len()..].to_vec();
+                rec.raw.resize(t * ch, 0.0);
+                for_chunks(&mut rec.raw, ch, t > 1, copy_row);
                 rec.mixed = mixed.clone();
                 rec.decay = decay.to_vec();
                 rec.beta = beta.to_vec();
             }
-            conv.copy_from_slice(&seq[t * ch..]);
-            let mut y = vec![0f32; nh * t * dv];
+            let keep = t.min(history);
+            conv.copy_within(keep * ch.., 0);
+            for (i, row) in conv[(history - keep) * ch..].chunks_mut(ch).enumerate() {
+                copy_row(t - keep + i, row);
+            }
+            let mut y = crate::kernels::Scratch::new(nh * t * dv);
             self.gdp_scan(m, &mixed, decay, beta, t, state, Some(&mut y));
             // Gated, RMS-normed per head: [heads][t][dv] -> [t][inner].
             for_chunks(&mut z[r0 * inner..(r0 + t) * inner], inner, t > 1, |ti, row| {
