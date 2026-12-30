@@ -3122,6 +3122,25 @@ pub(crate) mod tests {
                 assert_eq!(dense_and_routed(&loaded), (true, quant == Quant::Q8), "layout {layout}");
                 let out = src.join("saved");
                 crate::engine::save_quantized(&src, &out, &from, quant).unwrap();
+                // A save-only load borrows BF16 views while marking the
+                // same precision choices, including per-expert overrides.
+                let planned = ModelFiles::open(&src, false)
+                    .unwrap()
+                    .plan_quantized(|f| {
+                        let m = NemotronModel::load(NemotronConfig::load(&src)?, f, quant)?;
+                        assert!(matches!(m.lm_head.w, crate::model::Weight::Bf16(..)));
+                        Ok(())
+                    })
+                    .unwrap();
+                let fast = src.join("planned");
+                crate::engine::save_quantized(&src, &fast, &planned, quant).unwrap();
+                for entry in std::fs::read_dir(&out).unwrap() {
+                    let entry = entry.unwrap();
+                    let path = entry.path();
+                    if path.extension().is_some_and(|e| e == "safetensors") {
+                        assert!(std::fs::read(path).unwrap() == std::fs::read(fast.join(entry.file_name())).unwrap());
+                    }
+                }
                 let files = ModelFiles::open(&out, true).unwrap();
                 assert!(!files.has(NAMES[layout].embed), "the copy holds the embedding as bf16");
                 let saved = NemotronModel::load(NemotronConfig::load(&out).unwrap(), &files, Quant::Bf16).unwrap();

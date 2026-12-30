@@ -960,6 +960,9 @@ pub struct ModelFiles {
     /// Tensors the model loader read, and the format it quantized each to (None: used as stored).
     /// `write_quantized` replays this to produce a pre-quantized checkpoint.
     touched: Mutex<BTreeMap<String, Option<QKind>>>,
+    /// Planning a BF16 conversion. The loader records the output
+    /// precision while borrowing the unconverted weights.
+    pub(crate) defer_quantization: bool,
     /// How each tensor was used: (as a matmul weight, as a lookup table).
     uses: Mutex<HashMap<String, (bool, bool)>>,
     /// bf16 copies of MLX-quantized tensors that were read as plain bf16 (never freed).
@@ -1225,6 +1228,7 @@ impl ModelFiles {
             shards: Vec::new(),
             index: HashMap::new(),
             touched: Mutex::new(BTreeMap::new()),
+            defer_quantization: false,
             uses: Mutex::new(HashMap::new()),
             dequantized: Mutex::new(HashMap::new()),
             kept_converted: Mutex::new(std::collections::HashSet::new()),
@@ -1311,6 +1315,7 @@ impl ModelFiles {
                 shards,
                 index,
                 touched: Mutex::new(BTreeMap::new()),
+                defer_quantization: false,
                 uses: Mutex::new(HashMap::new()),
                 dequantized: Mutex::new(HashMap::new()),
                 kept_converted: Mutex::new(std::collections::HashSet::new()),
@@ -1395,6 +1400,7 @@ impl ModelFiles {
             shards,
             index,
             touched: Mutex::new(BTreeMap::new()),
+            defer_quantization: false,
             uses: Mutex::new(HashMap::new()),
             dequantized: Mutex::new(HashMap::new()),
             kept_converted: Mutex::new(std::collections::HashSet::new()),
@@ -2269,6 +2275,20 @@ impl ModelFiles {
             })));
         }
         Ok(None)
+    }
+
+    /// Validates the requested model layout and records its tensors for
+    /// `write_quantized`. Inside `load`, native BF16 matrices
+    /// marked for Q4/Q8 conversion remain borrowed. Do not run inference
+    /// inside this closure. The temporary model cannot escape it.
+    ///
+    /// The writer performs the actual conversion once, a stripe at a time.
+    pub fn plan_quantized(mut self, load: impl FnOnce(&Self) -> Result<()>) -> Result<Self> {
+        let _cpu = crate::gpu::cpu_scope(true);
+        self.defer_quantization = true;
+        load(&self)?;
+        self.defer_quantization = false;
+        Ok(self)
     }
 
     /// Writes a checkpoint holding exactly the tensors the loader read: quantized ones as

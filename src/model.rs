@@ -490,6 +490,9 @@ fn load_lin_stored<'a>(files: &'a ModelFiles, full: &str, n_out: usize, n_in: us
     let w = files.bf16(full)?;
     if let Some(k) = q.kind() {
         files.mark_quant(full, k);
+        if files.defer_quantization && info.dtype == "BF16" && info.mlx.is_none() {
+            return Ok(Lin::bf16(w));
+        }
     }
     let lin = match q {
         Quant::Bf16 => {
@@ -965,6 +968,11 @@ pub fn load_lin_experts<'a>(files: &'a ModelFiles, full: &str, n_exp: usize, n_o
     if let Some(k) = q.kind() {
         files.mark_quant(full, k);
     }
+    let q = if files.defer_quantization && info.dtype == "BF16" && info.mlx.is_none() {
+        Quant::Bf16
+    } else {
+        q
+    };
     Ok(w.chunks(n_out * n_in)
         .map(|w| match q {
             Quant::Bf16 => Lin::bf16(w),

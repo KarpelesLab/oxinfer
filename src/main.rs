@@ -3768,6 +3768,7 @@ fn run_qwen(mut args: Args) -> Result<()> {
         bail!("{}: not a DSpark draft", d.display());
     }
     let draft = if args.mtp { None } else { pick_dspark(&args)? };
+    args.mmap |= args.save_quantized.is_some();
     let cfg = config::QwenConfig::load(&args.model)?;
     if cfg.is_exp() {
         // Qwen4-Exp: the n-gram table (tens of GB) is read a few rows per token, so the files are
@@ -3798,6 +3799,22 @@ fn run_qwen(mut args: Args) -> Result<()> {
         if !args.loras.is_empty() || args.loop_adapter.is_some() || args.mtp_from.is_some() {
             bail!("--save-quantized: repack the MLX checkpoint without adapters or an external MTP layer");
         }
+        return save_quantized(&args.model, out, &files, args.quant);
+    }
+    if let Some(out) = &args.save_quantized
+        && can_plan_save(&args, &files)
+    {
+        load_tokenizer(&args.model)?;
+        let files = files.plan_quantized(|source| {
+            let model = qwen::QwenModel::load(cfg, source, args.quant)?;
+            if args.mtp || oxinfer::qwen_mtp::mtp_prefix(source).is_some() {
+                model.load_mtp(source)?;
+            }
+            if let Some(qc) = oxinfer::qwen_vision::QwenMmConfig::load(&args.model)? {
+                oxinfer::qwen_vision::QwenVisionTower::load(qc.vision, source)?;
+            }
+            Ok(())
+        })?;
         return save_quantized(&args.model, out, &files, args.quant);
     }
     let mut model = qwen::QwenModel::load(cfg, &files, args.quant)?;
@@ -4811,15 +4828,43 @@ fn run_inkling(mut args: Args) -> Result<()> {
 
 /// Nemotron-H (`nemotron_h`), and the language model of a NeMo speech LM as a text model (see
 /// `oxinfer::nemotron`; `--transcribe` runs its audio side).
+// The BF16 save path records which tensors the loader needs. Leave
+// prepacked formats and adapter-specific loads to their own handlers.
+fn can_plan_save(args: &Args, files: &safetensors::ModelFiles) -> bool {
+    args.quant != Quant::Bf16
+        && args.loras.is_empty()
+        && args.loop_adapter.is_none()
+        && args.mtp_from.is_none()
+        && args.draft.is_none()
+        && files.lamq().is_none()
+        && Quant::stored(files).is_none()
+        && files.metadata("format") != Some("gguf")
+        && files.names().all(|n| {
+            files
+                .info(n)
+                .is_some_and(|i| matches!(i.dtype.as_str(), "BF16" | "F32" | "I64" | "I32"))
+        })
+}
+
 fn run_nemotron(mut args: Args) -> Result<()> {
     let t0 = Instant::now();
     if args.mtp || args.draft.is_some() {
         bail!("Nemotron-H: speculative decoding (--mtp, --draft) is not supported");
     }
-    args.mmap |= args.stream;
+    args.mmap |= args.stream || args.save_quantized.is_some();
     let cfg = oxinfer::nemotron::NemotronConfig::load(&args.model)?;
     let eos = config::load_eos_ids(&args.model);
     let files = safetensors::ModelFiles::open(&args.model, !args.mmap)?;
+    if let Some(out) = &args.save_quantized
+        && can_plan_save(&args, &files)
+    {
+        load_tokenizer(&args.model)?;
+        let files = files.plan_quantized(|source| {
+            oxinfer::nemotron::NemotronModel::load(cfg, source, args.quant)?;
+            Ok(())
+        })?;
+        return save_quantized(&args.model, out, &files, args.quant);
+    }
     let (model, streamer) = if args.stream {
         let (m, s) = oxinfer::nemotron::NemotronModel::load_streamed(cfg, &files, args.quant, stream_options(&args))?;
         eprintln!("[Nemotron-H: streamed passes run on the CPU]");
@@ -5939,11 +5984,11 @@ fn auto_stream(args: &mut Args) {
 
 fn run_gemma(mut args: Args) -> Result<()> {
     let t0 = Instant::now();
+    args.mmap |= args.save_quantized.is_some();
     auto_stream(&mut args);
     let cfg = config::TextConfig::load(&args.model)?;
     let eos = config::load_eos_ids(&args.model);
-    let saving_glimmer = cfg.glimmer && args.save_quantized.is_some();
-    let files = safetensors::ModelFiles::open(&args.model, !args.mmap && !saving_glimmer)?;
+    let files = safetensors::ModelFiles::open(&args.model, !args.mmap)?;
     if cfg.glimmer
         && let Some(out) = &args.save_quantized
         && oxinfer::glimmer::is_nvfp4_release(&files)
@@ -5951,6 +5996,22 @@ fn run_gemma(mut args: Args) -> Result<()> {
         if args.draft.is_some() || !mm_request(&args).is_empty() || !args.loras.is_empty() {
             bail!("--save-quantized: repack the NVFP4 release without a draft, attachments or LoRA adapters");
         }
+        return save_quantized(&args.model, out, &files, args.quant);
+    }
+    if let Some(out) = &args.save_quantized
+        && can_plan_save(&args, &files)
+        && mm_request(&args).is_empty()
+    {
+        load_tokenizer(&args.model)?;
+        let files = files.plan_quantized(|source| {
+            let model = Model::load(cfg, source, args.quant)?;
+            if model.cfg.glimmer
+                && let Some(vc) = oxinfer::glimmer_vision::GlimmerVisionConfig::load(&args.model)?
+            {
+                oxinfer::glimmer_vision::GlimmerVision::load(vc, source, model.cfg.hidden_size)?;
+            }
+            Ok(())
+        })?;
         return save_quantized(&args.model, out, &files, args.quant);
     }
     let mut model = Model::load(cfg, &files, args.quant)?;
