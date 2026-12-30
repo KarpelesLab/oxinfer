@@ -1321,7 +1321,7 @@ unsafe fn q2_codes(p: *const u8) -> [__m512i; 4] {
 }
 
 /// Q2_K uses 16 scales per super-block, each with its own offset.
-/// Express the weights around 2 as in `decode_i8`.
+/// Return the unsigned codes, their scales and the amount to subtract.
 #[inline(always)]
 unsafe fn q2_block(b: &[u8; 84]) -> ([__m512i; 4], __m512, __m512) {
     let p = b.as_ptr();
@@ -1329,7 +1329,7 @@ unsafe fn q2_block(b: &[u8; 84]) -> ([__m512i; 4], __m512, __m512) {
     let sc = _mm512_cvtepi32_ps(_mm512_and_si512(c, _mm512_set1_epi32(15)));
     let mn = _mm512_cvtepi32_ps(_mm512_srli_epi32::<4>(c));
     let s = _mm512_mul_ps(_mm512_set1_ps(f16at(b, 80)), sc);
-    let m = _mm512_sub_ps(_mm512_add_ps(s, s), _mm512_mul_ps(_mm512_set1_ps(f16at(b, 82)), mn));
+    let m = _mm512_mul_ps(_mm512_set1_ps(f16at(b, 82)), mn);
     (q2_codes(p.add(16)), s, m)
 }
 
@@ -1350,7 +1350,8 @@ unsafe fn rows_q2<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usi
         let mut tv = [_mm512_setzero_ps(); TC];
         let mut mv = [_mm512_setzero_ps(); TC];
         for (sb, b) in m.row(r).as_chunks::<84>().0.iter().enumerate() {
-            let (w, s, mn) = q2_block(b);
+            let (w, s, min) = q2_block(b);
+            let mn = _mm512_sub_ps(_mm512_add_ps(s, s), min);
             for (c, a) in acc.iter_mut().enumerate() {
                 let at = c * n + sb * QK_K;
                 let off = _mm512_loadu_si512(x.n32h.add(at / 16).cast());
@@ -2564,6 +2565,45 @@ unsafe fn q4k_k<const TC: usize, const FIVE: bool>(row: *const u8, n_in: usize, 
     acc
 }
 
+/// The 256 unsigned codes in a Q4_K or Q5_K block.
+#[inline(always)]
+unsafe fn q4k_codes<const FIVE: bool>(b: *const u8) -> [__m512i; 4] {
+    let m4 = _mm512_set1_epi8(0x0f);
+    // Low nibbles in the first half, high in the second. Each Q5_K high-bit byte
+    // contributes bit 2j to the first half and bit 2j+1 to the second.
+    let qs = b.add(if FIVE { 48 } else { 16 });
+    let mut w = [_mm512_setzero_si512(); 4];
+    let hb = if FIVE {
+        _mm512_broadcast_i64x4(_mm256_loadu_si256(b.add(16).cast()))
+    } else {
+        _mm512_setzero_si512()
+    };
+    for j in 0..4 {
+        let v = _mm512_broadcast_i64x4(_mm256_loadu_si256(qs.add(32 * j).cast()));
+        w[j] = _mm512_and_si512(_mm512_mask_srli_epi16::<4>(v, 0xffff0000, v), m4);
+        if FIVE {
+            let bit = _mm512_mask_blend_epi8(
+                0xffff_ffff_0000_0000,
+                _mm512_set1_epi8((1u8 << (2 * j)) as i8),
+                _mm512_set1_epi8((2u8 << (2 * j)) as i8),
+            );
+            w[j] = _mm512_mask_add_epi8(w[j], _mm512_test_epi8_mask(hb, bit), w[j], _mm512_set1_epi8(16));
+        }
+    }
+    w
+}
+
+/// Unsigned codes with float scales and minima, duplicated per 16 weights.
+#[inline(always)]
+unsafe fn q4k_block<const FIVE: bool>(b: *const u8) -> ([__m512i; 4], __m512, __m512) {
+    let (d, min, sc, mn) = k_factors(b);
+    let sc = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(sc as i64)));
+    let mn = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(mn as i64)));
+    let s = per16(_mm256_mul_ps(_mm256_set1_ps(d), sc));
+    let m = per16(_mm256_mul_ps(_mm256_set1_ps(min), mn));
+    (q4k_codes::<FIVE>(b), s, m)
+}
+
 /// [`q4k_k`] with AVX-512 VNNI. Each register holds two consecutive sub-blocks of 32
 /// weights. `maddubs` adds pairs of products, then `dpwssd` scales and accumulates them.
 /// These sums fit i32 even for Q5_K (256 * 31 * 127 * 63 * 31). The only floating-point
@@ -2571,7 +2611,6 @@ unsafe fn q4k_k<const TC: usize, const FIVE: bool>(row: *const u8, n_in: usize, 
 #[inline(always)]
 unsafe fn q4k_wide<const TC: usize, const FIVE: bool>(row: *const u8, n_in: usize, x: &Act) -> [f32; TC] {
     let tsz = if FIVE { 176 } else { 144 };
-    let m4 = _mm512_set1_epi8(0x0f);
     let mut acc = [0f32; TC];
     for sb in 0..n_in / QK_K {
         let b = row.add(sb * tsz);
@@ -2579,27 +2618,7 @@ unsafe fn q4k_wide<const TC: usize, const FIVE: bool>(row: *const u8, n_in: usiz
         let sc = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(sc as i64));
         let mn = _mm_cvtsi64_si128(mn as i64);
         let mins = _mm512_cvtepu8_epi32(_mm_unpacklo_epi8(mn, mn));
-        // Low nibbles in the first half, high in the second. Each Q5_K high-bit byte
-        // contributes bit 2j to the first half and bit 2j+1 to the second.
-        let qs = b.add(if FIVE { 48 } else { 16 });
-        let mut w = [_mm512_setzero_si512(); 4];
-        let hb = if FIVE {
-            _mm512_broadcast_i64x4(_mm256_loadu_si256(b.add(16).cast()))
-        } else {
-            _mm512_setzero_si512()
-        };
-        for j in 0..4 {
-            let v = _mm512_broadcast_i64x4(_mm256_loadu_si256(qs.add(32 * j).cast()));
-            w[j] = _mm512_and_si512(_mm512_mask_srli_epi16::<4>(v, 0xffff0000, v), m4);
-            if FIVE {
-                let bit = _mm512_mask_blend_epi8(
-                    0xffff_ffff_0000_0000,
-                    _mm512_set1_epi8((1u8 << (2 * j)) as i8),
-                    _mm512_set1_epi8((2u8 << (2 * j)) as i8),
-                );
-                w[j] = _mm512_mask_add_epi8(w[j], _mm512_test_epi8_mask(hb, bit), w[j], _mm512_set1_epi8(16));
-            }
-        }
+        let w = q4k_codes::<FIVE>(b);
         for c in 0..TC {
             let xq = x.kq.add(c * n_in + sb * QK_K);
             let ks = x.ks.add(c * n_in / 32 + sb * 8);
@@ -2867,15 +2886,15 @@ unsafe fn st16(o: *mut f32, q: *const i8, s: __m256) {
 }
 
 /// Expand a tile of 256 signed codes or unsigned codes centered at
-/// `center`. The scales are per 16, optional affine biases per 32.
+/// `center`. Scales and optional affine offsets repeat every 16 weights.
 #[inline(always)]
-unsafe fn expand_256(out: *mut f32, w: [__m512i; 4], sc: __m512, center: i8, bias: Option<__m256>) {
+unsafe fn expand_256<const MIN: bool>(out: *mut f32, w: [__m512i; 4], sc: __m512, center: i8, bias: Option<__m512>) {
     let center = _mm512_set1_epi8(center);
     let mut scales = [0f32; 16];
-    let mut offsets = [0f32; 8];
+    let mut offsets = [0f32; 16];
     _mm512_storeu_ps(scales.as_mut_ptr(), sc);
     if let Some(mn) = bias {
-        _mm256_storeu_ps(offsets.as_mut_ptr(), mn);
+        _mm512_storeu_ps(offsets.as_mut_ptr(), mn);
     }
     for (j, pair) in w.iter().enumerate() {
         let v = _mm512_sub_epi8(*pair, center);
@@ -2890,7 +2909,8 @@ unsafe fn expand_256(out: *mut f32, w: [__m512i; 4], sc: __m512, center: i8, bia
             let codes = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(g));
             let mut y = _mm512_mul_ps(codes, _mm512_set1_ps(scales[group]));
             if bias.is_some() {
-                y = _mm512_add_ps(y, _mm512_set1_ps(offsets[group / 2]));
+                let m = _mm512_set1_ps(offsets[group]);
+                y = if MIN { _mm512_sub_ps(y, m) } else { _mm512_add_ps(y, m) };
             }
             _mm512_storeu_ps(out.add(16 * group), y);
         }
@@ -2912,11 +2932,22 @@ unsafe fn dequant_wide(kind: GgmlType, row: &[u8], out: *mut f32) {
         ($n:expr,$center:expr, |$b:ident| $unpack:expr) => {
             for (i, $b) in row.as_chunks::<$n>().0.iter().enumerate() {
                 let (w, s) = $unpack;
-                expand_256(out.add(i * QK_K), w, s, $center, None);
+                expand_256::<false>(out.add(i * QK_K), w, s, $center, None);
+            }
+        };
+    }
+    macro_rules! affine {
+        ($n:expr, |$b:ident| $unpack:expr) => {
+            for (i, $b) in row.as_chunks::<$n>().0.iter().enumerate() {
+                let (w, s, mn) = $unpack;
+                expand_256::<true>(out.add(i * QK_K), w, s, 0, Some(mn));
             }
         };
     }
     match kind {
+        Q2_K => affine!(84, |b| q2_block(b)),
+        Q4_K => affine!(144, |b| q4k_block::<false>(b.as_ptr())),
+        Q5_K => affine!(176, |b| q4k_block::<true>(b.as_ptr())),
         Q8_0 => {
             for (i, b) in row.as_chunks::<34>().0.iter().enumerate() {
                 let d = _mm512_set1_ps(f16at(b, 0));
@@ -2944,8 +2975,8 @@ unsafe fn dequant_wide(kind: GgmlType, row: &[u8], out: *mut f32) {
             };
             for (i, b) in row.chunks_exact(8 * kind.type_size()).enumerate() {
                 let (w, sc, mn) = b32_tile::<false>(kind, b.as_ptr());
-                let bias = matches!(kind, Q4_1 | Q5_1).then_some(mn);
-                expand_256(out.add(i * QK_K), w, per16(sc), center, bias);
+                let bias = matches!(kind, Q4_1 | Q5_1).then_some(per16(mn));
+                expand_256::<false>(out.add(i * QK_K), w, per16(sc), center, bias);
             }
         }
     }
@@ -2963,6 +2994,7 @@ fn dequant_kind(kind: GgmlType) -> bool {
             | IQ4_NL
             | MXFP4
             | NVFP4
+            | Q2_K
             | Q3_K
             | Q4_K
             | Q5_K
@@ -2996,7 +3028,13 @@ pub(super) unsafe fn dequant_row(kind: GgmlType, row: &[u8], n: usize, out: *mut
     }
     let (bs, ts) = (kind.block_size(), kind.type_size());
     debug_assert_eq!(row.len(), n / bs * ts);
-    if wide_unpack(kind, row) || (matches!(kind, GgmlType::Q8_0 | GgmlType::Q6_K) && crate::kernels::i8gemm::available()) {
+    // These extra formats benefit from wider float expansion.
+    // The shorter AVX2 sequence is already efficient for int8 output.
+    let float_only = matches!(
+        kind,
+        GgmlType::Q8_0 | GgmlType::Q2_K | GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K
+    );
+    if wide_unpack(kind, row) || (float_only && crate::kernels::i8gemm::available()) {
         dequant_wide(kind, row, out);
         return true;
     }
@@ -3029,6 +3067,17 @@ pub(super) unsafe fn dequant_row(kind: GgmlType, row: &[u8], n: usize, out: *mut
                 let v = _mm256_cvtepi8_epi32(_mm_loadl_epi64(q.0.as_ptr().add(i).cast()));
                 let code = _mm256_cvtepi32_ps(_mm256_add_epi32(v, center));
                 _mm256_storeu_ps(o.add(i), _mm256_add_ps(_mm256_mul_ps(code, scale), bias));
+            }
+        } else if kind == GgmlType::Q2_K {
+            let min = f16at(blk, 82);
+            for g in 0..16 {
+                let d = _mm256_set1_ps(s[g]);
+                let m = _mm256_set1_ps(min * (blk[g] >> 4) as f32);
+                for at in [16 * g, 16 * g + 8] {
+                    let v = _mm256_cvtepi8_epi32(_mm_loadl_epi64(q.0.as_ptr().add(at).cast()));
+                    let f = _mm256_cvtepi32_ps(_mm256_add_epi32(v, _mm256_set1_epi32(2)));
+                    _mm256_storeu_ps(o.add(at), _mm256_sub_ps(_mm256_mul_ps(d, f), m));
+                }
             }
         } else if matches!(kind, GgmlType::Q4_K | GgmlType::Q5_K) {
             // The reference formula is `d * sc * v - min * mn` on the unsigned value `v`.
@@ -3611,7 +3660,7 @@ mod tests {
             return;
         }
         let mut seed = 0x192b;
-        for kind in [Q8_0, Q3_K, Q6_K, IQ4_XS, MXFP4, NVFP4] {
+        for kind in [Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS, MXFP4, NVFP4] {
             let bs = kind.block_size();
             let mut raw = random_blocks(kind, 256, &mut seed);
             if matches!(kind, MXFP4 | NVFP4) {
