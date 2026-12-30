@@ -111,6 +111,12 @@ ports:
   the lazy dog.” on separate lines took 841 reads for the same number of tokens.
   The prompt logits and six greedy steps matched the previous build bit for bit
   on each backend tested (x86 CPU and RTX 5080 with a 512 MiB expert cache).
+  On an M3 Ultra, both CPU and Metal read 2,030 rows for the first 128 tokens
+  of that corpus and 534 for its first 16 token IDs repeated eight times,
+  down from 2,048 for each input. The stock router used 256 MiB on the host
+  and a 512 MiB GPU cache on Metal. Logits matched each backend’s previous
+  results byte for byte. On the corpus the CPU and Metal also chose the
+  same token at all 32 positions checked.
 - **The rest** (norms, gates, routers, the hyper-connections' inject weights, the final mixer,
   convolutions, the QSA indexer) is bf16 under transformers' names in `steering.safetensors`,
   which the checkpoint opens as its ordinary tensors: the model is then
