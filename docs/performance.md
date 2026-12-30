@@ -8785,6 +8785,9 @@ with the implementation it replaced.
 | MLX4 | 1024 × 2048 | 119 → 21 | 1366 → 545 | 2595 → 1890 |
 | Q5_1 | 2048 × 512 | 224 → 24 | 1107 → 296 | 1721 → 860 |
 | Q4_1 | 2048 × 512 | 136 → 22 | 769 → 265 | 1350 → 823 |
+| Q2_K | 2048 × 512 | 75 → 19 | 512 → 273 | 1102 → 877 |
+| Q4_K | 2048 × 512 | 32 → 18 | 333 → 271 | 892 → 874 |
+| Q5_K | 2048 × 512 | 31 → 20 | 300 → 286 | 900 → 909 |
 | MXFP4 | 2048 × 512 | 35 → 19 | 314 → 254 | 890 → 838 |
 | NVFP4 | 2048 × 512 | 30 → 19 | 297 → 261 | 834 → 846 |
 
@@ -8803,6 +8806,32 @@ cargo build --profile ci --no-default-features --example gemm_bench
 EXPAND=1 GEMMS=f32,int8 target/ci/examples/gemm_bench Q5_1,Q4_1,MXFP4,NVFP4 1 2048 512 16
 EXPAND=1 GEMMS=f32,int8 target/ci/examples/gemm_bench OXQ8,OXQ4,MLX4 1 1024 2048 16
 ```
+
+#### Packed MLX table rows and dense expansion (December 30)
+
+[MLX affine checkpoints](weights.md#mlx-checkpoints) can mix bit widths.
+When the group size is divisible by eight, the CPU can unpack eight
+codes at a time even across 32-bit word boundaries. The 4-bit and
+8-bit BF16 layouts also have AVX2 lookup kernels. Dense expansion writes
+the BF16 destination in independent jobs.
+
+The table gives single-thread CPU time in **microseconds** on the same
+Threadripper for synthetic 1024 × 2048 matrices, group size 64, BF16
+scales and biases. The first measurement reads all 1024 rows into one
+reused FP32 buffer. The second expands the matrix to BF16 on its first
+access after opening the file. It includes output allocation. Opening
+the file itself is outside both timings. The two builds ran in A, B, B,
+A order on each of three pinned cores. Entries are medians across those
+six runs per build. Each run discarded a warmup and took the upper
+median of six passes.
+
+| Bits per code | All lookup rows, µs | Dense expansion, µs |
+|---|---:|---:|
+| 3 | 2693 → 678 | 4312 → 2337 |
+| 4 | 475 → 257 | 3884 → 2148 |
+| 5 | 2680 → 763 | 4423 → 3672 |
+| 6 | 2766 → 848 | 4429 → 3720 |
+| 8 | 572 → 371 | 1808 → 1805 |
 
 #### Inkling-2-Mini decoding on Metal (November 2026)
 
