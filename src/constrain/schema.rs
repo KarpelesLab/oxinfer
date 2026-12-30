@@ -6,7 +6,7 @@
 //! `integer`, `boolean`, `null`), `properties` with `required` (properties that are not required
 //! may be left out) and `additionalProperties` (`false`, or absent next to `properties`: only
 //! the declared keys; `true` or a schema without `properties`: any keys), `items`, `minItems`,
-//! `maxItems`, `enum`, `const`, `anyOf`, `$ref` to `#`, `#/$defs/...` or any other place of the
+//! `maxItems`, `minLength`, `maxLength`, `enum`, `const`, `anyOf`, `$ref` to `#`, `#/$defs/...` or any other place of the
 //! document (recursion included), and the annotations (`title`, `description`, `default`,
 //! `examples`, `format`, ...), which constrain nothing. Any other keyword is an error: a schema
 //! is never partly applied.
@@ -56,13 +56,15 @@ const KEYWORDS: &[&str] = &[
     "items",
     "minItems",
     "maxItems",
+    "minLength",
+    "maxLength",
     "enum",
     "const",
     "anyOf",
     "$ref",
 ];
-/// The most array items a bound may count (each is a grammar rule).
-const MAX_ITEMS: u64 = 10_000;
+/// The most array items or string characters a bound may count.
+const MAX_COUNT: u64 = 10_000;
 
 pub struct Compiler<'a> {
     pub g: &'a mut Grammar,
@@ -70,6 +72,8 @@ pub struct Compiler<'a> {
     root: &'a Value,
     dialect: &'a Dialect,
     refs: HashMap<String, RuleId>,
+    /// The Qwen XML parser removes newlines around a parameter.
+    pub(super) trim_bare_newlines: bool,
 }
 
 /// Compiles `schema` into `g`; the returned rule matches one value of it.
@@ -113,6 +117,7 @@ impl<'a> Compiler<'a> {
             root,
             dialect,
             refs: HashMap::new(),
+            trim_bare_newlines: false,
         }
     }
 
@@ -151,6 +156,14 @@ impl<'a> Compiler<'a> {
     /// One UTF-8 character and then `then`, as alternatives: ASCII from 0x20 without `exclude`
     /// (with newline and tab when `controls`), and every well-formed multi-byte sequence.
     pub fn char_then(&mut self, exclude: &[u8], controls: bool, then: Sym) -> Vec<Vec<Sym>> {
+        let mut chars = self.utf8_chars(exclude, controls);
+        for alt in &mut chars {
+            alt.push(then);
+        }
+        chars
+    }
+
+    fn utf8_chars(&mut self, exclude: &[u8], controls: bool) -> Vec<Vec<Sym>> {
         let g = &mut *self.g;
         let mut ascii: Vec<(u8, u8)> = (0x20..=0x7fu8).filter(|b| !exclude.contains(b)).map(|b| (b, b)).collect();
         if controls {
@@ -158,57 +171,85 @@ impl<'a> Compiler<'a> {
         }
         let c = g.class(&[(0x80, 0xbf)]);
         vec![
-            vec![g.class(&ascii), then],
-            vec![g.class(&[(0xc2, 0xdf)]), c, then],
-            vec![g.byte(0xe0), g.class(&[(0xa0, 0xbf)]), c, then],
-            vec![g.class(&[(0xe1, 0xec), (0xee, 0xef)]), c, c, then],
-            vec![g.byte(0xed), g.class(&[(0x80, 0x9f)]), c, then],
-            vec![g.byte(0xf0), g.class(&[(0x90, 0xbf)]), c, c, then],
-            vec![g.class(&[(0xf1, 0xf3)]), c, c, c, then],
-            vec![g.byte(0xf4), g.class(&[(0x80, 0x8f)]), c, c, then],
+            vec![g.class(&ascii)],
+            vec![g.class(&[(0xc2, 0xdf)]), c],
+            vec![g.byte(0xe0), g.class(&[(0xa0, 0xbf)]), c],
+            vec![g.class(&[(0xe1, 0xec), (0xee, 0xef)]), c, c],
+            vec![g.byte(0xed), g.class(&[(0x80, 0x9f)]), c],
+            vec![g.byte(0xf0), g.class(&[(0x90, 0xbf)]), c, c],
+            vec![g.class(&[(0xf1, 0xf3)]), c, c, c],
+            vec![g.byte(0xf4), g.class(&[(0x80, 0x8f)]), c, c],
         ]
     }
 
-    /// A string of any content.
+    fn quote(&mut self) -> Vec<Sym> {
+        match self.dialect {
+            Dialect::Json => vec![self.g.byte(b'"')],
+            Dialect::Gemma { quote } => quote.clone(),
+        }
+    }
+
+    /// One decoded Unicode scalar. Escapes count just like the literal
+    /// character, including a pair of UTF-16 surrogate escapes.
+    fn string_chars(&mut self) -> Vec<Vec<Sym>> {
+        match self.dialect {
+            Dialect::Json => {
+                let mut chars = self.utf8_chars(b"\"\\", false);
+                let g = &mut *self.g;
+                let bs = g.byte(b'\\');
+                let esc = g.class(&b"\"\\/bfnrt".map(|b| (b, b)));
+                chars.push(vec![bs, esc]);
+                // \uXXXX: a code unit outside the surrogates, or a surrogate pair.
+                let (u, h) = (g.byte(b'u'), g.class(&[(b'0', b'9'), (b'a', b'f'), (b'A', b'F')]));
+                let d = g.class(&[(b'd', b'd'), (b'D', b'D')]);
+                let plain = g.class(&[(b'0', b'9'), (b'a', b'c'), (b'A', b'C'), (b'e', b'f'), (b'E', b'F')]);
+                let low = g.class(&[(b'0', b'7')]);
+                let hi = g.class(&[(b'8', b'9'), (b'a', b'b'), (b'A', b'B')]);
+                let lo = g.class(&[(b'c', b'f'), (b'C', b'F')]);
+                chars.push(vec![bs, u, plain, h, h, h]);
+                chars.push(vec![bs, u, d, low, h, h]);
+                chars.push(vec![bs, u, d, hi, h, h, bs, u, d, lo, h, h]);
+                chars
+            }
+            Dialect::Gemma { quote } => {
+                // A quote written out as text would end the string.
+                let exclude: &[u8] = if matches!(quote[..], [Sym::Token(_)]) { b"" } else { b"<" };
+                self.utf8_chars(exclude, true)
+            }
+        }
+    }
+
+    /// A string of any length. Keep the body tail-recursive so one
+    /// grammar position covers whole multi-character tokens.
     fn string(&mut self) -> RuleId {
         self.prim("string", |c, r| {
             let body = c.g.new_rule();
-            let again = Sym::Rule(body);
-            match c.dialect.clone() {
-                Dialect::Json => {
-                    let (quote, bs) = (c.g.byte(b'"'), c.g.byte(b'\\'));
-                    c.g.add_alt(body, vec![quote]);
-                    for a in c.char_then(b"\"\\", false, again) {
-                        c.g.add_alt(body, a);
-                    }
-                    let g = &mut *c.g;
-                    let esc = g.class(&b"\"\\/bfnrt".map(|b| (b, b)));
-                    g.add_alt(body, vec![bs, esc, again]);
-                    // \uXXXX: a code unit outside the surrogates, or a surrogate pair.
-                    let (u, h) = (g.byte(b'u'), g.class(&[(b'0', b'9'), (b'a', b'f'), (b'A', b'F')]));
-                    let d = g.class(&[(b'd', b'd'), (b'D', b'D')]);
-                    let plain = g.class(&[(b'0', b'9'), (b'a', b'c'), (b'A', b'C'), (b'e', b'f'), (b'E', b'F')]);
-                    let low = g.class(&[(b'0', b'7')]);
-                    let hi = g.class(&[(b'8', b'9'), (b'a', b'b'), (b'A', b'B')]);
-                    let lo = g.class(&[(b'c', b'f'), (b'C', b'F')]);
-                    g.add_alt(body, vec![bs, u, plain, h, h, h, again]);
-                    g.add_alt(body, vec![bs, u, d, low, h, h, again]);
-                    g.add_alt(body, vec![bs, u, d, hi, h, h, bs, u, d, lo, h, h, again]);
-                    g.add_alt(r, vec![quote, again]);
-                }
-                Dialect::Gemma { quote } => {
-                    c.g.add_alt(body, quote.clone());
-                    // The quote written out as text would end the string for the parser.
-                    let exclude: &[u8] = if matches!(quote[..], [Sym::Token(_)]) { b"" } else { b"<" };
-                    for a in c.char_then(exclude, true, again) {
-                        c.g.add_alt(body, a);
-                    }
-                    let mut s = quote;
-                    s.push(again);
-                    c.g.add_alt(r, s);
-                }
+            let quote = c.quote();
+            c.g.add_alt(body, quote.clone());
+            for mut a in c.string_chars() {
+                a.push(Sym::Rule(body));
+                c.g.add_alt(body, a);
             }
+            let mut start = quote;
+            start.push(Sym::Rule(body));
+            c.g.add_alt(r, start);
         })
+    }
+
+    fn string_of(&mut self, o: &Map<String, Value>, path: &str) -> Result<RuleId> {
+        let (min, max) = Self::bounds(o, path, "minLength", "maxLength")?;
+        if min == 0 && max.is_none() {
+            return Ok(self.string());
+        }
+        let ch = self.prim("string-char", |c, r| {
+            for alt in c.string_chars() {
+                c.g.add_alt(r, alt);
+            }
+        });
+        let mut seq = self.quote();
+        seq.extend(self.g.repeat(vec![Sym::Rule(ch)], min, max));
+        seq.extend(self.quote());
+        Ok(self.g.rule(vec![seq]))
     }
 
     /// The digits of a number before the fraction: `0`, or up to 15 digits.
@@ -425,6 +466,11 @@ impl<'a> Compiler<'a> {
                 bail!("{path}: {k:?} next to {single:?} is not supported");
             }
         }
+        // Validate even when the node is a union or a finite set of
+        // literal answers and no string rule needs to be emitted.
+        if o.contains_key("minLength") || o.contains_key("maxLength") {
+            Self::bounds(o, path, "minLength", "maxLength")?;
+        }
         Ok(Some(o))
     }
 
@@ -452,6 +498,7 @@ impl<'a> Compiler<'a> {
                 Some(vec!["object"])
             }
             None if ["items", "minItems", "maxItems"].iter().any(|k| o.contains_key(*k)) => Some(vec!["array"]),
+            None if o.contains_key("minLength") || o.contains_key("maxLength") => Some(vec!["string"]),
             None => None,
         })
     }
@@ -484,8 +531,15 @@ impl<'a> Compiler<'a> {
         if Self::types(o, path)?.is_some_and(|ts| !ts.iter().any(|t| is_type(v, t))) {
             return Ok(false);
         }
+        if let Value::String(s) = v {
+            let (min, max) = Self::bounds(o, path, "minLength", "maxLength")?;
+            let n = s.chars().count();
+            if n < min || max.is_some_and(|m| n > m) {
+                return Ok(false);
+            }
+        }
         if let Value::Array(a) = v {
-            let (min, max) = Self::bounds(o, path)?;
+            let (min, max) = Self::bounds(o, path, "minItems", "maxItems")?;
             if a.len() < min || max.is_some_and(|m| a.len() > m) {
                 return Ok(false);
             }
@@ -585,7 +639,7 @@ impl<'a> Compiler<'a> {
             alts.push(match t {
                 "object" => vec![Sym::Rule(self.object(o, path)?)],
                 "array" => vec![Sym::Rule(self.array_of(o, path)?)],
-                "string" => vec![Sym::Rule(self.string())],
+                "string" => vec![Sym::Rule(self.string_of(o, path)?)],
                 "number" => vec![Sym::Rule(self.number())],
                 "integer" => vec![Sym::Rule(self.integer())],
                 "boolean" => {
@@ -598,26 +652,26 @@ impl<'a> Compiler<'a> {
         Ok(self.g.rule(alts))
     }
 
-    fn bounds(o: &Map<String, Value>, path: &str) -> Result<(usize, Option<usize>)> {
+    fn bounds(o: &Map<String, Value>, path: &str, lower: &str, upper: &str) -> Result<(usize, Option<usize>)> {
         let count = |k: &str| -> Result<Option<usize>> {
             match o.get(k) {
                 None => Ok(None),
                 Some(v) => match v.as_u64() {
-                    Some(n) if n <= MAX_ITEMS => Ok(Some(n as usize)),
-                    Some(_) => bail!("{path}: {k} above {MAX_ITEMS} is not supported"),
+                    Some(n) if n <= MAX_COUNT => Ok(Some(n as usize)),
+                    Some(_) => bail!("{path}: {k} above {MAX_COUNT} is not supported"),
                     None => bail!("{path}: {k} must be a non-negative integer"),
                 },
             }
         };
-        let (min, max) = (count("minItems")?.unwrap_or(0), count("maxItems")?);
+        let (min, max) = (count(lower)?.unwrap_or(0), count(upper)?);
         if max.is_some_and(|m| m < min) {
-            bail!("{path}: maxItems is below minItems");
+            bail!("{path}: {upper} is below {lower}");
         }
         Ok((min, max))
     }
 
     fn array_of(&mut self, o: &Map<String, Value>, path: &str) -> Result<RuleId> {
-        let (min, max) = Self::bounds(o, path)?;
+        let (min, max) = Self::bounds(o, path, "minItems", "maxItems")?;
         let item = match o.get("items") {
             Some(s) => self.node(s, &format!("{path}/items"))?,
             None => self.any(),
@@ -738,6 +792,56 @@ impl<'a> Compiler<'a> {
         Ok(self.g.rule(vec![vec![open, Sym::Rule(tail[1])]]))
     }
 
+    /// A bare parameter counts literal UTF-8 characters. Remember a
+    /// preceding '<' to forbid a closing tag, and for Qwen an interior
+    /// newline needs another character before the closing delimiter.
+    fn bounded_bare(&mut self, min: usize, max: Option<usize>) -> RuleId {
+        let chars = [false, true].map(|angle| {
+            self.prim(if angle { "bare-after-angle" } else { "bare-char" }, |c, r| {
+                for a in c.utf8_chars(if angle { b"</" } else { b"<" }, false) {
+                    c.g.add_alt(r, a);
+                }
+                let tab = c.g.byte(b'\t');
+                c.g.add_alt(r, vec![tab]);
+            })
+        });
+        let lt = self.g.byte(b'<');
+        let nl = self.g.byte(b'\n');
+        // With no upper bound the last count loops. Otherwise only
+        // an empty alternative can finish at the maximum length.
+        let mut next = None;
+        for n in (0..=max.unwrap_or(min)).rev() {
+            let normal = self.g.new_rule();
+            let angle = self.g.new_rule();
+            let line = if self.trim_bare_newlines && n != 0 && max != Some(n) {
+                self.g.new_rule()
+            } else {
+                normal
+            };
+            let here = [normal, angle, line];
+            let tail = next.unwrap_or(here);
+            for (i, &rule) in here.iter().enumerate() {
+                if i == 2 && line == normal {
+                    continue;
+                }
+                if n >= min && i != 2 {
+                    self.g.add_alt(rule, Vec::new());
+                }
+                if max == Some(n) {
+                    continue;
+                }
+                let ch = chars[usize::from(i == 1)];
+                self.g.add_alt(rule, vec![Sym::Rule(ch), Sym::Rule(tail[0])]);
+                self.g.add_alt(rule, vec![lt, Sym::Rule(tail[1])]);
+                if !self.trim_bare_newlines || (n > 0 && max != Some(n + 1)) {
+                    self.g.add_alt(rule, vec![nl, Sym::Rule(tail[2])]);
+                }
+            }
+            next = Some(here);
+        }
+        next.unwrap()[0]
+    }
+
     /// For tool-call syntaxes that write strings bare and other values as JSON: the
     /// alternatives of schema `s` as (bare strings, JSON values). `bare` matches any bare string.
     #[allow(clippy::type_complexity)]
@@ -766,7 +870,13 @@ impl<'a> Compiler<'a> {
         } else {
             match Self::types(o, path)? {
                 Some(types) if types.contains(&"string") => {
-                    text.push(vec![Sym::Rule(bare)]);
+                    let (min, max) = Self::bounds(o, path, "minLength", "maxLength")?;
+                    let rule = if min == 0 && max.is_none() {
+                        bare
+                    } else {
+                        self.bounded_bare(min, max)
+                    };
+                    text.push(vec![Sym::Rule(rule)]);
                     let rest: Vec<Value> = types.iter().filter(|t| **t != "string").map(|t| (*t).into()).collect();
                     if !rest.is_empty() {
                         let mut other = o.clone();
@@ -1043,6 +1153,89 @@ mod tests {
     }
 
     #[test]
+    fn lengths_count_decoded_characters() {
+        check_sets(
+            json!({"type":"string","minLength":2,"maxLength":3}),
+            &[
+                r#""ab""#,
+                r#""é日""#,
+                r#""e\u0301""#,
+                r#""\n\\\"""#,
+                r#""\u0000\uD83D\uDE80""#,
+                r#""🚀a日""#,
+            ],
+            &[
+                r#""""#,
+                r#""🚀""#,
+                r#""\uD83D\uDE80""#,
+                r#""abcd""#,
+                r#""abc\u0000""#,
+                r#""a\uD83D!""#,
+            ],
+        );
+        check_sets(json!({"maxLength":0}), &[r#""""#], &[r#""x""#, "null"]);
+        check_sets(
+            json!({"type":["string","null"],"minLength":1}),
+            &["null", r#""\t""#, r#""unbounded""#],
+            &[r#""""#, "1"],
+        );
+        check_sets(
+            json!({"type":"array","items":{"$ref":"#/$defs/short"},"$defs":{"short":{"maxLength":1}}}),
+            &[r#"["", "🚀", "\ud83d\ude80"]"#],
+            &[r#"["de"]"#, r#"["\u0065\u0301"]"#],
+        );
+        check_sets(
+            json!({"type":"string","minLength":1,"maxLength":1,"enum":["","🚀","xy"]}),
+            &[r#""🚀""#],
+            &[r#""""#, r#""xy""#],
+        );
+        check_sets(
+            json!({"type":"object","properties":{"s":{"maxLength":1}},"enum":[{"s":"🚀"},{"s":"xy"}]}),
+            &[r#"{"s":"🚀"}"#],
+            &[r#"{"s":"xy"}"#],
+        );
+    }
+
+    #[test]
+    fn bare_lengths_keep_tags_out_and_respect_trimmed_newlines() {
+        for trim in [false, true] {
+            for (min, max) in [(0, Some(0)), (1, Some(1)), (2, Some(4)), (1, None)] {
+                let mut g = Grammar::new();
+                let mut prims = Prims::default();
+                let root = json!({});
+                let mut c = Compiler::new(&mut g, &mut prims, &root, &Dialect::Json);
+                c.trim_bare_newlines = trim;
+                let rule = c.bounded_bare(min, max);
+                g.validate().unwrap();
+                for text in [
+                    "",
+                    "é",
+                    "東京",
+                    "🚀a",
+                    "é",
+                    "<",
+                    "a<b",
+                    "a</b",
+                    "</",
+                    "<<x",
+                    "a\nb",
+                    "\nx",
+                    "x\n",
+                    "\t",
+                    "unbounded",
+                ] {
+                    let n = text.chars().count();
+                    let want = n >= min
+                        && max.is_none_or(|m| n <= m)
+                        && !text.contains("</")
+                        && (!trim || (!text.starts_with('\n') && !text.ends_with('\n')));
+                    assert_eq!(Matcher::matches(&g, rule, text.as_bytes()).0, want, "{trim} {min} {max:?} {text:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn unsupported_schemas_are_errors() {
         let err = |s: Value| check(&s).unwrap_err().to_string();
         assert!(err(json!({"type": "string", "pattern": "^a"})).contains("\"pattern\" is not supported"));
@@ -1054,7 +1247,12 @@ mod tests {
             json!({"oneOf": [{"type": "string"}]}),
             json!({"allOf": [{"type": "string"}]}),
             json!({"not": {}}),
-            json!({"type": "string", "maxLength": 3}),
+            json!({"type": "string", "maxLength": 3, "minLength": 4}),
+            json!({"type": "string", "maxLength": -1}),
+            json!({"minLength": 1.5}),
+            json!({"type": "string", "maxLength": 10_001}),
+            json!({"type": "string", "minLength": 3, "const": "🚀"}),
+            json!({"type": ["null","string"], "enum": [null], "maxLength": false}),
             json!({"type": "array", "prefixItems": []}),
             json!({"type": "object", "patternProperties": {}}),
             json!({"type": "widget"}),

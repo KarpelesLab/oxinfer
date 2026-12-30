@@ -435,6 +435,51 @@ fn tokens_accepted(c: &Arc<Compiled>, tokens: &[u32]) -> Option<bool> {
 }
 
 #[test]
+fn string_lengths_apply_to_forced_tool_arguments() {
+    let v = vocab();
+    let mut tool = weather();
+    tool.parameters["properties"]["city"] = json!({"type":"string","minLength":2,"maxLength":3});
+    let tools = [tool];
+    let formats: [&dyn ChatFormat; 8] = [
+        &chat::QWEN3,
+        &chat::Llama3Chat::TODAY,
+        &chat::QWEN,
+        &chat::GemmaChat,
+        &chat::MistralChat,
+        &chat::DeepSeekChat,
+        &chat::DeepSeek41Chat,
+        &chat::GlimmerChat,
+    ];
+    for fmt in formats {
+        let syntax = fmt.tool_syntax();
+        let c = Arc::new(
+            compile(&v, &ResponseFormat::Text, &ToolChoice::Required, &tools, syntax)
+                .unwrap()
+                .unwrap(),
+        );
+        for (city, ok) in [
+            ("東京", true),
+            ("A🚀", true),
+            ("a\nb", true),
+            ("42", true),
+            ("", false),
+            ("🚀", false),
+            ("Lyon", false),
+        ] {
+            let call = ToolCall {
+                name: "get_weather".into(),
+                arguments: json!({"city":city,"days":1}).as_object().unwrap().clone(),
+            };
+            let text = fmt.assistant_text("", std::slice::from_ref(&call));
+            assert_eq!(call_accepts(&c, &text) == Some(true), ok, "{syntax:?} {text:?}");
+            if ok {
+                assert_eq!(fmt.parse_tool_calls_for(&text, &tools), vec![call], "{syntax:?} {text:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn forced_calls_are_what_each_format_writes_and_parses() {
     let v = vocab();
     let tools = [

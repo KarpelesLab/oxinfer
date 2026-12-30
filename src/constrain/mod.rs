@@ -595,9 +595,10 @@ impl Builder<'_> {
     /// with its bare-string and JSON alternatives and whether it is required; None when the
     /// schema declares no properties (any parameters).
     #[allow(clippy::type_complexity)]
-    fn parameters(&mut self, tool: &ToolSpec) -> Result<Option<Vec<(String, Vec<Vec<Sym>>, Vec<Vec<Sym>>, bool)>>> {
+    fn parameters(&mut self, tool: &ToolSpec, syntax: ToolSyntax) -> Result<Option<Vec<(String, Vec<Vec<Sym>>, Vec<Vec<Sym>>, bool)>>> {
         let bare = self.bare();
         let mut c = Compiler::new(&mut self.g, &mut self.prims, &tool.parameters, &Dialect::Json);
+        c.trim_bare_newlines = syntax == ToolSyntax::QwenXml;
         let o = c.object_schema(&tool.parameters, "#")?;
         if o.contains_key("enum") || o.contains_key("const") {
             bail!("this tool syntax cannot constrain the entire argument object with enum or const");
@@ -658,7 +659,7 @@ impl Builder<'_> {
                     m.extend(close.clone());
                     m
                 };
-                match self.parameters(tool)? {
+                match self.parameters(tool, syntax)? {
                     Some(params) => {
                         for (k, mut values, json, required) in params {
                             values.extend(json);
@@ -691,7 +692,7 @@ impl Builder<'_> {
                     m.extend(close.clone());
                     m
                 };
-                match self.parameters(tool)? {
+                match self.parameters(tool, syntax)? {
                     Some(params) => {
                         for (k, mut values, json, required) in params {
                             values.extend(json);
@@ -733,7 +734,7 @@ impl Builder<'_> {
                     }
                     vec![Sym::Rule(b.g.rule(alts))]
                 };
-                match self.parameters(tool)? {
+                match self.parameters(tool, syntax)? {
                     Some(params) => {
                         for (k, text, json, required) in params {
                             let key = self.g.lit(k.as_bytes());

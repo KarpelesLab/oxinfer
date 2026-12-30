@@ -2852,12 +2852,13 @@ The supported schema subset is the one of OpenAI's strict structured outputs:
 | `type` | `object`, `array`, `string`, `number`, `integer`, `boolean`, `null`, or a list of them |
 | `properties`, `required`, `additionalProperties` | keys are written in the schema's order; properties that are not required may be left out; `additionalProperties: false` (also assumed next to `properties`); an object without `properties` takes any keys, with values of `additionalProperties` when that is a schema |
 | `items`, `minItems`, `maxItems` | bounds up to 10 000 |
+| `minLength`, `maxLength` | string length in decoded Unicode code points, with bounds from 0 to 10 000 |
 | `enum`, `const` | any JSON values satisfying the other constraints on the same schema node. If none qualify the request returns 400. |
 | `anyOf` | |
 | `$ref`, `$defs` / `definitions` | references inside the schema (`#`, `#/$defs/...`), recursion included |
 | `title`, `description`, `default`, `examples`, `format`, `$schema`, `$id`, `$comment`, `deprecated`, `readOnly`, `writeOnly` | constrain nothing (string formats are not enforced) |
 
-Anything else (`pattern`, `minLength`, `minimum`, `multipleOf`, `oneOf`, `allOf`, `not`,
+Anything else (`pattern`, `minimum`, `multipleOf`, `oneOf`, `allOf`, `not`,
 `prefixItems`, `patternProperties`, `additionalProperties` next to `properties`, remote `$ref`,
 a reference cycle that never reaches a value, ...) is a 400 naming the keyword and where it is
 (`#/properties/n: schema keyword "minimum" is not supported`): a schema is never partly applied.
@@ -2865,6 +2866,13 @@ The root may be any type. Whitespace between JSON tokens is none, one space, or 
 up to 16 spaces or tabs (compact or indented output, never an endless run); numbers have at most
 15 integer digits, 16 fraction digits and 2 exponent digits; `\u` escapes are whole code points
 (no lone surrogates), so every reply parses with a strict parser.
+
+String bounds are inclusive. With no explicit type they imply `string`, as
+array bounds imply `array`. An emoji and its JSON surrogate pair escape
+each count as one character. Combining marks count separately. For
+example, `{"type":"string","minLength":1,"maxLength":1}` accepts `"🚀"`
+and `"\uD83D\uDE80"` and rejects `"e\u0301"`. The same checks apply to
+strings in tool arguments and to `enum` and `const` values.
 
 `tool_choice: "required"` and `tool_choice: {"type": "function", "function": {"name": ...}}` force
 the reply (after any thinking) to be one tool call, with the same machinery: the grammar is the
