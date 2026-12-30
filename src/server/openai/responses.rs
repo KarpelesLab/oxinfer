@@ -1,6 +1,8 @@
-//! Stateless Responses API. Translate the client's history once, then use
+//! Responses API. Translate the client's history once, then use
 //! the chat path for rendering, generation, scheduling and cancellation.
+pub(in crate::server) mod store;
 use super::*;
+use crate::server::ApiRequest;
 use std::collections::HashSet;
 
 fn input_error(message: impl Into<String>) -> ApiError {
@@ -139,14 +141,12 @@ pub(in crate::server) fn history(body: &Value) -> ApiResult<Vec<Value>> {
 }
 
 fn chat_body(body: &Value) -> ApiResult<Value> {
-    for k in ["store", "background"] {
-        if boolean(body, k)?.unwrap_or(false) {
-            return Err(ApiError::bad(format!("{k}=true is unavailable for stateless responses")).param(k));
-        }
+    if boolean(body, "background")?.unwrap_or(false) {
+        return Err(ApiError::bad("background responses are unavailable").param("background"));
     }
-    for k in ["previous_response_id", "conversation", "prompt"] {
+    for k in ["conversation", "prompt"] {
         if !body[k].is_null() {
-            return Err(ApiError::bad("send the previous output items in input for a stateless response").param(k));
+            return Err(ApiError::bad("send the previous output items in input or use previous_response_id").param(k));
         }
     }
     if count(body, "n")?.is_some_and(|n| n != 1) {
@@ -218,7 +218,7 @@ fn chat_body(body: &Value) -> ApiResult<Value> {
     Ok(oa)
 }
 
-/// Build the envelope once. No server-side item store is allocated.
+/// The streaming and unstreamed responses share one envelope.
 fn envelope(body: &Value, req: &ChatRequest, id: &str) -> ApiResult<Value> {
     let tools = body.get("tools").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| json!([]));
     Ok(json!({
@@ -228,7 +228,7 @@ fn envelope(body: &Value, req: &ChatRequest, id: &str) -> ApiResult<Value> {
         "parallel_tool_calls":boolean(body,"parallel_tool_calls")?.unwrap_or(true),
         "tool_choice":body.get("tool_choice").filter(|v|!v.is_null()).cloned().unwrap_or_else(||json!("auto")),
         "tools":tools, "temperature":req.params.temperature, "top_p":req.params.top_p,
-        "store":false,"background":false,"previous_response_id":null,
+        "store":body["store"] == true,"background":false,"previous_response_id":body["previous_response_id"],
         "metadata":body["metadata"],"reasoning":body["reasoning"],
         "text":body.get("text").filter(|v|!v.is_null()).cloned().unwrap_or_else(||json!({"format":{"type":"text"}})),
         "top_logprobs":req.params.logprobs.unwrap_or(0)
@@ -294,8 +294,9 @@ fn calls(api: &Api, req: &ChatRequest, response: &Value, choice: &Choice) -> Vec
 
 /// The same template and conversation date as generation, with no
 /// speculative estimate for formats that cannot render the prompt here.
-pub(in crate::server) fn input_tokens(api: &Api, body: &Value) -> ApiResult<Output> {
-    let oa = chat_body(body)?;
+pub(in crate::server) fn input_tokens(api: &Api, client: &ApiRequest, mut body: Value) -> ApiResult<Output> {
+    store::prepare(api, client, &mut body, true)?;
+    let oa = chat_body(&body)?;
     ChatRequest::parse(&oa)?.resolved(api, None)?.check_images(api)?;
     let count = exact_count(api, &oa)?.ok_or_else(|| input_error("an exact token count is unavailable for this model or media"))?;
     Ok(Output::Full(ApiResponse::json(
@@ -304,19 +305,20 @@ pub(in crate::server) fn input_tokens(api: &Api, body: &Value) -> ApiResult<Outp
     )))
 }
 
-pub(in crate::server) fn create(api: &Arc<Api>, body: &Value, session: Option<&str>) -> ApiResult<Output> {
-    let oa = chat_body(body)?;
-    let req = ChatRequest::parse(&oa)?.resolved(api, session)?;
+pub(in crate::server) fn create(api: &Arc<Api>, client: &ApiRequest, mut body: Value) -> ApiResult<Output> {
+    let pending = store::prepare(api, client, &mut body, false)?;
+    let oa = chat_body(&body)?;
+    let req = ChatRequest::parse(&oa)?.resolved(api, client.session.as_deref())?;
     api.models.check(&req.model, Kind::Chat)?;
     req.check_images(api)?;
-    let id = api.new_id("resp_");
-    let mut response = envelope(body, &req, &id)?;
+    let id = store::response_id(api, &pending);
+    let mut response = envelope(&body, &req, &id)?;
     if req.params.stream {
         let api = api.clone();
         return Ok(Output::Stream {
             content_type: "text/event-stream".into(),
             producer: Box::new(move |sink| {
-                stream(&api, &req, &id, response, sink);
+                stream(&api, &req, &id, response, pending, sink);
                 api.flush_prompt_cache_later(&req.model);
             }),
         });
@@ -338,6 +340,7 @@ pub(in crate::server) fn create(api: &Arc<Api>, body: &Value, session: Option<&s
     }
     output.extend(calls(api, &req, &response, &choice));
     response["output"] = Value::Array(output);
+    store::save(api, pending, &id, &response)?;
     Ok(Output::Full(ApiResponse::json(200, &response)))
 }
 
@@ -474,7 +477,7 @@ impl Items {
     }
 }
 
-fn stream(api: &Api, req: &ChatRequest, id: &str, mut response: Value, sink: Sink) {
+fn stream(api: &Api, req: &ChatRequest, id: &str, mut response: Value, pending: Option<store::Pending>, sink: Sink) {
     let mut events = Events {
         sink,
         sequence: 0,
@@ -529,6 +532,12 @@ fn stream(api: &Api, req: &ChatRequest, id: &str, mut response: Value, sink: Sin
         }
     }
     response["output"] = Value::Array(items.done);
+    if let Err(e) = store::save(api, pending, id, &response) {
+        response["status"] = "failed".into();
+        response["error"] = json!({"code":"server_error","message":e.message});
+        events.send("response.failed", json!({"response":response}));
+        return;
+    }
     events.send(&format!("response.{status}"), json!({"response":response}));
 }
 

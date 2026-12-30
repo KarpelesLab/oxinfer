@@ -2588,6 +2588,7 @@ impl Peers {
         let list = self.peers();
         if !list.iter().any(|p| !p.is_gone())
             || !req.method.eq_ignore_ascii_case("POST")
+            || super::openai::responses::store::local(req, path)
             || path.starts_with("/v1/videos")
             || path.starts_with("/v1/cluster/")
         {

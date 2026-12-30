@@ -305,6 +305,10 @@ pub struct ServerOptions {
     /// are sent again with each request). A larger one is answered 413; the listener reads up
     /// to [`ServerOptions::listener_body`] to say so, and closes the connection beyond that.
     pub max_body: usize,
+    /// Bytes of serialized Responses API history retained in memory
+    /// (key `response_store_mb`). Zero disables storage, the default.
+    /// Even when enabled, only explicit `store: true` requests are kept.
+    pub response_store: usize,
     /// Load every model at start instead of on first use (key `preload`).
     pub preload: bool,
     /// Fetch every model at start (key `download`); with neither, on first use.
@@ -513,6 +517,7 @@ impl Default for ServerOptions {
             keys_dir: (!cfg!(test)).then(keys::default_dir),
             cors: None,
             max_body: 64 << 20,
+            response_store: 0,
             preload: false,
             download: false,
             memory_budget: None,
@@ -594,6 +599,7 @@ impl ServerOptions {
         "keys_dir",
         "cors",
         "max_body_mb",
+        "response_store_mb",
         "preload",
         "download",
         "memory_gb",
@@ -669,6 +675,13 @@ impl ServerOptions {
                 }
             }
             "cors" => self.cors = opt_str(value),
+            "response_store_mb" => {
+                self.response_store = value
+                    .parse::<usize>()
+                    .context("response_store_mb needs a nonnegative integer")?
+                    .checked_mul(1 << 20)
+                    .context("response_store_mb is too large")?;
+            }
             "max_body_mb" => self.max_body = (num(value)? * (1u64 << 20) as f64) as usize,
             "preload" => self.preload = parse_bool(key, value)?,
             "download" => self.download = parse_bool(key, value)?,
@@ -919,6 +932,14 @@ pub struct ApiRequest {
 }
 
 impl ApiRequest {
+    fn bearer(&self) -> &str {
+        self.authorization
+            .as_deref()
+            .and_then(|a| a.strip_prefix("Bearer ").or_else(|| a.strip_prefix("bearer ")))
+            .map(str::trim)
+            .unwrap_or_default()
+    }
+
     /// A request; `path` may end with a query string (`/v1/videos/ID/content?variant=audio`).
     pub fn new(method: &str, path: &str, content_type: Option<&str>, body: Vec<u8>) -> Self {
         let (path, query) = path.split_once('?').unwrap_or((path, ""));
@@ -1173,6 +1194,7 @@ pub struct Api {
     work: web::Work,
     /// Signs and checks the thinking blocks of `/v1/messages`.
     signer: sign::ThinkingSigner,
+    responses: openai::responses::store::Store,
     /// The video jobs (`/v1/videos`).
     videos: video::Videos,
     /// The listener is a loopback address.
@@ -1265,6 +1287,7 @@ impl Api {
             models,
             web: opts.web.then(|| web::WebState::new(&opts)),
             work: Default::default(),
+            responses: Default::default(),
             signer: sign::ThinkingSigner::new(opts.thinking_key.as_deref()),
             learn: learn::Learn::new(opts.learn_dir.clone()),
             opts,
@@ -1575,6 +1598,9 @@ impl Api {
                 ),
             )
             .code("request_too_large"));
+        }
+        if let Some(id) = path.strip_prefix("/v1/responses/").filter(|id| id.starts_with("resp_")) {
+            return openai::responses::store::route(self, req, id);
         }
         if access == keys::Access::User {
             return self.route_user(req, &path);
@@ -2224,8 +2250,8 @@ impl Api {
                 Ok(Output::Full(ApiResponse::json(200, &m)))
             }
             "/v1/chat/completions" if post => openai::chat(self, &json_body(req)?, req.session.as_deref()),
-            "/v1/responses/input_tokens" if post => openai::responses::input_tokens(self, &json_body(req)?),
-            "/v1/responses" if post => openai::responses::create(self, &json_body(req)?, req.session.as_deref()),
+            "/v1/responses/input_tokens" if post => openai::responses::input_tokens(self, req, json_body(req)?),
+            "/v1/responses" if post => openai::responses::create(self, req, json_body(req)?),
             "/v1/messages" if post => openai::messages(self, &json_body(req)?, req.session.as_deref()),
             "/v1/messages/count_tokens" if post => openai::count_tokens(self, &json_body(req)?),
             "/v1/completions" if post => openai::completions(self, &json_body(req)?),
@@ -2511,12 +2537,7 @@ impl Api {
         let base = if req.cluster.is_some() {
             Access::Admin
         } else {
-            let given = req
-                .authorization
-                .as_deref()
-                .and_then(|a| a.strip_prefix("Bearer ").or_else(|| a.strip_prefix("bearer ")))
-                .map(str::trim)
-                .unwrap_or_default();
+            let given = req.bearer();
             let own = self.opts.api_key.as_deref();
             let stored = self.keys.any();
             if own.is_some_and(|k| keys::same(given.as_bytes(), k.as_bytes())) {

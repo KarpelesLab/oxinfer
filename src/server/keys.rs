@@ -474,7 +474,7 @@ fn generate() -> String {
     format!("{PREFIX}{text}")
 }
 
-fn hash_of(key: &str) -> [u8; 32] {
+pub(super) fn hash_of(key: &str) -> [u8; 32] {
     let mut out = [0u8; 32];
     out.copy_from_slice(&Sha256::digest(key.as_bytes())[..32]);
     out

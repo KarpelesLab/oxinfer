@@ -46,7 +46,7 @@ img = client.images.generate(model="sd", prompt="a lighthouse at dusk", size="51
 | `GET /health` (also `/v1/health`, no key needed) | | `{"status": "ok", "degraded", "warnings"}`: `degraded` is true when the process runs slower than its hardware allows, and `warnings` says why (the GPU's matrix-unit kernels failed to compile, so everything runs on the slower kernels; a kernel's pipeline failed; the GPU backend failed to start and the CPU took over). The same pair is in `GET /api/web/activity`, each warning is printed to the server log as a `[WARNING: ...]` line when it happens, `gpu::warnings()` returns them in the library and `oxi_warnings()` in C |
 | `GET /v1/models`, `/v1/models/{id}` | all | the whitelist, with `kind` and `loaded`; a chat model, once loaded, also has `capabilities` (`["completion", "vision"]` when it takes images, else `["completion"]`) and `modalities` (`{"input": ["text", "image"], "output": ["text"]}`) |
 | `POST /v1/chat/completions` | chat (Gemma 4 / 3, Qwen 3.5 / 3.8 / 3, Llama 3, Mistral Large 4, DeepSeek V4, Core ML) | system / developer, multi-turn, `image_url` (data: or http(s) URLs) and `video_url` parts (vision checkpoints; [other clients' image parts and what a text model answers](#images-from-clients)), `input_audio` (Gemma 4), `tools` / `tool_choice` (`auto`, `none`, `required` or a function: forced calls) with `tool_calls` out, `response_format` (`json_object`, `json_schema`: constrained decoding), `logprobs` / `top_logprobs`, `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `no_repeat_ngram_size` (an extension, as transformers' `generate`: no n-gram of that many tokens twice in the context, the prompt included), `max_tokens` / `max_completion_tokens`, `stop`, `seed`, `n`, `stream` (SSE, `stream_options.include_usage`), thinking with `reasoning_effort` (`none` off, anything else on; DeepSeek V4.1 also takes it as its reasoning budget: a number from 1 to 100, `low` / `minimal` 50, `medium` / `high` / `xhigh` 75, `max` 100, and DeepSeek V4 `max`), `enable_thinking` or `chat_template_kwargs.enable_thinking`, returned as `reasoning_content`; an assistant message's `reasoning_content` sent back (written where the model's template keeps it: DeepSeek V4 / V4.1 for the turns their encoder keeps the reasoning of, after the last user message and all of them with tools; most others in the current tool loop or in every past reply, see [the formats against their templates](tool-calling.md#the-chat-formats-against-the-models-templates)); tools with a `namespace` (declared and called as `NAMESPACE::NAME`, DeepSeek V4.1's naming; such calls come back with their `namespace`); for DeepSeek V4 / V4.1, their encoder's other inputs under its own names ([details](deepseek-v4.md#reminders-tasks-response-format-and-kept-reasoning)): messages of role `latest_reminder`, `task` on a user or assistant message (`action`, `query`, `authority`, `domain`, `title`, `read_url`), `drop_thinking` (`false` keeps the reasoning of past replies in the prompt; also read from `chat_template_kwargs`; `truncate_history_thinking`, the Nemotron-H templates' name, is read the same way, and `true` makes [Nemotron-Labs Cascade 3](nemotron.md#chat-format) drop the reasoning of the replies before the last user message, which its template keeps by default), `response_format` also written in the system message, and for V4.1 `image_url` parts in a `tool` message's content (other models refuse images in a tool result, a reminder or a task); `modalities: ["text", "audio"]` with `audio` (LFM3-Omni, Haru: a spoken reply, [below](#spoken-replies-lfm3-omni-haru)) |
-| `POST /v1/responses`, `/v1/responses/input_tokens` | chat | [Stateless Responses API](#responses-api), including streamed events, structured output, function tools and input token counts |
+| `POST /v1/responses`, `/v1/responses/input_tokens` | chat | [Responses API](#responses-api), including streamed events, structured output, function tools and input token counts |
 | `POST /v1/messages`, `/v1/messages/count_tokens` | chat | Anthropic's Messages API (Claude Code, the `anthropic` SDKs): see [below](#anthropic-messages-api) |
 | `POST /v1/completions` | chat | raw continuations (no template): `prompt` as text, texts or token ids, `echo`, `stop`, `stream` |
 | `POST /v1/embeddings` | embedding | `encoding_format` float / base64, `dimensions` (Matryoshka); `prompt_name` (extension) |
@@ -225,12 +225,12 @@ with client.responses.stream(**request, store=False) as stream:
             print(event.delta, end="", flush=True)
 ```
 
-The endpoint is stateless. Keep the input and append the previous output
-items to continue a conversation. Repeating `instructions` keeps the same
-system prompt. The usual prompt cache, conversation dates and cluster
-routing apply. `store` defaults to false. The server rejects `store=true`,
-`background=true`, `previous_response_id`, stored prompts, item references
-and server-managed conversations.
+The endpoint is stateless by default. Keep the input and append the
+previous output items to continue a conversation. Repeating `instructions`
+keeps the same system prompt. The usual prompt cache, conversation dates
+and cluster routing apply. An optional [in-memory store](#stored-responses)
+lets a client send a response ID instead. Background jobs, stored prompts,
+item references and server-managed conversation objects are unavailable.
 
 - For tools, use `{"type":"function","name":"lookup","parameters":{...}}`.
   Append the returned `function_call` items, then a `function_call_output`
@@ -252,6 +252,42 @@ and server-managed conversations.
   and returns `{"object":"response.input_tokens","input_tokens":N}`.
   It does not take a generation session. When the exact number of soft
   tokens requires a media encoder, this endpoint returns HTTP 400.
+
+#### Stored responses
+
+Start the server with `--response-store-mb 64` to allow up to 64 MiB of
+serialized Responses inputs and replies in memory. The default is zero.
+On an enabled server each request still defaults to `store=False`. Set
+`store=True` for each response you want to retrieve or continue by ID.
+
+```python
+first = client.responses.create(model="qwen", input="Name a planet.", store=True)
+followup = dict(model="qwen", previous_response_id=first.id, input="How many moons does it have?")
+print(client.responses.input_tokens.count(**followup).input_tokens)
+with client.responses.stream(**followup, store=True) as stream:
+    reply = stream.get_final_response()
+print(client.responses.retrieve(reply.id).output_text)
+client.responses.delete(first.id)
+client.responses.delete(reply.id)
+```
+
+- The new input follows the stored input and all output items, including
+  reasoning and function calls. Supply the matching `function_call_output`
+  items to continue a tool turn. Repeat any `instructions` or tools you want
+  to use. Only the new request supplies those settings. Counting never stores
+  a response. The expanded request must fit `--max-body-mb`.
+- `GET /v1/responses/ID` returns the response. `DELETE /v1/responses/ID`
+  removes it. Each stored reply owns its full history, so deleting a parent
+  leaves its children intact. The oldest replies go first when the byte
+  limit or 4,096 entries would be exceeded. If one entry exceeds the limit,
+  generation returns HTTP 413 or a streamed `response.failed`. A restart
+  clears the store. The [prompt cache](sessions.md) is independent.
+- Use the same server and bearer key throughout. Clients sharing a key
+  share access to its IDs. Keyless access requires a direct local client.
+  Unknown, deleted and other callers' IDs return HTTP 404. Requests with
+  `store=true` or `previous_response_id` run on the addressed server.
+  For a peer-only model, connect directly to its server or use explicit
+  history. Forwarded requests cannot use the store.
 
 ### Anthropic Messages API
 
@@ -2299,6 +2335,7 @@ from loopback addresses. Every user of the machine is local too.
   `/v1/audio/translations`, `/v1/audio/speech`, `/v1/audio/isolations`, `/v1/ocr`, `/v1/videos`,
   `/v1/videos/generations`, `/v1/videos/depth`; `GET /v1/audio/voices`; the video jobs (`GET /v1/videos`, and `GET`,
   `POST`, `DELETE` under `/v1/videos/ID`).
+- `GET` and `DELETE` of the key's own [stored responses](#stored-responses).
 - `GET /v1/models` and `/v1/models/ID`: the models it can use, and only those, without the
   profiles. `GET /v1/cluster/models`: the same models with where they are (loaded, on which
   member's disk) and the members' names; no source, options, sizes, placement, memory, disks or
@@ -2899,6 +2936,7 @@ reads `~/.cache/oxinfer/keys` too, `keys_dir=none` for none), `--cors ORIGIN`, `
 `--prompt-cache DIR|auto|none` and `--prompt-cache-gb F` (the chat models' prompt cache),
 `--learn-dir DIR|none` (the [profiles](#profiles-episodes-and-outcomes)' logs and adapters),
 `--opencode-context N|none` (the cap on the context written to [opencode](#opencode)'s entries),
+`--response-store-mb N` ([stored responses](#stored-responses), default 0),
 `--thinking-key KEY` (the key of [thinking signatures](#anthropic-messages-api)),
 `--listen ADDR:PORT[,public=N]` (repeatable), `--tls-cert FILE --tls-key FILE`, `--tls-dir DIR|none`, `--no-tls`,
 `--allow-plain-http`, `--no-local-admin` ([From the machine itself](#from-the-machine-itself)), `--tls-name NAME`, `--public-ip ADDR`, `--no-acme`, `--acme-directory URL` ([HTTPS](#https); `--self-signed` is

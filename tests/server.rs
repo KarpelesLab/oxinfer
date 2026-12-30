@@ -6110,3 +6110,73 @@ fn responses_over_http_count_the_prompt_and_replay_output() {
     drop(s);
     std::fs::remove_dir_all(dir).ok();
 }
+
+#[test]
+fn responses_can_continue_count_stream_and_delete_private_history() {
+    let dir = oxinfer::testdir::path("responses-stored");
+    oxinfer::glimmer::tiny::write_engine_model(&dir).unwrap();
+    let s = serve(&format!("model=g={},device=cpu; response_store_mb=1", dir.display()));
+    let request = |method, path: &str, key: &str, body: &str, expected| {
+        let headers = [
+            "Host: localhost",
+            "Content-Type: application/json",
+            &format!("Authorization: Bearer {key}"),
+        ];
+        let (status, text) = request_with(s.addr(), method, path, &headers, body);
+        assert_eq!(status, expected, "{method} {path}: {text}");
+        text
+    };
+    let create = "/v1/responses";
+    let count = "/v1/responses/input_tokens";
+    let first = json!({"model":"g","instructions":"An earlier instruction that must not carry over.",
+        "input":"A friendly greeting","temperature":0,"max_output_tokens":4,"store":true});
+    let full = json_of(&request("POST", create, "one", &first.to_string(), 200));
+    assert_eq!(full["store"], true);
+    let id = full["id"].as_str().unwrap();
+    let url = format!("{create}/{id}");
+    assert_eq!(json_of(&request("GET", &url, "one", "", 200)), full);
+    let mut next = json!({"model":"g","previous_response_id":id,"input":"Then what?", "instructions":"Briefly",
+        "max_output_tokens":4,"temperature":0});
+    request("GET", &url, "two", "", 404);
+    request("DELETE", &url, "two", "", 404);
+    request("POST", count, "two", &next.to_string(), 404);
+    request("POST", create, "two", &next.to_string(), 404);
+    let tokens = json_of(&request("POST", count, "one", &next.to_string(), 200));
+    let mut manual = next.clone();
+    manual["previous_response_id"] = Value::Null;
+    let mut input = vec![json!({"role":"user","content":first["input"]})];
+    input.extend_from_slice(full["output"].as_array().unwrap());
+    input.push(json!({"role":"user","content":next["input"]}));
+    manual["input"] = Value::Array(input);
+    let replay = json_of(&request("POST", create, "one", &manual.to_string(), 200));
+    assert_eq!(tokens["input_tokens"], replay["usage"]["input_tokens"]);
+    assert_eq!(replay["store"], false);
+    request("GET", &format!("{create}/{}", replay["id"].as_str().unwrap()), "one", "", 404);
+    next["store"] = true.into();
+    next["stream"] = true.into();
+    let wire = request("POST", create, "one", &next.to_string(), 200);
+    let child = wire
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("data: "))
+        .map(json_of)
+        .unwrap()["response"]
+        .clone();
+    assert_eq!(child["previous_response_id"], id);
+    assert_eq!(child["store"], true);
+    assert_eq!(child["usage"]["input_tokens"], tokens["input_tokens"]);
+    assert_eq!(child["output"][0]["content"], replay["output"][0]["content"]);
+    let deleted = json_of(&request("DELETE", &url, "one", "", 200));
+    assert_eq!(deleted, json!({"object":"response.deleted","id":id,"deleted":true}));
+    request("GET", &url, "one", "", 404);
+    request("POST", create, "one", &next.to_string(), 404);
+    // The child has an independent copy of the full input.
+    let child_url = format!("{create}/{}", child["id"].as_str().unwrap());
+    assert_eq!(json_of(&request("GET", &child_url, "one", "", 200)), child);
+    next["previous_response_id"] = child["id"].clone();
+    let n = json_of(&request("POST", count, "one", &next.to_string(), 200));
+    assert!(n["input_tokens"].as_u64() > tokens["input_tokens"].as_u64());
+    request("DELETE", &child_url, "one", "", 200);
+    drop(s);
+    std::fs::remove_dir_all(dir).ok();
+}
