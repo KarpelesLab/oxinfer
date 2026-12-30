@@ -94,13 +94,18 @@ fn glb_named_nodes_texture_uvs_and_wrapped_seam() -> Result<()> {
         mask: Some(&[0; 32]),
         ..layer()
     };
-    let stats = write_scene(&path, 8, 4, &[front, empty, layer()], &MeshOptions::default())?;
+    let filled = Layer {
+        name: "filled",
+        rgb: &[7; 96],
+        ..front
+    };
+    let stats = write_scene(&path, 8, 4, &[front, empty, layer(), filled], &MeshOptions::default())?;
     assert_eq!(
         stats,
         MeshStats {
-            layers: 2,
-            vertices: 3 + 9 * 4 + 16,
-            triangles: 65
+            layers: 3,
+            vertices: 6 + 9 * 4 + 16,
+            triangles: 66
         }
     );
     let data = std::fs::read(path)?;
@@ -115,7 +120,8 @@ fn glb_named_nodes_texture_uvs_and_wrapped_seam() -> Result<()> {
     assert_eq!(doc["buffers"][0]["byteLength"], bytes.len());
     assert_eq!(doc["nodes"][0]["name"], "front");
     assert_eq!(doc["nodes"][1]["name"], "sky");
-    assert_eq!(doc["nodes"][2]["camera"], 0);
+    assert_eq!(doc["nodes"][2]["name"], "filled");
+    assert_eq!(doc["nodes"][3]["camera"], 0);
     assert_eq!(doc["samplers"][0]["wrapS"], 10497);
     let view = |i: usize| {
         let v = &doc["bufferViews"][i];
@@ -126,7 +132,14 @@ fn glb_named_nodes_texture_uvs_and_wrapped_seam() -> Result<()> {
     };
     assert_eq!(view(1).len(), 6);
     assert_eq!(view(2), crate::png::encode_rgb(8, 4, front.rgb));
-    assert_eq!(view(5), crate::png::encode_rgb(8, 4, layer().rgb));
+    assert_eq!(doc["bufferViews"].as_array().unwrap().len(), 8);
+    assert_eq!(doc["images"].as_array().unwrap().len(), 2);
+    assert_eq!(doc["textures"].as_array().unwrap().len(), 2);
+    assert_eq!(doc["images"][1]["bufferView"], 7);
+    assert_eq!(view(7), crate::png::encode_rgb(8, 4, filled.rgb));
+    for (i, expected) in [0, 0, 1].into_iter().enumerate() {
+        assert_eq!(doc["materials"][i]["pbrMetallicRoughness"]["baseColorTexture"]["index"], expected);
+    }
     let uv: Vec<_> = view(3).as_chunks::<20>().0.iter().map(|v| float(&v[12..])).collect();
     assert!(uv.iter().any(|&u| u > 1.0));
     for f in view(4).as_chunks::<6>().0 {

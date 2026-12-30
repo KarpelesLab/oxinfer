@@ -1,5 +1,5 @@
 //! glTF 2.0 binary container with interleaved position/UV, triangle indices and
-//! embedded PNG for each layer. The panorama is already lit.
+//! one embedded PNG per distinct panorama. The panorama is already lit.
 
 use super::{Geometry, Layer};
 use anyhow::{Result, ensure};
@@ -18,6 +18,7 @@ pub(super) fn write(path: &Path, w: usize, h: usize, scene: &[(Layer<'_>, Geomet
     let mut materials = Vec::new();
     let mut textures = Vec::new();
     let mut images = Vec::new();
+    let mut panoramas = Vec::<&[u8]>::new();
     let mut views = Vec::new();
     let mut accessors = Vec::new();
     let mut payloads = Vec::new();
@@ -60,16 +61,27 @@ pub(super) fn write(path: &Path, w: usize, h: usize, scene: &[(Layer<'_>, Geomet
             "bufferView": first_view + 1, "componentType": if short { 5123 } else { 5125 }, "count": index_count, "type": "SCALAR"
         }));
 
-        let png = crate::png::encode_rgb(w, h, layer.rgb);
-        let size = png.len() as u64;
-        views.push(json!({ "buffer": 0, "byteOffset": cursor, "byteLength": size }));
-        cursor += size + padding(size) as u64;
+        // Mask-only layers share a panorama. Retain their independent
+        // materials and meshes while encoding and uploading the PNG once.
+        let mut png = Vec::new();
+        let texture = panoramas
+            .iter()
+            .position(|&rgb| std::ptr::eq(rgb, layer.rgb) || rgb == layer.rgb)
+            .unwrap_or_else(|| {
+                let index = panoramas.len();
+                panoramas.push(layer.rgb);
+                png = crate::png::encode_rgb(w, h, layer.rgb);
+                let size = png.len() as u64;
+                images.push(json!({ "bufferView": views.len(), "mimeType": "image/png" }));
+                views.push(json!({ "buffer": 0, "byteOffset": cursor, "byteLength": size }));
+                cursor += size + padding(size) as u64;
+                textures.push(json!({ "source": index, "sampler": 0 }));
+                index
+            });
         payloads.push((short, padding(index_bytes), png));
-        images.push(json!({ "bufferView": first_view + 2, "mimeType": "image/png" }));
-        textures.push(json!({ "source": i, "sampler": 0 }));
         materials.push(json!({
             "name": layer.name, "extensions": { "KHR_materials_unlit": {} },
-            "pbrMetallicRoughness": { "baseColorTexture": { "index": i }, "metallicFactor": 0 }
+            "pbrMetallicRoughness": { "baseColorTexture": { "index": texture }, "metallicFactor": 0 }
         }));
         meshes.push(json!({
             "name": layer.name, "primitives": [{

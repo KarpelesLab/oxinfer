@@ -6,6 +6,7 @@ use super::{Mode, check_panorama, mesh};
 use crate::video::RgbImage;
 use anyhow::{Result, ensure};
 use std::path::Path;
+use std::sync::Arc;
 
 /// Per-pixel selections on the input panorama. Nonzero bytes select a pixel.
 #[derive(Default)]
@@ -19,9 +20,10 @@ pub struct Masks {
 /// One independently editable mesh layer.
 pub struct Surface {
     pub name: String,
-    pub image: RgbImage,
+    /// Layers split by masks share their full-resolution panorama.
+    pub image: Arc<RgbImage>,
     /// Per-pixel radial distances or a single sky radius.
-    pub distance: Vec<f32>,
+    pub distance: Arc<[f32]>,
     pub mask: Vec<u8>,
 }
 
@@ -141,7 +143,7 @@ fn align(previous: &[f32], next: &mut [f32], removed: &[u8]) {
 /// as a white-to-repaint image for the indicated HunyuanWorld adapter.
 /// Without inpainting one depth prediction suffices for every surface.
 pub fn reconstruct(
-    mut pano: RgbImage,
+    pano: RgbImage,
     masks: Masks,
     inpaint: bool,
     mut range: impl FnMut(&RgbImage) -> Result<Vec<f32>>,
@@ -184,7 +186,8 @@ pub fn reconstruct(
         );
         Ok(d)
     };
-    let mut distance = predict(&pano, &mut range)?;
+    let mut distance: Arc<[f32]> = predict(&pano, &mut range)?.into();
+    let mut pano = Arc::new(pano);
     let mut surfaces = Vec::new();
     for (i, mask) in foreground.into_iter().enumerate() {
         let name = format!("foreground-{}", i + 1);
@@ -192,7 +195,7 @@ pub fn reconstruct(
             let next = complete(&pano, &mask, Mode::Scene, &mut fill)?;
             let mut next_depth = predict(&next, &mut range)?;
             align(&distance, &mut next_depth, &mask);
-            (next, next_depth)
+            (Arc::new(next), next_depth.into())
         } else {
             (pano.clone(), distance.clone())
         };
@@ -220,14 +223,14 @@ pub fn reconstruct(
             let repaint: Vec<_> = sky.iter().map(|&x| if x == 0 { 255 } else { 0 }).collect();
             let result = complete(&pano, &repaint, Mode::Sky, &mut fill)?;
             sky.fill(255);
-            result
+            Arc::new(result)
         } else {
             pano.clone()
         };
         sky_layer = Some(Surface {
             name: "sky".into(),
             image,
-            distance: vec![radius * 1.02],
+            distance: Arc::new([radius * 1.02]),
             mask: sky,
         });
     }
@@ -282,6 +285,9 @@ mod tests {
         )?;
         assert_eq!(calls, 1);
         assert_eq!(scene.surfaces.len(), 4);
+        let first = &scene.surfaces[0];
+        assert!(scene.surfaces.iter().all(|s| Arc::ptr_eq(&first.image, &s.image)));
+        assert!(scene.surfaces[..3].iter().all(|s| Arc::ptr_eq(&first.distance, &s.distance)));
         for i in 0..128 {
             assert_eq!(scene.surfaces.iter().filter(|s| s.mask[i] != 0).count(), 1);
         }
