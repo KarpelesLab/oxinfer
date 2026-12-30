@@ -67,7 +67,15 @@ if (saved != NULL) {
 
 `oxi_snapshot_data(saved, &length)` borrows the serialized bytes. Use
 them before freeing the snapshot. `oxi_snapshot_from_bytes(data, length)`
-makes an independent copy. The restore call validates the copy.
+makes an independent copy. The restore call validates the copy. After a
+successful restore you can free the handle before generating a reply.
+
+Allow room for the model state even after a short exchange. On Cascade 3
+Q4 the 23 Mamba blocks alone hold 46 MiB of FP32 state matrices.
+A C client on CPU saved a 36-token conversation in 48.0 MiB. After the
+client freed the original engine, a second engine gave the same reply
+as the uninterrupted conversation, both from the saved handle and from
+an independent copy of its bytes.
 
 ### Resuming a pending tool call
 
