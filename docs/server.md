@@ -794,6 +794,36 @@ new limit. Separate `ROWS_CHECK=1` runs matched solo logits at 8, 9,
 | Qwen3-0.6B BF16 | 107.4 → 175.4 | 133.3 → 239.8 | 119.4 → 277.6 | 133.2 → 184.5 |
 | Qwen3.5-0.8B BF16 | 60.7 → 93.0 | 70.8 → 106.3 | 67.9 → 119.1 | 75.8 → 89.5 |
 
+#### Gemma CPU batches
+
+Gemma 3 and 4 can share projections across up to 15 independent decode
+steps at a time. Each session keeps its own position and attention cache.
+With streamed weights a layer stays available until all groups have
+used it. Gemma 4 also batches its per-layer inputs and routed experts.
+
+The table gives aggregate tokens per second for serial and batched
+decoding on eight cores of a Threadripper 9970X. Each entry is the
+median of three runs on a shared machine. The prompts had 19 tokens.
+After two warmup steps we timed nine steps per session for the smaller
+models and five for the 26B model.
+
+| GGUF | 2 sessions | 4 sessions | 8 sessions |
+|---|---:|---:|---:|
+| Gemma 3 1B IT Q4_K_M | 36.3 → 55.2 | 34.1 → 58.2 | 33.4 → 78.6 |
+| Gemma 4 E2B IT Q4_K_M | 18.8 → 36.3 | 21.1 → 60.7 | 18.3 → 64.0 |
+| Gemma 4 26B-A4B IT Q4_0 | 9.8 → 20.4 | 9.8 → 14.7 | 10.5 → 15.9 |
+
+Run `glimmer_check` with a Gemma GGUF to repeat the comparison.
+In a separate check all logits matched independent sessions for
+four steps at each width on each model.
+
+```sh
+cargo build --profile ci --all-features --example glimmer_check
+taskset -c 0-7 target/ci/examples/glimmer_check --rows "$MODEL" 9 2,4,8 19 --cpu --serial
+taskset -c 0-7 target/ci/examples/glimmer_check --rows "$MODEL" 9 2,4,8 19 --cpu
+taskset -c 0-7 target/ci/examples/glimmer_check --rows "$MODEL" 2 2,4,8 19 --cpu --check-rows
+```
+
 #### Concurrent requests on CUDA: the families on a DGX Spark
 
 Every family below through `oxinfer serve` on one DGX Spark (GB10, December 16; `serve
