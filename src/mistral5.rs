@@ -3987,7 +3987,8 @@ impl<'a> Mistral5Model<'a> {
         for_chunks(y, per, true, |hh, yh| {
             // SAFETY: each head has its own state block.
             let st = unsafe { std::slice::from_raw_parts_mut(sp.get().add(hh * dv * dk), dv * dk) };
-            let mut kn_ = vec![0f32; dk];
+            let nano = reads && (r, dk, dv) == (3, 128, 64);
+            let mut kn_ = vec![0f32; if nano { 0 } else { dk }];
             for ti in 0..t {
                 let row = &mixed[ti * ch..(ti + 1) * ch];
                 let mut lg = m.a[hh] * softplus(decay[ti * nh + hh] + m.dt_bias[hh]);
@@ -3995,6 +3996,22 @@ impl<'a> Mistral5Model<'a> {
                     lg = lg.max(lo);
                 }
                 let eg = lg.exp();
+                if nano {
+                    let updates = [at(hh, 0), at(hh, 1), at(hh, 2)];
+                    let values = updates.map(|u| row[nq + nk + u * dv..nq + nk + (u + 1) * dv].try_into().unwrap());
+                    let strengths = updates.map(|u| sigmoid(beta[ti * nh * r + u]));
+                    let mut keys = [[0.0; 128]; 4];
+                    for (j, dst) in keys.iter_mut().enumerate() {
+                        let (i, scale) = if j < 3 { (nq + updates[j] * dk, 1.0) } else { (hh * dk, qs) };
+                        let src = &row[i..i + dk];
+                        let inv = scale / (dot(src, src) + 1e-6).sqrt();
+                        for (o, &x) in dst.iter_mut().zip(src) {
+                            *o = x * inv;
+                        }
+                    }
+                    gdp_nano_step(st, &keys, values, eg, strengths, &mut yh[ti * dv..(ti + 1) * dv]);
+                    continue;
+                }
                 for j in 0..r {
                     let u = at(hh, j);
                     let kj = &row[nq + u * dk..nq + (u + 1) * dk];
@@ -4026,6 +4043,67 @@ impl<'a> Mistral5Model<'a> {
             }
         });
     }
+}
+
+/// One token of Nano's GDP recurrence on one head. As each state row
+/// changes, accumulate its product with the next normalized key (and
+/// finally the query). The eight sums, separate multiply and add, and
+/// reduction order are the same as scale_inplace, dot and axpy.
+fn gdp_nano_step(state: &mut [f32], keys: &[[f32; 128]; 4], values: [&[f32; 64]; 3], decay: f32, beta: [f32; 3], out: &mut [f32]) {
+    #[inline(always)]
+    fn rows<const R: usize>(
+        state: &mut [f32],
+        keys: &[[f32; 128]; 4],
+        values: [&[f32; 64]; 3],
+        decay: f32,
+        beta: [f32; 3],
+        out: &mut [f32],
+    ) {
+        for (g, group) in state.as_chunks_mut::<128>().0.as_chunks_mut::<R>().0.iter_mut().enumerate() {
+            let mut d = [0.0; R];
+            for j in 0..4 {
+                let mut sums = [[0.0; 8]; R];
+                for e in (0..128).step_by(8) {
+                    for r in 0..R {
+                        for i in 0..8 {
+                            let s = &mut group[r][e + i];
+                            if j == 0 {
+                                *s *= decay;
+                            } else {
+                                *s += d[r] * keys[j - 1][e + i];
+                            }
+                            sums[r][i] += *s * keys[j][e + i];
+                        }
+                    }
+                }
+                for r in 0..R {
+                    let p = g * R + r;
+                    let sum: f32 = sums[r].iter().sum();
+                    if j == 3 {
+                        out[p] = sum;
+                    } else {
+                        d[r] = (values[j][p] - sum) * beta[j];
+                    }
+                }
+            }
+        }
+    }
+
+    debug_assert_eq!(state.len(), 128 * 64);
+    debug_assert_eq!(out.len(), 64);
+    #[cfg(target_arch = "x86_64")]
+    if crate::kernels::simd::avx2() {
+        #[target_feature(enable = "avx2")]
+        unsafe fn avx2(state: &mut [f32], keys: &[[f32; 128]; 4], values: [&[f32; 64]; 3], decay: f32, beta: [f32; 3], out: &mut [f32]) {
+            rows::<4>(state, keys, values, decay, beta, out);
+        }
+        // SAFETY: AVX2 was detected above.
+        return unsafe { avx2(state, keys, values, decay, beta, out) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    rows::<4>(state, keys, values, decay, beta, out);
+    #[cfg(not(target_arch = "aarch64"))]
+    rows::<2>(state, keys, values, decay, beta, out);
 }
 
 impl crate::generate::TextLm for Mistral5Model<'_> {
@@ -4662,6 +4740,58 @@ pub(crate) mod tests {
         }
         assert!(blocks_of("-M", false).is_err());
         assert!(blocks_of("ME-", false).is_err());
+    }
+
+    // The prompt uses Nano's fused CPU recurrence. State-only replay (as
+    // after a speculative rejection) runs the general scalar-sized path.
+    // Compare every read and the final state, for each on-disk key order.
+    #[test]
+    fn gdp_nano_scan_matches_replay() {
+        let mut p = tiny::tiny_params(40, serde_json::json!({}));
+        p["gdp"]["qk_head_dim"] = 128.into();
+        p["gdp"]["v_head_dim"] = 64.into();
+        p["gdp"]["decay"]["lower_bound"] = (-0.05).into();
+        let (dir, cfg) = tiny_model("mistral5-nano-scan", p);
+        let files = ModelFiles::open(&dir, false).unwrap();
+        let mut model = Mistral5Model::load(cfg, &files, Quant::Bf16).unwrap();
+        let Mixer::Gdp(m) = &model.layers[0].mixer else { unreachable!() };
+        let g = &model.cfg.gdp;
+        let (t, nh, dk, dv, ch) = (11, g.heads, g.qk_dim, g.v_dim, g.channels());
+        let mut seed = 47u64;
+        let mut data = |n: usize| {
+            (0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    (seed >> 40) as f32 / 8388608.0 - 1.0
+                })
+                .collect::<Vec<_>>()
+        };
+        let mixed = data(t * ch);
+        let decay = data(t * nh);
+        let beta = data(t * nh * 3);
+        for major in [false, true] {
+            model.cfg.update_major = major;
+            let mut state = data(g.state());
+            let mut replay = state.clone();
+            let mut out = vec![0.0; nh * t * dv];
+            model.gdp_scan(m, &mixed, &decay, &beta, t, &mut state, Some(&mut out));
+            for ti in 0..t {
+                let row = &mixed[ti * ch..(ti + 1) * ch];
+                model.gdp_scan(m, row, &decay[ti * nh..], &beta[ti * nh * 3..], 1, &mut replay, None);
+                for hh in 0..nh {
+                    let q = &row[hh * dk..(hh + 1) * dk];
+                    let inv = (dk as f32).powf(-0.5) / (dot(q, q) + 1e-6).sqrt();
+                    let norm = q.iter().map(|&x| x * inv).collect::<Vec<_>>();
+                    for i in 0..dv {
+                        let start = (hh * dv + i) * dk;
+                        let value = dot(&replay[start..start + dk], &norm);
+                        assert_eq!(value.to_bits(), out[(hh * t + ti) * dv + i].to_bits());
+                    }
+                }
+            }
+            assert!(state.iter().zip(&replay).all(|(a, b)| a.to_bits() == b.to_bits()));
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     fn tiny_model(name: &str, over: Value) -> (std::path::PathBuf, Mistral5Config) {
