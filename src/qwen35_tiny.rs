@@ -1649,6 +1649,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn qwen4_stream_predictions_keep_the_exact_route() {
+        let _host = crate::gpu::cpu_scope(true);
+        let dir = crate::testdir::path("qwen4-stream-predictions");
+        super::write_qwen4(&dir, false).unwrap();
+        let files = ModelFiles::open(&dir, false).unwrap();
+        let cfg = QwenConfig::load(&dir).unwrap();
+        let mut model = QwenModel::load(cfg.clone(), &files, Quant::Bf16).unwrap();
+        let reference = QwenModel::load(cfg, &files, Quant::Bf16).unwrap();
+        let opts = crate::stream::StreamOptions {
+            predict_experts: true,
+            part_cache_bytes: Some(0),
+            ..Default::default()
+        };
+        let stream = crate::stream::attach_qwen(&mut model, None, &[&files], 0, opts).unwrap();
+        let (mut a, mut b) = (model.new_session(), reference.new_session());
+        let ids = toks(16, 11);
+        assert_eq!(model.forward(&mut a, &ids[..5]), reference.forward(&mut b, &ids[..5]));
+        for token in ids[5..].chunks(1) {
+            assert_eq!(model.forward(&mut a, token), reference.forward(&mut b, token));
+        }
+        assert!(stream.stats().parts > 0);
+        drop((model, reference, stream));
+        drop(files);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     /// The release layout of Qwen4 (`super::write_qwen4`: `qwen4_moe`, `model.language_model.`,
     /// the n-gram table in row shards with int64 hash constants, the fused QSA projection, MTP
     /// with `fc_embedding` / `fc_hidden`) loads as Qwen4-Exp. A prompt past the QSA budget (so

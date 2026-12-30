@@ -14,7 +14,7 @@ resident set plus the window and nothing else, so each pass reads exactly the st
 [Nemotron-H text models](nemotron.md#streaming-weights) also support explicit
 `--stream` on the CPU. This includes Nemotron-Labs Cascade 3 in BF16,
 supported GGUFs and copies made with `--save-quantized`. The model reads
-only the experts selected for the current pass.
+only the experts selected for the current pass unless prediction is enabled.
 
 Darwin details that decided the design (measured on an M5 Max): a clean file page only leaves
 the cache through `msync(MS_INVALIDATE)` (`madvise(MADV_DONTNEED / MADV_FREE)` leave it cached);
@@ -132,6 +132,19 @@ part, 1.1 GB, is resident and 78% of the requested experts come from the 4.1 GB 
 same tokens as without streaming. Guessing the next layer's experts from the residual stream
 (`--expert-predict`) hides part of the remaining stall (77% -> 44% of the time) but the wrong
 guesses read 27% more bytes, which the flash cannot afford: 6.9 tok/s, so it is off by default.
+
+**Prediction for Qwen4 and Nemotron-H.** On single-token CPU steps with
+`--expert-predict`, Qwen4 estimates its expert inputs from the residual
+streams before attention. Nemotron-H estimates the next router from the
+previous block's input. The reader tries the higher-scoring half of the
+estimate. Each forward pass still computes and uses the actual route.
+
+In two cold 48-token greedy completions per model, the reader's predictions
+were used 87% of the time on Qwen4 GSQ IQ2_S (224 MiB expert cache) and
+87% on Cascade 3 Q4 (420 MiB). Both matched the text with prediction off.
+Mean decode reads increased from 9.46 to 10.15 GB and from 22.25 to
+25.47 GB respectively. Decode times varied under load, with no consistent
+gain. Leave prediction off on bandwidth-limited storage.
 
 **Small expert caches.** Ordinarily the least recently used expert leaves
 first. If the layer's routed bytes multiplied by the number of MoE layers

@@ -161,6 +161,7 @@ mod tests {
                 let opts = StreamOptions {
                     resident_bytes: Some(0),
                     part_cache_bytes: Some(1 << 20),
+                    predict_experts: layout != 0,
                     ..Default::default()
                 };
                 let load = |q| NemotronModel::load_streamed(cfg.clone(), &files, q, opts.clone());

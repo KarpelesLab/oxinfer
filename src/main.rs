@@ -496,7 +496,7 @@ fn usage() -> ! {
          \x20                      while the expert cache has room, none once it is full)\n\
          \x20 --expert-cache-mb N  with --stream, page cache kept for recently used MoE experts (which\n\
          \x20                      are read on demand; default: what the budget leaves)\n\
-         \x20 --expert-predict     with --stream, read the next MoE layer's guessed experts ahead (Qwen)\n\
+         \x20 --expert-predict     with --stream, read predicted experts ahead (Qwen MoE, Nemotron-H, Mistral Large 4)\n\
          \x20 --cold-start         with --stream, drop the model's pages from the page cache first (default:\n\
          \x20                      use what an earlier run left cached, within the budget)\n\
          \x20 --no-stream          never stream, not even a Mistral Large 4 or Mistral 5 checkpoint larger\n\

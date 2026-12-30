@@ -210,7 +210,7 @@ pub struct EngineOptions {
     /// page-cache budget. Whether to stream is [`EngineOptions::stream_mode`]; these are the
     /// settings (with [`StreamMode::Auto`], setting them turns streaming on). Keys
     /// `cache_budget_gb`, `resident_mb`, `prefetch_mb`, `flash_mbps`, `expert_cache_mb`,
-    /// `expert_predict` (Qwen MoE, Mistral Large 4), `cold_start` (drop the model's pages from the page
+    /// `expert_predict` (Qwen MoE, Nemotron-H, Mistral Large 4), `cold_start` (drop the model's pages from the page
     /// cache before the first pass; default: keep what an earlier run left, within the budget).
     pub stream: Option<crate::stream::StreamOptions>,
     /// Whether the weights stream (see [`EngineOptions::stream`]): `auto` (default) streams when

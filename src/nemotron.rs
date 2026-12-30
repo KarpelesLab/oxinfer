@@ -1497,6 +1497,22 @@ impl<'a> NemotronModel<'a> {
         for (l, layer) in self.layers.iter().enumerate().take(upto).skip(from) {
             let _unit = crate::stream::enter(&self.stream, l);
             capture(l, &x);
+            // A Nemotron-H router consumes the residual after the preceding
+            // block. Use its input as an estimate while that block runs.
+            if t == 1
+                && l + 1 < upto
+                && let Some(stream) = &self.stream
+                && stream.options().predict_experts
+                && let Mixer::Moe(m) = &self.layers[l + 1].mixer
+            {
+                rmsnorm_f32w_rows(&x, h, &self.layers[l + 1].norm, eps, &mut hn);
+                let mut logits = vec![0.; m.up.len()];
+                crate::moe::router_logits(&m.router, &hn, h, 1, &mut logits);
+                let routes = route_sigmoid(&logits, &m.bias, c.num_experts_per_tok, c.routed_scaling_factor as f32);
+                // Read only the stronger half of the predicted routes.
+                let best = &routes[..routes.len().div_ceil(2)];
+                stream.prefetch_parts(l + 1, &best.iter().map(|r| r.0).collect::<Vec<_>>());
+            }
             rmsnorm_f32w_rows(&x, h, &layer.norm, eps, &mut hn);
             o.fill(0.0);
             let hook = iv.as_ref().and_then(|s| s.hook(l, start));

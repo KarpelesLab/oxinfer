@@ -1221,6 +1221,24 @@ impl<'a> QwenModel<'a> {
                 es.ple_rec = rec;
             }
         }
+        // Guess the current layer's experts before the attention pass.
+        // The FFN reads its own learned combination of all residual streams.
+        // The actual post-attention route always decides the output.
+        if t == 1
+            && let Some(stream) = &self.stream
+            && stream.options().predict_experts
+            && let crate::qwen::Ffn::Moe(m) = &layer.ffn
+            && m.lamq.is_none()
+        {
+            el.mlp_hc.mix(cfg, x, 1, &mut hn, &mut inj);
+            let mut scores = vec![0.; m.experts.n_experts()];
+            crate::moe::router_logits(&m.router, &hn, h, 1, &mut scores);
+            // The bottom half often changes after attention. Limit the
+            // extra I/O for wrong guesses to the most likely experts.
+            let routes = m.route(&scores);
+            let best = &routes[..routes.len().div_ceil(2)];
+            stream.prefetch_parts(l, &best.iter().map(|r| r.0).collect::<Vec<_>>());
+        }
         el.attn_hc.mix(cfg, x, t, &mut hn, &mut inj);
         match &layer.mixer {
             crate::qwen::Mixer::Lightning(_) | crate::qwen::Mixer::Conv(_) => unreachable!("Qwen4-Exp has no such layers"),
