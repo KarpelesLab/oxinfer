@@ -2486,6 +2486,8 @@ pub struct CudaBackend {
     index_off: std::sync::atomic::AtomicBool,
     /// bf16, q8, q4
     funcs: [*mut c_void; 3],
+    /// Corresponding GB10 kernels over 128 tokens with 64 and 128 outputs.
+    wide: [std::sync::OnceLock<Option<[usize; 2]>>; 3],
     /// GEMM over affine Q4 weights.
     func_q4a: *mut c_void,
     /// Implicit-GEMM convolutions, same order.
@@ -2650,6 +2652,7 @@ impl CudaBackend {
             chain: std::sync::OnceLock::new(),
             index_off: std::sync::atomic::AtomicBool::new(false),
             funcs,
+            wide: Default::default(),
             func_q4a,
             conv_funcs,
             aux_funcs,
@@ -4078,6 +4081,29 @@ impl CudaBackend {
         })
     }
 
+    /// Compile GB10 tiles only for formats used in this process. Affine
+    /// weights and failed module loads keep the original 64 x 64 kernels.
+    fn wide_tiles(&self, func: *mut c_void) -> Option<[usize; 2]> {
+        let index = self.funcs.iter().position(|&f| f == func)?;
+        *self.wide[index].get_or_init(|| {
+            let (format, tag) = [
+                ("BF16", "bf16-wide-fast-{sm}"),
+                ("Q8", "q8-wide-fast-{sm}"),
+                ("Q4", "q4-wide-fast-{sm}"),
+            ][index];
+            let tile = include_str!("cuda_wide.cu");
+            let src = format!("#define WIDE_{format}\n{CUDA_COMMON}{tile}");
+            let module = self
+                .cached_module(&src, tag, "cuda_wide.cu")
+                .inspect_err(|e| eprintln!("[cuda: using 64-row {format} tiles ({e})]"))
+                .ok()?;
+            Some([
+                self.module_kernel(module, "gemm_wide64")? as usize,
+                self.module_kernel(module, "gemm_wide128")? as usize,
+            ])
+        })
+    }
+
     /// Queues `y[t_pad][n_out] = x[t_pad][n_in] * W^T` (t_pad a multiple of TILE) with `func`
     /// (from `gemm_func`): the plain kernels take the first six parameters, the affine one all
     /// nine.
@@ -4097,6 +4123,23 @@ impl CudaBackend {
             &mut gpr as *mut u32 as *mut c_void,
             &mut gk as *mut u32 as *mut c_void,
         ];
+        if self.integrated
+            && self.sm == (12, 1)
+            && t_pad.is_multiple_of(128)
+            && p_w.is_multiple_of(16)
+            && n_out / TILE <= GRID_Y_MAX
+            && let Some([skinny, wide]) = self.wide_tiles(func)
+        {
+            // Keep enough blocks for the 48 SMs of a GB10. The 128-output
+            // tile can run two blocks per SM before its registers run out.
+            let blocks = t_pad / 128;
+            let (f, cols) = if n_out.is_multiple_of(128) && blocks * (n_out / 128) >= 96 {
+                (wide, 128)
+            } else {
+                (skinny, 64)
+            };
+            return self.launch(f as *mut c_void, (blocks as u32, (n_out / cols) as u32), 256, &mut params);
+        }
         self.launch(func, ((n_out / TILE) as u32, (t_pad / TILE) as u32), 256, &mut params)
     }
 
@@ -5634,32 +5677,31 @@ impl Backend for CudaBackend {
             }
         }
         let t1 = Instant::now();
-        let mut y_off = 0usize;
-        for j in jobs.iter_mut() {
-            let cw = &j.dev.downcast_ref::<CudaWeightBox>().unwrap().0;
-            let y = if direct {
-                j.y.as_mut_ptr() as u64
-            } else {
-                st.y + (y_off * 4) as u64
-            };
-            let ok = match Wg::of(cw) {
-                // GGUF rows: the tensor-core GEMM over the stored blocks.
-                Some((k, w)) => self.gemm_gg(k, w, st.x, n_in, y, j.n_out, t, 0),
-                None => match self.gemm_func(&j.w) {
-                    Some(func) => self.gemm(func, cw, st.x, y, j.n_out, n_in, t_pad),
-                    None => false,
-                },
-            };
-            if !ok {
-                // An earlier job may still be writing the caller's slice.
-                if direct {
-                    unsafe { self.cu.cuCtxSynchronize() };
-                }
-                return false;
+        // A later job can load a new kernel module while an earlier
+        // product is writing the caller's pages. Wait even on unwind.
+        let submitted = self.with_device_work(|| {
+            let mut y_off = 0usize;
+            for j in jobs.iter_mut() {
+                let cw = &j.dev.downcast_ref::<CudaWeightBox>().unwrap().0;
+                let y = if direct {
+                    j.y.as_mut_ptr() as u64
+                } else {
+                    st.y + (y_off * 4) as u64
+                };
+                let ok = match Wg::of(cw) {
+                    // GGUF rows: the tensor-core GEMM over the stored blocks.
+                    Some((k, w)) => self.gemm_gg(k, w, st.x, n_in, y, j.n_out, t, 0),
+                    None => match self.gemm_func(&j.w) {
+                        Some(func) => self.gemm(func, cw, st.x, y, j.n_out, n_in, t_pad),
+                        None => false,
+                    },
+                };
+                ok.then_some(())?;
+                y_off += t_pad * j.n_out;
             }
-            y_off += t_pad * j.n_out;
-        }
-        if unsafe { self.cu.cuCtxSynchronize() } != 0 {
+            Some(())
+        });
+        if submitted.is_none() {
             return false;
         }
         let t2 = Instant::now();
@@ -6949,6 +6991,34 @@ mod tests {
         assert_eq!(run(rows, 1), full);
         assert!(be.staging.lock().unwrap().y_cap > 0);
         assert_eq!(run(rows - 1, 0), full[..(rows - 1) * no]);
+    }
+
+    #[test]
+    fn wide_prompt_tiles_match_the_narrow_kernels() {
+        let Some(be) = backend() else { return };
+        let mut seed = 13;
+        for (t, ni, no) in [(128, 32, 192), (128, 256, 3072), (512, 224, 3072), (512, 128, 4096)] {
+            let w = bf16(ni * no, &mut seed);
+            let x = input(t + 1, ni, &mut seed);
+            let (q8, q4) = (quantize_bf16(&w, no, ni), quantize_q4(&w, no, ni));
+            for format in [WeightRef::Bf16(&w), WeightRef::Q8(&q8), WeightRef::Q4(&q4)] {
+                let run = |rows| run_matmul(&be, &format, no, ni, &x, rows);
+                // One extra row pads the pass to 64 modulo 128 and forces
+                // the original kernel. One fewer also exercises staging.
+                let original = run(t + 1);
+                for rows in [t - 1, t] {
+                    let wide = run(rows);
+                    assert!(wide.iter().zip(&original).all(|(a, b)| a.to_bits() == b.to_bits()));
+                }
+            }
+        }
+        for module in &be.wide {
+            if be.integrated && be.sm == (12, 1) {
+                assert!(matches!(module.get(), Some(Some(_))));
+            } else {
+                assert!(module.get().is_none());
+            }
+        }
     }
 
     /// Several outputs per input in one submission, of different widths and formats, then a bigger

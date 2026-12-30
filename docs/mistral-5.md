@@ -1181,6 +1181,29 @@ showed little change in prompt rate (35.6 to 35.5 tokens/s). Every hidden
 row, final indexer selection and logit matched byte for byte across builds
 at each length. The generated logits also matched on replay after rewind.
 
+#### Wider dense products on the GB10
+
+Native BF16, Q8 and symmetric Q4 prompt products reuse each weight across
+128 tokens. Blocks cover 64 or 128 outputs, with the smaller tile used to
+keep enough blocks in flight on narrower matrices. Threads unpack aligned
+groups of eight weights and accumulate in the original order. Each format
+compiles on first use. Other GPUs, affine Q4, incompatible shapes and
+failed module loads retain the original 64-row kernels.
+
+On the same Nano benchmark, the following rates are medians in tokens/s
+for three 4,096-token prompts per build in alternating order. The chunk
+size was 1,024. Each process used warm files and compiled kernels.
+
+| Trunk | Original 64-row tiles | Wider tiles |
+|---|---:|---:|
+| BF16 as stored | 386.3 | 438.2 |
+| `--quant q8` | 391.4 | 440.6 |
+| `--quant q4` | 384.9 | 453.7 |
+
+Within each format the builds produced identical hidden rows, final
+selections and logits after 511 and 4,096 prompt tokens. The 16 steps
+after the longer prompt also matched on replay.
+
 #### Quantizing the trunk
 
 With Nano's MXFP4 experts still in place, the same 4,096-token benchmark
