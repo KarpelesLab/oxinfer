@@ -113,6 +113,32 @@ seven-token prompt, the streamed run above peaked at 6,077 MiB.
 The cache budget controls the weight reader and excludes other memory
 such as session state.
 
+#### Streaming on discrete CUDA cards
+
+```sh
+oxinfer --model glimmer-mapped --device cuda --stream --cache-budget-gb 6 \
+  --prefetch-mb 512 --stream-threads 6 --threads 12 --stream-trace \
+  --no-draft -p "Why is the sky blue?"
+```
+
+The first pass uploads the layers that fit in available device memory.
+The card keeps independent copies of the final layers and the output
+projection. On a split, the CPU runs the first layers, so the file cache
+gives those layers priority. The cache budget applies to host pages.
+The initial streaming summary counts all nonresident file units, including
+those uploaded once. Use `--stream-trace` to see actual reads per forward.
+`OXINFER_STREAM_GPU=0` disables device decode plans for streamed models.
+
+On a shared Linux machine with a 16 GB RTX 5080 and 13.5 GiB available,
+the automatic split kept 45 of 52 layers on the card. A separate comparison
+fixed the split at 38 GPU layers with `OXINFER_GPU_SPLIT=38`, FP32 KV caches
+and `OXINFER_CUDA_PREFILL_PLANES=3`. After the first 48 tokens of
+`tools/bench/corpus.txt` and each of six teacher-forced steps, all 202,048
+logits matched the same split under `--mmap` byte for byte. Peak process
+RSS was 6,572 MiB with the 6 GB cache and 14,525 MiB with `--mmap`.
+Giving the first layers priority reduced the reader's traffic over those
+six steps from 14.30 GB to 0.27 GB.
+
 ## Chat format
 
 The release's `chat_template.jinja`, written out in `chat::GlimmerChat`:

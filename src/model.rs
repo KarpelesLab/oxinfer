@@ -1575,7 +1575,8 @@ fn linear_multi_base(jobs: &mut [(&Lin, usize, &mut [f32])], n_in: usize, x: &[f
 /// kernels, whatever their size (see [`crate::gpu::Backend::matvec_rows`]): each job is `(W,
 /// up, n_out, y)`, `y = W x`, or with `up` (same shape and format) `y = silu(W x) * (up x)`.
 /// Returns false, with nothing written, when there is no accelerator or it cannot take every job
-/// (the caller then runs them on the CPU). Streamed weights get device state for this call only.
+/// (the caller then runs them on the CPU). For a streamed weight without a
+/// persistent copy on the card, device state lasts for this call only.
 pub(crate) fn linear_rows_device(jobs: &mut [(&Lin, Option<&Lin>, usize, &mut [f32])], n_in: usize, x: &[f32], t: usize) -> bool {
     let Some(be) = crate::gpu::active() else {
         return false;
@@ -1586,12 +1587,16 @@ pub(crate) fn linear_rows_device(jobs: &mut [(&Lin, Option<&Lin>, usize, &mut [f
     {
         return false;
     }
-    // Device state: kept by the layer, or made for this call (transient weights).
+    // A streamed Glimmer head can already have a device copy from the
+    // decode plan, independent of the streamer's mapped pages.
+    fn needs_upload(w: &Lin) -> bool {
+        w.is_transient() && w.resident_bytes() == 0
+    }
     let owned: Vec<[Option<crate::gpu::DeviceWeight>; 2]> = jobs
         .iter()
         .map(|(l, u, n, _)| {
             let own = |w: &Lin| {
-                if w.is_transient() && w.fold.is_none() {
+                if needs_upload(w) && w.fold.is_none() {
                     be.upload(&w.as_ref(), *n, n_in)
                 } else {
                     None
@@ -1603,7 +1608,7 @@ pub(crate) fn linear_rows_device(jobs: &mut [(&Lin, Option<&Lin>, usize, &mut [f
     fn dev<'d>(w: &'d Lin, own: &'d Option<crate::gpu::DeviceWeight>, n: usize, n_in: usize) -> Option<&'d crate::gpu::DeviceWeight> {
         match own {
             Some(d) => Some(d),
-            None if w.is_transient() => None,
+            None if needs_upload(w) => None,
             None => w.device_weight(n, n_in),
         }
     }
@@ -3558,8 +3563,9 @@ impl<'a> Model<'a> {
             .collect()
     }
 
-    /// Marks the weights of the units with `streamed[i]` set as streamed: no accelerator state
-    /// is kept for them between calls (see `Lin::set_transient_device`). Routed experts are read
+    /// Marks the weights of units with `streamed[i]` set as streamed. Accelerator
+    /// mappings last for one call (see `Lin::set_transient_device`). A discrete CUDA
+    /// plan can retain independent copies of Glimmer weights. Routed experts are read
     /// on demand whatever their layer, so they never keep device state.
     pub fn mark_streamed(&self, streamed: &[bool]) {
         for (lins, &s) in self.unit_lins().iter().zip(streamed) {
@@ -3733,11 +3739,11 @@ impl<'a> Model<'a> {
         self.softcap(logits)
     }
 
-    /// [`Self::logits`] of a few rows (1 to 4) on the accelerator's matrix-vector kernels when
-    /// one is active and the weights do not stream: a prompt's last row, whose head on the CPU
-    /// took longer than the device's (the GPU decode steps' heads round the same way).
+    /// [`Self::logits`] on the accelerator's matrix-vector kernels for up to
+    /// four rows, including a streamed head the split already holds on the card.
     pub fn logits_device(&self, hidden: &[f32], t: usize) -> Vec<f32> {
-        if self.stream.is_none() && t <= 4 {
+        let copied = self.stream_copies() && self.gpu_decode_on() && self.head.resident_bytes() != 0;
+        if (self.stream.is_none() || copied) && t <= 4 {
             let _timer = prof::start(Cat::Head);
             let (v, h) = (self.cfg.vocab_size, self.cfg.hidden_size);
             let mut logits = vec![0f32; t * v];

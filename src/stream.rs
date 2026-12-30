@@ -921,6 +921,10 @@ impl Streamer {
     /// Starts streaming `units` (in execution order) of models whose weights borrow `files`
     /// (all of them memory-mapped).
     pub fn new(files: &[&ModelFiles], units: Vec<UnitSpec>, opts: StreamOptions) -> Result<Arc<Self>> {
+        Self::with_residency(files, units, opts, false)
+    }
+
+    fn with_residency(files: &[&ModelFiles], units: Vec<UnitSpec>, opts: StreamOptions, front: bool) -> Result<Arc<Self>> {
         let t0 = Instant::now();
         let page = sys::page_size();
         let mut maps = Vec::new();
@@ -1012,7 +1016,12 @@ impl Streamer {
                 .resident_bytes
                 .unwrap_or_else(|| opts.cache_budget.unwrap().saturating_sub(opts.prefetch_bytes));
             let mut used = 0;
-            for i in choose_resident(&units, &built, budget) {
+            let order = if front {
+                choose_front(&built, budget)
+            } else {
+                choose_resident(&units, &built, budget)
+            };
+            for i in order {
                 built[i].resident = true;
                 used += built[i].bytes;
             }
@@ -1490,6 +1499,20 @@ impl Drop for Streamer {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+/// A split on a discrete card keeps the final layers in device memory.
+/// Keep the first layers in the host's file cache instead of spreading its
+/// budget over weights that will only be read during the initial upload.
+fn choose_front(units: &[Unit], mut left: u64) -> Vec<usize> {
+    let mut chosen = Vec::new();
+    for (i, u) in units.iter().enumerate() {
+        if u.bytes > 0 && u.bytes <= left {
+            left -= u.bytes;
+            chosen.push(i);
+        }
+    }
+    chosen
 }
 
 /// The resident set within `budget` bytes: units used several times per round first (most used
@@ -2464,7 +2487,8 @@ pub fn attach_qwen(
 /// projection (E2B / E4B), the layers (MoE experts read on demand), the LM head.
 /// Detach (`set_stream(None)`) or drop the model before dropping `files`.
 pub fn attach_gemma(model: &mut crate::model::Model<'_>, files: &ModelFiles, opts: StreamOptions) -> Result<Arc<Streamer>> {
-    let s = Streamer::new(&[files], model.stream_units(), opts)?;
+    let front = model.can_copy_stream() && crate::gpu::stream_decode_enabled();
+    let s = Streamer::with_residency(&[files], model.stream_units(), opts, front)?;
     let streamed: Vec<bool> = s.plan().units.iter().map(|u| !u.2).collect();
     model.mark_streamed(&streamed);
     model.set_stream(Some(StreamHook::new(s.clone(), 0)));
@@ -3243,6 +3267,14 @@ mod tests {
         drop(s);
         drop(files);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_model_keeps_the_first_layers_that_fit() {
+        let units = [unit(8), unit(7), unit(12), unit(6)];
+        assert!(choose_front(&units, 0).is_empty());
+        assert_eq!(choose_front(&units, 21), [0, 1, 3]);
+        assert_eq!(choose_front(&units, 27), [0, 1, 2]);
     }
 
     #[test]
