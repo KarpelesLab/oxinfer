@@ -1881,18 +1881,20 @@ fn index_select_device(q: &[f32], w: &[f32], keys: &[f32], d: usize, ni: usize, 
     }
     let be = crate::gpu::active()?;
     let mut sel: Vec<Vec<u32>> = vec![Vec::new(); n];
-    let mut buf: Vec<f32> = Vec::new();
+    // Each group can be a little wider than the previous one. Size
+    // once for the largest score buffer, so growing a group never
+    // reallocates or copies scores that have already been selected.
+    let max = counts.iter().copied().max()?;
+    let capacity = n.saturating_mul(max).min(8 << 20).max(max);
+    let mut buf = vec![0.0; capacity];
     let mut r0 = 0;
     while r0 < n {
-        // (Counts ascend with the rows of a pass: the last row of a group has the most.)
+        // Counts ascend in a prompt, but a batch can be in any order.
         let mut r1 = r0 + 1;
-        let stride = |r1: usize| counts[r0..r1].iter().copied().max().unwrap_or(0);
-        while r1 < n && (r1 + 1 - r0) * stride(r1 + 1) <= 8 << 20 {
+        let mut st = counts[r0];
+        while r1 < n && (r1 + 1 - r0) * st.max(counts[r1]) <= capacity {
+            st = st.max(counts[r1]);
             r1 += 1;
-        }
-        let st = stride(r1);
-        if buf.len() < (r1 - r0) * st {
-            buf.resize((r1 - r0) * st, 0.0);
         }
         let out = &mut buf[..(r1 - r0) * st];
         if !be.index_scores(

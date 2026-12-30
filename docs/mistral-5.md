@@ -728,6 +728,22 @@ won at 16,384 positions (18.2 ms against 21.5). CUDA won at 65,536 (35.5 ms agai
 and 131,072 (55.1 ms against 140.0). With eight heads CUDA won at all three lengths.
 The faster choice depends on both the context length and the number of heads.
 
+On December 30, a further change sized the score buffer once per call and let the
+thread pool fault its pages before the device writes them. The previous code grew
+the buffer as each group reached more positions. On a DGX Spark (GB10, 20 CPU
+threads, `ci` profile), median times in milliseconds for scoring and selecting
+512 queries across five runs were as follows. All positions selected by CUDA
+matched those selected by the CPU, including the single-query cases.
+
+| Heads | Context | CPU | CUDA before | CUDA after |
+|---|---:|---:|---:|---:|
+| 4 | 16,384 | 17.7 | 20.0 | 8.6 |
+| 4 | 65,536 | 70.1 | 34.0 | 22.3 |
+| 4 | 131,072 | 134.9 | 53.7 | 41.5 |
+| 8 | 16,384 | 34.6 | 23.3 | 11.8 |
+| 8 | 65,536 | 130.8 | 48.4 | 36.6 |
+| 8 | 131,072 | 257.9 | 82.2 | 69.9 |
+
 ## On a Mac (Metal)
 
 Measured on a Mac Studio M3 Ultra (32 cores, 96 GiB, macOS 27.2), release build. Until

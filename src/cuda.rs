@@ -2183,6 +2183,11 @@ fn touch_pages_mut(dst: &mut [f32]) {
             unsafe { std::ptr::write_volatile(p, std::ptr::read_volatile(p)) };
         }
     });
+    // An unaligned range may end on a page the loop did not visit.
+    if let Some(last) = dst.last_mut() {
+        // SAFETY: inside `dst` and the workers have returned.
+        unsafe { std::ptr::write_volatile(last, std::ptr::read_volatile(last)) };
+    }
 }
 
 /// The same as [`touch_pages_mut`] before a download by an engine with driver bindings of its own
@@ -5530,15 +5535,9 @@ impl Backend for CudaBackend {
         }
         let Some(f) = self.index_kernel() else { return false };
         let counts32: Vec<u32> = counts.iter().map(|&c| c as u32).collect();
-        // (Every page of the result the host's own before the device writes it.)
-        let ps = page_size() / 4;
-        for r in 0..n {
-            let row = &mut out[r * stride..r * stride + counts[r]];
-            for i in (0..row.len()).step_by(ps.max(1)).chain(row.len().checked_sub(1)) {
-                // SAFETY: inside `row`, held exclusively.
-                unsafe { std::ptr::write_volatile(&mut row[i], 0.0) };
-            }
-        }
+        // Fault the output in parallel on long prompts. Arbitrary stride
+        // padding and the last partial page must keep their previous bytes.
+        touch_pages_mut(&mut out[..(n - 1) * stride + counts[n - 1]]);
         let (qp, wp, kp, op, cp) = (
             q.as_ptr() as u64,
             w.as_ptr() as u64,
@@ -5582,7 +5581,10 @@ impl Backend for CudaBackend {
             }
             o
         };
-        for r in [0, n - 1] {
+        // A positive maximum above guarantees at least one nonempty row.
+        let first = counts.iter().position(|&c| c > 0).unwrap();
+        let last = counts.iter().rposition(|&c| c > 0).unwrap();
+        for r in [first, last] {
             let c = counts[r];
             for p in [0, c / 3, c / 2 + 1, c - 1] {
                 let p = p.min(c - 1);
@@ -7383,6 +7385,7 @@ mod tests {
         let mut seed = 41;
         for (d, ni, positions, counts) in [
             (128usize, 4usize, 3000usize, vec![3000usize]),
+            (128, 4, 4096, vec![0, 100, 4096, 1, 0]),
             (128, 4, 700, (0..21).map(|r| 100 + 30 * r).collect::<Vec<_>>()),
             (128, 8, 4097, (0..33).map(|r| 4097 - 17 * r).collect::<Vec<_>>()),
             (20, 3, 1000, vec![1, 33, 1000, 32, 999, 64, 7, 500, 31]),
