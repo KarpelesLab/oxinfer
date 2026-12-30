@@ -8820,6 +8820,48 @@ EXPAND=1 GEMMS=f32,int8 target/ci/examples/gemm_bench Q5_1,Q4_1,MXFP4,NVFP4 1 20
 EXPAND=1 GEMMS=f32,int8 target/ci/examples/gemm_bench OXQ8,OXQ4,MLX4 1 1024 2048 16
 ```
 
+#### CPU prompt tiles on x86-64 (December 31)
+
+AVX-512F can look up 16 packed four-bit codes directly as floats.
+Q5 adds 16 where the high bit is set, then applies the scale. Affine
+Q4 uses a fixed stride for groups of 32, 64 or 128 weights on both
+AVX2 and AVX-512F. BF16 widens at the available vector width. These
+changes preserve the order of the arithmetic.
+
+These are separate measurements on a shared Threadripper 9970X with
+AVX-512 enabled, using synthetic 1024 × 2048 matrices. Lower expansion
+time and higher product throughput are better. Each product entry
+compares the median of six runs per build across three pinned cores.
+Each run recorded the best single-thread CPU time of six passes in
+`gemm_bench` or seven passes through `kernels::matmul` for BF16.
+Expansion uses the median of 48 runs per build across the eight token
+counts tested. The stock example uses wall time, which also includes
+time waiting for the CPU.
+
+| Format | Expansion, ns per 256 weights | 16 tokens, GOP/s | 64 tokens, GOP/s |
+|---|---:|---:|---:|
+| BF16 | — | 127.7 → 146.9 | 199.3 → 203.9 |
+| OXQ4 | 14.8 → 12.8 | 146.7 → 166.4 | 214.7 → 209.3 |
+| MLX4 | 21.5 → 15.8 | 140.9 → 157.2 | 208.7 → 213.2 |
+| Q4_0 | 25.2 → 16.4 | 130.4 → 151.3 | 193.6 → 217.2 |
+| Q4_1 | 30.1 → 17.1 | 119.7 → 148.0 | 174.4 → 221.3 |
+| Q5_0 | 29.1 → 20.0 | 108.8 → 142.4 | 178.7 → 207.3 |
+| Q5_1 | 32.1 → 19.6 | 108.5 → 149.8 | 175.9 → 214.9 |
+| IQ4_NL | 26.3 → 16.2 | 123.2 → 146.6 | 182.8 → 213.2 |
+
+On the mapped Qwen4 MLX checkpoint, the logits at every prompt position
+and four greedy steps matched byte for byte with chunks of 4, 32 and
+55 tokens. The 32-token comparison also passed with `OXINFER_SIMD=avx2`.
+
+The float prompt product can also reuse tiles of scaled weights and
+LookAtMyQuant codes. To measure these alongside the Q4 and Q5 formats,
+use the build above. The last argument is the token count.
+
+```sh
+EXPAND=1 ROUNDS=6 GEMMS=f32 target/ci/examples/gemm_bench OXQ4,MLX4,Q4_0,Q4_1,Q5_0,Q5_1,IQ4_NL 1 1024 2048 16
+EXPAND=1 ROUNDS=6 GEMMS=f32 target/ci/examples/gemm_bench LM5,RTR3,NVFP4_SCALED,I8,FP8,MXFP8 1 1024 2048 128
+```
+
 #### Packed MLX table rows and dense expansion (December 30)
 
 [MLX affine checkpoints](weights.md#mlx-checkpoints) can mix bit widths.
