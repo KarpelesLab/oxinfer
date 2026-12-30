@@ -860,24 +860,11 @@ impl<'a> Experts<'a> {
         ok.then_some(batch)
     }
 
-    /// The down projections of [`Experts::forward_batched`]'s fused path: `aq` holds every
-    /// expert's activations (its tokens' rows, experts in the order of `used`, then the shared
-    /// expert's `t` rows if there is one), quantized.
-    #[allow(clippy::too_many_arguments)]
-    fn down_batched(&self, aq: &crate::quant::QAct, batch: &ExpertRows, t: usize, h: usize, y: &mut [f32], shared: Option<&Shared>) {
+    /// The fused gate/up stage filled the down projections' inputs directly,
+    /// in expert order followed by the shared expert, if any.
+    fn down_batched(&self, xs: &[crate::quant::QAct], batch: &ExpertRows, t: usize, h: usize, y: &mut [f32], shared: Option<&Shared>) {
         let (used, toks) = (&batch.used, &batch.tokens);
-        let mut row = 0;
-        let mut xs: Vec<crate::quant::QAct> = toks
-            .iter()
-            .map(|tk| {
-                let g = aq.gather_range(row..row + tk.len());
-                row += tk.len();
-                g
-            })
-            .collect();
-        if shared.is_some() {
-            xs.push(aq.gather_range(row..row + t));
-        }
+        debug_assert_eq!(xs.len(), used.len() + usize::from(shared.is_some()));
         let mut outs: Vec<Vec<f32>> = toks.iter().map(|tk| vec![0f32; tk.len() * h]).collect();
         let mut jobs: Vec<(&Lin, usize, &mut [f32])> = used
             .iter()
@@ -889,7 +876,7 @@ impl<'a> Experts<'a> {
         if let Some(s) = shared {
             jobs.push((s.down, used.len(), &mut *y));
         }
-        crate::model::linear_batch_q(&xs, &mut jobs);
+        crate::model::linear_batch_q(xs, &mut jobs);
         drop(jobs);
         if let Some(s) = shared {
             s.apply_scale(t, h, y);
@@ -1526,9 +1513,12 @@ mod tests {
     fn batched_experts_match_one_at_a_time() {
         let _guard = BATCHED.lock().unwrap_or_else(|p| p.into_inner());
         crate::pool::init(3);
-        let (ne, k, mi, h) = (6usize, 3usize, 96usize, 256usize);
+        let (ne, k, h) = (6usize, 3usize, 256usize);
         let mut seed = 5u64;
-        for fmt in 0..3 {
+        for fmt in 0..4 {
+            // Per-256 inputs and residual planes for several independent down jobs.
+            let mi = if fmt == 3 { 256 } else { 96 };
+            let _planes = (fmt == 3).then(|| crate::quant::act_planes_scope(crate::quant::ActPlanes::all(3)));
             for fused in [false, true] {
                 let mut lin = |n_out: usize, n_in: usize| -> Lin<'static> {
                     let w: Vec<f32> = (0..n_out * n_in).map(|_| lcg(&mut seed)).collect();
@@ -1537,8 +1527,9 @@ mod tests {
                         1 => Lin::q4(crate::quant::quantize_q4_f32(&w, n_out, n_in)),
                         _ => {
                             let mut s = seed;
-                            let b = random_blocks(GgmlType::Q8_0, n_out * n_in / 32, &mut s);
-                            Lin::gguf(GgufMatrix::from_bytes(GgmlType::Q8_0, &b, n_out, n_in).unwrap())
+                            let kind = if fmt == 3 { GgmlType::Q4_K } else { GgmlType::Q8_0 };
+                            let b = random_blocks(kind, n_out * n_in / kind.block_size(), &mut s);
+                            Lin::gguf(GgufMatrix::from_bytes(kind, &b, n_out, n_in).unwrap())
                         }
                     }
                 };

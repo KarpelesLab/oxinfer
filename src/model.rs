@@ -1886,8 +1886,8 @@ pub(crate) fn linear_glu_q(
 /// Several gated projections and plain matmuls in one parallel region on the CPU decode kernels
 /// ([`crate::kernels::matmul_quant_glu_batch`]): `glu` lists `(gate, g0, up, u0, x)`, rows
 /// `g0..g0 + inter` of `gate` and `u0..u0 + inter` of `up` against `xs[x]`; `plain` jobs are as
-/// [`linear_batch_q`]'s. Returns the activations quantized for the down projections (each job's
-/// rows in order), or None, with nothing done, unless every matrix has the same storage and
+/// [`linear_batch_q`]'s. Returns the activations quantized for the down projections (one input
+/// per gated job in order), or None, with nothing done, unless every matrix has the same storage and
 /// passes [`cpu_decode_kernels`] and none has an active LoRA.
 #[allow(clippy::type_complexity)]
 pub(crate) fn linear_glu_batch_q(
@@ -1897,7 +1897,7 @@ pub(crate) fn linear_glu_batch_q(
     act: crate::moe::Act,
     plain: &mut [(&Lin, usize, &mut [f32])],
     side: Option<(usize, &(dyn Fn(usize) + Sync))>,
-) -> Option<crate::quant::QAct> {
+) -> Option<Vec<crate::quant::QAct>> {
     use crate::kernels::GluJob;
     if !crate::kernels::glu_fused() || !inter.is_multiple_of(crate::quant::QBLOCK) {
         return None;
@@ -4285,9 +4285,9 @@ impl<'a> Model<'a> {
                 &mut [],
                 Some((t * ne / crate::moe::ROUTER_CHUNK, &side)),
             ) {
-                Some(xa) => {
+                Some(mut xs) => {
                     routes_pre = Some(m.routes(&logits));
-                    Some(xa)
+                    xs.pop()
                 }
                 None => linear_glu_q(&layer.gate, &layer.up, inter, h, &hn, t, gelu),
             }

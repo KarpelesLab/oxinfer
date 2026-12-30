@@ -3697,8 +3697,8 @@ pub(crate) struct GluJob<'m, M> {
 /// [`matmul_quant_glu`] for several gated projections with their own (quantized) inputs, and the
 /// plain matmuls `plain` (as [`matmul_quant_batch`] runs them), all in one parallel region: a
 /// mixture of experts' gate / up projections, activation and quantization for its down
-/// projections (and, beside them, a matmul that does not depend on them). The result has the
-/// rows of every job in order (`xs[job.x].t` rows each), each the same as quantizing the
+/// projections (and, beside them, a matmul that does not depend on them). Return one input
+/// per gated job in order (`xs[job.x].t` rows each), each the same as quantizing the
 /// activation of [`matmul_quant_batch`]'s gate and up rows: the same kernels' rows, elementwise
 /// activation, per-block quantization. `inter` is a multiple of 32; no matrix is float-stored and
 /// no input has more than [`decode_max_tokens`] rows. `side`: `(n, f)`, `f(i)` for `i < n` run in
@@ -3710,7 +3710,7 @@ pub(crate) fn matmul_quant_glu_batch<M: QMat>(
     act: &(dyn Fn(&mut [f32], &mut [f32]) + Sync),
     plain: &mut [(&M, usize, &mut [f32])],
     side: Option<(usize, &(dyn Fn(usize) + Sync))>,
-) -> QAct {
+) -> Vec<QAct> {
     assert!(inter.is_multiple_of(QBLOCK));
     let decode_max = decode_max_tokens();
     let _timer = prof::start(Cat::Matmul);
@@ -3768,10 +3768,17 @@ pub(crate) fn matmul_quant_glu_batch<M: QMat>(
             (gp, if u.is_empty() { gp } else { SendPtr(u.as_mut_ptr()) })
         })
         .collect();
-    let fill = crate::quant::QActFill::new(rows, inter, crate::quant::act_planes(crate::quant::ActUse::ExpertDown));
+    // Write directly into the activations for each down projection. This avoids a
+    // second allocation and copy of all rows, their scales, sums and residual planes.
+    let np = crate::quant::act_planes(crate::quant::ActUse::ExpertDown);
+    let fills: Vec<_> = glu.iter().map(|j| crate::quant::QActFill::new(xs[j.x].t, inter, np)).collect();
     use crate::quant::QK8K;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let done: Vec<AtomicUsize> = (0..if fill.has_k() { rows * inter / QK8K } else { 0 })
+    let done: Vec<AtomicUsize> = (0..if fills.iter().any(crate::quant::QActFill::has_k) {
+        rows * inter / QK8K
+    } else {
+        0
+    })
         .map(|_| AtomicUsize::new(0))
         .collect();
     // Tasks: (job, r0, r1), gated jobs first (job < glu.len()), then the plain ones.
@@ -3845,6 +3852,7 @@ pub(crate) fn matmul_quant_glu_batch<M: QMat>(
             return;
         }
         let job = &glu[j];
+        let fill = &fills[j];
         let xa = &xs[job.x];
         let (gp, up_) = ptrs[j];
         let (gn, un) = (job.gate.n_out(), job.up.n_out());
@@ -3861,14 +3869,14 @@ pub(crate) fn matmul_quant_glu_batch<M: QMat>(
                 let gs = std::slice::from_raw_parts_mut(gp.get().add(c * gn + job.g0 + r0), r1 - r0);
                 let us = std::slice::from_raw_parts_mut(up_.get().add(c * un + job.u0 + r0), r1 - r0);
                 act(gs, us);
-                let row = row0[j] + c;
-                fill.fill(row, r0, gs);
+                fill.fill(c, r0, gs);
                 if fill.has_k() {
+                    let row = row0[j] + c;
                     for kb in r0 / QK8K..r1.div_ceil(QK8K) {
                         let n = r1.min((kb + 1) * QK8K) - r0.max(kb * QK8K);
                         if done[row * inter / QK8K + kb].fetch_add(n, Ordering::AcqRel) + n == QK8K {
                             let blk = std::slice::from_raw_parts(gp.get().add(c * gn + job.g0 + kb * QK8K), QK8K);
-                            fill.fill_k(row, kb * QK8K, blk);
+                            fill.fill_k(c, kb * QK8K, blk);
                         }
                     }
                 }
@@ -3881,7 +3889,7 @@ pub(crate) fn matmul_quant_glu_batch<M: QMat>(
             recycle(u);
         }
     }
-    fill.finish()
+    fills.into_iter().map(crate::quant::QActFill::finish).collect()
 }
 
 /// Tuning of the cache-blocked AVX-512 prefill GEMM ([`gemm_blocked`]): columns per block
