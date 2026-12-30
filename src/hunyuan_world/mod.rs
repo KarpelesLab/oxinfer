@@ -5,6 +5,7 @@
 
 pub mod depth;
 pub mod mesh;
+pub mod moge;
 pub mod scene;
 pub mod segment;
 
