@@ -501,9 +501,9 @@ submits one chunk at a time and includes file writes in the reported rate.
 
 ## Steps on a CUDA device
 
-There is still no device decode plan for this family (no kernel of its recurrence or its
-wide residual). What a CUDA device takes since December 19 is the steps' matrix products,
-which are nearly all of a step's time:
+A step still uses the host recurrence and wide residual. Since December 19 a CUDA
+device has handled the matrix products that account for most of the time in a
+step. The prompt kernels described below also cover the GDP scan and attention.
 
 - **The trunk.** The matrices of a one-token step, and of the short passes computed as steps
   (up to 7 tokens: a drafting round, what is left of a prompt after a reused prefix, several
@@ -752,9 +752,12 @@ past 65,536:
   | 8 | 65,536 | 0.573 → 0.243 | 66.87 → 59.00 |
   | 8 | 131,072 | 0.654 → 0.463 | 131.64 → 111.20 |
 
-- **CUDA indexer scoring** is available with `OXINFER_MISTRAL5_DEVICE_INDEX=1` on a
-  GPU that can read the host's pages directly. The CPU is still the default. On Nano's
-  65,536-token prompt the first CUDA kernel gave 78.2 tok/s against 81.0 and 81.7 with
+- **CUDA indexer scoring** runs by default on a GPU that can read the host's
+  pages directly, for at least 32 queries and 4,194,304 products in the group.
+  `OXINFER_MISTRAL5_DEVICE_INDEX=0` keeps scoring on the CPU. A value of `1`
+  lets the device score shorter groups too, subject to the same product floor.
+  On Nano's 65,536-token prompt the first CUDA kernel gave 78.2 tok/s against
+  81.0 and 81.7 with
   CPU scoring, with identical logits and chosen positions. At a key width of 128, every
   thread in a warp read the same shared-memory bank. The kernel now spreads those reads
   over all 32 banks and schedules adjacent blocks to reuse the same keys. It keeps the
@@ -797,8 +800,7 @@ A tiny generated checkpoint with four 128-wide indexer heads and `topk=2048` rea
 65,536-token prompt in 512-token chunks in 5.29 to 5.44 seconds with CUDA scoring and
 15.02 to 15.28 seconds with CPU scoring (three runs each). All 4,194,304 prompt hidden
 values, the logits of 16 steps and 280 recorded sets of positions matched byte for byte.
-This checkpoint spends much more of its time in the indexer than Nano. The new kernel
-has yet to be timed on the released weights.
+This checkpoint spends much more of its time in the indexer than Nano.
 
 With both optimizations enabled, the same benchmark on a second Spark selected identical
 positions on the CPU and CUDA for all 12 shapes. For 512 queries and four heads, the CPU
@@ -842,9 +844,10 @@ select positions from the scores. Every selection matched the CPU reference.
 
 ### GDP prompt recurrence on CUDA
 
-On a CUDA device with direct access to host pages,
-`OXINFER_MISTRAL5_DEVICE_GDP=1` moves the three-update GDP scan of prompt
-passes of at least 32 tokens to the device. The 128-wide queries and keys
+A CUDA device with direct access to host pages runs the three-update GDP scan
+of prompt passes of at least 32 tokens by default. Set
+`OXINFER_MISTRAL5_DEVICE_GDP=0` to run the scan on the CPU.
+The 128-wide queries and keys
 and 64-wide values stay in place. The CPU supplies decay, update strengths
 and normalization factors. Eight CUDA lanes keep the CPU dot product's order
 of sums, including separate rounding of products. Both checkpoint orders
@@ -871,9 +874,10 @@ tok/s respectively (medians of three runs). All saved results matched.
 
 ### Multi-query prompt attention on CUDA
 
-`OXINFER_MISTRAL5_DEVICE_ATTN=1` lets a CUDA device with direct access to host
-pages compute attention over the 2048 positions the indexer selected for each
-token. This applies to f32 KV caches, a single 256-wide KV head, 16 or 32 query
+A CUDA device with direct access to host pages computes attention over the
+2048 positions the indexer selected for each token by default. Set
+`OXINFER_MISTRAL5_DEVICE_ATTN=0` to keep this work on the CPU.
+This applies to f32 KV caches, a single 256-wide KV head, 16 or 32 query
 heads and at least 32 query rows. The selection lists and cached rows stay in
 host memory. The scores use up to 32 MiB of device scratch. Each group of
 16 heads shares its loads from the keys and values. The kernel keeps the CPU's
@@ -887,7 +891,7 @@ every output bit and includes the host checks in the CUDA times. For 512 queries
 over 65,536 positions the median of three runs on a GB10 with 20 CPU threads was
 349 ms on CPU and 11.3 ms on CUDA with 16 heads, 661 ms and 21.5 ms with 32 heads.
 
-On aarch64 this switch also handles dense chunks after the first one, through
+On aarch64 the GPU also handles dense chunks after the first one, through
 position 2048. The dense kernel uses one fused multiply-add chain per score
 and per output value, as in the NEON prefill kernel. Each row sees only the
 prefix up to that token. The first chunk retains its separate GEMM path.
@@ -901,6 +905,50 @@ used CUDA indexer scoring and CPU attention on dense chunks after the first.
 All recorded positions and the logits of 16 steps after
 the prompt matched byte for byte. This fixture has much smaller projections and
 experts than Nano and measures the effect of attention in isolation.
+
+### Native Nano on DGX Spark
+
+On December 30 a GB10 with 121 GiB of unified memory and 20 CPU threads
+read `mistralai/NemoChonk-Nano-95B-A7B-Preview` as stored. The comparison
+used a warm file and kernel cache, a fresh process per run, and the same
+`mistral5_check --long` harness on both builds. The baseline engine was
+`02f9012d`. The new build includes the prompt expert, router, convolution,
+scratch buffer and indexer changes above, with CUDA scoring, attention and
+GDP enabled by default on this device.
+
+Both builds used the `ci` profile with `--no-default-features --features gpu`.
+The text was 64 copies of `tools/bench/corpus.txt`. Each prompt includes the
+initial token. Prompt time includes writing every hidden row to a local file.
+
+| Prompt tokens | Baseline time | New time | Baseline tok/s | New tok/s | Session MiB |
+|---|---:|---:|---:|---:|---:|
+| 4,096 | 31.2 s | 13.3 s | 131.4 | 308.9 | 122.2 |
+| 16,384 | 165.0 s | 51.8 s | 99.3 | 316.2 | 394.2 |
+
+At each length both builds produced identical bytes for every hidden row,
+all eight indexers' positions for the final prompt token and all 17 rows of
+262,144 logits. After rewind all 16 steps repeated exactly. Decode rates
+before rewind were 17.8 and 18.0 tok/s at 4,096, 16.9 and 17.4 at 16,384.
+The new 16,384-token process reached 53.7 GiB RSS and 44.6 GiB of locked
+pages. Samples every half second showed no process swap.
+
+Changing only `OXINFER_MISTRAL5_DEVICE_INDEX=0` in the new build took
+53.7 seconds at 16,384 tokens (304.8 tok/s). The attention blocks, including
+projections, indexer and attention, averaged 25.3 ms with CPU scoring and
+18.7 ms with CUDA scoring. All captured bytes matched.
+
+To repeat the longer comparison, supply the model directory in `MODEL`
+and give each build different output paths.
+
+```sh
+for i in $(seq 64); do
+  cat tools/bench/corpus.txt
+  printf '\n'
+done > nano-prompt.txt
+cargo run --profile ci --no-default-features --features gpu --example mistral5_check -- \
+  --long "$MODEL" nano-prompt.txt 16384 --chunk 512 --steps 16 \
+  --dump nano.logits --dump-hidden nano.hidden
+```
 
 ## On a Mac (Metal)
 

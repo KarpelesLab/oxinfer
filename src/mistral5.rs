@@ -1828,7 +1828,7 @@ fn device_attention(
     out: &mut [f32],
 ) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if t < 32 || !cache.is_f32() || !*ON.get_or_init(|| std::env::var("OXINFER_MISTRAL5_DEVICE_ATTN").is_ok_and(|v| v.trim() == "1")) {
+    if t < 32 || !cache.is_f32() || !*ON.get_or_init(|| std::env::var("OXINFER_MISTRAL5_DEVICE_ATTN").map_or(true, |v| v.trim() != "0")) {
         return false;
     }
     let Some(be) = crate::gpu::active() else {
@@ -1875,21 +1875,24 @@ fn index_select(q: &[f32], w: &[f32], keys: &[f32], d: usize, ni: usize, counts:
 /// host's cores are done before a submission is.
 const DEVICE_INDEX_MIN: usize = 1 << 22;
 
-/// The floor of [`index_select_device`]: never unless `OXINFER_MISTRAL5_DEVICE_INDEX=1`, then
-/// [`DEVICE_INDEX_MIN`] or `OXINFER_MISTRAL5_DEVICE_INDEX_MIN` (tests). Off by default.
-/// On Nano the first kernel read a 65,536-token prompt at 78.2 tok/s with it and 81.0
-/// without. The new kernel is faster in isolation on a DGX Spark (docs/mistral-5.md).
-fn device_index_min() -> usize {
-    static SET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *SET.get_or_init(|| {
-        if !std::env::var("OXINFER_MISTRAL5_DEVICE_INDEX").is_ok_and(|v| v.trim() == "1") {
-            return usize::MAX;
-        }
-        std::env::var("OXINFER_MISTRAL5_DEVICE_INDEX_MIN")
+/// Use the device on prompt groups. Very short groups, including
+/// steps and speculative verification, keep the CPU path by default.
+/// `OXINFER_MISTRAL5_DEVICE_INDEX=1` also tries those, `=0` none.
+fn device_index_requested(n: usize, work: usize) -> bool {
+    static SET: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+    let &(rows, min) = SET.get_or_init(|| {
+        let rows = match std::env::var("OXINFER_MISTRAL5_DEVICE_INDEX").as_deref().map(str::trim) {
+            Ok("0") => usize::MAX,
+            Ok("1") => 1,
+            _ => 32,
+        };
+        let min = std::env::var("OXINFER_MISTRAL5_DEVICE_INDEX_MIN")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(DEVICE_INDEX_MIN)
-    })
+            .unwrap_or(DEVICE_INDEX_MIN);
+        (rows, min)
+    });
+    n >= rows && work >= min
 }
 
 /// The completed scores of one indexer group. Its host selection
@@ -1920,14 +1923,14 @@ impl IndexSelection<'_> {
 /// ([`crate::gpu::Backend::index_scores`]: a CUDA device that reads the keys where the
 /// session has them), the rows a group at a time (32 MB of scores at most) and each row's
 /// highest positions then taken by the host's cores. None where the device does not take
-/// them or the call is too small for it ([`device_index_min`]).
+/// them or the call is too small for it ([`device_index_requested`]).
 ///
 /// The scores are the same bits, so the positions are the same: nothing of a reply depends
 /// on which of the two scored.
 fn index_select_device(q: &[f32], w: &[f32], keys: &[f32], d: usize, ni: usize, counts: &[usize], topk: usize) -> Option<Vec<Vec<u32>>> {
     let n = counts.len();
     let work = counts.iter().sum::<usize>().saturating_mul(ni * d);
-    if n == 0 || work < device_index_min() {
+    if !device_index_requested(n, work) {
         return None;
     }
     let be = crate::gpu::active()?;
@@ -3948,7 +3951,7 @@ impl<'a> Mistral5Model<'a> {
         if t >= 32
             && (r, dk, dv) == (3, 128, 64)
             && let Some(out) = y.as_deref_mut()
-            && *DEVICE.get_or_init(|| std::env::var("OXINFER_MISTRAL5_DEVICE_GDP").is_ok_and(|v| v.trim() == "1"))
+            && *DEVICE.get_or_init(|| std::env::var("OXINFER_MISTRAL5_DEVICE_GDP").map_or(true, |v| v.trim() != "0"))
             && let Some(be) = crate::gpu::active()
             && be.takes_gdp_scan()
         {
