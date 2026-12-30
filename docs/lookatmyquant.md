@@ -70,8 +70,8 @@ ports:
   rotation (shared by a layer's experts for gate/up), an output rotation each, rtr2-rtr4 codes
   here (lm5-lm8 and nvfp4r experts in other builds). The hot ones are slabs of the layer files;
   the cold ones are read with `pread` from `layer_XX_cold.bin` (4096-byte aligned entries) into a
-  cache of bounded size, least recently used out, the buffers of evicted experts reused (no page
-  faults per read). A pass reads its missing experts in parallel before any runs.
+  bounded cache. The CPU groups routes in one pass and reads its missing experts in parallel.
+  It reuses buffers from evicted experts.
 - **N-gram table** (`ple_ngram.bin`, 160M rows of 128 in 21 buckets): a row is found through
   `ple_ngram_index.bin` (a bucket byte per row, read with `pread`; the per-block bucket counts,
   3.3 MB, kept in memory) and read with `pread`, then decoded and rotated back. Nothing of the
@@ -186,6 +186,31 @@ steps identical, the top-10 log-probabilities within 5e-4. The tiny pack on CUDA
 CPU decoding (`tiny_pack_decodes_on_cuda`, `OXINFER_LAMQ_CUDA_TEST=1`, a device cache of 6
 slots): within 2e-3 of the logits' range. Not checked: shiro's RTX PRO 6000, the DGX Sparks
 (memory shared with the host), the other builds on CUDA.
+
+## CPU expert cache in split packs
+
+With the default 256 MiB, cold experts used early in one pass can fall
+out of the cache by the time the next pass reaches them. The host now
+keeps track of recent visits even after eviction, with one small counter
+per visited expert. During decoding, repeated routes earn up to eight
+passes of extra priority. The count halves for every four passes without
+a visit. During prefill, priority depends on the share of rows that use
+the expert. The cache still accounts for the actual bytes of the weights
+and read buffers. `--cold-cache-mb` sets the same limit as before.
+
+On the 3.5-10.6GB Qwen4 35B split pack, five consecutive prompts from
+`tools/bench/corpus.txt` used two 128-token chunks and 64 greedy steps
+each. Each router ran with its own 256 MiB cache, shared across the five
+sessions. All returned logits matched byte for byte against the previous
+CPU implementation. These are cold expert reads, which the operating
+system can serve from its file cache.
+
+| Router | Phase | LRU reads | Reads with route priority |
+|---|---|---:|---:|
+| stock | Prompt | 40,677 | 39,274 |
+| stock | Decode | 81,271 | 53,817 |
+| fast | Prompt | 31,047 | 29,763 |
+| fast | Decode | 38,594 | 37,217 |
 
 ## GPU expert cache in split packs (December 21)
 
