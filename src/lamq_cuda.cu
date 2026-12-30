@@ -344,10 +344,12 @@ __device__ void lq_xrows(u32 k, const unsigned char* q, const unsigned char* scl
     }
 }
 // Slots with an nvfp4r gate/up side: x rotated per block of 16 with its signs into xn[s].
-extern "C" __global__ void lq_xnv(const XD* xt, const float* x, float* xn, u32 h) {
+// During a prompt, slot s uses the input of token ptok[s].
+extern "C" __global__ void lq_xnv(const XD* xt, const float* x, float* xn, u32 h, const u32* ptok) {
     u32 s = blockIdx.y, b = blockIdx.x * 64u + threadIdx.x;
     const XD& e = xt[s];
     if (e.gk != LQ_NV || b >= h / 16u) return;
+    if (ptok) x += (u64)ptok[s] * h;
     float v[16];
     for (u32 i = 0; i < 16u; i++) v[i] = x[16u * b + i] * lq_sign8(e.gsi, i);
     for (u32 hh = 1; hh < 16u; hh *= 2u)
@@ -901,6 +903,17 @@ extern "C" __global__ void __launch_bounds__(256) k_attn(const float* q, const f
 }
 
 // ---- A prompt pass's routed experts (see lamq_metal.metal's lq_pgemm / lq_pcomb).
+// The prompt arena is 256-byte aligned and the input rows are multiples of eight floats.
+__device__ __forceinline__ float lq_pair8(const float* w, const float* x) {
+    const float4* xv = (const float4*)x;
+    float4 a = xv[0], b = xv[1];
+    const float v[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    float d = 0.f;
+    #pragma unroll
+    for (u32 u = 0; u < 8u; u++) d += w[u] * v[u];
+    return d;
+}
+
 template <u32 bits>
 __device__ __forceinline__ void lq_trellis_weights(float* w, const float* tab, LqRow rw, u32 n, u32 g) {
     u64 v = lq_trellis8<bits>(rw, n, g);
@@ -918,6 +931,7 @@ extern "C" __global__ void __launch_bounds__(256) lq_pgemm(const XD* xd, const f
     const u32 p0 = tiles[2u * blockIdx.y], cnt = tiles[2u * blockIdx.y + 1u];
     const XD& e = xd[p0];
     const u32 k = side == 0u ? e.gk : e.dk;
+    if (k == LQ_NV) return;
     const unsigned char* q = side == 0u ? e.gq : e.dq;
     const unsigned char* scl = side == 0u ? e.gs : e.ds;
     const float* tab = tabs + (side == 0u ? e.gt : e.dt);
@@ -951,14 +965,7 @@ extern "C" __global__ void __launch_bounds__(256) lq_pgemm(const XD* xd, const f
             }
             for (u32 c = 0; c < 8u; c++) {
                 if (c >= cnt) break;
-                // The prompt arena is 256-byte aligned, rows a multiple of eight floats.
-                const float4* xv = (const float4*)(xs[c] + 8u * g);
-                float4 l = xv[0], r4 = xv[1];
-                const float v8[8] = {l.x, l.y, l.z, l.w, r4.x, r4.y, r4.z, r4.w};
-                float a = 0.f;
-                #pragma unroll
-                for (u32 u = 0; u < 8u; u++) a += w[u] * v8[u];
-                acc[c] += a;
+                acc[c] += lq_pair8(w, xs[c] + 8u * g);
             }
         }
         float s = f16u(scl + 2ull * r);
@@ -968,6 +975,40 @@ extern "C" __global__ void __launch_bounds__(256) lq_pgemm(const XD* xd, const f
         }
     }
 }
+// The nvfp4r tiles of the same batch. Both sides take rotated inputs by pair.
+// Apply each 16-value block's scale to the two octets as in lq_dot_nv.
+extern "C" __global__ void __launch_bounds__(256) lq_pnv(const XD* xd, const float* x, float* out, u32 n_out, u32 n_in,
+                                                        u32 side, const u32* tiles) {
+    const u32 p0 = tiles[2u * blockIdx.y], cnt = tiles[2u * blockIdx.y + 1u];
+    const XD& e = xd[p0];
+    if ((side == 0u ? e.gk : e.dk) != LQ_NV) return;
+    const unsigned char* q = side == 0u ? e.gq : e.dq;
+    const unsigned char* scl = side == 0u ? e.gs : e.ds;
+    const float outer = f32u(side == 0u ? e.gso : e.dso);
+    u32 wp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    for (u32 j = 0; j < 4u; j++) {
+        u32 r = (blockIdx.x * 8u + wp) * 4u + j;
+        if (r >= n_out) break;
+        LqRow rw = lq_row(q + (u64)r * (n_in / 2u));
+        const unsigned char* bs = scl + (u64)r * (n_in / 16u);
+        float acc[8] = {};
+        for (u32 g = lane; g < n_in / 8u; g += 32u) {
+            u32 v = (u32)lq_rd(rw.w, rw.boff, 32u * g, n_in * 4u);
+            float scale = lq_e4m3(bs[g / 2u]) * outer;
+            float w[8];
+            for (u32 u = 0; u < 8u; u++) w[u] = LQ_E2M1[(v >> (4u * u)) & 15u];
+            for (u32 c = 0; c < 8u; c++) {
+                if (c >= cnt) break;
+                acc[c] += lq_pair8(w, x + (u64)(p0 + c) * n_in + 8u * g) * scale;
+            }
+        }
+        for (u32 c = 0; c < 8u; c++) {
+            float d = warp_sum(acc[c]);
+            if (lane == 0u && c < cnt) out[(u64)(p0 + c) * n_out + r] = d;
+        }
+    }
+}
+
 // y[t] += sum over token t's pairs (tp: k pair indices in ascending expert order, then their k
 // routing weights) of w d[pair]: grid (h / 256, tokens).
 extern "C" __global__ void lq_pcomb(const float* d, float* y, const u32* tp, u32 h, u32 k) {

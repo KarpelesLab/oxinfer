@@ -989,6 +989,10 @@ fn tiny_pack_gpu_check(dev: &str) {
     #[cfg(not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))]
     {
         use std::sync::atomic::Ordering::Relaxed;
+        // The tiny pack mixes table codes with a hot nvfp4r gate/up and a cold
+        // nvfp4r down projection. Both should complete on the GPU in the prompt.
+        assert_eq!(crate::cuda::lamq::NV_PROMPT_SIDES.load(Relaxed), 3);
+
         // Poison the first state after it comes down. The session must be replayed
         // on the host and its next steps must start from the recovered position.
         crate::cuda::lamq::FAIL_STATE_DOWNLOAD.store(true, Relaxed);

@@ -50,6 +50,7 @@ struct Funcs {
     qsa_topk: *mut c_void,
     attn: *mut c_void,
     pgemm: *mut c_void,
+    pnv: *mut c_void,
     pcomb: *mut c_void,
 }
 unsafe impl Send for Funcs {}
@@ -95,6 +96,7 @@ fn funcs(be: &CudaBackend) -> Option<&'static Funcs> {
             qsa_topk: get(c"k_qsa_topk")?,
             attn: get(c"k_attn")?,
             pgemm: get(c"lq_pgemm")?,
+            pnv: get(c"lq_pnv")?,
             pcomb: get(c"lq_pcomb")?,
         })
     })
@@ -1968,7 +1970,7 @@ impl LamqPlan {
                 ((h / 16).div_ceil(64), k, 1),
                 64,
                 0,
-                vec![A::P(lx.xtab), A::P(x), A::P(xn), A::U(h)],
+                vec![A::P(lx.xtab), A::P(x), A::P(xn), A::U(h), A::P(0)],
             );
         }
         l(
@@ -2292,7 +2294,7 @@ static PROMPTS: Mutex<Vec<PromptEntry>> = Mutex::new(Vec::new());
 /// plan of the model `ex` belongs to (as the Metal plan's `experts_prompt`: pairs of (expert,
 /// token) grouped by expert, each expert's codes decoded once for up to 8 of its tokens, in
 /// batches of experts the cold-expert cache holds). False (nothing changed) where the plan
-/// cannot (no plan yet, an nvfp4r expert, a device failure).
+/// cannot (no plan yet or a device failure).
 pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usize, f32)>], y: &mut [f32]) -> bool {
     let reg = PROMPTS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(ent) = reg.iter().find(|e| e.experts == ex) else {
@@ -2319,9 +2321,6 @@ pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usiz
         }
     }
     let used: Vec<usize> = (0..ne).filter(|&e| !by[e].is_empty()).collect();
-    if used.iter().any(|&e| lx.kinds[e].contains(&300)) {
-        return false;
-    }
     let mut cache = core.cache.lock().unwrap_or_else(|e| e.into_inner());
     let slots = cache.as_ref().map_or(0, |c| c.slots.len());
     let mut batches: Vec<Vec<usize>> = Vec::new();
@@ -2488,24 +2487,64 @@ pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usiz
             ok &= cu.cuMemcpyHtoD_v2(at(tpo), tp.as_ptr() as *const c_void, 4 * tp.len()) == 0;
         }
         let np32 = np as u32;
-        ok &= go_k(
-            fns.pgemm,
-            ((2 * mi32).div_ceil(32), nt, 1),
-            256,
-            0,
-            &[
-                A::P(at(xdo)),
-                A::P(core.tables),
-                A::P(at(xro)),
-                A::P(at(go)),
-                A::U(2 * mi32),
-                A::U(h32),
-                A::U(0),
-                A::U(0),
-                A::P(at(tlo)),
-                A::P(at(pto)),
-            ],
-        );
+        // A batch can mix table codes and nvfp4r on either projection. Each
+        // kernel writes only its own tiles. The gate/up rotation uses the down
+        // output buffer until the intermediate activation has consumed it.
+        let project = |side: usize, nout: u32, nin: u32, input: usize, output: usize| {
+            let grid = (nout.div_ceil(32), nt, 1);
+            let mut ok = true;
+            if batch.iter().any(|&e| lx.kinds[e][side] != 300) {
+                ok &= go_k(
+                    fns.pgemm,
+                    grid,
+                    256,
+                    0,
+                    &[
+                        A::P(at(xdo)),
+                        A::P(core.tables),
+                        A::P(at(input)),
+                        A::P(at(output)),
+                        A::U(nout),
+                        A::U(nin),
+                        A::U(side as u32),
+                        A::U(side as u32),
+                        A::P(at(tlo)),
+                        A::P(at(pto)),
+                    ],
+                );
+            }
+            if batch.iter().any(|&e| lx.kinds[e][side] == 300) {
+                let rotated = if side == 0 {
+                    ok &= go_k(
+                        fns.xnv,
+                        ((h32 / 16).div_ceil(64), np32, 1),
+                        64,
+                        0,
+                        &[A::P(at(xdo)), A::P(at(xo)), A::P(at(dout)), A::U(h32), A::P(at(pto))],
+                    );
+                    dout
+                } else {
+                    input
+                };
+                ok &= go_k(
+                    fns.pnv,
+                    grid,
+                    256,
+                    0,
+                    &[
+                        A::P(at(xdo)),
+                        A::P(at(rotated)),
+                        A::P(at(output)),
+                        A::U(nout),
+                        A::U(nin),
+                        A::U(side as u32),
+                        A::P(at(tlo)),
+                    ],
+                );
+            }
+            ok
+        };
+        ok &= project(0, 2 * mi32, h32, xro, go);
         ok &= go_k(
             fns.xmid,
             (np32, 1, 1),
@@ -2520,24 +2559,7 @@ pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usiz
                 A::F(1.0 / (mi as f32).sqrt()),
             ],
         );
-        ok &= go_k(
-            fns.pgemm,
-            (h32.div_ceil(32), nt, 1),
-            256,
-            0,
-            &[
-                A::P(at(xdo)),
-                A::P(core.tables),
-                A::P(at(ao)),
-                A::P(at(dout)),
-                A::U(h32),
-                A::U(mi32),
-                A::U(1),
-                A::U(1),
-                A::P(at(tlo)),
-                A::P(at(pto)),
-            ],
-        );
+        ok &= project(1, h32, mi32, ao, dout);
         ok &= go_k(
             fns.xunf,
             (np32, 1, 1),
@@ -2566,8 +2588,17 @@ pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usiz
     for (o, v) in y[..t * h].iter_mut().zip(&ys) {
         *o += *v;
     }
+    #[cfg(test)]
+    for side in 0..2 {
+        if used.iter().any(|&e| lx.kinds[e][side] == 300) {
+            NV_PROMPT_SIDES.fetch_or(1 << side, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
     true
 }
+
+#[cfg(test)]
+pub(crate) static NV_PROMPT_SIDES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(test)]
 mod cache_tests {

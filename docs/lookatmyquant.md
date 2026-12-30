@@ -165,8 +165,11 @@ as its layer finishes while the next layers run. Cloned sessions use ordinary
 host memory and copy the states back at the end. A host edit, rewind, new session
 or failed step invalidates reuse. `OXINFER_LAMQ_TRACE=1` shows the transfer
 times and whether the copies were reused and overlapped.
-A prompt's routed experts run as on Metal (the same grouping, `lq_pgemm`). Prefetching the
-next layer's experts is not done; nvfp4r experts are taken by decoding, not by a prompt pass.
+A prompt's routed experts are grouped by expert as on Metal. CUDA handles both
+table codes (`lq_pgemm`) and nvfp4r (`lq_pnv`), including different formats on
+the gate/up and down projections. The tiny split pack tests a hot nvfp4r
+gate/up and a cold nvfp4r down projection against CPU logits. Prefetching
+the next layer's experts remains off.
 
 RTX 5080 (16 GB, PCIe 4 x16; the local machine, 64-core x86, the files in the page cache, other
 jobs running: load average 35-50), the `-3.5-10.6GB` pack, `--profile ci` builds, the chat
