@@ -1597,6 +1597,7 @@ struct PfFuncs {
     /// of several rows a token (heads) for every token at once (`dnorm_rt`).
     add_norm: F,
     norm_rt: F,
+    hc_norm: F,
 }
 
 /// The block-per-head Gated DeltaNet recurrence has a specialization for 128 x 128 states.
@@ -6125,6 +6126,7 @@ impl CudaBackend {
                     ple: self.func("dple_gate_t")?,
                     add_norm: self.func("dadd_norm_t")?,
                     norm_rt: self.func("dnorm_rt")?,
+                    hc_norm: self.func("dhc_norm")?,
                 })
             } else {
                 None
@@ -7579,6 +7581,66 @@ impl CudaPlan<'_> {
             self.q8_made.set(true);
         }
         Some(ok)
+    }
+
+    // A prompt's HcPost followed immediately by the grouped stream
+    // norms. Only use this where the original launches also operate on
+    // all tokens at once, with independent rows and no intervening load.
+    fn launch_hc_norm(&self, op: &COp, next: &COp, t: usize) -> Option<bool> {
+        let pf = self.pf.as_ref()?;
+        let COp::Ew {
+            a: y,
+            b: inj,
+            out: x,
+            n: 8192,
+            kind: 5,
+            p: [2048.0, 0.25, _],
+            ..
+        } = *op
+        else {
+            return None;
+        };
+        let COp::Norm {
+            x: nx,
+            out,
+            w,
+            p,
+            rows: 4,
+            threads: 1024,
+            ..
+        } = *next
+        else {
+            return None;
+        };
+        // A norm may otherwise reuse a buffer HcPost has finished
+        // reading. In the fused launch the four streams run concurrently.
+        let separate = |a: P, n: u64| out.at(t - 1) + 8192 * 4 <= a.a || a.at(t - 1) + n * 4 <= out.a;
+        if nx != x
+            || p.n != 2048
+            || p.has_w != 1
+            || p.add != 0
+            || p.pre != 1.0
+            || p.x_stride != p.n
+            || p.o_stride != p.n
+            || p.w_stride != p.n
+            || y.ts < 2048 * 4
+            || inj.ts < 4 * 4
+            || x.ts < 8192 * 4
+            || out.ts < 8192 * 4
+            || !separate(x, 8192)
+            || !separate(y, 2048)
+            || !separate(inj, 4)
+        {
+            return None;
+        }
+        let tt = t as u32;
+        let st = |v: P| (v.ts / 4) as u32;
+        let (ys, is, xs, os) = (st(y), st(inj), st(x), st(out));
+        let (y, inj, x, out, w, eps) = (y.a, inj.a, x.a, out.a, w.a, p.eps);
+        Some(
+            self.be
+                .launch(pf.hc_norm, (4, tt), 1024, &mut args![y, inj, x, out, w, eps, ys, is, xs, os]),
+        )
     }
 
     /// A prefill plan's launch of `op` over the step's `t` tokens at once; None for the ops
@@ -10382,9 +10444,15 @@ impl CudaPlan<'_> {
             Some(None) => return false,
             r => r.flatten(),
         };
+        let can_pair = units.is_none() && card.is_none() && self.pf.is_some() && !self.fast_mt && t > 1;
+        let mut norm_done = false;
         for (i, op) in self.ops[..end].iter().enumerate() {
             if replayed {
                 break;
+            }
+            if norm_done {
+                norm_done = false;
+                continue;
             }
             if units.as_mut().is_some_and(|u| !u.at(i, t)) || card.as_mut().is_some_and(|c| !c.at(i)) {
                 return false;
@@ -10397,7 +10465,15 @@ impl CudaPlan<'_> {
                     }
                 }
             }
-            let launched = self.launch_tokens(op, ms, t);
+            let launched = if can_pair
+                && let Some(next) = self.ops[..end].get(i + 1)
+                && let Some(ok) = self.launch_hc_norm(op, next, t)
+            {
+                norm_done = true;
+                ok
+            } else {
+                self.launch_tokens(op, ms, t)
+            };
             if !recording {
                 check(be, || {
                     format!("op {i} of {} ({}) in a step of {t} token(s)", self.ops.len(), op.describe())

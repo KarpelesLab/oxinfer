@@ -643,6 +643,32 @@ extern "C" __global__ void dnorm(const float* x, float* out, const float* w, DNP
 extern "C" __global__ void dnorm_rt(const float* x, float* out, const float* w, DNP p, unsigned int xts, unsigned int ots) {
     dnorm_body(x + (size_t)blockIdx.y * xts, out + (size_t)blockIdx.y * ots, w, p);
 }
+// The hyper-connection write of Qwen4-Exp and the next mixer's
+// four per-stream norms. A block handles one stream of width 2048.
+// Same updates as dew_one(kind 5), then dnorm_rt's 1024-thread sum.
+extern "C" __global__ void dhc_norm(const float* y, const float* inj, float* x, float* out, const float* w, float eps,
+                                    unsigned int ys, unsigned int is, unsigned int xs, unsigned int os) {
+    PDL_GO();
+    PDL_WAIT();
+    __shared__ float red[32];
+    unsigned int i = threadIdx.x;
+    size_t t = blockIdx.y, r = blockIdx.x, off = r * 2048 + i;
+    y += t * ys + i;
+    x += t * xs + off;
+    out += t * os + off;
+    w += off;
+    float g = 2.f * dsig(inj[t * is + r] * 0.25f);
+    float a = x[0] + g * y[0];
+    float b = x[1024] + g * y[1024];
+    x[0] = a;
+    x[1024] = b;
+    float s = 0.f;
+    s += a * a;
+    s += b * b;
+    float k = rsqrtf(dblock_sum(s, red) / 2048.f + eps);
+    out[0] = a * k * w[0];
+    out[1024] = b * k * w[1024];
+}
 // A warp's 32 values (v, lane `lane`) rounded to int8 for the ggml module's int8 matvecs, as its
 // `dq8_x` rounds a block (operation for operation: both modules are compiled alike): 32 bytes at
 // q, (d, d sum q) at *d.

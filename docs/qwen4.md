@@ -932,6 +932,15 @@ tokens. At 512 tokens the rates were 1837 and 1832 before, 1851 and 1863
 after. At 2048 there was no measurable gain. Tokens and top 20 log
 probabilities for 64 greedy steps matched byte for byte at all three lengths.
 
+**Writing and normalizing the streams together.** Where the next mixer
+immediately normalizes the four 2048-wide streams, the CUDA prompt plan
+now computes the update and the RMS norm in one kernel. The same GGUF
+needed six standalone norm launches instead of 84 at 2048 prompt tokens.
+Two more rounds on the same GB10 measured 2377 and 2381 tok/s before,
+2433 and 2428 after. At 128 and 512 tokens the differences were within
+run-to-run variation. The 64 greedy steps and top 20 log probabilities
+again matched byte for byte at all three lengths.
+
 **Long prompts** (the same settings, prefill only, two rounds in turn; base `84f3164`, which
 has the change above and no other in prompts; the GPU shared at times with a test run, so the
 rows are each round's best):
