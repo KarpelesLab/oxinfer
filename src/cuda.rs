@@ -5002,6 +5002,9 @@ impl CudaBackend {
     ) -> bool {
         let fits = |j: &HostJob| {
             (1..=ROWS_MAX).contains(&j.t)
+                // Packed and GGUF sweeps read each input as float4.
+                && j.n_in > 0
+                && (j.x.as_ptr() as usize).is_multiple_of(16)
                 && j.x.len() >= j.t * j.n_in
                 && j.y.len() >= j.t * j.n_out
                 && (1..=HOST_ROWS_MAX).contains(&(j.t * j.n_out))
@@ -6242,7 +6245,10 @@ impl Backend for CudaBackend {
         // the host already wrote (a vocabulary's logits in a fresh allocation: the device's
         // first write to such a page is slow).
         let t_rows = Instant::now();
-        let direct = self.host_rows && jobs.iter().all(|j| (1..=HOST_ROWS_MAX).contains(&(t * j.n_out)));
+        // An offset slice can be aligned for f32 yet unsuitable for
+        // float4 loads. The staging buffer has the required alignment.
+        let direct =
+            self.host_rows && (x.as_ptr() as usize).is_multiple_of(16) && jobs.iter().all(|j| (1..=HOST_ROWS_MAX).contains(&(t * j.n_out)));
         let mut staging = None;
         let x_dev = if direct {
             for j in jobs.iter_mut() {
@@ -7807,7 +7813,7 @@ mod tests {
         {
             let da = be.upload(&wa, n_out, n_in).unwrap();
             let db = be.upload(&wb, n_out, n_in).unwrap();
-            let run = || {
+            let run = |x: &[f32]| {
                 let mut result = Vec::new();
                 for t in [1, 3, 8] {
                     let (mut first, mut pair) = (vec![f32::NAN; t * n_out], vec![f32::NAN; t * n_out]);
@@ -7832,7 +7838,12 @@ mod tests {
                 }
                 result
             };
-            let short = run();
+            let short = run(&x);
+            let mut buf = vec![0.0; x.len() + 1];
+            let offset = usize::from((buf.as_ptr() as usize).is_multiple_of(16));
+            let shifted = &mut buf[offset..offset + x.len()];
+            shifted.copy_from_slice(&x);
+            assert_eq!(short, run(shifted));
             if fmt == 0 {
                 let specialized = mv_rows(BF16, be.integrated) == 0;
                 assert_eq!(be.bf16_rows.get().is_some(), specialized);
@@ -7848,7 +7859,7 @@ mod tests {
                 let full = be.native_gg_kernels(id, name, defs).unwrap();
                 assert_eq!(be.quant_row_kernels(i).unwrap().mv, full.mv);
             }
-            assert_eq!(short, run());
+            assert_eq!(short, run(&x));
         }
     }
 
@@ -7911,6 +7922,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn packed_products_decline_misaligned_inputs() {
+        let Some(be) = backend() else { return };
+        let x = [1.0f32; 129];
+        let offset = usize::from((x.as_ptr() as usize).is_multiple_of(16));
+        let mut y = [5.0; 32];
+        let mut jobs = [crate::gpu::PackedJob {
+            codes: &[17; 2048],
+            scales: &[127; 128],
+            n_in: 128,
+            n_out: 32,
+            t: 1,
+            x: &x[offset..offset + 128],
+            y: &mut y,
+        }];
+        assert!(!be.matvec_packed(&mut jobs));
+        assert_eq!(y, [5.0; 32]);
     }
 
     /// `pin_pages` locks the pages a slice lies in, wherever it starts and ends in them: the
