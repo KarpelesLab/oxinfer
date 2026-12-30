@@ -34,7 +34,7 @@ const MAX_STACK: usize = 1_000_000;
 // Character sets
 
 /// A set of chars: a bitmap of the BMP plus sorted ranges above it.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Set {
     bmp: Box<[u64; 1024]>,
     astral: Vec<(u32, u32)>,
@@ -183,6 +183,20 @@ enum Expr {
 }
 
 impl Expr {
+    fn repetitions(&self) -> Option<(&Expr, usize, usize)> {
+        match self {
+            Self::Repeat { child, lo, hi, .. } => Some((child, *lo, *hi)),
+            _ => None,
+        }
+    }
+
+    fn lookahead(&self, negative: bool) -> Option<&Expr> {
+        match self {
+            Self::Look { child, neg, behind: false } if *neg == negative => Some(child),
+            _ => None,
+        }
+    }
+
     fn repeatable(&self) -> bool {
         !matches!(
             self,
@@ -963,6 +977,11 @@ enum Insn {
         lo: usize,
         hi: usize,
     },
+    /// The first of a run of equal-width groups counted from the right.
+    RightGroup {
+        one: One,
+        width: usize,
+    },
     Assert(Assertion),
     Split(usize, usize),
     Jmp(usize),
@@ -1033,6 +1052,27 @@ struct Compiler {
 }
 
 impl Compiler {
+    /// Mistral splits numbers in threes from the right with
+    /// `C{1,k}(?=(?:C{k})*(?!C))` for C = `\p{N}`, k = 3. This branch
+    /// consumes exactly the shortest nonempty prefix that leaves a
+    /// multiple of k characters in the run. All three classes must agree.
+    fn right_group(branch: &[Expr]) -> Option<(&Expr, usize)> {
+        use Expr::{Concat, Set};
+        let [first, look] = branch else { return None };
+        let (a, 1, width) = first.repetitions()? else { return None };
+        let Concat(tail) = look.lookahead(false)? else { return None };
+        let [groups, at_end] = &tail[..] else { return None };
+        let (group, 0, usize::MAX) = groups.repetitions()? else {
+            return None;
+        };
+        let (b, lo, hi) = group.repetitions()?;
+        let c = at_end.lookahead(true)?;
+        let (Set(first), Set(group), Set(last)) = (a, b, c) else {
+            return None;
+        };
+        (width > 0 && width == lo && width == hi && first == group && first == last).then_some((a, width))
+    }
+
     fn pc(&self) -> usize {
         self.insns.len()
     }
@@ -1134,6 +1174,11 @@ impl Compiler {
             }
             Expr::Assert(a) => self.insns.push(Insn::Assert(*a)),
             Expr::Concat(v) => {
+                if let Some((class, width)) = Self::right_group(v) {
+                    let one = self.one(class).unwrap();
+                    self.insns.push(Insn::RightGroup { one, width });
+                    return Ok(());
+                }
                 for c in v {
                     self.visit(c)?;
                 }
@@ -1366,6 +1411,9 @@ struct State {
     oldsave: Vec<(usize, usize)>,
     nsave: usize,
     explicit_sp: usize,
+    /// (instruction, next group, end of run) for this text. A match
+    /// beginning at the next group can skip the lookahead entirely.
+    right_group: (usize, usize, usize),
 }
 
 struct Overflow;
@@ -1378,6 +1426,7 @@ impl State {
             oldsave: Vec::new(),
             nsave: 0,
             explicit_sp: n_saves,
+            right_group: (0, 0, 0),
         }
     }
 
@@ -1619,6 +1668,25 @@ impl Regex {
                         }
                         ix = p;
                     }
+                    Insn::RightGroup { one, width } => {
+                        let (inst, next, mut end) = st.right_group;
+                        let take = if inst == pc && ix == next && ix < end {
+                            width
+                        } else {
+                            end = ix;
+                            let mut len = 0usize;
+                            for c in s[ix..].chars().take_while(|&c| self.one(one, c)) {
+                                len += 1;
+                                end += c.len_utf8();
+                            }
+                            if len == 0 {
+                                break 'fail;
+                            }
+                            (len - 1) % width + 1
+                        };
+                        ix += s[ix..].chars().take(take).map(char::len_utf8).sum::<usize>();
+                        st.right_group = (pc, ix, end);
+                    }
                     Insn::Assert(a) => {
                         if !Self::assert(s, ix, a) {
                             break 'fail;
@@ -1790,18 +1858,17 @@ impl Regex {
     /// The leftmost match at or after byte `from`, as a byte range (None also when the
     /// backtrack limit is hit).
     pub fn find_at(&self, text: &str, from: usize) -> Option<(usize, usize)> {
-        self.search(text, from, false).ok().flatten()
+        self.search(&mut State::new(self.n_saves), text, from, false).ok().flatten()
     }
 
-    fn search(&self, text: &str, from: usize, skipped_empty: bool) -> Result<Option<(usize, usize)>, Overflow> {
-        let mut st = State::new(self.n_saves);
+    fn search(&self, st: &mut State, text: &str, from: usize, skipped_empty: bool) -> Result<Option<(usize, usize)>, Overflow> {
         let mut budget = BACKTRACK_LIMIT;
         let mut start = from;
         loop {
             if self.anchored && start > 0 {
                 return Ok(None);
             }
-            if let Some(m) = self.run(&self.main, &mut st, text, start, from, skipped_empty, None, &mut budget)? {
+            if let Some(m) = self.run(&self.main, st, text, start, from, skipped_empty, None, &mut budget)? {
                 return Ok(Some(m));
             }
             match next_char(text, start) {
@@ -1815,11 +1882,16 @@ impl Regex {
     /// skipped). Like the reference, the iteration stops when the backtrack limit is hit.
     pub fn find_iter(&self, text: &str) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
+        // run resets the captures and branches at each start. Keep their
+        // allocations across the many short matches in a prompt.
+        let mut st = State::new(self.n_saves);
         let mut pos = 0;
         let mut last_match: Option<usize> = None;
         while pos <= text.len() {
             let skipped = last_match.is_some_and(|m| pos > m);
-            let Ok(Some((s, e))) = self.search(text, pos, skipped) else { break };
+            let Ok(Some((s, e))) = self.search(&mut st, text, pos, skipped) else {
+                break;
+            };
             if s == e {
                 pos = match text[e..].chars().next() {
                     Some(c) => e + c.len_utf8(),
@@ -1910,6 +1982,37 @@ mod tests {
         assert_eq!(all(r"\Gab", "ababxab"), ["ab", "ab"]);
         assert_eq!(all(r"\bab\b", "ab cab ab"), ["ab", "ab"]);
         assert_eq!(all(r"a\Z", "a\n\n"), ["a"]);
+    }
+
+    #[test]
+    fn groups_from_the_right_match_the_general_lookahead() {
+        for k in 1..=5 {
+            let specialized = format!(r"\p{{N}}{{1,{k}}}(?=(?:\p{{N}}{{{k}}})*(?!\p{{N}}))|[^\p{{N}}]+");
+            // Capture the repeated group to force the general program.
+            let general = specialized.replace("(?:", "(");
+            let fast = Regex::new(&specialized).unwrap();
+            let slow = Regex::new(&general).unwrap();
+            assert!(fast.main.insns.iter().any(|i| matches!(i, Insn::RightGroup { .. })));
+            assert!(!slow.main.insns.iter().any(|i| matches!(i, Insn::RightGroup { .. })));
+            let mut text = String::new();
+            for n in 1..32 {
+                text.push_str(".test");
+                text.extend("1٢３Ⅷ𝟡".chars().cycle().take(n));
+            }
+            assert_eq!(fast.find_iter(&text), slow.find_iter(&text));
+            for (i, _) in text.char_indices() {
+                assert_eq!(fast.find_at(&text, i), slow.find_at(&text, i));
+            }
+        }
+        for different in [
+            r"\d{1,3}(?=(?:\d{2})*(?!\d))",
+            r"\d{1,3}(?=(?:\d{3})*(?![0-9]))",
+            r"\d{1,3}(?=(?:[0-9]{3})*(?!\d))",
+            r"\d{1,3}(?=(?:\d{3})+(?!\d))",
+        ] {
+            let re = Regex::new(different).unwrap();
+            assert!(!re.main.insns.iter().any(|i| matches!(i, Insn::RightGroup { .. })));
+        }
     }
 
     #[test]
