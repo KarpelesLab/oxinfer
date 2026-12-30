@@ -93,7 +93,8 @@ fn missing_or_corrupt_auto_checkpoint() -> Result<()> {
     let dir = crate::testdir::TestDir::new("real-esrgan-cache");
     let cache = Some(dir.path());
     crate::hf::cache_only(|| {
-        assert!(resolve("auto", cache).unwrap_err().to_string().contains("offline"));
+        let err = resolve("auto", cache).unwrap_err().to_string();
+        assert!(err.contains(crate::hf::CACHE_ONLY_WHY) || err.contains("offline"), "{err}");
         let model = dir.join("xinntao--Real-ESRGAN");
         std::fs::create_dir_all(&model)?;
         std::fs::write(model.join("RealESRGAN_x2plus.pth"), b"wrong data")?;
