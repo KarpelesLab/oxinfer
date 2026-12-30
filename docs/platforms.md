@@ -1576,6 +1576,16 @@ its own device paths, so it can skip compiling the graph kernels. If a
 graph module fails to load, CUDA reports the failure once and keeps the
 dense kernels available.
 
+On Turing (`sm_75`), native BF16, Q8 and symmetric Q4 short products
+use dedicated row kernels. The full GGML and decode graph modules use
+operations introduced with Ampere, including warp reductions and
+asynchronous copies. Those modules remain unavailable on Turing.
+The CPU handles operations that the device declines.
+
+`cargo test --lib turing_native_row_modules_compile -- --ignored`
+checks the row modules with NVRTC alone. This covers compilation for
+Turing. Inference on a physical Turing card remains unverified.
+
 On an RTX 5080 the default cache files in `~/.cache/oxinfer/kernels/`
 include `dense-fast-sm120.bin`, `decode-fast-sm120.bin` and, for a model
 with head width 256, `attention-256-fast-sm120.bin`.

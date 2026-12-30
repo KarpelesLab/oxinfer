@@ -2968,9 +2968,9 @@ impl CudaBackend {
         ))
     }
 
-    /// Compile a GGML format, optionally limited to the row products.
-    /// Preserve the format flags and tables of the full module.
-    fn gg_module(&self, id: u32, rows: u32, defs: &str, rows_only: bool) -> Result<*mut c_void> {
+    /// Build the source and cache tag of a GGML format. The row
+    /// products keep the flags and tables of the full module.
+    fn gg_source(id: u32, rows: u32, defs: &str, rows_only: bool) -> (String, String) {
         let body = include_str!("inkling_cuda.cu");
         // Tests may take the kernels from a file (`ggml_bench`: no rebuild per kernel edit).
         #[cfg(test)]
@@ -3005,7 +3005,12 @@ impl CudaBackend {
             tag
         };
         let suffix = if rows_only { "-rows" } else { "" };
-        self.cached_module(&src, &format!("ggml-{{sm}}-{id}{tag}{suffix}"), "ggml.cu")
+        (src, format!("ggml-{{sm}}-{id}{tag}{suffix}"))
+    }
+
+    fn gg_module(&self, id: u32, rows: u32, defs: &str, rows_only: bool) -> Result<*mut c_void> {
+        let (src, tag) = Self::gg_source(id, rows, defs, rows_only);
+        self.cached_module(&src, &tag, "ggml.cu")
     }
 
     fn module_kernel(&self, module: *mut c_void, name: &str) -> Option<*mut c_void> {
@@ -4790,10 +4795,16 @@ impl CudaBackend {
 }
 
 impl CudaBackend {
-    /// A warp per row, as in the full module without `MV_ROWS`.
+    /// Use the same rows per warp as the full module. Native Q8/Q4 and
+    /// packed MXFP4 always use the single-row kernels.
     fn row_kernels(&self, id: u32, defs: &str, kind: crate::ggml::GgmlType) -> Option<RowKernels> {
+        let rows = if kind == crate::ggml::GgmlType::BF16 {
+            mv_rows(kind, self.integrated)
+        } else {
+            0
+        };
         let module = self
-            .gg_module(id, 0, defs, true)
+            .gg_module(id, rows, defs, true)
             .inspect_err(|e| eprintln!("[cuda: no row kernels for format {id} ({e})]"))
             .ok()?;
         let get = |op: &str| self.module_kernel(module, &format!("{op}_{id}"));
@@ -4810,8 +4821,8 @@ impl CudaBackend {
             },
             mvjr: get("mvjr")?,
             mv_threads: threads,
-            mv_block: threads / 32,
-            mvp_block: threads / 32,
+            mv_block: threads / 32 * rows.max(1),
+            mvp_block: threads / 32 * rows.max(1),
             mvft_on: mvft_kind(kind, self.integrated),
         })
     }
@@ -4825,20 +4836,21 @@ impl CudaBackend {
     }
 
     /// Q8 and symmetric Q4 decode products only need the row entry
-    /// points. Reuse a full module if a prompt graph loaded one.
+    /// points. On Turing the full module needs instructions from
+    /// Ampere, so use the row kernels even after a failed graph load.
     fn quant_row_kernels(&self, i: usize) -> Option<RowKernels> {
         let (id, name, defs) = Self::QUANT_FORMATS[i];
-        if !self.host_rows || self.sm != (12, 1) || self.gg.get(&id)?.get().is_some() {
+        if self.sm != (7, 5) && (!self.host_rows || self.sm != (12, 1) || self.gg.get(&id)?.get().is_some()) {
             return self.native_gg_kernels(id, name, defs).map(RowKernels::from);
         }
         *self.quant_rows[i].get_or_init(|| self.row_kernels(id, defs, crate::ggml::GgmlType::F32))
     }
 
     /// Reuse a full BF16 module where present. Keep the full module for
-    /// matvecs configured with `MV_ROWS`, including discrete GPUs.
+    /// matvecs configured with `MV_ROWS` except on Turing.
     fn bf16_row_kernels(&self) -> Option<RowKernels> {
         use crate::ggml::GgmlType::BF16;
-        if mv_rows(BF16, self.integrated) != 0 || self.gg.get(&BF16.id())?.get().is_some() {
+        if self.sm != (7, 5) && (mv_rows(BF16, self.integrated) != 0 || self.gg.get(&BF16.id())?.get().is_some()) {
             return self.gg_kernels(BF16).map(RowKernels::from);
         }
         *self.bf16_rows.get_or_init(|| self.row_kernels(BF16.id(), "", BF16))
@@ -7789,6 +7801,23 @@ mod tests {
         }
     }
 
+    /// NVRTC only, no device required. The full GGML source uses
+    /// Ampere warp reductions and async copies, absent on Turing.
+    #[test]
+    #[ignore = "requires NVRTC with sm_75 support"]
+    fn turing_native_row_modules_compile() {
+        for (id, rows, defs) in [
+            (30, 1, ""),
+            (30, 0, ""),
+            (200, 0, ""),
+            (201, 0, "#define SCALES_F16 1\n"),
+            (201, 0, "#define PACKED_MXFP4 1\n"),
+        ] {
+            let (src, _) = CudaBackend::gg_source(id, rows, defs, true);
+            nvrtc_image_as(&src, "ggml.cu", (7, 5), true, None).unwrap();
+        }
+    }
+
     #[test]
     fn native_rows_match_full_modules() {
         use crate::ggml::GgmlType::BF16;
@@ -7844,6 +7873,15 @@ mod tests {
             let shifted = &mut buf[offset..offset + x.len()];
             shifted.copy_from_slice(&x);
             assert_eq!(short, run(shifted));
+            if be.sm == (7, 5) {
+                let id = if fmt == 0 {
+                    BF16.id()
+                } else {
+                    CudaBackend::QUANT_FORMATS[fmt - 1].0
+                };
+                assert!(be.gg[&id].get().is_none());
+                continue;
+            }
             if fmt == 0 {
                 let specialized = mv_rows(BF16, be.integrated) == 0;
                 assert_eq!(be.bf16_rows.get().is_some(), specialized);

@@ -383,6 +383,7 @@ __device__ __forceinline__ float warp_max(float v) {
 #define PDL_GO()
 #endif
 #endif
+#ifndef ROWS_ONLY
 // A warp's 32 values (v, lane `lane`) rounded to int8 as the CPU's decode kernels round a block
 // (q = round(v 127 / amax)): 32 bytes at q, (d, d sum q) at *d (`dq8_x`, and the epilogues that
 // round their outputs for the matvec after them: the same operations).
@@ -401,6 +402,7 @@ __device__ __forceinline__ void q8_round32(float v, u32 lane, u8* q, float2* d) 
         *d = make_float2(dd, __fmul_rn(dd, (float)s));
     }
 }
+#endif // ROWS_ONLY
 // A warp's rows (`bytes` from p) asked into L2 while its kernel waits for the grids before it
 // (weights: nothing before them writes them).
 __device__ __forceinline__ void pdl_prefetch(const u8* p, u64 bytes, u32 lane) {
@@ -1345,6 +1347,7 @@ __device__ __forceinline__ void mvp_body(const W& w, const W& w2, const float* x
     }
 }
 
+#ifndef ROWS_ONLY
 // `mvp_body` over up to MVFT tokens in one sweep of both matrices (`mvpft_K`), each token its
 // one-token launch's bits (as `mvft_body`).
 template <int K>
@@ -4344,7 +4347,6 @@ __device__ __forceinline__ void mvxg_body(const W* tab, const W* tab2, const flo
         }
     }
 }
-#ifndef ROWS_ONLY
 // x's rows (n floats, xs apart; grid (blocks, rows), a warp per block of 32) rounded to int8 for
 // `mvq_K`: rows of n bytes at xq, per block (d, d sum q) at xd (rows of n / 32).
 extern "C" __global__ void __launch_bounds__(256) dq8_x(const float* x, u32 n, u32 xs, u8* xq, float2* xd) {
