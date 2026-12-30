@@ -321,7 +321,7 @@ fn engram_rows(m: &DeepSeek4Model, sess: &mut DeepSeek4Session, token: u32, out:
         hash.ids(e.li, &sess.eng, pos, &mut ids);
         ids.iter_mut().for_each(|r| *r += e.base);
         if let Some(s) = &m.stream {
-            let rows: Vec<(usize, usize)> = ids.iter().flat_map(|&r| e.table.row_ranges(r, ed)).collect();
+            let rows: Vec<(usize, usize)> = ids.iter().flat_map(|&r| e.table.row_spans(r, ed)).collect();
             s.need_ranges(&rows);
         }
         let at = out.len();

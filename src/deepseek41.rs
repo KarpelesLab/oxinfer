@@ -465,7 +465,7 @@ fn engram(m: &DeepSeek4Model, e: &Engram, hist: &[i32], start: usize, t: usize, 
     }
     let ph = prof::phase(12, "engram rows");
     if let Some(s) = &m.stream {
-        let rows: Vec<(usize, usize)> = ids.iter().flat_map(|&r| e.table.row_ranges(r, ed)).collect();
+        let rows: Vec<(usize, usize)> = ids.iter().flat_map(|&r| e.table.row_spans(r, ed)).collect();
         s.need_ranges(&rows);
     }
     let mut emb = vec![0f32; t * cols * ed];

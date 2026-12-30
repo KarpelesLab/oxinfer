@@ -149,12 +149,12 @@ impl NgramTable<'_> {
         let (t, r) = self.part(r);
         t.row(r, out);
     }
-    fn row_ranges(&self, r: usize) -> Vec<(usize, usize)> {
-        if self.lamq.is_some() {
-            return Vec::new();
-        }
-        let (t, r) = self.part(r);
-        t.row_ranges(r, self.dim)
+    fn row_ranges(&self, r: usize) -> impl Iterator<Item = (usize, usize)> {
+        self.lamq
+            .is_none()
+            .then(|| self.part(r))
+            .into_iter()
+            .flat_map(|(t, r)| t.row_spans(r, self.dim))
     }
 }
 
@@ -196,19 +196,14 @@ impl<'a> Ple<'a> {
     /// heads. Earlier tokens past an EOS (or before the start) read as EOS.
     fn rows(&self, toks: &[u32], i: usize, out: &mut Vec<usize>) {
         let eos = self.eos;
-        let mut ctx = vec![eos as u64; self.n];
-        ctx[0] = toks[i] as u64;
+        // Each longer n-gram extends the previous hash by one token.
+        let mut mixed = (toks[i] as u64).wrapping_mul(self.mult[0]);
         let mut cut = false;
-        for (s, c) in ctx.iter_mut().enumerate().skip(1) {
-            let t = if cut || i < s { eos } else { toks[i - s] };
-            cut = cut || i < s || t == eos;
-            *c = if cut { eos as u64 } else { t as u64 };
-        }
         for g in 2..=self.n {
-            let mut mixed = ctx[0].wrapping_mul(self.mult[0]);
-            for j in 1..g {
-                mixed ^= ctx[j].wrapping_mul(self.mult[j]);
-            }
+            let j = g - 1;
+            let t = if cut || i < j { eos } else { toks[i - j] };
+            cut = t == eos;
+            mixed ^= (t as u64).wrapping_mul(self.mult[j]);
             let base = (g - 2) * self.per_ngram;
             for hh in base..base + self.per_ngram {
                 out.push((mixed % self.sizes[hh] + self.offsets[hh]) as usize);
@@ -3015,7 +3010,7 @@ fn ngram_inline(table: &NgramTable, jobs: &[(usize, usize)]) -> bool {
     static MODE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     match *MODE.get_or_init(|| std::env::var("OXINFER_NGRAM_POOL1").ok().map(|v| v == "0")) {
         Some(inline) => inline,
-        None => jobs.iter().all(|&(r, _)| table.row_ranges(r).iter().all(|&(a, n)| resident(a, n))),
+        None => jobs.iter().all(|&(r, _)| table.row_ranges(r).all(|(a, n)| resident(a, n))),
     }
 }
 

@@ -135,36 +135,50 @@ impl<'a> Table<'a> {
     /// The memory row `r` (of `cols` values) is read from, for tables that borrow mapped
     /// memory (weight streaming reads these spans ahead of the lookup).
     pub fn row_ranges(&self, r: usize, cols: usize) -> Vec<(usize, usize)> {
+        self.row_spans(r, cols).collect()
+    }
+
+    /// At most three spans (MLX codes, scales and biases). Streaming an
+    /// n-gram prompt gathers many rows into a single buffer.
+    pub(crate) fn row_spans(&self, r: usize, cols: usize) -> impl Iterator<Item = (usize, usize)> + use<> {
         fn span<T>(v: &[T]) -> (usize, usize) {
             (v.as_ptr() as usize, std::mem::size_of_val(v))
         }
+        let mut spans = [(0, 0); 3];
+        let mut n = 0;
+        let mut push = |s| {
+            spans[n] = s;
+            n += 1;
+        };
         let bpr = cols / crate::quant::QBLOCK;
         match self {
-            Table::Bf16(w) => vec![span(&w[r * cols..(r + 1) * cols])],
-            Table::Q8(m) => vec![span(&m.q[r * cols..(r + 1) * cols]), span(&m.scales[r * bpr..(r + 1) * bpr])],
-            Table::Q4(m) => vec![
-                span(&m.q[r * cols / 2..(r + 1) * cols / 2]),
-                span(&m.scales[r * bpr..(r + 1) * bpr]),
-            ],
-            // (An interleaved table's row is spread over its group of four rows.)
+            Table::Bf16(w) => push(span(&w[r * cols..(r + 1) * cols])),
+            Table::Q8(m) => {
+                push(span(&m.q[r * cols..(r + 1) * cols]));
+                push(span(&m.scales[r * bpr..(r + 1) * bpr]));
+            }
+            Table::Q4(m) => {
+                push(span(&m.q[r * cols / 2..(r + 1) * cols / 2]));
+                push(span(&m.scales[r * bpr..(r + 1) * bpr]));
+            }
+            // An interleaved table's row is spread over its group of four rows.
             Table::Gguf(m) if m.x4 => {
                 let gb = 4 * m.row_bytes();
-                vec![span(&m.data[r / 4 * gb..(r / 4 + 1) * gb])]
+                push(span(&m.data[r / 4 * gb..(r / 4 + 1) * gb]));
             }
-            Table::Gguf(m) => vec![span(m.row(r))],
+            Table::Gguf(m) => push(span(m.row(r))),
             Table::Mlx { parts, q } => {
                 let group_bytes = cols / q.group * 2;
-                let mut spans = Vec::with_capacity(3);
                 for (part, bytes) in parts.iter().zip([cols * q.bits / 8, group_bytes, group_bytes]) {
                     if let TablePart::Mem(b) = part {
-                        spans.push(span(&b[r * bytes..(r + 1) * bytes]));
+                        push(span(&b[r * bytes..(r + 1) * bytes]));
                     }
                 }
-                spans
             }
-            Table::Host { .. } | Table::Lamq(_) => Vec::new(),
-            Table::Folded(t, _) | Table::Adapted(t, _) => t.row_ranges(r, cols),
+            Table::Host { .. } | Table::Lamq(_) => {}
+            Table::Folded(t, _) | Table::Adapted(t, _) => return t.row_spans(r, cols),
         }
+        spans.into_iter().take(n)
     }
 
     /// A row of the common in-memory MLX lookup tables. Access scales
