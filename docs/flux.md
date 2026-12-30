@@ -493,7 +493,7 @@ and the CLI picks the mode from the flags and the transformer's input width:
 small updates, and saves a full copy of the transformer.
 
 CUDA and Metal can keep both products on the device in a whole FLUX.1 pass. This covers the
-QKV and output projections of double and single blocks, including all four HunyuanWorld-1.0
+QKV and output projections of double and single blocks, including all four [HunyuanWorld-1.0](hunyuan-world.md)
 adapters. The factors must be exactly representable in bf16 after applying the scale. The
 products use the same input precision as the base projection. The per-operation path adds the
 update in f32 on the CPU and remains available for other adapter shapes and precisions.
@@ -508,6 +508,26 @@ oxinfer keeps. A key that is not a low-rank pair (DoRA, LoKr, LoHa) or a module 
 layer is an error; text-encoder modules (`lora_te1_*`, `text_encoder.*`) are not applied and the
 load line says how many there were (`[lora FILE x1: 504 modules applied, rank 64]`). Few-step
 LoRAs keep the model's scheduler; give `--steps` yourself.
+
+To compare a HunyuanWorld adapter on CUDA or Metal with the CPU, run this test
+from the checkout with local paths to the matching FLUX transformer and adapter.
+
+```sh
+OXINFER_FLUX_MODEL=/models/flux1-fill-dev-Q4_0.gguf \
+OXINFER_WORLD_ADAPTER=/models/HunyuanWorld-PanoDiT-Image/lora.safetensors \
+cargo test --profile ci --no-default-features --features gpu --lib -- \
+    --ignored world_device_pass --nocapture
+```
+
+The test requires a whole device pass and checks the prediction against the CPU on the
+same 15 synthetic image tokens and 128 text rows. It uses zero text embeddings by default.
+To supply cached embeddings, set `OXINFER_FLUX_DUMP` to a folder containing `t5_in.bin`
+(128 × 4096) and `pooled_in.bin` (768), both little-endian f32. Add
+`OXINFER_FLUX_LAYERS=1,1` to run only the first double and single blocks.
+
+With the zero embeddings above, FLUX.1 Fill Q4_0 and PanoDiT-Image, the prediction
+after all 57 blocks differed from the CPU by 7.8e-6 relative L2 on an RTX 5080
+(split inputs) and 7.4e-4 on an M3 Ultra.
 
 **Single files.** `--model` (or `--transformer`) takes a BFL-layout safetensors file
 (`flux1-dev.safetensors`, `flux1-kontext-dev.safetensors`, also with ComfyUI's
