@@ -1592,6 +1592,17 @@ weight formats were cached, the graph caches were empty and the driver's
 cache was off. The two modules use the `OXINFER_CUDA_PRECOMPILE` budget
 below. With fewer than two workers they load serially.
 
+The CUDA kernels for packed MXFP4 expert rows and native BF16 short
+products on GB10 compile separately from the full GGML modules. Native
+BF16 reuses the full module when loaded or when the kernel uses
+`MV_ROWS`. On that Spark, `mistral5_check --long` with Nano, 512 prompt
+tokens, 16 steps and a replay of those steps took 10.69 and 10.84 seconds
+with the full modules, 6.54 and 6.55 with the smaller modules (ABBA).
+These are wall times with empty kernel caches, the driver cache off and a
+warm file cache. The cache files for these two formats together fell from
+2.55 to 0.98 MiB. The hidden rows, final selections and logits matched
+byte for byte at 511, 512 and 4,096 prompt tokens.
+
 On December 30, on a shared Threadripper 9970X with an RTX 5080 and NVRTC 13.4,
 `CudaBackend::new(0)` took 838 ms before and 123 ms with a cache hit (medians of
 five fresh processes per build in alternating order, driver's own cache warm).

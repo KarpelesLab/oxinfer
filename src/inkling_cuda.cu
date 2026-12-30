@@ -4335,6 +4335,7 @@ __device__ __forceinline__ void mvxg_body(const W* tab, const W* tab2, const flo
         }
     }
 }
+#ifndef ROWS_ONLY
 // x's rows (n floats, xs apart; grid (blocks, rows), a warp per block of 32) rounded to int8 for
 // `mvq_K`: rows of n bytes at xq, per block (d, d sum q) at xd (rows of n / 32).
 extern "C" __global__ void __launch_bounds__(256) dq8_x(const float* x, u32 n, u32 xs, u8* xq, float2* xd) {
@@ -4360,6 +4361,8 @@ __device__ __forceinline__ void gemmix_any(const W* tab, const GemmP& p, const u
     if constexpr (int_ok<K>()) gemmi_body<K, true>(tab[0], p, tab, list, tiles, adiv);
 }
 
+#endif // ROWS_ONLY
+
 // `GGML_ONLY` (the language models' decode and prefill plans, `cuda_decode.rs`): only the matvec
 // and the GEMMs of the kinds asked for.
 #ifdef GGML_ONLY
@@ -4377,7 +4380,7 @@ struct PkJob {
 // sweep: a job of several rows is an entry a row). Several small products (a mixture's routed
 // experts for a step, each a few hundred microseconds of weights) in one launch, where a
 // launch each costs as much as the product.
-#define KERNELS(K)                                                                                                                         \
+#define ROW_KERNELS(K)                                                                                                                     \
     extern "C" __global__ void __launch_bounds__(256) mvj_##K(const PkJob* jobs, u32 n_in, u32 n_out) {                                    \
         PkJob j = jobs[blockIdx.y];                                                                                                        \
         __builtin_assume(__isGlobal(j.x));                                                                                                 \
@@ -4400,7 +4403,12 @@ struct PkJob {
     extern "C" __global__ void __launch_bounds__(256)                                                                                      \
         mvft_##K(W w, const float* x, float* y, u32 n_in, u32 n_out, u32 xs, u32 ys, u32 mode, u32 nt) {                                   \
         mvft_body<K>(w, x, y, n_in, n_out, xs, ys, mode, nt);                                                                              \
-    }                                                                                                                                      \
+    }
+#ifdef ROWS_ONLY
+#define KERNELS(K) ROW_KERNELS(K)
+#else
+#define KERNELS(K)                                                                                                                         \
+    ROW_KERNELS(K)                                                                                                                        \
     extern "C" __global__ void __launch_bounds__(256)                                                                                      \
         mvpft_##K(W w, W w2, const float* x, float* y, u32 n_in, u32 n_out, u32 xs, u32 ys, u32 gelu, u32 nt) {                            \
         mvpft_body<K>(w, w2, x, y, n_in, n_out, xs, ys, gelu, nt);                                                                         \
@@ -4555,6 +4563,7 @@ extern "C" __global__ void __launch_bounds__(256) gemmhk_fix(GemmH p, const floa
     for (int e = 0; e < 4; e++)
         if (cc + e < p.n_out) o[e] += v[e];
 }
+#endif // ROWS_ONLY
 #else
 #define KERNELS(K)                                                                                                                         \
     extern "C" __global__ void __launch_bounds__(128) mv_##K(W w, const float* x, float* y, u32 n_in, u32 n_out, u32 xs, u32 ys, u32 mode) { \

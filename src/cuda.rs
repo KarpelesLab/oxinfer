@@ -1543,6 +1543,38 @@ pub(crate) fn f4_on() -> bool {
     *ON.get_or_init(|| std::env::var("OXINFER_CUDA_F4").map_or(true, |v| v != "0"))
 }
 
+/// Just the matvecs used for short rows and weights read in place.
+/// Native matrices can use these without loading the graph's GEMMs,
+/// int8 sweeps and routed expert kernels.
+#[derive(Clone, Copy)]
+struct RowKernels {
+    mv: *mut c_void,
+    mvp: *mut c_void,
+    mvft: *mut c_void,
+    mvj: *mut c_void,
+    mvjr: *mut c_void,
+    mv_threads: u32,
+    mv_block: u32,
+    mvp_block: u32,
+    mvft_on: bool,
+}
+
+impl From<GgKernels> for RowKernels {
+    fn from(k: GgKernels) -> Self {
+        Self {
+            mv: k.mv,
+            mvp: k.mvp,
+            mvft: k.mvft,
+            mvj: k.mvj,
+            mvjr: k.mvjr,
+            mv_threads: k.mv_threads,
+            mv_block: k.mv_block,
+            mvp_block: k.mvp_block,
+            mvft_on: k.mvft_on,
+        }
+    }
+}
+
 /// The kernels over one ggml block format: `inkling_cuda.cu` compiled for that format alone
 /// (`GGML_ONLY`) the first time a weight of it is uploaded, and kept on disk
 /// ([`CudaBackend::cached_module`]).
@@ -2050,7 +2082,7 @@ fn gg_supported(kind: crate::ggml::GgmlType) -> bool {
 
 type GgCache = std::collections::HashMap<u32, std::sync::OnceLock<Option<GgKernels>>>;
 
-/// The supported GGUF formats and four native variants. Reserve the slots up front so
+/// The supported GGUF formats and three native variants. Reserve the slots up front so
 /// lookups need no global lock. The modules themselves still load on demand.
 fn gg_cache() -> GgCache {
     use crate::ggml::GgmlType;
@@ -2059,7 +2091,7 @@ fn gg_cache() -> GgCache {
         .chain([GgmlType::NVFP4])
         .filter(|&k| gg_supported(k))
         .map(GgmlType::id)
-        .chain(200..=203)
+        .chain(200..=202)
         .map(|id| (id, std::sync::OnceLock::new()))
         .collect()
 }
@@ -2425,6 +2457,9 @@ pub struct CudaBackend {
     /// format together. Independent formats can compile in parallel. The loaded modules live
     /// as long as the backend. A failed compile or load caches None.
     gg: GgCache,
+    /// Row-only modules for native matrices. Each has its own source and cache file.
+    packed_rows: std::sync::OnceLock<Option<RowKernels>>,
+    bf16_rows: std::sync::OnceLock<Option<RowKernels>>,
     /// The memory [`Backend::matvec_packed`] and [`Backend::matvec_inplace`] read in place,
     /// by address with its length: its pages are locked ([`CudaBackend::pin_ranges`]).
     packed_seen: Mutex<LockedWeights>,
@@ -2598,6 +2633,8 @@ impl CudaBackend {
             host_rows: integrated != 0 && host_pages != 0 && std::env::var("OXINFER_CUDA_HOST_ROWS").map_or(true, |v| v != "0"),
             wcache: Default::default(),
             gg: gg_cache(),
+            packed_rows: Default::default(),
+            bf16_rows: Default::default(),
             packed_seen: Mutex::new(LockedWeights::default()),
             packed_off: std::sync::atomic::AtomicBool::new(false),
             packed_why: Mutex::new(String::new()),
@@ -2877,7 +2914,7 @@ impl CudaBackend {
             WeightRef::Q4(_) => (201, "Q4", "#define SCALES_F16 1\n", n_in / 2),
             _ => return None,
         };
-        let k = self.native_gg_kernels(id, id, name, defs)?;
+        let k = self.native_gg_kernels(id, name, defs)?;
         Some((
             k,
             Wg {
@@ -2893,10 +2930,9 @@ impl CudaBackend {
         ))
     }
 
-    /// [`Self::gg_compile`] for kernel id `id` (`K_*` in `inkling_cuda.cu`; `name` for
-    /// messages), with `defs` defined before the source; `q8`: the format has int8 matvecs.
-    fn gg_compile_id(&self, id: u32, name: &str, rows: u32, q8: bool, defs: &str) -> Option<GgKernels> {
-        let threads = mv_threads(integrated());
+    /// Compile a GGML format, optionally limited to the row products.
+    /// Preserve the format flags and tables of the full module.
+    fn gg_module(&self, id: u32, rows: u32, defs: &str, rows_only: bool) -> Result<*mut c_void> {
         let body = include_str!("inkling_cuda.cu");
         // Tests may take the kernels from a file (`ggml_bench`: no rebuild per kernel edit).
         #[cfg(test)]
@@ -2914,8 +2950,9 @@ impl CudaBackend {
             .ok()
             .and_then(|p| std::fs::read_to_string(p).ok())
             .unwrap_or_else(|| gemmq.to_string());
+        let (subset, gemmq): (&str, &str) = if rows_only { ("#define ROWS_ONLY 1\n", "") } else { ("", gemmq) };
         let src = format!(
-            "#define GGML_ONLY 1\n#define HAS_{id} 1\n#define MVQT_ROWS {}\n#define MVQS_MMA {}\n#define MVQS_MMA_ROWS {}\n#define F4T_ROWS {}\n#define F4PT_ROWS {}\n{defs}{def}{}{body}\n{gemmq}",
+            "#define GGML_ONLY 1\n#define HAS_{id} 1\n#define MVQT_ROWS {}\n#define MVQS_MMA {}\n#define MVQS_MMA_ROWS {}\n#define F4T_ROWS {}\n#define F4PT_ROWS {}\n{defs}{def}{subset}{}{body}\n{gemmq}",
             mvqt_rows(id),
             mvqst_mma(id),
             mvqs_mma_rows(),
@@ -2929,7 +2966,21 @@ impl CudaBackend {
         } else {
             tag
         };
-        match self.cached_module(&src, &format!("ggml-{{sm}}-{id}{tag}"), "ggml.cu") {
+        let suffix = if rows_only { "-rows" } else { "" };
+        self.cached_module(&src, &format!("ggml-{{sm}}-{id}{tag}{suffix}"), "ggml.cu")
+    }
+
+    fn module_kernel(&self, module: *mut c_void, name: &str) -> Option<*mut c_void> {
+        let c = CString::new(name).ok()?;
+        let mut f = std::ptr::null_mut();
+        (unsafe { self.cu.cuModuleGetFunction(&mut f, module, c.as_ptr()) } == 0).then_some(f)
+    }
+
+    /// [`Self::gg_compile`] for kernel id `id` (`K_*` in `inkling_cuda.cu`; `name` for
+    /// messages), with `defs` defined before the source; `q8`: the format has int8 matvecs.
+    fn gg_compile_id(&self, id: u32, name: &str, rows: u32, q8: bool, defs: &str) -> Option<GgKernels> {
+        let threads = mv_threads(integrated());
+        match self.gg_module(id, rows, defs, false) {
             Ok(module) => {
                 // (`mvq_body` and `dq8_x` wait for the grids before them.)
                 pdl_mark(
@@ -2943,11 +2994,7 @@ impl CudaBackend {
                         "dq8_x".to_string(),
                     ],
                 );
-                let get = |name: String| -> Option<*mut c_void> {
-                    let c = CString::new(name).ok()?;
-                    let mut f = std::ptr::null_mut();
-                    (unsafe { self.cu.cuModuleGetFunction(&mut f, module, c.as_ptr()) } == 0).then_some(f)
-                };
+                let get = |name: String| self.module_kernel(module, &name);
                 Some(GgKernels {
                     mv: get(format!("mv_{id}"))?,
                     gemmi: get(format!("gemmi_{id}"))?,
@@ -3142,13 +3189,12 @@ impl CudaBackend {
     /// The kernels over FP8 E4M3 rows with f32 block scales (`K_F8` of `inkling_cuda.cu`, compiled
     /// on first use as [`Self::quant_wg`]'s; the matvec with a warp per row).
     fn fp8_kernels(&self) -> Option<GgKernels> {
-        self.native_gg_kernels(202, 202, "F8_E4M3", "")
+        self.native_gg_kernels(202, "F8_E4M3", "")
     }
 
-    /// A native format using the ggml kernels. Two variants of kernel 201 have different
-    /// compilation flags, so the packed format has its own cache key.
-    fn native_gg_kernels(&self, key: u32, id: u32, name: &str, defs: &str) -> Option<GgKernels> {
-        *self.gg.get(&key)?.get_or_init(|| {
+    /// A native format using the full ggml kernels.
+    fn native_gg_kernels(&self, id: u32, name: &str, defs: &str) -> Option<GgKernels> {
+        *self.gg.get(&id)?.get_or_init(|| {
             let mut k = self.gg_compile_id(id, name, 0, false, defs)?;
             k.mvft_on = mvft_kind(crate::ggml::GgmlType::F32, integrated());
             Some(k)
@@ -3403,10 +3449,7 @@ impl CudaBackend {
     }
 
     fn graph_func(&self, hd: usize, name: &str) -> Option<*mut c_void> {
-        let c = CString::new(name).ok()?;
-        let mut f = std::ptr::null_mut();
-        let module = self.decode_module(hd)?;
-        (unsafe { self.cu.cuModuleGetFunction(&mut f, module, c.as_ptr()) } == 0).then_some(f)
+        self.module_kernel(self.decode_module(hd)?, name)
     }
 
     /// No references yet to the shared cache.
@@ -4629,10 +4672,43 @@ impl CudaBackend {
 }
 
 impl CudaBackend {
+    /// A warp per row, as in the full module without `MV_ROWS`.
+    fn row_kernels(&self, id: u32, defs: &str, kind: crate::ggml::GgmlType) -> Option<RowKernels> {
+        let module = self
+            .gg_module(id, 0, defs, true)
+            .inspect_err(|e| eprintln!("[cuda: no row kernels for format {id} ({e})]"))
+            .ok()?;
+        let get = |op: &str| self.module_kernel(module, &format!("{op}_{id}"));
+        let threads = mv_threads(self.integrated);
+        Some(RowKernels {
+            mv: get("mv")?,
+            mvp: get("mvp")?,
+            mvft: get("mvft")?,
+            mvj: get("mvj")?,
+            mvjr: get("mvjr")?,
+            mv_threads: threads,
+            mv_block: threads / 32,
+            mvp_block: threads / 32,
+            mvft_on: mvft_kind(kind, self.integrated),
+        })
+    }
+
     /// The kernels of [`Backend::matvec_packed`]: `K_OQ4`'s compiled with `PACKED_MXFP4`
     /// (`inkling_cuda.cu`), once.
-    fn packed_kernels(&self) -> Option<GgKernels> {
-        self.native_gg_kernels(203, 201, "MXFP4-packed", "#define PACKED_MXFP4 1\n")
+    fn packed_kernels(&self) -> Option<RowKernels> {
+        *self
+            .packed_rows
+            .get_or_init(|| self.row_kernels(201, "#define PACKED_MXFP4 1\n", crate::ggml::GgmlType::F32))
+    }
+
+    /// Reuse a full BF16 module where present. Keep the full module for
+    /// matvecs configured with `MV_ROWS`, including discrete GPUs.
+    fn bf16_row_kernels(&self) -> Option<RowKernels> {
+        use crate::ggml::GgmlType::BF16;
+        if mv_rows(BF16, self.integrated) != 0 || self.gg.get(&BF16.id())?.get().is_some() {
+            return self.gg_kernels(BF16).map(RowKernels::from);
+        }
+        *self.bf16_rows.get_or_init(|| self.row_kernels(BF16.id(), "", BF16))
     }
 }
 
@@ -4784,7 +4860,7 @@ impl CudaBackend {
     /// One launch for the lot where the jobs are one shape (a mixture's experts): a table
     /// entry a job on the format's sweep (`mvj_K`), or a row on its one-row matvec
     /// (`mvjr_K`); else a launch a job.
-    fn rows_in_place(&self, k: GgKernels, jobs: &mut [HostJob], packed: bool) -> bool {
+    fn rows_in_place(&self, k: RowKernels, jobs: &mut [HostJob], packed: bool) -> bool {
         let fits = |j: &HostJob| {
             (1..=ROWS_MAX).contains(&j.t)
                 && j.x.len() >= j.t * j.n_in
@@ -5907,13 +5983,16 @@ impl Backend for CudaBackend {
                 y: &mut *j.y,
             })
             .collect();
-        self.rows_in_place(k, &mut hj, false)
+        self.rows_in_place(k.into(), &mut hj, false)
     }
 
     fn matvec_rows(&self, x: &[f32], t: usize, n_in: usize, jobs: &mut [crate::gpu::RowsJob]) -> bool {
         if jobs.is_empty() || !(1..=ROWS_MAX).contains(&t) || !n_in.is_multiple_of(32) || x.len() < t * n_in || !self.bind() {
             return false;
         }
+        // Gate and up must use the same module even if another thread
+        // finishes loading the full BF16 kernels between the two lookups.
+        let bf16 = std::cell::OnceCell::new();
         let mut ws = Vec::with_capacity(jobs.len());
         let mut y_total = 0usize;
         for j in jobs.iter() {
@@ -5922,11 +6001,14 @@ impl Backend for CudaBackend {
                 || (jobs.len() == 1 && j.up.is_none() && j.n_out >= QUANT_ROWS_MIN && !crate::gpu::exact()))
                 && crate::qwen::prefill_gpu(usize::MAX, "plan");
             let gg = |w: &WeightRef, d: &DeviceWeight| match w {
-                WeightRef::Gguf(_) => d.downcast_ref::<CudaWeightBox>().and_then(|b| Wg::of(&b.0)),
+                WeightRef::Gguf(_) => d
+                    .downcast_ref::<CudaWeightBox>()
+                    .and_then(|b| Wg::of(&b.0))
+                    .map(|(k, w)| (RowKernels::from(k), w)),
                 // (With the prefill plans off, `OXINFER_PREFILL_GPU=0`, the CPU's head too: the
                 // op-by-op prompt path then gives the CPU's logits bit for bit.)
                 WeightRef::Bf16(v) if v.len() == j.n_out * n_in && crate::qwen::prefill_gpu(usize::MAX, "plan") => {
-                    let k = self.gg_kernels(crate::ggml::GgmlType::BF16)?;
+                    let k = (*bf16.get_or_init(|| self.bf16_row_kernels()))?;
                     let b = d.downcast_ref::<CudaWeightBox>()?;
                     Some((
                         k,
@@ -5944,7 +6026,7 @@ impl Backend for CudaBackend {
                 // Q8 and Q4 (not affine): a vocabulary's matrix alone, unless exact.
                 WeightRef::Q8(_) | WeightRef::Q4(_) if head => {
                     let b = d.downcast_ref::<CudaWeightBox>()?;
-                    self.quant_wg(w, &b.0, n_in)
+                    self.quant_wg(w, &b.0, n_in).map(|(k, w)| (RowKernels::from(k), w))
                 }
                 _ => None,
             };
@@ -7443,6 +7525,54 @@ mod tests {
             );
             assert!(y2 == y0);
         }
+    }
+
+    #[test]
+    fn native_bf16_rows_match_full_module() {
+        use crate::ggml::GgmlType::BF16;
+        let Some(be) = backend() else { return };
+        if !crate::qwen::prefill_gpu(usize::MAX, "plan") {
+            return;
+        }
+        let (n_in, n_out) = (512, 320);
+        let mut seed = 11;
+        let a = bf16(n_in * n_out, &mut seed);
+        let b = bf16(n_in * n_out, &mut seed);
+        let da = be.upload(&WeightRef::Bf16(&a), n_out, n_in).unwrap();
+        let db = be.upload(&WeightRef::Bf16(&b), n_out, n_in).unwrap();
+        let x = input(8, n_in, &mut seed);
+        let run = || {
+            let mut result = Vec::new();
+            for t in [1, 3, 8] {
+                let (mut first, mut pair) = (vec![f32::NAN; t * n_out], vec![f32::NAN; t * n_out]);
+                let mut jobs = [
+                    crate::gpu::RowsJob {
+                        w: WeightRef::Bf16(&a),
+                        dev: &da,
+                        up: None,
+                        n_out,
+                        y: &mut first,
+                    },
+                    crate::gpu::RowsJob {
+                        w: WeightRef::Bf16(&a),
+                        dev: &da,
+                        up: Some((WeightRef::Bf16(&b), &db)),
+                        n_out,
+                        y: &mut pair,
+                    },
+                ];
+                assert!(be.matvec_rows(&x[..t * n_in], t, n_in, &mut jobs));
+                result.extend(first.into_iter().chain(pair).map(f32::to_bits));
+            }
+            result
+        };
+        let short = run();
+        let specialized = mv_rows(BF16, be.integrated) == 0;
+        assert_eq!(be.bf16_rows.get().is_some(), specialized);
+        assert_eq!(be.gg[&BF16.id()].get().is_none(), specialized);
+        let full = be.gg_kernels(BF16).unwrap();
+        assert_eq!(be.bf16_row_kernels().unwrap().mv, full.mv);
+        assert_eq!(short, run());
     }
 
     /// `matvec_rows` over GGUF weights (the prompt's LM head, a draft's rows): 1 to 4 rows, a
