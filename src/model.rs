@@ -2514,11 +2514,6 @@ impl LayerCache {
     pub(crate) fn set_limit(&mut self, n: usize) {
         self.limit = n.max(1);
     }
-    /// [`Self::set_limit`]'s positions.
-    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
-    pub(crate) fn limit(&self) -> usize {
-        self.limit
-    }
     /// An empty cache storing half keys and values (see [`Self::is_half`]) when `half`.
     #[allow(dead_code)]
     pub(crate) fn new_with(n_kv: usize, hd: usize, half: bool) -> Self {
@@ -2945,8 +2940,22 @@ impl LayerCache {
             (_, false) => o.copy_from_slice(&self.v[at]),
         }
     }
+}
+
+// Only the CUDA and Metal decode plans need these views. The Intel
+// macOS slice of the universal binary builds with GPU support but has
+// neither backend.
+#[cfg(any(
+    test,
+    all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))),
+    all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64")
+))]
+impl LayerCache {
+    /// [`Self::set_limit`]'s positions.
+    pub(crate) fn limit(&self) -> usize {
+        self.limit
+    }
     /// The keys and values of positions `from..to` as f32 (widened from a half or q8 cache).
-    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     pub(crate) fn rows_f32(&self, from: usize, to: usize) -> (std::borrow::Cow<'_, [f32]>, std::borrow::Cow<'_, [f32]>) {
         let r = from * self.n_kv * self.hd..to * self.n_kv * self.hd;
         match self.fmt {
@@ -2966,6 +2975,9 @@ impl LayerCache {
             _ => (self.k[r.clone()].into(), self.v[r].into()),
         }
     }
+}
+
+impl LayerCache {
     /// Overwrites the value row of KV head `kvh` at cached position `pos` (a device copy then
     /// syncs again from there).
     pub(crate) fn set_v(&mut self, pos: usize, kvh: usize, row: &[f32]) {
