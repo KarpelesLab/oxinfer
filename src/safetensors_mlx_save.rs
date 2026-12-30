@@ -126,6 +126,7 @@ impl ModelFiles {
 #[derive(Default)]
 pub(super) struct Writer {
     fused: Option<(String, Vec<Q4Matrix>)>,
+    dense: Vec<u16>,
 }
 
 impl Writer {
@@ -133,23 +134,24 @@ impl Writer {
         match part {
             Part::Dense(name) => {
                 let t = files.info(name).unwrap();
-                let cols = t.shape[1];
                 let group = t.mlx.unwrap().group;
                 let base = name.strip_suffix(".weight").unwrap_or(name);
                 let w = files.bytes(name)?;
                 let scales = words::<u16>(files.bytes(&format!("{base}.scales"))?);
                 let biases = words::<u16>(files.bytes(&format!("{base}.biases"))?);
-                let mut row = vec![0u16; cols];
-                for (r, codes) in w.chunks_exact(cols).enumerate() {
-                    for (g, chunk) in row.chunks_exact_mut(group).enumerate() {
-                        let i = r * (cols / group) + g;
-                        let s = crate::kernels::bf16_to_f32(scales[i]);
-                        let b = crate::kernels::bf16_to_f32(biases[i]);
-                        for (y, &code) in chunk.iter_mut().zip(&codes[g * group..]) {
-                            *y = half::bf16::from_f32(s * code as f32 + b).to_bits();
-                        }
-                    }
-                    f.write_all(as_bytes(&row))?;
+                // Bound scratch even for a 500M-value output projection.
+                // Stripes finish at a group boundary so they can use the
+                // regular parallel loader without retaining the BF16 copy.
+                let stride = (4 * 1024 * 1024 / group).max(1) * group;
+                if self.dense.len() < w.len().min(stride) {
+                    self.dense.resize(w.len().min(stride), 0);
+                }
+                for (i, codes) in w.chunks(stride).enumerate() {
+                    let first = i * stride / group;
+                    let last = first + codes.len() / group;
+                    let dst = &mut self.dense[..codes.len()];
+                    super::mlx8_bf16(codes, &scales[first..last], &biases[first..last], group, dst);
+                    f.write_all(as_bytes(dst))?;
                 }
             }
             Part::Down(name) => {
