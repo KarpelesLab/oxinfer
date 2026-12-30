@@ -305,6 +305,34 @@ impl PreTokenizer {
         })
     }
 
+    /// With a final isolated regex split and byte alphabet conversion
+    /// the model can consume each range directly. An isolated split
+    /// keeps both the matches and the text between them, even inverted.
+    pub fn byte_level_split(&self) -> Option<&Regex> {
+        use PreTokenizer::{ByteLevel, Sequence, Split};
+        match self {
+            ByteLevel {
+                add_prefix_space: false,
+                use_regex: true,
+            } => Some(gpt2_regex()),
+            Sequence(v) => match &v[..] {
+                [
+                    Split {
+                        pattern: Pattern::Re(re),
+                        behavior: Behavior::Isolated,
+                        ..
+                    },
+                    ByteLevel {
+                        add_prefix_space: false,
+                        use_regex: false,
+                    },
+                ] => Some(re),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// Whether a Metaspace with `prepend_scheme: first` is in there.
     pub fn uses_first(&self) -> bool {
         match self {

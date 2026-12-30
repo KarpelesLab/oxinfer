@@ -362,10 +362,14 @@ digits took 0.38 ms instead of 333 ms (median of eight pairs).
 
 ### Repeated pieces in long prompts
 
-For deterministic BPE with at least 64 pieces, the encoder reuses the
-output ranges of up to 4,096 different pieces in the same text. The table
-borrows the pieces and disappears when encoding finishes. It is skipped
-for merge dropout, early truncation and whole-word lookup (including Qwen4).
+For deterministic BPE the encoder reuses output ranges for up to 4,096
+different pieces within one call. The table borrows the pieces and
+disappears when encoding finishes.
+The encoder skips it for merge dropout, early truncation and short inputs.
+An isolated regex split followed by ByteLevel conversion can use ranges of
+the normalized text directly. This saves a string allocation per piece, and
+a repeated piece can skip the conversion too. Models with whole-word
+lookup use the table only where it also saves this conversion.
 
 On the same Threadripper, OmniCoder-9B encoded `src/gguf.rs` (36,368 tokens)
 in 9.2 ms, down from 16.6 ms. Sixteen copies of `tools/bench/corpus.txt`

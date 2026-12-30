@@ -1066,7 +1066,7 @@ impl Tokenizer {
 
     /// The pieces of one text, in order: added tokens and pre-tokenized text. `literal`: the
     /// text holds no added token (their spellings are text).
-    fn splits(&self, text: &str, literal: bool, out: &mut Vec<Seg>) {
+    fn splits(&self, text: &str, literal: bool, pre: Option<&PreTokenizer>, out: &mut Vec<Seg>) {
         let mut raw = Vec::new();
         self.split_added(Piece::segment(text.to_string(), 0), &self.raw_matcher, literal, &mut raw);
         for seg in raw {
@@ -1098,7 +1098,7 @@ impl Tokenizer {
                                 if p.s.is_empty() {
                                     continue;
                                 }
-                                match &self.pre_tokenizer {
+                                match pre {
                                     Some(t) => out.extend(t.apply(vec![p]).into_iter().map(Seg::Text)),
                                     None => out.push(Seg::Text(p)),
                                 }
@@ -1110,35 +1110,56 @@ impl Tokenizer {
         }
     }
 
-    /// Reuse deterministic BPE results within one long prompt. The entries
-    /// borrow the split text and point into the output, so they neither copy
-    /// strings nor retain prompt content across calls.
-    fn tokenize_pieces(&self, segs: Vec<Seg>, ids: &mut Vec<u32>) -> Result<()> {
+    /// A long prompt can reuse deterministic BPE results within the
+    /// call. ByteLevel maps each input byte to exactly one character, so
+    /// equal input ranges can share a result even before conversion.
+    fn tokenize_pieces<'a>(&self, segs: &'a [Seg], re: Option<&regex::Regex>, ids: &mut Vec<u32>) -> Result<()> {
         const MAX_PIECES: usize = 4096;
-        if segs.len() < 64 || !self.model.cache_pieces() {
-            for seg in segs {
-                match seg {
-                    Seg::Token(id) => ids.push(id),
-                    Seg::Text(p) => self.model.tokenize(&p.s, ids)?,
-                }
-            }
-            return Ok(());
-        }
+        let reusable = self.model.cache_pieces(re.is_some());
         let mut seen = HashMap::new();
-        for seg in &segs {
+        let mut scratch = String::new();
+        let mut piece = |word: &'a str, cache: bool, ids: &mut Vec<u32>| -> Result<()> {
+            if word.is_empty() {
+                return Ok(());
+            }
+            if cache && let Some(&(start, end)) = seen.get(word) {
+                ids.extend_from_within(start..end);
+                return Ok(());
+            }
+            let start = ids.len();
+            let input = if re.is_some() && !word.as_bytes().iter().all(u8::is_ascii_graphic) {
+                let alphabet = pretok::bytes_char();
+                scratch.clear();
+                scratch.extend(word.bytes().map(|b| alphabet[b as usize]));
+                scratch.as_str()
+            } else {
+                word
+            };
+            self.model.tokenize(input, ids)?;
+            if cache && seen.len() < MAX_PIECES {
+                seen.insert(word, (start, ids.len()));
+            }
+            Ok(())
+        };
+        for seg in segs {
             match seg {
                 Seg::Token(id) => ids.push(*id),
-                Seg::Text(p) => {
-                    if let Some(&(start, end)) = seen.get(p.s.as_str()) {
-                        ids.extend_from_within(start..end);
-                    } else {
-                        let start = ids.len();
-                        self.model.tokenize(&p.s, ids)?;
-                        if seen.len() < MAX_PIECES {
-                            seen.insert(p.s.as_str(), (start, ids.len()));
+                Seg::Text(p) => match re {
+                    None => piece(&p.s, reusable && segs.len() >= 64, ids)?,
+                    Some(re) => {
+                        let hits = re.find_iter(&p.s);
+                        let cache = reusable && (segs.len() >= 64 || hits.len() >= 64);
+                        let mut last = 0;
+                        for (a, b) in hits {
+                            if last < a {
+                                piece(&p.s[last..a], cache, ids)?;
+                            }
+                            piece(&p.s[a..b], cache, ids)?;
+                            last = b;
                         }
+                        piece(&p.s[last..], cache, ids)?;
                     }
-                }
+                },
             }
         }
         Ok(())
@@ -1147,11 +1168,18 @@ impl Tokenizer {
     /// The ids of one text (added tokens, normalizer, pre-tokenizer, model). With `limit`, the
     /// pieces are tokenized from the truncated end only until that many ids are reached (the
     /// reference's early truncation: later pieces are dropped).
-    fn tokenize(&self, text: &str, limit: Option<(usize, Direction)>, ids: &mut Vec<u32>) -> Result<()> {
+    fn tokenize(&self, text: &str, literal: bool, limit: Option<(usize, Direction)>, ids: &mut Vec<u32>) -> Result<()> {
         let mut segs = Vec::new();
-        self.splits(text, false, &mut segs);
+        // Early truncation needs access to both ends of the list of pieces.
+        let pre = self.pre_tokenizer.as_ref();
+        let re = if limit.is_none() {
+            pre.and_then(PreTokenizer::byte_level_split)
+        } else {
+            None
+        };
+        self.splits(text, literal, pre.filter(|_| re.is_none()), &mut segs);
         let Some((max, dir)) = limit else {
-            return self.tokenize_pieces(segs, ids);
+            return self.tokenize_pieces(&segs, re, ids);
         };
         let mut parts: Vec<Vec<u32>> = Vec::new();
         let mut total = 0;
@@ -1189,10 +1217,8 @@ impl Tokenizer {
     /// the tokenizer whose `added_tokens` are removed; for text a chat template must not read as
     /// markup (see [`crate::chat::Prompt`]).
     pub fn encode_literal(&self, text: &str) -> Result<Vec<u32>> {
-        let mut segs = Vec::new();
-        self.splits(text, true, &mut segs);
         let mut ids = Vec::with_capacity(text.len() / 3 + 4);
-        self.tokenize_pieces(segs, &mut ids)?;
+        self.tokenize(text, true, None, &mut ids)?;
         self.check_limit(&ids)?;
         Ok(ids)
     }
@@ -1239,11 +1265,11 @@ impl Tokenizer {
         match seq {
             InputSequence::Raw(s) => {
                 ids.reserve(s.len() / 3 + 4);
-                self.tokenize(s, limit, &mut ids)?;
+                self.tokenize(s, false, limit, &mut ids)?;
             }
             InputSequence::PreTokenized(words) => {
                 for w in words {
-                    self.tokenize(w, limit, &mut ids)?;
+                    self.tokenize(w, false, limit, &mut ids)?;
                 }
             }
         }

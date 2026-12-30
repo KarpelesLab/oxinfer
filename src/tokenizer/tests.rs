@@ -47,6 +47,55 @@ fn byte_level_decodes_across_tokens_and_keeps_literal_tokens_whole() {
 }
 
 #[test]
+fn byte_level_ranges_match_individual_pre_tokenized_pieces() {
+    use serde_json::json;
+    let mut vocab: HashMap<String, u32> = pretok::bytes_char()
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.to_string(), i as u32))
+        .collect();
+    for (i, s) in ["ab", "Ġab", "Ġa", "aba"].iter().enumerate() {
+        vocab.insert(s.to_string(), 256 + i as u32);
+    }
+    let text = "Ab🦇!\naba aB-語́\t 17\0".repeat(50) + " <tag>  abAB<tag>🎉ab";
+    for pre in [
+        json!({"type":"ByteLevel","add_prefix_space":false,"use_regex":true}),
+        json!({"type":"Sequence","pretokenizers":[
+            {"type":"Split","pattern":{"Regex":r" ?ab|\p{N}+|(?=語)"},"behavior":"Isolated","invert":true},
+            {"type":"ByteLevel","add_prefix_space":false,"use_regex":false}
+        ]}),
+    ] {
+        for whole in [true, false] {
+            let t = tok(&json!({
+                "normalizer":{"type":"Lowercase"},
+                "pre_tokenizer":pre,
+                "added_tokens":[{"id":260,"content":"<tag>","normalized":false,"special":true,"lstrip":true,"rstrip":true}],
+                "model":{"type":"BPE","vocab":vocab,"merges":["a b","Ġ ab","Ġ a"],"ignore_merges":whole}
+            })
+            .to_string());
+            assert!(t.pre_tokenizer.as_ref().unwrap().byte_level_split().is_some());
+            for literal in [true, false] {
+                let mut segs = Vec::new();
+                t.splits(&text, literal, t.pre_tokenizer.as_ref(), &mut segs);
+                let mut individual = Vec::new();
+                for seg in segs {
+                    match seg {
+                        Seg::Token(id) => individual.push(id),
+                        Seg::Text(p) => t.model.tokenize(&p.s, &mut individual).unwrap(),
+                    }
+                }
+                let ids = if literal {
+                    t.encode_literal(&text).unwrap()
+                } else {
+                    t.encode(text.as_str(), false).unwrap().get_ids().to_vec()
+                };
+                assert_eq!(ids, individual);
+            }
+        }
+    }
+}
+
+#[test]
 fn repeated_bpe_pieces_use_their_own_output_ranges() {
     let spec = r#"{
         "pre_tokenizer": {"type": "WhitespaceSplit"},
@@ -54,17 +103,18 @@ fn repeated_bpe_pieces_use_their_own_output_ranges() {
         "model": {"type": "BPE", "vocab": {"a": 0, "b": 1, "ab": 2}, "merges": ["a b"]}
     }"#;
     let t = tok(spec);
-    assert!(t.model.cache_pieces());
+    assert!(t.model.cache_pieces(false));
     // A single token, multiple tokens, a piece with no known symbols and an added token.
     let text = "ab ba xx <end> ".repeat(100);
     let mut out = vec![57];
-    t.tokenize(&text, None, &mut out).unwrap();
+    t.tokenize(&text, false, None, &mut out).unwrap();
     assert_eq!(out[0], 57);
     assert_eq!(out[1..], [2, 1, 0, 3].repeat(100));
     assert_eq!(t.encode_literal(&text).unwrap(), [2, 1, 0].repeat(100));
-    for setting in [r#""dropout": 0.25"#, r#""ignore_merges": true"#] {
+    for (setting, raw) in [(r#""dropout": 0.25"#, false), (r#""ignore_merges": true"#, true)] {
         let other = tok(&spec.replace(r#""merges":"#, &format!(r#"{setting}, "merges":"#)));
-        assert!(!other.model.cache_pieces());
+        assert!(!other.model.cache_pieces(false));
+        assert_eq!(other.model.cache_pieces(true), raw);
     }
 }
 

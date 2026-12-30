@@ -201,8 +201,10 @@ impl Model {
         }))
     }
 
-    pub(super) fn cache_pieces(&self) -> bool {
-        matches!(self, Model::Bpe(b) if b.o.dropout.is_none() && !b.o.ignore_merges)
+    pub(super) fn cache_pieces(&self, before_byte_level: bool) -> bool {
+        // For a model with whole-word lookup, a hit in this cache also
+        // saves the byte conversion when we still have the raw ranges.
+        matches!(self, Model::Bpe(b) if b.o.dropout.is_none() && (before_byte_level || !b.o.ignore_merges))
     }
 
     /// Appends the ids of `word` (one pre-tokenized piece) to `out`.
