@@ -30,11 +30,15 @@ use oxinfer::cuda::{kv_copies_bytes, set_kv_budget, set_plan_room};
 use oxinfer::engine::{Delta, Engine, EngineOptions, Message};
 use oxinfer::generate::Flow;
 use oxinfer::gpu::decode::{add_model_hook, plan_no_room_count, set_plan_room_wait};
+#[cfg(feature = "server")]
 use oxinfer::server::{Api, ApiRequest, ServerOptions};
+#[cfg(feature = "server")]
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(feature = "server")]
+use std::time::Instant;
 
 fn quiet(_: &Delta) -> Flow {
     Flow::Continue
@@ -54,6 +58,7 @@ fn told(why: &str) {
     TOLD.lock().unwrap().push(why.to_string());
 }
 
+#[cfg(feature = "server")]
 fn chat(api: &Arc<Api>, model: &str, i: usize) -> Value {
     let body = json!({
         "model": model,
@@ -73,11 +78,13 @@ fn chat(api: &Arc<Api>, model: &str, i: usize) -> Value {
     serde_json::from_slice(&r.body).unwrap()
 }
 
+#[cfg(feature = "server")]
 fn health(api: &Arc<Api>) -> Value {
     let r = api.handle(&ApiRequest::new("GET", "/health", None, vec![])).collect();
     serde_json::from_slice(&r.body).unwrap()
 }
 
+#[cfg(feature = "server")]
 fn loaded(api: &Arc<Api>, id: &str) -> bool {
     let st = api.status();
     st["models"]
@@ -188,6 +195,13 @@ fn a_request_left_to_the_host_says_so_and_idle_models_make_room() {
     drop(e);
     assert_eq!(kv_copies_bytes(), 0);
 
+    #[cfg(feature = "server")]
+    check_server(&plain);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "server")]
+fn check_server(plain: &std::path::Path) {
     // Through a server: two models, the first idle after a request. The second one's plan
     // finds no room; the server unloads the first, and the request runs on the device.
     let pairs = format!(
@@ -259,5 +273,4 @@ fn a_request_left_to_the_host_says_so_and_idle_models_make_room() {
         "the finished request's entry does not say it ran on the host: {recent:?}"
     );
     set_plan_room(true);
-    let _ = std::fs::remove_dir_all(&dir);
 }
