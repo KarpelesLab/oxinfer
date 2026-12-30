@@ -560,7 +560,7 @@ impl SafeTensors {
     }
 
     fn from_gguf(path: &Path, mmap: Storage, part: Option<&crate::gguf::Header>) -> Result<Self> {
-        let h = crate::gguf::parse_header(&mmap[..], mmap.len()).with_context(|| format!("{}", path.display()))?;
+        let h = crate::gguf::parse_weight_header(&mmap).with_context(|| format!("{}", path.display()))?;
         let mut tensors = HashMap::new();
         let named = match part {
             Some(first) => crate::gguf::hf_tensors_of(&h, first),

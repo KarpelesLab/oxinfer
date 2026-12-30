@@ -182,22 +182,30 @@ impl<R: Read> Reader<R> {
     fn len(&mut self) -> Result<usize> {
         let n = self.u64()?;
         // Bounds every allocation by something sane before trusting the file.
-        if n > 1 << 32 {
+        if n > 1 << 32 || n > usize::MAX as u64 {
             bail!("GGUF header: implausible length {n}");
         }
         Ok(n as usize)
     }
     fn string(&mut self) -> Result<String> {
         let n = self.len()?;
-        // Read as far as the file goes rather than allocating the length the file claims: a
-        // damaged length on a short file then costs only the bytes that are there.
-        let mut b = Vec::with_capacity(n.min(1 << 16));
-        (&mut self.r).take(n as u64).read_to_end(&mut b).context("GGUF header truncated")?;
-        if b.len() != n {
-            bail!("GGUF header truncated");
-        }
+        // Short strings (a vocabulary can have half a million of them) go
+        // straight into their final allocation. For a larger length, grow
+        // only as far as the file goes in case the length was damaged.
+        let b = if n <= 1 << 16 {
+            let mut b = vec![0; n];
+            self.r.read_exact(&mut b).context("GGUF header truncated")?;
+            b
+        } else {
+            let mut b = Vec::with_capacity(1 << 16);
+            (&mut self.r).take(n as u64).read_to_end(&mut b).context("GGUF header truncated")?;
+            if b.len() != n {
+                bail!("GGUF header truncated");
+            }
+            b
+        };
         self.pos += n;
-        Ok(String::from_utf8_lossy(&b).into_owned())
+        Ok(String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
     }
     fn value(&mut self, t: u32) -> Result<Value> {
         self.value_at(t, 0)
@@ -236,6 +244,46 @@ impl<R: Read> Reader<R> {
 
 /// Parses the header of a GGUF file of `file_len` bytes.
 pub fn parse_header(r: impl Read, file_len: usize) -> Result<Header> {
+    parse_header_with(r, file_len, |r, _, t| r.value(t))
+}
+
+/// The tensor loader still validates the offsets against the bytes it
+/// actually mapped. It only keeps scalar tokenizer metadata. Skip the
+/// vocabulary tables here, as the tokenizer already has them in [`header`].
+pub(crate) fn parse_weight_header(file: &[u8]) -> Result<Header> {
+    parse_header_with(file, file.len(), |r, k, t| {
+        if t == 9 && k.starts_with("tokenizer.") {
+            match r.r.first_chunk().copied().map(u32::from_le_bytes) {
+                Some(8) => {
+                    r.u32()?;
+                    for _ in 0..r.len()? {
+                        let n = r.len()?;
+                        r.skip(n)?;
+                    }
+                    return Ok(Value::Array(Vec::new()));
+                }
+                Some(4..=6) => {
+                    r.u32()?;
+                    let n = r.len()?.checked_mul(4).context("GGUF header truncated")?;
+                    r.skip(n)?;
+                    return Ok(Value::Array(Vec::new()));
+                }
+                _ => {}
+            }
+        }
+        r.value(t)
+    })
+}
+
+impl Reader<&[u8]> {
+    fn skip(&mut self, n: usize) -> Result<()> {
+        self.r = self.r.get(n..).context("GGUF header truncated")?;
+        self.pos += n;
+        Ok(())
+    }
+}
+
+fn parse_header_with<R: Read>(r: R, file_len: usize, value: impl Fn(&mut Reader<R>, &str, u32) -> Result<Value>) -> Result<Header> {
     let mut r = Reader { r, pos: 0 };
     if &r.bytes::<4>()? != b"GGUF" {
         bail!("not a GGUF file");
@@ -252,7 +300,8 @@ pub fn parse_header(r: impl Read, file_len: usize) -> Result<Header> {
     for _ in 0..n_kv {
         let k = r.string()?;
         let t = r.u32()?;
-        meta.insert(k, r.value(t)?);
+        let v = value(&mut r, &k, t)?;
+        meta.insert(k, v);
     }
     // The configs size per-layer tables by the block count: bounded before anything trusts it.
     let arch = meta.get("general.architecture").and_then(Value::as_str).unwrap_or("");
@@ -2509,6 +2558,53 @@ mod tests {
     fn put_str(b: &mut Vec<u8>, s: &str) {
         b.extend((s.len() as u64).to_le_bytes());
         b.extend(s.as_bytes());
+    }
+
+    #[test]
+    fn weight_header_skips_only_the_tokenizer_tables() {
+        let mut b = b"GGUF".to_vec();
+        b.extend(3u32.to_le_bytes());
+        b.extend(1u64.to_le_bytes());
+        b.extend(5u64.to_le_bytes());
+        for (key, ty) in [
+            ("tokenizer.ggml.tokens", 8u32),
+            ("tokenizer.ggml.token_type", 5),
+            ("prism.hadamard.names", 8),
+        ] {
+            put_str(&mut b, key);
+            b.extend(9u32.to_le_bytes());
+            b.extend(ty.to_le_bytes());
+            b.extend(2u64.to_le_bytes());
+            if ty == 8 {
+                put_str(&mut b, "語");
+                put_str(&mut b, "");
+            } else {
+                b.extend([1u8; 8]);
+            }
+        }
+        put_str(&mut b, "tokenizer.ggml.model");
+        b.extend(8u32.to_le_bytes());
+        put_str(&mut b, "gpt2");
+        put_str(&mut b, "tokenizer.chat_template");
+        b.extend(8u32.to_le_bytes());
+        put_str(&mut b, &"x".repeat(65537));
+        put_str(&mut b, "token_embd.weight");
+        b.extend(1u32.to_le_bytes());
+        b.extend(2u64.to_le_bytes());
+        b.extend(0u32.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        b.resize(b.len().next_multiple_of(32) + 8, 0);
+        let full = parse_header(&b[..], b.len()).unwrap();
+        let h = parse_weight_header(&b).unwrap();
+        assert_eq!(scalar_metadata(&full), scalar_metadata(&h));
+        assert_eq!(h.chat_template().unwrap().len(), 65537);
+        assert_eq!(h.get("prism.hadamard.names").unwrap().as_array().unwrap()[0].as_str(), Some("語"));
+        assert!(h.get("tokenizer.ggml.tokens").unwrap().as_array().unwrap().is_empty());
+        assert_eq!(h.tensors[0].start, full.tensors[0].start);
+        assert_eq!(h.tensors[0].end, b.len());
+        for n in (0..200).chain([b.len() - 100, b.len() - 1]) {
+            assert!(parse_weight_header(&b[..n]).is_err());
+        }
     }
 
     /// A tensor record with ggml's four dimensions, the unused ones 1 (AtomicChat's Muse Glimmer
