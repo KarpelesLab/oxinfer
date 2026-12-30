@@ -625,7 +625,7 @@ impl GgufMatrix {
             let ncb = n.div_ceil(bs.cols);
             for (i, r) in (r0..r1).enumerate() {
                 let o = &mut out[i * n..(i + 1) * n];
-                dequantize_row(self.kind, self.row(r), o);
+                self.dequant_bytes(self.row(r), o);
                 let b0 = (r / bs.rows) * ncb;
                 for (j, oc) in o.chunks_mut(bs.cols).enumerate() {
                     let s = bs.get(b0 + j);
@@ -652,7 +652,7 @@ impl GgufMatrix {
     }
 
     /// Whole blocks of a row (`src`) into their `o.len()` elements, through NEON or AVX2 where
-    /// available: `dequantize_row`'s values. Not for the kinds with block scales.
+    /// available. Any external block scales are applied by the caller after expansion.
     fn dequant_bytes(&self, src: &[u8], o: &mut [f32]) {
         #[cfg(target_arch = "aarch64")]
         // SAFETY: `src` holds `o.len()` elements of `kind` and `o` has room for them.
@@ -2119,15 +2119,23 @@ mod tests {
     /// `GgufMatrix::dequantize_rows` (NEON on aarch64) is bit-identical to `dequantize_row`.
     #[test]
     fn row_dequantization_paths_agree() {
-        for kind in GgmlType::ALL {
+        for kind in GgmlType::ALL.into_iter().chain([GgmlType::NVFP4]) {
             let raw = fixture(kind);
             let n = FIXTURE_ELEMS / 4;
-            let m = GgufMatrix::from_bytes(kind, &raw, 4, n).unwrap();
+            let mut m = GgufMatrix::from_bytes(kind, &raw, 4, n).unwrap();
             let mut fast = vec![0f32; FIXTURE_ELEMS];
             m.dequantize_rows(0, 4, &mut fast);
             let mut want = vec![0f32; FIXTURE_ELEMS];
             dequantize_row(kind, &raw, &mut want);
             assert!(fast.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "{kind}");
+            if !kind.is_float() {
+                m.set_factor(0.37).unwrap();
+                m.dequantize_rows(0, 4, &mut fast);
+                assert!(
+                    fast.iter().zip(&want).all(|(a, b)| a.to_bits() == (b * 0.37).to_bits()),
+                    "{kind} with a tensor-wide factor"
+                );
+            }
         }
     }
 

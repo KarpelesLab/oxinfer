@@ -113,6 +113,21 @@ seven-token prompt, the streamed run above peaked at 6,077 MiB.
 The cache budget controls the weight reader and excludes other memory
 such as session state.
 
+#### M3 Ultra prompt and startup measurements
+
+The CPU expands NVFP4 rows with NEON before applying the tensor-wide
+factor. The order of the two scales stays the same. This also speeds up
+the CPU comparison during the Metal self-check.
+
+On a Mac Studio M3 Ultra (96 GiB, `ci` profile), the mapped release with
+12 CPU threads read 64 raw prompt tokens at 20.7 tokens/s, up from 17.3,
+and 128 tokens at 21.3 tokens/s, up from 19.4. These are medians of two
+runs per length and build, reversing the build order. Each used the first
+tokens of `tools/bench/corpus.txt`, then four greedy tokens with drafting
+and prompt caching off. Generated tokens and top-five log probabilities
+matched bit for bit. For Metal, median load time including the self-check
+fell from 2.46 s to 1.84 s across four starts per build.
+
 #### Long prompts on a shared CUDA card
 
 For a mapped model on a busy card, try
