@@ -1,0 +1,162 @@
+# HunyuanWorld-1.0
+
+`oxinfer world` generates a 360° panorama from text or a photo and builds a
+textured 3D scene from it. It also accepts an existing 2:1 equirectangular
+image. Computation runs locally. The first use of a model id downloads its
+weights. Use local paths and `--offline` to run without network access.
+
+```sh
+# Text to a panorama. A PNG stops after the image stage.
+oxinfer world -p 'A rocky coast at sunset with pine trees, breaking waves and a lighthouse.' \
+    -o coast.png
+
+# A perspective photo to a scene. Keep the panorama for later edits.
+oxinfer world --init-image beach.jpg -p 'A sheltered cove in the evening' \
+    --save-panorama cove.png -o cove.glb
+
+# Reconstruct an existing panorama. No FLUX weights needed for this step.
+oxinfer world --panorama coast.png --sky --foreground lighthouse \
+    --save-depth coast.f32 --mesh-stride 2 -o coast.glb
+```
+
+`--model tencent/HunyuanWorld-1` selects the same pipeline. The name
+`HunyuanWorld-1.0` also works. The default output is `world.glb`. Use
+`oxinfer world --help` for the full command line.
+
+## Checkpoints
+
+[Tencent's release](https://huggingface.co/tencent/HunyuanWorld-1) contains
+four adapters. Each has its own directory containing `lora.safetensors`.
+oxinfer chooses the appropriate adapter and checks its tensors before loading
+the base model. These are the defaults from the generation demos.
+
+| Mode | Tencent directory | Base | Guidance | True CFG | Seed |
+|---|---|---|---:|---:|---:|
+| Text | HunyuanWorld-PanoDiT-Text | FLUX.1 dev | 30 | off | 42 |
+| Photo | HunyuanWorld-PanoDiT-Image | FLUX.1 Fill dev | 30 | 2 | 42 |
+| Scene completion | HunyuanWorld-PanoInpaint-Scene | FLUX.1 Fill dev | 30 | 5 | 25 |
+| Sky completion | HunyuanWorld-PanoInpaint-Sky | FLUX.1 Fill dev | 20 | 5 | 25 |
+
+The official [dev](https://huggingface.co/black-forest-labs/FLUX.1-dev)
+and [Fill dev](https://huggingface.co/black-forest-labs/FLUX.1-Fill-dev)
+repositories require access. Use an authorized Hugging Face token via
+`HF_TOKEN` or point `--base` at a compatible local diffusers folder. See
+[Tencent's license](https://huggingface.co/tencent/HunyuanWorld-1/blob/main/LICENSE)
+for geographic and use restrictions. The base models and each auxiliary
+checkpoint have their own terms.
+
+`oxinfer world --download-only` fetches and validates the four adapters.
+Add `--world-mode text`, `image`, `scene` or `sky` to fetch just one. A normal
+run fetches only the adapters it needs. FLUX and the auxiliary models are
+separate downloads. To verify the adapter cache against the hub, use
+`oxinfer --model tencent/HunyuanWorld-1 --verify`.
+
+For a smaller transformer, [FLUX GGUF support](flux.md) also works here.
+For example, these commands share the text encoders, scheduler, tokenizers
+and VAE. The first uses a 64-channel dev transformer and the second a
+384-channel Fill transformer.
+
+```sh
+oxinfer world --base unsloth/FLUX.1-Kontext-dev \
+    --transformer city96/FLUX.1-dev-gguf:Q4_0 \
+    --text-encoder city96/t5-v1_1-xxl-encoder-gguf:Q8_0 \
+    -p 'A lakeside village in the morning' -o lake.png
+
+oxinfer world --base unsloth/FLUX.1-Kontext-dev \
+    --transformer YarvixPA/FLUX.1-Fill-dev-GGUF:Q4_0 \
+    --text-encoder city96/t5-v1_1-xxl-encoder-gguf:Q8_0 \
+    --init-image boat.jpg -p 'A boat at a wooden pier' -o pier.png
+```
+
+To run from disk, give `--model` the root of the Tencent directory tree.
+`--transformer`, `--text-encoder` and `--vae` accept local paths. A base
+supplied as float weights can be quantized at load with `--quant q8` or
+`--quant q4`. A GGUF keeps its own quantization.
+
+## Generation and inpainting
+
+The default is 1920×960 and 50 steps. `--size` takes a 2:1 resolution with
+height divisible by 16. Try `--size 512x256 --steps 4` to check a setup.
+The smaller preview sacrifices detail. `--guidance` controls the distilled
+guidance input. `--true-cfg` above one uses a second transformer pass when
+a negative prompt is available. `--seed` controls oxinfer's random generator.
+The same seed in PyTorch produces different noise.
+
+The image pipeline projects a perspective photo into an 80° field of view
+and outpaints the surrounding scene. To supply a custom projection, use
+`--world-mode image --init-image projected.png --mask repaint.png`. A mask
+without an explicit mode selects scene completion. In these calls white
+means **repaint**. Use matching panorama and mask dimensions.
+
+```sh
+oxinfer world --world-mode scene --init-image coast.png --mask remove.png -o empty.png
+oxinfer world --world-mode sky --init-image empty.png --mask non-sky.png -o sky.png
+```
+
+`--world-sr auto` doubles the panorama dimensions with the
+[RealESRGAN x2plus](https://github.com/xinntao/Real-ESRGAN/releases/tag/v0.2.1)
+checkpoint. A local `.pth` path also works. The network sees wrapped
+longitude margins. Upscaling happens before saving the panorama or
+reconstructing the scene, so any supplied scene masks and distances must
+match the **doubled** dimensions. This step is optional and can be expensive.
+
+## Layers and depth
+
+The default depth model is [MoGe v1 ViT-L](https://huggingface.co/Ruicheng/moge-vitl).
+`--depth-model` also accepts its local `model.pt`, a folder containing that file,
+or [Depth Pro 2](depth.md), for example `apple/DepthPro2-S`. Each model sees
+twelve overlapping 90° perspective views. oxinfer converts their optical-axis
+depths to radial distances, aligns their scales from the overlaps, and blends
+them across the sphere. Pixels missing from every view go to the far plane.
+MoGe gives relative scene scale. Depth Pro uses the known focal length.
+
+`--foreground LABEL` makes one layer per label, nearest first. `--sky` selects
+a separate sky shell. Text selections use local
+[CLIPSeg RD64 refined](https://huggingface.co/CIDAS/clipseg-rd64-refined)
+on overlapping windows, with `--mask-threshold 0.5` by default.
+`--segment-model DIR` selects a local copy. For exact selections use
+`--fg-mask FILE` and `--sky-mask FILE`. White means **include in this layer**.
+Earlier foreground selections take precedence where masks overlap.
+
+```sh
+# Use hand-edited masks and saved distances. This path needs no checkpoint.
+oxinfer world --offline --panorama coast.png --depth-map coast.f32 \
+    --fg-mask lighthouse.png --sky-mask sky-region.png --layers-dir layers -o coast.ply
+
+# Fill behind objects and extend the sky using the two PanoInpaint modes.
+oxinfer world --panorama pier.png --foreground boat --foreground pier --sky \
+    --inpaint-layers --layers-dir completed -o pier.glb
+```
+
+Without `--inpaint-layers` each visible pixel belongs to just one layer.
+With it, oxinfer removes each selected foreground in order, preserves
+the surrounding RGB, reuses depth predictions for unchanged camera views,
+and puts newly revealed surfaces behind the removed object. The sky is
+completed last. For a combined text-to-scene run, `--fill-base` and
+`--fill-transformer` can supply the separate Fill weights.
+
+Both `--save-depth` and `--depth-map` use raw little-endian float32, one
+positive finite distance per pixel in row-major order, starting at the top
+left. A supplied map also sets the scale for hidden layers, whose depths are
+constrained behind the foreground. For fresh predictions behind objects,
+omit `--depth-map`.
+
+## Viewing and limitations
+
+Open the GLB with its embedded camera at the origin. It looks down −Z with
+Y up. Each layer is a separate mesh with an embedded unlit PNG texture. The
+binary PLY uses vertex colors and Z up. `--layers-dir DIR` writes the RGB
+and mask for each layer, plus a `mesh_layerN.ply` for every nonempty mesh.
+
+For lighter geometry use `--mesh-stride 2` or higher. GLB textures retain
+their resolution. Triangles crossing a depth jump greater than 10% of the
+nearer distance are cut. Tune `--max-depth-jump` to trade holes against
+stretched edges, or set it to zero to disable this cut.
+
+These scenes are intended for viewing near the original camera. Large
+translations can expose missing surfaces or inpainting artifacts. The native
+Rust pipeline uses Tencent's generation adapters. Its text masks use CLIPSeg
+in place of the [reference demo's](https://github.com/Tencent-Hunyuan/HunyuanWorld-1.0)
+Grounding DINO and ZIM combination. The alignment, mesh construction and
+optional super-resolution order also differ from that demo. Draco export
+and the Python demo's acceleration extensions are outside this implementation.
