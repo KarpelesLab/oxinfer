@@ -1266,3 +1266,41 @@ fn cold_cache_recycles_after_the_last_reader_and_discards_failed_batches() {
     drop(files);
     std::fs::remove_dir_all(base).ok();
 }
+
+#[test]
+fn device_cache_options_are_per_pack_and_independent_of_host_budget() {
+    let mut opts = crate::engine::EngineOptions::default();
+    assert_eq!(opts.gpu_cache_mb, None);
+    for (value, expected) in [
+        ("all", GpuCache::All),
+        ("0", GpuCache::MiB(0)),
+        ("3072", GpuCache::MiB(3072)),
+        ("auto", GpuCache::Auto),
+    ] {
+        opts.set("gpu_cache_mb", value).unwrap();
+        assert_eq!(opts.gpu_cache_mb, Some(expected));
+    }
+    for bad in ["-1", "5.5", "1GB", "both", &usize::MAX.to_string()] {
+        assert!(opts.set("gpu_cache_mb", bad).is_err());
+    }
+    opts.set("gpu_cache_mb", "").unwrap();
+    assert_eq!(opts.gpu_cache_mb, None);
+    assert!(configure_caches(&mut ModelFiles::empty(), None, None, Some(GpuCache::All)).is_err());
+    let base = crate::testdir::path("lamq-gpu-options");
+    let split = base.join("split");
+    write_tiny_pack(&split, &base.join("twin"), true);
+    let open = |device| {
+        let mut files = ModelFiles::open(&split, false).unwrap();
+        configure_caches(&mut files, None, Some(3), Some(device)).unwrap();
+        files
+    };
+    let a = open(GpuCache::All);
+    let b = open(GpuCache::MiB(256));
+    for (f, mode) in [(&a, GpuCache::All), (&b, GpuCache::MiB(256))] {
+        let store = f.lamq().unwrap().cold().unwrap();
+        assert_eq!(store.gpu_cache(), mode);
+        assert_eq!(store.cached().1, 3 << 20);
+    }
+    drop((a, b));
+    let _ = std::fs::remove_dir_all(base);
+}

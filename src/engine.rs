@@ -524,6 +524,9 @@ pub struct EngineOptions {
     /// LookAtMyQuant split checkpoints: the size of the cache of cold experts read from storage,
     /// in MB (default 256). Key `cold_cache_mb`.
     pub cold_cache_mb: Option<usize>,
+    /// LookAtMyQuant split checkpoints on CUDA. Key `gpu_cache_mb`
+    /// (`auto`, `all`, or the demand-loaded cache size in MiB).
+    pub gpu_cache_mb: Option<crate::lamq::GpuCache>,
 }
 
 /// What the renderings of a conversation's earlier turns take from the conversation's own
@@ -731,6 +734,7 @@ impl Default for EngineOptions {
             loop_cd: None,
             router_mode: None,
             cold_cache_mb: None,
+            gpu_cache_mb: None,
         }
     }
 }
@@ -871,6 +875,7 @@ impl EngineOptions {
         "loop_cd",
         "router_mode",
         "cold_cache_mb",
+        "gpu_cache_mb",
     ];
 
     /// Sets an option by name (see the field docs for the keys). Unknown keys are errors.
@@ -1139,6 +1144,7 @@ impl EngineOptions {
             }
             "router_mode" => self.router_mode = opt_str(value),
             "cold_cache_mb" => self.cold_cache_mb = parse_opt_usize(key, value)?,
+            "gpu_cache_mb" => self.gpu_cache_mb = if value.is_empty() { None } else { Some(value.parse()?) },
             _ => bail!("unknown option {key:?} (known: {})", Self::KEYS.join(", ")),
         }
         Ok(())
@@ -3236,7 +3242,7 @@ impl Engine {
             || (family == Family::Mistral5 && crate::mistral5::is_native_dir(&dir));
         let files = {
             let mut f = ModelFiles::open(&dir, !mmap)?;
-            crate::lamq::configure(&mut f, opts.router_mode.as_deref(), opts.cold_cache_mb)?;
+            crate::lamq::configure_caches(&mut f, opts.router_mode.as_deref(), opts.cold_cache_mb, opts.gpu_cache_mb)?;
             arena.keep_files(&dir, f)?
         };
         let tok = load_tokenizer(&dir)?;

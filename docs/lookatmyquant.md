@@ -24,7 +24,8 @@ vision tower) and no MTP layer.
 | | CLI | engine / server / C API key | default |
 |---|---|---|---|
 | the experts' router set | `--router-mode MODE` | `router_mode` | the manifest's default (`stock`) |
-| the cold-expert cache | `--cold-cache-mb N` | `cold_cache_mb` | 256 MB |
+| the host cold-expert cache | `--cold-cache-mb N` | `cold_cache_mb` | 256 MiB |
+| the CUDA cold-expert cache | `--gpu-cache-mb N`, `all` or `auto` | `gpu_cache_mb` | automatic sizing |
 
 The split carries two router sets in `steering.safetensors` (`split.routers.{stock,fast}`):
 `stock`, the model's own (byte for byte the checkpoint's `mlp.gate.weight` in all 40 layers),
@@ -236,12 +237,23 @@ slots): within 2e-3 of the logits' range. Not checked: shiro's RTX PRO 6000, the
 
 ### Keeping every expert on CUDA
 
-Set `OXINFER_LAMQ_GPU_CACHE_MB=all` to load every cold expert into device
-memory when the decode plan is built. This trades a larger initial read and
+Use `--gpu-cache-mb all` to load every cold expert into device memory
+when the decode plan is built. Each served model can have its own budget.
+An explicit option, including `auto`, overrides the process-wide
+`OXINFER_LAMQ_GPU_CACHE_MB` setting.
+
+```sh
+pack=shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB
+oxinfer --model "$pack" --device cuda --gpu-cache-mb all -p "What is a red giant?"
+oxinfer serve --model "qwen=$pack,device=cuda,cold_cache_mb=256,gpu_cache_mb=3072"
+```
+
+Eager loading trades a larger initial read and
 more device memory for no further cold reads. If the compressed, page-aligned
 experts would leave less than 1 GiB of usable memory, the plan keeps the
 normal demand-loaded cache. A number instead of `all` sets a cache budget
-in MiB and keeps demand loading. `OXINFER_GPU_PLAN_DEBUG=1` reports the
+in MiB and keeps demand loading. The minimum number of slots needed
+for a forward pass still applies, even for a budget of zero. `OXINFER_GPU_PLAN_DEBUG=1` reports the
 cache size or `cold cache all resident`.
 
 With every expert resident, including on packs with no cold experts, a

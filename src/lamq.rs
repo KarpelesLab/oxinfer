@@ -109,21 +109,69 @@ pub fn resident_bytes(dir: &Path) -> u64 {
         .sum()
 }
 
+/// CUDA cache for cold experts in a split LookAtMyQuant pack.
+/// A budget always loads on demand. Only `All` requests eager loading.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuCache {
+    /// Let the backend choose a budget from the available memory.
+    Auto,
+    /// Target size in MiB, subject to the minimum working set.
+    MiB(usize),
+    /// Preload all cold experts if they fit with the session reserve.
+    All,
+}
+
+impl std::str::FromStr for GpuCache {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "auto" => Ok(Self::Auto),
+            "all" => Ok(Self::All),
+            _ => {
+                let mb = s
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| n.checked_mul(1 << 20).is_some())
+                    .with_context(|| format!("gpu_cache_mb: expected auto, all or a size in MiB, got {s:?}"))?;
+                Ok(Self::MiB(mb))
+            }
+        }
+    }
+}
+
 /// Applies a router mode (else the pack keeps its manifest's default, `stock` for the published
 /// split) and the cold-expert cache size (MB) to the pack `files` is, before its model loads; an
 /// error for a router mode on another checkpoint.
 pub fn configure(files: &mut ModelFiles, router_mode: Option<&str>, cold_cache_mb: Option<usize>) -> Result<()> {
+    configure_caches(files, router_mode, cold_cache_mb, None)
+}
+
+/// Like [`configure`] with an optional per-model CUDA budget. An explicit
+/// setting, including `auto`, overrides `OXINFER_LAMQ_GPU_CACHE_MB`.
+pub fn configure_caches(
+    files: &mut ModelFiles,
+    router_mode: Option<&str>,
+    cold_cache_mb: Option<usize>,
+    gpu_cache: Option<GpuCache>,
+) -> Result<()> {
     let Some(p) = files.lamq_mut() else {
+        if gpu_cache.is_some() {
+            bail!("gpu_cache_mb is for LookAtMyQuant split checkpoints");
+        }
         if let Some(m) = router_mode {
             bail!("router mode {m:?}: router modes are for LookAtMyQuant split checkpoints");
         }
         return Ok(());
     };
+    if let Some(cache) = gpu_cache {
+        let store = p.cold().context("gpu_cache_mb needs a split pack with cold experts")?;
+        *store.gpu_cache.lock().unwrap() = Some(cache);
+    }
     if let Some(m) = router_mode {
         p.set_router_mode(m)?;
     }
     if let Some(mb) = cold_cache_mb {
-        p.set_cold_cache(mb << 20);
+        p.set_cold_cache(mb.checked_mul(1 << 20).context("cold_cache_mb is too large")?);
     }
     Ok(())
 }
@@ -1793,6 +1841,7 @@ pub struct ColdStore {
     unrotated: Vec<[Vec<String>; 2]>,
     dims: Vec<(usize, usize)>,
     cache: Mutex<HostCache>,
+    gpu_cache: Mutex<Option<GpuCache>>,
     /// Memory of experts that left the cache, reused for the next ones read (no new pages to
     /// fault in and zero for each read).
     free: Mutex<Vec<Box<[u64]>>>,
@@ -1896,6 +1945,14 @@ impl ColdStats {
 const FREE_BUFFERS: usize = 64;
 
 impl ColdStore {
+    /// GPU cache policy for a new plan, resolving the environment
+    /// fallback only if this model has no explicit setting.
+    pub fn gpu_cache(&self) -> GpuCache {
+        (*self.gpu_cache.lock().unwrap())
+            .or_else(|| std::env::var("OXINFER_LAMQ_GPU_CACHE_MB").ok()?.parse().ok())
+            .unwrap_or(GpuCache::Auto)
+    }
+
     fn open(
         dir: &Path,
         metas: Vec<(Option<String>, HashMap<String, ColdEntry>)>,
@@ -1928,6 +1985,7 @@ impl ColdStore {
             tables: tables.clone(),
             unrotated: layers.iter().map(|l| l.unrotated.clone()).collect(),
             dims: layers.iter().map(|l| (l.exp.1, l.exp.2)).collect(),
+            gpu_cache: Mutex::new(None),
             cache: Mutex::new(HostCache {
                 recent: HashMap::new(),
                 by_priority: BTreeSet::new(),

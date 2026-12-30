@@ -1065,10 +1065,11 @@ fn build(be: &'static CudaBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_>
             // expert (`OXINFER_LAMQ_GPU_CACHE_MB` sets it); on one sharing the host's memory,
             // the pack's cache size.
             let all: usize = layers.iter().map(|l| l.cold.iter().flatten().count()).sum();
-            let request = std::env::var("OXINFER_LAMQ_GPU_CACHE_MB").ok();
+            use crate::lamq::GpuCache;
+            let request = store.gpu_cache();
             #[cfg(test)]
             let request = if FORCE_RESIDENT.load(std::sync::atomic::Ordering::Relaxed) {
-                Some(String::from("all"))
+                GpuCache::All
             } else {
                 request
             };
@@ -1080,14 +1081,14 @@ fn build(be: &'static CudaBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_>
                 .sum();
             // "all" opts into preloading. Preserve a GiB for session buffers. If
             // the pack cannot fit, retain normal demand loading and its budget.
-            let preload = request.as_deref() == Some("all") && full <= super::usable_free(free, total).saturating_sub(1 << 30);
+            let preload = request == GpuCache::All && full <= super::usable_free(free, total).saturating_sub(1 << 30);
             let budget = if preload {
                 full
             } else {
-                match request.and_then(|v| v.parse::<usize>().ok()) {
-                    Some(mb) => mb.saturating_mul(1 << 20),
-                    None if super::integrated() => store.cached().1,
-                    None => (free.saturating_sub(1 << 30) / 2).min(all * slot).max(store.cached().1),
+                match request {
+                    GpuCache::MiB(mb) => mb.saturating_mul(1 << 20),
+                    _ if super::integrated() => store.cached().1,
+                    _ => (free.saturating_sub(1 << 30) / 2).min(all * slot).max(store.cached().1),
                 }
             };
             let n = (budget / slot.max(1)).max(3 * kx).min(all);

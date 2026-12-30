@@ -207,6 +207,7 @@ struct Args {
     /// (`oxinfer::lamq`).
     router_mode: Option<String>,
     cold_cache_mb: Option<usize>,
+    gpu_cache_mb: Option<oxinfer::lamq::GpuCache>,
     /// Image editing: the input images (repeatable: Qwen-Image-Edit-2509 / 2511 take several;
     /// the others the first), a mask (white = repaint), strength, image guidance.
     init_images: Vec<PathBuf>,
@@ -537,6 +538,7 @@ fn usage() -> ! {
          \x20 --router-mode MODE   LookAtMyQuant split checkpoints: the experts' router set, one its manifest\n\
          \x20                      lists (3.5-10.6GB: stock, the default, or fast: fewer cold experts read)\n\
          \x20 --cold-cache-mb N    LookAtMyQuant split checkpoints: cache of cold experts (default 256)\n\
+         \x20 --gpu-cache-mb N|all|auto   LookAtMyQuant CUDA expert cache in MiB, preload all if they fit, or choose automatically\n\
          \x20 --cache-dir DIR      where fetched models are cached\n\
          \x20 --offline            with any command: ask no hub, repo ids load from the cache or fail\n\
          \x20                      (also HF_HUB_OFFLINE=1)\n\
@@ -1035,6 +1037,7 @@ fn parse_args() -> Result<Args> {
         loop_cd: None,
         router_mode: None,
         cold_cache_mb: None,
+        gpu_cache_mb: None,
         mask: None,
         strength: None,
         image_guidance: None,
@@ -1347,6 +1350,7 @@ fn parse_args() -> Result<Args> {
             "--loop-depth" => a.loop_depth = Some(val()?.parse().context("--loop-depth: a number of passes")?),
             "--loop-cd" => a.loop_cd = Some(val()?.parse().context("--loop-cd: a number")?),
             "--router-mode" => a.router_mode = Some(val()?),
+            "--gpu-cache-mb" => a.gpu_cache_mb = Some(val()?.parse()?),
             "--cold-cache-mb" => a.cold_cache_mb = Some(val()?.parse().context("--cold-cache-mb: a number")?),
             "--init-image" => a.init_images.push(PathBuf::from(val()?)),
             "--frames" => a.frames = Some(val()?.parse()?),
@@ -2424,6 +2428,7 @@ fn run_session(args: &Args) -> Result<()> {
     opts.loop_cd = args.loop_cd;
     opts.router_mode = args.router_mode.clone();
     opts.cold_cache_mb = args.cold_cache_mb;
+    opts.gpu_cache_mb = args.gpu_cache_mb;
     let mut e = Engine::load(&args.model.to_string_lossy(), &opts)?;
     if let Some(text) = &args.iv.calibrate_text {
         e.calibrate(text)?;
@@ -3791,7 +3796,7 @@ fn run_qwen(mut args: Args) -> Result<()> {
     }
     let eos = config::load_eos_ids(&args.model);
     let mut files = safetensors::ModelFiles::open(&args.model, !args.mmap)?;
-    oxinfer::lamq::configure(&mut files, args.router_mode.as_deref(), args.cold_cache_mb)?;
+    oxinfer::lamq::configure_caches(&mut files, args.router_mode.as_deref(), args.cold_cache_mb, args.gpu_cache_mb)?;
     if cfg.is_exp()
         && files.is_mlx()
         && let Some(out) = &args.save_quantized
