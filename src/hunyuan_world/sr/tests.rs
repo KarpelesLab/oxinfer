@@ -12,7 +12,7 @@ fn quarter_wrap_then_reflect() {
             })
             .collect(),
     };
-    let (f, h, w) = pack(&image);
+    let (f, h, w) = pack(&image).unwrap();
     assert_eq!((h, w), (2, 5));
     let byte = |i: usize| f.as_chunks::<12>().0[i].map(|v| (v * 255.).round() as u8);
     assert_eq!(byte(0), [6, 0, 16, 10, 46, 40, 56, 50, 86, 80, 96, 90]);
@@ -37,7 +37,7 @@ fn dense_growth_and_leaky_activation() -> Result<()> {
         };
         let dense = Dense([conv(0)?, conv(1)?, conv(2)?, conv(3)?, conv(4)?]);
         let mut x = vec![1.; FEATURES * 5];
-        dense.apply(&mut x, 1, 5, &mut Scratch::default());
+        dense.apply(&mut x, 1, 5, &mut Scratch::new(5));
         for p in x.as_chunks::<FEATURES>().0 {
             assert!((p[0] - (1. - 0.2f32.powi(5))).abs() < 1e-6);
             assert!(p[1..].iter().all(|&v| v == 1.));
@@ -47,7 +47,7 @@ fn dense_growth_and_leaky_activation() -> Result<()> {
 }
 
 #[test]
-fn reconstruction_tiles_have_all_neighbors() -> Result<()> {
+fn reconstruction_tiles_and_trunk_strips_have_all_neighbors() -> Result<()> {
     crate::gpu::on_cpu(|| {
         // Deliberately shift every feature at each convolution so that a
         // missing row or column of context is visible at the boundary.
@@ -58,14 +58,32 @@ fn reconstruction_tiles_have_all_neighbors() -> Result<()> {
             }
             Conv::from_kernel(&w, cout, FEATURES, 3, None)
         };
+        let dense = || -> Result<Dense> {
+            // Connect each growth layer only to the previous one and
+            // shift one row down, exercising the full 15 rows of context.
+            let layer = |i: usize| {
+                let cin = FEATURES + i * GROWTH;
+                let cout = if i == 4 { FEATURES } else { GROWTH };
+                let mut weights = vec![0.; cin * cout * 9];
+                let col = if i == 0 { 0 } else { cin - GROWTH };
+                weights[col * 9 + 7] = 1.;
+                Conv::from_kernel(&weights, cout, cin, 3, None)
+            };
+            Ok(Dense([layer(0)?, layer(1)?, layer(2)?, layer(3)?, layer(4)?]))
+        };
         let model = Upsampler {
             first: shift(FEATURES)?,
-            blocks: vec![],
+            blocks: vec![[dense()?, dense()?, dense()?]],
             body: shift(FEATURES)?,
             up: [shift(FEATURES)?, shift(FEATURES)?],
             hr: shift(FEATURES)?,
             last: shift(3)?,
         };
+        let vertical = vec![1.; 37 * FEATURES];
+        let full = model.trunk(&vertical, 1, 37);
+        let strips = model.trunk(&vertical, 1, 17);
+        assert_eq!(full, strips);
+        assert!(strips[0] > strips[36 * FEATURES]);
         let x: Vec<_> = (0..4 * 8 * FEATURES).map(|i| (i % 29) as f32 / 29.).collect();
         let full = model.reconstruct(&x, 8, 14, 22, 512);
         let tiled = model.reconstruct(&x, 8, 14, 22, 9);

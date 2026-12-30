@@ -109,33 +109,52 @@ impl Upsampler {
     /// Return an RGB8 panorama with both dimensions doubled.
     pub fn upscale(&self, image: &RgbImage) -> Result<RgbImage> {
         let (w, h) = (image.width, image.height);
-        if w < 2 || h < 2 || w.checked_mul(h).and_then(|n| n.checked_mul(3)) != Some(image.data.len()) {
-            bail!("RealESRGAN_x2plus expects packed RGB8 of at least 2x2");
-        }
-        w.checked_mul(h)
-            .and_then(|n| n.checked_mul(12))
-            .filter(|&n| n <= isize::MAX as usize)
-            .context("RealESRGAN output image too large")?;
-        let (packed, ph, pw) = pack(image);
+        let (packed, ph, pw) = pack(image)?;
         let mut features = self.first.forward(&packed, ph, pw, 1).0;
         drop(packed);
-        let mut x = features.clone();
-        {
-            // Reuse concatenation buffers across all 345 dense convolutions.
-            let mut scratch = Scratch::default();
-            let mut skip = vec![0.; x.len()];
-            for group in &self.blocks {
-                skip.copy_from_slice(&x);
-                for dense in group {
-                    dense.apply(&mut x, ph, pw, &mut scratch);
-                }
-                residual(&mut skip, &x);
-                std::mem::swap(&mut x, &mut skip);
-            }
-        }
+        // The default 1920x960 panorama fits a single strip. Bound the
+        // wide dense-block intermediates for larger maps.
+        let rows = (768 * 1024 / pw).max(64).min(ph);
+        let x = self.trunk(&features, pw, rows);
         crate::kernels::add_inplace(&mut features, &self.body.forward(&x, ph, pw, 1).0);
         drop(x);
         Ok(self.reconstruct(&features, pw, 2 * h, 2 * w, 512))
+    }
+
+    fn trunk(&self, features: &[f32], w: usize, rows: usize) -> Vec<f32> {
+        // A group has 3 x 5 convolutions, each expanding the receptive
+        // field by one pixel per side. Reassemble after each group so
+        // even a 23-group model needs only 15 extra rows on either side.
+        const BORDER: usize = 15;
+        let stride = w * FEATURES;
+        let h = features.len() / stride;
+        let max_strip = h.min(rows + 2 * BORDER);
+        let mut scratch = Scratch::new(w * max_strip);
+        let mut strip = if rows >= h { Vec::new() } else { vec![0.; max_strip * stride] };
+        let mut x = features.to_vec();
+        let mut next = vec![0.; x.len()];
+        for group in &self.blocks {
+            for y in (0..h).step_by(rows) {
+                let end = (y + rows).min(h);
+                let a = y.saturating_sub(BORDER);
+                let b = (end + BORDER).min(h);
+                let out = &mut next[y * stride..end * stride];
+                out.copy_from_slice(&x[y * stride..end * stride]);
+                let input = if rows >= h {
+                    &mut x[..]
+                } else {
+                    let tmp = &mut strip[..(b - a) * stride];
+                    tmp.copy_from_slice(&x[a * stride..b * stride]);
+                    tmp
+                };
+                for dense in group {
+                    dense.apply(input, b - a, w, &mut scratch);
+                }
+                residual(out, &input[(y - a) * stride..(end - a) * stride]);
+            }
+            std::mem::swap(&mut x, &mut next);
+        }
+        x
     }
 
     // Work on output tiles, skipping the wrapped margins. Each tile needs
@@ -143,7 +162,7 @@ impl Upsampler {
     // 2x. Two extra feature pixels on each side cover the entire dependency.
     fn reconstruct(&self, features: &[f32], pw: usize, height: usize, width: usize, tile: usize) -> RgbImage {
         let ph = features.len() / (pw * FEATURES);
-        let pad = width / 8 * 2;
+        let pad = 2 * ((width / 2) / 4);
         let mut data = vec![0; width * height * 3];
         for y in (0..height).step_by(tile) {
             let th = tile.min(height - y);
@@ -166,6 +185,7 @@ impl Upsampler {
                     leaky(&mut input);
                 }
                 let mut high = self.hr.forward(&input, h, w, 1).0;
+                drop(input);
                 leaky(&mut high);
                 let out = self.last.forward(&high, h, w, 1).0;
                 for dy in 0..th {
@@ -183,11 +203,19 @@ impl Upsampler {
 
 // Reflection-pad the bottom/right to even dimensions after wrapping.
 // Pixel-unshuffle layout per site is [RGB channel, dy, dx].
-fn pack(image: &RgbImage) -> (Vec<f32>, usize, usize) {
+fn pack(image: &RgbImage) -> Result<(Vec<f32>, usize, usize)> {
     let (w, h) = (image.width, image.height);
+    if w < 2 || h < 2 || w.checked_mul(h).and_then(|n| n.checked_mul(3)) != Some(image.data.len()) {
+        bail!("RealESRGAN_x2plus expects packed RGB8 of at least 2x2");
+    }
     let pad = w / 4;
     let wrapped = w + 2 * pad;
     let (ph, pw) = (h.div_ceil(2), wrapped.div_ceil(2));
+    // Even the largest individual feature map must fit in a slice.
+    pw.checked_mul(ph)
+        .and_then(|sites| sites.checked_mul((FEATURES + 4 * GROWTH) * size_of::<f32>()))
+        .filter(|&n| n <= isize::MAX as usize)
+        .context("RealESRGAN image too large")?;
     let mut packed = vec![0.; ph * pw * 12];
     let reflect = |i, n| if i == n { n - 2 } else { i };
     for_chunks(&mut packed, pw * 12, true, |y, row| {
@@ -204,7 +232,7 @@ fn pack(image: &RgbImage) -> (Vec<f32>, usize, usize) {
             }
         }
     });
-    (packed, ph, pw)
+    Ok((packed, ph, pw))
 }
 
 fn residual(x: &mut [f32], branch: &[f32]) {
@@ -220,10 +248,19 @@ fn leaky(x: &mut [f32]) {
     });
 }
 
-#[derive(Default)]
 struct Scratch {
     a: Vec<f32>,
     b: Vec<f32>,
+}
+
+impl Scratch {
+    // Four appends to alternating buffers end at 192 and 160 channels.
+    fn new(n: usize) -> Self {
+        Self {
+            a: vec![0.; n * (FEATURES + 4 * GROWTH)],
+            b: vec![0.; n * (FEATURES + 3 * GROWTH)],
+        }
+    }
 }
 
 impl Dense {
@@ -233,9 +270,6 @@ impl Dense {
             let input: &[f32] = if i == 0 { x } else { &s.a[..n * layer.cin] };
             let extra = layer.forward(input, h, w, 1).0;
             let c = layer.cin + GROWTH;
-            if s.b.len() < n * c {
-                s.b.resize(n * c, 0.);
-            }
             // Concatenate the new channels and apply their activation in the same pass.
             for_chunks(&mut s.b[..n * c], 128 * c, true, |j, r| {
                 for (k, px) in r.chunks_exact_mut(c).enumerate() {
