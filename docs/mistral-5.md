@@ -1087,6 +1087,43 @@ Each input begins at the start of the corresponding file in commit
 Token counts include the initial token. Across both runs, every first-token
 logit and final indexer selection matched byte for byte at each length.
 
+With 4,096 input tokens, the engine's default CUDA chunk of 1,024 tokens
+gave the shortest time to the first token on all three inputs. These are
+single runs for each input and chunk size.
+
+| Input | 256-token chunks, s | 1,024-token chunks, s |
+|---|---:|---:|
+| Documentation | 14.726 | 11.895 |
+| Rust code | 14.866 | 11.923 |
+| Benchmark text | 14.846 | 11.979 |
+
+Changing chunk size changed some logits and indexer positions. Compared
+with the 512-token runs, the maximum absolute logit difference was 0.3886.
+The largest KL divergence from the new distribution to the 512-token one
+was 1.334e-6 nats. All six greedy choices matched. The ten highest logits
+kept their order on the documentation and Rust inputs. They changed order
+on the benchmark text at both chunk sizes. Across the six comparisons the
+indexers shared 98,263 of 98,304 chosen positions.
+
+#### Throughput at the default CUDA chunk size
+
+For a direct comparison with 1,024-token chunks, both builds read the first
+4,096 tokens of the benchmark text and generated 16 more tokens. The CUDA
+test build used `1568658f` with the subsequent Mistral 5 CUDA, indexer cache
+and measurement changes. It predates the last round of CPU kernel changes.
+
+With every hidden row saved, `02f9012d` read 129.8 tok/s and the CUDA test
+build read 340.6 tok/s. Hidden rows, final selections and all 17 rows of
+logits matched byte for byte. Repeating in reverse order without the hidden
+file gave 345.1 tok/s on the CUDA test build and 124.1 tok/s on the baseline.
+Selections and logits matched again.
+
+Both builds showed the same differences between 512- and 1,024-token chunks.
+The greedy token matched on all 17 rows and the top ten stayed in the same
+order on 11 rows. The maximum absolute logit difference was 0.392 and the
+largest KL divergence was 3.522e-4 nats across these rows. For a bitwise
+comparison, keep the chunk size fixed.
+
 #### Quantizing the trunk
 
 With Nano's MXFP4 experts still in place, the same 4,096-token benchmark
