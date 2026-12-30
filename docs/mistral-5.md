@@ -908,6 +908,16 @@ grows.
   stages: a stage that waits for the one before costs some 40 us however little it
   computes (the same token with every barrier taken out, which computes garbage, runs in
   10 ms of device time against 22).
+- **Nano's recurrent state.** On devices where a threadgroup can run 1024 threads,
+  `m5_gdp_nano` assigns 16 threads to each of the 64 state rows and gives each thread
+  eight fixed entries. This lets the compiler keep the state in registers. The general
+  kernel handles other shapes and smaller threadgroups. The two paths produced the
+  same bits for all outputs, state and convolution history in the recurrence test.
+  On the M3 Ultra (`ci` profile, release weights), median decode rose from 48.0 to
+  50.6 tokens/s after 128 prompt tokens, 47.4 to 49.1 after 512 and 44.5 to 46.3
+  after 3072. Each build ran twice, reversing the order, with prefixes of
+  `tools/bench/corpus.txt`, 96 greedy output tokens, drafting, lookup and prompt
+  caching off. Generated IDs and top-five log probabilities matched bit for bit.
 - **A token's result does not depend on its pass or on the device's limits.** A sum over a
   row is taken in fixed places (1024 for the streams, 16 a state row in the recurrence),
   each place by one thread whatever the threadgroup's size, and the places are added in one

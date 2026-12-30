@@ -348,7 +348,11 @@ struct M5Gdp {
     uint cw; uint ca; uint cb; uint cn;
     uint update_major; uint has_min; float decay_min; float eps; float qs; uint _p0;
 };
-kernel void m5_gdp(device float* hist [[buffer(0)]], device float* state [[buffer(1)]], device float* A [[buffer(2)]],
+// On Nano each of 16 threads per state row owns eight elements. Give
+// them fixed places in a small array so the compiler can use registers.
+// Elsewhere retain the layout for variable widths and thread counts.
+template<bool Nano>
+kernel void m5_gdp_impl(device float* hist [[buffer(0)]], device float* state [[buffer(1)]], device float* A [[buffer(2)]],
                    device const float* C [[buffer(3)]], constant M5Gdp& p [[buffer(4)]],
                    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                    uint2 nt [[threads_per_threadgroup]]) {
@@ -361,15 +365,18 @@ kernel void m5_gdp(device float* hist [[buffer(0)]], device float* state [[buffe
     threadgroup float pn[(M5_MAXR + 1) * 32];
     threadgroup float gn[M5_MAXR + 2];
     threadgroup float pd[M5_MAXDV * M5_PL];
-    const uint hh = tg.x, dk = p.dk, dv = p.dv, r = p.r, kn = p.kn, ch = p.ch;
+    const uint hh = tg.x, ch = p.ch;
+    const uint dk = Nano ? 128 : p.dk, dv = Nano ? 64 : p.dv;
+    const uint r = Nano ? 3 : p.r, kn = Nano ? 4 : p.kn;
     const uint nq = p.nh * dk, nk = p.nh * r * dk;
     const uint per = dk + r * (dk + dv);
-    const uint T = nt.x, L = T / dv;
+    const uint T = nt.x, L = Nano ? M5_PL : T / dv;
     const uint row_ = tid / L, l = tid % L;
-    float s[M5_MAXDK];
+    const uint stride = Nano ? M5_PL : 1;
+    float s[Nano ? 128 / M5_PL : M5_MAXDK];
     device float* st = state + ((ulong)hh * dv + row_) * dk;
     for (uint v = l; v < M5_PL; v += L)
-        for (uint i = v; i < dk; i += M5_PL) s[i] = st[i];
+        for (uint i = v; i < dk; i += M5_PL) s[i / stride] = st[i];
     for (uint ti = 0; ti < p.t; ti++) {
         const ulong row = p.row0 + ti;
         device const float* q = A + p.oq + row * p.sq;
@@ -435,8 +442,8 @@ kernel void m5_gdp(device float* hist [[buffer(0)]], device float* state [[buffe
             for (uint w = l; w < M5_PL; w += L) {
                 float d = 0.f;
                 for (uint i = w; i < dk; i += M5_PL) {
-                    if (j == 0) s[i] = s[i] * eg;
-                    d += s[i] * (kj[i] * inv);
+                    if (j == 0) s[i / stride] = s[i / stride] * eg;
+                    d += s[i / stride] * (kj[i] * inv);
                 }
                 pd[row_ * M5_PL + w] = d;
             }
@@ -445,13 +452,13 @@ kernel void m5_gdp(device float* hist [[buffer(0)]], device float* state [[buffe
             for (uint w = 0; w < M5_PL; w++) d += pd[row_ * M5_PL + w];
             d = (gv[j * dv + row_] - d) * b;
             for (uint w = l; w < M5_PL; w += L)
-                for (uint i = w; i < dk; i += M5_PL) s[i] += d * (kj[i] * inv);
+                for (uint i = w; i < dk; i += M5_PL) s[i / stride] += d * (kj[i] * inv);
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         const float qi = gn[0];
         for (uint w = l; w < M5_PL; w += L) {
             float y = 0.f;
-            for (uint i = w; i < dk; i += M5_PL) y += s[i] * (gq[i] * qi);
+            for (uint i = w; i < dk; i += M5_PL) y += s[i / stride] * (gq[i] * qi);
             pd[row_ * M5_PL + w] = y;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -479,5 +486,10 @@ kernel void m5_gdp(device float* hist [[buffer(0)]], device float* state [[buffe
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     for (uint v = l; v < M5_PL; v += L)
-        for (uint i = v; i < dk; i += M5_PL) st[i] = s[i];
+        for (uint i = v; i < dk; i += M5_PL) st[i] = s[i / stride];
 }
+
+template [[host_name("m5_gdp")]] kernel void m5_gdp_impl<false>(
+    device float*, device float*, device float*, device const float*, constant M5Gdp&, uint2, uint, uint2);
+template [[host_name("m5_gdp_nano")]] kernel void m5_gdp_impl<true>(
+    device float*, device float*, device float*, device const float*, constant M5Gdp&, uint2, uint, uint2);

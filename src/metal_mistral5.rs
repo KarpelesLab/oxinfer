@@ -28,7 +28,17 @@ const SRC: &str = include_str!("metal_mistral5.metal");
 /// matvecs).
 pub(crate) const RMAX: usize = 8;
 
-const NAMES: [&str; 8] = ["m5_read", "m5_wr", "m5_router", "m5_route", "m5_xp", "m5_xsum", "m5_gdp", "m5_xpg"];
+const NAMES: [&str; 9] = [
+    "m5_read",
+    "m5_wr",
+    "m5_router",
+    "m5_route",
+    "m5_xp",
+    "m5_xsum",
+    "m5_gdp",
+    "m5_xpg",
+    "m5_gdp_nano",
+];
 const P_READ: usize = 0;
 const P_WR: usize = 1;
 const P_ROUTER: usize = 2;
@@ -37,6 +47,7 @@ const P_XP: usize = 4;
 const P_XSUM: usize = 5;
 const P_GDP: usize = 6;
 const P_XPG: usize = 7;
+const P_GDP_NANO: usize = 8;
 
 /// What the recurrence's kernel takes at most (`M5_MAXDK`, `M5_MAXDV`, `M5_MAXR`): the key
 /// and value widths of a head (a threadgroup has a thread a value or more, and no fewer than
@@ -935,7 +946,11 @@ impl Engine {
                 }
                 let ch = d.nh * (d.dk + d.r * (d.dk + d.dv));
                 let fl = |t: Tb| (t.at / 4) as u32;
-                e.pipe(self.pipes[P_GDP]);
+                // The compact Nano kernel assigns one place to each
+                // thread. Use the general layout wherever a thread may
+                // have to handle more than one.
+                let nano = (d.dk, d.dv, d.r, d.kn) == (128, 64, 3, 4) && self.be.max_threads(self.pipes[P_GDP_NANO]) >= 64 * 16;
+                e.pipe(self.pipes[if nano { P_GDP_NANO } else { P_GDP }]);
                 e.buf(a, 0, 2);
                 e.buf(self.consts, 0, 3);
                 // One run of the session's tokens, or a token of each session.
@@ -2070,7 +2085,7 @@ mod tests {
                 dt_bias: b.consts(&dt),
                 norm: b.consts(&norm),
             };
-            let eng = b
+            let mut eng = b
                 .finish(vec![Step {
                     op: Op::Gdp { ord: 0, p, z, d },
                     beside: false,
@@ -2092,7 +2107,7 @@ mod tests {
             let nt = 6;
             let toks: Vec<Vec<f32>> = sizes.iter().map(|&n| rnd(nt * n, 2.0, s)).collect();
             // Runs tokens `from..to` of `toks` as one pass on a session.
-            let run = |st: &[Vec<(Wrap, Wrap)>], from: usize, to: usize, seq: bool| {
+            let run = |eng: &Engine, st: &[Vec<(Wrap, Wrap)>], from: usize, to: usize, seq: bool| {
                 eng.run(
                     0..1,
                     &Pass {
@@ -2114,7 +2129,7 @@ mod tests {
             // Token by token, against the host's arithmetic.
             let (c1, s1) = (c0.clone(), s0.clone());
             let w1 = wraps(&c1, &s1);
-            let steps: Vec<f32> = (0..nt).flat_map(|i| run(std::slice::from_ref(&w1), i, i + 1, true)).collect();
+            let steps: Vec<f32> = (0..nt).flat_map(|i| run(&eng, std::slice::from_ref(&w1), i, i + 1, true)).collect();
             let (mut cr, mut sr) = (c0.to_vec(), s0.to_vec());
             let want: Vec<f32> = (0..nt)
                 .flat_map(|i| {
@@ -2146,7 +2161,7 @@ mod tests {
                 let w2 = wraps(&c2, &s2);
                 let got: Vec<f32> = cuts
                     .windows(2)
-                    .flat_map(|w| run(std::slice::from_ref(&w2), w[0], w[1], true))
+                    .flat_map(|w| run(&eng, std::slice::from_ref(&w2), w[0], w[1], true))
                     .collect();
                 let same = |x: &[f32], y: &[f32]| x.iter().zip(y).all(|(a, b)| a.to_bits() == b.to_bits());
                 assert!(same(&got, &steps), "{what}: passes cut at {cuts:?} are not the steps' bits");
@@ -2161,13 +2176,13 @@ mod tests {
                 .map(|(i, (c, st))| {
                     let (c, st) = (c.clone(), st.clone());
                     let w = wraps(&c, &st);
-                    let zz = run(std::slice::from_ref(&w), i, i + 1, true);
+                    let zz = run(&eng, std::slice::from_ref(&w), i, i + 1, true);
                     unwrap(be, &[w[0].0, w[0].1]);
                     (zz, st.to_vec())
                 })
                 .collect();
             let ws: Vec<Vec<(Wrap, Wrap)>> = ss.iter().map(|(c, st)| wraps(c, st)).collect();
-            let together = run(&ws, 0, nt, false);
+            let together = run(&eng, &ws, 0, nt, false);
             for (i, (zz, st)) in alone.iter().enumerate() {
                 let same = |x: &[f32], y: &[f32]| x.iter().zip(y).all(|(a, b)| a.to_bits() == b.to_bits());
                 assert!(
@@ -2177,6 +2192,17 @@ mod tests {
                 assert!(same(&ss[i].1, st), "{what}: session {i}'s state after a step of {nt}");
             }
             for w in ws {
+                unwrap(be, &[w[0].0, w[0].1]);
+            }
+            if (dk, dv, r, kn) == (128, 64, 3, 4) && be.max_threads(eng.pipes[P_GDP_NANO]) >= 1024 {
+                // Run the same pass on the general pipeline. Both the
+                // outputs and the states must match the compact kernel.
+                eng.pipes[P_GDP_NANO] = eng.pipes[P_GDP];
+                let w = wraps(&c0, &s0);
+                let got = run(&eng, std::slice::from_ref(&w), 0, nt, true);
+                let same = |x: &[f32], y: &[f32]| x.len() == y.len() && x.iter().zip(y).all(|(a, b)| a.to_bits() == b.to_bits());
+                assert!(same(&got, &steps), "{what}: compact kernel output");
+                assert!(same(&s0, &s1) && same(&c0, &c1), "{what}: compact kernel states");
                 unwrap(be, &[w[0].0, w[0].1]);
             }
             unwrap(be, &[w1[0].0, w1[0].1]);
