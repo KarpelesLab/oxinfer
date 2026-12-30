@@ -1676,6 +1676,58 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    #[test]
+    fn qwen4_streamed_rows_share_layer_reads_and_match_solo_steps() {
+        let _host = crate::gpu::cpu_scope(true);
+        let dir = crate::testdir::path("qwen4-stream-rows");
+        super::write_qwen4(&dir, false).unwrap();
+        let files = ModelFiles::open(&dir, false).unwrap();
+        let cfg = QwenConfig::load(&dir).unwrap();
+        let reference = QwenModel::load(cfg.clone(), &files, Quant::Bf16).unwrap();
+        let mut m = QwenModel::load(cfg, &files, Quant::Bf16).unwrap();
+        let opts = crate::stream::StreamOptions {
+            resident_bytes: Some(0),
+            prefetch_bytes: 0,
+            part_cache_bytes: Some(0),
+            ..Default::default()
+        };
+        let reader = crate::stream::attach_qwen(&mut m, None, &[&files], 0, opts).unwrap();
+        // Different n-gram histories and attention budgets. The eighth
+        // BF16 row forces a second group, each holding the head just once.
+        let mut solo: Vec<_> = [1, 5, 8, 17, 32, 43, 59, 72]
+            .into_iter()
+            .enumerate()
+            .map(|(i, len)| {
+                let mut session = reference.new_session();
+                reference.forward(&mut session, &toks(len, i as u32 + 5));
+                session
+            })
+            .collect();
+        let mut batch = solo.clone();
+        let units = reader.plan().units.iter().filter(|u| !u.2).count() as u64;
+        assert!(units > 0);
+        for (step, n) in [2usize, 5, 7, 8, 4].into_iter().enumerate() {
+            let ids = toks(n, step as u32 + 13);
+            let mut sessions: Vec<_> = batch[..n].iter_mut().collect();
+            let before = reader.stats();
+            let got = m.forward_batch(&mut sessions, &ids);
+            let delta = reader.stats() - before;
+            assert_eq!(delta.units, units * n.div_ceil(7) as u64);
+            assert!(delta.parts > 0, "missing routed expert reads");
+            for (i, &token) in ids.iter().enumerate() {
+                let want = reference.forward(&mut solo[i], &[token]);
+                assert_eq!(got[i], want, "row {i} of {n}");
+                assert_eq!(m.mtp_hidden(&batch[i], &[]), reference.mtp_hidden(&solo[i], &[]));
+                assert_eq!(batch[i].pos, solo[i].pos);
+            }
+            solo.rotate_left(1);
+            batch.rotate_left(1);
+        }
+        drop((m, reference, reader));
+        drop(files);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     /// The release layout of Qwen4 (`super::write_qwen4`: `qwen4_moe`, `model.language_model.`,
     /// the n-gram table in row shards with int64 hash constants, the fused QSA projection, MTP
     /// with `fc_embedding` / `fc_hidden`) loads as Qwen4-Exp. A prompt past the QSA budget (so

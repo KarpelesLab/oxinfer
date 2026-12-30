@@ -985,21 +985,16 @@ impl<'a> QwenModel<'a> {
     /// one-token pass runs it: the n-gram block on its own tokens and convolution state, the
     /// Gated DeltaNet convolution and delta rule, the indexer's keys and block selection, the
     /// attention over its own cache at its own position. Sessions without interventions,
-    /// captures or streamed weights (the caller's check).
-    pub(crate) fn exp_forward_rows(&self, ex: &Exp<'a>, sess: &mut [&mut QwenSession], tokens: &[u32]) -> Vec<f32> {
+    /// captures or looped streaming. Keep the head unit live for the caller's projection.
+    pub(crate) fn exp_forward_rows<'m>(
+        &'m self,
+        ex: &Exp<'a>,
+        sess: &mut [&mut QwenSession],
+        tokens: &[u32],
+    ) -> (Vec<f32>, crate::stream::UnitGuard<'m>) {
         let b = tokens.len();
-        assert!(b > 0 && sess.len() == b, "one token per session");
+        debug_assert!(b > 0 && sess.len() == b && b <= self.batch_width().max(1));
         let h = self.cfg.hidden_size;
-        // (No more rows a pass than the decode kernels give the bits of a one-token pass for.)
-        let width = self.batch_width().max(1);
-        if b > width {
-            let per = b.div_ceil(b.div_ceil(width));
-            let mut out = Vec::with_capacity(b * h);
-            for (ss, ts) in sess.chunks_mut(per).zip(tokens.chunks(per)) {
-                out.extend(self.exp_forward_rows(ex, ss, ts));
-            }
-            return out;
-        }
         let _planes = self.act_planes.map(|p| crate::quant::act_planes_scope(p.0));
         let _gemm = crate::kernels::prompt_gemm_scope(self.prompt_gemm);
         let w = self.cfg.hc_count * h;
@@ -1049,6 +1044,7 @@ impl<'a> QwenModel<'a> {
             self.exp_layer_rows(ex, sess, l, slot, &mut x, &rope, p == 0);
         }
         let mut out = vec![0f32; b * h];
+        let head = crate::stream::enter(&self.stream, self.layers.len());
         ex.mixer.mix(&self.cfg, &x, b, &mut out, &mut []);
         for (i, s) in sess.iter_mut().enumerate() {
             let es = s.exp.as_mut().expect("Qwen4-Exp session");
@@ -1057,7 +1053,7 @@ impl<'a> QwenModel<'a> {
             s.rec_span = None;
             s.pos += 1;
         }
-        out
+        (out, head)
     }
 
     /// [`Self::exp_layer`] for the rows of [`Self::exp_forward_rows`] (`x`: `[rows, hc * h]`,
@@ -1081,6 +1077,7 @@ impl<'a> QwenModel<'a> {
         let mut y = vec![0f32; b * h];
         let mut inj = vec![0f32; b * hc];
         let layer = &self.layers[l];
+        let _unit = crate::stream::enter(&self.stream, l);
         let el = &ex.layers[l];
         if let Some(pl) = &ex.ple
             && pl.layer == l
@@ -1088,7 +1085,15 @@ impl<'a> QwenModel<'a> {
         {
             for (i, s) in sess.iter_mut().enumerate() {
                 let es = s.exp.as_mut().unwrap();
-                pl.forward(cfg, None, &es.toks, &mut x[i * w..(i + 1) * w], 1, &mut es.ple_conv, None);
+                pl.forward(
+                    cfg,
+                    self.stream.as_ref(),
+                    &es.toks,
+                    &mut x[i * w..(i + 1) * w],
+                    1,
+                    &mut es.ple_conv,
+                    None,
+                );
             }
         }
         el.attn_hc.mix(cfg, x, b, &mut hn, &mut inj);
@@ -1127,7 +1132,7 @@ impl<'a> QwenModel<'a> {
         }
         combine(x, &y, &inj, b, h, hc);
         el.mlp_hc.mix(cfg, x, b, &mut hn, &mut inj);
-        layer.ffn.forward(&hn, b, h, &mut y, None, None);
+        self.exp_ffn(l, &hn, b, &mut y);
         combine(x, &y, &inj, b, h, hc);
     }
 
@@ -1251,15 +1256,26 @@ impl<'a> QwenModel<'a> {
         }
         combine(x, &y, &inj, t, h, hc);
         el.mlp_hc.mix(cfg, x, t, &mut hn, &mut inj);
+        self.exp_ffn(l, &hn, t, &mut y);
+        combine(x, &y, &inj, t, h, hc);
+    }
+
+    /// Ask for the union of the routed experts while the layer is held,
+    /// whether the rows belong to one prompt or several sessions.
+    fn exp_ffn(&self, l: usize, hn: &[f32], t: usize, y: &mut [f32]) {
         let need = |ids: &[usize]| {
             if let Some(s) = &self.stream {
-                s.need_parts(l, ids)
+                s.need_parts(l, ids);
             }
         };
-        layer
-            .ffn
-            .forward(&hn, t, h, &mut y, self.stream.as_ref().map(|_| &need as &dyn Fn(&[usize])), None);
-        combine(x, &y, &inj, t, h, hc);
+        self.layers[l].ffn.forward(
+            hn,
+            t,
+            self.cfg.hidden_size,
+            y,
+            self.stream.as_ref().map(|_| &need as &dyn Fn(&[usize])),
+            None,
+        );
     }
 
     /// The end of a Qwen4-Exp forward of `t` tokens: the final mixer of the streams `x` (the

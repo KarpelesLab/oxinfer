@@ -9,6 +9,7 @@
 //! `ROWS_CHECK=1`: every batched step also as one-token steps of clones of the sessions, with
 //! the rows' tokens that differ, the largest logit difference and the mean KL divergence of the
 //! two next-token distributions; the timings then mean nothing.)
+//! `OXINFER_ROWS_SERIAL=1`: run each session separately, including in streaming benchmarks.
 //! `OXINFER_ROWS_CPU=1`: on the CPU. `OXINFER_ROWS_PROFILE=1`: the profile of the steps.
 //! `OXINFER_ROWS_STREAM=GB`: the model streamed (`--stream --cache-budget-gb GB`, 8 reader
 //! threads; on a device, streamed decoding forced on); with `OXINFER_ROWS_STREAM_KEEP=1` its
@@ -104,9 +105,14 @@ fn main() {
         // (tokens that differ, largest logit difference, sum of KL, rows compared)
         let mut diff = (0usize, 0f32, 0f64, 0usize);
         let profile = std::env::var_os("OXINFER_ROWS_PROFILE").is_some();
+        let serial = std::env::var_os("OXINFER_ROWS_SERIAL").is_some();
+        let mut before = None;
         let mut faults0 = None;
         let rows0 = oxinfer::qwen::QwenModel::gpu_row_steps();
         for step in 0..steps + 2 {
+            if step == 2 && !check {
+                before = streamer.as_ref().map(|s| s.stats());
+            }
             if profile && step == 2 {
                 oxinfer::prof::reset();
                 faults0 = minor_faults();
@@ -118,8 +124,8 @@ fn main() {
                 }
             }
             let t0 = Instant::now();
-            let ls = if b == 1 {
-                vec![model.forward(&mut sess[0], &[toks[0]])]
+            let ls = if b == 1 || serial {
+                sess.iter_mut().zip(&toks).map(|(s, &t)| model.forward(s, &[t])).collect()
             } else {
                 let mut refs: Vec<&mut _> = sess.iter_mut().collect();
                 model.forward_batch(&mut refs, &toks)
@@ -157,6 +163,15 @@ fn main() {
             println!(
                 "{b} rows: {} sessions' recurrent states stayed on the device",
                 oxinfer::cuda::states_on_device()
+            );
+        }
+        if let (Some(s), Some(before)) = (&streamer, before) {
+            let delta = s.stats() - before;
+            println!(
+                "{b} sessions: {:.1} streamed units, {:.1} expert requests, {:.1} MiB read per timed step",
+                delta.units as f64 / steps as f64,
+                delta.parts as f64 / steps as f64,
+                delta.bytes_read as f64 / (1048576.0 * steps as f64),
             );
         }
         if diff.3 > 0 {

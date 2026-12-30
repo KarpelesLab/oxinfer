@@ -3991,6 +3991,11 @@ impl<'a> QwenModel<'a> {
             return self.split_logits(hidden, t);
         }
         let _unit = crate::stream::enter(&self.stream, self.layers.len());
+        self.logits_from_unit(hidden, t)
+    }
+
+    /// The caller holds the head unit, which also contains Qwen4's final mixer.
+    fn logits_from_unit(&self, hidden: &[f32], t: usize) -> Vec<f32> {
         let _timer = prof::start(Cat::Head);
         let _planes = self
             .act_planes

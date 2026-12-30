@@ -215,7 +215,10 @@ impl QwenModel<'_> {
         let (h, v) = (self.cfg.hidden_size, self.cfg.vocab_size);
         // Qwen4: its own rows (`exp_forward_rows` in `qwen4exp.rs`), and the head over them.
         if let Some(ex) = &self.exp {
-            if self.stream.is_some() || self.lamq_head.is_some() || sess.iter().any(|s| s.exp.is_none() || s.deepstack.is_some()) {
+            if (self.stream.is_some() && crate::gpu::active().is_some())
+                || self.lamq_head.is_some()
+                || sess.iter().any(|s| s.exp.is_none() || s.deepstack.is_some())
+            {
                 return one_by_one(sess);
             }
             for s in sess.iter_mut() {
@@ -227,12 +230,17 @@ impl QwenModel<'_> {
             // routed experts took the prompt's GEMM from 8 rows whatever the decode kernels'
             // limit was; see `decode_rows` in `moe.rs`.)
             let _wide = self.batch_scope(b);
-            let hs = self.exp_forward_rows(ex, sess, tokens);
-            let l = hs
-                .chunks(self.batch_width().max(1) * h)
-                .flat_map(|rows| split_rows(&self.logits(rows, rows.len() / h), v))
-                .collect();
-            return self.prompt_heads(sess, &hs, l);
+            let per = b.div_ceil(b.div_ceil(self.batch_width().max(1)));
+            let mut logits = Vec::with_capacity(b);
+            for (ss, ts) in sess.chunks_mut(per).zip(tokens.chunks(per)) {
+                // The output mixer and LM head live in the same unit.
+                // Read it once, even when no streamed weights are kept.
+                let (hs, head) = self.exp_forward_rows(ex, ss, ts);
+                let rows = self.logits_from_unit(&hs, ts.len());
+                drop(head);
+                logits.extend(self.prompt_heads(ss, &hs, split_rows(&rows, v)));
+            }
+            return logits;
         }
         let _wide = self.batch_scope(b);
         let hs = self.forward_hidden_batch(sess, tokens);
