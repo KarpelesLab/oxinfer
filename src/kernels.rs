@@ -776,7 +776,7 @@ pub fn matmul_quant_grouped<M: QMat>(ms: &[&M], segs: &[(usize, usize)], x: &[f3
     let blocks = grouped_blocks(segs, n_out, (ms[0].bytes() / n_out).max(1), 16, pool::threads());
     #[cfg(target_arch = "aarch64")]
     if let Some(np) = i8_planes().filter(|_| ms.iter().all(|m| m.i8_layout().is_some())) {
-        let xa = i8gemm::I8Act::new(x, rows, n_in, np);
+        let xa = i8gemm::I8Act::grouped(x, rows, n_in, np, segs);
         let yp = SendPtr(y.as_mut_ptr());
         pool::run(blocks.len(), &|b| {
             let (j, r0, r1, c0, c1) = blocks[b];
@@ -2800,7 +2800,7 @@ pub enum PrefillGemm {
     /// llama.cpp's activation rounding on most rows (KL ~1e-4..1e-3 against `F32`). `Int8`
     /// without SME, also on x86-64 with AVX-512 VNNI.
     Fast,
-    /// The int8 GEMM (aarch64 `SDOT`, x86-64 with AVX-512 VNNI) with the activations as two
+    /// The int8 GEMM (aarch64 `SDOT` or `SMMLA`, x86-64 with AVX-512 VNNI) with the activations as two
     /// int8 planes per block of 32 (a value and its rounding residual: about 16-bit precision);
     /// `F32` elsewhere.
     Int8x2,
@@ -2808,7 +2808,7 @@ pub enum PrefillGemm {
     /// own precision, at three times `Int8`'s integer products; `F32` elsewhere.
     Int8x3,
     /// The int8 GEMM with one int8 plane, the decode kernels' rounding: faster than `Int8x2`,
-    /// less precise (KL ~1e-3 against `F32` after a 2.5k-token prompt). aarch64 (`SDOT`) and
+    /// less precise (KL ~1e-3 against `F32` after a 2.5k-token prompt). aarch64 (`SDOT` or `SMMLA`) and
     /// x86-64 with AVX-512 VNNI (`vpdpbusd`); `F32` elsewhere.
     Int8,
     /// Dequantized weights times f32 activations on the NEON / AVX2 FMA GEMM.

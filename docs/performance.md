@@ -12677,6 +12677,23 @@ selects the float GEMM. Compacting the rows alone took GSQ-RCO IQ2_S from
 82.47 to 96.54 tokens/s at 64 tokens and from 94.27 to 114.67 at 128. Set
 `OXINFER_PREFILL_GEMM=exact` to measure that GEMM in the example.
 
+The same CPU now also runs the two- and three-plane GEMMs on SMMLA. Each
+kernel call uses a pair of tokens against eight weight rows. It combines the
+integer sums of the first two planes before scaling, then adds the third
+plane at the same rounding point as SDOT. Grouped multiplies keep SDOT if
+an expert gets fewer than four rows on average or the pairs straddling
+expert boundaries would add over 25% extra work.
+
+A separate A/B/B/A run compared SDOT and SMMLA with compact rows in both
+builds. We used the same prompts and timing procedure above. Every hidden
+row again gave the same hash across builds. Omit `OXINFER_I8_MMLA=0` to
+use SMMLA where available on Linux.
+
+| GGUF | 16 tokens | 32 tokens | 64 tokens | 128 tokens | 256 tokens |
+|---|---:|---:|---:|---:|---:|
+| GSQ-RCO IQ2_S | 62.25 → 65.63 | 81.39 → 87.82 | 93.21 → 102.89 | 91.63 → 107.25 | 103.36 → 112.41 |
+| UD-Q4_K_M | 70.27 → 71.65 | 91.59 → 93.26 | 102.21 → 106.38 | 113.66 → 113.07 | 112.49 → 123.46 |
+
 #### CPU decode: activations in int8 planes (December 2026)
 
 The decode kernels multiply quantized weights with activations rounded to int8, one scale per

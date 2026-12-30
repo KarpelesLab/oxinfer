@@ -1,4 +1,4 @@
-//! Int8 prefill GEMM (aarch64 SDOT).
+//! Int8 prefill GEMM (aarch64 SDOT and SMMLA).
 //!
 //! The quantized matrices' rows are unpacked, four at a time, into int8 tiles with the rows
 //! interleaved by groups of four values (`[block of 32][group of 4][row][4]`), plus their f32
@@ -170,9 +170,9 @@ struct Xs {
 /// the largest steps (95% of the squared rounding error) or for only the down projections left
 /// the KL against f32 at 3e-4 / 5e-4, against 9.5e-4 for one plane and 2e-6 for two everywhere.
 ///
-/// With `pairs` (one plane, for the SMMLA GEMM) tokens go two by two: pair `p` (tokens `2p`,
-/// `2p + 1`; a missing last one is zeros) holds, per 8 inputs, 8 bytes of each token
-/// (`q[2 p n_in + 16 i + 8 k + e]` is input `8 i + e` of token `2 p + k`), and `s` / `f` hold
+/// With `pairs` (for the SMMLA GEMM) tokens go two by two: pair `p` (tokens `2p`,
+/// `2p + 1`; a missing last one is zeros) holds each block of 32 plane by plane.
+/// Each plane has four groups of 8 bytes of each token. `s` / `f` hold
 /// per pair and block the four values `[t0, t1, t0, t1]`, the order of an SMMLA's 2 x 2 sums.
 pub(crate) struct I8Act {
     q: Vec<i8>,
@@ -188,17 +188,35 @@ impl I8Act {
     /// The activations in the layout of the GEMM that [`gemm_rows`] runs on this CPU.
     /// `np` planes: 1 to [`crate::kernels::I8_MAX_PLANES`].
     pub(crate) fn new(x: &[f32], t: usize, n_in: usize, np: usize) -> Self {
-        Self::with_layout(x, t, n_in, np, np == 1 && mmla())
+        Self::with_layout(x, t, n_in, np, mmla())
+    }
+
+    /// A pair straddling an expert boundary must be multiplied by both
+    /// matrices. Keep SDOT for short or fragmented multi-plane segments.
+    pub(crate) fn grouped(x: &[f32], t: usize, n_in: usize, np: usize, segs: &[(usize, usize)]) -> Self {
+        let pairs = mmla()
+            && (np == 1 || {
+                let (mut count, mut rows, mut lanes) = (0, 0, 0);
+                for &(s, len) in segs {
+                    if len != 0 {
+                        count += 1;
+                        rows += len;
+                        lanes += (s % 2 + len).next_multiple_of(2);
+                    }
+                }
+                rows >= count * 4 && lanes - rows <= rows / 4
+            });
+        Self::with_layout(x, t, n_in, np, pairs)
     }
 
     fn with_layout(x: &[f32], t: usize, n_in: usize, planes: usize, pairs: bool) -> Self {
         assert_eq!(x.len(), t * n_in);
-        assert!(n_in.is_multiple_of(QBLOCK) && (1..=crate::kernels::I8_MAX_PLANES).contains(&planes) && !(planes > 1 && pairs));
+        assert!(n_in.is_multiple_of(QBLOCK) && (1..=crate::kernels::I8_MAX_PLANES).contains(&planes));
         let nb = n_in / QBLOCK;
         let two = planes > 1;
         let np = t.div_ceil(2);
         let mut a = Self {
-            q: vec![0; if pairs { np * 2 * n_in } else { t * n_in * planes }],
+            q: vec![0; if pairs { np * 2 * n_in * planes } else { t * n_in * planes }],
             s: vec![0.0; if pairs { np * nb * 4 } else { t * nb }],
             f: vec![0.0; if pairs { np * nb * 4 } else { t * nb }],
             t,
@@ -228,7 +246,7 @@ impl I8Act {
                 let o = p.0.add((c * n_in + 32 * b) * planes);
                 // Pair layout: this token's 8 bytes of each 16 of its pair.
                 let (pr, k) = (c / 2, c % 2);
-                let op = p.0.wrapping_add(pr * 2 * n_in + 64 * b + 8 * k);
+                let op = p.0.wrapping_add((pr * 2 * n_in + 64 * b) * planes + 8 * k);
                 for h in 0..2 {
                     let mut q1 = [vdupq_n_s32(0); 4];
                     let mut q2 = [vdupq_n_s32(0); 4];
@@ -254,9 +272,18 @@ impl I8Act {
                         )
                     };
                     if pairs {
-                        let v = n8(&q1);
-                        vst1_s8(op.add(32 * h), vget_low_s8(v));
-                        vst1_s8(op.add(32 * h + 16), vget_high_s8(v));
+                        let store = |plane: usize, v| {
+                            let p = op.add(64 * plane + 32 * h);
+                            vst1_s8(p, vget_low_s8(v));
+                            vst1_s8(p.add(16), vget_high_s8(v));
+                        };
+                        store(0, n8(&q1));
+                        if two {
+                            store(1, n8(&q2));
+                        }
+                        if planes == 3 {
+                            store(2, n8(&q3));
+                        }
                         continue;
                     }
                     vst1q_s8(o.add(16 * planes * h), n8(&q1));
@@ -271,7 +298,7 @@ impl I8Act {
                     let (ps, pf) = (p.1.add((pr * nb + b) * 4), p.2.add((pr * nb + b) * 4));
                     let fs = vaddvq_f32(sum);
                     for j in [k, 2 + k] {
-                        *ps.add(j) = s1;
+                        *ps.add(j) = if two { s1 / 254.0 } else { s1 };
                         *pf.add(j) = fs;
                     }
                     continue;
@@ -304,7 +331,7 @@ impl I8Act {
         let nb = self.n_in / QBLOCK;
         debug_assert!(self.pairs);
         Xs {
-            q: unsafe { self.q.as_ptr().add(p * 2 * self.n_in) },
+            q: unsafe { self.q.as_ptr().add(p * 2 * self.n_in * self.np) },
             s: unsafe { self.s.as_ptr().add(p * nb * 4) },
             f: unsafe { self.f.as_ptr().add(p * nb * 4) },
             n_in: self.n_in,
@@ -489,6 +516,49 @@ unsafe fn mkern<const RP: usize, const TP: usize, const SC16: bool, const MIN: b
     }
 }
 
+/// One token pair against eight rows, with two or three activation planes.
+/// Reuse each row pair's weights for all the planes before advancing so the
+/// two half-block sums of a per-16 format stay in registers. Combine them
+/// in the same order as [`block`].
+unsafe fn mkern_planes<const PL: usize, const SC16: bool, const MIN: bool>(tile: &MTile, x: Xs, b0: usize, b1: usize, f: *mut f32) {
+    let zero = vdupq_n_s32(0);
+    let mut out: [_; MRP] = std::array::from_fn(|p| vld1q_f32(f.add(p * 4)));
+    for b in b0..b1 {
+        let q: [[_; 4]; PL] = std::array::from_fn(|a| std::array::from_fn(|i| vld1q_s8(x.q.add((b * PL + a) * 64 + i * 16))));
+        let xs = vld1q_f32(x.s.add(b * 4));
+        for (p, y) in out.iter_mut().enumerate() {
+            let w: [_; 4] = std::array::from_fn(|i| vld1q_s8(tile.q.as_ptr().add(((4 * b + i) * MRP + p) * 16)));
+            let sum = |a: usize| {
+                let low = smmla(smmla(zero, w[0], q[a][0]), w[1], q[a][1]);
+                let high = smmla(smmla(if SC16 { zero } else { low }, w[2], q[a][2]), w[3], q[a][3]);
+                if SC16 {
+                    let sc = tile.sc.as_ptr().add((2 * b * MRP + p) * 4);
+                    vmlaq_s32(vmulq_s32(low, vld1q_s32(sc)), high, vld1q_s32(sc.add(MRP * 4)))
+                } else {
+                    high
+                }
+            };
+            let iv = if SC16 {
+                vfmaq_n_f32(vcvtq_f32_s32(sum(1)), vcvtq_f32_s32(sum(0)), 254.0)
+            } else {
+                vcvtq_f32_s32(vmlaq_n_s32(sum(1), sum(0), 254))
+            };
+            let ds = vld1q_f32(tile.ds.as_ptr().add((b * MRP + p) * 4));
+            *y = vfmaq_f32(*y, iv, vmulq_f32(ds, xs));
+            if PL == 3 {
+                *y = vfmaq_f32(*y, vcvtq_f32_s32(sum(2)), vmulq_f32(ds, vmulq_n_f32(xs, 1.0 / 254.0)));
+            }
+            if MIN {
+                let mn = vld1q_f32(tile.mn.as_ptr().add((b * MRP + p) * 4));
+                *y = vfmsq_f32(*y, mn, vld1q_f32(x.f.add(b * 4)));
+            }
+        }
+    }
+    for (p, v) in out.into_iter().enumerate() {
+        vst1q_f32(f.add(p * 4), v);
+    }
+}
+
 /// One block `b` of [`kern`] added into `f`: `PL` planes of activations (the first two as one
 /// integer sum, `254 q1 + q2`; the third's sum scaled and added after it).
 #[inline(always)]
@@ -622,7 +692,7 @@ const G: usize = 1;
 /// small pieces: jobs are claimed one at a time, and one taken by a slow core near the end is
 /// what the whole matmul waits for. Whether an SDOT kernel call takes two tiles
 /// (`OXINFER_I8_PAIR`). Whether the GEMM is the SMMLA one where the
-/// CPU has i8mm (`OXINFER_I8_MMLA`), and its row pairs and token pairs per kernel call
+/// CPU has i8mm (`OXINFER_I8_MMLA`), and its row pairs and token pairs per single-plane call
 /// (`OXINFER_I8_MMLA_RP`: 2 or 4, `OXINFER_I8_MMLA_TP`: 1 to 4).
 ///
 /// These are the defaults on Linux, where they were measured (Cortex-X925 / A725). Elsewhere
@@ -822,7 +892,8 @@ unsafe fn gemm_rows_blocked<M: QMat + ?Sized>(
 
 /// [`gemm_rows`] on SMMLA (activations in the pair layout), by column blocks of `kb` inputs
 /// (0: whole rows) and groups of `rg` rows: tiles of 8 rows, `rp` row pairs and up to `tp`
-/// token pairs per kernel call. A pair that straddles `c0` or `c1` is computed whole and its
+/// token pairs per single-plane call. With two or three planes the tile uses all four row
+/// pairs and one token pair. A pair that straddles `c0` or `c1` is computed whole and its
 /// outside token dropped.
 #[allow(clippy::too_many_arguments)]
 unsafe fn gemm_rows_mmla<M: QMat + ?Sized>(
@@ -846,9 +917,11 @@ unsafe fn gemm_rows_mmla<M: QMat + ?Sized>(
     }
     let nb = n_in / QBLOCK;
     let kbb = if kb == 0 { nb } else { (kb / QBLOCK).max(1) };
+    let tp = if xa.np > 1 { 1 } else { tp };
     let (p0, p1) = (c0 / 2, c1.div_ceil(2));
     let ntg = (p1 - p0).div_ceil(tp);
-    const AV: usize = MRP * MTP * 4;
+    let stride = if xa.np > 1 { 1 } else { MTP };
+    let av = MRP * stride * 4;
     scratch::SCRATCH.with(|sc| {
         let mut sc = sc.borrow_mut();
         let Scratch { rows, mgroup, acc, .. } = &mut *sc;
@@ -863,7 +936,7 @@ unsafe fn gemm_rows_mmla<M: QMat + ?Sized>(
                 tile.fill(m, lay, r + 2 * MRP * i, r1, rows);
             }
             acc.clear();
-            acc.resize(nt * ntg * AV, 0.0);
+            acc.resize(nt * ntg * av, 0.0);
             let ap = acc.as_mut_ptr();
             let mut b0 = 0;
             while b0 < nb {
@@ -873,7 +946,25 @@ unsafe fn gemm_rows_mmla<M: QMat + ?Sized>(
                     let tc = (p1 - pa).min(tp);
                     let x = xa.pair_at(pa);
                     for (i, tile) in mgroup.iter().enumerate().take(nt) {
-                        let f = ap.add((i * ntg + tg) * AV);
+                        let f = ap.add((i * ntg + tg) * av);
+                        if xa.np > 1 {
+                            macro_rules! planes {
+                                ($np:literal) => {
+                                    match (lay.sc16, lay.min32) {
+                                        (false, false) => mkern_planes::<$np, false, false>(tile, x, b0, b1, f),
+                                        (false, true) => mkern_planes::<$np, false, true>(tile, x, b0, b1, f),
+                                        (true, false) => mkern_planes::<$np, true, false>(tile, x, b0, b1, f),
+                                        (true, true) => mkern_planes::<$np, true, true>(tile, x, b0, b1, f),
+                                    }
+                                };
+                            }
+                            if xa.np == 2 {
+                                planes!(2);
+                            } else {
+                                planes!(3);
+                            }
+                            continue;
+                        }
                         macro_rules! go {
                             ($RP:literal, $TP:literal, $q:expr) => {
                                 match (lay.sc16, lay.min32) {
@@ -914,7 +1005,7 @@ unsafe fn gemm_rows_mmla<M: QMat + ?Sized>(
                 for t in 0..(p1 - pa).min(tp) {
                     for i in 0..nt {
                         for p in 0..MRP {
-                            let a = acc.as_ptr().add((i * ntg + tg) * AV + (p * MTP + t) * 4);
+                            let a = acc.as_ptr().add((i * ntg + tg) * av + (p * stride + t) * 4);
                             for j in 0..4 {
                                 let (row, c) = (r + 2 * MRP * i + 2 * p + j / 2, 2 * (pa + t) + j % 2);
                                 if row < r1 && c >= c0 && c < c1 {
@@ -1032,7 +1123,6 @@ mod tests {
             })
             .collect();
         for (np, want, tol) in [(1, &dec, 2e-5), (2, &exact, 1e-4), (3, &exact, 3e-6)] {
-            let two = np > 1;
             let ga = I8Act::with_layout(&x, t, n_in, np, false);
             let mut got = vec![f32::NAN; t * n_out];
             // Rows 0..8 for tokens 0..5 then 5..11, the other rows in one call (row starts are
@@ -1044,8 +1134,8 @@ mod tests {
             }
             // The SMMLA GEMM gives the SDOT GEMM's bits, whatever its blocks and tiles and
             // through token ranges that cut pairs.
-            if !two && crate::kernels::cpu_has_i8mm() {
-                let gp = I8Act::with_layout(&x, t, n_in, 1, true);
+            if crate::kernels::cpu_has_i8mm() {
+                let gp = I8Act::with_layout(&x, t, n_in, np, true);
                 for (kb, rg, rp, tp) in [(0, 8, 4, 2), (32, 8, 2, 1), (96, 16, 4, 4), (1024, 32, 2, 3), (64, 24, 4, 3)] {
                     let mut mm = vec![f32::NAN; t * n_out];
                     unsafe {
@@ -1055,7 +1145,7 @@ mod tests {
                         gemm_rows_mmla(m, &gp, 3, t, 8, n_out, mm.as_mut_ptr(), kb, rg, rp, tp);
                     }
                     let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-                    assert_eq!(bits(&mm), bits(&got), "{name} SMMLA kb={kb} rg={rg} rp={rp} tp={tp}");
+                    assert_eq!(bits(&mm), bits(&got), "{name} SMMLA planes={np} kb={kb} rg={rg} rp={rp} tp={tp}");
                 }
             }
             // Column blocks and row groups do not change a bit.
