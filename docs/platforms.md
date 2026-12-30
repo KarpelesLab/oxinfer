@@ -2413,6 +2413,22 @@ are not in its cache).
   `prefill_gemm=exact`.
 - *The other ops of a step*: attention is 1.2 to 1.3 of the 5080's 14.9 to 16.2 ms.
 
+#### Unpacking Q3_K and Q2_K on CUDA
+
+Q3_K reads two adjacent six-bit scales from two aligned half-words, across the
+f32, f16 and int8 kernels. The int8 kernels combine bit extraction with the
+alignment shift and expand each Q3_K sign bit directly into a byte mask. Q2_K
+matvecs also combine the shifts and read adjacent scales together.
+
+On the RTX 5080, a 5120 by 17408 matvec over eight tokens went from 116 to
+83 µs for Q3_K and from 111 to 95 µs for Q2_K. These are medians of 19
+interleaved measurements rotating through more than 600 MB of weights.
+Qwen3-4B-Instruct-2507-Q3_K_M.gguf gained from 286 to 301 tokens/s generating
+128 tokens, and from 9158 to 10057 prompt tokens/s at 512 tokens (ten warm
+`parity_bench` runs per build). Greedy tokens and top 20 log probabilities
+matched byte for byte through 64 steps after prompts of 64, 128, 512 and 2048
+tokens. Batches of two through eight rows matched single-token logits bit for bit.
+
 #### Optional int8 prompts for IQ1 and IQ2
 
 On CUDA, `--prefill-gemm int8` enables int8 activations for IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS and

@@ -93,6 +93,15 @@ __device__ __forceinline__ u32 rd32b(const u8* p) { return (u32)p[0] | ((u32)p[1
 __device__ __forceinline__ u32 byte(u32 w, u32 i) { return (w >> (8 * i)) & 255u; }
 __device__ __forceinline__ float sbyte(u32 w, u32 i) { return (float)(signed char)(u8)(w >> (8 * i)); }
 __device__ __forceinline__ u32 ksign(u32 i) { return i | ((__popc(i) & 1) << 7); }
+// Q3_K's two six-bit scales for a block of 32 values, one per byte before subtracting
+// 32. The low nibbles come from the first eight scale bytes, the high pairs of bits from
+// the last four. Each access starts on a two-byte boundary.
+__device__ __forceinline__ u32 q3_scales(const u8* B, u32 sub) {
+    u32 k = 2 * sub;
+    u32 lo = rd16(B + 96 + (k & 7)) >> (4 * (sub >> 2));
+    u32 hi = rd16(B + 104 + (k & 3)) >> (2 * (k >> 2));
+    return (lo & 0x0f0fu) | ((hi & 0x0303u) << 4);
+}
 // Half the value of an E8M0 byte (MXFP4's values are stored doubled).
 __device__ __forceinline__ float e8m0_half(u32 e) { return e < 2 ? __uint_as_float(0x00200000u << e) : __uint_as_float((e - 1) << 23); }
 // Half the value of an unsigned E4M3 byte (NVFP4's; 0 and 0x7f are 0).
@@ -223,17 +232,7 @@ __device__ __forceinline__ float4 dq(const u8* row, u32 b, u32 j) {
     } else if constexpr (K == K_Q3_K) {
         const u8* B = row + 110 * (b >> 3);
         u32 sub = b & 7, n = sub >> 2, jj = sub & 3;
-        u32 k = 8 * n + 2 * jj + (j >> 2);
-        u32 a0 = rd32h(B + 96), a1 = rd32h(B + 100), tmp = rd32h(B + 104);
-        const u32 m1 = 0x03030303u, m2 = 0x0f0f0f0fu;
-        u32 aux;
-        switch (k >> 2) {
-            case 0: aux = (a0 & m2) | ((tmp & m1) << 4); break;
-            case 1: aux = (a1 & m2) | (((tmp >> 2) & m1) << 4); break;
-            case 2: aux = ((a0 >> 4) & m2) | (((tmp >> 4) & m1) << 4); break;
-            default: aux = ((a1 >> 4) & m2) | (((tmp >> 6) & m1) << 4); break;
-        }
-        float dl = h2f(rd16(B + 108)) * (float)((int)(signed char)(u8)(aux >> (8 * (k & 3))) - 32);
+        float dl = h2f(rd16(B + 108)) * (float)((int)byte(q3_scales(B, sub), j >> 2) - 32);
         u32 u = rd32h(B + 32 + 32 * n + 4 * j) >> (2 * jj);
         u32 h = rd32h(B + 4 * j) >> (4 * n + jj);
         o = make_float4(((float)(u & 3) - ((h & 1) ? 0.f : 4.f)) * dl, ((float)((u >> 8) & 3) - (((h >> 8) & 1) ? 0.f : 4.f)) * dl,
@@ -2220,18 +2219,7 @@ __device__ __forceinline__ float2 dqs(const u8* row, u32 b, u32 half) {
         return make_float2(h2f(rd16(B + 208)) * (float)(signed char)B[192 + 8 * n + half + 2 * qq], 0.f);
     } else if constexpr (K == K_Q3_K) {
         const u8* B = row + 110 * (b >> 3);
-        u32 sub = b & 7, n = sub >> 2, jj = sub & 3;
-        u32 k = 8 * n + 2 * jj + half;
-        u32 a0 = rd32h(B + 96), a1 = rd32h(B + 100), tmp = rd32h(B + 104);
-        const u32 m1 = 0x03030303u, m2 = 0x0f0f0f0fu;
-        u32 aux;
-        switch (k >> 2) {
-            case 0: aux = (a0 & m2) | ((tmp & m1) << 4); break;
-            case 1: aux = (a1 & m2) | (((tmp >> 2) & m1) << 4); break;
-            case 2: aux = ((a0 >> 4) & m2) | (((tmp >> 4) & m1) << 4); break;
-            default: aux = ((a1 >> 4) & m2) | (((tmp >> 6) & m1) << 4); break;
-        }
-        return make_float2(h2f(rd16(B + 108)) * (float)((int)(signed char)(u8)(aux >> (8 * (k & 3))) - 32), 0.f);
+        return make_float2(h2f(rd16(B + 108)) * (float)((int)byte(q3_scales(B, b & 7), half) - 32), 0.f);
     } else if constexpr (K == K_Q2_K) {
         const u8* B = row + 84 * (b >> 3);
         u32 sub = b & 7, n = sub >> 2, jj = sub & 3;
@@ -3120,9 +3108,11 @@ __device__ __forceinline__ void iq4_vals(u32 q, const u32* t, int& lo, int& hi) 
 // may end its allocation at a page's end (a 1024 x 5120 Q8_0 matrix is 1360 pages of 4 KiB; the
 // two or four bytes a ninth word took past it were an illegal address on a DGX Spark). The last
 // two bytes are p + 30 .. 31, the ninth word's low half when p is not 4-byte aligned; when it
-// is, the shift is 0 and they are not used (the load is then of the two bytes before).
-__device__ __forceinline__ void ld32x8_h(const u8* p, u32* w) {
-    u32 odd = (u32)(u64)p & 2, fs = 8 * odd;
+// is, alignment needs no shift and the last half-word is unused.
+// With a bit field per byte, combine its right shift with the alignment shift. The caller
+// masks off the high shifted-in bits of each byte, including the last one.
+__device__ __forceinline__ void ld32x8_h(const u8* p, u32* w, u32 shift = 0) {
+    u32 odd = (u32)(u64)p & 2, fs = 8 * odd + shift;
     const u32* a = (const u32*)((u64)p & ~(u64)3);
     u32 r[9];
 #pragma unroll
@@ -3233,23 +3223,15 @@ struct MQ {
             const u8* B = rp + 110 * (b >> 3);
             u32 sub = b & 7, n = sub >> 2, jj = sub & 3;
             u32 qw[8], hw[8];
-            ld32x8_h(B + 32 + 32 * n, qw);
-            ld32x8_h(B, hw);
+            ld32x8_h(B + 32 + 32 * n, qw, 2 * jj);
+            ld32x8_h(B, hw, 4 * n + jj);
+            // A clear high bit subtracts four. Set that byte's upper six bits to 1
+            // and keep the two low bits, with no carry between bytes.
 #pragma unroll
-            for (int j = 0; j < 8; j++)
-                w[j] = (int)__vsub4(((qw[j] >> (2 * jj)) & 0x03030303u) | (((hw[j] >> (4 * n + jj)) & 0x01010101u) << 2), 0x04040404u);
-            u32 k = 8 * n + 2 * jj;
-            u32 a0 = rd32h(B + 96), a1 = rd32h(B + 100), tmp = rd32h(B + 104);
-            const u32 m1 = 0x03030303u, m2 = 0x0f0f0f0fu;
-            u32 aux;
-            switch (k >> 2) {
-                case 0: aux = (a0 & m2) | ((tmp & m1) << 4); break;
-                case 1: aux = (a1 & m2) | (((tmp >> 2) & m1) << 4); break;
-                case 2: aux = ((a0 >> 4) & m2) | (((tmp >> 4) & m1) << 4); break;
-                default: aux = ((a1 >> 4) & m2) | (((tmp >> 6) & m1) << 4); break;
-            }
-            s0 = (int)((aux >> (8 * (k & 3))) & 255u) - 32;
-            s1 = (int)((aux >> (8 * (k & 3) + 8)) & 255u) - 32;
+            for (int j = 0; j < 8; j++) w[j] = (int)((qw[j] & 0x03030303u) | ((~hw[j] & 0x01010101u) * 0xfcu));
+            u32 aux = q3_scales(B, sub);
+            s0 = (int)(aux & 255u) - 32;
+            s1 = (int)(aux >> 8) - 32;
             d = h2f(rd16(B + 108));
         } else if constexpr (K == K_Q2_K) {
             // Superblocks of 84 bytes: sixteen bytes of a 4-bit scale (low) and a 4-bit minimum
@@ -3258,11 +3240,11 @@ struct MQ {
             const u8* B = rp + 84 * (b >> 3);
             u32 sub = b & 7, n = sub >> 2, jj = sub & 3;
             u32 qw[8];
-            ld32x8_h(B + 16 + 32 * n, qw);
+            ld32x8_h(B + 16 + 32 * n, qw, 2 * jj);
 #pragma unroll
-            for (int j = 0; j < 8; j++) w[j] = (int)((qw[j] >> (2 * jj)) & 0x03030303u);
+            for (int j = 0; j < 8; j++) w[j] = (int)(qw[j] & 0x03030303u);
             u32 k = 8 * n + 2 * jj;
-            u32 sw = rd32h(B + 4 * (k >> 2)) >> (8 * (k & 3));
+            u32 sw = rd16(B + k);
             s0 = (int)(sw & 15u);
             m0 = (int)((sw >> 4) & 15u);
             s1 = (int)((sw >> 8) & 15u);

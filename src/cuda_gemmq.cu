@@ -190,9 +190,9 @@ __device__ __forceinline__ void gq_unpack(u32 b, u32 h, const GqRaw& r, uint4& q
         u32 v[4];
 #pragma unroll
         for (int i = 0; i < 4; i++) {
-            u32 u = __funnelshift_r(r.a[i], r.a[i + 1], r.fs) >> (2 * jj);
-            u32 hm = __funnelshift_r(r.c[i], r.c[i + 1], r.fs) >> (4 * n + jj);
-            v[i] = __vsub4((u & 0x03030303u) | ((hm & 0x01010101u) << 2), 0x04040404u);
+            u32 u = __funnelshift_r(r.a[i], r.a[i + 1], r.fs + 2 * jj);
+            u32 hm = __funnelshift_r(r.c[i], r.c[i + 1], r.fs + 4 * n + jj);
+            v[i] = (u & 0x03030303u) | ((~hm & 0x01010101u) * 0xfcu);
         }
         q = make_uint4(v[0], v[1], v[2], v[3]);
         if (h == 0) s = make_float2(__uint_as_float(r.hd.x), __uint_as_float(r.hd.y));
