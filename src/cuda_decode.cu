@@ -2354,7 +2354,7 @@ __device__ __forceinline__ unsigned int warp_excl(unsigned int v, unsigned int l
 __device__ __forceinline__ void dqsa_topk_body(const float* sc, unsigned int* sel, const unsigned int* sp, unsigned int top,
                                                unsigned int r) {
     __shared__ unsigned int hist[256];
-    __shared__ unsigned int sh[2];
+    __shared__ unsigned int sh[3];
     __shared__ unsigned int tot[2][32];
     unsigned int pos = sp[0], nb = (pos + 1) / r;
     if (nb <= top) return;
@@ -2368,21 +2368,34 @@ __device__ __forceinline__ void dqsa_topk_body(const float* sc, unsigned int* se
             if ((k & mask) == prefix) atomicAdd(&hist[(k >> shift) & 255u], 1u);
         }
         __syncthreads();
-        if (tid == 0) {
+        // A lane totals eight bins in descending order. The first warp
+        // scans the totals and just the winning lane examines its bins.
+        if (wid == 0) {
             unsigned int acc = 0;
-            for (int dg = 255; dg >= 0; dg--) {
-                unsigned int c = hist[dg];
-                if (acc + c >= need) {
-                    sh[0] = prefix | ((unsigned int)dg << shift);
-                    sh[1] = need - acc;
-                    break;
+#pragma unroll
+            for (unsigned int j = 0; j < 8; j++)
+                acc += hist[255 - 8 * lane - j];
+            unsigned int before = warp_excl(acc, lane);
+            if (before < need && need <= before + acc) {
+                unsigned int digit = 255 - 8 * lane;
+                for (unsigned int j = 0; j < 8; j++, digit--) {
+                    unsigned int c = hist[digit];
+                    if (before + c >= need) {
+                        sh[0] = prefix | (digit << shift);
+                        sh[1] = need - before;
+                        sh[2] = before + c == need;
+                        break;
+                    }
+                    before += c;
                 }
-                acc += c;
             }
         }
         __syncthreads();
         prefix = sh[0];
         need = sh[1];
+        // The entire boundary bin belongs to the result. Its lowest
+        // possible key suffices as T. Every exact T ties within that bin.
+        if (sh[2]) break;
         mask |= 255u << shift;
         __syncthreads();
     }

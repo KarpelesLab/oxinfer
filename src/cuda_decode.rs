@@ -407,6 +407,74 @@ fn qsa_tiled_scores_match_individual_queries() {
     }
 }
 
+/// The select kernel must keep the lower block on exact ties, include
+/// every partial tail position and leave dense rows completely untouched.
+#[test]
+fn qsa_radix_selection_matches_stable_sort() {
+    let Some(be) = super::tests::backend() else { return };
+    let top = 512u32;
+    let r = 4u32;
+    let ls = top * r + 16;
+    let ss = 16_384u32;
+    let upload = |data: &[u32]| be.upload_bytes(data.as_ptr().cast(), std::mem::size_of_val(data)).unwrap();
+    let mut sp = Vec::new();
+    let mut scores = Vec::new();
+    let mut expected = Vec::new();
+    for (row, end) in [2051, 2052, 2053, 2602, 4111, 8540, 16254, 28767, 35981, 65535]
+        .into_iter()
+        .enumerate()
+    {
+        sp.extend_from_slice(&[end - 1, 0, 0, 0]);
+        let nb = end / r;
+        let vals: Vec<f32> = (0..ss)
+            .map(|j| match row % 5 {
+                0 => {
+                    if j % 2 == 0 {
+                        0.
+                    } else {
+                        -0.
+                    }
+                }
+                1 => (j * 97 % 107) as f32 - 51.,
+                2 => f32::from_bits(1.0f32.to_bits() + j * 53 % 251),
+                3 => j as f32,
+                _ => (j as f32).sin(),
+            })
+            .collect();
+        scores.extend(vals.iter().map(|v| v.to_bits()));
+        let mut out = Vec::new();
+        if nb > top {
+            let mut keys = (0..nb).collect::<Vec<_>>();
+            keys.sort_by(|&a, &b| vals[b as usize].partial_cmp(&vals[a as usize]).unwrap());
+            keys.truncate(top as usize);
+            keys.sort_unstable();
+            for k in keys {
+                out.extend(k * r..(k + 1) * r);
+            }
+            out.extend(nb * r..end);
+        }
+        out.resize(ls as usize, u32::MAX);
+        expected.extend(out);
+    }
+    let count = sp.len() as u32 / 4;
+    let (sc, sp) = (upload(&scores), upload(&sp));
+    let f = be.func("dqsa_topk_t").unwrap();
+    for block in [512, 1024] {
+        let mut got = vec![u32::MAX; expected.len()];
+        let sel = upload(&got);
+        assert!(be.launch(f, (count, 1), block, &mut args![sc, sel, sp, top, r, ss, ls]));
+        // SAFETY: sel is the same size as got and alive until after the copy.
+        assert_eq!(unsafe { be.cu.cuMemcpyDtoH_v2(got.as_mut_ptr().cast(), sel, got.len() * 4) }, 0);
+        super::mem_free(&be.cu, sel);
+        for (i, (x, y)) in got.iter().zip(&expected).enumerate() {
+            assert_eq!(x, y, "block {block}, position {i}");
+        }
+    }
+    for addr in [sc, sp] {
+        super::mem_free(&be.cu, addr);
+    }
+}
+
 /// Rows a warp of the affine Q4 sweeps (`Q4AT_ROWS` in `cuda_decode.cu`).
 const Q4AT_ROWS: u32 = 2;
 
@@ -8158,7 +8226,9 @@ impl CudaPlan<'_> {
                     } else {
                         be.launch(pf.qscore, (grid, count), 256, &mut args![qa, vc, wa, sa, ca, sp, p, qs, ss, css])
                     };
-                    ok && be.launch(pf.qtopk, (count, 1), 1024, &mut args![sa, la, sp, top, r, ss, ls])
+                    // More concurrent queries until a thread scans over 16 keys.
+                    let threads = if ss <= 8192 { 512 } else { 1024 };
+                    ok && be.launch(pf.qtopk, (count, 1), threads, &mut args![sa, la, sp, top, r, ss, ls])
                 })
             }
             COp::PleGate { k, q, v, out, n, hc, .. } => {

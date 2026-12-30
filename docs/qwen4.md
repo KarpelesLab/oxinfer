@@ -582,6 +582,15 @@ consecutive 2048-token steps starting after token 2054 went from
 each, alternating order). Hidden rows and chunk-end logits also
 matched through 65536 tokens in a separate comparison.
 
+The following block selection scans the 256-bin histogram in one
+warp. It stops once the boundary bin fits in full. With 2048 queries
+at context 8192, random scores and the same 512-block budget, the
+selection kernel took 0.65 → 0.16 ms on the Spark and 0.32 → 0.05 ms
+on the 5080. The end-to-end change on the Spark was within run-to-run
+variation. The selections agree with a stable sort, including ties.
+The IQ2_S run through 65536 tokens and a UD-Q4_K_M run through 14948
+tokens both matched the previous hidden rows and logits bit for bit.
+
 RTX PRO 6000 Blackwell (96 GB) in a 192-thread machine with 251 GB, UD-Q4_K_M, shared with other
 jobs (load averages 45 to 80 during the runs, so the figures move by up to a third between runs).
 Decoding, 128 tokens, greedy, prompt lookup off, two runs each:
