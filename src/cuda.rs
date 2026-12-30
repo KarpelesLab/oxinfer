@@ -3408,7 +3408,30 @@ impl CudaBackend {
         })
     }
 
-    /// Compiler budget shared by graph and GGUF warmup. Automatic
+    /// Run the warmup queue on the caller and up to `workers - 1`
+    /// other threads. If a thread cannot start, the rest drain the queue.
+    fn compile_jobs(&self, workers: usize, jobs: usize, run: impl Fn(usize) + Sync) {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let compile = || {
+            if self.bind() {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= jobs {
+                        return;
+                    }
+                    run(i);
+                }
+            }
+        };
+        std::thread::scope(|scope| {
+            for _ in 1..workers.min(jobs) {
+                let _ = std::thread::Builder::new().spawn_scoped(scope, compile);
+            }
+            compile();
+        });
+    }
+
+    /// Compiler budget shared by graph, GGUF and native warmup. Automatic
     /// parallelism is restricted to GB10 with ample host resources.
     fn compile_workers(&self) -> (usize, bool) {
         let setting = std::env::var("OXINFER_CUDA_PRECOMPILE").ok();
@@ -5414,23 +5437,34 @@ impl Backend for CudaBackend {
         if ids.len() < 2 {
             return;
         }
-        let workers = workers.min(ids.len());
-        let todo = Mutex::new(ids.into_iter().filter_map(crate::ggml::GgmlType::from_id));
-        let compile = || {
-            if self.bind() {
-                loop {
-                    let next = todo.lock().unwrap().next();
-                    let Some(kind) = next else { break };
-                    self.gg_kernels(kind);
-                }
+        self.compile_jobs(workers, ids.len(), |i| {
+            if let Some(kind) = crate::ggml::GgmlType::from_id(ids[i]) {
+                self.gg_kernels(kind);
             }
-        };
-        std::thread::scope(|scope| {
-            for _ in 1..workers {
-                // If the system declines a thread the other workers still drain the queue.
-                let _ = std::thread::Builder::new().spawn_scoped(scope, compile);
+        });
+    }
+
+    fn prepare_packed_bf16(&self, tokens: usize) {
+        if !self.host_rows || self.sm != (12, 1) || self.packed_rows.get().is_some() || self.lock_declined() {
+            return;
+        }
+        let Ok(_guard) = WARMUP.try_lock() else { return };
+        let (workers, _) = self.compile_workers();
+        if workers < 2 {
+            return;
+        }
+        // Independent row and prompt modules, largest first. A smaller
+        // prompt may never use the wide kernel, so leave it lazy.
+        self.compile_jobs(workers, if tokens > TILE { 3 } else { 2 }, |i| match i {
+            0 => {
+                self.packed_kernels();
             }
-            compile();
+            1 => {
+                self.bf16_row_kernels();
+            }
+            _ => {
+                self.wide_tiles(self.funcs[0]);
+            }
         });
     }
 

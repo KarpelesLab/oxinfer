@@ -1619,6 +1619,15 @@ warm file cache. The cache files for these two formats together fell from
 2.55 to 0.98 MiB. The hidden rows, final selections and logits matched
 byte for byte at 511, 512 and 4,096 prompt tokens.
 
+For native Nano prompts on the GB10, the first device pass can compile
+the MXFP4 expert rows, BF16 decode products and wide BF16 prompt tiles
+concurrently. This uses the same CPU and memory budget as GGUF warmup.
+The shorter prompts that fit in one 64-row tile leave the wide kernel
+lazy. With the wider prompt tiles and the revised expert sweep, the
+512-token test above took 6.79 and 6.77 seconds before parallel warmup
+and 6.09 and 6.04 after. Setting `OXINFER_CUDA_PRECOMPILE=0` kept
+compilation serial and took 6.70 seconds. All saved outputs matched.
+
 On December 30, on a shared Threadripper 9970X with an RTX 5080 and NVRTC 13.4,
 `CudaBackend::new(0)` took 838 ms before and 123 ms with a cache hit (medians of
 five fresh processes per build in alternating order, driver's own cache warm).
