@@ -157,9 +157,12 @@ cold experts from the cold file into page-locked memory (pieces of 128 KB over a
 copies them into a device cache and writes the descriptors. On a discrete card that cache takes
 half the free device memory past 1 GB, at most every cold expert (`OXINFER_LAMQ_GPU_CACHE_MB`
 sets it). On a card that shares the host's memory it takes the pack's cache size (not run on
-one). The KV caches stay authoritative on the host (device copies synced before a step, the new
-rows copied back after it); the recurrent states are copied up before a step and back after
-it. A prompt's routed experts run as on Metal (the same grouping, `lq_pgemm`). Prefetching the
+one). The device copies any missing KV rows up before a step and the new rows back
+after it. Consecutive steps reuse the device's copy of the recurrent states, saving
+a 66.2 MB upload per token on the 3.5-10.6GB pack. The host receives updated states
+after every step. A host edit, rewind, new session or failed step invalidates reuse.
+`OXINFER_LAMQ_TRACE=1` shows the transfer times and whether the copy was reused.
+A prompt's routed experts run as on Metal (the same grouping, `lq_pgemm`). Prefetching the
 next layer's experts is not done; nvfp4r experts are taken by decoding, not by a prompt pass.
 
 RTX 5080 (16 GB, PCIe 4 x16; the local machine, 64-core x86, the files in the page cache, other

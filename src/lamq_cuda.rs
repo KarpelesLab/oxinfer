@@ -10,7 +10,8 @@
 //!   into page-locked memory, then copied up), writes their descriptors and launches the
 //!   layer's expert kernels.
 //! - The KV caches stay authoritative on the host: device copies synced before a step, the new
-//!   rows copied back after it; the recurrent states are copied up before a step and back after.
+//!   rows copied back after it. The host also receives the new recurrent states. A consecutive
+//!   step with unmodified host states can reuse the device copy.
 
 use super::CudaBackend;
 use crate::ggml::GgmlType;
@@ -223,6 +224,8 @@ struct CudaLamqSlot {
     plan: usize,
     kv: Vec<(u64, u64, usize, usize)>,
     states: Vec<(u64, usize)>,
+    /// Position after the last completed step whose recurrent states are still on the device.
+    state_pos: Option<usize>,
     cu: Arc<super::Cu>,
     ctx: *mut c_void,
 }
@@ -1689,6 +1692,7 @@ impl LamqPlan {
                 plan: self.id,
                 kv: vec![(0, 0, 0, 0); self.kv.len()],
                 states: Vec::new(),
+                state_pos: None,
                 cu: self.be.cu.clone(),
                 ctx: self.be.ctx,
             }));
@@ -1805,6 +1809,7 @@ impl LamqPlan {
             plan: 0,
             kv: Vec::new(),
             states: Vec::new(),
+            state_pos: None,
             cu: self.be.cu.clone(),
             ctx: self.be.ctx,
         };
@@ -1900,6 +1905,9 @@ impl DecodePlan for LamqPlan {
         let _one = self.busy.lock().unwrap_or_else(|e| e.into_inner());
         let cu = self.be.cu.clone();
         let st = self.slot_of(slot);
+        // Invalidate before any fallible work. A failed step may have updated only some
+        // layers on the device. A new slot or a rewind also needs a fresh upload.
+        let kept = st.state_pos.take() == Some(s.pos) && s.states_kept;
         // KV copies in line with the host caches, room for one more position.
         if s.kv.len() != self.kv.len() || s.states.len() != self.states.len() {
             return false;
@@ -1938,7 +1946,9 @@ impl DecodePlan for LamqPlan {
             }
             c.kept = c.len;
         }
-        // The recurrent states up.
+        // The recurrent states up when the host has written them since this slot's step.
+        let trace = std::env::var_os("OXINFER_LAMQ_TRACE").is_some();
+        let state_start = trace.then(std::time::Instant::now);
         st.states.resize(s.states.len(), (0, 0));
         for (i, (d, h)) in st.states.iter_mut().zip(s.states.iter()).enumerate() {
             if h.len() != self.states[i] {
@@ -1950,10 +1960,11 @@ impl DecodePlan for LamqPlan {
                 }
                 d.1 = h.len();
             }
-            if unsafe { cu.cuMemcpyHtoD_v2(d.0, h.as_ptr() as *const c_void, h.len() * 4) } != 0 {
+            if !kept && unsafe { cu.cuMemcpyHtoD_v2(d.0, h.as_ptr() as *const c_void, h.len() * 4) } != 0 {
                 return false;
             }
         }
+        let state_up = state_start.map(|t| t.elapsed());
         // Inputs.
         unsafe {
             let (o, n) = self.input;
@@ -2011,7 +2022,7 @@ impl DecodePlan for LamqPlan {
         }
         drop(cache);
         ok &= unsafe { cu.cuCtxSynchronize() } == 0;
-        if std::env::var_os("OXINFER_LAMQ_TRACE").is_some() {
+        if trace {
             eprintln!(
                 "[lamq cuda step {}: {:.2} ms, layers' expert preparation {:.2} ms (waiting for the routing {:.2} ms, cold reads {:.2} ms, copies up {:.2} ms, expert launches {:.2} ms, {:.1} MB read)]",
                 s.pos,
@@ -2037,8 +2048,21 @@ impl DecodePlan for LamqPlan {
                 let (o, n) = self.logits;
                 cu.cuMemcpyDtoH_v2(l.as_mut_ptr() as *mut c_void, o, 4 * n.min(l.len()));
             }
+            let state_start = trace.then(std::time::Instant::now);
             for (d, h) in st.states.iter().zip(s.states.iter_mut()) {
-                cu.cuMemcpyDtoH_v2(h.as_mut_ptr() as *mut c_void, d.0, h.len() * 4);
+                if cu.cuMemcpyDtoH_v2(h.as_mut_ptr() as *mut c_void, d.0, h.len() * 4) != 0 {
+                    return false;
+                }
+            }
+            if let (Some(up), Some(start)) = (state_up, state_start) {
+                eprintln!(
+                    "[lamq cuda recurrent states at {}: {:.1} MB, kept {}, {:.2} ms up, {:.2} ms down]",
+                    s.pos,
+                    self.states.iter().sum::<usize>() as f64 * 4e-6,
+                    kept,
+                    up.as_secs_f64() * 1e3,
+                    start.elapsed().as_secs_f64() * 1e3
+                );
             }
         }
         for (i, (m, c)) in st.kv.iter_mut().zip(s.kv.iter_mut()).enumerate() {
@@ -2052,6 +2076,7 @@ impl DecodePlan for LamqPlan {
             c.kept = c.len;
             m.3 = c.len;
         }
+        st.state_pos = Some(s.pos + 1);
         super::decode::PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
     }
