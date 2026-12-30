@@ -8,6 +8,12 @@
 //! matmul at a time), `old` (pairs and seq), default `pairs,auto`). Also prints the weight types of a GGUF checkpoint;
 //! `PASS_PROFILE=1` adds a per-operation profile of the last pass, `PASS_COMPARE=1` checks that
 //! every mode's output is bit-identical to the first one's.
+//!
+//! `PASS_PROMPT=1` times a fresh session reading each prompt length in one CPU pass
+//! through `lm_prefill` (the model's prompt GEMM, no logits or recording). This mode
+//! ignores MODES. It warms each length once and reports throughput and a hash of
+//! every final hidden row. Example for a GGUF checkpoint:
+//! `PASS_PROMPT=1 cargo run --profile ci --no-default-features --example pass_bench -- MODEL 10 16,32,64,128 3`.
 
 use oxinfer::config::QwenConfig;
 use oxinfer::kernels::{MultiTokenKernels, set_multi_token_kernels};
@@ -58,7 +64,10 @@ fn main() -> anyhow::Result<()> {
         .collect();
     let compare = std::env::var_os("PASS_COMPARE").is_some();
     oxinfer::pool::init_with(po);
-    oxinfer::kernels::set_decode_max_tokens(15);
+    let prompt_pass = std::env::var("PASS_PROMPT").is_ok_and(|s| s == "1");
+    if !prompt_pass {
+        oxinfer::kernels::set_decode_max_tokens(15);
+    }
     if oxinfer::gguf::is_gguf(&path) {
         let h = oxinfer::gguf::read_header(&path)?;
         let mut types: BTreeMap<String, (usize, usize)> = BTreeMap::new();
@@ -73,6 +82,10 @@ fn main() -> anyhow::Result<()> {
         }
     }
     let files = ModelFiles::open(&path, false)?;
+    if prompt_pass {
+        let model = QwenModel::load(QwenConfig::load(&path)?, &files, Quant::Bf16)?;
+        return bench_prompts(&model, &spec, &counts, repeats);
+    }
     files.preload();
     let model = QwenModel::load(QwenConfig::load(&path)?, &files, Quant::Q4)?;
     let mut sess = model.new_session();
@@ -126,6 +139,54 @@ fn main() -> anyhow::Result<()> {
             line += &format!(" {name} {best:.3} s ({})", all.join(" "));
         }
         println!("{line}");
+    }
+    Ok(())
+}
+
+/// Include the whole prompt in the timed region. Session creation, hash checks
+/// and the optional profile report are outside it.
+fn bench_prompts(model: &QwenModel<'_>, threads: &str, counts: &[usize], repeats: usize) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        repeats > 0 && counts.iter().all(|&t| t > 0),
+        "prompt lengths and repeats must be positive"
+    );
+    let vocab = model.cfg.vocab_size.min(100_000);
+    anyhow::ensure!(vocab > 0, "empty vocabulary");
+    let profile = std::env::var_os("PASS_PROFILE").is_some();
+    for &t in counts {
+        let tokens: Vec<_> = (0..t).map(|i| ((i * 13_377 + 42) % vocab) as u32).collect();
+        let mut rates = Vec::with_capacity(repeats);
+        let mut hash = 0;
+        for i in 0..=repeats {
+            let mut session = model.new_session();
+            if profile && i == repeats {
+                oxinfer::prof::reset();
+            }
+            let start = Instant::now();
+            let rows = oxinfer::kernels::lm_prefill(|| model.forward_hidden_mm(&mut session, &tokens, &[]));
+            let elapsed = start.elapsed().as_secs_f64();
+            if profile && i == repeats {
+                oxinfer::prof::report(elapsed, t);
+            }
+            let mut h = 1u64;
+            for v in rows {
+                anyhow::ensure!(v.is_finite(), "non-finite prompt output at {t} tokens");
+                h = (h ^ u64::from(v.to_bits())).wrapping_mul(0x100000001b3);
+            }
+            if i == 0 {
+                hash = h;
+            } else {
+                anyhow::ensure!(hash == h, "prompt output changed at {t} tokens, repetition {i}");
+                rates.push(t as f64 / elapsed);
+            }
+        }
+        let runs: Vec<_> = rates.iter().map(|v| format!("{v:.2}")).collect();
+        rates.sort_by(f64::total_cmp);
+        let median = (rates[(repeats - 1) / 2] + rates[repeats / 2]) * 0.5;
+        println!(
+            "threads {threads} tokens {t} median {median:.2} tok/s ({}) hash {hash:016x}",
+            runs.join(" ")
+        );
     }
     Ok(())
 }

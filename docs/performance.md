@@ -12643,6 +12643,40 @@ Where oxinfer is still behind or bound on this machine:
   Gemma (whose prompt attention was `attention_prefill` already and still is), and anything
   with the machine to itself.
 
+#### Routed CPU prompts on a DGX Spark (December 30)
+
+The CPU now gathers one row per routed token and expert. An expert that receives one
+token used to occupy eight rows in the input, activation and output buffers. The
+float GEMM still pads its internal panels to eight rows. It packs these panels
+with NEON or AVX2.
+
+These are median prompt tokens/s before and after compacting the rows and
+vectorizing panel packing. Both checkpoints are Qwen4-35B-A3B on ten Cortex-X925
+cores. The pass runs inside `lm_prefill`, so both versions use this model's
+three-plane int8 GEMM with SDOT. The largest gain came on short prompts, where
+many experts received only a few tokens.
+
+| GGUF | 16 tokens | 32 tokens | 64 tokens | 128 tokens | 256 tokens |
+|---|---:|---:|---:|---:|---:|
+| GSQ-RCO IQ2_S | 48.25 → 64.04 | 66.71 → 83.41 | 76.41 → 94.65 | 88.78 → 89.93 | 94.80 → 102.93 |
+| UD-Q4_K_M | 53.07 → 71.37 | 75.43 → 93.25 | 88.00 → 104.40 | 97.38 → 97.10 | 103.74 → 107.91 |
+
+Each measurement starts a fresh session and runs one prompt through the final
+hidden states. It excludes loading, session creation, the vocabulary projection
+and sampling. We ran the builds in A/B/B/A order, warming each length once per
+run and keeping two passes, four timed passes per build. The hash of all hidden
+rows matched across builds for every length.
+
+```sh
+cargo build --profile ci --no-default-features --example pass_bench
+OXINFER_I8_MMLA=0 PASS_PROMPT=1 taskset -c 5-9,15-19 target/ci/examples/pass_bench "$MODEL" 10 16,32,64,128,256 2
+```
+
+For comparison, calling `forward_hidden_mm` outside `lm_prefill` on this CPU
+selects the float GEMM. Compacting the rows alone took GSQ-RCO IQ2_S from
+82.47 to 96.54 tokens/s at 64 tokens and from 94.27 to 114.67 at 128. Set
+`OXINFER_PREFILL_GEMM=exact` to measure that GEMM in the example.
+
 #### CPU decode: activations in int8 planes (December 2026)
 
 The decode kernels multiply quantized weights with activations rounded to int8, one scale per
