@@ -357,6 +357,15 @@ cache. Subtracting a separate run with one output token, the 63 additional
 tokens accounted for 18.11 → 17.91 GB at 256 MiB and 18.91 → 13.15 GB
 at 512 MiB.
 
+Repeating the comparison with per-phase counters, the 256 and 512 MiB
+caches served 15 and 111 of the prompt's 4,377 cold expert lookups from
+their slots. At 512 MiB, prompt misses read 4.144 GB, decode misses
+4.103 GB and prefetch 9.414 GB. Disabling prediction
+(`OXINFER_LAMQ_PREFETCH=0`) increased reads on decode misses to 7.94 GB
+but cut total reads to 12.08 GB. With `--gpu-cache-mb all`, Metal
+preloaded 8,895 cold experts (8.54 GB) and the request needed no
+further reads. Both controls produced the same checksum.
+
 ### Hadamard transforms on Metal
 
 Compiling separate one-, two- and three-stage butterfly passes keeps the
