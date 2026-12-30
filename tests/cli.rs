@@ -1482,6 +1482,8 @@ fn hunyuan_world_offline_panorama_to_layered_scene() {
             "sky.png",
             "-o",
             "scene.glb",
+            "--viewer",
+            "scene.html",
             "--layers-dir",
             "layers",
         ],
@@ -1490,6 +1492,9 @@ fn hunyuan_world_offline_panorama_to_layered_scene() {
     assert!(log.contains("2 layers"), "{log}");
     let glb = fs::read(dir.join("scene.glb")).unwrap();
     assert_eq!(&glb[..4], b"glTF");
+    let viewer = fs::read_to_string(dir.join("scene.html")).unwrap();
+    assert!(viewer.contains("application/octet-stream\">Z2xU"));
+    assert!(!viewer.contains("{{GLB}}"));
     for i in 0..2 {
         let ply = fs::read(dir.join(format!("layers/mesh_layer{i}.ply"))).unwrap();
         assert!(ply.starts_with(b"ply\nformat binary_little_endian"));

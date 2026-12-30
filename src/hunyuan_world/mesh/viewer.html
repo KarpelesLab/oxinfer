@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src blob:">
+<title>HunyuanWorld · oxinfer</title>
+<style>
+  :root { color-scheme:dark; font:14px system-ui,sans-serif; color:#fff; background:#101517 }
+  body { margin:0 }
+  canvas { display:block; width:100vw; height:100dvh; touch-action:none; cursor:grab }
+  canvas:active { cursor:grabbing }
+  header, footer { position:fixed; inset:16px 16px auto; display:flex; align-items:start; justify-content:space-between; pointer-events:none }
+  footer { inset:auto 16px 16px; align-items:end; gap:8px }
+  nav, details, aside, #status { border-radius:14px; background:#101516cf; backdrop-filter:blur(12px); border:1px solid #ffffff38 }
+  nav, details { pointer-events:auto }
+  nav { display:flex; align-items:center; padding:3px }
+  button, summary, a, label { color:inherit; font:inherit; font-weight:550; border:0; border-radius:10px; padding:10px 12px; cursor:pointer; background:none; text-decoration:none }
+  button:hover, summary:hover, a:hover, label:hover { background:#ffffff26 }
+  label { display:block; text-transform:capitalize }
+  input { accent-color:#a0ecd3; margin:0 9px 0 0 }
+  aside { padding:11px 15px }
+  #angle { min-width:3em; text-align:center; font-variant-numeric:tabular-nums }
+  #status { position:fixed; top:45%; left:50%; transform:translate(-50%,-50%); padding:16px }
+  @media (max-width:650px) { aside { display:none } footer { justify-content:center } header, footer { left:8px; right:8px } }
+</style>
+<canvas aria-label="Interactive 3D panorama" tabindex="0"></canvas>
+<header>
+  <nav><a id="save" download="world.glb" hidden>Save GLB ↓</a></nav>
+  <details id="layers" hidden><summary>Layers</summary></details>
+</header>
+<footer>
+  <aside>Drag to look around · Scroll to zoom · WASD to move</aside>
+  <nav>
+    <button id="out" aria-label="Zoom out">−</button><output id="angle"></output><button id="in" aria-label="Zoom in">+</button>
+    <button id="reset">Reset</button><button id="full" hidden>Fullscreen</button>
+  </nav>
+</footer>
+<div role="status" id="status">Loading scene…</div>
+<script id="asset" type="application/octet-stream">{{GLB}}</script>
+<script>
+'use strict';
+const byId = id => document.getElementById(id);
+const canvas = document.querySelector('canvas');
+const statusBox = byId('status');
+
+function decodeAsset() {
+  const asset = byId('asset');
+  const text = asset.textContent;
+  asset.remove();
+  // Bound the temporary binary string on browsers without fromBase64.
+  if (Uint8Array.fromBase64) return Uint8Array.fromBase64(text);
+  const padding = text.endsWith('==') ? 2 : text.endsWith('=') ? 1 : 0;
+  const bytes = new Uint8Array(text.length / 4 * 3 - padding);
+  for (let i = 0; i < text.length; i += 65536) {
+    const chunk = atob(text.slice(i, i + 65536));
+    for (let j = 0; j < chunk.length; j++) bytes[i / 4 * 3 + j] = chunk.charCodeAt(j);
+  }
+  return bytes;
+}
+
+async function openScene() {
+  const data = decodeAsset();
+  byId('save').href = URL.createObjectURL(new Blob([data], {type:'model/gltf-binary'}));
+  byId('save').hidden = false;
+  const gl = canvas.getContext('webgl2', {alpha:false});
+  if (!gl) throw Error('Viewing requires WebGL 2. You can still save the GLB.');
+  const jsonEnd = 20 + new DataView(data.buffer).getUint32(12, true);
+  const doc = JSON.parse(new TextDecoder().decode(data.subarray(20, jsonEnd)));
+  const camera = doc.cameras[0].perspective;
+  function view(i) {
+    const v = doc.bufferViews[i];
+    const start = jsonEnd + 8 + v.byteOffset;
+    return data.subarray(start, start + v.byteLength);
+  }
+  const program = gl.createProgram();
+  function shader(type, source) {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, source);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(sh));
+    gl.attachShader(program, sh);
+  }
+  shader(gl.VERTEX_SHADER, `#version 300 es
+    layout(location=0) in vec3 point;
+    layout(location=1) in vec2 uv;
+    uniform mat3 axes;
+    uniform vec3 eye;
+    uniform vec3 lens;
+    out vec2 coord;
+    void main() {
+      vec3 p = (point - eye) * axes;
+      gl_Position = vec4(p.xy * lens.xy, p.z - 2.0 * lens.z, p.z);
+      coord = uv;
+    }`);
+  shader(gl.FRAGMENT_SHADER, `#version 300 es
+    precision highp float;
+    in vec2 coord;
+    uniform sampler2D pano;
+    out vec4 color;
+    void main() { color = texture(pano, coord); }`);
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(program));
+  gl.useProgram(program);
+  const location = name => gl.getUniformLocation(program, name);
+  const axes = location('axes'), eye = location('eye'), lens = location('lens');
+  gl.enable(gl.DEPTH_TEST);
+  gl.clearColor(.06, .08, .09, 1);
+  const textures = [];
+  for (const image of doc.images) {
+    const bitmap = await createImageBitmap(new Blob([view(image.bufferView)], {type:image.mimeType}));
+    if (bitmap.width > gl.getParameter(gl.MAX_TEXTURE_SIZE)) throw Error('Texture too wide for this GPU.');
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
+    bitmap.close();
+    textures.push(tex);
+  }
+  // oxinfer writes one indexed primitive per mesh, with interleaved XYZ and UV.
+  const layers = doc.meshes.map(mesh => {
+    const p = mesh.primitives[0], vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    function upload(target, accessor) {
+      gl.bindBuffer(target, gl.createBuffer());
+      gl.bufferData(target, view(doc.accessors[accessor].bufferView), gl.STATIC_DRAW);
+    }
+    upload(gl.ARRAY_BUFFER, p.attributes.POSITION);
+    gl.enableVertexAttribArray(0);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 20, 0);
+    gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 20, 12);
+    upload(gl.ELEMENT_ARRAY_BUFFER, p.indices);
+    const texture = doc.materials[p.material].pbrMetallicRoughness.baseColorTexture.index;
+    const label = document.createElement('label'), toggle = document.createElement('input');
+    toggle.type = 'checkbox';
+    toggle.checked = true;
+    toggle.onchange = draw;
+    label.append(toggle, mesh.name.replaceAll('-', ' '));
+    byId('layers').append(label);
+    return {vao, texture:textures[texture], indices:doc.accessors[p.indices], toggle};
+  });
+  byId('layers').hidden = layers.length < 2;
+  let yaw, pitch, fov, pos;
+  const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
+  function draw() {
+    const ratio = Math.min(devicePixelRatio, 2);
+    const w = Math.round(canvas.clientWidth * ratio), h = Math.round(canvas.clientHeight * ratio);
+    if (!w || !h) return;
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+      gl.viewport(0, 0, w, h);
+    }
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    const s = Math.sin(yaw), c = Math.cos(yaw), u = Math.sin(pitch), v = Math.cos(pitch);
+    gl.uniformMatrix3fv(axes, false, [c,0,s, -s*u,v,c*u, s*v,u,-c*v]);
+    gl.uniform3fv(eye, pos);
+    const focal = 1 / Math.tan(fov / 2);
+    gl.uniform3f(lens, focal * h / w, focal, camera.znear);
+    byId('angle').value = Math.round(fov * 180 / Math.PI) + '°';
+    for (const {vao, texture, indices, toggle} of layers) {
+      if (!toggle.checked) continue;
+      gl.bindVertexArray(vao);
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.drawElements(gl.TRIANGLES, indices.count, indices.componentType, 0);
+    }
+  }
+  function reset() {
+    yaw = pitch = 0;
+    fov = camera.yfov;
+    pos = [0,0,0];
+    for (const layer of layers) layer.toggle.checked = true;
+    draw();
+  }
+  function zoom(factor) { fov = clamp(fov * factor, .28, 2.1); draw(); }
+  function rotate(x, y) {
+    yaw += x;
+    pitch = clamp(pitch + y, -Math.PI/2, Math.PI/2);
+    draw();
+  }
+  let drag;
+  canvas.onpointerdown = e => {
+    canvas.setPointerCapture(e.pointerId);
+    drag = e;
+    byId('layers').open = false;
+  };
+  canvas.onlostpointercapture = () => { drag = null; };
+  canvas.onpointermove = e => {
+    if (drag?.pointerId !== e.pointerId) return;
+    const k = fov / canvas.clientHeight;
+    rotate((drag.clientX - e.clientX) * k, (e.clientY - drag.clientY) * k);
+    drag = e;
+  };
+  canvas.onwheel = e => { e.preventDefault(); zoom(Math.exp(e.deltaY * .001)); };
+  byId('in').onclick = () => zoom(.85);
+  byId('out').onclick = () => zoom(1 / .85);
+  byId('reset').onclick = reset;
+  if (document.fullscreenEnabled) {
+    byId('full').hidden = false;
+    byId('full').onclick = () => document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+    document.onfullscreenchange = () => byId('full').textContent = document.fullscreenElement ? 'Exit' : 'Fullscreen';
+  }
+  window.onkeydown = e => {
+    if (e.altKey || e.ctrlKey || e.metaKey) return;
+    const key = e.key.toLowerCase();
+    if (key === 'home') reset();
+    else if (key === 'arrowleft' || key === 'arrowright') rotate(key === 'arrowleft' ? -.08 : .08, 0);
+    else if (key === 'arrowup' || key === 'arrowdown') rotate(0, key === 'arrowup' ? .08 : -.08);
+    else if (['w','a','s','d'].includes(key)) {
+      const dir = yaw + {w:0, a:-Math.PI/2, s:Math.PI, d:Math.PI/2}[key];
+      const step = 20 * camera.znear;
+      pos[0] += Math.sin(dir) * step;
+      pos[2] -= Math.cos(dir) * step;
+      draw();
+    } else return;
+    e.preventDefault();
+  };
+  window.onresize = draw;
+  reset();
+  statusBox.hidden = true;
+}
+openScene().catch(err => { statusBox.textContent = err.message; });
+</script>
+</html>

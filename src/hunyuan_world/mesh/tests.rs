@@ -18,6 +18,24 @@ fn word(bytes: &[u8]) -> usize {
 }
 
 #[test]
+fn viewer_embeds_the_exact_scene_across_block_boundaries() -> Result<()> {
+    let mut glb = vec![42; 100_001];
+    glb[..4].copy_from_slice(b"glTF");
+    let mut html = Vec::new();
+    write_viewer(glb.as_slice(), &mut html)?;
+    let text = std::str::from_utf8(&html)?;
+    let asset = text
+        .split_once("application/octet-stream\">")
+        .unwrap()
+        .1
+        .split_once("</script>")
+        .unwrap()
+        .0;
+    assert_eq!(crate::b64::decode(asset).unwrap(), glb);
+    Ok(())
+}
+
+#[test]
 fn ply_closed_inward_spheres_preserve_colors_and_layer_offsets() -> Result<()> {
     let path = crate::testdir::path("hunyuan-spheres.ply");
     let other = Layer {

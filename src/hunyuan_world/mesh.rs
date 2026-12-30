@@ -14,6 +14,28 @@ use std::path::Path;
 
 mod glb;
 
+/// Wrap an oxinfer scene GLB in a standalone HTML viewer. The viewer uses
+/// WebGL 2, reads only the layout produced by this module and needs no server.
+pub fn write_viewer(mut glb: impl std::io::Read, mut html: impl Write) -> Result<()> {
+    use std::io::Read;
+    let (before, after) = include_str!("mesh/viewer.html").split_once("{{GLB}}").context("missing GLB slot")?;
+    html.write_all(before.as_bytes())?;
+    // Encode in multiples of three to keep the padding at the end without
+    // holding another copy of a potentially large scene in memory.
+    const BLOCK: usize = 48 * 1024;
+    let mut bytes = Vec::with_capacity(BLOCK);
+    loop {
+        bytes.clear();
+        let n = glb.by_ref().take(BLOCK as u64).read_to_end(&mut bytes)?;
+        html.write_all(crate::b64::encode(&bytes).as_bytes())?;
+        if n < BLOCK {
+            break;
+        }
+    }
+    html.write_all(after.as_bytes())?;
+    Ok(html.flush()?)
+}
+
 /// One sheet of the scene. All buffers are top to bottom, left to right.
 #[derive(Clone, Copy)]
 pub struct Layer<'a> {

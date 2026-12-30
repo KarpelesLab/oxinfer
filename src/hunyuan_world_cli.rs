@@ -15,6 +15,7 @@ pub const USAGE: &str = "HunyuanWorld-1.0 (oxinfer world, or --model tencent/Hun
   oxinfer world --init-image photo.jpg -p 'A mountain valley' -o world.glb
   oxinfer world --panorama panorama.png --foreground boat --sky -o layers.glb
   -o FILE                  .glb (default world.glb), .ply, or .png (panorama only)
+  --viewer FILE            also embed the GLB in an offline HTML viewer
   --panorama FILE          reconstruct an existing 2:1 panorama, skipping PanoDiT
   --world-mode MODE        text (default), image (with --init-image), scene or sky
                            (inpaint --init-image with --mask, white = repaint)
@@ -68,6 +69,7 @@ pub struct Flags {
     fill_transformer: Option<String>,
     mesh: mesh::MeshOptions,
     layers: Option<PathBuf>,
+    viewer: Option<PathBuf>,
 }
 
 impl Flags {
@@ -107,6 +109,7 @@ impl Flags {
             "--mesh-stride" => self.mesh.stride = val()?.parse()?,
             "--max-depth-jump" => self.mesh.max_depth_jump = val()?.parse()?,
             "--layers-dir" => self.layers = Some(val()?.into()),
+            "--viewer" => self.viewer = Some(val()?.into()),
             _ => return Ok(false),
         }
         Ok(true)
@@ -458,6 +461,7 @@ pub fn run(args: &Args) -> Result<()> {
     let out = args.output.as_deref().unwrap_or(Path::new("world.glb"));
     let ext = out.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
     ensure!(matches!(ext.as_str(), "png" | "ply" | "glb"), "expected .png, .ply or .glb output");
+    ensure!(f.viewer.is_none() || ext == "glb", "--viewer requires a .glb output");
     let images: Vec<_> = args.init_images.iter().chain(&args.images).collect();
     let mode = f.validate(images.len(), args.mask.is_some(), ext == "png")?;
     ensure!(
@@ -474,7 +478,7 @@ pub fn run(args: &Args) -> Result<()> {
     );
     let mut reserve = f.output_guard(&images, args.mask.as_deref());
     reserve(out)?;
-    for path in f.save_pano.iter().chain(&f.save_depth) {
+    for path in f.save_pano.iter().chain(&f.save_depth).chain(&f.viewer) {
         reserve(path)?;
     }
     if args.profile {
@@ -547,6 +551,12 @@ pub fn run(args: &Args) -> Result<()> {
             stats.vertices,
             stats.triangles
         );
+        if let Some(path) = &f.viewer {
+            let glb = std::fs::File::open(out)?;
+            let html = std::fs::File::create(path).with_context(|| format!("create {}", path.display()))?;
+            mesh::write_viewer(glb, html).with_context(|| format!("write {}", path.display()))?;
+            eprintln!("[wrote {}]", path.display());
+        }
         if let (Some(dir), Some(paths)) = (&f.layers, layers) {
             std::fs::create_dir_all(dir)?;
             write_layers(&paths, &scene, &f.mesh)?;
