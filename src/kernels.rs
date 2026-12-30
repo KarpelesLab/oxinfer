@@ -2113,6 +2113,10 @@ impl QMatrix {
             macro_rules! go {
                 ($TC:expr) => {{
                     let mut r = r0;
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        r = simd::native_rows::<$TC, _>(self, xq, xs, std::ptr::null(), y.add(c0 * self.n_out), r, r1);
+                    }
                     while r + 2 <= r1 {
                         let o =
                             simd::q8_dot_rows_tc::<2, $TC>(self.q.as_ptr().add(r * n_in), self.scales.as_ptr().add(r * bpr), n_in, xq, xs);
@@ -2161,6 +2165,10 @@ impl Q4Matrix {
             macro_rules! go {
                 ($TC:expr) => {{
                     let mut r = r0;
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        r = simd::native_rows::<$TC, _>(self, xq, xs, xsums, y.add(c0 * self.n_out), r, r1);
+                    }
                     while r + 2 <= r1 {
                         let o = simd::q4_dot_rows_tc::<2, $TC>(
                             self.q.as_ptr().add(r * n_in / 2),

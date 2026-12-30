@@ -653,11 +653,156 @@ unsafe fn q8_dot_rows_tc_avx2<const R: usize, const TC: usize>(
     out
 }
 
+/// A pair of the native matrices' 32-value blocks in one register,
+/// unsigned for VNNI. Corresponding scales broadcast over each half.
+pub(super) trait RowPair {
+    const Q4: bool;
+    fn shape(&self) -> (usize, usize);
+    /// Requires AVX-512F, AVX-512 BW and F16C. Read blocks `k` and `k + bpr`.
+    unsafe fn pair(&self, k: usize, bpr: usize) -> (__m512i, __m512);
+}
+
+impl RowPair for crate::quant::QMatrix {
+    const Q4: bool = false;
+
+    fn shape(&self) -> (usize, usize) {
+        (self.n_out, self.n_in)
+    }
+
+    #[inline(always)]
+    unsafe fn pair(&self, k: usize, bpr: usize) -> (__m512i, __m512) {
+        let p = self.q.as_ptr();
+        let a = _mm256_loadu_si256(p.add(k * 32).cast());
+        let b = _mm256_loadu_si256(p.add((k + bpr) * 32).cast());
+        let v = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(a), b);
+        let d = self.scales.as_ptr().add(k);
+        let ds = _mm512_mask_blend_ps(0xff00, _mm512_set1_ps(*d), _mm512_set1_ps(*d.add(bpr)));
+        (_mm512_xor_si512(v, _mm512_set1_epi8(-128)), ds)
+    }
+}
+
+impl RowPair for crate::quant::Q4Matrix {
+    const Q4: bool = true;
+
+    fn shape(&self) -> (usize, usize) {
+        (self.n_out, self.n_in)
+    }
+
+    #[inline(always)]
+    unsafe fn pair(&self, k: usize, bpr: usize) -> (__m512i, __m512) {
+        let p = self.q.as_ptr();
+        let a = _mm_loadu_si128(p.add(k * 16).cast());
+        let b = _mm_loadu_si128(p.add((k + bpr) * 16).cast());
+        let order = _mm512_setr_epi64(0, 1, 0, 1, 2, 3, 2, 3);
+        let v = _mm512_permutexvar_epi64(order, _mm512_castsi256_si512(_mm256_set_m128i(b, a)));
+        let v = _mm512_mask_srli_epi16::<4>(v, 0xff00_ff00, v);
+        let d = self.scales.as_ptr().add(k);
+        let ds = _mm512_mask_blend_ps(0xff00, _mm512_set1_ps(f16c_to_f32(*d)), _mm512_set1_ps(f16c_to_f32(*d.add(bpr))));
+        (_mm512_and_si512(v, _mm512_set1_epi8(15)), ds)
+    }
+}
+
+/// The native Q8 and Q4 matrix kernels, processing rows in pairs on
+/// VNNI. Return the first row left for the narrower kernel.
+///
+/// # Safety
+/// `xq`, `xs`, and for Q4 also `sums`, cover TC activation rows. `y`
+/// covers TC rows of outputs. `r0..r1` is within the matrix.
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn native_rows<const TC: usize, W: RowPair>(
+    m: &W,
+    xq: *const i8,
+    xs: *const f32,
+    sums: *const i32,
+    y: *mut f32,
+    r0: usize,
+    r1: usize,
+) -> usize {
+    if !crate::kernels::i8gemm::available() || r1 - r0 < 4 {
+        return r0;
+    }
+    // Four Q4 pairs hide the latency of its separate offset sum.
+    // More than two tokens require more registers for accumulators.
+    let mut r = r0;
+    if W::Q4 && TC <= 2 && r1 - r >= 8 {
+        r = native_vnni::<4, TC, W>(m, xq, xs, sums, y, r, r1);
+    }
+    if r1 - r >= 4 {
+        r = native_vnni::<2, TC, W>(m, xq, xs, sums, y, r, r1);
+    }
+    r
+}
+
+/// Each half of a register keeps a row's eight floating sums,
+/// following the AVX2 kernel's fused multiply-adds and reduction.
+/// Q8 subtracts 128 times four activations' sum from each group
+/// before scaling, Q4 accumulates its correction separately as in
+/// [`q4_dot_rows_tc_avx2`].
+///
+/// # Safety
+/// As [`native_rows`] with AVX-512F, BW and VNNI.
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx2,fma,f16c")]
+unsafe fn native_vnni<const PAIRS: usize, const TC: usize, W: RowPair>(
+    m: &W,
+    xq: *const i8,
+    xs: *const f32,
+    sums: *const i32,
+    y: *mut f32,
+    mut r: usize,
+    r1: usize,
+) -> usize {
+    let (rows, n) = m.shape();
+    let bpr = n / 32;
+    while r + 2 * PAIRS <= r1 {
+        let mut acc = [[_mm512_setzero_ps(); TC]; PAIRS];
+        let mut corr = [[_mm512_setzero_ps(); TC]; PAIRS];
+        for b in 0..bpr {
+            let mut xv = [_mm512_setzero_si512(); TC];
+            let mut bias = [_mm512_setzero_si512(); TC];
+            for c in 0..TC {
+                xv[c] = _mm512_broadcast_i64x4(_mm256_loadu_si256(xq.add(c * n + 32 * b).cast()));
+                if !W::Q4 {
+                    let t = _mm512_dpbusd_epi32(_mm512_setzero_si512(), _mm512_set1_epi8(-128), xv[c]);
+                    bias[c] = _mm512_sub_epi32(_mm512_setzero_si512(), t);
+                }
+            }
+            for j in 0..PAIRS {
+                let (w, d) = m.pair((r + 2 * j) * bpr + b, bpr);
+                for c in 0..TC {
+                    let p = _mm512_dpbusd_epi32(bias[c], w, xv[c]);
+                    let ds = _mm512_mul_ps(d, _mm512_set1_ps(*xs.add(c * bpr + b)));
+                    acc[j][c] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(p), ds, acc[j][c]);
+                    if W::Q4 {
+                        let ss = _mm512_set1_ps(*sums.add(c * bpr + b) as f32);
+                        corr[j][c] = _mm512_add_ps(corr[j][c], _mm512_mul_ps(ds, ss));
+                    }
+                }
+            }
+        }
+        for j in 0..PAIRS {
+            for c in 0..TC {
+                let v = acc[j][c];
+                let mut a = hsum(_mm512_castps512_ps256(v));
+                let mut b = hsum(_mm256_castsi256_ps(_mm512_extracti64x4_epi64::<1>(_mm512_castps_si512(v))));
+                if W::Q4 {
+                    a -= 8.0 * _mm512_cvtss_f32(corr[j][c]);
+                    b -= 8.0 * _mm_cvtss_f32(_mm512_extractf32x4_ps::<2>(corr[j][c]));
+                }
+                let dst = y.add(c * rows + r + 2 * j);
+                *dst = a;
+                *dst.add(1) = b;
+            }
+        }
+        r += 2 * PAIRS;
+    }
+    r
+}
+
 /// Q8 decode for one token: rows `r0..r1` of `m` against activation row (`xq`, `xs`), into `y[r]`.
 pub unsafe fn q8_rows_t1(m: &crate::quant::QMatrix, xq: *const i8, xs: *const f32, y: *mut f32, r0: usize, r1: usize) {
     let n_in = m.n_in;
     let bpr = n_in / 32;
-    let mut r = r0;
+    let mut r = native_rows::<1, _>(m, xq, xs, std::ptr::null(), y, r0, r1);
     while r + 2 <= r1 {
         let o = q8_dot_rows_tc::<2, 1>(m.q.as_ptr().add(r * n_in), m.scales.as_ptr().add(r * bpr), n_in, xq, xs);
         *y.add(r) = o[0][0];
@@ -769,7 +914,7 @@ unsafe fn q4_dot_rows_tc_avx2<const R: usize, const TC: usize>(
 pub unsafe fn q4_rows_t1(m: &crate::quant::Q4Matrix, xq: *const i8, xs: *const f32, xsums: *const i32, y: *mut f32, r0: usize, r1: usize) {
     let n_in = m.n_in;
     let bpr = n_in / 32;
-    let mut r = r0;
+    let mut r = native_rows::<1, _>(m, xq, xs, xsums, y, r0, r1);
     while r + 2 <= r1 {
         let o = q4_dot_rows_tc::<2, 1>(m.q.as_ptr().add(r * n_in / 2), m.scales.as_ptr().add(r * bpr), n_in, xq, xs, xsums);
         *y.add(r) = o[0][0];
@@ -1395,6 +1540,66 @@ mod tests {
             xq,
             xs: (0..tokens * bpr).map(|_| scale(seed)).collect(),
             xsums,
+        }
+    }
+
+    #[test]
+    fn native_vnni_matches_avx2_bit_for_bit() {
+        if !crate::kernels::i8gemm::available() {
+            return;
+        }
+        use crate::quant::{quantize_f32, quantize_q4_f32};
+        let mut seed = 0x1e1a;
+        let rows = 17;
+        for n in [32, 96, 4096] {
+            let w: Vec<f32> = (0..rows * n).map(|_| unit(&mut seed)).collect();
+            let q4 = quantize_q4_f32(&w, rows, n);
+            let q8 = quantize_f32(&w, rows, n);
+            for extreme in [None, Some((127, 127)), Some((127, -127))] {
+                let f = qfix(rows, 4, n, extreme, false, &mut seed);
+                let (x, s, h) = (f.xq.as_ptr(), f.xs.as_ptr(), f.xsums.as_ptr());
+                macro_rules! check {
+                    ($tc:literal) => {{
+                        for four in [false, true] {
+                            let mut y = vec![-1.0f32; rows * $tc];
+                            let mut want = y.clone();
+                            // SAFETY: checked above, all inputs cover four tokens.
+                            unsafe {
+                                let end = if four {
+                                    native_rows::<$tc, _>(&q4, x, s, h, y.as_mut_ptr(), 2, rows)
+                                } else {
+                                    native_rows::<$tc, _>(&q8, x, s, std::ptr::null(), y.as_mut_ptr(), 2, rows)
+                                };
+                                assert_eq!(end, 14);
+                                for r in (2..end).step_by(2) {
+                                    let v = if four {
+                                        q4_dot_rows_tc_avx2::<2, $tc>(
+                                            q4.q.as_ptr().add(r * n / 2),
+                                            q4.scales.as_ptr().add(r * n / 32),
+                                            n,
+                                            x,
+                                            s,
+                                            h,
+                                        )
+                                    } else {
+                                        q8_dot_rows_tc_avx2::<2, $tc>(q8.q.as_ptr().add(r * n), q8.scales.as_ptr().add(r * n / 32), n, x, s)
+                                    };
+                                    for c in 0..$tc {
+                                        want[c * rows + r] = v[0][c];
+                                        want[c * rows + r + 1] = v[1][c];
+                                    }
+                                }
+                            }
+                            let bits = |x: &[f32]| x.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                            assert_eq!(bits(&y), bits(&want), "Q4={four} width={n} tokens={}", $tc);
+                        }
+                    }};
+                }
+                check!(1);
+                check!(2);
+                check!(3);
+                check!(4);
+            }
         }
     }
 
