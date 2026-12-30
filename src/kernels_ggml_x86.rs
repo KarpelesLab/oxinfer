@@ -611,17 +611,17 @@ pub(super) unsafe fn rows<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32,
             Q2_K => return with_inputs::<TC>(m.kind, x, |packed| rows_q2::<TC>(m, x, y, ys, r0, r1, packed)),
             Q3_K => {
                 return with_inputs::<TC>(m.kind, x, |packed| {
-                    rows_scaled::<TC, 110, 4>(m, x, y, ys, r0..r1, packed, |b| q3_block(b))
+                    rows_scaled::<TC, 110, 4>(m, x, y, ys, r0..r1, packed, |b| q3_block(b, TC > 1))
                 });
             }
             Q6_K => {
                 return with_inputs::<TC>(m.kind, x, |packed| {
-                    rows_scaled::<TC, 210, 32>(m, x, y, ys, r0..r1, packed, |b| q6_block(b))
+                    rows_scaled::<TC, 210, 32>(m, x, y, ys, r0..r1, packed, |b| q6_block(b, TC > 1))
                 });
             }
             IQ4_XS => {
                 return with_inputs::<TC>(m.kind, x, |packed| {
-                    rows_scaled::<TC, 136, 128>(m, x, y, ys, r0..r1, packed, |b| iq4xs_block(b))
+                    rows_scaled::<TC, 136, 128>(m, x, y, ys, r0..r1, packed, |b| iq4xs_block::<TC>(b))
                 });
             }
             NVFP4 => return with_inputs::<TC>(m.kind, x, |packed| rows_nvfp4::<TC>(m, x, y, ys, r0, r1, packed)),
@@ -970,12 +970,12 @@ unsafe fn unpack_wide(kind: GgmlType, blocks: &[u8], q: *mut i8, s: *mut f32, m:
     match kind {
         Q3_K => {
             for (i, b) in blocks.as_chunks::<110>().0.iter().enumerate() {
-                store(q, s, i, q3_block(b), 4);
+                store(q, s, i, q3_block(b, false), 4);
             }
         }
         IQ4_XS => {
             for (i, b) in blocks.as_chunks::<136>().0.iter().enumerate() {
-                store(q, s, i, iq4xs_block(b), -128);
+                store(q, s, i, iq4xs_block::<1>(b), -128);
             }
         }
         MXFP4 => {
@@ -1172,13 +1172,11 @@ fn b32_kind(kind: GgmlType) -> bool {
     matches!(kind, Q4_0 | Q4_1 | Q5_0 | Q5_1 | IQ4_NL)
 }
 
-/// Whether `t` tokens (3 or more) of `kind` go through one column group of the VNNI row kernels
-/// ([`rows_nvfp4`], [`rows_b32`], [`rows_symmetric`], [`rows_scaled`], [`rows_q2`], [`rows_iq3`], [`rows_grid`]) rather than side by side
-/// in [`rows_lanes`]: up to 7, up to 5 for Q2_K, the grid formats and IQ3 (`OXINFER_COLS`, to compare,
-/// for every format). (One thread, 4096 x 4096, ns per 256 weights and token, column group
-/// against lanes: Q4_0 3 tokens 4.4 / 7.0, 5 3.0 / 4.4, 7 2.9 / 3.2, 8 2.8 / 2.8; Q5_1 3 5.6 /
-/// 9.3, 5 4.1 / 5.5, 7 3.9 / 4.0, 8 3.7 / 3.5; IQ2_XS 5 3.9 / 4.2, 6 3.5 / 3.5, 7 3.5 / 3.0;
-/// IQ1_S 5 4.6 / 4.5, 6 3.9 / 3.7, 7 3.8 / 3.3; IQ3_XXS 6 3.6 / 3.5, 7 3.4 / 3.1.)
+/// How many tokens share a VNNI weight decode in one group.
+/// The grid formats switch to [`rows_lanes`] after five tokens,
+/// Q2_K and [`rows_b32`] after seven. With packed VNNI words the
+/// other kernels are faster through all eight columns. Set
+/// `OXINFER_COLS` to compare the two paths.
 pub(super) fn wide_cols(m: &GgufMatrix, t: usize) -> bool {
     use GgmlType::*;
     // The wide row kernels consume full 256-value groups. A shorter
@@ -1190,7 +1188,14 @@ pub(super) fn wide_cols(m: &GgufMatrix, t: usize) -> bool {
     static MAX: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let max = *MAX.get_or_init(|| std::env::var("OXINFER_COLS").ok().and_then(|v| v.parse().ok()));
     let grid = (matches!(kind, IQ3_XXS | IQ3_S) && iq3_on()) || (grid_k(kind).is_some() && grid_on());
-    t <= max.unwrap_or(if grid || kind == Q2_K { 5 } else { 7 })
+    let columns = if grid {
+        5
+    } else if kind == Q2_K || b32_kind(kind) {
+        7
+    } else {
+        crate::kernels::COLS_MAX
+    };
+    t <= max.unwrap_or(columns)
         && crate::kernels::i8gemm::available()
         && (matches!(kind, Q2_K | Q3_K | Q6_K | IQ4_XS | Q8_0 | MXFP4 | NVFP4) || (b32_kind(kind) && b32_on()) || grid)
 }
@@ -1461,7 +1466,21 @@ unsafe fn add_blocks_by_column<const TC: usize>(t: &[__m512; TC], acc: &mut __m2
 /// Four groups of 64, each pair read from a single two-bit plane.
 /// Q3_K uses the same low bits as Q2_K.
 #[inline(always)]
-unsafe fn q2_codes(p: *const u8) -> [__m512i; 4] {
+unsafe fn q2_codes(p: *const u8, columns: bool) -> [__m512i; 4] {
+    if columns {
+        // Group g reads word j from one of two halves and one of two
+        // groups in each half. Bits 1 and 2 of g pick the bit plane.
+        let base = _mm512_setr_epi32(0, 4, 0, 4, 0, 4, 0, 4, 8, 12, 8, 12, 8, 12, 8, 12);
+        let shifts = _mm512_setr_epi32(0, 0, 2, 2, 4, 4, 6, 6, 0, 0, 2, 2, 4, 4, 6, 6);
+        let v = _mm512_loadu_si512(p.cast());
+        let mut w = [_mm512_setzero_si512(); 4];
+        for (j, x) in w.iter_mut().enumerate() {
+            let ix = _mm512_add_epi32(base, _mm512_set1_epi32(j as i32));
+            let codes = _mm512_permutexvar_epi32(ix, v);
+            *x = _mm512_and_si512(_mm512_srlv_epi32(codes, shifts), _mm512_set1_epi8(3));
+        }
+        return w;
+    }
     let mut w = [_mm512_setzero_si512(); 4];
     for i in 0..2 {
         let v = _mm512_broadcast_i64x4(_mm256_loadu_si256(p.add(i * 32).cast()));
@@ -1475,14 +1494,14 @@ unsafe fn q2_codes(p: *const u8) -> [__m512i; 4] {
 /// Q2_K uses 16 scales per super-block, each with its own offset.
 /// Return the unsigned codes, their scales and the amount to subtract.
 #[inline(always)]
-unsafe fn q2_block(b: &[u8; 84]) -> ([__m512i; 4], __m512, __m512) {
+unsafe fn q2_block(b: &[u8; 84], columns: bool) -> ([__m512i; 4], __m512, __m512) {
     let p = b.as_ptr();
     let c = _mm512_cvtepu8_epi32(_mm_loadu_si128(p.cast()));
     let sc = _mm512_cvtepi32_ps(_mm512_and_si512(c, _mm512_set1_epi32(15)));
     let mn = _mm512_cvtepi32_ps(_mm512_srli_epi32::<4>(c));
     let s = _mm512_mul_ps(_mm512_set1_ps(f16at(b, 80)), sc);
     let m = _mm512_mul_ps(_mm512_set1_ps(f16at(b, 82)), mn);
-    (q2_codes(p.add(16)), s, m)
+    (q2_codes(p.add(16), columns), s, m)
 }
 
 /// Q2_K has 32 dependent additions per super-block, 16 products
@@ -1505,9 +1524,8 @@ unsafe fn rows_q2<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usi
         let mut mv = [_mm512_setzero_ps(); TC];
         for (sb, b) in m.row(r).as_chunks::<84>().0.iter().enumerate() {
             prefetch_step(future, sb, 84);
-            let (w, s, min) = q2_block(b);
+            let (w, s, min) = q2_block(b, TC > 1);
             let mn = _mm512_sub_ps(_mm512_add_ps(s, s), min);
-            let w = weight_words::<TC>(w);
             for (c, a) in acc.iter_mut().enumerate() {
                 let at = c * n + sb * QK_K;
                 let off = _mm512_loadu_si512(x.n32h.add(at / 16).cast());
@@ -1545,7 +1563,7 @@ unsafe fn rows_q2<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usi
 /// Q3_K stores a low two-bit plane per 32 values and the high bits
 /// across eight such groups. Keep the codes unsigned (four added).
 #[inline(always)]
-unsafe fn q3_block(b: &[u8; 110]) -> ([__m512i; 4], __m512) {
+unsafe fn q3_block(b: &[u8; 110], columns: bool) -> ([__m512i; 4], __m512) {
     let p = b.as_ptr();
     // q3k_scales: eight low nibbles, eight high nibbles, the upper two
     // bits of all 16 scales in a separate word.
@@ -1556,12 +1574,27 @@ unsafe fn q3_block(b: &[u8; 110]) -> ([__m512i; 4], __m512) {
     let sc = _mm_sub_epi8(_mm_or_si128(lo, hi), _mm_set1_epi8(32));
     let scales = _mm512_mul_ps(_mm512_set1_ps(f16at(b, 108)), _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(sc)));
 
+    if columns {
+        // Bit g / 2 of each byte is group g's high bit. Rotate it
+        // to bit 2 before joining it with the two low bits.
+        let base = _mm512_setr_epi32(0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4);
+        let shifts = _mm512_setr_epi32(30, 30, 31, 31, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5);
+        let v = _mm512_castsi256_si512(_mm256_loadu_si256(p.cast()));
+        let mut w = q2_codes(p.add(32), true);
+        for (j, x) in w.iter_mut().enumerate() {
+            let ix = _mm512_add_epi32(base, _mm512_set1_epi32(j as i32));
+            let high = _mm512_rorv_epi32(_mm512_permutexvar_epi32(ix, v), shifts);
+            *x = _mm512_or_si512(*x, _mm512_and_si512(high, _mm512_set1_epi8(4)));
+        }
+        return (w, scales);
+    }
+
     // One copy of the high bits per half, the upper copy shifted
     // one bit so each pair of groups needs the same shift.
     let h = _mm512_broadcast_i64x4(_mm256_loadu_si256(p.cast()));
     let h = _mm512_mask_srli_epi16::<1>(h, 0xffff_0000, h);
     let high = [_mm512_slli_epi16::<2>(h), h, _mm512_srli_epi16::<2>(h), _mm512_srli_epi16::<4>(h)];
-    let mut w = q2_codes(p.add(32));
+    let mut w = q2_codes(p.add(32), false);
     for i in 0..4 {
         w[i] = _mm512_or_si512(w[i], _mm512_and_si512(high[i], _mm512_set1_epi8(4)));
     }
@@ -1571,7 +1604,7 @@ unsafe fn q3_block(b: &[u8; 110]) -> ([__m512i; 4], __m512) {
 /// IQ4_XS stores a non-linear nibble per value and a signed six-bit
 /// scale per group of 32. Add 128 in the lookup table for VNNI.
 #[inline(always)]
-unsafe fn iq4xs_block(b: &[u8; 136]) -> ([__m512i; 4], __m512) {
+unsafe fn iq4xs_block<const TC: usize>(b: &[u8; 136]) -> ([__m512i; 4], __m512) {
     let v = _mm_cvtsi32_si128(u32at(b, 4) as i32);
     let lo = _mm_and_si128(_mm_unpacklo_epi8(v, _mm_srli_epi16::<4>(v)), _mm_set1_epi8(15));
     let hi = _mm256_srlv_epi32(
@@ -1584,18 +1617,35 @@ unsafe fn iq4xs_block(b: &[u8; 136]) -> ([__m512i; 4], __m512) {
 
     let table = _mm_xor_si128(_mm_loadu_si128(KVALUES_IQ4NL.as_ptr().cast()), _mm_set1_epi8(-128));
     let lut = _mm512_broadcast_i32x4(table);
+    // At five and six columns the unpack-then-transpose variant
+    // is about 15% faster on Zen 5 for widths 512 through 5120.
+    if TC > 1 && !matches!(TC, 5 | 6) {
+        // Each word supplies the same four positions to adjacent
+        // groups of 16, low nibbles first and high nibbles second.
+        let base = _mm512_setr_epi32(0, 0, 4, 4, 8, 8, 12, 12, 16, 16, 20, 20, 24, 24, 28, 28);
+        let lo = _mm512_loadu_si512(b.as_ptr().add(8).cast());
+        let hi = _mm512_loadu_si512(b.as_ptr().add(72).cast());
+        let mut w = [_mm512_setzero_si512(); 4];
+        for (j, x) in w.iter_mut().enumerate() {
+            let ix = _mm512_add_epi32(base, _mm512_set1_epi32(j as i32));
+            let codes = _mm512_permutex2var_epi32(lo, ix, hi);
+            let c = _mm512_mask_srli_epi32::<4>(codes, 0xaaaa, codes);
+            *x = _mm512_shuffle_epi8(lut, _mm512_and_si512(c, _mm512_set1_epi8(15)));
+        }
+        return (w, scales);
+    }
     let mut w = [_mm512_setzero_si512(); 4];
     for (i, v) in w.iter_mut().enumerate() {
         let packed = _mm256_loadu_si256(b.as_ptr().add(8 + i * 32).cast());
         *v = map_nibbles::<false>(packed, lut);
     }
-    (w, scales)
+    (weight_words::<TC>(w), scales)
 }
 
 /// Q6_K stores 16 signed 6-bit weights per scale. Keep them unsigned
 /// (32 added) for VNNI.
 #[inline(always)]
-unsafe fn q6_block(b: &[u8; 210]) -> ([__m512i; 4], __m512) {
+unsafe fn q6_block(b: &[u8; 210], columns: bool) -> ([__m512i; 4], __m512) {
     let m4 = _mm512_set1_epi8(15);
     let m2 = _mm512_set1_epi8(48);
     let p = b.as_ptr();
@@ -1613,7 +1663,7 @@ unsafe fn q6_block(b: &[u8; 210]) -> ([__m512i; 4], __m512) {
         w[2 * i + 1] = _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi16::<4>(ql), m4), _mm512_and_si512(qh, m2));
     }
 
-    (w, s)
+    (if columns { transpose_words(w) } else { w }, s)
 }
 
 /// One scale per 16 weights, no offsets. Convert the activations'
@@ -1649,7 +1699,6 @@ unsafe fn rows_scaled<const TC: usize, const B: usize, const BIAS: usize>(
         for (sb, b) in m.row(r).as_chunks::<B>().0.iter().enumerate() {
             prefetch_step(future, sb, B);
             let (w, s) = unpack(b);
-            let w = weight_words::<TC>(w);
             for (c, a) in acc.iter_mut().enumerate() {
                 let at = c * n + sb * QK_K;
                 let off = _mm512_loadu_si512(x.n32h.add(at / 16).cast());
@@ -3161,7 +3210,7 @@ unsafe fn dequant_wide(kind: GgmlType, row: &[u8], out: *mut f32) {
         };
     }
     match kind {
-        Q2_K => affine!(84, |b| q2_block(b)),
+        Q2_K => affine!(84, |b| q2_block(b, false)),
         Q4_K => affine!(144, |b| q4k_block::<false>(b.as_ptr())),
         Q5_K => affine!(176, |b| q4k_block::<true>(b.as_ptr())),
         Q8_0 => {
@@ -3174,9 +3223,9 @@ unsafe fn dequant_wide(kind: GgmlType, row: &[u8], out: *mut f32) {
                 }
             }
         }
-        Q3_K => tiles!(110, 4, |b| q3_block(b)),
-        Q6_K => tiles!(210, 32, |b| q6_block(b)),
-        IQ4_XS => tiles!(136, -128, |b| iq4xs_block(b)),
+        Q3_K => tiles!(110, 4, |b| q3_block(b, false)),
+        Q6_K => tiles!(210, 32, |b| q6_block(b, false)),
+        IQ4_XS => tiles!(136, -128, |b| iq4xs_block::<1>(b)),
         MXFP4 => tiles!(136, 0, |b| {
             let (w, s) = mx_block(b.as_ptr(), 0);
             (w, per16(s))
