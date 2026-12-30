@@ -1827,6 +1827,18 @@ impl<T> SendSel<T> {
     }
 }
 
+/// A four-tap depthwise convolution on a complete window of one
+/// projection. Read each weight and input once, then write only the
+/// final SiLU value. Keep the zero and tap order of the history path.
+fn gdp_conv4(dst: &mut [f32], x: &[f32], weights: &[f32], stride: usize) {
+    let n = dst.len();
+    let [a, b, c, d] = [0, 1, 2, 3].map(|j| &x[j * n..(j + 1) * n]);
+    let [p, q, r, s] = [0, 1, 2, 3].map(|j| &weights[j * stride..j * stride + n]);
+    for i in 0..n {
+        dst[i] = silu(0. + p[i] * a[i] + q[i] * b[i] + r[i] * c[i] + s[i] * d[i]);
+    }
+}
+
 /// `(clamp tanh(relu(x) / clamp))^2` in place: the squared ReLU of a pre-activation clamped
 /// smoothly at `clamp`.
 fn act(x: &mut [f32], clamp: f32) {
@@ -4007,6 +4019,16 @@ impl<'a> Mistral5Model<'a> {
             };
             let mut mixed = crate::kernels::Scratch::new(t * ch);
             for_chunks(&mut mixed, ch, t > 1, |ti, row| {
+                if kn == 4 && ti >= history {
+                    let mut project = |offset: usize, width: usize, src: &[f32]| {
+                        let first = (ti - history) * width;
+                        gdp_conv4(&mut row[offset..offset + width], &src[first..], &m.conv_w[offset..], ch);
+                    };
+                    project(0, nq, q);
+                    project(nq, nk, k);
+                    project(nq + nk, nv, v);
+                    return;
+                }
                 row.fill(0.0);
                 for j in 0..kn {
                     let w = &m.conv_w[j * ch..(j + 1) * ch];
@@ -4803,6 +4825,24 @@ pub mod tiny;
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn gdp_conv4_matches_taps_in_sequence() {
+        for width in [1, 7, 32, 96, 128, 3072] {
+            let stride = width + 9;
+            let x = (0..4 * width).map(|i| ((i * 97 % 431) as f32 - 210.) * 0.071).collect::<Vec<_>>();
+            let w = (0..4 * stride).map(|i| ((i * 13 % 29) as f32 - 15.) * 0.321).collect::<Vec<_>>();
+            let mut out = vec![f32::NAN; width];
+            gdp_conv4(&mut out, &x, &w[5..], stride);
+            for (i, y) in out.iter().enumerate() {
+                let mut sum = 0.;
+                for j in 0..4 {
+                    sum += w[5 + j * stride + i] * x[j * width + i];
+                }
+                assert_eq!(y.to_bits(), silu(sum).to_bits(), "width {width} channel {i}");
+            }
+        }
+    }
 
     #[test]
     fn activation_matches_clamped_relu() {

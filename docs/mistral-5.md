@@ -961,6 +961,15 @@ With the CUDA scan on the same fixture, a separate comparison measured
 16.8 ms per recurrent block before and 7.6 ms after, or 6874 and 13596
 tok/s respectively (medians of three runs). All saved results matched.
 
+For four-tap convolutions the host now accumulates complete windows
+one channel at a time and writes just the final SiLU result. The first
+three positions still combine the saved history with the current chunk.
+On a generated 24-head checkpoint with a 64-wide trunk and 16,384 prompt
+tokens, median time per recurrent block fell from 11.60 to 11.04 ms
+(four runs each). On native Nano at 4,096 tokens it fell from 19.04 to
+18.23 ms (three runs each). Both used 1,024-token chunks with the CUDA
+scan on a GB10. Every saved hidden row and logit matched byte for byte.
+
 ### Multi-query prompt attention on CUDA
 
 A CUDA device with direct access to host pages computes attention over the
