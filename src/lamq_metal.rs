@@ -461,8 +461,10 @@ pub(crate) struct LamqPlan {
     id: usize,
     arena: Id,
     consts: Id,
-    /// Wrapped spans: `(start, end, buffer, offset of start in it)`.
-    spans: Vec<(usize, usize, Id, usize)>,
+    /// Objects kept until the plan and its registered prompt entries are gone.
+    _owned: Owned,
+    /// All buffers the expert kernels reach through addresses.
+    res: Vec<Id>,
     tables: Id,
     ops: Vec<LOp>,
     kv: Vec<(usize, usize)>,
@@ -507,18 +509,6 @@ impl Drop for LamqPlan {
     fn drop(&mut self) {
         // (Before the buffers go: no prompt pass reads them after this.)
         PROMPTS.lock().unwrap_or_else(|e| e.into_inner()).retain(|e| e.plan != self.id);
-        let mut ids = vec![self.arena, self.consts, self.tables, self.ev_route, self.ev_ready];
-        ids.extend(self.spans.iter().map(|s| s.2));
-        if let Some(c) = self.cache.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            ids.push(c.buf);
-        }
-        ids.sort();
-        ids.dedup();
-        for b in ids {
-            if !b.is_null() {
-                unsafe { (self.f.void)(b, self.f.s_release) };
-            }
-        }
     }
 }
 
@@ -851,8 +841,44 @@ fn kind_code(k: GgmlType) -> Option<u32> {
     })
 }
 
+/// Every retained object goes here as it is created. A failed build
+/// (including a partially allocated cache) releases the same objects
+/// as dropping a finished plan.
+struct Owned {
+    be: &'static MetalBackend,
+    ids: Vec<Id>,
+}
+
+impl Owned {
+    fn new(be: &'static MetalBackend) -> Self {
+        Self { be, ids: Vec::new() }
+    }
+
+    fn take(&mut self, id: Id) -> Id {
+        if !id.is_null() {
+            self.ids.push(id);
+        }
+        id
+    }
+
+    fn buffer(&mut self, bytes: usize) -> Option<Id> {
+        new_buffer(self.be, bytes).map(|id| self.take(id))
+    }
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        let release: MsgVoid = self.be.o.msg_send();
+        for &id in &self.ids {
+            // SAFETY: one release for each retained result of a new* call.
+            unsafe { release(id, self.be.sels.release) };
+        }
+    }
+}
+
 /// What the build accumulates.
 struct Build<'b> {
+    owned: Owned,
     be: &'static MetalBackend,
     consts: Vec<u8>,
     /// Constants already copied, by address and length.
@@ -900,7 +926,7 @@ impl Build<'_> {
             return Some(B::W(s.2, ptr - s.0 + s.3));
         }
         let (id, off) = self.be.wrap_raw(ptr as *const u8, len)?;
-        self.spans.push((ptr, ptr + len, id, off));
+        self.spans.push((ptr, ptr + len, self.owned.take(id), off));
         Some(B::W(id, off))
     }
     /// A slice of floats the kernels read: copied when small, else wrapped in place.
@@ -961,6 +987,7 @@ fn build(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_
     };
     let mut bd = Build {
         be,
+        owned: Owned::new(be),
         consts: vec![0u8; 16],
         seen: HashMap::new(),
         spans: Vec::new(),
@@ -971,7 +998,7 @@ fn build(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_
     // The pack's mapped files, wrapped once.
     for &(a, l) in head.spans() {
         if let Some((id, off)) = be.wrap_raw(a as *const u8, l) {
-            bd.spans.push((a, a + l, id, off));
+            bd.spans.push((a, a + l, bd.owned.take(id), off));
         }
     }
     // The arena: the graph's buffers, then the plan's.
@@ -1441,8 +1468,8 @@ fn build(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_
     let new_ev: Msg0 = be.o.msg_send();
     let (ev_route, ev_ready) = unsafe {
         (
-            new_ev(be.device, be.o.sel(c"newSharedEvent")),
-            new_ev(be.device, be.o.sel(c"newSharedEvent")),
+            bd.owned.take(new_ev(be.device, be.o.sel(c"newSharedEvent"))),
+            bd.owned.take(new_ev(be.device, be.o.sel(c"newSharedEvent"))),
         )
     };
     if ev_route.is_null() || ev_ready.is_null() {
@@ -1465,11 +1492,11 @@ fn build(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_
     }
     hops.push(LOp::Barrier);
     hops.extend(mvs);
-    let arena = new_buffer(be, at).ok_or("no arena")?;
-    let consts = new_buffer(be, bd.consts.len()).ok_or("no constants")?;
+    let arena = bd.owned.buffer(at).ok_or("no arena")?;
+    let consts = bd.owned.buffer(bd.consts.len()).ok_or("no constants")?;
     let f = Fns::new(be);
     unsafe { std::ptr::copy_nonoverlapping(bd.consts.as_ptr(), f.contents(consts), bd.consts.len()) };
-    let tables = new_buffer(be, bd.tables.len() * 4).ok_or("no tables")?;
+    let tables = bd.owned.buffer(bd.tables.len() * 4).ok_or("no tables")?;
     unsafe { std::ptr::copy_nonoverlapping(bd.tables.as_ptr(), f.contents(tables) as *mut f32, bd.tables.len()) };
     let mut allocation = None;
     // The device cold-expert cache.
@@ -1483,7 +1510,7 @@ fn build(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_
                 .next_multiple_of(4096);
             let budget = store.cached().1;
             let n = (budget / slot.max(1)).max(3 * kx);
-            let buf = new_buffer(be, n * slot).ok_or("no cold-expert cache")?;
+            let buf = bd.owned.buffer(n * slot).ok_or("no cold-expert cache")?;
             allocation = Some(crate::lamq::slots::Allocation::new(store, n * slot, n, false));
             Some(ColdCache {
                 buf,
@@ -1510,7 +1537,7 @@ fn build(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_
         pipes,
         consts,
         tables,
-        res,
+        res: res.clone(),
         layers: layers.clone(),
         cold: cold_store.clone(),
         cache: cache.clone(),
@@ -1550,7 +1577,8 @@ fn build(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_
         id,
         arena,
         consts,
-        spans: bd.spans,
+        _owned: bd.owned,
+        res,
         tables,
         ops,
         kv: g.kv.clone(),
@@ -3176,10 +3204,6 @@ impl DecodePlan for LamqPlan {
         }
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let be = self.be;
-        let mut res: Vec<Id> = self.spans.iter().map(|s| s.2).collect();
-        if let Some(c) = cache.as_ref() {
-            res.push(c.buf);
-        }
         let trace = trace();
         let profile = std::env::var_os("OXINFER_LAMQ_PROFILE").is_some();
         let mut prof: HashMap<String, (f64, usize)> = HashMap::new();
@@ -3258,7 +3282,7 @@ impl DecodePlan for LamqPlan {
                         enc_ev(cb, s_wait_ev, self.ev_ready, ev0 + routed);
                         enc = new_enc(cb);
                         let e = FastEnc::new(enc, f);
-                        e.use_resources(&res);
+                        e.use_resources(&self.res);
                         self.encode_experts(&e, &self.layers[*i], *x, *y, *add);
                         if profile {
                             (f.void)(enc, f.s_end);
@@ -3923,6 +3947,7 @@ mod tests {
                 };
                 let mut bd = Build {
                     be,
+                    owned: Owned::new(be),
                     consts: vec![0u8; 16],
                     seen: HashMap::new(),
                     spans: Vec::new(),
@@ -3984,9 +4009,6 @@ mod tests {
                     let e = (*g as f64 - *w as f64).abs() / scale;
                     worst = worst.max(e);
                     assert!(e < 2e-5, "{kind} {n_out}x{n_in} fold {fold} idx {idx} mode {mode}: {g} vs {w}");
-                }
-                for (_, _, id, _) in bd.spans {
-                    unsafe { (f.void)(id, f.s_release) };
                 }
                 unsafe { (f.void)(ab, f.s_release) };
             }
@@ -4290,6 +4312,7 @@ mod tests {
             }
             let mut bd = Build {
                 be,
+                owned: Owned::new(be),
                 consts: Vec::new(),
                 seen: HashMap::new(),
                 spans: vec![(m.data.as_ptr() as usize, m.data.as_ptr() as usize + m.data.len(), wb, 0)],
