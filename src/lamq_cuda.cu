@@ -271,6 +271,22 @@ struct XD {
     const unsigned char* dq; const unsigned char* ds; const unsigned char* dsi; const unsigned char* dso;
     u32 gk, dk, gt, dt; float w; u32 _p;
 };
+// All experts resident: gather the selected descriptors on the device.
+// Match the host's stable ascending expert order for the weighted sum.
+extern "C" __global__ void lq_route(const XD* all, const float* sel, XD* tab, u32 n, u32 k, u32* bad) {
+    u32 j = threadIdx.x;
+    if (j >= k) return;
+    u32 id = __float_as_uint(sel[j]);
+    u32 rank = 0;
+    for (u32 i = 0; i < k; i++) {
+        u32 other = __float_as_uint(sel[i]);
+        rank += other < id || (other == id && i < j);
+    }
+    if (id >= n) atomicExch(bad, 1u);
+    XD d = all[id < n ? id : 0u];
+    d.w = sel[k + j];
+    tab[rank] = d;
+}
 #define LQ_NV 300u
 __device__ __forceinline__ float lq_sign(const unsigned char* b, u32 i) { return ((b[i >> 3] >> (i & 7u)) & 1u) ? 1.f : -1.f; }
 __device__ __forceinline__ float lq_sign8(const unsigned char* b, u32 i) { return ((signed char)b[i & 15u]) < 0 ? -1.f : 1.f; }

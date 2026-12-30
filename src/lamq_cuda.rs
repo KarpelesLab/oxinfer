@@ -40,6 +40,7 @@ struct Funcs {
     ew: *mut c_void,
     glu: *mut c_void,
     topk: *mut c_void,
+    route: *mut c_void,
     lora_down: *mut c_void,
     ple_gate: *mut c_void,
     gdn_conv: *mut c_void,
@@ -86,6 +87,7 @@ fn funcs(be: &CudaBackend) -> Option<&'static Funcs> {
             ew: get(c"k_ew")?,
             glu: get(c"k_glu")?,
             topk: get(c"k_topk")?,
+            route: get(c"lq_route")?,
             lora_down: get(c"k_lora_down")?,
             ple_gate: get(c"k_ple_gate")?,
             gdn_conv: get(c"k_gdn_conv")?,
@@ -154,9 +156,24 @@ struct LayerX {
     nv: bool,
     /// The descriptors' place in the arena.
     xtab: u64,
+    /// Persistent descriptors for the entire layer when all experts are resident.
+    all: u64,
 }
 
 const XD_BYTES: usize = 88;
+
+/// The descriptor layout is shared by the resident table, the cache and prompt batches.
+fn descriptor(dst: &mut [u8], lx: &LayerX, e: usize, addrs: &[u64; 8], weight: f32) {
+    for (q, a) in addrs.iter().enumerate() {
+        dst[8 * q..8 * q + 8].copy_from_slice(&a.to_le_bytes());
+    }
+    for (q, v) in [lx.kinds[e][0], lx.kinds[e][1], lx.tabs[e][0], lx.tabs[e][1], weight.to_bits(), 0]
+        .iter()
+        .enumerate()
+    {
+        dst[64 + 4 * q..68 + 4 * q].copy_from_slice(&v.to_le_bytes());
+    }
+}
 
 /// Where a pack mixes expert sizes, reserve enough slots of each size to hold any one
 /// layer. The prompt can then keep its existing batches, and a miss cannot strand an
@@ -242,6 +259,10 @@ pub(crate) fn slot_take_failed(s: &mut (dyn std::any::Any + Send + Sync)) -> boo
     s.downcast_mut::<CudaLamqSlot>().is_some_and(|m| std::mem::take(&mut m.failed))
 }
 
+#[cfg(test)]
+pub(crate) static FORCE_RESIDENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+pub(crate) static RESIDENT_STEPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 #[cfg(test)]
 pub(crate) static FAIL_STATE_DOWNLOAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -392,6 +413,8 @@ pub(crate) struct LamqPlan {
     strengths: Vec<crate::lora::Strength>,
     strengths_at: u64,
     layers: Arc<Vec<LayerX>>,
+    /// A single status word for the device-side descriptor gathers.
+    route_error: u64,
     xs: [u64; 5],
     tables: u64,
     cold: Option<Arc<crate::lamq::ColdStore>>,
@@ -840,6 +863,7 @@ fn build(be: &'static CudaBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_>
             cold,
             nv,
             xtab: a_at(xtab_o + i * kx * XD_BYTES),
+            all: 0,
         });
     }
     // The ops.
@@ -1026,19 +1050,32 @@ fn build(be: &'static CudaBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_>
             // expert (`OXINFER_LAMQ_GPU_CACHE_MB` sets it); on one sharing the host's memory,
             // the pack's cache size.
             let all: usize = layers.iter().map(|l| l.cold.iter().flatten().count()).sum();
-            let budget = match std::env::var("OXINFER_LAMQ_GPU_CACHE_MB")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-            {
-                Some(mb) => mb << 20,
-                None if super::integrated() => store.cached().1,
-                None => {
-                    let (mut free, mut total) = (0usize, 0usize);
-                    unsafe { be.cu.cuMemGetInfo_v2(&mut free, &mut total) };
-                    (free.saturating_sub(1 << 30) / 2).min(all * slot).max(store.cached().1)
+            let request = std::env::var("OXINFER_LAMQ_GPU_CACHE_MB").ok();
+            #[cfg(test)]
+            let request = if FORCE_RESIDENT.load(std::sync::atomic::Ordering::Relaxed) {
+                Some(String::from("all"))
+            } else {
+                request
+            };
+            let (mut free, mut total) = (0usize, 0usize);
+            unsafe { be.cu.cuMemGetInfo_v2(&mut free, &mut total) };
+            let full: usize = layers
+                .iter()
+                .flat_map(|l| l.cold.iter().flatten().map(|cd| cd.nbytes.next_multiple_of(4096)))
+                .sum();
+            // "all" opts into preloading. Preserve a GiB for session buffers. If
+            // the pack cannot fit, retain normal demand loading and its budget.
+            let preload = request.as_deref() == Some("all") && full <= super::usable_free(free, total).saturating_sub(1 << 30);
+            let budget = if preload {
+                full
+            } else {
+                match request.and_then(|v| v.parse::<usize>().ok()) {
+                    Some(mb) => mb.saturating_mul(1 << 20),
+                    None if super::integrated() => store.cached().1,
+                    None => (free.saturating_sub(1 << 30) / 2).min(all * slot).max(store.cached().1),
                 }
             };
-            let n = (budget / slot.max(1)).max(3 * kx);
+            let n = (budget / slot.max(1)).max(3 * kx).min(all);
             let sizes = cold_slot_sizes(layers.iter().map(|l| l.cold.iter().flatten().map(|cd| cd.nbytes)), budget);
             let mut offsets = Vec::new();
             let (slots, bytes) = if let Some(sizes) = sizes.filter(|v| v.len() >= n || v.len() == all) {
@@ -1062,7 +1099,7 @@ fn build(be: &'static CudaBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_>
                 unsafe { be.cu.cuMemFree_v2(base) };
                 return Err("no page-locked staging".into());
             }
-            Some(ColdCache {
+            let mut cache = ColdCache {
                 base,
                 slot,
                 offsets,
@@ -1070,9 +1107,41 @@ fn build(be: &'static CudaBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_>
                 stage: stage as *mut u8,
                 stage_bytes,
                 double,
-            })
+            };
+            if preload {
+                // Only the device allocation survives the preload. Build owns
+                // it even if a later read or descriptor upload fails.
+                bd.owned.push(base);
+                let ready = preload_experts(&be.cu, store, &mut layers, &mut cache);
+                unsafe { be.cu.cuMemFreeHost(stage) };
+                ready?;
+                store.trim();
+                None
+            } else {
+                Some(cache)
+            }
         }
         None => None,
+    };
+    let route_error = if cache.is_none() && !layers.is_empty() {
+        let mut tab = vec![0u8; 16]; // status, then aligned XD records
+        for lx in &mut layers {
+            let at = tab.len();
+            tab.resize(at + lx.n * XD_BYTES, 0);
+            for (e, d) in tab[at..].as_chunks_mut::<XD_BYTES>().0.iter_mut().enumerate() {
+                descriptor(d, lx, e, lx.hot[e].as_ref().ok_or("missing resident expert")?, 0.0);
+            }
+            lx.all = at as u64;
+        }
+        let base = be.upload_bytes(tab.as_ptr(), tab.len()).ok_or("no resident expert table")?;
+        bd.owned.push(base);
+        for lx in &mut layers {
+            lx.all += base;
+        }
+        cold_store = None;
+        base
+    } else {
+        0
     };
     if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
         eprintln!(
@@ -1081,10 +1150,13 @@ fn build(be: &'static CudaBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_>
             at as f64 / 1e6,
             bd.consts.len() as f64 / 1e6,
             bd.spans.len(),
-            cache.as_ref().map_or("none".into(), |c| {
-                let size = if c.offsets.is_empty() { "of" } else { "up to" };
-                format!("{} slots {size} {} KB", c.slots.len(), c.slot >> 10)
-            })
+            cache.as_ref().map_or_else(
+                || if route_error != 0 { "all resident".into() } else { "none".into() },
+                |c| {
+                    let size = if c.offsets.is_empty() { "of" } else { "up to" };
+                    format!("{} slots {size} {} KB", c.slots.len(), c.slot >> 10)
+                }
+            )
         );
     }
     let id = PLAN_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1130,6 +1202,7 @@ fn build(be: &'static CudaBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_>
         strengths: g.strengths.clone(),
         strengths_at: a_at(str_o),
         layers,
+        route_error,
         xs,
         tables,
         cold: cold_store,
@@ -1839,6 +1912,26 @@ fn fill_slots(cu: &super::Cu, store: &crate::lamq::ColdStore, layer: usize, need
     true
 }
 
+/// Fill a cache large enough for every cold expert, one layer at a time.
+fn preload_experts(cu: &super::Cu, store: &crate::lamq::ColdStore, layers: &mut [LayerX], cache: &mut ColdCache) -> Result<(), String> {
+    for lx in layers {
+        cache.slots.advance();
+        let mut need = Vec::new();
+        for (e, cd) in lx.cold.iter().enumerate() {
+            if let Some(cd) = cd {
+                let (sl, _) = cache.claim(lx.layer, e, cd.nbytes).ok_or("resident expert layout")?;
+                need.push((sl, e, cd.nbytes));
+                lx.hot[e] = Some(cold_addrs(cache, sl, cd));
+            }
+        }
+        if !fill_slots(cu, store, lx.layer, &need, cache) {
+            return Err(format!("preloading experts of layer {}", lx.layer));
+        }
+        store.note_device(0, need.len() as u64, need.iter().map(|t| t.2 as u64).sum());
+    }
+    Ok(())
+}
+
 /// The device addresses of a cold expert's parts in cache slot `sl`.
 fn cold_addrs(c: &ColdCache, sl: usize, cd: &crate::lamq::ColdDesc) -> [u64; 8] {
     let at = c.address(sl);
@@ -1899,6 +1992,13 @@ impl LamqPlan {
     /// Prepares layer `lx`'s chosen experts (routing at arena `sel`): descriptors at its `xtab`,
     /// the cold ones read and copied into the cache first.
     fn prepare(&self, lx: &LayerX, sel: u64, cache: &mut Option<ColdCache>, wait: &mut f64) -> bool {
+        if lx.all != 0 {
+            // k_topk and the expert kernels share the default stream with this
+            // gather. No per-layer wait or routing round-trip is needed.
+            let mut args = [lx.all, sel, lx.xtab, lx.n as u64, lx.k as u64, self.route_error];
+            let mut ptrs = args.each_mut().map(|v| v as *mut u64 as *mut c_void);
+            return self.be.launch(self.fns.route, (1, 1), 32, &mut ptrs);
+        }
         let cu = &self.be.cu;
         let k = lx.k;
         let mut s = vec![0f32; 2 * k];
@@ -1961,15 +2061,7 @@ impl LamqPlan {
         for (j, &(x, w)) in chosen.iter().enumerate() {
             let x = x as usize;
             let p = &mut tab[j * XD_BYTES..(j + 1) * XD_BYTES];
-            for (q, a) in addrs[j].iter().enumerate() {
-                p[8 * q..8 * q + 8].copy_from_slice(&a.to_le_bytes());
-            }
-            for (q, v) in [lx.kinds[x][0], lx.kinds[x][1], lx.tabs[x][0], lx.tabs[x][1], w.to_bits(), 0]
-                .iter()
-                .enumerate()
-            {
-                p[64 + 4 * q..68 + 4 * q].copy_from_slice(&v.to_le_bytes());
-            }
+            descriptor(p, lx, x, &addrs[j], w);
         }
         unsafe { cu.cuMemcpyHtoD_v2(lx.xtab, tab.as_ptr() as *const c_void, tab.len()) == 0 }
     }
@@ -2152,6 +2244,9 @@ impl DecodePlan for LamqPlan {
         let state_up = state_start.map(|t| t.elapsed());
         // Inputs.
         unsafe {
+            if self.route_error != 0 && cu.cuMemsetD8_v2(self.route_error, 0, 4) != 0 {
+                return false;
+            }
             let (o, n) = self.input;
             if s.x.len() < n || cu.cuMemcpyHtoD_v2(o, s.x.as_ptr() as *const c_void, 4 * n) != 0 {
                 return false;
@@ -2238,6 +2333,12 @@ impl DecodePlan for LamqPlan {
         if !ok {
             return false;
         }
+        if self.route_error != 0 {
+            let mut bad = 0u32;
+            if unsafe { cu.cuMemcpyDtoH_v2(&mut bad as *mut u32 as *mut c_void, self.route_error, 4) } != 0 || bad != 0 {
+                return false;
+            }
+        }
         let down = |(addr, n): (u64, usize), dst: &mut [f32]| {
             // SAFETY: the plan owns the device buffer and the copy fits in both slices.
             unsafe { cu.cuMemcpyDtoH_v2(dst.as_mut_ptr() as *mut c_void, addr, 4 * n.min(dst.len())) == 0 }
@@ -2291,6 +2392,10 @@ impl DecodePlan for LamqPlan {
             m.3 = c.len;
         }
         st.state_pos = Some(s.pos + 1);
+        #[cfg(test)]
+        if self.route_error != 0 {
+            RESIDENT_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         super::decode::PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
     }
@@ -2500,15 +2605,7 @@ pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usiz
             let p0 = np;
             for &(tk, w) in &by[e] {
                 let d = &mut xd[np * XD_BYTES..(np + 1) * XD_BYTES];
-                for (q, a) in addrs[j].iter().enumerate() {
-                    d[8 * q..8 * q + 8].copy_from_slice(&a.to_le_bytes());
-                }
-                for (q, v) in [lx.kinds[e][0], lx.kinds[e][1], lx.tabs[e][0], lx.tabs[e][1], w.to_bits(), 0]
-                    .iter()
-                    .enumerate()
-                {
-                    d[64 + 4 * q..68 + 4 * q].copy_from_slice(&v.to_le_bytes());
-                }
+                descriptor(d, lx, e, &addrs[j], w);
                 ptok.push(tk);
                 let (tk, q) = (tk as usize, &mut fill[tk as usize]);
                 tp[tk * 2 * k + *q] = np as u32;

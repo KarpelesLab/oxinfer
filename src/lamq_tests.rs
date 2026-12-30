@@ -1006,6 +1006,17 @@ fn tiny_pack_gpu_check(dev: &str) {
             );
         }
 
+        // Load every cold expert up front. Selecting the descriptors entirely
+        // on the GPU must preserve the host's expert reduction order.
+        crate::cuda::lamq::FORCE_RESIDENT.store(true, Relaxed);
+        let (resident, _, on) = run(true, &toks);
+        crate::cuda::lamq::FORCE_RESIDENT.store(false, Relaxed);
+        assert!(on);
+        assert_eq!(crate::cuda::lamq::RESIDENT_STEPS.load(Relaxed), toks.len());
+        for (i, (a, b)) in gpu.iter().zip(&resident).enumerate() {
+            assert!(a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()), "resident step {i}");
+        }
+
         // Stop the build just after a weight upload, before the rest of the pack fits.
         // The fallback must release the allocation and restore the simulated card's room.
         let mut files = ModelFiles::open(&split, true).unwrap();

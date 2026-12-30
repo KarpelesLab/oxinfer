@@ -181,7 +181,7 @@ on that model (1.5e-3).
 the Metal plan's matvec, expert and hyper-connection kernels with warps for SIMD-groups, and
 the graph's other ops), one launch after the other on the default stream (about 1540 a token).
 The pack's mapped files, the constants and the LoRA factors are copied to device memory once.
-At each MoE layer the host copies the routing back (waiting for the device), reads the missing
+With a bounded cache the host copies each layer's routing back, reads the missing
 cold experts from the cold file into page-locked memory (pieces of 128 KB over all threads),
 copies them into a device cache and writes the descriptors. On a discrete card that cache takes
 half the free device memory past 1 GB, at most every cold expert (`OXINFER_LAMQ_GPU_CACHE_MB`
@@ -229,6 +229,24 @@ steps identical, the top-10 log-probabilities within 5e-4. The tiny pack on CUDA
 CPU decoding (`tiny_pack_decodes_on_cuda`, `OXINFER_LAMQ_CUDA_TEST=1`, a device cache of 6
 slots): within 2e-3 of the logits' range. Not checked: shiro's RTX PRO 6000, the DGX Sparks
 (memory shared with the host), the other builds on CUDA.
+
+### Keeping every expert on CUDA
+
+Set `OXINFER_LAMQ_GPU_CACHE_MB=all` to load every cold expert into device
+memory when the decode plan is built. This trades a larger initial read and
+more device memory for no further cold reads. If the compressed, page-aligned
+experts would leave less than 1 GiB of usable memory, the plan keeps the
+normal demand-loaded cache. A number instead of `all` sets a cache budget
+in MiB and keeps demand loading. `OXINFER_GPU_PLAN_DEBUG=1` reports the
+cache size or `cold cache all resident`.
+
+With every expert resident, including on packs with no cold experts, a
+CUDA kernel selects the descriptors in ascending expert order. The device
+checks all layers' selections once per token. This avoids a routing transfer
+and wait at each MoE layer. On the 3.5-10.6GB split pack, the RTX 5080
+loaded 8,895 cold experts (8.54 GB) up front. The two 128-token chunks
+of the first prompt below and all 64 greedy steps matched the ordinary
+cache's logits byte for byte.
 
 ### Mixed-size cold experts on CUDA
 
