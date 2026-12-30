@@ -418,6 +418,45 @@ struct Span {
     off: u64,
 }
 
+/// A prompt can request tens of thousands of scattered n-gram rows. Sort
+/// their pages once so each row only has to check its immediate neighbour.
+/// Keep adjacent spans separate so a cached row cannot hide a cold one
+/// from the reader's one-page probe.
+fn row_spans(maps: &[(usize, usize)], ranges: &[(usize, usize)], page: usize) -> Vec<Span> {
+    let mut spans = Vec::with_capacity(ranges.len());
+    for &(a, len) in ranges {
+        if len == 0 {
+            continue;
+        }
+        let Some(file) = maps.iter().position(|&(b, l)| a >= b && a - b < l) else {
+            continue;
+        };
+        let (base, mlen) = maps[file];
+        let addr = a & !(page - 1);
+        let end = a
+            .saturating_add(len)
+            .checked_next_multiple_of(page)
+            .unwrap_or(usize::MAX)
+            .min(base + mlen);
+        spans.push(Span {
+            file,
+            addr,
+            len: end - addr,
+            off: (addr - base) as u64,
+        });
+    }
+    spans.sort_unstable_by_key(|s| s.addr);
+    spans.dedup_by(|next, prev| {
+        if next.file == prev.file && next.addr < prev.addr + prev.len {
+            prev.len = prev.len.max(next.addr + next.len - prev.addr);
+            true
+        } else {
+            false
+        }
+    });
+    spans
+}
+
 struct Unit {
     /// Page-aligned outward (what to read).
     spans: Vec<Span>,
@@ -1365,25 +1404,7 @@ impl Streamer {
 
     fn need_ranges(&self, ranges: &[(usize, usize)]) {
         let inner = &self.inner;
-        let page = inner.page;
-        let mut spans: Vec<Span> = Vec::new();
-        for &(a, l) in ranges {
-            let Some(fi) = inner.maps.iter().position(|&(b, ml)| a >= b && a < b + ml) else {
-                continue;
-            };
-            let (base, mlen) = inner.maps[fi];
-            let s = a & !(page - 1);
-            let e = (a + l).next_multiple_of(page).min(base + mlen);
-            if spans.iter().any(|x| x.addr <= s && s + (e - s) <= x.addr + x.len) {
-                continue;
-            }
-            spans.push(Span {
-                file: fi,
-                addr: s,
-                len: e - s,
-                off: (s - base) as u64,
-            });
-        }
+        let spans = row_spans(&inner.maps, ranges, inner.page);
         if spans.is_empty() {
             return;
         }
@@ -2635,6 +2656,40 @@ pub fn attach_inkling(model: &mut crate::inkling::Inkling2Model<'_>, files: &Mod
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn row_requests_cover_each_mapped_page_once() {
+        const P: usize = 4096;
+        let maps = [(9 * P, P + 5), (P, 8 * P)];
+        let ranges = [
+            (10 * P, 7),
+            (3 * P - 3, 4),
+            (P + 1, P),
+            (P + 8, 9),
+            (2 * P + 1, 1),
+            (8 * P + 1, 2 * P),
+            (9 * P, 2),
+            (7 * P, 0),
+            (12 * P, 1),
+        ];
+        let plan = |r: &[_]| {
+            row_spans(&maps, r, P)
+                .iter()
+                .map(|s| (s.file, s.addr, s.len, s.off))
+                .collect::<Vec<_>>()
+        };
+        let expected = [
+            (1, P, 3 * P, 0),
+            (1, 8 * P, P, 7 * P as u64),
+            (0, 9 * P, P, 0),
+            (0, 10 * P, 5, P as u64),
+        ];
+        assert_eq!(plan(&ranges), expected);
+        let mut rev = ranges;
+        rev.reverse();
+        assert_eq!(plan(&rev), expected);
+        assert_eq!(plan(&ranges.repeat(1024)), expected);
+    }
 
     #[test]
     fn streamed_forks_keep_reader_until_last_session_drops() {

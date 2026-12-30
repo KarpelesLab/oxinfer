@@ -183,6 +183,15 @@ cache, oldest first out like the others, within its budget, and the cached parts
 for are dropped. DeepSeek V4.1 IQ1_M, 128 greedy tokens after a short prompt: 15-16 tok/s on the
 second run instead of 10-11 (the experts of the previous run are hits).
 
+**Planning scattered reads.** Embedding and n-gram lookups sort the requested
+pages by address and combine overlapping ranges within each file. On Linux x86-64
+with 4 KiB pages, the first 2,048 tokens of `src/qwen4exp.rs` (at `3438c0c2`)
+using the mapped Qwen4-35B-A3B MLX 4-bit release requested 98,304 ranges
+across the code, scale and bias tables. Both planners selected the same 65,231
+pages. Median planning time over seven alternating runs fell from 2.90 s to
+3.68 ms. At 512 tokens the same check took 213 ms and 0.82 ms. These figures
+exclude page-cache probes, I/O and the forward pass.
+
 On-demand reads (routed experts, DeepSeek V4.1's engram rows) request every missing chunk first
 (asynchronous advisory reads on Darwin, `madvise(WILLNEED)` elsewhere) and touch the chunks after,
 instead of one read in flight per reader thread. The engram rows of a 2048-token prefill chunk are
