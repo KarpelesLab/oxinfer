@@ -342,6 +342,15 @@ impl Entry {
         self.inuse.load(Ordering::SeqCst) > 0 || matches!(self.slot.try_lock(), Err(std::sync::TryLockError::WouldBlock))
     }
 
+    fn may_hold_device_weights(&self) -> bool {
+        // FLUX uploads weights lazily. After the first request it can hold
+        // most of a card even when the allocation delta at load was zero.
+        self.vram.load(Ordering::Relaxed) > 0
+            || (self.served.load(Ordering::Relaxed)
+                && self.spec.option("device").is_none_or(|d| !d.eq_ignore_ascii_case("cpu"))
+                && matches!(*lock(&self.detected), Some((_, Some(ImageKind::HunyuanWorld)))))
+    }
+
     /// The slot when no request uses the model (never waits).
     fn try_idle(&self) -> Option<MutexGuard<'_, Option<Loaded>>> {
         let g = match self.slot.try_lock() {
@@ -1262,7 +1271,7 @@ impl Registry {
                 .iter()
                 .copied()
                 .filter(|e| e.bytes.load(Ordering::Relaxed) > 0)
-                .filter(|e| over_budget || short_ram || e.vram.load(Ordering::Relaxed) > 0)
+                .filter(|e| over_budget || short_ram || e.may_hold_device_weights())
                 .filter(|e| except.is_none_or(|x| !std::ptr::eq(*e, x)) && !tried.contains(&(*e as *const Entry)))
                 .min_by_key(|e| e.last_used.load(Ordering::Relaxed));
             let Some(v) = victim else { return };
@@ -1296,7 +1305,7 @@ impl Registry {
             .copied()
             .filter(|e| e.bytes.load(Ordering::Relaxed) > 0)
             .filter(|e| {
-                e.vram.load(Ordering::Relaxed) > 0
+                e.may_hold_device_weights()
                     || lock(&e.details)
                         .as_ref()
                         .is_some_and(|d| d.device.as_deref().is_some_and(|d| d != "cpu"))
@@ -2460,6 +2469,19 @@ mod tests {
         .err()
         .unwrap();
         assert!(err.to_string().contains(WorldMode::Scene.adapter()), "{err}");
+    }
+
+    #[test]
+    fn world_device_weights_can_arrive_after_load() {
+        for (device, on_gpu) in [("cuda", true), ("auto", true), ("cpu", false)] {
+            let spec = ModelSpec::parse(&format!("pano=tencent/HunyuanWorld-1,device={device}")).unwrap();
+            let entry = Entry::new(&spec, None);
+            assert!(!entry.may_hold_device_weights());
+            entry.served.store(true, Ordering::Relaxed);
+            assert_eq!(entry.may_hold_device_weights(), on_gpu);
+            entry.unloaded();
+            assert!(!entry.may_hold_device_weights());
+        }
     }
 
     #[test]
