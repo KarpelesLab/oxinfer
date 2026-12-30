@@ -1089,35 +1089,44 @@ struct BlockF {
     }
 };
 #if PACKED_MXFP4
-// Two adjacent output rows share each activation. A lane takes four
-// inputs every 128, in exactly rowdot's order. Keep only those two
-// weights and the current input in flight. In particular the last
-// group of an expert often has only one to four tokens, so compile
-// a shorter loop for it as well. Requires complete pairs of rows,
-// each with a whole number of 128-element groups.
-template <int NT>
+// One warp computes two output rows, or four with a shared input tile.
+// Each lane takes four inputs every 128, in rowdot's order. Only the
+// four-row path needs complete thread blocks.
+template <int NT, int ROWS = 2>
 __device__ __forceinline__ void packed_rows(const W& w, const float* x, float* y, u32 n_in, u32 n_out, u32 nt) {
+    __shared__ float4 tile[2][8][32];
     u32 lane = threadIdx.x & 31;
-    u32 r = 2 * (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5));
+    u32 r = ROWS * (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5));
     if (r >= n_out) return;
     const u8* codes = w.q + (u64)r * (n_in / 2) + 2 * lane;
     const u8* scales = (const u8*)w.s + (u64)r * (n_in / 32) + (lane >> 3);
-    float acc[NT][2] = {};
+    float acc[NT][ROWS] = {};
 #pragma unroll 1
     for (u32 i = 0; i < n_in / 128; i++) {
-        float4 v[2];
-        float f[2];
+        if constexpr (ROWS == 4) {
+            // Eight warps cooperatively stage one token row each.
+            // Alternate the tiles, so the barrier below also finishes
+            // all reads before the next iteration overwrites that tile.
+            u32 warp = threadIdx.x >> 5;
+            if (warp < nt)
+                tile[i & 1][warp][lane] = *(const float4*)(x + (u64)warp * n_in + (i * 128 + 4 * lane));
+        }
+        float4 v[ROWS];
+        float f[ROWS];
 #pragma unroll
-        for (int j = 0; j < 2; j++) {
+        for (int j = 0; j < ROWS; j++) {
             v[j] = packed_mxfp4(codes + i * 64 + j * (n_in / 2));
             f[j] = e8m0_half(scales[i * 4 + j * (n_in / 32)]);
         }
+        if constexpr (ROWS == 4) __syncthreads();
 #pragma unroll
         for (int t = 0; t < NT; t++) {
             if ((u32)t >= nt) continue;
-            float4 u = *(const float4*)(x + (u64)t * n_in + (i * 128 + 4 * lane));
+            float4 u;
+            if constexpr (ROWS == 4) u = tile[i & 1][t][lane];
+            else u = *(const float4*)(x + (u64)t * n_in + (i * 128 + 4 * lane));
 #pragma unroll
-            for (int j = 0; j < 2; j++) {
+            for (int j = 0; j < ROWS; j++) {
                 float p = v[j].x * u.x + v[j].y * u.y + v[j].z * u.z + v[j].w * u.w;
                 acc[t][j] += p * f[j];
             }
@@ -1127,7 +1136,7 @@ __device__ __forceinline__ void packed_rows(const W& w, const float* x, float* y
     for (int t = 0; t < NT; t++) {
         if ((u32)t >= nt) break;
 #pragma unroll
-        for (int j = 0; j < 2; j++) {
+        for (int j = 0; j < ROWS; j++) {
             float z = warp_sum(acc[t][j]);
             if (lane == 0) y[t * n_out + r + j] = z;
         }
@@ -4380,6 +4389,16 @@ struct PkJob {
 // even at the same register count. Other formats keep their own limit.
 #if PACKED_MXFP4 && __CUDA_ARCH__ == 1210
 #define MVJ_BOUNDS __launch_bounds__(256, 3)
+// Only for complete blocks of 32 outputs and groups of 128 inputs.
+// The host keeps the two-row kernel for individual decode steps.
+extern "C" __global__ void MVJ_BOUNDS mvj4_201(const PkJob* jobs, u32 n_in, u32 n_out) {
+    PkJob j = jobs[blockIdx.y];
+    __builtin_assume(__isGlobal(j.x));
+    __builtin_assume(__isGlobal(j.y));
+    W w = wglob(j.w);
+    if (j.nt <= 4) packed_rows<4, 4>(w, j.x, j.y, n_in, n_out, (u32)j.nt);
+    else packed_rows<8, 4>(w, j.x, j.y, n_in, n_out, (u32)j.nt);
+}
 #else
 #define MVJ_BOUNDS __launch_bounds__(256)
 #endif

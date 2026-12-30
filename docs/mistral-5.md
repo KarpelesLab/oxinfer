@@ -1197,6 +1197,20 @@ sweep on the GB10. NVRTC 13 used the same register count. The median
 runs per build. All saved results matched at 19, 128, 512 and 4,096
 tokens.
 
+For tables of at least 64 products with the same shape, eight warps now
+share each 128-element input tile. A warp produces four output rows.
+This path needs a GB10, 256 threads per block, an input width divisible
+by 128 and an output width divisible by 32. Smaller submissions and
+partial tiles retain the pairwise sweep.
+
+At 4,096 tokens in 1,024-token chunks the median over three alternating
+pairs rose from 483.4 to 509.4 tokens/s. Matrix-vector submissions took
+3.29 seconds before and 2.94 seconds after. The hidden rows, selections
+and logits matched at 19, 128, 512 and 4,096 tokens, including replay.
+One pair each at 4,096 tokens with the native trunk quantized on load
+showed 494.1 to 504.2 tokens/s for Q8 and 502.1 to 520.3 for Q4, again
+with the same bytes within each format.
+
 #### Wider dense products on the GB10
 
 Native BF16, Q8 and symmetric Q4 prompt products reuse each weight across

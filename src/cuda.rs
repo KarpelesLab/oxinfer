@@ -1554,6 +1554,7 @@ struct RowKernels {
     mvp: *mut c_void,
     mvft: *mut c_void,
     mvj: *mut c_void,
+    mvj4: *mut c_void,
     mvjr: *mut c_void,
     mv_threads: u32,
     mv_block: u32,
@@ -1568,6 +1569,7 @@ impl From<GgKernels> for RowKernels {
             mvp: k.mvp,
             mvft: k.mvft,
             mvj: k.mvj,
+            mvj4: std::ptr::null_mut(),
             mvjr: k.mvjr,
             mv_threads: k.mv_threads,
             mv_block: k.mv_block,
@@ -4801,6 +4803,11 @@ impl CudaBackend {
             mvp: get("mvp")?,
             mvft: get("mvft")?,
             mvj: get("mvj")?,
+            mvj4: if self.sm == (12, 1) && defs.contains("PACKED_MXFP4") {
+                get("mvj4").unwrap_or(std::ptr::null_mut())
+            } else {
+                std::ptr::null_mut()
+            },
             mvjr: get("mvjr")?,
             mv_threads: threads,
             mv_block: threads / 32,
@@ -5049,15 +5056,26 @@ impl CudaBackend {
                 })
                 .collect()
         };
-        // PACKED_MXFP4's sweep reads two rows per warp. Single rows and
-        // the GGUF kernels retain the block width of the plain matvec.
+        // The shared input tile needs all eight warps at the barrier.
+        // Keep the pairwise sweep for smaller batches and partial tiles.
+        let four = sweep
+            && packed
+            && !k.mvj4.is_null()
+            && k.mv_threads == 256
+            && table.len() >= 64
+            && ni.is_multiple_of(128)
+            && no.is_multiple_of(32);
         let block = if sweep && packed { 2 * k.mv_block } else { k.mv_block };
-        let table_kernel = if sweep { k.mvj } else { k.mvjr };
+        let (table_kernel, table_block) = if four {
+            (k.mvj4, 4 * k.mv_block)
+        } else {
+            (if sweep { k.mvj } else { k.mvjr }, block)
+        };
         let ok = if one_shape && !table_kernel.is_null() && table.len() <= 65535 {
             let tp = table.as_ptr() as u64;
             self.launch(
                 table_kernel,
-                (no.div_ceil(block), table.len() as u32),
+                (no.div_ceil(table_block), table.len() as u32),
                 k.mv_threads,
                 &mut [
                     &tp as *const _ as *mut c_void,
@@ -7940,6 +7958,22 @@ mod tests {
                         "one launch and a launch each differ for {shape:?} beside {other:?}"
                     );
                 }
+            }
+        }
+        if be.host_rows {
+            // Six groups of inputs exercise reuse of both shared tiles.
+            let group = packed_rows_case(&be, &[(64, 768); 67]).unwrap();
+            let single = packed_rows_case(&be, &[(64, 768)]).unwrap();
+            assert_eq!(group, single);
+            // A large heterogeneous batch takes individual launches,
+            // including partial blocks in the final matrix.
+            let mut mixed = [(64, 128); 65];
+            mixed[64] = (67, 128);
+            let one = packed_rows_case(&be, &mixed[..1]).unwrap();
+            let each = packed_rows_case(&be, &mixed).unwrap();
+            assert_eq!(one, each);
+            if be.sm == (12, 1) {
+                assert!(!be.packed_kernels().unwrap().mvj4.is_null());
             }
         }
     }
