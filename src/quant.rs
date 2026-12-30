@@ -1793,17 +1793,21 @@ pub fn from_mlx_q4(w: &[u32], scales: &[u16], biases: &[u16], n_out: usize, n_in
     }
 }
 
-/// Dequantizes one row of an MLX affine matrix (any bit width dividing 32) into `out`.
+/// Dequantizes one row of an MLX affine matrix. Codes occupy consecutive
+/// bits, including 3-, 5- and 6-bit codes that straddle two packed words.
 pub fn mlx_dequant_row(w: &[u32], scales: &[u16], biases: &[u16], bits: usize, group: usize, out: &mut [f32]) {
-    let per = 32 / bits;
     let mask = (1u32 << bits) - 1;
     for (g, chunk) in out.chunks_mut(group).enumerate() {
         let s = bf16_to_f32(scales[g]);
         let b = bf16_to_f32(biases[g]);
         for (i, o) in chunk.iter_mut().enumerate() {
-            let e = g * group + i;
-            let q = (w[e / per] >> (bits * (e % per))) & mask;
-            *o = s * q as f32 + b;
+            let bit = (g * group + i) * bits;
+            let (word, shift) = (bit / 32, bit % 32);
+            let mut q = w[word] >> shift;
+            if shift + bits > 32 {
+                q |= w[word + 1] << (32 - shift);
+            }
+            *o = s * (q & mask) as f32 + b;
         }
     }
 }
@@ -1848,6 +1852,30 @@ pub fn dequantize_block_q4(m: &Q4Matrix, r0: usize, r1: usize, k0: usize, k1: us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mlx_codes_can_cross_packed_word_boundaries() {
+        let bf = |v| half::bf16::from_f32(v).to_bits();
+        for bits in 1..=8 {
+            let mut packed = vec![0u32; 4 * bits];
+            let mut want = [0.0; 128];
+            for (i, value) in want.iter_mut().enumerate() {
+                let code = (i * 17 + i / 11 + 3) % (1 << bits);
+                for j in 0..bits {
+                    let bit = i * bits + j;
+                    packed[bit / 32] |= (((code >> j) & 1) as u32) << (bit % 32);
+                }
+                *value = if i < 64 {
+                    code as f32 * 0.25 - 2.0
+                } else {
+                    code as f32 * -0.5 + 6.0
+                };
+            }
+            let mut got = [0.0; 128];
+            mlx_dequant_row(&packed, &[bf(0.25), bf(-0.5)], &[bf(-2.0), bf(6.0)], bits, 64, &mut got);
+            assert_eq!(got, want, "{bits} bits");
+        }
+    }
 
     #[test]
     fn recurrent_state_buffers_are_aligned_zeroed_and_independent() {
