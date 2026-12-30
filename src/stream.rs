@@ -932,11 +932,18 @@ impl Streamer {
         let build = |ranges: &[(usize, usize)], plan: &mut StreamPlan| -> (Vec<Span>, Vec<Span>, u64) {
             let mut rs: Vec<(usize, usize)> = ranges.iter().copied().filter(|r| r.1 > 0).collect();
             rs.sort_unstable();
-            // Coalesce: tensors of a unit sit next to each other (small gaps hold norms).
+            // Bridge small gaps (e.g. norms) only within one file. A gap
+            // between heap allocations is not part of the copied weights.
             let mut merged: Vec<(usize, usize)> = Vec::new();
             for (a, l) in rs {
                 match merged.last_mut() {
-                    Some(m) if a <= m.0 + m.1 + (1 << 20) && locate(a) == locate(m.0) => m.1 = m.1.max(a + l - m.0),
+                    Some(m)
+                        if a.saturating_sub(m.0 + m.1) <= 1 << 20
+                            && locate(a) == locate(m.0)
+                            && (a <= m.0 + m.1 || locate(a).is_some()) =>
+                    {
+                        m.1 = m.1.max(a + l - m.0);
+                    }
                     _ => merged.push((a, l)),
                 }
             }
@@ -2626,6 +2633,21 @@ mod tests {
         bytes.extend((0..N * SZ).map(|i| (i * 7 + i / SZ) as u8));
         std::fs::write(&path, &bytes).unwrap();
         let want: Vec<u64> = (0..N).map(|t| (0..SZ).map(|i| ((t * SZ + i) * 7 + t) as u8 as u64).sum()).collect();
+
+        {
+            let files = ModelFiles::open(&dir, false).unwrap();
+            let buf = vec![0u8; 65536];
+            let b = buf.as_ptr() as usize;
+            let unit = UnitSpec {
+                name: "scales".to_string(),
+                // The first two ranges overlap. Only the last is separate.
+                ranges: vec![(b, 8), (b + 4, 8), (b + 32768, 4)],
+                uses: 1.0,
+                parts: Vec::new(),
+            };
+            let s = Streamer::new(&[&files], vec![unit], Default::default()).unwrap();
+            assert_eq!(s.plan().unmapped_bytes, 16);
+        }
 
         for mode in [ResidentMode::Cache, ResidentMode::Lock, ResidentMode::Copy] {
             let files = ModelFiles::open(&dir, false).unwrap();
