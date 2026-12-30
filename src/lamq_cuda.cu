@@ -251,12 +251,48 @@ extern "C" __global__ void __launch_bounds__(256) lq_mv(const unsigned char* w, 
     else y[o] = d * sigm(gate[0]);
 }
 
+// First five butterfly stages on a warp. The higher lane in each pair
+// computes low - high, in the same order as lq_fwht_pass.
+__device__ __forceinline__ float lq_fwht32(float x, u32 lane) {
+    #pragma unroll
+    for (u32 h = 1; h < 32; h *= 2u) {
+        float y = __shfl_xor_sync(0xffffffffu, x, h);
+        x = (lane & h) ? y - x : x + y;
+    }
+    return x;
+}
+
 // ---- out = H (D x) over blocks of `block` (<= 8192), a block of threads a block; scale = 1 /
 // sqrt(block); signs: none (has 0), per value (1), one block's for every block (2).
 extern "C" __global__ void lq_fold(const float* x, float* out, const float* signs, u32 block, u32 has, float scale) {
     extern __shared__ float v[];
     // During prompt projection each token has the same signs.
     u64 b0 = ((u64)blockIdx.y * gridDim.x + blockIdx.x) * block;
+    if (block == 2048u && blockDim.x == 1024u) {
+        // Two 32 x 32 tiles. Transform the rows, transpose through shared
+        // memory and transform the columns. The XOR keeps both accesses
+        // free of bank conflicts. Each lane owns its two transposed cells
+        // until the final butterfly combines the tiles.
+        u32 t = threadIdx.x, warp = t >> 5, lane = t & 31u;
+        u32 row = warp * 32u + (warp ^ lane), col = lane * 32u + (warp ^ lane);
+        float a = x[b0 + t], b = x[b0 + t + 1024u];
+        if (has) {
+            u32 j = has == 2u ? t : blockIdx.x * block + t;
+            a *= signs[j];
+            b *= signs[j + 1024u];
+        }
+        v[row] = lq_fwht32(a, lane);
+        v[row + 1024u] = lq_fwht32(b, lane);
+        __syncthreads();
+        a = lq_fwht32(v[col], lane);
+        b = lq_fwht32(v[col + 1024u], lane);
+        v[col] = a + b;
+        v[col + 1024u] = a - b;
+        __syncthreads();
+        out[b0 + t] = v[row] * scale;
+        out[b0 + t + 1024u] = v[row + 1024u] * scale;
+        return;
+    }
     for (u32 i = threadIdx.x; i < block; i += blockDim.x) {
         float a = x[b0 + i];
         v[i] = has != 0u ? a * signs[has == 2u ? i : blockIdx.x * block + i] : a;
@@ -909,6 +945,7 @@ extern "C" __global__ void __launch_bounds__(256) k_attn(const float* q, const f
     __syncthreads();
     for (u32 i = tid; i < hd; i += 256u) {
         float acc = 0.f;
+        #pragma unroll 8
         for (u32 j = 0; j < n; j++) {
             u32 p = use_sel ? sel[j] : j;
             acc += s[j] * vc[(u64)p * rs + (u64)kvh * hd + i];

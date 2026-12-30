@@ -437,6 +437,19 @@ every decode step.
 | Decode expert gate and up projections (`lq_xgu`) | 44.26 µs | 20.59 µs |
 | Decode expert down projection (`lq_xdn`) | 23.81 µs | 14.27 µs |
 
+For 2,048 inputs, each warp now transforms a row and then a column
+of two 32 × 32 tiles. The final butterfly combines the tiles. The
+attention kernel also unrolls eight reads of the value cache at a
+time, keeping the addition order for both dense and selected positions.
+
+On the same RTX 5080 and pack with all 8,895 cold experts resident
+and the stock router, two runs of 2,160 greedy steps after the same
+256-token prompt took 35.7 and 37.0 seconds before these two changes,
+32.8 and 33.5 seconds after. The timings exclude loading and prefill.
+The machine was shared. All four runs produced byte-identical logits
+after both prompt chunks and at every decode step, including after
+sparse attention started selecting blocks.
+
 ## CPU expert cache in split packs
 
 With the default 256 MiB, cold experts used early in one pass can fall
