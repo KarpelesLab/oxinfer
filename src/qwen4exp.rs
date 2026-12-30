@@ -211,35 +211,26 @@ impl<'a> Ple<'a> {
         }
     }
 
-    /// Adds the block's output to the streams `x` (`[t, hc * h]`) for the last `t` tokens of
-    /// `toks`, with conv state `conv` (`[hist, hc * h]`, oldest first; updated). `rec`: keeps the
-    /// conv inputs of the pass (`[t, hc * h]`) for rewinds.
-    #[allow(clippy::too_many_arguments)]
-    fn forward(
+    /// Look up the selected n-grams and project their keys and values
+    /// together. Each row is independent up to the causal convolution.
+    fn project(
         &self,
         cfg: &QwenConfig,
         stream: Option<&crate::stream::StreamHook>,
-        toks: &[u32],
-        x: &mut [f32],
+        rows: &[usize],
+        x: &[f32],
         t: usize,
-        conv: &mut [f32],
-        rec: Option<&mut Vec<f32>>,
-    ) {
+    ) -> (Vec<f32>, Vec<f32>) {
         let (h, hc) = (cfg.hidden_size, cfg.hc_count);
         let eps = cfg.rms_norm_eps as f32;
         let w = hc * h;
-        let first = toks.len() - t;
-        let mut rows = Vec::with_capacity(t * 16);
-        for i in first..toks.len() {
-            self.rows(toks, i, &mut rows);
-        }
         if let Some(s) = stream {
             let r: Vec<(usize, usize)> = rows.iter().flat_map(|&r| self.table.row_ranges(r)).collect();
             s.need_ranges(&r);
         }
         let d = self.table.dim;
         let mut emb = vec![0f32; t * self.e];
-        for_chunks(&mut emb, d, t * rows.len() / t.max(1) > 64, |i, o| self.table.row(rows[i], o));
+        for_chunks(&mut emb, d, rows.len() > 64, |i, o| self.table.row(rows[i], o));
         let mut key = vec![0f32; t * w];
         let mut value = vec![0f32; t * h];
         linear_multi(
@@ -268,9 +259,12 @@ impl<'a> Ple<'a> {
         });
         let mut gn = vec![0f32; t * w];
         grouped_norm(&gated, &self.norm_conv, h, eps, &mut gn);
-        if let Some(r) = rec {
-            r.clone_from(&gn);
-        }
+        (gated, gn)
+    }
+
+    /// Apply a single session's causal filter and advance its history.
+    fn convolve(&self, x: &mut [f32], t: usize, gated: &[f32], gn: &[f32], conv: &mut [f32]) {
+        let w = x.len() / t;
         // out = gated + silu(sum_k w[c][k] * gn[t - (K - 1 - k) * dil][c]), history from `conv`.
         let (kk, dil, hist) = (self.kernel, self.dilation, self.hist());
         {
@@ -292,7 +286,7 @@ impl<'a> Ple<'a> {
                 }
             });
         }
-        shift_state(conv, &gn, t, w);
+        shift_state(conv, gn, t, w);
     }
 }
 
@@ -998,12 +992,15 @@ impl<'a> QwenModel<'a> {
         let _planes = self.act_planes.map(|p| crate::quant::act_planes_scope(p.0));
         let _gemm = crate::kernels::prompt_gemm_scope(self.prompt_gemm);
         let w = self.cfg.hc_count * h;
-        // Each row's streams and the RoPE row of its position, as its pass starts.
-        let mut x = vec![0f32; b * w];
+        // Read all the token rows together, with one position and
+        // n-gram history per session.
+        let mut x = self.exp_embeddings(tokens, &[]);
         let (mut cos, mut sin) = (Vec::new(), Vec::new());
-        for (i, (s, &tk)) in sess.iter_mut().zip(tokens).enumerate() {
-            let (xi, (c, sn)) = self.exp_begin(s, &[tk], &[]);
-            x[i * w..(i + 1) * w].copy_from_slice(&xi);
+        for (s, &tk) in sess.iter_mut().zip(tokens) {
+            let (c, sn) = self.exp_rope_at(&s.spans, &s.positions, s.pos, 1);
+            let es = s.exp.as_mut().unwrap();
+            es.toks.truncate(s.pos);
+            es.toks.push(tk);
             cos.extend(c);
             sin.extend(sn);
         }
@@ -1083,17 +1080,16 @@ impl<'a> QwenModel<'a> {
             && pl.layer == l
             && ple
         {
+            let mut rows = Vec::with_capacity(b * pl.sizes.len());
+            for s in sess.iter() {
+                let toks = &s.exp.as_ref().unwrap().toks;
+                pl.rows(toks, toks.len() - 1, &mut rows);
+            }
+            let (gated, gn) = pl.project(cfg, self.stream.as_ref(), &rows, x, b);
             for (i, s) in sess.iter_mut().enumerate() {
+                let r = i * w..(i + 1) * w;
                 let es = s.exp.as_mut().unwrap();
-                pl.forward(
-                    cfg,
-                    self.stream.as_ref(),
-                    &es.toks,
-                    &mut x[i * w..(i + 1) * w],
-                    1,
-                    &mut es.ple_conv,
-                    None,
-                );
+                pl.convolve(&mut x[r.clone()], 1, &gated[r.clone()], &gn[r], &mut es.ple_conv);
             }
         }
         el.attn_hc.mix(cfg, x, b, &mut hn, &mut inj);
@@ -1142,18 +1138,8 @@ impl<'a> QwenModel<'a> {
     pub(crate) fn exp_begin(&self, sess: &mut QwenSession, tokens: &[u32], mm: &[(usize, &[f32])]) -> (Vec<f32>, (Vec<f32>, Vec<f32>)) {
         let cfg = &self.cfg;
         let t = tokens.len();
-        let (h, hc) = (cfg.hidden_size, cfg.hc_count);
-        let w = hc * h;
         let start = sess.pos;
-        let mut x0 = vec![0f32; t * h];
-        if let Some(s) = &self.stream {
-            let rows: Vec<(usize, usize)> = tokens.iter().flat_map(|&tk| self.embed.row_spans(tk as usize, h)).collect();
-            s.need_ranges(&rows);
-        }
-        for_chunks(&mut x0, h, t > 1, |ti, row| self.embed.row(tokens[ti] as usize, row));
-        for &(i, emb) in mm {
-            x0[i * h..(i + 1) * h].copy_from_slice(emb);
-        }
+        let x = self.exp_embeddings(tokens, mm);
         let rope = self.exp_rope_at(&sess.spans, &sess.positions, start, t);
         // The n-gram ids of image positions are the image token (as the reference hashes them).
         {
@@ -1164,13 +1150,31 @@ impl<'a> QwenModel<'a> {
                 es.toks.push(if img { cfg.image_token_id.unwrap_or(tk) } else { tk });
             }
         }
+        (x, rope)
+    }
+
+    /// The initial residual streams for a prompt or a batch of steps.
+    fn exp_embeddings(&self, tokens: &[u32], mm: &[(usize, &[f32])]) -> Vec<f32> {
+        let cfg = &self.cfg;
+        let t = tokens.len();
+        let (h, hc) = (cfg.hidden_size, cfg.hc_count);
+        let w = hc * h;
+        let mut x0 = vec![0f32; t * h];
+        if let Some(s) = &self.stream {
+            let rows: Vec<(usize, usize)> = tokens.iter().flat_map(|&tk| self.embed.row_spans(tk as usize, h)).collect();
+            s.need_ranges(&rows);
+        }
+        for_chunks(&mut x0, h, t > 1, |ti, row| self.embed.row(tokens[ti] as usize, row));
+        for &(i, emb) in mm {
+            x0[i * h..(i + 1) * h].copy_from_slice(emb);
+        }
         let mut x = vec![0f32; t * w];
         for ti in 0..t {
             for s in 0..hc {
                 x[ti * w + s * h..ti * w + (s + 1) * h].copy_from_slice(&x0[ti * h..(ti + 1) * h]);
             }
         }
-        (x, rope)
+        x
     }
 
     /// Layer `l` of a Qwen4-Exp forward on the streams `x` (`[t, hc * h]`, the tokens from
@@ -1204,21 +1208,17 @@ impl<'a> QwenModel<'a> {
             && ple
         {
             let es = sess.exp.as_mut().unwrap();
-            let mut rec = Vec::new();
+            let mut rows = Vec::with_capacity(t * pl.sizes.len());
+            for i in es.toks.len() - t..es.toks.len() {
+                pl.rows(&es.toks, i, &mut rows);
+            }
+            let (gated, gn) = pl.project(cfg, self.stream.as_ref(), &rows, x, t);
             if record {
                 es.ple_conv0 = es.ple_conv.to_vec();
             }
-            pl.forward(
-                cfg,
-                self.stream.as_ref(),
-                &es.toks,
-                x,
-                t,
-                &mut es.ple_conv,
-                record.then_some(&mut rec),
-            );
+            pl.convolve(x, t, &gated, &gn, &mut es.ple_conv);
             if record {
-                es.ple_rec = rec;
+                es.ple_rec = gn;
             }
         }
         // Guess the current layer's experts before the attention pass.
