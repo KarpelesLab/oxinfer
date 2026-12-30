@@ -4664,7 +4664,7 @@ pub(crate) mod tests {
         let (d, k) = (128, 2048);
         for ni in [4, 8] {
             for n in [1, 512] {
-                for positions in [16384, 65536, 131072] {
+                for positions in [4096, 8192, 16384, 65536, 131072] {
                     let counts: Vec<usize> = (positions - n + 1..=positions).collect();
                     let keys = floats(positions * d);
                     let q = floats(n * ni * d);

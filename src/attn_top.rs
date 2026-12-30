@@ -12,6 +12,10 @@ pub(crate) fn top_positions(scores: &[f32], k: usize) -> Vec<u32> {
     if k == 0 {
         return Vec::new();
     }
+    #[cfg(target_arch = "aarch64")]
+    if n >= 384 && n <= u32::MAX as usize {
+        return neon::select(scores, k);
+    }
     let mut keys: Vec<i32> = scores.iter().map(|&x| key(x)).collect();
     #[cfg(target_arch = "x86_64")]
     if n >= 384 && crate::kernels::simd::avx512() {
@@ -48,6 +52,136 @@ fn append(out: &mut Vec<u32>, scores: &[f32], base: usize, cut: i32, mut ties: u
             ties -= 1;
             out.push((base + i) as u32);
         }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use super::{append, key, threshold};
+    use std::arch::aarch64::*;
+
+    // Byte indices to retain the set lanes of each four-bit mask, in order.
+    const LANES: [[u8; 16]; 16] = {
+        let mut table = [[255; 16]; 16];
+        let mut mask = 0;
+        while mask < 16 {
+            let mut lane = 0;
+            let mut dst = 0;
+            while lane < 4 {
+                if mask & (1 << lane) != 0 {
+                    let mut j = 0;
+                    while j < 4 {
+                        table[mask][dst] = (4 * lane + j) as u8;
+                        dst += 1;
+                        j += 1;
+                    }
+                }
+                lane += 1;
+            }
+            mask += 1;
+        }
+        table
+    };
+
+    #[inline(always)]
+    fn ordered(block: &[f32; 4]) -> int32x4_t {
+        // SAFETY: NEON is baseline on aarch64. Four scores, transformed as in key().
+        unsafe {
+            let x = vreinterpretq_s32_f32(vld1q_f32(block.as_ptr()));
+            let sign = vreinterpretq_u32_s32(vshrq_n_s32::<31>(x));
+            veorq_s32(x, vreinterpretq_s32_u32(vshrq_n_u32::<1>(sign)))
+        }
+    }
+
+    #[inline(always)]
+    fn pack(mask: uint32x4_t, x: uint32x4_t) -> (uint32x4_t, usize) {
+        // Each true lane contributes its bit and 16, giving the mask
+        // and the number of selected lanes with one horizontal sum.
+        // SAFETY: NEON. Both tables contain at least 16 bytes.
+        unsafe {
+            let m = vaddvq_u32(vandq_u32(mask, vld1q_u32([17, 18, 20, 24].as_ptr()))) as usize;
+            let lanes = vld1q_u8(LANES[m & 15].as_ptr());
+            let items = vqtbl1q_u8(vreinterpretq_u8_u32(x), lanes);
+            (vreinterpretq_u32_u8(items), m >> 4)
+        }
+    }
+
+    fn cutoff(scores: &[f32], k: usize) -> (i32, usize) {
+        let n = scores.len();
+        let mut keys = Vec::<i32>::with_capacity(n);
+        if n > 2048 && k <= n / 4 {
+            // Aim below the requested score so only a small fraction
+            // of keys need partitioning. A miss costs one extra pass.
+            const S: usize = 129;
+            let mut sample: [i32; S] = std::array::from_fn(|i| key(scores[(2 * i + 1) * n / (2 * S)]));
+            let rank = k * S / n;
+            let pivot = *sample.select_nth_unstable_by(rank + 4 + rank / 2, |a, b| b.cmp(a)).1;
+            let (blocks, rest) = scores.as_chunks::<4>();
+            // SAFETY: NEON. Each block contributes at most four keys,
+            // so there is space for one full store before every block.
+            let mut ties = unsafe {
+                let t = vdupq_n_s32(pivot);
+                let mut eq = vdupq_n_u32(0);
+                for block in blocks {
+                    let x = ordered(block);
+                    let (items, count) = pack(vcgtq_s32(x, t), vreinterpretq_u32_s32(x));
+                    eq = vsubq_u32(eq, vceqq_s32(x, t));
+                    vst1q_u32(keys.spare_capacity_mut().as_mut_ptr().cast(), items);
+                    keys.set_len(keys.len() + count);
+                }
+                vaddvq_u32(eq) as usize
+            };
+            for &s in rest {
+                let x = key(s);
+                if x > pivot {
+                    keys.push(x);
+                } else if x == pivot {
+                    ties += 1;
+                }
+            }
+            if keys.len() >= k {
+                return threshold(&mut keys, k);
+            }
+            if keys.len() + ties >= k {
+                return (pivot, k - keys.len());
+            }
+            keys.clear();
+        }
+        keys.extend(scores.iter().map(|&x| key(x)));
+        threshold(&mut keys, k)
+    }
+
+    pub(super) fn select(scores: &[f32], k: usize) -> Vec<u32> {
+        let (cut, mut ties) = cutoff(scores, k);
+        let (blocks, rest) = scores.as_chunks::<4>();
+        let mut out = Vec::<u32>::with_capacity(k + 4);
+        // SAFETY: NEON. Store four lanes only where four spare slots
+        // remain, making the selected prefix visible to the caller.
+        unsafe {
+            let mut idx = vld1q_u32([0, 1, 2, 3].as_ptr());
+            let t = vdupq_n_s32(cut);
+            for (i, block) in blocks.iter().enumerate() {
+                let x = ordered(block);
+                if ties != 0 && vmaxvq_u32(vceqq_s32(x, t)) != 0 {
+                    for (j, &s) in block.iter().enumerate() {
+                        let v = key(s);
+                        if v > cut || (v == cut && ties != 0) {
+                            out.push((4 * i + j) as u32);
+                            ties -= (v == cut) as usize;
+                        }
+                    }
+                } else {
+                    let (items, count) = pack(vcgtq_s32(x, t), idx);
+                    assert!(out.len() <= k);
+                    vst1q_u32(out.spare_capacity_mut().as_mut_ptr().cast(), items);
+                    out.set_len(out.len() + count);
+                }
+                idx = vaddq_u32(idx, vdupq_n_u32(4));
+            }
+        }
+        append(&mut out, rest, blocks.len() * 4, cut, ties);
+        debug_assert_eq!(out.len(), k);
+        out
     }
 }
 
@@ -203,6 +337,21 @@ pub(crate) fn reference(scores: &[f32], k: usize) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_misleading_sample_still_returns_the_highest_positions() {
+        // The samples near each bucket's midpoint all overestimate
+        // the cutoff. Most retained scores also tie across blocks.
+        for n in 8192..8196 {
+            let mut scores: Vec<f32> = (0..n).map(|i| (i % 7) as f32).collect();
+            for i in 0..129 {
+                scores[(2 * i + 1) * n / 258] = f32::INFINITY;
+            }
+            for k in [128, 129, 130, 2048] {
+                assert_eq!(top_positions(&scores, k), reference(&scores, k));
+            }
+        }
+    }
 
     #[test]
     fn matches_total_order_across_boundaries_and_all_partition_tails() {
