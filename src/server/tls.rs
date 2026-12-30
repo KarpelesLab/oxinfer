@@ -273,6 +273,7 @@ impl Identity {
     }
 
     /// Whether the leaf is for `name` (a DNS name, with a `*.` wildcard matched, or an address).
+    #[cfg(any(feature = "hf", test))]
     pub fn covers(&self, name: &str) -> bool {
         let name = name.to_ascii_lowercase();
         self.names.contains(&name)
@@ -518,11 +519,13 @@ impl Tls {
     }
 
     /// The state directory (None: nothing is kept).
+    #[cfg(feature = "hf")]
     pub(crate) fn dir(&self) -> Option<&Path> {
         self.dir.as_deref()
     }
 
     /// The certificate is the user's own (`tls_cert` / `tls_key`).
+    #[cfg(feature = "hf")]
     pub(crate) fn user_certificate(&self) -> bool {
         self.user
     }
@@ -654,6 +657,7 @@ impl Tls {
 
     /// The certificate of a public authority for `name`, served from now on to clients that ask
     /// for that name (None: no longer).
+    #[cfg(feature = "hf")]
     pub(crate) fn set_trusted(&self, trusted: Option<(String, Identity)>) {
         self.st.write().unwrap_or_else(|e| e.into_inner()).trusted = trusted.map(|(n, i)| (n.to_ascii_lowercase(), Arc::new(i)));
     }
@@ -677,6 +681,7 @@ impl Tls {
     // ---- the certificate authority's challenges ----
 
     /// Answers the HTTP-01 challenge `token` with `key_auth` from now on (None: no longer).
+    #[cfg(feature = "hf")]
     pub(crate) fn set_http01(&self, token: &str, key_auth: Option<&str>) {
         let mut m = lock(&self.http01);
         match key_auth {
@@ -686,6 +691,7 @@ impl Tls {
     }
 
     /// Answers the TLS-ALPN-01 challenge for `name` with `config` from now on (None: no longer).
+    #[cfg(feature = "hf")]
     pub(crate) fn set_alpn01(&self, name: &str, config: Option<Arc<purecrypto::tls::Config>>) {
         let mut m = lock(&self.alpn01);
         match config {
@@ -844,6 +850,7 @@ impl Tls {
 /// of trust: `public_ip`; the address a listener is bound to, when that is a public one; the
 /// one public address other members of the cluster see it at. None: it cannot tell (no
 /// third party is asked).
+#[cfg(feature = "hf")]
 pub(crate) fn public_address(explicit: Option<IpAddr>, listeners: &[Bound], observed: &[IpAddr]) -> Option<IpAddr> {
     if let Some(ip) = explicit {
         return Some(canonical(ip));

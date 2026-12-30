@@ -513,7 +513,7 @@ pub(crate) struct Node {
     /// (an older member, or not measured yet) and they are guessed from its cores.
     pub cpu_rates: Option<[f64; 7]>,
     /// What its downloads from the hub reached, bytes per second (`speed.hub_bps`: the median
-    /// of its last few, [`note_download`]); None: it has measured none (or is an older member).
+    /// of its last few, `note_download`); None: it has measured none (or is an older member).
     pub hub_bps: Option<f64>,
     /// Requests it runs now.
     pub requests: usize,
@@ -1800,6 +1800,7 @@ pub(crate) fn speed_json() -> Value {
 pub(crate) struct HubRates {
     /// Smaller downloads are not counted: the requests that start a fetch (the file list, a
     /// redirect, a TLS handshake each) would weigh more than the bytes.
+    #[cfg(any(feature = "hf", test))]
     pub min_bytes: u64,
     /// The last this many rates are kept (in `speed.json`), and their median published.
     pub keep: usize,
@@ -1808,6 +1809,7 @@ pub(crate) struct HubRates {
 /// 64 MiB: at 10 MB/s, 6.7 s of transfer against well under a second of requests; five
 /// downloads: the median is that of three in the middle, one odd download does not move it.
 pub(crate) const HUB_RATES: HubRates = HubRates {
+    #[cfg(any(feature = "hf", test))]
     min_bytes: 64 << 20,
     keep: 5,
 };
@@ -1846,6 +1848,7 @@ pub(crate) fn set_hub_rates(mut r: Vec<f64>) {
 /// A download from the hub that fetched `bytes` in `secs` (from its start to its last file
 /// whole): counted when it is large enough ([`HubRates::min_bytes`]), kept with the last ones
 /// and written to `speed.json`.
+#[cfg(any(feature = "hf", test))]
 pub(crate) fn note_download(bytes: u64, secs: f64) {
     if bytes < HUB_RATES.min_bytes || !secs.is_finite() || secs <= 0.0 {
         return;
@@ -1868,6 +1871,7 @@ pub(crate) fn hub_bps() -> Option<f64> {
 /// Measures one download as it reports its progress, file by file ([`note_download`] at its
 /// end): the bytes each file grew by (a resumed part, a file already whole, count nothing),
 /// over the time since the meter was made.
+#[cfg(any(feature = "hf", test))]
 pub(crate) struct DownloadMeter {
     start: std::time::Instant,
     /// Per file: the bytes it had when first seen, and now.
@@ -1875,6 +1879,7 @@ pub(crate) struct DownloadMeter {
     done: bool,
 }
 
+#[cfg(any(feature = "hf", test))]
 impl Default for DownloadMeter {
     fn default() -> Self {
         DownloadMeter {
@@ -1885,6 +1890,7 @@ impl Default for DownloadMeter {
     }
 }
 
+#[cfg(any(feature = "hf", test))]
 impl DownloadMeter {
     /// `file` has `done` bytes on disk now.
     pub(crate) fn report(&mut self, file: &str, done: u64) {

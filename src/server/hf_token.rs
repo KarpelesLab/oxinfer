@@ -265,7 +265,7 @@ impl HfToken {
     }
 
     /// For a test: this server's token is the process's from now on.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "hf"))]
     pub fn installs(&self) {
         self.install.store(true, Ordering::Relaxed);
         self.apply(&lock(&self.st));

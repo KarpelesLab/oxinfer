@@ -45,13 +45,11 @@
 mod opencode;
 mod update;
 
-#[cfg(test)]
-pub(crate) use update::test_busy;
-#[cfg(all(test, feature = "update"))]
-pub(crate) use update::test_feed;
 pub use update::{ASKED_RESTART_WAIT, RESTART_ENV, Restart, allow_self_update, restart_asked};
 use update::{Updates, start_update, update_status};
 pub(crate) use update::{busy_reason, can_self_update, published_release, update_now};
+#[cfg(all(test, feature = "update"))]
+pub(crate) use update::{test_busy, test_feed};
 
 use super::keys::Access;
 use super::{Api, ApiError, ApiRequest, ApiResponse, ApiResult, ModelSpec, Output};
@@ -59,7 +57,9 @@ use crate::server::registry::{Stage, detect_path};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(feature = "hf")]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -242,6 +242,7 @@ impl Job {
         !self.cancel.load(Ordering::Relaxed)
     }
 
+    #[cfg(feature = "hf")]
     fn finish(&self, r: anyhow::Result<PathBuf>) {
         let mut s = lock(&self.st);
         s.finished = Some(Instant::now());
@@ -285,6 +286,7 @@ struct LoadJob {
 pub(crate) struct Work {
     jobs: Mutex<Vec<Arc<Job>>>,
     loads: Mutex<Vec<Arc<LoadJob>>>,
+    #[cfg(feature = "hf")]
     next: AtomicU64,
 }
 
@@ -300,6 +302,7 @@ impl Work {
             })
     }
 
+    #[cfg(feature = "hf")]
     fn new_id(&self, prefix: &str) -> String {
         format!("{prefix}{}", self.next.fetch_add(1, Ordering::Relaxed) + 1)
     }

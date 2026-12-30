@@ -199,6 +199,7 @@ struct Request {
     size: Option<(usize, usize)>,
     steps: Option<usize>,
     seed: Option<u64>,
+    #[cfg(feature = "media")]
     ref_image_edge: Option<usize>,
     /// Motion / structure guidance and its still caption
     /// ([`crate::minimax_h3::video::MotionGuidance`]).
@@ -409,6 +410,8 @@ impl Request {
             conditioning.into_iter().enumerate().map(|(i, f)| (f, strength_of(i))).collect();
         let (guidance, still_prompt) = crate::minimax_h3::video::guidance_fields(&|k| crate::minimax_h3::video::json_field(fields.get(k)))
             .map_err(|e| ApiError::bad(format!("{e:#}")))?;
+        #[cfg(not(feature = "media"))]
+        num("ref_image_edge")?;
         Ok(Self {
             model,
             prompt,
@@ -417,6 +420,7 @@ impl Request {
             size,
             steps,
             seed: num("seed")?.map(|v| v as u64),
+            #[cfg(feature = "media")]
             ref_image_edge: num("ref_image_edge")?.map(|v| v as usize),
             guidance,
             still_prompt,
@@ -755,18 +759,22 @@ fn finish(j: &Job, video: crate::minimax_h3::video::Video, format: crate::minima
         s.progress = 95.0;
         s.has_audio = video.audio.as_ref().is_some_and(|a| !a.is_empty());
     });
-    let mut files = Files {
-        wav: video.audio.as_ref().filter(|a| !a.is_empty()).map(|a| a.to_wav()),
-        thumbnail: video.frames.first().map(|f| crate::png::encode_rgb(video.width, video.height, f)),
-        video: None,
-    };
     // Audio alone (LTX-2.5's text to audio): the WAV only.
     #[cfg(feature = "media")]
-    if !video.frames.is_empty() {
-        let f = format;
-        let bytes = crate::minimax_h3::encode::encode_video(&video, f).map_err(ApiError::internal)?;
-        files.video = Some((bytes, f.mime()));
-    }
+    let encoded = if video.frames.is_empty() {
+        None
+    } else {
+        let bytes = crate::minimax_h3::encode::encode_video(&video, format).map_err(ApiError::internal)?;
+        Some((bytes, format.mime()))
+    };
+    let files = Files {
+        wav: video.audio.as_ref().filter(|a| !a.is_empty()).map(|a| a.to_wav()),
+        thumbnail: video.frames.first().map(|f| crate::png::encode_rgb(video.width, video.height, f)),
+        #[cfg(feature = "media")]
+        video: encoded,
+        #[cfg(not(feature = "media"))]
+        video: None,
+    };
     j.set(|s| s.files = files);
     Ok(())
 }

@@ -1437,6 +1437,14 @@ fn download_rates_measured_and_shared() {
     meter.report("a.safetensors", 400_000_000);
     meter.report("b.safetensors", 50_000_000);
     assert_eq!(meter.bytes(), 300_000_000);
+    // A tiny download never affects the rates, even when finished twice.
+    let mut tiny = DownloadMeter::default();
+    tiny.report("config.json", 0);
+    tiny.report("config.json", 1024);
+    let before = hub_bps();
+    tiny.finish();
+    tiny.finish();
+    assert_eq!(hub_bps(), before);
     // The rates kept: the last five, their median published; a small download is not counted.
     set_hub_rates(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
     assert_eq!(hub_bps(), Some(5.0));

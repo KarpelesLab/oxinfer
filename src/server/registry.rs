@@ -753,8 +753,8 @@ impl Registry {
         let spec = ModelSpec::new(id).map_err(|e| ApiError::bad(format!("{e:#}")).param("model"))?;
         let cache = self.cache_dir.as_deref();
         let gb = |b: u64| b as f64 / 1e9;
-        let mut mem = estimate(&spec, cache);
-        if local_path(&spec.source, cache).is_none() {
+        let estimate = estimate(&spec, cache);
+        let mem = if local_path(&spec.source, cache).is_none() {
             #[cfg(not(feature = "hf"))]
             return Ok(());
             #[cfg(feature = "hf")]
@@ -786,9 +786,11 @@ impl Registry {
                         .code("insufficient_storage"));
                     }
                 }
-                mem = mem.max(p.total());
+                estimate.max(p.total())
             }
-        }
+        } else {
+            estimate
+        };
         if let Some(budget) = self.budget
             && mem > budget
         {

@@ -42,6 +42,7 @@ const CONFIG: &str = r#"{
 "#;
 
 /// A GGUF file's header and nothing else: its architecture and trained context.
+#[cfg(feature = "hf")]
 fn gguf_header(arch: &str, context: u32) -> Vec<u8> {
     let mut b = b"GGUF".to_vec();
     b.extend(3u32.to_le_bytes());
@@ -61,6 +62,7 @@ fn gguf_header(arch: &str, context: u32) -> Vec<u8> {
 }
 
 /// The GGUF architectures of the chat families, each with a context of its own for the test.
+#[cfg(feature = "hf")]
 const GGUF_FAMILIES: [(&str, u32); 12] = [
     ("qwen4exp", 1048576),
     ("qwen35moe", 262144),

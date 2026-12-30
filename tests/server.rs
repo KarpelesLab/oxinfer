@@ -204,6 +204,7 @@ fn request_with(addr: SocketAddr, method: &str, path: &str, headers: &[&str], bo
 }
 
 /// A POST of a binary body (`content_type`).
+#[cfg(feature = "media")]
 fn request_bytes(addr: SocketAddr, path: &str, content_type: &str, body: &[u8]) -> (u16, String) {
     let mut s = std::net::TcpStream::connect(addr).unwrap();
     write!(
