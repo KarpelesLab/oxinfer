@@ -658,6 +658,8 @@ unsafe fn q8_dot_rows_tc_avx2<const R: usize, const TC: usize>(
 pub(super) trait RowPair {
     const Q4: bool;
     fn shape(&self) -> (usize, usize);
+    /// Byte streams for read-ahead, one scale byte per eight code bytes.
+    fn streams(&self) -> (*const i8, *const i8);
     /// Requires AVX-512F, AVX-512 BW and F16C. Read blocks `k` and `k + bpr`.
     unsafe fn pair(&self, k: usize, bpr: usize) -> (__m512i, __m512);
 }
@@ -667,6 +669,11 @@ impl RowPair for crate::quant::QMatrix {
 
     fn shape(&self) -> (usize, usize) {
         (self.n_out, self.n_in)
+    }
+
+    #[inline(always)]
+    fn streams(&self) -> (*const i8, *const i8) {
+        (self.q.as_ptr().cast(), self.scales.as_ptr().cast())
     }
 
     #[inline(always)]
@@ -686,6 +693,11 @@ impl RowPair for crate::quant::Q4Matrix {
 
     fn shape(&self) -> (usize, usize) {
         (self.n_out, self.n_in)
+    }
+
+    #[inline(always)]
+    fn streams(&self) -> (*const i8, *const i8) {
+        (self.q.as_ptr().cast(), self.scales.as_ptr().cast())
     }
 
     #[inline(always)]
@@ -753,10 +765,29 @@ unsafe fn native_vnni<const PAIRS: usize, const TC: usize, W: RowPair>(
 ) -> usize {
     let (rows, n) = m.shape();
     let bpr = n / 32;
+    // The 4 or 8 simultaneous row streams can be hard for the
+    // hardware prefetcher to follow. Read ahead in file order,
+    // once per line of codes and once per line of scales.
+    let (codes, scales) = m.streams();
+    let bytes = if W::Q4 { 16 } else { 32 };
+    let step = 2 * PAIRS * bytes;
+    let end = r1 * bpr * bytes;
+    const AHEAD: usize = 16 * 1024;
     while r + 2 * PAIRS <= r1 {
+        let start = r * bpr * bytes;
+        let lead = if end - start >= AHEAD + step * bpr { start + AHEAD } else { start };
         let mut acc = [[_mm512_setzero_ps(); TC]; PAIRS];
         let mut corr = [[_mm512_setzero_ps(); TC]; PAIRS];
         for b in 0..bpr {
+            let at = lead + b * step;
+            // The full tile is inside the task for either lead.
+            _mm_prefetch::<_MM_HINT_T0>(codes.add(at));
+            if step >= 128 {
+                _mm_prefetch::<_MM_HINT_T0>(codes.add(at + 64));
+            }
+            if (b * step).is_multiple_of(512) {
+                _mm_prefetch::<_MM_HINT_T0>(scales.add(at / 8));
+            }
             let mut xv = [_mm512_setzero_si512(); TC];
             let mut bias = [_mm512_setzero_si512(); TC];
             for c in 0..TC {
