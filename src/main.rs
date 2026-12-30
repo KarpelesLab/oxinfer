@@ -3791,6 +3791,15 @@ fn run_qwen(mut args: Args) -> Result<()> {
     let eos = config::load_eos_ids(&args.model);
     let mut files = safetensors::ModelFiles::open(&args.model, !args.mmap)?;
     oxinfer::lamq::configure(&mut files, args.router_mode.as_deref(), args.cold_cache_mb)?;
+    if cfg.is_exp()
+        && files.is_mlx()
+        && let Some(out) = &args.save_quantized
+    {
+        if !args.loras.is_empty() || args.loop_adapter.is_some() || args.mtp_from.is_some() {
+            bail!("--save-quantized: repack the MLX checkpoint without adapters or an external MTP layer");
+        }
+        return save_quantized(&args.model, out, &files, args.quant);
+    }
     let mut model = qwen::QwenModel::load(cfg, &files, args.quant)?;
     if let Some(kv) = args.kv_cache {
         if kv == oxinfer::inkling::KvCache::Q8 && !oxinfer::gpu::kv_fmt_explicit() {

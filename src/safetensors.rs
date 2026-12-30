@@ -1003,7 +1003,12 @@ enum Source {
     },
     /// ModelOpt's separate codes and block scales, interleaved once on disk.
     Nvfp4,
+    Mlx(mlx_save::Part),
 }
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[path = "safetensors_mlx_save.rs"]
+mod mlx_save;
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 impl Planned {
@@ -1013,6 +1018,7 @@ impl Planned {
             "F32" => "F32",
             "F16" => "F16",
             "I8" => "I8",
+            "I64" => "I64",
             "U8" => "U8",
             "F8_E4M3" => "F8_E4M3",
             other => bail!("tensor {name}: dtype {other} not supported by the writer"),
@@ -1348,6 +1354,11 @@ impl ModelFiles {
             interleaved: Mutex::new(Default::default()),
             lamq: None,
         };
+        if let Some(version) = files.metadata("oxinfer_qwen4_mlx")
+            && (version != "1" || !files.is_mlx() || files.metadata("oxinfer_quant") != Some("bf16"))
+        {
+            bail!("unsupported mapped Qwen4 MLX checkpoint metadata");
+        }
         if files.is_mlx() {
             let cfg = crate::fsx::read(&dir.join("config.json"))
                 .ok()
@@ -1455,10 +1466,14 @@ impl ModelFiles {
             };
             // A multimodal MLX release can store language_model.model.* in
             // the weights but key its per-module overrides by model.*.
+            // A saved Qwen4 table uses its canonical shard name, but
+            // the retained MLX config still keys overrides by source path.
+            let source = base.replace(".ngram_embedding.shard_", ".ngram_embedding.shards.");
             let (bits, group) = overrides
                 .get(base)
+                .or_else(|| overrides.get(&source))
                 .or_else(|| {
-                    let module = base.strip_prefix("model.language_model.")?;
+                    let module = source.strip_prefix("model.language_model.")?;
                     overrides.get(&format!("model.{module}"))
                 })
                 .copied()
@@ -2140,7 +2155,7 @@ impl ModelFiles {
             let b = self.raw(t)?;
             let align = match dtype {
                 "F32" => 4,
-                "F16" => 2,
+                "F16" | "BF16" => 2,
                 _ => 1,
             };
             if !(b.as_ptr() as usize).is_multiple_of(align) {
@@ -2172,12 +2187,36 @@ impl ModelFiles {
             let sc = check(&format!("{name}.q4s"), "F16", &[n_out, bpr])?;
             self.touched.lock().unwrap().insert(name.to_string(), Some(QKind::Q4));
             let sc = unsafe { std::slice::from_raw_parts(sc.as_ptr() as *const u16, sc.len() / 2) };
+            let offsets = if self.metadata("oxinfer_qwen4_mlx") == Some("1") {
+                let on = format!("{name}.q4o");
+                let [rows, groups] = self.info(&on).with_context(|| format!("missing {on}"))?.shape[..] else {
+                    bail!("{on}: expected affine offsets");
+                };
+                if rows != n_out
+                    || groups == 0
+                    || n_in == 0
+                    || !n_in.is_multiple_of(groups)
+                    || !(n_in / groups).is_multiple_of(crate::quant::QBLOCK)
+                {
+                    bail!("{on}: invalid affine group count");
+                }
+                let b = check(&on, "BF16", &[rows, groups])?;
+                // SAFETY: checked BF16 shape and alignment, with the same
+                // checkpoint lifetime as the packed data and scales above.
+                let data = unsafe { std::slice::from_raw_parts(b.as_ptr().cast::<u16>(), b.len() / 2) };
+                Some(crate::quant::Offsets {
+                    group: n_in / groups,
+                    v: unsafe { QBuf::borrowed(data) },
+                })
+            } else {
+                None
+            };
             return Ok(Some(Stored::Q4(Q4Matrix {
                 q: unsafe { QBuf::borrowed(q) },
                 scales: unsafe { QBuf::borrowed(sc) },
                 n_out,
                 n_in,
-                offsets: None,
+                offsets,
             })));
         }
         Ok(None)
@@ -2415,10 +2454,12 @@ impl ModelFiles {
         f.write_all(&hjson)?;
         let mut cache: Option<(String, Vec<u8>, Vec<u8>)> = None; // last quantized tensor: (name, q, scales)
         let mut blocks = Vec::new();
+        let mut mlx = mlx_save::Writer::default();
         for o in &layout {
             match &o.src {
                 Source::Pad => f.write_all(&vec![0u8; o.bytes])?,
                 Source::Copy => f.write_all(self.raw(&o.name)?)?,
+                Source::Mlx(part) => mlx.write(self, part, &mut f)?,
                 Source::Nvfp4 => {
                     let src = crate::model::nvfp4_source(self, &o.name, o.shape[0], o.shape[1] * 64)?;
                     // Even the embedding and head use only one scratch buffer.

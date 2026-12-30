@@ -882,6 +882,19 @@ fn nvfp4_with_scale(data: crate::quant::QBuf<u8>, scale: crate::quant::QBuf<f32>
 /// shape `[n_exp, n_out * n_in]`); pre-quantized experts are borrowed views of the stored matrix.
 pub fn load_lin_experts<'a>(files: &'a ModelFiles, full: &str, n_exp: usize, n_out: usize, n_in: usize, q: Quant) -> Result<Vec<Lin<'a>>> {
     files.note_use(full, true, false);
+    if files.metadata("oxinfer_qwen4_mlx") == Some("1") {
+        let name = format!("{full}.q5_1");
+        if let Some(info) = files.info(&name) {
+            if info.dtype != "U8" || !n_in.is_multiple_of(32) || info.shape != [n_exp, n_out, n_in / 32, 24] || info.start == info.end {
+                bail!("{name}: expected Q5_1 experts [{n_exp}, {n_out}, {n_in}]");
+            }
+            let blocks = files.bytes(&name)?;
+            return blocks
+                .chunks(blocks.len() / n_exp)
+                .map(|data| Lin::from_gguf(GgmlType::Q5_1, data, n_out, n_in))
+                .collect();
+        }
+    }
     // (Each expert's rows are whole groups of four when the tensor's are: `n_out` is a multiple
     // of four, so the interleaved tensor is the experts' interleaved matrices one after another.)
     let groups = n_out.is_multiple_of(4);
@@ -905,6 +918,11 @@ pub fn load_lin_experts<'a>(files: &'a ModelFiles, full: &str, n_exp: usize, n_o
     let (rows, bpr) = (n_out, n_in / crate::quant::QBLOCK);
     // SAFETY: the stored matrix borrows `files` for 'a (zero-copy), and so do its per-expert views.
     if let Some(st) = unsafe { files.quantized(full, n_exp, n_out * n_in)? } {
+        if let Stored::Q4(m) = &st
+            && m.offsets.as_ref().is_some_and(|o| !n_in.is_multiple_of(o.group))
+        {
+            bail!("{full}: affine groups cross expert rows");
+        }
         fn view<T: Copy>(s: &[T], e: usize, n: usize) -> crate::quant::QBuf<T> {
             unsafe { crate::quant::QBuf::borrowed(&s[e * n..(e + 1) * n]) }
         }
@@ -921,7 +939,10 @@ pub fn load_lin_experts<'a>(files: &'a ModelFiles, full: &str, n_exp: usize, n_o
                     scales: view(&m.scales, e, rows * bpr),
                     n_out,
                     n_in,
-                    offsets: None,
+                    offsets: m.offsets.as_ref().map(|o| crate::quant::Offsets {
+                        group: o.group,
+                        v: view(&o.v, e, rows * n_in / o.group),
+                    }),
                 }),
             })
             .collect());

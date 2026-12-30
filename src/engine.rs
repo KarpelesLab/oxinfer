@@ -7333,14 +7333,17 @@ pub fn save_quantized(src: &Path, out: &Path, files: &ModelFiles, quant: Quant) 
     // (What the family's load stores its tables as: Nemotron-H keeps them in q8 under q4.)
     let table = crate::nemotron::saved_table_quant(files, quant).unwrap_or_else(|| crate::model::table_quant(quant));
     let nvfp4 = crate::glimmer::is_nvfp4_release(files);
-    let (weights, tables) = if nvfp4 {
+    let qwen4_mlx = files.is_mlx() && files.has("model.language_model.hyper_connection_mixer.hc_norm.weight");
+    let (weights, tables) = if qwen4_mlx {
+        ("bf16", "mlx")
+    } else if nvfp4 {
         ("nvfp4", "nvfp4")
     } else {
         (quant.as_str(), table.as_str())
     };
     let source = src.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     let mut meta = vec![
-        ("format", "pt"),
+        ("format", if qwen4_mlx { "mlx" } else { "pt" }),
         ("oxinfer_quant", weights),
         ("oxinfer_table_quant", tables),
         ("oxinfer_source", source.as_str()),
@@ -7350,7 +7353,10 @@ pub fn save_quantized(src: &Path, out: &Path, files: &ModelFiles, quant: Quant) 
     if let Some(naming) = files.metadata("naming") {
         meta.push(("naming", naming));
     }
-    let written = if nvfp4 {
+    let written = if qwen4_mlx {
+        meta.push(("oxinfer_qwen4_mlx", "1"));
+        files.write_qwen4_mlx(out, &meta)?
+    } else if nvfp4 {
         meta.push(("oxinfer_nvfp4", "ggml"));
         files.write_nvfp4(out, &meta)?
     } else {
@@ -7374,7 +7380,7 @@ pub fn save_quantized(src: &Path, out: &Path, files: &ModelFiles, quant: Quant) 
     }
     eprintln!(
         "[{} weights, tables {}; copied {}; {:.1}s]",
-        weights,
+        if qwen4_mlx { "BF16 dense and Q4/Q5 expert" } else { weights },
         tables,
         copied.join(", "),
         t0.elapsed().as_secs_f64()
