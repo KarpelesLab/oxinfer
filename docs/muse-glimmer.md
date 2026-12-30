@@ -494,6 +494,37 @@ A prompt of 8992 tokens with a fact in its middle is answered correctly in 12.4 
 34.6 s (NVFP4, on the precise prompt plan at the time); asked again it gives the same token
 ids from the cache in 3.1 s and 3.6 s.
 
+### NVFP4 on an x86-64 CPU (December 30)
+
+The loader now repacks the E2M1 codes two at a time and shares each large
+matrix across the CPU pool. On CPUs with AVX-512 BW and VNNI, the decoder
+unpacks four NVFP4 blocks at once. It adds 32 to each weight for the
+unsigned dot products and subtracts 32 times each group's activation sum
+before converting to float. Each block's four products still add in order.
+The prompt GEMM uses the same unpacker, with no bias. AVX2 alone also has
+a specialized unpacker and dequantizer.
+
+`meta-models/Muse-Glimmer-1.5-30B-NVFP4`, Threadripper 9970X, eight
+physical cores on one CCD, `ci` profile without default features.
+`parity_bench MODEL device=cpu threads=8 pp=2,16,64 tg=16 reps=3 lookup=0
+draft=none mmap=1`, two rounds in opposite build order. Each throughput
+number is the median of three warm passes in tokens/s. Load time runs
+from process start through `Engine::load`. The machine was busy (load
+averages 47–70) and the file cache varied between runs.
+
+| Measurement | Before (`cbcd9139`) | With both changes |
+|---|---:|---:|
+| Load, seconds | 20.90 / 23.55 | 17.16 / 17.90 |
+| Prompt, 2 tokens | 2.4 / 2.4 | 2.1 / 3.1 |
+| Prompt, 16 tokens | 6.6 / 6.6 | 7.5 / 7.1 |
+| Prompt, 64 tokens | 14.0 / 14.3 | 15.9 / 14.6 |
+| Decode, 16 tokens | 0.8 / 1.0 | 1.4 / 1.6 |
+
+The two-token result moved in both directions. On the same weights,
+`glimmer_check --logits` compared 24 single-token steps and two passes
+of 32 tokens, saving every eighth position. All 2,222,528 logits matched
+the previous build bit for bit.
+
 ### The DGX Spark again (December 28)
 
 `12ab1a2a`, the Spark at 192.168.0.51, one process at a time, with everything since the tables
