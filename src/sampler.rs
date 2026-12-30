@@ -73,13 +73,13 @@ impl TokenFilter for NoRepeatNgram {
             f.mask(logits);
         }
         let banned = self.banned();
-        // At least one token stays.
-        let left = logits
-            .iter()
-            .enumerate()
-            .filter(|&(i, &l)| l > f32::NEG_INFINITY && !banned.contains(&(i as u32)))
-            .count();
-        if left > 0 {
+        // At least one token stays. Usually the first unmasked logit suffices.
+        if !banned.is_empty()
+            && logits
+                .iter()
+                .enumerate()
+                .any(|(i, &l)| l > f32::NEG_INFINITY && !banned.contains(&(i as u32)))
+        {
             for &t in banned {
                 if let Some(l) = logits.get_mut(t as usize) {
                     *l = f32::NEG_INFINITY;
@@ -130,6 +130,7 @@ impl TokenLogprob {
         let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let sum: f64 = logits.iter().map(|&l| ((l - max) as f64).exp()).sum();
         let lz = max as f64 + sum.ln();
+        let top_n = top_n.min(logits.len());
         let mut top: Vec<(u32, f32)> = Vec::with_capacity(top_n + 1);
         if top_n > 0 {
             for (i, &l) in logits.iter().enumerate() {
@@ -617,6 +618,51 @@ fn rank_cmp(logits: &[f32], a: u32, b: u32) -> std::cmp::Ordering {
     key(b).total_cmp(&key(a)).then(a.cmp(&b))
 }
 
+/// The top k tokens (unsorted). Keep only a small working set for the usual k of
+/// a few dozen. Once it fills, its kth logit rules out entire blocks of later
+/// tokens. Ties lose on token ID. NaNs rank as -inf, and +0 can still beat -0.
+fn top_tokens(logits: &[f32], k: usize) -> Vec<u32> {
+    let start = (2 * k + 32).min(logits.len());
+    let mut idx = Vec::with_capacity(start);
+    let prune = |idx: &mut Vec<u32>| {
+        idx.select_nth_unstable_by(k - 1, |&a, &b| rank_cmp(logits, a, b));
+        idx.truncate(k);
+        let v = logits[idx[k - 1] as usize];
+        if v.is_nan() {
+            f32::NEG_INFINITY
+        } else if v.to_bits() == (-0.0f32).to_bits() {
+            -f32::MIN_POSITIVE
+        } else {
+            v
+        }
+    };
+    idx.extend(0..start as u32);
+    let mut floor = prune(&mut idx);
+    if start < logits.len() {
+        crate::kernels::wide(
+            #[inline(always)]
+            || {
+                for (block, c) in logits[start..].chunks(32).enumerate() {
+                    if c.iter().fold(false, |any, &l| any | (l > floor)) {
+                        for (j, &l) in c.iter().enumerate() {
+                            if l > floor {
+                                idx.push((start + 32 * block + j) as u32);
+                                if idx.len() == start {
+                                    floor = prune(&mut idx);
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        );
+        if idx.len() > k {
+            prune(&mut idx);
+        }
+    }
+    idx
+}
+
 /// The candidates of a draw with top-k, top-p or min-p cuts, in rank order (decreasing logit,
 /// then increasing token id: [`rank_cmp`]), with their weights `exp((l - max) * inv_t)`, how
 /// many survive the cuts and the sum of their weights:
@@ -639,20 +685,8 @@ pub(crate) fn cut_candidates(
     let n = logits.len();
     let kk = if top_k == 0 { n } else { top_k.min(n) };
     let cmp = |a: &u32, b: &u32| rank_cmp(logits, *a, *b);
-    let max = logits[argmax(logits) as usize];
-    let weight = |i: u32| {
-        let l = logits[i as usize];
-        if l > f32::NEG_INFINITY && max > f32::NEG_INFINITY {
-            crate::kernels::fast_exp((l - max) * inv_t)
-        } else {
-            0.0
-        }
-    };
-    let (mut idx, total_w): (Vec<u32>, f32) = if kk < n {
-        let mut idx: Vec<u32> = (0..n as u32).collect();
-        idx.select_nth_unstable_by(kk - 1, cmp);
-        idx.truncate(kk);
-        (idx, 0.0)
+    let (mut idx, full, total_w): (Vec<u32>, Vec<f32>, f32) = if kk < n {
+        (top_tokens(logits, kk), Vec::new(), 0.0)
     } else {
         // Without top-k, top-p's set is a share of the whole vocabulary's weight W: tokens of
         // weight below (1 - top_p) W / 2n together weigh less than half of what top-p leaves
@@ -666,13 +700,26 @@ pub(crate) fn cut_candidates(
         let idx = (0..n as u32)
             .filter(|&i| w[i as usize] >= tau && !(masked && w[i as usize] <= 0.0))
             .collect();
-        (idx, total as f32)
+        (idx, w, total as f32)
     };
     if idx.is_empty() {
         idx.push(argmax(logits));
     }
     idx.sort_unstable_by(cmp);
-    let w: Vec<f32> = idx.iter().map(|&i| weight(i)).collect();
+    let max = logits[idx[0] as usize];
+    let w: Vec<f32> = idx
+        .iter()
+        .map(|&i| {
+            let l = logits[i as usize];
+            if kk == n {
+                full[i as usize]
+            } else if l > f32::NEG_INFINITY && max > f32::NEG_INFINITY {
+                crate::kernels::fast_exp((l - max) * inv_t)
+            } else {
+                0.0
+            }
+        })
+        .collect();
     let p = prefix_sums(&w);
     let mut m = idx.len();
     if top_p < 1.0 {
@@ -790,20 +837,20 @@ fn full_weights(logits: &[f32], inv_t: f32) -> (Vec<f32>, f64) {
     if max == f32::NEG_INFINITY || max.is_nan() {
         return (w, total);
     }
-    for (wc, lc) in w.chunks_mut(1024).zip(logits.chunks(1024)) {
-        let mut s = 0f32;
-        for (o, &l) in wc.iter_mut().zip(lc) {
-            // (fast_exp clamps: -inf and NaN by hand.)
-            let e = if l > f32::NEG_INFINITY {
-                crate::kernels::fast_exp((l - max) * inv_t)
-            } else {
-                0.0
-            };
-            *o = e;
-            s += e;
-        }
-        total += s as f64;
-    }
+    crate::kernels::wide(
+        #[inline(always)]
+        || {
+            for (wc, lc) in w.chunks_mut(1024).zip(logits.chunks(1024)) {
+                for (o, &l) in wc.iter_mut().zip(lc) {
+                    // (fast_exp clamps: -inf and NaN by hand.)
+                    let e = crate::kernels::fast_exp((l - max) * inv_t);
+                    *o = if l > f32::NEG_INFINITY { e } else { 0.0 };
+                }
+                // Keep the same order of addition as the scalar loop.
+                total += wc.iter().fold(0f32, |a, &x| a + x) as f64;
+            }
+        },
+    );
     (w, total)
 }
 
@@ -987,6 +1034,66 @@ mod tests {
         g.accept(5);
         assert_eq!(g.banned(), &[6]);
         assert!(g.fork().complete());
+    }
+
+    #[test]
+    fn bounded_top_k_matches_full_ranking() {
+        let mut seed = 191u32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed
+        };
+        for n in [2, 34, 57, 65, 81, 1024, 4097] {
+            for row in [
+                (0..n).map(|i| i as f32).collect::<Vec<_>>(),
+                (0..n).map(|i| -(i as f32)).collect(),
+                (0..n).map(|_| f32::from_bits(random())).collect(),
+                (0..n).map(|_| (random() % 17) as f32).collect(),
+                (0..n).map(|i| if i < n / 2 { -0.0 } else { 0.0 }).collect(),
+                (0..n)
+                    .map(|i| [f32::NEG_INFINITY, f32::NAN, f32::INFINITY, -0., 0.][i % 5])
+                    .collect(),
+                (0..n).map(|i| if i == n - 1 { -2. } else { f32::NAN }).collect(),
+            ] {
+                let cmp = |a: &u32, b: &u32| rank_cmp(&row, *a, *b);
+                let mut all = (0..row.len() as u32).collect::<Vec<_>>();
+                all.sort_unstable_by(cmp);
+                for k in [1, 2, 20, 40, 256, n / 3, n - 1] {
+                    if k > 0 && k < n {
+                        let mut top = top_tokens(&row, k);
+                        top.sort_unstable_by(cmp);
+                        assert_eq!(top, all[..k], "{n} logits, top {k}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn full_weights_match_the_scalar_sums() {
+        let mut row: Vec<_> = (0..16389).map(|i| ((i * 5137) % 8191) as f32 / 219.0 - 37.0).collect();
+        for i in (0..row.len()).step_by(13) {
+            row[i] = if i % 2 == 0 { f32::NAN } else { f32::NEG_INFINITY };
+        }
+        let max = row[argmax(&row) as usize];
+        for inv_t in [0.1, 1.0, 1.234, 10.0] {
+            let (w, total) = full_weights(&row, inv_t);
+            let mut sum = 0f64;
+            for (lc, wc) in row.chunks(1024).zip(w.chunks(1024)) {
+                let mut block = 0f32;
+                for (&l, &e) in lc.iter().zip(wc) {
+                    let v = if l > f32::NEG_INFINITY {
+                        crate::kernels::fast_exp((l - max) * inv_t)
+                    } else {
+                        0.0
+                    };
+                    assert_eq!(e.to_bits(), v.to_bits());
+                    block += v;
+                }
+                sum += block as f64;
+            }
+            assert_eq!(sum.to_bits(), total.to_bits());
+        }
     }
 
     /// Cut draws: top-k, then top-p over the top-k set's weight, then min-p against the most
