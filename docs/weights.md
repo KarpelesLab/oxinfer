@@ -330,6 +330,36 @@ The two builds produced identical IDs on the benchmark corpus with added
 multilingual and special-token text. Every ID also matched on reverse lookup
 and on decoding with and without special tokens.
 
+### Tokenizer load and decode on the host (December 30)
+
+Native Tekken loading reads ranks and token bytes directly from the JSON.
+The tiktoken readers resolve each pair of IDs while finding the splits.
+Dense vocabularies keep all reverse-lookup text in one string, and ByteLevel
+decoding writes a single byte buffer across token boundaries.
+
+On a shared Threadripper 9970X on Linux, these are medians of eight fresh
+processes per build, alternating build order (`ci` profile, default features,
+warm files). Load covers `engine::load_tokenizer`, including reading the
+GGUF header where applicable. RSS is the process's resident memory after
+load. Decode converts the IDs of 1,157,520 bytes of Rust source back to
+text with `Tokenizer::decode`. No weight loading or generation is included.
+
+| Tokenizer | Load before | Load after | RSS before | RSS after | Decode before | Decode after |
+|---|---:|---:|---:|---:|---:|---:|
+| NemoChonk Nano 95B Tekken | 1,045 ms | 640 ms | 245 MiB | 68 MiB | 33.3 ms | 10.8 ms |
+| Qwen4-35B-A3B GSQ-RCO IQ2_S GGUF | 384 ms | 337 ms | 104 MiB | 85 MiB | 40.7 ms | 9.9 ms |
+| Nemotron-Labs-Cascade-3-30B-A3B | 369 ms | 284 ms | 58 MiB | 48 MiB | 33.4 ms | 9.7 ms |
+| Muse-Glimmer-1.5-30B NVFP4 | 576 ms | 545 ms | 72 MiB | 62 MiB | 31.1 ms | 10.2 ms |
+
+On these four models, Qwen3-4B, Qwen3.8-27B and OmniCoder-9B both builds
+agreed on the entire vocabulary, decoding every ID with and without special
+tokens, and encoding `src/gguf.rs` and `tools/bench/corpus.txt`.
+
+Tekken splits numbers into groups of three from the right. Its regex now
+scans a run once and reuses the endpoint for each following group. In an
+isolated regex benchmark on the same host, splitting 20,000 consecutive
+digits took 0.38 ms instead of 333 ms (median of eight pairs).
+
 ### Repeated pieces in long prompts
 
 For deterministic BPE with at least 64 pieces, the encoder reuses the

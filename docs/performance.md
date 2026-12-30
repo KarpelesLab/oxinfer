@@ -761,6 +761,40 @@ at 1 / 2 / 4 / 8 requests of UD-Q4_K_M over 300 tokens (13.6 / 21.0 / 37.7 / 63.
 rows that day), every reply the one its request gets alone; UD-Q3_K_XL 16.0 / 29.8 / 51.8 /
 88.1 (15.5 / 19.0 / 34.3 / 59.3).
 
+## Idle sessions on the host (December 30)
+
+Each model's sessions now share a tokenizer and build one token trie on
+the first constrained request. They still have separate conversations,
+model state and schema caches. In a CPU pool of eight sessions, sharing
+the tokenizer alone cut pool creation on Qwen3-4B Instruct 2507 Q3_K_M
+from 285 ms to 0.063 ms and process RSS from 331 to 89 MiB. On OmniCoder-9B
+Q4_K_M the change was 619 to 97 ms and 1,003 to 546 MiB.
+
+Large host recurrent states now use demand-zero pages where available.
+Idle sessions reserve virtual address space and the OS supplies physical
+pages on first use. CUDA's pinned allocator still takes priority when
+available. Active sessions still need room for their full state.
+
+Both columns below already share the tokenizer. Times cover `EnginePool::new`
+after loading one engine. RSS is the whole process just after creating
+the pool, including the resident parts of the mapped weights. The runs
+used a shared Threadripper 9970X on Linux, `ci` builds with default features,
+CPU, mmap, eight sessions, no draft or prompt cache. Each number is the
+median of eight fresh processes per build, alternating their order.
+
+| Model | Pool before | Demand-zero | RSS before | RSS after |
+|---|---:|---:|---:|---:|
+| Qwen3.8-27B GSQ-RCO IQ2_XS | 309 ms | 13.7 ms | 1,365 MiB | 210 MiB |
+| Qwen4-35B-A3B GSQ-RCO IQ2_S with Q8_0 n-gram table | 172 ms | 7.95 ms | 830 MiB | 350 MiB |
+| Nemotron-Labs-Cascade-3-30B-A3B BF16 | 97.9 ms | 4.41 ms | 516 MiB | 148 MiB |
+| OmniCoder-9B Q4_K_M | 106 ms | 5.20 ms | 545 MiB | 160 MiB |
+
+First use can absorb some of the saved time. From creating one session
+through logits for a six-token prompt, the median over six pairs with
+eight CPU threads was 1,001 to 1,048 ms on Qwen3.8 and 605 to 561 ms on
+OmniCoder. Load varied substantially. On both models every logit matched
+bit for bit for the prompt and four subsequent greedy steps.
+
 ## Reply text on the host (December 21)
 
 The text a reply streams (`TextStream::delta`) was the decoding of the whole reply again at
