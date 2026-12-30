@@ -590,13 +590,7 @@ fn mv_op(
         return None;
     }
     let (code, data, sc, rb) = weight(bd, w, n_out, n_in)?;
-    let ks = match n_out {
-        0..=512 => 8,
-        513..=2048 => 4,
-        2049..=4096 => 2,
-        _ => 1,
-    }
-    .min((n_in / 256).max(1));
+    let ks = crate::lamq::matvec_groups(n_out, n_in);
     let l = lora.unwrap_or(MvLora {
         u: 0,
         bt: 0,

@@ -1365,3 +1365,18 @@ fn device_cache_options_are_per_pack_and_independent_of_host_budget() {
     drop((a, b));
     let _ = std::fs::remove_dir_all(base);
 }
+
+#[test]
+fn packed_matvec_assigns_complete_rows_to_each_block() {
+    assert_eq!(matvec_groups(128, 768), 2);
+    assert_eq!(matvec_groups(128, 1536), 4);
+    assert_eq!(matvec_groups(128, 2048), 8);
+    assert_eq!(matvec_groups(8192, 2048), 1);
+    for n in [128, 512, 640, 2048, 3072, 4096, 8192] {
+        for k in (32..=4096).step_by(32) {
+            let groups = matvec_groups(n, k);
+            assert_eq!(8 % groups, 0, "{n} by {k}");
+            assert!(groups <= (k / 256).max(1));
+        }
+    }
+}

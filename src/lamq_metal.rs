@@ -2219,13 +2219,7 @@ fn mv_op_f(
     };
     // SIMD-groups a row (enough threadgroups for short matrices, a group of 8 weights a lane at
     // least) and rows a SIMD-group (tall matrices: fewer threadgroups, each staging its input).
-    let ks = match n_out {
-        0..=512 => 8,
-        513..=2048 => 4,
-        2049..=4096 => 2,
-        _ => 1,
-    }
-    .min((n_in / 256).max(1));
+    let ks = crate::lamq::matvec_groups(n_out, n_in);
     let nr = if n_out >= 8192 && n_in >= 1024 { 2 } else { 1 };
     #[repr(C)]
     struct Mvp {

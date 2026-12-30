@@ -60,6 +60,31 @@ mod x86;
 #[path = "lamq_slots.rs"]
 pub(crate) mod slots;
 
+/// Warps (CUDA) or SIMD groups (Metal) on one output row. The block
+/// contains eight groups, so they must divide evenly. A partial row
+/// would also be computed by the next block. Keep at least one stripe
+/// of 32 lanes times eight weights per group where possible.
+#[cfg(any(
+    test,
+    all(
+        feature = "gpu",
+        any(
+            all(any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"),
+            not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))
+        )
+    )
+))]
+pub(crate) fn matvec_groups(n_out: usize, n_in: usize) -> usize {
+    let limit = match n_out {
+        0..=512 => 8,
+        513..=2048 => 4,
+        2049..=4096 => 2,
+        _ => 1,
+    };
+    let stripes = (n_in / 256).clamp(1, limit);
+    1 << stripes.ilog2()
+}
+
 /// The file that marks a packed checkpoint.
 pub const MANIFEST: &str = "manifest.json";
 
