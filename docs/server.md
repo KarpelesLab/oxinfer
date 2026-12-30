@@ -51,7 +51,7 @@ img = client.images.generate(model="sd", prompt="a lighthouse at dusk", size="51
 | `POST /v1/messages`, `/v1/messages/count_tokens` | chat | Anthropic's Messages API (Claude Code, the `anthropic` SDKs): see [below](#anthropic-messages-api) |
 | `POST /v1/tokenize`, `POST /v1/detokenize` | chat | [Inspect the tokenizer](#tokenization) for raw text, a chat prompt or token IDs |
 | `POST /v1/completions` | chat | raw continuations and fill-in-the-middle with `suffix`, `prompt` as text, texts or token ids, `echo`, `stop`, `stream` |
-| `POST /v1/rerank` | chat | [Rank documents](#document-reranking) for a query with Qwen3-Reranker |
+| `POST /v1/rerank` | rerank | [Rank documents](#document-reranking) for a query with Qwen3-Reranker |
 | `POST /v1/embeddings` | embedding | `encoding_format` float / base64, `dimensions` (Matryoshka); `prompt_name` (extension) |
 | `POST /v1/perturbations` | chat (CellGemma) | CellGemma's predicted expression response of a control cell to a perturbation: `decoder`, `perturbation` / `drug` / `knockdown`, `control` (a sample cell or a cell given in full), `temperature`, `top_k`, `top_p`, `seed`, `max_tokens`, `text` (decode a given output), `top`, `vectors`: see [CellGemma](cellgemma.md#server-library-c-api) |
 | `POST /v1/systemone` | chat (Clef-2) | the Jev / SystemOne decision request: `state`, `questions` (`choice`, `score`, `noul`), `images` / `videos` as URLs; the response's `answers` per question and `usage`: see [Clef-2](clef.md) |
@@ -139,15 +139,30 @@ The server accepts 1 to 128 documents. Each full pair must fit `max_length` (def
 8192 tokens or the model's context if smaller). An overlong pair fails the request.
 Set `instruction` (CLI `--rank-instruction`) to describe a retrieval task other than web
 search. For Rust callers, see `Engine::rerank` and `oxinfer::rerank::RerankOptions`.
-Use the original model folder with its `modules.json` and tokenizer. The server loads
-it as a chat model and selects its scoring head for this endpoint.
+Use the original model folder with its `modules.json` and tokenizer. The server
+identifies a Qwen3 checkpoint with a LogitScore module as `kind=rerank`. Its
+`/v1/models` entry advertises `["rerank"]` even before loading. Objects are
+scored on their `text` field. If supplied, `rank_fields` must be `["text"]`.
+
+In the local web interface, open **Tools → Rerank**. Pick the model, enter a query
+and paste one passage per line. **Top results** limits how many scores are shown.
+**Tools → Embed** compares embeddings by cosine similarity and takes an embedding model.
 
 The engine reuses the common token prefix within a request and scores identical pairs
 once. With a plain BF16 output head it reads only the two answer rows. As with other
 prompt passes, changing the batch shape can slightly change rounding. On the 0.6B
 checkpoint, 14 English and Japanese pairs across four queries ranked in the same order
 as Transformers in float32. The maximum absolute score difference was under 0.000002
-on CPU and 0.0005 on an RTX 5080 and a DGX Spark.
+on CPU, 0.0005 on an RTX 5080 and a DGX Spark, and 0.00064 on an M3 Ultra.
+
+To check the scores, ordering and token counts with the same local weights, run
+the following after a release build. The first command uses PyTorch and
+Transformers 5 on CPU. The second needs only Python and the saved scores.
+
+```sh
+python3 tools/rerank_check.py ./Qwen3-Reranker-0.6B --save reference.json
+python3 tools/rerank_check.py ./Qwen3-Reranker-0.6B --reference reference.json --device cuda
+```
 
 For eight distinct short documents (702 tokens total), the following are median
 request times in milliseconds in two runs per version, in alternating order. The
@@ -596,7 +611,7 @@ Errors have OpenAI's shape (`{"error": {"message", "type", "param", "code"}}`) a
 (`model_not_available`) or an unknown endpoint, 405, 413 over the body limit, 500 when
 loading or running fails, 507 when a model named on request does not fit on the disk or in memory. The paths also work without `/v1`.
 
-The kind of each model (chat, embedding, image, transcription, speech, video, isolation, ocr) comes from its files
+The kind of each model (chat, rerank, embedding, image, transcription, speech, video, isolation, depth, ocr) comes from its files
 (fetching only the small configuration files of a repo id that is not in the cache yet), or the
 `kind` option. Models load on their first request, or all at start with `--preload`. A chat
 model runs up to `--parallel` requests at once (default 4, see [Concurrent
@@ -3108,7 +3123,7 @@ of the loader for the other kinds (Whisper `encoder` / `decoder` precision, Orph
 
 | Key | Meaning |
 |---|---|
-| `kind` | `chat`, `embedding`, `image`, `transcription`, `speech`, `video`, `isolation` or `ocr` (default: detected). An Orpheus checkpoint is detected as `speech` (a GGUF file by the `orpheus` in its name) and answers chat requests with a 400 that says so; `kind=chat` serves its Llama as a text model on the chat endpoints instead (checked with the Q4_K_M GGUF). A GGUF repository is named with its file, `org/name:QUANT`: without it the model's requests fail with the list of the repository's GGUF files |
+| `kind` | `chat`, `rerank`, `embedding`, `image`, `transcription`, `speech`, `video`, `isolation`, `depth` or `ocr` (default: detected). An Orpheus checkpoint is detected as `speech` (a GGUF file by the `orpheus` in its name) and answers chat requests with a 400 that says so; `kind=chat` serves its Llama as a text model on the chat endpoints instead (checked with the Q4_K_M GGUF). A GGUF repository is named with its file, `org/name:QUANT`: without it the model's requests fail with the list of the repository's GGUF files |
 | `system` | system prompt when a request has none (default none; `default` for the CLI's prompt with the local date, weekday and time zone, the same all day; a conversation keeps the one of its first turn) |
 | `think` | thinking by default (`1`); requests override it |
 | `reasoning_effort` | the reasoning budget when a request sets none, for the models whose prompt says it: DeepSeek V4.1 a number from 1 to 100, `low`, `high` or `max`; DeepSeek V4 `max` |
