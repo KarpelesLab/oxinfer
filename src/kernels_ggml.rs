@@ -1460,14 +1460,27 @@ unsafe fn iq4xs<const TC: usize>(row: *const u8, n_in: usize, x: &Act) -> [f32; 
     finish(acc)
 }
 
-/// Q8_0: blocks of 32 int8 with an f16 scale, four blocks per step.
+/// Four sub-blocks of doubled E2M1 values in ggml's NVFP4 element order.
+#[inline(always)]
+unsafe fn nvfp4_unpack(b: *const u8) -> [int8x16_t; 4] {
+    let kv = vld1q_s8(KVALUES_MXFP4.as_ptr());
+    let m4 = vdupq_n_u8(0x0F);
+    let (u0, u1) = (vld1q_u8(b.add(4)), vld1q_u8(b.add(20)));
+    let (l0, h0) = (vandq_u8(u0, m4), vshrq_n_u8::<4>(u0));
+    let (l1, h1) = (vandq_u8(u1, m4), vshrq_n_u8::<4>(u1));
+    [
+        vqtbl1q_s8(kv, vcombine_u8(vget_low_u8(l0), vget_low_u8(h0))),
+        vqtbl1q_s8(kv, vcombine_u8(vget_high_u8(l0), vget_high_u8(h0))),
+        vqtbl1q_s8(kv, vcombine_u8(vget_low_u8(l1), vget_low_u8(h1))),
+        vqtbl1q_s8(kv, vcombine_u8(vget_high_u8(l1), vget_high_u8(h1))),
+    ]
+}
+
 /// NVFP4 in ggml's blocks of 64 (four unsigned E4M3 scales, then per 16 values 8 bytes whose low
 /// nibbles are elements 0..8 and high nibbles 8..16): E2M1 codes through MXFP4's doubled table,
 /// halved scales. Without the tensor-wide factor, which the caller applies.
 unsafe fn nvfp4<const TC: usize>(row: *const u8, n_in: usize, x: &Act) -> [f32; TC] {
     let lut = super::ue4m3_half_table();
-    let kv = vld1q_s8(KVALUES_MXFP4.as_ptr());
-    let m4 = vdupq_n_u8(0x0F);
     let zero = vdupq_n_s32(0);
     let bpr = n_in / 32;
     let mut acc = [vdupq_n_f32(0.0); TC];
@@ -1480,15 +1493,7 @@ unsafe fn nvfp4<const TC: usize>(row: *const u8, n_in: usize, x: &Act) -> [f32; 
             lut[*b.add(3) as usize],
         ];
         let dv = vld1q_f32(d.as_ptr());
-        let (u0, u1) = (vld1q_u8(b.add(4)), vld1q_u8(b.add(20)));
-        let (l0, h0) = (vandq_u8(u0, m4), vshrq_n_u8::<4>(u0));
-        let (l1, h1) = (vandq_u8(u1, m4), vshrq_n_u8::<4>(u1));
-        let w = [
-            vqtbl1q_s8(kv, vcombine_u8(vget_low_u8(l0), vget_low_u8(h0))),
-            vqtbl1q_s8(kv, vcombine_u8(vget_high_u8(l0), vget_high_u8(h0))),
-            vqtbl1q_s8(kv, vcombine_u8(vget_low_u8(l1), vget_low_u8(h1))),
-            vqtbl1q_s8(kv, vcombine_u8(vget_high_u8(l1), vget_high_u8(h1))),
-        ];
+        let w = nvfp4_unpack(b);
         for c in 0..TC {
             let xq = x.q.add(c * n_in + 64 * blk);
             let a0 = sdot(zero, w[0], vld1q_s8(xq));
@@ -3250,6 +3255,21 @@ pub(super) unsafe fn unpack_row_i8(kind: GgmlType, row: *const u8, n_in: usize, 
     }
 }
 
+/// The 32 unsigned nibble codes at `p`, optionally extended by the 32 bits stored
+/// immediately before them. Keep the original codes for exact affine expansion.
+#[inline(always)]
+unsafe fn nibble32(p: *const u8, five: bool) -> (uint8x16_t, uint8x16_t) {
+    let v = vld1q_u8(p);
+    let (mut lo, mut hi) = (vandq_u8(v, vdupq_n_u8(0x0F)), vshrq_n_u8::<4>(v));
+    if five {
+        let (h0, h1) = sign_masks(rd32(p.sub(4)));
+        let b16 = vdupq_n_u8(16);
+        lo = vorrq_u8(lo, vandq_u8(h0, b16));
+        hi = vorrq_u8(hi, vandq_u8(h1, b16));
+    }
+    (lo, hi)
+}
+
 /// [`unpack_row_i8`] for the blocks-of-32 nibble formats (`K` as in `q32`), nibbles centered.
 unsafe fn b32_i8<const K: u8>(row: *const u8, n_in: usize, q: *mut i8, ds: *mut f32, mn: *mut f32) {
     let (tsz, qs) = match K {
@@ -3263,7 +3283,6 @@ unsafe fn b32_i8<const K: u8>(row: *const u8, n_in: usize, q: *mut i8, ds: *mut 
     let has_min = K == Q4_1 || K == Q5_1;
     let five = K == Q5_0 || K == Q5_1;
     let qoff: i8 = if five { 16 } else { 8 };
-    let m4 = vdupq_n_u8(0x0F);
     let kv = vld1q_s8(if K == MXFP4 {
         KVALUES_MXFP4.as_ptr()
     } else {
@@ -3271,14 +3290,7 @@ unsafe fn b32_i8<const K: u8>(row: *const u8, n_in: usize, q: *mut i8, ds: *mut 
     });
     for b in 0..n_in / 32 {
         let p = row.add(b * tsz);
-        let v = vld1q_u8(p.add(qs));
-        let (mut lo, mut hi) = (vandq_u8(v, m4), vshrq_n_u8::<4>(v));
-        if five {
-            let (h0, h1) = sign_masks(rd32(p.add(qs - 4)));
-            let b16 = vdupq_n_u8(16);
-            lo = vorrq_u8(lo, vandq_u8(h0, b16));
-            hi = vorrq_u8(hi, vandq_u8(h1, b16));
-        }
+        let (lo, hi) = nibble32(p.add(qs), five);
         let (lo, hi) = if table {
             (vqtbl1q_s8(kv, lo), vqtbl1q_s8(kv, hi))
         } else {
@@ -3339,7 +3351,10 @@ pub(super) unsafe fn dequant_row(kind: GgmlType, row: *const u8, n: usize, out: 
         GgmlType::IQ1_S => deq_sb16::<Iq1S>(row, n, out),
         GgmlType::IQ1_M => deq_sb16::<Iq1M>(row, n, out),
         GgmlType::IQ4_XS => deq_iq4xs(row, n, out),
-        GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::IQ4_NL => deq_b32(kind, row, n, out),
+        GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::IQ4_NL | GgmlType::MXFP4 => deq_b32(kind, row, n, out),
+        GgmlType::Q4_1 => deq_affine32::<false>(row, n, out),
+        GgmlType::Q5_1 => deq_affine32::<true>(row, n, out),
+        GgmlType::NVFP4 => deq_nvfp4(row, n, out),
         _ => return false,
     }
     true
@@ -3385,7 +3400,7 @@ pub(super) unsafe fn dequant_group_x4(kind: GgmlType, g: *const u8, n: usize, ou
     true
 }
 
-/// Q8_0, Q4_0, Q5_0 and IQ4_NL: `q * d` per block of 32, as ggml computes it (one f32 product
+/// Q8_0, Q4_0, Q5_0, IQ4_NL and MXFP4: `q * d` per block of 32, as ggml computes it (one f32 product
 /// of the centered integer or table value).
 unsafe fn deq_b32(kind: GgmlType, row: *const u8, n: usize, out: *mut f32) {
     let mut q = [0i8; 32];
@@ -3398,10 +3413,46 @@ unsafe fn deq_b32(kind: GgmlType, row: *const u8, n: usize, out: *mut f32) {
             GgmlType::Q8_0 => unpack_row_i8(kind, p, 32, q.as_mut_ptr(), &mut d, &mut m, std::ptr::null_mut()),
             GgmlType::Q4_0 => b32_i8::<Q4_0>(p, 32, q.as_mut_ptr(), &mut d, &mut m),
             GgmlType::Q5_0 => b32_i8::<Q5_0>(p, 32, q.as_mut_ptr(), &mut d, &mut m),
+            GgmlType::MXFP4 => b32_i8::<MXFP4>(p, 32, q.as_mut_ptr(), &mut d, &mut m),
             _ => b32_i8::<IQ4_NL>(p, 32, q.as_mut_ptr(), &mut d, &mut m),
         }
         st16(out.add(32 * b), vld1q_s8(q.as_ptr()), d);
         st16(out.add(32 * b + 16), vld1q_s8(q.as_ptr().add(16)), d);
+    }
+}
+
+/// Q4_1 and Q5_1 use the stored bias directly. Centering and adjusting the bias
+/// (as for an integer dot) can round away the low bits of a small bias.
+unsafe fn deq_affine32<const FIVE: bool>(row: *const u8, n: usize, out: *mut f32) {
+    let size = if FIVE { 24 } else { 20 };
+    for b in 0..n / 32 {
+        let p = row.add(b * size);
+        let (lo, hi) = nibble32(p.add(size - 16), FIVE);
+        let (d, m) = (f16p(p), f16p(p.add(2)));
+        let o = out.add(32 * b);
+        st16_affine(o, lo, d, m);
+        st16_affine(o.add(16), hi, d, m);
+    }
+}
+
+/// Stores `q * d + m` for small unsigned codes. The product of a half scale and a
+/// five-bit code is exact in f32, so the fused operation preserves both roundings.
+#[inline(always)]
+unsafe fn st16_affine(o: *mut f32, q: uint8x16_t, d: f32, m: f32) {
+    let (a, b) = u8x8_to_f32(vget_low_u8(q));
+    let (c, e) = u8x8_to_f32(vget_high_u8(q));
+    for (i, v) in [a, b, c, e].into_iter().enumerate() {
+        vst1q_f32(o.add(4 * i), vfmaq_n_f32(vdupq_n_f32(m), v, d));
+    }
+}
+
+unsafe fn deq_nvfp4(row: *const u8, n: usize, out: *mut f32) {
+    let lut = super::ue4m3_half_table();
+    for b in 0..n / 64 {
+        let p = row.add(36 * b);
+        for (i, v) in nvfp4_unpack(p).into_iter().enumerate() {
+            st16(out.add(64 * b + 16 * i), v, lut[*p.add(i) as usize]);
+        }
     }
 }
 
@@ -3596,6 +3647,41 @@ unsafe fn deq_iq4xs(row: *const u8, n: usize, out: *mut f32) {
 mod tests {
     use super::*;
     use crate::ggml::random_blocks;
+
+    fn check_expansion(kind: GgmlType, src: &[u8]) {
+        let n = src.len() / kind.type_size() * kind.block_size();
+        let mut expected = vec![123f32; n + 2];
+        let mut got = expected.clone();
+        crate::ggml::dequantize_row(kind, src, &mut expected[1..n + 1]);
+        assert!(unsafe { dequant_row(kind, src.as_ptr(), n, got.as_mut_ptr().add(1)) });
+        for (i, (x, y)) in got.into_iter().zip(expected).enumerate() {
+            assert_eq!(x.to_bits(), y.to_bits(), "{kind} at {i} of {n}: {x} vs {y}");
+        }
+    }
+
+    #[test]
+    fn expansion_preserves_affine_biases_fp4_scales_and_tails() {
+        let mut seed = 77;
+        for kind in [GgmlType::Q4_1, GgmlType::Q5_1, GgmlType::MXFP4, GgmlType::NVFP4] {
+            for blocks in [1, 3, 7, 8, 16, 256] {
+                let mut src = random_blocks(kind, blocks, &mut seed);
+                check_expansion(kind, &src);
+                for (i, b) in src.chunks_exact_mut(kind.type_size()).enumerate() {
+                    match kind {
+                        GgmlType::Q4_1 | GgmlType::Q5_1 => {
+                            // Include code zero with a large scale and a subnormal bias.
+                            b[..4].copy_from_slice(if i % 2 == 0 { &[0, 0x78, 1, 0] } else { &[0, 0x80, 0, 0x80] });
+                            b[4] = 0;
+                            b[kind.type_size() - 16] = 0;
+                        }
+                        GgmlType::MXFP4 => b[0] = i as u8,
+                        _ => b[..4].copy_from_slice(&[i as u8; 4]),
+                    }
+                }
+                check_expansion(kind, &src);
+            }
+        }
+    }
 
     /// The Q2_K, Q4_K and Q5_K kernels on per-256 activations (plain rows of 1-3 tokens, the
     /// interleaved Q4_K groups, the multi-token column groups) against the scalar definition in f64:
