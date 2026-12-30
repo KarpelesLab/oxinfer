@@ -701,7 +701,7 @@ fn f16at(b: &[u8], i: usize) -> f32 {
 /// Half the value of an E8M0 scale byte, `2^(e - 128)` (ggml's `GGML_E8M0_TO_FP32_HALF`; the
 /// MXFP4 values are stored doubled).
 #[inline(always)]
-pub(crate) fn e8m0_half(e: u8) -> f32 {
+pub(crate) const fn e8m0_half(e: u8) -> f32 {
     if e < 2 {
         f32::from_bits(0x0020_0000 << e)
     } else {
