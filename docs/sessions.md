@@ -737,11 +737,14 @@ changed, and no chat format reads the clock itself. What follows:
   forwards (`X-Oxinfer-Conversation-Time`, read on forwarded requests only): a machine that
   never saw the conversation dates it so, and gives the prompt the first machine would have.
 
-For formats that render the whole conversation, `POST /v1/messages/count_tokens` uses the
+For formats that render the whole conversation, `POST /v1/messages/count_tokens` and
+`POST /v1/responses/input_tokens` use the
 date the model's session pool remembers for a continuation. Counting a first turn uses
 today's date and leaves any earlier conversation with the same opening untouched. A count
 takes no session and saves no date. If the pool has no record of the conversation, the
-server uses the forwarded start time when available, then its own clock.
+server uses the forwarded start time when available, then its own clock. The frontend
+sends that time on follow-up counts, even if a different worker runs the count. A count
+can use an existing route without changing where the next generation goes.
 
 The engine extends the request's key with the reply text. This avoids copying
 attachments and hashing all the messages again. The keys in existing

@@ -2201,45 +2201,58 @@ fn fnv(h: &mut u64, bytes: &[u8]) {
     *h = h.wrapping_mul(0x100000001b3);
 }
 
-fn chat_history(req: &ApiRequest, path: &str) -> Option<Value> {
-    let body: Value = serde_json::from_slice(&req.body).ok()?;
-    if path == "/v1/responses" {
-        let messages = super::openai::responses::history(&body).ok()?;
-        Some(json!({"messages":messages}))
-    } else {
-        Some(body)
-    }
+/// A count may use a conversation's date and choice of machine. It must not
+/// start a conversation or claim to have built the prompt cache there.
+fn counting(path: &str) -> bool {
+    matches!(path, "/v1/messages/count_tokens" | "/v1/responses/input_tokens")
 }
 
-/// What tells a conversation from the others across its requests: the name its client gives it
-/// (`X-Session-Id`), else how it starts (the system prompt and the first message, which every
-/// later request of the conversation repeats).
-fn conversation_key(req: &ApiRequest, path: &str, model: &str) -> Option<u64> {
+/// Derive the routing key and whether this is a continuation from a single
+/// history. Explicit session names also route requests without a history.
+fn conversation(req: &ApiRequest, path: &str, model: &str) -> (Option<u64>, Option<bool>) {
     let mut h = 0xcbf29ce484222325u64;
     fnv(&mut h, model.as_bytes());
-    if let Some(name) = learn::session_name(req.session.as_deref()) {
+    let named = learn::session_name(req.session.as_deref()).map(|name| {
         fnv(&mut h, b"session");
         fnv(&mut h, name.as_bytes());
-        return Some(h);
+        h
+    });
+    let responses = matches!(path, "/v1/responses" | "/v1/responses/input_tokens");
+    if !(responses || matches!(path, "/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens")) {
+        return (named, None);
     }
-    if !matches!(path, "/v1/chat/completions" | "/v1/messages" | "/v1/responses") {
-        return None;
+    let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
+        return (named, None);
+    };
+    let converted;
+    let messages = if responses {
+        let Ok(items) = super::openai::responses::history(&body) else {
+            return (named, None);
+        };
+        converted = items;
+        &converted
+    } else if let Some(items) = body["messages"].as_array() {
+        items
+    } else {
+        return (named, None);
+    };
+    let continued = messages
+        .iter()
+        .any(|m| matches!(m["role"].as_str(), Some("assistant" | "tool" | "function")));
+    if named.is_some() || messages.is_empty() {
+        return (named, Some(continued));
     }
-    let v = chat_history(req, path)?;
-    let messages = v.get("messages")?.as_array()?;
-    if let Some(sys) = v.get("system") {
+    // The system prompt and the first non-system message are repeated on later turns.
+    if !responses && let Some(sys) = body.get("system") {
         fnv(&mut h, sys.to_string().as_bytes());
     }
-    // Up to the first message that is not the system's.
-    let mut any = false;
     for m in messages {
         fnv(&mut h, m.to_string().as_bytes());
-        any = true;
-        if !matches!(m.get("role").and_then(Value::as_str), Some("system" | "developer")) {
+        if !matches!(m["role"].as_str(), Some("system" | "developer")) {
             break;
         }
     }
-    any.then_some(h)
+    (Some(h), Some(continued))
 }
 
 impl Peers {
@@ -2531,17 +2544,25 @@ impl Peers {
         })
     }
 
-    /// When the chat request's conversation (`key`) started: `now` for a request at its first
-    /// turn (no reply among its messages: a new conversation, whose date is today's), which
-    /// is remembered for its later turns; None for a conversation whose first turn this
-    /// server did not see (the machine that runs it dates it by what it knows itself).
-    fn started(&self, key: u64, req: &ApiRequest, path: &str, now: i64) -> Option<i64> {
-        if !matches!(path, "/v1/chat/completions" | "/v1/messages" | "/v1/responses") {
-            return None;
+    /// The first turn dates a conversation. A count only consults a
+    /// known date on a continuation, even when the opening matches.
+    fn route_conversation(&self, req: &ApiRequest, path: &str, model: &str, now: i64) -> (Option<u64>, Option<i64>) {
+        let (key, continued) = conversation(req, path, model);
+        let (Some(k), Some(continued)) = (key, continued) else {
+            return (key, None);
+        };
+        if counting(path) {
+            let known = if continued {
+                lock(&self.routes).started.get(&k).map(|v| v.0)
+            } else {
+                None
+            };
+            return (key, known);
         }
-        let v = chat_history(req, path)?;
-        let replied = |m: &Value| matches!(m.get("role").and_then(Value::as_str), Some("assistant" | "tool" | "function"));
-        let continued = v.get("messages")?.as_array()?.iter().any(replied);
+        (key, self.started(k, continued, now))
+    }
+
+    fn started(&self, key: u64, continued: bool, now: i64) -> Option<i64> {
         let mut r = lock(&self.routes);
         r.tick += 1;
         let tick = r.tick;
@@ -2629,8 +2650,7 @@ impl Peers {
                 first: Default::default(),
             });
         }
-        let key = conversation_key(req, path, &model);
-        let started = key.and_then(|k| self.started(k, req, path, api.opts.prompt_clock.now()));
+        let (key, started) = self.route_conversation(req, path, &model, api.opts.prompt_clock.now());
         // One request at a time from here to its count on the machine chosen.
         let _one = lock(&self.planning);
         // A loaded model with a free session first (class 0), then one to load (1), then one
@@ -2760,6 +2780,7 @@ impl Peers {
             }
         }
         let order: Vec<usize> = cands.into_iter().map(|c| c.at).collect();
+        let key = key.filter(|_| !counting(path));
         let first = order.first().map(|&at| self.guard(key, at, &model));
         Some(Plan {
             order,
@@ -2898,7 +2919,7 @@ impl Peers {
             auto: true,
             user,
             hops: 0,
-            started: None,
+            started: self.route_conversation(req, path, model, api.opts.prompt_clock.now()).1,
             first: Default::default(),
         })
     }
@@ -3073,7 +3094,7 @@ impl Peers {
             nodes.push(n);
         }
         let kind = kind.or_else(|| match activity::kind_of(path) {
-            Some("chat" | "completion") => Some("chat".to_string()),
+            Some("chat" | "completion" | "count_tokens") => Some("chat".to_string()),
             k => k.map(str::to_string),
         });
         let mut about = place::Model::new(model, kind.as_deref(), &[], need, need, true);
@@ -4177,18 +4198,51 @@ mod tests {
     }
 
     #[test]
+    fn conversation_counts_only_read_a_continuations_date() {
+        let peers = Peers::new(&Default::default()).unwrap();
+        for (path, count, opening, next) in [
+            (
+                "/v1/messages",
+                "/v1/messages/count_tokens",
+                json!({"system":"s","messages":[{"role":"user","content":"hi"}]}),
+                json!({"system":"s","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"},{"role":"user","content":"hi"}]}),
+            ),
+            (
+                "/v1/responses",
+                "/v1/responses/input_tokens",
+                json!({"instructions":"s","input":"hi"}),
+                json!({"instructions":"s","input":[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"},{"role":"user","content":"hi"}]}),
+            ),
+        ] {
+            let route = |p, v: &Value, now| peers.route_conversation(&ApiRequest::post_json(p, &v.to_string()), p, "m", now);
+            assert_eq!(route(count, &opening, 10).1, None);
+            assert_eq!(route(count, &next, 11).1, None);
+            let (key, start) = route(path, &opening, 20);
+            assert!(key.is_some());
+            assert_eq!(start, Some(20));
+            let tick = lock(&peers.routes).tick;
+            assert_eq!(route(count, &opening, 30), (key, None));
+            assert_eq!(route(count, &next, 40), (key, Some(20)));
+            assert_eq!(lock(&peers.routes).tick, tick);
+            assert_eq!(route(path, &next, 50), (key, Some(20)));
+            assert_eq!(route(path, &opening, 60), (key, Some(60)));
+            assert_eq!(route(count, &next, 70), (key, Some(60)));
+        }
+    }
+
+    #[test]
     fn conversation_keys() {
         let chat = |body: &str, session: Option<&str>| {
             let mut r = ApiRequest::post_json("/v1/chat/completions", body);
             r.session = session.map(str::to_string);
-            conversation_key(&r, "/v1/chat/completions", "m")
+            conversation(&r, "/v1/chat/completions", "m").0
         };
         let first = r#"{"model":"m","messages":[{"role":"system","content":"s"},{"role":"user","content":"a"}]}"#;
         let later = r#"{"model":"m","messages":[{"role":"system","content":"s"},{"role":"user","content":"a"},{"role":"assistant","content":"b"},{"role":"user","content":"c"}]}"#;
         let other = r#"{"model":"m","messages":[{"role":"system","content":"s"},{"role":"user","content":"z"}]}"#;
         let responses = |body: &str| {
             let path = "/v1/responses";
-            conversation_key(&ApiRequest::post_json(path, body), path, "m")
+            conversation(&ApiRequest::post_json(path, body), path, "m").0
         };
         let opening = responses(r#"{"instructions":"s","input":"a"}"#);
         let followup = responses(
@@ -4204,6 +4258,6 @@ mod tests {
         assert_eq!(chat(first, Some("ses_1")), chat(other, Some("ses_1")));
         assert_ne!(chat(first, Some("ses_1")), chat(first, Some("ses_2")));
         let r = ApiRequest::post_json("/v1/embeddings", r#"{"model":"m","input":"x"}"#);
-        assert_eq!(conversation_key(&r, "/v1/embeddings", "m"), None);
+        assert_eq!(conversation(&r, "/v1/embeddings", "m").0, None);
     }
 }
