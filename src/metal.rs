@@ -3001,7 +3001,6 @@ type Msg0 = unsafe extern "C" fn(Id, Sel) -> Id;
 type Msg1 = unsafe extern "C" fn(Id, Sel, Id) -> Id;
 type MsgU = unsafe extern "C" fn(Id, Sel) -> u64;
 type MsgPtr = unsafe extern "C" fn(Id, Sel) -> *mut c_void;
-type MsgNewLib = unsafe extern "C" fn(Id, Sel, Id, Id, *mut Id) -> Id;
 type MsgNewPipe = unsafe extern "C" fn(Id, Sel, Id, *mut Id) -> Id;
 type MsgNewBufNoCopy = unsafe extern "C" fn(Id, Sel, *mut c_void, usize, usize, Id) -> Id;
 type MsgNewBufBytes = unsafe extern "C" fn(Id, Sel, *const c_void, usize, usize) -> Id;

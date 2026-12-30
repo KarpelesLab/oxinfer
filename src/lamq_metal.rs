@@ -26,7 +26,7 @@
 //! the iOS Simulator, copied up and back).
 
 use super::decode::{FastEnc, Fns};
-use super::{Id, IntoInnerUnsafe, MetalBackend, Msg0, MsgNewBufLen, MsgNewLib, MsgU, MsgVoid};
+use super::{Id, MetalBackend, Msg0, MsgNewBufLen, MsgU, MsgVoid};
 use crate::ggml::GgmlType;
 use crate::gpu::WeightRef;
 use crate::gpu::decode::{DecodePlan, Ew, Graph, LinMode, Op, Slot, Step, View};
@@ -64,65 +64,53 @@ struct Pipes {
 unsafe impl Send for Pipes {}
 unsafe impl Sync for Pipes {}
 
-fn pipes(be: &MetalBackend) -> Option<&'static Pipes> {
+fn pipes(be: &'static MetalBackend) -> Option<&'static Pipes> {
     static P: std::sync::OnceLock<Option<Pipes>> = std::sync::OnceLock::new();
     P.get_or_init(|| compile(be)).as_ref()
 }
 
-fn compile(be: &MetalBackend) -> Option<Pipes> {
+fn compile(be: &'static MetalBackend) -> Option<Pipes> {
     let o = &be.o;
-    let get_class: unsafe extern "C" fn(*const std::ffi::c_char) -> Id = unsafe { o.objc.get(c"objc_getClass") }.ok()?.into_inner_unsafe();
-    let msg_str: unsafe extern "C" fn(Id, super::Sel, *const std::ffi::c_char) -> Id = o.msg_send();
-    let msg0: Msg0 = o.msg_send();
-    let ns = |s: &std::ffi::CStr| unsafe { msg_str(get_class(c"NSString".as_ptr()), o.sel(c"stringWithUTF8String:"), s.as_ptr()) };
-    let new_lib: MsgNewLib = o.msg_send();
-    let make = |text: &str| -> Option<Id> {
-        let src = std::ffi::CString::new(text).ok()?;
-        let mut err: Id = std::ptr::null_mut();
-        let lib = unsafe {
-            new_lib(
-                be.device,
-                o.sel(c"newLibraryWithSource:options:error:"),
-                ns(&src),
-                std::ptr::null_mut(),
-                &mut err,
-            )
-        };
-        if lib.is_null() {
-            if !err.is_null() {
-                let text = unsafe { o.nsstring_to_string(msg0(err, o.sel(c"localizedDescription"))) };
-                eprintln!("[LookAtMyQuant metal kernels: {text}]");
-            }
+    let lib = match super::libcache::library(o, be.device, SRC, false) {
+        Ok(lib) => lib,
+        Err(text) => {
+            eprintln!("[LookAtMyQuant metal kernels: {text}]");
             return None;
         }
-        Some(lib)
     };
-    let lib = make(SRC)?;
-    let pipe = |name: &std::ffi::CStr| -> Option<Id> {
-        let narrow = |sg: usize| make(&super::guard::narrow_src(SRC, sg));
-        super::guard::kernel_pipeline(o, be.device, &be.guard, lib, &name.to_string_lossy(), &narrow).ok()
+    // Drop the library on every exit and any pipelines built before a
+    // failure. The process-wide table keeps the completed set.
+    let mut pending = Owned::new(be);
+    pending.take(lib);
+    let narrow = |sg: usize| super::libcache::library(o, be.device, &super::guard::narrow_src(SRC, sg), false).ok();
+    let mut pipe = |name: &str| {
+        super::guard::kernel_pipeline(o, be.device, &be.guard, lib, name, &narrow)
+            .ok()
+            .map(|p| pending.take(p))
     };
-    Some(Pipes {
-        mv: pipe(c"lq_mv")?,
-        mv2: pipe(c"lq_mv2")?,
-        mvt: [pipe(c"lq_mvt1")?, pipe(c"lq_mvt2")?, pipe(c"lq_mvt4")?, pipe(c"lq_mvt8")?],
-        fold: pipe(c"lq_fold")?,
-        route: pipe(c"lq_route")?,
-        xnv: pipe(c"lq_xnv")?,
-        xgu: pipe(c"lq_xgu")?,
-        xmid: pipe(c"lq_xmid")?,
-        xdn: pipe(c"lq_xdn")?,
-        xunf: pipe(c"lq_xunf")?,
-        xsum: pipe(c"lq_xsum")?,
-        hca: pipe(c"lq_hca")?,
-        hcb: pipe(c"lq_hcb")?,
-        hca1: pipe(c"lq_hca1")?,
-        hca2: pipe(c"lq_hca2")?,
-        pgemm: pipe(c"lq_pgemm")?,
-        pnv_fold: pipe(c"lq_pnv_fold")?,
-        pnv: pipe(c"lq_pnv")?,
-        pcomb: pipe(c"lq_pcomb")?,
-    })
+    let pipes = Pipes {
+        mv: pipe("lq_mv")?,
+        mv2: pipe("lq_mv2")?,
+        mvt: [pipe("lq_mvt1")?, pipe("lq_mvt2")?, pipe("lq_mvt4")?, pipe("lq_mvt8")?],
+        fold: pipe("lq_fold")?,
+        route: pipe("lq_route")?,
+        xnv: pipe("lq_xnv")?,
+        xgu: pipe("lq_xgu")?,
+        xmid: pipe("lq_xmid")?,
+        xdn: pipe("lq_xdn")?,
+        xunf: pipe("lq_xunf")?,
+        xsum: pipe("lq_xsum")?,
+        hca: pipe("lq_hca")?,
+        hcb: pipe("lq_hcb")?,
+        hca1: pipe("lq_hca1")?,
+        hca2: pipe("lq_hca2")?,
+        pgemm: pipe("lq_pgemm")?,
+        pnv_fold: pipe("lq_pnv_fold")?,
+        pnv: pipe("lq_pnv")?,
+        pcomb: pipe("lq_pcomb")?,
+    };
+    pending.ids.truncate(1);
+    Some(pipes)
 }
 
 /// Where a kernel argument lives.
