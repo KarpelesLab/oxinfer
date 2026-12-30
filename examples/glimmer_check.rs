@@ -11,7 +11,7 @@
 //! glimmer_check --logits MODEL IDS_FILE OUT.bin [--chunk N] [--cpu] [--lora FILE[:SCALE]]...
 //! glimmer_check --ppl MODEL TEXT_FILE N_CTX N_CHUNKS [--chunk N] [--cpu] [--lora FILE[:SCALE]]... [--ids-out FILE]
 //! glimmer_check --kl A.bin B.bin
-//! glimmer_check --rows MODEL [STEPS] [ROWS,...] [CTX] [--cpu] [--serial] [--stream]
+//! glimmer_check --rows MODEL [STEPS] [ROWS,...] [CTX] [--cpu] [--serial] [--stream] [--check-rows]
 //! ```
 //!
 //! MODEL: a release folder, a GGUF file or a hub id. Prints, for the prefill (in chunks of N
@@ -400,25 +400,30 @@ fn chat(mut args: impl Iterator<Item = String>) -> Result<()> {
     Ok(())
 }
 
-/// `--rows MODEL [STEPS] [ROWS,...] [CTX] [--cpu] [--serial] [--stream]`: batched decode steps (`TextLm::forward_batch`, the
+/// `--rows MODEL [STEPS] [ROWS,...] [CTX] [--cpu] [--serial] [--stream] [--check-rows]`: batched decode steps (`TextLm::forward_batch`, the
 /// server's concurrent requests) of 1, 2, 4 and 8 sessions of CTX tokens (default 137):
 /// milliseconds a step, the median of STEPS (default 32) after two, and whether the first
 /// session's logits are those of the same steps run alone (bit for bit).
 /// Use `--cpu` to keep the whole model on the host and `--serial` to time one
 /// request at a time with the same inputs and number of active sessions.
 /// With `--stream`, evict host layers after use and count the units read.
+/// For Gemma or Glimmer, `--check-rows` compares every logit of every
+/// session to independent steps. Time and read counts then include cache
+/// effects from the extra passes, so benchmark without this flag.
 fn rows(mut args: impl Iterator<Item = String>) -> Result<()> {
     let model = args
         .next()
-        .context("--rows MODEL [STEPS] [ROWS,...] [CTX] [--cpu] [--serial] [--stream]")?;
+        .context("--rows MODEL [STEPS] [ROWS,...] [CTX] [--cpu] [--serial] [--stream] [--check-rows]")?;
     let mut pref = oxinfer::platform::DevicePref::Auto;
     let mut serial = false;
+    let mut check = false;
     let mut stream = false;
     let mut positional = Vec::new();
     for arg in args {
         match arg.as_str() {
             "--cpu" => pref = oxinfer::platform::DevicePref::Cpu,
             "--serial" => serial = true,
+            "--check-rows" => check = true,
             "--stream" => stream = true,
             _ if arg.starts_with("--") => anyhow::bail!("unknown --rows option {arg}"),
             _ => positional.push(arg),
@@ -475,6 +480,7 @@ fn rows(mut args: impl Iterator<Item = String>) -> Result<()> {
         let mut times = Vec::with_capacity(steps);
         let mut same = 0;
         let mut before = None;
+        let mut reference = check.then(|| sess.clone());
         for (step, al) in alone.iter().enumerate() {
             if step == 2 {
                 before = reader.as_ref().map(|r| r.stats());
@@ -490,8 +496,21 @@ fn rows(mut args: impl Iterator<Item = String>) -> Result<()> {
             if step >= 2 {
                 times.push(dt);
             }
+            if let Some(refs) = &mut reference {
+                for (i, (s, &tok)) in refs.iter_mut().zip(&toks).enumerate() {
+                    let want = TextLm::forward(&m, s, &[tok]);
+                    anyhow::ensure!(
+                        ls[i] == want,
+                        "{b} sessions, step {step}, row {i}: logits differ from solo decoding"
+                    );
+                }
+            }
             same += (ls[0] == *al) as usize;
             toks = ls.iter().map(|l| oxinfer::sampler::argmax(l)).collect();
+        }
+        if check {
+            println!("{b} sessions: all {} rows match solo logits", b * (steps + 2));
+            continue;
         }
         if let (Some(reader), Some(before)) = (&reader, before) {
             let delta = reader.stats() - before;
