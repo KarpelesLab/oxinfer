@@ -4,7 +4,7 @@
 // expanded to pick a variant, read the note and set it up. The best variant for this machine is
 // preselected (one in use or downloaded, else the server's `family_pick`).
 import { computed, reactive, ref, watch } from 'vue';
-import { store, catalogFamilies, catalogFit, catalogVersion, recommendedVariant, fmtParams, fmtGb } from '../lib/native.js';
+import { store, catalogGroup, catalogFamilies, catalogFit, catalogVersion, recommendedVariant, fmtParams, fmtGb } from '../lib/native.js';
 
 const props = defineProps({
   catalog: { type: Object, default: null },
@@ -91,24 +91,6 @@ watch(
   { immediate: true },
 );
 
-function groupOf(m) {
-  if (m.capabilities.includes('rerank')) return 'rerank';
-  switch (m.kind) {
-    case 'chat':
-      return m.capabilities.includes('image-input') || m.capabilities.includes('video-input') ? 'vision' : 'chat';
-    case 'speech-to-text':
-      return 'stt';
-    case 'text-to-speech':
-      return 'tts';
-    case 'embedding':
-    case 'image':
-    case 'video':
-      return m.kind;
-    default:
-      return 'other';
-  }
-}
-
 const loadedSources = computed(() => new Set((store.status?.models || []).filter((m) => m.loaded || ['queued', 'waiting', 'downloading', 'loading'].includes(m.state)).map((m) => m.source)));
 const downloadingSpecs = computed(() => new Set((store.status?.downloads || []).filter((d) => d.status === 'planning' || d.status === 'downloading').map((d) => d.model)));
 
@@ -123,13 +105,12 @@ function stateOf(m) {
 }
 
 const families = computed(() =>
-  catalogFamilies(props.catalog?.models).map((f) => {
+  catalogFamilies(props.catalog?.models, group.value).map((f) => {
     const caps = new Set(f.members.flatMap((m) => m.capabilities));
     const fits = f.members.map((m) => catalogFit(m, budget.value));
     const hay = [f.name, ...f.members.flatMap((m) => [m.model, m.packaging || '', m.derivative || '', m.note, ...m.capabilities])].join('\n').toLowerCase();
     return {
       ...f,
-      group: groupOf(f.pick),
       caps,
       hay,
       // Fits when one of its variants fits (on the GPU or in memory).
@@ -149,10 +130,12 @@ function current(f) {
 
 const counts = computed(() => {
   const c = { all: 0 };
-  for (const f of families.value) {
-    if (fitsOnly.value && !f.fits) continue;
+  // A family with both text and vision editions appears under both kinds.
+  for (const f of catalogFamilies(props.catalog?.models)) {
+    const members = fitsOnly.value ? f.members.filter((m) => catalogFit(m, budget.value).rank <= 1) : f.members;
+    if (!members.length) continue;
     c.all++;
-    c[f.group] = (c[f.group] || 0) + 1;
+    for (const kind of new Set(members.map(catalogGroup))) c[kind] = (c[kind] || 0) + 1;
   }
   return c;
 });
@@ -164,7 +147,6 @@ const capChoices = computed(() => {
   const seen = new Map();
   let n = 0;
   for (const f of families.value) {
-    if (group.value !== 'all' && f.group !== group.value) continue;
     n++;
     for (const c of f.caps) if (CAP_LABEL[c]) seen.set(c, (seen.get(c) || 0) + 1);
   }
@@ -172,7 +154,7 @@ const capChoices = computed(() => {
 });
 // (A kind without an ability picked drops it.)
 watch(group, () => {
-  const keep = caps.value.filter((c) => families.value.some((f) => (group.value === 'all' || f.group === group.value) && f.caps.has(c)));
+  const keep = caps.value.filter((c) => families.value.some((f) => f.caps.has(c)));
   if (keep.length !== caps.value.length) caps.value = keep;
 });
 
@@ -185,7 +167,7 @@ const matching = computed(() => {
   const q = query.value.trim().toLowerCase();
   const words = q ? q.split(/\s+/) : [];
   return families.value
-    .filter((f) => (group.value === 'all' || f.group === group.value) && caps.value.every((c) => f.caps.has(c)) && words.every((w) => f.hay.includes(w)))
+    .filter((f) => caps.value.every((c) => f.caps.has(c)) && words.every((w) => f.hay.includes(w)))
     .map((f) => (q ? { ...f, match: catalogVersion(f, q) } : f));
 });
 const hidden = computed(() => (fitsOnly.value ? matching.value.filter((f) => !f.fits).length : 0));
@@ -215,7 +197,8 @@ function toggle(f) {
 const KIND_CAP = { embedding: 'embeddings', image: 'text-to-image', 'speech-to-text': 'speech-to-text', 'text-to-speech': 'text-to-speech', video: 'text-to-video', depth: 'depth-estimation', ocr: 'ocr', audio: 'voice-isolation' };
 function rowCaps(f) {
   const m = current(f);
-  return m.capabilities.filter((c) => CAP_LABEL[c] && c !== f.group && c !== KIND_CAP[m.kind] && !(c === 'image-input' && f.group === 'vision'));
+  const kind = catalogGroup(m);
+  return m.capabilities.filter((c) => CAP_LABEL[c] && c !== kind && c !== KIND_CAP[m.kind] && !(c === 'image-input' && kind === 'vision'));
 }
 
 function speedText(m) {
@@ -340,7 +323,7 @@ function clearFilters() {
             </span>
           </th>
           <td class="kind-cell" data-label="Kind">
-            <span class="kind">{{ KIND_LABEL[f.group === 'other' ? current(f).kind : f.group] || current(f).kind }}</span>
+            <span class="kind">{{ KIND_LABEL[catalogGroup(current(f))] || KIND_LABEL[current(f).kind] || current(f).kind }}</span>
             <span v-for="c in rowCaps(f)" :key="c" class="cap">{{ CAP_LABEL[c] }}</span>
           </td>
           <td class="num-col" data-label="Parameters">

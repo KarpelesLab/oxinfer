@@ -280,14 +280,33 @@ export function loadLine(m) {
 
 // ---- the catalog (GET /api/web/catalog) ---------------------------------------------------------
 
+export function catalogGroup(m) {
+  if (m.capabilities.includes('rerank')) return 'rerank';
+  switch (m.kind) {
+    case 'chat':
+      return m.capabilities.includes('image-input') || m.capabilities.includes('video-input') ? 'vision' : 'chat';
+    case 'speech-to-text':
+      return 'stt';
+    case 'text-to-speech':
+      return 'tts';
+    case 'embedding':
+    case 'image':
+    case 'video':
+      return m.kind;
+    default:
+      return 'other';
+  }
+}
+
 /// The catalog's entries by family (`family`, `family_name`: the server groups the packagings
 /// of one model, its quantizations, formats and derivatives such as uncensored builds), in
 /// catalog order. Each family: `{ id, name, members, packagings, derivatives, pick }`, `pick`
 /// the entry the server proposes for this machine (`family_pick`), `derivatives` the members
 /// with edited weights (`derivative`), `packagings` the others.
-export function catalogFamilies(models) {
+export function catalogFamilies(models, group = 'all') {
   const by = new Map();
   for (const m of models || []) {
+    if (group !== 'all' && catalogGroup(m) !== group) continue;
     const id = m.family || m.model;
     let f = by.get(id);
     if (!f) {
@@ -331,6 +350,7 @@ export function catalogFit(m, budgetGb) {
   if (v.runs_on === 'catalog-only') return { rank: 5, cls: 'warn', text: 'Catalog only' };
   if (m.servable === false) return { rank: 5, cls: 'warn', text: 'Command line only' };
   if (m.disk_short_gb && !m.cached) return { rank: 4, cls: 'bad', text: 'Disk short' };
+  if (v.runs_on === 'over-budget') return { rank: 3, cls: 'bad', text: 'Over budget' };
   if (v.runs_on === 'streamed') {
     // (Streaming reads from storage what memory cannot hold: past a few times the memory, a
     // token takes minutes.)

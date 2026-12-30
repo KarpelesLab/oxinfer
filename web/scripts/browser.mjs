@@ -17,6 +17,13 @@ assert.equal(catalogVersion(family, ''), null);
 assert.equal(family.pick, baseModel);
 assert.equal(catalogFit(packed, 1024).text, 'Catalog only');
 
+const vision = { model: 'meta-models/Muse-Glimmer-1.5-30B', family: 'glimmer', kind: 'chat', capabilities: ['text', 'image-input'], family_pick: true };
+const ora = { ...vision, model: 'oracomputing/Muse-Glimmer-1.5-30B-Ora-1.9bpw-OR', capabilities: ['text'], family_pick: false };
+assert.equal(catalogVersion(catalogFamilies([vision, ora])[0], ora.model), ora);
+assert.deepEqual(catalogFamilies([vision, ora], 'chat')[0].members, [ora]);
+assert.deepEqual(catalogFamilies([vision, ora], 'vision')[0].members, [vision]);
+assert.equal(catalogFit({ variants: [{ runs_on: 'over-budget' }] }, 8).text, 'Over budget');
+
 const files = new Map();
 const g = {
   putFileStream(path, size) {
