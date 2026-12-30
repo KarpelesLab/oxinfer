@@ -3451,12 +3451,9 @@ fn grouped_sme_share(fast: bool) -> usize {
 /// The decode kernels' activations of `x` (`t` rows of `n_in`) for the matrices `ms`: the
 /// per-256 form ([`crate::quant::Q8K`]) when it is on and a matrix reads it, the per-32 form
 /// unless every quantized matrix reads the per-256 one.
-fn decode_act<'a, M: QMat + 'a>(ms: impl Iterator<Item = &'a M> + Clone, x: &[f32], t: usize, n_in: usize) -> QAct {
-    let mut q = ms.filter(|m| !m.dense());
-    let k = crate::quant::want_q8k(n_in) && q.clone().any(|m| m.q8k());
-    let per32 = !k || q.any(|m| !m.q8k());
+fn decode_act<'a, M: QMat + 'a>(ms: impl Iterator<Item = &'a M>, x: &[f32], t: usize, n_in: usize) -> QAct {
     let np = crate::quant::act_planes(crate::quant::ActUse::Dense);
-    crate::quant::quantize_act_planes(x, t, n_in, per32, k, np)
+    crate::quant::quantize_for(x, t, n_in, np, ms.filter(|m| !m.dense()).map(QMat::q8k))
 }
 
 /// Whether a decode pass over `xa` may read it with the tokens side by side ([`QMat::lanes`]).

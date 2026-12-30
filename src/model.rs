@@ -1155,6 +1155,11 @@ pub enum Weight<'a> {
 }
 
 impl<'a> Lin<'a> {
+    /// Whether the host decode kernel for this weight can use Q8_K activations.
+    pub(crate) fn decode_q8k(&self) -> bool {
+        matches!(&self.w, Weight::Gguf(m) if crate::kernels::QMat::q8k(m))
+    }
+
     /// A Q8 layer over the bytes of this int8 layer with one scale per row (ComfyUI's int8,
     /// `GgufMatrix::i8`): the row's scale repeated per block of 32, the same input transform.
     /// The bytes are borrowed: the result must not outlive this layer. None for other weights.
@@ -1940,7 +1945,7 @@ pub(crate) fn linear_glu_batch_q(
                         up: um,
                         u0,
                         x,
-                        down_q8k: matches!(&down.w, Weight::Gguf(m) if crate::kernels::QMat::q8k(m)),
+                        down_q8k: down.decode_q8k(),
                     },
                     _ => unreachable!(),
                 })

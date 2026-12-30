@@ -682,7 +682,13 @@ impl<'a> Experts<'a> {
         use crate::model::linear_batch_q;
         let mi = self.inter;
         let (used, toks) = (&batch.used, &batch.tokens);
-        let xa = crate::quant::quantize_act_n(x, t, h, crate::quant::act_planes(crate::quant::ActUse::ExpertIn));
+        let routed = used.iter().flat_map(|&e| match &self.gate_up[e] {
+            GateUp::Fused(l) => [l, l],
+            GateUp::Split(g, u) => [g, u],
+        });
+        let all = routed.chain(shared.into_iter().flat_map(|s| [s.gate, s.up]));
+        let np = crate::quant::act_planes(crate::quant::ActUse::ExpertIn);
+        let xa = crate::quant::quantize_for(x, t, h, np, all.map(Lin::decode_q8k));
         let (mut xs, input) = batch.inputs(xa);
         // The extra matmul's input (see `Extra`), last.
         let ex_i = xs.len();
@@ -837,7 +843,9 @@ impl<'a> Experts<'a> {
             a.extend_from_slice(&sgu);
         }
         let np = crate::quant::act_planes(crate::quant::ActUse::ExpertDown);
-        let aq = crate::quant::quantize_act_n(&a, a.len() / mi, mi, np);
+        let routed = used.iter().map(|&e| &self.down[e]);
+        let all = routed.chain(shared.filter(|_| same).map(|s| s.down));
+        let aq = crate::quant::quantize_for(&a, a.len() / mi, mi, np, all.map(Lin::decode_q8k));
         let mut row = 0;
         let mut xs: Vec<crate::quant::QAct> = toks
             .iter()
@@ -851,7 +859,7 @@ impl<'a> Experts<'a> {
             xs.push(if same {
                 aq.gather_range(total..total + t)
             } else {
-                crate::quant::quantize_act_n(&sgu, t, s.inter, np)
+                crate::quant::quantize_for(&sgu, t, s.inter, np, std::iter::once(s.down.decode_q8k()))
             });
         }
         let mut buf = scratch_local(batch.rows() * h);

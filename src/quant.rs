@@ -1446,6 +1446,23 @@ pub(crate) fn quantize_act_with(x: &[f32], t: usize, n_in: usize, per32: bool, k
     quantize_act_planes(x, t, n_in, per32, k, 1)
 }
 
+/// Quantize just the forms read by a batch of projections sharing this
+/// input. A mixed batch needs both. The caller supplies each matrix's
+/// Q8_K capability, the same choice as a single decode projection.
+pub(crate) fn quantize_for(x: &[f32], t: usize, n_in: usize, np: usize, q8k: impl Iterator<Item = bool>) -> QAct {
+    let (mut k, mut per32) = (false, false);
+    if want_q8k(n_in) {
+        for reads_k in q8k {
+            k |= reads_k;
+            per32 |= !reads_k;
+            if k && per32 {
+                break;
+            }
+        }
+    }
+    quantize_act_planes(x, t, n_in, !k || per32, k, np)
+}
+
 /// [`quantize_act_with`] in `np` planes ([`QAct::planes`] from 2, in the same forms).
 pub(crate) fn quantize_act_planes(x: &[f32], t: usize, n_in: usize, per32: bool, k: bool, np: usize) -> QAct {
     assert_eq!(x.len(), t * n_in);
@@ -2251,6 +2268,23 @@ mod tests {
 #[cfg(test)]
 mod q8k_tests {
     use super::*;
+
+    #[test]
+    fn projection_batch_quantizes_the_forms_it_reads() {
+        let x = vec![0.5; QK8K * 2];
+        for caps in [&[][..], &[true], &[false], &[true, false], &[false, true]] {
+            let q = quantize_for(&x, 2, QK8K, 3, caps.iter().copied());
+            let k = want_q8k(QK8K) && caps.contains(&true);
+            let per32 = !k || caps.contains(&false);
+            let gathered = q.gather(&[1, 0]);
+            for v in [&q, q.kern(), &gathered, gathered.kern()] {
+                assert_eq!(v.k.is_some(), k);
+                assert_eq!(v.per32, per32);
+            }
+        }
+        let short = quantize_for(&x[..QBLOCK], 1, QBLOCK, 1, std::iter::once(true));
+        assert!(short.per32 && short.k.is_none());
+    }
 
     /// The AVX2 per-256 quantizer gives the portable one's values, ties (exact halves, rounded
     /// away from zero) included.
