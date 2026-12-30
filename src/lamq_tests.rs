@@ -1163,6 +1163,44 @@ fn routed_inputs_borrow_contiguous_runs_and_pack_sparse_rows() {
 }
 
 #[test]
+fn routed_merge_keeps_expert_order_across_token_chunks() {
+    let (h, t) = (16, 11);
+    let toks = [
+        vec![(0, 0.3), (2, 0.2), (5, 0.7), (8, 0.4), (10, 0.2)],
+        vec![(0, 0.6), (4, 0.1), (5, 0.2), (9, 0.5)],
+        vec![(5, 0.1)],
+        vec![(8, 0.3), (9, 0.2), (10, 0.3)],
+    ];
+    let rotation = fold((0..h).map(|i| if i % 3 == 0 { -1.0 } else { 1.0 }).collect());
+    let folds = [Some(&*rotation), None, Some(&*rotation), None];
+    let outputs: Vec<Vec<f32>> = toks
+        .iter()
+        .enumerate()
+        .map(|(e, tk)| (0..tk.len() * h).map(|i| (i + e) as f32 * 0.071 - 1.0).collect())
+        .collect();
+    let mut want = vec![0.127; t * h];
+    for ((tk, di), f) in toks.iter().zip(&outputs).zip(folds) {
+        for (&(ti, wt), row) in tk.iter().zip(di.chunks(h)) {
+            let mut dr = row.to_vec();
+            if let Some(f) = f {
+                f.unfold(&mut dr);
+            }
+            for j in 0..h {
+                want[ti * h + j] += wt * dr[j];
+            }
+        }
+    }
+    for rows in [1, 2, 3, 5, t] {
+        let mut got = vec![0.127; t * h];
+        merge_expert_rows(&mut got, h, rows, &toks, &outputs, &folds);
+        assert_eq!(
+            got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            want.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
 fn cold_hit_ratio_counts_only_lookups() {
     let mut stats = ColdStats::default();
     assert_eq!(stats.hit_ratio(), None);

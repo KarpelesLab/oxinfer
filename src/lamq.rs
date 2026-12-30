@@ -1701,6 +1701,46 @@ fn expert_rows<'a>(x: &'a [f32], h: usize, routes: &[(usize, f32)]) -> Cow<'a, [
     Cow::Owned(rows)
 }
 
+/// Merge a token range per task, in expert order even when several
+/// experts contribute to the same row. Routes are sorted by token.
+/// Unfold directly in the worker's scratch so the down projection
+/// stays read-only and the sum can consume the rotated row at once.
+fn merge_expert_rows(y: &mut [f32], h: usize, rows: usize, toks: &[Vec<(usize, f32)>], outputs: &[Vec<f32>], folds: &[Option<&Fold>]) {
+    crate::kernels::for_chunks(y, rows * h, true, |i, dst| {
+        let first = i * rows;
+        let end = first + dst.len() / h;
+        ROW.with(|buf| {
+            let mut buf = buf.borrow_mut();
+            if buf.len() < h {
+                buf.resize(h, 0.0);
+            }
+            let tmp = &mut buf[..h];
+            for ((tk, di), fold) in toks.iter().zip(outputs).zip(folds) {
+                if tk[0].0 >= end || tk.last().unwrap().0 < first {
+                    continue;
+                }
+                let skip = tk.partition_point(|&(ti, _)| ti < first);
+                for (&(ti, wt), dr) in tk[skip..].iter().zip(di[skip * h..].chunks(h)) {
+                    if ti >= end {
+                        break;
+                    }
+                    let dr = if let Some(f) = fold {
+                        tmp.copy_from_slice(dr);
+                        f.unfold(tmp);
+                        &*tmp
+                    } else {
+                        dr
+                    };
+                    let at = (ti - first) * h;
+                    for (o, &v) in dst[at..at + h].iter_mut().zip(dr) {
+                        *o += wt * v;
+                    }
+                }
+            }
+        });
+    });
+}
+
 /// `y = W x` for each expert of a stage, all in one parallel region of the decode kernel (each
 /// row decoded once for all the expert's tokens). `xs[i]` (`[n_i, n_in]`) and `ys[i]` (`[n_i,
 /// n_out]`) are expert `i`'s input and output.
@@ -1846,31 +1886,11 @@ impl Experts<'_> {
         drop(activation);
         expert_stage(&dn, &xs, &ns, &mut d, h, mi);
         let _merge = crate::prof::phase(23, "expert merge");
-        {
-            let dp: Vec<SyncPtr> = d.iter_mut().map(|v| SyncPtr(v.as_mut_ptr())).collect();
-            let run = |i: usize| {
-                if let Some(f) = &ws[i].dn_out {
-                    // SAFETY: task i alone touches expert i's output.
-                    let di = unsafe { std::slice::from_raw_parts_mut(dp[i].get(), ns[i] * h) };
-                    di.chunks_mut(h).for_each(|r| f.unfold(r));
-                }
-            };
-            if par {
-                crate::pool::run(ws.len(), &run);
-            } else {
-                (0..ws.len()).for_each(run);
-            }
-        }
+        let folds: Vec<_> = ws.iter().map(|w| w.dn_out.as_deref()).collect();
+        let rows = if par { t.div_ceil(2 * crate::pool::threads()) } else { t };
+        merge_expert_rows(&mut y[..t * h], h, rows.max(1), &toks, &d, &folds);
         if !fetched.is_empty() {
             self.cold.as_ref().unwrap().recycle(fetched);
-        }
-        // The weighted sum, in the experts' order (the same bits whatever ran in parallel).
-        for (tk, di) in toks.iter().zip(&d) {
-            for (&(ti, wt), dr) in tk.iter().zip(di.chunks(h)) {
-                for (o, &v) in y[ti * h..(ti + 1) * h].iter_mut().zip(dr) {
-                    *o += wt * v;
-                }
-            }
         }
     }
 
