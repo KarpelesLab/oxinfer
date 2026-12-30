@@ -1056,6 +1056,17 @@ After both changes, the 16,384-token comparison again took 51.8 seconds
 session took 405.2 MiB before decode, up from 394.2 MiB. The first 16 steps
 ran at 17.8 tok/s and the replay at 18.1 tok/s.
 
+At 65,536 tokens with the same build and `--chunk 512`, Nano read the
+prompt in 209.0 seconds (313.5 tok/s). With
+`OXINFER_MISTRAL5_DEVICE_INDEX=0` it took 234.6 seconds (279.3 tok/s).
+The attention blocks, including projections and index selection, averaged
+20.9 and 45.2 ms per call respectively. The session occupied
+1,480.2 MiB before decode. The two runs produced identical hidden rows,
+final selections and all 17 rows of logits. Every hidden row also matched
+the first 65,536 positions of the 262,144-token run. After CUDA prompt
+scoring the next 16 steps ran at 17.3 tok/s and replayed exactly at 17.5
+tok/s. Both runs used the CPU for indexer scoring on single-token steps.
+
 #### Time to the first token
 
 The following timings start after model load and tokenization. They include
@@ -1075,6 +1086,25 @@ Each input begins at the start of the corresponding file in commit
 1,800 of `src/mistral5.rs` for the Rust code.
 Token counts include the initial token. Across both runs, every first-token
 logit and final indexer selection matched byte for byte at each length.
+
+#### Quantizing the trunk
+
+With Nano's MXFP4 experts still in place, the same 4,096-token benchmark
+ran with the trunk quantized at load. Each run used `--chunk 512` and saved
+every hidden row. The control set `OXINFER_MISTRAL5_DEVICE_ATTN`,
+`OXINFER_MISTRAL5_DEVICE_INDEX` and `OXINFER_MISTRAL5_DEVICE_GDP` to zero.
+CUDA remained available for the other operations.
+
+| Trunk | Prompt, tok/s | Control prompt, tok/s | First 16 steps, tok/s | Replay, tok/s |
+|---|---:|---:|---:|---:|
+| `--quant q8` | 316.8 | 210.8 | 24.4 | 24.9 |
+| `--quant q4` | 312.6 | 209.4 | 31.9 | 32.9 |
+
+For each quantization the default and control produced identical bytes for
+all hidden rows, final selections and 17 rows of logits. All four runs
+repeated the 16 steps exactly after rewind. The decode columns show rates
+from the runs with the default settings. These comparisons hold quantization
+fixed and do not measure quality relative to the original weights.
 
 ## On a Mac (Metal)
 
