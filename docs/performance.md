@@ -12694,6 +12694,52 @@ use SMMLA where available on Linux.
 | GSQ-RCO IQ2_S | 62.25 → 65.63 | 81.39 → 87.82 | 93.21 → 102.89 | 91.63 → 107.25 | 103.36 → 112.41 |
 | UD-Q4_K_M | 70.27 → 71.65 | 91.59 → 93.26 | 102.21 → 106.38 | 113.66 → 113.07 | 112.49 → 123.46 |
 
+#### Native Mistral 5 Nano on the DGX Spark CPU (December 30)
+
+`mistralai/NemoChonk-Nano-95B-A7B-Preview` ran on ten Cortex-X925 cores
+with the release's bf16 weights and MXFP4 experts read in place. The
+CPU shares decoded expert rows across tokens, updates the recurrent state
+while computing the next projection and reads bf16 weights directly in
+short NEON matrix products.
+
+Each timed pass starts with a fresh session and feeds fixed token IDs.
+A chunk runs one forward call, including a vocabulary projection at
+its end. With 16 tokens, a chunk size of one therefore computes 16
+logit vectors and a chunk size of 16 computes one. The timer excludes
+model loading, session creation and checking the logits. These rates
+describe warm model passes on a fixed input. A different input can
+choose different experts.
+
+| Tokens | Chunk size | Before (tok/s) | After (tok/s) | Change |
+|---:|---:|---:|---:|---:|
+| 16 | 1 | 10.39 | 10.89 | +4.8% |
+| 16 | 4 | 22.82 | 28.48 | +24.8% |
+| 16 | 8 | 32.63 | 45.18 | +38.4% |
+| 16 | 16 | 41.29 | 52.93 | +28.2% |
+| 64 | 64 | 55.28 | 71.13 | +28.7% |
+| 128 | 128 | 68.90 | 80.82 | +17.3% |
+
+The benchmark used the same `--cpu-bench` driver with the library from
+v0.0.57 (`02f9012d`) and the CPU changes through the MXFP4 job
+scheduling update. The numbers are medians from
+six timed passes per version. Each of the four runs in A/B/B/A order
+warmed up once per chunk size before timing three passes. The hashes
+of all returned logits matched across versions at each shape.
+
+Set `MODEL` to the local checkpoint directory or a local GGUF path.
+
+```sh
+cargo build --profile ci --no-default-features --example mistral5_check
+bench=target/ci/examples/mistral5_check
+taskset -c 5-9,15-19 "$bench" --cpu-bench "$MODEL" --threads 10 --tokens 16 --chunks 1,4,8,16 --runs 3
+for n in 64 128; do
+    taskset -c 5-9,15-19 "$bench" --cpu-bench "$MODEL" --threads 10 --tokens "$n" --chunks "$n" --runs 3
+done
+```
+
+Add `--profile` to see where the first timed pass spends its time.
+The benchmark also accepts `--quant bf16|q8|q4`.
+
 #### Mistral 5 CPU expert batches (December 30)
 
 The CPU can run each selected expert on all its rows in short passes over
