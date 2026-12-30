@@ -4790,6 +4790,10 @@ impl Backend for MetalBackend {
         !cfg!(target_abi = "sim") && !self.index_off.load(Ordering::Relaxed) && !matches!(self.index_pipe.get(), Some(None))
     }
 
+    fn index_scorer<'a>(&'a self, keys: &'a [f32], d: usize, ni: usize) -> Option<Box<crate::gpu::IndexScorer<'a>>> {
+        self.bind_index_keys(keys, d, ni)
+    }
+
     fn index_scores(
         &self,
         q: &[f32],
@@ -4816,7 +4820,8 @@ impl Backend for MetalBackend {
         out: &mut [f32],
         previous: Option<crate::mistral5::IndexSelection<'_>>,
     ) -> bool {
-        self.index_scores_impl(q, w, keys, d, ni, counts, stride, out, previous).is_some()
+        self.index_scorer(keys, d, ni)
+            .is_some_and(|mut score| score(q, w, counts, stride, out, previous))
     }
 
     fn kv_half_copies(&self) -> bool {

@@ -2014,6 +2014,7 @@ pub(crate) fn index_select_groups(
     counts: &[usize],
     topk: usize,
 ) -> Option<Vec<Vec<u32>>> {
+    let mut score = be.index_scorer(keys, d, ni)?;
     let n = counts.len();
     let mut sel: Vec<Vec<u32>> = vec![Vec::new(); n];
     // Each group can be a little wider than the previous one. Size
@@ -2043,12 +2044,9 @@ pub(crate) fn index_select_groups(
             topk,
             out: &mut sel[first..r0],
         });
-        if !be.index_scores_with_selection(
+        if !score(
             &q[r0 * ni * d..r1 * ni * d],
             &w[r0 * ni..r1 * ni],
-            keys,
-            d,
-            ni,
             &counts[r0..r1],
             st,
             &mut a[..(r1 - r0) * st],

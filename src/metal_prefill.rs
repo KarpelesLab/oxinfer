@@ -243,102 +243,95 @@ impl MetalBackend {
         pipe.as_ref().map(|p| p.id)
     }
 
-    /// Compute a group of prompt scores in the caller's buffers, overlapping
-    /// the previous group's selection. Only the CPU picks positions.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn index_scores_impl(
-        &self,
-        q: &[f32],
-        w: &[f32],
-        keys: &[f32],
-        d: usize,
-        ni: usize,
-        counts: &[usize],
-        stride: usize,
-        out: &mut [f32],
-        mut previous: Option<crate::mistral5::IndexSelection<'_>>,
-    ) -> Option<()> {
-        let n = counts.len();
-        let top = counts.iter().copied().max()?;
-        // All shader offsets are in uint elements (float4 for queries and keys).
-        if d != 128
-            || !matches!(ni, 4 | 8)
-            || top == 0
-            || top > stride
-            || n > u32::MAX as usize / (32 * ni)
-            || top > u32::MAX as usize / 32
-            || stride > u32::MAX as usize / n
-            || q.len() < n * ni * d
-            || w.len() < n * ni
-            || keys.len() < top * d
-            || out.len() < n * stride
-            || !self.takes_index_scores()
-        {
+    /// Require access in place. A copied output would hide the results,
+    /// and copying the key cache would defeat the speedup.
+    fn index_buffer(&self, f: &Fns, ptr: *const u8, bytes: usize) -> Option<(Owned, usize)> {
+        let buf = self.wrap(ptr, bytes)?;
+        let owner = Owned {
+            id: buf.id,
+            release: (self.o.msg_send(), self.sels.release),
+        };
+        if !std::ptr::eq(f.contents(buf.id).wrapping_add(buf.offset_bytes), ptr) {
+            return None;
+        }
+        Some((owner, buf.offset_bytes))
+    }
+
+    /// Retain the registration of the entire key cache for this pass.
+    /// Both the registration and access to it end with the borrow of keys.
+    pub(super) fn bind_index_keys<'a>(&'a self, keys: &'a [f32], d: usize, ni: usize) -> Option<Box<crate::gpu::IndexScorer<'a>>> {
+        if d != 128 || !matches!(ni, 4 | 8) || keys.is_empty() || !self.takes_index_scores() {
             return None;
         }
         let pipe = self.index_pipeline()?;
         let f = Fns::new(self);
-        let wrap = |ptr: *const u8, bytes: usize| {
-            let buf = self.wrap(ptr, bytes)?;
-            let owner = Owned {
-                id: buf.id,
-                release: (self.o.msg_send(), self.sels.release),
-            };
-            // wrap can fall back to a copy. The device must write the caller's
-            // memory, and copying the entire key cache defeats the speedup.
-            if !std::ptr::eq(f.contents(buf.id).wrapping_add(buf.offset_bytes), ptr) {
-                return None;
+        let key_buf = self.index_buffer(&f, keys.as_ptr().cast(), std::mem::size_of_val(keys))?;
+        Some(Box::new(move |q, w, counts, stride, out, mut previous| {
+            let n = counts.len();
+            let top = counts.iter().copied().max().unwrap_or(0);
+            if top == 0
+                || top > stride
+                || n > u32::MAX as usize / (32 * ni)
+                || top > u32::MAX as usize / 32
+                || stride > u32::MAX as usize / n
+                || q.len() < n * ni * d
+                || w.len() < n * ni
+                || keys.len() < top * d
+                || out.len() < n * stride
+                || !self.takes_index_scores()
+            {
+                return false;
             }
-            Some((owner, buf.offset_bytes))
-        };
-        let sizes: Vec<u32> = counts.iter().map(|&c| c as u32).collect();
-        let buffers = [
-            wrap(q.as_ptr().cast(), n * ni * d * 4)?,
-            wrap(w.as_ptr().cast(), n * ni * 4)?,
-            wrap(keys.as_ptr().cast(), top * d * 4)?,
-            wrap(out.as_mut_ptr().cast(), n * stride * 4)?,
-            wrap(sizes.as_ptr().cast(), n * 4)?,
-        ];
-        let mut selected = Ok(());
-        let (ok, _) = super::decode::run_concurrent_then(
-            self,
-            &f,
-            std::slice::from_ref(&(0..1)),
-            |e, _| {
-                e.pipe(pipe);
-                for (i, (buf, off)) in buffers.iter().enumerate() {
-                    e.buf(buf.id, *off, i);
-                }
-                e.bytes(&[n as u32, stride as u32, ni as u32, top as u32], 5);
-                let threads = e.fit(256, 32);
-                e.dispatch((n.div_ceil(threads / 32), top.div_ceil(32)), threads);
-            },
-            |done| {
-                if done.is_none()
-                    && let Some(p) = previous.take()
-                {
-                    // Even if selection panics, wait before dropping the
-                    // wrappers and releasing the borrowed slices.
-                    selected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.finish()));
-                }
-            },
-        );
-        if let Err(panic) = selected {
-            std::panic::resume_unwind(panic);
-        }
-        if !ok {
-            return None;
-        }
-        super::decode::pass_ran(&mut []);
-        for (row, &count) in out.chunks_exact_mut(stride).zip(counts) {
-            super::decode::make_wrong(&mut row[..count]);
-        }
-        if !crate::mistral5::index_scores_match(q, w, keys, d, ni, counts, stride, out) {
-            self.index_off.store(true, Ordering::Relaxed);
-            crate::batch::on_host("the device's indexer scores are not the host's");
-            return None;
-        }
-        Some(())
+            let sizes: Vec<u32> = counts.iter().map(|&c| c as u32).collect();
+            let [Some(qbuf), Some(wbuf), Some(obuf), Some(cbuf)] = [
+                self.index_buffer(&f, q.as_ptr().cast(), n * ni * d * 4),
+                self.index_buffer(&f, w.as_ptr().cast(), n * ni * 4),
+                self.index_buffer(&f, out.as_mut_ptr().cast(), n * stride * 4),
+                self.index_buffer(&f, sizes.as_ptr().cast(), n * 4),
+            ] else {
+                return false;
+            };
+            let mut selected = Ok(());
+            let (ok, _) = super::decode::run_concurrent_then(
+                self,
+                &f,
+                std::slice::from_ref(&(0..1)),
+                |e, _| {
+                    e.pipe(pipe);
+                    for (i, (buf, offset)) in [&qbuf, &wbuf, &key_buf, &obuf, &cbuf].into_iter().enumerate() {
+                        e.buf(buf.id, *offset, i);
+                    }
+                    e.bytes(&[n as u32, stride as u32, ni as u32, top as u32], 5);
+                    let threads = e.fit(256, 32);
+                    e.dispatch((n.div_ceil(threads / 32), top.div_ceil(32)), threads);
+                },
+                |done| {
+                    if done.is_none()
+                        && let Some(p) = previous.take()
+                    {
+                        // Even if selection panics, wait before dropping the
+                        // wrappers and releasing the borrowed slices.
+                        selected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.finish()));
+                    }
+                },
+            );
+            if let Err(panic) = selected {
+                std::panic::resume_unwind(panic);
+            }
+            if !ok {
+                return false;
+            }
+            super::decode::pass_ran(&mut []);
+            for (row, &count) in out.chunks_exact_mut(stride).zip(counts) {
+                super::decode::make_wrong(&mut row[..count]);
+            }
+            if !crate::mistral5::index_scores_match(q, w, keys, d, ni, counts, stride, out) {
+                self.index_off.store(true, Ordering::Relaxed);
+                crate::batch::on_host("the device's indexer scores are not the host's");
+                return false;
+            }
+            true
+        }))
     }
 }
 

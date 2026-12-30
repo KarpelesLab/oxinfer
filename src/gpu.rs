@@ -208,6 +208,12 @@ pub struct NormSpec<'a> {
     pub silu: bool,
 }
 
+/// A prompt's index queries in groups, keeping one view of the keys
+/// until the final group returns. Each call receives the queries,
+/// weights, position counts, output stride, output and any pending
+/// selection, as in [`Backend::index_scores_with_selection`].
+pub type IndexScorer<'a> = dyn FnMut(&[f32], &[f32], &[usize], usize, &mut [f32], Option<crate::mistral5::IndexSelection<'_>>) -> bool + 'a;
+
 pub trait Backend: Send + Sync {
     fn name(&self) -> &str;
     /// Whether the whole-pass plans built now keep half rows in the device's KV copies
@@ -263,6 +269,14 @@ pub trait Backend: Send + Sync {
     fn takes_index_scores(&self) -> bool {
         false
     }
+    /// Bind the keys once for all groups of a prompt. The default
+    /// backend already has direct access to host pointers.
+    fn index_scorer<'a>(&'a self, keys: &'a [f32], d: usize, ni: usize) -> Option<Box<IndexScorer<'a>>> {
+        Some(Box::new(move |q, w, counts, stride, out, previous| {
+            self.index_scores_with_selection(q, w, keys, d, ni, counts, stride, out, previous)
+        }))
+    }
+
     /// The scores of an indexer's rows over cached keys, on the device: for row `r` (queries
     /// `q[r]`, `[ni, d]`, and head weights `w[r]`) and each of its first `counts[r]`
     /// positions `p` (keys `[positions, d]`), `out[r * stride + p]` is the sum over the

@@ -1305,8 +1305,15 @@ grows.
   heads and from 58.3 to 23.0 ms with eight. With four heads and a single
   query at that length the CPU took 0.20 ms and Metal 1.27 ms.
 
-  One run per build with Nano as stored and the same 32-token test as
-  above gave 490.0 → 499.5 prompt tokens/s at 16,384 and 470.0 → 489.2 at
+  A subsequent change keeps the key buffer registered for the entire
+  pass. This avoids mapping the same 64 MiB of keys 16 times at 131,072
+  positions and 512 queries. At that length the median fell from 39.3 to
+  31.7 ms with four heads and from 52.0 to 39.4 ms with eight. The earlier
+  timing used one benchmark invocation. The new timing is the median of
+  three invocations, each with five runs.
+
+  Before the key buffer change, one run per build with Nano as stored
+  and the same 32-token test as above gave 490.0 → 499.5 prompt tokens/s at 16,384 and 470.0 → 489.2 at
   33,792. Both builds shared the selected KV rows. Checksums of generated
   IDs and top-five log probabilities matched at both lengths.
 - **A token's result does not depend on its pass or on the device's limits.** A sum over a
