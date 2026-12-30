@@ -113,6 +113,46 @@ seven-token prompt, the streamed run above peaked at 6,077 MiB.
 The cache budget controls the weight reader and excludes other memory
 such as session state.
 
+#### Long prompts on a shared CUDA card
+
+For a mapped model on a busy card, try
+[`OXINFER_GPU_SPLIT=free`](performance.md#using-the-available-memory-on-a-shared-cuda-card-december-30).
+The last layers stay on the GPU. For a long prompt, the first layers
+can also run there by sending their weights over PCIe for each chunk.
+Decode continues to run those first layers on the CPU.
+
+```sh
+OXINFER_GPU_SPLIT=free OXINFER_GPU_PLAN_DEBUG=1 \
+  cargo run --profile ci --all-features --example parity_bench -- glimmer-mapped \
+  pp=512,2048,8192 tg=32 reps=3 device=cuda mmap=1 preload=0 draft=none \
+  lookup=0 threads=12 prompt_cache=none max_context=12288
+```
+
+On a shared RTX 5080 with 13.5 GiB available, 45 of 52 layers stayed
+on the card. Reusing attention buffers for the MLP reduced the shared
+prompt arena from 570 to 545 MiB for 512 rows. This made room for the
+first seven layers' prompt plan without lowering the 512 MiB reserve.
+The gain depends on crossing that memory threshold.
+
+| Prompt tokens | First seven layers on CPU | All prompt layers on CUDA |
+| ---: | ---: | ---: |
+| 512 | 142 tok/s | 1,004 tok/s |
+| 2,048 | 87 tok/s | 984 tok/s |
+| 8,192 | unmeasured | 967 tok/s |
+
+These are medians of three warm passes. The engine processed the 8,192-token
+prompt in four passes of 2,048 tokens each. Median generation speed
+was 17.4 tok/s across three 32-token replies to a 16-token prompt.
+
+On the first 512 tokens of `tools/bench/corpus.txt`, the 32 generated
+tokens and their top 32 log probabilities matched byte for byte before
+and after buffer reuse when placement stayed fixed. This held with
+43 resident layers and all prompt layers on CUDA, and separately with
+45 resident layers and seven prompt layers on CPU. Moving the latter
+seven to CUDA changes rounding. The two replies shared the first three
+tokens and diverged on the fourth. Set `OXINFER_GPU_CARD_MIN` above
+the prompt length to keep the first layers on CPU during a comparison.
+
 #### Streaming on discrete CUDA cards
 
 ```sh
