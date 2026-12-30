@@ -1910,7 +1910,7 @@ fn index_select_device(q: &[f32], w: &[f32], keys: &[f32], d: usize, ni: usize, 
     // reallocates or copies scores that have already been selected.
     let max = counts.iter().copied().max()?;
     let capacity = n.saturating_mul(max).min(8 << 20).max(max);
-    let mut buf = vec![0.0; capacity];
+    let mut buf = Scratch::new(capacity);
     let mut r0 = 0;
     while r0 < n {
         // Counts ascend in a prompt, but a batch can be in any order.
@@ -3126,7 +3126,7 @@ impl<'a> Mistral5Model<'a> {
     fn mlp_forward(&self, m: &Mlp, x: &[f32], t: usize, y: &mut [f32], hook: Option<&NeuronHook>, target: Target) {
         let _p = prof::phase(12, "feed-forward (dense, shared expert)");
         let (h, mi) = (self.cfg.dim, m.inter);
-        let mut a = vec![0f32; t * mi];
+        let mut a = Scratch::new(t * mi);
         linear(&m.w1, mi, h, x, t, &mut a);
         let clamp = self.cfg.clamp;
         for_chunks(&mut a, mi, t > 1, |_, r| act(r, clamp));
@@ -3176,7 +3176,7 @@ impl<'a> Mistral5Model<'a> {
             lat
         };
         let (h, l) = (self.cfg.dim, self.cfg.moe.latent);
-        let mut r = vec![0f32; t * h];
+        let mut r = Scratch::new(t * h);
         linear(&m.up, h, l, &lat, t, &mut r);
         add_inplace(y, &r);
     }
@@ -3275,7 +3275,7 @@ impl<'a> Mistral5Model<'a> {
         let c = &self.cfg;
         let (h, mc) = (c.dim, &c.moe);
         let (ne, f, l) = (mc.experts, mc.hidden, mc.latent);
-        let mut logits = vec![0f32; t * ne];
+        let mut logits = Scratch::new(t * ne);
         crate::moe::router_logits(&m.router, sc, h, t, &mut logits);
         let select = |lg: &[f32]| route(lg, &m.bias, mc.top_k, mc.scale, mc.bias_on_logits);
         let routes: Vec<Vec<(usize, f32)>> = if t >= 32 && logits.len() >= 1 << 14 {
@@ -3603,7 +3603,7 @@ impl<'a> Mistral5Model<'a> {
     fn select(&self, ix: &Indexer, xa: &[f32], t: usize, start: usize, cache: &mut LayerCache) -> Vec<Option<Vec<u32>>> {
         let h = self.cfg.dim;
         let (ni, d, topk) = (ix.cfg.heads, ix.cfg.dim, ix.cfg.topk);
-        let mut k = vec![0f32; t * d];
+        let mut k = Scratch::new(t * d);
         linear(&ix.k, d, h, xa, t, &mut k);
         crate::mistral4::layer_norm_rows(&mut k, d, &ix.k_norm_w, &ix.k_norm_b, ix.cfg.eps);
         cache.aux_push(&k, d);
@@ -3615,12 +3615,13 @@ impl<'a> Mistral5Model<'a> {
         if n == 0 {
             return sel;
         }
-        let mut xr = xa[skip * h..t * h].to_vec();
-        let mut w = vec![0f32; n * ni];
+        let mut xr = Scratch::new(n * h);
+        xr.copy_from_slice(&xa[skip * h..t * h]);
+        let mut w = Scratch::new(n * ni);
         linear(&ix.w, ni, h, &xr, n, &mut w);
         scale_inplace(&mut w, ((ni * d) as f32).powf(-0.5));
         crate::mistral4::layer_norm_rows(&mut xr, h, &ix.q_norm_w, &ix.q_norm_b, ix.cfg.eps);
-        let mut q = vec![0f32; n * ni * d];
+        let mut q = Scratch::new(n * ni * d);
         linear(&ix.q, ni * d, h, &xr, n, &mut q);
         let _timer = prof::start(Cat::Attention);
         let counts: Vec<usize> = (start + skip + 1..=start + t).collect();
@@ -3645,9 +3646,9 @@ impl<'a> Mistral5Model<'a> {
         let _p = prof::phase(14, "attention blocks (projections, indexer, attention)");
         let c = &self.cfg;
         let (h, nh, nkv, hd) = (c.dim, c.n_heads, c.n_kv_heads, c.head_dim);
-        let mut q = vec![0f32; t * nh * hd];
-        let mut k = vec![0f32; t * nkv * hd];
-        let mut v = vec![0f32; t * nkv * hd];
+        let mut q = scratch(t * nh * hd);
+        let mut k = Scratch::new(t * nkv * hd);
+        let mut v = Scratch::new(t * nkv * hd);
         linear_multi(
             &mut [
                 (&a.q, nh * hd, &mut q[..]),
@@ -3671,17 +3672,18 @@ impl<'a> Mistral5Model<'a> {
         &self,
         a: &Attn,
         xa: &[f32],
-        mut q: Vec<f32>,
+        q: Vec<f32>,
         k: &[f32],
         v: &[f32],
         t: usize,
         seqs: &mut [(usize, usize, &mut LayerCache)],
-    ) -> Vec<f32> {
+    ) -> Scratch {
         let c = &self.cfg;
         let (h, nh, nkv, hd) = (c.dim, c.n_heads, c.n_kv_heads, c.head_dim);
         // The shared attention kernels score with scale 1.
+        let mut q = Scratch::from_vec(q);
         scale_inplace(&mut q, (hd as f32).powf(-0.5));
-        let mut att = vec![0f32; t * nh * hd];
+        let mut att = Scratch::zeroed(t * nh * hd);
         let mut r0 = 0;
         for (t, start, cache) in seqs.iter_mut() {
             let (t, start) = (*t, *start);
@@ -3761,7 +3763,7 @@ impl<'a> Mistral5Model<'a> {
     /// convolution over `q | k | v`, the recurrence and the gated norm of each run, from the
     /// projections `p` (`q`, `k`, `v`, `gate`, `decay`, `beta`, `[t, _]` each); the block's
     /// output before the output matrix (`[t, inner]`).
-    fn gdp_mix(&self, m: &Gdp, p: [&[f32]; 6], t: usize, seqs: &mut [GdpSeq]) -> Vec<f32> {
+    fn gdp_mix(&self, m: &Gdp, p: [&[f32]; 6], t: usize, seqs: &mut [GdpSeq]) -> Scratch {
         let [q, k, v, gate, decay, beta] = p;
         let c = &self.cfg;
         let g = &c.gdp;
@@ -3769,7 +3771,7 @@ impl<'a> Mistral5Model<'a> {
         let (ch, inner) = (g.channels(), g.inner());
         let (nq, nk, nv) = (nh * dk, nh * r * dk, nh * r * dv);
         let eps = c.norm_eps;
-        let mut z = vec![0f32; t * inner];
+        let mut z = Scratch::new(t * inner);
         let mut r0 = 0;
         for sq in seqs.iter_mut() {
             let t = sq.n;
