@@ -203,9 +203,9 @@ impl Model {
                 opts,
             )?,
             super::BpeMerges::Pairs(m) => Bpe::new(vocab, m.into_iter().map(Ok), opts)?,
-            super::BpeMerges::Ranked(m) => {
-                let map = m.into_iter().map(|(a, b, id)| ((a, b), (id, id))).collect();
-                Bpe::from_table(vocab, map, opts)
+            super::BpeMerges::Ranked(ids) => {
+                let merges = Merges::ranked(&vocab, ids);
+                Bpe::from_table(vocab, merges, opts)
             }
             super::BpeMerges::Cows(m) => Bpe::new(vocab, m.into_iter().map(Ok), opts)?,
         }))
@@ -373,16 +373,58 @@ fn random_f32() -> f32 {
     })
 }
 
+// The ByteLevel alphabet ends at U+0143.
+const LETTERS: usize = 324;
+
+/// A tiktoken vocabulary implicitly contains every pair of ordinary
+/// tokens whose concatenation is an ordinary token. The result's id
+/// is the merge rank. Keep the initial character pairs in a small
+/// table and resolve the rest through the vocabulary as needed.
+#[derive(Clone)]
+enum Merges {
+    /// (left, right) -> (rank, merged id).
+    Explicit(HashMap<(u32, u32), (u32, u32)>),
+    Ranked {
+        ids: std::ops::RangeInclusive<u32>,
+        initial: Vec<Option<u32>>,
+    },
+    Sparse(std::collections::HashSet<u32>),
+}
+
+impl Merges {
+    fn ranked(vocab: &Vocab, normal: Vec<u32>) -> Self {
+        // Gaps and reordered ids can occur when added tokens also have
+        // ordinary spellings. Avoid a fixed-size table for tiny files.
+        if normal.len() < 1024 || !normal.windows(2).all(|w| w[0].checked_add(1) == Some(w[1])) {
+            return Self::Sparse(normal.into_iter().collect());
+        }
+        let ids = normal[0]..=normal[normal.len() - 1];
+        let mut initial = vec![None; LETTERS * LETTERS];
+        // Two ByteLevel characters occupy at most four UTF-8 bytes.
+        for (s, &id) in &vocab.ids {
+            if s.len() <= 4 && ids.contains(&id) {
+                let mut chars = s.chars();
+                if let (Some(a), Some(b), None) = (chars.next(), chars.next(), chars.next())
+                    && (a as usize) < LETTERS
+                    && (b as usize) < LETTERS
+                {
+                    initial[a as usize * LETTERS + b as usize] = Some(id);
+                }
+            }
+        }
+        Self::Ranked { ids, initial }
+    }
+}
+
 #[derive(Clone)]
 pub struct Bpe {
     vocab: Vocab,
-    /// (left, right) -> (rank, merged id).
-    merges: HashMap<(u32, u32), (u32, u32)>,
+    merges: Merges,
     o: BpeOptions,
     /// `<0xXX>` byte tokens (byte fallback).
     bytes: Box<[Option<u32>; 256]>,
     /// Character ids through U+0143, the end of the ByteLevel alphabet.
-    letters: Box<[Option<u32>; 324]>,
+    letters: Box<[Option<u32>; LETTERS]>,
 }
 
 impl Bpe {
@@ -403,10 +445,10 @@ impl Bpe {
                 .ok_or_else(|| anyhow!("merged token {merged:?} is not in the vocabulary"))?;
             map.insert((ia, ib), (if o.rank_by_id { im } else { rank as u32 }, im));
         }
-        Ok(Self::from_table(vocab, map, o))
+        Ok(Self::from_table(vocab, Merges::Explicit(map), o))
     }
 
-    fn from_table(vocab: Vocab, map: HashMap<(u32, u32), (u32, u32)>, o: BpeOptions) -> Bpe {
+    fn from_table(vocab: Vocab, map: Merges, o: BpeOptions) -> Bpe {
         let mut bytes = Box::new([None; 256]);
         for (b, slot) in bytes.iter_mut().enumerate() {
             *slot = vocab.id(&format!("<0x{b:02X}>"));
@@ -427,7 +469,15 @@ impl Bpe {
     /// the general algorithm for unknown characters or longer pieces.
     fn short(&self, word: &str, out: &mut Vec<u32>) -> bool {
         const N: usize = 12;
-        if word.is_empty() || word.len() > N || self.o.prefix.is_some() || self.o.suffix.is_some() || self.o.dropout.is_some() {
+        if word.is_empty() || self.o.prefix.is_some() || self.o.suffix.is_some() || self.o.dropout.is_some() {
+            return false;
+        }
+        let map = match &self.merges {
+            Merges::Explicit(map) => map,
+            Merges::Ranked { ids, initial } => return self.short_ranked(word, out, ids, initial),
+            Merges::Sparse(_) => return false,
+        };
+        if word.len() > N {
             return false;
         }
         let mut symbols = [0; N];
@@ -440,7 +490,7 @@ impl Bpe {
             len += 1;
         }
         let mut pairs = [None; N - 1];
-        let lookup = |a, b| self.merges.get(&(a, b)).copied();
+        let lookup = |a, b| map.get(&(a, b)).copied();
         for i in 0..len - 1 {
             pairs[i] = lookup(symbols[i], symbols[i + 1]);
         }
@@ -460,6 +510,56 @@ impl Bpe {
             }
             if i + 1 < len {
                 pairs[i] = lookup(id, symbols[i + 1]);
+            }
+        }
+        out.extend_from_slice(&symbols[..len]);
+        true
+    }
+
+    /// Each merged token is a slice of the original word. Use its byte
+    /// offsets to look up the next candidate without copying the text.
+    fn short_ranked(&self, word: &str, out: &mut Vec<u32>, ids: &std::ops::RangeInclusive<u32>, initial: &[Option<u32>]) -> bool {
+        const N: usize = 36;
+        if word.len() > N {
+            return false;
+        }
+        let mut symbols = [0u32; N];
+        let mut offsets = [0u8; N + 1];
+        let mut pairs = [None; N - 1];
+        let mut prev = 0usize;
+        let mut len = 0usize;
+        for (pos, c) in word.char_indices() {
+            let Some(&Some(id)) = self.letters.get(c as usize) else {
+                return false;
+            };
+            if !ids.contains(&id) {
+                return false;
+            }
+            if len > 0 {
+                pairs[len - 1] = initial[prev * LETTERS + c as usize];
+            }
+            offsets[len] = pos as u8;
+            symbols[len] = id;
+            len += 1;
+            prev = c as usize;
+        }
+        offsets[len] = word.len() as u8;
+        let lookup = |a: u8, b: u8| self.vocab.id(&word[a as usize..b as usize]).filter(|id| ids.contains(id));
+        while len > 1 {
+            let best = pairs[..len - 1].iter().enumerate().filter_map(|(i, p)| p.map(|id| (id, i))).min();
+            let Some((id, i)) = best else {
+                break;
+            };
+            symbols[i] = id;
+            symbols.copy_within(i + 2..len, i + 1);
+            offsets.copy_within(i + 2..=len, i + 1);
+            pairs.copy_within(i + 1..len - 1, i);
+            len -= 1;
+            if i > 0 {
+                pairs[i - 1] = lookup(offsets[i - 1], offsets[i + 1]);
+            }
+            if i + 1 < len {
+                pairs[i] = lookup(offsets[i], offsets[i + 2]);
             }
         }
         out.extend_from_slice(&symbols[..len]);
@@ -546,6 +646,30 @@ impl Bpe {
     /// dropout, each candidate merge is skipped with that probability (skipped candidates come
     /// back once a merge is done).
     fn merge(&self, syms: &mut Vec<u32>) {
+        if let Merges::Explicit(map) = &self.merges {
+            return self.merge_with(syms, |a, b| map.get(&(a, b)).copied());
+        }
+        let normal = |id| match &self.merges {
+            Merges::Ranked { ids, .. } => ids.contains(&id),
+            Merges::Sparse(ids) => ids.contains(&id),
+            Merges::Explicit(_) => false,
+        };
+        // Long pieces, or some characters fell back or were dropped.
+        // Assemble only the current pair and reuse the scratch space.
+        let mut key = String::new();
+        self.merge_with(syms, |a, b| {
+            if !normal(a) || !normal(b) {
+                return None;
+            }
+            key.clear();
+            key.push_str(self.vocab.token(a)?);
+            key.push_str(self.vocab.token(b)?);
+            let id = self.vocab.id(&key)?;
+            normal(id).then_some((id, id))
+        })
+    }
+
+    fn merge_with(&self, syms: &mut Vec<u32>, mut lookup: impl FnMut(u32, u32) -> Option<(u32, u32)>) {
         let n = syms.len();
         if n < 2 {
             return;
@@ -554,8 +678,9 @@ impl Bpe {
         let mut next: Vec<isize> = (0..n as isize).map(|i| if i + 1 < n as isize { i + 1 } else { -1 }).collect();
         let mut alive = vec![true; n];
         let mut heap: BinaryHeap<std::cmp::Reverse<(u32, usize, u32)>> = BinaryHeap::new();
+
         for i in 0..n - 1 {
-            if let Some(&(rank, id)) = self.merges.get(&(syms[i], syms[i + 1])) {
+            if let Some((rank, id)) = lookup(syms[i], syms[i + 1]) {
                 heap.push(std::cmp::Reverse((rank, i, id)));
             }
         }
@@ -573,8 +698,8 @@ impl Bpe {
                 continue;
             }
             let right = next[pos] as usize;
-            match self.merges.get(&(syms[pos], syms[right])) {
-                Some(&(r, id)) if id == new_id && r == rank => {}
+            match lookup(syms[pos], syms[right]) {
+                Some((r, id)) if id == new_id && r == rank => {}
                 _ => continue,
             }
             syms[pos] = new_id;
@@ -585,13 +710,13 @@ impl Bpe {
             }
             if prev[pos] >= 0 {
                 let p = prev[pos] as usize;
-                if let Some(&(r, id)) = self.merges.get(&(syms[p], syms[pos])) {
+                if let Some((r, id)) = lookup(syms[p], syms[pos]) {
                     heap.push(std::cmp::Reverse((r, p, id)));
                 }
             }
             if next[pos] >= 0 {
                 let q = next[pos] as usize;
-                if let Some(&(r, id)) = self.merges.get(&(syms[pos], syms[q])) {
+                if let Some((r, id)) = lookup(syms[pos], syms[q]) {
                     heap.push(std::cmp::Reverse((r, pos, id)));
                 }
             }

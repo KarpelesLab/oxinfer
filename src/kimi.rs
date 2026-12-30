@@ -2036,8 +2036,8 @@ pub(crate) fn bpe_json(normal: &[(String, u32)], added: &[(String, u32, bool)]) 
 /// are every split of a token into two tokens, ranked by the id of the token they make
 /// (`rank_by_id`). That is tiktoken's rule: of all adjacent pairs that form a token, merge the
 /// one forming the lowest-ranked token, the leftmost on ties. `added`: the special tokens
-/// (content, id, special). An error for a vocabulary whose tokens are so long that looking up
-/// their splits would not end in reasonable time (every split of a token is looked up).
+/// (content, id, special). The tokenizer resolves pairs from the vocabulary as it reads
+/// input. Exporting tokenizer.json still visits every split, so bound that work here.
 pub(crate) fn ranked_bpe<'a>(
     normal: impl Iterator<Item = (&'a str, u32)> + Clone,
     added: &[(String, u32, bool)],
@@ -2054,28 +2054,25 @@ pub(crate) fn ranked_bpe<'a>(
         anyhow::bail!("tiktoken vocabulary: its tokens are implausibly long ({work} bytes to hash for the merges)");
     }
     use serde_json::json;
-    // Only normal tokens can take part in a merge. Insert special tokens after
-    // finding the pairs so the vocabulary itself can serve as the lookup table.
     let mut vocab = std::collections::HashMap::with_capacity(normal.size_hint().0.saturating_add(added.len()));
-    vocab.extend(normal.clone().map(|(s, id)| (s.to_string(), id)));
-    // A special spelling already in the ordinary vocabulary keeps its
-    // ordinary splits but uses the final vocabulary's id.
+    let mut ids = Vec::with_capacity(normal.size_hint().0);
+    for (s, id) in normal.clone() {
+        vocab.insert(s.to_owned(), id);
+        ids.push(id);
+    }
+    // An added spelling already in the ordinary vocabulary keeps its
+    // ordinary splits but uses the final vocabulary's id. The same
+    // applies if the ordinary vocabulary itself has duplicate entries.
+    let mut changed = vocab.len() != ids.len();
     for (s, id, _) in added {
         if let Some(old) = vocab.get_mut(s) {
+            changed |= *old != *id;
             *old = *id;
         }
     }
-    let mut merges = Vec::with_capacity(vocab.len());
-    for (s, _) in normal {
-        let id = vocab[s];
-        for (i, _) in s.char_indices().skip(1) {
-            let (a, b) = s.split_at(i);
-            if let Some(&left) = vocab.get(a)
-                && let Some(&right) = vocab.get(b)
-            {
-                merges.push((left, right, id));
-            }
-        }
+    if changed {
+        ids.clear();
+        ids.extend(normal.map(|(s, _)| vocab[s]));
     }
     // (The special tokens are in the model's vocabulary too: an added token that is not would be
     // renumbered after it, which moves it when the ids have a gap.)
@@ -2108,7 +2105,7 @@ pub(crate) fn ranked_bpe<'a>(
     Ok(crate::tokenizer::BpeSpec {
         settings,
         vocab,
-        merges: crate::tokenizer::BpeMerges::Ranked(merges),
+        merges: crate::tokenizer::BpeMerges::Ranked(ids),
     })
 }
 

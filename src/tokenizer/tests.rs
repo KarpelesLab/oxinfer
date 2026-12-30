@@ -75,6 +75,51 @@ fn merges_borrow_plain_text_and_decode_json_escapes() {
 }
 
 #[test]
+fn ranked_vocabulary_matches_all_splits_in_export() {
+    use serde_json::json;
+    // Every binary word up to nine letters is an ordinary token. The
+    // second letter takes two UTF-8 bytes in the ByteLevel alphabet.
+    let mut vocab = HashMap::new();
+    for n in 2..=1025u32 {
+        let s: String = (0..n.ilog2()).rev().map(|i| if n >> i & 1 == 0 { 'a' } else { 'Ġ' }).collect();
+        vocab.insert(s, n + 10);
+    }
+    // Only ordinary tokens are eligible as either side or the result.
+    vocab.insert("a#".into(), 1036);
+    vocab.insert("#".into(), 1);
+    vocab.insert("Ġ".repeat(10), 2);
+    let bpe = |ids| BpeSpec {
+        settings: json!({"model":{"type":"BPE","rank_by_id":true}}),
+        vocab: vocab.clone(),
+        merges: BpeMerges::Ranked(ids),
+    };
+    let ids = 12..=1036;
+    let direct = bpe(ids.clone().collect()).build().unwrap();
+    let sparse = bpe(ids.clone().rev().collect()).build().unwrap();
+    let exported = from_value(&bpe(ids.collect()).into_json()).unwrap();
+    let mut rnd = 27u32;
+    let mut text = String::new();
+    let check = |s: &str| {
+        let expect = exported.encode_literal(s).unwrap();
+        assert_eq!(direct.encode_literal(s).unwrap(), expect, "{s:?}");
+        assert_eq!(sparse.encode_literal(s).unwrap(), expect, "{s:?}");
+    };
+    for _ in 0..16 {
+        text.clear();
+        for n in 0..96 {
+            rnd = rnd.wrapping_mul(1664525).wrapping_add(1013904223);
+            text.push(if rnd >> 31 == 0 { 'a' } else { 'Ġ' });
+            if n % 3 == 0 {
+                check(&text);
+            }
+        }
+    }
+    for s in ["a#", "a🦀a", "ĠĠĠĠĠĠĠĠĠĠ", "aĠĠĠĠa#a", "aaaaaaaaaaaa"] {
+        check(s);
+    }
+}
+
+#[test]
 fn short_bpe_matches_the_heap_for_both_ranking_rules() {
     // Identical merge graphs on two alphabets. Greek letters are beyond
     // the ByteLevel table so the second always uses the general heap.

@@ -332,7 +332,7 @@ The input was the first GGUF part's header, including its real vocabulary.
 
 ### Native Mistral, Qwen4 and Kimi tokenizers
 
-The Mistral 5 loader now builds the merge table from `tekken.json` ranks.
+The Mistral 5 loader takes merge ranks from `tekken.json`.
 Qwen4 and Kimi share a reader for `tiktoken.model` and retain their own
 split patterns, reserved tokens and whole-word lookup rules.
 
@@ -357,7 +357,7 @@ and on decoding with and without special tokens.
 ### Tokenizer load and decode on the host (December 30)
 
 Native Tekken loading reads ranks and token bytes directly from the JSON.
-The tiktoken readers resolve each pair of IDs while finding the splits.
+The first direct readers resolved each pair of IDs while finding the splits.
 Dense vocabularies keep all reverse-lookup text in one string, and ByteLevel
 decoding writes a single byte buffer across token boundaries.
 
@@ -400,6 +400,30 @@ in 9.2 ms, down from 16.6 ms. Sixteen copies of `tools/bench/corpus.txt`
 (77,488 tokens) took 16.7 ms, down from 33.8 ms. These are eight paired
 runs with the tokenizer already loaded. The IDs matched byte for byte.
 The 11-token input and Qwen4 timings showed no consistent gain.
+
+### ASCII splits and implicit ranks
+
+For common ByteLevel split patterns the encoder scans ASCII runs directly.
+It passes uncertain matches at Unicode boundaries to the regex engine.
+These medians isolate that change on the same Threadripper, with eight
+fresh processes per build. The two inputs are eight copies of
+`src/gguf.rs` (1,179,088 bytes) and eight copies of `tools/bench/corpus.txt`
+(122,504 bytes). Times cover `Tokenizer::encode` after loading.
+
+| Tokenizer | Code before | Code after | Corpus before | Corpus after |
+|---|---:|---:|---:|---:|
+| NemoChonk Nano 95B Tekken | 54.6 ms | 26.6 ms | 5.6 ms | 3.5 ms |
+| Qwen4-35B-A3B GSQ-RCO IQ2_S GGUF | 65.8 ms | 23.7 ms | 6.7 ms | 3.1 ms |
+| Nemotron-Labs-Cascade-3-30B-A3B | 50.3 ms | 24.3 ms | 5.4 ms | 2.8 ms |
+| Muse-Glimmer-1.5-30B NVFP4 | 57.1 ms | 26.6 ms | 5.9 ms | 2.8 ms |
+
+A further change lets the Tekken and tiktoken readers keep the ordinary
+tokens in rank order and consult the vocabulary for each merge. Only
+export to `tokenizer.json` needs to list every valid split. In a second
+run of eight pairs on NemoChonk Nano 95B, median tokenizer load fell from
+652 to 236 ms and process RSS after loading from 67 to 52 MiB. Every ID
+and the encodings and decodings of 850 randomized prompts matched,
+including combinations of special tokens, Unicode and ASCII.
 
 ### Tensors the loader does not read
 
