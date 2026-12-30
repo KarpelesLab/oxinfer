@@ -4,6 +4,7 @@
 use super::registry::{ImageModel, Kind, Loaded};
 use super::{Api, ApiError, ApiRequest, ApiResponse, ApiResult, Output, Sink, now};
 use crate::engine::Flow;
+use crate::hunyuan_world::Mode as WorldMode;
 use crate::video::RgbImage;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -262,6 +263,7 @@ struct ImageJob {
     seed: Option<u64>,
     steps: Option<usize>,
     guidance: Option<f32>,
+    true_cfg: Option<f32>,
     strength: Option<f32>,
     as_url: bool,
     /// Server-sent events with the progress and the images (`stream: true`).
@@ -291,6 +293,9 @@ impl ImageJob {
         };
         let model = s("model").ok_or_else(|| ApiError::bad("model is required").param("model"))?;
         let prompt = s("prompt").ok_or_else(|| ApiError::bad("prompt is required").param("prompt"))?;
+        if get("world_mode").is_some_and(|v| !v.is_null()) {
+            return Err(ApiError::bad("world_mode is a model setting. Choose the configured panorama model by id.").param("world_mode"));
+        }
         let n = num("n")?.unwrap_or(1.0) as usize;
         if !(1..=10).contains(&n) {
             return Err(ApiError::bad("n must be between 1 and 10").param("n"));
@@ -344,6 +349,7 @@ impl ImageJob {
             seed: num("seed")?.map(|v| v as u64),
             steps: num("steps")?.or(num("num_inference_steps")?).map(|v| v as usize),
             guidance: num("guidance")?.or(num("guidance_scale")?).map(|v| v as f32),
+            true_cfg: num("true_cfg_scale")?.or(num("true_cfg")?).map(|v| v as f32),
             strength: num("strength")?.map(|v| v as f32),
             as_url,
             extra: EXTRA_KEYS
@@ -353,6 +359,63 @@ impl ImageJob {
             stream,
             ..Self::default()
         })
+    }
+
+    /// Check the inputs before loading a FLUX base. A mask means the input is
+    /// already projected and supplies the default output size, as in the CLI.
+    fn panorama_options(&self, mode: WorldMode) -> ApiResult<crate::flux::Options> {
+        let image = self.images.first();
+        match mode {
+            WorldMode::Text if image.is_some() || self.mask.is_some() => {
+                return Err(ApiError::bad("PanoDiT-Text takes only a prompt").param("image"));
+            }
+            WorldMode::Text if self.prompt.trim().is_empty() => {
+                return Err(ApiError::bad("PanoDiT-Text needs a nonempty prompt").param("prompt"));
+            }
+            WorldMode::Text => {}
+            _ if self.images.len() != 1 => {
+                return Err(ApiError::bad("HunyuanWorld needs exactly one image at /v1/images/edits").param("image"));
+            }
+            WorldMode::Scene | WorldMode::Sky if self.mask.is_none() => {
+                return Err(ApiError::bad("PanoInpaint needs a panorama and a white-to-repaint mask").param("mask"));
+            }
+            _ => {}
+        }
+        let mut o = mode.options();
+        if let (Some(im), Some(mask)) = (image, &self.mask) {
+            if im.height.checked_mul(2) != Some(im.width) {
+                return Err(ApiError::bad("expected a 2:1 panorama with a mask").param("image"));
+            }
+            if (im.width, im.height) != (mask.width, mask.height) {
+                return Err(ApiError::bad("mask dimensions must match the panorama").param("mask"));
+            }
+            o.width = Some(im.width);
+            o.height = Some(im.height);
+        }
+        if let Some((w, h)) = self.size {
+            o.width = Some(w);
+            o.height = Some(h);
+        }
+        if let (Some(w), Some(h)) = (o.width, o.height)
+            && (!(64..=2048).contains(&h) || !h.is_multiple_of(16) || h * 2 != w)
+        {
+            return Err(ApiError::bad("HunyuanWorld needs a 2:1 size, height 64 to 2048 and divisible by 16").param("size"));
+        }
+        if self.strength.is_some_and(|s| s != 1.) {
+            return Err(ApiError::bad("HunyuanWorld requires full strength (1)").param("strength"));
+        }
+        if self.steps == Some(0) {
+            return Err(ApiError::bad("HunyuanWorld needs at least one step").param("steps"));
+        }
+        if self.guidance.is_some_and(|g| !g.is_finite()) || self.true_cfg.is_some_and(|g| !g.is_finite()) {
+            return Err(ApiError::bad("guidance and true_cfg_scale must be finite"));
+        }
+        o.seed = self.seed.unwrap_or(o.seed);
+        o.steps = self.steps.or(o.steps);
+        o.guidance = self.guidance.or(o.guidance);
+        o.true_cfg_scale = self.true_cfg.unwrap_or(o.true_cfg_scale);
+        o.negative_prompt = self.negative.clone().filter(|s| !s.is_empty());
+        Ok(o)
     }
 }
 
@@ -414,6 +477,11 @@ fn setting(v: &Value) -> String {
 /// `POST /v1/images/generations`.
 pub(super) fn image_generations(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
     let job = ImageJob::parse(&|k| body.get(k).cloned())?;
+    if let Some(key) = ["image", "images", "mask"].into_iter().find(|k| !body[*k].is_null())
+        && api.models.check_image(&job.model)?.is_some()
+    {
+        return Err(ApiError::bad("send panorama images and masks as files at /v1/images/edits").param(key));
+    }
     run_images(api, job, "image_generation")
 }
 
@@ -431,7 +499,11 @@ pub(super) fn image_edits(api: &Arc<Api>, req: &ApiRequest) -> ApiResult<Output>
         return Err(ApiError::bad("image is required").param("image"));
     }
     job.images = decode_images(images)?;
-    if let Some(m) = field(&parts, "mask") {
+    let mut masks = parts.iter().filter(|p| p.name == "mask");
+    if let Some(m) = masks.next() {
+        if masks.next().is_some() {
+            return Err(ApiError::bad("edits take a single mask").param("mask"));
+        }
         job.mask = decode_images(vec![m.data.clone()])?.pop();
     }
     run_images(api, job, "image_edit")
@@ -450,7 +522,9 @@ fn image_json(job: &ImageJob, (w, h, rgb): &(usize, usize, Vec<u8>)) -> Value {
 /// Runs an image request: one JSON response, or with `stream` server-sent events
 /// ([`stream_images`]). `event` is OpenAI's event prefix (`image_generation`, `image_edit`).
 fn run_images(api: &Arc<Api>, job: ImageJob, event: &'static str) -> ApiResult<Output> {
-    api.models.check(&job.model, Kind::Image)?;
+    if let Some(mode) = api.models.check_image(&job.model)? {
+        job.panorama_options(mode)?;
+    }
     if job.stream {
         let api = api.clone();
         return Ok(Output::Stream {
@@ -584,8 +658,8 @@ fn generate_images(
     };
     let (w, h) = (job.size.map(|s| s.0), job.size.map(|s| s.1));
     let first = job.images.first();
-    if job.mask.is_some() && !matches!(m, ImageModel::Sd(_) | ImageModel::QwenImage(_)) {
-        bail!("masks are supported by Stable Diffusion and Qwen-Image models only");
+    if job.mask.is_some() && !matches!(m, ImageModel::Sd(_) | ImageModel::QwenImage(_) | ImageModel::HunyuanWorld(..)) {
+        bail!("masks are supported by Stable Diffusion, Qwen-Image and HunyuanWorld models only");
     }
     // compel's prompt syntax is Stable Diffusion's (1.x / 2.x / XL).
     let prompt_syntax = match job.extra.iter().find(|(k, _)| k == "prompt_syntax") {
@@ -710,6 +784,17 @@ fn generate_images(
                     Some(im) => pipe.edit(im, &job.prompt, &o, &mut step)?,
                     None => pipe.generate(&job.prompt, &o, &mut step)?,
                 };
+                (img.width, img.height, img.rgb)
+            }
+            ImageModel::HunyuanWorld(pipe, mode) => {
+                let mut o = job.panorama_options(*mode).map_err(|e| anyhow::anyhow!(e.message))?;
+                o.seed = o.seed.wrapping_add(i as u64);
+                let inputs = crate::flux::Inputs {
+                    init: first,
+                    mask: job.mask.as_ref(),
+                    ..Default::default()
+                };
+                let (img, _) = pipe.panorama(*mode, job.prompt.trim(), &inputs, &o, &mut step)?;
                 (img.width, img.height, img.rgb)
             }
             ImageModel::QwenImage(pipe) => {
@@ -1796,6 +1881,117 @@ mod tests {
         assert_eq!(ImageJob::parse(&|k| bad.get(k).cloned()).err().unwrap().param, Some("size"));
         let bad = json!({"model": "sd", "prompt": "x", "n": 0});
         assert!(ImageJob::parse(&|k| bad.get(k).cloned()).is_err());
+    }
+
+    #[test]
+    fn panorama_settings() {
+        let image = |w, h| RgbImage {
+            width: w,
+            height: h,
+            data: vec![127; w * h * 3],
+        };
+        let mut job = ImageJob::parse(&|k| json!({"model":"world","prompt":"lake"}).get(k).cloned()).unwrap();
+        let o = job.panorama_options(WorldMode::Text).unwrap();
+        assert_eq!((o.width, o.height, o.steps, o.seed), (Some(1920), Some(960), Some(50), 42));
+        assert!(job.panorama_options(WorldMode::Image).is_err());
+        job.images.push(image(128, 96));
+        let o = job.panorama_options(WorldMode::Image).unwrap();
+        assert_eq!((o.width, o.height, o.true_cfg_scale), (Some(1920), Some(960), 2.));
+        assert!(job.panorama_options(WorldMode::Text).is_err());
+        assert!(job.panorama_options(WorldMode::Scene).is_err());
+        job.mask = Some(image(128, 96));
+        assert!(job.panorama_options(WorldMode::Image).is_err());
+        job.images[0] = image(128, 64);
+        assert!(job.panorama_options(WorldMode::Sky).is_err());
+        job.mask = Some(image(128, 64));
+        job.prompt.clear();
+        for mode in [WorldMode::Image, WorldMode::Scene, WorldMode::Sky] {
+            let o = job.panorama_options(mode).unwrap();
+            assert_eq!((o.width, o.height), (Some(128), Some(64)));
+            if mode != WorldMode::Image {
+                assert_eq!((o.seed, o.true_cfg_scale), (25, 5.));
+            }
+        }
+        assert_eq!(job.panorama_options(WorldMode::Sky).unwrap().guidance, Some(20.));
+        job.images.push(image(128, 64));
+        assert!(job.panorama_options(WorldMode::Sky).is_err());
+        let body = json!({"model":"world","prompt":"", "size":"256x128","guidance":"7.5","steps":4,"true_cfg_scale":"3",
+                          "seed":"17","negative_prompt":"fog"});
+        let mut edit = ImageJob::parse(&|k| body.get(k).cloned()).unwrap();
+        edit.images.push(image(128, 64));
+        edit.mask = job.mask;
+        let o = edit.panorama_options(WorldMode::Scene).unwrap();
+        assert_eq!((o.width, o.height, o.steps, o.seed), (Some(256), Some(128), Some(4), 17));
+        assert_eq!(
+            (o.guidance, o.true_cfg_scale, o.negative_prompt.as_deref()),
+            (Some(7.5), 3., Some("fog"))
+        );
+        edit.strength = Some(0.5);
+        assert!(edit.panorama_options(WorldMode::Scene).is_err());
+    }
+
+    #[cfg(feature = "media")]
+    #[test]
+    fn panorama_routes_validate_before_load() {
+        let dir = crate::testdir::TestDir::new("server-panorama");
+        let adapter = dir.join(WorldMode::Sky.adapter());
+        std::fs::create_dir_all(adapter.parent().unwrap()).unwrap();
+        std::fs::write(adapter, []).unwrap();
+        let opts = format!(
+            "keys_dir=none; update_check=0; log=0; model=pano={0}; model=sky={0},world_mode=sky",
+            dir.display()
+        );
+        let api = Api::new(super::super::ServerOptions::from_pairs(&opts).unwrap()).unwrap();
+        let check = |req: ApiRequest, param: &str| {
+            let r = api.handle(&req).collect();
+            let v: Value = serde_json::from_slice(&r.body).unwrap();
+            assert_eq!(r.status, 400, "{v}");
+            assert_eq!(v["error"]["param"], param, "{v}");
+        };
+        for (body, param) in [
+            (json!({"model":"pano","prompt":"lake","size":"512x512","stream":true}), "size"),
+            (json!({"model":"pano","prompt":" "}), "prompt"),
+            (json!({"model":"pano","prompt":"lake","mask":"not a file"}), "mask"),
+            (json!({"model":"sky","prompt":""}), "image"),
+            (json!({"model":"pano","prompt":"lake","world_mode":"sky"}), "world_mode"),
+        ] {
+            check(ApiRequest::post_json("/v1/images/generations", &body.to_string()), param);
+        }
+        let png = crate::png::encode_rgb(128, 64, &vec![127; 128 * 64 * 3]);
+        let mut body = b"--XyZ\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nsky\r\n--XyZ\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\n\r\n--XyZ\r\nContent-Disposition: form-data; name=\"image\"; filename=\"p.png\"\r\n\r\n".to_vec();
+        body.extend_from_slice(&png);
+        body.extend_from_slice(b"\r\n--XyZ--\r\n");
+        check(
+            ApiRequest::new("POST", "/v1/images/edits", Some("multipart/form-data; boundary=XyZ"), body),
+            "mask",
+        );
+    }
+
+    #[test]
+    fn panorama_steps_on_tiny_flux() -> anyhow::Result<()> {
+        let dir = crate::testdir::TestDir::new("server-tiny-world");
+        crate::flux::tiny::write_pipeline(&dir, false)?;
+        let body = json!({"model":"pano","prompt":"lake","size":"128x64","seed":7,"steps":1});
+        let job = ImageJob::parse(&|k| body.get(k).cloned()).unwrap();
+        crate::gpu::on_cpu(|| {
+            let opts = crate::flux::LoadOptions {
+                device: crate::platform::DevicePref::Cpu,
+                ..Default::default()
+            };
+            let pipe = crate::flux::Pipeline::load(dir.to_str().unwrap(), &opts)?;
+            let mut model = ImageModel::HunyuanWorld(pipe, WorldMode::Text);
+            let mut calls = Vec::new();
+            let images = generate_images(&mut model, &job, 7, &mut |i, k, n| {
+                calls.push((i, k, n));
+                true
+            })?;
+            assert_eq!(calls, [(0, 1, 1)]);
+            assert_eq!(images.len(), 1);
+            let (w, h, rgb) = &images[0];
+            assert_eq!((*w, *h, rgb.len()), (128, 64, 128 * 64 * 3));
+            assert!(image_json(&job, &images[0])["b64_json"].as_str().unwrap().starts_with("iVBOR"));
+            Ok(())
+        })
     }
 
     /// The GigaAM encoders' embeddings at `/v1/embeddings` (audio in `input_audio` parts) and

@@ -269,6 +269,9 @@ impl ModelSpec {
                 )
             })?;
         }
+        if let Some(value) = self.option("world_mode") {
+            registry::world_mode(value)?;
+        }
         for (k, _) in &self.options {
             if ["threads", "qos", "efficiency_threads"].contains(&k.as_str()) {
                 bail!("{}: {k} is a server-wide setting, not a model option", self.id);

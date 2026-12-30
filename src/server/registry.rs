@@ -4,6 +4,7 @@
 use super::activity;
 use super::{ApiError, ApiResult, ModelSpec};
 use crate::engine::{Engine, EngineOptions, EnginePool, Message, PoolGuard};
+use crate::hunyuan_world::{self, Mode as WorldMode};
 use crate::model::Quant;
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
@@ -70,6 +71,7 @@ impl Kind {
 pub(crate) enum ImageKind {
     Sd,
     Flux,
+    HunyuanWorld,
     QwenImage,
     OmniGen2,
     Step1x,
@@ -100,6 +102,7 @@ pub(crate) struct EmbedModel {
 pub(crate) enum ImageModel {
     Sd(crate::sd::Pipeline),
     Flux(crate::flux::Pipeline),
+    HunyuanWorld(crate::flux::Pipeline, WorldMode),
     QwenImage(crate::qwen_image::Pipeline),
     OmniGen2(crate::omnigen2::Pipeline),
     Step1x(crate::step1x::Pipeline),
@@ -299,6 +302,7 @@ impl Entry {
                             .then_some((Kind::Speech, None))
                             .or_else(|| crate::voice_isolator::is_repo_id(&spec.source).then_some((Kind::Isolation, None)))
                             .or_else(|| crate::ocria::is_repo_id(&spec.source).then_some((Kind::Ocr, None)))
+                            .or_else(|| hunyuan_world::is_world(p).then_some((Kind::Image, Some(ImageKind::HunyuanWorld))))
                     })
                     .and_then(|d| match spec.option("kind").and_then(Kind::parse) {
                         Some(k) if k != d.0 => None,
@@ -976,10 +980,25 @@ impl Registry {
 
     /// Checks that `id` is listed and, when its kind is already known, that it is `want`.
     pub fn check(&self, id: &str, want: Kind) -> ApiResult<()> {
+        self.checked_entry(id, want).map(|_| ())
+    }
+
+    fn checked_entry(&self, id: &str, want: Kind) -> ApiResult<&Entry> {
         let e = self.find(id)?;
         match e.kind() {
             Some(k) if k != want => Err(self.wrong_kind(e, k, want)),
-            _ => Ok(()),
+            _ => Ok(e),
+        }
+    }
+
+    /// A panorama entry selects one adapter at load time. Check its inputs
+    /// before fetching either the adapter or the corresponding FLUX base.
+    pub(super) fn check_image(&self, id: &str) -> ApiResult<Option<WorldMode>> {
+        let e = self.checked_entry(id, Kind::Image)?;
+        if matches!(*lock(&e.detected), Some((Kind::Image, Some(ImageKind::HunyuanWorld)))) {
+            Ok(Some(world_mode(e.spec.option("world_mode").unwrap_or("text"))?))
+        } else {
+            Ok(None)
         }
     }
 
@@ -1179,8 +1198,11 @@ impl Registry {
     /// Fetches every model (and detects its kind).
     pub fn download(&self) -> Result<()> {
         for e in self.active() {
-            self.detect(e)?;
-            if e.spec.source.contains('/') && !Path::new(&e.spec.source).exists() {
+            if let (_, Some(ImageKind::HunyuanWorld)) = self.detect(e)? {
+                // As for the CLI, only the selected adapter. The FLUX base is separate.
+                let mode = world_mode(e.spec.option("world_mode").unwrap_or("text"))?;
+                hunyuan_world::resolve_adapter(Path::new(&e.spec.source), mode, self.cache_dir.as_deref())?;
+            } else if e.spec.source.contains('/') && !Path::new(&e.spec.source).exists() {
                 crate::engine::resolve_model_for(
                     &e.spec.source,
                     self.cache_dir.as_deref(),
@@ -1419,6 +1441,7 @@ impl Registry {
             // Told apart by its name: the repository has no config.json to probe.
             _ if crate::zonos::is_zonos(Path::new(&e.spec.source)) => (Kind::Speech, None),
             _ if crate::ltx::is_repo(&e.spec.source) => (Kind::Video, None),
+            _ if hunyuan_world::is_world(Path::new(&e.spec.source)) => (Kind::Image, Some(ImageKind::HunyuanWorld)),
             _ if !Path::new(&e.spec.source).exists() && crate::fish::is_drama(Path::new(&e.spec.source)) => (Kind::Speech, None),
             _ if !Path::new(&e.spec.source).exists() && crate::voice_isolator::is_repo_id(&e.spec.source) => (Kind::Isolation, None),
             _ if !Path::new(&e.spec.source).exists() && crate::ocria::is_repo_id(&e.spec.source) => (Kind::Ocr, None),
@@ -1814,6 +1837,16 @@ fn spec_draft_on(spec: &ModelSpec, expected: impl FnOnce(crate::platform::Device
     }
 }
 
+pub(super) fn world_mode(value: &str) -> Result<WorldMode> {
+    Ok(match value {
+        "text" => WorldMode::Text,
+        "image" => WorldMode::Image,
+        "scene" => WorldMode::Scene,
+        "sky" => WorldMode::Sky,
+        _ => bail!("world_mode={value}: expected text, image, scene or sky"),
+    })
+}
+
 fn load_image(ik: ImageKind, src: &str, opts: &[(&str, &str)], cache_dir: Option<&Path>, cache: Option<&str>) -> Result<ImageModel> {
     // Applies the options to a loader's option struct (with the cache directory when it takes one).
     macro_rules! options {
@@ -1854,6 +1887,21 @@ fn load_image(ik: ImageKind, src: &str, opts: &[(&str, &str)], cache_dir: Option
             src,
             &options!(crate::flux::LoadOptions::default(), true),
         )?),
+        ImageKind::HunyuanWorld => {
+            let mut mode = WorldMode::Text;
+            let mut o = crate::flux::LoadOptions {
+                cache_dir: cache_dir.map(Path::to_path_buf),
+                ..Default::default()
+            };
+            for &(k, v) in opts {
+                if k == "world_mode" {
+                    mode = world_mode(v)?;
+                } else {
+                    o.set(k, v)?;
+                }
+            }
+            ImageModel::HunyuanWorld(hunyuan_world::load(Path::new(src), mode, o)?, mode)
+        }
         ImageKind::QwenImage => ImageModel::QwenImage(crate::qwen_image::Pipeline::load(
             src,
             options!(crate::qwen_image::Options::default(), false),
@@ -2056,6 +2104,9 @@ pub(crate) fn detect_path(path: &Path, source: &str) -> (Kind, Option<ImageKind>
     if crate::zonos::is_zonos(path) || crate::fish::is_drama(path) {
         return (Kind::Speech, None);
     }
+    if hunyuan_world::is_world(path) {
+        return img(ImageKind::HunyuanWorld);
+    }
     if crate::nemotron_image::is_nemotron_image(path) {
         return img(ImageKind::NemotronImage);
     }
@@ -2184,7 +2235,20 @@ fn cached_ggufs(source: &str, cache_dir: Option<&Path>) -> Option<Vec<String>> {
 fn local_path(source: &str, cache_dir: Option<&Path>) -> Option<PathBuf> {
     let p = Path::new(source);
     if p.exists() {
-        return Some(crate::gguf::model_in_dir(p).unwrap_or_else(|| p.to_path_buf()));
+        // The transformer GGUF can live beside HunyuanWorld's adapter folders.
+        return Some(
+            crate::gguf::model_in_dir(p)
+                .filter(|_| !hunyuan_world::is_world(p))
+                .unwrap_or_else(|| p.to_path_buf()),
+        );
+    }
+    if hunyuan_world::is_world(p) {
+        // The aliases share one repository, and it has no model_index.json.
+        let dir = cache_dir
+            .map(Path::to_path_buf)
+            .or_else(cache_root)?
+            .join(hunyuan_world::REPO.replace('/', "--"));
+        return hunyuan_world::is_world(&dir).then_some(dir);
     }
     // One file of a repository (`org/name/path/file`): where a fetch of it puts it.
     if let Some((repo, file)) = crate::model_cache::file_spec(source) {
@@ -2229,13 +2293,34 @@ fn estimate(spec: &ModelSpec, cache_dir: Option<&Path>) -> u64 {
     // (A repo without a config file oxinfer probes, such as ZONOS3: its cache folder.)
     let found =
         local_path(&spec.source, cache_dir).or_else(|| crate::model_cache::folder_of(&spec.source, cache_dir).filter(|f| f.is_dir()));
-    let Some(path) = found else {
-        return 0;
-    };
-    let bytes = disk_bytes(&path, 0);
-    let factor = match (crate::gguf::is_gguf(&path), spec.option("quant")) {
+    if hunyuan_world::is_world(Path::new(&spec.source))
+        && let Ok(mode) = world_mode(spec.option("world_mode").unwrap_or("text"))
+    {
+        // A panorama model keeps one adapter and a separate FLUX pipeline. Only
+        // count the components it uses, including externally supplied weights.
+        let base = local_path(spec.option("base").unwrap_or(mode.base()), cache_dir);
+        let part = |dir: &str, key: &str, quant: Option<&str>| {
+            let path = match spec.option(key) {
+                Some(src) => local_path(src, cache_dir),
+                None => base.as_ref().map(|b| b.join(dir)),
+            };
+            path.map_or(0, |p| weight_bytes(&p, quant))
+        };
+        let quant = spec.option("quant");
+        return found.map_or(0, |dir| disk_bytes(&dir.join(mode.adapter()), 0))
+            + part("transformer", "transformer", quant)
+            + part("text_encoder_2", "text_encoder", spec.option("text_quant").or(quant))
+            + base.as_ref().map_or(0, |dir| disk_bytes(&dir.join("text_encoder"), 0))
+            + part("vae", "vae", None);
+    }
+    found.map_or(0, |path| weight_bytes(&path, spec.option("quant")))
+}
+
+fn weight_bytes(path: &Path, quant: Option<&str>) -> u64 {
+    let bytes = disk_bytes(path, 0);
+    let factor = match (crate::gguf::is_gguf(path), quant) {
         // Drama 3: nine tenths of it are FP8 experts, kept as stored.
-        _ if crate::fish::is_drama(&path) => 1.0,
+        _ if crate::fish::is_drama(path) => 1.0,
         (false, Some("q4" | "q4_0")) => 0.3,
         (false, Some("q8" | "int8")) => 0.55,
         _ => 1.0,
@@ -2335,6 +2420,71 @@ mod tests {
             "{}",
             e.message
         );
+    }
+
+    #[test]
+    fn detect_hunyuan_world() {
+        let dir = crate::testdir::TestDir::new("server-world");
+        let adapter = dir.join(WorldMode::Sky.adapter());
+        std::fs::create_dir_all(adapter.parent().unwrap()).unwrap();
+        std::fs::write(&adapter, []).unwrap();
+        let specs = [
+            ModelSpec::parse("pano=tencent/HunyuanWorld-1").unwrap(),
+            ModelSpec::parse("photo=HunyuanWorld-1.0,world_mode=image").unwrap(),
+            ModelSpec::parse("scene=tencent/HunyuanWorld-1.0,world_mode=scene").unwrap(),
+            ModelSpec::parse(&format!("sky={},world_mode=sky", dir.display())).unwrap(),
+        ];
+        let registry = Registry::new(&specs, None, Some(dir.join("cache")), false);
+        for (id, mode) in [
+            ("pano", WorldMode::Text),
+            ("photo", WorldMode::Image),
+            ("scene", WorldMode::Scene),
+            ("sky", WorldMode::Sky),
+        ] {
+            assert_eq!(registry.check_image(id).unwrap(), Some(mode));
+            let entry = registry.find(id).unwrap();
+            assert_eq!(entry.kind(), Some(Kind::Image));
+            *lock(&entry.detected) = None;
+            assert_eq!(registry.detect(entry).unwrap(), (Kind::Image, Some(ImageKind::HunyuanWorld)));
+        }
+        assert!(ModelSpec::parse("pano=tencent/HunyuanWorld-1,world_mode=auto").is_err());
+        // A missing adapter fails before the loader touches the larger base.
+        let err = load_image(
+            ImageKind::HunyuanWorld,
+            dir.to_str().unwrap(),
+            &[("world_mode", "scene"), ("device", "cpu"), ("quant", "q8")],
+            None,
+            None,
+        )
+        .err()
+        .unwrap();
+        assert!(err.to_string().contains(WorldMode::Scene.adapter()), "{err}");
+    }
+
+    #[test]
+    fn world_cache_and_base_size() {
+        let root = crate::testdir::TestDir::new("server-world-cache");
+        let dir = root.join("tencent--HunyuanWorld-1");
+        let base = root.join(WorldMode::Text.base().replace('/', "--"));
+        let weights = |path: PathBuf, bytes: u64| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::File::create(path).unwrap().set_len(bytes).unwrap();
+        };
+        weights(dir.join(WorldMode::Text.adapter()), 10);
+        weights(dir.join(WorldMode::Sky.adapter()), 15);
+        weights(base.join("model_index.json"), 0);
+        let n = 2 << 20;
+        for component in ["transformer", "text_encoder", "text_encoder_2", "vae"] {
+            weights(base.join(component).join("model.safetensors"), n);
+        }
+        let mut spec = ModelSpec::parse("pano=HunyuanWorld-1.0").unwrap();
+        assert_eq!(local_path(&spec.source, Some(&root)), Some(dir.clone()));
+        assert_eq!(estimate(&spec, Some(&root)), 10 + 4 * n);
+        let tr = dir.join("alternative.gguf");
+        weights(tr.clone(), 100);
+        assert_eq!(local_path(dir.to_str().unwrap(), None), Some(dir));
+        spec.options.push(("transformer".into(), tr.display().to_string()));
+        assert_eq!(estimate(&spec, Some(&root)), 10 + 3 * n + 100);
     }
 
     #[test]
