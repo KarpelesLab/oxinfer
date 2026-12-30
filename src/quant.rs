@@ -306,6 +306,9 @@ impl QSrc for f32 {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[path = "quant_neon.rs"]
+pub(crate) mod neon;
 #[cfg(target_arch = "x86_64")]
 #[path = "quant_x86.rs"]
 mod x86;
@@ -1977,6 +1980,9 @@ pub fn dequantize_block_q4(m: &Q4Matrix, r0: usize, r1: usize, k0: usize, k1: us
         // SAFETY: AVX2 and F16C checked, q4_rows supplies full blocks.
         return unsafe { x86::dequant_q4(m, r0, r1, k0, k1, out) };
     }
+    #[cfg(target_arch = "aarch64")]
+    q4_rows(m, r0, r1, k0, k1, out, neon::expand_q4);
+    #[cfg(not(target_arch = "aarch64"))]
     q4_rows(m, r0, r1, k0, k1, out, |q, d, bias, y| {
         let scale = f16_to_f32(d);
         for j in 0..16 {

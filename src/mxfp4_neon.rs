@@ -5,20 +5,8 @@
 use super::{KVALUES_MXFP4, e8m0_half};
 use std::arch::aarch64::*;
 
-/// Each doubled E2M1 value has an exact f32 encoding with both low bytes
-/// zero. Two small byte tables give the other bytes without integer to
-/// float conversions, including +0 for both zero codes.
-const HIGH_BYTES: [[u8; 16]; 2] = {
-    let mut bytes = [[0; 16]; 2];
-    let mut i = 0;
-    while i < 16 {
-        let v = (KVALUES_MXFP4[i] as f32).to_bits();
-        bytes[0][i] = (v >> 16) as u8;
-        bytes[1][i] = (v >> 24) as u8;
-        i += 1;
-    }
-    bytes
-};
+/// Doubled E2M1 values including +0 for both zero codes.
+const VALUES: crate::quant::neon::NibbleTable = crate::quant::neon::NibbleTable::new(KVALUES_MXFP4);
 
 #[inline(always)]
 fn values(codes: &[u8; 16]) -> [float32x4_t; 8] {
@@ -27,18 +15,9 @@ fn values(codes: &[u8; 16]) -> [float32x4_t; 8] {
         let c = vld1q_u8(codes.as_ptr());
         let low = vandq_u8(c, vdupq_n_u8(15));
         let high = vshrq_n_u8::<4>(c);
-        let t0 = vld1q_u8(HIGH_BYTES[0].as_ptr());
-        let t1 = vld1q_u8(HIGH_BYTES[1].as_ptr());
-        let mut out = [vdupq_n_f32(0.0); 8];
-        for (i, ix) in [vzip1q_u8(low, high), vzip2q_u8(low, high)].into_iter().enumerate() {
-            let (a, b) = (vqtbl1q_u8(t0, ix), vqtbl1q_u8(t1, ix));
-            for (j, bytes) in [vzip1q_u8(a, b), vzip2q_u8(a, b)].into_iter().enumerate() {
-                let bits = vreinterpretq_u16_u8(bytes);
-                out[4 * i + 2 * j] = vreinterpretq_f32_u32(vshll_n_u16::<16>(vget_low_u16(bits)));
-                out[4 * i + 2 * j + 1] = vreinterpretq_f32_u32(vshll_high_n_u16::<16>(bits));
-            }
-        }
-        out
+        let a = VALUES.lookup(vzip1q_u8(low, high));
+        let b = VALUES.lookup(vzip2q_u8(low, high));
+        [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]
     }
 }
 
