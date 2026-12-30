@@ -88,6 +88,12 @@ branching conversation, the cache can restore a shared system prompt or the prec
 prompt up to its last token. Changing `OXINFER_NEMOTRON_KEEP`, the activation planes or
 the embedding table setting selects a separate cache entry.
 
+On a Threadripper 9970X, `examples/session_check.rs` with the NVIDIA Cascade 3
+checkpoint (`382ac0c7`, `--cpu --mmap --quant q4 --threads 12`) read 1,153 prompt tokens
+in 10.29 s, wrote a 64.1 MB snapshot in 46 ms and restored it in 54 ms. At each of
+32 greedy steps the original, restored and freshly recomputed sessions gave identical
+logits, bit for bit. These times exclude model loading.
+
 ### On CUDA
 
 Since December 20 the CUDA plans take the model (before, they declined it at its first Mamba-2
