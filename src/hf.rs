@@ -1760,6 +1760,24 @@ const EXTRA_FOLDERS: &[&str] = &[
 
 /// The files a fetch of the repository takes (besides the small ones `meta` reads).
 fn repo_files(repo: &str, list: &Listing, meta: &mut Meta, dir: Option<&Path>) -> Result<Vec<String>> {
+    // The panorama auxiliaries have no transformers tokenizer.json. CLIPSeg
+    // needs both original BPE files and MoGe reads a single PyTorch archive.
+    let required: &[&str] = if repo.eq_ignore_ascii_case(crate::hunyuan_world::segment::REPO) {
+        &["config.json", "vocab.json", "merges.txt", "model.safetensors"]
+    } else if repo.eq_ignore_ascii_case(crate::hunyuan_world::moge::REPO) {
+        &["model.pt"]
+    } else {
+        &[]
+    };
+    if !required.is_empty() {
+        return required
+            .iter()
+            .map(|&file| {
+                list.get(file).with_context(|| format!("{repo}: missing {file}"))?;
+                Ok(file.to_owned())
+            })
+            .collect();
+    }
     let mut names: Vec<&str> = list.keys().map(String::as_str).collect();
     names.sort_unstable();
     if let Some(files) = LAYOUTS.iter().find_map(|layout| layout(&names)) {
@@ -2500,6 +2518,17 @@ mod tests {
     /// The files a fetch takes from a listing of `names` (no small file is read).
     fn files_of(names: &[&str]) -> Result<Vec<String>> {
         repo_files("org/name", &listing_of(names), &mut |n| bail!("{n}: not to be read"), None)
+    }
+
+    #[test]
+    fn hunyuan_world_auxiliary_checkpoints() -> Result<()> {
+        use crate::hunyuan_world::{moge, segment};
+        let plan = |id, files: &[&str]| repo_files(id, &listing_of(files), &mut |n| bail!("{n}: not to be read"), None);
+        let clip = ["config.json", "vocab.json", "merges.txt", "model.safetensors", "pytorch_model.bin"];
+        assert_eq!(plan(segment::REPO, &clip)?, clip[..4]);
+        assert!(plan(segment::REPO, &clip[2..]).is_err());
+        assert_eq!(plan(moge::REPO, &["model.pt", "README.md"])?, ["model.pt"]);
+        Ok(())
     }
 
     #[test]

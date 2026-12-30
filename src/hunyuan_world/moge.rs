@@ -12,6 +12,9 @@ use crate::video::RgbImage;
 use anyhow::{Context, Result, ensure};
 use std::path::Path;
 
+/// Default depth checkpoint for local scene reconstruction.
+pub const REPO: &str = "Ruicheng/moge-vitl";
+
 // The checkpoint's maximum training area, rounded down to whole patch tokens,
 // then to a square image. The backbone takes the next smaller multiple of 14.
 const SIDE: usize = 707;

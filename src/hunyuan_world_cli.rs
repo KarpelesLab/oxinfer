@@ -376,7 +376,7 @@ impl Depth {
             );
             return Ok(Self::Given(d));
         }
-        let spec = f.depth_model.as_deref().unwrap_or("Ruicheng/moge-vitl");
+        let spec = f.depth_model.as_deref().unwrap_or(moge::REPO);
         let path = Path::new(spec);
         eprintln!("[loading depth model {spec}]");
         if depth_pro::is_repo_id(spec) || depth_pro::is_depth_pro(path) || path.extension().is_some_and(|s| s == "safetensors") {
