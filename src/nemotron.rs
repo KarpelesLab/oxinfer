@@ -71,6 +71,8 @@ use std::path::Path;
 
 #[path = "nemotron_hybrid.rs"]
 mod gpu_hybrid;
+#[path = "nemotron_stream.rs"]
+mod streaming;
 
 /// Whether `model_type` is a Nemotron-H language model, alone or behind NeMo's speech front end.
 pub fn is_model_type(mt: &str) -> bool {
@@ -818,6 +820,8 @@ pub struct NemotronModel<'a> {
     /// New sessions' attention caches store half keys and values (`kv_cache=f16`; None: half
     /// where the device's copies are, [`crate::gpu::session_kv_half`], unless [`Self::host_only`]).
     pub kv_half: Option<bool>,
+    /// Managed reads for mapped blocks, routed experts and the head.
+    stream: Option<crate::stream::StreamHook>,
     /// The GPU decode plan (`crate::gpu::decode`), compiled on first use.
     gpu_plans: crate::gpu::decode::PlanCache,
     /// The split between host and device of a model too large for its CUDA card
@@ -1140,6 +1144,7 @@ impl<'a> NemotronModel<'a> {
             layers,
             act_planes: default_act_planes(),
             host_only: false,
+            stream: None,
             kv_half: None,
             gpu_plans: Default::default(),
             hybrid: Default::default(),
@@ -1271,6 +1276,7 @@ impl<'a> NemotronModel<'a> {
     pub fn logits(&self, hidden: &[f32], t: usize) -> Vec<f32> {
         let _host = crate::gpu::cpu_scope(self.host_only);
         let c = &self.cfg;
+        let _unit = crate::stream::enter(&self.stream, self.layers.len());
         let _timer = prof::start(Cat::Head);
         let _planes = self.head_planes();
         let mut logits = vec![0f32; t * c.vocab_size];
@@ -1339,6 +1345,7 @@ impl<'a> NemotronModel<'a> {
         let Some(head) = head else {
             return self.logits(last, 1)[rows.clone()].to_vec();
         };
+        let _unit = crate::stream::enter(&self.stream, self.layers.len());
         let _timer = prof::start(Cat::Head);
         let _planes = self.head_planes();
         let mut logits = vec![0f32; rows.len()];
@@ -1450,6 +1457,7 @@ impl<'a> NemotronModel<'a> {
             Some((_, x)) => x,
             None => {
                 let mut x = vec![0f32; t * h];
+                self.need_embeddings(tokens);
                 // A token past the vocabulary (the audio locator, replaced below) reads row 0.
                 for_chunks(&mut x, h, t > 1, |ti, row| {
                     let tk = tokens[ti] as usize;
@@ -1487,6 +1495,7 @@ impl<'a> NemotronModel<'a> {
         let mut hn = vec![0f32; t * h];
         let mut o = vec![0f32; t * h];
         for (l, layer) in self.layers.iter().enumerate().take(upto).skip(from) {
+            let _unit = crate::stream::enter(&self.stream, l);
             capture(l, &x);
             rmsnorm_f32w_rows(&x, h, &layer.norm, eps, &mut hn);
             o.fill(0.0);
@@ -1494,7 +1503,7 @@ impl<'a> NemotronModel<'a> {
             match (&layer.mixer, &mut sess.layers[l]) {
                 (Mixer::Mamba(m), LayerState::Mamba { conv, ssm }) => self.mamba_forward(m, &hn, t, dt_limit, conv, ssm, &mut o),
                 (Mixer::Attn(a), LayerState::Attn(cache)) => self.attn_forward(a, &hn, t, start, cache, &mut o),
-                (Mixer::Moe(m), _) => self.moe_forward(m, &hn, t, &mut o, hook.as_ref()),
+                (Mixer::Moe(m), _) => self.moe_forward(l, m, &hn, t, &mut o, hook.as_ref()),
                 (Mixer::Mlp(m), _) => self.mlp_forward(m, &hn, t, &mut o, hook.as_ref().filter(|k| k.edits(Target::Mlp)), Target::Mlp),
                 _ => unreachable!("session of another model"),
             }
@@ -1555,6 +1564,7 @@ impl<'a> NemotronModel<'a> {
         let mut x = vec![0f32; b * h];
         {
             let _timer = prof::start(Cat::Embed);
+            self.need_embeddings(toks);
             for (row, &tk) in x.chunks_mut(h).zip(toks) {
                 let tk = tk as usize;
                 self.embed.row(if tk < c.vocab_size { tk } else { 0 }, row);
@@ -1563,6 +1573,7 @@ impl<'a> NemotronModel<'a> {
         let mut hn = vec![0f32; b * h];
         let mut o = vec![0f32; b * h];
         for (l, layer) in self.layers.iter().enumerate() {
+            let _unit = crate::stream::enter(&self.stream, l);
             // (Row by row, as a one-token pass norms its row.)
             for (xr, hr) in x.chunks(h).zip(hn.chunks_mut(h)) {
                 rmsnorm_f32w_rows(xr, h, &layer.norm, eps, hr);
@@ -1619,9 +1630,13 @@ impl<'a> NemotronModel<'a> {
                     for (xr, lg) in hn.chunks(h).zip(logits.chunks_mut(ne)) {
                         crate::moe::router_logits(&m.router, xr, h, 1, lg);
                     }
-                    for ((xr, lg), yr) in hn.chunks(h).zip(logits.chunks(ne)).zip(o.chunks_mut(h)) {
-                        let r = route_sigmoid(lg, &m.bias, c.num_experts_per_tok, c.routed_scaling_factor as f32);
-                        self.moe_routed_row(m, xr, &r, yr, None);
+                    let routes: Vec<_> = logits
+                        .chunks(ne)
+                        .map(|lg| route_sigmoid(lg, &m.bias, c.num_experts_per_tok, c.routed_scaling_factor as f32))
+                        .collect();
+                    self.need_experts(l, ne, &routes);
+                    for ((xr, r), yr) in hn.chunks(h).zip(&routes).zip(o.chunks_mut(h)) {
+                        self.moe_routed_row(m, xr, r, yr, None);
                     }
                 }
                 Mixer::Mlp(m) => self.mlp_forward(m, &hn, b, &mut o, None, Target::Mlp),
@@ -1652,7 +1667,7 @@ impl<'a> NemotronModel<'a> {
 
     /// The shared expert, then each token's routed experts (sigmoid scores, the top k of score
     /// plus bias, renormalized and scaled) added to it.
-    fn moe_forward(&self, m: &Moe, x: &[f32], t: usize, y: &mut [f32], hook: Option<&NeuronHook>) {
+    fn moe_forward(&self, layer: usize, m: &Moe, x: &[f32], t: usize, y: &mut [f32], hook: Option<&NeuronHook>) {
         let c = &self.cfg;
         let (h, mi, ne) = (c.hidden_size, c.moe_intermediate_size, m.up.len());
         self.mlp_forward(&m.shared, x, t, y, hook.filter(|k| k.edits(Target::Shared)), Target::Shared);
@@ -1662,6 +1677,7 @@ impl<'a> NemotronModel<'a> {
             .chunks(ne)
             .map(|lg| route_sigmoid(lg, &m.bias, c.num_experts_per_tok, c.routed_scaling_factor as f32))
             .collect();
+        self.need_experts(layer, ne, &routes);
         let hook = hook.filter(|k| k.experts());
         if t == 1 {
             self.moe_routed_row(m, x, &routes[0], y, hook);
