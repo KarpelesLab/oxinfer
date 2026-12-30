@@ -875,15 +875,12 @@ unsafe fn store_cols<const TC: usize>(acc: &[f32; TC], accv: __m256, y: *mut f32
     }
 }
 
-/// Four consecutive NVFP4 blocks, their signed E2M1 values (doubled) plus
-/// `bias` for unsigned dot products, and their 16 scales as in `ue4m3_half`.
+/// Four consecutive NVFP4 blocks in column order for row expansion.
+/// Their E2M1 values are doubled and the E4M3 scales are halved.
 #[inline(always)]
-unsafe fn nvfp4_block(b: &[u8; 4 * 36], bias: i8) -> ([__m512i; 4], __m512) {
+unsafe fn nvfp4_block(b: &[u8; 4 * 36]) -> ([__m512i; 4], __m512) {
     let p = b.as_ptr();
-    let lut = _mm512_add_epi8(
-        _mm512_broadcast_i32x4(_mm_loadu_si128(KVALUES_MXFP4.as_ptr().cast())),
-        _mm512_set1_epi8(bias),
-    );
+    let lut = _mm512_broadcast_i32x4(_mm_loadu_si128(KVALUES_MXFP4.as_ptr().cast()));
     // Eight code bytes per group, low nibbles first then high nibbles.
     // A closure here can be compiled without this kernel's target features.
     let mut w = [_mm512_setzero_si512(); 4];
@@ -891,6 +888,11 @@ unsafe fn nvfp4_block(b: &[u8; 4 * 36], bias: i8) -> ([__m512i; 4], __m512) {
         let packed = _mm256_loadu_si256(p.add(36 * i + 4).cast());
         *v = map_nibbles::<true>(packed, lut);
     }
+    (w, nvfp4_scales(p))
+}
+
+#[inline(always)]
+unsafe fn nvfp4_scales(p: *const u8) -> __m512 {
     // Biased exponent + mantissa line up at bit 20. For subnormals, use
     // exponent 1 and subtract its implicit leading 1 (2^-7 after halving).
     // The scale byte 0x7f alone is a special zero, as in ggml.
@@ -901,7 +903,7 @@ unsafe fn nvfp4_block(b: &[u8; 4 * 36], bias: i8) -> ([__m512i; 4], __m512) {
     let normal = _mm512_mask_add_epi32(x, sub, x, _mm512_set1_epi32(8));
     let biased = _mm512_add_epi32(normal, _mm512_set1_epi32(119 << 3));
     let f = _mm512_castsi512_ps(_mm512_slli_epi32::<20>(biased));
-    (w, _mm512_mask_sub_ps(f, sub, f, _mm512_set1_ps(1.0 / 128.0)))
+    _mm512_mask_sub_ps(f, sub, f, _mm512_set1_ps(1.0 / 128.0))
 }
 
 /// Which formats have a full 256 weights at a time for `unpack_wide`.
@@ -956,7 +958,7 @@ unsafe fn unpack_wide(kind: GgmlType, blocks: &[u8], q: *mut i8, s: *mut f32, m:
         }
         NVFP4 => {
             for (i, b) in blocks.as_chunks::<{ 4 * 36 }>().0.iter().enumerate() {
-                store(q, s, i, nvfp4_block(b, 0), 0);
+                store(q, s, i, nvfp4_block(b), 0);
             }
         }
         Q4_0 | Q4_1 | Q5_0 | Q5_1 | IQ4_NL => {
@@ -977,6 +979,71 @@ unsafe fn unpack_wide(kind: GgmlType, blocks: &[u8], q: *mut i8, s: *mut f32, m:
     }
 }
 
+/// Four 64-weight blocks as four vectors. Lane g holds the weights
+/// 0..4, 4..8, 8..12 or 12..16 of group g. The packed words alternate
+/// between the first and second 4-byte group, with weights 8..16 in
+/// their high nibbles.
+#[inline(always)]
+unsafe fn nvfp4_columns(b: &[u8; 4 * 36]) -> ([__m512i; 4], __m512) {
+    let p = b.as_ptr();
+    let lut = _mm512_add_epi8(
+        _mm512_broadcast_i32x4(_mm_loadu_si128(KVALUES_MXFP4.as_ptr().cast())),
+        _mm512_set1_epi8(32),
+    );
+
+    // Keep the four-byte dot product lanes in group order. Each
+    // pair of 32-byte loads skips the next block's four scales.
+    let a = _mm512_inserti64x4::<1>(
+        _mm512_castsi256_si512(_mm256_loadu_si256(p.add(4).cast())),
+        _mm256_loadu_si256(p.add(40).cast()),
+    );
+    let b = _mm512_inserti64x4::<1>(
+        _mm512_castsi256_si512(_mm256_loadu_si256(p.add(76).cast())),
+        _mm256_loadu_si256(p.add(112).cast()),
+    );
+    let even = _mm512_permutex2var_epi32(a, _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30), b);
+    let odd = _mm512_permutex2var_epi32(a, _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31), b);
+    let mask = _mm512_set1_epi8(15);
+    let w = [
+        _mm512_shuffle_epi8(lut, _mm512_and_si512(even, mask)),
+        _mm512_shuffle_epi8(lut, _mm512_and_si512(odd, mask)),
+        _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_srli_epi16::<4>(even), mask)),
+        _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_srli_epi16::<4>(odd), mask)),
+    ];
+    (w, nvfp4_scales(p))
+}
+
+/// Each lane accumulates a full group of 16, including the correction
+/// for the bias in the unsigned weights. No horizontal sum is needed.
+#[inline(always)]
+unsafe fn nvfp4_dot(w: [__m512i; 4], q: &[__m512i; 4], mut off: __m512i) -> __m512i {
+    for i in 0..4 {
+        off = _mm512_dpbusd_epi32(off, w[i], q[i]);
+    }
+    off
+}
+
+/// Transpose the four 32-bit words of each 16-activation group into
+/// the matching lanes of four vectors, once per input row and task.
+#[inline(always)]
+unsafe fn nvfp4_input(x: *const i8) -> [__m512i; 4] {
+    let x0 = _mm512_loadu_si512(x.cast());
+    let x1 = _mm512_loadu_si512(x.add(64).cast());
+    let x2 = _mm512_loadu_si512(x.add(128).cast());
+    let x3 = _mm512_loadu_si512(x.add(192).cast());
+    let a = _mm512_unpacklo_epi32(x0, x1);
+    let b = _mm512_unpacklo_epi32(x2, x3);
+    let c = _mm512_unpackhi_epi32(x0, x1);
+    let d = _mm512_unpackhi_epi32(x2, x3);
+    let order = _mm512_setr_epi32(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+    [
+        _mm512_permutexvar_epi32(order, _mm512_unpacklo_epi64(a, b)),
+        _mm512_permutexvar_epi32(order, _mm512_unpackhi_epi64(a, b)),
+        _mm512_permutexvar_epi32(order, _mm512_unpacklo_epi64(c, d)),
+        _mm512_permutexvar_epi32(order, _mm512_unpackhi_epi64(c, d)),
+    ]
+}
+
 /// Four blocks of 64 weights against each token. Restore signed dot products
 /// using the activations' sums. Sum a block's four 16-value groups in order,
 /// then the blocks in order, as in [`dot_row`].
@@ -984,17 +1051,51 @@ unsafe fn unpack_wide(kind: GgmlType, blocks: &[u8], q: *mut i8, s: *mut f32, m:
 /// # Safety
 /// As [`rows`] for NVFP4 with a multiple of 256 columns. The CPU also has
 /// AVX-512 BW and VNNI.
-#[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx2,fma,f16c")]
 unsafe fn rows_nvfp4<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usize, r0: usize, r1: usize) {
+    thread_local! {
+        static NVFP4_INPUT: std::cell::RefCell<Vec<[__m512i; 4]>> = const {std::cell::RefCell::new(Vec::new())};
+    }
+    NVFP4_INPUT.with_borrow_mut(|packed| rows_nvfp4_packed::<TC>(m, x, y, ys, r0, r1, packed));
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx2,fma,f16c")]
+unsafe fn rows_nvfp4_packed<const TC: usize>(
+    m: &GgufMatrix,
+    x: &Act,
+    y: *mut f32,
+    ys: usize,
+    r0: usize,
+    r1: usize,
+    packed: &mut Vec<[__m512i; 4]>,
+) {
     let n = m.n_in;
+    let blocks = n / QK_K;
+    packed.clear();
+    packed.reserve(TC * blocks);
+    for j in 0..TC * blocks {
+        packed.push(nvfp4_input(x.q.add(j * QK_K)));
+    }
+    // Keep about 16 KiB of packed weights ahead of the dot products.
+    // Take the pointer from the future row itself. A partial row tile
+    // at the end of a task never prefetches another worker's rows.
+    let ahead = (16_384 / (blocks * 144).max(1)).clamp(1, PF_ROWS);
     for r in r0..r1 {
         let mut acc = [0f32; TC];
+        let future = (r + ahead < r1).then(|| m.row(r + ahead).as_ptr());
         for (sb, b) in m.row(r).as_chunks::<{ 4 * 36 }>().0.iter().enumerate() {
-            let (w, s) = nvfp4_block(b, 32);
+            if let Some(f) = future {
+                let pf = f.add(sb * 144);
+                _mm_prefetch::<_MM_HINT_T0>(pf.cast());
+                _mm_prefetch::<_MM_HINT_T0>(pf.add(64).cast());
+                _mm_prefetch::<_MM_HINT_T0>(pf.add(128).cast());
+            }
+            let (w, s) = nvfp4_columns(b);
             for (c, a) in acc.iter_mut().enumerate() {
                 let at = c * n + sb * QK_K;
                 let off = _mm512_loadu_si512(x.n32h.add(at / 16).cast());
-                let sum = _mm512_add_epi32(dot_16x16(w, x.q.add(at)), off);
+                // Each of TC inputs has blocks packed entries. sb < blocks
+                // because an NVFP4 row has four 36-byte blocks per 256 values.
+                let sum = nvfp4_dot(w, packed.get_unchecked(c * blocks + sb), off);
                 let xs = per16(_mm256_loadu_ps(x.s.add(at / 32)));
                 let p = _mm512_mul_ps(_mm512_mul_ps(s, xs), _mm512_cvtepi32_ps(sum));
                 // Lane 4b of each successive register holds block b's running sum.
@@ -2965,7 +3066,7 @@ unsafe fn dequant_wide(kind: GgmlType, row: &[u8], out: *mut f32) {
             let (w, s) = mx_block(b.as_ptr(), 0);
             (w, per16(s))
         }),
-        NVFP4 => tiles!(144, 0, |b| nvfp4_block(b, 0)),
+        NVFP4 => tiles!(144, 0, |b| nvfp4_block(b)),
         _ => {
             let center = match kind {
                 Q4_0 => 8,

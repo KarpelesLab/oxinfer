@@ -190,6 +190,32 @@ seven to CUDA changes rounding. The two replies shared the first three
 tokens and diverged on the fourth. Set `OXINFER_GPU_CARD_MIN` above
 the prompt length to keep the first layers on CPU during a comparison.
 
+#### NVFP4 CPU decoding with AVX-512 VNNI
+
+For matrices with widths divisible by 256, the CPU transposes the input
+once per task so each VNNI lane can accumulate all 16 products of one
+scale group. This saves repeated horizontal sums for every output row.
+The CPU also prefetches packed weights from later rows of the same task.
+The checkpoint layout and floating-point addition order stay the same.
+
+On a shared Threadripper 9970X, these are **nanoseconds per 256 weights
+per token** for a single thread, before and after the change. We ran
+`kernel_bench` with synthetic matrices at Glimmer's feed-forward widths
+on CPU 14, alternating the builds in A/B/B/A then B/A/A/B order. The
+table uses the median of four runs per build, each reporting its best
+of 15 passes.
+
+| Matrix rows × columns | 1 token | 2 tokens | 4 tokens |
+|---|---:|---:|---:|
+| 19,968 × 6,656 | 9.94 → 7.07 | 4.89 → 4.21 | 9.35 → 2.79 |
+| 6,656 × 19,968 | 20.83 → 6.37 | 15.19 → 3.79 | 8.16 → 2.90 |
+
+Whole-model speed depends on shared memory bandwidth. With 12 threads on
+the mapped NVFP4 release, the median over three 16-token greedy replies
+stayed at 2.4 tokens/s. The logits sampled every eight tokens by
+`glimmer_check --logits` matched byte for byte on 24 token IDs, both
+one token at a time and in chunks of four.
+
 #### Concurrent decode on CPU and split CUDA
 
 When several Glimmer sessions decode together, the CPU shares the work
