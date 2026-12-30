@@ -249,28 +249,71 @@ impl Stage {
     }
 }
 
+// Both heads read the same 64 feature channels and two UV channels. Stack their
+// filters into one 64x64 convolution. U varies only by column, V only by row, so
+// their contributions are two small tables (including the edge replication).
+// This also keeps the full-resolution convolution on accelerators that require
+// multiples of 32 input channels.
 struct Output {
     conv: Conv,
+    horizontal: Vec<[f32; 64]>,
+    vertical: Vec<[f32; 64]>,
     linear: Dense,
-    channels: usize,
 }
 
 impl Output {
-    fn load(t: &Tensors, i: usize, channels: usize) -> Result<Self> {
-        let p = format!("head.output_block.{i}");
-        weights(t, &format!("{p}.2"), &[channels, 32, 1, 1], channels)?;
+    fn load(t: &Tensors) -> Result<Self> {
+        let mut kernel = Vec::new();
+        let mut bias = Vec::new();
+        let mut horizontal = vec![[0.0; 64]; SIDE];
+        let mut vertical = vec![[0.0; 64]; SIDE];
+        let mut final_weights = vec![0.0; 4 * 64];
+        let mut final_bias = Vec::new();
+        for (i, channels) in [3, 1].into_iter().enumerate() {
+            let p = format!("head.output_block.{i}");
+            weights(t, &format!("{p}.0"), &[32, 66, 3, 3], 32)?;
+            weights(t, &format!("{p}.2"), &[channels, 32, 1, 1], channels)?;
+            let w = t.f32(&format!("{p}.0.weight"))?;
+            for (j, filter) in w.as_chunks::<{ 66 * 9 }>().0.iter().enumerate() {
+                let out = 32 * i + j;
+                let (features, uv) = filter.split_at(64 * 9);
+                kernel.extend_from_slice(features);
+                for coord in 0..SIDE {
+                    let taps: [f32; 3] =
+                        std::array::from_fn(|k| coordinate((coord + k).clamp(1, SIDE) - 1, SIDE) * std::f32::consts::FRAC_1_SQRT_2);
+                    for k in 0..9 {
+                        horizontal[coord][out] += taps[k % 3] * uv[k];
+                        vertical[coord][out] += taps[k / 3] * uv[k + 9];
+                    }
+                }
+            }
+            bias.extend(t.f32(&format!("{p}.0.bias"))?);
+            // Block diagonal 1x1 projection gives [x, y, log(z), mask].
+            for (j, row) in t.f32(&format!("{p}.2.weight"))?.as_chunks::<32>().0.iter().enumerate() {
+                let offset = (3 * i + j) * 64 + 32 * i;
+                final_weights[offset..offset + 32].copy_from_slice(row);
+            }
+            final_bias.extend(t.f32(&format!("{p}.2.bias"))?);
+        }
         Ok(Self {
-            conv: conv(t, &format!("{p}.0"), STAGES[2] + 2, 32)?,
-            linear: Dense::load(t, &format!("{p}.2"), true)?,
-            channels,
+            conv: Conv::from_kernel_exact(&kernel, 64, 64, 3, Some(bias), true)?.with_padding(0, 0),
+            horizontal,
+            vertical,
+            linear: Dense::new(&final_weights, Some(final_bias), 4, 64)?,
         })
     }
 
-    fn apply(&self, padded: &[f32], size: usize) -> Vec<f32> {
-        let mut x = self.conv.forward(padded, SIDE + 2, SIDE + 2, 1).0;
-        relu(&mut x);
-        let y = self.linear.fwd(&x, SIDE * SIDE);
-        crate::omnigen2::resize_bilinear(&y, SIDE, SIDE, self.channels, size, size)
+    fn apply(&self, features: &[f32], size: usize) -> Vec<f32> {
+        let mut h = convolve(&self.conv, features, SIDE);
+        for_chunks(&mut h, SIDE * 64, true, |y, row| {
+            for (x, pixel) in row.as_chunks_mut::<64>().0.iter_mut().enumerate() {
+                for c in 0..64 {
+                    pixel[c] = (pixel[c] + self.horizontal[x][c] + self.vertical[y][c]).max(0.0);
+                }
+            }
+        });
+        let y = self.linear.fwd(&h, SIDE * SIDE);
+        crate::omnigen2::resize_bilinear(&y, SIDE, SIDE, 4, size, size)
     }
 }
 
@@ -278,8 +321,7 @@ impl Output {
 pub struct MoGe {
     encoder: Encoder,
     stages: Vec<Stage>,
-    points: Output,
-    mask: Output,
+    output: Output,
 }
 
 impl MoGe {
@@ -301,8 +343,7 @@ impl MoGe {
         Ok(Self {
             encoder,
             stages,
-            points: Output::load(&t, 0, 3)?,
-            mask: Output::load(&t, 1, 1)?,
+            output: Output::load(&t)?,
         })
     }
 
@@ -323,27 +364,24 @@ impl MoGe {
         let c = STAGES[2];
         let features = crate::omnigen2::resize_bilinear(&x, size, size, c, SIDE, SIDE);
         drop(x);
-        let padded = replicate(&with_uv(&features, SIDE), SIDE, c + 2);
-        drop(features);
-        let points = self.points.apply(&padded, side);
-        let mask = self.mask.apply(&padded, side);
-        Ok(depth(&points, &mask, side))
+        let pred = self.output.apply(&features, side);
+        Ok(depth(pred.as_chunks::<4>().0, side))
     }
 }
 
 // Fit the scalar camera-space shift by least-squares reprojection of a 64×64
 // nearest-neighbour sample. At 90° both image-plane UV and focal length have the
 // same factor 1/sqrt(2), which cancels from the normal equation.
-fn fit_shift(points: &[f32], mask: &[f32], side: usize) -> f32 {
+fn fit_shift(points: &[[f32; 4]], side: usize) -> f32 {
     let mut samples = Vec::with_capacity(64 * 64);
     for row in 0..64 {
         let y = row * side / 64;
         for col in 0..64 {
             let x = col * side / 64;
-            let i = y * side + x;
-            if mask[i] > 0.5 {
-                let z = points[3 * i + 2].exp() as f64;
-                let xy = [points[3 * i] as f64 * z, points[3 * i + 1] as f64 * z];
+            let [px, py, log_z, m] = points[y * side + x];
+            if m > 0.5 {
+                let z = log_z.exp() as f64;
+                let xy = [px as f64 * z, py as f64 * z];
                 let uv = [coordinate(x, side) as f64, coordinate(y, side) as f64];
                 samples.push((xy, z, uv));
             }
@@ -369,43 +407,67 @@ fn fit_shift(points: &[f32], mask: &[f32], side: usize) -> f32 {
         }
         (error, gradient, curvature)
     };
+    // Levenberg-Marquardt with one unknown. The trust-region solution is the
+    // Gauss-Newton step clipped to the scaled radius. Preserve the relative
+    // reduction tolerance of the original fit, which affects near-field depths.
+    let (mut scale, mut radius) = (0.0f64, 100.0f64);
     let mut shift = 0.0;
     let mut state = residual(shift);
-    for _ in 0..32 {
+    for iter in 0..32 {
         let (error, gradient, curvature) = state;
-        if !curvature.is_finite() || curvature <= 1e-24 {
+        if error <= 1e-24 || curvature <= 1e-24 || !curvature.is_finite() {
             break;
         }
-        let mut step = -gradient / curvature;
-        let mut next = residual(shift + step);
-        for _ in 0..12 {
-            if next.0 < error {
-                break;
-            }
-            step *= 0.5;
-            next = residual(shift + step);
+        scale = scale.max(curvature.sqrt());
+        let full_step = -gradient / curvature;
+        let constrained = full_step.abs() * scale > 1.1 * radius;
+        let step = if constrained {
+            (radius / scale).copysign(full_step)
+        } else {
+            full_step
+        };
+        let length = step.abs() * scale;
+        if iter == 0 {
+            radius = radius.min(length);
         }
-        if !next.0.is_finite() || next.0 >= error {
+
+        let next = residual(shift + step);
+        let actual = if next.0 < error * 100.0 { 1.0 - next.0 / error } else { -1.0 };
+        let slope = gradient * step / error;
+        let predicted = -2.0 * slope - curvature * step * step / error;
+        if predicted <= 0.0 {
             break;
         }
-        shift += step;
-        if error - next.0 <= 1e-3 * error {
+        let ratio = actual / predicted;
+        if ratio <= 0.25 {
+            let shrink = if next.0 >= error * 100.0 || !next.0.is_finite() {
+                0.1
+            } else if actual < 0.0 {
+                (slope / (2.0 * slope + actual)).max(0.1)
+            } else {
+                0.5
+            };
+            radius = shrink * radius.min(10.0 * length);
+        } else if !constrained || ratio >= 0.75 {
+            radius = 2.0 * length;
+        }
+        if ratio >= 1e-4 {
+            shift += step;
+            state = next;
+        }
+        if actual.abs() <= 1e-3 && predicted <= 1e-3 && ratio <= 2.0 {
             break;
         }
-        state = next;
     }
     shift as f32
 }
 
-fn depth(points: &[f32], mask: &[f32], side: usize) -> Vec<f32> {
-    let shift = fit_shift(points, mask, side);
+fn depth(points: &[[f32; 4]], side: usize) -> Vec<f32> {
+    let shift = fit_shift(points, side);
     points
-        .as_chunks::<3>()
-        .0
         .iter()
-        .zip(mask)
-        .map(|(point, &m)| {
-            let z = point[2].exp() + shift;
+        .map(|&[_, _, log_z, m]| {
+            let z = log_z.exp() + shift;
             if m > 0.5 && z > 0.0 && z.is_finite() { z } else { f32::INFINITY }
         })
         .collect()
@@ -418,31 +480,28 @@ mod tests {
     #[test]
     fn reprojection_recovers_axis_depth_and_ignores_invalid_pixels() {
         let side = 64;
-        for shift in [-0.15, 0.0, 0.75] {
+        for shift in [-0.95, -0.15, 0.0, 0.75] {
             let mut points = Vec::new();
-            let mut mask = Vec::new();
             let mut expected = Vec::new();
             for y in 0..side {
                 for x in 0..side {
                     if x == 0 {
-                        points.extend([100.0, 20.0, 5.0]);
-                        mask.push(0.5);
+                        points.push([100.0, 20.0, 5.0, 0.5]);
                         expected.push(f32::INFINITY);
                         continue;
                     }
                     let z = 1.0 + (x + y) as f32 / side as f32;
                     let raw = z - shift;
-                    points.extend([coordinate(x, side) * z / raw, coordinate(y, side) * z / raw, raw.ln()]);
-                    mask.push(1.0);
+                    points.push([coordinate(x, side) * z / raw, coordinate(y, side) * z / raw, raw.ln(), 1.0]);
                     expected.push(z);
                 }
             }
-            let result = depth(&points, &mask, side);
+            let result = depth(&points, side);
             for (&z, target) in result.iter().zip(expected) {
                 assert!(z == target || (z - target).abs() < 1e-5, "z {z}, expected {target}");
             }
         }
-        assert_eq!(depth(&[0.0; 12], &[0.0; 4], 2), [f32::INFINITY; 4]);
+        assert_eq!(depth(&[[0.0; 4]; 4], 2), [f32::INFINITY; 4]);
     }
 
     #[test]
