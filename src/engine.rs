@@ -4291,6 +4291,13 @@ impl Engine {
         self.files
     }
 
+    /// Cold expert traffic since this split LookAtMyQuant pack was loaded.
+    /// All sessions over the same weights contribute to these counts.
+    /// Returns `None` for checkpoints without a cold expert store.
+    pub fn cold_expert_stats(&self) -> Option<crate::lamq::ColdStats> {
+        Some(self.files.lamq()?.cold()?.stats())
+    }
+
     /// Token ids that end a reply.
     pub fn stop_tokens(&self) -> &[u32] {
         &self.stop

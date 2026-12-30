@@ -990,6 +990,19 @@ fn tiny_pack_gpu_check(dev: &str) {
 }
 
 #[test]
+fn cold_hit_ratio_counts_only_lookups() {
+    let mut stats = ColdStats::default();
+    assert_eq!(stats.hit_ratio(), None);
+    stats.misses = 3;
+    assert_eq!(stats.hit_ratio(), Some(0.));
+    stats.hits = 1;
+    assert_eq!(stats.hit_ratio(), Some(0.25));
+    stats.hits = u64::MAX;
+    stats.misses = u64::MAX;
+    assert_eq!(stats.hit_ratio(), Some(0.5));
+}
+
+#[test]
 fn tiny_pack_runs_as_its_dense_twin() {
     let base = crate::testdir::path("lamq-tiny");
     let (whole, split, twin) = (base.join("whole"), base.join("split"), base.join("twin"));
@@ -1020,6 +1033,7 @@ fn tiny_pack_runs_as_its_dense_twin() {
         let mut files = ModelFiles::open(&split, true).unwrap();
         configure(&mut files, None, Some(1)).unwrap();
         files.lamq().unwrap().set_cold_cache(1);
+        assert_eq!(files.lamq().unwrap().cold().unwrap().stats().hit_ratio(), None);
         let cfg = crate::config::QwenConfig::load(&split).unwrap();
         let m = crate::qwen::QwenModel::load(cfg, &files, crate::model::Quant::Bf16).unwrap();
         let mut sess = m.new_session();
@@ -1027,6 +1041,9 @@ fn tiny_pack_runs_as_its_dense_twin() {
         let l = m.forward(&mut sess, &prompt);
         let st = files.lamq().unwrap().cold().unwrap().stats();
         assert!(st.misses > 0, "no cold expert read");
+        assert!(st.bytes_read > 0);
+        assert!(st.hit_ratio().is_some_and(|h| (0.0..1.0).contains(&h)));
+        assert_eq!(st.budget, 1 << 20);
         l
     };
     assert_eq!(small, s[0], "cold experts through a tiny cache");

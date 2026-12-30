@@ -1759,15 +1759,27 @@ struct Lru {
     clock: u64,
 }
 
-/// What the cold store did (counts since load).
+/// Cold expert reads across the host and device plans since load. Resident
+/// experts bypass this store and do not contribute to the counts.
 #[derive(Clone, Copy, Debug, Default)]
 #[non_exhaustive]
 pub struct ColdStats {
     pub hits: u64,
     pub misses: u64,
     pub bytes_read: u64,
+    /// Bytes in the host cache. Device caches have their own buffers.
     pub cached_bytes: u64,
+    /// Configured cache budget in bytes.
     pub budget: u64,
+}
+
+impl ColdStats {
+    /// Fraction of cold expert lookups served from cache, from 0 to 1.
+    /// Before the first lookup there is no measured hit ratio.
+    pub fn hit_ratio(&self) -> Option<f64> {
+        let lookups = self.hits as f64 + self.misses as f64;
+        (lookups > 0.).then(|| self.hits as f64 / lookups)
+    }
 }
 
 /// Free buffers the cold store keeps for reuse.
