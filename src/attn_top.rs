@@ -106,6 +106,27 @@ mod neon {
         }
     }
 
+    /// Positions above and equal to `pivot` in a block of 16 scores.
+    /// Work in the signed integer ordering of f32::total_cmp, including
+    /// signed zeros and NaNs. Pack both comparisons into a single sum.
+    #[inline(always)]
+    fn masks(v: &[f32; 16], pivot: i32) -> (u32, u32) {
+        // SAFETY: NEON is baseline on aarch64, the table contains four bit weights.
+        unsafe {
+            let mut mask = vdupq_n_u32(0);
+            let mut bit = vld1q_u32([1, 2, 4, 8].as_ptr());
+            for block in v.as_chunks::<4>().0 {
+                let order = ordered(block);
+                let gt = vandq_u32(vcgtq_s32(order, vdupq_n_s32(pivot)), bit);
+                let eq = vandq_u32(vceqq_s32(order, vdupq_n_s32(pivot)), bit);
+                mask = vorrq_u32(mask, vorrq_u32(gt, vshlq_n_u32::<16>(eq)));
+                bit = vshlq_n_u32::<4>(bit);
+            }
+            let bits = vaddvq_u32(mask);
+            (bits & 0xffff, bits >> 16)
+        }
+    }
+
     fn cutoff(scores: &[f32], k: usize) -> (i32, usize) {
         let n = scores.len();
         let mut keys = Vec::<i32>::with_capacity(n);
@@ -153,6 +174,28 @@ mod neon {
 
     pub(super) fn select(scores: &[f32], k: usize) -> Vec<u32> {
         let (cut, mut ties) = cutoff(scores, k);
+        // At most one in sixteen scores survives on average. Skip
+        // complete groups with no winners and append only set bits.
+        if k <= scores.len() / 16 {
+            let (blocks, rest) = scores.as_chunks::<16>();
+            let mut out = Vec::with_capacity(k);
+            for (i, v) in blocks.iter().enumerate() {
+                let (mut bits, mut equal) = masks(v, cut);
+                while equal != 0 && ties > 0 {
+                    // Keep ties at the lowest positions first.
+                    bits |= equal & equal.wrapping_neg();
+                    equal &= equal - 1;
+                    ties -= 1;
+                }
+                while bits != 0 {
+                    out.push((16 * i + bits.trailing_zeros() as usize) as u32);
+                    bits &= bits - 1;
+                }
+            }
+            append(&mut out, rest, blocks.len() * 16, cut, ties);
+            debug_assert_eq!(out.len(), k);
+            return out;
+        }
         let (blocks, rest) = scores.as_chunks::<4>();
         let mut out = Vec::<u32>::with_capacity(k + 4);
         // SAFETY: NEON. Store four lanes only where four spare slots
@@ -348,6 +391,23 @@ mod tests {
                 scores[(2 * i + 1) * n / 258] = f32::INFINITY;
             }
             for k in [128, 129, 130, 2048] {
+                assert_eq!(top_positions(&scores, k), reference(&scores, k));
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn sparse_winners_and_ties_across_the_tail() {
+        for n in 4096..4112 {
+            // The cutoff ties span several groups of 16. The last
+            // positions have higher scores than the tied zeros.
+            let mut scores = vec![0.0; n];
+            scores[n - 7..].fill(1.0);
+            for i in (0..n).step_by(67) {
+                scores[i] = 1.0;
+            }
+            for k in [1, 17, 255, 256, 257] {
                 assert_eq!(top_positions(&scores, k), reference(&scores, k));
             }
         }
