@@ -1455,3 +1455,60 @@ mod concurrent_downloads {
         std::fs::remove_dir_all(root).unwrap();
     }
 }
+
+#[cfg(feature = "media")]
+#[test]
+fn hunyuan_world_offline_panorama_to_layered_scene() {
+    let dir = temp("hunyuan-world");
+    let pixels = 32 * 16;
+    let image = |name: &str, data: &[u8]| fs::write(dir.join(name), oxinfer::png::encode_rgb(32, 16, data)).unwrap();
+    image("pano.png", &vec![140; 3 * pixels]);
+    let mut sky = vec![0; 3 * pixels];
+    sky[..3 * 32 * 5].fill(255);
+    image("sky.png", &sky);
+    fs::write(dir.join("range.f32"), 2f32.to_le_bytes().repeat(pixels)).unwrap();
+    let log = run(
+        &dir,
+        &[
+            "--model",
+            "tencent/HunyuanWorld-1",
+            "--device",
+            "cpu",
+            "--panorama",
+            "pano.png",
+            "--depth-map",
+            "range.f32",
+            "--sky-mask",
+            "sky.png",
+            "-o",
+            "scene.glb",
+            "--layers-dir",
+            "layers",
+        ],
+        true,
+    );
+    assert!(log.contains("2 layers"), "{log}");
+    let glb = fs::read(dir.join("scene.glb")).unwrap();
+    assert_eq!(&glb[..4], b"glTF");
+    for i in 0..2 {
+        let ply = fs::read(dir.join(format!("layers/mesh_layer{i}.ply"))).unwrap();
+        assert!(ply.starts_with(b"ply\nformat binary_little_endian"));
+    }
+    let log = run(
+        &dir,
+        &[
+            "--model",
+            "HunyuanWorld-1.0",
+            "--panorama",
+            "pano.png",
+            "--depth-map",
+            "sky.png",
+            "-o",
+            "bad.ply",
+        ],
+        false,
+    );
+    assert!(log.contains("512 little-endian f32 distances"), "{log}");
+    assert!(!dir.join("bad.ply").exists());
+    fs::remove_dir_all(dir).unwrap();
+}

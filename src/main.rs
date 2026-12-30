@@ -52,6 +52,7 @@ mod gigaam_cli;
 #[cfg(feature = "media")]
 mod haru_cli;
 mod heretic_cli;
+mod hunyuan_world_cli;
 // SIGHUP restarts `serve` / `web` into the executable on disk.
 #[cfg(all(feature = "server", any(unix, target_os = "fullrust")))]
 mod hup;
@@ -324,6 +325,7 @@ struct Args {
     iv: intervene_cli::IvArgs,
     // FLUX.1 / Kontext.
     flux: flux_cli::FluxArgs,
+    world: hunyuan_world_cli::Flags,
     // FLUX.2.
     flux2: flux2_cli::Flux2Args,
     // Kandinsky ImageSR.
@@ -913,6 +915,7 @@ fn usage() -> ! {
     );
     eprintln!("\n{}", intervene_cli::USAGE);
     eprintln!("\n{}", flux_cli::USAGE);
+    eprintln!("\n{}", hunyuan_world_cli::USAGE);
     eprintln!("\n{}", flux2_cli::USAGE);
     eprintln!("\n{}", kandinsky_sr_cli::USAGE);
     eprintln!("\n{}", cellgemma_cli::USAGE);
@@ -1111,6 +1114,7 @@ fn parse_args() -> Result<Args> {
         max_tokens_set: None,
         iv: Default::default(),
         flux: Default::default(),
+        world: Default::default(),
         flux2: Default::default(),
         ksr: Default::default(),
         cell: Default::default(),
@@ -1128,8 +1132,13 @@ fn parse_args() -> Result<Args> {
     while let Some(k) = it.next() {
         let mut val = || it.next().with_context(|| format!("{k} needs a value"));
         // `oxinfer doctor --model M`: the subcommand's spelling of `--doctor`.
-        if std::mem::take(&mut first) && k == "doctor" {
-            a.doctor = true;
+        if std::mem::take(&mut first) && matches!(k.as_str(), "doctor" | "world") {
+            if k == "world" {
+                a.world.command = true;
+                a.model = oxinfer::hunyuan_world::REPO.into();
+            } else {
+                a.doctor = true;
+            }
             continue;
         }
         match k.as_str() {
@@ -1174,7 +1183,10 @@ fn parse_args() -> Result<Args> {
                 a.top_p = val()?.parse()?;
                 a.top_p_set = Some(a.top_p);
             }
-            "--seed" => a.seed = val()?.parse()?,
+            "--seed" => {
+                a.seed = val()?.parse()?;
+                a.world.seed_set = true;
+            }
             "--threads" | "-j" => a.threads = Some(val()?.parse()?),
             "--qos" => {
                 a.qos = match val()?.as_str() {
@@ -1511,6 +1523,10 @@ fn parse_args() -> Result<Args> {
             "--repetition-penalty" | "--repeat-penalty" => a.repetition_penalty = Some(val()?.parse()?),
             "--min-p" => a.min_p = val()?.parse()?,
             "--no-repeat-ngram" => a.no_repeat_ngram = val()?.parse()?,
+            "-h" | "--help" if a.world.command => {
+                eprintln!("{}", hunyuan_world_cli::USAGE);
+                std::process::exit(0);
+            }
             "-h" | "--help" => usage(),
             _ if a.iv.parse(&k, &mut val)? => {}
             _ if a.moss.parse(&k, &mut val)? => {}
@@ -1518,6 +1534,7 @@ fn parse_args() -> Result<Args> {
             _ if a.avatar.parse(&k, &mut val)? => {}
             _ if a.ltx.parse(&k, &mut val)? => {}
             _ if a.magi2.parse(&k, &mut val)? => {}
+            _ if a.world.parse(&k, &mut val)? => {}
             _ if a.flux.parse(&k, &mut val)? => {}
             _ if a.flux2.parse(&k, &mut val)? => {}
             _ if a.ksr.parse(&k, &mut val)? => {}
@@ -2173,6 +2190,10 @@ fn cli() -> Result<()> {
     if args.check_update || args.update {
         return run_update(&args);
     }
+    let world = args.world.command || oxinfer::hunyuan_world::is_world(&args.model);
+    if world && !args.model.exists() && oxinfer::hunyuan_world::is_world(&args.model) {
+        args.model = oxinfer::hunyuan_world::REPO.into();
+    }
     if args.verify || args.refetch {
         return run_verify(&args);
     }
@@ -2207,7 +2228,7 @@ fn cli() -> Result<()> {
     // A preset id (`--model kromoss-famegrid`, or `--preset` with no model): its pipeline
     // resolves the base and the LoRA files.
     let preset = oxinfer::advisor::preset(&spec).is_some();
-    args.model = if preset {
+    args.model = if preset || world {
         args.model.clone()
     } else if spec.ends_with(".safetensors") {
         resolve_file(&spec, args.cache_dir.as_deref())?
@@ -2273,6 +2294,9 @@ fn cli() -> Result<()> {
         l.path = oxinfer::lora::resolve(&l.path.to_string_lossy(), args.cache_dir.as_deref())?;
     }
     if args.download_only {
+        if world {
+            return hunyuan_world_cli::download(&args);
+        }
         // These loaders defer all or part of the download, including dependencies of a preset.
         if longcat_avatar_cli::wants(&args) {
             return longcat_avatar_cli::run(&args);
@@ -2311,6 +2335,9 @@ fn cli() -> Result<()> {
         v.efficiency_threads = args.efficiency_threads;
         v
     });
+    if world {
+        return hunyuan_world_cli::run(&args);
+    }
     // A run is one conversation: its prompts keep the date it started on, past midnight too
     // (the default system prompt's, and the one a chat template writes itself), in every loop
     // below, those that render the conversation again at each turn included.

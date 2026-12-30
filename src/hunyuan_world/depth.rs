@@ -270,7 +270,7 @@ mod tests {
     #[test]
     fn projection_uses_wrap_and_pixel_centres() {
         let mut img = pano();
-        for p in img.data.chunks_exact_mut(3).step_by(img.width) {
+        for p in img.data.as_chunks_mut::<3>().0.iter_mut().step_by(img.width) {
             p[0] = 250;
         }
         let a = Camera {

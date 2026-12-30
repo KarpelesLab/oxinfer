@@ -123,6 +123,39 @@ pub(crate) fn load_image(p: &std::path::Path) -> Result<oxinfer::video::RgbImage
     }
 }
 
+pub(crate) fn load_options(args: &Args, vae_encoder: bool) -> Result<LoadOptions> {
+    let f = &args.flux;
+    let mut v = LoadOptions::default();
+    v.quant = args.quant;
+    v.text_quant = f.text_quant;
+    v.device_passes = !f.no_device_passes && oxinfer::flux::LoadOptions::default().device_passes;
+    v.text_device_passes = !f.no_text_device_passes && oxinfer::flux::LoadOptions::default().text_device_passes;
+    v.inputs = args
+        .h3_inputs
+        .as_deref()
+        .map(|a| oxinfer::gpu::dit::InputPrecision::parse(a).with_context(|| format!("--inputs {a}: half or split")))
+        .transpose()?;
+    // main's own `--transformer` (Qwen-Image, Step1X-Edit, OmniGen2) takes the flag first.
+    v.transformer = args
+        .transformer
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .or_else(|| f.transformer.clone());
+    v.text_encoder = f.text_encoder.clone();
+    v.base = f.base.clone();
+    v.device = args.device;
+    v.cache_dir = args.cache_dir.clone();
+    v.vae_encoder = vae_encoder;
+    v.loras = args
+        .loras
+        .iter()
+        .map(|l| oxinfer::flux::lora::LoraSpec::new(l.path.clone(), l.scale))
+        .collect();
+    v.vae = f.vae.clone();
+    v.redux = f.redux.clone();
+    Ok(v)
+}
+
 pub fn run(args: &Args) -> Result<()> {
     let f = &args.flux;
     // The images to edit: every --init-image (shared with Stable Diffusion editing), or the --image ones.
@@ -131,37 +164,7 @@ pub fn run(args: &Args) -> Result<()> {
     } else {
         &args.init_images
     };
-    let opts = {
-        let mut v = LoadOptions::default();
-        v.quant = args.quant;
-        v.text_quant = f.text_quant;
-        v.device_passes = !f.no_device_passes && oxinfer::flux::LoadOptions::default().device_passes;
-        v.text_device_passes = !f.no_text_device_passes && oxinfer::flux::LoadOptions::default().text_device_passes;
-        v.inputs = args
-            .h3_inputs
-            .as_deref()
-            .map(|a| oxinfer::gpu::dit::InputPrecision::parse(a).with_context(|| format!("--inputs {a}: half or split")))
-            .transpose()?;
-        // main's own `--transformer` (Qwen-Image, Step1X-Edit, OmniGen2) takes the flag first.
-        v.transformer = args
-            .transformer
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned())
-            .or_else(|| f.transformer.clone());
-        v.text_encoder = f.text_encoder.clone();
-        v.base = f.base.clone();
-        v.device = args.device;
-        v.cache_dir = args.cache_dir.clone();
-        v.vae_encoder = !init.is_empty() || f.control_image.is_some();
-        v.loras = args
-            .loras
-            .iter()
-            .map(|l| oxinfer::flux::lora::LoraSpec::new(l.path.clone(), l.scale))
-            .collect();
-        v.vae = f.vae.clone();
-        v.redux = f.redux.clone();
-        v
-    };
+    let opts = load_options(args, !init.is_empty() || f.control_image.is_some())?;
     if !f.image_prompts.is_empty() && f.redux.is_none() {
         anyhow::bail!("--image-prompt needs the Redux encoder: --redux DIR (a FLUX.1-Redux-dev folder or repo)");
     }
