@@ -400,7 +400,10 @@ pub fn matmul_multi_post(jobs: &mut [(&[u16], usize, &mut [f32])], n_in: usize, 
         return;
     }
     #[cfg(target_arch = "aarch64")]
-    if prefill && n_in.is_multiple_of(32) && gemm_tuning().is_some() {
+    // With at most two panels, keep bf16 packed and widen in the 8x8
+    // kernel. Expanding each block into f32 scratch pays off only when
+    // more panels reuse it. The fused products have the same order.
+    if prefill && t > 2 * TN && n_in.is_multiple_of(32) && gemm_tuning().is_some() {
         // Prefill on the cache-blocked NEON GEMM, through the quantized driver, as on x86-64
         // (the same bits).
         let mats: Vec<Bf16Mat> = jobs.iter().map(|(w, n_out, _)| Bf16Mat { w, n_out: *n_out, n_in }).collect();
@@ -5904,7 +5907,7 @@ mod tests {
         let mut seed = 7u64;
         let w: Vec<u16> = (0..n_out * n_in).map(|_| (lcg(&mut seed).to_bits() >> 16) as u16).collect();
         let wf: Vec<f32> = w.iter().map(|&v| bf16_to_f32(v)).collect();
-        for t in [1usize, 2, 3, 4, 7, 8, 9, 20] {
+        for t in [1usize, 2, 3, 4, 7, 8, 9, 16, 17, 20] {
             let x: Vec<f32> = (0..t * n_in).map(|_| lcg(&mut seed)).collect();
             let yr = reference(&wf, n_out, n_in, &x, t);
             let mut y = vec![0f32; t * n_out];
