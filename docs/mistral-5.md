@@ -824,9 +824,8 @@ past 65,536:
   after 0.34 to 0.39 s with 15,575 of 15,584 to 15,587 prompt tokens cached, 48 tokens of
   reply in 2.5 to 2.7 s, and the first question's reply the same the second time.
   `/health` counts no host fallback.
-- **Not run:** past 131,072 tokens. At the rates above a prompt of 262,144 tokens is more
-  than an hour of reading on this machine (the last eighth of 131,072 was read at 59 tok/s)
-  and 5.2 GB of session, and the full 1,048,576 was not attempted.
+- The later [262,144-token run](#a-262144-token-prompt) used native weights.
+  The full 1,048,576-token window remains untested.
 
 ### Timing the indexer separately
 
@@ -1012,6 +1011,29 @@ cargo run --profile ci --no-default-features --features gpu --example mistral5_c
   --long "$MODEL" nano-prompt.txt 16384 --chunk 512 --steps 16 \
   --dump nano.logits --dump-hidden nano.hidden
 ```
+
+#### A 262,144-token prompt
+
+With the same text, defaults and 512-token chunks, Nano read 262,144 tokens
+in 965.7 seconds (271.4 tok/s), including writing 3 GiB of hidden rows.
+The final 32,768 tokens averaged about 237 tok/s from the chunk timings.
+The first 16,384 rows matched the shorter comparison byte for byte. Each
+of the eight indexers selected 2,048 positions for the final prompt token.
+All eight included position zero. This measures throughput and repeatability,
+without testing the quality of long-context retrieval.
+
+| Prompt tokens so far | Last 512 tokens, tok/s | Session MiB |
+|---|---:|---:|
+| 65,536 | 299.9 | 1,446 |
+| 131,072 | 276.4 | 2,814 |
+| 196,608 | 252.3 | 4,606 |
+| 262,144 | 235.2 | 5,494 |
+
+The first 16 decode steps ran at 10.8 tok/s and the replay at 15.3 tok/s.
+All 4,194,304 logits matched bit for bit. Peak RSS was 58.3 GiB and locked
+pages peaked at 44.6 GiB. Samples every half second found no process swap.
+This run predates the new growth policy for indexer keys and the CUDA
+kernel that reuses a key across four heads.
 
 ## On a Mac (Metal)
 
@@ -1429,8 +1451,9 @@ machine it fits in.
 - **Images come before their message's text**, wherever the request put them, as
   `mistral-common` encodes a message.
 - **Decisions** are not supported for this family; the request is refused.
-- **Contexts.** The longest prompt run on Nano is 131,072 tokens ([Long contexts](#long-contexts));
-  the 1,048,576-token context is what the caches are sized for, not something that was run.
+- **Contexts.** The longest prompt run on Nano had
+  [262,144 tokens](#a-262144-token-prompt). The caches accommodate up to
+  1,048,576 tokens. That length remains untested.
 - **GGUF files run on real weights**: AtomicChat's Nano `Q4_K_M` and `IQ2_S` (llama.cpp's
   `nemochonk` layout), with Serveurperso's `mmproj` and `mtp` files (bf16) on the DGX Spark; that repository no
   longer holds them (December 18), and on the Mac the files of the same names from
