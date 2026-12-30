@@ -7,7 +7,7 @@ e.g.   oxinfer serve --listen 127.0.0.1:8080 --model qwen=Qwen/Qwen3-0.6B \
            --model vl=Qwen/Qwen3.5-0.8B --model bge=BAAI/bge-small-en-v1.5 \
            --model sd=stabilityai/sd-turbo --model whisper=openai/whisper-tiny \
            --model tts=isaiahbjork/orpheus-3b-0.1-ft-Q4_K_M-GGUF:Q4_K_M
-       openai_check.py http://127.0.0.1:8080/v1 --chat qwen --vision vl --embed bge \
+       openai_check.py http://127.0.0.1:8080/v1 --chat qwen --responses qwen --vision vl --embed bge \
            --image sd --whisper whisper --tts tts
 Each check prints a line; any failure raises.
 """
@@ -17,7 +17,7 @@ import openai
 
 p = argparse.ArgumentParser()
 p.add_argument("base_url")
-for k in ("chat", "vision", "embed", "image", "whisper", "tts"):
+for k in ("chat", "responses", "vision", "embed", "image", "whisper", "tts"):
     p.add_argument(f"--{k}")
 p.add_argument("--api-key", default="none")
 a = p.parse_args()
@@ -194,6 +194,76 @@ if a.chat:
         raise AssertionError("expected an error")
     except openai.BadRequestError as e:
         ok("bad parameter -> 400", e.body["param"] if isinstance(e.body, dict) else e.body)
+
+if a.responses:
+    from pydantic import BaseModel
+
+    api = openai.OpenAI(base_url=a.base_url, api_key=a.api_key, _strict_response_validation=True).responses
+    req = dict(model=a.responses, input="How many legs does a typical cat have?",
+               instructions="Answer very briefly.", temperature=0, store=False, max_output_tokens=64)
+    counted = api.input_tokens.count(model=a.responses, instructions=req["instructions"], input=req["input"])
+    reply = api.create(**req, top_logprobs=2, include=["message.output_text.logprobs"])
+    assert reply.status == "completed" and reply.output_text, reply
+    assert counted.input_tokens == reply.usage.input_tokens
+    assert reply.usage.total_tokens == reply.usage.input_tokens + reply.usage.output_tokens
+    assert len(reply.output[-1].content[0].logprobs[0].top_logprobs) == 2
+    history = [{"role": "user", "content": req["input"]}, *reply.output,
+               {"role": "user", "content": "Multiply by two."}]
+    follow = api.create(**dict(req, input=history))
+    assert follow.output_text
+    ok("responses.create and input_tokens.count", counted.input_tokens)
+
+    with api.stream(**req, top_logprobs=2) as stream:
+        events = list(stream)
+        final = stream.get_final_response()
+    assert [e.sequence_number for e in events] == list(range(len(events)))
+    assert final.output_text == "".join(e.delta for e in events if e.type == "response.output_text.delta") == reply.output_text
+    assert final.output[-1].content[0].logprobs == reply.output[-1].content[0].logprobs
+    ok("responses.stream", final.output_text)
+
+    tool = {"type": "function", **WEATHER[0]["function"]}
+    tool["parameters"] = dict(tool["parameters"], additionalProperties=False)
+    tool["strict"] = True
+    call_req = dict(req, input="What is the weather in Paris?", max_output_tokens=160,
+                    tools=[tool], tool_choice={"type": "function", "name": tool["name"]})
+    with api.stream(**call_req) as stream:
+        events = list(stream)
+        result = stream.get_final_response()
+    call = next(item for item in result.output if item.type == "function_call")
+    assert call.name == tool["name"] and "city" in json.loads(call.arguments)
+    assert call.arguments == "".join(e.delta for e in events if e.type == "response.function_call_arguments.delta")
+    history = [{"role": "user", "content": call_req["input"]}, *result.output,
+               {"type": "function_call_output", "call_id": call.call_id, "output": "Paris is 12 C and cloudy."}]
+    reply = api.create(**dict(call_req, input=history, tool_choice="auto"))
+    assert reply.output_text
+    ok("responses function call and replay", reply.output_text)
+
+    class Result(BaseModel):
+        count: int
+
+    parsed = api.parse(**req, text_format=Result)
+    with api.stream(**req, text_format=Result) as stream:
+        assert stream.get_final_response().output_parsed == parsed.output_parsed
+    assert isinstance(parsed.output_parsed, Result)
+    ok("responses.parse and streaming schema", parsed.output_parsed)
+
+    short = list(api.create(**dict(req, max_output_tokens=2), stream=True))
+    assert short[-1].type == "response.incomplete" and short[-1].response.incomplete_details.reason == "max_output_tokens"
+    reasoning = dict(req, reasoning={"effort": "high"}, max_output_tokens=28)
+    reply = api.create(**reasoning)
+    events = list(api.create(**reasoning, stream=True))
+    assert reply.output[0].type == "reasoning" and reply.usage.output_tokens_details.reasoning_tokens > 0
+    assert reply.output[0].content[0].text == "".join(e.delta for e in events if e.type == "response.reasoning_text.delta")
+    ok("responses reasoning and length limit")
+
+    for invalid in ({"store": True}, {"previous_response_id": "resp_1"}, {"background": True},
+                    {"input": [{"type": "function_call_output", "call_id": "missing", "output": "x"}]}):
+        try:
+            api.create(**dict(req, **invalid))
+        except openai.BadRequestError:
+            continue
+        raise AssertionError(invalid)
+    ok("responses stateless errors")
 
 if a.vision:
     # A 64x64 PNG, red left half and blue right half, as a data URL.

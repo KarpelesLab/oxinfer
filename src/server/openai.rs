@@ -1,4 +1,6 @@
-//! The text endpoints: chat completions, (legacy) completions and embeddings.
+//! Chat completions, Responses, Anthropic Messages, legacy completions and embeddings.
+
+pub(super) mod responses;
 
 use super::media::{TempFiles, random_seed, to_file};
 use super::registry::{Kind, Loaded, OnStage, Stage};
@@ -950,6 +952,7 @@ struct Choice {
     prompt_tokens: usize,
     cached_tokens: usize,
     completion_tokens: usize,
+    reasoning_tokens: usize,
     /// Why part of the request ran on the host for want of room on the model's device
     /// ([`crate::batch::on_host`]): `usage.host_fallback`.
     host: Option<String>,
@@ -1189,6 +1192,7 @@ fn run_chat(api: &Api, req: &ChatRequest, id: &str, emit: Emit, on: Option<OnSta
         engine.set_sampling(req.params.sampling(&spec, choice_seed(seed, i)));
         let mut filter = StopFilter::new(&req.params.stop);
         let (mut text, mut thinking) = (String::new(), String::new());
+        let mut reasoning_tokens = 0;
         let mut gone = false;
         let mut logs = LogCollector::new(engine, req.params.logprobs.is_some());
         let reply = crate::generate::with_prefill_progress(&mut prompt, || {
@@ -1201,6 +1205,7 @@ fn run_chat(api: &Api, req: &ChatRequest, id: &str, emit: Emit, on: Option<OnSta
                 logs.push(d.logprob);
                 super::activity::token();
                 let ok = if d.thinking {
+                    reasoning_tokens += usize::from(d.token.is_some());
                     thinking.push_str(d.text);
                     d.text.is_empty() || emit(i, d.text, true, &[])
                 } else {
@@ -1260,6 +1265,7 @@ fn run_chat(api: &Api, req: &ChatRequest, id: &str, emit: Emit, on: Option<OnSta
             cached_tokens: reply.stats.cached_tokens,
             host: reply.stats.host.clone(),
             completion_tokens: reply.stats.generated_tokens,
+            reasoning_tokens,
             generated_chars: 0,
             token_ids: req.return_token_ids.then(|| {
                 let n = reply.stats.prompt_tokens + reply.stats.cached_tokens;
@@ -2057,14 +2063,9 @@ fn stream_messages(api: &Api, req: &ChatRequest, id: &str, sink: Sink) {
     }
 }
 
-/// `POST /v1/messages/count_tokens`: the tokens of the request's system prompt, messages and tool
-/// definitions with the model's tokenizer (loading the model if needed), plus a few per message
-/// for the template's markers: an estimate within a few tokens of the formatted prompt.
-///
-/// For a model whose chat format renders whole conversations (including Muse Glimmer and
-/// DeepSeek V4 / V4.1) the count is
-/// exact: the tokens of the prompt `/v1/messages` would feed ([`exact_count`]), the positions
-/// of DeepSeek V4.1's images included.
+/// `POST /v1/messages/count_tokens` uses the formatted prompt, including
+/// DeepSeek V4.1 image positions. Fall back to a tokenizer estimate when
+/// the attachments need an encoder or the chat endpoint would refuse the input.
 pub(super) fn count_tokens(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
     let r = (|| -> ApiResult<Value> {
         let oa = anthropic_to_openai(body, Some(&api.signer))?;
@@ -2118,13 +2119,8 @@ pub(super) fn count_tokens(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
     }))
 }
 
-/// The tokens of the prompt a chat request (`oa`, in OpenAI's shape) would feed, for the models
-/// whose chat format renders a conversation as a whole: with them the text of the messages
-/// joined says little about the prompt (which past reasoning is kept, the reasoning effort's
-/// line, where a system message stands, which spelled special tokens are text). None for the
-/// other models, and for requests that the chat endpoint would refuse (they are still counted,
-/// by the estimate). No session of the model is taken: the count does not wait for a reply
-/// being generated.
+/// Tokenize exactly what generation would read, including role markers,
+/// tools and history. Counting does not take a session or start a new turn.
 ///
 /// With images the count is exact for DeepSeek V4.1: an image takes the positions of its span,
 /// which follow from its size and the tower's geometry (the patch size, the merge ratio, the
@@ -2139,7 +2135,7 @@ fn exact_count(api: &Api, oa: &Value) -> ApiResult<Option<usize>> {
     api.models.check(&req.model, Kind::Chat)?;
     let lease = api.models.acquire_chat(&req.model, None)?;
     let (fmt, spec) = (lease.pool.chat_format(), lease.spec().clone());
-    if fmt.conversation_prompt(&crate::chat::Conversation::default()).is_none() {
+    if req.has_images() && fmt.conversation_prompt(&crate::chat::Conversation::default()).is_none() {
         return Ok(None);
     }
     // (The images' files live until they are counted.)
@@ -2157,13 +2153,13 @@ fn exact_count(api: &Api, oa: &Value) -> ApiResult<Option<usize>> {
         .or_else(super::activity::conversation_time)
         .unwrap_or_else(|| api.opts.prompt_clock.now());
     let _date = crate::clock::prompt_dated(started);
-    let ids = crate::engine::conversation_ids_with(fmt, lease.pool.tokenizer(), &c, &messages, &mut |media| {
+    let count = crate::engine::count_prompt(fmt, lease.pool.tokenizer(), &c, &messages, &mut |media| {
         lease
             .pool
             .media_placeholders(media)?
             .ok_or_else(|| anyhow::anyhow!("this model's attachments are counted by its encoder"))
     });
-    Ok(ids.ok().flatten().map(|ids| ids.len()))
+    Ok(count.ok())
 }
 
 // ---- completions ------------------------------------------------------------------------------
@@ -2419,6 +2415,7 @@ impl Completion {
                     cached_tokens: reply.stats.cached_tokens,
                     host: reply.stats.host.clone(),
                     completion_tokens: reply.stats.generated_tokens,
+                    reasoning_tokens: 0,
                     token_ids: None,
                 });
             }
@@ -3242,6 +3239,7 @@ mod tests {
             cached_tokens: 0,
             host: None,
             completion_tokens: 0,
+            reasoning_tokens: 0,
             generated_chars: 0,
             token_ids: None,
         };

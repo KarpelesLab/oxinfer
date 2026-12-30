@@ -1613,6 +1613,8 @@ impl Api {
         let inference = matches!(
             path,
             "/v1/chat/completions"
+                | "/v1/responses"
+                | "/v1/responses/input_tokens"
                 | "/v1/messages"
                 | "/v1/messages/count_tokens"
                 | "/v1/completions"
@@ -2219,6 +2221,8 @@ impl Api {
                 Ok(Output::Full(ApiResponse::json(200, &m)))
             }
             "/v1/chat/completions" if post => openai::chat(self, &json_body(req)?, req.session.as_deref()),
+            "/v1/responses/input_tokens" if post => openai::responses::input_tokens(self, &json_body(req)?),
+            "/v1/responses" if post => openai::responses::create(self, &json_body(req)?, req.session.as_deref()),
             "/v1/messages" if post => openai::messages(self, &json_body(req)?, req.session.as_deref()),
             "/v1/messages/count_tokens" if post => openai::count_tokens(self, &json_body(req)?),
             "/v1/completions" if post => openai::completions(self, &json_body(req)?),
@@ -2240,6 +2244,8 @@ impl Api {
             p if p.starts_with("/v1/videos/") && p != "/v1/videos/generations" => video::route(self, req, &p["/v1/videos/".len()..]),
             "/v1/models"
             | "/v1/chat/completions"
+            | "/v1/responses"
+            | "/v1/responses/input_tokens"
             | "/v1/messages"
             | "/v1/messages/count_tokens"
             | "/v1/completions"

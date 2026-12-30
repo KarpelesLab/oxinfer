@@ -1223,7 +1223,7 @@ pub(crate) fn answer_cap(path: &str, body: &[u8]) -> usize {
         }
         "/v1/images/depth" | "/v1/audio/speech" | "/v1/audio/isolations" => 1024 * MIB,
         "/v1/embeddings" => 512 * MIB,
-        "/v1/chat/completions" | "/v1/messages" | "/v1/completions" => 256 * MIB,
+        "/v1/chat/completions" | "/v1/messages" | "/v1/responses" | "/v1/completions" => 256 * MIB,
         _ => 64 * MIB,
     }
 }
@@ -2201,6 +2201,16 @@ fn fnv(h: &mut u64, bytes: &[u8]) {
     *h = h.wrapping_mul(0x100000001b3);
 }
 
+fn chat_history(req: &ApiRequest, path: &str) -> Option<Value> {
+    let body: Value = serde_json::from_slice(&req.body).ok()?;
+    if path == "/v1/responses" {
+        let messages = super::openai::responses::history(&body).ok()?;
+        Some(json!({"messages":messages}))
+    } else {
+        Some(body)
+    }
+}
+
 /// What tells a conversation from the others across its requests: the name its client gives it
 /// (`X-Session-Id`), else how it starts (the system prompt and the first message, which every
 /// later request of the conversation repeats).
@@ -2212,10 +2222,10 @@ fn conversation_key(req: &ApiRequest, path: &str, model: &str) -> Option<u64> {
         fnv(&mut h, name.as_bytes());
         return Some(h);
     }
-    if !matches!(path, "/v1/chat/completions" | "/v1/messages") {
+    if !matches!(path, "/v1/chat/completions" | "/v1/messages" | "/v1/responses") {
         return None;
     }
-    let v: Value = serde_json::from_slice(&req.body).ok()?;
+    let v = chat_history(req, path)?;
     let messages = v.get("messages")?.as_array()?;
     if let Some(sys) = v.get("system") {
         fnv(&mut h, sys.to_string().as_bytes());
@@ -2526,10 +2536,10 @@ impl Peers {
     /// is remembered for its later turns; None for a conversation whose first turn this
     /// server did not see (the machine that runs it dates it by what it knows itself).
     fn started(&self, key: u64, req: &ApiRequest, path: &str, now: i64) -> Option<i64> {
-        if !matches!(path, "/v1/chat/completions" | "/v1/messages") {
+        if !matches!(path, "/v1/chat/completions" | "/v1/messages" | "/v1/responses") {
             return None;
         }
-        let v: Value = serde_json::from_slice(&req.body).ok()?;
+        let v = chat_history(req, path)?;
         let replied = |m: &Value| matches!(m.get("role").and_then(Value::as_str), Some("assistant" | "tool" | "function"));
         let continued = v.get("messages")?.as_array()?.iter().any(replied);
         let mut r = lock(&self.routes);
@@ -4176,6 +4186,17 @@ mod tests {
         let first = r#"{"model":"m","messages":[{"role":"system","content":"s"},{"role":"user","content":"a"}]}"#;
         let later = r#"{"model":"m","messages":[{"role":"system","content":"s"},{"role":"user","content":"a"},{"role":"assistant","content":"b"},{"role":"user","content":"c"}]}"#;
         let other = r#"{"model":"m","messages":[{"role":"system","content":"s"},{"role":"user","content":"z"}]}"#;
+        let responses = |body: &str| {
+            let path = "/v1/responses";
+            conversation_key(&ApiRequest::post_json(path, body), path, "m")
+        };
+        let opening = responses(r#"{"instructions":"s","input":"a"}"#);
+        let followup = responses(
+            r#"{"instructions":"s","input":[{"role":"user","content":[{"type":"input_text","text":"a"}]},{"role":"assistant","content":[{"type":"output_text","text":"b"}]},{"role":"user","content":"c"}]}"#,
+        );
+        assert!(opening.is_some());
+        assert_eq!(opening, followup);
+        assert_ne!(opening, responses(r#"{"instructions":"s","input":"z"}"#));
         assert!(chat(first, None).is_some());
         assert_eq!(chat(first, None), chat(later, None));
         assert_ne!(chat(first, None), chat(other, None));

@@ -135,6 +135,8 @@ const MANAGEMENT: &[(&str, &str, bool)] = &[
 /// The inference endpoints: a user key's.
 const INFERENCE: &[(&str, &str)] = &[
     ("POST", "/v1/chat/completions"),
+    ("POST", "/v1/responses"),
+    ("POST", "/v1/responses/input_tokens"),
     ("POST", "/v1/messages"),
     ("POST", "/v1/messages/count_tokens"),
     ("POST", "/v1/completions"),
@@ -217,8 +219,9 @@ fn an_admin_key_and_a_user_key_on_every_endpoint() {
     }
     // And it loaded the model, which was on disk: the chat endpoints answered.
     assert!(loaded(&a, "m"));
-    for path in ["/v1/chat/completions", "/v1/completions", "/v1/messages"] {
+    for path in ["/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses"] {
         let body = match path {
+            "/v1/responses" => json!({"model":"m","input":"hello","max_output_tokens":4}).to_string(),
             "/v1/completions" => json!({"model": "m", "prompt": "hello", "max_tokens": 4}).to_string(),
             _ => chat("m"),
         };

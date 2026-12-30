@@ -46,6 +46,7 @@ img = client.images.generate(model="sd", prompt="a lighthouse at dusk", size="51
 | `GET /health` (also `/v1/health`, no key needed) | | `{"status": "ok", "degraded", "warnings"}`: `degraded` is true when the process runs slower than its hardware allows, and `warnings` says why (the GPU's matrix-unit kernels failed to compile, so everything runs on the slower kernels; a kernel's pipeline failed; the GPU backend failed to start and the CPU took over). The same pair is in `GET /api/web/activity`, each warning is printed to the server log as a `[WARNING: ...]` line when it happens, `gpu::warnings()` returns them in the library and `oxi_warnings()` in C |
 | `GET /v1/models`, `/v1/models/{id}` | all | the whitelist, with `kind` and `loaded`; a chat model, once loaded, also has `capabilities` (`["completion", "vision"]` when it takes images, else `["completion"]`) and `modalities` (`{"input": ["text", "image"], "output": ["text"]}`) |
 | `POST /v1/chat/completions` | chat (Gemma 4 / 3, Qwen 3.5 / 3.8 / 3, Llama 3, Mistral Large 4, DeepSeek V4, Core ML) | system / developer, multi-turn, `image_url` (data: or http(s) URLs) and `video_url` parts (vision checkpoints; [other clients' image parts and what a text model answers](#images-from-clients)), `input_audio` (Gemma 4), `tools` / `tool_choice` (`auto`, `none`, `required` or a function: forced calls) with `tool_calls` out, `response_format` (`json_object`, `json_schema`: constrained decoding), `logprobs` / `top_logprobs`, `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `no_repeat_ngram_size` (an extension, as transformers' `generate`: no n-gram of that many tokens twice in the context, the prompt included), `max_tokens` / `max_completion_tokens`, `stop`, `seed`, `n`, `stream` (SSE, `stream_options.include_usage`), thinking with `reasoning_effort` (`none` off, anything else on; DeepSeek V4.1 also takes it as its reasoning budget: a number from 1 to 100, `low` / `minimal` 50, `medium` / `high` / `xhigh` 75, `max` 100, and DeepSeek V4 `max`), `enable_thinking` or `chat_template_kwargs.enable_thinking`, returned as `reasoning_content`; an assistant message's `reasoning_content` sent back (written where the model's template keeps it: DeepSeek V4 / V4.1 for the turns their encoder keeps the reasoning of, after the last user message and all of them with tools; most others in the current tool loop or in every past reply, see [the formats against their templates](tool-calling.md#the-chat-formats-against-the-models-templates)); tools with a `namespace` (declared and called as `NAMESPACE::NAME`, DeepSeek V4.1's naming; such calls come back with their `namespace`); for DeepSeek V4 / V4.1, their encoder's other inputs under its own names ([details](deepseek-v4.md#reminders-tasks-response-format-and-kept-reasoning)): messages of role `latest_reminder`, `task` on a user or assistant message (`action`, `query`, `authority`, `domain`, `title`, `read_url`), `drop_thinking` (`false` keeps the reasoning of past replies in the prompt; also read from `chat_template_kwargs`; `truncate_history_thinking`, the Nemotron-H templates' name, is read the same way, and `true` makes [Nemotron-Labs Cascade 3](nemotron.md#chat-format) drop the reasoning of the replies before the last user message, which its template keeps by default), `response_format` also written in the system message, and for V4.1 `image_url` parts in a `tool` message's content (other models refuse images in a tool result, a reminder or a task); `modalities: ["text", "audio"]` with `audio` (LFM3-Omni, Haru: a spoken reply, [below](#spoken-replies-lfm3-omni-haru)) |
+| `POST /v1/responses`, `/v1/responses/input_tokens` | chat | [Stateless Responses API](#responses-api), including streamed events, structured output, function tools and input token counts |
 | `POST /v1/messages`, `/v1/messages/count_tokens` | chat | Anthropic's Messages API (Claude Code, the `anthropic` SDKs): see [below](#anthropic-messages-api) |
 | `POST /v1/completions` | chat | raw continuations (no template): `prompt` as text, texts or token ids, `echo`, `stop`, `stream` |
 | `POST /v1/embeddings` | embedding | `encoding_format` float / base64, `dimensions` (Matryoshka); `prompt_name` (extension) |
@@ -199,6 +200,59 @@ default with a LoRA, [video.md](video.md#on-metal)). In the library the pipeline
 (`VideoParams::cancel` stops it), the files `minimax_h3::encode`; in C `oxi_video_load`,
 `oxi_video_generate` and `oxi_video_free`.
 
+### Responses API
+
+Send `POST /v1/responses` to a chat model. The input can be a string or an
+ordered list of messages, reasoning, function calls and their results.
+Messages accept plain text or content parts such as `input_text` and
+`input_image` on vision models. Use `instructions` for a system message.
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="none")
+history = [{"role": "user", "content": "What is the capital of France?"}]
+request = dict(model="qwen", input=history, instructions="Answer briefly.")
+print(client.responses.input_tokens.count(**request).input_tokens)
+reply = client.responses.create(**request, store=False, max_output_tokens=80)
+print(reply.output_text)
+
+history.extend(reply.output)
+history.append({"role": "user", "content": "And of Spain?"})
+with client.responses.stream(**request, store=False) as stream:
+    for event in stream:
+        if event.type == "response.output_text.delta":
+            print(event.delta, end="", flush=True)
+```
+
+The endpoint is stateless. Keep the input and append the previous output
+items to continue a conversation. Repeating `instructions` keeps the same
+system prompt. The usual prompt cache, conversation dates and cluster
+routing apply. `store` defaults to false. The server rejects `store=true`,
+`background=true`, `previous_response_id`, stored prompts, item references
+and server-managed conversations.
+
+- For tools, use `{"type":"function","name":"lookup","parameters":{...}}`.
+  Append the returned `function_call` items, then a `function_call_output`
+  for each with its original `call_id` and the tool's `output`. The client
+  executes the functions. Hosted tools are unavailable. Set
+  `parallel_tool_calls=false` to return at most one call.
+- `text.format` accepts `text`, `json_object` and `json_schema` with the
+  [same schema limits](#structured-outputs-forced-tool-calls-and-log-probabilities)
+  as chat completions. `reasoning.effort` uses the model's chat settings.
+  Reasoning text, when present, is a separate output item. Use
+  `include=["message.output_text.logprobs"]` or `top_logprobs` for token scores.
+- With `stream=true`, [server-sent events](https://developers.openai.com/api/docs/guides/streaming-responses)
+  carry increasing sequence numbers and stable item IDs. Text arrives in
+  deltas. Once the model has finished a function call, its arguments arrive
+  in one delta. The last event carries the response and usage. Check for
+  `response.incomplete` when generation reached `max_output_tokens`, or
+  `response.failed` if generation failed.
+- `POST /v1/responses/input_tokens` renders the same prompt as generation
+  and returns `{"object":"response.input_tokens","input_tokens":N}`.
+  It does not take a generation session. When the exact number of soft
+  tokens requires a media encoder, this endpoint returns HTTP 400.
+
 ### Anthropic Messages API
 
 `POST /v1/messages` answers Anthropic's Messages API over the same chat models, so that clients
@@ -304,18 +358,11 @@ block that does not verify (edited, from another server, or from
 before a restart with a random key) and `redacted_thinking` blocks are dropped without an error:
 nothing a client sends as thinking reaches the model. Servers that share a key accept each
 other's blocks, and a set key keeps them valid across restarts.
-`/v1/messages/count_tokens` counts the system prompt, messages and tool definitions with the
-model's tokenizer (loading it if needed), plus four tokens per message for the template: an
-estimate within a few tokens. For models that render whole conversations, including
-Muse Glimmer and DeepSeek V4 / V4.1, it uses the
-[conversation date](sessions.md) known to the model's pool and returns the
-token count of the prompt `/v1/messages` would feed (equal to that request's `input_tokens`
-plus `cache_read_input_tokens` on a round of tool calling in thinking mode,
-`tests/server.rs` `deepseek_chat_follows_the_encoder`), computed without waiting for a
-session. With images too for V4.1: an image's positions follow from its size and the vision
-tower's geometry, so the images are decoded for their size and the tower is not run
-(`deepseek41_tool_results_with_images`: equal to the fed prompt's count for images of four
-sizes, in a user message and in a tool result). Requests with audio or video, and images for
+`/v1/messages/count_tokens` counts the rendered text prompt, including the
+system prompt, tool definitions, role markers and the [conversation date](sessions.md)
+known to the model's pool. It can load a model but does not wait for a
+generation session. DeepSeek V4.1 also counts image positions from the
+image size and tower geometry without running the vision tower. Requests with audio or video, and images for
 the other models, are counted by the estimate. Not supported: the server tools, PDF
 documents, the Batches and Files APIs. In the library it is `Api::handle`
 on that path, in C `oxi_server_handle`.
@@ -2189,7 +2236,8 @@ from loopback addresses. Every user of the machine is local too.
 
 **What a user key may do.**
 
-- Every inference endpoint: `POST /v1/chat/completions`, `/v1/messages`,
+- Every inference endpoint: `POST /v1/chat/completions`, `/v1/responses`,
+  `/v1/responses/input_tokens`, `/v1/messages`,
   `/v1/messages/count_tokens`, `/v1/completions`, `/v1/embeddings`, `/v1/perturbations`, `/v1/systemone`,
   `/v1/images/generations`, `/v1/images/edits`, `/v1/images/depth`, `/v1/audio/transcriptions`,
   `/v1/audio/translations`, `/v1/audio/speech`, `/v1/audio/isolations`, `/v1/ocr`, `/v1/videos`,
@@ -2993,7 +3041,7 @@ Inkling-2 does the same for its steps. Other quantized models keep one plane
 
 Not supported: schema keywords outside the table above, several forced calls in one reply
 (`tool_choice: "required"` gives exactly one), audio
-output from chat models, the Responses and Assistants APIs, image `url` responses other than data
+output from chat models, stored Responses and the Assistants API, image `url` responses other than data
 URLs, and speech formats other than WAV and PCM. Requests that take over 20 s are answered as 200
 before they finish (a connection whose client sends nothing for 30 s is dropped),
 so an error after that point arrives in a 200 body.

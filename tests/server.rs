@@ -6017,3 +6017,96 @@ fn llama3_tool_calls() {
     s.stop().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn responses_over_http_count_the_prompt_and_replay_output() {
+    let dir = oxinfer::testdir::path("responses-http");
+    oxinfer::glimmer::tiny::write_engine_model(&dir).unwrap();
+    let s = serve(&format!("model=g={},device=cpu", dir.display()));
+    let body = json!({"model":"g","instructions":"be brief","input":"What day is it?", "max_output_tokens":8,
+        "store":false,"temperature":0,"top_logprobs":2,"metadata":{"key":"value"}});
+    let post = |path: &str, body: &Value| {
+        let (status, text) = request(s.addr(), "POST", path, &body.to_string());
+        assert_eq!(status, 200, "{path}: {text}");
+        text
+    };
+    let ask = |path: &str, body: &Value| serde_json::from_str::<Value>(&post(path, body)).unwrap();
+    let path = "/v1/responses";
+    let count = ask("/v1/responses/input_tokens", &body);
+    let full = ask(path, &body);
+    assert_eq!(full["object"], "response");
+    assert_eq!(full["store"], false);
+    assert_eq!(full["metadata"], body["metadata"]);
+    assert_eq!(count["object"], "response.input_tokens");
+    assert_eq!(count["input_tokens"], full["usage"]["input_tokens"]);
+    assert!(full["usage"]["input_tokens"].as_u64().unwrap() > 0);
+    assert!(full["usage"]["output_tokens"].as_u64().unwrap() <= 8);
+    let mut stream = body.clone();
+    stream["stream"] = true.into();
+    let wire = post(path, &stream);
+    let events = wire
+        .split("\n\n")
+        .filter_map(|s| {
+            let lines: Vec<_> = s.lines().collect();
+            let name = lines.first()?.strip_prefix("event: ")?;
+            let v: Value = serde_json::from_str(lines[1].strip_prefix("data: ").unwrap()).unwrap();
+            assert_eq!(v["type"], name);
+            Some(v)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(events[0]["type"], "response.created");
+    assert_eq!(events[1]["type"], "response.in_progress");
+    let last = events.last().unwrap();
+    assert_eq!(last["type"], format!("response.{}", full["status"].as_str().unwrap()));
+    let final_response = &last["response"];
+    assert_eq!(final_response["id"], events[0]["response"]["id"]);
+    assert_eq!(final_response["usage"]["output_tokens"], full["usage"]["output_tokens"]);
+    let done = final_response["output"].as_array().unwrap();
+    assert_eq!(done.len(), full["output"].as_array().unwrap().len());
+    assert!(!done.is_empty());
+    let mut joined = vec![String::new(); done.len()];
+    for (i, event) in events.iter().enumerate() {
+        assert_eq!(event["sequence_number"], i);
+        if let Some(j) = event["output_index"].as_u64() {
+            let j = j as usize;
+            if let Some(id) = event.get("item_id") {
+                assert_eq!(*id, done[j]["id"]);
+            }
+            match event["type"].as_str().unwrap() {
+                "response.output_text.delta" | "response.reasoning_text.delta" => joined[j].push_str(event["delta"].as_str().unwrap()),
+                "response.output_item.done" => assert_eq!(event["item"], done[j]),
+                _ => {}
+            }
+        }
+    }
+    for (i, item) in done.iter().enumerate() {
+        assert_eq!(joined[i], item["content"][0]["text"].as_str().unwrap());
+        assert_eq!(item["content"], full["output"][i]["content"]);
+    }
+    let mut replay = body.clone();
+    replay["input"] = json!([
+        {"role":"user","content":[{"type":"input_text","text":"weather?"}]},
+        {"type":"function_call","call_id":"a","name":"weather","arguments":"{}"},
+        {"type":"function_call_output","call_id":"a","output":"sunny"}
+    ]);
+    let answer = ask(path, &replay);
+    assert_eq!(
+        answer["usage"]["input_tokens"],
+        ask("/v1/responses/input_tokens", &replay)["input_tokens"]
+    );
+    for bad in [
+        json!({"previous_response_id":"resp_1"}),
+        json!({"store":true}),
+        json!({"background":true}),
+        json!({"input":[{"type":"function_call_output","call_id":"wrong","output":"result"}]}),
+        json!({"max_output_tokens":0}),
+        json!({"tools":[{"type":"web_search"}]}),
+    ] {
+        let mut req = body.clone();
+        req.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
+        assert_eq!(request(s.addr(), "POST", path, &req.to_string()).0, 400, "{bad}");
+    }
+    assert_eq!(request(s.addr(), "GET", path, "").0, 405);
+    drop(s);
+    std::fs::remove_dir_all(dir).ok();
+}

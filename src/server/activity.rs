@@ -900,7 +900,7 @@ pub(crate) fn step(done: usize, total: usize) {
 /// The kind of request a model endpoint serves (None: not tracked).
 pub(crate) fn kind_of(path: &str) -> Option<&'static str> {
     Some(match path {
-        "/v1/chat/completions" | "/v1/messages" => "chat",
+        "/v1/chat/completions" | "/v1/messages" | "/v1/responses" => "chat",
         "/v1/completions" => "completion",
         "/v1/embeddings" => "embedding",
         "/v1/perturbations" => "perturbation",
