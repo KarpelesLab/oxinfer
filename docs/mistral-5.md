@@ -711,17 +711,26 @@ past 65,536:
 | 65,536 | CPU | 54.5 (68.0 -> 49.8) | 1310.2 MiB | 8.3 and 10.9 | the same bits |
 | 131,072 | CUDA | 69.7 (96.1 -> 59.0), 31 minutes | 2590.2 MiB, 20.24 KiB a token | 8.4 and 15.8 | 4,194,304 of 4,194,304 logits the same bits |
 
-- **Memory** is what the page's first section says: 20 KiB a token for the 8 attention
-  blocks' caches, which double their capacity as they grow (hence 27.55 KiB a token at 4096
-  and 20.47 at 65,536), and about 30 MiB of recurrent state whatever the length. The process
-  holds nothing else that grows. The full context would take 20 GiB a session.
+- **Memory.** Each token uses 20 KiB across the eight attention blocks, in addition
+  to about 30 MiB of recurrent state per session. At the time of this table the
+  caches doubled their capacity as they grew. The full context needs about 20 GiB
+  per session before any spare capacity.
 - **The steps do not slow down with the context as the table's first figure suggests.** The
   first of the two step rates is low after 16,384, 65,536 and 131,072 tokens (15.0, 11.3,
-  8.4 tok/s) and not after 49,152 (15.5). The caches double their capacity as they grow, so
-  at a power of two the first step after the prompt is the one that moves the whole session
+  8.4 tok/s) and not after 49,152 (15.5). With the old doubling policy, at a power of
+  two the first step after the prompt moved the whole session
   (1.3 GB at 65,536, 2.6 GB at 131,072), and the 16 steps took 0.46 s and 0.9 s longer the
   first time than the second there; that copy was not timed by itself. The second figure is the steps themselves: 16.6 to 16.8 tok/s from 16,384 to
   65,536 tokens and 15.8 at 131,072, where a short context gives 17 to 18.
+- **Current cache growth.** Both the KV rows and the auxiliary indexer keys
+  now use `kv_grow` for long prompts. They take room for an eighth more rows or
+  a quarter more than the previous capacity, whichever is larger, rounded up to
+  256 rows and bounded by the configured context. Large moves use the CPU pool.
+  Nano's eight 128-wide f32 indexers need 1,024 MiB of live keys at 262,144 tokens.
+  With 512-row chunks they allocate 1,110 MiB there, leaving the first decode
+  step in the same buffer. The old auxiliary buffers grew from 1,024 to 2,048 MiB
+  on that step. This is a capacity calculation, checked by
+  `model::room_tests::indexer_cache_leaves_decode_room_and_preserves_rows`.
 - **CPU against CUDA.** After 16,384 tokens the logits of the prompt's end and of 16 steps
   differ by at most 0.038 (KL at most 3.8e-7), with the same token chosen and the ten
   highest in the same order at 17 of 17 positions, and the 8 indexers choose the same

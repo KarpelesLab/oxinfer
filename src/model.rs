@@ -2465,8 +2465,8 @@ pub struct LayerCache {
     pub n_kv: usize,
     pub hd: usize,
     pub len: usize,
-    /// An extra row of `aux_dim` per cached position (MiniMax M3's indexer keys), dropped with
-    /// the positions; empty for other models.
+    /// An extra row of `aux_dim` per cached position (Mistral 5 and MiniMax M3
+    /// indexer keys), dropped with the positions. Empty for other models.
     aux: Vec<f32>,
     pub aux_dim: usize,
     /// Positions unchanged since a device copy of the cache last synced (truncations lower it;
@@ -2607,6 +2607,17 @@ impl LayerCache {
     pub(crate) fn aux_push(&mut self, rows: &[f32], dim: usize) {
         debug_assert!(self.aux_dim == 0 || self.aux_dim == dim);
         self.aux_dim = dim;
+        let wanted = self.aux.len() + rows.len();
+        if dim != 0 && wanted > self.aux.capacity() {
+            // Positions in the auxiliary cache may be appended before
+            // the K/V rows. Use its own length for the growth policy.
+            // Below a single 256-position allocation keep small vectors.
+            let need = wanted.div_ceil(dim);
+            if need >= 256 {
+                let room = kv_grow(self.aux.capacity() / dim, need, self.limit);
+                Self::grow_buffer(&mut self.aux, room * dim, false);
+            }
+        }
         self.aux.extend_from_slice(rows);
     }
     /// The auxiliary rows of every cached position (`[len, aux_dim]`).
@@ -2669,31 +2680,37 @@ impl LayerCache {
             KvFmt::F32 => KvRowsMut::F32(rows(&mut self.k, n, room), rows(&mut self.v, n, room)),
         }
     }
+    fn grow_buffer<T: Copy + Send + Sync>(b: &mut Vec<T>, want: usize, huge: bool) {
+        if b.capacity() < want {
+            if std::mem::size_of_val(&b[..]) >= PAR_MOVE_BYTES {
+                // (A large cache moves into its new room over the thread pool: the system
+                // allocator's move of a block it had not mapped on its own was one
+                // thread's copy of every position, before the prompt's first step.)
+                let mut nb = Vec::with_capacity(want);
+                par_copy_into(&mut nb, b);
+                *b = nb;
+            } else {
+                b.reserve_exact(want - b.len());
+            }
+            if huge {
+                advise_huge(b);
+            }
+        }
+    }
     /// Room for `pos` positions in all (on huge pages where the system gives them on request,
     /// with `huge`).
     fn take_room(&mut self, pos: usize, huge: bool) {
         let want = pos * self.pos_elems();
-        fn take<T: Copy + Send + Sync>(b: &mut Vec<T>, want: usize, huge: bool) {
-            if b.capacity() < want {
-                if std::mem::size_of_val(&b[..]) >= PAR_MOVE_BYTES {
-                    // (A large cache moves into its new room over the thread pool: the system
-                    // allocator's move of a block it had not mapped on its own was one
-                    // thread's copy of every position, before the prompt's first step.)
-                    let mut nb = Vec::with_capacity(want);
-                    par_copy_into(&mut nb, b);
-                    *b = nb;
-                } else {
-                    b.reserve_exact(want - b.len());
-                }
-                if huge {
-                    advise_huge(b);
-                }
-            }
-        }
         match self.fmt {
-            KvFmt::F16 => [&mut self.kh, &mut self.vh].into_iter().for_each(|b| take(b, want, huge)),
-            KvFmt::Q8 => [&mut self.kq, &mut self.vq].into_iter().for_each(|b| take(b, want, huge)),
-            _ => [&mut self.k, &mut self.v].into_iter().for_each(|b| take(b, want, huge)),
+            KvFmt::F16 => [&mut self.kh, &mut self.vh]
+                .into_iter()
+                .for_each(|b| Self::grow_buffer(b, want, huge)),
+            KvFmt::Q8 => [&mut self.kq, &mut self.vq]
+                .into_iter()
+                .for_each(|b| Self::grow_buffer(b, want, huge)),
+            _ => [&mut self.k, &mut self.v]
+                .into_iter()
+                .for_each(|b| Self::grow_buffer(b, want, huge)),
         }
     }
     /// Whether it is a cache [`LayerCache::new_fmt`] of these would be but for what it holds.
@@ -3060,6 +3077,42 @@ mod room_tests {
         let mut h = LayerCache::new_with(n_kv, hd, true);
         h.reserve(33_000);
         assert_eq!(h.room(), 37_376);
+    }
+
+    #[test]
+    fn indexer_cache_leaves_decode_room_and_preserves_rows() {
+        let (dim, n) = (8, 131_072);
+        let mut c = LayerCache::new(1, 1);
+        c.set_limit(140_000);
+        let keys: Vec<_> = (0..(n + 1) * dim).map(|i| i as f32).collect();
+        for block in keys[..n * dim].chunks(512 * dim) {
+            c.aux_push(block, dim);
+        }
+        assert_eq!(c.aux_dim, dim);
+        assert_eq!(c.aux.capacity() / dim, 140_000);
+        let at = c.aux().as_ptr();
+        c.aux_push(&keys[n * dim..], dim);
+        assert_eq!(c.aux().as_ptr(), at);
+        assert_eq!(c.aux(), keys);
+        c.truncate(71);
+        c.aux_push(&keys[71 * dim..1025 * dim], dim);
+        assert_eq!(c.aux(), &keys[..1025 * dim]);
+        // Nano appends 512 rows per chunk. At the old doubling
+        // boundary the first decoded row still fits in this buffer.
+        let mut long = LayerCache::new(1, 1);
+        for block in keys[..262_144].chunks(512) {
+            long.aux_push(block, 1);
+        }
+        assert_eq!(long.aux.capacity(), 284_160);
+        let at = long.aux().as_ptr();
+        long.aux_push(&[1.], 1);
+        assert_eq!(long.aux().as_ptr(), at);
+        assert_eq!(&long.aux()[..262_144], &keys[..262_144]);
+        // A snapshot can restore all the auxiliary rows in one call.
+        let mut restored = LayerCache::new(1, 1);
+        restored.aux_push(&keys[..n * dim], dim);
+        assert_eq!(restored.aux.capacity() / dim, kv_grow(0, n, usize::MAX));
+        assert_eq!(restored.aux(), &keys[..n * dim]);
     }
 
     /// Half caches go into snapshots as their bits and come back the same; an f32 snapshot (an
