@@ -507,6 +507,11 @@ const RECENT: Duration = Duration::from_secs(60);
 /// a newer one is looked at twice, `every` apart, and waited for as long as its size or time
 /// keeps changing. `waiting(first)` is called each time it has changed; it may unwind.
 pub(super) fn settle(part: &Path, every: Duration, waiting: &mut dyn FnMut(bool)) {
+    settle_with(part, || std::thread::sleep(every), waiting);
+}
+
+/// Let tests advance the writer between two reads of its file metadata.
+pub(super) fn settle_with(part: &Path, mut pause: impl FnMut(), waiting: &mut dyn FnMut(bool)) {
     let Some(mut last) = stamp(part) else { return };
     let written = UNIX_EPOCH + Duration::from_nanos(last.1);
     // (A time in the future, as a clock that is off gives: looked at.)
@@ -515,7 +520,7 @@ pub(super) fn settle(part: &Path, every: Duration, waiting: &mut dyn FnMut(bool)
     }
     let mut first = true;
     loop {
-        std::thread::sleep(every);
+        pause();
         match stamp(part) {
             Some(now) if now != last => {
                 last = now;

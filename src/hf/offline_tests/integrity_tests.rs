@@ -460,50 +460,41 @@ fn a_load_refuses_zeros_and_explains_a_file_that_does_not_parse() {
 /// one first notice, until it stops.
 #[test]
 fn a_part_file_that_grows_is_waited_for() {
-    use std::io::Write as _;
-    use std::sync::atomic::AtomicBool;
-    use std::sync::mpsc;
     let (root, dir) = cache("settle", "org/settle");
     let part = dir.join("model.safetensors.rsurlpart");
-    // Nothing there.
-    integrity::settle(&part, STALL, &mut |_| panic!("no part file"));
-    // Left an hour ago: not even looked at twice (which would take `STALL`).
+    let no_poll = || panic!("no second look at an absent or stale file");
+    let mut no_notice = |_| panic!("nobody writes it");
+    integrity::settle_with(&part, no_poll, &mut no_notice);
     std::fs::write(&part, b"half").unwrap();
     let f = std::fs::File::options().write(true).open(&part).unwrap();
     f.set_modified(std::time::SystemTime::now() - Duration::from_secs(3600)).unwrap();
     drop(f);
-    let t = Instant::now();
-    integrity::settle(&part, STALL, &mut |_| panic!("a stale part file"));
-    assert!(t.elapsed() < SOON, "{:?}", t.elapsed());
-    // Just written and still: looked at twice, not waited for.
+    integrity::settle_with(&part, no_poll, &mut no_notice);
+
     std::fs::write(&part, b"half").unwrap();
-    integrity::settle(&part, Duration::from_millis(30), &mut |_| panic!("nobody writes it"));
-    // Being written: waited for until the writer stops.
-    let (stop, at) = (Arc::new(AtomicBool::new(false)), part.clone());
-    let stopped = stop.clone();
-    let writer = std::thread::spawn(move || {
-        let mut f = std::fs::File::options().append(true).open(&at).unwrap();
-        while !stopped.load(Ordering::SeqCst) {
-            f.write_all(b"more").unwrap();
-            std::thread::yield_now();
-        }
-    });
-    let (tx, rx) = mpsc::channel();
-    let at = part.clone();
-    let waiter = std::thread::spawn(move || {
-        let mut firsts = 0;
-        integrity::settle(&at, Duration::from_millis(30), &mut |first| {
-            firsts += usize::from(first);
-            let _ = tx.send(());
-        });
-        firsts
-    });
-    // It has seen the file grow twice: only then does the writer stop.
-    rx.recv_timeout(STALL).unwrap();
-    rx.recv_timeout(STALL).unwrap();
-    stop.store(true, Ordering::SeqCst);
-    writer.join().unwrap();
-    assert_eq!(waiter.join().unwrap(), 1);
+    let mut polls = 0;
+    integrity::settle_with(&part, || polls += 1, &mut no_notice);
+    assert_eq!(polls, 1);
+
+    // Grow twice, then stop. Scheduling a real writer inside a short
+    // polling interval is unreliable on a busy host.
+    let mut polls = 0;
+    let mut notices = Vec::new();
+    integrity::settle_with(
+        &part,
+        || {
+            polls += 1;
+            match polls {
+                1 => std::fs::write(&part, b"halfmore").unwrap(),
+                2 => std::fs::write(&part, b"halfmoremore").unwrap(),
+                3 => (),
+                _ => panic!("waited after the writer stopped"),
+            }
+        },
+        &mut |first| notices.push(first),
+    );
+    assert_eq!(polls, 3);
+    assert_eq!(notices, [true, false]);
     std::fs::remove_dir_all(&root).unwrap();
 }
 
