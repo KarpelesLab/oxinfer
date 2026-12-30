@@ -1949,6 +1949,45 @@ impl Inner {
                 o += chunk;
             }
         }
+        let page = self.page;
+        let probe = |c: &Span| sys::resident_bytes(c.addr + ((c.len / 2) & !(page - 1)), page, page) == Some(page as u64);
+        // A single page probe fully describes an n-gram row that fits on
+        // one page. Keep only the misses, even on a partly warm prompt.
+        let single_pages = demand && chunks.iter().all(|c| c.len <= page);
+        if single_pages {
+            let mut cached = 0;
+            chunks.retain(|c| {
+                let hit = probe(c);
+                if hit {
+                    cached += c.len as u64;
+                }
+                !hit
+            });
+            self.c.bytes_cached.fetch_add(cached, Relaxed);
+            if chunks.is_empty() {
+                return 0;
+            }
+        } else if demand && chunks.iter().all(probe) {
+            // The middle page of a larger chunk is a sample. Any holes
+            // in a partly cached chunk fault in as the pass uses it.
+            self.c.bytes_cached.fetch_add(chunks.iter().map(|c| c.len as u64).sum(), Relaxed);
+            return 0;
+        }
+        // A full mincore costs ~15 ms per GB on Darwin. Check three
+        // pages first for large chunks. The last page may be partial.
+        let cached_bytes = |c: &Span| {
+            if single_pages {
+                return 0;
+            }
+            if c.len > 3 * page
+                && [c.addr, c.addr + ((c.len / 2) & !(page - 1)), c.addr + ((c.len - 1) & !(page - 1))]
+                    .iter()
+                    .all(|&a| sys::resident_bytes(a, page, page) == Some(page as u64))
+            {
+                return c.len as u64;
+            }
+            sys::resident_bytes(c.addr, c.len, page).unwrap_or(0).min(c.len as u64)
+        };
         let next = std::sync::atomic::AtomicUsize::new(0);
         let missed = AtomicU64::new(0);
         let notouch = std::env::var_os("OXINFER_STREAM_NOTOUCH").is_some() || (!demand && throttle && self.device_reads.load(Relaxed));
@@ -1959,19 +1998,7 @@ impl Inner {
                 while !demand && self.demand.load(Relaxed) > 0 {
                     std::thread::sleep(Duration::from_micros(100));
                 }
-                // A full `mincore` costs ~15 ms per GB on Darwin: first look at three pages, and
-                // count page by page only when one of them is missing. Unknown counts as a miss.
-                let probe = [c.addr, c.addr + ((c.len / 2) & !(self.page - 1)), c.addr + c.len - self.page];
-                let have = if probe
-                    .iter()
-                    .all(|&a| sys::resident_bytes(a, self.page, self.page) == Some(self.page as u64))
-                {
-                    c.len as u64
-                } else {
-                    sys::resident_bytes(c.addr, c.len, self.page).unwrap_or(0)
-                };
-                // A span ending with a partial page at the end of a file counts that page whole.
-                let have = have.min(c.len as u64);
+                let have = cached_bytes(&c);
                 let miss = c.len as u64 - have;
                 self.c.bytes_cached.fetch_add(have, Relaxed);
                 self.c.bytes_read.fetch_add(miss, Relaxed);
@@ -2002,22 +2029,6 @@ impl Inner {
                 }
             }
         };
-        // Everything cached (experts from the part cache): no reader threads to start.
-        let page = self.page;
-        let cached = |c: &Span| {
-            [c.addr, c.addr + ((c.len / 2) & !(page - 1)), c.addr + c.len - page]
-                .iter()
-                .all(|&a| sys::resident_bytes(a, page, page) == Some(page as u64))
-        };
-        // On demand (a decode step's experts, ~20 chunks), one page of each chunk: a `mincore`
-        // costs ~1 us however small, and three a chunk were 2.2 ms of a 64 ms V4.1 step. A chunk
-        // the OS emptied since is still found; one it thinned out faults its missing pages in.
-        let probe = |c: &Span| sys::resident_bytes(c.addr + ((c.len / 2) & !(page - 1)), page, page) == Some(page as u64);
-        if demand && chunks.iter().all(probe) {
-            let n: u64 = chunks.iter().map(|c| c.len as u64).sum();
-            self.c.bytes_cached.fetch_add(n, Relaxed);
-            return 0;
-        }
         let rate = f64::from_bits(self.rate.load(Relaxed));
         if demand && matches!(self.opts.io, IoMethod::Advise) && !(throttle && rate > 0.0) {
             // On demand, without emulated storage: every missing chunk's read is requested first
@@ -2027,11 +2038,7 @@ impl Inner {
             let mut missing = Vec::new();
             let mut total = 0u64;
             for c in &chunks {
-                let have = if cached(c) {
-                    c.len as u64
-                } else {
-                    sys::resident_bytes(c.addr, c.len, page).unwrap_or(0).min(c.len as u64)
-                };
+                let have = cached_bytes(c);
                 self.c.bytes_cached.fetch_add(have, Relaxed);
                 let miss = c.len as u64 - have;
                 if miss > 0 {
@@ -2062,7 +2069,11 @@ impl Inner {
         // On demand the pass waits: as many readers as there are chunks to read, up to
         // `demand_threads` (a chunk the probe found is skipped by whoever takes it).
         let n = if demand {
-            let missing = chunks.iter().filter(|c| !probe(c)).count();
+            let missing = if single_pages {
+                chunks.len()
+            } else {
+                chunks.iter().filter(|c| !probe(c)).count()
+            };
             self.opts.io_threads.max(self.opts.demand_threads).clamp(1, missing.max(1))
         } else {
             self.opts.io_threads.clamp(1, chunks.len().max(1))
@@ -2347,6 +2358,10 @@ mod sys {
 
     /// Bytes of `[addr, addr + len)` (page-aligned) in memory.
     pub fn resident_bytes(addr: usize, len: usize, page: usize) -> Option<u64> {
+        if len <= page {
+            let mut v = 0u8;
+            return (unsafe { mincore(addr as *mut c_void, len, &mut v) } == 0).then_some(if v & 1 != 0 { page as u64 } else { 0 });
+        }
         let mut v = vec![0u8; len.div_ceil(page)];
         if unsafe { mincore(addr as *mut c_void, len, v.as_mut_ptr()) } != 0 {
             return None;
@@ -2781,6 +2796,21 @@ mod tests {
             };
             let s = Streamer::new(&[&files], vec![unit], Default::default()).unwrap();
             assert_eq!(s.plan().unmapped_bytes, 16);
+
+            // The file ends partway through its last page. Charge that
+            // partial page and one other, once each, cold or cached.
+            let hook = StreamHook::new(s.clone(), 0);
+            let (a, n) = s.inner.maps[0];
+            let page = s.inner.page;
+            let rows = [(a + n - 1, 1), (a + page + 3, 7), (a + page + 5, 2)];
+            for _ in 0..2 {
+                let before = s.stats();
+                hook.need_ranges(&rows);
+                let after = s.stats();
+                let fetched = after.bytes_read - before.bytes_read;
+                let hit = after.bytes_cached - before.bytes_cached;
+                assert_eq!(hit + fetched, (page + n % page) as u64);
+            }
         }
 
         for mode in [ResidentMode::Cache, ResidentMode::Lock, ResidentMode::Copy] {
