@@ -5,7 +5,8 @@
 //! elements are exact and the f32 operations are those of the portable kernel
 //! (`dot_row_generic`) in the same order, so every result is bit-identical to it: the AVX2 path
 //! changes speed only, and multi-token passes stay bit-identical to one-token ones.
-//! Q2_K, Q3_K, Q6_K, IQ4_XS, Q8_0, MXFP4 and NVFP4 can take VNNI dot products in groups of 16 with the same float sums.
+//! Q2_K, Q3_K, Q6_K, IQ4_XS, Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL, Q8_0, MXFP4
+//! and NVFP4 can take VNNI dot products in groups of 16 with the same float sums.
 //! Q4_K and Q5_K have separate per-256 activation kernels with and without VNNI.
 //!
 //! Dequantization (prefill) reuses the unpacking for the formats whose reference formula is
@@ -1046,49 +1047,91 @@ fn b32_on() -> bool {
     *ON.get_or_init(|| std::env::var("OXINFER_B32").map_or(true, |v| v != "0"))
 }
 
-/// The weights of two consecutive blocks of Q4_0, Q4_1, Q5_0, Q5_1 or IQ4_NL at `b` (of `ts`
-/// bytes each) as unsigned bytes in order: `decode_i8`'s values plus 8, 16 or 128.
-#[inline(always)]
-unsafe fn b32_pair(kind: GgmlType, b: *const u8, ts: usize) -> __m512i {
-    use GgmlType::*;
-    let qs = match kind {
-        Q4_1 => 4,
-        Q5_0 => 6,
-        Q5_1 => 8,
-        _ => 2,
-    };
-    // [bytes of a | bytes of b] -> [low nibbles of a, high of a, low of b, high of b].
-    let v = _mm256_inserti128_si256::<1>(
-        _mm256_castsi128_si256(_mm_loadu_si128(b.add(qs).cast())),
-        _mm_loadu_si128(b.add(ts + qs).cast()),
-    );
-    let m4 = _mm256_set1_epi8(0x0F);
-    let (lo, hi) = (_mm256_and_si256(v, m4), _mm256_and_si256(_mm256_srli_epi16::<4>(v), m4));
-    let nib = _mm512_permutex2var_epi64(
-        _mm512_castsi256_si512(lo),
-        _mm512_setr_epi64(0, 1, 8, 9, 2, 3, 10, 11),
-        _mm512_castsi256_si512(hi),
-    );
-    match kind {
-        Q4_0 | Q4_1 => nib,
-        Q5_0 | Q5_1 => {
-            // Bit `i` of a block's 32 high bits is weight `i`'s fifth bit.
-            let o = if kind == Q5_0 { 2 } else { 4 };
-            let bits = b.add(o).cast::<u32>().read_unaligned() as u64 | (b.add(ts + o).cast::<u32>().read_unaligned() as u64) << 32;
-            _mm512_or_si512(nib, _mm512_maskz_mov_epi8(bits, _mm512_set1_epi8(16)))
+/// The 16-bit permutation indices used by b32_block.
+/// The three vectors overlap the two ends and the middle of
+/// eight consecutive blocks. Pair 0 uses the first vector and
+/// pair 3 the last. Pairs 1 and 2 span adjacent vectors.
+const fn b32_indices(header: usize) -> [[u16; 32]; 6] {
+    let words = header + 8;
+    let middle = 4 * words - 16;
+    let last = 8 * words - 32;
+    let mut idx = [[0; 32]; 6];
+    let mut i = 0;
+    while i < 32 {
+        // Each block's nibbles twice, for its low and high halves.
+        let q = i / 16 * words + header + i % 8;
+        let left = 2 * words + q;
+        let right = 4 * words + q;
+        idx[0][i] = q as u16;
+        idx[1][i] = if left < 32 { left } else { 32 + left - middle } as u16;
+        idx[2][i] = if right < middle + 32 { right - middle } else { 32 + right - last } as u16;
+        idx[3][i] = (6 * words + q - last) as u16;
+
+        // All scales, all biases, then the 8 little-endian u32s
+        // containing bit 4. Unused fields can select any lane.
+        let (r, off) = match i {
+            0..8 => (i, 0),
+            8..16 => (i - 8, 1),
+            _ => ((i - 16) / 2, header.saturating_sub(2) + i % 2),
+        };
+        let at = r * words + off;
+        match r {
+            0..3 => idx[4][i] = at as u16,
+            3..6 => idx[4][i] = (32 + at - middle) as u16,
+            _ => idx[5][i] = (at - last) as u16,
         }
-        _ => {
-            let t = _mm_xor_si128(_mm_loadu_si128(KVALUES_IQ4NL.as_ptr().cast()), _mm_set1_epi8(-128));
-            _mm512_shuffle_epi8(_mm512_broadcast_i32x4(t), nib)
-        }
+        i += 1;
     }
+    idx
 }
 
-/// The f16 at byte `o` of each of the 8 blocks of `ts` bytes from `p`, as f32.
+/// Eight GGML blocks of 32 weights. Each contains H halfwords
+/// of headers then eight halfwords of nibble pairs.
 #[inline(always)]
-unsafe fn f16x8(p: *const u8, ts: usize, o: usize) -> __m256 {
-    let h: [u16; 8] = std::array::from_fn(|i| p.add(i * ts + o).cast::<u16>().read_unaligned());
-    _mm256_cvtph_ps(_mm_loadu_si128(h.as_ptr().cast()))
+unsafe fn b32_block<const H: usize, const IQ: bool>(p: *const u8) -> ([__m512i; 4], __m256, __m256) {
+    // H=1 for Q4_0 and IQ4_NL, 2 for Q4_1, 3 for Q5_0, 4 for Q5_1.
+    // Each of these three loads is within the eight-block slice.
+    let words = 8 + H;
+    let a = _mm512_loadu_si512(p.cast());
+    let b = _mm512_loadu_si512(p.add(8 * words - 32).cast());
+    let c = _mm512_loadu_si512(p.add(16 * words - 64).cast());
+    let indices = &const { b32_indices(H) };
+    let idx = |i: usize| _mm512_loadu_si512(indices[i].as_ptr().cast());
+    let pairs = [
+        _mm512_permutexvar_epi16(idx(0), a),
+        _mm512_permutex2var_epi16(a, idx(1), b),
+        _mm512_permutex2var_epi16(b, idx(2), c),
+        _mm512_permutexvar_epi16(idx(3), c),
+    ];
+    // Blocks 0..3 supply headers from a, 3..6 from b. Select the
+    // remaining two from c in lanes 6, 7, 14, 15 and 28..32.
+    let h0 = _mm512_permutex2var_epi16(a, idx(4), b);
+    let h1 = _mm512_mask_permutexvar_epi16(h0, 0xf000c0c0, idx(5), c);
+    let scale = _mm256_cvtph_ps(_mm512_castsi512_si128(h1));
+    // Keep decode_i8's multiply, then add for the affine offset.
+    let mn = if H == 2 || H == 4 {
+        let bias = _mm256_cvtph_ps(_mm512_extracti32x4_epi32::<1>(h1));
+        _mm256_add_ps(bias, _mm256_mul_ps(_mm256_set1_ps(if H == 2 { 8.0 } else { 16.0 }), scale))
+    } else {
+        _mm256_setzero_ps()
+    };
+    // Each Q5 block contributes a bit mask with one bit per code.
+    let mut high = [0u64; 4];
+    _mm256_storeu_si256(high.as_mut_ptr().cast(), _mm512_extracti64x4_epi64::<1>(h1));
+    let mut w = [_mm512_setzero_si512(); 4];
+    for i in 0..4 {
+        let v = _mm512_mask_srli_epi16::<4>(pairs[i], 0xff00ff00, pairs[i]);
+        let low = _mm512_and_si512(v, _mm512_set1_epi8(15));
+        w[i] = if IQ {
+            let t = _mm_xor_si128(_mm_loadu_si128(KVALUES_IQ4NL.as_ptr().cast()), _mm_set1_epi8(-128));
+            _mm512_shuffle_epi8(_mm512_broadcast_i32x4(t), low)
+        } else if H >= 3 {
+            _mm512_or_si512(low, _mm512_maskz_mov_epi8(high[i], _mm512_set1_epi8(16)))
+        } else {
+            low
+        };
+    }
+    (w, scale, mn)
 }
 
 /// Q4_0, Q4_1, Q5_0, Q5_1 and IQ4_NL eight blocks (256 weights) at a time: the weights unpacked in
@@ -1136,15 +1179,14 @@ unsafe fn rows_b32<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: us
                         _mm_prefetch::<_MM_HINT_T0>(f.add(l).cast());
                     }
                 }
-                let w: [__m512i; 4] = std::array::from_fn(|i| b32_pair(kind, p.add(2 * i * ts), ts));
-                let s = f16x8(p, ts, 0);
-                // `decode_i8`'s offsets: the f16 one plus 8 or 16 times the scale (a multiply,
-                // then an add).
-                let mut mn = [0f32; 8];
-                if has_min {
-                    let f = _mm256_set1_ps(if kind == Q4_1 { 8.0 } else { 16.0 });
-                    _mm256_storeu_ps(mn.as_mut_ptr(), _mm256_add_ps(f16x8(p, ts, 2), _mm256_mul_ps(s, f)));
-                }
+                let (w, s, mn) = match kind {
+                    Q4_0 => b32_block::<1, false>(p),
+                    Q4_1 => b32_block::<2, false>(p),
+                    Q5_0 => b32_block::<3, false>(p),
+                    Q5_1 => b32_block::<4, false>(p),
+                    IQ4_NL => b32_block::<1, true>(p),
+                    _ => unreachable!(),
+                };
                 for (c, a) in acc.iter_mut().enumerate() {
                     let at = c * n + sb * QK_K;
                     let off = _mm512_loadu_si512(x.n32h.add(at / 16).cast());
@@ -1156,7 +1198,7 @@ unsafe fn rows_b32<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: us
                     let mut t = _mm512_add_ps(p, _mm512_permute_ps::<0b10_11_00_01>(p));
                     if has_min {
                         let xh = _mm512_loadu_ps(x.h.add(at / 16));
-                        let mv = _mm512_permutexvar_ps(twice, _mm512_castps256_ps512(_mm256_loadu_ps(mn.as_ptr())));
+                        let mv = _mm512_permutexvar_ps(twice, _mm512_castps256_ps512(mn));
                         // Lane 2b: the first half's term; the second half's moved there.
                         let m1 = _mm512_mul_ps(mv, xh);
                         t = _mm512_add_ps(t, m1);
@@ -3189,6 +3231,40 @@ mod tests {
     fn wide_q8_rows_match_portable_bit_for_bit() {
         check_wide_rows(GgmlType::Q8_0);
         check_wide_groups(GgmlType::Q8_0);
+    }
+
+    #[test]
+    fn block32_permutations_pick_each_header_and_code() {
+        for h in 1..=4 {
+            let idx = b32_indices(h);
+            let words = 8 + h;
+            let middle = 4 * words - 16;
+            let last = 8 * words - 32;
+            let pick = |i: u16, a, b| if i < 32 { a + i as usize } else { b + i as usize - 32 };
+            for (pair, (a, b)) in [(0, 0), (0, middle), (middle, last), (last, last)].into_iter().enumerate() {
+                for (lane, &i) in idx[pair].iter().enumerate() {
+                    let block = 2 * pair + lane / 16;
+                    assert_eq!(pick(i, a, b), block * words + h + lane % 8);
+                }
+            }
+            let header = |lane| {
+                if (0xf000_c0c0u32 >> lane) & 1 != 0 {
+                    last + idx[5][lane] as usize
+                } else {
+                    pick(idx[4][lane], 0, middle)
+                }
+            };
+            for row in 0..8 {
+                assert_eq!(header(row), row * words);
+                if h == 2 || h == 4 {
+                    assert_eq!(header(8 + row), row * words + 1);
+                }
+                if h >= 3 {
+                    assert_eq!(header(16 + 2 * row), row * words + h - 2);
+                    assert_eq!(header(17 + 2 * row), row * words + h - 1);
+                }
+            }
+        }
     }
 
     #[test]
