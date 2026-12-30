@@ -97,7 +97,7 @@ pub(super) fn write(path: &Path, w: usize, h: usize, scene: &[(Layer<'_>, Geomet
         "extensionsUsed": ["KHR_materials_unlit"],
         "scene": 0, "scenes": [{ "nodes": roots }], "nodes": nodes,
         "cameras": [{ "type": "perspective", "perspective": {
-            "yfov": std::f32::consts::FRAC_PI_2, "znear": (near * 0.001).max(f32::MIN_POSITIVE)
+            "yfov": std::f32::consts::FRAC_PI_2, "znear": (near * 0.05).max(f32::MIN_POSITIVE)
         } }],
         "meshes": meshes, "materials": materials, "textures": textures, "images": images,
         "samplers": [{ "magFilter": 9729, "minFilter": 9729, "wrapS": 10497, "wrapT": 33071 }],

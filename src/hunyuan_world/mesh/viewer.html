@@ -104,6 +104,9 @@ async function openScene() {
   const location = name => gl.getUniformLocation(program, name);
   const axes = location('axes'), eye = location('eye'), lens = location('lens');
   gl.enable(gl.DEPTH_TEST);
+  // Very distant sky and backdrop vertices can both round to depth 1.
+  // Draw back to front and let nearer layers win ties, including at 1.
+  gl.depthFunc(gl.LEQUAL);
   gl.clearColor(.06, .08, .09, 1);
   const textures = [];
   for (const image of doc.images) {
@@ -140,6 +143,7 @@ async function openScene() {
     byId('layers').append(label);
     return {vao, texture:textures[texture], indices:doc.accessors[p.indices], toggle};
   });
+  const drawOrder = [...layers].reverse();
   byId('layers').hidden = layers.length < 2;
   let yaw, pitch, fov, pos;
   const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
@@ -159,7 +163,7 @@ async function openScene() {
     const focal = 1 / Math.tan(fov / 2);
     gl.uniform3f(lens, focal * h / w, focal, camera.znear);
     byId('angle').value = Math.round(fov * 180 / Math.PI) + '°';
-    for (const {vao, texture, indices, toggle} of layers) {
+    for (const {vao, texture, indices, toggle} of drawOrder) {
       if (!toggle.checked) continue;
       gl.bindVertexArray(vao);
       gl.bindTexture(gl.TEXTURE_2D, texture);
@@ -209,7 +213,7 @@ async function openScene() {
     else if (key === 'arrowup' || key === 'arrowdown') rotate(0, key === 'arrowup' ? .08 : -.08);
     else if (['w','a','s','d'].includes(key)) {
       const dir = yaw + {w:0, a:-Math.PI/2, s:Math.PI, d:Math.PI/2}[key];
-      const step = 20 * camera.znear;
+      const step = .4 * camera.znear;
       pos[0] += Math.sin(dir) * step;
       pos[2] -= Math.cos(dir) * step;
       draw();

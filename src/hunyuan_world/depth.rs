@@ -246,18 +246,24 @@ fn stitch(pano: &RgbImage, views: &[View]) -> Result<RangeMap> {
             valid.push(if known { 255 } else { 0 });
         }
     }
-    if valid.contains(&0) {
-        let mut samples: Vec<_> = distance.iter().copied().filter(|&d| d > 0.).collect();
-        ensure!(!samples.is_empty(), "depth model produced no valid distances");
-        let far = samples.len() - 1 - samples.len() / 1000;
-        let limit = *samples.select_nth_unstable_by(far, f32::total_cmp).1;
-        for d in &mut distance {
-            if *d == 0. {
-                *d = limit;
-            }
+    apply_far_plane(&mut distance)?;
+    Ok(RangeMap { distance, valid })
+}
+
+// Near-zero inverse depth at the horizon can place an isolated pixel
+// millions of metres away. Bound predictions at the same 99.9th percentile
+// used to fill holes, so those outliers don't determine the entire sky.
+fn apply_far_plane(distance: &mut [f32]) -> Result<()> {
+    let mut samples: Vec<_> = distance.iter().copied().filter(|&d| d > 0.).collect();
+    ensure!(!samples.is_empty(), "depth model produced no valid distances");
+    let far = samples.len() - 1 - samples.len() / 1000;
+    let limit = *samples.select_nth_unstable_by(far, f32::total_cmp).1;
+    for d in distance {
+        if *d == 0. || *d > limit {
+            *d = limit;
         }
     }
-    Ok(RangeMap { distance, valid })
+    Ok(())
 }
 
 #[cfg(test)]
@@ -336,6 +342,15 @@ mod tests {
         assert!((1..12).contains(&calls));
         assert_ne!(first.distance, refreshed.distance);
         assert_eq!(estimate(&img, 32, predict)?.distance, refreshed.distance);
+        Ok(())
+    }
+
+    #[test]
+    fn distant_outlier_does_not_set_the_sky_radius() -> Result<()> {
+        let mut distances = vec![7.; 1001];
+        distances[..4].copy_from_slice(&[1., 0., 100., 1e8]);
+        apply_far_plane(&mut distances)?;
+        assert_eq!(&distances[..5], &[1., 100., 100., 100., 7.]);
         Ok(())
     }
 
