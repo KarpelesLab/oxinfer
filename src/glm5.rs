@@ -42,6 +42,7 @@
 //! (the mean is read, edits go to every copy) or on the single stream; neurons are the input of
 //! `down_proj` of the dense MLP, the shared expert and the routed experts.
 
+use crate::attn::top::top_positions;
 use crate::config::DeepSeek4Config;
 use crate::deepseek4::{Hc, hc_post, hc_pre};
 use crate::intervene::{NeuronHook, Target};
@@ -1249,17 +1250,6 @@ fn layer_norm_rows(x: &mut [f32], n: usize, w: &[f32], b: &[f32], eps: f32) {
             *v = (*v - mean) * inv * wi + bi;
         }
     });
-}
-
-/// The `k` largest of `scores` (ties to the lower position), sorted by position.
-fn top_positions(scores: &[f32], k: usize) -> Vec<u32> {
-    let mut idx: Vec<u32> = (0..scores.len() as u32).collect();
-    if k < idx.len() {
-        idx.select_nth_unstable_by(k, |&a, &b| scores[b as usize].total_cmp(&scores[a as usize]).then(a.cmp(&b)));
-        idx.truncate(k);
-    }
-    idx.sort_unstable();
-    idx
 }
 
 #[derive(Clone, Copy)]

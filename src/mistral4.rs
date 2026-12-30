@@ -31,6 +31,7 @@
 #[path = "mistral4_tiny.rs"]
 pub mod tiny;
 
+use crate::attn::top::top_positions;
 use crate::config::Mistral4Config;
 use crate::intervene::{NeuronHook, Target};
 use crate::kernels::*;
@@ -401,17 +402,6 @@ pub(crate) fn per_head(ls: &[Lin], x: &[f32], t: usize, n_in: usize, n_out: usiz
         y[h * t * n_out..(h + 1) * t * n_out].copy_from_slice(&yp[h * tp * n_out..(h * tp + t) * n_out]);
     }
     y
-}
-
-/// The `k` largest of `scores` (ties to the lower position), sorted by position.
-pub(crate) fn top_positions(scores: &[f32], k: usize) -> Vec<u32> {
-    let mut idx: Vec<u32> = (0..scores.len() as u32).collect();
-    if k < idx.len() {
-        idx.select_nth_unstable_by(k, |&a, &b| scores[b as usize].total_cmp(&scores[a as usize]).then(a.cmp(&b)));
-        idx.truncate(k);
-    }
-    idx.sort_unstable();
-    idx
 }
 
 /// Softmax-routes one token (DeepSeek-V3 / Mistral 4 `TopkRouter`): softmax over all experts;

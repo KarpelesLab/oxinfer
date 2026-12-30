@@ -37,10 +37,11 @@
 //! keys: the cross-layer scores fused, `-exp(A_log)` stored, `kv_b` split per head, the experts
 //! stacked). The vision tower (MoonViT) is not read: text only.
 
+use crate::attn::top::top_positions;
 use crate::gguf::Value;
 use crate::intervene::{NeuronHook, Target};
 use crate::kernels::*;
-use crate::mistral4::{SendPtrV, layer_norm_rows, load_kv_b, per_head, top_positions};
+use crate::mistral4::{SendPtrV, layer_norm_rows, load_kv_b, per_head};
 use crate::model::{Lin, Quant, Table, linear, linear_multi, load_lin, table_quant};
 use crate::moe::{Act, Experts, NeedExperts, route_sigmoid};
 use crate::prof::{self, Cat};

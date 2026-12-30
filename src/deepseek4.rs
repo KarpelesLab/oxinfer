@@ -58,6 +58,7 @@ pub use ernie::{ErnieMtpDecoder, ErnieMtpSession};
 pub(crate) use ernie::{is_native as is_ernie, native_name as ernie_name};
 pub(crate) use v41::{gguf_config as gguf_config_v41, gguf_name as gguf_name_v41};
 
+use crate::attn::top::top_positions;
 use crate::config::DeepSeek4Config;
 use crate::intervene::{NeuronHook, Target};
 use crate::kernels::*;
@@ -1076,17 +1077,6 @@ fn norm_rope_rows(x: &mut [f32], d: usize, w: Option<&[f32]>, eps: f32, cos: &[f
         }
         rope_tail(r, &cos[ti * half..(ti + 1) * half], &sin[ti * half..(ti + 1) * half], false);
     });
-}
-
-/// The `k` largest of `scores` (ties to the lower position), sorted by position.
-fn top_positions(scores: &[f32], k: usize) -> Vec<u32> {
-    let mut idx: Vec<u32> = (0..scores.len() as u32).collect();
-    if k < idx.len() {
-        idx.select_nth_unstable_by(k, |&a, &b| scores[b as usize].total_cmp(&scores[a as usize]).then(a.cmp(&b)));
-        idx.truncate(k);
-    }
-    idx.sort_unstable();
-    idx
 }
 
 impl<'a> DeepSeek4Model<'a> {

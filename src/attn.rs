@@ -26,6 +26,9 @@ use crate::kernels::{KvElem, dot_kv};
 use crate::pool;
 use std::ops::Range;
 
+#[path = "attn_top.rs"]
+pub(crate) mod top;
+
 /// `out[g] = dot(q[g], k)` for every row of `q`, bit for bit [`dot`], with `k` loaded once per 8
 /// rows.
 #[inline]

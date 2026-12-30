@@ -57,6 +57,7 @@
 //! and after block `l` (point `2 l + 2`); neurons are the inputs of `w2` of a dense
 //! feed-forward, of the shared expert and of the routed experts.
 
+use crate::attn::top::top_positions;
 use crate::intervene::{NeuronHook, Target};
 use crate::kernels::*;
 use crate::model::{LayerCache, Lin, Quant, Table, attention, attention_prefill, linear_grouped, load_lin, load_lin_experts, table_quant};
@@ -1825,7 +1826,7 @@ fn route(logits: &[f32], bias: &[f32], k: usize, scale: f32, on_logits: bool) ->
 /// The positions an indexer chooses for each of its rows: row `r` (queries `q[r]`, `[heads,
 /// d]`, and head weights `w[r]`) scores the first `counts[r]` positions' keys (`keys`, `d`
 /// floats a position) as the sum over its heads of `w * relu(q . key)`, and takes the `topk`
-/// highest ([`crate::mistral4::top_positions`]).
+/// highest ([`top_positions`]).
 ///
 /// A score is the same sum whatever the order of the loops around it, so they are ordered
 /// for the memory the keys take (half a kilobyte a position: 33 MB at 65,536 positions, half
@@ -1923,42 +1924,6 @@ fn index_select_device(q: &[f32], w: &[f32], keys: &[f32], d: usize, ni: usize, 
         r0 = r1;
     }
     Some(sel)
-}
-
-/// The `k` largest of `scores` (ties to the lower position), sorted by position: the choice
-/// of [`crate::mistral4::top_positions`], which orders the positions through their scores;
-/// here the `k`-th largest score is found among the values themselves, then one pass takes
-/// what is above it and the first positions that equal it. At 65,536 positions and `k` of
-/// 2048 that is several times less work a row.
-fn top_positions(scores: &[f32], k: usize) -> Vec<u32> {
-    let n = scores.len();
-    if k >= n {
-        return (0..n as u32).collect();
-    }
-    if k == 0 {
-        return Vec::new();
-    }
-    // (An integer that orders as `f32::total_cmp` does.)
-    let key = |x: f32| -> i32 {
-        let b = x.to_bits() as i32;
-        b ^ ((((b >> 31) as u32) >> 1) as i32)
-    };
-    let mut keys: Vec<i32> = scores.iter().map(|&x| key(x)).collect();
-    // All scores strictly above the threshold are in the first k - 1 entries.
-    // Count the ties there and the pivot itself, then take that many in position order.
-    let (first, &mut thr, _) = keys.select_nth_unstable_by(k - 1, |a, b| b.cmp(a));
-    let mut ties = 1 + first.iter().filter(|&&x| x == thr).count();
-    let mut out = Vec::with_capacity(k);
-    for (i, &x) in scores.iter().enumerate() {
-        let kx = key(x);
-        if kx > thr {
-            out.push(i as u32);
-        } else if kx == thr && ties > 0 {
-            ties -= 1;
-            out.push(i as u32);
-        }
-    }
-    out
 }
 
 /// Score a block of 128-wide keys against two heads at a time. Both products use the
@@ -4746,7 +4711,7 @@ pub(crate) mod tests {
                         *o += w[r * ni + hh] * dot(qh, key).max(0.0);
                     }
                 }
-                assert_eq!(got[r], crate::mistral4::top_positions(&s, topk), "row {r} of {n}, {c} positions");
+                assert_eq!(got[r], crate::attn::top::reference(&s, topk), "row {r} of {n}, {c} positions");
             }
         }
     }
@@ -4806,7 +4771,7 @@ pub(crate) mod tests {
                 for k in [0usize, 1, 2, 50, 999, 1000, 4999, 5000, 6000] {
                     assert_eq!(
                         top_positions(&scores, k),
-                        crate::mistral4::top_positions(&scores, k),
+                        crate::attn::top::reference(&scores, k),
                         "{n} scores (kind {kinds}), the {k} highest"
                     );
                 }
