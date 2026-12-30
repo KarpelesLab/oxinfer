@@ -528,7 +528,7 @@ pub(crate) struct LamqPlan {
     /// and where the next one's predicted experts are.
     xorder: Vec<(usize, usize, Option<usize>)>,
     /// Pipelines' names (`OXINFER_LAMQ_PROFILE`).
-    names: HashMap<usize, &'static str>,
+    names: HashMap<usize, String>,
 }
 unsafe impl Send for LamqPlan {}
 unsafe impl Sync for LamqPlan {}
@@ -1086,14 +1086,10 @@ pub(crate) fn plan(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g:
 fn build(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_>) -> Result<LamqPlan, String> {
     let pipes = pipes(be).ok_or("its kernels did not compile")?;
     let head = m.lamq_head.as_ref().ok_or("not a pack")?;
-    let names: std::cell::RefCell<HashMap<usize, &'static str>> = Default::default();
+    let names: std::cell::RefCell<HashMap<usize, String>> = Default::default();
     let named = |n: &str| {
         let p = be.named_pipeline(n).ok_or_else(|| format!("no kernel {n}"))?;
-        // (The kernels' names, for OXINFER_LAMQ_PROFILE: a few, leaked once a plan.)
-        names
-            .borrow_mut()
-            .entry(p as usize)
-            .or_insert_with(|| Box::leak(n.to_string().into_boxed_str()));
+        names.borrow_mut().entry(p as usize).or_insert_with(|| n.to_owned());
         Ok(p)
     };
     let mut bd = Build::new(be);
@@ -1765,13 +1761,16 @@ fn build(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_
                 (pipes.mv, "lq_mv"),
                 (pipes.mv2, "lq_mv2"),
                 (pipes.mvt[0], "lq_mvt"),
+                (pipes.mvt[1], "lq_mvt2"),
+                (pipes.mvt[2], "lq_mvt4"),
+                (pipes.mvt[3], "lq_mvt8"),
                 (pipes.fold, "lq_fold"),
                 (pipes.hca, "lq_hca"),
                 (pipes.hcb, "lq_hcb"),
                 (pipes.hca1, "lq_hca1"),
                 (pipes.hca2, "lq_hca2"),
             ] {
-                m.insert(p as usize, n);
+                m.insert(p as usize, n.to_owned());
             }
             m
         },
@@ -3443,9 +3442,24 @@ impl DecodePlan for LamqPlan {
                             FastEnc::new(enc, f).barrier();
                         } else {
                             (f.void)(enc, f.s_end);
-                            // (Layers whose routing is in meanwhile: their experts now.)
-                            while ok && ready < routed && get_ev(self.ev_route, s_get) > ev0 + ready {
+                            // Normally we can prepare late routes after encoding the
+                            // rest of the step. Profiling waits for this buffer now, so
+                            // the host must satisfy its shared event before that wait.
+                            while ok && ready < routed {
+                                if get_ev(self.ev_route, s_get) <= ev0 + ready {
+                                    if !profile {
+                                        break;
+                                    }
+                                    if !wait_route(ready, &cbs) {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
                                 prepare(&mut ready, &mut ok);
+                            }
+                            if !ok {
+                                enc = new_enc(cb);
+                                break;
                             }
                             enc_ev(cb, s_wait_ev, self.ev_ready, ev0 + routed);
                             enc = new_enc(cb);
@@ -3493,7 +3507,7 @@ impl DecodePlan for LamqPlan {
                         if profile {
                             stage.push(match op {
                                 LOp::D { pipe, words, .. } => {
-                                    let n = self.names.get(&(*pipe as usize)).copied().unwrap_or("?");
+                                    let n = self.names.get(&(*pipe as usize)).map(String::as_str).unwrap_or("?");
                                     if n.starts_with("lq_mv") {
                                         format!("{n}({}x{})", words[0].0[0], words[0].0[1])
                                     } else {
@@ -3511,7 +3525,7 @@ impl DecodePlan for LamqPlan {
                     }
                 }
             }
-            if s.logits.is_some() {
+            if ok && s.logits.is_some() {
                 FastEnc::new(enc, f).barrier();
                 for op in &self.head {
                     self.encode(&FastEnc::new(enc, f), op, st, s.pos, s.rope_cs);
