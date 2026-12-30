@@ -1508,9 +1508,10 @@ impl Registry {
             (None, None) => estimate(spec, self.cache_dir.as_deref()),
         };
         let budget = self.budget.unwrap_or(u64::MAX);
-        // Chat models go to the GPU unless told otherwise; the device memory they take is
-        // measured around the load.
-        let gpu = kind == Kind::Chat && spec.option("device").is_none_or(|d| !d.eq_ignore_ascii_case("cpu"));
+        // HunyuanWorld modes each load their own FLUX base. Make room for it
+        // before placing weights or an idle panorama can force CPU fallback.
+        let gpu = (kind == Kind::Chat || image == Some(ImageKind::HunyuanWorld))
+            && spec.option("device").is_none_or(|d| !d.eq_ignore_ascii_case("cpu"));
         activity::note("unloading idle models to make room");
         self.make_room_for(Some(e), est.min(budget), gpu);
         // What cannot be unloaded stays: the model is not loaded beside it beyond what the
