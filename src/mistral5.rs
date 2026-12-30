@@ -649,9 +649,23 @@ fn packed_batch(ps: &[Packed], off: &[usize], n_out: usize, n_in: usize, x: &[f3
     crate::pool::run(tasks.len(), &|i| {
         let (j, r0) = tasks[i];
         let p = &ps[j];
+        let r1 = (r0 + per).min(n_out);
+        #[cfg(target_arch = "x86_64")]
+        if crate::ergo::mxfp4_x86::rows(
+            &p.codes[r0 * n_in / 2..r1 * n_in / 2],
+            &p.scales[r0 * n_in / 32..r1 * n_in / 32],
+            n_in,
+            &x[off[j] * n_in..off[j + 1] * n_in],
+            |r, ti, v| {
+                // SAFETY: element (off[j] + ti, r0 + r) belongs to this task alone.
+                unsafe { *yp.get().add((off[j] + ti) * n_out + r0 + r) = v };
+            },
+        ) {
+            return;
+        }
         #[cfg(not(target_arch = "aarch64"))]
         let mut row = vec![0f32; n_in];
-        for r in r0..(r0 + per).min(n_out) {
+        for r in r0..r1 {
             let (codes, scales) = (
                 &p.codes[r * n_in / 2..(r + 1) * n_in / 2],
                 &p.scales[r * n_in / 32..(r + 1) * n_in / 32],
@@ -4896,6 +4910,8 @@ pub(crate) mod tests {
                         (a + (*w as f64) * (*x as f64), m + (w * x).abs() as f64)
                     });
                     let got = y[ti * n_out + r] as f64;
+                    #[cfg(not(target_arch = "aarch64"))]
+                    assert_eq!(got as f32, dot(&w[r * n_in..(r + 1) * n_in], xr));
                     assert!(
                         (got - want).abs() <= 1e-5 * scale.max(1e-30),
                         "job {j} row {r} token {ti}: {got} for {want}"

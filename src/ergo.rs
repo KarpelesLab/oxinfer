@@ -39,6 +39,10 @@
 //! The reference rounds what enters a matrix to bf16 and its experts' activations to MXFP8;
 //! here everything between the weights is float32.
 
+#[cfg(target_arch = "x86_64")]
+#[path = "mxfp4_x86.rs"]
+pub(crate) mod mxfp4_x86;
+
 use crate::ggml::e8m0_half;
 use crate::ggml::tables::KVALUES_MXFP4;
 use crate::kernels::*;
@@ -176,6 +180,11 @@ fn pair_table() -> &'static [[f32; 2]; 256] {
 /// exactly the values the format stores.
 #[inline]
 pub(crate) fn mxfp4_row(packed: &[u8], scales: &[u8], out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if simd::avx2() {
+        // SAFETY: AVX2 checked above, the kernel visits complete blocks only.
+        return unsafe { mxfp4_x86::row(packed, scales, out) };
+    }
     #[cfg(target_arch = "aarch64")]
     if packed.len() == scales.len() * 16 && out.len() == scales.len() * 32 {
         use std::arch::aarch64::*;
@@ -226,8 +235,8 @@ impl OutPtr {
 }
 
 /// `y[t, n_out] = x[t, n_in] W^T` for an MXFP4 matrix read in place (`packed`: `[n_out, n_in /
-/// 2]`, `scales`: `[n_out, n_in / 32]`): each row is decoded once into a buffer of its thread and
-/// multiplied with every token's input, so a token's result does not depend on the other tokens
+/// 2]`, `scales`: `[n_out, n_in / 32]`): each row is decoded once and multiplied with every
+/// token's input, so a token's result does not depend on the other tokens
 /// of the pass. Only the pages of this matrix are touched (a routed expert of a mapped file).
 pub(crate) fn mxfp4_linear(packed: &[u8], scales: &[u8], n_out: usize, n_in: usize, x: &[f32], t: usize, y: &mut [f32]) {
     assert!(n_in.is_multiple_of(32) && packed.len() == n_out * n_in / 2 && scales.len() == n_out * n_in / 32);
@@ -237,6 +246,19 @@ pub(crate) fn mxfp4_linear(packed: &[u8], scales: &[u8], n_out: usize, n_in: usi
     let yp = OutPtr(y.as_mut_ptr());
     pool::run(tasks, &|i| {
         let (r0, r1) = ((i * per).min(n_out), ((i + 1) * per).min(n_out));
+        #[cfg(target_arch = "x86_64")]
+        if mxfp4_x86::rows(
+            &packed[r0 * n_in / 2..r1 * n_in / 2],
+            &scales[r0 * n_in / 32..r1 * n_in / 32],
+            n_in,
+            x,
+            |r, ti, v| {
+                // SAFETY: element (ti, r0 + r) belongs to this task alone.
+                unsafe { *yp.get().add(ti * n_out + r0 + r) = v };
+            },
+        ) {
+            return;
+        }
         let mut row = vec![0f32; n_in];
         for r in r0..r1 {
             mxfp4_row(
