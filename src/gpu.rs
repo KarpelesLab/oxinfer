@@ -318,6 +318,12 @@ pub trait Backend: Send + Sync {
     fn takes_packed(&self) -> bool {
         false
     }
+    /// Whether a request may run a packed expert projection of
+    /// `bytes` in place. A request that cannot fit even one projection
+    /// can use the host grouped GEMM before gathering per-row jobs.
+    fn takes_packed_weight(&self, _bytes: usize) -> bool {
+        self.takes_packed()
+    }
     /// [`Self::matvec_packed`] over matrices in a ggml block format, all of one format, read
     /// where the host has them with the format's float32 matrix-vector kernel (no rounding
     /// of the inputs). False, with nothing the caller may use, when the device does not take

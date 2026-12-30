@@ -607,6 +607,19 @@ step. The prompt kernels described below also cover the GDP scan and attention.
   the uncapped run bit for bit, including after rewind. Previously the background
   thread exhausted the cap during that step and rewind repeated only 51 of 304
   logit values exactly. The ten highest scores were still in the same order.
+- **A cap too small for one expert matrix.** The prompt now selects the
+  grouped CPU implementation before gathering device jobs if one projection
+  exceeds the entire cap. After a lock refusal later layers also check whether
+  the device still takes packed matrices. The request continues to report
+  the fallback.
+
+  On GB10 a 256-token native Nano prompt with a 0.001 GiB cap used zero locks
+  and produced the same hidden rows and logits as explicitly requesting CPU
+  experts. With the latest ARM and CUDA changes it read 110.1 tok/s, compared
+  with 103.9 for explicit CPU experts. An earlier build doing each row
+  separately after fallback read 51.6 tok/s. With a 4 GiB cap a 1,024-token
+  prompt locked 3.8 GiB and read 164.6 tok/s. All eight steps repeated
+  exactly after rewind in both capped runs.
 - **Accounting for locked file pages.** A Nano process on Linux 6.17 on
   GB10 reported 46,792,716 KiB in both `VmLck` and the mappings' `Locked`
   entries in `smaps`. At the same time `MemAvailable` was 114,883,864 KiB

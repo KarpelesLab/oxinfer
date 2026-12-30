@@ -702,8 +702,7 @@ fn packed_batch(ps: &[Packed], off: &[usize], n_out: usize, n_in: usize, x: &mut
 /// slower than the host's read-ahead brings it.
 fn packed_products(ps: &[Packed], off: &[usize], n_out: usize, n_in: usize, x: &mut [f32], y: &mut [f32], resident: bool) {
     if resident
-        && !ps.is_empty()
-        && packed_on_device()
+        && ps.first().is_some_and(packed_on_device)
         && let Some(be) = crate::gpu::active()
     {
         let _timer = prof::start(Cat::Matmul);
@@ -765,9 +764,12 @@ fn device_experts() -> DeviceExperts {
 /// Whether a release's experts, read in place, are computed by the device
 /// ([`packed_products`]): where a step's products go there ([`device_steps`]) and it reads
 /// the host's memory, unless `OXINFER_MISTRAL5_DEVICE_EXPERTS=0`.
-fn packed_on_device() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    device_steps() && *ON.get_or_init(|| device_experts() != DeviceExperts::Off && crate::gpu::active().is_some_and(|b| b.takes_packed()))
+fn packed_on_device(p: &Packed) -> bool {
+    // A lock may have been refused since the last layer, or the
+    // previous model unloaded. Check capability again for this pass.
+    device_steps()
+        && device_experts() != DeviceExperts::Off
+        && crate::gpu::active().is_some_and(|b| b.takes_packed_weight(p.codes.len() + p.scales.len()))
 }
 
 /// The ggml matrix of a GGUF file's routed expert as a device reads it where the host has
@@ -3562,7 +3564,7 @@ impl<'a> Mistral5Model<'a> {
     /// rows beside it.
     fn experts_by_rows(&self, m: &Moe) -> bool {
         match m.packed.is_empty() {
-            false => self.lockable() && packed_on_device(),
+            false => self.lockable() && packed_on_device(&m.packed[0][0]),
             true => device_experts() == DeviceExperts::All && self.ggml_on_device(m),
         }
     }

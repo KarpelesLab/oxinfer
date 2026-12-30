@@ -5507,6 +5507,19 @@ impl Backend for CudaBackend {
         host_rows() && !self.packed_off.load(Ordering::Relaxed) && self.bind() && self.packed_kernels().is_some()
     }
 
+    fn takes_packed_weight(&self, bytes: usize) -> bool {
+        if self.lock_declined() || !self.takes_packed() {
+            return false;
+        }
+        // Already locked matrices still work up to the limit. Only a
+        // single projection larger than the entire cap is impossible.
+        if lock_cap().is_some_and(|cap| bytes as u64 > cap) {
+            crate::batch::on_host("one expert matrix exceeds OXINFER_CUDA_LOCK_MAX_GB");
+            return false;
+        }
+        true
+    }
+
     /// On a device that walks the host's page tables (`host_rows`): the `K_OQ4` matvec
     /// compiled for the release's layout (`PACKED_MXFP4` in `inkling_cuda.cu`), its weight,
     /// input and result pointers the host's own.
