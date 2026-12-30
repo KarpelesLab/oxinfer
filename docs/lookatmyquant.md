@@ -48,6 +48,22 @@ reports the actual capacity of active CUDA and Metal plans. The CLI and
 how many are preloaded and how much memory they reserved for those slots.
 A demand-loaded cache can be partly empty while still reserving its full size.
 
+The CLI's `--profile` report lists active phases below the totals.
+`ColdStats` and the server's `cold_experts` object include four counters
+with `hits`, `misses` and `bytes_read` in each.
+
+| Phase | What counts |
+|---|---|
+| `prompt` | A multi-token pass looks up each distinct cold expert once per layer. A repeat that finds everything cached still counts its hits. |
+| `decode` | A single-token pass, including the last token of some prompts and batches of independent sessions. |
+| `preload` | Reads to fill the device cache in advance. Once resident, these experts bypass lookups. |
+| `prefetch` | Reads predicted by the Metal plan. An expert used later can count as a hit in `decode`. |
+
+For demand alone, use the two fields under `prompt` or `decode` to
+compute `hits / (hits + misses)` when the denominator is nonzero. The
+overall ratio includes misses from preloading and prefetching. File
+reads can be served by the operating system's page cache.
+
 ## How it is read
 
 The format follows the reference runtime ([ShinMegamiBoson/lookatmyquant](https://github.com/ShinMegamiBoson/lookatmyquant),

@@ -285,7 +285,18 @@ fn batching_json(group: &crate::batch::Group) -> Value {
 /// Traffic includes device cache lookups. Report host usage and device capacity separately.
 fn cold_experts_json(store: &crate::lamq::ColdStore) -> Value {
     let s = store.stats();
+    let traffic = |t: crate::lamq::ColdTraffic| {
+        json!({
+            "hits": t.hits,
+            "misses": t.misses,
+            "bytes_read": t.bytes_read,
+        })
+    };
     json!({
+        "prompt": traffic(s.prompt),
+        "decode": traffic(s.decode),
+        "preload": traffic(s.preload),
+        "prefetch": traffic(s.prefetch),
         "hits": s.hits,
         "misses": s.misses,
         "hit_ratio": s.hit_ratio(),

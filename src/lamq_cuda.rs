@@ -1907,7 +1907,7 @@ fn preload_experts(cu: &super::Cu, store: &crate::lamq::ColdStore, layers: &mut 
         if !fill_slots(cu, store, lx.layer, &need, cache) {
             return Err(format!("preloading experts of layer {}", lx.layer));
         }
-        store.note_device(0, need.len() as u64, need.iter().map(|t| t.2 as u64).sum());
+        store.preload.note(0, need.len() as u64, need.iter().map(|t| t.2 as u64).sum());
     }
     Ok(())
 }
@@ -2035,7 +2035,7 @@ impl LamqPlan {
             c.slots.decoded(lx.layer, self.layers.len(), &chosen);
         }
         if let Some(store) = &self.cold {
-            store.note_device(hits, misses, bytes);
+            store.decode.note(hits, misses, bytes);
         }
         let mut tab = vec![0u8; k * XD_BYTES];
         for (j, &(x, w)) in chosen.iter().enumerate() {
@@ -2750,6 +2750,7 @@ pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usiz
     for &batch in &batches {
         let mut addrs: Vec<[u64; 8]> = Vec::with_capacity(batch.len());
         let mut need = Vec::new();
+        let mut hits = 0;
         if let Some(c) = cache.as_mut() {
             c.slots.advance();
             c.slots.protect(lx.layer, batch.iter().copied().filter(|&x| lx.hot[x].is_none()));
@@ -2767,6 +2768,8 @@ pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usiz
             };
             if read {
                 need.push((sl, e, cd.nbytes));
+            } else {
+                hits += 1;
             }
             addrs.push(cold_addrs(c, sl, &cd));
         }
@@ -2779,8 +2782,10 @@ pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usiz
                 c.slots.discard(&need);
                 return false;
             }
-            let bytes: usize = need.iter().map(|n| n.2).sum();
-            store.note_device(0, need.len() as u64, bytes as u64);
+        }
+        // A warm prompt can hit every slot without scheduling a read.
+        if let Some(store) = &core.cold {
+            store.prompt.note(hits, need.len() as u64, need.iter().map(|n| n.2 as u64).sum());
         }
         // Pairs, tiles and the tokens' lists.
         let mut xd = vec![0u8; XD_BYTES * pmax.max(1)];

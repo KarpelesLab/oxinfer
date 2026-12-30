@@ -1910,6 +1910,14 @@ pub struct ColdStore {
     /// Memory of experts that left the cache, reused for the next ones read (no new pages to
     /// fault in and zero for each read).
     free: Mutex<Vec<Box<[u64]>>>,
+    pub(crate) prompt: ColdCounters,
+    pub(crate) decode: ColdCounters,
+    pub(crate) preload: ColdCounters,
+    pub(crate) prefetch: ColdCounters,
+}
+
+#[derive(Default)]
+pub(crate) struct ColdCounters {
     hits: std::sync::atomic::AtomicU64,
     misses: std::sync::atomic::AtomicU64,
     read: std::sync::atomic::AtomicU64,
@@ -2000,6 +2008,39 @@ pub struct DeviceCacheStats {
     pub preloaded: u64,
 }
 
+/// Cold expert traffic for one phase, summed over host and device plans.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ColdTraffic {
+    pub hits: u64,
+    pub misses: u64,
+    /// File bytes, before any conversion to device formats.
+    pub bytes_read: u64,
+}
+
+impl ColdCounters {
+    pub(crate) fn note(&self, hits: u64, misses: u64, bytes: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if hits != 0 {
+            self.hits.fetch_add(hits, Relaxed);
+        }
+        if misses != 0 {
+            self.misses.fetch_add(misses, Relaxed);
+        }
+        if bytes != 0 {
+            self.read.fetch_add(bytes, Relaxed);
+        }
+    }
+
+    fn snapshot(&self) -> ColdTraffic {
+        use std::sync::atomic::Ordering::Relaxed;
+        ColdTraffic {
+            hits: self.hits.load(Relaxed),
+            misses: self.misses.load(Relaxed),
+            bytes_read: self.read.load(Relaxed),
+        }
+    }
+}
+
 /// Cold expert reads across the host and device plans since load. Resident
 /// experts bypass this store and do not contribute to the counts.
 #[derive(Clone, Copy, Debug, Default)]
@@ -2015,6 +2056,14 @@ pub struct ColdStats {
     pub budget: u64,
     /// Live device allocations, separate from the host cache.
     pub device: DeviceCacheStats,
+    /// Multi-token prompt passes. Each distinct expert in a layer counts once per pass.
+    pub prompt: ColdTraffic,
+    /// Single-token passes, including batches of independent sessions.
+    pub decode: ColdTraffic,
+    /// Reads to populate a resident device cache before the first step.
+    pub preload: ColdTraffic,
+    /// Speculative reads ahead of demand, currently on Metal.
+    pub prefetch: ColdTraffic,
 }
 
 impl ColdStats {
@@ -2095,9 +2144,10 @@ impl ColdStore {
                 clock: 0,
             }),
             free: Mutex::new(Vec::new()),
-            hits: Default::default(),
-            misses: Default::default(),
-            read: Default::default(),
+            prompt: Default::default(),
+            decode: Default::default(),
+            preload: Default::default(),
+            prefetch: Default::default(),
         })
     }
 
@@ -2189,18 +2239,6 @@ impl ColdStore {
         not(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64")),
         allow(dead_code)
     )]
-    /// Adds the device plans' cache hits, misses and bytes read to [`Self::stats`].
-    pub(crate) fn note_device(&self, hits: u64, misses: u64, bytes: u64) {
-        use std::sync::atomic::Ordering::Relaxed;
-        self.hits.fetch_add(hits, Relaxed);
-        self.misses.fetch_add(misses, Relaxed);
-        self.read.fetch_add(bytes, Relaxed);
-    }
-
-    #[cfg_attr(
-        not(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64")),
-        allow(dead_code)
-    )]
     /// Release host cache entries and spare read buffers, returning their byte count.
     /// Active requests may still hold entries. Device slots have a separate lifetime.
     pub(crate) fn trim(&self) -> u64 {
@@ -2237,12 +2275,21 @@ impl ColdStore {
 
     /// Counts since load.
     pub fn stats(&self) -> ColdStats {
-        use std::sync::atomic::Ordering::Relaxed;
         let cache = self.cache.lock().unwrap();
+        // Derive totals from these same samples, even during concurrent reads.
+        let prompt = self.prompt.snapshot();
+        let decode = self.decode.snapshot();
+        let preload = self.preload.snapshot();
+        let prefetch = self.prefetch.snapshot();
+        let phases = [prompt, decode, preload, prefetch];
         ColdStats {
-            hits: self.hits.load(Relaxed),
-            misses: self.misses.load(Relaxed),
-            bytes_read: self.read.load(Relaxed),
+            hits: phases.iter().map(|t| t.hits).sum(),
+            misses: phases.iter().map(|t| t.misses).sum(),
+            bytes_read: phases.iter().map(|t| t.bytes_read).sum(),
+            prompt,
+            decode,
+            preload,
+            prefetch,
             cached_bytes: cache.bytes as u64,
             budget: cache.budget as u64,
             device: *self.device.lock().unwrap(),
@@ -2251,7 +2298,11 @@ impl ColdStore {
 
     /// Experts and their row counts (sorted, distinct), from the cache or read in parallel.
     fn get_many(&self, l: usize, es: &[(usize, usize)], tokens: usize) -> Result<Vec<Arc<ExpertW<'static>>>> {
-        use std::sync::atomic::Ordering::Relaxed;
+        let counters = if tokens > 1 && !INDEPENDENT_ROWS.get() {
+            &self.prompt
+        } else {
+            &self.decode
+        };
         let mut out: Vec<Option<Arc<ExpertW<'static>>>> = vec![None; es.len()];
         let mut miss = Vec::new();
         {
@@ -2267,14 +2318,13 @@ impl ColdStore {
                 }
             }
         }
-        self.hits.fetch_add((es.len() - miss.len()) as u64, Relaxed);
+        counters.note((es.len() - miss.len()) as u64, miss.len() as u64, 0);
         if miss.is_empty() {
             return Ok(out.into_iter().map(Option::unwrap).collect());
         }
-        self.misses.fetch_add(miss.len() as u64, Relaxed);
         let loaded: Vec<Mutex<Option<Result<ExpertW<'static>>>>> = miss.iter().map(|_| Mutex::new(None)).collect();
         let run = |j: usize| {
-            *loaded[j].lock().unwrap() = Some(self.load(l, es[miss[j].0].0));
+            *loaded[j].lock().unwrap() = Some(self.load(l, es[miss[j].0].0, counters));
         };
         if miss.len() == 1 {
             run(0);
@@ -2335,7 +2385,7 @@ impl ColdStore {
 
     /// Reads and decodes cold expert `e` of layer `l`: one buffer holds the entry as read (the
     /// codes stay there, borrowed) and both matrices' scales and tables in f32.
-    fn load(&self, l: usize, e: usize) -> Result<ExpertW<'static>> {
+    fn load(&self, l: usize, e: usize, counters: &ColdCounters) -> Result<ExpertW<'static>> {
         let ent = self.index[l]
             .get(&(e as u32))
             .with_context(|| format!("layer {l}: expert {e} is not in the cold file"))?;
@@ -2359,7 +2409,7 @@ impl ColdStore {
         let raw = unsafe { std::slice::from_raw_parts_mut(raw_w.as_mut_ptr() as *mut u8, ent.nbytes) };
         let fl = unsafe { std::slice::from_raw_parts_mut(fl_w.as_mut_ptr() as *mut f32, gf + df) };
         pread(f, raw, ent.offset).with_context(|| format!("layer {l}: reading cold expert {e}"))?;
-        self.read.fetch_add(ent.nbytes as u64, std::sync::atomic::Ordering::Relaxed);
+        counters.note(0, 0, ent.nbytes as u64);
         let mut parts: HashMap<(&str, &str), (usize, usize)> = HashMap::new();
         let mut pos = 0;
         for p in &ent.parts {

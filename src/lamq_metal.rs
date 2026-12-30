@@ -1134,7 +1134,7 @@ fn preload(
         let lx = &mut layers[i];
         lx.hot[e] = Some(expert_addrs(gpu + at as u64, lx.cold[e].as_ref().unwrap()));
     }
-    store.note_device(0, entries.len() as u64, read as u64);
+    store.preload.note(0, entries.len() as u64, read as u64);
     store.trim();
     Ok(Some((buf, crate::lamq::slots::Allocation::new(store, bytes, entries.len(), true))))
 }
@@ -3292,7 +3292,7 @@ impl LamqPlan {
             if self.read_slots(lx.layer, &need, cache)
                 && let Some(store) = &self.cold
             {
-                store.note_device(0, need.len() as u64, bytes as u64);
+                store.prefetch.note(0, need.len() as u64, bytes as u64);
             }
         }
     }
@@ -3357,7 +3357,7 @@ impl LamqPlan {
             c.slots.decoded(lx.layer, self.layers.len(), &chosen);
         }
         if let Some(store) = &self.cold {
-            store.note_device(hits, misses, bytes);
+            store.decode.note(hits, misses, bytes);
         }
         for (j, &(x, w)) in chosen.iter().enumerate() {
             let x = x as usize;
@@ -3829,6 +3829,7 @@ pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usiz
         // The batch's experts: in place, or read into the cache.
         let mut addrs: Vec<[u64; 8]> = Vec::with_capacity(batch.len());
         let mut need = Vec::new();
+        let mut hits = 0;
         if let Some(c) = cache.as_mut() {
             c.slots.advance();
             c.prefetched = false;
@@ -3848,6 +3849,8 @@ pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usiz
             if read {
                 c.pf[sl] = false;
                 need.push((sl, e, cd.nbytes));
+            } else {
+                hits += 1;
             }
             addrs.push(cold_addrs(c, sl, &cd));
         }
@@ -3856,8 +3859,10 @@ pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usiz
             if !read_slots_with(store, lx.layer, &need, &mut cache) {
                 return false;
             }
-            let bytes: usize = need.iter().map(|n| n.2).sum();
-            store.note_device(0, need.len() as u64, bytes as u64);
+        }
+        // A warm prompt can hit every slot without scheduling a read.
+        if let Some(store) = &core.cold {
+            store.prompt.note(hits, need.len() as u64, need.iter().map(|n| n.2 as u64).sum());
         }
         // Pairs, tiles and the tokens' lists.
         let mut tiles: Vec<u32> = Vec::new();

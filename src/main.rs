@@ -1902,6 +1902,21 @@ fn report_cold_experts(stats: oxinfer::lamq::ColdStats) {
         mib(stats.cached_bytes),
         mib(stats.budget),
     );
+    for (phase, t) in [
+        ("preload", stats.preload),
+        ("prompt", stats.prompt),
+        ("decode", stats.decode),
+        ("prefetch", stats.prefetch),
+    ] {
+        if t.hits != 0 || t.misses != 0 {
+            eprintln!(
+                "[cold experts {phase} | {} hits, {} misses | {:.2} MiB read]",
+                t.hits,
+                t.misses,
+                mib(t.bytes_read)
+            );
+        }
+    }
 }
 
 /// `--check-update` / `--update`: the latest GitHub release against this binary.

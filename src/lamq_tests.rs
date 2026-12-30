@@ -1087,6 +1087,26 @@ fn tiny_pack_gpu_check(dev: &str) {
         assert_eq!(crate::cuda::card_held(), held);
         crate::cuda::set_card(None, 0);
     }
+    // A second prompt selecting the same experts should hit every slot.
+    // A numeric budget keeps demand loading even when the whole pack fits.
+    {
+        let mut files = ModelFiles::open(&split, true).unwrap();
+        configure_caches(&mut files, None, Some(1), Some(GpuCache::MiB(64))).unwrap();
+        let cfg = crate::config::QwenConfig::load(&split).unwrap();
+        let m = crate::qwen::QwenModel::load(cfg, &files, crate::model::Quant::Bf16).unwrap();
+        let stats = || files.lamq().unwrap().cold().unwrap().stats();
+        assert!(m.gpu_decode_available() && stats().device.slots > 0);
+        let before = stats().prompt;
+        let _ = m.forward(&mut m.new_session(), &prompt);
+        let first = stats().prompt;
+        let _ = m.forward(&mut m.new_session(), &prompt);
+        let second = stats().prompt;
+        let reads = first.misses - before.misses;
+        assert!(reads > 0);
+        assert_eq!(second.misses, first.misses);
+        assert_eq!(second.bytes_read, first.bytes_read);
+        assert_eq!(second.hits - first.hits, reads + first.hits - before.hits);
+    }
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -1121,6 +1141,29 @@ fn tiny_pack_runs_as_its_dense_twin() {
         cold.get_many(0, &[(2, 1)], 1).unwrap();
         let repeated = cold.stats();
         assert_eq!((repeated.hits, repeated.misses, repeated.bytes_read), (1, 1, entry));
+        assert_eq!(
+            repeated.decode,
+            ColdTraffic {
+                hits: 1,
+                misses: 1,
+                bytes_read: entry
+            }
+        );
+        assert_eq!(repeated.prompt, ColdTraffic::default());
+        cold.get_many(0, &[(2, 2)], 4).unwrap();
+        assert_eq!(
+            cold.stats().prompt,
+            ColdTraffic {
+                hits: 1,
+                misses: 0,
+                bytes_read: 0
+            }
+        );
+        {
+            let _guard = independent_rows();
+            cold.get_many(0, &[(2, 2)], 4).unwrap();
+            assert_eq!(cold.stats().decode.hits, 2);
+        }
         assert_eq!(cold.trim(), repeated.cached_bytes);
         assert_eq!(cold.stats().cached_bytes, 0);
     }
@@ -1198,6 +1241,13 @@ fn cold_experts_on_the_status_page() {
     let n = |key: &str| first[key].as_u64().unwrap();
     assert!(n("misses") > 0 && n("bytes_read") > 0 && n("host_cached_bytes") > 0);
     assert_eq!(n("host_budget"), 1 << 20);
+    for field in ["hits", "misses", "bytes_read"] {
+        let phases = ["prompt", "decode", "preload", "prefetch"];
+        let total: u64 = phases.iter().map(|phase| first[phase][field].as_u64().unwrap()).sum();
+        assert_eq!(n(field), total);
+    }
+    assert!(first["prompt"]["misses"].as_u64().unwrap() > 0);
+    assert!(first["decode"]["hits"].as_u64().unwrap() > 0);
     for key in ["device_bytes", "device_slots", "device_preloaded"] {
         assert_eq!(n(key), 0);
     }

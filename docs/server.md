@@ -1905,6 +1905,11 @@ For a split [LookAtMyQuant](lookatmyquant.md) model, the status page shows cold 
 traffic since load under **Streaming and experts**. The model's `cold_experts` object in
 `GET /api/web/activity` includes `hits`, `misses`, `bytes_read` and `hit_ratio` (0 to 1,
 null until the first cold lookup), summed across sessions and CPU and GPU lookups.
+The `prompt`, `decode`, `preload` and `prefetch` objects each report their share
+of `hits`, `misses` and `bytes_read`. For example, compare `decode.bytes_read`
+before and after a request to see how much generation read from cold expert
+files. Other requests on the same model also contribute to the delta.
+The [split pack guide](lookatmyquant.md#options) explains the four phases.
 `host_cached_bytes`, `host_budget` and `host_spare_bytes` describe the CPU cache and
 its reusable read buffers. `device_bytes`, `device_slots` and `device_preloaded`
 show the bytes allocated for cold experts by live CUDA or Metal plans, the capacity
