@@ -1830,21 +1830,34 @@ impl<'a> PromptCuts<'a> {
     fn keys(&mut self, e: &Engine) -> &[u64] {
         if self.keys.is_none() {
             let base = format!("{:?}\u{0}{}", e.config, self.system(e));
-            let mut h = crate::snapshot::hash_fast(base.as_bytes());
-            let mut keys = Vec::with_capacity(self.turns.len() + 1);
-            let (mut from, mut plain) = (0, !self.messages.is_empty());
-            for &j in self.turns.iter().chain(std::iter::once(&self.messages.len())) {
-                for m in &self.messages[from..j] {
-                    plain &= m.media.is_empty() && m.parts.is_empty();
-                    let text = format!("{h:016x}\u{0}{m:?}");
-                    h = crate::snapshot::hash_fast(text.as_bytes());
-                }
-                from = j;
-                keys.push(if plain { h.max(1) } else { 0 });
-            }
-            self.keys = Some(keys);
+            self.keys = Some(self.render_keys(base));
         }
         self.keys.as_deref().unwrap_or_default()
+    }
+
+    fn render_keys(&self, mut text: String) -> Vec<u64> {
+        use std::fmt::Write;
+        let mut keys = vec![0; self.turns.len() + 1];
+        if self.messages.is_empty() {
+            return keys;
+        }
+        let mut h = crate::snapshot::hash_fast(text.as_bytes());
+        let mut from = 0;
+        for (key, &j) in keys.iter_mut().zip(self.turns.iter().chain(std::iter::once(&self.messages.len()))) {
+            for m in &self.messages[from..j] {
+                // Neither this cut nor any later one can have a key
+                // after an attachment. Never format decoded frames.
+                if !m.media.is_empty() || !m.parts.is_empty() {
+                    return keys;
+                }
+                text.clear();
+                write!(text, "{h:016x}\u{0}{m:?}").unwrap();
+                h = crate::snapshot::hash_fast(text.as_bytes());
+            }
+            from = j;
+            *key = h.max(1);
+        }
+        keys
     }
 
     /// The key of the cut at `p` (0: none): an earlier turn's, or the whole prompt's for the
@@ -2230,7 +2243,6 @@ mod tests {
         let dir = crate::testdir::path("date-lru");
         std::fs::create_dir_all(&dir).unwrap();
         let mut d = ConversationDates::default();
-        d.open(&dir);
         let cap = ConversationDates::KEPT as u64;
         for key in 0..cap {
             d.keep(key, key as i64);
@@ -2244,6 +2256,7 @@ mod tests {
         assert_eq!(d.kept.len(), d.order.len());
         assert_eq!(d.find(&[0, 3, 4]), Some(0));
         assert_eq!(d.find(&[2]), Some(42));
+        d.open(&dir);
         d.rewrite();
         let mut restored = ConversationDates::default();
         restored.open(&dir);
@@ -2253,6 +2266,26 @@ mod tests {
         assert_eq!(restored.find(&[0, 1, 2]), Some(42));
         assert_eq!(restored.find(&[cap, cap + 1]), Some(71));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn prompt_cut_keys_stop_at_the_first_attachment() {
+        let mut messages = vec![
+            Message::user("a"),
+            Message::assistant("b"),
+            Message::user("c"),
+            Message::assistant("d"),
+            Message::user("e"),
+        ];
+        let keys = |messages: &[Message]| PromptCuts::new(0, 128, None, Some(messages), 64, Vec::new()).render_keys("config".into());
+        let plain = keys(&messages);
+        assert_eq!(plain.len(), 3);
+        assert!(plain.iter().all(|&h| h != 0));
+        messages[2].media.images.push("picture.png".into());
+        assert_eq!(keys(&messages), [plain[0], 0, 0]);
+        messages[0].parts.push(Part::Text("a".into()));
+        assert_eq!(keys(&messages), [0, 0, 0]);
+        assert_eq!(keys(&[]), [0]);
     }
 
     #[test]
