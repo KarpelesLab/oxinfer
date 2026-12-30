@@ -209,6 +209,14 @@ pages. Median planning time over seven alternating runs fell from 2.90 s to
 3.68 ms. At 512 tokens the same check took 213 ms and 0.82 ms. These figures
 exclude page-cache probes, I/O and the forward pass.
 
+With the same lookup pages already resident, a second test timed the
+entire `StreamHook::need_ranges` call, including page-cache probes. Each
+single-page row needs only one residency check, even if a different row
+misses. Median time over five requests per build went from 293 ms to
+10.0 ms at 512 tokens and from 3.20 s to 31.9 ms at 2,048 tokens. The
+page counts and sampled bytes agreed. This test measures the reader on
+a warm cache and excludes model computation.
+
 On-demand reads (routed experts, DeepSeek V4.1's engram rows) request every missing chunk first
 (asynchronous advisory reads on Darwin, `madvise(WILLNEED)` elsewhere) and touch the chunks after,
 instead of one read in flight per reader thread. The engram rows of a 2048-token prefill chunk are
