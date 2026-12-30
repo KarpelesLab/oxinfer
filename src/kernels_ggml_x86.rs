@@ -5,7 +5,7 @@
 //! elements are exact and the f32 operations are those of the portable kernel
 //! (`dot_row_generic`) in the same order, so every result is bit-identical to it: the AVX2 path
 //! changes speed only, and multi-token passes stay bit-identical to one-token ones.
-//! Q6_K, Q8_0 and NVFP4 can take VNNI dot products in groups of 16 with the same float sums.
+//! Q3_K, Q6_K, IQ4_XS, Q8_0, MXFP4 and NVFP4 can take VNNI dot products in groups of 16 with the same float sums.
 //! Q4_K and Q5_K have separate per-256 activation kernels with and without VNNI.
 //!
 //! Dequantization (prefill) reuses the unpacking for the formats whose reference formula is
@@ -607,9 +607,12 @@ pub(super) unsafe fn rows<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32,
         use GgmlType::*;
         match m.kind {
             // (Any column group: the weights unpacked once for all of its tokens.)
-            Q6_K => return rows_q6::<TC>(m, x, y, ys, r0, r1),
+            Q3_K => return rows_scaled::<TC, 110, 4>(m, x, y, ys, r0, r1, |b| q3_block(b)),
+            Q6_K => return rows_scaled::<TC, 210, 32>(m, x, y, ys, r0, r1, |b| q6_block(b)),
+            IQ4_XS => return rows_scaled::<TC, 136, 128>(m, x, y, ys, r0, r1, |b| iq4xs_block(b)),
             NVFP4 => return rows_nvfp4::<TC>(m, x, y, ys, r0, r1),
-            Q8_0 => return rows_q8::<TC>(m, x, y, ys, r0, r1),
+            Q8_0 => return rows_symmetric::<TC, false>(m, x, y, ys, r0, r1),
+            MXFP4 => return rows_symmetric::<TC, true>(m, x, y, ys, r0, r1),
             IQ3_XXS | IQ3_S if !m.x4 && iq3_on() => return rows_iq3::<TC>(m, x, y, ys, r0, r1),
             IQ2_XXS | IQ2_XS | IQ2_S | IQ1_S | IQ1_M if !m.x4 && grid_on() => return rows_grid::<TC>(m, x, y, ys, r0, r1),
             _ if b32_kind(m.kind) && !m.x4 && b32_on() => return rows_b32::<TC>(m, x, y, ys, r0, r1),
@@ -759,16 +762,41 @@ unsafe fn dot_16x16(w: [__m512i; 4], xq: *const i8) -> __m512i {
     _mm512_permutexvar_epi32(order, t)
 }
 
-/// Eight consecutive Q8_0 blocks, keeping both 16-value dot products of
+/// The 64 codes in 32 bytes. Each group contains eight (NVFP4) or
+/// sixteen (IQ4_XS, MXFP4) bytes of low nibbles then high nibbles.
+#[inline(always)]
+unsafe fn map_nibbles<const SHORT: bool>(packed: __m256i, lut: __m512i) -> __m512i {
+    let order = if SHORT {
+        _mm512_setr_epi64(0, 0, 1, 1, 2, 2, 3, 3)
+    } else {
+        _mm512_setr_epi64(0, 1, 0, 1, 2, 3, 2, 3)
+    };
+    let pairs = _mm512_permutexvar_epi64(order, _mm512_castsi256_si512(packed));
+    let nib = _mm512_mask_srli_epi16::<4>(pairs, if SHORT { 0xf0f0_f0f0 } else { 0xff00_ff00 }, pairs);
+    _mm512_shuffle_epi8(lut, _mm512_and_si512(nib, _mm512_set1_epi8(15)))
+}
+
+/// The eight MXFP4 scales at `p` (blocks of 17 bytes). For exponents
+/// zero and one, [`e8m0_half`] gives a subnormal power of two.
+#[inline(always)]
+unsafe fn mx_scales(p: *const u8) -> __m256 {
+    let raw: [u8; 8] = std::array::from_fn(|i| *p.add(i * 17));
+    let e = _mm256_cvtepu8_epi32(_mm_loadl_epi64(raw.as_ptr().cast()));
+    let normal = _mm256_slli_epi32::<23>(_mm256_sub_epi32(e, _mm256_set1_epi32(1)));
+    let tiny = _mm256_sllv_epi32(_mm256_set1_epi32(0x0020_0000), e);
+    _mm256_castsi256_ps(_mm256_blendv_epi8(normal, tiny, _mm256_cmpgt_epi32(_mm256_set1_epi32(2), e)))
+}
+
+/// Eight consecutive Q8_0 or MXFP4 blocks, keeping both 16-value dot products of
 /// each block separate until after applying the float scale. Flipping the
 /// high bit adds 128 to each signed byte for `vpdpbusd`. `n32h` supplies
 /// a quarter of the corresponding correction.
 ///
 /// # Safety
-/// As `rows` for plain Q8_0 with a multiple of 256 columns. The CPU also
-/// has AVX-512 BW and VNNI.
+/// As `rows` for plain Q8_0 (or MXFP4 for MX) with a multiple of 256
+/// columns. The CPU also has AVX-512 BW and VNNI.
 #[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx2,fma,f16c")]
-unsafe fn rows_q8<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usize, r0: usize, r1: usize) {
+unsafe fn rows_symmetric<const TC: usize, const MX: bool>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usize, r0: usize, r1: usize) {
     let twice = _mm512_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7);
     let n = m.n_in;
     for r in r0..r1 {
@@ -776,17 +804,32 @@ unsafe fn rows_q8<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usi
         // Four tokens or more: their sums side by side ([`add_blocks_by_column`]).
         let mut accv = _mm256_setzero_ps();
         let mut tv = [_mm512_setzero_ps(); TC];
-        for (sb, b) in m.row(r).as_chunks::<{ 8 * 34 }>().0.iter().enumerate() {
+        let ts = if MX { 17 } else { 34 };
+        for (sb, b) in m.row(r).chunks_exact(8 * ts).enumerate() {
             let p = b.as_ptr();
-            let d: [u16; 8] = std::array::from_fn(|i| p.add(i * 34).cast::<u16>().read_unaligned());
-            let s = _mm256_cvtph_ps(_mm_loadu_si128(d.as_ptr().cast()));
-            let w = std::array::from_fn(|i| {
-                let q = p.add(i * 68 + 2);
-                let a = _mm256_loadu_si256(q.cast());
-                let b = _mm256_loadu_si256(q.add(34).cast());
-                let v = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(a), b);
-                _mm512_xor_si512(v, _mm512_set1_epi8(-128))
-            });
+            let (w, s) = if MX {
+                let t = _mm_xor_si128(_mm_loadu_si128(KVALUES_MXFP4.as_ptr().cast()), _mm_set1_epi8(-128));
+                let lut = _mm512_broadcast_i32x4(t);
+                let mut w = [_mm512_setzero_si512(); 4];
+                for (i, v) in w.iter_mut().enumerate() {
+                    let q = p.add(i * 34 + 1);
+                    let a = _mm_loadu_si128(q.cast());
+                    let b = _mm_loadu_si128(q.add(17).cast());
+                    *v = map_nibbles::<false>(_mm256_set_m128i(b, a), lut);
+                }
+                (w, mx_scales(p))
+            } else {
+                let d: [u16; 8] = std::array::from_fn(|i| p.add(i * 34).cast::<u16>().read_unaligned());
+                let s = _mm256_cvtph_ps(_mm_loadu_si128(d.as_ptr().cast()));
+                let w = std::array::from_fn(|i| {
+                    let q = p.add(i * 68 + 2);
+                    let a = _mm256_loadu_si256(q.cast());
+                    let b = _mm256_loadu_si256(q.add(34).cast());
+                    let v = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(a), b);
+                    _mm512_xor_si512(v, _mm512_set1_epi8(-128))
+                });
+                (w, s)
+            };
             for (c, a) in acc.iter_mut().enumerate() {
                 let at = c * n + sb * QK_K;
                 let off = _mm512_loadu_si512(x.n32h.add(at / 16).cast());
@@ -834,12 +877,12 @@ unsafe fn nvfp4_block(b: &[u8; 4 * 36], bias: i8) -> ([__m512i; 4], __m512) {
         _mm512_set1_epi8(bias),
     );
     // Eight code bytes per group, low nibbles first then high nibbles.
-    let w = std::array::from_fn(|i| {
+    // A closure here can be compiled without this kernel's target features.
+    let mut w = [_mm512_setzero_si512(); 4];
+    for (i, v) in w.iter_mut().enumerate() {
         let packed = _mm256_loadu_si256(p.add(36 * i + 4).cast());
-        let pairs = _mm512_permutexvar_epi64(_mm512_setr_epi64(0, 0, 1, 1, 2, 2, 3, 3), _mm512_castsi256_si512(packed));
-        let nib = _mm512_mask_srli_epi16::<4>(pairs, 0xf0f0_f0f0, pairs);
-        _mm512_shuffle_epi8(lut, _mm512_and_si512(nib, _mm512_set1_epi8(15)))
-    });
+        *v = map_nibbles::<true>(packed, lut);
+    }
     // Biased exponent + mantissa line up at bit 20. For subnormals, use
     // exponent 1 and subtract its implicit leading 1 (2^-7 after halving).
     // The scale byte 0x7f alone is a special zero, as in ggml.
@@ -918,7 +961,7 @@ fn b32_kind(kind: GgmlType) -> bool {
 }
 
 /// Whether `t` tokens (3 or more) of `kind` go through one column group of the VNNI row kernels
-/// ([`rows_nvfp4`], [`rows_b32`], [`rows_q8`], [`rows_q6`], [`rows_iq3`], [`rows_grid`]) rather than side by side
+/// ([`rows_nvfp4`], [`rows_b32`], [`rows_symmetric`], [`rows_scaled`], [`rows_iq3`], [`rows_grid`]) rather than side by side
 /// in [`rows_lanes`]: up to 7, up to 5 for the grid formats and IQ3 (`OXINFER_COLS`, to compare,
 /// for every format). (One thread, 4096 x 4096, ns per 256 weights and token, column group
 /// against lanes: Q4_0 3 tokens 4.4 / 7.0, 5 3.0 / 4.4, 7 2.9 / 3.2, 8 2.8 / 2.8; Q5_1 3 5.6 /
@@ -937,7 +980,7 @@ pub(super) fn wide_cols(m: &GgufMatrix, t: usize) -> bool {
     let grid = (matches!(kind, IQ3_XXS | IQ3_S) && iq3_on()) || (grid_k(kind).is_some() && grid_on());
     t <= max.unwrap_or(if grid { 5 } else { 7 })
         && crate::kernels::i8gemm::available()
-        && (matches!(kind, Q6_K | Q8_0 | NVFP4) || (b32_kind(kind) && b32_on()) || grid)
+        && (matches!(kind, Q3_K | Q6_K | IQ4_XS | Q8_0 | MXFP4 | NVFP4) || (b32_kind(kind) && b32_on()) || grid)
 }
 
 /// Whether `t` tokens of `kind` go side by side in [`rows_lanes`] (where [`lanes_on`]): two
@@ -1150,17 +1193,106 @@ unsafe fn add_blocks_by_column<const TC: usize>(t: &[__m512; TC], acc: &mut __m2
     }
 }
 
-/// Q6_K has 16 signed 6-bit weights per scale. Keep the weights unsigned for
-/// VNNI and add the activations' precomputed -32 times each group sum. The
-/// floating-point products and additions then follow `dot_row`'s order.
-///
-/// # Safety
-/// As `rows` for plain Q6_K rows. The CPU also has AVX-512 BW and VNNI.
-#[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx2,fma,f16c")]
-unsafe fn rows_q6<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usize, r0: usize, r1: usize) {
-    let twice = _mm512_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7);
+/// Q3_K stores a low two-bit plane per 32 values and the high bits
+/// across eight such groups. Keep the codes unsigned (four added).
+#[inline(always)]
+unsafe fn q3_block(b: &[u8; 110]) -> ([__m512i; 4], __m512) {
+    let p = b.as_ptr();
+    // q3k_scales: eight low nibbles, eight high nibbles, the upper two
+    // bits of all 16 scales in a separate word.
+    let v = _mm_loadl_epi64(p.add(96).cast());
+    let lo = _mm_and_si128(_mm_unpacklo_epi64(v, _mm_srli_epi16::<4>(v)), _mm_set1_epi8(15));
+    let hi = _mm_srlv_epi32(_mm_set1_epi32(u32at(b, 104) as i32), _mm_setr_epi32(0, 2, 4, 6));
+    let hi = _mm_and_si128(_mm_slli_epi32::<4>(hi), _mm_set1_epi8(0x30));
+    let sc = _mm_sub_epi8(_mm_or_si128(lo, hi), _mm_set1_epi8(32));
+    let scales = _mm512_mul_ps(_mm512_set1_ps(f16at(b, 108)), _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(sc)));
+
+    // One copy of the high bits per half, the upper copy shifted
+    // one bit so each pair of groups needs the same shift.
+    let h = _mm512_broadcast_i64x4(_mm256_loadu_si256(p.cast()));
+    let h = _mm512_mask_srli_epi16::<1>(h, 0xffff_0000, h);
+    let high = [_mm512_slli_epi16::<2>(h), h, _mm512_srli_epi16::<2>(h), _mm512_srli_epi16::<4>(h)];
+    let mut w = [_mm512_setzero_si512(); 4];
+    for i in 0..2 {
+        let low = _mm512_broadcast_i64x4(_mm256_loadu_si256(p.add(32 + i * 32).cast()));
+        let low = _mm512_mask_srli_epi16::<2>(low, 0xffff_0000, low);
+        for (j, v) in [low, _mm512_srli_epi16::<4>(low)].into_iter().enumerate() {
+            let k = 2 * i + j;
+            w[k] = _mm512_or_si512(
+                _mm512_and_si512(v, _mm512_set1_epi8(3)),
+                _mm512_and_si512(high[k], _mm512_set1_epi8(4)),
+            );
+        }
+    }
+    (w, scales)
+}
+
+/// IQ4_XS stores a non-linear nibble per value and a signed six-bit
+/// scale per group of 32. Add 128 in the lookup table for VNNI.
+#[inline(always)]
+unsafe fn iq4xs_block(b: &[u8; 136]) -> ([__m512i; 4], __m512) {
+    let v = _mm_cvtsi32_si128(u32at(b, 4) as i32);
+    let lo = _mm_and_si128(_mm_unpacklo_epi8(v, _mm_srli_epi16::<4>(v)), _mm_set1_epi8(15));
+    let hi = _mm256_srlv_epi32(
+        _mm256_set1_epi32(super::u16at(b, 2) as i32),
+        _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14),
+    );
+    let hi = _mm256_and_si256(_mm256_slli_epi32::<4>(hi), _mm256_set1_epi32(0x30));
+    let sc = _mm256_sub_epi32(_mm256_or_si256(_mm256_cvtepu8_epi32(lo), hi), _mm256_set1_epi32(32));
+    let scales = per16(_mm256_mul_ps(_mm256_set1_ps(f16at(b, 0)), _mm256_cvtepi32_ps(sc)));
+
+    let table = _mm_xor_si128(_mm_loadu_si128(KVALUES_IQ4NL.as_ptr().cast()), _mm_set1_epi8(-128));
+    let lut = _mm512_broadcast_i32x4(table);
+    let mut w = [_mm512_setzero_si512(); 4];
+    for (i, v) in w.iter_mut().enumerate() {
+        let packed = _mm256_loadu_si256(b.as_ptr().add(8 + i * 32).cast());
+        *v = map_nibbles::<false>(packed, lut);
+    }
+    (w, scales)
+}
+
+/// Q6_K stores 16 signed 6-bit weights per scale. Keep them unsigned
+/// (32 added) for VNNI.
+#[inline(always)]
+unsafe fn q6_block(b: &[u8; 210]) -> ([__m512i; 4], __m512) {
     let m4 = _mm512_set1_epi8(15);
     let m2 = _mm512_set1_epi8(48);
+    let p = b.as_ptr();
+    let d = _mm512_set1_ps(f16at(b, 208));
+    let sc = _mm512_cvtepi8_epi32(_mm_loadu_si128(p.add(192).cast()));
+    let s = _mm512_mul_ps(d, _mm512_cvtepi32_ps(sc));
+    // Each half of 128 weights is 64 low nibbles, then 64 high
+    // nibbles. The top two bits are packed by groups of 32.
+    let mut w = [_mm512_setzero_si512(); 4];
+    for i in 0..2 {
+        let ql = _mm512_loadu_si512(p.add(i * 64).cast());
+        let h = _mm512_broadcast_i64x4(_mm256_loadu_si256(p.add(128 + i * 32).cast()));
+        let qh = _mm512_mask_srli_epi16::<2>(h, 0xffff_0000, h);
+        w[2 * i] = _mm512_or_si512(_mm512_and_si512(ql, m4), _mm512_and_si512(_mm512_slli_epi16::<4>(qh), m2));
+        w[2 * i + 1] = _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi16::<4>(ql), m4), _mm512_and_si512(qh, m2));
+    }
+
+    (w, s)
+}
+
+/// One scale per 16 weights, no offsets. Convert the activations'
+/// precomputed -32 times each group sum into the correction for BIAS.
+/// The floating-point products and additions follow `dot_row`'s order.
+///
+/// # Safety
+/// As `rows` for plain rows of whole B-byte super-blocks, 256 values
+/// each. The CPU also has AVX-512 BW and VNNI.
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx2,fma,f16c")]
+unsafe fn rows_scaled<const TC: usize, const B: usize, const BIAS: usize>(
+    m: &GgufMatrix,
+    x: &Act,
+    y: *mut f32,
+    ys: usize,
+    r0: usize,
+    r1: usize,
+    unpack: impl Fn(&[u8; B]) -> ([__m512i; 4], __m512),
+) {
+    debug_assert_eq!(m.kind.type_size(), B);
     let n = m.n_in;
     // (Every row leaves them empty: set up once.)
     let mut folds = [Folds::new(); TC];
@@ -1170,26 +1302,19 @@ unsafe fn rows_q6<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usi
         let mut accv = _mm256_setzero_ps();
         let mut tv = [_mm512_setzero_ps(); TC];
         let nsb = n / QK_K;
-        for (sb, b) in m.row(r).as_chunks::<210>().0.iter().enumerate() {
-            let p = b.as_ptr();
-            let d = _mm512_set1_ps(f16at(b, 208));
-            let sc = _mm512_cvtepi8_epi32(_mm_loadu_si128(p.add(192).cast()));
-            let s = _mm512_mul_ps(d, _mm512_cvtepi32_ps(sc));
-            // Each half of 128 weights is 64 low nibbles, then 64 high
-            // nibbles. The top two bits are packed by groups of 32.
-            let mut w = [_mm512_setzero_si512(); 4];
-            for i in 0..2 {
-                let ql = _mm512_loadu_si512(p.add(i * 64).cast());
-                let h = _mm512_broadcast_i64x4(_mm256_loadu_si256(p.add(128 + i * 32).cast()));
-                let qh = _mm512_mask_srli_epi16::<2>(h, 0xffff_0000, h);
-                w[2 * i] = _mm512_or_si512(_mm512_and_si512(ql, m4), _mm512_and_si512(_mm512_slli_epi16::<4>(qh), m2));
-                w[2 * i + 1] = _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi16::<4>(ql), m4), _mm512_and_si512(qh, m2));
-            }
+        for (sb, b) in m.row(r).as_chunks::<B>().0.iter().enumerate() {
+            let (w, s) = unpack(b);
             for (c, a) in acc.iter_mut().enumerate() {
                 let at = c * n + sb * QK_K;
                 let off = _mm512_loadu_si512(x.n32h.add(at / 16).cast());
-                let sum = _mm512_add_epi32(dot_16x16(w, x.q.add(at)), off);
-                let xs = _mm512_permutexvar_ps(twice, _mm512_castps256_ps512(_mm256_loadu_ps(x.s.add(at / 32))));
+                let bias = match BIAS {
+                    4 => _mm512_srai_epi32::<3>(off),
+                    32 => off,
+                    128 => _mm512_slli_epi32::<2>(off),
+                    _ => unreachable!(),
+                };
+                let sum = _mm512_add_epi32(dot_16x16(w, x.q.add(at)), bias);
+                let xs = per16(_mm256_loadu_ps(x.s.add(at / 32)));
                 let p = _mm512_mul_ps(_mm512_mul_ps(s, xs), _mm512_cvtepi32_ps(sum));
                 if TC >= 4 {
                     tv[c] = p;
@@ -2060,7 +2185,7 @@ impl PairFolds {
 }
 
 /// `acc[c] += ((0 + t[c][0]) + t[c][1]) + ... + t[c][15]` for each column `c` (up to 8): the sum
-/// of [`rows_q6`]'s scalar loop in its order, the columns in the lanes of one register (the 8 x
+/// of [`rows_scaled`]'s scalar loop in its order, the columns in the lanes of one register (the 8 x
 /// 16 terms transposed: 128-bit lanes by `unpack` and `shuffle`, then their halves).
 /// (No closures: one that LLVM does not inline is compiled without the caller's target features
 /// and takes its registers through memory. [`rows_grid`] with a [`PairFolds`] got such a call per
@@ -2853,6 +2978,14 @@ mod tests {
         check_wide_groups(GgmlType::Q6_K);
     }
 
+    #[test]
+    fn wide_q3_iq4xs_rows_match_portable_bit_for_bit() {
+        for kind in [GgmlType::Q3_K, GgmlType::IQ4_XS] {
+            check_wide_rows(kind);
+            check_wide_groups(kind);
+        }
+    }
+
     /// Include every byte as a scale, also subnormal scales, 0x7f
     /// (zero) and the unused encodings with bit 7 set.
     #[test]
@@ -2900,6 +3033,31 @@ mod tests {
     fn wide_nvfp4_rows_match_portable_bit_for_bit() {
         check_wide_rows(GgmlType::NVFP4);
         check_wide_groups(GgmlType::NVFP4);
+    }
+
+    #[test]
+    fn wide_mxfp4_rows_match_portable_bit_for_bit() {
+        check_wide_rows(GgmlType::MXFP4);
+        check_wide_groups(GgmlType::MXFP4);
+        if !crate::kernels::i8gemm::available() {
+            return;
+        }
+        let mut raw = [0u8; 8 * 17];
+        for i in 0..32 {
+            let expected = std::array::from_fn(|j| {
+                let e = (8 * i + j) as u8;
+                raw[j * 17] = e;
+                e8m0_half(e).to_bits()
+            });
+            // SAFETY: AVX2 checked by `available`. Eight whole blocks.
+            let mut have = [0f32; 8];
+            unsafe { read_scales(&raw, &mut have) };
+            assert_eq!(have.map(f32::to_bits), expected);
+        }
+        #[target_feature(enable = "avx2")]
+        unsafe fn read_scales(b: &[u8; 8 * 17], v: &mut [f32; 8]) {
+            _mm256_storeu_ps(v.as_mut_ptr(), mx_scales(b.as_ptr()));
+        }
     }
 
     #[test]
@@ -2973,7 +3131,7 @@ mod tests {
         }
     }
 
-    /// The VNNI row kernels ([`rows_b32`], [`rows_q8`], [`rows_q6`], [`rows_iq3`], [`rows_grid`]) on column groups of 4 to 8
+    /// The VNNI row kernels ([`rows_b32`], [`rows_symmetric`], [`rows_scaled`], [`rows_iq3`], [`rows_grid`]) on column groups of 4 to 8
     /// tokens (several tokens' decoding).
     fn check_wide_groups(kind: GgmlType) {
         if !crate::kernels::i8gemm::available()
