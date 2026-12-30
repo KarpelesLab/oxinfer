@@ -923,6 +923,15 @@ On a DGX Spark (GB10; the same `parity_bench` settings, the `ci` profile, the cl
 two rounds in turn): IQ2_S tg128 74.2 / 73.6 -> 77.5 / 76.4, UD-Q4_K_M 56.1 / 55.4 -> 58.8 /
 58.9; pp512 unchanged (1679 / 1667 -> 1639 / 1663 and 1795 / 1792 -> 1752 / 1801).
 
+**Prompt stream norms on GB10.** Consecutive RMS norms over adjacent streams
+and weights now use one grid per group, with a separate dimension for tokens.
+For Qwen4-35B-A3B UD-Q4_K_M, a 2048-token pass used 84 norm launches instead
+of 336. Two rounds of `parity_bench` on one DGX Spark, median of five per
+round, gave 861 and 863 tok/s before, 872 and 872 after, at 128 prompt
+tokens. At 512 tokens the rates were 1837 and 1832 before, 1851 and 1863
+after. At 2048 there was no measurable gain. Tokens and top 20 log
+probabilities for 64 greedy steps matched byte for byte at all three lengths.
+
 **Long prompts** (the same settings, prefill only, two rounds in turn; base `84f3164`, which
 has the change above and no other in prompts; the GPU shared at times with a test run, so the
 rows are each round's best):

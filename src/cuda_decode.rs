@@ -3925,14 +3925,15 @@ impl CudaBackend {
                             pre,
                             w_stride: if per_row { n as u32 } else { 0 },
                         };
-                        // One-token plans: a norm of the row right after the previous norm's rows,
-                        // with its weights right after theirs (Qwen4-Exp's per-stream norms), joins
-                        // it as one more row (one launch, each row's arithmetic its own launch's).
+                        // Adjacent norms of contiguous rows and weights (Qwen4-Exp's
+                        // streams) can share a launch. The prompt kernel already
+                        // supports independent row and token strides. Keep separate
+                        // launches for verification plans using one row per token.
                         let next = |a: P, r: u32| P {
                             a: a.a + 4 * (r * p.n) as u64,
                             ts: a.ts,
                         };
-                        let joined = !mt
+                        let joined = (!mt || pf)
                             && !per_row
                             && rows == 1
                             && x_stride == n
@@ -3958,6 +3959,10 @@ impl CudaBackend {
                                     && lp.x_stride == p.n
                                     && lp.o_stride == p.n
                                     && (lp.w_stride == p.n || *lr == 1)
+                                    && (!mt || {
+                                        let span = 4 * (*lr as u64 + 1) * p.n as u64;
+                                        lx.ts >= span && lo.ts >= span && (lx.a == lo.a || lx.a.abs_diff(lo.a) >= span)
+                                    })
                                     && next(*lx, *lr) == xp
                                     && next(*lo, *lr) == op
                                     && (p.has_w == 0 || next(*lw, *lr) == wp) =>
