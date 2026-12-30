@@ -50,6 +50,24 @@ jobs:
         if: runner.os == 'Linux' # formatting is platform-independent
         run: cargo fmt --all --check
 
+      - name: Check crates.io archive
+        if: runner.os == 'Linux'
+        run: |
+          cargo package --locked --quiet --no-verify --target-dir "$RUNNER_TEMP/crate"
+          archive=("$RUNNER_TEMP"/crate/package/oxinfer-*.crate)
+          bytes=$(stat -c %s "${archive[0]}")
+          echo "Compressed crate size is $bytes bytes"
+          # Leave room for Cargo's metadata within the 10 MiB upload limit.
+          if (( bytes > 10 * 1024 * 1024 - 65536 )); then
+            echo "::error::The crate is too large to publish safely on crates.io"
+            exit 1
+          fi
+          tar -tzf "${archive[0]}" > "$RUNNER_TEMP/crate-files"
+          if grep -E '(^|/)(tests|testdata|fixtures)/|\.safetensors$' "$RUNNER_TEMP/crate-files"; then
+            echo "::error::Test data or model weights in the release archive"
+            exit 1
+          fi
+
       - name: Clippy (all features, warnings denied)
         run: cargo clippy --all-targets --all-features -- -D warnings
 
