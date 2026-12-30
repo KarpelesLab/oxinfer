@@ -2049,6 +2049,31 @@ fn gg_supported(kind: crate::ggml::GgmlType) -> bool {
     )
 }
 
+type GgCache = std::collections::HashMap<u32, std::sync::OnceLock<Option<GgKernels>>>;
+
+/// The supported GGUF formats and four native variants. Reserve the slots up front so
+/// lookups need no global lock. The modules themselves still load on demand.
+fn gg_cache() -> GgCache {
+    use crate::ggml::GgmlType;
+    GgmlType::ALL
+        .into_iter()
+        .chain([GgmlType::NVFP4])
+        .filter(|&k| gg_supported(k))
+        .map(GgmlType::id)
+        .chain(200..=203)
+        .map(|id| (id, std::sync::OnceLock::new()))
+        .collect()
+}
+
+/// One GiB of host memory headroom per compiler, at most four concurrent compilers.
+/// Account for any NVRTC threads requested inside each compilation as well.
+fn gg_compile_workers(requested: usize, cpus: usize, threads: usize, headroom: Option<u64>) -> usize {
+    requested
+        .min(4)
+        .min(cpus / threads.max(1))
+        .min((headroom.unwrap_or_default() >> 30) as usize)
+}
+
 /// The i-quant grids and value tables, as device arrays.
 pub(crate) fn ggml_tables_src() -> String {
     use crate::ggml::tables::*;
@@ -2336,9 +2361,10 @@ pub struct CudaBackend {
     /// Expert weights by host address and length: uploaded once, shared by the prefill MoE path
     /// and decode plans, freed with the last [`CacheRefs`] holding them (the model's unload).
     wcache: WCache,
-    /// The ggml kernels by format id (None: the module did not compile or load). Code, not
-    /// weights: the modules stay loaded for the process, like the main one.
-    gg: Mutex<std::collections::HashMap<u32, Option<GgKernels>>>,
+    /// One initialization per format, even when several model loads reach the same weight
+    /// format together. Independent formats can compile in parallel. The loaded modules live
+    /// as long as the backend. A failed compile or load caches None.
+    gg: GgCache,
     /// The memory [`Backend::matvec_packed`] and [`Backend::matvec_inplace`] read in place,
     /// by address with its length: its pages are locked ([`CudaBackend::pin_ranges`]).
     packed_seen: Mutex<std::collections::HashMap<usize, usize>>,
@@ -2518,7 +2544,7 @@ impl CudaBackend {
             ctx,
             module,
             wcache: Default::default(),
-            gg: Mutex::new(std::collections::HashMap::new()),
+            gg: gg_cache(),
             packed_seen: Mutex::new(std::collections::HashMap::new()),
             packed_off: std::sync::atomic::AtomicBool::new(false),
             packed_why: Mutex::new(String::new()),
@@ -2736,16 +2762,10 @@ impl CudaBackend {
 
     /// The kernels for ggml format `kind`, compiled on first use.
     fn gg_kernels(&self, kind: crate::ggml::GgmlType) -> Option<GgKernels> {
-        if !gg_supported(kind) {
-            return None;
-        }
-        let id = kind.id();
-        if let Some(k) = self.gg.lock().unwrap().get(&id) {
-            return *k;
-        }
-        let k = self.gg_compile(kind, mv_rows(kind, integrated()));
-        self.gg.lock().unwrap().insert(id, k);
-        k
+        *self
+            .gg
+            .get(&kind.id())?
+            .get_or_init(|| self.gg_compile(kind, mv_rows(kind, integrated())))
     }
 
     /// [`Self::gg_kernels`] with the matvec compiled for `rows` rows per warp (`MV_ROWS`; 0: the
@@ -2800,20 +2820,7 @@ impl CudaBackend {
             WeightRef::Q4(_) => (201, "Q4", "#define SCALES_F16 1\n", n_in / 2),
             _ => return None,
         };
-        let cached = self.gg.lock().unwrap().get(&id).copied();
-        let k = match cached {
-            Some(k) => k,
-            None => {
-                // (The sweep of a step's several rows as for the warp-per-row ggml formats,
-                // [`mvft_kind`]: one read of the weights for them.)
-                let k = self.gg_compile_id(id, name, 0, false, defs).map(|mut k| {
-                    k.mvft_on = mvft_kind(crate::ggml::GgmlType::F32, integrated());
-                    k
-                });
-                self.gg.lock().unwrap().insert(id, k);
-                k
-            }
-        }?;
+        let k = self.native_gg_kernels(id, id, name, defs)?;
         Some((
             k,
             Wg {
@@ -3078,19 +3085,17 @@ impl CudaBackend {
     /// The kernels over FP8 E4M3 rows with f32 block scales (`K_F8` of `inkling_cuda.cu`, compiled
     /// on first use as [`Self::quant_wg`]'s; the matvec with a warp per row).
     fn fp8_kernels(&self) -> Option<GgKernels> {
-        const ID: u32 = 202;
-        let cached = self.gg.lock().unwrap().get(&ID).copied();
-        match cached {
-            Some(k) => k,
-            None => {
-                let k = self.gg_compile_id(ID, "F8_E4M3", 0, false, "").map(|mut k| {
-                    k.mvft_on = mvft_kind(crate::ggml::GgmlType::F32, integrated());
-                    k
-                });
-                self.gg.lock().unwrap().insert(ID, k);
-                k
-            }
-        }
+        self.native_gg_kernels(202, 202, "F8_E4M3", "")
+    }
+
+    /// A native format using the ggml kernels. Two variants of kernel 201 have different
+    /// compilation flags, so the packed format has its own cache key.
+    fn native_gg_kernels(&self, key: u32, id: u32, name: &str, defs: &str) -> Option<GgKernels> {
+        *self.gg.get(&key)?.get_or_init(|| {
+            let mut k = self.gg_compile_id(id, name, 0, false, defs)?;
+            k.mvft_on = mvft_kind(crate::ggml::GgmlType::F32, integrated());
+            Some(k)
+        })
     }
 
     /// Device copy of an FP8 E4M3 matrix: the bytes as stored and its block scales (f32;
@@ -4058,6 +4063,18 @@ fn write_kernel_cache(dir: &std::path::Path, name: &str, bytes: &[u8]) -> std::i
 #[cfg(test)]
 mod kernel_cache_tests {
     #[test]
+    fn gguf_compilers_are_bounded_by_cpus_and_headroom() {
+        use super::gg_compile_workers;
+        let room = Some(16 << 30);
+        assert_eq!(gg_compile_workers(0, 64, 1, room), 0);
+        assert_eq!(gg_compile_workers(8, 64, 1, room), 4);
+        assert_eq!(gg_compile_workers(4, 16, 8, room), 2);
+        assert_eq!(gg_compile_workers(4, 8, 8, room), 1);
+        assert_eq!(gg_compile_workers(4, 16, 1, Some(3 << 30)), 3);
+        assert_eq!(gg_compile_workers(4, 16, 1, None), 0);
+    }
+
+    #[test]
     fn split_compiles_get_a_separate_cache_entry() {
         use super::{module_name, nvrtc_threads};
         for value in ["", "bad", "-1", "0", "1"] {
@@ -4406,21 +4423,7 @@ impl CudaBackend {
     /// The kernels of [`Backend::matvec_packed`]: `K_OQ4`'s compiled with `PACKED_MXFP4`
     /// (`inkling_cuda.cu`), once.
     fn packed_kernels(&self) -> Option<GgKernels> {
-        const ID: u32 = 203;
-        let cached = self.gg.lock().unwrap().get(&ID).copied();
-        match cached {
-            Some(k) => k,
-            None => {
-                let k = self
-                    .gg_compile_id(201, "MXFP4-packed", 0, false, "#define PACKED_MXFP4 1\n")
-                    .map(|mut k| {
-                        k.mvft_on = mvft_kind(crate::ggml::GgmlType::F32, integrated());
-                        k
-                    });
-                self.gg.lock().unwrap().insert(ID, k);
-                k
-            }
-        }
+        self.native_gg_kernels(203, 201, "MXFP4-packed", "#define PACKED_MXFP4 1\n")
     }
 }
 
@@ -4988,6 +4991,54 @@ impl Backend for CudaBackend {
     fn wants(&self, n_out: usize, n_in: usize, t: usize) -> bool {
         let (min_t, min_flops) = matmul_floor();
         t >= min_t && n_out.is_multiple_of(TILE) && n_in.is_multiple_of(32) && 2.0 * (t * n_out * n_in) as f64 >= min_flops
+    }
+
+    fn prepare_gguf(&self, kinds: &mut dyn Iterator<Item = u32>) {
+        let requested = std::env::var("OXINFER_CUDA_PRECOMPILE")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        if requested < 2 {
+            return;
+        }
+        // Allow only one warmup at a time. A concurrent load can still use any modules it
+        // needs on demand, waiting only for its own format if that is compiling already.
+        static WARMUP: Mutex<()> = Mutex::new(());
+        let Ok(_guard) = WARMUP.try_lock() else { return };
+        let mut ids: Vec<_> = kinds
+            .filter(|id| self.gg.get(id).is_some_and(|cell| cell.get().is_none()))
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.len() < 2 {
+            return;
+        }
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let threads = std::env::var("OXINFER_NVRTC_THREADS")
+            .ok()
+            .and_then(|v| nvrtc_threads(&v, cpus))
+            .unwrap_or(1);
+        let workers = gg_compile_workers(requested, cpus, threads, crate::platform::memory_headroom()).min(ids.len());
+        if workers < 2 {
+            return;
+        }
+        let todo = Mutex::new(ids.into_iter().filter_map(crate::ggml::GgmlType::from_id));
+        let compile = || {
+            if self.bind() {
+                loop {
+                    let next = todo.lock().unwrap().next();
+                    let Some(kind) = next else { break };
+                    self.gg_kernels(kind);
+                }
+            }
+        };
+        std::thread::scope(|scope| {
+            for _ in 1..workers {
+                // If the system declines a thread the other workers still drain the queue.
+                let _ = std::thread::Builder::new().spawn_scoped(scope, compile);
+            }
+            compile();
+        });
     }
 
     fn upload(&self, w: &WeightRef, _n_out: usize, _n_in: usize) -> Option<DeviceWeight> {
@@ -5861,6 +5912,22 @@ mod tests {
             Err(e) if e.to_string().starts_with("libnvrtc") => None,
             Err(e) => panic!("{e}"),
         }
+    }
+
+    #[test]
+    fn ggml_concurrent_first_use_shares_a_module() {
+        let Some(be) = backend() else { return };
+        let start = std::sync::Barrier::new(4);
+        let load = || {
+            start.wait();
+            assert!(be.bind());
+            be.gg_kernels(crate::ggml::GgmlType::Q4_K).expect("Q4_K module").mv as usize
+        };
+        std::thread::scope(|s| {
+            let jobs: Vec<_> = (0..4).map(|_| s.spawn(load)).collect();
+            let functions: Vec<_> = jobs.into_iter().map(|j| j.join().unwrap()).collect();
+            assert!(functions.windows(2).all(|p| p[0] == p[1]));
+        });
     }
 
     fn rnd(seed: &mut u64) -> f32 {

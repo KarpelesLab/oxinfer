@@ -226,6 +226,9 @@ pub trait Backend: Send + Sync {
     /// Whether this backend should run a matmul of these dimensions. Dispatch has a fixed cost
     /// (~0.15 ms on Metal), so small ops and single-token decode stay on the CPU.
     fn wants(&self, n_out: usize, n_in: usize, t: usize) -> bool;
+    /// Optional hint for a newly opened GGUF checkpoint. The iterator yields the ggml IDs of
+    /// its quantized matrices. Backends may use the hint to compile kernels concurrently.
+    fn prepare_gguf(&self, _kinds: &mut dyn Iterator<Item = u32>) {}
     /// Prepares device-side state for a weight matrix (zero-copy where the API allows).
     fn upload(&self, w: &WeightRef, n_out: usize, n_in: usize) -> Option<DeviceWeight>;
     /// Runs a batch of matmuls over one shared input in a single submission. Returns false if

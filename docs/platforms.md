@@ -1565,6 +1565,21 @@ Measured on the same machine with the driver's cache disabled, one cold
 workers. The Q4_K and Q6_K modules took 12.1 and 9.2 s, down to 5.4 and 3.9 s.
 OmniCoder-9B gave the same token and log probability traces above.
 
+A mixed-format GGUF load can also compile independent formats concurrently.
+`OXINFER_CUDA_PRECOMPILE=4` starts up to four compilers when opening the file,
+before uploading weights. It allows one worker per GiB of host memory
+headroom, up to the CPU count divided by the NVRTC threads per compiler.
+The default compiles on demand. Either way, concurrent requests for the same
+format share one compilation. Preparing all matrix formats may include kernels
+the selected model configuration never uses.
+
+On that RTX 5080, one fresh process per setting loading
+Qwen3.8-27B-GSQ-RCO-IQ2_XS-mtp.gguf and processing 32 prompt and 64 greedy
+tokens took 153.0 s on demand and 66.3 s with four compilers. The main and chain
+modules were cached, all per-format modules were cold, the NVIDIA cache was off
+and each NVRTC compilation used its default thread count. Peak RSS rose from
+8837 to 9128 MiB. The tokens and top 20 log probabilities were byte-identical.
+
 Measured on an RTX 5080 (16 GB, compute capability 12.0) against a 64-core AVX-512 CPU, with a
 3,600-token prompt for the language models; "same" is the CPU path's result compared with `--device
 cuda`.

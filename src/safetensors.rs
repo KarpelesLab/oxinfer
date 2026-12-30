@@ -999,6 +999,14 @@ impl ModelFiles {
                     index.insert(n.clone(), i);
                 }
             }
+            if let Some(be) = crate::gpu::active() {
+                let mut kinds = shards
+                    .iter()
+                    .flat_map(|s| s.tensors.values())
+                    .filter(|t| t.shape.len() >= 2)
+                    .filter_map(|t| t.ggml);
+                be.prepare_gguf(&mut kinds);
+            }
             return Ok(Self {
                 shards,
                 index,
