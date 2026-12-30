@@ -102,6 +102,23 @@ pub enum Table<'a> {
     Lamq(Box<crate::lamq::LamqTable<'a>>),
 }
 
+/// A save-only load can borrow a float matrix and skip allocating
+/// the BF16 copy the writer will round and quantize in stripes.
+fn planned_float<'a>(files: &'a ModelFiles, name: &str, q: Quant) -> Result<Option<(GgmlType, &'a [u8])>> {
+    if !files.defer_quantization {
+        return Ok(None);
+    }
+    let Some(k) = q.kind() else { return Ok(None) };
+    let kind = match files.info(name).map(|t| t.dtype.as_str()) {
+        Some("F16") => GgmlType::F16,
+        Some("F32") => GgmlType::F32,
+        _ => return Ok(None),
+    };
+    let bytes = files.bytes(name)?;
+    files.mark_quant(name, k);
+    Ok(Some((kind, bytes)))
+}
+
 impl<'a> Table<'a> {
     /// A GGUF table's raw bytes (`rows` rows of `cols` elements of `kind`), borrowed for 'a.
     pub fn from_gguf(kind: GgmlType, bytes: &'a [u8], rows: usize, cols: usize) -> Result<Self> {
@@ -387,6 +404,9 @@ impl<'a> Table<'a> {
         if info.shape.iter().product::<usize>() != rows * cols {
             bail!("tensor {full} has shape {:?}, expected [{rows}, {cols}]", info.shape);
         }
+        if let Some((kind, bytes)) = planned_float(files, full, store_as)? {
+            return Table::from_gguf(kind, bytes, rows, cols);
+        }
         let w = files.bf16(full)?;
         // (The rows are read from this slice from now on: a float checkpoint's bf16 copy must
         // outlive the quantizing of a tied LM head from the same tensor.)
@@ -486,6 +506,9 @@ fn load_lin_stored<'a>(files: &'a ModelFiles, full: &str, n_out: usize, n_in: us
             return fp8_scaled(files, full, n_out, n_in);
         }
         return Ok(Lin::gguf(fp8_matrix(files, full, n_out, n_in)?));
+    }
+    if let Some((kind, bytes)) = planned_float(files, full, q)? {
+        return Lin::from_gguf(kind, bytes, n_out, n_in);
     }
     let w = files.bf16(full)?;
     if let Some(k) = q.kind() {
@@ -963,6 +986,15 @@ pub fn load_lin_experts<'a>(files: &'a ModelFiles, full: &str, n_exp: usize, n_o
     // taken as its `n_exp` parts.
     if info.shape != [n_exp, n_out, n_in] && info.shape != [n_exp * n_out, n_in] {
         bail!("tensor {full} has shape {:?}, expected [{n_exp}, {n_out}, {n_in}]", info.shape);
+    }
+    if let Some((kind, bytes)) = planned_float(files, full, q)? {
+        if n_exp == 0 || bytes.is_empty() || !bytes.len().is_multiple_of(n_exp) {
+            bail!("{full}: invalid float expert stack");
+        }
+        return bytes
+            .chunks_exact(bytes.len() / n_exp)
+            .map(|b| Lin::from_gguf(kind, b, n_out, n_in))
+            .collect();
     }
     let w = files.bf16(full)?;
     if let Some(k) = q.kind() {

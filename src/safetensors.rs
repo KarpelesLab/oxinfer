@@ -63,6 +63,20 @@ fn mlx_canonical(n: &str) -> String {
     n.to_string()
 }
 
+/// Float checkpoints pass through BF16 on load. Share the rounding
+/// step with the quantized writer, including unaligned input tensors.
+fn floats_to_bf16(data: &[u8], f32_values: bool, dst: &mut [u16]) {
+    if f32_values {
+        for (o, c) in dst.iter_mut().zip(data.as_chunks::<4>().0) {
+            *o = half::bf16::from_f32(f32::from_le_bytes(*c)).to_bits();
+        }
+    } else {
+        for (o, c) in dst.iter_mut().zip(data.as_chunks::<2>().0) {
+            *o = half::bf16::from_f32(half::f16::from_le_bytes(*c).to_f32()).to_bits();
+        }
+    }
+}
+
 /// Unpack MLX affine bytes straight into a matrix's BF16 storage. Large
 /// projections (especially the output head) split into independent groups
 /// of rows with no intermediate float matrix or per-row allocation.
@@ -960,7 +974,7 @@ pub struct ModelFiles {
     /// Tensors the model loader read, and the format it quantized each to (None: used as stored).
     /// `write_quantized` replays this to produce a pre-quantized checkpoint.
     touched: Mutex<BTreeMap<String, Option<QKind>>>,
-    /// Planning a BF16 conversion. The loader records the output
+    /// Planning a floating-point conversion. The loader records the output
     /// precision while borrowing the unconverted weights.
     pub(crate) defer_quantization: bool,
     /// How each tensor was used: (as a matmul weight, as a lookup table).
@@ -1019,13 +1033,14 @@ struct SaveScratch {
     // A scales tensor always follows its codes, sometimes in the next
     // shard. Keep only those scales, never another copy of the codes.
     scales: Vec<u8>,
+    rounded: Vec<u16>,
     mlx: mlx_save::Writer,
     blocks: Vec<u8>,
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 impl SaveScratch {
-    fn quantize(&mut self, f: &mut impl std::io::Write, data: &[u8], width: usize, kind: QKind) -> Result<()> {
+    fn quantize(&mut self, f: &mut impl std::io::Write, data: &[u8], dtype: &str, width: usize, kind: QKind) -> Result<()> {
         use crate::quant::{QBLOCK, quantize_bf16, quantize_q4};
         // Every block is independent. Split even a giant expert stack
         // into at most 8 MiB of BF16 per pass. Use complete rows when
@@ -1036,14 +1051,28 @@ impl SaveScratch {
         } else {
             QBLOCK
         };
-        let bytes = (VALUES / cols) * cols * 2;
-        if !data.len().is_multiple_of(2 * cols) {
-            bail!("invalid BF16 matrix size for quantization");
+        let size = match dtype {
+            "BF16" | "F16" => 2,
+            "F32" => 4,
+            _ => bail!("unsupported matrix type {dtype} for quantization"),
+        };
+        let bytes = (VALUES / cols) * cols * size;
+        if !data.len().is_multiple_of(size * cols) {
+            bail!("invalid {dtype} matrix size for quantization");
         }
         self.scales.clear();
         for b in data.chunks(bytes) {
             // A valid safetensors data offset need not be word aligned.
-            let w = words::<u16>(b);
+            let w = if dtype == "BF16" {
+                words::<u16>(b)
+            } else {
+                let n = b.len() / size;
+                if self.rounded.len() < n {
+                    self.rounded.resize(n, 0);
+                }
+                floats_to_bf16(b, dtype == "F32", &mut self.rounded[..n]);
+                std::borrow::Cow::Borrowed(&self.rounded[..n])
+            };
             let rows = w.len() / cols;
             match kind {
                 QKind::Q8 => {
@@ -1071,6 +1100,7 @@ impl Planned {
             "F16" => "F16",
             "I8" => "I8",
             "I64" => "I64",
+            "I32" => "I32",
             "U8" => "U8",
             "F8_E4M3" => "F8_E4M3",
             other => bail!("tensor {name}: dtype {other} not supported by the writer"),
@@ -1852,22 +1882,9 @@ impl ModelFiles {
                 // Read in place (a temporary copy from a host-kept shard): only the converted
                 // tensor is kept, not a second copy of the float32 bytes.
                 let b = sh.bytes_cow(name)?;
-                let v: PageVec<u16> = match info.dtype.as_str() {
-                    "F32" => {
-                        let mut v = PageVec::<u16>::zeroed(b.len() / 4);
-                        for (o, c) in v.iter_mut().zip(b.as_chunks::<4>().0) {
-                            *o = half::bf16::from_f32(f32::from_le_bytes(*c)).to_bits();
-                        }
-                        v
-                    }
-                    _ => {
-                        let mut v = PageVec::<u16>::zeroed(b.len() / 2);
-                        for (o, c) in v.iter_mut().zip(b.as_chunks::<2>().0) {
-                            *o = half::bf16::from_f32(half::f16::from_le_bytes(*c).to_f32()).to_bits();
-                        }
-                        v
-                    }
-                };
+                let f32_values = info.dtype == "F32";
+                let mut v = PageVec::<u16>::zeroed(b.len() / if f32_values { 4 } else { 2 });
+                floats_to_bf16(&b, f32_values, &mut v);
                 cache.insert(name.to_string(), v);
             } else {
                 // Handed out before and not given back since: whoever has that slice may
@@ -2278,7 +2295,7 @@ impl ModelFiles {
     }
 
     /// Validates the requested model layout and records its tensors for
-    /// `write_quantized`. Inside `load`, native BF16 matrices
+    /// `write_quantized`. Inside `load`, native float matrices
     /// marked for Q4/Q8 conversion remain borrowed. Do not run inference
     /// inside this closure. The temporary model cannot escape it.
     ///
@@ -2319,8 +2336,11 @@ impl ModelFiles {
                     dst.push(Planned::copy(name, &info)?);
                 }
                 Some(k) => {
-                    if info.dtype != "BF16" {
-                        bail!("tensor {name}: only BF16 tensors can be quantized (is {})", info.dtype);
+                    if !matches!(info.dtype.as_str(), "BF16" | "F16" | "F32") || info.mlx.is_some() {
+                        bail!(
+                            "tensor {name}: expected a BF16, F16 or F32 tensor for quantization (is {})",
+                            info.dtype
+                        );
                     }
                     let n_out = info.shape[0];
                     let n_in: usize = info.shape[1..].iter().product();
@@ -2554,8 +2574,9 @@ impl ModelFiles {
                         f.write_all(&scratch.scales)?;
                         scratch.scales.clear();
                     } else {
-                        let width = *self.info(name).unwrap().shape.last().context("expected a matrix")?;
-                        scratch.quantize(&mut f, self.raw(name)?, width, *k)?;
+                        let t = self.info(name).unwrap();
+                        let width = *t.shape.last().context("expected a matrix")?;
+                        scratch.quantize(&mut f, self.raw(name)?, &t.dtype, width, *k)?;
                     }
                 }
             }
@@ -2704,6 +2725,64 @@ mod tests {
     }
 
     #[test]
+    fn float_save_plans_borrow_tables_linears_and_stacked_experts() {
+        use crate::model::{Quant, Table, load_lin, load_lin_experts};
+        for dtype in ["F16", "F32"] {
+            let dir = crate::testdir::path(&format!("save-{dtype}"));
+            let out = dir.join("out");
+            std::fs::create_dir_all(&out).unwrap();
+            let input: Vec<_> = (0..6 * 128).map(|i| ((i * 101 % 73) as f32 - 36.5) / 41.7).collect();
+            let (bytes, rounded): (Vec<u8>, Vec<u16>) = if dtype == "F32" {
+                (
+                    as_bytes(&input).to_vec(),
+                    input.iter().map(|&x| half::bf16::from_f32(x).to_bits()).collect(),
+                )
+            } else {
+                let f: Vec<_> = input.iter().map(|&x| half::f16::from_f32(x)).collect();
+                (
+                    as_bytes(&f).to_vec(),
+                    f.iter().map(|x| half::bf16::from_f32(x.to_f32()).to_bits()).collect(),
+                )
+            };
+            let n = bytes.len();
+            let header = serde_json::json!({
+                "head":{"dtype":dtype,"shape":[6,128],"data_offsets":[0,n]},
+                "table":{"dtype":dtype,"shape":[6,128],"data_offsets":[n,n*2]},
+                "experts":{"dtype":dtype,"shape":[2,3,128],"data_offsets":[n*2,n*3]},
+            });
+            let mut h = serde_json::to_vec(&header).unwrap();
+            h.resize(h.len().next_multiple_of(8), b' ');
+            let mut data = (h.len() as u64).to_le_bytes().to_vec();
+            data.extend(h);
+            data.extend(bytes.repeat(3));
+            std::fs::write(dir.join("model.safetensors"), data).unwrap();
+            let files = ModelFiles::open(&dir, false)
+                .unwrap()
+                .plan_quantized(|f| {
+                    load_lin(f, "head", 6, 128, Quant::Q8)?;
+                    Table::load(f, "table", 6, 128, Quant::Q4)?;
+                    load_lin_experts(f, "experts", 2, 3, 128, Quant::Q4)?;
+                    assert!(f.dequantized.lock().unwrap().is_empty());
+                    Ok(())
+                })
+                .unwrap();
+            assert!(!files.defer_quantization);
+            files.write_quantized(&out, &[("oxinfer_quant", "q4")]).unwrap();
+            let saved = ModelFiles::open(&out, false).unwrap();
+            let head = quantize_bf16(&rounded, 6, 128);
+            assert_eq!(saved.bytes("head.q8").unwrap(), as_bytes(&head.q));
+            assert_eq!(saved.bytes("head.q8s").unwrap(), as_bytes(&head.scales));
+            let q4 = quantize_q4(&rounded, 6, 128);
+            for name in ["table", "experts"] {
+                assert_eq!(saved.bytes(&format!("{name}.q4")).unwrap(), &q4.q[..]);
+                assert_eq!(saved.bytes(&format!("{name}.q4s")).unwrap(), as_bytes(&q4.scales));
+            }
+            drop((files, saved));
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
+
+    #[test]
     fn saved_stripes_match_complete_matrices_at_odd_offsets() {
         let (n, m) = (1563, 2688);
         let w: Vec<_> = (0..n * m)
@@ -2713,16 +2792,16 @@ mod tests {
         data.extend_from_slice(as_bytes(&w));
         let mut scratch = SaveScratch::default();
         let mut out = Vec::new();
-        scratch.quantize(&mut out, &data[1..], m, QKind::Q8).unwrap();
+        scratch.quantize(&mut out, &data[1..], "BF16", m, QKind::Q8).unwrap();
         let expected = quantize_bf16(&w, n, m);
         assert!(out == as_bytes(&expected.q));
         assert!(scratch.scales == as_bytes(&expected.scales));
         out.clear();
-        scratch.quantize(&mut out, &data[1..], m, QKind::Q4).unwrap();
+        scratch.quantize(&mut out, &data[1..], "BF16", m, QKind::Q4).unwrap();
         let expected = quantize_q4(&w, n, m);
         assert!(out == expected.q[..]);
         assert!(scratch.scales == as_bytes(&expected.scales));
-        assert!(scratch.quantize(&mut out, &data[2..], m, QKind::Q4).is_err());
+        assert!(scratch.quantize(&mut out, &data[2..], "BF16", m, QKind::Q4).is_err());
     }
 
     #[test]

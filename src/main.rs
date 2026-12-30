@@ -4828,7 +4828,7 @@ fn run_inkling(mut args: Args) -> Result<()> {
 
 /// Nemotron-H (`nemotron_h`), and the language model of a NeMo speech LM as a text model (see
 /// `oxinfer::nemotron`; `--transcribe` runs its audio side).
-// The BF16 save path records which tensors the loader needs. Leave
+// The save path records which tensors the loader needs. Leave
 // prepacked formats and adapter-specific loads to their own handlers.
 fn can_plan_save(args: &Args, files: &safetensors::ModelFiles) -> bool {
     args.quant != Quant::Bf16
@@ -4842,7 +4842,7 @@ fn can_plan_save(args: &Args, files: &safetensors::ModelFiles) -> bool {
         && files.names().all(|n| {
             files
                 .info(n)
-                .is_some_and(|i| matches!(i.dtype.as_str(), "BF16" | "F32" | "I64" | "I32"))
+                .is_some_and(|i| matches!(i.dtype.as_str(), "BF16" | "F16" | "F32" | "I64" | "I32"))
         })
 }
 
