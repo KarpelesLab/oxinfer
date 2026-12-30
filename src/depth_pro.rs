@@ -243,7 +243,7 @@ impl DepthMap {
 // Layers.
 
 /// A linear layer with its bias, f32 weights.
-struct Dense {
+pub(crate) struct Dense {
     w: Lin<'static>,
     b: Option<Vec<f32>>,
     n_out: usize,
@@ -251,7 +251,7 @@ struct Dense {
 }
 
 impl Dense {
-    fn new(w: &[f32], b: Option<Vec<f32>>, n_out: usize, n_in: usize) -> Result<Self> {
+    pub(crate) fn new(w: &[f32], b: Option<Vec<f32>>, n_out: usize, n_in: usize) -> Result<Self> {
         if w.len() != n_out * n_in {
             bail!("weight of {} values, expected {n_out} x {n_in}", w.len());
         }
@@ -264,7 +264,7 @@ impl Dense {
         })
     }
 
-    fn load(t: &Tensors, p: &str, bias: bool) -> Result<Self> {
+    pub(crate) fn load(t: &Tensors, p: &str, bias: bool) -> Result<Self> {
         let shape = t.shape(&format!("{p}.weight"))?;
         let (n_out, n_in) = match shape.as_slice() {
             [o, i] | [o, i, 1, 1] => (*o, *i),
@@ -292,7 +292,7 @@ impl Dense {
         Ok(())
     }
 
-    fn fwd(&self, x: &[f32], t: usize) -> Vec<f32> {
+    pub(crate) fn fwd(&self, x: &[f32], t: usize) -> Vec<f32> {
         let mut y = vec![0f32; t * self.n_out];
         if t == 0 {
             return y;
@@ -312,7 +312,7 @@ impl Dense {
     }
 }
 
-struct Norm {
+pub(crate) struct Norm {
     w: Vec<f32>,
     b: Vec<f32>,
     eps: f32,
@@ -320,7 +320,7 @@ struct Norm {
 
 impl Norm {
     /// A LayerNorm over `dim` channels.
-    fn load(t: &Tensors, p: &str, eps: f32, dim: usize) -> Result<Self> {
+    pub(crate) fn load(t: &Tensors, p: &str, eps: f32, dim: usize) -> Result<Self> {
         let (w, b) = (t.f32(&format!("{p}.weight"))?, t.f32(&format!("{p}.bias"))?);
         if dim == 0 || w.len() != dim || b.len() != dim {
             bail!("{p}: a norm of {} weights and {} biases, expected {dim}", w.len(), b.len());
@@ -328,7 +328,7 @@ impl Norm {
         Ok(Self { w, b, eps })
     }
 
-    fn fwd(&self, x: &[f32]) -> Vec<f32> {
+    pub(crate) fn fwd(&self, x: &[f32]) -> Vec<f32> {
         let c = self.w.len();
         let mut y = x.to_vec();
         let rows = (8192 / c).max(1);
@@ -373,14 +373,14 @@ fn add_into(a: &mut [f32], b: &[f32]) {
 
 /// A transposed convolution whose stride equals its kernel (no overlap): a matmul from each
 /// input pixel to its `k x k` output block. Weights `[cin, cout, k, k]`.
-struct Deconv {
+pub(crate) struct Deconv {
     lin: Dense,
     k: usize,
     cout: usize,
 }
 
 impl Deconv {
-    fn load(t: &Tensors, p: &str) -> Result<Self> {
+    pub(crate) fn load(t: &Tensors, p: &str) -> Result<Self> {
         let shape = t.shape(&format!("{p}.weight"))?;
         let [cin, cout, kh, kw] = shape[..] else {
             bail!("{p}.weight: expected a 4-D kernel, got {shape:?}")
@@ -415,7 +415,7 @@ impl Deconv {
     }
 
     /// `x` `[h*w, cin]` -> `[(k h) * (k w), cout]`.
-    fn fwd(&self, x: &[f32], h: usize, w: usize) -> (Vec<f32>, usize, usize) {
+    pub(crate) fn fwd(&self, x: &[f32], h: usize, w: usize) -> (Vec<f32>, usize, usize) {
         let (k, c) = (self.k, self.cout);
         let y = self.lin.fwd(x, h * w);
         let (oh, ow) = (h * k, w * k);
@@ -455,7 +455,7 @@ enum Mlp {
     SwiGlu(Box<Dense>, Box<Dense>, Box<Dense>),
 }
 
-struct VitBlock {
+pub(crate) struct VitBlock {
     norm1: Norm,
     qkv: Dense,
     proj: Dense,
@@ -467,7 +467,7 @@ struct VitBlock {
 
 impl VitBlock {
     /// A block of width `dim` (every layer's size checked against it: the passes slice by it).
-    fn load(t: &Tensors, p: &str, eps: f32, dim: usize) -> Result<Self> {
+    pub(crate) fn load(t: &Tensors, p: &str, eps: f32, dim: usize) -> Result<Self> {
         let g = |n: &str| -> Result<Option<Vec<f32>>> {
             let k = format!("{p}.{n}");
             let v = if t.has(&k) { Some(t.f32(&k)?) } else { None };
@@ -517,7 +517,7 @@ impl VitBlock {
     }
 
     /// One block over `x` (`[n, dim]`), rotary positions `rope` on the tokens from `prefix` on.
-    fn fwd(&self, x: &mut [f32], n: usize, heads: usize, prefix: usize, rope: Option<&Rope>) {
+    pub(crate) fn fwd(&self, x: &mut [f32], n: usize, heads: usize, prefix: usize, rope: Option<&Rope>) {
         let dim = self.norm1.w.len();
         let (q, k, v) = self.qkv(x, n, heads, prefix, rope);
         let o = crate::sd::ops::attention(&q, &k, &v, n, n, heads, dim / heads, false);
@@ -592,7 +592,7 @@ fn scale_rows(x: &mut [f32], g: &[f32]) {
 
 /// DINOv3's 2D rotary positions of a `gh x gw` grid (`RotaryEmbeddingDinoV3`, temperature 100,
 /// coordinates 0.5-centred, normalized by the longer side, in [-1, 1]; halves rotated).
-struct Rope {
+pub(crate) struct Rope {
     /// Per patch, `head_dim / 2` angles (16 along y, then 16 along x for 64 dimensions).
     sin: Vec<f32>,
     cos: Vec<f32>,

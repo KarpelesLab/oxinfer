@@ -204,8 +204,7 @@ fn cubic_coefficients(t: f32) -> [f32; 4] {
 }
 
 /// The taps of one output axis: `(first source index - 1, coefficients)`.
-fn cubic_taps(src: usize, dst: usize) -> Vec<(isize, [f32; 4])> {
-    let scale = src as f32 / dst as f32;
+fn cubic_taps(scale: f32, dst: usize) -> Vec<(isize, [f32; 4])> {
     (0..dst)
         .map(|i| {
             let real = scale * (i as f32 + 0.5) - 0.5;
@@ -219,8 +218,14 @@ fn cubic_taps(src: usize, dst: usize) -> Vec<(isize, [f32; 4])> {
 /// image `[h * w, c]`: no antialiasing, source indices clamped to the image, rows interpolated
 /// along x first and then along y, in float32. Values can leave the input's range.
 pub fn resize_bicubic(x: &[f32], h: usize, w: usize, c: usize, th: usize, tw: usize) -> Vec<f32> {
+    resize_bicubic_scaled(x, h, w, c, th, tw, (h as f32 / th as f32, w as f32 / tw as f32))
+}
+
+/// Explicit inverse scale factors for PyTorch's `scale_factor` path. These can differ
+/// from input/output sizes when the latter were rounded, e.g. DINOv2 positions.
+pub(crate) fn resize_bicubic_scaled(x: &[f32], h: usize, w: usize, c: usize, th: usize, tw: usize, inv: (f32, f32)) -> Vec<f32> {
     assert_eq!(x.len(), h * w * c, "image size");
-    let (tx, ty) = (cubic_taps(w, tw), cubic_taps(h, th));
+    let (tx, ty) = (cubic_taps(inv.1, tw), cubic_taps(inv.0, th));
     let at = |i: isize, n: usize| i.clamp(0, n as isize - 1) as usize;
     let mut rows = vec![0f32; h * tw * c];
     crate::kernels::for_chunks(&mut rows, tw * c, h * tw > 4096, |y, out| {

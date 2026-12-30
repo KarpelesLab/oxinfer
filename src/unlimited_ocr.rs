@@ -424,7 +424,7 @@ fn cubic(x: f32) -> f32 {
 
 /// `F.interpolate(mode="bicubic", antialias=True, align_corners=False)` of a square grid
 /// `[s, s, c]` to `[t, t, c]`.
-fn interp_bicubic_aa(src: &[f32], s: usize, t: usize, c: usize) -> Vec<f32> {
+pub(crate) fn interp_bicubic_aa(src: &[f32], s: usize, t: usize, c: usize) -> Vec<f32> {
     let scale = s as f32 / t as f32;
     let (support, inv) = if scale >= 1.0 { (2.0 * scale, 1.0 / scale) } else { (2.0, 1.0) };
     // Per output index: the first input index and the normalized weights.
