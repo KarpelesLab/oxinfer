@@ -1094,6 +1094,9 @@ cargo run --profile ci --no-default-features --features gpu --example mistral5_c
 
 #### A 262,144-token prompt
 
+See [combined prompt and decode measurements](#combined-prompt-and-decode-measurements)
+for the later run with 1,024-token chunks.
+
 With the same text and `--chunk 512`, Nano read 262,144 tokens
 in 965.7 seconds (271.4 tok/s), including writing 3 GiB of hidden rows.
 The final 32,768 tokens averaged about 237 tok/s from the chunk timings.
@@ -1271,6 +1274,59 @@ original kernel. With the updated expert sweep, a 4,032-token prompt
 read in 960-token chunks went from 416.8 to 456.3 tok/s (medians of
 three runs on Nano as stored). The saved results matched at 65, 129,
 192, 960 and 4,032 tokens, including padded and complete final tiles.
+
+#### Combined prompt and decode measurements
+
+On a DGX Spark (GB10, 20 CPU threads), Nano read prompts 47–51% faster
+after the CUDA changes and the four-tap convolution optimization. At
+65,536 tokens the first output arrived 63.8 seconds sooner.
+
+The baseline was `637864b0`. Both builds ran `mistral5_check --long`
+with Nano's original weights, the `ci` profile, warm files and previously
+compiled kernels. The input repeated `tools/bench/corpus.txt` with an
+extra newline between copies as in the command above. Timing started
+after model loading and tokenization. The test saved every hidden row,
+generated 16 greedy steps, rewound and replayed the steps. Time to first
+token includes writing the hidden rows and computing the output head.
+
+Prompt and decode rates are tokens/s. Each 4,096-token row shows medians
+over three pairs in alternating order. The longer prompts show the first
+pair at each length.
+
+| Prompt tokens | Chunk | Prompt before → after | First token, seconds | Decode before → after | Session MiB |
+|---:|---:|---:|---:|---:|---:|
+| 4,096 | 512 | 311.7 → 459.0 | 13.24 → 9.02 | 18.1 → 18.3 | 125.2 |
+| 16,384 | 512 | 316.6 → 470.9 | 51.84 → 34.89 | 17.7 → 18.1 | 405.2 |
+| 4,096 | 1,024 | 344.0 → 516.2 | 12.01 → 8.03 | 18.3 → 18.6 | 125.2 |
+| 16,384 | 1,024 | 353.3 → 531.1 | 46.48 → 30.95 | 17.8 → 17.4 | 355.2 |
+| 65,536 | 1,024 | 348.4 → 527.2 | 188.23 → 124.42 | 17.2 → 17.6 | 1,620.2 |
+
+At 4,096 tokens with `--chunk 1024` the median time per routed expert
+block fell from 50.14 to 31.47 ms. Recurrent blocks fell from 27.98 to
+18.26 ms and attention blocks from 29.41 to 23.55 ms. The measurements
+include their projections.
+
+A third build (`da2cdaa3`) included the shared routing and indexer
+changes. All three builds matched byte for byte on hidden rows, final
+indexer selections and logits within each table row. Session memory
+stayed the same across builds. The 16-step replay always restored all
+4,194,304 logits exactly.
+
+At 65,536 tokens, `da2cdaa3` read the prompt at 526.4 and 536.4 tok/s
+and decoded at 14.0 and 17.3 tok/s. The two runs with just the CUDA
+and convolution changes read the prompt at 527.2 and 524.8 tok/s
+and decoded at 17.6 and 17.5 tok/s. The second comparison ran in
+reverse order. These short samples show no consistent decode gain.
+
+A separate run with the CUDA and convolution changes used 262,144
+prompt tokens and `--chunk 1024`. Nano read the prompt in 562.3 seconds
+(466.2 tok/s), including writing 3 GiB of hidden rows. The last 32,768
+tokens averaged 406.0 tok/s. The session used 6,120.2 MiB before decode,
+and 47.9 GB of expert weights stayed locked throughout prefill. The
+first 16 steps ran at 12.7 tok/s and replayed at 15.0 tok/s with every
+logit unchanged. Every saved hidden value and logit was finite. The
+first 65,536 hidden rows matched the shorter baseline byte for byte.
+Only this build ran at the full 262,144 tokens with this chunk size.
 
 #### Quantizing the trunk
 
