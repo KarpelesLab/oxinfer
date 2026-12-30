@@ -134,14 +134,35 @@ CUDA applies the adapter to the original input. Other updates stay on the
 host. Set `OXINFER_LAMQ_GPU_DENSE=0` for the CPU dense path or
 `OXINFER_LAMQ_GPU_PROMPT=0` to disable both packed GPU prompt paths.
 
-## CPU table products on x86-64 (December 30)
+## CPU table products on x86-64
 
-With AVX-512F and a width divisible by 32, the CPU looks up packed weights in
-registers. Two to eight tokens share the same decoded values and each keeps
-eight running sums in the original order. This saves a temporary float row
-and a separate dot product per token. LM4, LM5, LM6 and LM8 also use this
-path for one token. A single token on an RTR matrix keeps the scalar table
-lookup, which was faster in the one-token test.
+### AVX2 trellis lookup and larger expert batches (December 31)
+
+A trellis row now uses a separate kernel for each code width. It extracts
+eight 12-bit indices with constant shifts, reads the table with independent
+loads and multiplies by eight inputs at a time with AVX2. This applies to
+one-token and batched passes. When a routed expert receives more than eight
+tokens, the CPU processes them in groups and reuses its packed weights from
+cache. The same grouping applies to the AVX-512F Lloyd-Max kernels. A tail
+of one token keeps the prompt's reduction order.
+
+On the 10.6 GB split pack with the stock router and a 256 MiB host cache,
+the median prompt rate rose from 41.4 to 46.0 tokens/s and decoding from
+6.5 to 7.7 tokens/s. The two builds ran in A/B/B/A order on a shared
+Threadripper 9970X, with 12 threads on CPUs 16–27. Each CLI run used the
+first 495 bytes of `tools/bench/corpus.txt` as a raw prompt (119 tokens)
+and generated 24 greedy tokens with prompt caching and lookup drafting
+disabled. In a separate comparison, the logits for every position of the
+first 170 bytes and eight greedy steps matched byte for byte.
+
+### Earlier AVX-512F measurements (December 30)
+
+The first AVX-512F implementation handled widths divisible by 32. Two to
+eight tokens shared the same decoded values and each kept eight running
+sums in the original order. This saved a temporary float row and a separate
+dot product per token. LM4, LM5, LM6 and LM8 also used this path for one
+token. A single token on an RTR matrix kept the scalar table lookup, which
+was faster than a vector gather in the one-token test.
 
 The table gives **nanoseconds per 256 weights per token** before and after
 the change. A one-thread kernel test alternated seven passes per version on
