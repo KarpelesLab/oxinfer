@@ -24,8 +24,9 @@
 //! layer norm with the modulation, QK RMS norm with RoPE, GELU, the single blocks'
 //! `[attention | MLP]` rows, the gated residuals.
 //!
+//! A fixed LoRA on any projection adds two GEMMs, keeping the intermediate rows on device.
 //! Declined (the caller runs its per-operation path, after one line saying why): a layer without
-//! a device copy (VRAM short, a format without kernels), LoRA side paths, rotated weights, heads
+//! a device copy (VRAM short, a format without kernels), dynamic LoRA gains, rotated weights, heads
 //! that are not 128 wide, an activation of 32768 or more (the halves' range), not enough device
 //! memory for the activations; and without a line `gpu::exact` and `OXINFER_GPU_CHECK`.
 //!
@@ -140,6 +141,9 @@ enum B {
     KpL,
     VpL,
     Vs,
+    /// Low-rank rows between a LoRA's down and up projections, and their half inputs.
+    Low,
+    LowH,
     Fix,
     Flag,
     Out,
@@ -196,6 +200,10 @@ struct L {
     n_out: u32,
     n_in: u32,
     bias: usize,
+    /// Index in the pass's low-rank pairs, if any.
+    side: Option<usize>,
+    /// The up projection of a side path adds into the base layer's output.
+    add: bool,
 }
 
 /// The floats a pass uploads in one copy.
@@ -204,6 +212,7 @@ struct Consts {
     v: Vec<f32>,
     /// The widest layer without a bias (a run of zeros stands in).
     zeros: usize,
+    sides: Vec<(L, L)>,
 }
 
 impl Consts {
@@ -342,7 +351,14 @@ impl CudaFlux {
 
     /// The layer as the GEMM kernels take it; its bias goes into `c`.
     fn lin(&self, l: &Lin, c: &mut Consts) -> Option<L> {
-        if l.side.is_some() || l.rot.is_some() || !l.n_in.is_multiple_of(32) {
+        if l.side.is_some() {
+            return None;
+        }
+        self.base_lin(l, c)
+    }
+
+    fn base_lin(&self, l: &Lin, c: &mut Consts) -> Option<L> {
+        if l.rot.is_some() || !l.n_in.is_multiple_of(32) || !l.side_gains.is_empty() {
             return None;
         }
         let (k, w) = weight_kernels(self.be, &l.w, l.dev, l.n_out, l.n_in)?;
@@ -360,10 +376,33 @@ impl CudaFlux {
             n_out: l.n_out as u32,
             n_in: l.n_in as u32,
             bias,
+            side: None,
+            add: false,
         })
     }
 
-    /// Queues `y[rows][n_out] = x[rows][n_in] W^T`: `x` as input rows `xs` values apart (f32 with
+    fn flux_lin(&self, l: &Lin, c: &mut Consts) -> Option<L> {
+        let mut base = self.base_lin(l, c)?;
+        if let Some((down, up)) = &l.side {
+            if down.n_in != l.n_in
+                || up.n_out != l.n_out
+                || down.n_out == 0
+                || down.n_out != up.n_in
+                || down.bias.is_some()
+                || up.bias.is_some()
+            {
+                return None;
+            }
+            let down = self.lin(down, c)?;
+            let mut up = self.lin(up, c)?;
+            up.add = true;
+            base.side = Some(c.sides.len());
+            c.sides.push((down, up));
+        }
+        Some(base)
+    }
+
+    /// Queues `y[rows][n_out] (+)= x[rows][n_in] W^T`: `x` as input rows `xs` values apart (f32 with
     /// `split`: the split GEMM; else f16: the fast one), rows of
     /// `y` `ys` floats apart.
     #[allow(clippy::too_many_arguments)]
@@ -380,6 +419,7 @@ impl CudaFlux {
                 rows,
                 xs: xs as u32,
                 ys: ys as u32,
+                mode: l.add as u32,
                 ..GemmP::default()
             };
             return be.gemm_gg_p(l.k, l.w, p);
@@ -392,7 +432,7 @@ impl CudaFlux {
             rows,
             xs: xs as u32,
             ys: ys as u32,
-            mode: 0,
+            mode: l.add as u32,
         };
         let (w, fix) = (l.w, self.at(B::Fix));
         if let Some((f, g, threads, bm, bn, shm)) = super::gemmh_stream_k(&l.k, l.n_out, rows, l.n_in, w.rb) {
@@ -458,7 +498,7 @@ impl CudaFlux {
         let (cos, sin) = (c.push(inp.cos), c.push(inp.sin));
         let mask = inp.mask.map(|k| c.push(k));
         let no = "a layer has no device kernels (its format, a LoRA or a rotation)".to_string();
-        let lin = |l: &Lin, c: &mut Consts| self.lin(l, c).ok_or_else(|| no.clone());
+        let lin = |l: &Lin, c: &mut Consts| self.flux_lin(l, c).ok_or_else(|| no.clone());
         let x_emb = lin(&m.x_emb, &mut c)?;
         let c_emb = match ctx_emb {
             Some(l) => Some(lin(l, &mut c)?),
@@ -539,6 +579,7 @@ impl CudaFlux {
         let xw = (d + dm).max(cin).max(cj);
         let plane = heads * nt * (hd / 2) * 4;
         let vplane = heads * hd * (nk / 2) * 4;
+        let low = nt * c.sides.iter().map(|(dn, _)| dn.n_out as usize).max().unwrap_or(0);
         let need = [
             (B::Const, c.v.len() * 4),
             (B::Img, ni * cin * 4),
@@ -558,6 +599,8 @@ impl CudaFlux {
             (B::KpL, if planes == 2 { plane } else { 0 }),
             (B::VpL, if planes == 2 { vplane } else { 0 }),
             (B::Vs, heads * 4),
+            (B::Low, low * 4),
+            (B::LowH, if split { 0 } else { low * 2 }),
             (B::Fix, super::gemmh_fix_floats() * 4),
             (B::Flag, 4),
             (B::Out, inp.n_out * co * 4),
@@ -599,7 +642,6 @@ impl CudaFlux {
         let (h, xh, y) = (at(B::H), at(B::Xh), at(B::Y));
         let row = |r: usize, w: usize| (r * w * 4) as u64;
         let hrow = |r: usize, w: usize| (r * w * esz) as u64;
-        let gemm = |l: &L, x: u64, xs: usize, rows: usize, y: u64, ys: usize| self.gemm(l, split, x, xs, rows, y, ys);
         let ew = |n: usize| (n.div_ceil(256)) as u32;
         // rows of floats -> f16 rows
         let half = |x: u64, xs: usize, n: usize, rows: usize, to: u64, hs: usize| {
@@ -609,6 +651,21 @@ impl CudaFlux {
                 256,
                 &mut args![x, xs as u64, n as u32, to, hs as u64, flag],
             )
+        };
+        let gemm = |l: &L, x: u64, xs: usize, rows: usize, y: u64, ys: usize| {
+            if !self.gemm(l, split, x, xs, rows, y, ys) {
+                return false;
+            }
+            let Some(i) = l.side else { return true };
+            let (down, up) = &c.sides[i];
+            let rank = down.n_out as usize;
+            // Keep the same input strides as the main GEMM (single blocks concatenate
+            // attention and MLP). Check the low-rank activations' range in both modes.
+            let u = at(B::Low);
+            let uh = if split { u } else { at(B::LowH) };
+            self.gemm(down, split, x, xs, rows, u, rank)
+                && half(u, rank, rank, rows, uh, rank)
+                && self.gemm(up, split, uh, rank, rows, y, ys)
         };
         let add_bias = |yy: u64, ys: usize, b: u64, n: usize, rows: usize| {
             be.launch(f.add_bias, (ew(n), rows as u32), 256, &mut args![yy, ys as u64, b, n as u32])

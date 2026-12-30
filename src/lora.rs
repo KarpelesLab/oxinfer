@@ -5,8 +5,8 @@
 //! pre-quantized, MLX, GGUF), so one loaded model serves the base model (switch off: the code path
 //! is exactly the one without an adapter, bit for bit) and the adapted one (switch on).
 //!
-//! The low-rank products are tiny next to the base matmuls (rank 16 against thousands of rows),
-//! so they always run on the CPU, in f32, after the base matmul (CPU or GPU) has filled `y`.
+//! The host path runs the low-rank products in f32 after the base matmul (CPU or GPU)
+//! has filled `y`. Whole-pass device plans can keep supported adapters on the accelerator.
 //!
 //! Keys are PEFT's: `base_model.model.<module path>.lora_A.weight` (`[r, in]`) and `.lora_B.weight`
 //! (`[out, r]`). Module paths are matched from `layers.N.` on (the `model.` / `model.language_model.`
@@ -81,6 +81,8 @@ pub struct LoraDelta {
     gain: Arc<AtomicU32>,
     /// The update of the next adapter on the same layer.
     next: Option<Box<LoraDelta>>,
+    /// Cached only by diffusion passes that can keep the low-rank products on the device.
+    bf16_pair: std::sync::OnceLock<Option<Box<[crate::model::Lin<'static>; 2]>>>,
 }
 
 /// The strength one update is applied with, read at run time (GPU plans copy it to the device
@@ -157,6 +159,7 @@ impl LoraDelta {
             active: Arc::new(AtomicBool::new(true)),
             gain: unit_gain(),
             next: None,
+            bf16_pair: Default::default(),
         }
     }
 
@@ -214,6 +217,35 @@ impl LoraDelta {
         (&self.a, &self.bt, self.r)
     }
 
+    /// A fixed-strength update as two ordinary matrix weights for whole-pass GPU plans.
+    /// Keep the host's f32 path if either matrix (including any baked-in scale) would be
+    /// rounded. Pad the inner dimension with zeros to the Metal GEMM tile width.
+    pub(crate) fn bf16_pair(&self) -> Option<(&[crate::model::Lin<'static>; 2], usize)> {
+        use crate::model::Lin;
+        use crate::quant::PageVec;
+        if self.strength() != 1.0 || self.next.is_some() || self.r == 0 {
+            return None;
+        }
+        let rank = self.r.next_multiple_of(64);
+        let pair = self.bf16_pair.get_or_init(|| {
+            if self.a.iter().chain(&self.bt).any(|v| !v.is_finite() || v.to_bits() as u16 != 0) {
+                return None;
+            }
+            let mut down = PageVec::<u16>::zeroed(rank * self.n_in);
+            for (y, &v) in down.iter_mut().zip(&self.a) {
+                *y = (v.to_bits() >> 16) as u16;
+            }
+            let mut up = PageVec::<u16>::zeroed(self.n_out * rank);
+            for (o, row) in up.chunks_exact_mut(rank).enumerate() {
+                for (k, y) in row[..self.r].iter_mut().enumerate() {
+                    *y = (self.bt[k * self.n_out + o].to_bits() >> 16) as u16;
+                }
+            }
+            Some(Box::new([Lin::bf16_owned(down), Lin::bf16_owned(up)]))
+        });
+        Some((pair.as_deref()?, rank))
+    }
+
     /// Chains `d` after this update (and those already chained).
     pub(crate) fn push(&mut self, d: Box<LoraDelta>) {
         match &mut self.next {
@@ -222,9 +254,14 @@ impl LoraDelta {
         }
     }
 
-    /// Parameter bytes held (f32), chained updates included.
+    /// Parameter bytes held, including cached bf16 factors and chained updates.
     pub fn bytes(&self) -> usize {
-        (self.a.len() + self.bt.len()) * 4 + self.next.as_ref().map_or(0, |n| n.bytes())
+        let cached = self
+            .bf16_pair
+            .get()
+            .and_then(Option::as_deref)
+            .map_or(0, |[a, b]| a.bytes() + b.bytes());
+        (self.a.len() + self.bt.len()) * 4 + cached + self.next.as_ref().map_or(0, |n| n.bytes())
     }
 
     /// The layer's shape, `(n_out, n_in)`.
@@ -1391,6 +1428,7 @@ impl LoraAdapter {
             active: self.active.clone(),
             gain: self.gain.clone(),
             next: None,
+            bf16_pair: Default::default(),
         })
     }
 
@@ -2252,6 +2290,33 @@ mod tests {
     }
 
     #[test]
+    fn fixed_bf16_pair_preserves_scale_and_padding() {
+        let a = [1.0, 2.0, -0.5, 0.25, 3.0, -2.0];
+        let b = [0.25, -1.5, 0.5, 1.0];
+        let delta = LoraDelta::fixed(a.to_vec(), &b, 2, 3, 2);
+        let ([down, up], rank) = delta.bf16_pair().unwrap();
+        assert_eq!(rank, 64);
+        let before = delta.bytes();
+        assert!(std::ptr::eq(down, &delta.bf16_pair().unwrap().0[0]));
+        assert_eq!(before, delta.bytes());
+        let mut w = vec![1.0; 3 * rank];
+        let rows: Vec<_> = (0..rank as u32).collect();
+        assert!(down.rows(&rows, 3, &mut w));
+        assert_eq!(w[..6], a);
+        assert!(w[6..].iter().all(|v| *v == 0.0));
+        assert!(up.rows(&[0, 1], rank, &mut w));
+        for i in 0..2 {
+            let row = &w[i * rank..][..rank];
+            assert_eq!(row[..2], b[2 * i..2 * i + 2]);
+            assert!(row[2..].iter().all(|v| *v == 0.0));
+        }
+        let mut scaled = b;
+        scaled[0] *= 0.1;
+        assert!(LoraDelta::fixed(a.to_vec(), &scaled, 2, 3, 2).bf16_pair().is_none());
+        assert!(delta.with_switch(Arc::new(AtomicBool::new(false))).bf16_pair().is_none());
+    }
+
+    #[test]
     fn delta_matches_reference() {
         let (r, n_in, n_out, t) = (3, 37, 1100, 21);
         let mut s = 1u32;
@@ -2310,6 +2375,7 @@ mod tests {
                 active: Arc::new(AtomicBool::new(true)),
                 gain: unit_gain(),
                 next: None,
+                bf16_pair: Default::default(),
             };
             let x = vec![0.5f32; t * n_in];
             let mut y = vec![0f32; t * n_out];

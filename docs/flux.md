@@ -218,8 +218,8 @@ per-operation path (same GEMMs and attention kernel), the row work now in f32 on
 of f64 / f32 on the CPU: against a CPU-only run (`--device cpu`), FLUX.1 [schnell] Q4_0 at 512^2
 is 38.0 dB per-operation and 37.9 dB with whole passes after one step, 34.2 and 34.0 dB after
 four (the half-precision operands set that floor either way). The text tokens' count must be a
-multiple of 128 (T5's 256 / 512: always); LoRA side paths and widened inputs (control LoRAs)
-take the per-operation path.
+multiple of 128 (the usual T5 lengths are 256 and 512). Widened inputs from control LoRAs
+take the per-operation path. Supported attention LoRAs run in the whole pass.
 
 FLUX.1 [schnell] Q4_0 (city96 GGUF), 1024x1024, 4 steps, M5 Max, against
 stable-diffusion.cpp (master 82c19c8, Metal, the same GGUF, T5 fp16, `ae.safetensors`) and mflux
@@ -352,7 +352,7 @@ The per-operation path still runs what the plan declines, after one line saying 
 (`[flux: no whole passes on cuda ...]` or `[flux cuda: no whole-pass plan (...)]`): a layer
 without a device copy (the checkpoint does not fit the card: Chroma's 17.8 GB and Kontext's
 23.8 GB of bf16 on 16 GB, where `--quant q8|q4` or a GGUF quant fit; or a weight format without
-device kernels), LoRA side paths, an activation of 32768 or more (the halves' range), no device
+device kernels), unsupported LoRA side paths, an activation of 32768 or more (the halves' range), no device
 memory left for the activations (about 1.1 GB at 4608 tokens with `split`, allocated after the
 weights); and without a line: `--no-device-passes`, `gpu::set_exact`, `OXINFER_GPU_CHECK=1`
 (which compares each device operation with the CPU's), control LoRAs' widened inputs and text
@@ -483,13 +483,18 @@ and the CLI picks the mode from the flags and the transformer's input width:
 | `--lora FILE[:SCALE]` | LoRA files on the transformer (repeatable; a local file or `org/name/file.safetensors`) |
 | `--vae SPEC` | the autoencoder from BFL's `ae.safetensors` (or a diffusers `vae` folder) |
 
-**LoRAs** are applied at load as a low-rank side path on each targeted layer
-(`y = W x + scale * alpha / rank * up (down x)`, f32, after the base matmul wherever that ran): the
-same function as the merged weights `W + scale * alpha / rank * up @ down`, with `W` left as it is
-stored (mapped bf16, any GGUF block format, q8 / q4). Rewriting a quantized matrix would mean
-dequantizing and requantizing it, and the update of a few-step LoRA is smaller than a Q4 block's
-rounding step, so the side path is both exact and free of a 24 GB copy; it costs two small matmuls
-per layer and step. Key namings read: diffusers / PEFT (`transformer.<module>.lora_A.weight`,
+**LoRAs** add two small matrix products to each targeted projection,
+`y = W x + scale * alpha / rank * up (down x)`. The base matrix `W` keeps its stored format
+(mapped bf16, any GGUF block format, q8 / q4). This avoids requantization, which can erase
+small updates, and saves a full copy of the transformer.
+
+CUDA can keep both products on the device in a whole FLUX.1 pass. This covers the
+QKV and output projections of double and single blocks, including all four HunyuanWorld-1.0
+adapters. The factors must be exactly representable in bf16 after applying the scale. The
+products use the same input precision as the base projection. The per-operation path adds the
+update in f32 on the CPU and remains available for other adapter shapes and precisions.
+
+Supported key layouts include diffusers / PEFT (`transformer.<module>.lora_A.weight`,
 alpha from the `lora_adapter_metadata` header), kohya / ai-toolkit (`lora_unet_double_blocks_0_img_attn_qkv.lora_down.weight`
 with `.alpha`, `lora_transformer_*`), BFL / ComfyUI (`[diffusion_model.]double_blocks.0.img_attn.qkv.lora_A.weight`,
 with `lora_B.bias` and the QK-norm scales of BFL's control LoRAs, whose `img_in` update widens the

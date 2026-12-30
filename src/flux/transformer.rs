@@ -289,15 +289,14 @@ impl<'a> DoubleBlock<'a> {
         check_mlp(&format!("{name} text MLP"), &self.txt_mlp, d, self.act)
     }
 
-    /// The block as the device's whole-pass plans take it; None when a layer has a LoRA update
-    /// attached or no device copy.
+    /// The block as the device's whole-pass plans take it, including supported LoRA updates.
     pub(crate) fn device_block(&self) -> Option<crate::gpu::dit::FluxDouble<'_>> {
         Some(crate::gpu::dit::FluxDouble {
             img_qkv: dit_qkv(&self.img_qkv)?,
             txt_qkv: dit_qkv(&self.txt_qkv)?,
             norms: [&self.norms[0], &self.norms[1], &self.norms[2], &self.norms[3]],
-            img_out: dit_lin(&self.img_out)?,
-            txt_out: dit_lin(&self.txt_out)?,
+            img_out: dit_attn(&self.img_out)?,
+            txt_out: dit_attn(&self.txt_out)?,
             img_mlp: [dit_lin(&self.img_mlp[0])?, dit_lin(&self.img_mlp[1])?],
             txt_mlp: [dit_lin(&self.txt_mlp[0])?, dit_lin(&self.txt_mlp[1])?],
         })
@@ -532,7 +531,7 @@ impl<'a> SingleBlock<'a> {
             qkv: dit_qkv(&self.proj[..3])?,
             mlp: dit_lin(&self.proj[3])?,
             norms: [&self.norms[0], &self.norms[1]],
-            out: dit_lin(&self.out)?,
+            out: dit_attn(&self.out)?,
         })
     }
 
@@ -991,7 +990,7 @@ impl FluxTransformer {
     }
 
     /// A pass as one device pass; None when the device has no FLUX plan or declines this call
-    /// (LoRA updates, a widened input, an unsupported shape, a layer without a device copy).
+    /// (unsupported adapters or shapes, a widened input, a layer without a device copy).
     /// The modulations are given ([`Mods::Given`], Chroma) or come from FLUX.1's modulation
     /// layers ([`Mods::Silu`]); `mask` is Chroma's token mask.
     #[allow(clippy::too_many_arguments)]
@@ -1068,8 +1067,7 @@ impl FluxTransformer {
         ok.then_some(out)
     }
 
-    /// The transformer as the device's whole-pass plans take it; None when a layer has a LoRA
-    /// update attached or no device copy.
+    /// The transformer as the device's whole-pass plans take it, including supported LoRA updates.
     fn device_model(&self) -> Option<crate::gpu::dit::FluxModel<'_>> {
         use crate::gpu::dit::FluxModel;
         let c = &self.cfg;
@@ -1281,7 +1279,7 @@ fn device_note(device: &str) {
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| {
         eprintln!(
-            "[flux: no whole passes on {device}: a layer has a LoRA update or no device copy (device memory short, or a weight format without device kernels); running operation by operation]"
+            "[flux: no whole passes on {device}: a layer has an unsupported LoRA update or no device copy (device memory short, or a weight format without device kernels); running operation by operation]"
         )
     });
 }
@@ -1365,24 +1363,45 @@ pub(crate) fn forward_vecs(be: &dyn crate::gpu::Backend, layers: &[&Dense], x: &
 /// A layer as the device's whole-pass plans see it; None with a LoRA update attached or a
 /// weight the device has no state for.
 pub(crate) fn dit_lin<'a>(d: &'a Dense) -> Option<crate::gpu::dit::Lin<'a>> {
-    if d.w.has_lora() || d.w.fold.is_some() {
+    if d.w.has_lora() {
         return None;
     }
+    dit_weight(&d.w, d.n_out, d.n_in, d.b.as_deref())
+}
+
+fn dit_weight<'a>(w: &'a crate::model::Lin, n_out: usize, n_in: usize, bias: Option<&'a [f32]>) -> Option<crate::gpu::dit::Lin<'a>> {
     Some(crate::gpu::dit::Lin {
-        w: d.w.as_ref(),
-        dev: d.w.device_weight(d.n_out, d.n_in)?,
-        n_out: d.n_out,
-        n_in: d.n_in,
-        bias: d.b.as_deref(),
+        w: w.as_ref(),
+        dev: w.device_weight(n_out, n_in)?,
+        n_out,
+        n_in,
+        bias,
         side: None,
         side_gains: Vec::new(),
         rot: None,
     })
 }
 
-/// Three layers (q, k, v) as [`dit_lin`] gives them.
+/// Low-rank attention updates (HunyuanWorld) stay separate from the base weights, even
+/// for GGUF. Only FLUX block projections take this path, never T5 or SD3 layers.
+fn dit_attn<'a>(d: &'a Dense) -> Option<crate::gpu::dit::Lin<'a>> {
+    let mut l = dit_weight(&d.w, d.n_out, d.n_in, d.b.as_deref())?;
+    if let Some(delta) = d.w.lora_delta() {
+        if delta.shape() != (d.n_out, d.n_in) {
+            return None;
+        }
+        let ([down, up], rank) = delta.bf16_pair()?;
+        l.side = Some((
+            Box::new(dit_weight(down, rank, d.n_in, None)?),
+            Box::new(dit_weight(up, d.n_out, rank, None)?),
+        ));
+    }
+    Some(l)
+}
+
+/// Three layers (q, k, v) as [`dit_attn`] gives them.
 fn dit_qkv<'a>(l: &'a [Dense]) -> Option<[crate::gpu::dit::Lin<'a>; 3]> {
-    Some([dit_lin(&l[0])?, dit_lin(&l[1])?, dit_lin(&l[2])?])
+    Some([dit_attn(&l[0])?, dit_attn(&l[1])?, dit_attn(&l[2])?])
 }
 
 pub(crate) fn forward_many_into(ls: &[Dense], x: &[f32], rows: usize, outs: &mut [&mut [f32]]) {
@@ -1556,6 +1575,54 @@ pub fn timestep_proj(t: f32, dim: usize) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Local weights only. Use OXINFER_FLUX_LAYERS=1,1 for a short CPU comparison,
+    /// OXINFER_FLUX_MODEL=path/to/transformer (or a GGUF) and OXINFER_WORLD_ADAPTER=path/to/lora.safetensors.
+    /// Optionally supply 128 T5 rows and the pooled CLIP vector as t5_in.bin and
+    /// pooled_in.bin in OXINFER_FLUX_DUMP (f32 little endian).
+    #[test]
+    #[ignore]
+    fn world_device_pass() -> Result<()> {
+        use crate::flux::lora::{LoraSpec, apply, check_hunyuan_world};
+        let (Some(model), Some(adapter)) = (std::env::var_os("OXINFER_FLUX_MODEL"), std::env::var_os("OXINFER_WORLD_ADAPTER")) else {
+            eprintln!("set OXINFER_FLUX_MODEL and OXINFER_WORLD_ADAPTER to local files");
+            return Ok(());
+        };
+        let rank = check_hunyuan_world(Path::new(&adapter))?;
+        let be = crate::gpu::ensure(crate::platform::DevicePref::Auto)?.context("requires CUDA or Metal")?;
+        let mut tr = FluxTransformer::load(Path::new(&model), Quant::Bf16)?;
+        let report = apply(
+            &mut tr,
+            &[LoraSpec {
+                path: adapter.into(),
+                scale: 1.0,
+            }],
+        )?;
+        eprintln!("{}: rank {rank} {}", be.name(), report[0]);
+        let cfg = &tr.cfg;
+        // At least eight image tokens for f32 CPU GGUF products, and a partial GPU tile.
+        let (nt, h, w) = (128, 3, 5);
+        let rope = Rope::new(&Rope::flux_ids(nt, h, w, &[]), &cfg.axes, cfg.theta);
+        let mut rng = crate::sd::ops::Rng::new(42);
+        let img = rng.normals(h * w * cfg.in_channels);
+        let txt = super::super::read_override("t5_in.bin", nt * cfg.joint_dim)?.unwrap_or_else(|| vec![0.; nt * cfg.joint_dim]);
+        let pooled = super::super::read_override("pooled_in.bin", cfg.pooled_dim)?.unwrap_or_else(|| vec![0.; cfg.pooled_dim]);
+        let st: Vec<_> = tr.temb(500.0, Some(30.0), &pooled).into_iter().map(silu).collect();
+        let run = || tr.forward_device(&img, h * w, &txt, nt, Mods::Silu(&st), None, &rope);
+        run().context("whole device pass declined")?;
+        let t = std::time::Instant::now();
+        let got = run().context("second device pass declined")?;
+        let elapsed = t.elapsed();
+        let t = std::time::Instant::now();
+        let want = crate::gpu::on_cpu(|| tr.forward(&img, h * w, &txt, nt, &pooled, 500.0, Some(30.0), &rope));
+        assert_eq!(want.len(), got.len());
+        let diff = want.iter().zip(&got).map(|(a, b)| ((a - b) as f64).powi(2)).sum::<f64>();
+        let norm = want.iter().map(|a| (*a as f64).powi(2)).sum::<f64>();
+        let rel = (diff / norm).sqrt();
+        eprintln!("GPU {elapsed:?}, CPU {:?}, relative L2 {rel:.3e}", t.elapsed());
+        assert!(rel < 0.01);
+        Ok(())
+    }
 
     #[test]
     fn chroma_config() {

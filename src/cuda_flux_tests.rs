@@ -20,6 +20,7 @@ struct TLin {
     n_out: usize,
     n_in: usize,
     dev: DeviceWeight,
+    side: Option<Box<[TLin; 2]>>,
 }
 impl TLin {
     fn new(be: &CudaBackend, n_out: usize, n_in: usize, seed: &mut u64) -> Self {
@@ -32,7 +33,15 @@ impl TLin {
             n_out,
             n_in,
             dev,
+            side: None,
         }
+    }
+    fn set_side(&mut self, be: &CudaBackend, rank: usize, seed: &mut u64) {
+        let mut down = Self::new(be, rank, self.n_in, seed);
+        let mut up = Self::new(be, self.n_out, rank, seed);
+        down.b.fill(0.0);
+        up.b.fill(0.0);
+        self.side = Some(Box::new([down, up]));
     }
     fn lin(&self) -> Lin<'_> {
         Lin {
@@ -41,7 +50,13 @@ impl TLin {
             n_out: self.n_out,
             n_in: self.n_in,
             bias: Some(&self.b),
-            side: None,
+            side: self.side.as_deref().map(|[down, up]| {
+                fn no_bias(mut l: Lin<'_>) -> Box<Lin<'_>> {
+                    l.bias = None;
+                    Box::new(l)
+                }
+                (no_bias(down.lin()), no_bias(up.lin()))
+            }),
             side_gains: Vec::new(),
             rot: None,
         }
@@ -52,6 +67,11 @@ impl TLin {
             for (o, wr) in self.w.chunks(self.n_in).enumerate() {
                 let s: f64 = r.iter().zip(wr).map(|(&a, &b)| a * f32::from_bits((b as u32) << 16) as f64).sum();
                 y.push(s + self.b[o] as f64);
+            }
+        }
+        if let Some([down, up]) = self.side.as_deref() {
+            for (v, delta) in y.iter_mut().zip(up.apply(&down.apply(x))) {
+                *v += delta;
             }
         }
         y
@@ -131,16 +151,23 @@ fn gated(x: &mut [f64], y: &[f64], gate: &[f32]) {
 /// in f64, with split and half inputs, with and without a token mask.
 #[test]
 fn passes_match_definition() {
-    check_passes(false);
+    check_passes(false, false);
 }
 
 /// The same with FLUX.2's SwiGLU MLPs.
 #[test]
 fn swiglu_passes_match_definition() {
-    check_passes(true);
+    check_passes(true, false);
 }
 
-fn check_passes(glu: bool) {
+/// FLUX.1 Fill input width and HunyuanWorld-style adapters on both streams, all QKV
+/// projections and the combined attention / MLP output in single blocks.
+#[test]
+fn lora_passes_match_definition() {
+    check_passes(false, true);
+}
+
+fn check_passes(glu: bool, lora: bool) {
     let plat = crate::platform::detect();
     let Some(g) = plat.gpus.iter().find(|g| g.kind == crate::platform::GpuKind::Cuda) else {
         return;
@@ -150,7 +177,8 @@ fn check_passes(glu: bool) {
         Err(e) if e.to_string().starts_with("libnvrtc") => return,
         Err(e) => panic!("{e}"),
     };
-    let (heads, hd, dm, cin, cj, co) = (2usize, 128usize, 512usize, 64usize, 96usize, 64usize);
+    let (heads, hd, dm, cj, co) = (2usize, 128usize, 512usize, 96usize, 64usize);
+    let cin = if lora { 384 } else { 64 };
     let d = heads * hd;
     let (nd, ns, nx, ni, n_out) = (2usize, 2usize, 40usize, 90usize, 70usize);
     let nt = nx + ni;
@@ -174,6 +202,18 @@ fn check_passes(glu: bool) {
     let mut sgl: Vec<[TLin; 5]> = Vec::new();
     for _ in 0..ns {
         sgl.push([(d, d), (d, d), (d, d), (du, d), (d, d + dm)].map(|(o, i)| TLin::new(be, o, i, seed)));
+    }
+    if lora {
+        for layers in dbl.iter_mut().flatten() {
+            for l in &mut layers[..4] {
+                l.set_side(be, 128, seed);
+            }
+        }
+        for layers in &mut sgl {
+            for i in [0, 1, 2, 4] {
+                layers[i].set_side(be, 64, seed);
+            }
+        }
     }
     let norm = |seed: &mut u64| -> Vec<f32> { (0..hd).map(|_| 1.0 + rnd(seed)).collect() };
     let dnorm: Vec<[Vec<f32>; 4]> = (0..nd).map(|_| [norm(seed), norm(seed), norm(seed), norm(seed)]).collect();
