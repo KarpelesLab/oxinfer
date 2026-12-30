@@ -604,43 +604,55 @@ impl GgufMatrix {
             self.dequantize_lamq(r0, r1, 0, n, out);
             return;
         }
+        if self.block_scales.is_some() || self.kind == GgmlType::I8 {
+            self.dequantize_scaled(r0, r1, 0, n, out);
+            return;
+        }
+        for (i, r) in (r0..r1).enumerate() {
+            self.dequant_bytes(self.row(r), &mut out[i * n..(i + 1) * n]);
+        }
+    }
+
+    /// Apply each external scale to its part of a tile, including
+    /// partial groups at either end. FP8 widens and scales in one pass.
+    fn dequantize_scaled(&self, r0: usize, r1: usize, k0: usize, k1: usize, out: &mut [f32]) {
+        let n = k1 - k0;
         if self.kind == GgmlType::I8 {
             for (i, r) in (r0..r1).enumerate() {
                 let s = self.block_scales.as_ref().map_or(1.0, |bs| bs.get(r / bs.rows));
-                for (o, &q) in out[i * n..(i + 1) * n].iter_mut().zip(self.row(r)) {
+                for (o, &q) in out[i * n..(i + 1) * n].iter_mut().zip(&self.row(r)[k0..k1]) {
                     *o = q as i8 as f32 * s;
                 }
             }
             return;
         }
-        if let Some(bs) = self.block_scales.as_ref().filter(|_| self.kind != GgmlType::F8E4M3) {
-            // Scales on top of what the kind decodes (NVFP4's global scale).
-            let ncb = n.div_ceil(bs.cols);
-            for (i, r) in (r0..r1).enumerate() {
-                let o = &mut out[i * n..(i + 1) * n];
-                self.dequant_bytes(self.row(r), o);
-                let b0 = (r / bs.rows) * ncb;
-                for (j, oc) in o.chunks_mut(bs.cols).enumerate() {
-                    let s = bs.get(b0 + j);
-                    oc.iter_mut().for_each(|v| *v *= s);
-                }
-            }
-            return;
-        }
-        if let Some(bs) = &self.block_scales {
-            let scaled = e4m3_scaled_fn();
-            let ncb = n.div_ceil(bs.cols);
-            for (i, r) in (r0..r1).enumerate() {
-                let b0 = (r / bs.rows) * ncb;
-                let (o, w) = (&mut out[i * n..(i + 1) * n], self.row(r));
-                for (j, (oc, wc)) in o.chunks_mut(bs.cols).zip(w.chunks(bs.cols)).enumerate() {
-                    scaled(wc, bs.get(b0 + j), oc);
-                }
-            }
-            return;
-        }
+        let bs = self.block_scales.as_ref().expect("scaled matrix");
+        let ncb = self.n_in.div_ceil(bs.cols);
+        let bytes = self.kind.row_bytes(k0)..self.kind.row_bytes(k1);
+        let scaled = (self.kind == GgmlType::F8E4M3).then(e4m3_scaled_fn);
+        let first = bs.cols - k0 % bs.cols;
         for (i, r) in (r0..r1).enumerate() {
-            self.dequant_bytes(self.row(r), &mut out[i * n..(i + 1) * n]);
+            let src = &self.row(r)[bytes.clone()];
+            let dst = &mut out[i * n..(i + 1) * n];
+            if scaled.is_none() {
+                self.dequant_bytes(src, dst);
+            }
+            let mut b = (r / bs.rows) * ncb + k0 / bs.cols;
+            let mut start = 0;
+            while start < n {
+                let width = if start == 0 { first } else { bs.cols };
+                let end = start + width.min(n - start);
+                let s = bs.get(b);
+                if let Some(f) = scaled {
+                    f(&src[start..end], s, &mut dst[start..end]);
+                } else {
+                    // A scale on top of what the kind already decodes
+                    // (NVFP4's tensor-wide factor, for example).
+                    dst[start..end].iter_mut().for_each(|v| *v *= s);
+                }
+                start = end;
+                b += 1;
+            }
         }
     }
 
@@ -694,7 +706,14 @@ impl GgufMatrix {
             self.dequantize_lamq(r0, r1, k0, k1, out);
             return true;
         }
-        if self.block_scales.is_some() || matches!(self.kind, GgmlType::I8 | GgmlType::F8E4M3) {
+        if self.block_scales.is_some() || self.kind == GgmlType::I8 {
+            if self.x4 {
+                return false;
+            }
+            self.dequantize_scaled(r0, r1, k0, k1, out);
+            return true;
+        }
+        if self.kind == GgmlType::F8E4M3 {
             return false;
         }
         let n = k1 - k0;
@@ -1993,6 +2012,57 @@ pub fn random_blocks(kind: GgmlType, nb: usize, seed: &mut u64) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::kernels::matmul_quant_multi;
+
+    #[test]
+    fn scaled_tiles_match_whole_rows_at_group_boundaries() {
+        use crate::quant::PageVec;
+        let (m, n) = (7usize, 1088usize);
+        let data = || {
+            let mut v = PageVec::<u8>::zeroed(m * n);
+            for (i, b) in v.iter_mut().enumerate() {
+                *b = (i % 113) as u8;
+            }
+            v.into()
+        };
+        let scales = |len| {
+            let mut v = PageVec::<f32>::zeroed(len);
+            for (i, s) in v.iter_mut().enumerate() {
+                *s = (i as f32 - 1.0) * 0.125;
+            }
+            v.into()
+        };
+        let len = m.div_ceil(3) * n.div_ceil(96);
+        let mut exps = PageVec::<u8>::zeroed(len);
+        for (i, b) in exps.iter_mut().enumerate() {
+            *b = 119 + (i % 17) as u8;
+        }
+        let mut seed = 5;
+        let kind = GgmlType::NVFP4;
+        let mut nv = GgufMatrix::from_bytes(kind, &random_blocks(kind, m * n / kind.block_size(), &mut seed), m, n).unwrap();
+        nv.set_factor(-0.125).unwrap();
+        for mat in [
+            nv,
+            GgufMatrix::fp8(data(), scales(len), m, n, (3, 96)).unwrap(),
+            GgufMatrix::fp8_e8m0(data(), exps.into(), m, n, (3, 96)).unwrap(),
+            GgufMatrix::i8(data(), scales(1), m, n).unwrap(),
+            GgufMatrix::i8(data(), scales(m), m, n).unwrap(),
+        ] {
+            let mut rows = vec![0.0; m * n];
+            mat.dequantize_rows(0, m, &mut rows);
+            for (k0, k1) in [(0, 512), (64, 128), (256, 768), (512, 1024), (1024, n)] {
+                let width = k1 - k0;
+                let mut tile = vec![0.0; (m - 2) * width];
+                assert!(mat.dequantize_block(1, m - 1, k0, k1, &mut tile));
+                for (a, b) in tile.chunks_exact(width).zip(rows[n..].chunks_exact(n)) {
+                    assert!(
+                        a.iter().zip(&b[k0..k1]).all(|(x, y)| x.to_bits() == y.to_bits()),
+                        "{} {k0}..{k1}",
+                        mat.kind
+                    );
+                }
+            }
+        }
+    }
 
     /// The vectorized FP8 conversion gives the table's values bit for bit, for every byte and
     /// at every length (vector tails).
