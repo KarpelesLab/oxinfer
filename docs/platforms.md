@@ -1641,6 +1641,10 @@ at load, wall times in seconds were as follows.
 Within each quantization the hidden rows, selections and logits matched
 byte for byte, both here and at 19, 959 and 4,096 prompt tokens.
 
+Nano's decay, update and indexer gates stay in BF16 when the trunk is
+quantized. Their short products now share the same parallel warmup
+as the quantized projections.
+
 On December 30, on a shared Threadripper 9970X with an RTX 5080 and NVRTC 13.4,
 `CudaBackend::new(0)` took 838 ms before and 123 ms with a cache hit (medians of
 five fresh processes per build in alternating order, driver's own cache warm).

@@ -5479,14 +5479,17 @@ impl Backend for CudaBackend {
             crate::model::Quant::Q8 => 1,
             crate::model::Quant::Q4 => 2,
         };
-        self.compile_jobs(workers, if tokens > TILE { 3 } else { 2 }, |i| match i {
+        // The decay, update and indexer gates stay in BF16 even on
+        // a quantized trunk (Mistral 5's Loader::lin_exact).
+        let rows = if format == 0 { 2 } else { 3 };
+        self.compile_jobs(workers, rows + usize::from(tokens > TILE), |i| match i {
             0 => {
                 self.packed_kernels();
             }
-            1 if format == 0 => {
+            1 => {
                 self.bf16_row_kernels();
             }
-            1 => {
+            2 if format > 0 => {
                 self.quant_row_kernels(format - 1);
             }
             _ => {
