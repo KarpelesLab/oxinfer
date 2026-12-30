@@ -160,8 +160,11 @@ sets it). On a card that shares the host's memory it takes the pack's cache size
 one). The device copies any missing KV rows up before a step and the new rows back
 after it. Consecutive steps reuse the device's copy of the recurrent states, saving
 a 66.2 MB upload per token on the 3.5-10.6GB pack. The host receives updated states
-after every step. A host edit, rewind, new session or failed step invalidates reuse.
-`OXINFER_LAMQ_TRACE=1` shows the transfer times and whether the copy was reused.
+after every step. On a discrete GPU, a page-locked state can come down as soon
+as its layer finishes while the next layers run. Cloned sessions use ordinary
+host memory and copy the states back at the end. A host edit, rewind, new session
+or failed step invalidates reuse. `OXINFER_LAMQ_TRACE=1` shows the transfer
+times and whether the copies were reused and overlapped.
 A prompt's routed experts run as on Metal (the same grouping, `lq_pgemm`). Prefetching the
 next layer's experts is not done; nvfp4r experts are taken by decoding, not by a prompt pass.
 

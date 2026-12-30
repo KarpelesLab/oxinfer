@@ -231,6 +231,7 @@ struct CudaLamqSlot {
     cu: Arc<super::Cu>,
     ctx: *mut c_void,
 }
+
 /// Tell the pack's caller to restore the last checkpoint and replay on the host.
 pub(crate) fn slot_take_failed(s: &mut (dyn std::any::Any + Send + Sync)) -> bool {
     s.downcast_mut::<CudaLamqSlot>().is_some_and(|m| std::mem::take(&mut m.failed))
@@ -268,6 +269,102 @@ static MISS_B: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 static READ_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PLAN_IDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
 
+/// The last kernel touching each state can start its download while the next
+/// layers run. One non-blocking stream per plan, serialized by the plan's lock.
+struct StateDownloads {
+    cu: Arc<super::Cu>,
+    stream: *mut c_void,
+    event: *mut c_void,
+    after: Vec<Option<usize>>,
+}
+
+impl StateDownloads {
+    fn new(be: &CudaBackend, ops: &[LOp], states: usize) -> Option<Self> {
+        if states == 0 || super::integrated() {
+            return None;
+        }
+        let mut last = vec![None; states];
+        for (i, op) in ops.iter().enumerate() {
+            if let LOp::K(k) = op {
+                for a in &k.args {
+                    if let A::St(j) = *a {
+                        *last.get_mut(j)? = Some(i);
+                    }
+                }
+            }
+        }
+        // Keep the synchronous path if a future graph has unused states or a
+        // single launch writing several states.
+        let mut after = vec![None; ops.len()];
+        for (s, op) in last.into_iter().enumerate() {
+            if after[op?].replace(s).is_some() {
+                return None;
+            }
+        }
+        let (mut stream, mut event) = (std::ptr::null_mut(), std::ptr::null_mut());
+        unsafe {
+            if be.cu.cuStreamCreate(&mut stream, 1) != 0 {
+                return None;
+            }
+            if be.cu.cuEventCreate(&mut event, 2) != 0 {
+                be.cu.cuStreamDestroy_v2(stream);
+                return None;
+            }
+        }
+        Some(Self {
+            cu: be.cu.clone(),
+            stream,
+            event,
+            after,
+        })
+    }
+
+    fn start<'a, 'b>(&'a self, states: &'a mut [&'b mut [f32]]) -> Option<PendingStates<'a, 'b>> {
+        if !states.iter().all(|h| super::is_pinned(&self.cu, h.as_ptr() as *const c_void)) {
+            return None;
+        }
+        Some(PendingStates { copies: self, states })
+    }
+}
+
+impl Drop for StateDownloads {
+    fn drop(&mut self) {
+        unsafe {
+            self.cu.cuEventDestroy_v2(self.event);
+            self.cu.cuStreamDestroy_v2(self.stream);
+        }
+    }
+}
+
+/// Keep the page-locked destinations borrowed until all downloads have finished,
+/// even on an early return.
+struct PendingStates<'a, 'b> {
+    copies: &'a StateDownloads,
+    states: &'a mut [&'b mut [f32]],
+}
+
+impl PendingStates<'_, '_> {
+    fn queue(&mut self, i: usize, src: u64) -> bool {
+        let c = self.copies;
+        let h = &mut self.states[i];
+        // SAFETY: states and allocations were checked before launch. A stream
+        // wait uses the event's latest record at the time the wait was queued.
+        unsafe {
+            c.cu.cuEventRecord(c.event, std::ptr::null_mut()) == 0
+                && c.cu.cuStreamWaitEvent(c.stream, c.event, 0) == 0
+                && c.cu.cuMemcpyDtoHAsync_v2(h.as_mut_ptr() as *mut c_void, src, h.len() * 4, c.stream) == 0
+        }
+    }
+}
+
+impl Drop for PendingStates<'_, '_> {
+    fn drop(&mut self) {
+        unsafe {
+            self.copies.cu.cuStreamSynchronize(self.copies.stream);
+        }
+    }
+}
+
 /// A pack model's CUDA decode plan (see the module's documentation).
 pub(crate) struct LamqPlan {
     be: &'static CudaBackend,
@@ -281,6 +378,7 @@ pub(crate) struct LamqPlan {
     head: Vec<LOp>,
     kv: Vec<(usize, usize)>,
     states: Vec<usize>,
+    downloads: Option<StateDownloads>,
     input: (u64, usize),
     input2: Option<(u64, usize)>,
     hidden: (u64, usize),
@@ -1010,6 +1108,7 @@ fn build(be: &'static CudaBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_>
 
         csb,
         cs_len,
+        downloads: StateDownloads::new(be, &ops, g.states.len()),
         ops,
         head: hops,
         kv: g.kv.clone(),
@@ -2035,7 +2134,9 @@ impl DecodePlan for LamqPlan {
         let t0 = std::time::Instant::now();
         let (mut t_prep, mut t_wait) = (0f64, 0f64);
         let mut ok = true;
-        for op in &self.ops {
+        let mut pending = self.downloads.as_ref().and_then(|d| d.start(s.states));
+        let queued = pending.is_some();
+        for (idx, op) in self.ops.iter().enumerate() {
             ok &= match op {
                 LOp::K(k) => self.launch(k, st, s.pos),
                 LOp::Experts { i, x, sel, y, add } => {
@@ -2054,6 +2155,15 @@ impl DecodePlan for LamqPlan {
             if !ok {
                 break;
             }
+            if let Some(p) = &mut pending
+                && let Some(i) = p.copies.after[idx]
+            {
+                st.failed = true;
+                if !p.queue(i, st.states[i].0) {
+                    ok = false;
+                    break;
+                }
+            }
         }
         if ok && s.logits.is_some() {
             for op in &self.head {
@@ -2064,6 +2174,7 @@ impl DecodePlan for LamqPlan {
         }
         drop(cache);
         ok &= unsafe { cu.cuCtxSynchronize() } == 0;
+        drop(pending);
         if trace {
             eprintln!(
                 "[lamq cuda step {}: {:.2} ms, layers' expert preparation {:.2} ms (waiting for the routing {:.2} ms, cold reads {:.2} ms, copies up {:.2} ms, expert launches {:.2} ms, {:.1} MB read)]",
@@ -2107,7 +2218,7 @@ impl DecodePlan for LamqPlan {
         // caller must recover the session rather than reuse those host buffers.
         st.failed = !s.states.is_empty();
         for (&d, h) in st.states.iter().zip(s.states.iter_mut()) {
-            if !down(d, h) {
+            if !queued && !down(d, h) {
                 return false;
             }
             #[cfg(test)]
@@ -2118,7 +2229,7 @@ impl DecodePlan for LamqPlan {
         }
         if let (Some(up), Some(start)) = (state_up, state_start) {
             eprintln!(
-                "[lamq cuda recurrent states at {}: {:.1} MB, kept {}, {:.2} ms up, {:.2} ms down]",
+                "[lamq cuda recurrent states at {}: {:.1} MB, kept {}, {:.2} ms up, {:.2} ms down after kernels, overlapped {queued}]",
                 s.pos,
                 self.states.iter().sum::<usize>() as f64 * 4e-6,
                 kept,
