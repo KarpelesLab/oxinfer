@@ -393,7 +393,7 @@ impl Release {
         if let Some(n) = p.refiner_steps {
             s.refiner_steps = n;
         }
-        if p.width % 16 != 0 || p.height % 16 != 0 || p.width == 0 || p.height == 0 {
+        if !p.width.is_multiple_of(16) || !p.height.is_multiple_of(16) || p.width == 0 || p.height == 0 {
             bail!("MAGI-2: the size must be a multiple of 16 (got {}x{})", p.width, p.height);
         }
         // 1. Text.
