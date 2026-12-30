@@ -4053,7 +4053,7 @@ impl<'a> Model<'a> {
         for (l, layer) in self.layers.iter().enumerate().take(upto).skip(from) {
             let _unit = crate::stream::enter(&self.stream, self.layer_unit(l));
             let rope = if layer.sliding { &rope_s } else { &rope_f };
-            self.layer_forward(l, layer, &mut x, t, start, pli.as_deref(), sess, rope, ext.as_deref(), iv.as_ref());
+            self.layer_forward(l, layer, &mut x, t, pli.as_deref(), &mut [sess], rope, ext.as_deref(), iv.as_ref());
             if let Some(iv) = &iv {
                 iv.point(2 * l + 2, &mut x, h, start);
             }
@@ -4078,14 +4078,14 @@ impl<'a> Model<'a> {
         layer: &Layer,
         x: &mut [f32],
         t: usize,
-        start: usize,
         pli: Option<&[f32]>,
-        sess: &mut Session,
+        sessions: &mut [&mut Session],
         rope: &(Vec<f32>, Vec<f32>),
         ext: Option<&[usize]>,
         iv: Option<&crate::intervene::State>,
     ) {
         use crate::intervene::Target;
+        let start = sessions[0].pos;
         let hook = iv.and_then(|s| s.hook(l, start));
         let cfg = &self.cfg;
         let h = cfg.hidden_size;
@@ -4145,10 +4145,8 @@ impl<'a> Model<'a> {
                 rmsnorm_f32w_inplace(kh, k_norm, eps);
                 rot(kh, &cos[ti * half..(ti + 1) * half], &sin[ti * half..(ti + 1) * half]);
             });
-            sess.caches[l].as_mut().unwrap().push(&k, &v, t);
         }
 
-        let cache = sess.caches[layer.kv_src].as_ref().expect("kv source cache");
         let window = if layer.sliding { Some(cfg.sliding_window) } else { None };
         let mut att = vec![0f32; t * nh * hd];
         // Image soft tokens see their whole image on sliding layers (`vision_bidirectional`), on
@@ -4158,10 +4156,31 @@ impl<'a> Model<'a> {
         } else {
             None
         };
-        if !cfg.bidirectional() && t >= PREFILL_ATTN_MIN {
-            attention_prefill(&q, cache, nh, t, start, window, ext, &mut att);
+        // A prompt updates one session. Batched decode shares the
+        // projections, but each row sees only its own keys and values.
+        if sessions.len() == 1 {
+            let sess = &mut sessions[0];
+            if layer.own_kv {
+                sess.caches[l].as_mut().unwrap().push(&k, &v, t);
+            }
+            let cache = sess.caches[layer.kv_src].as_ref().expect("kv source cache");
+            if !cfg.bidirectional() && t >= PREFILL_ATTN_MIN {
+                attention_prefill(&q, cache, nh, t, start, window, ext, &mut att);
+            } else {
+                attention_ext(&q, cache, nh, t, start, window, !cfg.bidirectional(), ext, &mut att);
+            }
         } else {
-            attention_ext(&q, cache, nh, t, start, window, !cfg.bidirectional(), ext, &mut att);
+            assert_eq!(sessions.len(), t);
+            let (q_width, kv_width) = (nh * hd, n_kv * hd);
+            for (i, sess) in sessions.iter_mut().enumerate() {
+                if layer.own_kv {
+                    let r = i * kv_width..(i + 1) * kv_width;
+                    sess.caches[l].as_mut().unwrap().push(&k[r.clone()], &v[r], 1);
+                }
+                let cache = sess.caches[layer.kv_src].as_ref().expect("kv source cache");
+                let r = i * q_width..(i + 1) * q_width;
+                attention_ext(&q[r.clone()], cache, nh, 1, sess.pos, window, true, None, &mut att[r]);
+            }
         }
 
         if layer.attn_gate.is_some() {

@@ -7,7 +7,7 @@
 //! prompts the device's prefill plan after the host's layers over the whole prompt;
 //! speculative verification up to the CPU decode kernels' width the device's multi-token plan
 //! after the host's layers as columns of those kernels (each token its one-token step's bits);
-//! batched rows run as one-token steps one after the other. Other passes (short prompts,
+//! batched Glimmer rows share the host layers' weights. Other passes (short prompts,
 //! interventions, captures) are the host's alone, under `gpu::cpu_scope` so that no host
 //! layer's weights are sent to the card. A pass the device fails finishes its layers on the
 //! host from the residual stream the host's layers gave.
@@ -552,17 +552,75 @@ impl Model<'_> {
     /// A decode step of a split model: the final-normed hidden state and, if wanted, the
     /// (softcapped) logits.
     pub(super) fn hybrid_step(&self, hy: &Hybrid, sess: &mut Session, tok: u32, want_logits: bool) -> Option<(Vec<f32>, Option<Vec<f32>>)> {
-        let cfg = &self.cfg;
         let x = self.host_front(sess, &[tok], hy.from);
+        Some(self.hybrid_finish(hy, sess, tok, &x, want_logits))
+    }
+
+    /// Glimmer decode on the CPU, including the CPU layers of a split.
+    /// Each projection reads its weights for several sessions at once.
+    /// Up to seven columns keep one-token arithmetic even with BF16
+    /// matrices. Balance wider batches across groups of at most seven.
+    pub(super) fn glimmer_host_rows(&self, hy: Option<&Hybrid>, sess: &mut [&mut Session], tokens: &[u32]) -> Vec<Vec<f32>> {
+        let mut result = Vec::with_capacity(tokens.len());
+        let groups = tokens.len().div_ceil(7);
+        let upto = hy.map_or(self.layers.len(), |p| p.from);
+        let mut start = 0;
+        for i in 0..groups {
+            let end = start + tokens.len() / groups + usize::from(i < tokens.len() % groups);
+            let (sessions, ids) = (&mut sess[start..end], &tokens[start..end]);
+            start = end;
+            let h = self.cfg.hidden_size;
+            let mut x = vec![0.; ids.len() * h];
+            for (&tok, row) in ids.iter().zip(x.chunks_mut(h)) {
+                self.embed.row(tok as usize, row);
+            }
+            {
+                let _cpu = crate::gpu::cpu_scope(true);
+                let _planes = self.act_planes.map(|p| crate::quant::act_planes_scope_at_least(p.0));
+                let _gemm = crate::kernels::prompt_gemm_scope(self.prompt_gemm);
+                self.embed_in(&mut x);
+                let positions: Vec<_> = sessions.iter().map(|s| s.pos).collect();
+                let sliding = crate::kernels::rope_tables(&positions, &self.inv_freq_sliding);
+                let full = crate::kernels::rope_tables(&positions, &self.inv_freq_full);
+                for (l, layer) in self.layers.iter().take(upto).enumerate() {
+                    let rope = if layer.sliding { &sliding } else { &full };
+                    self.layer_forward(l, layer, &mut x, ids.len(), None, sessions, rope, None, None);
+                }
+            }
+            let Some(hy) = hy else {
+                crate::kernels::rmsnorm_f32w_rows_inplace(&mut x, h, &self.final_norm, self.cfg.rms_norm_eps as f32);
+                for s in sessions {
+                    s.pos += 1;
+                }
+                let logits = self.logits(&x, ids.len());
+                result.extend(logits.chunks_exact(self.cfg.vocab_size).map(<[f32]>::to_vec));
+                continue;
+            };
+            // Once the CPU layers advanced their caches, finish each row
+            // from its own residual even if device memory runs out.
+            for ((s, &tok), row) in sessions.iter_mut().zip(ids).zip(x.chunks(h)) {
+                let (hidden, logits) = self.hybrid_finish(hy, s, tok, row, true);
+                result.push(if crate::batch::prompt_head::<Session>(s) {
+                    self.logits_device(&hidden, 1)
+                } else {
+                    logits.unwrap()
+                });
+            }
+        }
+        result
+    }
+
+    fn hybrid_finish(&self, hy: &Hybrid, sess: &mut Session, tok: u32, x: &[f32], want_logits: bool) -> (Vec<f32>, Option<Vec<f32>>) {
+        let cfg = &self.cfg;
         let mut hidden = vec![0f32; cfg.hidden_size];
         let mut logits = want_logits.then(|| vec![0f32; cfg.vocab_size]);
-        if !self.hybrid_run(&*hy.step, sess, hy.from, 1, &x, &mut hidden, logits.as_deref_mut()) {
-            let hs = self.host_back(sess, &[tok], x, hy.from);
+        if !self.hybrid_run(&*hy.step, sess, hy.from, 1, x, &mut hidden, logits.as_deref_mut()) {
+            let hs = self.host_back(sess, &[tok], x.to_vec(), hy.from);
             let l = want_logits.then(|| self.logits(&hs, 1));
-            return Some((hs, l));
+            return (hs, l);
         }
         sess.pos += 1;
-        Some((hidden, logits))
+        (hidden, logits)
     }
 
     /// A prompt pass of a split model: the host's layers over all of `tokens`, then the
