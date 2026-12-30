@@ -288,10 +288,9 @@ made no further cold reads with the mapped files.
 ### Mixed-size cold experts on Metal
 
 Metal uses the [same slot planner as CUDA](#mixed-size-cold-experts-on-cuda).
-A slot holds an expert of its own size class. The cache reserves enough of
-each size for any one layer, so a prediction for the next layer can miss
-without evicting an expert still in flight. If the budget is too small for
-those reservations, the plan keeps uniform slots.
+A slot holds an expert of its own size class. Predictions cannot evict
+an expert still in flight. These measurements predate the smaller
+[per-group reservations](#small-gpu-caches) used by both backends.
 
 On the same split pack and Mac, each run used the two prompts above twice,
 each followed by 32 greedy tokens. The totals include loading and device
@@ -405,10 +404,10 @@ cache's logits byte for byte.
 ### Mixed-size cold experts on CUDA
 
 When a split pack has experts of different sizes, the CUDA cache groups slots
-by expert size rounded up to 4 KiB. It reserves enough slots in each group
-to hold any one layer, then divides the spare bytes in proportion to the
-remaining experts' sizes. Small caches that cannot hold those reservations
-keep uniform slots. The GPU memory budget and the router stay the same.
+by expert size rounded up to 4 KiB. When space permits, it reserves
+enough slots per group to hold any one layer. It divides the remaining
+bytes in proportion to the footprint of the remaining experts. The GPU
+memory budget and the router stay the same.
 
 On an RTX 5080 with the 3.5-10.6GB pack and `OXINFER_LAMQ_GPU_CACHE_MB=4722`,
 the cache held 5,132 experts, up from 3,754. Five sessions each used a different
@@ -432,6 +431,34 @@ five sessions' recorded routes through the slot allocator at 3,072 MiB
 reduced total prompt and decode reads from 26.46 to 21.41 GB with the
 stock router, and 14.60 to 13.46 GB with fast routing. These figures
 measure bytes fetched, including reads served by the OS file cache.
+
+### Small GPU caches
+
+When the cache cannot fit a layer of every size class at once, Metal and
+CUDA try a smaller reservation per class, enough for three routing sets
+or the layer's peak, whichever is smaller. The planner keeps uniform
+slots when these minima consume over half the budget or the grouped
+layout would hold fewer experts. A prompt batch ends before any size
+class overflows. The next batch continues in expert order, preserving
+the sums.
+
+During decode, an expert can keep its place across a change in routes.
+The GPU cache remembers 32 passes of selections per expert, with the
+last three weighted twice. Each pair of prior selections earns one
+extra pass of priority, up to 16. A prediction alone earns none.
+
+On the RTX 5080, with the same five sessions as above, these changes
+reduced transfers during decode. The table includes the cost during
+prompt processing, which sometimes rose. Each run matched the previous
+version's logits byte for byte after each prompt chunk and decode step.
+
+| Router | Budget (MiB) | Slots | Prompt (GB) | Decode (GB) |
+|---|---:|---:|---:|---:|
+| stock | 256 | 203 → 265 | 39.17 → 39.27 | 57.08 → 55.79 |
+| stock | 512 | 407 → 545 | 37.32 → 37.69 | 47.59 → 38.78 |
+| stock | 768 | 804 → 804 | 36.09 → 35.78 | 32.02 → 29.86 |
+| fast | 256 | 203 → 265 | 30.11 → 30.31 | 40.90 → 39.98 |
+| fast | 512 | 407 → 545 | 28.40 → 28.41 | 31.43 → 27.38 |
 
 ### CUDA kernel measurements
 
