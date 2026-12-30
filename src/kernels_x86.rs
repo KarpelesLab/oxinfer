@@ -341,7 +341,7 @@ unsafe fn run_tiles<W: Load8, const R: usize, const TC: usize, const G: usize, c
 /// As `block_tc`, on a CPU with AVX-512F, AVX2, and FMA.
 #[target_feature(enable = "avx512f,avx2,fma")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn run_wide<W: Load8, const TC: usize>(
+unsafe fn run_wide<W: Load8, const TC: usize, const STREAM: bool>(
     w: *const W,
     n_in: usize,
     x: *const f32,
@@ -352,11 +352,22 @@ unsafe fn run_wide<W: Load8, const TC: usize>(
     c0: usize,
 ) {
     const R: usize = 4;
+    // BF16 weights stream four rows together. Read ahead at least
+    // 8 KiB, or a full tile if larger, in consecutive cache lines.
+    let ahead = (8 * 1024 / 2).max(R * n_in);
     let mut r = r0;
     while r + R <= r1 {
+        let lead = if (r1 - r - R) * n_in >= ahead { r * n_in + ahead } else { r * n_in };
         let mut acc = [[_mm512_setzero_ps(); TC]; R];
         let mut i = 0;
         while i < n_in {
+            if STREAM {
+                // Both lines are inside this task, even on its last
+                // tile. Four rows of 16 BF16 values cover 128 bytes.
+                let p = w.add(lead + R * i);
+                _mm_prefetch::<_MM_HINT_T0>(p.cast());
+                _mm_prefetch::<_MM_HINT_T0>(p.add(32).cast());
+            }
             let mut xv = [_mm512_setzero_ps(); TC];
             for (c, v) in xv.iter_mut().enumerate() {
                 *v = _mm512_loadu_ps(x.add((c0 + c) * n_in + i));
@@ -399,7 +410,13 @@ pub unsafe fn block_tc<W: Load8>(
         let end = r0 + (r1 - r0) / 4 * 4;
         macro_rules! wide {
             ($tc:literal) => {
-                run_wide::<W, $tc>(w, n_in, x, y, n_out, r, end, c0)
+                // Avoid prefetch overhead on small cache-resident
+                // matrices and short tasks. Keep the old FP32 path.
+                if std::mem::size_of::<W>() == 2 && n_out * n_in >= 4 * 1024 * 1024 && end - r >= 8 {
+                    run_wide::<W, $tc, true>(w, n_in, x, y, n_out, r, end, c0)
+                } else {
+                    run_wide::<W, $tc, false>(w, n_in, x, y, n_out, r, end, c0)
+                }
             };
         }
         match tc {
@@ -1501,6 +1518,29 @@ mod tests {
         }
         go!(u16);
         go!(f32);
+    }
+
+    #[test]
+    fn wide_stream_matches_cached_on_partial_row_ranges() {
+        if !avx512() {
+            return;
+        }
+        let mut seed = 123;
+        let rows = 39;
+        for width in [256, 512, 2048, 4096 + 32] {
+            let w: Vec<_> = (0..rows * width).map(|_| bf16(unit(&mut seed))).collect();
+            let x: Vec<_> = (0..4 * width).map(|_| unit(&mut seed)).collect();
+            let mut a = vec![0f32; 4 * rows];
+            let mut b = a.clone();
+            for (r0, r1) in [(2, 38), (3, 11), (7, rows)] {
+                // SAFETY: whole four-row tiles in both buffers.
+                unsafe {
+                    run_wide::<_, 4, false>(w.as_ptr(), width, x.as_ptr(), a.as_mut_ptr(), rows, r0, r1, 0);
+                    run_wide::<_, 4, true>(w.as_ptr(), width, x.as_ptr(), b.as_mut_ptr(), rows, r0, r1, 0);
+                }
+                assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()));
+            }
+        }
     }
 
     /// `block_tc` over 1..=4 tokens and odd row ranges: every output equals the scalar kernel's
