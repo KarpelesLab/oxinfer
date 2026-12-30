@@ -36,13 +36,35 @@ pub struct Fold {
     pub regular: bool,
 }
 
+/// The first stages of either transform operate on disjoint blocks.
+/// Working one block at a time lets the compiler specialize the small
+/// butterflies. Keep the stage order and normalize once at the full width.
+#[inline(always)]
+fn normalized<const BLOCK: usize>(x: &mut [f32], stages: impl Fn(&mut [f32], usize)) {
+    let n = x.len();
+    if n >= BLOCK {
+        for block in x.as_chunks_mut::<BLOCK>().0 {
+            stages(block, 1);
+        }
+        stages(x, BLOCK);
+    } else {
+        stages(x, 1);
+    }
+    let scale = 1.0 / (n as f32).sqrt();
+    x.iter_mut().for_each(|v| *v *= scale);
+}
+
 /// The normalized Walsh-Hadamard transform of `x` (a power-of-two length), in Sylvester order:
 /// `y[r] = sum_c (-1)^popcount(r & c) x[c] / sqrt(n)`.
 pub fn fwht(x: &mut [f32]) {
     let n = x.len();
     debug_assert!(n.is_power_of_two());
-    let mut h = 1;
-    while h < n {
+    normalized::<16>(x, sylvester_stages);
+}
+
+#[inline(always)]
+fn sylvester_stages(x: &mut [f32], mut h: usize) {
+    while h < x.len() {
         for pair in x.chunks_exact_mut(2 * h) {
             let (a, b) = pair.split_at_mut(h);
             for (u, v) in a.iter_mut().zip(b) {
@@ -53,8 +75,6 @@ pub fn fwht(x: &mut [f32]) {
         }
         h *= 2;
     }
-    let scale = 1.0 / (n as f32).sqrt();
-    x.iter_mut().for_each(|v| *v *= scale);
 }
 
 /// The normalized regular Hadamard transform of `x` (a power-of-four length): the Kronecker power
@@ -64,8 +84,12 @@ pub fn fwht(x: &mut [f32]) {
 pub fn fwht_regular(x: &mut [f32]) {
     let n = x.len();
     debug_assert!(n.is_power_of_two() && n.trailing_zeros().is_multiple_of(2));
-    let mut h = 1;
-    while h < n {
+    normalized::<64>(x, regular_stages);
+}
+
+#[inline(always)]
+fn regular_stages(x: &mut [f32], mut h: usize) {
+    while h < x.len() {
         for quad in x.chunks_exact_mut(4 * h) {
             let (ab, cd) = quad.split_at_mut(2 * h);
             let ((a, b), (c, d)) = (ab.split_at_mut(h), cd.split_at_mut(h));
@@ -76,8 +100,6 @@ pub fn fwht_regular(x: &mut [f32]) {
         }
         h *= 4;
     }
-    let scale = 1.0 / (n as f32).sqrt();
-    x.iter_mut().for_each(|v| *v *= scale);
 }
 
 impl Fold {
@@ -345,6 +367,38 @@ mod tests {
         // An involution.
         fwht(&mut y);
         assert!(y.iter().zip(&x).all(|(a, b)| (a - b).abs() < 1e-5));
+    }
+
+    /// Compare to a full-width stage at a time. Random signs and
+    /// non-integer values expose changes to the reduction order.
+    #[test]
+    fn blocked_transforms_preserve_every_bit() {
+        let mut seed = 51;
+        for power in 0..=13 {
+            let n = 1usize << power;
+            let x: Vec<_> = (0..n).map(|_| lcg(&mut seed)).collect();
+            for regular in [false, true] {
+                if regular && power % 2 != 0 {
+                    continue;
+                }
+                let mut want = x.clone();
+                if regular {
+                    regular_stages(&mut want, 1);
+                } else {
+                    sylvester_stages(&mut want, 1);
+                }
+                let scale = 1.0 / (n as f32).sqrt();
+                let mut got = x.clone();
+                if regular {
+                    fwht_regular(&mut got);
+                } else {
+                    fwht(&mut got);
+                }
+                for (i, (a, b)) in got.into_iter().zip(want).enumerate() {
+                    assert_eq!(a.to_bits(), (b * scale).to_bits(), "regular={regular}, n={n}, i={i}");
+                }
+            }
+        }
     }
 
     /// `W x = W_f (H (D x))` for `W_f = W D H`, with and without the value-head permutation, and
