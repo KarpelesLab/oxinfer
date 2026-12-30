@@ -2424,20 +2424,17 @@ impl CudaBackend {
             .ok()
             .and_then(|p| std::fs::read_to_string(p).ok())
             .unwrap_or_else(|| decode_src.to_string());
-        let image = nvrtc_image(
+        let module = cached_module_current(
+            &cu,
+            (major, minor),
             &format!(
                 "#define DPREFETCH {}\n#define Q4A1_ROWS {}\n{KERNEL_SRC}{decode_src}",
                 (integrated == 0) as u8,
                 decode::q4a1_rows()
             ),
+            "decode-fast-{sm}",
             "oxinfer.cu",
-            (major, minor),
-        )?;
-        let mut module: *mut c_void = std::ptr::null_mut();
-        check(
-            &cu,
-            unsafe { cu.cuModuleLoadData(&mut module, image.as_ptr() as *const c_void) },
-            "cuModuleLoadData",
+            true,
         )?;
         // The decode kernels that wait for the grids before them (`PDL_WAIT` in `cuda_decode.cu`).
         pdl_mark(&cu, module, &decode::pdl_kernels(integrated != 0));
@@ -3869,16 +3866,9 @@ impl CudaBackend {
     }
 }
 
-/// The upload cache's key of a weight: its address, length and a fingerprint of samples of its
-/// bytes (memory freed and reused at the same address by other weights must not hit).
 /// Compiles `src` with NVRTC for compute capability `sm` into a native binary (or PTX when NVRTC
-/// cannot give one), NUL-terminated for `cuModuleLoadData`.
-fn nvrtc_image(src: &str, name: &str, sm: (c_int, c_int)) -> Result<Vec<u8>> {
-    nvrtc_image_as(src, name, sm, true)
-}
-
-/// [`nvrtc_image`] with (`fast`) or without `--use_fast_math`: without it single-precision
-/// subnormals are not flushed to zero, as a kernel that is to give the host's bits needs.
+/// cannot give one), NUL-terminated for `cuModuleLoadData`. Without `--use_fast_math` (`fast`
+/// false) single-precision subnormals are not flushed to zero, as some kernels require.
 fn nvrtc_image_as(src: &str, name: &str, sm: (c_int, c_int), fast: bool) -> Result<Vec<u8>> {
     let nvrtc = {
         use dlsym::Bindings;
@@ -3935,10 +3925,6 @@ impl CudaBackend {
     pub(crate) fn context(&self) -> Option<*mut c_void> {
         self.bind().then_some(self.ctx)
     }
-    /// `src` compiled for this device (a native binary, or PTX), for [`Self::load_image`].
-    pub(crate) fn compile(&self, src: &str, name: &str) -> Result<Vec<u8>> {
-        nvrtc_image(src, name, self.sm)
-    }
     /// The module for `src` (compiled as `unit`), compiled once per machine: kept in
     /// `$OXINFER_KERNEL_CACHE` (default `~/.cache/oxinfer/kernels`; `0` turns it off) as one file
     /// (`tag` with `{sm}` standing for the compute capability) holding the source and the binary,
@@ -3950,57 +3936,61 @@ impl CudaBackend {
     /// [`Self::cached_module`], compiled with or without `--use_fast_math`
     /// ([`nvrtc_image_as`]; the two under tags of their own).
     fn cached_module_as(&self, src: &str, tag: &str, unit: &str, fast: bool) -> Result<*mut c_void> {
-        let dir = match std::env::var("OXINFER_KERNEL_CACHE") {
-            Ok(v) if v == "0" => None,
-            Ok(v) => Some(std::path::PathBuf::from(v)),
-            // (The library's own tests: a directory of theirs, not the user's.)
-            #[cfg(test)]
-            Err(_) => Some(crate::snapshot::test_kernel_dir()),
-            #[cfg(not(test))]
-            Err(_) => std::env::var("HOME")
-                .ok()
-                .map(|h| std::path::Path::new(&h).join(".cache").join("oxinfer").join("kernels")),
-        };
-        let (ma, mi) = self.sm;
-        let name = format!("{}.bin", tag.replace("{sm}", &format!("sm{ma}{mi}")));
-        // [source length, u64][source][image]
-        if let Some(d) = &dir
-            && let Ok(f) = std::fs::read(d.join(&name))
-            && f.len() >= 8
-        {
-            let n = u64::from_le_bytes(f[..8].try_into().unwrap()) as usize;
-            if f.len() > 8 + n
-                && &f[8..8 + n] == src.as_bytes()
-                && let Ok(m) = self.load_image(&f[8 + n..])
-            {
-                return Ok(m);
-            }
-        }
-        let img = if fast {
-            self.compile(src, unit)?
-        } else {
-            nvrtc_image_as(src, unit, self.sm, false)?
-        };
-        if let Some(d) = &dir {
-            let mut f = (src.len() as u64).to_le_bytes().to_vec();
-            f.extend_from_slice(src.as_bytes());
-            f.extend_from_slice(&img);
-            let _ = write_kernel_cache(d, &name, &f);
-        }
-        self.load_image(&img)
-    }
-    /// Loads a compiled module (from [`Self::compile`]).
-    pub(crate) fn load_image(&self, image: &[u8]) -> Result<*mut c_void> {
         if !self.bind() {
             bail!("cuCtxSetCurrent failed");
         }
-        let mut module: *mut c_void = std::ptr::null_mut();
-        self.check(
-            unsafe { self.cu.cuModuleLoadData(&mut module, image.as_ptr() as *const c_void) },
+        cached_module_current(&self.cu, self.sm, src, tag, unit, fast)
+    }
+}
+
+/// The primary context must already be current. Also used during backend construction, before
+/// there is a `CudaBackend` to bind it. `tag` distinguishes compilation options such as fast math.
+fn cached_module_current(cu: &Cu, sm: (c_int, c_int), src: &str, tag: &str, unit: &str, fast: bool) -> Result<*mut c_void> {
+    let load = |image: &[u8]| -> Result<*mut c_void> {
+        let mut module = std::ptr::null_mut();
+        check(
+            cu,
+            unsafe { cu.cuModuleLoadData(&mut module, image.as_ptr() as *const c_void) },
             "cuModuleLoadData",
         )?;
         Ok(module)
+    };
+    let dir = match std::env::var("OXINFER_KERNEL_CACHE") {
+        Ok(v) if v == "0" => None,
+        Ok(v) => Some(std::path::PathBuf::from(v)),
+        // (The library's own tests: a directory of theirs, not the user's.)
+        #[cfg(test)]
+        Err(_) => Some(crate::snapshot::test_kernel_dir()),
+        #[cfg(not(test))]
+        Err(_) => std::env::var("HOME")
+            .ok()
+            .map(|h| std::path::Path::new(&h).join(".cache").join("oxinfer").join("kernels")),
+    };
+    let (ma, mi) = sm;
+    let name = format!("{}.bin", tag.replace("{sm}", &format!("sm{ma}{mi}")));
+    if let Some(d) = &dir
+        && let Ok(f) = std::fs::read(d.join(&name))
+        && let Some(image) = cached_image(&f, src)
+        && let Ok(m) = load(image)
+    {
+        return Ok(m);
     }
+    let img = nvrtc_image_as(src, unit, sm, fast)?;
+    let module = load(&img)?;
+    if let Some(d) = &dir {
+        let mut f = (src.len() as u64).to_le_bytes().to_vec();
+        f.extend_from_slice(src.as_bytes());
+        f.extend_from_slice(&img);
+        let _ = write_kernel_cache(d, &name, &f);
+    }
+    Ok(module)
+}
+
+/// `[source length, u64][source][image]`. Match the whole source, including the defines for this
+/// device, without trusting a length from the file. Both CUBIN and PTX are saved with a final NUL.
+fn cached_image<'a>(f: &'a [u8], src: &str) -> Option<&'a [u8]> {
+    let image = f.strip_prefix(&(src.len() as u64).to_le_bytes())?.strip_prefix(src.as_bytes())?;
+    (image.len() > 1 && image.last() == Some(&0)).then_some(image)
 }
 
 /// Writes `bytes` as `dir/name` for [`CudaBackend::cached_module_as`] so that a reader sees
@@ -4027,6 +4017,24 @@ fn write_kernel_cache(dir: &std::path::Path, name: &str, bytes: &[u8]) -> std::i
 
 #[cfg(test)]
 mod kernel_cache_tests {
+    #[test]
+    fn image_requires_the_whole_source_and_a_terminated_binary() {
+        use super::cached_image;
+
+        let src = "#define DPREFETCH 0";
+        let mut f = (src.len() as u64).to_le_bytes().to_vec();
+        f.extend_from_slice(src.as_bytes());
+        f.extend_from_slice(b"image\0");
+        assert_eq!(cached_image(&f, src), Some(&b"image\0"[..]));
+        assert!(cached_image(&f, "#define DPREFETCH 1").is_none());
+        assert!(cached_image(&f, "#define DPREFETCH").is_none());
+        for end in 0..f.len() {
+            assert!(cached_image(&f[..end], src).is_none());
+        }
+        f[..8].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(cached_image(&f, src).is_none());
+    }
+
     /// Threads writing the same cache file at once: every write lands, the file is always one
     /// writer's whole contents, and no temporary file is left behind.
     #[test]

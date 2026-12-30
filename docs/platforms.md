@@ -1537,6 +1537,22 @@ exact head's token).
 
 ## CUDA
 
+**Startup (December 30).** The main CUDA module, including the decode kernels, now uses
+the same on-disk cache as the per-format kernels. The default is
+`~/.cache/oxinfer/kernels/decode-fast-sm120.bin` on an RTX 5080.
+`OXINFER_KERNEL_CACHE=DIR` changes the directory and `OXINFER_KERNEL_CACHE=0`
+disables oxinfer's cache. The file name identifies the compute capability and fast
+math. The source must match byte for byte, including the device's prefetch setting
+and the affine Q4 row count. A missing file, a source change or a driver refusal
+leads to a new NVRTC compilation.
+
+On a shared Threadripper 9970X with an RTX 5080 and NVRTC 13.4,
+`CudaBackend::new(0)` took 838 ms before and 123 ms with a cache hit (medians of
+five fresh processes per build in alternating order, driver's own cache warm).
+These times exclude opening the model. With OmniCoder-9B Q4_K_M, `pf_check`
+gave identical tokens and top 20 log probabilities for 64 greedy steps after
+64, 256, 511, 512 and 2048 prompt tokens.
+
 Measured on an RTX 5080 (16 GB, compute capability 12.0) against a 64-core AVX-512 CPU, with a
 3,600-token prompt for the language models; "same" is the CPU path's result compared with `--device
 cuda`.
