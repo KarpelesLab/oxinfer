@@ -1708,6 +1708,30 @@ On each file, `ROWS_CHECK=1 rows_bench MODEL.gguf 14 2,3,4,5,6,7,8` compared
 difference was zero. The prompt's last logits and those of 64 greedy steps
 from `qwen_greedy_dump` matched bit for bit between builds.
 
+**GGUF Q8_0 projections on Metal.** The exact multi-token path on M3-class
+GPUs now uses SIMD-group matrices for Q8_0 where the batch is large enough.
+It applies the scale after each block's dot product to keep the single-token
+kernel's order of operations. The device must first pass a check of its
+multiply-accumulates and reductions.
+
+On the M3 Ultra, the 35B-A3B UD-Q4_K_M file includes 413 Q8_0 tensors.
+The table gives median aggregate tokens/s for `rows_bench` in the `ci`
+profile. Each session began at a different offset in `tools/bench/corpus.txt`
+with 137 prompt tokens. Each setting ran twice with 32 measured steps and
+twice with 64, after two warm-up steps. The runs alternated which setting
+went first. The comparison disabled only Q8_0's matrix kernels with
+`OXINFER_MVK_MMA=Q4_K,q4,NVFP4`.
+
+| Sessions | Previous kernels | Q8_0 matrices enabled |
+|---|---:|---:|
+| 3 | 207.6 | 206.8 |
+| 4 | 236.1 | 241.1 |
+| 6 | 259.2 | 296.9 |
+| 8 | 276.2 | 338.9 |
+
+Across two `ROWS_CHECK=1` runs spanning two to eight sessions, all 355
+token positions had the same logits as their individual steps.
+
 **The CPU.** `forward_batch` takes Qwen4 on the CPU too (`QwenModel::exp_forward_rows`):
 the rows are the columns of the layers' matmuls (the hyper-connections' mixes, the Gated
 DeltaNet and attention projections, the routers and the experts), and each row's n-gram

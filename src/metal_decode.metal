@@ -1724,7 +1724,7 @@ inline void mma_tail(threadgroup float* red, thread const uint* nt, uint t0, boo
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
-// The exact multi-token matvecs of NVFP4, Q4_K and oxinfer Q4 (the INT4 folder's affine
+// The exact multi-token matvecs of NVFP4, Q8_0, Q4_K and oxinfer Q4 (the INT4 folder's affine
 // blocks) on SIMD-group matrices (`H` 5, `MvkKind::Mma`; only where an 8x8x8 f32
 // multiply-accumulate is a chain of fused multiply-adds in k order, as on M3-class GPUs, checked
 // on the device before a plan takes it: `MetalBackend::mma_chains`). The one-token kernels'
@@ -1763,6 +1763,19 @@ inline void mma_w(NvfW w, bool aligned, uint row, uint c, uint fc, thread float4
     wh = e2m1x4(q1 >> sh) * d;
 }
 inline uint mma_xo(NvfW w, uint c, uint k) { return c * 32 + 4 * k; }
+// Q8_0 keeps its scale outside the chain, as in q8_0_dot. Each lane
+// supplies two adjacent groups of four signed bytes to the matrix.
+inline void mma_w(MQ8_0 w, bool, uint row, uint c, uint fc, thread float4& wl, thread float4& wh) {
+    device const ushort* b = (device const ushort*)(w.w + (ulong)row * w.rb + c * 34) + 1 + 2 * fc;
+    wl = c4(b[0], b[1]);
+    wh = c4(b[2], b[3]);
+}
+inline uint mma_xo(MQ8_0 w, uint c, uint k) { return c * 32 + 4 * k; }
+template <typename W>
+inline float mma_scale(W w, uint row, uint c) { return 1.f; }
+inline float mma_scale(MQ8_0 w, uint row, uint c) {
+    return float(*(device const half*)(w.w + (ulong)row * w.rb + c * 34));
+}
 // Q4_K: words fc % 4 and fc % 4 + 1 of the chunk's four, their low nibbles (k 0-3, the low
 // sub-block) or high ones (k 4-7).
 inline void mma_w(MQ4_K f, bool, uint row, uint c, uint fc, thread float4& wl, thread float4& wh) {
@@ -1834,6 +1847,7 @@ inline void mvk_mma(W w, W w2, device const float* x, device float* y, device co
                     if (c >= nch) break;
                     float4 wl, wh;
                     mma_w(wm, aligned, row, c, fc, wl, wh);
+                    const float d = mma_scale(wm, row, c);
                     const uint xo = mma_xo(wm, c, fr);
 #pragma unroll
                     for (uint j = 0; j < NT; j++) {
@@ -1849,8 +1863,8 @@ inline void mvk_mma(W w, W w2, device const float* x, device float* y, device co
                             simdgroup_multiply_accumulate(mc, ma, mb, mc);
                             m[e] = float2(mc.thread_elements()[0], mc.thread_elements()[1]);
                         }
-                        v[l][j][0] += (m[0].x + m[1].x) + (m[2].x + m[3].x);
-                        v[l][j][1] += (m[0].y + m[1].y) + (m[2].y + m[3].y);
+                        v[l][j][0] += d * ((m[0].x + m[1].x) + (m[2].x + m[3].x));
+                        v[l][j][1] += d * ((m[0].y + m[1].y) + (m[2].y + m[3].y));
                     }
                 }
             }
@@ -1922,11 +1936,13 @@ MVK_SIG(NAME) { \
     MGen<NvfW> f = { MK_NVW(wb, sb, p.w_off, p.s_off) }; MGen<NvfW> f2 = { MK_NVW(wb2, sb2, p.w2_off, p.s2_off) }; \
     mvk_body<MGen<NvfW>, X32, 32, NR, KS, TT, H, C>(f, f2, x, y, q, tg, sg, lane, red, gate); }
 
-#define MVK_Q4KM(NAME, KS, TT, G, C) \
+#define MVK_GGUF_M(W, NAME, KS, TT, G, C) \
 MVK_SIG(NAME) { threadgroup float redm[(TT > 8 ? 4 : 2) * KS * 64]; threadgroup float xsm[G > 1 ? MMA_XS(KS, TT, C) : 1]; \
     constant MV& p = q.m; \
-    MQ4_K f = { wb + p.w_off, p.gpr }; MQ4_K f2 = { wb2 + p.w2_off, p.gpr }; \
-    mvk_mma<MQ4_K, KS, TT, C, G>(f, f2, x, y, gate, q, tg, sg, lane, redm, xsm, true); }
+    W f = { wb + p.w_off, p.gpr }; W f2 = { wb2 + p.w2_off, p.gpr }; \
+    mvk_mma<W, KS, TT, C, G>(f, f2, x, y, gate, q, tg, sg, lane, redm, xsm, true); }
+#define MVK_Q80M(NAME, KS, TT, G, C) MVK_GGUF_M(MQ8_0, NAME, KS, TT, G, C)
+#define MVK_Q4KM(NAME, KS, TT, G, C) MVK_GGUF_M(MQ4_K, NAME, KS, TT, G, C)
 #define MVK_Q4M(NAME, KS, TT, G, C) \
 MVK_SIG(NAME) { threadgroup float redm[(TT > 8 ? 4 : 2) * KS * 64]; threadgroup float xsm[G > 1 ? MMA_XS(KS, TT, C) : 1]; \
     constant MV& p = q.m; \

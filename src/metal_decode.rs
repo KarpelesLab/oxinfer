@@ -29,7 +29,7 @@ pub(crate) fn mvk_variant(fmt: MvFmt, n_out: usize, n_in: usize, ks: usize, tt: 
     mvk_variant_with(fmt, n_out, n_in, ks, tt, pair, mma_ok())
 }
 
-/// [`mvk_variant`], with NVFP4's SIMD-group matrix kernels (`mma`: [`mma_chains`] found them
+/// [`mvk_variant`], with SIMD-group matrix kernels (`mma`: [`mma_chains`] found them
 /// exact on this device) or without (the kernels a format's library always holds).
 fn mvk_variant_with(fmt: MvFmt, n_out: usize, n_in: usize, ks: usize, tt: usize, pair: bool, mma: bool) -> (usize, MvkKind, MvkGeo) {
     let long = n_in / fmt.chunk() > 32 * ks;
@@ -115,7 +115,7 @@ fn mvk_variant_with(fmt: MvFmt, n_out: usize, n_in: usize, ks: usize, tt: usize,
 
 /// Whether [`mma_chains`] found the device's f32 SIMD-group multiply-accumulate to be a chain of
 /// fused multiply-adds in k order (and its SIMD-group sum an xor butterfly): the exact matrix
-/// kernels of NVFP4, Q4_K and oxinfer Q4 ([`MvkKind::Mma`]) are taken only then, on M3-class
+/// kernels of NVFP4, Q8_0, Q4_K and oxinfer Q4 ([`MvkKind::Mma`]) are taken only then, on M3-class
 /// GPUs (measured there). `OXINFER_MVK_MMA=0`: never (see [`mma_fmt_on`]).
 pub(crate) fn mma_ok() -> bool {
     MMA_CHAINS.get() == Some(&true)
@@ -133,6 +133,10 @@ fn mma_fmt_on(fmt: MvFmt) -> bool {
 /// The token count from which the multi-token matvecs of a format with [`MvkKind::Mma`] of
 /// `n_out` rows ([`MVK_FEW_ROWS`] or more) take it (`OXINFER_MVK_MMA_FROM=n`: n for all).
 /// Measured with `decode_mvk_bench` on an M3 Ultra, us, the exact kernels before / these:
+/// - Q8_0: keep the scale outside each block's dot product. At 2 / 3 / 8 tokens a
+///   24832 x 2048 matrix took 74 / 112, 147 / 112, 405 / 116 us. Short projections
+///   can take longer on the matrices, e.g. 2048 x 512 up to 6 tokens. Gate/up pairs
+///   at width 2048 also need more tokens to make up for the larger threadgroups.
 /// - NVFP4: 3 for rows of more than 8192 values, else 4; gate / up pairs 3 (fewer tokens: the
 ///   packed codes, see [`mvk_variant`]). Muse Glimmer's shapes at 2 / 3 / 8 / 16 tokens, before
 ///   the packed codes: 6656 x 19968
@@ -169,6 +173,15 @@ fn mma_from(fmt: MvFmt, n_out: usize, n_in: usize, pair: bool) -> usize {
     }
     let nvfp4 = fmt == MvFmt::Gguf(GgmlType::NVFP4);
     match fmt {
+        MvFmt::Gguf(GgmlType::Q8_0) => match (n_out, n_in, pair) {
+            (..512, _, _) => 7,
+            (..MVK_FEW_ROWS, _, _) => 5,
+            (_, ..=2048, true) => 8,
+            (_, ..=3072, true) => 5,
+            (4096.., ..=512 | 2048, false) => 3,
+            (_, ..=1024, false) => 7,
+            _ => 4,
+        },
         MvFmt::Q4 if pair => 4,
         _ if pair => 3,
         // (In a step these run beside the query projections: NVFP4's 256-row keys and values
@@ -520,7 +533,7 @@ pub(crate) enum MvkKind {
     /// into the mantissas of two halves of 1024, 1024 taken off, the exact values): fewer
     /// integer conversions at each use, the same products.
     PackedH = 4,
-    /// NVFP4, Q4_K and oxinfer Q4 on SIMD-group matrices, every row its one-token kernel's bits
+    /// NVFP4, Q8_0, Q4_K and oxinfer Q4 on SIMD-group matrices, every row its one-token kernel's bits
     /// (`mvk_mma` in the shader): 8 rows a threadgroup, the tokens 8 a tile, where an f32
     /// multiply-accumulate is a chain of fused multiply-adds ([`mma_chains`]).
     Mma = 5,
@@ -556,7 +569,7 @@ impl MvkKind {
         match self {
             MvkKind::Packed | MvkKind::OneP => fmt.packs(),
             MvkKind::PackedH => fmt == MvFmt::Gguf(GgmlType::Q4_K),
-            MvkKind::Mma => matches!(fmt, MvFmt::Q4 | MvFmt::Gguf(GgmlType::NVFP4 | GgmlType::Q4_K)),
+            MvkKind::Mma => matches!(fmt, MvFmt::Q4 | MvFmt::Gguf(GgmlType::NVFP4 | GgmlType::Q4_K | GgmlType::Q8_0)),
             _ => true,
         }
     }
@@ -736,13 +749,14 @@ impl MvFmt {
     }
     /// The multi-token instantiation (up to `tt` tokens; see `mvk_body` in the shader).
     fn instantiate_k(self, nr: usize, ks: usize, tt: usize, kind: MvkKind, g: MvkGeo) -> String {
-        // (Q4_K's and Q4's SIMD-group matrix kernels have macros of their own: `mvk_mma`.)
-        let q4m = match self {
+        // The SIMD-group matrix kernels with a macro of their own (`mvk_mma`).
+        let mma = match self {
+            MvFmt::Gguf(GgmlType::Q8_0) => Some("MVK_Q80M"),
             MvFmt::Gguf(GgmlType::Q4_K) => Some("MVK_Q4KM"),
             MvFmt::Q4 => Some("MVK_Q4M"),
             _ => None,
         };
-        if let (MvkKind::Mma, Some(mac)) = (kind, q4m) {
+        if let (MvkKind::Mma, Some(mac)) = (kind, mma) {
             return format!("{mac}({}, {ks}, {tt}, {}, {})", self.mvk_name(nr, ks, tt, kind, g), g.g, g.c);
         }
         // (The one-token kernel's weight type: the same chunk arithmetic, see `wdot`.)
@@ -2445,12 +2459,21 @@ impl MetalBackend {
             } else {
                 ks
             };
-            let (nr, kind, mut g) = mvk_variant(fmt, n_out, n_in, ks, tt, pair);
+            let (mut nr, mut kind, mut g) = mvk_variant(fmt, n_out, n_in, ks, tt, pair);
             let mut pipe = self.mvk_pipe(fmt, nr, ks, tt, kind, g)?;
             if kind == MvkKind::Mma {
-                // (8 rows a threadgroup, KS SIMD-groups a matrix, g copies of them.)
-                pipes[i] = (pipe, 8, 32 * ks * (1 + pair as usize) * g.g);
-                continue;
+                // Eight rows per threadgroup, KS SIMD-groups per matrix.
+                // Pairs and short projections can need more than 128 threads.
+                let threads = 32 * ks * (1 + pair as usize) * g.g;
+                if self.guard.limit(pipe) >= threads {
+                    pipes[i] = (pipe, 8, threads);
+                    continue;
+                }
+                (nr, kind, g) = mvk_variant_with(fmt, n_out, n_in, ks, tt, pair, false);
+                if kind == MvkKind::Mma {
+                    return None;
+                }
+                pipe = self.mvk_pipe(fmt, nr, ks, tt, kind, g)?;
             }
             // The larger groups of NVFP4 pairs need 512 threads. The same kernel with
             // one row group (also compiled for few rows) takes 128 on a smaller device.
@@ -5170,7 +5193,7 @@ impl MetalBackend {
     }
 
     fn build_plan_inner(&self, g: &Graph, tokens: usize, fast: bool, pf: bool) -> Option<MetalPlan<'_>> {
-        // (Whether NVFP4's multi-token matvecs may take the SIMD-group matrices: once.)
+        // (Whether multi-token matvecs may take the SIMD-group matrices: once.)
         if tokens > 1 {
             mma_chains(self);
         }
@@ -13898,7 +13921,7 @@ mod tests {
         }
     }
 
-    /// The SIMD-group matrix kernels ([`MvkKind::Mma`]) of NVFP4, Q4_K and oxinfer Q4 (with no
+    /// The SIMD-group matrix kernels ([`MvkKind::Mma`]) of NVFP4, Q8_0, Q4_K and oxinfer Q4 (with no
     /// offsets, an offset per block of 32 and one per 256 values, the INT4 folder's) against the
     /// one-token kernel, bit for bit: every mode, 1 to 16 tokens, 1, 2 and 4 SIMD-groups a row
     /// (NVFP4: 4, its only one-token split), Muse Glimmer's row lengths and a last partial
@@ -13914,7 +13937,8 @@ mod tests {
         let f = Fns::new(&be);
         let mut seed = 77u64;
         let fmts = [
-            (MvFmt::Gguf(GgmlType::Q4_K), 0u32),
+            (MvFmt::Gguf(GgmlType::Q8_0), 0u32),
+            (MvFmt::Gguf(GgmlType::Q4_K), 0),
             (MvFmt::Q4, 0),
             (MvFmt::Q4, 1),
             (MvFmt::Q4, 8),
