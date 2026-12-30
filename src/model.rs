@@ -2239,6 +2239,13 @@ pub struct LayerCache {
     limit: usize,
 }
 
+/// Initialized rows of a cache being restored, in the precision the session uses.
+pub(crate) enum KvRowsMut<'a> {
+    F32(&'a mut [f32], &'a mut [f32]),
+    F16(&'a mut [half::f16], &'a mut [half::f16]),
+    Q8(&'a mut [u8], &'a mut [u8]),
+}
+
 impl LayerCache {
     pub(crate) fn new(n_kv: usize, hd: usize) -> Self {
         Self {
@@ -2393,6 +2400,30 @@ impl LayerCache {
             self.n_kv * crate::kv_q8::row_bytes(self.hd)
         } else {
             self.n_kv * self.hd
+        }
+    }
+    /// Destinations for a snapshot's keys and values after both sizes have been checked.
+    /// Leave the same spare room for decoding as a push of the restored rows would.
+    pub(crate) fn restore_rows(&mut self, len: usize) -> KvRowsMut<'_> {
+        debug_assert_eq!(self.len, 0);
+        let n = len * self.pos_elems();
+        let room = if self.room() < len {
+            kv_grow(self.room(), len, self.limit) * self.pos_elems()
+        } else {
+            n
+        };
+        fn rows<T: Copy + Default>(v: &mut Vec<T>, n: usize, room: usize) -> &mut [T] {
+            if v.capacity() < room {
+                *v = vec![T::default(); room];
+            }
+            v.resize(n, T::default());
+            v
+        }
+        self.len = len;
+        match self.fmt {
+            KvFmt::F16 => KvRowsMut::F16(rows(&mut self.kh, n, room), rows(&mut self.vh, n, room)),
+            KvFmt::Q8 => KvRowsMut::Q8(rows(&mut self.kq, n, room), rows(&mut self.vq, n, room)),
+            KvFmt::F32 => KvRowsMut::F32(rows(&mut self.k, n, room), rows(&mut self.v, n, room)),
         }
     }
     /// Room for `pos` positions in all (on huge pages where the system gives them on request,

@@ -498,12 +498,11 @@ impl SnapReader {
         self.sections.get(self.next).is_some_and(|s| s.name == name)
     }
 
-    fn take<T: Copy + Default>(&mut self, name: &str, kind: Kind, count: Option<u64>, max: u64) -> Result<Vec<T>> {
+    fn check(&self, index: usize, name: &str, kind: Kind, count: Option<u64>, max: u64) -> Result<usize> {
         let s = self
             .sections
-            .get(self.next)
-            .with_context(|| format!("snapshot: missing section {name}"))?
-            .clone();
+            .get(index)
+            .with_context(|| format!("snapshot: missing section {name}"))?;
         if s.name != name || s.kind != kind {
             bail!(
                 "snapshot: expected section {name} ({}), found {} ({})",
@@ -517,10 +516,15 @@ impl SnapReader {
             None if s.count > max => bail!("snapshot: section {name} too large ({} elements)", s.count),
             _ => {}
         }
+        usize::try_from(s.count).context("snapshot: section size")
+    }
+
+    /// Read a checked section straight into the session's storage. Verify its checksum
+    /// over the stored bytes, before any byte swaps.
+    fn read_values<T: Copy>(&mut self, name: &str, out: &mut [T]) -> Result<()> {
         self.next += 1;
-        let mut v = vec![T::default(); s.count as usize];
-        // SAFETY: plain numbers, every bit pattern valid.
-        let raw = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, std::mem::size_of_val(v.as_slice())) };
+        // SAFETY: only plain numeric slices, without padding and with every bit pattern valid.
+        let raw = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, std::mem::size_of_val(out)) };
         self.f.read_exact(raw).with_context(|| format!("snapshot: section {name}"))?;
         self.sum.update(raw);
         if cfg!(target_endian = "big") {
@@ -529,6 +533,13 @@ impl SnapReader {
                 c.reverse();
             }
         }
+        Ok(())
+    }
+
+    fn take<T: Copy + Default>(&mut self, name: &str, kind: Kind, count: Option<u64>, max: u64) -> Result<Vec<T>> {
+        let n = self.check(self.next, name, kind, count, max)?;
+        let mut v = vec![T::default(); n];
+        self.read_values(name, &mut v)?;
         Ok(v)
     }
 
@@ -538,9 +549,8 @@ impl SnapReader {
     }
     /// The next section into `out` (exactly its length).
     pub fn f32s_into(&mut self, name: &str, out: &mut [f32]) -> Result<()> {
-        let v = self.f32s(name, out.len())?;
-        out.copy_from_slice(&v);
-        Ok(())
+        self.check(self.next, name, Kind::F32, Some(out.len() as u64), 0)?;
+        self.read_values(name, out)
     }
     /// The next section, `name`, of at most `max` u32 values.
     pub fn u32s(&mut self, name: &str, max: usize) -> Result<Vec<u32>> {
@@ -644,37 +654,60 @@ pub(crate) fn write_kv<W: Write>(w: &mut SnapWriter<W>, name: &str, c: &crate::m
 /// would hold (half ones into an f32 or q8 cache, q8 ones into an f32 or half one: widened,
 /// or rounded twice) are counted in [`SnapReader::kv_widened`]: the engine refuses those.
 pub(crate) fn read_kv(r: &mut SnapReader, name: &str, c: &mut crate::model::LayerCache, len: usize) -> Result<()> {
+    use crate::model::{KvFmt, KvRowsMut};
     let n = len.checked_mul(c.n_kv * c.hd).context("snapshot: KV size")?;
     c.truncate(0);
-    if r.next_is(&format!("{name}.kq")) {
-        let nb = len
-            .checked_mul(c.n_kv * crate::kv_q8::row_bytes(c.hd))
-            .context("snapshot: KV size")?;
+    let (fmt, suffix, kind, count) = if r.next_is(&format!("{name}.kq")) {
         if !crate::kv_q8::fits(c.hd) {
             bail!("snapshot: q8 rows of {name} for heads of {}", c.hd);
         }
-        let k = r.i8s(&format!("{name}.kq"), nb)?;
-        let v = r.i8s(&format!("{name}.vq"), nb)?;
-        if !c.is_q8() {
-            r.widened += 1;
+        let nb = len
+            .checked_mul(c.n_kv * crate::kv_q8::row_bytes(c.hd))
+            .context("snapshot: KV size")?;
+        (KvFmt::Q8, "q", Kind::I8, nb)
+    } else if r.next_is(&format!("{name}.kh")) {
+        (KvFmt::F16, "h", Kind::U16, n)
+    } else {
+        (KvFmt::F32, "", Kind::F32, n)
+    };
+    let (key, value) = (format!("{name}.k{suffix}"), format!("{name}.v{suffix}"));
+    if fmt == c.fmt() {
+        // Validate both sections before sizing the cache from the stored position count.
+        r.check(r.next, &key, kind, Some(count as u64), 0)?;
+        r.check(r.next + 1, &value, kind, Some(count as u64), 0)?;
+        match c.restore_rows(len) {
+            KvRowsMut::F32(k, v) => {
+                r.read_values(&key, k)?;
+                r.read_values(&value, v)?;
+            }
+            KvRowsMut::F16(k, v) => {
+                r.read_values(&key, k)?;
+                r.read_values(&value, v)?;
+            }
+            KvRowsMut::Q8(k, v) => {
+                r.read_values(&key, k)?;
+                r.read_values(&value, v)?;
+            }
         }
+    } else if fmt == KvFmt::Q8 {
+        let k = r.i8s(&key, count)?;
+        let v = r.i8s(&value, count)?;
+        r.widened += 1;
         // SAFETY: int8 as bytes, the same size and alignment.
         let u8s = |b: &[i8]| -> &[u8] { unsafe { std::slice::from_raw_parts(b.as_ptr() as *const u8, b.len()) } };
         c.push_q8(u8s(&k), u8s(&v), len);
-    } else if r.next_is(&format!("{name}.kh")) {
-        let k = r.u16s(&format!("{name}.kh"), n)?;
-        let v = r.u16s(&format!("{name}.vh"), n)?;
-        if !c.is_half() {
-            r.widened += 1;
-        }
+    } else if fmt == KvFmt::F16 {
+        let k = r.u16s(&key, n)?;
+        let v = r.u16s(&value, n)?;
+        r.widened += 1;
         c.push_f16(
             half::slice::HalfBitsSliceExt::reinterpret_cast(&k[..]),
             half::slice::HalfBitsSliceExt::reinterpret_cast(&v[..]),
             len,
         );
     } else {
-        let k = r.f32s(&format!("{name}.k"), n)?;
-        let v = r.f32s(&format!("{name}.v"), n)?;
+        let k = r.f32s(&key, n)?;
+        let v = r.f32s(&value, n)?;
         c.push(&k, &v, len);
     }
     if r.next_is(&format!("{name}.aux_dim")) {
@@ -1214,6 +1247,13 @@ mod tests {
         assert_eq!(r.meta()["model"], "m");
         assert_eq!(r.u32s("tokens", 10).unwrap(), [1, 2, 3]);
         assert!(r.f32s("a", 1000).is_err(), "length checked before reading");
+        let mut dst = vec![9.0; a.len()];
+        assert!(r.f32s_into("a", &mut dst[1..]).is_err());
+        assert!(dst.iter().all(|&n| n == 9.0));
+        r.f32s_into("a", &mut dst).unwrap();
+        assert_eq!(dst, a);
+        assert_eq!(r.u64s("n", 2).unwrap(), [7, u64::MAX]);
+        r.finish().unwrap();
         let mut r = SnapReader::open(&p).unwrap();
         r.u32s("tokens", 10).unwrap();
         assert_eq!(r.f32s("a", 1001).unwrap(), a);
@@ -1225,10 +1265,22 @@ mod tests {
         std::fs::write(&p, &b).unwrap();
         let mut r = SnapReader::open(&p).unwrap();
         r.u32s("tokens", 10).unwrap();
-        r.f32s("a", 1001).unwrap();
+        r.f32s_into("a", &mut dst).unwrap();
         r.u64s("n", 2).unwrap();
         assert!(r.finish().is_err());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn restore_checks_both_kv_sections_before_allocating() {
+        let mut w = SnapWriter::new(Vec::new()).unwrap();
+        w.f32s("kv.k", &[1.; 64]).unwrap();
+        w.f32s("kv.v", &[2.; 63]).unwrap();
+        let bytes = w.finish(json!({})).unwrap().0;
+        let mut r = SnapReader::from_bytes(bytes.into()).unwrap();
+        let mut c = crate::model::LayerCache::new(1, 32);
+        assert!(read_kv(&mut r, "kv", &mut c, 2).unwrap_err().to_string().contains("kv.v"));
+        assert_eq!((c.len, c.heap_bytes()), (0, 0));
     }
 
     #[test]

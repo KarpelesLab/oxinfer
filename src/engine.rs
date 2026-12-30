@@ -4522,7 +4522,9 @@ impl Engine {
         media.retain(|m| m.0 < n);
         let passes = crate::snapshot::passes_from_meta(r.meta(), n);
         let pass_keys = crate::snapshot::pass_keys_from_meta(r.meta(), &passes);
-        self.reset();
+        // As for an unrelated prompt, reuse the session's small caches and page-aligned
+        // states. A failed restore below still drops all of the partially read buffers.
+        self.start_over();
         let res = (|| -> Result<Vec<u32>> {
             let toks = r.u32s("tokens", n)?;
             if toks.len() != n {
