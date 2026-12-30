@@ -983,6 +983,26 @@ grows.
   after 3072. Each build ran twice, reversing the order, with prefixes of
   `tools/bench/corpus.txt`, 96 greedy output tokens, drafting, lookup and prompt
   caching off. Generated IDs and top-five log probabilities matched bit for bit.
+- **Long text prompts.** With both the compact recurrence and the ARM indexer,
+  Nano as stored ran the same raw prompts as 79ea2ff8. The table gives median
+  tokens/s from two runs of each build on the M3 Ultra (`ci` profile), reversing
+  the order. Checksums of generated IDs and top-five log probabilities matched
+  on every prompt.
+
+  | Prompt tokens | Prompt, before → after | Decode, before → after |
+  |---:|---:|---:|
+  | 4,096 | 435.6 → 435.6 | 41.3 → 45.9 |
+  | 16,384 | 395.6 → 395.8 | 41.9 → 43.5 |
+  | 33,792 | 339.0 → 341.5 | 39.7 → 42.7 |
+
+  A separate run at 65,536 tokens read the prompt at 292.7 tokens/s and decoded
+  at 41.5 tokens/s after the changes. There was no baseline run at that length.
+
+  Each run used `Engine::complete_ids` with the token IDs from
+  `tools/bench/corpus.txt` repeated to length, a 131,072-token context limit and
+  48 greedy output tokens. Each prompt started from a reset session, with
+  drafting, lookup and prompt caching off. The `depth` option of
+  `examples/parity_bench.rs` uses the same input construction.
 - **A token's result does not depend on its pass or on the device's limits.** A sum over a
   row is taken in fixed places (1024 for the streams, 16 a state row in the recurrence),
   each place by one thread whatever the threadgroup's size, and the places are added in one
