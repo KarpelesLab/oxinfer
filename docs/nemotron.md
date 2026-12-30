@@ -92,6 +92,24 @@ requests the union of experts selected by the current prompt chunk or
 batch. Each expert's two projections share one cache entry. The recurrent
 state and attention caches stay in the session and are saved as usual.
 
+**Sizing the expert cache.** With the original BF16 Cascade 3 checkpoint,
+both budgets below kept the same 3.68 GB of shared weights resident. The
+larger budget left room to cache 12 GiB of the 58.76 GB of routed experts.
+On a shared x86 Linux host, the same 122-token reply used 16,836 expert
+lookups in each run. Increasing the cache saved about 55% of the reported
+decode reads. Elapsed times varied with host load.
+
+| Streaming options | Expert hits | Decode reads, GB | Decode time, s |
+|---|---:|---:|---:|
+| `--cache-budget-gb 5` (0.51 GB for experts) | 1,646 | 291.69, 292.18 | 105.31, 116.47 |
+| `--cache-budget-gb 18 --expert-cache-mb 12288` | 10,002 | 130.22, 131.67 | 53.79, 82.09 |
+
+The runs used `--device cpu --mmap --stream --threads 12 --prompt-cache none
+--think --temp 0 --max-tokens 144` with “What is 17 times 23 plus 5?
+Answer briefly.” The second pair ran in reverse order. All four replies
+matched byte for byte. The stream counters measure requested data.
+The OS may serve some of those reads from its own cache.
+
 ### Session snapshots
 
 Nemotron-H text generation, including Lightning and Nemotron-Labs Cascade 3, uses
