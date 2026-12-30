@@ -4,6 +4,18 @@ import { gzipSync } from 'node:zlib';
 import { HttpImage } from '../src/lib/image.js';
 import { HttpChat, WasmChat } from '../src/lib/chat.js';
 import { loadFromFolder, loadModel } from '../src/lib/loader.js';
+import { catalogFamilies, catalogFit, catalogVersion } from '../src/lib/native.js';
+
+const baseModel = { model: 'sand-ai/MAGI-2', family: 'magi-2', family_name: 'MAGI-2', family_pick: true };
+const packed = { ...baseModel, model: 'AtomicChat/MAGI-2-W3A8', packaging: 'W3A8', family_pick: false, servable: false, variants: [{ runs_on: 'catalog-only' }] };
+const [family] = catalogFamilies([baseModel, packed]);
+assert.equal(catalogVersion(family, ' atomicchat/MAGI-2-w3a8 '), packed);
+assert.equal(catalogVersion(family, 'magi-2 W3A8'), packed);
+assert.equal(catalogVersion(family, 'AtomicChat'), packed);
+assert.equal(catalogVersion(family, 'MAGI-2'), null);
+assert.equal(catalogVersion(family, ''), null);
+assert.equal(family.pick, baseModel);
+assert.equal(catalogFit(packed, 1024).text, 'Catalog only');
 
 const files = new Map();
 const g = {

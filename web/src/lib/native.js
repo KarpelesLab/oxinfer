@@ -302,6 +302,21 @@ export function catalogFamilies(models) {
   return [...by.values()];
 }
 
+// A search for one repository or packaging should show that version's size and
+// availability. A broader search leaves the family's hardware pick in place.
+export function catalogVersion(family, query) {
+  const q = query.trim().toLowerCase();
+  if (!q || family.members.length < 2) return null;
+  const exact = family.members.find((m) => m.model.toLowerCase() === q);
+  if (exact) return exact;
+  const words = q.split(/\s+/);
+  const matches = family.members.filter((m) => {
+    const name = [family.name, m.model, m.packaging, m.derivative].join(' ').toLowerCase();
+    return words.every((w) => name.includes(w));
+  });
+  return matches.length === 1 ? matches[0] : null;
+}
+
 /// The variant of a catalog entry it runs as here by default (the server's `recommended`).
 export function recommendedVariant(m) {
   return m.variants.find((v) => v.recommended) || m.variants[0];

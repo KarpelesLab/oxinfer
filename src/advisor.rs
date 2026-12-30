@@ -1,5 +1,6 @@
-//! What runs on this machine: the models oxinfer was tested with, checked against the detected
-//! memory, GPU and free disk space, with an estimate of the decoding speed (`oxinfer --models`).
+//! The curated model catalog (`oxinfer --models`). Checks models against the detected memory,
+//! GPU and free disk space and estimates text decoding speed. Catalog-only entries have no
+//! execution plan or speed estimate.
 //!
 //! The estimate is the cost model the measurements follow: a decoded token reads every dense
 //! weight once, so its time is the bytes read per token over the rate at which the kernel of that

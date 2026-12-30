@@ -4,7 +4,7 @@
 // expanded to pick a variant, read the note and set it up. The best variant for this machine is
 // preselected (one in use or downloaded, else the server's `family_pick`).
 import { computed, reactive, ref, watch } from 'vue';
-import { store, catalogFamilies, catalogFit, recommendedVariant, fmtParams, fmtGb } from '../lib/native.js';
+import { store, catalogFamilies, catalogFit, catalogVersion, recommendedVariant, fmtParams, fmtGb } from '../lib/native.js';
 
 const props = defineProps({
   catalog: { type: Object, default: null },
@@ -138,11 +138,11 @@ const families = computed(() =>
   }),
 );
 
-// The entry a family's row shows and Set up uses: the one picked, else one in use or downloaded
-// (servable), else the server's proposal.
+// Manual choices take precedence over search matches, local copies and the server's proposal.
 function current(f) {
   const picked = f.members.find((m) => m.model === chosen[f.id]);
   if (picked) return picked;
+  if (f.match) return f.match;
   const here = f.members.filter((m) => m.servable !== false && stateOf(m).rank <= 2).sort((a, b) => stateOf(a).rank - stateOf(b).rank);
   return here[0] || f.pick;
 }
@@ -183,7 +183,10 @@ function toggleCap(c) {
 // Everything but the fit filter, then the fit filter (its hidden count).
 const matching = computed(() => {
   const q = query.value.trim().toLowerCase();
-  return families.value.filter((f) => (group.value === 'all' || f.group === group.value) && caps.value.every((c) => f.caps.has(c)) && (!q || q.split(/\s+/).every((w) => f.hay.includes(w))));
+  const words = q ? q.split(/\s+/) : [];
+  return families.value
+    .filter((f) => (group.value === 'all' || f.group === group.value) && caps.value.every((c) => f.caps.has(c)) && words.every((w) => f.hay.includes(w)))
+    .map((f) => (q ? { ...f, match: catalogVersion(f, q) } : f));
 });
 const hidden = computed(() => (fitsOnly.value ? matching.value.filter((f) => !f.fits).length : 0));
 
@@ -241,7 +244,8 @@ function summary(note) {
 }
 
 function accelText(m) {
-  return (recommendedVariant(m).accelerator || '').replace(/, streamed from disk$/, '');
+  const v = recommendedVariant(m);
+  return v.runs_on === 'catalog-only' ? '' : (v.accelerator || '').replace(/, streamed from disk$/, '');
 }
 
 function presetsOf(f) {
@@ -268,7 +272,7 @@ function clearFilters() {
 <template>
   <section class="catalog-section" aria-labelledby="cat-h">
     <h2 id="cat-h">Catalog</h2>
-    <p class="hint">The models oxinfer was tested with, one row per model, checked against this computer’s memory, GPU and free disk space. Open a row for its versions (quantizations, formats, uncensored builds) and its notes.</p>
+    <p class="hint">Search by model, publisher or format. Open a row to compare versions and check which ones can run on this computer.</p>
     <div class="filters">
       <div class="modes tabs" role="group" aria-label="Kind of model">
         <button v-for="[g, label] in GROUPS.filter(([g]) => counts[g] || g === 'all' || g === group)" :key="g" type="button" :aria-pressed="group === g" @click="group = g">
@@ -293,7 +297,7 @@ function clearFilters() {
       </div>
       <p class="hint result-count" role="status" aria-live="polite">
         <template v-if="catalog">
-          {{ shown.length }} model{{ shown.length === 1 ? '' : 's' }}<template v-if="hidden">, {{ hidden }} more that do not fit this computer <button type="button" class="link" @click="fitsOnly = false">Show them</button></template>
+          {{ shown.length }} model{{ shown.length === 1 ? '' : 's' }}<template v-if="hidden">, {{ hidden }} hidden by “Fits this computer” <button type="button" class="link" @click="fitsOnly = false">Show them</button></template>
         </template>
       </p>
     </div>

@@ -700,6 +700,10 @@ covers those shards alone. The text encoder, tokenizer, TurboVAED video
 decoder and EAR audio decoder are separate. The upstream MAGI license
 limits use to non-commercial applications.
 
+In the local web interface, open **Models**, clear **Fits this computer**
+and search for `AtomicChat/MAGI-2-W3A8`. The MAGI-2 row shows the W3A8
+size and availability. Expand it to compare the two versions.
+
 W3A8 is a fixed checkpoint format with groups of 16 weights and a
 256-wide rotation. The 72 packed expert banks have their own codebooks
 and scales. The full pipeline and those expert banks have no execution
