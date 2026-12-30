@@ -296,8 +296,9 @@ oxinfer --model "$pack" --device metal --gpu-cache-mb all -p "What is a red gian
 oxinfer serve --model "qwen=$pack,device=metal,cold_cache_mb=256,gpu_cache_mb=4096"
 ```
 
-With `--gpu-cache-mb all`, Metal reads each cold expert into a shared buffer
-when building the plan. This costs more memory and a longer initial read.
+With `--gpu-cache-mb all`, Metal tries to put every cold expert on the
+GPU when building the plan. It can reuse warm files directly on macOS.
+Otherwise it reads each cold expert into a shared buffer.
 The plan checks the system and app memory reserves, Metal's working set and
 buffer limit, and leaves 1 GiB for sessions. If the experts do not fit, it
 uses the default demand-loaded cache. `--profile` shows the actual allocation
@@ -307,15 +308,16 @@ When every expert is resident, including on a whole pack, the GPU selects
 the routed experts' addresses in ascending expert order. One command buffer
 can run a decode step without stopping for the host at each layer.
 
-On macOS the default, `auto`, can use the cold files directly without
+On macOS both `auto` (the default) and `all` can use the cold files directly without
 copying them to another buffer. All their pages must already be in memory.
 The plan checks this at load time, skips the mapping under memory pressure
 and leaves at least half the room remaining after the above reserves free.
 Metal reads the files in place for the life of the plan. As with the other
 mapped weights, leave the files unchanged while the model is loaded.
 
-A cold start, a refused mapping or an explicit `--cold-cache-mb` keeps the
-demand-loaded cache at the host budget (256 MiB by default). On iOS
+A cold start, a refused mapping or an explicit `--cold-cache-mb` skips
+this reuse. In `auto` mode, Metal then loads experts on demand within the
+host budget (256 MiB by default). On iOS
 `auto` always uses that budget. To keep the 256 MiB cache on every run,
 pass `--gpu-cache-mb 256`.
 A numeric `--gpu-cache-mb` chooses a separate Metal budget for demand loading
@@ -366,6 +368,16 @@ opposite orders. Fresh APFS clones supplied the cold files. On both cold
 starts `auto` used the 256 MiB cache. Load times include the device check.
 The short prompts can still use the CPU cache. The two 64-token runs
 made no further cold reads with the mapped files.
+
+With `--gpu-cache-mb all` on the same Mac and split pack, reusing warm
+files reduced median load time from 2.20 to 1.42 seconds and the peak
+memory footprint reported by `/usr/bin/time -l` from 10.40 to 1.84 GB.
+The 8.55 GB of file-backed weights still occupy the system page cache.
+Each build had two warm starts in opposite orders. A cold APFS clone
+per build took 4.08 and 4.06 seconds respectively. Both cold starts and
+a separate warm run with `--cold-cache-mb 256` used the shared buffer.
+After both 128 and 512 raw prompt tokens, all 32 greedy outputs and
+top-five log probabilities matched bit for bit across these runs.
 
 ### Mixed-size cold experts on Metal
 

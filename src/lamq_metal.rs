@@ -1019,7 +1019,7 @@ fn cache_room(be: &MetalBackend) -> usize {
 
 /// On a Mac with plenty of room, reuse files that are already in the
 /// page cache. Keep at least half the remaining room free. A missing
-/// page, an unaligned entry or a refused view keeps demand loading.
+/// page, an unaligned entry or a refused view declines the mapping.
 #[cfg(target_os = "macos")]
 fn cached_files(
     bd: &mut Build,
@@ -1298,11 +1298,17 @@ fn build(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_
     use crate::lamq::GpuCache;
     let policy = cold_store.as_ref().map_or(GpuCache::Auto, |s| s.gpu_cache());
     let room = cold_store.as_ref().map_or(0, |_| cache_room(be));
-    let loaded = match &cold_store {
+    // A warm mapping also satisfies an explicit request to preload
+    // every expert. If any file is cold or cannot be wrapped, All still
+    // gets the compact preload and Auto keeps loading on demand.
+    let mapped = match &cold_store {
         #[cfg(target_os = "macos")]
-        Some(store) if policy == GpuCache::Auto => cached_files(&mut bd, store, &mut layers, room),
-        Some(store) if policy == GpuCache::All => preload(&mut bd, store, &mut layers, room)?.map(|(buf, a)| (vec![buf], a)),
+        Some(store) if matches!(policy, GpuCache::Auto | GpuCache::All) => cached_files(&mut bd, store, &mut layers, room),
         _ => None,
+    };
+    let loaded = match (mapped, &cold_store) {
+        (None, Some(store)) if policy == GpuCache::All => preload(&mut bd, store, &mut layers, room)?.map(|(buf, a)| (vec![buf], a)),
+        (mapped, _) => mapped,
     };
     let resident = cold_store.is_none() || loaded.is_some();
     let route_error = if resident {
