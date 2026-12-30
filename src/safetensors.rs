@@ -114,6 +114,21 @@ enum Storage {
     Host(crate::fsx::HostFile),
 }
 
+/// Sample the same regions of large shards whether mapped, held by the host or
+/// read a range at a time. A checkpoint's end and midpoint are always included.
+pub(crate) fn sample_shard(len: u64, mut hash: impl FnMut(u64, usize) -> Result<u64>) -> Result<u64> {
+    if len <= 8 << 20 {
+        return hash(0, len as usize);
+    }
+    const PAGE: usize = 4096;
+    let mut samples = len.to_le_bytes().to_vec();
+    for i in 0..=16 {
+        let start = ((len - PAGE as u64) as u128 * i / 16) as u64;
+        samples.extend_from_slice(&hash(start, PAGE)?.to_le_bytes());
+    }
+    Ok(crate::snapshot::hash_fast(&samples))
+}
+
 impl Storage {
     fn snapshot_hash(&self) -> Result<u64> {
         use crate::snapshot::hash_fast;
@@ -121,26 +136,16 @@ impl Storage {
             Storage::Host(h) => h.len,
             other => other.bytes().len(),
         };
-        let hash = |start: usize, count: usize| -> Result<u64> {
+        sample_shard(len as u64, |offset, count| {
             if let Storage::Host(h) = self {
                 let mut buf = vec![0; count];
-                crate::fsx::read_host(*h, start as u64, &mut buf)?;
+                crate::fsx::read_host(*h, offset, &mut buf)?;
                 Ok(hash_fast(&buf))
             } else {
+                let start = offset as usize;
                 Ok(hash_fast(&self.bytes()[start..start + count]))
             }
-        };
-        if len <= 8 << 20 {
-            return hash(0, len);
-        }
-        const PAGE: usize = 4096;
-        let mut samples = (len as u64).to_le_bytes().to_vec();
-        // Include both ends and the midpoint. Use wide arithmetic for large 32-bit mappings.
-        for i in 0..=16 {
-            let start = ((len - PAGE) as u64 * i / 16) as usize;
-            samples.extend_from_slice(&hash(start, PAGE)?.to_le_bytes());
-        }
-        Ok(hash_fast(&samples))
+        })
     }
 
     fn bytes(&self) -> &[u8] {
@@ -475,6 +480,10 @@ impl SendBytes {
 }
 
 impl SafeTensors {
+    pub(crate) fn snapshot_hash(&self) -> Result<u64> {
+        self.mmap.snapshot_hash()
+    }
+
     pub fn open(path: &Path, in_memory: bool) -> Result<Self> {
         Self::open_part(path, in_memory, None)
     }
@@ -903,7 +912,11 @@ impl ModelFiles {
     /// Hash the original file bytes before loaders can discard or repack them. Sampling
     /// keeps opening a streamed model bounded even when a shard is tens of GB.
     pub(crate) fn snapshot_shards(&self) -> Result<Vec<u64>> {
-        self.shards.iter().map(|s| s.mmap.snapshot_hash()).collect()
+        let mut shards = self.shards.iter().map(SafeTensors::snapshot_hash).collect::<Result<Vec<_>>>()?;
+        if let Some(pack) = self.lamq() {
+            pack.snapshot_shards(&mut shards)?;
+        }
+        Ok(shards)
     }
 
     /// No tensors (models whose weights are not safetensors, e.g. Core ML packages).

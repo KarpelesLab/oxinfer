@@ -677,6 +677,9 @@ struct LayerFile {
 /// An opened packed checkpoint (kept by its [`ModelFiles`], which opens `steering.safetensors` as
 /// the checkpoint's tensors).
 pub struct Pack {
+    /// Hash metadata as it is read. The packed weights and the tables read
+    /// by range are sampled from their open handles by `snapshot_shards`.
+    metadata_hashes: Vec<u64>,
     dir: PathBuf,
     format: String,
 
@@ -695,7 +698,13 @@ impl Pack {
     /// Opens the pack in `dir` (the weights mapped, not read).
     pub fn open(dir: &Path) -> Result<Self> {
         let format = pack_format(dir).with_context(|| format!("{}: not a LookAtMyQuant qwen4-packed checkpoint", dir.display()))?;
-        let manifest: serde_json::Value = serde_json::from_slice(&crate::fsx::read(&dir.join(MANIFEST))?)?;
+        let mut metadata_hashes = Vec::new();
+        let mut metadata = |name: &str| -> Result<Vec<u8>> {
+            let bytes = crate::fsx::read(&dir.join(name))?;
+            metadata_hashes.push(crate::snapshot::hash_fast(&bytes));
+            Ok(bytes)
+        };
+        let manifest: serde_json::Value = serde_json::from_slice(&metadata(MANIFEST)?)?;
         let split = format.ends_with("-split");
         let strs = |k: &str| -> Vec<String> {
             manifest
@@ -726,7 +735,7 @@ impl Pack {
         let mut layers = Vec::with_capacity(n_layers);
         let mut cold_metas = Vec::with_capacity(n_layers);
         for l in 0..n_layers {
-            let meta: LayerMeta = serde_json::from_slice(&crate::fsx::read(&dir.join(format!("layer_{l:02}_meta.json")))?)
+            let meta: LayerMeta = serde_json::from_slice(&metadata(&format!("layer_{l:02}_meta.json"))?)
                 .with_context(|| format!("layer_{l:02}_meta.json"))?;
             let st = SafeTensors::open(&dir.join(format!("layer_{l:02}_packed.safetensors")), false)?;
             let unrot = |m: &HashMap<String, FmtInfo>| -> Vec<String> {
@@ -750,18 +759,21 @@ impl Pack {
             });
             cold_metas.push((e.cold_file, e.cold_index));
         }
-        let table = |stem: &str| -> Result<(SafeTensors, TableMeta)> {
+        let mut table = |stem: &str| -> Result<(SafeTensors, TableMeta)> {
             let st = SafeTensors::open(&dir.join(format!("{stem}_packed.safetensors")), false)?;
-            let m: TableMeta = serde_json::from_slice(&crate::fsx::read(&dir.join(format!("{stem}_meta.json")))?)?;
+            let m: TableMeta = serde_json::from_slice(&metadata(&format!("{stem}_meta.json"))?)?;
             Ok((st, m))
         };
+        let embed = table("embed")?;
+        let head = table("head")?;
+        metadata_hashes.push(luts.snapshot_hash()?);
         let cold = if split {
             Some(Arc::new(ColdStore::open(dir, cold_metas, &tables, &layers, DEFAULT_COLD_CACHE)?))
         } else {
             None
         };
         let ple = if crate::fsx::exists(&dir.join("ple_ngram.bin")) {
-            Some(Arc::new(PleTable::open(dir, &tables)?))
+            Some(Arc::new(PleTable::open(dir, &tables, &mut metadata_hashes)?))
         } else {
             None
         };
@@ -778,11 +790,42 @@ impl Pack {
             router_mode,
             tables,
             layers,
-            embed: table("embed")?,
-            head: table("head")?,
+            embed,
+            head,
+            metadata_hashes,
             cold,
             ple,
         })
+    }
+
+    /// The steering file alone does not identify a pack. Include the layers,
+    /// embedding, output head and all optional cold and n-gram tables, in order.
+    pub(crate) fn snapshot_shards(&self, shards: &mut Vec<u64>) -> Result<()> {
+        shards.extend_from_slice(&self.metadata_hashes);
+        shards.push(self.embed.0.snapshot_hash()?);
+        shards.push(self.head.0.snapshot_hash()?);
+        for layer in &self.layers {
+            shards.push(layer.st.snapshot_hash()?);
+        }
+        let mut buf = Vec::new();
+        let mut add = |file: &std::fs::File| -> Result<()> {
+            shards.push(crate::safetensors::sample_shard(file.metadata()?.len(), |at, n| {
+                buf.resize(n, 0);
+                pread(file, &mut buf, at)?;
+                Ok(crate::snapshot::hash_fast(&buf))
+            })?);
+            Ok(())
+        };
+        if let Some(c) = &self.cold {
+            for file in c.files.iter().flatten() {
+                add(file)?;
+            }
+        }
+        if let Some(p) = &self.ple {
+            add(&p.idx)?;
+            add(&p.bin)?;
+        }
+        Ok(())
     }
 
     /// The manifest's format (`qwen4-packed-1` or `qwen4-packed-1-split`).
@@ -2217,9 +2260,12 @@ pub struct PleTable {
 }
 
 impl PleTable {
-    fn open(dir: &Path, tables: &HashMap<GgmlType, Vec<f32>>) -> Result<Self> {
-        let meta: PleMeta = serde_json::from_slice(&crate::fsx::read(&dir.join("ple_ngram_meta.json"))?)?;
+    fn open(dir: &Path, tables: &HashMap<GgmlType, Vec<f32>>, metadata_hashes: &mut Vec<u64>) -> Result<Self> {
+        let bytes = crate::fsx::read(&dir.join("ple_ngram_meta.json"))?;
+        metadata_hashes.push(crate::snapshot::hash_fast(&bytes));
+        let meta: PleMeta = serde_json::from_slice(&bytes)?;
         let st = SafeTensors::open(&dir.join("ple_ngram_meta.safetensors"), true)?;
+        metadata_hashes.push(st.snapshot_hash()?);
         if meta.buckets.len() != meta.n_buckets || meta.n_buckets > 256 || meta.block_rows == 0 {
             bail!("ple_ngram_meta.json: {} buckets of {}", meta.buckets.len(), meta.n_buckets);
         }

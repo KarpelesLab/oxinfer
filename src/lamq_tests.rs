@@ -1102,3 +1102,35 @@ fn cold_experts_on_the_status_page() {
     drop(api);
     std::fs::remove_dir_all(base).ok();
 }
+
+#[test]
+fn snapshot_identity_includes_pack_files_beyond_steering() {
+    let base = crate::testdir::path("lamq-identity");
+    let split = base.join("split");
+    write_tiny_pack(&split, &base.join("twin"), true);
+    let key = || ModelFiles::open(&split, false).unwrap().snapshot_shards().unwrap();
+    let before = key();
+    assert_eq!(key(), before);
+    for name in [
+        "layer_00_packed.safetensors",
+        "embed_packed.safetensors",
+        "layer_00_cold.bin",
+        "ple_ngram.bin",
+        "ple_ngram_index.bin",
+        MANIFEST,
+    ] {
+        let file = split.join(name);
+        let bytes = std::fs::read(&file).unwrap();
+        let mut other = bytes.clone();
+        if name == MANIFEST {
+            other.push(b' ');
+        } else {
+            *other.last_mut().unwrap() ^= 1;
+        }
+        std::fs::write(&file, &other).unwrap();
+        assert_ne!(key(), before, "{name}");
+        std::fs::write(&file, &bytes).unwrap();
+    }
+    assert_eq!(key(), before);
+    std::fs::remove_dir_all(base).ok();
+}
