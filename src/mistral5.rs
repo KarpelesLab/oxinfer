@@ -3344,6 +3344,11 @@ impl<'a> Mistral5Model<'a> {
                 }
             }
             self.packed_rows(m, &rows, &lat, hook, &mut y);
+        } else if t <= decode_max_tokens()
+            && hook.is_none()
+            && crate::moe::routed_decode(&m.w1, &m.w2, &lat, &routes, (l, f), &mut y, |row| act(row, c.clamp))
+        {
+            // CPU GGUF and repacked experts have already added their rows.
         } else if t <= decode_max_tokens() {
             // Decode, and the few tokens of a drafting round's verification, a token at a time
             // (the bits of a one-token step): every chosen expert sees the same row, so the

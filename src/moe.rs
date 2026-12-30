@@ -259,6 +259,93 @@ impl ExpertRows {
     }
 }
 
+/// Add the ungated feed-forward experts of a CPU decode or verification
+/// pass. Run each projection once across the selected experts. The
+/// activation in between is row-local and uses the same precision as two
+/// plain calls to `linear`. Return false before touching `y` on fallback.
+pub(crate) fn routed_decode(
+    up: &[Lin],
+    down: &[Lin],
+    x: &[f32],
+    routes: &[Vec<(usize, f32)>],
+    (h, inter): (usize, usize),
+    y: &mut [f32],
+    act: impl Fn(&mut [f32]) + Sync,
+) -> bool {
+    use crate::model::{cpu_decode_kernels, linear_batch_q};
+    use crate::quant::{ActUse, QActFill, act_planes, quantize_for};
+    if !moe_batched() || !inter.is_multiple_of(crate::quant::QBLOCK) {
+        return false;
+    }
+    let batch = ExpertRows::new(routes);
+    for (&e, tk) in batch.used.iter().zip(&batch.tokens) {
+        for (l, n_out, n_in) in [(&up[e], inter, h), (&down[e], h, inter)] {
+            if l.active_lora().is_some()
+                || !cpu_decode_kernels(l, n_out, n_in, tk.len())
+                || (tk.len() > 1 && !cpu_decode_kernels(l, n_out, n_in, 1))
+            {
+                return false;
+            }
+        }
+    }
+    let np = act_planes(ActUse::Dense);
+    let xa = quantize_for(x, routes.len(), h, np, batch.used.iter().map(|&e| up[e].decode_q8k()));
+    let (mut xs, input) = batch.inputs(xa);
+    let mut a = scratch_local(batch.rows() * inter);
+    let mut jobs: Vec<_> = batch
+        .used
+        .iter()
+        .zip(input)
+        .zip(batch.outputs(&mut a, inter))
+        .map(|((&e, i), out)| (&up[e], i, out))
+        .collect();
+    linear_batch_q(&xs, &mut jobs);
+    drop(jobs);
+    xs.clear();
+
+    // One pool pass for all activations, with a distinct quantized input
+    // for each expert. Each local row appears once, even for repeated routes.
+    let mut rows = Vec::with_capacity(batch.rows());
+    let fills: Vec<_> = batch
+        .used
+        .iter()
+        .zip(&batch.tokens)
+        .enumerate()
+        .map(|(j, (&e, tk))| {
+            rows.extend((0..tk.len()).map(|i| (j, i)));
+            QActFill::for_matrix(tk.len(), inter, np, down[e].decode_q8k())
+        })
+        .collect();
+    for_chunks(&mut a, inter, true, |r, row| {
+        act(row);
+        let (j, i) = rows[r];
+        let f = &fills[j];
+        // SAFETY: task r owns the whole row (j, i). The pool returns
+        // before any down projection reads the filled inputs.
+        unsafe {
+            f.fill(i, 0, row);
+            if f.has_k() {
+                f.fill_k(i, 0, row);
+            }
+        }
+    });
+    recycle_local(a);
+    xs.extend(fills.into_iter().map(QActFill::finish));
+    let mut buf = scratch_local(batch.rows() * h);
+    let mut outs = batch.outputs(&mut buf, h);
+    let mut jobs: Vec<_> = batch
+        .used
+        .iter()
+        .zip(&mut outs)
+        .enumerate()
+        .map(|(i, (&e, out))| (&down[e], i, &mut out[..]))
+        .collect();
+    linear_batch_q(&xs, &mut jobs);
+    batch.add(&outs, y, h);
+    recycle_local(buf);
+    true
+}
+
 /// The routed experts of one layer.
 pub(crate) struct Experts<'a> {
     pub gate_up: Vec<GateUp<'a>>, // per expert
@@ -1181,6 +1268,54 @@ impl<'a> Experts<'a> {
 mod tests {
     use super::*;
     use crate::ggml::{GgmlType, GgufMatrix, random_blocks};
+
+    #[test]
+    fn ungated_experts_match_independent_steps() {
+        crate::pool::init(3);
+        let (h, inter) = (512, 256);
+        let mut seed = 11u64;
+        let mut lin = |kind: GgmlType, no: usize, ni: usize| {
+            let b = random_blocks(kind, no * ni / kind.block_size(), &mut seed);
+            Lin::gguf(GgufMatrix::from_bytes(kind, &b, no, ni).unwrap())
+        };
+        let kinds = [GgmlType::Q4_K, GgmlType::Q8_0, GgmlType::Q6_K];
+        let up = kinds.map(|k| lin(k, inter, h));
+        let down = kinds.map(|k| lin(k, h, inter));
+        let routes = [
+            vec![(1, 0.5), (0, 0.25), (1, 0.25)],
+            vec![(0, 0.5), (2, 0.125)],
+            vec![(1, 0.2), (2, 0.5)],
+            vec![(2, 1.0)],
+            vec![],
+        ];
+        let x: Vec<_> = (0..h * routes.len()).map(|_| lcg(&mut seed)).collect();
+        let act = |row: &mut [f32]| {
+            for x in row {
+                let a = x.clamp(0.0, 4.0);
+                *x = a * a;
+            }
+        };
+        for planes in 1..=3 {
+            let _planes = crate::quant::act_planes_scope(crate::quant::ActPlanes::all(planes));
+            let mut want = vec![0.1; x.len()];
+            let mut got = want.clone();
+            let mut a = vec![0.0; inter];
+            let mut out = vec![0.0; h];
+            for ((route, xr), y) in routes.iter().zip(x.chunks(h)).zip(want.chunks_mut(h)) {
+                for &(e, w) in route {
+                    linear(&up[e], inter, h, xr, 1, &mut a);
+                    act(&mut a);
+                    linear(&down[e], h, inter, &a, 1, &mut out);
+                    axpy(y, w, &out);
+                }
+            }
+            set_moe_batched(false);
+            assert!(!routed_decode(&up, &down, &x, &routes, (h, inter), &mut got, act));
+            set_moe_batched(true);
+            assert!(routed_decode(&up, &down, &x, &routes, (h, inter), &mut got, act));
+            assert!(got == want, "{planes} activation planes");
+        }
+    }
 
     #[test]
     fn expert_rows_share_inputs_and_restore_route_order() {
