@@ -386,6 +386,90 @@ impl ConversationDates {
 }
 
 impl Engine {
+    /// Explicit saves may resume a turn with only the next user message
+    /// or tool result. Whole-conversation templates need the original
+    /// messages, including typed calls and reasoning, to render that turn.
+    /// Never include attachment data, filenames or soft tokens here.
+    pub(super) fn snapshot_conversation(&self) -> Option<serde_json::Value> {
+        use serde_json::json;
+        let msgs = &self.session.messages;
+        if self.chat_ids.is_none() || msgs.is_empty() || !self.session.media.is_empty() || !self.session_media().is_empty() {
+            return None;
+        }
+        let mut saved = Vec::with_capacity(msgs.len());
+        for m in msgs {
+            if !m.media.is_empty() {
+                return None;
+            }
+            let role = match m.role {
+                Role::System => "system",
+                Role::User => "user",
+                Role::Assistant => "assistant",
+                Role::Tool => "tool",
+                Role::LatestReminder => "latest_reminder",
+            };
+            let mut v = json!({"role":role, "content":m.content});
+            if let Some(name) = &m.name {
+                v["name"] = json!(name);
+            }
+            if let Some(call) = m.call {
+                v["call"] = json!(call);
+            }
+            if let Some(task) = m.task {
+                v["task"] = json!(task.name());
+            }
+            if let Some(reasoning) = &m.reasoning {
+                v["reasoning_content"] = json!(reasoning);
+            }
+            if !m.tool_calls.is_empty() {
+                v["tool_calls"] = json!(m.tool_calls);
+            }
+            if !m.parts.is_empty() {
+                let mut texts = Vec::with_capacity(m.parts.len());
+                for part in &m.parts {
+                    let Part::Text(text) = part else { return None };
+                    texts.push(text);
+                }
+                v["parts"] = json!(texts);
+            }
+            saved.push(v);
+        }
+        let secs = ConversationDates::lookup(&self.dates, &self.config.system, msgs);
+        let mut value = json!({"time":secs});
+        value["messages"] = serde_json::Value::Array(saved);
+        Some(value)
+    }
+
+    /// Called only after a complete, checked, explicit restore. A cache
+    /// prefix belongs to the incoming request, never to the saved chat.
+    pub(super) fn restore_conversation(&mut self, value: &serde_json::Value) -> Result<()> {
+        let list = value["messages"].as_array().context("snapshot: expected conversation messages")?;
+        let mut messages = Vec::new();
+        for v in list {
+            if v.get("media").is_some() || v["content"].as_str().is_none() {
+                bail!("snapshot: expected text messages");
+            }
+            let m = Message::from_json(v)?;
+            if m.parts.contains(&Part::Image) {
+                bail!("snapshot: unexpected image in text conversation");
+            }
+            messages.push(m);
+        }
+        if !messages.last().is_some_and(|m| m.role == Role::Assistant) {
+            bail!("snapshot: conversation must end with a reply");
+        }
+        if let Some(secs) = value["time"].as_i64()
+            && let Some(&key) = ConversationDates::keys(&self.config.system, &messages).last()
+        {
+            self.dates.lock().unwrap_or_else(|e| e.into_inner()).keep(key, secs);
+        }
+        self.session = SessionMessages {
+            messages,
+            media: Vec::new(),
+        };
+        Ok(())
+    }
+
     /// Runs a whole conversation and generates the next reply, streaming it to `on_delta`. The
     /// conversation replaces the engine's: system messages (joined) are the system prompt
     /// ([`ChatConfig::system`] when there are none), consecutive user messages form one turn,
@@ -1152,7 +1236,7 @@ impl Engine {
             .min(g.options().prompt_share);
         let room = cap.saturating_sub(share.bytes() as u64);
         let t0 = Instant::now();
-        let bytes = match self.shared_snapshot(room) {
+        let bytes = match self.shared_snapshot(room, None) {
             Ok(Some(b)) => b,
             Ok(None) => {
                 if crate::batch::trace() {

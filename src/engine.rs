@@ -4415,7 +4415,7 @@ impl Engine {
         } else {
             path.to_path_buf()
         };
-        crate::snapshot::write_atomic(&path, |f| self.write_snapshot(f))
+        crate::snapshot::write_atomic(&path, |f| self.write_snapshot(f, self.snapshot_conversation().as_ref()))
     }
 
     fn can_save_session(&self) -> Result<()> {
@@ -4436,7 +4436,8 @@ impl Engine {
     pub fn save_session_bytes(&mut self) -> Result<Arc<[u8]>> {
         let _run = run_lock();
         self.can_save_session()?;
-        self.shared_snapshot(u64::MAX)?.context("snapshot too large")
+        self.shared_snapshot(u64::MAX, self.snapshot_conversation().as_ref())?
+            .context("snapshot too large")
     }
 
     /// Restores a complete snapshot from [`Self::save_session_bytes`] or
@@ -4520,7 +4521,7 @@ impl Engine {
         let mut pc = self.pcache.take().unwrap();
         let r = pc.store(&self.fingerprint, &toks, &media, truncatable, |f| match shared {
             Some(bytes) => Ok(std::io::Write::write_all(f, bytes)?),
-            None => self.write_snapshot(f),
+            None => self.write_snapshot(f, None),
         });
         if let Err(err) = &r
             && pc.is_default()
@@ -4532,23 +4533,27 @@ impl Engine {
         r.map(|_| true)
     }
 
-    fn write_snapshot<W: std::io::Write>(&self, f: W) -> Result<()> {
+    fn write_snapshot<W: std::io::Write>(&self, f: W, conversation: Option<&serde_json::Value>) -> Result<()> {
         let mut w = crate::snapshot::SnapWriter::new(f)?;
         if self.lm.truncatable() {
             w.index_prefixes();
         }
-        self.serialize_snapshot(w)?;
+        self.serialize_snapshot(w, conversation)?;
         Ok(())
     }
 
-    fn serialize_snapshot<W: std::io::Write>(&self, mut w: crate::snapshot::SnapWriter<W>) -> Result<(W, u64)> {
+    fn serialize_snapshot<W: std::io::Write>(
+        &self,
+        mut w: crate::snapshot::SnapWriter<W>,
+        conversation: Option<&serde_json::Value>,
+    ) -> Result<(W, u64)> {
         let toks = self.session_tokens();
         if toks.is_empty() && self.context_len() > 0 {
             bail!("the tokens in the cache are not known (a turn failed?)");
         }
         w.u32s("tokens", toks)?;
         self.lm.write_state(&mut w)?;
-        let meta = serde_json::json!({
+        let mut meta = serde_json::json!({
             "model": self.fingerprint,
             "model_type": self.info.model_type,
             "tokens": toks.len(),
@@ -4561,6 +4566,9 @@ impl Engine {
             // first (see `Engine::unfed`).
             "unfed": self.unfed,
         });
+        if let Some(v) = conversation {
+            meta["conversation"] = v.clone();
+        }
         w.finish(meta)
     }
 
@@ -4592,9 +4600,9 @@ impl Engine {
     /// A shared state is normally consumed whole by requests that asked
     /// for this same cut. Omit the optional disk index so we know the
     /// exact footer length without hashing the arrays twice.
-    fn shared_snapshot(&self, room: u64) -> Result<Option<Arc<[u8]>>> {
+    fn shared_snapshot(&self, room: u64, conversation: Option<&serde_json::Value>) -> Result<Option<Arc<[u8]>>> {
         use crate::snapshot::SnapWriter;
-        let (_, size) = self.serialize_snapshot(SnapWriter::measure()?)?;
+        let (_, size) = self.serialize_snapshot(SnapWriter::measure()?, conversation)?;
         if size > room {
             return Ok(None);
         }
@@ -4602,7 +4610,7 @@ impl Engine {
         // allocation before another session can get a reference.
         let mut bytes = unsafe { Arc::<[u8]>::new_zeroed_slice(usize::try_from(size)?).assume_init() };
         let out = Arc::get_mut(&mut bytes).unwrap();
-        let (rest, _) = self.serialize_snapshot(SnapWriter::new(out)?)?;
+        let (rest, _) = self.serialize_snapshot(SnapWriter::new(out)?, conversation)?;
         if !rest.is_empty() {
             bail!("snapshot size changed while sharing a prompt");
         }
@@ -4665,7 +4673,15 @@ impl Engine {
             if self.lm.context_len() != n {
                 bail!("snapshot: the state holds {} positions, not {n}", self.lm.context_len());
             }
+            let conversation = if prefix.is_none() {
+                r.meta().get("conversation").cloned()
+            } else {
+                None
+            };
             r.finish()?;
+            if let Some(v) = conversation {
+                self.restore_conversation(&v)?;
+            }
             // read_state validated all stored dimensions. Finalize the
             // positions and any non-KV state before exposing this session.
             if keep < n {
@@ -10317,8 +10333,8 @@ mod tests {
             assert!(!saved.is_empty());
             a.save_session(&path).unwrap();
             let memory = a.save_session_bytes().unwrap();
-            assert!(a.shared_snapshot(memory.len() as u64 - 1).unwrap().is_none());
-            assert_eq!(a.shared_snapshot(memory.len() as u64).unwrap().unwrap(), memory);
+            assert!(a.shared_snapshot(memory.len() as u64 - 1, None).unwrap().is_none());
+            assert_eq!(a.shared_snapshot(memory.len() as u64, None).unwrap().unwrap(), memory);
             let mut b = load();
             b.complete_cached("Other boats on a different river.", &mut quiet).unwrap();
             assert_eq!(b.load_session(&path).unwrap(), saved.len(), "{name}");
@@ -10919,8 +10935,10 @@ mod tests {
         e.config_mut().max_tokens = forced.len() + 4;
         let time = [Message::user("Time?")];
         let mut replies = Vec::new();
-        // (Through a conversation given whole, and through the session.)
-        for session in [false, true] {
+        // Explicit history, a live session, and both kinds of snapshot
+        // taken while two typed tool calls are waiting for results.
+        for mode in ["chat", "send", "memory", "disk"] {
+            let session = mode != "chat";
             e.reset();
             e.config_mut().max_tokens = forced.len() + 4;
             e.set_token_hook(Some(Box::new(Forced(forced.clone()))));
@@ -10937,6 +10955,27 @@ mod tests {
             assert_eq!(r.tool_calls[0].name, "get_time");
             assert_eq!(r.tool_calls[0].arguments["tz"], "UTC");
             assert_eq!(r.tool_calls[0].arguments["n"], 3);
+            if mode == "memory" || mode == "disk" {
+                let shared = e.shared_snapshot(u64::MAX, None).unwrap().unwrap();
+                assert!(
+                    crate::snapshot::SnapReader::from_bytes(shared)
+                        .unwrap()
+                        .meta()
+                        .get("conversation")
+                        .is_none()
+                );
+                if mode == "memory" {
+                    let snap = e.save_session_bytes().unwrap();
+                    e.reset();
+                    e.load_session_bytes(snap).unwrap();
+                } else {
+                    let path = dir.join("tools.oxsnap");
+                    e.save_session(&path).unwrap();
+                    e.reset();
+                    e.load_session(&path).unwrap();
+                }
+                assert!(e.session.answers_calls(), "{mode}");
+            }
             // The next prompt: the reply as the template writes a past one (its reasoning and its
             // text trimmed, the calls in the template's layout), the results in a `tool` turn.
             let answer = enc(&e, "Noon.</think>It is noon.");
@@ -10967,7 +11006,7 @@ mod tests {
             assert_eq!(prompt, want, "session {session}");
             replies.push((r.tokens, r2.tokens));
         }
-        assert_eq!(replies[0], replies[1]);
+        assert!(replies.windows(2).all(|p| p[0] == p[1]));
         std::fs::remove_dir_all(&dir).ok();
     }
 
