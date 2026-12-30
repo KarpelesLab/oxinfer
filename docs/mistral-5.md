@@ -830,8 +830,11 @@ past 65,536:
 ### Timing the indexer separately
 
 Run `cargo test --profile ci --lib mistral5::tests::index_select_bench -- --ignored --nocapture`
-for the CPU. Set `OXINFER_MISTRAL5_DEVICE_INDEX=1` on a DGX Spark to time CUDA as well
-and compare every chosen position. Each measurement includes the host's selection of
+for the CPU. On a DGX Spark, include the `gpu` feature and set both
+`OXINFER_MISTRAL5_DEVICE_INDEX=1` and `OXINFER_MISTRAL5_DEVICE_INDEX_MIN=0`
+to time CUDA as well and compare every chosen position. The second setting
+allows the smallest single-query case to run below the usual product threshold.
+Each measurement includes the host's selection of
 the 2,048 highest scores. The benchmark generates 128-wide keys and queries and measures
 one row or a 512-row chunk ending at the indicated context length.
 
@@ -893,6 +896,13 @@ select positions from the scores. Every selection matched the CPU reference.
 | 8 | 16,384 | 14.5 | 11.0 |
 | 8 | 65,536 | 38.2 | 29.0 |
 | 8 | 131,072 | 70.0 | 57.6 |
+
+A later GB10 run used the updated CPU indexer and CUDA key reuse across
+four heads. For 512 queries and 131,072 positions, scoring and selection took
+16.9 ms on CUDA with four heads and 32.9 ms with eight. The same build on
+CPU took 109.7 and 198.2 ms respectively (medians of five runs). CUDA and
+CPU chose the same positions in all 20 shapes tested, including single
+queries.
 
 ### GDP prompt recurrence on CUDA
 
@@ -972,6 +982,12 @@ Both builds used the `ci` profile with `--no-default-features --features gpu`.
 The text was 64 copies of `tools/bench/corpus.txt`. Each prompt includes the
 initial token. Prompt time includes writing every hidden row to a local file.
 
+These measurements explicitly use `--chunk 512`. The engine and
+`mistral5_check --long` default to 1,024 tokens per chunk for a single
+Mistral 5 prompt on CUDA. The server's `prompt_rows=512` sets a separate
+limit on a pass shared by concurrent requests with 256 tokens or fewer
+left to read per request.
+
 | Prompt tokens | Baseline time | New time | Baseline tok/s | New tok/s | Session MiB |
 |---|---:|---:|---:|---:|---:|
 | 4,096 | 31.2 s | 13.3 s | 131.4 | 308.9 | 122.2 |
@@ -1014,7 +1030,7 @@ cargo run --profile ci --no-default-features --features gpu --example mistral5_c
 
 #### A 262,144-token prompt
 
-With the same text, defaults and 512-token chunks, Nano read 262,144 tokens
+With the same text and `--chunk 512`, Nano read 262,144 tokens
 in 965.7 seconds (271.4 tok/s), including writing 3 GiB of hidden rows.
 The final 32,768 tokens averaged about 237 tok/s from the chunk timings.
 The first 16,384 rows matched the shorter comparison byte for byte. Each
@@ -1034,6 +1050,31 @@ All 4,194,304 logits matched bit for bit. Peak RSS was 58.3 GiB and locked
 pages peaked at 44.6 GiB. Samples every half second found no process swap.
 This run predates the new growth policy for indexer keys and the CUDA
 kernel that reuses a key across four heads.
+
+After both changes, the 16,384-token comparison again took 51.8 seconds
+(316.2 tok/s). All hidden rows, selections and logits still matched. The
+session took 405.2 MiB before decode, up from 394.2 MiB. The first 16 steps
+ran at 17.8 tok/s and the replay at 18.1 tok/s.
+
+#### Time to the first token
+
+The following timings start after model load and tokenization. They include
+prompt processing, the output projection and greedy selection. Each case ran
+in a fresh process with warm files and kernel cache, using `--long` with
+`--chunk 512 --steps 0` and no hidden file. The second run reversed the
+order of inputs and lengths.
+
+| Input | 128 tokens, s | 512 tokens, s | 4,096 tokens, s |
+|---|---:|---:|---:|
+| Documentation | 1.208, 1.193 | 2.222, 2.237 | 13.140, 13.200 |
+| Rust code | 1.222, 1.233 | 2.195, 2.224 | 13.212, 13.175 |
+| Benchmark text | 1.233, 1.256 | 2.264, 2.237 | 13.155, 13.125 |
+
+Each input begins at the start of the corresponding file in commit
+`02f9012d` (this document and `tools/bench/corpus.txt`) or at line
+1,800 of `src/mistral5.rs` for the Rust code.
+Token counts include the initial token. Across both runs, every first-token
+logit and final indexer selection matched byte for byte at each length.
 
 ## On a Mac (Metal)
 
