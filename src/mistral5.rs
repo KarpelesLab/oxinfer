@@ -5168,6 +5168,9 @@ pub(crate) mod tests {
         for ni in [4, 8] {
             for n in [1, 512] {
                 for positions in [4096, 8192, 16384, 65536, 131072] {
+                    // Mirror a native device prompt. Reuse both score
+                    // buffers after warmup, as the attention layers do.
+                    let _scratch = (n > 1 && crate::gpu::active().is_some()).then(crate::kernels::ScratchScope::open);
                     let counts: Vec<usize> = (positions - n + 1..=positions).collect();
                     let keys = floats(positions * d);
                     let q = floats(n * ni * d);
