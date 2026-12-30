@@ -1321,12 +1321,14 @@ impl Tokenizer {
 
     /// Decodes ids to text; `skip_special_tokens` drops the special added tokens.
     pub fn decode(&self, ids: &[u32], skip_special_tokens: bool) -> Result<String> {
-        let tokens: Vec<String> = ids
+        let tokens = ids
             .iter()
             .filter_map(|&id| self.token_str(id))
-            .filter(|t| !skip_special_tokens || !self.special.contains(*t))
-            .map(str::to_string)
-            .collect();
+            .filter(|t| !skip_special_tokens || !self.special.contains(*t));
+        if matches!(self.decoder, Some(Decoder::ByteLevel)) {
+            return Ok(decode::byte_level(tokens));
+        }
+        let tokens: Vec<String> = tokens.map(str::to_string).collect();
         Ok(match &self.decoder {
             Some(d) => d.decode(tokens),
             None => tokens.join(" "),

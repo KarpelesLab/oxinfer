@@ -27,6 +27,26 @@ fn byte_level_bpe_with_added_tokens() {
 }
 
 #[test]
+fn byte_level_decodes_across_tokens_and_keeps_literal_tokens_whole() {
+    let spec = r#"{
+        "added_tokens": [{"id": 3, "content": "Ġa 語", "special": true, "normalized": false}],
+        "decoder": {"type": "ByteLevel"},
+        "model": {"type": "BPE", "vocab": {"Ã": 0, "©": 1, "Ġa": 2}, "merges": []}
+    }"#;
+    for t in [
+        tok(spec),
+        tok(&spec.replace(
+            r#"{"type": "ByteLevel"}"#,
+            r#"{"type":"Sequence","decoders":[{"type":"ByteLevel"}]}"#,
+        )),
+    ] {
+        assert_eq!(t.decode(&[2, 3, 0, 1, 0], false).unwrap(), " aĠa 語é�");
+        assert_eq!(t.decode(&[0, 3, 77, 1], true).unwrap(), "é");
+        assert_eq!(t.decode(&[], false).unwrap(), "");
+    }
+}
+
+#[test]
 fn repeated_bpe_pieces_use_their_own_output_ranges() {
     let spec = r#"{
         "pre_tokenizer": {"type": "WhitespaceSplit"},

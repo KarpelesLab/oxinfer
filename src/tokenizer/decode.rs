@@ -33,6 +33,27 @@ fn char_bytes() -> &'static [Option<u8>] {
     })
 }
 
+/// Decode into a single byte buffer. A token outside the byte-level
+/// alphabet (e.g. an added token containing a space) is literal UTF-8 in
+/// its entirety, even if its first characters looked like encoded bytes.
+pub(super) fn byte_level<'a>(tokens: impl Iterator<Item = &'a str>) -> String {
+    let map = char_bytes();
+    let mut bytes = Vec::with_capacity(tokens.size_hint().1.unwrap_or_default());
+    for token in tokens {
+        let start = bytes.len();
+        for c in token.chars() {
+            if let Some(&Some(b)) = map.get(c as usize) {
+                bytes.push(b);
+            } else {
+                bytes.truncate(start);
+                bytes.extend_from_slice(token.as_bytes());
+                break;
+            }
+        }
+    }
+    String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
 fn wordpiece_cleanup(s: &str) -> String {
     s.replace(" .", ".")
         .replace(" ?", "?")
@@ -99,18 +120,7 @@ impl Decoder {
 
     fn chain(&self, tokens: Vec<String>) -> Vec<String> {
         match self {
-            Decoder::ByteLevel => {
-                let map = char_bytes();
-                let mut bytes = Vec::new();
-                for t in &tokens {
-                    let mapped: Option<Vec<u8>> = t.chars().map(|c| map.get(c as usize).copied().flatten()).collect();
-                    match mapped {
-                        Some(b) => bytes.extend(b),
-                        None => bytes.extend_from_slice(t.as_bytes()),
-                    }
-                }
-                vec![String::from_utf8_lossy(&bytes).into_owned()]
-            }
+            Decoder::ByteLevel => vec![byte_level(tokens.iter().map(String::as_str))],
             Decoder::Metaspace { replacement, strip_first } => tokens
                 .iter()
                 .enumerate()
