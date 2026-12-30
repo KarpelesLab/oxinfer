@@ -13,7 +13,7 @@ const props = defineProps({
 });
 const emit = defineEmits(['update:modelValue', 'manage']);
 
-const KIND_WORD = { chat: 'chat', image: 'image', transcription: 'speech-to-text', speech: 'text-to-speech', embedding: 'embedding', voice: 'voice-chat', video: 'video' };
+const KIND_WORD = { chat: 'chat', image: 'image', transcription: 'speech-to-text', speech: 'text-to-speech', embedding: 'embedding', rerank: 'reranking', voice: 'voice-chat', video: 'video' };
 const word = computed(() => KIND_WORD[props.kind] || props.kind);
 const models = computed(() => modelsOf(props.kind));
 const current = computed(() => models.value.find((m) => m.id === props.modelValue));

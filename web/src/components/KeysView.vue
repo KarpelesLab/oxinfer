@@ -104,7 +104,7 @@ onUnmounted(() => {
           <label class="block">Name<input v-model="name" class="field" type="text" maxlength="64" placeholder="Who or what it is for" spellcheck="false" autocomplete="off" /></label>
           <fieldset class="roles">
             <legend>What it may do</legend>
-            <label><input v-model="role" type="radio" value="user" /> <strong>User</strong><span class="hint">Chat, images, audio, video and embeddings with the models that are already downloaded. It can have such a model loaded. It cannot download, delete or configure anything, and sees neither the keys nor the cluster.</span></label>
+            <label><input v-model="role" type="radio" value="user" /> <strong>User</strong><span class="hint">Chat, images, audio, video, embeddings and reranking with the models that are already downloaded. It can have such a model loaded. It cannot download, delete or configure anything, and sees neither the keys nor the cluster.</span></label>
             <label><input v-model="role" type="radio" value="admin" /> <strong>Admin</strong><span class="hint">Everything: models, downloads, the cluster and these keys.</span></label>
           </fieldset>
           <button type="submit" class="primary" :disabled="readOnly || busy === 'add'">{{ busy === 'add' ? 'Making…' : 'Make the key' }}</button>

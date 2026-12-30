@@ -38,7 +38,7 @@ const auto = params.get('auto') === '1';
 const WASM_MODES = ['chat', 'image'];
 const NATIVE_MODES = ALL_MODES;
 // What a user key may do (the server refuses it the rest): the models that are downloaded.
-const USER_MODES = NATIVE_MODES.filter((m) => ['chat', 'image', 'transcribe', 'speak', 'voice', 'video', 'embed'].includes(m));
+const USER_MODES = NATIVE_MODES.filter((m) => ['chat', 'image', 'transcribe', 'speak', 'voice', 'video', 'embed', 'rerank'].includes(m));
 const mode = ref(params.get('mode') || 'chat');
 // null while the backend is being detected.
 const backend = ref(null);
@@ -318,7 +318,7 @@ onMounted(async () => {
       <SpeechView v-else-if="mode === 'speak'" @manage="setMode('models')" />
       <VoiceView v-else-if="mode === 'voice'" @manage="setMode('models')" />
       <VideoView v-else-if="mode === 'video'" @manage="setMode('models')" />
-      <EmbedView v-else-if="mode === 'embed'" @manage="setMode('models')" />
+      <EmbedView v-else-if="mode === 'embed' || mode === 'rerank'" :key="mode" :rerank="mode === 'rerank'" @manage="setMode('models')" />
       <ConnectView v-else-if="mode === 'connect'" @manage="setMode('models')" />
       <StatusView v-else-if="mode === 'status'" />
       <ClusterView v-else-if="mode === 'cluster'" />

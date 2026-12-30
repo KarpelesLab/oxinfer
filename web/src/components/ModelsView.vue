@@ -11,7 +11,7 @@ import OpencodeButtons from './OpencodeButtons.vue';
 
 const emit = defineEmits(['use']);
 
-const KIND_LABEL = { chat: 'chat', embedding: 'embeddings', image: 'images', transcription: 'speech to text', speech: 'text to speech' };
+const KIND_LABEL = { chat: 'chat', embedding: 'embeddings', rerank: 'reranking', image: 'images', transcription: 'speech to text', speech: 'text to speech' };
 
 const catalog = ref(null);
 const catalogError = ref('');
@@ -162,8 +162,9 @@ function dlLine(d) {
   return parts.join(' · ');
 }
 
-function useKind(kind) {
-  const tab = { chat: 'chat', image: 'image', transcription: 'transcribe', speech: 'speak', embedding: 'embed' }[kind];
+function useKind(kind, id) {
+  if (id) store.chosen[kind] = id;
+  const tab = { chat: 'chat', image: 'image', transcription: 'transcribe', speech: 'speak', embedding: 'embed', rerank: 'rerank', video: 'video' }[kind];
   if (tab) emit('use', tab);
 }
 
@@ -246,7 +247,7 @@ onUnmounted(() => clearInterval(timer));
             <strong class="mono">{{ m.id }}</strong>
             <span :class="['state', m.state]">{{ modelLine(m) }}</span>
             <span class="row-actions">
-              <button v-if="m.kind" type="button" class="link" @click="useKind(m.kind)">Use for {{ KIND_LABEL[m.kind] || m.kind }}</button>
+              <button v-if="m.kind" type="button" class="link" @click="useKind(m.kind, m.id)">Use for {{ KIND_LABEL[m.kind] || m.kind }}</button>
               <button v-if="m.loaded || ['queued', 'waiting', 'downloading', 'loading'].includes(m.state)" type="button" class="link" :disabled="m.busy && m.loaded" @click="unload(m.id)">Unload</button>
             </span>
             <OpencodeButtons v-if="(m.kind || 'chat') === 'chat' && !m.remote" :id="m.id" />
@@ -368,7 +369,7 @@ onUnmounted(() => clearInterval(timer));
       </section>
     </section>
 
-    <SetupDialog v-if="setup" :spec="setup.spec" :model="setup.model" @close="closeSetup" @use="(k) => (closeSetup(), useKind(k))" />
+    <SetupDialog v-if="setup" :spec="setup.spec" :model="setup.model" @close="closeSetup" @use="(k, id) => (closeSetup(), useKind(k, id))" />
 
     <dialog ref="dialog" class="confirm" aria-labelledby="del-h" @close="confirmDelete = null">
       <template v-if="confirmDelete">

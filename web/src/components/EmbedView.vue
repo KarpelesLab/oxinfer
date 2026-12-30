@@ -1,13 +1,17 @@
 <script setup>
-// Embeddings on the native backend (/v1/embeddings): a query against a few texts, ranked by
-// cosine similarity, to see what the model considers close.
+// Two native search tools share the same document input and score display.
+// Embeddings compare vectors. A reranker reads the query and each document together.
 import { computed, ref } from 'vue';
 import { store } from '../lib/native.js';
 import ModelPicker from './ModelPicker.vue';
 
+const props = defineProps({ rerank: Boolean });
 const emit = defineEmits(['manage']);
+const kind = computed(() => (props.rerank ? 'rerank' : 'embedding'));
+const instruction = ref('');
+const topN = ref('');
 
-const model = computed({ get: () => store.chosen.embedding || '', set: (v) => (store.chosen.embedding = v) });
+const model = computed({ get: () => store.chosen[kind.value] || '', set: (v) => (store.chosen[kind.value] = v) });
 const query = ref('How do I keep my bread fresh?');
 const docs = ref(
   [
@@ -22,7 +26,11 @@ const promptName = ref('');
 const dimensions = ref('');
 const working = ref(false);
 const error = ref('');
-const result = ref(null); // { ranked: [{ text, score }], dims, secs, tokens }
+const result = ref(null);
+const texts = computed(() => docs.value.split('\n').map((s) => s.trim()).filter(Boolean));
+const validLimit = computed(() => topN.value === '' || (Number.isSafeInteger(topN.value) && topN.value > 0));
+const ready = computed(() => model.value && !working.value && query.value.trim() && texts.value.length
+  && (!props.rerank || (texts.value.length <= 128 && validLimit.value)));
 
 function cosine(a, b) {
   let d = 0;
@@ -37,20 +45,30 @@ function cosine(a, b) {
 }
 
 async function run() {
-  const texts = docs.value.split('\n').map((s) => s.trim()).filter(Boolean);
-  if (!model.value || !query.value.trim() || !texts.length) return;
+  if (!ready.value) return;
+  const documents = texts.value;
+  result.value = null;
   error.value = '';
   working.value = true;
   const t0 = performance.now();
   try {
-    const body = { model: model.value, input: [query.value.trim(), ...texts] };
-    if (promptName.value.trim()) body.prompt_name = promptName.value.trim();
-    if (dimensions.value) body.dimensions = Number(dimensions.value);
-    const v = await store.api.post('v1/embeddings', body);
-    const vecs = v.data.sort((a, b) => a.index - b.index).map((d) => d.embedding);
-    const q = vecs[0];
-    const ranked = texts.map((text, i) => ({ text, score: cosine(q, vecs[i + 1]) })).sort((a, b) => b.score - a.score);
-    result.value = { ranked, dims: q.length, secs: (performance.now() - t0) / 1e3, tokens: v.usage?.total_tokens };
+    let response, ranked, dims;
+    if (props.rerank) {
+      const body = { model: model.value, query: query.value.trim(), documents };
+      if (instruction.value.trim()) body.instruction = instruction.value.trim();
+      if (topN.value !== '') body.top_n = topN.value;
+      response = await store.api.post('v1/rerank', body);
+      ranked = response.results.map(({ index, relevance_score }) => ({ index, text: documents[index], score: relevance_score }));
+    } else {
+      const body = { model: model.value, input: [query.value.trim(), ...documents] };
+      if (promptName.value.trim()) body.prompt_name = promptName.value.trim();
+      if (dimensions.value) body.dimensions = Number(dimensions.value);
+      response = await store.api.post('v1/embeddings', body);
+      const vecs = response.data.sort((a, b) => a.index - b.index).map((d) => d.embedding);
+      dims = vecs[0].length;
+      ranked = documents.map((text, index) => ({ index, text, score: cosine(vecs[0], vecs[index + 1]) })).sort((a, b) => b.score - a.score);
+    }
+    result.value = { ranked, dims, count: documents.length, secs: (performance.now() - t0) / 1e3, tokens: response.usage?.total_tokens };
   } catch (e) {
     error.value = e.message;
   }
@@ -63,35 +81,52 @@ const lo = computed(() => Math.min(0, ...(result.value?.ranked.map((r) => r.scor
 <template>
   <main class="layout">
     <aside class="side">
-      <ModelPicker v-model="model" kind="embedding" title="Embedding model" @manage="emit('manage')" />
+      <ModelPicker v-model="model" :kind="kind" :title="rerank ? 'Reranker' : 'Embedding model'" @manage="emit('manage')" />
       <section aria-labelledby="emb-set-h">
         <h2 id="emb-set-h">Settings</h2>
-        <label class="block">Prompt name
-          <input v-model="promptName" class="field" type="text" placeholder="query, document, … (if the model has them)" spellcheck="false" />
-        </label>
-        <label class="inline">Dimensions <input v-model="dimensions" class="num" type="number" min="1" placeholder="all" /></label>
-        <p class="hint">Fewer dimensions for Matryoshka models (nomic, Qwen3-Embedding, …).</p>
+        <template v-if="rerank">
+          <label class="block">Instruction
+            <textarea v-model="instruction" class="field" rows="3" placeholder="Find passages that answer the query"></textarea>
+          </label>
+          <label class="inline">Top results <input v-model="topN" class="num" type="number" min="1" placeholder="all" /></label>
+          <p v-if="!validLimit" class="error" role="alert">Use a positive whole number.</p>
+          <p v-else class="hint">Every document is scored. Leave the limit blank to show them all.</p>
+        </template>
+        <template v-else>
+          <label class="block">Prompt name
+            <input v-model="promptName" class="field" type="text" placeholder="query, document, … (if the model has them)" spellcheck="false" />
+          </label>
+          <label class="inline">Dimensions <input v-model="dimensions" class="num" type="number" min="1" placeholder="all" /></label>
+          <p class="hint">Fewer dimensions for Matryoshka models (nomic, Qwen3-Embedding, …).</p>
+        </template>
       </section>
     </aside>
 
-    <section class="pane" aria-label="Embeddings">
+    <section class="pane" :aria-label="rerank ? 'Reranking' : 'Embeddings'">
       <div class="stack">
-        <h2>Search</h2>
+        <h2>{{ rerank ? 'Rerank documents' : 'Search' }}</h2>
         <label class="block">Query <input v-model="query" class="field wide" type="text" @keydown.enter.prevent="run" /></label>
         <label class="block">Texts to rank, one per line
           <textarea v-model="docs" class="field wide" rows="7" spellcheck="false"></textarea>
         </label>
         <div>
-          <button type="button" class="primary" :disabled="!model || working || !query.trim()" @click="run">{{ working ? 'Embedding…' : 'Rank by similarity' }}</button>
+          <button type="button" class="primary" :disabled="!ready" @click="run">
+            {{ rerank ? (working ? 'Scoring…' : 'Rank by relevance') : (working ? 'Embedding…' : 'Rank by similarity') }}
+          </button>
         </div>
-        <p v-if="!model" class="hint">Set up an embedding model first, such as BAAI/bge-small-en-v1.5.</p>
+        <p v-if="rerank && texts.length > 128" class="error" role="alert">Enter up to 128 documents. You have {{ texts.length }}.</p>
+        <p v-if="!model" class="hint">{{ rerank ? 'Choose a reranker such as Qwen/Qwen3-Reranker-0.6B.' : 'Set up an embedding model first, such as BAAI/bge-small-en-v1.5.' }}</p>
         <p v-if="error" class="error" role="alert">{{ error }}</p>
 
         <section v-if="result" aria-labelledby="emb-out-h">
-          <h2 id="emb-out-h">Closest first</h2>
-          <p class="hint">{{ result.dims }} dimensions, {{ result.ranked.length + 1 }} texts{{ result.tokens ? `, ${result.tokens} tokens` : '' }} in {{ result.secs.toFixed(2) }} s. Cosine similarity to the query:</p>
+          <h2 id="emb-out-h">{{ rerank ? 'Most relevant first' : 'Closest first' }}</h2>
+          <p class="hint" role="status">
+            <template v-if="rerank">Showing {{ result.ranked.length }} of {{ result.count }} documents</template>
+            <template v-else>{{ result.dims }} dimensions, {{ result.count + 1 }} texts</template>{{ result.tokens ? `, ${result.tokens} tokens` : '' }}
+            in {{ result.secs.toFixed(2) }} s. {{ rerank ? 'Scores range from 0 to 1.' : 'Cosine similarity to the query.' }}
+          </p>
           <ol class="plain ranked">
-            <li v-for="r in result.ranked" :key="r.text">
+            <li v-for="r in result.ranked" :key="r.index">
               <span class="score">{{ r.score.toFixed(3) }}</span>
               <span class="meter" aria-hidden="true"><span :style="{ width: `${(((r.score - lo) / (1 - lo)) * 100).toFixed(1)}%` }"></span></span>
               <span class="text">{{ r.text }}</span>
@@ -115,6 +150,9 @@ const lo = computed(() => Math.min(0, ...(result.value?.ranked.map((r) => r.scor
   padding: 0.35rem 0;
   border-bottom: 1px solid var(--line);
   max-width: 72ch;
+}
+.text {
+  overflow-wrap: anywhere;
 }
 .score {
   font-variant-numeric: tabular-nums;

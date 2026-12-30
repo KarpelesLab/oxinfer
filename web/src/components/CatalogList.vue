@@ -22,6 +22,7 @@ const GROUPS = [
   ['stt', 'Speech to text'],
   ['tts', 'Text to speech'],
   ['embedding', 'Embeddings'],
+  ['rerank', 'Rerankers'],
   ['video', 'Video'],
   ['other', 'Other'],
 ];
@@ -32,6 +33,7 @@ const KIND_LABEL = {
   stt: 'Speech to text',
   tts: 'Text to speech',
   embedding: 'Embeddings',
+  rerank: 'Reranker',
   video: 'Video',
   audio: 'Audio',
   depth: 'Depth',
@@ -46,6 +48,7 @@ const CAP_LABEL = {
   tools: 'tools',
   decisions: 'decisions',
   embeddings: 'embeddings',
+  rerank: 'reranking',
   'text-to-image': 'text to image',
   'image-to-image': 'image to image',
   'image-edit': 'editing',
@@ -89,6 +92,7 @@ watch(
 );
 
 function groupOf(m) {
+  if (m.capabilities.includes('rerank')) return 'rerank';
   switch (m.kind) {
     case 'chat':
       return m.capabilities.includes('image-input') || m.capabilities.includes('video-input') ? 'vision' : 'chat';
@@ -154,7 +158,7 @@ const counts = computed(() => {
 });
 
 // Abilities that make a kind (all its models have them; the kind tabs filter by those).
-const KIND_CAPS = ['embeddings', 'text-to-image', 'speech-to-text', 'text-to-speech', 'text-to-video', 'depth-estimation', 'ocr', 'voice-isolation'];
+const KIND_CAPS = ['embeddings', 'rerank', 'text-to-image', 'speech-to-text', 'text-to-speech', 'text-to-video', 'depth-estimation', 'ocr', 'voice-isolation'];
 // The abilities to filter by: those of the models of the kind shown that some of them lack.
 const capChoices = computed(() => {
   const seen = new Map();
@@ -208,10 +212,11 @@ function toggle(f) {
 const KIND_CAP = { embedding: 'embeddings', image: 'text-to-image', 'speech-to-text': 'speech-to-text', 'text-to-speech': 'text-to-speech', video: 'text-to-video', depth: 'depth-estimation', ocr: 'ocr', audio: 'voice-isolation' };
 function rowCaps(f) {
   const m = current(f);
-  return m.capabilities.filter((c) => CAP_LABEL[c] && c !== KIND_CAP[m.kind] && !(c === 'image-input' && f.group === 'vision'));
+  return m.capabilities.filter((c) => CAP_LABEL[c] && c !== f.group && c !== KIND_CAP[m.kind] && !(c === 'image-input' && f.group === 'vision'));
 }
 
 function speedText(m) {
+  if (m.capabilities.includes('rerank')) return '—';
   const v = recommendedVariant(m);
   if (v.decode_tok_s) return `~${v.decode_tok_s >= 10 ? v.decode_tok_s.toFixed(0) : v.decode_tok_s.toFixed(1)} tok/s`;
   if (m.kind === 'chat' && v.runs_on === 'cpu' && !props.catalog?.calibrated) return '…';

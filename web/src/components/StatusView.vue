@@ -7,7 +7,7 @@ import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { store, refresh, fmtBytes, fmtSecs, fmtAgo, opencode } from '../lib/native.js';
 import OpencodeButtons from './OpencodeButtons.vue';
 
-const KIND_LABEL = { chat: 'chat', completion: 'completion', embedding: 'embeddings', image: 'image', transcription: 'speech to text', speech: 'text to speech', video: 'video' };
+const KIND_LABEL = { chat: 'chat', completion: 'completion', embedding: 'embeddings', rerank: 'reranking', image: 'image', transcription: 'speech to text', speech: 'text to speech', video: 'video' };
 
 const st = ref(null);
 const error = ref('');

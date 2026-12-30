@@ -9,7 +9,7 @@ export const store = reactive({
   status: null,
   error: '',
   needKey: false,
-  // Model chosen per kind (chat, embedding, image, transcription, speech), by id.
+  // Model chosen per kind (chat, embedding, rerank, image, transcription, speech), by id.
   chosen: {},
   // In a cluster with other members: its models, members and downloads (GET /v1/cluster/models).
   // Null otherwise, and every view is then about this computer alone.
@@ -64,7 +64,7 @@ export function startPolling() {
   timer = setInterval(refresh, fast ? 700 : 3000);
 }
 
-/// Whether a model (or a cache entry) of `kind` serves the views of `want`: chat, embedding,
+/// Whether a model (or a cache entry) of `kind` serves the views of `want`: chat, embedding, rerank,
 /// image, transcription, speech (text to speech: the speech models but Haru, and LFM3-Omni),
 /// voice (spoken replies: LFM3-Omni and Haru), video.
 export function serves(m, want) {

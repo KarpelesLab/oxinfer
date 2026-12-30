@@ -330,7 +330,7 @@ onUnmounted(() => watching?.abort());
           <button v-if="!entry || entry.state === 'error' || entry.state === 'unloaded' || entry.state === 'cancelled'" type="button" class="primary" :disabled="downloading || (!plan && !planError)" @click="load">
             {{ needsDownload ? 'Download and load' : 'Load' }}{{ remote ? ` on ${target.name}` : '' }}
           </button>
-          <button v-if="entry && (entry.state === 'ready' || entry.state === 'busy') && entry.kind" type="button" class="primary" @click="emit('use', entry.kind)">Use it</button>
+          <button v-if="entry && (entry.state === 'ready' || entry.state === 'busy') && entry.kind" type="button" class="primary" @click="emit('use', entry.kind, entry.id)">Use it</button>
           <span v-if="loadMoving" class="hint">You can close this: it keeps loading.</span>
         </div>
       </li>
