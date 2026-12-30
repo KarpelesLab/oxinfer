@@ -49,9 +49,14 @@ pub fn check_load(mem: &crate::stream::DeviceMemory, quant: Quant, stream: bool)
     if let Some(bytes) = limit {
         ensure!(
             gb * 1e9 <= bytes as f64,
-            "Ora Glimmer expands to {gb:.1} GB at {} with {:.1} GB available. Allow memory for the expanded weights (q4 needs about 15.3 GB) plus runtime buffers.",
+            "Ora Glimmer needs about {gb:.2} GB for {} weights plus runtime buffers. Only {:.2} GB is available.{}",
             quant.as_str(),
-            bytes as f64 / 1e9
+            bytes as f64 / 1e9,
+            if quant == Quant::Q4 {
+                ""
+            } else {
+                " Use --quant q4 to reduce memory use."
+            }
         );
     }
     Ok(())
@@ -299,7 +304,10 @@ mod tests {
         assert!(check_load(&mem, Quant::Q4, false).is_ok());
         assert!(check_load(&mem, Quant::Q4, true).is_err());
         assert!(check_load(&mem, Quant::Q8, false).is_err());
-        assert!(check_load(&mem, Quant::Bf16, false).is_err());
+        assert!(check_load(&mem, Quant::Bf16, false).unwrap_err().to_string().contains("--quant q4"));
+        let small = mem.limited(Some(8_000_000_000));
+        let message = check_load(&small, Quant::Q4, false).unwrap_err().to_string();
+        assert!(message.contains("15.25 GB") && !message.contains("--quant q4"));
     }
 
     #[test]
