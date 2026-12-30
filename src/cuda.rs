@@ -2449,6 +2449,9 @@ pub struct CudaBackend {
     /// A failed compile is cached so successive plan attempts fall back promptly.
     /// Slot zero holds common operations, the rest one head width and KV format each.
     decode_modules: [std::sync::OnceLock<Option<usize>>; 13],
+    /// Multi-token Q4 products, symmetric and affine. The affine module
+    /// also includes its int8 activation kernels.
+    q4_sweeps: [std::sync::OnceLock<Option<usize>>; 2],
     /// Device where the graph will run, captured before another backend can initialize.
     integrated: bool,
     /// This GPU walks the host's page tables and may read or write caller
@@ -2638,6 +2641,7 @@ impl CudaBackend {
             cu,
             ctx,
             decode_modules: Default::default(),
+            q4_sweeps: Default::default(),
             integrated: integrated != 0,
             host_rows: integrated != 0 && host_pages != 0 && std::env::var("OXINFER_CUDA_HOST_ROWS").map_or(true, |v| v != "0"),
             wcache: Default::default(),
@@ -3493,35 +3497,54 @@ impl CudaBackend {
                 } else {
                     format!("attention-{hd}-{}-fast-{{sm}}", fmt.name())
                 };
-                let decode_src = include_str!("cuda_decode.cu");
-                // Tests can take the decode kernels from a file (dgdn_bench).
-                #[cfg(test)]
-                let decode_src = &std::env::var("OXINFER_DECODE_CU")
-                    .ok()
-                    .and_then(|p| std::fs::read_to_string(p).ok())
-                    .unwrap_or_else(|| decode_src.to_string());
-                // Discrete cards prefetch the one-token matvec rows into L2.
-                let src = format!(
-                    "#define DPREFETCH {}\n#define Q4A1_ROWS {}\n#define ATTN_WIDTH {hd}\n#define ATTN_KV {bits}\n{CUDA_COMMON}{decode_src}",
-                    (!self.integrated) as u8,
-                    decode::q4a1_rows()
-                );
-                match self.cached_module(&src, &tag, "cuda_decode.cu") {
-                    Ok(module) => {
-                        pdl_mark(&self.cu, module, &decode::pdl_kernels(self.integrated, hd));
-                        Some(module as usize)
-                    }
-                    Err(e) => {
-                        eprintln!("[cuda: could not load {} ({e})]", tag.trim_end_matches("-{sm}"));
-                        None
-                    }
-                }
+                self.compile_graph_module(hd, bits, 0, &tag)
             })
             .map(|m| m as *mut c_void)
     }
 
-    /// A kernel of the common graph module.
+    fn q4_sweep_module(&self, affine: bool) -> Option<*mut c_void> {
+        self.q4_sweeps[affine as usize]
+            .get_or_init(|| {
+                let tag = if affine { "sweep-q4a-fast-{sm}" } else { "sweep-q4-fast-{sm}" };
+                self.compile_graph_module(0, 32, if affine { 2 } else { 1 }, tag)
+            })
+            .map(|m| m as *mut c_void)
+    }
+
+    fn compile_graph_module(&self, hd: usize, bits: usize, sweep: u8, tag: &str) -> Option<usize> {
+        let decode_src = include_str!("cuda_decode.cu");
+        // Tests can take the decode kernels from a file (dgdn_bench).
+        #[cfg(test)]
+        let decode_src = &std::env::var("OXINFER_DECODE_CU")
+            .ok()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .unwrap_or_else(|| decode_src.to_string());
+        // Discrete cards prefetch the one-token matvec rows into L2.
+        let src = format!(
+            "#define DPREFETCH {}\n#define Q4A1_ROWS {}\n#define ATTN_WIDTH {hd}\n#define ATTN_KV {bits}\n#define Q4_SWEEP {sweep}\n{CUDA_COMMON}{decode_src}",
+            (!self.integrated) as u8,
+            decode::q4a1_rows()
+        );
+        match self.cached_module(&src, tag, "cuda_decode.cu") {
+            Ok(module) => {
+                pdl_mark(&self.cu, module, &decode::pdl_kernels(self.integrated, hd));
+                Some(module as usize)
+            }
+            Err(e) => {
+                eprintln!("[cuda: could not load {} ({e})]", tag.trim_end_matches("-{sm}"));
+                None
+            }
+        }
+    }
+
+    /// The large Q4 sweeps are independent of the one-token products and
+    /// expert lookups. A model that uses neither format never loads them.
     fn func(&self, name: &str) -> Option<*mut c_void> {
+        if (name.starts_with("dmvk") || name.starts_with("dmvq"))
+            && let Some((_, fmt @ ("q4" | "q4a"))) = name.rsplit_once('_')
+        {
+            return self.module_kernel(self.q4_sweep_module(fmt == "q4a")?, name);
+        }
         self.graph_func(0, KvFmt::F32, name)
     }
 
@@ -6640,6 +6663,20 @@ mod tests {
         assert!(be.graph_func(64, KvFmt::F32, "dattn_2_1").is_some());
         assert_eq!(be.graph_func(128, KvFmt::F32, "dattn_4_1"), Some(f));
         assert_eq!(loaded(), 4);
+    }
+
+    #[test]
+    fn q4_sweeps_load_only_for_their_weight_format() {
+        let Some(be) = backend() else { return };
+        for k in ["dmv_q4", "dmv_q4a", "dmvk_bf", "dmvk_q8", "dmvx_q4a_sum"] {
+            assert!(be.func(k).is_some(), "{k}");
+        }
+        assert!(be.q4_sweeps.iter().all(|m| m.get().is_none()));
+        assert!(be.func("dmvk2p_q4").is_some());
+        assert!(be.q4_sweeps[0].get().is_some() && be.q4_sweeps[1].get().is_none());
+        assert!(be.func("dmvq3t_q4a").is_some());
+        assert!(be.func("dmvk4p_q4a").is_some());
+        assert!(be.q4_sweeps[1].get().is_some());
     }
 
     #[test]

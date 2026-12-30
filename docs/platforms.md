@@ -1628,6 +1628,26 @@ overlap compilation of the common module. Across all four widths and all
 three cache formats, each of the 158 attention kernels had identical
 machine code before and after on both architectures.
 
+The common graph module also leaves the large Q4 matrix-vector sweeps
+to the first plan that uses them. Symmetric Q4 and affine Q4 have separate
+modules. All 121 original kernel bodies across the three modules matched
+byte for byte on SM120 and SM121.
+
+With both changes, the first local Qwen3-Reranker-0.6B CLI request on GB10
+took the following wall times in seconds (two runs per version, reversed
+order). Each cold run used a new oxinfer kernel cache and disabled the
+driver cache. Each warm run reused that oxinfer cache in a fresh process.
+The model files were warm. The query and three documents were identical,
+and the JSON results matched exactly within each weight format.
+
+| Weights | Cold before | Cold after | Warm before | Warm after |
+|---|---:|---:|---:|---:|
+| BF16 | 18.92, 19.10 | 12.78, 12.70 | 1.03, 0.96 | 0.97, 0.96 |
+| `--quant q4` | 19.87, 18.62 | 14.42, 15.30 | 1.23, 1.20 | 1.38, 1.25 |
+
+Neither prompt-only run needed the Q4 sweeps. The BF16 run wrote 5.19 MB
+of compiled kernels, down from 8.50 MB.
+
 The CUDA kernels for packed MXFP4 expert rows and native BF16 short
 products on GB10 compile separately from the full GGML modules. Native
 BF16 reuses the full module when loaded or when the kernel uses

@@ -191,6 +191,12 @@ __device__ __forceinline__ void dmv_out(float* y, float a, float b, unsigned int
     else *y += a * dsig(gate[0]);
 }
 
+// The large Q4 products have one module per weight layout. Keep the
+// constants available to both the common graph and the sweep bodies.
+#define Q4A_PLANES 3
+#define DMVK_TILE 1024
+#define DMVK_NR 4
+#if !Q4_SWEEP
 // One token: a warp takes NR consecutive rows, reading each x chunk once for all of them.
 #define DMV_NR 4
 template <int F>
@@ -277,8 +283,6 @@ extern "C" __global__ void dmv_f32_t(DW w, DW w2, const float* x, float* y, unsi
 // each, sharing each 1024-column tile of the tokens' inputs through shared memory; every weight
 // chunk is read once for all the tokens. A tile holds a multiple of 32 chunks of every format, so a
 // lane visits its chunks in the single-token kernel's order: each token's sum is that kernel's.
-#define DMVK_TILE 1024
-#define DMVK_NR 4
 template <int F>
 __device__ __forceinline__ void dmvk(DW w, DW w2, const float* x, unsigned int xs, float* y, unsigned int ys, unsigned int n_out,
                                      unsigned int n_in, unsigned int mode, const float* gate, unsigned int gs, unsigned int nt) {
@@ -350,6 +354,7 @@ extern "C" __global__ void dmvk_f32_t(DW w, DW w2, const float* x, unsigned int 
     dmvk<4>(w, w2, x + t0 * xs, xs, y + t0 * ys, ys, n_out, n_in, mode, gate + t0 * gs, gs, min(8u, t - (unsigned int)t0));
 }
 
+#else
 // The Q4 formats over up to TM tokens (`dmvk<TM>_q4`, `dmvk<TM>_q4a`; `dmvk`'s blocks of 8
 // warps of 4 rows and its tiles of 1024 values of every token). A lane takes one block of 32
 // values per tile and row, the single-token kernel's blocks in its order. The tile keeps each
@@ -496,8 +501,14 @@ extern "C" __global__ void PRE##_##FMT(DW w, DW w2, const float* x, unsigned int
 extern "C" __global__ void PRE##p_##FMT(DW w, DW w2, const float* x, unsigned int xs, float* y, unsigned int ys, unsigned int n_out, \
                                         unsigned int n_in, unsigned int mode, const float* gate, unsigned int gs, unsigned int nt) { \
     dmvk_q4_body<AFF, TM, true>(w, w2, x, xs, y, ys, n_out, n_in, mode, gate, gs, nt); }
-DMVK4(dmvk, q4, 0, 8) DMVK4(dmvk, q4a, 1, 8) DMVK4(dmvk4, q4, 0, 4) DMVK4(dmvk4, q4a, 1, 4) DMVK4(dmvk2, q4, 0, 2) DMVK4(dmvk2, q4a, 1, 2)
+#if Q4_SWEEP == 1
+DMVK4(dmvk, q4, 0, 8) DMVK4(dmvk4, q4, 0, 4) DMVK4(dmvk2, q4, 0, 2)
+#else
+DMVK4(dmvk, q4a, 1, 8) DMVK4(dmvk4, q4a, 1, 4) DMVK4(dmvk2, q4a, 1, 2)
+#endif
+#endif
 
+#if !Q4_SWEEP
 // t rows of n floats, `ss` floats apart, into consecutive rows (inputs kept for a replay).
 extern "C" __global__ void dcopy_rows(const float* src, unsigned int ss, float* dst, unsigned int n, unsigned int t) {
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
@@ -861,7 +872,6 @@ extern "C" __global__ void __launch_bounds__(256) dq4a_fix(const float* s, float
 // `dq8a_x`: rows of x (`xs` floats apart) as int8 (n bytes a row a plane, plane p `qs` bytes
 // after plane p - 1) and (d, sum of the block's values) per block of 32 (plane p `ds` pairs after
 // plane p - 1; the sum in each); grid ((n / 32) / 8, rows), 256 threads.
-#define Q4A_PLANES 3
 // A warp's 32 values (v, lane `lane`) as `dq8a_x` rounds a block: its np planes' 32 bytes at q
 // (plane p qs bytes after plane p - 1), their (d, sum of the values) at *d (ds pairs apart).
 __device__ __forceinline__ void dq8a_round32(float v, unsigned int lane, unsigned char* q, float2* d, unsigned int np, size_t qs, size_t ds) {
@@ -911,6 +921,7 @@ extern "C" __global__ void dnorm_q8a(const float* x, float* out, const float* w,
     o[i] = v;
     dq8a_round32(v, lane, xq + (size_t)blockIdx.y * p.n + 32 * b, xd + (size_t)blockIdx.y * nb + b, np, qs, ds);
 }
+#elif Q4_SWEEP == 2
 // One block of 32 of an affine Q4 row: its codes less 8 as int8 (four a word, in the values'
 // order), its scale and its group's offset term.
 struct WQ4A {
@@ -1078,6 +1089,9 @@ DMVQ_Q4A(dmvqpt_q4a, true, 8, Q4AT_ROWS)
 DMVQ3_Q4A(dmvq3_q4a, 1, Q4A1_ROWS) DMVQ3_Q4A(dmvq3t_q4a, 8, Q4AT_ROWS)
 
 #endif
+#endif
+
+#if !Q4_SWEEP
 // ---- Attention inputs of the token: blocks nh query heads, then nkv key heads, then nkv value
 // heads, a thread per dimension. Keys and values go to the caches at sp[0] and to kout / vout.
 // ring: the cache is a ring of that many rows (position p at row p % ring), 0: a row per position.
@@ -4613,3 +4627,4 @@ DFATTN2(64)
 DFATTN2(128)
 #endif
 #endif
+#endif // !Q4_SWEEP
