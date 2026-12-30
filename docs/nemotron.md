@@ -161,6 +161,15 @@ blocks 15..52 on the card: pp512 about 400 tok/s, pp2048 460 to 510, tg64 48 to 
 host alone gives 150 to 320, 160 to 230 and 18 (figures and conditions in
 [performance](performance.md#models-larger-than-the-card-long-prompts-nemotron-h-december-22)).
 
+On a discrete CUDA card, the native Q4 and Q8 routed experts now share one allocation per
+layer, including their scales and any offsets. With the saved Cascade 3 Q4 checkpoint above
+and `--mmap`, an RTX 5080 with 13.5 GiB available placed 34 of the 52 layers on the device
+using `OXINFER_GPU_SPLIT=free`. Separate allocations fit 22 layers after 12 retries. The
+grouped upload needed no retries. With both runs fixed at 22 layers on the card, the grouped
+upload left another 4.12 GiB free after the prompt. All 131,072 logits matched bit for bit
+after 48 prompt tokens and each of six further steps using the same input tokens. Set
+`OXINFER_CUDA_BULK_UPLOAD=0` to use separate allocations.
+
 ### On Metal
 
 One-token steps run as a whole on Metal (the decode plan of

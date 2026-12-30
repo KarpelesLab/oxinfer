@@ -1435,7 +1435,7 @@ extern "C" __global__ void moe_combine(const float* o, const unsigned int* slots
 }
 "#;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct CudaWeight {
     data: u64,
     scales: u64,
@@ -2294,7 +2294,7 @@ struct Stats {
 
 type WKey = (usize, usize, u64);
 /// The shared weights by key, with the number of references to each and, for one uploaded with
-/// others in one allocation ([`CudaBackend::upload_new_gguf`]), that allocation (freed with the
+/// others in one allocation ([`CudaBackend::upload_new_keyed`]), that allocation (freed with the
 /// last of them).
 type WCache = std::sync::Arc<Mutex<std::collections::HashMap<WKey, (CudaWeight, usize, Option<std::sync::Arc<DevBlock>>)>>>;
 
@@ -3333,47 +3333,88 @@ impl CudaBackend {
         self.upload_new_keyed(&ws, &keys);
     }
 
-    /// [`Self::upload_new_gguf`] of weights whose keys are known (`keys[i]`: `ws[i]`'s).
+    /// Bulk upload with known keys (`keys[i]` for `ws[i]`). Includes
+    /// native Q4/Q8 expert banks on cards with dedicated device memory.
     fn upload_new_keyed(&self, ws: &[&WeightRef], keys: &[Option<WKey>]) {
         if std::env::var("OXINFER_CUDA_BULK_UPLOAD").is_ok_and(|v| v == "0") {
             return;
         }
         let mut c = self.wcache.lock().unwrap_or_else(|p| p.into_inner());
-        let mut todo: Vec<(WKey, &crate::ggml::GgufMatrix, GgKernels, usize, f32)> = Vec::new();
+        // Native Q4/Q8 experts carry separate scales and optional
+        // offsets. Hundreds of small allocations per layer can consume
+        // far more VRAM than the layer's bytes on a discrete GPU.
+        let native = !integrated() && ws.iter().all(|w| matches!(w, WeightRef::Q4(_) | WeightRef::Q8(_)));
+        let mut todo = Vec::new();
+        let mut jobs = Vec::new();
+        let mut total = 0usize;
         let mut seen = std::collections::HashSet::new();
+        // Record offsets in one allocation. All the source slices live
+        // through upload_many, which finishes its copies before returning.
+        let mut put = |ptr: *const u8, len: usize| -> Option<u64> {
+            if len == 0 {
+                return None;
+            }
+            let at = total.checked_next_multiple_of(256)?;
+            total = at.checked_add(len)?;
+            jobs.push((at as u64, ptr, len));
+            Some(at as u64)
+        };
         for (&w, &key) in ws.iter().zip(keys) {
-            let WeightRef::Gguf(m) = w else { continue };
             let Some(key) = key else { continue };
             if c.contains_key(&key) || !seen.insert(key) {
                 continue;
             }
-            let f = match &m.block_scales {
-                None => 1.0,
-                Some(bs) if !m.kind.is_float() && bs.rows >= m.n_out && bs.cols >= m.n_in => bs.s[0],
-                Some(_) => continue,
-            };
-            if !m.n_in.is_multiple_of(32) {
-                continue;
+            let mut cw = CudaWeight::default();
+            match w {
+                WeightRef::Gguf(m) => {
+                    let f = match &m.block_scales {
+                        None => 1.0,
+                        Some(bs) if !m.kind.is_float() && bs.rows >= m.n_out && bs.cols >= m.n_in => bs.s[0],
+                        Some(_) => continue,
+                    };
+                    if !m.n_in.is_multiple_of(32) {
+                        continue;
+                    }
+                    let Some(k) = self.gg_kernels(m.kind) else { continue };
+                    let rb = m.row_bytes();
+                    let Some(data) = put(m.data.as_ptr(), m.n_out * rb) else { return };
+                    cw.data = data;
+                    cw.gg = Some((k, rb as u64, f));
+                }
+                WeightRef::Q4(m) if native => {
+                    let Some(data) = put(m.q.as_ptr(), m.q.len()) else { return };
+                    let Some(scales) = put(m.scales.as_ptr().cast(), std::mem::size_of_val(&m.scales[..])) else {
+                        return;
+                    };
+                    cw.data = data;
+                    cw.scales = scales;
+                    if let Some(o) = &m.offsets {
+                        let Some(offsets) = put(o.v.as_ptr().cast(), std::mem::size_of_val(&o.v[..])) else {
+                            return;
+                        };
+                        cw.offsets = offsets;
+                        cw.gpr = (m.n_in / o.group) as u32;
+                        cw.gk = (o.group / 32) as u32;
+                    }
+                }
+                WeightRef::Q8(m) if native => {
+                    let Some(data) = put(m.q.as_ptr().cast(), m.q.len()) else { return };
+                    let Some(scales) = put(m.scales.as_ptr().cast(), std::mem::size_of_val(&m.scales[..])) else {
+                        return;
+                    };
+                    cw.data = data;
+                    cw.scales = scales;
+                }
+                _ => continue,
             }
-            let Some(k) = self.gg_kernels(m.kind) else { continue };
-            todo.push((key, m, k, m.n_out * m.row_bytes(), f));
+            todo.push((key, cw));
         }
         if todo.len() < 2 {
             return;
         }
-        // One allocation, each matrix 256-byte aligned in it.
-        let offs: Vec<usize> = todo
-            .iter()
-            .scan(0usize, |o, t| {
-                let at = *o;
-                *o += t.3.next_multiple_of(256);
-                Some(at)
-            })
-            .collect();
-        let total = offs.last().map_or(0, |&o| o) + todo.last().map_or(0, |t| t.3);
         let (mut free, mut all) = (0usize, 0usize);
         unsafe { self.cu.cuMemGetInfo_v2(&mut free, &mut all) };
-        if usable_free(free, all) < total + VRAM_RESERVE {
+        if usable_free(free, all) < total.saturating_add(VRAM_RESERVE) {
             return;
         }
         let t0 = Instant::now();
@@ -3387,12 +3428,19 @@ impl CudaBackend {
             ctx: self.ctx,
             ptr: base,
         });
-        let jobs: Vec<(u64, *const u8, usize)> = todo
-            .iter()
-            .zip(&offs)
-            .map(|(t, &o)| (base + o as u64, t.1.data.as_ptr(), t.3))
-            .collect();
-        if !self.upload_many(&jobs) {
+        for (dst, _, _) in &mut jobs {
+            *dst += base;
+        }
+        if native && total < UP_BUF {
+            // A single buffer cannot overlap a fill with a transfer.
+            // Avoid pinning all four 32 MiB buffers for small models.
+            for &(dst, src, len) in &jobs {
+                // SAFETY: each slice is live and lies within the allocation.
+                if unsafe { self.cu.cuMemcpyHtoD_v2(dst, src.cast(), len) } != 0 {
+                    return;
+                }
+            }
+        } else if !self.upload_many(&jobs) {
             return;
         }
         if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
@@ -3403,17 +3451,16 @@ impl CudaBackend {
                 t0.elapsed().as_secs_f64() * 1e3
             );
         }
-        for (t, o) in todo.into_iter().zip(offs) {
-            let cw = CudaWeight {
-                data: base + o as u64,
-                scales: 0,
-                offsets: 0,
-                gpr: 0,
-                gk: 0,
-                gg: Some((t.2, t.1.row_bytes() as u64, t.4)),
-            };
+        for (key, mut cw) in todo {
+            cw.data += base;
+            if cw.scales != 0 {
+                cw.scales += base;
+            }
+            if cw.offsets != 0 {
+                cw.offsets += base;
+            }
             // Unreferenced until `upload_cached_key` takes it (count 0: as if just made).
-            c.insert(t.0, (cw, 0, Some(block.clone())));
+            c.insert(key, (cw, 0, Some(block.clone())));
         }
     }
 
