@@ -1094,6 +1094,30 @@ fn relu2(x: &mut [f32]) {
     }
 }
 
+/// One Mamba state row and its readout in one pass. Preserve the separate
+/// products of `scale_inplace` and `axpy` and the eight running sums of `dot`.
+#[inline]
+fn mamba_state_row(s: &mut [f32], da: f32, dx: f32, b: &[f32], c: &[f32]) -> f32 {
+    debug_assert_eq!(s.len(), b.len());
+    debug_assert_eq!(s.len(), c.len());
+    let (rows, tail) = s.as_chunks_mut::<8>();
+    let (bs, bt) = b.as_chunks::<8>();
+    let (cs, ct) = c.as_chunks::<8>();
+    let mut acc = [0f32; 8];
+    for ((r, b), c) in rows.iter_mut().zip(bs).zip(cs) {
+        for j in 0..8 {
+            r[j] = r[j] * da + dx * b[j];
+            acc[j] += r[j] * c[j];
+        }
+    }
+    let mut out = acc.into_iter().sum::<f32>();
+    for ((r, b), c) in tail.iter_mut().zip(bt).zip(ct) {
+        *r = *r * da + dx * b;
+        out += *r * c;
+    }
+    out
+}
+
 /// Whether the checkpoint holds tensor `name`, as released or as `--save-quantized` writes a
 /// matrix (`{name}.q8` / `{name}.q4`).
 fn stored(files: &ModelFiles, name: &str) -> bool {
@@ -1901,7 +1925,9 @@ impl<'a> NemotronModel<'a> {
         let per_group = nh / ng;
         let mut y = vec![0f32; nh * t * hd];
         let sp = SendPtr(ssm.as_mut_ptr());
-        for_chunks(&mut y, t * hd, t > 1, |hh, yh| {
+        // Cascade 3 updates 2 MiB per layer even for one token. Distribute
+        // independent heads for large states on single-token steps too.
+        for_chunks(&mut y, t * hd, t > 1 || ssm.len() >= 64 * 1024, |hh, yh| {
             // SAFETY: each head has its own state block.
             let st = unsafe { std::slice::from_raw_parts_mut(sp.get().add(hh * hd * ns), hd * ns) };
             let g = hh / per_group;
@@ -1914,9 +1940,7 @@ impl<'a> NemotronModel<'a> {
                 let dt = (if z > 20.0 { z } else { z.exp().ln_1p() }).max(dt_limit.0).min(dt_limit.1);
                 let da = (dt * m.a[hh]).exp();
                 for (p, s) in st.chunks_mut(ns).enumerate() {
-                    scale_inplace(s, da);
-                    axpy(s, dt * xs[p], b);
-                    yh[ti * hd + p] = dot(s, cc) + m.d[hh] * xs[p];
+                    yh[ti * hd + p] = mamba_state_row(s, da, dt * xs[p], b, cc) + m.d[hh] * xs[p];
                 }
             }
         });
@@ -3077,6 +3101,29 @@ pub(crate) mod tests {
             );
         }
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn fused_mamba_state_keeps_the_dot_order() {
+        let mut seed = 251u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed as i32 as f32 / i32::MAX as f32
+        };
+        for n in [1, 7, 8, 15, 16, 31, 32, 64, 95, 128, 256] {
+            let mut s: Vec<_> = (0..n).map(|_| next()).collect();
+            let mut want = s.clone();
+            for _ in 0..9 {
+                let b: Vec<_> = (0..n).map(|_| next()).collect();
+                let c: Vec<_> = (0..n).map(|_| next()).collect();
+                let (da, dx) = (next().abs(), next());
+                scale_inplace(&mut want, da);
+                axpy(&mut want, dx, &b);
+                let out = mamba_state_row(&mut s, da, dx, &b, &c);
+                assert_eq!(out.to_bits(), dot(&want, &c).to_bits(), "state width {n}");
+                assert_eq!(s, want);
+            }
+        }
     }
 
     /// Requests at once on the CPU: one token of each of several sessions read together
