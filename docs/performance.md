@@ -8718,6 +8718,50 @@ codes, scales or biases. On layer 10 alone (256 experts, each projection
 109–127 ms after on four. All output codes, scales and offsets matched
 byte for byte, including with `OXINFER_SIMD=scalar`.
 
+#### Float prompt products on x86-64 (December 30)
+
+The CPU float prompt path expands each weight tile into FP32. Reusing
+the unpackers from the quantized kernels cuts the cost of short prompts,
+where each tile serves relatively few input rows. Q4_1 and Q5_1 keep
+their original unsigned codes and FP16 biases for this calculation.
+Reconstructing a small bias from a centered offset can lose it to
+rounding. The int8 prompt path still uses centered codes.
+
+These measurements use one pinned thread on the same Threadripper.
+Each timing is the median of six runs across three cores. Each core ran
+the two builds in A, B, B, A order. A run takes the median CPU time of
+11 passes for expansion and seven passes for the whole matrix product
+with `OXINFER_PREFILL_GEMM=f32`. The Q5_1 matrix is a down-projection
+expert from layer 10 of Qwen4-35B-A3B-MLX-4bit. The others use synthetic
+weights, with group size 64 for MLX4. The columns compare each kernel
+with the implementation it replaced.
+
+| Format | Output × input | Expansion, ns per 256 weights | Product, µs for 16 tokens | Product, µs for 64 tokens |
+|---|---:|---:|---:|---:|
+| OXQ8 | 1024 × 2048 | 115 → 13 | 1327 → 535 | 2623 → 1962 |
+| OXQ4 | 1024 × 2048 | 109 → 15 | 1243 → 496 | 2504 → 1849 |
+| MLX4 | 1024 × 2048 | 119 → 21 | 1366 → 545 | 2595 → 1890 |
+| Q5_1 | 2048 × 512 | 224 → 24 | 1107 → 296 | 1721 → 860 |
+| Q4_1 | 2048 × 512 | 136 → 22 | 769 → 265 | 1350 → 823 |
+| MXFP4 | 2048 × 512 | 35 → 19 | 314 → 254 | 890 → 838 |
+| NVFP4 | 2048 × 512 | 30 → 19 | 297 → 261 | 834 → 846 |
+
+A model can take other paths. For instance, the same Q5_1 matrix with
+16 tokens and the int8 prompt kernel went from 215 to 197 µs. The mapped
+Qwen4 MLX checkpoint produced byte-identical logits before and after
+the native and Q5_1 expansion changes for a 16-token prompt and three
+generated tokens on four CPU threads.
+
+To time synthetic matrices on another CPU, `gemm_bench` reports the
+best wall time for expansion and throughput for each selected product.
+The expansion measurement visits 8 × 512 tiles on one thread.
+
+```sh
+cargo build --profile ci --no-default-features --example gemm_bench
+EXPAND=1 GEMMS=f32,int8 target/ci/examples/gemm_bench Q5_1,Q4_1,MXFP4,NVFP4 1 2048 512 16
+EXPAND=1 GEMMS=f32,int8 target/ci/examples/gemm_bench OXQ8,OXQ4,MLX4 1 1024 2048 16
+```
+
 #### Inkling-2-Mini decoding on Metal (November 2026)
 
 The goal of this round was the 125 tok/s of decoding (and 1750 of prefill) reported for
