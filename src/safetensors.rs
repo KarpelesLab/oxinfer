@@ -102,6 +102,140 @@ fn dtype_size(dtype: &str) -> Option<usize> {
     })
 }
 
+/// A safetensors header stores one object per tensor. Read those directly
+/// into the tensor table. Only the optional metadata can contain arbitrary
+/// JSON values.
+struct TensorHeader {
+    dtype: String,
+    shape: Vec<usize>,
+    offsets: [usize; 2],
+}
+
+impl<'de> serde::Deserialize<'de> for TensorHeader {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        use serde::de::{Error, MapAccess, Visitor};
+
+        #[derive(serde::Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            Dtype,
+            Shape,
+            DataOffsets,
+            #[serde(other)]
+            Other,
+        }
+        struct ReadTensor;
+        impl<'de> Visitor<'de> for ReadTensor {
+            type Value = TensorHeader;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an object with dtype, shape and data_offsets")
+            }
+            fn visit_map<M: MapAccess<'de>>(self, mut m: M) -> std::result::Result<Self::Value, M::Error> {
+                let (mut dtype, mut shape, mut offsets) = (None, None, None);
+                while let Some(field) = m.next_key()? {
+                    match field {
+                        Field::Dtype => dtype = Some(m.next_value().map_err(|e| M::Error::custom(format!("bad dtype: {e}")))?),
+                        Field::Shape => shape = Some(m.next_value().map_err(|e| M::Error::custom(format!("bad shape: {e}")))?),
+                        Field::DataOffsets => {
+                            offsets = Some(m.next_value().map_err(|e| M::Error::custom(format!("bad data_offsets: {e}")))?)
+                        }
+                        Field::Other => {
+                            m.next_value::<serde_json::Value>()?;
+                        }
+                    }
+                }
+                Ok(TensorHeader {
+                    dtype: dtype.ok_or_else(|| M::Error::missing_field("dtype"))?,
+                    shape: shape.ok_or_else(|| M::Error::missing_field("shape"))?,
+                    offsets: offsets.ok_or_else(|| M::Error::missing_field("data_offsets"))?,
+                })
+            }
+        }
+        d.deserialize_map(ReadTensor)
+    }
+}
+
+struct ParsedHeader {
+    tensors: HashMap<String, TensorInfo>,
+    metadata: HashMap<String, String>,
+}
+
+fn read_tensors(head: &[u8], data_start: usize, file_len: usize) -> Result<ParsedHeader> {
+    use serde::de::{Deserializer, Error, MapAccess, Visitor};
+    struct ReadHeader {
+        data_start: usize,
+        file_len: usize,
+    }
+    impl<'de> Visitor<'de> for ReadHeader {
+        type Value = ParsedHeader;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a safetensors header object")
+        }
+        fn visit_map<M: MapAccess<'de>>(self, mut m: M) -> std::result::Result<Self::Value, M::Error> {
+            // About 100 bytes per tensor in native Mistral 5 headers. Cap
+            // this initial reservation for files with large metadata.
+            let mut h = ParsedHeader {
+                tensors: HashMap::with_capacity((self.data_start / 100).min(65_536)),
+                metadata: HashMap::new(),
+            };
+            while let Some(name) = m.next_key::<String>()? {
+                if name == "__metadata__" {
+                    let value: serde_json::Value = m.next_value()?;
+                    h.metadata.clear();
+                    if let serde_json::Value::Object(fields) = value {
+                        for (k, v) in fields {
+                            if let serde_json::Value::String(s) = v {
+                                h.metadata.insert(k, s);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let entry: TensorHeader = m.next_value().map_err(|e| M::Error::custom(format!("tensor {name}: {e}")))?;
+                let info = entry.checked(&name, self.data_start, self.file_len).map_err(M::Error::custom)?;
+                h.tensors.insert(name, info);
+            }
+            Ok(h)
+        }
+    }
+    let mut de = serde_json::Deserializer::from_slice(head);
+    let h = de.deserialize_map(ReadHeader { data_start, file_len })?;
+    de.end()?;
+    Ok(h)
+}
+
+impl TensorHeader {
+    fn checked(self, name: &str, data_start: usize, file_len: usize) -> Result<TensorInfo> {
+        let TensorHeader {
+            dtype,
+            shape,
+            offsets: offs,
+        } = self;
+        let (Some(start), Some(end)) = (data_start.checked_add(offs[0]), data_start.checked_add(offs[1])) else {
+            bail!("tensor {name} out of bounds");
+        };
+        if end > file_len || start > end {
+            bail!("tensor {name} out of bounds");
+        }
+        // The readers size their outputs by the shape: it must be the bytes' (for the dtypes
+        // whose size is known; others are refused by whoever reads them).
+        if let Some(size) = dtype_size(&dtype) {
+            let numel = shape.iter().try_fold(1usize, |n, &d| n.checked_mul(d));
+            if numel.and_then(|n| n.checked_mul(size)) != Some(end - start) {
+                bail!("tensor {name}: shape {shape:?} of {dtype} does not match its {} bytes", end - start);
+            }
+        }
+        Ok(TensorInfo {
+            dtype,
+            shape,
+            start,
+            end,
+            mlx: None,
+            ggml: None,
+        })
+    }
+}
+
 enum Storage {
     /// A mapped file, kept open for streaming reads (`crate::stream`).
     #[cfg(not(target_arch = "wasm32"))]
@@ -497,7 +631,7 @@ impl SafeTensors {
             let n = header_len(n8, hf.len).with_context(|| path.display().to_string())?;
             let mut head = vec![0u8; n];
             crate::fsx::read_host(hf, 8, &mut head)?;
-            return Self::from_header(path, Storage::Host(hf), &head, 8 + n, hf.len);
+            return Self::from_header(path, Storage::Host(hf), Some(&head), 8 + n, hf.len);
         }
         #[cfg(not(target_arch = "wasm32"))]
         let mmap = if in_memory {
@@ -564,8 +698,7 @@ impl SafeTensors {
         }
         let n = header_len(mmap[..8].try_into().unwrap(), mmap.len()).with_context(|| path.display().to_string())?;
         let len = mmap.len();
-        let head = mmap[8..8 + n].to_vec();
-        Self::from_header(path, mmap, &head, 8 + n, len)
+        Self::from_header(path, mmap, None, 8 + n, len)
     }
 
     fn from_gguf(path: &Path, mmap: Storage, part: Option<&crate::gguf::Header>) -> Result<Self> {
@@ -636,58 +769,12 @@ impl SafeTensors {
         })
     }
 
-    fn from_header(path: &Path, mmap: Storage, head: &[u8], data_start: usize, file_len: usize) -> Result<Self> {
-        let header: serde_json::Value = serde_json::from_slice(head).with_context(|| format!("{}: parse header", path.display()))?;
-        let obj = header.as_object().context("header is not an object")?;
-        let mut tensors = HashMap::with_capacity(obj.len());
-        let mut metadata = HashMap::new();
-        for (name, v) in obj {
-            if name == "__metadata__" {
-                if let Some(m) = v.as_object() {
-                    for (k, v) in m {
-                        if let Some(v) = v.as_str() {
-                            metadata.insert(k.clone(), v.to_string());
-                        }
-                    }
-                }
-                continue;
-            }
-            let dtype = v["dtype"].as_str().with_context(|| format!("tensor {name}: no dtype"))?.to_string();
-            let shape: Vec<usize> = v["shape"]
-                .as_array()
-                .and_then(|s| s.iter().map(|x| x.as_u64().and_then(|x| usize::try_from(x).ok())).collect())
-                .with_context(|| format!("tensor {name}: bad shape {}", v["shape"]))?;
-            let offs: Vec<usize> = v["data_offsets"]
-                .as_array()
-                .filter(|o| o.len() == 2)
-                .and_then(|o| o.iter().map(|x| x.as_u64().and_then(|x| usize::try_from(x).ok())).collect())
-                .with_context(|| format!("tensor {name}: bad data_offsets {}", v["data_offsets"]))?;
-            let (Some(start), Some(end)) = (data_start.checked_add(offs[0]), data_start.checked_add(offs[1])) else {
-                bail!("tensor {name} out of bounds");
-            };
-            if end > file_len || start > end {
-                bail!("tensor {name} out of bounds");
-            }
-            // The readers size their outputs by the shape: it must be the bytes' (for the dtypes
-            // whose size is known; others are refused by whoever reads them).
-            if let Some(size) = dtype_size(&dtype) {
-                let numel = shape.iter().try_fold(1usize, |n, &d| n.checked_mul(d));
-                if numel.and_then(|n| n.checked_mul(size)) != Some(end - start) {
-                    bail!("tensor {name}: shape {shape:?} of {dtype} does not match its {} bytes", end - start);
-                }
-            }
-            tensors.insert(
-                name.clone(),
-                TensorInfo {
-                    dtype,
-                    shape,
-                    start,
-                    end,
-                    mlx: None,
-                    ggml: None,
-                },
-            );
-        }
+    fn from_header(path: &Path, mmap: Storage, host_head: Option<&[u8]>, data_start: usize, file_len: usize) -> Result<Self> {
+        // A browser host supplies just the header. For a locally available
+        // file, deserialize in place before moving the storage into Self.
+        let head = host_head.unwrap_or_else(|| &mmap[8..data_start]);
+        let ParsedHeader { mut tensors, metadata } =
+            read_tensors(head, data_start, file_len).with_context(|| format!("{}: parse header", path.display()))?;
         if metadata.get("format").map(String::as_str) == Some("mlx") {
             tensors = tensors.into_iter().map(|(k, v)| (mlx_canonical(&k), v)).collect();
         }

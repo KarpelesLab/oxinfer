@@ -532,6 +532,27 @@ fn safetensors_base_fixture_opens() {
 }
 
 #[test]
+fn safetensors_header_keeps_metadata_and_escaped_names_in_any_order() {
+    let dir = scratch("loader-robust-st-fields");
+    let p = dir.join("model.safetensors");
+    let header = json!({
+        "x\"語": {"data_offsets": [0, 4], "extra": {"scale": 1}, "shape": [], "dtype": "F32"},
+        "__metadata__": {"format": "pt", "note": "test", "ignored": [17]},
+        "empty": {"shape": [0, 3], "dtype": "BF16", "data_offsets": [4, 4]},
+    });
+    let data = 3.25f32.to_le_bytes();
+    std::fs::write(&p, st_bytes(&header, &data)).unwrap();
+    for in_memory in [false, true] {
+        let s = SafeTensors::open(&p, in_memory).unwrap();
+        assert_eq!(s.metadata("note"), Some("test"));
+        assert_eq!(s.metadata("ignored"), None);
+        assert_eq!(s.names().count(), 2);
+        assert_eq!(s.bytes("x\"語").unwrap(), data);
+        assert!(s.bytes("empty").unwrap().is_empty());
+    }
+}
+
+#[test]
 fn safetensors_header_length_past_the_file() {
     let good = st_valid();
     for n in [good.len() as u64, u64::MAX, u64::MAX - 7, u64::MAX - 6, 1 << 63, (1 << 32) + 5] {
@@ -558,6 +579,10 @@ fn safetensors_bad_entries_are_errors() {
         (json!({"dtype": "BF16", "shape": ["2", 3], "data_offsets": [0, 12]}), "shape"),
         (json!({"dtype": "BF16", "shape": [2, 3], "data_offsets": [0]}), "data_offsets"),
         (json!({"dtype": "BF16", "shape": [2, 3], "data_offsets": []}), "data_offsets"),
+        (
+            json!({"dtype": "BF16", "shape": [2, 3], "data_offsets": [0, 12, 24]}),
+            "data_offsets",
+        ),
         (json!({"dtype": "BF16", "shape": [2, 3], "data_offsets": [-1, 12]}), "data_offsets"),
         (json!({"dtype": "BF16", "shape": [2, 3], "data_offsets": [0, "12"]}), "data_offsets"),
         (json!({"dtype": "BF16", "shape": [2, 3], "data_offsets": [12, 0]}), "out of bounds"),
@@ -580,6 +605,7 @@ fn safetensors_bad_entries_are_errors() {
         ),
         (json!({"dtype": 7, "shape": [2, 3], "data_offsets": [0, 12]}), "dtype"),
         (json!({"shape": [2, 3], "data_offsets": [0, 12]}), "dtype"),
+        (json!(["BF16", [2, 3], [0, 12]]), "dtype"),
         (json!("w"), "dtype"),
     ] {
         let b = st_bytes(&json!({ "w": entry }), &data);
