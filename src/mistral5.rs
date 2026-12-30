@@ -1823,6 +1823,32 @@ fn route(logits: &[f32], bias: &[f32], k: usize, scale: f32, on_logits: bool) ->
     idx.into_iter().zip(s).map(|(i, s)| (i, s / sum * scale)).collect()
 }
 
+/// Prompt attention over the selected positions of a host KV cache. The
+/// CUDA kernel checks the first and last heads against the CPU at every call.
+fn device_attention(q: &[f32], cache: &LayerCache, nh: usize, t: usize, start: usize, sel: &[Option<Vec<u32>>], out: &mut [f32]) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if t < 32 || !cache.is_f32() || !*ON.get_or_init(|| std::env::var("OXINFER_MISTRAL5_DEVICE_ATTN").is_ok_and(|v| v.trim() == "1")) {
+        return false;
+    }
+    let Some(be) = crate::gpu::active().filter(|b| b.name().starts_with("cuda")) else {
+        return false;
+    };
+    let _timer = prof::start(Cat::Attention);
+    let (k, v) = cache.data();
+    be.attention_cached(&mut crate::gpu::AttnJob {
+        q,
+        k,
+        v,
+        start,
+        t,
+        nh,
+        nkv: cache.n_kv,
+        hd: cache.hd,
+        sel: Some(sel),
+        out,
+    })
+}
+
 /// The positions an indexer chooses for each of its rows: row `r` (queries `q[r]`, `[heads,
 /// d]`, and head weights `w[r]`) scores the first `counts[r]` positions' keys (`keys`, `d`
 /// floats a position) as the sum over its heads of `w * relu(q . key)`, and takes the `topk`
@@ -3639,15 +3665,13 @@ impl<'a> Mistral5Model<'a> {
             if dense < t {
                 let n = t - dense;
                 cache.push(&k[dense * nkv * hd..], &v[dense * nkv * hd..], n);
-                crate::qwen4exp::attention_sel(
-                    &q[dense * nh * hd..],
-                    cache,
-                    nh,
-                    n,
-                    start + dense,
-                    &sel[dense..],
-                    &mut att[dense * nh * hd..],
-                );
+                let q = &q[dense * nh * hd..];
+                let out = &mut att[dense * nh * hd..];
+                let selected = &sel[dense..];
+                let start = start + dense;
+                if !device_attention(q, cache, nh, n, start, selected, out) {
+                    crate::qwen4exp::attention_sel(q, cache, nh, n, start, selected, out);
+                }
             }
             r0 += t;
         }

@@ -744,6 +744,31 @@ matched those selected by the CPU, including the single-query cases.
 | 8 | 65,536 | 130.8 | 48.4 | 36.6 |
 | 8 | 131,072 | 257.9 | 82.2 | 69.9 |
 
+### Sparse prompt attention on CUDA
+
+`OXINFER_MISTRAL5_DEVICE_ATTN=1` lets a CUDA device with direct access to host
+pages compute attention over the 2048 positions the indexer selected for each
+token. This applies to f32 KV caches, a single 256-wide KV head, 16 or 32 query
+heads and at least 32 query rows. The selection lists and cached rows stay in
+host memory. The scores use up to 32 MiB of device scratch. Each group of
+16 heads shares its loads from the keys and values. The kernel keeps the CPU's
+eight partial sums for the scores and position order for both the softmax sum
+and the weighted values. The CPU checks the first and last heads of each call.
+A discrepancy moves this and subsequent calls back to the CPU.
+
+Run `cargo test --profile ci --lib sparse_mqa_bench -- --ignored --nocapture`
+on a DGX Spark to time these kernels. The test uses generated f32 data, compares
+every output bit and includes the host checks in the CUDA times. For 512 queries
+over 65,536 positions the median of three runs on a GB10 with 20 CPU threads was
+349 ms on CPU and 11.3 ms on CUDA with 16 heads, 661 ms and 21.5 ms with 32 heads.
+
+With a generated checkpoint (width 64, two attention layers, Nano's head counts
+and widths), a 16,384-token prompt in chunks of 512 took 21.2 and 21.8 seconds
+with CPU sparse attention, 1.2 seconds in both runs with CUDA. Both configurations
+used CUDA indexer scoring. All recorded positions and the logits of 16 steps after
+the prompt matched byte for byte. This fixture has much smaller projections and
+experts than Nano and measures the effect of attention in isolation.
+
 ## On a Mac (Metal)
 
 Measured on a Mac Studio M3 Ultra (32 cores, 96 GiB, macOS 27.2), release build. Until

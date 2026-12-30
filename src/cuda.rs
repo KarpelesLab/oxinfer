@@ -30,6 +30,8 @@ mod flux;
 pub(crate) mod lamq;
 #[path = "cuda_magi2_refiner.rs"]
 pub(crate) mod magi2_refiner;
+#[path = "cuda_sparse.rs"]
+mod sparse;
 #[path = "lora_train_cuda.rs"]
 pub mod train;
 
@@ -2401,6 +2403,7 @@ pub struct CudaBackend {
     /// [`INDEX_SRC`]'s kernel, compiled at its first use (0: it did not compile, or gave
     /// other bits than the host once: [`Backend::index_scores`] declines from then on).
     index: std::sync::OnceLock<usize>,
+    sparse: sparse::Sparse,
     /// The greedy chains' kernels (`cuda_chain.cu`), compiled at their first use (None: they
     /// did not compile).
     chain: std::sync::OnceLock<Option<[usize; 15]>>,
@@ -2573,6 +2576,7 @@ impl CudaBackend {
             packed_off: std::sync::atomic::AtomicBool::new(false),
             packed_why: Mutex::new(String::new()),
             index: std::sync::OnceLock::new(),
+            sparse: Default::default(),
             chain: std::sync::OnceLock::new(),
             index_off: std::sync::atomic::AtomicBool::new(false),
             funcs,
@@ -5598,6 +5602,10 @@ impl Backend for CudaBackend {
         true
     }
 
+    fn attention_cached(&self, job: &mut crate::gpu::AttnJob) -> bool {
+        self.sparse_mqa(job)
+    }
+
     fn takes_inplace(&self, kind: crate::ggml::GgmlType, n_in: usize) -> bool {
         n_in > 0
             && n_in.is_multiple_of(inplace_cols(kind))
@@ -7372,6 +7380,87 @@ mod tests {
         assert_eq!(run(&a), Some(want), "not read in place again once memory was given back");
         assert!(run(&b).is_some());
         be.unlock_inplace(&[(a.data.as_ptr() as usize, a.data.len()), (b.data.as_ptr() as usize, b.data.len())]);
+    }
+
+    /// The 2048 selected positions of a sparse Mistral 5 prompt on a
+    /// device that reads host pages. Exercise both head counts, a partial
+    /// final chunk and noncontiguous positions, comparing every bit.
+    #[test]
+    fn sparse_mqa_matches_cpu() {
+        let Some(be) = backend() else { return };
+        if !host_rows() {
+            return;
+        }
+        for (heads, rows) in [(16, 33), (32, 131)] {
+            sparse_mqa_case(&be, heads, rows, 4096, false);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn sparse_mqa_bench() {
+        let Some(be) = backend() else { return };
+        if !host_rows() {
+            return;
+        }
+        for heads in [16, 32] {
+            for rows in [32, 128, 512] {
+                sparse_mqa_case(&be, heads, rows, 65536, true);
+            }
+        }
+    }
+
+    fn sparse_mqa_case(be: &CudaBackend, heads: usize, rows: usize, positions: usize, time: bool) {
+        const HD: usize = 256;
+        let mut seed = 123u64;
+        let mut fill = |n| (0..n).map(|_| rnd(&mut seed) * 2.).collect::<Vec<f32>>();
+        let q = fill(rows * heads * HD);
+        let (k, v) = (fill(positions * HD), fill(positions * HD));
+        let mut cache = crate::model::LayerCache::new(1, HD);
+        cache.push(&k, &v, positions);
+        let start = positions - rows;
+        let step = start / 2048;
+        let sel: Vec<Option<Vec<u32>>> = (0..rows)
+            .map(|r| Some((0..2048).map(|i| (r + i * step + ((73 * i + 7 * r) % step)) as u32).collect()))
+            .collect();
+        let mut want = vec![0f32; q.len()];
+        let mut got = vec![0f32; q.len()];
+        let run = |out: &mut [f32], p: &[Option<Vec<u32>>]| {
+            be.attention_cached(&mut crate::gpu::AttnJob {
+                q: &q,
+                k: &k,
+                v: &v,
+                start,
+                t: rows,
+                nh: heads,
+                nkv: 1,
+                hd: HD,
+                sel: Some(p),
+                out,
+            })
+        };
+        assert!(run(&mut got, &sel), "device declined sparse attention");
+        for _ in 0..if time { 3 } else { 1 } {
+            let ts = Instant::now();
+            crate::qwen4exp::attention_sel(&q, &cache, heads, rows, start, &sel, &mut want);
+            let ms = ts.elapsed().as_secs_f64() * 1e3;
+            let ts = Instant::now();
+            assert!(run(&mut got, &sel));
+            if time {
+                eprintln!(
+                    "heads {heads} rows {rows} CPU {ms:.3} ms CUDA {:.3} ms",
+                    ts.elapsed().as_secs_f64() * 1e3
+                );
+            }
+            for (i, (a, b)) in want.iter().zip(&got).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "heads {heads} row item {i}: {a} vs {b}");
+            }
+        }
+        let mut bad = sel;
+        bad[0].as_mut().unwrap()[1] = positions as u32;
+        assert!(!run(&mut got, &bad));
+        bad[0] = None;
+        assert!(!run(&mut got, &bad));
     }
 
     /// `index_scores`: every score has the bits of the host's sum (`kernels::dot` of each
