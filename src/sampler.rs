@@ -23,47 +23,169 @@ pub trait TokenFilter: Send {
 /// complete an n-gram of `n` tokens already in the sequence (the prompt included) is banned,
 /// on top of an optional inner filter.
 pub struct NoRepeatNgram {
-    n: usize,
-    tokens: Vec<u32>,
-    /// The tokens that followed each `n - 1`-token prefix.
-    next: std::collections::HashMap<Vec<u32>, Vec<u32>>,
+    /// Number of tokens before the banned completion.
+    k: usize,
+    history: Arc<NgramHistory>,
+    /// While the history is shared, its last k tokens followed by
+    /// the tokens accepted on this branch only.
+    tail: Vec<u32>,
+    banned: std::cell::OnceCell<Vec<u32>>,
     inner: Option<Box<dyn TokenFilter>>,
+}
+
+/// Keep each token once, even for n close to the context length.
+/// Index four evenly spaced tokens of each nonempty prefix and
+/// record its completion positions in occurrence order. Longer
+/// prefixes are compared in full at lookup.
+#[derive(Default)]
+struct NgramHistory {
+    tokens: Vec<u32>,
+    lists: std::collections::HashMap<[u32; 4], (usize, usize)>,
+    next: Vec<usize>,
+    /// For unigrams tokens is the unique list in first-seen order.
+    seen: std::collections::HashSet<u32>,
+}
+
+impl NgramHistory {
+    fn key(prefix: &[u32]) -> [u32; 4] {
+        let k = prefix.len();
+        [prefix[0], prefix[k / 3], prefix[2 * k / 3], prefix[k - 1]]
+    }
+
+    fn push(&mut self, k: usize, t: u32) {
+        if k == 0 {
+            if self.seen.insert(t) {
+                self.tokens.push(t);
+            }
+            return;
+        }
+        let i = self.tokens.len();
+        self.tokens.push(t);
+        self.next.push(0);
+        if i < k {
+            return;
+        }
+        let prefix = &self.tokens[i - k..i];
+        use std::collections::hash_map::Entry;
+        match self.lists.entry(Self::key(prefix)) {
+            Entry::Vacant(v) => {
+                v.insert((i, i));
+            }
+            Entry::Occupied(mut o) => {
+                let (first, last) = o.get_mut();
+                // Coalesce repeated phrases while building short lists.
+                // Bound construction cost on long prefixes or many followers.
+                if k <= 32 {
+                    let mut p = *first;
+                    for _ in 0..16 {
+                        if self.tokens[p] == t && (k <= 4 || &self.tokens[p - k..p] == prefix) {
+                            return;
+                        }
+                        p = self.next[p];
+                        if p == 0 {
+                            break;
+                        }
+                    }
+                }
+                self.next[*last] = i;
+                *last = i;
+            }
+        }
+    }
+
+    fn completions(&self, prefix: &[u32], tail: &[u32]) -> Vec<u32> {
+        let k = prefix.len();
+        if k == 0 {
+            let mut out = self.tokens.clone();
+            let mut extra = std::collections::HashSet::new();
+            out.extend(tail.iter().copied().filter(|t| !self.seen.contains(t) && extra.insert(*t)));
+            return out;
+        }
+        let mut out = Vec::new();
+        let mut many = std::collections::HashSet::new();
+        let mut add = |candidate: &[u32], t| {
+            // Test whether the completion is known before comparing
+            // potentially very long matching prefixes again.
+            let known = if many.is_empty() { out.contains(&t) } else { many.contains(&t) };
+            if known || (k > 4 && candidate != prefix) {
+                return;
+            }
+            out.push(t);
+            if out.len() == 16 {
+                many.extend(out.iter().copied());
+            } else if out.len() > 16 {
+                many.insert(t);
+            }
+        };
+        if let Some(&(mut i, _)) = self.lists.get(&Self::key(prefix)) {
+            while i != 0 {
+                add(&self.tokens[i - k..i], self.tokens[i]);
+                i = self.next[i];
+            }
+        }
+        for w in tail.windows(k + 1) {
+            if &w[..k] == prefix {
+                add(prefix, w[k]);
+            }
+        }
+        out
+    }
 }
 
 impl NoRepeatNgram {
     /// The ban of n-grams of `n` tokens (at least 1) over `context` and what follows it.
     pub fn new(n: usize, context: &[u32], inner: Option<Box<dyn TokenFilter>>) -> Self {
-        let mut f = Self {
-            n: n.max(1),
-            tokens: Vec::with_capacity(context.len() + 1024),
-            next: std::collections::HashMap::new(),
-            inner,
-        };
-        for &t in context {
-            f.push(t);
+        let k = n.saturating_sub(1);
+        let mut history = NgramHistory::default();
+        history.tokens.reserve(context.len() + 1024);
+        if k != 0 {
+            history.next.reserve(context.len() + 1024);
         }
-        f
+        for &t in context {
+            history.push(k, t);
+        }
+        Self {
+            k,
+            history: Arc::new(history),
+            tail: Vec::new(),
+            banned: Default::default(),
+            inner,
+        }
     }
 
     fn push(&mut self, t: u32) {
-        self.tokens.push(t);
-        let n = self.n;
-        if self.tokens.len() >= n {
-            let g = &self.tokens[self.tokens.len() - n..];
-            let e = self.next.entry(g[..n - 1].to_vec()).or_default();
-            if !e.contains(&g[n - 1]) {
-                e.push(g[n - 1]);
+        self.banned.take();
+        if let Some(h) = Arc::get_mut(&mut self.history) {
+            // The sampler drops drafts before committing a token. Also
+            // handle a fork that outlives its parent or a second fork.
+            if !self.tail.is_empty() {
+                let skip = self.k.min(h.tokens.len());
+                for &t in &self.tail[skip..] {
+                    h.push(self.k, t);
+                }
+                self.tail.clear();
             }
+            h.push(self.k, t);
+        } else {
+            if self.tail.is_empty() {
+                let tokens = &self.history.tokens;
+                self.tail.extend_from_slice(&tokens[tokens.len().saturating_sub(self.k)..]);
+            }
+            self.tail.push(t);
         }
     }
 
     /// The tokens that cannot come next.
     pub fn banned(&self) -> &[u32] {
-        let k = self.n - 1;
-        if self.tokens.len() < k {
+        if self.k == 0 && self.tail.is_empty() {
+            return &self.history.tokens;
+        }
+        let end = if self.tail.is_empty() { &self.history.tokens } else { &self.tail };
+        if end.len() < self.k {
             return &[];
         }
-        self.next.get(&self.tokens[self.tokens.len() - k..]).map_or(&[], |v| v.as_slice())
+        self.banned
+            .get_or_init(|| self.history.completions(&end[end.len() - self.k..], &self.tail))
     }
 }
 
@@ -72,19 +194,42 @@ impl TokenFilter for NoRepeatNgram {
         if let Some(f) = &mut self.inner {
             f.mask(logits);
         }
-        let banned = self.banned();
-        // At least one token stays. Usually the first unmasked logit suffices.
-        if !banned.is_empty()
-            && logits
-                .iter()
-                .enumerate()
-                .any(|(i, &l)| l > f32::NEG_INFINITY && !banned.contains(&(i as u32)))
-        {
-            for &t in banned {
+        let mask = |logits: &mut [f32], tokens: &[u32]| {
+            for &t in tokens {
                 if let Some(l) = logits.get_mut(t as usize) {
                     *l = f32::NEG_INFINITY;
                 }
             }
+        };
+        // Keep at least one token, even when an inner filter has
+        // already ruled out every alternative.
+        let mut live = logits.iter().enumerate().filter(|&(_, &l)| l > f32::NEG_INFINITY);
+        if self.k == 0 {
+            // A unigram mask can be most of the vocabulary. Use the
+            // existing set and avoid copying its IDs into every draft.
+            if live.any(|(i, _)| !self.history.seen.contains(&(i as u32)) && !self.tail.contains(&(i as u32))) {
+                mask(logits, &self.history.tokens);
+                mask(logits, &self.tail);
+            }
+            return;
+        }
+        let banned = self.banned();
+        if banned.is_empty() {
+            return;
+        }
+        let free = if banned.len() <= 16 {
+            live.any(|(i, _)| !banned.contains(&(i as u32)))
+        } else {
+            // Bound the work for long lists of followers by counting
+            // their live logits once.
+            let count = banned
+                .iter()
+                .filter(|&&t| logits.get(t as usize).is_some_and(|&l| l > f32::NEG_INFINITY))
+                .count();
+            live.nth(count).is_some()
+        };
+        if free {
+            mask(logits, banned);
         }
     }
 
@@ -97,9 +242,10 @@ impl TokenFilter for NoRepeatNgram {
 
     fn fork(&self) -> Box<dyn TokenFilter> {
         Box::new(Self {
-            n: self.n,
-            tokens: self.tokens.clone(),
-            next: self.next.clone(),
+            k: self.k,
+            history: self.history.clone(),
+            tail: self.tail.clone(),
+            banned: Default::default(),
             inner: self.inner.as_ref().map(|f| f.fork()),
         })
     }
@@ -1120,6 +1266,80 @@ mod tests {
         g.accept(5);
         assert_eq!(g.banned(), &[6]);
         assert!(g.fork().complete());
+    }
+
+    #[test]
+    fn no_repeat_ngram_matches_windows_on_independent_drafts() {
+        fn banned(n: usize, history: &[u32]) -> Vec<u32> {
+            let mut out = Vec::new();
+            for w in history.windows(n) {
+                if history.ends_with(&w[..n - 1]) && !out.contains(&w[n - 1]) {
+                    out.push(w[n - 1]);
+                }
+            }
+            out
+        }
+        let check = |f: &mut dyn TokenFilter, n: usize, history: &[u32]| {
+            let mut logits = [1.; 32];
+            let mut expected = logits;
+            for t in banned(n, history) {
+                expected[t as usize] = f32::NEG_INFINITY;
+            }
+            f.mask(&mut logits);
+            assert_eq!(logits, expected, "n={n}, history={history:?}");
+        };
+        for n in [1, 2, 3, 4, 5, 6, 10, 40, 1000] {
+            let mut history = vec![0, 1, 2];
+            let mut f = NoRepeatNgram::new(n, &history, None);
+            for i in 0..80 {
+                let mut fork = f.fork();
+                let mut draft = history.clone();
+                for t in [3, 4, 0, 1, 2, 3, 5, 6, 7, 1] {
+                    fork.accept(t);
+                    draft.push(t);
+                    check(&mut *fork, n, &draft);
+                }
+                // The parent may keep generating with a draft alive.
+                let t = i % 7;
+                history.push(t);
+                f.accept(t);
+                assert_eq!(f.banned(), banned(n, &history));
+                check(&mut *fork, n, &draft);
+                drop(fork);
+                f.accept(0);
+                history.push(0);
+                check(&mut f, n, &history);
+            }
+        }
+    }
+
+    #[test]
+    fn no_repeat_ngram_keeps_exact_prefixes_and_a_live_token() {
+        // Both five-token prefixes have the same four indexed tokens.
+        let f = NoRepeatNgram::new(6, &[1, 2, 3, 4, 5, 8, 1, 2, 9, 4, 5, 7, 1, 2, 3, 4, 5], None);
+        assert_eq!(f.banned(), &[8]);
+        // More than 16 completions, duplicates, and out-of-range IDs.
+        let mut history: Vec<_> = (0..80).flat_map(|t| [99, t % 40]).collect();
+        history.push(99);
+        let mut f = NoRepeatNgram::new(2, &history, None);
+        assert_eq!(f.banned(), (0..40).collect::<Vec<_>>());
+        let mut logits = [0.; 48];
+        logits[25..].fill(f32::NEG_INFINITY);
+        let unchanged = logits;
+        f.mask(&mut logits);
+        assert_eq!(logits, unchanged);
+        logits[45] = 0.;
+        f.mask(&mut logits);
+        assert_eq!(logits.iter().position(|&l| l.is_finite()), Some(45));
+        // A draft remains usable independently after its original drops.
+        let mut draft = f.fork();
+        draft.accept(44);
+        drop(f);
+        draft.accept(99);
+        let mut logits = [0.; 48];
+        draft.mask(&mut logits);
+        assert_eq!(logits[44], f32::NEG_INFINITY);
+        assert_eq!(logits[45], 0.);
     }
 
     #[test]

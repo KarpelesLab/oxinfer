@@ -847,6 +847,30 @@ masks at every token for this schema and for the unrestricted JSON object.
 | Nemotron-Labs-Cascade-3-30B-A3B | 269 ms | 11.1 ms | 95 µs | 4.5 µs |
 | OmniCoder-9B | 343 ms | 14.8 ms | 160 µs | 6.7 µs |
 
+### No-repeat n-grams and speculative drafts
+
+With `no_repeat_ngram_size`, drafts now share the committed tokens and
+their index. Each branch keeps the end of the prefix and the tokens it
+adds. The index holds positions, so even very long n-grams take space
+linear in the context length. For long prefixes, four tokens identify
+candidates and the full prefix must match before a token is banned.
+
+These are host filter costs for `no_repeat_ngram_size=4` using the first
+32,768 tokens of `src/engine.rs` as the prompt. Setup includes creating
+and dropping the filter. A draft includes forking that filter, masking
+262,144 logits and accepting one token eight times, then dropping the
+fork. The logits were already allocated. Medians of eight alternating
+runs per build on the same Linux host with `rustc -O` exclude model
+inference. The ban lists agreed at each of the next 1,024 tokens for
+n of 1, 4 and 5 with each tokenizer.
+
+| Tokenizer | Setup before | Setup after | Draft before | Draft after |
+|---|---:|---:|---:|---:|
+| NemoChonk Nano 95B | 11.66 ms | 2.66 ms | 9.21 ms | 16.1 µs |
+| Muse Glimmer 1.5 30B | 8.23 ms | 2.71 ms | 6.18 ms | 10.5 µs |
+| Qwen4-35B-A3B | 9.00 ms | 2.18 ms | 6.90 ms | 17.3 µs |
+| Nemotron-Labs-Cascade-3-30B-A3B | 5.21 ms | 2.03 ms | 4.32 ms | 8.9 µs |
+
 ## Reply text on the host (December 21)
 
 The text a reply streams (`TextStream::delta`) was the decoding of the whole reply again at
