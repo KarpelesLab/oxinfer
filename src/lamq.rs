@@ -1704,6 +1704,13 @@ fn expert_stage(lins: &[&Lin], xs: &[&[f32]], ns: &[usize], ys: &mut [Vec<f32>],
             y: ys[i].as_mut_ptr(),
         });
     }
+    if jobs.is_empty() {
+        return;
+    }
+    // Table jobs bypass model::linear, which records the NVFP4
+    // products above. Count just the matrices we run here.
+    let _timer = crate::prof::start(crate::prof::Cat::Matmul);
+    crate::prof::add_bytes(jobs.iter().map(|j| j.m.bytes()).sum());
     // SAFETY: each output has `n_i * n_out` floats (checked) and is its job's alone.
     unsafe { run_jobs(&jobs) };
 }
@@ -1738,11 +1745,14 @@ impl Experts<'_> {
             .map(|(&e, ts)| (e, ts.len()))
             .collect();
         let fetched = match (&self.cold, cold.is_empty()) {
-            (Some(c), false) => c
-                .get_many(self.layer, &cold, t)
-                .unwrap_or_else(|e| panic!("layer {}: cold experts: {e:#}", self.layer)),
+            (Some(c), false) => {
+                let _reads = crate::prof::phase(9, "expert reads");
+                c.get_many(self.layer, &cold, t)
+                    .unwrap_or_else(|e| panic!("layer {}: cold experts: {e:#}", self.layer))
+            }
             _ => Vec::new(),
         };
+        let inputs = crate::prof::phase(21, "expert inputs");
         // Both lists are sorted by expert. The pass owns each fetched
         // reference until the last projection, even on immediate eviction.
         let mut cold_weights = fetched.iter();
@@ -1771,7 +1781,9 @@ impl Experts<'_> {
             .collect();
         let mut g: Vec<Vec<f32>> = ns.iter().map(|&n| vec![0f32; n * 2 * mi]).collect();
         let gu: Vec<&Lin> = ws.iter().map(|w| &w.gu).collect();
+        drop(inputs);
         expert_stage(&gu, &xs, &ns, &mut g, 2 * mi, h);
+        let activation = crate::prof::phase(22, "expert activation");
         // Output rotation, SiLU gate, the down projection's input rotation: a task per expert
         // when there are rows enough to share (prompts), else on this thread.
         let par = ns.iter().sum::<usize>() > 32;
@@ -1809,7 +1821,9 @@ impl Experts<'_> {
         let mut d: Vec<Vec<f32>> = ns.iter().map(|&n| vec![0f32; n * h]).collect();
         let dn: Vec<&Lin> = ws.iter().map(|w| &w.dn).collect();
         let xs: Vec<&[f32]> = ar.iter().map(|v| &v[..]).collect();
+        drop(activation);
         expert_stage(&dn, &xs, &ns, &mut d, h, mi);
+        let _merge = crate::prof::phase(23, "expert merge");
         {
             let dp: Vec<SyncPtr> = d.iter_mut().map(|v| SyncPtr(v.as_mut_ptr())).collect();
             let run = |i: usize| {

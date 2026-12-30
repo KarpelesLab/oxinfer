@@ -48,7 +48,12 @@ reports the actual capacity of active CUDA and Metal plans. The CLI and
 how many are preloaded and how much memory they reserved for those slots.
 A demand-loaded cache can be partly empty while still reserving its full size.
 
-The CLI's `--profile` report lists active phases below the totals.
+For CPU passes, `--profile` includes the routed table products in
+`matmul` time and streamed weight bytes. Separate timings cover cold
+expert reads, input rotation and gathering, the activation between the
+two projections and the final rotation and weighted sum.
+
+The CLI's `--profile` report also lists cold expert traffic by phase.
 `ColdStats` and the server's `cold_experts` object include four counters
 with `hits`, `misses` and `bytes_read` in each.
 
