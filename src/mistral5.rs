@@ -62,7 +62,7 @@ use crate::kernels::*;
 use crate::model::{LayerCache, Lin, Quant, Table, attention, attention_prefill, linear_grouped, load_lin, load_lin_experts, table_quant};
 use crate::prof::{self, Cat};
 use crate::quant::PageVec;
-use crate::safetensors::ModelFiles;
+use crate::safetensors::{ModelFiles, SafeTensors};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::Value;
 use std::path::Path;
@@ -89,18 +89,20 @@ pub fn params(dir: &Path) -> Option<Value> {
     serde_json::from_slice(&crate::fsx::read(&dir.join("params.json")).ok()?).ok()
 }
 
-/// Whether `files` is a checkpoint of this family in Mistral's naming.
-pub(crate) fn is_native(files: &ModelFiles) -> bool {
-    files.has("wide_residual_readout.read_logit") && files.has("tok_embeddings.weight")
+/// Whether `shards` hold a checkpoint of this family in Mistral's naming.
+pub(crate) fn is_native(shards: &[SafeTensors]) -> bool {
+    let has = |name| shards.iter().any(|s| s.info(name).is_some());
+    has("wide_residual_readout.read_logit") && has("tok_embeddings.weight")
 }
 
-/// The MXFP4 tensors of a checkpoint in Mistral's naming: the routed experts' `weight` (U8,
-/// two E2M1 codes a byte) beside a `weight_scale`.
-pub(crate) fn packed_names(files: &ModelFiles) -> std::collections::HashSet<String> {
-    files
-        .names()
-        .filter(|n| n.ends_with(".weight") && files.info(n).is_some_and(|i| i.dtype == "U8") && files.has(&format!("{n}_scale")))
-        .cloned()
+/// The weights with a corresponding `weight_scale`, possibly in a
+/// different shard. Collect these before indexing the final names.
+pub(crate) fn scaled_names(shards: &[SafeTensors]) -> std::collections::HashSet<String> {
+    shards
+        .iter()
+        .flat_map(|s| s.names())
+        .filter_map(|n| n.strip_suffix("_scale").filter(|w| w.ends_with(".weight")))
+        .map(str::to_owned)
         .collect()
 }
 
@@ -146,8 +148,8 @@ fn repack_room(files: &ModelFiles) -> Result<()> {
 /// transformers names them (what [`crate::pixtral`] reads, see
 /// [`crate::mistral4::native_name`]), the MXFP4 experts as compressed-tensors names them
 /// (`weight_packed`, what [`crate::model::load_lin`] repacks); the rest keeps its name.
-pub(crate) fn native_name(n: &str, packed: &std::collections::HashSet<String>) -> Option<String> {
-    if packed.contains(n) {
+pub(crate) fn native_name(n: &str, dtype: &str, scaled: &std::collections::HashSet<String>) -> Option<String> {
+    if dtype == "U8" && scaled.contains(n) {
         return Some(format!("{n}_packed"));
     }
     let vision = [

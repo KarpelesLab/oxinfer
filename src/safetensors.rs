@@ -1223,10 +1223,15 @@ impl ModelFiles {
         for p in &files {
             shards.push(SafeTensors::open(p, in_memory)?);
         }
-        let mut index = HashMap::new();
-        for (i, s) in shards.iter().enumerate() {
-            for n in s.names() {
-                index.insert(n.clone(), i);
+        let native_mistral5 = crate::mistral5::is_native(&shards);
+        let mut index = HashMap::with_capacity(shards.iter().map(|s| s.tensors.len()).sum());
+        // Native Mistral 5 gets indexed as part of renaming below. Only
+        // build an earlier index if the MLX annotation pass will read it.
+        if !native_mistral5 || shards.iter().any(|s| s.metadata("format") == Some("mlx")) {
+            for (i, s) in shards.iter().enumerate() {
+                for n in s.names() {
+                    index.insert(n.clone(), i);
+                }
             }
         }
         let mut files = Self {
@@ -1250,9 +1255,9 @@ impl ModelFiles {
         }
         // Mistral 5 in Mistral's own layout: its names, but for the vision tower's and the
         // MXFP4 experts' (see `crate::mistral5::native_name`).
-        if crate::mistral5::is_native(&files) {
-            let packed = crate::mistral5::packed_names(&files);
-            files.rename(|n| crate::mistral5::native_name(n, &packed));
+        if native_mistral5 {
+            let scaled = crate::mistral5::scaled_names(&files.shards);
+            files.rename_with_info(|n, info| crate::mistral5::native_name(n, &info.dtype, &scaled));
             if let Some(s) = files.shards.first_mut() {
                 s.metadata.insert("naming".into(), "mistral".into());
             }
@@ -1292,10 +1297,14 @@ impl ModelFiles {
 
     /// Renames tensors: `f` gives the new name of a tensor (None keeps its name).
     pub(crate) fn rename(&mut self, f: impl Fn(&str) -> Option<String>) {
+        self.rename_with_info(|name, _| f(name));
+    }
+
+    fn rename_with_info(&mut self, f: impl Fn(&str, &TensorInfo) -> Option<String>) {
         self.index.clear();
         for (i, sh) in self.shards.iter_mut().enumerate() {
             let old = std::mem::take(&mut sh.tensors);
-            sh.tensors = old.into_iter().map(|(k, v)| (f(&k).unwrap_or(k), v)).collect();
+            sh.tensors = old.into_iter().map(|(k, v)| (f(&k, &v).unwrap_or(k), v)).collect();
             for n in sh.tensors.keys() {
                 self.index.insert(n.clone(), i);
             }

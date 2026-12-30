@@ -659,6 +659,32 @@ fn safetensors_index_with_bad_shard_names() {
 }
 
 #[test]
+fn native_mistral_identifies_u8_weights_with_scales_across_shards() {
+    let dir = scratch("loader-robust-native-mistral");
+    let first = json!({
+        "tok_embeddings.weight": {"dtype":"BF16","shape":[1],"data_offsets":[0,2]},
+        "packed.weight": {"dtype":"U8","shape":[1],"data_offsets":[2,3]},
+        "plain.weight": {"dtype":"U8","shape":[1],"data_offsets":[3,4]},
+        "float.weight": {"dtype":"F32","shape":[1],"data_offsets":[4,8]},
+    });
+    let second = json!({
+        "wide_residual_readout.read_logit": {"dtype":"F32","shape":[1],"data_offsets":[0,4]},
+        "packed.weight_scale": {"dtype":"U8","shape":[1],"data_offsets":[4,5]},
+        "float.weight_scale": {"dtype":"U8","shape":[1],"data_offsets":[5,6]},
+    });
+    std::fs::write(dir.join("model-00001-of-00002.safetensors"), st_bytes(&first, &[0; 8])).unwrap();
+    std::fs::write(dir.join("model-00002-of-00002.safetensors"), st_bytes(&second, &[0; 6])).unwrap();
+    let files = ModelFiles::open(&dir, false).unwrap();
+    assert_eq!(files.metadata("naming"), Some("mistral"));
+    assert!(!files.has("packed.weight"));
+    assert_eq!(files.info("packed.weight_packed").unwrap().dtype, "U8");
+    assert!(files.has("packed.weight_scale"));
+    assert!(files.has("plain.weight"));
+    assert!(files.has("float.weight"));
+    assert_eq!(files.names().count(), 7);
+}
+
+#[test]
 fn safetensors_mlx_quantization_parts_are_checked() {
     // An MLX 4-bit matrix [2, 64] (packed [2, 8] u32) with groups of 32: scales / biases [2, 2].
     let dir = scratch("loader-robust-mlx");
