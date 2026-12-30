@@ -1965,6 +1965,18 @@ impl<'a> QwenModel<'a> {
         if let Some(s) = &self.stream {
             g.gate = Some(std::sync::Arc::new(s.clone()));
         }
+        // Prompt plans never replay a recurrent layer. Reuse whole
+        // temporary rows between disjoint parts of a layer. Each backend
+        // uses the final buffer sizes as its strides. Keep the original
+        // views for decode, verification and their captured inputs.
+        let reuse = |g: &mut Graph<'s>, v: GView, n: usize| {
+            if prefill {
+                g.bufs[v.buf] = g.bufs[v.buf].max(n);
+                v
+            } else {
+                g.buf(n)
+            }
+        };
         let x0 = g.buf(h);
         let xw = g.buf(w);
         let xn = g.buf(w);
@@ -1974,8 +1986,9 @@ impl<'a> QwenModel<'a> {
         let inj = g.buf(hc);
         let y = g.buf(h);
         let qkv = g.buf(qw + 2 * nkv * hd);
-        let qo = g.buf(nh * hd);
-        let att = g.buf(nh * hd);
+        // The mixer finishes reading xn and gate before attention.
+        let qo = reuse(&mut g, xn, nh * hd);
+        let att = reuse(&mut g, gate, nh * hd);
         let n_attn = self.layers.iter().filter(|l| matches!(l.mixer, Mixer::Attn(_))).count();
         let nq = cfg.indexer_n_heads * d;
         let ratio = cfg.indexer_compress_ratio.max(1);
@@ -2013,10 +2026,13 @@ impl<'a> QwenModel<'a> {
                 Ffn::Dense(_) => return None,
             }
         }
-        let act = g.buf(s_inter.max(1));
-        let act2 = g.buf(s_inter.max(1));
+        // Feed-forward starts after the attention or recurrent block.
+        let act = reuse(&mut g, qo, s_inter.max(1));
+        let act2 = reuse(&mut g, att, s_inter.max(1));
         let rlogits = g.buf(n_exp + 1);
         let sel = g.buf((2 * top_k).max(1));
+        // Keep the expert activations tightly packed. CUDA's grouped
+        // integer GEMMs need exactly k * inter floats between rows.
         let eact = g.buf((top_k * e_inter).max(1));
         let (nk, nv, hdk, hdv) = (
             cfg.linear_num_key_heads,
@@ -2026,9 +2042,10 @@ impl<'a> QwenModel<'a> {
         );
         let (key_dim, value_dim) = (nk * hdk, nv * hdv);
         let conv_dim = 2 * key_dim + value_dim;
-        let gproj = g.buf(conv_dim + value_dim + 2 * nv);
-        let gconv = g.buf(conv_dim);
-        let gout = g.buf(value_dim);
+        // A layer has either QSA or Gated DeltaNet.
+        let gproj = reuse(&mut g, qkv, conv_dim + value_dim + 2 * nv);
+        let gconv = reuse(&mut g, qo, conv_dim);
+        let gout = reuse(&mut g, att, value_dim);
         let hidden = g.buf(h);
         let logits = g.buf(if prefill || lq { 1 } else { cfg.vocab_size });
         g.input = x0;
@@ -2040,7 +2057,13 @@ impl<'a> QwenModel<'a> {
         let ple = ex.ple.as_ref();
         let e = ple.map_or(1, |p| p.e);
         let emb = g.buf(e);
-        let (kb, kn, qn, vb, gated, gn, cv) = if ple.is_some() {
+        let (kb, kn, qn, vb, gated, gn, cv) = if prefill && ple.is_some() {
+            // The n-gram block precedes the mixer. The key has been
+            // normalized when the query overwrites it. After PleGate
+            // only its output and the residual streams are still live.
+            let gated = reuse(&mut g, qkv, w);
+            (xn, gate, xn, hn, gated, gate, xn)
+        } else if ple.is_some() {
             (g.buf(w), g.buf(w), g.buf(w), g.buf(h), g.buf(w), g.buf(w), g.buf(w))
         } else {
             (emb, emb, emb, emb, emb, emb, emb)

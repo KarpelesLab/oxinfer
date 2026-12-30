@@ -551,6 +551,14 @@ The first 24 greedy tokens were unchanged on prompts of 119, 1350,
 6594 and 25580 tokens. The last one fills the score buffer more
 than once per step.
 
+The same plan now takes 1003 MiB. The n-gram gate, hyper-connection
+mixer, attention or Gated DeltaNet block, and feed-forward block
+reuse temporary rows once their previous contents have been consumed.
+Routed expert activations keep their own tightly packed rows for CUDA's
+integer GEMMs. Against the original 2123 MiB plan, all 21680 hidden
+rows, each chunk's last-token logits and 12 decode steps matched bit
+for bit on the Spark, including calls split at positions 2051 and 2054.
+
 RTX PRO 6000 Blackwell (96 GB) in a 192-thread machine with 251 GB, UD-Q4_K_M, shared with other
 jobs (load averages 45 to 80 during the runs, so the figures move by up to a third between runs).
 Decoding, 128 tokens, greedy, prompt lookup off, two runs each:
