@@ -1252,6 +1252,17 @@ grows.
   48 greedy output tokens. Each prompt started from a reset session, with
   drafting, lookup and prompt caching off. The `depth` option of
   `examples/parity_bench.rs` uses the same input construction.
+- **Sharing selected rows during prefill.** Nano's 16 query heads share a
+  single KV head. Once the indexer picks 2048 positions, the CPU scores
+  each selected key against the whole group and applies four value rows
+  at a time to all heads. Each head sums in the original order. This also
+  applies to Qwen4's sparse prompt attention on the host.
+
+  On the M3 Ultra with Nano as stored and Metal enabled, prompt throughput
+  rose from 476.0–476.3 to 501.1–503.3 tokens/s at 4096 tokens and from
+  425.2–426.8 to 489.7–490.4 at 16,384. Each build ran twice in opposite
+  order with the same corpus and options as above, with 32 output tokens.
+  Checksums of generated IDs and top-five log probabilities matched.
 - **A token's result does not depend on its pass or on the device's limits.** A sum over a
   row is taken in fixed places (1024 for the streams, 16 a state row in the recurrence),
   each place by one thread whatever the threadgroup's size, and the places are added in one

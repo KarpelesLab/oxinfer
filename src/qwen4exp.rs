@@ -876,21 +876,24 @@ pub(crate) fn attention_lists(q: &[f32], cache: &LayerCache, nh: usize, t: usize
         );
         return;
     }
-    let op = SendF(out.as_mut_ptr());
-    pool::run(t * n_kv, &|task| {
-        let (ti, kvh) = (task / n_kv, task % n_kv);
+    for_chunks(&mut out[..t * nh * hd], rep * hd, true, |task, dst| {
+        let kvh = task % n_kv;
         let pos = lists[task];
         let n = pos.len();
+        let qb = task * rep * hd;
+        let q = &q[qb..qb + rep * hd];
+        // Keep at most 256 KiB of scores per worker. A small group or a
+        // short list does not repay traversing the heads together.
+        if rep >= 4 && n >= 64 && n <= (64 << 10) / rep {
+            attention_group(q, cache, kvh, pos, dst);
+            return;
+        }
         let mut scores = vec![0f32; n];
-        for hh in 0..rep {
-            let h0 = kvh * rep + hh;
-            let qr = &q[(ti * nh + h0) * hd..(ti * nh + h0 + 1) * hd];
+        for (qr, o) in q.chunks_exact(hd).zip(dst.chunks_exact_mut(hd)) {
             for (s, &p) in scores.iter_mut().zip(pos) {
                 *s = dot(qr, cache.k_at(p as usize, kvh));
             }
             softmax_inplace(&mut scores);
-            // SAFETY: each (token, head) row of `out` is written by one task.
-            let o = unsafe { std::slice::from_raw_parts_mut(op.get().add((ti * nh + h0) * hd), hd) };
             o.fill(0.0);
             for (&s, &p) in scores.iter().zip(pos) {
                 axpy(o, s, cache.v_at(p as usize, kvh));
@@ -899,14 +902,40 @@ pub(crate) fn attention_lists(q: &[f32], cache: &LayerCache, nh: usize, t: usize
     });
 }
 
-#[derive(Clone, Copy)]
-struct SendF(*mut f32);
-unsafe impl Send for SendF {}
-unsafe impl Sync for SendF {}
-impl SendF {
-    fn get(self) -> *mut f32 {
-        self.0
+/// Sparse prompt attention for one token and all query heads sharing a KV head.
+/// On Nano the 2048 selected rows can be scattered across tens of MiB. Score
+/// each key against the group while it is hot, then reuse four values across
+/// all heads before fetching more. Each sum still visits the list in order.
+fn attention_group(q: &[f32], cache: &LayerCache, kvh: usize, pos: &[u32], out: &mut [f32]) {
+    let (hd, n) = (cache.hd, pos.len());
+    let queries: Vec<_> = q.chunks_exact(hd).collect();
+    let mut scores = scratch_local(queries.len() * n);
+    crate::attn::score_rows(&queries, 0..n, &|j| cache.k_at(pos[j] as usize, kvh), None, &mut scores);
+    let rows: Vec<_> = scores.chunks_exact_mut(n).map(|s| (s.as_mut_ptr(), n)).collect();
+    // SAFETY: the rows are disjoint mutable chunks of scores, each n floats.
+    unsafe { softmax_rows(&rows) };
+
+    out.fill(0.0);
+    let (blocks, tail) = pos.as_chunks::<4>();
+    for (i, block) in blocks.iter().enumerate() {
+        let v = block.map(|p| cache.v_at(p as usize, kvh));
+        for (s, o) in scores.chunks_exact(n).zip(out.chunks_exact_mut(hd)) {
+            let w: &[f32; 4] = s[i * 4..][..4].try_into().unwrap();
+            for c in 0..hd {
+                let mut y = o[c];
+                for j in 0..4 {
+                    y += w[j] * v[j][c];
+                }
+                o[c] = y;
+            }
+        }
     }
+    for (s, o) in scores.chunks_exact(n).zip(out.chunks_exact_mut(hd)) {
+        for (&w, &p) in s[blocks.len() * 4..].iter().zip(tail) {
+            axpy(o, w, cache.v_at(p as usize, kvh));
+        }
+    }
+    recycle_local(scores);
 }
 
 #[derive(Clone, Copy)]
@@ -3480,6 +3509,64 @@ mod qsa_tests {
         let scores = [0.0, 1.0, 0.0, 1.0, 1.0];
         assert_eq!(qsa_pick(4, 2, &scores, 21).unwrap(), [4, 5, 6, 7, 12, 13, 14, 15, 20, 21]);
         assert_eq!(qsa_pick(4, 5, &scores, 21), None);
+    }
+
+    #[test]
+    fn sparse_attention_group_matches_individual_heads() {
+        let mut seed = 23u64;
+        let mut values = |n: usize| -> Vec<_> {
+            (0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    (seed >> 40) as f32 / 8_388_608.0 - 1.0
+                })
+                .collect()
+        };
+        for (heads, hd, n) in [(16, 256, 2048), (8, 128, 257), (5, 33, 66), (4, 64, 67)] {
+            let len = 2 * n + 1;
+            let mut cache = LayerCache::new(2, hd);
+            cache.push(&values(len * 2 * hd), &values(len * 2 * hd), len);
+            let pos: Vec<_> = (0..n).map(|j| ((j * 37 + 3) % len) as u32).collect();
+            let q = values(heads * hd);
+            let mut got = vec![f32::NAN; q.len()];
+            for kvh in [1, 0] {
+                attention_group(&q, &cache, kvh, &pos, &mut got);
+                for (qr, actual) in q.chunks_exact(hd).zip(got.chunks_exact(hd)) {
+                    let mut scores: Vec<_> = pos.iter().map(|&p| dot(qr, cache.k_at(p as usize, kvh))).collect();
+                    softmax_inplace(&mut scores);
+                    let mut want = vec![0.0; hd];
+                    for (&s, &p) in scores.iter().zip(&pos) {
+                        axpy(&mut want, s, cache.v_at(p as usize, kvh));
+                    }
+                    assert!(actual.iter().zip(&want).all(|(x, y)| x.to_bits() == y.to_bits()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_prompt_uses_each_kv_heads_own_list() {
+        let (nh, hd, nkv) = (8, 16, 2);
+        let t = pool::threads().max(4);
+        let mut cache = LayerCache::new(nkv, hd);
+        let data: Vec<_> = (0..96 * nkv * hd).map(|j| (j % 101) as f32 / 101.0).collect();
+        cache.push(&data, &data, 96);
+        let q: Vec<_> = (0..t * nh * hd).map(|j| (j % 113) as f32 / 113.0).collect();
+        let pos: Vec<_> = (0..96).collect();
+        // Lists of different lengths on either side of the grouping threshold.
+        let lists: Vec<_> = (0..t * nkv).map(|i| &pos[i % 11..(63 + 2 * (i % 13))]).collect();
+        let mut got = vec![f32::NAN; q.len()];
+        attention_lists(&q, &cache, nh, t, &lists, &mut got);
+        for (i, (qr, actual)) in q.chunks_exact(hd).zip(got.chunks_exact(hd)).enumerate() {
+            let u = i / (nh / nkv);
+            let mut scores: Vec<_> = lists[u].iter().map(|&p| dot(qr, cache.k_at(p as usize, u % nkv))).collect();
+            softmax_inplace(&mut scores);
+            let mut want = vec![0.0; hd];
+            for (&s, &p) in scores.iter().zip(lists[u]) {
+                axpy(&mut want, s, cache.v_at(p as usize, u % nkv));
+            }
+            assert_eq!(actual, want);
+        }
     }
 
     #[test]
