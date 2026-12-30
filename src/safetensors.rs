@@ -1011,6 +1011,55 @@ enum Source {
 mod mlx_save;
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[derive(Default)]
+struct SaveScratch {
+    // A scales tensor always follows its codes, sometimes in the next
+    // shard. Keep only those scales, never another copy of the codes.
+    scales: Vec<u8>,
+    mlx: mlx_save::Writer,
+    blocks: Vec<u8>,
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+impl SaveScratch {
+    fn quantize(&mut self, f: &mut impl std::io::Write, data: &[u8], width: usize, kind: QKind) -> Result<()> {
+        use crate::quant::{QBLOCK, quantize_bf16, quantize_q4};
+        // Every block is independent. Split even a giant expert stack
+        // into at most 8 MiB of BF16 per pass. Use complete rows when
+        // possible to match the regular loader's vectorized paths.
+        const VALUES: usize = 4 << 20;
+        let cols = if (1..=VALUES).contains(&width) && width.is_multiple_of(QBLOCK) {
+            width
+        } else {
+            QBLOCK
+        };
+        let bytes = (VALUES / cols) * cols * 2;
+        if !data.len().is_multiple_of(2 * cols) {
+            bail!("invalid BF16 matrix size for quantization");
+        }
+        self.scales.clear();
+        for b in data.chunks(bytes) {
+            // A valid safetensors data offset need not be word aligned.
+            let w = words::<u16>(b);
+            let rows = w.len() / cols;
+            match kind {
+                QKind::Q8 => {
+                    let m = quantize_bf16(&w, rows, cols);
+                    f.write_all(as_bytes(&m.q))?;
+                    self.scales.extend_from_slice(as_bytes(&m.scales));
+                }
+                QKind::Q4 => {
+                    let m = quantize_q4(&w, rows, cols);
+                    f.write_all(&m.q)?;
+                    self.scales.extend_from_slice(as_bytes(&m.scales));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 impl Planned {
     fn copy(name: &str, info: &TensorInfo) -> Result<Self> {
         let dtype = match info.dtype.as_str() {
@@ -2387,9 +2436,10 @@ impl ModelFiles {
         let mut map = serde_json::Map::new();
         let mut total = 0u64;
         let n_files = files.len();
+        let mut scratch = SaveScratch::default();
         for (file, plan) in files {
             let p = dir.join(&file);
-            let (size, names) = self.write_file(&p, plan, metadata)?;
+            let (size, names) = self.write_file(&p, plan, metadata, &mut scratch)?;
             for n in names {
                 map.insert(n, serde_json::Value::String(file.clone()));
             }
@@ -2405,8 +2455,13 @@ impl ModelFiles {
 
     /// Writes one safetensors file from a plan; returns its size and the tensor names (no pads).
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    fn write_file(&self, out: &Path, plan: Vec<Planned>, metadata: &[(&str, &str)]) -> Result<(u64, Vec<String>)> {
-        use crate::quant::{quantize_bf16, quantize_q4};
+    fn write_file(
+        &self,
+        out: &Path,
+        plan: Vec<Planned>,
+        metadata: &[(&str, &str)],
+        scratch: &mut SaveScratch,
+    ) -> Result<(u64, Vec<String>)> {
         use std::io::Write;
         const BIG: usize = 1 << 20;
         const PAGE_ALIGN: usize = 16384;
@@ -2452,15 +2507,13 @@ impl ModelFiles {
         let mut f = std::io::BufWriter::with_capacity(8 << 20, File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?);
         f.write_all(&(hjson.len() as u64).to_le_bytes())?;
         f.write_all(&hjson)?;
-        let mut cache: Option<(String, Vec<u8>, Vec<u8>)> = None; // last quantized tensor: (name, q, scales)
-        let mut blocks = Vec::new();
-        let mut mlx = mlx_save::Writer::default();
         for o in &layout {
             match &o.src {
                 Source::Pad => f.write_all(&vec![0u8; o.bytes])?,
                 Source::Copy => f.write_all(self.raw(&o.name)?)?,
-                Source::Mlx(part) => mlx.write(self, part, &mut f)?,
+                Source::Mlx(part) => scratch.mlx.write(self, part, &mut f)?,
                 Source::Nvfp4 => {
+                    let blocks = &mut scratch.blocks;
                     let src = crate::model::nvfp4_source(self, &o.name, o.shape[0], o.shape[1] * 64)?;
                     // Even the embedding and head use only one scratch buffer.
                     const BLOCKS: usize = 1 << 18;
@@ -2474,28 +2527,16 @@ impl ModelFiles {
                     }
                 }
                 Source::Quantize { name, kind: k, scales } => {
-                    if cache.as_ref().map(|c| &c.0) != Some(name) {
-                        let info = self.info(name).unwrap();
-                        let n_out = info.shape[0];
-                        let n_in: usize = info.shape[1..].iter().product();
-                        let b = self.raw(name)?;
-                        let w = unsafe { std::slice::from_raw_parts(b.as_ptr() as *const u16, b.len() / 2) };
-                        let (q, s) = match k {
-                            QKind::Q8 => {
-                                let m = quantize_bf16(w, n_out, n_in);
-                                (as_bytes(&m.q).to_vec(), as_bytes(&m.scales).to_vec())
-                            }
-                            QKind::Q4 => {
-                                let m = quantize_q4(w, n_out, n_in);
-                                (as_bytes(&m.q).to_vec(), as_bytes(&m.scales).to_vec())
-                            }
-                        };
-                        cache = Some((name.clone(), q, s));
+                    if *scales {
+                        if scratch.scales.len() != o.bytes {
+                            bail!("{name}: invalid quantized scale length");
+                        }
+                        f.write_all(&scratch.scales)?;
+                        scratch.scales.clear();
+                    } else {
+                        let width = *self.info(name).unwrap().shape.last().context("expected a matrix")?;
+                        scratch.quantize(&mut f, self.raw(name)?, width, *k)?;
                     }
-                    let c = cache.as_ref().unwrap();
-                    let data = if *scales { &c.2 } else { &c.1 };
-                    debug_assert_eq!(data.len(), o.bytes);
-                    f.write_all(data)?;
                 }
             }
         }
@@ -2640,6 +2681,28 @@ mod tests {
             assert!(files.dequantized.lock().unwrap().is_empty());
         }
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn saved_stripes_match_complete_matrices_at_odd_offsets() {
+        let (n, m) = (1563, 2688);
+        let w: Vec<_> = (0..n * m)
+            .map(|i| half::bf16::from_f32(((i * 113) % 233) as f32 / 97. - 1.).to_bits())
+            .collect();
+        let mut data = vec![0];
+        data.extend_from_slice(as_bytes(&w));
+        let mut scratch = SaveScratch::default();
+        let mut out = Vec::new();
+        scratch.quantize(&mut out, &data[1..], m, QKind::Q8).unwrap();
+        let expected = quantize_bf16(&w, n, m);
+        assert!(out == as_bytes(&expected.q));
+        assert!(scratch.scales == as_bytes(&expected.scales));
+        out.clear();
+        scratch.quantize(&mut out, &data[1..], m, QKind::Q4).unwrap();
+        let expected = quantize_q4(&w, n, m);
+        assert!(out == expected.q[..]);
+        assert!(scratch.scales == as_bytes(&expected.scales));
+        assert!(scratch.quantize(&mut out, &data[2..], m, QKind::Q4).is_err());
     }
 
     #[test]
