@@ -692,7 +692,11 @@ kernel void flash_attn128(device const float* q [[buffer(0)]], device const floa
 /// K block `b` of a row (a sub-block of a 256-element super-block for the K and i-quants). The
 /// weights are the raw tensor bytes; `P::s_off` carries the row length in bytes. The i-quant grids
 /// (`GGUF_TABLES`) are appended from `ggml_tables.rs` when the library is built.
-const GGUF_SHADER_SRC: &str = r#"
+/// Include the packed code readers here because Inkling and DeepSeek 4.1
+/// compile these dequantizers in their own Metal libraries.
+const GGUF_SHADER_SRC: &str = concat!(
+    include_str!("lamq_codes.metal"),
+    r#"
 struct GgW { device const uchar* q; uint rb; };
 #define MK_GG(T) T{ { (device const uchar*)qb + p.w_off, p.s_off } }
 // Block `b` (of `bs` bytes) of row `row`: rows of `rb` bytes one after another, or, with rb's top
@@ -1205,7 +1209,8 @@ GEMM(gemm_LAMQ_RTR1, LamqW<1>, MK_LQ_RTR1) GEMM(gemm_LAMQ_RTR2, LamqW<2>, MK_LQ_
 GEMM(gemm_LAMQ_RTR3, LamqW<3>, MK_LQ_RTR3) GEMM(gemm_LAMQ_RTR4, LamqW<4>, MK_LQ_RTR4)
 GEMM(gemm_LAMQ_LM4, LamqW<104>, MK_LQ_LM4) GEMM(gemm_LAMQ_LM5, LamqW<105>, MK_LQ_LM5)
 GEMM(gemm_LAMQ_LM6, LamqW<106>, MK_LQ_LM6) GEMM(gemm_LAMQ_LM8, LamqW<108>, MK_LQ_LM8)
-"#;
+"#
+);
 
 /// GEMMs on the matrix units of M5 / A19 GPU cores (Metal 4 tensor operations, `matmul2d` from
 /// MetalPerformancePrimitives), appended to the library when the device has them. Operands are
@@ -3078,11 +3083,7 @@ impl MetalBackend {
         // what the compiler takes (10.3 s of 13.4 s on an M3 Ultra for all 27 formats).
         // `OXINFER_METAL_LIBRARIES=one`: every format's in this library, as before.
         let one_library = std::env::var("OXINFER_METAL_LIBRARIES").as_deref() == Ok("one");
-        let head_src = format!(
-            "{SHADER_SRC}{}{}{GGUF_SHADER_SRC}",
-            gguf_shader_tables(),
-            include_str!("lamq_codes.metal")
-        );
+        let head_src = format!("{SHADER_SRC}{}{GGUF_SHADER_SRC}", gguf_shader_tables());
         let decode_src = if one_library {
             decode::shader_src()
         } else {
