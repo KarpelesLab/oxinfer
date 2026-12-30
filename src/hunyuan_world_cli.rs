@@ -4,41 +4,41 @@ use crate::{Args, flux_cli};
 use anyhow::{Context, Result, bail, ensure};
 use oxinfer::depth_pro::{self, DepthOptions, DepthPro};
 use oxinfer::flux::Inputs;
-use oxinfer::hunyuan_world::{self as world, Mode, depth, mesh, moge, scene, segment};
+use oxinfer::hunyuan_world::{self as world, Mode, depth, mesh, moge, scene, segment, sr};
 use oxinfer::video::RgbImage;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-pub const USAGE: &str = "\
-HunyuanWorld-1.0 (oxinfer world, or --model tencent/HunyuanWorld-1)\n\
-  oxinfer world -p 'A quiet cove at sunset' -o panorama.png\n\
-  oxinfer world --init-image photo.jpg -p 'A mountain valley' -o world.glb\n\
-  oxinfer world --panorama panorama.png --foreground boat --sky -o layers.glb\n\
-  -o FILE                  .glb (default world.glb), .ply, or .png (panorama only)\n\
-  --panorama FILE          reconstruct an existing 2:1 panorama, skipping PanoDiT\n\
-  --world-mode MODE        text (default), image (with --init-image), scene or sky\n\
-                           (inpaint --init-image with --mask, white = repaint)\n\
-  --save-panorama FILE     save the generated RGB panorama as PNG before reconstruction\n\
-  --size WxH               generation, 2:1 with height divisible by 16 (1920x960)\n\
-  --steps N                flow steps per panorama (50)\n\
-  --true-cfg F             classifier-free guidance in addition to --guidance\n\
-  --base SPEC              FLUX.1 dev for text, Fill dev otherwise (folder or repo)\n\
-  --transformer SPEC       replace the base transformer, e.g. a matching GGUF\n\
-  --depth-model SPEC       Ruicheng/moge-vitl (default), apple/DepthPro2-S, or path\n\
-  --depth-map FILE         use supplied radial distances, raw little-endian float32\n\
-  --save-depth FILE        write the initial radial distances in the same format\n\
-  --foreground LABEL       one foreground layer per label, repeat nearest first\n\
-  --fg-mask FILE           foreground mask (white = selected), repeat nearest first\n\
-  --sky | --sky-mask FILE  make a sky layer by label or explicit white-sky mask\n\
-  --segment-model SPEC     text masks (CIDAS/clipseg-rd64-refined or a folder)\n\
-  --mask-threshold P       text mask probability threshold (0.5)\n\
-  --inpaint-layers         fill occluded background and sky using PanoInpaint\n\
-  --fill-base SPEC         separate FLUX.1 Fill dev base for layer inpainting\n\
-  --fill-transformer SPEC  separate Fill transformer for layer inpainting\n\
-  --mesh-stride N          mesh sampling interval in pixels (1)\n\
-  --max-depth-jump F       relative depth jump to cut faces at (0.1, 0 disables)\n\
-  --layers-dir DIR         also write a PLY, panorama and mask for each layer\n\
+pub const USAGE: &str = "HunyuanWorld-1.0 (oxinfer world, or --model tencent/HunyuanWorld-1)
+  oxinfer world -p 'A quiet cove at sunset' -o panorama.png
+  oxinfer world --init-image photo.jpg -p 'A mountain valley' -o world.glb
+  oxinfer world --panorama panorama.png --foreground boat --sky -o layers.glb
+  -o FILE                  .glb (default world.glb), .ply, or .png (panorama only)
+  --panorama FILE          reconstruct an existing 2:1 panorama, skipping PanoDiT
+  --world-mode MODE        text (default), image (with --init-image), scene or sky
+                           (inpaint --init-image with --mask, white = repaint)
+  --save-panorama FILE     save the generated RGB panorama as PNG before reconstruction
+  --size WxH               generation, 2:1 with height divisible by 16 (1920x960)
+  --steps N                flow steps per panorama (50)
+  --true-cfg F             classifier-free guidance in addition to --guidance
+  --base SPEC              FLUX.1 dev for text, Fill dev otherwise (folder or repo)
+  --transformer SPEC       replace the base transformer, e.g. a matching GGUF
+  --world-sr SPEC          2x panorama upscaling (auto or RealESRGAN_x2plus.pth)
+  --depth-model SPEC       Ruicheng/moge-vitl (default), apple/DepthPro2-S, or path
+  --depth-map FILE         use supplied radial distances, raw little-endian float32
+  --save-depth FILE        write the initial radial distances in the same format
+  --foreground LABEL       one foreground layer per label, repeat nearest first
+  --fg-mask FILE           foreground mask (white = selected), repeat nearest first
+  --sky | --sky-mask FILE  make a sky layer by label or explicit white-sky mask
+  --segment-model SPEC     text masks (CIDAS/clipseg-rd64-refined or a folder)
+  --mask-threshold P       text mask probability threshold (0.5)
+  --inpaint-layers         fill occluded background and sky using PanoInpaint
+  --fill-base SPEC         separate FLUX.1 Fill dev base for layer inpainting
+  --fill-transformer SPEC  separate Fill transformer for layer inpainting
+  --mesh-stride N          mesh sampling interval in pixels (1)
+  --max-depth-jump F       relative depth jump to cut faces at (0.1, 0 disables)
+  --layers-dir DIR         also write a PLY, panorama and mask for each layer
 See docs/hunyuan-world.md for checkpoints, licenses and examples.";
 
 #[derive(Debug)]
@@ -55,6 +55,7 @@ pub struct Flags {
     pano: Option<PathBuf>,
     save_pano: Option<PathBuf>,
     cfg: Option<f32>,
+    super_resolution: Option<String>,
     depth_model: Option<String>,
     depth_map: Option<PathBuf>,
     save_depth: Option<PathBuf>,
@@ -84,6 +85,7 @@ impl Flags {
             "--panorama" => self.pano = Some(val()?.into()),
             "--save-panorama" => self.save_pano = Some(val()?.into()),
             "--true-cfg" => self.cfg = Some(val()?.parse()?),
+            "--world-sr" => self.super_resolution = Some(val()?),
             "--depth-model" => self.depth_model = Some(val()?),
             "--depth-map" => self.depth_map = Some(val()?.into()),
             "--save-depth" => self.save_depth = Some(val()?.into()),
@@ -206,6 +208,7 @@ fn render(args: &Args, mode: Mode, prompt: &str, image: Option<&RgbImage>, mask:
     if layer {
         if let Some(base) = &f.fill_base {
             load.base = Some(base.clone());
+            load.transformer = None;
         }
         if let Some(tr) = &f.fill_transformer {
             load.transformer = Some(tr.clone());
@@ -422,6 +425,14 @@ pub fn run(args: &Args) -> Result<()> {
         pano.width,
         pano.height
     );
+    let pano = if let Some(spec) = &f.super_resolution {
+        let file = sr::resolve(spec, args.cache_dir.as_deref())?;
+        oxinfer::gpu::ensure(args.device)?;
+        eprintln!("[upscaling {}x{} panorama with {}]", pano.width, pano.height, file.display());
+        sr::Upsampler::load(&file)?.upscale(&pano)?
+    } else {
+        pano
+    };
     if let Some(path) = &f.save_pano {
         write_png(path, &pano)?;
         eprintln!("[wrote {}]", path.display());

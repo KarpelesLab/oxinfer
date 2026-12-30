@@ -8,6 +8,7 @@ pub mod mesh;
 pub mod moge;
 pub mod scene;
 pub mod segment;
+pub mod sr;
 
 use crate::video::RgbImage;
 use anyhow::{Result, ensure};
