@@ -168,8 +168,13 @@ times and whether the copies were reused and overlapped.
 A prompt's routed experts are grouped by expert as on Metal. CUDA handles both
 table codes (`lq_pgemm`) and nvfp4r (`lq_pnv`), including different formats on
 the gate/up and down projections. The tiny split pack tests a hot nvfp4r
-gate/up and a cold nvfp4r down projection against CPU logits. Prefetching
-the next layer's experts remains off.
+gate/up and a cold nvfp4r down projection against CPU logits.
+
+When a layer needs several batches of cold reads, CUDA can upload one
+batch while the host reads the next. This adds a second page-locked staging
+buffer (10.5 MB on the 3.5-10.6GB pack). If page locking fails, reads and
+uploads use a single buffer in sequence. Single-token decoding still waits
+for each upload, and prefetching the next layer's experts remains off.
 
 RTX 5080 (16 GB, PCIe 4 x16; the local machine, 64-core x86, the files in the page cache, other
 jobs running: load average 35-50), the `-3.5-10.6GB` pack, `--profile ci` builds, the chat

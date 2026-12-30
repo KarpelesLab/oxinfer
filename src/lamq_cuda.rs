@@ -201,7 +201,10 @@ struct ColdCache {
     offsets: Vec<usize>,
     slots: crate::lamq::slots::ExpertSlots,
     stage: *mut u8,
+    /// Bytes in one group of host staging slots. A second group allows us to
+    /// read ahead while the device copies the first one.
     stage_bytes: usize,
+    double: bool,
 }
 unsafe impl Send for ColdCache {}
 
@@ -995,7 +998,9 @@ fn build(be: &'static CudaBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_>
         .upload_bytes(bd.tables.as_ptr() as *const u8, bd.tables.len() * 4)
         .ok_or("no tables")?;
     bd.owned.push(tables);
-    let fix = |v: u64| if v & CBIT != 0 { consts + (v & !CBIT) } else { v };
+    let fix = |v: u64| {
+        if v & CBIT != 0 { consts + (v & !CBIT) } else { v }
+    };
     for op in ops.iter_mut().chain(hops.iter_mut()) {
         if let LOp::K(k) = op {
             for a in k.args.iter_mut() {
@@ -1052,7 +1057,8 @@ fn build(be: &'static CudaBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_>
             }
             let stage_bytes = kx * slot;
             let mut stage = std::ptr::null_mut();
-            if unsafe { be.cu.cuMemAllocHost_v2(&mut stage, stage_bytes) } != 0 {
+            let double = all > kx && unsafe { be.cu.cuMemAllocHost_v2(&mut stage, 2 * stage_bytes) } == 0;
+            if !double && unsafe { be.cu.cuMemAllocHost_v2(&mut stage, stage_bytes) } != 0 {
                 unsafe { be.cu.cuMemFree_v2(base) };
                 return Err("no page-locked staging".into());
             }
@@ -1063,6 +1069,7 @@ fn build(be: &'static CudaBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_>
                 slots,
                 stage: stage as *mut u8,
                 stage_bytes,
+                double,
             })
         }
         None => None,
@@ -1751,6 +1758,25 @@ fn lower(
     Some(())
 }
 
+/// An upload from a pinned staging area. Do not let a read error or a failed
+/// copy return the area to the cache while a previous copy still uses it.
+struct Upload<'a> {
+    cu: &'a super::Cu,
+    active: bool,
+}
+
+impl Upload<'_> {
+    fn wait(&mut self) -> bool {
+        !std::mem::take(&mut self.active) || unsafe { self.cu.cuStreamSynchronize(std::ptr::null_mut()) == 0 }
+    }
+}
+
+impl Drop for Upload<'_> {
+    fn drop(&mut self) {
+        self.wait();
+    }
+}
+
 /// Reads cold experts `need` (cache slot, expert, bytes) of layer `layer` into their slots: in
 /// rounds of what the page-locked staging holds, each read in pieces over all threads, then
 /// copied up. On failure the caller releases all reserved slots.
@@ -1761,7 +1787,10 @@ fn fill_slots(cu: &super::Cu, store: &crate::lamq::ColdStore, layer: usize, need
         return false;
     }
     const PIECE: usize = 128 << 10;
-    for round in need.chunks(per) {
+    let mut upload = Upload { cu, active: false };
+    let rounds = need.len().div_ceil(per);
+    for (i, round) in need.chunks(per).enumerate() {
+        let stage = if c.double && i % 2 != 0 { stage + c.stage_bytes } else { stage };
         let pieces: Vec<(usize, usize, usize, usize)> = round
             .iter()
             .enumerate()
@@ -1783,9 +1812,25 @@ fn fill_slots(cu: &super::Cu, store: &crate::lamq::ColdStore, layer: usize, need
             return false;
         }
         let tc = std::time::Instant::now();
+        // On the default stream an upload follows the previous layer's kernels.
+        // Only wait for it after the next group of reads has finished. The last
+        // round (including single-token decode) keeps synchronous uploads.
+        if !upload.wait() {
+            return false;
+        }
+        upload.active = c.double && i + 1 < rounds;
         for (j, &(s, _, n)) in round.iter().enumerate() {
             let dst = c.address(s);
-            if unsafe { cu.cuMemcpyHtoD_v2(dst, (stage + j * slot) as *const c_void, n) } != 0 {
+            let src = (stage + j * slot) as *const c_void;
+            let rc = unsafe {
+                if upload.active {
+                    cu.cuMemcpyHtoDAsync_v2(dst, src, n, std::ptr::null_mut())
+                        .unwrap_or_else(|| cu.cuMemcpyHtoD_v2(dst, src, n))
+                } else {
+                    cu.cuMemcpyHtoD_v2(dst, src, n)
+                }
+            };
+            if rc != 0 {
                 return false;
             }
         }
