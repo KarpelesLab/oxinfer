@@ -707,15 +707,27 @@ and AtomicChat's baked files are in [LoRA adapters](lora.md).
 
 ## MLX checkpoints
 
-MLX repos (mlx-community and the like) store each matrix as packed 4-bit values (`.weight`, eight
-per uint32) plus a bf16 scale and bias per group of 64: `w = scale * q + bias`. Since
-`scale * q + bias = scale * (q - 8) + (bias + 8 * scale)`, the nibbles carry over unchanged into
-the Q4 kernels' layout, and the extra term becomes one bf16 offset per group. Decoding adds
-`offset * sum(x over the group)` per row after the int8 dot products, and prefill dequantizes it
-into the f32 tiles (on the CPU, Metal, CUDA and WebGPU alike). Other bit widths, and quantized
-tensors that are read as plain bf16 (Gemma 4's vision and audio projections), are dequantized on
-load; embedding tables are dequantized one row at a time straight from the checkpoint. The MLX
-names (`language_model.model.*`, `vision_tower.*`) map to the transformers ones, and channels-last
+MLX affine checkpoints store packed codes in `.weight` and one scale
+and bias per group. Each value is `scale * code + bias`. The scale and
+bias tensors can each use BF16 or FP16. The loader reads their dtypes
+independently, including for the two halves of a fused expert projection.
+
+A common layout uses four bits per code, eight codes per uint32 and 64
+weights per group. For 4-bit groups divisible by 32, oxinfer carries the
+nibbles over to its Q4 kernels. It stores the group's extra term as a
+BF16 offset using the identity
+`scale * code + bias = scale * (code - 8) + (bias + 8 * scale)`.
+Decoding adds `offset * sum(x over the group)` after the int8 dot
+products. Float prompt products include the offset during expansion.
+For [Qwen4 MLX](qwen4.md#mlx-4bit), the 5-bit down projections keep
+their codes in `Q5_1`.
+
+The dense loader can expand affine groups with one through eight bits
+per code to BF16, including values split across two uint32 words.
+Embedding tables stay packed for row lookups. The Metal table kernels
+require BF16 affine parameters. The CPU row decoder handles both
+formats. The MLX names (`language_model.model.*`,
+`vision_tower.*`) map to the transformers ones, and channels-last
 convolution weights are permuted back.
 
 ```sh
