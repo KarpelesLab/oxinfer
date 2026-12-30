@@ -5,6 +5,7 @@
 //!
 //! ```text
 //! mistral5_check MODEL REF.safetensors [--chunk N] [--quant bf16|q8|q4] [--dump FILE] [--cpu] [--mmap] [--rows K] [--batch K] [--runs K]
+//! mistral5_check --routed-bench [THREADS] [ROUNDS]
 //! mistral5_check --write-tiny DIR [--bf16-experts] [--logit-bias] [--decay-min X]
 //! mistral5_check --tokenize MODEL FILE
 //! mistral5_check --chat MODEL FILE
@@ -29,6 +30,9 @@
 //! prompt (`-` for TEXT: a fixed sequence of token ids, for a checkpoint without a tokenizer)
 //! and reports its rate, the session's memory and the indexers' choices (see `long`);
 //! `--compare-dumps` compares two of its dumps (CPU against a device).
+//! `--routed-bench` times fresh CPU passes of a synthetic Mistral 5 with
+//! Q4, Q8 and GGUF Q4_K experts. It checks every hidden row for bitwise
+//! equality between independent projections and batched decode.
 
 use anyhow::{Context, Result};
 use oxinfer::mistral5::{Mistral5Config, Mistral5Model};
@@ -89,6 +93,86 @@ fn report(what: &str, ours: &[f32], refs: &[f32], vocab: usize) {
         "{what}: {n} positions, max logit diff {max:.3e} (at {worst}), mean KL {:.3e}, same top-1 {same}/{n}",
         kl / n as f64
     );
+}
+
+/// Compare a batch of routed CPU projections with independent steps on a
+/// synthetic Mistral 5 model. Keep the trunk tiny and widen the experts.
+fn routed_bench(mut args: impl Iterator<Item = String>) -> Result<()> {
+    use oxinfer::ggml::GgmlType;
+    use oxinfer::kernels::{set_decode_max_tokens, set_moe_batched};
+    use oxinfer::mistral5::{ExpertsMode, tiny};
+    use oxinfer::model::Quant;
+    use oxinfer::testdir::TestDir;
+    use std::time::Instant;
+
+    let threads = args.next().map_or(Ok(1), |s| s.parse::<usize>())?;
+    let rounds = args.next().map_or(Ok(5), |s| s.parse::<usize>())?;
+    anyhow::ensure!(
+        threads > 0 && rounds > 0 && args.next().is_none(),
+        "--routed-bench [THREADS] [ROUNDS] takes positive integers"
+    );
+    oxinfer::pool::init(threads);
+    oxinfer::gpu::init(&oxinfer::platform::detect(), oxinfer::platform::DevicePref::Cpu)?;
+    set_decode_max_tokens(15);
+
+    let mut params = tiny::tiny_params(tiny::TINY_VOCAB, serde_json::json!({}));
+    params["moe"]["expert_latent_dim"] = 512.into();
+    params["moe"]["expert_hidden_dim"] = 1024.into();
+    params["moe"]["num_experts"] = 16.into();
+    params["moe"]["num_experts_per_tok"] = 6.into();
+    let packed = TestDir::new("mistral5-routed-packed");
+    let gg = TestDir::new("mistral5-routed-gguf");
+    tiny::write_tiny(packed.path(), &params)?;
+    params["moe"]["experts_fake_quant"] = serde_json::Value::Null;
+    tiny::write_tiny(gg.path(), &params)?;
+    let gguf = gg.path().join("experts.gguf");
+    tiny::write_tiny_gguf_as(gg.path(), &gguf, false, Some(GgmlType::Q4_K))?;
+
+    println!("Synthetic Mistral 5, 6 of 16 experts, 512 × 1024, {threads} CPU threads, {rounds} timed ABBA rounds");
+    println!(
+        "{:<8} {:>4} {:>12} {:>12} {:>9}",
+        "format", "rows", "single µs", "batch µs", "speedup"
+    );
+    for (name, path, quant, mode) in [
+        ("Q4", packed.path(), Quant::Q4, ExpertsMode::Repacked),
+        ("Q8", packed.path(), Quant::Q8, ExpertsMode::Repacked),
+        ("Q4_K", gguf.as_path(), Quant::Bf16, ExpertsMode::InPlace),
+    ] {
+        let files = ModelFiles::open(path, false)?;
+        let m = Mistral5Model::load_with(Mistral5Config::load(path)?, &files, quant, mode)?;
+        for n in [1, 2, 4, 7, 8, 15] {
+            let tokens: Vec<u32> = (0..n).map(|i| (73 + i * 373) % 40).collect();
+            let mut times = [Vec::new(), Vec::new()];
+            let mut reference = None;
+            for round in 0..=rounds {
+                for batched in [false, true, true, false] {
+                    set_moe_batched(batched);
+                    let mut session = m.new_session();
+                    let start = Instant::now();
+                    let hidden = m.forward_hidden(&mut session, &tokens);
+                    let us = start.elapsed().as_secs_f64() * 1e6;
+                    let bits: Vec<_> = hidden.iter().map(|v| v.to_bits()).collect();
+                    anyhow::ensure!(
+                        hidden.iter().all(|v| v.is_finite()),
+                        "{name} {n} rows produced non-finite hidden states"
+                    );
+                    anyhow::ensure!(
+                        reference.get_or_insert_with(|| bits.clone()) == &bits,
+                        "{name} {n} rows changed hidden states"
+                    );
+                    if round != 0 {
+                        times[usize::from(batched)].push(us);
+                    }
+                }
+            }
+            let [one, batch] = times.map(|mut t| {
+                t.sort_unstable_by(f64::total_cmp);
+                (t[rounds - 1] + t[rounds]) * 0.5
+            });
+            println!("{name:<8} {n:>4} {one:>12.1} {batch:>12.1} {:>8.2}x", one / batch);
+        }
+    }
+    Ok(())
 }
 
 fn write_tiny(mut args: impl Iterator<Item = String>) -> Result<()> {
@@ -363,6 +447,9 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let usage = "usage: mistral5_check MODEL REF.safetensors [--chunk N] [--quant bf16|q8|q4] [--dump FILE] [--cpu] [--mmap]";
     let model = args.next().context(usage)?;
+    if model == "--routed-bench" {
+        return routed_bench(args);
+    }
     if model == "--write-tiny" {
         return write_tiny(args);
     }

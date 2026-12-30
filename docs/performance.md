@@ -12694,6 +12694,36 @@ use SMMLA where available on Linux.
 | GSQ-RCO IQ2_S | 62.25 → 65.63 | 81.39 → 87.82 | 93.21 → 102.89 | 91.63 → 107.25 | 103.36 → 112.41 |
 | UD-Q4_K_M | 70.27 → 71.65 | 91.59 → 93.26 | 102.21 → 106.38 | 113.66 → 113.07 | 112.49 → 123.46 |
 
+#### Mistral 5 CPU expert batches (December 30)
+
+The CPU can run each selected expert on all its rows in short passes over
+GGUF or repacked weights. It submits one batch per projection, applies the
+activation to all selected rows in parallel and accumulates each token's
+experts in route order. Native MXFP4 uses a separate path.
+
+`mistral5_check --routed-bench` generates a synthetic model with six of
+16 experts active per token, a latent width of 512 and an expert hidden
+width of 1024. Its small trunk makes expert costs stand out. The following
+times measure this fixture only. Production throughput also depends on
+trunk size, expert reuse, memory bandwidth and checkpoint layout.
+
+Median microseconds per hidden-state pass on ten DGX Spark Cortex-X925
+cores, independent projections → batched projections. Each pass starts
+from a fresh session and excludes model loading, session creation and
+the vocabulary projection. A warmup precedes five A/B/B/A rounds. Every
+hidden state matched bit for bit.
+
+| Expert storage | 1 row | 4 rows | 8 rows | 15 rows |
+|---|---:|---:|---:|---:|
+| Repacked Q4 | 453 → 248 | 1,781 → 453 | 3,568 → 723 | 6,643 → 1,099 |
+| Repacked Q8 | 451 → 242 | 1,770 → 439 | 3,553 → 715 | 6,632 → 1,129 |
+| GGUF Q4_K | 268 → 160 | 1,030 → 389 | 2,170 → 753 | 3,935 → 1,245 |
+
+```sh
+cargo build --profile ci --no-default-features --example mistral5_check
+taskset -c 5-9,15-19 target/ci/examples/mistral5_check --routed-bench 10 5
+```
+
 #### CPU decode: activations in int8 planes (December 2026)
 
 The decode kernels multiply quantized weights with activations rounded to int8, one scale per
