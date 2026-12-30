@@ -1628,6 +1628,19 @@ lazy. With the wider prompt tiles and the revised expert sweep, the
 and 6.09 and 6.04 after. Setting `OXINFER_CUDA_PRECOMPILE=0` kept
 compilation serial and took 6.70 seconds. All saved outputs matched.
 
+For `--quant q8` and symmetric `--quant q4` the GB10 also compiles
+the short row products separately. A full module loaded by a prompt
+graph is reused. In the same empty-cache test, including quantization
+at load, wall times in seconds were as follows.
+
+| Nano trunk | Full module | Short products with parallel warmup | Short products, serial |
+|---|---:|---:|---:|
+| `--quant q8` | 10.81, 10.65 | 8.08, 7.99 | 8.51 |
+| `--quant q4` | 9.81, 9.74 | 6.63, 6.74 | 7.33 |
+
+Within each quantization the hidden rows, selections and logits matched
+byte for byte, both here and at 19, 959 and 4,096 prompt tokens.
+
 On December 30, on a shared Threadripper 9970X with an RTX 5080 and NVRTC 13.4,
 `CudaBackend::new(0)` took 838 ms before and 123 ms with a cache hit (medians of
 five fresh processes per build in alternating order, driver's own cache warm).

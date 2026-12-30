@@ -318,9 +318,9 @@ pub trait Backend: Send + Sync {
         }
         self.index_scores(q, w, keys, d, ni, counts, stride, out)
     }
-    /// Prepare kernels for a native Mistral 5 prompt with BF16
-    /// projections and MXFP4 experts that the device can read in place.
-    fn prepare_packed_bf16(&self, _tokens: usize) {}
+    /// Prepare kernels for a native Mistral 5 prompt with MXFP4
+    /// experts that the device can read in place.
+    fn prepare_packed(&self, _tokens: usize, _trunk: crate::model::Quant) {}
     /// The products of `jobs` in one submission, their weights read in place from the host's
     /// memory (a mapped checkpoint: nothing is copied to the device, which must be able to
     /// read the host's pages: CUDA on a device that walks the host's page tables). Each row

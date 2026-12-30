@@ -2694,12 +2694,11 @@ impl<'a> Mistral5Model<'a> {
             (t > decode_max_tokens() && self.lockable() && crate::gpu::active().is_some()).then(crate::kernels::ScratchScope::open);
         let c = &self.cfg;
         let (h, ns) = (c.dim, c.streams);
-        // Prepare only on an actual native prompt. Keep streamed,
-        // quantized and CPU-only loads independent of this warmup.
+        // Prepare only on an actual native prompt. Keep streamed
+        // and CPU-only loads independent of this warmup.
         if t > decode_max_tokens()
             && self.prelock.get().is_none()
             && self.lockable()
-            && self.quant == Quant::Bf16
             && self.trunk == TrunkMode::Stored
             && device_experts() != DeviceExperts::Off
             && device_steps()
@@ -2709,7 +2708,7 @@ impl<'a> Mistral5Model<'a> {
                 .iter()
                 .any(|l| matches!(&l.ffn, Ffn::Moe(m, ..) if !m.packed.is_empty()))
         {
-            be.prepare_packed_bf16(t);
+            be.prepare_packed(t, self.quant);
         }
         let start = sess.pos;
         // (New tokens end what the last recorded pass could go back to.)

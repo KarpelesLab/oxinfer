@@ -2462,6 +2462,7 @@ pub struct CudaBackend {
     /// Row-only modules for native matrices. Each has its own source and cache file.
     packed_rows: std::sync::OnceLock<Option<RowKernels>>,
     bf16_rows: std::sync::OnceLock<Option<RowKernels>>,
+    quant_rows: [std::sync::OnceLock<Option<RowKernels>>; 2],
     /// The memory [`Backend::matvec_packed`] and [`Backend::matvec_inplace`] read in place,
     /// by address with its length: its pages are locked ([`CudaBackend::pin_ranges`]).
     packed_seen: Mutex<LockedWeights>,
@@ -2640,6 +2641,7 @@ impl CudaBackend {
             gg: gg_cache(),
             packed_rows: Default::default(),
             bf16_rows: Default::default(),
+            quant_rows: Default::default(),
             packed_seen: Mutex::new(LockedWeights::default()),
             packed_off: std::sync::atomic::AtomicBool::new(false),
             packed_why: Mutex::new(String::new()),
@@ -2936,14 +2938,21 @@ impl CudaBackend {
     /// [`Self::quant_wg`] of any Q8 or Q4 matrix's codes and block scales (an affine one's
     /// offsets left out).
     fn quant_wg_codes(&self, w: &WeightRef, cw: &CudaWeight, n_in: usize) -> Option<(GgKernels, Wg)> {
-        let (id, name, defs, rb) = match w {
-            WeightRef::Q8(_) => (200u32, "Q8", "", n_in),
-            WeightRef::Q4(_) => (201, "Q4", "#define SCALES_F16 1\n", n_in / 2),
+        let (i, wg) = Self::quant_layout(w, cw, n_in)?;
+        let (id, name, defs) = Self::QUANT_FORMATS[i];
+        Some((self.native_gg_kernels(id, name, defs)?, wg))
+    }
+
+    const QUANT_FORMATS: [(u32, &str, &str); 2] = [(200, "Q8", ""), (201, "Q4", "#define SCALES_F16 1\n")];
+
+    fn quant_layout(w: &WeightRef, cw: &CudaWeight, n_in: usize) -> Option<(usize, Wg)> {
+        let (i, rb) = match w {
+            WeightRef::Q8(_) => (0, n_in),
+            WeightRef::Q4(_) => (1, n_in / 2),
             _ => return None,
         };
-        let k = self.native_gg_kernels(id, name, defs)?;
         Some((
-            k,
+            i,
             Wg {
                 q: cw.data,
                 s: cw.scales,
@@ -4808,6 +4817,16 @@ impl CudaBackend {
             .get_or_init(|| self.row_kernels(201, "#define PACKED_MXFP4 1\n", crate::ggml::GgmlType::F32))
     }
 
+    /// Q8 and symmetric Q4 decode products only need the row entry
+    /// points. Reuse a full module if a prompt graph loaded one.
+    fn quant_row_kernels(&self, i: usize) -> Option<RowKernels> {
+        let (id, name, defs) = Self::QUANT_FORMATS[i];
+        if !self.host_rows || self.sm != (12, 1) || self.gg.get(&id)?.get().is_some() {
+            return self.native_gg_kernels(id, name, defs).map(RowKernels::from);
+        }
+        *self.quant_rows[i].get_or_init(|| self.row_kernels(id, defs, crate::ggml::GgmlType::F32))
+    }
+
     /// Reuse a full BF16 module where present. Keep the full module for
     /// matvecs configured with `MV_ROWS`, including discrete GPUs.
     fn bf16_row_kernels(&self) -> Option<RowKernels> {
@@ -5444,7 +5463,7 @@ impl Backend for CudaBackend {
         });
     }
 
-    fn prepare_packed_bf16(&self, tokens: usize) {
+    fn prepare_packed(&self, tokens: usize, trunk: crate::model::Quant) {
         if !self.host_rows || self.sm != (12, 1) || self.packed_rows.get().is_some() || self.lock_declined() {
             return;
         }
@@ -5455,15 +5474,23 @@ impl Backend for CudaBackend {
         }
         // Independent row and prompt modules, largest first. A smaller
         // prompt may never use the wide kernel, so leave it lazy.
+        let format = match trunk {
+            crate::model::Quant::Bf16 => 0,
+            crate::model::Quant::Q8 => 1,
+            crate::model::Quant::Q4 => 2,
+        };
         self.compile_jobs(workers, if tokens > TILE { 3 } else { 2 }, |i| match i {
             0 => {
                 self.packed_kernels();
             }
-            1 => {
+            1 if format == 0 => {
                 self.bf16_row_kernels();
             }
+            1 => {
+                self.quant_row_kernels(format - 1);
+            }
             _ => {
-                self.wide_tiles(self.funcs[0]);
+                self.wide_tiles(self.funcs[format]);
             }
         });
     }
@@ -6129,8 +6156,9 @@ impl Backend for CudaBackend {
             return false;
         }
         // Gate and up must use the same module even if another thread
-        // finishes loading the full BF16 kernels between the two lookups.
+        // finishes loading the full kernels between the two lookups.
         let bf16 = std::cell::OnceCell::new();
+        let quant = [const { std::cell::OnceCell::new() }; 2];
         let mut ws = Vec::with_capacity(jobs.len());
         let mut y_total = 0usize;
         for j in jobs.iter() {
@@ -6162,9 +6190,12 @@ impl Backend for CudaBackend {
                     ))
                 }
                 // Q8 and Q4 (not affine): a vocabulary's matrix alone, unless exact.
+                WeightRef::Q4(m) if m.offsets.is_some() => None,
                 WeightRef::Q8(_) | WeightRef::Q4(_) if head => {
                     let b = d.downcast_ref::<CudaWeightBox>()?;
-                    self.quant_wg(w, &b.0, n_in).map(|(k, w)| (RowKernels::from(k), w))
+                    let (i, wg) = Self::quant_layout(w, &b.0, n_in)?;
+                    let k = (*quant[i].get_or_init(|| self.quant_row_kernels(i)))?;
+                    Some((k, wg))
                 }
                 _ => None,
             };
@@ -7732,7 +7763,7 @@ mod tests {
     }
 
     #[test]
-    fn native_bf16_rows_match_full_module() {
+    fn native_rows_match_full_modules() {
         use crate::ggml::GgmlType::BF16;
         let Some(be) = backend() else { return };
         if !crate::qwen::prefill_gpu(usize::MAX, "plan") {
@@ -7742,41 +7773,62 @@ mod tests {
         let mut seed = 11;
         let a = bf16(n_in * n_out, &mut seed);
         let b = bf16(n_in * n_out, &mut seed);
-        let da = be.upload(&WeightRef::Bf16(&a), n_out, n_in).unwrap();
-        let db = be.upload(&WeightRef::Bf16(&b), n_out, n_in).unwrap();
+        let (aq8, bq8) = (quantize_bf16(&a, n_out, n_in), quantize_bf16(&b, n_out, n_in));
+        let (aq4, bq4) = (quantize_q4(&a, n_out, n_in), quantize_q4(&b, n_out, n_in));
         let x = input(8, n_in, &mut seed);
-        let run = || {
-            let mut result = Vec::new();
-            for t in [1, 3, 8] {
-                let (mut first, mut pair) = (vec![f32::NAN; t * n_out], vec![f32::NAN; t * n_out]);
-                let mut jobs = [
-                    crate::gpu::RowsJob {
-                        w: WeightRef::Bf16(&a),
-                        dev: &da,
-                        up: None,
-                        n_out,
-                        y: &mut first,
-                    },
-                    crate::gpu::RowsJob {
-                        w: WeightRef::Bf16(&a),
-                        dev: &da,
-                        up: Some((WeightRef::Bf16(&b), &db)),
-                        n_out,
-                        y: &mut pair,
-                    },
-                ];
-                assert!(be.matvec_rows(&x[..t * n_in], t, n_in, &mut jobs));
-                result.extend(first.into_iter().chain(pair).map(f32::to_bits));
+        for (fmt, (wa, wb)) in [
+            (WeightRef::Bf16(&a), WeightRef::Bf16(&b)),
+            (WeightRef::Q8(&aq8), WeightRef::Q8(&bq8)),
+            (WeightRef::Q4(&aq4), WeightRef::Q4(&bq4)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let da = be.upload(&wa, n_out, n_in).unwrap();
+            let db = be.upload(&wb, n_out, n_in).unwrap();
+            let run = || {
+                let mut result = Vec::new();
+                for t in [1, 3, 8] {
+                    let (mut first, mut pair) = (vec![f32::NAN; t * n_out], vec![f32::NAN; t * n_out]);
+                    let mut jobs = [
+                        crate::gpu::RowsJob {
+                            w: wref(&wa),
+                            dev: &da,
+                            up: None,
+                            n_out,
+                            y: &mut first,
+                        },
+                        crate::gpu::RowsJob {
+                            w: wref(&wa),
+                            dev: &da,
+                            up: Some((wref(&wb), &db)),
+                            n_out,
+                            y: &mut pair,
+                        },
+                    ];
+                    assert!(crate::gpu::quant_rows(|| be.matvec_rows(&x[..t * n_in], t, n_in, &mut jobs)));
+                    result.extend(first.into_iter().chain(pair).map(f32::to_bits));
+                }
+                result
+            };
+            let short = run();
+            if fmt == 0 {
+                let specialized = mv_rows(BF16, be.integrated) == 0;
+                assert_eq!(be.bf16_rows.get().is_some(), specialized);
+                assert_eq!(be.gg[&BF16.id()].get().is_none(), specialized);
+                let full = be.gg_kernels(BF16).unwrap();
+                assert_eq!(be.bf16_row_kernels().unwrap().mv, full.mv);
+            } else {
+                let i = fmt - 1;
+                let specialized = be.host_rows && be.sm == (12, 1);
+                let (id, name, defs) = CudaBackend::QUANT_FORMATS[i];
+                assert_eq!(be.quant_rows[i].get().is_some(), specialized);
+                assert_eq!(be.gg[&id].get().is_none(), specialized);
+                let full = be.native_gg_kernels(id, name, defs).unwrap();
+                assert_eq!(be.quant_row_kernels(i).unwrap().mv, full.mv);
             }
-            result
-        };
-        let short = run();
-        let specialized = mv_rows(BF16, be.integrated) == 0;
-        assert_eq!(be.bf16_rows.get().is_some(), specialized);
-        assert_eq!(be.gg[&BF16.id()].get().is_none(), specialized);
-        let full = be.gg_kernels(BF16).unwrap();
-        assert_eq!(be.bf16_row_kernels().unwrap().mv, full.mv);
-        assert_eq!(short, run());
+            assert_eq!(short, run());
+        }
     }
 
     /// `matvec_rows` over GGUF weights (the prompt's LM head, a draft's rows): 1 to 4 rows, a
