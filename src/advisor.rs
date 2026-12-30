@@ -289,7 +289,7 @@ pub struct Model {
     /// more per layer.
     pub moe: bool,
     pub note: &'static str,
-    /// Memory the model keeps, in GB, where it is less than the download (0: the download): a
+    /// Memory the model keeps, in GB, where it differs from the download (0: the download): a
     /// LookAtMyQuant split reads its cold experts and n-gram table from storage as needed.
     pub memory_gb: f64,
     /// Bytes read per decoded token under `--quant q4`, in GB, where they are not `token_gb`
@@ -693,6 +693,13 @@ pub const CATALOG: &[Model] = &[
     Model::new("meta-models/Muse-Glimmer-1.5-30B", Kind::Chat, 30.0, 59.6, GEMMA_L)
         .speed(53.1, 52)
         .note("tested on a DGX Spark: 4-6 tok/s with CUDA (14-15 with draft=auto, 14 with --quant q4), 2.5 on the CPU; on an M3 Ultra 14-18 tok/s with Metal (30-38 with draft=auto, 65 GB resident then), 4-6 on its CPU"),
+    // Ora's text-only checkpoint retains a 0.35 GB packed embedding. Reconstruct the
+    // 26.51B projection weights in the requested precision when loading.
+    Model::new(crate::glimmer::ora::REPO, Kind::Chat, 30.0, 6.635, AGENT)
+        .family("Muse-Glimmer-1.5-30B")
+        .memory(53.37)
+        .speed(53.02, 52)
+        .note("Ora 1.9 bpw, text only. EXL3 projections expand on load to bf16, q8 or q4. The IQ2_XXS token embedding stays packed. Allow extra memory during loading. Use the root checkpoint."),
     // AtomicChat's Uncensored GGUFs of the bf16 release (llama.cpp's conversion, a rank-1
     // refusal-direction edit merged at strength 1.1 into the 105 writers of the residual stream):
     // 20 quants from 7.2 to 29.6 GB, ggml-org's DFlash-2 drafters, a BF16 / F16 projector.
@@ -2054,6 +2061,8 @@ pub enum Runs {
     Cpu,
     /// Larger than 60% of the memory: weights read from storage as they are needed.
     Streamed,
+    /// Outside the memory budget and the loader cannot stream this format.
+    OverBudget,
     /// Fits in memory; where it computes is not looked at (the kinds without a speed estimate:
     /// they use the GPU backend for their matmuls when there is one).
     InMemory,
@@ -2067,6 +2076,7 @@ impl Runs {
             Runs::Gpu => "gpu",
             Runs::Cpu => "cpu",
             Runs::Streamed => "streamed",
+            Runs::OverBudget => "over-budget",
             Runs::InMemory => "memory",
             Runs::CatalogOnly => "catalog-only",
         }
@@ -2168,15 +2178,16 @@ fn variants_of(m: &Model) -> Vec<(String, Format, &'static str, f64, f64)> {
             // Dense models: what is not read per token (embedding tables, vision and audio towers)
             // is counted as stored. Mixture of experts: the experts a token does not route to
             // are quantized like the others, so the whole checkpoint shrinks.
+            let full = if m.memory_gb > 0.0 { m.memory_gb } else { m.download_gb };
             let memory = |ratio: f64| {
                 if m.moe {
-                    m.download_gb * ratio
+                    full * ratio
                 } else {
-                    (m.download_gb - m.token_gb).max(0.0) + m.token_gb * ratio
+                    (full - m.token_gb).max(0.0) + m.token_gb * ratio
                 }
             };
             vec![
-                ("bf16".to_string(), Format::Bf16, "", m.download_gb, m.token_gb),
+                ("bf16".to_string(), Format::Bf16, "", full, m.token_gb),
                 (
                     "--quant q8".to_string(),
                     Format::Q8,
@@ -2222,14 +2233,16 @@ impl Row {
         let mut variants: Vec<Variant> = variants_of(m)
             .into_iter()
             .map(|(label, format, args, memory_gb, token_gb)| {
-                let Some(profile) = format.profile() else {
+                let in_ram = hw.memory_budget_gb().is_none_or(|b| memory_gb <= b);
+                let needs_ram = m.repo == crate::glimmer::ora::REPO && !in_ram;
+                let Some(profile) = format.profile().filter(|_| !needs_ram) else {
                     return Variant {
                         label,
                         format,
                         args,
                         memory_gb,
                         token_gb,
-                        runs: Runs::CatalogOnly,
+                        runs: if needs_ram { Runs::OverBudget } else { Runs::CatalogOnly },
                         tok_s: None,
                         basis: None,
                         recommended: false,
@@ -2238,11 +2251,10 @@ impl Row {
                             decode: Unit::Unavailable,
                             decode_measured: false,
                             streamed: false,
-                            label: "catalog only".into(),
+                            label: if needs_ram { "over memory budget" } else { "catalog only" }.into(),
                         },
                     };
                 };
-                let in_ram = hw.memory_budget_gb().is_none_or(|b| memory_gb <= b);
                 let cpu = speed(
                     token_gb,
                     hw.cpu_rates[profile] * CPU_FIT[profile],
@@ -2290,7 +2302,7 @@ impl Row {
                 }
             })
             .collect();
-        let in_memory = |v: &Variant| v.runs != Runs::Streamed;
+        let in_memory = |v: &Variant| !matches!(v.runs, Runs::Streamed | Runs::OverBudget);
         // (A model that only streams: its smallest variant.)
         let pick = variants
             .iter()
@@ -2307,7 +2319,7 @@ impl Row {
             .or_else(|| variants.iter().enumerate().min_by(|a, b| a.1.memory_gb.total_cmp(&b.1.memory_gb)))
             .map(|(i, _)| i);
         if let Some(i) = pick
-            && variants[i].runs != Runs::CatalogOnly
+            && !matches!(variants[i].runs, Runs::CatalogOnly | Runs::OverBudget)
         {
             variants[i].recommended = true;
         }
@@ -2395,6 +2407,9 @@ pub fn derivative(m: &Model) -> Option<&'static str> {
 /// `GGUF QUANT` for one file of a GGUF repository, the file's name for one file of a
 /// repository, else `safetensors`.
 pub fn packaging(m: &Model) -> String {
+    if m.repo == crate::glimmer::ora::REPO {
+        return "Ora EXL3 1.9 bpw".into();
+    }
     if let Source::Fixed(_, label) = m.source {
         return label.to_string();
     }
@@ -2453,7 +2468,7 @@ pub fn family_picks(rows: &[Row]) -> Vec<bool> {
             }
         };
         let in_memory = |r: &Row| r.recommended().runs != Runs::Streamed;
-        cands.retain(|&i| rows[i].recommended().runs != Runs::CatalogOnly);
+        cands.retain(|&i| !matches!(rows[i].recommended().runs, Runs::CatalogOnly | Runs::OverBudget));
         keep(&mut cands, &|r| derivative(r.model).is_none());
         keep(&mut cands, &|r| r.disk_short_gb.is_none());
         keep(&mut cands, &|r| r.on_disk && in_memory(r));
@@ -3445,12 +3460,8 @@ pub fn render(hw: &Hardware, rows: &[Row], all: bool) -> String {
                 "CAN".into(),
             ]);
         }
-        for (i, v) in r
-            .variants
-            .iter()
-            .filter(|v| all || v.recommended || v.runs == Runs::CatalogOnly)
-            .enumerate()
-        {
+        let show_all = all || !r.variants.iter().any(|v| v.recommended);
+        for (i, v) in r.variants.iter().filter(|v| show_all || v.recommended).enumerate() {
             let disk = match (r.on_disk, r.disk_short_gb) {
                 (true, _) => "on disk".to_string(),
                 (false, Some(short)) => format!("{} ({} short)", gb(r.model.download_gb), gb(short)),
@@ -3671,6 +3682,10 @@ mod tests {
         }
         let same = [
             &[
+                "nvidia/Nemotron-Labs-Cascade-3-30B-A3B",
+                "Jpluethe/Nemotron-Labs-Cascade-3-30B-A3B-GGUF:Q4_K_M",
+            ][..],
+            &[
                 "bartowski/Llama-3.2-1B-Instruct-GGUF:Q4_K_M",
                 "bartowski/Llama-3.2-1B-Instruct-GGUF:Q8_0",
             ][..],
@@ -3679,6 +3694,7 @@ mod tests {
                 "meta-models/Muse-Glimmer-1.5-30B",
                 "meta-models/Muse-Glimmer-1.5-30B-GGUF:Q4_K",
                 "meta-models/Muse-Glimmer-1.5-30B-NVFP4",
+                crate::glimmer::ora::REPO,
                 "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF:Q4_K_M",
             ],
             &[
@@ -3800,6 +3816,22 @@ mod tests {
         assert_eq!(get("AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF:Q4_K_M")["family_pick"], false);
     }
 
+    #[test]
+    fn ora_download_and_resident_weights_are_different_sizes() {
+        let m = lookup(crate::glimmer::ora::REPO).unwrap();
+        assert!(m.can(Cap::Text) && m.can(Cap::Thinking) && m.can(Cap::Tools) && !m.can(Cap::ImageInput));
+        assert_eq!(packaging(m), "Ora EXL3 1.9 bpw");
+        assert!((6.6..6.7).contains(&m.download_gb));
+        assert!((53.0..54.0).contains(&memory_of(m, None)));
+        assert!((29.0..31.0).contains(&memory_of(m, Some("q8"))));
+        assert!((15.0..16.0).contains(&memory_of(m, Some("q4"))));
+        let small = Row::new(m, &hw(16.0, None, 500.0));
+        assert!(small.variants.iter().all(|v| v.runs == Runs::OverBudget && !v.recommended));
+        let mid = Row::new(m, &hw(32.0, None, 500.0));
+        assert_eq!(mid.variants[0].runs, Runs::OverBudget);
+        assert_eq!((mid.recommended().format, mid.recommended().runs), (Format::Q4, Runs::Cpu));
+    }
+
     /// Nemotron-H under `--quant q4` keeps all but its routed experts in q8: the catalog has
     /// its bytes per token as loaded, not the bf16 ones times the 4-bit ratio.
     #[test]
@@ -3852,7 +3884,11 @@ mod tests {
     #[test]
     fn catalog_is_consistent() {
         for m in CATALOG {
-            assert!(m.download_gb > 0.0 && m.token_gb <= m.download_gb * 1.02, "{}", m.repo);
+            assert!(
+                m.download_gb > 0.0 && m.token_gb <= m.download_gb.max(m.memory_gb) * 1.02,
+                "{}",
+                m.repo
+            );
             assert_eq!(m.token_gb > 0.0, m.layers > 0, "{}", m.repo);
             assert!(m.kind == Kind::Chat || m.token_gb == 0.0, "{}", m.repo);
             assert!(!m.caps.is_empty(), "{}", m.repo);
@@ -4167,7 +4203,7 @@ mod tests {
         let rows = survey(&hw(128.0, None, 500.0));
         assert!(rows.iter().all(|r| {
             r.variants.iter().all(|v| match v.runs {
-                Runs::CatalogOnly => v.accel.prefill == Unit::Unavailable && v.accel.decode == Unit::Unavailable,
+                Runs::CatalogOnly | Runs::OverBudget => v.accel.prefill == Unit::Unavailable && v.accel.decode == Unit::Unavailable,
                 _ => v.accel.prefill == Unit::Cpu && v.accel.decode == Unit::Cpu,
             })
         }));

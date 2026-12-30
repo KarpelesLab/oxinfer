@@ -2521,6 +2521,37 @@ mod tests {
     }
 
     #[test]
+    fn ora_glimmer_uses_only_the_root_export() -> Result<()> {
+        let first = "model-00001-of-00002.safetensors";
+        let second = "model-00002-of-00002.safetensors";
+        let index = "model.safetensors.index.json";
+        let listing = listing_of(&[
+            "config.json",
+            "tokenizer.json",
+            first,
+            second,
+            index,
+            "exllamav3/config.json",
+            "exllamav3/model.safetensors",
+        ]);
+        let got = repo_files(
+            crate::glimmer::ora::REPO,
+            &listing,
+            &mut |f| {
+                assert_eq!(f, index);
+                Ok(serde_json::to_vec(&serde_json::json!({"weight_map":{"a":first,"b":second}}))?)
+            },
+            None,
+        )?;
+        // The metadata callback has already read the index.
+        for file in ["config.json", "tokenizer.json", first, second] {
+            assert!(got.iter().any(|name| name == file), "{got:?}");
+        }
+        assert!(!got.iter().any(|name| name.starts_with("exllamav3/")));
+        Ok(())
+    }
+
+    #[test]
     fn hunyuan_world_auxiliary_checkpoints() -> Result<()> {
         use crate::hunyuan_world::{moge, segment};
         let plan = |id, files: &[&str]| repo_files(id, &listing_of(files), &mut |n| bail!("{n}: not to be read"), None);

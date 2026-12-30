@@ -69,6 +69,10 @@ impl GlimmerVisionConfig {
         {
             return Ok(None);
         }
+        // Ora retains the multimodal configuration, but ships only the text weights.
+        if crate::glimmer::ora::is_ora(&raw) {
+            return Ok(None);
+        }
         let Some(v) = raw.get("vision_config").filter(|v| v.is_object()) else {
             return Ok(None);
         };

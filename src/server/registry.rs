@@ -835,6 +835,9 @@ impl Registry {
     /// GGUF model in several files is counted (the load's own estimate reads the first).
     pub fn size_on_disk(&self, spec: &ModelSpec) -> Option<u64> {
         let path = local_path(&spec.source, self.cache_dir.as_deref())?;
+        if spec.source.eq_ignore_ascii_case(crate::glimmer::ora::REPO) || ora_glimmer(&path) {
+            return Some(disk_bytes(&path, 0));
+        }
         let est = estimate(spec, self.cache_dir.as_deref());
         Some(if crate::gguf::is_gguf(&path) {
             est.max(crate::safetensors::checkpoint_bytes(&path))
@@ -2369,7 +2372,18 @@ fn estimate(spec: &ModelSpec, cache_dir: Option<&Path>) -> u64 {
             + base.as_ref().map_or(0, |dir| disk_bytes(&dir.join("text_encoder"), 0))
             + part("vae", "vae", None);
     }
+    // Ora's file size measures the trellises. Admission must budget for
+    // the reconstructed projections, including for a renamed directory.
+    if (spec.source.eq_ignore_ascii_case(crate::glimmer::ora::REPO) || found.as_ref().is_some_and(|dir| ora_glimmer(dir)))
+        && let Some(m) = crate::advisor::lookup(crate::glimmer::ora::REPO)
+    {
+        return (crate::advisor::memory_of(m, spec.option("quant")) * 1e9) as u64;
+    }
     found.map_or(0, |path| weight_bytes(&path, spec.option("quant")))
+}
+
+fn ora_glimmer(dir: &Path) -> bool {
+    dir.join("model.safetensors.index.json").is_file() && crate::glimmer::ora::is_checkpoint(dir)
 }
 
 fn weight_bytes(path: &Path, quant: Option<&str>) -> u64 {
@@ -2529,6 +2543,21 @@ mod tests {
             entry.unloaded();
             assert!(!entry.may_hold_device_weights());
         }
+    }
+
+    #[test]
+    fn ora_estimate_counts_expanded_projections_even_for_local_paths() {
+        let root = crate::testdir::TestDir::new("server-ora-estimate");
+        let by_name = ModelSpec::parse(&format!("chat={}", crate::glimmer::ora::REPO)).unwrap();
+        assert!((53_000_000_000..54_000_000_000).contains(&estimate(&by_name, Some(&root))));
+        std::fs::write(root.join("model.safetensors.index.json"), "{}").unwrap();
+        std::fs::write(
+            root.join("config.json"),
+            r#"{"model_type":"muse_glimmer","quantization_config":{"quant_method":"ora"}}"#,
+        )
+        .unwrap();
+        let local = ModelSpec::parse(&format!("chat={},quant=q4", root.display())).unwrap();
+        assert!((15_000_000_000..16_000_000_000).contains(&estimate(&local, None)));
     }
 
     #[test]

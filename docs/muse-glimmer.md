@@ -23,6 +23,33 @@ oxinfer --model meta-models/Muse-Glimmer-1.5-30B-GGUF:Q4_K --image photo.jpg -p 
 oxinfer serve --model glimmer=meta-models/Muse-Glimmer-1.5-30B-NVFP4,draft=auto
 ```
 
+## Ora 1.9 bpw
+
+[`oracomputing/Muse-Glimmer-1.5-30B-Ora-1.9bpw-OR`](https://huggingface.co/oracomputing/Muse-Glimmer-1.5-30B-Ora-1.9bpw-OR)
+is a **text-only** edition with reasoning and tool support. It has no vision encoder.
+The model ID selects the two safetensors shards in the repository root and skips the
+separate `exllamav3/` export. A local folder with the root files works too.
+
+```sh
+oxinfer --model oracomputing/Muse-Glimmer-1.5-30B-Ora-1.9bpw-OR --quant q4 -p "What is the capital of France?"
+oxinfer serve --model ora=oracomputing/Muse-Glimmer-1.5-30B-Ora-1.9bpw-OR,quant=q8
+```
+
+The download is **6.6 GB**. Allow more memory for inference. During loading, oxinfer
+reconstructs the mixed-rate EXL3 projections one matrix at a time and keeps the token
+embedding in its packed `HAD128_IQ2_XXS` form.
+
+| Load option | Approximate memory for weights |
+|---|---:|
+| Default (bf16) | 53.4 GB |
+| `--quant q8` | 30.3 GB |
+| `--quant q4` | 15.3 GB |
+
+Allow extra space for temporary matrices during loading, the KV cache, working buffers
+and any GPU copies. The q8 and q4 options quantize the reconstructed weights again,
+which can change the output. The loader maps the source files automatically. It cannot
+stream the reconstructed projections from those files or export them with `--save-quantized`.
+
 ## The model
 
 The decoder (`glimmer.rs`) is Gemma 3's layer with a few changes, and runs as a variant of the

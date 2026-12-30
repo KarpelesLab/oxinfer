@@ -3374,7 +3374,15 @@ impl<'a> Model<'a> {
         let p = cfg.hidden_size_per_layer_input;
 
         // A streamed linear weight: borrowed bf16 or quantized on load.
-        let lin_with = |name: &str, n_out: usize, n_in: usize, q: Quant| load_lin(files, &format!("{prefix}{name}"), n_out, n_in, q);
+        let ora = cfg.glimmer && files.has(crate::glimmer::ora::SIGNS);
+        let project = |name: &str, n_out, n_in, q| {
+            if ora {
+                crate::glimmer::ora::linear(files, name, n_out, n_in, q)
+            } else {
+                load_lin(files, name, n_out, n_in, q)
+            }
+        };
+        let lin_with = |name: &str, n_out: usize, n_in: usize, q: Quant| project(&format!("{prefix}{name}"), n_out, n_in, q);
         let lin = |name: &str, n_out: usize, n_in: usize| lin_with(name, n_out, n_in, quant);
         // The PLE projection feeds every layer directly: keep it at Q8 under Q4. The LM head follows
         // OXINFER_HEAD_Q8=1 (Q8) or defaults to the model precision.
@@ -3386,11 +3394,16 @@ impl<'a> Model<'a> {
         };
 
         // Tied: lookups and the LM head read the same tensor (one copy in a pre-quantized file).
-        let embed = Table::load(files, &format!("{prefix}embed_tokens.weight"), cfg.vocab_size, h, head_quant)?;
+        let embed_name = format!("{prefix}embed_tokens.weight");
+        let embed = if ora {
+            crate::glimmer::ora::embedding(files, &embed_name, cfg.vocab_size, h)?
+        } else {
+            Table::load(files, &embed_name, cfg.vocab_size, h, head_quant)?
+        };
         // (Muse Glimmer: a head of its own, beside the model; a Gemma 3 GGUF file may carry
         // one, `output.weight`.)
         let head = if cfg.glimmer || (cfg.gemma3_gguf && files.has("lm_head.weight")) {
-            load_lin(files, "lm_head.weight", cfg.vocab_size, h, head_quant)?
+            project("lm_head.weight", cfg.vocab_size, h, head_quant)?
         } else {
             lin_with("embed_tokens.weight", cfg.vocab_size, h, head_quant)?
         };

@@ -3032,11 +3032,14 @@ impl Engine {
         let model_type = config::model_type(&dir)?;
         // (Each family's parser checks its config too; this covers those that read sizes from
         // config.json on their own.)
-        if let Ok(b) = crate::fsx::read(&dir.join("config.json"))
+        let ora = if let Ok(b) = crate::fsx::read(&dir.join("config.json"))
             && let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&b)
         {
             config::check_sizes(&raw).with_context(|| dir.join("config.json").display().to_string())?;
-        }
+            crate::glimmer::ora::is_ora(&raw)
+        } else {
+            false
+        };
         let family = match model_type.as_str() {
             "gemma4" | "gemma4_text" | "gemma4_unified" | "gemma4_unified_text" => Family::Gemma4,
             "gemma3" | "gemma3_text" => Family::Gemma3,
@@ -3185,6 +3188,11 @@ impl Engine {
         // on the app's budget as Qwen and Gemma do, Inkling-2 counting its caches and activations
         // (`inkling::runtime_bytes`) beside the weights.
         let device_mem = crate::stream::DeviceMemory::detect().limited(opts.memory_limit);
+        // Ora expands into owned matrices. Their backing storage cannot be
+        // streamed from the original trellises. Map those only for loading.
+        if ora {
+            crate::glimmer::ora::check_load(&device_mem, opts.quant, opts.effective_stream(None).is_some())?;
+        }
         let ckpt_bytes = crate::safetensors::checkpoint_bytes(&dir);
         let runtime = match family {
             Family::Inkling2 => {
@@ -3227,6 +3235,7 @@ impl Engine {
         } else if too_big {
             Some(crate::mistral4::default_stream())
         } else if !exp
+            && !ora
             && matches!(
                 family,
                 Family::Qwen | Family::Llama | Family::Gemma4 | Family::Gemma3 | Family::Glimmer
@@ -3246,6 +3255,7 @@ impl Engine {
         // (Amazon Ergo's experts are read in place, never copied: always mapped. So is a
         // Mistral 5 release, whose MXFP4 experts are read in place too.)
         let mmap = opts.mmap
+            || ora
             || stream.is_some()
             || too_big
             || exp

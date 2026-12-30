@@ -6098,9 +6098,17 @@ fn auto_stream(args: &mut Args) {
 
 fn run_gemma(mut args: Args) -> Result<()> {
     let t0 = Instant::now();
-    args.mmap |= args.save_quantized.is_some();
-    auto_stream(&mut args);
     let cfg = config::TextConfig::load(&args.model)?;
+    if cfg.glimmer && oxinfer::glimmer::ora::is_checkpoint(&args.model) {
+        if args.save_quantized.is_some() {
+            bail!("--save-quantized does not convert Ora trellises");
+        }
+        oxinfer::glimmer::ora::check_load(&device_memory(&args), args.quant, args.stream)?;
+        args.mmap = true;
+    } else {
+        args.mmap |= args.save_quantized.is_some();
+        auto_stream(&mut args);
+    }
     let eos = config::load_eos_ids(&args.model);
     let files = safetensors::ModelFiles::open(&args.model, !args.mmap)?;
     if cfg.glimmer

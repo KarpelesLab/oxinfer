@@ -1450,6 +1450,10 @@ impl ModelFiles {
             interleaved: Mutex::new(Default::default()),
             lamq: None,
         };
+        if files.has(crate::glimmer::ora::SIGNS) {
+            let cfg = serde_json::from_slice(&crate::fsx::read(&dir.join("config.json"))?)?;
+            crate::glimmer::ora::validate(&cfg)?;
+        }
         if let Some(version) = files.metadata("oxinfer_qwen4_mlx")
             && (version != "1" || !files.is_mlx() || files.metadata("oxinfer_quant") != Some("bf16"))
         {
@@ -2353,6 +2357,9 @@ impl ModelFiles {
     #[allow(clippy::type_complexity)]
     pub fn write_quantized(&self, dir: &Path, metadata: &[(&str, &str)]) -> Result<Vec<(PathBuf, u64)>> {
         use crate::quant::QBLOCK;
+        if self.has(crate::glimmer::ora::SIGNS) {
+            bail!("--save-quantized does not convert Ora trellises");
+        }
         if self.metadata("format") == Some("gguf") {
             bail!("--save-quantized does not convert GGUF files; load them directly instead");
         }

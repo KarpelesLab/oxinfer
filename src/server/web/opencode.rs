@@ -104,7 +104,7 @@ fn vision_files(path: &Path, mmproj: &crate::pixtral::Mmproj) -> bool {
     std::fs::read(dir.join("config.json"))
         .ok()
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .is_some_and(|v| v.get("vision_config").is_some_and(|c| !c.is_null()))
+        .is_some_and(|v| !crate::glimmer::ora::is_ora(&v) && v.get("vision_config").is_some_and(|c| !c.is_null()))
 }
 
 /// What model `s` can do, for its opencode entry. The one place the entry's capabilities come

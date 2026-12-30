@@ -27,6 +27,9 @@
 //! The reference this was written from is transformers' `modeling_muse_glimmer.py`;
 //! `tools/ref_glimmer.py` is an independent numpy implementation the tests compare with.
 
+#[path = "glimmer_ora.rs"]
+pub mod ora;
+
 #[doc(hidden)]
 #[path = "glimmer_tiny.rs"]
 pub mod tiny;
