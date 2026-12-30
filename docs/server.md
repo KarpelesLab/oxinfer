@@ -3050,7 +3050,7 @@ The supported schema subset is the one of OpenAI's strict structured outputs:
 |---|---|
 | `type` | `object`, `array`, `string`, `number`, `integer`, `boolean`, `null`, or a list of them |
 | `properties`, `required`, `additionalProperties` | keys are written in the schema's order; properties that are not required may be left out; `additionalProperties: false` (also assumed next to `properties`); an object without `properties` takes any keys, with values of `additionalProperties` when that is a schema |
-| `items`, `minItems`, `maxItems` | bounds up to 10 000 |
+| `prefixItems`, `items`, `minItems`, `maxItems` | positional schemas followed by a shared item schema. Bounds and prefix length up to 10 000. |
 | `minLength`, `maxLength` | string length in decoded Unicode code points, with bounds from 0 to 10 000 |
 | `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum` | integer bounds of up to 15 digits on an explicit `integer` type, including unions with nonnumeric types |
 | `enum`, `const` | any JSON values satisfying the other constraints on the same schema node. If none qualify the request returns 400. |
@@ -3059,7 +3059,7 @@ The supported schema subset is the one of OpenAI's strict structured outputs:
 | `title`, `description`, `default`, `examples`, `format`, `$schema`, `$id`, `$comment`, `deprecated`, `readOnly`, `writeOnly` | constrain nothing (string formats are not enforced) |
 
 Anything else (`pattern`, `multipleOf`, `oneOf`, `allOf`, `not`,
-`prefixItems`, `patternProperties`, `additionalProperties` next to `properties`, remote `$ref`,
+`patternProperties`, `additionalProperties` next to `properties`, remote `$ref`,
 a reference cycle that never reaches a value, ...) is a 400 naming the keyword and where it is
 (`#/properties/n: schema keyword "multipleOf" is not supported`): a schema is never partly applied.
 The root may be any type. Whitespace between JSON tokens is none, one space, or a newline and
@@ -3073,6 +3073,13 @@ each count as one character. Combining marks count separately. For
 example, `{"type":"string","minLength":1,"maxLength":1}` accepts `"🚀"`
 and `"\uD83D\uDE80"` and rejects `"e\u0301"`. The same checks apply to
 strings in tool arguments and to `enum` and `const` values.
+
+Use `prefixItems` for tuples. For example,
+`{"type":"array","prefixItems":[{"type":"string"},{"type":"integer"}],"minItems":2,"items":false}`
+accepts `["Paris",42]`. Without `minItems`, shorter arrays including
+`[]` also qualify. Each entry of `prefixItems` describes one position.
+An `items` schema applies to all remaining positions. Set it to `false`
+to end the array at or before the last listed position.
 
 For example, `{"type":"integer","minimum":1,"exclusiveMaximum":101}`
 accepts integers from 1 through 100. Bounds constrain generated digits

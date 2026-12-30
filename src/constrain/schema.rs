@@ -5,7 +5,7 @@
 //! Supported: `type` (a name or a list of names: `object`, `array`, `string`, `number`,
 //! `integer`, `boolean`, `null`), `properties` with `required` (properties that are not required
 //! may be left out) and `additionalProperties` (`false`, or absent next to `properties`: only
-//! the declared keys; `true` or a schema without `properties`: any keys), `items`, `minItems`,
+//! the declared keys; `true` or a schema without `properties`: any keys), `prefixItems`, `items`, `minItems`,
 //! `maxItems`, `minLength`, `maxLength`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`
 //! (integer bounds), `enum`, `const`, `anyOf`, `$ref` to `#`, `#/$defs/...` or any other place of the
 //! document (recursion included), and the annotations (`title`, `description`, `default`,
@@ -54,6 +54,7 @@ const KEYWORDS: &[&str] = &[
     "properties",
     "required",
     "additionalProperties",
+    "prefixItems",
     "items",
     "minItems",
     "maxItems",
@@ -462,7 +463,7 @@ impl<'a> Compiler<'a> {
     pub fn any(&mut self) -> RuleId {
         self.prim("value", |c, r| {
             let (s, n) = (c.string(), c.number());
-            let (o, a) = (c.map_object(r), c.array(r, 0, None));
+            let (o, a) = (c.map_object(r), c.array(&[], r, 0, None));
             for x in [o, a, s, n] {
                 c.g.add_alt(r, vec![Sym::Rule(x)]);
             }
@@ -506,8 +507,9 @@ impl<'a> Compiler<'a> {
         self.g.rule(vec![empty, full])
     }
 
-    /// An array of `min` to `max` items of rule `item`.
-    pub fn array(&mut self, item: RuleId, min: usize, max: Option<usize>) -> RuleId {
+    /// The first positions of an array have their own rules. Later
+    /// positions share the rule for `items`. Both bounds count the whole array.
+    fn array(&mut self, prefix: &[RuleId], item: RuleId, min: usize, max: Option<usize>) -> RuleId {
         let ws = self.ws();
         let (open, close, comma) = (self.g.byte(b'['), self.g.byte(b']'), self.g.byte(b','));
         let mut alts = Vec::new();
@@ -521,10 +523,25 @@ impl<'a> Compiler<'a> {
             let mut next = vec![comma];
             next.extend(ws.clone());
             next.push(Sym::Rule(item));
+            let n = prefix.len().max(1);
+            let mut rest = self.g.repeat(next, min.saturating_sub(n), max.map(|m| m - n));
+            // An optional position can end the array but cannot be skipped
+            // in favor of a later position. Share the suffix across lengths.
+            for i in (1..prefix.len()).rev() {
+                let mut more = vec![comma];
+                more.extend(ws.clone());
+                more.push(Sym::Rule(prefix[i]));
+                more.extend(rest);
+                let mut choices = vec![more];
+                if i >= min {
+                    choices.push(vec![]);
+                }
+                rest = vec![Sym::Rule(self.g.rule(choices))];
+            }
             let mut full = vec![open];
             full.extend(ws.clone());
-            full.push(Sym::Rule(item));
-            full.extend(self.g.repeat(next, min.saturating_sub(1), max.map(|m| m - 1)));
+            full.push(Sym::Rule(prefix.first().copied().unwrap_or(item)));
+            full.extend(rest);
             full.extend(ws);
             full.push(close);
             alts.push(full);
@@ -656,7 +673,7 @@ impl<'a> Compiler<'a> {
             {
                 Some(vec!["object"])
             }
-            None if ["items", "minItems", "maxItems"].iter().any(|k| o.contains_key(*k)) => Some(vec!["array"]),
+            None if ["items", "prefixItems", "minItems", "maxItems"].iter().any(|k| o.contains_key(*k)) => Some(vec!["array"]),
             None if o.contains_key("minLength") || o.contains_key("maxLength") => Some(vec!["string"]),
             None => None,
         })
@@ -708,11 +725,12 @@ impl<'a> Compiler<'a> {
             if a.len() < min || max.is_some_and(|m| a.len() > m) {
                 return Ok(false);
             }
-            if let Some(item) = o.get("items") {
-                for x in a {
-                    if !self.accepts(item, x, path, 0)? {
-                        return Ok(false);
-                    }
+            let prefix = Self::prefix_items(o, path)?;
+            for (i, x) in a.iter().enumerate() {
+                if let Some(item) = prefix.get(i).or_else(|| o.get("items"))
+                    && (item == &Value::Bool(false) || !self.accepts(item, x, path, 0)?)
+                {
+                    return Ok(false);
                 }
             }
         }
@@ -835,13 +853,42 @@ impl<'a> Compiler<'a> {
         Ok((min, max))
     }
 
+    fn prefix_items<'v>(o: &'v Map<String, Value>, path: &str) -> Result<&'v [Value]> {
+        match o.get("prefixItems") {
+            None => Ok(&[]),
+            Some(Value::Array(a)) if !a.is_empty() && a.len() <= MAX_COUNT as usize => Ok(a),
+            _ => bail!("{path}: prefixItems must be an array of 1 to {MAX_COUNT} schemas"),
+        }
+    }
+
     fn array_of(&mut self, o: &Map<String, Value>, path: &str) -> Result<RuleId> {
-        let (min, max) = Self::bounds(o, path, "minItems", "maxItems")?;
+        let (min, mut max) = Self::bounds(o, path, "minItems", "maxItems")?;
+        let mut prefix = Vec::new();
+        let items = Self::prefix_items(o, path)?;
+        for (i, schema) in items.iter().enumerate() {
+            // A false schema forbids this position and every later one.
+            // Still validate all schemas, even past a length limit.
+            if schema == &Value::Bool(false) {
+                max = Some(i.min(max.unwrap_or(i)));
+            } else {
+                let r = self.node(schema, &format!("{path}/prefixItems/{i}"))?;
+                if max.is_none_or(|m| i < m) {
+                    prefix.push(r);
+                }
+            }
+        }
         let item = match o.get("items") {
+            Some(Value::Bool(false)) => {
+                max = Some(prefix.len());
+                self.any()
+            }
             Some(s) => self.node(s, &format!("{path}/items"))?,
             None => self.any(),
         };
-        Ok(self.array(item, min, max))
+        if max.is_some_and(|m| m < min) {
+            bail!("{path}: minItems requires a forbidden array position");
+        }
+        Ok(self.array(&prefix, item, min, max))
     }
 
     /// The declared properties of an object schema, in order, with whether each is required;
@@ -1279,6 +1326,50 @@ mod tests {
             &["[]", "[1,2]"],
         );
         check_sets(json!({"items": {"type": "boolean"}}), &["[true,false]"], &["[1]", "{}"]);
+    }
+
+    #[test]
+    fn tuple_positions_and_additional_items() {
+        check_sets(
+            json!({"prefixItems":[{"type":"integer"},{"const":"x"},{"type":"null"}],"items":false}),
+            &["[]", "[1]", "[ 1, \"x\" ]", "[-1,\"x\",null]"],
+            &["null", "[null]", "[1,null]", "[1,\"x\",0]", "[1,\"x\",null,false]", "[1,]"],
+        );
+        check_sets(
+            json!({"type":["array","null"],"prefixItems":[{"$ref":"#/$defs/n"},true],"items":{"type":"boolean"},"minItems":3,"maxItems":4,"$defs":{"n":{"type":"integer","minimum":1}}}),
+            &["null", "[1,{},true]", "[9,[],true,false]"],
+            &["[]", "[1]", "[2,false]", "[0,{},true]", "[2,false,0]", "[1,{},true,false,true]"],
+        );
+        check_sets(
+            json!({"prefixItems":[{"type":"number"},{"type":"string"}],"maxItems":1}),
+            &["[]", "[0.5]"],
+            &["[false]", "[0,\"s\"]"],
+        );
+        check_sets(json!({"items":false}), &["[]"], &["[0]"]);
+        check_sets(
+            json!({"prefixItems":[{"const":true},false,{}],"items":true}),
+            &["[]", "[true]"],
+            &["[false]", "[true,null]"],
+        );
+        check_sets(
+            json!({"prefixItems":[{"const":true}],"items":{"type":"integer"}}),
+            &["[]", "[true]", "[true,0,-1,2]"],
+            &["[0]", "[true,false]"],
+        );
+        check_sets(
+            json!({"enum":[[],[0],[1],[1,true],[1,false],[1,true,2]],"minItems":1,"prefixItems":[{"const":1},{"const":true}],"items":false}),
+            &["[1]", "[1,true]"],
+            &["[]", "[0]", "[1,false]", "[1,true,2]"],
+        );
+        for schema in [
+            json!({"prefixItems":"number"}),
+            json!({"prefixItems":[{}],"items":false,"minItems":2}),
+            json!({"prefixItems":[false],"minItems":1}),
+            json!({"maxItems":0,"prefixItems":[{"unknown":1}]}),
+            json!({"items":false,"const":[1]}),
+        ] {
+            assert!(check(&schema).is_err(), "{schema}");
+        }
     }
 
     #[test]
