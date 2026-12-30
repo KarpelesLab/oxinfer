@@ -1739,6 +1739,7 @@ type Layout = fn(names: &[&str]) -> Option<Vec<String>>;
 /// member's) and a load from the command line take the same files. A family whose loader calls
 /// [`resolve_files`] with names of its own belongs here.
 const LAYOUTS: &[Layout] = &[
+    crate::hunyuan_world::repo_files,
     crate::lamq::repo_files,
     crate::voice_isolator::repo_files,
     crate::ocria::repo_files,
