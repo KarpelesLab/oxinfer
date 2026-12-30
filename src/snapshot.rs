@@ -547,6 +547,10 @@ impl SnapReader {
     pub fn f32s(&mut self, name: &str, count: usize) -> Result<Vec<f32>> {
         self.take(name, Kind::F32, Some(count as u64), 0)
     }
+    /// A cache with a row of `width` floats per position.
+    pub(crate) fn rows(&mut self, name: &str, pos: usize, width: usize) -> Result<Vec<f32>> {
+        self.f32s(name, pos.checked_mul(width).context("snapshot: cache row count overflow")?)
+    }
     /// The next section into `out` (exactly its length).
     pub fn f32s_into(&mut self, name: &str, out: &mut [f32]) -> Result<()> {
         self.check(self.next, name, Kind::F32, Some(out.len() as u64), 0)?;
@@ -608,6 +612,24 @@ fn kv_precision((half, full, q8): (usize, usize, usize)) -> Option<&'static str>
         (0, 0, _) => Some("q8"),
         _ => Some("mixed"),
     }
+}
+
+/// For decoders whose only per-layer state is a full key and value cache.
+/// Sliding attention also retains the older rows to support arbitrary cuts.
+pub(crate) fn write_kv_layers<W: Write>(w: &mut SnapWriter<W>, name: &str, pos: usize, layers: &[crate::model::LayerCache]) -> Result<()> {
+    w.u64s(&format!("{name}.pos"), &[pos as u64])?;
+    for (l, c) in layers.iter().enumerate() {
+        write_kv(w, &format!("{name}.kv.{l}"), c)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn read_kv_layers(r: &mut SnapReader, name: &str, layers: &mut [crate::model::LayerCache]) -> Result<usize> {
+    let pos = usize::try_from(r.u64s_exact(&format!("{name}.pos"), 1)?[0])?;
+    for (l, c) in layers.iter_mut().enumerate() {
+        read_kv(r, &format!("{name}.kv.{l}"), c, pos)?;
+    }
+    Ok(pos)
 }
 
 /// Writes a KV cache as the sections `name.k` and `name.v` (its `len` positions, f32), or for a

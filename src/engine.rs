@@ -399,7 +399,7 @@ pub struct EngineOptions {
     /// DSpark / MTP drafts, Inkling-2 and DeepSeek V4 / V4.1, with or without their drafts (CPU
     /// and Metal), Nemotron-H, Mistral 5, GLM-5.3, GLM-5.3-Flash and GLM-5.4 (with the MTP layer or a
     /// DFlash-2 draft; not a split model);
-    /// not Mistral Large 4, Core ML, nor the Gemma 4 assistant drafter's state (none:
+    /// Ripple, Ergo, Mistral Large 4 (with or without DSpark). Not Core ML, nor the Gemma 4 assistant drafter's state (none:
     /// it keeps no cache). Chats with [`EngineOptions::interventions`] bypass this cache.
     pub prompt_cache: Option<PathBuf>,
     /// Dense Qwen-path models (Qwen3, Qwen3.5 / 3.6 / 3.8, Llama), GLM-5.3 and GLM-5.3-Flash:
@@ -1805,6 +1805,10 @@ impl Lm {
             Lm::Inkling2 { sess, .. } => sess.write_state(w),
             Lm::DeepSeek4 { sess, .. } => sess.write_state(w),
             Lm::Nemotron { sess, .. } => sess.write_state(w),
+            Lm::Ripple { sess, .. } => sess.write_state(w),
+            Lm::Ergo { sess, .. } => sess.write_state(w),
+            Lm::Mistral4 { sess, .. } => sess.write_state(w),
+            Lm::Mistral4Dspark { dec } => dec.write_state(w),
             Lm::Mistral5 { sess, .. } => sess.write_state(w),
             Lm::Inkling2Dspark { dec } => dec.write_state(w),
             Lm::DeepSeek4Dspark { dec } => dec.write_state(w),
@@ -1825,6 +1829,10 @@ impl Lm {
             Lm::Inkling2 { sess, .. } => sess.read_state(r),
             Lm::DeepSeek4 { sess, .. } => sess.read_state(r),
             Lm::Nemotron { sess, .. } => sess.read_state(r),
+            Lm::Ripple { sess, .. } => sess.read_state(r),
+            Lm::Ergo { sess, .. } => sess.read_state(r),
+            Lm::Mistral4 { sess, .. } => sess.read_state(r),
+            Lm::Mistral4Dspark { dec } => dec.read_state(r),
             Lm::Mistral5 { sess, .. } => sess.read_state(r),
             Lm::Inkling2Dspark { dec } => dec.read_state(r),
             Lm::DeepSeek4Dspark { dec } => dec.read_state(r),
@@ -1837,6 +1845,7 @@ impl Lm {
     fn snapshots(&self) -> bool {
         match self {
             Lm::Gemma { .. } | Lm::GemmaDspark { .. } => true,
+            Lm::Ripple { .. } | Lm::Ergo { .. } | Lm::Mistral4 { .. } | Lm::Mistral4Dspark { .. } => true,
             Lm::Qwen { sess, .. } => sess.split.is_none(),
             Lm::QwenMtp { .. } => true,
             Lm::QwenDspark { .. } => true,
@@ -10158,8 +10167,16 @@ mod tests {
     /// Load a generated reply over a session with different states and checkpoints.
     /// Its next raw turn must also feed the pending token of the saved reply.
     #[test]
-    fn recurrent_session_snapshots_resume_after_generation() {
-        for name in ["nemotron", "nemotron-cascade3", "qwen4", "qwen4-mtp", "qwen4-loop"] {
+    fn session_snapshots_resume_after_generation() {
+        for name in [
+            "nemotron",
+            "nemotron-cascade3",
+            "qwen4",
+            "qwen4-mtp",
+            "qwen4-loop",
+            "mistral",
+            "ripple",
+        ] {
             let dir = crate::testdir::path(&format!("resume-{name}"));
             write_reuse_model(name, &dir);
             let path = dir.join("generated.oxsnap");
@@ -11650,6 +11667,8 @@ mod tests {
             "nemotron-cascade3",
             "qwen4",
             "qwen4-mtp",
+            "mistral",
+            "ripple",
             "qwen4-loop",
         ] {
             let dir = crate::testdir::path(&format!("reuse-pc-{name}"));

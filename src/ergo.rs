@@ -403,6 +403,17 @@ pub struct ErgoSession {
     pub pos: usize,
 }
 
+impl crate::snapshot::SessionState for ErgoSession {
+    fn write_state<W: std::io::Write>(&self, w: &mut crate::snapshot::SnapWriter<W>) -> Result<()> {
+        crate::snapshot::write_kv_layers(w, "ergo", self.pos, &self.caches)
+    }
+
+    fn read_state(&mut self, r: &mut crate::snapshot::SnapReader) -> Result<()> {
+        self.pos = crate::snapshot::read_kv_layers(r, "ergo", &mut self.caches)?;
+        Ok(())
+    }
+}
+
 pub struct ErgoModel<'a> {
     pub cfg: ErgoConfig,
     embed: Embed<'a>,
@@ -1149,6 +1160,28 @@ mod tests {
         let d = logits.iter().zip(&WANT).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
         assert!(d < 2e-4, "logits differ from the reference by {d}");
         assert_eq!(greedy, GREEDY);
+    }
+
+    #[test]
+    fn snapshot_preserves_global_and_windowed_keys() {
+        use crate::snapshot::{SessionState, SnapReader, SnapWriter};
+        let c = ErgoConfig::from_json(tiny_json(true, None)).unwrap();
+        let files = tiny_files("snapshot", &c, true);
+        let m = ErgoModel::load(c, &files, Quant::Bf16).unwrap();
+        let mut a = m.new_session();
+        m.forward(&mut a, &prompt(64, 23));
+        let mut w = SnapWriter::new(Vec::new()).unwrap();
+        a.write_state(&mut w).unwrap();
+        let (bytes, _) = w.finish(serde_json::json!({})).unwrap();
+        let mut r = SnapReader::from_bytes(bytes.into()).unwrap();
+        let mut b = m.new_session();
+        b.read_state(&mut r).unwrap();
+        r.finish().unwrap();
+        for pos in [23, 11, 1] {
+            m.truncate(&mut a, pos);
+            m.truncate(&mut b, pos);
+            assert_eq!(m.forward(&mut a, &[7, 22]), m.forward(&mut b, &[7, 22]));
+        }
     }
 
     /// Passes of any size give the logits of one pass (the window, the positions and the

@@ -180,6 +180,17 @@ pub struct RippleSession {
     pub iv: crate::intervene::State,
 }
 
+impl crate::snapshot::SessionState for RippleSession {
+    fn write_state<W: std::io::Write>(&self, w: &mut crate::snapshot::SnapWriter<W>) -> Result<()> {
+        crate::snapshot::write_kv_layers(w, "ripple", self.pos, &self.caches)
+    }
+
+    fn read_state(&mut self, r: &mut crate::snapshot::SnapReader) -> Result<()> {
+        self.pos = crate::snapshot::read_kv_layers(r, "ripple", &mut self.caches)?;
+        Ok(())
+    }
+}
+
 pub struct RippleModel<'a> {
     pub cfg: RippleConfig,
     pub quant: Quant,

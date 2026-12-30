@@ -306,6 +306,40 @@ impl Mistral4Session {
     }
 }
 
+/// Shared attention layers read the cache of their source. Save that cache
+/// only once, along with the keys of every layer with its own indexer.
+impl crate::snapshot::SessionState for Mistral4Session {
+    fn write_state<W: std::io::Write>(&self, w: &mut crate::snapshot::SnapWriter<W>) -> Result<()> {
+        w.u64s("mistral4.pos", &[self.pos as u64])?;
+        for (l, kv) in self.kv.iter().enumerate() {
+            if let Some(c) = kv {
+                w.f32s(&format!("mistral4.c.{l}"), &c.c)?;
+                w.f32s(&format!("mistral4.r.{l}"), &c.r)?;
+            }
+            if let Some(keys) = &self.idx[l] {
+                w.f32s(&format!("mistral4.idx.{l}"), keys)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn read_state(&mut self, r: &mut crate::snapshot::SnapReader) -> Result<()> {
+        let pos = usize::try_from(r.u64s_exact("mistral4.pos", 1)?[0])?;
+        for (l, kv) in self.kv.iter_mut().enumerate() {
+            if let Some(c) = kv {
+                c.c = r.rows(&format!("mistral4.c.{l}"), pos, c.lat)?;
+                c.r = r.rows(&format!("mistral4.r.{l}"), pos, c.dr)?;
+                c.len = pos;
+            }
+            if let Some(keys) = &mut self.idx[l] {
+                *keys = r.rows(&format!("mistral4.idx.{l}"), pos, self.idx_dim)?;
+            }
+        }
+        self.pos = pos;
+        Ok(())
+    }
+}
+
 /// The keys each query of a pass attends to: None = every earlier key (causal), or the sorted
 /// positions the indexer chose.
 type Selection = Vec<Option<Vec<u32>>>;
