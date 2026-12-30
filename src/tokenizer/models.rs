@@ -371,6 +371,8 @@ pub struct Bpe {
     o: BpeOptions,
     /// `<0xXX>` byte tokens (byte fallback).
     bytes: Box<[Option<u32>; 256]>,
+    /// Character ids through U+0143, the end of the ByteLevel alphabet.
+    letters: Box<[Option<u32>; 324]>,
 }
 
 impl Bpe {
@@ -399,12 +401,59 @@ impl Bpe {
         for (b, slot) in bytes.iter_mut().enumerate() {
             *slot = vocab.id(&format!("<0x{b:02X}>"));
         }
+        let letters = Box::new(std::array::from_fn(|i| {
+            vocab.id(char::from_u32(i as u32).unwrap().encode_utf8(&mut [0; 4]))
+        }));
         Bpe {
             vocab,
             merges: map,
             o,
             bytes,
+            letters,
         }
+    }
+
+    /// Short deterministic pieces can merge in a small array. Return to
+    /// the general algorithm for unknown characters or longer pieces.
+    fn short(&self, word: &str, out: &mut Vec<u32>) -> bool {
+        const N: usize = 12;
+        if word.is_empty() || word.len() > N || self.o.prefix.is_some() || self.o.suffix.is_some() || self.o.dropout.is_some() {
+            return false;
+        }
+        let mut symbols = [0; N];
+        let mut len = 0;
+        for c in word.chars() {
+            let Some(&Some(id)) = self.letters.get(c as usize) else {
+                return false;
+            };
+            symbols[len] = id;
+            len += 1;
+        }
+        let mut pairs = [None; N - 1];
+        let lookup = |a, b| self.merges.get(&(a, b)).copied();
+        for i in 0..len - 1 {
+            pairs[i] = lookup(symbols[i], symbols[i + 1]);
+        }
+        while len > 1 {
+            let best = pairs[..len - 1]
+                .iter()
+                .enumerate()
+                .filter_map(|(i, p)| p.map(|(rank, id)| (rank, i, id)))
+                .min();
+            let Some((_, i, id)) = best else { break };
+            symbols[i] = id;
+            symbols.copy_within(i + 2..len, i + 1);
+            pairs.copy_within(i + 1..len - 1, i);
+            len -= 1;
+            if i > 0 {
+                pairs[i - 1] = lookup(symbols[i - 1], id);
+            }
+            if i + 1 < len {
+                pairs[i] = lookup(id, symbols[i + 1]);
+            }
+        }
+        out.extend_from_slice(&symbols[..len]);
+        true
     }
 
     fn tokenize(&self, word: &str, out: &mut Vec<u32>) -> Result<()> {
@@ -414,6 +463,9 @@ impl Bpe {
             && let Some(id) = self.vocab.id(word)
         {
             out.push(id);
+            return Ok(());
+        }
+        if self.short(word, out) {
             return Ok(());
         }
         // Initial symbols: one per char (prefixed / suffixed as configured), byte fallback or

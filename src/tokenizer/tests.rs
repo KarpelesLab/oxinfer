@@ -47,6 +47,38 @@ fn byte_level_decodes_across_tokens_and_keeps_literal_tokens_whole() {
 }
 
 #[test]
+fn short_bpe_matches_the_heap_for_both_ranking_rules() {
+    // Identical merge graphs on two alphabets. Greek letters are beyond
+    // the ByteLevel table so the second always uses the general heap.
+    let word = |n: u32, alphabet: [char; 2]| -> String { (0..n.ilog2()).rev().map(|i| alphabet[(n >> i & 1) as usize]).collect() };
+    let tokenizer = |alphabet, by_id| {
+        let mut vocab = HashMap::new();
+        let mut merges = Vec::new();
+        for n in 2..64 {
+            let s = word(n, alphabet);
+            for (i, _) in s.char_indices().skip(1) {
+                let (a, b) = s.split_at(i);
+                merges.push((a.to_owned(), b.to_owned()));
+            }
+            vocab.insert(s, (41 * n) % 127);
+        }
+        tok(&serde_json::json!({"model":{"type":"BPE","vocab":vocab,"merges":merges,"rank_by_id":by_id}}).to_string())
+    };
+    let latin = ['a', 'b'];
+    let greek = ['α', 'β'];
+    for by_id in [false, true] {
+        let fast = tokenizer(latin, by_id);
+        let general = tokenizer(greek, by_id);
+        for n in (2..512).chain((512..16384).step_by(29)) {
+            assert_eq!(
+                fast.encode_literal(&word(n, latin)).unwrap(),
+                general.encode_literal(&word(n, greek)).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
 fn byte_level_ranges_match_individual_pre_tokenized_pieces() {
     use serde_json::json;
     let mut vocab: HashMap<String, u32> = pretok::bytes_char()
