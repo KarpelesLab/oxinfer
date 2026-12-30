@@ -186,7 +186,7 @@ int64_t oxi_cache_remove(const char *cache_dir, const char *name);
  *                        counting their caches and activations beside the weights
  *   cold_cache_mb=N      host cache for LookAtMyQuant cold experts in MiB
  *   gpu_cache_mb=N|auto|all
- *                        CUDA cold expert cache in MiB, automatic sizing or preload all if they fit
+ *                        Metal or CUDA cold expert cache in MiB, automatic sizing or preload if all fit
  *   memory_limit_gb=F    the memory the model may use, as an iOS app's limit (caps
  *                        os_proc_available_memory; on a desktop, a phone's 6-8 GB): decides
  *                        streaming, its budget, and whether Inkling-2's GPU engine maps the

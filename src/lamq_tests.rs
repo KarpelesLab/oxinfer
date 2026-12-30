@@ -946,16 +946,19 @@ fn tiny_pack_gpu_check(dev: &str) {
     let (split, twin) = (base.join("split"), base.join("twin"));
     write_tiny_pack(&split, &twin, true);
     let prompt: Vec<u32> = b"The lighthouse keeper".iter().map(|&b| b as u32).collect();
-    let run = |gpu: bool, toks: &[u32]| -> (Vec<Vec<f32>>, Vec<u32>, bool) {
+    let run_with = |gpu: bool, toks: &[u32], cache: Option<GpuCache>| -> (Vec<Vec<f32>>, Vec<u32>, bool) {
         let go = || {
             let mut files = ModelFiles::open(&split, true).unwrap();
-            configure(&mut files, None, Some(1)).unwrap();
+            configure_caches(&mut files, None, Some(1), cache).unwrap();
             let cfg = crate::config::QwenConfig::load(&split).unwrap();
             let m = crate::qwen::QwenModel::load(cfg, &files, crate::model::Quant::Bf16).unwrap();
             let on = m.gpu_decode_available();
             let device = || files.lamq().unwrap().cold().unwrap().stats().device;
             if on {
                 assert!(device().bytes > 0 && device().slots > 0);
+                if cache == Some(GpuCache::All) {
+                    assert_eq!(device().slots, device().preloaded);
+                }
                 #[cfg(not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))]
                 if crate::cuda::lamq::FORCE_RESIDENT.load(std::sync::atomic::Ordering::Relaxed) {
                     assert_eq!(device().slots, device().preloaded);
@@ -976,6 +979,7 @@ fn tiny_pack_gpu_check(dev: &str) {
         // (The CPU's sessions on the device's cache precision: `gpu::on_cpu_alike`.)
         if gpu { go() } else { crate::gpu::on_cpu_alike(go) }
     };
+    let run = |gpu, toks: &[u32]| run_with(gpu, toks, None);
     let (cpu, toks, _) = run(false, &[]);
     let (gpu, _, on) = run(true, &toks);
     // (How far the CPU path moves with its own other summation order: the same positions in
@@ -999,6 +1003,18 @@ fn tiny_pack_gpu_check(dev: &str) {
         let d = c.iter().zip(g).fold(0f32, |m, (p, q)| m.max((p - q).abs()));
         eprintln!("step {i}: max |cpu - {dev}| {d:.2e} (range {range:.2})");
         assert!(d <= 2e-3 * range.max(1.0), "step {i}: logits {d} apart (range {range})");
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        // With the cold weights in one shared buffer, the device selects
+        // the descriptors. Demand loading and the resident path must sum
+        // experts in the same order, including nvfp4r and table codes.
+        let (resident, _, on) = run_with(true, &toks, Some(GpuCache::All));
+        assert!(on);
+        for (i, (a, b)) in gpu.iter().zip(&resident).enumerate() {
+            assert_eq!(a.len(), b.len());
+            assert!(a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()), "resident step {i}");
+        }
     }
     #[cfg(not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))]
     {

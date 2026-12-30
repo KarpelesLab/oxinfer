@@ -538,7 +538,7 @@ fn usage() -> ! {
          \x20 --router-mode MODE   LookAtMyQuant split checkpoints: the experts' router set, one its manifest\n\
          \x20                      lists (3.5-10.6GB: stock, the default, or fast: fewer cold experts read)\n\
          \x20 --cold-cache-mb N    LookAtMyQuant split checkpoints: cache of cold experts (default 256)\n\
-         \x20 --gpu-cache-mb N|all|auto   LookAtMyQuant CUDA expert cache in MiB, preload all if they fit, or choose automatically\n\
+         \x20 --gpu-cache-mb N|all|auto   LookAtMyQuant GPU expert cache in MiB, preload all if they fit, or choose automatically\n\
          \x20 --cache-dir DIR      where fetched models are cached\n\
          \x20 --offline            with any command: ask no hub, repo ids load from the cache or fail\n\
          \x20                      (also HF_HUB_OFFLINE=1)\n\

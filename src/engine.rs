@@ -524,7 +524,7 @@ pub struct EngineOptions {
     /// LookAtMyQuant split checkpoints: the size of the cache of cold experts read from storage,
     /// in MB (default 256). Key `cold_cache_mb`.
     pub cold_cache_mb: Option<usize>,
-    /// LookAtMyQuant split checkpoints on CUDA. Key `gpu_cache_mb`
+    /// LookAtMyQuant split checkpoints on Metal or CUDA. Key `gpu_cache_mb`
     /// (`auto`, `all`, or the demand-loaded cache size in MiB).
     pub gpu_cache_mb: Option<crate::lamq::GpuCache>,
 }

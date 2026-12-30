@@ -109,11 +109,11 @@ pub fn resident_bytes(dir: &Path) -> u64 {
         .sum()
 }
 
-/// CUDA cache for cold experts in a split LookAtMyQuant pack.
+/// Metal or CUDA cache for cold experts in a split LookAtMyQuant pack.
 /// A budget always loads on demand. Only `All` requests eager loading.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GpuCache {
-    /// Let the backend choose a budget from the available memory.
+    /// Use the backend's default budget.
     Auto,
     /// Target size in MiB, subject to the minimum working set.
     MiB(usize),
@@ -146,7 +146,7 @@ pub fn configure(files: &mut ModelFiles, router_mode: Option<&str>, cold_cache_m
     configure_caches(files, router_mode, cold_cache_mb, None)
 }
 
-/// Like [`configure`] with an optional per-model CUDA budget. An explicit
+/// Like [`configure`] with an optional per-model GPU budget. An explicit
 /// setting, including `auto`, overrides `OXINFER_LAMQ_GPU_CACHE_MB`.
 pub fn configure_caches(
     files: &mut ModelFiles,

@@ -23,7 +23,7 @@ only the experts selected for the current pass unless prediction is enabled.
 | Open a frequently used model faster | Convert [Qwen4 MLX](qwen4.md#mlx-4bit) or [Glimmer NVFP4](muse-glimmer.md#mapped-nvfp4) once with `--save-quantized DIR`. Reopen `DIR` with `--mmap`. Allow disk space for both copies during conversion. |
 | Limit the host page cache used for streamed weights | Use `--stream --cache-budget-gb 6` for a 6 GB budget. [Cascade 3](nemotron.md#streaming-weights) supports this on CPU. Leave room for the session, scratch space, and other applications. |
 | Keep frequently used MoE experts in the host cache | Use `--expert-cache-mb` for streamed models. [Split LookAtMyQuant packs](lookatmyquant.md#cpu-expert-cache-in-split-packs) have a separate `--cold-cache-mb` setting. |
-| Keep split Qwen4 experts on CUDA | [LookAtMyQuant](lookatmyquant.md#keeping-every-expert-on-cuda) accepts `--gpu-cache-mb 3072` for a bounded cache, `all` for preloading, or `auto` for automatic sizing. |
+| Keep split Qwen4 experts on the GPU | LookAtMyQuant on [Metal](lookatmyquant.md#keeping-every-expert-on-metal) and [CUDA](lookatmyquant.md#keeping-every-expert-on-cuda) accepts `--gpu-cache-mb 3072` for a bounded cache, `all` for preloading, or `auto` for automatic sizing. |
 | Run on a busy CUDA card | [`OXINFER_GPU_SPLIT=free`](performance.md#using-the-available-memory-on-a-shared-cuda-card-december-30) sizes a supported hybrid plan to the memory currently available. Streamed Glimmer uses this by default. |
 | Avoid reading the same prompt again | Use [session snapshots and the prompt cache](sessions.md) to reuse the state computed from the tokens. |
 

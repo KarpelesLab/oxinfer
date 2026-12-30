@@ -25,7 +25,7 @@ vision tower) and no MTP layer.
 |---|---|---|---|
 | the experts' router set | `--router-mode MODE` | `router_mode` | the manifest's default (`stock`) |
 | the host cold-expert cache | `--cold-cache-mb N` | `cold_cache_mb` | 256 MiB |
-| the CUDA cold-expert cache | `--gpu-cache-mb N`, `all` or `auto` | `gpu_cache_mb` | automatic sizing |
+| the Metal or CUDA cold-expert cache | `--gpu-cache-mb N`, `all` or `auto` | `gpu_cache_mb` | automatic sizing |
 
 The split carries two router sets in `steering.safetensors` (`split.routers.{stock,fast}`):
 `stock`, the model's own (byte for byte the checkpoint's `mlp.gate.weight` in all 40 layers),
@@ -143,13 +143,12 @@ as placeholders, no head) with
 - the routed experts as five dispatches a layer over the k chosen ones (gate/up rows, the output
   transform and SiLU and the down projection's input transform, the down rows, its output
   transform, the weighted sum), each expert's format read from a descriptor: the resident
-  experts in place in the mapped layer file, the cold ones from a device cache of the pack's
-  cache size (`--cold-cache-mb`; the CPU path's cache is emptied meanwhile);
+  experts in place in the mapped layer file and the cold ones in a shared Metal buffer,
 - the bucketed head: each bucket's input transform and rows.
 
-The ops are put in stages by what they read and write (about 770 barriers a token). The host
-is in the loop once a layer: all of a step's command buffers are committed ahead; each layer's
-routing signals a shared event, the host reads the chosen experts back, reads the missing cold
+The ops are put in stages by what they read and write (about 770 barriers a token).
+On a split pack with demand loading, the host commits all of a step's command buffers ahead.
+Each layer's routing signals a shared event. The host reads the chosen experts back, reads the missing cold
 ones from the layer's cold file (in pieces of 128 KB over all threads) into the cache and
 writes their descriptors, then signals the device on. Meanwhile the device runs the shared
 expert, and the host reads ahead the experts the next layer's router chooses from this layer's
@@ -157,10 +156,9 @@ input (`OXINFER_LAMQ_PREFETCH=0` turns that off). The KV caches stay authoritati
 host (device copies synced before a step, the new rows appended after); the recurrent states
 are the host's memory wrapped in place.
 
-On the M3 Ultra a step is about 34 ms: about 20 ms of the device's dependent stages, about 9 ms
-of the 40 round trips to the host (a step with every layer's experts prepared ahead, the
-routing ignored, took 19.9 ms where the real one took 28.8, both with the reads left out), the
-reads mostly hidden behind the device. `OXINFER_LAMQ_GPU=0` keeps decoding on the CPU;
+With demand loading on the M3 Ultra, a typical step took 34 ms. The GPU
+spent about 20 ms on dependent stages and 9 ms on the 40 round trips to
+the host. The device hid most of the cost of the reads. `OXINFER_LAMQ_GPU=0` keeps decoding on the CPU;
 `OXINFER_LAMQ_TRACE=1` prints each step's times, `OXINFER_LAMQ_PROFILE=1` each kind of stage's
 (every stage then in a command buffer of its own).
 
@@ -183,6 +181,49 @@ codes at unaligned addresses): within 2.4e-7 (relative); the tiny pack's decodin
 against its CPU decoding (`tiny_pack_decodes_on_metal`, `OXINFER_LAMQ_METAL_TEST=1`): within
 2e-3 of the logits' range, as far as the CPU path's own one-token and one-pass logits are apart
 on that model (1.5e-3).
+
+### Keeping every expert on Metal
+
+```sh
+pack=shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB
+oxinfer --model "$pack" --device metal --gpu-cache-mb all -p "What is a red giant?"
+oxinfer serve --model "qwen=$pack,device=metal,cold_cache_mb=256,gpu_cache_mb=4096"
+```
+
+With `--gpu-cache-mb all`, Metal reads each cold expert into a shared buffer
+when building the plan. This costs more memory and a longer initial read.
+The plan checks the system and app memory reserves, Metal's working set and
+buffer limit, and leaves 1 GiB for sessions. If the experts do not fit, it
+uses the default demand-loaded cache. `--profile` shows the actual allocation
+and how many experts were preloaded.
+
+When every expert is resident, including on a whole pack, the GPU selects
+the routed experts' addresses in ascending expert order. One command buffer
+can run a decode step without stopping for the host at each layer.
+
+The default, `auto`, sizes the Metal cache from `--cold-cache-mb` (256 MiB).
+A numeric `--gpu-cache-mb` chooses a separate Metal budget for demand loading
+in MiB. The cache always holds enough slots for the current step and prefetch,
+even with a zero budget. Each served model's `gpu_cache_mb`, including `auto`,
+overrides the process-wide `OXINFER_LAMQ_GPU_CACHE_MB` setting.
+
+On an M3 Ultra (96 GiB), the 3.5-10.6GB split with the stock router gave
+the following results. Each run used 128 and 512 raw tokens from
+`tools/bench/corpus.txt` twice, each followed by 64 greedy tokens with no
+draft, lookup or prompt cache. The table gives medians across two loads
+with warm files, in opposite order, and eight decodes per setting.
+
+| Metal plan | Cold slots | Load, seconds | Decode, tok/s |
+|---|---:|---:|---:|
+| Default (256 MiB) | 203 | 1.45 | 27.8 |
+| `--gpu-cache-mb 4096` | 3,256 | 1.57 | 30.7 |
+| Earlier plan with a 13,000 MiB demand cache | 10,335 | 1.91 | 31.3 |
+| `--gpu-cache-mb all` | 8,895 | 2.32 | 52.1 |
+
+Preloading used 8.55 GB, with no further cold reads during either prompt
+or decoding. Every run produced the same token IDs. In a separate check
+of 32 steps after each prompt, all three current settings matched the
+earlier plan's top-five log probabilities bit for bit.
 
 ## Decoding on CUDA
 

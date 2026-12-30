@@ -10,12 +10,13 @@
 //! - The other ops (norms, Gated DeltaNet, QSA attention, hyper-connections, the n-gram gate,
 //!   routing, LoRA updates) take the backend's decode kernels (`dec_*`, `lora_*` of
 //!   metal_decode.metal and metal_qsa.metal), bound as `MetalPlan` binds them.
-//! - The routed experts of a layer: the step's command buffer is committed after the routing;
+//! - With every expert resident, one command buffer runs a step, including the routing and
+//!   the selection of the descriptors from a permanent table for each layer.
+//! - With demand-loaded experts, the step's command buffer is committed after the routing;
 //!   the shared expert's gate and up projections go in a second one, which the device runs while
 //!   the host reads the chosen experts back, takes the resident ones from the mapped layer file
 //!   and reads the missing cold ones from the layer's cold file into the plan's cold-expert cache
-//!   (a shared buffer of the pack's cache size, least recently used out; the CPU path's cache is
-//!   emptied meanwhile), writes their descriptors and encodes the layer's expert dispatches
+//!   (a shared buffer), writes their descriptors and encodes the layer's expert dispatches
 //!   (`lq_x*`) and the rest up to the next layer's routing.
 //! - The head: each row bucket's input transform and matvec writing its rows of the logits.
 //!
@@ -42,6 +43,7 @@ struct Pipes {
     /// `lq_mvt{1,2,4,8}`: the table in threadgroup memory, 1 to 8 rows a SIMD-group.
     mvt: [Id; 4],
     fold: Id,
+    route: Id,
     xnv: Id,
     xgu: Id,
     xmid: Id,
@@ -103,6 +105,7 @@ fn compile(be: &MetalBackend) -> Option<Pipes> {
         mv2: pipe(c"lq_mv2")?,
         mvt: [pipe(c"lq_mvt1")?, pipe(c"lq_mvt2")?, pipe(c"lq_mvt4")?, pipe(c"lq_mvt8")?],
         fold: pipe(c"lq_fold")?,
+        route: pipe(c"lq_route")?,
         xnv: pipe(c"lq_xnv")?,
         xgu: pipe(c"lq_xgu")?,
         xmid: pipe(c"lq_xmid")?,
@@ -232,6 +235,8 @@ struct LayerX {
     cold: Vec<Option<crate::lamq::ColdDesc>>,
     /// The descriptors' place in the arena (k of [`XD_BYTES`]).
     xtab: usize,
+    /// The table of all resident descriptors in the constants.
+    all: usize,
     /// Some gate/up side is nvfp4r (`lq_xnv` then runs).
     nv: bool,
     /// The gate/up input transform runs before the routing mark (into `xs[0]`).
@@ -244,8 +249,29 @@ const READ_PIECE: usize = 128 << 10;
 /// Rows a SIMD-group of the expert matvecs (`LQ_XR` in lamq_metal.metal).
 const XR: usize = 4;
 
-/// Bytes of a device expert descriptor (`XD` in lamq_metal.metal): 8 addresses, 6 words.
-const XD_BYTES: usize = 88;
+/// The device layout (`XD` in lamq_metal.metal) shared by decode and prompt passes.
+#[repr(C)]
+struct Descriptor {
+    addr: [u64; 8],
+    kinds: [u32; 2],
+    tabs: [u32; 2],
+    weight: f32,
+    pad: u32,
+}
+const XD_BYTES: usize = std::mem::size_of::<Descriptor>();
+const _: () = assert!(XD_BYTES == 88);
+
+impl LayerX {
+    fn descriptor(&self, x: usize, addr: [u64; 8], weight: f32) -> Descriptor {
+        Descriptor {
+            addr,
+            kinds: self.kinds[x],
+            tabs: self.tabs[x],
+            weight,
+            pad: 0,
+        }
+    }
+}
 
 /// The device cache of cold experts: slots of `slot` bytes in one shared buffer, least recently
 /// used out.
@@ -490,6 +516,8 @@ pub(crate) struct LamqPlan {
     /// Steps run one at a time (one arena).
     busy: Mutex<()>,
     pipes: &'static Pipes,
+    /// All experts resident: a flag in the arena for a bad selection.
+    route_error: Option<usize>,
     /// The device signals `ev_route` when a layer's routing is done, the host `ev_ready` when
     /// its experts are prepared (shared events: the step's command buffers are all committed
     /// ahead and wait on the device); `ev_next`: the next step's first value.
@@ -890,6 +918,19 @@ struct Build<'b> {
 }
 
 impl Build<'_> {
+    fn new(be: &'static MetalBackend) -> Self {
+        Self {
+            be,
+            owned: Owned::new(be),
+            consts: vec![0u8; 16],
+            seen: HashMap::new(),
+            spans: Vec::new(),
+            tables: Vec::new(),
+            table_at: HashMap::new(),
+            _p: std::marker::PhantomData,
+        }
+    }
+
     /// Copies `v` into the constants (once per slice): its byte offset.
     fn cst(&mut self, v: &[f32]) -> usize {
         // SAFETY: f32s as bytes.
@@ -957,6 +998,76 @@ fn new_buffer(be: &MetalBackend, bytes: usize) -> Option<Id> {
     (!b.is_null()).then_some(b)
 }
 
+/// Space left for a cold-expert buffer after the system and session reserves.
+/// A shared device must fit both the process and the Metal working set.
+fn cache_room(be: &MetalBackend) -> usize {
+    use crate::gpu::Backend;
+    let free = crate::platform::free_memory()
+        .into_iter()
+        .chain(crate::platform::process_available_memory())
+        .min()
+        .unwrap_or(0)
+        .saturating_sub(crate::platform::memory_reserve());
+    let working = be
+        .working_set()
+        .zip(be.allocated_memory())
+        .map_or(free, |(limit, used)| limit.saturating_sub(used));
+    let size: MsgU = be.o.msg_send();
+    let max = unsafe { size(be.device, be.o.sel(c"maxBufferLength")) };
+    free.min(working).saturating_sub(1 << 30).min(max) as usize
+}
+
+/// Load a split pack's cold weights once into a compact shared buffer. Each
+/// entry is page aligned. Each layer then uses the same descriptors as a
+/// whole pack. Keep demand loading if the buffer does not fit.
+fn preload(
+    bd: &mut Build,
+    store: &Arc<crate::lamq::ColdStore>,
+    layers: &mut [LayerX],
+    room: usize,
+) -> Result<Option<(Id, crate::lamq::slots::Allocation)>, String> {
+    let mut entries = Vec::new();
+    let mut bytes = 0usize;
+    let mut read = 0usize;
+    for (i, lx) in layers.iter().enumerate() {
+        for (e, cd) in lx.cold.iter().enumerate() {
+            let Some(cd) = cd else { continue };
+            let Some(len) = cd.nbytes.checked_next_multiple_of(4096) else {
+                return Ok(None);
+            };
+            if len > room - bytes {
+                return Ok(None);
+            }
+            entries.push((i, lx.layer, e, bytes, cd.nbytes));
+            bytes += len;
+            read += cd.nbytes;
+        }
+    }
+    let Some(buf) = bd.owned.buffer(bytes) else { return Ok(None) };
+    let base = Fns::new(bd.be).contents(buf) as usize;
+    let gpu = bd.be.buffer_gpu_address(buf);
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    crate::pool::run(entries.len(), &|j| {
+        let (_, layer, e, at, len) = entries[j];
+        // SAFETY: the checked offsets above assign disjoint subranges of
+        // the buffer. No pass uses this plan before construction finishes.
+        let dest = unsafe { std::slice::from_raw_parts_mut((base + at) as *mut u8, len) };
+        if store.read_entry_at(layer, e, 0, dest).is_err() {
+            failed.store(true, Ordering::Relaxed);
+        }
+    });
+    if failed.into_inner() {
+        return Err("reading cold expert weights for preload".into());
+    }
+    for &(i, _, e, at, _) in &entries {
+        let lx = &mut layers[i];
+        lx.hot[e] = Some(expert_addrs(gpu + at as u64, lx.cold[e].as_ref().unwrap()));
+    }
+    store.note_device(0, entries.len() as u64, read as u64);
+    store.trim();
+    Ok(Some((buf, crate::lamq::slots::Allocation::new(store, bytes, entries.len(), true))))
+}
+
 /// The plan of `m`'s graph `g` (see [`crate::lamq::gpu_plan`]); None when something in it is not
 /// supported (the CPU then decodes).
 pub(crate) fn plan(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_>) -> Option<Box<dyn DecodePlan>> {
@@ -985,16 +1096,7 @@ fn build(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_
             .or_insert_with(|| Box::leak(n.to_string().into_boxed_str()));
         Ok(p)
     };
-    let mut bd = Build {
-        be,
-        owned: Owned::new(be),
-        consts: vec![0u8; 16],
-        seen: HashMap::new(),
-        spans: Vec::new(),
-        tables: Vec::new(),
-        table_at: HashMap::new(),
-        _p: std::marker::PhantomData,
-    };
+    let mut bd = Build::new(be);
     // The pack's mapped files, wrapped once.
     for &(a, l) in head.spans() {
         if let Some((id, off)) = be.wrap_raw(a as *const u8, l) {
@@ -1135,8 +1237,38 @@ fn build(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_
             prefolded: false,
             cold,
             xtab: xtab0 + i * kx * XD_BYTES,
+            all: 0,
         });
     }
+    use crate::lamq::GpuCache;
+    let policy = cold_store.as_ref().map_or(GpuCache::Auto, |s| s.gpu_cache());
+    let room = if policy == GpuCache::Auto { 0 } else { cache_room(be) };
+    let loaded = match &cold_store {
+        Some(store) if policy == GpuCache::All => preload(&mut bd, store, &mut layers, room)?,
+        _ => None,
+    };
+    let resident = cold_store.is_none() || loaded.is_some();
+    let route_error = if resident {
+        for lx in &mut layers {
+            lx.all = bd.consts.len().next_multiple_of(16);
+            bd.consts.resize(lx.all + lx.n * XD_BYTES, 0);
+            for (e, addr) in lx.hot.iter().enumerate() {
+                let d = lx.descriptor(e, addr.ok_or("missing resident expert")?, 0.);
+                // SAFETY: one XD in the newly appended table. The byte
+                // vector does not promise alignment for a Descriptor.
+                unsafe {
+                    bd.consts
+                        .as_mut_ptr()
+                        .add(lx.all + e * XD_BYTES)
+                        .cast::<Descriptor>()
+                        .write_unaligned(d)
+                };
+            }
+        }
+        Some(take(4))
+    } else {
+        None
+    };
     // The ops.
     let mut ops = Vec::with_capacity(g.ops.len());
     let unit_of = |i: usize| g.units.iter().rev().find(|u| u.0 <= i).map(|u| u.1);
@@ -1376,6 +1508,7 @@ fn build(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_
         // The next MoE layer's experts predicted from this one's input (its router over it),
         // before the routing's mark: the host reads them ahead (`prefetch_experts`).
         if let Op::Route { x, h, k, .. } = op
+            && !resident
             && prefetch_on()
             && let Some(li) = unit_of(i)
             && let Some(xi) = layers.iter().position(|l| l.layer == li)
@@ -1466,15 +1599,20 @@ fn build(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_
         return Err("routings and experts do not pair".into());
     }
     let new_ev: Msg0 = be.o.msg_send();
-    let (ev_route, ev_ready) = unsafe {
-        (
-            bd.owned.take(new_ev(be.device, be.o.sel(c"newSharedEvent"))),
-            bd.owned.take(new_ev(be.device, be.o.sel(c"newSharedEvent"))),
-        )
+    let (ev_route, ev_ready) = if resident {
+        (std::ptr::null_mut(), std::ptr::null_mut())
+    } else {
+        let events = unsafe {
+            (
+                bd.owned.take(new_ev(be.device, be.o.sel(c"newSharedEvent"))),
+                bd.owned.take(new_ev(be.device, be.o.sel(c"newSharedEvent"))),
+            )
+        };
+        if events.0.is_null() || events.1.is_null() {
+            return Err("no shared events".into());
+        }
+        events
     };
-    if ev_route.is_null() || ev_ready.is_null() {
-        return Err("no shared events".into());
-    }
     // The head: each bucket's transform (into its own buffer), a barrier, the buckets' rows.
     let mut hops = Vec::new();
     let mut mvs = Vec::new();
@@ -1498,18 +1636,27 @@ fn build(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_
     unsafe { std::ptr::copy_nonoverlapping(bd.consts.as_ptr(), f.contents(consts), bd.consts.len()) };
     let tables = bd.owned.buffer(bd.tables.len() * 4).ok_or("no tables")?;
     unsafe { std::ptr::copy_nonoverlapping(bd.tables.as_ptr(), f.contents(tables) as *mut f32, bd.tables.len()) };
-    let mut allocation = None;
+    let mut res: Vec<Id> = bd.spans.iter().map(|s| s.2).collect();
+    let mut allocation = loaded.map(|(buf, a)| {
+        res.push(buf);
+        a
+    });
     // The device cold-expert cache.
     let cache: Option<ColdCache> = match &cold_store {
-        Some(store) => {
+        Some(store) if !resident => {
             let slot = layers
                 .iter()
                 .flat_map(|l| l.cold.iter().flatten().map(|c| c.nbytes))
                 .max()
                 .unwrap_or(0)
                 .next_multiple_of(4096);
-            let budget = store.cached().1;
-            let n = (budget / slot.max(1)).max(3 * kx);
+            let default = store.cached().1;
+            let budget = match policy {
+                GpuCache::MiB(mb) => mb.saturating_mul(1 << 20).min(room),
+                _ => default,
+            };
+            let count: usize = layers.iter().map(|lx| lx.cold.iter().flatten().count()).sum();
+            let n = (budget / slot.max(1)).max(3 * kx).min(count);
             let buf = bd.owned.buffer(n * slot).ok_or("no cold-expert cache")?;
             allocation = Some(crate::lamq::slots::Allocation::new(store, n * slot, n, false));
             Some(ColdCache {
@@ -1524,11 +1671,10 @@ fn build(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_
                 pf_used: 0,
             })
         }
-        None => None,
+        _ => None,
     };
     let cache = Arc::new(Mutex::new(cache));
     let id = PLAN_IDS.fetch_add(1, Ordering::Relaxed);
-    let mut res: Vec<Id> = bd.spans.iter().map(|s| s.2).collect();
     if let Some(c) = cache.lock().unwrap().as_ref() {
         res.push(c.buf);
     }
@@ -1563,11 +1709,10 @@ fn build(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_
             bd.consts.len() as f64 / 1e6,
             (bd.tables.len() * 4) >> 10,
             bd.spans.len(),
-            cache
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map_or("none".into(), |c| format!("{} slots of {} KB", c.slots.len(), c.slot >> 10))
+            cache.lock().unwrap().as_ref().map_or_else(
+                || if resident { "all resident".into() } else { "none".into() },
+                |c| format!("{} slots of {} KB", c.slots.len(), c.slot >> 10)
+            )
         );
     }
     Ok(LamqPlan {
@@ -1598,6 +1743,7 @@ fn build(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_
         cache: cache.clone(),
         busy: Mutex::new(()),
         pipes,
+        route_error,
         ev_route,
         ev_ready,
         ev_next: std::sync::atomic::AtomicU64::new(1),
@@ -3125,20 +3271,7 @@ impl LamqPlan {
                     c.pf_used += 1;
                 }
             }
-            let at = c.gpu + (s * c.slot) as u64;
-            let d = cd.x;
-            let off = |o: usize| if o == 0 { 0 } else { at + o as u64 };
-            // (Part offsets: 0 is the entry's first part, the gate/up codes, never a sign part.)
-            addrs[j] = [
-                at + d.gu.codes as u64,
-                at + d.gu.scales as u64,
-                off(d.gu.s_in),
-                off(d.gu.s_out),
-                at + d.dn.codes as u64,
-                at + d.dn.scales as u64,
-                off(d.dn.s_in),
-                off(d.dn.s_out),
-            ];
+            addrs[j] = cold_addrs(c, s, &cd);
         }
         if !need.is_empty() && !self.read_slots(lx.layer, &need, cache) {
             return false;
@@ -3153,15 +3286,9 @@ impl LamqPlan {
             let x = x as usize;
             // SAFETY: the layer's descriptor slots in the arena (k of them).
             unsafe {
-                let p = base.add(lx.xtab + j * XD_BYTES);
-                std::ptr::copy_nonoverlapping(addrs[j].as_ptr() as *const u8, p, 64);
-                let t = p.add(64) as *mut u32;
-                *t = lx.kinds[x][0];
-                *t.add(1) = lx.kinds[x][1];
-                *t.add(2) = lx.tabs[x][0];
-                *t.add(3) = lx.tabs[x][1];
-                *t.add(4) = w.to_bits();
-                *t.add(5) = 0;
+                base.add(lx.xtab + j * XD_BYTES)
+                    .cast::<Descriptor>()
+                    .write(lx.descriptor(x, addrs[j], w));
             }
         }
         true
@@ -3204,6 +3331,10 @@ impl DecodePlan for LamqPlan {
         }
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let be = self.be;
+        if let Some(at) = self.route_error {
+            // SAFETY: a private, aligned word in the step's locked arena.
+            unsafe { base.add(at).cast::<u32>().write(0) };
+        }
         let trace = trace();
         let profile = std::env::var_os("OXINFER_LAMQ_PROFILE").is_some();
         let mut prof: HashMap<String, (f64, usize)> = HashMap::new();
@@ -3221,7 +3352,14 @@ impl DecodePlan for LamqPlan {
             let (s_get, s_set) = (be.o.sel(c"signaledValue"), be.o.sel(c"setSignaledValue:"));
             let (s_sig, s_wait_ev) = (be.o.sel(c"encodeSignalEvent:value:"), be.o.sel(c"encodeWaitForEvent:value:"));
             let mut cbs: Vec<Id> = Vec::new();
-            let new_enc = |cb: Id| (f.enc_type)(cb, f.s_enc_type, 1); // MTLDispatchTypeConcurrent
+            let new_enc = |cb: Id| {
+                let enc = (f.enc_type)(cb, f.s_enc_type, 1); // MTLDispatchTypeConcurrent
+                if self.route_error.is_some() {
+                    // Declare indirect resources once for the whole step.
+                    FastEnc::new(enc, f).use_resources(&self.res);
+                }
+                enc
+            };
             let mut cb = (f.msg0)(be.queue, f.s_cb);
             let mut enc = new_enc(cb);
             let mut ok = true;
@@ -3262,8 +3400,24 @@ impl DecodePlan for LamqPlan {
                 t_wait += tw.elapsed().as_secs_f64();
                 true
             };
+            let mut routes = self.xorder.iter();
             for op in &self.ops {
                 match op {
+                    LOp::RouteDone if self.route_error.is_some() => {
+                        // The selected descriptors can be gathered beside
+                        // the shared expert, after the preceding top-k op.
+                        let &(xi, sel, _) = routes.next().unwrap();
+                        let lx = &self.layers[xi];
+                        let e = FastEnc::new(enc, f);
+                        e.barrier();
+                        e.pipe(self.pipes.route);
+                        e.buf(self.consts, lx.all, 0);
+                        e.buf(self.arena, sel, 1);
+                        e.buf(self.arena, lx.xtab, 2);
+                        e.bytes(&[lx.n as u32, lx.k as u32], 3);
+                        e.buf(self.arena, self.route_error.unwrap(), 4);
+                        e.dispatch((1, 1), 32);
+                    }
                     LOp::RouteDone => {
                         (f.void)(enc, f.s_end);
                         routed += 1;
@@ -3274,15 +3428,19 @@ impl DecodePlan for LamqPlan {
                         enc = new_enc(cb);
                     }
                     LOp::Experts { i, x, y, add, .. } => {
-                        (f.void)(enc, f.s_end);
-                        // (Layers whose routing is in meanwhile: their experts now.)
-                        while ok && ready < routed && get_ev(self.ev_route, s_get) > ev0 + ready {
-                            prepare(&mut ready, &mut ok);
+                        if self.route_error.is_some() {
+                            FastEnc::new(enc, f).barrier();
+                        } else {
+                            (f.void)(enc, f.s_end);
+                            // (Layers whose routing is in meanwhile: their experts now.)
+                            while ok && ready < routed && get_ev(self.ev_route, s_get) > ev0 + ready {
+                                prepare(&mut ready, &mut ok);
+                            }
+                            enc_ev(cb, s_wait_ev, self.ev_ready, ev0 + routed);
+                            enc = new_enc(cb);
+                            FastEnc::new(enc, f).use_resources(&self.res);
                         }
-                        enc_ev(cb, s_wait_ev, self.ev_ready, ev0 + routed);
-                        enc = new_enc(cb);
                         let e = FastEnc::new(enc, f);
-                        e.use_resources(&self.res);
                         self.encode_experts(&e, &self.layers[*i], *x, *y, *add);
                         if profile {
                             (f.void)(enc, f.s_end);
@@ -3290,7 +3448,12 @@ impl DecodePlan for LamqPlan {
                             (f.void)(cb, f.s_wait);
                             let time: unsafe extern "C" fn(Id, super::Sel) -> f64 = be.o.msg_send();
                             let gt = time(cb, be.o.sel(c"GPUEndTime")) - time(cb, be.o.sel(c"GPUStartTime"));
-                            let e = prof.entry("experts (with the wait for the host)".into()).or_insert((0.0, 0));
+                            let name = if self.route_error.is_some() {
+                                "experts (resident)"
+                            } else {
+                                "experts (with the wait for the host)"
+                            };
+                            let e = prof.entry(name.into()).or_insert((0.0, 0));
                             e.0 += gt;
                             e.1 += 1;
                             cbs.push(cb);
@@ -3362,6 +3525,9 @@ impl DecodePlan for LamqPlan {
             for &c in &cbs {
                 (f.void)(c, f.s_wait);
                 ok &= super::decode::waited(be, c, (f.status)(c, f.s_status));
+            }
+            if let Some(at) = self.route_error {
+                ok &= base.add(at).cast::<u32>().read() == 0;
             }
             if trace {
                 let time: unsafe extern "C" fn(Id, super::Sel) -> f64 = be.o.msg_send();
@@ -3628,15 +3794,9 @@ pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usiz
             for (j, &e) in batch.iter().enumerate() {
                 let p0 = np;
                 for &(tk, w) in &by[e] {
-                    let d = base.add(xdo + np * XD_BYTES);
-                    std::ptr::copy_nonoverlapping(addrs[j].as_ptr() as *const u8, d, 64);
-                    let tw = d.add(64) as *mut u32;
-                    *tw = lx.kinds[e][0];
-                    *tw.add(1) = lx.kinds[e][1];
-                    *tw.add(2) = lx.tabs[e][0];
-                    *tw.add(3) = lx.tabs[e][1];
-                    *tw.add(4) = w.to_bits();
-                    *tw.add(5) = 0;
+                    base.add(xdo + np * XD_BYTES)
+                        .cast::<Descriptor>()
+                        .write(lx.descriptor(e, addrs[j], w));
                     *(base.add(pto) as *mut u32).add(np) = tk;
                     let (tk, q) = (tk as usize, &mut fill[tk as usize]);
                     tp[tk * 2 * k + *q] = np as u32;
@@ -3746,7 +3906,10 @@ pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usiz
 
 /// The device addresses of a cold expert's parts in cache slot `sl`.
 fn cold_addrs(c: &ColdCache, sl: usize, cd: &crate::lamq::ColdDesc) -> [u64; 8] {
-    let at = c.gpu + (sl * c.slot) as u64;
+    expert_addrs(c.gpu + (sl * c.slot) as u64, cd)
+}
+
+fn expert_addrs(at: u64, cd: &crate::lamq::ColdDesc) -> [u64; 8] {
     let d = cd.x;
     // (Part offsets: 0 is the entry's first part, the gate/up codes, never a sign part.)
     let off = |o: usize| if o == 0 { 0 } else { at + o as u64 };
@@ -3808,6 +3971,37 @@ mod tests {
             (f.void)(cb, f.s_wait);
             assert_eq!((f.status)(cb, f.s_status), 4, "command buffer failed");
             (f.void)(cst, f.s_release);
+        }
+    }
+
+    #[test]
+    fn resident_routes_keep_ties_and_flag_bad_ids() {
+        let Ok(be) = MetalBackend::new() else { return };
+        let be = Box::leak(Box::new(be));
+        let mut bd = Build::new(be);
+        let f = Fns::new(be);
+        let arena = bd.owned.buffer(1024).unwrap();
+        let base = f.contents(arena);
+        let op = LOp::D {
+            pipe: pipes(be).unwrap().route,
+            bufs: vec![(B::A(0), 0), (B::A(256), 1), (B::A(512), 2), (B::A(960), 4)],
+            words: vec![(vec![2, 4], 3)],
+            grid: (1, 1),
+            threads: 32,
+        };
+        // SAFETY: non-overlapping, aligned ranges of the test buffer.
+        // The kernel copies the descriptors and never follows their pointers.
+        unsafe {
+            std::ptr::write_bytes(base, 0, 1024);
+            (*base.cast::<Descriptor>().add(1)).kinds = [3, 4];
+            let sel = std::slice::from_raw_parts_mut(base.add(256).cast::<u32>(), 8);
+            sel[..4].copy_from_slice(&[1, u32::MAX, 0, 1]);
+            sel[4..].copy_from_slice(&[1f32, 2., 3., 4.].map(f32::to_bits));
+            run_ops(be, &f, &bd, &[op], arena);
+            let rows = std::slice::from_raw_parts(base.add(512).cast::<Descriptor>(), 4);
+            assert_eq!(rows.iter().map(|d| d.weight).collect::<Vec<_>>(), [3., 1., 4., 2.]);
+            assert_eq!(rows.iter().map(|d| d.kinds[0]).collect::<Vec<_>>(), [0, 3, 3, 0]);
+            assert_eq!(*base.add(960).cast::<u32>(), 1);
         }
     }
 
@@ -3945,16 +4139,7 @@ mod tests {
                 } else {
                     unsafe { crate::ggml::GgufMatrix::borrowed(kind, codes, n_out, n_in).unwrap() }
                 };
-                let mut bd = Build {
-                    be,
-                    owned: Owned::new(be),
-                    consts: vec![0u8; 16],
-                    seen: HashMap::new(),
-                    spans: Vec::new(),
-                    tables: Vec::new(),
-                    table_at: HashMap::new(),
-                    _p: std::marker::PhantomData,
-                };
+                let mut bd = Build::new(be);
                 let ab = new_buffer(be, 4 * (n_in + n_out + 64)).unwrap();
                 let (xo, yo, go) = (
                     0,
@@ -4311,14 +4496,9 @@ mod tests {
                 std::ptr::copy_nonoverlapping(x.as_ptr(), f.contents(ab) as *mut f32, n_in);
             }
             let mut bd = Build {
-                be,
-                owned: Owned::new(be),
                 consts: Vec::new(),
-                seen: HashMap::new(),
                 spans: vec![(m.data.as_ptr() as usize, m.data.as_ptr() as usize + m.data.len(), wb, 0)],
-                tables: Vec::new(),
-                table_at: HashMap::new(),
-                _p: std::marker::PhantomData,
+                ..Build::new(be)
             };
             let mut ops = Vec::new();
             mv_op(

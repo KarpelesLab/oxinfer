@@ -311,7 +311,7 @@ kernel void lq_fold(device const float* x [[buffer(0)]], device float* out [[buf
 }
 
 // ---- Routed experts: per slot s of the layer's chosen experts (in ascending expert order), a
-// descriptor written by the host: per side (gate/up `g*`, down `d*`) the codes, the f16 row
+// descriptor per expert: per side (gate/up `g*`, down `d*`) the codes, the f16 row
 // scales, the input and output signs (bits, a set bit +1; null: none), the kind, the table offset
 // in `tabs`; and the routing weight. An `nvfp4r` side (kind 300: E2M1 codes low nibble first, E4M3
 // scales per 16) has its block scales in `*s`, its 16 int8 block signs in `*si` (its input is the
@@ -321,6 +321,25 @@ struct XD {
     device const uchar* dq; device const uchar* ds; device const uchar* dsi; device const uchar* dso;
     uint gk; uint dk; uint gt; uint dt; float w; uint _p;
 };
+// All experts resident. Preserve the host's stable ascending expert order
+// for the weighted sum. A malformed selection fails the step after the
+// device has completed, with no out-of-bounds descriptor access.
+kernel void lq_route(device const XD* all [[buffer(0)]], device const uint* sel [[buffer(1)]],
+                     device XD* chosen [[buffer(2)]], constant uint2& shape [[buffer(3)]],
+                     device atomic_uint* bad [[buffer(4)]], uint j [[thread_index_in_threadgroup]]) {
+    uint n = shape.x, k = shape.y;
+    if (j >= k) return;
+    uint id = sel[j], rank = 0;
+    for (uint i = 0; i < k; ++i) {
+        uint other = sel[i];
+        rank += uint(other < id || (other == id && i < j));
+    }
+    if (id >= n) atomic_store_explicit(bad, 1u, memory_order_relaxed);
+    XD d = all[id < n ? id : 0u];
+    d.w = as_type<float>(sel[k + j]);
+    chosen[rank] = d;
+}
+
 // n_out / n_in of the stage's matrices, the slots, `add` (lq_xsum), and the transforms' scales:
 // 1 / sqrt(2 inter), 1 / sqrt(inter), 1 / sqrt(h).
 struct XP { uint n_out; uint n_in; uint k; uint add; float s_gu; float s_in; float s_out; uint _p; };
