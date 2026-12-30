@@ -91,9 +91,10 @@ pub struct StreamOptions {
     /// cache at about 1 GB/s whatever the storage gives. `advise` on Apple requests every
     /// missing chunk at once instead, and keeps its own count.
     pub demand_threads: usize,
-    /// Page-cache bytes kept for on-demand unit parts (MoE experts) between uses, least recently
-    /// used out first. None: what the budget leaves after the resident set and the read-ahead
-    /// window (0 without a budget).
+    /// Page-cache bytes kept for on-demand unit parts (MoE experts) between uses. Eviction
+    /// follows recency, favoring repeated selections if a decode pass exceeds the cache.
+    /// Defaults to what the budget leaves after the resident set and the read-ahead window
+    /// (0 without a budget).
     pub part_cache_bytes: Option<u64>,
     /// MoE: after each layer, guess the next layer's experts (its router applied to the residual
     /// stream) and read them ahead. Off by default: with a part cache most experts are hits, and

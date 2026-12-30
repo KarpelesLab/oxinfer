@@ -111,8 +111,8 @@ FP32 logits for all 248,320 tokens after a 39-token raw prompt. The
 copy took 0.83 s to load with `--mmap` in this run. It faults in more
 pages as it evaluates the prompt. In a 64-token greedy chat completion
 about Fibonacci numbers, MTP accepted 39 of 43 drafts and reproduced
-the plain reply byte for byte. The original also identified a red circle
-in a 256 × 256 image.
+the plain reply byte for byte. Both the original and the mapped copy
+identified a red circle in a 256 × 256 image.
 
 ## OpenUncensored's edit
 

@@ -116,7 +116,7 @@ MoE models (Zawen-v0.1-35B-A3B and other Qwen3.5/3.6 MoE checkpoints) stream onl
 pass routes to: a MoE layer's unit holds its attention / DeltaNet weights, the router and the
 shared expert, and each routed expert is an on-demand part of it (`UnitSpec::parts`) that the
 layer requests once routing is known (`StreamHook::need_parts`), read with priority over the
-read-ahead and then kept in a part cache (least recently used out) sized by what the budget
+read-ahead and then kept in a part cache sized by what the budget
 leaves (`StreamOptions::part_cache_bytes`). A pass that used at least half of a unit's parts, 16 or more,
 (a prefill chunk, which routes to nearly every expert of every layer and does so again at the
 next chunk) only fills free room: with more experts than the cache holds, read in a cycle,
@@ -132,6 +132,34 @@ part, 1.1 GB, is resident and 78% of the requested experts come from the 4.1 GB 
 same tokens as without streaming. Guessing the next layer's experts from the residual stream
 (`--expert-predict`) hides part of the remaining stall (77% -> 44% of the time) but the wrong
 guesses read 27% more bytes, which the flash cannot afford: 6.9 tok/s, so it is off by default.
+
+**Small expert caches.** Ordinarily the least recently used expert leaves
+first. If the layer's routed bytes multiplied by the number of MoE layers
+exceed the cache, a decode can cycle through it before reusing a single
+expert. In that case repeated selections help the expert stay in the
+cache longer. The bonus decays when the
+expert stops being used. A broad prompt scan still follows the policy
+above. No extra model weights are reserved.
+
+On Qwen4-35B-A3B GSQ-RCO IQ2_S, two 64-token greedy CPU completions
+with `--stream --cold-start --cache-budget-gb 3` each made 20,480 expert
+requests. The table shows the streamer's estimate of GB read during
+decode, before and after favoring repeated selections. All outputs
+matched. The larger cache already held a step's experts and the
+difference there was small.
+
+| `--expert-cache-mb` | Python moving average | Lighthouse story |
+|---:|---:|---:|
+| 144 | 16.48 → 12.11 | 17.37 → 11.99 |
+| 224 | 16.24 → 10.71 | 17.36 → 10.08 |
+| 512 | 7.16 → 7.08 | 6.45 → 6.57 |
+
+On NVIDIA's Nemotron-Labs-Cascade-3-30B-A3B BF16 release,
+`--stream --cold-start --cache-budget-gb 5 --prefetch-mb 512`
+left 0.78 GB for the 58.76 GB of routed experts. In 48 tokens of the
+story, 845 of 6,624 expert requests hit the cache, up from zero. Reads
+fell from 128.44 GB to 111.55 GB. The reply matched the regular mapped
+run. This budget still requires substantial storage bandwidth.
 
 Starting state. Streaming used to drop every page of the model from the page cache when it
 started (`StreamOptions::cold_start`, then on by default), so that each run started as after a
