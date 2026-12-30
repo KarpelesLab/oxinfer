@@ -4202,6 +4202,11 @@ unsafe fn matmul_quant_block_prefill<M: QMat>(m: &M, x: &[f32], xt: &[f32], t: u
         Some((kb, ..)) => gemm_blocked(m, xt, t, kb, r0, r1, y),
         None => r0,
     };
+    // If the blocked kernel covered every row, avoid growing each
+    // worker's scratch to eight full rows just for the empty fallback.
+    if r0 == r1 {
+        return;
+    }
     SCRATCH.with(|s| {
         let mut s = s.borrow_mut();
         if s.len() < 8 * n_in {
@@ -5056,6 +5061,32 @@ mod tests {
                 assert_eq!(a.to_bits(), b.to_bits(), "{kind} [{}, {}]: {a} vs {b}", i / n_out, i % n_out);
             }
         }
+    }
+
+    // A blocked product that consumed every row has no whole-row
+    // fallback. Its thread should only need a tile and partial sums.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn blocked_gemm_skips_whole_row_scratch() {
+        #[cfg(target_arch = "x86_64")]
+        if !simd::avx512() || gemm_tuning().0 > 2048 {
+            return;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if gemm_tuning().is_none_or(|(kb, ..)| kb > 2048) {
+            return;
+        }
+        let (n_in, n_out, t) = (8192, 16, 8);
+        let w = vec![0x3f80; n_out * n_in];
+        let m = Bf16Mat { w: &w, n_out, n_in };
+        let x = vec![1.0; t * n_in];
+        let xt = pack_xt(&x, t, n_in);
+        let mut y = vec![0.0; t * n_out];
+        SCRATCH.with(|s| s.borrow_mut().clear());
+        // SAFETY: y holds every output and xt is the complete packed input.
+        unsafe { matmul_quant_block_prefill(&m, &x, &xt, t, 0, n_out, y.as_mut_ptr()) };
+        assert!(y.iter().all(|&v| v == n_in as f32));
+        SCRATCH.with(|s| assert!(s.borrow().len() < 8 * n_in));
     }
 
     /// The cache-blocked AVX-512 GEMM gives the bits of the 8x8 AVX2 GEMM over whole rows:
