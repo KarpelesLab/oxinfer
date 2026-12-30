@@ -4591,9 +4591,13 @@ typedef unsigned int u32;
 typedef unsigned long long u64;
 #define TP 32
 #define TR 8
-template<bool wide>
+template<bool wide, u32 heads>
 __device__ __forceinline__ void score_tile(const float* q, const float* w, const float* keys, float* out,
-                                            const u32* counts, u32 dim, u32 ni, u32 n, u64 stride, float* sh) {
+                                            const u32* counts, u32 dim, u32 nin, u32 n, u64 stride, float* sh) {
+    // Mistral 5 has four or eight heads. Keep the generic path for
+    // any other shape, including widths with a tail of fewer than eight.
+    constexpr u32 group = heads ? 4 : 1;
+    const u32 ni = heads ? heads : nin;
     // Make the 16 iterations of the dot product known at compile time on Mistral 5.
     const u32 d = wide ? 128 : dim;
     float* sk = sh;
@@ -4620,31 +4624,42 @@ __device__ __forceinline__ void score_tile(const float* q, const float* w, const
     const float* key = sk + pp * d;
     float o = 0.f;
     u32 chunks = d / 8;
-    for (u32 h = 0; h < ni; h++) {
+    // All heads of a row see the same key. Read each element once
+    // from shared memory for four independent dot products.
+    for (u32 h = 0; h < ni; h += group) {
         const float* qh = sq + (j * ni + h) * d;
-        float a[8] = {};
+        float a[group][8] = {};
         for (u32 i = 0; i < chunks; i++) {
             #pragma unroll
             for (u32 lane = 0; lane < 8; lane++) {
                 u32 col = i * 8 + lane;
-                a[lane] = __fadd_rn(a[lane], __fmul_rn(qh[col], key[wide ? col ^ pp : col]));
+                float v = key[wide ? col ^ pp : col];
+                #pragma unroll
+                for (u32 g = 0; g < group; g++) {
+                    a[g][lane] = __fadd_rn(a[g][lane], __fmul_rn(qh[g * d + col], v));
+                }
             }
         }
-        float s = 0.f;
         #pragma unroll
-        for (u32 lane = 0; lane < 8; lane++) s = __fadd_rn(s, a[lane]);
-        for (u32 i = chunks * 8; i < d; i++) s = __fadd_rn(s, __fmul_rn(qh[i], key[i]));
-        // (`max(s, 0)`: a NaN gives 0, as the host's.)
-        float m = s > 0.f ? s : 0.f;
-        o = __fadd_rn(o, __fmul_rn(w[r * ni + h], m));
+        for (u32 g = 0; g < group; g++) {
+            float s = 0.f;
+            #pragma unroll
+            for (u32 lane = 0; lane < 8; lane++) s = __fadd_rn(s, a[g][lane]);
+            for (u32 i = chunks * 8; i < d; i++) s = __fadd_rn(s, __fmul_rn(qh[g * d + i], key[i]));
+            // A NaN gives 0, as on the host. Keep the heads in order.
+            float m = s > 0.f ? s : 0.f;
+            o = __fadd_rn(o, __fmul_rn(w[r * ni + h + g], m));
+        }
     }
     out[(u64)r * stride + p] = o;
 }
 extern "C" __global__ void index_scores(const float* q, const float* w, const float* keys, float* out,
                                         const u32* counts, u32 d, u32 ni, u32 n, u64 stride) {
     extern __shared__ float sh[];
-    if (d == 128) score_tile<true>(q, w, keys, out, counts, d, ni, n, stride, sh);
-    else score_tile<false>(q, w, keys, out, counts, d, ni, n, stride, sh);
+    if (d == 128 && ni == 4) score_tile<true, 4>(q, w, keys, out, counts, d, ni, n, stride, sh);
+    else if (d == 128 && ni == 8) score_tile<true, 8>(q, w, keys, out, counts, d, ni, n, stride, sh);
+    else if (d == 128) score_tile<true, 0>(q, w, keys, out, counts, d, ni, n, stride, sh);
+    else score_tile<false, 0>(q, w, keys, out, counts, d, ni, n, stride, sh);
 }
 "#;
 
@@ -7800,6 +7815,7 @@ mod tests {
         for (d, ni, positions, counts) in [
             (128usize, 4usize, 3000usize, vec![3000usize]),
             (128, 4, 4096, vec![0, 100, 4096, 1, 0]),
+            (128, 3, 100, vec![100, 31, 77]),
             (128, 4, 700, (0..21).map(|r| 100 + 30 * r).collect::<Vec<_>>()),
             (128, 8, 4097, (0..33).map(|r| 4097 - 17 * r).collect::<Vec<_>>()),
             (20, 3, 1000, vec![1, 33, 1000, 32, 999, 64, 7, 500, 31]),

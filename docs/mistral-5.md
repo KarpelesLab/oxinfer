@@ -810,6 +810,14 @@ past 65,536:
   host checks scores in the first and last rows of each call. Any difference sends the
   indexer back to the CPU (`cuda::tests::index_scores_are_the_hosts_bits` checks every
   score in several shapes, including a partial block and eight heads).
+  At width 128 with four or eight heads, each thread now reads a key
+  element from shared memory once for four heads. The sums for each head
+  and the order of the heads stay the same. In two runs on GB10, scoring
+  32 generated queries against up to 131,072 keys took 890 and 896 µs
+  with four heads (previously 1,679 and 1,642 µs), 2,111 and 2,123 µs
+  with eight (previously 3,700 and 3,678 µs). Each number is the median
+  of nine kernel launches including synchronization, excluding the host's
+  selection of positions. All generated scores matched the previous kernel.
 - **A session after a long prompt** through the server (`serve --parallel 2`, a document of
   15,575 tokens as the system prompt and one question after another): the first request's
   first token after 163.7 and 165.8 s (two runs, 94 to 95 tok/s), the next two and the first question asked again
