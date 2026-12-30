@@ -894,6 +894,15 @@ n of 1, 4 and 5 with each tokenizer.
 | Qwen4-35B-A3B | 9.00 ms | 2.18 ms | 6.90 ms | 17.3 µs |
 | Nemotron-Labs-Cascade-3-30B-A3B | 5.21 ms | 2.03 ms | 4.32 ms | 8.9 µs |
 
+A stress test set `no_repeat_ngram_size=65536` on 131,071 synthetic
+tokens (IDs 0 through 65,534, then 75,001, then 0 through 65,534
+again). Building the filter raised Linux process RSS by 5.8–5.9 MiB
+with the input already allocated. The old index would have stored
+65,536 distinct prefixes of 65,535 token IDs at four bytes each,
+about 16 GiB before hash table and allocation overhead. That figure
+is calculated. The test also checked that a draft and its parent
+banned the right tokens after accepting different continuations.
+
 ## Reply text on the host (December 21)
 
 The text a reply streams (`TextStream::delta`) was the decoding of the whole reply again at
