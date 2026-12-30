@@ -2504,7 +2504,7 @@ impl<'a> Mistral5Model<'a> {
             let rows: Vec<(usize, usize)> = tokens
                 .iter()
                 .filter(|&&tk| (tk as usize) < c.vocab_size)
-                .flat_map(|&tk| self.embed.row_ranges(tk as usize, h))
+                .flat_map(|&tk| self.embed.row_spans(tk as usize, h))
                 .collect();
             s.need_ranges(&rows);
         }
@@ -2655,7 +2655,7 @@ impl<'a> Mistral5Model<'a> {
         let _wide = (n > decode_max_tokens()).then(|| crate::kernels::decode_max_scope(n));
         let timer = prof::start(Cat::Embed);
         if let Some(st) = &self.stream {
-            let rows: Vec<(usize, usize)> = tokens.iter().flat_map(|&tk| self.embed.row_ranges(tk as usize, h)).collect();
+            let rows: Vec<(usize, usize)> = tokens.iter().flat_map(|&tk| self.embed.row_spans(tk as usize, h)).collect();
             st.need_ranges(&rows);
         }
         let mut x = vec![0f32; n * ns * h];

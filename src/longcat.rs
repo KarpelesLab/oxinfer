@@ -922,7 +922,7 @@ impl<'a> LongcatModel<'a> {
         let plain = |i: usize| given(i) || self.oe.as_ref().is_some_and(|oe| oe.ignore[tokens[i] as usize]);
         hist.extend((0..t).map(|i| if plain(i) { -1 } else { tokens[i] as i64 }));
         if let Some(s) = &self.stream {
-            let rows: Vec<(usize, usize)> = tokens.iter().flat_map(|&tk| self.embed.row_ranges(tk as usize, h)).collect();
+            let rows: Vec<(usize, usize)> = tokens.iter().flat_map(|&tk| self.embed.row_spans(tk as usize, h)).collect();
             s.need_ranges(&rows);
         }
         let mut x = vec![0f32; t * h];
@@ -937,7 +937,7 @@ impl<'a> LongcatModel<'a> {
                 let mut rows = Vec::with_capacity(t * n);
                 for row in ids.chunks(n) {
                     for (i, &r) in row.iter().enumerate() {
-                        rows.extend(oe.tables[i].row_ranges(r, oe.dim));
+                        rows.extend(oe.tables[i].row_spans(r, oe.dim));
                     }
                 }
                 s.need_ranges(&rows);

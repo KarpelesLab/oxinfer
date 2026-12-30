@@ -110,7 +110,7 @@ impl<'a> NemotronModel<'a> {
                 .flat_map(|&token| {
                     let id = token as usize;
                     self.embed
-                        .row_ranges(if id < self.cfg.vocab_size { id } else { 0 }, self.cfg.hidden_size)
+                        .row_spans(if id < self.cfg.vocab_size { id } else { 0 }, self.cfg.hidden_size)
                 })
                 .collect();
             s.need_ranges(&rows);

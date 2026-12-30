@@ -702,7 +702,7 @@ impl<'a> QwenMtp<'a> {
         let mut cat = vec![0f32; t * 2 * h];
         let table = self.embed.as_ref().unwrap_or(&model.embed);
         if let Some(s) = self.stream.as_ref().or(model.stream.as_ref()) {
-            let rows: Vec<(usize, usize)> = tokens.iter().flat_map(|&tk| table.row_ranges(tk as usize, h)).collect();
+            let rows: Vec<(usize, usize)> = tokens.iter().flat_map(|&tk| table.row_spans(tk as usize, h)).collect();
             s.need_ranges(&rows);
         }
         let mut e = vec![0f32; h];
@@ -756,7 +756,7 @@ impl<'a> QwenMtp<'a> {
         let eps = cfg.rms_norm_eps as f32;
         let table = self.embed.as_ref().unwrap_or(&model.embed);
         if let Some(s) = self.stream.as_ref().or(model.stream.as_ref()) {
-            let rows: Vec<(usize, usize)> = tokens.iter().flat_map(|&tk| table.row_ranges(tk as usize, h)).collect();
+            let rows: Vec<(usize, usize)> = tokens.iter().flat_map(|&tk| table.row_spans(tk as usize, h)).collect();
             s.need_ranges(&rows);
         }
         let _unit = crate::stream::enter(&self.stream, 0);

@@ -3962,10 +3962,10 @@ impl<'a> Model<'a> {
         let timer = prof::start(Cat::Embed);
         if let Some(s) = &self.stream {
             // All rows at once, ahead of the read-ahead, rather than a page fault per lookup.
-            let mut rows: Vec<(usize, usize)> = tokens.iter().flat_map(|&tk| self.embed.row_ranges(tk as usize, h)).collect();
+            let mut rows: Vec<(usize, usize)> = tokens.iter().flat_map(|&tk| self.embed.row_spans(tk as usize, h)).collect();
             if let Some(ple) = &self.ple {
                 let w = nl * cfg.hidden_size_per_layer_input;
-                rows.extend(tokens.iter().flat_map(|&tk| ple.embed.row_ranges(tk as usize, w)));
+                rows.extend(tokens.iter().flat_map(|&tk| ple.embed.row_spans(tk as usize, w)));
             }
             s.need_ranges(&rows);
         }

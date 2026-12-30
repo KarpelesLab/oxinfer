@@ -1142,7 +1142,7 @@ impl<'a> QwenModel<'a> {
         let start = sess.pos;
         let mut x0 = vec![0f32; t * h];
         if let Some(s) = &self.stream {
-            let rows: Vec<(usize, usize)> = tokens.iter().flat_map(|&tk| self.embed.row_ranges(tk as usize, h)).collect();
+            let rows: Vec<(usize, usize)> = tokens.iter().flat_map(|&tk| self.embed.row_spans(tk as usize, h)).collect();
             s.need_ranges(&rows);
         }
         for_chunks(&mut x0, h, t > 1, |ti, row| self.embed.row(tokens[ti] as usize, row));

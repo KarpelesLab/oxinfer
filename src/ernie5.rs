@@ -774,7 +774,7 @@ pub(super) fn forward(
     let start = sess.pos;
     let timer = prof::start(Cat::Embed);
     if let Some(s) = &m.stream {
-        let rows: Vec<(usize, usize)> = tokens.iter().flat_map(|&tk| m.embed.row_ranges(tk as usize, h)).collect();
+        let rows: Vec<(usize, usize)> = tokens.iter().flat_map(|&tk| m.embed.row_spans(tk as usize, h)).collect();
         s.need_ranges(&rows);
     }
     let mut x = vec![0f32; t * n * h];

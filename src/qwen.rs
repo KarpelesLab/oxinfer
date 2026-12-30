@@ -3480,7 +3480,7 @@ impl<'a> QwenModel<'a> {
         } else {
             if let Some(s) = &self.stream {
                 // All rows at once, rather than a page fault per lookup (as the host's pass).
-                let rows: Vec<(usize, usize)> = tokens.iter().flat_map(|&tk| self.embed.row_ranges(tk as usize, h)).collect();
+                let rows: Vec<(usize, usize)> = tokens.iter().flat_map(|&tk| self.embed.row_spans(tk as usize, h)).collect();
                 s.need_ranges(&rows);
             }
             let mut x = crate::kernels::zeros(t * h);
@@ -4207,7 +4207,7 @@ impl<'a> QwenModel<'a> {
         let timer = prof::start(Cat::Embed);
         if let Some(s) = &self.stream {
             // All rows at once, ahead of the read-ahead, rather than a page fault per lookup.
-            let rows: Vec<(usize, usize)> = tokens.iter().flat_map(|&tk| self.embed.row_ranges(tk as usize, h)).collect();
+            let rows: Vec<(usize, usize)> = tokens.iter().flat_map(|&tk| self.embed.row_spans(tk as usize, h)).collect();
             s.need_ranges(&rows);
         }
         // Granite: scaled embeddings, and sublayer outputs scaled as they join the residual.

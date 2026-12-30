@@ -524,7 +524,7 @@ pub(super) fn forward(
             .iter()
             .zip(&image)
             .filter(|x| !x.1)
-            .flat_map(|(&tk, _)| m.embed.row_ranges(tk as usize, h))
+            .flat_map(|(&tk, _)| m.embed.row_spans(tk as usize, h))
             .collect();
         s.need_ranges(&rows);
     }

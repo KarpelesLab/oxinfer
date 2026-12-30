@@ -1684,7 +1684,7 @@ impl<'a> Glm5Model<'a> {
         let embed = self.embed();
         let _timer = prof::start(Cat::Embed);
         if let Some(s) = &self.stream {
-            let rows: Vec<(usize, usize)> = tokens.iter().flat_map(|&tk| embed.row_ranges(tk as usize, h)).collect();
+            let rows: Vec<(usize, usize)> = tokens.iter().flat_map(|&tk| embed.row_spans(tk as usize, h)).collect();
             s.need_ranges(&rows);
         }
         let mut x = vec![0f32; t * n * h];

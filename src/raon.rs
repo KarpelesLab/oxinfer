@@ -729,7 +729,7 @@ impl<'a> RaonModel<'a> {
         let (h, d) = (c.hidden_size, c.per_layer_embedding_dim);
         let w = c.num_hidden_layers * d;
         if let Some(s) = &self.stream {
-            let rows: Vec<(usize, usize)> = tokens.iter().flat_map(|&tk| p.table.row_ranges(tk as usize, w)).collect();
+            let rows: Vec<(usize, usize)> = tokens.iter().flat_map(|&tk| p.table.row_spans(tk as usize, w)).collect();
             s.need_ranges(&rows);
         }
         let mut out = vec![0f32; t * w];
@@ -815,7 +815,7 @@ impl<'a> RaonModel<'a> {
         });
         let timer = prof::start(Cat::Embed);
         if let Some(s) = &self.stream {
-            let rows: Vec<(usize, usize)> = tokens.iter().flat_map(|&tk| self.embed.row_ranges(tk as usize, h)).collect();
+            let rows: Vec<(usize, usize)> = tokens.iter().flat_map(|&tk| self.embed.row_spans(tk as usize, h)).collect();
             s.need_ranges(&rows);
         }
         let mut e = vec![0f32; t * h];
