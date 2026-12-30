@@ -1,6 +1,6 @@
 //! Mistral 5's recurrent prompt scan on a CUDA device with unified memory.
 
-use super::{CudaBackend, GRID_Y_MAX, decode, host_rows, touch_pages_mut};
+use super::{CudaBackend, GRID_Y_MAX, decode, touch_pages_mut};
 use crate::kernels::{axpy, dot, scale_inplace};
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -14,7 +14,7 @@ pub(super) struct Gdp {
 
 impl CudaBackend {
     pub(super) fn gdp_enabled(&self) -> bool {
-        host_rows() && !self.gdp.off.load(Ordering::Relaxed)
+        self.host_rows && !self.gdp.off.load(Ordering::Relaxed)
     }
 
     pub(super) fn scan_gdp(

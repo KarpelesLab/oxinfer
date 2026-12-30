@@ -895,21 +895,11 @@ fn lock_cap() -> Option<u64> {
     })
 }
 
-/// Whether [`Backend::matvec_rows`] hands the kernels the caller's own input and result
-/// buffers ([`host_states`]'s device: a GPU that walks the host's page tables).
-/// `OXINFER_CUDA_HOST_ROWS=0` copies them through the staging buffers as on other devices.
-fn host_rows() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    integrated()
-        && HOST_PAGES.load(Ordering::Relaxed)
-        && *ON.get_or_init(|| std::env::var("OXINFER_CUDA_HOST_ROWS").map_or(true, |v| v != "0"))
-}
-
 /// Most rows of one [`Backend::matvec_rows`] call: what the sweep kernels take (`MVFT` in
 /// `inkling_cuda.cu`).
 const ROWS_MAX: usize = 8;
 
-/// Most floats of a result that [`host_rows`] lets a kernel write in place (64 pages).
+/// Most floats in a matvec result written in place (64 pages) on a GPU with [`CudaBackend::host_rows`].
 const HOST_ROWS_MAX: usize = 1 << 16;
 
 /// The memory an allocation on the device can still take, from what `cuMemGetInfo` gave. On an
@@ -2424,6 +2414,10 @@ pub struct CudaBackend {
     decode_modules: [std::sync::OnceLock<Option<usize>>; 5],
     /// Device where the graph will run, captured before another backend can initialize.
     integrated: bool,
+    /// This GPU walks the host's page tables and may read or write caller
+    /// buffers directly. Capture it before another backend can initialize.
+    /// `OXINFER_CUDA_HOST_ROWS=0` always stages these rows.
+    host_rows: bool,
     /// Expert weights by host address and length: uploaded once, shared by the prefill MoE path
     /// and decode plans, freed with the last [`CacheRefs`] holding them (the model's unload).
     wcache: WCache,
@@ -2601,6 +2595,7 @@ impl CudaBackend {
             ctx,
             decode_modules: Default::default(),
             integrated: integrated != 0,
+            host_rows: integrated != 0 && host_pages != 0 && std::env::var("OXINFER_CUDA_HOST_ROWS").map_or(true, |v| v != "0"),
             wcache: Default::default(),
             gg: gg_cache(),
             packed_seen: Mutex::new(LockedWeights::default()),
@@ -4775,7 +4770,7 @@ struct HostJob<'a> {
 
 impl CudaBackend {
     /// The products of `jobs` on the matvec kernels `k`, their weights, inputs and results the
-    /// host's own memory ([`host_rows`]'s device), each row of each product computed alone.
+    /// host's own memory ([`Self::host_rows`]'s device), each row of each product computed alone.
     ///
     /// A matrix's pages are locked in memory before its first product ([`pin_span`]), which
     /// also reads them in. They are a mapped file's, which the system takes back when it
@@ -5570,7 +5565,7 @@ impl Backend for CudaBackend {
     }
 
     fn takes_packed(&self) -> bool {
-        host_rows() && !self.packed_off.load(Ordering::Relaxed) && self.bind() && self.packed_kernels().is_some()
+        self.host_rows && !self.packed_off.load(Ordering::Relaxed) && self.bind() && self.packed_kernels().is_some()
     }
 
     fn takes_packed_weight(&self, bytes: usize) -> bool {
@@ -5601,7 +5596,7 @@ impl Backend for CudaBackend {
         let fits = |j: &crate::gpu::PackedJob| {
             j.n_in.is_multiple_of(32) && j.codes.len() == j.n_out * j.n_in / 2 && j.scales.len() == j.n_out * j.n_in / 32
         };
-        if jobs.is_empty() || !host_rows() || self.lock_declined() || !jobs.iter().all(fits) || !self.bind() {
+        if jobs.is_empty() || !self.host_rows || self.lock_declined() || !jobs.iter().all(fits) || !self.bind() {
             return false;
         }
         let Some(k) = self.packed_kernels() else { return false };
@@ -5630,13 +5625,13 @@ impl Backend for CudaBackend {
     }
 
     fn can_prelock(&self, bytes: u64) -> bool {
-        host_rows()
+        self.host_rows
             && !self.packed_off.load(Ordering::Relaxed)
             && lock_cap().is_none_or(|cap| bytes <= cap.saturating_sub(self.locked_inplace()))
     }
 
     fn lock_inplace(&self, ranges: &[(usize, usize)]) -> bool {
-        host_rows() && self.pin_ranges(ranges, true)
+        self.host_rows && self.pin_ranges(ranges, true)
     }
 
     fn unlock_inplace(&self, ranges: &[(usize, usize)]) {
@@ -5659,7 +5654,7 @@ impl Backend for CudaBackend {
             || out.len() != t * ne
             || router.len() != ne * h
             || x.len() < t * h
-            || !host_rows()
+            || !self.host_rows
             || self.router_off.load(Ordering::Relaxed)
             || !self.bind()
         {
@@ -5716,7 +5711,7 @@ impl Backend for CudaBackend {
     }
 
     fn takes_index_scores(&self) -> bool {
-        host_rows() && !self.index_off.load(Ordering::Relaxed) && self.index.get() != Some(&0)
+        self.host_rows && !self.index_off.load(Ordering::Relaxed) && self.index.get() != Some(&0)
     }
 
     /// On a device that reads the host's memory in place: the keys are read where the
@@ -5843,7 +5838,7 @@ impl Backend for CudaBackend {
     fn takes_inplace(&self, kind: crate::ggml::GgmlType, n_in: usize) -> bool {
         n_in > 0
             && n_in.is_multiple_of(inplace_cols(kind))
-            && host_rows()
+            && self.host_rows
             && !self.packed_off.load(Ordering::Relaxed)
             && self.bind()
             && self.gg_kernels(kind).is_some()
@@ -5863,7 +5858,7 @@ impl Backend for CudaBackend {
                 // file on a multiple of the file's alignment, 32.)
                 && (j.w.data.as_ptr() as usize).is_multiple_of(32)
         };
-        if !host_rows() || self.lock_declined() || !jobs.iter().all(fits) || !self.bind() {
+        if !self.host_rows || self.lock_declined() || !jobs.iter().all(fits) || !self.bind() {
             return false;
         }
         let Some(k) = self.gg_kernels(kind) else { return false };
@@ -5950,7 +5945,7 @@ impl Backend for CudaBackend {
         // the host already wrote (a vocabulary's logits in a fresh allocation: the device's
         // first write to such a page is slow).
         let t_rows = Instant::now();
-        let direct = host_rows() && jobs.iter().all(|j| (1..=HOST_ROWS_MAX).contains(&(t * j.n_out)));
+        let direct = self.host_rows && jobs.iter().all(|j| (1..=HOST_ROWS_MAX).contains(&(t * j.n_out)));
         let mut staging = None;
         let x_dev = if direct {
             for j in jobs.iter_mut() {
@@ -7516,7 +7511,7 @@ mod tests {
     fn inplace_ggml_rows_match_definition() {
         use crate::ggml::{GgmlType, GgufMatrix, random_blocks};
         let Some(be) = backend() else { return };
-        if !host_rows() {
+        if !be.host_rows {
             let m = GgufMatrix::from_bytes(GgmlType::Q8_0, &random_blocks(GgmlType::Q8_0, 64, &mut 3), 32, 64).unwrap();
             let (x, mut y) = (vec![0.5f32; 64], vec![0f32; 32]);
             let mut jobs = [crate::gpu::InplaceJob {
@@ -7686,7 +7681,7 @@ mod tests {
     #[test]
     fn sparse_mqa_matches_cpu() {
         let Some(be) = backend() else { return };
-        if !host_rows() {
+        if !be.host_rows {
             return;
         }
         for (heads, rows) in [(16, 33), (32, 131)] {
@@ -7701,7 +7696,7 @@ mod tests {
     #[ignore]
     fn sparse_mqa_bench() {
         let Some(be) = backend() else { return };
-        if !host_rows() {
+        if !be.host_rows {
             return;
         }
         for heads in [16, 32] {
@@ -7850,7 +7845,7 @@ mod tests {
             assert!(!be.router_logits(&w, &x, h - 1, t, &mut out[1..=t * ne]));
             assert!(!be.router_logits(&w, &x[1..], h, t, &mut out[1..=t * ne]));
             if !be.router_logits(&w, &x, h, t, &mut out[1..=t * ne]) {
-                assert!(!host_rows(), "declined exact router on a unified-memory device");
+                assert!(!be.host_rows, "declined exact router on a unified-memory device");
                 return;
             }
             assert_eq!((out[0], out[t * ne + 1]), (-7.0, -7.0));
@@ -7867,7 +7862,7 @@ mod tests {
     #[ignore]
     fn router_logits_bench() {
         let Some(be) = backend() else { return };
-        assert!(host_rows());
+        assert!(be.host_rows);
         let mut seed = 61;
         for (t, ne, h) in [(32, 256, 2048), (128, 128, 4096), (128, 512, 3072), (512, 512, 3072)] {
             let w: Vec<f32> = (0..ne * h).map(|_| rnd(&mut seed)).collect();
@@ -7922,7 +7917,7 @@ mod tests {
             let stride = positions + 5;
             let mut out = vec![-7f32; n * stride];
             if !be.index_scores(&q, &w, &keys, d, ni, &counts, stride, &mut out) {
-                assert!(!host_rows(), "index_scores declined on a device that reads the host's pages");
+                assert!(!be.host_rows, "index_scores declined on a device that reads the host's pages");
                 eprintln!("this device does not read the host's memory in place: skipped");
                 return;
             }
@@ -8008,7 +8003,7 @@ mod tests {
                 .collect();
             if !be.matvec_packed(&mut jobs) {
                 assert!(
-                    !host_rows(),
+                    !be.host_rows,
                     "matvec_packed declined {t} rows on a device that reads the host's pages"
                 );
                 eprintln!("this device does not read the host's memory in place: skipped");

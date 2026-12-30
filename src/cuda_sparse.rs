@@ -1,7 +1,7 @@
 //! Mistral 5's prompt attention over a host KV cache on a unified CUDA device.
 //! The selection and KV rows stay in place. Only the scores use device scratch.
 
-use super::{CudaBackend, decode, host_rows, touch_pages_mut};
+use super::{CudaBackend, decode, touch_pages_mut};
 use crate::gpu::AttnJob;
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -44,7 +44,7 @@ impl CudaBackend {
             || j.hd != HD
             || j.nkv != 1
             || !matches!(heads, 16 | 32)
-            || !host_rows()
+            || !self.host_rows
             || self.sparse.off.load(Ordering::Relaxed)
             || !self.bind()
         {
