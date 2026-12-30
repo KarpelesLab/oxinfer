@@ -336,8 +336,8 @@ thread_local! {
 #[inline(always)]
 fn for_groups(kind: GgmlType, src: &[u8], n: usize, mut f: impl FnMut(usize, &[u32; 8])) {
     debug_assert!(n.is_multiple_of(8));
-    let rb = kind.row_bytes(n);
-    assert!(src.len() >= rb);
+    let rb = src.len();
+    assert!(rb >= kind.row_bytes(n));
     let p = src.as_ptr();
     // 64 bits from bit `bit` on (zero past the row's end, as the reference's zero-extended words).
     let rd = |bit: usize| -> u64 {
@@ -440,6 +440,14 @@ fn sum_lanes(acc: [f32; 8]) -> f32 {
 /// Decodes one row of a LookAtMyQuant matrix: `table[index] * scale` per weight (still in the
 /// rotated basis), as the reference's `decode_trellis` / `decode_lm` compute it in f32.
 pub(crate) fn decode_row(kind: GgmlType, src: &[u8], scale: f32, table: &[f32], out: &mut [f32]) {
+    decode_columns(kind, &src[..kind.row_bytes(out.len())], scale, table, out)
+}
+
+/// Decode a column tile from its first byte in storage order. For
+/// reverse trellises, `src` includes the rest of the row after the tile:
+/// a 12-bit window may reach into the preceding columns. Only at the
+/// actual end of the row should the decoders zero-extend their loads.
+pub(crate) fn decode_columns(kind: GgmlType, src: &[u8], scale: f32, table: &[f32], out: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
     if x86::decode(kind, src, scale, table, out) {
         return;

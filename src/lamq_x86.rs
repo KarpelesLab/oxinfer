@@ -381,7 +381,7 @@ pub(super) fn decode(kind: GgmlType, src: &[u8], scale: f32, table: &[f32], y: &
         return false;
     }
     let wide = crate::kernels::simd::avx512();
-    let src = &src[..kind.row_bytes(n)];
+    assert!(src.len() >= kind.row_bytes(n));
     assert!(table.len() >= table_len(kind));
     use GgmlType::*;
     // SAFETY: enabled checks the instruction set, minimum row length
@@ -421,8 +421,11 @@ unsafe fn decode_lm<const K: usize>(src: &[u8], scale: f32, table: &[f32], y: &m
 unsafe fn decode8<const K: usize, const TR: bool>(src: &[u8], scale: f32, table: &[f32], y: &mut [f32]) {
     let sc = _mm256_set1_ps(scale);
     let groups = y.len() / 8;
+    // The trellis decoder counts backwards from the end of the row,
+    // including the skipped groups retained for window overlap.
+    let skip = if TR { src.len() / K - groups } else { 0 };
     for g in 0..groups {
-        let w = lookup8::<K, TR>(src, g, table);
+        let w = lookup8::<K, TR>(src, skip + g, table);
         _mm256_storeu_ps(y.as_mut_ptr().add(g * 8), _mm256_mul_ps(w, sc));
     }
 }

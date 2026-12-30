@@ -89,6 +89,35 @@ fn decoders_match_the_reference() {
     }
 }
 
+/// Decode tiles in their own right, including windows crossing from
+/// an earlier trellis column and the 32-weight scalar RTR1 tail.
+#[test]
+fn column_tiles_match_whole_rows() {
+    let mut seed = 153u64;
+    let (m, n) = (5, 1056);
+    for kind in KINDS {
+        let mut codes = PageVec::<u8>::zeroed(m * kind.row_bytes(n));
+        for b in codes.iter_mut() {
+            *b = lcg(&mut seed) as u8;
+        }
+        let table: Vec<_> = (0..table_len(kind)).map(|i| i as f32 - 0.125).collect();
+        let mat = matrix(kind, codes.into(), &[0.0, -1.5, 0.75, 1.25, 3.0], &table, m, n).unwrap();
+        let mut rows = vec![0.0; 3 * n];
+        mat.dequantize_rows(1, 4, &mut rows);
+        for (k0, k1) in [(0, 256), (32, 64), (96, 608), (512, 1024), (1024, n)] {
+            let w = k1 - k0;
+            let mut tile = vec![0.0; 3 * w];
+            assert!(mat.dequantize_block(1, 4, k0, k1, &mut tile));
+            for (a, b) in tile.chunks_exact(w).zip(rows.chunks_exact(n)) {
+                assert_eq!(a, &b[k0..k1], "{kind} {k0}..{k1}");
+            }
+        }
+        let mut untouched = [42.0; 96];
+        assert!(!mat.dequantize_block(1, 4, 1, 33, &mut untouched));
+        assert_eq!(untouched, [42.0; 96]);
+    }
+}
+
 /// A packed matrix through `run_jobs` (1 to 8 tokens) and the f32 path (`dequantize_rows`)
 /// against the dense weight `table[index] * scale`.
 #[test]

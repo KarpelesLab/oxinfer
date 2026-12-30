@@ -601,14 +601,7 @@ impl GgufMatrix {
             return;
         }
         if self.kind.is_lamq() {
-            let bs = self
-                .block_scales
-                .as_ref()
-                .expect("a LookAtMyQuant matrix without its scales and table");
-            let (sc, lut) = bs.s.split_at(self.n_out);
-            for (i, r) in (r0..r1).enumerate() {
-                crate::lamq::decode_row(self.kind, self.row(r), sc[r], lut, &mut out[i * n..(i + 1) * n]);
-            }
+            self.dequantize_lamq(r0, r1, 0, n, out);
             return;
         }
         if self.kind == GgmlType::I8 {
@@ -651,6 +644,25 @@ impl GgufMatrix {
         }
     }
 
+    fn dequantize_lamq(&self, r0: usize, r1: usize, k0: usize, k1: usize, out: &mut [f32]) {
+        let bs = self
+            .block_scales
+            .as_ref()
+            .expect("a LookAtMyQuant matrix without its scales and table");
+        let (sc, lut) = bs.s.split_at(self.n_out);
+        let n = k1 - k0;
+        // Keep the high bytes of a reverse trellis so its first
+        // window can overlap the previous tile (see decode_columns).
+        let bytes = if crate::lamq::is_trellis(self.kind) {
+            self.kind.row_bytes(self.n_in - k1)..self.row_bytes()
+        } else {
+            self.kind.row_bytes(k0)..self.kind.row_bytes(k1)
+        };
+        for (i, r) in (r0..r1).enumerate() {
+            crate::lamq::decode_columns(self.kind, &self.row(r)[bytes.clone()], sc[r], lut, &mut out[i * n..(i + 1) * n]);
+        }
+    }
+
     /// Whole blocks of a row (`src`) into their `o.len()` elements, through NEON or AVX2 where
     /// available. Any external block scales are applied by the caller after expansion.
     fn dequant_bytes(&self, src: &[u8], o: &mut [f32]) {
@@ -669,13 +681,20 @@ impl GgufMatrix {
 
     /// Columns `k0..k1` of rows `r0..r1` into `out` (f32 row-major, `(r1 - r0) * (k1 - k0)`),
     /// the values [`Self::dequantize_rows`] gives there; false (nothing written) when the
-    /// columns do not fall on block boundaries or the matrix has block scales.
+    /// columns do not fall on block boundaries or the matrix has unsupported block scales.
     pub fn dequantize_block(&self, r0: usize, r1: usize, k0: usize, k1: usize, out: &mut [f32]) -> bool {
         let (bs, ts) = (self.kind.block_size(), self.kind.type_size());
-        if self.block_scales.is_some() || matches!(self.kind, GgmlType::I8 | GgmlType::F8E4M3) {
+        if !k0.is_multiple_of(bs) || !k1.is_multiple_of(bs) || k1 > self.n_in || k0 >= k1 {
             return false;
         }
-        if !k0.is_multiple_of(bs) || !k1.is_multiple_of(bs) || k1 > self.n_in || k0 >= k1 {
+        if self.kind.is_lamq() {
+            if self.block_scales.is_none() {
+                return false;
+            }
+            self.dequantize_lamq(r0, r1, k0, k1, out);
+            return true;
+        }
+        if self.block_scales.is_some() || matches!(self.kind, GgmlType::I8 | GgmlType::F8E4M3) {
             return false;
         }
         let n = k1 - k0;
