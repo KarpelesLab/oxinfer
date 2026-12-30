@@ -663,6 +663,31 @@ fn top_tokens(logits: &[f32], k: usize) -> Vec<u32> {
     idx
 }
 
+/// On a long list (especially nucleus sampling without top-k), read each
+/// scattered logit once. The high word orders by decreasing logit and the
+/// low word breaks ties by increasing token id, exactly as in `rank_cmp`.
+fn rank_indices(logits: &[f32], idx: &mut [u32]) {
+    if idx.len() < 128 {
+        idx.sort_unstable_by(|&a, &b| rank_cmp(logits, a, b));
+        return;
+    }
+    let mut keys: Vec<u64> = idx
+        .iter()
+        .map(|&i| {
+            let l = logits[i as usize];
+            let bits = if l.is_nan() { f32::NEG_INFINITY } else { l }.to_bits();
+            // Ascending float order flips the sign bit of positive
+            // values and every bit of negative values (including -0).
+            let ascending = bits ^ (((bits as i32 >> 31) as u32) | 0x8000_0000);
+            ((!ascending as u64) << 32) | i as u64
+        })
+        .collect();
+    keys.sort_unstable();
+    for (i, key) in idx.iter_mut().zip(keys) {
+        *i = key as u32;
+    }
+}
+
 /// The candidates of a draw with top-k, top-p or min-p cuts, in rank order (decreasing logit,
 /// then increasing token id: [`rank_cmp`]), with their weights `exp((l - max) * inv_t)`, how
 /// many survive the cuts and the sum of their weights:
@@ -684,7 +709,6 @@ pub(crate) fn cut_candidates(
 ) -> (Vec<u32>, Vec<f32>, usize, f32) {
     let n = logits.len();
     let kk = if top_k == 0 { n } else { top_k.min(n) };
-    let cmp = |a: &u32, b: &u32| rank_cmp(logits, *a, *b);
     let (mut idx, full, total_w): (Vec<u32>, Vec<f32>, f32) = if kk < n {
         (top_tokens(logits, kk), Vec::new(), 0.0)
     } else {
@@ -705,7 +729,7 @@ pub(crate) fn cut_candidates(
     if idx.is_empty() {
         idx.push(argmax(logits));
     }
-    idx.sort_unstable_by(cmp);
+    rank_indices(logits, &mut idx);
     let max = logits[idx[0] as usize];
     let w: Vec<f32> = idx
         .iter()
@@ -1037,13 +1061,13 @@ mod tests {
     }
 
     #[test]
-    fn bounded_top_k_matches_full_ranking() {
+    fn packed_ranks_and_bounded_top_k_match_full_ranking() {
         let mut seed = 191u32;
         let mut random = || {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
             seed
         };
-        for n in [2, 34, 57, 65, 81, 1024, 4097] {
+        for n in [2, 34, 57, 65, 81, 127, 128, 129, 1024, 4097] {
             for row in [
                 (0..n).map(|i| i as f32).collect::<Vec<_>>(),
                 (0..n).map(|i| -(i as f32)).collect(),
@@ -1057,11 +1081,14 @@ mod tests {
             ] {
                 let cmp = |a: &u32, b: &u32| rank_cmp(&row, *a, *b);
                 let mut all = (0..row.len() as u32).collect::<Vec<_>>();
+                let mut reverse = all.iter().rev().copied().collect::<Vec<_>>();
                 all.sort_unstable_by(cmp);
+                rank_indices(&row, &mut reverse);
+                assert_eq!(reverse, all, "{n} logits");
                 for k in [1, 2, 20, 40, 256, n / 3, n - 1] {
                     if k > 0 && k < n {
                         let mut top = top_tokens(&row, k);
-                        top.sort_unstable_by(cmp);
+                        rank_indices(&row, &mut top);
                         assert_eq!(top, all[..k], "{n} logits, top {k}");
                     }
                 }
