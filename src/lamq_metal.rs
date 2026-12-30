@@ -4158,6 +4158,10 @@ mod tests {
         for kind in kinds {
             for &(n_out, n_in, fold, idx, mode) in &[
                 (300usize, 512usize, false, false, 0u32),
+                // Three or six stripes per row. The block must use two or
+                // four SIMD groups so an additive row is never written twice.
+                (509, 768, false, false, 1),
+                (512, 1536, false, false, 1),
                 (4100, 256, false, false, 1),
                 (2048, 1024, false, true, 0),
                 (9000, 1024, false, false, 2),
