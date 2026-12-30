@@ -641,37 +641,84 @@ unsafe fn gemm_x16_avx512<W: LoadW4, const R: usize>(
     }
 }
 
-/// One column block of the cache-blocked prefill GEMM: `acc[r][c] += sum_k w[r][k] * x[k][c]`
-/// for `rows` (16 or 8) rows of `kn` dequantized weights each (row-major at `w`) and the 16
-/// tokens of the panels `xa` and `xb` (`[kn][8]`), `acc` being `[rows][16]`. The sums continue
-/// the fused multiply-add chains of the previous column block in column order.
+/// Add a column block of dequantized weights to each token panel's
+/// partial sums. Four panels of eight tokens share each weight load.
+/// The last one to three panels use the 16-token kernel, repeating
+/// the last panel if needed. Only valid tokens are stored by the caller.
 ///
 /// # Safety
-/// [`avx512`] is true; the pointers cover what is named.
-pub unsafe fn gemm_acc_avx512(w: *const f32, rows: usize, kn: usize, xa: *const f32, xb: *const f32, acc: *mut f32) {
-    if rows == 16 {
-        gemm_acc::<16>(w, kn, xa, xb, acc)
-    } else {
-        debug_assert_eq!(rows, 8);
-        gemm_acc::<8>(w, kn, xa, xb, acc)
+/// [`avx512`] is true. `w` holds `rows` (8 or 16) rows of `kn` floats.
+/// Starting at `xt` there are `tiles` panels, each containing `kn`
+/// groups of eight floats with `stride` floats between panel starts.
+/// `acc` holds a 16-by-16 tile for each pair of panels, rounded up.
+pub unsafe fn gemm_acc_avx512(w: *const f32, rows: usize, kn: usize, xt: *const f32, stride: usize, tiles: usize, acc: *mut f32) {
+    debug_assert!(matches!(rows, 8 | 16));
+    let full = tiles / 4 * 4;
+    for t in (0..full).step_by(4) {
+        let x = xt.add(t * stride);
+        for r in (0..rows).step_by(8) {
+            gemm_acc::<8, 2>(w.add(r * kn), kn, x, stride, acc.add(t / 2 * 256 + 16 * r));
+        }
+    }
+    for t in (full..tiles).step_by(2) {
+        let x = xt.add(t * stride);
+        let pitch = if t + 1 < tiles { stride } else { 0 };
+        let a = acc.add(t / 2 * 256);
+        if rows == 16 {
+            gemm_acc::<16, 1>(w, kn, x, pitch, a);
+        } else {
+            gemm_acc::<8, 1>(w, kn, x, pitch, a);
+        }
     }
 }
 
-#[target_feature(enable = "avx512f,avx2,fma")]
-unsafe fn gemm_acc<const R: usize>(w: *const f32, kn: usize, xa: *const f32, xb: *const f32, acc: *mut f32) {
-    let mut a = [_mm512_setzero_ps(); R];
-    for r in 0..R {
-        a[r] = _mm512_loadu_ps(acc.add(16 * r));
+/// Keep the row stride constant in the default block, and support
+/// arbitrary block sizes and the last, possibly shorter, block.
+#[inline(always)]
+unsafe fn gemm_acc<const R: usize, const P: usize>(w: *const f32, kn: usize, xt: *const f32, stride: usize, acc: *mut f32) {
+    if kn == 512 {
+        gemm_acc_tile::<R, P, 512>(w, kn, xt, stride, acc)
+    } else {
+        gemm_acc_tile::<R, P, 0>(w, kn, xt, stride, acc)
     }
-    for k in 0..kn {
-        let lo = _mm512_castpd256_pd512(_mm256_castps_pd(_mm256_loadu_ps(xa.add(k * 8))));
-        let xv = _mm512_castpd_ps(_mm512_insertf64x4::<1>(lo, _mm256_castps_pd(_mm256_loadu_ps(xb.add(k * 8)))));
+}
+
+/// R rows by P pairs of panels. Each output keeps one fused
+/// multiply-add chain, in column order across successive calls.
+#[target_feature(enable = "avx512f,avx2,fma")]
+unsafe fn gemm_acc_tile<const R: usize, const P: usize, const K: usize>(
+    w: *const f32,
+    kn: usize,
+    xt: *const f32,
+    stride: usize,
+    acc: *mut f32,
+) {
+    let kn = if K == 0 { kn } else { K };
+    let mut a = [[_mm512_setzero_ps(); R]; P];
+    for p in 0..P {
         for r in 0..R {
-            a[r] = _mm512_fmadd_ps(_mm512_set1_ps(*w.add(r * kn + k)), xv, a[r]);
+            a[p][r] = _mm512_loadu_ps(acc.add(256 * p + 16 * r));
         }
     }
-    for r in 0..R {
-        _mm512_storeu_ps(acc.add(16 * r), a[r]);
+    for k in 0..kn {
+        let mut xv = [_mm512_setzero_ps(); P];
+        for p in 0..P {
+            let xa = xt.add(2 * p * stride + k * 8);
+            let xb = xa.add(stride);
+            let lo = _mm512_castpd256_pd512(_mm256_castps_pd(_mm256_loadu_ps(xa)));
+            xv[p] = _mm512_castpd_ps(_mm512_insertf64x4::<1>(lo, _mm256_castps_pd(_mm256_loadu_ps(xb))));
+        }
+        for r in 0..R {
+            let v = _mm512_set1_ps(*w.add(r * kn + k));
+            for p in 0..P {
+                a[p][r] = _mm512_fmadd_ps(v, xv[p], a[p][r]);
+            }
+        }
+    }
+    for p in 0..P {
+        for r in 0..R {
+            _mm512_storeu_ps(acc.add(256 * p + 16 * r), a[p][r]);
+        }
     }
 }
 

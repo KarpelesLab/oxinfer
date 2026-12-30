@@ -4182,12 +4182,9 @@ unsafe fn gemm_blocked<M: QMat>(m: &M, xt: &[f32], t: usize, kb: usize, r0: usiz
                     assert!(k0 == 0 && g == 0, "column blocks declined after the first");
                     return r0;
                 }
-                for p in 0..np {
-                    let xa = xt.as_ptr().add((2 * p * n_in + k0) * TN);
-                    // An odd last panel is paired with itself; its second copy is not stored.
-                    let xb = if 2 * p + 1 < tiles { xa.add(n_in * TN) } else { xa };
-                    simd::gemm_acc_avx512(w.as_ptr(), rows, kn, xa, xb, acc.as_mut_ptr().add((g * np + p) * 256));
-                }
+                let panels = xt.as_ptr().add(k0 * TN);
+                let sums = acc.as_mut_ptr().add(g * np * 256);
+                simd::gemm_acc_avx512(w.as_ptr(), rows, kn, panels, n_in * TN, tiles, sums);
             }
             k0 += kn;
         }
@@ -5134,7 +5131,12 @@ mod tests {
                 (12, 512, 8),
                 (16, 512, 8),
                 (23, 256, 16),
+                (25, 256, 0),
+                (32, 512, 8),
                 (40, 512, 0),
+                (48, 512, 16),
+                (55, 256, 3),
+                (71, 512, 0),
                 (40, 4096, 3),
             ] {
                 let x: Vec<f32> = (0..t * n_in).map(|_| lcg(&mut s)).collect();
