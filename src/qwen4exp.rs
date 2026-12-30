@@ -771,7 +771,7 @@ fn qsa_score(qn: &[f32], kb: &[f32], d: usize, scale: f32) -> f32 {
 /// of each block, so adjacent keys are `ratio * d` floats apart.
 fn qsa_scores(qn: &[f32], ic: &IdxCache, ratio: usize, first: usize, scores: &mut [f32], scale: f32) {
     let d = ic.kv.hd;
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     let done = if d == 128 && qn.len() == 4 * 128 && !scores.is_empty() {
         let keys = ic.kv.v_from((first + 1) * ratio - 1, 0);
         let done = crate::attn::index::add(scores, keys, ratio * d, qn, &[1.0; 4]);
@@ -782,7 +782,7 @@ fn qsa_scores(qn: &[f32], ic: &IdxCache, ratio: usize, first: usize, scores: &mu
     } else {
         0
     };
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let done = 0;
     for (i, s) in scores.iter_mut().enumerate().skip(done) {
         *s = qsa_score(qn, ic.pooled(first + i, ratio), d, scale);

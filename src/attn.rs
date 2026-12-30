@@ -26,6 +26,9 @@ use crate::kernels::{KvElem, dot_kv};
 use crate::pool;
 use std::ops::Range;
 
+#[cfg(target_arch = "aarch64")]
+#[path = "attn_index_neon.rs"]
+pub(crate) mod index;
 #[cfg(target_arch = "x86_64")]
 #[path = "attn_index_x86.rs"]
 pub(crate) mod index;
@@ -1094,6 +1097,47 @@ mod tests {
     fn lcg(seed: &mut u64) -> f32 {
         *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         ((*seed >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
+    }
+
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[test]
+    fn index_scores_match_independent_dot_products() {
+        let mut seed = 0x1234_5678u64;
+        let mut values = |n: usize| -> Vec<_> {
+            (0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    (seed >> 40) as f32 / 8_388_608.0 - 1.0
+                })
+                .collect()
+        };
+        // Offsets exercise unaligned weights, keys and queries. Leave
+        // no padding after the final strided key.
+        for heads in [4, 8, 12] {
+            let q = &values(heads * 128 + 1)[1..];
+            let w = &values(heads + 1)[1..];
+            for stride in [128, 512] {
+                for n in 1..=17 {
+                    let keys = &values((n - 1) * stride + 129)[1..];
+                    let mut got = values(n);
+                    let mut want = got.clone();
+                    let done = index::add(&mut got, keys, stride, q, w);
+                    #[cfg(target_arch = "aarch64")]
+                    assert_eq!(done, n / 4 * 4);
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        let width = if n >= 4 && crate::kernels::simd::avx512() { 4 } else { 2 };
+                        assert_eq!(done, if crate::kernels::simd::avx2() { n / width * width } else { 0 });
+                    }
+                    for (i, o) in want[..done].iter_mut().enumerate() {
+                        for (query, weight) in q.as_chunks::<128>().0.iter().zip(w) {
+                            *o += weight * crate::kernels::dot(query, &keys[i * stride..][..128]).max(0.0);
+                        }
+                    }
+                    assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()));
+                }
+            }
+        }
     }
 
     #[test]

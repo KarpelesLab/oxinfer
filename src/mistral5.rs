@@ -1959,7 +1959,7 @@ fn index_pairs(scores: &mut [f32], keys: &[f32], q: &[f32], w: &[f32]) {
     debug_assert_eq!(keys.len(), scores.len() * 128);
     debug_assert_eq!(q.len(), w.len() * 128);
     debug_assert!(w.len().is_multiple_of(2));
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     let (scores, keys) = {
         let done = crate::attn::index::add(scores, keys, 128, q, w);
         if done == scores.len() {
@@ -1990,8 +1990,14 @@ fn index_pairs(scores: &mut [f32], keys: &[f32], q: &[f32], w: &[f32]) {
 fn index_select_host(q: &[f32], w: &[f32], keys: &[f32], d: usize, ni: usize, counts: &[usize], topk: usize) -> Vec<Vec<u32>> {
     /// Rows a task scores together.
     const GROUP: usize = 8;
-    /// Positions a task scores of a row whose positions are split.
-    const SPAN: usize = 4096;
+    // Split a short pass over positions. On ARM a task of 256 keys
+    // gives several cores work even just past Nano's 2048-key cutoff.
+    // It still covers four complete blocks of the NEON kernel.
+    let span = if cfg!(target_arch = "aarch64") && d == 128 && ni.is_multiple_of(2) {
+        256
+    } else {
+        4096
+    };
     // Keys a block: 32 KB of them.
     let kb = (8192 / d.max(1)).max(1);
     // Adds, for rows `r0..`, the scores of the positions from `lo` on to `ss[r - r0]` (a
@@ -2031,7 +2037,7 @@ fn index_select_host(q: &[f32], w: &[f32], keys: &[f32], d: usize, ni: usize, co
     if n < 2 * GROUP {
         for (r, out) in sel.iter_mut().enumerate() {
             let mut s = vec![0f32; counts[r]];
-            for_chunks(&mut s, SPAN, true, |ci, part| score(r, &mut [part], ci * SPAN));
+            for_chunks(&mut s, span, true, |ci, part| score(r, &mut [part], ci * span));
             *out = top_positions(&s, topk);
         }
         return sel;
@@ -4863,11 +4869,11 @@ pub(crate) mod tests {
                 })
                 .collect()
         };
-        let keys = values(129 * 128);
+        let keys = values(513 * 128);
         for ni in [2, 4, 8] {
             let q = values(ni * 128);
             let w = values(ni);
-            let mut got = vec![0.; 129];
+            let mut got = vec![0.; 513];
             index_pairs(&mut got, &keys, &q, &w);
             for (i, key) in keys.as_chunks::<128>().0.iter().enumerate() {
                 let mut want = 0f32;
@@ -4876,6 +4882,12 @@ pub(crate) mod tests {
                 }
                 assert_eq!(got[i].to_bits(), want.to_bits(), "{ni} heads, position {i}");
             }
+            // Two whole spans on ARM and a scalar tail. The selected
+            // positions must match scoring the entire row at once.
+            assert_eq!(
+                index_select_host(&q, &w, &keys, 128, ni, &[513], 100)[0],
+                crate::attn::top::reference(&got, 100)
+            );
         }
     }
 
