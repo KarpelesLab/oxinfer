@@ -586,9 +586,9 @@ impl Sampler {
             let u = self.next_f32();
             return draw_weights(&w, total, u);
         }
-        let (idx, w, cut, _) = cut_candidates(&logits, 1.0 / self.temperature, self.top_k, self.top_p, self.min_p, masked);
+        let (idx, w, cut, total) = cut_candidates(&logits, 1.0 / self.temperature, self.top_k, self.top_p, self.min_p, masked);
         let u = self.next_f32();
-        idx[draw_prefix(&prefix_sums(&w[..cut]), u)]
+        idx[draw_prefix(&w[..cut], total, u)]
     }
 }
 
@@ -744,46 +744,48 @@ pub(crate) fn cut_candidates(
             }
         })
         .collect();
-    let p = prefix_sums(&w);
-    let mut m = idx.len();
-    if top_p < 1.0 {
-        let d = if kk < n { p[kk - 1] } else { total_w };
-        let target = top_p * d;
-        if let Some(r) = p.iter().position(|&x| x >= target) {
-            m = m.min(r + 1);
-        }
-    }
+    // Only a top-k set needs an extra sum to find the top-p target.
+    // Without top-k we already have the weight of the whole vocabulary.
+    let target = if top_p < 1.0 {
+        let d = if kk < n { w.iter().fold(0f32, |a, &x| a + x) } else { total_w };
+        Some(top_p * d)
+    } else {
+        None
+    };
+    let mut m = w.len();
     if min_p > 0.0
         && let Some(r) = w.iter().position(|&x| x < min_p)
     {
-        m = m.min(r);
+        m = r.max(1);
     }
-    let mut m = m.max(1);
     if masked {
         while m > 1 && w[m - 1] <= 0.0 {
             m -= 1;
         }
     }
-    let total = p[m - 1];
+    let mut total = 0f32;
+    for (j, &weight) in w[..m].iter().enumerate() {
+        total += weight;
+        if target.is_some_and(|t| total >= t) {
+            m = j + 1;
+            break;
+        }
+    }
     (idx, w, m, total)
 }
 
-/// The inclusive prefix sums of `w`.
-fn prefix_sums(w: &[f32]) -> Vec<f32> {
+/// The first index whose prefix sum reaches `u` times the total (the last
+/// index when rounding leaves it short). Add in rank order, as in the cut.
+fn draw_prefix(w: &[f32], total: f32, u: f32) -> usize {
+    let r = u * total;
     let mut acc = 0f32;
-    w.iter()
-        .map(|&x| {
-            acc += x;
-            acc
-        })
-        .collect()
-}
-
-/// The first index whose prefix sum (`p`, nondecreasing) reaches `u` times the last (the last
-/// index when rounding leaves it short).
-fn draw_prefix(p: &[f32], u: f32) -> usize {
-    let r = u * p[p.len() - 1];
-    p.iter().position(|&x| x >= r).unwrap_or(p.len() - 1)
+    for (i, &weight) in w.iter().enumerate() {
+        acc += weight;
+        if acc >= r {
+            return i;
+        }
+    }
+    w.len() - 1
 }
 
 /// Whether devices may choose sampled tokens themselves ([`Sampler::device_sampling`]; default
@@ -848,8 +850,8 @@ impl DeviceSampling {
         if self.whole(penalized.len()) {
             return sample_full(penalized, inv_t, u);
         }
-        let (idx, w, m, _) = cut_candidates(penalized, inv_t, self.top_k, self.top_p, self.min_p, false);
-        idx[draw_prefix(&prefix_sums(&w[..m]), u)]
+        let (idx, w, m, total) = cut_candidates(penalized, inv_t, self.top_k, self.top_p, self.min_p, false);
+        idx[draw_prefix(&w[..m], total, u)]
     }
 }
 
@@ -864,14 +866,32 @@ fn full_weights(logits: &[f32], inv_t: f32) -> (Vec<f32>, f64) {
     crate::kernels::wide(
         #[inline(always)]
         || {
-            for (wc, lc) in w.chunks_mut(1024).zip(logits.chunks(1024)) {
+            const BLOCK: usize = 1024;
+            const GROUP: usize = 4 * BLOCK;
+            for (wc, lc) in w.chunks_mut(GROUP).zip(logits.chunks(GROUP)) {
                 for (o, &l) in wc.iter_mut().zip(lc) {
                     // (fast_exp clamps: -inf and NaN by hand.)
                     let e = crate::kernels::fast_exp((l - max) * inv_t);
                     *o = if l > f32::NEG_INFINITY { e } else { 0.0 };
                 }
-                // Keep the same order of addition as the scalar loop.
-                total += wc.iter().fold(0f32, |a, &x| a + x) as f64;
+                // Interleave four independent sums to hide addition
+                // latency. Preserve the order within each 1024-token
+                // block and the order of the f64 additions across them.
+                if wc.len() == GROUP {
+                    let mut sums = [0f32; 4];
+                    for j in 0..BLOCK {
+                        for i in 0..4 {
+                            sums[i] += wc[i * BLOCK + j];
+                        }
+                    }
+                    for sum in sums {
+                        total += sum as f64;
+                    }
+                } else {
+                    for block in wc.chunks(BLOCK) {
+                        total += block.iter().fold(0f32, |a, &x| a + x) as f64;
+                    }
+                }
             }
         },
     );
@@ -1098,7 +1118,7 @@ mod tests {
 
     #[test]
     fn full_weights_match_the_scalar_sums() {
-        let mut row: Vec<_> = (0..16389).map(|i| ((i * 5137) % 8191) as f32 / 219.0 - 37.0).collect();
+        let mut row: Vec<_> = (0..19461).map(|i| ((i * 5137) % 8191) as f32 / 219.0 - 37.0).collect();
         for i in (0..row.len()).step_by(13) {
             row[i] = if i % 2 == 0 { f32::NAN } else { f32::NEG_INFINITY };
         }
