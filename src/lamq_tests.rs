@@ -1149,6 +1149,20 @@ fn tiny_pack_gpu_check(dev: &str) {
 }
 
 #[test]
+fn routed_inputs_borrow_contiguous_runs_and_pack_sparse_rows() {
+    let x = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+    let one = expert_rows(&x, 2, &[(2, 0.5)]);
+    assert!(matches!(one, Cow::Borrowed(_)));
+    assert_eq!(&*one, &[5.0, 6.0]);
+    let run = expert_rows(&x, 2, &[(1, 0.2), (2, 0.3), (3, 0.4)]);
+    assert!(matches!(run, Cow::Borrowed(_)));
+    assert_eq!(&*run, &x[2..]);
+    let sparse = expert_rows(&x, 2, &[(0, 0.1), (2, 0.3), (3, 0.4)]);
+    assert!(matches!(sparse, Cow::Owned(_)));
+    assert_eq!(&*sparse, &[1.0, 2.0, 5.0, 6.0, 7.0, 8.0]);
+}
+
+#[test]
 fn cold_hit_ratio_counts_only_lookups() {
     let mut stats = ColdStats::default();
     assert_eq!(stats.hit_ratio(), None);

@@ -39,6 +39,7 @@ use crate::quant::{PageVec, QBuf, f16_to_f32};
 use crate::safetensors::{ModelFiles, SafeTensors};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -1685,6 +1686,21 @@ pub(crate) struct ColdDesc {
     pub x: XDesc,
 }
 
+/// The routes of one active expert, in strictly increasing token order.
+/// A contiguous run (including any single token) is already laid out for
+/// the projection. Copy sparse runs just once into a right-sized buffer.
+fn expert_rows<'a>(x: &'a [f32], h: usize, routes: &[(usize, f32)]) -> Cow<'a, [f32]> {
+    let first = routes[0].0;
+    if routes.last().unwrap().0 + 1 == first + routes.len() {
+        return Cow::Borrowed(&x[first * h..(first + routes.len()) * h]);
+    }
+    let mut rows = Vec::with_capacity(routes.len() * h);
+    for &(ti, _) in routes {
+        rows.extend_from_slice(&x[ti * h..(ti + 1) * h]);
+    }
+    Cow::Owned(rows)
+}
+
 /// `y = W x` for each expert of a stage, all in one parallel region of the decode kernel (each
 /// row decoded once for all the expert's tokens). `xs[i]` (`[n_i, n_in]`) and `ys[i]` (`[n_i,
 /// n_out]`) are expert `i`'s input and output.
@@ -1763,24 +1779,19 @@ impl Experts<'_> {
             .map(|&e| self.hot[e].as_ref().unwrap_or_else(|| cold_weights.next().unwrap().as_ref()))
             .collect();
         let ns: Vec<usize> = toks.iter().map(Vec::len).collect();
-        // The gate/up input, rotated once; each expert's rows of it.
-        let mut xr = vec![0f32; t * h];
-        self.gu_in.apply(&x[..t * h], h, &mut xr);
-        let gathered: Vec<Option<Vec<f32>>> = toks
-            .iter()
-            .map(|tk| (tk.len() != t).then(|| tk.iter().flat_map(|&(ti, _)| &xr[ti * h..(ti + 1) * h]).copied().collect()))
-            .collect();
-        // nvfp4r gate/up sides read the unrotated input.
-        let raw: Vec<Option<Vec<f32>>> = toks
+        // Table codes share a rotation. Each nvfp4r side reads the
+        // original input and applies its own fold.
+        let mut xr = Vec::new();
+        if ws.iter().any(|w| is_codes(&w.gu)) {
+            xr.resize(t * h, 0.0);
+            self.gu_in.apply(&x[..t * h], h, &mut xr);
+        }
+        let gathered: Vec<_> = toks
             .iter()
             .zip(&ws)
-            .map(|(tk, w)| (!is_codes(&w.gu)).then(|| tk.iter().flat_map(|&(ti, _)| &x[ti * h..(ti + 1) * h]).copied().collect()))
+            .map(|(tk, w)| expert_rows(if is_codes(&w.gu) { &xr } else { x }, h, tk))
             .collect();
-        let xs: Vec<&[f32]> = gathered
-            .iter()
-            .zip(&raw)
-            .map(|(g, r)| r.as_deref().or(g.as_deref()).unwrap_or(&xr))
-            .collect();
+        let xs: Vec<&[f32]> = gathered.iter().map(AsRef::as_ref).collect();
         let mut g: Vec<Vec<f32>> = ns.iter().map(|&n| vec![0f32; n * 2 * mi]).collect();
         let gu: Vec<&Lin> = ws.iter().map(|w| &w.gu).collect();
         drop(inputs);
@@ -1801,16 +1812,17 @@ impl Experts<'_> {
                 if let Some(f) = &w.gu_out {
                     gi.chunks_mut(2 * mi).for_each(|r| f.unfold(r));
                 }
-                let mut a = vec![0f32; n * mi];
-                for (arow, grow) in a.chunks_mut(mi).zip(gi.chunks(2 * mi)) {
-                    let (gg, uu) = grow.split_at(mi);
-                    for ((o, &gv), &uv) in arow.iter_mut().zip(gg).zip(uu) {
-                        *o = gv / (1.0 + (-gv).exp()) * uv;
+                // The gate row is dead after SiLU. Use it for the
+                // intermediate product, then fold directly into ai.
+                for (out, row) in ai.chunks_mut(mi).zip(gi.chunks_mut(2 * mi)) {
+                    let (gate, up) = row.split_at_mut(mi);
+                    for (gv, &uv) in gate.iter_mut().zip(up.iter()) {
+                        *gv = *gv / (1.0 + (-*gv).exp()) * uv;
                     }
-                }
-                match &w.dn_in {
-                    Some(f) => f.apply(&a, mi, ai),
-                    None => ai.copy_from_slice(&a),
+                    match &w.dn_in {
+                        Some(f) => f.apply(gate, mi, out),
+                        None => out.copy_from_slice(gate),
+                    }
                 }
             };
             if par {
@@ -1820,7 +1832,15 @@ impl Experts<'_> {
             }
         }
         drop(g);
-        let mut d: Vec<Vec<f32>> = ns.iter().map(|&n| vec![0f32; n * h]).collect();
+        // Down overwrites a full hidden row per token. Reuse any
+        // buffers we allocated for sparse gate/up inputs of that shape.
+        let mut d: Vec<Vec<f32>> = gathered
+            .into_iter()
+            .map(|rows| match rows {
+                Cow::Owned(v) => v,
+                Cow::Borrowed(v) => vec![0f32; v.len()],
+            })
+            .collect();
         let dn: Vec<&Lin> = ws.iter().map(|w| &w.dn).collect();
         let xs: Vec<&[f32]> = ar.iter().map(|v| &v[..]).collect();
         drop(activation);
