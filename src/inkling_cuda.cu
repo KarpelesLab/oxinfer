@@ -1088,6 +1088,53 @@ struct BlockF {
         }
     }
 };
+#if PACKED_MXFP4
+// Two adjacent output rows share each activation. A lane takes four
+// inputs every 128, in exactly rowdot's order. Keep only those two
+// weights and the current input in flight. In particular the last
+// group of an expert often has only one to four tokens, so compile
+// a shorter loop for it as well. Requires complete pairs of rows,
+// each with a whole number of 128-element groups.
+template <int NT>
+__device__ __forceinline__ void packed_rows(const W& w, const float* x, float* y, u32 n_in, u32 n_out, u32 nt) {
+    u32 lane = threadIdx.x & 31;
+    u32 r = 2 * (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5));
+    if (r >= n_out) return;
+    const u8* codes = w.q + (u64)r * (n_in / 2) + 2 * lane;
+    const u8* scales = (const u8*)w.s + (u64)r * (n_in / 32) + (lane >> 3);
+    float acc[NT][2] = {};
+#pragma unroll 1
+    for (u32 i = 0; i < n_in / 128; i++) {
+        float4 v[2];
+        float f[2];
+#pragma unroll
+        for (int j = 0; j < 2; j++) {
+            v[j] = packed_mxfp4(codes + i * 64 + j * (n_in / 2));
+            f[j] = e8m0_half(scales[i * 4 + j * (n_in / 32)]);
+        }
+#pragma unroll
+        for (int t = 0; t < NT; t++) {
+            if ((u32)t >= nt) continue;
+            float4 u = *(const float4*)(x + (u64)t * n_in + (i * 128 + 4 * lane));
+#pragma unroll
+            for (int j = 0; j < 2; j++) {
+                float p = v[j].x * u.x + v[j].y * u.y + v[j].z * u.z + v[j].w * u.w;
+                acc[t][j] += p * f[j];
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NT; t++) {
+        if ((u32)t >= nt) break;
+#pragma unroll
+        for (int j = 0; j < 2; j++) {
+            float z = warp_sum(acc[t][j]);
+            if (lane == 0) y[t * n_out + r + j] = z;
+        }
+    }
+}
+#endif
+
 // Tokens a launch of the sweeps takes at most: fewer where a warp takes many rows (their sums
 // are a register each).
 #ifndef MVFT
@@ -1156,8 +1203,14 @@ __device__ __forceinline__ void mvft_body(const W& w, const float* x, float* y, 
         }
     }
 #elif PACKED_MXFP4
-    // Two adjacent expert rows share each activation load. Keep each
-    // row's lane assignments, sum order and final warp reduction.
+    if (!mode && xs == n_in && ys == n_out && n_in % 128 == 0 && n_out % 2 == 0) {
+        if (nt <= 4)
+            packed_rows<4>(w, x, y, n_in, n_out, nt);
+        else
+            packed_rows<MVT>(w, x, y, n_in, n_out, nt);
+        return;
+    }
+    // An unpaired row or a partial 128-element group.
     u32 r = 2 * (blockIdx.x * (blockDim.x >> 5) + warp);
     if (r >= n_out) return;
     const u32 r2 = min(n_out - 1, r + 1);

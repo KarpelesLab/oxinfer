@@ -7407,14 +7407,20 @@ mod tests {
     #[test]
     fn packed_mxfp4_rows_match_definition() {
         let Some(be) = backend() else { return };
-        // Include an odd last row in both the table and individual launches.
-        let each = packed_rows_case(&be, &[(97, 64), (40, 160)]);
-        let one = packed_rows_case(&be, &[(97, 64), (97, 64), (97, 64)]);
-        if let (Some(a), Some(b)) = (each, one) {
-            assert!(
-                a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()),
-                "one launch and a launch each differ"
-            );
+        for shape in [(97, 64), (96, 160), (97, 128), (98, 768), (18, 4096)] {
+            // Each shape runs with all group sizes from one to eight. A
+            // mixed shape also exercises the single-matrix launches,
+            // including the plain matvec for one token.
+            let one = packed_rows_case(&be, &[shape, shape]);
+            for other in [(2, 256), (5, 32)] {
+                let each = packed_rows_case(&be, &[shape, other]);
+                if let (Some(a), Some(b)) = (&each, &one) {
+                    assert!(
+                        a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
+                        "one launch and a launch each differ for {shape:?} beside {other:?}"
+                    );
+                }
+            }
         }
     }
 
