@@ -4689,7 +4689,7 @@ impl CudaBackend {
     /// One launch for the lot where the jobs are one shape (a mixture's experts): a table
     /// entry a job on the format's sweep (`mvj_K`), or a row on its one-row matvec
     /// (`mvjr_K`); else a launch a job.
-    fn rows_in_place(&self, k: GgKernels, jobs: &mut [HostJob]) -> bool {
+    fn rows_in_place(&self, k: GgKernels, jobs: &mut [HostJob], packed: bool) -> bool {
         let fits = |j: &HostJob| {
             (1..=ROWS_MAX).contains(&j.t)
                 && j.x.len() >= j.t * j.n_in
@@ -4746,12 +4746,15 @@ impl CudaBackend {
                 })
                 .collect()
         };
+        // PACKED_MXFP4's sweep reads two rows per warp. Single rows and
+        // the GGUF kernels retain the block width of the plain matvec.
+        let block = if sweep && packed { 2 * k.mv_block } else { k.mv_block };
         let table_kernel = if sweep { k.mvj } else { k.mvjr };
         let ok = if one_shape && !table_kernel.is_null() && table.len() <= 65535 {
             let tp = table.as_ptr() as u64;
             self.launch(
                 table_kernel,
-                (no.div_ceil(k.mv_block), table.len() as u32),
+                (no.div_ceil(block), table.len() as u32),
                 k.mv_threads,
                 &mut [
                     &tp as *const _ as *mut c_void,
@@ -4775,7 +4778,7 @@ impl CudaBackend {
                 ];
                 if tt > 1 && sweep {
                     args.push(&tt as *const _ as *mut c_void);
-                    self.launch(k.mvft, (no.div_ceil(k.mv_block), 1), k.mv_threads, &mut args)
+                    self.launch(k.mvft, (no.div_ceil(block), 1), k.mv_threads, &mut args)
                 } else {
                     self.launch(k.mv, (no.div_ceil(k.mv_block), tt), k.mv_threads, &mut args)
                 }
@@ -5516,7 +5519,7 @@ impl Backend for CudaBackend {
                 y: &mut *j.y,
             })
             .collect();
-        self.rows_in_place(k, &mut hj)
+        self.rows_in_place(k, &mut hj, true)
     }
 
     fn lock_inplace(&self, ranges: &[(usize, usize)]) -> bool {
@@ -5684,7 +5687,7 @@ impl Backend for CudaBackend {
                 y: &mut *j.y,
             })
             .collect();
-        self.rows_in_place(k, &mut hj)
+        self.rows_in_place(k, &mut hj, false)
     }
 
     fn matvec_rows(&self, x: &[f32], t: usize, n_in: usize, jobs: &mut [crate::gpu::RowsJob]) -> bool {
@@ -7237,8 +7240,9 @@ mod tests {
     #[test]
     fn packed_mxfp4_rows_match_definition() {
         let Some(be) = backend() else { return };
-        let each = packed_rows_case(&be, &[(96, 64), (40, 160)]);
-        let one = packed_rows_case(&be, &[(96, 64), (96, 64), (96, 64)]);
+        // Include an odd last row in both the table and individual launches.
+        let each = packed_rows_case(&be, &[(97, 64), (40, 160)]);
+        let one = packed_rows_case(&be, &[(97, 64), (97, 64), (97, 64)]);
         if let (Some(a), Some(b)) = (each, one) {
             assert!(
                 a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()),

@@ -519,6 +519,13 @@ which are nearly all of a step's time:
   of three runs). The expert phase went from 56.9 to 50.2 ms per layer and chunk.
   The recorded selections and 16 steps of logits were byte-identical. Its other
   layers are much smaller than Nano's.
+- **MXFP4 on CUDA.** In a prompt one warp now reads two adjacent
+  output rows of a routed expert, sharing the input. A full group of eight
+  tokens needs no per-token checks in its dot products. On the same generated
+  checkpoint as above, in a separate set of three runs each, this took the
+  expert phase from 50.2 to 31.7 ms per layer and chunk, and the prompt from
+  2844 to 4082 tok/s. The hidden rows, selections and logits matched bit for
+  bit, including on chunks of 19 and 257 tokens.
 - **The experts' pages are locked in memory** before the device first reads them, a matrix
   at its first use (`mlock2` with `MLOCK_ONFAULT` and a read of every page; plain `mlock`
   cost 0.5 ms more a matrix). They are pages of the mapped file, which the system takes back

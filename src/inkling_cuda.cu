@@ -40,6 +40,13 @@ __device__ __forceinline__ W wglob(W w) {
     __builtin_assume(__isGlobal(w.q));
     if (w.s) __builtin_assume(__isGlobal(w.s));
     if (w.ef) __builtin_assume(__isGlobal(w.ef));
+#ifdef PACKED_MXFP4
+    // A release's routed experts use a scale per 32 values and row.
+    // Keep these constants visible in the kernels reading the job table.
+    w.sr = 1;
+    w.sc = 32;
+    w.f = 1.f;
+#endif
     return w;
 }
 
@@ -92,6 +99,15 @@ __device__ __forceinline__ u32 rd32(const u8* p) { return *(const u32*)p; }
 __device__ __forceinline__ u32 rd32b(const u8* p) { return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24); }
 __device__ __forceinline__ u32 byte(u32 w, u32 i) { return (w >> (8 * i)) & 255u; }
 __device__ __forceinline__ float sbyte(u32 w, u32 i) { return (float)(signed char)(u8)(w >> (8 * i)); }
+// The four low-first codes select signed bytes from the two halves of
+// the MXFP4 table. Packed jobs only require byte alignment.
+__device__ __forceinline__ float4 packed_mxfp4(const u8* q) {
+    u32 u = (u32)q[0] | ((u32)q[1] << 8);
+    u32 a = __byte_perm(kvalues_mxfp4_w[0], kvalues_mxfp4_w[1], u);
+    u32 b = __byte_perm(kvalues_mxfp4_w[2], kvalues_mxfp4_w[3], u);
+    u32 v = __byte_perm(a, b, 0x3210u | ((u & 0x8888u) >> 1));
+    return make_float4(sbyte(v, 0), sbyte(v, 1), sbyte(v, 2), sbyte(v, 3));
+}
 __device__ __forceinline__ u32 ksign(u32 i) { return i | ((__popc(i) & 1) << 7); }
 // Q3_K's two six-bit scales for a block of 32 values, one per byte before subtracting
 // 32. The low nibbles come from the first eight scale bytes, the high pairs of bits from
@@ -151,8 +167,7 @@ __device__ __forceinline__ float4 dq(const u8* row, u32 b, u32 j) {
             o = make_float4(e4m3(byte(u, 0)), e4m3(byte(u, 1)), e4m3(byte(u, 2)), e4m3(byte(u, 3)));
         }
     } else if constexpr (K == K_OQ4 && PACKED_MXFP4) {
-        const u8* q = row + 16 * b + 2 * j;
-        o = make_float4(kvalues_mxfp4[q[0] & 15], kvalues_mxfp4[q[0] >> 4], kvalues_mxfp4[q[1] & 15], kvalues_mxfp4[q[1] >> 4]);
+        o = packed_mxfp4(row + 16 * b + 2 * j);
     } else if constexpr (K == K_Q4_0 || K == K_IQ4_NL || K == K_OQ4) {
         const u8* B = K == K_OQ4 ? row + 16 * b : row + 18 * b + 2;
         float d = K == K_OQ4 ? 1.f : h2f(rd16(B - 2));
@@ -1140,6 +1155,34 @@ __device__ __forceinline__ void mvft_body(const W& w, const float* x, float* y, 
             }
         }
     }
+#elif PACKED_MXFP4
+    // Two adjacent expert rows share each activation load. Keep each
+    // row's lane assignments, sum order and final warp reduction.
+    u32 r = 2 * (blockIdx.x * (blockDim.x >> 5) + warp);
+    if (r >= n_out) return;
+    const u32 r2 = min(n_out - 1, r + 1);
+    float a[MVT], b[MVT];
+    const float* xp[MVT];
+#pragma unroll
+    for (int g = 0; g < MVT; g++) xp[g] = x + (u64)g * xs;
+    // A busy expert sees many full windows. With a constant mask the
+    // compiler can remove all per-token branches from the inner loops.
+    const u8* ra = w.q + (u64)r * w.rb;
+    const u8* rb = w.q + (u64)r2 * w.rb;
+    if (nt == MVT)
+        rowdot2_t<K>(w, ra, rb, w.s, r, r2, xp, (1u << MVT) - 1u, n_in / 32, lane, a, b);
+    else
+        rowdot2_t<K>(w, ra, rb, w.s, r, r2, xp, (1u << nt) - 1u, n_in / 32, lane, a, b);
+    if (lane == 0) {
+#pragma unroll
+        for (int g = 0; g < MVT; g++) {
+            if ((u32)g < nt) {
+                float* p = y + (u64)g * ys + r;
+                p[0] = MVF_OUT(a[g], w.f, p[0], mode);
+                if (r2 != r) p[1] = MVF_OUT(b[g], w.f, p[1], mode);
+            }
+        }
+    }
 #else
     // (A warp per row, four values a lane: `rowdot`'s sums, as `mvt_body` takes them.)
     u32 r = blockIdx.x * (blockDim.x >> 5) + warp;
@@ -2065,8 +2108,7 @@ __device__ __forceinline__ float4 dqi(const u8* row, u32 b, u32 j) {
         else
             o = make_float4(e4m3(byte(u, 0)), e4m3(byte(u, 1)), e4m3(byte(u, 2)), e4m3(byte(u, 3)));
     } else if constexpr (K == K_OQ4 && PACKED_MXFP4) {
-        const u8* q = row + 16 * b + 2 * j;
-        o = make_float4(kvalues_mxfp4[q[0] & 15], kvalues_mxfp4[q[0] >> 4], kvalues_mxfp4[q[1] & 15], kvalues_mxfp4[q[1] >> 4]);
+        o = packed_mxfp4(row + 16 * b + 2 * j);
     } else if constexpr (K == K_Q4_0 || K == K_IQ4_NL || K == K_OQ4) {
         const u8* B = K == K_OQ4 ? row + 16 * b : row + 18 * b + 2;
         u32 u = (K == K_OQ4 ? rd32(B + 4 * (j & 3)) : rd32h(B + 4 * (j & 3))) >> (4 * (j >> 2));
