@@ -5628,6 +5628,10 @@ impl Backend for CudaBackend {
         true
     }
 
+    fn takes_index_scores(&self) -> bool {
+        host_rows() && !self.index_off.load(Ordering::Relaxed) && self.index.get() != Some(&0)
+    }
+
     /// On a device that reads the host's memory in place: the keys are read where the
     /// session's cache has them and the scores written where the caller wants them. A few
     /// scores of every call are computed on the host too: they must be the same bits, and
@@ -5644,6 +5648,21 @@ impl Backend for CudaBackend {
         stride: usize,
         out: &mut [f32],
     ) -> bool {
+        self.index_scores_with_selection(q, w, keys, d, ni, counts, stride, out, None)
+    }
+
+    fn index_scores_with_selection(
+        &self,
+        q: &[f32],
+        w: &[f32],
+        keys: &[f32],
+        d: usize,
+        ni: usize,
+        counts: &[usize],
+        stride: usize,
+        out: &mut [f32],
+        previous: Option<crate::mistral5::IndexSelection<'_>>,
+    ) -> bool {
         let n = counts.len();
         let top = counts.iter().copied().max().unwrap_or(0);
         let shmem = (INDEX_TP * d + INDEX_TR * ni * d) * 4;
@@ -5658,8 +5677,7 @@ impl Backend for CudaBackend {
             || w.len() < n * ni
             || keys.len() < top * d
             || out.len() < n * stride
-            || !host_rows()
-            || self.index_off.load(Ordering::Relaxed)
+            || !self.takes_index_scores()
             || !self.bind()
         {
             return false;
@@ -5694,8 +5712,20 @@ impl Backend for CudaBackend {
                 &st as *const _ as *mut c_void,
             ],
         );
-        // (What was launched writes into the caller's buffer: wait for it either way.)
-        if (unsafe { self.cu.cuCtxSynchronize() }) != 0 || !ok {
+        // The CPU can scan the previous, disjoint scores during the
+        // launch. A panicking selection must still wait for the GPU
+        // before letting these slices or counts32 go out of scope.
+        let selected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Some(p) = previous {
+                p.finish();
+            }
+        }));
+        // SAFETY: this thread is still bound to the launch context.
+        let status = unsafe { self.cu.cuCtxSynchronize() };
+        if let Err(panic) = selected {
+            std::panic::resume_unwind(panic);
+        }
+        if status != 0 || !ok {
             return false;
         }
         if decode::products_ran() {
@@ -7787,6 +7817,22 @@ mod tests {
                     "row {r}: written past its positions"
                 );
             }
+        }
+
+        // More than two buffers' worth of scores, unequal lengths in
+        // arbitrary order, with a final partial group and ties.
+        let (n, positions, d) = (95, 98_304, 8);
+        let counts: Vec<usize> = (0..n).map(|j| positions - (j * 191) % 1031).collect();
+        let keys: Vec<f32> = (0..positions * d).map(|_| rnd(&mut seed)).collect();
+        let q: Vec<f32> = (0..n * d).map(|_| rnd(&mut seed)).collect();
+        let picked = crate::mistral5::index_select_groups(&be, &q, &vec![1.; n], &keys, d, 1, &counts, 2048).unwrap();
+        for (j, chosen) in picked.iter().enumerate() {
+            let scores: Vec<f32> = keys
+                .chunks_exact(d)
+                .take(counts[j])
+                .map(|k| crate::kernels::dot(&q[j * d..(j + 1) * d], k).max(0.))
+                .collect();
+            assert_eq!(*chosen, crate::attn::top::top_positions(&scores, 2048));
         }
     }
 

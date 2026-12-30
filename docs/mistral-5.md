@@ -822,6 +822,24 @@ matched those selected by the CPU, including the single-query cases.
 | 8 | 65,536 | 130.8 | 48.4 | 36.6 |
 | 8 | 131,072 | 257.9 | 82.2 | 69.9 |
 
+Long prompts now alternate two buffers of at most 16 MiB. While CUDA
+scores one group, the CPU selects the previous group's positions. The device
+finishes its writes before those scores can be selected, including when a
+CPU worker panics. A failed device call still retries the whole set on the CPU.
+
+A separate comparison on the GB10 with the same benchmark measured the
+following medians in milliseconds for 512 queries. Both builds used NEON to
+select positions from the scores. Every selection matched the CPU reference.
+
+| Heads | Context | Sequential | Overlapped |
+|---|---:|---:|---:|
+| 4 | 16,384 | 11.2 | 4.1 |
+| 4 | 65,536 | 24.4 | 14.6 |
+| 4 | 131,072 | 41.8 | 29.2 |
+| 8 | 16,384 | 14.5 | 11.0 |
+| 8 | 65,536 | 38.2 | 29.0 |
+| 8 | 131,072 | 70.0 | 57.6 |
+
 ### GDP prompt recurrence on CUDA
 
 On a CUDA device with direct access to host pages,

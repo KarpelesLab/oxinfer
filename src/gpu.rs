@@ -259,6 +259,10 @@ pub trait Backend: Send + Sync {
     fn router_logits(&self, _router: &[f32], _x: &[f32], _h: usize, _t: usize, _out: &mut [f32]) -> bool {
         false
     }
+    /// Whether a caller should prepare the score buffer for [`Self::index_scores`].
+    fn takes_index_scores(&self) -> bool {
+        false
+    }
     /// The scores of an indexer's rows over cached keys, on the device: for row `r` (queries
     /// `q[r]`, `[ni, d]`, and head weights `w[r]`) and each of its first `counts[r]`
     /// positions `p` (keys `[positions, d]`), `out[r * stride + p]` is the sum over the
@@ -279,6 +283,26 @@ pub trait Backend: Send + Sync {
         _out: &mut [f32],
     ) -> bool {
         false
+    }
+    /// [`Self::index_scores`] while picking positions from a previous
+    /// group, if one has already finished.
+    #[allow(clippy::too_many_arguments)]
+    fn index_scores_with_selection(
+        &self,
+        q: &[f32],
+        w: &[f32],
+        keys: &[f32],
+        d: usize,
+        ni: usize,
+        counts: &[usize],
+        stride: usize,
+        out: &mut [f32],
+        previous: Option<crate::mistral5::IndexSelection<'_>>,
+    ) -> bool {
+        if let Some(p) = previous {
+            p.finish();
+        }
+        self.index_scores(q, w, keys, d, ni, counts, stride, out)
     }
     /// The products of `jobs` in one submission, their weights read in place from the host's
     /// memory (a mapped checkpoint: nothing is copied to the device, which must be able to

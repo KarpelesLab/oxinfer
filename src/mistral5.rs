@@ -1892,6 +1892,30 @@ fn device_index_min() -> usize {
     })
 }
 
+/// The completed scores of one indexer group. Its host selection
+/// can run while the device scores a separate group.
+pub struct IndexSelection<'a> {
+    scores: &'a [f32],
+    counts: &'a [usize],
+    stride: usize,
+    topk: usize,
+    out: &'a mut [Vec<u32>],
+}
+
+impl IndexSelection<'_> {
+    /// Pick the highest scoring positions of each row in host order.
+    pub fn finish(self) {
+        assert_eq!(self.out.len(), self.counts.len());
+        let sp = SendSel(self.out.as_mut_ptr());
+        crate::pool::run(self.counts.len(), &|j| {
+            let start = j * self.stride;
+            let chosen = top_positions(&self.scores[start..start + self.counts[j]], self.topk);
+            // SAFETY: each task writes the slot of its own row.
+            unsafe { *sp.get().add(j) = chosen };
+        });
+    }
+}
+
 /// [`index_select`] with the scores computed by the device where it gives the host's bits
 /// ([`crate::gpu::Backend::index_scores`]: a CUDA device that reads the keys where the
 /// session has them), the rows a group at a time (32 MB of scores at most) and each row's
@@ -1899,7 +1923,7 @@ fn device_index_min() -> usize {
 /// them or the call is too small for it ([`device_index_min`]).
 ///
 /// The scores are the same bits, so the positions are the same: nothing of a reply depends
-/// on which of the two scored. A switch, not the default ([`device_index_min`]).
+/// on which of the two scored.
 fn index_select_device(q: &[f32], w: &[f32], keys: &[f32], d: usize, ni: usize, counts: &[usize], topk: usize) -> Option<Vec<Vec<u32>>> {
     let n = counts.len();
     let work = counts.iter().sum::<usize>().saturating_mul(ni * d);
@@ -1907,14 +1931,41 @@ fn index_select_device(q: &[f32], w: &[f32], keys: &[f32], d: usize, ni: usize, 
         return None;
     }
     let be = crate::gpu::active()?;
+    // Other devices should not allocate a 32 MiB score buffer only
+    // to discard it when the first group is declined.
+    if !be.takes_index_scores() {
+        return None;
+    }
+    index_select_groups(be, q, w, keys, d, ni, counts, topk)
+}
+
+/// Score rows in groups and overlap host selection with the next
+/// group when the queries need more than one score buffer.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn index_select_groups(
+    be: &dyn crate::gpu::Backend,
+    q: &[f32],
+    w: &[f32],
+    keys: &[f32],
+    d: usize,
+    ni: usize,
+    counts: &[usize],
+    topk: usize,
+) -> Option<Vec<Vec<u32>>> {
+    let n = counts.len();
     let mut sel: Vec<Vec<u32>> = vec![Vec::new(); n];
     // Each group can be a little wider than the previous one. Size
     // once for the largest score buffer, so growing a group never
     // reallocates or copies scores that have already been selected.
     let max = counts.iter().copied().max()?;
-    let capacity = n.saturating_mul(max).min(8 << 20).max(max);
-    let mut buf = Scratch::new(capacity);
-    let mut r0 = 0;
+    // For a long context alternate two score buffers. The CPU can
+    // pick positions from the previous one during the next launch.
+    // Both together still use at most 32 MiB for the supported contexts.
+    let total = n.saturating_mul(max);
+    let capacity = total.min(4 << 20).max(max);
+    let mut a = Scratch::new(capacity);
+    let mut b = Scratch::new(if total > capacity { capacity } else { 0 });
+    let (mut first, mut r0, mut prev_stride) = (0, 0, 0);
     while r0 < n {
         // Counts ascend in a prompt, but a batch can be in any order.
         let mut r1 = r0 + 1;
@@ -1923,8 +1974,14 @@ fn index_select_device(q: &[f32], w: &[f32], keys: &[f32], d: usize, ni: usize, 
             st = st.max(counts[r1]);
             r1 += 1;
         }
-        let out = &mut buf[..(r1 - r0) * st];
-        if !be.index_scores(
+        let previous = (r0 > first).then(|| IndexSelection {
+            scores: &b,
+            counts: &counts[first..r0],
+            stride: prev_stride,
+            topk,
+            out: &mut sel[first..r0],
+        });
+        if !be.index_scores_with_selection(
             &q[r0 * ni * d..r1 * ni * d],
             &w[r0 * ni..r1 * ni],
             keys,
@@ -1932,26 +1989,23 @@ fn index_select_device(q: &[f32], w: &[f32], keys: &[f32], d: usize, ni: usize, 
             ni,
             &counts[r0..r1],
             st,
-            out,
+            &mut a[..(r1 - r0) * st],
+            previous,
         ) {
-            // (Declined at the first group, or a device that went wrong since: the host
-            // scores the whole call.)
+            // The host recomputes the entire call if any group fails.
             return None;
         }
-        let out = &*out;
-        let sp = SendSel(sel.as_mut_ptr());
-        let pick = |j: usize| {
-            let chosen = top_positions(&out[j * st..j * st + counts[r0 + j]], topk);
-            // SAFETY: each task writes the slot of its own row.
-            unsafe { *sp.get().add(r0 + j) = chosen };
-        };
-        if r1 - r0 == 1 {
-            pick(0);
-        } else {
-            crate::pool::run(r1 - r0, &pick);
-        }
-        r0 = r1;
+        std::mem::swap(&mut a, &mut b);
+        (first, r0, prev_stride) = (r0, r1, st);
     }
+    IndexSelection {
+        scores: &b,
+        counts: &counts[first..n],
+        stride: prev_stride,
+        topk,
+        out: &mut sel[first..n],
+    }
+    .finish();
     Some(sel)
 }
 
