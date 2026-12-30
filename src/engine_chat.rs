@@ -1064,11 +1064,12 @@ impl Engine {
                 if checkpoint {
                     self.lm.checkpoint(cap);
                 }
-                if store && let Err(e) = self.store_snapshot() {
+                let snapshot = match (is_cut, sharing, &ticket) {
+                    (true, Some(g), Some(t)) => self.lend(g, t, &ids, b, Some(b) != last),
+                    _ => None,
+                };
+                if store && let Err(e) = self.store_snapshot_from(snapshot.as_deref()) {
                     eprintln!("[prompt cache: {e:#}]");
-                }
-                if is_cut && let (Some(g), Some(t)) = (sharing, &ticket) {
-                    self.lend(g, t, &ids, b, Some(b) != last);
                 }
             }
         }
@@ -1127,17 +1128,24 @@ impl Engine {
     /// stands there after passes that are the prompt's own, some request waits for it and the
     /// memory allows; those requests are told what they have left to read. `more`: the
     /// session reads on to a later cut of this prompt.
-    fn lend(&self, g: &crate::batch::Group, ticket: &crate::prompt_share::Ticket<'_>, ids: &[u32], at: usize, more: bool) {
+    fn lend(
+        &self,
+        g: &crate::batch::Group,
+        ticket: &crate::prompt_share::Ticket<'_>,
+        ids: &[u32],
+        at: usize,
+        more: bool,
+    ) -> Option<Arc<[u8]>> {
         /// Under this many tokens a state is not worth its copies (the recurrent states of a
         /// Qwen3.8-27B session are 150 MB whatever the tokens).
         const MIN: usize = 16;
         if at < MIN || self.context_len() != at || self.history.len() != at || self.passes.last() != Some(&at) {
-            return;
+            return None;
         }
         let share = g.share();
         let wanted = share.wanted(ticket, &self.fingerprint, ids, at, more);
         if wanted.is_empty() {
-            return;
+            return None;
         }
         let cap = crate::platform::available_memory()
             .map_or(u64::MAX, |a| a / 8)
@@ -1155,11 +1163,11 @@ impl Engine {
                         cap >> 20
                     );
                 }
-                return;
+                return None;
             }
             Err(e) => {
                 eprintln!("[prompt share: {e:#}]");
-                return;
+                return None;
             }
         };
         if crate::batch::trace() {
@@ -1176,13 +1184,14 @@ impl Engine {
             media: self.session_media().to_vec(),
             passes: self.passes.clone(),
             pass_keys: self.pass_keys.clone(),
-            bytes,
+            bytes: bytes.clone(),
         });
         for (member, left) in wanted {
             if let Some(m) = member {
                 g.set_remaining_of(m, left);
             }
         }
+        Some(bytes)
     }
 
     /// Stores a pending conversation snapshot, reporting a failure on stderr (the request goes

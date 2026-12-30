@@ -102,6 +102,21 @@ disk snapshot. Equal coverage favors memory. In memory, `Engine::chat` now also 
 conversation for these models (it used to start over unless the new conversation extended the
 old one).
 
+When a recurrent state is due both on disk and in memory for waiting
+requests, the engine serializes it once. It measures the section sizes
+before allocating the shared buffer, so the prompt sharing budget covers
+the entire snapshot including its footer.
+
+For short CPU sessions on x86-64 Linux, the following are median times to
+serialize into a shared buffer over ten alternating trials. The previous
+path wrote to a growing vector and copied it into shared storage. Every
+byte matched. The times exclude inference, disk writes and restores.
+
+| Session | Snapshot | Previous | Direct |
+|---|---:|---:|---:|
+| Nemotron-Labs Cascade 3 Q4, 14 tokens | 50.1 MB | 61.3 ms | 26.5 ms |
+| Qwen4 35B A3B GSQ IQ2_S, 12 tokens | 66.8 MB | 79.4 ms | 29.2 ms |
+
 **Interventions.** With [runtime interventions](interventions.md) active, `Engine::chat`
 evaluates the entire prompt each time. It bypasses both in-memory prefix reuse and the disk
 cache so that calibration, edits at specific positions and feature inspection see the complete

@@ -1523,6 +1523,18 @@ mod tests {
         opts.prompt_cache = Some(dir.join("snapshots"));
         opts.prompt_cache_min_tokens = Some(1);
         burst_matches_alone(&dir, &opts, 1 << 30);
+        // The snapshots shared by the burst must remain usable from disk
+        // once the last waiting session has released its reference.
+        let mut e = Engine::load(dir.to_str().unwrap(), &opts).unwrap();
+        e.config_mut().max_tokens = 2;
+        let messages = [
+            Message::system("You answer briefly and in plain words. ".repeat(8)),
+            Message::user("Name a famous library."),
+        ];
+        let n = e.chat_prompt_ids(&messages).unwrap().len();
+        let got = e.chat(&messages, &mut quiet).unwrap();
+        assert_eq!(got.stats.restored_tokens, n - 1);
+        drop(e);
         std::fs::remove_dir_all(&dir).ok();
     }
 

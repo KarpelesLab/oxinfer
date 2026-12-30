@@ -4493,6 +4493,12 @@ impl Engine {
     /// Writes the current conversation to the prompt cache unless it is too short, unknown or
     /// already there.
     fn store_snapshot(&mut self) -> Result<bool> {
+        self.store_snapshot_from(None)
+    }
+
+    // At a recurrent prompt cut the waiting sessions and disk cache
+    // need the same snapshot. Share the encoding and checksum pass.
+    fn store_snapshot_from(&mut self, shared: Option<&[u8]>) -> Result<bool> {
         // The cache key excludes edits, their calibration and any external vector files.
         // Evicting a session goes through here even when chat did not queue a write.
         if self.iv.spec.is_some() || self.iv.edited {
@@ -4512,7 +4518,10 @@ impl Engine {
         }
         let (toks, media) = (toks.to_vec(), media.to_vec());
         let mut pc = self.pcache.take().unwrap();
-        let r = pc.store(&self.fingerprint, &toks, &media, truncatable, |f| self.write_snapshot(f));
+        let r = pc.store(&self.fingerprint, &toks, &media, truncatable, |f| match shared {
+            Some(bytes) => Ok(std::io::Write::write_all(f, bytes)?),
+            None => self.write_snapshot(f),
+        });
         if let Err(err) = &r
             && pc.is_default()
         {
@@ -10393,6 +10402,7 @@ mod tests {
             assert_eq!(r.tokens, edited.tokens);
             assert!(!engine.flush_prompt_cache().unwrap());
             assert!(engine.save_session(&session).is_err());
+            assert!(engine.save_session_bytes().is_err());
         }
         e.set_interventions(None).unwrap();
         // Continuing from the edited state must not make it eligible for unedited snapshots.
