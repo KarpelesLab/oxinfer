@@ -996,7 +996,7 @@ unsafe fn unpack_wide(kind: GgmlType, blocks: &[u8], q: *mut i8, s: *mut f32, m:
                 _ => -128,
             };
             for (i, b) in blocks.chunks_exact(8 * kind.type_size()).enumerate() {
-                let (w, sc, mn) = b32_tile::<true>(kind, b.as_ptr());
+                let (w, sc, mn) = b32_tile(kind, b.as_ptr());
                 store(q, s, i, (w, per16(sc)), bias);
                 if matches!(kind, Q4_1 | Q5_1) {
                     _mm512_storeu_ps(m.add(16 * i), per16(mn));
@@ -1261,7 +1261,7 @@ const fn b32_indices(header: usize) -> [[u16; 32]; 6] {
 /// Eight GGML blocks of 32 weights. Each contains H halfwords
 /// of headers then eight halfwords of nibble pairs.
 #[inline(always)]
-unsafe fn b32_block<const H: usize, const IQ: bool, const CENTER: bool>(p: *const u8) -> ([__m512i; 4], __m256, __m256) {
+unsafe fn b32_block<const H: usize, const IQ: bool>(p: *const u8) -> ([__m512i; 4], __m256, __m256) {
     // H=1 for Q4_0 and IQ4_NL, 2 for Q4_1, 3 for Q5_0, 4 for Q5_1.
     // Each of these three loads is within the eight-block slice.
     let words = 8 + H;
@@ -1284,11 +1284,7 @@ unsafe fn b32_block<const H: usize, const IQ: bool, const CENTER: bool>(p: *cons
     // Keep decode_i8's multiply, then add for the affine offset.
     let mn = if H == 2 || H == 4 {
         let bias = _mm256_cvtph_ps(_mm512_extracti32x4_epi32::<1>(h1));
-        if CENTER {
-            _mm256_add_ps(bias, _mm256_mul_ps(_mm256_set1_ps(if H == 2 { 8.0 } else { 16.0 }), scale))
-        } else {
-            bias
-        }
+        _mm256_add_ps(bias, _mm256_mul_ps(_mm256_set1_ps(if H == 2 { 8.0 } else { 16.0 }), scale))
     } else {
         _mm256_setzero_ps()
     };
@@ -1314,14 +1310,14 @@ unsafe fn b32_block<const H: usize, const IQ: bool, const CENTER: bool>(p: *cons
 /// Center the affine bias for products with rounded activations.
 /// Float GEMM uses the original unsigned codes and unadjusted bias.
 #[inline(always)]
-unsafe fn b32_tile<const CENTER: bool>(kind: GgmlType, p: *const u8) -> ([__m512i; 4], __m256, __m256) {
+unsafe fn b32_tile(kind: GgmlType, p: *const u8) -> ([__m512i; 4], __m256, __m256) {
     use GgmlType::*;
     match kind {
-        Q4_0 => b32_block::<1, false, CENTER>(p),
-        Q4_1 => b32_block::<2, false, CENTER>(p),
-        Q5_0 => b32_block::<3, false, CENTER>(p),
-        Q5_1 => b32_block::<4, false, CENTER>(p),
-        IQ4_NL => b32_block::<1, true, CENTER>(p),
+        Q4_0 => b32_block::<1, false>(p),
+        Q4_1 => b32_block::<2, false>(p),
+        Q5_0 => b32_block::<3, false>(p),
+        Q5_1 => b32_block::<4, false>(p),
+        IQ4_NL => b32_block::<1, true>(p),
         _ => unreachable!(),
     }
 }
@@ -1371,7 +1367,7 @@ unsafe fn rows_b32<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: us
                         _mm_prefetch::<_MM_HINT_T0>(f.add(l).cast());
                     }
                 }
-                let (w, s, mn) = b32_tile::<true>(kind, p);
+                let (w, s, mn) = b32_tile(kind, p);
                 for (c, a) in acc.iter_mut().enumerate() {
                     let at = c * n + sb * QK_K;
                     let off = _mm512_loadu_si512(x.n32h.add(at / 16).cast());
@@ -3182,10 +3178,50 @@ unsafe fn expand_256<const MIN: bool>(out: *mut f32, w: [__m512i; 4], sc: __m512
     }
 }
 
-/// Float prompts use the same register unpackers as quantized
-/// products. For Q4_1 and Q5_1 keep the original unsigned codes
-/// and the raw bias, which can be much smaller than the scale.
-///
+/// Look up the sixteen low codes as floats. For the five-bit types
+/// the packed high bits are already two masks in output order. Add
+/// their contribution before applying each block's scale and bias.
+#[inline(always)]
+unsafe fn expand_b32<const BYTES: usize, const AFFINE: bool>(row: &[u8], out: *mut f32, levels: __m512) {
+    for (i, b) in row.as_chunks::<BYTES>().0.iter().enumerate() {
+        let d = _mm512_set1_ps(f16at(b, 0));
+        let m = if AFFINE { _mm512_set1_ps(f16at(b, 2)) } else { _mm512_setzero_ps() };
+        let packed = _mm_loadu_si128(b.as_ptr().add(BYTES - 16).cast());
+        let v = _mm512_cvtepu8_epi32(packed);
+        for (j, ix) in [(0, v), (16, _mm512_srli_epi32::<4>(v))] {
+            let mut q = _mm512_permutexvar_ps(ix, levels);
+            if BYTES >= 22 {
+                let h = BYTES - 20 + j / 8;
+                let high = u16::from_le_bytes([b[h], b[h + 1]]);
+                q = _mm512_mask_add_ps(q, high, q, _mm512_set1_ps(16.0));
+            }
+            let y = _mm512_mul_ps(q, d);
+            _mm512_storeu_ps(out.add(32 * i + j), if AFFINE { _mm512_add_ps(y, m) } else { y });
+        }
+    }
+}
+
+/// # Safety
+/// AVX-512F, AVX2 and F16C. Whole 32-weight blocks of a format
+/// accepted by b32_kind, with room in out for every weight.
+#[target_feature(enable = "avx512f,avx2,f16c")]
+unsafe fn dequant_b32(kind: GgmlType, row: &[u8], out: *mut f32) {
+    use GgmlType::*;
+    let unsigned = _mm512_setr_ps(0., 1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11., 12., 13., 14., 15.);
+    match kind {
+        Q4_0 => expand_b32::<18, false>(row, out, _mm512_sub_ps(unsigned, _mm512_set1_ps(8.))),
+        Q4_1 => expand_b32::<20, true>(row, out, unsigned),
+        Q5_0 => expand_b32::<22, false>(row, out, _mm512_sub_ps(unsigned, _mm512_set1_ps(16.))),
+        Q5_1 => expand_b32::<24, true>(row, out, unsigned),
+        IQ4_NL => {
+            let table = _mm_loadu_si128(KVALUES_IQ4NL.as_ptr().cast());
+            expand_b32::<18, false>(row, out, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(table)));
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// Unpack 256 weights at a time for the float prompt kernel.
 /// # Safety
 /// AVX-512F and BW, AVX2 and F16C. Whole tiles of a supported
 /// format, with room in out for every weight.
@@ -3231,19 +3267,7 @@ unsafe fn dequant_wide(kind: GgmlType, row: &[u8], out: *mut f32) {
             (w, per16(s))
         }),
         NVFP4 => tiles!(144, 0, |b| nvfp4_block(b)),
-        _ => {
-            let center = match kind {
-                Q4_0 => 8,
-                Q5_0 => 16,
-                IQ4_NL => -128,
-                _ => 0,
-            };
-            for (i, b) in row.chunks_exact(8 * kind.type_size()).enumerate() {
-                let (w, sc, mn) = b32_tile::<false>(kind, b.as_ptr());
-                let bias = matches!(kind, Q4_1 | Q5_1).then_some(per16(mn));
-                expand_256::<false>(out.add(i * QK_K), w, per16(sc), center, bias);
-            }
-        }
+        _ => unreachable!(),
     }
 }
 
@@ -3293,6 +3317,12 @@ pub(super) unsafe fn dequant_row(kind: GgmlType, row: &[u8], n: usize, out: *mut
     }
     let (bs, ts) = (kind.block_size(), kind.type_size());
     debug_assert_eq!(row.len(), n / bs * ts);
+    // The direct float lookup needs only AVX-512F, even for a single
+    // 32-weight block. Keep the AVX2 fallback for OXINFER_B32=0.
+    if b32_kind(kind) && b32_on() && crate::kernels::simd::avx512() {
+        dequant_b32(kind, row, out);
+        return true;
+    }
     // These extra formats benefit from wider float expansion.
     // The shorter AVX2 sequence is already efficient for int8 output.
     let float_only = matches!(
