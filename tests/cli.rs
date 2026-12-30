@@ -1494,6 +1494,30 @@ fn hunyuan_world_offline_panorama_to_layered_scene() {
         let ply = fs::read(dir.join(format!("layers/mesh_layer{i}.ply"))).unwrap();
         assert!(ply.starts_with(b"ply\nformat binary_little_endian"));
     }
+    // A layer named sky would overwrite its input mask in this directory.
+    let original = fs::read(dir.join("sky.png")).unwrap();
+    let log = run(
+        &dir,
+        &[
+            "--model",
+            "HunyuanWorld-1.0",
+            "--panorama",
+            "pano.png",
+            "--depth-map",
+            "range.f32",
+            "--sky-mask",
+            "sky.png",
+            "--layers-dir",
+            ".",
+            "-o",
+            "conflict.glb",
+        ],
+        false,
+    );
+    assert!(log.contains("sky.png") && log.contains("used more than once"), "{log}");
+    assert_eq!(fs::read(dir.join("sky.png")).unwrap(), original);
+    assert!(!dir.join("conflict.glb").exists());
+    assert!(!dir.join("background.png").exists());
     let log = run(
         &dir,
         &[

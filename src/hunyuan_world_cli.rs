@@ -112,8 +112,9 @@ impl Flags {
         Ok(true)
     }
 
-    // Avoid overwriting depth and masks before reconstruction has read them.
-    fn check_paths(&self, out: &Path, images: &[&PathBuf], mask: Option<&Path>) -> Result<()> {
+    // Reserve the inputs before saving the panorama or depth. The set of
+    // nonempty layers (and thus their file names) is only known later.
+    fn output_guard(&self, images: &[&PathBuf], mask: Option<&Path>) -> impl FnMut(&Path) -> Result<()> + use<> {
         let key = |p: &Path| {
             p.canonicalize().unwrap_or_else(|_| {
                 let parent = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -135,17 +136,14 @@ impl Flags {
             }))
             .map(key)
             .collect();
-        for p in std::iter::once(out)
-            .chain(self.save_pano.as_deref())
-            .chain(self.save_depth.as_deref())
-        {
+        move |p| {
             ensure!(
                 used.insert(key(p)),
                 "{} is used more than once, choose distinct input and output paths",
                 p.display()
             );
+            Ok(())
         }
-        Ok(())
     }
 
     fn configure_fill(&self, from_text: bool, load: &mut oxinfer::flux::LoadOptions) {
@@ -420,18 +418,32 @@ impl Depth {
     }
 }
 
-fn write_layers(dir: &Path, scene: &scene::Scene, opts: &mesh::MeshOptions) -> Result<()> {
-    std::fs::create_dir_all(dir)?;
-    for (i, s) in scene.surfaces.iter().enumerate() {
+fn layer_paths(dir: &Path, scene: &scene::Scene) -> Vec<[PathBuf; 3]> {
+    scene
+        .surfaces
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            [
+                dir.join(format!("{}.png", s.name)),
+                dir.join(format!("{}-mask.png", s.name)),
+                dir.join(format!("mesh_layer{i}.ply")),
+            ]
+        })
+        .collect()
+}
+
+fn write_layers(paths: &[[PathBuf; 3]], scene: &scene::Scene, opts: &mesh::MeshOptions) -> Result<()> {
+    for ([rgb, mask_path, ply], s) in paths.iter().zip(&scene.surfaces) {
         let (w, h) = (s.image.width, s.image.height);
-        write_png(&dir.join(format!("{}.png", s.name)), &s.image)?;
+        write_png(rgb, &s.image)?;
         let mask = RgbImage {
             width: w,
             height: h,
             data: s.mask.iter().flat_map(|&m| [m; 3]).collect(),
         };
-        write_png(&dir.join(format!("{}-mask.png", s.name)), &mask)?;
-        if mesh::write_nonempty(&dir.join(format!("mesh_layer{i}.ply")), w, h, &[s.layer()], opts)
+        write_png(mask_path, &mask)?;
+        if mesh::write_nonempty(ply, w, h, &[s.layer()], opts)
             .with_context(|| format!("export layer {}", s.name))?
             .is_none()
         {
@@ -460,7 +472,11 @@ pub fn run(args: &Args) -> Result<()> {
         f.pano.is_none() || args.size.is_none(),
         "--panorama keeps its original size, omit --size"
     );
-    f.check_paths(out, &images, args.mask.as_deref())?;
+    let mut reserve = f.output_guard(&images, args.mask.as_deref());
+    reserve(out)?;
+    for path in f.save_pano.iter().chain(&f.save_depth) {
+        reserve(path)?;
+    }
     if args.profile {
         oxinfer::gpu::set_profiling(true);
     }
@@ -517,6 +533,12 @@ pub fn run(args: &Args) -> Result<()> {
             },
             |mode, image, mask| render(args, mode, "", Some(image), Some(mask), true),
         )?;
+        let layers = f.layers.as_ref().map(|dir| layer_paths(dir, &scene));
+        if let Some(paths) = &layers {
+            for path in paths.iter().flatten() {
+                reserve(path)?;
+            }
+        }
         let stats = scene.write(out, &f.mesh)?;
         eprintln!(
             "[wrote {} with {} layers, {} vertices and {} triangles]",
@@ -525,8 +547,9 @@ pub fn run(args: &Args) -> Result<()> {
             stats.vertices,
             stats.triangles
         );
-        if let Some(dir) = &f.layers {
-            write_layers(dir, &scene, &f.mesh)?;
+        if let (Some(dir), Some(paths)) = (&f.layers, layers) {
+            std::fs::create_dir_all(dir)?;
+            write_layers(&paths, &scene, &f.mesh)?;
         }
     }
     if args.profile {
@@ -551,12 +574,11 @@ mod tests {
         f.configure_fill(true, &mut load);
         assert_eq!(load.transformer.as_deref(), Some("fill.gguf"));
         assert_eq!(load.base.as_deref(), Some("companions"));
-        f.save_pano = Some("same".into());
-        f.save_depth = Some("./same".into());
-        assert!(f.check_paths(Path::new("scene.glb"), &[], None).is_err());
-        f.save_depth = None;
+        let mut reserve = f.output_guard(&[], None);
+        reserve(Path::new("same")).unwrap();
+        assert!(reserve(Path::new("./same")).is_err());
         f.foreground.push(Selection::Mask("same".into()));
-        assert!(f.check_paths(Path::new("scene.glb"), &[], None).is_err());
+        assert!(f.output_guard(&[], None)(Path::new("same")).is_err());
     }
 
     #[test]
