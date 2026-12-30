@@ -211,7 +211,7 @@ pub(crate) fn clear_prompt_cache(
     Ok(out)
 }
 
-/// Lets go of the expert caches of the streamed models (model `id`, or all); returns the bytes.
+/// Releases streamed and LookAtMyQuant host expert caches for one model or all models.
 pub(crate) fn free_caches(api: &Api, id: Option<&str>) -> ApiResult<u64> {
     let models = api.models.status();
     if let Some(id) = id
@@ -225,6 +225,9 @@ pub(crate) fn free_caches(api: &Api, id: Option<&str>) -> ApiResult<u64> {
     for m in models.iter().filter(|m| id.is_none_or(|i| m.spec.id == i)) {
         if let Some(s) = m.details.as_ref().and_then(|d| d.streamer.as_ref()).and_then(|w| w.upgrade()) {
             freed += s.release_part_cache();
+        }
+        if let Some(store) = m.details.as_ref().and_then(|d| d.cold.as_ref()).and_then(|w| w.upgrade()) {
+            freed += store.trim();
         }
     }
     if api.opts.log && freed > 0 {
@@ -251,6 +254,20 @@ fn stream_json(s: &crate::stream::Streamer) -> Value {
     })
 }
 
+/// Traffic includes device cache lookups. Memory figures are for the host alone.
+fn cold_experts_json(store: &crate::lamq::ColdStore) -> Value {
+    let s = store.stats();
+    json!({
+        "hits": s.hits,
+        "misses": s.misses,
+        "hit_ratio": s.hit_ratio(),
+        "bytes_read": s.bytes_read,
+        "host_cached_bytes": s.cached_bytes,
+        "host_spare_bytes": store.spare_bytes(),
+        "host_budget": s.budget,
+    })
+}
+
 /// The whole report (see [`Api::status`]).
 pub(crate) fn status_json(api: &Api) -> Value {
     let a = &api.activity;
@@ -262,6 +279,7 @@ pub(crate) fn status_json(api: &Api) -> Value {
         .map(|m| {
             let d = m.details.as_ref();
             let stream = d.and_then(|d| d.streamer.as_ref()).and_then(|w| w.upgrade());
+            let cold = d.and_then(|d| d.cold.as_ref()).and_then(|w| w.upgrade());
             let running = requests.iter().filter(|r| r.model.as_deref() == Some(m.spec.id.as_str()));
             json!({
                 "id": m.spec.id,
@@ -292,6 +310,7 @@ pub(crate) fn status_json(api: &Api) -> Value {
                 "requests": running.count(),
                 "fingerprint": m.fingerprint,
                 "stream": stream.as_deref().map(stream_json),
+                "cold_experts": cold.as_deref().map(cold_experts_json),
             })
         })
         .collect();

@@ -833,6 +833,12 @@ impl Pack {
         self.cold.as_deref()
     }
 
+    /// A status reader must not keep the model loaded or wait for a free session.
+    #[cfg(feature = "server")]
+    pub(crate) fn cold_handle(&self) -> Option<std::sync::Weak<ColdStore>> {
+        self.cold.as_ref().map(Arc::downgrade)
+    }
+
     /// The n-gram table reader.
     pub fn ple(&self) -> Option<&PleTable> {
         self.ple.as_deref()
@@ -1930,15 +1936,26 @@ impl ColdStore {
         not(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64")),
         allow(dead_code)
     )]
-    /// Empties the cache and its free buffers (a device plan decoding keeps a cache of its own).
-    pub(crate) fn trim(&self) {
-        let old = {
+    /// Release host cache entries and spare read buffers, returning their byte count.
+    /// Active requests may still hold entries. Device slots have a separate lifetime.
+    pub(crate) fn trim(&self) -> u64 {
+        let (old, bytes) = {
             let mut lru = self.lru.lock().unwrap();
-            lru.bytes = 0;
-            std::mem::take(&mut lru.map)
+            (std::mem::take(&mut lru.map), std::mem::take(&mut lru.bytes))
         };
         drop(old);
-        self.free.lock().unwrap().clear();
+        let buffers = std::mem::take(&mut *self.free.lock().unwrap());
+        bytes as u64 + buffers.iter().map(|buf| std::mem::size_of_val(&**buf) as u64).sum::<u64>()
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn spare_bytes(&self) -> u64 {
+        self.free
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|buf| std::mem::size_of_val(&**buf) as u64)
+            .sum()
     }
 
     #[cfg_attr(

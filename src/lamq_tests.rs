@@ -1056,3 +1056,49 @@ fn tiny_pack_runs_as_its_dense_twin() {
     drop(files);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// The status page reads a live cold store without holding on to the model.
+/// Clearing that cache changes only the next load from storage.
+#[cfg(feature = "server")]
+#[test]
+fn cold_experts_on_the_status_page() {
+    use crate::server::{Api, ApiRequest, ServerOptions};
+    let base = crate::testdir::path("lamq-status");
+    let split = base.join("split");
+    write_tiny_pack(&split, &base.join("twin"), true);
+    let opts = format!(
+        "model=tiny={},device=cpu,lookup=0,mtp=0,prompt_cache=none,cold_cache_mb=1",
+        split.display()
+    );
+    let api = Api::new(ServerOptions::from_pairs(&opts).unwrap()).unwrap();
+    let cache = || api.status()["models"][0]["cold_experts"].clone();
+    assert!(cache().is_null());
+    let complete = |text: &str| {
+        let body = serde_json::json!({"model":"tiny","prompt":text,"temperature":0,"max_tokens":4});
+        let r = api.handle(&ApiRequest::post_json("/v1/completions", &body.to_string())).collect();
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    };
+    complete("The lighthouse keeper");
+    let first = cache();
+    let n = |key: &str| first[key].as_u64().unwrap();
+    assert!(n("misses") > 0 && n("bytes_read") > 0 && n("host_cached_bytes") > 0);
+    assert_eq!(n("host_budget"), 1 << 20);
+    assert_eq!(
+        first["hit_ratio"].as_f64().unwrap(),
+        n("hits") as f64 / (n("hits") + n("misses")) as f64
+    );
+    assert!(api.free_caches(Some("other")).is_err());
+    assert_eq!(
+        api.free_caches(Some("tiny")).unwrap(),
+        n("host_cached_bytes") + n("host_spare_bytes")
+    );
+    assert_eq!(api.free_caches(None).unwrap(), 0);
+    assert_eq!(cache()["host_cached_bytes"], 0);
+    assert_eq!(cache()["bytes_read"], n("bytes_read"));
+    complete("Another question");
+    assert!(cache()["bytes_read"].as_u64().unwrap() > n("bytes_read"));
+    assert!(api.unload("tiny").unwrap());
+    assert!(cache().is_null());
+    drop(api);
+    std::fs::remove_dir_all(base).ok();
+}

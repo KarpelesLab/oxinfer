@@ -1444,8 +1444,9 @@ impl Api {
         status::clear_prompt_cache(self, model, None, None).map_err(|e| anyhow::anyhow!(e.message))
     }
 
-    /// Lets go of the cached experts of the models streamed from disk (model `id`, or all):
-    /// they are read from storage again when next needed. Returns the bytes let go.
+    /// Release cached experts of streamed models and LookAtMyQuant host caches (model `id`
+    /// or all). Returns the bytes removed, including spare host buffers. In-flight requests
+    /// can retain their own references. Device caches stay in place.
     pub fn free_caches(&self, id: Option<&str>) -> Result<u64> {
         status::free_caches(self, id).map_err(|e| anyhow::anyhow!(e.message))
     }

@@ -402,7 +402,7 @@ onUnmounted(() => {
                   <th scope="col">State</th>
                   <th scope="col">Device</th>
                   <th scope="col" class="num-col">Memory</th>
-                  <th scope="col">Streamed from disk</th>
+                  <th scope="col">Streaming and experts</th>
                   <th scope="col">Loaded</th>
                   <th scope="col"><span class="sr-only">Actions</span></th>
                 </tr>
@@ -436,11 +436,18 @@ onUnmounted(() => {
                       </div>
                       <div v-if="m.stream.budget" class="hint">page-cache budget {{ fmtBytes(m.stream.budget) }}</div>
                     </template>
-                    <template v-else>no</template>
+                    <div v-if="m.cold_experts">
+                      Cold experts on CPU
+                      <div class="hint">{{ fmtBytes(m.cold_experts.host_cached_bytes) }} of {{ fmtBytes(m.cold_experts.host_budget) }} cached<template v-if="m.cold_experts.host_spare_bytes">, {{ fmtBytes(m.cold_experts.host_spare_bytes) }} spare</template></div>
+                      <div class="hint" title="Totals across CPU and GPU since the model loaded">
+                        {{ fmtBytes(m.cold_experts.bytes_read) }} read<template v-if="m.cold_experts.hit_ratio != null">, {{ Math.round(100 * m.cold_experts.hit_ratio) }}% hits</template>
+                      </div>
+                    </div>
+                    <template v-if="!m.stream && !m.cold_experts">—</template>
                   </td>
                   <td>{{ m.loaded_at ? fmtAgo(m.loaded_at) : '—' }}<div v-if="m.load_secs" class="hint">in {{ fmtSecs(m.load_secs) }}</div></td>
                   <td class="row-actions">
-                    <button v-if="m.stream?.part_cache.used" type="button" class="link" :disabled="readOnly || busy[`free:${m.id}`]" title="Drop the cached experts from memory; they are read from disk again when needed" @click="freeCache(m)">Free cache</button>
+                    <button v-if="m.stream?.part_cache.used || m.cold_experts?.host_cached_bytes || m.cold_experts?.host_spare_bytes" type="button" class="link" :disabled="readOnly || busy[`free:${m.id}`]" title="Free expert caches and spare read buffers in host memory" @click="freeCache(m)">Free cache</button>
                     <button v-if="m.loaded" type="button" class="link danger" :disabled="readOnly || busy[`unload:${m.id}`]" @click="unload(m)">{{ m.busy ? 'Stop and unload' : 'Unload' }}</button>
                   </td>
                 </tr>

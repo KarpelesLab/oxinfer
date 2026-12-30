@@ -1785,7 +1785,15 @@ curl -s -X POST -H 'Content-Type: application/json' -d '{}' localhost:8080/api/w
 | `POST /api/web/models/load` | `{"model"}` with a listed model's id loads that model as it is listed (with `"options"`, under those instead). `{"model": SOURCE, "id": NAME, "options"}` lists a model (a repository, `org/name:QUANT`, a path) under `NAME` and loads it; a listed `NAME` with another source or other options is replaced. The answer is `{"id", "load": {"state"}}` at once, the load runs in the background: `queued` until its thread starts, `loading` while the files are looked for and read, `waiting` while a request holds the model, `downloading` (with `file`, `done`, `total`), then `ready` (with `kind`, `seconds`) or `error` (with `error`). `GET /api/web/models` gives the same `state` and `load` per model |
 | `POST /api/web/models/unload` | `{"id"}`; `"cancel": true` cancels its requests first |
 | `GET /api/web/prompt-cache`, `POST /api/web/prompt-cache/clear` | the snapshots per directory and model; `{"model"}`, `{"fingerprint"}` or `{}` removes them |
-| `POST /api/web/caches/free` | the streamed models let go of their cached experts |
+| `POST /api/web/caches/free` | releases host expert caches for streamed models and split LookAtMyQuant packs |
+
+For a split [LookAtMyQuant](lookatmyquant.md) model, the status page shows cold expert
+traffic since load under **Streaming and experts**. The model's `cold_experts` object in
+`GET /api/web/activity` includes `hits`, `misses`, `bytes_read` and `hit_ratio` (0 to 1,
+null until the first cold lookup), summed across sessions and CPU and GPU lookups.
+`host_cached_bytes`, `host_budget` and `host_spare_bytes` describe the CPU cache and
+its reusable read buffers. **Free cache** releases those entries and buffers. Device
+slots and active requests keep their references. The counters reset on model reload.
 
 A cancelled request stops at its next stopping point and frees its model for the next one: a
 request waiting for its model gives up at once, a generation stops at its next token (or

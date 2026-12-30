@@ -171,6 +171,7 @@ impl Loaded {
             loaded_at: super::now(),
             load_secs,
             streamer: None,
+            cold: None,
             prompt_cache: None,
             plan_rooms: Vec::new(),
         };
@@ -183,6 +184,7 @@ impl Loaded {
             d.quant = Some(i.quant.as_str().to_string());
             d.format = Some(i.format);
             d.streamer = e.streamer().map(std::sync::Arc::downgrade);
+            d.cold = e.files().lamq().and_then(crate::lamq::Pack::cold_handle);
             d.prompt_cache = e.prompt_cache_info().map(|(dir, _, _)| dir);
             d.plan_rooms = e.plan_rooms();
         }
@@ -219,6 +221,8 @@ pub(crate) struct Details {
     pub load_secs: f64,
     /// The weight streamer of a model streamed from disk (not kept alive by this).
     pub streamer: Option<std::sync::Weak<crate::stream::Streamer>>,
+    /// A split LookAtMyQuant pack shares one cold store across its sessions.
+    pub cold: Option<std::sync::Weak<crate::lamq::ColdStore>>,
     /// The prompt cache's directory.
     pub prompt_cache: Option<PathBuf>,
     /// Whether the model's decode plans have room on its device (chat models on a GPU).

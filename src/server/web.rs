@@ -23,7 +23,7 @@
 //! | `POST /api/web/requests/{id}/cancel` | cancels one (also `DELETE /api/web/requests/{id}`): it stops at its next token or step and frees its model |
 //! | `GET /api/web/prompt-cache` | the prompt caches: per directory the snapshots by model |
 //! | `POST /api/web/prompt-cache/clear` | `{"model"}`, `{"fingerprint"}` or `{}` (all), optionally `"dir"`: removes snapshots |
-//! | `POST /api/web/caches/free` | `{"model"}` or `{}`: lets go of the streamed models' cached experts |
+//! | `POST /api/web/caches/free` | `{"model"}` or `{}`: releases streamed and LookAtMyQuant host expert caches |
 //! | `GET /api/web/update` | this version, the latest release, whether it is newer and can be installed from here |
 //! | `POST /api/web/update` | installs the latest release over this executable and restarts into it ([`allow_self_update`]) |
 //! | `GET /api/web/opencode` | opencode's configuration ([`crate::opencode`]): detected, its file, and per chat model whether it has an entry and whether that is up to date |
