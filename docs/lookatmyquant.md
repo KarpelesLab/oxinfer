@@ -471,6 +471,13 @@ Repeating the 32-step comparison above gave 185.7, 341.5 and 387.0
 prompt tokens/s at 128, 512 and 1,024 tokens, up from 157.1, 258.3 and
 299.5. All output IDs and top-five log probabilities matched bit for bit.
 
+For Metal's full-precision GEMMs, large inputs and outputs now use the
+CPU pool for transfers between the model and Metal's staging buffers.
+On the same Mac and pack with `--gpu-cache-mb auto` using warm files,
+the same comparison at 128, 512 and 1,024 tokens gave 188.8, 359.9 and
+411.8 prompt tokens/s, up from 178.6, 341.6 and 386.2. All output IDs
+and top-five log probabilities matched.
+
 ## Decoding on CUDA
 
 `src/lamq_cuda.rs` runs the same one-token graph with kernels of its own (`src/lamq_cuda.cu`:

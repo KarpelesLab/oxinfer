@@ -3788,11 +3788,6 @@ impl MetalBackend {
     }
 }
 
-/// Copies `n` floats, on the worker pool when large (staging copies of prefill activations run
-/// at memory bandwidth rather than one core's).
-///
-/// # Safety
-/// `src` and `dst` must be valid for `n` floats and not overlap.
 /// `src[..n]` as half into `dst`, zero-filled up to `total` values.
 ///
 /// # Safety
@@ -3814,6 +3809,11 @@ unsafe fn par_half(dst: *mut u16, src: *const f32, n: usize, total: usize) {
     });
 }
 
+/// Copies `n` floats, on the worker pool when large (staging copies of prefill activations run
+/// at memory bandwidth rather than one core's).
+///
+/// # Safety
+/// `src` and `dst` must be valid for `n` floats and not overlap.
 unsafe fn par_copy(dst: *mut f32, src: *const f32, n: usize) {
     const CHUNK: usize = 1 << 16;
     if n < 8 * CHUNK {
@@ -5874,7 +5874,7 @@ impl Backend for MetalBackend {
             let t0 = Instant::now();
             unsafe {
                 let xp = contents(st.x, self.sels.contents) as *mut f32;
-                std::ptr::copy_nonoverlapping(x.as_ptr(), xp, t * n_in);
+                par_copy(xp, x.as_ptr(), t * n_in);
                 if t_pad > t {
                     std::ptr::write_bytes(xp.add(t * n_in), 0, (t_pad - t) * n_in);
                 }
@@ -5961,7 +5961,7 @@ impl Backend for MetalBackend {
                     let yp = contents(st.y, self.sels.contents) as *const f32;
                     let mut y_off = 0usize;
                     for j in jobs.iter_mut() {
-                        std::ptr::copy_nonoverlapping(yp.add(y_off), j.y.as_mut_ptr(), t * j.n_out);
+                        par_copy(j.y.as_mut_ptr(), yp.add(y_off), t * j.n_out);
                         y_off += t_pad * j.n_out;
                     }
                 }
