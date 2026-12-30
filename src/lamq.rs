@@ -110,10 +110,10 @@ pub fn resident_bytes(dir: &Path) -> u64 {
 }
 
 /// Metal or CUDA cache for cold experts in a split LookAtMyQuant pack.
-/// A budget always loads on demand. Only `All` requests eager loading.
+/// A numeric budget always loads on demand. Only `All` requests eager reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GpuCache {
-    /// Use the backend's default budget.
+    /// Use the backend's default. On macOS this may reuse already cached files in place.
     Auto,
     /// Target size in MiB, subject to the minimum working set.
     MiB(usize),
@@ -924,7 +924,9 @@ impl Pack {
     /// Sets the cold-expert cache's size in bytes (default 256 MB).
     pub fn set_cold_cache(&self, bytes: usize) {
         if let Some(c) = &self.cold {
-            c.cache.lock().unwrap().budget = bytes.max(1 << 20);
+            let mut cache = c.cache.lock().unwrap();
+            cache.budget = bytes.max(1 << 20);
+            cache.explicit_budget = true;
         }
     }
 
@@ -1608,6 +1610,7 @@ pub(crate) struct XDesc {
 )]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ColdDesc {
+    pub offset: u64,
     pub nbytes: usize,
     pub x: XDesc,
 }
@@ -1863,6 +1866,7 @@ struct HostCache {
     recent: HashMap<ExpertKey, (u64, u8)>,
     bytes: usize,
     budget: usize,
+    explicit_budget: bool,
     clock: u64,
 }
 
@@ -1970,6 +1974,19 @@ impl ColdStore {
             .unwrap_or(GpuCache::Auto)
     }
 
+    /// A numeric host budget also limits Metal's automatic cache. Otherwise
+    /// a Mac with spare memory may use the already cached files directly.
+    #[cfg(all(feature = "gpu", target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn cold_mapping(&self, layer: usize) -> Option<memmap2::Mmap> {
+        if self.cache.lock().unwrap().explicit_budget {
+            return None;
+        }
+        let file = self.files.get(layer)?.as_ref()?;
+        // SAFETY: as with the mapped layer weights, the checkpoint files must
+        // stay unchanged while loaded. The plan owns this read-only mapping.
+        unsafe { memmap2::Mmap::map(file).ok() }
+    }
+
     fn open(
         dir: &Path,
         metas: Vec<(Option<String>, HashMap<String, ColdEntry>)>,
@@ -2010,6 +2027,7 @@ impl ColdStore {
                 map: HashMap::new(),
                 bytes: 0,
                 budget,
+                explicit_budget: false,
                 clock: 0,
             }),
             free: Mutex::new(Vec::new()),
@@ -2082,6 +2100,7 @@ impl ColdStore {
             return None;
         }
         Some(ColdDesc {
+            offset: ent.offset,
             nbytes: ent.nbytes,
             x: XDesc { gu, dn },
         })

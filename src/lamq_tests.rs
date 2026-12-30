@@ -949,7 +949,8 @@ fn tiny_pack_gpu_check(dev: &str) {
     let run_with = |gpu: bool, toks: &[u32], cache: Option<GpuCache>| -> (Vec<Vec<f32>>, Vec<u32>, bool) {
         let go = || {
             let mut files = ModelFiles::open(&split, true).unwrap();
-            configure_caches(&mut files, None, Some(1), cache).unwrap();
+            let host_budget = (cache != Some(GpuCache::Auto)).then_some(1);
+            configure_caches(&mut files, None, host_budget, cache).unwrap();
             let cfg = crate::config::QwenConfig::load(&split).unwrap();
             let m = crate::qwen::QwenModel::load(cfg, &files, crate::model::Quant::Bf16).unwrap();
             let on = m.gpu_decode_available();
@@ -958,6 +959,10 @@ fn tiny_pack_gpu_check(dev: &str) {
                 assert!(device().bytes > 0 && device().slots > 0);
                 if cache == Some(GpuCache::All) {
                     assert_eq!(device().slots, device().preloaded);
+                }
+                #[cfg(target_os = "macos")]
+                if cache.is_none() && files.lamq().unwrap().cold().unwrap().gpu_cache() == GpuCache::Auto {
+                    assert_eq!(device().preloaded, 0, "explicit host cache limit");
                 }
                 #[cfg(not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))]
                 if crate::cuda::lamq::FORCE_RESIDENT.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1011,11 +1016,13 @@ fn tiny_pack_gpu_check(dev: &str) {
         // With the cold weights in one shared buffer, the device selects
         // the descriptors. Demand loading and the resident path must sum
         // experts in the same order, including nvfp4r and table codes.
-        let (resident, _, on) = run_with(true, &toks, Some(GpuCache::All));
-        assert!(on);
-        for (i, (a, b)) in gpu.iter().zip(&resident).enumerate() {
-            assert_eq!(a.len(), b.len());
-            assert!(a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()), "resident step {i}");
+        for policy in [GpuCache::All, GpuCache::Auto] {
+            let (resident, _, on) = run_with(true, &toks, Some(policy));
+            assert!(on);
+            for (i, (a, b)) in gpu.iter().zip(&resident).enumerate() {
+                assert_eq!(a.len(), b.len());
+                assert!(a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()), "{policy:?} step {i}");
+            }
         }
     }
     #[cfg(not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))]

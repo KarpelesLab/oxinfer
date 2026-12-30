@@ -879,11 +879,19 @@ fn kind_code(k: GgmlType) -> Option<u32> {
 struct Owned {
     be: &'static MetalBackend,
     ids: Vec<Id>,
+    /// Drop releases the Metal views before these files are unmapped.
+    #[cfg(target_os = "macos")]
+    files: Vec<memmap2::Mmap>,
 }
 
 impl Owned {
     fn new(be: &'static MetalBackend) -> Self {
-        Self { be, ids: Vec::new() }
+        Self {
+            be,
+            ids: Vec::new(),
+            #[cfg(target_os = "macos")]
+            files: Vec::new(),
+        }
     }
 
     fn take(&mut self, id: Id) -> Id {
@@ -1019,6 +1027,65 @@ fn cache_room(be: &MetalBackend) -> usize {
     let size: MsgU = be.o.msg_send();
     let max = unsafe { size(be.device, be.o.sel(c"maxBufferLength")) };
     free.min(working).saturating_sub(1 << 30).min(max) as usize
+}
+
+/// On a Mac with plenty of room, reuse files that are already in the
+/// page cache. Keep at least half the remaining room free. A missing
+/// page, an unaligned entry or a refused view keeps demand loading.
+#[cfg(target_os = "macos")]
+fn cached_files(
+    bd: &mut Build,
+    store: &Arc<crate::lamq::ColdStore>,
+    layers: &mut [LayerX],
+    room: usize,
+) -> Option<(Vec<Id>, crate::lamq::slots::Allocation)> {
+    if room == 0 || crate::platform::memory_pressure().is_some_and(|p| p >= 2) {
+        return None;
+    }
+    let mut maps = Vec::new();
+    let (mut bytes, mut count) = (0usize, 0usize);
+    for (i, lx) in layers.iter().enumerate() {
+        if lx.cold.iter().all(Option::is_none) {
+            continue;
+        }
+        let map = store.cold_mapping(lx.layer)?;
+        bytes = bytes.checked_add(map.len().checked_next_multiple_of(crate::quant::PAGE)?)?;
+        if bytes > room / 2 || !crate::stream::mapped_in_memory(&map) {
+            return None;
+        }
+        for cd in lx.cold.iter().flatten() {
+            let off = usize::try_from(cd.offset).ok()?;
+            if !off.is_multiple_of(16) || off.checked_add(cd.nbytes)? > map.len() {
+                return None;
+            }
+            count += 1;
+        }
+        maps.push((i, map));
+    }
+    // Build all views before publishing any device addresses. On failure
+    // release the views before the maps and leave every layer untouched.
+    let mut views = Owned::new(bd.be);
+    for (_, map) in &maps {
+        let (id, off) = bd.be.wrap_raw(map.as_ptr(), map.len())?;
+        views.take(id);
+        if off != 0 || Fns::new(bd.be).contents(id).cast_const() != map.as_ptr() {
+            return None;
+        }
+    }
+    for ((i, map), &id) in maps.into_iter().zip(&views.ids) {
+        bd.owned.files.push(map);
+        let gpu = bd.be.buffer_gpu_address(id);
+        let lx = &mut layers[i];
+        for (e, cd) in lx.cold.iter().enumerate() {
+            if let Some(cd) = cd {
+                lx.hot[e] = Some(expert_addrs(gpu + cd.offset, cd));
+            }
+        }
+    }
+    let ids = views.ids.clone();
+    bd.owned.ids.append(&mut views.ids);
+    store.trim();
+    Some((ids, crate::lamq::slots::Allocation::new(store, bytes, count, true)))
 }
 
 /// Load a split pack's cold weights once into a compact shared buffer. Each
@@ -1242,9 +1309,11 @@ fn build(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_
     }
     use crate::lamq::GpuCache;
     let policy = cold_store.as_ref().map_or(GpuCache::Auto, |s| s.gpu_cache());
-    let room = if policy == GpuCache::Auto { 0 } else { cache_room(be) };
+    let room = cold_store.as_ref().map_or(0, |_| cache_room(be));
     let loaded = match &cold_store {
-        Some(store) if policy == GpuCache::All => preload(&mut bd, store, &mut layers, room)?,
+        #[cfg(target_os = "macos")]
+        Some(store) if policy == GpuCache::Auto => cached_files(&mut bd, store, &mut layers, room),
+        Some(store) if policy == GpuCache::All => preload(&mut bd, store, &mut layers, room)?.map(|(buf, a)| (vec![buf], a)),
         _ => None,
     };
     let resident = cold_store.is_none() || loaded.is_some();
@@ -1637,8 +1706,8 @@ fn build(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_
     let tables = bd.owned.buffer(bd.tables.len() * 4).ok_or("no tables")?;
     unsafe { std::ptr::copy_nonoverlapping(bd.tables.as_ptr(), f.contents(tables) as *mut f32, bd.tables.len()) };
     let mut res: Vec<Id> = bd.spans.iter().map(|s| s.2).collect();
-    let mut allocation = loaded.map(|(buf, a)| {
-        res.push(buf);
+    let mut allocation = loaded.map(|(buffers, a)| {
+        res.extend(buffers);
         a
     });
     // The device cold-expert cache.

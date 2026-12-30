@@ -2312,6 +2312,15 @@ impl Drop for Warm {
     }
 }
 
+/// Whether a whole file mapping is in the page cache. A failed query
+/// keeps the demand reader. Checking residency does not read file data.
+#[cfg(all(feature = "gpu", target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn mapped_in_memory(map: &memmap2::Mmap) -> bool {
+    let page = sys::page_size();
+    let addr = map.as_ptr() as usize;
+    addr.is_multiple_of(page) && sys::resident_bytes(addr, map.len(), page).is_some_and(|n| n >= map.len() as u64)
+}
+
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android"))]
 mod sys {
     use super::Span;

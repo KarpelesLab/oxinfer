@@ -206,7 +206,17 @@ When every expert is resident, including on a whole pack, the GPU selects
 the routed experts' addresses in ascending expert order. One command buffer
 can run a decode step without stopping for the host at each layer.
 
-The default, `auto`, sizes the Metal cache from `--cold-cache-mb` (256 MiB).
+On macOS the default, `auto`, can use the cold files directly without
+copying them to another buffer. All their pages must already be in memory.
+The plan checks this at load time, skips the mapping under memory pressure
+and leaves at least half the room remaining after the above reserves free.
+Metal reads the files in place for the life of the plan. As with the other
+mapped weights, leave the files unchanged while the model is loaded.
+
+A cold start, a refused mapping or an explicit `--cold-cache-mb` keeps the
+demand-loaded cache at the host budget (256 MiB by default). On iOS
+`auto` always uses that budget. To keep the 256 MiB cache on every run,
+pass `--gpu-cache-mb 256`.
 A numeric `--gpu-cache-mb` chooses a separate Metal budget for demand loading
 in MiB. The cache always holds enough slots for the current step and prefetch,
 even with a zero budget. Each served model's `gpu_cache_mb`, including `auto`,
@@ -220,7 +230,7 @@ with warm files, in opposite order, and eight decodes per setting.
 
 | Metal plan | Cold slots | Load, seconds | Decode, tok/s |
 |---|---:|---:|---:|
-| Default (256 MiB) | 203 | 1.45 | 27.8 |
+| `--gpu-cache-mb 256` | 203 | 1.45 | 27.8 |
 | `--gpu-cache-mb 4096` (uniform slots) | 3,256 | 1.57 | 30.7 |
 | Earlier plan with a 13,000 MiB demand cache | 10,335 | 1.91 | 31.3 |
 | `--gpu-cache-mb all` | 8,895 | 2.32 | 52.1 |
@@ -229,6 +239,32 @@ Preloading used 8.55 GB, with no further cold reads during either prompt
 or decoding. Every run produced the same token IDs. In a separate check
 of 32 steps after each prompt, all three current settings matched the
 earlier plan's top-five log probabilities bit for bit.
+
+### Warm files on macOS
+
+After the [Hadamard changes](#hadamard-transforms-on-metal), the same M3
+Ultra could reuse 8.55 GB of warm files. The table compares the demand
+cache with automatic sizing. Each launch used the stock router, the
+`ci` profile, raw corpus tokens and greedy decoding with no draft,
+lookup or prompt cache. Generated token IDs and top-five log probabilities
+matched bit for bit.
+
+| Measurement | `--gpu-cache-mb 256` | `auto` |
+|---|---:|---:|
+| Warm load | 1.42 s | 1.48 s |
+| Warm load and first token, 8-token prompt | 1.74 s | 1.78 s |
+| Cold load and first token, 8-token prompt | 3.64 s | 3.65 s |
+| 32-token prompt and one output token, already loaded | 567 ms | 462 ms |
+| 128-token prompt and one output token, already loaded | 1.13 s | 0.97 s |
+| Decode 64 tokens after a 128-token prompt | 29.3 tok/s | 57.3 tok/s |
+| Decode 64 tokens after a 512-token prompt | 30.0 tok/s | 57.0 tok/s |
+
+These are medians of four warm launches per setting for the short
+requests and two launches per setting for each other comparison, in
+opposite orders. Fresh APFS clones supplied the cold files. On both cold
+starts `auto` used the 256 MiB cache. Load times include the device check.
+The short prompts can still use the CPU cache. The two 64-token runs
+made no further cold reads with the mapped files.
 
 ### Mixed-size cold experts on Metal
 
