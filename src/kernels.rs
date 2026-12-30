@@ -1647,51 +1647,48 @@ pub mod simd {
         }
     }
 
-    /// [`gemm_8x8`] over `kn` columns only, added to the partial sums `acc[r * 8 + c]` (8 rows x
-    /// 8 tokens): the rows of `w` are `kn` values each, `xt` is the token panel from the first
-    /// of these columns on. The same fused multiply-adds in column order, so sums carried from
-    /// zero through consecutive column blocks are `gemm_8x8`'s bit for bit.
+    /// [`gemm_8x8`] over `kn` columns, added to `acc[r * 8 + c]`.
+    /// Each weight row has `kn` elements. The products accumulate in
+    /// column order, preserving the bits across successive blocks.
     #[inline(always)]
     pub unsafe fn gemm_8x8_acc(w: *const f32, kn: usize, xt: *const f32, acc: *mut f32) {
-        let mut a: [[float32x4_t; 2]; 8] = std::array::from_fn(|r| [vld1q_f32(acc.add(8 * r)), vld1q_f32(acc.add(8 * r + 4))]);
+        gemm_acc::<2>(w, kn, xt, acc)
+    }
+
+    /// One vector per row for a short expert segment or tail, two for
+    /// a full panel. Inputs and partial sums keep their 8-token stride.
+    #[inline(always)]
+    pub(super) unsafe fn gemm_acc<const V: usize>(w: *const f32, kn: usize, xt: *const f32, acc: *mut f32) {
+        let mut a: [[float32x4_t; V]; 8] = std::array::from_fn(|r| std::array::from_fn(|v| vld1q_f32(acc.add(8 * r + 4 * v))));
         let mut k = 0;
         let n4 = kn / 4 * 4;
         while k < n4 {
-            let xp = xt.add(k * 8);
-            let x0a = vld1q_f32(xp);
-            let x0b = vld1q_f32(xp.add(4));
-            let x1a = vld1q_f32(xp.add(8));
-            let x1b = vld1q_f32(xp.add(12));
-            let x2a = vld1q_f32(xp.add(16));
-            let x2b = vld1q_f32(xp.add(20));
-            let x3a = vld1q_f32(xp.add(24));
-            let x3b = vld1q_f32(xp.add(28));
+            let x: [[float32x4_t; 4]; V] = std::array::from_fn(|v| std::array::from_fn(|i| vld1q_f32(xt.add((k + i) * 8 + 4 * v))));
             for (r, ar) in a.iter_mut().enumerate() {
                 let wq = vld1q_f32(w.add(r * kn + k));
-                ar[0] = vfmaq_laneq_f32::<0>(ar[0], x0a, wq);
-                ar[1] = vfmaq_laneq_f32::<0>(ar[1], x0b, wq);
-                ar[0] = vfmaq_laneq_f32::<1>(ar[0], x1a, wq);
-                ar[1] = vfmaq_laneq_f32::<1>(ar[1], x1b, wq);
-                ar[0] = vfmaq_laneq_f32::<2>(ar[0], x2a, wq);
-                ar[1] = vfmaq_laneq_f32::<2>(ar[1], x2b, wq);
-                ar[0] = vfmaq_laneq_f32::<3>(ar[0], x3a, wq);
-                ar[1] = vfmaq_laneq_f32::<3>(ar[1], x3b, wq);
+                for v in 0..V {
+                    ar[v] = vfmaq_laneq_f32::<0>(ar[v], x[v][0], wq);
+                    ar[v] = vfmaq_laneq_f32::<1>(ar[v], x[v][1], wq);
+                    ar[v] = vfmaq_laneq_f32::<2>(ar[v], x[v][2], wq);
+                    ar[v] = vfmaq_laneq_f32::<3>(ar[v], x[v][3], wq);
+                }
             }
             k += 4;
         }
         while k < kn {
-            let xa = vld1q_f32(xt.add(k * 8));
-            let xb = vld1q_f32(xt.add(k * 8 + 4));
+            let x: [float32x4_t; V] = std::array::from_fn(|v| vld1q_f32(xt.add(k * 8 + v * 4)));
             for (r, ar) in a.iter_mut().enumerate() {
                 let wv = *w.add(r * kn + k);
-                ar[0] = vfmaq_n_f32(ar[0], xa, wv);
-                ar[1] = vfmaq_n_f32(ar[1], xb, wv);
+                for v in 0..V {
+                    ar[v] = vfmaq_n_f32(ar[v], x[v], wv);
+                }
             }
             k += 1;
         }
         for (r, ar) in a.iter().enumerate() {
-            vst1q_f32(acc.add(8 * r), ar[0]);
-            vst1q_f32(acc.add(8 * r + 4), ar[1]);
+            for (v, &x) in ar.iter().enumerate() {
+                vst1q_f32(acc.add(8 * r + 4 * v), x);
+            }
         }
     }
 
@@ -4100,12 +4097,13 @@ unsafe fn gemm_blocked<M: QMat>(m: &M, xt: &[f32], t: usize, kb: usize, r0: usiz
                     return r0;
                 }
                 for p in 0..np {
-                    simd::gemm_8x8_acc(
-                        w.as_ptr(),
-                        kn,
-                        xt.as_ptr().add((p * n_in + k0) * TN),
-                        acc.as_mut_ptr().add((g * np + p) * 64),
-                    );
+                    let panel = xt.as_ptr().add((p * n_in + k0) * TN);
+                    let sums = acc.as_mut_ptr().add((g * np + p) * 64);
+                    if t - p * TN <= 4 {
+                        simd::gemm_acc::<1>(w.as_ptr(), kn, panel, sums);
+                    } else {
+                        simd::gemm_8x8_acc(w.as_ptr(), kn, panel, sums);
+                    }
                 }
             }
             k0 += kn;
@@ -5079,7 +5077,10 @@ mod tests {
             let mut s = 3u64;
             for (t, kb, r0) in [
                 (1usize, 512usize, 0usize),
+                (4, 256, 0),
+                (5, 256, 0),
                 (9, 256, 0),
+                (12, 512, 8),
                 (16, 512, 8),
                 (23, 256, 16),
                 (40, 512, 0),
