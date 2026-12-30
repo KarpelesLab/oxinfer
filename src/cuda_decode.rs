@@ -3662,7 +3662,13 @@ impl CudaBackend {
         let q8 = !PF_EXACT.with(|c| c.get()).unwrap_or_else(crate::gpu::exact)
             && std::env::var("OXINFER_CUDA_MVQ").map_or(true, |v| v != "0")
             && (planes == 1 || pf || !planes_mv_f32());
-        let gemm_i8 = fast_gemm && q8 && PF_I8.with(|c| c.get()).unwrap_or_else(|| super::gemm_i8_planes(planes));
+        let force_i8 = PF_I8.with(|c| c.get());
+        let gemm_i8 = fast_gemm && q8 && force_i8.unwrap_or_else(|| super::gemm_i8_planes(planes));
+        // The new IQ1/IQ2 GEMMs change the rounding of a prompt. Take them only on an
+        // explicit int8 request, with the same choice for the whole plan.
+        let low_iq_i8 = gemm_i8
+            && (force_i8.or_else(super::gemm_i8_env) == Some(true)
+                || crate::kernels::process_prefill_gemm() == crate::kernels::PrefillGemm::Int8);
         // The arena: every buffer 256-byte aligned; in a multi-token plan, `tokens` rows of `tsz`
         // floats (256-byte aligned too).
         let tsz: Vec<usize> = g.bufs.iter().map(|&n| if mt { n.next_multiple_of(64) } else { n }).collect();
@@ -3983,7 +3989,10 @@ impl CudaBackend {
                         // rows of bf16 values), through its GEMM.
                         let as_gg = |w: &WeightRef, cw: &CudaWeight| -> Option<Option<(super::GgKernels, Wg)>> {
                             Some(match w {
-                                WeightRef::Gguf(_) => Some(Wg::of(cw)?),
+                                WeightRef::Gguf(_) => {
+                                    let (k, w) = Wg::of(cw)?;
+                                    Some((k.for_plan(low_iq_i8), w))
+                                }
                                 WeightRef::Bf16(v) if pf && v.len() == n_out * n_in => Some((
                                     self.gg_kernels(crate::ggml::GgmlType::BF16)?,
                                     Wg {
@@ -5321,7 +5330,7 @@ impl CudaBackend {
                                 let t: Vec<Wg> = ws.iter().map(|cw| Wg::of(cw).map(|(_, w)| w)).collect::<Option<_>>()?;
                                 let p = self.upload_bytes(t.as_ptr() as *const u8, std::mem::size_of_val(&t[..]))?;
                                 owned.push(p);
-                                Some((Wg::of(&ws[0])?.0, p))
+                                Some((Wg::of(&ws[0])?.0.for_plan(low_iq_i8), p))
                             };
                             let (kgk, tab_g) = tab(&all[0])?;
                             let (kdk, tab_d) = tab(&all[1])?;

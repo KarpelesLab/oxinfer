@@ -1578,14 +1578,16 @@ struct GgKernels {
     /// `gemmhk5_K`: stream-K over 512 x 64 tiles (the same warps; [`GEMMHK5_SHMEM`]): a step of
     /// up to 512 rows unpacks each weight once ([`gemm_512`]).
     pub(crate) gemmhk5: *mut c_void,
-    /// `gemmq*_K`: the int8 prefill GEMM by stream-K, a kernel per tile of [`GEMMQ_TILES`] (Q4_K,
-    /// Q5_K, Q6_K, Q8_0; null for the other formats), over x rounded by `dq8_x`
+    /// `gemmq*_K`: the int8 prefill GEMM by stream-K, a kernel per tile of [`GEMMQ_TILES`]
+    /// (null for unsupported formats), over x rounded by `dq8_x`
     /// ([`gemmq_launch`]).
     pub(crate) gemmq: [*mut c_void; GEMMQ_TILES.len()],
     /// `gemmqp*_K`: the same over a gate / up pair of one format, writing act(gate) * up.
     pub(crate) gemmqp: [*mut c_void; GEMMQ_TILES.len()],
-    /// The format scales per 16 values (Q6_K, Q3_K).
+    /// The format scales per 16 values (Q6_K, Q3_K, IQ2_XS, IQ2_S, IQ1_M).
     pub(crate) k16: bool,
+    /// IQ1 and IQ2 prefill keeps f16 operands unless the plan requests int8 explicitly.
+    low_iq: bool,
     /// `mvq_K` / `mvqp_K`: the int8 matvec and gate / up pair (Q4_K, Q6_K, Q8_0; null for the
     /// other formats) over x rounded by `dq8_x`.
     pub(crate) mvq: *mut c_void,
@@ -1697,16 +1699,26 @@ impl GgKernels {
             )
         }
     }
+    /// The model's weights and kernels can serve plans with different rounding choices.
+    /// Apply the plan's choice to its own copy, including paired and grouped products.
+    fn for_plan(mut self, low_iq_i8: bool) -> Self {
+        if self.low_iq && !low_iq_i8 {
+            self.gemmq.fill(std::ptr::null_mut());
+            self.gemmqp.fill(std::ptr::null_mut());
+            self.gemmqx = std::ptr::null_mut();
+        }
+        self
+    }
+
     /// Whether the format has the int8 GEMM's kernels.
     pub(crate) fn has_gemmq(&self) -> bool {
         !self.gemmq[0].is_null() && !self.gemmqp[0].is_null() && !self.dq8_t.is_null()
     }
 
-    /// Whether a plan with the int8 GEMM ([`gemm_i8`]) takes it for this format: every format
-    /// with the kernels on a discrete card; on a unified-memory device not the formats with a
-    /// scale per 16 values (Q6_K, Q3_K: two 16-wide MMAs and twice the scaling a step), which
-    /// the f16 GEMM runs faster there (measured on a GB10, docs/platforms.md, "The int8 prefill
-    /// GEMM"; `OXINFER_CUDA_GEMM_I8=1` takes them too).
+    /// A plan with the int8 GEMM ([`gemm_i8`]) takes it for every enabled format on a discrete
+    /// card. On unified memory, formats with a scale per 16 values keep the f16 GEMM unless
+    /// `OXINFER_CUDA_GEMM_I8=1` forces int8. They take two 16-wide MMAs and twice the scaling
+    /// per step. See the Q6_K and Q3_K results on a GB10 in docs/platforms.md.
     pub(crate) fn i8(&self) -> bool {
         self.has_gemmq() && (!self.k16 || !integrated() || gemm_i8_env() == Some(true))
     }
@@ -2897,7 +2909,8 @@ impl CudaBackend {
                             .filter(|&f| unsafe { self.cu.cuFuncSetAttribute(f, 8, gemmq_shmem(bm, bn, ks) as c_int) == 0 })
                             .unwrap_or(std::ptr::null_mut())
                     }),
-                    k16: matches!(id, 11 | 14),
+                    k16: matches!(id, 11 | 14 | 17 | 22 | 29),
+                    low_iq: matches!(id, 16 | 17 | 19 | 22 | 29),
                     gemmqp: GEMMQ_TILES.map(|(sfx, bm, bn, _, ks, _)| {
                         get(format!("gemmqp{sfx}_{id}"))
                             .filter(|&f| unsafe { self.cu.cuFuncSetAttribute(f, 8, gemmq_shmem(bm, bn, ks) as c_int) == 0 })
@@ -8993,6 +9006,11 @@ mod tests {
             GgmlType::IQ4_NL,
             GgmlType::IQ3_S,
             GgmlType::IQ3_XXS,
+            GgmlType::IQ2_XXS,
+            GgmlType::IQ2_XS,
+            GgmlType::IQ2_S,
+            GgmlType::IQ1_S,
+            GgmlType::IQ1_M,
         ] {
             // (rows, outputs, inputs).
             // (The last: outputs in whole blocks of 32 but not of 64, for the pairs' rounding.)
@@ -9014,7 +9032,13 @@ mod tests {
                     be.upload_weight(&WeightRef::Gguf(&m2)).unwrap(),
                 );
                 let ((k, w), (_, w2)) = (Wg::of(&cw).unwrap(), Wg::of(&cw2).unwrap());
-                assert!(k.has_gemmq(), "{kind}");
+                assert!(k.for_plan(true).has_gemmq(), "{kind}");
+                let low_iq = matches!(
+                    kind,
+                    GgmlType::IQ1_S | GgmlType::IQ1_M | GgmlType::IQ2_XXS | GgmlType::IQ2_XS | GgmlType::IQ2_S
+                );
+                assert_eq!(k.for_plan(false).has_gemmq(), !low_iq, "{kind}");
+                assert_eq!(k.for_plan(false).gemmqx.is_null(), low_iq, "{kind}");
                 let nb = n_in / 32;
                 // Rows with a few large values, as a model's activations have.
                 let x: Vec<f32> = (0..t * n_in)
@@ -10202,10 +10226,10 @@ mod tests {
             let one = decode::with_pf_exact(!i8, || be.build_plan(&g, 1)).expect("single-token plan");
             let multi = decode::with_pf_exact(!i8, || be.build_plan(&g, 8)).expect("multi-token plan");
             let pf = decode::with_pf_exact(true, || be.build_plan_pf(&g, 2048)).expect("prefill plan");
-            // The fast prefill plan: steps of 32 tokens and more group the experts by expert
-            // (`gemmhx_K`, f16 operands).
-            let fast = decode::with_pf_exact(false, || be.build_plan_pf(&g, 2048)).expect("fast prefill plan");
-            if kg == Q4_K {
+            // At 32 tokens and more the fast prefill plan groups the experts. Explicitly
+            // request int8 here so the optional IQ1/IQ2 grouped GEMMs are exercised too.
+            let fast = decode::with_pf_i8(true, || decode::with_pf_exact(false, || be.build_plan_pf(&g, 2048))).expect("fast prefill plan");
+            if matches!(kg, Q4_K | IQ1_S | IQ2_S | IQ2_XXS) {
                 // Identical rows go to the same experts. Split the 65 rows (a full tile and
                 // a tail) at the 32-row cutoff for gemmqx_K. Zero the shared expert's input
                 // so only the routed experts contribute to the comparison.

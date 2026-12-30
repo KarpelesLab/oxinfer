@@ -2393,10 +2393,35 @@ are not in its cache).
 - *The GB10 from 512 tokens on.* The int8 GEMM is level with the f16 one there (the "single
   GEMMs" rows: 3% ahead on Llama-3.2-1B, 3 to 5% behind on Orpheus and the 27B), so what those
   prompts gain is the pair's launch, and Q6_K and Q3_K keep the f16 GEMM.
-- *The f16 GEMM* keeps its second pass, for the formats without the int8 kernels (the IQ2 and
-  IQ1 formats, Q2_K, Q4_0 to Q5_1, MXFP4, bf16 and f16, `--quant` weights) and under
+- *The f16 GEMM* keeps its second pass for the formats without the int8 kernels (Q2_K, Q4_0 to
+  Q5_1, MXFP4, bf16 and f16, `--quant` weights), for IQ2 and IQ1 by default, and under
   `prefill_gemm=exact`.
 - *The other ops of a step*: attention is 1.2 to 1.3 of the 5080's 14.9 to 16.2 ms.
+
+#### Optional int8 prompts for IQ1 and IQ2
+
+On CUDA, `--prefill-gemm int8` enables int8 activations for IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS and
+IQ2_S in dense products, gate / up pairs and grouped experts. The weights stay in their GGUF
+format. The default keeps the existing f16 GEMM for these formats. On unified memory the dense
+and paired kernels still prefer f16 for formats with a scale per 16 values (here IQ1_M, IQ2_XS
+and IQ2_S). `OXINFER_CUDA_GEMM_I8=1` forces those onto int8 too.
+
+Qwen3.8-27B-GSQ-RCO-IQ2_XS-mtp.gguf on an RTX 5080, prompt tokens/s, median of ten warm
+`parity_bench` runs per setting with MTP and prompt caching off (December 30, 2026).
+
+| Prompt tokens | Default | `--prefill-gemm int8` |
+|---:|---:|---:|
+| 64 | 585 | 930 |
+| 128 | 991 | 1231 |
+| 512 | 1438 | 1764 |
+| 2048 | 1363 | 1718 |
+
+The new rounding can change generated text. On 30 prompts (ten prefix lengths from 32 to 2048
+tokens each of `tools/bench/corpus.txt`, `src/qwen.rs` and `docs/qwen4.md`), both settings gave
+the same first greedy token as the exact CUDA path. Mean full-vocabulary KL from that path at
+the last prompt token was 1.97e-4 by default and 4.71e-4 with int8. The default logits matched
+the previous build bit for bit. On the corpus with 32, 512 and 2048 prompt tokens the two
+settings agreed on the first 6, 8 and 64 of 64 greedy tokens respectively.
 
 ## Vulkan
 

@@ -1,7 +1,7 @@
 // The int8 prefill GEMM of the language models' plans (`gemmq*_K`, and `gemmqp*_K` over a gate /
 // up pair; appended to `inkling_cuda.cu` in the `GGML_ONLY` modules, for the formats whose stored
 // values are 8-bit integers with a scale per 16 or 32: Q4_K, Q5_K, Q6_K, Q8_0, Q3_K, IQ4_XS,
-// IQ4_NL, IQ3_S, IQ3_XXS).
+// IQ4_NL, IQ3_S, IQ3_XXS, and on request IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ1_M).
 //
 // Y[m][n] (+)= sum_k X[m][k] W[n][k] with X rounded to int8 per block of 32 as the decode plans'
 // int8 matvecs round it (`dq8_x`: q = round(x 127 / amax), per block d = amax / 127 and d sum q)
@@ -39,12 +39,12 @@ struct GemmQ {
 template <int K>
 __device__ __forceinline__ constexpr bool has_gemmq() {
     return K == K_Q4_K || K == K_Q5_K || K == K_Q6_K || K == K_Q8_0 || K == K_Q3_K || K == K_IQ4_XS || K == K_IQ4_NL || K == K_IQ3_S ||
-           K == K_IQ3_XXS;
+           K == K_IQ3_XXS || K == K_IQ2_XXS || K == K_IQ2_XS || K == K_IQ2_S || K == K_IQ1_S || K == K_IQ1_M;
 }
 // Formats with a scale per 16 values: two 16-wide MMAs a step.
 template <int K>
 __device__ __forceinline__ constexpr bool gq_k16() {
-    return K == K_Q6_K || K == K_Q3_K;
+    return K == K_Q6_K || K == K_Q3_K || K == K_IQ2_XS || K == K_IQ2_S || K == K_IQ1_M;
 }
 // Formats with a minimum per block.
 template <int K>
@@ -104,6 +104,41 @@ __device__ __forceinline__ void gq_load(const u8* row, u32 b, u32 h, GqRaw& r) {
         r.fs = 8 * ((u32)(u64)(B + 2) & 2);
         gq_ld16(B + 2, r.a);
         if (h == 0) r.hd.x = rd16(B);
+    } else if constexpr (K == K_IQ1_S || K == K_IQ1_M) {
+        // Each 8-value grid has an offset of +/- 1/8. Keep the values as exact integers
+        // (8 * grid +/- 1, as in MQ::load) and apply the factor of 1/8 in the scale.
+        if constexpr (K == K_IQ1_S) {
+            const u8* B = row + 50 * (b >> 3);
+            r.a[0] = rd16(B + 2 + 4 * sub + 2 * h);
+            r.a[1] = rd16(B + 34 + 2 * sub);
+        } else {
+            const u8* B = row + 56 * (b >> 3);
+            r.a[0] = rd16(B + 4 * sub + 2 * h);
+            r.a[1] = B[32 + 2 * sub + h];
+        }
+        if (h == 0) {
+            r.hd.x = __float_as_uint(dqs<K>(row, b, 0).x * 0.125f);
+            if constexpr (gq_k16<K>()) r.hd.y = __float_as_uint(dqs<K>(row, b, 1).x * 0.125f);
+        }
+    } else if constexpr (K == K_IQ2_XS || K == K_IQ2_S || K == K_IQ2_XXS) {
+        // Two 8-value grids per half. Gather the indices before the table lookups.
+        if constexpr (K == K_IQ2_XS) {
+            const u8* B = row + 74 * (b >> 3);
+            r.a[0] = rd32h(B + 2 + 8 * sub + 4 * h);
+        } else if constexpr (K == K_IQ2_S) {
+            const u8* B = row + 82 * (b >> 3);
+            r.a[0] = rd16(B + 2 + 4 * sub + 2 * h);
+            r.a[1] = B[66 + sub];
+            r.a[2] = rd16(B + 34 + 4 * sub + 2 * h);
+        } else {
+            const u8* B = row + 66 * (b >> 3);
+            r.a[0] = rd16(B + 2 + 8 * sub + 2 * h);
+            r.a[1] = rd32h(B + 6 + 8 * sub);
+        }
+        if (h == 0) {
+            r.hd.x = __float_as_uint(dqs<K>(row, b, 0).x);
+            if constexpr (gq_k16<K>()) r.hd.y = __float_as_uint(dqs<K>(row, b, 1).x);
+        }
     } else if constexpr (K == K_IQ3_S) {
         const u8* B = row + 110 * (b >> 3);
         r.a[0] = rd32h(B + 2 + 8 * sub + 4 * h);
@@ -145,7 +180,7 @@ __device__ __forceinline__ void gq_load(const u8* row, u32 b, u32 h, GqRaw& r) {
     }
 }
 // The 16 values as int8 (`q`), and for h = 0 the block's scales (`s`): (scale, minimum), or the
-// scales of its two halves (Q6_K).
+// scales of its two halves (gq_k16).
 template <int K>
 __device__ __forceinline__ void gq_unpack(u32 b, u32 h, const GqRaw& r, uint4& q, float2& s) {
     u32 sub = b & 7;
@@ -170,6 +205,41 @@ __device__ __forceinline__ void gq_unpack(u32 b, u32 h, const GqRaw& r, uint4& q
         }
         q = make_uint4(v[0], v[1], v[2], v[3]);
         if (h == 0) s = make_float2(K == K_IQ4_NL ? h2f((u16)r.hd.x) : __uint_as_float(r.hd.x), 0.f);
+    } else if constexpr (K == K_IQ1_S || K == K_IQ1_M) {
+        u32 v[4];
+#pragma unroll
+        for (int l = 0; l < 2; l++) {
+            u32 hh = K == K_IQ1_S ? 3 * (2 * h + l) : 4 * l;
+            u32 sign = K == K_IQ1_S ? 15 : 4 * l + 3;
+            u32 delta = ((r.a[1] >> sign) & 1) ? 0xffffffffu : 0x01010101u;
+            u64 grid = iq1s_grid[((r.a[0] >> (8 * l)) & 255) | (((r.a[1] >> hh) & 7) << 8)];
+            v[2 * l] = iq1x8((u32)grid, delta);
+            v[2 * l + 1] = iq1x8((u32)(grid >> 32), delta);
+        }
+        q = make_uint4(v[0], v[1], v[2], v[3]);
+        if (h == 0) s = make_float2(__uint_as_float(r.hd.x), gq_k16<K>() ? __uint_as_float(r.hd.y) : 0.f);
+    } else if constexpr (K == K_IQ2_XS || K == K_IQ2_S || K == K_IQ2_XXS) {
+        u32 v[4];
+#pragma unroll
+        for (int l = 0; l < 2; l++) {
+            u64 grid;
+            u32 sg;
+            if constexpr (K == K_IQ2_XS) {
+                u32 x = (r.a[0] >> (16 * l)) & 0xffffu;
+                grid = iq2xs_grid[x & 511];
+                sg = ksign(x >> 9);
+            } else if constexpr (K == K_IQ2_S) {
+                grid = iq2s_grid[((r.a[0] >> (8 * l)) & 255) | ((r.a[1] << (8 - 4 * h - 2 * l)) & 0x300)];
+                sg = (r.a[2] >> (8 * l)) & 255;
+            } else {
+                grid = iq2xxs_grid[(r.a[0] >> (8 * l)) & 255];
+                sg = ksign((r.a[1] >> (7 * (2 * h + l))) & 127);
+            }
+            v[2 * l] = gq_signs((u32)grid, sg & 15);
+            v[2 * l + 1] = gq_signs((u32)(grid >> 32), sg >> 4);
+        }
+        q = make_uint4(v[0], v[1], v[2], v[3]);
+        if (h == 0) s = make_float2(__uint_as_float(r.hd.x), gq_k16<K>() ? __uint_as_float(r.hd.y) : 0.f);
     } else if constexpr (K == K_IQ3_S || K == K_IQ3_XXS) {
         // Four grid entries of four magnitudes, a sign bit a value.
         u32 v[4];
@@ -730,6 +800,21 @@ GEMMQ(8)
 #endif
 #ifdef HAS_11
 GEMMQ(11)
+#endif
+#ifdef HAS_16
+GEMMQ(16)
+#endif
+#ifdef HAS_17
+GEMMQ(17)
+#endif
+#ifdef HAS_19
+GEMMQ(19)
+#endif
+#ifdef HAS_22
+GEMMQ(22)
+#endif
+#ifdef HAS_29
+GEMMQ(29)
 #endif
 #ifdef HAS_18
 GEMMQ(18)
