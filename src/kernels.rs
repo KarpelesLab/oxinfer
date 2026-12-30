@@ -386,8 +386,12 @@ pub fn matmul_multi_post(jobs: &mut [(&[u16], usize, &mut [f32])], n_in: usize, 
         matmul_quant_multi_post_at(&mut qj, x, t, decode_max_tokens(), post);
         return;
     }
+    // A quantized model can also contain bf16 projections. When decoding
+    // 8 to 15 independent rows together, keep these on the one-token dot
+    // products too. The prompt GEMM sums in a different order.
+    let prefill = t > decode_max_tokens();
     #[cfg(target_arch = "x86_64")]
-    if t >= TN && n_in.is_multiple_of(32) && simd::avx512() {
+    if prefill && n_in.is_multiple_of(32) && simd::avx512() {
         // Prefill on the cache-blocked AVX-512 GEMM, through the quantized driver (bf16 rows
         // widen exactly, and the GEMM below takes these shapes too: the same bits).
         let mats: Vec<Bf16Mat> = jobs.iter().map(|(w, n_out, _)| Bf16Mat { w, n_out: *n_out, n_in }).collect();
@@ -396,7 +400,7 @@ pub fn matmul_multi_post(jobs: &mut [(&[u16], usize, &mut [f32])], n_in: usize, 
         return;
     }
     #[cfg(target_arch = "aarch64")]
-    if t >= TN && n_in.is_multiple_of(32) && gemm_tuning().is_some() {
+    if prefill && n_in.is_multiple_of(32) && gemm_tuning().is_some() {
         // Prefill on the cache-blocked NEON GEMM, through the quantized driver, as on x86-64
         // (the same bits).
         let mats: Vec<Bf16Mat> = jobs.iter().map(|(w, n_out, _)| Bf16Mat { w, n_out: *n_out, n_in }).collect();
@@ -459,7 +463,7 @@ pub fn matmul_multi_post(jobs: &mut [(&[u16], usize, &mut [f32])], n_in: usize, 
         }
     }
     // Prefill: pack activations as [tile][k][8 tokens] so the GEMM kernel can broadcast weights by lane.
-    let xt = if t >= 8 { Some(pack_xt(x, t, n_in)) } else { None };
+    let xt = prefill.then(|| pack_xt(x, t, n_in));
     let (tchunks, tc) = token_split(blocks.len(), t, nthreads);
     pool::run(blocks.len() * tchunks, &|b| {
         let (j, r0, r1) = blocks[b / tchunks];
@@ -2437,7 +2441,7 @@ pub fn decode_max_tokens() -> usize {
     }
 }
 
-/// Runs quantized matmuls of up to `n` tokens (clamped to 7..=15) with the batch-invariant
+/// Runs quantized and bf16 matmuls of up to `n` tokens (clamped to 7..=15) with the batch-invariant
 /// decode kernels instead of the prefill GEMM (default 7). Speculative verification of `n`
 /// tokens then reproduces one-token decoding bit for bit; the decode kernels are slower than the
 /// GEMM when compute-bound, which matters little when the weights stream from storage.
@@ -5559,12 +5563,13 @@ mod tests {
         }
     }
 
-    /// bf16 decode passes over 2..=7 tokens (token pairs, the walked three- and four-token
+    /// bf16 decode passes over 2..=15 tokens (token pairs, the walked three- and four-token
     /// tiles) give every token the bits of a one-token pass: rows of one segment and of several
     /// with a short last one, an odd row count, f32 weights too.
     #[test]
     fn bf16_multi_token_passes_are_batch_invariant() {
         crate::pool::init(3);
+        let _wide = decode_max_scope(15);
         let mut seed = 5u64;
         for (n_out, n_in) in [(37usize, 1280usize), (21, 4096 + 96)] {
             let w: Vec<u16> = (0..n_out * n_in).map(|_| (lcg(&mut seed).to_bits() >> 16) as u16).collect();
@@ -5573,7 +5578,7 @@ mod tests {
                 matmul(&w, n_out, n_in, x, t, &mut y);
                 y.iter().map(|v| v.to_bits()).collect::<Vec<u32>>()
             };
-            for t in 2..=decode_max_tokens().min(7) {
+            for t in 2..=decode_max_tokens() {
                 let x: Vec<f32> = (0..t * n_in).map(|_| lcg(&mut seed) * 3.0).collect();
                 let alone: Vec<u32> = (0..t).flat_map(|c| run(&x[c * n_in..(c + 1) * n_in], 1)).collect();
                 assert_eq!(run(&x, t), alone, "{n_out}x{n_in} t={t}");
