@@ -4,8 +4,8 @@
 //! states, position). The weights are then read once per step for all the sequences, which is
 //! what a memory-bound CPU decode pays for.
 //!
-//! The decode kernels give each column the bits of a one-token pass (int8 dot products up to
-//! [`crate::kernels::decode_max_tokens`] columns, bf16 up to 7; see `kernels.rs`), and the
+//! The decode kernels give each column the bits of a one-token pass (int8 and BF16 up to
+//! [`crate::kernels::decode_max_tokens`] columns; see `kernels.rs`), and the
 //! attention of each sequence is the one-token attention over its own cache, so a batched step
 //! equals the sequences' own one-token CPU steps bit for bit.
 
@@ -16,25 +16,14 @@ impl QwenModel<'_> {
     /// are split): what the batch-invariant decode kernels take, so that each column keeps the
     /// bits of a one-token pass.
     pub fn batch_width(&self) -> usize {
-        if self.batch_bf16() { 7 } else { decode_max_tokens() }
+        decode_max_tokens()
     }
 
-    /// Whether the layers' weights are bf16 (their decode kernels take 7 columns at most).
-    fn batch_bf16(&self) -> bool {
-        self.layers.iter().any(|l| match &l.mixer {
-            Mixer::Attn(a) => matches!(a.q.as_ref(), crate::gpu::WeightRef::Bf16(_)),
-            Mixer::Gdn(g) => matches!(g.qkv.as_ref(), crate::gpu::WeightRef::Bf16(_)),
-            // Never batched (see `forward_hidden_batch`).
-            Mixer::Lightning(_) | Mixer::Conv(_) => false,
-        })
-    }
-
-    /// For a batched step of `b` sequences on quantized weights: up to 15 columns on the int8
-    /// decode kernels (7 by default) for the calling thread's passes until the guard drops, so
-    /// that 8 to 15 sequences are one pass over the weights and not two. Their columns keep the
-    /// bits of a one-token pass at any width.
+    /// Raise the width just for this batched step. Mixed BF16 and
+    /// quantized projections now use the same one-token arithmetic
+    /// through fifteen columns.
     fn batch_scope(&self, b: usize) -> Option<crate::kernels::DecodeMaxScope> {
-        (b > decode_max_tokens() && !self.batch_bf16()).then(|| crate::kernels::decode_max_scope(b))
+        (b > self.batch_width()).then(|| crate::kernels::decode_max_scope(b))
     }
 
     /// One decode step of `sess.len()` independent sequences: `tokens[i]` is appended to
@@ -168,13 +157,13 @@ impl QwenModel<'_> {
     /// tokens ([`crate::gpu::decode::DecodePlan::step_rows`]: the exact multi-token kernels,
     /// each session's attention on its own cache); on the CPU, [`Self::forward_hidden_batch`]
     /// (bit for bit the one-token steps) and the head over all rows. Sessions the batched paths
-    /// do not take (interventions, captures, streamed weights except on a device whose plans
-    /// enter streamed units for rows, `streamed_rows`; lightning attention; Qwen4 on a
+    /// do not take (interventions, captures, streamed weights on devices without
+    /// `streamed_rows`, lightning attention, Qwen4 on a
     /// device whose plans have no [`crate::gpu::decode::DecodePlan::step_rows_capture`]) run
     /// one after the other. Gated DeltaNet layers run on each row's own recurrent states;
     /// Qwen4's rows also take their own n-gram rows, indexer keys and selections
     /// (`exp_gpu_step_rows` in `qwen4exp.rs`; on the CPU `exp_forward_rows`, up to 15 rows a
-    /// pass on quantized weights, 7 on bf16).
+    /// pass on quantized or BF16 weights).
     pub fn forward_batch(&self, sess: &mut [&mut QwenSession], tokens: &[u32]) -> Vec<Vec<f32>> {
         let b = tokens.len();
         assert!(b > 0 && sess.len() == b, "one token per session");
@@ -561,8 +550,8 @@ pub(crate) mod tests {
         let files = ModelFiles::open(&dir, true).unwrap();
         for quant in [Quant::Bf16, Quant::Q8, Quant::Q4] {
             let model = QwenModel::load(cfg.clone(), &files, quant).unwrap();
-            assert_eq!(model.batch_width(), if quant == Quant::Bf16 { 7 } else { decode_max_tokens() });
-            let n = 10; // wider than bf16's 7 columns
+            assert_eq!(model.batch_width(), decode_max_tokens());
+            let n = 16; // wider than the maximum decode width
             let prompts: Vec<Vec<u32>> = (0..n)
                 .map(|i| (0..3 + 2 * i).map(|j| ((i * 37 + j * 11) % 300) as u32).collect())
                 .collect();
@@ -604,8 +593,8 @@ pub(crate) mod tests {
     /// against each session's own one-token steps, on the tiny checkpoint and its looped form,
     /// bf16, Q8 and Q4. Six sessions at different positions (two short of the indexer's budget,
     /// the others attending sparsely; one across an EOS, where the n-grams restart), a set that
-    /// changes from step to step and comes in either order, all six once (and nine rows once:
-    /// two passes), steps some take alone in between. The logits and the residual streams the
+    /// changes from step to step and comes in either order, all six once (and nine rows once),
+    /// steps some take alone in between. The logits and the residual streams the
     /// MTP head reads are the one-token steps', bit for bit.
     #[test]
     fn qwen4_batched_rows_match_one_token_steps_cpu() {
@@ -690,7 +679,7 @@ pub(crate) mod tests {
     /// decode kernels with the dense matrices of the pass (`decode_rows` in `moe.rs`; they took
     /// the prompt's GEMM from 8 rows, and a row was then not its one-token step). The tiny
     /// Qwen3.5 with experts (recurrent layers; `forward_hidden_batch`) and the tiny Qwen4
-    /// (`exp_forward_rows`), Q8 and Q4, 5, 8, 9, 12 and 15 rows; bf16 (7 columns a pass) too.
+    /// (`exp_forward_rows`), BF16, Q8 and Q4, 5, 8, 9, 12 and 15 rows.
     #[test]
     fn expert_rows_past_seven_match_one_token_steps() {
         crate::pool::init(3);
@@ -736,8 +725,8 @@ pub(crate) mod tests {
         let dir = tiny_llama("fbatch", 300, 64, 2, 9, &[]);
         let cfg = QwenConfig::load(&dir).unwrap();
         let files = ModelFiles::open(&dir, true).unwrap();
-        // 5 sequences, 8 and 9 (one pass of the quantized kernels, past their default 7 columns;
-        // two of bf16's) and 17 (two passes, and the head in two).
+        // 5 sequences, 8 and 9 (one pass, past the default 7 columns)
+        // and 17 (two passes, and the head in two).
         for (quant, n) in [Quant::Bf16, Quant::Q8, Quant::Q4]
             .into_iter()
             .flat_map(|q| [5u32, 8, 9, 17].map(|n| (q, n)))

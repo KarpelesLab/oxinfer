@@ -774,6 +774,26 @@ token after 8 to 19 s); since its rounds hand over to plain batched steps beside
 requests, 8 requests get 128 to 130 tok/s in all
 ([the measurements](performance.md#qwen4-sessions-go-back-to-checkpoints-december-17)).
 
+#### Qwen CPU batches with BF16 weights
+
+Qwen uses the same dot products for up to 15 simultaneous CPU steps
+as for one, including the BF16 projections in mixed GGUF models. On
+Qwen4-35B-A3B GSQ-RCO IQ2_S this fixes a logit difference of up to
+0.00022 at eight sessions. The eight- and fifteen-session checks now
+match solo logits exactly.
+
+Aggregate tokens per second on a Threadripper 9970X with eight CPU cores,
+from three alternating runs of `rows_bench` at each width. The prompts
+have 12 tokens, followed by two warmup steps and ten timed steps. The
+table shows medians with a limit of seven rows per pass and with the
+new limit. Separate `ROWS_CHECK=1` runs matched solo logits at 8, 9,
+12, 15 and 16 sessions.
+
+| Model | 8 sessions | 12 sessions | 15 sessions | 16 sessions |
+|---|---:|---:|---:|---:|
+| Qwen3-0.6B BF16 | 107.4 → 175.4 | 133.3 → 239.8 | 119.4 → 277.6 | 133.2 → 184.5 |
+| Qwen3.5-0.8B BF16 | 60.7 → 93.0 | 70.8 → 106.3 | 67.9 → 119.1 | 75.8 → 89.5 |
+
 #### Concurrent requests on CUDA: the families on a DGX Spark
 
 Every family below through `oxinfer serve` on one DGX Spark (GB10, December 16; `serve

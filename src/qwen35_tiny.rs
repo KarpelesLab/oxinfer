@@ -1692,9 +1692,9 @@ mod tests {
             ..Default::default()
         };
         let reader = crate::stream::attach_qwen(&mut m, None, &[&files], 0, opts).unwrap();
-        // Different n-gram histories and attention budgets. The eighth
-        // BF16 row forces a second group, each holding the head just once.
-        let mut solo: Vec<_> = [1, 5, 8, 17, 32, 43, 59, 72]
+        // Different n-gram histories and attention budgets. The sixteenth
+        // row forces a second group, each holding the head just once.
+        let mut solo: Vec<_> = [1, 5, 8, 17, 32, 43, 59, 72, 3, 16, 20, 25, 6, 7, 40, 42]
             .into_iter()
             .enumerate()
             .map(|(i, len)| {
@@ -1710,13 +1710,13 @@ mod tests {
         let prompt = toks(9, 21);
         assert_eq!(m.forward(&mut batch[0], &prompt), reference.forward(&mut solo[0], &prompt));
         assert_eq!((reader.stats() - before).units, units);
-        for (step, n) in [1usize, 2, 5, 7, 8, 4].into_iter().enumerate() {
+        for (step, n) in [1usize, 2, 5, 7, 8, 15, 16, 4].into_iter().enumerate() {
             let ids = toks(n, step as u32 + 13);
             let mut sessions: Vec<_> = batch[..n].iter_mut().collect();
             let before = reader.stats();
             let got = m.forward_batch(&mut sessions, &ids);
             let delta = reader.stats() - before;
-            assert_eq!(delta.units, units * n.div_ceil(7) as u64);
+            assert_eq!(delta.units, units * n.div_ceil(15) as u64);
             assert!(delta.parts > 0, "missing routed expert reads");
             for (i, &token) in ids.iter().enumerate() {
                 let want = reference.forward(&mut solo[i], &[token]);
