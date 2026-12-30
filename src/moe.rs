@@ -367,10 +367,24 @@ pub(crate) fn route_sigmoid(logits: &[f32], bias: &[f32], k: usize, scale: f32) 
     idx.into_iter().map(|i| (i, s[i] / sum * scale)).collect()
 }
 
-/// The updates of the active LoRAs of a grouped matmul ([`linear_grouped`], which runs the base
-/// weights only): `ls[j]`'s over the first `count[j]` rows of its segment (the rest is padding).
-fn grouped_lora(ls: &[&Lin], segs: &[(usize, usize)], count: &[usize], n_out: usize, n_in: usize, x: &[f32], y: &mut [f32]) {
-    for ((l, &(s0, _)), &n) in ls.iter().zip(segs).zip(count) {
+/// Compact (start, length) segments for routed projection rows, in expert order,
+/// and the total number of rows to gather. The same layout works for training.
+pub(crate) fn expert_segments(ne: usize, routed: impl Iterator<Item = usize>) -> (Vec<(usize, usize)>, usize) {
+    let mut segs = vec![(0usize, 0usize); ne];
+    for e in routed {
+        segs[e].1 += 1;
+    }
+    let mut rows = 0;
+    for (start, n) in &mut segs {
+        *start = rows;
+        rows += *n;
+    }
+    (segs, rows)
+}
+
+/// The active LoRA updates over the same segments as [`linear_grouped`]'s base weights.
+fn grouped_lora(ls: &[&Lin], segs: &[(usize, usize)], n_out: usize, n_in: usize, x: &[f32], y: &mut [f32]) {
+    for (l, &(s0, n)) in ls.iter().zip(segs) {
         if n > 0
             && let Some(d) = l.active_lora()
         {
@@ -1038,21 +1052,10 @@ impl<'a> Experts<'a> {
         // Prefill: gather each expert's tokens into one compact segment and
         // run all experts as one grouped matmul.
         let ne = self.n_experts();
-        let mut count = vec![0usize; ne];
-        for r in routes {
-            for &(e, _) in r {
-                count[e] += 1;
-            }
-        }
-        let mut segs = Vec::with_capacity(ne);
-        let mut rows = 0;
-        for &len in &count {
-            segs.push((rows, len));
-            rows += len;
-        }
+        let (segs, rows) = expert_segments(ne, routes.iter().flatten().map(|r| r.0));
         // Row of each (token, k) in the gathered input, and the token of each gathered row.
         let mut fill: Vec<usize> = segs.iter().map(|s| s.0).collect();
-        let mut src = vec![usize::MAX; rows];
+        let mut src = vec![0usize; rows];
         let slot: Vec<Vec<(usize, f32)>> = routes
             .iter()
             .enumerate()
@@ -1084,7 +1087,7 @@ impl<'a> Experts<'a> {
                     .collect();
                 let mut gu = Scratch::new(rows * 2 * mi);
                 linear_grouped(&ls, &segs, 2 * mi, h, &xs, &mut gu);
-                grouped_lora(&ls, &segs, &count, 2 * mi, h, &xs, &mut gu);
+                grouped_lora(&ls, &segs, 2 * mi, h, &xs, &mut gu);
                 for_chunks(&mut a, mi, true, |i, ar| {
                     let r = &gu[i * 2 * mi..(i + 1) * 2 * mi];
                     if self.interleaved {
@@ -1107,8 +1110,8 @@ impl<'a> Experts<'a> {
                 let mut u = Scratch::new(rows * mi);
                 linear_grouped(&gs, &segs, mi, h, &xs, &mut a);
                 linear_grouped(&us, &segs, mi, h, &xs, &mut u);
-                grouped_lora(&gs, &segs, &count, mi, h, &xs, &mut a);
-                grouped_lora(&us, &segs, &count, mi, h, &xs, &mut u);
+                grouped_lora(&gs, &segs, mi, h, &xs, &mut a);
+                grouped_lora(&us, &segs, mi, h, &xs, &mut u);
                 act.apply(&mut a, &mut u);
             }
         }
@@ -1123,7 +1126,7 @@ impl<'a> Experts<'a> {
         drop(xs);
         let mut o = Scratch::new(rows * h);
         linear_grouped(&ds, &segs, h, mi, &a, &mut o);
-        grouped_lora(&ds, &segs, &count, h, mi, &a, &mut o);
+        grouped_lora(&ds, &segs, h, mi, &a, &mut o);
         for_chunks(y, h, true, |ti, yr| {
             for &(i, w) in &slot[ti] {
                 axpy(yr, w, &o[i * h..(i + 1) * h]);

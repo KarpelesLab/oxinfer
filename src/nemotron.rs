@@ -1729,20 +1729,9 @@ impl<'a> NemotronModel<'a> {
         }
         // Each expert's tokens gathered into one compact segment, all
         // experts as one grouped matmul per projection.
-        let mut count = vec![0usize; ne];
-        for r in &routes {
-            for &(e, _) in r {
-                count[e] += 1;
-            }
-        }
-        let mut segs = Vec::with_capacity(ne);
-        let mut rows = 0;
-        for &len in &count {
-            segs.push((rows, len));
-            rows += len;
-        }
+        let (segs, rows) = crate::moe::expert_segments(ne, routes.iter().flatten().map(|r| r.0));
         let mut fill: Vec<usize> = segs.iter().map(|s| s.0).collect();
-        let mut src = vec![usize::MAX; rows];
+        let mut src = vec![0usize; rows];
         let slot: Vec<Vec<(usize, f32)>> = routes
             .iter()
             .enumerate()

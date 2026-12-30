@@ -38,10 +38,9 @@ pub(super) struct MoeRec {
     routes: Vec<u32>,
     w: Vec<f32>,
     row: Vec<u32>,
-    /// Each expert's segment of the gathered rows `(start, padded length)` and its rows in use.
+    /// Each expert's segment of the gathered rows `(start, length)`.
     segs: Vec<(usize, usize)>,
-    count: Vec<usize>,
-    /// The token of each gathered row (`u32::MAX`: padding), and the row's routing weight.
+    /// The token of each gathered row, and the row's routing weight.
     src: Vec<u32>,
     roww: Vec<f32>,
     /// The gathered rows' gate outputs then up outputs (`[rows, 2 x inter]`) and the experts'
@@ -57,13 +56,13 @@ pub(super) struct MoeRec {
 /// The per-expert updates of a stacked module `m` (`n_exp` experts) over the gathered rows `x`
 /// (`[rows, n_in]`) into `y` (`[rows, n_out]`): `y += scale * B_e (A_e x)` on each expert's rows.
 /// Returns `A_e x`, `[rows, r]`.
-fn experts_lora_fwd(m: &Module, r: usize, scale: f32, segs: &[(usize, usize)], count: &[usize], x: &[f32], y: &mut [f32]) -> Vec<f32> {
+fn experts_lora_fwd(m: &Module, r: usize, scale: f32, segs: &[(usize, usize)], x: &[f32], y: &mut [f32]) -> Vec<f32> {
     let (n_in, n_out) = (m.n_in, m.n_out);
     let rows = x.len() / n_in;
     let mut u = vec![0f32; rows * r];
     let (up, yp) = (SendPtr(u.as_mut_ptr()), SendPtr(y.as_mut_ptr()));
     pool::run(m.n_exp, &|e| {
-        let (r0, n) = (segs[e].0, count[e]);
+        let (r0, n) = segs[e];
         let (a, bt) = (&m.a[e * r * n_in..(e + 1) * r * n_in], &m.bt[e * r * n_out..(e + 1) * r * n_out]);
         for i in r0..r0 + n {
             // SAFETY: the rows of expert `e`'s segment belong to this task.
@@ -128,7 +127,7 @@ pub(super) fn unsupported(moe: &Moe) -> Option<&'static str> {
     }
 }
 
-/// Bytes the record of a MoE MLP keeps per token (about: padding rows are not counted).
+/// Bytes the record of a MoE MLP keeps per token.
 pub(super) fn record_bytes_per_token(moe: &Moe, h: usize) -> usize {
     let (k, mi) = (moe.experts.top_k, moe.experts.inter);
     let si = moe.shared.as_ref().map_or(0, |s| s.inter);
@@ -235,21 +234,11 @@ pub(super) fn forward<'x>(
         }
     }
     fixed::apply(&logits, ne, k, &mut routes, &mut w);
-    // Each expert's tokens gathered into a segment (padded to whole GEMM tiles), all experts in
+    // Each expert's tokens gathered into a segment, all experts in
     // one grouped matmul.
-    let mut count = vec![0usize; ne];
-    for &e in &routes {
-        count[e as usize] += 1;
-    }
-    let mut segs = Vec::with_capacity(ne);
-    let mut rows = 0;
-    for &n in &count {
-        let len = n.next_multiple_of(crate::kernels::TN);
-        segs.push((rows, len));
-        rows += len;
-    }
+    let (segs, rows) = crate::moe::expert_segments(ne, routes.iter().map(|&e| e as usize));
     let mut fill: Vec<usize> = segs.iter().map(|s| s.0).collect();
-    let mut src = vec![u32::MAX; rows];
+    let mut src = vec![0u32; rows];
     let mut roww = vec![0f32; rows];
     let mut row = vec![0u32; t * k];
     for i in 0..t * k {
@@ -261,9 +250,7 @@ pub(super) fn forward<'x>(
     }
     let mut xs = vec![0f32; rows * h];
     for_chunks(&mut xs, h, true, |i, xr| {
-        if src[i] != u32::MAX {
-            xr.copy_from_slice(&x[src[i] as usize * h..(src[i] as usize + 1) * h]);
-        }
+        xr.copy_from_slice(&x[src[i] as usize * h..(src[i] as usize + 1) * h]);
     });
     let mut gu = vec![0f32; rows * 2 * mi];
     match &ex.gate_up[0] {
@@ -304,7 +291,7 @@ pub(super) fn forward<'x>(
         }
     }
     let u_gu = match module(EXP_GU) {
-        Some(m) => experts_lora_fwd(m, r, s, &segs, &count, &xs, &mut gu),
+        Some(m) => experts_lora_fwd(m, r, s, &segs, &xs, &mut gu),
         None => Vec::new(),
     };
     drop(xs);
@@ -318,7 +305,7 @@ pub(super) fn forward<'x>(
     let mut o = vec![0f32; rows * h];
     crate::model::linear_grouped(&ds, &segs, h, mi, &a, &mut o);
     let u_down = match module(EXP_DOWN) {
-        Some(m) => experts_lora_fwd(m, r, s, &segs, &count, &a, &mut o),
+        Some(m) => experts_lora_fwd(m, r, s, &segs, &a, &mut o),
         None => Vec::new(),
     };
     drop(a);
@@ -345,7 +332,6 @@ pub(super) fn forward<'x>(
         w,
         row,
         segs,
-        count,
         src,
         roww,
         gu,
@@ -443,7 +429,7 @@ pub(super) fn backward(
     {
         let xp = SendPtr(gxs.as_mut_ptr());
         pool::run(ne, &|e| {
-            let (r0, n) = (rec.segs[e].0, rec.count[e]);
+            let (r0, n) = rec.segs[e];
             if n == 0 {
                 return;
             }

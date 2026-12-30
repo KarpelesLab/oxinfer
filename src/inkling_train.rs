@@ -713,8 +713,7 @@ struct MoeTape {
     routes: Vec<u32>,
     row: Vec<u32>,
     segs: Vec<(usize, usize)>,
-    count: Vec<usize>,
-    /// Per gathered row: its token (`u32::MAX`: padding) and routing weight.
+    /// Per gathered row: its token and routing weight.
     src: Vec<u32>,
     roww: Vec<f32>,
     gu: Vec<f32>,
@@ -1241,19 +1240,9 @@ impl<'a> Inkling2Model<'a> {
                 w[ti * k + j] = sv / sum * c.route_scale as f32;
             }
         }
-        let mut count = vec![0usize; ne];
-        for &e in &routes {
-            count[e as usize] += 1;
-        }
-        let mut segs = Vec::with_capacity(ne);
-        let mut rows = 0;
-        for &n in &count {
-            let len = n.next_multiple_of(TN);
-            segs.push((rows, len));
-            rows += len;
-        }
+        let (segs, rows) = crate::moe::expert_segments(ne, routes.iter().map(|&e| e as usize));
         let mut fill: Vec<usize> = segs.iter().map(|s| s.0).collect();
-        let mut src = vec![u32::MAX; rows];
+        let mut src = vec![0u32; rows];
         let mut roww = vec![0f32; rows];
         let mut row = vec![0u32; t * k];
         for i in 0..t * k {
@@ -1265,9 +1254,7 @@ impl<'a> Inkling2Model<'a> {
         }
         let mut xs = vec![0f32; rows * h];
         for_chunks(&mut xs, h, true, |i, r| {
-            if src[i] != u32::MAX {
-                r.copy_from_slice(&x[src[i] as usize * h..(src[i] as usize + 1) * h]);
-            }
+            r.copy_from_slice(&x[src[i] as usize * h..(src[i] as usize + 1) * h]);
         });
         let mut gu = vec![0f32; rows * 2 * mi];
         let mut a = vec![0f32; rows * mi];
@@ -1323,7 +1310,6 @@ impl<'a> Inkling2Model<'a> {
                 routes,
                 row,
                 segs,
-                count,
                 src,
                 roww,
                 gu,
@@ -1371,7 +1357,7 @@ impl<'a> Inkling2Model<'a> {
         let xp = P(gxs.as_mut_ptr());
         let (act, inter) = (ex.act, ex.interleaved);
         crate::pool::run(ne, &|e| {
-            let (s0, n) = (tp.segs[e].0, tp.count[e]);
+            let (s0, n) = tp.segs[e];
             // (A segment's rows are in token order.)
             let a0 = tp.src[s0..s0 + n].partition_point(|&ti| (ti as usize) < lo);
             let na = n - a0;
