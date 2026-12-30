@@ -103,6 +103,16 @@ release, the mapped copy and the streamed copy with a 6 GB cache budget.
 The test `saved_nvfp4_maps_blocks_and_preserves_vision` also compares
 image features and a decode step on a tiny model.
 
+For an open without inference, run the same raw prompt with
+`--device cpu --threads 12 --mmap --print-prompt`. Three alternating
+processes per layout on that shared machine gave median wall times of
+16.10 s for the original and 0.54 s for the mapped copy. Median peak
+resident memory went from 29,960 MiB to 109 MiB. The mapped copy defers
+reading most weight pages until the first forward pass. Including the
+seven-token prompt, the streamed run above peaked at 6,077 MiB.
+The cache budget controls the weight reader and excludes other memory
+such as session state.
+
 ## Chat format
 
 The release's `chat_template.jinja`, written out in `chat::GlimmerChat`:

@@ -64,7 +64,7 @@ What is new is outside the network:
 | OpenUncensored/Qwen4-35B-A3B-Uncensored | the bf16 release with 78 tensors edited (refusal directions removed from the residual writers of layers 8-33), 113.7 GB, and `edit.safetensors` (1.3 MB), the edit itself | the files are the release's but for 17 of the 33 shards (same config, index, tokenizer files and tensor headers), and like the release it was **not run with its weights**: on files of the real sizes holding its real headers, its small tensors and zeros elsewhere, the model loads, a forward pass runs, `--mtp` loads the MTP layer, `--image` the vision tower, and `--lora` attaches its own `edit.safetensors` to the bf16 layout (6708 updates; 6.60 GB read per token). Its weights were run as the publisher's GGUF (the next row), and the edit was run by itself: `--lora OpenUncensored/Qwen4-35B-A3B-Uncensored` on unsloth's UD-Q4_K_M, CPU and CUDA, and it reproduces the release's edited tensors from Qwen's ([below](#openuncensoreds-edit)) |
 | OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF `:Q4_K_M` (also `:Q6_K`, `:Q8_0`) | the publisher's GGUF of its edited weights, llama.cpp's conversion as ggml-org's but in one file (36.0 GB): merged weights, the n-gram table inside (Q5_0; Q8_0 in the two larger quants), no MTP layer in the model (`mtp-Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf`, 1.29 GB, and BF16 and Q8_0 ones), `mmproj-Qwen4-35B-A3B-Uncensored-BF16.gguf` (0.90 GB) | run on one DGX Spark, CPU and CUDA: text, thinking, an image, MTP from the sidecar, the server ([below](#the-publishers-gguf)); `:Q6_K` and `:Q8_0` not run (their headers: ggml types the loader reads) |
 | bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF `:Q4_K_M` (`:IQ1_M` to `:Q8_0`) | imatrix quants of OpenUncensored's weights, one file each (37.3 GB; `Q6_K_L`, `Q8_0` and `bf16` in parts in a folder); unsloth's contents otherwise (the MTP layer inside as `blk.40`, 912 tensors), the table inside (Q5_0); two projectors, of which the bf16 one is taken | not run with its weights: on a file of the real size holding its real header and zeros elsewhere, the model loads, a forward pass runs and `--mtp` loads the file's MTP layer (3.07 GB read per token) |
-| unsloth/Qwen4-35B-A3B-MLX-4bit | MLX affine 4-, 5- and 8-bit weights, 34.0 GB | **not supported**: a layout of its own, not only a format: the hyper-connections' down and write rows merged into one quantized `input_mix_weight_down` of 260 rows, the n-gram table as 16 per-head 4-bit tables, convolution weights in MLX's `[C, K, 1]` order; no vision tower and no MTP layer in the files |
+| unsloth/Qwen4-35B-A3B-MLX-4bit | 35.4 GB mixed 4-, 5- and 8-bit MLX checkpoint with vision, MTP and 128 n-gram shards | run on x86-64 CPU, including a [mapped and streamed copy](#mlx-4bit) |
 
 To run the ISTA-DASLab build from Hugging Face, select a quant with `:QUANT`.
 
@@ -82,6 +82,37 @@ table's shards and int64 constants, the fused QSA projection and the MTP layer's
 `fc_hidden` are also run on a tiny random checkpoint in the release's layout
 (`qwen35_tiny.rs`, `write_qwen4`): one pass against three plus cached steps, MTP speculative
 decoding against plain greedy decoding (the same tokens), the engine's rendering and a reply.
+
+## MLX 4bit
+
+The tested `unsloth/Qwen4-35B-A3B-MLX-4bit` revision is
+`ee9d210744422f9c29214c69ad16ac2f13e0b115`. An earlier layout with
+16 per-head n-gram tables and merged hyper-connection rows is still
+unsupported. Check the revision if you have a cached download.
+
+```sh
+oxinfer --model unsloth/Qwen4-35B-A3B-MLX-4bit --mtp -p "What is the capital of Japan?"
+oxinfer --model unsloth/Qwen4-35B-A3B-MLX-4bit --save-quantized qwen4-mapped
+oxinfer --model qwen4-mapped --mmap --mtp -p "Write a short Python Fibonacci function."
+oxinfer --model qwen4-mapped --device cpu --stream --cache-budget-gb 7 -p "Why is the sky blue?"
+```
+
+Allow 39 GB on disk for the oxinfer copy. The converter fuses the
+4-bit gate and up projections with their affine offsets, packs the
+5-bit down projections as Q5_1 and expands the 8-bit dense matrices to
+the BF16 values used at runtime. It keeps the token and n-gram tables
+packed for row lookups and includes the model's own MTP and vision
+weights. For streaming, use this copy. The original MLX files need
+in-memory conversion at each open.
+
+On a Linux x86-64 CPU with 12 threads, the original release and the
+copy opened normally or streamed with a 7 GB cache budget gave identical
+FP32 logits for all 248,320 tokens after a 39-token raw prompt. The
+copy took 0.83 s to load with `--mmap` in this run. It faults in more
+pages as it evaluates the prompt. In a 64-token greedy chat completion
+about Fibonacci numbers, MTP accepted 39 of 43 drafts and reproduced
+the plain reply byte for byte. The original also identified a red circle
+in a 256 × 256 image.
 
 ## OpenUncensored's edit
 
