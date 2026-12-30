@@ -298,7 +298,8 @@ fn compile(be: &MetalBackend) -> Option<Vec<Id>> {
 }
 
 /// Builds an [`Engine`]: buffers, constants, matrices and wraps, then the steps.
-pub(crate) struct Builder {
+pub(crate) struct Builder<'a> {
+    matrices: Vec<&'a MetalWeight>,
     be: &'static MetalBackend,
     pipes: Vec<Id>,
     arena: usize,
@@ -310,9 +311,10 @@ pub(crate) struct Builder {
 /// has it ([`Engine::give_back`]).
 type Held = (usize, usize, Option<Wrap>);
 
-impl Builder {
+impl<'a> Builder<'a> {
     pub(crate) fn new(be: &'static MetalBackend) -> Option<Self> {
         Some(Builder {
+            matrices: Vec::new(),
             be,
             pipes: compile(be)?,
             arena: 0,
@@ -349,7 +351,7 @@ impl Builder {
     /// residency set. None: a matrix the kernels do not take (a LoRA on it, a folded or
     /// streamed weight, a format without a kernel or without the exact kernels of several
     /// rows).
-    pub(crate) fn mat(&mut self, lin: &Lin, n_out: usize, n_in: usize) -> Option<Box<Mv>> {
+    pub(crate) fn mat(&mut self, lin: &'a Lin, n_out: usize, n_in: usize) -> Option<Box<Mv>> {
         let m = self.mat_of(lin, n_out, n_in);
         if let Err(why) = &m
             && std::env::var_os("OXINFER_DEBUG").is_some()
@@ -359,7 +361,7 @@ impl Builder {
         m.ok()
     }
 
-    fn mat_of(&mut self, lin: &Lin, n_out: usize, n_in: usize) -> Result<Box<Mv>, &'static str> {
+    fn mat_of(&mut self, lin: &'a Lin, n_out: usize, n_in: usize) -> Result<Box<Mv>, &'static str> {
         if lin.active_lora().is_some() {
             return Err("a LoRA is on it");
         }
@@ -378,7 +380,7 @@ impl Builder {
         let dw = lin.device_weight(n_out, n_in).ok_or("the device does not hold it")?;
         let mw = MvWeight::new(&w, dw, n_out, n_in).ok_or("no matvec kernel for its format")?;
         if let Some(m) = dw.downcast_ref::<MetalWeight>() {
-            m.keep_resident(&self.be.residency);
+            self.matrices.push(m);
         }
         let (nr, ks) = mv_variant(mw.fmt, n_in);
         let k = self
@@ -420,11 +422,20 @@ impl Builder {
         let f = Fns::new(be);
         // SAFETY: the buffer was made for these bytes.
         unsafe { std::ptr::copy_nonoverlapping(self.consts.as_ptr(), f.contents(consts), self.consts.len()) };
-        // As in take_back, register the model's expert spans in one
-        // operation. The queue can spread their pages over its residency
-        // sets and request them in parallel.
-        let ws: Vec<_> = self.wraps.iter().filter_map(|w| w.2).collect();
-        resident(be, &ws, true);
+        // Register the trunk and the expert spans together. The queue
+        // can request their pages in parallel. The matrices own their
+        // registrations, even if pressure makes us give back the experts.
+        if let Some(r) = &be.residency {
+            let mut ids: Vec<_> = self.wraps.iter().filter_map(|w| w.2.map(|v| v.0)).collect();
+            for m in &self.matrices {
+                if m.claim_residency(r) {
+                    ids.extend(m.ids());
+                }
+            }
+            if !ids.is_empty() {
+                r.update(&ids, true);
+            }
+        }
         Some(Engine {
             be,
             f,
@@ -440,7 +451,7 @@ impl Builder {
     }
 }
 
-impl Drop for Builder {
+impl Drop for Builder<'_> {
     fn drop(&mut self) {
         // A failed build has not registered any of its views yet.
         for (id, _) in self.wraps.iter().filter_map(|w| w.2) {

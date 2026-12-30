@@ -905,12 +905,18 @@ after the 4771-token prompt decode at 42.2 tok/s as released (19.5 before), 52.0
 and 54.3 with q4: the 8 attention blocks, which are the host's, cost more as the context
 grows.
 
-- **Loading the routed experts.** Metal now registers the mapped expert buffers together
-  when the plan is ready. Up to eight residency sets request their pages in parallel.
+- **Loading the weights.** When the plan is ready, Metal registers the mapped expert
+  buffers and trunk matrices together. Up to eight residency sets request their pages
+  in parallel. The first change grouped the experts alone.
   On the 96 GiB M3 Ultra (`ci` profile, Nano as stored), two fresh APFS clones per build
   loaded in 12.74 and 12.90 seconds, down from 20.56 and 21.09 seconds. The runs reversed
   the build order and used already compiled shaders. On a warm file the median fell from
   1.73 to 1.54 seconds. These are model load times before reading the prompt.
+
+  Including the trunk in the same request then brought cold loads down to 9.47 and
+  9.50 seconds, against 12.70 and 13.03 for the grouped experts alone in that run.
+  The median of four warm starts changed from 1.414 to 1.415 seconds. The trunk
+  keeps its registration when memory pressure makes the device give back the experts.
 - **A step on the device.** One token, or up to 8 rows (a short pass's tokens of one
   session, or a token of each of up to 8 sessions), go through the 40 blocks in about 10
   command buffers: the 8 attention blocks are the host's, between them (the indexer and the

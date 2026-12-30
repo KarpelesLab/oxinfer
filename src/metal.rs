@@ -2646,13 +2646,18 @@ impl MetalWeight {
             .collect()
     }
 
+    /// Whether this caller should add the buffers to the queue's
+    /// residency sets. They are removed when the weight is dropped.
+    fn claim_residency(&self, r: &std::sync::Arc<Residency>) -> bool {
+        self.resident.get().is_none() && self.resident.set(r.clone()).is_ok()
+    }
+
     /// Puts the buffers in the queue's residency set (once). Bound per submission instead, a
     /// buffer wrapping mapped file pages is made resident again every time, which for the few
     /// rows of a draft model's matmuls costs several times the kernels (~30 ms per GB).
     fn keep_resident(&self, r: &Option<std::sync::Arc<Residency>>) {
         if let Some(r) = r
-            && self.resident.get().is_none()
-            && self.resident.set(r.clone()).is_ok()
+            && self.claim_residency(r)
         {
             r.update(&self.ids(), true);
         }
