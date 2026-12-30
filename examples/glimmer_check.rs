@@ -11,7 +11,7 @@
 //! glimmer_check --logits MODEL IDS_FILE OUT.bin [--chunk N] [--cpu] [--lora FILE[:SCALE]]...
 //! glimmer_check --ppl MODEL TEXT_FILE N_CTX N_CHUNKS [--chunk N] [--cpu] [--lora FILE[:SCALE]]... [--ids-out FILE]
 //! glimmer_check --kl A.bin B.bin
-//! glimmer_check --rows MODEL [STEPS] [ROWS,...] [CTX]
+//! glimmer_check --rows MODEL [STEPS] [ROWS,...] [CTX] [--cpu] [--serial]
 //! ```
 //!
 //! MODEL: a release folder, a GGUF file or a hub id. Prints, for the prefill (in chunks of N
@@ -400,12 +400,27 @@ fn chat(mut args: impl Iterator<Item = String>) -> Result<()> {
     Ok(())
 }
 
-/// `--rows MODEL [STEPS] [ROWS,...] [CTX]`: batched decode steps (`TextLm::forward_batch`, the
+/// `--rows MODEL [STEPS] [ROWS,...] [CTX] [--cpu] [--serial]`: batched decode steps (`TextLm::forward_batch`, the
 /// server's concurrent requests) of 1, 2, 4 and 8 sessions of CTX tokens (default 137):
 /// milliseconds a step, the median of STEPS (default 32) after two, and whether the first
 /// session's logits are those of the same steps run alone (bit for bit).
+/// Use `--cpu` to keep the whole model on the host and `--serial` to time one
+/// request at a time with the same inputs and number of active sessions.
 fn rows(mut args: impl Iterator<Item = String>) -> Result<()> {
-    let model = args.next().context("--rows MODEL [STEPS] [ROWS,...] [CTX]")?;
+    let model = args.next().context("--rows MODEL [STEPS] [ROWS,...] [CTX] [--cpu] [--serial]")?;
+    let mut pref = oxinfer::platform::DevicePref::Auto;
+    let mut serial = false;
+    let mut positional = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--cpu" => pref = oxinfer::platform::DevicePref::Cpu,
+            "--serial" => serial = true,
+            _ if arg.starts_with("--") => anyhow::bail!("unknown --rows option {arg}"),
+            _ => positional.push(arg),
+        }
+    }
+    anyhow::ensure!(positional.len() <= 3, "expected [STEPS] [ROWS,...] [CTX]");
+    let mut args = positional.into_iter();
     let steps: usize = args.next().map_or(Ok(32), |v| v.parse())?;
     let counts: Vec<usize> = args
         .next()
@@ -414,8 +429,12 @@ fn rows(mut args: impl Iterator<Item = String>) -> Result<()> {
         .map(|v| v.parse())
         .collect::<Result<_, _>>()?;
     let ctx: u32 = args.next().map_or(Ok(137), |v| v.parse())?;
+    anyhow::ensure!(
+        steps > 0 && ctx > 0 && !counts.contains(&0),
+        "steps, context and row counts must be positive"
+    );
     let dir = oxinfer::engine::resolve_model(&model, None)?;
-    oxinfer::gpu::init(&oxinfer::platform::detect(), oxinfer::platform::DevicePref::Auto)?;
+    oxinfer::gpu::init(&oxinfer::platform::detect(), pref)?;
     let files = ModelFiles::open(&dir, false)?;
     let m = oxinfer::model::Model::load(oxinfer::config::TextConfig::load(&dir)?, &files, oxinfer::model::Quant::Bf16)?;
     let prompt = |i: usize| -> Vec<u32> { (0..ctx).map(|j| (j * 97 + 13 * i as u32 + 5) % 30000).collect() };
@@ -445,8 +464,8 @@ fn rows(mut args: impl Iterator<Item = String>) -> Result<()> {
         let mut same = 0;
         for (step, al) in alone.iter().enumerate() {
             let t0 = std::time::Instant::now();
-            let ls = if b == 1 {
-                vec![TextLm::forward(&m, &mut sess[0], &[toks[0]])]
+            let ls = if serial || b == 1 {
+                sess.iter_mut().zip(&toks).map(|(s, &t)| TextLm::forward(&m, s, &[t])).collect()
             } else {
                 let mut refs: Vec<&mut _> = sess.iter_mut().collect();
                 TextLm::forward_batch(&m, &mut refs, &toks)
