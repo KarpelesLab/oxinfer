@@ -995,10 +995,9 @@ fn tiny_pack_gpu_check(dev: &str) {
     let (split, twin) = (base.join("split"), base.join("twin"));
     write_tiny_pack(&split, &twin, true);
     let prompt: Vec<u32> = b"The lighthouse keeper".iter().map(|&b| b as u32).collect();
-    let run_with = |gpu: bool, toks: &[u32], cache: Option<GpuCache>| -> (Vec<Vec<f32>>, Vec<u32>, bool) {
+    let run_with = |gpu: bool, toks: &[u32], cache: Option<GpuCache>, host_budget| -> (Vec<Vec<f32>>, Vec<u32>, bool) {
         let go = || {
             let mut files = ModelFiles::open(&split, true).unwrap();
-            let host_budget = (cache != Some(GpuCache::Auto)).then_some(1);
             configure_caches(&mut files, None, host_budget, cache).unwrap();
             let cfg = crate::config::QwenConfig::load(&split).unwrap();
             let m = crate::qwen::QwenModel::load(cfg, &files, crate::model::Quant::Bf16).unwrap();
@@ -1033,7 +1032,7 @@ fn tiny_pack_gpu_check(dev: &str) {
         // (The CPU's sessions on the device's cache precision: `gpu::on_cpu_alike`.)
         if gpu { go() } else { crate::gpu::on_cpu_alike(go) }
     };
-    let run = |gpu, toks: &[u32]| run_with(gpu, toks, None);
+    let run = |gpu, toks: &[u32]| run_with(gpu, toks, None, Some(1));
     let (cpu, toks, _) = run(false, &[]);
     let (gpu, _, on) = run(true, &toks);
     // (How far the CPU path moves with its own other summation order: the same positions in
@@ -1062,15 +1061,18 @@ fn tiny_pack_gpu_check(dev: &str) {
     {
         // The tiny pack has a hot nvfp4r gate/up and a cold nvfp4r down.
         assert_eq!(crate::metal::lamq::NV_PROMPT_SIDES.load(std::sync::atomic::Ordering::Relaxed), 3);
-        // With the cold weights in one shared buffer, the device selects
-        // the descriptors. Demand loading and the resident path must sum
-        // experts in the same order, including nvfp4r and table codes.
-        for policy in [GpuCache::All, GpuCache::Auto] {
-            let (resident, _, on) = run_with(true, &toks, Some(policy));
+        // Check the shared buffer, direct mapping when available and
+        // automatic policy against demand loading, including nvfp4r and
+        // table codes. A numeric host budget excludes direct mappings.
+        for (policy, budget) in [(GpuCache::All, Some(1)), (GpuCache::All, None), (GpuCache::Auto, None)] {
+            let (resident, _, on) = run_with(true, &toks, Some(policy), budget);
             assert!(on);
             for (i, (a, b)) in gpu.iter().zip(&resident).enumerate() {
                 assert_eq!(a.len(), b.len());
-                assert!(a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()), "{policy:?} step {i}");
+                assert!(
+                    a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
+                    "{policy:?} {budget:?} step {i}"
+                );
             }
         }
     }

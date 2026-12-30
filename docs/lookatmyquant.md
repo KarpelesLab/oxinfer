@@ -318,8 +318,8 @@ oxinfer serve --model "qwen=$pack,device=metal,cold_cache_mb=256,gpu_cache_mb=40
 ```
 
 With `--gpu-cache-mb all`, Metal tries to put every cold expert on the
-GPU when building the plan. It can reuse warm files directly on macOS.
-Otherwise it reads each cold expert into a shared buffer.
+GPU when building the plan. On macOS it can read directly from mapped
+files. Otherwise it reads each cold expert into a shared buffer.
 The plan checks the system and app memory reserves, Metal's working set and
 buffer limit, and leaves 1 GiB for sessions. If the experts do not fit, it
 uses the default demand-loaded cache. `--profile` shows the actual allocation
@@ -330,15 +330,16 @@ the routed experts' addresses in ascending expert order. One command buffer
 can run a decode step without stopping for the host at each layer.
 
 On macOS both `auto` (the default) and `all` can use the cold files directly without
-copying them to another buffer. All their pages must already be in memory.
-The plan checks this at load time, skips the mapping under memory pressure
-and leaves at least half the room remaining after the above reserves free.
-Metal reads the files in place for the life of the plan. As with the other
-mapped weights, leave the files unchanged while the model is loaded.
+copying them to another buffer. With `auto`, all pages must already be in
+memory. With `all`, Metal can ask macOS to read missing files in parallel
+and check that their pages are in memory. Either mode skips the mapping
+under memory pressure or with an explicit numeric `--cold-cache-mb`.
+The files can use at most half the room left after the reserves above.
+As with the other mapped weights, leave the files unchanged while the
+model is loaded.
 
-A cold start, a refused mapping or an explicit `--cold-cache-mb` skips
-this reuse. In `auto` mode, Metal then loads experts on demand within the
-host budget (256 MiB by default). On iOS
+If a mapping is unavailable, `all` tries the shared buffer and `auto` loads
+experts on demand within the host budget (256 MiB by default). On iOS
 `auto` always uses that budget. To keep the 256 MiB cache on every run,
 pass `--gpu-cache-mb 256`.
 A numeric `--gpu-cache-mb` chooses a separate Metal budget for demand loading
@@ -399,6 +400,14 @@ per build took 4.08 and 4.06 seconds respectively. Both cold starts and
 a separate warm run with `--cold-cache-mb 256` used the shared buffer.
 After both 128 and 512 raw prompt tokens, all 32 greedy outputs and
 top-five log probabilities matched bit for bit across these runs.
+
+The same direct mapping now works on a cold start with
+`--gpu-cache-mb all`. Two more fresh APFS clones per build, in opposite
+orders, gave 4.09 seconds for both the shared buffer and the mapped files.
+The peak process footprint fell from 10.39 to 1.81 GB. The two prompts
+and 32-token decodes above matched bit for bit. A cold start with `auto`
+still used the 256 MiB demand cache, and an explicit
+`--cold-cache-mb 256 --gpu-cache-mb all` still used the shared buffer.
 
 ### Mixed-size cold experts on Metal
 

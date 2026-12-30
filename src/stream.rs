@@ -2332,6 +2332,19 @@ pub(crate) fn advise_repack(files: &ModelFiles, ranges: &[(usize, usize)]) {
     }
 }
 
+/// Ask Darwin to bring a whole mapped file into cache. Callers
+/// must check residency separately as a hint can fail.
+#[cfg(all(feature = "gpu", target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn advise_mapping(file: &std::fs::File, map: &memmap2::Mmap) {
+    let s = Span {
+        file: 0,
+        addr: map.as_ptr() as usize,
+        len: map.len(),
+        off: 0,
+    };
+    sys::advise(file, s);
+}
+
 /// Whether a whole file mapping is in the page cache. A failed query
 /// keeps the demand reader. Checking residency does not read file data.
 #[cfg(all(feature = "gpu", target_os = "macos", target_arch = "aarch64"))]

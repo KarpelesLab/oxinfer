@@ -2152,16 +2152,16 @@ impl ColdStore {
     }
 
     /// A numeric host budget also limits Metal's automatic cache. Otherwise
-    /// a Mac with spare memory may use the already cached files directly.
+    /// a Mac with spare memory may use the files directly.
     #[cfg(all(feature = "gpu", target_os = "macos", target_arch = "aarch64"))]
-    pub(crate) fn cold_mapping(&self, layer: usize) -> Option<memmap2::Mmap> {
+    pub(crate) fn cold_mapping(&self, layer: usize) -> Option<(memmap2::Mmap, &std::fs::File)> {
         if self.cache.lock().unwrap().explicit_budget {
             return None;
         }
         let file = self.files.get(layer)?.as_ref()?;
         // SAFETY: as with the mapped layer weights, the checkpoint files must
         // stay unchanged while loaded. The plan owns this read-only mapping.
-        unsafe { memmap2::Mmap::map(file).ok() }
+        Some((unsafe { memmap2::Mmap::map(file).ok()? }, file))
     }
 
     fn open(

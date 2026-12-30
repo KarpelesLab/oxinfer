@@ -1017,38 +1017,69 @@ fn cache_room(be: &MetalBackend) -> usize {
     free.min(working).saturating_sub(1 << 30).min(max) as usize
 }
 
-/// On a Mac with plenty of room, reuse files that are already in the
-/// page cache. Keep at least half the remaining room free. A missing
-/// page, an unaligned entry or a refused view declines the mapping.
+/// On a Mac with plenty of room, reuse files in the page cache.
+/// Only an explicit request for all experts can fill missing pages.
+/// Keep at least half the remaining room free. An unaligned entry,
+/// a missing page after read-ahead or a refused view declines the mapping.
 #[cfg(target_os = "macos")]
 fn cached_files(
     bd: &mut Build,
     store: &Arc<crate::lamq::ColdStore>,
     layers: &mut [LayerX],
     room: usize,
+    preload: bool,
 ) -> Option<(Vec<Id>, crate::lamq::slots::Allocation)> {
     if room == 0 || crate::platform::memory_pressure().is_some_and(|p| p >= 2) {
         return None;
     }
     let mut maps = Vec::new();
+    let mut missing = Vec::new();
     let (mut bytes, mut count) = (0usize, 0usize);
     for (i, lx) in layers.iter().enumerate() {
         if lx.cold.iter().all(Option::is_none) {
             continue;
         }
-        let map = store.cold_mapping(lx.layer)?;
+        let (map, file) = store.cold_mapping(lx.layer)?;
         bytes = bytes.checked_add(map.len().checked_next_multiple_of(crate::quant::PAGE)?)?;
-        if bytes > room / 2 || !crate::stream::mapped_in_memory(&map) {
+        if bytes > room / 2 {
             return None;
         }
+        let mut data = 0usize;
+        let first = count;
         for cd in lx.cold.iter().flatten() {
             let off = usize::try_from(cd.offset).ok()?;
             if !off.is_multiple_of(16) || off.checked_add(cd.nbytes)? > map.len() {
                 return None;
             }
             count += 1;
+            data = data.checked_add(cd.nbytes)?;
+        }
+        if !crate::stream::mapped_in_memory(&map) {
+            // Do not read a sparse or oversized layer to get a few
+            // entries. The split format aligns each entry to 4 KiB.
+            let n = count - first;
+            if !preload || map.len() > data.checked_add(n.checked_mul(4096)?)? {
+                return None;
+            }
+            missing.push((maps.len(), file, n, data));
         }
         maps.push((i, map));
+    }
+    // All files and entries have passed the space and layout checks.
+    // Read layer files in parallel and count expert bytes without padding.
+    if !missing.is_empty() {
+        let workers = missing.len().min(8);
+        crate::pool::run(workers, &|j| {
+            for &(i, file, entries, data) in missing.iter().skip(j).step_by(workers) {
+                crate::stream::advise_mapping(file, &maps[i].1);
+                store.preload.note(0, entries as u64, data as u64);
+            }
+        });
+        // A hint can fail or displace earlier pages. Check every file
+        // once more before publishing the views.
+        if crate::platform::memory_pressure().is_some_and(|p| p >= 2) || maps.iter().any(|(_, map)| !crate::stream::mapped_in_memory(map)) {
+            return None;
+        }
     }
     // Build all views before publishing any device addresses. On failure
     // release the views before the maps and leave every layer untouched.
@@ -1298,12 +1329,13 @@ fn build(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_
     use crate::lamq::GpuCache;
     let policy = cold_store.as_ref().map_or(GpuCache::Auto, |s| s.gpu_cache());
     let room = cold_store.as_ref().map_or(0, |_| cache_room(be));
-    // A warm mapping also satisfies an explicit request to preload
-    // every expert. If any file is cold or cannot be wrapped, All still
-    // gets the compact preload and Auto keeps loading on demand.
+    // Auto maps only warm files. All can preload directly into the
+    // file cache, falling back to the compact buffer if mapping fails.
     let mapped = match &cold_store {
         #[cfg(target_os = "macos")]
-        Some(store) if matches!(policy, GpuCache::Auto | GpuCache::All) => cached_files(&mut bd, store, &mut layers, room),
+        Some(store) if matches!(policy, GpuCache::Auto | GpuCache::All) => {
+            cached_files(&mut bd, store, &mut layers, room, policy == GpuCache::All)
+        }
         _ => None,
     };
     let loaded = match (mapped, &cold_store) {
