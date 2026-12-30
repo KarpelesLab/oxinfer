@@ -2150,7 +2150,13 @@ fn released_configs_pass_the_size_checks() {
 fn released_media_models_load() {
     use oxinfer::platform::DevicePref;
     let root = PathBuf::from(std::env::var("LOADER_RELEASED").expect("LOADER_RELEASED"));
-    let mut entries: Vec<PathBuf> = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().path()).collect();
+    // Cache metadata can have the same model name as the checkpoint.
+    // Follow links to directories so a test can select a subset of models.
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.is_dir())
+        .collect();
     entries.sort();
     let (mut n, mut bad) = (0, Vec::new());
     for dir in entries {
