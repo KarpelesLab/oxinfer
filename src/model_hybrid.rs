@@ -257,7 +257,8 @@ impl Model<'_> {
     /// ([`crate::gpu::decode::hybrid_build`]), or waits on the host for room for a useful split.
     /// `OXINFER_GPU_SPLIT=N`: N layers on the device (0: no hybrid plans). Not for models with
     /// per-layer embeddings or layers that read another layer's cache (Gemma 4 E2B / E4B, small
-    /// enough for any card), streamed or bidirectional ones.
+    /// enough for any card), bidirectional models or streamed weights that
+    /// the device reads in place.
     fn build_hybrid(&self, be: &'static dyn crate::gpu::Backend) -> crate::gpu::decode::Split<Hybrid> {
         use crate::gpu::decode::{Build, HybridFit, HybridRoom, Split, hybrid_build, hybrid_last, hybrid_split};
         let cfg = &self.cfg;
@@ -265,7 +266,7 @@ impl Model<'_> {
         let forced: Option<usize> = std::env::var("OXINFER_GPU_SPLIT").ok().and_then(|v| v.parse().ok());
         if forced == Some(0)
             || nl < 2
-            || self.stream.is_some()
+            || (self.stream.is_some() && !self.stream_copies())
             || self.ple.is_some()
             || cfg.bidirectional()
             || cfg.num_kv_shared_layers > 0
@@ -283,6 +284,16 @@ impl Model<'_> {
         let rows = self.hybrid_kv_rows();
         // (What the device holds before the room's probes, as `free` was read.)
         let resident0 = self.hybrid_resident();
+        // A streamed run has a bounded host path for any prefix. Split to
+        // fit what is available now, including weights this model already
+        // owns. Waiting for the entire card could leave every layer on the
+        // host indefinitely on a GPU shared with the display or other apps.
+        let total = if self.stream.is_some() {
+            let held = resident0.0.iter().sum::<u64>() + resident0.1;
+            total.min(free.saturating_add(held))
+        } else {
+            total
+        };
         let (from, room) = match forced {
             Some(n) => (nl.saturating_sub(n), HybridRoom::measure(None, None, &rows)),
             None => match hybrid_split(
@@ -301,7 +312,10 @@ impl Model<'_> {
         };
         // (The host layers' card plan and its slots, counted beside the plans; a split forced
         // by `OXINFER_GPU_SPLIT` counts nothing, and builds one.)
+        // Host-side streamed weights can be evicted between layers. Do not
+        // lend those mappings to a card plan across the whole prompt.
         let (from, room) = match forced {
+            _ if self.stream.is_some() => (from, HybridRoom { card: false, ..room }),
             Some(_) => (
                 from,
                 HybridRoom {
@@ -327,7 +341,15 @@ impl Model<'_> {
         let built = hybrid_build(&counted, from, hybrid_last(nl, None), Some(fit), |from| {
             match self.hybrid_plans(be, from, room.card) {
                 // (A prompt plan without room: more layers to the host, as for the steps.)
-                (Some((_, None, _)) | None, Some(short)) => Build::Short(short),
+                (plans @ (Some((_, None, _)) | None), Some(short)) => {
+                    // Drop the partial plan and the weights the retry will
+                    // give back to the host before it rereads free memory.
+                    // Counting those weights as still held can make a
+                    // one-layer shortfall cost nearly the entire suffix.
+                    drop(plans);
+                    self.hybrid_release(crate::gpu::decode::hybrid_shrink(&counted, from, short));
+                    Build::Short(short)
+                }
                 (None, None) => Build::Never,
                 (Some(p), _) => Build::Plans(p),
             }

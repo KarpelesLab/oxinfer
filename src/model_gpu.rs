@@ -59,7 +59,10 @@ impl<'a> Model<'a> {
         let eps = cfg.rms_norm_eps as f32;
         // Streamed weights (units outside the resident set, routed experts) are wrapped by the
         // plan per step (see `crate::gpu::decode::Graph::units`).
-        let streams = self.stream.is_some();
+        // On discrete CUDA a streamed Glimmer plan can retain its own device
+        // copies. Only the host pages count against the streamer's budget.
+        let copies = self.stream_copies();
+        let streams = self.stream.is_some() && !copies;
         // Hadamard-folded weights take their input through an `Op::Fold` first (`fold_in`).
         // (A split's host layers' card plan: the weights sent to the card at each step.)
         let card = crate::gpu::decode::card_graph();
@@ -67,7 +70,7 @@ impl<'a> Model<'a> {
             if card {
                 return (!l.is_transient() && l.fold.is_none()).then(crate::gpu::decode::card_weight);
             }
-            if l.is_transient() {
+            if l.is_transient() && !copies {
                 return (streams && l.fold.is_none()).then(crate::gpu::decode::streamed_weight);
             }
             if l.fold.is_some() {
@@ -75,7 +78,7 @@ impl<'a> Model<'a> {
             }
             l.device_weight(n_out, n_in)
         };
-        let off = |l: &Lin| l.is_transient() && !streams;
+        let off = |l: &Lin| l.is_transient() && !streams && !copies;
         let lin = |l: &'s Lin, n_out: usize, n_in: usize, x, y, mode| -> Option<Op<'s>> {
             Some(Op::Linear {
                 w: l.as_ref(),
@@ -169,7 +172,9 @@ impl<'a> Model<'a> {
         // (A routed model's planes, as the CPU's: `Model::act_planes`. A dense model's two
         // are the CPU kernels' alone.)
         g.act_planes = crate::model::device_act_planes(&self.cfg, self.act_planes);
-        if let Some(s) = &self.stream {
+        if let Some(s) = &self.stream
+            && !copies
+        {
             g.gate = Some(std::sync::Arc::new(s.clone()));
         }
         // (The last layers: the residual, then the token embedding.)
@@ -326,6 +331,11 @@ impl<'a> Model<'a> {
             if l < from || l >= upto {
                 continue;
             }
+            // Keep one layer's mapped pages available until its uploads are
+            // complete. Building a second graph over the same device weights
+            // must not fault those files back into memory.
+            let _upload = (copies && layer.dense_lins().iter().any(|lin| lin.resident_bytes() == 0))
+                .then(|| crate::stream::enter(&self.stream, self.layer_unit(l)));
             let Layer { hd, n_kv, .. } = *layer;
             g.units.push((g.ops.len(), self.layer_unit(l)));
             let kv = *slot.get(layer.kv_src).filter(|&&s| s != usize::MAX)?;
@@ -614,6 +624,7 @@ impl<'a> Model<'a> {
         if prefill {
             return Some(g);
         }
+        let _upload = (copies && self.head.resident_bytes() == 0).then(|| crate::stream::enter(&self.stream, self.layer_unit(nl)));
         put(&mut g, &self.head, cfg.vocab_size, h, hidden, logits, LinMode::Store)?;
         if let Some(m) = cfg.output_multiplier.filter(|_| cfg.glimmer) {
             g.ops.push(Op::Ew {
@@ -637,10 +648,33 @@ impl<'a> Model<'a> {
         Some(g)
     }
 
+    /// A discrete CUDA plan owns independent copies of the matrices it uploads.
+    /// It can release a streamed layer's file pages after the upload, including
+    /// when only the final layers fit. Unified-memory plans enter the units at
+    /// execution time because their kernels can still read the host pages.
+    pub(super) fn stream_copies(&self) -> bool {
+        self.stream.is_some() && self.can_copy_stream()
+    }
+
+    /// Also queried when choosing host residency, before the stream is attached.
+    pub(crate) fn can_copy_stream(&self) -> bool {
+        #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+        {
+            self.cfg.glimmer
+                && self.layers.iter().all(|l| l.moe.is_none())
+                && !crate::cuda::integrated()
+                && crate::gpu::active().is_some_and(|be| be.name().starts_with("cuda"))
+        }
+        #[cfg(not(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))))]
+        {
+            false
+        }
+    }
+
     /// The prefill chunk to use instead of `chunk`: passes on the GPU prefill plan take chunks of
     /// the plan's size when given GPU-sized ones (1024 and up).
     pub fn prefill_chunk(&self, chunk: usize) -> usize {
-        let plan = self.stream.is_none()
+        let plan = (self.stream.is_none() || self.stream_copies())
             && chunk >= 1024
             && !self.cfg.bidirectional()
             && self.gpu_decode_on()
@@ -772,7 +806,7 @@ impl<'a> Model<'a> {
     /// `[t, cap.len(), hidden]`.
     pub(super) fn gpu_prefill(&self, sess: &mut Session, tokens: &[u32], cap: &[usize], captured: &mut Vec<f32>) -> Option<Vec<f32>> {
         let t = tokens.len();
-        if sess.iv.active() || !sess.capture.is_empty() || self.stream.is_some() || self.cfg.bidirectional() {
+        if sess.iv.active() || !sess.capture.is_empty() || (self.stream.is_some() && !self.stream_copies()) || self.cfg.bidirectional() {
             return None;
         }
         // A model too large for the card: the host's layers, then the device's (`gpu_hybrid`).
