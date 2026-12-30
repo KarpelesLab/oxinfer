@@ -673,16 +673,18 @@ fn packed_batch(ps: &[Packed], off: &[usize], n_out: usize, n_in: usize, x: &[f3
                 &p.codes[r * n_in / 2..(r + 1) * n_in / 2],
                 &p.scales[r * n_in / 32..(r + 1) * n_in / 32],
             );
-            #[cfg(not(target_arch = "aarch64"))]
-            crate::ergo::mxfp4_row(codes, scales, &mut row);
-            for ti in off[j]..off[j + 1] {
-                let xr = &x[ti * n_in..(ti + 1) * n_in];
-                #[cfg(target_arch = "aarch64")]
-                let v = mxfp4_dot(codes, scales, xr);
-                #[cfg(not(target_arch = "aarch64"))]
-                let v = dot(&row, xr);
+            let write = |ti: usize, v| {
                 // SAFETY: element (ti, r) belongs to this task alone.
                 unsafe { *yp.get().add(ti * n_out + r) = v };
+            };
+            #[cfg(target_arch = "aarch64")]
+            crate::ergo::mxfp4_neon::dot_rows(codes, scales, &x[off[j] * n_in..off[j + 1] * n_in], |i, v| write(off[j] + i, v));
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                crate::ergo::mxfp4_row(codes, scales, &mut row);
+                for ti in off[j]..off[j + 1] {
+                    write(ti, dot(&row, &x[ti * n_in..(ti + 1) * n_in]));
+                }
             }
         }
     });
@@ -824,40 +826,6 @@ fn ggml_products(ls: &[&Lin], off: &[usize], n_out: usize, n_in: usize, x: &[f32
                 &mut y[ti * n_out..(ti + 1) * n_out],
             );
         }
-    }
-}
-
-/// One MXFP4 row (two codes a byte, a scale per 32 values) times `x`, straight from the codes:
-/// per block of 32 the sum of `code * x` in four lanes, times the block's scale.
-#[cfg(target_arch = "aarch64")]
-#[inline]
-fn mxfp4_dot(codes: &[u8], scales: &[u8], x: &[f32]) -> f32 {
-    use std::arch::aarch64::*;
-    assert!(codes.len() == scales.len() * 16 && x.len() == scales.len() * 32);
-    // SAFETY: NEON is part of aarch64; every load is inside the slices checked above.
-    unsafe {
-        let tab = vld1q_s8(crate::ggml::tables::KVALUES_MXFP4.as_ptr());
-        let mask = vdupq_n_u8(15);
-        let (mut acc0, mut acc1) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0));
-        for (b, &s) in scales.iter().enumerate() {
-            let c = vld1q_u8(codes.as_ptr().add(16 * b));
-            // Values 0, 2, .. 30 are the low halves, 1, 3, .. 31 the high ones.
-            let (lo, hi) = (vqtbl1q_s8(tab, vandq_u8(c, mask)), vqtbl1q_s8(tab, vshrq_n_u8::<4>(c)));
-            let xp = x.as_ptr().add(32 * b);
-            let (mut s0, mut s1) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0));
-            for (h, v) in [vzip1q_s8(lo, hi), vzip2q_s8(lo, hi)].into_iter().enumerate() {
-                let (w0, w1) = (vmovl_s8(vget_low_s8(v)), vmovl_high_s8(v));
-                let xq = xp.add(16 * h);
-                s0 = vfmaq_f32(s0, vcvtq_f32_s32(vmovl_s16(vget_low_s16(w0))), vld1q_f32(xq));
-                s1 = vfmaq_f32(s1, vcvtq_f32_s32(vmovl_high_s16(w0)), vld1q_f32(xq.add(4)));
-                s0 = vfmaq_f32(s0, vcvtq_f32_s32(vmovl_s16(vget_low_s16(w1))), vld1q_f32(xq.add(8)));
-                s1 = vfmaq_f32(s1, vcvtq_f32_s32(vmovl_high_s16(w1)), vld1q_f32(xq.add(12)));
-            }
-            let d = crate::ggml::e8m0_half(s);
-            acc0 = vfmaq_n_f32(acc0, s0, d);
-            acc1 = vfmaq_n_f32(acc1, s1, d);
-        }
-        vaddvq_f32(vaddq_f32(acc0, acc1))
     }
 }
 
