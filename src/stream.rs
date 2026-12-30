@@ -1276,6 +1276,9 @@ impl Streamer {
         part_trace(u, ids);
         let mut spans = Vec::new();
         let mut marked = Vec::new();
+        // A prediction can still be on its way when the real route is
+        // known. Count that wait even if the subsequent probe hits.
+        let mut waited = None;
         {
             // A part the reader is fetching on a prediction is waited for, not read twice; one
             // the evictor is dropping is waited for too, and the parts are marked in use under
@@ -1290,6 +1293,10 @@ impl Streamer {
                     break pc;
                 }
                 drop(pc);
+                waited.get_or_insert_with(|| {
+                    inner.c.stalls.fetch_add(1, Relaxed);
+                    Instant::now()
+                });
                 st = inner.cv.wait(st).unwrap();
             };
             drop(st);
@@ -1326,6 +1333,9 @@ impl Streamer {
                 spans.extend_from_slice(&part.spans);
             }
         }
+        if let Some(t) = waited {
+            inner.c.stall_ns.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+        }
         if spans.is_empty() {
             return;
         }
@@ -1346,7 +1356,9 @@ impl Streamer {
         }
         inner.demand.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         if missed > 0 {
-            inner.c.stalls.fetch_add(1, Relaxed);
+            if waited.is_none() {
+                inner.c.stalls.fetch_add(1, Relaxed);
+            }
             inner.c.stall_ns.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
         }
     }
@@ -3014,6 +3026,31 @@ mod tests {
                 assert_eq!(sum(p + 1), want[p + 1]);
             }
         }
+        // The previous use left part 3 in cache. Simulate a read of
+        // it in flight to test the wait path even on a warm filesystem.
+        {
+            let _g = hook.enter(0);
+            let before = s.stats();
+            s.inner.parts.lock().unwrap().loading = Some((0, 3));
+            std::thread::scope(|sc| {
+                let h = sc.spawn(|| hook.need_parts(0, &[3]));
+                let start = Instant::now();
+                while s.stats().stalls == before.stalls && start.elapsed() < Duration::from_secs(5) {
+                    std::thread::yield_now();
+                }
+                let blocked = s.stats().stalls > before.stalls;
+                {
+                    let _st = s.inner.st.lock().unwrap();
+                    s.inner.parts.lock().unwrap().loading = None;
+                    s.inner.cv.notify_all();
+                }
+                h.join().unwrap();
+                assert!(blocked);
+            });
+            let after = s.stats();
+            assert_eq!(after.stalls, before.stalls + 1);
+            assert!(after.stall > before.stall);
+        }
         // A guessed part read ahead, then needed (whether or not the reader got to it first).
         {
             let _g = hook.enter(0);
@@ -3023,8 +3060,8 @@ mod tests {
         }
         s.shutdown(); // waits for the evictions
         let st = s.stats();
-        // Six parts requested; part 2 was the most recent one when the second pass asked again.
-        assert_eq!((st.parts, st.parts_cached), (6, 1), "{st:?}");
+        // Parts 2 and 3 were the most recent ones at their second uses.
+        assert_eq!((st.parts, st.parts_cached), (7, 2), "{st:?}");
         assert!(st.parts_prefetch_used <= st.parts_prefetched && st.parts_prefetched <= 1, "{st:?}");
         if cfg!(any(target_os = "macos", target_os = "ios")) {
             assert!(st.bytes_read >= 3 * SZ as u64, "{st:?}");
