@@ -690,7 +690,13 @@ impl Engine {
             bail!("empty prompt");
         }
         let media = self.turn_media(&ids, feats)?;
-        self.cached_run(ids, media, messages, None, on_delta)
+        let reply = self.cached_run(ids, media, messages, None, on_delta)?;
+        // A raw completion can reuse a chat prefix without starting over.
+        // Its tokens now replace the chat, including any pending calls.
+        if messages.is_none() {
+            self.session = SessionMessages::default();
+        }
+        Ok(reply)
     }
 
     /// The soft tokens `feats` at their placeholders in `ids`.

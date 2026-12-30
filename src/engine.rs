@@ -4405,6 +4405,8 @@ impl Engine {
     /// Writes the session (KV caches, recurrent states, positions, speculative decoders' caches,
     /// and the tokens) to `path` (created mode 0600, replaced atomically), for
     /// [`Engine::load_session`] on this model with the same options, in this process or another.
+    /// Explicit saves of text chats can include message text, reasoning and tool
+    /// calls so that a whole-conversation template can render the next turn.
     /// Returns the file size. Families: see [`EngineOptions::prompt_cache`]. Sessions with
     /// interventions active or in their history cannot be saved (see [`Engine::set_interventions`]).
     pub fn save_session(&mut self, path: &Path) -> Result<u64> {
@@ -5808,7 +5810,9 @@ impl Engine {
     /// generates a continuation. Call [`Engine::reset`] first for a fresh context.
     pub fn complete(&mut self, prompt: &str, on_delta: &mut dyn FnMut(&Delta) -> Flow) -> Result<Reply> {
         let text = self.completion_text(prompt, self.context_len() == 0 && self.unfed.is_none());
-        self.turn(&text, &[], false)?.raw(Vec::new()).finish(self, on_delta)
+        let reply = self.turn(&text, &[], false)?.raw(Vec::new()).finish(self, on_delta)?;
+        self.session = Default::default();
+        Ok(reply)
     }
 
     fn completion_text(&self, prompt: &str, fresh: bool) -> String {
@@ -5829,7 +5833,9 @@ impl Engine {
     /// [`Engine::reset`] first for a fresh context.
     pub fn complete_ids(&mut self, ids: &[u32], on_delta: &mut dyn FnMut(&Delta) -> Flow) -> Result<Reply> {
         self.tok.validate_ids(ids, self.info.vocab_size)?;
-        self.turn_ids(ids.to_vec(), &[], false)?.raw(Vec::new()).finish(self, on_delta)
+        let reply = self.turn_ids(ids.to_vec(), &[], false)?.raw(Vec::new()).finish(self, on_delta)?;
+        self.session = Default::default();
+        Ok(reply)
     }
 
     /// The decision assets, when loaded (a Jev bundle, or [`EngineOptions::decision_from`]).
@@ -10841,6 +10847,46 @@ mod tests {
             assert_eq!(lm.device_name(Some(gpu)), if host_only { "cpu" } else { gpu });
             assert_eq!(lm.device_name(None), "cpu");
         }
+    }
+
+    #[test]
+    fn text_snapshots_preserve_dates_but_raw_continuations_drop_chat_messages() {
+        let dir = crate::testdir::path("snapshot-cascade3-date");
+        write_reuse_model("nemotron-cascade3", &dir);
+        let opts = cpu_options();
+        let load = || {
+            let mut e = Engine::load(dir.to_str().unwrap(), &opts).unwrap();
+            e.config_mut().system = SystemPrompt::None;
+            e.config_mut().max_tokens = 2;
+            e
+        };
+        let date = 1_700_000_000;
+        let mut a = load();
+        a.set_conversation_time(Some(date));
+        let messages = [Message::user_parts(
+            vec![Part::Text("Hello".into()), Part::Text("again".into())],
+            Default::default(),
+        )];
+        a.chat(&messages, &mut quiet).unwrap();
+        let original = a.snapshot_conversation().unwrap();
+        assert_eq!(original["time"], date);
+        let saved = a.save_session_bytes().unwrap();
+        drop(a);
+        let mut b = load();
+        for cached in [false, true] {
+            b.load_session_bytes(saved.clone()).unwrap();
+            assert_eq!(b.snapshot_conversation().as_ref(), Some(&original));
+            if cached {
+                let tokens = b.session_tokens().to_vec();
+                b.complete_ids_cached(&tokens, &mut quiet).unwrap();
+            } else {
+                b.complete(" more", &mut quiet).unwrap();
+            }
+            assert!(!b.session_known());
+            assert!(b.snapshot_conversation().is_none());
+        }
+        drop(b);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Nemotron-Labs Cascade 3 through the engine, on a tiny model with its template: the
