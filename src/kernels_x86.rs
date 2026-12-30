@@ -722,6 +722,55 @@ unsafe fn gemm_acc_tile<const R: usize, const P: usize, const K: usize>(
     }
 }
 
+/// The same blocked product as [`gemm_acc_avx512`] with AVX2. Share
+/// each broadcast between two eight-token panels, with four rows in
+/// flight. The last panel on its own uses eight rows.
+///
+/// # Safety
+/// As [`gemm_acc_avx512`], with AVX2 and FMA.
+pub unsafe fn gemm_acc_avx2(w: *const f32, rows: usize, kn: usize, xt: *const f32, stride: usize, tiles: usize, acc: *mut f32) {
+    debug_assert!(matches!(rows, 8 | 16));
+    for p in 0..tiles / 2 {
+        let x = xt.add(2 * p * stride);
+        for r in (0..rows).step_by(4) {
+            gemm_acc_256::<4, 2>(w.add(r * kn), kn, x, stride, acc.add(256 * p + 16 * r));
+        }
+    }
+    if !tiles.is_multiple_of(2) {
+        let x = xt.add((tiles - 1) * stride);
+        for r in (0..rows).step_by(8) {
+            gemm_acc_256::<8, 1>(w.add(r * kn), kn, x, stride, acc.add(256 * (tiles / 2) + 16 * r));
+        }
+    }
+}
+
+#[target_feature(enable = "avx2,fma")]
+unsafe fn gemm_acc_256<const R: usize, const P: usize>(w: *const f32, kn: usize, xt: *const f32, stride: usize, acc: *mut f32) {
+    let mut a = [[_mm256_setzero_ps(); R]; P];
+    for p in 0..P {
+        for r in 0..R {
+            a[p][r] = _mm256_loadu_ps(acc.add(8 * p + 16 * r));
+        }
+    }
+    for k in 0..kn {
+        let mut xv = [_mm256_setzero_ps(); P];
+        for p in 0..P {
+            xv[p] = _mm256_loadu_ps(xt.add(p * stride + k * 8));
+        }
+        for r in 0..R {
+            let v = _mm256_set1_ps(*w.add(r * kn + k));
+            for p in 0..P {
+                a[p][r] = _mm256_fmadd_ps(v, xv[p], a[p][r]);
+            }
+        }
+    }
+    for p in 0..P {
+        for r in 0..R {
+            _mm256_storeu_ps(acc.add(8 * p + 16 * r), a[p][r]);
+        }
+    }
+}
+
 // ---- Q8 -----------------------------------------------------------------------------------------
 
 /// Q8: R weight rows against TC quantized activation rows (token stride `n_in`).

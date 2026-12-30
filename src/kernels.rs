@@ -391,8 +391,9 @@ pub fn matmul_multi_post(jobs: &mut [(&[u16], usize, &mut [f32])], n_in: usize, 
     // products too. The prompt GEMM sums in a different order.
     let prefill = t > decode_max_tokens();
     #[cfg(target_arch = "x86_64")]
-    if prefill && n_in.is_multiple_of(32) && simd::avx512() {
-        // Prefill on the cache-blocked AVX-512 GEMM, through the quantized driver (bf16 rows
+    if prefill && n_in.is_multiple_of(32) && (simd::avx512() || (t >= 24 && simd::avx2())) {
+        // On AVX2, keep bf16 packed for short spans until there are enough panels to
+        // reuse the expanded weights. Longer spans take the quantized driver (bf16 rows
         // widen exactly, and the GEMM below takes these shapes too: the same bits).
         let mats: Vec<Bf16Mat> = jobs.iter().map(|(w, n_out, _)| Bf16Mat { w, n_out: *n_out, n_in }).collect();
         let mut qj: Vec<(&Bf16Mat, &mut [f32])> = mats.iter().zip(jobs.iter_mut()).map(|(m, (_, _, y))| (m, &mut **y)).collect();
@@ -3247,10 +3248,10 @@ pub(crate) fn matmul_quant_multi_post_at<M: QMat>(
     // Decode: int8 dot products (float-stored weights: dequantize + f32 GEMM). Prefill: the
     // selected `PrefillGemm` (see `Path`).
     let gemm = t > decode_max;
-    // The cache-blocked AVX-512 GEMM: enough rows per job to reuse each block of activations,
+    // The cache-blocked x86 GEMM: enough rows per job to reuse each block of activations,
     // few enough tokens for a block to stay in L2 (see `gemm_tuning`).
     #[cfg(target_arch = "x86_64")]
-    let blocked = (gemm && simd::avx512()).then(gemm_tuning);
+    let blocked = (gemm && blocked_prefill(t)).then(gemm_tuning);
     // The cache-blocked NEON GEMM of aarch64 Linux: the same.
     #[cfg(target_arch = "aarch64")]
     let blocked = if gemm && prefill_kernel() != PrefillGemm::Sme {
@@ -4027,12 +4028,18 @@ pub(crate) fn matmul_quant_glu_batch<M: QMat>(
     fills.into_iter().map(crate::quant::QActFill::finish).collect()
 }
 
-/// Tuning of the cache-blocked AVX-512 prefill GEMM ([`gemm_blocked`]): columns per block
+#[cfg(target_arch = "x86_64")]
+fn blocked_prefill(t: usize) -> bool {
+    simd::avx512() || (t >= 16 && simd::avx2())
+}
+
+/// Tuning of the cache-blocked x86 prefill GEMM ([`gemm_blocked`]): columns per block
 /// (`OXINFER_GEMM_KB`, a multiple of 256), rows per pool job (`OXINFER_GEMM_ROWS`, a multiple of
 /// 16) and tokens per pool job (`OXINFER_GEMM_TOKENS`, a multiple of 16). None of them changes a
 /// result. Defaults for 1 MiB of L2 per core: a job's activations for one column block
 /// (`tokens * kb` floats, 512 KiB) and its partial sums (`rows * tokens` floats) stay in L2
 /// while the job's rows pass over them, and 16 dequantized rows of a column block (32 KiB) in L1.
+/// AVX2 caps the default panel at 128 tokens (256 KiB of activations) for smaller L2 caches.
 #[cfg(target_arch = "x86_64")]
 fn gemm_tuning() -> (usize, usize, usize) {
     static T: std::sync::OnceLock<(usize, usize, usize)> = std::sync::OnceLock::new();
@@ -4041,10 +4048,11 @@ fn gemm_tuning() -> (usize, usize, usize) {
             let v: usize = std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
             (v / q * q).max(q)
         };
+        let wide = simd::avx512();
         (
             e("OXINFER_GEMM_KB", 512, 256),
             e("OXINFER_GEMM_ROWS", 64, 16),
-            e("OXINFER_GEMM_TOKENS", 256, 16),
+            e("OXINFER_GEMM_TOKENS", if wide { 256 } else { 128 }, 16),
         )
     })
 }
@@ -4143,7 +4151,7 @@ unsafe fn gemm_blocked<M: QMat>(m: &M, xt: &[f32], t: usize, kb: usize, r0: usiz
     })
 }
 
-/// The prefill GEMM on AVX-512, cache-blocked: rows `r0..` of `m` (whole groups of 8) times the
+/// The prefill GEMM on AVX-512 and AVX2, cache-blocked: rows `r0..` of `m` (whole groups of 8) times the
 /// `t` tokens of `xt` (8-token panels from the first token on), into `y[c * n_out + r]`. The
 /// columns go in blocks of `kb`: each block of 16 rows is dequantized for those columns only and
 /// multiplied with every token before the next one, the partial sums kept between blocks. Every
@@ -4160,6 +4168,7 @@ unsafe fn gemm_blocked<M: QMat>(m: &M, xt: &[f32], t: usize, kb: usize, r0: usiz
     if full == r0 || t == 0 || n_in == 0 {
         return r0;
     }
+    let wide = simd::avx512();
     // Panels of 16 tokens (two of `xt`'s), groups of 16 rows (the last one may have 8).
     let (tiles, np, ng) = (t.div_ceil(TN), t.div_ceil(2 * TN), (full - r0).div_ceil(16));
     SCRATCH.with(|s| {
@@ -4184,7 +4193,11 @@ unsafe fn gemm_blocked<M: QMat>(m: &M, xt: &[f32], t: usize, kb: usize, r0: usiz
                 }
                 let panels = xt.as_ptr().add(k0 * TN);
                 let sums = acc.as_mut_ptr().add(g * np * 256);
-                simd::gemm_acc_avx512(w.as_ptr(), rows, kn, panels, n_in * TN, tiles, sums);
+                if wide {
+                    simd::gemm_acc_avx512(w.as_ptr(), rows, kn, panels, n_in * TN, tiles, sums);
+                } else {
+                    simd::gemm_acc_avx2(w.as_ptr(), rows, kn, panels, n_in * TN, tiles, sums);
+                }
             }
             k0 += kn;
         }
@@ -4203,16 +4216,18 @@ unsafe fn gemm_blocked<M: QMat>(m: &M, xt: &[f32], t: usize, kb: usize, r0: usiz
 }
 
 /// Prefill with quantized weights: dequantize 8 rows at a time into a thread-local f32 scratch
-/// and run the f32 GEMM tiles over all tokens (x86-64 with AVX-512 and aarch64 Linux:
+/// and run the f32 GEMM tiles over all tokens (x86-64 with AVX2 or AVX-512 and aarch64 Linux:
 /// [`gemm_blocked`]).
 unsafe fn matmul_quant_block_prefill<M: QMat>(m: &M, x: &[f32], xt: &[f32], t: usize, r0: usize, r1: usize, y: *mut f32) {
     let n_in = m.n_in();
     let n_out = m.n_out();
     #[cfg(target_arch = "x86_64")]
-    let (wide, r0) = if simd::avx512() {
-        (true, gemm_blocked(m, xt, t, gemm_tuning().0, r0, r1, y))
+    let wide = simd::avx512();
+    #[cfg(target_arch = "x86_64")]
+    let r0 = if blocked_prefill(t) {
+        gemm_blocked(m, xt, t, gemm_tuning().0, r0, r1, y)
     } else {
-        (false, r0)
+        r0
     };
     #[cfg(target_arch = "aarch64")]
     let r0 = match gemm_tuning() {
@@ -5086,14 +5101,14 @@ mod tests {
     #[test]
     fn blocked_gemm_skips_whole_row_scratch() {
         #[cfg(target_arch = "x86_64")]
-        if !simd::avx512() || gemm_tuning().0 > 2048 {
+        if !simd::avx2() || gemm_tuning().0 > 2048 {
             return;
         }
         #[cfg(target_arch = "aarch64")]
         if gemm_tuning().is_none_or(|(kb, ..)| kb > 2048) {
             return;
         }
-        let (n_in, n_out, t) = (8192, 16, 8);
+        let (n_in, n_out, t) = (8192, 16, 32);
         let w = vec![0x3f80; n_out * n_in];
         let m = Bf16Mat { w: &w, n_out, n_in };
         let x = vec![1.0; t * n_in];
@@ -5106,7 +5121,7 @@ mod tests {
         SCRATCH.with(|s| assert!(s.borrow().len() < 8 * n_in));
     }
 
-    /// The cache-blocked AVX-512 GEMM gives the bits of the 8x8 AVX2 GEMM over whole rows:
+    /// The cache-blocked x86 GEMM gives the bits of the 8x8 AVX2 GEMM over whole rows:
     /// several column blocks with a short last one, 16-row groups with an 8-row group and
     /// leftover rows, token counts around the 8- and 16-token panels, and the column slices of
     /// every kind of dequantizer. Rows it does not compute stay untouched. The same for the
@@ -5115,8 +5130,8 @@ mod tests {
     #[test]
     fn blocked_gemm_matches_8x8_bitwise() {
         #[cfg(target_arch = "x86_64")]
-        if !simd::cpu_has_avx512() || !simd::avx2() {
-            eprintln!("skipped: no AVX-512");
+        if !simd::avx2() {
+            eprintln!("skipped: no AVX2");
             return;
         }
         use crate::ggml::{GgmlType, GgufMatrix, random_blocks};
@@ -5961,13 +5976,13 @@ mod tests {
         let mut seed = 7u64;
         let w: Vec<u16> = (0..n_out * n_in).map(|_| (lcg(&mut seed).to_bits() >> 16) as u16).collect();
         let wf: Vec<f32> = w.iter().map(|&v| bf16_to_f32(v)).collect();
-        for t in [1usize, 2, 3, 4, 7, 8, 9, 16, 17, 20] {
+        for t in [1usize, 2, 3, 4, 7, 8, 9, 16, 17, 20, 24, 33, 64] {
             let x: Vec<f32> = (0..t * n_in).map(|_| lcg(&mut seed)).collect();
             let yr = reference(&wf, n_out, n_in, &x, t);
             let mut y = vec![0f32; t * n_out];
             matmul(&w, n_out, n_in, &x, t, &mut y);
             check(&format!("bf16 t={t}"), &y, &yr);
-            // Whatever GEMM the driver took (the cache-blocked AVX-512 one through the quantized
+            // Whatever GEMM the driver took (the cache-blocked x86 one through the quantized
             // driver, where there is one), the bits are those of the row-block kernel. Not the
             // SME GEMM's on a partial group of 8 rows (see `sme_gemm_matches_neon_f32_bitwise`).
             #[cfg(has_simd)]
