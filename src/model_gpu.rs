@@ -1449,19 +1449,14 @@ impl Model<'_> {
     /// [`crate::generate::TextLm::forward_batch`]: one decode step of several sessions. On the
     /// GPU, one multi-token plan step whose rows are the sessions' tokens (the exact
     /// multi-token kernels, each session's attention on its own caches,
-    /// [`crate::gpu::decode::DecodePlan::step_rows`]). Glimmer can also batch the CPU
-    /// layers of a split or a full CPU model. Other passes run one session at a time.
+    /// [`crate::gpu::decode::DecodePlan::step_rows`]). Causal models also batch on
+    /// the CPU, including Gemma with per-layer embeddings and the host part of
+    /// a Glimmer split. Other passes run one session at a time.
     pub fn forward_batch(&self, sess: &mut [&mut Session], tokens: &[u32]) -> Vec<Vec<f32>> {
         let b = tokens.len();
         assert!(b > 0 && sess.len() == b, "one token per session");
-        if b > 1
-            && self.cfg.glimmer
-            && self.ple.is_none()
-            && !self.cfg.bidirectional()
-            && crate::gpu::active().is_none()
-            && sess.iter().all(|s| Self::hybrid_session(s))
-        {
-            return self.glimmer_host_rows(None, sess, tokens);
+        if b > 1 && !self.cfg.bidirectional() && crate::gpu::active().is_none() && sess.iter().all(|s| Self::hybrid_session(s)) {
+            return self.host_rows(None, sess, tokens);
         }
         if b > 8 && self.gpu_decode_on() && crate::gpu::active().is_some() {
             // More rows than a plan's 8: steps of at most 8 rows each, split evenly, in place
@@ -1495,7 +1490,7 @@ impl Model<'_> {
         if self.cfg.glimmer
             && let Some(hy) = self.hybrid()
         {
-            return Some(self.glimmer_host_rows(Some(&hy), sess, tokens));
+            return Some(self.host_rows(Some(&hy), sess, tokens));
         }
         let plan = self.gpu_multi_plan(&[], 8, crate::batch::fast_for(b))?;
         let _timer = crate::prof::start(crate::prof::Cat::Matmul);

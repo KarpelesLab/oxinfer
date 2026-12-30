@@ -3767,6 +3767,62 @@ impl<'a> Model<'a> {
         }
     }
 
+    /// Input rows shared by a prompt and by independent single-token
+    /// sessions. Gemma scales the word embeddings and can project one
+    /// additional input per layer. Glimmer normalizes the stored rows.
+    fn input_rows(&self, tokens: &[u32], mm: &[(usize, &[f32])], x: &mut [f32], width: usize) -> Option<Vec<f32>> {
+        let cfg = &self.cfg;
+        let (h, nl, t) = (cfg.hidden_size, cfg.num_hidden_layers, tokens.len());
+        let eps = cfg.rms_norm_eps as f32;
+        let par = t > 1;
+        self.need_embeddings(tokens);
+        let scale = if cfg.glimmer { 1.0 } else { (h as f32).sqrt() };
+        for_chunks(x, h, par, |ti, row| {
+            self.embed.row(tokens[ti] as usize, row);
+            if scale != 1.0 {
+                row.iter_mut().for_each(|v| *v *= scale);
+            }
+        });
+        // Soft tokens replace placeholder embeddings. The per-layer
+        // embedding table uses the pad token at those positions.
+        for &(i, emb) in mm {
+            debug_assert!(i < t && emb.len() == h);
+            x[i * h..(i + 1) * h].copy_from_slice(emb);
+        }
+        self.embed_in(x);
+        self.ple.as_ref().map(|ple| {
+            let mut tokens = std::borrow::Cow::Borrowed(tokens);
+            for &(i, _) in mm {
+                tokens.to_mut()[i] = 0;
+            }
+            let p = cfg.hidden_size_per_layer_input;
+            let mut proj = vec![0f32; t * nl * p];
+            let unit = crate::stream::enter(&self.stream, 0);
+            // Keep the projection on the same kernels as the layers,
+            // even when the batch needs more than one decode group.
+            for (rows, out) in x.chunks(width * h).zip(proj.chunks_mut(width * nl * p)) {
+                linear(&ple.proj, nl * p, h, rows, rows.len() / h, out);
+            }
+            drop(unit);
+            let s_proj = (h as f32).powf(-0.5);
+            let s_emb = (p as f32).sqrt();
+            let s_out = std::f32::consts::FRAC_1_SQRT_2;
+            for_chunks(&mut proj, nl * p, par, |ti, row| {
+                let mut emb = vec![0f32; nl * p];
+                ple.embed.row(tokens[ti] as usize, &mut emb);
+                for l in 0..nl {
+                    let chunk = &mut row[l * p..(l + 1) * p];
+                    scale_inplace(chunk, s_proj);
+                    rmsnorm_f32w_inplace(chunk, &ple.norm, eps);
+                    for (j, c) in chunk.iter_mut().enumerate() {
+                        *c = (*c + emb[l * p + j] * s_emb) * s_out;
+                    }
+                }
+            });
+            proj
+        })
+    }
+
     /// The main model's input embedding of `tok`, scaled by sqrt(hidden) (as fed to the drafter).
     pub fn embed_scaled(&self, tok: u32) -> Vec<f32> {
         let h = self.cfg.hidden_size;
@@ -4011,60 +4067,15 @@ impl<'a> Model<'a> {
         let start = sess.pos;
         let eps = cfg.rms_norm_eps as f32;
 
-        let par = t > 1;
         let timer = prof::start(Cat::Embed);
-        self.need_embeddings(tokens);
-        // Token embeddings, scaled by sqrt(hidden) (Muse Glimmer: as stored, normed below).
-        let from = back.as_ref().map_or(0, |b| b.0);
-        let mut x = match back {
-            Some((_, x)) => x,
-            None => vec![0f32; t * h],
-        };
-        let scale = if cfg.glimmer { 1.0 } else { (h as f32).sqrt() };
-        let mut ple_tokens: Vec<u32> = tokens.to_vec();
-        if from == 0 {
-            for_chunks(&mut x, h, par, |ti, row| {
-                self.embed.row(tokens[ti] as usize, row);
-                if scale != 1.0 {
-                    row.iter_mut().for_each(|v| *v *= scale);
-                }
-            });
-            // Multimodal soft tokens replace the placeholder embeddings; PLE uses the pad token
-            // there.
-            for &(i, emb) in mm {
-                debug_assert!(i < t && emb.len() == h);
-                x[i * h..(i + 1) * h].copy_from_slice(emb);
-                ple_tokens[i] = 0;
+        let (from, mut x, pli) = match back {
+            Some((from, x)) => (from, x, None),
+            None => {
+                let mut x = vec![0f32; t * h];
+                let pli = self.input_rows(tokens, mm, &mut x, t);
+                (0, x, pli)
             }
-            self.embed_in(&mut x);
-        }
-        let tokens = &ple_tokens[..];
-
-        // Per-layer embeddings: [t, nl, p] (a hybrid model has none).
-        let pli: Option<Vec<f32>> = self.ple.as_ref().filter(|_| from == 0).map(|ple| {
-            let p = cfg.hidden_size_per_layer_input;
-            let mut proj = vec![0f32; t * nl * p];
-            let unit = crate::stream::enter(&self.stream, 0);
-            linear(&ple.proj, nl * p, h, &x, t, &mut proj);
-            drop(unit);
-            let s_proj = (h as f32).powf(-0.5);
-            let s_emb = (p as f32).sqrt();
-            let s_out = std::f32::consts::FRAC_1_SQRT_2;
-            for_chunks(&mut proj, nl * p, par, |ti, row| {
-                let mut emb = vec![0f32; nl * p];
-                ple.embed.row(tokens[ti] as usize, &mut emb);
-                for l in 0..nl {
-                    let chunk = &mut row[l * p..(l + 1) * p];
-                    scale_inplace(chunk, s_proj);
-                    rmsnorm_f32w_inplace(chunk, &ple.norm, eps);
-                    for (j, c) in chunk.iter_mut().enumerate() {
-                        *c = (*c + emb[l * p + j] * s_emb) * s_out;
-                    }
-                }
-            });
-            proj
-        });
-
+        };
         let positions: Vec<usize> = (start..start + t).collect();
         let rope_s = rope_tables(&positions, &self.inv_freq_sliding);
         let rope_f = rope_tables(&positions, &self.inv_freq_full);

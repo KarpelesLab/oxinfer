@@ -556,24 +556,22 @@ impl Model<'_> {
         Some(self.hybrid_finish(hy, sess, tok, &x, want_logits))
     }
 
-    /// Glimmer decode on the CPU, including the CPU layers of a split.
+    /// Gemma and Glimmer decode on the CPU, including the CPU layers of a Glimmer split.
     /// Each projection reads its weights for several sessions at once.
-    /// Up to seven columns keep one-token arithmetic even with BF16
-    /// matrices. Balance wider batches across groups of at most seven.
-    pub(super) fn glimmer_host_rows(&self, hy: Option<&Hybrid>, sess: &mut [&mut Session], tokens: &[u32]) -> Vec<Vec<f32>> {
+    /// Balance the sessions across groups no wider than the decode
+    /// kernels, so each projection keeps the bits of a one-token step.
+    pub(super) fn host_rows(&self, hy: Option<&Hybrid>, sess: &mut [&mut Session], tokens: &[u32]) -> Vec<Vec<f32>> {
         let (b, h) = (tokens.len(), self.cfg.hidden_size);
         let upto = hy.map_or(self.layers.len(), |p| p.from);
         let mut x = vec![0.; b * h];
-        let groups = b.div_ceil(7);
         let hy = {
+            let _wide = crate::kernels::decode_max_scope(b);
+            let groups = b.div_ceil(crate::kernels::decode_max_tokens());
             let _cpu = crate::gpu::cpu_scope(true);
             let _planes = self.act_planes.map(|p| crate::quant::act_planes_scope_at_least(p.0));
             let _gemm = crate::kernels::prompt_gemm_scope(self.prompt_gemm);
-            self.need_embeddings(tokens);
-            for (&tok, row) in tokens.iter().zip(x.chunks_mut(h)) {
-                self.embed.row(tok as usize, row);
-            }
-            self.embed_in(&mut x);
+            let pli = self.input_rows(tokens, &[], &mut x, b.div_ceil(groups));
+            let p = self.cfg.hidden_size_per_layer_input * self.cfg.num_hidden_layers;
             let mut ranges = Vec::with_capacity(groups);
             let mut start = 0;
             for i in 0..groups {
@@ -594,7 +592,7 @@ impl Model<'_> {
                         layer,
                         &mut x[r.start * h..r.end * h],
                         r.len(),
-                        None,
+                        pli.as_ref().map(|inputs| &inputs[r.start * p..r.end * p]),
                         &mut sess[r.clone()],
                         rope,
                         None,
@@ -602,6 +600,11 @@ impl Model<'_> {
                     );
                 }
             }
+            // A solo step ends the layer precision scopes before the
+            // head. In particular, Gemma 4 MoE uses three activation
+            // planes in the layers and only two in the projection.
+            drop(_planes);
+            drop(_gemm);
             let Some(hy) = hy else {
                 crate::kernels::rmsnorm_f32w_rows_inplace(&mut x, h, &self.final_norm, self.cfg.rms_norm_eps as f32);
                 for s in sess {

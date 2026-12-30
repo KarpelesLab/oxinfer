@@ -64,7 +64,22 @@ fn write_safetensors(path: &Path, tensors: &[(String, Vec<usize>, Vec<f32>)]) {
 /// them routed (a top-k of random routers puts tokens on near-ties that rounding flips). In
 /// `dir`/`gemma` (`gemma-moe`), with `layers` in the name past 4.
 pub fn tiny_gemma(dir: &Path, moe: bool, layers: usize) -> PathBuf {
-    let base = if moe { "gemma-moe" } else { "gemma" };
+    gemma(dir, moe, layers, 0)
+}
+
+/// A dense Gemma 4 with E2B's additional per-layer input tables.
+pub fn tiny_gemma_ple(dir: &Path) -> PathBuf {
+    gemma(dir, false, 4, 64)
+}
+
+fn gemma(dir: &Path, moe: bool, layers: usize, ple: usize) -> PathBuf {
+    let base = if moe {
+        "gemma-moe"
+    } else if ple > 0 {
+        "gemma-ple"
+    } else {
+        "gemma"
+    };
     let dir = dir.join(if layers == 4 {
         base.to_string()
     } else {
@@ -81,7 +96,7 @@ pub fn tiny_gemma(dir: &Path, moe: bool, layers: usize) -> PathBuf {
         "model_type": "gemma4_text", "hidden_size": H, "intermediate_size": inter, "num_hidden_layers": types.len(),
         "num_attention_heads": heads, "num_key_value_heads": kv, "num_global_key_value_heads": kv,
         "head_dim": hd, "global_head_dim": ghd, "attention_k_eq_v": true, "vocab_size": GEMMA_VOCAB,
-        "hidden_size_per_layer_input": 0, "sliding_window": 24, "final_logit_softcapping": 30.0,
+        "hidden_size_per_layer_input": ple, "vocab_size_per_layer_input": GEMMA_VOCAB, "sliding_window": 24, "final_logit_softcapping": 30.0,
         "rms_norm_eps": 1e-6, "layer_types": types, "num_kv_shared_layers": 0,
     });
     if moe {
@@ -104,8 +119,23 @@ pub fn tiny_gemma(dir: &Path, moe: bool, layers: usize) -> PathBuf {
         (name, vec![n], v)
     };
     t.push(norm(&mut rnd, "model.norm.weight".into(), H));
+    if ple > 0 {
+        let w = layers * ple;
+        t.push((
+            "model.embed_tokens_per_layer.weight".into(),
+            vec![GEMMA_VOCAB, w],
+            rnd(GEMMA_VOCAB * w, 0.1),
+        ));
+        t.push(("model.per_layer_model_projection.weight".into(), vec![w, H], rnd(w * H, 0.2)));
+        t.push(norm(&mut rnd, "model.per_layer_projection_norm.weight".into(), ple));
+    }
     for (l, ty) in types.iter().enumerate() {
         let p = format!("model.layers.{l}.");
+        if ple > 0 {
+            t.push((format!("{p}per_layer_input_gate.weight"), vec![ple, H], rnd(ple * H, 0.1)));
+            t.push((format!("{p}per_layer_projection.weight"), vec![H, ple], rnd(H * ple, 0.1)));
+            t.push(norm(&mut rnd, format!("{p}post_per_layer_input_norm.weight"), H));
+        }
         let d = if *ty == "sliding_attention" { hd } else { ghd };
         let s_in = (H as f32).powf(-0.5) * 2.0;
         t.push((format!("{p}self_attn.q_proj.weight"), vec![heads * d, H], rnd(heads * d * H, s_in)));
