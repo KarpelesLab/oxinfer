@@ -635,6 +635,11 @@ pub trait UnitGate: Send + Sync {
     fn part_cached(&self, _u: usize, _p: usize) -> bool {
         false
     }
+    /// Keep only (unit, part) pairs that the accelerator may unmap.
+    /// A streamer can check all candidates under one cache lock.
+    fn retain_uncached_parts(&self, parts: &mut Vec<(usize, usize)>) {
+        parts.retain(|&(u, p)| !self.part_cached(u, p));
+    }
     /// The device reads the streamed units (a plan was built over them): the streamer may leave
     /// mapping their pages to it.
     fn device_reads(&self, _on: bool) {}
@@ -686,6 +691,9 @@ impl UnitGate for crate::stream::StreamHook {
     }
     fn part_cached(&self, u: usize, p: usize) -> bool {
         crate::stream::StreamHook::part_cached(self, u, p)
+    }
+    fn retain_uncached_parts(&self, parts: &mut Vec<(usize, usize)>) {
+        crate::stream::StreamHook::retain_uncached_parts(self, parts)
     }
     fn device_reads(&self, on: bool) {
         self.set_device_reads(on)

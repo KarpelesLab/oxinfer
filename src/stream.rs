@@ -484,6 +484,10 @@ struct PartCache {
 }
 
 impl PartCache {
+    fn cached(&self, k: PartId) -> bool {
+        self.entries.contains_key(&k) || self.in_use.contains(&k)
+    }
+
     /// A cache too small for one pass through the routed layers can
     /// miss even an expert used on every token. Give repeated actual
     /// routes a head start, decaying over time. A large cache keeps
@@ -845,9 +849,13 @@ impl StreamHook {
     /// Whether part `p` of the model's unit `i` is in use or in the part cache (else its pages
     /// may be dropped: an accelerator should let go of its mapping).
     pub fn part_cached(&self, i: usize, p: usize) -> bool {
-        let k = (self.base + i, p);
+        self.s.inner.parts.lock().unwrap().cached((self.base + i, p))
+    }
+    /// Filter a batch of accelerator mappings under one cache lock.
+    /// The remaining (unit, part) pairs can be released by the device.
+    pub fn retain_uncached_parts(&self, parts: &mut Vec<(usize, usize)>) {
         let pc = self.s.inner.parts.lock().unwrap();
-        pc.in_use.contains(&k) || pc.entries.contains_key(&k)
+        parts.retain(|&(u, p)| !pc.cached((self.base + u, p)));
     }
     /// Takes out of the part cache the parts the system no longer holds in memory (their first,
     /// middle or last page is gone); returns how many. For an accelerator about to map every
@@ -3217,6 +3225,9 @@ mod tests {
             // the system lets a just-written file's pages go).
             assert_eq!(hook.prune_parts(), 0);
             assert!(hook.part_cached(0, 0) && hook.part_cached(0, 1));
+            let mut check = vec![(0, 2), (0, 0), (0, 1), (0, 2)];
+            hook.retain_uncached_parts(&mut check);
+            assert_eq!(check, [(0, 2), (0, 2)]);
             let before = s.part_cache_usage().0;
             if s.inner.evict_part(0, 1) {
                 assert_eq!(hook.track_parts().len(), 2);

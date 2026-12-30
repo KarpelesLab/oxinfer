@@ -10674,13 +10674,98 @@ type EncodeOps<'e> = dyn Fn(&FastEnc, std::ops::Range<usize>, &[(usize, MOp)]) +
 /// A wrapped span of a part: (start, end, buffer, GPU address of the start).
 type PartSpan = (usize, usize, Id, u64);
 
+type PartMap = std::collections::HashMap<usize, Vec<PartSpan>>;
+
+/// Resolve an entire selection before updating the residency set. A
+/// failed span or address lookup releases all newly wrapped buffers,
+/// including the incomplete expert, leaving previously cached ones alone.
+fn bind_parts(
+    layer: &mut PartMap,
+    ids: &[usize],
+    resident: bool,
+    mut wrap: impl FnMut(usize, &mut Vec<PartSpan>) -> Option<()>,
+    mut bind: impl FnMut(usize, &[PartSpan]) -> Option<()>,
+    mut release: impl FnMut(Id),
+) -> Option<Vec<Id>> {
+    let mut fresh = Vec::new();
+    let mut buffers = Vec::new();
+    let bound = ids.iter().try_for_each(|&e| {
+        let (spans, new) = match layer.entry(e) {
+            std::collections::hash_map::Entry::Occupied(slot) => (slot.into_mut(), false),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                fresh.push(e);
+                let spans = slot.insert(Vec::new());
+                wrap(e, spans)?;
+                (spans, true)
+            }
+        };
+        bind(e, spans)?;
+        if !resident || new {
+            buffers.extend(spans.iter().map(|s| s.2));
+        }
+        Some(())
+    });
+    if bound.is_none() {
+        for e in fresh {
+            for span in layer.remove(&e).unwrap() {
+                release(span.2);
+            }
+        }
+        return None;
+    }
+    Some(buffers)
+}
+
 struct PartWraps {
-    map: std::collections::HashMap<usize, std::collections::HashMap<usize, Vec<PartSpan>>>,
+    map: std::collections::HashMap<usize, PartMap>,
+    candidates: Vec<(usize, usize)>,
     release: (MsgVoid, Sel),
     residency: Option<std::sync::Arc<crate::metal::Residency>>,
 }
 unsafe impl Send for PartWraps {}
 unsafe impl Sync for PartWraps {}
+
+impl PartWraps {
+    /// Before a layer, check its entries except the current selection.
+    /// After a step, check all layers in one batch.
+    fn prune(&mut self, gate: &dyn crate::gpu::decode::UnitGate, current: Option<(usize, &[usize])>) {
+        let ids = &mut self.candidates;
+        ids.clear();
+        if let Some((u, active)) = current {
+            let Some(layer) = self.map.get(&u) else { return };
+            // A tiny cache may contain just this step's selection.
+            if layer.len() <= active.len() && layer.keys().all(|p| active.contains(p)) {
+                return;
+            }
+            ids.extend(layer.keys().map(|&p| (u, p)));
+        } else {
+            for (&u, layer) in &self.map {
+                ids.extend(layer.keys().map(|&p| (u, p)));
+            }
+        }
+        if ids.is_empty() {
+            return;
+        }
+        gate.retain_uncached_parts(ids);
+        let mut dropped = Vec::new();
+        for &(u, p) in ids.iter() {
+            if current.is_some_and(|(_, active)| active.contains(&p)) {
+                continue;
+            }
+            if let Some(v) = self.map.get_mut(&u).and_then(|layer| layer.remove(&p)) {
+                dropped.extend(v.into_iter().map(|b| b.2));
+            }
+        }
+        if let Some(r) = &self.residency
+            && !dropped.is_empty()
+        {
+            r.update(&dropped, false);
+        }
+        for b in dropped {
+            unsafe { (self.release.0)(b, self.release.1) };
+        }
+    }
+}
 
 impl Drop for PartWraps {
     fn drop(&mut self) {
@@ -10972,24 +11057,7 @@ impl MetalPlan<'_> {
         let Some(pw) = g.as_mut().and_then(|b| b.downcast_mut::<PartWraps>()) else {
             return;
         };
-        let mut dropped: Vec<Id> = Vec::new();
-        for (&u, layer) in pw.map.iter_mut() {
-            layer.retain(|&p, v| {
-                let keep = gate.part_cached(u, p);
-                if !keep {
-                    dropped.extend(v.iter().map(|b| b.2));
-                }
-                keep
-            });
-        }
-        if let Some(r) = &self.be.residency
-            && !dropped.is_empty()
-        {
-            r.update(&dropped, false);
-        }
-        for b in dropped {
-            unsafe { (self.f.void)(b, self.f.s_release) };
-        }
+        pw.prune(gate, None);
     }
 
     /// Wraps the experts `ids` of `x` (or finds their wraps kept from earlier steps), writes
@@ -11001,67 +11069,51 @@ impl MetalPlan<'_> {
         if g.as_ref().is_none_or(|b| !b.is::<PartWraps>()) {
             *g = Some(Box::new(PartWraps {
                 map: Default::default(),
+                candidates: Vec::new(),
                 release: (self.f.void, self.f.s_release),
                 residency: self.be.residency.clone(),
             }));
         }
         let pw = g.as_mut().unwrap().downcast_mut::<PartWraps>().unwrap();
+        pw.prune(gate, Some((x.unit, ids)));
         let resid = self.be.residency.as_ref();
-        let layer = pw.map.entry(x.unit).or_default();
-        // Parts of this unit the streamer let go of (their pages may be dropped once unwired).
-        let gone: Vec<usize> = layer
-            .keys()
-            .copied()
-            .filter(|&p| !ids.contains(&p) && !gate.part_cached(x.unit, p))
-            .collect();
-        let mut dropped: Vec<Id> = Vec::new();
-        for p in gone {
-            dropped.extend(layer.remove(&p).unwrap().iter().map(|b| b.2));
-        }
-        if let Some(r) = resid
-            && !dropped.is_empty()
-        {
-            r.update(&dropped, false);
-        }
-        for b in dropped {
-            unsafe { (self.f.void)(b, self.f.s_release) };
-        }
-        let mut res = Vec::new();
-        let mut added = Vec::new();
-        for &e in ids {
-            if let std::collections::hash_map::Entry::Vacant(slot) = layer.entry(e) {
-                let mut v = Vec::new();
+        let mut buffers = bind_parts(
+            pw.map.entry(x.unit).or_default(),
+            ids,
+            resid.is_some(),
+            |e, v| {
                 for (a, l) in gate.part_spans(x.unit, e) {
                     let (id, off) = self.be.wrap_raw(a as *const u8, l)?;
                     v.push((a, a + l, id, self.be.buffer_gpu_address(id) + off as u64));
-                    added.push(id);
                 }
-                slot.insert(v);
-            }
-            let v = &layer[&e];
-            res.extend(v.iter().map(|b| b.2));
-            let at = |a: usize| -> Option<u64> {
-                let b = v.iter().find(|b| a >= b.0 && a < b.1)?;
-                Some(b.3 + (a - b.0) as u64)
-            };
-            for (j, &tab) in x.tabs.iter().enumerate() {
-                if tab.is_null() || (j == 1 && tab == x.tabs[0]) {
-                    continue;
+                Some(())
+            },
+            |e, v| {
+                let at = |a: usize| -> Option<u64> {
+                    let b = v.iter().find(|b| a >= b.0 && a < b.1)?;
+                    Some(b.3 + (a - b.0) as u64)
+                };
+                for (j, &tab) in x.tabs.iter().enumerate() {
+                    if tab.is_null() || (j == 1 && tab == x.tabs[0]) {
+                        continue;
+                    }
+                    let r = x.addrs[e][j];
+                    let d = at(r[0])?;
+                    let entry = [d, if r[1] != 0 { at(r[1])? } else { d }, if r[2] != 0 { at(r[2])? } else { d }, 0];
+                    unsafe { std::ptr::copy_nonoverlapping(entry.as_ptr(), (self.f.contents(tab) as *mut u64).add(4 * e), 4) };
                 }
-                let r = x.addrs[e][j];
-                let d = at(r[0])?;
-                let entry = [d, if r[1] != 0 { at(r[1])? } else { d }, if r[2] != 0 { at(r[2])? } else { d }, 0];
-                unsafe { std::ptr::copy_nonoverlapping(entry.as_ptr(), (self.f.contents(tab) as *mut u64).add(4 * e), 4) };
-            }
+                Some(())
+            },
+            |id| unsafe { (self.f.void)(id, self.f.s_release) },
+        )?;
+        // Resident wraps only need registering when they are new.
+        if let Some(r) = resid
+            && !buffers.is_empty()
+        {
+            r.update(&buffers, true);
+            buffers.clear();
         }
-        // With a residency set the kept wraps stay resident there (no per-submission residency).
-        if let Some(r) = resid {
-            if !added.is_empty() {
-                r.update(&added, true);
-            }
-            res.clear();
-        }
-        Some(res)
+        Some(buffers)
     }
 }
 
@@ -13052,6 +13104,58 @@ mod tests {
     use super::*;
     use crate::ggml::GgufMatrix;
     use crate::quant::{PageVec, Q4Matrix, QBuf, QMatrix};
+
+    #[test]
+    fn streamed_parts_rollback_unfinished_selections() {
+        // Use opaque identifiers. No Metal allocation or release is
+        // needed to exercise either failure after partial progress.
+        let span = |n: usize| (n, n + 1, std::ptr::without_provenance_mut(n), n as u64);
+        let mut layer = PartMap::from([(0, vec![span(1)])]);
+        for fail_during_wrap in [true, false] {
+            let mut released = Vec::new();
+            let result = bind_parts(
+                &mut layer,
+                &[0, 1, 2],
+                true,
+                |e, v| {
+                    assert_ne!(e, 0);
+                    v.push(span(2 * e));
+                    if fail_during_wrap && e == 2 {
+                        return None;
+                    }
+                    v.push(span(2 * e + 1));
+                    Some(())
+                },
+                |e, _| (fail_during_wrap || e != 2).then_some(()),
+                |id| released.push(id.addr()),
+            );
+            assert!(result.is_none());
+            assert_eq!(layer, PartMap::from([(0, vec![span(1)])]));
+            assert_eq!(released, if fail_during_wrap { vec![2, 3, 4] } else { vec![2, 3, 4, 5] });
+        }
+        // A retry needs only the new buffers in a residency set.
+        // Without a set, every selected buffer goes on the encoder.
+        let mut run = |resident| {
+            bind_parts(
+                &mut layer,
+                &[0, 1, 2],
+                resident,
+                |e, v| {
+                    v.push(span(e + 1));
+                    Some(())
+                },
+                |_, _| Some(()),
+                |_| panic!("no release on success"),
+            )
+            .unwrap()
+            .iter()
+            .map(|p| p.addr())
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(run(true), [2, 3]);
+        assert!(run(true).is_empty());
+        assert_eq!(run(false), [1, 2, 3]);
+    }
 
     /// A value on a boundary between two E2M1 codes for most block scales: an odd number of
     /// quarters of a power of two near `mag`.
