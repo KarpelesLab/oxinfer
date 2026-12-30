@@ -526,6 +526,12 @@ which are nearly all of a step's time:
   expert phase from 50.2 to 31.7 ms per layer and chunk, and the prompt from
   2844 to 4082 tok/s. The hidden rows, selections and logits matched bit for
   bit, including on chunks of 19 and 257 tokens.
+- **The squared ReLU.** Before applying the smooth clamp the host
+  collects positive values' offsets in groups of 256. Only these values
+  need a hyperbolic tangent. On the same GB10 fixture the expert phase fell
+  from 31.7 to 27.2 ms per layer and chunk. With this change and the NEON
+  indexer selection, 8192 tokens went from 4151 to 4802 tok/s (medians of
+  three runs). Hidden rows, selections and logits remained byte-identical.
 - **The experts' pages are locked in memory** before the device first reads them, a matrix
   at its first use (`mlock2` with `MLOCK_ONFAULT` and a read of every page; plain `mlock`
   cost 0.5 ms more a matrix). They are pages of the mapped file, which the system takes back

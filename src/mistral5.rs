@@ -1759,9 +1759,30 @@ impl SendSel {
 /// smoothly at `clamp`.
 fn act(x: &mut [f32], clamp: f32) {
     let inv = 1.0 / clamp;
-    for v in x.iter_mut() {
-        let r = clamp * (v.max(0.0) * inv).tanh();
-        *v = r * r;
+    if !clamp.is_finite() || !inv.is_finite() {
+        for v in x {
+            let r = clamp * (v.max(0.0) * inv).tanh();
+            *v = r * r;
+        }
+        return;
+    }
+    // Only positive values need tanh. Collect their offsets in small
+    // groups so mixed signs do not put an unpredictable branch before
+    // every call. Keep the same operations on every positive value.
+    let mut indices = [0u8; 256];
+    for group in x.chunks_mut(indices.len()) {
+        let mut n = 0;
+        for (i, v) in group.iter_mut().enumerate() {
+            indices[n] = i as u8;
+            let positive = *v > 0.0;
+            *v = if positive { *v } else { 0.0 };
+            n += positive as usize;
+        }
+        for &i in &indices[..n] {
+            let v = &mut group[i as usize];
+            let r = clamp * (*v * inv).tanh();
+            *v = r * r;
+        }
     }
 }
 
@@ -4410,6 +4431,26 @@ pub mod tiny;
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn activation_matches_clamped_relu() {
+        let special = [-0.0, 0.0, -1.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, f32::from_bits(1)];
+        let mut input: Vec<_> = (0..256).map(|x| (x + 1) as f32 / 17.0).collect();
+        input.extend((0..256).map(|_| -1.0));
+        input.extend(special.into_iter().cycle().take(265));
+        for clamp in [16.0, 3.7, -0.125, 0.0, f32::INFINITY, f32::from_bits(1)] {
+            let mut got = input.clone();
+            act(&mut got, clamp);
+            for (&x, y) in input.iter().zip(got) {
+                let v = clamp * (x.max(0.0) * (1.0 / clamp)).tanh();
+                let want = v * v;
+                assert!(
+                    want.to_bits() == y.to_bits() || (want.is_nan() && y.is_nan()),
+                    "x={x}, clamp={clamp}: {want} vs {y}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn prelock_checks_the_remaining_experts_between_groups() {
