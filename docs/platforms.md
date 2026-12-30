@@ -1121,6 +1121,19 @@ video, audio and matrix-unit kernels: every family's, compiled together for the 
 above), Inkling-2's 4.4 s, and a model of seven formats compiles seven libraries one
 after the other (4.2 s of Qwen4's 8.5).
 
+By default, each format library loads on first use. For a mixed GGUF,
+`OXINFER_METAL_PRECOMPILE=4` lets the backend load up to four format
+libraries concurrently when the model opens. Each worker checks the
+same kernel cache and compiles the same source as on-demand loading.
+The limit also respects the available CPUs and allows one GiB of
+reported memory headroom per worker. Concurrent model opens share the
+result for each format. Only one warmup runs at a time.
+
+Use `OXINFER_METAL_TRACE=1` to see which libraries the backend reads
+and which it compiles. A GGUF may contain formats the model will never
+use for decoding, so precompiling can add work. Values below two and
+`OXINFER_METAL_LIBRARIES=one` leave the regular loading policy in place.
+
 ### Threads a threadgroup
 
 A Metal kernel is dispatched with a number of threads a threadgroup, and a pipeline takes at
@@ -1469,6 +1482,7 @@ For reproducing on one Mac what another would do. None changes a default.
 | `OXINFER_METAL_THREADS_LOG=1` | prints each kernel's name, the threads a threadgroup it is dispatched with and its pipeline's limit, once per pair |
 | `OXINFER_METAL_THREADS_STRICT=1` / `list` | a dispatch above its pipeline's limit panics instead of taking the GPU out of use (the tests' way of finding one), or (`list`) is printed once and dispatched as asked: for listing what a model would meet under `OXINFER_METAL_MAX_THREADS` on a GPU that takes more, never on the device with the lower limit itself |
 | `OXINFER_METAL_TUNE=m3` / `m5` | the kernels of that class of GPU |
+| `OXINFER_METAL_PRECOMPILE=N` | Load up to N format libraries concurrently when opening a mixed GGUF (2 to 4 workers, off by default) |
 | `OXINFER_METAL_LIBRARIES=one` | one library for every kernel of the backend, as before December 19, instead of a library a weight format ([Compiling less](#compiling-less-the-first-start-of-a-build)) |
 | `OXINFER_METAL_SALT=text` | a comment at the end of every kernel source, so that no cache (macOS's or oxinfer's) has the libraries: for timing a first start |
 | `OXINFER_KERNEL_CACHE=0` / `DIR` | the compiled kernel libraries are not kept (every start compiles them, or finds them in macOS's own cache), or are kept in `DIR` instead of `~/.cache/oxinfer/kernels` ([A start that takes 13 s more on a Mac](#a-start-that-takes-13-s-more-on-a-mac)) |

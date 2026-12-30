@@ -55,6 +55,8 @@ mod dit;
 pub(crate) mod ds4;
 #[path = "metal_ds41.rs"]
 pub(crate) mod ds41;
+#[path = "metal_formats.rs"]
+mod formats;
 #[path = "metal_guard.rs"]
 pub(crate) mod guard;
 #[path = "metal_inkling.rs"]
@@ -2934,7 +2936,7 @@ pub struct MetalBackend {
     /// of its kernels are compiled from it ([`guard::kernel_pipeline`]).
     main_src: (String, bool),
     /// The formats' libraries compiled or read so far, by format name (0: it failed).
-    fmt_libs: Mutex<std::collections::HashMap<&'static str, usize>>,
+    fmt_libs: formats::Libraries,
     named: Mutex<std::collections::HashMap<String, Id>>,
     /// Expert weight spans wrapped by decode plans, shared by the plans of one model (a model's
     /// single- and multi-token plans would otherwise each wire every expert: 78 GB twice for
@@ -3323,7 +3325,7 @@ impl MetalBackend {
             sels,
             lib,
             fmt_src,
-            fmt_libs: Mutex::new(std::collections::HashMap::new()),
+            fmt_libs: formats::Libraries::new(decode::kernel_formats().chain([decode::NVFP4_ACT])),
             named: Mutex::new(std::collections::HashMap::new()),
             shared_wraps: Mutex::new(std::collections::HashMap::new()),
             tiled: Mutex::new(std::collections::HashMap::new()),
@@ -3373,14 +3375,19 @@ impl MetalBackend {
     /// a kernel of the format is asked for. A format's library is always the same source
     /// whatever the model, so it is the same code for every model with that format.
     fn format_library(&self, kernel: &str) -> Option<Id> {
-        let (head, metal4) = self.fmt_src.as_ref()?;
+        self.fmt_src.as_ref()?;
         let format = decode::format_of_kernel(kernel)?;
-        let mut libs = self.fmt_libs.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(&l) = libs.get(format) {
-            return (l != 0).then_some(l as Id);
-        }
+        self.fmt_libs.get(format, |name| self.load_format(name)).map(|lib| lib as Id)
+    }
+
+    /// Both precompilation and on-demand use build exactly the same source.
+    fn load_format(&self, format: &str) -> usize {
+        let Some((head, metal4)) = self.fmt_src.as_ref() else { return 0 };
         let t = Instant::now();
-        let src = format!("{head}{}", decode::format_kernels_src(format)?);
+        let Some(kernels) = decode::format_kernels_src(format) else {
+            return 0;
+        };
+        let src = format!("{head}{kernels}");
         let lib = match libcache::library(&self.o, self.device, &src, *metal4) {
             Ok(l) => l,
             Err(e) => {
@@ -3397,8 +3404,7 @@ impl MetalBackend {
                 t.elapsed().as_secs_f64() * 1e3
             );
         }
-        libs.insert(format, lib as usize);
-        (!lib.is_null()).then_some(lib)
+        lib as usize
     }
 
     /// The pipeline of kernel `name` in the library, or in its weight format's (made once,
@@ -4785,6 +4791,29 @@ impl Backend for MetalBackend {
         big && n_out.is_multiple_of(TILE) && n_in.is_multiple_of(32)
     }
 
+    fn prepare_gguf(&self, kinds: &mut dyn Iterator<Item = u32>) {
+        let requested = std::env::var("OXINFER_METAL_PRECOMPILE")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        if requested < 2 || self.fmt_src.is_none() {
+            return;
+        }
+        // Avoid multiplying compiler jobs when several models open together.
+        // On-demand loads can always continue through their individual cells.
+        static WARMUP: Mutex<()> = Mutex::new(());
+        let Ok(_guard) = WARMUP.try_lock() else { return };
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let headroom = crate::platform::free_memory()
+            .map(|free| free.saturating_sub(crate::platform::memory_reserve()))
+            .into_iter()
+            .chain(crate::platform::memory_headroom())
+            .min();
+        let limit = formats::workers(requested, cpus, headroom);
+        let names = kinds.filter_map(GgmlType::from_id).map(GgmlType::name);
+        self.fmt_libs.prepare(names, limit, |name| self.load_format(name));
+    }
+
     fn upload(&self, w: &WeightRef, _n_out: usize, _n_in: usize) -> Option<DeviceWeight> {
         let release: (MsgVoid, Sel) = (self.o.msg_send(), self.sels.release);
         let mw = match w {
@@ -5896,6 +5925,13 @@ mod tests {
         let strays: Vec<&String> = main.iter().filter(|n| decode::format_of_kernel(n).is_some()).collect();
         assert!(strays.is_empty(), "matvec kernels in the library of every start: {strays:?}");
         assert!(main.iter().any(|n| n == "dec_rms_norm") && main.iter().any(|n| n == "gemm_bf"));
+        // The warmed libraries must be the same ones normal dispatch
+        // finds. The loop below checks every function in both of them.
+        b.fmt_libs.prepare(["Q4_K", "Q6_K"].into_iter(), 2, |name| b.load_format(name));
+        for format in ["Q4_K", "Q6_K"] {
+            let warmed = b.fmt_libs.get(format, |_| panic!("missing precompiled {format}")).unwrap();
+            assert_eq!(b.format_library(&format!("mv_{format}_2_4")), Some(warmed as Id));
+        }
         let mut total = 0;
         for format in decode::kernel_formats() {
             let lib = b

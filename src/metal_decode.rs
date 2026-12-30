@@ -1144,7 +1144,7 @@ const FV_SRC: &str = include_str!("metal_fastv.metal");
 /// a library of its own like a weight format's ([`format_kernels_src`] of [`NVFP4_ACT`]): only
 /// a model with such MLPs compiles it.
 const NVFP4_ACT_SRC: &str = include_str!("metal_nvfp4_act.metal");
-const NVFP4_ACT: &str = "NVFP4ACT";
+pub(super) const NVFP4_ACT: &str = "NVFP4ACT";
 /// Whether plans take [`crate::gpu::decode::Ew::Nvfp4Act`]. On: the kernel is the CPU's
 /// function bit for bit (`dec_nvfp4_act_is_the_definition`). `OXINFER_METAL_NVFP4_ACT=0`
 /// declines a plan with the op, and the model's passes are then the host's.
