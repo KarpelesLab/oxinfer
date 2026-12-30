@@ -63,6 +63,39 @@ fn mlx_canonical(n: &str) -> String {
     n.to_string()
 }
 
+/// Unpack MLX affine bytes straight into a matrix's BF16 storage. Large
+/// projections (especially the output head) split into independent groups
+/// of rows with no intermediate float matrix or per-row allocation.
+fn mlx8_bf16(w: &[u8], scales: &[u16], biases: &[u16], group: usize, out: &mut [u16]) {
+    assert_eq!(out.len(), w.len());
+    assert_eq!(out.len(), scales.len() * group);
+    assert_eq!(biases.len(), scales.len());
+    let groups_per_job = (128 * 1024 / group).max(1);
+    let fill = |first: usize, dst: &mut [u16]| {
+        for (g, y) in dst.chunks_exact_mut(group).enumerate() {
+            let index = first + g;
+            let s = crate::kernels::bf16_to_f32(scales[index]);
+            let b = crate::kernels::bf16_to_f32(biases[index]);
+            let src = &w[index * group..(index + 1) * group];
+            for (v, &q) in y.iter_mut().zip(src) {
+                *v = half::bf16::from_f32(q as f32 * s + b).to_bits();
+            }
+        }
+    };
+    if scales.len() <= groups_per_job {
+        return fill(0, out);
+    }
+    let p = out.as_mut_ptr() as usize;
+    pool::run(scales.len().div_ceil(groups_per_job), &|i| {
+        let first = i * groups_per_job;
+        let n = groups_per_job.min(scales.len() - first) * group;
+        // SAFETY: the input lengths were checked above. Each job owns
+        // disjoint complete groups and all finish before the borrow ends.
+        let dst = unsafe { std::slice::from_raw_parts_mut((p as *mut u16).add(first * group), n) };
+        fill(first, dst);
+    });
+}
+
 /// Repack MLX's consecutive 5-bit codes into ggml's high-bit plane
 /// followed by paired nibbles (values j and j+16 in byte j).
 fn mlx_q5_blocks(w: &[u8], s: &[u16], b: &[u16], half: [bool; 2], per_group: usize, out: &mut [u8]) {
@@ -1670,21 +1703,26 @@ impl ModelFiles {
                 self.bytes_cow(&format!("{base}.scales"))?,
                 self.bytes_cow(&format!("{base}.biases"))?,
             );
-            let (w, s, b) = (words::<u32>(&w), words::<u16>(&s), words::<u16>(&b));
-            let (wpr, gpr) = (cols * m.bits / 32, cols / m.group);
+            let (s, b) = (words::<u16>(&s), words::<u16>(&b));
             let mut out = PageVec::<u16>::zeroed(rows * cols);
-            let mut row = vec![0f32; cols];
-            for r in 0..rows {
-                crate::quant::mlx_dequant_row(
-                    &w[r * wpr..(r + 1) * wpr],
-                    &s[r * gpr..(r + 1) * gpr],
-                    &b[r * gpr..(r + 1) * gpr],
-                    m.bits,
-                    m.group,
-                    &mut row,
-                );
-                for (o, &v) in out[r * cols..(r + 1) * cols].iter_mut().zip(&row) {
-                    *o = half::bf16::from_f32(v).to_bits();
+            if m.bits == 8 {
+                mlx8_bf16(&w, &s, &b, m.group, &mut out);
+            } else {
+                let w = words::<u32>(&w);
+                let (wpr, gpr) = (cols * m.bits / 32, cols / m.group);
+                let mut row = vec![0f32; cols];
+                for r in 0..rows {
+                    crate::quant::mlx_dequant_row(
+                        &w[r * wpr..(r + 1) * wpr],
+                        &s[r * gpr..(r + 1) * gpr],
+                        &b[r * gpr..(r + 1) * gpr],
+                        m.bits,
+                        m.group,
+                        &mut row,
+                    );
+                    for (o, &v) in out[r * cols..(r + 1) * cols].iter_mut().zip(&row) {
+                        *o = half::bf16::from_f32(v).to_bits();
+                    }
                 }
             }
             cache.insert(name.to_string(), out);
@@ -2478,6 +2516,28 @@ mod tests {
             out.extend(d.iter().flat_map(|v| v.to_le_bytes()));
         }
         std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn mlx8_direct_bf16_matches_reference_on_partial_jobs() {
+        for (groups, group) in [(7, 32), (2048, 64), (4103, 96)] {
+            let n = groups * group;
+            let w: Vec<_> = (0..n).map(|i| (i * 57) as u8).collect();
+            let codes: Vec<_> = w.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).collect();
+            let words = |seed| {
+                (0..groups)
+                    .map(|i| half::bf16::from_f32((i as f32 - seed) * 0.003).to_bits())
+                    .collect::<Vec<_>>()
+            };
+            let (s, b) = (words(1327.), words(4.));
+            let mut y = vec![0; n];
+            mlx8_bf16(&w, &s, &b, group, &mut y);
+            let mut reference = vec![0.; n];
+            crate::quant::mlx_dequant_row(&codes, &s, &b, 8, group, &mut reference);
+            for (&v, x) in y.iter().zip(reference) {
+                assert_eq!(v, half::bf16::from_f32(x).to_bits());
+            }
+        }
     }
 
     #[test]

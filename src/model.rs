@@ -7,7 +7,7 @@ use crate::ggml::{GgmlType, GgufMatrix};
 use crate::kernels::*;
 use crate::prof::{self, Cat};
 use crate::quant::{Q4Matrix, QKind, QMatrix, quantize_bf16, quantize_q4};
-use crate::safetensors::{ModelFiles, Stored};
+use crate::safetensors::{ModelFiles, Stored, TablePart};
 use anyhow::{Context, Result, bail};
 
 #[path = "model_gpu.rs"]
@@ -135,9 +135,50 @@ impl<'a> Table<'a> {
                 vec![span(&m.data[r / 4 * gb..(r / 4 + 1) * gb])]
             }
             Table::Gguf(m) => vec![span(m.row(r))],
-            Table::Host { .. } | Table::Mlx { .. } | Table::Lamq(_) => Vec::new(),
+            Table::Mlx { parts, q } => {
+                let group_bytes = cols / q.group * 2;
+                let mut spans = Vec::with_capacity(3);
+                for (part, bytes) in parts.iter().zip([cols * q.bits / 8, group_bytes, group_bytes]) {
+                    if let TablePart::Mem(b) = part {
+                        spans.push(span(&b[r * bytes..(r + 1) * bytes]));
+                    }
+                }
+                spans
+            }
+            Table::Host { .. } | Table::Lamq(_) => Vec::new(),
             Table::Folded(t, _) | Table::Adapted(t, _) => t.row_ranges(r, cols),
         }
+    }
+
+    /// A row of the common in-memory MLX lookup tables. Access scales
+    /// and codes as bytes so even unaligned shards need no temporary copy.
+    fn mlx_row(parts: &[TablePart<'_>; 3], q: crate::safetensors::MlxQuant, r: usize, out: &mut [f32]) -> bool {
+        let [TablePart::Mem(w), TablePart::Mem(scales), TablePart::Mem(biases)] = parts else {
+            return false;
+        };
+        if q.bits != 8 && !(q.bits == 4 && q.group.is_multiple_of(2)) {
+            return false;
+        }
+        let n = out.len();
+        let bytes = q.group * q.bits / 8;
+        let base = r * (n / q.group);
+        let scale = |d: &[u8], g: usize| bf16_to_f32(u16::from_le_bytes([d[g * 2], d[g * 2 + 1]]));
+        for (i, dst) in out.chunks_exact_mut(q.group).enumerate() {
+            let g = base + i;
+            let (s, b) = (scale(scales, g), scale(biases, g));
+            let codes = &w[g * bytes..(g + 1) * bytes];
+            if q.bits == 8 {
+                for (x, &c) in dst.iter_mut().zip(codes) {
+                    *x = s * c as f32 + b;
+                }
+            } else {
+                for (pair, &c) in dst.as_chunks_mut::<2>().0.iter_mut().zip(codes) {
+                    pair[0] = s * (c & 15) as f32 + b;
+                    pair[1] = s * (c >> 4) as f32 + b;
+                }
+            }
+        }
+        true
     }
 
     /// Row `r` (of length `out.len()`) as f32.
@@ -162,6 +203,9 @@ impl<'a> Table<'a> {
             Table::Gguf(m) => m.dequantize_rows(r, r + 1, out),
             Table::Lamq(t) => t.row(r, out),
             Table::Mlx { parts, q } => {
+                if Self::mlx_row(parts, *q, r, out) {
+                    return;
+                }
                 let (wb, gb) = (n * q.bits / 8, n / q.group * 2);
                 let mut w = vec![0u32; wb / 4];
                 let mut sb = vec![0u16; gb / 2];
@@ -5140,6 +5184,50 @@ impl SendPtr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mlx_mapped_rows_match_word_decoder_and_report_all_spans() {
+        use crate::safetensors::MlxQuant;
+        let n = 256;
+        for (bits, group) in [(4, 64), (8, 32), (5, 128), (4, 1)] {
+            let stride = n * bits / 8;
+            let groups = n / group;
+            let codes: Vec<_> = (0..1 + stride * 3).map(|i| (i * 113 + 42) as u8).collect();
+            let encode = |seed| {
+                let v: Vec<_> = (0..groups * 3)
+                    .map(|i| half::bf16::from_f32((i as f32 - seed) * 0.007).to_bits())
+                    .collect();
+                let bytes: Vec<_> = std::iter::once(0).chain(v.iter().flat_map(|x| x.to_le_bytes())).collect();
+                (bytes, v)
+            };
+            let (s, scales) = encode(4.0);
+            let (b, biases) = encode(27.0);
+            let q = MlxQuant { bits, group };
+            let table = Table::Mlx {
+                parts: [&codes, &s, &b].map(|v| TablePart::Mem(&v[1..])),
+                q,
+            };
+            for r in [2, 0, 1] {
+                let ranges = table.row_ranges(r, n);
+                for ((ptr, len), (data, bytes)) in ranges.iter().zip([(&codes, stride), (&s, groups * 2), (&b, groups * 2)]) {
+                    assert_eq!((*ptr, *len), (data[1 + r * bytes..].as_ptr() as usize, bytes));
+                }
+                assert_eq!(ranges.len(), 3);
+                let w: Vec<_> = codes[1 + r * stride..][..stride]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u32::from_le_bytes)
+                    .collect();
+                let mut expected = vec![0.; n];
+                crate::quant::mlx_dequant_row(&w, &scales[r * groups..], &biases[r * groups..], bits, group, &mut expected);
+                let mut got = vec![f32::NAN; n];
+                table.row(r, &mut got);
+                assert_eq!(got, expected);
+            }
+        }
+    }
 
     /// Both sides of the parallel threshold, with an incomplete final
     /// job. Check every code and scale against the checkpoint's layout.
