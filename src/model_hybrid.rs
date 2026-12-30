@@ -332,6 +332,7 @@ impl Model<'_> {
             upto: nl,
             beside: room.margin + head,
             resident: &resident,
+            release: &|upto| self.hybrid_release(upto),
             head: true,
         };
         // (The host layers' weights the room's probes sent up, freed before the build looks at
@@ -341,15 +342,7 @@ impl Model<'_> {
         let built = hybrid_build(&counted, from, hybrid_last(nl, None), Some(fit), |from| {
             match self.hybrid_plans(be, from, room.card) {
                 // (A prompt plan without room: more layers to the host, as for the steps.)
-                (plans @ (Some((_, None, _)) | None), Some(short)) => {
-                    // Drop the partial plan and the weights the retry will
-                    // give back to the host before it rereads free memory.
-                    // Counting those weights as still held can make a
-                    // one-layer shortfall cost nearly the entire suffix.
-                    drop(plans);
-                    self.hybrid_release(crate::gpu::decode::hybrid_shrink(&counted, from, short));
-                    Build::Short(short)
-                }
+                (Some((_, None, _)) | None, Some(short)) => Build::Short(short),
                 (None, None) => Build::Never,
                 (Some(p), _) => Build::Plans(p),
             }
@@ -421,6 +414,7 @@ impl Model<'_> {
             upto: cur.from,
             beside,
             resident: &resident,
+            release: &|upto| self.hybrid_release(upto),
             head: false,
         };
         let built = hybrid_build(&layer, from, hybrid_last(nl, Some(cur.from)), Some(fit), |from| {

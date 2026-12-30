@@ -3355,13 +3355,15 @@ pub(crate) fn hybrid_kv_need(planned: u64, held: u64) -> u64 {
 
 /// How [`hybrid_build`] looks at the card's free memory again: the first of the layers
 /// before `upto` whose counted bytes the free memory holds besides `beside` bytes
-/// ([`hybrid_from`]), less what the device holds of them already (`resident`: per layer and
-/// the head's, [`hybrid_less`]; the head's counted in `beside` when `head`).
+/// ([`hybrid_from`]). `resident` gives the device copies of the layers and the
+/// head (counted in `beside` when `head`). Only copies before `upto` can be
+/// released. A split that grows must keep all the old split's device layers.
 pub(crate) struct HybridFit<'a> {
     pub be: &'a dyn crate::gpu::Backend,
     pub upto: usize,
     pub beside: u64,
     pub resident: &'a dyn Fn() -> (Vec<u64>, u64),
+    pub release: &'a dyn Fn(usize),
     pub head: bool,
 }
 
@@ -3370,7 +3372,11 @@ impl HybridFit<'_> {
         let free = self.be.device_memory().map_or(0, |(f, _)| f);
         let (r, h) = (self.resident)();
         let credit = if self.head { h } else { 0 };
-        hybrid_from(&hybrid_less(layer, &r), self.upto, (free + credit).saturating_sub(self.beside))
+        // Count every eligible copy in the budget. Deducting a copy
+        // only from its own layer ignores the room it gives back when
+        // the retry moves that layer to the host.
+        let held = r.iter().take(self.upto).sum::<u64>();
+        hybrid_from(layer, self.upto, (free + credit + held).saturating_sub(self.beside))
     }
 }
 
@@ -3402,6 +3408,11 @@ pub(crate) fn hybrid_build<P>(
                 release_uploads();
                 let (shrunk, fits) = (hybrid_shrink(layer, from, short), fits());
                 let next = shrunk.max(fits);
+                // The partial plans have dropped. Make the credited room
+                // available to the next build, leaving any active split intact.
+                if let Some(f) = &fit {
+                    (f.release)(next.min(f.upto));
+                }
                 if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
                     eprintln!(
                         "[hybrid plans from layer {from}: {} MB short (layers from {shrunk}), the free memory now layers from {fits}: layers {from}..{next} to the host]",
@@ -3803,6 +3814,84 @@ mod hybrid_tests {
             hybrid_build(&layer, 2, hybrid_last(16, Some(5)), None, short),
             Split::NoRoom
         ));
+    }
+
+    #[test]
+    fn retry_reclaims_failed_uploads_before_the_next_plan() {
+        use crate::gpu::{Backend, DeviceWeight, Job, WeightRef};
+        use std::cell::Cell;
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+        struct Card(AtomicU64);
+        impl Backend for Card {
+            fn name(&self) -> &str {
+                "test"
+            }
+            fn wants(&self, _: usize, _: usize, _: usize) -> bool {
+                false
+            }
+            fn upload(&self, _: &WeightRef, _: usize, _: usize) -> Option<DeviceWeight> {
+                None
+            }
+            fn matmul(&self, _: &[f32], _: usize, _: usize, _: &mut [Job]) -> bool {
+                false
+            }
+            fn device_memory(&self) -> Option<(u64, u64)> {
+                Some((self.0.load(Relaxed), 15838))
+            }
+        }
+
+        // MiB, like a Glimmer 30B split on a 16 GB card. After uploading
+        // the head and 45 layers, a prompt allocation lacks just 7 MiB.
+        // Credit only for the KV budget of the layers kept would move 40
+        // layers off the card. Giving back one frees the 260 MiB it held.
+        let card = Card(AtomicU64::new(13526));
+        let first = Cell::new(52);
+        let fit = HybridFit {
+            be: &card,
+            upto: 52,
+            beside: 835 + 721,
+            head: true,
+            resident: &|| {
+                let mut r = vec![0; 52];
+                r[first.get()..].fill(260);
+                (r, if first.get() == 52 { 0 } else { 721 })
+            },
+            release: &|upto| {
+                let old = first.replace(upto);
+                card.0.fetch_add((upto - old) as u64 * 260, Relaxed);
+            },
+        };
+        let result = hybrid_build(&[266; 52], 7, hybrid_last(52, None), Some(fit), |from| {
+            if from == 7 {
+                first.set(from);
+                card.0.store(868, Relaxed);
+                Build::Short(7)
+            } else {
+                assert_eq!(card.0.load(Relaxed), 1128);
+                Build::Plans(())
+            }
+        });
+        assert!(matches!(result, Split::Built((8, ()))));
+
+        // A running split keeps layers 8..16. Even a failed growth
+        // attempt must neither credit nor release those copies.
+        card.0.store(300, Relaxed);
+        let released = Cell::new(0);
+        let fit = HybridFit {
+            be: &card,
+            upto: 8,
+            beside: 0,
+            head: false,
+            resident: &|| ([vec![0; 8], vec![100; 8]].concat(), 721),
+            release: &|upto| released.set(upto),
+        };
+        let result = hybrid_build(&[100; 16], 1, hybrid_last(16, Some(8)), Some(fit), |from| {
+            assert_eq!(from, 5);
+            Build::<()>::Short(u64::MAX)
+        });
+        assert!(matches!(result, Split::NoRoom));
+        assert_eq!(released.get(), 8);
     }
 
     /// A plan that says what it takes (`arena`, of it `kv` bytes of keys and values).

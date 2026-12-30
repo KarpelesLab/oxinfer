@@ -3254,6 +3254,7 @@ impl<'a> QwenModel<'a> {
             upto: cur.from,
             beside,
             resident: &resident,
+            release: &|upto| self.hybrid_release(upto),
             head: false,
         };
         let built = hybrid_build(&layer, from, hybrid_last(nl, Some(cur.from)), Some(fit), |from| {
@@ -3357,6 +3358,7 @@ impl<'a> QwenModel<'a> {
             upto: nl,
             beside: room.margin + head,
             resident: &resident,
+            release: &|upto| self.hybrid_release(upto),
             head: true,
         };
         // (The host layers' weights the room's probes sent up, freed before the build looks at
