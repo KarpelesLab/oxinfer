@@ -3142,7 +3142,7 @@ impl MetalBackend {
                         // attention, the whole-pass image / audio plans) runs 2-3x slower.
                         crate::gpu::warn(format!(
                             "metal: the matrix-unit kernels failed to compile, so this GPU runs the slower \
-                             SIMD-group kernels (2-3x slower GEMMs, no whole-pass image plans): {}",
+                             SIMD-group kernels (2-3x slower GEMMs, fewer whole-pass image plans): {}",
                             brief(&e.to_string())
                         ));
                     } else if std::env::var_os("OXINFER_DEBUG").is_some() {

@@ -2,8 +2,8 @@
 //! sequence of a batch in a few command buffers, the activations in device buffers that live as
 //! long as the session. The matmuls are the matrix-unit GEMMs (`MMA_SHADER_SRC`, half inputs
 //! with a power-of-two scale per row), attention the fused `flash_attn128_mma` kernels, the row
-//! work the `dit_*` kernels of `metal_dit.metal`. Without matrix units there is no session (the
-//! per-op path runs instead).
+//! work the `dit_*` kernels of `metal_dit.metal`. FLUX also runs on older GPUs using the
+//! SIMD-group GEMMs and `flash_attn128` with f32 operands.
 
 use super::decode::{FastEnc, Fns, run_concurrent};
 use super::*;
@@ -765,7 +765,7 @@ struct Fhd {
 impl MetalBackend {
     /// [`crate::gpu::Backend::flux_session`].
     pub(crate) fn flux_session_impl(&'static self) -> Option<Box<dyn FluxSession>> {
-        self.mma().filter(|m| m.units)?;
+        let mma = self.mma()?;
         let pipe = |n: &str| self.named_pipeline(n);
         let p = FluxPipes {
             ln: pipe("flux_ln_mod")?,
@@ -774,7 +774,7 @@ impl MetalBackend {
             cat: pipe("flux_cat_half")?,
             gated: pipe("flux_gated_add")?,
             bias: pipe("dit_bias_rows")?,
-            hilo: pipe("dit_flash128_hilo"),
+            hilo: if mma.units { pipe("dit_flash128_hilo") } else { None },
         };
         Some(Box::new(MetalFlux {
             be: self,
@@ -862,7 +862,7 @@ impl FluxSession for MetalFlux {
         }
         let mut wide = cj.max(cin).max(fm).max(d);
         for b in &m.singles {
-            if b.qkv.iter().chain([&b.mlp, &b.out]).any(|l| l.side.is_some()) {
+            if b.mlp.side.is_some() {
                 return false;
             }
             lins.extend(b.qkv.iter().chain([&b.mlp, &b.out]));
@@ -873,6 +873,17 @@ impl FluxSession for MetalFlux {
             wide = wide.max(b.out.n_in);
         }
         if lins.iter().any(|l| l.rot.is_some() || !runnable(be, l))
+            || lins.iter().any(|l| {
+                !l.side_gains.is_empty()
+                    || l.side.as_ref().is_some_and(|(down, up)| {
+                        down.n_in != l.n_in
+                            || up.n_out != l.n_out
+                            || down.n_out == 0
+                            || down.n_out != up.n_in
+                            || down.bias.is_some()
+                            || up.bias.is_some()
+                    })
+            })
             || lins.iter().any(|l| l.bias.is_some_and(|b| b.len() != l.n_out))
             || m.doubles.iter().any(|b| {
                 b.img_qkv
@@ -897,9 +908,13 @@ impl FluxSession for MetalFlux {
             .unwrap_or(0);
         let ri = ni.next_multiple_of(MMA_TM);
         let rg = rt + ri;
-        // Attention operands: 1 half, 2 hi / lo halves, 0 f32.
+        // A single block's projections span the joint sequence, including both streams.
+        let su = if ns == 0 { ri.max(rt) } else { rg };
+        // Attention operands: 1 half, 2 hi / lo halves, 0 f32. On GPUs without
+        // matrix units the 32-query kernel takes f32 throughout.
+        let mma = be.mma.as_ref().unwrap();
         let hilo = !m.half_attention && m.split_attention && self.p.hilo.is_some();
-        let att_mode = if m.half_attention {
+        let att_mode = if mma.units && m.half_attention {
             1
         } else if hilo {
             2
@@ -923,9 +938,9 @@ impl FluxSession for MetalFlux {
             && self.ensure(F::Img, ri * cin * 4)
             && self.ensure(F::Txt, rt * cj * 4)
             && (rmax == 0
-                || self.ensure(F::U, SIDE_SLOTS * ri.max(rt) * rmax * 4)
-                    && self.ensure(F::Uh, SIDE_SLOTS * ri.max(rt) * rmax * 2)
-                    && self.ensure(F::Urs, SIDE_SLOTS * ri.max(rt) * 4));
+                || self.ensure(F::U, SIDE_SLOTS * su * rmax * 4)
+                    && self.ensure(F::Uh, SIDE_SLOTS * su * rmax * 2)
+                    && self.ensure(F::Urs, SIDE_SLOTS * su * 4));
         if !ok {
             return false;
         }
@@ -1000,7 +1015,6 @@ impl FluxSession for MetalFlux {
         let mo2 = |k: usize| mods2 + k * d * 4;
         let cst = id(F::Consts);
         let p = &self.p;
-        let mma = be.mma.as_ref().unwrap();
         const EPS: f32 = 1e-6;
         // Scaled half rows of width w from row r0 on.
         let xh = |r0: usize, w: usize| Xh {
@@ -1106,12 +1120,11 @@ impl FluxSession for MetalFlux {
                 e.buf(id(F::Ql), 0, 5);
                 e.buf(id(F::Kl), 0, 6);
             }
-            e.dispatch((n.div_ceil(64), heads), 128);
+            e.dispatch((n.div_ceil(if mma.units { 64 } else { 32 }), heads), 128);
             e.barrier();
         };
         // The LoRA side paths of layers that ran together (after their main GEMMs and a
         // barrier), side by side: y += up (down x) for each (layer, x, rows, y, ldy).
-        let su = ri.max(rt);
         let sides = |en: &Enc, jobs: &[SideJob]| {
             let jobs: Vec<_> = jobs.iter().filter_map(|j| j.0.side.as_ref().map(|s| (s, j))).collect();
             if jobs.is_empty() {
@@ -1273,6 +1286,10 @@ impl FluxSession for MetalFlux {
                         en.gemm_nb(&b.mlp, xh(0, d), rg, at(F::Hg, 0), f, false);
                     }
                     e.barrier();
+                    if !skip_op("qkv") && rmax > 0 {
+                        let jobs = [0, 1, 2].map(|j| (&b.qkv[j], xh(0, d), rg, at(F::Qkv, j * rg * d * 4), d));
+                        sides(&en, &jobs);
+                    }
                     heads_op(e, 0, F::Q, Some((nr[0], nr[0])), (qb[0], qb[0]), n);
                     heads_op(e, 1, F::K, Some((nr[1], nr[1])), (qb[1], qb[1]), n);
                     heads_op(e, 2, F::V, None, (qb[2], qb[2]), n);
@@ -1289,6 +1306,7 @@ impl FluxSession for MetalFlux {
                     e.barrier();
                     if !skip_op("down") {
                         en.gemm(&b.out, xh(0, d + f), rg, at(F::Tmp, 0), d, false);
+                        side(&en, &b.out, xh(0, d + f), rg, at(F::Tmp, 0), d);
                     }
                     gated(e, 0, n, sm(2), ob);
                     e.barrier();

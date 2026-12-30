@@ -692,7 +692,7 @@ impl FluxTransformer {
         let bfl = layout == Layout::Bfl;
         let n = |dn: &str, bn: &str| if bfl { bn.to_string() } else { dn.to_string() };
         let top = |dn: &str, bn: &str| ld.dense(&n(dn, bn), false);
-        let x_emb = top("x_embedder", "img_in")?;
+        let mut x_emb = top("x_embedder", "img_in")?;
         let ctx_emb = top("context_embedder", "txt_in")?;
         let flux = cfg.chroma.is_none();
         let approximator = cfg.chroma.map(|a| Approximator::load(&ld, layout, a, d)).transpose()?;
@@ -728,7 +728,11 @@ impl FluxTransformer {
         } else {
             None
         };
-        let proj_out = top("proj_out", "final_layer.linear")?;
+        let mut proj_out = top("proj_out", "final_layer.linear")?;
+        if gguf && crate::gpu::active().is_some_and(|b| b.name() == "metal") {
+            compact_image_projection(&mut x_emb);
+            compact_image_projection(&mut proj_out);
+        }
         let (heads, hd) = (cfg.heads, cfg.head_dim);
         let doubles = (0..cfg.num_layers)
             .map(|i| DoubleBlock::load_with(&ld, layout, i, heads, hd, flux))
@@ -1314,6 +1318,23 @@ fn dump_stage(name: &str, x: &[f32]) {
     }
 }
 
+/// Fill GGUFs can store the small input and output projections as f32 despite
+/// every value being bf16. Recover the original bf16 bits so Metal can use its
+/// GEMMs for the full pass. Leave genuine f32 projections on the f32 path.
+fn compact_image_projection(d: &mut Dense) {
+    use crate::model::{Lin, Weight};
+    let Weight::Gguf(m) = &d.w.w else { return };
+    let (values, tail) = m.data.as_chunks::<4>();
+    if m.kind != crate::ggml::GgmlType::F32 || !tail.is_empty() || values.iter().any(|a| a[0] != 0 || a[1] != 0) {
+        return;
+    }
+    let mut w = crate::quant::PageVec::<u16>::zeroed(values.len());
+    for (o, a) in w.iter_mut().zip(values) {
+        *o = u16::from_le_bytes([a[2], a[3]]);
+    }
+    d.w = Lin::bf16_owned(w);
+}
+
 /// Whether FLUX transformers run whole device passes unless told otherwise
 /// (`OXINFER_FLUX_DEVICE_PASS=0` turns them off).
 pub(crate) fn device_passes_default() -> bool {
@@ -1576,6 +1597,27 @@ pub fn timestep_proj(t: f32, dim: usize) -> Vec<f32> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn image_projection_compacts_only_exact_bf16_values() {
+        use crate::model::{Lin, Weight};
+        for x in [0.25f32, 0.250001] {
+            let mut values = [-1.25f32; 64];
+            values[63] = x;
+            let bytes = values.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>();
+            let mut d = Dense {
+                n_in: 32,
+                n_out: 2,
+                w: Lin::from_gguf(crate::ggml::GgmlType::F32, &bytes, 2, 32).unwrap(),
+                b: None,
+            };
+            compact_image_projection(&mut d);
+            assert_eq!(matches!(d.w.w, Weight::Bf16(..)), x == 0.25);
+            let mut got = [0.; 64];
+            assert!(d.w.rows(&[0, 1], 32, &mut got));
+            assert_eq!(got, values);
+        }
+    }
+
     /// Local weights only. Use OXINFER_FLUX_LAYERS=1,1 for a short CPU comparison,
     /// OXINFER_FLUX_MODEL=path/to/transformer (or a GGUF) and OXINFER_WORLD_ADAPTER=path/to/lora.safetensors.
     /// Optionally supply 128 T5 rows and the pooled CLIP vector as t5_in.bin and
@@ -1604,7 +1646,18 @@ mod tests {
         let (nt, h, w) = (128, 3, 5);
         let rope = Rope::new(&Rope::flux_ids(nt, h, w, &[]), &cfg.axes, cfg.theta);
         let mut rng = crate::sd::ops::Rng::new(42);
-        let img = rng.normals(h * w * cfg.in_channels);
+        let mut img = rng.normals(h * w * cfg.in_channels);
+        if cfg.in_channels == 384 {
+            // Fill expects 64 noisy channels, 64 masked latent channels, then a
+            // binary 16x16 mask. Keep the center and outpaint on either side.
+            for (r, patch) in img.as_chunks_mut::<384>().0.iter_mut().enumerate() {
+                let masked = r % w != w / 2;
+                if masked {
+                    patch[64..128].fill(0.);
+                }
+                patch[128..].fill(if masked { 1. } else { 0. });
+            }
+        }
         let txt = super::super::read_override("t5_in.bin", nt * cfg.joint_dim)?.unwrap_or_else(|| vec![0.; nt * cfg.joint_dim]);
         let pooled = super::super::read_override("pooled_in.bin", cfg.pooled_dim)?.unwrap_or_else(|| vec![0.; cfg.pooled_dim]);
         let st: Vec<_> = tr.temb(500.0, Some(30.0), &pooled).into_iter().map(silu).collect();

@@ -3,7 +3,7 @@
 //! Every targeted layer keeps its stored weights (bf16 borrowed from the mapped checkpoint, GGUF
 //! blocks of any format, Q8 / Q4 made at load) and gains a low-rank side path
 //! `y += scale * alpha / rank * up (down x)` ([`crate::lora::LoraDelta`]). Whole FLUX.1 passes
-//! on CUDA run attention adapters with exact bf16 factors in the pass's input
+//! on CUDA and Metal run attention adapters with exact bf16 factors in the pass's input
 //! precision. The per-operation path adds the update in f32 on the CPU.
 //! That is the merged model `W + scale * alpha / rank * up @ down`
 //! without rewriting `W`: a merge into a quantized matrix would have to dequantize and requantize

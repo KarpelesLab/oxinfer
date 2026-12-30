@@ -206,8 +206,10 @@ version over 4608 tokens, see [Performance](performance.md): 1.83-1.97 -> 1.70-1
 1024^2 step). `OXINFER_METAL_MMA=0` gives the f32 kernels (the exact rows of the
 agreement table, 2-2.5x slower).
 
-**Whole passes on the GPU** (the default with matrix units; `--no-device-passes`, the
-`device_passes=0` load option or `OXINFER_FLUX_DEVICE_PASS=0` turn them off). The transformer
+**Whole passes on the GPU** are on by default with Metal half GEMMs. Disable them with
+`--no-device-passes`, the `device_passes=0` load option or `OXINFER_FLUX_DEVICE_PASS=0`.
+M1–M4 use SIMD-group GEMMs with the f32 `flash_attn128` kernel. On M5 the matrix units
+run both GEMMs and attention. The transformer
 runs as one plan (`gpu::dit::FluxSession`, `src/metal_dit.rs`): the joint `[text; image]`
 sequence stays in device buffers for all 57 blocks, encoded into ten command buffers per pass.
 The layer norms and modulations, biases, QK RMS norms with the interleaved RoPE, GELU-tanh, the
@@ -220,6 +222,8 @@ is 38.0 dB per-operation and 37.9 dB with whole passes after one step, 34.2 and 
 four (the half-precision operands set that floor either way). The text tokens' count must be a
 multiple of 128 (the usual T5 lengths are 256 and 512). Widened inputs from control LoRAs
 take the per-operation path. Supported attention LoRAs run in the whole pass.
+Some FLUX.1 Fill GGUFs store the image input and output projections in f32.
+Metal can recover their bf16 form when every value round-trips exactly.
 
 FLUX.1 [schnell] Q4_0 (city96 GGUF), 1024x1024, 4 steps, M5 Max, against
 stable-diffusion.cpp (master 82c19c8, Metal, the same GGUF, T5 fp16, `ae.safetensors`) and mflux
@@ -488,7 +492,7 @@ and the CLI picks the mode from the flags and the transformer's input width:
 (mapped bf16, any GGUF block format, q8 / q4). This avoids requantization, which can erase
 small updates, and saves a full copy of the transformer.
 
-CUDA can keep both products on the device in a whole FLUX.1 pass. This covers the
+CUDA and Metal can keep both products on the device in a whole FLUX.1 pass. This covers the
 QKV and output projections of double and single blocks, including all four HunyuanWorld-1.0
 adapters. The factors must be exactly representable in bf16 after applying the scale. The
 products use the same input precision as the base projection. The per-operation path adds the

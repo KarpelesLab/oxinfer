@@ -268,8 +268,8 @@ single-file checkpoints, ControlNets with the edit models, several different Con
 `padding_mask_crop` of the inpainting pipelines, layers through the C API and the server (the
 command line and the library return them), the browser build (the weights exceed its 4 GB).
 
-**Whole passes on the GPU** (the default with matrix units; `--no-device-passes`, the
-`device_passes=0` load option or `OXINFER_QWEN_IMAGE_DEVICE_PASS=0` turn them off). The
+**Whole passes on the GPU** are on by default with Metal half GEMMs. Disable them with
+`--no-device-passes`, the `device_passes=0` load option or `OXINFER_QWEN_IMAGE_DEVICE_PASS=0`. The
 transformer runs as FLUX.1's device plan (`gpu::dit::FluxSession`, `src/metal_dit.rs`, see
 [FLUX.1](flux.md)) with double blocks only: the joint `[text; image]` sequence stays in device
 buffers for all 60 blocks, ten command buffers per pass, the layer norms under the modulations,
@@ -285,7 +285,8 @@ modulation layers, LoRA updates and biases are added on the CPU. ControlNet resi
 streamed weights take the per-operation path, and the plan's buffers (1-2 GB) are released
 before the VAE decode.
 
-*Split-precision attention* (default; `split_attention=0` or `OXINFER_QWEN_IMAGE_SPLIT_ATTN=0`
+M1–M4 use the `flash_attn128` kernel with f32 attention operands.
+*Split-precision attention* (default on M5 with matrix units; `split_attention=0` or `OXINFER_QWEN_IMAGE_SPLIT_ATTN=0`
 keeps f32 operands): the logits run into the thousands, so half-precision queries and keys are
 not enough (they move the velocity ~10%), but f32 operands run the matrix units at a quarter of
 their half-precision rate. The heads kernel writes each query and key as two halves, hi =
