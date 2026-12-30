@@ -148,10 +148,18 @@ In the local web interface, open **Tools → Rerank**. Pick the model, enter a q
 and paste one passage per line. **Top results** limits how many scores are shown.
 **Tools → Embed** compares embeddings by cosine similarity and takes an embedding model.
 
-The engine reuses the common token prefix within a request and scores identical pairs
-once. With a plain BF16 output head it reads only the two answer rows. As with other
-prompt passes, changing the batch shape can slightly change rounding. On the 0.6B
-checkpoint, 14 English and Japanese pairs across four queries ranked in the same order
+The engine reuses a common token prefix within a request and scores identical pairs
+once. It preserves prompt chunk boundaries so that sharing a prefix cannot turn a
+prompt pass into a short decode pass with different activation quantization.
+Changing the batch shape can still slightly change rounding.
+
+For a plain BF16 output head the engine reads only the “yes” and “no” rows.
+For Q8 and symmetric Q4 output heads on the CPU it copies those two rows once per
+request, preserving their quantized values and scales. On the 0.6B checkpoint,
+the JSON results for 1, 8 and 24 documents matched the full projection byte for
+byte in both quantizations.
+
+With BF16 weights, 14 English and Japanese pairs across four queries ranked in the same order
 as Transformers in float32. The maximum absolute score difference was under 0.000002
 on CPU, 0.0005 on an RTX 5080 and a DGX Spark, and 0.00064 on an M3 Ultra.
 
