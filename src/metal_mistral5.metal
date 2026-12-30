@@ -233,17 +233,17 @@ kernel void m5_xp(device const uchar* base [[buffer(0)]], device const ulong* ta
 // SIMD-group to have a step's few rows soon, and reads the expert once a token.)
 #define M5_PAIRS 8
 struct M5Xg { uint n_out; uint n_in; uint xs; uint xrs; uint yrs; uint is; float clamp; float inv; uint act; uint nr; uint _p1; uint _p2; };
-kernel void m5_xpg(device const uchar* base [[buffer(0)]], device const ulong* tab [[buffer(1)]], device const float* x [[buffer(2)]],
-                   device float* y [[buffer(3)]], device const uint* items [[buffer(4)]], constant M5Xg& p [[buffer(5)]],
-                   device const uchar* base1 [[buffer(6)]],
-                   uint2 tg [[threadgroup_position_in_grid]], uint ti [[thread_index_in_threadgroup]]) {
+// With a runtime pair count the innermost loop dynamically indexed
+// both the input offsets and the independent f32 accumulators. Give
+// each group size a constant bound, with no reads of padded pairs.
+template <uint M>
+inline void m5_xpg_body(device const uchar* base, device const ulong* tab, device const float* x, device float* y,
+                        device const uint* it, constant M5Xg& p, device const uchar* base1, uint ti, uint2 tg) {
 #pragma clang fp contract(off)
-    device const uint* it = items + (ulong)tg.y * p.is;
-    const uint e = it[0], n = min(it[1], (uint)M5_PAIRS);
-    ulong xo[M5_PAIRS], yo[M5_PAIRS];
-    for (uint q = 0; q < M5_PAIRS; q++) {
-        // (Past the item's pairs: its first one again, read and not written.)
-        uint row = it[2 + 2 * (q < n ? q : 0)], slot = it[3 + 2 * (q < n ? q : 0)];
+    const uint e = it[0];
+    ulong xo[M], yo[M];
+    for (uint q = 0; q < M; q++) {
+        uint row = it[2 + 2 * q], slot = it[3 + 2 * q];
         xo[q] = (ulong)row * p.xrs + (ulong)slot * p.xs;
         yo[q] = (ulong)row * p.yrs + (ulong)slot * p.n_out;
     }
@@ -254,8 +254,8 @@ kernel void m5_xpg(device const uchar* base [[buffer(0)]], device const ulong* t
         if (r >= p.n_out) return;
         device const uchar* C = ((tc >> 63) != 0 ? base1 : base) + (tc & low) + (ulong)r * (p.n_in / 2);
         device const uchar* S = ((ts >> 63) != 0 ? base1 : base) + (ts & low) + (ulong)r * (p.n_in / 32);
-        float acc[M5_PAIRS];
-        for (uint q = 0; q < M5_PAIRS; q++) acc[q] = 0.f;
+        float acc[M];
+        for (uint q = 0; q < M; q++) acc[q] = 0.f;
         for (uint c = 0; c < nb; c++) {
             uint e8 = S[c];
             float d = e8 < 2 ? as_type<float>(0x00200000u << e8) : as_type<float>((e8 - 1) << 23);
@@ -265,7 +265,7 @@ kernel void m5_xpg(device const uchar* base [[buffer(0)]], device const ulong* t
                 w[2 * i] = float4(as_type<half4>(uint2(mxfp4_h[b.x], mxfp4_h[b.y])));
                 w[2 * i + 1] = float4(as_type<half4>(uint2(mxfp4_h[b.z], mxfp4_h[b.w])));
             }
-            for (uint q = 0; q < n; q++) {
+            for (uint q = 0; q < M; q++) {
                 device const float4* xv = (device const float4*)(x + xo[q]) + 8 * c;
                 float4 s = 0.f, t = 0.f;
                 for (uint i = 0; i < 4; i++) {
@@ -276,7 +276,7 @@ kernel void m5_xpg(device const uchar* base [[buffer(0)]], device const ulong* t
                 acc[q] += d * ((s.x + s.y) + (s.z + s.w));
             }
         }
-        for (uint q = 0; q < n; q++) {
+        for (uint q = 0; q < M; q++) {
             float v = acc[q];
             if (p.act != 0) {
                 float g = p.clamp * precise::tanh(max(v, 0.f) * p.inv);
@@ -284,6 +284,20 @@ kernel void m5_xpg(device const uchar* base [[buffer(0)]], device const ulong* t
             }
             y[yo[q] + r] = v;
         }
+    }
+}
+
+kernel void m5_xpg(device const uchar* base [[buffer(0)]], device const ulong* tab [[buffer(1)]], device const float* x [[buffer(2)]],
+                   device float* y [[buffer(3)]], device const uint* items [[buffer(4)]], constant M5Xg& p [[buffer(5)]],
+                   device const uchar* base1 [[buffer(6)]],
+                   uint2 tg [[threadgroup_position_in_grid]], uint ti [[thread_index_in_threadgroup]]) {
+#pragma clang fp contract(off)
+    device const uint* it = items + (ulong)tg.y * p.is;
+    switch (it[1]) {
+#define M5_CASE(M) case M: m5_xpg_body<M>(base, tab, x, y, it, p, base1, ti, tg); break;
+        M5_CASE(1) M5_CASE(2) M5_CASE(3) M5_CASE(4)
+        M5_CASE(5) M5_CASE(6) M5_CASE(7) M5_CASE(M5_PAIRS)
+#undef M5_CASE
     }
 }
 

@@ -1448,6 +1448,22 @@ grows.
   are within 0.13 (below). `OXINFER_MISTRAL5_DEVICE_EXPERTS=steps` keeps a prompt's
   experts on the CPU (232 tok/s for the 4771 tokens, the CPU's bits where the device's
   GEMMs are float32); the default is the faster one, which is as exact.
+
+  Metal now groups pairs by counting each expert's routes and filling
+  its slots in token order. The shader has a fixed loop bound for each
+  group size from one to eight. On the M3 Ultra (96 GiB), grouping
+  512 tokens with ten routes each and up to 512 experts took 7.1 µs per
+  layer on average across 1,024 generated batches, down from 87.1 µs.
+
+  With Nano's released weights, median prompt throughput rose from
+  381 to 396 tokens/s at 256 tokens, 478 to 485 at 512, 528 to 545
+  at 1,024 and 529 to 553 at 4,096. Each build ran twice in opposite
+  orders with the `ci` profile, raw tokens from `tools/bench/corpus.txt`
+  and no draft, lookup or prompt cache. Generated IDs and top-five log
+  probabilities matched over 16 greedy tokens after each prompt.
+  A separate `mistral5_check --long` run in 513-token chunks matched
+  all 4,631 prompt hidden rows, final index selections and 13 logit
+  rows byte for byte.
 - **Kept in memory whole, not streamed.** The release (63.3 GB) is more than 60% of 96
   GiB, where the general rule streams a checkpoint (8.3 GB resident, the experts read on
   demand through a 63 GB page cache). A device does not read streamed experts: their pages

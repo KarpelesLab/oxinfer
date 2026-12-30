@@ -428,6 +428,7 @@ impl Plan {
                         mixes[l] = Some(Mix {
                             base,
                             tabs: [t1, t2],
+                            ne: mc.experts,
                             norm,
                             f,
                             l: la,
@@ -985,8 +986,9 @@ impl Mistral5Model<'_> {
         // A token's experts in the order of the file, as the host adds them.
         let k = mx.k;
         let mut sel = vec![0u32; t * 2 * k];
-        for (r, s) in routes.iter().zip(sel.chunks_mut(2 * k)) {
-            let mut r = r.clone();
+        let mut r = Vec::with_capacity(k);
+        for (route, s) in routes.iter().zip(sel.chunks_mut(2 * k)) {
+            r.clone_from(route);
             r.sort_unstable_by_key(|x| x.0);
             for (j, &(e, w)) in r.iter().enumerate() {
                 s[j] = e as u32;

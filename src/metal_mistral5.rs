@@ -220,11 +220,13 @@ pub(crate) struct Step {
 
 /// A mixture's routed experts as a prompt's pass runs them ([`Engine::experts`]): the wraps
 /// that hold them and each projection's table as in [`Op::Xp`], the norm's weights in the
-/// constants, the experts' width `f`, the latent width `l`, the experts a token.
+/// constants, the experts' width `f`, the latent width `l`, the expert count `ne` and the
+/// experts a token `k`.
 #[derive(Clone, Copy)]
 pub(crate) struct Mix {
     pub(crate) base: [usize; 2],
     pub(crate) tabs: [usize; 2],
+    pub(crate) ne: usize,
     pub(crate) norm: usize,
     pub(crate) f: usize,
     pub(crate) l: usize,
@@ -241,6 +243,40 @@ pub(crate) const PROMPT_ROWS: usize = 512;
 /// number of its pairs, the pairs.
 const PAIRS: usize = 8;
 const ITEM: usize = 2 + 2 * PAIRS;
+
+/// Group a chunk's (token, slot) pairs by expert, then split each
+/// expert's list into items of at most PAIRS. Its pairs stay in token
+/// order and its items stay adjacent, even for an uneven distribution.
+fn expert_items(sel: &[u32], k: usize, next: &mut [usize], items: &mut Vec<[u32; ITEM]>) -> Option<()> {
+    next.fill(0);
+    for row in sel.chunks_exact(2 * k) {
+        for &e in &row[..k] {
+            *next.get_mut(e as usize)? += 1;
+        }
+    }
+    // Convert counts to the first item number of each expert.
+    let mut n = 0;
+    for c in next.iter_mut() {
+        let len = c.div_ceil(PAIRS);
+        *c = n;
+        n += len;
+    }
+    items.clear();
+    items.resize(n, [0; ITEM]);
+    for (token, row) in sel.chunks_exact(2 * k).enumerate() {
+        for (slot, &e) in row[..k].iter().enumerate() {
+            let at = &mut next[e as usize];
+            let item = &mut items[*at];
+            let i = item[1] as usize;
+            item[0] = e;
+            item[1] += 1;
+            item[2 + 2 * i] = token as u32;
+            item[3 + 2 * i] = slot as u32;
+            *at += usize::from(i + 1 == PAIRS);
+        }
+    }
+    Some(())
+}
 
 /// Where [`Op::Xp`]'s kernel reads and writes: (buffer, offset in bytes) of the inputs, the
 /// outputs and the chosen experts, and each one's floats a row.
@@ -1175,33 +1211,21 @@ impl Engine {
         }
         let buf = scratch.expect("made above").0;
         let base = self.f.contents(buf);
+        let mut next = vec![0; mx.ne];
+        let mut items = Vec::new();
         let mut r0 = 0;
         while r0 < t {
             let n = (t - r0).min(cap);
-            // The items: each expert's (token, slot) pairs in the order of the tokens, a few
-            // an item (at most a pair an item: n k of them).
-            let mut by: std::collections::BTreeMap<u32, Vec<[u32; 2]>> = std::collections::BTreeMap::new();
-            for (ti, s) in sel[r0 * 2 * k..(r0 + n) * 2 * k].chunks(2 * k).enumerate() {
-                for (j, &e) in s[..k].iter().enumerate() {
-                    by.entry(e).or_default().push([ti as u32, j as u32]);
-                }
+            if expert_items(&sel[r0 * 2 * k..(r0 + n) * 2 * k], k, &mut next, &mut items).is_none() {
+                return false;
             }
-            let mut items: Vec<u32> = Vec::with_capacity(n * k * ITEM / 4);
-            for (&e, pairs) in &by {
-                for c in pairs.chunks(PAIRS) {
-                    let at = items.len();
-                    items.extend([e, c.len() as u32]);
-                    items.extend(c.iter().flatten());
-                    items.resize(at + ITEM, 0);
-                }
-            }
-            let ni = items.len() / ITEM;
+            let ni = items.len();
             // SAFETY: the buffer holds `cap` rows of each part (sized above), n <= cap, and
             // at most n k items.
             unsafe {
                 std::ptr::copy_nonoverlapping(lat[r0 * l..].as_ptr(), base as *mut f32, n * l);
                 std::ptr::copy_nonoverlapping(sel[r0 * 2 * k..].as_ptr(), base.add(o_sel) as *mut u32, n * 2 * k);
-                std::ptr::copy_nonoverlapping(items.as_ptr(), base.add(o_it) as *mut u32, items.len());
+                std::ptr::copy_nonoverlapping(items.as_ptr(), base.add(o_it).cast(), ni);
             }
             let encode = |e: &FastEnc| {
                 let a1 = XpAt {
@@ -1691,6 +1715,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn prompt_expert_items_keep_token_order_and_handle_tails() {
+        let mut next = [0; 5];
+        let mut items = Vec::new();
+        let mut sel = Vec::new();
+        for i in 0..PAIRS + 1 {
+            // Expert 2 is in every row, alternating between slots.
+            let ids = if i % 2 == 0 { [2, 4] } else { [0, 2] };
+            sel.extend([ids[0], ids[1], u32::MAX, u32::MAX]);
+        }
+        expert_items(&sel, 2, &mut next, &mut items).unwrap();
+        assert_eq!(items.len(), 4);
+        assert_eq!(items.iter().map(|item| item[0]).collect::<Vec<_>>(), [0, 2, 2, 4]);
+        assert_eq!(items[1][1], PAIRS as u32);
+        assert_eq!(items[2][1], 1);
+        for i in 0..=PAIRS {
+            let at = 2 + 2 * (i % PAIRS);
+            assert_eq!(&items[1 + i / PAIRS][at..at + 2], [i as u32, i as u32 % 2]);
+        }
+        // Reuse for the final, shorter chunk of a pass.
+        expert_items(&sel[..4], 2, &mut next, &mut items).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0][..4], [2, 1, 0, 0]);
+        assert_eq!(items[1][..4], [4, 1, 0, 1]);
+        assert!(items[0][4..].iter().all(|&v| v == 0));
+        assert!(expert_items(&[5, 0], 1, &mut next, &mut items).is_none());
+    }
+
     /// The routed experts of a prompt's pass ([`Engine::experts`]: more tokens than a command
     /// buffer of it takes) are the steps' ([`Op::Xp`] and [`Op::XSum`] on the rows of the
     /// arena) within rounding, and a token's the same bits whatever the pass it is in; given
@@ -1758,6 +1810,7 @@ mod tests {
         let mx = Mix {
             base: [base, base],
             tabs: [c1, c2],
+            ne,
             norm,
             f,
             l,
@@ -1809,6 +1862,20 @@ mod tests {
             same(&part, &want[r0 * l..(r0 + n) * l]),
             "a token's values depend on the pass it is in"
         );
+        // Pick the same experts in each row so each kernel sees
+        // exactly 1..=PAIRS pairs. Clear the reused outputs in between.
+        let fixed = sels[..2 * k].repeat(PAIRS);
+        let mut full = vec![0f32; PAIRS * l];
+        let zero = vec![0f32; PAIRS * l];
+        assert!(eng.experts(&mx, &xs[..PAIRS * l], &fixed, PAIRS, &mut full));
+        assert!(full.iter().any(|&v| v != 0.0));
+        for count in 1..PAIRS {
+            let mut out = vec![0f32; count * l];
+            let sel = &fixed[..count * 2 * k];
+            assert!(eng.experts(&mx, &zero[..count * l], sel, count, &mut out));
+            assert!(eng.experts(&mx, &xs[..count * l], sel, count, &mut out));
+            assert!(same(&out, &full[..count * l]), "{count} pairs");
+        }
         eng.give_back();
         assert!(!eng.experts(&mx, &xs, &sels, t, &mut got), "experts given back were read");
         assert!(eng.take_back());
