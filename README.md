@@ -154,7 +154,7 @@ optional.
 | [Stable Diffusion 1.x / 2.x / XL](docs/stable-diffusion.md) | text to image, image to image, inpainting, InstructPix2Pix |
 | [Stable Diffusion 3 / 3.5](docs/sd3.md) | text to image, image to image |
 | [FLUX.1](docs/flux.md) | Kontext editing, schnell / dev, Fill, Canny / Depth, Redux |
-| [HunyuanWorld-1.0](docs/hunyuan-world.md) | Text or photo to a 360° panorama, scene and sky inpainting, layered textured GLB and colored PLY export (`oxinfer world`) |
+| [HunyuanWorld-1.0](docs/hunyuan-world.md) | Text or photo to a 360° panorama, scene and sky inpainting ([image API](docs/hunyuan-world.md#image-api)), layered GLB and colored PLY export, offline 3D viewer (`oxinfer world --viewer scene.html`) |
 | [Chroma](docs/chroma.md) | Chroma1-HD text to image (a FLUX.1 [schnell] derivative with true guidance), GGUF transformers |
 | [FLUX.2 [klein]](docs/flux2.md) | FLUX.2-klein-4B text to image in 4 steps and editing from reference images (Qwen3-4B conditioning); GGUF and single-file transformers |
 | [Kandinsky ImageSR 2.0](docs/kandinsky-sr.md) | super-resolution x2 / x4 and enhancement at x1 of an image, one transformer pass per 1024-pixel tile |
