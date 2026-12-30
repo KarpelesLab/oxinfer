@@ -58,6 +58,9 @@ pub struct MeshOptions {
     /// Reject triangles whose depth range exceeds this fraction of their smallest
     /// depth. Use zero to disable this test. Mask and hole rejection stays enabled.
     pub max_depth_jump: f32,
+    /// In a GLB, put a panorama behind gaps left by masks or depth cuts.
+    /// Disable when exporting an isolated object or inspecting the cuts.
+    pub backdrop: bool,
 }
 
 impl Default for MeshOptions {
@@ -65,13 +68,16 @@ impl Default for MeshOptions {
         Self {
             stride: 1,
             max_depth_jump: 0.1,
+            backdrop: true,
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MeshStats {
+    /// Number of nonempty input layers, excluding the optional backdrop.
     pub layers: usize,
+    pub backdrop: bool,
     pub vertices: usize,
     pub triangles: usize,
 }
@@ -122,8 +128,38 @@ pub fn write_nonempty(path: &Path, width: usize, height: usize, layers: &[Layer<
     if scene.is_empty() {
         return Ok(None);
     }
+    let layers = scene.len();
+    // Every latitude ring contributes two triangles per longitude, including
+    // the two pole caps. A closed surface (e.g. completed sky) already covers
+    // all viewing directions. Otherwise keep cuts in the actual geometry and
+    // reveal the last panorama behind them on a separate, removable sphere.
+    let columns = width.div_ceil(options.stride.min(width / 3));
+    let rings = 1 + (height - 1).div_ceil(options.stride);
+    let radius;
+    if textured && options.backdrop && scene.iter().all(|(_, g)| g.faces.len() < 2 * columns * rings) {
+        let far = scene
+            .iter()
+            .flat_map(|(l, _)| l.depth)
+            .copied()
+            .filter(|x| x.is_finite())
+            .fold(0., f32::max);
+        radius = [(far * 2.).min(f32::MAX)];
+        let backdrop = Layer {
+            name: "backdrop",
+            rgb: scene.last().unwrap().0.rgb,
+            depth: &radius,
+            mask: None,
+        };
+        let coarse = MeshOptions {
+            stride: width.div_ceil(160),
+            ..*options
+        };
+        let geometry = Geometry::build(width, height, backdrop, &coarse, true);
+        scene.push((backdrop, geometry));
+    }
     let stats = MeshStats {
-        layers: scene.len(),
+        layers,
+        backdrop: scene.len() > layers,
         vertices: scene.iter().map(|(_, g)| g.vertices.len()).sum(),
         triangles: scene.iter().map(|(_, g)| g.faces.len()).sum(),
     };
@@ -277,7 +313,7 @@ impl Geometry {
             span
         });
         let (dx, dy) = (xs.len(), ys.len());
-        if dx > 1 || dy > 1 {
+        if (dx > 1 || dy > 1) && (layer.mask.is_some() || layer.depth.len() > 1) {
             // Check every skipped sample against the half-planes of both possible
             // diagonals. In particular a thin hole must survive a coarse stride.
             for y in 0..=dy {

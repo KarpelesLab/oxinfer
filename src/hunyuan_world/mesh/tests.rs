@@ -48,6 +48,7 @@ fn ply_closed_inward_spheres_preserve_colors_and_layer_offsets() -> Result<()> {
         stats,
         MeshStats {
             layers: 2,
+            backdrop: false,
             vertices: 68,
             triangles: 128
         }
@@ -122,6 +123,7 @@ fn glb_named_nodes_texture_uvs_and_wrapped_seam() -> Result<()> {
         stats,
         MeshStats {
             layers: 3,
+            backdrop: false,
             vertices: 6 + 9 * 4 + 16,
             triangles: 66
         }
@@ -164,6 +166,32 @@ fn glb_named_nodes_texture_uvs_and_wrapped_seam() -> Result<()> {
         let u = [0, 2, 4].map(|i| uv[u16::from_le_bytes([f[i], f[i + 1]]) as usize]);
         assert!(u.into_iter().reduce(f32::max).unwrap() - u.into_iter().reduce(f32::min).unwrap() <= 0.125);
     }
+    Ok(())
+}
+
+#[test]
+fn glb_backdrop_reuses_the_panorama_without_bridging_cuts() -> Result<()> {
+    let path = crate::testdir::path("hunyuan-cut.glb");
+    let mut mask = [1; 32];
+    mask[12] = 0;
+    let layers = [Layer {
+        name: "background",
+        mask: Some(&mask),
+        ..layer()
+    }];
+    let mut options = MeshOptions::default();
+    let stats = write_scene(&path, 8, 4, &layers, &options)?;
+    assert!(stats.backdrop);
+    assert_eq!(stats.layers, 1);
+    let data = std::fs::read(&path)?;
+    let doc: serde_json::Value = serde_json::from_slice(&data[20..20 + word(&data[12..])])?;
+    assert_eq!(doc["nodes"][1]["name"], "backdrop");
+    assert_eq!(doc["images"].as_array().unwrap().len(), 1);
+    options.backdrop = false;
+    let open = write_scene(&path, 8, 4, &layers, &options)?;
+    assert!(!open.backdrop);
+    assert_eq!(open.triangles + 64, stats.triangles);
+    assert_eq!(doc["accessors"][2]["count"], open.triangles * 3);
     Ok(())
 }
 

@@ -39,6 +39,7 @@ pub const USAGE: &str = "HunyuanWorld-1.0 (oxinfer world, or --model tencent/Hun
   --fill-transformer SPEC  separate Fill transformer for layer inpainting
   --mesh-stride N          mesh sampling interval in pixels (1)
   --max-depth-jump F       relative depth jump to cut faces at (0.1, 0 disables)
+  --no-backdrop            leave GLB gaps open at mask boundaries and depth cuts
   --layers-dir DIR         also write a PLY, panorama and mask for each layer
 See docs/hunyuan-world.md for checkpoints, licenses and examples.";
 
@@ -108,6 +109,7 @@ impl Flags {
             "--fill-transformer" => self.fill_transformer = Some(val()?),
             "--mesh-stride" => self.mesh.stride = val()?.parse()?,
             "--max-depth-jump" => self.mesh.max_depth_jump = val()?.parse()?,
+            "--no-backdrop" => self.mesh.backdrop = false,
             "--layers-dir" => self.layers = Some(val()?.into()),
             "--viewer" => self.viewer = Some(val()?.into()),
             _ => return Ok(false),
@@ -545,9 +547,10 @@ pub fn run(args: &Args) -> Result<()> {
         }
         let stats = scene.write(out, &f.mesh)?;
         eprintln!(
-            "[wrote {} with {} layers, {} vertices and {} triangles]",
+            "[wrote {} with {} layers{}, {} vertices and {} triangles]",
             out.display(),
             stats.layers,
+            if stats.backdrop { " plus backdrop" } else { "" },
             stats.vertices,
             stats.triangles
         );

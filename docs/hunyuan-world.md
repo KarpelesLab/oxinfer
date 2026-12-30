@@ -16,7 +16,7 @@ oxinfer world --init-image beach.jpg -p 'A sheltered cove in the evening' \
 
 # Reconstruct an existing panorama. No FLUX weights needed for this step.
 oxinfer world --panorama coast.png --sky --foreground lighthouse \
-    --save-depth coast.f32 --mesh-stride 2 -o coast.glb
+    --save-depth coast.f32 --mesh-stride 2 -o coast.glb --viewer coast.html
 ```
 
 `--model tencent/HunyuanWorld-1` selects the same pipeline. The name
@@ -181,8 +181,19 @@ omit `--depth-map`.
 
 ## Viewing and limitations
 
+With `--viewer coast.html`, open the HTML file directly in a WebGL 2
+browser. It contains the GLB and works offline. Drag or use the arrow keys
+to look around, scroll to zoom and use WASD to move a short distance.
+**Reset** or Home returns to the camera and shows all layers. The layer
+menu lets you hide individual meshes. **Save GLB** extracts the original
+file. The embedded copy adds about a third to the size of the GLB because
+the viewer stores it as base64.
+
 Open the GLB with its embedded camera at the origin. It looks down −Z with
-Y up. Each layer is a separate mesh with an embedded unlit PNG texture. The
+Y up. Each layer has its own mesh and unlit material. Layers that use the
+same panorama share one embedded PNG. If every surface has gaps, a separate
+`backdrop` sphere shows the last panorama behind the cuts. Hide it to
+inspect the geometry or use `--no-backdrop` to omit it entirely. The
 binary PLY uses vertex colors and Z up. `--layers-dir DIR` writes the RGB
 and mask for each layer, plus a `mesh_layerN.ply` for every nonempty mesh.
 
