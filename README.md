@@ -107,7 +107,7 @@ optional.
 | [Inference over homomorphic encryption](docs/fhe.md) | experimental and off by default (the `fhe` cargo feature, `oxinfer serve --fhe`): a documented protocol and a CKKS prototype where the client encrypts the request and decrypts the answer, and the server computes without seeing either; two tiny models, research code, not audited |
 | [Web GUI on this machine](docs/web.md) | `oxinfer web`: the browser GUI with native models, the catalog, downloads, the model cache |
 | [Tool calling](docs/tool-calling.md) | built-in and caller-defined tools |
-| [Session snapshots and the prompt cache](docs/sessions.md) | saving and restoring a conversation's state |
+| [Session snapshots and the prompt cache](docs/sessions.md) | save and restore conversation state on disk or in memory, share prompt prefixes between requests |
 | [Embeddings](docs/embeddings.md) | dense, sparse and ColBERT embedding models |
 | [Typed decisions](docs/decisions.md) | the Jev decision models, over text and images |
 | [Clef-2](docs/clef.md) | Cloudflare's decision model: typed questions about a state (text, JSON, images) scored in one pass, the SystemOne API (`--systemone`, `POST /v1/systemone`) |
@@ -131,17 +131,17 @@ optional.
 | [Kimi K3.1 Pro, Kimi K3](docs/kimi.md) | 2.8T MoE with linear and sparse attention, on tiny checkpoints only |
 | [Amazon Ergo](docs/ergo.md) | 1.1T MoE with local and global attention, its 575 GB of MXFP4 experts read in place from disk; on tiny checkpoints only |
 | [LongCat-2.5, LongCat-2.0, LongCat-Flash-Lite-Sparse](docs/longcat.md) | 1.6T MoE with sparse attention and a hashed n-gram embedding; the 69B sibling on its real weights, LongCat-2.5 on tiny checkpoints only |
-| [Nemotron 3.5 Lightning, Nemotron-Labs Cascade 3 and Transcribe](docs/nemotron.md) | Mamba-2 / attention / MoE hybrid (Cascade 3 on its real weights against a numpy reference; Metal and CUDA decoding); a 34B speech LM for speech to text |
+| [Nemotron 3.5 Lightning, Nemotron-Labs Cascade 3 and Transcribe](docs/nemotron.md) | Mamba-2 / attention / MoE hybrid. Cascade 3 supports CPU streaming, Metal and CUDA decoding, with checks against NumPy. Transcribe is a 34B speech model. |
 | [Inkling-2 Small](docs/inkling.md) | 594B MoE with images (relative-bias attention, short convolutions, attention residual); the decoder on tiny checkpoints only |
 | [MiniCPM5-15B-A2.5B](docs/minicpm.md) | 15B MoE (2.5B active) with gated attention, sigmoid-routed experts; bf16 and GGUF, CUDA decoding |
 | [Raon-1 nano](docs/raon.md) | delta-rule linear attention and gated MLA on four residual streams, per-layer embeddings |
 | [Ripple-65B Preview](docs/ripple.md) | dense 65B with sliding and full attention layers, gated attention, value residuals; run as NVFP4 |
-| [Muse Glimmer 1.5 30B](docs/muse-glimmer.md) | dense 30B with images, sliding and global layers, gated attention; NVFP4 with quantized MLP inputs, INT4, GGUF and bf16, each with a DFlash-2 drafter; CUDA decoding |
+| [Muse Glimmer 1.5 30B](docs/muse-glimmer.md) | dense 30B with images, sliding and global layers, gated attention. NVFP4, INT4, GGUF and bf16 each have a DFlash-2 drafter. The [mapped NVFP4 copy](docs/muse-glimmer.md#mapped-nvfp4) supports streamed CUDA decoding. |
 | [Liquid LFM3 and LFM3-Omni](docs/lfm3.md) | conv and attention hybrid for small devices; Omni reads images and audio and answers in text or speech |
 | [Qwen3.8-Flash-Next](docs/qwen-flash-next.md) | 125B MoE with an n-gram embedding table |
-| [Qwen4](docs/qwen4.md) | Qwen4-35B-A3B: the release of Qwen3.8-Flash-Next's architecture, GGUF with images and MTP; OpenUncensored's edit of it |
+| [Qwen4](docs/qwen4.md) | Qwen4-35B-A3B uses Qwen3.8-Flash-Next's architecture. GGUF and [mixed-bit MLX](docs/qwen4.md#mlx-4bit) support images and MTP. Also covers OpenUncensored's variant. |
 | [Looped Qwen4](docs/looped-qwen4.md) | a loop adapter running Qwen4-35B-A3B's middle 16 layers 2 or 3 times per token (recurrent depth) |
-| [LookAtMyQuant](docs/lookatmyquant.md) | LookAtMyQuant's packed Qwen4-35B-A3B, its 3.5 GB split (cold experts and the n-gram table read from storage), router modes, iOS |
+| [LookAtMyQuant](docs/lookatmyquant.md) | LookAtMyQuant's packed Qwen4-35B-A3B, its 3.5 GB split, CPU and CUDA expert caches, router modes and iOS |
 | [Unlimited-OCR-2](docs/ocr.md) | document OCR: page images to text with layout, block-sparse attention |
 | [Unlimited-SVG](docs/unlimited-svg.md) | an image redrawn as SVG markup, on the same encoder and decoder |
 | [IBM Granite 4 and TwIL-8B](docs/granite.md) | Granite 4.1 / 4.2 and their fine-tunes, safetensors and GGUF |
@@ -184,7 +184,7 @@ optional.
 | [Performance](docs/performance.md) | measurements, GPU decoding, comparison with llama.cpp, quantization |
 | [Extra tests](docs/extra-tests.md) | local checkpoints, generated media, CUDA rollback and the ignored test inventory |
 | [Speculative decoding](docs/speculative-decoding.md) | drafters, MTP, multi-token passes, prompt lookup |
-| [Streaming weights from flash](docs/streaming.md) | models larger than RAM, mixed GPU / CPU decoding |
+| [Streaming weights from flash](docs/streaming.md) | [choose a cache or split](docs/streaming.md#choosing-a-cache-or-split), run models larger than RAM, mix GPU and CPU decoding |
 | [Platforms and accelerators](docs/platforms.md) | what runs where; CUDA, Vulkan |
 | [WebAssembly and the browser](docs/wasm.md) | WASI, WebGPU |
 | [Core ML / Apple Neural Engine](docs/coreml.md) | running and converting Core ML models |
