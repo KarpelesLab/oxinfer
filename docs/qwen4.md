@@ -1866,8 +1866,19 @@ system prompt the session holds) runs on the device's prompt plan as a longer on
 it ran on the host: 73 ms for 29 tokens against 404, a next turn of 16 to 27 tokens read
 after 94 to 112 ms against 253 to 379
 ([the measurements](performance.md#qwen4-prompt-passes-under-32-tokens-december-17)).
-Session snapshots on disk (`--prompt-cache`, `--save-session`) are still not written for
-Qwen4.
+
+### Session snapshots
+
+Qwen4 and Qwen4-Exp can resume a [session](sessions.md) from disk. A snapshot includes
+the n-gram token history and convolution state, the indexer's keys including its incomplete
+last block, and the recurrent and attention states for each pass through the layers.
+With MTP it also saves the draft layer's indexer and pending rows. Changing a loop adapter's
+metadata or weights changes the cache key. Sessions split across machines and requests using
+explicit positions cannot be saved.
+
+The default prompt cache can write these states and input tokens to disk. Use
+`--prompt-cache none` to disable automatic writes and reads. Use `--save-session FILE`
+and `--load-session FILE` for explicit continuation.
 
 Not done: CUDA on a card the weights do not
 fit (16 GB: the plans are declined, decoding stays on the CPU; not run), the MLX layout, the

@@ -337,7 +337,7 @@ for 128 alone.) Past 32 MB of them (`dspark::DEFER_BYTES`) the pending ones join
 once, as when read with it. The head the conversations share keeps its features whoever reads
 it. `OXINFER_DRAFT_PLAIN_PROMPTS=0` reads every prompt with the drafter, as before.
 `tests/plain_prompt_reuse.rs` checks the next turns on the CPU (Qwen3.5's DSpark draft and MTP
-layer with a prompt cache, Qwen4's MTP layer, Inkling-2's drafter). Not changed: Mistral 5's
+layer with a prompt cache, Qwen4's MTP layer with a prompt cache, Inkling-2's drafter). Not changed: Mistral 5's
 MTP head is fed by every pass, the batched steps included (one layer's key, value and indexer
 projections a token), and GLM-5.x's by each of its passes (a whole layer a token), which their
 plain replies do not use either; Mistral Large 4, DeepSeek V4 / V4.1 and Qwen4-Exp's DSpark

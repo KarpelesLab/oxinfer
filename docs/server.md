@@ -1576,8 +1576,8 @@ different or the same one. What a server does about it now:
   s and restored in 0.10 s where the pass took 2.5 s. A state is freed when the last
   request waiting for it has taken it. A restored state is the bytes the reader's session
   held, as a session restored from the prompt cache is, so the reply is the one the
-  request gets alone. Models whose sessions have no snapshot on their device (Qwen4,
-  Inkling-2 on a device) read each prompt themselves.
+  request gets alone. Qwen4 can share these snapshots too. Sessions without snapshot
+  support, including Inkling-2 on CUDA, read each prompt themselves.
 - **Short prompts go before a step that waits** (`prompt_burst=MS`, default 250): a batched
   step that is ready lets the short jobs that wait (256 prompt tokens or fewer left, a
   restore) go first while its rows have waited less than twice what the last step took,

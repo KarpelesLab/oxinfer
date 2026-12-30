@@ -41,7 +41,7 @@ fingerprint (checkpoint, precision, format, device, speculative decoding and its
 token prefix, with a size cap (`prompt_cache_gb`, default 20; least recently used first).
 `Engine::chat` restores the snapshot that saves the most of the prompt: for models without
 recurrent state (Gemma, Qwen3, Llama, with their drafts) any common prefix (the restored caches
-are cut back; GLM-5.3 and GLM-5.4 too), for Qwen3.5 / 3.6 / 3.8, Nemotron-H, Inkling-2, DeepSeek V4 / V4.1 and
+are cut back; GLM-5.3 and GLM-5.4 too), for Qwen3.5 / 3.6 / 3.8 / 4, Nemotron-H, Inkling-2, DeepSeek V4 / V4.1 and
 GLM-5.3-Flash (recurrent, convolution or compressor state cannot be cut back) a whole snapshot
 the prompt starts with. For the models
 without recurrent state it stores each conversation after its reply (left pending so the reply is
@@ -370,7 +370,8 @@ stored. The server's status page lists the snapshots per directory and model and
 (`POST /api/web/prompt-cache/clear`, `Api::clear_prompt_cache`; see
 [the server](server.md#status-cancelling-and-the-caches)).
 
-Families: Gemma 4 / 3, Qwen3, Qwen3.5 / 3.6 / 3.8 (dense, MoE, Qwen2.5-VL), Llama 3, with DSpark
+Families: Gemma 4 / 3, Qwen3, Qwen3.5 / 3.6 / 3.8 (dense, MoE, Qwen2.5-VL),
+[Qwen4 and Qwen4-Exp](qwen4.md#session-snapshots), Llama 3, with DSpark
 or MTP drafts and the Gemma 4 assistant drafter, [Nemotron-H](nemotron.md#session-snapshots), Inkling-2 (Small and Mini, with or without the
 MTP / DSpark drafter; on
 the CPU and on Metal, whose session buffers are read in place, the KV caches in their own f32 /
@@ -392,8 +393,7 @@ cycle, the indexers' keys and incomplete pools, GLM-5.3-Flash's KDA states, the 
 state and a DFlash-2 draft's; CPU; not a split model: `src/glm5_snap.rs` tests
 `snapshot_round_trip`, `flash_restored_session_takes_checkpoints`, `engine.rs`
 `glm_prompt_cache_and_sessions_restore`, `drafts_prompt_cache_restores`; see
-[glm.md](glm.md#sessions-and-the-prompt-cache)). Not (yet): Mistral Large 4, Qwen3.8-Flash-Next (Qwen4-Exp: n-gram and indexer state), Core ML
-models.
+[glm.md](glm.md#sessions-and-the-prompt-cache)). Mistral Large 4 and Core ML models lack snapshot support.
 
 Checks (M5 Max, Metal; the machine was shared with other jobs at load 30-95, which slowed the
 prefills): `examples/session_check.rs` prefills a ~3000-token prompt, writes the session, reads it
