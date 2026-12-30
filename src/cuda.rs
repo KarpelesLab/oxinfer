@@ -3254,7 +3254,7 @@ impl CudaBackend {
             }
             _ => {}
         }
-        if !self.pin_ranges(&ranges) {
+        if !self.pin_ranges(&ranges, false) {
             if owned != 0 {
                 mem_free(&self.cu, owned);
             }
@@ -4819,7 +4819,7 @@ impl CudaBackend {
             .iter()
             .flat_map(|j| j.mem.iter().map(|m| (m.as_ptr() as usize, m.len())))
             .collect();
-        self.pin_ranges(&ranges)
+        self.pin_ranges(&ranges, false)
     }
 
     /// Locks the pages of the memory `ranges` (address, length) that is not locked yet into
@@ -4828,7 +4828,9 @@ impl CudaBackend {
     /// ([`crate::batch::on_host`]), where the system refuses a lock (`RLIMIT_MEMLOCK`) or the
     /// pages would leave it less than its reserve ([`lock_room`]): no more matrices are read
     /// in place from then on, until locked memory is given back ([`Self::unpin_ranges`]).
-    fn pin_ranges(&self, ranges: &[(usize, usize)]) -> bool {
+    /// A speculative lock (`ahead`) can stop without disabling the
+    /// device or charging a fallback to a request it has not served.
+    fn pin_ranges(&self, ranges: &[(usize, usize)], ahead: bool) -> bool {
         if self.packed_off.load(Ordering::Relaxed) {
             return false;
         }
@@ -4849,8 +4851,13 @@ impl CudaBackend {
             }
         }
         let bytes: u64 = spans.iter().map(|s| (s.1 - s.0) as u64).sum();
-        let held: u64 = seen.values().map(|&l| l as u64).sum();
-        let refused = if lock_cap().is_some_and(|cap| held + bytes > cap) {
+        // With no explicit cap, avoid rescanning the entire set of
+        // locked matrices for every group of new experts.
+        let over = lock_cap().and_then(|cap| {
+            let held: u64 = seen.values().map(|&l| l as u64).sum();
+            (bytes > cap.saturating_sub(held)).then_some(held)
+        });
+        let refused = if let Some(held) = over {
             Some(format!(
                 "{} MB of weights are locked for the device already, as many as OXINFER_CUDA_LOCK_MAX_GB allows",
                 held >> 20
@@ -4875,6 +4882,9 @@ impl CudaBackend {
             (!ok).then(|| "the system refuses to lock the weights the device reads in place (RLIMIT_MEMLOCK)".to_string())
         };
         if let Some(why) = refused {
+            if ahead {
+                return false;
+            }
             *self.packed_why.lock().unwrap_or_else(|p| p.into_inner()) = why.clone();
             self.packed_off.store(true, Ordering::Relaxed);
             drop(seen);
@@ -5531,8 +5541,14 @@ impl Backend for CudaBackend {
         self.rows_in_place(k, &mut hj, true)
     }
 
+    fn can_prelock(&self, bytes: u64) -> bool {
+        host_rows()
+            && !self.packed_off.load(Ordering::Relaxed)
+            && lock_cap().is_none_or(|cap| bytes <= cap.saturating_sub(self.locked_inplace()))
+    }
+
     fn lock_inplace(&self, ranges: &[(usize, usize)]) -> bool {
-        host_rows() && self.pin_ranges(ranges)
+        host_rows() && self.pin_ranges(ranges, true)
     }
 
     fn unlock_inplace(&self, ranges: &[(usize, usize)]) {
@@ -7483,6 +7499,11 @@ mod tests {
         let want = run(&a).expect("a matrix read in place");
         let lost = crate::batch::host_fallbacks().0;
         set_lock_room(Some(0));
+        // A refused background prelock must leave the running request
+        // free to use previously locked weights.
+        assert!(!be.lock_inplace(&[(b.data.as_ptr() as usize, b.data.len())]));
+        assert!(be.takes_inplace(kind, 256));
+        assert_eq!(run(&a).as_ref(), Some(&want));
         assert!(run(&b).is_none(), "a lock without room was taken");
         assert!(crate::batch::host_fallbacks().0 > lost, "the refused lock was not reported");
         assert!(

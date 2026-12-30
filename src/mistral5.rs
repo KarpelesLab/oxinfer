@@ -3570,23 +3570,27 @@ impl<'a> Mistral5Model<'a> {
     /// at its first use. An expert a request reaches first is locked by that request. The
     /// thread ends with the model.
     fn prelock(&self) {
+        // A CPU self-check may be the first caller. Leave the decision
+        // to a pass that can actually use device experts.
+        if !device_steps() || device_experts() == DeviceExperts::Off {
+            return;
+        }
         self.prelock.get_or_init(|| {
             static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if !*ON.get_or_init(|| std::env::var("OXINFER_MISTRAL5_PRELOCK").map_or(true, |v| v.trim() != "0")) || !self.lockable() {
                 return None;
             }
             let be = crate::gpu::active()?;
-            if !be.takes_packed()
-                && !self
-                    .layers
-                    .iter()
-                    .any(|l| matches!(&l.ffn, Ffn::Moe(m, ..) if self.ggml_on_device(m)))
-            {
+            if !self.layers.iter().any(|l| match &l.ffn {
+                Ffn::Moe(m, ..) if m.packed.is_empty() => self.ggml_on_device(m),
+                Ffn::Moe(..) => be.takes_packed(),
+                _ => false,
+            }) {
                 return None;
             }
             let ranges = self.expert_mem();
             let bytes: u64 = ranges.iter().map(|r| r.1 as u64).sum();
-            if ranges.is_empty() || crate::platform::memory_headroom().is_none_or(|h| h / 2 < bytes) {
+            if ranges.is_empty() || !be.can_prelock(bytes) || crate::platform::memory_headroom().is_none_or(|h| h / 2 < bytes) {
                 return None;
             }
             let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

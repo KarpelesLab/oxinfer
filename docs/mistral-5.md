@@ -573,17 +573,21 @@ which are nearly all of a step's time:
   that stays: a server holds 44.6 GiB locked from its first request on (`VmLck` 46,792,716
   kB), where locking at first use held 24.4 GiB after one request and 39.6 GiB after 106.
   They are unlocked when the model is dropped, an idle unload included. The thread is not
-  started unless the experts fit in half the available memory after the system reserve.
+  started unless the experts fit in half the available memory after the system reserve
+  and under the remaining `OXINFER_CUDA_LOCK_MAX_GB` cap. It also stays off when the
+  device cannot use those experts, including with `OXINFER_MISTRAL5_DEVICE_EXPERTS=0`
+  or `OXINFER_MISTRAL5_DEVICE_STEPS=0`. A CPU self-check leaves the decision to the
+  first device request.
   Before each group of 64 ranges the thread checks that the remaining experts still fit
   in half the current headroom. If memory gets tight or the reading fails, it leaves
-  further locks to requests as they use those experts. `OXINFER_CUDA_LOCK_MAX_GB=N`
-  caps what is locked. Where a lock is not to be had
+  further locks to requests as they use those experts. A refused background lock
+  alone no longer disables device execution. Where a request cannot obtain a lock
   (the cap, `RLIMIT_MEMLOCK`, or memory that other processes took since the load:
   `platform::memory_headroom`), nothing fails: from then on every expert is the host's,
   locked or not, so that a reply is not computed half one way and half the other, a line on
   stderr says so once a request, `/health` counts the request in `host_fallbacks`, and the
-  device reads them again once locked memory was given back. Measured on Nano: with a cap
-  of 4 GB "4080 MB of weights are locked for the device already, as many as
+  device reads them again once locked memory was given back. Earlier measurements
+  on Nano with a cap of 4 GB gave "4080 MB of weights are locked for the device already, as many as
   OXINFER_CUDA_LOCK_MAX_GB allows" and 17.6 tok/s; with `ulimit -l` at 1 GB "the system
   refuses to lock the weights the device reads in place (RLIMIT_MEMLOCK)" and 17.2 tok/s
   (17.2 to 18.2 with the lock). A checkpoint larger than the memory available at its load
@@ -594,6 +598,14 @@ which are nearly all of a step's time:
   after it is dropped.) `prelock_checks_the_remaining_experts_between_groups` simulates
   falling memory and missing readings. Memory can still change during a group. No live
   machine was deliberately pushed into an out-of-memory condition.
+
+  On a DGX Spark a generated three-layer fixture with 512 experts per layer locked
+  5,133,828,096 bytes with device experts disabled before this check. It now locks
+  zero, with identical hidden rows and logits. With a 0.6 GiB cap and device experts
+  enabled, a one-token prompt locked 100,270,080 bytes and its first step matched
+  the uncapped run bit for bit, including after rewind. Previously the background
+  thread exhausted the cap during that step and rewind repeated only 51 of 304
+  logit values exactly. The ten highest scores were still in the same order.
 - **A step's time on a DGX Spark**, as stored, once its experts' pages are locked: 53 ms, of which the recurrent blocks 20.0, the
   routed experts 10.7, the dense feed-forwards and shared experts 9.6, the vocabulary 6.4
   and the attention blocks 2.7 (`--profile`).

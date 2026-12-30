@@ -307,6 +307,12 @@ pub trait Backend: Send + Sync {
     fn takes_inplace(&self, _kind: crate::ggml::GgmlType, _n_in: usize) -> bool {
         false
     }
+    /// Can the device lock another `bytes` of weights ahead of a request?
+    /// If the configured cap would stop it, let each request lock only the
+    /// experts it actually needs. A later lock can still be refused.
+    fn can_prelock(&self, _bytes: u64) -> bool {
+        false
+    }
     /// Locks the memory `ranges` (address, length), which [`Self::matvec_packed`] or
     /// [`Self::matvec_inplace`] will read, into memory ahead of its first use there (each
     /// does it for what it has not seen: this is for a caller that knows what is coming, off
