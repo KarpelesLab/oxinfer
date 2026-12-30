@@ -1562,9 +1562,9 @@ impl<'a> NemotronModel<'a> {
     /// bits of [`Self::forward_hidden`] of its session's token alone. The matrices every row
     /// goes through (Mamba-2's projections, the attention's, the shared experts, the MLPs)
     /// take the rows together on the decode kernels, whose rows do not depend on the rows
-    /// beside them; what belongs to a session (the convolution and the states of its Mamba-2
-    /// blocks, its attention over its own cache, its routed experts) runs row by row, as in
-    /// its own step. None, with nothing run, for sessions with interventions.
+    /// beside them. Quantized routed experts likewise take the rows that picked them together.
+    /// The Mamba-2 convolution and states and each session's attention over its own cache run
+    /// row by row. None, with nothing run, for sessions with interventions.
     fn host_step_batch(&self, sess: &mut [&mut NemotronSession], toks: &[u32]) -> Option<Vec<f32>> {
         let b = sess.len();
         if !(2..=self.host_batch_width()).contains(&b) || toks.len() != b || sess.iter().any(|s| s.iv.active()) {
@@ -1651,8 +1651,10 @@ impl<'a> NemotronModel<'a> {
                         .map(|lg| route_sigmoid(lg, &m.bias, c.num_experts_per_tok, c.routed_scaling_factor as f32))
                         .collect();
                     self.need_experts(l, ne, &routes);
-                    for ((xr, r), yr) in hn.chunks(h).zip(&routes).zip(o.chunks_mut(h)) {
-                        self.moe_routed_row(m, xr, r, yr, None);
+                    if !self.moe_routed_batch(m, &hn, &routes, &mut o) {
+                        for ((xr, r), yr) in hn.chunks(h).zip(&routes).zip(o.chunks_mut(h)) {
+                            self.moe_routed_row(m, xr, r, yr, None);
+                        }
                     }
                 }
                 Mixer::Mlp(m) => self.mlp_forward(m, &hn, b, &mut o, None, Target::Mlp),
@@ -1696,7 +1698,9 @@ impl<'a> NemotronModel<'a> {
         self.need_experts(layer, ne, &routes);
         let hook = hook.filter(|k| k.experts());
         if t == 1 {
-            self.moe_routed_row(m, x, &routes[0], y, hook);
+            if hook.is_some() || !self.moe_routed_batch(m, x, &routes, y) {
+                self.moe_routed_row(m, x, &routes[0], y, hook);
+            }
             return;
         }
         // Each expert's tokens gathered into one segment (padded to whole GEMM tiles), all
@@ -1755,6 +1759,72 @@ impl<'a> NemotronModel<'a> {
                 axpy(yr, w, &o[i * h..(i + 1) * h]);
             }
         });
+    }
+
+    /// Decode the routes of one or more sessions. Give each expert all its rows in
+    /// a single job, and the pool all the experts in one batch per projection. The
+    /// shared expert has already written `y`. Return false before writing anything
+    /// if a projection needs the regular one-row path.
+    fn moe_routed_batch(&self, m: &Moe, x: &[f32], routes: &[Vec<(usize, f32)>], y: &mut [f32]) -> bool {
+        use crate::model::{cpu_decode_kernels, linear_batch_q};
+        use crate::quant::{ActUse, act_planes, quantize_act_n};
+        if !moe_batched() {
+            return false;
+        }
+        let (h, mi, t) = (self.cfg.hidden_size, self.cfg.moe_intermediate_size, routes.len());
+        // Each output goes back to its original route slot. Traversing the slots in
+        // token and route order below preserves the single-session sum exactly.
+        let mut by_id = vec![usize::MAX; m.up.len()];
+        let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
+        let mut slots = Vec::new();
+        for (ti, route) in routes.iter().enumerate() {
+            for &(e, w) in route {
+                if by_id[e] == usize::MAX {
+                    by_id[e] = groups.len();
+                    groups.push((e, Vec::new()));
+                }
+                let id = by_id[e];
+                slots.push((ti, id, groups[id].1.len(), w));
+                groups[id].1.push(ti);
+            }
+        }
+        for (e, rows) in &groups {
+            for (l, n_out, n_in) in [(&m.up[*e], mi, h), (&m.down[*e], h, mi)] {
+                if l.active_lora().is_some() || !cpu_decode_kernels(l, n_out, n_in, rows.len()) {
+                    return false;
+                }
+            }
+        }
+        // Both projections normally run as plain linear()s with the model's dense
+        // activation precision. Keep that precision including any caller override.
+        let np = act_planes(ActUse::Dense);
+        let mut xs = vec![quantize_act_n(x, t, h, np)];
+        let mut a: Vec<_> = groups.iter().map(|(_, rows)| vec![0f32; rows.len() * mi]).collect();
+        let mut jobs = Vec::with_capacity(groups.len());
+        for ((e, rows), out) in groups.iter().zip(&mut a) {
+            let i = if rows.len() == t {
+                0
+            } else {
+                xs.push(xs[0].gather(rows));
+                xs.len() - 1
+            };
+            jobs.push((&m.up[*e], i, out.as_mut_slice()));
+        }
+        linear_batch_q(&xs, &mut jobs);
+        drop(jobs);
+        let mut jobs = Vec::with_capacity(groups.len());
+        xs.clear();
+        let mut outs: Vec<_> = groups.iter().map(|(_, rows)| vec![0f32; rows.len() * h]).collect();
+        for (((e, rows), v), out) in groups.iter().zip(&mut a).zip(&mut outs) {
+            relu2(v);
+            jobs.push((&m.down[*e], xs.len(), out.as_mut_slice()));
+            xs.push(quantize_act_n(v, rows.len(), mi, np));
+        }
+        linear_batch_q(&xs, &mut jobs);
+        for (ti, id, i, w) in slots {
+            axpy(&mut y[ti * h..(ti + 1) * h], w, &outs[id][i * h..(i + 1) * h]);
+        }
+        true
     }
 
     /// One row's routed experts `r` added to `y` (a decode step: every chosen expert sees the
@@ -3036,7 +3106,8 @@ pub(crate) mod tests {
     /// matrices) gives each
     /// session the logits of its own step, bit for bit, and leaves it the states of that
     /// step: in float32 (the tiny checkpoint as it is), bf16, q8, q4 and from a GGUF file,
-    /// for 2 to 16 sessions of different lengths.
+    /// for 1 to 16 sessions of different lengths. Run the reference with one routed
+    /// expert at a time, including in the single-session case.
     #[test]
     fn requests_at_once_read_the_weights_once_on_the_cpu() {
         crate::pool::init(3);
@@ -3047,7 +3118,7 @@ pub(crate) mod tests {
             "intermediate_size": 64, "moe_intermediate_size": 32, "moe_shared_expert_intermediate_size": 64,
         });
         let check = |what: &str, m: &NemotronModel| {
-            for n in [2usize, 3, 7, 8, 9, 15, 16] {
+            for n in [1usize, 2, 3, 7, 8, 9, 15, 16] {
                 let mut together: Vec<NemotronSession> = (0..n)
                     .map(|k| {
                         let mut s = m.new_session();
@@ -3061,12 +3132,14 @@ pub(crate) mod tests {
                     let t: Vec<u32> = (0..n as u32).map(|k| (k * 31 + step * 7 + 2) % 48).collect();
                     let mut refs: Vec<&mut NemotronSession> = together.iter_mut().collect();
                     let all = m.forward_batch(&mut refs, &t);
+                    set_moe_batched(false);
                     for (k, s) in alone.iter_mut().enumerate() {
                         assert!(
                             bits(&m.forward(s, &[t[k]])) == bits(&all[k]),
                             "{what}, {n} together, step {step}: row {k} is not its step alone"
                         );
                     }
+                    set_moe_batched(true);
                 }
                 for (a, b) in together.iter_mut().zip(alone.iter_mut()) {
                     assert_eq!(a.pos, b.pos);
