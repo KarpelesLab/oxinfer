@@ -1446,6 +1446,38 @@ pub(crate) fn quantize_act_planes(x: &[f32], t: usize, n_in: usize, per32: bool,
     xa
 }
 
+/// Activation rows gathered for a matmul. Down projections and column tiles
+/// take consecutive rows. Up projections can select arbitrary input tokens.
+enum ActRows<'a> {
+    Range(std::ops::Range<usize>),
+    Indices(&'a [usize]),
+}
+
+impl ActRows<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Range(r) => r.len(),
+            Self::Indices(ids) => ids.len(),
+        }
+    }
+
+    fn pick<T: Copy>(&self, v: &[T], per: usize) -> Vec<T> {
+        if v.is_empty() {
+            return Vec::new();
+        }
+        match self {
+            Self::Range(r) => v[r.start * per..r.end * per].to_vec(),
+            Self::Indices(ids) => {
+                let mut out = Vec::with_capacity(ids.len() * per);
+                for &i in *ids {
+                    out.extend_from_slice(&v[i * per..(i + 1) * per]);
+                }
+                out
+            }
+        }
+    }
+}
+
 impl QAct {
     /// What the decode kernels read: the planes when the activations have several
     /// ([`QAct::planes`]: as many times the rows), else these.
@@ -1456,36 +1488,44 @@ impl QAct {
     /// Rows `rows` (in that order) as their own `QAct`: the same values as quantizing those rows
     /// of the input alone, since every row is quantized on its own.
     pub fn gather(&self, rows: &[usize]) -> QAct {
-        let n = self.n_in;
-        let bpr = n / QBLOCK;
-        // (A form these activations do not have stays empty.)
-        fn pick<T: Copy>(v: &[T], per: usize, rows: &[usize]) -> Vec<T> {
-            if v.is_empty() {
-                return Vec::new();
-            }
-            rows.iter().flat_map(|&r| v[r * per..(r + 1) * per].iter().copied()).collect()
+        if let Some(&start) = rows.first()
+            && rows.iter().enumerate().all(|(i, &r)| r == start + i)
+        {
+            return self.gather_range(start..start + rows.len());
         }
+        self.gather_rows(&ActRows::Indices(rows), 1)
+    }
+
+    /// A contiguous range of rows, without building a list of row numbers.
+    pub(crate) fn gather_range(&self, rows: std::ops::Range<usize>) -> QAct {
+        self.gather_rows(&ActRows::Range(rows), 1)
+    }
+
+    /// One selection copies `stride` physical rows per token, so a token's
+    /// activation planes can also be copied as a single range.
+    fn gather_rows(&self, rows: &ActRows, stride: usize) -> QAct {
+        let n = self.n_in * stride;
+        let bpr = n / QBLOCK;
         QAct {
-            q: pick(&self.q, n, rows),
-            scales: pick(&self.scales, bpr, rows),
-            sums: pick(&self.sums, bpr, rows),
-            fsums: pick(&self.fsums, bpr, rows),
-            hsums: pick(&self.hsums, 2 * bpr, rows),
-            neg8: pick(&self.neg8, bpr, rows),
-            neg32h: pick(&self.neg32h, 2 * bpr, rows),
-            t: rows.len(),
-            n_in: n,
+            q: rows.pick(&self.q, n),
+            scales: rows.pick(&self.scales, bpr),
+            sums: rows.pick(&self.sums, bpr),
+            fsums: rows.pick(&self.fsums, bpr),
+            hsums: rows.pick(&self.hsums, 2 * bpr),
+            neg8: rows.pick(&self.neg8, bpr),
+            neg32h: rows.pick(&self.neg32h, 2 * bpr),
+            t: rows.len() * stride,
+            n_in: self.n_in,
             per32: self.per32,
             k: self.k.as_ref().map(|k| Q8K {
-                q: pick(&k.q, n, rows),
-                d: pick(&k.d, n / QK8K, rows),
-                s: pick(&k.s, n / 32, rows),
-                bs: pick(&k.bs, n / 16, rows),
+                q: rows.pick(&k.q, n),
+                d: rows.pick(&k.d, n / QK8K),
+                s: rows.pick(&k.s, n / 32),
+                bs: rows.pick(&k.bs, n / 16),
             }),
             planes: self.planes.as_ref().map(|w| {
                 let p = w.t / self.t.max(1);
-                let all: Vec<usize> = rows.iter().flat_map(|&r| p * r..p * (r + 1)).collect();
-                Box::new(w.gather(&all))
+                Box::new(w.gather_rows(rows, stride * p))
             }),
             groups: std::sync::OnceLock::new(),
             #[cfg(target_arch = "x86_64")]
@@ -1514,10 +1554,9 @@ impl QAct {
             (0..n)
                 .map(|g| {
                     let (a, b) = (per * (g * tokens / n), per * ((g + 1) * tokens / n));
-                    let rows: Vec<usize> = (a..b).collect();
                     RowGroup {
                         c0: a,
-                        xa: self.gather(&rows),
+                        xa: self.gather_range(a..b),
                         pairs: std::sync::OnceLock::new(),
                     }
                 })
@@ -2305,11 +2344,13 @@ mod plane_tests {
                 }
             }
             // Rows gathered: the planes of those rows.
-            let g = xa.gather(&[2, 0]);
-            let alone: Vec<f32> = [&x[2 * n..3 * n], &x[..n]].concat();
-            let ga = quantize_act_n(&alone, 2, n, np);
-            same(&g, &ga, "gathered rows");
-            same(g.planes.as_deref().unwrap(), ga.planes.as_deref().unwrap(), "gathered planes");
+            for ids in [&[2, 0][..], &[1, 2], &[2], &[0, 2, 0, 1]] {
+                let g = xa.gather(ids);
+                let alone: Vec<f32> = ids.iter().flat_map(|&i| x[i * n..(i + 1) * n].iter().copied()).collect();
+                let ga = quantize_act_n(&alone, ids.len(), n, np);
+                same(&g, &ga, "gathered rows");
+                same(g.planes.as_deref().unwrap(), ga.planes.as_deref().unwrap(), "gathered planes");
+            }
             // Filled block by block.
             let fill = QActFill::new(t, n, np);
             for ti in 0..t {

@@ -752,14 +752,14 @@ impl<'a> Experts<'a> {
         let mut xs: Vec<crate::quant::QAct> = toks
             .iter()
             .map(|tk| {
-                let rows: Vec<usize> = (row..row + tk.len()).collect();
+                let g = aq.gather_range(row..row + tk.len());
                 row += tk.len();
-                aq.gather(&rows)
+                g
             })
             .collect();
         if let Some(s) = shared {
             xs.push(if same {
-                aq.gather(&(total..total + t).collect::<Vec<_>>())
+                aq.gather_range(total..total + t)
             } else {
                 crate::quant::quantize_act_n(&sgu, t, s.inter, np)
             });
@@ -847,13 +847,13 @@ impl<'a> Experts<'a> {
         let mut xs: Vec<crate::quant::QAct> = toks
             .iter()
             .map(|tk| {
-                let rows: Vec<usize> = (row..row + tk.len()).collect();
+                let g = aq.gather_range(row..row + tk.len());
                 row += tk.len();
-                aq.gather(&rows)
+                g
             })
             .collect();
         if shared.is_some() {
-            xs.push(aq.gather(&(row..row + t).collect::<Vec<_>>()));
+            xs.push(aq.gather_range(row..row + t));
         }
         let mut outs: Vec<Vec<f32>> = toks.iter().map(|tk| vec![0f32; tk.len() * h]).collect();
         let mut jobs: Vec<(&Lin, usize, &mut [f32])> = used
