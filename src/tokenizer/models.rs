@@ -232,12 +232,12 @@ impl Model {
         }
     }
 
-    pub fn get_vocab(&self) -> HashMap<String, u32> {
+    pub fn vocab(&self) -> &HashMap<String, u32> {
         match self {
-            Model::Bpe(m) => m.vocab.ids.clone(),
-            Model::Unigram(m) => m.ids.clone(),
-            Model::WordPiece(m) => m.vocab.ids.clone(),
-            Model::WordLevel(m) => m.vocab.ids.clone(),
+            Model::Bpe(m) => &m.vocab.ids,
+            Model::Unigram(m) => &m.ids,
+            Model::WordPiece(m) => &m.vocab.ids,
+            Model::WordLevel(m) => &m.vocab.ids,
         }
     }
 

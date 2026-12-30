@@ -37,6 +37,11 @@ fn char_bytes() -> &'static [Option<u8>] {
 /// alphabet (e.g. an added token containing a space) is literal UTF-8 in
 /// its entirety, even if its first characters looked like encoded bytes.
 pub(super) fn byte_level<'a>(tokens: impl Iterator<Item = &'a str>) -> String {
+    let bytes = byte_level_bytes(tokens);
+    String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+pub(super) fn byte_level_bytes<'a>(tokens: impl Iterator<Item = &'a str>) -> Vec<u8> {
     let map = char_bytes();
     let mut bytes = Vec::with_capacity(tokens.size_hint().1.unwrap_or_default());
     for token in tokens {
@@ -51,7 +56,7 @@ pub(super) fn byte_level<'a>(tokens: impl Iterator<Item = &'a str>) -> String {
             }
         }
     }
-    String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+    bytes
 }
 
 fn wordpiece_cleanup(s: &str) -> String {

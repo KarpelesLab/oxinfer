@@ -164,8 +164,7 @@ impl Vocab {
     /// alphabet or the `<0xNN>` form, checked against that decoding.
     pub fn new(tok: &Tokenizer) -> Self {
         let added = tok.get_added_tokens_decoder();
-        let vocab = tok.get_vocab(true);
-        let n = vocab.values().copied().max().map_or(0, |m| m as usize + 1);
+        let n = tok.entries().map(|(_, id)| id).max().map_or(0, |m| m as usize + 1);
         let mut tokens: Vec<(Vec<u8>, bool)> = vec![(Vec::new(), false); n];
         let decode = |ids: &[u32]| tok.decode(ids, false).unwrap_or_default();
         let anchor = ["a", "A", "x", "0"]
@@ -174,12 +173,16 @@ impl Vocab {
             .find(|id| !added.contains_key(id) && !decode(&[*id]).is_empty());
         let base = anchor.map(|a| decode(&[a])).unwrap_or_default();
         let alphabet = byte_level();
-        for (text, &id) in &vocab {
+        for (text, id) in tok.entries() {
             if let Some(a) = added.get(&id) {
                 tokens[id as usize] = (a.content.clone().into_bytes(), false);
                 continue;
             }
             let Some(anchor) = anchor else { continue };
+            if let Some(bytes) = tok.byte_level_token(id) {
+                tokens[id as usize] = (bytes, true);
+                continue;
+            }
             let both = decode(&[anchor, id]);
             let Some(rest) = both.strip_prefix(base.as_str()) else { continue };
             if rest.is_empty() {

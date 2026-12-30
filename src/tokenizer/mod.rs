@@ -932,11 +932,27 @@ impl Tokenizer {
 
     /// The whole vocabulary (token -> id), optionally with the added tokens.
     pub fn get_vocab(&self, with_added_tokens: bool) -> HashMap<String, u32> {
-        let mut v = self.model.get_vocab();
+        let mut v = self.model.vocab().clone();
         if with_added_tokens {
             v.extend(self.added_ids.iter().map(|(t, &id)| (t.clone(), id)));
         }
         v
+    }
+
+    /// For building the token trie without copying the vocabulary. An
+    /// added token already in the model appears twice under the same id.
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (&str, u32)> {
+        self.model.vocab().iter().chain(&self.added_ids).map(|(s, &id)| (s.as_str(), id))
+    }
+
+    /// A byte-level decoder gives a token the same bytes in any position,
+    /// including the bytes of incomplete UTF-8 sequences.
+    pub(crate) fn byte_level_token(&self, id: u32) -> Option<Vec<u8>> {
+        if matches!(self.decoder, Some(Decoder::ByteLevel)) {
+            Some(decode::byte_level_bytes(std::iter::once(self.token_str(id)?)))
+        } else {
+            None
+        }
     }
 
     /// `text` through the normalizer (`backend_tokenizer.normalizer.normalize_str`); unchanged

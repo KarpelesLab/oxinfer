@@ -566,6 +566,29 @@ fn forced_calls_need_tools_a_syntax_and_a_supported_schema() {
 }
 
 #[test]
+fn byte_level_trie_matches_decoding_with_an_anchor() {
+    // A standalone ByteLevel decoder can supply raw bytes directly. A
+    // Sequence containing it uses the general two-token decode.
+    let spec = r#"{
+        "added_tokens": [{"id": 8, "content": "<end>", "special": true, "normalized": false}],
+        "decoder": {"type": "ByteLevel"},
+        "model": {"type": "BPE", "vocab": {"a":0, "Ã":1, "©":2, "Ġa":3, "Ġliteral 語":4, "Ã©":5, "<0x20>":6, "�":7}, "merges":[]}
+    }"#;
+    let direct = Vocab::new(&Tokenizer::from_bytes(spec).unwrap());
+    let sequence = spec.replace(
+        r#"{"type": "ByteLevel"}"#,
+        r#"{"type":"Sequence","decoders":[{"type":"ByteLevel"}]}"#,
+    );
+    let general = Vocab::new(&Tokenizer::from_bytes(sequence).unwrap());
+    assert_eq!(direct.bytes, general.bytes);
+    assert_eq!(direct.plain, general.plain);
+    assert_eq!(direct.bytes(1), [0xc3]);
+    assert_eq!(direct.bytes(2), [0xa9]);
+    assert_eq!(direct.bytes(4), "Ġliteral 語".as_bytes());
+    assert!(!direct.plain(8));
+}
+
+#[test]
 fn byte_level_alphabet() {
     let a = byte_level();
     assert_eq!(a.len(), 256);
