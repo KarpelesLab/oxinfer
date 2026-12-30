@@ -7,6 +7,13 @@ with the same transformer. `src/qwen_image/` follows diffusers' `QwenImageEditPl
 Qwen-Image-2.1 and Qwen-Image-2.1-Turbo, a different and smaller model for both text to image and
 editing, have [their own section](#qwen-image-21-and-qwen-image-21-turbo).
 
+**Qwen-Image-3.5** was [announced on December 30, 2026](https://qwen.ai/blog?id=qwen-image-3.5)
+as a [QwenCloud model](https://docs.qwencloud.com/models/qwen-image-3-5).
+At launch there was no public checkpoint to run locally. oxinfer does
+not forward images or prompts to that service or substitute another
+model. For local generation and editing, choose `Qwen/Qwen-Image-2.1`
+or `Qwen/Qwen-Image-2.1-Turbo` explicitly.
+
 ```sh
 # full quality: 40 steps, true CFG 4 with a " " negative prompt (Qwen's recommended settings)
 ./target/release/oxinfer --model Qwen/Qwen-Image-Edit-2511 --mmap --init-image fox.png \

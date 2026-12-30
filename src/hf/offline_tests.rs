@@ -907,3 +907,25 @@ fn file_names_out_of_the_cache_folder_are_refused() {
 }
 
 mod integrity_tests;
+
+#[test]
+fn qwen_image_service_name_never_substitutes_a_different_model() {
+    let (at, hits) = serve(|head, s| {
+        assert!(path_of(head).starts_with("/api/models/Qwen/Qwen-Image-3.5?"));
+        reply(s, "401 Unauthorized", "", b"{}");
+    });
+    let (root, _) = cache("hosted-image", "Qwen/Qwen-Image-3.5");
+    net::with_cfg(cfg_of(at), || {
+        let err = resolve("qwen-image-3.5", Some(&root)).unwrap_err();
+        assert!(err.to_string().contains("QwenCloud"));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        let err = resolve("Qwen/Qwen-Image-3.5", Some(&root)).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("QwenCloud") && msg.contains("401"), "{msg}");
+        let local = root.join("Qwen-Image-3.5");
+        std::fs::create_dir_all(&local).unwrap();
+        assert_eq!(resolve(local.to_str().unwrap(), Some(&root)).unwrap(), local);
+    });
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    std::fs::remove_dir_all(root).unwrap();
+}

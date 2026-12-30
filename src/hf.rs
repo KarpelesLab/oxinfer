@@ -108,6 +108,10 @@ fn report(p: &Progress) {
     }
 }
 
+// Service model IDs are sometimes passed in place of a checkpoint. A
+// directory with the same name or a working repository still takes priority.
+const QWEN_IMAGE_35: &str = "Qwen-Image-3.5 is a hosted QwenCloud model. Local inference requires downloadable weights. For local generation and editing, Qwen/Qwen-Image-2.1 and Qwen/Qwen-Image-2.1-Turbo are separate models.";
+
 /// A local directory is used as is; otherwise `spec` must be a repo id (`org/name`), which is
 /// fetched into the cache (if needed) and its directory returned. For `org/name:QUANT` the
 /// repository's vision projector comes along when it has one ([`resolve_with`] with
@@ -137,6 +141,9 @@ pub fn resolve_for(spec: &str, cache_dir: Option<&Path>, mmproj: &crate::pixtral
     }
     if let Some(model) = crate::gguf::local_model(p)? {
         return Ok(model);
+    }
+    if spec.eq_ignore_ascii_case("qwen-image-3.5") {
+        bail!("{QWEN_IMAGE_35}");
     }
     // A GigaAM checkpoint of Sber's CDN by the reference's name (`gigaam:v2_rnnt`).
     if let Some(name) = spec.strip_prefix("gigaam:") {
@@ -1449,6 +1456,9 @@ fn list_hf(cfg: &net::Cfg, repo: &str, total: Duration) -> Result<Listing> {
     let resp = net::send(net::request(cfg, &api, true)?, total).with_context(|| api.clone())?;
     match resp.status {
         200 => {}
+        401 | 403 | 404 if name.eq_ignore_ascii_case("Qwen/Qwen-Image-3.5") => {
+            bail!("{repo}: no checkpoint available from {hf} (HTTP {}). {QWEN_IMAGE_35}", resp.status)
+        }
         // (Without a token the hub answers 401 for a repository that does not exist, too.)
         401 | 403 => bail!("{}", token::denied(repo, resp.status)),
         404 => bail!("{repo}: repository not found on {hf}"),
