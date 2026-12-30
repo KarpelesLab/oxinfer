@@ -1626,20 +1626,16 @@ impl ModelFiles {
         let (gw, gs, gb) = (words::<u32>(&gw), words::<u16>(&gs), words::<u16>(&gb));
         let (uw, us, ub) = (words::<u32>(&uw), words::<u16>(&us), words::<u16>(&ub));
         let (wn, gn) = (n_out * n_in / 8, n_out * n_in / mg.group);
-        if gw.len() != n_exp * wn || uw.len() != n_exp * wn || gs.len() != n_exp * gn || us.len() != n_exp * gn {
+        if gw.len() != n_exp * wn || uw.len() != n_exp * wn || [gs.len(), gb.len(), us.len(), ub.len()].iter().any(|&n| n != n_exp * gn) {
             bail!("tensors {gate} / {up}: MLX parts do not match {n_exp} experts of [{n_out}, {n_in}]");
         }
-        let cat = |a: &[u32], b: &[u32]| [a, b].concat();
-        let cat16 = |a: &[u16], b: &[u16]| [a, b].concat();
         Ok(Some(
             (0..n_exp)
                 .map(|e| {
                     let (w, s) = (e * wn..(e + 1) * wn, e * gn..(e + 1) * gn);
-                    crate::quant::from_mlx_q4(
-                        &cat(&gw[w.clone()], &uw[w]),
-                        &cat16(&gs[s.clone()], &us[s.clone()]),
-                        &cat16(&gb[s.clone()], &ub[s]),
-                        2 * n_out,
+                    crate::quant::from_mlx_q4_parts(
+                        &[(&gw[w.clone()], &gs[s.clone()], &gb[s.clone()]), (&uw[w], &us[s.clone()], &ub[s])],
+                        n_out,
                         n_in,
                         mg.group,
                     )

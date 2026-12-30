@@ -1699,40 +1699,103 @@ fn quantize_q4_from<T: WeightInput>(w: &[T], n_out: usize, n_in: usize) -> Q4Mat
 /// `offsets` float16 `[n_out, n_in / group]`; a weight is `(code + offset) * scale`) as Q4 with
 /// offsets: the block scale is the group's, the group's term `(8 + offset) * scale` in bf16.
 pub fn from_packed_q4(packed: &[u8], scales: &[u16], offsets: &[u16], n_out: usize, n_in: usize, group: usize) -> Q4Matrix {
-    assert!(group.is_multiple_of(QBLOCK) && n_in.is_multiple_of(group));
-    assert_eq!(packed.len(), n_out * n_in / 2);
-    let gpr = n_in / group;
-    assert_eq!(scales.len(), n_out * gpr);
-    assert_eq!(offsets.len(), n_out * gpr);
-    let bpr = n_in / QBLOCK;
-    let mut q = PageVec::<u8>::zeroed(n_out * n_in / 2);
+    affine_q4::<false>(1, |_| (packed, scales, offsets), n_out, n_in, group)
+}
+
+/// Repacks an MLX affine 4-bit matrix (`w = scale * q + bias` per group of `group` elements, eight
+/// nibbles per little-endian u32, low nibble first) into Q4_0 layout plus per-group offsets:
+/// `scale * q + bias = scale * (q - 8) + (bias + 8 * scale)`. The nibbles carry over unchanged.
+pub fn from_mlx_q4(w: &[u32], scales: &[u16], biases: &[u16], n_out: usize, n_in: usize, group: usize) -> Q4Matrix {
+    from_mlx_q4_parts(&[(w, scales, biases)], n_out, n_in, group)
+}
+
+type MlxQ4Part<'a> = (&'a [u32], &'a [u16], &'a [u16]);
+
+/// Write the parts in row order to a single Q4 matrix, each part
+/// shaped `[rows, n_in]`. In particular the expert gate and up rows
+/// share the destination without concatenating their checkpoint data.
+pub(crate) fn from_mlx_q4_parts(parts: &[MlxQ4Part<'_>], rows: usize, n_in: usize, group: usize) -> Q4Matrix {
+    #[cfg(target_endian = "big")]
+    let bytes: Vec<Vec<u8>> = parts
+        .iter()
+        .map(|(w, _, _)| w.iter().flat_map(|x| x.to_le_bytes()).collect())
+        .collect();
+    affine_q4::<true>(
+        parts.len(),
+        |i| {
+            let (w, s, b) = parts[i];
+            #[cfg(target_endian = "little")]
+            // SAFETY: u32 has no padding, all its bytes are initialized
+            // and the byte slice shares its lifetime and needs no alignment.
+            let codes = unsafe { std::slice::from_raw_parts(w.as_ptr().cast::<u8>(), std::mem::size_of_val(w)) };
+            #[cfg(target_endian = "big")]
+            let codes = {
+                let _ = w;
+                bytes[i].as_slice()
+            };
+            (codes, s, b)
+        },
+        rows,
+        n_in,
+        group,
+    )
+}
+
+/// Both formats store adjacent codes in one byte. MLX stores BF16
+/// scales and biases, Glimmer stores F16 scales and code offsets.
+fn affine_q4<'a, const MLX: bool>(
+    count: usize,
+    part: impl Fn(usize) -> (&'a [u8], &'a [u16], &'a [u16]) + Sync,
+    rows: usize,
+    n_in: usize,
+    group: usize,
+) -> Q4Matrix {
+    assert!(group != 0 && n_in != 0 && group.is_multiple_of(QBLOCK) && n_in.is_multiple_of(group));
+    let (bpr, gpr) = (n_in / QBLOCK, n_in / group);
+    let n_out = count.checked_mul(rows).expect("too many Q4 rows");
+    let n_weights = n_out.checked_mul(n_in).expect("Q4 dimensions overflow");
+    for i in 0..count {
+        let (p, s, b) = part(i);
+        assert_eq!(p.len(), rows * n_in / 2);
+        assert_eq!(s.len(), rows * gpr);
+        assert_eq!(b.len(), rows * gpr);
+    }
+    let mut q = PageVec::<u8>::zeroed(n_weights / 2);
     let mut sc = PageVec::<u16>::zeroed(n_out * bpr);
     let mut off = PageVec::<u16>::zeroed(n_out * gpr);
     let (qp, sp, op) = (SendPtr(q.as_mut_ptr()), SendPtr(sc.as_mut_ptr()), SendPtr(off.as_mut_ptr()));
-    let rows_per_task = (256 * 1024 / n_in).max(1);
-    pool::run(n_out.div_ceil(rows_per_task), &|task| {
-        let r0 = task * rows_per_task;
-        for r in r0..(r0 + rows_per_task).min(n_out) {
-            // SAFETY: rows are disjoint between tasks.
-            let qrow = unsafe { std::slice::from_raw_parts_mut(qp.get().add(r * n_in / 2), n_in / 2) };
-            let srow = unsafe { std::slice::from_raw_parts_mut(sp.get().add(r * bpr), bpr) };
-            let orow = unsafe { std::slice::from_raw_parts_mut(op.get().add(r * gpr), gpr) };
-            let prow = &packed[r * n_in / 2..(r + 1) * n_in / 2];
-            for g in 0..gpr {
-                let s = f16_to_f32(scales[r * gpr + g]);
-                orow[g] = f32_to_bf16((8.0 + f16_to_f32(offsets[r * gpr + g])) * s);
-                for blk in g * group / QBLOCK..(g + 1) * group / QBLOCK {
-                    srow[blk] = scales[r * gpr + g];
-                }
+    let per = (256 * 1024 / n_in).max(1);
+    let tasks = rows.div_ceil(per);
+    pool::run(count * tasks, &|task| {
+        let i = task / tasks;
+        let (p, s, b) = part(i);
+        let r = task % tasks * per;
+        let n = (rows - r).min(per);
+        let start = i * rows + r;
+        // SAFETY: each task writes disjoint whole rows in its part.
+        let (codes, scales, offsets) = unsafe {
+            (
+                std::slice::from_raw_parts_mut(qp.get().add(start * n_in / 2), n * n_in / 2),
+                std::slice::from_raw_parts_mut(sp.get().add(start * bpr), n * bpr),
+                std::slice::from_raw_parts_mut(op.get().add(start * gpr), n * gpr),
+            )
+        };
+        let src = &p[r * n_in / 2..][..codes.len()];
+        let s = &s[r * gpr..][..offsets.len()];
+        let b = &b[r * gpr..][..offsets.len()];
+        let repeat = group / QBLOCK;
+        #[cfg(target_arch = "x86_64")]
+        if crate::kernels::simd::avx2() {
+            // SAFETY: features checked and equal numbers of groups
+            // for codes, scales and offsets as constructed above.
+            unsafe {
+                x86::repack(src, codes);
+                x86::affine_scales::<MLX>(s, b, scales, offsets, repeat);
             }
-            for blk in 0..bpr {
-                let p = &prow[blk * 16..blk * 16 + 16];
-                let nib = |e: usize| (p[e / 2] >> (4 * (e % 2))) & 15;
-                for j in 0..16 {
-                    qrow[blk * 16 + j] = nib(j) | (nib(j + 16) << 4);
-                }
-            }
+            return;
         }
+        repack(src, codes);
+        affine_scales::<MLX>(s, b, scales, offsets, repeat);
     });
     Q4Matrix {
         q: q.into(),
@@ -1743,53 +1806,25 @@ pub fn from_packed_q4(packed: &[u8], scales: &[u16], offsets: &[u16], n_out: usi
     }
 }
 
-/// Repacks an MLX affine 4-bit matrix (`w = scale * q + bias` per group of `group` elements, eight
-/// nibbles per little-endian u32, low nibble first) into Q4_0 layout plus per-group offsets:
-/// `scale * q + bias = scale * (q - 8) + (bias + 8 * scale)`. The nibbles carry over unchanged.
-pub fn from_mlx_q4(w: &[u32], scales: &[u16], biases: &[u16], n_out: usize, n_in: usize, group: usize) -> Q4Matrix {
-    assert!(group.is_multiple_of(QBLOCK) && n_in.is_multiple_of(group));
-    assert_eq!(w.len(), n_out * n_in / 8);
-    let gpr = n_in / group;
-    assert_eq!(scales.len(), n_out * gpr);
-    assert_eq!(biases.len(), n_out * gpr);
-    let bpr = n_in / QBLOCK;
-    let mut q = PageVec::<u8>::zeroed(n_out * n_in / 2);
-    let mut sc = PageVec::<u16>::zeroed(n_out * bpr);
-    let mut off = PageVec::<u16>::zeroed(n_out * gpr);
-    let (qp, sp, op) = (SendPtr(q.as_mut_ptr()), SendPtr(sc.as_mut_ptr()), SendPtr(off.as_mut_ptr()));
-    let rows_per_task = (256 * 1024 / n_in).max(1);
-    pool::run(n_out.div_ceil(rows_per_task), &|task| {
-        let r0 = task * rows_per_task;
-        for r in r0..(r0 + rows_per_task).min(n_out) {
-            // SAFETY: rows are disjoint between tasks.
-            let qrow = unsafe { std::slice::from_raw_parts_mut(qp.get().add(r * n_in / 2), n_in / 2) };
-            let srow = unsafe { std::slice::from_raw_parts_mut(sp.get().add(r * bpr), bpr) };
-            let orow = unsafe { std::slice::from_raw_parts_mut(op.get().add(r * gpr), gpr) };
-            let wrow = &w[r * n_in / 8..(r + 1) * n_in / 8];
-            for g in 0..gpr {
-                let s = bf16_to_f32(scales[r * gpr + g]);
-                let b = bf16_to_f32(biases[r * gpr + g]);
-                orow[g] = f32_to_bf16(b + 8.0 * s);
-                let d = f32_to_f16(s);
-                for blk in g * group / QBLOCK..(g + 1) * group / QBLOCK {
-                    srow[blk] = d;
-                }
-            }
-            for blk in 0..bpr {
-                let words = &wrow[blk * 4..blk * 4 + 4];
-                let nib = |e: usize| ((words[e / 8] >> (4 * (e % 8))) & 15) as u8;
-                for j in 0..16 {
-                    qrow[blk * 16 + j] = nib(j) | (nib(j + 16) << 4);
-                }
-            }
+fn repack(src: &[u8], dst: &mut [u8]) {
+    for (p, q) in src.as_chunks::<16>().0.iter().zip(dst.as_chunks_mut::<16>().0) {
+        for j in 0..8 {
+            q[2 * j] = (p[j] & 15) | (p[j + 8] << 4);
+            q[2 * j + 1] = (p[j] >> 4) | (p[j + 8] & 0xf0);
         }
-    });
-    Q4Matrix {
-        q: q.into(),
-        scales: sc.into(),
-        n_out,
-        n_in,
-        offsets: Some(Offsets { v: off.into(), group }),
+    }
+}
+
+fn affine_scales<const MLX: bool>(s: &[u16], b: &[u16], scales: &mut [u16], offsets: &mut [u16], repeat: usize) {
+    for (i, slot) in scales.chunks_exact_mut(repeat).enumerate() {
+        let (d, o) = if MLX {
+            let scale = bf16_to_f32(s[i]);
+            (f32_to_f16(scale), bf16_to_f32(b[i]) + 8.0 * scale)
+        } else {
+            (s[i], (8.0 + f16_to_f32(b[i])) * f16_to_f32(s[i]))
+        };
+        slot.fill(d);
+        offsets[i] = f32_to_bf16(o);
     }
 }
 
@@ -2180,5 +2215,91 @@ mod act_sum_tests {
         // A block of negative zeros sums to -0.0 (as `Iterator::sum` does).
         let a = super::quantize_act(&[-0.0f32; 128], 1, 128);
         assert!(a.fsums.iter().chain(&a.hsums).all(|v| v.to_bits() == (-0.0f32).to_bits()));
+    }
+}
+
+#[cfg(test)]
+mod affine_tests {
+    use super::*;
+
+    #[test]
+    fn fused_rows_and_adjacent_nibbles() {
+        let mut seed = 891u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 32) as u32
+        };
+        for (rows, group, groups) in [(3, 32, 1), (1, 64, 17), (5, 96, 3), (3, 128, 3), (7, 256, 2), (129, 64, 32)] {
+            let cols = group * groups;
+            let count = rows * cols;
+            let words: Vec<_> = (0..2 * count / 8).map(|_| next()).collect();
+            let packed: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let mut values = || -> Vec<_> { (0..2 * rows * groups).map(|_| 0x3000 + (next() % 0x0bff) as u16).collect() };
+            let s = values();
+            let b = values();
+            let parts: Vec<_> = (0..2)
+                .map(|i| {
+                    (
+                        &words[i * count / 8..][..count / 8],
+                        &s[i * rows * groups..][..rows * groups],
+                        &b[i * rows * groups..][..rows * groups],
+                    )
+                })
+                .collect();
+            let fused = from_mlx_q4_parts(&parts, rows, cols, group);
+            let single = from_mlx_q4(&words, &s, &b, 2 * rows, cols, group);
+            let glimmer = from_packed_q4(&packed, &s, &b, 2 * rows, cols, group);
+            for (m, mlx) in [(&fused, true), (&single, true), (&glimmer, false)] {
+                assert_eq!((m.n_out, m.n_in), (2 * rows, cols));
+                for (i, q) in m.q.as_chunks::<16>().0.iter().enumerate() {
+                    let nib = |j: usize| ((words[4 * i + j / 8] >> (4 * (j % 8))) & 15) as u8;
+                    for (j, v) in q.iter().enumerate() {
+                        assert_eq!(*v, nib(j) | (nib(j + 16) << 4));
+                    }
+                }
+                let offsets = m.offsets.as_ref().unwrap();
+                assert_eq!(offsets.group, group);
+                for (i, scale) in s.iter().enumerate() {
+                    let (d, o) = if mlx {
+                        let d = bf16_to_f32(*scale);
+                        (f32_to_f16(d), bf16_to_f32(b[i]) + 8.0 * d)
+                    } else {
+                        (*scale, (8.0 + f16_to_f32(b[i])) * f16_to_f32(*scale))
+                    };
+                    let repeat = group / QBLOCK;
+                    assert!(m.scales[i * repeat..][..repeat].iter().all(|v| *v == d));
+                    assert_eq!(offsets.v[i], f32_to_bf16(o));
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn affine_scales_match_scalar_across_all_input_bits() {
+        if !crate::kernels::simd::avx2() {
+            return;
+        }
+        fn compare<const MLX: bool>(s: &[u16], b: &[u16]) {
+            let mut sc = vec![0; s.len() * 2];
+            let mut off = vec![0; s.len()];
+            let mut vs = sc.clone();
+            let mut vo = off.clone();
+            affine_scales::<MLX>(s, b, &mut sc, &mut off, 2);
+            // SAFETY: AVX2 and F16C checked. Two scales per group.
+            unsafe {
+                x86::affine_scales::<MLX>(s, b, &mut vs, &mut vo, 2);
+            }
+            for i in 0..s.len() {
+                assert_eq!(sc[2 * i], vs[2 * i], "scale {i} (MLX {MLX})");
+                assert_eq!(off[i], vo[i], "offset {i} (MLX {MLX})");
+            }
+        }
+        let all: Vec<_> = (0u16..=u16::MAX).collect();
+        let one = vec![0x3c00; all.len()];
+        compare::<true>(&all, &one);
+        compare::<true>(&one, &all);
+        compare::<false>(&all, &one);
+        compare::<false>(&one, &all);
     }
 }

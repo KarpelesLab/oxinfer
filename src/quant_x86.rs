@@ -293,6 +293,84 @@ unsafe fn transpose(p: *const f32) -> [__m256; 8] {
     a
 }
 
+/// Move the low and high nibbles of each input byte into neighboring
+/// output bytes, with the second half of each block in the high bits.
+///
+/// # Safety
+/// AVX2. Source and destination have equal lengths in whole blocks.
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn repack(src: &[u8], dst: &mut [u8]) {
+    debug_assert_eq!(src.len(), dst.len());
+    let mask = _mm256_set1_epi8(15);
+    let (a, ar) = src.as_chunks::<32>();
+    let (b, br) = dst.as_chunks_mut::<32>();
+    for (p, q) in a.iter().zip(b) {
+        let lo = _mm256_loadu_si256(p.as_ptr().cast());
+        let hi = _mm256_srli_si256::<8>(lo);
+        let even = _mm256_or_si256(_mm256_and_si256(lo, mask), _mm256_andnot_si256(mask, _mm256_slli_epi16::<4>(hi)));
+        let odd = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16::<4>(lo), mask), _mm256_andnot_si256(mask, hi));
+        _mm256_storeu_si256(q.as_mut_ptr().cast(), _mm256_unpacklo_epi8(even, odd));
+    }
+    super::repack(ar, br);
+}
+
+/// Round to nearest, ties to even. Keep the high bits of a NaN and
+/// set its quiet bit as half::bf16 does.
+#[inline(always)]
+unsafe fn bf16x8(v: __m256) -> __m128i {
+    let bits = _mm256_castps_si256(v);
+    let odd = _mm256_and_si256(_mm256_srli_epi32::<16>(bits), _mm256_set1_epi32(1));
+    let rounded = _mm256_add_epi32(bits, _mm256_add_epi32(odd, _mm256_set1_epi32(0x7fff)));
+    let quiet = _mm256_or_si256(bits, _mm256_set1_epi32(0x400000));
+    let nan = _mm256_castps_si256(_mm256_cmp_ps::<_CMP_UNORD_Q>(v, v));
+    let upper = _mm256_srli_epi32::<16>(_mm256_blendv_epi8(rounded, quiet, nan));
+    _mm_packus_epi32(_mm256_castsi256_si128(upper), _mm256_extracti128_si256::<1>(upper))
+}
+
+/// # Safety
+/// AVX2 and F16C. Inputs and offsets cover the same groups. Output
+/// scales hold `repeat` copies of each scale.
+#[target_feature(enable = "avx2,fma,f16c")]
+pub(super) unsafe fn affine_scales<const MLX: bool>(s: &[u16], b: &[u16], scales: &mut [u16], offsets: &mut [u16], repeat: usize) {
+    debug_assert_eq!(s.len(), b.len());
+    debug_assert_eq!(s.len(), offsets.len());
+    debug_assert_eq!(scales.len(), s.len() * repeat);
+    let mut i = 0;
+    if matches!(repeat, 1 | 2 | 4) {
+        let eight = _mm256_set1_ps(8.0);
+        while i + 8 <= s.len() {
+            let a = _mm_loadu_si128(s.as_ptr().add(i).cast());
+            let bias = _mm_loadu_si128(b.as_ptr().add(i).cast());
+            let (d, o) = if MLX {
+                let scale = _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(a)));
+                let b = _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(bias)));
+                (_mm256_cvtps_ph::<0>(scale), _mm256_add_ps(b, _mm256_mul_ps(eight, scale)))
+            } else {
+                (a, _mm256_mul_ps(_mm256_add_ps(eight, _mm256_cvtph_ps(bias)), _mm256_cvtph_ps(a)))
+            };
+            _mm_storeu_si128(offsets.as_mut_ptr().add(i).cast(), bf16x8(o));
+            let p = scales.as_mut_ptr().add(i * repeat).cast();
+            if repeat == 1 {
+                _mm_storeu_si128(p, d);
+            } else {
+                let lo = _mm_unpacklo_epi16(d, d);
+                let hi = _mm_unpackhi_epi16(d, d);
+                if repeat == 2 {
+                    _mm_storeu_si128(p, lo);
+                    _mm_storeu_si128(p.add(1), hi);
+                } else {
+                    _mm_storeu_si128(p, _mm_unpacklo_epi32(lo, lo));
+                    _mm_storeu_si128(p.add(1), _mm_unpackhi_epi32(lo, lo));
+                    _mm_storeu_si128(p.add(2), _mm_unpacklo_epi32(hi, hi));
+                    _mm_storeu_si128(p.add(3), _mm_unpackhi_epi32(hi, hi));
+                }
+            }
+            i += 8;
+        }
+    }
+    super::affine_scales::<MLX>(&s[i..], &b[i..], &mut scales[i * repeat..], &mut offsets[i..], repeat);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
