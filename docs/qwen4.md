@@ -1876,6 +1876,12 @@ With MTP it also saves the draft layer's indexer and pending rows. Changing a lo
 metadata or weights changes the cache key. Sessions split across machines and requests using
 explicit positions cannot be saved.
 
+On a Threadripper 9970X with 12 threads, the Qwen4-35B-A3B GSQ-RCO IQ2_S GGUF
+and Q8_0 n-gram table (`--cpu --mmap`) took 80.66 s to prefill 3,016 tokens.
+`examples/session_check.rs` wrote the 220.6 MB state in 171 ms and restored it in
+169 ms, excluding model loading. The restored session and an independent prefill
+both reproduced the original logits bit for bit for all 32 greedy steps.
+
 The default prompt cache can write these states and input tokens to disk. Use
 `--prompt-cache none` to disable automatic writes and reads. Use `--save-session FILE`
 and `--load-session FILE` for explicit continuation.
