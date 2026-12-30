@@ -459,6 +459,26 @@ pub(super) unsafe fn dequant_q8(m: &QMatrix, r0: usize, r1: usize, k0: usize, k1
     super::q8_rows(m, r0, r1, k0, k1, out);
 }
 
+/// Dispatch once per tile so the common affine group sizes need no
+/// integer division in the loop over blocks.
+#[inline(always)]
+fn q4_tiles(
+    m: &Q4Matrix,
+    r0: usize,
+    r1: usize,
+    k0: usize,
+    k1: usize,
+    out: &mut [f32],
+    expand: impl FnMut(&[u8; 16], u16, f32, &mut [f32; QBLOCK]),
+) {
+    match m.offsets.as_ref().map(|o| o.group) {
+        Some(32) => super::q4_rows::<32>(m, r0, r1, k0, k1, out, expand),
+        Some(64) => super::q4_rows::<64>(m, r0, r1, k0, k1, out, expand),
+        Some(128) => super::q4_rows::<128>(m, r0, r1, k0, k1, out, expand),
+        _ => super::q4_rows::<0>(m, r0, r1, k0, k1, out, expand),
+    }
+}
+
 /// # Safety
 /// AVX2 and F16C. Each callback sees a full 32-weight block.
 #[target_feature(enable = "avx2,f16c")]
@@ -466,7 +486,7 @@ pub(super) unsafe fn dequant_q4(m: &Q4Matrix, r0: usize, r1: usize, k0: usize, k
     if crate::kernels::simd::avx512() {
         return expand_q4_wide(m, r0, r1, k0, k1, out);
     }
-    super::q4_rows(m, r0, r1, k0, k1, out, |q, d, bias, y| {
+    q4_tiles(m, r0, r1, k0, k1, out, |q, d, bias, y| {
         let scale = _mm256_set1_ps(f16c_to_f32(d));
         let bias = _mm256_set1_ps(bias);
         for i in [0, 8] {
@@ -483,14 +503,15 @@ pub(super) unsafe fn dequant_q4(m: &Q4Matrix, r0: usize, r1: usize, k0: usize, k
 
 #[target_feature(enable = "avx512f,avx2,f16c")]
 unsafe fn expand_q4_wide(m: &Q4Matrix, r0: usize, r1: usize, k0: usize, k1: usize, out: &mut [f32]) {
-    super::q4_rows(m, r0, r1, k0, k1, out, |q, d, bias, y| {
+    q4_tiles(m, r0, r1, k0, k1, out, |q, d, bias, y| {
         let scale = _mm512_set1_ps(f16c_to_f32(d));
         let bias = _mm512_set1_ps(bias);
         let v = _mm512_cvtepu8_epi32(_mm_loadu_si128(q.as_ptr().cast()));
-        let lo = _mm512_and_si512(v, _mm512_set1_epi32(15));
-        let hi = _mm512_srli_epi32::<4>(v);
-        for (j, x) in [(0, lo), (16, hi)] {
-            let c = _mm512_cvtepi32_ps(_mm512_sub_epi32(x, _mm512_set1_epi32(8)));
+        // Only the low four bits select a lane. This gives the exact
+        // signed code as f32 without a mask, subtraction or conversion.
+        let levels = _mm512_setr_ps(-8., -7., -6., -5., -4., -3., -2., -1., 0., 1., 2., 3., 4., 5., 6., 7.);
+        for (j, x) in [(0, v), (16, _mm512_srli_epi32::<4>(v))] {
+            let c = _mm512_permutexvar_ps(x, levels);
             _mm512_storeu_ps(y.as_mut_ptr().add(j), _mm512_add_ps(_mm512_mul_ps(c, scale), bias));
         }
     });

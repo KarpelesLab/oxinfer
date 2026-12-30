@@ -1992,9 +1992,9 @@ pub fn dequantize_block_q4(m: &Q4Matrix, r0: usize, r1: usize, k0: usize, k1: us
         return unsafe { x86::dequant_q4(m, r0, r1, k0, k1, out) };
     }
     #[cfg(target_arch = "aarch64")]
-    q4_rows(m, r0, r1, k0, k1, out, neon::expand_q4);
+    q4_rows::<0>(m, r0, r1, k0, k1, out, neon::expand_q4);
     #[cfg(not(target_arch = "aarch64"))]
-    q4_rows(m, r0, r1, k0, k1, out, |q, d, bias, y| {
+    q4_rows::<0>(m, r0, r1, k0, k1, out, |q, d, bias, y| {
         let scale = f16_to_f32(d);
         for j in 0..16 {
             y[j] = ((q[j] & 15) as i32 - 8) as f32 * scale + bias;
@@ -2005,8 +2005,9 @@ pub fn dequantize_block_q4(m: &Q4Matrix, r0: usize, r1: usize, k0: usize, k1: us
 
 // A column tile can start within a group. Select the offset by its
 // block index in the original matrix, including the skipped columns.
+// GROUP = 0 handles arbitrary offset groups.
 #[inline(always)]
-fn q4_rows(
+fn q4_rows<const GROUP: usize>(
     m: &Q4Matrix,
     r0: usize,
     r1: usize,
@@ -2023,8 +2024,10 @@ fn q4_rows(
         let srow = &m.scales[r * bpr + b0..r * bpr + b1];
         let orow = &mut out[i * n..(i + 1) * n];
         let ofs = m.offsets.as_ref().map(|o| {
-            let gpr = n_in / o.group;
-            (&o.v[r * gpr..(r + 1) * gpr], o.group)
+            debug_assert!(GROUP == 0 || o.group == GROUP);
+            let group = if GROUP == 0 { o.group } else { GROUP };
+            let gpr = n_in / group;
+            (&o.v[r * gpr..(r + 1) * gpr], group)
         });
         for (b, ((q, &d), y)) in qrow
             .as_chunks::<16>()
