@@ -4159,8 +4159,12 @@ mod tests {
                 (9000, 1024, false, false, 2),
                 (64, 2048, true, false, 0),
                 (5000, 128, true, false, 1),
+                // Four groups cover even RTR1's shortest tail, where
+                // only one, two or three bytes remain before the row ends.
+                (64, 32, false, false, 0),
             ] {
                 let fl = kind.is_lamq();
+                let exact = fl && n_in == 32;
                 let rb = match kind {
                     GgmlType::BF16 | GgmlType::F16 => 2 * n_in,
                     GgmlType::F32 => 4 * n_in,
@@ -4170,8 +4174,16 @@ mod tests {
                 let lead = if fl { 1 } else { 4 };
                 let mut raw = crate::quant::PageVec::<u8>::zeroed(lead + n_out * rb);
                 let tl = if fl { crate::lamq::table_len(kind) } else { 0 };
-                let table: Vec<f32> = (0..tl).map(|_| (rnd() % 2001) as f32 / 1000.0 - 1.0).collect();
-                let scales: Vec<f32> = (0..n_out).map(|_| 0.5 + (rnd() % 1000) as f32 / 1000.0).collect();
+                // Integer table entries and small integer inputs make every
+                // product and sum exact, so even a single bad bit is visible.
+                let (table, scales): (Vec<f32>, Vec<f32>) = if exact {
+                    ((0..tl).map(|i| i as f32).collect(), vec![1.0; n_out])
+                } else {
+                    (
+                        (0..tl).map(|_| (rnd() % 2001) as f32 / 1000.0 - 1.0).collect(),
+                        (0..n_out).map(|_| 0.5 + (rnd() % 1000) as f32 / 1000.0).collect(),
+                    )
+                };
                 for (i, b) in raw[lead..].iter_mut().enumerate() {
                     *b = match kind {
                         GgmlType::BF16 => {
@@ -4199,7 +4211,11 @@ mod tests {
                     };
                 }
                 let codes = &raw[lead..];
-                let x: Vec<f32> = (0..n_in).map(|_| (rnd() % 2001) as f32 / 1000.0 - 1.0).collect();
+                let x: Vec<f32> = if exact {
+                    (1..=n_in).map(|i| i as f32).collect()
+                } else {
+                    (0..n_in).map(|_| (rnd() % 2001) as f32 / 1000.0 - 1.0).collect()
+                };
                 let y0: Vec<f32> = (0..n_out).map(|_| (rnd() % 100) as f32 / 100.0).collect();
                 let gate = 0.3f32;
                 let rows: Vec<u32> = if idx {
@@ -4306,6 +4322,9 @@ mod tests {
                 }
                 run_ops(be, &f, &bd, &ops, ab);
                 let got = unsafe { std::slice::from_raw_parts(f.contents(ab).add(yo) as *const f32, n_out) };
+                if exact {
+                    assert_eq!(got, want, "{kind} group tails");
+                }
                 let scale = want.iter().fold(1e-3f64, |a, v| a.max(v.abs() as f64));
                 for (g, w) in got.iter().zip(&want) {
                     let e = (*g as f64 - *w as f64).abs() / scale;

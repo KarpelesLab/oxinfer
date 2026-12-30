@@ -6,7 +6,7 @@
 // window at bit (n - 1 - c) K of the row's little-endian bit stream, zero past its end), 100 +
 // bits for the Lloyd-Max codes (lm4 / lm5 / lm6 / lm8: a forward bit stream of `bits`-bit
 // indices), each an index into the kind's table; 200 bf16, 201 f16, 202 f32 rows. Rows are
-// whole 32-bit words (n a multiple of 32) at any address (read from the word before).
+// whole 32-bit words (n a multiple of 32) at any byte address.
 #include <metal_stdlib>
 // The SIMD-groups and threads of the threadgroups that the kernels dispatched with 256
 // threads are written for: 8 and 256, or fewer in the library compiled for a device that
@@ -31,26 +31,50 @@
 #endif
 using namespace metal;
 
-// 64 bits of a row of `nbits` bits from bit `bit` on, zero past its end; the row starts `boff`
-// bits into the word at `w` (a row at an address that is not a multiple of 4).
-inline ulong lq_rd(device const uint* w, uint boff, uint bit, uint nbits) {
-    uint a = boff + bit, wi = a >> 5, sh = a & 31u, nw = (boff + nbits + 31u) >> 5;
-    uint w0 = wi < nw ? w[wi] : 0u, w1 = wi + 1 < nw ? w[wi + 1] : 0u;
-    ulong v = ((ulong(w1) << 32) | ulong(w0)) >> sh;
-    if (sh != 0u) {
-        uint w2 = wi + 2 < nw ? w[wi + 2] : 0u;
-        v |= ulong(w2) << (64u - sh);
-    }
-    uint rem = nbits - bit;
-    if (rem < 64u) v &= (ulong(1) << rem) - 1ul;
-    return v;
+// A group of eight codebook weights. Expert codes can begin at any
+// byte offset, including within a packed cold-cache slot.
+inline uint lq_word(device const uchar* p) {
+    return as_type<uint>(*(device const packed_uchar4*)p);
 }
 
-// A row's address as a word-aligned pointer and the bit its first byte is at.
-struct LqRow { device const uint* w; uint boff; };
-inline LqRow lq_row(device const uchar* q) {
-    ulong a = (ulong)q;
-    return LqRow{ (device const uint*)(q - (a & 3ul)), uint(a & 3ul) * 8u };
+struct Codes { float4 a; float4 b; };
+template <typename TT>
+inline float4 lq_lookup(TT tab, uint4 i) {
+    return float4(tab[i.x], tab[i.y], tab[i.z], tab[i.w]);
+}
+
+template <typename TT>
+inline Codes lq_rtr(uint k, device const uchar* q, uint rb, uint g, TT tab) {
+    // The lowest 12-bit window is the group's last column. Eight
+    // windows span 12 + 7*k bits, at most five bytes. Near the end
+    // of a row, zero-extend without reading the next row.
+    uint remaining = (g + 1u) * k;
+    device const uchar* p = q + (rb - remaining);
+    uint lo;
+    if (remaining >= 4u) {
+        lo = lq_word(p);
+    } else {
+        lo = uint(p[0]);
+        if (remaining > 1u) lo |= uint(p[1]) << 8;
+        if (remaining > 2u) lo |= uint(p[2]) << 16;
+    }
+    uint next = remaining > 4u ? uint(p[4]) : 0u;
+    uint hi = (lo >> (4u * k)) | (next << (32u - 4u * k));
+    uint4 shifts = uint4(3u, 2u, 1u, 0u) * k;
+    return Codes{lq_lookup(tab, (uint4(hi) >> shifts) & 4095u),
+                 lq_lookup(tab, (uint4(lo) >> shifts) & 4095u)};
+}
+
+template <typename TT>
+inline Codes lq_lm(uint b, device const uchar* q, uint g, TT tab) {
+    // The group occupies b bytes (4 to 8), so its first and last
+    // words hold the first and last four indices respectively.
+    device const uchar* p = q + g * b;
+    uint lo = lq_word(p), hi = lq_word(p + b - 4u) >> (32u - 4u * b);
+    uint4 shifts = uint4(0u, 1u, 2u, 3u) * b;
+    uint mask = (1u << b) - 1u;
+    return Codes{lq_lookup(tab, (uint4(lo) >> shifts) & mask),
+                 lq_lookup(tab, (uint4(hi) >> shifts) & mask)};
 }
 
 inline uint lq_bits(uint k) { return k <= 4u ? k : k - 100u; }
@@ -73,28 +97,14 @@ inline float lq_dot(uint k, device const uchar* q, uint rb, uint n, TT tab, XT x
     float acc = 0.f;
     uint ng = n / 8u;
     if (k <= 4u) {
-        LqRow rw = lq_row(q);
         for (uint g = g0; g < ng; g += gs) {
-            // The group's last column is the lowest window.
-            ulong v = lq_rd(rw.w, rw.boff, (n - 8u - 8u * g) * k, rb * 8u);
-            float4 a = lq_ld4(x + 8u * g), b = lq_ld4(x + 8u * g + 4u);
-            float4 ta = float4(tab[uint(v >> (7u * k)) & 4095u], tab[uint(v >> (6u * k)) & 4095u],
-                               tab[uint(v >> (5u * k)) & 4095u], tab[uint(v >> (4u * k)) & 4095u]);
-            float4 tb = float4(tab[uint(v >> (3u * k)) & 4095u], tab[uint(v >> (2u * k)) & 4095u],
-                               tab[uint(v >> k) & 4095u], tab[uint(v) & 4095u]);
-            acc += dot(ta, a) + dot(tb, b);
+            Codes c = lq_rtr(k, q, rb, g, tab);
+            acc += dot(c.a, lq_ld4(x + 8u * g)) + dot(c.b, lq_ld4(x + 8u * g + 4u));
         }
     } else if (k < 200u) {
-        LqRow rw = lq_row(q);
-        uint b = k - 100u, mask = (1u << b) - 1u;
         for (uint g = g0; g < ng; g += gs) {
-            ulong v = lq_rd(rw.w, rw.boff, 8u * b * g, rb * 8u);
-            float4 xa = lq_ld4(x + 8u * g), xb = lq_ld4(x + 8u * g + 4u);
-            float4 ta = float4(tab[uint(v) & mask], tab[uint(v >> b) & mask], tab[uint(v >> (2u * b)) & mask],
-                               tab[uint(v >> (3u * b)) & mask]);
-            float4 tb = float4(tab[uint(v >> (4u * b)) & mask], tab[uint(v >> (5u * b)) & mask],
-                               tab[uint(v >> (6u * b)) & mask], tab[uint(v >> (7u * b)) & mask]);
-            acc += dot(ta, xa) + dot(tb, xb);
+            Codes c = lq_lm(k - 100u, q, g, tab);
+            acc += dot(c.a, lq_ld4(x + 8u * g)) + dot(c.b, lq_ld4(x + 8u * g + 4u));
         }
     } else if (k == 200u) {
         device const ushort* r = (device const ushort*)q;
@@ -376,9 +386,8 @@ inline float4 lq_nv4(uint v) {
 // The SIMD-group's dot product of an nvfp4r row (`q`: n / 2 code bytes, `bs`: n / 16 scales) with x.
 inline float lq_dot_nv(device const uchar* q, device const uchar* bs, uint n, float outer, device const float* x, uint lane) {
     float acc = 0.f;
-    LqRow rw = lq_row(q);
     for (uint g = lane; g < n / 8u; g += 32u) {
-        uint v = uint(lq_rd(rw.w, rw.boff, 32u * g, n * 4u));
+        uint v = lq_word(q + 4u * g);
         device const float4* x4 = (device const float4*)(x + 8u * g);
         float4 a = lq_nv4(v), b = lq_nv4(v >> 16);
         acc += (dot(a, x4[0]) + dot(b, x4[1])) * (lq_e4m3(bs[g / 2u]) * outer);
@@ -728,19 +737,6 @@ kernel void lq_hca2(device float* xw [[buffer(0)]], device const float* y [[buff
 
 // ---- The routed experts of a prompt pass (lamq_metal.rs `experts_prompt`): the (expert, token)
 // pairs of a layer grouped by expert, a descriptor per pair (the expert's, `XD`).
-// The 8 table values (no scale) of group g of a row of kind k (a table-code kind).
-template <typename TT>
-inline void lq_dec8(uint k, LqRow rw, uint rb, uint n, TT tab, uint g, thread float* w) {
-    if (k <= 4u) {
-        ulong v = lq_rd(rw.w, rw.boff, (n - 8u - 8u * g) * k, rb * 8u);
-        for (uint u = 0; u < 8u; u++) w[u] = tab[uint(v >> ((7u - u) * k)) & 4095u];
-    } else {
-        uint b = k - 100u, mask = (1u << b) - 1u;
-        ulong v = lq_rd(rw.w, rw.boff, 8u * b * g, rb * 8u);
-        for (uint u = 0; u < 8u; u++) w[u] = tab[uint(v >> (b * u)) & mask];
-    }
-}
-
 // out[p, r] = scale_r * (row r of side `side` (0 gate/up, 1 down) of pair p's expert . x of pair
 // p) for the pairs of a tile (up to 8 consecutive pairs of one expert: `tiles` holds the first
 // pair and the count): each row's codes decoded once for the tile's pairs. x of pair p: row
@@ -772,12 +768,12 @@ kernel void lq_pgemm(device const XD* xd [[buffer(0)]], device const float* tabs
     for (uint j = 0; j < 4u; j++) {
         uint r = (tg.x * OX_SG + sg) * 4u + j;
         if (r >= p.n_out) break;
-        LqRow rw = lq_row(q + (ulong)r * rb);
+        device const uchar* row = q + (ulong)r * rb;
         float acc[8] = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
         for (uint g = lane; g < n / 8u; g += 32u) {
-            float w[8];
-            lq_dec8(k, rw, rb, n, (threadgroup const float*)tt, g, w);
-            float4 wa = float4(w[0], w[1], w[2], w[3]), wb = float4(w[4], w[5], w[6], w[7]);
+            Codes decoded = k <= 4u ? lq_rtr(k, row, rb, g, (threadgroup const float*)tt)
+                                    : lq_lm(k - 100u, row, g, (threadgroup const float*)tt);
+            float4 wa = decoded.a, wb = decoded.b;
             for (uint c = 0; c < 8u; c++) {
                 if (c >= cnt) break;
                 acc[c] += dot(wa, lq_ld4(xs[c] + 8u * g)) + dot(wb, lq_ld4(xs[c] + 8u * g + 4u));
@@ -807,11 +803,11 @@ kernel void lq_pnv(device const XD* xd [[buffer(0)]], device const float* x [[bu
     for (uint j = 0; j < 4u; j++) {
         uint r = (tg.x * OX_SG + sg) * 4u + j;
         if (r >= p.n_out) break;
-        LqRow rw = lq_row(q + (ulong)r * (n / 2u));
+        device const uchar* row = q + (ulong)r * (n / 2u);
         device const uchar* bs = scl + (ulong)r * (n / 16u);
         float acc[8] = {};
         for (uint g = lane; g < n / 8u; g += 32u) {
-            uint v = uint(lq_rd(rw.w, rw.boff, 32u * g, n * 4u));
+            uint v = lq_word(row + 4u * g);
             float4 a = lq_nv4(v), b = lq_nv4(v >> 16);
             float scale = lq_e4m3(bs[g / 2u]) * outer;
             for (uint c = 0; c < 8u; c++) {
