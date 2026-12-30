@@ -272,25 +272,7 @@ unsafe fn activations<B: Block>(row: &[f32], o: RowOut) {
 /// The eight columns of an 8 x 8 tile with row stride QBLOCK.
 #[inline(always)]
 unsafe fn transpose(p: *const f32) -> [__m256; 8] {
-    let mut a = [_mm256_setzero_ps(); 8];
-    let mut b = a;
-    for i in (0..8).step_by(2) {
-        let x = _mm256_loadu_ps(p.add(i * QBLOCK));
-        let y = _mm256_loadu_ps(p.add((i + 1) * QBLOCK));
-        a[i] = _mm256_unpacklo_ps(x, y);
-        a[i + 1] = _mm256_unpackhi_ps(x, y);
-    }
-    for i in [0, 4] {
-        b[i] = _mm256_shuffle_ps::<0x44>(a[i], a[i + 2]);
-        b[i + 1] = _mm256_shuffle_ps::<0xee>(a[i], a[i + 2]);
-        b[i + 2] = _mm256_shuffle_ps::<0x44>(a[i + 1], a[i + 3]);
-        b[i + 3] = _mm256_shuffle_ps::<0xee>(a[i + 1], a[i + 3]);
-    }
-    for i in 0..4 {
-        a[i] = _mm256_permute2f128_ps::<0x20>(b[i], b[i + 4]);
-        a[i + 4] = _mm256_permute2f128_ps::<0x31>(b[i], b[i + 4]);
-    }
-    a
+    crate::kernels::simd::transpose8(std::array::from_fn(|i| _mm256_loadu_ps(p.add(i * QBLOCK))))
 }
 
 /// Move the low and high nibbles of each input byte into neighboring

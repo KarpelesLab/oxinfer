@@ -237,6 +237,76 @@ unsafe fn kernel_scalar<W: Load8, const R: usize, const TC: usize>(
     out
 }
 
+/// The eight columns of an 8 x 8 tile of f32 vectors.
+///
+/// # Safety
+/// The caller must have AVX2.
+#[inline(always)]
+pub(crate) unsafe fn transpose8(v: [__m256; 8]) -> [__m256; 8] {
+    let mut a = [_mm256_setzero_ps(); 8];
+    let mut b = a;
+    for i in (0..8).step_by(2) {
+        let x = v[i];
+        let y = v[i + 1];
+        a[i] = _mm256_unpacklo_ps(x, y);
+        a[i + 1] = _mm256_unpackhi_ps(x, y);
+    }
+    for i in [0, 4] {
+        b[i] = _mm256_shuffle_ps::<0x44>(a[i], a[i + 2]);
+        b[i + 1] = _mm256_shuffle_ps::<0xee>(a[i], a[i + 2]);
+        b[i + 2] = _mm256_shuffle_ps::<0x44>(a[i + 1], a[i + 3]);
+        b[i + 3] = _mm256_shuffle_ps::<0xee>(a[i + 1], a[i + 3]);
+    }
+    for i in 0..4 {
+        a[i] = _mm256_permute2f128_ps::<0x20>(b[i], b[i + 4]);
+        a[i + 4] = _mm256_permute2f128_ps::<0x31>(b[i], b[i + 4]);
+    }
+    a
+}
+
+/// Add the BF16 zero point correction for whole rows, keeping
+/// dot_bf16's order of operations for both its reduction paths.
+///
+/// # Safety
+/// AVX2 + FMA.
+#[target_feature(enable = "avx2,fma")]
+pub(super) unsafe fn add_offsets(w: &[u16], x: &[f32], y: &mut [f32]) {
+    let width = x.len();
+    assert_eq!(w.len(), y.len() * width);
+    if width.is_multiple_of(32) {
+        for (r, out) in y.iter_mut().enumerate() {
+            let p = w.as_ptr().add(r * width);
+            *out += kernel_avx2::<u16, 1, 1, 4, 8>(p, 0, x.as_ptr(), 0, width)[0][0];
+        }
+        return;
+    }
+    let mut r = 0;
+    if width.is_multiple_of(8) {
+        // Eight independent rows. Transpose for a left-to-right
+        // sum of their eight lanes, as in the portable dot product.
+        while r + 8 <= y.len() {
+            let mut a = [_mm256_setzero_ps(); 8];
+            for i in (0..width).step_by(8) {
+                let v = _mm256_loadu_ps(x.as_ptr().add(i));
+                for j in 0..8 {
+                    let q = u16::load8(w.as_ptr().add((r + j) * width + i));
+                    a[j] = _mm256_add_ps(a[j], _mm256_mul_ps(q, v));
+                }
+            }
+            let mut s = _mm256_set1_ps(-0.0);
+            for row in transpose8(a) {
+                s = _mm256_add_ps(s, row);
+            }
+            let out = y.as_mut_ptr().add(r);
+            _mm256_storeu_ps(out, _mm256_add_ps(_mm256_loadu_ps(out), s));
+            r += 8;
+        }
+    }
+    for j in r..y.len() {
+        y[j] += super::dot_bf16(&w[j * width..][..width], x);
+    }
+}
+
 /// Runs the kernel over every R-row group in `r0..r1` for tokens `c0..c0+TC`, storing to
 /// `y[(c0+c)*n_out + r]`.
 #[inline(never)]

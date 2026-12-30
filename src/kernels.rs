@@ -2229,9 +2229,40 @@ impl Q4Matrix {
         let k = o.group / QBLOCK;
         let gpr = self.n_in / o.group;
         let fs = &xa.fsums[c * bpr..(c + 1) * bpr];
-        let gs: Vec<f32> = fs.chunks(k).map(|ch| ch.iter().sum()).collect();
-        for r in r0..r1 {
-            *y.add(r) += dot_bf16(&o.v[r * gpr..(r + 1) * gpr], &gs);
+        // The common groups of 32 or 64 use the existing sums
+        // directly or one adjacent pair per group. Keep scratch
+        // for up to 128 groups on the stack across all rows.
+        let mut scratch = [0f32; 128];
+        let mut spill;
+        let gs = if k == 1 {
+            fs
+        } else {
+            let dst = if gpr <= scratch.len() {
+                &mut scratch[..gpr]
+            } else {
+                spill = vec![0f32; gpr];
+                &mut spill
+            };
+            if k == 2 {
+                for (a, b) in dst.iter_mut().zip(fs.as_chunks::<2>().0) {
+                    *a = b[0] + b[1];
+                }
+            } else {
+                for (a, b) in dst.iter_mut().zip(fs.chunks_exact(k)) {
+                    *a = b.iter().sum();
+                }
+            }
+            dst
+        };
+        let offsets = &o.v[r0 * gpr..r1 * gpr];
+        let out = std::slice::from_raw_parts_mut(y.add(r0), r1 - r0);
+        #[cfg(target_arch = "x86_64")]
+        if gpr.is_multiple_of(8) && simd::avx2() {
+            simd::add_offsets(offsets, gs, out);
+            return;
+        }
+        for (v, row) in out.iter_mut().zip(offsets.chunks_exact(gpr)) {
+            *v += dot_bf16(row, gs);
         }
     }
 }
@@ -5206,6 +5237,41 @@ mod tests {
                 lm_prefill(|| matmul_quant_grouped(&ms.iter().collect::<Vec<_>>(), &segs, &x, y));
                 for (i, (a, b)) in y.iter().zip(&want).enumerate() {
                     assert!((a - b).abs() <= 2e-2 * scale, "{kind} shift {shift} [{i}]: {a} vs {b}");
+                }
+            }
+        }
+    }
+
+    #[cfg(has_simd)]
+    #[test]
+    fn affine_offsets_match_dot_bf16() {
+        let (rows, t) = (23, 3);
+        let mut seed = 0x123456;
+        for group in [32, 64, 96, 128] {
+            for gpr in [1, 7, 8, 16, 24, 32, 64, 80, 96, 128, 129, 160] {
+                let n = group * gpr;
+                let mut m = quantize_q4(&vec![0; rows * n], rows, n);
+                let mut offsets = crate::quant::PageVec::<u16>::zeroed(rows * gpr);
+                for o in offsets.iter_mut() {
+                    *o = (lcg(&mut seed).to_bits() >> 16) as u16;
+                }
+                m.offsets = Some(crate::quant::Offsets { v: offsets.into(), group });
+                let x: Vec<_> = (0..t * n).map(|_| lcg(&mut seed)).collect();
+                let xa = crate::quant::quantize_act(&x, t, n);
+                let mut got: Vec<_> = (0..rows).map(|_| lcg(&mut seed)).collect();
+                let mut want = got.clone();
+                for c in 0..t {
+                    let fs = &xa.fsums[c * n / QBLOCK..(c + 1) * n / QBLOCK];
+                    let gs: Vec<f32> = fs.chunks(group / QBLOCK).map(|ch| ch.iter().sum()).collect();
+                    for r in 2..rows - 2 {
+                        want[r] += dot_bf16(&m.offsets.as_ref().unwrap().v[r * gpr..][..gpr], &gs);
+                    }
+                    unsafe {
+                        m.add_offsets(&xa, c, got.as_mut_ptr(), 2, rows - 2);
+                    }
+                    for i in 0..rows {
+                        assert_eq!(got[i].to_bits(), want[i].to_bits(), "group {group}, gpr {gpr}, row {i}, token {c}");
+                    }
                 }
             }
         }
