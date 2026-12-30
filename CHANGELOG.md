@@ -7,6 +7,195 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.57](https://github.com/KarpelesLab/oxinfer/compare/v0.0.56...v0.0.57) - 2026-12-30
+
+### Added
+
+- *(bench)* compare serial and batched Glimmer rows on CPU and CUDA
+- *(cuda)* allow hybrid plans to use currently free memory
+- *(status)* show batch sizes, shared prompts and streamed read waits
+- *(stream)* support opt-in expert prediction for Qwen4 and Nemotron-H on CPU
+- *(constrain)* enforce inclusive and exclusive integer bounds in replies and tools
+- *(cuda)* keep streamed Glimmer layers on discrete cards and split to free memory
+- *(capi)* keep immutable conversation snapshots across engine lifetimes
+- *(status)* report live CUDA and Metal expert slots separately from host usage
+- *(engine)* save and restore in-memory sessions in one shared allocation
+- *(cuda)* set the LookAtMyQuant expert cache separately for each model
+- *(constrain)* support Unicode string length bounds in schemas and tool calls
+- *(save)* quantize F16 and F32 tables, projections and expert banks in bounded batches
+- *(cuda)* preload split packs on request and route resident experts on device
+- *(qwen4)* save MLX weights for mapped loading and CPU streaming
+- *(cuda)* run mixed nvfp4r expert prompts on the GPU
+- *(qwen4)* load mixed-bit MLX switch projections and sharded n-gram tables
+- *(bench)* stream native Q4 and Q8 rings and time multiple input rows
+- *(glimmer)* save and map NVFP4 blocks with their original activation scales and vision tower
+- *(nemotron)* expose weight streaming through the CLI, engine and server
+- *(nemotron)* stream mapped CPU layers and routed experts on demand
+- *(metal)* warm mixed GGUF kernel libraries concurrently on request
+- *(bench)* time native q8, q4 and activation quantization
+- *(cuda)* add opt-in int8 prefill for IQ1 and IQ2 GGUF matrices
+- *(session)* checkpoint Kimi, Raon and LongCat, sharing validated latent cache state
+- *(server)* show cold expert traffic and free split pack host caches without unloading
+- *(cli)* report cold expert reads and cache hits with --profile
+- *(engine)* expose split pack cold expert traffic and cache hit ratio
+- *(session)* save and reuse Mistral Large 4, Ripple and Ergo attention caches
+- *(qwen4)* persist n-gram and sparse attention sessions including MTP and loop adapters
+- *(cuda)* allow parallel NVRTC compilation with OXINFER_NVRTC_THREADS
+- *(nemotron)* save and resume Mamba sessions and share cached prompts
+- *(bench)* accept NVFP4 in kernel_bench and gemm_bench
+
+### Fixed
+
+- *(cli)* append to the saved context without replacing system instructions
+- *(engine)* forget earlier chat messages when raw completions reuse the context
+- *(session)* restore text messages and pending tool calls with explicit snapshots
+- *(cuda)* count reclaimable weights when retrying hybrid plans
+- *(stream)* count waits for in-flight predictions and evictions on cache hits
+- *(tools)* preserve typed bare XML strings through local schema references
+- *(metal)* unwind failed expert bindings and batch streamed cache checks
+- *(stream)* exclude gaps between heap copies from unmapped weight counts
+- *(mlx)* decode affine codes spanning packed words
+- *(cuda)* roll back failed pack uploads and recover interrupted state downloads
+- *(gguf)* invalidate replaced files and bound cached headers
+- *(cpu)* preserve compatibility for external Load8 implementations
+- *(lamq)* count bytes fetched separately from host buffer and NVFP4 allocations
+- *(session)* fingerprint LookAtMyQuant packed layers, cold experts and n-gram data
+- *(lamq)* handle empty hit counters explicitly under Clippy
+- *(gguf)* read metadata from the first shard when given a later one
+
+### Other
+
+- *(loader)* skip cache metadata when selecting released media checkpoints
+- *(glimmer)* compare serial and batched CPU and split CUDA decode on NVFP4
+- *(session)* clarify snapshot lifetime and memory cost from a Cascade 3 C client
+- *(glimmer)* share CPU projections across independent decode sessions
+- *(cuda)* retry automatic splits when the host prompt plan just misses the reserve
+- *(glimmer)* measure mapped CUDA prompts through 8,192 tokens
+- *(glimmer)* reuse attention buffers for prompt MLP activations
+- *(session)* distinguish append and chat restores and record tool and date checks
+- *(cache)* skip formatted prompt keys for attachments and later turns
+- *(chat)* extend conversation dates from request keys and evict in use order
+- *(session)* cover both explicit DeepSeek chats and snapshots without messages
+- *(session)* explain pending tool results and what explicit snapshots contain
+- *(stream)* time warm lookup requests including residency checks
+- *(stream)* gather prompt embedding spans without allocating for each token
+- *(web)* include live expert and scheduler metrics in the embedded status page
+- *(cuda)* coalesce adjacent expert transfers and grow staging on demand
+- record K-quant prompt and packed MLX table measurements
+- *(cuda)* group native Q4 and Q8 expert uploads by layer
+- *(nemotron)* compare automatic and required calls on Cascade 3 Q4
+- *(stream)* probe scattered single-page rows once and reuse the miss list
+- expand packed rows without allocation and parallelize dense unpacking
+- explain mixed MLX affine dtypes, packed lookups and Q5_1 experts
+- guide cache and split choices for recent models
+- *(ngram)* gather mapped rows without per-row allocation and extend Qwen4 hashes in place
+- respect FP16 scales and biases throughout affine loading and saving
+- expand Q2_K, Q4_K and Q5_K float prompt tiles in registers
+- *(stream)* sort scattered lookup pages once per prompt and combine overlaps
+- record Cascade 3 engine tool roundtrip and long n-gram memory use
+- correct Qwen4 MLX support and report CPU float prompt costs
+- time float tile expansion and native MLX4 in gemm_bench
+- *(stream)* wrap read-ahead at Glimmer's last CPU layer
+- *(sampler)* vectorize logprob reporting with a scalar rounding safeguard
+- *(lookup)* chain earlier bigrams by token position and keep draft windows on stack
+- *(sampler)* share no-repeat n-gram history with speculative drafts
+- *(cache)* serialize recurrent prompts once for waiting sessions and disk
+- vectorize float GGML expansion for FP4, IQ4_XS, Q3_K, Q6_K and Q8_0
+- *(stream)* prioritize Glimmer's CPU layers and reuse the CUDA output projection
+- reuse packed Q4 and Q5 tiles for GGML prompt products
+- expand native Q8 and affine Q4 directly into float prompt tiles
+- *(engine)* compare shared prompt coverage before reading a disk snapshot
+- Record x86 weight conversion and streaming matrix measurements
+- *(save)* release completed tensor mappings during one-shot conversions
+- Batch native Q4 unpacking for x86 int8 prompt GEMM
+- *(metal)* stage grouped expert routes and tile grids directly
+- Prefetch large BF16 CPU projections during AVX-512 decode
+- Benchmark MLX and packed Q4 conversion and affine matrix products
+- Unpack eight Q4 and Q5 GGML blocks in three AVX-512 loads
+- *(cuda)* run packed Qwen4 prompt projections, rotations and LoRA on device
+- Reuse activation sums and batch affine Q4 offset correction
+- *(save)* plan Qwen, Nemotron and Gemma conversions using mapped weight views
+- Document Qwen4 LookAtMyQuant CPU table products and split-pack checks
+- *(constrain)* share byte transitions and apply grammar masks by word
+- *(cuda)* overlap cold expert reads with pinned uploads in prompt batches
+- *(save)* quantize BF16 weights in stripes and stream codes across output shards
+- *(metal)* transfer Mistral 5 host work and GDP records directly by row
+- *(cuda)* keep frequently routed prompt experts in crowded size groups
+- *(stream)* compare cold expert caches on Qwen4 and Cascade 3
+- *(qwen4)* convert dense MLX weights in parallel with an 8 MiB buffer
+- *(models)* record mapped Glimmer startup and Qwen4 mixed-bit conversion checks
+- Read ahead across native Q4 and Q8 rows during VNNI decode
+- *(mlx)* expand dense bytes in parallel and borrow packed lookup rows
+- Repack MLX and Glimmer affine Q4 by range and fuse expert rows in place
+- *(sampler)* filter nucleus candidates in blocks and rank only the needed prefix
+- *(sampler)* interleave independent block sums and draw without prefix arrays
+- *(sessions)* quantify partial KV restores across three precisions
+- *(tokenizer)* load implicit Tekken and tiktoken ranks without expanding splits
+- *(cpu)* pre-scale native MXFP4 tables and stream four expert rows together
+- *(cuda)* overlap packed recurrent state downloads with later layers
+- *(sampler)* rank large nucleus lists by packed logit and token id
+- *(glimmer)* describe NVFP4 conversion and streaming checks
+- *(stream)* retain frequently routed experts in caches smaller than a decode pass
+- *(cuda)* vectorize grouped prompt products in LookAtMyQuant packs
+- *(cuda)* vectorize packed LM and trellis matvecs and share expert inputs
+- *(cuda)* keep packed Hadamard butterflies in registers and load GDN state later
+- *(cpu)* score four sparse index heads together on Qwen4 and Mistral 5
+- *(performance)* measure native model indexing and Mistral GDP session memory
+- *(mistral5)* defer physical allocation of idle GDP state pages
+- *(attention)* share exact sparse top-k and partition index scores with AVX-512F
+- *(nemotron)* check CPU streaming across session restores
+- *(tokenizer)* scan common ByteLevel splits directly on ASCII runs
+- *(cache)* restore only shared KV rows from indexed snapshots
+- *(cpu)* pack Q8 and Q4 with AVX-512F and vectorize activation sums
+- *(metal)* resolve format libraries without temporary strings
+- *(cuda)* reuse LookAtMyQuant recurrent states across consecutive steps
+- *(cpu)* shorten exact half-away rounding for packed Q8 and Q4
+- *(cuda)* fit mixed-size LookAtMyQuant experts in a fixed cache budget
+- *(mistral5)* index native MXFP4 tensors under their final names
+- *(tokenizer)* skip the added-token table outside its id range
+- *(tokenizer)* borrow merge spellings from JSON and deserialize existing values directly
+- Fuse LookAtMyQuant table lookup with AVX-512F token products
+- *(cuda)* distribute narrow bf16 gates and f32 routers across the device
+- *(lamq)* recycle cold read buffers after the last active pass
+- *(tokenizer)* merge short byte-alphabet pieces without a heap
+- *(tokenizer)* feed ByteLevel splits directly from normalized prompt ranges
+- *(cpu)* quantize q8 and q4 weights and activations in AVX2
+- *(qwen4)* measure CPU expert reads for both split-pack routers
+- *(safetensors)* collect unique shards while parsing the index
+- *(safetensors)* parse mapped headers directly into checked tensor descriptors
+- *(cuda)* unpack Q3_K scale pairs and fuse Q3_K and Q2_K field shifts
+- *(lamq)* keep busy Qwen4 experts through more passes in the host cache
+- *(cpu)* reuse AVX-512 nibble and Q3_K decoding during int8 prefill
+- *(cpu)* decode native q8 and q4 row pairs with AVX-512 VNNI
+- *(cuda)* share concurrent kernel loads and precompile mixed GGUF formats on request
+- *(mistral5)* check CPU MXFP4 and BF16 kernels against native Nano
+- *(performance)* measure idle sessions and real tokenizer loading and decode
+- *(cpu)* stream four BF16 and FP32 rows at once on AVX-512F
+- *(cpu)* sum Q2_K products and offsets eight blocks at a time on VNNI
+- *(sessions)* explain new families and the CPU cost of reloading Cascade 3
+- *(tokenizer)* reuse regex state and scan Tekken number runs once
+- *(tokenizer)* index dense vocabulary text by token id
+- *(mistral5)* read Tekken ranks and token bytes without a JSON tree
+- *(tokenizer)* build tiktoken merges from ranks while finding the pairs
+- *(cpu)* use VNNI for Q3_K, IQ4_XS and MXFP4 rows on AVX-512
+- *(cuda)* read process prefill settings without spawning helper threads
+- *(qwen4)* record 35B IQ2_S state restore and independent recomputation
+- *(session)* allocate large recurrent states on demand-zero pages
+- *(nemotron)* record Cascade 3 restore timing and logit parity on the NVIDIA release
+- *(constrain)* build the token trie from borrowed vocabulary entries
+- *(glimmer)* measure the NVFP4 loading and CPU kernels on real weights
+- *(cpu)* multiply Mistral 5 and Ergo MXFP4 experts directly from the mapped codes
+- *(sampler)* bound top-k scratch and vectorize full-vocabulary weights
+- *(qwen4)* explain disk snapshots, prompt sharing and cache controls
+- *(tokenizer)* decode byte-level tokens into a single buffer
+- *(gguf)* skip duplicate vocabulary tables while opening weights
+- *(weights)* repack MXFP4 and NVFP4 in parallel from adjacent code pairs
+- *(cpu)* decode NVFP4 in 256-value groups on AVX-512 VNNI
+- *(constrain)* build the vocabulary trie once across model sessions
+- *(engine)* share the loaded tokenizer with all sessions and pools
+- *(snapshot)* restore directly into attention and recurrent buffers
+- *(cuda)* cache the main module across backend starts
+
 ## [0.0.56](https://github.com/KarpelesLab/oxinfer/compare/v0.0.55...v0.0.56) - 2026-12-29
 
 ### Added
