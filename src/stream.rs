@@ -481,7 +481,8 @@ type PartId = (usize, usize);
 #[derive(Default)]
 struct PartHistory {
     last: u64,
-    count: u8,
+    /// One bit per pass through the routed layers, newest in the low bit.
+    visits: u32,
     /// A demand read can be released several units later by a GPU pass.
     /// Do not use its score again for a prediction.
     active: bool,
@@ -527,30 +528,35 @@ impl PartCache {
         self.entries.contains_key(&k) || self.in_use.contains(&k)
     }
 
-    /// A cache too small for one pass through the routed layers can
-    /// miss even an expert used on every token. Give repeated actual
-    /// routes a head start, decaying over time. A large cache keeps
-    /// ordinary recency. Prompt scans still use the model's keep list.
-    fn begin_routes(&mut self, scan: bool, bytes: u64) -> bool {
+    /// Successive batches can use quite different experts. Even when a
+    /// whole step fits, a scan in layer order can evict the next step's hot
+    /// experts just before they are needed. Broad prompt scans use `keep`.
+    fn begin_routes(&mut self, scan: bool) -> bool {
         self.visit += 1;
-        !scan && self.cap != 0 && self.layers > 1 && self.cap < bytes.saturating_mul(self.layers)
+        !scan && self.cap != 0 && self.layers > 1
     }
 
     fn route(&mut self, k: PartId) {
         let h = self.recent.entry(k).or_default();
-        let decay = ((self.visit - h.last) / (4 * self.layers)).min(7);
-        h.count = ((h.count >> decay) + 1).min(9);
+        // Keep a rolling window so that a burst of old visits expires
+        // even if the expert still appears once every few steps. A partial
+        // pass (for example a short verification) counts at least once.
+        let age = ((self.visit - h.last) / self.layers).clamp(1, u32::BITS as u64);
+        h.visits = h.visits.checked_shl(age as u32).unwrap_or(0) | 1;
         h.last = self.visit;
         h.active = true;
     }
 
     fn rank(&mut self, k: PartId) -> PartRank {
         self.clock += 1;
-        let score = self
-            .recent
-            .get(&k)
-            .filter(|h| h.active)
-            .map_or(0, |h| h.last + u64::from(h.count - 1) * self.layers);
+        let score = self.recent.get(&k).filter(|h| h.active).map_or(0, |h| {
+            // Each pair of previous visits buys a pass of priority.
+            // Count the last three twice so a new run of hits matters
+            // immediately. Capping the lead lets a changed route take over.
+            let past = h.visits >> 1;
+            let passes = ((past.count_ones() + (past & 7).count_ones()) / 2).min(16);
+            h.last + u64::from(passes) * self.layers
+        });
         (self.visit.max(score), self.clock)
     }
 
@@ -1344,12 +1350,7 @@ impl Streamer {
             // cached ones as the passes before it left it: what it wants kept, it says
             // (`keep_parts`).
             let scan = scan_pass(ids.len(), unit.parts.len());
-            let bytes = if !scan && pc.cap > 0 && inner.managed && inner.opts.evict {
-                ids.iter().filter_map(|&p| unit.parts.get(p)).map(|p| p.bytes).sum()
-            } else {
-                0
-            };
-            let small = pc.begin_routes(scan, bytes);
+            let track = pc.begin_routes(scan) && inner.managed && inner.opts.evict;
             for &p in ids {
                 let Some(part) = unit.parts.get(p) else { continue };
                 if pc.in_use.contains(&(u, p)) {
@@ -1362,7 +1363,7 @@ impl Streamer {
                     pc.ready.swap_remove(i);
                     inner.c.parts_prefetch_used.fetch_add(1, Relaxed);
                 }
-                if small {
+                if track {
                     pc.route((u, p));
                 }
                 if if scan { pc.entries.contains_key(&(u, p)) } else { pc.touch((u, p)) } {
@@ -2977,7 +2978,7 @@ mod tests {
             for step in 0..24 {
                 for layer in 0..4 {
                     let k = (layer, if layer < 2 { frequent } else { step % 8 });
-                    assert!(pc.begin_routes(false, 10));
+                    assert!(pc.begin_routes(false));
                     pc.route(k);
                     if pc.touch(k) && layer < 2 {
                         hits += 1;
@@ -2990,8 +2991,8 @@ mod tests {
             assert!(hits >= 20, "only {hits} repeated hits");
             assert!(pc.entries.contains_key(&(0, frequent)));
         }
-        assert!(!pc.begin_routes(true, 1000));
-        assert!(!pc.begin_routes(false, 5));
+        assert!(!pc.begin_routes(true));
+        assert!(pc.begin_routes(false));
         let n = pc.recent.len();
         // An unused prediction doesn't gain priority even after repeated admissions.
         for _ in 0..50 {
@@ -2999,6 +3000,36 @@ mod tests {
         }
         assert_eq!(pc.recent.len(), n);
         assert!(!pc.recent.contains_key(&(4, 4)));
+    }
+
+    #[test]
+    fn route_priority_forgets_an_old_burst_even_with_sparse_visits() {
+        let mut pc = PartCache {
+            cap: 40,
+            layers: 4,
+            ..Default::default()
+        };
+        let k = (0, 0);
+        for step in 0..64 {
+            for layer in 0..4 {
+                assert!(pc.begin_routes(false));
+                if layer == 0 && (step < 32 || step % 2 == 0) {
+                    pc.route(k);
+                    let (score, _) = pc.rank(k);
+                    if step == 31 {
+                        assert_eq!(score, pc.visit + 16 * pc.layers);
+                    }
+                    if step == 62 {
+                        assert_eq!(score, pc.visit + 8 * pc.layers);
+                    }
+                }
+            }
+        }
+        for _ in 0..32 * pc.layers {
+            pc.begin_routes(false);
+        }
+        pc.route(k);
+        assert_eq!(pc.rank(k).0, pc.visit);
     }
 
     #[test]
@@ -3010,10 +3041,10 @@ mod tests {
         };
         let k = (0, 0);
         for _ in 0..2 {
-            assert!(pc.begin_routes(false, 10));
+            assert!(pc.begin_routes(false));
             pc.route(k);
             pc.touch(k);
-            pc.begin_routes(false, 10);
+            pc.begin_routes(false);
             pc.settle(&[k], &[], false, &|_| 10);
         }
         let (rank, _) = pc.entries[&k];
@@ -3021,7 +3052,7 @@ mod tests {
         assert_eq!(pc.rank(k).0, pc.visit);
         assert_eq!(pc.admit((1, 0), 10, false), vec![(1, 0)]);
         for _ in 0..4 {
-            pc.begin_routes(false, 10);
+            pc.begin_routes(false);
         }
         assert_eq!(pc.admit((1, 0), 10, false), vec![k]);
         assert_eq!(pc.admit(k, 10, false), vec![(1, 0)]);

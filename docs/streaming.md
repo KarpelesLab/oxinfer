@@ -189,14 +189,40 @@ Mean decode reads increased from 9.46 to 10.15 GB and from 22.25 to
 25.47 GB respectively. Decode times varied under load, with no consistent
 gain. Leave prediction off on bandwidth-limited storage.
 
-**Small expert caches.** Ordinarily the least recently used expert leaves
-first. If the layer's routed bytes multiplied by the number of MoE layers
-exceed the cache, a decode can cycle through it before reusing a single
-expert. In that case repeated selections help the expert stay in the
-cache longer. The bonus decays when the
-expert stops being used. A broad prompt scan still follows the policy
-above. No extra model weights are reserved.
+**Expert cache priority.** With a mixture of experts, consecutive steps
+can read different weights even if one step fits in the cache. A scan in
+layer order can then evict a frequently used expert just before it is
+needed. For sparse routes the cache remembers the last 32 passes through
+the routed layers, including visits before an eviction. Two prior
+selections give an expert one extra pass of priority, up to 16. A selection
+in the preceding three passes counts twice. A tie goes to the most recent
+access. Unused predictions earn no priority. Broad prompt scans still
+follow the policy above. The weight budget stays the same.
 
+These are misses during 22 timed steps per width, replaying the actual
+Qwen4-35B-A3B GSQ-RCO IQ2_S CPU routes through the previous and current
+cache policies. The previous policy favored repeated selections only when
+one step was unlikely to fit. The measurements use 47-token excerpts from
+`tools/bench/corpus.txt`, two warmup steps and a shared cache across widths.
+A miss can still be served from the operating system's page cache.
+
+| Expert budget | 1 session | 4 sessions | 8 sessions |
+|---:|---:|---:|---:|
+| 224 MiB | 4,808 → 4,829 | 22,727 → 19,563 | 39,743 → 35,899 |
+| 1,416 MiB | 2,340 → 2,281 | 11,886 → 9,722 | 22,991 → 20,403 |
+| 2,250 MiB | 1,539 → 1,539 | 6,644 → 5,949 | 17,997 → 12,941 |
+
+```sh
+OXINFER_ROWS_CPU=1 OXINFER_ROWS_STREAM=4 OXINFER_ROWS_EXPERT_MB=1416 \
+OXINFER_ROWS_CTX=47 OXINFER_ROWS_CORPUS=tools/bench/corpus.txt \
+cargo run --profile ci --all-features --example rows_bench -- "$GGUF" 22 1,4,8
+```
+
+The benefit depends on the prompts. With synthetic 24-token prompts
+and 1,416 MiB the same comparison gave 5,868 → 5,944 misses with four
+sessions and 20,871 → 11,873 with eight.
+
+**Earlier measurements against least recently used eviction.**
 On Qwen4-35B-A3B GSQ-RCO IQ2_S, two 64-token greedy CPU completions
 with `--stream --cold-start --cache-budget-gb 3` each made 20,480 expert
 requests. The table shows the streamer's estimate of GB read during
