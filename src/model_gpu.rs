@@ -190,18 +190,24 @@ impl<'a> Model<'a> {
             self.final_norm.as_ptr() as usize
         });
         let hn = g.buf(h);
-        let qkv = g.buf(nh * max_hd + 2 * max_kv * max_hd);
-        let qo = g.buf(nh * max_hd);
+        // In a Glimmer prompt the attention output projection consumes the
+        // last attention temporary before the MLP starts. Give the MLP
+        // those rows, keeping its two activation buffers and the quantized
+        // input distinct. The next layer reads only the residual and hn.
+        let share = prefill && cfg.glimmer;
+        let mlp_width = if share { max_inter } else { 0 };
+        let qkv = g.buf((nh * max_hd + 2 * max_kv * max_hd).max(mlp_width));
+        let qo = g.buf((nh * max_hd).max(mlp_width));
         let att = g.buf(nh * max_hd);
         // Muse Glimmer: the gates of the attended values.
-        let agate = g.buf(if cfg.glimmer { nh * max_hd } else { 1 });
+        let quant_act = self.layers[from..upto].iter().any(|l| l.act_scale.is_some());
+        let gate_width = if cfg.glimmer { nh * max_hd } else { 1 };
+        let agate = g.buf(if share && quant_act { gate_width.max(h) } else { gate_width });
         let post_eps = cfg.post_eps();
         let ob = g.buf(h);
-        let act = g.buf(max_inter);
-        let act2 = g.buf(max_inter);
+        let (act, act2) = if share { (qkv, qo) } else { (g.buf(max_inter), g.buf(max_inter)) };
         // The NVFP4 release's MLPs: their input as its kernels read it (`Ew::Nvfp4Act`).
-        let quant_act = self.layers[from..upto].iter().any(|l| l.act_scale.is_some());
-        let hq = g.buf(if quant_act { h } else { 1 });
+        let hq = if share { agate } else { g.buf(if quant_act { h } else { 1 }) };
         // (Its products in the model's planes on a device too, whatever a dense model's plans
         // take: a rounding before a quantizer is another code.)
         if let (true, Some((p, _))) = (quant_act, self.act_planes) {

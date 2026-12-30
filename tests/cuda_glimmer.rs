@@ -31,5 +31,15 @@ fn glimmer_plans_on_the_device() {
         eprintln!("no CUDA device: skipped");
         return;
     };
-    glimmer_device::run("cuda-glimmer", [Plans::Device; 3], [2e-2, 1e-4, 1e-4], &|_| {});
+    let tol = [2e-2, 1e-4, 1e-4];
+    glimmer_device::run("cuda-glimmer", [Plans::Device; 3], tol, serde_json::json!({}));
+    // Opposite to the tiny model, the release's MLP activations are wider
+    // than QKV and the input quantizer is wider than the attention gate.
+    // Exercise both strides of the shared prompt buffers.
+    glimmer_device::run(
+        "cuda-glimmer-wide",
+        [Plans::Device; 3],
+        tol,
+        serde_json::json!({"hidden_size":128, "intermediate_size":256, "num_attention_heads":1, "num_key_value_heads":1}),
+    );
 }

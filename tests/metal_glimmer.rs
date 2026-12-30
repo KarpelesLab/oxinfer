@@ -52,7 +52,7 @@ fn glimmer_plans_on_the_device() {
         return;
     };
     let before = oxinfer::gpu::metal_passes();
-    glimmer_device::run("metal-glimmer", [Plans::Device; 3], [2.5e-2, 1e-4, 1e-4], &|_| {});
+    glimmer_device::run("metal-glimmer", [Plans::Device; 3], [2.5e-2, 1e-4, 1e-4], serde_json::json!({}));
     assert!(oxinfer::gpu::metal_passes() > before, "nothing ran on the device");
     let said = oxinfer::gpu::warnings();
     assert!(

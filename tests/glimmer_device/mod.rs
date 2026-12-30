@@ -8,7 +8,6 @@ use oxinfer::generate::TextLm;
 use oxinfer::glimmer::tiny;
 use oxinfer::model::{Model, Quant};
 use oxinfer::safetensors::ModelFiles;
-use serde_json::json;
 
 /// What a checkpoint's passes must be on this device.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -25,19 +24,18 @@ pub enum Plans {
 /// CPU (`oxinfer::gpu::on_cpu`). The logits must agree within `tol` of their largest and
 /// (`GLIMMER_DEVICE_REPORT=1`: the figures are printed and nothing is asserted)
 /// every position's best token must be the same where `tol` is below 1e-3. `plans`: for bf16, the scales, NVFP4.
-/// `before(i)` runs ahead of checkpoint `i`'s load (a device's switches). The checkpoints
+/// `overrides` replaces fields of the tiny decoder config. The checkpoints
 /// held below 1e-3 run on f32 device copies of the attention caches (`gpu_kv=f32`), the CPU on
 /// caches of the device's precision.
-pub fn run(name: &str, plans: [Plans; 3], tol: [f32; 3], before: &dyn Fn(usize)) {
+pub fn run(name: &str, plans: [Plans; 3], tol: [f32; 3], overrides: serde_json::Value) {
     let base = oxinfer::testdir::path(name);
-    let config = tiny::tiny_config(tiny::TINY_VOCAB, json!({}));
+    let config = tiny::tiny_config(tiny::TINY_VOCAB, overrides);
     let dirs = [base.join("bf16"), base.join("act"), base.join("nvfp4")];
     tiny::write_tiny(&dirs[0], &config).unwrap();
     tiny::write_tiny_act(&dirs[1], &config).unwrap();
     tiny::write_tiny_nvfp4(&dirs[2], &config).unwrap();
     let ids: Vec<u32> = (0..104u32).map(|i| (i * 37 + 5) % 250).collect();
-    for (i, ((dir, plans), tol)) in dirs.iter().zip(plans).zip(tol).enumerate() {
-        before(i);
+    for ((dir, plans), tol) in dirs.iter().zip(plans).zip(tol) {
         // A checkpoint held to the CPU's logits (`tol` below 1e-3) runs on f32 device copies of
         // its caches (`gpu_kv=f32`): half rows (the default) round each key and value to
         // nearest, so a difference of 1e-6 between two computations of a row becomes one of a
