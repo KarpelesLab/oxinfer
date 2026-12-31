@@ -19,6 +19,7 @@
 //! one note and the cached files are used. Offline ([`set_offline`], `HF_HUB_OFFLINE=1`) nothing
 //! is asked at all. No step of a request waits without a bound (the `net` submodule).
 
+use crate::model_cache::{Qwen21Pipeline, qwen21_pipeline};
 use anyhow::{Context, Result, anyhow, bail};
 use rsurl::DownloadOptions;
 use serde::Deserialize;
@@ -1931,24 +1932,6 @@ fn reusable_file(repo: &str, dir: &Path, name: &str, sum: &integrity::Sum, size:
             let md = path.symlink_metadata().ok()?;
             (md.is_file() && md.len() == size && integrity::recorded(&base, name).as_ref() == Some(sum)).then_some(path)
         })
-}
-
-// Keep exact paths from each source. Only a bare repository ID assembles
-// a pipeline. File and :QUANT requests still select individual components.
-struct Qwen21Pipeline {
-    repo: &'static str,
-    weights: &'static [&'static str],
-    base: &'static [&'static str],
-}
-
-fn qwen21_pipeline(repo: &str) -> Option<Qwen21Pipeline> {
-    use crate::qwen_image::{heretic, omni};
-    let (repo, weights, base): (_, &[_], _) = match repo {
-        omni::REPO => (omni::REPO, &[omni::TRANSFORMER], omni::BASE_FILES),
-        heretic::REPO => (heretic::REPO, &[heretic::ENCODER, heretic::PROJECTOR], heretic::BASE_FILES),
-        _ => return None,
-    };
-    Some(Qwen21Pipeline { repo, weights, base })
 }
 
 fn qwen21_shared(repo: &str, name: &str) -> bool {

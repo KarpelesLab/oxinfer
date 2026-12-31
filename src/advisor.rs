@@ -2360,8 +2360,8 @@ impl Row {
             false
         } else if m.repo == crate::longcat_avatar::AVATAR_REPO {
             crate::longcat_avatar::cached(m.repo, None, true, Some(&hw.cache_dir)).is_some()
-        } else if let Some(ready) = crate::model_cache::qwen21_pipeline(m.repo) {
-            ready(&dir)
+        } else if let Some(pipeline) = crate::model_cache::qwen21_pipeline(m.repo) {
+            pipeline.ready(&dir)
         } else if let Some((repo, quant)) = m.repo.split_once(':') {
             checkpoint_bytes = files.find(repo, quant, Some(&hw.cache_dir)).map(|(_, bytes)| bytes);
             checkpoint_bytes.is_some()

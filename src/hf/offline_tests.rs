@@ -1005,7 +1005,7 @@ fn qwen_image_service_name_never_substitutes_a_different_model() {
 
 #[test]
 fn omni_pipeline_uses_one_gguf_and_shared_qwen_components() {
-    use crate::qwen_image::omni::{self, BASE, BASE_FILES, REPO, TRANSFORMER};
+    use crate::qwen_image::omni::{BASE, BASE_FILES, REPO, TRANSFORMER};
     let shared = "text_encoder/model-00001-of-00004.safetensors";
     let (hub, hits) = serve(move |head, stream| {
         let path = path_of(head);
@@ -1044,7 +1044,7 @@ fn omni_pipeline_uses_one_gguf_and_shared_qwen_components() {
             plan_before.total()
         );
         assert_eq!(resolve(REPO, Some(&root)).unwrap(), dir);
-        assert!(omni::ready(&dir));
+        assert!(qwen21_pipeline(REPO).unwrap().ready(&dir));
         assert_eq!(plan(REPO, Some(&root)).unwrap().missing(), 0);
         #[cfg(unix)]
         {
@@ -1066,7 +1066,7 @@ fn omni_pipeline_uses_one_gguf_and_shared_qwen_components() {
     net::with_cfg(offline, || {
         assert_eq!(resolve(REPO, Some(&root)).unwrap(), dir);
         std::fs::remove_file(dir.join(shared)).unwrap();
-        assert!(!omni::ready(&dir));
+        assert!(!qwen21_pipeline(REPO).unwrap().ready(&dir));
         assert!(crate::model_cache::entry_at(&dir).unwrap().specs().is_empty());
         assert!(resolve(REPO, Some(&root)).unwrap_err().to_string().contains(shared));
     });
@@ -1076,7 +1076,7 @@ fn omni_pipeline_uses_one_gguf_and_shared_qwen_components() {
 
 #[test]
 fn heretic_pipeline_composes_gguf_pair_with_base_transformer() {
-    use crate::qwen_image::heretic::{self, BASE_FILES, ENCODER, PROJECTOR, REPO};
+    use crate::qwen_image::heretic::{BASE_FILES, ENCODER, PROJECTOR, REPO};
     use crate::qwen_image::omni::BASE;
     const OTHER: &str = "qwen3vl_8b_heretic-Q8_0.gguf";
     let (hub, hits) = serve(|head, stream| {
@@ -1106,7 +1106,7 @@ fn heretic_pipeline_composes_gguf_pair_with_base_transformer() {
         let q8 = format!("{REPO}:Q8_0");
         assert_eq!(resolve(&q8, Some(&root)).unwrap(), dir.join(OTHER));
         assert!(dir.join(PROJECTOR).is_file());
-        assert!(!heretic::ready(&dir));
+        assert!(!qwen21_pipeline(REPO).unwrap().ready(&dir));
         assert!(crate::model_cache::entry_at(&dir).unwrap().specs().is_empty());
         let before = plan(REPO, Some(&root)).unwrap();
         assert_eq!(before.files.len(), BASE_FILES.len() + 2);
@@ -1116,7 +1116,7 @@ fn heretic_pipeline_composes_gguf_pair_with_base_transformer() {
         assert_eq!(plan(REPO, Some(&root)).unwrap().missing() + shared.len() as u64, before.missing());
         assert_eq!(resolve(REPO, Some(&root)).unwrap(), dir);
         assert!(!dir.join("text_encoder").exists());
-        assert!(heretic::ready(&dir));
+        assert!(qwen21_pipeline(REPO).unwrap().ready(&dir));
         assert_eq!(crate::model_cache::entry_at(&dir).unwrap().specs(), [REPO]);
         assert_eq!(
             verify(REPO, Some(&root), false).unwrap().count(Checked::Recorded),
@@ -1134,7 +1134,7 @@ fn heretic_pipeline_composes_gguf_pair_with_base_transformer() {
     net::with_cfg(offline, || {
         assert_eq!(resolve(REPO, Some(&root)).unwrap(), dir);
         std::fs::remove_file(dir.join(PROJECTOR)).unwrap();
-        assert!(!heretic::ready(&dir));
+        assert!(!qwen21_pipeline(REPO).unwrap().ready(&dir));
         assert!(resolve(REPO, Some(&root)).unwrap_err().to_string().contains(PROJECTOR));
     });
     assert_eq!(hits.load(Ordering::SeqCst), before);

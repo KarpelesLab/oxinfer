@@ -2,8 +2,6 @@
 //! The bare ID selects one merged transformer, plus the standard Qwen-Image-2.1
 //! components. Keep the two origins explicit for download planning and verification.
 
-use std::path::Path;
-
 pub const REPO: &str = "chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized";
 #[cfg(feature = "hf")]
 pub(crate) const BASE: &str = "Qwen/Qwen-Image-2.1";
@@ -34,7 +32,3 @@ pub(crate) const BASE_FILES: &[&str] = &[
     "vae/diffusion_pytorch_model.safetensors",
     "model_index.json",
 ];
-
-pub(crate) fn ready(dir: &Path) -> bool {
-    dir.join("model_index.json").is_file() && dir.join(TRANSFORMER).is_file() && BASE_FILES.iter().all(|name| dir.join(name).is_file())
-}

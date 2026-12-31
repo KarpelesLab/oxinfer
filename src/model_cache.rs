@@ -21,14 +21,27 @@ pub(crate) mod select;
 pub use component::Component;
 pub(crate) use component::component;
 
-/// The bare ID of a Qwen-Image-2.1 pipeline assembled from two repositories.
-/// Its GGUF is a component, and by itself cannot serve image requests.
-pub(crate) fn qwen21_pipeline(repo: &str) -> Option<fn(&Path) -> bool> {
+// Keep exact paths from each source. Only a bare repository ID assembles
+// a pipeline. File and :QUANT requests still select individual components.
+pub(crate) struct Qwen21Pipeline {
+    pub repo: &'static str,
+    pub weights: &'static [&'static str],
+    pub base: &'static [&'static str],
+}
+
+pub(crate) fn qwen21_pipeline(repo: &str) -> Option<Qwen21Pipeline> {
     use crate::qwen_image::{heretic, omni};
-    match repo {
-        omni::REPO => Some(omni::ready),
-        heretic::REPO => Some(heretic::ready),
-        _ => None,
+    let (repo, weights, base): (_, &[_], _) = match repo {
+        omni::REPO => (omni::REPO, &[omni::TRANSFORMER], omni::BASE_FILES),
+        heretic::REPO => (heretic::REPO, &[heretic::ENCODER, heretic::PROJECTOR], heretic::BASE_FILES),
+        _ => return None,
+    };
+    Some(Qwen21Pipeline { repo, weights, base })
+}
+
+impl Qwen21Pipeline {
+    pub(crate) fn ready(&self, dir: &Path) -> bool {
+        self.weights.iter().chain(self.base).all(|name| dir.join(name).is_file())
     }
 }
 
@@ -82,8 +95,8 @@ impl Entry {
             return Vec::new();
         }
         let folder = |spec| (spec, self.bytes);
-        if let Some(repo) = self.repo.as_ref().filter(|repo| qwen21_pipeline(repo).is_some()) {
-            return vec![folder(repo.clone())];
+        if let Some(pipeline) = self.repo.as_deref().and_then(qwen21_pipeline) {
+            return vec![folder(pipeline.repo.to_owned())];
         }
         if self.name == crate::demucs::CACHE_FOLDER {
             return crate::demucs::cached_models(&self.path).into_iter().map(folder).collect();
@@ -386,8 +399,8 @@ pub fn entry_at(path: &Path) -> Result<Entry> {
         component,
         usable: if component.is_some() {
             false
-        } else if let Some(ready) = repo.as_deref().and_then(qwen21_pipeline) {
-            ready(path)
+        } else if let Some(pipeline) = repo.as_deref().and_then(qwen21_pipeline) {
+            pipeline.ready(path)
         } else {
             has_config(path) || !ggufs.is_empty() || (name == crate::demucs::CACHE_FOLDER && !crate::demucs::cached_models(path).is_empty())
         },

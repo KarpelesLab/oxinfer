@@ -1,8 +1,6 @@
 //! The Pottokao repository provides a Qwen3-VL text encoder and projector.
 //! Compose the bare model ID with the original Qwen-Image-2.1 transformer.
 
-use std::path::Path;
-
 pub const REPO: &str = "pottokao/Qwen-Image-2.1-Text-Encoder-Heretic-GGUF";
 pub const ENCODER: &str = "qwen3vl_8b_heretic-Q4_K_M.gguf";
 pub const PROJECTOR: &str = "mmproj-qwen3vl_8b_heretic-f16.gguf";
@@ -26,7 +24,3 @@ pub(crate) const BASE_FILES: &[&str] = &[
     "vae/diffusion_pytorch_model.safetensors",
     "model_index.json",
 ];
-
-pub(crate) fn ready(dir: &Path) -> bool {
-    [ENCODER, PROJECTOR].iter().chain(BASE_FILES).all(|name| dir.join(name).is_file())
-}

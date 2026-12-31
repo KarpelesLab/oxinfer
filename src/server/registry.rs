@@ -2525,7 +2525,7 @@ fn local_path(source: &str, cache_dir: Option<&Path>) -> Option<PathBuf> {
         // in several, at the top of the repository's folder or in a folder of it.
         Some(q) => crate::model_cache::cached_quant(repo, q, cache_dir),
         None if crate::model_cache::mixed_repo(repo) => crate::model_cache::has_base(&dir).then_some(dir),
-        None if let Some(ready) = crate::model_cache::qwen21_pipeline(repo) => ready(&dir).then_some(dir),
+        None if let Some(pipeline) = crate::model_cache::qwen21_pipeline(repo) => pipeline.ready(&dir).then_some(dir),
         None => ["config.json", "model_index.json", "modules.json", "meta.yaml", "params.json"]
             .iter()
             .any(|f| dir.join(f).is_file())

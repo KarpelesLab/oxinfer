@@ -402,8 +402,8 @@ fn models(ctx: &Context<'_>, args: &Value) -> Result {
                 return true;
             }
             let cache = ctx.api.models.cache_dir();
-            if let Some(ready) = pipeline {
-                if crate::model_cache::folder_of(source, cache).is_some_and(|dir| ready(&dir)) {
+            if let Some(pipeline) = pipeline {
+                if crate::model_cache::folder_of(source, cache).is_some_and(|dir| pipeline.ready(&dir)) {
                     return true;
                 }
             } else if let Some((repo, quant)) = source.split_once(':')
