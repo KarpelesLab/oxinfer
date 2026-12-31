@@ -39,24 +39,33 @@ inline float nv_e4m3(float t) {
     return m * as_type<float>((e - 3u) << 23);
 }
 inline float nv_act(device const float* a, uint i, float gs) {
-    device const float* blk = a + (i & ~15u);
-    uint mb = 0u;
-    for (uint j = 0; j < 16; j++) mb = max(mb, nv_abs_bits(blk[j]));
+    // dispatch_flat uses a multiple of 32 threads. XOR by 1, 2, 4
+    // and 8 stays in the same 16-value block, including a last
+    // block that fills only half of a SIMD-group.
+    float x = a[i];
+    uint xa = nv_abs_bits(x);
+    uint mb = xa;
+#pragma unroll
+    for (ushort k = 1; k < 16; k <<= 1) mb = max(mb, simd_shuffle_xor(mb, k));
     float t = as_type<float>(mb) * 0.16666667163372040f;
     t = t * gs;
     // (An infinite or larger product: the largest scale.)
     if (as_type<uint>(t) > 0x43e00000u) t = 448.f;
     float sf = nv_e4m3(t);
     if (as_type<uint>(sf) == 0u) return 0.f;
-    uint xu = as_type<uint>(a[i]);
-    uint xa = nv_abs_bits(a[i]);
-    float av = as_type<float>(xa) * nv_div(gs, sf);
+    uint xu = as_type<uint>(x);
+    // Adjacent lanes have the same scale. Even lanes compute gs / sf,
+    // odd lanes sf / gs. Exchange the two correctly rounded values.
+    bool odd = (i & 1u) != 0u;
+    float own = nv_div(odd ? sf : gs, odd ? gs : sf);
+    float other = simd_shuffle_xor(own, 1);
+    float av = as_type<float>(xa) * (odd ? other : own);
     uint ab = as_type<uint>(av);
     // 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5: above a code's lower bound, a tie to the even one.
     uint c = uint(ab > 0x3e800000u) + uint(ab >= 0x3f400000u) + uint(ab > 0x3fa00000u) + uint(ab >= 0x3fe00000u)
         + uint(ab > 0x40200000u) + uint(ab >= 0x40600000u) + uint(ab > 0x40a00000u);
     float q = c < 4u ? 0.5f * float(c) : c == 4u ? 2.f : c == 5u ? 3.f : c == 6u ? 4.f : 6.f;
-    float r = nv_bf16(q * nv_div(sf, gs));
+    float r = nv_bf16(q * (odd ? own : other));
     // (A NaN reads as +0.)
     uint sign = xa == 0u && (xu & 0x7fffffffu) > 0x7f800000u ? 0u : xu & 0x80000000u;
     return as_type<float>(as_type<uint>(r) | sign);

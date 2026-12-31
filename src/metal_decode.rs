@@ -14356,12 +14356,14 @@ mod tests {
             be.named_pipeline("dec_nvfp4_act").expect("dec_nvfp4_act"),
             be.named_pipeline("dec_nvfp4_act_t").expect("dec_nvfp4_act_t"),
         );
-        let (n, t, stride) = (1024usize, 3usize, 1040usize);
+        let (t, stride) = (3usize, 1040usize);
         let mut seed = 5u64;
         let mut st = be.staging.lock().unwrap_or_else(|p| p.into_inner());
         let st = &mut *st;
         assert!(be.ensure_staging(st, t * stride * 4, 2 * t * stride * 4));
         for (case, act_scale) in [0.0015f32, 0.004, 0.07, 1.0, 3.0e-5, 40.0].into_iter().enumerate() {
+            // Alternate whole SIMD-groups with a final half-group.
+            let n = 1024 - 16 * (case % 2);
             let mut x = vec![0f32; t * stride];
             for (i, v) in x.iter_mut().enumerate() {
                 let mag = [0.01f32, 0.3, 2.0, 30.0, 1e-4, 400.0][(i / 48 + case) % 6];
@@ -14375,6 +14377,9 @@ mod tests {
                 }
             }
             if case == 1 {
+                // One half of the group returns early for a zero scale.
+                x[16..32].fill(0.0);
+                x[stride + 32..stride + 48].fill(0.0);
                 (x[70], x[200], x[333], x[stride + 9]) = (f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN);
             }
             let mut want = x.clone();

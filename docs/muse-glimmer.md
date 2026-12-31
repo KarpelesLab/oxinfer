@@ -1480,6 +1480,28 @@ all 14 prompt lengths, including partial tiles. Prompts of up to
 twelve. The matrix test also compares every short tile size and
 partial tails against full 64-token tiles, bit for bit.
 
+#### NVFP4 activation quantization
+
+Metal still quantizes each MLP input in a separate dispatch. The 16
+lanes for one block find its maximum in four shuffles. Adjacent
+lanes each compute one of the two correctly rounded quotients and
+exchange them. This keeps the rounding at E2M1 boundaries.
+
+On the M3 Ultra, quantizing 512 rows of 6,656 inputs took 41.9 µs,
+down from 69.9 µs. At 19,968 inputs it took 102.3 µs, down from
+185.1 µs. These are GPU times for the quantizer alone. Each figure
+is the median of four runs per shader in opposite orders. Each run
+took the best of four command buffers after a warm-up, with eight
+dispatches per buffer. The results matched bit for bit. A separate
+CPU comparison covers ties, NaNs, infinities, zero-scale blocks and
+a final block filling half a SIMD-group.
+
+The quantizer is a small part of a complete pass. On the released
+model, median prefill over four runs per build went from 408.4 to
+410.3 tokens/s at 512 tokens and 426.9 to 429.0 at 1,024. The 128-token
+rate stayed within 0.1%. All 20 greedy IDs and top-five log
+probabilities matched at each length.
+
 ### Batched NVFP4 decode on M3
 
 The original short-prompt measurements predate an optimization to the multi-token matvecs on M3-class
@@ -2189,9 +2211,11 @@ On the released weights, on a DGX Spark (CUDA and its CPU):
   contexts' f32 caches (half caches need a prompt attention over them without matrix units).
 - **On Metal, the rows of the other formats on the SIMD-group matrices.** NVFP4's, Q4_K's and
   the INT4 folder's batched rows and verification of up to 8 rows are exact on them now (8
-  requests at once on the server: 115, 118 and 104 tok/s). What is left: the other formats
-  (Q6_K, Q8_0, Q5_K, the IQ types) keep the exact multi-token kernels, about one single-token
-  matvec per additional token; a pass of 3 to 8 rows is about 2 steps whatever the format, the
+  requests at once on the server: 115, 118 and 104 tok/s). Large
+  Q8_0, Q6_K and IQ4_XS projections can now use these matrices too.
+  Q5_K and the other IQ types still take about one single-token
+  matvec per additional token. In the December 28 measurements,
+  a pass of 3 to 8 rows took about 2 steps whatever the format, the
   f32 matrices computing 8 tokens whatever the rows (an 8-row step 50 to 59 ms for 24 to 26 at
   one row), and 9 to 16 rows go on the fast matmuls as before (3.3 to 3.5 steps; the matrices
   are not faster at 16 tokens on every shape: Glimmer's 19968 x 6656 pairs 703.9 us against
