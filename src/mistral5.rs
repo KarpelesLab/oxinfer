@@ -3853,15 +3853,41 @@ impl<'a> Mistral5Model<'a> {
         });
     }
 
+    /// Index keys of one pass, before each row goes to its session's cache.
+    fn index_keys(&self, ix: &Indexer, xa: &[f32], t: usize) -> Scratch {
+        let (h, d) = (self.cfg.dim, ix.cfg.dim);
+        let mut k = Scratch::new(t * d);
+        linear(&ix.k, d, h, xa, t, &mut k);
+        crate::mistral4::layer_norm_rows(&mut k, d, &ix.k_norm_w, &ix.k_norm_b, ix.cfg.eps);
+        k
+    }
+
+    /// The queries and head weights for the rows that need to select.
+    /// The weights use the inputs before their in-place normalization.
+    fn index_queries(&self, ix: &Indexer, xr: &mut [f32], n: usize) -> (Scratch, Scratch) {
+        let (h, ni, d) = (self.cfg.dim, ix.cfg.heads, ix.cfg.dim);
+        let mut w = Scratch::new(n * ni);
+        linear(&ix.w, ni, h, xr, n, &mut w);
+        scale_inplace(&mut w, ((ni * d) as f32).powf(-0.5));
+        crate::mistral4::layer_norm_rows(xr, h, &ix.q_norm_w, &ix.q_norm_b, ix.cfg.eps);
+        let mut q = Scratch::new(n * ni * d);
+        linear(&ix.q, ni * d, h, xr, n, &mut q);
+        (q, w)
+    }
+
+    fn log_selection(pos: usize, chosen: &[u32]) {
+        if let Some(log) = SELECTIONS.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+            log.push((pos, chosen.to_vec()));
+        }
+    }
+
     /// The positions each of the `t` tokens attends to: None while a token sees at most `topk`
     /// positions (all of them), else the `topk` its indexer scores highest, in order. Appends
     /// the tokens' indexer keys to the cache first (so `cache.aux()` holds one per position).
     fn select(&self, ix: &Indexer, xa: &[f32], t: usize, start: usize, cache: &mut LayerCache) -> Vec<Option<Vec<u32>>> {
         let h = self.cfg.dim;
         let (ni, d, topk) = (ix.cfg.heads, ix.cfg.dim, ix.cfg.topk);
-        let mut k = Scratch::new(t * d);
-        linear(&ix.k, d, h, xa, t, &mut k);
-        crate::mistral4::layer_norm_rows(&mut k, d, &ix.k_norm_w, &ix.k_norm_b, ix.cfg.eps);
+        let k = self.index_keys(ix, xa, t);
         cache.aux_push(&k, d);
         let mut sel: Vec<Option<Vec<u32>>> = vec![None; t];
         // Only a contiguous suffix of the pass can see more than
@@ -3873,21 +3899,14 @@ impl<'a> Mistral5Model<'a> {
         }
         let mut xr = Scratch::new(n * h);
         xr.copy_from_slice(&xa[skip * h..t * h]);
-        let mut w = Scratch::new(n * ni);
-        linear(&ix.w, ni, h, &xr, n, &mut w);
-        scale_inplace(&mut w, ((ni * d) as f32).powf(-0.5));
-        crate::mistral4::layer_norm_rows(&mut xr, h, &ix.q_norm_w, &ix.q_norm_b, ix.cfg.eps);
-        let mut q = Scratch::new(n * ni * d);
-        linear(&ix.q, ni * d, h, &xr, n, &mut q);
+        let (q, w) = self.index_queries(ix, &mut xr, n);
         let _timer = prof::start(Cat::Attention);
         let counts: Vec<usize> = (start + skip + 1..=start + t).collect();
         for (row, chosen) in sel[skip..].iter_mut().zip(index_select(&q, &w, cache.aux(), d, ni, &counts, topk)) {
             *row = Some(chosen);
         }
-        if let Some(log) = SELECTIONS.lock().unwrap_or_else(|p| p.into_inner()).as_mut()
-            && let Some(Some(last)) = sel.last()
-        {
-            log.push((start + t - 1, last.clone()));
+        if let Some(Some(last)) = sel.last() {
+            Self::log_selection(start + t - 1, last);
         }
         sel
     }

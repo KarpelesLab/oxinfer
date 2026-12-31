@@ -1047,55 +1047,62 @@ impl Mistral5Model<'_> {
         self.dev_plan().filter(|p| p.head.is_some()).map_or(0, |_| RMAX)
     }
 
-    /// A token per session. Project the index keys together while no session
-    /// needs to select. Attend to each session's own positions, with one
-    /// parallel pass over all the rows in each phase.
+    /// A token per session. Project the index keys and queries together,
+    /// then select within each session's cache. Run all the rows through
+    /// each phase of attention in one parallel pass.
     fn attention_rows(
         &self,
         sess: &mut [&mut Mistral5Session],
         l: usize,
         ix: &Indexer,
-        [xa, mut q, k, v]: [Vec<f32>; 4],
+        [mut xa, mut q, k, v]: [Vec<f32>; 4],
         per: usize,
     ) -> Scratch {
-        let (n, h, d) = (sess.len(), self.cfg.dim, ix.cfg.dim);
+        let (n, h, d, ni) = (sess.len(), self.cfg.dim, ix.cfg.dim, ix.cfg.heads);
         let (nh, nk, hd) = (self.cfg.n_heads, self.cfg.n_kv_heads, self.cfg.head_dim);
         let (kv, rep) = (nk * hd, nh / nk);
-        let dense = sess.iter().all(|s| s.pos < ix.cfg.topk);
-        let mut keys = Scratch::new(n * d);
-        if dense {
-            for (x, y) in xa.chunks(per * h).zip(keys.chunks_mut(per * d)) {
-                linear(&ix.k, d, h, x, x.len() / h, y);
-            }
-            crate::mistral4::layer_norm_rows(&mut keys, d, &ix.k_norm_w, &ix.k_norm_b, ix.cfg.eps);
-        }
-        let mut sel = vec![None; n];
-        let caches: Vec<&LayerCache> = sess
-            .iter_mut()
-            .enumerate()
-            .map(|(j, s)| {
+        let mut sel = Vec::with_capacity(n);
+        let mut caches: Vec<&LayerCache> = Vec::with_capacity(n);
+        for (ss, x) in sess.chunks_mut(per).zip(xa.chunks_mut(per * h)) {
+            let keys = self.index_keys(ix, x, ss.len());
+            let sparse = ss.iter().any(|s| s.pos >= ix.cfg.topk);
+            let queries = sparse.then(|| self.index_queries(ix, x, ss.len()));
+            for (i, s) in ss.iter_mut().enumerate() {
                 let BlockState::Attn(cache) = &mut s.blocks[l] else {
                     unreachable!("session of another model")
                 };
                 debug_assert_eq!(s.pos, cache.len);
-                if dense {
-                    cache.aux_push(&keys[j * d..(j + 1) * d], d);
+                cache.aux_push(&keys[i * d..(i + 1) * d], d);
+                let j = caches.len() * kv;
+                cache.push(&k[j..j + kv], &v[j..j + kv], 1);
+                let chosen = if let Some((q, w)) = &queries
+                    && s.pos >= ix.cfg.topk
+                {
+                    let _timer = prof::start(Cat::Attention);
+                    let qr = &q[i * ni * d..(i + 1) * ni * d];
+                    let wr = &w[i * ni..(i + 1) * ni];
+                    let list = index_select(qr, wr, cache.aux(), d, ni, &[cache.len], ix.cfg.topk).pop().unwrap();
+                    Self::log_selection(s.pos, &list);
+                    Some(list)
                 } else {
-                    sel[j] = self.select(ix, &xa[j * h..(j + 1) * h], 1, s.pos, cache).pop().unwrap();
-                }
-                cache.push(&k[j * kv..(j + 1) * kv], &v[j * kv..(j + 1) * kv], 1);
-                &*cache
-            })
-            .collect();
+                    None
+                };
+                sel.push(chosen);
+                caches.push(cache);
+            }
+        }
         scale_inplace(&mut q, (hd as f32).powf(-0.5));
         let mut out = Scratch::zeroed(q.len());
-        if dense && caches.iter().all(|c| c.len <= 1024) {
+        // A Nano batch has 16 query heads per KV head. At 512 keys
+        // sharing rows already pays for the extra parallel regions.
+        if caches.iter().all(|c| c.len <= ix.cfg.topk.min(256)) {
             crate::model::attention_rows(&q, &caches, nh, None, &mut out);
             return out;
         }
         // Longer lists benefit from loading each KV row once across the heads
         // sharing it, as in a single session. One unit per session and KV head.
         let _timer = prof::start(Cat::Attention);
+        let qs: Vec<&[f32]> = q.chunks_exact(hd).collect();
         let pos = |u: usize, j: usize| sel[u / nk].as_ref().map_or(j, |list| list[j] as usize);
         crate::attn::attend_shared(
             n * nk,
@@ -1103,8 +1110,8 @@ impl Mistral5Model<'_> {
             hd,
             &|u| sel[u / nk].as_ref().map_or(caches[u / nk].len, Vec::len),
             &|u, keys, sc| {
-                let qs: Vec<&[f32]> = q[u * rep * hd..(u + 1) * rep * hd].chunks_exact(hd).collect();
-                crate::attn::score_rows(&qs, keys, &|j| caches[u / nk].k_at(pos(u, j), u % nk), None, sc);
+                let heads = &qs[u * rep..(u + 1) * rep];
+                crate::attn::score_rows(heads, keys, &|j| caches[u / nk].k_at(pos(u, j), u % nk), None, sc);
             },
             &|_, _, row| crate::kernels::softmax_inplace(row),
             &|u, j| caches[u / nk].v_at(pos(u, j), u % nk),
