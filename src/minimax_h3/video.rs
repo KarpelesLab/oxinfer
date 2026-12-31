@@ -46,8 +46,8 @@ pub const FPS: usize = 24;
 /// The `t` a keyframe's rows are held at.
 pub const KEYFRAME_T: f32 = 0.999;
 pub(crate) const AUDIO_CHANNELS: usize = 2;
-const PIXEL_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
-const PIXEL_STD: [f32; 3] = [0.229, 0.224, 0.225];
+pub(super) const PIXEL_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
+pub(super) const PIXEL_STD: [f32; 3] = [0.229, 0.224, 0.225];
 
 /// Whether `path` is a single-file MiniMax-H3 transformer (ComfyUI's
 /// `diffusion_models/minimax_h3_*.safetensors`: the release's tensor names, with the audio stream).
@@ -1029,6 +1029,27 @@ fn video_vae_config(path: &Path, files: &ModelFiles, original: bool) -> Result<s
     }
 }
 
+pub(super) fn encode_normalized(
+    cfg: &VaeConfig,
+    enc: &VideoEncoder,
+    frames: &[&[u8]],
+    w: usize,
+    h: usize,
+) -> Result<(Vec<f32>, usize, usize, usize)> {
+    let (m, t, lh, lw) = enc.encode_rgb(frames, h, w)?;
+    let n = cfg.latent_channels * t * lh * lw;
+    let noise = Rng::new(42).normals(n);
+    let lat = (0..n)
+        .map(|i| {
+            let std = (0.5 * m[n + i].clamp(-30.0, 20.0)).exp();
+            let z = half::f16::from_f32(m[i] + std * noise[i]).to_f32();
+            let ch = i / (t * lh * lw);
+            (z - cfg.latents_mean[ch]) / cfg.latents_std[ch]
+        })
+        .collect();
+    Ok((lat, t, lh, lw))
+}
+
 pub(super) enum VisualEncoder<'a> {
     Full(&'a VideoPipeline, Box<VideoEncoder>),
     Compact(&'a Taeh3, bool),
@@ -1432,8 +1453,7 @@ impl VideoPipeline {
     /// A keyframe's conditioning latents `[C, 1, lh, lw]` (normalized): the posterior sampled with
     /// `noise`, rounded through float16.
     pub fn encode_keyframe(&self, enc: &VideoEncoder, k: &Image, noise: &[f32]) -> Result<Vec<f32>> {
-        let px = normalize_rgb(&[&k.rgb], k.width * k.height)?;
-        let (m, t, lh, lw) = enc.encode(&px, 1, k.height, k.width)?;
+        let (m, t, lh, lw) = enc.encode_rgb(&[&k.rgb], k.height, k.width)?;
         let c = self.vae.cfg.latent_channels;
         let n = c * t * lh * lw;
         if noise.len() != n {
@@ -1453,20 +1473,7 @@ impl VideoPipeline {
     /// `w`x`h` (one: a keyframe or an image reference; `17 n + 5`: a video reference): the
     /// posterior sampled under its own generator (seed 42), rounded through float16.
     pub fn encode_frames(&self, enc: &VideoEncoder, frames: &[&[u8]], w: usize, h: usize) -> Result<(Vec<f32>, usize, usize, usize)> {
-        let nf = frames.len();
-        let px = normalize_rgb(frames, w * h)?;
-        let (m, t, lh, lw) = enc.encode(&px, nf, h, w)?;
-        let n = self.vae.cfg.latent_channels * t * lh * lw;
-        let noise = Rng::new(42).normals(n);
-        let lat = (0..n)
-            .map(|i| {
-                let std = (0.5 * m[n + i].clamp(-30.0, 20.0)).exp();
-                let z = half::f16::from_f32(m[i] + std * noise[i]).to_f32();
-                let ch = i / (t * lh * lw);
-                (z - self.vae.cfg.latents_mean[ch]) / self.vae.cfg.latents_std[ch]
-            })
-            .collect();
-        Ok((lat, t, lh, lw))
+        encode_normalized(&self.vae.cfg, enc, frames, w, h)
     }
 
     /// The audio VAE's encoder (loaded on demand: only `ref2va`'s soundtracks need it).

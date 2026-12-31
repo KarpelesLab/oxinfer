@@ -373,8 +373,15 @@ impl VideoEncoder {
         (starts, tile, ov)
     }
 
-    /// `_encode_clip`: one clip of channels-last frames (`[h * w, 3]` each), spatially tiled.
-    fn encode_clip(&self, frames: &[&[f32]], h: usize, w: usize) -> (Vec<f32>, usize, usize, usize) {
+    // Read each input row straight into the current tile. Peak input
+    // storage is one clip of one tile, independent of video length.
+    fn encode_clip(
+        &self,
+        frames: std::ops::Range<usize>,
+        h: usize,
+        w: usize,
+        row: &impl Fn(usize, usize, &mut [f32]),
+    ) -> (Vec<f32>, usize, usize, usize) {
         let (ys, th, yov) = self.split(h);
         let (xs, tw, xov) = self.split(w);
         let mut lt = 0;
@@ -384,12 +391,11 @@ impl VideoEncoder {
                 xs.iter()
                     .map(|&x0| {
                         let cut: Vec<Vec<f32>> = frames
-                            .iter()
+                            .clone()
                             .map(|f| {
                                 let mut o = vec![0f32; th * tw * 3];
-                                for y in 0..th {
-                                    o[y * tw * 3..(y + 1) * tw * 3]
-                                        .copy_from_slice(&f[((y0 + y) * w + x0) * 3..((y0 + y) * w + x0 + tw) * 3]);
+                                for (y, dest) in o.chunks_exact_mut(tw * 3).enumerate() {
+                                    row(f, (y0 + y) * w + x0, dest);
                                 }
                                 o
                             })
@@ -420,32 +426,51 @@ impl VideoEncoder {
     /// The posterior moments `([2C, t, h/16, w/16], t, h/16, w/16)` of `frames` RGB frames
     /// (`[3, frames, h, w]`, ImageNet-normalized).
     pub fn encode(&self, video: &[f32], frames: usize, h: usize, w: usize) -> Result<(Vec<f32>, usize, usize, usize)> {
-        let plane = h * w;
-        if frames == 0 || video.len() != 3 * frames * plane {
+        if frames == 0 || h == 0 || w == 0 || [3, frames, h, w].into_iter().try_fold(1usize, usize::checked_mul) != Some(video.len()) {
             bail!("video encode: {} values for [3, {frames}, {h}, {w}]", video.len());
         }
-        // Channels-last frames.
-        let fr: Vec<Vec<f32>> = (0..frames)
-            .map(|f| {
-                let mut o = vec![0f32; plane * 3];
+        self.encode_rows(frames, h, w, |f, offset, dest| {
+            for ch in 0..3 {
+                let src = &video[(ch * frames + f) * h * w + offset..];
+                dest.iter_mut().skip(ch).step_by(3).zip(src).for_each(|(d, &v)| *d = v);
+            }
+        })
+    }
+
+    /// Posterior moments from interleaved RGB8, without a second copy of
+    /// the whole clip in float32. The same normalization as `encode`.
+    pub fn encode_rgb(&self, frames: &[&[u8]], h: usize, w: usize) -> Result<(Vec<f32>, usize, usize, usize)> {
+        use super::video::{PIXEL_MEAN, PIXEL_STD};
+        let size = h.checked_mul(w).and_then(|p| p.checked_mul(3));
+        if frames.is_empty() || h == 0 || w == 0 || frames.iter().any(|f| Some(f.len()) != size) {
+            bail!("video encode: expected RGB8 frames of {w}x{h}");
+        }
+        self.encode_rows(frames.len(), h, w, |f, offset, dest| {
+            let src = &frames[f][3 * offset..];
+            for (d, pixel) in dest.as_chunks_mut::<3>().0.iter_mut().zip(src.as_chunks::<3>().0) {
                 for ch in 0..3 {
-                    let src = &video[(ch * frames + f) * plane..(ch * frames + f + 1) * plane];
-                    o.iter_mut().skip(ch).step_by(3).zip(src).for_each(|(d, &s)| *d = s);
+                    d[ch] = (pixel[ch] as f32 / 255.0 - PIXEL_MEAN[ch]) / PIXEL_STD[ch];
                 }
-                o
-            })
-            .collect();
+            }
+        })
+    }
+
+    fn encode_rows(
+        &self,
+        frames: usize,
+        h: usize,
+        w: usize,
+        row: impl Fn(usize, usize, &mut [f32]),
+    ) -> Result<(Vec<f32>, usize, usize, usize)> {
         if frames == 1 {
-            return Ok(self.encode_clip(&[&fr[0]], h, w));
+            return Ok(self.encode_clip(0..1, h, w, &row));
         }
         let clip = self.clip_length;
-        let total = frames.div_ceil(clip) * clip;
-        let at = |i: usize| -> &[f32] { &fr[i.min(frames - 1)] };
+        let at = |f: usize, offset: usize, dest: &mut [f32]| row(f.min(frames - 1), offset, dest);
         let mut parts = Vec::new();
         let (mut lt, mut lh, mut lw) = (0, 0, 0);
-        for c0 in (0..total).step_by(clip) {
-            let refs: Vec<&[f32]> = (c0..c0 + clip).map(at).collect();
-            let (z, t, a, b) = self.encode_clip(&refs, h, w);
+        for c0 in (0..frames).step_by(clip) {
+            let (z, t, a, b) = self.encode_clip(c0..c0 + clip, h, w, &at);
             (lt, lh, lw) = (t, a, b);
             parts.push(z);
         }

@@ -751,6 +751,24 @@ mod tests {
     }
 
     #[test]
+    fn rgb8_and_planar_encoder_tiles_match() {
+        let tmp = TempDir::new("video-encoder-rgb");
+        let dir = &tmp.0;
+        write_tiny_video_release(dir).unwrap();
+        let pipe = VideoPipeline::load(dir, &dir.join("text_encoder")).unwrap();
+        let enc = pipe.encoder().unwrap();
+        let (w, h) = (96, 64);
+        let frames: Vec<_> = (0..19).map(|i| gradient(w, h, i)).collect();
+        let rgb: Vec<_> = frames.iter().map(|f| f.rgb.as_slice()).collect();
+        for n in [1, 19] {
+            let px = super::super::video::normalize_rgb(&rgb[..n], w * h).unwrap();
+            assert_eq!(enc.encode_rgb(&rgb[..n], h, w).unwrap(), enc.encode(&px, n, h, w).unwrap());
+        }
+        assert!(enc.encode_rgb(&[], h, w).is_err());
+        assert!(enc.encode_rgb(&[&[0; 3]], h, w).is_err());
+    }
+
+    #[test]
     fn tiny_video_release() {
         let tmp = TempDir::new("video");
         let dir = &tmp.0;
