@@ -307,11 +307,13 @@ fn decoder(luts: &[u8]) -> Result<Vec<u16>> {
                     target as u16
                 } else {
                     let n = lens[symbol];
-                    ensure!(n.div_ceil(8) == level, "invalid DFloat11 code length {n} at level {level}");
-                    // An unused EOF slot can repeat its predecessor in a
-                    // reference table. Reject ambiguous prefixes if read.
-                    let mask = (1 << (8 * level - n)) - 1;
-                    if !page[col & !mask..=col | mask].iter().all(|&x| x == v) {
+                    // The reference fills unused EOF slots with the preceding
+                    // exponent, including across page boundaries. Its nonzero
+                    // length keeps speculative padding reads safe. Flag a
+                    // wrong-depth or ambiguous prefix if the stream uses it.
+                    ensure!((1..=32).contains(&n), "invalid DFloat11 code length {n} at level {level}");
+                    let mask = (1 << (n.next_multiple_of(8) - n)) - 1;
+                    if n.div_ceil(8) != level || !page[col & !mask..=col | mask].iter().all(|&x| x == v) {
                         u16::MAX
                     } else {
                         u16::from(n) << 8 | u16::from(v)
@@ -667,6 +669,29 @@ mod tests {
         }
         assert_eq!(value, words.len());
         assert_eq!(end.div_ceil(8), data.encoded_exponent.len());
+    }
+
+    #[test]
+    fn unused_eof_can_repeat_the_previous_page() {
+        // Qwen3-4B-DF11 has this layout in eight layers. This smaller
+        // example has its EOF at the start of the second lookup level.
+        let mut luts = vec![0; 3 * 256];
+        luts[..256].fill(128);
+        luts[0] = 255;
+        luts[256..384].fill(128); // EOF inherits the previous page's last entry
+        luts[384..512].fill(127);
+        luts[512 + 128] = 8;
+        luts[512 + 127] = 9;
+        let mut data = DFloat11 {
+            luts,
+            encoded_exponent: vec![0, 128],
+            sign_mantissa: vec![0],
+            output_positions: vec![0, 1],
+            gaps: vec![0; 320],
+        };
+        assert_eq!(data.decode().unwrap(), [127 << 7]);
+        data.encoded_exponent[1] = 0;
+        assert!(data.validate().is_err());
     }
 
     #[test]
