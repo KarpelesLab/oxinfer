@@ -17,6 +17,17 @@ use std::time::UNIX_EPOCH;
 
 pub(crate) mod select;
 
+/// The bare ID of a Qwen-Image-2.1 pipeline assembled from two repositories.
+/// Its GGUF is a component, and by itself cannot serve image requests.
+pub(crate) fn qwen21_pipeline(repo: &str) -> Option<fn(&Path) -> bool> {
+    use crate::qwen_image::{heretic, omni};
+    match repo {
+        omni::REPO => Some(omni::ready),
+        heretic::REPO => Some(heretic::ready),
+        _ => None,
+    }
+}
+
 /// The file a load writes in a model's folder to record when it was last used ([`touch`]).
 pub const LAST_USED_FILE: &str = ".oxinfer-last-used";
 
@@ -62,14 +73,8 @@ impl Entry {
     /// remains the disk usage of the entire folder.
     pub(crate) fn checkpoints(&self) -> Vec<(String, u64)> {
         let folder = |spec| (spec, self.bytes);
-        if self.repo.as_deref() == Some(crate::qwen_image::omni::REPO) {
-            // This GGUF alone is a component, never an independent model.
-            return self
-                .usable
-                .then(|| crate::qwen_image::omni::REPO.to_string())
-                .into_iter()
-                .map(folder)
-                .collect();
+        if let Some(repo) = self.repo.as_ref().filter(|repo| qwen21_pipeline(repo).is_some()) {
+            return self.usable.then(|| folder(repo.clone())).into_iter().collect();
         }
         if self.name == crate::demucs::CACHE_FOLDER {
             return crate::demucs::cached_models(&self.path).into_iter().map(folder).collect();
@@ -367,8 +372,8 @@ pub fn entry_at(path: &Path) -> Result<Entry> {
         .filter(|(o, n)| !o.is_empty() && !n.is_empty() && !n.contains("--"))
         .map(|(o, n)| format!("{o}/{n}"));
     Ok(Entry {
-        usable: if repo.as_deref() == Some(crate::qwen_image::omni::REPO) {
-            crate::qwen_image::omni::ready(path)
+        usable: if let Some(ready) = repo.as_deref().and_then(qwen21_pipeline) {
+            ready(path)
         } else {
             has_config(path) || !ggufs.is_empty() || (name == crate::demucs::CACHE_FOLDER && !crate::demucs::cached_models(path).is_empty())
         },

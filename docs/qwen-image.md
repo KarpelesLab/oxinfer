@@ -402,6 +402,31 @@ single files (the 265-tensor layout), int8 / NVFP4 / MLX / bitsandbytes checkpoi
 prompt's keys and values stay in memory for the run (float32, 32 blocks): 1 MB per text token,
 4.3 GB per 1024x1024 input image.
 
+### Pottokao Heretic text encoder
+
+[Pottokao](https://huggingface.co/pottokao/Qwen-Image-2.1-Text-Encoder-Heretic-GGUF)
+publishes an alternative Qwen3-VL-8B text encoder for Qwen-Image-2.1.
+The bare model ID selects its Q4_K_M GGUF and matching F16 vision
+projector, plus the standard Qwen-Image-2.1 transformer, RGBA VAE,
+processor and scheduler. The complete generation and editing pipeline
+takes 21.78 GB. It skips the original text encoder and reuses identical
+verified base weights already in the cache when possible.
+
+```sh
+encoder=pottokao/Qwen-Image-2.1-Text-Encoder-Heretic-GGUF
+oxinfer --model "$encoder" --download-only
+oxinfer --model "$encoder" --mmap --size 768x768 -p "A red ceramic teapot" -o pot.png
+oxinfer --model "$encoder" --mmap --init-image pot.png -p "Paint it blue" -o blue.png
+oxinfer serve --model "heretic=$encoder,mmap=1"
+```
+
+The web image studio, `oxinfer_generate_image` and `oxinfer_edit_image`
+can all use the served ID `heretic`. To choose another precision or reuse
+a local Qwen-Image-2.1 pipeline, pass `--text-encoder "$encoder:Q6_K"`
+or `--text-encoder "$encoder:Q8_0"` alongside `--model`. A local GGUF
+path also works. Keep the matching `mmproj*.gguf` beside it for edits.
+A quant-qualified ID or file on its own selects just the component.
+
 ### Chatrlabs Omni v0.2
 
 The [Chatrlabs release](https://huggingface.co/chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized/tree/main/omni_v0.2)

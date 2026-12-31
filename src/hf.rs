@@ -1026,8 +1026,8 @@ fn with_planned<T>(spec: &str, cache_dir: Option<&Path>, choose: Option<fn(Vec<G
     if Path::new(spec).exists() {
         bail!("{spec}: a local path, nothing to fetch");
     }
-    if spec == crate::qwen_image::omni::REPO {
-        return with_omni(&repo_dir(spec, cache_dir), f);
+    if let Some(pipeline) = qwen21_pipeline(spec) {
+        return pipeline.with_files(&repo_dir(spec, cache_dir), f);
     }
     let file = crate::model_cache::file_spec(spec);
     let (repo, quant) = match (&file, spec.split_once(':')) {
@@ -1917,43 +1917,67 @@ fn reusable_file(repo: &str, dir: &Path, name: &str, sum: &integrity::Sum, size:
     if let Some(other) = integrity::same_content(dir, name, sum, size) {
         return Some(dir.join(other));
     }
-    let sibling = match repo {
-        omni::REPO => omni::BASE,
-        omni::BASE => omni::REPO,
-        _ => return None,
-    };
-    if !matches!(sum, integrity::Sum::Sha256(_)) || !omni::BASE_FILES.contains(&name) {
+    if !matches!(sum, integrity::Sum::Sha256(_)) || (repo != omni::BASE && !qwen21_shared(repo, name)) {
         return None;
     }
-    let base = dir.parent()?.join(sibling.replace('/', "--"));
-    let path = base.join(name);
-    let md = path.symlink_metadata().ok()?;
-    (md.is_file() && md.len() == size && integrity::recorded(&base, name).as_ref() == Some(sum)).then_some(path)
+    // Only consider files shipped unmodified by the base repository.
+    let parent = dir.parent()?;
+    [omni::BASE, omni::REPO, crate::qwen_image::heretic::REPO]
+        .into_iter()
+        .filter(|&id| id != repo && (id == omni::BASE || qwen21_shared(id, name)))
+        .find_map(|id| {
+            let base = parent.join(id.replace('/', "--"));
+            let path = base.join(name);
+            let md = path.symlink_metadata().ok()?;
+            (md.is_file() && md.len() == size && integrity::recorded(&base, name).as_ref() == Some(sum)).then_some(path)
+        })
 }
 
-// Keep the file paths from both repositories, so the normal download,
-// offline, verification and repair paths all use the same manifest. File
-// and :QUANT requests still use the unmodified Chatrlabs repository.
-fn with_omni<T>(dir: &Path, f: &Planned<T>) -> Result<T> {
-    use crate::qwen_image::omni::{BASE, BASE_FILES, REPO, TRANSFORMER};
-    with_listing(REPO, dir, &|weights| {
-        let gguf = weights.get(TRANSFORMER).with_context(|| format!("{REPO}: missing {TRANSFORMER}"))?;
-        with_listing(BASE, dir, &|base| {
-            let mut files = vec![TRANSFORMER.to_string()];
-            let mut list = Listing::from([(TRANSFORMER.to_string(), gguf.clone())]);
-            for &name in BASE_FILES {
-                let file = base.get(name).with_context(|| format!("{BASE}: missing {name}"))?;
-                list.insert(name.to_string(), file.clone());
-                files.push(name.to_string());
-            }
-            f(REPO, dir, &list, files)
+// Keep exact paths from each source. Only a bare repository ID assembles
+// a pipeline. File and :QUANT requests still select individual components.
+struct Qwen21Pipeline {
+    repo: &'static str,
+    weights: &'static [&'static str],
+    base: &'static [&'static str],
+}
+
+fn qwen21_pipeline(repo: &str) -> Option<Qwen21Pipeline> {
+    use crate::qwen_image::{heretic, omni};
+    let (repo, weights, base): (_, &[_], _) = match repo {
+        omni::REPO => (omni::REPO, &[omni::TRANSFORMER], omni::BASE_FILES),
+        heretic::REPO => (heretic::REPO, &[heretic::ENCODER, heretic::PROJECTOR], heretic::BASE_FILES),
+        _ => return None,
+    };
+    Some(Qwen21Pipeline { repo, weights, base })
+}
+
+fn qwen21_shared(repo: &str, name: &str) -> bool {
+    qwen21_pipeline(repo).is_some_and(|p| p.base.contains(&name))
+}
+
+impl Qwen21Pipeline {
+    fn with_files<T>(&self, dir: &Path, f: &Planned<T>) -> Result<T> {
+        use crate::qwen_image::omni::BASE;
+        with_listing(self.repo, dir, &|weights| {
+            with_listing(BASE, dir, &|base| {
+                let mut files = Vec::new();
+                let mut list = Listing::new();
+                for (repo, source, names) in [(self.repo, weights, self.weights), (BASE, base, self.base)] {
+                    for &name in names {
+                        let file = source.get(name).with_context(|| format!("{repo}: missing {name}"))?;
+                        list.insert(name.to_string(), file.clone());
+                        files.push(name.to_string());
+                    }
+                }
+                f(self.repo, dir, &list, files)
+            })
         })
-    })
+    }
 }
 
 fn fetch_repo(repo: &str, dir: &Path) -> Result<()> {
-    if repo == crate::qwen_image::omni::REPO {
-        return with_omni(dir, &|repo, dir, list, files| fetch_listed(repo, dir, list, &files));
+    if let Some(pipeline) = qwen21_pipeline(repo) {
+        return pipeline.with_files(dir, &|repo, dir, list, files| fetch_listed(repo, dir, list, &files));
     }
     with_listing(repo, dir, &|list| {
         let files = repo_files(repo, list, &mut |name| fetch_meta(repo, dir, list, name), Some(dir))?;

@@ -352,7 +352,8 @@ impl Entry {
                             .or_else(|| crate::ocria::is_repo_id(&spec.source).then_some((Kind::Ocr, None)))
                             .or_else(|| hunyuan_world::is_world(p).then_some((Kind::Image, Some(ImageKind::HunyuanWorld))))
                             .or_else(|| {
-                                (spec.source == crate::qwen_image::omni::REPO)
+                                crate::model_cache::qwen21_pipeline(&spec.source)
+                                    .is_some()
                                     .then_some((Kind::Image, Some(ImageKind::QwenImage(crate::qwen_image::Kind::V21))))
                             })
                     })
@@ -947,7 +948,7 @@ impl Registry {
         }
         let cache = self.cache_dir.as_deref();
         local_path(&spec.source, cache).is_some()
-            || (spec.source != crate::qwen_image::omni::REPO
+            || (crate::model_cache::qwen21_pipeline(&spec.source).is_none()
                 && !spec.source.contains(':')
                 && !crate::model_cache::mixed_repo(&spec.source)
                 && crate::model_cache::folder_of(&spec.source, cache).is_some_and(|f| f.is_dir()))
@@ -1643,7 +1644,9 @@ impl Registry {
             // Told apart by its name: the repository has no config.json to probe.
             _ if crate::zonos::is_zonos(Path::new(&e.spec.source)) => (Kind::Speech, None),
             _ if crate::ltx::is_repo(&e.spec.source) => (Kind::Video, None),
-            _ if e.spec.source == crate::qwen_image::omni::REPO => (Kind::Image, Some(ImageKind::QwenImage(crate::qwen_image::Kind::V21))),
+            _ if crate::model_cache::qwen21_pipeline(&e.spec.source).is_some() => {
+                (Kind::Image, Some(ImageKind::QwenImage(crate::qwen_image::Kind::V21)))
+            }
             _ if hunyuan_world::is_world(Path::new(&e.spec.source)) => (Kind::Image, Some(ImageKind::HunyuanWorld)),
             _ if !Path::new(&e.spec.source).exists() && crate::fish::is_drama(Path::new(&e.spec.source)) => (Kind::Speech, None),
             _ if !Path::new(&e.spec.source).exists() && crate::voice_isolator::is_repo_id(&e.spec.source) => (Kind::Isolation, None),
@@ -2114,8 +2117,14 @@ fn load_image(ik: ImageKind, src: &str, opts: &[(&str, &str)], cache_dir: Option
             }
             ImageModel::HunyuanWorld(hunyuan_world::load(Path::new(src), mode, o)?, mode)
         }
-        ImageKind::QwenImage(_) => {
+        ImageKind::QwenImage(kind) => {
             let mut o = options!(crate::qwen_image::Options::default(), false);
+            if let Some(path) = &o.text_encoder {
+                if kind != crate::qwen_image::Kind::V21 {
+                    bail!("text_encoder requires Qwen-Image-2.1 or Qwen-Image-2.1-Turbo");
+                }
+                o.text_encoder = Some(crate::qwen_image::resolve_text_encoder(&path.to_string_lossy(), cache_dir)?);
+            }
             if let Some(path) = &o.transformer
                 && !path.is_dir()
             {
@@ -2515,7 +2524,7 @@ fn local_path(source: &str, cache_dir: Option<&Path>) -> Option<PathBuf> {
         // in several, at the top of the repository's folder or in a folder of it.
         Some(q) => crate::model_cache::cached_quant(repo, q, cache_dir),
         None if crate::model_cache::mixed_repo(repo) => crate::model_cache::has_base(&dir).then_some(dir),
-        None if repo == crate::qwen_image::omni::REPO => crate::qwen_image::omni::ready(&dir).then_some(dir),
+        None if let Some(ready) = crate::model_cache::qwen21_pipeline(repo) => ready(&dir).then_some(dir),
         None => ["config.json", "model_index.json", "modules.json", "meta.yaml", "params.json"]
             .iter()
             .any(|f| dir.join(f).is_file())
@@ -2715,6 +2724,61 @@ mod tests {
         let e = crate::model_cache::entry_at(&dir).unwrap();
         assert_eq!(e.specs(), [omni::REPO]);
         assert_eq!(crate::server::web::cache_kind(&e), Some("image"));
+    }
+
+    #[test]
+    fn heretic_pipeline_needs_its_projector_and_original_transformer() {
+        use crate::qwen_image::heretic;
+        let root = crate::testdir::TestDir::new("heretic-cache");
+        let dir = root.join(heretic::REPO.replace('/', "--"));
+        let spec = ModelSpec::new(heretic::REPO).unwrap();
+        let r = Registry::new(std::slice::from_ref(&spec), None, Some(root.to_path_buf()), false);
+        assert_eq!(r.kind_of(heretic::REPO).unwrap(), Kind::Image);
+        assert_eq!(
+            r.image_capabilities(heretic::REPO),
+            Some(crate::advisor::lookup(heretic::REPO).unwrap().caps)
+        );
+        let write = |file: &str| {
+            let path = dir.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, r#"{"_class_name":"QwenImage21Pipeline"}"#).unwrap();
+        };
+        let partial = || {
+            let e = crate::model_cache::entry_at(&dir).unwrap();
+            assert!(!e.usable && e.specs().is_empty());
+            assert!(crate::server::web::cache_kind(&e).is_none());
+            assert!(!r.downloaded(&spec));
+            assert!(r.path_of(&spec).is_none());
+        };
+        write(heretic::ENCODER);
+        partial();
+        let encoder = format!("{}:Q4_K_M", heretic::REPO);
+        assert!(crate::advisor::lookup(&encoder).is_none());
+        assert_eq!(local_path(&encoder, Some(&root)), Some(dir.join(heretic::ENCODER)));
+        for name in heretic::BASE_FILES {
+            write(name);
+        }
+        partial();
+        write(heretic::PROJECTOR);
+        assert!(r.downloaded(&spec));
+        assert_eq!(r.path_of(&spec), Some(dir.clone()));
+        let e = crate::model_cache::entry_at(&dir).unwrap();
+        assert_eq!(e.specs(), [heretic::REPO]);
+        assert_eq!(crate::server::web::cache_kind(&e), Some("image"));
+        std::fs::remove_file(dir.join("transformer/config.json")).unwrap();
+        partial();
+    }
+
+    #[test]
+    fn heretic_override_requires_qwen_image_21_before_resolving_files() {
+        let result = load_image(
+            ImageKind::QwenImage(crate::qwen_image::Kind::EditPlus),
+            "unused",
+            &[("text_encoder", "missing.gguf")],
+            None,
+            None,
+        );
+        assert!(result.err().unwrap().to_string().contains("text_encoder requires Qwen-Image-2.1"));
     }
 
     #[test]

@@ -38,6 +38,7 @@
 
 pub mod caption;
 pub mod controlnet;
+pub mod heretic;
 pub mod omni;
 pub mod sched;
 #[doc(hidden)]
@@ -86,7 +87,8 @@ pub fn is_qwen_image(dir: &Path) -> bool {
     kind_of(dir).is_some()
 }
 
-pub(crate) fn kind_of(dir: &Path) -> Option<Kind> {
+/// Recognize the Qwen-Image pipeline class without loading any weights.
+pub fn kind_of(dir: &Path) -> Option<Kind> {
     let v: serde_json::Value = serde_json::from_slice(&crate::fsx::read(&dir.join("model_index.json")).ok()?).ok()?;
     match v["_class_name"].as_str()? {
         "QwenImagePipeline"
@@ -102,13 +104,51 @@ pub(crate) fn kind_of(dir: &Path) -> Option<Kind> {
     }
 }
 
+/// Resolve a Qwen-Image-2.1 encoder from a local GGUF, `org/repo/file.gguf` or
+/// `org/repo:QUANT`. The latter also fetches the companion vision projector.
+/// Here the Heretic repo ID selects just its encoder and projector, without
+/// the base pipeline that the same ID selects as a model.
+pub fn resolve_text_encoder(spec: &str, cache_dir: Option<&Path>) -> Result<PathBuf> {
+    let file = if Path::new(spec).is_file() {
+        PathBuf::from(spec)
+    } else {
+        let hub = if spec.eq_ignore_ascii_case(heretic::REPO) {
+            format!("{}:Q4_K_M", heretic::REPO)
+        } else if let Some(quant) = spec
+            .strip_prefix(heretic::REPO)
+            .and_then(|s| s.strip_prefix("/qwen3vl_8b_heretic-"))
+            .and_then(|s| s.strip_suffix(".gguf"))
+        {
+            format!("{}:{quant}", heretic::REPO)
+        } else if spec
+            .split_once(':')
+            .is_some_and(|(repo, q)| repo.split('/').count() == 2 && !q.is_empty())
+            || (spec.ends_with(".gguf") && crate::model_cache::file_spec(spec).is_some())
+        {
+            spec.to_owned()
+        } else {
+            bail!("--text-encoder expects a Qwen3-VL GGUF file or org/repo:QUANT, got {spec:?}");
+        };
+        crate::engine::resolve_model_for(&hub, cache_dir, &crate::pixtral::Mmproj::Auto, crate::dspark::Fetch::None)?
+    };
+    let header = crate::gguf::header(&file).with_context(|| format!("--text-encoder {}: expected a Qwen3-VL GGUF", file.display()))?;
+    if header.arch() != "qwen3vl" {
+        bail!(
+            "--text-encoder {}: expected a Qwen3-VL GGUF, got {:?}",
+            file.display(),
+            header.arch()
+        );
+    }
+    Ok(file)
+}
+
 /// How to load a [`Pipeline`].
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Options {
     /// Precision of the transformer's matmul weights (a GGUF transformer keeps its own).
     pub quant: Quant,
-    /// Precision of the Qwen2.5-VL text encoder's language model.
+    /// Precision of the text encoder's language model (a GGUF keeps its own).
     pub text_quant: Quant,
     /// Map weights from disk instead of reading them into memory.
     pub mmap: bool,
@@ -117,6 +157,9 @@ pub struct Options {
     /// The transformer from elsewhere: a GGUF file, a single safetensors file (bf16, or an FP8
     /// "scaled" checkpoint) or a diffusers `transformer/` folder.
     pub transformer: Option<PathBuf>,
+    /// Qwen-Image-2.1 only. A Qwen3-VL GGUF in place of the pipeline's text encoder.
+    /// Edits use the matching `mmproj*.gguf` beside it. See [`resolve_text_encoder`].
+    pub text_encoder: Option<PathBuf>,
     /// A ControlNet (InstantX's Qwen-Image-ControlNet-Union or -Inpainting): a folder with
     /// `config.json` and `diffusion_pytorch_model.safetensors`, or a repo id.
     pub controlnet: Option<PathBuf>,
@@ -137,7 +180,8 @@ pub struct Options {
 
 impl Options {
     /// Sets an option by name (the C API's `key=value` options): `quant` and `text_quant` (bf16,
-    /// q8, q4), `mmap`, `transformer` (a GGUF or safetensors file, or a folder), `controlnet`
+    /// q8, q4), `mmap`, `transformer` (a GGUF or safetensors file, or a folder),
+    /// `text_encoder` (a Qwen3-VL GGUF for Qwen-Image-2.1), `controlnet`
     /// (a folder or repo id), `lora` (`FILE[:SCALE]`, repeatable), `keep_text_encoder`, `stream`,
     /// `device`, `device_passes`, `split_attention`.
     pub fn set(&mut self, key: &str, value: &str) -> Result<()> {
@@ -152,6 +196,7 @@ impl Options {
             "text_quant" => self.text_quant = quant()?,
             "mmap" => self.mmap = flag()?,
             "transformer" => self.transformer = (!value.is_empty()).then(|| PathBuf::from(value)),
+            "text_encoder" => self.text_encoder = (!value.is_empty()).then(|| PathBuf::from(value)),
             "controlnet" => self.controlnet = (!value.is_empty()).then(|| PathBuf::from(value)),
             "lora" => self.loras.push(LoraSpec::parse(value)?),
             "keep_text_encoder" => self.keep_text_encoder = flag()?,
@@ -164,9 +209,25 @@ impl Options {
             }
             _ => {
                 bail!(
-                    "unknown option {key:?} (quant, text_quant, mmap, transformer, controlnet, lora, keep_text_encoder, stream, device, device_passes, split_attention)"
+                    "unknown option {key:?} (quant, text_quant, mmap, transformer, text_encoder, controlnet, lora, keep_text_encoder, stream, device, device_passes, split_attention)"
                 )
             }
+        }
+        Ok(())
+    }
+
+    fn select_text_encoder(&mut self, dir: &Path, kind: Kind) -> Result<()> {
+        if kind != Kind::V21 {
+            if self.text_encoder.is_some() {
+                bail!("--text-encoder is only supported for Qwen-Image-2.1");
+            }
+            return Ok(());
+        }
+        if self.text_encoder.is_none() && dir.join(heretic::ENCODER).is_file() {
+            self.text_encoder = Some(dir.join(heretic::ENCODER));
+        }
+        if let Some(encoder) = &self.text_encoder {
+            self.text_encoder = Some(resolve_text_encoder(&encoder.to_string_lossy(), None)?);
         }
         Ok(())
     }
@@ -252,6 +313,7 @@ impl Default for Options {
             mmap: false,
             loras: Vec::new(),
             transformer: None,
+            text_encoder: None,
             controlnet: None,
             stream: None,
             keep_text_encoder: false,
@@ -593,6 +655,7 @@ impl Pipeline {
         if kind == Kind::V21 && opts.transformer.is_none() && crate::fsx::exists(&dir.join(omni::TRANSFORMER)) {
             opts.transformer = Some(dir.join(omni::TRANSFORMER));
         }
+        opts.select_text_encoder(&dir, kind)?;
         let tdir = dir.join("transformer");
         let cfg21 = match kind {
             Kind::V21 => Some(transformer21::Config21::load(&tdir)?),
@@ -729,6 +792,9 @@ impl Pipeline {
 
     /// Loads the text encoder (if not loaded).
     pub fn load_text_encoder(&mut self) -> Result<f64> {
+        if self.kind == Kind::V21 {
+            return self.load_text_encoder21(true);
+        }
         if self.text.is_some() {
             return Ok(0.0);
         }

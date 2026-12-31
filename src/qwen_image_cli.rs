@@ -38,6 +38,16 @@ impl Flags {
     }
 }
 
+pub fn text_encoder(args: &Args) -> Result<Option<PathBuf>> {
+    let Some(spec) = args.flux.text_encoder.as_deref() else {
+        return Ok(None);
+    };
+    if oxinfer::qwen_image::kind_of(&args.model) != Some(Kind::V21) {
+        anyhow::bail!("--text-encoder is only supported for Qwen-Image-2.1");
+    }
+    oxinfer::qwen_image::resolve_text_encoder(spec, args.cache_dir.as_deref()).map(Some)
+}
+
 pub fn run(args: &Args) -> Result<()> {
     let fl = &args.qwen_image;
     let loras: Vec<LoraSpec> = args.loras.iter().map(|l| LoraSpec::new(l.path.clone(), l.scale)).collect();
@@ -70,6 +80,7 @@ pub fn run(args: &Args) -> Result<()> {
             .as_ref()
             .map(|p| oxinfer::engine::resolve_file(&p.to_string_lossy(), args.cache_dir.as_deref()))
             .transpose()?;
+        v.text_encoder = text_encoder(args)?;
         v.controlnet = fl.controlnet.clone();
         v.stream = stream;
         v.keep_text_encoder = false;
@@ -90,6 +101,9 @@ pub fn run(args: &Args) -> Result<()> {
         },
         t0.elapsed().as_secs_f64()
     );
+    if let Some(encoder) = &pipe.opts.text_encoder {
+        eprintln!("[Qwen-Image text encoder {}]", encoder.display());
+    }
     let prompt = match &args.prompt {
         Some(p) => p.clone(),
         // Qwen-Image-Layered without a prompt captions the image itself.

@@ -2757,7 +2757,11 @@ impl Api {
                 if let Some(caps) = capabilities {
                     use crate::advisor::Cap;
                     let mut labels = vec![Cap::Text.as_str()];
-                    for (enabled, label) in [(caps.vision, Cap::ImageInput), (caps.tools, Cap::Tools), (caps.thinking, Cap::Thinking)] {
+                    for (enabled, label) in [
+                        (caps.vision, Cap::ImageInput),
+                        (caps.tools, Cap::Tools),
+                        (caps.thinking, Cap::Thinking),
+                    ] {
                         if enabled {
                             labels.push(label.as_str());
                         }

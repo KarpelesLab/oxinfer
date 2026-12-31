@@ -1440,6 +1440,10 @@ pub const CATALOG: &[Model] = &[
     Model::new(crate::qwen_image::omni::REPO, Kind::Image, 16.2, 23.4, &[TextToImage, ImageEdit])
         .fixed(Format::GgufQ4K, "Omni v0.2 Q4_K_M transformer")
         .note("Merged Omni v0.2. Includes the Qwen-Image-2.1 text encoder and RGBA VAE. 35 steps, CFG 5."),
+    Model::new(crate::qwen_image::heretic::REPO, Kind::Image, 16.2, 21.8, &[TextToImage, ImageEdit])
+        .family("Qwen-Image-2.1")
+        .fixed(Format::GgufQ4K, "Heretic GGUF Q4_K_M text encoder")
+        .note("Qwen-Image-2.1 with the Heretic Qwen3-VL-8B text encoder and F16 vision projector. Includes the original BF16 transformer and RGBA VAE. Use the bare ID for the full pipeline. :QUANT selects only the encoder."),
     Model::new("Qwen/Qwen-Image-2.1-Turbo", Kind::Image, 16.2, 32.4, &[TextToImage, ImageEdit])
         .note("8 steps; GGUF transformers: abenzerps/Qwen-Image-2.1-Turbo-Quantized"),
     Model::new("Qwen/Qwen-Image-2.1", Kind::Image, 16.2, 33.1, &[TextToImage, ImageEdit]).note("40 steps; RGBA output"),
@@ -2356,8 +2360,8 @@ impl Row {
             false
         } else if m.repo == crate::longcat_avatar::AVATAR_REPO {
             crate::longcat_avatar::cached(m.repo, None, true, Some(&hw.cache_dir)).is_some()
-        } else if m.repo == crate::qwen_image::omni::REPO {
-            crate::qwen_image::omni::ready(&dir)
+        } else if let Some(ready) = crate::model_cache::qwen21_pipeline(m.repo) {
+            ready(&dir)
         } else if let Some((repo, quant)) = m.repo.split_once(':') {
             checkpoint_bytes = files.find(repo, quant, Some(&hw.cache_dir)).map(|(_, bytes)| bytes);
             checkpoint_bytes.is_some()
@@ -3980,6 +3984,15 @@ mod tests {
         assert_eq!(get("bartowski/Llama-3.2-1B-Instruct-GGUF:Q8_0")["family_pick"], true);
         // Not an uncensored build while the release fits.
         assert_eq!(get("AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF:Q4_K_M")["family_pick"], false);
+        let heretic = get(crate::qwen_image::heretic::REPO);
+        let original = get("Qwen/Qwen-Image-2.1");
+        assert_eq!(heretic["family"], original["family"]);
+        assert_eq!(heretic["family_pick"], false);
+        assert_eq!(original["family_pick"], true);
+        assert_eq!(heretic["derivative"], "Heretic");
+        assert_eq!(heretic["capabilities"], original["capabilities"]);
+        assert_eq!(heretic["packaging"], "Heretic GGUF Q4_K_M text encoder");
+        assert_eq!(heretic["download_gb"], 21.8);
         let unbound = get("nokeepai/Muse-Glimmer-1.5-30B-Unbound");
         assert_eq!(unbound["derivative"], "Unbound");
         assert_eq!(unbound["family_pick"], false);

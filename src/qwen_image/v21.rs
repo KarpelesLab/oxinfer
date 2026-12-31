@@ -94,7 +94,7 @@ impl Pipeline {
 
     /// The text encoder for Qwen-Image-2.1 (if not loaded): the language model, and the vision
     /// tower when there are condition images.
-    fn load_text_encoder21(&mut self, vision: bool) -> Result<f64> {
+    pub(super) fn load_text_encoder21(&mut self, vision: bool) -> Result<f64> {
         if self.text.as_ref().is_some_and(|t| t.has_vision() || !vision) {
             return Ok(0.0);
         }
@@ -109,7 +109,8 @@ impl Pipeline {
             processor_dir: (has("processor_config.json") || has("preprocessor_config.json")).then(|| pdir.clone()),
             vision,
         };
-        let vl = QwenVl::load(&self.dir.join("text_encoder"), &vo)?;
+        let encoder = self.opts.text_encoder.clone().unwrap_or_else(|| self.dir.join("text_encoder"));
+        let vl = QwenVl::load(&encoder, &vo)?;
         if vl.hidden_size() != self.tcfg.joint_attention_dim {
             bail!(
                 "text encoder width {} does not match the transformer's {}",
@@ -418,5 +419,95 @@ impl Pipeline {
             tm.decode += t3.elapsed().as_secs_f64();
         }
         Ok((outputs, tm))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deepseek4::tiny::{Meta, gguf_bytes};
+
+    // One language block, no embedded tokenizer or vision tower. This makes
+    // text encoding depend on the processor of the selected base pipeline.
+    fn encoder() -> Vec<u8> {
+        let meta = [
+            ("general.architecture", Meta::Str("qwen3vl")),
+            ("qwen3vl.block_count", Meta::U32(1)),
+            ("qwen3vl.embedding_length", Meta::U32(64)),
+            ("qwen3vl.feed_forward_length", Meta::U32(64)),
+            ("qwen3vl.attention.head_count", Meta::U32(4)),
+            ("qwen3vl.rope.dimension_sections", Meta::I32s(vec![4, 2, 2, 0])),
+        ];
+        let mut tensors = Vec::new();
+        let mut add = |name: &str, shape: &[usize], value| {
+            tensors.push((name.to_owned(), shape.to_vec(), vec![value; shape.iter().product()]));
+        };
+        add("token_embd.weight", &[crate::qwen::tiny::VOCAB, 64], 0.25);
+        add("output_norm.weight", &[64], 1.0);
+        for (k, n) in [("attn_norm", 64), ("ffn_norm", 64), ("attn_q_norm", 16), ("attn_k_norm", 16)] {
+            add(&format!("blk.0.{k}.weight"), &[n], 1.0);
+        }
+        for k in ["attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down"] {
+            add(&format!("blk.0.{k}.weight"), &[64, 64], 0.0);
+        }
+        gguf_bytes(&meta, &tensors)
+    }
+
+    #[test]
+    fn heretic_selection_and_text_only_loading() -> Result<()> {
+        crate::gpu::on_cpu(|| {
+            let dir = crate::testdir::TestDir::new("qwen-image-21-encoder");
+            tiny::write_pipeline(&dir)?;
+            let options = Options {
+                device: crate::platform::DevicePref::Cpu,
+                ..Default::default()
+            };
+            let mut pipe = Pipeline::load(&dir.to_string_lossy(), options)?;
+            // Only exercise the 2.1 encoder here. The tiny RGB pipeline's VAE
+            // and denoiser are unused.
+            pipe.kind = Kind::V21;
+            pipe.opts.select_text_encoder(&dir, pipe.kind)?;
+            assert!(pipe.opts.text_encoder.is_none());
+            std::fs::rename(dir.join("tokenizer"), dir.join("processor"))?;
+            std::fs::remove_dir_all(dir.join("text_encoder"))?;
+            let default = dir.join(heretic::ENCODER);
+            std::fs::write(&default, encoder())?;
+            pipe.opts.select_text_encoder(&dir, pipe.kind)?;
+            assert_eq!(pipe.opts.text_encoder.as_ref(), Some(&default));
+            pipe.load_text_encoder21(false)?;
+            let text = pipe.text_encoder().unwrap();
+            assert_eq!(text.dir, default);
+            assert!(!text.has_vision());
+            let cond = pipe.encode21("a cat", &[])?;
+            assert!(!cond.hidden.is_empty());
+            assert!(cond.hidden.iter().all(|&x| x == 0.25));
+            // An edit upgrades an already-loaded text-only model to vision.
+            assert!(pipe.load_text_encoder().unwrap_err().to_string().contains("mmproj"));
+
+            let alternate = dir.join("alternative.gguf");
+            std::fs::copy(&default, &alternate)?;
+            pipe.opts.set("text_encoder", &alternate.to_string_lossy())?;
+            pipe.opts.select_text_encoder(&dir, pipe.kind)?;
+            assert_eq!(pipe.opts.text_encoder.as_ref(), Some(&alternate));
+            assert!(pipe.opts.select_text_encoder(&dir, Kind::Edit).is_err());
+            pipe.opts.set("text_encoder", "")?;
+            pipe.opts.select_text_encoder(&dir, Kind::TextToImage)?;
+            assert!(pipe.opts.text_encoder.is_none());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn rejects_wrong_architecture() -> Result<()> {
+        let dir = crate::testdir::TestDir::new("qwen-image-21-mmproj");
+        let path = dir.join(heretic::PROJECTOR);
+        std::fs::write(&path, gguf_bytes(&[("general.architecture", Meta::Str("clip"))], &[]))?;
+        assert!(
+            resolve_text_encoder(&path.to_string_lossy(), None)
+                .unwrap_err()
+                .to_string()
+                .contains("Qwen3-VL")
+        );
+        Ok(())
     }
 }

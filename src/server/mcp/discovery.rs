@@ -694,10 +694,9 @@ mod tests {
         assert_eq!(find("MiniMaxAI/MiniMax-H3"), json!(["oxinfer_generate_video"]));
         #[cfg(feature = "media")]
         assert_eq!(find(crate::longcat_avatar::AVATAR_REPO), json!(["oxinfer_generate_video"]));
-        assert_eq!(
-            find(crate::qwen_image::omni::REPO),
-            json!(["oxinfer_generate_image", "oxinfer_edit_image"])
-        );
+        for repo in [crate::qwen_image::omni::REPO, crate::qwen_image::heretic::REPO] {
+            assert_eq!(find(repo), json!(["oxinfer_generate_image", "oxinfer_edit_image"]));
+        }
         assert_eq!(find("BAAI/bge-m3"), json!(["oxinfer_embeddings", "oxinfer_rerank"]));
         assert_eq!(find("Qwen/Qwen3-Reranker-0.6B"), json!(["oxinfer_rerank"]));
         assert_eq!(find("Cloudflare/clef-2"), json!(["oxinfer_systemone"]));

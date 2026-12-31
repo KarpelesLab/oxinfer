@@ -613,6 +613,8 @@ fn usage() -> ! {
          \x20 --steps N            default 40 (a Lightning LoRA: the steps in its name, 4 or 8)\n\
          \x20 --transformer FILE   the transformer from a GGUF file (e.g. unsloth/Qwen-Image-Edit-2511-GGUF)\n\
          \x20                      or a single safetensors file (FP8 scaled checkpoints)\n\
+         \x20 --text-encoder SPEC  Qwen-Image-2.1 only, a Qwen3-VL GGUF file or org/repo:QUANT\n\
+         \x20                      Edits use the matching mmproj*.gguf beside the encoder.\n\
          \x20 --strength F         with --init-image: start from the image, 0..1 of the schedule (Qwen-Image:\n\
          \x20                      image to image, default 0.6; edit models: default 1 with --mask)\n\
          \x20 --mask FILE          inpaint the white region of the (first) --init-image\n\
@@ -2492,6 +2494,12 @@ fn cli() -> Result<()> {
         if args.draft.as_deref().is_some_and(|p| p == std::path::Path::new("auto")) && !args.no_draft {
             let draft = resolve_auto_draft(&args.model, args.cache_dir.as_deref())?;
             eprintln!("[draft at {}]", draft.display());
+        }
+        if args.flux.text_encoder.is_some()
+            && oxinfer::qwen_image::is_qwen_image(&args.model)
+            && let Some(encoder) = qwen_image_cli::text_encoder(&args)?
+        {
+            eprintln!("[text encoder at {}]", encoder.display());
         }
         eprintln!("[model at {}]", args.model.display());
         return Ok(());

@@ -1073,3 +1073,70 @@ fn omni_pipeline_uses_one_gguf_and_shared_qwen_components() {
     assert_eq!(hits.load(Ordering::SeqCst), before);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn heretic_pipeline_composes_gguf_pair_with_base_transformer() {
+    use crate::qwen_image::heretic::{self, BASE_FILES, ENCODER, PROJECTOR, REPO};
+    use crate::qwen_image::omni::BASE;
+    const OTHER: &str = "qwen3vl_8b_heretic-Q8_0.gguf";
+    let (hub, hits) = serve(|head, stream| {
+        let path = path_of(head);
+        if path.starts_with("/api/models/") {
+            let names = if path.contains(REPO) {
+                vec![ENCODER, PROJECTOR, OTHER, "unused.safetensors"]
+            } else {
+                assert!(path.contains(BASE));
+                BASE_FILES.iter().copied().chain(["text_encoder/model.safetensors"]).collect()
+            };
+            let files: Vec<_> = names.into_iter().map(|name| {
+                serde_json::json!({"rfilename":name,"size":name.len(),"lfs":{"size":name.len(),"sha256":sha256_hex(name.as_bytes())}})
+            }).collect();
+            reply(stream, "200 OK", "", serde_json::json!({"siblings":files}).to_string().as_bytes());
+        } else {
+            let (repo, name) = path.trim_start_matches('/').split_once("/resolve/main/").unwrap();
+            assert!(
+                (repo == BASE && BASE_FILES.contains(&name)) || (repo == REPO && [ENCODER, PROJECTOR, OTHER].contains(&name)),
+                "{path}"
+            );
+            reply(stream, "200 OK", "", name.as_bytes());
+        }
+    });
+    let (root, dir) = cache("heretic", REPO);
+    net::with_cfg(cfg_of(hub), || {
+        let q8 = format!("{REPO}:Q8_0");
+        assert_eq!(resolve(&q8, Some(&root)).unwrap(), dir.join(OTHER));
+        assert!(dir.join(PROJECTOR).is_file());
+        assert!(!heretic::ready(&dir));
+        assert!(crate::model_cache::entry_at(&dir).unwrap().specs().is_empty());
+        let before = plan(REPO, Some(&root)).unwrap();
+        assert_eq!(before.files.len(), BASE_FILES.len() + 2);
+        assert_eq!(before.missing() + PROJECTOR.len() as u64, before.total());
+        let shared = BASE_FILES[2];
+        resolve_file(&format!("{BASE}/{shared}"), Some(&root)).unwrap();
+        assert_eq!(plan(REPO, Some(&root)).unwrap().missing() + shared.len() as u64, before.missing());
+        assert_eq!(resolve(REPO, Some(&root)).unwrap(), dir);
+        assert!(!dir.join("text_encoder").exists());
+        assert!(heretic::ready(&dir));
+        assert_eq!(crate::model_cache::entry_at(&dir).unwrap().specs(), [REPO]);
+        assert_eq!(
+            verify(REPO, Some(&root), false).unwrap().count(Checked::Recorded),
+            BASE_FILES.len() + 2
+        );
+        for name in [PROJECTOR, "vae/config.json"] {
+            std::fs::write(dir.join(name), b"truncated").unwrap();
+            assert_eq!(verify(REPO, Some(&root), true).unwrap().count(Checked::Refetched), 1);
+            assert_eq!(std::fs::read(dir.join(name)).unwrap(), name.as_bytes());
+        }
+    });
+    let before = hits.load(Ordering::SeqCst);
+    let mut offline = cfg_of(hub);
+    offline.offline = true;
+    net::with_cfg(offline, || {
+        assert_eq!(resolve(REPO, Some(&root)).unwrap(), dir);
+        std::fs::remove_file(dir.join(PROJECTOR)).unwrap();
+        assert!(!heretic::ready(&dir));
+        assert!(resolve(REPO, Some(&root)).unwrap_err().to_string().contains(PROJECTOR));
+    });
+    assert_eq!(hits.load(Ordering::SeqCst), before);
+    std::fs::remove_dir_all(root).unwrap();
+}
