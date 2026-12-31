@@ -253,6 +253,10 @@ fn inventory(served: &Value, cluster: &Value, admin: bool) -> BTreeMap<String, V
                 row[field] = m[field].clone();
             }
         }
+        // Preserve explicit restrictions of a served alias over disk defaults.
+        if row["kind"] == "image" && !row["capabilities"].is_array() && m["capabilities"].is_array() {
+            row["capabilities"] = m["capabilities"].clone();
+        }
         row["loaded"] = json!(row["loaded"] == true || !array(m, "loaded").is_empty());
         for (field, key) in [("loaded", "loaded_on"), ("loading", "loading_on"), ("disk", "cached_on")] {
             row[key] = json!(array(m, field).iter().filter_map(|n| n["id"].as_str()).collect::<Vec<_>>());

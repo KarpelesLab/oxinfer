@@ -843,6 +843,7 @@ fn the_models_of_the_cluster_from_any_member() {
     // In b's cache: a small chat model, and a repo whose weights are not real (its load fails,
     // on the member it was sent to).
     crate::inkling::tiny::write_tiny(&cb.join("org--small"), 5).unwrap();
+    crate::sd::tiny::write_xl_pipeline(&cb.join("org--sdxl")).unwrap();
     let fake = cb.join("org--fake");
     std::fs::create_dir_all(&fake).unwrap();
     std::fs::write(fake.join("config.json"), r#"{"model_type": "bert"}"#).unwrap();
@@ -891,6 +892,9 @@ fn the_models_of_the_cluster_from_any_member() {
     );
     assert!(small["loaded"].as_array().unwrap().is_empty(), "{small}");
     assert!(small["place"]["id"] == b.id() && small["place"]["how"] == "load", "{small}");
+    let image = model_of(&cat, "org/sdxl").unwrap();
+    assert_eq!(image["capabilities"], json!(["text-to-image", "image-to-image", "inpainting"]));
+    assert_eq!(image["disk"][0]["id"], b.id());
     // The picker and monitor views retain the same membership and model locations.
     for view in ["members", "inventory"] {
         let (status, body) = request(a.addr(), "GET", &format!("/v1/cluster/models?view={view}"), "");
@@ -919,6 +923,7 @@ fn the_models_of_the_cluster_from_any_member() {
                 "state",
                 "audio_out",
                 "world_mode",
+                "capabilities",
                 "video_pipeline",
                 "loaded",
                 "loading",

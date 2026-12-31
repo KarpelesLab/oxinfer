@@ -740,6 +740,11 @@ pub(crate) fn speaks(path: &Path) -> Option<&'static str> {
 
 /// The kind of what is in a cache folder, as the server would detect it.
 pub(crate) fn cache_kind(e: &crate::model_cache::Entry) -> Option<&'static str> {
+    cache_detection(e).map(|(kind, _)| kind.as_str())
+}
+
+/// Include the pipeline in the same probe so cached models can advertise image operations.
+pub(super) fn cache_detection(e: &crate::model_cache::Entry) -> Option<(super::Kind, Option<super::registry::ImageKind>)> {
     if !e.usable {
         return None;
     }
@@ -747,7 +752,7 @@ pub(crate) fn cache_kind(e: &crate::model_cache::Entry) -> Option<&'static str> 
         Some(g) if !e.path.join("config.json").is_file() && !e.path.join("model_index.json").is_file() => e.path.join(g),
         _ => e.path.clone(),
     };
-    Some(detect_path(&path, e.repo.as_deref().unwrap_or(&e.name)).0.as_str())
+    Some(detect_path(&path, e.repo.as_deref().unwrap_or(&e.name)))
 }
 
 fn cache(api: &Api) -> ApiResult<Value> {

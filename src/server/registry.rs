@@ -77,7 +77,7 @@ impl Kind {
 /// The image pipelines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ImageKind {
-    Sd,
+    Sd(Option<crate::sd::EditKind>),
     Flux,
     HunyuanWorld,
     QwenImage(crate::qwen_image::Kind),
@@ -96,6 +96,37 @@ pub(crate) enum ImageKind {
     H3Image,
     /// Kandinsky ImageSR (super-resolution of an uploaded image).
     KandinskySr,
+}
+
+impl ImageKind {
+    /// Pipeline defaults for on-disk checkpoints. A listing can restrict the defaults.
+    pub(super) fn capabilities(self, spec: Option<&ModelSpec>) -> Option<&'static [crate::advisor::Cap]> {
+        use crate::advisor::Cap::*;
+        use crate::sd::EditKind;
+        use ImageKind::*;
+        Some(match self {
+            HunyuanWorld => match world_mode(spec.and_then(|s| s.option("world_mode")).unwrap_or("text")).ok()? {
+                WorldMode::Text => &[TextToImage],
+                WorldMode::Image => &[ImageToImage, Inpainting],
+                WorldMode::Scene | WorldMode::Sky => &[Inpainting],
+            },
+            Janus | Moss | H3Image => &[TextToImage],
+            KandinskySr => &[Upscaling],
+            // Layer decomposition only has CLI and library frontends.
+            QwenImage(crate::qwen_image::Kind::Layered) => &[],
+            QwenImage(crate::qwen_image::Kind::TextToImage) | Sd(Some(EditKind::Img2Img | EditKind::InpaintBlend)) => {
+                &[TextToImage, ImageToImage, Inpainting]
+            }
+            Sd(Some(EditKind::Inpaint)) => &[Inpainting],
+            Sd(Some(EditKind::Instruct)) => &[ImageEdit],
+            Sd(None) => &[],
+            QwenImage(crate::qwen_image::Kind::V21) => &[TextToImage, ImageEdit],
+            QwenImage(_) => &[TextToImage, ImageEdit, Inpainting],
+            Flux if matches!(spec.and_then(|s| s.option("vae_encoder")), Some("0" | "false" | "no")) => &[TextToImage],
+            Flux | Flux2 | OmniGen2 | Step1x | Bagel | NemotronImage => &[TextToImage, ImageEdit],
+            Sd3 => &[TextToImage, ImageToImage],
+        })
+    }
 }
 
 /// An embedding model with the checkpoint it borrows.
@@ -1143,29 +1174,11 @@ impl Registry {
     /// same metadata as the loader, even for a local path or alias.
     /// No model slot, files or network access are needed for listing.
     pub(super) fn image_capabilities(&self, id: &str) -> Option<&'static [crate::advisor::Cap]> {
-        use crate::advisor::Cap::*;
-        use ImageKind::*;
         let e = self.lookup(id)?;
         let Some((Kind::Image, Some(kind))) = *lock(&e.detected) else {
             return None;
         };
-        Some(match kind {
-            HunyuanWorld => match world_mode(e.spec.option("world_mode").unwrap_or("text")).ok()? {
-                WorldMode::Text => &[TextToImage],
-                WorldMode::Image => &[ImageToImage, Inpainting],
-                WorldMode::Scene | WorldMode::Sky => &[Inpainting],
-            },
-            Janus | Moss | H3Image => &[TextToImage],
-            KandinskySr => &[Upscaling],
-            // Layer decomposition only has CLI and library frontends.
-            QwenImage(crate::qwen_image::Kind::Layered) => &[],
-            QwenImage(crate::qwen_image::Kind::TextToImage) | Sd => &[TextToImage, ImageToImage, Inpainting],
-            QwenImage(crate::qwen_image::Kind::V21) => &[TextToImage, ImageEdit],
-            QwenImage(_) => &[TextToImage, ImageEdit, Inpainting],
-            Flux if matches!(e.spec.option("vae_encoder"), Some("0" | "false" | "no")) => &[TextToImage],
-            Flux | Flux2 | OmniGen2 | Step1x | Bagel | NemotronImage => &[TextToImage, ImageEdit],
-            Sd3 => &[TextToImage, ImageToImage],
-        })
+        kind.capabilities(Some(&e.spec))
     }
 
     /// The input contract for a registered panorama model, including when
@@ -2078,7 +2091,7 @@ fn load_image(ik: ImageKind, src: &str, opts: &[(&str, &str)], cache_dir: Option
         }};
     }
     Ok(match ik {
-        ImageKind::Sd => {
+        ImageKind::Sd(_) => {
             let (mut device, mut loras, mut gpu_pass) = (crate::platform::DevicePref::Auto, Vec::new(), None);
             for (k, v) in opts {
                 match *k {
@@ -2343,6 +2356,41 @@ const PROBE: [&str; 8] = [
     "tokenizer_config.json",
 ];
 
+/// The SD loader is the fallback for any diffusers index. Only advertise
+/// routes for recognized pipelines. Match `sd::Pipeline::edit_kind` when
+/// UNet metadata is present, or use the class during a config-only probe.
+fn sd_edit_kind(dir: &Path) -> Option<crate::sd::EditKind> {
+    use crate::sd::EditKind::*;
+    let read = |name| serde_json::from_slice::<serde_json::Value>(&crate::fsx::read(&dir.join(name)).ok()?).ok();
+    let index = read("model_index.json")?;
+    let class = index["_class_name"].as_str()?.strip_prefix("StableDiffusion")?;
+    let xl = class.starts_with("XL");
+    let default = match class.strip_prefix("XL").unwrap_or(class) {
+        "Pipeline" | "Img2ImgPipeline" => Img2Img,
+        "InpaintPipeline" | "InpaintPipelineLegacy" => Inpaint,
+        "InstructPix2PixPipeline" if !xl => Instruct,
+        _ => return None,
+    };
+    // SDXL refiners omit one of the text encoders.
+    if xl
+        && ["text_encoder", "text_encoder_2"]
+            .iter()
+            .any(|key| index.get(*key).is_some_and(|v| !v[1].is_string()))
+    {
+        return None;
+    }
+    let Some(unet) = read("unet/config.json") else {
+        return Some(default);
+    };
+    match unet["in_channels"].as_u64() {
+        Some(4) => Some(Img2Img),
+        Some(8) if !xl => Some(Instruct),
+        Some(9) => Some(Inpaint),
+        None => Some(default),
+        _ => None,
+    }
+}
+
 /// The kind of the model at `path` (a directory or a GGUF file).
 pub(crate) fn detect_path(path: &Path, source: &str) -> (Kind, Option<ImageKind>) {
     let img = |k| (Kind::Image, Some(k));
@@ -2413,7 +2461,7 @@ pub(crate) fn detect_path(path: &Path, source: &str) -> (Kind, Option<ImageKind>
     } else if crate::sd3::is_sd3_dir(path) {
         img(ImageKind::Sd3)
     } else if crate::sd::is_diffusers(path) {
-        img(ImageKind::Sd)
+        img(ImageKind::Sd(sd_edit_kind(path)))
     } else if crate::janus::is_janus(path) {
         img(ImageKind::Janus)
     } else if crate::fsx::exists(&path.join("modules.json")) {
@@ -2893,7 +2941,10 @@ mod tests {
         let l = sub("l", "config.json", r#"{"model_type": "llama", "vocab_size": 128256}"#);
         assert_eq!(detect_path(&l, "l").0, Kind::Chat);
         let sd = sub("sd", "model_index.json", r#"{"_class_name": "StableDiffusionPipeline"}"#);
-        assert_eq!(detect_path(&sd, "sd"), (Kind::Image, Some(ImageKind::Sd)));
+        assert_eq!(
+            detect_path(&sd, "sd"),
+            (Kind::Image, Some(ImageKind::Sd(Some(crate::sd::EditKind::Img2Img))))
+        );
         let fx = sub("fx", "model_index.json", r#"{"_class_name": "FluxKontextPipeline"}"#);
         assert_eq!(detect_path(&fx, "fx"), (Kind::Image, Some(ImageKind::Flux)));
         // Chroma runs through the FLUX pipeline.

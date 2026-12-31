@@ -111,6 +111,9 @@ impl View {
                     }
                     if s.kind == Some(Kind::Image) {
                         model["world_mode"] = json!(api.models.panorama_mode(&s.spec.id));
+                        if let Some(caps) = api.models.image_capabilities(&s.spec.id) {
+                            model["capabilities"] = json!(caps.iter().map(|c| c.as_str()).collect::<Vec<_>>());
+                        }
                     }
                     peer::describe_availability(api, &mut model, s, path.as_deref());
                     model
@@ -574,6 +577,23 @@ fn download_places(seats: &[Seat], spec: &str, total: Option<u64>) -> (Vec<Value
 
 // ---- the list ---------------------------------------------------------------------------------
 
+/// Only recognized image operations may cross into the user inventory.
+/// An empty list is meaningful, e.g. a layer decomposition pipeline.
+fn image_capabilities(model: &Value) -> Option<Vec<&'static str>> {
+    use crate::advisor::Cap::*;
+    if model["kind"] != "image" {
+        return None;
+    }
+    let caps = model["capabilities"].as_array()?;
+    Some(
+        [TextToImage, ImageToImage, ImageEdit, Inpainting, Upscaling]
+            .into_iter()
+            .map(|c| c.as_str())
+            .filter(|name| caps.iter().any(|v| v == name))
+            .collect(),
+    )
+}
+
 /// `GET /v1/cluster/models`: every model the cluster has (listed, loaded, or in a member's
 /// cache) with where it is and where it would load, the members, and the downloads that run.
 fn model_rows(api: &Api, seats: &[Seat], view: View, user: Option<&ApiRequest>) -> Vec<Value> {
@@ -582,6 +602,7 @@ fn model_rows(api: &Api, seats: &[Seat], view: View, user: Option<&ApiRequest>) 
         kind: Option<String>,
         audio_out: Option<String>,
         world_mode: Option<String>,
+        capabilities: Option<Vec<&'static str>>,
         video_pipeline: Option<String>,
         source: Option<String>,
         options: Vec<(String, String)>,
@@ -605,6 +626,7 @@ fn model_rows(api: &Api, seats: &[Seat], view: View, user: Option<&ApiRequest>) 
                         kind: None,
                         audio_out: None,
                         world_mode: None,
+                        capabilities: None,
                         video_pipeline: None,
                         source: None,
                         options: Vec::new(),
@@ -618,6 +640,7 @@ fn model_rows(api: &Api, seats: &[Seat], view: View, user: Option<&ApiRequest>) 
             row.kind = row.kind.take().or_else(|| own(m, "kind"));
             row.audio_out = row.audio_out.take().or_else(|| own(m, "audio_out"));
             row.world_mode = row.world_mode.take().or_else(|| own(m, "world_mode"));
+            row.capabilities = row.capabilities.take().or_else(|| image_capabilities(m));
             row.video_pipeline = row.video_pipeline.take().or_else(|| own(m, "video_pipeline"));
             if row.source.is_none() {
                 row.source = own(m, "source");
@@ -669,6 +692,7 @@ fn model_rows(api: &Api, seats: &[Seat], view: View, user: Option<&ApiRequest>) 
                 row.kind = row.kind.take().or_else(|| own(d, "kind"));
                 row.audio_out = row.audio_out.take().or_else(|| own(d, "audio_out"));
                 row.world_mode = row.world_mode.take().or_else(|| own(d, "world_mode"));
+                row.capabilities = row.capabilities.take().or_else(|| image_capabilities(d));
                 row.video_pipeline = row.video_pipeline.take().or_else(|| own(d, "video_pipeline"));
                 match row.at.iter_mut().find(|(seat, _)| *seat == n) {
                     Some((_, v)) => {
@@ -697,6 +721,7 @@ fn model_rows(api: &Api, seats: &[Seat], view: View, user: Option<&ApiRequest>) 
                     kind: own(d, "kind"),
                     audio_out: own(d, "audio_out"),
                     world_mode: own(d, "world_mode"),
+                    capabilities: image_capabilities(d),
                     video_pipeline: own(d, "video_pipeline"),
                     source: Some(spec.to_string()),
                     options: Vec::new(),
@@ -747,6 +772,11 @@ fn model_rows(api: &Api, seats: &[Seat], view: View, user: Option<&ApiRequest>) 
                 "listed": r.listed, "usable": usable, "state": state, "loaded": loaded,
                 "loading": loading, "disk": disk, "split": split,
             });
+            if r.kind.as_deref() == Some("image")
+                && let Some(caps) = r.capabilities
+            {
+                model["capabilities"] = json!(caps);
+            }
             if view == View::Inventory {
                 // Retain the empty fields in the original user response.
                 if user.is_some() {

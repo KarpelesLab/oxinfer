@@ -421,6 +421,48 @@ fn permissions_and_inference_follow_the_api() {
 }
 
 #[test]
+fn cached_sdxl_and_edit_only_pipelines_advertise_their_operations() {
+    let dir = TestDir::new("mcp-cached-images");
+    let cache = dir.join("cache");
+    // The Diffusers layout of frankjoshua/albedobaseXL_v13, without a registry entry.
+    let sdxl = "frankjoshua/albedobaseXL_v13";
+    crate::sd::tiny::write_xl_pipeline(&cache.join(sdxl.replace('/', "--"))).unwrap();
+    for (id, class, channels) in [
+        ("mask", "StableDiffusionPipeline", 9),
+        ("instruction", "StableDiffusionInstructPix2PixPipeline", 8),
+        ("unknown", "UnknownPipeline", 4),
+    ] {
+        let model = cache.join(format!("other--{id}"));
+        std::fs::create_dir_all(model.join("unet")).unwrap();
+        std::fs::write(model.join("model_index.json"), json!({"_class_name":class}).to_string()).unwrap();
+        std::fs::write(model.join("unet/config.json"), json!({"in_channels":channels}).to_string()).unwrap();
+    }
+    let api = server(&dir, "api_key=boot;auto_models=1");
+    let user = api.add_key(None, crate::server::KeyRole::User).unwrap();
+    for key in ["boot", user.as_str()] {
+        let query = |args: Value| {
+            let result = rpc(&api, "tools/call", json!({"name":"oxinfer_models","arguments":args}), key);
+            result["result"]["structuredContent"].clone()
+        };
+        let page =
+            query(json!({"cached":true,"action":"oxinfer_generate_image","capabilities":["text-to-image","image-to-image","inpainting"]}));
+        assert_eq!(page["total"], 1, "{page}");
+        assert_eq!(page["models"][0]["id"], sdxl);
+        assert_eq!(page["models"][0]["listed"], false);
+        assert_eq!(
+            page["models"][0]["actions"],
+            json!(["oxinfer_generate_image", "oxinfer_edit_image"])
+        );
+        assert_eq!(query(json!({"action":"oxinfer_generate_image"}))["total"], 1);
+        assert_eq!(query(json!({"action":"oxinfer_edit_image"}))["total"], 3);
+        assert_eq!(query(json!({"capability":"inpainting"}))["total"], 2);
+        assert_eq!(query(json!({"capability":"image-edit"}))["models"][0]["id"], "other/instruction");
+        assert_eq!(query(json!({"model":"other/unknown"}))["models"][0]["actions"], json!([]));
+    }
+    assert!(api.models().is_empty());
+}
+
+#[test]
 fn local_image_actions_follow_the_pipeline_even_before_loading() {
     let dir = TestDir::new("mcp-local-images");
     let mut options = String::from("api_key=boot");

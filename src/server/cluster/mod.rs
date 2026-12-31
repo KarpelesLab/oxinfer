@@ -3165,10 +3165,16 @@ impl Cluster {
                 continue;
             }
             // (The kind, for the other members' pickers: a look at its configuration.)
-            let kind = super::web::cache_kind(&e);
+            let Some((kind, pipeline)) = super::web::cache_detection(&e) else {
+                continue;
+            };
+            let kind = kind.as_str();
+            let capabilities = pipeline
+                .and_then(|p| p.capabilities(None))
+                .map(|caps| caps.iter().map(|c| c.as_str()).collect::<Vec<_>>());
             let audio_out = super::web::speaks(&e.path);
-            let world_mode = (kind == Some("image") && crate::hunyuan_world::is_world(&e.path)).then_some("text");
-            let video_pipeline = (kind == Some("video")).then(|| {
+            let world_mode = (kind == "image" && crate::hunyuan_world::is_world(&e.path)).then_some("text");
+            let video_pipeline = (kind == "video").then(|| {
                 if crate::ltx::is_ltx(&e.path) {
                     "ltx"
                 } else if crate::longcat_avatar::is_avatar(&e.path) {
@@ -3179,7 +3185,7 @@ impl Cluster {
             });
             // (Its architecture, for the placement: which GPU backends decode it,
             // [`crate::advisor::family_decodes`].)
-            let arch = (kind == Some("chat")).then(|| arch_of(&e)).flatten();
+            let arch = (kind == "chat").then(|| arch_of(&e)).flatten();
             // (What a token reads layer by layer, of a model whose layers do not each run once,
             // GLM-5.4: [`place::layer_work_json`].)
             let work = arch
@@ -3189,6 +3195,9 @@ impl Cluster {
                 .map(|c| place::layer_work_json(&c));
             for (spec, bytes) in checkpoints {
                 let mut row = json!({"model": spec, "bytes": bytes, "name": e.name, "kind": kind, "audio_out": audio_out, "world_mode": world_mode, "video_pipeline":video_pipeline, "arch": arch});
+                if let Some(caps) = &capabilities {
+                    row["capabilities"] = json!(caps);
+                }
                 if let Some(w) = &work {
                     row["layer_work"] = w.clone();
                 }
