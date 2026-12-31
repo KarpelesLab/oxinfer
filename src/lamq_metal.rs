@@ -4220,6 +4220,9 @@ mod tests {
                 // Four groups cover even RTR1's shortest tail, where
                 // only one, two or three bytes remain before the row ends.
                 (64, 32, false, false, 0),
+                // An odd number of row scales precedes the head bucket's
+                // table, which starts three floats into a 16-byte word.
+                (67, 32, false, true, 0),
             ] {
                 let fl = kind.is_lamq();
                 let exact = fl && n_in == 32;

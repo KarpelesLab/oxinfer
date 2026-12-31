@@ -573,6 +573,18 @@ the same comparison at 128, 512 and 1,024 tokens gave 188.8, 359.9 and
 411.8 prompt tokens/s, up from 178.6, 341.6 and 386.2. All output IDs
 and top-five log probabilities matched.
 
+During decode, the dense and routed expert kernels now copy four table
+entries per thread into threadgroup memory. Packed loads also work
+when the table follows an odd number of row scales.
+
+On the same M3 Ultra with the 3.5-10.6GB split, stock router and
+`--gpu-cache-mb all`, median decode rates rose from 56.72 to 58.50
+tokens/s after 128 prompt tokens and from 57.16 to 58.77 after 512.
+Each `ci` build ran twice in opposite orders, with two passes per load
+using the first tokens of `tools/bench/corpus.txt` and no draft, lookup
+or prompt cache. All 128 greedy IDs and top-five log probabilities after
+each prompt matched bit for bit.
+
 ## Decoding on CUDA
 
 `src/lamq_cuda.rs` runs the same one-token graph with kernels of its own (`src/lamq_cuda.cu`:

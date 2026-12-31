@@ -219,6 +219,14 @@ kernel void NAME(device const uchar* w [[buffer(0)]], device const float* sc [[b
 LQ_MV(lq_mv, 1)
 LQ_MV(lq_mv2, 2)
 
+// Tables have a multiple of four entries. Each thread stages four at
+// a time. The dense table follows the scales, so its alignment can be
+// only that of a single float, including in a head bucket.
+inline void lq_stage(device const float* src, threadgroup float* dst, uint n, uint tid) {
+    for (uint i = 4u * tid; i < n; i += 4u * OX_NT)
+        *(threadgroup packed_float4*)(dst + i) = *(device const packed_float4*)(src + i);
+}
+
 // ---- lq_mv with the kind's table in threadgroup memory (`tl` values: table lookups from there
 // rather than from device memory): a SIMD-group a row, NR rows a SIMD-group, 8 NR rows a
 // threadgroup of 256 threads. No fused input transform, no split rows.
@@ -227,7 +235,7 @@ inline void lq_mvt_body(device const uchar* w, device const float* sc, device co
                         device const float* gate, device const uint* idx, LqLora lo, uint tg, uint tid, uint sg, uint lane,
                         threadgroup float* tab) {
     uint tl = p.kind <= 4u ? 4096u : (p.kind < 200u ? (1u << (p.kind - 100u)) : 0u);
-    for (uint i = tid; i < tl; i += OX_NT) tab[i] = sc[p.n_out + i];
+    if (tl != 0u) lq_stage(sc + p.n_out, tab, tl, tid);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint r0 = (tg * OX_SG + sg) * NR;
     float acc[NR];
@@ -394,7 +402,7 @@ inline void lq_xrows(uint k, device const uchar* q, device const uchar* scl, dev
                      device const float* x, device float* out, uint n_out, uint n_in, uint s, uint tgx, uint tid, uint sg, uint lane,
                      threadgroup float* tt) {
     uint tl = k <= 4u ? 4096u : (k < 200u ? (1u << (k - 100u)) : 0u);
-    for (uint i = tid; i < tl; i += OX_NT) tt[i] = tab[i];
+    lq_stage(tab, tt, tl, tid);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint r0 = (tgx * OX_SG + sg) * LQ_XR;
     for (uint j = 0; j < LQ_XR; j++) {
