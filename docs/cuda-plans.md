@@ -200,3 +200,20 @@ ROWS_CHECK=1 OXINFER_ROWS_CTX=2046 target/ci/examples/rows_bench "$MODEL" 10 6,8
 
 All 980 corpus tokens and 168 tokens across the QSA threshold
 matched one-token steps with zero logit difference and zero KL.
+
+## Bounding attention grids
+
+A sliding window bounds how many chunks a query can use. QSA keeps
+at most its budget of complete blocks plus the positions in one
+partial block. Qwen4 keeps 512 blocks of four, so a query sees up to
+2051 keys. Its attention kernel uses chunks of at least 256 keys,
+which bounds the launch at nine chunks per head. The kernel still
+chooses the actual chunks from each session's position.
+
+On Qwen4 the eight-token decode arena fell from 60 to 53 MiB
+when reserving nine partials per head in place of 64. The prefill
+arena keeps its space for selection masks. Aggregate throughput
+on eight sessions after 2100 prompt tokens was similar, 179.7 and
+179.3 tokens/s before, 180.2 and 178.8 after. The 154 tokens in the
+QSA boundary check above matched again, as did `pf_check` traces
+with `OXINFER_CUDA_QSA_FA=0` exercising the split prompt path.

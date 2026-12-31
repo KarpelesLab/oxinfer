@@ -1311,7 +1311,8 @@ extern "C" __global__ void dkv_pack(const DKP* tab, unsigned char* out, unsigned
 // _q complete blocks the keys are the len positions listed at idx (`dqsa_topk`), else all.
 // ring: as DQP's.
 // tile: `dattng_body`'s chunks (whole tiles of 32 keys), `attn_split`.
-struct DAP { unsigned int nh, nkv, window, has_gate, g_stride, block; float scale; unsigned int _q, ring, tile; };
+// splits: grid height and partials per head, bounded by the window or QSA budget.
+struct DAP { unsigned int nh, nkv, window, has_gate, g_stride, block; float scale; unsigned int _q, ring, tile, splits; };
 // Whether the keys are the positions listed (QSA): then len is their count and lo 0.
 __device__ __forceinline__ bool attn_split(const unsigned int* sp, DAP p, unsigned int& len, unsigned int& lo,
                                            unsigned int& chunk, unsigned int& nsplit) {
@@ -1644,7 +1645,7 @@ __device__ __forceinline__ void dattnq_body(const float* q, const unsigned char*
             float acc = 0.f;
             for (unsigned int s = 0; s < 8; s++) if (sm[s] != NEG) acc += ((const float*)ring[s])[i] * expf(sm[s] - M);
             if (nsplit > 1) {
-                float* pp = part + ((size_t)h * 64 + split) * (HD + 2);
+                float* pp = part + ((size_t)h * p.splits + split) * (HD + 2);
                 pp[i] = acc;
                 if (i == 0) { pp[HD] = M; pp[HD + 1] = L; }
                 continue;
@@ -1885,7 +1886,7 @@ __device__ __forceinline__ void dattn_body_x(const float* q, const KT* kc, const
             float acc = 0.f;
             for (unsigned int s = 0; s < 8; s++) if (sm[s] != NEG) acc += so[s * HD + i] * expf(sm[s] - M);
             if (nsplit > 1) {
-                float* pp = part + ((size_t)h * 64 + split) * (HD + 2);
+                float* pp = part + ((size_t)h * p.splits + split) * (HD + 2);
                 pp[i] = acc;
                 if (i == 0) { pp[HD] = M; pp[HD + 1] = L; }
                 continue;
@@ -2028,7 +2029,7 @@ __device__ __forceinline__ void dattng_body(const float* q, const unsigned short
     unsigned int h = h0 + ha + sel;
     float mh = sel ? m[1] : m[0], lh = sel ? l[1] : l[0];
     if (nsplit > 1) {
-        float* pp = part + ((size_t)h * 64 + split) * (HD + 2);
+        float* pp = part + ((size_t)h * p.splits + split) * (HD + 2);
 #pragma unroll
         for (int d = 0; d < 8; d++) pp[dd + d] = o[d];
         if ((lane & 15) == 0) {
@@ -2052,14 +2053,14 @@ extern "C" __global__ void __launch_bounds__(256) dattntg_4(const float* q, cons
                                                             const float* gate, float* part, const unsigned int* sp, DAP p, unsigned int qs,
                                                             unsigned int os, unsigned int gs) {
     size_t t = blockIdx.z;
-    dattng_body(q + t * qs, kc, vc, out + t * os, gate + t * gs, part + t * p.nh * 64 * (128 + 2), sp + 4 * t, p);
+    dattng_body(q + t * qs, kc, vc, out + t * os, gate + t * gs, part + t * p.nh * p.splits * (128 + 2), sp + 4 * t, p);
 }
 extern "C" __global__ void __launch_bounds__(256) dattnrg_4(const float* q, const unsigned long long* kvt, float* out, const float* gate,
                                                             float* part, const unsigned int* sp, DAP p, unsigned int qs, unsigned int os,
                                                             unsigned int gs) {
     size_t t = blockIdx.z;
     dattng_body(q + t * qs, (const unsigned short*)kvt[2 * t], (const unsigned short*)kvt[2 * t + 1], out + t * os, gate + t * gs,
-                part + t * p.nh * 64 * (128 + 2), sp + 4 * t, p);
+                part + t * p.nh * p.splits * (128 + 2), sp + 4 * t, p);
 }
 #endif
 // (`dattnh_*`, `dattnth_*`, `dattnrh_*`: the same over caches of half rows, `gpu_kv=f16`; `dattnq_*`,
@@ -2110,7 +2111,7 @@ extern "C" __global__ void dattnst_##D##_##G(const float* q, const float* kc, co
                                              const unsigned int* sp, DAP p, const unsigned int* idx, unsigned int qs, unsigned int os, \
                                              unsigned int gs, unsigned int is) { \
     size_t t = blockIdx.z; \
-    dattn_body<D, G, true>(q + t * qs, kc, vc, out + t * os, gate + t * gs, part + t * p.nh * 64 * (D * 32 + 2), sp + 4 * t, p, \
+    dattn_body<D, G, true>(q + t * qs, kc, vc, out + t * os, gate + t * gs, part + t * p.nh * p.splits * (D * 32 + 2), sp + 4 * t, p, \
                            idx + t * is); }
 // The same over batched sessions. Row t reads its own cache and list of positions.
 #define DATTNSR(D, G) \
@@ -2119,7 +2120,7 @@ extern "C" __global__ void dattnsr_##D##_##G(const float* q, const unsigned long
                                              unsigned int gs, unsigned int is) { \
     size_t t = blockIdx.z; \
     dattn_body<D, G, true>(q + t * qs, (const float*)kvt[2 * t], (const float*)kvt[2 * t + 1], out + t * os, gate + t * gs, \
-                           part + t * p.nh * 64 * (D * 32 + 2), sp + 4 * t, p, idx + t * is); }
+                           part + t * p.nh * p.splits * (D * 32 + 2), sp + 4 * t, p, idx + t * is); }
 #if ATTN_KV == 32
 #if ATTN_WIDTH == 512
 DATTNS(16, 1) DATTNST(16, 1) DATTNSR(16, 1)
@@ -2602,7 +2603,7 @@ extern "C" __global__ void dattn_combine(const float* part, float* out, const fl
     if (nsplit <= 1) return;
     const float NEG = -__uint_as_float(0x7f800000u);
     unsigned int h = blockIdx.x;
-    const float* ph = part + (size_t)h * 64 * (hd + 2);
+    const float* ph = part + (size_t)h * p.splits * (hd + 2);
     // The chunks' maxima, sums and factors loaded and computed once a chunk, in parallel (each
     // chunk's factor the same expression of the same values, the sums in chunk order: the same
     // bits as a thread's loop over the chunks); the loop over them a dimension takes then loads
@@ -3105,13 +3106,13 @@ extern "C" __global__ void dqk_rope_r(const float* qkv, float* qo, const unsigne
 #endif
 #if ATTN_WIDTH
 // `dattn_*` for a batch of tokens: grid (head groups, 64 chunks, tokens of the batch); q, out,
-// gate and sp point at the batch's first token, `part` holds nh * 64 * (hd + 2) floats per token
+// gate and sp point at the batch's first token, `part` holds nh * splits * (hd + 2) floats per token
 // of the batch.
 #define DATTNT_K(NAME, KT, D, G, LB) \
 extern "C" __global__ void LB NAME##_##D##_##G(const float* q, const KT* kc, const KT* vc, float* out, const float* gate, float* part, \
                                             const unsigned int* sp, DAP p, unsigned int qs, unsigned int os, unsigned int gs) { \
     size_t t = blockIdx.z; \
-    dattn_body<D, G, false, KT>(q + t * qs, kc, vc, out + t * os, gate + t * gs, part + t * p.nh * 64 * (D * 32 + 2), sp + 4 * t, p); }
+    dattn_body<D, G, false, KT>(q + t * qs, kc, vc, out + t * os, gate + t * gs, part + t * p.nh * p.splits * (D * 32 + 2), sp + 4 * t, p); }
 #define DATTNT(D, G) ATTN_FORMAT( \
     DATTNT_K(dattnt, float, D, G, ), \
     DATTNT_K(dattnth, unsigned short, D, G, ), \
@@ -3123,7 +3124,7 @@ extern "C" __global__ void LB NAME##_##D##_##G(const float* q, const unsigned lo
                                             const unsigned int* sp, DAP p, unsigned int qs, unsigned int os, unsigned int gs) { \
     size_t t = blockIdx.z; \
     dattn_body<D, G, false, KT>(q + t * qs, (const KT*)kvt[2 * t], (const KT*)kvt[2 * t + 1], out + t * os, gate + t * gs, \
-                                part + t * p.nh * 64 * (D * 32 + 2), sp + 4 * t, p); }
+                                part + t * p.nh * p.splits * (D * 32 + 2), sp + 4 * t, p); }
 #define DATTNR(D, G) ATTN_FORMAT( \
     DATTNR_K(dattnr, float, D, G, ), \
     DATTNR_K(dattnrh, unsigned short, D, G, ), \
@@ -3147,7 +3148,7 @@ __device__ __forceinline__ void dattn_combine_body(const float* part, float* out
     if (nsplit <= 1) return;
     const float NEG = -__uint_as_float(0x7f800000u);
     unsigned int h = blockIdx.x;
-    const float* ph = part + (size_t)h * 64 * (hd + 2);
+    const float* ph = part + (size_t)h * p.splits * (hd + 2);
     // The chunks' maxima, sums and factors loaded and computed once a chunk, in parallel (each
     // chunk's factor the same expression of the same values, the sums in chunk order: the same
     // bits as a thread's loop over the chunks); the loop over them a dimension takes then loads
@@ -3191,13 +3192,13 @@ extern "C" __global__ void dattn_combine_q8(const float* part, float* out, const
 extern "C" __global__ void dattn_combine_tq8(const float* part, float* out, const float* gate, const unsigned int* sp, DAP p,
                                              unsigned int hd, unsigned int os, unsigned int gs, unsigned char* xq, float2* xd) {
     size_t t = blockIdx.y, n = (size_t)p.nh * hd;
-    dattn_combine_body<true>(part + t * p.nh * 64 * (hd + 2), out + t * os, gate + t * gs, sp + 4 * t, p, hd, xq + t * n,
+    dattn_combine_body<true>(part + t * p.nh * p.splits * (hd + 2), out + t * os, gate + t * gs, sp + 4 * t, p, hd, xq + t * n,
                              xd + t * (n / 32));
 }
 extern "C" __global__ void dattn_combine_t(const float* part, float* out, const float* gate, const unsigned int* sp, DAP p, unsigned int hd,
                                            unsigned int os, unsigned int gs) {
     size_t t = blockIdx.y;
-    dattn_combine_body(part + t * p.nh * 64 * (hd + 2), out + t * os, gate + t * gs, sp + 4 * t, p, hd);
+    dattn_combine_body(part + t * p.nh * p.splits * (hd + 2), out + t * os, gate + t * gs, sp + 4 * t, p, hd);
 }
 
 // `dgdn_conv` over nt tokens in order, a thread per channel keeping the channel's history

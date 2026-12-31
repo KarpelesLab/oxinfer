@@ -81,6 +81,39 @@ const PF_TOKENS_MOE: usize = 2048;
 /// Tokens per attention launch of a prefill plan (the split partials are kept per token).
 const PF_ATTN: usize = 32;
 
+/// The largest grid and partials needed for a query head with at most
+/// `keys` keys (0 means unbounded). `attn_split` takes at least 256 keys
+/// per chunk, or 32 in the tiled GQA kernels. The actual split still
+/// depends on the position on the device, including in captured graphs.
+fn attn_splits(keys: usize, tiled: bool) -> usize {
+    if keys == 0 {
+        ATTN_SPLIT
+    } else {
+        keys.div_ceil(if tiled { 32 } else { 256 }).min(ATTN_SPLIT)
+    }
+}
+
+#[test]
+fn attention_split_limits_cover_short_and_long_chunks() {
+    assert_eq!(attn_splits(0, false), 64);
+    assert_eq!(attn_splits(256, false), 1);
+    assert_eq!(attn_splits(257, false), 2);
+    assert_eq!(attn_splits(1024, true), 32);
+    for n in 1usize..=65_536 {
+        for tiled in [false, true] {
+            let chunk = if tiled {
+                n.div_ceil(64).next_multiple_of(32).max(if n <= 1024 { 32 } else { 64 })
+            } else {
+                n.div_ceil(64).next_multiple_of(256)
+            };
+            assert!(n.div_ceil(chunk) <= attn_splits(n, tiled));
+        }
+        // Qwen4 keeps 512 complete blocks of four and a partial block.
+        let selected = (n / 4).min(512) * 4 + n % 4;
+        assert!(selected.div_ceil(256) <= attn_splits(512 * 4 + 3, false));
+    }
+}
+
 /// Qwen4 QSA only needs the raw scores until the corresponding top-k
 /// launch writes the selected positions. Keep up to 32 MiB of rows in
 /// the prompt plan, always enough for at least one full row. As for the
@@ -286,6 +319,8 @@ pub(super) struct AttnP {
     pub(super) ring: u32,
     /// 1: the chunks of `dattng_*` ([`gqa_attn`]).
     pub(super) tile: u32,
+    /// Chunks launched and reserved per head ([`attn_splits`]).
+    pub(super) splits: u32,
 }
 
 #[repr(C)]
@@ -4855,7 +4890,6 @@ impl CudaBackend {
                         if g.kv.get(kv) != Some(&(nkv, hd)) {
                             return None;
                         }
-                        part_floats = part_floats.max(nh * ATTN_SPLIT * (hd + 2) * if pf { PF_ATTN } else { tokens });
                         // A GQA group of 16 heads of 128 on half rows: `dattng_4`'s family.
                         let gqa = gqa_attn(nh / nkv, hd, kv_half[kv]);
                         let grp = if gqa { 16 } else { attn_grp(nh / nkv, d) };
@@ -4863,6 +4897,11 @@ impl CudaBackend {
                             Some((causal, w, own)) => (w, 1 | (causal as u32) << 1 | (own as u32) << 3),
                             None => (window.unwrap_or(0), 0),
                         };
+                        // A draft block can see keys of the step in addition to its window.
+                        let splits = attn_splits(if block == 0 { window } else { 0 }, gqa);
+                        // Preserve the prefill plan's room for QSA masks (launch_pf).
+                        let parts = if pf { ATTN_SPLIT * PF_ATTN } else { splits * tokens };
+                        part_floats = part_floats.max(nh * parts * (hd + 2));
                         // (`dattnh_*` and the others' `h` variants: over half rows; `q`: q8 rows.)
                         let h = match kv_half[kv] {
                             KvFmt::F16 => "h",
@@ -4924,6 +4963,7 @@ impl CudaBackend {
                                 _q: 0,
                                 ring: ring[kv] as u32,
                                 tile: gqa as u32,
+                                splits: splits as u32,
                             },
                             grp: grp as u32,
                             hd: hd as u32,
@@ -4954,19 +4994,13 @@ impl CudaBackend {
                         {
                             return None;
                         }
-                        // (Prefill plans: `PF_ATTN` tokens a launch, `dattnst_*`; multi-token
-                        // plans: every token's in one launch.)
-                        part_floats = part_floats.max(
-                            nh * ATTN_SPLIT
-                                * (hd + 2)
-                                * if pf {
-                                    PF_ATTN
-                                } else if mt {
-                                    tokens
-                                } else {
-                                    1
-                                },
-                        );
+                        // QSA keeps up to top complete blocks and the trailing
+                        // positions in an incomplete block. A prefill plan also
+                        // uses this room for the tensor-core path's selection mask.
+                        let keys = top.saturating_mul(ratio).saturating_add(ratio - 1);
+                        let splits = attn_splits(keys, false);
+                        let parts = if pf { ATTN_SPLIT * PF_ATTN } else { splits * tokens };
+                        part_floats = part_floats.max(nh * parts * (hd + 2));
                         let rep = nh / nkv;
                         let grp = [8, 4, 2, 1]
                             .into_iter()
@@ -5032,6 +5066,7 @@ impl CudaBackend {
                                 _q: top as u32,
                                 ring: 0,
                                 tile: 0,
+                                splits: splits as u32,
                             },
                             grp: grp as u32,
                             hd: hd as u32,
@@ -7242,19 +7277,9 @@ impl CudaPlan<'_> {
                 let (q, out, gate, part) = (q.at(j), out.at(j), gate.at(j), self.part);
                 (if idx.a != 0 {
                     let idx = idx.at(j);
-                    be.launch(
-                        f,
-                        (p.nh / grp, ATTN_SPLIT as u32),
-                        256,
-                        &mut args![q, m.k, m.v, out, gate, part, sp, p, idx],
-                    )
+                    be.launch(f, (p.nh / grp, p.splits), 256, &mut args![q, m.k, m.v, out, gate, part, sp, p, idx])
                 } else {
-                    be.launch(
-                        f,
-                        (p.nh / grp, ATTN_SPLIT as u32),
-                        256,
-                        &mut args![q, m.k, m.v, out, gate, part, sp, p],
-                    )
+                    be.launch(f, (p.nh / grp, p.splits), 256, &mut args![q, m.k, m.v, out, gate, part, sp, p])
                 }) && self.launch_combine(combine, part, out, gate, sp, p, hd)
             }
             COp::GdnConv {
@@ -8297,14 +8322,14 @@ impl CudaPlan<'_> {
                         let ia = idx.at(j0);
                         be.launch3(
                             ft,
-                            (p.nh / grp, ATTN_SPLIT as u32, nb),
+                            (p.nh / grp, p.splits, nb),
                             256,
                             &mut args![qa, m.k, m.v, oa, ga, part, sp, p, ia, qs, os, gs, is],
                         )
                     } else {
                         be.launch3(
                             ft,
-                            (p.nh / grp, ATTN_SPLIT as u32, nb),
+                            (p.nh / grp, p.splits, nb),
                             256,
                             &mut args![qa, m.k, m.v, oa, ga, part, sp, p, qs, os, gs],
                         )
@@ -9626,14 +9651,14 @@ impl CudaPlan<'_> {
                     let (ia, is) = (idx.a, st(idx));
                     be.launch3(
                         ft,
-                        (p.nh / grp, ATTN_SPLIT as u32, tt),
+                        (p.nh / grp, p.splits, tt),
                         256,
                         &mut args![qa, m.k, m.v, oa, ga, part, sp, p, ia, qs, os, gs, is],
                     )
                 } else {
                     be.launch3(
                         ft,
-                        (p.nh / grp, ATTN_SPLIT as u32, tt),
+                        (p.nh / grp, p.splits, tt),
                         256,
                         &mut args![qa, m.k, m.v, oa, ga, part, sp, p, qs, os, gs],
                     )
@@ -10153,7 +10178,7 @@ impl CudaPlan<'_> {
                 } if !per_row && !fr.is_null() => {
                     let kvt = kv_table(kv);
                     let (qa, oa, ga, sp, qs, os, gs, part) = (q.a, out.a, gate.a, self.sp, st(q), st(out), st(gate), self.part);
-                    let grid = (p.nh / grp, ATTN_SPLIT as u32, bb);
+                    let grid = (p.nh / grp, p.splits, bb);
                     (if p.block == 4 {
                         let (ia, is) = (idx.a, st(idx));
                         be.launch3(fr, grid, 256, &mut args![qa, kvt, oa, ga, part, sp, p, ia, qs, os, gs, is])

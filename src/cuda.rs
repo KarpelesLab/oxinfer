@@ -7041,6 +7041,7 @@ mod tests {
                 block: 0,
                 scale: 1.0,
                 _q: 0,
+                splits: 64,
                 ring: 0,
                 tile: 0,
             };
@@ -8894,6 +8895,7 @@ mod tests {
                 block: 0,
                 scale: 1.0 / (hd as f32).sqrt(),
                 _q: 0,
+                splits: 64,
                 ring,
                 tile: 0,
             };
@@ -9084,6 +9086,7 @@ mod tests {
                 block: 0,
                 scale,
                 _q: 0,
+                splits: 64,
                 ring,
                 tile: gq as u32,
             };
@@ -9266,6 +9269,7 @@ mod tests {
                 block: 0,
                 scale: 1.0 / (d as f32).sqrt(),
                 _q: 0,
+                splits: 64,
                 ring: 0,
                 tile: 0,
             };
@@ -9358,6 +9362,7 @@ mod tests {
                 block: 0,
                 scale: 1.0 / (hd as f32).sqrt(),
                 _q: 0,
+                splits: 64,
                 ring: 0,
                 tile: 0,
             };
@@ -9989,6 +9994,7 @@ mod tests {
                     block: 0,
                     scale,
                     _q: 0,
+                    splits: 64,
                     ring,
                     tile: 0,
                 };
@@ -10135,6 +10141,7 @@ mod tests {
                 block: 0,
                 scale,
                 _q: 0,
+                splits: 64,
                 ring: 0,
                 tile: 0,
             };
