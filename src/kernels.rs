@@ -4181,6 +4181,9 @@ unsafe fn gemm_blocked<M: QMat>(m: &M, xt: &[f32], t: usize, kb: usize, r0: usiz
         return r0;
     }
     let wide = simd::avx512();
+    // For one panel of up to eight tokens, complete 16-row groups
+    // accumulate in token order. An eight-row tail keeps the usual layout.
+    let short = wide && t <= TN && n_in.is_multiple_of(16) && kb.is_multiple_of(16);
     // Panels of 16 tokens (two of `xt`'s), groups of 16 rows (the last one may have 8).
     let (tiles, np, ng) = (t.div_ceil(TN), t.div_ceil(2 * TN), (full - r0).div_ceil(16));
     SCRATCH.with(|s| {
@@ -4205,7 +4208,9 @@ unsafe fn gemm_blocked<M: QMat>(m: &M, xt: &[f32], t: usize, kb: usize, r0: usiz
                 }
                 let panels = xt.as_ptr().add(k0 * TN);
                 let sums = acc.as_mut_ptr().add(g * np * 256);
-                if wide {
+                if short && rows == 16 {
+                    simd::gemm_short::<f32, true>(w.as_ptr(), kn, panels, t, sums, 16);
+                } else if wide {
                     simd::gemm_acc_avx512(w.as_ptr(), rows, kn, panels, n_in * TN, tiles, sums);
                 } else {
                     simd::gemm_acc_avx2(w.as_ptr(), rows, kn, panels, n_in * TN, tiles, sums);
@@ -4217,8 +4222,13 @@ unsafe fn gemm_blocked<M: QMat>(m: &M, xt: &[f32], t: usize, kb: usize, r0: usiz
             for c in 0..(t - 16 * p).min(16) {
                 let yc = y.add((16 * p + c) * n_out + r0);
                 for (i, a) in acc.as_chunks::<256>().0.iter().skip(p).step_by(np).enumerate() {
-                    for r in 0..(full - r0 - 16 * i).min(16) {
-                        *yc.add(16 * i + r) = a[16 * r + c];
+                    let rows = (full - r0 - 16 * i).min(16);
+                    if short && rows == 16 {
+                        std::ptr::copy_nonoverlapping(a.as_ptr().add(16 * c), yc.add(16 * i), 16);
+                    } else {
+                        for r in 0..rows {
+                            *yc.add(16 * i + r) = a[16 * r + c];
+                        }
                     }
                 }
             }
@@ -5170,8 +5180,13 @@ mod tests {
             let mut s = 3u64;
             for (t, kb, r0) in [
                 (1usize, 512usize, 0usize),
+                (2, 256, 3),
+                (3, 512, 8),
                 (4, 256, 0),
                 (5, 256, 0),
+                (6, 512, 3),
+                (7, 256, 8),
+                (8, 512, 0),
                 (9, 256, 0),
                 (12, 512, 8),
                 (16, 512, 8),

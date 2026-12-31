@@ -672,6 +672,36 @@ unsafe fn gemm_8x8_avx2<W: LoadW4>(
     c0: usize,
     c_valid: usize,
 ) {
+    // Broadcast a few activations along eight output rows. For
+    // BF16 this also widens eight adjacent weights in one load, so
+    // the transposed product pays off even for a full panel.
+    let transposed = std::mem::size_of::<W>() == 2 || c_valid <= 3;
+    if transposed && (1..=8).contains(&c_valid) && n_in.is_multiple_of(8) {
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn short<W: LoadW4, const T: usize>(w: *const W, n_in: usize, xt: *const f32, y: *mut f32, stride: usize) {
+            let mut sums = [_mm256_setzero_ps(); T];
+            for k in (0..n_in).step_by(8) {
+                let v = transpose8(std::array::from_fn(|i| W::load8(w.add(i * n_in + k))));
+                for (i, sum) in sums.iter_mut().enumerate() {
+                    for (j, &weights) in v.iter().enumerate() {
+                        let x = _mm256_set1_ps(*xt.add((k + j) * 8 + i));
+                        *sum = _mm256_fmadd_ps(weights, x, *sum);
+                    }
+                }
+            }
+            for (i, &v) in sums.iter().enumerate() {
+                _mm256_storeu_ps(y.add(i * stride), v);
+            }
+        }
+        let dst = y.add(c0 * n_out + rb);
+        macro_rules! go {
+            ($tc:literal) => {
+                short::<W, $tc>(w, n_in, xt, dst, n_out)
+            };
+        }
+        crate::kernels::with_cols!(c_valid, go);
+        return;
+    }
     let mut acc = [_mm256_setzero_ps(); 8];
     let mut k = 0;
     while k < n_in {
@@ -723,6 +753,12 @@ pub unsafe fn gemm_tiles_avx512<W: LoadW4>(
             (xa, (t - c0).min(8))
         };
         let mut r = 0;
+        if cv <= 8 && n_in.is_multiple_of(16) {
+            while r + 16 <= rows {
+                gemm_short::<W, false>(w.add(r * n_in), n_in, xa, cv, y.add(c0 * n_out + rb + r), n_out);
+                r += 16;
+            }
+        }
         if std::mem::size_of::<W>() == 2 && tile + 2 < g1 {
             // Share each pair of adjacent weights across two pairs of
             // panels. Three panels repeat the last one as above.
@@ -812,6 +848,82 @@ unsafe fn store_x16<const R: usize>(acc: [__m512; R], y: *mut f32, n_out: usize,
             *y.add((c0 + c) * n_out + rb + r) = tmp[c];
         }
     }
+}
+
+/// Transpose a 16×16 tile. First transpose the 4×4 blocks within
+/// lanes, then exchange the lanes between groups of four rows.
+#[inline(always)]
+unsafe fn transpose16(v: [__m512; 16]) -> [__m512; 16] {
+    let mut f = [_mm512_setzero_ps(); 16];
+    for r in (0..16).step_by(4) {
+        let a = _mm512_unpacklo_ps(v[r], v[r + 1]);
+        let b = _mm512_unpackhi_ps(v[r], v[r + 1]);
+        let c = _mm512_unpacklo_ps(v[r + 2], v[r + 3]);
+        let d = _mm512_unpackhi_ps(v[r + 2], v[r + 3]);
+        f[r] = _mm512_shuffle_ps::<0x44>(a, c);
+        f[r + 1] = _mm512_shuffle_ps::<0xee>(a, c);
+        f[r + 2] = _mm512_shuffle_ps::<0x44>(b, d);
+        f[r + 3] = _mm512_shuffle_ps::<0xee>(b, d);
+    }
+    let mut out = [_mm512_setzero_ps(); 16];
+    for i in 0..4 {
+        let a = _mm512_shuffle_f32x4::<0x44>(f[i], f[i + 4]);
+        let b = _mm512_shuffle_f32x4::<0xee>(f[i], f[i + 4]);
+        let c = _mm512_shuffle_f32x4::<0x44>(f[i + 8], f[i + 12]);
+        let d = _mm512_shuffle_f32x4::<0xee>(f[i + 8], f[i + 12]);
+        out[i] = _mm512_shuffle_f32x4::<0x88>(a, c);
+        out[i + 4] = _mm512_shuffle_f32x4::<0xdd>(a, c);
+        out[i + 8] = _mm512_shuffle_f32x4::<0x88>(b, d);
+        out[i + 12] = _mm512_shuffle_f32x4::<0xdd>(b, d);
+    }
+    out
+}
+
+/// A routed expert often receives only one or two tokens. Put its
+/// 16 weight rows in the vector lanes and broadcast each real input.
+/// Each output still adds one column at a time in order.
+///
+/// # Safety
+/// AVX-512F, AVX2 and FMA. `w` holds 16 rows of `kn` weights, `kn` a
+/// multiple of 16. `xt` holds a panel of `kn` groups of eight tokens.
+/// `dst` holds 16 outputs per token at a stride of `stride` floats,
+/// initialized to the partial sums of earlier blocks if `ADD` is set.
+pub(super) unsafe fn gemm_short<W: LoadW4, const ADD: bool>(
+    w: *const W,
+    kn: usize,
+    xt: *const f32,
+    tokens: usize,
+    dst: *mut f32,
+    stride: usize,
+) {
+    #[target_feature(enable = "avx512f,avx2,fma")]
+    unsafe fn product<W: LoadW4, const ADD: bool, const T: usize>(w: *const W, kn: usize, xt: *const f32, dst: *mut f32, stride: usize) {
+        let mut sums = [_mm512_setzero_ps(); T];
+        if ADD {
+            for (c, sum) in sums.iter_mut().enumerate() {
+                *sum = _mm512_loadu_ps(dst.add(c * stride));
+            }
+        }
+        for k in (0..kn).step_by(16) {
+            let cols = transpose16(std::array::from_fn(|i| W::load16(w.add(i * kn + k))));
+            for (c, sum) in sums.iter_mut().enumerate() {
+                for (j, &weights) in cols.iter().enumerate() {
+                    let x = _mm512_set1_ps(*xt.add((k + j) * 8 + c));
+                    *sum = _mm512_fmadd_ps(weights, x, *sum);
+                }
+            }
+        }
+        for (c, &v) in sums.iter().enumerate() {
+            _mm512_storeu_ps(dst.add(c * stride), v);
+        }
+    }
+    debug_assert!(kn.is_multiple_of(16));
+    macro_rules! go {
+        ($tc:literal) => {
+            product::<W, ADD, $tc>(w, kn, xt, dst, stride)
+        };
+    }
+    crate::kernels::with_cols!(tokens, go);
 }
 
 /// Add a column block of dequantized weights to each token panel's
@@ -1777,7 +1889,7 @@ mod tests {
         for n_in in [1usize, 7, 37, 96, 1056, 2048] {
             let (n_out, rb) = (47usize, 3usize);
             let w: Vec<W> = (0..40 * n_in).map(|_| W::of(unit(seed))).collect();
-            for t in [1usize, 7, 8, 9, 16, 17, 24, 29, 32, 40] {
+            for t in [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 24, 29, 32, 40] {
                 let tiles = t.div_ceil(8);
                 // The padding tokens of the last panel hold values too: they must not reach `y`.
                 let xt: Vec<f32> = (0..tiles * n_in * 8).map(|_| unit(seed) * 2.0).collect();
@@ -2043,6 +2155,15 @@ mod tests {
                     assert_eq!(a.is_nan(), !written, "{} n_in={n_in} c_valid={c_valid}: y[{c}][{r}]", W::NAME);
                     assert_eq!(s.is_nan(), !written);
                     if written {
+                        // The short transposed products must keep
+                        // the original fused chain in column order.
+                        let exact = (0..n_in).fold(0f32, |sum, k| w[(r - rb) * n_in + k].to_f32().mul_add(xt[k * 8 + c - c0], sum));
+                        assert_eq!(
+                            a.to_bits(),
+                            exact.to_bits(),
+                            "{} n_in={n_in} c_valid={c_valid}: [{r}, {c}]",
+                            W::NAME
+                        );
                         let mag: f32 = (0..n_in)
                             .map(|k| (w[(r - rb) * n_in + k].to_f32() * xt[k * 8 + c - c0]).abs())
                             .sum();
