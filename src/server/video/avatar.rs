@@ -154,7 +154,7 @@ fn layout(r: &Request) -> ApiResult<Layout> {
         .frames
         .or_else(|| r.seconds.map(|s| ((s * FPS as f64 - 1.) / 4.).round() as usize * 4 + 1))
         .unwrap_or(93);
-    if !(5..=93).contains(&frames) || (frames - 1) % 4 != 0 {
+    if !(5..=93).contains(&frames) || !(frames - 1).is_multiple_of(4) {
         return Err(
             ApiError::bad("A LongCat avatar clip has 4n+1 frames (5 to 93 at 25 fps). Use segments for longer videos.").param("frames"),
         );

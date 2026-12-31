@@ -770,7 +770,7 @@ mod tests {
             assert_eq!((nf, rgb.len()), (frames, frames));
             for (f, frame) in rgb.iter().enumerate() {
                 assert_eq!(frame.len(), plane * 3);
-                for (i, pixel) in frame.chunks_exact(3).enumerate() {
+                for (i, pixel) in frame.as_chunks::<3>().0.iter().enumerate() {
                     for ch in 0..3 {
                         let v = px[(ch * nf + f) * plane + i];
                         let byte = ((v * PIXEL_STD[ch] + PIXEL_MEAN[ch]).clamp(0.0, 1.0) * 255.0).round_ties_even() as u8;
