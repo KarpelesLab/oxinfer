@@ -1,0 +1,87 @@
+# Vulkan generation on dense models
+
+With `--device vulkan`, oxinfer normally schedules each large matrix product on
+the GPU. Try `OXINFER_VULKAN_PLAN=1` for longer replies from resident dense
+models. This option submits the supported parts of a whole token together.
+The GPU keeps the attention cache between steps. The CPU still samples.
+A first prompt can take longer because the plan needs the weights on the
+device before decoding. See [Vulkan](platforms.md#vulkan) for eligibility,
+fallback and memory use.
+
+## Single-session throughput
+
+Medians in tokens/s over three separate CLI invocations of each configuration
+on Linux. Each run used a roughly 280-token prompt, up to 96 greedy tokens,
+no prompt cache, no drafting and no lookup. The RTX 5080 used 12 host threads
+and the DGX Spark GB10 used 16. The machines were shared with other work.
+The prompt columns include work such as the initial weight upload within
+that phase. They exclude checkpoint loading. The decode columns measure
+generation after the prompt.
+
+| GPU | Model | Default prompt | Whole-step prompt | Default decode | Whole-step decode |
+|---|---|---:|---:|---:|---:|
+| RTX 5080 | Qwen3-0.6B BF16 | 724 | 663 | 77.1 | 253.3 |
+| RTX 5080 | Qwen3-0.6B Q8 | 885 | 755 | 87.2 | 284.0 |
+| RTX 5080 | Qwen3-0.6B Q4 | 988 | 885 | 89.1 | 284.6 |
+| RTX 5080 | Qwen3-4B-Instruct-2507 IQ4_XS | 254 | 184 | 40.8 | 70.5 |
+| RTX 5080 | Qwen3-4B-Instruct-2507 Q3_K_M | 255 | 178 | 41.6 | 72.7 |
+| RTX 5080 | Qwen3-4B from [DFloat11](dfloat11.md), expanded BF16 | 164 | 140 | 45.0 | 75.9 |
+| RTX 5080 | Gemma 3 1B IT Q4_K_M | 696 | 639 | 95.1 | 177.4 |
+| RTX 5080 | Gemma 4 E2B IT Q4_K_M | 363 | 288 | 54.7 | 98.1 |
+| RTX 5080 | Qwen3.5-0.8B BF16 | 746 | 680 | 118.2 | 176.5 |
+| RTX 5080 | Qwen3.5-0.8B Q8 | 730 | 833 | 109.5 | 202.3 |
+| RTX 5080 | Qwen3.5-0.8B Q4 | 947 | 987 | 109.7 | 212.3 |
+| GB10 | Llama 3.2 1B Instruct Q8_0 | 904 | 850 | 78.0 | 103.5 |
+| GB10 | Llama 3.2 1B Instruct Q4_K_M | 1039 | 1018 | 113.5 | 122.3 |
+| GB10 | Qwen3.5-0.8B BF16 | 754 | 774 | 70.9 | 104.9 |
+| GB10 | Qwen3.5-0.8B Q8 | 870 | 1014 | 112.3 | 148.9 |
+| GB10 | Qwen3.5-0.8B Q4 | 941 | 1157 | 179.8 | 196.6 |
+
+These measurements cover the first working whole-step versions for each
+family, with f32 caches. The Qwen3.5 measurements include the parallel
+state copy. It reads mapped recurrent state directly on the GB10.
+The Gemma measurements precede the sliding-window memory changes below.
+
+## Reproduce a comparison
+
+Run in Bash. Use `--quant q4` or `--quant q8` for the corresponding
+safetensors tests. For a GGUF, set `model` to its filename.
+
+```bash
+model=Qwen/Qwen3-0.6B
+prompt="$(printf 'This is a factual historical timeline. Please explain your examples in simple language. %.0s' {1..16})Write a short lesson on the history of physics. Discuss the important discoveries in chronological order and how they changed our understanding of the natural world."
+for plan in 0 1; do
+  for run in 1 2 3; do
+    OXINFER_VULKAN_PLAN="$plan" OXINFER_GPU_CHECK=0 oxinfer \
+      --model "$model" --threads 12 --prompt-cache none --no-system \
+      --prompt "$prompt" --temp 0 --seed 1 --device vulkan --max-tokens 96 \
+      --profile --no-draft --no-lookup
+  done
+done
+```
+
+Check that the profile counts whole steps with the option enabled.
+For a separate accuracy check, set `OXINFER_GPU_CHECK=1` and
+`OXINFER_GPU_CHECK_TRACE=1`. Quantized CPU and Vulkan runs can choose
+different tokens because their activation precision and reduction order
+can differ. The device check compares logits against CPU inference.
+
+## Gemma session memory
+
+A longer variant of the same test repeated the introductory sentence 160
+times for 2,437 prompt tokens, then generated 128 tokens on the RTX 5080.
+Both models produced byte-identical text before and after the sliding-window
+change with f32 caches. The device now retains just 512 rows for each
+sliding layer and 4,096 for each global layer at this length.
+
+| Model | f32 session | f16 session |
+|---|---:|---:|
+| Gemma 3 1B IT Q4_K_M | 57,065,472 bytes | 28,753,920 bytes |
+| Gemma 4 E2B IT Q4_K_M | 63,504,384 bytes | 32,047,104 bytes |
+
+These are the device session allocations reported by
+`OXINFER_GPU_PLAN_DEBUG=1`. They include f32 score buffers in both modes.
+Weights, shared workspaces and the host cache are separate. The host
+retains all rows for snapshots, cache rewinds and CPU fallback.
+Choose `--kv-cache f16` to halve key and value storage. Half precision
+can change the output.
