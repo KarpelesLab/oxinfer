@@ -169,6 +169,11 @@ fn local_cache_counters_without_gui() {
     assert_eq!(live["total"], 1);
     let row = &live["models"][0];
     assert_eq!(row["id"], "z");
+    assert_eq!(row["device"], "cpu");
+    assert!(row["loaded_at"].is_u64());
+    assert!(row["checkpoint_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(row["prompt_usage"]["inputs"], 1);
+    assert_eq!(row["prompt_usage"]["cached_tokens"], 0);
     assert!(row["stream"]["parts"].as_u64().unwrap() > 0);
     assert!(row["batching"]["prompt_batches"].is_u64());
     assert!(row.get("matching_snapshots").is_none());
@@ -207,6 +212,8 @@ fn local_cache_counters_without_gui() {
     assert_eq!(last["disk"]["entries"], 2);
     assert_eq!(last["models"][0]["matching_snapshots"]["entries"], 1);
     assert!(last["models"][0]["stream"].is_null());
+    assert!(last["models"][0]["prompt_usage"].is_null());
+    assert!(last["models"][0]["checkpoint_bytes"].is_null());
 }
 
 #[test]
@@ -324,6 +331,15 @@ fn permissions_and_inference_follow_the_api() {
     assert_eq!(call("oxinfer_models", json!({"capabilities":["tools","other"]}))["isError"], true);
     let chat = call("oxinfer_chat", json!({"model":"m","prompt":"Hi","max_tokens":2,"temperature":0}));
     assert!(chat["structuredContent"]["choices"][0]["message"].is_object(), "{chat}");
+    let counters = rpc(
+        &api,
+        "tools/call",
+        json!({"name":"oxinfer_cache_status","arguments":{"include_disk":false}}),
+        "boot",
+    );
+    let usage = &counters["result"]["structuredContent"]["models"][0]["prompt_usage"];
+    assert_eq!(usage["inputs"], 1);
+    assert_eq!(usage["tokens"], chat["structuredContent"]["usage"]["prompt_tokens"]);
     let served = find(1024);
     let m = &served["structuredContent"]["models"][0];
     assert_eq!(m["context_length"], 1024, "{served}");

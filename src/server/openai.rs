@@ -1222,6 +1222,9 @@ fn run_chat(api: &Api, req: &ChatRequest, id: &str, emit: Emit, on: Option<OnSta
             })
         })
         .map_err(|e| ApiError::bad(format!("{e:#}")))?;
+        if i == 0 {
+            lease.record_prompt(&reply.stats);
+        }
         let rest = filter.finish();
         let (logprobs, last) = logs.finish(filter.hit);
         if !rest.is_empty() || !last.is_empty() {
@@ -2493,7 +2496,7 @@ impl Completion {
                         .map_err(|e| ApiError::bad(format!("decode the prompt tokens: {e}")).param("prompt"))?
                 }
             };
-            for _ in 0..self.params.n {
+            for choice in 0..self.params.n {
                 let k = out.len();
                 engine.set_sampling(self.params.sampling(&spec, choice_seed(seed, k)));
                 let mut filter = StopFilter::new(&self.params.stop);
@@ -2519,6 +2522,9 @@ impl Completion {
                     }
                 })
                 .map_err(|e| ApiError::bad(format!("{e:#}")).param("prompt"))?;
+                if choice == 0 {
+                    lease.record_prompt(&reply.stats);
+                }
                 let rest = filter.finish();
                 let (logprobs, last) = logs.finish(filter.hit);
                 if !rest.is_empty() || !last.is_empty() {

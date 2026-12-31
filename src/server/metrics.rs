@@ -56,6 +56,16 @@ pub(super) fn response(api: &Api) -> ApiResponse {
         let Some(d) = model.details.filter(|_| model.loaded) else {
             continue;
         };
+        if let Some(bytes) = d.checkpoint_bytes {
+            model_sample("model_checkpoint_bytes", bytes);
+        }
+        if let Some(u) = d.prompt_usage {
+            model_sample("prompt_inputs_total", u.inputs);
+            model_sample("reused_prompt_inputs_total", u.reused_inputs);
+            model_sample("prompt_tokens_total", u.tokens);
+            model_sample("cached_prompt_tokens_total", u.cached_tokens);
+            model_sample("restored_prompt_tokens_total", u.restored_tokens);
+        }
         if let Some(group) = d.group.and_then(|w| w.upgrade()) {
             let st = group.stats();
             model_sample("decode_batches_total", st.batches);
@@ -88,6 +98,9 @@ pub(super) fn response(api: &Api) -> ApiResponse {
                 m.sample("expert_cache_misses_total", &by_phase, traffic.misses);
                 m.sample("expert_read_bytes_total", &by_phase, traffic.bytes_read);
             }
+        }
+        if let Some(u) = d.prompt_usage {
+            m.sample("prompt_restore_seconds_total", &labels, u.restore_secs);
         }
         m.sample("model_load_seconds", &labels, d.load_secs);
     }

@@ -350,6 +350,8 @@ fn add_cache_stats(m: &EntryStatus, row: &mut Value) {
     let group = d.and_then(|d| d.group.as_ref()).and_then(|w| w.upgrade());
     let stream = d.and_then(|d| d.streamer.as_ref()).and_then(|w| w.upgrade());
     let cold = d.and_then(|d| d.cold.as_ref()).and_then(|w| w.upgrade());
+    row["checkpoint_bytes"] = json!(d.and_then(|d| d.checkpoint_bytes));
+    row["prompt_usage"] = json!(d.and_then(|d| d.prompt_usage));
     row["batching"] = group.as_deref().map_or(Value::Null, batching_json);
     row["stream"] = stream.as_deref().map_or(Value::Null, stream_json);
     row["cold_experts"] = cold.as_deref().map_or(Value::Null, cold_experts_json);
@@ -385,7 +387,10 @@ impl CacheReport {
     }
 
     pub fn model(&self, m: &EntryStatus) -> Value {
+        let d = m.details.as_ref();
         let mut row = json!({
+            "device":d.and_then(|d| d.device.as_deref()).map(crate::gpu::device_now),
+            "loaded_at":d.map(|d| d.loaded_at),
             "id":m.spec.id, "kind":m.kind.map(super::Kind::as_str),
             "loaded":m.loaded, "busy":m.busy, "memory":m.bytes, "vram":m.vram,
         });

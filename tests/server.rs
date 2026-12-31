@@ -1446,6 +1446,22 @@ fn raw_cache_across_restarts() {
         let (st, body) = request(s.addr(), "POST", "/v1/completions", &req.to_string());
         assert_eq!(st, 200, "{body}");
         let result = json_of(&body);
+        // Even n=2 counts the first choice only. Reading metrics does not wait for a flush.
+        let (st, metrics) = request(s.addr(), "GET", "/metrics", "");
+        assert_eq!(st, 200, "{metrics}");
+        let cached = result["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap();
+        for (name, count) in [
+            ("prompt_inputs_total", 1),
+            ("reused_prompt_inputs_total", u64::from(cached > 0)),
+            ("prompt_tokens_total", text.len() as u64),
+            ("cached_prompt_tokens_total", cached),
+            ("restored_prompt_tokens_total", cached),
+        ] {
+            assert!(
+                metrics.contains(&format!("oxinfer_{name}{{model=\"chat\"}} {count}\n")),
+                "{metrics}"
+            );
+        }
         // The conversation is stored after the response, on another thread.
         let stored = || {
             std::fs::read_dir(&dir)

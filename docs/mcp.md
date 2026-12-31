@@ -299,6 +299,18 @@ file scans. Compare two readings during the same model load. Counters can
 reset on unload, and a null section means the counters are unavailable.
 
 - `session_cache` reports server-wide usage and budget in bytes.
+- Each chat model has a `device` and `loaded_at` time in Unix seconds.
+  `memory` is the amount charged against the server budget. It can differ
+  from the engine's `checkpoint_bytes`, which includes all GGUF shards.
+  For LookAtMyQuant the engine counts the resident files.
+- `prompt_usage` counts local chat and completion inputs since load.
+  `reused_inputs` includes partial matches. Divide the change in
+  `cached_tokens` by the change in `tokens` to measure the fraction of
+  input tokens reused over an interval with traffic. The server counts
+  each input once, even when the caller asks for several choices.
+  Of those cached tokens, `restored_tokens` counts the ones read from
+  shared prompts or disk snapshots. `restore_secs` measures the time
+  spent restoring them.
 - `batching` includes prompt and decode batches, shared prompt bytes and
   published and restored prompts.
 - `stream` includes expert cache capacity and use, reads, evictions, prefetch

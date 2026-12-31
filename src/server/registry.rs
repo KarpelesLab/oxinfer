@@ -183,6 +183,8 @@ impl Loaded {
             model_type: None,
             quant: None,
             format: None,
+            checkpoint_bytes: None,
+            prompt_usage: None,
             loaded_at: super::now(),
             load_secs,
             group: None,
@@ -203,6 +205,10 @@ impl Loaded {
             d.model_type = Some(i.model_type.clone());
             d.quant = Some(i.quant.as_str().to_string());
             d.format = Some(i.format);
+            d.checkpoint_bytes = Some(i.checkpoint_bytes);
+            if matches!(self, Loaded::Language(Kind::Chat, _)) {
+                d.prompt_usage = Some(PromptUsage::default());
+            }
             d.group = Some(Arc::downgrade(pool.group()));
             d.streamer = e.streamer().map(std::sync::Arc::downgrade);
             d.cold = e.files().lamq().and_then(crate::lamq::Pack::cold_handle);
@@ -228,6 +234,19 @@ impl Loaded {
     }
 }
 
+/// Local chat and completion inputs on one load. Count the first choice
+/// per prompt, like the API's usage totals, including a partially reused input.
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+pub(super) struct PromptUsage {
+    pub inputs: u64,
+    pub reused_inputs: u64,
+    pub tokens: u64,
+    pub cached_tokens: u64,
+    /// Subset restored from a shared prompt or an on-disk snapshot.
+    pub restored_tokens: u64,
+    pub restore_secs: f64,
+}
+
 /// What is known of a loaded model beyond its spec (chat models: from the engine).
 #[derive(Clone, Debug)]
 pub(crate) struct Details {
@@ -238,6 +257,9 @@ pub(crate) struct Details {
     pub model_type: Option<String>,
     pub quant: Option<String>,
     pub format: Option<&'static str>,
+    /// The engine's checkpoint size, separate from the server's memory estimate.
+    pub checkpoint_bytes: Option<u64>,
+    pub(super) prompt_usage: Option<PromptUsage>,
     /// When it was loaded (Unix time) and how long that took.
     pub loaded_at: u64,
     pub load_secs: f64,
@@ -539,6 +561,19 @@ pub(crate) struct ChatLease<'a> {
 }
 
 impl ChatLease<'_> {
+    /// The lease pins this load. Update all counters under the same short
+    /// lock as a status read, once per input, without keeping any prompt data.
+    pub fn record_prompt(&self, stats: &crate::engine::Stats) {
+        if let Some(usage) = lock(&self.entry.details).as_mut().and_then(|d| d.prompt_usage.as_mut()) {
+            usage.inputs += 1;
+            usage.reused_inputs += u64::from(stats.cached_tokens != 0);
+            usage.tokens += stats.prompt_tokens as u64 + stats.cached_tokens as u64;
+            usage.cached_tokens += stats.cached_tokens as u64;
+            usage.restored_tokens += stats.restored_tokens as u64;
+            usage.restore_secs += stats.restore_secs;
+        }
+    }
+
     pub fn context(&self) -> Option<usize> {
         lock(&self.entry.caps).as_ref().and_then(|c| c.context)
     }

@@ -2287,6 +2287,23 @@ separate model source field.
   `decode_rows_total`, `stream_read_bytes_total` and
   `stream_stalls_total`, appear for the corresponding loaded models.
   Model counters reset on reload.
+- For language models, `model_checkpoint_bytes` is the size reported by
+  the engine, including every GGUF shard or the resident files in a
+  LookAtMyQuant pack. `model_memory_bytes` is the amount charged against
+  the budget, which can be overridden with `memory_gb`.
+- Chat models count local inputs in `prompt_inputs_total` and those with
+  any reuse in `reused_prompt_inputs_total`. The counters include each
+  prompt in a batch once, using the first choice when `n` is greater than
+  one. Use the following query for the fraction of input tokens reused
+  per model over five minutes with traffic. This includes reuse from a
+  live session, a shared prompt or a disk snapshot.
+  `restored_prompt_tokens_total` counts the subset restored from shared
+  prompts or disk. `prompt_restore_seconds_total` measures that work.
+
+  ```promql
+  rate(oxinfer_cached_prompt_tokens_total[5m]) / rate(oxinfer_prompt_tokens_total[5m])
+  ```
+
 - Split LookAtMyQuant packs expose host and device cache bytes, slot
   counts and expert traffic by `phase` (`prompt`, `decode`, `prefetch`,
   `preload`). For example, this query gives bytes per second read for

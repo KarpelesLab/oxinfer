@@ -27,7 +27,7 @@ pub(super) fn tools(ctx: &Context<'_>) -> Vec<Value> {
     vec![
         tool(
             "oxinfer_cache_status",
-            r#"Read local session memory, prompt sharing, batching and streamed expert cache hits, misses and stalls. Disk totals cover all local prompt directories. Matching snapshots can overlap between aliases. For live counters only try {"loaded":true,"include_disk":false}. No loads or cache changes."#,
+            r#"Read local session memory, checkpoint size, prompt reuse, batching and streamed expert cache hits, misses and stalls. Compare prompt_usage.cached_tokens with tokens during one load. Memory is the server budget estimate. Disk totals cover all local prompt directories. Matching snapshots can overlap between aliases. For live counters only try {"loaded":true,"include_disk":false}. No loads or cache changes."#,
             json!({
                 "model":text("Exact local model ID."),
                 "loaded":{"type":"boolean","description":"Filter by local residency."},
