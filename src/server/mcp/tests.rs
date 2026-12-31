@@ -95,6 +95,25 @@ fn discover_and_modern_metadata() {
     let discover = send(&api, &r, 200);
     assert_eq!(discover["result"]["supportedVersions"][0], MODERN);
     assert_eq!(discover["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"], "oxinfer");
+    for method in [
+        "server/discover",
+        "tools/list",
+        "resources/list",
+        "resources/templates/list",
+        "resources/read",
+    ] {
+        let mut params = json!({"_meta":meta});
+        if method == "resources/read" {
+            params["uri"] = json!(GUIDE);
+        }
+        let mut r = request(method, params, "");
+        r.mcp_method = Some(method.into());
+        r.mcp_version = Some(MODERN.into());
+        r.mcp_name = (method == "resources/read").then(|| GUIDE.into());
+        let v = send(&api, &r, 200);
+        assert_eq!(v["result"]["cacheScope"], "private", "{method}");
+        assert_eq!(v["result"]["ttlMs"], 0, "{method}");
+    }
     r.mcp_version = Some("bad".into());
     assert_eq!(send(&api, &r, 400)["error"]["code"], -32022);
     let mut r = request("tools/call", json!({"_meta":meta,"name":"oxinfer_system"}), "");

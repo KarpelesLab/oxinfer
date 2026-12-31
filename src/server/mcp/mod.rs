@@ -308,6 +308,15 @@ pub(super) fn route(api: &Arc<Api>, req: &ApiRequest, access: Access) -> ApiResu
         _ => return Ok(error(if current { 404 } else { 200 }, id, -32601, "Method not found")),
     };
     if current || method == "server/discover" {
+        // Modern discovery results require explicit cache information. The
+        // caller's permissions can change between two requests to this URL.
+        if matches!(
+            method,
+            "server/discover" | "tools/list" | "resources/list" | "resources/templates/list" | "resources/read"
+        ) {
+            result["cacheScope"] = json!("private");
+            result["ttlMs"] = json!(0);
+        }
         result["resultType"] = json!("complete");
         result["_meta"]["io.modelcontextprotocol/serverInfo"] = info;
     }
