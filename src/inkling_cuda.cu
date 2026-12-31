@@ -4052,6 +4052,95 @@ extern "C" __global__ void __launch_bounds__(256)
     mvq3t_body<K_Q8_0, true, 2>(w0, w1, w2, xq + j * n_in, xd + j * (n_in / 32), y0 + j * ys0, y1 + j * ys1,
                                 n2 ? y2 + j * ys2 : y2, n_in, n0, n1, n2, ys0, ys1, ys2, min(2u, nt - 2 * blockIdx.y), np, qs, ds);
 }
+// Q8_0 over three int8 planes, 16 output rows and up to eight tokens.
+// Each MMA gives the exact integer dots of one block of 32 inputs. Do
+// the scaling, plane sums and reductions in mvqt_body's order, so every
+// token gets the bits of its own one-token launch.
+__device__ __forceinline__ void q8_mma(const W& w, const u8* xq, const float2* xd, float* y, u32 n_in, u32 n_out, u32 ys,
+                                        u32 mode, u32 bx, u64 qs, u64 ds, u32 nt) {
+    constexpr u32 RB = 32 * 34;
+    __shared__ __align__(16) u8 sm[16 * RB];
+    u32 tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, q = lane & 3;
+    u32 row = bx * 16, nb = n_in / 32;
+    // This warp takes the one-row kernel's lanes warp + 8 j. Each
+    // thread gets four cells (rows g and g + 8, tokens 2 q and 2 q + 1).
+    float a[4][4] = {};
+    for (u32 c = 0; c < nb; c += 32) {
+#pragma unroll
+        for (u32 i = tid; i < 16 * RB / 16; i += 256) {
+            u32 r = min(row + i / (RB / 16), n_out - 1);
+            const u8* src = w.q + (u64)r * w.rb + c * 34 + 16 * (i % (RB / 16));
+            u32 dst = (u32)__cvta_generic_to_shared(sm + 16 * i);
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(src) : "memory");
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            u32 b = warp + j * 8;
+            const u8* r0 = sm + g * RB + b * 34;
+            const u8* r1 = r0 + 8 * RB;
+            float d0 = h2f(*(const u16*)r0), d1 = h2f(*(const u16*)r1);
+            u32 u0 = rd32h(r0 + 2 + q * 4), u1 = rd32h(r1 + 2 + q * 4);
+            u32 u2 = rd32h(r0 + 18 + q * 4), u3 = rd32h(r1 + 18 + q * 4);
+            float s[4] = {};
+#pragma unroll
+            for (int pl = 0; pl < MQ_PLANES; pl++) {
+                // The last token fills any unused columns of the MMA.
+                const u8* v = xq + (u64)pl * qs + (u64)min(g, nt - 1) * n_in + (c + b) * 32;
+                u32 z0 = *(const u32*)(v + q * 4), z1 = *(const u32*)(v + 16 + q * 4);
+                int z[4];
+                asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
+                             : "=r"(z[0]), "=r"(z[1]), "=r"(z[2]), "=r"(z[3])
+                             : "r"(u0), "r"(u1), "r"(u2), "r"(u3), "r"(z0), "r"(z1), "r"(0));
+#pragma unroll
+                for (int k = 0; k < 4; k++) {
+                    u32 t = min(2 * q + (k & 1), nt - 1);
+                    float f = xd[(u64)pl * ds + (u64)t * nb + c + b].x;
+                    s[k] = __fadd_rn(s[k], __fmul_rn(__fmul_rn(f, k < 2 ? d0 : d1), (float)z[k]));
+                }
+            }
+#pragma unroll
+            for (int k = 0; k < 4; k++) a[j][k] = __fadd_rn(a[j][k], s[k]);
+        }
+        __syncthreads();
+    }
+    // The butterfly's first two stages (16, 8) within each thread,
+    // then 4, 2, 1 on the eight warps' partials for one row and token.
+    float* part = (float*)sm;
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+        float s = (a[0][k] + a[2][k]) + (a[1][k] + a[3][k]);
+        part[(warp * 16 + g + 8 * (k >> 1)) * 8 + 2 * q + (k & 1)] = s;
+    }
+    __syncthreads();
+    if (tid >= 128 || tid % 8 >= nt || row + tid / 8 >= n_out) return;
+    float e[8];
+#pragma unroll
+    for (int i = 0; i < 8; i++) e[i] = part[i * 128 + tid];
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1)
+#pragma unroll
+        for (int i = 0; i < o; i++) e[i] += e[i + o];
+    float* out = y + (u64)(tid % 8) * ys + row + tid / 8;
+    *out = mode ? __fadd_rn(*out, __fmul_rn(e[0], w.f)) : e[0] * w.f;
+}
+extern "C" __global__ void __launch_bounds__(256)
+    mvqsm_8(W w, const u8* xq, const float2* xd, float* y, u32 n_in, u32 n_out, u32 ys, u32 mode, u32 np, u64 qs, u64 ds, u32 nt) {
+    q8_mma(w, xq, xd, y, n_in, n_out, ys, mode, blockIdx.x, qs, ds, nt);
+}
+extern "C" __global__ void __launch_bounds__(256)
+    mvq3sm_8(W w0, W w1, W w2, const u8* xq, const float2* xd, float* y0, float* y1, float* y2, u32 n_in, u32 n0, u32 n1, u32 n2,
+             u32 ys0, u32 ys1, u32 ys2, u32 np, u64 qs, u64 ds, u32 nt) {
+    u32 b0 = (n0 + 15) / 16, b1 = (n1 + 15) / 16, b = blockIdx.x;
+    if (b < b0)
+        q8_mma(w0, xq, xd, y0, n_in, n0, ys0, 0, b, qs, ds, nt);
+    else if (b < b0 + b1)
+        q8_mma(w1, xq, xd, y1, n_in, n1, ys1, 0, b - b0, qs, ds, nt);
+    else
+        q8_mma(w2, xq, xd, y2, n_in, n2, ys2, 0, b - b0 - b1, qs, ds, nt);
+}
 #endif
 // Up to three matvecs over one x in one launch (`mvq3_K`: the q / k / v of a layer, one format):
 // the grid's blocks are the three's `mvq_K` blocks in turn (n2 0: two), each block's sums its own

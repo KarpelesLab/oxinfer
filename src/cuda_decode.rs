@@ -8654,7 +8654,7 @@ impl CudaPlan<'_> {
                         {
                             (k.mvq3s2, blocks_t, nt.div_ceil(2), k.mv_threads)
                         } else {
-                            let (f3, rb, th) = k.mvqst_pick(nt, true);
+                            let (f3, rb, th) = k.mvqst_pick(nt, np, n_in, &w);
                             (f3, n.iter().map(|&m| m.div_ceil(rb)).sum(), 1, th)
                         };
                         be.launch(
@@ -9155,7 +9155,7 @@ impl CudaPlan<'_> {
                                 // grid row per token and sweeps of up to MVQT.
                                 (k.mvqs_short, 128 / (n_in / 32), 128)
                             } else if sweep {
-                                k.mvqst_pick(nt, false)
+                                k.mvqst_pick(nt, np, n_in, std::slice::from_ref(&w))
                             } else {
                                 (f1, rows, k.mv_threads)
                             };

@@ -151,3 +151,40 @@ Across four runs per build (two with four repeats, two with five),
 the 2048-token medians ranged from 836.4 to 847.3 before and 812.4
 to 857.0 after. Both models retained their earlier `pf_check` traces.
 The kernel test checks the raw outputs and final state bit for bit.
+
+## Q8_0 tensor-core sweeps
+
+On GB10, one block can read 16 Q8_0 weight rows for up to eight
+tokens. Each integer matrix multiply handles the 32 values of one
+quantization block. The kernel applies each scale separately and sums
+the three planes and the blocks in the same order as a one-token
+step. This applies to single and joined projections with 16-byte
+aligned weights and input widths from 1024 through 8192 in multiples
+of 1024. The smaller groups above still handle narrow projections.
+The default threshold is six tokens. `OXINFER_CUDA_PLANES_MMA=0`
+keeps the earlier dot products for these and NVFP4 sweeps.
+
+Qwen4-35B-A3B UD-Q4_K_M aggregate tokens/s in two rounds run in
+opposite orders, with 40 timed steps at 137 prompt tokens and 48
+at 2100. The earlier build includes the batched QSA kernels.
+
+| Prompt tokens | Sessions | Integer dot products | Tensor cores |
+|---:|---:|---:|---:|
+| 137 | 4 | 130.8 / 133.0 | 132.8 / 132.9 |
+| 137 | 6 | 160.8 / 160.3 | 172.2 / 172.0 |
+| 137 | 7 | 169.6 / 168.9 | 185.7 / 185.1 |
+| 137 | 8 | 175.9 / 176.1 | 196.5 / 196.9 |
+| 137 | 12 | 156.2 / 160.0 | 170.9 / 171.7 |
+| 137 | 16 | 169.6 / 172.2 | 192.5 / 192.3 |
+| 2100 | 6 | 146.8 / 146.9 | 150.8 / 155.8 |
+| 2100 | 8 | 160.6 / 161.5 | 176.8 / 178.8 |
+
+```sh
+target/ci/examples/rows_bench "$MODEL" 40 4,5,6,7,8,12,16
+ROWS_CHECK=1 OXINFER_ROWS_CORPUS=tools/bench/corpus.txt \
+    target/ci/examples/rows_bench "$MODEL" 12 4,5,6,7,8,9,15,16
+ROWS_CHECK=1 OXINFER_ROWS_CTX=2046 target/ci/examples/rows_bench "$MODEL" 10 6,8
+```
+
+All 980 corpus tokens and 168 tokens across the QSA threshold
+matched one-token steps with zero logit difference and zero KL.
