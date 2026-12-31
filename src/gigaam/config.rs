@@ -237,6 +237,48 @@ pub fn cdn_tokenizer(name: &str) -> bool {
     name == "v1_rnnt" || name.contains("e2e")
 }
 
+/// Exact source names only. A CDN key is never an arbitrary path or repository.
+pub(crate) fn cdn_name(source: &str) -> Option<&str> {
+    source.strip_prefix("gigaam:").filter(|n| CDN_MODELS.contains(n))
+}
+
+/// The VAD is a helper, not an inference checkpoint.
+pub(crate) fn cdn_kind(name: &str) -> Option<super::Kind> {
+    match name {
+        "vad" => None,
+        "emo" => Some(super::Kind::Emo),
+        _ if !CDN_MODELS.contains(&name) => None,
+        _ if name.ends_with("_ssl") => Some(super::Kind::Ssl),
+        _ => Some(super::Kind::Asr),
+    }
+}
+
+fn cdn_tokenizers(name: &str) -> Vec<String> {
+    let mut toks = Vec::new();
+    if cdn_tokenizer(name) {
+        toks.push(format!("{name}_tokenizer.model"));
+    }
+    if name == "v4_rnnt" || name == "multilingual_v2_rnnt" {
+        toks.push(format!("{name}_raw_tokenizer.model"));
+        toks.push(format!("{name}_e2e_tokenizer.model"));
+    }
+    toks
+}
+
+/// The final files a successful CDN fetch writes. The config must point
+/// at this exact checkpoint and all tokenizers must be present.
+pub(crate) fn cdn_ready(dir: &Path, name: &str) -> bool {
+    let present = |file: &str| dir.join(file).metadata().is_ok_and(|m| m.is_file() && m.len() != 0);
+    let ckpt = format!("{name}.ckpt");
+    cdn_kind(name).is_some()
+        && present(&ckpt)
+        && cdn_tokenizers(name).iter().all(|t| present(t))
+        && crate::fsx::read(&dir.join("config.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .is_some_and(|v| v["model_type"] == super::MODEL_TYPE && v["model_name"] == name && v["checkpoint"] == ckpt)
+}
+
 /// Fetches CDN checkpoint `name` (and its tokenizer) into `<cache>/gigaam--<name>/` with a
 /// `config.json` pointing at it, and returns the folder. The v4 and multilingual v2 dual-head
 /// models' two tokenizers come along too.
@@ -258,15 +300,7 @@ pub fn fetch_cdn(name: &str, cache_dir: Option<&Path>) -> Result<PathBuf> {
         Some(md5) => crate::hf::fetch_url_md5(&label, &dir, &ckpt, &url, md5)?,
         None => crate::hf::fetch_url(&label, &dir, &ckpt, &url)?,
     };
-    let mut toks = Vec::new();
-    if cdn_tokenizer(name) {
-        toks.push(format!("{name}_tokenizer.model"));
-    }
-    if name == "v4_rnnt" || name == "multilingual_v2_rnnt" {
-        toks.push(format!("{name}_raw_tokenizer.model"));
-        toks.push(format!("{name}_e2e_tokenizer.model"));
-    }
-    for t in toks {
+    for t in cdn_tokenizers(name) {
         crate::hf::fetch_url(&format!("gigaam:{name}"), &dir, &t, &format!("{CDN}/{t}"))?;
     }
     let cj = dir.join("config.json");

@@ -54,7 +54,7 @@ pub const LAST_USED_FILE: &str = ".oxinfer-last-used";
 pub struct Entry {
     /// The folder name (`Qwen--Qwen3.5-0.8B`).
     pub name: String,
-    /// The repo id it holds (`Qwen/Qwen3.5-0.8B`), for folders named `org--name`.
+    /// The repo id it holds (`Qwen/Qwen3.5-0.8B`) or the native CDN ID (`gigaam:v3_ssl`).
     pub repo: Option<String>,
     pub path: PathBuf,
     /// Bytes of its files (symbolic links not followed).
@@ -390,15 +390,23 @@ pub fn entry_at(path: &Path) -> Result<Entry> {
         .ok()
         .and_then(|s| s.trim().parse().ok())
         .or_else(|| secs(std::fs::metadata(path.join(LAST_USED_FILE)).and_then(|m| m.modified())));
-    let repo = name
-        .split_once("--")
-        .filter(|(o, n)| !o.is_empty() && !n.is_empty() && !n.contains("--"))
-        .map(|(o, n)| format!("{o}/{n}"));
+    // GigaAM's CDN is not a Hugging Face repository. Its cache writer
+    // stores the source as gigaam--NAME, including the original .ckpt.
+    let cdn = name.strip_prefix("gigaam--").filter(|n| {
+        crate::gigaam::config::CDN_MODELS.contains(n) && (path.join(format!("{n}.ckpt")).is_file() || crate::gigaam::is_gigaam(path))
+    });
+    let repo = cdn.map(|n| format!("gigaam:{n}")).or_else(|| {
+        name.split_once("--")
+            .filter(|(o, n)| !o.is_empty() && !n.is_empty() && !n.contains("--"))
+            .map(|(o, n)| format!("{o}/{n}"))
+    });
     let component = component(repo.as_deref().unwrap_or(&name));
     Ok(Entry {
         component,
         usable: if component.is_some() {
             false
+        } else if let Some(n) = cdn {
+            crate::gigaam::config::cdn_ready(path, n)
         } else if let Some(pipeline) = repo.as_deref().and_then(qwen21_pipeline) {
             pipeline.ready(path)
         } else {
@@ -449,6 +457,9 @@ pub fn file_spec(spec: &str) -> Option<(String, String)> {
 /// (`org/name`, `org/name:QUANT`): refused unless it is one plain path component.
 pub fn folder_name(name: &str) -> Result<String> {
     let name = name.trim();
+    if let Some(n) = crate::gigaam::config::cdn_name(name) {
+        return Ok(format!("gigaam--{n}"));
+    }
     let name = match name.split_once(':') {
         // org/name:QUANT names the repo's folder.
         Some((repo, _)) if repo.split('/').count() == 2 => repo,

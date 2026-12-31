@@ -502,6 +502,10 @@ fn models(ctx: &Context<'_>, args: &Value) -> Result {
                 if crate::model_cache::folder_of(source, cache).is_some_and(|dir| pipeline.ready(&dir)) {
                     return true;
                 }
+            } else if let Some(name) = crate::gigaam::config::cdn_name(source) {
+                if crate::model_cache::folder_of(source, cache).is_some_and(|dir| crate::gigaam::config::cdn_ready(&dir, name)) {
+                    return true;
+                }
             } else if let Some((repo, quant)) = source.split_once(':')
                 && !repo.contains("..")
                 && let Some((_, bytes)) = files.find(repo, quant, cache)

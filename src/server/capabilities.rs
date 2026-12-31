@@ -3,6 +3,7 @@
 
 use super::{Api, Kind};
 use crate::advisor::{self, Cap, Cap::*};
+use crate::gigaam::config::{cdn_kind, cdn_name};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -13,20 +14,6 @@ type Caps = &'static [Cap];
 pub(super) struct Tasks {
     pub kind: Kind,
     pub caps: Caps,
-}
-
-fn gigaam(kind: crate::gigaam::Kind) -> Caps {
-    match kind {
-        crate::gigaam::Kind::Asr => advisor::GIGAAM_ASR,
-        crate::gigaam::Kind::Emo => &[AudioInput, Embeddings, EmotionRecognition],
-        crate::gigaam::Kind::Ssl => &[AudioInput, Embeddings],
-    }
-}
-
-pub(super) fn cdn_name(source: &str) -> Option<&str> {
-    source
-        .strip_prefix("gigaam:")
-        .filter(|n| crate::gigaam::config::CDN_MODELS.contains(n))
 }
 
 fn whisper_translation(path: &Path) -> bool {
@@ -67,7 +54,7 @@ impl Tasks {
         let kind = kind.or_else(|| {
             if clef() {
                 Some(Kind::Chat)
-            } else if cdn_name(source).is_some_and(|name| name != "vad") {
+            } else if cdn_name(source).and_then(cdn_kind).is_some() {
                 Some(Kind::Transcription)
             } else {
                 match known()?.kind {
@@ -89,14 +76,9 @@ impl Tasks {
                 Kind::Rerank => &[Rerank],
                 Kind::Transcription => {
                     if let Some(p) = path.filter(|p| crate::gguf::is_gguf(p) || crate::gigaam::is_gigaam(p)) {
-                        gigaam(crate::gigaam::peek_kind(p).ok()?)
+                        advisor::gigaam_caps(crate::gigaam::peek_kind(p).ok()?)
                     } else if let Some(name) = cdn_name(source) {
-                        match name {
-                            "emo" => gigaam(crate::gigaam::Kind::Emo),
-                            "vad" => return None,
-                            _ if name.ends_with("_ssl") => gigaam(crate::gigaam::Kind::Ssl),
-                            _ => gigaam(crate::gigaam::Kind::Asr),
-                        }
+                        advisor::gigaam_caps(cdn_kind(name)?)
                     } else if let Some(m) = known().filter(|m| m.kind == advisor::Kind::Speech) {
                         m.caps
                     } else {
@@ -125,7 +107,7 @@ impl Tasks {
 
     pub fn transcriber(source: &str, t: &crate::whisper::Transcriber) -> Self {
         let caps = if let Some(g) = t.gigaam() {
-            gigaam(g.model.kind)
+            advisor::gigaam_caps(g.model.kind)
         } else {
             // A turbo or distilled checkpoint can still have the translate token.
             let whisper = t.info().family == "whisper"

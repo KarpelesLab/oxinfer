@@ -69,6 +69,13 @@ const COMPONENTS: &[(&str, Component)] = &[
 pub(crate) fn component(source: &str) -> Option<&'static Component> {
     let source = source.trim_end_matches(['/', '\\']);
     let leaf = source.rsplit(['/', '\\']).next()?;
+    if source == "gigaam:vad" || leaf == "gigaam--vad" {
+        return Some(&Component {
+            role: "GigaAM voice activity detector",
+            parent: "ai-sage/GigaAM-v4",
+            usage: "Splits long recordings into speech segments. GigaAM ASR loads its own copy from ai-sage/GigaAM-v4.",
+        });
+    }
     let local = leaf == source || std::path::Path::new(source).is_absolute() || source.starts_with("./") || source.starts_with("../");
     COMPONENTS.iter().find_map(|&(repo, ref c)| {
         let (owner, name) = repo.split_once('/')?;

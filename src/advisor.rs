@@ -437,7 +437,15 @@ const QWEN4: &[Cap] = &[Text, ImageInput, Thinking, Tools];
 const AGENT: &[Cap] = &[Text, Thinking, Tools];
 const EMBED: &[Cap] = &[Embeddings, Rerank];
 const STT: &[Cap] = &[AudioInput, SpeechToText, Translation];
-pub(crate) const GIGAAM_ASR: &[Cap] = &[AudioInput, Embeddings, SpeechToText];
+const GIGAAM_ASR: &[Cap] = gigaam_caps(crate::gigaam::Kind::Asr);
+
+pub(crate) const fn gigaam_caps(kind: crate::gigaam::Kind) -> &'static [Cap] {
+    match kind {
+        crate::gigaam::Kind::Asr => &[AudioInput, Embeddings, SpeechToText],
+        crate::gigaam::Kind::Emo => &[AudioInput, Embeddings, EmotionRecognition],
+        crate::gigaam::Kind::Ssl => &[AudioInput, Embeddings],
+    }
+}
 const EDIT: &[Cap] = &[ImageEdit];
 const JANUS: &[Cap] = &[TextToImage, ImageInput, Text];
 const PARAMS: &str = "bytes per token and layers from the parameter count";
@@ -4384,7 +4392,14 @@ mod tests {
         assert!(table.contains("CAN") && table.contains("text, image-input, video-input, thinking, tools"));
         for c in Cap::ALL {
             assert_eq!(Cap::parse(c.as_str()), Some(c));
-            assert!(CATALOG.iter().any(|m| m.can(c)), "{c:?} is used");
+            // The emotion classifier is published as a direct CDN checkpoint.
+            let cdn = crate::gigaam::config::CDN_MODELS
+                .iter()
+                .filter_map(|name| crate::gigaam::config::cdn_kind(name));
+            assert!(
+                CATALOG.iter().any(|m| m.can(c)) || cdn.map(gigaam_caps).any(|caps| caps.contains(&c)),
+                "{c:?} is used"
+            );
         }
         assert_eq!(j["hardware"]["gpu"], serde_json::Value::Null);
         assert_eq!(cache_folder("org/name:Q4_K_M"), "org--name");

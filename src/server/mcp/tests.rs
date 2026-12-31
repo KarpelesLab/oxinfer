@@ -757,3 +757,73 @@ fn uncached_alias_operations_need_no_load_or_download() {
     assert_eq!(row("voice")["capabilities"], json!(["text-to-speech"]));
     assert!(models.iter().all(|m| m["cached"] == false && m["loaded"] == false));
 }
+
+#[test]
+fn cdn_ids_are_cache_only_and_require_their_actual_files() {
+    let dir = TestDir::new("mcp-gigaam-cdn");
+    let folder = |name: &str| dir.join(format!("cache/gigaam--{name}"));
+    for name in ["v3_ssl", "v4_rnnt", "emo", "vad"] {
+        let d = folder(name);
+        std::fs::create_dir_all(&d).unwrap();
+        let ckpt = format!("{name}.ckpt");
+        std::fs::write(d.join(&ckpt), b"fixture").unwrap();
+        std::fs::write(
+            d.join("config.json"),
+            json!({"model_type":"gigaam", "model_name":name,"checkpoint":ckpt}).to_string(),
+        )
+        .unwrap();
+    }
+    let dual = folder("v4_rnnt");
+    std::fs::write(dual.join("v4_rnnt_raw_tokenizer.model"), b"raw").unwrap();
+    assert!(!crate::model_cache::entry_at(&dual).unwrap().usable);
+    std::fs::write(dual.join("v4_rnnt_e2e_tokenizer.model"), b"e2e").unwrap();
+    let entry = crate::model_cache::entry_at(&dual).unwrap();
+    assert_eq!(entry.specs(), ["gigaam:v4_rnnt"]);
+    assert_eq!(crate::model_cache::folder_name("gigaam:v4_rnnt").unwrap(), entry.name);
+    let vad = crate::model_cache::entry_at(&folder("vad")).unwrap();
+    assert!(!vad.usable && vad.component.is_some());
+    for bad in ["gigaam:vad", "gigaam:../v3_ssl", "gigaam:other", "gigaam:", "gigaam:v3_ssl/extra"] {
+        assert!(!crate::server::registry::auto_name(bad));
+    }
+
+    let api = server(&dir, "api_key=boot;web=1;auto_models=1;model=mood=gigaam:emo");
+    let user = api.add_key(None, crate::server::KeyRole::User).unwrap();
+    let models = |key: &str, args: Value| {
+        rpc(&api, "tools/call", json!({"name":"oxinfer_models","arguments":args}), key)["result"]["structuredContent"].clone()
+    };
+    for key in ["boot", user.as_str()] {
+        let rows = models(key, json!({"cached":true,"capability":"embeddings"}));
+        let ids = rows["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["gigaam:v3_ssl", "gigaam:v4_rnnt", "mood"], "{rows}");
+        assert!(rows["models"].as_array().unwrap().iter().all(|m| m["usable"] == true));
+        assert_eq!(models(key, json!({"model":"gigaam/v3_ssl"}))["total"], 0);
+    }
+    let mut req = ApiRequest::new("GET", "/api/web/cache", None, vec![]);
+    req.authorization = Some("Bearer boot".into());
+    let cache = send(&api, &req, 200);
+    let entry = cache["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["repo"] == "gigaam:v3_ssl")
+        .unwrap();
+    assert_eq!(entry["specs"], json!(["gigaam:v3_ssl"]));
+    assert_eq!(entry["capabilities"], json!(["audio-input", "embeddings"]));
+
+    // Missing files invalidate an earlier cluster advertisement immediately.
+    std::fs::remove_file(dual.join("v4_rnnt_e2e_tokenizer.model")).unwrap();
+    for key in ["boot", user.as_str()] {
+        assert_eq!(models(key, json!({"model":"gigaam:v4_rnnt","cached":true}))["total"], 0);
+    }
+    for name in ["gigaam:v4_rnnt", "gigaam:emo-not-a-model", "gigaam:v2_ssl"] {
+        api.models.admit(name).unwrap();
+        assert!(api.models.lookup(name).is_none());
+    }
+    api.models.admit("gigaam:v3_ssl").unwrap();
+    assert_eq!(api.models.locally_available("gigaam:v3_ssl"), Some(true));
+}

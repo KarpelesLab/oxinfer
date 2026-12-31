@@ -2,9 +2,10 @@
 //! least-recently-used unloading under the memory budget.
 
 use super::activity;
-use super::capabilities::{Tasks, cdn_name};
+use super::capabilities::Tasks;
 use super::{ApiError, ApiResult, ModelSpec};
 use crate::engine::{Engine, EngineOptions, EnginePool, Message, PoolGuard};
+use crate::gigaam::config::cdn_name;
 use crate::hunyuan_world::{self, Mode as WorldMode};
 use crate::model::Quant;
 use anyhow::{Context, Result, bail};
@@ -894,6 +895,11 @@ impl Registry {
         let gb = |b: u64| b as f64 / 1e9;
         let estimate = estimate(&spec, cache);
         let mem = if local_path(&spec.source, cache).is_none() {
+            // Direct CDN IDs may be admitted from the local cache only. A
+            // missing one cannot be planned as a hub repository or GGUF.
+            if cdn_name(&spec.source).is_some() {
+                return Ok(());
+            }
             #[cfg(not(feature = "hf"))]
             return Ok(());
             #[cfg(feature = "hf")]
@@ -1882,6 +1888,11 @@ impl Registry {
                 for (k, v) in &opts {
                     o.set(k, v)?;
                 }
+                // A build without a hub client can still open a complete CDN folder.
+                #[cfg(not(feature = "hf"))]
+                let cached = cdn_name(src).and_then(|_| self.path_of(spec));
+                #[cfg(not(feature = "hf"))]
+                let src = cached.as_deref().and_then(Path::to_str).unwrap_or(src);
                 Loaded::Transcription(Box::new(crate::whisper::Transcriber::load(src, &o)?))
             }
             Kind::Speech if crate::zonos::is_zonos(Path::new(src)) => {
@@ -2302,8 +2313,11 @@ fn load_video(spec: &ModelSpec, opts: &[(&str, &str)], cache_dir: Option<&Path>)
 }
 
 /// Whether a model name a request gives may be listed on request ([`Registry::admit`]): a repo
-/// id (`org/name`, `org/name:QUANT`) or a preset of the catalog; never a path.
+/// id (`org/name`, `org/name:QUANT`), a cached GigaAM CDN model or a catalog preset.
 pub(crate) fn auto_name(id: &str) -> bool {
+    if cdn_name(id).and_then(crate::gigaam::config::cdn_kind).is_some() {
+        return !Path::new(id).exists();
+    }
     if crate::advisor::preset(id).is_some() {
         return true;
     }
@@ -2574,7 +2588,7 @@ fn local_path(source: &str, cache_dir: Option<&Path>) -> Option<PathBuf> {
     }
     if let Some(name) = cdn_name(source) {
         let dir = crate::model_cache::root(cache_dir).join(format!("gigaam--{name}"));
-        return (dir.join("config.json").is_file() && dir.join(format!("{name}.ckpt")).is_file()).then_some(dir);
+        return crate::gigaam::config::cdn_ready(&dir, name).then_some(dir);
     }
     // One file of a repository (`org/name/path/file`): where a fetch of it puts it.
     if let Some((repo, file)) = crate::model_cache::file_spec(source) {
