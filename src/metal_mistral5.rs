@@ -349,6 +349,9 @@ type Held = (usize, usize, Option<Wrap>);
 
 impl<'a> Builder<'a> {
     pub(crate) fn new(be: &'static MetalBackend) -> Option<Self> {
+        // Check the exact SIMD-group products before choosing the
+        // multi-token matvecs, even if there has been no prompt yet.
+        super::decode::mma_chains(be);
         Some(Builder {
             matrices: Vec::new(),
             be,

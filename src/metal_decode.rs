@@ -115,7 +115,7 @@ fn mvk_variant_with(fmt: MvFmt, n_out: usize, n_in: usize, ks: usize, tt: usize,
 
 /// Whether [`mma_chains`] found the device's f32 SIMD-group multiply-accumulate to be a chain of
 /// fused multiply-adds in k order (and its SIMD-group sum an xor butterfly): the exact matrix
-/// kernels of NVFP4, Q8_0, IQ4_XS, Q4_K, Q6_K and oxinfer Q4 ([`MvkKind::Mma`]) are taken only then, on M3-class
+/// kernels of BF16, NVFP4, Q8_0, IQ4_XS, Q4_K, Q6_K and oxinfer Q4 ([`MvkKind::Mma`]) are taken only then, on M3-class
 /// GPUs (measured there). `OXINFER_MVK_MMA=0`: never (see [`mma_fmt_on`]).
 pub(crate) fn mma_ok() -> bool {
     MMA_CHAINS.get() == Some(&true)
@@ -133,6 +133,10 @@ fn mma_fmt_on(fmt: MvFmt) -> bool {
 /// The token count from which the multi-token matvecs of a format with [`MvkKind::Mma`] of
 /// `n_out` rows ([`MVK_FEW_ROWS`] or more) take it (`OXINFER_MVK_MMA_FROM=n`: n for all).
 /// Measured with `decode_mvk_bench` on an M3 Ultra, us, the exact kernels before / these:
+/// - BF16: four four-term products per chunk. At eight tokens Mistral 5 Nano's
+///   3072 x 4096 takes 63 / 46 us, 1536 x 3072 31 / 24, 3072 x 768 18 / 19.
+///   At seven tokens 4096 x 4096 takes 69 / 63 us and 12288 x 4096 pairs
+///   425 / 320. Keep small projections and shorter steps on vector kernels.
 /// - Q8_0: keep the scale outside each block's dot product. At 2 / 3 / 8 tokens a
 ///   24832 x 2048 matrix took 74 / 112, 147 / 112, 405 / 116 us. Short projections
 ///   can take longer on the matrices, e.g. 2048 x 512 up to 6 tokens. Gate/up pairs
@@ -200,6 +204,11 @@ fn mma_from(fmt: MvFmt, n_out: usize, n_in: usize, pair: bool) -> usize {
             (2048.., 2048.., false) => 7,
             _ => usize::MAX,
         },
+        MvFmt::Bf16 => match (n_out, n_in, pair) {
+            (..1024, _, _) | (_, ..1536, _) => usize::MAX,
+            (_, _, true) | (..=4096, ..=4096, _) => 7,
+            _ => 8,
+        },
         MvFmt::Q4 if pair => 4,
         _ if pair => 3,
         // (In a step these run beside the query projections: NVFP4's 256-row keys and values
@@ -224,7 +233,7 @@ fn mma_from(fmt: MvFmt, n_out: usize, n_in: usize, pair: bool) -> usize {
 
 /// [`MvkKind::Mma`]'s geometry: the lanes' sums in four batches of 8 (`C` 4 in the shader;
 /// fewer registers than 32 or 16 at once: 6656 x 19968 at 8 tokens 261.2 / 231.7 / 220.4 us).
-/// For a single NVFP4 tile without a split, `mvk_mma` subdivides each batch into two groups
+/// For a single NVFP4 or BF16 tile without a split, `mvk_mma` subdivides each batch into two groups
 /// of four for the same reduction tree with fewer live sums.
 const MVK_MMA_GEO: MvkGeo = MvkGeo { g: 1, c: 4 };
 /// [`MvkKind::Mma`] for matrices of fewer rows, whose threadgroups of 8 rows are too few for the
@@ -620,7 +629,9 @@ impl MvkKind {
             MvkKind::PackedH => fmt == MvFmt::Gguf(GgmlType::Q4_K),
             MvkKind::Mma => matches!(
                 fmt,
-                MvFmt::Q4 | MvFmt::Gguf(GgmlType::NVFP4 | GgmlType::Q4_K | GgmlType::Q8_0 | GgmlType::IQ4_XS | GgmlType::Q6_K)
+                MvFmt::Q4
+                    | MvFmt::Bf16
+                    | MvFmt::Gguf(GgmlType::NVFP4 | GgmlType::Q4_K | GgmlType::Q8_0 | GgmlType::IQ4_XS | GgmlType::Q6_K)
             ),
             _ => true,
         }
@@ -803,6 +814,7 @@ impl MvFmt {
     fn instantiate_k(self, nr: usize, ks: usize, tt: usize, kind: MvkKind, g: MvkGeo) -> String {
         // The SIMD-group matrix kernels with a macro of their own (`mvk_mma`).
         let mma = match self {
+            MvFmt::Bf16 => Some("MVK_BFM"),
             MvFmt::Gguf(GgmlType::Q8_0) => Some("MVK_Q80M"),
             MvFmt::Gguf(GgmlType::Q4_K) => Some("MVK_Q4KM"),
             MvFmt::Gguf(GgmlType::Q6_K) => Some("MVK_Q6KM"),
@@ -14036,7 +14048,7 @@ mod tests {
         assert_ne!(matrix(8), matrix(16));
     }
 
-    /// The SIMD-group matrix kernels ([`MvkKind::Mma`]) of NVFP4, Q8_0, IQ4_XS, Q4_K, Q6_K and oxinfer Q4 (with no
+    /// The SIMD-group matrix kernels ([`MvkKind::Mma`]) of BF16, NVFP4, Q8_0, IQ4_XS, Q4_K, Q6_K and oxinfer Q4 (with no
     /// offsets, an offset per block of 32 and one per 256 values, the INT4 folder's) against the
     /// one-token kernel, bit for bit: every mode, 1 to 16 tokens, 1, 2 and 4 SIMD-groups a row
     /// (NVFP4: 4, its only one-token split), Muse Glimmer's row lengths and a last partial
@@ -14060,6 +14072,7 @@ mod tests {
             (MvFmt::Q4, 1),
             (MvFmt::Q4, 8),
             (MvFmt::Gguf(GgmlType::NVFP4), 0),
+            (MvFmt::Bf16, 0),
         ];
         let shapes = [(1029usize, 6656usize), (1027, 19968), (1031, 4096), (263, 6656)];
         const T: usize = 16;
@@ -14067,6 +14080,7 @@ mod tests {
         for &(fmt, gk) in &fmts {
             // Odd numbers of blocks end in a partial group of lanes.
             let tail = match fmt {
+                MvFmt::Bf16 => Some((33, 2064)),
                 MvFmt::Gguf(GgmlType::NVFP4) => Some((33, 2112)),
                 MvFmt::Gguf(GgmlType::Q6_K) => Some((33, 2304)),
                 _ => None,
@@ -14104,6 +14118,7 @@ mod tests {
                     offs: obb.id,
                     offs_off: (obb.offset_bytes + i * ol) as u64,
                     gpr: match fmt {
+                        MvFmt::Bf16 => (2 * n_in) as u32,
                         MvFmt::Gguf(k) => k.row_bytes(n_in) as u32,
                         _ => gpr_aff as u32,
                     },

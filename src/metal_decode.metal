@@ -1772,11 +1772,11 @@ inline void mma_tail(threadgroup float* red, thread const uint* nt, uint t0, boo
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
-// The exact multi-token matvecs of NVFP4, Q8_0, IQ4_XS, Q4_K, Q6_K and oxinfer Q4 (the INT4 folder's affine
+// The exact multi-token matvecs of BF16, NVFP4, Q8_0, IQ4_XS, Q4_K, Q6_K and oxinfer Q4 (the INT4 folder's affine
 // blocks) on SIMD-group matrices (`H` 5, `MvkKind::Mma`; only where an 8x8x8 f32
 // multiply-accumulate is a chain of fused multiply-adds in k order, as on M3-class GPUs, checked
 // on the device before a plan takes it: `MetalBackend::mma_chains`). The one-token kernels'
-// chunk of these formats is 8 float4s of weights (`load`'s values for NVFP4, the dequantized
+// chunk (except BF16, below) is 8 float4s of weights (`load`'s values for NVFP4, the dequantized
 // values of `q4_k_dot` and `q4_dq_dot`) dotted with x's 8 float4s as one chain of fused
 // multiply-adds per component (two chains for IQ4_XS and Q6_K), then `hsum` of the four
 // (`q6_sum` with per-quarter scales for Q6_K). A threadgroup takes 8 rows and the
@@ -1846,6 +1846,22 @@ inline uint mma_xo(MQ4_K f, uint c, uint k) {
     uint kk = c % 8;
     return (c / 8) * 256 + 64 * (kk / 2) + 16 * (kk % 2) + (k < 4 ? 4 * k : 16 + 4 * k);
 }
+// BF16: four float4s per chunk. The two halves of an 8-wide product
+// hold the xy and zw components, respectively. Each lane loads one
+// component pair from each of two consecutive float4s. Keep the
+// two-byte alignment of wdec's packed loads.
+inline void mma_w(MBf w, uint row, uint c, uint fc, thread float4& wl, thread float4& wh) {
+    device const packed_ushort2* p = (device const packed_ushort2*)(w.w + (ulong)row * w.rb + 32 * c) + 2 * (fc % 4) + fc / 4;
+    ushort4 bits = ushort4(ushort2(p[0]), ushort2(p[2]));
+#if defined(__HAVE_BFLOAT__) && __HAVE_BFLOAT__
+    float4 v = float4(as_type<bfloat4>(bits));
+#else
+    float4 v = bf4(packed_ushort4(bits));
+#endif
+    wl = v.xyxy;
+    wh = v.zwzw;
+}
+inline uint mma_xo(MBf, uint c, uint k) { return 16 * c + 4 * (k % 4) + 2 * (k / 4); }
 // Q6_K. A lane owns two adjacent columns in each of four quarters.
 // The two 4-term chains in q6_pair use the same split as IQ4_XS.
 // Each byte of v holds the low nibbles of two quarters. Match them
@@ -1868,6 +1884,7 @@ inline uint mma_xo(MQ6_K, uint c, uint k) {
 }
 template <typename W>
 inline float4 mma_x(W, device const float* x) { return *(device const float4*)x; }
+inline float4 mma_x(MBf, device const float* x) { return (*(device const float2*)x).xyxy; }
 inline float4 mma_x(MQ6_K, device const float* x) { return float4(x[0], x[32], x[64], x[96]); }
 inline float mma_scale(MQ6_K w, uint row, uint c) {
     return float(*(device const half*)(w.w + (ulong)row * w.rb + (c / 8) * 210 + 208));
@@ -1896,16 +1913,18 @@ template <typename W>
 inline float2 mma_dot(float4 wl, float4 wh, float4 xa, float4 xb, uint fr, float4 sc = 0.f) {
 #pragma clang fp contract(off)
     constexpr bool q6 = is_same<W, MQ6_K>::value;
+    constexpr bool bf = is_same<W, MBf>::value;
     float2 m[4];
 #pragma unroll
-    for (uint e = 0; e < 4; e++) {
+    for (uint e = 0; e < (bf ? 2 : 4); e++) {
         simdgroup_float8x8 ma, mb, mc = make_filled_simdgroup_matrix<float, 8, 8>(-0.f);
         ma.thread_elements()[0] = wl[e];
         ma.thread_elements()[1] = wh[e];
-        if (q6 || is_same<W, MIQ4_XS>::value) {
-            // wdot adds two independent four-term chains. Zero the
-            // other four inputs of each matrix product to keep that
-            // order, then add the halves before the horizontal sum.
+        if (bf || q6 || is_same<W, MIQ4_XS>::value) {
+            // Zero the other four inputs of each matrix product to keep
+            // two independent four-term chains. In BF16 these are two
+            // components of the horizontal sum. IQ4_XS and Q6_K add
+            // the chains before reducing across components.
             simdgroup_float8x8 mc1 = mc;
             mb.thread_elements()[0] = fr < 4 ? xa[e] : 0.f;
             mb.thread_elements()[1] = fr < 4 ? xb[e] : 0.f;
@@ -1913,8 +1932,14 @@ inline float2 mma_dot(float4 wl, float4 wh, float4 xa, float4 xb, uint fr, float
             mb.thread_elements()[0] = fr >= 4 ? xa[e] : 0.f;
             mb.thread_elements()[1] = fr >= 4 ? xb[e] : 0.f;
             simdgroup_multiply_accumulate(mc1, ma, mb, mc1);
-            m[e] = float2(mc.thread_elements()[0], mc.thread_elements()[1])
-                 + float2(mc1.thread_elements()[0], mc1.thread_elements()[1]);
+            float2 u(mc.thread_elements()[0], mc.thread_elements()[1]);
+            float2 v(mc1.thread_elements()[0], mc1.thread_elements()[1]);
+            if (bf) {
+                m[e] = u;
+                m[e + 2] = v;
+            } else {
+                m[e] = u + v;
+            }
         } else {
             mb.thread_elements()[0] = xa[e];
             mb.thread_elements()[1] = xb[e];
@@ -1941,15 +1966,16 @@ inline void mvk_mma(W w, W w2, device const float* x, device float* y, device co
     // at a time keep the live sums small. The split kernels keep
     // their original batches so the threadgroup storage still fits.
     constexpr bool nv_pair = is_same<W, NvfW>::value && TT <= 8;
+    constexpr bool bf = is_same<W, MBf>::value;
     constexpr uint NT = TT > 8 ? 2 : 1;
-    constexpr uint LB = nv_pair && SP == 1 && C == 4 ? 4 : 32 / (NT > C ? NT : C);
+    constexpr uint LB = (nv_pair || (bf && NT == 1)) && SP == 1 && C == 4 ? 4 : 32 / (NT > C ? NT : C);
     constexpr uint NB = 32 / LB, NBL = NB / SP;
     static_assert(NB % SP == 0, "SP divides the batches");
     constant MV& p = q.m;
     const bool pair = mvk_pair(p.mode);
     const uint grp = KS * (pair ? 2 : 1), bi = SP > 1 ? sg / grp : 0, mat = (SP > 1 ? sg % grp : sg) / KS, s = sg % KS;
     W wm = mat != 0 ? w2 : w;
-    const uint r0 = tg * 8, nch = p.n_in / 32;
+    const uint r0 = tg * 8, nch = p.n_in / (bf ? 16 : 32);
     // The lane's elements of an 8x8 matrix: (fr, fc) and (fr, fc + 1).
     const uint fr = 4 * (lane / 16) + (lane % 8) / 2, fc = 4 * ((lane / 8) % 2) + 2 * (lane % 2);
     const uint row = min(r0 + fr, p.n_out - 1);
@@ -2068,6 +2094,7 @@ MVK_SIG(NAME) { threadgroup float redm[(TT > 8 ? 4 : 2) * KS * 64]; threadgroup 
     constant MV& p = q.m; IQ4_TABLE \
     MIQ4_XS f = { wb + p.w_off, p.gpr, kvt }; MIQ4_XS f2 = { wb2 + p.w2_off, p.gpr, kvt }; \
     mvk_mma<MIQ4_XS, KS, TT, C, G>(f, f2, x, y, gate, q, tg, sg, lane, redm, xsm); }
+#define MVK_BFM(NAME, KS, TT, G, C) MVK_GGUF_M(MBf, NAME, KS, TT, G, C)
 #define MVK_Q80M(NAME, KS, TT, G, C) MVK_GGUF_M(MQ8_0, NAME, KS, TT, G, C)
 #define MVK_Q6KM(NAME, KS, TT, G, C) MVK_GGUF_M(MQ6_K, NAME, KS, TT, G, C)
 #define MVK_Q4KM(NAME, KS, TT, G, C) MVK_GGUF_M(MQ4_K, NAME, KS, TT, G, C)
