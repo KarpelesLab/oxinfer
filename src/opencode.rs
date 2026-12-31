@@ -60,7 +60,7 @@ pub const PLUGIN_SOURCE: &str = include_str!("opencode/oxinfer-outcomes.js");
 const BACKUPS: usize = 5;
 
 /// Writes are serialized (two requests editing the file at once would lose one's edit).
-static WRITE: Mutex<()> = Mutex::new(());
+pub(crate) static WRITE: Mutex<()> = Mutex::new(());
 
 /// opencode's global configuration directory for this user, whether or not it exists:
 /// `$XDG_CONFIG_HOME/opencode` (an absolute `XDG_CONFIG_HOME`), else `$HOME/.config/opencode`.
@@ -540,7 +540,7 @@ fn backup(target: &Path) -> Result<PathBuf> {
 
 /// Writes `text` to `path` atomically (a temporary file beside it, renamed over it) with the
 /// old file's permissions, after backing the old file up. Returns the backup.
-fn save(path: &Path, exists: bool, text: &str) -> Result<Option<PathBuf>> {
+pub(crate) fn save(path: &Path, exists: bool, text: &str) -> Result<Option<PathBuf>> {
     // A symbolic link (dotfiles): the file it points at is the one replaced.
     let target = if exists {
         std::fs::canonicalize(path).with_context(|| format!("resolve {}", path.display()))?

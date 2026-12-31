@@ -26,6 +26,7 @@
 //! | `POST /api/web/caches/free` | `{"model"}` or `{}`: releases streamed and LookAtMyQuant host expert caches |
 //! | `GET /api/web/update` | this version, the latest release, whether it is newer and can be installed from here |
 //! | `POST /api/web/update` | installs the latest release over this executable and restarts into it ([`allow_self_update`]) |
+//! | `GET/POST /api/web/mcp` | local admins only, lists client settings or installs/removes the loopback MCP server with `{"client","action"}` |
 //! | `GET /api/web/opencode` | opencode's configuration ([`crate::opencode`]): detected, its file, and per chat model whether it has an entry and whether that is up to date |
 //! | `POST /api/web/opencode/add` | `{"model"}`: writes the model's entry (and the `oxinfer` provider) to opencode's configuration |
 //! | `POST /api/web/opencode/remove` | `{"model"}`: removes its entry (and the provider when it has no model left) |
@@ -42,6 +43,7 @@
 //! (`oxinfer web` warns at start). The opencode endpoints also need the request to come from this
 //! machine (a loopback listener or a loopback client): they write to the server user's home.
 
+mod mcp;
 mod opencode;
 mod update;
 
@@ -521,6 +523,7 @@ fn management(api: &Arc<Api>, w: &WebState, req: &ApiRequest, rest: &str) -> Api
         (["downloads", id, "cancel"], _, true, _) | (["downloads", id], _, _, true) => json_ok(cancel_download_here(api, id)?),
         (["update"], true, _, _) => json_ok(update_status(api, w)),
         (["update"], _, true, _) => start_update(api, w),
+        (["mcp"], true, _, _) | (["mcp"], _, true, _) => mcp::route(api, req, access, post),
         (["opencode"], true, _, _) => json_ok(opencode::status(api, w, req)),
         (["opencode", "add"], _, true, _) => opencode::change(api, w, req, &body(req)?, true),
         (["opencode", "remove"], _, true, _) => opencode::change(api, w, req, &body(req)?, false),
