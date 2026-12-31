@@ -6710,6 +6710,13 @@ impl Backend for CudaBackend {
         self.sm == (12, 1) && self.integrated
     }
 
+    fn decode_plan_rows<'s>(&'s self, g: &crate::gpu::decode::Graph, rows: usize) -> Option<Box<dyn crate::gpu::decode::DecodePlan + 's>> {
+        if !self.wide_qwen4_rows() || rows != crate::qwen::QWEN4_ROWS {
+            return None;
+        }
+        Some(Box::new(self.build_plan_rows(g, rows)?))
+    }
+
     /// With the fast plans asked for (`multi_fast`, `OXINFER_CUDA_MULTI_FAST=1`), from two
     /// rows on. Not by default: the exact sweeps read each weight once for a step's rows too
     /// and run faster than the GEMMs on a DGX Spark (Qwen3.8-27B UD-Q4_K_M, 2 / 4 / 8 rows:

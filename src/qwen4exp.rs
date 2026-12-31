@@ -2662,8 +2662,7 @@ impl<'a> QwenModel<'a> {
         if qsa_check() || sess.iter().any(|s| s.exp.is_none() || s.pos + 1 > QSA_GPU_MAX_POS) {
             return None;
         }
-        // Reuse the smallest verification plan that fits these rows.
-        let plan = self.gpu_multi_plan_pub(b, fast)?;
+        let plan = self.gpu_rows_plan(b, fast)?;
         let (h, v, w) = (cfg.hidden_size, cfg.vocab_size, cfg.hc_count * cfg.hidden_size);
         let mut x = vec![0f32; b * h];
         for (j, &tok) in tokens.iter().enumerate() {

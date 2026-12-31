@@ -1,5 +1,5 @@
 //! Exact CUDA sessions share a plan step up to its row limit. Qwen3.5 keeps
-//! eight rows. Qwen4 takes 16 on GB10 and eight on other devices. Check the
+//! eight rows. Qwen4 takes 32 on GB10 and eight on other devices. Check the
 //! number of plan steps at and beyond both limits, including a third group,
 //! and compare each row bit for bit with its own one-token step. This test has
 //! its own binary because the count of row steps belongs to the process.
@@ -32,7 +32,7 @@ fn batches_split_at_the_models_plan_limit() {
     check(&plain, 8);
     let exp = dir.join("qwen4");
     oxinfer::qwen::tiny::write_qwen4(&exp, false).unwrap();
-    check(&exp, if be.wide_qwen4_rows() { 16 } else { 8 });
+    check(&exp, if be.wide_qwen4_rows() { 32 } else { 8 });
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -41,7 +41,11 @@ fn check(dir: &std::path::Path, limit: usize) {
     let files = ModelFiles::open(dir, true).unwrap();
     let cfg = oxinfer::config::QwenConfig::load(dir).unwrap();
     let m = QwenModel::load(cfg, &files, Quant::Q8).unwrap();
-    for n in [8usize, 9, 11, 16, 17, 31, 32, 33] {
+    let mut widths = vec![8usize, 9, 11, 16, 17, 23, 24, 31, 32, 33];
+    if limit == 32 {
+        widths.extend([63, 64, 65]);
+    }
+    for n in widths {
         let mut alone = Vec::new();
         let mut toks: Vec<u32> = Vec::new();
         for i in 0..n {

@@ -411,6 +411,9 @@ pub(crate) fn lora_ffn(ad: &mut crate::lora::LoraAdapter, f: &mut Ffn, p: &str, 
 
 /// Most tokens of a multi-token GPU pass (speculative verification).
 pub const MULTI_TOKENS: usize = 16;
+/// Independent Qwen4 sessions can share a wider exact plan on GB10.
+/// Each session still advances by one token.
+pub(crate) const QWEN4_ROWS: usize = 32;
 
 /// Recurrent state of one Gated DeltaNet layer.
 #[derive(Clone)]
@@ -2976,6 +2979,18 @@ impl<'a> QwenModel<'a> {
         (t <= MULTI_TOKENS).then(|| self.gpu_multi_plan(&[], n, fast))?
     }
 
+    /// Reuse a verification plan up to its token limit. The larger
+    /// plan has one cache and one set of recurrent states per row.
+    pub(crate) fn gpu_rows_plan(&self, rows: usize, fast: bool) -> Option<std::sync::Arc<dyn crate::gpu::decode::DecodePlan>> {
+        if rows <= MULTI_TOKENS {
+            self.gpu_multi_plan_pub(rows, fast)
+        } else if !fast && rows <= QWEN4_ROWS {
+            self.gpu_multi_plan(&[], QWEN4_ROWS, false)
+        } else {
+            None
+        }
+    }
+
     /// The host's layers `0..upto` of a pass over `tokens` on the CPU alone ([`Hybrid`]): the
     /// residual stream entering layer `upto`, `[t, hidden]`. Their keys and values are in the
     /// session's caches; the session's position is left where it was, for the device's layers.
@@ -3767,7 +3782,9 @@ impl<'a> QwenModel<'a> {
             let be = crate::gpu::active()?;
             let t0 = crate::clock::Instant::now();
             let plan = self.gpu_graph_with(None, Some(layers)).and_then(|g| {
-                if fast {
+                if tokens > MULTI_TOKENS {
+                    be.decode_plan_rows(&g, tokens)
+                } else if fast {
                     be.decode_plan_multi_fast(&g, tokens)
                 } else {
                     be.decode_plan_multi(&g, tokens)

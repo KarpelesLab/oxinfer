@@ -180,9 +180,10 @@ impl QwenModel<'_> {
         if self.gpu_decode_on()
             && let Some(be) = crate::gpu::active()
         {
-            // GB10 can read a Q8_0 projection once for 16 independent Qwen4 rows.
+            // On GB10, keep Qwen4's expert and recurrent steps together
+            // even when the dense projections take two 16-row sweeps.
             let wide = b > 8 && self.exp.is_some() && be.wide_qwen4_rows() && !crate::batch::fast_for(b);
-            let width = if wide { MULTI_TOKENS } else { 8 };
+            let width = if wide { QWEN4_ROWS } else { 8 };
             if b <= width
                 && let Some(l) = self.gpu_step_rows(sess, tokens)
             {
@@ -190,9 +191,15 @@ impl QwenModel<'_> {
                 return l;
             }
             if b > 8 {
-                // Split evenly. If the larger plan declined the rows, try
-                // the regular eight-row plan before individual sessions.
-                let limit = if b > width { width } else { 8 };
+                // Split evenly. If a plan declined, try the next smaller
+                // width before falling back to individual sessions.
+                let limit = if b > width {
+                    width
+                } else if b > MULTI_TOKENS {
+                    MULTI_TOKENS
+                } else {
+                    8
+                };
                 let per = b.div_ceil(b.div_ceil(limit));
                 return sess
                     .chunks_mut(per)
@@ -267,7 +274,7 @@ impl QwenModel<'_> {
     /// `OXINFER_BATCH_TRACE=1` says why).
     fn gpu_step_rows(&self, sess: &mut [&mut QwenSession], tokens: &[u32]) -> Option<Vec<Vec<f32>>> {
         let b = tokens.len();
-        let why = if !(2..=MULTI_TOKENS).contains(&b) || (b > 8 && self.exp.is_none()) {
+        let why = if !(2..=QWEN4_ROWS).contains(&b) || (b > 8 && self.exp.is_none()) {
             Some("more rows than a plan's")
         } else if self.stream.is_some() && (self.exp.is_some() || !streamed_rows()) {
             Some("streamed weights")

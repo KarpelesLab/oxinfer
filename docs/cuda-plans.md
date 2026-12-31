@@ -320,7 +320,7 @@ every output of groups of one through eight tokens.
 
 These first tests on GB10 grouped the gate and up projections in
 strips of 64 output rows. The shorter strips below now cover groups
-of six to 16 sessions. Visiting the same rows of all sessions
+of six to 32 sessions. Visiting the same rows of all sessions
 together lets sessions choosing the same expert reuse its weights in
 L2. This applies to Q4_K, Q5_K and IQ4_XS pairs with three input planes,
 2048 inputs and 512 outputs. Each warp computes the same row in the same
@@ -569,9 +569,9 @@ after 137-token corpus prompts also had identical logits to solo steps.
 
 On GB10, Qwen4 can run up to 16 exact decode rows in one verification
 plan. Two groups of eight use the same Q8_0 weights and scales in
-the tensor-core sweeps above. Larger batches split evenly. If the
-larger plan declines a group, the runner retries with groups of at
-most eight. Fast verification retains its earlier grouping.
+the tensor-core sweeps above. The first version split larger batches
+into groups of at most 16, as measured here. A separate plan now
+handles up to 32 independent sessions, described below.
 
 Qwen4-35B-A3B UD-Q4_K_M aggregate tokens/s in two rounds in opposite
 orders, 48 steps after the 137-token corpus prompts above.
@@ -605,6 +605,35 @@ took eight sessions from 188.3 / 190.3 to 192.0 / 191.9 tokens/s
 and 16 sessions from 231.2 / 233.6 to 237.3 / 236.3. All 714 tokens
 checked with the batch size changing from run to run matched solo
 logits.
+
+## Qwen4 groups of 17 to 32 sessions
+
+On GB10, the exact Qwen4 runner can advance up to 32 sessions in
+one plan step. Every session has its own position, attention caches,
+recurrent states and residual streams. Keeping them in one grid
+gives the GPU more work per launch and lets experts reuse weights
+across sessions. Each projection still splits its rows to fit the
+kernel's own tile.
+
+The 32-row plan only accepts independent sessions. Speculative
+verification stays at 16 tokens. Larger batches split into groups
+of at most 32. If a plan declines, the runner retries at 16 and
+then eight rows. Fast batches, other models and other devices keep
+their previous limits.
+
+The CUDA tests compare logits and MTP residuals with one-token
+steps through reordered batches, graph replay and a return to
+solo decoding. A separate test counts plan steps for groups of
+up to 65 sessions. On Qwen4-35B-A3B UD-Q4_K_M the logits matched
+on 3,712 tokens after 137-token corpus prompts at widths 2, 4, 8,
+9 and 16 through 33. They also matched on 1,370 tokens at widths
+34, 48, 63, 64 and 65, on 405 with the sweeps disabled and on
+511 starting at position 2,046 across the QSA threshold.
+
+```sh
+ROWS_CHECK=1 OXINFER_ROWS_CTX=2046 target/ci/examples/rows_bench "$MODEL" 5 17,24,32
+OXINFER_ROWS_CORPUS=tools/bench/corpus.txt target/ci/examples/rows_bench "$MODEL" 48 16,17,20,24,31,32,33
+```
 
 ## Groups of 16 for packed MXFP4
 
@@ -745,7 +774,7 @@ starting at position 2046 matched the solo logits.
 
 ## Shorter strips for Qwen4 routed pairs
 
-On GB10, groups of six to 16 sessions run gate and up projections in
+On GB10, groups of six to 32 sessions run gate and up projections in
 strips of 16 output rows per token. Each warp handles 32 input
 blocks per iteration. For Q5_K, fixing the projection sizes and
 plane count during compilation also helped. Q4_K and IQ4_XS keep

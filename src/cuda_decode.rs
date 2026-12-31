@@ -4179,7 +4179,7 @@ impl CudaBackend {
         if tokens < 2 || PF_EXACT.with(|c| c.get()).unwrap_or_else(crate::gpu::exact) || act_planes(g) > 1 {
             return None;
         }
-        self.build_plan_kind(g, tokens, false, true)
+        self.build_plan_kind(g, tokens, false, true, MAX_TOKENS)
     }
 
     /// [`Self::build_plan_fast`] with every GGUF matmul on the GEMMs, those of the formats with
@@ -4261,12 +4261,18 @@ impl CudaBackend {
     }
 
     fn build_plan_mode(&self, g: &Graph, tokens: usize, pf: bool) -> Option<CudaPlan<'_>> {
-        self.build_plan_kind(g, tokens, pf, false)
+        self.build_plan_kind(g, tokens, pf, false, MAX_TOKENS)
+    }
+
+    /// Independent rows split their matvecs into register-sized sweeps.
+    /// The single-session entry point keeps its original token limit.
+    pub(super) fn build_plan_rows(&self, g: &Graph, rows: usize) -> Option<CudaPlan<'_>> {
+        self.build_plan_kind(g, rows, false, false, crate::qwen::QWEN4_ROWS)
     }
 
     /// `pf`: a prefill plan; `fast_mt`: a fast multi-token plan (never both).
-    fn build_plan_kind(&self, g: &Graph, tokens: usize, pf: bool, fast_mt: bool) -> Option<CudaPlan<'_>> {
-        if !self.bind() || g.params.is_some() || tokens == 0 || (!pf && tokens > MAX_TOKENS) {
+    fn build_plan_kind(&self, g: &Graph, tokens: usize, pf: bool, fast_mt: bool, limit: usize) -> Option<CudaPlan<'_>> {
+        if !self.bind() || g.params.is_some() || tokens == 0 || (!pf && tokens > limit) {
             return None;
         }
         // Streamed weights (the linear layers of units outside the resident set, which carry
@@ -11886,6 +11892,10 @@ impl DecodePlan for CudaPlan<'_> {
     }
 
     fn step(&self, slot: &mut Slot, mut s: Step) -> bool {
+        if self.pf.is_none() && self.tokens > MAX_TOKENS {
+            // A wider plan accepts only independent session rows.
+            return false;
+        }
         // (A card plan's step of fewer tokens than its pieces' grouped GEMMs take: the plan of
         // its experts whole.)
         if let Some(tail) = &self.tail
