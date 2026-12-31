@@ -3183,17 +3183,79 @@ pub(crate) fn run_concurrent_then(
     f: &Fns,
     parts: &[std::ops::Range<usize>],
     encode: impl Fn(&FastEnc, std::ops::Range<usize>),
+    after: impl FnMut(Option<usize>),
+) -> (bool, f64) {
+    let pool = Commands::new(b, f);
+    let parts = parts.iter().map(|r| pool.encode(|e| encode(e, r.clone())));
+    run_encoded_then(&pool, parts, after)
+}
+
+/// An autorelease pool scoped to a pass, including any command buffer
+/// recorded on the CPU while the previous buffer executes.
+pub(super) struct Commands<'a> {
+    b: &'a MetalBackend,
+    f: &'a Fns,
+    pool: *mut std::ffi::c_void,
+}
+
+impl Drop for Commands<'_> {
+    fn drop(&mut self) {
+        // SAFETY: balanced with the push on this thread, including on unwind.
+        unsafe { (self.b.sels.pool_pop)(self.pool) };
+    }
+}
+
+/// A concurrent command buffer, ready to commit while its pool lives.
+pub(super) struct Encoded<'p>(Id, std::marker::PhantomData<&'p ()>);
+
+impl<'a> Commands<'a> {
+    pub(super) fn new(b: &'a MetalBackend, f: &'a Fns) -> Self {
+        let pool = unsafe { (b.sels.pool_push)() };
+        Self { b, f, pool }
+    }
+
+    pub(super) fn encode(&self, encode: impl FnOnce(&FastEnc)) -> Encoded<'_> {
+        let (cb, enc) = begin_enc(self.b, self.f);
+        encode(&FastEnc::new(enc, self.f));
+        unsafe { (self.f.void)(enc, self.f.s_end) };
+        Encoded(cb, std::marker::PhantomData)
+    }
+}
+
+/// The host can panic in an island or while encoding a later segment.
+/// Drain committed work before unwinding releases the pass's arena.
+struct Pending<'a> {
+    f: &'a Fns,
+    buffers: Vec<Id>,
+    waited: usize,
+}
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        for &cb in &self.buffers[self.waited..] {
+            // SAFETY: each committed buffer remains in the caller's pool.
+            unsafe { (self.f.void)(cb, self.f.s_wait) };
+        }
+    }
+}
+
+/// Commit and wait in order. Each part may be encoded lazily, or have
+/// been prepared during the preceding command buffer's execution.
+pub(super) fn run_encoded_then<'p>(
+    pool: &'p Commands<'_>,
+    parts: impl ExactSizeIterator<Item = Encoded<'p>>,
     mut after: impl FnMut(Option<usize>),
 ) -> (bool, f64) {
+    let (b, f) = (pool.b, pool.f);
     unsafe {
         let t0 = Instant::now();
-        let pool = (b.sels.pool_push)();
-        let mut cbs = Vec::with_capacity(parts.len());
-        for r in parts {
-            let cb = (f.msg0)(b.queue, f.s_cb);
-            let enc = (f.enc_type)(cb, f.s_enc_type, 1); // MTLDispatchTypeConcurrent
-            encode(&FastEnc::new(enc, f), r.clone());
-            (f.void)(enc, f.s_end);
+        let mut pending = Pending {
+            f,
+            buffers: Vec::with_capacity(parts.len()),
+            waited: 0,
+        };
+        let cbs = &mut pending.buffers;
+        for Encoded(cb, _) in parts {
             (f.void)(cb, f.s_commit);
             cbs.push(cb);
         }
@@ -3204,6 +3266,7 @@ pub(crate) fn run_concurrent_then(
         let mut ok = true;
         for (j, &cb) in cbs.iter().enumerate() {
             (f.void)(cb, f.s_wait);
+            pending.waited = j + 1;
             let st = match fail_injected() {
                 true => 5, // MTLCommandBufferStatusError
                 false => (f.status)(cb, f.s_status),
@@ -3260,7 +3323,6 @@ pub(crate) fn run_concurrent_then(
                 (now - time(*cbs.last().unwrap(), b.o.sel(c"GPUEndTime"))) * 1e6,
             );
         }
-        (b.sels.pool_pop)(pool);
         (ok, g)
     }
 }

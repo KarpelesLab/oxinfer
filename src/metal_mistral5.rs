@@ -9,8 +9,8 @@
 //! where the file stores them (`metal_mistral5.metal`). What the host keeps (a recurrent
 //! block's convolution and recurrence, an attention block's indexer and attention over the
 //! session's cache, the experts of a checkpoint streamed from storage) is a [`Op::Host`] or an
-//! [`Op::Fork`]: the command buffer encoded so far is committed and waited for, the host
-//! computes from the arena into the arena, and encoding goes on.
+//! [`Op::Fork`]: the host computes from the arena into the arena. The next command buffer
+//! can be encoded while the GPU is busy, but only committed once its inputs are ready.
 //!
 //! A pass has up to [`RMAX`] rows (the tokens of a short pass, or one token of each of several
 //! sessions). Every row is computed from its own input alone: the matvecs of several rows are
@@ -18,7 +18,7 @@
 //! `decode_mvk_matches_single_token`), and the kernels of this family take a row per
 //! threadgroup or per grid row. So a row of a pass has the bits of its own one-token step.
 
-use super::decode::{FastEnc, Fns, MvMode, MvWeight, MvkPipe, encode_mv, encode_mvk_t, mv_variant, run_concurrent_then};
+use super::decode::{Commands, Encoded, FastEnc, Fns, MvMode, MvWeight, MvkPipe, encode_mv, encode_mvk_t, mv_variant, run_concurrent_then};
 use super::{Id, MetalBackend, MetalWeight, MsgNewBufLen, MsgVoid};
 use crate::model::Lin;
 
@@ -671,9 +671,9 @@ impl Engine {
 
     /// Runs steps `range` on `rows` rows: `before` fills the pass's inputs, `host` computes
     /// the islands, `wants` says which [`Op::Cut`]s the pass takes, `after` reads the results.
-    /// A command buffer the device fails is encoded and run again once (nothing it reads was
-    /// written by itself: the model side keeps it so); failing again, the pass is lost
-    /// ([`crate::gpu::pass_lost`]: the host's islands have moved the sessions on).
+    /// A failed command buffer without a recurrence can be run again once. The model
+    /// keeps its inputs intact. A failed recurrence or a second failure loses the pass
+    /// ([`crate::gpu::pass_lost`]) as some session state may already have advanced.
     pub(crate) fn run<R>(
         &self,
         range: std::ops::Range<usize>,
@@ -693,18 +693,20 @@ impl Engine {
         };
         before(&arena);
         let steps = &self.steps[range];
+        // A part is a command buffer and an optional host island to
+        // run beside it (Fork), or only a host island (Host or Cut).
+        let mut parts: Vec<(&[Step], Option<u32>)> = Vec::new();
         let mut i = 0;
         while i < steps.len() {
-            // What the device runs next: up to the next island, or (a fork) to its join.
             let (fork, at) = match steps[i].op {
                 Op::Host(id) => {
-                    host(id, &arena);
+                    parts.push((&[], Some(id)));
                     i += 1;
                     continue;
                 }
                 Op::Cut(id) => {
                     if wants(id) {
-                        host(id, &arena);
+                        parts.push((&[], Some(id)));
                     }
                     i += 1;
                     continue;
@@ -724,66 +726,71 @@ impl Engine {
             };
             let end = steps[at..].iter().position(stops).map_or(steps.len(), |p| at + p);
             let seg = &steps[at..end];
-            let ok = {
-                let mut island = fork.map(|id| {
-                    let arena = &arena;
-                    let host = &mut *host;
-                    move || host(id, arena)
-                });
-                if seg.iter().all(|s| matches!(s.op, Op::Cut(_) | Op::Join)) {
-                    if let Some(f) = island.as_mut() {
-                        f();
-                    }
-                    true
-                } else {
-                    // (The island once, beside the first attempt. A recurrence moves its
-                    // states on where they are: what ran of it cannot run again.)
-                    let again = !seg.iter().any(|s| matches!(s.op, Op::Gdp { .. }));
-                    self.segment(seg, pass, island.as_mut().map(|f| f as &mut dyn FnMut())) || (again && self.segment(seg, pass, None))
+            if seg.iter().all(|s| matches!(s.op, Op::Cut(_) | Op::Join)) {
+                if fork.is_some() {
+                    parts.push((&[], fork));
                 }
-            };
-            if !ok {
-                crate::gpu::pass_lost(
-                    "a part of a Mistral 5 step failed (a second time when run again, where it could be: the recurrent states \
-                     and the caches hold the part of the step before it)",
-                );
+            } else {
+                parts.push((seg, fork));
             }
             i = end;
+        }
+        {
+            let pool = Commands::new(self.be, &self.f);
+            let mut ready = None;
+            for (i, &(seg, id)) in parts.iter().enumerate() {
+                if let ([], Some(id)) = (seg, id) {
+                    host(id, &arena);
+                    continue;
+                }
+                let mut run = |retry| {
+                    let _p = crate::prof::phase(18, "steps on the device: command buffers (encoded, run and waited for)");
+                    let prepared = if retry { None } else { ready.take() };
+                    let cb = std::iter::once_with(|| prepared.unwrap_or_else(|| self.prepare(&pool, seg, pass)));
+                    let (ok, gpu) = super::decode::run_encoded_then(&pool, cb, |done| {
+                        if done.is_some() || retry {
+                            return;
+                        }
+                        if let Some(id) = id {
+                            host(id, &arena);
+                        }
+                        // Encoding only binds addresses and constants. Host
+                        // islands may still need to fill the next part's
+                        // inputs. It cannot be committed until they finish.
+                        if let Some(&(next, _)) = parts[i + 1..].iter().find(|(s, _)| !s.is_empty()) {
+                            ready = Some(self.prepare(&pool, next, pass));
+                        }
+                    });
+                    crate::prof::phase_add(19, "steps on the device: the device's time in them", gpu);
+                    ok
+                };
+                // Retry only the device work. The host island ran once.
+                // A recurrence may have advanced its state before failing.
+                if !run(false) && (seg.iter().any(|s| matches!(s.op, Op::Gdp { .. })) || !run(true)) {
+                    crate::gpu::pass_lost(
+                        "a part of a Mistral 5 step failed (a second time when run again, where it could be: the recurrent states \
+                         and the caches hold the part of the step before it)",
+                    );
+                }
+            }
         }
         after(&arena)
     }
 
-    /// One command buffer of `seg` on `rows` rows, `island` run on the host once it is
-    /// committed: whether it completed.
-    fn segment(&self, seg: &[Step], pass: &Pass, mut island: Option<&mut dyn FnMut()>) -> bool {
-        let _p = crate::prof::phase(18, "steps on the device: command buffers (encoded, run and waited for)");
-        let (ok, gpu) = run_concurrent_then(
-            self.be,
-            &self.f,
-            &[std::ops::Range { start: 0, end: 1 }],
-            |e, _| {
-                let mut first = true;
-                for s in seg {
-                    if matches!(s.op, Op::Cut(_) | Op::Join) {
-                        continue;
-                    }
-                    if !first && !s.beside {
-                        e.barrier();
-                    }
-                    first = false;
-                    self.encode(e, &s.op, pass);
+    fn prepare<'p>(&self, pool: &'p Commands<'_>, seg: &[Step], pass: &Pass) -> Encoded<'p> {
+        pool.encode(|e| {
+            let mut first = true;
+            for s in seg {
+                if matches!(s.op, Op::Cut(_) | Op::Join) {
+                    continue;
                 }
-            },
-            |done| {
-                if done.is_none()
-                    && let Some(f) = island.take()
-                {
-                    f();
+                if !first && !s.beside {
+                    e.barrier();
                 }
-            },
-        );
-        crate::prof::phase_add(19, "steps on the device: the device's time in them", gpu);
-        ok
+                first = false;
+                self.encode(e, &s.op, pass);
+            }
+        })
     }
 
     fn encode(&self, e: &FastEnc, op: &Op, pass: &Pass) {
@@ -1406,6 +1413,69 @@ mod tests {
                 crate::ggml::e8m0_half(scales[i / 32]) * crate::ggml::tables::KVALUES_MXFP4[c as usize] as f32
             })
             .collect()
+    }
+
+    /// A prepared command buffer must wait for all preceding host islands,
+    /// including an optional cut, to supply its input before being committed.
+    #[test]
+    fn mistral5_host_islands_fill_prepared_inputs_in_order() {
+        let Ok(be) = MetalBackend::new() else { return };
+        let mut b = Builder::new(Box::leak(Box::new(be))).unwrap();
+        let (x, y, side, out) = (b.buf(64), b.buf(64), b.buf(64), b.buf(64));
+        let (w, norm) = (b.consts(&[1.0]), b.consts(&[1.0; 64]));
+        let read = |x, out| Op::Read {
+            x,
+            out,
+            w,
+            norm,
+            h: 64,
+            ns: 1,
+            eps: 0.0,
+        };
+        let steps = [
+            read(x, y),
+            Op::Host(1),
+            Op::Fork(2),
+            read(x, y),
+            Op::Join,
+            Op::Cut(3),
+            read(side, out),
+        ];
+        let eng = b.finish(steps.into_iter().map(|op| Step { op, beside: false }).collect()).unwrap();
+        for cut in [false, true] {
+            let mut ids = Vec::new();
+            let got = eng.run(
+                0..eng.steps.len(),
+                &Pass {
+                    rows: 1,
+                    seq: false,
+                    states: &[],
+                },
+                |a| {
+                    a.put(x, 64, &[1.0; 64]);
+                    a.put(side, 64, &[1.0; 64]);
+                },
+                &mut |id, a| {
+                    ids.push(id);
+                    match id {
+                        1 => {
+                            assert_eq!(a.get(y, 1, 64), [1.0; 64]);
+                            a.put(x, 64, &[-1.0; 64]);
+                        }
+                        2 => a.put(side, 64, &[-1.0; 64]),
+                        3 => {
+                            assert_eq!(a.get(y, 1, 64), [-1.0; 64]);
+                            a.put(side, 64, &[1.0; 64]);
+                        }
+                        _ => unreachable!(),
+                    }
+                },
+                &|_| cut,
+                |a| a.get(out, 1, 64),
+            );
+            assert_eq!(ids, if cut { &[1, 2, 3][..] } else { &[1, 2][..] });
+            assert_eq!(got, [if cut { 1.0 } else { -1.0 }; 64]);
+        }
     }
 
     /// Every kernel of the family against the host's arithmetic, each row of a pass the row
