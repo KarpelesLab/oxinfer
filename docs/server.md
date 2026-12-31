@@ -215,6 +215,19 @@ LFM3-Omni's once its codec has decoded the reply), then a `finish_reason`, `usag
 female voice."; `seed`, `temperature`, `top_k`, `repetition_penalty`, `max_tokens`), answered as
 WAV or `pcm` once generated. On Haru it is refused (Haru speaks only in answer to a recording).
 
+### Qwen-Image-2.1 variations
+
+For several variations of a prompt or edit, send one request with `n` between
+1 and 10. Qwen-Image-2.1, Turbo and [Omni](qwen-image.md#chatrlabs-omni-v02)
+encode the prompt and input images once. Each variation uses the next seed
+and its own denoising run. The server releases the shared prefix when the
+request ends.
+
+The default `background` is `auto`. As in the CLI, a transparent region
+(at least one pixel in a thousand below half opacity) keeps the PNG alpha
+channel. Use `transparent` to keep every alpha value or `opaque` for RGB.
+The model determines which pixels are transparent.
+
 ### Image progress
 
 `/v1/images/generations` and `/v1/images/edits` (a `stream` form field) take `"stream": true`

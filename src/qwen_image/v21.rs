@@ -203,6 +203,39 @@ impl Pipeline {
     /// prompt (through the text encoder's vision tower) and the transformer (their latents, in
     /// the sequence where the prompt has their placeholders).
     pub(super) fn run21(&mut self, images: &[RgbImage], p: &Params, progress: &mut dyn FnMut(usize, usize)) -> Result<(Image, Timings)> {
+        let (mut images, tm) = self.batch21(images, p, 1, &mut |_, k, n| {
+            progress(k, n);
+            true
+        })?;
+        let image = images.pop().unwrap();
+        let pixels = image.rgba.as_chunks::<4>().0;
+        let rgb = pixels.iter().flat_map(|px| [px[0], px[1], px[2]]).collect();
+        self.alpha = Some(pixels.iter().map(|px| px[3]).collect());
+        Ok((
+            Image {
+                width: image.width,
+                height: image.height,
+                rgb,
+            },
+            tm,
+        ))
+    }
+
+    /// Generate variations or edits with Qwen-Image-2.1. Reuse the prompt,
+    /// condition latents and transformer prefix within this call. Each output
+    /// starts with fresh noise at `p.seed + image_index` (wrapping at u64::MAX).
+    /// The callback receives the zero-based image index and one-based step
+    /// and step count. Returning false cancels the remaining work.
+    pub fn batch21(
+        &mut self,
+        images: &[RgbImage],
+        p: &Params,
+        count: usize,
+        progress: &mut dyn FnMut(usize, usize, usize) -> bool,
+    ) -> Result<(Vec<RgbaImage>, Timings)> {
+        if self.kind != Kind::V21 || count == 0 {
+            bail!("batch21 needs a Qwen-Image-2.1 pipeline and at least one output");
+        }
         self.cancel.store(false, std::sync::atomic::Ordering::Relaxed);
         self.alpha = None;
         if p.mask.is_some() || p.strength.is_some() || !p.control.is_empty() {
@@ -316,10 +349,6 @@ impl Pipeline {
             cols: lw,
         };
         let n0 = target.tokens();
-        let mut rng = crate::sd::ops::Rng::new(p.seed);
-        // Initial noise, generated as [c, h, w] (or read from the dump folder); a token per pixel.
-        let mut x = chw_to_hwc(&normals_or_dump("noise.bin", &mut rng, z * lh * lw)?, z);
-        dump("x0.bin", &x);
         // The schedule: the checkpoint's own sigmas when the step count is theirs.
         let sched = p.scheduler.clone().unwrap_or_else(|| self.sched.clone());
         let base = match &self.sample_sigmas {
@@ -330,47 +359,58 @@ impl Pipeline {
         let steps = sigmas.len() - 1;
         let _attn = AttnGuard(crate::gpu::set_exact_attention(true));
         let mut pre: Prefix = tr.prefill(&pos.hidden, &pos.slots, &cond_tokens, &cond_shapes, target)?;
+        self.check_cancel()?;
         let mut pre_neg = match &neg {
             Some(n) => Some(tr.prefill(&n.hidden, &n.slots, &cond_tokens, &cond_shapes, target)?),
             None => None,
         };
-        drop((pos, neg, cond_tokens));
-        for i in 0..steps {
-            self.check_cancel()?;
-            let (s, s_next) = (sigmas[i], sigmas[i + 1]);
-            let mut v = tr.step(&mut pre, &x, s);
-            tm.transformer_calls += 1;
-            if let Some(pn) = &mut pre_neg {
-                let vn = tr.step(pn, &x, s);
-                tm.transformer_calls += 1;
-                guide(&mut v, &vn, z, p.true_cfg, false);
-            }
-            if i == 0 {
-                dump("v0.bin", &v);
-            }
-            let dt = s_next - s;
-            for (a, &b) in x.iter_mut().zip(&v) {
-                *a += dt * b;
-            }
-            progress(i + 1, steps);
-        }
-        dump("latents_out.bin", &x);
+        drop((pos, neg, cond_tokens, cond_rgb));
         tm.denoise = t2.elapsed().as_secs_f64();
-
-        let t3 = Instant::now();
-        let (px, h, w) = self.vae.decode(&x, lh, lw);
-        dump("image.bin", &px);
-        let c = self.vae.image_channels();
-        let bytes = to_u8(&px);
-        let (rgb, alpha) = match c {
-            4 => (
-                bytes.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect(),
-                Some(bytes.as_chunks::<4>().0.iter().map(|p| p[3]).collect::<Vec<u8>>()),
-            ),
-            _ => (bytes, None),
-        };
-        self.alpha = alpha;
-        tm.decode = t3.elapsed().as_secs_f64();
-        Ok((Image { width: w, height: h, rgb }, tm))
+        // step() overwrites only the target rows after the prefix. Reuse
+        // that scratch across seeds without retaining a second prefix.
+        let mut outputs = Vec::new();
+        for image in 0..count {
+            self.check_cancel()?;
+            let t2 = Instant::now();
+            let mut rng = crate::sd::ops::Rng::new(p.seed.wrapping_add(image as u64));
+            // Initial noise, generated as [c, h, w] (or read from the dump folder); a token per pixel.
+            let mut x = chw_to_hwc(&normals_or_dump("noise.bin", &mut rng, z * lh * lw)?, z);
+            dump("x0.bin", &x);
+            for i in 0..steps {
+                self.check_cancel()?;
+                let (s, s_next) = (sigmas[i], sigmas[i + 1]);
+                let mut v = tr.step(&mut pre, &x, s);
+                tm.transformer_calls += 1;
+                if let Some(pn) = &mut pre_neg {
+                    let vn = tr.step(pn, &x, s);
+                    tm.transformer_calls += 1;
+                    guide(&mut v, &vn, z, p.true_cfg, false);
+                }
+                if i == 0 {
+                    dump("v0.bin", &v);
+                }
+                let dt = s_next - s;
+                for (a, &b) in x.iter_mut().zip(&v) {
+                    *a += dt * b;
+                }
+                if !progress(image, i + 1, steps) {
+                    bail!("image generation cancelled");
+                }
+            }
+            dump("latents_out.bin", &x);
+            tm.denoise += t2.elapsed().as_secs_f64();
+            self.check_cancel()?;
+            let t3 = Instant::now();
+            let (px, h, w) = self.vae.decode(&x, lh, lw);
+            dump("image.bin", &px);
+            // Pipeline::load checks that a 2.1 VAE has four channels.
+            outputs.push(RgbaImage {
+                width: w,
+                height: h,
+                rgba: to_u8(&px),
+            });
+            tm.decode += t3.elapsed().as_secs_f64();
+        }
+        Ok((outputs, tm))
     }
 }

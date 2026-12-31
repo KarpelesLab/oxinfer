@@ -266,6 +266,9 @@ struct ImageJob {
     true_cfg: Option<f32>,
     strength: Option<f32>,
     as_url: bool,
+    /// Qwen-Image-2.1 output. None keeps transparency when the model
+    /// draws a transparent region, as on the command line.
+    transparent: Option<bool>,
     /// Server-sent events with the progress and the images (`stream: true`).
     stream: bool,
     images: Vec<RgbImage>,
@@ -296,9 +299,9 @@ impl ImageJob {
         if get("world_mode").is_some_and(|v| !v.is_null()) {
             return Err(ApiError::bad("world_mode is a model setting. Choose the configured panorama model by id.").param("world_mode"));
         }
-        let n = num("n")?.unwrap_or(1.0) as usize;
-        if !(1..=10).contains(&n) {
-            return Err(ApiError::bad("n must be between 1 and 10").param("n"));
+        let n = num("n")?.unwrap_or(1.0);
+        if !(1.0..=10.0).contains(&n) || n.fract() != 0.0 {
+            return Err(ApiError::bad("n must be an integer between 1 and 10").param("n"));
         }
         let size = match s("size").as_deref() {
             None | Some("auto") | Some("") => None,
@@ -344,7 +347,7 @@ impl ImageJob {
             model,
             prompt,
             negative: s("negative_prompt").or_else(|| s("negative")),
-            n,
+            n: n as usize,
             size,
             seed: num("seed")?.map(|v| v as u64),
             steps: num("steps")?.or(num("num_inference_steps")?).map(|v| v as usize),
@@ -352,6 +355,12 @@ impl ImageJob {
             true_cfg: num("true_cfg_scale")?.or(num("true_cfg")?).map(|v| v as f32),
             strength: num("strength")?.map(|v| v as f32),
             as_url,
+            transparent: match s("background").as_deref() {
+                None | Some("auto") => None,
+                Some("transparent") => Some(true),
+                Some("opaque") => Some(false),
+                Some(_) => return Err(ApiError::bad("background must be auto, transparent or opaque").param("background")),
+            },
             extra: EXTRA_KEYS
                 .iter()
                 .filter_map(|k| get(k).filter(|v| !v.is_null()).map(|v| (k.to_string(), v)))
@@ -511,7 +520,12 @@ pub(super) fn image_edits(api: &Arc<Api>, req: &ApiRequest) -> ApiResult<Output>
 
 /// An image's entry of the response: base64 PNG, or a `data:` URL.
 fn image_json(job: &ImageJob, (w, h, rgb): &(usize, usize, Vec<u8>)) -> Value {
-    let b64 = crate::b64::encode(&crate::png::encode_rgb(*w, *h, rgb));
+    let png = if rgb.len() == w * h * 4 {
+        crate::png::encode_rgba(*w, *h, rgb)
+    } else {
+        crate::png::encode_rgb(*w, *h, rgb)
+    };
+    let b64 = crate::b64::encode(&png);
     if job.as_url {
         json!({ "url": format!("data:image/png;base64,{b64}") })
     } else {
@@ -615,7 +629,11 @@ fn stream_images(api: &Arc<Api>, job: &ImageJob, event: &'static str, sink: Sink
                 v["size"] = json!(format!("{}x{}", img.0, img.1));
                 v["output_format"] = json!("png");
                 v["quality"] = json!("auto");
-                v["background"] = json!("opaque");
+                v["background"] = json!(if img.2.len() == img.0 * img.1 * 4 {
+                    "transparent"
+                } else {
+                    "opaque"
+                });
                 if !sse_event(sink, &v) {
                     return;
                 }
@@ -638,7 +656,20 @@ pub(super) fn random_seed() -> u64 {
     (t.as_nanos() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 16
 }
 
-/// Runs the pipeline `n` times (seeds `seed`, `seed + 1`, ...; Janus: one batch). `on_step`
+/// Keep transparent regions by default, ignoring stray alpha deviations
+/// in opaque pictures. The caller can also select the exact output format.
+fn qwen_pixels(img: crate::qwen_image::RgbaImage, transparent: Option<bool>) -> (usize, usize, Vec<u8>) {
+    let pixels = img.rgba.as_chunks::<4>().0;
+    let keep = transparent.unwrap_or_else(|| pixels.iter().filter(|p| p[3] < 128).count() * 1000 >= pixels.len());
+    let data = if keep {
+        img.rgba
+    } else {
+        pixels.iter().flat_map(|p| [p[0], p[1], p[2]]).collect()
+    };
+    (img.width, img.height, data)
+}
+
+/// Generates `n` images (seeds `seed`, `seed + 1`, ...). Qwen-Image-2.1 shares its prefix. `on_step`
 /// receives `(image, step, steps)` after each denoising step (Janus: each image token row);
 /// false stops the pipelines that can stop between steps (the request then fails).
 ///
@@ -726,6 +757,28 @@ fn generate_images(
         })?;
         return Ok(imgs.into_iter().map(|i| (i.width, i.height, i.rgb)).collect());
     }
+    let qwen_params = |pipe: &crate::qwen_image::Pipeline, seed: u64| {
+        let r = crate::qwen_image::Request {
+            prompt: job.prompt.clone(),
+            negative: job.negative.clone(),
+            steps: job.steps,
+            true_cfg: job.true_cfg.or(job.guidance),
+            seed: Some(seed),
+            width: w,
+            height: h,
+            ..Default::default()
+        };
+        let mut p = pipe.params(&r);
+        p.strength = job.strength;
+        p.mask = job.mask.clone();
+        p
+    };
+    if let ImageModel::QwenImage(pipe) = m
+        && pipe.kind == crate::qwen_image::Kind::V21
+    {
+        let (images, _) = pipe.batch21(&job.images, &qwen_params(pipe, seed), job.n, on_step)?;
+        return Ok(images.into_iter().map(|img| qwen_pixels(img, job.transparent)).collect());
+    }
     for i in 0..job.n {
         let seed = seed.wrapping_add(i as u64);
         let mut step = |k: usize, n: usize| on_step(i, k, n);
@@ -798,19 +851,7 @@ fn generate_images(
                 (img.width, img.height, img.rgb)
             }
             ImageModel::QwenImage(pipe) => {
-                let r = crate::qwen_image::Request {
-                    prompt: job.prompt.clone(),
-                    negative: job.negative.clone(),
-                    steps: job.steps,
-                    true_cfg: job.guidance,
-                    seed: Some(seed),
-                    width: w,
-                    height: h,
-                    ..Default::default()
-                };
-                let mut p = pipe.params(&r);
-                p.strength = job.strength;
-                p.mask = job.mask.clone();
+                let p = qwen_params(pipe, seed);
                 if pipe.kind == crate::qwen_image::Kind::Layered {
                     bail!("Qwen-Image-Layered returns RGBA layers; use the command line or the library");
                 }
@@ -1881,6 +1922,34 @@ mod tests {
         assert_eq!(ImageJob::parse(&|k| bad.get(k).cloned()).err().unwrap().param, Some("size"));
         let bad = json!({"model": "sd", "prompt": "x", "n": 0});
         assert!(ImageJob::parse(&|k| bad.get(k).cloned()).is_err());
+    }
+
+    #[test]
+    fn qwen_image_alpha_and_background() {
+        let image = |a| crate::qwen_image::RgbaImage {
+            width: 2,
+            height: 1,
+            rgba: vec![1, 2, 3, a, 4, 5, 6, 255],
+        };
+        for (setting, a, channels) in [
+            ("auto", 255, 3),
+            ("auto", 127, 4),
+            ("auto", 128, 3),
+            ("transparent", 255, 4),
+            ("opaque", 0, 3),
+        ] {
+            let body = json!({"model":"q","prompt":"a","background":setting});
+            let job = ImageJob::parse(&|k| body.get(k).cloned()).unwrap();
+            let pixels = qwen_pixels(image(a), job.transparent);
+            assert_eq!(pixels.2, if channels == 4 { image(a).rgba } else { vec![1, 2, 3, 4, 5, 6] });
+            let json = image_json(&job, &pixels);
+            let png = crate::b64::decode(json["b64_json"].as_str().unwrap()).unwrap();
+            assert_eq!(png[25], if channels == 4 { 6 } else { 2 });
+        }
+        for (key, value) in [("background", json!("purple")), ("n", json!(1.5))] {
+            let body = json!({"model":"q","prompt":"a",(key):value});
+            assert_eq!(ImageJob::parse(&|k| body.get(k).cloned()).err().unwrap().param, Some(key));
+        }
     }
 
     #[test]

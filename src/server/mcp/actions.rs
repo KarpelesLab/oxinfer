@@ -98,6 +98,7 @@ pub(super) fn tools(_ctx: &Context<'_>) -> Vec<Value> {
     );
 
     let mut image = json!({"prompt":text,"negative_prompt":text,"size":{"type":"string","description":"WIDTHxHEIGHT, e.g. 1024x512 for a panorama."},
+        "background":{"enum":["auto","opaque","transparent"],"description":"Qwen-Image-2.1 only. Keep the PNG alpha channel with transparent."},
         "steps":{"type":"integer","minimum":1},"seed":int,"guidance":number,"n":{"type":"integer","minimum":1,"maximum":10}});
     inference(
         "generate_image",

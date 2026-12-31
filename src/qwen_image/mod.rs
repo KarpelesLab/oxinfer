@@ -235,7 +235,7 @@ impl Control {
     }
 }
 
-/// An RGBA image (a layer of Qwen-Image-Layered).
+/// An RGBA image from Qwen-Image-2.1 or a layer of Qwen-Image-Layered.
 #[derive(Clone, Debug)]
 pub struct RgbaImage {
     pub width: usize,
