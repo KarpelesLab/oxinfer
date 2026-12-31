@@ -1769,6 +1769,20 @@ had the same logits as decoding each session separately. After 128 and
 512 prompt tokens, the two builds gave matching checksums for 64 greedy
 token IDs and their top-five log probabilities.
 
+**IQ4_XS projections on SIMD-group matrices.** With four or more
+tokens, M3-class GPUs that pass the exact arithmetic check now run
+large IQ4_XS projections on SIMD-group matrices. Two matrix products
+keep the low and high nibbles' four-term sums separate. Adding them
+before scaling preserves the order of the one-token dot product.
+
+On the same Mac with GSQ-RCO IQ2_S, median aggregate throughput rose
+from 225.1 to 233.4 tokens/s at four sessions, 260.6 to 275.4 at six and
+283.1 to 306.4 at eight. Each `ci` build ran four times in alternating
+order with the same 137-token contexts and 64 timed steps as above.
+`ROWS_CHECK=1` matched all logits at 350 positions across two through
+eight sessions. After 128 and 512 prompt tokens the 48 greedy IDs
+and top-five log probabilities matched the prior build bit for bit.
+
 **The CPU.** `forward_batch` takes Qwen4 on the CPU too (`QwenModel::exp_forward_rows`):
 the rows are the columns of the layers' matmuls (the hyper-connections' mixes, the Gated
 DeltaNet and attention projections, the routers and the experts), and each row's n-gram

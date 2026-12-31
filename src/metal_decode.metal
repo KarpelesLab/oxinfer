@@ -664,13 +664,16 @@ inline float4 iq4v(threadgroup const float* kv, uint w) {
 // Each codebook entry is a small integer. Keep the scale and the two
 // chains of multiply-adds in float, in the single-token kernel's order.
 template <typename V> struct WIQ4 { V v[8]; float d; };
+inline float iq4_scale(device const uchar* B, uint j) {
+    uint hs = *(device const uint*)B, sl = *(device const uint*)(B + 4);
+    int ls = int(((sl >> (4 * j)) & 15u) | (((hs >> (16 + 2 * j)) & 3u) << 4)) - 32;
+    return float(as_type<half>(ushort(hs & 0xFFFFu))) * float(ls);
+}
 template <typename V>
 inline void wdec(MIQ4_XS f, uint row, uint c, thread WIQ4<V>& w) {
     device const uchar* B = f.w + (ulong)row * f.rb + (c / 8) * 136;
     uint j = c % 8;
-    uint hs = *(device const uint*)B, sl = *(device const uint*)(B + 4);
-    int ls = int(((sl >> (4 * j)) & 15u) | (((hs >> (16 + 2 * j)) & 3u) << 4)) - 32;
-    w.d = float(as_type<half>(ushort(hs & 0xFFFFu))) * float(ls);
+    w.d = iq4_scale(B, j);
     device const uint2* q = (device const uint2*)(B + 8 + 16 * j);
     uint2 a = q[0], b = q[1];
     uint u[4] = { a.x, a.y, b.x, b.y };
@@ -1757,13 +1760,13 @@ inline void mma_tail(threadgroup float* red, thread const uint* nt, uint t0, boo
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
-// The exact multi-token matvecs of NVFP4, Q8_0, Q4_K and oxinfer Q4 (the INT4 folder's affine
+// The exact multi-token matvecs of NVFP4, Q8_0, IQ4_XS, Q4_K and oxinfer Q4 (the INT4 folder's affine
 // blocks) on SIMD-group matrices (`H` 5, `MvkKind::Mma`; only where an 8x8x8 f32
 // multiply-accumulate is a chain of fused multiply-adds in k order, as on M3-class GPUs, checked
 // on the device before a plan takes it: `MetalBackend::mma_chains`). The one-token kernels'
 // chunk of these formats is 8 float4s of weights (`load`'s values for NVFP4, the dequantized
 // values of `q4_k_dot` and `q4_dq_dot`) dotted with x's 8 float4s as one chain of fused
-// multiply-adds per component, then `hsum` of the four. A threadgroup takes 8 rows and the
+// multiply-adds per component (two chains for IQ4_XS), then `hsum` of the four. A threadgroup takes 8 rows and the
 // step's tokens, 8 a tile, on KS SIMD-groups a matrix (a pair: SIMD-groups KS.. the second).
 // SIMD-group s computes the sums of each lane l of the one-token kernel's SIMD-group s: for
 // chunk c = 32 s + l + 32 KS k, in order k, the chunk's dot product as `mdot` computes it for
@@ -1805,6 +1808,19 @@ template <typename W>
 inline float mma_scale(W w, uint row, uint c) { return 1.f; }
 inline float mma_scale(MQ8_0 w, uint row, uint c) {
     return float(*(device const half*)(w.w + (ulong)row * w.rb + c * 34));
+}
+// IQ4_XS: the two halves of a chunk take the same 16 code bytes,
+// low and high nibbles respectively. Scale after adding the halves.
+inline void mma_w(MIQ4_XS f, uint row, uint c, uint fc, thread float4& wl, thread float4& wh) {
+    device const uchar* B = f.w + (ulong)row * f.rb + (c / 8) * 136;
+    uint2 u = *(device const uint2*)(B + 8 + 16 * (c % 8) + 4 * (fc % 4));
+    uint sh = fc < 4 ? 0 : 4;
+    wl = iq4v(f.kv, u.x >> sh);
+    wh = iq4v(f.kv, u.y >> sh);
+}
+inline uint mma_xo(MIQ4_XS, uint c, uint k) { return c * 32 + 4 * k; }
+inline float mma_scale(MIQ4_XS f, uint row, uint c) {
+    return iq4_scale(f.w + (ulong)row * f.rb + (c / 8) * 136, c % 8);
 }
 // Q4_K: words fc % 4 and fc % 4 + 1 of the chunk's four, their low nibbles (k 0-3, the low
 // sub-block) or high ones (k 4-7).
@@ -1888,10 +1904,25 @@ inline void mvk_mma(W w, W w2, device const float* x, device float* y, device co
                             simdgroup_float8x8 ma, mb, mc = make_filled_simdgroup_matrix<float, 8, 8>(-0.f);
                             ma.thread_elements()[0] = wl[e];
                             ma.thread_elements()[1] = wh[e];
-                            mb.thread_elements()[0] = xa[e];
-                            mb.thread_elements()[1] = xb[e];
-                            simdgroup_multiply_accumulate(mc, ma, mb, mc);
-                            m[e] = float2(mc.thread_elements()[0], mc.thread_elements()[1]);
+                            if (is_same<W, MIQ4_XS>::value) {
+                                // wdot adds two independent four-term chains. Zero the
+                                // other four inputs of each matrix product to keep that
+                                // order, then add the halves before the horizontal sum.
+                                simdgroup_float8x8 mc1 = mc;
+                                mb.thread_elements()[0] = fr < 4 ? xa[e] : 0.f;
+                                mb.thread_elements()[1] = fr < 4 ? xb[e] : 0.f;
+                                simdgroup_multiply_accumulate(mc, ma, mb, mc);
+                                mb.thread_elements()[0] = fr >= 4 ? xa[e] : 0.f;
+                                mb.thread_elements()[1] = fr >= 4 ? xb[e] : 0.f;
+                                simdgroup_multiply_accumulate(mc1, ma, mb, mc1);
+                                m[e] = float2(mc.thread_elements()[0], mc.thread_elements()[1])
+                                     + float2(mc1.thread_elements()[0], mc1.thread_elements()[1]);
+                            } else {
+                                mb.thread_elements()[0] = xa[e];
+                                mb.thread_elements()[1] = xb[e];
+                                simdgroup_multiply_accumulate(mc, ma, mb, mc);
+                                m[e] = float2(mc.thread_elements()[0], mc.thread_elements()[1]);
+                            }
                         }
                         v[l][j][0] += d * ((m[0].x + m[1].x) + (m[2].x + m[3].x));
                         v[l][j][1] += d * ((m[0].y + m[1].y) + (m[2].y + m[3].y));
@@ -1970,6 +2001,11 @@ MVK_SIG(NAME) { threadgroup float redm[(TT > 8 ? 4 : 2) * KS * 64]; threadgroup 
     constant MV& p = q.m; \
     W f = { wb + p.w_off, p.gpr }; W f2 = { wb2 + p.w2_off, p.gpr }; \
     mvk_mma<W, KS, TT, C, G>(f, f2, x, y, gate, q, tg, sg, lane, redm, xsm); }
+#define MVK_IQ4M(NAME, KS, TT, G, C) \
+MVK_SIG(NAME) { threadgroup float redm[(TT > 8 ? 4 : 2) * KS * 64]; threadgroup float xsm[G > 1 ? MMA_XS(KS, TT, C) : 1]; \
+    constant MV& p = q.m; IQ4_TABLE \
+    MIQ4_XS f = { wb + p.w_off, p.gpr, kvt }; MIQ4_XS f2 = { wb2 + p.w2_off, p.gpr, kvt }; \
+    mvk_mma<MIQ4_XS, KS, TT, C, G>(f, f2, x, y, gate, q, tg, sg, lane, redm, xsm); }
 #define MVK_Q80M(NAME, KS, TT, G, C) MVK_GGUF_M(MQ8_0, NAME, KS, TT, G, C)
 #define MVK_Q4KM(NAME, KS, TT, G, C) MVK_GGUF_M(MQ4_K, NAME, KS, TT, G, C)
 #define MVK_Q4M(NAME, KS, TT, G, C) \
