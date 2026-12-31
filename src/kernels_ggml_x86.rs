@@ -1296,6 +1296,40 @@ unsafe fn b32_tile(kind: GgmlType, p: *const u8) -> ([__m512i; 4], __m256, __m25
     }
 }
 
+/// Eight Q8_0 blocks in 136 half-words. In vector j the scales are at
+/// positions 2j and 2j + 17. Merge those eight disjoint lanes before
+/// narrowing to the low 128 bits. Extract each pair of weight blocks
+/// from two adjacent vectors, skipping the two scale words.
+///
+/// # Safety
+/// AVX-512F and BW, AVX2 and F16C. The input covers all eight blocks.
+#[inline(always)]
+unsafe fn q8_block(p: *const u8) -> ([__m512i; 4], __m256) {
+    let v = [
+        _mm512_loadu_si512(p.cast()),
+        _mm512_loadu_si512(p.add(64).cast()),
+        _mm512_loadu_si512(p.add(128).cast()),
+        _mm512_loadu_si512(p.add(192).cast()),
+        _mm512_castsi128_si512(_mm_loadu_si128(p.add(256).cast())),
+    ];
+    let mut scales = v[0];
+    for j in 1..4 {
+        scales = _mm512_mask_blend_epi16(0x2_0001 << (2 * j), scales, v[j]);
+    }
+    let idx = _mm512_castsi128_si512(_mm_setr_epi16(0, 17, 2, 19, 4, 21, 6, 23));
+    let s = _mm256_cvtph_ps(_mm512_castsi512_si128(_mm512_permutexvar_epi16(idx, scales)));
+    let indices: [u16; 32] = std::array::from_fn(|i| (i + 1 + i / 16) as u16);
+    let ix = _mm512_loadu_si512(indices.as_ptr().cast());
+    let mut w = [_mm512_setzero_si512(); 4];
+    for j in 0..4 {
+        // j = 3 ends at word 39, the final word of the 16-byte tail.
+        let sh = _mm512_add_epi16(ix, _mm512_set1_epi16((2 * j) as i16));
+        let x = _mm512_permutex2var_epi16(v[j], sh, v[j + 1]);
+        w[j] = _mm512_xor_si512(x, _mm512_set1_epi8(-128));
+    }
+    (w, s)
+}
+
 /// Eight blocks of B bytes. The integer bias distinguishes Q4_0
 /// and IQ4_NL, which both use 18 bytes. Return the packed words,
 /// scales, and any affine offsets for Q4_1 and Q5_1.
@@ -1304,17 +1338,7 @@ unsafe fn columns_b32<const TC: usize, const B: usize, const BIAS: usize>(p: *co
     let (w, s) = if B == 17 {
         mx_block(p, -128)
     } else if B == 34 {
-        let d: [u16; 8] = std::array::from_fn(|i| p.add(i * 34).cast::<u16>().read_unaligned());
-        let s = _mm256_cvtph_ps(_mm_loadu_si128(d.as_ptr().cast()));
-        let mut w = [_mm512_setzero_si512(); 4];
-        for (i, vw) in w.iter_mut().enumerate() {
-            let q = p.add(i * 68 + 2);
-            let a = _mm256_loadu_si256(q.cast());
-            let b = _mm256_loadu_si256(q.add(34).cast());
-            let v = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(a), b);
-            *vw = _mm512_xor_si512(v, _mm512_set1_epi8(-128));
-        }
-        (w, s)
+        q8_block(p)
     } else {
         let (w, s, mn) = match (B, BIAS) {
             (18, 8) => b32_block::<1, false>(p),
@@ -3966,6 +3990,35 @@ mod tests {
     fn wide_q8_rows_match_portable_bit_for_bit() {
         check_wide_rows(GgmlType::Q8_0);
         check_wide_groups(GgmlType::Q8_0);
+        if !crate::kernels::i8gemm::available() {
+            return;
+        }
+        // Visit every signed byte and make each scale distinguishable.
+        let mut raw = [0u8; 8 * 34 + 1];
+        let mut expected = [[0u8; 64]; 4];
+        for (j, block) in raw[1..].as_chunks_mut::<34>().0.iter_mut().enumerate() {
+            block[..2].copy_from_slice(&(0x3800 + j as u16).to_le_bytes());
+            for (k, byte) in block[2..].iter_mut().enumerate() {
+                let i = 32 * j + k;
+                *byte = i as u8;
+                expected[i / 64][i % 64] = *byte ^ 128;
+            }
+        }
+        let mut actual = [[0u8; 64]; 4];
+        let mut scales = [0f32; 8];
+        // SAFETY: available checked above, with eight complete blocks.
+        unsafe { read(&raw[1..], &mut actual, &mut scales) };
+        assert_eq!(actual, expected);
+        assert_eq!(scales, std::array::from_fn(|i| 0.5 + i as f32 / 2048.0));
+
+        #[target_feature(enable = "avx512f,avx512bw,avx2,f16c")]
+        unsafe fn read(raw: &[u8], dst: &mut [[u8; 64]; 4], scales: &mut [f32; 8]) {
+            let (w, s) = q8_block(raw.as_ptr());
+            for (v, out) in w.into_iter().zip(dst) {
+                _mm512_storeu_si512(out.as_mut_ptr().cast(), v);
+            }
+            _mm256_storeu_ps(scales.as_mut_ptr(), s);
+        }
     }
 
     #[test]
