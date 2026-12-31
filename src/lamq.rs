@@ -136,7 +136,8 @@ pub fn resident_bytes(dir: &Path) -> u64 {
 }
 
 /// Metal or CUDA cache for cold experts in a split LookAtMyQuant pack.
-/// A numeric budget always loads on demand. Only `All` requests eager reads.
+/// Only `All` requests eager reads. On macOS a numeric budget can also
+/// reuse warm files if every page fits. Otherwise it loads on demand.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GpuCache {
     /// Use the backend's default. On macOS this may reuse already cached files in place.
@@ -2159,7 +2160,7 @@ impl ColdStore {
             .unwrap_or(GpuCache::Auto)
     }
 
-    /// A numeric host budget also limits Metal's automatic cache. Otherwise
+    /// A numeric host budget excludes direct mappings. Otherwise
     /// a Mac with spare memory may use the files directly.
     #[cfg(all(feature = "gpu", target_os = "macos", target_arch = "aarch64"))]
     pub(crate) fn cold_mapping(&self, layer: usize) -> Option<(memmap2::Mmap, &std::fs::File)> {

@@ -1041,6 +1041,17 @@ fn tiny_pack_gpu_check(dev: &str) {
                 if cache.is_none() && files.lamq().unwrap().cold().unwrap().gpu_cache() == GpuCache::Auto {
                     assert_eq!(device().preloaded, 0, "explicit host cache limit");
                 }
+                #[cfg(target_os = "macos")]
+                if let Some(GpuCache::MiB(mb)) = cache {
+                    if host_budget.is_some() || mb == 0 {
+                        assert_eq!(device().preloaded, 0);
+                    }
+                    if device().preloaded != 0 {
+                        assert_eq!(device().slots, device().preloaded);
+                        assert!(device().bytes <= (mb as u64) << 20);
+                        assert_eq!(files.lamq().unwrap().cold().unwrap().stats().preload.bytes_read, 0);
+                    }
+                }
                 #[cfg(not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))]
                 if crate::cuda::lamq::FORCE_RESIDENT.load(std::sync::atomic::Ordering::Relaxed) {
                     assert_eq!(device().slots, device().preloaded);
@@ -1093,7 +1104,17 @@ fn tiny_pack_gpu_check(dev: &str) {
         // Check the shared buffer, direct mapping when available and
         // automatic policy against demand loading, including nvfp4r and
         // table codes. A numeric host budget excludes direct mappings.
-        for (policy, budget) in [(GpuCache::All, Some(1)), (GpuCache::All, None), (GpuCache::Auto, None)] {
+        for (policy, budget) in [
+            (GpuCache::All, Some(1)),
+            (GpuCache::All, None),
+            (GpuCache::Auto, None),
+            #[cfg(target_os = "macos")]
+            (GpuCache::MiB(0), None),
+            #[cfg(target_os = "macos")]
+            (GpuCache::MiB(64), None),
+            #[cfg(target_os = "macos")]
+            (GpuCache::MiB(64), Some(1)),
+        ] {
             let (resident, _, on) = run_with(true, &toks, Some(policy), budget);
             assert!(on);
             for (i, (a, b)) in gpu.iter().zip(&resident).enumerate() {
@@ -1157,7 +1178,7 @@ fn tiny_pack_gpu_check(dev: &str) {
         crate::cuda::set_card(None, 0);
     }
     // A second prompt selecting the same experts should hit every slot.
-    // A numeric budget keeps demand loading even when the whole pack fits.
+    // The explicit host budget keeps demand loading even if all files fit on Metal.
     {
         let mut files = ModelFiles::open(&split, true).unwrap();
         configure_caches(&mut files, None, Some(1), Some(GpuCache::MiB(64))).unwrap();

@@ -329,10 +329,12 @@ When every expert is resident, including on a whole pack, the GPU selects
 the routed experts' addresses in ascending expert order. One command buffer
 can run a decode step without stopping for the host at each layer.
 
-On macOS both `auto` (the default) and `all` can use the cold files directly without
-copying them to another buffer. With `auto`, all pages must already be in
-memory. With `all`, Metal can ask macOS to read missing files in parallel
-and check that their pages are in memory. Either mode skips the mapping
+On macOS, Metal can use the cold files directly without copying them to
+another buffer. With `auto` (the default) or a numeric GPU budget, all
+pages must already be in memory. A numeric budget must also fit the
+entire set of files, including padding and rounding each file up to
+a 16 KiB page. Only `all` can ask macOS to read missing files in parallel
+and check that their pages are in memory. Metal skips direct mapping
 under memory pressure or with an explicit numeric `--cold-cache-mb`.
 The files can use at most half the room left after the reserves above.
 As with the other mapped weights, leave the files unchanged while the
@@ -342,8 +344,9 @@ If a mapping is unavailable, `all` tries the shared buffer and `auto` loads
 experts on demand within the host budget (256 MiB by default). On iOS
 `auto` always uses that budget. To keep the 256 MiB cache on every run,
 pass `--gpu-cache-mb 256`.
-A numeric `--gpu-cache-mb` chooses a separate Metal budget for demand loading
-in MiB. The cache always holds enough slots for the current step and prefetch,
+A numeric `--gpu-cache-mb` sets a separate Metal budget in MiB. If
+direct mapping is unavailable, Metal loads experts on demand within it.
+The cache always holds enough slots for the current step and prefetch,
 even with a zero budget. Each served model's `gpu_cache_mb`, including `auto`,
 overrides the process-wide `OXINFER_LAMQ_GPU_CACHE_MB` setting.
 
@@ -410,6 +413,32 @@ and 10.39 GB. The two prompts and 32-token decodes above matched bit
 for bit. A cold start with `auto`
 still used the 256 MiB demand cache, and an explicit
 `--cold-cache-mb 256 --gpu-cache-mb all` still used the shared buffer.
+
+#### A numeric budget large enough for warm files
+
+With `--gpu-cache-mb 8192`, the same M3 Ultra can now use all 8,895
+experts in place when the 40 cold files are already in the page cache.
+Metal reports 8,554,561,536 bytes after page rounding. At 8,159 MiB the
+mapping fit. At 8,158 MiB the plan used 8,892 demand slots instead.
+An explicit `--cold-cache-mb 256` kept the demand cache at 8,192 MiB.
+
+The table compares two runs per build in opposite order on the
+3.5-10.6GB pack with the stock router and the `ci` profile. Each run
+used the first 128 and 512 raw tokens of `tools/bench/corpus.txt` with
+48 greedy tokens after each, no draft, lookup or prompt cache. The
+figures are medians. Generated IDs and top-five log probabilities matched
+bit for bit, including the two boundary budgets above.
+
+| Warm files, 8,192 MiB | Demand cache | Direct mapping |
+|---|---:|---:|
+| Load | 1.58 s | 1.41 s |
+| Peak process footprint (`/usr/bin/time -l`) | 10.80 GB | 2.27 GB |
+| Prompt, 128 / 512 tokens | 128.5 / 344.4 tok/s | 169.5 / 374.9 tok/s |
+| Decode after 128 / 512 tokens | 34.8 / 33.1 tok/s | 56.2 / 55.8 tok/s |
+
+The footprint excludes the system file cache. Repeating with a fresh
+APFS clone for each run kept demand loading in both builds. Median load
+time was 3.16 seconds in both and peak footprint was 10.79 and 10.76 GB.
 
 ### Mixed-size cold experts on Metal
 

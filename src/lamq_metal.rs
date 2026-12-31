@@ -1017,6 +1017,17 @@ fn cache_room(be: &MetalBackend) -> usize {
     free.min(working).saturating_sub(1 << 30).min(max) as usize
 }
 
+/// Keep half the available room free even when the requested budget
+/// is larger. A numeric limit covers all the pages Metal would wrap.
+#[cfg(target_os = "macos")]
+fn mapping_limit(policy: crate::lamq::GpuCache, room: usize) -> usize {
+    use crate::lamq::GpuCache;
+    match policy {
+        GpuCache::MiB(mb) => mb.saturating_mul(1 << 20).min(room / 2),
+        GpuCache::Auto | GpuCache::All => room / 2,
+    }
+}
+
 /// On a Mac with plenty of room, reuse files in the page cache.
 /// Only an explicit request for all experts can fill missing pages.
 /// Keep at least half the remaining room free. An unaligned entry,
@@ -1027,9 +1038,19 @@ fn cached_files(
     store: &Arc<crate::lamq::ColdStore>,
     layers: &mut [LayerX],
     room: usize,
-    preload: bool,
+    policy: crate::lamq::GpuCache,
 ) -> Option<(Vec<Id>, crate::lamq::slots::Allocation)> {
-    if room == 0 || crate::platform::memory_pressure().is_some_and(|p| p >= 2) {
+    let limit = mapping_limit(policy, room);
+    if limit == 0 || crate::platform::memory_pressure().is_some_and(|p| p >= 2) {
+        return None;
+    }
+    // Skip even the page-cache probes on small demand caches. The exact
+    // check below includes file padding and per-buffer page rounding.
+    let payload = layers
+        .iter()
+        .flat_map(|l| l.cold.iter().flatten())
+        .try_fold(0usize, |n, cd| n.checked_add(cd.nbytes))?;
+    if payload > limit {
         return None;
     }
     let mut maps = Vec::new();
@@ -1041,7 +1062,7 @@ fn cached_files(
         }
         let (map, file) = store.cold_mapping(lx.layer)?;
         bytes = bytes.checked_add(map.len().checked_next_multiple_of(crate::quant::PAGE)?)?;
-        if bytes > room / 2 {
+        if bytes > limit {
             return None;
         }
         let mut data = 0usize;
@@ -1058,7 +1079,7 @@ fn cached_files(
             // Do not read a sparse or oversized layer to get a few
             // entries. The split format aligns each entry to 4 KiB.
             let n = count - first;
-            if !preload || map.len() > data.checked_add(n.checked_mul(4096)?)? {
+            if policy != crate::lamq::GpuCache::All || map.len() > data.checked_add(n.checked_mul(4096)?)? {
                 return None;
             }
             missing.push((maps.len(), file, n, data));
@@ -1329,13 +1350,11 @@ fn build(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_
     use crate::lamq::GpuCache;
     let policy = cold_store.as_ref().map_or(GpuCache::Auto, |s| s.gpu_cache());
     let room = cold_store.as_ref().map_or(0, |_| cache_room(be));
-    // Auto maps only warm files. All can preload directly into the
+    // Auto and numeric budgets map only warm files. All can fill the
     // file cache, falling back to the compact buffer if mapping fails.
     let mapped = match &cold_store {
         #[cfg(target_os = "macos")]
-        Some(store) if matches!(policy, GpuCache::Auto | GpuCache::All) => {
-            cached_files(&mut bd, store, &mut layers, room, policy == GpuCache::All)
-        }
+        Some(store) => cached_files(&mut bd, store, &mut layers, room, policy),
         _ => None,
     };
     let loaded = match (mapped, &cold_store) {
@@ -4067,6 +4086,19 @@ fn expert_addrs(at: u64, cd: &crate::lamq::ColdDesc) -> [u64; 8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cold_file_limits_keep_the_smaller_budget() {
+        use crate::lamq::GpuCache::*;
+        let room = (17 << 20) + 2;
+        assert_eq!(mapping_limit(MiB(0), room), 0);
+        assert_eq!(mapping_limit(MiB(8), room), 8 << 20);
+        for policy in [All, Auto, MiB(9), MiB(usize::MAX)] {
+            assert_eq!(mapping_limit(policy, room), room / 2);
+            assert_eq!(mapping_limit(policy, 0), 0);
+        }
+    }
 
     /// Runs the compiled `ops` (dispatches over the arena `ab`, the constants of `bd` and the
     /// buffers they name) in one command buffer.
