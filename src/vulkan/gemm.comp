@@ -1,6 +1,6 @@
 #version 450
 // Tiled f32 GEMM of the Vulkan backend (see ../vulkan.rs), one source for the weight formats:
-// compile with -DFMT_BF16, -DFMT_Q8, -DFMT_Q4, -DFMT_Q4A (affine Q4, MLX) or -DFMT_GGUF. The compiled SPIR-V
+// compile with -DFMT_BF16, -DFMT_Q8, -DFMT_Q4, -DFMT_Q4A (affine Q4, MLX) -DFMT_GGUF or -DFMT_F16. The compiled SPIR-V
 // is checked in next to this file (gemm_*.spv); regenerate it with tools/vulkan_shaders.sh.
 //
 // A workgroup of 256 invocations computes 64 (out rows) x 64 (tokens): per 32-wide K block the
@@ -34,11 +34,26 @@ void main() {
     precise vec4 a3 = vec4(0.0);
     for (uint k0 = 0u; k0 < p.n_in; k0 += 32u) {
         float v8[8];
+#ifdef FMT_F16
+        // Vision towers can end on a partial tile (e.g. width 4304).
+        // Each lane still owns a full group of eight weights or none.
+        bool valid_k = k0 + lc * 8u < p.n_in;
+        if (valid_k && p.row0 + n0 + lr < p.n_out) {
+            load_w(n0 + lr, k0, lc, v8);
+        } else {
+            for (uint i = 0u; i < 8u; i++) v8[i] = 0.0;
+        }
+#else
         load_w(n0 + lr, k0, lc, v8);
+#endif
         uint xb = (t0 + lr) * p.n_in + k0 + lc * 8u;
         for (uint i = 0u; i < 8u; i++) {
             Ws[(lc * 8u + i) * 64u + lr] = v8[i];
+#ifdef FMT_F16
+            Xs[(lc * 8u + i) * 64u + lr] = valid_k ? x[xb + i] : 0.0;
+#else
             Xs[(lc * 8u + i) * 64u + lr] = x[xb + i];
+#endif
         }
         barrier();
         for (uint k = 0u; k < 32u; k++) {
@@ -53,6 +68,9 @@ void main() {
         barrier();
     }
     uint nb = p.row0 + n0 + tn * 4u;
+#ifdef FMT_F16
+    if (nb >= p.n_out) return;
+#endif
     uint tb = t0 + tt * 4u;
     for (uint j = 0u; j < 4u; j++) {
         uint yo = (tb + j) * p.n_out + nb;

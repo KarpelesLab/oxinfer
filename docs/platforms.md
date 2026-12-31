@@ -2675,7 +2675,8 @@ settings agreed on the first 6, 8 and 64 of 64 greedy tokens respectively.
 Use `--device vulkan` for dense matrix products in prompts and generation. By default the host
 runs the generation loop, including attention and sampling. The GPU can multiply bf16,
 Q8, Q4, affine Q4 and packed GGUF weights. Eligible products have a multiple of 64 output rows and
-a multiple of 32 input columns. Unsupported shapes, streamed weights during generation
+a multiple of 32 input columns. F16 GGUF matrices can use multiples of eight in
+both dimensions, including the 4,304-wide projections of MiniCPM-o. Unsupported shapes, streamed weights during generation
 and allocations that do not fit fall back to the CPU.
 
 `auto` keeps

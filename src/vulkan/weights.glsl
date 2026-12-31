@@ -38,6 +38,13 @@ void load_w(uint row, uint k0, uint lc, out float v8[8]) {
         v8[2u * j] = bf16f(u & 0xffffu);
         v8[2u * j + 1u] = bf16f(u >> 16);
     }
+#elif defined(FMT_F16)
+    uint e = (row * p.n_in + k0 + lc * 8u) >> 1;
+    for (uint j = 0u; j < 4u; j++) {
+        vec2 pair = unpackHalf2x16(w[e + j]);
+        v8[2u * j] = pair.x;
+        v8[2u * j + 1u] = pair.y;
+    }
 #elif defined(FMT_Q8)
     float d = uintBitsToFloat(w[p.s_base + row * (p.n_in >> 5) + (k0 >> 5)]);
     uint e = (row * p.n_in + k0 + lc * 8u) >> 2;

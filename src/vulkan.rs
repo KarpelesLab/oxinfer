@@ -63,7 +63,7 @@ macro_rules! shaders {
     };
 }
 const STEP_PIPELINE: usize = SPIRV.len() - 1;
-const SPIRV: &[&[u8]] = shaders!("bf16", "q8", "q4", "q4a", "gguf");
+const SPIRV: &[&[u8]] = shaders!("bf16", "q8", "q4", "q4a", "gguf", "f16");
 
 // Dispatchable handles are pointers; the others are 64-bit on every platform.
 type Ptr = *mut c_void;
@@ -685,7 +685,7 @@ pub struct VulkanBackend {
     set_layout: H,
     layout: H,
     modules: [H; SPIRV.len()],
-    /// bf16, q8, q4, affine q4, GGUF.
+    /// bf16, q8, q4, affine q4, GGUF, f16.
     pipelines: [H; SPIRV.len()],
     cmd_pool: H,
     /// Weights in device-local memory behind a staging buffer, activations copied up and down
@@ -1153,10 +1153,12 @@ impl VulkanBackend {
             // SAFETY: plain numeric data viewed as bytes.
             unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
         }
+        // The F16 kernel covers partial tiles, in groups of eight.
+        let half = matches!(w,WeightRef::Gguf(m) if m.kind==crate::ggml::GgmlType::F16);
         if n_out == 0
-            || !n_out.is_multiple_of(TILE)
+            || !n_out.is_multiple_of(if half { MV_ROWS } else { TILE })
             || n_in == 0
-            || !n_in.is_multiple_of(32)
+            || !n_in.is_multiple_of(if half { 8 } else { 32 })
             || n_out > u32::MAX as usize
             || n_in > u32::MAX as usize / 2
         {
@@ -1175,7 +1177,8 @@ impl VulkanBackend {
                 }
                 match m.kind {
                     BF16 => (0, &m.data[..], &[], &[], 0, 0),
-                    F16 | F32 | Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q8_0 | Q2_K | Q3_K | Q4_K | Q5_K | Q6_K | IQ4_NL | IQ4_XS | MXFP4 => {
+                    F16 => (5, &m.data[..], &[], &[], 0, 0),
+                    F32 | Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q8_0 | Q2_K | Q3_K | Q4_K | Q5_K | Q6_K | IQ4_NL | IQ4_XS | MXFP4 => {
                         (4, &m.data[..], &[], &[], stride, m.kind as usize)
                     }
                     _ => return None,
@@ -1201,8 +1204,8 @@ impl VulkanBackend {
         if q.len() != q_row * n_out
             || s.len() != s_row * n_out
             || o.len() != o_row * n_out
-            || q_row != [n_in * 2, n_in, n_in / 2, n_in / 2, gpr][fmt]
-            || s_row != [0, n_in / 8, n_in / 16, n_in / 16, 0][fmt]
+            || q_row != [n_in * 2, n_in, n_in / 2, n_in / 2, gpr, n_in * 2][fmt]
+            || s_row != [0, n_in / 8, n_in / 16, n_in / 16, 0, 0][fmt]
             || o_row != if fmt == 3 { gpr * 2 } else { 0 }
         {
             return None;
@@ -1386,7 +1389,9 @@ impl VulkanBackend {
         let (rows, tokens) = if gemv { (MV_ROWS, 1) } else { (TILE, TILE) };
         let t_pad = t.next_multiple_of(tokens);
         let x_bytes = t_pad * n_in * 4;
-        let y_bytes: usize = jobs.iter().map(|j| t_pad * j.n_out * 4).sum();
+        // The next output's storage-buffer binding needs up to 256-byte
+        // alignment even after a short matrix with a partial tile.
+        let y_bytes: usize = jobs.iter().map(|j| (t_pad * j.n_out * 4).next_multiple_of(256)).sum();
         let n_dispatch: usize = jobs
             .iter()
             .map(|j| j.dev.downcast_ref::<Arc<VkWeight>>().unwrap().chunks.len())
@@ -1432,7 +1437,7 @@ impl VulkanBackend {
                     range: y_len,
                 });
             }
-            y_off += y_len;
+            y_off += y_len.next_multiple_of(256);
         }
         self.update_sets(st, &infos);
 
@@ -1478,7 +1483,7 @@ impl VulkanBackend {
                         std::mem::size_of::<Push>() as u32,
                         &push as *const Push as *const c_void,
                     );
-                    vk.vkCmdDispatch(st.cmd, (c.rows / rows) as u32, (t_pad / tokens) as u32, 1);
+                    vk.vkCmdDispatch(st.cmd, c.rows.div_ceil(rows) as u32, (t_pad / tokens) as u32, 1);
                 }
                 set += 1;
             }
@@ -1488,7 +1493,7 @@ impl VulkanBackend {
                 dst_offset: y_off,
                 size: (t * j.n_out * 4) as u64,
             });
-            y_off += (t_pad * j.n_out * 4) as u64;
+            y_off += (t_pad * j.n_out * 4).next_multiple_of(256) as u64;
         }
         if staged {
             self.barrier(
@@ -1542,7 +1547,7 @@ impl Backend for VulkanBackend {
 
     fn wants(&self, n_out: usize, n_in: usize, t: usize) -> bool {
         let min_flops = if self.staged { MIN_FLOPS_STAGED } else { MIN_FLOPS_DIRECT };
-        if t == 0 || n_in == 0 || n_out == 0 || !n_out.is_multiple_of(TILE) || !n_in.is_multiple_of(32) {
+        if t == 0 || n_in == 0 || n_out == 0 || !n_out.is_multiple_of(MV_ROWS) || !n_in.is_multiple_of(8) {
             return false;
         }
         let elements = n_out.saturating_mul(n_in);
@@ -1584,7 +1589,7 @@ impl Backend for VulkanBackend {
                 _ => return false,
             }
             widest = widest.max(j.n_out);
-            total = total.saturating_add(j.n_out);
+            total = total.saturating_add(j.n_out.next_multiple_of(TILE));
         }
         // Tokens per submission: x and each job's y within a binding, x and all the y together
         // (one buffer each) within an allocation.
@@ -2007,7 +2012,7 @@ mod tests {
             assert!(be.upload(&WeightRef::Bf16(&w[..63 * 64]), 63, 64).is_none());
             assert!(be.upload(&WeightRef::Bf16(&w[..64 * 48]), 64, 48).is_none());
             assert!(be.upload(&WeightRef::Bf16(&w[..64 * 32]), 64, 64).is_none());
-            assert!(!be.wants(64, 64, 15) && !be.wants(63, 4096, 4096) && !be.wants(4096, 48, 4096));
+            assert!(!be.wants(64, 64, 15) && !be.wants(63, 4096, 4096) && !be.wants(4096, 47, 4096));
             assert!(be.wants(4096, 4096, 64));
             // A weight of another shape than the job's, and too short an output.
             let dev = be.upload(&WeightRef::Bf16(&w), 64, 64).unwrap();
@@ -2110,6 +2115,48 @@ mod tests {
             let raw = random_blocks(IQ2_S, n, &mut seed);
             let m = GgufMatrix::from_bytes(IQ2_S, &raw, n, 256).unwrap();
             assert!(be.upload(&WeightRef::Gguf(&m), n, 256).is_none());
+        }
+    }
+
+    #[test]
+    fn half_partial_tiles_in_split_and_combined_products() {
+        use crate::ggml::{GgmlType::F16, GgufMatrix, random_blocks};
+        for mut be in backends() {
+            let mut seed = 109;
+            for (n, k) in [(72, 40), (88, 80), (8, 24)] {
+                let bytes = random_blocks(F16, n * k, &mut seed);
+                let m = GgufMatrix::from_bytes(F16, &bytes, n, k).unwrap();
+                let mut dense = vec![0.; n * k];
+                m.dequantize_rows(0, n, &mut dense);
+                let w = WeightRef::Gguf(&m);
+                let range = be.range_limit;
+                be.range_limit = (64 * m.row_bytes() + 16) as u64;
+                let dev = be.upload(&w, n, k).unwrap();
+                be.range_limit = range;
+                for t in [1, 3, 16, 65] {
+                    let x = input(t, k, &mut seed);
+                    let mut a = vec![f32::NAN; t * n];
+                    let mut b = a.clone();
+                    let mut jobs = [
+                        Job {
+                            w: wref(&w),
+                            dev: &dev,
+                            n_out: n,
+                            y: &mut a,
+                        },
+                        Job {
+                            w: wref(&w),
+                            dev: &dev,
+                            n_out: n,
+                            y: &mut b,
+                        },
+                    ];
+                    assert!(be.matmul(&x, t, k, &mut jobs));
+                    assert_eq!(a, b);
+                    let err = row_err(&a, &gemm_ref(&dense, n, k, &x, t), n);
+                    assert!(err < 1e-5, "{n} x {k}, {t} tokens: {err}");
+                }
+            }
         }
     }
 
