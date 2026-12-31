@@ -69,6 +69,7 @@ export function startPolling() {
 /// voice (spoken replies: LFM3-Omni and Haru), video.
 export function serves(m, want) {
   const kind = m.kind || 'chat';
+  if (want === 'rerank') return kind === 'rerank' || kind === 'embedding';
   if (want === 'voice') return !!m.audio_out;
   if (want === 'speech') return (kind === 'speech' && m.audio_out !== 'haru') || m.audio_out === 'lfm3_omni';
   return kind === want;
