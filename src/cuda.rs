@@ -6272,6 +6272,10 @@ impl Backend for CudaBackend {
         true
     }
 
+    fn short_mistral5_prompts(&self) -> bool {
+        self.host_rows && self.sm == (12, 1)
+    }
+
     fn takes_index_scores(&self) -> bool {
         self.host_rows && !self.index_off.load(Ordering::Relaxed) && self.index.get() != Some(&0)
     }
@@ -8517,6 +8521,9 @@ mod tests {
         if !be.host_rows {
             return;
         }
+        for (heads, rows) in [(16, 8), (32, 31)] {
+            sparse_mqa_case(&be, heads, rows, 4096, false);
+        }
         for (heads, rows) in [(16, 33), (16, 257), (32, 131)] {
             sparse_mqa_case(&be, heads, rows, 4096, false);
             if cfg!(target_arch = "aarch64") {
@@ -8533,9 +8540,9 @@ mod tests {
             return;
         }
         for heads in [16, 32] {
-            for rows in [32, 128, 512] {
+            for rows in [4, 8, 16, 32, 128, 512] {
                 sparse_mqa_case(&be, heads, rows, 65536, true);
-                if cfg!(target_arch = "aarch64") {
+                if cfg!(target_arch = "aarch64") && rows >= 32 {
                     sparse_mqa_case(&be, heads, rows, 2048, true);
                 }
             }
@@ -8761,6 +8768,7 @@ mod tests {
         let mut seed = 41;
         for (d, ni, positions, counts) in [
             (128usize, 4usize, 3000usize, vec![3000usize]),
+            (128, 4, 4097, vec![4096, 4097]),
             (128, 4, 4096, vec![0, 100, 4096, 1, 0]),
             (128, 3, 100, vec![100, 31, 77]),
             (128, 4, 700, (0..21).map(|r| 100 + 30 * r).collect::<Vec<_>>()),

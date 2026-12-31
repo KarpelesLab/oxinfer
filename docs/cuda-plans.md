@@ -734,3 +734,42 @@ The 1040 corpus tokens, 290 longer-context tokens and Qwen4 traces
 above matched again. Disabling the weight sweeps with
 `OXINFER_CUDA_MVQT=0` gave the same logits as solo steps on all
 273 tokens checked.
+
+## Single-token MXFP4 experts
+
+For Nano's native packed 768- and 4096-input projections on GB10, a
+warp still computes two rows in the same order. Unrolling four input
+groups per iteration lets the compiler fetch more packed weights ahead
+of the products. The same 5,432 single-token expert launches took
+637.9 ms before and 596.4 ms after in two Nsight Systems profiles.
+
+After a 1,024-token prompt the two 96-token runs in each build gave
+19.6 / 19.6 and 19.7 / 19.8 tokens/s in opposite orders. All 25,165,824
+logits matched on replay in each run. The prompt hidden rows, logged
+indexer positions and logits also matched across builds at both 1,024
+and 4,096 tokens.
+
+## Short Mistral 5 groups
+
+GB10 can score the indexer from two query rows and compute selected
+attention from eight. These paths require direct reads of host pages.
+The indexer still requires 4,194,304 products by default. A single
+step uses the CPU, as does a dense prefix shorter than 32 rows.
+
+The table times Nano's hidden rows after a checkpoint at 16,384 tokens.
+Each entry gives two runs in opposite orders, with one warm-up and
+11 timed passes of the same suffix per run. The CPU column turns off
+device scoring and attention with `OXINFER_MISTRAL5_DEVICE_INDEX=0`
+and `OXINFER_MISTRAL5_DEVICE_ATTN=0`. Both columns use the same build.
+
+| Suffix rows | CPU median (ms) | GB10 median (ms) |
+|---:|---:|---:|
+| 2 | 62.5 / 61.6 | 60.2 / 60.5 |
+| 4 | 85.0 / 85.7 | 80.1 / 80.1 |
+| 8 | 139.5 / 131.1 | 122.2 / 121.7 |
+| 16 | 229.1 / 229.4 | 193.1 / 192.8 |
+| 31 | 376.4 / 376.1 | 318.6 / 320.7 |
+
+All hidden rows, the final token's selected positions at every attention
+layer and its entire logit vector matched byte for byte, including the
+one- and 32-row controls. The checks also passed at 4,096 tokens.

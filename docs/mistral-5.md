@@ -815,7 +815,8 @@ past 65,536:
   | 8 | 131,072 | 0.654 → 0.463 | 131.64 → 111.20 |
 
 - **CUDA indexer scoring** runs by default on a GPU that can read the host's
-  pages directly, for at least 32 queries and 4,194,304 products in the group.
+  pages directly. A group needs at least 4,194,304 products and at least two
+  queries on GB10 or 32 on other devices.
   `OXINFER_MISTRAL5_DEVICE_INDEX=0` keeps scoring on the CPU. A value of `1`
   lets the device score shorter groups too, subject to the same product floor.
   On Nano's 65,536-token prompt the first CUDA kernel gave 78.2 tok/s against
@@ -999,7 +1000,8 @@ A CUDA device with direct access to host pages computes attention over the
 2048 positions the indexer selected for each token by default. Set
 `OXINFER_MISTRAL5_DEVICE_ATTN=0` to keep this work on the CPU.
 This applies to f32 KV caches, a single 256-wide KV head, 16 or 32 query
-heads and at least 32 query rows. The selection lists and cached rows stay in
+heads and at least eight selected rows on GB10 or 32 elsewhere. The dense
+prefix still needs 32 rows. The selection lists and cached rows stay in
 host memory. The scores use up to 32 MiB of device scratch. Each group of
 16 heads shares its loads from the keys and values. The kernel keeps the CPU's
 eight partial sums for the scores and position order for both the softmax sum

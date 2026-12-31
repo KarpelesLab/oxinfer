@@ -269,6 +269,11 @@ pub trait Backend: Send + Sync {
     fn takes_index_scores(&self) -> bool {
         false
     }
+    /// Whether short Mistral 5 groups benefit from device scoring
+    /// and sparse attention with the host's reference checks enabled.
+    fn short_mistral5_prompts(&self) -> bool {
+        false
+    }
     /// Bind the keys once for all groups of a prompt. The default
     /// backend already has direct access to host pointers.
     fn index_scorer<'a>(&'a self, keys: &'a [f32], d: usize, ni: usize) -> Option<Box<IndexScorer<'a>>> {

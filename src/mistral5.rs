@@ -1934,12 +1934,17 @@ fn device_attention(
     out: &mut [f32],
 ) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if t < 32 || !cache.is_f32() || !*ON.get_or_init(|| std::env::var("OXINFER_MISTRAL5_DEVICE_ATTN").map_or(true, |v| v.trim() != "0")) {
+    if t < 8 || !cache.is_f32() || !*ON.get_or_init(|| std::env::var("OXINFER_MISTRAL5_DEVICE_ATTN").map_or(true, |v| v.trim() != "0")) {
         return false;
     }
     let Some(be) = crate::gpu::active() else {
         return false;
     };
+    // A short dense pass uses the step order. Only the selected
+    // suffix can use the same kernel as a long prompt.
+    if t < 32 && (sel.is_none() || !be.short_mistral5_prompts()) {
+        return false;
+    }
     let _timer = prof::start(Cat::Attention);
     let (k, v) = cache.data();
     be.mistral5_attention(&mut crate::gpu::AttnJob {
@@ -1981,16 +1986,16 @@ fn index_select(q: &[f32], w: &[f32], keys: &[f32], d: usize, ni: usize, counts:
 /// host's cores are done before a submission is.
 const DEVICE_INDEX_MIN: usize = 1 << 22;
 
-/// Use the device on prompt groups. Very short groups, including
-/// steps and speculative verification, keep the CPU path by default.
-/// `OXINFER_MISTRAL5_DEVICE_INDEX=1` also tries those, `=0` none.
-fn device_index_requested(n: usize, work: usize) -> bool {
-    static SET: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+/// GB10 can score short prompt tails and verification groups too.
+/// Keep single steps on the host by default. A value of 1 for
+/// `OXINFER_MISTRAL5_DEVICE_INDEX` also tries those, 0 skips all.
+fn device_index_requested(be: &dyn crate::gpu::Backend, n: usize, work: usize) -> bool {
+    static SET: std::sync::OnceLock<(Option<usize>, usize)> = std::sync::OnceLock::new();
     let &(rows, min) = SET.get_or_init(|| {
         let rows = match std::env::var("OXINFER_MISTRAL5_DEVICE_INDEX").as_deref().map(str::trim) {
-            Ok("0") => usize::MAX,
-            Ok("1") => 1,
-            _ => 32,
+            Ok("0") => Some(usize::MAX),
+            Ok("1") => Some(1),
+            _ => None,
         };
         let min = std::env::var("OXINFER_MISTRAL5_DEVICE_INDEX_MIN")
             .ok()
@@ -1998,6 +2003,7 @@ fn device_index_requested(n: usize, work: usize) -> bool {
             .unwrap_or(DEVICE_INDEX_MIN);
         (rows, min)
     });
+    let rows = rows.unwrap_or_else(|| if be.short_mistral5_prompts() { 2 } else { 32 });
     n >= rows && work >= min
 }
 
@@ -2078,10 +2084,10 @@ impl IndexSelection<'_> {
 fn index_select_device(q: &[f32], w: &[f32], keys: &[f32], d: usize, ni: usize, counts: &[usize], topk: usize) -> Option<Vec<Vec<u32>>> {
     let n = counts.len();
     let work = counts.iter().sum::<usize>().saturating_mul(ni * d);
-    if !device_index_requested(n, work) {
+    let be = crate::gpu::active()?;
+    if !device_index_requested(be, n, work) {
         return None;
     }
-    let be = crate::gpu::active()?;
     // Other devices should not allocate a 32 MiB score buffer only
     // to discard it when the first group is declined.
     if !be.takes_index_scores() {
@@ -5210,7 +5216,7 @@ pub(crate) mod tests {
         };
         let (d, k) = (128, 2048);
         for ni in [4, 8] {
-            for n in [1, 512] {
+            for n in [1, 2, 8, 16, 512] {
                 for positions in [4096, 8192, 16384, 65536, 131072] {
                     // Mirror a native device prompt. Reuse both score
                     // buffers after warmup, as the attention layers do.
