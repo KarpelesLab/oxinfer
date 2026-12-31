@@ -1100,6 +1100,7 @@ impl Engine {
         dims: (usize, usize),
         act: Option<f32>,
         items: usize,
+        mma: bool,
     ) {
         #[repr(C)]
         struct P {
@@ -1113,7 +1114,8 @@ impl Engine {
             inv: f32,
             act: u32,
             nr: u32,
-            _p: [u32; 2],
+            mma: u32,
+            _p: u32,
         }
         let (n_out, n_in) = dims;
         let clamp = act.unwrap_or(1.0);
@@ -1138,11 +1140,13 @@ impl Engine {
                 inv: 1.0 / clamp,
                 act: act.is_some() as u32,
                 nr: nr as u32,
-                _p: [0; 2],
+                mma: mma as u32,
+                _p: 0,
             },
             5,
         );
-        e.dispatch((n_out.div_ceil(32 * nr), items), 32);
+        let rows = if mma { 8 } else { 32 * nr };
+        e.dispatch((n_out.div_ceil(rows), items), 32);
     }
 
     /// [`Op::XSum`] on `rows` rows (`at.x` the experts' outputs): `dims` is (`l`, experts a row).
@@ -1220,6 +1224,9 @@ impl Engine {
                 return false;
             }
             let ni = items.len();
+            // The matrix kernel groups eight tokens. On sparse batches the
+            // scalar kernel fills more lanes, even for the largest experts.
+            let mma = n >= 128 && n * k >= 6 * mx.ne && super::decode::mma_chains(self.be);
             // SAFETY: the buffer holds `cap` rows of each part (sized above), n <= cap, and
             // at most n k items.
             unsafe {
@@ -1236,7 +1243,7 @@ impl Engine {
                     yrs: k * f,
                     ss: 0,
                 };
-                self.enc_xpg(e, [b0, b1], mx.tabs[0], &a1, false, (f, l), Some(mx.clamp), ni);
+                self.enc_xpg(e, [b0, b1], mx.tabs[0], &a1, false, (f, l), Some(mx.clamp), ni, mma);
                 e.barrier();
                 let a2 = XpAt {
                     x: (buf, o_a),
@@ -1246,7 +1253,7 @@ impl Engine {
                     yrs: k * l,
                     ss: 0,
                 };
-                self.enc_xpg(e, [b0, b1], mx.tabs[1], &a2, true, (l, f), None, ni);
+                self.enc_xpg(e, [b0, b1], mx.tabs[1], &a2, true, (l, f), None, ni, mma);
                 e.barrier();
                 let a3 = XpAt {
                     x: (buf, o_o),
@@ -1867,6 +1874,21 @@ mod tests {
             same(&part, &want[r0 * l..(r0 + n) * l]),
             "a token's values depend on the pass it is in"
         );
+        // A 128-token pass can use matrices on devices with fused chains.
+        // Exercise each possible last group size against short scalar passes.
+        let fixed = sels[..2 * k].repeat(128 + PAIRS);
+        for extra in 0..PAIRS {
+            let rows = 128 + extra;
+            let mut all = vec![0f32; rows * l];
+            assert!(eng.experts(&mx, &xs[..rows * l], &fixed[..rows * 2 * k], rows, &mut all));
+            for (chunk, out) in all.chunks(64 * l).enumerate() {
+                let count = out.len() / l;
+                let start = chunk * 64 * l;
+                let mut part = vec![0f32; out.len()];
+                assert!(eng.experts(&mx, &xs[start..start + out.len()], &fixed[..count * 2 * k], count, &mut part));
+                assert!(same(out, &part), "last group of {extra} pairs, chunk {chunk}");
+            }
+        }
         // Pick the same experts in each row so each kernel sees
         // exactly 1..=PAIRS pairs. Clear the reused outputs in between.
         let fixed = sels[..2 * k].repeat(PAIRS);

@@ -6,6 +6,7 @@
 // row is computed from its own input row alone: a token's values do not depend on the rows
 // beside it.
 #include <metal_stdlib>
+#include <metal_simdgroup_matrix>
 using namespace metal;
 
 // The kernels that norm a row share one layout: 1024 "places" a row, place v holding the
@@ -189,7 +190,7 @@ kernel void m5_route(device const float* logits [[buffer(0)]], device const floa
 // SIMD-group `nr` (at most 4) rows (grid x), a slot a grid row, a token a grid layer: lane l
 // adds a row's blocks of 32 values l, l + 32, ..., and the lanes' sums are added. `mxfp4_h[b]`
 // is byte b's two values as halves (doubled, the scale halved: ggml's table).
-struct M5Xp { uint n_out; uint n_in; uint xs; uint xrs; uint yrs; uint ss; float clamp; float inv; uint act; uint nr; uint _p1; uint _p2; };
+struct M5Xp { uint n_out; uint n_in; uint xs; uint xrs; uint yrs; uint ss; float clamp; float inv; uint act; uint nr; uint mma; uint _p; };
 template <uint ROWS, uint BLOCKS>
 inline void m5_xp_rows(device const uchar* codes, device const uchar* scales, device const float4* xv, device float* y,
                        constant M5Xp& p, uint group, uint lane) {
@@ -258,7 +259,7 @@ kernel void m5_xp(device const uchar* base [[buffer(0)]], device const ulong* ta
 // block, in one order whatever the item and the pass it is in. (m5_xp spreads one row over a
 // SIMD-group to have a step's few rows soon, and reads the expert once a token.)
 #define M5_PAIRS 8
-struct M5Xg { uint n_out; uint n_in; uint xs; uint xrs; uint yrs; uint is; float clamp; float inv; uint act; uint nr; uint _p1; uint _p2; };
+struct M5Xg { uint n_out; uint n_in; uint xs; uint xrs; uint yrs; uint is; float clamp; float inv; uint act; uint nr; uint mma; uint _p; };
 // With a runtime pair count the innermost loop dynamically indexed
 // both the input offsets and the independent f32 accumulators. Give
 // each group size a constant bound, with no reads of padded pairs.
@@ -313,12 +314,77 @@ inline void m5_xpg_body(device const uchar* base, device const ulong* tab, devic
     }
 }
 
+// A partial sum for two pairs of one row. On a GPU with verified
+// fused chains (mma_chains), zero-padding the 4 products to 8 gives
+// the same partial as m5_xpg_body's four fma instructions.
+inline float2 m5_xpg_sum(float2 w, float2 x) {
+    simdgroup_float8x8 a, b, c(0.f);
+    a.thread_elements()[0] = w.x;
+    a.thread_elements()[1] = w.y;
+    b.thread_elements()[0] = x.x;
+    b.thread_elements()[1] = x.y;
+    simdgroup_multiply_accumulate(c, a, b, c);
+    return float2(c.thread_elements()[0], c.thread_elements()[1]);
+}
+
+// Eight output rows by eight (token, slot) pairs in one SIMD-group.
+// A 32-weight block contributes eight independent four-term chains.
+// Preserve their reduction order and apply the exponent only at the end.
+inline void m5_xpg_matrix(device const uchar* base, device const ulong* tab, device const float* x, device float* y,
+                          device const uint* it, constant M5Xg& p, device const uchar* base1, uint lane, uint tg) {
+#pragma clang fp contract(off)
+    uint fr = (lane / 16) * 4 + (lane % 8) / 2, fc = ((lane / 8) % 2) * 4 + (lane % 2) * 2;
+    uint row = tg * 8 + fr, e = it[0], nb = p.n_in / 32;
+    // Extra columns read the last valid pair. Only live columns store.
+    uint j = min(fc, it[1] - 1), k = min(fc + 1, it[1] - 1);
+    uint2 token(it[2 + 2 * j], it[2 + 2 * k]), slot(it[3 + 2 * j], it[3 + 2 * k]);
+    ulong2 xo = ulong2(token) * p.xrs + ulong2(slot) * p.xs + 8 * (fr % 4);
+    ulong2 yo = ulong2(token) * p.yrs + ulong2(slot) * p.n_out + row;
+    ulong tc = tab[2 * e], ts = tab[2 * e + 1], low = 0x7fffffffffffffffUL;
+    device const uchar* C = ((tc >> 63) != 0 ? base1 : base) + (tc & low) + (ulong)row * (p.n_in / 2) + 4 * (fc % 4);
+    device const uchar* S = ((ts >> 63) != 0 ? base1 : base) + (ts & low) + (ulong)row * nb;
+    float2 acc = 0.f;
+    for (uint c = 0; c < nb; c++) {
+        uint e8 = S[c];
+        float d = e8 < 2 ? as_type<float>(0x00200000u << e8) : as_type<float>((e8 - 1) << 23);
+        uchar4 a = uchar4(*(device const packed_uchar4*)(C + 16 * c));
+        uchar4 b = uchar4(*(device const packed_uchar4*)(C + 16 * c + 4));
+        float2 v[8];
+        for (uint h = 0; h < 2; h++) {
+            float4 xa = fr < 4 ? *(device const float4*)(x + xo.x + 32 * c + 4 * h) : 0.f;
+            float4 xb = fr < 4 ? *(device const float4*)(x + xo.y + 32 * c + 4 * h) : 0.f;
+            for (uint i = 0; i < 2; i++) {
+                float2 u = float2(as_type<half2>(mxfp4_h[a[2 * h + i]]));
+                float2 t = float2(as_type<half2>(mxfp4_h[b[2 * h + i]]));
+                for (uint m = 0; m < 2; m++) {
+                    uint col = 2 * i + m;
+                    float2 w = fc < 4 ? float2(u[m], t[m]) : float2(0.f);
+                    v[4 * h + col] = m5_xpg_sum(w, float2(xa[col], xb[col]));
+                }
+            }
+        }
+        float2 left = (v[0] + v[4]) + (v[1] + v[5]), right = (v[2] + v[6]) + (v[3] + v[7]);
+        acc += d * (left + right);
+    }
+    if (p.act != 0) {
+        float2 g = p.clamp * precise::tanh(max(acc, 0.f) * p.inv);
+        acc = g * g;
+    }
+    if (fc < it[1]) y[yo.x] = acc.x;
+    if (fc + 1 < it[1]) y[yo.y] = acc.y;
+}
+
 kernel void m5_xpg(device const uchar* base [[buffer(0)]], device const ulong* tab [[buffer(1)]], device const float* x [[buffer(2)]],
                    device float* y [[buffer(3)]], device const uint* items [[buffer(4)]], constant M5Xg& p [[buffer(5)]],
                    device const uchar* base1 [[buffer(6)]],
                    uint2 tg [[threadgroup_position_in_grid]], uint ti [[thread_index_in_threadgroup]]) {
 #pragma clang fp contract(off)
     device const uint* it = items + (ulong)tg.y * p.is;
+    if (p.mma != 0 && it[1] >= 5) {
+        m5_xpg_matrix(base, tab, x, y, it, p, base1, ti, tg.x);
+        return;
+    }
+    if (tg.x * 32 * p.nr >= p.n_out) return;
     switch (it[1]) {
 #define M5_CASE(M) case M: m5_xpg_body<M>(base, tab, x, y, it, p, base1, ti, tg); break;
         M5_CASE(1) M5_CASE(2) M5_CASE(3) M5_CASE(4)

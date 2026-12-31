@@ -1589,6 +1589,31 @@ grows.
   | 512 | 501.2 | 513.0 |
   | 1,024 | 563.7 | 586.1 |
   | 2,048 | 588.1 | 606.5 |
+- **MXFP4 prompt projections on Metal.** For a group of five to eight
+  tokens using the same expert, a SIMD-group can now compute eight
+  output rows at once. Each block of 32 weights uses the same eight
+  four-term sums and the same reduction order as the scalar kernel.
+  This runs only on GPUs where the on-device check confirms exact fused
+  multiply-add chains, for chunks of at least 128 tokens with at least
+  six token assignments per expert on average.
+
+  These are prompt rates with the BF16 change above already in both
+  builds, using the same M3 Ultra, checkpoint and benchmark procedure.
+  The 16 greedy IDs and top-five log probabilities after each prompt
+  matched bit for bit. The two shorter prompts use the scalar kernel.
+
+  | Prompt tokens | Before, tok/s | Grouped MXFP4, tok/s |
+  |---:|---:|---:|
+  | 128 | 371.7 | 367.8 |
+  | 256 | 431.5 | 429.4 |
+  | 512 | 511.7 | 518.1 |
+  | 1,024 | 590.5 | 606.1 |
+  | 2,048 | 604.9 | 632.2 |
+
+  A separate `mistral5_check --long` run used 513-token chunks. The
+  build before both projection changes, the one with just BF16 and
+  the one with both matched byte for byte on all 4,631 prompt hidden
+  rows, final index selections and 13 logit rows.
 - **Kept in memory whole, not streamed.** The release (63.3 GB) is more than 60% of 96
   GiB, where the general rule streams a checkpoint (8.3 GB resident, the experts read on
   demand through a 63 GB page cache). A device does not read streamed experts: their pages
