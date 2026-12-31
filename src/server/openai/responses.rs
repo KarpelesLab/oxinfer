@@ -68,6 +68,13 @@ pub(in crate::server) fn history(body: &Value) -> ApiResult<Vec<Value>> {
                     return Err(input_error("message content must be text or a list of parts"));
                 }
                 let mut message = json!({"role":role});
+                if role == "user" {
+                    for field in ["pan_and_scan", "max_soft_tokens"] {
+                        if let Some(v) = item.get(field) {
+                            message[field] = v.clone();
+                        }
+                    }
+                }
                 if role == "assistant" {
                     if let Some(parts) = content.as_array_mut() {
                         for p in parts {
@@ -182,6 +189,8 @@ fn chat_body(body: &Value) -> ApiResult<Value> {
         "no_repeat_ngram_size",
         "reasoning_effort",
         "chat_template_kwargs",
+        "pan_and_scan",
+        "max_soft_tokens",
     ] {
         if let Some(v) = body.get(k) {
             oa[k] = v.clone();
@@ -562,6 +571,27 @@ fn stream(api: &Api, req: &ChatRequest, id: &str, mut response: Value, pending: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detail_settings_follow_images_in_stored_responses() {
+        let mut body = json!({"model":"m","pan_and_scan":true,"max_soft_tokens":512,"input":[
+            {"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,YQ=="}]},
+            {"role":"user","pan_and_scan":false,"max_soft_tokens":80,"content":[{"type":"input_image","image_url":"data:image/png;base64,Yg=="}]},
+            {"role":"user","content":"Just text"},
+            {"role":"user","pan_and_scan":null,"max_soft_tokens":null,"content":[{"type":"input_file","file_data":"data:image/png;base64,Yw=="}]}
+        ]});
+        store::keep_image_settings(&mut body).unwrap();
+        assert!(body["input"][2].get("pan_and_scan").is_none());
+        // A later turn changes the defaults. The previous images still
+        // have their own budgets, including the explicit per-turn override.
+        body["pan_and_scan"] = false.into();
+        body["max_soft_tokens"] = 64.into();
+        let req = ChatRequest::parse(&chat_body(&body).unwrap()).unwrap();
+        assert_eq!(req.messages.len(), 4);
+        for (message, expected) in req.messages.iter().zip([(true, 512), (false, 80), (false, 64), (true, 512)]) {
+            assert_eq!((message.pan_and_scan, message.max_soft_tokens), expected);
+        }
+    }
 
     #[test]
     fn replay_a_reasoning_turn_with_parallel_calls() {

@@ -22,6 +22,10 @@ pub(super) fn tools(_ctx: &Context<'_>) -> Vec<Value> {
     let mut inference = |name: &str, desc: &str, mut props: Value, required: &[&str]| {
         props["model"] = json!({"type":"string","minLength":1,"description":"Served model ID."});
         props["params"] = json!({"type":"object","description":"Additional native API body fields. Omit streaming options. Do not repeat fields supplied above."});
+        if matches!(name, "chat" | "messages" | "responses" | "count_tokens") {
+            props["pan_and_scan"] = json!({"type":"boolean","description":"Include detail crops for large MiniCPM-o images or elongated Gemma 3 images. Off by default. Chat and Responses also accept per-message settings."});
+            props["max_soft_tokens"] = json!({"type":"integer","minimum":0,"maximum":65536,"description":"Image token budget per photo, model specific. Zero uses the model default."});
+        }
         let mut keys = vec!["model"];
         keys.extend_from_slice(required);
         out.push(tool(&format!("oxinfer_{name}"), desc, props, &keys, false));
@@ -31,9 +35,7 @@ pub(super) fn tools(_ctx: &Context<'_>) -> Vec<Value> {
         "Generate a chat reply. Supply prompt for one turn or OpenAI messages for history, attachments and tool results. Match user parts to capabilities: image_url for image-input, video_url for video-input, input_audio with data (base64) and format for audio-input. Use response_format for structured output. Speech-to-speech models require a user input_audio part and params.modalities of [\"text\",\"audio\"].",
         json!({"prompt":text,"system":text,"messages":messages,"tools":functions,"tool_choice":{"type":["string","object"]},
             "response_format":{"type":"object","examples":[{"type":"json_object"},{"type":"json_schema","json_schema":{"name":"answer","schema":{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]}}}]},
-            "temperature":number,"max_tokens":int,"max_completion_tokens":int,"seed":int,"reasoning_effort":{"type":["string","integer"]},"enable_thinking":flag,"thinking_budget":int,
-            "pan_and_scan":{"type":"boolean","description":"Include detail crops for large MiniCPM-o images or elongated Gemma 3 images. Off by default. Can be set per message."},
-            "max_soft_tokens":{"type":"integer","minimum":0,"maximum":65536,"description":"Image token budget per photo, model specific. Zero uses the model default. Can be set per message."}}),
+            "temperature":number,"max_tokens":int,"max_completion_tokens":int,"seed":int,"reasoning_effort":{"type":["string","integer"]},"enable_thinking":flag,"thinking_budget":int}),
         &[],
     );
     inference(
@@ -57,8 +59,8 @@ pub(super) fn tools(_ctx: &Context<'_>) -> Vec<Value> {
     );
     inference(
         "count_tokens",
-        "Count tokens before generation. Supply messages for Anthropic Messages or input for OpenAI Responses, with matching native options.",
-        json!({"messages":{"type":"array","items":{"type":"object"}},"input":inputs,"system":{"type":["string","array"]},"instructions":text,"tools":functions}),
+        "Count tokens before generation. Supply messages for Anthropic Messages or input for OpenAI Responses, with matching native options. Include previous_response_id with input to count stored history.",
+        json!({"messages":{"type":"array","items":{"type":"object"}},"input":inputs,"previous_response_id":text,"system":{"type":["string","array"]},"instructions":text,"tools":functions}),
         &[],
     );
     inference(
@@ -307,6 +309,9 @@ fn body(name: &str, args: &Value) -> Result<Value, String> {
     }
     if name == "count_tokens" && fields.contains_key("input") == fields.contains_key("messages") {
         return Err("supply either input or messages".into());
+    }
+    if name == "count_tokens" && fields.contains_key("messages") && fields.contains_key("previous_response_id") {
+        return Err("previous_response_id requires Responses input".into());
     }
     // The native speech endpoint streams raw PCM. WAV is a complete response.
     if name == "speech" && fields.get("response_format").is_some_and(|v| v != "wav") {

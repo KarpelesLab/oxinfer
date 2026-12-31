@@ -1818,6 +1818,8 @@ fn anthropic_to_openai(v: &Value, signer: Option<&super::sign::ThinkingSigner>) 
         ("truncate_history_thinking", "truncate_history_thinking"),
         ("response_format", "response_format"),
         ("return_token_ids", "return_token_ids"),
+        ("pan_and_scan", "pan_and_scan"),
+        ("max_soft_tokens", "max_soft_tokens"),
     ] {
         if let Some(x) = v.get(from).filter(|x| !x.is_null()) {
             out[to] = x.clone();
@@ -2241,11 +2243,9 @@ pub(super) fn count_tokens(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
 /// Tokenize exactly what generation would read, including role markers,
 /// tools and history. Counting does not take a session or start a new turn.
 ///
-/// With images the count is exact for DeepSeek V4.1: an image takes the positions of its span,
-/// which follow from its size and the tower's geometry (the patch size, the merge ratio, the
-/// budget: [`crate::deepseek41_vision::plan`]), so the images are read for their size and the
-/// tower is not run. Requests with other media, or to a model whose soft tokens need its
-/// encoder, are counted by the estimate.
+/// DeepSeek V4.1 and MiniCPM-o can size image spans without running
+/// the vision tower. MiniCPM-o can also count sampled frames and audio.
+/// Other media can require an encoder, in which case Messages estimates.
 fn exact_count(api: &Api, oa: &Value) -> ApiResult<Option<usize>> {
     let Ok(mut req) = ChatRequest::parse_with(oa, ANTHROPIC_MAX_STOP) else {
         return Ok(None);
@@ -2254,6 +2254,7 @@ fn exact_count(api: &Api, oa: &Value) -> ApiResult<Option<usize>> {
     api.models.check(&req.model, Kind::Chat)?;
     let lease = api.models.acquire_chat(&req.model, None)?;
     if req.has_images()
+        && !lease.pool.counts_minicpmo_media()
         && lease
             .pool
             .chat_format()

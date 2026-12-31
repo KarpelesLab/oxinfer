@@ -417,23 +417,38 @@ fn details(width: usize, height: usize, budget: usize) -> Option<Details> {
     best
 }
 
-impl Vision {
-    pub(crate) fn picture(&self, rgb: &[u8], width: usize, height: usize, slice: bool, limit: usize) -> Result<Picture> {
+impl Picture {
+    /// Determine the prompt layout before allocating embeddings. Token
+    /// counting and inference must choose exactly the same crops.
+    pub(crate) fn plan(width: usize, height: usize, slice: bool, limit: usize) -> Result<Self> {
         let (w, h) = patch_grid(width, height)?;
         let n = w * h / 16;
         ensure!(
             limit == 0 || n <= limit,
             "MiniCPM-o image needs {n} tokens, above --max-soft-tokens {limit}"
         );
-        let (emb, gw, gh) = self.encode(rgb, width, height)?;
         let mut picture = Picture {
-            emb,
-            grids: vec![(gh, gw)],
+            emb: Vec::new(),
+            grids: vec![(h / 4, w / 4)],
             cols: 0,
         };
         let budget = if limit == 0 { usize::MAX } else { limit - n };
         if slice && let Some(Details { cols, rows, w, h }) = details(width, height, budget) {
             picture.cols = cols;
+            picture.grids.resize(1 + cols * rows, (h / 4, w / 4));
+        }
+        Ok(picture)
+    }
+}
+
+impl Vision {
+    pub(crate) fn picture(&self, rgb: &[u8], width: usize, height: usize, slice: bool, limit: usize) -> Result<Picture> {
+        let mut picture = Picture::plan(width, height, slice, limit)?;
+        picture.emb = self.encode(rgb, width, height)?.0;
+        if let Some(&(gh, gw)) = picture.grids.get(1) {
+            let (w, h) = (gw * 4, gh * 4);
+            let cols = picture.cols;
+            let rows = (picture.grids.len() - 1) / cols;
             let (cw, ch) = (w * PATCH, h * PATCH);
             // A single bicubic resize before cropping keeps filters continuous
             // at cell boundaries. Reuse one cell buffer in raster order.
@@ -446,7 +461,6 @@ impl Vision {
                         dst.copy_from_slice(&refined[at..at + cw * 3]);
                     }
                     picture.emb.extend(self.encode_patches(&cell, w, h));
-                    picture.grids.push((h / 4, w / 4));
                 }
             }
         }
@@ -457,6 +471,16 @@ impl Vision {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counts_detail_tokens_without_the_encoder() {
+        for (slice, limit, tokens) in [(false, 0, 64), (true, 0, 320), (true, 80, 64), (true, 320, 320)] {
+            let picture = Picture::plan(896, 896, slice, limit).unwrap();
+            assert!(picture.emb.is_empty());
+            assert_eq!(picture.placeholder(0).matches("<unk>").count(), tokens);
+        }
+        assert!(Picture::plan(896, 896, true, 63).is_err());
+    }
 
     #[test]
     fn detail_grid_and_placeholders() {

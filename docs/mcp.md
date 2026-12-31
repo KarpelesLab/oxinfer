@@ -273,7 +273,7 @@ emitted by a chat model are for the caller to handle.
 | `oxinfer_chat` | `prompt` or OpenAI `messages`, optional `system`, `tools`, `tool_choice`, `response_format` |
 | `oxinfer_complete` | `prompt`, optional infill `suffix` |
 | `oxinfer_responses`, `oxinfer_messages` | OpenAI `input` or Anthropic `messages`, respectively |
-| `oxinfer_count_tokens` | `input` for Responses or `messages` for Anthropic |
+| `oxinfer_count_tokens` | `input` for Responses, optionally with `previous_response_id` to include saved history, or `messages` for Anthropic |
 | `oxinfer_tokenize`, `oxinfer_detokenize` | Encode `prompt` or `messages`, decode `tokens` |
 | `oxinfer_embeddings`, `oxinfer_rerank` | Embed `input` or rank `documents` against a `query` with a cross-encoder or text embedding model. Use `include` for [extra vectors](embeddings.md#optional-embedding-outputs) or `weights` for [hybrid retrieval](embeddings.md#ranking-documents) with BGE-M3 |
 | `oxinfer_systemone`, `oxinfer_perturbations` | Clef-2 `state` and `questions`, or CellGemma `decoder` and perturbation fields |

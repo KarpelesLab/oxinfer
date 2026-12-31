@@ -54,9 +54,18 @@ can appear in a turn. Audio takes base64 in `input_audio.data` and a format
 such as `wav` in `input_audio.format`. The server lists the available inputs
 according to the installed encoders. For detail crops, set `pan_and_scan` to
 `true` and optionally set `max_soft_tokens` on the request or on individual
-user messages. Message settings take precedence. Web chat offers **Include
+user messages. Message settings take precedence. The Responses API accepts
+the same controls and keeps each image's settings in stored history. The
+Messages API accepts the controls on the request. Web chat offers **Include
 detail crops** when you attach an image. This setting travels with that
 message when you continue the conversation.
+
+Use `oxinfer_count_tokens` with the same Responses or Messages input to
+budget a turn before sending it. The count includes delimiters, detail
+grids and sampled frames. Audio length is measured after resampling.
+Counting reads the media and can load the language model but skips the
+vision and audio encoders. A generated [MCP image ID](mcp.md#reuse-a-generated-image)
+can stand in for the image URL in both the count and the generation call.
 
 ## Verification
 

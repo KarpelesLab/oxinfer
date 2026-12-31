@@ -893,10 +893,14 @@ impl EnginePool {
         conversation::ConversationDates::lookup(&self.dates, system, messages)
     }
 
+    pub(crate) fn counts_minicpmo_media(&self) -> bool {
+        crate::minicpmo::is_model(&self.media.0)
+    }
+
     /// The placeholders of a message's attachments as the engine writes them in the prompt,
     /// for the models whose soft tokens are counted without their encoder
-    /// ([`crate::mm::deepseek41_placeholders`]: DeepSeek V4.1, whose image spans follow from the
-    /// images' sizes); None for the others. No session is taken. For
+    /// (DeepSeek V4.1 images and MiniCPM-o images, sampled frames and audio).
+    /// Returns None for other models. No session is taken. For
     /// [`crate::engine::conversation_ids_with`].
     pub fn media_placeholders(&self, media: &Attachments) -> Result<Option<String>> {
         let mut req = crate::mm::MmRequest::new(&self.media.0, &media.images, &media.audios);
@@ -904,6 +908,15 @@ impl EnginePool {
         req.max_soft_tokens = media.max_soft_tokens;
         req.pan_and_scan = media.pan_and_scan;
         req.mmproj = self.media.1.clone();
+        if self.counts_minicpmo_media() {
+            req.video = media.video.clone();
+            return crate::mm::minicpmo_placeholders(
+                &req,
+                #[cfg(feature = "oxideav")]
+                media.frames(),
+            )
+            .map(Some);
+        }
         crate::mm::deepseek41_placeholders(&req)
     }
 

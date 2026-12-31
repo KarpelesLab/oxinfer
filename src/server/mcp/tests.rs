@@ -269,6 +269,41 @@ fn local_cache_counters_without_gui() {
 }
 
 #[test]
+fn count_responses_continuation_with_the_callers_history() {
+    let dir = TestDir::new("mcp-previous");
+    let path = dir.path().join("model");
+    crate::glimmer::tiny::write_engine_model(&path).unwrap();
+    let api = server(
+        &dir,
+        &format!("api_key=one;response_store_mb=2;model=g={},device=cpu", path.display()),
+    );
+    let mut key_req = ApiRequest::post_json("/v1/keys", r#"{"name":"other","role":"user"}"#);
+    key_req.authorization = Some("Bearer one".into());
+    let other = send(&api, &key_req, 200);
+    let call = |key: &str, name: &str, args: Value| rpc(&api, "tools/call", json!({"name":name,"arguments":args}), key)["result"].clone();
+    let first = call(
+        "one",
+        "oxinfer_responses",
+        json!({"model":"g","input":"Hello","store":true,"max_output_tokens":4,"temperature":0}),
+    );
+    let id = &first["structuredContent"]["id"];
+    assert!(id.is_string(), "{first}");
+    let mut next = json!({"model":"g","input":"Then what?","previous_response_id":id,"pan_and_scan":true,"max_soft_tokens":512});
+    assert_eq!(
+        call(other["key"].as_str().unwrap(), "oxinfer_count_tokens", next.clone())["isError"],
+        true
+    );
+    let count = call("one", "oxinfer_count_tokens", next.clone());
+    assert!(count["structuredContent"]["input_tokens"].is_number(), "{count}");
+    next["max_output_tokens"] = 4.into();
+    let reply = call("one", "oxinfer_responses", next);
+    assert_eq!(
+        count["structuredContent"]["input_tokens"], reply["structuredContent"]["usage"]["input_tokens"],
+        "{reply}"
+    );
+}
+
+#[test]
 fn permissions_and_inference_follow_the_api() {
     let dir = TestDir::new("mcp-api");
     let path = dir.path().join("model");

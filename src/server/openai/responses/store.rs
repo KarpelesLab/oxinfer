@@ -336,12 +336,40 @@ fn input_items(body: &mut Value) -> ApiResult<Vec<Value>> {
     }
 }
 
+/// Resolve image defaults before saving new inputs so a continuation's
+/// settings cannot change the visual tokens of earlier turns.
+pub(super) fn keep_image_settings(body: &mut Value) -> ApiResult<()> {
+    let pan = boolean(body, "pan_and_scan")?.unwrap_or(false);
+    let budget = super::super::image_budget(body)?.unwrap_or(0);
+    for item in body.get_mut("input").and_then(Value::as_array_mut).into_iter().flatten() {
+        if item["role"] == "user"
+            && item["content"].as_array().is_some_and(|parts| {
+                // A file part can be an image too. Leave file decoding
+                // to chat parsing, which ignores these fields for text.
+                parts.iter().any(|p| {
+                    matches!(
+                        p["type"].as_str(),
+                        Some("input_image" | "image_url" | "image" | "input_file" | "file")
+                    )
+                })
+            })
+        {
+            if item["pan_and_scan"].is_null() {
+                item["pan_and_scan"] = pan.into();
+            }
+            if item["max_soft_tokens"].is_null() {
+                item["max_soft_tokens"] = budget.into();
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Expand only the items, never the old instructions, model or sampling
 /// settings. Re-validate tool pairs and media together with the new input.
 pub(super) fn prepare(api: &Api, req: &ApiRequest, body: &mut Value, count: bool) -> ApiResult<Option<Pending>> {
     let store = boolean(body, "store")?.unwrap_or(false);
-    let previous = string(body, "previous_response_id")?;
-    if !store && previous.is_none() {
+    if !store && string(body, "previous_response_id")?.is_none() {
         return Ok(None);
     }
     let limit = api.opts.response_store;
@@ -349,8 +377,9 @@ pub(super) fn prepare(api: &Api, req: &ApiRequest, body: &mut Value, count: bool
         let param = if store { "store" } else { "previous_response_id" };
         return Err(ApiError::bad("response storage is disabled (enable with --response-store-mb or send history in input)").param(param));
     }
+    keep_image_settings(body)?;
     let owner = owner(api, req)?;
-    if let Some(id) = previous {
+    if let Some(id) = string(body, "previous_response_id")? {
         let entry = api.responses.find(&owner, id, false).map_err(|e| e.param("previous_response_id"))?;
         #[derive(serde::Deserialize)]
         struct Reply {

@@ -486,7 +486,9 @@ are unavailable.
   `response.failed` if generation failed.
 - `POST /v1/responses/input_tokens` renders the same prompt as generation
   and returns `{"object":"response.input_tokens","input_tokens":N}`.
-  It does not take a generation session. When the exact number of soft
+  It does not take a generation session. [MiniCPM-o](minicpmo.md) can
+  count its images, sampled video frames and audio without running either
+  tower. When the exact number of soft
   tokens requires a media encoder, this endpoint returns HTTP 400.
 
 #### Stored responses
@@ -706,9 +708,10 @@ other's blocks, and a set key keeps them valid across restarts.
 `/v1/messages/count_tokens` counts the rendered text prompt, including the
 system prompt, tool definitions, role markers and the [conversation date](sessions.md)
 known to the model's pool. It can load a model but does not wait for a
-generation session. DeepSeek V4.1 also counts image positions from the
-image size and tower geometry without running the vision tower. Requests with audio or video, and images for
-the other models, are counted by the estimate. Not supported: the server tools, PDF
+generation session. DeepSeek V4.1 counts image positions from the image
+size and tower geometry. MiniCPM-o counts its overview, detail crops,
+sampled video frames and audio placeholders. Both skip the media encoders.
+Other attachments use an estimate. The API does not support server tools, PDF
 documents, the Batches and Files APIs. In the library it is `Api::handle`
 on that path, in C `oxi_server_handle`.
 

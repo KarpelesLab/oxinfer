@@ -3,7 +3,7 @@
 //! into soft tokens, and mapping them onto the placeholder tokens of the prompt. Gemma 4 takes
 //! images, videos (frames as images with `mm:ss` timestamps) and audio; Qwen3.5 / 3.6 / 3.8 take
 //! images and videos (temporal patches of two frames with `<t seconds>` timestamps, placed with
-//! M-RoPE).
+//! M-RoPE). MiniCPM-o accepts stills with optional detail crops, sampled video frames and audio.
 
 use crate::clock::Instant;
 use crate::safetensors::ModelFiles;
@@ -65,7 +65,7 @@ impl<'a> MmRequest<'a> {
 #[non_exhaustive]
 pub struct MmFrames<'a> {
     pub images: &'a [crate::av::Picture],
-    /// Audio clips (Gemma 4 only).
+    /// Audio clips for Gemma 4 or MiniCPM-o.
     pub audios: &'a [crate::av::AudioClip],
     pub videos: &'a [crate::av::VideoClip],
 }
@@ -269,7 +269,8 @@ pub fn prepare_frames(args: &MmRequest, frames: MmFrames, files: &ModelFiles, te
 
 /// MiniCPM-o uses the same <unk> placeholder for both towers. Keep the
 /// prompt and feature order identical, including frames extracted from clips.
-fn prepare_minicpmo(src: &Sources, hidden: usize) -> Result<(String, Vec<MmFeature>)> {
+/// With no hidden size, render only the prompt. No encoder is opened.
+fn prepare_minicpmo(src: &Sources, hidden: Option<usize>) -> Result<(String, Vec<MmFeature>)> {
     use crate::minicpmo::{self, PLACEHOLDER};
     let req = src.req;
     let mut text = String::new();
@@ -281,16 +282,30 @@ fn prepare_minicpmo(src: &Sources, hidden: usize) -> Result<(String, Vec<MmFeatu
                 minicpmo::VISION
             )
         })?;
-        let tower = crate::minicpmo_vision::load(&path)?;
-        anyhow::ensure!(tower.output_dim() == hidden, "MiniCPM-o vision output width mismatch");
+        let tower = if let Some(hidden) = hidden {
+            let tower = crate::minicpmo_vision::load(&path)?;
+            anyhow::ensure!(tower.output_dim() == hidden, "MiniCPM-o vision output width mismatch");
+            Some(tower)
+        } else {
+            None
+        };
+        let mut index = 0;
         let mut add = |pixels: &[u8], w: usize, h: usize, slice: bool| -> Result<()> {
-            let pic = tower.picture(pixels, w, h, slice, req.max_soft_tokens)?;
+            let pic = match &tower {
+                Some(tower) => tower.picture(pixels, w, h, slice, req.max_soft_tokens)?,
+                None => crate::minicpmo_vision::Picture::plan(w, h, slice, req.max_soft_tokens)?,
+            };
+            text.push_str(&pic.placeholder(index));
+            index += 1;
+            let Some(tower) = &tower else { return Ok(()) };
             let n: usize = pic.grids.iter().map(|(h, w)| h * w).sum();
-            anyhow::ensure!(n > 0 && pic.emb.len() == n * hidden, "MiniCPM-o vision output shape mismatch");
+            anyhow::ensure!(
+                n > 0 && pic.emb.len() == n * tower.output_dim(),
+                "MiniCPM-o vision output shape mismatch"
+            );
             if let (Some(prefix), true) = (req.dump_mm, feats.is_empty()) {
                 dump(&format!("{}_image.bin", prefix.display()), &pic.emb)?;
             }
-            text.push_str(&pic.placeholder(feats.len()));
             feats.push(MmFeature {
                 token_id: PLACEHOLDER,
                 emb: pic.emb,
@@ -320,19 +335,26 @@ fn prepare_minicpmo(src: &Sources, hidden: usize) -> Result<(String, Vec<MmFeatu
     if src.n_audios() > 0 {
         let path = minicpmo::audio_path(req.model)
             .with_context(|| format!("MiniCPM-o audio input requires {} beside the model", minicpmo::AUDIO))?;
-        let tower = crate::minicpmo_audio::load(&path)?;
-        anyhow::ensure!(tower.output_dim() == hidden, "MiniCPM-o audio output width mismatch");
+        let tower = if let Some(hidden) = hidden {
+            let tower = crate::minicpmo_audio::load(&path)?;
+            anyhow::ensure!(tower.output_dim() == hidden, "MiniCPM-o audio output width mismatch");
+            Some(tower)
+        } else {
+            None
+        };
         for i in 0..src.n_audios() {
             let (_, pcm) = src.audio(i, 16000)?;
-            let emb = tower.encode(&pcm)?;
             let n = crate::minicpmo_audio::token_count(pcm.len());
-            anyhow::ensure!(n > 0 && emb.len() == n * hidden, "MiniCPM-o audio output shape mismatch");
-            if let (Some(prefix), 0) = (req.dump_mm, i) {
-                dump(&format!("{}_audio.bin", prefix.display()), &emb)?;
-            }
+            anyhow::ensure!(n > 0, "audio is too short for one MiniCPM-o embedding");
             text.push_str("<|audio_start|>");
             text.push_str(&"<unk>".repeat(n));
             text.push_str("<|audio_end|>\n");
+            let Some(tower) = &tower else { continue };
+            let emb = tower.encode(&pcm)?;
+            anyhow::ensure!(emb.len() == n * tower.output_dim(), "MiniCPM-o audio output shape mismatch");
+            if let (Some(prefix), 0) = (req.dump_mm, i) {
+                dump(&format!("{}_audio.bin", prefix.display()), &emb)?;
+            }
             feats.push(MmFeature {
                 token_id: PLACEHOLDER,
                 emb,
@@ -344,13 +366,21 @@ fn prepare_minicpmo(src: &Sources, hidden: usize) -> Result<(String, Vec<MmFeatu
     Ok((text, feats))
 }
 
+pub(crate) fn minicpmo_placeholders(req: &MmRequest, #[cfg(feature = "oxideav")] frames: MmFrames<'_>) -> Result<String> {
+    anyhow::ensure!(req.mmproj != crate::pixtral::Mmproj::None, "media input is disabled (mmproj none)");
+    let src = Sources::new(req);
+    #[cfg(feature = "oxideav")]
+    let src = Sources { frames, ..src };
+    Ok(prepare_minicpmo(&src, None)?.0)
+}
+
 fn prepare_sources(src: &Sources, files: &ModelFiles, text_hidden: usize) -> Result<(String, Vec<MmFeature>)> {
     let args = src.req;
     if args.mmproj == crate::pixtral::Mmproj::None && src.n_images() + src.n_videos() + src.n_audios() > 0 {
         bail!("image input is disabled (mmproj none)");
     }
     if crate::minicpmo::is_model(args.model) {
-        return prepare_minicpmo(src, text_hidden);
+        return prepare_minicpmo(src, Some(text_hidden));
     }
     if let Some(pc) = crate::pixtral::PixtralConfig::load_with(args.model, &args.mmproj)? {
         return prepare_pixtral(src, files, text_hidden, pc);
