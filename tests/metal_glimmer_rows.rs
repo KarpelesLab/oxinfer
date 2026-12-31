@@ -6,7 +6,7 @@
 //!
 //! - a verification pass of 2 to 16 tokens (`Target::forward_verify`, what a drafter's round
 //!   runs) gives every token the logits of its one-token step;
-//! - a batched step of 2 to 9 sessions (`TextLm::forward_batch`, the server's requests at
+//! - a batched step of 2 to 17 sessions (`TextLm::forward_batch`, the server's requests at
 //!   once) gives every row the logits of its session's own one-token step.
 //!
 //! Passes on an M3 Ultra (December 2026). Asked for with `OXINFER_METAL_GLIMMER_TEST=1`, as
@@ -74,7 +74,8 @@ fn glimmer_rows_are_one_token_steps_bit_for_bit() {
             checked += n;
         }
         // Batched steps of several sessions.
-        let lens = [3usize, 9, 17, 40, 70, 5, 12, 33, 21];
+        let lens = [3usize, 9, 17, 40, 70, 5, 12, 33, 21, 2, 6, 31, 65, 8, 22, 3, 19];
+        let wide = what == "nvfp4" && oxinfer::gpu::active().unwrap().wide_glimmer_rows(oxinfer::ggml::GgmlType::NVFP4);
         let mut alone = Vec::new();
         let mut next = Vec::new();
         for (i, &n) in lens.iter().enumerate() {
@@ -85,11 +86,18 @@ fn glimmer_rows_are_one_token_steps_bit_for_bit() {
         }
         let mut batch = alone.clone();
         let mut rows = 0;
-        for step in 0..8 {
+        for (step, k) in [2, 3, 4, 5, 6, 7, 8, 9, 13, 16, 17, 8].into_iter().enumerate() {
             let want: Vec<Vec<f32>> = alone.iter_mut().zip(&next).map(|(s, &t)| TextLm::forward(&m, s, &[t])).collect();
-            let k = 2 + step % (lens.len() - 1);
             let mut refs: Vec<&mut _> = batch.iter_mut().take(k).collect();
+            let passes = oxinfer::gpu::metal_passes();
             let got = m.forward_batch(&mut refs, &next[..k]);
+            if wide && !oxinfer::batch::fast_for(k) {
+                assert_eq!(
+                    oxinfer::gpu::metal_passes() - passes,
+                    k.div_ceil(16) as u64,
+                    "{what} step {step}: {k} rows"
+                );
+            }
             for (j, s) in batch.iter_mut().enumerate().skip(k) {
                 TextLm::forward(&m, s, &[next[j]]);
             }

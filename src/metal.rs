@@ -5829,6 +5829,12 @@ impl Backend for MetalBackend {
         gpu_class() == GpuClass::M3
     }
 
+    // The NVFP4 matrix kernels process two 8-token tiles together.
+    // The activation quantizer also handles each row independently.
+    fn wide_glimmer_rows(&self, kind: GgmlType) -> bool {
+        gpu_class() == GpuClass::M3 && kind == GgmlType::NVFP4
+    }
+
     fn decode_plan_prefill<'s>(
         &'s self,
         g: &crate::gpu::decode::Graph,

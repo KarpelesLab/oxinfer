@@ -1478,8 +1478,9 @@ impl Model<'_> {
         if b > 1 && !self.cfg.bidirectional() && crate::gpu::active().is_none() && sess.iter().all(|s| Self::hybrid_session(s)) {
             return self.host_rows(None, sess, tokens);
         }
-        // Only the GB10 single-plane NVFP4 and Q4_K kernels take the wider group.
-        // Keep the usual small plan when at most eight sessions are active.
+        // Metal's exact NVFP4 kernels take 16 rows even when the MLPs
+        // quantize their inputs. GB10's wider kernels require a single
+        // plane and unquantized inputs. Keep small batches on the 8-row plan.
         let rows = if b > 8
             && self.cfg.glimmer
             && crate::model::device_act_planes(&self.cfg, self.act_planes) <= 1
@@ -1487,8 +1488,8 @@ impl Model<'_> {
             && self.gpu_decode_on()
             && !crate::batch::fast_for(b)
             && self.layers.first().is_some_and(|l| {
-                l.act_scale.is_none()
-                    && matches!(&l.gate.w, super::Weight::Gguf(w) if crate::gpu::active().is_some_and(|be|be.wide_glimmer_rows(w.kind)))
+                let super::Weight::Gguf(w) = &l.gate.w else { return false };
+                crate::gpu::active().is_some_and(|be| (l.act_scale.is_none() || be.name() == "metal") && be.wide_glimmer_rows(w.kind))
             })
             && self.hybrid().is_none()
         {
