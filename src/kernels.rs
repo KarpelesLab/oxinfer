@@ -5852,7 +5852,7 @@ mod tests {
     fn attention_kernels_match_dot_and_axpy_bitwise() {
         let mut seed = 31u64;
         for hd in [1usize, 7, 8, 16, 24, 48, 64, 100, 128, 200, 256] {
-            for n in [0usize, 1, 3, 4, 5, 8, 13, 21] {
+            for n in [0usize, 1, 3, 4, 5, 8, 13, 16, 21, 32] {
                 let stride = 3 * hd + 5;
                 let keys: Vec<f32> = (0..n.max(1) * stride).map(|_| lcg(&mut seed)).collect();
                 let q: Vec<f32> = (0..hd).map(|_| lcg(&mut seed)).collect();
@@ -5861,6 +5861,13 @@ mod tests {
                 for (j, g) in got.iter().enumerate() {
                     let want = dot(&q, &keys[j * stride..j * stride + hd]);
                     assert_eq!(g.to_bits(), want.to_bits(), "dots hd {hd} key {j} of {n}");
+                }
+                let half: Vec<half::f16> = keys.iter().copied().map(half::f16::from_f32).collect();
+                got.fill(f32::NAN);
+                dots(&q, &half, stride, &mut got);
+                for (j, g) in got.iter().enumerate() {
+                    let want = dot_kv(&q, &half[j * stride..j * stride + hd]);
+                    assert_eq!(g.to_bits(), want.to_bits(), "half dots hd {hd} key {j} of {n}");
                 }
                 for rows in 1..=7 {
                     let w: Vec<f32> = (0..rows * n).map(|_| lcg(&mut seed)).collect();
@@ -5876,6 +5883,19 @@ mod tests {
                     weighted_values(&w, &keys, stride, hd, &mut got);
                     for (i, (a, b)) in got.iter().zip(&want).enumerate() {
                         assert_eq!(a.to_bits(), b.to_bits(), "values hd {hd} n {n} rows {rows} at {i}");
+                    }
+                    let mut want_half = vec![0f32; rows * hd];
+                    for j in 0..n {
+                        for r in 0..rows {
+                            for c in 0..hd {
+                                want_half[r * hd + c] += w[r * n + j] * half[j * stride + c].to_f32();
+                            }
+                        }
+                    }
+                    got.fill(f32::NAN);
+                    weighted_values(&w, &half, stride, hd, &mut got);
+                    for (i, (a, b)) in got.iter().zip(&want_half).enumerate() {
+                        assert_eq!(a.to_bits(), b.to_bits(), "half values hd {hd} n {n} rows {rows} at {i}");
                     }
                     // The keys in chunks of 3 into zeroed rows, the weights' rows spaced apart.
                     let ws = n + 2;
