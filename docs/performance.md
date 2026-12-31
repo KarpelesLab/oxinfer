@@ -8986,6 +8986,38 @@ kernels to the packed ones.
 target/ci/examples/kernel_bench IQ3_XXS,IQ3_S 1 1024 2048 1,2,3,4,5,6,7,8
 ```
 
+#### IQ1, IQ2 and IQ3 float prompt products on x86
+
+The AVX-512 VBMI kernels can now scale each 256-weight tile directly
+from the decoded grid registers. This removes an intermediate copy of
+up to eight tiles of int8 values and scales from the float prompt path.
+
+On the shared Threadripper 9970X, `gemm_bench` timed expansion of
+8 × 512 tiles and the full 1,024 × 2,048 matrix product for 16 tokens.
+Each column gives the median of six single-thread results per build.
+Three pinned cores each ran A/B/B/A, with the best of seven rounds
+reported per invocation. Expansion times are nanoseconds per 256
+weights. The product rate counts a multiply-add as two operations.
+
+| Format | Expansion before → after | Float product before → after (GOP/s) |
+|---|---:|---:|
+| IQ1_S | 33.28 → 22.38 | 115.2 → 135.6 |
+| IQ1_M | 33.75 → 23.52 | 113.7 → 133.4 |
+| IQ2_XXS | 29.06 → 20.63 | 119.2 → 142.4 |
+| IQ2_XS | 30.19 → 20.85 | 116.7 → 136.6 |
+| IQ2_S | 29.84 → 21.49 | 118.2 → 134.8 |
+| IQ3_XXS | 30.38 → 20.83 | 117.9 → 138.1 |
+| IQ3_S | 31.58 → 22.12 | 114.3 → 134.5 |
+
+```sh
+EXPAND=1 GEMMS=f32,int8 ROUNDS=7 target/ci/examples/gemm_bench IQ1_S,IQ1_M,IQ2_XXS,IQ2_XS,IQ2_S,IQ3_XXS,IQ3_S 1 1024 2048 16
+```
+
+Full logits matched byte for byte on local GSQ-RCO models. Qwen4-35B-A3B
+IQ2_S used 68 prompt tokens in chunks of 8 or 64 followed by six greedy
+steps. Qwen3.8-27B IQ2_XS used 42 prompt tokens in chunks of 32 followed
+by four greedy steps.
+
 #### Inkling-2-Mini decoding on Metal (November 2026)
 
 The goal of this round was the 125 tok/s of decoding (and 1750 of prefill) reported for

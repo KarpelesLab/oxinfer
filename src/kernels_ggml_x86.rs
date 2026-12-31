@@ -2540,29 +2540,48 @@ unsafe fn rows_grid_of<const TC: usize, const K: u8>(
 /// [`grid_unpack`] of `kind`; `q` and `s` have room for the blocks.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx512vbmi,bmi2,avx2,fma,f16c")]
 unsafe fn unpack_grid(kind: GgmlType, blocks: &[u8], q: *mut i8, s: *mut f32) {
+    unpack_grid_with(kind, blocks, |b, w, sc| {
+        for (j, w) in w.iter().enumerate() {
+            _mm512_storeu_si512(q.add(QK_K * b + 64 * j).cast(), *w);
+        }
+        _mm512_storeu_ps(s.add(16 * b), sc);
+    });
+}
+
+/// Expand straight from each tile's signed codes and scales. A float
+/// prompt product does not need an intermediate int8 row.
+///
+/// # Safety
+/// [`grid_unpack`] of `kind`; `out` has room for the complete row.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx512vbmi,bmi2,avx2,fma,f16c")]
+unsafe fn dequant_grid(kind: GgmlType, row: &[u8], out: *mut f32) {
+    unpack_grid_with(kind, row, |b, w, sc| {
+        expand_256::<false>(out.add(QK_K * b), w, sc, 0, None);
+    });
+}
+
+#[inline(always)]
+unsafe fn unpack_grid_with(kind: GgmlType, blocks: &[u8], mut emit: impl FnMut(usize, [__m512i; 4], __m512)) {
     match grid_k(kind) {
-        Some(G_IQ2XXS) => unpack_grid_of::<G_IQ2XXS>(blocks, q, s),
-        Some(G_IQ2XS) => unpack_grid_of::<G_IQ2XS>(blocks, q, s),
-        Some(G_IQ2S) => unpack_grid_of::<G_IQ2S>(blocks, q, s),
-        Some(G_IQ1S) => unpack_grid_of::<G_IQ1S>(blocks, q, s),
-        Some(G_IQ1M) => unpack_grid_of::<G_IQ1M>(blocks, q, s),
+        Some(G_IQ2XXS) => unpack_grid_of::<G_IQ2XXS>(blocks, emit),
+        Some(G_IQ2XS) => unpack_grid_of::<G_IQ2XS>(blocks, emit),
+        Some(G_IQ2S) => unpack_grid_of::<G_IQ2S>(blocks, emit),
+        Some(G_IQ1S) => unpack_grid_of::<G_IQ1S>(blocks, emit),
+        Some(G_IQ1M) => unpack_grid_of::<G_IQ1M>(blocks, emit),
         _ => {
             let xxs = kind == GgmlType::IQ3_XXS;
             let ts = kind.type_size();
             let planes = iq3_planes(!xxs);
             for (b, blk) in blocks.chunks_exact(ts).enumerate() {
                 let (w, sc) = iq3_block::<false>(xxs, blk, planes, _mm512_setzero_si512());
-                for (j, w) in w.iter().enumerate() {
-                    _mm512_storeu_si512(q.add(QK_K * b + 64 * j).cast(), *w);
-                }
-                _mm512_storeu_ps(s.add(16 * b), per16(sc));
+                emit(b, w, per16(sc));
             }
         }
     }
 }
 
 #[inline(always)]
-unsafe fn unpack_grid_of<const K: u8>(blocks: &[u8], q: *mut i8, s: *mut f32) {
+unsafe fn unpack_grid_of<const K: u8>(blocks: &[u8], mut emit: impl FnMut(usize, [__m512i; 4], __m512)) {
     let ts = match K {
         G_IQ2XXS => 66,
         G_IQ2XS => 74,
@@ -2579,10 +2598,7 @@ unsafe fn unpack_grid_of<const K: u8>(blocks: &[u8], q: *mut i8, s: *mut f32) {
         let b2 = (b + 1).min(nb - 1);
         let (w, sc) = grid_vals::<K, false>(p.add(b * ts), p.add(b2 * ts), planes, luts);
         for (h, bh) in [b, b2].into_iter().enumerate().take(b2 - b + 1) {
-            for (j, w) in w[h].iter().enumerate() {
-                _mm512_storeu_si512(q.add(QK_K * bh + 64 * j).cast(), *w);
-            }
-            _mm512_storeu_ps(s.add(16 * bh), sc[h]);
+            emit(bh, w[h], sc[h]);
         }
         b += 2;
     }
@@ -3419,17 +3435,7 @@ pub(super) unsafe fn dequant_row(kind: GgmlType, row: &[u8], n: usize, out: *mut
         return true;
     }
     if grid_unpack(kind) {
-        // Eight super-blocks at a time unpacked in registers ([`unpack_grid`]: `decode_i8`'s
-        // values and scales), then scaled as below.
-        let mut q = [0i8; 8 * QK_K];
-        let mut s = [0f32; 8 * 16];
-        for (ci, chunk) in row.chunks(8 * ts).enumerate() {
-            unpack_grid(kind, chunk, q.as_mut_ptr(), s.as_mut_ptr());
-            let o = out.add(ci * 8 * QK_K);
-            for g in 0..chunk.len() / ts * 16 {
-                st16(o.add(16 * g), q.as_ptr().add(16 * g), _mm256_set1_ps(s[g]));
-            }
-        }
+        dequant_grid(kind, row, out);
         return true;
     }
     let mut q = Q([0i8; QK_K]);
@@ -4100,7 +4106,9 @@ mod tests {
             return;
         }
         let mut seed = 0x192b;
-        for kind in [Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS, MXFP4, NVFP4] {
+        for kind in [
+            Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS, MXFP4, NVFP4, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S,
+        ] {
             let bs = kind.block_size();
             let mut raw = random_blocks(kind, 256, &mut seed);
             if matches!(kind, MXFP4 | NVFP4) {
