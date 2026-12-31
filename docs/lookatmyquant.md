@@ -48,8 +48,10 @@ reports the actual capacity of active CUDA and Metal plans. The CLI and
 how many are preloaded and how much memory they reserved for those slots.
 A demand-loaded cache can be partly empty while still reserving its full size.
 
-For CPU passes, `--profile` includes the routed table products in
-`matmul` time and streamed weight bytes. Separate timings cover cold
+For CPU passes, `--profile` includes dense and routed table products
+in `matmul` time and streamed weight bytes. The bucketed head's
+matrix products count there as well as in the overall `lm_head`
+timer, so the categories overlap. Separate timings cover cold
 expert reads, input rotation and gathering, the activation between the
 two projections and the final rotation and weighted sum.
 

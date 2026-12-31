@@ -506,6 +506,10 @@ pub(crate) unsafe fn run_jobs(jobs: &[Job]) {
     if rows == 0 {
         return;
     }
+    // Both dense and routed table projections run here, including
+    // the bucketed head. NVFP4 jobs have their own matmul timer.
+    let _timer = crate::prof::start(crate::prof::Cat::Matmul);
+    crate::prof::add_bytes(jobs.iter().map(|j| j.m.bytes()).sum());
     let tasks = (crate::pool::threads() * 6).max(1);
     let per = rows.div_ceil(tasks).clamp(8, 256);
     let mut blocks: Vec<(u32, u32, u32)> = Vec::new();
@@ -1774,10 +1778,6 @@ fn expert_stage(lins: &[&Lin], xs: &[&[f32]], ns: &[usize], ys: &mut [Vec<f32>],
     if jobs.is_empty() {
         return;
     }
-    // Table jobs bypass model::linear, which records the NVFP4
-    // products above. Count just the matrices we run here.
-    let _timer = crate::prof::start(crate::prof::Cat::Matmul);
-    crate::prof::add_bytes(jobs.iter().map(|j| j.m.bytes()).sum());
     // SAFETY: each output has `n_i * n_out` floats (checked) and is its job's alone.
     unsafe { run_jobs(&jobs) };
 }
