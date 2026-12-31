@@ -39,6 +39,28 @@ pub fn encode_rgba(width: usize, height: usize, rgba: &[u8]) -> Vec<u8> {
     encode(width, height, rgba, 4)
 }
 
+/// Encode a binary mask at one bit per pixel. Each row starts on a byte
+/// boundary. A nonzero byte becomes a white pixel, zero becomes black.
+pub fn encode_mask(width: usize, height: usize, mask: &[u8]) -> Vec<u8> {
+    assert!(
+        width > 0 && height > 0 && width.checked_mul(height) == Some(mask.len()),
+        "pixel buffer does not match the size"
+    );
+    let stride = width.div_ceil(8);
+    let mut raw = Vec::with_capacity((stride + 1) * height);
+    for row in mask.chunks_exact(width) {
+        raw.push(0);
+        for pixels in row.chunks(8) {
+            let mut byte = 0u8;
+            for (bit, &p) in pixels.iter().enumerate() {
+                byte |= u8::from(p != 0) << (7 - bit);
+            }
+            raw.push(byte);
+        }
+    }
+    png(width, height, raw, 1, 0)
+}
+
 /// Encodes 16-bit grayscale `gray` (`width * height` values, row-major) as a PNG file.
 pub fn encode_gray16(width: usize, height: usize, gray: &[u16]) -> Vec<u8> {
     assert_eq!(gray.len(), width * height, "pixel buffer does not match the size");
@@ -60,6 +82,10 @@ fn encode_raw(width: usize, height: usize, rgb: &[u8], ch: usize, depth: u8, col
         raw.push(0);
         raw.extend_from_slice(row);
     }
+    png(width, height, raw, depth, colour)
+}
+
+fn png(width: usize, height: usize, raw: Vec<u8>, depth: u8, colour: u8) -> Vec<u8> {
     let mut z = vec![0x78, 0x01];
     let mut blocks = raw.chunks(65535).peekable();
     while let Some(b) = blocks.next() {

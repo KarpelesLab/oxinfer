@@ -918,6 +918,7 @@ pub(crate) fn kind_of(path: &str) -> Option<&'static str> {
         "/v1/audio/speech" => "speech",
         "/v1/audio/isolations" => "isolation",
         "/v1/images/depth" | "/v1/videos/depth" => "depth",
+        "/v1/images/segment" => "segmentation",
         "/v1/ocr" => "ocr",
         _ => return None,
     })

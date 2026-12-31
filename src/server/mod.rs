@@ -266,7 +266,7 @@ impl ModelSpec {
         if let Some(k) = self.option("kind") {
             Kind::parse(k).with_context(|| {
                 format!(
-                    "{}: unknown kind {k:?} (chat, rerank, embedding, image, transcription, speech, video, isolation, depth, ocr)",
+                    "{}: unknown kind {k:?} (chat, rerank, embedding, image, transcription, speech, video, isolation, depth, segmentation, ocr)",
                     self.id
                 )
             })?;
@@ -1686,6 +1686,7 @@ impl Api {
                 | "/v1/audio/speech"
                 | "/v1/audio/isolations"
                 | "/v1/images/depth"
+                | "/v1/images/segment"
                 | "/v1/ocr"
                 | "/v1/videos"
                 | "/v1/videos/depth"
@@ -2294,6 +2295,7 @@ impl Api {
             "/v1/audio/voices" if get => speech::voices(self, req),
             "/v1/audio/isolations" if post => tools::isolations(self, req),
             "/v1/images/depth" if post => tools::depth(self, req),
+            "/v1/images/segment" if post => tools::segment(self, req),
             "/v1/ocr" if post => tools::ocr(self, req),
             "/v1/videos/depth" if post => tools::depth_video(self, req),
             "/v1/videos" | "/v1/videos/generations" if post => video::create(self, req),
@@ -2320,6 +2322,7 @@ impl Api {
             | "/v1/audio/voices"
             | "/v1/audio/isolations"
             | "/v1/images/depth"
+            | "/v1/images/segment"
             | "/v1/ocr"
             | "/v1/videos"
             | "/v1/videos/depth"

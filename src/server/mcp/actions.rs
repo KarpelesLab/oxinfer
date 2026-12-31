@@ -145,6 +145,14 @@ pub(super) fn tools(_ctx: &Context<'_>) -> Vec<Value> {
         &["file"],
     );
     inference(
+        "segment",
+        "Find all matching objects with SAM 3 from an inline image and a short phrase, e.g. red cat. JSON returns pixel boxes [left, top, right, bottom], scores and one PNG per object. Use png for a combined mask or cutout for the objects on transparent pixels.",
+        json!({"image":file,"prompt":text,"threshold":{"type":"number","minimum":0,"maximum":1,"default":0.5},
+                "mask_threshold":{"type":"number","minimum":0,"maximum":1,"default":0.5},"max_masks":{"type":"integer","minimum":1,"maximum":100},
+                "response_format":{"enum":["json","png","cutout","boxes"]}}),
+        &["image", "prompt"],
+    );
+    inference(
         "depth",
         "Estimate metric depth from an inline image or video. Use png or png16 for images, mp4 for video preview, json for measurements, or f32 for raw values.",
         json!({"file":file,"kind":{"enum":["image","video"],"default":"image"},"response_format":{"enum":["png","png16","json","mp4","f32"]},"focal_px":number,"include_depth":flag}),
@@ -240,6 +248,7 @@ fn inference_path(name: &str) -> Option<&'static str> {
         "speech" => "/v1/audio/speech",
         "isolate_audio" => "/v1/audio/isolations",
         "depth" => "/v1/images/depth",
+        "segment" => "/v1/images/segment",
         "ocr" => "/v1/ocr",
         "generate_video" => "/v1/videos",
         _ => return None,
@@ -524,6 +533,13 @@ fn attachments(name: &str, path: &str, mut value: Value) -> Value {
                 }
             }
         }
+        "segment" => {
+            if let Some(items) = value.get_mut("instances").and_then(Value::as_array_mut) {
+                for item in items {
+                    take(item, "mask", "image/png");
+                }
+            }
+        }
         "depth" => {
             take(&mut value, "png", "image/png");
             take(&mut value, "png16", "image/png");
@@ -553,7 +569,7 @@ fn result(ctx: &Context<'_>, name: &str, path: &str, response: ApiResponse) -> V
     if ct == "application/json"
         && matches!(
             name,
-            "generate_image" | "edit_image" | "speech" | "chat" | "isolate_audio" | "depth"
+            "generate_image" | "edit_image" | "speech" | "chat" | "isolate_audio" | "depth" | "segment"
         )
         && let Ok(value) = serde_json::from_slice(&response.body)
     {

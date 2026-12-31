@@ -40,6 +40,8 @@ pub enum Kind {
     Audio,
     /// Image in, a depth map out.
     Depth,
+    /// Text-guided instance masks from a still image.
+    Segmentation,
     /// Images in, text out (OCR).
     Ocr,
 }
@@ -55,6 +57,7 @@ impl Kind {
             Kind::Video => "video",
             Kind::Audio => "audio",
             Kind::Depth => "depth",
+            Kind::Segmentation => "segmentation",
             Kind::Ocr => "ocr",
         }
     }
@@ -68,6 +71,7 @@ impl Kind {
             "video" | "videos" => Kind::Video,
             "audio" | "isolation" | "voice-isolation" => Kind::Audio,
             "depth" | "depth-estimation" => Kind::Depth,
+            "segmentation" | "segment" => Kind::Segmentation,
             "ocr" => Kind::Ocr,
             _ => return None,
         })
@@ -200,6 +204,8 @@ pub enum Cap {
     VoiceIsolation,
     /// Metric depth of an image (and the focal length).
     DepthEstimation,
+    /// One mask for each matching object in a still image.
+    Segmentation,
     /// The text of an image, line by line with boxes.
     Ocr,
     /// An image at a higher resolution (super-resolution), or enhanced at its own.
@@ -207,7 +213,7 @@ pub enum Cap {
 }
 
 impl Cap {
-    pub const ALL: [Cap; 24] = [
+    pub const ALL: [Cap; 25] = [
         Cap::Text,
         Cap::ImageInput,
         Cap::VideoInput,
@@ -230,6 +236,7 @@ impl Cap {
         Cap::ImageToVideo,
         Cap::VoiceIsolation,
         Cap::DepthEstimation,
+        Cap::Segmentation,
         Cap::Ocr,
         Cap::Upscaling,
     ];
@@ -257,6 +264,7 @@ impl Cap {
             Cap::ImageToVideo => "image-to-video",
             Cap::VoiceIsolation => "voice-isolation",
             Cap::DepthEstimation => "depth-estimation",
+            Cap::Segmentation => "segmentation",
             Cap::Ocr => "ocr",
             Cap::Upscaling => "upscaling",
         }
@@ -1510,6 +1518,8 @@ pub const CATALOG: &[Model] = &[
          time on an M5 Max with Metal), --mode streaming the realtime one (58M, 233 MB; 63 ms latency, about real time \
          in 20 ms pieces on the CPU); f32 like the reference (126-132 dB SNR against it)",
     ),
+    Model::new("facebook/sam3", Kind::Segmentation, 0.86, 3.445, &[ImageInput, Segmentation])
+        .note("SAM 3 on CPU. A short text phrase selects objects in a still image. Returns per-instance masks, boxes and scores. Requires approved access on Hugging Face. Tested on synthetic weights. No video tracking."),
     Model::new("apple/DepthPro2-S", Kind::Depth, 0.048, 0.19, &[DepthEstimation])
         .note("metric depth at full resolution (oxinfer depth, /v1/images/depth), with apple/DepthPro2-focal; research-only license"),
     Model::new("apple/DepthPro2-B", Kind::Depth, 0.12, 0.48, &[DepthEstimation]).note("with apple/DepthPro2-focal; research-only license"),
@@ -3005,7 +3015,7 @@ fn path_of(m: &Model) -> EnginePath {
         Kind::Speech => EnginePath::Matmuls,
         Kind::Tts if has(&["orpheus"]) => EnginePath::Graph,
         Kind::Video if has(&["ltx-2"]) => EnginePath::Pipeline,
-        Kind::Tts | Kind::Video | Kind::Audio | Kind::Ocr => EnginePath::Cpu,
+        Kind::Tts | Kind::Video | Kind::Audio | Kind::Ocr | Kind::Segmentation => EnginePath::Cpu,
         Kind::Image | Kind::Embedding | Kind::Depth => EnginePath::Pipeline,
     }
 }
@@ -4006,6 +4016,7 @@ mod tests {
                     Kind::Video => has(Cap::TextToVideo),
                     Kind::Audio => has(Cap::VoiceIsolation),
                     Kind::Depth => has(Cap::DepthEstimation),
+                    Kind::Segmentation => has(Cap::Segmentation),
                     Kind::Ocr => has(Cap::Ocr),
                     Kind::Image => has(Cap::TextToImage) || has(Cap::ImageEdit) || has(Cap::Inpainting) || has(Cap::Upscaling),
                 },

@@ -22,6 +22,59 @@ The standalone Meta `.pt` layout and tracker-only checkpoints are unsupported.
 Inference runs on the CPU in Rust. Python is only needed to regenerate
 the test data.
 
+## CLI
+
+After Meta approves your account, set `HF_TOKEN` for the initial download
+or point `--model` at your local Transformers directory. The Hub loader
+selects the safetensors weights and tokenizer, avoiding the second copy
+in `sam3.pt`. To stay offline after download, add `--offline`.
+
+```sh
+oxinfer --model facebook/sam3 --image street.jpg -p 'red bicycle' -o bikes.png
+oxinfer --model facebook/sam3 --image street.jpg -p 'red bicycle' \
+  --max-masks 1 --segment-threshold 0.4 --cutout -o closest-match.png
+```
+
+Each command writes a JSON summary to standard output. The optional
+`-o` writes a binary PNG with the union of all matches in white.
+`--cutout` writes a transparent PNG of those objects. With no matches the
+mask is black and the cutout is fully transparent. Use `--segment-threshold`
+for detection confidence and `--mask-threshold` for individual pixels.
+Both default to 0.5. `--max-masks` keeps the highest scoring matches,
+up to 100 by default.
+
+## HTTP, MCP and the web UI
+
+Run `oxinfer serve --model sam=facebook/sam3`. In **Tools → Segment**, choose
+an image, enter the phrase and select **Find objects**. Check the matches
+you want to keep and switch between overlay, mask and cutout. The browser
+can export the selected group without running the model again.
+
+For example, a local client can get one mask per match using multipart upload.
+
+```sh
+curl -sS http://127.0.0.1:8080/v1/images/segment \
+  -F model=sam -F image=@street.jpg -F 'prompt=red bicycle' \
+  -F threshold=0.4 -F mask_threshold=0.5 -F max_masks=8
+```
+
+For a protected server include the usual bearer key. JSON requests and the
+MCP tool `oxinfer_segment` take the same fields with an inline base64 string
+or data URL in `image`. A short phrase works best. Responses use the original
+image dimensions after EXIF rotation. Select `response_format` as follows.
+
+| Format | Result |
+| --- | --- |
+| `json` (default) | `width`, `height` and `instances` in descending confidence order. Each has a `score`, a pixel `bbox` in left, top, right, bottom order, a foreground pixel count `area` and a base64 one-bit PNG `mask`. MCP moves each mask into the image block at `mask.content_index`. |
+| `boxes` | Same metadata without the PNGs. |
+| `png` | One black and white PNG combining all selected matches. |
+| `cutout` | One RGBA PNG with pixels outside the matches cleared. |
+
+The HTTP limit is 1 to 100 masks, 32 Mi pixels per image and 128 Mi
+pixels across all matched masks. If the set is too large, lower
+`max_masks` or resize the input. The server returns an error if it cannot
+return the requested set.
+
 ## Rust API
 
 Load once and reuse the detector. `rgb` contains three interleaved bytes

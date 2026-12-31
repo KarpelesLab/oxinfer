@@ -2203,7 +2203,7 @@ pub fn fpx_from_f35(w: usize, h: usize, f_mm: f32) -> f32 {
 /// Decodes an encoded image (PNG, JPEG, WebP, GIF, BMP; the `media` feature), upright per its
 /// EXIF orientation, with the focal length of its EXIF.
 pub fn decode_image(bytes: &[u8]) -> Result<LoadedImage> {
-    let img = crate::mm::decode_images(&[bytes.to_vec()])?.pop().context("no image")?;
+    let img = crate::mm::decode_image_bytes(&[bytes])?.pop().context("no image")?;
     let ex = read_exif(bytes).unwrap_or_default();
     let (rgb, width, height) = apply_orientation(&img.data, img.width, img.height, ex.orientation.unwrap_or(1));
     Ok(LoadedImage {

@@ -185,6 +185,7 @@ emitted by a chat model are for the caller to handle.
 | `oxinfer_generate_image`, `oxinfer_edit_image` | `prompt`, optional `size`, `steps`, `seed`. Edits require `image` and can take a `mask` |
 | `oxinfer_transcribe`, `oxinfer_translate` | `file` or array of files, optional `language` and `response_format` |
 | `oxinfer_voices`, `oxinfer_speech` | List voices with `model` alone. Synthesize `input` with an optional `voice` as WAV |
+| `oxinfer_segment` | [Find matching objects](sam3.md) with an inline `image` and `prompt`. Choose `response_format` of `json`, `boxes`, `png` or `cutout` |
 | `oxinfer_isolate_audio`, `oxinfer_depth`, `oxinfer_ocr` | `file`. For video depth set `kind` to `video` |
 | `oxinfer_generate_video` | `prompt`, optional `first_frame`, `last_frame` or `references`. Keep the returned job ID |
 

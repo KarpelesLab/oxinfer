@@ -7,6 +7,8 @@
 mod detector;
 mod mask;
 mod ops;
+mod output;
+pub use output::union_png;
 mod text;
 mod vision;
 

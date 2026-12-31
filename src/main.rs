@@ -174,6 +174,8 @@ struct Args {
     expert_predict: bool,
     cold_start: bool,
     images: Vec<PathBuf>,
+    segment: Option<oxinfer::sam3::Sam3Options>,
+    cutout: bool,
     /// `-p` texts (`Some`) and `--image` files (`None`) in the order given.
     blocks: Vec<Option<String>>,
     audios: Vec<PathBuf>,
@@ -509,6 +511,15 @@ fn usage() -> ! {
          \x20                      than 60% of RAM (streamed by default): it is then memory-mapped and\n\
          \x20                      demand-paged\n\
          \x20 --image FILE         attach an image (repeatable; PNG/JPEG/WebP/GIF/BMP via oxideav)\n\
+         \n\
+         SAM 3 instance segmentation (facebook/sam3, CPU):\n\
+         \x20 --image FILE -p TEXT  find objects matching a short phrase and print JSON scores and boxes\n\
+         \x20 -o FILE               write the combined PNG mask (with --cutout: RGBA cutout)\n\
+         \x20 --segment-threshold F minimum object confidence (default 0.5)\n\
+         \x20 --mask-threshold F    foreground probability cutoff (default 0.5)\n\
+         \x20 --max-masks N         keep up to N detections (default 100)\n\
+         \n\
+         audio and video input:\n\
          \x20 --audio FILE         attach an audio clip (repeatable; WAV/MP3/FLAC/AAC/OGG via oxideav)\n\
          \x20 --video FILE|DIR     attach a video (repeatable; MP4/MOV/MKV/WebM/AVI with H.264, H.265,\n\
          \x20                      AV1, VP8, VP9, MPEG-4 or MJPEG via oxideav), or a directory of frames\n\
@@ -773,7 +784,7 @@ fn usage() -> ! {
          \x20 --models             list the model catalog and local run estimates, including download size against\n\
          \x20                      the free disk space, memory against RAM and GPU memory, where each decodes\n\
          \x20                      and an estimated tokens/s (CPU kernels are timed for about a second);\n\
-         \x20                      --all lists every precision; --kind chat|embedding|image|video|speech|tts,\n\
+         \x20                      --all lists every precision; --kind chat|embedding|image|video|speech|tts|segmentation,\n\
          \x20                      --can CAP[,CAP] (image-input, tools, image-edit, speech-to-text, ...: the\n\
          \x20                      CAN column) and --model TEXT filter; --device cpu ignores the GPU; --json\n\
          \x20 --device D           auto (default) | cpu | cuda | metal | vulkan\n\
@@ -1009,6 +1020,8 @@ fn parse_args() -> Result<Args> {
         expert_predict: false,
         cold_start: false,
         images: Vec::new(),
+        segment: None,
+        cutout: false,
         blocks: Vec::new(),
         audios: Vec::new(),
         videos: Vec::new(),
@@ -1319,6 +1332,10 @@ fn parse_args() -> Result<Args> {
             "--expert-cache-mb" => a.expert_cache_mb = Some(val()?.parse()?),
             "--expert-predict" => a.expert_predict = true,
             "--cold-start" => a.cold_start = true,
+            "--segment-threshold" => a.segment.get_or_insert_with(Default::default).threshold = val()?.parse()?,
+            "--mask-threshold" => a.segment.get_or_insert_with(Default::default).mask_threshold = val()?.parse()?,
+            "--max-masks" => a.segment.get_or_insert_with(Default::default).max_masks = val()?.parse()?,
+            "--cutout" => a.cutout = true,
             "--image" => {
                 a.images.push(PathBuf::from(val()?));
                 a.blocks.push(None);
@@ -2371,6 +2388,12 @@ fn cli() -> Result<()> {
     });
     if world {
         return hunyuan_world_cli::run(&args);
+    }
+    if oxinfer::sam3::is_model(&args.model) {
+        return run_segment(&args);
+    }
+    if args.segment.is_some() || args.cutout {
+        bail!("--segment-threshold, --mask-threshold, --max-masks and --cutout require a SAM 3 model");
     }
     // A run is one conversation: its prompts keep the date it started on, past midnight too
     // (the default system prompt's, and the one a chat template writes itself), in every loop
@@ -3790,6 +3813,51 @@ fn attachments(args: &Args) -> oxinfer::engine::Attachments {
     media.max_soft_tokens = args.max_soft_tokens;
     media.pan_and_scan = args.pan_and_scan;
     media
+}
+
+fn run_segment(args: &Args) -> Result<()> {
+    let [file] = args.images.as_slice() else {
+        bail!("SAM 3 takes one --image FILE, a short phrase with -p and an optional -o mask.png");
+    };
+    let prompt = args
+        .prompt
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+        .context("SAM 3 needs a short phrase, for example -p 'red bicycle'")?;
+    if args.cutout && args.output.is_none() {
+        bail!("--cutout requires -o FILE");
+    }
+    if args
+        .output
+        .as_ref()
+        .is_some_and(|p| p == file || (p.exists() && p.canonicalize().ok() == file.canonicalize().ok()))
+    {
+        bail!("choose a different path for the output PNG");
+    }
+    let options = args.segment.unwrap_or_default();
+    if options.max_masks == 0 {
+        bail!("--max-masks must be positive");
+    }
+    if matches!(args.device, oxinfer::platform::DevicePref::Gpu(_)) {
+        bail!("SAM 3 runs on the CPU. Use --device cpu or auto.");
+    }
+    let image = oxinfer::depth_pro::decode_image(&std::fs::read(file).with_context(|| file.display().to_string())?)?;
+    let (w, h) = (image.width, image.height);
+    let model = oxinfer::sam3::Sam3::load(&args.model)?;
+    let instances = model.segment(&image.rgb, w, h, prompt, &options)?;
+    if let Some(path) = &args.output {
+        let png = oxinfer::sam3::union_png(w, h, &instances, args.cutout.then_some(&image.rgb))?;
+        std::fs::write(path, png).with_context(|| path.display().to_string())?;
+    }
+    let data = instances
+        .iter()
+        .map(|m| serde_json::json!({"score":m.score,"bbox":m.bbox,"area":m.area()}))
+        .collect::<Vec<_>>();
+    println!(
+        "{}",
+        serde_json::json!({"object":"image.segmentation","width":w,"height":h,"instances":data})
+    );
+    Ok(())
 }
 
 fn rank_documents(args: &Args) -> Result<Vec<String>> {

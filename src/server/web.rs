@@ -1155,6 +1155,7 @@ pub(super) fn catalog_kind(m: &crate::advisor::Model) -> Option<&'static str> {
         Kind::Video => "video",
         Kind::Audio => "isolation",
         Kind::Depth => "depth",
+        Kind::Segmentation => "segmentation",
         Kind::Ocr => "ocr",
     })
 }

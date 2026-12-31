@@ -34,6 +34,8 @@ pub enum Kind {
     Isolation,
     /// Monocular depth (Depth Pro 2): `/v1/images/depth`.
     Depth,
+    /// Text-guided instance masks from a still image.
+    Segmentation,
     /// OCR (OCRia-nano-1): `/v1/ocr`.
     Ocr,
 }
@@ -50,6 +52,7 @@ impl Kind {
             "video" | "videos" => Kind::Video,
             "isolation" | "voice-isolation" | "denoise" | "denoising" => Kind::Isolation,
             "depth" | "depth-estimation" => Kind::Depth,
+            "segmentation" | "segment" => Kind::Segmentation,
             "ocr" => Kind::Ocr,
             _ => return None,
         })
@@ -65,6 +68,7 @@ impl Kind {
             Kind::Video => "video",
             Kind::Isolation => "isolation",
             Kind::Depth => "depth",
+            Kind::Segmentation => "segmentation",
             Kind::Ocr => "ocr",
         }
     }
@@ -146,6 +150,7 @@ pub(crate) enum Loaded {
     Video(Box<VideoModel>),
     Isolation(Box<crate::voice_isolator::VoiceIsolator>),
     Depth(Box<crate::depth_pro::DepthPro>),
+    Segmentation(Box<crate::sam3::Sam3>),
     Ocr(Box<crate::ocria::Ocria>),
 }
 
@@ -183,6 +188,10 @@ impl Loaded {
             prompt_cache: None,
             plan_rooms: Vec::new(),
         };
+        if let Loaded::Segmentation(_) = self {
+            d.device = Some("cpu".into());
+            d.model_type = Some("sam3".into());
+        }
         if let Loaded::Language(_, pool) = self {
             let e = pool.slot(0);
             let i = e.info();
@@ -210,6 +219,7 @@ impl Loaded {
             Loaded::Video(_) => Kind::Video,
             Loaded::Isolation(_) => Kind::Isolation,
             Loaded::Depth(_) => Kind::Depth,
+            Loaded::Segmentation(_) => Kind::Segmentation,
             Loaded::Ocr(_) => Kind::Ocr,
         }
     }
@@ -303,6 +313,7 @@ impl Entry {
                         let m = crate::advisor::lookup(&spec.source)?;
                         match m.kind {
                             crate::advisor::Kind::Embedding => Some((Kind::Embedding, None)),
+                            crate::advisor::Kind::Segmentation => Some((Kind::Segmentation, None)),
                             crate::advisor::Kind::Chat if m.can(crate::advisor::Cap::Rerank) => Some((Kind::Rerank, None)),
                             _ => None,
                         }
@@ -1822,6 +1833,15 @@ impl Registry {
                 }
                 Loaded::Isolation(Box::new(crate::voice_isolator::VoiceIsolator::load(src, &o)?))
             }
+            Kind::Segmentation => {
+                for (k, v) in &opts {
+                    if *k != "device" || !matches!(*v, "cpu" | "auto") {
+                        bail!("SAM 3 accepts only device=cpu or device=auto");
+                    }
+                }
+                let dir = crate::engine::resolve_model(src, self.cache_dir.as_deref())?;
+                Loaded::Segmentation(Box::new(crate::sam3::Sam3::load(&dir)?))
+            }
             Kind::Depth => {
                 let mut o = crate::depth_pro::DepthOptions {
                     cache_dir: self.cache_dir.clone(),
@@ -2224,6 +2244,9 @@ pub(crate) fn detect_path(path: &Path, source: &str) -> (Kind, Option<ImageKind>
     if crate::voice_isolator::is_voice_isolator(path) {
         return (Kind::Isolation, None);
     }
+    if crate::sam3::is_model(path) {
+        return (Kind::Segmentation, None);
+    }
     if crate::depth_pro::is_depth_pro(path) {
         return (Kind::Depth, None);
     }
@@ -2530,6 +2553,7 @@ mod tests {
             Kind::Video,
             Kind::Isolation,
             Kind::Depth,
+            Kind::Segmentation,
             Kind::Ocr,
         ] {
             assert_eq!(Kind::parse(k.as_str()), Some(k));

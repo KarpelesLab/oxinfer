@@ -184,6 +184,96 @@ pub(super) fn isolations(api: &Arc<Api>, req: &ApiRequest) -> ApiResult<Output> 
     })
 }
 
+/// Text-prompted SAM3 segmentation. All coordinates are in the original,
+/// EXIF-oriented image. JSON returns each mask as a one-bit PNG. The two
+/// image responses combine matches into a mask or a transparent cutout.
+pub(super) fn segment(api: &Arc<Api>, req: &ApiRequest) -> ApiResult<Output> {
+    let f = Fields::parse(req, "image")?;
+    let model = f.get("model").ok_or_else(|| ApiError::bad("model is required").param("model"))?;
+    let prompt = f
+        .get("prompt")
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| ApiError::bad("a short text prompt is required").param("prompt"))?;
+    let file = f
+        .file
+        .as_ref()
+        .ok_or_else(|| ApiError::bad("image (or file) is required").param("image"))?;
+    let format = f.get("response_format").unwrap_or("json");
+    if !matches!(format, "json" | "boxes" | "png" | "cutout") {
+        return Err(ApiError::bad("expected json, boxes, png or cutout").param("response_format"));
+    }
+    let probability = |k: &'static str| {
+        f.get(k)
+            .unwrap_or("0.5")
+            .parse::<f32>()
+            .ok()
+            .filter(|v| (0.0..=1.0).contains(v))
+            .ok_or_else(|| ApiError::bad(format!("{k} must be in [0,1]")).param(k))
+    };
+    let max_masks = f
+        .get("max_masks")
+        .unwrap_or("100")
+        .parse::<usize>()
+        .ok()
+        .filter(|n| (1..=100).contains(n))
+        .ok_or_else(|| ApiError::bad("max_masks must be between 1 and 100").param("max_masks"))?;
+    let mut options = crate::sam3::Sam3Options {
+        threshold: probability("threshold")?,
+        mask_threshold: probability("mask_threshold")?,
+        max_masks,
+    };
+    api.models.check(model, Kind::Segmentation)?;
+    let im = crate::depth_pro::decode_image(&file.data).map_err(|e| ApiError::bad(format!("decode image: {e:#}")).param("image"))?;
+    let (w, h) = (im.width, im.height);
+    let pixels = w.saturating_mul(h);
+    if pixels == 0 || pixels > 32 << 20 {
+        return Err(ApiError::bad("expected a nonempty image of at most 32 megapixels").param("image"));
+    }
+    // Bound the live mask set. Ask for one extra instance to detect
+    // overflow, so a large image never silently loses a match.
+    let limit = (128 << 20) / pixels;
+    options.max_masks = options.max_masks.min(limit + 1);
+    let mut lease = api.models.acquire(model, Kind::Segmentation)?;
+    let Loaded::Segmentation(net) = lease.model() else { unreachable!() };
+    let instances = net
+        .segment_with(&im.rgb, w, h, prompt, &options, |done, total| {
+            anyhow::ensure!(!super::activity::cancelled(), "segmentation cancelled");
+            super::activity::step(done, total);
+            Ok(())
+        })
+        .map_err(|e| {
+            if super::activity::cancelled() {
+                super::activity::cancelled_error()
+            } else {
+                ApiError::bad(format!("{e:#}"))
+            }
+        })?;
+    drop(lease);
+    if instances.len() > limit {
+        return Err(ApiError::bad(format!(
+            "too many full-resolution masks. Set max_masks to {limit} or less, or resize the image"
+        ))
+        .param("max_masks"));
+    }
+    if matches!(format, "png" | "cutout") {
+        let png = crate::sam3::union_png(w, h, &instances, (format == "cutout").then_some(&im.rgb))
+            .map_err(|e| ApiError::new(500, e.to_string()))?;
+        return Ok(Output::Full(ApiResponse::new(200, "image/png", png)));
+    }
+    let mut rows = Vec::with_capacity(instances.len());
+    for m in instances {
+        let mut row = json!({"score":m.score,"bbox":m.bbox,"area":m.area()});
+        if format == "json" {
+            row["mask"] = Value::String(crate::b64::encode(&crate::png::encode_mask(w, h, &m.mask)));
+        }
+        rows.push(row);
+    }
+    Ok(Output::Full(ApiResponse::json(
+        200,
+        &json!({"object":"image.segmentation","model":model,"width":w,"height":h,"instances":rows}),
+    )))
+}
+
 /// `POST /v1/images/depth`: the metric depth of an image (PNG, JPEG, WebP, GIF, BMP). Fields:
 /// `model`, `file` (also `image`), `focal_px` (the focal length in pixels; default: the image's
 /// EXIF 35 mm focal length, else the estimator's), `exif` (`false` ignores it),
@@ -474,6 +564,61 @@ pub(super) fn ocr(api: &Arc<Api>, req: &ApiRequest) -> ApiResult<Output> {
 mod tests {
     use super::*;
     use crate::server::ServerOptions;
+
+    #[cfg(feature = "media")]
+    #[test]
+    fn segmentation_endpoint() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/sam3_tiny");
+        let mut opts = ServerOptions::default();
+        opts.set("model", &format!("sam={}", path.display())).unwrap();
+        opts.set("threads", "2").unwrap();
+        let api = Api::new(opts).unwrap();
+        assert_eq!(api.models_local_json()[0]["kind"], "segmentation");
+        let image = crate::b64::encode(&std::fs::read(path.join("input.png")).unwrap());
+        let input = json!({"model":"sam","image":format!("data:image/png;base64,{image}"),"prompt":"Red cat","threshold":0.25});
+        let call = |extra: Value, status: u16| {
+            let mut data = input.clone();
+            data.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let r = api
+                .handle(&ApiRequest::post_json("/v1/images/segment", &data.to_string()))
+                .collect();
+            assert_eq!(r.status, status, "{}", String::from_utf8_lossy(&r.body));
+            r.body
+        };
+        for invalid in [
+            json!({"prompt":" "}),
+            json!({"threshold":-0.1}),
+            json!({"mask_threshold":1.1}),
+            json!({"max_masks":0}),
+            json!({"max_masks":1.5}),
+            json!({"response_format":"typo"}),
+        ] {
+            call(invalid, 400);
+        }
+        let metadata = |extra| serde_json::from_slice::<Value>(&call(extra, 200)).unwrap();
+        let data = metadata(json!({}));
+        assert_eq!((data["width"].as_u64(), data["height"].as_u64()), (Some(47), Some(25)));
+        let found = data["instances"].as_array().unwrap();
+        assert_eq!(found.len(), 2);
+        let area = |bytes: &[u8]| {
+            let img = crate::depth_pro::decode_image(bytes).unwrap();
+            assert_eq!((img.width, img.height), (47, 25));
+            img.rgb.as_chunks::<3>().0.iter().filter(|rgb| rgb[0] == 255).count()
+        };
+        for (item, n) in found.iter().zip([1042, 721]) {
+            assert_eq!(item["area"], n);
+            let png = crate::b64::decode(item["mask"].as_str().unwrap()).unwrap();
+            assert_eq!(&png[24..26], &[1, 0]);
+            assert_eq!(area(&png), n);
+        }
+        let boxes = metadata(json!({"response_format":"boxes","max_masks":1}));
+        assert_eq!(boxes["instances"].as_array().unwrap().len(), 1);
+        assert!(boxes["instances"][0].get("mask").is_none());
+        assert_eq!(boxes["instances"][0]["bbox"], found[0]["bbox"]);
+        assert_eq!(area(&call(json!({"response_format":"png","max_masks":1}), 200)), 1042);
+        assert_eq!(area(&call(json!({"response_format":"png","threshold":1}), 200)), 0);
+        assert_eq!(call(json!({"response_format":"cutout"}), 200)[25], 6);
+    }
 
     #[test]
     fn isolation_endpoint() {
