@@ -5687,7 +5687,7 @@ fn post_form(addr: SocketAddr, path: &str, fields: &[(&str, &str)], file: &[u8])
 fn cohere_transcribe_on_the_transcription_route() {
     let dir = oxinfer::testdir::path("cohere-tiny-srv");
     oxinfer::cohere_asr::tiny::write(&dir).unwrap();
-    let s = serve(&format!("model=cohere={}", dir.display()));
+    let s = serve(&format!("model=cohere={},device=cpu", dir.display()));
     let a = s.addr();
     let (_, body) = request(a, "GET", "/v1/models/cohere", "");
     assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["kind"], "transcription", "{body}");
