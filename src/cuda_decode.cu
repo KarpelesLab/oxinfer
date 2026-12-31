@@ -2813,18 +2813,17 @@ __device__ __forceinline__ float de4m3_round(float t) {
     return __fmul_rn(m, __uint_as_float((e - 3u) << 23));
 }
 __device__ __forceinline__ float dnvfp4_act(const float* a, unsigned int i, float gs) {
-    const float* blk = a + (i & ~15u);
-    float mx = 0.f;
-    for (unsigned int j = 0; j < 16; j++) {
-        float v = blk[j];
-        v = v != v ? 0.f : fabsf(dbf16(v));
-        mx = v > mx ? v : mx;
-    }
+    // A block of 16 is a half warp. Its lanes already have all
+    // the values for its maximum. The last block can end at lane 15.
+    float x = a[i];
+    x = x != x ? 0.f : dbf16(x);
+    float mx = fabsf(x);
+    unsigned int mask = 0xffffu << (i & 16);
+#pragma unroll
+    for (int o = 1; o < 16; o <<= 1) mx = fmaxf(mx, __shfl_xor_sync(mask, mx, o));
     float t = __fmul_rn(__fmul_rn(mx, 0.16666667163372040f), gs);
     float sf = de4m3_round(t > 448.f ? 448.f : t);
     if (sf == 0.f) return 0.f;
-    float x = a[i];
-    x = x != x ? 0.f : dbf16(x);
     float av = fabsf(__fmul_rn(x, __fdiv_rn(gs, sf)));
     unsigned int c = (av > 0.25f) + (av >= 0.75f) + (av > 1.25f) + (av >= 1.75f) + (av > 2.5f) + (av >= 3.5f) + (av > 5.f);
     float q = c < 4 ? 0.5f * (float)c : c == 4 ? 2.f : c == 5 ? 3.f : c == 6 ? 4.f : 6.f;
@@ -3019,6 +3018,21 @@ extern "C" __global__ void dglu_th(const float* g, const float* u, float* out, u
     if (i >= n) return;
     float a = g[t * gs + i];
     float v = (gelu ? dgelu(a) : a / (1.0f + expf(-a))) * u[t * us + i];
+    out[t * os + i] = v;
+    unsigned short hv;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(hv) : "f"(dh_in(v, sc)));
+    xh[t * n + i] = hv;
+    dh_flag(__float_as_uint(v * sc) & 0x7fffffffu, flag, top_out);
+}
+
+// Glimmer's activation quantizer in a prompt. Keep the quantized
+// floats for later readers and write the next GEMM's halves too.
+extern "C" __global__ void dnvfp4_th(const float* a, float* out, unsigned int n, float gs, unsigned int as, unsigned int os,
+                                      unsigned short* xh, unsigned int* flag, float sc, unsigned int* top_out) {
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    size_t t = blockIdx.y;
+    if (i >= n) return;
+    float v = dnvfp4_act(a + t * as, i, gs);
     out[t * os + i] = v;
     unsigned short hv;
     asm("cvt.rn.f16.f32 %0, %1;" : "=h"(hv) : "f"(dh_in(v, sc)));

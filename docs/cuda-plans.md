@@ -357,3 +357,32 @@ comparison with the earlier binary used 65 sessions in groups of 2,
 4, 6, 7, 8, 9, 13 and 16. In each group session `i` started with
 `137 + i` prompt tokens and took six forced steps. All 91,931,840
 logits across prompts and steps matched byte for byte.
+
+## Glimmer NVFP4 prompt processing
+
+Each half warp computes one block maximum over its 16 activations,
+including when the row ends halfway through a warp. In a prompt the
+quantizer can now also write the half rows for the following GEMM.
+The FP32 quantized values stay available, and the same overflow
+report can trigger a rescaled pass.
+
+The following table gives warm median prompt tokens/s on the same
+Glimmer checkpoint. Each round uses five passes. Results at 160
+tokens were close in the second round.
+
+| Prompt tokens | Earlier | With half rows |
+|---:|---:|---:|
+| 160 | 531.5 / 532.7 | 541.1 / 533.0 |
+| 512 | 825.1 / 818.2 | 840.0 / 838.1 |
+| 1024 | 822.5 / 825.4 | 843.6 / 840.8 |
+
+```sh
+target/ci/examples/parity_bench "$GLIMMER" pp=160,512,1024 tg=0 reps=5 device=cuda lookup=0 draft=none mtp=0
+target/ci/examples/pf_check "$GLIMMER" tools/bench/corpus.txt trace.tsv \
+    tokens=512 n=24 top=20 device=cuda lookup=0 draft=none mtp=0
+```
+
+The Glimmer logit comparisons above still matched. The 24 greedy
+tokens and top 20 log probabilities also matched byte for byte after
+512, 1024 and 2048 prompt tokens. A kernel test covers rounding ties,
+padded rows, very small values, non-finite inputs and overflow.

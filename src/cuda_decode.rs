@@ -443,6 +443,65 @@ fn gb10_tiled_expert_pairs_match_rows() {
     }
 }
 
+/// A final half warp, padded rows, E2M1 ties, signed zeros, NaNs,
+/// tiny and saturated blocks. Compare the quantized values to the
+/// CPU and the half rows and overflow report to a separate dhalf_t.
+#[test]
+fn nvfp4_activation_matches_cpu_and_separate_half() {
+    let Some(be) = super::tests::backend() else { return };
+    let (ew, quant, half) = (
+        be.func("dew_t").unwrap(),
+        be.func("dnvfp4_th").unwrap(),
+        be.func("dhalf_t").unwrap(),
+    );
+    let (n, t, xs, ys) = (272u32, 3u32, 275u32, 277u32);
+    let mut input: Vec<f32> = (0..t * xs).map(|i| (i as f32 * 0.055).sin()).collect();
+    input[..16].copy_from_slice(&[
+        6., 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5., -6., -0.25, -0.75, -1.25, -1.75, -2.5, -3.5, -5.,
+    ]);
+    input[16..32].fill(1e-30);
+    input[32..48].fill(-0.);
+    input[48] = f32::NAN;
+    input[49] = -0.;
+    input[50] = f32::INFINITY;
+    input[51] = -f32::INFINITY;
+    let upload = |v: &[f32]| be.upload_bytes(v.as_ptr().cast(), std::mem::size_of_val(v)).unwrap();
+    let a = upload(&input);
+    let grid = (n.div_ceil(256), t);
+    for (scale, sc) in [(1f32, 1f32), (0.0015, 0.5), (1., 128.)] {
+        let gs = 1. / scale;
+        let mut want = vec![42f32; (t * ys) as usize];
+        for (src, dst) in input.chunks_exact(xs as usize).zip(want.chunks_exact_mut(ys as usize)) {
+            dst[..n as usize].copy_from_slice(&src[..n as usize]);
+            crate::glimmer::nvfp4_act(&mut dst[..n as usize], n as usize, scale);
+        }
+        let run = |fused: bool| {
+            let out = upload(&vec![42f32; want.len()]);
+            let words = (t * n / 2) as usize;
+            let h = upload(&vec![0f32; words + 2]);
+            let (flag, top) = (h + (4 * words) as u64, h + (4 * words + 4) as u64);
+            if fused {
+                assert!(be.launch(quant, grid, 256, &mut args![a, out, n, gs, xs, ys, h, flag, sc, top]));
+            } else {
+                assert!(be.launch(ew, grid, 256, &mut args![a, a, out, n, 8u32, gs, 0f32, 0f32, xs, xs, ys]));
+                assert!(be.launch(half, ((n / 2).div_ceil(256), t), 256, &mut args![out, n, ys, h, flag, sc, top]));
+            }
+            let mut values = vec![0f32; want.len()];
+            let mut halves = vec![0f32; words + 2];
+            assert!(be.dtoh(&mut values, out) && be.dtoh(&mut halves, h));
+            super::mem_free(&be.cu, out);
+            super::mem_free(&be.cu, h);
+            for (i, (x, y)) in values.iter().zip(&want).enumerate() {
+                assert_eq!(x.to_bits(), y.to_bits(), "index {i}, {x} vs {y}, scale {scale}");
+            }
+            assert_eq!(halves[words].to_bits(), u32::from(sc > 1.0));
+            halves.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+        };
+        assert_eq!(run(true), run(false));
+    }
+    super::mem_free(&be.cu, a);
+}
+
 /// Fused prompt rounding must give the separate dq8_t's bytes, scale
 /// pairs and non-finite flag, including on padded rows and partial blocks.
 #[test]
@@ -1371,7 +1430,7 @@ pub(super) struct CudaPlan<'b> {
     /// their input once.
     xh_last: std::cell::Cell<(u64, u32, u32, u32)>,
     /// The input (address, width) of the op after the one launching, when it is a GEMM: a norm or
-    /// GLU writing that input writes its f16 rows too (`dnorm_h`, `dglu_th`) and sets `xh_last`.
+    /// GLU or NVFP4 quantizer producing it can write the f16 rows too and set `xh_last`.
     xh_next: std::cell::Cell<(u64, u32)>,
     /// The fast GEMMs' input scales ([`CudaPlan::rescale`]), one per op (the GEMM's; 1 until an
     /// input of it was measured out of f16's range), the scale of the rows `xh_last` holds, the
@@ -1913,12 +1972,13 @@ struct PfFuncs {
     /// Input rows for dense projections and grouped gate / up. After gate / up,
     /// the same space holds the grouped activations for the down projections.
     xh: u64,
-    /// Halves per row of `xh` (the widest GEMM input), and the norm / GLU kernels that write it.
+    /// Halves per row of `xh` (the widest GEMM input), and the kernels that also write it.
     xh_n: u32,
     norm_h: F,
     glu_h: F,
+    nvfp4_h: F,
     /// A word per op: the largest scaled magnitude of a fast GEMM's input past f16's range (as
-    /// bits; 0 when within), written by `dhalf_t` / `dnorm_h` / `dglu_th` ([`CudaPlan::rescale`]).
+    /// bits; 0 when within), written alongside the f16 rows ([`CudaPlan::rescale`]).
     tops: u64,
     /// The stream-K GEMMs' scratch ([`super::gemmh_fix_floats`], [`super::gemmq_fix_floats`]).
     fix: u64,
@@ -6542,6 +6602,7 @@ impl CudaBackend {
                     tops: arena + tops_off as u64,
                     norm_h: if fast_gemm { self.func("dnorm_h")? } else { std::ptr::null_mut() },
                     glu_h: if fast_gemm { self.func("dglu_th")? } else { std::ptr::null_mut() },
+                    nvfp4_h: if fast_gemm { self.func("dnvfp4_th")? } else { std::ptr::null_mut() },
                     fix: arena + scratch as u64,
                     qa: arena + scratch as u64,
                     qst: if gemm_i8 { arena + flag_off as u64 + 4 } else { 0 },
@@ -8258,6 +8319,19 @@ impl CudaPlan<'_> {
             }
             COp::Ew { a, b, out, n, kind, p, .. } => {
                 let (aa, ba, oa, sa, sb, so) = (a.a, b.a, out.a, st(a), st(b), st(out));
+                if kind == 8 && self.feeds_gemm(pf, oa, n, t) {
+                    let (xh, flag) = (pf.xh, pf.flag);
+                    self.xh_last.set((oa, so, n, tt));
+                    let next = self.cur_op.get() + 1;
+                    let (sc, top) = (self.rscale_of(next), self.top_of(pf, next));
+                    self.xh_scale.set(sc);
+                    return Some(be.launch(
+                        pf.nvfp4_h,
+                        (n.div_ceil(256), tt),
+                        256,
+                        &mut args![aa, oa, n, p[0], sa, so, xh, flag, sc, top],
+                    ));
+                }
                 be.launch(
                     pf.ew,
                     (n.div_ceil(256), tt),
