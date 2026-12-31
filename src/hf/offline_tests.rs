@@ -832,6 +832,59 @@ fn a_download_is_checked_against_its_md5() {
     }
 }
 
+#[test]
+fn plan_distinguishes_equal_size_revisions_without_replacing_or_hashing_weights() {
+    let (hub, _) = serve(move |head, s| {
+        assert!(path_of(head).starts_with("/api/models/"));
+        reply(s, "200 OK", "", &lfs_listing(b"weights"))
+    });
+    let (root, dir) = cache("plan-records", "org/revisions");
+    let name = "model.safetensors";
+    let path = dir.join(name);
+    let part = part_file(&path);
+    let inspect = || plan("org/revisions/model.safetensors", Some(&root)).unwrap();
+    let check = |state, missing| {
+        let result = inspect();
+        assert_eq!(result.files[0].cache, state);
+        assert_eq!(result.missing(), missing);
+        assert_eq!(result.to_json()["changed_files"], u64::from(state == CacheState::Changed));
+    };
+    net::with_cfg(cfg_of(hub), || {
+        check(CacheState::Missing, 7);
+        std::fs::write(&part, b"part with a trailer").unwrap();
+        check(CacheState::Partial, 7);
+        std::fs::remove_file(part).unwrap();
+        for bytes in [&b"w"[..], b"too many bytes"] {
+            std::fs::write(&path, bytes).unwrap();
+            check(CacheState::WrongSize, 7);
+        }
+        let record = |body: &[u8]| {
+            std::fs::write(&path, body).unwrap();
+            let hash = integrity::sum_of_bytes(body, &Sum::Sha256([0; 32]));
+            integrity::record(&dir, name, &hash).unwrap();
+        };
+        std::fs::write(&path, b"WEIGHTS").unwrap();
+        check(CacheState::Unverified, 0);
+        assert_eq!(integrity::recorded(&dir, name), None);
+        record(b"WEIGHTS");
+        check(CacheState::Changed, 0);
+        assert_eq!(inspect().to_json()["files"][0]["cache"], "changed");
+        assert_eq!(std::fs::read(&path).unwrap(), b"WEIGHTS");
+        cache_only(|| check(CacheState::Recorded, 0));
+        record(b"weights");
+        check(CacheState::Matches, 0);
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified - Duration::from_secs(10))
+            .unwrap();
+        check(CacheState::Unverified, 0);
+    });
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// A repository that lists one content under several names (builds that share parts): the
 /// second name is a link to the first, verified, file and is not downloaded, and the plan
 /// counts it as there. A file that changed since it was verified is not linked to.
@@ -860,7 +913,9 @@ fn the_same_content_under_another_name_is_linked() {
         assert_eq!(plan("org/same/b/part.gguf", Some(&root)).unwrap().missing(), n);
         let a = resolve_file("org/same/a/part.gguf", Some(&root)).unwrap();
         assert_eq!(gets.load(Ordering::SeqCst), 1);
-        assert_eq!(plan("org/same/b/part.gguf", Some(&root)).unwrap().missing(), 0);
+        let reuse = plan("org/same/b/part.gguf", Some(&root)).unwrap();
+        assert_eq!(reuse.missing(), 0);
+        assert_eq!(reuse.files[0].cache, CacheState::Reusable);
         let b = resolve_file("org/same/b/part.gguf", Some(&root)).unwrap();
         assert_eq!(gets.load(Ordering::SeqCst), 1, "the second name was downloaded");
         assert!(std::fs::read(&b).unwrap() == *body);

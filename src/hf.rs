@@ -769,6 +769,31 @@ fn gguf_parts(repo: &str, quant: &str, list: &Listing, dir: Option<&Path>) -> Re
     Ok((name, parts))
 }
 
+/// What the download planner can tell from the listing and cache records.
+/// Planning never reads a weight file to compute its checksum.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum CacheState {
+    /// No file in the cache.
+    Missing,
+    /// A download left a sidecar. Only the downloader knows how much can be resumed.
+    Partial,
+    /// Another verified file can be hard-linked under this name.
+    Reusable,
+    /// A file under its final name has a different length. A load downloads it again.
+    WrongSize,
+    /// Present without a current verification record.
+    Unverified,
+    /// Verified earlier, but this listing gives no comparable checksum.
+    Recorded,
+    /// The unchanged file's verification record agrees with the listing.
+    Matches,
+    /// The recorded checksum differs from the listing despite equal size.
+    /// A load keeps this file. Use [`verify`] to inspect or replace it.
+    Changed,
+}
+
 /// One file of a [`Plan`].
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
@@ -777,8 +802,51 @@ pub struct PlanFile {
     pub name: String,
     /// Its size, when the listing gives it.
     pub size: Option<u64>,
-    /// Bytes of it already in the cache (a whole file, or the part an interrupted download left).
+    /// Bytes a normal load can use without fetching the file, including a reusable link.
     pub have: u64,
+    /// How the local file compares to the listing.
+    pub cache: CacheState,
+}
+
+impl PlanFile {
+    fn inspect(repo: &str, dir: &Path, name: String, entry: Option<&(Option<u64>, Source)>) -> Self {
+        let size = entry.and_then(|(s, _)| *s);
+        let sum = match entry {
+            Some((_, Source::Url(_, Some(Check::Sum(s))))) => Some(s),
+            _ => None,
+        };
+        let path = dir.join(&name);
+        let local = std::fs::metadata(&path).ok().filter(|m| m.is_file()).map(|m| m.len());
+        let (have, cache) = if let Some(n) = local.filter(|&n| n > 0 && size.is_none_or(|s| n == s)) {
+            let state = match (integrity::recorded(dir, &name), sum) {
+                (None, _) => CacheState::Unverified,
+                (Some(w), Some(s)) if w == *s => CacheState::Matches,
+                (Some(w), Some(s)) if w.kind() == s.kind() => CacheState::Changed,
+                (Some(_), _) => CacheState::Recorded,
+            };
+            (n, state)
+        } else if let (Some(n), Some(s)) = (size, sum)
+            && reusable_file(repo, dir, &name, s, n).is_some()
+        {
+            (n, CacheState::Reusable)
+        } else {
+            // A .rsurlpart can be sparse, with a trailer and unwritten chunks.
+            // Its length is neither the number of bytes present nor a resume offset.
+            let target = match sum {
+                Some(Sum::GitSha1(_) | Sum::Md5(_)) => lock::stage(dir, &name),
+                _ => path,
+            };
+            let state = if part_file(&target).is_file() {
+                CacheState::Partial
+            } else if local.is_some() {
+                CacheState::WrongSize
+            } else {
+                CacheState::Missing
+            };
+            (0, state)
+        };
+        Self { name, size, have, cache }
+    }
 }
 
 /// What fetching a model takes ([`plan`]).
@@ -799,7 +867,7 @@ impl Plan {
     pub fn total(&self) -> u64 {
         self.files.iter().map(|f| f.size.unwrap_or(f.have)).sum()
     }
-    /// Bytes still to download.
+    /// Known bytes still to download, before resuming any partial files.
     pub fn missing(&self) -> u64 {
         self.files.iter().map(|f| f.size.map_or(0, |s| s.saturating_sub(f.have))).sum()
     }
@@ -809,7 +877,8 @@ impl Plan {
             "dir": self.dir.display().to_string(),
             "total": self.total(),
             "missing": self.missing(),
-            "files": self.files.iter().map(|f| serde_json::json!({"name": f.name, "size": f.size, "have": f.have})).collect::<Vec<_>>(),
+            "changed_files": self.files.iter().filter(|f| f.cache == CacheState::Changed).count(),
+            "files": self.files.iter().map(|f| serde_json::json!({"name": f.name, "size": f.size, "have": f.have, "cache": f.cache})).collect::<Vec<_>>(),
         })
     }
 }
@@ -826,19 +895,8 @@ pub fn plan(spec: &str, cache_dir: Option<&Path>) -> Result<Plan> {
             files: names
                 .into_iter()
                 .map(|name| {
-                    let size = list.get(&name).and_then(|(s, _)| *s);
-                    let have = std::fs::metadata(dir.join(&name)).map(|m| m.len()).unwrap_or(0);
-                    let have = size.map_or(have, |s| have.min(s));
-                    // (A file the cache has under another name is linked, not fetched.)
-                    let have = match (size, list.get(&name)) {
-                        (Some(s), Some((_, Source::Url(_, Some(Check::Sum(sum))))))
-                            if have < s && reusable_file(repo, dir, &name, sum, s).is_some() =>
-                        {
-                            s
-                        }
-                        _ => have,
-                    };
-                    PlanFile { name, size, have }
+                    let entry = list.get(&name);
+                    PlanFile::inspect(repo, dir, name, entry)
                 })
                 .collect(),
         })

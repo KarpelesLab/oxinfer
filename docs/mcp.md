@@ -273,6 +273,11 @@ work. Use a member ID, name or `"self"` for the receiving server.
 1. Call `oxinfer_download_plan` with `model` to check local disk needs. This
    can read hub metadata. `total`, `cached_bytes`, `missing` and `free` are
    bytes. If `unknown_sizes` is nonzero, totals are lower bounds.
+   Check `changed_files` even when `missing` is zero. A file with `cache` set
+   to `changed` has a recorded checksum different from the current listing.
+   A normal load keeps the cached copy. See [weight verification](weights.md)
+   before changing revisions. The planner reads existing records without
+   hashing weights or fetching extra checksums from another hub.
 2. Call `oxinfer_model_place` with the same `model` to compare [cluster
    placement](cluster.md). Optional fields include `id`, `options`, `total`
    and `purpose` (`load` or `request`).

@@ -40,7 +40,7 @@ pub(super) fn tools(ctx: &Context<'_>) -> Vec<Value> {
         ),
         tool(
             "oxinfer_download_plan",
-            r#"Preview a local download without fetching weights or starting a job. May read hub metadata. Returns files with size and have, total, cached_bytes, missing and free in bytes, plus fits. Unknown sizes make totals lower bounds. Presets plan the base model. Try {"model":"Qwen/Qwen3-0.6B"}. Use oxinfer_model_place for cluster disks and caches."#,
+            r#"Preview a local download without fetching weights or starting a job. May read hub metadata. Returns files with size, have and cache state, total, cached_bytes, missing and free in bytes, plus fits. Unknown sizes make totals lower bounds. A changed file has a different recorded checksum even when missing is zero. Only matches confirms the record agrees with the listing. Presets plan the base model. Try {"model":"Qwen/Qwen3-0.6B"}. Use oxinfer_model_place for cluster disks and caches."#,
             json!({"model":source}),
             &["model"],
             true,
