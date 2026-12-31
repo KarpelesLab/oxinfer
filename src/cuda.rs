@@ -4272,8 +4272,8 @@ impl CudaBackend {
             && n_out / TILE <= GRID_Y_MAX
             && let Some([skinny, wide]) = self.wide_tiles(func)
         {
-            // Keep enough blocks for the 48 SMs of a GB10. The 128-output
-            // tile can run two blocks per SM before its registers run out.
+            // Keep enough blocks for the 48 SMs of a GB10. Prefer
+            // smaller tiles when there are fewer than two per SM.
             let blocks = t_pad / 128;
             let (f, cols) = if n_out.is_multiple_of(128) && blocks * (n_out / 128) >= 96 {
                 (wide, 128)

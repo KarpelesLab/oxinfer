@@ -10,8 +10,7 @@ typedef unsigned short u16;
 #if defined(WIDE_BF16)
 using Data = u16;
 using Scale = void;
-__device__ __forceinline__ void wide_load(const Data* w, const Scale*, size_t b, u32 k, float* v) {
-    uint4 f = *(const uint4*)(w + b * 32 + k);
+__device__ __forceinline__ void wide_expand(uint4 f, float* v) {
     u32 a[4] = {f.x, f.y, f.z, f.w};
     #pragma unroll
     for (int i = 0; i < 4; i++) {
@@ -48,10 +47,8 @@ __device__ __forceinline__ void gemm_wide(const Data* w, const Scale* s, const f
     constexpr int TM = 2;
 #if defined(WIDE_Q8)
     constexpr int UNROLL = 16;
-#elif defined(WIDE_Q4)
-    constexpr int UNROLL = 32;
 #else
-    constexpr int UNROLL = OUT == 64 ? 16 : 32;
+    constexpr int UNROLL = 32;
 #endif
     __shared__ __align__(16) float Ws[32][64 * WM];
     __shared__ __align__(16) float Xs[32][64 * TM];
@@ -63,21 +60,51 @@ __device__ __forceinline__ void gemm_wide(const Data* w, const Scale* s, const f
     // XOR the offsets into the row to give them different banks.
     const u32 col = lrow ^ lk;
     float acc[WM][TM][4][4] = {};
+#if defined(WIDE_BF16)
+    // Fetch one tile ahead while multiplying the current tile. Keep
+    // the weights packed in registers until they go to shared memory.
+    float4 xp[TM][2];
+    uint4 wp[WM];
+    auto fetch = [&](u32 b) {
+        #pragma unroll
+        for (int n = 0; n < TM; n++) {
+            const float4* p = (const float4*)(x + (size_t)(t0 + 64 * n + lrow) * n_in + b * 32 + lk);
+            xp[n][0] = p[0];
+            xp[n][1] = p[1];
+        }
+        #pragma unroll
+        for (int m = 0; m < WM; m++) {
+            wp[m] = *(const uint4*)(w + (size_t)(o0 + 64 * m + lrow) * n_in + b * 32 + lk);
+        }
+    };
+    if (n_in >= 32) fetch(0);
+#endif
     for (u32 b = 0; b < n_in / 32; b++) {
         #pragma unroll
         for (int m = 0; m < WM; m++) {
             float tmp[8];
+#if defined(WIDE_BF16)
+            wide_expand(wp[m], tmp);
+#else
             wide_load(w, s, (size_t)(o0 + 64 * m + lrow) * (n_in / 32) + b, lk, tmp);
+#endif
             for (int i = 0; i < 8; i++) Ws[lk + i][64 * m + col] = tmp[i];
         }
         #pragma unroll
         for (int n = 0; n < TM; n++) {
+#if defined(WIDE_BF16)
+            float4 a = xp[n][0], c = xp[n][1];
+#else
             const float4* p = (const float4*)(x + (size_t)(t0 + 64 * n + lrow) * n_in + b * 32 + lk);
             float4 a = p[0], c = p[1];
+#endif
             float xv[8] = {a.x, a.y, a.z, a.w, c.x, c.y, c.z, c.w};
             for (int i = 0; i < 8; i++) Xs[lk + i][64 * n + col] = xv[i];
         }
         __syncthreads();
+#if defined(WIDE_BF16)
+        if (b + 1 < n_in / 32) fetch(b + 1);
+#endif
         #pragma unroll UNROLL
         for (int k = 0; k < 32; k++) {
             const u32 mask = k & 24;
@@ -110,6 +137,13 @@ __device__ __forceinline__ void gemm_wide(const Data* w, const Scale* s, const f
 extern "C" __global__ void gemm_wide64(const Data* wp, const Scale* s, const float* x, float* y, u32 n_out, u32 n_in) {
     gemm_wide<64>(wp, s, x, y, n_out, n_in);
 }
-extern "C" __global__ void gemm_wide128(const Data* wp, const Scale* s, const float* x, float* y, u32 n_out, u32 n_in) {
+// On GB10 the BF16 tile runs one block per SM. Give the compiler
+// the full register budget for the accumulators and the next tile.
+#if defined(WIDE_BF16)
+#define WIDE_BOUND __launch_bounds__(256, 1)
+#else
+#define WIDE_BOUND
+#endif
+extern "C" __global__ void WIDE_BOUND gemm_wide128(const Data* wp, const Scale* s, const float* x, float* y, u32 n_out, u32 n_in) {
     gemm_wide<128>(wp, s, x, y, n_out, n_in);
 }

@@ -670,3 +670,23 @@ For Qwen4, Nsight Systems recorded 1080 grouped launches in the 512- and
 2048-token profile with three repetitions. They took 1088 ms in place
 of 1169 ms. The 160-token MiniCPM5 control varied widely. The hidden
 rows, logits and greedy traces above matched on all three models.
+
+## BF16 lookahead on GB10
+
+The native BF16 prompt GEMM fetches the next 32 input columns while
+multiplying the current tile. It holds packed weights and FP32 inputs
+in registers until the previous tile leaves shared memory. Each
+output still sums its columns in order. On the 128-output tile,
+letting the compiler use the register budget of one 256-thread
+block per SM mattered. Without that hint the same lookahead slowed
+that tile down.
+
+Two warm Nsight Systems profiles of Nano at 4096 tokens measured
+1600 to 1502 ms for 1072 launches of the 128-output tile and 58.8
+to 50.9 ms for 192 launches of the 64-output tile. At 16384 tokens
+Nano ran at 523.6 / 543.4 tokens/s before and 544.4 / 540.2 after,
+in opposite orders with separate kernel caches warmed by 1024-token
+prompts. The difference is smaller than the variation between controls.
+The hidden rows, selected positions and logits at 4096 and 16384
+tokens matched byte for byte, including all 3145728 logits of
+each 12-step replay.
