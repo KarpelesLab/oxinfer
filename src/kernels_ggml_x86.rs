@@ -3084,7 +3084,27 @@ unsafe fn rows_k_wide<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys:
 unsafe fn rows_k_inner<const TC: usize, const WIDE: bool>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usize, r0: usize, r1: usize) {
     debug_assert!(x.k && q8k_kind(m.kind));
     let five = m.kind == GgmlType::Q5_K;
-    for r in r0..r1 {
+    let ahead = stream_ahead(m);
+    let mut start = r0;
+    if WIDE && TC == 1 && !m.x4 {
+        // One column can share the paired reduction across weight rows instead.
+        // Split the range in half so both input streams stay sequential from
+        // one pair to the next. Pairing neighbors would skip a row every time.
+        let half = (r1 - r0) / 2;
+        for r in r0..r0 + half {
+            let (a, b) = (m.row(r).as_ptr(), m.row(r + half).as_ptr());
+            let next = (r + ahead < r0 + half).then(|| (m.row(r + ahead).as_ptr(), m.row(r + half + ahead).as_ptr()));
+            let pair = if five {
+                q4k_two_rows::<true>(a, b, m.n_in, x, next)
+            } else {
+                q4k_two_rows::<false>(a, b, m.n_in, x, next)
+            };
+            *y.add(r) = _mm_cvtss_f32(pair);
+            *y.add(r + half) = _mm_cvtss_f32(_mm_shuffle_ps::<0x55>(pair, pair));
+        }
+        start += 2 * half;
+    }
+    for r in start..r1 {
         let row = m.plain_row(r);
         let row = row.as_ptr();
         let o = match (WIDE, five) {
@@ -3230,11 +3250,11 @@ unsafe fn k_pairs(a: __m512i, b: __m512i) -> __m512i {
     _mm512_add_epi32(_mm512_castps_si512(even), _mm512_castps_si512(odd))
 }
 
-/// Two Q4_K or Q5_K products against input columns starting at a and b. Pack four VNNI
-/// dots from each column per 128-bit lane so the scale multiplication and the reduction
-/// work on both columns together. Return [dot_a, dot_b, min_a, min_b] for the scaled FMAs.
+/// A pair of Q4_K or Q5_K products sharing a weight row or input column. Pack four
+/// VNNI dots from each product per 128-bit lane so the scale multiplication and the
+/// reduction work on both together. Return [dot_a, dot_b, min_a, min_b] for the FMAs.
 #[inline(always)]
-unsafe fn q4k_pair_terms(w: [__m512i; 4], sc: __m512i, mins: __m512i, x: &Act, a: usize, b: usize) -> __m128 {
+unsafe fn q4k_pair_terms(w: [[__m512i; 4]; 2], sc: __m512i, mins: __m512i, x: &Act, a: usize, b: usize) -> __m128 {
     let sa = _mm256_loadu_si256(x.ks.add(a / 32).cast());
     let sb = _mm256_loadu_si256(x.ks.add(b / 32).cast());
     let sx = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(sa), sb);
@@ -3246,14 +3266,14 @@ unsafe fn q4k_pair_terms(w: [__m512i; 4], sc: __m512i, mins: __m512i, x: &Act, a
     let m = _mm512_mullo_epi32(k_pairs(ma, mb), mins);
 
     // Each scale is in the low half of one i32. The packed dots
-    // take four from each column, with two lanes per scale.
+    // take four from each product, with two lanes per scale.
     let order = _mm512_set_epi16(
         18, 18, 18, 18, 2, 2, 2, 2, 18, 18, 18, 18, 2, 2, 2, 2, 16, 16, 16, 16, 0, 0, 0, 0, 16, 16, 16, 16, 0, 0, 0, 0,
     );
     let mut s = _mm512_setzero_si512();
     for k in 0..4 {
-        let u = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w[k], _mm512_loadu_si512(x.kq.add(a + 64 * k).cast()));
-        let v = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w[k], _mm512_loadu_si512(x.kq.add(b + 64 * k).cast()));
+        let u = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w[0][k], _mm512_loadu_si512(x.kq.add(a + 64 * k).cast()));
+        let v = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w[1][k], _mm512_loadu_si512(x.kq.add(b + 64 * k).cast()));
         // Even Q5_K's four products fit i16 (4 * 31 * 127).
         let dots = _mm512_packs_epi32(u, v);
         let idx = _mm512_add_epi16(order, _mm512_set1_epi16((4 * k) as i16));
@@ -3265,6 +3285,32 @@ unsafe fn q4k_pair_terms(w: [__m512i; 4], sc: __m512i, mins: __m512i, x: &Act, a
     let t = k_pairs(s, m);
     let u = _mm256_add_epi32(_mm512_castsi512_si256(t), _mm512_extracti64x4_epi64::<1>(t));
     _mm_cvtepi32_ps(_mm_add_epi32(_mm256_castsi256_si128(u), _mm256_extracti128_si256::<1>(u)))
+}
+
+/// Two plain weight rows and one input column. The two results are in the low lanes.
+#[inline(always)]
+unsafe fn q4k_two_rows<const FIVE: bool>(a: *const u8, b: *const u8, n_in: usize, x: &Act, next: Option<(*const u8, *const u8)>) -> __m128 {
+    let tsz = if FIVE { 176 } else { 144 };
+    let mut acc = _mm_setzero_ps();
+    for sb in 0..n_in / QK_K {
+        if let Some((pa, pb)) = next {
+            prefetch_step(Some(pa), sb, tsz);
+            prefetch_step(Some(pb), sb, tsz);
+        }
+        let (a, b) = (a.add(sb * tsz), b.add(sb * tsz));
+        let (da, ma, sca, na) = k_factors(a);
+        let (db, mb, scb, nb) = k_factors(b);
+        let scales = _mm512_cvtepu8_epi32(_mm_set_epi64x(scb as i64, sca as i64));
+        let mins = _mm512_cvtepu8_epi32(_mm_unpacklo_epi16(_mm_cvtsi64_si128(na as i64), _mm_cvtsi64_si128(nb as i64)));
+        let w = [q4k_codes::<FIVE>(a), q4k_codes::<FIVE>(b)];
+        let t = q4k_pair_terms(w, scales, mins, x, sb * QK_K, sb * QK_K);
+        let dx = _mm_set1_ps(*x.kd.add(sb));
+        let add = _mm_mul_ps(_mm_setr_ps(da, db, 0., 0.), dx);
+        let sub = _mm_mul_ps(_mm_setr_ps(ma, mb, 0., 0.), dx);
+        let s = _mm_fmadd_ps(t, add, acc);
+        acc = _mm_fnmadd_ps(_mm_movehl_ps(t, t), sub, s);
+    }
+    acc
 }
 
 /// [`q4k_k`] with AVX-512 VNNI. Pairs of input columns share the reductions. An odd
@@ -3287,7 +3333,7 @@ unsafe fn q4k_wide<const TC: usize, const FIVE: bool>(row: *const u8, n_in: usiz
         for i in 0..TC / 2 {
             let a = 2 * i * n_in + sb * QK_K;
             let b = a + n_in;
-            let t = q4k_pair_terms(w, scales, mins, x, a, b);
+            let t = q4k_pair_terms([w, w], scales, mins, x, a, b);
             let dx = _mm_setr_ps(*x.kd.add(a / QK_K), *x.kd.add(b / QK_K), 0., 0.);
             let add = _mm_mul_ps(_mm_set1_ps(d), dx);
             let sub = _mm_mul_ps(_mm_set1_ps(dmin), dx);
@@ -4526,13 +4572,14 @@ mod tests {
                         rows_k_wide::<8>(&m, &act, got.as_mut_ptr(), 13, 0, 13);
                         assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits), "{kind} width {n} VNNI full tile");
                         got.fill(f32::NAN);
+                        // One even range, a lone row, and an odd range with a
+                        // nonzero activation offset. Leave both outer rows intact.
+                        rows_k_wide::<1>(&m, &act, got.as_mut_ptr(), 0, 1, 11);
+                        rows_k_wide::<1>(&m, &act, got.as_mut_ptr(), 0, 11, 12);
+                        rows_k_wide::<1>(&m, &act.at(1), got.as_mut_ptr().add(13), 13, 1, 12);
                         rows_k_wide::<6>(&m, &act.at(2), got.as_mut_ptr().add(2 * 13), 13, 1, 12);
                         for (i, out) in got.into_iter().enumerate() {
-                            let expected = if i >= 2 * 13 && (1..12).contains(&(i % 13)) {
-                                want[i]
-                            } else {
-                                f32::NAN
-                            };
+                            let expected = if (1..12).contains(&(i % 13)) { want[i] } else { f32::NAN };
                             assert_eq!(out.to_bits(), expected.to_bits(), "{kind} width {n} VNNI partial rows, output {i}");
                         }
                     }
