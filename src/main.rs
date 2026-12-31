@@ -3342,6 +3342,16 @@ fn run(mut args: Args) -> Result<()> {
     }
 }
 
+/// The direct Qwen and Gemma runners also handle cache-disabled
+/// generation and logits dumps. Follow EngineOptions for GPU copies.
+fn text_kv_cache(args: &Args) -> Option<oxinfer::inkling::KvCache> {
+    let kv = args.kv_cache?;
+    if kv == oxinfer::inkling::KvCache::Q8 && !oxinfer::gpu::kv_fmt_explicit() {
+        oxinfer::gpu::set_kv_fmt(Some(kv));
+    }
+    Some(kv)
+}
+
 /// Attaches the `--lora` adapters to a language model (see `oxinfer::lora`), merged with
 /// `--lora-merge`.
 fn attach_loras<M: oxinfer::lora::Adaptable>(args: &Args, model: &mut M) -> Result<()> {
@@ -4201,10 +4211,7 @@ fn run_qwen(mut args: Args) -> Result<()> {
         });
     }
     let mut model = qwen::QwenModel::load(cfg, &files, args.quant)?;
-    if let Some(kv) = args.kv_cache {
-        if kv == oxinfer::inkling::KvCache::Q8 && !oxinfer::gpu::kv_fmt_explicit() {
-            oxinfer::gpu::set_kv_fmt(Some(kv));
-        }
+    if let Some(kv) = text_kv_cache(&args) {
         model.set_kv_cache(kv)?;
     }
     attach_loras(&args, &mut model)?;
@@ -6419,6 +6426,9 @@ fn run_gemma(mut args: Args) -> Result<()> {
         });
     }
     let mut model = Model::load(cfg, &files, args.quant)?;
+    if let Some(kv) = text_kv_cache(&args) {
+        model.set_kv_cache(kv)?;
+    }
     attach_loras(&args, &mut model)?;
     let streamer = if args.stream {
         Some(start_stream(&args, |o| oxinfer::stream::attach_gemma(&mut model, &files, o))?)
