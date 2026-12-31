@@ -102,9 +102,10 @@ on GB10 when the plan rounds the input in multiple int8 planes.
   of 8 or 16 lanes cover one row. This keeps the same 32-element
   blocks and skips the stages of the reduction that only added zeros.
 - For joined projections with too few output rows to keep the GPU
-  busy, each grid row handles two tokens. Qwen4's 8192-wide input
-  projects to just 256 and 4 rows. With eight sessions this gives
-  132 thread blocks in place of 33 on the Spark's 48 SMs.
+  busy, the first kernel gave each grid row two tokens. Qwen4's
+  8192-wide input projects to just 256 and 4 rows. Eight sessions
+  used 132 thread blocks in place of 33 on the Spark's 48 SMs.
+  The four-token kernel below now handles groups up to eight.
 
 These are aggregate tokens/s for Qwen4-35B-A3B UD-Q4_K_M in two rounds
 run in opposite orders. Each run uses a 137-token synthetic prompt per

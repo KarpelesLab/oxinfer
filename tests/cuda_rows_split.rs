@@ -1,8 +1,8 @@
-//! A batched decode step of more sessions than a plan step has rows (8) on CUDA: the rows are
-//! split evenly into steps of at most 8 (11 sessions: 6 and 5) instead of every session taking
-//! a step alone, which made 16 concurrent rows as slow as 16 requests in turns. Each row is
-//! its session's one-token step bit for bit, and the device took every part as rows. Its own
-//! binary: the count of row steps is the process's.
+//! Exact CUDA sessions share a plan step up to its row limit. Qwen3.5 keeps
+//! eight rows. Qwen4 takes 16 on GB10 and eight on other devices. Check the
+//! number of plan steps at and beyond both limits, including a third group,
+//! and compare each row bit for bit with its own one-token step. This test has
+//! its own binary because the count of row steps belongs to the process.
 //!
 //! `cargo test --profile ci --test cuda_rows_split` (skipped without a CUDA device).
 #![cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
@@ -18,20 +18,30 @@ fn argmax(v: &[f32]) -> u32 {
 }
 
 #[test]
-fn more_than_8_rows_are_steps_of_at_most_8() {
+fn batches_split_at_the_models_plan_limit() {
     let plat = oxinfer::platform::detect();
     let pref = oxinfer::platform::DevicePref::Gpu(oxinfer::platform::GpuKind::Cuda);
-    let Ok(Some(_)) = oxinfer::gpu::init(&plat, pref) else {
+    let Ok(Some(be)) = oxinfer::gpu::init(&plat, pref) else {
         eprintln!("no CUDA device: skipped");
         return;
     };
-    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+    oxinfer::batch::set_fast(false);
     let dir = oxinfer::testdir::path("cuda-rows-split");
-    oxinfer::qwen::tiny::write_qwen4(&dir, false).unwrap();
-    let files = ModelFiles::open(&dir, true).unwrap();
-    let cfg = oxinfer::config::QwenConfig::load(&dir).unwrap();
+    let plain = dir.join("qwen35");
+    oxinfer::qwen::tiny::write(&plain, false, false).unwrap();
+    check(&plain, 8);
+    let exp = dir.join("qwen4");
+    oxinfer::qwen::tiny::write_qwen4(&exp, false).unwrap();
+    check(&exp, if be.wide_qwen4_rows() { 16 } else { 8 });
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn check(dir: &std::path::Path, limit: usize) {
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+    let files = ModelFiles::open(dir, true).unwrap();
+    let cfg = oxinfer::config::QwenConfig::load(dir).unwrap();
     let m = QwenModel::load(cfg, &files, Quant::Q8).unwrap();
-    for n in [9usize, 11, 16, 17] {
+    for n in [8usize, 9, 11, 16, 17, 31, 32, 33] {
         let mut alone = Vec::new();
         let mut toks: Vec<u32> = Vec::new();
         for i in 0..n {
@@ -55,9 +65,8 @@ fn more_than_8_rows_are_steps_of_at_most_8() {
         }
         assert_eq!(
             QwenModel::gpu_row_steps() - before,
-            (steps * n.div_ceil(8)) as u64,
-            "{n} rows: the parts the device took as rows"
+            (steps * n.div_ceil(limit)) as u64,
+            "{n} rows with a {limit}-row plan"
         );
     }
-    std::fs::remove_dir_all(&dir).unwrap();
 }
