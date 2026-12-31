@@ -254,6 +254,8 @@ onUnmounted(() => {
   font-size: 1rem;
 }
 .table-wrap {
+  /* Keep the absolutely positioned Actions label within the scrolling table. */
+  position: relative;
   overflow-x: auto;
 }
 .cache {

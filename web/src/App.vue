@@ -3,7 +3,7 @@
 // tab as WebAssembly with WebGPU (lib/oxinfer.js). Served by `oxinfer web`, /api/web/info answers
 // and the page drives that machine's engine over HTTP instead (lib/api.js), with views for every
 // kind of model it serves and for setting models up.
-import { computed, nextTick, onMounted, reactive, ref } from 'vue';
+import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue';
 import { Oxinfer, WebGpuHost, hasJspi } from './lib/oxinfer.js';
 import { cachedBytes, clearCache, loadFromFolder, loadModel } from './lib/loader.js';
 import { WasmChat, HttpChat } from './lib/chat.js';
@@ -235,6 +235,10 @@ function fitMode() {
   if (!modes.value.includes(mode.value)) mode.value = userKey.value ? 'chat' : 'models';
 }
 
+// Status can arrive before the rest of refresh() (in particular the cluster list).
+// Resolve a restricted deep link before mounting a view that loads admin data.
+watch(userKey, fitMode);
+
 function onNativeTools(on) {
   toolsOn.value = on;
   resetNativeSystem();
@@ -277,7 +281,7 @@ onMounted(async () => {
     <p v-else-if="native && store.cluster" class="lede">Models run on this computer and on the {{ store.cluster.members.length - 1 }} other member{{ store.cluster.members.length === 2 ? '' : 's' }} of its cluster, each where it is loaded. Pick one in Models, then chat, make images and videos, transcribe, speak, talk or search.</p>
     <p v-else-if="native" class="lede">Every model runs on {{ store.status?.platform ? 'this computer' : 'the computer that serves this page' }}. Pick one in Models, then chat, make images and videos, transcribe, speak, talk or search.</p>
     <p v-else class="lede">Chat with a language model or make images, all in this tab. The weights download once and stay in this browser; nothing you type leaves the page.</p>
-    <NavBar class="nav" :mode="mode" :available="modes" @select="setMode">
+    <NavBar v-if="!native || (store.status && !store.needKey)" class="nav" :mode="mode" :available="modes" @select="setMode">
       <a class="repo" :href="REPO">Source on GitHub</a>
     </NavBar>
   </header>
@@ -294,6 +298,10 @@ onMounted(async () => {
         <label class="block">API key <input v-model="keyDraft" class="field" type="password" autocomplete="current-password" autofocus /></label>
         <button class="primary" type="submit" :disabled="!keyDraft.trim()">Continue</button>
       </form>
+    </main>
+    <main v-else-if="!store.status" class="layout single" :aria-busy="!store.error">
+      <p v-if="store.error" class="banner error" role="alert">{{ store.error }}</p>
+      <p v-else class="empty pad">Checking access…</p>
     </main>
     <template v-else>
       <p v-if="store.error" class="banner error" role="alert">{{ store.error }}</p>
@@ -331,7 +339,7 @@ onMounted(async () => {
       <VisionView v-else-if="mode === 'depth' || mode === 'ocr'" :key="mode" :kind="mode" @manage="setMode('models')" />
       <SegmentView v-else-if="mode === 'segment'" @manage="setMode('models')" />
       <EmbedView v-else-if="mode === 'embed' || mode === 'rerank'" :key="mode" :rerank="mode === 'rerank'" @manage="setMode('models')" />
-      <ConnectView v-else-if="mode === 'connect' && store.status" :initial-model="connectId" @manage="setMode('models')" />
+      <ConnectView v-else-if="mode === 'connect'" :initial-model="connectId" @manage="setMode('models')" />
       <StatusView v-else-if="mode === 'status'" />
       <ClusterView v-else-if="mode === 'cluster'" />
       <KeysView v-else-if="mode === 'keys'" />

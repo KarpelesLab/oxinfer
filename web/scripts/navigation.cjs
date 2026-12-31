@@ -1,0 +1,73 @@
+// Optional Playwright check, run like transcribe.cjs with Playwright on NODE_PATH.
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const { chromium } = require('playwright');
+
+async function smoke(page, url) {
+  page.setDefaultTimeout(6000);
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  let admin = false;
+  let release;
+  const cluster = new Promise((resolve) => { release = resolve; });
+  await page.route(/\/(api|v1)\//, async (route) => {
+    const pathname = new URL(route.request().url()).pathname;
+    const send = (json) => route.fulfill({ json });
+    if (pathname === '/api/web/info') return send({ oxinfer: true });
+    if (pathname === '/api/web/status') {
+      return send({ role: admin ? 'admin' : 'user', admin, models: [], downloads: [], cluster: admin ? 0 : 1 });
+    }
+    if (pathname === '/v1/cluster/models') {
+      await cluster;
+      return send({ members: [], models: [] });
+    }
+    if (!admin) errors.push(pathname);
+    if (pathname === '/v1/keys') return send({ data: [{ name: 'sample', id: '0123456789ab', role: 'user' }] });
+    return send({});
+  });
+
+  // A restricted deep link must resolve before the slower cluster request completes.
+  const active = page.locator('nav a[aria-current="page"]');
+  try {
+    await page.goto(url + '?mode=keys');
+    await page.locator('nav a[aria-current="page"][href*="mode=chat"]').waitFor();
+    assert.equal(await active.innerText(), 'Chat');
+    assert.equal(await page.locator('#ky-new-h').count(), 0);
+  } finally {
+    release();
+  }
+  for (const mode of ['models', 'cluster', 'status']) {
+    await page.goto(url + '?mode=' + mode);
+    await page.locator('nav a[aria-current="page"][href*="mode=chat"]').waitFor();
+  }
+  assert.deepEqual(errors, []);
+
+  admin = true;
+  await page.goto(url + '?mode=keys');
+  await page.getByText('sample', { exact: true }).waitFor();
+  for (const width of [320, 360, 1280]) {
+    await page.setViewportSize({ width, height: 820 });
+    const overflow = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+    assert.equal(overflow, 0, 'Keys page overflow at ' + width);
+  }
+  assert.deepEqual(errors, []);
+}
+
+async function main() {
+  const { createServer } = await import('vite');
+  const vite = await createServer({
+    root: path.resolve(__dirname, '..'), mode: 'native', base: '/', server: { host: '127.0.0.1', port: 0 },
+  });
+  let browser;
+  try {
+    await vite.listen();
+    browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH });
+    await smoke(await browser.newPage(), vite.resolvedUrls.local[0]);
+    console.log('Restricted deep links and mobile API key list passed.');
+  } finally {
+    await browser?.close();
+    await vite.close();
+  }
+}
+
+main().catch((e) => { console.error(e); process.exitCode = 1; });
