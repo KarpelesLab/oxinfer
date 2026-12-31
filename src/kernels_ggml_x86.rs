@@ -831,22 +831,23 @@ unsafe fn nvfp4_block(b: &[u8; 4 * 36]) -> ([__m512i; 4], __m512) {
         let packed = _mm256_loadu_si256(p.add(36 * i + 4).cast());
         *v = map_nibbles::<true>(packed, lut);
     }
-    (w, nvfp4_scales(p))
+    let raw: [i32; 4] = std::array::from_fn(|i| p.add(36 * i).cast::<i32>().read_unaligned());
+    (w, nvfp4_scales(_mm_loadu_si128(raw.as_ptr().cast())))
 }
 
+/// Sixteen E4M3 scales in group order, halved to match the E2M1 table.
 #[inline(always)]
-unsafe fn nvfp4_scales(p: *const u8) -> __m512 {
-    // Biased exponent + mantissa line up at bit 20. For subnormals, use
-    // exponent 1 and subtract its implicit leading 1 (2^-7 after halving).
+unsafe fn nvfp4_scales(raw: __m128i) -> __m512 {
     // The scale byte 0x7f alone is a special zero, as in ggml.
-    let raw: [i32; 4] = std::array::from_fn(|i| p.add(36 * i).cast::<i32>().read_unaligned());
-    let x = _mm512_cvtepu8_epi32(_mm_loadu_si128(raw.as_ptr().cast()));
+    let x = _mm512_cvtepu8_epi32(raw);
     let x = _mm512_maskz_and_epi32(_mm512_cmpneq_epi32_mask(x, _mm512_set1_epi32(127)), x, _mm512_set1_epi32(127));
     let sub = _mm512_cmplt_epi32_mask(x, _mm512_set1_epi32(8));
-    let normal = _mm512_mask_add_epi32(x, sub, x, _mm512_set1_epi32(8));
-    let biased = _mm512_add_epi32(normal, _mm512_set1_epi32(119 << 3));
+    // Shift the biased exponent and mantissa together. At exponent
+    // zero this gives (1 + m/8) * 2^-8. Double it and remove the
+    // implicit leading bit to get the exact subnormal m * 2^-10.
+    let biased = _mm512_add_epi32(x, _mm512_set1_epi32(119 << 3));
     let f = _mm512_castsi512_ps(_mm512_slli_epi32::<20>(biased));
-    _mm512_mask_sub_ps(f, sub, f, _mm512_set1_ps(1.0 / 128.0))
+    _mm512_mask_fmsub_ps(f, sub, _mm512_set1_ps(2.0), _mm512_set1_ps(1.0 / 128.0))
 }
 
 /// Which formats have a full 256 weights at a time for `unpack_wide`.
@@ -934,18 +935,20 @@ unsafe fn nvfp4_columns(b: &[u8; 4 * 36]) -> ([__m512i; 4], __m512) {
         _mm512_set1_epi8(32),
     );
 
-    // Keep the four-byte dot product lanes in group order. Each
-    // pair of 32-byte loads skips the next block's four scales.
-    let a = _mm512_inserti64x4::<1>(
-        _mm512_castsi256_si512(_mm256_loadu_si256(p.add(4).cast())),
-        _mm256_loadu_si256(p.add(40).cast()),
-    );
-    let b = _mm512_inserti64x4::<1>(
-        _mm512_castsi256_si512(_mm256_loadu_si256(p.add(76).cast())),
-        _mm256_loadu_si256(p.add(112).cast()),
-    );
-    let even = _mm512_permutex2var_epi32(a, _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30), b);
-    let odd = _mm512_permutex2var_epi32(a, _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31), b);
+    // Four blocks of nine words. Load all 144 bytes in three reads.
+    // The four scale words are at positions 0, 9, 18 and 27. After
+    // extracting them, fill their slots with words 32 through 35.
+    // Their positions modulo four match the broadcast's lanes.
+    let a = _mm512_loadu_si512(p.cast());
+    let b = _mm512_loadu_si512(p.add(64).cast());
+    let tail = _mm512_broadcast_i32x4(_mm_loadu_si128(p.add(128).cast()));
+    let ix = _mm512_setr_epi32(0, 9, 18, 27, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    let scales = nvfp4_scales(_mm512_castsi512_si128(_mm512_permutex2var_epi32(a, ix, b)));
+    let a = _mm512_mask_blend_epi32(0x0201, a, tail);
+    let b = _mm512_mask_blend_epi32(0x0804, b, tail);
+    // One word of each eight-byte group per vector, in group order.
+    let even = _mm512_permutex2var_epi32(a, _mm512_setr_epi32(1, 3, 5, 7, 10, 12, 14, 16, 19, 21, 23, 25, 28, 30, 0, 18), b);
+    let odd = _mm512_permutex2var_epi32(a, _mm512_setr_epi32(2, 4, 6, 8, 11, 13, 15, 17, 20, 22, 24, 26, 29, 31, 9, 27), b);
     let mask = _mm512_set1_epi8(15);
     let w = [
         _mm512_shuffle_epi8(lut, _mm512_and_si512(even, mask)),
@@ -953,7 +956,7 @@ unsafe fn nvfp4_columns(b: &[u8; 4 * 36]) -> ([__m512i; 4], __m512) {
         _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_srli_epi16::<4>(even), mask)),
         _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_srli_epi16::<4>(odd), mask)),
     ];
-    (w, nvfp4_scales(p))
+    (w, scales)
 }
 
 /// Each lane accumulates a full group of 16, including the correction
@@ -1087,7 +1090,7 @@ unsafe fn sum_nv<const TC: usize>(p: &[__m512; TC], acc: &mut __m256) {
         blocks[h] = _mm512_add_ps(_mm512_add_ps(_mm512_add_ps(x0, x1), x2), x3);
     }
     let [a, d] = blocks;
-    if TC == 4 {
+    if TC <= 4 {
         *acc = add_quad([a], *acc);
         return;
     }
@@ -1114,61 +1117,35 @@ unsafe fn sum_nv<const TC: usize>(p: &[__m512; TC], acc: &mut __m256) {
 #[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx2,fma,f16c")]
 unsafe fn rows_nvfp4<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usize, r0: usize, r1: usize, packed: &[[__m512i; 4]]) {
     let n = m.n_in;
-    let ahead = stream_ahead(m);
-    if TC >= 2 {
-        let ahead = 2 * ahead;
-        let mut r = r0;
-        while r < r1 {
-            let rr = (r1 - r).min(2);
-            let mut acc = [_mm256_setzero_ps(); 2];
-            let (a, b) = (m.row(r).as_chunks::<144>().0, m.row(r + rr - 1).as_chunks::<144>().0);
-            let future = (r + ahead < r1).then(|| m.row(r + ahead).as_ptr());
-            let future_b = (r + ahead + 1 < r1).then(|| m.row(r + ahead + 1).as_ptr());
-            for (sb, (a, b)) in a.iter().zip(b).enumerate() {
-                prefetch_step(future, sb, 144);
-                prefetch_step(future_b, sb, 144);
-                let (wa, sa) = nvfp4_columns(a);
-                let (wb, scale_b) = nvfp4_columns(b);
-                let p = pair_terms::<TC, 32>(x, packed, n, sb, [wa, wb], [sa, scale_b]);
-                match TC {
-                    2 => sum_nv::<4>(p.as_flattened().try_into().unwrap(), &mut acc[0]),
-                    3 => sum_nv::<6>(p.as_flattened().try_into().unwrap(), &mut acc[0]),
-                    4 => sum_nv::<8>(p.as_flattened().try_into().unwrap(), &mut acc[0]),
-                    _ => {
-                        for k in 0..2 {
-                            sum_nv(&p[k], &mut acc[k])
-                        }
+    // Two rows share the packed input loads even for a single token.
+    let ahead = 2 * stream_ahead(m);
+    let mut r = r0;
+    while r < r1 {
+        let rr = (r1 - r).min(2);
+        let mut acc = [_mm256_setzero_ps(); 2];
+        let (a, b) = (m.row(r).as_chunks::<144>().0, m.row(r + rr - 1).as_chunks::<144>().0);
+        let future = (r + ahead < r1).then(|| m.row(r + ahead).as_ptr());
+        let future_b = (r + ahead + 1 < r1).then(|| m.row(r + ahead + 1).as_ptr());
+        for (sb, (a, b)) in a.iter().zip(b).enumerate() {
+            prefetch_step(future, sb, 144);
+            prefetch_step(future_b, sb, 144);
+            let (wa, sa) = nvfp4_columns(a);
+            let (wb, scale_b) = nvfp4_columns(b);
+            let p = pair_terms::<TC, 32>(x, packed, n, sb, [wa, wb], [sa, scale_b]);
+            match TC {
+                1 => sum_nv::<2>(p.as_flattened().try_into().unwrap(), &mut acc[0]),
+                2 => sum_nv::<4>(p.as_flattened().try_into().unwrap(), &mut acc[0]),
+                3 => sum_nv::<6>(p.as_flattened().try_into().unwrap(), &mut acc[0]),
+                4 => sum_nv::<8>(p.as_flattened().try_into().unwrap(), &mut acc[0]),
+                _ => {
+                    for k in 0..2 {
+                        sum_nv(&p[k], &mut acc[k])
                     }
                 }
             }
-            store_pair::<TC>(acc, y, ys, r, rr);
-            r += rr;
         }
-        return;
-    }
-    for r in r0..r1 {
-        let future = (r + ahead < r1).then(|| m.row(r + ahead).as_ptr());
-        let mut acc = 0f32;
-        for (sb, b) in m.row(r).as_chunks::<{ 4 * 36 }>().0.iter().enumerate() {
-            prefetch_step(future, sb, 4 * 36);
-            let (w, s) = nvfp4_columns(b);
-            let at = sb * QK_K;
-            let off = _mm512_loadu_si512(x.n32h.add(at / 16).cast());
-            // SAFETY: with_inputs packs all four-block groups of this input.
-            let sum = packed_dot(w, packed.get_unchecked(sb), off);
-            let xs = per16(_mm256_loadu_ps(x.s.add(at / 32)));
-            let p = _mm512_mul_ps(_mm512_mul_ps(s, xs), _mm512_cvtepi32_ps(sum));
-            // Lane 4b of each successive register holds block b's running sum.
-            let t = _mm512_add_ps(p, _mm512_permute_ps::<0x55>(p));
-            let t = _mm512_add_ps(t, _mm512_permute_ps::<0xaa>(p));
-            let t = _mm512_add_ps(t, _mm512_permute_ps::<0xff>(p));
-            let mut terms = [0f32; 16];
-            _mm512_storeu_ps(terms.as_mut_ptr(), t);
-            for block in terms.as_chunks::<4>().0 {
-                acc += block[0];
-            }
-        }
-        *y.add(r) = acc;
+        store_pair::<TC>(acc, y, ys, r, rr);
+        r += rr;
     }
 }
 
@@ -2055,11 +2032,11 @@ unsafe fn pair_terms<const TC: usize, const BIAS: usize>(
     terms
 }
 
-/// Store only the live rows of a pair. For two through four
+/// Store only the live rows of a pair. For one through four
 /// tokens both rows' sums occupy consecutive lanes of `columns[0]`.
 #[inline(always)]
 unsafe fn store_pair<const TC: usize>(columns: [__m256; 2], y: *mut f32, ys: usize, r: usize, rows: usize) {
-    debug_assert!((2..=8).contains(&TC));
+    debug_assert!((1..=8).contains(&TC));
     let mut values = [0f32; 16];
     _mm256_storeu_ps(values.as_mut_ptr(), columns[0]);
     if TC > 4 {
@@ -3934,6 +3911,30 @@ mod tests {
     fn wide_nvfp4_rows_match_portable_bit_for_bit() {
         check_wide_rows(GgmlType::NVFP4);
         check_wide_groups(GgmlType::NVFP4);
+        if !crate::kernels::i8gemm::available() {
+            return;
+        }
+        // Exercise every scale byte in both layouts, including the
+        // special zero, subnormals and codes with the high bit set.
+        for i in 0..16 {
+            let mut raw = [0u8; 4 * 36];
+            let expected = std::array::from_fn(|j| {
+                let value = 16 * i + j;
+                raw[36 * (j / 4) + j % 4] = value as u8;
+                ue4m3_half_table()[value].to_bits()
+            });
+            let mut have = [[0f32; 16]; 2];
+            // SAFETY: available checked above and four complete blocks.
+            unsafe { read_scales(&raw, &mut have) };
+            for scales in have {
+                assert_eq!(scales.map(f32::to_bits), expected);
+            }
+        }
+        #[target_feature(enable = "avx512f,avx512bw,avx2,fma")]
+        unsafe fn read_scales(b: &[u8; 4 * 36], v: &mut [[f32; 16]; 2]) {
+            _mm512_storeu_ps(v[0].as_mut_ptr(), nvfp4_block(b).1);
+            _mm512_storeu_ps(v[1].as_mut_ptr(), nvfp4_columns(b).1);
+        }
     }
 
     #[test]
