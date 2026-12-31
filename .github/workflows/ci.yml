@@ -100,7 +100,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           python3 tools/test_extra.py --fixtures
-          cargo test --locked --profile ci --all-features --example parity_bench --example pf_check
+          cargo test --locked --profile ci --all-features --example parity_bench --example pf_check --example decode_kl
 
   msrv:
     name: MSRV (rust-version)

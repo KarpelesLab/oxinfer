@@ -6,21 +6,52 @@
 //! the reference's (the whole vocabulary) and whether their argmax agrees; also the `fast`
 //! prompt GEMM (int8 activations as llama.cpp rounds them) against the reference, for scale:
 //! `cargo run --release --example decode_kl -- MODEL TEXT_FILE [TOKENS] [--gpu]` (a Qwen-family
-//! or Gemma GGUF / checkpoint; TOKENS default 256). With `--gpu` (Qwen family), the same
-//! one-token decoding on the GPU backend (its decode plans) against the same reference.
+//! or Gemma GGUF / checkpoint; TOKENS default 256). With `--gpu`, the same
+//! one-token decoding on the GPU backend against the same reference and each `--against`
+//! file. A row labelled “A vs B” reports KL(B || A). `--worst` adds the prefix length
+//! and the two top token IDs at the position of maximum divergence.
 //!
 //! Against llama.cpp: `--ids-out FILE` writes the text's token ids (as many as are compared) and
 //! stops; `tools/llama_pass_logits.cpp` runs them through llama.cpp and writes its logits at the
 //! same positions; `--against FILE` (repeatable) then compares those with each run here. The same
 //! for LookAtMyQuant packs against their reference runtime: `tools/lamq_logits.py ... passes`.
 
+use anyhow::Context;
 use oxinfer::kernels::{PrefillGemm, set_prefill_gemm};
 use oxinfer::model::Quant;
 use oxinfer::safetensors::ModelFiles;
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
-/// The next-token logits after each pass of `tokens` (in passes of `step`).
+const STEP: usize = 8;
+
+/// Keep only the logits after every STEP tokens, whether the pass is
+/// a prompt chunk or STEP individual decode calls.
 type Run<'a> = dyn FnMut(&[u32], usize) -> Vec<Vec<f32>> + 'a;
+
+fn sampled(ids: &[u32], step: usize, mut forward: impl FnMut(&[u32]) -> Vec<f32>) -> Vec<Vec<f32>> {
+    let mut rows = Vec::with_capacity(ids.len() / STEP);
+    for (i, chunk) in ids.chunks_exact(step).enumerate() {
+        let logits = forward(chunk);
+        if ((i + 1) * step).is_multiple_of(STEP) {
+            rows.push(logits);
+        }
+    }
+    rows
+}
+
+// Read one file at a time, with only a row of byte scratch. Reject
+// incomplete final floats and trailing partial rows as well as missing rows.
+fn read_rows(mut input: impl Read, count: usize, vocab: usize) -> anyhow::Result<Vec<Vec<f32>>> {
+    let mut buf = vec![0; vocab * 4];
+    let mut rows = Vec::with_capacity(count);
+    for _ in 0..count {
+        input.read_exact(&mut buf)?;
+        rows.push(buf.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect());
+    }
+    anyhow::ensure!(input.read(&mut [0])? == 0, "extra data after {count} rows");
+    Ok(rows)
+}
 
 fn kl(p: &[f32], q: &[f32]) -> f64 {
     let lse = |v: &[f32]| {
@@ -41,15 +72,34 @@ fn argmax(v: &[f32]) -> usize {
     v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0
 }
 
+fn load<'a>(path: &Path, files: &'a ModelFiles) -> anyhow::Result<Box<Run<'a>>> {
+    // Run each comparison in a fresh session.
+    Ok(if oxinfer::config::model_type(path)?.starts_with("gemma") {
+        let m = oxinfer::model::Model::load(oxinfer::config::TextConfig::load(path)?, files, Quant::Q8)?;
+        Box::new(move |ids: &[u32], step: usize| {
+            let mut s = m.new_session();
+            sampled(ids, step, |c| m.forward(&mut s, c))
+        })
+    } else {
+        let m = oxinfer::qwen::QwenModel::load(oxinfer::config::QwenConfig::load(path)?, files, Quant::Q8)?;
+        Box::new(move |ids: &[u32], step: usize| {
+            let mut s = m.new_session();
+            sampled(ids, step, |c| m.forward(&mut s, c))
+        })
+    })
+}
+
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: decode_kl MODEL TEXT_FILE [TOKENS]";
+    let usage = "usage: decode_kl MODEL TEXT_FILE [TOKENS] [--gpu] [--worst] [--ids-out FILE] [--against FILE]...";
     let path = PathBuf::from(args.next().expect(usage));
     let text = std::fs::read_to_string(args.next().expect(usage))?;
     let (mut gpu, mut n, mut ids_out, mut against) = (false, 256usize, None, Vec::new());
+    let mut worst = false;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--gpu" => gpu = true,
+            "--worst" => worst = true,
             "--ids-out" => ids_out = Some(args.next().expect("--ids-out FILE")),
             "--against" => against.push(args.next().expect("--against FILE")),
             v => n = v.parse()?,
@@ -58,52 +108,15 @@ fn main() -> anyhow::Result<()> {
     oxinfer::pool::init(oxinfer::pool::default_threads());
     let tok = oxinfer::engine::load_tokenizer(&path)?;
     let ids = tok.encode(text.as_str(), true)?.get_ids().to_vec();
-    let ids = &ids[..n.min(ids.len())];
+    let ids = &ids[..n.min(ids.len()) / STEP * STEP];
+    anyhow::ensure!(!ids.is_empty(), "need at least {STEP} tokens for a comparison");
     if let Some(f) = ids_out {
-        let ids = &ids[..ids.len() / 8 * 8];
         std::fs::write(&f, ids.iter().map(u32::to_string).collect::<Vec<_>>().join(" "))?;
         println!("{} ids written to {f}", ids.len());
         return Ok(());
     }
-    // llama.cpp's logits at the same positions (`tools/llama_pass_logits.cpp`).
-    let against: Vec<(String, Vec<f32>)> = against
-        .iter()
-        .map(|f| {
-            let v = std::fs::read(f)?
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| f32::from_le_bytes(*c))
-                .collect();
-            // (Named by the file: `llama_*` from llama.cpp, `lamq_*` from LookAtMyQuant's runtime.)
-            Ok((
-                std::path::Path::new(f)
-                    .file_stem()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned(),
-                v,
-            ))
-        })
-        .collect::<anyhow::Result<_>>()?;
     let files = ModelFiles::open(&path, true)?;
-    let gemma = path.to_string_lossy().to_lowercase().contains("gemma");
-    const STEP: usize = 8;
-    // Runs `ids` in passes of `step` tokens on a new session: the logits after each pass.
-    let mut run: Box<Run> = if gemma {
-        let m = oxinfer::model::Model::load(oxinfer::config::TextConfig::load(&path)?, &files, Quant::Q8)?;
-        Box::new(move |ids: &[u32], step: usize| {
-            let mut s = m.new_session();
-            ids.chunks(step).map(|c| m.forward(&mut s, c)).collect()
-        })
-    } else {
-        let m = oxinfer::qwen::QwenModel::load(oxinfer::config::QwenConfig::load(&path)?, &files, Quant::Q8)?;
-        Box::new(move |ids: &[u32], step: usize| {
-            let mut s = m.new_session();
-            ids.chunks(step).map(|c| m.forward(&mut s, c)).collect()
-        })
-    };
-    let ids = &ids[..ids.len() / STEP * STEP];
+    let mut run = load(&path, &files)?;
     set_prefill_gemm(PrefillGemm::Exact);
     let reference = run(ids, STEP);
     set_prefill_gemm(PrefillGemm::Fast);
@@ -120,9 +133,11 @@ fn main() -> anyhow::Result<()> {
             if q8k { 256 } else { 32 },
             ids.len() as f64 / t0.elapsed().as_secs_f64()
         );
-        out.into_iter().skip(STEP - 1).step_by(STEP).collect()
+        out
     };
     let (q32, q8k) = (decode(false), decode(true));
+    drop(run);
+    drop(files);
     let report = |name: &str, a: &[Vec<f32>], b: &[Vec<f32>]| {
         let k: Vec<f64> = a.iter().zip(b).map(|(p, q)| kl(p, q)).collect();
         let agree = a.iter().zip(b).filter(|(p, q)| argmax(p) == argmax(q)).count();
@@ -135,37 +150,81 @@ fn main() -> anyhow::Result<()> {
             s[s.len() - 1],
             k.len()
         );
+        if worst {
+            let i = k.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+            println!(
+                "{name:>24}: worst after {} tokens, top IDs {} vs {}",
+                (i + 1) * STEP,
+                argmax(&b[i]),
+                argmax(&a[i])
+            );
+        }
     };
     println!("{} ({} positions of {} tokens)", path.display(), reference.len(), ids.len());
     report("decode per 32 vs f32", &reference, &q32);
     report("decode per 256 vs f32", &reference, &q8k);
     report("prompt fast vs f32", &reference, &fast);
     report("per 256 vs per 32", &q32, &q8k);
-    for (name, v) in &against {
-        let vocab = reference[0].len();
-        let rows: Vec<Vec<f32>> = v.chunks_exact(vocab).map(<[f32]>::to_vec).collect();
-        anyhow::ensure!(
-            rows.len() == reference.len(),
-            "{name}: {} rows, {} positions here",
-            rows.len(),
-            reference.len()
-        );
+    let gpu_rows = if gpu {
+        // The CPU interleaves GGUF weights in place. Open fresh files after
+        // installing the backend so the decoder builds its device plans.
+        let backend = oxinfer::gpu::init(&oxinfer::platform::detect(), oxinfer::platform::DevicePref::Auto)?
+            .ok_or_else(|| anyhow::anyhow!("--gpu requested but no GPU backend is available"))?;
+        anyhow::ensure!(backend.decodes(), "{} does not support GPU decoding", backend.name());
+        let files = ModelFiles::open(&path, true)?;
+        let mut run = load(&path, &files)?;
+        let passes = || oxinfer::gpu::device_passes().or_else(|| backend.name().starts_with("metal").then(oxinfer::gpu::metal_passes));
+        let before = passes();
+        let dev = run(ids, 1);
+        if let Some(start) = before {
+            anyhow::ensure!(passes().is_some_and(|n| n > start), "no decode passes ran on {}", backend.name());
+        }
+        eprintln!("GPU backend: {}", backend.name());
+        report("GPU decode vs f32", &reference, &dev);
+        report("GPU vs CPU per 256", &q8k, &dev);
+        Some(dev)
+    } else {
+        None
+    };
+    for file in against {
+        let name = Path::new(&file).file_stem().unwrap_or_default().to_string_lossy();
+        let input = std::fs::File::open(&file).with_context(|| format!("open {file}"))?;
+        let rows = read_rows(input, reference.len(), reference[0].len())
+            .with_context(|| format!("read {file} as {} rows of {} logits", reference.len(), reference[0].len()))?;
         report(&format!("{name} vs f32"), &reference, &rows);
         report(&format!("{name} vs per 256"), &q8k, &rows);
         report(&format!("{name} vs per 32"), &q32, &rows);
         report(&format!("{name} vs prompt fast"), &fast, &rows);
-    }
-    if gpu && !gemma {
-        // (A model loaded after the backend, its decode plans built at its first step, from
-        // files of its own: the CPU runs interleaved GGUF weights in place for their kernels.)
-        drop(run);
-        oxinfer::gpu::init(&oxinfer::platform::detect(), oxinfer::platform::DevicePref::Auto)?;
-        let files = ModelFiles::open(&path, true)?;
-        let m = oxinfer::qwen::QwenModel::load(oxinfer::config::QwenConfig::load(&path)?, &files, Quant::Q8)?;
-        let mut s = m.new_session();
-        let dev: Vec<Vec<f32>> = ids.iter().map(|&t| m.forward(&mut s, &[t])).skip(STEP - 1).step_by(STEP).collect();
-        report("GPU decode vs f32", &reference, &dev);
-        report("GPU vs CPU per 256", &q8k, &dev);
+        if let Some(dev) = &gpu_rows {
+            report(&format!("{name} vs GPU"), dev, &rows);
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_feeds_every_token_and_keeps_the_prompt_positions() {
+        let ids: Vec<_> = (1..=24).collect();
+        for step in [1, STEP] {
+            let mut sum = 0;
+            let rows = sampled(&ids, step, |c| {
+                sum += c.iter().sum::<u32>();
+                vec![sum as f32]
+            });
+            assert_eq!(rows, [[36.0], [136.0], [300.0]]);
+        }
+    }
+
+    #[test]
+    fn reference_must_match_the_sampled_shape_exactly() {
+        let bytes: Vec<u8> = [1.0f32, -2.0, 3.0, 4.0].into_iter().flat_map(f32::to_le_bytes).collect();
+        assert_eq!(read_rows(&bytes[..], 2, 2).unwrap(), [[1.0, -2.0], [3.0, 4.0]]);
+        assert!(read_rows(&bytes[..15], 2, 2).is_err());
+        assert!(read_rows(&bytes[..9], 1, 2).is_err());
+        assert!(read_rows(&bytes[..12], 1, 2).is_err());
+    }
 }
