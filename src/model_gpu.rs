@@ -667,6 +667,12 @@ impl<'a> Model<'a> {
         self.cuda_stream_plans(false)
     }
 
+    /// Respect the streamed-prompt override on mapped units. Decoding
+    /// can still use those units even if the host reads the prompt.
+    fn can_prefill_weights(&self) -> bool {
+        self.stream.is_none() || self.cuda_stream_plans(crate::stream::device_prompts())
+    }
+
     /// A streamed Glimmer batch can use the independent device copies
     /// or enter each mapped unit once for the whole batch on CUDA.
     /// The latter keeps the streamer's budget and releases each unit
@@ -693,7 +699,7 @@ impl<'a> Model<'a> {
     /// The prefill chunk to use instead of `chunk`: passes on the GPU prefill plan take chunks of
     /// the plan's size when given GPU-sized ones (1024 and up).
     pub fn prefill_chunk(&self, chunk: usize) -> usize {
-        let plan = self.can_batch_weights()
+        let plan = self.can_prefill_weights()
             && chunk >= 1024
             && !self.cfg.bidirectional()
             && self.gpu_decode_on()
@@ -832,7 +838,7 @@ impl<'a> Model<'a> {
     /// `[t, cap.len(), hidden]`.
     pub(super) fn gpu_prefill(&self, sess: &mut Session, tokens: &[u32], cap: &[usize], captured: &mut Vec<f32>) -> Option<Vec<f32>> {
         let t = tokens.len();
-        if sess.iv.active() || !sess.capture.is_empty() || !self.can_batch_weights() || self.cfg.bidirectional() {
+        if sess.iv.active() || !sess.capture.is_empty() || !self.can_prefill_weights() || self.cfg.bidirectional() {
             return None;
         }
         // A model too large for the card: the host's layers, then the device's (`gpu_hybrid`).
@@ -866,6 +872,7 @@ impl<'a> Model<'a> {
             let m = n.min(t - c);
             let toks = &tokens[c..c + m];
             let t0 = std::time::Instant::now();
+            self.need_embeddings(toks);
             let mut x = Vec::with_capacity(m * h);
             let mut x2 = Vec::new();
             for &tok in toks {

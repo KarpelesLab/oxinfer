@@ -29,6 +29,7 @@ fn glimmer_streams_each_host_layer_once_per_batch() {
         return;
     }
     let reads = if mapped { 7 } else { 3 };
+    let prompt_on_device = !mapped || std::env::var("OXINFER_STREAM_DEVICE_PROMPT").map_or(true, |v| v != "0");
     gpu::set_kv_half(Some(false));
     let root = oxinfer::testdir::path("glimmer-stream-cuda");
     let dir = root.join("mapped");
@@ -54,7 +55,7 @@ fn glimmer_streams_each_host_layer_once_per_batch() {
             let mut logits = TextLm::forward(&model, &mut session, &ids[..72]);
             if device {
                 assert_eq!(model.device_layers(), (!mapped).then_some(3..6));
-                assert!(gpu::device_passes() > before, "prompt ran on host");
+                assert_eq!(gpu::device_passes() > before, prompt_on_device, "prompt placement");
             }
             for &token in &ids[72..] {
                 let before = reader.stats();

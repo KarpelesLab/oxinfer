@@ -474,10 +474,14 @@ On a unified-memory CUDA device that can read the host's mapped pages,
 Glimmer can now enter each streamed unit once for a complete prompt
 chunk or a group of up to eight sessions. The streamer can release
 the unit after the GPU finishes with it. This also works when only
-some layers are resident. A discrete card keeps its separate copies.
+some layers are resident. For a prompt, the reader fetches the token
+embedding rows together before running each chunk. On GB10,
+`OXINFER_STREAM_DEVICE_PROMPT=0` leaves prompt processing on the
+host while CUDA can still decode a batch on mapped units. A discrete
+card keeps its separate copies.
 
 The mapped copy takes about 17.4 GB in addition to the NVFP4 release.
-This timing uses a warm file cache to isolate repeated passes over
+These timings use a warm file cache to isolate repeated passes over
 each layer. Storage bandwidth also matters when evicting after every
 use. See [mapped NVFP4](muse-glimmer.md#mapped-nvfp4).
 
@@ -485,6 +489,18 @@ use. See [mapped NVFP4](muse-glimmer.md#mapped-nvfp4).
 target/ci/oxinfer --device cpu --model "$GLIMMER" --save-quantized glimmer-mapped
 OXINFER_STREAM_KEEP=1 target/ci/examples/glimmer_check --rows glimmer-mapped 10 4,8 137 --stream
 ```
+
+The decode benchmark uses a 137-token prompt per session, two warmup
+steps and ten timed steps. These are aggregate tokens/s from the median
+step time in each of two runs in opposite orders. Both builds streamed
+all 52 layers and the head. The earlier build ran one session at a time.
+Each batch now visits all 53 units just once. The first session's logits
+matched its solo run on all twelve steps in each test.
+
+| Sessions | Earlier units/step | Batched units/step | Earlier tokens/s | Batched tokens/s |
+|---:|---:|---:|---:|---:|
+| 4 | 212 | 53 | 5.4 / 5.3 | 22.9 / 22.4 |
+| 8 | 424 | 53 | 5.5 / 4.9 | 46.2 / 43.4 |
 
 For prompt timing, `Model::forward_hidden` processed synthetic
 prompts on fresh sessions with `set_kv_half(true)`. Each result is
