@@ -180,21 +180,20 @@ impl QwenModel<'_> {
         if self.gpu_decode_on()
             && let Some(be) = crate::gpu::active()
         {
-            // Metal's exact 16-token plan has a Gated DeltaNet state
-            // per row for Qwen4 and Qwen3.5-style MoE models. GB10 can
-            // also keep Qwen4's expert and recurrent steps together when
+            // Metal and GB10 keep one Gated DeltaNet state per row in
+            // exact 16-token plans for resident Qwen3.5-style MoE. GB10
+            // can also keep Qwen4's expert and recurrent steps together when
             // the dense projections take two 16-row sweeps.
             let wide = b > 8
                 && be.wide_qwen4_rows()
                 && !crate::batch::fast_for(b)
                 && (self.exp.is_some()
-                    || (be.name() == "metal"
-                        && self.stream.is_none()
+                    || (self.stream.is_none()
                         && self.cfg.num_experts.is_some()
                         && self.layers.iter().any(|l| matches!(l.mixer, Mixer::Gdn(_)))));
             let width = if !wide {
                 8
-            } else if be.name() == "metal" {
+            } else if self.exp.is_none() || be.name() == "metal" {
                 MULTI_TOKENS
             } else {
                 QWEN4_ROWS

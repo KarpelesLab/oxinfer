@@ -1,6 +1,6 @@
-//! Exact CUDA sessions share a plan step up to its row limit. Qwen3.5 keeps
-//! eight rows. Qwen4 takes 32 on GB10 and eight on other devices. Check the
-//! number of plan steps at and beyond both limits, including a third group,
+//! Exact CUDA sessions share a plan step up to its row limit. GB10 uses
+//! 16 rows for resident Qwen3.5 MoE, 32 for Qwen4 and eight otherwise.
+//! Check the plan step count at and beyond each limit, including a third group,
 //! and compare each row bit for bit with its own one-token step. This test has
 //! its own binary because the count of row steps belongs to the process.
 //!
@@ -30,6 +30,9 @@ fn batches_split_at_the_models_plan_limit() {
     let plain = dir.join("qwen35");
     oxinfer::qwen::tiny::write(&plain, false, false).unwrap();
     check(&plain, 8);
+    let moe = dir.join("qwen35-moe");
+    oxinfer::qwen::tiny::write(&moe, true, false).unwrap();
+    check(&moe, if be.wide_qwen4_rows() { 16 } else { 8 });
     let exp = dir.join("qwen4");
     oxinfer::qwen::tiny::write_qwen4(&exp, false).unwrap();
     check(&exp, if be.wide_qwen4_rows() { 32 } else { 8 });
