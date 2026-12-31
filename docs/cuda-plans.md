@@ -4,6 +4,27 @@ These measurements use one DGX Spark (GB10, driver 580.173.02), the
 `ci` profile and oxinfer's default kernels. Prompt and decode results
 are checked against the earlier build on the same input and device.
 
+## Concurrent model loads
+
+When different CUDA backends need the same kernel at the same time, one
+NVRTC call builds the image. Each backend loads its own module. The shared
+result lasts until the final caller finishes. Different sources, targets
+and compiler options can still compile independently.
+
+Four backends on one Spark requested the Q4_K kernels together. Each trial
+started without an oxinfer disk entry. The table gives the median of four
+runs per build, alternating the order. Elapsed time starts after backend
+initialization. User CPU time includes the entire test process.
+
+| NVIDIA compiler cache | Previous elapsed | Shared elapsed | Previous user CPU | Shared user CPU |
+|---|---:|---:|---:|---:|
+| Warm | 480 ms | 133 ms | 447 ms | 125 ms |
+| Disabled | 9.13 s | 8.39 s | 33.80 s | 8.20 s |
+
+With the oxinfer disk entry already present, a separate warm check took
+13 ms before and 12 ms after the change. All four backends received
+distinct module handles in every trial.
+
 ## Temporary storage
 
 The plan uses one 256-byte aligned region for split attention, the

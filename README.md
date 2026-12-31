@@ -103,13 +103,13 @@ optional.
 | [Supported models](docs/models.md) | every tested checkpoint with its size and measured agreement with the reference |
 | [Getting weights](docs/weights.md) | Hugging Face downloads, the mirror, GGUF files, MLX checkpoints |
 | [OpenAI-compatible server](docs/server.md) | chat, embeddings, images, audio; structured outputs, forced tool calls, log probabilities |
-| [MCP server](docs/mcp.md) | connect OpenCode, Claude Code or Codex to discover models, run inference and manage downloads |
+| [MCP server](docs/mcp.md) | search the catalog by task, find downloaded models across the cluster and run inference from OpenCode, Claude Code or Codex |
 | [Several machines](docs/cluster.md) | a cluster without a master (`--cluster`, `--join`: members authenticated from a shared secret, a measured map of their links, requests routed to the member that should run them, a model too large for one split between two), static peers (`--peer`), one model across two by hand (`split`), with the link's measurements |
 | [Inference over homomorphic encryption](docs/fhe.md) | experimental and off by default (the `fhe` cargo feature, `oxinfer serve --fhe`): a documented protocol and a CKKS prototype where the client encrypts the request and decrypts the answer, and the server computes without seeing either; two tiny models, research code, not audited |
 | [Web GUI on this machine](docs/web.md) | `oxinfer web`: the browser GUI with native models, the catalog, downloads, the model cache |
 | [Tool calling](docs/tool-calling.md) | built-in and caller-defined tools |
 | [Session snapshots and the prompt cache](docs/sessions.md) | save and restore conversation state on disk or in memory, share prompt prefixes between requests |
-| [Embeddings](docs/embeddings.md) | dense, sparse and ColBERT embedding models |
+| [Embeddings and reranking](docs/embeddings.md) | dense, sparse and ColBERT vectors, including hybrid BGE-M3 document scoring |
 | [Document reranking](docs/server.md#document-reranking) | Qwen3-Reranker scores and orders search results locally |
 | [Typed decisions](docs/decisions.md) | the Jev decision models, over text and images |
 | [Clef-2](docs/clef.md) | Cloudflare's decision model: typed questions about a state (text, JSON, images) scored in one pass, the SystemOne API (`--systemone`, `POST /v1/systemone`) |
@@ -134,6 +134,7 @@ optional.
 | [Amazon Ergo](docs/ergo.md) | 1.1T MoE with local and global attention, its 575 GB of MXFP4 experts read in place from disk; on tiny checkpoints only |
 | [LongCat-2.5, LongCat-2.0, LongCat-Flash-Lite-Sparse](docs/longcat.md) | 1.6T MoE with sparse attention and a hashed n-gram embedding; the 69B sibling on its real weights, LongCat-2.5 on tiny checkpoints only |
 | [Nemotron 3.5 Lightning, Nemotron-Labs Cascade 3 and Transcribe](docs/nemotron.md) | Mamba-2 / attention / MoE hybrid. Cascade 3 supports CPU streaming, Metal and CUDA decoding, with checks against NumPy. Transcribe is a 34B speech model. |
+| [Neutrino-2](docs/neutrino.md) | text chat through an optional local Fermion server, via CLI, HTTP or MCP |
 | [Inkling-2 Small](docs/inkling.md) | 594B MoE with images (relative-bias attention, short convolutions, attention residual); the decoder on tiny checkpoints only |
 | [MiniCPM5-15B-A2.5B](docs/minicpm.md) | 15B MoE (2.5B active) with gated attention, sigmoid-routed experts; bf16 and GGUF, CUDA decoding |
 | [Raon-1 nano](docs/raon.md) | delta-rule linear attention and gated MLA on four residual streams, per-layer embeddings |
@@ -141,7 +142,7 @@ optional.
 | [Muse Glimmer 1.5 30B](docs/muse-glimmer.md) | dense 30B with images, sliding and global layers, gated attention. NVFP4, INT4, GGUF and bf16 each have a DFlash-2 drafter. The [mapped NVFP4 copy](docs/muse-glimmer.md#mapped-nvfp4) supports streamed CUDA decoding. |
 | [Liquid LFM3 and LFM3-Omni](docs/lfm3.md) | conv and attention hybrid for small devices; Omni reads images and audio and answers in text or speech |
 | [Qwen3.8-Flash-Next](docs/qwen-flash-next.md) | 125B MoE with an n-gram embedding table |
-| [Qwen4](docs/qwen4.md) | Qwen4-35B-A3B uses Qwen3.8-Flash-Next's architecture. GGUF and [mixed-bit MLX](docs/qwen4.md#mlx-4bit) support images and MTP. Also covers OpenUncensored's variant. |
+| [Qwen4](docs/qwen4.md) | Qwen4-35B-A3B uses Qwen3.8-Flash-Next's architecture. GGUF and [mixed-bit MLX](docs/qwen4.md#mlx-4bit) support images and MTP. Includes OpenUncensored and OBLITERATUS variants. |
 | [Looped Qwen4](docs/looped-qwen4.md) | a loop adapter running Qwen4-35B-A3B's middle 16 layers 2 or 3 times per token (recurrent depth) |
 | [LookAtMyQuant](docs/lookatmyquant.md) | LookAtMyQuant's packed Qwen4-35B-A3B, its 3.5 GB split, CPU, Metal and CUDA expert caches, router modes and iOS |
 | [Unlimited-OCR-2](docs/ocr.md) | document OCR: page images to text with layout, block-sparse attention |
@@ -159,8 +160,9 @@ optional.
 | [HunyuanWorld-1.0](docs/hunyuan-world.md) | Text or photo to a 360° panorama, scene and sky inpainting ([image API](docs/hunyuan-world.md#image-api)), layered GLB and colored PLY export, offline 3D viewer (`oxinfer world --viewer scene.html`) |
 | [Chroma](docs/chroma.md) | Chroma1-HD text to image (a FLUX.1 [schnell] derivative with true guidance), GGUF transformers |
 | [FLUX.2 [klein]](docs/flux2.md) | FLUX.2-klein-4B text to image in 4 steps and editing from reference images (Qwen3-4B conditioning); GGUF and single-file transformers |
+| [SAM 3](docs/sam3.md) | find objects by text in a still image, export masks, boxes and transparent cutouts on CPU |
 | [Kandinsky ImageSR 2.0](docs/kandinsky-sr.md) | super-resolution x2 / x4 and enhancement at x1 of an image, one transformer pass per 1024-pixel tile |
-| [Qwen-Image, Qwen-Image-Edit and Qwen-Image-2.1](docs/qwen-image.md) | editing, text to image, ControlNet, layers; Qwen-Image-2.1 / 2.1-Turbo |
+| [Qwen-Image, Qwen-Image-Edit and Qwen-Image-2.1](docs/qwen-image.md) | editing, text to image, ControlNet, layers, 2.1-Turbo and [Chatrlabs Omni v0.2](docs/qwen-image.md#chatrlabs-omni-v02) |
 | [MOSS-Image and Kromoss](docs/moss-image.md) | text to image with Qwen3.5-9B conditioning; LoRA / LoKr, DMD turbo LoRAs, curated presets (`--preset kromoss-famegrid`) |
 | [Nemotron-Labs-Image](docs/nemotron-image.md) | autoregressive text to image on a 30B-A3B Nemotron-H (visual tokens rendered by its ViT tokenizer); the float32 release and its GGUFs, Metal decoding |
 | [MiniMax-H3 video](docs/video.md) | text to video, first / last frame to video, with the stereo soundtrack |
