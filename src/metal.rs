@@ -1534,8 +1534,8 @@ inline void mma_bf_tile(device const bfloat* w, device const half* xh, device co
 }
 #else
 // GPUs without matrix units (M1-M4): the same kernels on 8x8 SIMD-group matrices, half operands
-// and f32 accumulators, as on the matrix units. Four SIMD-groups per threadgroup in a 2 x 2
-// grid for 64- and 16-token tiles, all four along the outputs for the other sizes. The 16-row
+// and f32 accumulators, as on the matrix units. For 64 outputs, four SIMD-groups per threadgroup
+// in a 2 x 2 grid for 64- and 16-token tiles, all four along the outputs for other sizes. The 16-row
 // tail of a dense Qwen4 prompt projection benefits from reusing the token loads across 32
 // outputs per group. Per 64-wide K step the 64 weight rows are dequantized to half (usually
 // in threadgroup memory) and the token rows read straight from device
@@ -1544,15 +1544,17 @@ inline void mma_bf_tile(device const bfloat* w, device const half* xh, device co
 // inverse scales, adds the outputs to them for an add, and the results are stored transposed.
 #define SG_LDW 72
 #define MMA_WS threadgroup half Ws[64 * SG_LDW];
-template <int NA, int NB, typename W>
+template <int NA, int NB, typename W, int TN = 64>
 inline void sg_products(W w, device const half* xs, uint n_in, uint o0, uint so, uint tid, threadgroup half* Ws,
                         uint kb, uint kend, thread simdgroup_float8x8* c) {
     uint row = tid / 2, blk = tid % 2;   // each thread dequantizes one 32-block of one row
-    threadgroup half4* wd = (threadgroup half4*)(Ws + row * SG_LDW + blk * 32);
     for (uint k0 = kb; k0 < kend; k0 += MKB) {
-        half4 wv[8];
-        loadh(w, o0 + row, k0 / 32 + blk, wv);
-        for (uint i = 0; i < 8; i++) wd[i] = wv[i];
+        if (TN == 64 || row < TN) {
+            threadgroup half4* wd = (threadgroup half4*)(Ws + row * SG_LDW + blk * 32);
+            half4 wv[8];
+            loadh(w, o0 + row, k0 / 32 + blk, wv);
+            for (uint i = 0; i < 8; i++) wd[i] = wv[i];
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 #pragma unroll
         for (uint k = 0; k < MKB; k += 8) {
@@ -1617,18 +1619,22 @@ inline void sg_products(NvfW w, device const half* xs, uint n_in, uint o0, uint 
         }
     }
 }
-template <typename W, int TM>
+template <typename W, int TM, int TN = 64, int SG = 4>
 inline void sg_tile(W w, device const half* xh, device const float* rs, device float* y, uint n_out, uint n_in, uint rows,
                     uint o0, uint t0, uint tid, threadgroup half* Ws, uint ldy, uint add, uint kb = 0, uint ke = 0) {
-    // SGO SIMD-groups along the outputs (NA 8-row blocks each), 4 / SGO along the tokens (NB).
-    constexpr int SGO = TM >= 64 || TM == 16 ? 2 : 4, NA = 8 / SGO, NB = TM / (32 / SGO);
+    // SGO SIMD-groups along the outputs (NA 8-row blocks each), SG / SGO along the tokens (NB).
+    constexpr int SGO = TN == 64 ? (TM >= 64 || TM == 16 ? 2 : 4) : (TM == 16 ? 2 : 1);
+    constexpr int NA = TN / (8 * SGO), NB = TM / (8 * SG / SGO);
     uint sg = tid / 32;
     uint so = (sg % SGO) * (8 * NA), st = (sg / SGO) * (8 * NB);
     simdgroup_float8x8 c[NA * NB];
 #pragma unroll
     for (int i = 0; i < NA * NB; i++) c[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.f);
-    device const half* xs = xh + (ulong)(t0 + st) * n_in;
-    sg_products<NA, NB>(w, xs, n_in, o0, so, tid, Ws, kb, ke != 0 ? ke : n_in, c);
+    // Even the unused group on a 24-token tail participates in weight
+    // staging. Read a live input tile and skip this group's stores.
+    device const half* xs = xh + (ulong)(TN < 64 && t0 + st >= rows ? t0 : t0 + st) * n_in;
+    if (TN == 64 || SG == 1) sg_products<NA, NB>(w, xs, n_in, o0, so, tid, Ws, kb, ke != 0 ? ke : n_in, c);
+    else sg_products<NA, NB, W, TN>(w, xs, n_in, o0, so, tid, Ws, kb, ke != 0 ? ke : n_in, c);
     // This lane's elements of an 8x8 result: column (token) fc and fc + 1 of one row.
     uint lane = tid % 32;
     uint fc = ((lane / 4) & 2) * 2 + (lane % 2) * 2;
@@ -1824,6 +1830,29 @@ kernel void mma_bf64_x2(device const ushort* qb [[buffer(0)]], device const half
 MMAG(mmag_q8, Q8W, MK_Q8) MMAG(mmag_q4, Q4W, MK_Q4)
 MMAD(mma_F8_E4M3, F8W, MK_F8) MMAG(mmag_F8_E4M3, F8W, MK_F8)
 MMAD(mma_NVFP4, NvfW, MK_NV) MMAG(mmag_NVFP4, NvfW, MK_NV)
+#if !MMA_UNITS
+// Smaller output tiles for NVFP4 prefill (NvTiles). For short
+// prompts, one SIMD-group stages 16 rows for all four groups to read.
+// For 64 tokens, two SIMD-groups stage and use 32 rows.
+MMA_SIG(mma_NVFP4_s16) {
+    threadgroup half Ws[16 * SG_LDW];
+    NvfW w = MK_NV;
+    uint t0 = p._p1 + tg.y * 32;
+    if (p.rows - t0 <= 8) {
+        // One SIMD-group owns all 16 outputs. Its direct loader
+        // has no threadgroup barriers.
+        if (tid < 32) sg_tile<NvfW, 8, 16, 1>(w, xh, rs, y, p.n_out, p.n_in, p.rows, tg.x * 16, t0, tid, Ws, p._p0, p._p2);
+    } else if (p.rows - t0 <= 16)
+        sg_tile<NvfW, 16, 16>(w, xh, rs, y, p.n_out, p.n_in, p.rows, tg.x * 16, t0, tid, Ws, p._p0, p._p2);
+    else
+        sg_tile<NvfW, 32, 16>(w, xh, rs, y, p.n_out, p.n_in, p.rows, tg.x * 16, t0, tid, Ws, p._p0, p._p2);
+}
+MMA_SIG(mma_NVFP4_m32) {
+    threadgroup half Ws[32 * SG_LDW];
+    NvfW w = MK_NV;
+    sg_tile<NvfW, 64, 32, 2>(w, xh, rs, y, p.n_out, p.n_in, p.rows, tg.x * 32, p._p1 + tg.y * 64, tid, Ws, p._p0, p._p2);
+}
+#endif
 #define MMA_Q4A(NAME, TM) \
 kernel void NAME(device const void* qb [[buffer(0)]], device const void* sb [[buffer(1)]], device const half* xh [[buffer(2)]], \
                  device float* y [[buffer(3)]], constant MP& p [[buffer(4)]], device const float* rs [[buffer(5)]], \
@@ -2687,6 +2716,32 @@ const MMA_SMALL: usize = 64;
 const MMA_GTM: usize = 32;
 /// K step of the matrix-unit GEMMs (`n_in` must be a multiple).
 const MMA_KB: usize = 64;
+
+/// Glimmer's 6656 x 19968 down projection has only 104 groups
+/// per token tile at 64 outputs a group. On M3 Ultra, 16 outputs
+/// took 614 vs 862 us at 32 tokens. For longer inputs, 32 outputs
+/// with half the threads improve both directions of the MLP.
+#[derive(Clone, Copy)]
+struct NvTiles {
+    short: Id,
+    mid: Id,
+    down: bool,
+}
+
+impl NvTiles {
+    /// Override the regular pipeline, output width and thread count.
+    /// Wider projections benefit from the short kernel only when
+    /// all its token tiles are full.
+    fn pick(self, short: bool, rows: usize) -> Option<(Id, usize, usize)> {
+        if !short {
+            Some((self.mid, 32, 64))
+        } else if self.down || rows.is_multiple_of(MMA_TM_S) {
+            Some((self.short, 16, 128))
+        } else {
+            None
+        }
+    }
+}
 
 /// Which matrix-unit GEMM: dense with 128-, 32- or 64-token tiles, or grouped (MoE).
 #[derive(Clone, Copy, PartialEq)]
@@ -4598,6 +4653,25 @@ impl MetalBackend {
         e.dispatch((rows, 1), 256);
     }
 
+    /// The optional, narrower SIMD-group grids of large NVFP4 projections.
+    fn nv_tiles(&self, w: &WeightRef, n_out: usize, n_in: usize) -> Option<NvTiles> {
+        if !matches!(w, WeightRef::Gguf(m) if m.kind == GgmlType::NVFP4)
+            || n_in < 2048
+            || n_out < 2048
+            || gpu_class() != GpuClass::M3
+            || self.mma()?.units
+        {
+            return None;
+        }
+        let short = self.named_pipeline("mma_NVFP4_s16")?;
+        let mid = self.named_pipeline("mma_NVFP4_m32")?;
+        (self.guard.limit(short) >= 128 && self.guard.limit(mid) >= 64).then_some(NvTiles {
+            short,
+            mid,
+            down: n_in > n_out,
+        })
+    }
+
     /// `Backend::matmul` on the matrix units; None when some job has no such kernel.
     fn matmul_mma(&self, x: &[f32], t: usize, n_in: usize, jobs: &mut [Job]) -> Option<bool> {
         // Rows padded to whole token tiles (zero rows; partial tiles take a slower path).
@@ -4622,7 +4696,9 @@ impl MetalBackend {
             if j.y.len() < t * j.n_out {
                 return None;
             }
-            plan.push(self.mma_pipe(&j.w, mw.offsets.is_some(), j.n_out, n_in, tile)?);
+            let (pipe, tn) = self.mma_pipe(&j.w, mw.offsets.is_some(), j.n_out, n_in, tile)?;
+            let nv = self.nv_tiles(&j.w, j.n_out, n_in);
+            plan.push(nv.and_then(|p| p.pick(tile == Tile::Small, t)).unwrap_or((pipe, tn, 128)));
             y_total += rows * j.n_out;
         }
         let mut st = self.staging.lock().unwrap_or_else(|p| p.into_inner());
@@ -4642,7 +4718,7 @@ impl MetalBackend {
         let encode = |e: &Enc, jobs: &&mut [Job]| {
             self.encode_x_half(e, st.x, st.xh.id, st.rs.id, n_in, rows, None);
             let mut y_off = 0usize;
-            for (j, &(pipe, tn)) in jobs.iter().zip(&plan) {
+            for (j, &(pipe, tn, threads)) in jobs.iter().zip(&plan) {
                 let mw = j.dev.downcast_ref::<MetalWeight>().unwrap();
                 let (_, elem_bytes, scale_bytes) = format_index(&j.w);
                 let s_off = match &j.w {
@@ -4678,7 +4754,7 @@ impl MetalBackend {
                         7,
                     );
                 }
-                e.dispatch((j.n_out / tn, rows / tm), 128);
+                e.dispatch((j.n_out / tn, rows / tm), threads);
                 y_off += rows * j.n_out;
             }
         };
@@ -6453,11 +6529,12 @@ mod tests {
             .collect();
         let f8 = fp8(n_out, n_in, &mut seed);
         // NVFP4 with its tensor-wide factor: random codes, E4M3 scales between 2^-3 and 2^3.
-        let packed: Vec<u8> = (0..n_out * n_in / 2).map(|_| (rnd(&mut seed).to_bits() >> 9) as u8).collect();
-        let sc: Vec<u8> = (0..n_out * n_in / 16)
-            .map(|_| 32 + (rnd(&mut seed).to_bits() >> 9) as u8 % 48)
-            .collect();
-        let nv = crate::model::nvfp4_blocks(&packed, &sc, 0.013, n_out, n_in).unwrap();
+        let nvfp4 = |n_out: usize, n_in: usize, seed: &mut u64| {
+            let packed: Vec<u8> = (0..n_out * n_in / 2).map(|_| (rnd(seed).to_bits() >> 9) as u8).collect();
+            let sc: Vec<u8> = (0..n_out * n_in / 16).map(|_| 32 + (rnd(seed).to_bits() >> 9) as u8 % 48).collect();
+            crate::model::nvfp4_blocks(&packed, &sc, 0.013, n_out, n_in).unwrap()
+        };
+        let nv = nvfp4(n_out, n_in, &mut seed);
         let mut ws = vec![
             WeightRef::Bf16(&w),
             WeightRef::Q8(&q8),
@@ -6493,9 +6570,9 @@ mod tests {
         // partial final tiles) against a 64-token tile. NVFP4 uses
         // different weight loaders in the two grids.
         if be.mma().is_some_and(|m| !m.units) {
-            for w in &ws {
+            let same = |w: &WeightRef, n_out, n_in, seed: &mut u64| {
                 let dev = be.upload(w, n_out, n_in).unwrap();
-                let x = input(128, n_in, &mut seed);
+                let x = input(128, n_in, seed);
                 let project = |x: &[f32], t: usize| {
                     let mut y = vec![0.0; t * n_out];
                     let mut jobs = [Job {
@@ -6516,7 +6593,13 @@ mod tests {
                     let short = project(&x, t);
                     assert!(short.iter().zip(&full).all(|(a, b)| a.to_bits() == b.to_bits()), "{t} rows");
                 }
+            };
+            for w in &ws {
+                same(w, n_out, n_in, &mut seed);
             }
+            // Both narrow NVFP4 grids, with an odd number of blocks per row.
+            let nv = nvfp4(2048, 2112, &mut seed);
+            same(&WeightRef::Gguf(&nv), 2048, 2112, &mut seed);
         }
     }
 

@@ -4394,6 +4394,7 @@ enum MOp {
     /// 128-, 32- and 64-row tiles.
     Gemm {
         pipes: [(Id, usize); 3],
+        nv: Option<super::NvTiles>,
         data: Id,
         scales: Id,
         w_off: u32,
@@ -5841,6 +5842,7 @@ impl MetalBackend {
                         };
                         Some(MOp::Gemm {
                             pipes: [pd, ps, pm],
+                            nv: self.nv_tiles(w, n_out, n_in),
                             data: mw.data.id,
                             scales: mw.scales.as_ref().map(|s| s.id).unwrap_or(mw.data.id),
                             w_off: (mw.data.offset_bytes / elem_bytes) as u32,
@@ -10123,6 +10125,7 @@ impl MetalPlan<'_> {
             }
             MOp::Gemm {
                 pipes,
+                nv,
                 data,
                 scales,
                 w_off,
@@ -10200,6 +10203,7 @@ impl MetalPlan<'_> {
                     // stores only need all eight rows of the last block.
                     let written = if !m.units && tile == 1 { t.next_multiple_of(8) } else { rows };
                     let (pipe, tn) = pipes[tile];
+                    let (pipe, tn, threads) = nv.and_then(|p| p.pick(tile == 1, t - start)).unwrap_or((pipe, tn, 128));
                     e.pipe(pipe);
                     e.buf(*data, 0, 0);
                     e.buf(*scales, 0, 1);
@@ -10226,7 +10230,7 @@ impl MetalPlan<'_> {
                         e.buf(*s2, 0, 7);
                         e.bytes(pq, 8);
                     }
-                    e.dispatch((n_out / tn, n), 128);
+                    e.dispatch((n_out / tn, n), threads);
                 }
             }
             MOp::GemmF32 {
