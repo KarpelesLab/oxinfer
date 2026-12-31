@@ -1441,9 +1441,48 @@ Splitting the 16-row tile into a 2 × 2 grid of SIMD-groups improved
 tokens and top-five log probabilities matched for every length tested
 (8, 11, 16, 24, 32, 40, 48, 72 and 128).
 
+#### Direct NVFP4 weight loads
+
+On the M3 Ultra, a SIMD-group can read NVFP4 weights straight into
+its matrices for tiles of 8, 24 or 32 tokens. Each lane reads two
+bytes for four weights. This saves two barriers per 64 input columns.
+A 64-token prompt uses two such 32-token tiles.
+The 16- and 64-token tiles still share weights across SIMD-groups.
+They now unpack the weights with the same packed loads as batched
+decode. Both paths apply the tensor scale in float before rounding
+the weights to half.
+
+These are median prompt tokens/s on the same M3 Ultra and NVFP4
+release. Each `ci` build ran four times through 512 tokens and twice
+for longer prompts, reversing the order. Prompts were prefixes of
+`tools/bench/corpus.txt`, with drafting, lookup and prompt caching off.
+
+| Prompt tokens | Before | New weight loads |
+|---:|---:|---:|
+| 8 | 96.1 | 128.1 |
+| 11 | 92.5 | 95.5 |
+| 16 | 134.2 | 138.6 |
+| 17 | 125.6 | 150.6 |
+| 24 | 176.7 | 213.0 |
+| 32 | 194.2 | 224.8 |
+| 41 | 211.4 | 230.8 |
+| 48 | 246.8 | 269.8 |
+| 64 | 272.6 | 297.9 |
+| 72 | 276.2 | 286.2 |
+| 128 | 340.0 | 346.8 |
+| 512 | 399.8 | 407.3 |
+| 1,024 | 417.3 | 425.9 |
+| 2,048 | 419.8 | 427.6 |
+
+Greedy IDs and top-five log probabilities matched bit for bit at
+all 14 prompt lengths, including partial tiles. Prompts of up to
+512 tokens generated eight tokens each. Longer prompts generated
+twelve. The matrix test also compares every short tile size and
+partial tails against full 64-token tiles, bit for bit.
+
 ### Batched NVFP4 decode on M3
 
-The measurements above predate an optimization to the multi-token matvecs on M3-class
+The original short-prompt measurements predate an optimization to the multi-token matvecs on M3-class
 GPUs. In the new kernel each lane keeps 32 E2M1 codes in half precision and two scales
 in float32. The codes are exactly representable as half. Each token still gets the same
 float32 products and sums in the same order as a single step. The gate and up projections

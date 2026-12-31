@@ -1210,14 +1210,19 @@ inline float4 e2m1x4(uint v) {
     uint hi = (((v >> 8) & 0x00070007u) << 9) | (((v >> 8) & 0x00080008u) << 12);
     return e2m1_pairs(lo, hi);
 }
+// The scale, halved, times the codes' 2^14, the table's doubling
+// and the tensor-wide factor. Use the same float product for a
+// single step, batched steps and prompt tiles.
+inline float nv_scale(uchar code, float factor) {
+    return float(as_type<half>(ushort(ushort(code & 0x7f) << 7))) * (128.f * 32768.f) * factor;
+}
 struct NvfW { device const uchar* q; float f; uint rb; };
 #define MK_NV NvfW{ (device const uchar*)qb + p.w_off, ((device const float*)sb)[p.s_off], (p.n_in / 64) * 36 }
 inline void load(NvfW w, uint row, uint b, thread float4* out) {
     device const uchar* B = w.q + (ulong)row * w.rb + (b / 2) * 36;
     for (uint s2 = 0; s2 < 2; s2++) {
         uint s = 2 * (b % 2) + s2;
-        // (The scale, halved, times the codes' 2^14, the table's doubling and the factor.)
-        float d = float(as_type<half>(ushort(ushort(B[s] & 0x7f) << 7))) * (128.f * 32768.f) * w.f;
+        float d = nv_scale(B[s], w.f);
         // Byte i's low nibble is element i, its high one element i + 8 of the sub-block.
         uint v0 = rd32(B + 4 + 8 * s), v1 = rd32(B + 8 + 8 * s);
         out[4 * s2 + 0] = e2m1x4(v0) * d;
@@ -1333,6 +1338,24 @@ inline void loadh(W w, uint row, uint b, thread half4* out) {
     load(w, row, b, t);
     for (uint i = 0; i < 8; i++) out[i] = half4(t[i]);
 }
+#if !MMA_UNITS
+// The larger NVFP4 tiles stage weights as half, keeping the float
+// product and tensor-wide factor of load(NvfW) before rounding.
+inline void loadh(NvfW w, uint row, uint b, thread half4* out) {
+    device const uchar* B = w.q + (ulong)row * w.rb + (b / 2) * 36;
+    for (uint i = 0; i < 2; i++) {
+        const uint sb = 2 * (b % 2) + i;
+        float d = nv_scale(B[sb], w.f);
+        uint2 u = nv_words(B, sb);
+        for (uint j = 0; j < 2; j++) {
+            float4 lo, hi;
+            nv_unpack(u >> (4 * j), d, lo, hi);
+            out[4 * i + 2 * j] = half4(lo);
+            out[4 * i + 2 * j + 1] = half4(hi);
+        }
+    }
+}
+#endif
 inline void loadh(Q8_0W w, uint row, uint b, thread half4* out) {
     device const ushort* B = (device const ushort*)(gblk(w.g, row, b, 34));
     half d = as_type<half>(B[0]);
@@ -1514,27 +1537,19 @@ inline void mma_bf_tile(device const bfloat* w, device const half* xh, device co
 // and f32 accumulators, as on the matrix units. Four SIMD-groups per threadgroup in a 2 x 2
 // grid for 64- and 16-token tiles, all four along the outputs for the other sizes. The 16-row
 // tail of a dense Qwen4 prompt projection benefits from reusing the token loads across 32
-// outputs per group. Per 64-wide K step the 64 weight rows
-// are dequantized to half in threadgroup memory and the token rows read straight from device
+// outputs per group. Per 64-wide K step the 64 weight rows are dequantized to half (usually
+// in threadgroup memory) and the token rows read straight from device
 // memory with transposed 8x8 loads. Each lane scales the two elements of an 8x8 result it holds
 // (one output row, two tokens: the lane layout of `metal_pfflash.metal`) by their token rows'
 // inverse scales, adds the outputs to them for an add, and the results are stored transposed.
 #define SG_LDW 72
 #define MMA_WS threadgroup half Ws[64 * SG_LDW];
-template <typename W, int TM>
-inline void sg_tile(W w, device const half* xh, device const float* rs, device float* y, uint n_out, uint n_in, uint rows,
-                    uint o0, uint t0, uint tid, threadgroup half* Ws, uint ldy, uint add, uint kb = 0, uint ke = 0) {
-    // SGO SIMD-groups along the outputs (NA 8-row blocks each), 4 / SGO along the tokens (NB).
-    constexpr int SGO = TM >= 64 || TM == 16 ? 2 : 4, NA = 8 / SGO, NB = TM / (32 / SGO);
-    uint sg = tid / 32;
-    uint so = (sg % SGO) * (8 * NA), st = (sg / SGO) * (8 * NB);
-    simdgroup_float8x8 c[NA * NB];
-#pragma unroll
-    for (int i = 0; i < NA * NB; i++) c[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.f);
+template <int NA, int NB, typename W>
+inline void sg_products(W w, device const half* xs, uint n_in, uint o0, uint so, uint tid, threadgroup half* Ws,
+                        uint kb, uint kend, thread simdgroup_float8x8* c) {
     uint row = tid / 2, blk = tid % 2;   // each thread dequantizes one 32-block of one row
     threadgroup half4* wd = (threadgroup half4*)(Ws + row * SG_LDW + blk * 32);
-    device const half* xs = xh + (ulong)(t0 + st) * n_in;
-    for (uint k0 = kb, kend = ke != 0 ? ke : n_in; k0 < kend; k0 += MKB) {
+    for (uint k0 = kb; k0 < kend; k0 += MKB) {
         half4 wv[8];
         loadh(w, o0 + row, k0 / 32 + blk, wv);
         for (uint i = 0; i < 8; i++) wd[i] = wv[i];
@@ -1553,6 +1568,67 @@ inline void sg_tile(W w, device const half* xh, device const float* rs, device f
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+}
+// In the 4 x 1 grid (8, 24 or 32 tokens), each SIMD-group owns
+// sixteen output rows. Load its weights directly into the matrices.
+// The 2 x 2 grid uses the shared weight tile above.
+template <int NA, int NB>
+inline void sg_products(NvfW w, device const half* xs, uint n_in, uint o0, uint so, uint tid, threadgroup half* Ws,
+                        uint kb, uint kend, thread simdgroup_float8x8* c) {
+    if (NA != 2) {
+        sg_products<NA, NB, NvfW>(w, xs, n_in, o0, so, tid, Ws, kb, kend, c);
+        return;
+    }
+    uint lane = tid % 32;
+    uint fr = (lane / 16u) * 4u + (lane % 8u) / 2u, fc = (lane / 8u % 2u) * 4u + 2u * (lane % 2u);
+    for (uint k0 = kb; k0 < kend; k0 += MKB) {
+#pragma unroll
+        for (uint k = 0; k < 4; k++) {
+            half4 val[NA];
+#pragma unroll
+            for (int i = 0; i < NA; i++) {
+                const uint row = o0 + so + 8 * i + fr;
+                device const uchar* B = w.q + (ulong)row * w.rb + (k0 / 64) * 36;
+                float d = nv_scale(B[k], w.f);
+                // Two bytes give adjacent columns in each half of a
+                // 16-value sub-block. Shift the high nibbles to the
+                // low nibbles of bytes two and three for e2m1x4.
+                uint u = as_type<ushort>(uchar2(*(device const packed_uchar2*)(B + 4 + 8 * k + fc)));
+                val[i] = half4(e2m1x4(u | (u << 12)) * d);
+            }
+#pragma unroll
+            for (uint h = 0; h < 2; h++) {
+                simdgroup_half8x8 a[NA], b[NB];
+#pragma unroll
+                for (int i = 0; i < NA; i++) {
+                    a[i].thread_elements()[0] = val[i][2 * h];
+                    a[i].thread_elements()[1] = val[i][2 * h + 1];
+                }
+                // Add the offsets to xs directly. Collecting them in
+                // a 64-bit index cost 9% on a 32-token M3 Ultra prompt.
+#pragma unroll
+                for (int j = 0; j < NB; j++)
+                    simdgroup_load(b[j], xs + (ulong)(8 * j) * n_in + k0 + k * 16 + h * 8, n_in, ulong2(0, 0), true);
+#pragma unroll
+                for (int i = 0; i < NA; i++)
+#pragma unroll
+                    for (int j = 0; j < NB; j++) simdgroup_multiply_accumulate(c[i * NB + j], a[i], b[j], c[i * NB + j]);
+            }
+        }
+    }
+}
+template <typename W, int TM>
+inline void sg_tile(W w, device const half* xh, device const float* rs, device float* y, uint n_out, uint n_in, uint rows,
+                    uint o0, uint t0, uint tid, threadgroup half* Ws, uint ldy, uint add, uint kb = 0, uint ke = 0) {
+    // SGO SIMD-groups along the outputs (NA 8-row blocks each), 4 / SGO along the tokens (NB).
+    constexpr int SGO = TM >= 64 || TM == 16 ? 2 : 4, NA = 8 / SGO, NB = TM / (32 / SGO);
+    uint sg = tid / 32;
+    uint so = (sg % SGO) * (8 * NA), st = (sg / SGO) * (8 * NB);
+    simdgroup_float8x8 c[NA * NB];
+#pragma unroll
+    for (int i = 0; i < NA * NB; i++) c[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.f);
+    device const half* xs = xh + (ulong)(t0 + st) * n_in;
+    sg_products<NA, NB>(w, xs, n_in, o0, so, tid, Ws, kb, ke != 0 ? ke : n_in, c);
     // This lane's elements of an 8x8 result: column (token) fc and fc + 1 of one row.
     uint lane = tid % 32;
     uint fc = ((lane / 4) & 2) * 2 + (lane % 2) * 2;
@@ -6413,12 +6489,13 @@ mod tests {
             let e = row_err(&y, &cpu(w, n_out, n_in, &x, t), n_out);
             assert!(e < 3e-3, "relative error {e}");
         }
-        // Short last tiles must produce the same rows as the full
-        // 32-token GEMM, including a partial tile after a complete one.
+        // Compare all 8, 16, 24 and 32-token variants (including
+        // partial final tiles) against a 64-token tile. NVFP4 uses
+        // different weight loaders in the two grids.
         if be.mma().is_some_and(|m| !m.units) {
             for w in &ws {
                 let dev = be.upload(w, n_out, n_in).unwrap();
-                let x = input(64, n_in, &mut seed);
+                let x = input(128, n_in, &mut seed);
                 let project = |x: &[f32], t: usize| {
                     let mut y = vec![0.0; t * n_out];
                     let mut jobs = [Job {
@@ -6430,11 +6507,11 @@ mod tests {
                     assert_eq!(be.matmul_mma(&x[..t * n_in], t, n_in, &mut jobs), Some(true));
                     y
                 };
-                let full = project(&x, 64);
+                let full = project(&x, 128);
                 // Clear the reused output arena before each shorter call, so
                 // a missing write cannot pass by leaving a full-tile result.
                 let zero = vec![0.0; x.len()];
-                for t in [5, 11, 21, 27, 37, 43, 53, 59] {
+                for t in [5, 8, 11, 16, 21, 24, 27, 32, 37, 43, 53, 59, 64] {
                     project(&zero, 64);
                     let short = project(&x, t);
                     assert!(short.iter().zip(&full).all(|(a, b)| a.to_bits() == b.to_bits()), "{t} rows");

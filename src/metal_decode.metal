@@ -716,6 +716,18 @@ inline uint2 nv_words(device const uchar* block, uint s) {
     return uint2(as_type<uint>(uchar4(codes[2 * s])), as_type<uint>(uchar4(codes[2 * s + 1])));
 }
 
+// Eight E2M1 codes in the low nibbles of a sub-block's bytes,
+// shared by the matrix-vector and matrix-matrix kernels.
+inline void nv_unpack(uint2 v, float d, thread float4& wl, thread float4& wh) {
+#pragma clang fp contract(off)
+    // Move all eight sign bits to bit 6 of their byte, then separate
+    // even and odd bytes. Each shift puts both signs at bit 15.
+    uint2 q = (v & 0x07070707u) | ((v & 0x08080808u) << 3);
+    uint2 lo = (q & 0x00ff00ffu) << 9, hi = (q & 0xff00ff00u) << 1;
+    wl = e2m1_pairs(lo.x, hi.x) * d;
+    wh = e2m1_pairs(lo.y, hi.y) * d;
+}
+
 // Decode in the same order as load(NvfW), including the float tensor
 // factor before each FMA.
 inline float mdot(MGen<NvfW> f, uint row, uint c, thread const X32& xr) {
@@ -723,7 +735,7 @@ inline float mdot(MGen<NvfW> f, uint row, uint c, thread const X32& xr) {
     float4 v[8];
     for (uint i = 0; i < 2; i++) {
         uint s = (c & 1) * 2 + i;
-        float d = float(as_type<half>(ushort(ushort(block[s] & 0x7f) << 7))) * (128.f * 32768.f) * f.w.f;
+        float d = nv_scale(block[s], f.w.f);
         uint2 q = nv_words(block, s);
         uint a = q.x, b = q.y;
         v[4 * i + 0] = e2m1x4(a) * d;
@@ -1084,7 +1096,7 @@ inline void wdec(MGen<NvfW> f, uint row, uint c, thread WNvf& w) {
     device const uchar* B = f.w.q + (ulong)row * f.w.rb + (c / 2) * 36;
     for (uint i = 0; i < 2; i++) {
         uint s = 2 * (c % 2) + i;
-        w.d[i] = float(as_type<half>(ushort(ushort(B[s] & 0x7f) << 7))) * (128.f * 32768.f) * f.w.f;
+        w.d[i] = nv_scale(B[s], f.w.f);
         uint2 q = nv_words(B, s);
         uint a = q.x, b = q.y;
         w.v[4 * i + 0] = half4(e2m1x4(a));
@@ -1106,7 +1118,7 @@ inline void wdec(MGen<NvfW> f, uint row, uint c, thread WNvfP& w) {
     device const uchar* B = f.w.q + (ulong)row * f.w.rb + (c / 2) * 36;
     for (uint i = 0; i < 2; i++) {
         uint s = 2 * (c % 2) + i;
-        w.d[i] = float(as_type<half>(ushort(ushort(B[s] & 0x7f) << 7))) * (128.f * 32768.f) * f.w.f;
+        w.d[i] = nv_scale(B[s], f.w.f);
         uint2 q = nv_words(B, s);
         w.u[2 * i] = q.x;
         w.u[2 * i + 1] = q.y;
@@ -1786,14 +1798,8 @@ inline void mma_w(NvfW w, uint row, uint c, uint fc, thread float4& wl, thread f
 #pragma clang fp contract(off)
     device const uchar* B = w.q + (ulong)row * w.rb + (c / 2) * 36;
     const uint sb = 2 * (c % 2) + fc / 4, sh = (fc % 4) != 0 ? 4 : 0;
-    float d = float(as_type<half>(ushort(ushort(B[sb] & 0x7f) << 7))) * (128.f * 32768.f) * w.f;
-    // Move all eight sign bits to bit 6 of their byte, then separate
-    // even and odd bytes. Each shift puts both signs at bit 15.
-    uint2 v = nv_words(B, sb) >> sh;
-    uint2 q = (v & 0x07070707u) | ((v & 0x08080808u) << 3);
-    uint2 lo = (q & 0x00ff00ffu) << 9, hi = (q & 0xff00ff00u) << 1;
-    wl = e2m1_pairs(lo.x, hi.x) * d;
-    wh = e2m1_pairs(lo.y, hi.y) * d;
+    float d = nv_scale(B[sb], w.f);
+    nv_unpack(nv_words(B, sb) >> sh, d, wl, wh);
 }
 inline uint mma_xo(NvfW w, uint c, uint k) { return c * 32 + 4 * k; }
 // Q8_0 keeps its scale outside the chain, as in q8_0_dot. Each lane
