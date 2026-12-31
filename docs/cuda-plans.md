@@ -618,3 +618,24 @@ With the Nano command above, 16384 prompt tokens went from
 opposite orders. The hidden rows, logits and selected positions
 matched byte for byte at 4096 and 16384 tokens. All 3145728 logits
 of the 12 replayed steps matched in each run.
+
+## Qwen4 expert down projections
+
+For Q5_K and Q6_K on GB10 a half warp takes 512 columns of one
+expert's down projection. The block combines all eight experts in
+slot order. This applies to 2048 outputs with three activation planes.
+Above eight sessions the grid visits 64 output rows of all sessions
+together to reuse weights. At 16 sessions the 880 launches in the
+20-step corpus profile with two warmup steps took 243.2 ms in
+place of 294.2 ms.
+
+The first run in each series was slow enough to obscure the
+end-to-end gain. For 16 sessions after 137-token corpus prompts,
+96 timed steps gave 210.3 / 238.5 tokens/s before and 246.1 / 246.8
+after. Starting with the new kernel and warming up each build first,
+72 steps gave 239.0 / 239.1 before and 234.0 / 248.1 after.
+
+On Qwen4 the 1118 corpus tokens and 256 tokens starting at position
+2046 matched solo logits. Qwen4, MiniCPM5 and Qwen3.8 each matched the
+7102 hidden rows, chunk logits, 12 forced steps and 48 greedy steps
+with top 20 log probabilities after 160, 512 and 2100 prompt tokens.

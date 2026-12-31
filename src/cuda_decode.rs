@@ -456,6 +456,80 @@ fn gb10_router_tiles_match_single_steps() {
     }
 }
 
+/// Qwen4's per-session and interleaved down projections must keep
+/// the generic kernel's slot order, rounding and optional addition.
+#[test]
+fn gb10_expert_down_matches_rows() {
+    use crate::ggml::{GgmlType, GgufMatrix, random_blocks};
+    let Some(be) = super::tests::backend() else { return };
+    if !be.integrated || be.sm != (12, 1) {
+        return;
+    }
+    let (h, inter, slots, n) = (2048u32, 512u32, 8u32, 13u32);
+    let (ys, ss) = (h + 9, 2 * slots + 3);
+    let qs = (n * slots * inter) as u64;
+    let ds = qs / 32;
+    let xq: Vec<u8> = (0..3 * qs).map(|i| (i * 13 + i / 41) as u8).collect();
+    let xd: Vec<f32> = (0..6 * ds).map(|i| (i % 127) as f32 * 0.00017 - 0.007).collect();
+    let mut sel = vec![0u32; (n * ss) as usize];
+    for (t, row) in sel.chunks_mut(ss as usize).enumerate() {
+        for j in 0..8 {
+            row[j] = ((t + j) % 8) as u32;
+            row[j + 8] = (0.0267 * (j + 1) as f32).to_bits();
+        }
+    }
+    let q = be.upload_bytes(xq.as_ptr(), xq.len()).unwrap();
+    let d = be.upload_bytes(xd.as_ptr().cast(), xd.len() * 4).unwrap();
+    let selected = be.upload_bytes(sel.as_ptr().cast(), sel.len() * 4).unwrap();
+    let init = vec![0.123f32; (n * ys) as usize];
+    let out = be.upload_bytes(init.as_ptr().cast(), init.len() * 4).unwrap();
+    let mut seed = 83u64;
+    for kind in [GgmlType::Q5_K, GgmlType::Q6_K] {
+        if !super::mvxq_kind(kind as u32) {
+            continue;
+        }
+        let weights = [(); 8].map(|_| {
+            let bytes = random_blocks(kind, (h * inter) as usize / kind.block_size(), &mut seed);
+            let mut w = GgufMatrix::from_bytes(kind, &bytes, h as usize, inter as usize).unwrap();
+            w.set_factor(1.31).unwrap();
+            be.upload_weight(&WeightRef::Gguf(&w)).unwrap()
+        });
+        let (k, _) = Wg::of(&weights[0]).unwrap();
+        let table = weights.each_ref().map(|w| Wg::of(w).unwrap().1);
+        let tab = be.upload_bytes(table.as_ptr().cast(), std::mem::size_of_val(&table)).unwrap();
+        assert!(!k.mvxsqpt.is_null() && !k.mvxsqp.is_null());
+        for add in [0u32, 1] {
+            let run = |f, grid| {
+                assert!(be.htod(out, &init));
+                assert!(be.launch3(
+                    f,
+                    grid,
+                    256,
+                    &mut args![tab, q, d, out, h, inter, slots, add, selected, ys, ss, 16u32, 3u32, qs, ds]
+                ));
+                let mut y = init.clone();
+                assert!(be.dtoh(&mut y, out));
+                y
+            };
+            let reference = run(k.mvxsqp, (h / 2, 1, n));
+            for strip in [h / 2, 32] {
+                let tiled = run(k.mvxsqpt, (strip, n, h / 2 / strip));
+                assert!(
+                    reference.iter().zip(tiled).all(|(x, y)| x.to_bits() == y.to_bits()),
+                    "{kind} add {add} strip {strip}"
+                );
+            }
+        }
+        super::mem_free(&be.cu, tab);
+        for weight in &weights {
+            be.free_weight(weight);
+        }
+    }
+    for addr in [q, d, selected, out] {
+        super::mem_free(&be.cu, addr);
+    }
+}
+
 /// A grid interleaving 64 output rows at a time across sessions
 /// must keep every token's bits, including the raw projections for LoRA.
 #[test]
@@ -1082,6 +1156,7 @@ enum COp {
         /// Optional tiled grid for batched three-plane pairs on GB10.
         qpair_t: F,
         qsum: F,
+        qsum_t: F,
         dq8: F,
         lora: Option<Box<CxLora>>,
         /// Prefill plans: the grouped GEMMs (`gemmhx_K`) of the gate / up format and of the down
@@ -2297,6 +2372,7 @@ fn gx_copy(op: &COp) -> Option<COp> {
         qpair,
         qpair_t,
         qsum,
+        qsum_t,
         dq8,
         lora: None,
         gx,
@@ -2329,6 +2405,7 @@ fn gx_copy(op: &COp) -> Option<COp> {
         qpair,
         qpair_t,
         qsum,
+        qsum_t,
         dq8,
         lora: None,
         gx,
@@ -5828,6 +5905,7 @@ impl CudaBackend {
                                 qpair: std::ptr::null_mut(),
                                 qpair_t: std::ptr::null_mut(),
                                 qsum: std::ptr::null_mut(),
+                                qsum_t: std::ptr::null_mut(),
                                 dq8: std::ptr::null_mut(),
                                 lora: None,
                                 gx: (kb.gemmhx, kb.gemmhx),
@@ -5928,6 +6006,7 @@ impl CudaBackend {
                                 qpair: std::ptr::null_mut(),
                                 qpair_t: std::ptr::null_mut(),
                                 qsum: std::ptr::null_mut(),
+                                qsum_t: std::ptr::null_mut(),
                                 dq8: std::ptr::null_mut(),
                                 lora: None,
                                 gx: (kgk.gemmhx, kdk.gemmhx),
@@ -6039,6 +6118,7 @@ impl CudaBackend {
                                 gpair: if ex.k <= 16 { kgk.mvxg } else { std::ptr::null_mut() },
                                 qpair: if q8e { qpair } else { std::ptr::null_mut() },
                                 qpair_t: kgk.mvxqpt,
+                                qsum_t: kdk.mvxsqpt,
                                 qsum: if q8e { qsum } else { std::ptr::null_mut() },
                                 dq8: if q8e { dq8 } else { std::ptr::null_mut() },
                                 lora,
@@ -7676,6 +7756,7 @@ impl CudaPlan<'_> {
             qpair,
             qpair_t,
             qsum,
+            qsum_t,
             dq8,
             ref lora,
             ..
@@ -7775,14 +7856,22 @@ impl CudaPlan<'_> {
         // A block per row, a warp per slot (`mvxs_K`); int8: per `32 / sub` rows.
         let summed = if q8 && np > 1 {
             let (sub, ki) = (mvxq_sub(inter), k * inter);
+            let (sum, grid) = if !qsum_t.is_null() && np == 3 && h == 2048 && inter == 512 && k == 8 {
+                // Interleave 64 outputs at a time across sessions in
+                // larger batches, keeping common expert weights in L2.
+                let strip = if n > 8 { 32 } else { h / 2 };
+                (qsum_t, (strip, n, h / 2 / strip))
+            } else {
+                (qsum, (h.div_ceil(32 / sub), 1, n))
+            };
             be.launch(
                 dq8,
                 ((ki / 32).div_ceil(8), n),
                 256,
                 &mut args![aa, ki, as_, aq, ad, no_flag, np, aqs, ads],
             ) && be.launch3(
-                qsum,
-                (h.div_ceil(32 / sub), 1, n),
+                sum,
+                grid,
                 32 * k.next_power_of_two().clamp(1, 8),
                 &mut args![tab_d, aq, ad, ya, h, inter, k, add, sa, ys, ss, sub, np, aqs, ads],
             )

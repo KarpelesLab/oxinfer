@@ -4489,12 +4489,17 @@ extern "C" __global__ void __launch_bounds__(128)
 // Sum (grid (rows / (32 / sub), 1, tokens), a warp per slot): the k slots' activations, one row
 // of k inter bytes a token at `aq` (blocks' scales at `ad`); y[row] (+)= sum_s weight_s (down_e
 // act[s]), the slots added in order by one thread a row.
-template <int K>
+template <int K, bool STRIPS = false>
 __device__ __forceinline__ void mvxsq_body(const W* tab, const u8* aq, const float2* ad, float* y, u32 h, u32 inter, u32 k, u32 add, const float* sel,
                                            u32 ys, u32 ss, u32 sub, u32 np = 0, u64 qs = 0, u64 ds = 0) {
     __shared__ float part[MVXS_SLOTS * 8];
     u32 lane = threadIdx.x & 31, warp = threadIdx.x >> 5, warps = blockDim.x >> 5, rpw = 32 / sub, t = blockIdx.z;
     u32 r0 = blockIdx.x * rpw, ri = lane / sub, row = r0 + ri, sl = lane % sub, nb = inter / 32;
+    if constexpr (STRIPS) {
+        t = blockIdx.y;
+        r0 = (blockIdx.z * gridDim.x + blockIdx.x) * rpw;
+        row = r0 + ri;
+    }
     const float* st = sel + (u64)t * ss;
     const u8* ar = aq + (u64)t * k * inter;
     const float2* dr = ad + (u64)t * k * nb;
@@ -4515,6 +4520,21 @@ __device__ __forceinline__ void mvxsq_body(const W* tab, const u8* aq, const flo
         *o = add ? *o + acc : acc;
     }
 }
+#if __CUDA_ARCH__ == 1210 && (defined(HAS_13) || defined(HAS_14))
+// Qwen4's three-plane down projection. Each half warp takes one
+// 512-column row of one expert, and a block covers all eight slots.
+// Grid y selects the session, grid z the strip of output rows.
+extern "C" __global__ void __launch_bounds__(256)
+    mvxsqpt(const W* tab, const u8* aq, const float2* ad, float* y, u32 h, u32 inter, u32 k, u32 add, const float* sel,
+             u32 ys, u32 ss, u32 sub, u32 np, u64 qs, u64 ds) {
+#ifdef HAS_13
+    constexpr int K = K_Q5_K;
+#else
+    constexpr int K = K_Q6_K;
+#endif
+    mvxsq_body<K, true>(tab, aq, ad, y, 2048, 512, 8, add, sel, ys, ss, 16, 3, qs, ds);
+}
+#endif
 // Tests (`cuda::tests::ggml_int8_blocks_match_dequantization`): block b's 32 integers as `MQ<K>`
 // loads them at q[32 b ..] and its two scales per 16 (what multiplies each integer: d s0 or d s1;
 // 0 for the formats `MQ` does not take) at sc[2 b ..].

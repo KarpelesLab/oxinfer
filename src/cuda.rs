@@ -1702,6 +1702,8 @@ struct GgKernels {
     /// GB10: the same pairs in 16-block strips shared across sessions.
     pub(crate) mvxqpt: *mut c_void,
     pub(crate) mvxsqp: *mut c_void,
+    /// GB10's three-plane sum over eight experts of 512 inputs.
+    pub(crate) mvxsqpt: *mut c_void,
     /// `mvx_K` / `mvxs_K`: the routed experts of a decode plan over a table of the experts'
     /// matrices (the gate / up pair with its activation, the weighted down sum; null when the
     /// module has none).
@@ -3173,6 +3175,10 @@ impl CudaBackend {
                         .unwrap_or(std::ptr::null_mut()),
                     mvxqpt: (self.sm == (12, 1) && self.integrated && matches!(id, 12 | 13 | 23))
                         .then(|| self.module_kernel(module, "mvxqpt"))
+                        .flatten()
+                        .unwrap_or(std::ptr::null_mut()),
+                    mvxsqpt: (self.sm == (12, 1) && self.integrated && matches!(id, 13 | 14))
+                        .then(|| self.module_kernel(module, "mvxsqpt"))
                         .flatten()
                         .unwrap_or(std::ptr::null_mut()),
                     mvxsqp: mvxq_kind(id)
