@@ -115,6 +115,21 @@ unsafe fn expand(packed: &[u8], scales: &[u8], out: &mut [f32]) {
     }
 }
 
+/// Two halves of one block, each in the order 0, 8, 1, 9, ..., 7, 15.
+/// Each 64-bit shift puts two codes into the low four index bits
+/// of the two adjacent 32-bit lanes. These feed a single table lookup.
+#[inline(always)]
+unsafe fn interleaved(p: &[u8; 16], s: u8) -> [__m512; 2] {
+    let table = _mm512_load_ps(VALUES.0[s as usize].as_ptr());
+    let shifts = _mm512_setr_epi64(0, 4, 8, 12, 16, 20, 24, 28);
+    let half = |k| {
+        // SAFETY: the two eight-byte reads cover exactly the 16 packed bytes.
+        let bits = _mm512_set1_epi64(p.as_ptr().cast::<i64>().add(k).read_unaligned());
+        _mm512_permutexvar_ps(_mm512_srlv_epi64(bits, shifts), table)
+    };
+    [half(0), half(1)]
+}
+
 /// 512 blocks of 16 bytes. The four-row loop below consumes one
 /// cache line of codes per iteration across its four streams.
 const AHEAD: usize = 512;
@@ -135,39 +150,60 @@ unsafe fn pairs<const T: usize, const R: usize>(codes: &[[u8; 16]], scales: &[u8
         }
         for r in 0..R / 2 {
             let p = 2 * r * nb + i;
-            let a = block(codes.get_unchecked(p), *scales.get_unchecked(p));
-            let b = block(codes.get_unchecked(p + nb), *scales.get_unchecked(p + nb));
+            let a = interleaved(codes.get_unchecked(p), *scales.get_unchecked(p));
+            let b = interleaved(codes.get_unchecked(p + nb), *scales.get_unchecked(p + nb));
             for k in 0..2 {
-                // Keep each row in eight accumulator lanes, adding positions
-                // 0..8 and then 8..16 in dot's order. With one token, multiply
-                // both rows by the same 16 inputs before pairing the products.
+                // Pair the rows within each 128-bit lane. The first
+                // lane holds a0, a1, b0, b1 in lo and a8, a9, b8, b9
+                // in hi. Each row still has dot's eight sums.
                 if T == 1 {
-                    let xv = _mm512_loadu_ps(x.as_ptr().add(32 * i + 16 * k));
+                    // Multiply first with one permuted input. Pair the
+                    // products directly for the two ordered additions.
+                    let ix = _mm512_setr_epi32(0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15);
+                    let xv = _mm512_permutexvar_ps(ix, _mm512_loadu_ps(x.as_ptr().add(32 * i + 16 * k)));
                     let (u, v) = (_mm512_mul_ps(xv, a[k]), _mm512_mul_ps(xv, b[k]));
-                    acc[r][0] = _mm512_add_ps(acc[r][0], _mm512_shuffle_f32x4::<0x44>(u, v));
-                    acc[r][0] = _mm512_add_ps(acc[r][0], _mm512_shuffle_f32x4::<0xee>(u, v));
+                    acc[r][0] = _mm512_add_ps(acc[r][0], _mm512_shuffle_ps::<0x88>(u, v));
+                    acc[r][0] = _mm512_add_ps(acc[r][0], _mm512_shuffle_ps::<0xdd>(u, v));
                     continue;
                 }
-                // Several tokens reuse the paired weights.
-                let lo = _mm512_shuffle_f32x4::<0x44>(a[k], b[k]);
-                let hi = _mm512_shuffle_f32x4::<0xee>(a[k], b[k]);
+                let lo = _mm512_shuffle_ps::<0x88>(a[k], b[k]);
+                let hi = _mm512_shuffle_ps::<0xdd>(a[k], b[k]);
+                let ix = _mm512_setr_epi64(0, 0, 1, 1, 2, 2, 3, 3);
                 for (t, sum) in acc[r].iter_mut().enumerate() {
                     let xp = x.as_ptr().add(t * n + 32 * i + 16 * k);
-                    let x0 = _mm512_castsi512_ps(_mm512_broadcast_i64x4(_mm256_loadu_si256(xp.cast())));
-                    let x1 = _mm512_castsi512_ps(_mm512_broadcast_i64x4(_mm256_loadu_si256(xp.add(8).cast())));
+                    let xv = _mm512_loadu_si512(xp.cast());
+                    let x0 = _mm512_castsi512_ps(_mm512_permutexvar_epi64(ix, xv));
+                    let x1 = _mm512_castsi512_ps(_mm512_permutexvar_epi64(_mm512_add_epi64(ix, _mm512_set1_epi64(4)), xv));
                     *sum = _mm512_add_ps(*sum, _mm512_mul_ps(x0, lo));
                     *sum = _mm512_add_ps(*sum, _mm512_mul_ps(x1, hi));
                 }
             }
         }
     }
+    // Sum lanes 0 through 7 from left to right for four independent
+    // rows. With only two rows the second pair stays zero.
     let mut out = [[0.; T]; R];
-    for r in 0..R / 2 {
-        for (t, &a) in acc[r].iter().enumerate() {
-            let mut v = [0f32; 16];
-            _mm512_storeu_ps(v.as_mut_ptr(), a);
-            out[2 * r][t] = v[..8].iter().sum();
-            out[2 * r + 1][t] = v[8..].iter().sum();
+    let lanes = |v| {
+        [
+            _mm512_castps512_ps128(v),
+            _mm512_extractf32x4_ps::<1>(v),
+            _mm512_extractf32x4_ps::<2>(v),
+            _mm512_extractf32x4_ps::<3>(v),
+        ]
+    };
+    for t in 0..T {
+        let (a, b) = (acc[0][t], acc[1][t]);
+        let even = lanes(_mm512_shuffle_ps::<0x88>(a, b));
+        let odd = lanes(_mm512_shuffle_ps::<0xdd>(a, b));
+        let mut sum = _mm_set1_ps(-0.0);
+        for i in 0..4 {
+            sum = _mm_add_ps(sum, even[i]);
+            sum = _mm_add_ps(sum, odd[i]);
+        }
+        let mut v = [0f32; 4];
+        _mm_storeu_ps(v.as_mut_ptr(), sum);
+        for (row, y) in out.iter_mut().zip(v) {
+            row[t] = y;
         }
     }
     out
@@ -326,20 +362,23 @@ mod tests {
             let w = KVALUES_MXFP4[code as usize] as f32 * e8m0_half(scales[i / 32]);
             assert_eq!(v.to_bits(), w.to_bits());
         }
-        // Several groups of six on AVX2 or four on AVX-512, a pair
-        // and an odd tail. Include both Nano expert widths.
-        let nr = 23;
         let mut seed = 321u64;
         let mut rnd = || {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
             (seed >> 43) as u32
         };
-        for n in [32, 96, 768, 4096] {
+        // Full groups, pairs and odd tails, including both Nano expert widths.
+        for (nr, n) in [(2, 32), (4, 32), (7, 96), (23, 768), (16, 4096), (23, 4096)] {
             let p: Vec<u8> = (0..nr * n / 2).map(|_| rnd() as u8).collect();
-            let s: Vec<u8> = (0..nr * n / 32).map(|_| (115 + rnd() % 15) as u8).collect();
+            let mut s: Vec<u8> = (0..nr * n / 32).map(|_| (115 + rnd() % 15) as u8).collect();
+            s[..2].copy_from_slice(&[0, 1]);
             let x: Vec<f32> = (0..9 * n).map(|_| rnd() as f32 / 12345.0 - 85.0).collect();
-            let mut w = vec![0f32; nr * n];
-            super::super::mxfp4_row(&p, &s, &mut w);
+            let w: Vec<f32> = (0..nr * n)
+                .map(|i| {
+                    let code = (p[i / 2] >> (4 * (i % 2))) & 15;
+                    KVALUES_MXFP4[code as usize] as f32 * e8m0_half(s[i / 32])
+                })
+                .collect();
             for t in 1..=9 {
                 let mut got = vec![f32::NAN; nr * t];
                 assert!(rows(&p, &s, n, &x[..t * n], |r, ti, v| got[ti * nr + r] = v));
