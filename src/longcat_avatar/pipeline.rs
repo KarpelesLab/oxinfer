@@ -860,20 +860,26 @@ impl AvatarPipeline {
             progress,
         )?;
         let frame = shape.1 * shape.2;
-        let reference: Vec<f32> = (0..self.dit.cfg.in_channels)
-            .flat_map(|ch| lat[ch * shape.0 * frame..ch * shape.0 * frame + frame].to_vec())
-            .collect();
+        let reference: Vec<f32> = if continuations > 0 {
+            lat.chunks_exact(shape.0 * frame).flat_map(|ch| &ch[..frame]).copied().collect()
+        } else {
+            Vec::new()
+        };
         // The VAE's device pass takes 8.2 GB of buffers and 0.3 GB of weights to decode 768x512
         // (22 KB a pixel); a card the transformer fills gives its memory back for it.
         let vae_room = width * height * (24 << 10);
         self.dit.make_device_room(vae_room);
         secs[2] += t0.elapsed().as_secs_f64();
         t0 = Instant::now();
-        let mut frames = self.decode(&lat, shape, 1, progress)?;
+        let mut last = self.decode(&lat, shape, 1, progress)?;
         secs[3] += t0.elapsed().as_secs_f64();
-        t0 = Instant::now();
-        let mut last = frames.clone();
+        // A continuation reads the previous decode's tail, including overlap
+        // on short clips. Keep that decode until consumed, then move its new
+        // frames into the output. No RGB8 frame needs a second allocation.
+        let mut frames = Vec::new();
+        let mut skip = 0;
         for seg in 1..p.segments.max(1) {
+            t0 = Instant::now();
             let start = seg * (p.frames - COND_FRAMES);
             lat = self.next_clip(
                 p,
@@ -888,13 +894,18 @@ impl AvatarPipeline {
                 seg + 1,
                 progress,
             )?;
+            frames.extend(last.into_iter().skip(skip));
+            skip = COND_FRAMES;
             self.dit.make_device_room(vae_room);
             secs[2] += t0.elapsed().as_secs_f64();
             t0 = Instant::now();
             last = self.decode(&lat, shape, seg + 1, progress)?;
             secs[3] += t0.elapsed().as_secs_f64();
-            t0 = Instant::now();
-            frames.extend(last[COND_FRAMES..].iter().cloned());
+        }
+        if skip == 0 {
+            frames = last;
+        } else {
+            frames.extend(last.into_iter().skip(skip));
         }
         Ok(Clip {
             width,

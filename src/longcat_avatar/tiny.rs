@@ -634,6 +634,10 @@ mod tests {
         };
         let clip = pipe.generate(&p, &mut |_| {}).unwrap();
         assert_eq!(clip.frames.len(), 17 + 4);
+        // With only four new frames per continuation the next pass still
+        // needs all thirteen overlap frames from the previous decode.
+        let more = pipe.generate(&AvatarParams { segments: 3, ..p }, &mut |_| {}).unwrap();
+        assert_eq!(more.frames.len(), 17 + 4 + 4);
         assert!(clip.latents.iter().all(|v| v.is_finite()));
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(tmp("pipe8"));
