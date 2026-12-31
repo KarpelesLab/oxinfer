@@ -592,25 +592,24 @@ mod tests {
     fn uploads_round_trip_through_the_server_parser() {
         let input = json!({"model":"m","prompt":"Hello\r\nworld","image":["data:image/png;base64,AQID","BAU="],"mask":"Bg==","steps":3});
         let bytes = form(&input, "B4", true).unwrap();
-        let parse = |body: &[u8]| multipart(Some("multipart/form-data; boundary=B4"), body).unwrap();
-        let p = parse(&bytes);
+        let content_type = Some("multipart/form-data; boundary=B4");
+        let p = multipart(content_type, &bytes).unwrap();
         let images = p.iter().filter(|p| p.name == "image").collect::<Vec<_>>();
         assert_eq!(images.len(), 2);
         assert_eq!(images[0].filename.as_deref(), Some("upload.png"));
-        assert_eq!(images[0].data, [1, 2, 3]);
-        assert_eq!(images[1].data, [4, 5]);
-        assert_eq!(p.iter().find(|p| p.name == "mask").unwrap().data, [6]);
-        assert_eq!(p.iter().find(|p| p.name == "prompt").unwrap().data, b"Hello\r\nworld");
-        let p = parse(
-            &form(
-                &json!({"file":["AQ==","Ag=="],"timestamp_granularities":["segment","word"]}),
-                "B4",
-                false,
-            )
-            .unwrap(),
-        );
+        assert_eq!(images[0].data.as_ref(), [1, 2, 3]);
+        assert_eq!(images[1].data.as_ref(), [4, 5]);
+        assert_eq!(p.iter().find(|p| p.name == "mask").unwrap().data.as_ref(), [6]);
+        assert_eq!(p.iter().find(|p| p.name == "prompt").unwrap().data.as_ref(), b"Hello\r\nworld");
+        let bytes = form(
+            &json!({"file":["AQ==","Ag=="],"timestamp_granularities":["segment","word"]}),
+            "B4",
+            false,
+        )
+        .unwrap();
+        let p = multipart(content_type, &bytes).unwrap();
         assert_eq!(p.iter().filter(|p| p.name == "file").count(), 2);
-        assert!(p.iter().any(|p| p.name == "timestamp_granularities" && p.data == b"word"));
+        assert!(p.iter().any(|p| p.name == "timestamp_granularities" && p.data.as_ref() == b"word"));
         for args in [
             json!({"file":"file:///tmp/no"}),
             json!({"file":"AQ==","prompt":"\r\n--B4\r\n"}),

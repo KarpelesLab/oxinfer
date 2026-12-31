@@ -7,6 +7,7 @@ use crate::engine::Flow;
 use crate::hunyuan_world::Mode as WorldMode;
 use crate::video::RgbImage;
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -161,36 +162,31 @@ pub(super) fn to_file(api: &Api, url: &str, temp: &mut TempFiles) -> ApiResult<P
 }
 
 /// Decodes encoded images (PNG, JPEG, WebP, GIF, BMP; the `media` feature).
-fn decode_images(encoded: Vec<Vec<u8>>) -> ApiResult<Vec<RgbImage>> {
-    crate::mm::decode_images(&encoded).map_err(|e| ApiError::bad(format!("decode image: {e:#}")))
+fn decode_images(encoded: &[impl AsRef<[u8]>]) -> ApiResult<Vec<RgbImage>> {
+    crate::mm::decode_image_bytes(encoded).map_err(|e| ApiError::bad(format!("decode image: {e:#}")))
 }
 
 // ---- multipart/form-data ----------------------------------------------------------------------
 
 /// One field of a `multipart/form-data` body.
 #[derive(Debug, PartialEq)]
-pub(super) struct Part {
+pub(super) struct Part<'a> {
     pub name: String,
     pub filename: Option<String>,
     pub content_type: Option<String>,
-    pub data: Vec<u8>,
+    pub data: Cow<'a, [u8]>,
 }
 
-impl Part {
+impl Part<'_> {
     pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.data).trim().to_string()
     }
 }
 
-fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    if from > hay.len() {
-        return None;
-    }
-    hay[from..].windows(needle.len()).position(|w| w == needle).map(|i| i + from)
-}
-
-/// Parses a `multipart/form-data` body.
-pub(super) fn multipart(content_type: Option<&str>, body: &[u8]) -> ApiResult<Vec<Part>> {
+/// Parses a `multipart/form-data` body. The request outlives the fields.
+/// Borrow even large media parts for both model routing and inference.
+pub(super) fn multipart<'a>(content_type: Option<&str>, body: &'a [u8]) -> ApiResult<Vec<Part<'a>>> {
+    use memchr::memmem;
     let ct = content_type.unwrap_or_default();
     if !ct.starts_with("multipart/form-data") {
         return Err(ApiError::new(415, "this endpoint takes a multipart/form-data body"));
@@ -205,7 +201,8 @@ pub(super) fn multipart(content_type: Option<&str>, body: &[u8]) -> ApiResult<Ve
     let delim = format!("--{boundary}").into_bytes();
     let next_delim = [b"\r\n".as_slice(), &delim].concat();
     let bad = || ApiError::bad("malformed multipart body");
-    let mut pos = find(body, &delim, 0).ok_or_else(bad)?;
+    let mut pos = memmem::find(body, &delim).ok_or_else(bad)?;
+    let next = memmem::Finder::new(&next_delim);
     let mut parts = Vec::new();
     loop {
         let after = pos + delim.len();
@@ -213,9 +210,17 @@ pub(super) fn multipart(content_type: Option<&str>, body: &[u8]) -> ApiResult<Ve
             break;
         }
         let start = after + if body[after..].starts_with(b"\r\n") { 2 } else { 0 };
-        let end = find(body, &next_delim, start).ok_or_else(bad)?;
+        // A boundary prefix inside binary data is not a delimiter.
+        let end = next
+            .find_iter(&body[start..])
+            .map(|i| i + start)
+            .find(|&i| {
+                let tail = &body[i + next_delim.len()..];
+                tail.starts_with(b"\r\n") || tail.starts_with(b"--")
+            })
+            .ok_or_else(bad)?;
         let part = &body[start..end];
-        let h_end = find(part, b"\r\n\r\n", 0).ok_or_else(bad)?;
+        let h_end = memmem::find(part, b"\r\n\r\n").ok_or_else(bad)?;
         let headers = String::from_utf8_lossy(&part[..h_end]);
         let (mut name, mut filename, mut content_type) = (None, None, None);
         for line in headers.split("\r\n") {
@@ -238,7 +243,7 @@ pub(super) fn multipart(content_type: Option<&str>, body: &[u8]) -> ApiResult<Ve
             name: name.ok_or_else(bad)?,
             filename,
             content_type,
-            data: part[h_end + 4..].to_vec(),
+            data: Cow::Borrowed(&part[h_end + 4..]),
         });
         pos = end + 2;
     }
@@ -246,7 +251,7 @@ pub(super) fn multipart(content_type: Option<&str>, body: &[u8]) -> ApiResult<Ve
 }
 
 /// The form fields (all parts without a file name, and every part as text) by name.
-fn field<'a>(parts: &'a [Part], name: &str) -> Option<&'a Part> {
+fn field<'a, 'b>(parts: &'a [Part<'b>], name: &str) -> Option<&'a Part<'b>> {
     parts.iter().find(|p| p.name == name)
 }
 
@@ -499,21 +504,21 @@ pub(super) fn image_edits(api: &Arc<Api>, req: &ApiRequest) -> ApiResult<Output>
     let parts = multipart(req.content_type.as_deref(), &req.body)?;
     let get = |k: &str| field(&parts, k).map(|p| Value::String(p.text()));
     let mut job = ImageJob::parse(&get)?;
-    let images: Vec<Vec<u8>> = parts
+    let images: Vec<&[u8]> = parts
         .iter()
         .filter(|p| p.name == "image" || p.name == "image[]" || p.name == "images[]")
-        .map(|p| p.data.clone())
+        .map(|p| p.data.as_ref())
         .collect();
     if images.is_empty() {
         return Err(ApiError::bad("image is required").param("image"));
     }
-    job.images = decode_images(images)?;
+    job.images = decode_images(&images)?;
     let mut masks = parts.iter().filter(|p| p.name == "mask");
     if let Some(m) = masks.next() {
         if masks.next().is_some() {
             return Err(ApiError::bad("edits take a single mask").param("mask"));
         }
-        job.mask = decode_images(vec![m.data.clone()])?.pop();
+        job.mask = decode_images(&[m.data.as_ref()])?.pop();
     }
     run_images(api, job, "image_edit")
 }
@@ -1323,7 +1328,7 @@ pub(super) fn audio_embeddings(api: &Arc<Api>, body: &Value) -> ApiResult<Output
             name: "file".into(),
             filename: format.map(|f| format!("audio.{f}")),
             content_type: None,
-            data: bytes,
+            data: Cow::Owned(bytes),
         })?);
     }
     api.models.check(&model, Kind::Transcription)?;
@@ -1871,6 +1876,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn media_with_a_boundary_prefix_round_trips() {
+        let body = b"--B\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\n\x00\r\n--Binary\x01\r\n--B--\r\n";
+        let parts = multipart(Some("multipart/form-data; boundary=B"), body).unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].data.as_ref(), b"\x00\r\n--Binary\x01");
+        assert!(body.as_ptr_range().contains(&parts[0].data.as_ptr()));
+    }
+    #[test]
     fn multipart_fields_and_files() {
         let body = b"--XyZ\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper\r\n--XyZ\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFF\x00\r\n\x01\r\n--XyZ--\r\n";
         let parts = multipart(Some("multipart/form-data; boundary=XyZ"), body).unwrap();
@@ -1878,7 +1891,8 @@ mod tests {
         assert_eq!(parts[0].text(), "whisper");
         assert_eq!(parts[1].filename.as_deref(), Some("a.wav"));
         assert_eq!(parts[1].content_type.as_deref(), Some("audio/wav"));
-        assert_eq!(parts[1].data, b"RIFF\x00\r\n\x01");
+        assert!(matches!(parts[1].data, Cow::Borrowed(_)));
+        assert_eq!(parts[1].data.as_ref(), b"RIFF\x00\r\n\x01");
         assert!(multipart(Some("application/json"), body).is_err());
         assert!(multipart(Some("multipart/form-data; boundary=other"), body).is_err());
     }

@@ -1394,13 +1394,18 @@ pub fn encode_images(
 
 /// Decodes encoded images (PNG, JPEG, WebP, GIF, BMP; the `media` feature).
 pub fn decode_images(images: &[Vec<u8>]) -> Result<Vec<RgbImage>> {
+    decode_image_bytes(images)
+}
+
+/// Shared by owned inputs and multipart uploads borrowed from the HTTP body.
+pub(crate) fn decode_image_bytes(images: &[impl AsRef<[u8]>]) -> Result<Vec<RgbImage>> {
     #[cfg(feature = "media")]
     {
         let media = crate::media::Media::new();
         images
             .iter()
             .enumerate()
-            .map(|(i, b)| media.decode_image(b).with_context(|| format!("image {}", i + 1)))
+            .map(|(i, b)| media.decode_image(b.as_ref()).with_context(|| format!("image {}", i + 1)))
             .collect()
     }
     #[cfg(not(feature = "media"))]

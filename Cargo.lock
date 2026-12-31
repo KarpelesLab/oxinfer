@@ -655,6 +655,7 @@ dependencies = [
  "httpsd",
  "intl",
  "libc",
+ "memchr",
  "memmap2",
  "oxideav-aac",
  "oxideav-av1",

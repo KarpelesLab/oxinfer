@@ -161,7 +161,7 @@ web = ["dep:getrandom"]
 capi = []
 # The OpenAI-compatible server (`oxinfer serve`, `oxinfer::server`): request handling for every
 # model kind, and an HTTP(S) listener through httpsd (not on wasm).
-server = ["dep:httpsd", "dep:purecrypto", "purecrypto/kdf", "purecrypto/tls", "purecrypto/embedded-roots", "dep:libc", "dep:windows-sys"]
+server = ["dep:memchr", "dep:httpsd", "dep:purecrypto", "purecrypto/kdf", "purecrypto/tls", "purecrypto/embedded-roots", "dep:libc", "dep:windows-sys"]
 # Experimental, off by default and not in the release binaries: inference over fully homomorphic
 # encryption (docs/fhe.md). The `fhe` module (CKKS, the encrypted circuits, the prototype models);
 # with `server`, the `/v1/fhe` endpoints behind `oxinfer serve --fhe` and the `oxinfer fhe` client.
@@ -207,6 +207,7 @@ intl = { version = "0.6.4", default-features = false, features = ["full", "norma
 # CLIP tokenizer pre-tokenization (Unicode letter / number classes).
 regex = { version = "1.12", default-features = false, features = ["std", "unicode"] }
 regex-syntax = { version = "0.8", default-features = false, features = ["std", "unicode"] }
+memchr = { version = "2.8", optional = true }
 serde = { version = "1.0.229", features = ["derive"] }
 # preserve_order: tool schemas keep their key order (chat templates serialize them as given).
 # float_roundtrip: a number is parsed to the nearest float (the default can be one unit in the

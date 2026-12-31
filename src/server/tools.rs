@@ -12,13 +12,13 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 /// The request's fields as text and its input file, from either body format.
-struct Fields {
+struct Fields<'a> {
     text: Vec<(String, String)>,
-    file: Option<Part>,
+    file: Option<Part<'a>>,
 }
 
-impl Fields {
-    fn parse(req: &ApiRequest, file_key: &str) -> ApiResult<Self> {
+impl<'a> Fields<'a> {
+    fn parse(req: &'a ApiRequest, file_key: &str) -> ApiResult<Self> {
         if req.content_type.as_deref().is_some_and(|c| c.starts_with("multipart/")) {
             let parts = multipart(req.content_type.as_deref(), &req.body)?;
             let file = parts.iter().position(|p| p.name == file_key || p.name == "file");
@@ -28,12 +28,7 @@ impl Fields {
                     text.push((p.name.clone(), p.text()));
                 }
             }
-            let file = file.map(|i| Part {
-                name: parts[i].name.clone(),
-                filename: parts[i].filename.clone(),
-                content_type: parts[i].content_type.clone(),
-                data: parts[i].data.clone(),
-            });
+            let file = file.and_then(|i| parts.into_iter().nth(i));
             return Ok(Self { text, file });
         }
         let v: Value = serde_json::from_slice(&req.body).map_err(|e| ApiError::bad(format!("invalid JSON body: {e}")))?;
@@ -54,7 +49,7 @@ impl Fields {
                     name: k,
                     filename: None,
                     content_type: mime,
-                    data,
+                    data: data.into(),
                 });
             } else {
                 let t = match v {
