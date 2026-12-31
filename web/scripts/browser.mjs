@@ -4,7 +4,7 @@ import { gzipSync } from 'node:zlib';
 import { isolate } from '../src/lib/audio.js';
 import { cosine, documentLimit, embedAudio, validCount } from '../src/lib/embeddings.js';
 import { depthAt, inspect } from '../src/lib/vision.js';
-import { HttpImage } from '../src/lib/image.js';
+import { HttpImage, imageFeatures, validImageSeed } from '../src/lib/image.js';
 import { HttpChat, WasmChat } from '../src/lib/chat.js';
 import { loadFromFolder, loadModel } from '../src/lib/loader.js';
 import { cachedCheckpoints, catalogFamilies, catalogFit, catalogVersion } from '../src/lib/native.js';
@@ -167,6 +167,82 @@ for (const stop of [true, false]) {
   for (const [, body] of sent) {
     assert.equal(body.model, 'pano');
     assert.equal(body.world_mode, undefined);
+  }
+}
+// Capability rows come from the selected local model or a cluster member.
+// Older servers do not include them.
+{
+  assert.equal(imageFeatures({}).edit, true);
+  assert.equal(imageFeatures({ capabilities: ['text-to-image'] }).edit, false);
+  const v21 = imageFeatures({ capabilities: ['text-to-image', 'image-edit'] });
+  assert.ok(v21.edit && !v21.mask && !v21.strength && !v21.requiresImage);
+  assert.equal(imageFeatures({ capabilities: ['inpainting'] }).requiresMask, true);
+  assert.equal(imageFeatures({ world_mode: 'image' }).requiresMask, false);
+  assert.equal(imageFeatures({ world_mode: 'sky' }).requiresMask, true);
+  const layered = imageFeatures({ capabilities: ['layer-decomposition'] });
+  assert.ok(layered.layered && layered.requiresImage && !layered.mask);
+  const exact = '18446744073709551615';
+  assert.ok(validImageSeed(exact) && validImageSeed('0'));
+  for (const bad of ['18446744073709551616', '-1', '1.5', '1e3', '']) assert.equal(validImageSeed(bad), false);
+
+  const image = { url: 'data:image/png;base64,iVBORw0KGgo=' };
+  let events;
+  let request;
+  const session = new HttpImage({
+    async raw(path, init) {
+      request = { path, body: init.json || Object.fromEntries(init.body) };
+      return new Response(events.map((e) => 'data: ' + JSON.stringify(e) + '\n\n').join(''));
+    },
+  }, 'alias');
+  const original = globalThis.Image;
+  globalThis.Image = class {
+    set src(_) { this.naturalWidth = 64; this.naturalHeight = 32; this.onload(); }
+  };
+  try {
+    const complete = {
+      type: 'image_edit.completed', seed: Number(exact), seed_str: exact, node: 'worker', node_id: 'w1', b64_json: 'YQ==',
+      steps: 8, requested_steps: 10, step_unit: 'denoising', elapsed_seconds: 1.8, generation_seconds: 1.1,
+    };
+    events = [complete];
+    const edited = await session.generate({ image, prompt: 'update', seed: exact });
+    assert.equal(request.body.seed, exact);
+    assert.equal(edited.url, 'data:image/png;base64,YQ==');
+    assert.deepEqual([edited.seed, edited.node, edited.steps, edited.requestedSteps, edited.elapsed, edited.generation], [exact, 'worker', 8, 10, 1.8, 1.1]);
+    const options = { image, layers: 2, mask: image, strength: 1, width: 512, height: 512 };
+    const layer = { ...complete, layers: 2, layer_index: 0, layer_order: 'back_to_front', caption: 'test' };
+    events = [{ ...layer, layer_index: 1, b64_json: 'Yg==' }, layer];
+    const output = await session.generate(options);
+    assert.equal(request.path, 'v1/images/edits');
+    assert.equal(request.body.prompt, '');
+    assert.equal(request.body.layers, '2');
+    assert.equal(request.body.resolution, '640');
+    for (const key of ['mask', 'strength', 'size', 'n']) assert.equal(request.body[key], undefined);
+    assert.deepEqual(output.layers, ['data:image/png;base64,YQ==', 'data:image/png;base64,Yg==']);
+    assert.equal(output.caption, 'test');
+    events = [layer];
+    await assert.rejects(session.generate(options), /1 of 2 layers/);
+    events = [layer, layer];
+    await assert.rejects(session.generate(options), /sequence/);
+    events = [{ ...layer, layer_order: 'front_to_back' }];
+    await assert.rejects(session.generate(options), /sequence/);
+    events = [{ ...layer, layer_index: 2 }];
+    await assert.rejects(session.generate(options), /sequence/);
+    events = [layer, { type: 'error', error: { message: 'stopped' } }];
+    await assert.rejects(session.generate(options), /stopped/);
+    for (const layers of [0, 1.5, 9]) await assert.rejects(session.generate({ ...options, layers }), /1 to 8/);
+    events = [{ ...complete, seed: null, seed_str: null, step_unit: 'tiles' }];
+    const upscaled = await session.generate({ image, scale: 2, steps: 15, seed: exact, strength: 1, prompt: 'ignored' });
+    assert.equal(request.body.scale, '2');
+    assert.equal(request.body.prompt, '');
+    for (const key of ['steps', 'seed', 'strength']) assert.equal(request.body[key], undefined);
+    assert.equal(upscaled.seed, null);
+    // The user can cancel even while the browser is decoding a completed PNG.
+    const pending = session.generate({ prompt: 'test' });
+    session.stop();
+    await assert.rejects(pending, { name: 'AbortError' });
+  } finally {
+    if (original === undefined) delete globalThis.Image;
+    else globalThis.Image = original;
   }
 }
 // Keep input bytes and filenames intact. Depth statistics and previews

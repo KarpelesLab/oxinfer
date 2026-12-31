@@ -3,8 +3,8 @@
 //
 //   session.defaults() -> { size, steps, guidance, turbo, edit, native }
 //   session.generate({ prompt, negative, steps, guidance, seed, width, height, ancestral,
-//                      image, mask, strength, imageGuidance }, onStep(i, n))
-//     -> { width, height, rgb } or { width, height, url }
+//                      image, mask, strength, imageGuidance, layers, resolution }, onStep(i, n))
+//     -> { width, height, rgb } or { width, height, url, layers?, ...metadata }
 // image / mask: { width, height, rgb, url } as ImageStudio decodes them (url: a PNG data URL).
 
 import { readSse } from './api.js';
@@ -40,6 +40,37 @@ function imageSize(url) {
   });
 }
 
+// Unknown pipelines and older servers keep the generic input controls.
+// A configured panorama adapter has a stricter contract than its base.
+export function imageFeatures(model) {
+  const world = model?.world_mode;
+  const caps = model?.capabilities;
+  const known = Array.isArray(caps) && caps.length > 0;
+  const has = (key) => known && caps.includes(key);
+  const layered = has('layer-decomposition');
+  const upscale = has('upscaling');
+  const edit = world ? world !== 'text' : !known || layered || upscale || has('image-to-image') || has('image-edit') || has('inpainting');
+  const requiresImage = world ? world !== 'text' : edit && known && !has('text-to-image');
+  const mask = world ? world !== 'text' : !known || has('inpainting');
+  const requiresMask = world ? world === 'scene' || world === 'sky' : requiresImage && mask && !has('image-edit') && !has('image-to-image');
+  return { edit, requiresImage, mask, requiresMask, layered, upscale, strength: !known || has('image-to-image') };
+}
+
+export function validImageSeed(seed) {
+  return /^\d{1,20}$/.test(seed) && BigInt(seed) <= 18446744073709551615n;
+}
+
+// seed_str remains exact after JSON.parse even for seeds above 2^53.
+// An explicit null marks an operation that used no seed (upscaling).
+function details(item, fallbackSeed) {
+  const seed = item.seed_str ?? (item.seed === undefined ? fallbackSeed : Number.isSafeInteger(item.seed) ? String(item.seed) : null);
+  return {
+    seed, node: item.node, nodeId: item.node_id, steps: item.steps, stepUnit: item.step_unit,
+    requestedSteps: item.requested_steps, elapsed: item.elapsed_seconds, generation: item.generation_seconds,
+    caption: item.caption,
+  };
+}
+
 /// An image model of the native backend: /v1/images/generations, /v1/images/edits with an input.
 export class HttpImage {
   constructor(api, model) {
@@ -56,29 +87,35 @@ export class HttpImage {
   /// Streamed (`stream: true`): `onStep(i, n)` after each denoising step, `onStage(event)` while
   /// the request waits for the model or it loads.
   async generate(p, onStep, onStage) {
+    const layered = p.layers != null;
+    if (layered && (!p.image || !Number.isInteger(p.layers) || p.layers < 1 || p.layers > 8)) {
+      throw new Error('Choose an image and a layer count from 1 to 8.');
+    }
     this.ctl = new AbortController();
+    const { signal } = this.ctl;
     const opt = (k, v) => (v === null || v === undefined || v === '' || Number.isNaN(v) ? {} : { [k]: v });
-    const settings = {
+    const settings = p.scale ? { scale: p.scale } : {
       ...opt('negative_prompt', p.negative),
       ...opt('steps', p.steps),
       ...opt('guidance', p.guidance),
       ...opt('true_cfg_scale', p.trueCfg),
       ...opt('seed', p.seed),
-      ...(p.width && p.height ? { size: `${p.width}x${p.height}` } : {}),
+      ...(layered ? { layers: p.layers, resolution: p.resolution ?? 640 } : p.width && p.height ? { size: `${p.width}x${p.height}` } : {}),
     };
     let r;
     if (p.image) {
       const f = new FormData();
       f.append('model', this.model);
-      f.append('prompt', p.prompt);
+      f.append('prompt', p.scale ? '' : p.prompt || '');
       f.append('image', await pngBlob(p.image), 'image.png');
-      if (p.mask) f.append('mask', await pngBlob(p.mask), 'mask.png');
+      if (p.mask && !layered && !p.scale) f.append('mask', await pngBlob(p.mask), 'mask.png');
       f.append('response_format', 'b64_json');
       f.append('stream', 'true');
-      for (const [k, v] of Object.entries({ ...settings, ...opt('strength', p.strength) })) {
+      if (!layered && !p.scale) Object.assign(settings, opt('strength', p.strength));
+      for (const [k, v] of Object.entries(settings)) {
         f.append(k, String(v));
       }
-      r = await this.api.raw('v1/images/edits', { method: 'POST', body: f, signal: this.ctl.signal });
+      r = await this.api.raw('v1/images/edits', { method: 'POST', body: f, signal });
     } else {
       r = await this.api.raw('v1/images/generations', {
         method: 'POST',
@@ -90,10 +127,11 @@ export class HttpImage {
           response_format: 'b64_json',
           stream: true,
         },
-        signal: this.ctl.signal,
+        signal,
       });
     }
-    let b64 = null;
+    const count = p.layers ?? 1;
+    const images = new Map();
     let failure = null;
     await readSse(r, (event, data) => {
       if (event === 'comment') return;
@@ -107,17 +145,25 @@ export class HttpImage {
         if (v.stage === 'generating') onStep?.(v.step, v.steps);
         else onStage?.(v);
       } else if (v.type?.endsWith('.completed')) {
-        b64 = v.b64_json;
-        return false;
+        const index = layered ? v.layer_index : 0;
+        if (!v.b64_json || !Number.isInteger(index) || index < 0 || index >= count || images.has(index)
+          || (layered && (v.layers !== count || v.layer_order !== 'back_to_front'))) {
+          failure = 'Unexpected image or layer sequence from the server.';
+          return false;
+        }
+        images.set(index, v);
+        if (images.size === count) return false;
       } else if (v.type === 'error' || v.error) {
         failure = (v.error && v.error.message) || 'the model failed';
         return false;
       }
     });
     if (failure) throw new Error(failure);
-    const url = b64 ? `data:image/png;base64,${b64}` : null;
-    if (!url) throw new Error('the server returned no image');
-    return { ...(await imageSize(url)), url };
+    if (images.size !== count) throw new Error(layered ? `Received ${images.size} of ${count} layers.` : 'The server returned no image.');
+    const urls = Array.from({ length: count }, (_, i) => 'data:image/png;base64,' + images.get(i).b64_json);
+    const size = await imageSize(urls[0]);
+    signal.throwIfAborted();
+    return { ...size, ...details(images.get(0), p.seed), ...(layered ? { layers: urls } : { url: urls[0] }) };
   }
 
   stop() {
