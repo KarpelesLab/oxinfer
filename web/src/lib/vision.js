@@ -1,3 +1,5 @@
+import { decodeBase64 } from './binary.js';
+
 // Image and video tools on the native server. Each request sends the original
 // file, preserving EXIF, resolution and the video container's filename.
 export async function inspect(api, kind, model, file, options, signal) {
@@ -14,7 +16,7 @@ export async function inspect(api, kind, model, file, options, signal) {
   if (kind === 'depth' && data.depth) {
     // Replace the base64 with a single buffer shared by export and the
     // pixel readout. Samples are little-endian even on a big-endian host.
-    const raw = Uint8Array.fromBase64 ? Uint8Array.fromBase64(data.depth) : Uint8Array.from(atob(data.depth), (c) => c.charCodeAt(0));
+    const raw = decodeBase64(data.depth);
     if (raw.length !== data.width * data.height * 4) throw new Error('Incomplete depth map.');
     data.depth = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
   }

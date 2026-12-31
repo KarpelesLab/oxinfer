@@ -1,17 +1,33 @@
 <script setup>
 // Two native search tools share the same document input and score display.
 // Embeddings compare vectors. A reranker reads the query and each document together.
-import { computed, ref, watch } from 'vue';
-import { allModels, store } from '../lib/native.js';
+import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue';
+import { allModels, modelsOf, saveBlob, store } from '../lib/native.js';
+import { cosine, documentLimit, validCount } from '../lib/embeddings.js';
+import AudioEmbeddings from './AudioEmbeddings.vue';
 import ModelPicker from './ModelPicker.vue';
 
 const props = defineProps({ rerank: Boolean });
 const emit = defineEmits(['manage']);
-const kind = computed(() => (props.rerank ? 'rerank' : 'embedding'));
+const audio = ref(false);
+const kind = computed(() => audio.value ? 'audio_embedding' : props.rerank ? 'rerank' : 'embedding');
+const limit = documentLimit(props.rerank);
+const maxLength = ref('');
+const queryPrompt = ref('');
+const docPrompt = ref('');
+const include = ref([]);
 const instruction = ref('');
 const topN = ref('');
 
-const model = computed({ get: () => store.chosen[kind.value] || '', set: (v) => (store.chosen[kind.value] = v) });
+const model = computed({
+  get() {
+    const selected = store.chosen[kind.value];
+    if (!audio.value || selected) return selected || '';
+    // A user key can see an alias without the underlying repository.
+    return modelsOf(kind.value).find((m) => m.capabilities?.includes('embeddings') || /gigaam/i.test(m.source || m.id))?.id || '';
+  },
+  set(v) { store.chosen[kind.value] = v; },
+});
 const embeddingRank = computed(() => props.rerank && allModels().find((m) => m.id === model.value)?.kind === 'embedding');
 const weights = ref({ dense: 1, sparse: 0, colbert: 0 });
 const validWeights = computed(() => {
@@ -30,64 +46,73 @@ const docs = ref(
 );
 const promptName = ref('');
 const dimensions = ref('');
-const working = ref(false);
+const working = shallowRef(null);
 const error = ref('');
-const result = ref(null);
-watch(model, () => {
-  weights.value = { dense: 1, sparse: 0, colbert: 0 };
+const result = shallowRef(null);
+function reset() {
+  working.value?.abort();
+  working.value = null;
   result.value = null;
   error.value = '';
-});
-const texts = computed(() => docs.value.split('\n').map((s) => s.trim()).filter(Boolean));
-const validLimit = computed(() => topN.value === '' || (Number.isSafeInteger(topN.value) && topN.value > 0));
-const ready = computed(() => model.value && !working.value && query.value.trim() && texts.value.length
-  && (!props.rerank || (texts.value.length <= 128 && validLimit.value && (!embeddingRank.value || validWeights.value))));
-
-function cosine(a, b) {
-  let d = 0;
-  let na = 0;
-  let nb = 0;
-  for (let i = 0; i < a.length; i++) {
-    d += a[i] * b[i];
-    na += a[i] * a[i];
-    nb += b[i] * b[i];
-  }
-  return d / Math.sqrt(na * nb || 1);
 }
+watch([model, audio], () => {
+  weights.value = { dense: 1, sparse: 0, colbert: 0 };
+  include.value = [];
+  reset();
+});
+onBeforeUnmount(reset);
+const texts = computed(() => docs.value.split('\n').map((s) => s.trim()).filter(Boolean));
+const ready = computed(() => model.value && !working.value && query.value.trim() && texts.value.length && texts.value.length <= limit
+  && (!props.rerank || validCount(topN.value))
+  && (props.rerank && !embeddingRank.value ? validCount(maxLength.value) : validCount(dimensions.value))
+  && (!embeddingRank.value || validWeights.value));
 
 async function run() {
   if (!ready.value) return;
   const documents = texts.value;
-  const selected = model.value;
   const similarity = !props.rerank || embeddingRank.value;
   const hybrid = embeddingRank.value && (weights.value.sparse > 0 || weights.value.colbert > 0);
-  result.value = null;
-  error.value = '';
-  working.value = true;
+  reset();
+  working.value = new AbortController();
+  const { signal } = working.value;
   const t0 = performance.now();
   try {
     let response, ranked, dims;
+    const body = { model: model.value };
+    if (similarity && dimensions.value !== '') body.dimensions = dimensions.value;
     if (props.rerank) {
-      const body = { model: model.value, query: query.value.trim(), documents };
-      if (embeddingRank.value) body.weights = { ...weights.value };
-      else if (instruction.value.trim()) body.instruction = instruction.value.trim();
+      body.query = query.value.trim();
+      body.documents = documents;
+      if (embeddingRank.value) {
+        body.weights = { ...weights.value };
+        if (queryPrompt.value.trim()) body.query_prompt_name = queryPrompt.value.trim();
+        if (docPrompt.value.trim()) body.document_prompt_name = docPrompt.value.trim();
+      } else {
+        if (instruction.value.trim()) body.instruction = instruction.value.trim();
+        if (maxLength.value !== '') body.max_length = maxLength.value;
+      }
       if (topN.value !== '') body.top_n = topN.value;
-      response = await store.api.post('v1/rerank', body);
+      response = await store.api.post('v1/rerank', body, { signal });
       ranked = response.results.map(({ index, relevance_score }) => ({ index, text: documents[index], score: relevance_score }));
     } else {
-      const body = { model: model.value, input: [query.value.trim(), ...documents] };
+      body.input = [query.value.trim(), ...documents];
       if (promptName.value.trim()) body.prompt_name = promptName.value.trim();
-      if (dimensions.value) body.dimensions = Number(dimensions.value);
-      response = await store.api.post('v1/embeddings', body);
-      const vecs = response.data.sort((a, b) => a.index - b.index).map((d) => d.embedding);
+      if (include.value.length) body.include = [...include.value];
+      response = await store.api.post('v1/embeddings', body, { signal });
+      const vecs = [...response.data].sort((a, b) => a.index - b.index).map((d) => d.embedding);
       dims = vecs[0].length;
       ranked = documents.map((text, index) => ({ index, text, score: cosine(vecs[0], vecs[index + 1]) })).sort((a, b) => b.score - a.score);
     }
-    if (model.value === selected) result.value = { ranked, dims, similarity, hybrid, count: documents.length, secs: (performance.now() - t0) / 1e3, tokens: response.usage?.total_tokens };
+    if (!signal.aborted) result.value = { response, ranked, dims, similarity, hybrid, count: documents.length, secs: (performance.now() - t0) / 1e3, tokens: response.usage?.total_tokens };
   } catch (e) {
-    if (model.value === selected) error.value = e.message;
+    if (!signal.aborted) error.value = e.message;
+  } finally {
+    if (!signal.aborted) working.value = null;
   }
-  working.value = false;
+}
+
+function save() {
+  saveBlob(new Blob([JSON.stringify(result.value.response)], { type: 'application/json' }), props.rerank ? 'ranking.json' : 'embeddings.json');
 }
 
 const lo = computed(() => Math.min(0, ...(result.value?.ranked.map((r) => r.score) || [0])));
@@ -97,8 +122,12 @@ const hi = computed(() => Math.max(1, ...(result.value?.ranked.map((r) => r.scor
 <template>
   <main class="layout">
     <aside class="side">
-      <ModelPicker v-model="model" :kind="kind" :title="rerank ? 'Reranker' : 'Embedding model'" @manage="emit('manage')" />
-      <section aria-labelledby="emb-set-h">
+      <div v-if="!rerank" class="modes" role="group" aria-label="Embed">
+        <button type="button" :aria-pressed="!audio" @click="audio = false">Text</button>
+        <button type="button" :aria-pressed="audio" @click="audio = true">Audio</button>
+      </div>
+      <ModelPicker :key="kind" v-model="model" :kind="kind" :title="audio ? 'GigaAM transcription model' : rerank ? 'Reranker' : 'Embedding model'" @manage="emit('manage')" />
+      <section v-if="!audio" aria-labelledby="emb-set-h">
         <h2 id="emb-set-h">Settings</h2>
         <template v-if="rerank">
           <template v-if="embeddingRank">
@@ -109,25 +138,46 @@ const hi = computed(() => Math.max(1, ...(result.value?.ranked.map((r) => r.scor
             <label class="inline">ColBERT <input v-model="weights.colbert" class="num" type="number" min="0" step="any" /></label>
             <p v-if="!validWeights" class="error" role="alert">Use nonnegative weights with at least one above zero.</p>
             <p v-else class="hint">Set a weight to zero to skip that score.</p>
+            <label class="block">Query prompt name
+              <input v-model="queryPrompt" class="field" type="text" placeholder="auto" spellcheck="false" />
+            </label>
+            <label class="block">Document prompt name
+              <input v-model="docPrompt" class="field" type="text" placeholder="auto" spellcheck="false" />
+            </label>
           </template>
-          <label v-else class="block">Instruction
-            <textarea v-model="instruction" class="field" rows="3" placeholder="Find passages that answer the query"></textarea>
-          </label>
+          <template v-else>
+            <label class="block">Instruction
+              <textarea v-model="instruction" class="field" rows="3" placeholder="Find passages that answer the query"></textarea>
+            </label>
+            <label class="inline">Tokens per pair <input v-model="maxLength" class="num" type="number" min="1" placeholder="auto" /></label>
+            <p v-if="!validCount(maxLength)" class="error" role="alert">Use a positive whole number.</p>
+            <p v-else class="hint">Pairs above the limit fail the request.</p>
+          </template>
           <label class="inline">Top results <input v-model="topN" class="num" type="number" min="1" placeholder="all" /></label>
-          <p v-if="!validLimit" class="error" role="alert">Use a positive whole number.</p>
+          <p v-if="!validCount(topN)" class="error" role="alert">Use a positive whole number.</p>
           <p v-else class="hint">Every document is scored. Leave the limit blank to show them all.</p>
         </template>
         <template v-else>
           <label class="block">Prompt name
             <input v-model="promptName" class="field" type="text" placeholder="query, document, … (if the model has them)" spellcheck="false" />
           </label>
+          <details class="more">
+            <summary>Extra outputs for BGE-M3</summary>
+            <label class="inline"><input v-model="include" type="checkbox" value="sparse" /> Sparse weights</label>
+            <label class="inline"><input v-model="include" type="checkbox" value="colbert" /> ColBERT vectors</label>
+            <p class="hint">Included in the JSON download. Similarity here uses dense vectors. ColBERT adds a vector per token and can produce large files.</p>
+          </details>
+        </template>
+        <template v-if="!rerank || embeddingRank">
           <label class="inline">Dimensions <input v-model="dimensions" class="num" type="number" min="1" placeholder="all" /></label>
-          <p class="hint">Fewer dimensions for Matryoshka models (nomic, Qwen3-Embedding, …).</p>
+          <p v-if="!validCount(dimensions)" class="error" role="alert">Use a positive whole number.</p>
+          <p v-else class="hint">Fewer dimensions for Matryoshka models (nomic, Qwen3-Embedding, …).</p>
         </template>
       </section>
     </aside>
 
-    <section class="pane" :aria-label="rerank ? 'Reranking' : 'Embeddings'">
+    <AudioEmbeddings v-if="audio" :model="model" />
+    <section v-else class="pane" :aria-label="rerank ? 'Reranking' : 'Embeddings'">
       <div class="stack">
         <h2>{{ rerank ? 'Rerank documents' : 'Search' }}</h2>
         <label class="block">Query <input v-model="query" class="field wide" type="text" @keydown.enter.prevent="run" /></label>
@@ -138,8 +188,9 @@ const hi = computed(() => Math.max(1, ...(result.value?.ranked.map((r) => r.scor
           <button type="button" class="primary" :disabled="!ready" @click="run">
             {{ rerank ? (working ? 'Scoring…' : 'Rank by relevance') : (working ? 'Embedding…' : 'Rank by similarity') }}
           </button>
+          <button v-if="working" type="button" class="link" @click="reset">Cancel</button>
         </div>
-        <p v-if="rerank && texts.length > 128" class="error" role="alert">Enter up to 128 documents. You have {{ texts.length }}.</p>
+        <p v-if="texts.length > limit" class="error" role="alert">Enter up to {{ limit }} documents. You have {{ texts.length }}.</p>
         <p v-if="!model" class="hint">{{ rerank ? 'Choose a reranker or a text embedding model.' : 'Set up an embedding model first, such as BAAI/bge-small-en-v1.5.' }}</p>
         <p v-if="error" class="error" role="alert">{{ error }}</p>
 
@@ -150,6 +201,7 @@ const hi = computed(() => Math.max(1, ...(result.value?.ranked.map((r) => r.scor
             <template v-else>{{ result.dims }} dimensions, {{ result.count + 1 }} texts</template>{{ result.tokens ? `, ${result.tokens} tokens` : '' }}
             in {{ result.secs.toFixed(2) }} s. {{ result.hybrid ? 'Weighted relevance scores can exceed 1.' : result.similarity ? 'Cosine similarity to the query.' : 'Scores range from 0 to 1.' }}
           </p>
+          <button type="button" class="link" @click="save">{{ rerank ? 'Save ranking JSON' : 'Save embeddings JSON' }}</button>
           <ol class="plain ranked">
             <li v-for="r in result.ranked" :key="r.index">
               <span class="score">{{ r.score.toFixed(3) }}</span>
@@ -164,6 +216,7 @@ const hi = computed(() => Math.max(1, ...(result.value?.ranked.map((r) => r.scor
 </template>
 
 <style scoped>
+.modes { margin-bottom: 1rem; }
 .wide {
   max-width: 68ch;
 }

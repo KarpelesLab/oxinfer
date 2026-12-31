@@ -1,6 +1,7 @@
 // Headless model loader and tool cancellation checks. Only browser I/O and the engines are fakes.
 import assert from 'node:assert/strict';
 import { gzipSync } from 'node:zlib';
+import { cosine, documentLimit, embedAudio, validCount } from '../src/lib/embeddings.js';
 import { depthAt, inspect } from '../src/lib/vision.js';
 import { HttpImage } from '../src/lib/image.js';
 import { HttpChat, WasmChat } from '../src/lib/chat.js';
@@ -204,4 +205,38 @@ for (const stop of [true, false]) {
     else assert.equal(await video.text(), 'blob');
   }
 }
-console.log('Browser loader, chat and vision checks passed');
+assert.equal(documentLimit(true), 128);
+assert.equal(documentLimit(false), 2047);
+for (const n of ['', 1, 8192]) assert.equal(validCount(n), true);
+for (const n of [0, -1, 1.1, Infinity, NaN]) assert.equal(validCount(n), false);
+
+{
+  const inputs = [new File(['a'], 'first.WAV'), new File(['b'], 'second.flac')];
+  const { signal } = new AbortController();
+  const api = {
+    async post(path, body, init) {
+      assert.equal(path, 'v1/embeddings');
+      assert.equal(init.signal, signal);
+      assert.equal(body.model, 'giga');
+      assert.equal(body.encoding_format, 'base64');
+      assert.deepEqual(body.input, [
+        { type: 'input_audio', input_audio: { data: 'YQ==', format: 'wav' } },
+        { type: 'input_audio', input_audio: { data: 'Yg==', format: 'flac' } },
+      ]);
+      const bytes = Buffer.alloc(body.pooling === 'mean' ? 8 : 16);
+      bytes.writeFloatLE(3.125);
+      if (body.pooling === 'none') bytes.writeFloatLE(-2.5, 12);
+      return { data: [1, 0].map((index) => ({ index, embedding: bytes.toString('base64'), frames: 2, frame_secs: 0.04 })) };
+    },
+  };
+  const [one, two] = await embedAudio(api, 'giga', inputs, 'mean', signal);
+  assert.equal(one.rows, 1);
+  assert.equal(one.name, 'first.WAV');
+  assert.deepEqual(one.vector(0), [3.125, 0]);
+  assert.equal(cosine(one.vector(0), two.vector(0)), 1);
+  const [frames] = await embedAudio(api, 'giga', inputs, 'none', signal);
+  assert.equal(frames.rows, 2);
+  assert.deepEqual(frames.vector(1), [0, -2.5]);
+  await assert.rejects(embedAudio(api, 'giga', inputs, 'none', AbortSignal.abort()), /abort/i);
+}
+console.log('Browser loader, chat, vision and embedding checks passed');
