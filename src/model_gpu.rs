@@ -664,15 +664,28 @@ impl<'a> Model<'a> {
 
     /// Also queried when choosing host residency, before the stream is attached.
     pub(crate) fn can_copy_stream(&self) -> bool {
+        self.cuda_stream_plans(false)
+    }
+
+    /// A streamed Glimmer batch can use the independent device copies
+    /// or enter each mapped unit once for the whole batch on CUDA.
+    /// The latter keeps the streamer's budget and releases each unit
+    /// only after all rows have finished with its weights.
+    fn can_batch_weights(&self) -> bool {
+        self.stream.is_none() || self.cuda_stream_plans(true)
+    }
+
+    fn cuda_stream_plans(&self, allow_units: bool) -> bool {
         #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
         {
             self.cfg.glimmer
                 && self.layers.iter().all(|l| l.moe.is_none())
-                && !crate::cuda::integrated()
+                && (!crate::cuda::integrated() || (allow_units && crate::cuda::stream_units()))
                 && crate::gpu::active().is_some_and(|be| be.name().starts_with("cuda"))
         }
         #[cfg(not(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))))]
         {
+            let _ = allow_units;
             false
         }
     }
@@ -680,7 +693,7 @@ impl<'a> Model<'a> {
     /// The prefill chunk to use instead of `chunk`: passes on the GPU prefill plan take chunks of
     /// the plan's size when given GPU-sized ones (1024 and up).
     pub fn prefill_chunk(&self, chunk: usize) -> usize {
-        let plan = (self.stream.is_none() || self.stream_copies())
+        let plan = self.can_batch_weights()
             && chunk >= 1024
             && !self.cfg.bidirectional()
             && self.gpu_decode_on()
@@ -819,7 +832,7 @@ impl<'a> Model<'a> {
     /// `[t, cap.len(), hidden]`.
     pub(super) fn gpu_prefill(&self, sess: &mut Session, tokens: &[u32], cap: &[usize], captured: &mut Vec<f32>) -> Option<Vec<f32>> {
         let t = tokens.len();
-        if sess.iv.active() || !sess.capture.is_empty() || (self.stream.is_some() && !self.stream_copies()) || self.cfg.bidirectional() {
+        if sess.iv.active() || !sess.capture.is_empty() || !self.can_batch_weights() || self.cfg.bidirectional() {
             return None;
         }
         // A model too large for the card: the host's layers, then the device's (`gpu_hybrid`).
@@ -1480,7 +1493,7 @@ impl Model<'_> {
         let b = tokens.len();
         if b > 8
             || !self.gpu_decode_on()
-            || (self.stream.is_some() && !self.stream_copies())
+            || !self.can_batch_weights()
             || crate::gpu::decode::check()
             || self.cfg.bidirectional()
             || sess.iter().any(|s| s.iv.active() || !s.capture.is_empty())

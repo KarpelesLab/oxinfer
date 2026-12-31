@@ -1,5 +1,6 @@
 //! A mapped Glimmer NVFP4 checkpoint with no resident host weights. The
-//! final three layers must be uploaded once and stay in device memory.
+//! final three layers stay on a discrete card. Where CUDA reads mapped
+//! units directly, all six layers and the head stream once per batch.
 //! A new test process isolates the device backend and forced split.
 
 #![cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
@@ -13,7 +14,7 @@ use oxinfer::safetensors::ModelFiles;
 use oxinfer::{gpu, stream};
 
 #[test]
-fn only_host_layers_stream_after_loading_the_device_layers() {
+fn glimmer_streams_each_host_layer_once_per_batch() {
     // SAFETY: first thing in this process's only test.
     unsafe {
         std::env::set_var("OXINFER_GPU_SPLIT", "3");
@@ -23,9 +24,11 @@ fn only_host_layers_stream_after_loading_the_device_layers() {
     let Ok(Some(be)) = gpu::init(&oxinfer::platform::detect(), pref) else {
         return;
     };
-    if be.prefers_mapped_weights() || be.steps_bound_by_reads() {
+    let mapped = oxinfer::cuda::stream_units();
+    if !mapped && (be.prefers_mapped_weights() || be.steps_bound_by_reads()) {
         return;
     }
+    let reads = if mapped { 7 } else { 3 };
     gpu::set_kv_half(Some(false));
     let root = oxinfer::testdir::path("glimmer-stream-cuda");
     let dir = root.join("mapped");
@@ -50,7 +53,7 @@ fn only_host_layers_stream_after_loading_the_device_layers() {
             let before = gpu::device_passes();
             let mut logits = TextLm::forward(&model, &mut session, &ids[..72]);
             if device {
-                assert_eq!(model.device_layers(), Some(3..6));
+                assert_eq!(model.device_layers(), (!mapped).then_some(3..6));
                 assert!(gpu::device_passes() > before, "prompt ran on host");
             }
             for &token in &ids[72..] {
@@ -58,7 +61,7 @@ fn only_host_layers_stream_after_loading_the_device_layers() {
                 let runs = gpu::device_passes();
                 logits.extend(TextLm::forward(&model, &mut session, &[token]));
                 if device {
-                    assert_eq!(reader.stats().units - before.units, 3);
+                    assert_eq!(reader.stats().units - before.units, reads);
                     assert!(gpu::device_passes() > runs, "decode ran on host");
                 }
             }
@@ -74,7 +77,7 @@ fn only_host_layers_stream_after_loading_the_device_layers() {
             "logits {worst} apart at scale {scale}"
         );
         // Warm the plans with unequal positions, then require a single
-        // device pass and a single read of each CPU layer per batch.
+        // device pass and a single read of each streamed unit per batch.
         let mut solo: Vec<_> = [1, 4, 8, 15, 23, 37, 48, 72]
             .into_iter()
             .map(|n| {
@@ -90,7 +93,7 @@ fn only_host_layers_stream_after_loading_the_device_layers() {
             let before = reader.stats();
             let runs = gpu::device_passes().unwrap();
             let got = model.forward_batch(&mut rows, tokens);
-            assert_eq!(reader.stats().units - before.units, 3, "{width} sessions");
+            assert_eq!(reader.stats().units - before.units, reads, "{width} sessions");
             assert_eq!(gpu::device_passes().unwrap() - runs, 1);
             assert_eq!(got.len(), width);
             for (i, &token) in tokens.iter().enumerate() {

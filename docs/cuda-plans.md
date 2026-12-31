@@ -467,3 +467,42 @@ had eight slots with uniformly sampled expert IDs.
 These timings isolate the grouping kernel. Qwen4's 7102 hidden rows,
 chunk-end logits, forced steps and the three prompt traces above
 matched the earlier build.
+
+## Mapped Glimmer weights on GB10
+
+On a unified-memory CUDA device that can read the host's mapped pages,
+Glimmer can now enter each streamed unit once for a complete prompt
+chunk or a group of up to eight sessions. The streamer can release
+the unit after the GPU finishes with it. This also works when only
+some layers are resident. A discrete card keeps its separate copies.
+
+The mapped copy takes about 17.4 GB in addition to the NVFP4 release.
+This timing uses a warm file cache to isolate repeated passes over
+each layer. Storage bandwidth also matters when evicting after every
+use. See [mapped NVFP4](muse-glimmer.md#mapped-nvfp4).
+
+```sh
+target/ci/oxinfer --device cpu --model "$GLIMMER" --save-quantized glimmer-mapped
+OXINFER_STREAM_KEEP=1 target/ci/examples/glimmer_check --rows glimmer-mapped 10 4,8 137 --stream
+```
+
+For prompt timing, `Model::forward_hidden` processed synthetic
+prompts on fresh sessions with `set_kv_half(true)`. Each result is
+the median of three passes after one warmup. With
+`OXINFER_CUDA_STREAM_UNITS=0`, the first declined plan can change
+the automatic KV format of later sessions, so both runs fixed it
+at FP16. Each run reproduced its hidden rows on every repeat.
+
+| Prompt tokens | Stream units disabled (tokens/s) | CUDA prompt plan (tokens/s) |
+|---:|---:|---:|
+| 137 | 29.1 | 541.3 |
+| 512 | 108.3 | 954.6 |
+
+The host fallback and CUDA plan can round differently. To isolate
+the effect of streaming, a separate comparison ran CUDA with all
+weights held in memory and with streamer residency limits of zero
+and 8 GiB. Groups of 2, 4, 7, 8, 9 and 13 sessions took prompts of
+`137 + i` tokens followed by five forced steps. All 6061 hidden
+rows and 43,440,320 logits matched byte for byte at both limits.
+The tiny checkpoint test also compares against the CPU, with
+eviction enabled and no resident host layers.
