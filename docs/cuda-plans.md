@@ -543,3 +543,22 @@ and 8 GiB. Groups of 2, 4, 7, 8, 9 and 13 sessions took prompts of
 rows and 43,440,320 logits matched byte for byte at both limits.
 The tiny checkpoint test also compares against the CPU, with
 eviction enabled and no resident host layers.
+
+## Float routers in decode plans
+
+For aligned routers on GB10 a block loads inputs 256 columns at a
+time while computing the previous tile. Each warp reuses four rows
+of weights over 16 tokens for prompts of at least 64 tokens. Smaller
+passes use two rows and eight tokens. Each score keeps the one-token
+kernel's dot products over groups of eight and the same reduction order.
+
+On Qwen4-35B-A3B UD-Q4_K_M, Nsight Systems measured mean kernel
+times of 218 to 82 μs at 512 tokens and 886 to 279 μs at 2048.
+The two profiles used the prompt benchmark above with two and three
+timed passes respectively. End-to-end prompt rates varied more than
+the gain. At 2048 tokens two runs in opposite orders gave 2601 and
+2633 tokens/s before, 2580 and 2695 after.
+
+The 7102 prompt hidden rows and three greedy traces above matched.
+Across batches of 2 through 9, 13 and 16 sessions the 730 tokens
+after 137-token corpus prompts also had identical logits to solo steps.

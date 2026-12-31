@@ -354,6 +354,84 @@ extern "C" __global__ void dmvk_f32_t(DW w, DW w2, const float* x, unsigned int 
     dmvk<4>(w, w2, x + t0 * xs, xs, y + t0 * ys, ys, n_out, n_in, mode, gate + t0 * gs, gs, min(8u, t - (unsigned int)t0));
 }
 
+#if __CUDA_ARCH__ == 1210
+// GB10 float routers. A warp computes NR scores for each of NT tokens.
+// Keep the same groups of eight and the same order of sums as dmv<4>.
+// The small step uses four warps per block, the long prompt eight.
+template <int NR, int NT, int BW>
+__device__ __forceinline__ void droute(const float* w, const float* x, unsigned xs, float* y, unsigned ys,
+                                        unsigned no, unsigned ni, unsigned t) {
+    __shared__ float4 tile[2][NT][2][32];
+    unsigned lane = threadIdx.x & 31;
+    unsigned row = (blockIdx.x * (BW / 32) + (threadIdx.x >> 5)) * NR;
+    unsigned t0 = blockIdx.y * NT, nt = min((unsigned)NT, t - t0);
+    x += (size_t)t0 * xs;
+    y += (size_t)t0 * ys;
+    float a[NT * NR] = {};
+    auto stage = [&](unsigned i) {
+#pragma unroll
+        for (unsigned j = threadIdx.x; j < NT * 64; j += BW) {
+            // Separate the two halves of a chunk so a warp can read
+            // them consecutively. XOR the second half by four float4s
+            // so eight lanes writing the tile use all 32 banks.
+            unsigned tok = j / 64, col = j % 64, half = col & 1;
+            unsigned addr = (unsigned)__cvta_generic_to_shared(&tile[i & 1][tok][half][(col / 2) ^ (half * 4)]);
+            const float* src = x + (size_t)min(tok, nt - 1) * xs + i * 256 + col * 4;
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" :: "r"(addr), "l"(src) : "memory");
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    stage(0);
+#pragma unroll 1
+    for (unsigned i = 0; i < ni / 256; i++) {
+        WC<4> wc[NR];
+#pragma unroll
+        for (int r = 0; r < NR; r++) {
+            const float4* src = (const float4*)(w + (size_t)min(row + r, no - 1) * ni + i * 256 + lane * 8);
+            wc[r].a = src[0];
+            wc[r].b = src[1];
+        }
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        // The next copy can reuse the tile all warps are done reading.
+        __syncthreads();
+        if (i + 1 < ni / 256) stage(i + 1);
+#pragma unroll
+        for (int j = 0; j < NT; j++) {
+            float4 u = tile[i & 1][j][0][lane], v = tile[i & 1][j][1][lane ^ 4];
+            float q[8] = {u.x, u.y, u.z, u.w, v.x, v.y, v.z, v.w};
+#pragma unroll
+            for (int r = 0; r < NR; r++) a[j * NR + r] = __fadd_rn(a[j * NR + r], wc[r].dot(q));
+        }
+    }
+    // Reduce up to 32 scores together. Exchange the half the
+    // partner needs, keeping warp_sum's XOR order for each score.
+#pragma unroll
+    for (int base = 0; base < NT * NR; base += 32) {
+        float* z = a + base;
+#pragma unroll
+        for (int d = 16; d; d >>= 1) {
+#pragma unroll
+            for (int j = 0; j < d; j++) {
+                float u = z[j], v = NT * NR > d ? z[j + d] : u;
+                float send = (lane & d) ? u : v;
+                float keep = (lane & d) ? v : u;
+                z[j] = keep + __shfl_xor_sync(0xffffffffu, send, d);
+            }
+        }
+        unsigned tok = (base + lane) / NR, r = row + lane % NR;
+        if (tok < nt && r < no) y[(size_t)tok * ys + r] = z[0];
+    }
+}
+extern "C" __global__ void __launch_bounds__(256, 2) droute16(const float* w, const float* x, unsigned xs, float* y, unsigned ys,
+                                                              unsigned no, unsigned ni, unsigned t) {
+    droute<4, 16, 256>(w, x, xs, y, ys, no, ni, t);
+}
+extern "C" __global__ void __launch_bounds__(128, 4) droute8(const float* w, const float* x, unsigned xs, float* y, unsigned ys,
+                                                             unsigned no, unsigned ni, unsigned t) {
+    droute<2, 8, 128>(w, x, xs, y, ys, no, ni, t);
+}
+#endif
+
 #else
 // The Q4 formats over up to TM tokens (`dmvk<TM>_q4`, `dmvk<TM>_q4a`; `dmvk`'s blocks of 8
 // warps of 4 rows and its tiles of 1024 values of every token). A lane takes one block of 32

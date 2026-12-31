@@ -377,6 +377,85 @@ struct QselP {
 
 type F = *mut c_void;
 
+/// Aligned f32 routers on GB10. The usual single- and multi-token
+/// kernels also handle other input widths and unaligned rows.
+struct RouterTiles {
+    short: F,
+    long: F,
+}
+
+impl RouterTiles {
+    fn get(be: &CudaBackend) -> Option<Self> {
+        if !be.integrated || be.sm != (12, 1) {
+            return None;
+        }
+        Some(Self {
+            short: be.func("droute8")?,
+            long: be.func("droute16")?,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch(&self, be: &CudaBackend, w: u64, x: P, y: P, no: u32, ni: u32, t: u32) -> Option<bool> {
+        if no < 64 || ni == 0 || !ni.is_multiple_of(256) || !(w | x.a | x.ts).is_multiple_of(16) {
+            return None;
+        }
+        let (f, cols, rows, threads) = if t >= 64 {
+            (self.long, 32, 16, 256)
+        } else {
+            (self.short, 8, 8, 128)
+        };
+        let (xa, ya, xs, ys) = (x.a, y.a, (x.ts / 4) as u32, (y.ts / 4) as u32);
+        Some(be.launch(
+            f,
+            (no.div_ceil(cols), t.div_ceil(rows)),
+            threads,
+            &mut args![w, xa, xs, ya, ys, no, ni, t],
+        ))
+    }
+}
+
+#[test]
+fn gb10_router_tiles_match_single_steps() {
+    let Some(be) = super::tests::backend() else { return };
+    if !be.integrated || be.sm != (12, 1) {
+        return;
+    }
+    let tiles = RouterTiles::get(&be).unwrap();
+    let reference = be.func("dmv_f32_t").unwrap();
+    let (ni, no) = (2048u32, 257u32);
+    let (xs, ys) = (ni + 4, no + 2);
+    let weights: Vec<f32> = (0..ni * no).map(|i| ((i * 73 + i / 41) % 311) as f32 / 73.0 - 1.5).collect();
+    let input: Vec<f32> = (0..xs * 83).map(|i| ((i * 17 + i / 23) % 181) as f32 / 37.0 - 2.2).collect();
+    let init = vec![42f32; (ys * 83) as usize];
+    let upload = |v: &[f32]| be.upload_bytes(v.as_ptr().cast(), std::mem::size_of_val(v)).unwrap();
+    let (q, xa, ya) = (upload(&weights), upload(&input), upload(&init));
+    let x = P { a: xa, ts: xs as u64 * 4 };
+    let y = P { a: ya, ts: ys as u64 * 4 };
+    let w = Dw { q, ..Dw::default() };
+    assert!(tiles.launch(&be, q, x, y, no, ni - 8, 2).is_none());
+    assert!(tiles.launch(&be, q, P { a: xa + 4, ..x }, y, no, ni, 2).is_none());
+    for t in [2u32, 7, 8, 9, 63, 64, 65, 83] {
+        assert!(be.htod(ya, &init));
+        assert!(be.launch(
+            reference,
+            (no.div_ceil(MV_ROWS * MV_NR), t),
+            32 * MV_ROWS,
+            &mut args![w, w, xa, ya, no, ni, 0u32, 0u64, xs, ys, 0u32],
+        ));
+        let mut want = init.clone();
+        assert!(be.dtoh(&mut want, ya));
+        assert!(be.htod(ya, &init));
+        assert_eq!(tiles.launch(&be, q, x, y, no, ni, t), Some(true));
+        let mut got = init.clone();
+        assert!(be.dtoh(&mut got, ya));
+        assert!(want.iter().zip(got).all(|(a, b)| a.to_bits() == b.to_bits()), "{t} tokens");
+    }
+    for addr in [q, xa, ya] {
+        super::mem_free(&be.cu, addr);
+    }
+}
+
 /// A grid interleaving 64 output rows at a time across sessions
 /// must keep every token's bits, including the raw projections for LoRA.
 #[test]
@@ -1379,6 +1458,7 @@ pub(super) struct CudaPlan<'b> {
     /// Bytes at `part`.
     part_bytes: usize,
     copy_rows: F,
+    router: Option<RouterTiles>,
     ops: Vec<COp>,
     head_from: usize,
     /// (address, floats per row, token stride in floats).
@@ -6482,6 +6562,7 @@ impl CudaBackend {
             part: arena + scratch as u64,
             part_bytes,
             copy_rows: self.func("dcopy_rows")?,
+            router: if mt { RouterTiles::get(self) } else { None },
             ops,
             head_from,
             input: (at(g.input), if g.n_input == 0 { g.n_hidden } else { g.n_input }, tsz[g.input.buf]),
@@ -9473,6 +9554,26 @@ impl CudaPlan<'_> {
             && let Some(&pc) = self.pieces.get(&self.cur_op.get())
         {
             return t >= gx_min() && self.launch_moe(op, t, Some(pc)).unwrap_or(false);
+        }
+        // Only router matvecs have ft without fk. Use the same tiles
+        // in a prompt, a speculative step and a batch of sessions.
+        if t > 1
+            && let COp::Mv {
+                fk: None,
+                ft,
+                w,
+                x,
+                y,
+                n_out,
+                n_in,
+                mode: 0,
+                ..
+            } = *op
+            && !ft.is_null()
+            && let Some(tiles) = &self.router
+            && let Some(ok) = tiles.launch(be, w.q, x, y, n_out, n_in, t as u32)
+        {
+            return ok;
         }
         // (A fast multi-token plan: the GEMMs of the formats that take them and the ops without
         // state or cache; the others token by token below, the recurrent ones keeping their
