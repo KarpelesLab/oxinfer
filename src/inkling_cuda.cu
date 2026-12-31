@@ -4554,7 +4554,9 @@ __device__ __forceinline__ void mvxsq_body(const W* tab, const u8* aq, const flo
 // Qwen4's three-plane down projection. Each half warp takes one
 // 512-column row of one expert, and a block covers all eight slots.
 // Grid y selects the session, grid z the strip of output rows.
-extern "C" __global__ void __launch_bounds__(256)
+// On GB10, target five resident blocks so the compiler can use
+// 48 registers per thread for the three planes and unpacked weights.
+extern "C" __global__ void __launch_bounds__(256, 5)
     mvxsqpt(const W* tab, const u8* aq, const float2* ad, float* y, u32 h, u32 inter, u32 k, u32 add, const float* sel,
              u32 ys, u32 ss, u32 sub, u32 np, u64 qs, u64 ds) {
 #ifdef HAS_13

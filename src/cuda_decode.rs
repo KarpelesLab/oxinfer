@@ -511,13 +511,15 @@ fn gb10_expert_down_matches_rows() {
                 assert!(be.dtoh(&mut y, out));
                 y
             };
-            let reference = run(k.mvxsqp, (h / 2, 1, n));
-            for strip in [h / 2, 32] {
-                let tiled = run(k.mvxsqpt, (strip, n, h / 2 / strip));
-                assert!(
-                    reference.iter().zip(tiled).all(|(x, y)| x.to_bits() == y.to_bits()),
-                    "{kind} add {add} strip {strip}"
-                );
+            for rows in [1, 8, 9, n] {
+                let reference = run(k.mvxsqp, (h / 2, 1, rows));
+                for strip in [h / 2, 32] {
+                    let tiled = run(k.mvxsqpt, (strip, rows, h / 2 / strip));
+                    assert!(
+                        reference.iter().zip(tiled).all(|(x, y)| x.to_bits() == y.to_bits()),
+                        "{kind} add {add} rows {rows} strip {strip}"
+                    );
+                }
             }
         }
         super::mem_free(&be.cu, tab);

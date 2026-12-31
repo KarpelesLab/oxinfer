@@ -655,6 +655,23 @@ On Qwen4 the 1118 corpus tokens and 256 tokens starting at position
 7102 hidden rows, chunk logits, 12 forced steps and 48 greedy steps
 with top 20 log probabilities after 160, 512 and 2100 prompt tokens.
 
+On GB10 the compiler can use 48 registers per thread when targeting
+five resident blocks of 256 threads. For 2,000 launches per profile,
+mean kernel times at one, eight and 16 sessions changed as follows.
+Each pair comes from two rounds in opposite orders.
+
+| Sessions | Original, μs | Five blocks per SM, μs |
+|---:|---:|---:|
+| 1 | 35.35 / 35.80 | 33.84 / 33.56 |
+| 8 | 176.83 / 175.80 | 167.97 / 168.52 |
+| 16 | 293.35 / 294.00 | 278.19 / 278.73 |
+
+The full 96-step rates stayed within the variation between controls.
+At 16 sessions the original runs gave 236.7 / 246.1 tokens/s and
+the new ones 240.9 / 243.4. The Qwen4 prompt and greedy traces
+matched again. All 2,652 tokens after 137-token corpus prompts and
+273 starting at position 2,046 matched solo logits.
+
 ## Short groups of routed experts
 
 On GB10 the grouped prompt GEMM for Q4_K, Q5_K, Q6_K and IQ4_XS
