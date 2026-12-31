@@ -3069,6 +3069,7 @@ impl Engine {
             m if crate::unlimited_svg::is_model_type(m) => Family::UnlimitedSvg,
             "ricursive" => Family::Ripple,
             "raon1_nano" => Family::Raon,
+            crate::neutrino::MODEL_TYPE => bail!("{}", crate::neutrino::STATUS),
             other => bail!("unsupported model_type {other}"),
         };
         if family == Family::Llama && !chat::Llama3Chat::matches_model(&dir) {

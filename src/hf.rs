@@ -142,6 +142,9 @@ pub fn resolve_for(spec: &str, cache_dir: Option<&Path>, mmproj: &crate::pixtral
     if let Some(model) = crate::gguf::local_model(p)? {
         return Ok(model);
     }
+    if crate::neutrino::is_repo(spec) || crate::neutrino::is_file(p) {
+        bail!("{}", crate::neutrino::STATUS);
+    }
     if spec.eq_ignore_ascii_case("qwen-image-3.5") {
         bail!("{QWEN_IMAGE_35}");
     }
@@ -845,6 +848,9 @@ type Planned<'a, T> = dyn Fn(&str, &Path, &Listing, Vec<String>) -> Result<T> + 
 /// Runs `f(repository, its cache folder, its listing, names)` on the files a [`resolve`] of
 /// `spec` would fetch (see [`plan`]); as [`with_listing`], it may run `f` twice.
 fn with_planned<T>(spec: &str, cache_dir: Option<&Path>, f: &Planned<T>) -> Result<T> {
+    if crate::neutrino::is_repo(spec) {
+        bail!("{}", crate::neutrino::STATUS);
+    }
     if Path::new(spec).exists() {
         bail!("{spec}: a local path, nothing to fetch");
     }
@@ -1809,6 +1815,9 @@ const EXTRA_FOLDERS: &[&str] = &[
 
 /// The files a fetch of the repository takes (besides the small ones `meta` reads).
 fn repo_files(repo: &str, list: &Listing, meta: &mut Meta, dir: Option<&Path>) -> Result<Vec<String>> {
+    if crate::neutrino::is_repo(repo) {
+        bail!("{}", crate::neutrino::STATUS);
+    }
     // The panorama auxiliaries have no transformers tokenizer.json. CLIPSeg
     // needs both original BPE files and MoGe reads a single PyTorch archive.
     let required: &[&str] = if repo.eq_ignore_ascii_case(crate::hunyuan_world::segment::REPO) {

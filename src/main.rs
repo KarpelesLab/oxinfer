@@ -3176,6 +3176,7 @@ fn run(mut args: Args) -> Result<()> {
         m if oxinfer::unlimited_ocr::is_model_type(m) || oxinfer::unlimited_svg::is_model_type(m) => unlimited_ocr_cli::run(&args),
         "ricursive" => generate(args, run_ripple),
         "raon1_nano" => generate(args, run_raon),
+        oxinfer::neutrino::MODEL_TYPE => bail!("{}", oxinfer::neutrino::STATUS),
         other => bail!("unsupported model_type {other}"),
     }
 }

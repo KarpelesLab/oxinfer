@@ -98,6 +98,8 @@ pub enum Format {
     GgufLow,
     /// Atomic Chat's prequantized MAGI-2. No calibrated text kernel.
     W3A8,
+    /// Platform-specific .weights served by Fermion. No native kernel.
+    Fermion,
 }
 
 impl Format {
@@ -127,6 +129,7 @@ impl Format {
             Format::GgufQ4 => "gguf-q4_0",
             Format::GgufLow => "gguf-q2_k",
             Format::W3A8 => "w3a8",
+            Format::Fermion => "fermion",
         }
     }
     /// The GGUF block type timed for this format.
@@ -145,7 +148,7 @@ impl Format {
             Format::Bf16 => 4,
             Format::Q8 | Format::GgufQ8 => 3,
             Format::Q4 | Format::GgufQ4K | Format::GgufQ4 => 2,
-            Format::GgufLow | Format::W3A8 => 1,
+            Format::GgufLow | Format::W3A8 | Format::Fermion => 1,
         }
     }
 }
@@ -865,6 +868,11 @@ pub const CATALOG: &[Model] = &[
         .speed(26.3, 43)
         .moe()
         .note("supported, untested; a base model: it continues a text, there is no chat template"),
+    Model::new(crate::neutrino::REPO, Kind::Chat, 26.4, 4.842, &[Text, Thinking, Tools])
+        .family("Neutrino-2")
+        .fixed(Format::Fermion, "Fermion .weights")
+        .moe()
+        .note("Looped Inkling-2 Mini derivative. Uses a separate local Fermion runtime. 4.84 GB on Apple silicon or 4.80 GB on NVIDIA plus an optional 0.13 GB draft. Fermion Community License 1.1. Powered by Neutrino, Fermion Research."),
     // Inkling-2 Mini: the loop runs layers 6..18 three times (48 layer applications per token,
     // which is what `speed` counts; bytes per token from the loader on each file).
     Model::new(
@@ -2279,7 +2287,7 @@ fn cache_folder(repo: &str) -> String {
 impl Row {
     fn new(m: &'static Model, hw: &Hardware) -> Row {
         let dir = hw.cache_dir.join(cache_folder(m.repo));
-        let on_disk = if !dir.is_dir() {
+        let on_disk = if m.repo == crate::neutrino::REPO || !dir.is_dir() {
             false
         } else if m.repo == crate::qwen_image::omni::REPO {
             crate::qwen_image::omni::ready(&dir)
@@ -3992,6 +4000,20 @@ mod tests {
         let table = render(&h, &rows, false);
         assert!(table.contains(repo) && table.contains("catalog only"));
         assert!(cpu_tok_s(&decode_of(repo, None, m.download_gb), &h.cpu_rates).is_none());
+    }
+
+    #[test]
+    fn neutrino_has_no_native_profile_or_download() {
+        let h = hw(128.0, Some((GpuKind::Cuda, "GB10", 128.0)), 250.0);
+        let m = lookup(crate::neutrino::REPO).unwrap();
+        let row = Row::new(m, &h);
+        assert_eq!(row.variants.len(), 1);
+        assert_eq!(row.variants[0].format, Format::Fermion);
+        assert_eq!(row.variants[0].runs, Runs::CatalogOnly);
+        assert!(!row.variants[0].recommended);
+        assert!(!row.on_disk);
+        assert!(cpu_tok_s(&decode_of(m.repo, None, m.download_gb), &h.cpu_rates).is_none());
+        assert_eq!(family_name(m), "Neutrino-2");
     }
 
     #[test]

@@ -1142,7 +1142,7 @@ fn status(api: &Api, w: &WebState) -> Value {
 /// The public part of a catalog record. No hardware or registry lookup.
 pub(super) fn catalog_kind(m: &crate::advisor::Model) -> Option<&'static str> {
     use crate::advisor::{Cap, Kind};
-    if m.repo == crate::longcat_avatar::AVATAR_REPO || crate::magi2::is_repo(m.repo) {
+    if m.repo == crate::longcat_avatar::AVATAR_REPO || crate::magi2::is_repo(m.repo) || m.repo == crate::neutrino::REPO {
         return None;
     }
     Some(match m.kind {
@@ -1186,7 +1186,7 @@ pub(super) fn catalog(api: &Arc<Api>, w: &WebState) -> Value {
             let base = crate::ltx::fetch_repo(base);
             let e = entries.iter().find(|e| e.repo.as_deref() == Some(base));
             let cached = e.is_some_and(|e| {
-                if quant.is_some() || file.is_some() || crate::model_cache::mixed_repo(base) {
+                if quant.is_some() || file.is_some() || crate::model_cache::mixed_repo(base) || base == crate::neutrino::REPO {
                     row.on_disk
                 } else {
                     e.usable

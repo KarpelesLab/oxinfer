@@ -151,6 +151,7 @@ pub mod mpnet;
 pub mod nemotron;
 pub mod nemotron_asr;
 pub mod nemotron_image;
+pub mod neutrino;
 pub mod nomic_bert;
 pub mod ocria;
 pub mod omnigen2;
