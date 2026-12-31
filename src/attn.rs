@@ -483,7 +483,7 @@ pub(crate) unsafe fn score_key_tile(q: &[*const f32], hd: usize, kt: *const f32,
 
 /// The whole groups of 16 keys of [`score_rows`] with AVX-512, in the same bits; returns the
 /// keys done (the rest is the caller's). Two keys share a register (8 lanes each, every lane the
-/// multiply then add of [`dot`] in the same order), two heads at a time; the 8 lane sums of 16
+/// multiply then add of [`dot`] in the same order), up to three heads at a time; the 8 lane sums of 16
 /// keys are then transposed so that adding the lanes in order (`dot`'s `iter().sum()`) runs on
 /// 16 keys at once and the scores are stored whole, where the 8-lane kernel ([`dots`]) sums each
 /// key's lanes one by one. Heads of a multiple of 8 only (0 otherwise).
@@ -506,18 +506,64 @@ unsafe fn score_rows_avx512<'k, T: KvElem>(
     }
     assert!(q.iter().all(|r| r.len() == hd) && out.len() >= q.len() * len);
     let chunks = hd / 8;
-    // SAFETY: AVX-512F is enabled; the key rows are checked to be `hd` long, the query rows and
-    // `out` above.
+    // Three queries use 24 accumulators. A smaller final group
+    // needs only eight or sixteen. Keep the group size fixed in
+    // the inner loop so the accumulators stay in registers.
+    #[inline(always)]
+    unsafe fn group<T: KvElem, const R: usize>(
+        q: &[&[f32]],
+        kp: &[*const T; 16],
+        chunks: usize,
+        scale: Option<f32>,
+        out: *mut f32,
+        len: usize,
+    ) {
+        // SAFETY: the caller checked all R query rows, the sixteen
+        // key rows and the output columns at this offset.
+        unsafe {
+            let mut acc = [[_mm512_setzero_ps(); 8]; R];
+            for i in 0..chunks {
+                let mut qv = [_mm512_setzero_ps(); R];
+                for g in 0..R {
+                    let x = _mm512_castps256_ps512(_mm256_loadu_ps(q[g].as_ptr().add(8 * i)));
+                    qv[g] = _mm512_shuffle_f32x4::<0x44>(x, x);
+                }
+                // Two keys per register. Reuse both halves across
+                // the group before loading the next pair of keys.
+                for p in 0..8 {
+                    let lo = T::ld8(kp[2 * p].add(8 * i));
+                    let hi = T::ld8(kp[2 * p + 1].add(8 * i));
+                    let key = _mm512_castpd_ps(_mm512_insertf64x4::<1>(
+                        _mm512_castpd256_pd512(_mm256_castps_pd(lo)),
+                        _mm256_castps_pd(hi),
+                    ));
+                    for g in 0..R {
+                        acc[g][p] = _mm512_add_ps(acc[g][p], _mm512_mul_ps(qv[g], key));
+                    }
+                }
+            }
+            for (g, row) in acc.iter().enumerate() {
+                // Transpose the sixteen keys by eight dot lanes,
+                // then add those lanes in the same order as dot.
+                let mut words = [_mm512_setzero_si512(); 8];
+                for i in 0..8 {
+                    words[i] = _mm512_castps_si512(row[i]);
+                }
+                let lanes = crate::kernels::simd::transpose16x8(words);
+                let mut s = _mm512_castsi512_ps(lanes[0]);
+                for &v in &lanes[1..] {
+                    s = _mm512_add_ps(s, _mm512_castsi512_ps(v));
+                }
+                if let Some(f) = scale {
+                    s = _mm512_mul_ps(s, _mm512_set1_ps(f));
+                }
+                _mm512_storeu_ps(out.add(g * len), s);
+            }
+        }
+    }
+    // SAFETY: AVX-512F enabled. The query rows and output have been
+    // checked above, each group of sixteen keys below.
     unsafe {
-        // Lane permutations of the transposition (see below).
-        let i1 = _mm512_setr_epi32(0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27);
-        let i2 = _mm512_setr_epi32(0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29);
-        let i3 = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
-        let (i1b, i2b, i3b) = (
-            _mm512_add_epi32(i1, _mm512_set1_epi32(4)),
-            _mm512_add_epi32(i2, _mm512_set1_epi32(2)),
-            _mm512_add_epi32(i3, _mm512_set1_epi32(1)),
-        );
         let mut jj = 0;
         while jj + 16 <= len {
             let kp: [*const T; 16] = std::array::from_fn(|i| {
@@ -527,60 +573,23 @@ unsafe fn score_rows_avx512<'k, T: KvElem>(
             });
             let mut h = 0;
             while h < q.len() {
-                let r = (q.len() - h).min(2);
-                // acc[g][p]: lanes of keys 2p (low half) and 2p + 1 (high half), head h + g.
-                let mut acc = [[_mm512_setzero_ps(); 8]; 2];
-                for i in 0..chunks {
-                    let kk: [__m512; 8] = std::array::from_fn(|p| {
-                        let (a, b) = (T::ld8(kp[2 * p].add(8 * i)), T::ld8(kp[2 * p + 1].add(8 * i)));
-                        _mm512_castpd_ps(_mm512_insertf64x4::<1>(
-                            _mm512_castpd256_pd512(_mm256_castps_pd(a)),
-                            _mm256_castps_pd(b),
-                        ))
-                    });
-                    for g in 0..r {
-                        let q8 = _mm512_castps256_ps512(_mm256_loadu_ps(q[h + g].as_ptr().add(8 * i)));
-                        let qv = _mm512_shuffle_f32x4::<0b01_00_01_00>(q8, q8);
-                        for p in 0..8 {
-                            acc[g][p] = _mm512_add_ps(acc[g][p], _mm512_mul_ps(qv, kk[p]));
-                        }
+                let rows = &q[h..];
+                let dst = out.as_mut_ptr().add(h * len + jj);
+                match rows.len() {
+                    1 => {
+                        group::<T, 1>(rows, &kp, chunks, scale, dst, len);
+                        h += 1;
+                    }
+                    // Prefer two pairs to three heads and one tail.
+                    2 | 4 => {
+                        group::<T, 2>(rows, &kp, chunks, scale, dst, len);
+                        h += 2;
+                    }
+                    _ => {
+                        group::<T, 3>(rows, &kp, chunks, scale, dst, len);
+                        h += 3;
                     }
                 }
-                for (g, a) in acc.iter().enumerate().take(r) {
-                    // [key][lane] (16 x 8, two keys a register) to [lane][key] in three rounds of
-                    // two-register permutations: lanes 0-3 / 4-7 of 4 keys, then 0-1 / 2-3 / ...
-                    // of 8 keys, then single lanes of all 16.
-                    let mut b = [_mm512_setzero_ps(); 8];
-                    for m in 0..4 {
-                        b[2 * m] = _mm512_permutex2var_ps(a[2 * m], i1, a[2 * m + 1]);
-                        b[2 * m + 1] = _mm512_permutex2var_ps(a[2 * m], i1b, a[2 * m + 1]);
-                    }
-                    let c = [
-                        _mm512_permutex2var_ps(b[0], i2, b[2]),
-                        _mm512_permutex2var_ps(b[0], i2b, b[2]),
-                        _mm512_permutex2var_ps(b[1], i2, b[3]),
-                        _mm512_permutex2var_ps(b[1], i2b, b[3]),
-                        _mm512_permutex2var_ps(b[4], i2, b[6]),
-                        _mm512_permutex2var_ps(b[4], i2b, b[6]),
-                        _mm512_permutex2var_ps(b[5], i2, b[7]),
-                        _mm512_permutex2var_ps(b[5], i2b, b[7]),
-                    ];
-                    // Lane l of the 16 keys is c[l / 2] (low keys) and c[4 + l / 2] (high), the
-                    // even or odd lanes; the sum in lane order, as `dot`.
-                    let lane = |l: usize| {
-                        let idx = if l.is_multiple_of(2) { i3 } else { i3b };
-                        _mm512_permutex2var_ps(c[l / 2], idx, c[4 + l / 2])
-                    };
-                    let mut s = lane(0);
-                    for l in 1..8 {
-                        s = _mm512_add_ps(s, lane(l));
-                    }
-                    if let Some(f) = scale {
-                        s = _mm512_mul_ps(s, _mm512_set1_ps(f));
-                    }
-                    _mm512_storeu_ps(out.as_mut_ptr().add((h + g) * len + jj), s);
-                }
-                h += r;
             }
             jj += 16;
         }
@@ -793,6 +802,15 @@ pub(crate) fn attend_shared<'v, T: KvElem>(
     // kilobyte or more.)
     let nmax = ns.iter().copied().max().unwrap_or(0);
     let kc = nmax.div_ceil(3 * threads).max(SCORE_CHUNK);
+    // With AVX-512 each full 16-key chunk uses score_rows_avx512.
+    // A partial chunk at the end of every task would leave the
+    // narrower kernel a large share of the keys on short sequences.
+    #[cfg(target_arch = "x86_64")]
+    let kc = if crate::kernels::simd::avx512() {
+        kc.next_multiple_of(SCORE_CHUNK)
+    } else {
+        kc
+    };
     pool::run(nmax.div_ceil(kc), &|ti| {
         let (b0, b1) = (ti * kc, ((ti + 1) * kc).min(nmax));
         let mut buf = [0f32; 64 * SCORE_CHUNK];
@@ -875,8 +893,13 @@ pub(crate) fn attend_shared<'v, T: KvElem>(
         let mut h = h0;
         while h < h1 {
             let r = (h1 - h).min(4);
-            let ws: Vec<&[f32]> = (h..h + r).map(|hh| &w[hh * n..(hh + 1) * n]).collect();
-            let ds: Vec<*mut f32> = (h..h + r).map(dst).collect();
+            let mut ws = [&[][..]; 4];
+            let mut ds = [std::ptr::null_mut(); 4];
+            for i in 0..r {
+                let hh = h + i;
+                ws[i] = &w[hh * n..(hh + 1) * n];
+                ds[i] = dst(hh);
+            }
             // SAFETY: `rows` hold value rows at least `vw >= c1` wide; `ds` point to `c1 - c0`
             // writable floats each.
             unsafe {
