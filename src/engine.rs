@@ -7424,7 +7424,7 @@ pub const COMPAT_TOKENIZER_DIR: &str = "tokenizer-compat";
 /// vocabulary.
 pub fn load_tokenizer(model: &Path) -> Result<Tokenizer> {
     if crate::gguf::is_gguf(model) {
-        return crate::gguf::header(model)?.tokenizer();
+        return crate::gguf::load_tokenizer(model);
     }
     let mut path = model.join("tokenizer.json");
     // Qwen4: a tiktoken vocabulary and Python tokenizer code at the top, the conventional

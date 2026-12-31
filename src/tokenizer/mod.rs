@@ -45,6 +45,7 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::{Arc, Weak};
 
 /// A token added on top of the model vocabulary (special tokens, chat markers, ...).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -587,7 +588,7 @@ enum Seg {
 /// A tokenizer loaded from a `tokenizer.json`.
 #[derive(Clone)]
 pub struct Tokenizer {
-    model: Model,
+    model: Arc<Model>,
     normalizer: Option<Normalizer>,
     pre_tokenizer: Option<PreTokenizer>,
     post_processor: Option<PostProcessor>,
@@ -684,12 +685,50 @@ impl BpeSpec<'_> {
     }
 
     pub fn build(self) -> Result<Tokenizer> {
+        self.build_with_settings().map(|(tok, _)| tok)
+    }
+
+    fn build_with_settings(self) -> Result<(Tokenizer, Value)> {
         let f = FileJson::deserialize(&self.settings).context("tokenizer.json")?;
-        Tokenizer::from_parts(f, |m| Model::from_bpe(m, self.vocab, self.merges))
+        let tok = Tokenizer::from_parts(f, |m| Model::from_bpe(m, self.vocab, self.merges))?;
+        Ok((tok, self.settings))
+    }
+}
+
+/// Share only a live tokenizer's read-only vocabulary and merge table.
+/// The settings rebuild the smaller per-tokenizer matchers and options.
+pub(crate) struct CachedBpe {
+    settings: Value,
+    model: Weak<Model>,
+}
+
+impl CachedBpe {
+    pub(crate) fn live(&self) -> bool {
+        self.model.strong_count() > 0
+    }
+
+    pub(crate) fn load<'a>(slot: &mut Option<Self>, spec: impl FnOnce() -> Result<BpeSpec<'a>>) -> Result<Tokenizer> {
+        if let Some(entry) = slot
+            && let Some(model) = entry.model.upgrade()
+        {
+            let f = FileJson::deserialize(&entry.settings).context("tokenizer.json")?;
+            return Tokenizer::from_parts(f, |_| Ok(model));
+        }
+        let (tok, settings) = spec()?.build_with_settings()?;
+        *slot = Some(Self {
+            model: Arc::downgrade(&tok.model),
+            settings,
+        });
+        Ok(tok)
     }
 }
 
 impl Tokenizer {
+    #[cfg(test)]
+    pub(crate) fn shares_model(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.model, &other.model)
+    }
+
     /// Loads a `tokenizer.json` file.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Tokenizer> {
         let path = path.as_ref();
@@ -702,8 +741,8 @@ impl Tokenizer {
         Self::from_parts(f, Model::from_json)
     }
 
-    fn from_parts<'a>(f: FileJson<'a>, make_model: impl FnOnce(ModelJson<'a>) -> Result<Model>) -> Result<Tokenizer> {
-        let model = make_model(f.model)?;
+    fn from_parts<'a, M: Into<Arc<Model>>>(f: FileJson<'a>, make_model: impl FnOnce(ModelJson<'a>) -> Result<M>) -> Result<Tokenizer> {
+        let model = make_model(f.model)?.into();
         let some = |v: Option<Value>| v.filter(|v| !v.is_null());
         let normalizer = some(f.normalizer).map(|v| Normalizer::from_json(&v)).transpose()?;
         let pre_tokenizer = some(f.pre_tokenizer).map(|v| PreTokenizer::from_json(&v)).transpose()?;

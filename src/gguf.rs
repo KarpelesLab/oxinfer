@@ -22,7 +22,7 @@
 //! llama3 frequency scaling is not in the metadata: the converter stores the resulting divisor of
 //! each frequency as the `rope_freqs.weight` tensor (loaded as `rope_freqs`).
 
-use crate::tokenizer::{BpeMerges, BpeSpec};
+use crate::tokenizer::{BpeMerges, BpeSpec, CachedBpe};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value as Json, json};
 use std::collections::BTreeMap;
@@ -31,7 +31,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 /// A metadata value.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Value {
     U(u64),
@@ -427,7 +427,13 @@ impl HeaderStamp {
 struct CachedHeader {
     path: std::path::PathBuf,
     stamp: HeaderStamp,
-    value: Arc<Header>,
+    loaded: LoadedHeader,
+}
+
+#[derive(Clone)]
+struct LoadedHeader {
+    header: Arc<Header>,
+    bpe: Arc<Mutex<Option<CachedBpe>>>,
 }
 
 // A checkpoint and its sidecars can use several headers during a load.
@@ -437,24 +443,53 @@ const RECENT_HEADERS: usize = 4;
 /// [`read_header`], shared by the config, tokenizer, template and EOS
 /// lookups. Keep only recent files and recheck the opened file on reuse.
 pub fn header(path: &Path) -> Result<Arc<Header>> {
-    static CACHE: Mutex<Vec<CachedHeader>> = Mutex::new(Vec::new());
-    cached_header(path, &CACHE)
+    Ok(cached_header(path, &HEADERS)?.header)
 }
 
-fn cached_header(path: &Path, cache: &Mutex<Vec<CachedHeader>>) -> Result<Arc<Header>> {
+static HEADERS: Mutex<Vec<CachedHeader>> = Mutex::new(Vec::new());
+
+/// Keep concurrent loads of one file from building a vocabulary more than
+/// once. Only files with identical tokenizers can share a slot.
+pub(crate) fn load_tokenizer(path: &Path) -> Result<crate::tokenizer::Tokenizer> {
+    cached_header(path, &HEADERS)?.tokenizer()
+}
+
+impl LoadedHeader {
+    fn tokenizer(&self) -> Result<crate::tokenizer::Tokenizer> {
+        let mut bpe = self.bpe.lock().unwrap();
+        CachedBpe::load(&mut bpe, || self.header.bpe_spec()).map_err(|e| anyhow::anyhow!("GGUF tokenizer: {e}"))
+    }
+}
+
+fn cached_header(path: &Path, cache: &Mutex<Vec<CachedHeader>>) -> Result<LoadedHeader> {
     let file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
     let meta = file.metadata()?;
-    let read = || read_open_header(path, file, meta.len() as usize).map(Arc::new);
+    let read = || {
+        read_open_header(path, file, meta.len() as usize).map(|h| LoadedHeader {
+            header: Arc::new(h),
+            bpe: Arc::default(),
+        })
+    };
     let Some(stamp) = HeaderStamp::new(&meta) else { return read() };
     let find = |entries: &mut [CachedHeader]| {
         let i = entries.iter().position(|e| e.path == path && e.stamp == stamp)?;
         entries[i..].rotate_left(1);
-        Some(entries.last()?.value.clone())
+        Some(entries.last()?.loaded.clone())
     };
     if let Some(h) = find(&mut cache.lock().unwrap()) {
         return Ok(h);
     }
-    let value = read()?;
+    let mut loaded = read()?;
+    // Different quants can have the exact same tokenizer. Compare the
+    // complete tokenizer metadata outside the lock, and only against live
+    // vocabularies. We never infer equivalence from the filename.
+    let candidates: Vec<_> = cache.lock().unwrap().iter().rev().map(|e| e.loaded.clone()).collect();
+    for h in candidates {
+        if h.bpe.try_lock().is_ok_and(|s| s.as_ref().is_some_and(CachedBpe::live)) && loaded.header.same_tokenizer(&h.header) {
+            loaded.bpe = h.bpe;
+            break;
+        }
+    }
     let mut entries = cache.lock().unwrap();
     // Another load may have finished reading the same file.
     if let Some(h) = find(&mut entries) {
@@ -468,11 +503,11 @@ fn cached_header(path: &Path, cache: &Mutex<Vec<CachedHeader>>) -> Result<Arc<He
     entries.push(CachedHeader {
         path: path.to_path_buf(),
         stamp,
-        value: value.clone(),
+        loaded: loaded.clone(),
     });
     drop(entries);
     drop(evicted); // releasing all the vocabulary strings can take time
-    Ok(value)
+    Ok(loaded)
 }
 
 impl Header {
@@ -1240,6 +1275,13 @@ impl Header {
     /// A Hugging Face `tokenizer.json` equivalent to the GGUF vocabulary (byte-level BPE).
     pub fn tokenizer_json(&self) -> Result<Json> {
         Ok(self.bpe_spec()?.into_json())
+    }
+
+    fn same_tokenizer(&self, other: &Header) -> bool {
+        fn fields(h: &Header) -> impl Iterator<Item = (&String, &Value)> {
+            h.meta.iter().filter(|(name, _)| name.starts_with("tokenizer."))
+        }
+        self.arch() == other.arch() && fields(self).eq(fields(other))
     }
 
     fn bpe_spec(&self) -> Result<BpeSpec<'_>> {
@@ -2629,6 +2671,48 @@ mod tests {
     }
 
     #[test]
+    fn cached_vocabularies_are_shared_only_while_live_and_matching() {
+        use crate::deepseek4::tiny::{Meta, gguf_bytes};
+        let dir = crate::testdir::TestDir::new("gguf-bpe");
+        let cache = Mutex::new(Vec::new());
+        let load = |name: &'static str, order: [&str; 2]| {
+            let path = dir.path().join(name);
+            let meta = [
+                ("general.architecture", Meta::Str("qwen4exp")),
+                ("general.name", Meta::Str(name)),
+                ("tokenizer.ggml.model", Meta::Str("gpt2")),
+                ("tokenizer.ggml.pre", Meta::Str("qwen4")),
+                (
+                    "tokenizer.ggml.tokens",
+                    Meta::Strs(["a", "b", "c", "ab", "bc"].map(str::to_owned).to_vec()),
+                ),
+                ("tokenizer.ggml.merges", Meta::Strs(order.map(str::to_owned).to_vec())),
+            ];
+            std::fs::write(&path, gguf_bytes(&meta, &[])).unwrap();
+            cached_header(&path, &cache).unwrap()
+        };
+        let first = load("first.gguf", ["a b", "b c"]);
+        let mut one = first.tokenizer().unwrap();
+        let alias = cached_header(&dir.path().join("first.gguf"), &cache).unwrap().tokenizer().unwrap();
+        let other = load("another.gguf", ["a b", "b c"]).tokenizer().unwrap();
+        let changed = load("changed.gguf", ["b c", "a b"]).tokenizer().unwrap();
+        assert!(one.shares_model(&alias));
+        assert!(one.shares_model(&other));
+        assert!(!one.shares_model(&changed));
+        one.set_id_limit(Some(1));
+        one.add_special_tokens_at(&[("<only_here>", 5)]).unwrap();
+        assert!(one.encode("abc", false).is_err());
+        assert_eq!(other.token_to_id("<only_here>"), None);
+        assert_eq!(alias.encode("abc", false).unwrap().get_ids(), &[3, 2]);
+        assert_eq!(changed.encode("abc", false).unwrap().get_ids(), &[0, 4]);
+        drop((one, alias, other));
+        assert!(!first.bpe.lock().unwrap().as_ref().unwrap().live());
+        let fresh = first.tokenizer().unwrap();
+        assert_eq!(fresh.encode("abc", false).unwrap().get_ids(), &[3, 2]);
+        assert!(fresh.shares_model(&first.tokenizer().unwrap()));
+    }
+
+    #[test]
     fn cached_headers_are_recent_and_track_the_file_at_the_path() {
         let cache = Mutex::new(Vec::new());
         let dir = crate::testdir::path("gguf-recent");
@@ -2644,7 +2728,7 @@ mod tests {
             put_str(&mut bytes, arch);
             std::fs::write(path(n), bytes).unwrap();
         };
-        let load = |n| cached_header(&path(n), &cache).unwrap();
+        let load = |n| cached_header(&path(n), &cache).unwrap().header;
         for i in 0..=RECENT_HEADERS {
             write(i, "qwen3");
         }
