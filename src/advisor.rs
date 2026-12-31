@@ -3891,6 +3891,8 @@ mod tests {
         for m in models {
             *picks.entry(m["family"].as_str().unwrap()).or_default() += usize::from(m["family_pick"] == true);
         }
+        // An external-only family must have zero native recommendations.
+        assert_eq!(picks.remove("neutrino-2"), Some(0));
         assert!(picks.values().all(|&n| n == 1), "{picks:?}");
         // The two Llama GGUFs both decode on the card: the more precise one.
         assert_eq!(get("bartowski/Llama-3.2-1B-Instruct-GGUF:Q8_0")["family_pick"], true);
