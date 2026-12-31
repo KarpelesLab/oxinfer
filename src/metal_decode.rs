@@ -386,6 +386,24 @@ fn mvk_rows_m3(fmt: MvFmt, n_out: usize, long: bool, ks: usize, tt: usize, pair:
         // / 65.3 (77.3 / 76.6); 6656 x 4096 42.5 / 57.6 (65.5 / 63.2).)
         (MvFmt::Q4, true) if ks == 4 && tt <= 3 && !few => (if tt == 2 { 1 } else { 2 }, Packed),
         (MvFmt::Q4, false) if ks == 4 && tt <= 3 && !few => (2, if tt == 3 && !long { OneP } else { Packed }),
+        // Qwen4 GSQ-RCO. Keep the unscaled quants as halves. On the M3 Ultra
+        // at 8 tokens the 2048 x 4096 projections take 70 us for IQ4_XS on
+        // one row and 72 us for Q5_K on four (148 on one float row).
+        (MvFmt::Gguf(IQ4_XS | Q5_K), false) if ks == 4 && !long && (MVK_M3_ROWS[1]..MVK_M3_ROWS[2]).contains(&n_out) => match fmt {
+            MvFmt::Gguf(IQ4_XS) => (1, OneH),
+            _ if tt <= 4 => (1, Half),
+            _ => (4, OneH),
+        },
+        // Two rows in sweeps of four tokens keep the decoded chunks in
+        // registers (8192 x 2048 at 8 tokens, 99 us against 109 on one row).
+        (MvFmt::Gguf(IQ4_XS), false) if ks == 4 && !long && !tall && n_out >= MVK_M3_ROWS[2] => {
+            if tt <= 4 {
+                (1, Half)
+            } else {
+                (2, Sweeps)
+            }
+        }
+        (MvFmt::Gguf(Q5_K), false) if ks == 2 && !long && tall && tt >= 3 => (2, Half),
         (MvFmt::Gguf(Q6_K), false) if ks == 4 && !few => match (long, tt) {
             (false, _) if narrow => (4, OneH),
             (false, 2) => (1, OneF),
@@ -2443,18 +2461,18 @@ impl MetalBackend {
         let top = mvk_class(tokens);
         for (i, &tt) in MVK_CLASSES.iter().enumerate() {
             let tt = if i <= top { tt } else { MVK_CLASSES[top] };
-            // Qwen4's 4096 and 8192 output projections have 64 Q8_0 blocks a row.
-            // Groups 2 and 3 of the one-token kernel add only zeros, so dropping
-            // them preserves its reduction. On an M3 Ultra this cuts the 8-row
-            // 8192 x 2048 matvec from 138 to 95 us. Keep the LM head's own split.
-            let ks = if ks == 4
-                && n_in == 2048
-                && (4096..MVK_TALL).contains(&n_out)
-                && !pair
-                && (2..=8).contains(&tt)
-                && fmt == MvFmt::Gguf(GgmlType::Q8_0)
-                && crate::metal::gpu_class() == crate::metal::GpuClass::M3
-            {
+            // Qwen4's 2048-wide rows have 64 chunks. Groups 2 and 3 of
+            // the one-token kernel add only zeros, so dropping them preserves
+            // its reduction. On an M3 Ultra at 8 tokens the Q8_0 8192 x 2048
+            // matvec falls from 138 to 95 us and the Q5_K 248320 x 2048 head
+            // from 3388 to 2249 us on two half rows (at 2 tokens keep four
+            // groups and one float row, 749 us against 1019).
+            let two = match fmt {
+                MvFmt::Gguf(GgmlType::Q8_0) => (4096..MVK_TALL).contains(&n_out) && (2..=8).contains(&tt),
+                MvFmt::Gguf(GgmlType::Q5_K) => n_out >= MVK_TALL && (3..=8).contains(&tt),
+                _ => false,
+            };
+            let ks = if ks == 4 && n_in == 2048 && !pair && two && crate::metal::gpu_class() == crate::metal::GpuClass::M3 {
                 2
             } else {
                 ks
@@ -13741,6 +13759,13 @@ mod tests {
             (5, 8192, &[4, 8]),
             (2049, 512, &[2, 4, 5, 8]),
         ];
+        // GSQ-RCO's dense projections and the Q5_K head. Exercise
+        // odd batch sizes and a last partial threadgroup.
+        let gsq: &[(usize, usize, &[usize])] = &[
+            (2049, 4096, &[2, 4, 5, 6, 7, 8]),
+            (4097, 2048, &[2, 4, 5, 7, 8]),
+            (MVK_TALL + 1, 2048, &[2, 3, 4, 8]),
+        ];
         let q4k: &[(usize, usize, &[usize])] = &[
             (1025, 4096, &[2, 3, 8]),
             (2049, 4096, &[2, 4, 5]),
@@ -13762,6 +13787,8 @@ mod tests {
             let more = match fmt {
                 MvFmt::Gguf(GgmlType::NVFP4) => glimmer,
                 MvFmt::Gguf(GgmlType::Q8_0) => qwen,
+                MvFmt::Gguf(GgmlType::Q5_K) => gsq,
+                MvFmt::Gguf(GgmlType::IQ4_XS) => &gsq[..2],
                 MvFmt::Gguf(GgmlType::Q4_K) => q4k,
                 MvFmt::Gguf(GgmlType::Q6_K) => q6k,
                 MvFmt::Q4 => q4,

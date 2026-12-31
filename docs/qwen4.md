@@ -1740,6 +1740,33 @@ went first. The comparison disabled only Q8_0's matrix kernels with
 Across two `ROWS_CHECK=1` runs spanning two to eight sessions, all 355
 token positions had the same logits as their individual steps.
 
+**GSQ-RCO IQ2_S on Metal.** This GGUF uses IQ4_XS and Q5_K for many
+dense projections, including a Q5_K output head. Batched matvecs now look
+up the IQ4_XS codebook once per chunk of weights and reuse the values for
+the tokens in a batch. Those integers fit exactly in half precision. The
+scale, products and sums stay in float. On M3-class GPUs, the Q5_K head
+uses two SIMD-groups per row for three to eight tokens. The other two
+groups in the single-token kernel add zeros.
+
+On an M3 Ultra, median aggregate tokens/s rose by 11% with eight sessions.
+Each build ran four times in alternating order using the `ci` profile,
+`rows_bench MODEL.gguf 64 1,2,3,4,6,8` and 137 prompt tokens per session
+at different offsets in `tools/bench/corpus.txt`.
+
+| Sessions | Before | After |
+|---|---:|---:|
+| 1 | 114.0 | 114.0 |
+| 2 | 166.2 | 168.6 |
+| 3 | 193.2 | 195.3 |
+| 4 | 215.4 | 226.6 |
+| 6 | 240.4 | 261.2 |
+| 8 | 255.2 | 284.1 |
+
+With `ROWS_CHECK=1` and two to eight sessions, all 350 positions
+had the same logits as decoding each session separately. After 128 and
+512 prompt tokens, the two builds gave matching checksums for 64 greedy
+token IDs and their top-five log probabilities.
+
 **The CPU.** `forward_batch` takes Qwen4 on the CPU too (`QwenModel::exp_forward_rows`):
 the rows are the columns of the layers' matmuls (the hyper-connections' mixes, the Gated
 DeltaNet and attention projections, the routers and the experts), and each row's n-gram

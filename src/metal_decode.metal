@@ -660,22 +660,39 @@ struct MIQ4_XS { device const uchar* w; ulong rb; threadgroup const float* kv; }
 inline float4 iq4v(threadgroup const float* kv, uint w) {
     return float4(kv[w & 15u], kv[(w >> 8) & 15u], kv[(w >> 16) & 15u], kv[(w >> 24) & 15u]);
 }
-inline float mdot(MIQ4_XS f, uint row, uint c, thread const X32& xr) {
-#pragma clang fp contract(off)
+// Decode the non-linear codebook once per chunk for all token rows.
+// Each codebook entry is a small integer. Keep the scale and the two
+// chains of multiply-adds in float, in the single-token kernel's order.
+template <typename V> struct WIQ4 { V v[8]; float d; };
+template <typename V>
+inline void wdec(MIQ4_XS f, uint row, uint c, thread WIQ4<V>& w) {
     device const uchar* B = f.w + (ulong)row * f.rb + (c / 8) * 136;
     uint j = c % 8;
     uint hs = *(device const uint*)B, sl = *(device const uint*)(B + 4);
     int ls = int(((sl >> (4 * j)) & 15u) | (((hs >> (16 + 2 * j)) & 3u) << 4)) - 32;
-    float dl = float(as_type<half>(ushort(hs & 0xFFFFu))) * float(ls);
+    w.d = float(as_type<half>(ushort(hs & 0xFFFFu))) * float(ls);
     device const uint2* q = (device const uint2*)(B + 8 + 16 * j);
     uint2 a = q[0], b = q[1];
     uint u[4] = { a.x, a.y, b.x, b.y };
-    float4 lo = iq4v(f.kv, u[0]) * xr.v[0], hi = iq4v(f.kv, u[0] >> 4) * xr.v[4];
-    for (int i = 1; i < 4; i++) {
-        lo = fma(iq4v(f.kv, u[i]), xr.v[i], lo);
-        hi = fma(iq4v(f.kv, u[i] >> 4), xr.v[i + 4], hi);
+    for (int i = 0; i < 4; i++) {
+        w.v[i] = V(iq4v(f.kv, u[i]));
+        w.v[i + 4] = V(iq4v(f.kv, u[i] >> 4));
     }
-    return dl * hsum(lo + hi);
+}
+template <typename V>
+inline float wdot(MIQ4_XS f, thread const WIQ4<V>& w, uint c, thread const X32& xr) {
+#pragma clang fp contract(off)
+    float4 lo = float4(w.v[0]) * xr.v[0], hi = float4(w.v[4]) * xr.v[4];
+    for (int i = 1; i < 4; i++) {
+        lo = fma(float4(w.v[i]), xr.v[i], lo);
+        hi = fma(float4(w.v[i + 4]), xr.v[i + 4], hi);
+    }
+    return w.d * hsum(lo + hi);
+}
+inline float mdot(MIQ4_XS f, uint row, uint c, thread const X32& xr) {
+    WIQ4<float4> w;
+    wdec(f, row, c, w);
+    return wdot(f, w, c, xr);
 }
 // ---- Any other GGUF block format through its GEMM dequantizer: chunk of 32.
 template <typename W>
@@ -1035,6 +1052,8 @@ struct WRow { uint row; };
 template <typename F, int H> struct WDec { typedef WRow T; };
 template <typename F> inline void wdec(F f, uint row, uint c, thread WRow& w) { w.row = row; }
 template <typename F, typename X> inline float wdot(F f, thread const WRow& w, uint c, thread const X& xr) { return mdot(f, w.row, c, xr); }
+// Every unscaled IQ4_XS codebook value fits exactly in a half.
+template <int H> struct WDec<MIQ4_XS, H> { typedef WIQ4<half4> T; };
 // Any other GGUF format: the chunk dequantized once (its GEMM loader), then mdot's dot product.
 template <int H> struct WDec<MIQ1_S, H> { typedef WIQ1S T; };
 inline void wdec(MIQ1_S f, uint row, uint c, thread WIQ1S& w) { iq1s_dec(f, row, c, w); }
