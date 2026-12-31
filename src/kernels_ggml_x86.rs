@@ -3107,11 +3107,17 @@ unsafe fn rows_k_inner<const TC: usize, const WIDE: bool>(m: &GgufMatrix, x: &Ac
     for r in start..r1 {
         let row = m.plain_row(r);
         let row = row.as_ptr();
+        // Keep the prefetch out of the short-row loop. As we consume
+        // wide rows, fetch the corresponding groups of a later row.
+        let stream = TC > 1 && !m.x4 && m.n_in >= 4096;
+        let future = || (r + ahead < r1).then(|| m.row(r + ahead).as_ptr());
         let o = match (WIDE, five) {
             (false, false) => q4k_k::<TC, false>(row, m.n_in, x),
             (false, true) => q4k_k::<TC, true>(row, m.n_in, x),
-            (true, false) => q4k_wide::<TC, false>(row, m.n_in, x),
-            (true, true) => q4k_wide::<TC, true>(row, m.n_in, x),
+            (true, false) if stream => q4k_wide::<TC, false>(row, m.n_in, x, future()),
+            (true, false) => q4k_wide::<TC, false>(row, m.n_in, x, None),
+            (true, true) if stream => q4k_wide::<TC, true>(row, m.n_in, x, future()),
+            (true, true) => q4k_wide::<TC, true>(row, m.n_in, x, None),
         };
         for c in 0..TC {
             *y.add(c * ys + r) = o[c];
@@ -3318,11 +3324,12 @@ unsafe fn q4k_two_rows<const FIVE: bool>(a: *const u8, b: *const u8, n_in: usize
 /// i32 even for Q5_K (256 * 31 * 127 * 63 * 31), and each column still uses two fused
 /// multiply-adds per super-block in the same order.
 #[inline(always)]
-unsafe fn q4k_wide<const TC: usize, const FIVE: bool>(row: *const u8, n_in: usize, x: &Act) -> [f32; TC] {
+unsafe fn q4k_wide<const TC: usize, const FIVE: bool>(row: *const u8, n_in: usize, x: &Act, next: Option<*const u8>) -> [f32; TC] {
     let tsz = if FIVE { 176 } else { 144 };
     let mut acc = [0f32; TC];
     let mut sums = [_mm_setzero_ps(); crate::kernels::COLS_MAX / 2];
     for sb in 0..n_in / QK_K {
+        prefetch_step(next, sb, tsz);
         let p = row.add(sb * tsz);
         let (d, dmin, sc, mn) = k_factors(p);
         let sc = _mm_cvtsi64_si128(sc as i64);
