@@ -1223,3 +1223,113 @@ fn fermion_uses_only_an_operator_selected_local_runtime() {
     server.join().unwrap();
     assert_eq!(as_user(path, &streamed).0, 503);
 }
+
+#[test]
+fn joi_video_jobs_use_only_the_configured_local_service() {
+    let repo = crate::joi::REPO;
+    for pair in ["joi_port=0", "joi_port=http://localhost:8834"] {
+        assert!(ServerOptions::from_pairs(pair).is_err());
+    }
+    for options in [
+        format!("model=avatar={repo}"),
+        "listen=127.0.0.1:8834;joi_port=8834".to_owned(),
+        "joi_port=8834;fermion_port=8834".to_owned(),
+        format!("model=avatar={repo},device=cpu;joi_port=8834"),
+    ] {
+        assert!(Api::new(ServerOptions::from_pairs(&options).unwrap()).is_err());
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let a = api(&format!("api_key=boot;model=avatar={repo};joi_port={port};preload=1;download=1"));
+    let key = make(&a, "avatar", "user", Some("boot"));
+    let run = |path: &str, body: &Value| call(&a, "POST", path, &body.to_string(), Some(&key));
+    let (status, list) = call(&a, "GET", "/v1/models", "", Some(&key));
+    assert_eq!(status, 200);
+    assert_eq!(list["data"][0]["id"], "avatar");
+    assert_eq!(list["data"][0]["kind"], "video");
+    assert_eq!(list["data"][0]["runtime"], "joi");
+    assert!(!a.models.downloaded(&a.models.lookup("avatar").unwrap().spec));
+    let path = "/v1/videos";
+    let mut request_body = json!({"model":"avatar","first_frame":"data:image/png;base64,AAEC",
+        "audio_input":"data:audio/wav;base64,AwQ=","joi_port":1,"sample":"ignored","cache_dir":"ignored",
+        "extra_headers":{"Authorization":"do not send"}});
+    assert_eq!(call(&a, "POST", path, &request_body.to_string(), Some("invalid")).0, 401);
+    assert_eq!(run("/v1/chat/completions", &request_body).0, 400);
+    assert_eq!(run(path, &json!({"model":"avatar","prompt":"wave"})).0, 400);
+    for (k, v) in [
+        ("seconds", json!(2)),
+        ("format", json!("avi")),
+        ("steps", json!(8)),
+        ("seed", json!(123)),
+    ] {
+        request_body[k] = v;
+        assert_eq!(run(path, &request_body).0, 400);
+        request_body.as_object_mut().unwrap().remove(k);
+    }
+
+    const MP4: &[u8] = b"\0\0\0\x10ftypisom\0\0\0\0";
+    let server = std::thread::spawn(move || {
+        for route in ["POST /v1/prepare", "POST /v1/generate", "GET /outputs/id/clip.mp4"] {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+            let mut input = BufReader::new(&socket);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert!(input.read_line(&mut headers).unwrap() > 0);
+            }
+            assert!(headers.starts_with(&format!("{route} HTTP/1.1\r\n")), "{headers}");
+            assert!(!headers.to_lowercase().contains("authorization"));
+            assert!(!headers.to_lowercase().contains("x-oxinfer"));
+            let n = headers
+                .lines()
+                .find_map(|l| l.strip_prefix("Content-Length: "))
+                .unwrap_or("0")
+                .parse()
+                .unwrap();
+            let mut buf = vec![0; n];
+            input.read_exact(&mut buf).unwrap();
+            let sample = json!({"sample":"sample-00000001.pt","cache_dir":"/local/prepare/0123456789abcdef01234567"});
+            let (mime, out) = if route.ends_with("/prepare") {
+                let body: Value = serde_json::from_slice(&buf).unwrap();
+                assert_eq!(body, json!({"image":"AAEC","audio":"AwQ=","prompt":""}));
+                let mut reply = sample;
+                reply["frames"] = json!(48);
+                ("application/json", serde_json::to_vec(&reply).unwrap())
+            } else if route.ends_with("/generate") {
+                let mut expected = sample;
+                expected["cycles"] = json!(1);
+                assert_eq!(serde_json::from_slice::<Value>(&buf).unwrap(), expected);
+                ("application/json", br#"{"path":"/outputs/id/clip.mp4"}"#.to_vec())
+            } else {
+                assert!(buf.is_empty());
+                ("video/mp4", MP4.to_vec())
+            };
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n\r\n",
+                out.len()
+            )
+            .unwrap();
+            socket.write_all(&out).unwrap();
+        }
+    });
+    let (status, job) = run(path, &request_body);
+    assert_eq!(status, 200, "{job}");
+    let url = format!("{path}/{}", job["id"].as_str().unwrap());
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let (status, state) = call(&a, "GET", &url, "", Some(&key));
+        assert_eq!(status, 200);
+        if state["status"] == "completed" {
+            assert_eq!(state["seconds"], "2");
+            assert_eq!(state["has_audio"], true);
+            assert_eq!(state["variants"]["video"], MP4.len());
+            break;
+        }
+        assert!(state["status"] != "failed" && std::time::Instant::now() < until, "{state}");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let r = a.handle(&request("GET", &format!("{url}/content"), "", Some(&key))).collect();
+    assert_eq!(r.body, MP4);
+    server.join().unwrap();
+}

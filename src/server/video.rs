@@ -356,9 +356,17 @@ impl Request {
         let model = s("model")
             .filter(|m| !m.is_empty())
             .ok_or_else(|| ApiError::bad("model is required").param("model"))?;
-        let prompt = s("prompt")
-            .filter(|m| !m.trim().is_empty())
-            .ok_or_else(|| ApiError::bad("prompt is required").param("prompt"))?;
+        let prompt = if api.joi(&model).is_some() {
+            match fields.get("prompt") {
+                None | Some(Value::Null) => String::new(),
+                Some(Value::String(s)) => s.clone(),
+                _ => return Err(ApiError::bad("prompt must be a string").param("prompt")),
+            }
+        } else {
+            s("prompt")
+                .filter(|m| !m.trim().is_empty())
+                .ok_or_else(|| ApiError::bad("prompt is required").param("prompt"))?
+        };
         let seconds = num("seconds")?;
         if let Some(sec) = seconds
             && !(0.1..=60.0).contains(&sec)
@@ -457,10 +465,39 @@ fn media_part(api: &Api, p: &super::media::Part, ext: &str, temp: &mut TempFiles
 pub(super) fn create(api: &Arc<Api>, req: &ApiRequest) -> ApiResult<Output> {
     let r = Request::parse(api, req)?;
     api.models.check(&r.model, Kind::Video)?;
+    let joi = api.joi(&r.model);
+    if joi.is_some() {
+        if r.first.is_none() {
+            return Err(ApiError::bad("Joi requires one portrait in first_frame or input_reference").param("first_frame"));
+        }
+        if r.audio_input.is_some() && r.seconds.is_some() {
+            return Err(ApiError::bad("For Joi the speech sets the duration. Use seconds only without audio_input.").param("seconds"));
+        }
+        if r.last.is_some()
+            || !r.refs.is_empty()
+            || r.video_input.is_some()
+            || !r.video_conditioning.is_empty()
+            || r.attention_mask.is_some()
+            || r.dubit.is_some()
+            || r.size.is_some()
+            || r.frames.is_some()
+            || r.steps.is_some()
+            || r.seed.is_some()
+            || r.guidance.is_some()
+            || r.still_prompt.is_some()
+            || !matches!(r.format, crate::minimax_h3::video::VideoFormat::Mp4)
+        {
+            return Err(ApiError::bad(
+                "Joi takes a portrait, optional audio_input or seconds, and an optional prompt. Its local service chooses the settings and writes MP4.",
+            ));
+        }
+    } else if crate::joi::is_repo(&api.models.find(&r.model)?.spec.source) {
+        return Err(ApiError::bad(crate::joi::STATUS).param("model"));
+    }
     let seconds = r
         .seconds
         .or(r.frames.map(|f| f as f64 / crate::minimax_h3::video::FPS as f64))
-        .unwrap_or(124.0 / 24.0);
+        .unwrap_or(if joi.is_some() { 5.0 } else { 124.0 / 24.0 });
     let job = Arc::new(Job {
         id: api.new_id("video_"),
         model: r.model.clone(),
@@ -537,6 +574,39 @@ pub(super) fn create(api: &Arc<Api>, req: &ApiRequest) -> ApiResult<Output> {
 
 /// The job's work, on its own thread.
 fn run(api: &Api, j: &Job, r: Request) -> ApiResult<()> {
+    if let Some(port) = api.joi(&r.model) {
+        let cancel = j.cancel.clone();
+        let video = super::peer::joi::generate(
+            port,
+            r.first.as_deref().ok_or_else(|| ApiError::bad("missing portrait"))?,
+            r.audio_input.as_deref(),
+            &r.prompt,
+            r.seconds,
+            Arc::new(move || cancel.load(Ordering::Relaxed)),
+            |stage, frames| {
+                j.set(|s| {
+                    s.started.get_or_insert_with(Instant::now);
+                    s.status = "in_progress";
+                    s.stage = stage;
+                    s.frames = frames;
+                    s.fps = Some(24.0);
+                    s.progress = match stage {
+                        "preparing" => 2.,
+                        "generating" => 25.,
+                        _ => 95.,
+                    };
+                })
+            },
+        )?;
+        if j.cancel.load(Ordering::Relaxed) {
+            return Err(ApiError::new(499, "cancelled"));
+        }
+        j.set(|s| {
+            s.has_audio = r.audio_input.is_some();
+            s.files.video = Some((video, "video/mp4"));
+        });
+        return Ok(());
+    }
     let cancelled = || j.cancel.load(Ordering::Relaxed);
     let mut last = Instant::now() - Duration::from_secs(1);
     let mut on = |st: &Stage| {

@@ -4,7 +4,7 @@
 pub const REPO: &str = "tencent/Joi-C1-Avatar";
 
 /// Diagnostic before the regular H3 loaders or the generic hub downloader run.
-pub const STATUS: &str = "Joi C1-Avatar Turbo needs Tencent's separate local service. Review the MiniMax H3 Community License, prepare the upload assets and run `python run.py serve` in the Tencent checkout. See docs/joi.md.";
+pub const STATUS: &str = "Joi C1-Avatar Turbo needs Tencent's separate local service. Review the MiniMax H3 Community License, prepare the upload assets and run `python run.py serve` in the Tencent checkout. Set --joi-port 8834 in oxinfer (server feature). See docs/joi.md.";
 
 /// Recognize pinned revisions too, so planning a download cannot inadvertently
 /// fetch an incomplete model (or the optional 720p upscaler).

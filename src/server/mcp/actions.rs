@@ -166,12 +166,13 @@ pub(super) fn tools(_ctx: &Context<'_>) -> Vec<Value> {
     );
     inference(
         "generate_video",
-        "Start a video job. Optionally supply first and last frames or a list of references as data URLs. Poll oxinfer_video_jobs with the returned id.",
+        "Start a video job. Supply a prompt and optionally inline media data URLs. Joi requires first_frame (portrait), accepts audio_input (speech) or seconds (silent clip), and takes an optional motion prompt. Omit other settings for Joi. Poll oxinfer_video_jobs with the returned id.",
         json!({"prompt":text,"seconds":{"type":"number","minimum":0.1,"maximum":60},"frames":{"type":"integer","minimum":1,"maximum":1441},
             "size":{"type":"string","description":"WIDTHxHEIGHT in multiples of 32, e.g. 1024x576."},
             "steps":{"type":"integer","minimum":2,"maximum":200},"seed":int,"first_frame":text,"last_frame":text,"references":refs,
+            "audio_input":{"type":"string","description":"Audio data URL for Joi speech or the LTX soundtrack."},
             "response_format":{"enum":["mp4","webm","avi"]}}),
-        &["prompt"],
+        &[],
     );
     out.push(tool(
         "oxinfer_voices",

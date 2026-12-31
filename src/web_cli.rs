@@ -59,6 +59,7 @@ options:\n\
 \x20 --prompt-cache DIR    keep chat models' session snapshots in DIR (auto:\n\
 \x20                       ~/.cache/oxinfer/prompt-cache) across requests and restarts\n\
 \x20                       (default auto for serve and web, none turns it off)\n\
+\x20 --joi-port PORT       serve Joi C1-Avatar Turbo via Tencent's existing service on 127.0.0.1 (off by default)\n\
 \x20 --fermion-port PORT   serve Neutrino-2 via an already running Fermion server on 127.0.0.1 (off by default)\n\
 \x20 --response-store-mb N keep up to N MiB of explicitly stored Responses API history in RAM (default 0)\n\
 \x20 --prompt-cache-gb F   size cap of the prompt cache (default 20; least recently used go)\n\

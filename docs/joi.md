@@ -27,3 +27,33 @@ Keep the service bound to loopback. It stores prepared inputs and outputs under 
 | Optional ReCaVSR 720p weights | 10.84 |
 
 Allow additional room for the Python environment, extracted vision tower, temporary files, input cache and generated clips. See the [asset manifest](https://github.com/Tencent/Joi-C1-Avatar/blob/main/scripts/turbo_assets.json) for the individual checksums. The oxinfer catalog counts the default upload download. It cannot tell whether this external cache is ready or estimate native performance for it.
+
+## Request a clip from oxinfer
+
+With the `server` feature (enabled by default), pass the port explicitly. To generate a clip from the command line, run this while the Tencent service is running on this machine.
+
+```sh
+oxinfer --model tencent/Joi-C1-Avatar --joi-port 8834 \
+  --init-image portrait.png --audio speech.wav \
+  -p "The speaker smiles and looks at the camera." -o greeting.mp4
+```
+
+To serve it through oxinfer, add the port to your existing server options. The flag adds the catalog ID automatically. Use `--model avatar=tencent/Joi-C1-Avatar` alongside the port to select an alias.
+
+```sh
+oxinfer serve --joi-port 8834 --api-key "$OXINFER_KEY"
+```
+
+Post to the normal video endpoint with your oxinfer credentials. Set `OXINFER_URL` to your oxinfer server origin.
+
+```sh
+curl -fsS -H "Authorization: Bearer $OXINFER_KEY" "$OXINFER_URL/v1/videos" \
+  -F model=tencent/Joi-C1-Avatar -F first_frame=@portrait.png \
+  -F audio_input=@speech.wav -F 'prompt=The speaker nods.'
+```
+
+Poll `GET /v1/videos/{id}` and fetch `GET /v1/videos/{id}/content` when completed. The service returns one MP4 with embedded sound. It does not supply separate WAV and thumbnail variants. Cancelling stops oxinfer waiting for the result. Work already submitted to Tencent's service may continue on its GPU.
+
+The JSON endpoint and the [MCP](mcp.md) tool `oxinfer_generate_video` accept the same fields. Send `first_frame` and `audio_input` as inline data URLs. Find the configured ID with `oxinfer_models` and poll with `oxinfer_video_jobs`. The prompt is optional. For a silent clip omit the audio and optionally specify `seconds` (CLI `--seconds`, 0.1 to 60, default 5). With speech the service derives the duration from the recording. Keep the combined media under 70 MiB and within the oxinfer request limit (64 MiB by default, including base64).
+
+Only an operator can configure the loopback port. The client cannot select the upstream address, service profile, sample cache or output location. Ordinary inference keys have access to explicitly configured aliases. The service accepts a single GPU job at a time. Use Tencent’s own player for live sessions.

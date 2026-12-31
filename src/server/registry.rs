@@ -313,6 +313,7 @@ impl Entry {
                         let m = crate::advisor::lookup(&spec.source)?;
                         match m.kind {
                             crate::advisor::Kind::Embedding => Some((Kind::Embedding, None)),
+                            crate::advisor::Kind::Video if m.repo == crate::joi::REPO => Some((Kind::Video, None)),
                             crate::advisor::Kind::Chat if m.repo == crate::neutrino::REPO => Some((Kind::Chat, None)),
                             crate::advisor::Kind::Segmentation => Some((Kind::Segmentation, None)),
                             crate::advisor::Kind::Chat if m.can(crate::advisor::Cap::Rerank) => Some((Kind::Rerank, None)),
@@ -902,7 +903,7 @@ impl Registry {
     /// key may load; a folder that turns out to lack a file fails its load, which fetches
     /// nothing for such a key ([`super::keys::no_fetch`]).
     pub fn downloaded(&self, spec: &ModelSpec) -> bool {
-        if crate::neutrino::is_repo(&spec.source) {
+        if crate::neutrino::is_repo(&spec.source) || crate::joi::is_repo(&spec.source) {
             return false;
         }
         let cache = self.cache_dir.as_deref();
@@ -1342,7 +1343,7 @@ impl Registry {
     /// Fetches every model (and detects its kind).
     pub fn download(&self) -> Result<()> {
         for e in self.active() {
-            if e.spec.source.eq_ignore_ascii_case(crate::neutrino::REPO) {
+            if e.spec.source.eq_ignore_ascii_case(crate::neutrino::REPO) || e.spec.source.eq_ignore_ascii_case(crate::joi::REPO) {
                 // Managed by a separately started local runtime.
                 continue;
             }
@@ -1366,7 +1367,7 @@ impl Registry {
     /// Loads every model (as far as the memory budget allows: later ones may unload earlier ones).
     pub fn preload(&self) -> Result<()> {
         for e in self.active() {
-            if e.spec.source.eq_ignore_ascii_case(crate::neutrino::REPO) {
+            if e.spec.source.eq_ignore_ascii_case(crate::neutrino::REPO) || e.spec.source.eq_ignore_ascii_case(crate::joi::REPO) {
                 // Managed by a separately started local runtime.
                 continue;
             }

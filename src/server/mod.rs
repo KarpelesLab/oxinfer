@@ -61,6 +61,7 @@ mod media;
 mod metrics;
 mod openai;
 mod peer;
+pub use peer::joi::generate_joi;
 mod registry;
 mod sign;
 mod socket;
@@ -314,6 +315,8 @@ pub struct ServerOptions {
     /// Opt in to a separately started Neutrino-2 chat runtime on 127.0.0.1.
     /// Disabled by default. Only configured model IDs can reach it.
     pub fermion_port: Option<std::num::NonZeroU16>,
+    /// Opt in to Tencent's separately started Joi service on 127.0.0.1.
+    pub joi_port: Option<std::num::NonZeroU16>,
     /// Load every model at start instead of on first use (key `preload`).
     pub preload: bool,
     /// Fetch every model at start (key `download`); with neither, on first use.
@@ -524,6 +527,7 @@ impl Default for ServerOptions {
             max_body: 64 << 20,
             response_store: 0,
             fermion_port: None,
+            joi_port: None,
             preload: false,
             download: false,
             memory_budget: None,
@@ -607,6 +611,7 @@ impl ServerOptions {
         "max_body_mb",
         "response_store_mb",
         "fermion_port",
+        "joi_port",
         "preload",
         "download",
         "memory_gb",
@@ -682,6 +687,7 @@ impl ServerOptions {
                 }
             }
             "cors" => self.cors = opt_str(value),
+            "joi_port" => self.joi_port = Some(value.parse().context("joi_port needs a port from 1 to 65535")?),
             "fermion_port" => self.fermion_port = Some(value.parse().context("fermion_port needs a port from 1 to 65535")?),
             "response_store_mb" => {
                 self.response_store = value
@@ -1250,27 +1256,33 @@ impl Api {
     /// Checks the options, then fetches or loads the models when asked to
     /// ([`ServerOptions::download`], [`ServerOptions::preload`]).
     pub fn new(mut opts: ServerOptions) -> Result<Arc<Api>> {
-        let mut installed = false;
-        for spec in &opts.models {
-            if spec.source.eq_ignore_ascii_case(crate::neutrino::REPO) {
-                if opts.fermion_port.is_none() {
-                    bail!("{}", crate::neutrino::STATUS);
+        if opts.joi_port.is_some() && opts.joi_port == opts.fermion_port {
+            bail!("Joi and Fermion need different local ports");
+        }
+        for (name, repo, port, status) in [
+            ("Fermion", crate::neutrino::REPO, opts.fermion_port, crate::neutrino::STATUS),
+            ("Joi", crate::joi::REPO, opts.joi_port, crate::joi::STATUS),
+        ] {
+            let mut installed = false;
+            for spec in opts.models.iter().filter(|m| m.source.eq_ignore_ascii_case(repo)) {
+                if port.is_none() {
+                    bail!("{status}");
                 }
                 if !spec.options.is_empty() {
-                    bail!("Set Neutrino-2 runtime options on fermion serve or in the chat request");
+                    bail!("Set {name} runtime options on its local service");
                 }
                 installed = true;
             }
-        }
-        if let Some(port) = opts.fermion_port {
-            if std::iter::once(opts.listen.as_str())
-                .chain(opts.listen_more.iter().map(|l| l.addr.as_str()))
-                .any(|addr| addr.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok()) == Some(port.get()))
-            {
-                bail!("Use a different port for Fermion and oxinfer");
-            }
-            if !installed {
-                opts.models.push(ModelSpec::new(crate::neutrino::REPO)?);
+            if let Some(port) = port {
+                if std::iter::once(opts.listen.as_str())
+                    .chain(opts.listen_more.iter().map(|l| l.addr.as_str()))
+                    .any(|addr| addr.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok()) == Some(port.get()))
+                {
+                    bail!("Use a different port for {name} and oxinfer");
+                }
+                if !installed {
+                    opts.models.push(ModelSpec::new(repo)?);
+                }
             }
         }
         let mut seen = std::collections::HashSet::new();
@@ -1689,16 +1701,24 @@ impl Api {
 
     // A client cannot create a route by naming a model. Both the startup
     // configuration and the current registry must still contain that alias.
-    fn fermion(&self, id: &str) -> Option<u16> {
-        let port = self.opts.fermion_port?;
-        if !self.models.lookup(id)?.spec.source.eq_ignore_ascii_case(crate::neutrino::REPO) {
+    fn configured_runtime(&self, id: &str, repo: &str, port: Option<std::num::NonZeroU16>) -> Option<u16> {
+        let port = port?;
+        if !self.models.lookup(id)?.spec.source.eq_ignore_ascii_case(repo) {
             return None;
         }
         self.opts
             .models
             .iter()
-            .any(|m| m.id == id && m.source.eq_ignore_ascii_case(crate::neutrino::REPO))
+            .any(|m| m.id == id && m.source.eq_ignore_ascii_case(repo))
             .then_some(port.get())
+    }
+
+    fn fermion(&self, id: &str) -> Option<u16> {
+        self.configured_runtime(id, crate::neutrino::REPO, self.opts.fermion_port)
+    }
+
+    fn joi(&self, id: &str) -> Option<u16> {
+        self.configured_runtime(id, crate::joi::REPO, self.opts.joi_port)
     }
 
     /// A user key's request ([`keys::Role::User`]): inference, on a model that is downloaded.
@@ -1803,7 +1823,7 @@ impl Api {
     /// a member that takes such requests.
     pub(crate) fn user_can_use(&self, req: &ApiRequest, id: &str) -> bool {
         let local = self.models.locally_available(id);
-        if local == Some(true) || self.fermion(id).is_some() || self.peers.has_downloaded(id) {
+        if local == Some(true) || self.fermion(id).is_some() || self.joi(id).is_some() || self.peers.has_downloaded(id) {
             return true;
         }
         local.is_none()
@@ -1830,11 +1850,19 @@ impl Api {
     /// are settled (`user`: a user key's, which lists and loads only what is downloaded).
     fn route_model(self: &Arc<Self>, req: &ApiRequest, path: &str, user: bool) -> ApiResult<Output> {
         let path = path.to_string();
-        // A model that fits no member whole is split between two (the first layers here).
-        let fermion = self.opts.fermion_port.is_some() && requested_model(req).is_some_and(|id| self.fermion(&id).is_some());
-        if fermion {
-            if path != "/v1/chat/completions" {
-                return Err(ApiError::bad("The local Fermion runtime supports /v1/chat/completions only").param("model"));
+        // Explicitly bound local runtimes own their placement and caches.
+        let local = if self.opts.fermion_port.is_some() || self.opts.joi_port.is_some() {
+            requested_model(req).and_then(|id| {
+                self.fermion(&id)
+                    .map(|_| ("Fermion", "/v1/chat/completions"))
+                    .or_else(|| self.joi(&id).map(|_| ("Joi", "/v1/videos")))
+            })
+        } else {
+            None
+        };
+        if let Some((name, endpoint)) = local {
+            if path != endpoint {
+                return Err(ApiError::bad(format!("The local {name} runtime supports {endpoint} only")).param("model"));
             }
         } else {
             cluster::auto::split_for(self, req, &path, req.forwarded.is_some())?;
@@ -1844,7 +1872,7 @@ impl Api {
         if req.forwarded.is_some() && activity::kind_of(&path).is_some() {
             watch::hook(self, watch::Point::Accept, 0);
         }
-        let plan = if fermion {
+        let plan = if local.is_some() {
             None
         } else {
             self.peers.plan(self, req, &path, user).map(Arc::new)
@@ -2677,6 +2705,12 @@ impl Api {
                     if let Some(caps) = self.models.image_capabilities(&id) {
                         m["capabilities"] = json!(caps.iter().map(|c| c.as_str()).collect::<Vec<_>>());
                     }
+                }
+                if self.joi(&id).is_some() {
+                    m["runtime"] = json!("joi");
+                    m["capabilities"] = json!(["image-to-video", "image-input", "audio-input"]);
+                    m["modalities"] = json!({"input":["image","audio","text"],"output":["video"]});
+                    return m;
                 }
                 if self.fermion(&id).is_some() {
                     m["runtime"] = json!("fermion");

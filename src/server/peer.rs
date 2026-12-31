@@ -11,6 +11,7 @@
 //! each other.
 
 pub(super) mod fermion;
+pub(super) mod joi;
 
 use super::cluster::{Cluster, link::Link, place};
 use super::tls_client::{self, Https, Known, Scheme, Target};

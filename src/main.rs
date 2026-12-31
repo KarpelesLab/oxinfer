@@ -95,6 +95,8 @@ mod zonos_cli;
 struct Args {
     #[cfg(feature = "server")]
     fermion_port: Option<std::num::NonZeroU16>,
+    #[cfg(feature = "server")]
+    joi_port: Option<std::num::NonZeroU16>,
     model: PathBuf,
     prompt: Option<String>,
     system: Option<String>,
@@ -367,6 +369,8 @@ fn usage() -> ! {
          \n\
          options:\n\
          \x20 --prompt TEXT        single prompt (default: read from stdin)\n\
+         \x20 --joi-port PORT       tencent/Joi-C1-Avatar via Tencent's local service (server feature)\n\
+         \x20                       --init-image PORTRAIT [--audio SPEECH | --seconds S] [-p MOTION] -o FILE.mp4\n\
          \x20 --fermion-port PORT   Neutrino-2 via local fermion serve (requires the server feature)\n\
          \x20 --chat               interactive multi-turn chat\n\
          \x20 --system TEXT        system prompt (default: a short one with the local date and zone)\n\
@@ -956,6 +960,8 @@ fn parse_args() -> Result<Args> {
         model: PathBuf::new(),
         #[cfg(feature = "server")]
         fermion_port: None,
+        #[cfg(feature = "server")]
+        joi_port: None,
         prompt: None,
         system: None,
         no_system: false,
@@ -1186,6 +1192,8 @@ fn parse_args() -> Result<Args> {
                 });
                 a.blocks.push(Some(v));
             }
+            #[cfg(feature = "server")]
+            "--joi-port" => a.joi_port = Some(val()?.parse().context("--joi-port needs a port from 1 to 65535")?),
             #[cfg(feature = "server")]
             "--fermion-port" => a.fermion_port = Some(val()?.parse().context("--fermion-port needs a port from 1 to 65535")?),
             "--system" => a.system = Some(val()?),
@@ -2269,6 +2277,49 @@ fn cli() -> Result<()> {
     }
     // Resolve repo ids to cached local directories.
     let spec = args.model.to_string_lossy().to_string();
+    #[cfg(feature = "server")]
+    if let Some(port) = args.joi_port {
+        anyhow::ensure!(
+            spec.eq_ignore_ascii_case(oxinfer::joi::REPO) && args.fermion_port.is_none(),
+            "--joi-port requires --model {} and no --fermion-port",
+            oxinfer::joi::REPO
+        );
+        anyhow::ensure!(
+            !session
+                && !args.download_only
+                && !args.chat
+                && !args.raw
+                && !args.embed
+                && !args.tools
+                && !args.print_prompt
+                && args.rerank.is_none()
+                && args.loras.is_empty()
+                && !args.quant_given
+                && args.steps.is_none()
+                && args.frames.is_none()
+                && args.size.is_none()
+                && !args.world.seed_set
+                && args.videos.is_empty()
+                && args.init_images.len() + args.images.len() == 1
+                && args.audios.len() <= 1,
+            "Joi takes one --init-image PORTRAIT, optional --audio SPEECH or --seconds S, optional -p MOTION and -o FILE.mp4"
+        );
+        let out = args.output.as_deref().context("Joi requires -o FILE.mp4")?;
+        anyhow::ensure!(
+            out.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")),
+            "Joi writes MP4 only"
+        );
+        let image = args.init_images.first().or(args.images.first()).unwrap();
+        let mp4 = oxinfer::server::generate_joi(
+            port,
+            image,
+            args.audios.first().map(PathBuf::as_path),
+            args.prompt.as_deref().unwrap_or_default(),
+            args.magi2.seconds.map(f64::from),
+        )?;
+        std::fs::write(out, mp4).with_context(|| format!("writing {}", out.display()))?;
+        return Ok(());
+    }
     #[cfg(feature = "server")]
     if let Some(port) = args.fermion_port {
         if session {
