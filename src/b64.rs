@@ -53,15 +53,7 @@ pub(crate) fn decode(s: &str) -> Option<Vec<u8>> {
 pub(crate) fn encode(bytes: &[u8]) -> String {
     let mut out = Vec::with_capacity(bytes.len().div_ceil(3) * 4);
     let (groups, tail) = bytes.as_chunks::<3>();
-    let encode = |a: u8, b: u8, c: u8| {
-        [
-            a >> 2,
-            (a & 3) << 4 | b >> 4,
-            (b & 15) << 2 | c >> 6,
-            c & 63,
-        ]
-        .map(|i| ALPHABET[i as usize])
-    };
+    let encode = |a: u8, b: u8, c: u8| [a >> 2, (a & 3) << 4 | b >> 4, (b & 15) << 2 | c >> 6, c & 63].map(|i| ALPHABET[i as usize]);
     for &[a, b, c] in groups {
         out.extend_from_slice(&encode(a, b, c));
     }
@@ -83,10 +75,7 @@ mod tests {
         for len in 0..=bytes.len() {
             let text = encode(&bytes[..len]);
             assert_eq!(decode(&text).as_deref(), Some(&bytes[..len]));
-            let url = text
-                .trim_end_matches('=')
-                .replace('+', "-")
-                .replace('/', "_");
+            let url = text.trim_end_matches('=').replace('+', "-").replace('/', "_");
             assert_eq!(decode(&url).as_deref(), Some(&bytes[..len]));
             let mut wrapped = String::new();
             for (i, ch) in text.chars().enumerate() {
