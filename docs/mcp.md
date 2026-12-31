@@ -158,6 +158,23 @@ To find a chat model for a tool-using agent, call `oxinfer_models` with
   local chat models, administrators can check `local.capabilities` after a
   load for `image-input`, thinking, tools and context length.
 
+For specialized models, choose the tool from the served ID's actions.
+Aliases can hide the checkpoint name. For example, to find an audio
+encoder, pass this to `oxinfer_models`.
+
+```json
+{"compact":true,"capabilities":["audio-input","embeddings"],"action":"oxinfer_embeddings"}
+```
+
+[GigaAM](gigaam.md) checkpoints can share a kind while serving different
+tasks. An SSL encoder such as `gigaam:v3_ssl` takes an array of
+`input_audio` parts in `oxinfer_embeddings`. An `emotion-recognition`
+checkpoint returns probabilities through `oxinfer_transcribe`. Require
+`speech-to-text` for a transcript or `translation` for translation.
+For spoken replies, find `speech-to-speech` with `oxinfer_chat` and
+request [audio output](server.md#spoken-replies-lfm3-omni-haru).
+For Clef-2, find `decisions` with `oxinfer_systemone`.
+
 Administrators can also call `oxinfer_cache_list` with `component:true`
 to see dependencies such as SNAC, Depth Pro's focal estimator and
 LongCat's video base. Each component explains its role, an example

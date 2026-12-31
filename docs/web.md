@@ -57,7 +57,7 @@ machine's name, from `/api/web/info`'s `hostname`).
 
 The pages are in two levels (`web/src/components/NavBar.vue`). The top row has six entries:
 **Models**, **Chat**, **Create** (Image, Video), **Audio** (Transcribe, Speak, Voice chat, Isolate),
-**Tools** (Embed, Rerank, Segment, Depth, OCR, Connect apps) and **Server** (Status, Cluster, API keys). Models and Chat are
+**Tools** (Embed, Rerank, Segment, Depth, OCR, Decisions, Reports, Connect apps) and **Server** (Status, Cluster, API keys). Models and Chat are
 pages; the four others are groups, and the pages of the group shown are a second row under the
 first, with the group and the page both marked. A group opens on the page last used in it (kept
 in the browser's session storage, so it holds across a reload of the tab), on its first page
@@ -82,7 +82,7 @@ before that.
 |---|---|
 | **Models** | this computer (memory, the memory budget, one line per accelerator: the CPU with its SIMD features, each GPU with its memory, unified or not, and whether it runs prefill and decode, or that there is none, and the Neural Engine on Apple systems), the cache's disk (free and total), the models in use with their load state, the downloads, the [catalog](cli.md#what-runs-on-this-machine) grouped by kind (chat, vision-language, images, speech to text, text to speech, embeddings, video) with the download size, the memory of the recommended precision, whether it fits this machine, the accelerator it uses here (`GPU (Metal) prefill + decode`, `GPU (CUDA) prefill, CPU decode`, `CPU`, ...) and its estimated speed, whether it is downloaded and the notes; any other model by its spec; the downloaded models with size, kind, last use, `catalog` / `in use` / `downloading` / `incomplete` marks, *Load…* and *Delete* (after a confirmation; refused while the model is loaded or downloading) |
 | **Chat** | streamed replies, thinking on or off (shown apart, folded once the answer starts), images, audio and video attached to a message for the models that read them (vision checkpoints, Gemma 4's audio, Unlimited-OCR-2's page images), the page's tools (`get_datetime`, `run_javascript` in a sandboxed worker) through `tools` and `tool_calls`, temperature, top-p, the longest reply, the system prompt, the speed of the last reply, *Stop* (closing the request stops the generation) |
-| **Image** | the Image mode of the wasm site on the server's image models (Stable Diffusion, SD 3 / 3.5, FLUX.1, Chroma, Qwen-Image, OmniGen2, Step1X-Edit, BAGEL, Janus-Pro, MiniMax-H3-Image, MOSS-Image / Kromoss): text to image, the catalog's presets (`kromoss-dmd2`, ...: a base model with LoRAs and settings) offered for loading next to the models, and with an input image the edit endpoint (instruction edits, image to image, a mask for inpainting), size, steps and guidance (empty: the pipeline's own), seed, what to leave out; the request is streamed (`stream: true`, [image progress](server.md#image-progress)), so the page says what it waits for (another request, the download, the load) and then *Step N of M*; *Save as PNG* |
+| **Image** | Generate, edit, inpaint, upscale or make a panorama, depending on the selected model. Follow [progress](server.md#image-progress) through download, load and generation. The result shows dimensions, worker, steps, timing and seed when available. Choose *Reuse seed* to keep the exact seed for the next run. With [Qwen-Image-Layered](qwen-image.md#serve-qwen-image-layered), separate an input into transparent layers, toggle their visibility, save individual PNGs or use a layer as input. |
 | **Transcribe** | Choose a file (including video) or record a 16 kHz WAV in the page. Transcribe or, when supported, translate into English. View timed segments. Copy or download plain text, SRT or WebVTT. Options include language, word timings, temperature, beam size and an initial prompt. For [GigaAM Emo](gigaam.md), view the predicted label and probabilities for the whole recording, copy the label or download the scores as JSON. |
 | **Speak** | text to speech (the speech models, and LFM3-Omni's) with a voice picker filled from [`/v1/audio/voices`](server.md#spoken-replies-lfm3-omni-haru) (the model is loaded to list them; ZONOS3's with their language, a text field for pretrained Orpheus checkpoints, which take any name), temperature, top-p, repetition penalty and seed; each clip with a player and a *Download WAV* link |
 | **Voice chat** | the models that answer in speech (LFM3-Omni, Haru): a recording from the microphone or an audio file (made into a 24 kHz WAV in the page), and for LFM3-Omni a typed question too; the system prompt (Haru: its character card), Haru's voice reference clip and longest answer, the seed; each turn with your recording, the model's transcript, a player and *Download WAV* (`/v1/chat/completions` with `modalities: ["text", "audio"]`) |
@@ -154,6 +154,11 @@ dialog says which quants the repository has), one file of a repository, a path o
 A loaded model joins the API's model list (`GET /v1/models`) under its name: what the GUI loads,
 other clients can use, and the memory budget unloads the least recently used idle models as
 `serve` does. A model loaded again with other options replaces the earlier one of that name.
+
+On **Models**, downloaded dependencies such as the SNAC audio codec,
+Depth Pro’s focal estimator and the LongCat video base carry a *component*
+badge. The row explains what uses the files. Choose *Set up* to open
+the parent model that runs inference.
 
 ### Connecting other programs
 
