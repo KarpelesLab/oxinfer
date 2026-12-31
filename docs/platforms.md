@@ -1137,6 +1137,19 @@ video, audio and matrix-unit kernels: every family's, compiled together for the 
 above), Inkling-2's 4.4 s, and a model of seven formats compiles seven libraries one
 after the other (4.2 s of Qwen4's 8.5).
 
+Several step sizes can share a compiled kernel. The SIMD-group matrix
+kernels use one tile for one through eight tokens and two for nine
+through sixteen. The four-token sweeps read the actual count at run
+time. Sharing those kernels cut the number of kernels across the format
+libraries from 2,454 to 2,159 on the M3 Ultra.
+
+With Qwen4-35B-A3B GSQ-RCO IQ2_S on that Mac, loading with an empty
+kernel cache took 13.99 and 14.06 s, down from 15.59 and 15.72 s.
+The two builds ran in opposite orders with the `ci` profile, all
+features and the default on-demand loading. With cached kernels both
+took 0.78–0.79 s. All runs matched the greedy token IDs and top-five
+log probabilities over four steps after the same 64 prompt tokens.
+
 By default, each format library loads on first use. For a mixed GGUF,
 `OXINFER_METAL_PRECOMPILE=4` lets the backend load up to four format
 libraries concurrently when the model opens. Each worker checks the

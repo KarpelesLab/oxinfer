@@ -586,6 +586,17 @@ impl MvkKind {
     fn suffix(self) -> &'static str {
         ["", "h", "s", "p", "q", "w", "o", "oh", "op"][self as usize]
     }
+    /// Token count baked into the compiled kernel. The sweep loop reads
+    /// `q.ntok` and uses one token's reduction storage whatever its length.
+    /// The matrix loop needs one tile up to eight tokens and two above
+    /// that. Share those pipelines across all the step sizes they cover.
+    fn kernel_tokens(self, tt: usize) -> usize {
+        match self {
+            MvkKind::Sweeps => 16,
+            MvkKind::Mma => tt.max(8),
+            _ => tt,
+        }
+    }
     /// The kinds reduced token by token (`mvk_one` in the shader).
     pub(crate) fn per_token(self) -> bool {
         matches!(self, MvkKind::OneF | MvkKind::OneH | MvkKind::OneP)
@@ -799,6 +810,7 @@ impl MvFmt {
         format!("{}({rest}, {tt}, {}, {}, {})", mac.replacen("MV_", "MVK_", 1), kind as u8, g.g, g.c)
     }
     fn mvk_name(self, nr: usize, ks: usize, tt: usize, kind: MvkKind, g: MvkGeo) -> String {
+        let tt = kind.kernel_tokens(tt);
         format!("mvk_{}_{nr}_{ks}_{tt}{}{}", self.name(), kind.suffix(), g.suffix())
     }
     /// The kernel's weight type, x chunk type and chunk size, and the `MKX_` constructor of the
@@ -1031,6 +1043,7 @@ pub(crate) fn format_kernels_src(format: &str) -> Option<String> {
     // arithmetic), more rows per threadgroup (each x chunk loaded once for them).
     for ks in [1, 2, 4] {
         if f.specialized() || ks == 4 {
+            let mut kernels = Vec::new();
             for tt in MVK_CLASSES {
                 // The variants of short and long rows (decode_mvk_bench: all of them).
                 let mut vs: Vec<(usize, MvkKind, MvkGeo)> = if mvk_all_for(f, tt) {
@@ -1086,11 +1099,12 @@ pub(crate) fn format_kernels_src(format: &str) -> Option<String> {
                         }
                     }
                 }
-                vs.sort_by_key(|&(nr, kind, g)| (nr, kind as u8, g));
-                vs.dedup();
-                for (nr, kind, g) in vs {
-                    let _ = writeln!(s, "{}", f.instantiate_k(nr, ks, tt, kind, g));
-                }
+                kernels.extend(vs.into_iter().map(|(nr, kind, g)| (kind.kernel_tokens(tt), nr, kind, g)));
+            }
+            kernels.sort_unstable_by_key(|&(tt, nr, kind, g)| (tt, nr, kind as u8, g));
+            kernels.dedup();
+            for (tt, nr, kind, g) in kernels {
+                let _ = writeln!(s, "{}", f.instantiate_k(nr, ks, tt, kind, g));
             }
         }
     }
@@ -13975,6 +13989,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn matrix_and_sweep_kernels_share_equivalent_token_counts() {
+        let fmt = MvFmt::Gguf(GgmlType::Q4_K);
+        let src = format_kernels_src(fmt.name()).unwrap();
+        let matrix = |tt| fmt.mvk_name(8, 4, tt, MvkKind::Mma, MVK_MMA_GEO);
+        let sweep = |tt| fmt.mvk_name(2, 4, tt, MvkKind::Sweeps, MvkGeo::ONE);
+        for tt in MVK_CLASSES {
+            let mma = matrix(tt);
+            assert_eq!(mma, matrix(if tt > 8 { 16 } else { 8 }));
+            assert_eq!(src.matches(&format!("({mma},")).count(), 1);
+            assert_eq!(sweep(tt), sweep(16));
+            assert_eq!(MvkKind::Float.kernel_tokens(tt), tt);
+        }
+        assert_ne!(matrix(8), matrix(16));
     }
 
     /// The SIMD-group matrix kernels ([`MvkKind::Mma`]) of NVFP4, Q8_0, IQ4_XS, Q4_K and oxinfer Q4 (with no
