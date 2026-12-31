@@ -761,6 +761,91 @@ at 1 / 2 / 4 / 8 requests of UD-Q4_K_M over 300 tokens (13.6 / 21.0 / 37.7 / 63.
 rows that day), every reply the one its request gets alone; UD-Q3_K_XL 16.0 / 29.8 / 51.8 /
 88.1 (15.5 / 19.0 / 34.3 / 59.3).
 
+### Batched decode on the DGX Spark and M3 Ultra (December 31)
+
+The largest gains came from keeping several independent replies in flight.
+These are aggregate decode rates across all sessions, measured with warm
+kernels and local checkpoints. HTTP queueing, prompt processing and model
+load time are outside the timed decode loop.
+
+**DGX Spark, GB10.** Qwen4-35B-A3B UD-Q4_K_M uses a wider exact decode
+plan for groups of 9 to 16 and splits larger batches into balanced groups.
+See [CUDA plans](cuda-plans.md) for the projection kernels and fallback
+rules. Each column below gives both runs, in tokens/s. The order was
+baseline, updated, updated, baseline. Each build used its own kernel cache.
+
+| Sessions | Baseline `78ac3d55` | Updated `237c5eea` |
+|---:|---:|---:|
+| 8 | 178.7 / 191.6 | 196.4 / 195.2 |
+| 9 | 128.6 / 136.4 | 198.3 / 203.7 |
+| 12 | 155.4 / 166.6 | 221.7 / 225.1 |
+| 16 | 181.2 / 189.0 | 244.6 / 250.1 |
+| 24 | 179.0 / 191.3 | 228.7 / 228.2 |
+| 32 | 178.3 / 192.0 | 257.2 / 256.7 |
+
+The first baseline pass was slower. Even comparing the higher baseline
+to the lower updated result, the 16-session gain was 29%. In a separate
+single-session run, the median over five 128-token generations moved from
+55.6 to 56.3 tokens/s. At 512 prompt tokens the two medians over seven runs
+were 1952 and 1937 before, 2040 and 2030 after. Mistral 5 Nano processed
+16,384 tokens at 509 and 521 tokens/s before, 539 and 543 after. Its
+selected positions, hidden states and logits matched, including all
+3,145,728 logits in the 12-step replay.
+
+To repeat the Qwen4 comparison, set `MODEL` to the first local GGUF shard.
+Run the following in each checkout with a separate `OXINFER_KERNEL_CACHE`.
+The row benchmark starts each session at a different offset in the
+corpus, with 137 prompt tokens.
+
+```sh
+cargo build --locked --profile ci --all-features --example rows_bench --example parity_bench
+export OXINFER_ROWS_CORPUS=tools/bench/corpus.txt
+target/ci/examples/rows_bench "$MODEL" 18 1,8,16
+target/ci/examples/rows_bench "$MODEL" 48 1,2,4,8,9,12,16,24,32
+target/ci/examples/parity_bench "$MODEL" pp=160,512,2048 tg=0 reps=7 device=cuda lookup=0 draft=none mtp=0
+target/ci/examples/parity_bench "$MODEL" pp= tg=128 reps=5 device=cuda lookup=0 draft=none mtp=0
+```
+
+**M3 Ultra, 96 GiB.** The comparison isolated the Metal changes from
+`78ac3d55` through the Nano MXFP4 kernels. Each cell shows median tokens/s
+before and after, with four runs per build in alternating order.
+
+| Model | One session | Two sessions | Eight sessions |
+|---|---:|---:|---:|
+| Qwen4-35B-A3B GSQ-RCO IQ2_S | 113.60 → 116.20 | 166.20 → 165.25 | 282.80 → 318.70 |
+| Qwen4-35B-A3B UD-Q4_K_M | 108.40 → 109.20 | 175.85 → 175.75 | 335.65 → 355.05 |
+| Qwen3-8B Q4_K_M | 109.85 → 109.85 | 124.00 → 124.15 | 329.35 → 364.35 |
+| Muse Glimmer NVFP4 | 41.60 → 41.75 | 59.05 → 59.25 | 165.60 → 184.30 |
+| Mistral 5 Nano | — | 96.05 → 99.35 | 185.05 → 198.75 |
+
+The GGUFs used the corpus above and 64 timed steps. Glimmer used a
+37-token prompt and 28 steps, Nano 31 tokens and 26 steps. Each run had
+two warm-up steps. Extra page faults affected the first Qwen4 baseline
+run. Omitting the first run of each build still gave 12.4% and 5.6%
+gains at eight sessions. At two sessions Qwen4 was slightly slower.
+
+### Prompt snapshot costs (December 31)
+
+New sessions share their initial snapshot index until it changes. Each
+session still owns its conversation. For a tiny CPU Inkling model on a
+DGX Spark, 15 additional sessions with 64 synthetic snapshots of 65,536
+token IDs each added 257 MiB of RSS before sharing and 17 MiB after.
+Creating the sessions took 89–92 ms before and 4–6 ms after. An empty
+index cost 17 MiB in both builds. These figures measure the index and
+sessions before inference, excluding any subsequent KV growth.
+
+A lookup over 32 such snapshots took 553 µs before and 151–152 µs after
+comparing token IDs in blocks, with a near-complete match. At 300 shared
+tokens the cost fell from 2.8 to 1.1 µs. A mismatch after three tokens
+took 0.13–0.15 µs before and 0.16 µs after.
+
+The status page groups snapshots by fingerprint and tracks the paths
+seen on each scan. Using hash tables for both reduced a warm
+`GET /api/web/prompt-cache` on 4,096 small snapshots and 128 fingerprints
+from 250 ms to 5–6 ms on the Spark. The JSON matched in all four test
+inventories. For frequent monitoring of live expert counters, administrators
+can [skip disk scans over MCP](mcp.md#inspect-local-caches).
+
 ## Idle sessions on the host (December 30)
 
 Each model's sessions now share a tokenizer and build one token trie on
