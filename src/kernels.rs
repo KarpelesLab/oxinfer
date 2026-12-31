@@ -392,10 +392,10 @@ pub fn matmul_multi_post(jobs: &mut [(&[u16], usize, &mut [f32])], n_in: usize, 
     // products too. The prompt GEMM sums in a different order.
     let prefill = t > decode_max_tokens();
     #[cfg(target_arch = "x86_64")]
-    if prefill && n_in.is_multiple_of(32) && (simd::avx512() || (t >= 24 && simd::avx2())) {
-        // On AVX2, keep bf16 packed for short spans until there are enough panels to
-        // reuse the expanded weights. Longer spans take the quantized driver (bf16 rows
-        // widen exactly, and the GEMM below takes these shapes too: the same bits).
+    if prefill && n_in.is_multiple_of(32) && ((t > 2 * TN && simd::avx512()) || (t >= 24 && simd::avx2())) {
+        // Keep bf16 packed until there are enough panels to reuse the expanded
+        // weights. AVX-512 reads two columns together and handles up to 16 tokens
+        // in a single pass. Longer spans use the blocked GEMM (the same bits).
         let mats: Vec<Bf16Mat> = jobs.iter().map(|(w, n_out, _)| Bf16Mat { w, n_out: *n_out, n_in }).collect();
         let mut qj: Vec<(&Bf16Mat, &mut [f32])> = mats.iter().zip(jobs.iter_mut()).map(|(m, (_, _, y))| (m, &mut **y)).collect();
         matmul_quant_multi_post_at(&mut qj, x, t, TN - 1, post);

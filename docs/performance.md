@@ -12880,6 +12880,35 @@ done
 Add `--profile` to see where the first timed pass spends its time.
 The benchmark also accepts `--quant bf16|q8|q4`.
 
+#### Mistral 5 Nano on the Threadripper CPU (December 31)
+
+For short prompts on AVX-512F, the BF16 GEMM now broadcasts two adjacent
+weights from one 32-bit load. It widens each half exactly and keeps the
+two fused multiply-adds in column order. Up to 16 tokens use the packed
+weights directly. At row strides divisible by 4 KiB, the kernel reads
+eight rows at a time to reduce L1 cache conflicts.
+
+The same native Nano checkpoint and `--cpu-bench` driver as above ran on
+a shared Threadripper 9970X with BF16 weights and in-place MXFP4 experts.
+Each build had four loads, alternating A/B/B/A then B/A/A/B. Each load
+ran one warmup and two timed passes per chunk size. The table reports
+median rates over eight timed passes per build, including the vocabulary
+projection at the end of each chunk. Hashes of all returned logits matched
+for each chunk size. Concurrent jobs affected these rates.
+
+| Threads | Tokens | Chunk size | Before (tok/s) | After (tok/s) |
+|---:|---:|---:|---:|---:|
+| 4 | 16 | 8 | 10.90 | 11.64 |
+| 4 | 16 | 16 | 16.00 | 17.15 |
+| 12 | 16 | 8 | 12.96 | 14.33 |
+| 12 | 16 | 16 | 20.89 | 22.15 |
+
+```sh
+export OXINFER_MISTRAL5_EXPERTS=inplace
+taskset -c 16-19 "$bench" --cpu-bench "$MODEL" --threads 4 --tokens 16 --chunks 8,16 --runs 2 --profile
+taskset -c 12-23 "$bench" --cpu-bench "$MODEL" --threads 12 --tokens 16 --chunks 8,16 --runs 2 --profile
+```
+
 #### Mistral 5 CPU expert batches (December 30)
 
 The CPU can run each selected expert on all its rows in short passes over

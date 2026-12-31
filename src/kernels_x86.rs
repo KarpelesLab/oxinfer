@@ -124,6 +124,11 @@ pub trait LoadW4: Copy + Load8 {
     unsafe fn bcast(p: *const Self) -> __m256;
     /// The same over 16 lanes. Inlined into `#[target_feature(enable = "avx512f")]` functions only.
     unsafe fn bcast16(p: *const Self) -> __m512;
+    /// Two consecutive columns. Only the bf16 kernel uses this.
+    #[inline(always)]
+    unsafe fn pair16(p: *const Self) -> [__m512; 2] {
+        [Self::bcast16(p), Self::bcast16(p.add(1))]
+    }
 }
 impl LoadW4 for u16 {
     #[inline(always)]
@@ -133,6 +138,16 @@ impl LoadW4 for u16 {
     #[inline(always)]
     unsafe fn bcast16(p: *const u16) -> __m512 {
         _mm512_set1_ps(f32::from_bits((*p as u32) << 16))
+    }
+    #[inline(always)]
+    unsafe fn pair16(p: *const u16) -> [__m512; 2] {
+        // Broadcast the packed pair once. Each bf16 widens exactly by
+        // putting its bits in the upper half of a float.
+        let v = _mm512_set1_epi32(p.cast::<i32>().read_unaligned());
+        [
+            _mm512_castsi512_ps(_mm512_slli_epi32::<16>(v)),
+            _mm512_castsi512_ps(_mm512_and_si512(v, _mm512_set1_epi32(-65536))),
+        ]
     }
 }
 impl LoadW4 for f32 {
@@ -708,12 +723,16 @@ pub unsafe fn gemm_tiles_avx512<W: LoadW4>(
             (xa, (t - c0).min(8))
         };
         let mut r = 0;
-        while r + 16 <= rows {
+        // A 4 KiB multiple between rows sends every bf16 stream to
+        // the same L1 set. Read eight rows at a time at these strides.
+        let narrow = std::mem::size_of::<W>() == 2 && n_in.is_multiple_of(2048);
+        while !narrow && r + 16 <= rows {
             gemm_x16_avx512::<W, 16>(w.add(r * n_in), n_in, xa, xb, y, n_out, rb + r, c0, cv);
             r += 16;
         }
-        if r < rows {
+        while r < rows {
             gemm_x16_avx512::<W, 8>(w.add(r * n_in), n_in, xa, xb, y, n_out, rb + r, c0, cv);
+            r += 8;
         }
         tile += 2;
     }
@@ -735,9 +754,21 @@ unsafe fn gemm_x16_avx512<W: LoadW4, const R: usize>(
     c_valid: usize,
 ) {
     let mut acc = [_mm512_setzero_ps(); R];
-    for k in 0..n_in {
+    let inputs = |k| {
         let lo = _mm512_castpd256_pd512(_mm256_castps_pd(_mm256_loadu_ps(xa.add(k * 8))));
-        let xv = _mm512_castpd_ps(_mm512_insertf64x4::<1>(lo, _mm256_castps_pd(_mm256_loadu_ps(xb.add(k * 8)))));
+        _mm512_castpd_ps(_mm512_insertf64x4::<1>(lo, _mm256_castps_pd(_mm256_loadu_ps(xb.add(k * 8)))))
+    };
+    let paired = if std::mem::size_of::<W>() == 2 { n_in / 2 * 2 } else { 0 };
+    for k in (0..paired).step_by(2) {
+        let (a, b) = (inputs(k), inputs(k + 1));
+        for r in 0..R {
+            let [u, v] = W::pair16(w.add(r * n_in + k));
+            acc[r] = _mm512_fmadd_ps(u, a, acc[r]);
+            acc[r] = _mm512_fmadd_ps(v, b, acc[r]);
+        }
+    }
+    for k in paired..n_in {
+        let xv = inputs(k);
         for r in 0..R {
             acc[r] = _mm512_fmadd_ps(W::bcast16(w.add(r * n_in + k)), xv, acc[r]);
         }
@@ -1698,7 +1729,7 @@ mod tests {
     /// The AVX-512 GEMM gives the AVX2 GEMM's bits: 8 to 40 rows, any number of panels (an odd
     /// last one included) and of valid tokens in the last panel, and it writes nothing else.
     fn gemm_wide<W: Wt>(seed: &mut u64) {
-        for n_in in [1usize, 7, 37, 96, 1056] {
+        for n_in in [1usize, 7, 37, 96, 1056, 2048] {
             let (n_out, rb) = (47usize, 3usize);
             let w: Vec<W> = (0..40 * n_in).map(|_| W::of(unit(seed))).collect();
             for t in [1usize, 7, 8, 9, 16, 17, 24, 29, 40] {
