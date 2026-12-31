@@ -5823,6 +5823,12 @@ impl Backend for MetalBackend {
             .map(|p| Box::new(p) as Box<dyn crate::gpu::decode::DecodePlan + 's>)
     }
 
+    // The exact 16-token plan holds independent KV and recurrent states
+    // for each row. Wider batches split at that limit (no 32-row plan).
+    fn wide_qwen4_rows(&self) -> bool {
+        gpu_class() == GpuClass::M3
+    }
+
     fn decode_plan_prefill<'s>(
         &'s self,
         g: &crate::gpu::decode::Graph,

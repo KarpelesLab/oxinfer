@@ -180,10 +180,17 @@ impl QwenModel<'_> {
         if self.gpu_decode_on()
             && let Some(be) = crate::gpu::active()
         {
-            // On GB10, keep Qwen4's expert and recurrent steps together
-            // even when the dense projections take two 16-row sweeps.
+            // Metal uses the exact verification plan up to 16 rows. GB10
+            // can also keep the expert and recurrent steps together when
+            // the dense projections take two 16-row sweeps.
             let wide = b > 8 && self.exp.is_some() && be.wide_qwen4_rows() && !crate::batch::fast_for(b);
-            let width = if wide { QWEN4_ROWS } else { 8 };
+            let width = if !wide {
+                8
+            } else if be.name() == "metal" {
+                MULTI_TOKENS
+            } else {
+                QWEN4_ROWS
+            };
             if b <= width
                 && let Some(l) = self.gpu_step_rows(sess, tokens)
             {

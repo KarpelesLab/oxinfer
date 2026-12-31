@@ -4,9 +4,10 @@
 //! (`oxinfer::qwen::tiny::write_qwen4_layers`) and its looped form. Six sessions at different
 //! positions (two short of the indexer's budget, the others attending sparsely; one across an
 //! EOS, where the n-grams restart), a set of them that changes from step to step and comes in
-//! either order, one-token steps of some of them in between, then one-token steps again on the
-//! sessions the rows advanced; bf16, Q8 and Q4 weights. The logits and the residual streams the
-//! MTP head reads are bit for bit the one-token steps', and the device took every batched step.
+//! either order, plus 9 to 17 sessions on the wider plans. Some sessions also take one-token
+//! steps between batches and after the last batch. The weights cover bf16, Q8 and Q4. Both the logits
+//! and the residual streams the MTP head reads match one-token steps bit for bit. The device
+//! takes every batched step.
 //! (`tests/cuda_qwen4.rs::qwen4_batched_rows_match_one_token_steps` is the same on CUDA.)
 //!
 //! On a Mac whose GPU is of the first generations the test runs a second time in a process of
@@ -36,6 +37,7 @@ fn qwen4_batched_rows_match_one_token_steps() {
         return;
     };
     let tune = std::env::var("OXINFER_METAL_TUNE").unwrap_or_default();
+    let wide = oxinfer::gpu::active().unwrap().wide_qwen4_rows() && !oxinfer::batch::fast_for(17);
     let (g, a) = ("linear_attention", "full_attention");
     for (what, layers, looped) in [
         ("base", oxinfer::qwen::tiny::QWEN4_LAYERS.to_vec(), false),
@@ -54,7 +56,10 @@ fn qwen4_batched_rows_match_one_token_steps() {
             if looped {
                 m.attach_loop(&ck, &Default::default()).unwrap();
             }
-            let lens = [3usize, 6, 17, 37, 61, 130];
+            let mut lens = vec![3usize, 6, 17, 37, 61, 130];
+            if wide {
+                lens.extend([1, 7, 11, 23, 5, 64, 18, 2, 25, 13, 4]);
+            }
             let mut alone = Vec::new();
             let mut toks: Vec<u32> = Vec::new();
             for (i, &n) in lens.iter().enumerate() {
@@ -71,15 +76,21 @@ fn qwen4_batched_rows_match_one_token_steps() {
             let (steps, rows_until, alone_at) = (25usize, 22usize, 19usize);
             let before = QwenModel::gpu_row_steps();
             for step in 0..steps {
-                // Three or four of the sessions a step, all six once, two once; then the same
-                // four, but for a step of two others and a step two of the four take alone.
+                // Move between the 8- and 16-token plans on the same caches.
+                // Finish with one-token steps on all the extra sessions too.
                 let live: Vec<usize> = match step {
+                    5 if wide => (0..16).collect(),
                     5 => (0..lens.len()).collect(),
+                    6 if wide => (0..9).collect(),
+                    7 if wide => (0..13).collect(),
+                    8 if wide => (0..15).collect(),
+                    10 if wide => (0..17).collect(),
+                    _ if wide && step == rows_until => (0..lens.len()).collect(),
                     9 => vec![1, 4],
                     13..=17 | 20 | 21 => vec![0, 2, 3, 5],
                     18 => vec![1, 4],
                     19 => vec![0, 3],
-                    _ => (0..lens.len()).filter(|j| (step * 5 + j * 3) % 7 < 4).collect(),
+                    _ => (0..6).filter(|j| (step * 5 + j * 3) % 7 < 4).collect(),
                 };
                 let ts: Vec<u32> = live.iter().map(|&j| toks[j]).collect();
                 let want: Vec<Vec<f32>> = live.iter().map(|&j| m.forward(&mut alone[j], &[toks[j]])).collect();
@@ -122,7 +133,8 @@ fn qwen4_batched_rows_match_one_token_steps() {
             }
             assert_eq!(
                 QwenModel::gpu_row_steps() - before,
-                rows_until as u64 - 1,
+                // With the wider plan, 17 sessions split into steps of nine and eight.
+                rows_until as u64 - 1 + u64::from(wide),
                 "{what} {quant:?} {tune}: batched steps the device took as rows"
             );
         }
