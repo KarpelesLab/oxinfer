@@ -148,6 +148,18 @@ unsafe fn shr_and(v: __m256i, n: i32, mask: i8) -> __m256i {
     _mm256_and_si256(_mm256_srl_epi16(v, _mm_cvtsi32_si128(n)), _mm256_set1_epi8(mask))
 }
 
+/// AVX2 unpacks one MXFP4 block at a time. Keep the scalar
+/// exponent conversion, including both subnormals, off that loop.
+static MX_HALF: [f32; 256] = {
+    let mut scales = [0.0; 256];
+    let mut i = 0;
+    while i < scales.len() {
+        scales[i] = e8m0_half(i as u8);
+        i += 1;
+    }
+    scales
+};
+
 /// `decode_i8` with the int8 values unpacked in registers: the same `q`, `s`, `m` and return
 /// value, bit for bit. Formats without a vector unpacker go through `decode_i8`.
 #[inline(always)]
@@ -176,7 +188,7 @@ unsafe fn unpack(kind: GgmlType, b: &[u8], q: &mut [i8; QK_K], s: &mut [f32; 16]
         MXFP4 => {
             debug_assert!(b.len() >= 17);
             st(q, 0, lookup(&KVALUES_MXFP4, nibbles(p.add(1))));
-            s[..2].fill(e8m0_half(b[0]));
+            s[..2].fill(MX_HALF[b[0] as usize]);
             false
         }
         NVFP4 => {
@@ -3800,6 +3812,21 @@ mod tests {
             b[r.clone()].copy_from_slice(&sane[r]);
         }
         v
+    }
+
+    #[test]
+    fn avx2_mxfp4_exponents_match_decode() {
+        if skip() {
+            return;
+        }
+        let (mut q, mut s, mut m) = ([0i8; QK_K], [0f32; 16], [0f32; 16]);
+        for e in 0..=255u8 {
+            let mut b = [0u8; 17];
+            b[0] = e;
+            // SAFETY: checked AVX2, one complete MXFP4 block.
+            unsafe { unpack_avx2(GgmlType::MXFP4, &b, &mut q, &mut s, &mut m) };
+            assert_eq!([s[0].to_bits(), s[1].to_bits()], [e8m0_half(e).to_bits(); 2]);
+        }
     }
 
     /// The vector unpackers give `decode_i8`'s int8 values, scales and offsets bit for bit.
