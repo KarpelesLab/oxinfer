@@ -2738,11 +2738,14 @@ memory first within a type); `OXINFER_VULKAN_DEVICE=N` picks the device listed a
   128-wide key and value heads. Unsupported graphs, including routed experts, still
   use the individual matrix kernels where possible.
 - **Cache space.** A whole step needs a second copy of the f32 keys and values
-  on the device, plus one score per query head per position. Each session grows
-  this storage in powers of two from 64 positions. New rows go back to the host
-  after each step so generation can continue if the next allocation fails.
-  The first step after prompt processing, cache release or growth copies the
-  host prefix to the device. Subsequent steps upload only changed rows.
+  on the device, plus one score per query head per position. The allocation grows in
+  powers of two from 64 positions. Sliding attention caps each layer at its largest
+  window rounded up to a power of two, reusing those rows in a ring. A shared layer
+  keeps the full prefix if any reader requires it. The host keeps every position.
+  After prompt processing, growth, cache release or a rewind past overwritten rows,
+  oxinfer restores the required prefix or suffix from the host. Ordinary steps upload
+  only changed rows and return new ones to the host for recovery. Set
+  `OXINFER_GPU_PLAN_DEBUG=1` to see the session allocation in bytes.
   Qwen3.5 also keeps a device copy of the recurrent state (about 19 MB on the
   0.8B model). Each step returns it to the host for snapshots and fallback.
 - **Prompt arithmetic.** For 16 or more tokens the kernel is a tiled GEMM (a 64 x 64 tile of outputs

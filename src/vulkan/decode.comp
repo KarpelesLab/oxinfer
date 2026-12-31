@@ -93,18 +93,20 @@ void rotary() {
             z=(j==low)?head[low]*c-head[high]*s:head[high]*c+head[low]*s;
         }
         if (q) a[p.y+hh*p.hd+j]=z;
-        else kv[((p.pos+(v?p.cap:0))*p.nkv+hh)*p.hd+j]=z;
+        else kv[(((p.pos&(p.cap-1))+(v?p.cap:0))*p.nkv+hh)*p.hd+j]=z;
     }
 }
 
 // Cache layout [K, V, score scratch], K and V each [cap, nkv, hd].
+// Sliding layers keep a power-of-two ring for K and V. Their score
+// scratch is contiguous in chronological order starting at position first.
 // Compute 32 dot products per group, with eight lanes per position.
 void scores(uint first, uint h, uint offset) {
     uint i=gl_LocalInvocationIndex, lane=i%8;
     uint t=first+gl_WorkGroupID.x*32+i/8;
     float sum=0;
     if (t<=p.pos) {
-        uint k=(t*p.nkv+h/(p.nh/p.nkv))*p.hd;
+        uint k=((t&(p.cap-1))*p.nkv+h/(p.nh/p.nkv))*p.hd;
         for (uint j=lane; j<p.hd; j+=8) sum=fma(a[p.x+h*p.hd+j],kv[k+j],sum);
     }
     tmp[i]=sum;
@@ -112,22 +114,22 @@ void scores(uint first, uint h, uint offset) {
         barrier();
         if (lane<s) tmp[i]+=tmp[i+s];
     }
-    if (lane==0 && t<=p.pos) kv[offset+t]=tmp[i]*p.scale;
+    if (lane==0 && t<=p.pos) kv[offset+(t-first)]=tmp[i]*p.scale;
 }
 
 void probabilities(uint first, uint offset) {
     uint i=gl_LocalInvocationIndex;
     float m=-3.402823466e+38;
-    for (uint j=first+i; j<=p.pos; j+=256) m=max(m,kv[offset+j]);
+    for (uint j=first+i; j<=p.pos; j+=256) m=max(m,kv[offset+(j-first)]);
     m=reduce(m,true);
     float sum=0;
     for (uint j=first+i; j<=p.pos; j+=256) {
-        float v=exp(kv[offset+j]-m);
-        kv[offset+j]=v;
+        float v=exp(kv[offset+(j-first)]-m);
+        kv[offset+(j-first)]=v;
         sum+=v;
     }
     float inv=1.0/reduce(sum,false);
-    for (uint j=first+i; j<=p.pos; j+=256) kv[offset+j]*=inv;
+    for (uint j=first+i; j<=p.pos; j+=256) kv[offset+(j-first)]*=inv;
 }
 
 void mix_values(uint first, uint h, uint offset) {
@@ -136,7 +138,7 @@ void mix_values(uint first, uint h, uint offset) {
     float sum=0;
     if(j<p.hd){
         uint k=(p.cap*p.nkv+h/(p.nh/p.nkv))*p.hd+j;
-        for(uint t=first+i/32; t<=p.pos; t+=8) sum=fma(kv[offset+t],kv[k+t*p.nkv*p.hd],sum);
+        for(uint t=first+i/32; t<=p.pos; t+=8) sum=fma(kv[offset+(t-first)],kv[k+(t&(p.cap-1))*p.nkv*p.hd],sum);
     }
     tmp[i]=sum;
     for (uint s=128; s>=32; s>>=1) {

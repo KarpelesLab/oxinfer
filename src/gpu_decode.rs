@@ -1996,7 +1996,7 @@ impl Slot {
     pub fn kv_grows(&self, _pos: usize) -> bool {
         #[cfg(all(feature = "gpu", target_pointer_width = "64", not(target_arch = "wasm32")))]
         if let Some(s) = self.0.as_ref().and_then(|s| s.downcast_ref::<crate::vulkan::decode::Session>()) {
-            return s.cap < _pos;
+            return s.grows(_pos);
         }
         #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
         if let Some(s) = &self.0 {

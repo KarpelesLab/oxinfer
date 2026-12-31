@@ -104,15 +104,21 @@ struct Layer {
     nkv: usize,
     hd: usize,
     heads: usize,
+    // Largest window of all readers. A single global reader requires
+    // the entire prefix, even when other layers read only a suffix.
+    bound: usize,
     written: bool,
 }
 impl Layer {
     fn width(&self) -> usize {
         self.nkv * self.hd
     }
+    fn cap(&self, cap: usize) -> usize {
+        cap.min(self.bound)
+    }
     fn size(&self, cap: usize) -> Option<usize> {
         // Keys and values are followed by a scratch row for each query head.
-        (2 * self.width() + self.heads).checked_mul(cap)
+        (2 * self.width() + self.heads).checked_mul(self.cap(cap))
     }
 }
 
@@ -120,10 +126,14 @@ pub(crate) struct Session {
     owner: Arc<()>,
     layers: Vec<Allocation>,
     history: Option<Allocation>,
-    pub(crate) cap: usize,
+    cap: usize,
+    bound: usize,
     len: usize,
 }
 impl Session {
+    pub(crate) fn grows(&self, len: usize) -> bool {
+        self.cap < len.min(self.bound)
+    }
     pub(crate) fn bytes(&self) -> usize {
         self.layers.iter().chain(&self.history).map(|a| a.buf.size as usize).sum()
     }
@@ -525,6 +535,9 @@ impl Builder<'_> {
                     return None;
                 }
                 l.heads = l.heads.max(nh);
+                // A power of two lets the shader wrap with a mask.
+                let bound = window.and_then(usize::checked_next_power_of_two).unwrap_or(usize::MAX);
+                l.bound = l.bound.max(bound);
                 let mut p = Params {
                     x: self.view(q, nh * hd)?,
                     y: self.view(out, nh * hd)?,
@@ -681,7 +694,7 @@ impl<'a> Plan<'a> {
             .0
             .as_ref()
             .and_then(|s| s.downcast_ref::<Session>())
-            .is_some_and(|s| Arc::ptr_eq(&s.owner, &self.owner) && s.cap >= len);
+            .is_some_and(|s| Arc::ptr_eq(&s.owner, &self.owner) && !s.grows(len));
         if !reuse {
             // Release the old copy first. The host holds all committed rows.
             slot.0 = None;
@@ -700,8 +713,12 @@ impl<'a> Plan<'a> {
                     None
                 },
                 cap,
+                bound: self.layers.iter().map(|l| l.bound).max().unwrap_or(0),
                 len: 0,
             }));
+            if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
+                eprintln!("vulkan decode: session allocated {} bytes at {len} tokens", slot.bytes());
+            }
         }
         slot.0.as_mut()?.downcast_mut()
     }
@@ -781,10 +798,11 @@ impl<'a> Plan<'a> {
                     }
                     launch((p as *const Gdn).cast(), size_of::<Gdn>(), *gx, *gy);
                 }
-                Command::Compute { p, groups, .. } => {
+                Command::Compute { p, groups, layer } => {
                     unsafe {
                         vk.vkCmdBindPipeline(st.cmd, BIND_POINT_COMPUTE, be.pipelines[STEP_PIPELINE]);
                     }
+                    let cap = layer.map_or(cap, |i| self.layers[i].cap(cap as usize) as u32);
                     let params = Params { pos, cap, ..*p };
                     let n = if p.window == 0 { pos + 1 } else { p.window.min(pos + 1) };
                     let gx = if p.op == 7 { n.div_ceil(32) } else { *groups };
@@ -859,9 +877,20 @@ impl DecodePlan for Plan<'_> {
         if be.staged {
             ny += self.state_len;
         }
-        let first = |kept: usize| s.pos.min(session.len).min(kept);
+        let first = |l: &Layer, kept: usize| {
+            // After a rewind, older rows may have been overwritten, even
+            // by an uncommitted scratch step. Restore the entire visible
+            // suffix in that case. The current row uses one ring entry.
+            let cap = l.cap(session.cap);
+            let begin = (s.pos + 1).saturating_sub(cap);
+            if s.pos < session.len && session.len >= cap {
+                begin
+            } else {
+                s.pos.min(session.len).min(kept).max(begin)
+            }
+        };
         for (cache, l) in s.kv.iter().zip(&self.layers) {
-            nx += 2 * l.width() * (s.pos - first(cache.kept));
+            nx += 2 * l.width() * (s.pos - first(l, cache.kept));
             if !s.scratch {
                 ny += 2 * l.width();
             }
@@ -901,10 +930,21 @@ impl DecodePlan for Plan<'_> {
         }
         send(arena, self.rope as usize, s.rope_cs);
         for ((cache, l), dev) in s.kv.iter().zip(&self.layers).zip(&session.layers) {
-            let from = first(cache.kept) * l.width();
+            let from = first(l, cache.kept);
+            if from == s.pos {
+                continue;
+            }
+            let cap = l.cap(session.cap);
             let (k, v) = cache.data();
-            send(dev.buf.buffer, from, &k[from..]);
-            send(dev.buf.buffer, session.cap * l.width() + from, &v[from..]);
+            let width = l.width();
+            let at = from % cap;
+            let mid = s.pos.min(from + cap - at);
+            for (src, base) in [(k, 0), (v, cap)] {
+                send(dev.buf.buffer, (base + at) * width, &src[from * width..mid * width]);
+                if mid < s.pos {
+                    send(dev.buf.buffer, base * width, &src[mid * width..]);
+                }
+            }
         }
         if upload_state && let Some(all) = &session.history {
             for (block, src) in self.states.iter().zip(s.states.iter()) {
@@ -937,8 +977,10 @@ impl DecodePlan for Plan<'_> {
         }
         if !s.scratch {
             for (l, dev) in self.layers.iter().zip(&session.layers) {
-                get(dev.buf.buffer, s.pos * l.width(), l.width());
-                get(dev.buf.buffer, (session.cap + s.pos) * l.width(), l.width());
+                let cap = l.cap(session.cap);
+                let row = s.pos % cap;
+                get(dev.buf.buffer, row * l.width(), l.width());
+                get(dev.buf.buffer, (cap + row) * l.width(), l.width());
             }
         }
         if let Some(all) = &session.history {
@@ -1235,12 +1277,23 @@ mod tests {
                     },
                 );
                 assert!(ok);
-                // Quarter turn. Scores against older rows are zero and the
-                // two queries see a 1 and 0 respectively for the new row.
+                // Quarter turn. The queries are [0,1] and [-1,0]. Include
+                // previous nonzero rows in the reference after a wrap.
+                let (keys, values) = cache.data();
                 for (h, weight) in [std::f32::consts::E, 1.].into_iter().enumerate() {
-                    let p = weight / (weight + pos.min(70) as f32);
-                    assert!((hidden[h * 2] - p * value).abs() < 2e-6, "{hidden:?}");
-                    assert!((hidden[h * 2 + 1] - p * 5.).abs() < 2e-6);
+                    let mut total = weight;
+                    let mut sum = [weight * value, weight * 5.];
+                    for t in pos.saturating_sub(70)..pos {
+                        let score = if h == 0 { keys[2 * t + 1] } else { -keys[2 * t] };
+                        let w = score.exp();
+                        total += w;
+                        for j in 0..2 {
+                            sum[j] += w * values[2 * t + j];
+                        }
+                    }
+                    for j in 0..2 {
+                        assert!((hidden[h * 2 + j] - sum[j] / total).abs() < 2e-6, "pos {pos}, {hidden:?}");
+                    }
                 }
                 assert_eq!(cache.len, pos + usize::from(!scratch));
                 if !scratch {
@@ -1269,6 +1322,33 @@ mod tests {
             assert_eq!(slot.release_kv(), bytes);
             assert_eq!(slot.bytes(), 0);
             step(&mut cache, &mut slot, false, 4.);
+            // A host prefix longer than the ring spans both physical runs.
+            // Scratch at 220 overwrites 92, which is needed at 136 again.
+            let bytes = slot.bytes();
+            cache.truncate(0);
+            let mut keys = [0.; 440];
+            let mut values = [0.; 440];
+            for t in [92, 149, 150, 203] {
+                keys[2 * t] = 1.;
+                values[2 * t + 1] = 7.;
+            }
+            cache.push(&keys, &values, 220);
+            step(&mut cache, &mut slot, true, 7.);
+            cache.truncate(136);
+            step(&mut cache, &mut slot, false, 8.);
+            cache.push(&keys[274..], &values[274..], 83);
+            step(&mut cache, &mut slot, false, 3.);
+            step(&mut cache, &mut slot, false, 5.);
+            cache.truncate(138);
+            step(&mut cache, &mut slot, false, 6.);
+            assert_eq!(slot.bytes(), bytes);
+            assert!(!slot.kv_grows(4096));
+            // A shared layer with any global reader must grow normally.
+            if let Op::Attend { window, .. } = &mut g.ops[1] {
+                *window = None;
+            }
+            let global = Plan::new(&be, &g).unwrap();
+            assert_eq!(global.layers[0].cap(4096), 4096);
             g.bufs[0] = 7;
             assert!(Plan::new(&be, &g).is_none());
         }
