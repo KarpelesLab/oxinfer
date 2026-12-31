@@ -2646,7 +2646,7 @@ from loopback addresses. Every user of the machine is local too.
   opencode), and any path that is not in the list above. A request for `MODEL@PROFILE` is
   refused the same way (a profile is logged and trained from).
 
-**Which models.** A user key may name a model that is downloaded where the request can run:
+**Which models.** A user key may use an operator-configured [local Neutrino-2 server](neutrino.md) for chat completions. Native models must be downloaded where the request can run.
 
 - a listed model that is loaded, or whose files are on this machine's disk (a path, or a
   repository in the cache);
@@ -3233,6 +3233,7 @@ reads `~/.cache/oxinfer/keys` too, `keys_dir=none` for none), `--cors ORIGIN`, `
 `--prompt-cache DIR|auto|none` and `--prompt-cache-gb F` (the chat models' prompt cache),
 `--learn-dir DIR|none` (the [profiles](#profiles-episodes-and-outcomes)' logs and adapters),
 `--opencode-context N|none` (the cap on the context written to [opencode](#opencode)'s entries),
+`--fermion-port PORT` ([Neutrino-2 on loopback](neutrino.md), disabled by default),
 `--response-store-mb N` ([stored responses](#stored-responses), default 0),
 `--thinking-key KEY` (the key of [thinking signatures](#anthropic-messages-api)),
 `--listen ADDR:PORT[,public=N]` (repeatable), `--tls-cert FILE --tls-key FILE`, `--tls-dir DIR|none`, `--no-tls`,

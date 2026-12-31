@@ -166,6 +166,12 @@ same filters and set `offset` to `next_offset` until it is null. The default
 limit is 10 and the maximum is 50. A catalog match alone says nothing about
 availability. Pass the exact `id` from `oxinfer_models` to the inference tool.
 
+For [Neutrino-2](neutrino.md), the catalog describes the external weights.
+A server started with `--fermion-port` also lists a `runtime: "fermion"` chat
+ID in `oxinfer_models`. Use that ID with `oxinfer_chat`. The separate local
+runtime manages the weights, so a user key can use this route even with
+`downloaded: false`.
+
 ## Run inference
 
 These tools require `model` and use the corresponding [server API](server.md).

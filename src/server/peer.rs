@@ -10,6 +10,8 @@
 //! forwarded request carries [`FORWARDED`] and is never forwarded again, so two servers may name
 //! each other.
 
+pub(super) mod fermion;
+
 use super::cluster::{Cluster, link::Link, place};
 use super::tls_client::{self, Https, Known, Scheme, Target};
 use super::watch::{self, WatchOptions};

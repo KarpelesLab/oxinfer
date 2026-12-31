@@ -30,7 +30,7 @@ pub(super) fn tools(_ctx: &Context<'_>) -> Vec<Value> {
         "Generate a chat reply. Supply prompt for one turn or OpenAI messages for history, vision and tool results. Use response_format for structured output.",
         json!({"prompt":text,"system":text,"messages":messages,"tools":functions,"tool_choice":{"type":["string","object"]},
             "response_format":{"type":"object","examples":[{"type":"json_object"},{"type":"json_schema","json_schema":{"name":"answer","schema":{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]}}}]},
-            "temperature":number,"max_tokens":int,"seed":int}),
+            "temperature":number,"max_tokens":int,"max_completion_tokens":int,"seed":int,"reasoning_effort":{"type":["string","integer"]},"enable_thinking":flag,"thinking_budget":int}),
         &[],
     );
     inference(

@@ -1384,6 +1384,65 @@ pub(super) fn spoken_input(api: &Api, body: &Value, temp: &mut TempFiles) -> Api
     })
 }
 
+// Forward only the chat inputs supported by Fermion. In particular, the
+// request cannot provide a target, a cache location or any HTTP headers.
+fn fermion_chat(port: u16, req: ChatRequest, body: &Value) -> ApiResult<Output> {
+    let unsupported = |feature: &str| ApiError::bad(format!("Neutrino-2 via Fermion does not support {feature}"));
+    if req.profile.is_some() || req.params.n != 1 || req.params.logprobs.is_some() || req.return_token_ids {
+        return Err(unsupported("profiles, multiple choices, log probabilities or token IDs"));
+    }
+    if req
+        .messages
+        .iter()
+        .any(|m| !m.media.is_empty() || m.task.is_some() || m.role == Role::LatestReminder)
+    {
+        return Err(unsupported("media, tasks or reminders").param("messages"));
+    }
+    if !matches!(req.response_format, ResponseFormat::Text) {
+        return Err(unsupported("structured output").param("response_format"));
+    }
+    if !body["reasoning_effort"].is_null() && !matches!(body["reasoning_effort"].as_str(), Some("none" | "low" | "medium" | "high")) {
+        return Err(ApiError::bad("Neutrino-2 reasoning effort must be none, low, medium or high").param("reasoning_effort"));
+    }
+    let mut input = json!({"model":"neutrino-2", "stream":req.params.stream, "messages":body["messages"]});
+    // Text-only clients sometimes send an array of typed text blocks.
+    for (m, parsed) in input["messages"].as_array_mut().unwrap().iter_mut().zip(&req.messages) {
+        if m["content"].is_array() {
+            m["content"] = json!(parsed.text);
+        }
+        if m["role"] == "developer" {
+            m["role"] = json!("system");
+        }
+    }
+    for key in [
+        "temperature",
+        "top_p",
+        "top_k",
+        "seed",
+        "stop",
+        "tools",
+        "tool_choice",
+        "reasoning_effort",
+    ] {
+        if !body[key].is_null() {
+            input[key] = body[key].clone();
+        }
+    }
+    if let Some(tokens) = req.params.max_tokens {
+        input["max_tokens"] = json!(tokens);
+    }
+    if let Some(budget) = count(body, "thinking_budget")? {
+        input["thinking_budget"] = json!(budget);
+    }
+    if let Some(enabled) = req.think {
+        input["enable_thinking"] = json!(enabled);
+    }
+    if req.params.stream && req.params.include_usage {
+        input["stream_options"] = json!({"include_usage":true});
+    }
+    super::peer::fermion::chat(port, req.name, &input)
+}
+
 /// `POST /v1/chat/completions`.
 pub(super) fn chat(api: &Arc<Api>, body: &Value, session: Option<&str>) -> ApiResult<Output> {
     // Audio out (OpenAI's `modalities: ["text", "audio"]`): LFM3-Omni, Haru.
@@ -1396,6 +1455,9 @@ pub(super) fn chat(api: &Arc<Api>, body: &Value, session: Option<&str>) -> ApiRe
     }
     let req = ChatRequest::parse(body)?.resolved(api, session)?;
     api.models.check(&req.model, Kind::Chat)?;
+    if let Some(port) = api.fermion(&req.model) {
+        return fermion_chat(port, req, body);
+    }
     req.check_images(api)?;
     let id = api.new_id("chatcmpl-");
     let created = now();

@@ -71,6 +71,8 @@ mod minimax_h3_video_cli;
 mod models_cli;
 mod moss_image_cli;
 mod nemotron_image_cli;
+#[cfg(feature = "server")]
+mod neutrino_cli;
 mod ocria_cli;
 mod omnigen2_cli;
 mod qwen_image_cli;
@@ -91,6 +93,8 @@ mod whisper_cli;
 mod zonos_cli;
 
 struct Args {
+    #[cfg(feature = "server")]
+    fermion_port: Option<std::num::NonZeroU16>,
     model: PathBuf,
     prompt: Option<String>,
     system: Option<String>,
@@ -363,6 +367,7 @@ fn usage() -> ! {
          \n\
          options:\n\
          \x20 --prompt TEXT        single prompt (default: read from stdin)\n\
+         \x20 --fermion-port PORT   Neutrino-2 via local fermion serve (requires the server feature)\n\
          \x20 --chat               interactive multi-turn chat\n\
          \x20 --system TEXT        system prompt (default: a short one with the local date and zone)\n\
          \x20 --no-system          no system prompt\n\
@@ -949,6 +954,8 @@ fn usage() -> ! {
 fn parse_args() -> Result<Args> {
     let mut a = Args {
         model: PathBuf::new(),
+        #[cfg(feature = "server")]
+        fermion_port: None,
         prompt: None,
         system: None,
         no_system: false,
@@ -1179,6 +1186,8 @@ fn parse_args() -> Result<Args> {
                 });
                 a.blocks.push(Some(v));
             }
+            #[cfg(feature = "server")]
+            "--fermion-port" => a.fermion_port = Some(val()?.parse().context("--fermion-port needs a port from 1 to 65535")?),
             "--system" => a.system = Some(val()?),
             "--no-system" => a.no_system = true,
             "--tools" => a.tools = true,
@@ -2260,6 +2269,16 @@ fn cli() -> Result<()> {
     }
     // Resolve repo ids to cached local directories.
     let spec = args.model.to_string_lossy().to_string();
+    #[cfg(feature = "server")]
+    if let Some(port) = args.fermion_port {
+        if session {
+            bail!("Neutrino-2 manages its cache inside Fermion");
+        }
+        return neutrino_cli::run(&args, port);
+    }
+    if (oxinfer::neutrino::is_repo(&spec) && !args.model.is_dir()) || oxinfer::neutrino::is_file(&args.model) {
+        bail!("{}", oxinfer::neutrino::STATUS);
+    }
     // A loop adapter: given, or implied by its repository's model reference (fetched with it).
     if args.loop_adapter.is_none() {
         args.loop_adapter = oxinfer::qwen4_loop::adapter_of(&spec);

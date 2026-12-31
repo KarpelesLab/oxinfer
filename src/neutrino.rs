@@ -6,7 +6,7 @@ pub const REPO: &str = "FermionResearch/Neutrino-2";
 /// The model type in the Hugging Face configuration.
 pub const MODEL_TYPE: &str = "neutrino2";
 /// Actionable diagnostic before starting a native load or download.
-pub const STATUS: &str = "Neutrino-2 uses Fermion .weights. Review the Fermion Community License and run `fermion serve neutrino-2` locally. For native Inkling-2 Mini weights use thinkingmachines/Inkling-2-Mini.";
+pub const STATUS: &str = "Neutrino-2 uses Fermion .weights. Review the Fermion Community License and run `fermion serve neutrino-2` locally. Set `--fermion-port 8000` in oxinfer (server feature). For native Inkling-2 Mini weights use thinkingmachines/Inkling-2-Mini.";
 
 /// Also recognize pinned Hugging Face revisions during download planning.
 pub fn is_repo(id: &str) -> bool {

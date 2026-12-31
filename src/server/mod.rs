@@ -311,6 +311,9 @@ pub struct ServerOptions {
     /// (key `response_store_mb`). Zero disables storage, the default.
     /// Even when enabled, only explicit `store: true` requests are kept.
     pub response_store: usize,
+    /// Opt in to a separately started Neutrino-2 chat runtime on 127.0.0.1.
+    /// Disabled by default. Only configured model IDs can reach it.
+    pub fermion_port: Option<std::num::NonZeroU16>,
     /// Load every model at start instead of on first use (key `preload`).
     pub preload: bool,
     /// Fetch every model at start (key `download`); with neither, on first use.
@@ -520,6 +523,7 @@ impl Default for ServerOptions {
             cors: None,
             max_body: 64 << 20,
             response_store: 0,
+            fermion_port: None,
             preload: false,
             download: false,
             memory_budget: None,
@@ -602,6 +606,7 @@ impl ServerOptions {
         "cors",
         "max_body_mb",
         "response_store_mb",
+        "fermion_port",
         "preload",
         "download",
         "memory_gb",
@@ -677,6 +682,7 @@ impl ServerOptions {
                 }
             }
             "cors" => self.cors = opt_str(value),
+            "fermion_port" => self.fermion_port = Some(value.parse().context("fermion_port needs a port from 1 to 65535")?),
             "response_store_mb" => {
                 self.response_store = value
                     .parse::<usize>()
@@ -1243,7 +1249,30 @@ pub struct Api {
 impl Api {
     /// Checks the options, then fetches or loads the models when asked to
     /// ([`ServerOptions::download`], [`ServerOptions::preload`]).
-    pub fn new(opts: ServerOptions) -> Result<Arc<Api>> {
+    pub fn new(mut opts: ServerOptions) -> Result<Arc<Api>> {
+        let mut installed = false;
+        for spec in &opts.models {
+            if spec.source.eq_ignore_ascii_case(crate::neutrino::REPO) {
+                if opts.fermion_port.is_none() {
+                    bail!("{}", crate::neutrino::STATUS);
+                }
+                if !spec.options.is_empty() {
+                    bail!("Set Neutrino-2 runtime options on fermion serve or in the chat request");
+                }
+                installed = true;
+            }
+        }
+        if let Some(port) = opts.fermion_port {
+            if std::iter::once(opts.listen.as_str())
+                .chain(opts.listen_more.iter().map(|l| l.addr.as_str()))
+                .any(|addr| addr.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok()) == Some(port.get()))
+            {
+                bail!("Use a different port for Fermion and oxinfer");
+            }
+            if !installed {
+                opts.models.push(ModelSpec::new(crate::neutrino::REPO)?);
+            }
+        }
         let mut seen = std::collections::HashSet::new();
         for m in &opts.models {
             if !seen.insert(m.id.as_str()) {
@@ -1658,6 +1687,20 @@ impl Api {
         self.route_model(req, &path, false)
     }
 
+    // A client cannot create a route by naming a model. Both the startup
+    // configuration and the current registry must still contain that alias.
+    fn fermion(&self, id: &str) -> Option<u16> {
+        let port = self.opts.fermion_port?;
+        if !self.models.lookup(id)?.spec.source.eq_ignore_ascii_case(crate::neutrino::REPO) {
+            return None;
+        }
+        self.opts
+            .models
+            .iter()
+            .any(|m| m.id == id && m.source.eq_ignore_ascii_case(crate::neutrino::REPO))
+            .then_some(port.get())
+    }
+
     /// A user key's request ([`keys::Role::User`]): inference, on a model that is downloaded.
     /// Everything else is refused before it is looked at, and nothing the request does on this
     /// thread reaches the hub ([`keys::no_fetch`]).
@@ -1760,7 +1803,7 @@ impl Api {
     /// a member that takes such requests.
     pub(crate) fn user_can_use(&self, req: &ApiRequest, id: &str) -> bool {
         let local = self.models.locally_available(id);
-        if local == Some(true) || self.peers.has_downloaded(id) {
+        if local == Some(true) || self.fermion(id).is_some() || self.peers.has_downloaded(id) {
             return true;
         }
         local.is_none()
@@ -1788,13 +1831,24 @@ impl Api {
     fn route_model(self: &Arc<Self>, req: &ApiRequest, path: &str, user: bool) -> ApiResult<Output> {
         let path = path.to_string();
         // A model that fits no member whole is split between two (the first layers here).
-        cluster::auto::split_for(self, req, &path, req.forwarded.is_some())?;
+        let fermion = self.opts.fermion_port.is_some() && requested_model(req).is_some_and(|id| self.fermion(&id).is_some());
+        if fermion {
+            if path != "/v1/chat/completions" {
+                return Err(ApiError::bad("The local Fermion runtime supports /v1/chat/completions only").param("model"));
+            }
+        } else {
+            cluster::auto::split_for(self, req, &path, req.forwarded.is_some())?;
+        }
         // Where it runs: here, or on a peer.
         #[cfg(test)]
         if req.forwarded.is_some() && activity::kind_of(&path).is_some() {
             watch::hook(self, watch::Point::Accept, 0);
         }
-        let plan = self.peers.plan(self, req, &path, user).map(Arc::new);
+        let plan = if fermion {
+            None
+        } else {
+            self.peers.plan(self, req, &path, user).map(Arc::new)
+        };
         if plan.as_ref().is_none_or(|p| p.order.first() == Some(&0) && !p.auto) {
             self.admit(req, user)?;
         }
@@ -2620,6 +2674,12 @@ impl Api {
                     && let Some(mode) = self.models.panorama_mode(&id)
                 {
                     m["world_mode"] = json!(mode);
+                }
+                if self.fermion(&id).is_some() {
+                    m["runtime"] = json!("fermion");
+                    m["capabilities"] = json!(["completion", "thinking", "tools"]);
+                    m["modalities"] = json!({"input":["text"],"output":["text"]});
+                    return m;
                 }
                 if kind == Some(Kind::Embedding) {
                     m["capabilities"] = json!(["embeddings", "rerank"]);

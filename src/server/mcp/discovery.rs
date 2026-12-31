@@ -197,7 +197,7 @@ fn inventory(served: &Value, cluster: &Value, admin: bool) -> BTreeMap<String, V
             continue;
         };
         let mut row = json!({"id":id,"kind":m["kind"],"listed":true,"usable":true,"loaded":m["loaded"]==true});
-        for field in ["world_mode", "capabilities", "modalities"] {
+        for field in ["world_mode", "capabilities", "modalities", "runtime"] {
             if !m[field].is_null() {
                 row[field] = m[field].clone();
             }

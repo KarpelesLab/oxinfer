@@ -313,6 +313,7 @@ impl Entry {
                         let m = crate::advisor::lookup(&spec.source)?;
                         match m.kind {
                             crate::advisor::Kind::Embedding => Some((Kind::Embedding, None)),
+                            crate::advisor::Kind::Chat if m.repo == crate::neutrino::REPO => Some((Kind::Chat, None)),
                             crate::advisor::Kind::Segmentation => Some((Kind::Segmentation, None)),
                             crate::advisor::Kind::Chat if m.can(crate::advisor::Cap::Rerank) => Some((Kind::Rerank, None)),
                             _ => None,
@@ -898,6 +899,9 @@ impl Registry {
     /// key may load; a folder that turns out to lack a file fails its load, which fetches
     /// nothing for such a key ([`super::keys::no_fetch`]).
     pub fn downloaded(&self, spec: &ModelSpec) -> bool {
+        if crate::neutrino::is_repo(&spec.source) {
+            return false;
+        }
         let cache = self.cache_dir.as_deref();
         local_path(&spec.source, cache).is_some()
             || (spec.source != crate::qwen_image::omni::REPO
@@ -1306,6 +1310,10 @@ impl Registry {
     /// Fetches every model (and detects its kind).
     pub fn download(&self) -> Result<()> {
         for e in self.active() {
+            if e.spec.source.eq_ignore_ascii_case(crate::neutrino::REPO) {
+                // Managed by a separately started local runtime.
+                continue;
+            }
             if let (_, Some(ImageKind::HunyuanWorld)) = self.detect(e)? {
                 // As for the CLI, only the selected adapter. The FLUX base is separate.
                 let mode = world_mode(e.spec.option("world_mode").unwrap_or("text"))?;
@@ -1326,6 +1334,10 @@ impl Registry {
     /// Loads every model (as far as the memory budget allows: later ones may unload earlier ones).
     pub fn preload(&self) -> Result<()> {
         for e in self.active() {
+            if e.spec.source.eq_ignore_ascii_case(crate::neutrino::REPO) {
+                // Managed by a separately started local runtime.
+                continue;
+            }
             let mut g = lock(&e.slot);
             if g.is_none() {
                 let (kind, image) = self.detect(e)?;

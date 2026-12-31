@@ -1117,3 +1117,109 @@ fn this_machine_manages_a_server_open_to_the_network() {
         }
     }
 }
+
+#[test]
+fn fermion_uses_only_an_operator_selected_local_runtime() {
+    let repo = crate::neutrino::REPO;
+    assert!(ServerOptions::from_pairs("fermion_port=0").is_err());
+    assert!(ServerOptions::from_pairs("fermion_port=http://localhost:8000").is_err());
+    for options in [
+        format!("model=n={repo}"),
+        "listen=127.0.0.1:8036;fermion_port=8036".to_owned(),
+        format!("model=n={repo},device=cpu;fermion_port=8941"),
+    ] {
+        assert!(Api::new(ServerOptions::from_pairs(&options).unwrap()).is_err());
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let a = api(&format!("api_key=boot;model=n={repo};fermion_port={port};preload=1"));
+    let key = make(&a, "neutrino", "user", Some("boot"));
+    let as_user = |path: &str, body: &Value| call(&a, "POST", path, &body.to_string(), Some(&key));
+    let request = json!({
+        "model":"n","messages":[{"role":"user","content":[{"type":"text","text":"hello"}]}],
+        "max_completion_tokens":5,"reasoning_effort":"low","thinking_budget":3,
+        "fermion_port":1,"extra_headers":{"Authorization":"do not send"}
+    });
+    let path = "/v1/chat/completions";
+    assert_eq!(call(&a, "POST", path, &request.to_string(), Some("invalid")).0, 401);
+    assert_eq!(as_user("/v1/completions", &request).0, 400);
+    let mut bad = request.clone();
+    bad["messages"][0]["content"] = json!([{"type":"image_url","image_url":{"url":"https://invalid/"}}]);
+    assert_eq!(as_user(path, &bad).0, 400);
+    let (status, list) = call(&a, "GET", "/v1/models", "", Some(&key));
+    assert_eq!(status, 200);
+    assert_eq!(list["data"][0]["runtime"], "fermion");
+    assert_eq!(list["data"][0]["kind"], "chat");
+    assert_eq!(list["data"][0]["loaded"], false);
+    assert!(!a.models.downloaded(&a.models.lookup("n").unwrap().spec));
+
+    let server = std::thread::spawn(move || {
+        for streaming in [false, true] {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+            let mut input = BufReader::new(&socket);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert!(input.read_line(&mut headers).unwrap() > 0);
+            }
+            assert!(headers.starts_with("POST /v1/chat/completions HTTP/1.1\r\n"));
+            assert!(!headers.to_lowercase().contains("authorization"));
+            assert!(!headers.to_lowercase().contains("x-oxinfer"));
+            let n = headers
+                .lines()
+                .find_map(|l| l.strip_prefix("Content-Length: "))
+                .unwrap()
+                .parse()
+                .unwrap();
+            let mut buf = vec![0; n];
+            input.read_exact(&mut buf).unwrap();
+            let body: Value = serde_json::from_slice(&buf).unwrap();
+            assert_eq!(
+                body,
+                json!({"model":"neutrino-2","messages":[{"role":"user","content":"hello"}],
+                "stream":streaming,"max_tokens":5,"reasoning_effort":"low","thinking_budget":3,"enable_thinking":true})
+            );
+            if !streaming {
+                let body = json!({"model":"neutrino-2","choices":[{"message":{"content":"世界"}}]}).to_string();
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            } else {
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\n\r\n"
+                )
+                .unwrap();
+                let data = json!({"model":"neutrino-2","choices":[{"delta":{"content":"世界"}}]});
+                let stream = format!(": ready\r\n\r\ndata:{data}\r\n\r\ndata: [DONE]\n\n");
+                for b in stream.as_bytes() {
+                    socket.write_all(&[b'1', b'\r', b'\n', *b, b'\r', b'\n']).unwrap();
+                }
+                let _ = socket.write_all(b"0\r\n\r\n");
+            }
+        }
+    });
+    let rpc = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"oxinfer_chat","arguments":{
+        "model":"n","prompt":"hello","max_completion_tokens":5,"reasoning_effort":"low","thinking_budget":3,
+        "params":{"fermion_port":1,"extra_headers":{"Authorization":"do not send"}}
+    }}});
+    let (status, out) = as_user("/mcp", &rpc);
+    assert_eq!(status, 200);
+    let reply = &out["result"]["structuredContent"];
+    assert_eq!(reply["model"], "n", "{out}");
+    assert_eq!(reply["choices"][0]["message"]["content"], "世界");
+    let mut streamed = request;
+    streamed["stream"] = json!(true);
+    let (status, out) = as_user(path, &streamed);
+    assert_eq!(status, 200);
+    let text = out.as_str().unwrap();
+    assert!(
+        text.contains("世界") && text.contains("\"model\":\"n\"") && text.ends_with("data: [DONE]\n\n"),
+        "{text}"
+    );
+    server.join().unwrap();
+    assert_eq!(as_user(path, &streamed).0, 503);
+}
