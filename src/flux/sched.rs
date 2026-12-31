@@ -126,8 +126,11 @@ impl FlowMatchEuler {
             let k = self.shift as f32;
             base.iter().map(|&t| k * t / (1.0 + (k - 1.0) * t)).collect()
         };
+        // A single full-noise step has no interval to stretch. Its sigma
+        // stays at 1, avoiding a zero scale and NaNs in the Euler update.
         if let Some(st) = self.shift_terminal
             && let Some(&last) = s.last()
+            && last != 1.0
         {
             let scale = (1.0 - last) / (1.0 - st as f32);
             for v in s.iter_mut() {
@@ -184,6 +187,25 @@ pub fn flux_sigmas(steps: usize) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_shift_with_one_step() {
+        for dynamic in [false, true] {
+            let sched = FlowMatchEuler {
+                use_dynamic_shifting: dynamic,
+                shift_terminal: Some(0.02),
+                ..Default::default()
+            };
+            let plan = sched.flux_plan(1, 4096).unwrap();
+            assert_eq!(plan.timesteps, [1000.0]);
+            assert_eq!(plan.sigmas, [1.0, 0.0]);
+            let mut x = [0.5];
+            FlowMatchEuler::step(&plan, 0, &mut x, &[0.25]);
+            assert_eq!(x, [0.25]);
+            let longer = sched.flux_plan(2, 4096).unwrap();
+            assert!((longer.sigmas[1] - 0.02).abs() < 1e-6);
+        }
+    }
 
     #[test]
     fn kontext_schedule() {
