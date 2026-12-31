@@ -5,7 +5,7 @@
 use super::registry::EntryStatus;
 use super::{Api, ApiError, ApiResult, activity};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -37,11 +37,12 @@ pub(crate) struct SnapIndex(HashMap<PathBuf, Snap>);
 /// options (and of the loaded engines).
 fn cache_dirs(api: &Api, models: &[EntryStatus]) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = api.opts.prompt_cache.iter().cloned().collect();
+    let mut unique: HashSet<_> = dirs.iter().cloned().collect();
     for m in models {
         let own = m.spec.option("prompt_cache").and_then(crate::snapshot::cache_option);
         let loaded = m.details.as_ref().and_then(|d| d.prompt_cache.clone());
         for d in own.into_iter().chain(loaded) {
-            if !dirs.contains(&d) {
+            if unique.insert(d.clone()) {
                 dirs.push(d);
             }
         }
@@ -50,7 +51,7 @@ fn cache_dirs(api: &Api, models: &[EntryStatus]) -> Vec<PathBuf> {
 }
 
 /// The snapshots in `dir` (`*.oxsnap` regular files directly in it), through the index.
-fn scan(index: &mut SnapIndex, dir: &Path) -> Vec<(PathBuf, Snap)> {
+fn scan(index: &mut SnapIndex, dir: &Path) -> Vec<PathBuf> {
     let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut out = Vec::new();
     for e in rd.flatten() {
@@ -58,69 +59,102 @@ fn scan(index: &mut SnapIndex, dir: &Path) -> Vec<(PathBuf, Snap)> {
         if p.extension().and_then(|x| x.to_str()) != Some(crate::snapshot::EXT) {
             continue;
         }
-        let Ok(md) = std::fs::symlink_metadata(&p) else { continue };
+        let Ok(md) = e.metadata() else { continue };
         if !md.file_type().is_file() {
             continue;
         }
         let modified = md.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        let known = index.0.get(&p).filter(|s| s.bytes == md.len() && s.modified == modified).cloned();
-        let snap = known.unwrap_or_else(|| {
-            let meta = crate::snapshot::SnapReader::open(&p).map(|r| r.meta().clone()).ok();
-            let m = meta.as_ref();
-            let s = Snap {
-                bytes: md.len(),
-                modified,
-                fingerprint: m.and_then(|m| m["model"].as_str()).unwrap_or_default().to_string(),
-                model_type: m.and_then(|m| m["model_type"].as_str()).map(str::to_string),
-                tokens: m.and_then(|m| m["tokens"].as_u64()).unwrap_or(0),
-            };
-            index.0.insert(p.clone(), s.clone());
-            s
-        });
-        out.push((p, snap));
+        if !index.0.get(&p).is_some_and(|s| s.bytes == md.len() && s.modified == modified) {
+            let reader = crate::snapshot::SnapReader::open(&p).ok();
+            let m = reader.as_ref().map(|r| r.meta());
+            index.0.insert(
+                p.clone(),
+                Snap {
+                    bytes: md.len(),
+                    modified,
+                    fingerprint: m.and_then(|m| m["model"].as_str()).unwrap_or_default().to_string(),
+                    model_type: m.and_then(|m| m["model_type"].as_str()).map(str::to_string),
+                    tokens: m.and_then(|m| m["tokens"].as_u64()).unwrap_or(0),
+                },
+            );
+        }
+        out.push(p);
     }
     out
+}
+
+struct CacheDirectory {
+    path: PathBuf,
+    entries: usize,
+    bytes: u64,
+    groups: Vec<(usize, Snap)>,
+}
+
+// The status page polls this even for very large caches. Index groups by fingerprint
+// while preserving directory order for ties. Release the index before rendering JSON.
+fn cache_inventory(api: &Api, models: &[EntryStatus]) -> Vec<CacheDirectory> {
+    let dirs = cache_dirs(api, models);
+    let mut index = api.snap_index.lock().unwrap_or_else(|p| p.into_inner());
+    let mut seen = HashSet::with_capacity(index.0.len());
+    let mut out = Vec::with_capacity(dirs.len());
+    for path in dirs {
+        let files = scan(&mut index, &path);
+        let mut dir = CacheDirectory {
+            path,
+            entries: files.len(),
+            bytes: 0,
+            groups: Vec::new(),
+        };
+        let mut positions = HashMap::<&str, usize>::new();
+        for file in files {
+            let s = &index.0[&file];
+            dir.bytes += s.bytes;
+            if let Some(&i) = positions.get(s.fingerprint.as_str()) {
+                let (n, g) = &mut dir.groups[i];
+                *n += 1;
+                g.bytes += s.bytes;
+                g.tokens = g.tokens.saturating_add(s.tokens);
+                g.modified = g.modified.max(s.modified);
+            } else {
+                positions.insert(&s.fingerprint, dir.groups.len());
+                dir.groups.push((1, s.clone()));
+            }
+            seen.insert(file);
+        }
+        out.push(dir);
+    }
+    index.0.retain(|p, _| seen.contains(p));
+    out
+}
+
+fn prompt_cache_cap(api: &Api) -> u64 {
+    (api.opts.prompt_cache_gb.unwrap_or(crate::snapshot::DEFAULT_CAP_GB) * 1e9) as u64
 }
 
 /// The prompt caches: per directory its snapshots and bytes, grouped by model (fingerprint),
 /// with the ids of the models that store under it.
 pub(crate) fn prompt_cache_json(api: &Api, models: &[EntryStatus]) -> Value {
-    let dirs = cache_dirs(api, models);
-    let mut index = api.snap_index.lock().unwrap_or_else(|p| p.into_inner());
-    let mut seen = Vec::new();
-    let (mut total_n, mut total_b) = (0usize, 0u64);
+    let mut ids = HashMap::<&str, Vec<&str>>::new();
+    for model in models {
+        if let Some(fp) = model.fingerprint.as_deref() {
+            ids.entry(fp).or_default().push(&model.spec.id);
+        }
+    }
+    let mut dirs = cache_inventory(api, models);
+    let unix = |t: SystemTime| t.duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).ok();
     let list: Vec<Value> = dirs
-        .iter()
+        .iter_mut()
         .map(|dir| {
-            let snaps = scan(&mut index, dir);
-            seen.extend(snaps.iter().map(|(p, _)| p.clone()));
-            // Per fingerprint: the snapshot count, and their sums (the last use the latest).
-            let mut groups: Vec<(usize, Snap)> = Vec::new();
-            for (_, s) in &snaps {
-                match groups.iter_mut().find(|g| g.1.fingerprint == s.fingerprint) {
-                    Some((n, g)) => {
-                        *n += 1;
-                        g.bytes += s.bytes;
-                        g.tokens += s.tokens;
-                        g.modified = g.modified.max(s.modified);
-                    }
-                    None => groups.push((1, s.clone())),
-                }
-            }
-            groups.sort_by_key(|g| std::cmp::Reverse(g.1.bytes));
-            let bytes: u64 = snaps.iter().map(|(_, s)| s.bytes).sum();
-            total_n += snaps.len();
-            total_b += bytes;
-            let unix = |t: SystemTime| t.duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).ok();
+            dir.groups.sort_by_key(|g| std::cmp::Reverse(g.1.bytes));
             json!({
-                "path": dir.display().to_string(),
-                "exists": dir.is_dir(),
-                "entries": snaps.len(),
-                "bytes": bytes,
-                "models": groups.iter().map(|(n, g)| json!({
+                "path": dir.path.display().to_string(),
+                "exists": dir.path.is_dir(),
+                "entries": dir.entries,
+                "bytes": dir.bytes,
+                "models": dir.groups.iter().map(|(n, g)| json!({
                     "fingerprint": g.fingerprint,
                     "model_type": g.model_type,
-                    "ids": models.iter().filter(|m| m.fingerprint.as_deref() == Some(g.fingerprint.as_str())).map(|m| m.spec.id.clone()).collect::<Vec<_>>(),
+                    "ids": ids.get(g.fingerprint.as_str()).map_or(&[][..], Vec::as_slice),
                     "entries": n,
                     "bytes": g.bytes,
                     "tokens": g.tokens,
@@ -129,12 +163,11 @@ pub(crate) fn prompt_cache_json(api: &Api, models: &[EntryStatus]) -> Value {
             })
         })
         .collect();
-    index.0.retain(|p, _| seen.contains(p));
     json!({
         "dirs": list,
-        "entries": total_n,
-        "bytes": total_b,
-        "cap": (api.opts.prompt_cache_gb.unwrap_or(crate::snapshot::DEFAULT_CAP_GB) * 1e9) as u64,
+        "entries": dirs.iter().map(|d| d.entries).sum::<usize>(),
+        "bytes": dirs.iter().map(|d| d.bytes).sum::<u64>(),
+        "cap": prompt_cache_cap(api),
     })
 }
 
@@ -181,7 +214,8 @@ pub(crate) fn clear_prompt_cache(
     {
         let mut index = api.snap_index.lock().unwrap_or_else(|p| p.into_inner());
         for d in &dirs {
-            for (p, s) in scan(&mut index, d) {
+            for p in scan(&mut index, d) {
+                let s = &index.0[&p];
                 if fp.as_deref().is_none_or(|f| s.fingerprint == f) && std::fs::remove_file(&p).is_ok() {
                     out.entries += 1;
                     out.bytes += s.bytes;
