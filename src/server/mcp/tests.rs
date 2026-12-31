@@ -351,6 +351,11 @@ fn permissions_and_inference_follow_the_api() {
     let served = find(1024);
     let m = &served["structuredContent"]["models"][0];
     assert_eq!(m["context_length"], 1024, "{served}");
+    let caps = m["capabilities"].as_array().unwrap();
+    assert!(caps.contains(&json!("text")));
+    assert_eq!(api.models_local_json()[0]["capabilities"], m["capabilities"]);
+    let round_trip = call("oxinfer_models", json!({"model":"m","capabilities":caps}));
+    assert_eq!(round_trip["structuredContent"]["total"], 1, "{round_trip}");
     assert!(m.get("local").is_none());
     assert!(!served.to_string().contains(&path.display().to_string()));
     assert_eq!(find(1025)["structuredContent"]["total"], 0);

@@ -123,8 +123,9 @@ To find a chat model for a tool-using agent, call `oxinfer_models` with
 ```
 
 - `capability` and `capabilities` use the same names as the curated catalog.
-  All requested features must be advertised by the same ID. The API labels
-  `completion` and `vision` match `text` and `image-input` respectively.
+  All requested features must be advertised by the same ID. Pass a returned
+  list straight back as `capabilities`. Chat uses `text` and `image-input`
+  throughout discovery, including `/v1/models`.
   Chat features come from the last load. Tool support describes the chat
   format. It cannot guarantee a correct call for any given prompt.
 - `min_context` requires a known `context_length` in tokens, including
@@ -148,7 +149,7 @@ To find a chat model for a tool-using agent, call `oxinfer_models` with
   returned `loaded` field still describes the cluster as a whole. The
   filter leaves request routing unchanged. For
   local chat models, administrators can check `local.capabilities` after a
-  load for vision, thinking, tools and context length.
+  load for `image-input`, thinking, tools and context length.
 
 Use **`oxinfer_catalog`** with any valid API key to search curated checkpoints.
 Combine `model`, `query`, `kind`, `action`, `family`, `moe`, `servable`, `capability` and

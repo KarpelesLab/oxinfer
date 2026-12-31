@@ -350,13 +350,8 @@ fn validate_capabilities(args: &Value) -> std::result::Result<(), &'static str> 
 // curated checkpoint may support more than the installed components.
 fn advertised(args: &Value, row: &Value) -> bool {
     let caps = array(row, "capabilities");
-    let has = |want: &Value| {
-        caps.contains(want)
-            || (want == "text" && caps.iter().any(|v| v == "completion"))
-            || (want == "image-input" && caps.iter().any(|v| v == "vision"))
-    };
-    args.get("capability").is_none_or(has)
-        && array(args, "capabilities").iter().all(has)
+    args.get("capability").is_none_or(|v| caps.contains(v))
+        && array(args, "capabilities").iter().all(|v| caps.contains(v))
         && matches(args, "video_pipeline", &row["video_pipeline"])
         && args["min_context"]
             .as_u64()
@@ -461,7 +456,7 @@ fn models(ctx: &Context<'_>, args: &Value) -> Result {
                 row["local"] = json!({
                     "loaded":s.loaded,"busy":s.busy,"memory":s.bytes,"vram":s.vram,
                     "device":s.details.as_ref().and_then(|d|d.device.as_deref()).map(crate::gpu::device_now),
-                    "capabilities":s.caps.map(|c|json!({"vision":c.vision,"thinking":c.thinking,"tools":c.tools,"context":c.context}))
+                    "capabilities":s.caps.map(|c|json!({"image-input":c.vision,"thinking":c.thinking,"tools":c.tools,"context":c.context}))
                 });
             }
             if row["cached"].is_null() {
@@ -654,7 +649,7 @@ mod tests {
         assert!(visible("src", false));
         assert!(visible("chat:q4", false));
         let served = json!({"data":[
-            {"id":"public-id","kind":"chat","profiles":["secret"],"options":["system=secret"],"capabilities":["completion"]},
+            {"id":"public-id","kind":"chat","profiles":["secret"],"options":["system=secret"],"capabilities":["text"]},
             {"id":"/home/secret/model"},
             {"id":r"C:\secret\model"},
             {"id":"user@secret"},
@@ -675,7 +670,7 @@ mod tests {
         assert_eq!(listed["loaded"], true);
         assert_eq!(listed["downloaded"], true);
         assert_eq!(listed["cached"], false);
-        assert_eq!(listed["capabilities"], json!(["completion"]));
+        assert_eq!(listed["capabilities"], json!(["text"]));
         assert!(listed.get("size").is_none());
         let cache = &rows["org/name:Q4_K_M"];
         assert_eq!(cache["listed"], false);
@@ -759,7 +754,7 @@ mod tests {
             json!({"id":"a","loaded":true,"usable":false}),
             json!({"id":"b","loaded":true,"loaded_on":["other"],"cached_on":["east"],"usable":true,"downloaded":true}),
             json!({"id":"c","usable":true,"downloaded":true}),
-            json!({"id":"d","loaded":true,"loaded_on":["east"],"usable":true,"capabilities":["completion","tools","vision"],"context_length":8192}),
+            json!({"id":"d","loaded":true,"loaded_on":["east"],"usable":true,"capabilities":["text","tools","image-input"],"context_length":8192}),
             json!({"id":"e","usable":true,"video_pipeline":"joi"}),
         ];
         let rows = rows.into_iter().map(|v| (v["id"].as_str().unwrap().to_owned(), v)).collect();

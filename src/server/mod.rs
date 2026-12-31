@@ -2741,7 +2741,7 @@ impl Api {
                 }
                 if self.fermion(&id).is_some() {
                     m["runtime"] = json!("fermion");
-                    m["capabilities"] = json!(["completion", "thinking", "tools"]);
+                    m["capabilities"] = json!(["text", "thinking", "tools"]);
                     m["modalities"] = json!({"input":["text"],"output":["text"]});
                     return m;
                 }
@@ -2753,13 +2753,13 @@ impl Api {
                     m["capabilities"] = json!(["rerank"]);
                     return m;
                 }
-                // Preserve OpenAI clients' completion and vision labels. Use the
-                // effective context limit, which can be lower than the trained one.
+                // Share labels with the catalog and report the effective context limit.
                 if let Some(caps) = capabilities {
-                    let mut labels = vec!["completion"];
-                    for (enabled, label) in [(caps.vision, "vision"), (caps.tools, "tools"), (caps.thinking, "thinking")] {
+                    use crate::advisor::Cap;
+                    let mut labels = vec![Cap::Text.as_str()];
+                    for (enabled, label) in [(caps.vision, Cap::ImageInput), (caps.tools, Cap::Tools), (caps.thinking, Cap::Thinking)] {
                         if enabled {
-                            labels.push(label);
+                            labels.push(label.as_str());
                         }
                     }
                     m["capabilities"] = json!(labels);
@@ -2800,6 +2800,16 @@ impl Api {
                     }
                     None => {
                         let mut m = entry;
+                        // Older peers used different names for the same chat capabilities.
+                        if let Some(caps) = m.get_mut("capabilities").and_then(Value::as_array_mut) {
+                            for cap in caps {
+                                match cap.as_str() {
+                                    Some("completion") => *cap = json!("text"),
+                                    Some("vision") => *cap = json!("image-input"),
+                                    _ => {}
+                                }
+                            }
+                        }
                         // (The peer's own figures of the model stay in `GET /v1/cluster`.)
                         if let Some(o) = m.as_object_mut() {
                             for k in [
