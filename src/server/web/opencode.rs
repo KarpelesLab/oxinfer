@@ -63,10 +63,14 @@ fn catalog(source: &str) -> Option<&'static crate::advisor::Model> {
         .or_else(|| cat.iter().find(|m| base(m.repo) == base(source)))
 }
 
-fn is_chat(s: &EntryStatus) -> bool {
+fn is_chat(api: &Api, s: &EntryStatus) -> bool {
+    // Clef uses a chat engine for its decision head but does not write text.
+    if let Some(tasks) = api.models.lookup(&s.spec.id).and_then(|e| e.tasks()) {
+        return tasks.kind == Kind::Chat && tasks.caps.contains(&crate::advisor::Cap::Text);
+    }
     match s.kind {
         Some(k) => k == Kind::Chat,
-        None => catalog(&s.spec.source).is_some_and(|m| m.kind == crate::advisor::Kind::Chat),
+        None => catalog(&s.spec.source).is_some_and(|m| m.kind == crate::advisor::Kind::Chat && m.can(crate::advisor::Cap::Text)),
     }
 }
 
@@ -195,7 +199,7 @@ fn model_entries(api: &Api) -> Value {
         .models
         .status()
         .iter()
-        .filter(|s| is_chat(s))
+        .filter(|s| is_chat(api, s))
         .map(|s| (s.spec.id.clone(), entry(api, s, None).0.to_json()))
         .collect();
     Value::Object(map)
@@ -225,7 +229,7 @@ pub(super) fn status(api: &Api, w: &WebState, req: &ApiRequest) -> Value {
     let ids: Vec<&str> = status.iter().map(|s| s.spec.id.as_str()).collect();
     let models: Vec<Value> = status
         .iter()
-        .filter(|s| is_chat(s))
+        .filter(|s| is_chat(api, s))
         .map(|s| {
             let (m, caps, source) = entry(api, s, None);
             let state = crate::opencode::entry_state(&value, &prov, &m);
@@ -383,7 +387,7 @@ pub(super) fn change(api: &Api, w: &WebState, req: &ApiRequest, b: &Value, add: 
         .into_iter()
         .find(|s| s.spec.id == model)
         .ok_or_else(|| ApiError::new(404, format!("no model {model:?} is listed")).code("model_not_found"))?;
-    if !is_chat(&s) {
+    if !is_chat(api, &s) {
         return Err(ApiError::bad(format!("{model} is not a chat model")).param("model"));
     }
     if profile.is_some() && !profiles_served(api) {

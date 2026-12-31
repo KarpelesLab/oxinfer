@@ -158,7 +158,7 @@ fn opencode_endpoints() {
         // The user's `max_context` stands, and the server's cap holds for the others.
         s.stop().unwrap();
         let pairs = format!(
-            "web=1; log=0; prompt_cache=none; opencode_context=100000; cache_dir={}; \
+            "web=1; log=0; prompt_cache=none; opencode_context=100000; cache_dir={}; model=judge=Cloudflare/clef-2; \
              model=a=org/qwen4exp-GGUF:UD-Q4_K_M,mmproj=none; model=b=org/qwen4exp-GGUF:UD-Q4_K_M,mmproj=none,max_context=200000",
             cache.display()
         );
@@ -168,6 +168,7 @@ fn opencode_endpoints() {
         let a = s.addr();
         let host = format!("Host: localhost:{}", a.port());
         let (_, v) = request(a, "GET", "/api/web/opencode", &[host.as_str()], "");
+        assert!(v["entries"].get("judge").is_none(), "{v}");
         assert_eq!(v["entries"]["a"]["limit"], json!({"context": 100000, "output": 25000}), "{v}");
         assert_eq!(v["entries"]["b"]["limit"], json!({"context": 200000, "output": 32768}), "{v}");
         s.stop().unwrap();
