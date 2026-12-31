@@ -2069,10 +2069,10 @@ struct HostCache {
 impl HostCache {
     /// Time is measured in layers with cold routes. A layer usually
     /// reappears after a pass through the model. Reward repeated visits
-    /// for up to eight passes and halve counts every four passes absent.
+    /// for up to `limit` passes and halve counts every four passes absent.
     /// On a prompt, use the fraction of rows routed to this expert. A
     /// single scan over the cold file should not displace every other layer.
-    fn priority(&mut self, key: ExpertKey, layers: usize, rows: usize, tokens: usize) -> u64 {
+    fn priority(&mut self, key: ExpertKey, layers: usize, rows: usize, tokens: usize, limit: u8) -> u64 {
         let pass = layers as u64;
         let (last, count) = self.recent.entry(key).or_default();
         let elapsed = self.clock - *last;
@@ -2086,7 +2086,7 @@ impl HostCache {
             uses
         } else {
             let repeats = *count >> (elapsed / (4 * pass)).min(7);
-            *count = (repeats + 1).min(8);
+            *count = (repeats + 1).min(limit);
             u64::from(repeats) * pass
         };
         self.clock + bonus
@@ -2430,10 +2430,19 @@ impl ColdStore {
     fn lookup(&self, l: usize, es: &[(usize, usize)], tokens: usize) -> Vec<ColdLookup> {
         let mut cache = self.cache.lock().unwrap();
         cache.clock += 1;
+        // A small cache can fill entirely with routes at the eight-pass
+        // limit. They then evict one another in layer order every step.
+        // Allow longer runs when even the first eviction candidate has
+        // more than six passes of priority left.
+        let saturated = cache
+            .by_priority
+            .first()
+            .is_some_and(|&(p, _)| p > cache.clock + 6 * self.files.len() as u64);
+        let limit = if saturated { 32 } else { 8 };
         es.iter()
             .map(|&(expert, rows)| {
                 let key = (l as u32, expert as u32);
-                let priority = cache.priority(key, self.files.len(), rows, tokens);
+                let priority = cache.priority(key, self.files.len(), rows, tokens, limit);
                 let weight = cache.hit(key, priority);
                 ColdLookup { expert, priority, weight }
             })

@@ -1445,8 +1445,6 @@ fn snapshot_identity_includes_pack_files_beyond_steering() {
     std::fs::remove_dir_all(base).ok();
 }
 
-/// With less room than one pass, ordinary LRU misses on every visit.
-/// Repeated routes survive the cycle, and a changed prompt can replace them.
 #[test]
 fn packed_ngram_gather_reuses_reads_and_checks_slot_collisions() {
     let base = crate::testdir::path("lamq-ple-gather");
@@ -1467,6 +1465,8 @@ fn packed_ngram_gather_reuses_reads_and_checks_slot_collisions() {
     std::fs::remove_dir_all(base).ok();
 }
 
+/// With less room than one pass, ordinary LRU misses on every visit.
+/// Repeated routes survive the cycle, and a changed prompt can replace them.
 #[test]
 fn cold_cache_preserves_repeated_routes_in_a_small_budget() {
     let base = crate::testdir::path("lamq-frequency");
@@ -1512,6 +1512,43 @@ fn cold_cache_preserves_repeated_routes_in_a_small_budget() {
     {
         let cache = cold.cache.lock().unwrap();
         assert!(cache.map.is_empty() && cache.by_priority.is_empty() && cache.recent.is_empty());
+    }
+    drop(files);
+    std::fs::remove_dir_all(base).ok();
+}
+
+/// If every repeated expert reaches the same cap, a small cache
+/// evicts even an expert visited on every pass in layer order.
+#[test]
+fn cold_cache_breaks_ties_between_frequent_routes() {
+    let base = crate::testdir::path("lamq-cache-pressure");
+    let split = base.join("split");
+    write_tiny_pack(&split, &base.join("twin"), true);
+    let files = ModelFiles::open(&split, false).unwrap();
+    let cold = files.lamq().unwrap().cold().unwrap();
+    cold.cache.lock().unwrap().budget = 1;
+    for step in 0..24 {
+        let before = cold.stats().hits;
+        cold.get_many(0, &[(2, 1)], 1).unwrap();
+        if step >= 16 {
+            assert_eq!(cold.stats().hits, before + 1, "pass {step}");
+        }
+        // Other layers visit the same expert two passes out of three.
+        let expert = if step % 3 == 0 { 3 } else { 2 };
+        for layer in 1..cold.files.len() {
+            cold.get_many(layer, &[(expert, 1)], 1).unwrap();
+        }
+    }
+    // The retained entry still ages out when routing changes.
+    for _ in 0..16 {
+        for layer in 0..cold.files.len() {
+            cold.get_many(layer, &[(3, 1)], 1).unwrap();
+        }
+    }
+    {
+        let cache = cold.cache.lock().unwrap();
+        assert_eq!(cache.map.len(), 1);
+        assert!(cache.map.keys().all(|&(_, expert)| expert == 3));
     }
     drop(files);
     std::fs::remove_dir_all(base).ok();

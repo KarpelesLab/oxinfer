@@ -822,11 +822,15 @@ and host wait time.
 With the default 256 MiB, cold experts used early in one pass can fall
 out of the cache by the time the next pass reaches them. The host now
 keeps track of recent visits even after eviction, with one small counter
-per visited expert. During decoding, repeated routes earn up to eight
-passes of extra priority. The count halves for every four passes without
-a visit. During prefill, priority depends on the share of rows that use
-the expert. The cache still accounts for the actual bytes of the weights
-and read buffers. `--cold-cache-mb` sets the same limit as before.
+per visited expert. During decoding, repeated routes normally earn up
+to eight passes of extra priority. In a small cache, enough experts can
+reach that limit to evict one another in layer order. When even the
+first eviction candidate has more than six passes of priority left,
+the visit count can grow to 32. This favors experts used every pass
+over those used every second or third pass. The count halves for each
+four passes without a visit. During prefill, priority depends on the
+share of rows that use the expert. The cache still accounts for the
+actual bytes of the weights and read buffers. `--cold-cache-mb` sets the same limit as before.
 
 On the 3.5-10.6GB Qwen4 35B split pack, five consecutive prompts from
 `tools/bench/corpus.txt` used two 128-token chunks and 64 greedy steps
@@ -841,6 +845,30 @@ system can serve from its file cache.
 | stock | Decode | 81,271 | 53,817 |
 | fast | Prompt | 31,047 | 29,763 |
 | fast | Decode | 38,594 | 37,217 |
+
+### Frequent routes in small CPU caches
+
+On the same split pack, four fresh CLI sessions each generated 80
+greedy tokens from prompts about odd numbers, a flute, SQL and a
+balcony garden. The prompts totaled 446 tokens. These are totals over
+the four sessions for each router and budget, with the eight-pass
+limit and then with the adaptive limit. The two builds alternated
+which ran first. All greedy outputs matched. A separate check with
+the stock router compared all logits for a 68-token prompt in chunks
+of 64 and 64 greedy steps. The adaptive cache at 32 MiB matched the
+original 256 MiB run byte for byte.
+
+| Router | Cache | Decode misses | MiB read during decode |
+|---|---:|---:|---:|
+| stock | 32 MiB | 82,237 → 78,173 | 75,729 → 71,980 |
+| fast | 32 MiB | 50,309 → 46,500 | 47,484 → 43,916 |
+| stock | 256 MiB | 45,240 → 45,240 | 41,794 → 41,793 |
+| fast | 256 MiB | 24,275 → 24,276 | 22,932 → 22,933 |
+
+Prompt reads were unchanged. At the default 256 MiB, the small
+differences in decode traffic were within the variation from reusing
+buffers of different sizes. Wall time on the shared host varied in
+both directions.
 
 ### CPU prompt memory
 
