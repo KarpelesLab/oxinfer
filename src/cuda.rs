@@ -13461,6 +13461,59 @@ mod tests {
         }
     }
 
+    /// Multiplying by the identity exposes the half GEMM's exact
+    /// weight values. Exercise every code with all 256 scale bytes.
+    #[test]
+    fn nvfp4_half_gemm_reads_every_code_and_scale() {
+        use crate::ggml::{GgmlType, GgufMatrix};
+        let Some(be) = backend() else { return };
+        let (n, rows) = (64usize, 256usize);
+        let mut data = vec![0u8; rows * 36];
+        for (r, block) in data.as_chunks_mut::<36>().0.iter_mut().enumerate() {
+            for s in 0..4 {
+                block[s] = (r + 19 * s) as u8;
+                for j in 0..8 {
+                    let code = (j + 4 * s) as u8;
+                    block[4 + 8 * s + j] = (code & 15) | ((code + 8) << 4);
+                }
+            }
+        }
+        let m = GgufMatrix::from_bytes(GgmlType::NVFP4, &data, rows, n).unwrap();
+        let mut dense = vec![0f32; rows * n];
+        m.dequantize_rows(0, rows, &mut dense);
+        let cw = be.upload_weight(&WeightRef::Gguf(&m)).unwrap();
+        let (k, w) = Wg::of(&cw).unwrap();
+        let mut identity = vec![0u16; n * n];
+        for i in 0..n {
+            identity[i * n + i] = half::f16::ONE.to_bits();
+        }
+        let xh = be.upload_bytes(identity.as_ptr().cast(), 2 * n * n).unwrap();
+        let mut result = vec![f32::NAN; n * rows];
+        let y = be.upload_bytes(result.as_ptr().cast(), 4 * result.len()).unwrap();
+        let p = GemmH {
+            xh,
+            y,
+            n_in: n as u32,
+            n_out: rows as u32,
+            rows: n as u32,
+            xs: n as u32,
+            ys: rows as u32,
+            mode: 0,
+        };
+        let mut args = [&w as *const _ as *mut c_void, &p as *const _ as *mut c_void];
+        assert!(be.launch(k.gemmh, (2, 1), 256, &mut args));
+        assert!(be.dtoh(&mut result, y));
+        for r in 0..rows {
+            for i in 0..n {
+                let want = 0.0 + dense[r * n + i];
+                assert_eq!(result[i * rows + r].to_bits(), want.to_bits(), "row {r}, column {i}");
+            }
+        }
+        be.free_weight(&cw);
+        mem_free(&be.cu, xh);
+        mem_free(&be.cu, y);
+    }
+
     /// The NVFP4 matvecs over an MLP's quantized inputs as exact integers (`df4_x`, `mvf4*_K`):
     /// `df4_x`'s integers times their powers of two are the quantizer's values bit for bit; the
     /// sweeps over several tokens give each token its grid row's bits (single matvecs storing

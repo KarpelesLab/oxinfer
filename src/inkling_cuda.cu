@@ -2691,6 +2691,31 @@ __device__ __forceinline__ void bytes_h2(u32 w, u32 off, u32& lo, u32& hi) {
 // through `dq`.
 template <int K>
 __device__ __forceinline__ void dq16h(const u8* row, u32 b, u32 h, u32* q) {
+#if __CUDA_ARCH__ == 1210
+    if constexpr (K == K_NVFP4) {
+        // Each E2M1 code times 256 has a zero low byte as a half.
+        // Look up four high bytes at once (code 8 is positive zero,
+        // as in kvalues_mxfp4). Shifting the E4M3 scale into a half's
+        // fields divides it by 256, including the subnormals. Their
+        // product is exact and in range, as in dq then pack_h2.
+        const u8* a = row + 36 * (b >> 1);
+        u32 s = 2 * (b & 1) + h;
+        u32 scale = a[s], codes[2] = {rd32(a + 4 + 8 * s), rd32(a + 8 + 8 * s)};
+        u32 df = scale == 0x7fu ? 0u : (scale & 0x7fu) << 7;
+        u32 dd = df | (df << 16);
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            u32 u = codes[i / 2] >> (16 * (i & 1));
+            u32 pos = __byte_perm(0x5e5c5800u, 0x66646260u, u);
+            u32 neg = __byte_perm(0xdedcd800u, 0xe6e4e2e0u, u);
+            u32 v = __byte_perm(pos, neg, 0x3210u | ((u & 0x8888u) >> 1));
+            // The low nibbles are the first eight values.
+            q[i] = h2mul(__byte_perm(v, 0, 0x2404), dd);
+            q[i + 4] = h2mul(__byte_perm(v, 0, 0x3414), dd);
+        }
+        return;
+    }
+#endif
     if constexpr (K == K_Q4_K) {
         const u8* B = row + 144 * (b >> 3);
         u32 sub = b & 7;

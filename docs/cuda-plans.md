@@ -386,3 +386,26 @@ The Glimmer logit comparisons above still matched. The 24 greedy
 tokens and top 20 log probabilities also matched byte for byte after
 512, 1024 and 2048 prompt tokens. A kernel test covers rounding ties,
 padded rows, very small values, non-finite inputs and overflow.
+
+### Half-precision weight tiles
+
+The GB10 prompt GEMM uses byte permutations to expand four E2M1
+codes at a time. Multiplying each code by 256 leaves only the high
+byte of its FP16 representation to look up. Shifting the E4M3 scale
+into FP16 divides it by the same factor. The product is exact even
+for the smallest nonzero scale. Multiplying all 256 scale bytes and
+all 16 codes by an identity matrix reproduces the CPU weights.
+
+These Glimmer runs repeat the prompt benchmark with 2048 tokens
+added. Each entry gives the median of five passes in tokens/s in
+two rounds run in opposite orders.
+
+| Prompt tokens | Earlier | FP16 unpacking |
+|---:|---:|---:|
+| 160 | 531.4 / 529.4 | 629.8 / 623.1 |
+| 512 | 845.0 / 842.7 | 912.6 / 905.7 |
+| 1024 | 847.3 / 841.1 | 914.0 / 905.8 |
+| 2048 | 845.2 / 843.2 | 913.6 / 900.5 |
+
+The full Glimmer logit comparisons and all three corpus traces
+still matched.
