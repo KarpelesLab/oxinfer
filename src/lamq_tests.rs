@@ -1518,6 +1518,57 @@ fn cold_cache_preserves_repeated_routes_in_a_small_budget() {
 }
 
 #[test]
+fn cpu_grouped_experts_preserve_evicted_hits_and_sum_order() {
+    let base = crate::testdir::path("lamq-groups");
+    let split = base.join("split");
+    write_tiny_pack(&split, &base.join("twin"), true);
+    crate::gpu::on_cpu(|| {
+        let files = ModelFiles::open(&split, false).unwrap();
+        let pack = files.lamq().unwrap();
+        let experts = pack.experts(0, 4).unwrap();
+        let cold = pack.cold().unwrap();
+        cold.cache.lock().unwrap().budget = 1;
+        // Mix sparse and contiguous routes, repeated IDs, table codes
+        // and nvfp4r. Start with a nonzero residual in every output.
+        let t = 37;
+        let routes: Vec<_> = (0..t)
+            .map(|i| {
+                let mut row = vec![(2, 0.5), (1, 0.25), (2, 0.75)];
+                if i % 2 == 0 {
+                    row.push((0, 0.125));
+                }
+                if i % 16 == 0 {
+                    row.push((3, 0.125));
+                }
+                row
+            })
+            .collect();
+        let x: Vec<f32> = (0..t * experts.h).map(|i| ((i % 89) as f32 - 44.0) * 0.007).collect();
+        let mut got = vec![0.127; x.len()];
+        let mut expected = got.clone();
+        experts.forward_cpu(&x, t, &routes, &mut expected, FREE_BUFFERS);
+        assert_ne!(got, expected);
+
+        // The first cold read (expert 2) evicts the only cache entry (3)
+        // before the last group uses it. That group must still get a hit.
+        cold.trim();
+        cold.get_many(0, &[(3, 1)], 1).unwrap();
+        let clock = cold.cache.lock().unwrap().clock;
+        let before = cold.stats().prompt;
+        experts.forward_cpu(&x, t, &routes, &mut got, 1);
+        assert!(got.iter().zip(&expected).all(|(a, b)| a.to_bits() == b.to_bits()));
+        let after = cold.stats().prompt;
+        assert_eq!((after.hits - before.hits, after.misses - before.misses), (1, 1));
+        assert_eq!(after.bytes_read - before.bytes_read, cold.index[0][&2].nbytes as u64);
+        let cache = cold.cache.lock().unwrap();
+        assert_eq!(cache.clock, clock + 1);
+        assert!(cache.map.contains_key(&(0, 2)));
+        assert!(!cache.map.contains_key(&(0, 3)));
+    });
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn repacked_cold_experts_release_the_source_immediately() {
     let root = crate::testdir::path("lamq-nv-buffer");
     for (nv_gu, nv_dn) in [(false, true), (true, false), (true, true)] {

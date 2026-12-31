@@ -842,6 +842,37 @@ system can serve from its file cache.
 | fast | Prompt | 31,047 | 29,763 |
 | fast | Decode | 38,594 | 37,217 |
 
+### CPU prompt memory
+
+Long prompts can select hundreds of cold experts in one layer. The CPU
+looks up every selected cold expert once and holds on to the cache hits.
+If the layer uses more than 64 cold experts, it projects the active
+experts in groups of at most 64, in the original order. The next group
+can reuse buffers from evicted experts. Table codes across the groups
+share one rotation of the input.
+
+The table gives medians of four runs per build in ABBA order twice,
+on the 3.5-10.6GB split pack (Linux, Threadripper 9970X, CPUs 0–11,
+12 threads, `ci` profile, CPU only). Each fresh CLI process read the first
+1,770 bytes of `tools/bench/corpus.txt` as a raw prompt (453 tokens) and
+generated three greedy tokens with `--mmap`, `--no-lookup` and
+`--prompt-cache none`. Peak anonymous memory is the maximum sampled
+`RssAnon` in MiB, which excludes file mappings. The process's minor
+page faults include model load and generation.
+
+| Router | Cache | Previous peak | Grouped peak | Previous faults | Grouped faults |
+|---|---:|---:|---:|---:|---:|
+| stock | 256 MiB | 1,451 | 1,340 | 496,802 | 426,070 |
+| stock | 32 MiB | 1,174 | 1,007 | 692,735 | 308,044 |
+| fast | 256 MiB | 1,415 | 1,332 | 455,130 | 391,815 |
+
+Prompt reads stayed at 5,409 for stock and 4,218 for fast. Cache
+occupancy depends on the sizes of reused buffers. During generation,
+fast read one extra expert and stock read the same number. The
+generated text matched in all comparisons. Throughput varied with
+other jobs on the host. In a separate check, every logit matched
+bit for bit for 68 prompt tokens and eight greedy steps at prompt
+chunk sizes of 3, 8 and 64.
 
 ## GPU expert cache in split packs (December 21)
 

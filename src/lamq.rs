@@ -1790,7 +1790,10 @@ impl Experts<'_> {
         if t > DECODE_MAX_T && gpu_experts(self, x, t, routes, y) {
             return;
         }
-        let (h, mi) = (self.h, self.inter);
+        self.forward_cpu(x, t, routes, y, FREE_BUFFERS);
+    }
+
+    fn forward_cpu(&self, x: &[f32], t: usize, routes: &[Vec<(usize, f32)>], y: &mut [f32], limit: usize) {
         // Group in one pass over the routes instead of scanning every token
         // again for each expert. Keep both sums in their original order.
         let mut by = vec![Vec::new(); self.hot.len()];
@@ -1811,34 +1814,58 @@ impl Experts<'_> {
             .filter(|(e, _)| self.hot[**e].is_none())
             .map(|(&e, ts)| (e, ts.len()))
             .collect();
-        let fetched = match (&self.cold, cold.is_empty()) {
-            (Some(c), false) => {
+        if used.is_empty() {
+            return;
+        }
+
+        // A long prompt can miss on hundreds of experts in one layer.
+        // Project contiguous groups in expert order, keeping each group's
+        // reads within the spare buffer pool. Balance the groups to avoid
+        // a tiny final parallel region. Small passes stay in one group.
+        let groups = if cold.len() > limit { used.len().div_ceil(limit) } else { 1 };
+        let chunk = used.len().div_ceil(groups);
+        let mut xr = Vec::new();
+        let mut pending = None;
+        let mut first = 0;
+        for (used, toks) in used.chunks(chunk).zip(toks.chunks(chunk)) {
+            let end = first + cold[first..].partition_point(|&(e, _)| e <= *used.last().unwrap());
+            let fetched = if first < end {
                 let _reads = crate::prof::phase(9, "expert reads");
-                c.get_many(self.layer, &cold, t)
+                let store = self.cold.as_ref().unwrap();
+                let requests = pending.get_or_insert_with(|| store.lookup(self.layer, &cold, t));
+                store
+                    .fetch(self.layer, &mut requests[first..end], t)
                     .unwrap_or_else(|e| panic!("layer {}: cold experts: {e:#}", self.layer))
+            } else {
+                Vec::new()
+            };
+            first = end;
+            let mut cold_weights = fetched.iter();
+            let ws: Vec<&ExpertW> = used
+                .iter()
+                .map(|&e| self.hot[e].as_ref().unwrap_or_else(|| cold_weights.next().unwrap().as_ref()))
+                .collect();
+            self.project(x, t, toks, &ws, &mut xr, y);
+            if !fetched.is_empty() {
+                self.cold.as_ref().unwrap().recycle(fetched);
             }
-            _ => Vec::new(),
-        };
+        }
+    }
+
+    fn project(&self, x: &[f32], t: usize, toks: &[Vec<(usize, f32)>], ws: &[&ExpertW], xr: &mut Vec<f32>, y: &mut [f32]) {
+        let (h, mi) = (self.h, self.inter);
         let inputs = crate::prof::phase(21, "expert inputs");
-        // Both lists are sorted by expert. The pass owns each fetched
-        // reference until the last projection, even on immediate eviction.
-        let mut cold_weights = fetched.iter();
-        let ws: Vec<&ExpertW> = used
-            .iter()
-            .map(|&e| self.hot[e].as_ref().unwrap_or_else(|| cold_weights.next().unwrap().as_ref()))
-            .collect();
         let ns: Vec<usize> = toks.iter().map(Vec::len).collect();
         // Table codes share a rotation. Each nvfp4r side reads the
         // original input and applies its own fold.
-        let mut xr = Vec::new();
-        if ws.iter().any(|w| is_codes(&w.gu)) {
+        if xr.is_empty() && ws.iter().any(|w| is_codes(&w.gu)) {
             xr.resize(t * h, 0.0);
-            self.gu_in.apply(&x[..t * h], h, &mut xr);
+            self.gu_in.apply(&x[..t * h], h, xr);
         }
         let gathered: Vec<_> = toks
             .iter()
-            .zip(&ws)
-            .map(|(tk, w)| expert_rows(if is_codes(&w.gu) { &xr } else { x }, h, tk))
+            .zip(ws)
+            .map(|(tk, w)| expert_rows(if is_codes(&w.gu) { xr } else { x }, h, tk))
             .collect();
         let xs: Vec<&[f32]> = gathered.iter().map(AsRef::as_ref).collect();
         let mut g: Vec<Vec<f32>> = ns.iter().map(|&n| vec![0f32; n * 2 * mi]).collect();
@@ -1897,10 +1924,7 @@ impl Experts<'_> {
         let _merge = crate::prof::phase(23, "expert merge");
         let folds: Vec<_> = ws.iter().map(|w| w.dn_out.as_deref()).collect();
         let rows = if par { t.div_ceil(2 * crate::pool::threads()) } else { t };
-        merge_expert_rows(&mut y[..t * h], h, rows.max(1), &toks, &d, &folds);
-        if !fetched.is_empty() {
-            self.cold.as_ref().unwrap().recycle(fetched);
-        }
+        merge_expert_rows(&mut y[..t * h], h, rows.max(1), toks, &d, &folds);
     }
 
     #[cfg_attr(
@@ -1997,6 +2021,12 @@ pub(crate) struct ColdCounters {
 }
 
 type ExpertKey = (u32, u32);
+
+struct ColdLookup {
+    expert: usize,
+    priority: u64,
+    weight: Option<Arc<ExpertW<'static>>>,
+}
 
 struct HostCache {
     map: HashMap<ExpertKey, (Arc<ExpertW<'static>>, u64)>,
@@ -2370,35 +2400,47 @@ impl ColdStore {
         }
     }
 
-    /// Experts and their row counts (sorted, distinct), from the cache or read in parallel.
+    /// Look up all distinct cold experts once per layer, in expert order.
+    /// Keep references to hits even if an earlier group of misses evicts
+    /// them before their turn. Grouping must not advance the cache clock.
+    fn lookup(&self, l: usize, es: &[(usize, usize)], tokens: usize) -> Vec<ColdLookup> {
+        let mut cache = self.cache.lock().unwrap();
+        cache.clock += 1;
+        es.iter()
+            .map(|&(expert, rows)| {
+                let key = (l as u32, expert as u32);
+                let priority = cache.priority(key, self.files.len(), rows, tokens);
+                let weight = cache.hit(key, priority);
+                ColdLookup { expert, priority, weight }
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
     fn get_many(&self, l: usize, es: &[(usize, usize)], tokens: usize) -> Result<Vec<Arc<ExpertW<'static>>>> {
+        self.fetch(l, &mut self.lookup(l, es, tokens), tokens)
+    }
+
+    /// Read a group's misses in parallel and take its saved hits.
+    fn fetch(&self, l: usize, items: &mut [ColdLookup], tokens: usize) -> Result<Vec<Arc<ExpertW<'static>>>> {
         let counters = if tokens > 1 && !INDEPENDENT_ROWS.get() {
             &self.prompt
         } else {
             &self.decode
         };
-        let mut out: Vec<Option<Arc<ExpertW<'static>>>> = vec![None; es.len()];
-        let mut miss = Vec::new();
-        {
-            let mut cache = self.cache.lock().unwrap();
-            cache.clock += 1;
-            for (i, &(e, rows)) in es.iter().enumerate() {
-                let key = (l as u32, e as u32);
-                let priority = cache.priority(key, self.files.len(), rows, tokens);
-                if let Some(w) = cache.hit(key, priority) {
-                    out[i] = Some(w);
-                } else {
-                    miss.push((i, priority));
-                }
-            }
-        }
-        counters.note((es.len() - miss.len()) as u64, miss.len() as u64, 0);
+        let miss: Vec<_> = items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, item)| item.weight.is_none().then_some(i))
+            .collect();
+        counters.note((items.len() - miss.len()) as u64, miss.len() as u64, 0);
+        let take = |item: &mut ColdLookup| item.weight.take().unwrap();
         if miss.is_empty() {
-            return Ok(out.into_iter().map(Option::unwrap).collect());
+            return Ok(items.iter_mut().map(take).collect());
         }
         let loaded: Vec<Mutex<Option<Result<ExpertW<'static>>>>> = miss.iter().map(|_| Mutex::new(None)).collect();
         let run = |j: usize| {
-            *loaded[j].lock().unwrap() = Some(self.load(l, es[miss[j].0].0, counters));
+            *loaded[j].lock().unwrap() = Some(self.load(l, items[miss[j]].expert, counters));
         };
         if miss.len() == 1 {
             run(0);
@@ -2414,16 +2456,17 @@ impl ColdStore {
         let mut evicted = Vec::new();
         {
             let mut cache = self.cache.lock().unwrap();
-            for ((i, priority), w) in miss.into_iter().zip(weights) {
-                cache.insert((l as u32, es[i].0 as u32), priority, w.clone());
-                out[i] = Some(w);
+            for (i, w) in miss.into_iter().zip(weights) {
+                let item = &mut items[i];
+                cache.insert((l as u32, item.expert as u32), item.priority, w.clone());
+                item.weight = Some(w);
             }
             while let Some(w) = cache.evict() {
                 evicted.push(w);
             }
         }
         self.recycle(evicted);
-        Ok(out.into_iter().map(Option::unwrap).collect())
+        Ok(items.iter_mut().map(take).collect())
     }
 
     /// A low-priority read may be evicted before its first use. Recycle
