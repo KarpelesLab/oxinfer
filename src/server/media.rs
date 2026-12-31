@@ -494,19 +494,64 @@ pub(super) fn image_generations(api: &Arc<Api>, body: &Value) -> ApiResult<Outpu
     if let Some(key) = ["image", "images", "mask"].into_iter().find(|k| !body[*k].is_null())
         && api.models.check_image(&job.model)?.is_some()
     {
-        return Err(ApiError::bad("send panorama images and masks as files at /v1/images/edits").param(key));
+        return Err(ApiError::bad("send panorama images and masks to /v1/images/edits").param(key));
     }
     run_images(api, job, "image_generation")
 }
 
-/// `POST /v1/images/edits` (multipart: `image` or `image[]` files, an optional `mask`).
+/// A JSON image edit carries the same bytes as a file part. Accept a
+/// generation result directly, or an OpenAI image reference with inline
+/// data. Never interpret these fields as filenames or fetch remote URLs.
+fn inline_image(value: &Value, key: &'static str) -> ApiResult<RgbImage> {
+    let invalid = || ApiError::bad(format!("{key} requires inline base64 or a base64 data URL")).param(key);
+    let data = if let Some(s) = value.as_str() {
+        s
+    } else {
+        let mut refs = ["image_url", "b64_json", "url"].into_iter().filter_map(|k| value.get(k));
+        let v = refs.next().ok_or_else(invalid)?;
+        if refs.next().is_some() || !value["file_id"].is_null() {
+            return Err(invalid());
+        }
+        v.as_str().ok_or_else(invalid)?
+    };
+    let encoded = match data.strip_prefix("data:") {
+        Some(rest) => rest.split_once(";base64,").ok_or_else(invalid)?.1,
+        None => data,
+    };
+    let bytes = crate::b64::decode(encoded).filter(|b| !b.is_empty()).ok_or_else(invalid)?;
+    Ok(decode_images(&[bytes]).map_err(|e| e.param(key))?.pop().unwrap())
+}
+
+fn json_edit(body: &Value) -> ApiResult<ImageJob> {
+    let mut job = ImageJob::parse(&|k| body.get(k).cloned())?;
+    let (key, input) = match (body["image"].is_null(), body["images"].is_null()) {
+        (false, true) => ("image", &body["image"]),
+        (true, false) => ("images", &body["images"]),
+        (true, true) => return Err(ApiError::bad("image is required").param("image")),
+        (false, false) => return Err(ApiError::bad("supply either image or images").param("image")),
+    };
+    let images = input.as_array().map(Vec::as_slice).unwrap_or_else(|| std::slice::from_ref(input));
+    if images.is_empty() {
+        return Err(ApiError::bad("expected at least one image").param(key));
+    }
+    job.images = images.iter().map(|v| inline_image(v, key)).collect::<ApiResult<_>>()?;
+    if !body["mask"].is_null() {
+        job.mask = Some(inline_image(&body["mask"], "mask")?);
+    }
+    Ok(job)
+}
+
+/// `POST /v1/images/edits` (JSON or multipart, with an optional mask).
 pub(super) fn image_edits(api: &Arc<Api>, req: &ApiRequest) -> ApiResult<Output> {
+    if req.content_type.as_deref().is_none_or(|ct| ct.starts_with("application/json")) {
+        return run_images(api, json_edit(&super::json_body(req)?)?, "image_edit");
+    }
     let parts = multipart(req.content_type.as_deref(), &req.body)?;
     let get = |k: &str| field(&parts, k).map(|p| Value::String(p.text()));
     let mut job = ImageJob::parse(&get)?;
     let images: Vec<&[u8]> = parts
         .iter()
-        .filter(|p| p.name == "image" || p.name == "image[]" || p.name == "images[]")
+        .filter(|p| p.name == "image" || p.name == "image[]" || p.name == "images[]" || p.name == "images")
         .map(|p| p.data.as_ref())
         .collect();
     if images.is_empty() {
@@ -1936,6 +1981,37 @@ mod tests {
         assert_eq!(ImageJob::parse(&|k| bad.get(k).cloned()).err().unwrap().param, Some("size"));
         let bad = json!({"model": "sd", "prompt": "x", "n": 0});
         assert!(ImageJob::parse(&|k| bad.get(k).cloned()).is_err());
+    }
+
+    #[cfg(feature = "media")]
+    #[test]
+    fn inline_edit_references_and_mask() {
+        let red = crate::b64::encode(&crate::png::encode_rgb(1, 1, &[255, 0, 0]));
+        let blue = crate::b64::encode(&crate::png::encode_rgb(1, 1, &[0, 0, 255]));
+        let url = format!("data:image/png;base64,{blue}");
+        let body = json!({"model":"q","prompt":"edit","images":[{"b64_json":red},{"image_url":url},red],"mask":{"url":url}});
+        let job = json_edit(&body).unwrap();
+        assert_eq!(job.images.len(), 3);
+        assert_eq!(job.images[0].data, [255, 0, 0]);
+        assert_eq!(job.images[1].data, [0, 0, 255]);
+        assert_eq!(job.images[2].data, [255, 0, 0]);
+        assert_eq!(job.mask.unwrap().data, [0, 0, 255]);
+        for (args, param) in [
+            (json!({}), "image"),
+            (json!({"images":[]}), "images"),
+            (json!({"image":red,"images":[red]}), "image"),
+            (json!({"image":{"image_url":"https://example.org/x.png"}}), "image"),
+            (json!({"image":{"file_id":"file-abc"}}), "image"),
+            (json!({"image":"/tmp/local.png"}), "image"),
+            (json!({"image":{"b64_json":red,"url":url}}), "image"),
+            (json!({"image":[red, "data:image/png,123"]}), "image"),
+            (json!({"image":red,"mask":[red,red]}), "mask"),
+            (json!({"image":red,"mask":"AA=="}), "mask"),
+        ] {
+            let mut body = json!({"model":"q","prompt":"edit"});
+            body.as_object_mut().unwrap().extend(args.as_object().unwrap().clone());
+            assert_eq!(json_edit(&body).err().unwrap().param, Some(param), "{body}");
+        }
     }
 
     #[test]

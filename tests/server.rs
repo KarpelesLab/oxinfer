@@ -3177,6 +3177,25 @@ fn sd3_images_with_step_progress() {
         text.contains("event: image_edit.progress") && text.contains("event: image_edit.completed"),
         "{text}"
     );
+    // Pass the generation result back unchanged, then as an OpenAI
+    // inline reference. Both forms share the regular edit pipeline.
+    let url = format!("data:image/png;base64,{}", b64_encode(&png));
+    let mut edit = json!({"model":"sd3","prompt":"winter","steps":5,"seed":42,"image":v["data"][0]});
+    let (st, body) = request(a, "POST", "/v1/images/edits", &edit.to_string());
+    assert_eq!(st, 200, "{body}");
+    let result: Value = serde_json::from_str(&body).unwrap();
+    edit.as_object_mut().unwrap().remove("image");
+    edit["images"] = json!([{"image_url":url}]);
+    edit["stream"] = json!(true);
+    let (st, body) = request(a, "POST", "/v1/images/edits", &edit.to_string());
+    assert_eq!(st, 200, "{body}");
+    let done = events(&body)
+        .into_iter()
+        .find(|(name, _)| name == "image_edit.completed")
+        .unwrap()
+        .1;
+    assert!(done["b64_json"].is_string());
+    assert_eq!(done["b64_json"], result["data"][0]["b64_json"]);
     s.stop().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -3279,6 +3298,17 @@ fn flux2_images_and_edits() {
     assert!(
         text.contains("event: image_edit.progress") && text.contains("event: image_edit.completed") && text.contains("\"size\":\"80x64\""),
         "{text}"
+    );
+    // JSON can mix an earlier result with a second inline reference.
+    let other = b64_encode(&oxinfer::png::encode_rgb(80, 64, &vec![90u8; 80 * 64 * 3]));
+    let edit = json!({"model":"flux2","prompt":"winter","steps":2,"seed":7,"image":[v["data"][0],other],"stream":true});
+    let (st, body) = request(a, "POST", "/v1/images/edits", &edit.to_string());
+    assert_eq!(st, 200, "{body}");
+    assert!(
+        events(&body)
+            .iter()
+            .any(|(name, v)| name == "image_edit.completed" && v["size"] == "96x64"),
+        "{body}"
     );
     s.stop().unwrap();
     std::fs::remove_dir_all(&dir).ok();
