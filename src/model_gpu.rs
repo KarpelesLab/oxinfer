@@ -1478,10 +1478,27 @@ impl Model<'_> {
         if b > 1 && !self.cfg.bidirectional() && crate::gpu::active().is_none() && sess.iter().all(|s| Self::hybrid_session(s)) {
             return self.host_rows(None, sess, tokens);
         }
-        if b > 8 && self.gpu_decode_on() && crate::gpu::active().is_some() {
-            // More rows than a plan's 8: steps of at most 8 rows each, split evenly, in place
-            // of every session alone. (A row is its one-token step whatever it runs beside.)
-            let per = b.div_ceil(b.div_ceil(8));
+        // Only the GB10 single-plane NVFP4 kernels take the wider group.
+        // Keep the usual small plan when at most eight sessions are active.
+        let rows = if b > 8
+            && self.cfg.glimmer
+            && crate::model::device_act_planes(&self.cfg, self.act_planes) <= 1
+            && self.stream.is_none()
+            && self.gpu_decode_on()
+            && crate::gpu::active().is_some_and(|be| be.wide_glimmer_rows())
+            && !crate::batch::fast_for(b)
+            && self.layers.first().is_some_and(|l| {
+                l.act_scale.is_none() && matches!(&l.gate.w, super::Weight::Gguf(w) if w.kind == crate::ggml::GgmlType::NVFP4)
+            })
+            && self.hybrid().is_none()
+        {
+            16
+        } else {
+            8
+        };
+        if b > rows && self.gpu_decode_on() && crate::gpu::active().is_some() {
+            // Split larger batches as evenly as possible.
+            let per = b.div_ceil(b.div_ceil(rows));
             return sess
                 .chunks_mut(per)
                 .zip(tokens.chunks(per))
@@ -1489,16 +1506,16 @@ impl Model<'_> {
                 .collect();
         }
         if b > 1
-            && let Some(l) = self.gpu_step_rows(sess, tokens)
+            && let Some(l) = self.gpu_step_rows(sess, tokens, rows)
         {
             return l;
         }
         sess.iter_mut().zip(tokens).map(|(s, &t)| self.forward(s, &[t])).collect()
     }
 
-    fn gpu_step_rows(&self, sess: &mut [&mut Session], tokens: &[u32]) -> Option<Vec<Vec<f32>>> {
+    fn gpu_step_rows(&self, sess: &mut [&mut Session], tokens: &[u32], rows: usize) -> Option<Vec<Vec<f32>>> {
         let b = tokens.len();
-        if b > 8
+        if b > rows
             || !self.gpu_decode_on()
             || !self.can_batch_weights()
             || crate::gpu::decode::check()
@@ -1512,7 +1529,7 @@ impl Model<'_> {
         {
             return Some(self.host_rows(Some(&hy), sess, tokens));
         }
-        let plan = self.gpu_multi_plan(&[], 8, crate::batch::fast_for(b))?;
+        let plan = self.gpu_multi_plan(&[], rows, crate::batch::fast_for(b))?;
         let _timer = crate::prof::start(crate::prof::Cat::Matmul);
         let cfg = &self.cfg;
         let h = cfg.hidden_size;

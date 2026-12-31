@@ -1667,6 +1667,10 @@ struct GgKernels {
     pub(crate) mvqt: *mut c_void,
     pub(crate) mvqpt: *mut c_void,
     pub(crate) mvq3t: *mut c_void,
+    /// The same sweeps for 9 to 16 single-plane NVFP4 rows on GB10.
+    pub(crate) mvqt16: *mut c_void,
+    pub(crate) mvqpt16: *mut c_void,
+    pub(crate) mvq3t16: *mut c_void,
     pub(crate) dq8_x: *mut c_void,
     /// `dq8_t`: `dq8_x` that also sets a flag when a value is not finite (the int8 GEMM's
     /// input; null with `gemmq`).
@@ -3088,6 +3092,13 @@ impl CudaBackend {
                     ],
                 );
                 let get = |name: String| self.module_kernel(module, &name);
+                let nv16 = |kernel: &str| {
+                    if q8 && id == crate::ggml::GgmlType::NVFP4 as u32 && self.wide_glimmer_rows() {
+                        self.module_kernel(module, kernel).unwrap_or(std::ptr::null_mut())
+                    } else {
+                        std::ptr::null_mut()
+                    }
+                };
                 let gb10 = id == crate::ggml::GgmlType::Q8_0 as u32 && self.sm == (12, 1) && self.integrated;
                 let mma = if gb10 && mvqt_rows(id) == 1 {
                     mvqs_mma_min().min(MVQT + 1)
@@ -3158,6 +3169,9 @@ impl CudaBackend {
                     mvqt: q8.then(|| get(format!("mvqt_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
                     mvqpt: q8.then(|| get(format!("mvqpt_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
                     mvq3t: q8.then(|| get(format!("mvq3t_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
+                    mvqt16: nv16("mvqt16_40"),
+                    mvqpt16: nv16("mvqpt16_40"),
+                    mvq3t16: nv16("mvq3t16_40"),
                     dq8_x: get("dq8_x".to_string())?,
                     dq8_t: get("dq8_t".to_string()).unwrap_or(std::ptr::null_mut()),
                     dq8_p: get("dq8_p".to_string()).unwrap_or(std::ptr::null_mut()),
@@ -6704,6 +6718,16 @@ impl Backend for CudaBackend {
 
     fn steps_bound_by_reads(&self) -> bool {
         integrated()
+    }
+
+    fn wide_glimmer_rows(&self) -> bool {
+        let kind = crate::ggml::GgmlType::NVFP4;
+        self.sm == (12, 1)
+            && self.integrated
+            && decode::effective_planes(1) == 1
+            && decode::mvqt_on()
+            && mvq_nvfp4(kind)
+            && mvqt_rows(kind as u32) == 4
     }
 
     fn wide_qwen4_rows(&self) -> bool {

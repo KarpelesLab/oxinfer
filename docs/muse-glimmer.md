@@ -139,6 +139,36 @@ token in 47 of 48 sampled positions. Mean KL divergence from that reference
 was 0.00063 nats. With four-bit inputs the figures were 44 of 48 and 0.0275
 nats. This checks agreement on one sample, not generation quality.
 
+### CHiPS NVFP4 on a DGX Spark
+
+On the same sample, CUDA agreed at 47 of 48 positions with mean KL of
+0.00055 nats. On longer prompts the Spark read 16,574 tokens at 951 tok/s
+and 32,788 at 922 tok/s. Each is one prompt, with the next 12 tokens
+decoded at 14.6 and 14.4 tok/s respectively.
+
+With several independent requests the GB10 can share each read of the
+NVFP4 weights across up to 16 rows. The table gives aggregate decode
+tokens/s for `glimmer_check --rows` on the same file, 137 tokens of
+context, 24 timed steps, two runs per build in ABBA order.
+
+| Sessions | Up to 8 rows per read | Up to 16 |
+|---:|---:|---:|
+| 8 | 102–104 | 104–105 |
+| 9 | 60–62 | 116–117 |
+| 12 | 80–81 | 143 |
+| 16 | 101–104 | 164 |
+| 17 | 75–77 | 110–111 |
+| 24 | 101–105 | 143 |
+| 32 | 102–104 | 163–164 |
+
+All 756 rows checked at 9, 12, 15, 16, 17, 25 and 32 sessions matched
+their solo logits. Another 125 matched at 9 and 16 sessions starting at
+2,046 tokens. Larger batches still need more than one pass, hence the drop
+at 17. The wider pass applies to resident weights with the default GGUF
+input precision. For a busy server set the model options `parallel=16`
+and `max_batch=16` if the individual KV caches fit. The defaults remain
+four sessions and eight rows per batch.
+
 ## The model
 
 The decoder (`glimmer.rs`) is Gemma 3's layer with a few changes, and runs as a variant of the

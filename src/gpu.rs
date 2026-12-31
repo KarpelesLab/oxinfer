@@ -753,6 +753,11 @@ pub trait Backend: Send + Sync {
     fn fast_rows_from(&self) -> Option<usize> {
         None
     }
+    /// Up to sixteen independent rows for Glimmer with NVFP4 weights
+    /// and unquantized MLP inputs.
+    fn wide_glimmer_rows(&self) -> bool {
+        false
+    }
     /// Use wider plans for independent rows of exact Qwen4 decoding
     /// and split Qwen4 logits across the host pool from four rows on.
     fn wide_qwen4_rows(&self) -> bool {

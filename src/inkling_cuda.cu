@@ -5090,6 +5090,24 @@ KERNELS(39)
 #endif
 #ifdef HAS_40
 KERNELS(40)
+#if __CUDA_ARCH__ == 1210
+// GB10, one plane. Up to 16 independent tokens share each weight
+// load. Keep the four rows per warp and the one-token reduction order.
+extern "C" __global__ void __launch_bounds__(256)
+    mvqt16_40(W w, const u8* xq, const float2* xd, float* y, u32 n_in, u32 n_out, u32 ys, u32 mode, u32 nt) {
+    mvqt_body<K_NVFP4, false, false, 16>(w, w, xq, xd, y, n_in, n_out, ys, mode, blockIdx.x, nt);
+}
+extern "C" __global__ void __launch_bounds__(256)
+    mvqpt16_40(W w, W w2, const u8* xq, const float2* xd, float* y, u32 n_in, u32 n_out, u32 ys, u32 gelu, u32 nt) {
+    mvqt_body<K_NVFP4, true, false, 16>(w, w2, xq, xd, y, n_in, n_out, ys, gelu, blockIdx.x, nt);
+}
+extern "C" __global__ void __launch_bounds__(256)
+    mvq3t16_40(W w0, W w1, W w2, const u8* xq, const float2* xd, float* y0, float* y1, float* y2,
+               u32 n_in, u32 n0, u32 n1, u32 n2, u32 ys0, u32 ys1, u32 ys2, u32 nt) {
+    mvq3t_body<K_NVFP4, false, 16>(w0, w1, w2, xq, xd, y0, y1, y2, n_in, n0, n1, n2, ys0, ys1, ys2, nt);
+}
+#endif
+
 // ---- NVFP4 matvecs over an NVFP4 MLP's quantized input as exact integers (`F4`).
 //
 // What `Ew::Nvfp4Act` writes is, in each 16 values, bf16 numbers q B for E2M1 codes q of 0.5

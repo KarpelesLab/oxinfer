@@ -456,6 +456,85 @@ fn gb10_router_tiles_match_single_steps() {
     }
 }
 
+/// The 9–16 row NVFP4 sweeps must give each session its own
+/// single-row result. Check output padding, tails and fused gates too.
+#[test]
+fn gb10_nvfp4_wide_sweeps_match_rows() {
+    use crate::ggml::{GgmlType, GgufMatrix, random_blocks};
+    use crate::gpu::Backend;
+    let Some(be) = super::tests::backend() else { return };
+    if !be.wide_glimmer_rows() {
+        return;
+    }
+    assert!(be.bind());
+    let kind = GgmlType::NVFP4;
+    let mut seed = 17;
+    for n in [1088u32, 6656, 19968] {
+        let (out, tail, ys) = (77u32, 23u32, 89u32);
+        let ws = [out, out, tail].map(|height| {
+            let bytes = random_blocks(kind, (height * n) as usize / kind.block_size(), &mut seed);
+            let mut w = GgufMatrix::from_bytes(kind, &bytes, height as usize, n as usize).unwrap();
+            w.set_factor(1.23).unwrap();
+            be.upload_weight(&WeightRef::Gguf(&w)).unwrap()
+        });
+        let (k, _) = Wg::of(&ws[0]).unwrap();
+        let [w0, w1, w2] = ws.each_ref().map(|w| Wg::of(w).unwrap().1);
+        assert!(!k.mvqt16.is_null() && !k.mvqpt16.is_null() && !k.mvq3t16.is_null());
+        let x: Vec<u8> = (0..16 * n).map(|j| (j * 17 + j / 19) as u8).collect();
+        let d: Vec<f32> = (0..16 * n / 16).map(|j| ((j + 7) % 29) as f32 * 0.00001).collect();
+        let init = vec![-3.25f32; 3 * 16 * ys as usize];
+        let q = be.upload_bytes(x.as_ptr(), x.len()).unwrap();
+        let s = be.upload_bytes(d.as_ptr().cast(), d.len() * 4).unwrap();
+        let y = be.upload_bytes(init.as_ptr().cast(), init.len() * 4).unwrap();
+        let stride = (16 * ys * 4) as u64;
+        let (y1, y2) = (y + stride, y + stride * 2);
+        for t in 9..=16u32 {
+            for mode in 0..=1u32 {
+                for which in 0..3 {
+                    let run = |wide: bool| {
+                        assert!(be.htod(y, &init));
+                        let r = k.mv_threads / 32 * if wide { k.mvqt_rows } else { 1 };
+                        let g = (out.div_ceil(r), if wide { 1 } else { t });
+                        let three = (2 * g.0 + tail.div_ceil(r), g.1);
+                        let ok = match (which, wide) {
+                            (0, false) => be.launch(k.mvq, g, k.mv_threads, &mut args![w0, q, s, y, n, out, ys, mode]),
+                            (0, true) => be.launch(k.mvqt16, g, k.mv_threads, &mut args![w0, q, s, y, n, out, ys, mode, t]),
+                            (1, false) => be.launch(k.mvqp, g, k.mv_threads, &mut args![w0, w1, q, s, y, n, out, ys, mode]),
+                            (1, true) => be.launch(k.mvqpt16, g, k.mv_threads, &mut args![w0, w1, q, s, y, n, out, ys, mode, t]),
+                            (_, false) => be.launch(
+                                k.mvq3,
+                                three,
+                                k.mv_threads,
+                                &mut args![w0, w1, w2, q, s, y, y1, y2, n, out, out, tail, ys, ys, ys],
+                            ),
+                            (_, true) => be.launch(
+                                k.mvq3t16,
+                                three,
+                                k.mv_threads,
+                                &mut args![w0, w1, w2, q, s, y, y1, y2, n, out, out, tail, ys, ys, ys, t],
+                            ),
+                        };
+                        assert!(ok);
+                        let mut buf = init.clone();
+                        assert!(be.dtoh(&mut buf, y));
+                        buf
+                    };
+                    assert!(
+                        run(false).iter().zip(run(true)).all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "width {n}, rows {t}, mode {mode}, op {which}"
+                    );
+                }
+            }
+        }
+        for a in [q, s, y] {
+            super::mem_free(&be.cu, a);
+        }
+        for w in &ws {
+            be.free_weight(w);
+        }
+    }
+}
+
 /// Qwen4's per-session and interleaved down projections must keep
 /// the generic kernel's slot order, rounding and optional addition.
 #[test]
@@ -2760,9 +2839,13 @@ fn moe_q8_on() -> bool {
 /// (Qwen4-35B-A3B UD-Q4_K_M on a DGX Spark: one text in seven the CPU's with one plane, seven
 /// with three, for 4% of the decode speed and half the prompt's; docs/qwen4.md).
 fn act_planes(g: &Graph) -> usize {
+    effective_planes(g.act_planes)
+}
+
+pub(super) fn effective_planes(planes: usize) -> usize {
     static ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     ENV.get_or_init(|| std::env::var("OXINFER_CUDA_ACT_PLANES").ok().and_then(|v| v.parse().ok()))
-        .unwrap_or(g.act_planes)
+        .unwrap_or(planes)
         .clamp(1, MAX_PLANES)
 }
 
@@ -9094,14 +9177,15 @@ impl CudaPlan<'_> {
             return false;
         }
         if t > 1 && !k.mvq3t.is_null() && mvqt_on() {
-            // One sweep of the weights for up to `MVQT` tokens.
-            return (0..t).step_by(super::MVQT as usize).all(|j0| {
-                let nt = (t - j0).min(super::MVQT);
+            let wide = (9..=16).contains(&t) && !k.mvq3t16.is_null();
+            let (step, kernel) = if wide { (16, k.mvq3t16) } else { (super::MVQT, k.mvq3t) };
+            return (0..t).step_by(step as usize).all(|j0| {
+                let nt = (t - j0).min(step);
                 let (xq, xd) = (xq + (j0 * n_in) as u64, xd + (j0 * (n_in / 32) * 8) as u64);
                 let at = |y: u64, s: u32| y + 4 * (j0 * s) as u64;
                 let (y0, y1, y2) = (at(y0, s0), at(y1, s1), at(y2, s2));
                 be.launch(
-                    k.mvq3t,
+                    kernel,
                     (blocks_t, 1),
                     k.mv_threads,
                     &mut args![w0, w1, w2, xq, xd, y0, y1, y2, n_in, n0, n1, n2, s0, s1, s2, nt],
@@ -9598,9 +9682,14 @@ impl CudaPlan<'_> {
         // tokens; a grid row per token there.)
         let few = n_out <= PF_MV_MAX_OUT && t > 8 * super::MVQT;
         if t > 1 && !few && !k.mvqt.is_null() && !k.mvqpt.is_null() && mvqt_on() {
-            // One sweep of the weights for up to `MVQT` tokens.
-            return (0..t).step_by(super::MVQT as usize).all(|j0| {
-                let nt = (t - j0).min(super::MVQT);
+            let wide = (9..=16).contains(&t) && !k.mvqt16.is_null() && !k.mvqpt16.is_null();
+            let (step, single, pair) = if wide {
+                (16, k.mvqt16, k.mvqpt16)
+            } else {
+                (super::MVQT, k.mvqt, k.mvqpt)
+            };
+            return (0..t).step_by(step as usize).all(|j0| {
+                let nt = (t - j0).min(step);
                 let (xq, xd, y) = (
                     xq + (j0 * n_in) as u64,
                     xd + (j0 * (n_in / 32) * 8) as u64,
@@ -9608,13 +9697,13 @@ impl CudaPlan<'_> {
                 );
                 match w2 {
                     Some(w2) => be.launch(
-                        k.mvqpt,
+                        pair,
                         (n_out.div_ceil(rows * k.mvqt_rows), 1),
                         k.mv_threads,
                         &mut args![w, w2, xq, xd, y, n_in, n_out, ys, mode, nt],
                     ),
                     None => be.launch(
-                        k.mvqt,
+                        single,
                         (n_out.div_ceil(rows * k.mvqt_rows), 1),
                         k.mv_threads,
                         &mut args![w, xq, xd, y, n_in, n_out, ys, mode, nt],
