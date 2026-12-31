@@ -429,13 +429,53 @@ impl<'a> VaeDecoder<'a> {
     /// `[3, F, 16h, 16w]` and the output frame count `F`.
     pub fn decode_video(&self, latents: &[f32], t: usize, h: usize, w: usize) -> Result<(Vec<f32>, usize)> {
         match &self.model {
-            Decoder::Vit(v) => self.vit(v).decode_video(latents, t, h, w),
+            Decoder::Vit(v) => self.vit(v).decode_frames(
+                latents,
+                t,
+                h,
+                w,
+                |nf, plane| (vec![0.0; 3 * nf * plane], nf),
+                |(out, nf), f, channels| {
+                    for (ch, src) in channels.into_iter().enumerate() {
+                        let i = (ch * *nf + f) * src.len();
+                        out[i..i + src.len()].copy_from_slice(src);
+                    }
+                },
+            ),
             Decoder::Compact(tae) => {
                 let _scope = crate::gpu::cpu_scope(!self.gpu);
                 let frames = tae.decode(latents, t, h, w)?;
                 let rgb: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
                 Ok((super::video::normalize_rgb(&rgb, h * w * self.cfg.patch.pow(2))?, frames.len()))
             }
+        }
+    }
+
+    /// Convert each completed frame straight to RGB8. A long video never
+    /// has to fit in memory as a three-channel float tensor.
+    pub fn decode_rgb8(&self, latents: &[f32], t: usize, h: usize, w: usize) -> Result<Vec<Vec<u8>>> {
+        use super::video::{PIXEL_MEAN, PIXEL_STD};
+        match &self.model {
+            Decoder::Compact(tae) => {
+                let _scope = crate::gpu::cpu_scope(!self.gpu);
+                tae.decode(latents, t, h, w)
+            }
+            Decoder::Vit(v) => self.vit(v).decode_frames(
+                latents,
+                t,
+                h,
+                w,
+                |nf, _| Vec::with_capacity(nf),
+                |frames, _, channels| {
+                    let mut rgb = vec![0; channels[0].len() * 3];
+                    for (ch, src) in channels.into_iter().enumerate() {
+                        for (i, &v) in src.iter().enumerate() {
+                            rgb[i * 3 + ch] = ((v * PIXEL_STD[ch] + PIXEL_MEAN[ch]).clamp(0.0, 1.0) * 255.0).round_ties_even() as u8;
+                        }
+                    }
+                    frames.push(rgb);
+                },
+            ),
         }
     }
 
@@ -708,6 +748,9 @@ impl VitPass<'_, '_> {
         let p = cfg.patch;
         let (ys, th, yov) = self.split(h * p);
         let (xs, tw, xov) = self.split(w * p);
+        if ys.len() == 1 && xs.len() == 1 {
+            return self.decode_tile(&z, h, w);
+        }
         // Every tile decoded on its own.
         let tiles: Vec<Vec<Vec<f32>>> = ys
             .iter()
@@ -738,6 +781,9 @@ impl VitPass<'_, '_> {
         let (c, p) = (cfg.latent_channels, cfg.patch);
         let (ys, th, yov) = self.split(h * p);
         let (xs, tw, xov) = self.split(w * p);
+        if ys.len() == 1 && xs.len() == 1 {
+            return self.decode_block(z, t, h, w);
+        }
         let (lh, lw) = (th / p, tw / p);
         let of = t * cfg.patch_t;
         let tiles: Vec<Vec<Vec<f32>>> = ys
@@ -762,11 +808,18 @@ impl VitPass<'_, '_> {
         stitch(&tiles, 3 * of, th, tw, &yov, &xov, h * p, w * p)
     }
 
-    /// Decodes normalized video latents `[C, t, h, w]` (denormalized here) into `[3, F, 16h, 16w]`
-    /// in the VAE's output range (ImageNet-normalized) and `F` (`AutoencoderKLMiniMaxH3._decode`):
-    /// clips of `tokens_chunk_size + token_overlap` latent frames, each decoded on its own
-    /// (spatially tiled), consecutive clips cross-faded over `frame_overlap` pixel frames.
-    fn decode_video(&self, latents: &[f32], t: usize, h: usize, w: usize) -> Result<(Vec<f32>, usize)> {
+    /// Decode [C, t, h, w] a clip at a time. The consumer receives the
+    /// final frame count and plane size at initialization, then a view
+    /// of each frame's three planes after cross-fading.
+    fn decode_frames<T>(
+        &self,
+        latents: &[f32],
+        t: usize,
+        h: usize,
+        w: usize,
+        init: impl FnOnce(usize, usize) -> T,
+        mut emit: impl FnMut(&mut T, usize, [&[f32]; 3]),
+    ) -> Result<T> {
         let cfg = self.cfg;
         let (c, r, drop) = (cfg.latent_channels, cfg.patch_t, cfg.token_drop);
         let (tcs, token_overlap, pre, frame_overlap) = self.cfg.chunking();
@@ -783,71 +836,68 @@ impl VitPass<'_, '_> {
                 2 * tcs - drop
             );
         }
-        // Denormalized, the last frame repeated `pad` times: frame-major per channel.
-        let tp = t + pad;
-        let mut z = vec![0f32; c * tp * plane];
-        for ch in 0..c {
-            for f in 0..tp {
-                let src = ch * vol + f.min(t - 1) * plane;
-                let dst = (ch * tp + f) * plane;
-                for i in 0..plane {
-                    z[dst + i] = latents[src + i] * cfg.latents_std[ch] + cfg.latents_mean[ch];
-                }
-            }
-        }
-        let (oh, ow) = (h * cfg.patch, w * cfg.patch);
-        let fplane = oh * ow;
-        // Frames as `[3, oh, ow]` each.
-        let mut frames: Vec<Vec<f32>> = Vec::new();
-        let mut overlap: Vec<Vec<f32>> = Vec::new();
-        let cnf = tcs * r;
-        for i in 0..chunks {
-            let (t0, tl) = (i * tcs, (tcs + token_overlap).min(tp - i * tcs));
-            let mut clip = vec![0f32; c * tl * plane];
-            for ch in 0..c {
-                clip[ch * tl * plane..(ch + 1) * tl * plane].copy_from_slice(&z[(ch * tp + t0) * plane..(ch * tp + t0 + tl) * plane]);
-            }
-            let dec = self.decode_clip(&clip, tl, h, w);
-            let nf = tl * r;
-            let frame = |f: usize| -> Vec<f32> {
-                let mut o = vec![0f32; 3 * fplane];
-                for ch in 0..3 {
-                    o[ch * fplane..(ch + 1) * fplane].copy_from_slice(&dec[(ch * nf + f) * fplane..(ch * nf + f + 1) * fplane]);
-                }
-                o
-            };
-            for j in 0..1 + usize::from(drop > 0) {
-                let mut chunk: Vec<Vec<f32>> = ((j * cnf + pre).min(nf)..((j + 1) * cnf).min(nf)).map(&frame).collect();
-                if j == 0 {
-                    let e = overlap.len().min(chunk.len()).min(frame_overlap);
-                    for (k, b) in chunk.iter_mut().take(e).enumerate() {
-                        let wb = k as f32 / e as f32;
-                        let a = &overlap[overlap.len() - e + k];
-                        for (bv, &av) in b.iter_mut().zip(a) {
-                            *bv = av * (1.0 - wb) + *bv * wb;
-                        }
-                    }
-                    frames.append(&mut chunk);
-                } else {
-                    overlap = chunk;
-                }
-            }
-        }
-        frames.append(&mut overlap);
-        // The repeated latent frames decoded into frames nobody asked for.
+        // Discard the pixels from padding the final clip with repeated latents.
         let tail = cfg.clip_length % r;
         let cut: usize = (0..pad)
             .map(|k| if tail != 0 && (t + k).is_multiple_of(tcs) { tail } else { r })
             .sum();
-        frames.truncate(frames.len().saturating_sub(cut));
-        let nf = frames.len();
-        let mut out = vec![0f32; 3 * nf * fplane];
-        for (f, fr) in frames.iter().enumerate() {
-            for ch in 0..3 {
-                out[(ch * nf + f) * fplane..(ch * nf + f + 1) * fplane].copy_from_slice(&fr[ch * fplane..(ch + 1) * fplane]);
+        let frames = (chunks * cfg.clip_length + frame_overlap).saturating_sub(cut);
+        let fplane = h * w * cfg.patch * cfg.patch;
+        let mut out = init(frames, fplane);
+        let tl = tcs + token_overlap;
+        let nf = tl * r;
+        let mut clip = vec![0f32; c * tl * plane];
+        let mut overlap = Vec::new();
+        for i in 0..chunks {
+            // Denormalize only this clip, repeating the last latent if padded.
+            for ch in 0..c {
+                for f in 0..tl {
+                    let src = ch * vol + (i * tcs + f).min(t - 1) * plane;
+                    let dst = (ch * tl + f) * plane;
+                    for k in 0..plane {
+                        clip[dst + k] = latents[src + k] * cfg.latents_std[ch] + cfg.latents_mean[ch];
+                    }
+                }
+            }
+            let mut dec = self.decode_clip(&clip, tl, h, w);
+            // Keep just the previous clip's trailing overlap. Blend into
+            // this clip before conversion so even RGB8 uses float weights.
+            if i > 0 {
+                for k in 0..frame_overlap {
+                    let wb = k as f32 / frame_overlap as f32;
+                    for ch in 0..3 {
+                        let a = (ch * frame_overlap + k) * fplane;
+                        let b = (ch * nf + pre + k) * fplane;
+                        for (bv, &av) in dec[b..b + fplane].iter_mut().zip(&overlap[a..a + fplane]) {
+                            *bv = av * (1.0 - wb) + *bv * wb;
+                        }
+                    }
+                }
+            }
+            let last = i + 1 == chunks;
+            let start = i * cfg.clip_length;
+            let count = if last { frames.saturating_sub(start) } else { cfg.clip_length };
+            for f in 0..count {
+                // Skip the prefix at the start of each decoded segment.
+                let offset = pre + f + if f >= cfg.clip_length { pre } else { 0 };
+                emit(
+                    &mut out,
+                    start + f,
+                    std::array::from_fn(|ch| {
+                        let idx = (ch * nf + offset) * fplane;
+                        &dec[idx..idx + fplane]
+                    }),
+                );
+            }
+            if !last && frame_overlap > 0 {
+                overlap.clear();
+                for ch in 0..3 {
+                    let end = (ch + 1) * nf * fplane;
+                    overlap.extend_from_slice(&dec[end - frame_overlap * fplane..end]);
+                }
             }
         }
-        Ok((out, nf))
+        Ok(out)
     }
 }
 

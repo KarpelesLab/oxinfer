@@ -751,6 +751,37 @@ mod tests {
     }
 
     #[test]
+    fn rgb8_decoder_matches_planar_across_clips() {
+        use super::super::video::{PIXEL_MEAN, PIXEL_STD};
+        let tmp = TempDir::new("video-decoder-rgb");
+        write_tiny_video_release(&tmp.0).unwrap();
+        let mut vae = VideoPipeline::load(&tmp.0, &tmp.0.join("text_encoder")).unwrap().vae;
+        vae.gpu = false;
+        let (h, w) = (4, 6);
+        let plane = h * w * vae.cfg.patch.pow(2);
+        // Include a padded final clip, the last cross-fade and no overlap.
+        for (t, drop, frames) in [(7, 3, 22), (8, 3, 26), (12, 3, 39), (10, 0, 34)] {
+            vae.cfg.token_drop = drop;
+            let lat: Vec<_> = (0..vae.cfg.latent_channels * t * h * w)
+                .map(|i| (i * 97 % 613) as f32 / 150.0 - 2.0)
+                .collect();
+            let (px, nf) = vae.decode_video(&lat, t, h, w).unwrap();
+            let rgb = vae.decode_rgb8(&lat, t, h, w).unwrap();
+            assert_eq!((nf, rgb.len()), (frames, frames));
+            for (f, frame) in rgb.iter().enumerate() {
+                assert_eq!(frame.len(), plane * 3);
+                for (i, pixel) in frame.chunks_exact(3).enumerate() {
+                    for ch in 0..3 {
+                        let v = px[(ch * nf + f) * plane + i];
+                        let byte = ((v * PIXEL_STD[ch] + PIXEL_MEAN[ch]).clamp(0.0, 1.0) * 255.0).round_ties_even() as u8;
+                        assert_eq!(pixel[ch], byte);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn rgb8_and_planar_encoder_tiles_match() {
         let tmp = TempDir::new("video-encoder-rgb");
         let dir = &tmp.0;

@@ -727,40 +727,12 @@ pub(super) fn normalize_rgb(frames: &[&[u8]], plane: usize) -> Result<Vec<f32>> 
 }
 
 fn render(vae: &VaeDecoder<'_>, lat: &[f32], g: Geometry) -> Result<Video> {
-    // TAEH3 already emits RGB8. Avoid expanding an entire video to
-    // channel-first floats just to quantize it back to the same bytes.
-    if let Some(tae) = vae.taeh3() {
-        let _scope = crate::gpu::cpu_scope(!vae.gpu);
-        return Ok(Video {
-            width: g.lw * vae.cfg.patch,
-            height: g.lh * vae.cfg.patch,
-            frames: tae.decode(lat, g.lt, g.lh, g.lw)?,
-            fps: FPS,
-            rate: None,
-            audio: None,
-        });
-    }
-    let decoded = vae.decode_video(lat, g.lt, g.lh, g.lw);
+    let frames = vae.decode_rgb8(lat, g.lt, g.lh, g.lw);
     vae.release_device();
-    let (px, nf) = decoded?;
-    let (h, w) = (g.lh * vae.cfg.patch, g.lw * vae.cfg.patch);
-    let plane = h * w;
-    let frames = (0..nf)
-        .map(|f| {
-            let mut rgb = vec![0u8; plane * 3];
-            for ch in 0..3 {
-                let src = &px[(ch * nf + f) * plane..(ch * nf + f + 1) * plane];
-                for (i, &v) in src.iter().enumerate() {
-                    rgb[i * 3 + ch] = ((v * PIXEL_STD[ch] + PIXEL_MEAN[ch]).clamp(0.0, 1.0) * 255.0).round_ties_even() as u8;
-                }
-            }
-            rgb
-        })
-        .collect();
     Ok(Video {
-        width: w,
-        height: h,
-        frames,
+        width: g.lw * vae.cfg.patch,
+        height: g.lh * vae.cfg.patch,
+        frames: frames?,
         fps: FPS,
         rate: None,
         audio: None,

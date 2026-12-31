@@ -108,6 +108,13 @@ The video and audio parts can also be the ComfyUI files listed below. The standa
 reader expects the released 24-channel, 2×2-patch H3 geometry and 24 fps. Use a `.png`
 output for a frame sequence on builds without `media`.
 
+The full VAE blends each clip with its neighbor in float32 and converts completed
+frames directly to RGB8. A Rust caller can use `VaeDecoder::decode_rgb8` for the
+same frames or `decode_video` for planar floats. With the tiny test decoder at
+448×256 for 124 frames, peak process memory on Linux fell from 344 to 150 MiB
+for RGB8 output. This measures the frame buffers with small weights. Budget
+separately for the full model and its working memory.
+
 [TAEH3](https://github.com/madebyollin/taehv/tree/main/safetensors) is a 23 MB approximate
 autoencoder. Its colors, detail and motion can differ from the full VAE. oxinfer also reads
 the [Joi fine-tune](joi.md) of that file. Check the license for the weights you use.
