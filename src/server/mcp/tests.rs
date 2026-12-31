@@ -527,3 +527,233 @@ fn stored_pngs_follow_the_callers_key_even_with_mixed_inline_files() {
     images::resolve(&caller, "ocr", &mut ocr).unwrap();
     assert_eq!(ocr["file"], "YQ==");
 }
+
+#[test]
+fn served_and_cached_operations_follow_the_checkpoint() {
+    let dir = TestDir::new("mcp-task-capabilities");
+    let mut options = String::from("api_key=boot;web=1;auto_models=1");
+    // Two copies, one under a public alias and one discoverable only on disk.
+    for (alias, config, extras) in [
+        (
+            "vector",
+            json!({"model_type":"gigaam","model_name":"tiny_ssl","checkpoint":"x.ckpt"}),
+            vec![],
+        ),
+        (
+            "mood",
+            json!({"model_type":"gigaam","model_name":"emo","checkpoint":"x.ckpt"}),
+            vec![],
+        ),
+        ("words", json!({"model_type":"gigaam","cfg":{"encoder":{},"head":{}}}), vec![]),
+        ("multi", json!({"model_type":"whisper","vocab_size":51865}), vec![]),
+        (
+            "english",
+            json!({"model_type":"whisper","vocab_size":51865}),
+            vec![("generation_config.json", r#"{"is_multilingual":false}"#)],
+        ),
+        ("asr", json!({"model_type":crate::cohere_asr::MODEL_TYPE}), vec![]),
+        ("speech-lm", json!({"model_type":crate::nemotron::SPEECHLM}), vec![]),
+        (
+            "judge",
+            json!({"model_type":"qwen4"}),
+            vec![(crate::clef::HEAD_CONFIG_FILE, "{}"), (crate::clef::HEAD_FILE, "")],
+        ),
+        ("clef-2", json!({"model_type":"qwen4"}), vec![("decision_config.json", "{}")]),
+        ("speak", json!({"model_type":"haru"}), vec![]),
+        ("talk", json!({"model_type":"lfm3_omni"}), vec![]),
+        ("clean", json!({}), vec![]),
+        ("narrate", json!({"model_type":"arktts"}), vec![]),
+        ("vector-text", json!({"model_type":"bert"}), vec![("modules.json", "[]")]),
+        (
+            "score",
+            json!({"model_type":"qwen3"}),
+            vec![("modules.json", r#"[{"type":"LogitScore"}]"#)],
+        ),
+        ("read", json!({}), vec![("det.onnx", ""), ("router.onnx", "")]),
+        ("find", json!({"model_type":"sam3"}), vec![]),
+        (
+            "range",
+            json!({"backbone_preset":"dinov3","reassembled_blocks":[],"dims_reassemble":[],"dim_decoder":1}),
+            vec![],
+        ),
+        ("film", json!({}), vec![("diffusion_models/ltx-test.safetensors", "")]),
+        (
+            "draw",
+            json!({}),
+            vec![("model_index.json", r#"{"_class_name":"QwenImage21Pipeline"}"#)],
+        ),
+    ] {
+        for base in [dir.join(alias), dir.join(format!("cache/org--{alias}"))] {
+            std::fs::create_dir_all(&base).unwrap();
+            std::fs::write(base.join("config.json"), config.to_string()).unwrap();
+            if alias == "clean" {
+                let header = br#"{"__metadata__":{"format":"inworld-voice-isolation"}}"#;
+                let mut data = (header.len() as u64).to_le_bytes().to_vec();
+                data.extend_from_slice(header);
+                std::fs::write(base.join(crate::voice_isolator::OFFLINE_FILE), data).unwrap();
+            }
+            for (file, content) in &extras {
+                let path = base.join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, content).unwrap();
+            }
+        }
+        options.push_str(&format!(";model={alias}={}", dir.join(alias).display()));
+    }
+    let api = server(&dir, &options);
+    let user = api.add_key(None, crate::server::KeyRole::User).unwrap();
+    let cases = [
+        ("judge", json!(["decisions"]), json!(["oxinfer_systemone"])),
+        ("vector", json!(["audio-input", "embeddings"]), json!(["oxinfer_embeddings"])),
+        (
+            "mood",
+            json!(["audio-input", "embeddings", "emotion-recognition"]),
+            json!(["oxinfer_transcribe", "oxinfer_embeddings"]),
+        ),
+        (
+            "words",
+            json!(["audio-input", "embeddings", "speech-to-text"]),
+            json!(["oxinfer_transcribe", "oxinfer_embeddings"]),
+        ),
+        (
+            "multi",
+            json!(["audio-input", "speech-to-text", "translation"]),
+            json!(["oxinfer_transcribe", "oxinfer_translate"]),
+        ),
+        ("english", json!(["audio-input", "speech-to-text"]), json!(["oxinfer_transcribe"])),
+        ("asr", json!(["audio-input", "speech-to-text"]), json!(["oxinfer_transcribe"])),
+        (
+            "speech-lm",
+            json!(["audio-input", "speech-to-text", "translation"]),
+            json!(["oxinfer_transcribe", "oxinfer_translate"]),
+        ),
+        (
+            "speak",
+            json!(["audio-input", "speech-to-speech", "voice-cloning"]),
+            json!(["oxinfer_chat"]),
+        ),
+        ("clean", json!(["audio-input", "voice-isolation"]), json!(["oxinfer_isolate_audio"])),
+        ("narrate", json!(["text-to-speech"]), json!(["oxinfer_speech"])),
+        (
+            "vector-text",
+            json!(["embeddings", "rerank"]),
+            json!(["oxinfer_embeddings", "oxinfer_rerank"]),
+        ),
+        ("score", json!(["rerank"]), json!(["oxinfer_rerank"])),
+        ("read", json!(["image-input", "ocr"]), json!(["oxinfer_ocr"])),
+        ("find", json!(["image-input", "segmentation"]), json!(["oxinfer_segment"])),
+        (
+            "range",
+            if cfg!(feature = "media") {
+                json!(["image-input", "video-input", "depth-estimation"])
+            } else {
+                json!(["image-input", "depth-estimation"])
+            },
+            json!(["oxinfer_depth"]),
+        ),
+        (
+            "film",
+            json!(["text-to-video", "image-to-video", "image-input", "audio-input"]),
+            json!(["oxinfer_generate_video"]),
+        ),
+        (
+            "draw",
+            json!(["text-to-image", "image-edit"]),
+            json!(["oxinfer_generate_image", "oxinfer_edit_image"]),
+        ),
+    ];
+    for key in ["boot", user.as_str()] {
+        let query = |args: Value| {
+            let out = rpc(&api, "tools/call", json!({"name":"oxinfer_models","arguments":args}), key);
+            out["result"]["structuredContent"].clone()
+        };
+        let get = |path: &str| {
+            let (path, query) = path.split_once('?').unwrap_or((path, ""));
+            let mut req = ApiRequest::new("GET", path, None, vec![]);
+            req.query = query.into();
+            req.authorization = Some(format!("Bearer {key}"));
+            send(&api, &req, 200)
+        };
+        let mcp = query(json!({"limit":50}));
+        let models = get("/v1/models");
+        let web = get("/api/web/models");
+        let status = get("/api/web/status");
+        let full = get("/v1/cluster/models");
+        let brief = get("/v1/cluster/models?view=inventory");
+        let cache = (key == "boot").then(|| get("/api/web/cache"));
+        for (alias, caps, actions) in &cases {
+            let disk = format!("org/{alias}");
+            for rows in [
+                &models["data"],
+                &web["data"],
+                &status["models"],
+                &full["models"],
+                &brief["models"],
+                &mcp["models"],
+            ] {
+                let list = rows.as_array().unwrap();
+                let row = list
+                    .iter()
+                    .find(|r| r["id"] == *alias)
+                    .unwrap_or_else(|| panic!("{alias} missing from {rows}"));
+                assert_eq!(&row["capabilities"], caps, "{row}");
+                assert_eq!(row["systemone"] == true, *alias == "judge");
+                if key != "boot" {
+                    assert!(row.get("source").is_none() && row.get("options").is_none(), "{row}");
+                }
+            }
+            for id in [*alias, &disk] {
+                let row = mcp["models"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|m| m["id"] == id)
+                    .unwrap_or_else(|| panic!("{id} missing from {mcp}"));
+                assert_eq!(&row["capabilities"], caps, "{id}: {row}");
+                assert_eq!(&row["actions"], actions, "{id}: {row}");
+            }
+            if let Some(cache) = &cache {
+                let row = cache["entries"].as_array().unwrap().iter().find(|m| m["repo"] == disk).unwrap();
+                assert_eq!(&row["capabilities"], caps, "{row}");
+                assert_eq!(row["systemone"] == true, *alias == "judge");
+            }
+        }
+        assert_eq!(query(json!({"action":"oxinfer_systemone","capability":"decisions"}))["total"], 2);
+        assert_eq!(query(json!({"action":"oxinfer_embeddings","capability":"audio-input"}))["total"], 6);
+        assert_eq!(
+            query(json!({"action":"oxinfer_translate","capability":"speech-to-text"}))["total"],
+            4
+        );
+        assert_eq!(
+            query(json!({"action":"oxinfer_transcribe","capability":"emotion-recognition"}))["total"],
+            2
+        );
+        assert_eq!(query(json!({"action":"oxinfer_chat","model":"clef-2"}))["total"], 1);
+        assert_eq!(
+            query(json!({"action":"oxinfer_speech","capability":"speech-to-speech"}))["total"],
+            2
+        );
+    }
+    assert!(api.models().iter().all(|m| !m.2));
+}
+
+#[test]
+fn uncached_alias_operations_need_no_load_or_download() {
+    let dir = TestDir::new("mcp-advertised-tasks");
+    let api = server(
+        &dir,
+        "api_key=boot;model=ssl=gigaam:v3_ssl;model=emo=gigaam:emo;model=words=gigaam:v4_rnnt;model=judge=Cloudflare/clef-2;model=chat=autotrust/JEV-9B;model=fast=openai/whisper-large-v3-turbo;model=multi=openai/whisper-base;model=voice=fishaudio/drama-3",
+    );
+    let listed = rpc(&api, "tools/call", json!({"name":"oxinfer_models","arguments":{}}), "boot");
+    let models = listed["result"]["structuredContent"]["models"].as_array().unwrap();
+    let row = |id: &str| models.iter().find(|r| r["id"] == id).unwrap();
+    assert_eq!(row("ssl")["actions"], json!(["oxinfer_embeddings"]));
+    assert_eq!(row("emo")["actions"], json!(["oxinfer_transcribe", "oxinfer_embeddings"]));
+    assert_eq!(row("words")["actions"], row("emo")["actions"]);
+    assert_eq!(row("judge")["actions"], json!(["oxinfer_systemone"]));
+    assert_eq!(row("chat")["actions"][0], "oxinfer_chat");
+    assert_eq!(row("multi")["actions"], json!(["oxinfer_transcribe", "oxinfer_translate"]));
+    assert_eq!(row("fast")["actions"], json!(["oxinfer_transcribe"]));
+    assert_eq!(row("voice")["capabilities"], json!(["text-to-speech"]));
+    assert!(models.iter().all(|m| m["cached"] == false && m["loaded"] == false));
+}

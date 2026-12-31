@@ -3590,15 +3590,12 @@ fn parallel_of(api: &Api, m: &super::registry::EntryStatus) -> usize {
 }
 
 /// Fields shared by the placement advert and the lightweight model list.
-pub(super) fn describe_availability(api: &Api, m: &mut Value, s: &super::registry::EntryStatus, path: Option<&std::path::Path>) {
+pub(super) fn describe_availability(api: &Api, m: &mut Value, s: &super::registry::EntryStatus) {
     // For the other members' model lists: where a load by hand stands.
     let (state, load) = super::web::load_state(api, s);
     m["state"] = json!(state);
     if let Some(l) = load {
         m["load"] = l;
-    }
-    if let Some(a) = path.and_then(super::web::speaks) {
-        m["audio_out"] = json!(a);
     }
     // (From the moment the split is decided: the other members then leave the model
     // to this one instead of setting up a split of their own.)
@@ -3642,7 +3639,7 @@ pub(crate) fn node_json(api: &Api) -> Value {
             if let Some(c) = path.as_deref().and_then(super::cluster::place::layer_work_cached) {
                 m["layer_work"] = super::cluster::place::layer_work_json(&c);
             }
-            describe_availability(api, m, s, path.as_deref());
+            describe_availability(api, m, s);
         }
         let here = || {
             requests

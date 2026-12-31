@@ -2,6 +2,7 @@
 //! least-recently-used unloading under the memory budget.
 
 use super::activity;
+use super::capabilities::{Tasks, cdn_name};
 use super::{ApiError, ApiResult, ModelSpec};
 use crate::engine::{Engine, EngineOptions, EnginePool, Message, PoolGuard};
 use crate::hunyuan_world::{self, Mode as WorldMode};
@@ -324,6 +325,8 @@ pub(crate) struct Entry {
     inuse: std::sync::atomic::AtomicUsize,
     /// The kind and the local path, once known.
     detected: Mutex<Option<(Kind, Option<ImageKind>)>>,
+    /// Non-generative tasks found during registration or the last load.
+    tasks: Mutex<Option<Tasks>>,
     /// Registry clock of the last use.
     last_used: AtomicU64,
     /// Memory counted for the model while loaded (0: not loaded).
@@ -354,44 +357,48 @@ pub(crate) struct Entry {
 
 impl Entry {
     fn new(spec: &ModelSpec, cache_dir: Option<&Path>) -> Self {
+        // Models on disk already: their kind for the listing, without fetching anything.
+        let path = local_path(&spec.source, cache_dir);
+        let given = spec.option("kind").and_then(Kind::parse);
+        let detected = path
+            .as_deref()
+            .map(|p| detect_path(p, &spec.source))
+            .or_else(|| {
+                let m = crate::advisor::lookup(&spec.source)?;
+                match m.kind {
+                    crate::advisor::Kind::Embedding => Some((Kind::Embedding, None)),
+                    crate::advisor::Kind::Video if !crate::magi2::is_repo(m.repo) => Some((Kind::Video, None)),
+                    crate::advisor::Kind::Chat if m.repo == crate::neutrino::REPO => Some((Kind::Chat, None)),
+                    crate::advisor::Kind::Segmentation => Some((Kind::Segmentation, None)),
+                    crate::advisor::Kind::Chat if m.can(crate::advisor::Cap::Rerank) => Some((Kind::Rerank, None)),
+                    _ => None,
+                }
+            })
+            // Told apart by their names (no config file to probe), as `detect` does.
+            .or_else(|| {
+                let p = Path::new(&spec.source);
+                (crate::zonos::is_zonos(p) || crate::fish::is_drama(p))
+                    .then_some((Kind::Speech, None))
+                    .or_else(|| crate::voice_isolator::is_repo_id(&spec.source).then_some((Kind::Isolation, None)))
+                    .or_else(|| crate::ocria::is_repo_id(&spec.source).then_some((Kind::Ocr, None)))
+                    .or_else(|| hunyuan_world::is_world(p).then_some((Kind::Image, Some(ImageKind::HunyuanWorld))))
+                    .or_else(|| {
+                        crate::model_cache::qwen21_pipeline(&spec.source)
+                            .is_some()
+                            .then_some((Kind::Image, Some(ImageKind::QwenImage(crate::qwen_image::Kind::V21))))
+                    })
+            })
+            .and_then(|d| match given {
+                Some(k) if k != d.0 => None,
+                _ => Some(d),
+            });
+        let tasks = Tasks::detect(detected.map(|d| d.0).or(given), &spec.source, path.as_deref());
         Entry {
             spec: spec.clone(),
             slot: Mutex::new(None),
             inuse: std::sync::atomic::AtomicUsize::new(0),
-            // Models on disk already: their kind for the listing, without fetching anything.
-            detected: Mutex::new(
-                local_path(&spec.source, cache_dir)
-                    .map(|p| detect_path(&p, &spec.source))
-                    .or_else(|| {
-                        let m = crate::advisor::lookup(&spec.source)?;
-                        match m.kind {
-                            crate::advisor::Kind::Embedding => Some((Kind::Embedding, None)),
-                            crate::advisor::Kind::Video if !crate::magi2::is_repo(m.repo) => Some((Kind::Video, None)),
-                            crate::advisor::Kind::Chat if m.repo == crate::neutrino::REPO => Some((Kind::Chat, None)),
-                            crate::advisor::Kind::Segmentation => Some((Kind::Segmentation, None)),
-                            crate::advisor::Kind::Chat if m.can(crate::advisor::Cap::Rerank) => Some((Kind::Rerank, None)),
-                            _ => None,
-                        }
-                    })
-                    // Told apart by their names (no config file to probe), as `detect` does.
-                    .or_else(|| {
-                        let p = Path::new(&spec.source);
-                        (crate::zonos::is_zonos(p) || crate::fish::is_drama(p))
-                            .then_some((Kind::Speech, None))
-                            .or_else(|| crate::voice_isolator::is_repo_id(&spec.source).then_some((Kind::Isolation, None)))
-                            .or_else(|| crate::ocria::is_repo_id(&spec.source).then_some((Kind::Ocr, None)))
-                            .or_else(|| hunyuan_world::is_world(p).then_some((Kind::Image, Some(ImageKind::HunyuanWorld))))
-                            .or_else(|| {
-                                crate::model_cache::qwen21_pipeline(&spec.source)
-                                    .is_some()
-                                    .then_some((Kind::Image, Some(ImageKind::QwenImage(crate::qwen_image::Kind::V21))))
-                            })
-                    })
-                    .and_then(|d| match spec.option("kind").and_then(Kind::parse) {
-                        Some(k) if k != d.0 => None,
-                        _ => Some(d),
-                    }),
-            ),
+            detected: Mutex::new(detected),
+            tasks: Mutex::new(tasks),
             last_used: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
             retired: AtomicBool::new(false),
@@ -418,6 +425,11 @@ impl Entry {
         lock(&self.detected)
             .map(|d| d.0)
             .or_else(|| self.spec.option("kind").and_then(Kind::parse))
+            .or_else(|| self.tasks().map(|t| t.kind))
+    }
+
+    pub(super) fn tasks(&self) -> Option<Tasks> {
+        *lock(&self.tasks)
     }
 
     fn busy(&self) -> bool {
@@ -1698,6 +1710,8 @@ impl Registry {
                 }
             }
         };
+        let path = self.path_of(&e.spec);
+        *lock(&e.tasks) = Tasks::detect(Some(d.0), &e.spec.source, path.as_deref());
         *lock(&e.detected) = Some(d);
         Ok(d)
     }
@@ -1991,6 +2005,9 @@ impl Registry {
             *lock(&e.fingerprint) = Some(engine.prompt_cache_fingerprint().to_string());
             *lock(&e.no_images) = engine.image_input_error();
             *lock(&e.caps) = Some(engine.capabilities());
+            *lock(&e.tasks) = Tasks::detect(Some(kind), src, Some(&engine.info().path));
+        } else if let Loaded::Transcription(t) = &loaded {
+            *lock(&e.tasks) = Some(Tasks::transcriber(src, t));
         }
         crate::model_cache::touch(src, self.cache_dir.as_deref());
         let streamer = lock(&e.details)
@@ -2554,6 +2571,10 @@ fn local_path(source: &str, cache_dir: Option<&Path>) -> Option<PathBuf> {
             .or_else(cache_root)?
             .join(hunyuan_world::REPO.replace('/', "--"));
         return hunyuan_world::is_world(&dir).then_some(dir);
+    }
+    if let Some(name) = cdn_name(source) {
+        let dir = crate::model_cache::root(cache_dir).join(format!("gigaam--{name}"));
+        return (dir.join("config.json").is_file() && dir.join(format!("{name}.ckpt")).is_file()).then_some(dir);
     }
     // One file of a repository (`org/name/path/file`): where a fetch of it puts it.
     if let Some((repo, file)) = crate::model_cache::file_spec(source) {

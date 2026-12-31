@@ -28,7 +28,7 @@ pub(super) fn tools(_ctx: &Context<'_>) -> Vec<Value> {
     };
     inference(
         "chat",
-        "Generate a chat reply. Supply prompt for one turn or OpenAI messages for history, vision and tool results. Use response_format for structured output.",
+        "Generate a chat reply. Supply prompt for one turn or OpenAI messages for history, vision and tool results. Use response_format for structured output. Speech-to-speech models require a user input_audio part and params.modalities of [\"text\",\"audio\"].",
         json!({"prompt":text,"system":text,"messages":messages,"tools":functions,"tool_choice":{"type":["string","object"]},
             "response_format":{"type":"object","examples":[{"type":"json_object"},{"type":"json_schema","json_schema":{"name":"answer","schema":{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]}}}]},
             "temperature":number,"max_tokens":int,"max_completion_tokens":int,"seed":int,"reasoning_effort":{"type":["string","integer"]},"enable_thinking":flag,"thinking_budget":int}),
@@ -73,7 +73,7 @@ pub(super) fn tools(_ctx: &Context<'_>) -> Vec<Value> {
     );
     inference(
         "embeddings",
-        "Embed text, token IDs, batches or GigaAM input_audio parts in input order. For BGE-M3 include sparse for [token ID, weight] pairs or colbert for one vector per token after the first. Prefer short inputs for ColBERT.",
+        "Embed text, token IDs, batches or GigaAM input_audio parts in input order. Models with audio-input and embeddings take {\"type\":\"input_audio\",\"input_audio\":{\"data\":\"BASE64\",\"format\":\"wav\"}}. Set params.pooling to none for per-frame vectors. For BGE-M3 include sparse for [token ID, weight] pairs or colbert for one vector per token after the first. Prefer short inputs for ColBERT.",
         json!({"input":{"type":["string","array","object"]},"dimensions":int,"encoding_format":{"enum":["float","base64"]},"prompt_name":text,
                "include":{"type":"array","items":{"enum":["sparse","colbert"]},"uniqueItems":true}}),
         &["input"],
@@ -126,7 +126,7 @@ pub(super) fn tools(_ctx: &Context<'_>) -> Vec<Value> {
         "timestamp_granularities":{"type":"array","items":{"enum":["word","segment"]}}});
     inference(
         "transcribe",
-        "Transcribe inline audio. For timestamps choose verbose_json. Send several files with json or verbose_json to batch.",
+        "Transcribe inline audio. An emotion-recognition model returns emotion probabilities instead of a transcript. For timestamps choose verbose_json. Send several files with json or verbose_json to batch.",
         audio.clone(),
         &["file"],
     );

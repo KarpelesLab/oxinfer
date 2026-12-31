@@ -457,6 +457,37 @@ fn engine_scores_a_record() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A loaded decision checkpoint shares the Qwen engine, whose generic text
+/// capabilities must never replace the joint head's advertised operation.
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[test]
+fn systemone_alias_before_and_after_load() {
+    use crate::server::{Api, ApiRequest, ServerOptions};
+    let dir = crate::testdir::TestDir::new("clef-served");
+    crate::qwen::tiny::write_qwen4(dir.path(), false).unwrap();
+    write_head(dir.path(), 128, 16, 4, 20, 1, 2);
+    let opts = format!(
+        "keys_dir=none;update_check=0;log=0;learn_dir=none;parallel=1;model=judge={},device=cpu",
+        dir.path().display()
+    );
+    let api = Api::new(ServerOptions::from_pairs(&opts).unwrap()).unwrap();
+    let check = |loaded: bool| {
+        let model = &api.models_local_json()[0];
+        assert_eq!(model["id"], "judge");
+        assert_eq!(model["loaded"], loaded);
+        assert_eq!(model["systemone"], true);
+        assert_eq!(model["capabilities"], json!(["decisions"]));
+        assert!(model.get("modalities").is_none());
+    };
+    check(false);
+    let mut request = readme_request();
+    request["model"] = json!("judge");
+    let out = api.handle(&ApiRequest::post_json("/v1/systemone", &request.to_string())).collect();
+    assert_eq!(out.status, 200, "{}", String::from_utf8_lossy(&out.body));
+    assert!(serde_json::from_slice::<Value>(&out.body).unwrap()["answers"]["outage"].is_object());
+    check(true);
+}
+
 /// Writes the tiny checkpoint of [`engine_scores_a_record`] with its head into
 /// `$OXINFER_CLEF_TINY` and `record.json` beside it (the README request's ids, question and
 /// option spans, and the engine's logits), for `tools/clef_ref.py` to run the release's

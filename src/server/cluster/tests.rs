@@ -895,6 +895,7 @@ fn the_models_of_the_cluster_from_any_member() {
     let image = model_of(&cat, "org/sdxl").unwrap();
     assert_eq!(image["capabilities"], json!(["text-to-image", "image-to-image", "inpainting"]));
     assert_eq!(image["disk"][0]["id"], b.id());
+    assert_eq!(model_of(&cat, "org/fake").unwrap()["capabilities"], json!(["embeddings", "rerank"]));
     // The picker and monitor views retain the same membership and model locations.
     for view in ["members", "inventory"] {
         let (status, body) = request(a.addr(), "GET", &format!("/v1/cluster/models?view={view}"), "");

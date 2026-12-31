@@ -45,6 +45,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(feature = "hf")]
 pub mod acme;
 mod activity;
+mod capabilities;
 pub mod cluster;
 pub mod fdlimit;
 #[cfg(feature = "fhe")]
@@ -2726,68 +2727,9 @@ impl Api {
                     "kind": kind.map(Kind::as_str),
                     "loaded": loaded,
                 });
-                if kind == Some(Kind::Image) {
-                    if let Some(mode) = self.models.panorama_mode(&id) {
-                        m["world_mode"] = json!(mode);
-                    }
-                    if let Some(caps) = self.models.image_capabilities(&id) {
-                        m["capabilities"] = json!(caps.iter().map(|c| c.as_str()).collect::<Vec<_>>());
-                    }
-                }
-                if kind == Some(Kind::Video) {
-                    let pipeline = self.video_pipeline(&id);
-                    m["video_pipeline"] = json!(pipeline);
-                    if pipeline == Some("joi") {
-                        m["runtime"] = json!("joi");
-                        m["capabilities"] = json!(["image-to-video", "image-input", "audio-input"]);
-                        m["modalities"] = json!({"input":["image","audio","text"],"output":["video"]});
-                    } else if pipeline == Some("h3") {
-                        m["capabilities"] = json!(["text-to-video", "image-to-video", "image-input"]);
-                        m["modalities"] = json!({"input":["text","image"],"output":["video"]});
-                    } else if matches!(pipeline, Some(crate::longcat_avatar::PIPELINE | "ltx")) {
-                        m["capabilities"] = json!(["text-to-video", "image-to-video", "image-input", "audio-input"]);
-                        m["modalities"] = json!({"input":["text","image","audio"],"output":["video"]});
-                    }
-                    return m;
-                }
-                if self.fermion(&id).is_some() {
-                    m["runtime"] = json!("fermion");
-                    m["capabilities"] = json!(["text", "thinking", "tools"]);
-                    m["modalities"] = json!({"input":["text"],"output":["text"]});
-                    return m;
-                }
-                if kind == Some(Kind::Embedding) {
-                    m["capabilities"] = json!(["embeddings", "rerank"]);
-                    return m;
-                }
-                if kind == Some(Kind::Rerank) {
-                    m["capabilities"] = json!(["rerank"]);
-                    return m;
-                }
-                // Share labels with the catalog and report the effective context limit.
-                if let Some(caps) = capabilities {
-                    use crate::advisor::Cap;
-                    let mut labels = vec![Cap::Text.as_str()];
-                    for (enabled, label) in [
-                        (caps.vision, Cap::ImageInput),
-                        (caps.tools, Cap::Tools),
-                        (caps.thinking, Cap::Thinking),
-                    ] {
-                        if enabled {
-                            labels.push(label.as_str());
-                        }
-                    }
-                    m["capabilities"] = json!(labels);
-                    if let Some(limit) = caps.context {
-                        m["context_length"] = json!(limit);
-                    }
-                    m["modalities"] = json!({
-                        "input": if caps.vision { vec!["text", "image"] } else { vec!["text"] },
-                        "output": ["text"],
-                    });
-                }
+                self.describe_model(&mut m, &id, kind, capabilities);
                 // The profiles a chat request can name as `ID@PROFILE` (docs/learning.md).
-                if self.admin() {
+                if self.admin() && kind.is_none_or(|k| k == Kind::Chat) && m["systemone"] != true && m["runtime"] != "fermion" {
                     let profiles = self.learn.profile_names(&id);
                     if !profiles.is_empty() {
                         m["profiles"] = json!(profiles);

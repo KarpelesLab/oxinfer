@@ -106,16 +106,8 @@ impl View {
                         "id": s.spec.id, "kind": s.kind.map(Kind::as_str),
                         "source": s.spec.source, "loaded": s.loaded, "on_disk": path.is_some(),
                     });
-                    if s.kind == Some(Kind::Video) {
-                        model["video_pipeline"] = json!(api.video_pipeline(&s.spec.id));
-                    }
-                    if s.kind == Some(Kind::Image) {
-                        model["world_mode"] = json!(api.models.panorama_mode(&s.spec.id));
-                        if let Some(caps) = api.models.image_capabilities(&s.spec.id) {
-                            model["capabilities"] = json!(caps.iter().map(|c| c.as_str()).collect::<Vec<_>>());
-                        }
-                    }
-                    peer::describe_availability(api, &mut model, s, path.as_deref());
+                    api.describe_model(&mut model, &s.spec.id, s.kind, s.caps);
+                    peer::describe_availability(api, &mut model, s);
                     model
                 })
                 .collect();
@@ -577,21 +569,18 @@ fn download_places(seats: &[Seat], spec: &str, total: Option<u64>) -> (Vec<Value
 
 // ---- the list ---------------------------------------------------------------------------------
 
-/// Only recognized image operations may cross into the user inventory.
-/// An empty list is meaningful, e.g. a layer decomposition pipeline.
-fn image_capabilities(model: &Value) -> Option<Vec<&'static str>> {
-    use crate::advisor::Cap::*;
-    if model["kind"] != "image" {
-        return None;
+/// Only public capability labels may cross into the user inventory.
+/// An empty list is meaningful for a pipeline with no API operations.
+fn capabilities(model: &Value) -> Option<Vec<&'static str>> {
+    let mut names = Vec::new();
+    for cap in model["capabilities"].as_array()? {
+        if let Some(c) = cap.as_str().and_then(crate::advisor::Cap::parse)
+            && !names.contains(&c.as_str())
+        {
+            names.push(c.as_str());
+        }
     }
-    let caps = model["capabilities"].as_array()?;
-    Some(
-        [TextToImage, ImageToImage, ImageEdit, Inpainting, Upscaling]
-            .into_iter()
-            .map(|c| c.as_str())
-            .filter(|name| caps.iter().any(|v| v == name))
-            .collect(),
-    )
+    Some(names)
 }
 
 /// `GET /v1/cluster/models`: every model the cluster has (listed, loaded, or in a member's
@@ -640,7 +629,7 @@ fn model_rows(api: &Api, seats: &[Seat], view: View, user: Option<&ApiRequest>) 
             row.kind = row.kind.take().or_else(|| own(m, "kind"));
             row.audio_out = row.audio_out.take().or_else(|| own(m, "audio_out"));
             row.world_mode = row.world_mode.take().or_else(|| own(m, "world_mode"));
-            row.capabilities = row.capabilities.take().or_else(|| image_capabilities(m));
+            row.capabilities = row.capabilities.take().or_else(|| capabilities(m));
             row.video_pipeline = row.video_pipeline.take().or_else(|| own(m, "video_pipeline"));
             if row.source.is_none() {
                 row.source = own(m, "source");
@@ -692,7 +681,7 @@ fn model_rows(api: &Api, seats: &[Seat], view: View, user: Option<&ApiRequest>) 
                 row.kind = row.kind.take().or_else(|| own(d, "kind"));
                 row.audio_out = row.audio_out.take().or_else(|| own(d, "audio_out"));
                 row.world_mode = row.world_mode.take().or_else(|| own(d, "world_mode"));
-                row.capabilities = row.capabilities.take().or_else(|| image_capabilities(d));
+                row.capabilities = row.capabilities.take().or_else(|| capabilities(d));
                 row.video_pipeline = row.video_pipeline.take().or_else(|| own(d, "video_pipeline"));
                 match row.at.iter_mut().find(|(seat, _)| *seat == n) {
                     Some((_, v)) => {
@@ -721,7 +710,7 @@ fn model_rows(api: &Api, seats: &[Seat], view: View, user: Option<&ApiRequest>) 
                     kind: own(d, "kind"),
                     audio_out: own(d, "audio_out"),
                     world_mode: own(d, "world_mode"),
-                    capabilities: image_capabilities(d),
+                    capabilities: capabilities(d),
                     video_pipeline: own(d, "video_pipeline"),
                     source: Some(spec.to_string()),
                     options: Vec::new(),
@@ -772,9 +761,10 @@ fn model_rows(api: &Api, seats: &[Seat], view: View, user: Option<&ApiRequest>) 
                 "listed": r.listed, "usable": usable, "state": state, "loaded": loaded,
                 "loading": loading, "disk": disk, "split": split,
             });
-            if r.kind.as_deref() == Some("image")
-                && let Some(caps) = r.capabilities
-            {
+            if let Some(caps) = r.capabilities {
+                if r.kind.as_deref() == Some("chat") && caps == ["decisions"] {
+                    model["systemone"] = json!(true);
+                }
                 model["capabilities"] = json!(caps);
             }
             if view == View::Inventory {

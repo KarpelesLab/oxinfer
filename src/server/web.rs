@@ -724,27 +724,15 @@ fn find_job(api: &Api, id: &str) -> ApiResult<Arc<Job>> {
         .ok_or_else(|| ApiError::new(404, format!("no download {id:?}")))
 }
 
-/// The family of the model in `path` when it answers in speech (`lfm3_omni`, `haru`): the GUI's voice chat.
-pub(crate) fn speaks(path: &Path) -> Option<&'static str> {
-    // Both speech checkpoints have a directory config. Avoid parsing the
-    // same file twice for every model or reading a GGUF header for this hint.
-    if !path.is_dir() {
-        return None;
-    }
-    match crate::config::model_type(path).ok()?.as_str() {
-        mt if crate::lfm3_omni::is_model_type(mt) => Some("lfm3_omni"),
-        "haru" => Some("haru"),
-        _ => None,
-    }
-}
-
 /// The kind of what is in a cache folder, as the server would detect it.
 pub(crate) fn cache_kind(e: &crate::model_cache::Entry) -> Option<&'static str> {
-    cache_detection(e).map(|(kind, _)| kind.as_str())
+    cache_detection(e).map(|(kind, _, _)| kind.as_str())
 }
 
 /// Include the pipeline in the same probe so cached models can advertise image operations.
-pub(super) fn cache_detection(e: &crate::model_cache::Entry) -> Option<(super::Kind, Option<super::registry::ImageKind>)> {
+pub(super) fn cache_detection(
+    e: &crate::model_cache::Entry,
+) -> Option<(super::Kind, Option<super::registry::ImageKind>, std::path::PathBuf)> {
     if !e.usable {
         return None;
     }
@@ -752,7 +740,8 @@ pub(super) fn cache_detection(e: &crate::model_cache::Entry) -> Option<(super::K
         Some(g) if !e.path.join("config.json").is_file() && !e.path.join("model_index.json").is_file() => e.path.join(g),
         _ => e.path.clone(),
     };
-    Some(detect_path(&path, e.repo.as_deref().unwrap_or(&e.name)))
+    let (kind, image) = detect_path(&path, e.repo.as_deref().unwrap_or(&e.name));
+    Some((kind, image, path))
 }
 
 fn cache(api: &Api) -> ApiResult<Value> {
@@ -767,8 +756,10 @@ fn cache(api: &Api) -> ApiResult<Value> {
                 .filter(|c| e.repo.as_deref().is_some_and(|r| c.split(':').next() == Some(r)))
                 .collect();
             j["catalog"] = json!(in_catalog);
-            j["kind"] = json!(cache_kind(e));
-            j["audio_out"] = json!(speaks(&e.path).filter(|_| e.usable));
+            j["audio_out"] = Value::Null;
+            if super::capabilities::describe_cache(j, e).is_none() {
+                j["kind"] = Value::Null;
+            }
             j["loaded"] = json!(api.models.uses_folder(&e.path));
             j["downloading"] = json!(api.work.downloading(&e.path));
         }
@@ -1236,20 +1227,21 @@ fn models(api: &Api) -> Value {
         .into_iter()
         .map(|s| {
             let (state, load) = load_state(api, &s);
-            json!({
+            let mut row = json!({
                 "id": s.spec.id,
                 "source": s.spec.source,
                 "options": s.spec.options.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>(),
                 "kind": s.kind.map(super::Kind::as_str),
-                "video_pipeline": s.kind.filter(|&k| k == super::Kind::Video).and_then(|_| api.video_pipeline(&s.spec.id)),
-                "world_mode": s.kind.filter(|&k| k == super::Kind::Image).and_then(|_| api.models.panorama_mode(&s.spec.id)),
+                "video_pipeline": null, "world_mode": null,
                 "loaded": s.loaded,
                 "busy": s.busy,
                 "memory": s.bytes,
-                "audio_out": api.models.local_path(&s.spec.id).and_then(|p| speaks(&p)),
+                "audio_out": null,
                 "state": state,
                 "load": load,
-            })
+            });
+            api.describe_model(&mut row, &s.spec.id, s.kind, s.caps);
+            row
         })
         .collect();
     json!({"data": data})

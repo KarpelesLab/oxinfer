@@ -202,6 +202,10 @@ pub enum Cap {
     /// Speech in any language to English text.
     Translation,
     TextToSpeech,
+    /// A spoken response to a recording.
+    SpeechToSpeech,
+    /// Per-class probabilities for a recorded voice.
+    EmotionRecognition,
     VoiceCloning,
     TextToVideo,
     /// A first and / or last frame to video.
@@ -221,7 +225,7 @@ pub enum Cap {
 }
 
 impl Cap {
-    pub const ALL: [Cap; 26] = [
+    pub const ALL: [Cap; 28] = [
         Cap::Text,
         Cap::ImageInput,
         Cap::VideoInput,
@@ -239,6 +243,8 @@ impl Cap {
         Cap::SpeechToText,
         Cap::Translation,
         Cap::TextToSpeech,
+        Cap::SpeechToSpeech,
+        Cap::EmotionRecognition,
         Cap::VoiceCloning,
         Cap::TextToVideo,
         Cap::ImageToVideo,
@@ -268,6 +274,8 @@ impl Cap {
             Cap::SpeechToText => "speech-to-text",
             Cap::Translation => "translation",
             Cap::TextToSpeech => "text-to-speech",
+            Cap::SpeechToSpeech => "speech-to-speech",
+            Cap::EmotionRecognition => "emotion-recognition",
             Cap::VoiceCloning => "voice-cloning",
             Cap::TextToVideo => "text-to-video",
             Cap::ImageToVideo => "image-to-video",
@@ -428,7 +436,8 @@ const GEMMA_L: &[Cap] = &[Text, ImageInput, Thinking, Tools];
 const QWEN4: &[Cap] = &[Text, ImageInput, Thinking, Tools];
 const AGENT: &[Cap] = &[Text, Thinking, Tools];
 const EMBED: &[Cap] = &[Embeddings, Rerank];
-const STT: &[Cap] = &[SpeechToText, Translation];
+const STT: &[Cap] = &[AudioInput, SpeechToText, Translation];
+pub(crate) const GIGAAM_ASR: &[Cap] = &[AudioInput, Embeddings, SpeechToText];
 const EDIT: &[Cap] = &[ImageEdit];
 const JANUS: &[Cap] = &[TextToImage, ImageInput, Text];
 const PARAMS: &str = "bytes per token and layers from the parameter count";
@@ -502,7 +511,7 @@ pub const CATALOG: &[Model] = &[
         .fixed(Format::GgufQ8, "GGUF Q8_0")
         .speed(2.00, 24)
         .note("HauhauCS Aggressive (Uncensored). Includes the 0.67 GB F16 vision projector for images and video. Use --mmproj none for text only."),
-    Model::new("LiquidAI/LFM3-Omni-2B", Kind::Chat, 2.2, 4.5, &[Text, ImageInput, AudioInput, SpeechToText, TextToSpeech])
+    Model::new("LiquidAI/LFM3-Omni-2B", Kind::Chat, 2.2, 4.5, &[Text, ImageInput, AudioInput, SpeechToText, TextToSpeech, SpeechToSpeech])
         .speed(3.46, 24)
         .note("text, images and audio in; text or 24 kHz speech out (--speak TEXT -o out.wav, --audio Q.wav -o reply.wav); on the CPU"),
     Model::new("Qwen/Qwen2.5-VL-3B-Instruct", Kind::Chat, 3.8, 7.5, &[Text, ImageInput]),
@@ -1276,33 +1285,33 @@ pub const CATALOG: &[Model] = &[
     Model::new("openai/whisper-tiny", Kind::Speech, 0.039, 0.15, STT),
     Model::new("openai/whisper-base", Kind::Speech, 0.074, 0.29, STT),
     Model::new("openai/whisper-small", Kind::Speech, 0.24, 0.97, STT),
-    Model::new("distil-whisper/distil-large-v3", Kind::Speech, 0.756, 1.5, &[SpeechToText]).note("English"),
+    Model::new("distil-whisper/distil-large-v3", Kind::Speech, 0.756, 1.5, &[AudioInput, SpeechToText]).note("English"),
     Model::new("openai/whisper-medium", Kind::Speech, 0.769, 3.1, STT),
-    Model::new("openai/whisper-large-v3-turbo", Kind::Speech, 0.809, 1.6, &[SpeechToText]),
+    Model::new("openai/whisper-large-v3-turbo", Kind::Speech, 0.809, 1.6, &[AudioInput, SpeechToText]),
     Model::new("openai/whisper-large-v3", Kind::Speech, 1.55, 3.1, STT),
     Model::new("nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B", Kind::Speech, 34.0, 67.5, STT)
         .note("a speech LM (audio encoders in front of Nemotron-H); one segment per file, no timestamps"),
-    Model::new("CohereLabs/cohere-transcribe-2.0", Kind::Speech, 2.0, 4.3, &[SpeechToText])
+    Model::new("CohereLabs/cohere-transcribe-2.0", Kind::Speech, 2.0, 4.3, &[AudioInput, SpeechToText])
         .note("14 languages, word timestamps, verbatim or clean transcripts"),
-    Model::new("ai-sage/GigaAM-v4", Kind::Speech, 0.24, 0.49, &[SpeechToText])
+    Model::new("ai-sage/GigaAM-v4", Kind::Speech, 0.24, 0.49, GIGAAM_ASR)
         .note("Russian and English, punctuated (e2e) or raw (GigaAM Zapformer); streaming at 160-640 ms (stream=true)"),
-    Model::new("ai-sage/GigaAM-Multilingual-v2", Kind::Speech, 0.77, 1.6, &[SpeechToText])
+    Model::new("ai-sage/GigaAM-Multilingual-v2", Kind::Speech, 0.77, 1.6, GIGAAM_ASR)
         .note("21 languages (GigaAM Zapformer, --language tags), punctuated or raw; streaming at 160-640 ms"),
-    Model::new("ai-sage/GigaAM-v3@e2e_rnnt", Kind::Speech, 0.24, 0.45, &[SpeechToText])
+    Model::new("ai-sage/GigaAM-v3@e2e_rnnt", Kind::Speech, 0.24, 0.45, GIGAAM_ASR)
         .note("Russian, punctuated and normalized (GigaAM); also @e2e_ctc, @rnnt, @ctc; word timestamps, the GigaAM VAD past 30 s"),
-    Model::new("ai-sage/GigaAM-Multilingual@large_ctc", Kind::Speech, 0.6, 2.3, &[SpeechToText])
+    Model::new("ai-sage/GigaAM-Multilingual@large_ctc", Kind::Speech, 0.6, 2.3, GIGAAM_ASR)
         .note("GigaAM's charwise CTC for 70+ languages (best on Russian, Kazakh, Kyrgyz, Uzbek); @ctc is the 220M one"),
     // GigaAM's community GGUF conversions: dequantized to float32 at load (the memory of the
     // float32 model), the transcripts of the rounded weights (docs/gigaam.md).
-    Model::new("handy-computer/gigaam-v3-e2e-rnnt-gguf:Q8_0", Kind::Speech, 0.24, 0.27, &[SpeechToText])
+    Model::new("handy-computer/gigaam-v3-e2e-rnnt-gguf:Q8_0", Kind::Speech, 0.24, 0.27, GIGAAM_ASR)
         .fixed(Format::GgufQ8, "GGUF Q8_0")
         .memory(0.95)
         .note("GigaAM-v3 e2e RNN-T for transcribe.cpp (F16 / F32 files: the original's transcripts); 1 word in 124 differs from the original on the 71 s sample"),
-    Model::new("amx-community/GigaAM-v4-GGUF:rnnt-q8_0", Kind::Speech, 0.24, 0.27, &[SpeechToText])
+    Model::new("amx-community/GigaAM-v4-GGUF:rnnt-q8_0", Kind::Speech, 0.24, 0.27, GIGAAM_ASR)
         .fixed(Format::GgufQ8, "GGUF Q8_0")
         .memory(0.96)
         .note("GigaAM-v4 for audio.cpp, both heads; :rnnt-f16 gives the original's transcripts; streaming at 160-640 ms"),
-    Model::new("handy-computer/gigaam-multilingual-v2-e2e-rnnt-gguf:Q8_0", Kind::Speech, 0.77, 0.83, &[SpeechToText])
+    Model::new("handy-computer/gigaam-multilingual-v2-e2e-rnnt-gguf:Q8_0", Kind::Speech, 0.77, 0.83, GIGAAM_ASR)
         .fixed(Format::GgufQ8, "GGUF Q8_0")
         .memory(3.1)
         .note("GigaAM-Multilingual-v2's e2e head for transcribe.cpp, 21 languages (--language)"),
@@ -1330,7 +1339,7 @@ pub const CATALOG: &[Model] = &[
         .note("44.1 kHz, up to 16 speakers per text; cloning from a clip and its transcript; on the CPU"),
     Model::new("Edge0/Audio8-TTS-Realistic-Air", Kind::Tts, 0.6, 2.6, &[TextToSpeech, VoiceCloning])
         .note("44.1 kHz, 23 languages; cloning from a clip and its transcript; on the CPU"),
-    Model::new("higurashi-ai/Haru-4B", Kind::Tts, 5.3, 10.5, &[AudioInput, TextToSpeech, VoiceCloning])
+    Model::new("higurashi-ai/Haru-4B", Kind::Tts, 5.3, 10.5, &[AudioInput, SpeechToSpeech, VoiceCloning])
         .note("speech to speech, full duplex at 24 kHz: --audio USER.wav -o REPLY.wav; a research base model; on the CPU"),
     Model::new(
         "stable-diffusion-v1-5/stable-diffusion-v1-5",
@@ -1587,20 +1596,20 @@ pub const CATALOG: &[Model] = &[
              The 214.73 GB covers the transformer alone. The text encoder, tokenizer, TurboVAED and EAR VAE are separate. \
              Non-commercial MAGI license. oxinfer cannot run the packed expert banks or the full pipeline (docs/magi2.md).",
         ),
-    Model::new("inworld/voice-isolator", Kind::Audio, 0.064, 0.49, &[VoiceIsolation]).note(
+    Model::new("inworld/voice-isolator", Kind::Audio, 0.064, 0.49, &[AudioInput, VoiceIsolation]).note(
         "48 kHz voice isolation (oxinfer isolate, /v1/audio/isolations): voice-isolator-v1 offline (64M, 256 MB; 2.4x real \
          time on an M5 Max with Metal), --mode streaming the realtime one (58M, 233 MB; 63 ms latency, about real time \
          in 20 ms pieces on the CPU); f32 like the reference (126-132 dB SNR against it)",
     ),
     Model::new("facebook/sam3", Kind::Segmentation, 0.86, 3.445, &[ImageInput, Segmentation])
         .note("SAM 3 on CPU. A short text phrase selects objects in a still image. Returns per-instance masks, boxes and scores. Requires approved access on Hugging Face. Tested on synthetic weights. No video tracking."),
-    Model::new("apple/DepthPro2-S", Kind::Depth, 0.048, 0.19, &[DepthEstimation])
+    Model::new("apple/DepthPro2-S", Kind::Depth, 0.048, 0.19, &[ImageInput, DepthEstimation])
         .note("metric depth at full resolution (oxinfer depth, /v1/images/depth), with apple/DepthPro2-focal; research-only license"),
-    Model::new("apple/DepthPro2-B", Kind::Depth, 0.12, 0.48, &[DepthEstimation]).note("with apple/DepthPro2-focal; research-only license"),
-    Model::new("apple/DepthPro2-L", Kind::Depth, 0.36, 1.43, &[DepthEstimation]).note("with apple/DepthPro2-focal; research-only license"),
-    Model::new("apple/DepthPro2-H", Kind::Depth, 0.9, 3.6, &[DepthEstimation])
+    Model::new("apple/DepthPro2-B", Kind::Depth, 0.12, 0.48, &[ImageInput, DepthEstimation]).note("with apple/DepthPro2-focal; research-only license"),
+    Model::new("apple/DepthPro2-L", Kind::Depth, 0.36, 1.43, &[ImageInput, DepthEstimation]).note("with apple/DepthPro2-focal; research-only license"),
+    Model::new("apple/DepthPro2-H", Kind::Depth, 0.9, 3.6, &[ImageInput, DepthEstimation])
         .note("DINOv3 ViT-H+ (SwiGLU), with apple/DepthPro2-focal; research-only license; not run against the reference"),
-    Model::new("llamaindex/OCRia-nano-1", Kind::Ocr, 0.0039, 0.014, &[Ocr]).note(
+    Model::new("llamaindex/OCRia-nano-1", Kind::Ocr, 0.0039, 0.014, &[ImageInput, Ocr]).note(
         "OCR (oxinfer ocr, /v1/ocr): LiteParse's line detector, script router and Latin / CJK / right-to-left / world \
          recognizers (ONNX, 3.9M parameters, 14 MB) on oxinfer's own ONNX interpreter, the CPU; 72 ms for a 2000 x 2600 \
          page of 70 lines on an M5 Max, 316 ms on one core",
@@ -4205,7 +4214,7 @@ mod tests {
                     Kind::Chat => has(Cap::Text) || has(Cap::Decisions) || has(Cap::Rerank),
                     Kind::Embedding => has(Cap::Embeddings),
                     Kind::Speech => has(Cap::SpeechToText),
-                    Kind::Tts => has(Cap::TextToSpeech),
+                    Kind::Tts => has(Cap::TextToSpeech) || has(Cap::SpeechToSpeech),
                     Kind::Video => has(Cap::TextToVideo) || has(Cap::ImageToVideo),
                     Kind::Audio => has(Cap::VoiceIsolation),
                     Kind::Depth => has(Cap::DepthEstimation),
@@ -4234,7 +4243,9 @@ mod tests {
             // pipeline uses its bare repository ID to resolve all required components.
             let repo = m.repo.split(':').next().unwrap_or(m.repo);
             assert!(
-                !repo.to_ascii_lowercase().contains("gguf") || m.repo.contains(':') || crate::model_cache::qwen21_pipeline(m.repo).is_some(),
+                !repo.to_ascii_lowercase().contains("gguf")
+                    || m.repo.contains(':')
+                    || crate::model_cache::qwen21_pipeline(m.repo).is_some(),
                 "{}: a GGUF repository needs its :QUANT",
                 m.repo
             );

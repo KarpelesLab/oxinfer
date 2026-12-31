@@ -229,6 +229,8 @@ fn inventory(served: &Value, cluster: &Value, admin: bool) -> BTreeMap<String, V
         let mut row = json!({"id":id,"kind":m["kind"],"listed":true,"usable":true,"loaded":m["loaded"]==true});
         for field in [
             "world_mode",
+            "systemone",
+            "audio_out",
             "video_pipeline",
             "capabilities",
             "modalities",
@@ -248,13 +250,13 @@ fn inventory(served: &Value, cluster: &Value, admin: bool) -> BTreeMap<String, V
         let row = rows
             .entry(id.to_owned())
             .or_insert_with(|| json!({"id":id,"listed":m["listed"],"usable":m["usable"]}));
-        for field in ["kind", "world_mode", "video_pipeline", "state", "audio_out"] {
+        for field in ["kind", "world_mode", "video_pipeline", "state", "audio_out", "systemone"] {
             if !m[field].is_null() {
                 row[field] = m[field].clone();
             }
         }
         // Preserve explicit restrictions of a served alias over disk defaults.
-        if row["kind"] == "image" && !row["capabilities"].is_array() && m["capabilities"].is_array() {
+        if !row["capabilities"].is_array() && m["capabilities"].is_array() {
             row["capabilities"] = m["capabilities"].clone();
         }
         row["loaded"] = json!(row["loaded"] == true || !array(m, "loaded").is_empty());
@@ -279,15 +281,21 @@ fn actions(kind: Option<&str>, caps: &[advisor::Cap], world: Option<&str>, fermi
     match kind {
         Some("chat") if fermion => json!(["oxinfer_chat"]),
         Some("chat") if can(Decisions) && !can(Text) => json!(["oxinfer_systemone"]),
-        Some("chat") => json!([
-            "oxinfer_chat",
-            "oxinfer_messages",
-            "oxinfer_responses",
-            "oxinfer_complete",
-            "oxinfer_tokenize",
-            "oxinfer_detokenize",
-            "oxinfer_count_tokens"
-        ]),
+        Some("chat") => {
+            let mut names = vec![
+                "oxinfer_chat",
+                "oxinfer_messages",
+                "oxinfer_responses",
+                "oxinfer_complete",
+                "oxinfer_tokenize",
+                "oxinfer_detokenize",
+                "oxinfer_count_tokens",
+            ];
+            if can(TextToSpeech) {
+                names.push("oxinfer_speech");
+            }
+            json!(names)
+        }
         // Every embedding backend also scores documents via vector similarity.
         Some("embedding") => json!(["oxinfer_embeddings", "oxinfer_rerank"]),
         Some("rerank") => json!(["oxinfer_rerank"]),
@@ -306,8 +314,16 @@ fn actions(kind: Option<&str>, caps: &[advisor::Cap], world: Option<&str>, fermi
             }
             json!(names)
         }
+        Some("transcription") if can(Embeddings) => {
+            if can(SpeechToText) || can(EmotionRecognition) {
+                json!(["oxinfer_transcribe", "oxinfer_embeddings"])
+            } else {
+                json!(["oxinfer_embeddings"])
+            }
+        }
         Some("transcription") if can(Translation) => json!(["oxinfer_transcribe", "oxinfer_translate"]),
         Some("transcription") => json!(["oxinfer_transcribe"]),
+        Some("speech") if can(SpeechToSpeech) => json!(["oxinfer_chat"]),
         Some("speech") => json!(["oxinfer_speech"]),
         Some("isolation") => json!(["oxinfer_isolate_audio"]),
         Some("depth") => json!(["oxinfer_depth"]),
@@ -521,14 +537,14 @@ fn models(ctx: &Context<'_>, args: &Value) -> Result {
             row["kind"] = json!(kind);
         }
         let kind = row["kind"].as_str();
-        let image_caps;
-        let caps = if kind == Some("image") && row["capabilities"].is_array() {
-            image_caps = array(row, "capabilities")
+        let advertised;
+        let caps = if row["capabilities"].is_array() {
+            advertised = array(row, "capabilities")
                 .iter()
                 .filter_map(Value::as_str)
                 .filter_map(advisor::Cap::parse)
                 .collect::<Vec<_>>();
-            &image_caps[..]
+            &advertised[..]
         } else {
             model.map_or(&[][..], |m| m.caps)
         };
@@ -545,7 +561,7 @@ fn models(ctx: &Context<'_>, args: &Value) -> Result {
                 row["local"] = json!({
                     "loaded":s.loaded,"busy":s.busy,"memory":s.bytes,"vram":s.vram,
                     "device":s.details.as_ref().and_then(|d|d.device.as_deref()).map(crate::gpu::device_now),
-                    "capabilities":s.caps.map(|c|json!({"image-input":c.vision,"thinking":c.thinking,"tools":c.tools,"context":c.context}))
+                    "capabilities":s.caps.filter(|_| s.kind == Some(registry::Kind::Chat) && row["systemone"] != true).map(|c|json!({"image-input":c.vision,"thinking":c.thinking,"tools":c.tools,"context":c.context}))
                 });
             }
             if row["cached"].is_null() {
@@ -786,6 +802,10 @@ mod tests {
         assert_eq!(find("BAAI/bge-m3"), json!(["oxinfer_embeddings", "oxinfer_rerank"]));
         assert_eq!(find("Qwen/Qwen3-Reranker-0.6B"), json!(["oxinfer_rerank"]));
         assert_eq!(find("Cloudflare/clef-2"), json!(["oxinfer_systemone"]));
+        assert!(!find("autotrust/JEV-9B").as_array().unwrap().contains(&json!("oxinfer_systemone")));
+        assert_eq!(find("higurashi-ai/Haru-4B"), json!(["oxinfer_chat"]));
+        assert_eq!(find("ai-sage/GigaAM-v4"), json!(["oxinfer_transcribe", "oxinfer_embeddings"]));
+        assert!(find("LiquidAI/LFM3-Omni-2B").as_array().unwrap().contains(&json!("oxinfer_speech")));
         assert_eq!(find("openai/whisper-large-v3-turbo"), json!(["oxinfer_transcribe"]));
         assert_eq!(find(crate::neutrino::REPO), json!([]));
         assert_eq!(find(crate::joi::REPO), json!([]));

@@ -2549,6 +2549,10 @@ mod tests {
         assert_eq!(v["task"], "classify");
         assert_eq!(ask(form("emo", "srt")).0, 400);
         assert_eq!(ask(form("ssl", "json")).0, 400);
+        let models = api.models_local_json();
+        let caps = |id: &str| &models.iter().find(|m| m["id"] == id).unwrap()["capabilities"];
+        assert_eq!(caps("ssl"), &json!(["audio-input", "embeddings"]));
+        assert_eq!(caps("emo"), &json!(["audio-input", "embeddings", "emotion-recognition"]));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

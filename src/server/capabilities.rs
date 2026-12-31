@@ -1,0 +1,247 @@
+//! Operations for one served checkpoint. Inspect the source once when registering
+//! it, and refine the result on load. A public alias never identifies a backend.
+
+use super::{Api, Kind};
+use crate::advisor::{self, Cap, Cap::*};
+use serde_json::{Value, json};
+use std::path::Path;
+
+type Caps = &'static [Cap];
+
+/// Static tasks that can be determined independently of a chat session.
+#[derive(Clone, Copy)]
+pub(super) struct Tasks {
+    pub kind: Kind,
+    pub caps: Caps,
+}
+
+fn gigaam(kind: crate::gigaam::Kind) -> Caps {
+    match kind {
+        crate::gigaam::Kind::Asr => advisor::GIGAAM_ASR,
+        crate::gigaam::Kind::Emo => &[AudioInput, Embeddings, EmotionRecognition],
+        crate::gigaam::Kind::Ssl => &[AudioInput, Embeddings],
+    }
+}
+
+pub(super) fn cdn_name(source: &str) -> Option<&str> {
+    source
+        .strip_prefix("gigaam:")
+        .filter(|n| crate::gigaam::config::CDN_MODELS.contains(n))
+}
+
+fn whisper_translation(path: &Path) -> bool {
+    let read = |file| {
+        crate::fsx::read(&path.join(file))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .unwrap_or_default()
+    };
+    let cfg = read("config.json");
+    let generation = read("generation_config.json");
+    let get = |k: &str| generation.get(k).filter(|v| !v.is_null()).unwrap_or(&cfg[k]);
+    // Whisper's Special::load also sees the tokenizer. Until load, respect
+    // explicit restrictions and rely on the advertised multilingual vocabulary.
+    get("is_multilingual")
+        .as_bool()
+        .unwrap_or_else(|| cfg["vocab_size"].as_u64().is_some_and(|n| n >= 51865))
+        && get("lang_to_id").as_object().is_none_or(|languages| !languages.is_empty())
+        && get("task_to_id")
+            .as_object()
+            .is_none_or(|tasks| tasks.get("translate").is_some_and(Value::is_u64))
+}
+
+fn transcription(translate: bool) -> Caps {
+    if translate {
+        &[AudioInput, SpeechToText, Translation]
+    } else {
+        &[AudioInput, SpeechToText]
+    }
+}
+
+impl Tasks {
+    pub fn detect(kind: Option<Kind>, source: &str, path: Option<&Path>) -> Option<Self> {
+        // Exact catalog matches can identify an unprobed source. A JEV bundle
+        // also supports decisions, but generates text and has no Clef joint head.
+        let known = || advisor::lookup(source);
+        let clef = || source.eq_ignore_ascii_case("Cloudflare/clef-2") || path.is_some_and(crate::clef::has_head);
+        let kind = kind.or_else(|| {
+            if clef() {
+                Some(Kind::Chat)
+            } else if cdn_name(source).is_some_and(|name| name != "vad") {
+                Some(Kind::Transcription)
+            } else {
+                match known()?.kind {
+                    advisor::Kind::Speech => Some(Kind::Transcription),
+                    advisor::Kind::Tts => Some(Kind::Speech),
+                    advisor::Kind::Depth => Some(Kind::Depth),
+                    _ => None,
+                }
+            }
+        })?;
+        let caps: Caps =
+            match kind {
+                Kind::Chat if clef() => &[Decisions],
+                Kind::Chat if path.is_some_and(|p| p.is_dir() && crate::lfm3_omni::is_omni(p)) => {
+                    &[Text, AudioInput, SpeechToSpeech, TextToSpeech]
+                }
+                Kind::Chat | Kind::Video | Kind::Image => return None,
+                Kind::Embedding => &[Embeddings, Rerank],
+                Kind::Rerank => &[Rerank],
+                Kind::Transcription => {
+                    if let Some(p) = path.filter(|p| crate::gguf::is_gguf(p) || crate::gigaam::is_gigaam(p)) {
+                        gigaam(crate::gigaam::peek_kind(p).ok()?)
+                    } else if let Some(name) = cdn_name(source) {
+                        match name {
+                            "emo" => gigaam(crate::gigaam::Kind::Emo),
+                            "vad" => return None,
+                            _ if name.ends_with("_ssl") => gigaam(crate::gigaam::Kind::Ssl),
+                            _ => gigaam(crate::gigaam::Kind::Asr),
+                        }
+                    } else if let Some(m) = known().filter(|m| m.kind == advisor::Kind::Speech) {
+                        m.caps
+                    } else {
+                        transcription(path.is_some_and(|p| {
+                            crate::nemotron_asr::is_speech_lm(p) || (crate::whisper::is_whisper(p) && whisper_translation(p))
+                        }))
+                    }
+                }
+                // Haru takes uploaded reference audio. The other speech routes accept
+                // named voices only, even if the CLI also supports cloning.
+                Kind::Speech
+                    if path.is_some_and(crate::haru::is_haru)
+                        || known().is_some_and(|m| m.kind == advisor::Kind::Tts && m.can(SpeechToSpeech)) =>
+                {
+                    &[AudioInput, SpeechToSpeech, VoiceCloning]
+                }
+                Kind::Speech => &[TextToSpeech],
+                Kind::Isolation => &[AudioInput, VoiceIsolation],
+                Kind::Depth if cfg!(feature = "media") => &[ImageInput, VideoInput, DepthEstimation],
+                Kind::Depth => &[ImageInput, DepthEstimation],
+                Kind::Segmentation => &[ImageInput, Segmentation],
+                Kind::Ocr => &[ImageInput, Ocr],
+            };
+        Some(Self { kind, caps })
+    }
+
+    pub fn transcriber(source: &str, t: &crate::whisper::Transcriber) -> Self {
+        let caps = if let Some(g) = t.gigaam() {
+            gigaam(g.model.kind)
+        } else {
+            // A turbo or distilled checkpoint can still have the translate token.
+            let whisper = t.info().family == "whisper"
+                && t.special().multilingual
+                && t.special().translate.is_some()
+                && advisor::lookup(source).is_none_or(|m| m.can(Translation));
+            transcription(t.speech_lm().is_some() || whisper)
+        };
+        Self {
+            kind: Kind::Transcription,
+            caps,
+        }
+    }
+}
+
+fn write_caps(row: &mut Value, caps: &[Cap]) {
+    row["capabilities"] = json!(caps.iter().map(|c| c.as_str()).collect::<Vec<_>>());
+    if caps == [Decisions] {
+        row["systemone"] = json!(true);
+    } else if caps.contains(&SpeechToSpeech) {
+        row["audio_out"] = json!(if caps.contains(&Text) { "lfm3_omni" } else { "haru" });
+    }
+}
+
+fn video(row: &mut Value, pipeline: &str) {
+    row["video_pipeline"] = json!(pipeline);
+    match pipeline {
+        "joi" => {
+            row["runtime"] = json!("joi");
+            write_caps(row, &[ImageToVideo, ImageInput, AudioInput]);
+            row["modalities"] = json!({"input":["image","audio","text"],"output":["video"]});
+        }
+        "h3" => {
+            write_caps(row, &[TextToVideo, ImageToVideo, ImageInput]);
+            row["modalities"] = json!({"input":["text","image"],"output":["video"]});
+        }
+        crate::longcat_avatar::PIPELINE | "ltx" => {
+            write_caps(row, &[TextToVideo, ImageToVideo, ImageInput, AudioInput]);
+            row["modalities"] = json!({"input":["text","image","audio"],"output":["video"]});
+        }
+        _ => {}
+    }
+}
+
+impl Api {
+    /// The public projection shared by /v1/models, both web roles and cluster inventory.
+    pub(super) fn describe_model(&self, row: &mut Value, id: &str, kind: Option<Kind>, observed: Option<crate::engine::Capabilities>) {
+        if kind == Some(Kind::Image) {
+            if let Some(mode) = self.models.panorama_mode(id) {
+                row["world_mode"] = json!(mode);
+            }
+            if let Some(caps) = self.models.image_capabilities(id) {
+                write_caps(row, caps);
+            }
+        } else if kind == Some(Kind::Video) {
+            if let Some(pipeline) = self.video_pipeline(id) {
+                video(row, pipeline);
+            }
+        } else if self.fermion(id).is_some() {
+            row["runtime"] = json!("fermion");
+            write_caps(row, &[Text, Thinking, Tools]);
+            row["modalities"] = json!({"input":["text"],"output":["text"]});
+        } else {
+            let tasks = self.models.lookup(id).and_then(|e| e.tasks());
+            if let Some(tasks) = tasks {
+                write_caps(row, tasks.caps);
+                if !tasks.caps.contains(&Text) {
+                    return;
+                }
+            }
+            let Some(caps) = observed else { return };
+            let mut labels = tasks.map_or(&[Text][..], |t| t.caps).to_vec();
+            for (enabled, label) in [(caps.vision, ImageInput), (caps.tools, Tools), (caps.thinking, Thinking)] {
+                if enabled {
+                    labels.push(label);
+                }
+            }
+            write_caps(row, &labels);
+            if let Some(limit) = caps.context {
+                row["context_length"] = json!(limit);
+            }
+            let mut input = vec!["text"];
+            if caps.vision {
+                input.push("image");
+            }
+            if labels.contains(&AudioInput) {
+                input.push("audio");
+            }
+            row["modalities"] =
+                json!({"input": input, "output": if labels.contains(&SpeechToSpeech) { vec!["text","audio"] } else { vec!["text"] }});
+        }
+    }
+}
+
+/// Disk-only models use the same backend rules, with no per-alias options.
+pub(super) fn describe_cache(row: &mut Value, e: &crate::model_cache::Entry) -> Option<Kind> {
+    let (kind, image, path) = super::web::cache_detection(e)?;
+    row["kind"] = json!(kind.as_str());
+    if let Some(image) = image {
+        if let Some(caps) = image.capabilities(None) {
+            write_caps(row, caps);
+        }
+        if image == super::registry::ImageKind::HunyuanWorld {
+            row["world_mode"] = json!("text");
+        }
+    } else if kind == Kind::Video {
+        let pipeline = if crate::ltx::is_ltx(&path) {
+            "ltx"
+        } else if crate::longcat_avatar::is_avatar(&path) {
+            crate::longcat_avatar::PIPELINE
+        } else {
+            "h3"
+        };
+        video(row, pipeline);
+    } else if let Some(tasks) = Tasks::detect(Some(kind), e.repo.as_deref().unwrap_or(&e.name), Some(&path)) {
+        write_caps(row, tasks.caps);
+    }
+    Some(kind)
+}
