@@ -1069,8 +1069,16 @@ fn read_line(r: &mut BufReader<Watched>) -> std::io::Result<String> {
 
 /// Sends a request and reads the response's head. `ended`: asked while the response is waited
 /// for, its head and its body ([`Watched`]; the socket's read timeout is then [`LOOK`]).
-fn request(mut s: Wire, method: &str, target: &str, headers: &[(&str, &str)], body: &[u8], ended: Option<Ended>) -> std::io::Result<Reply> {
-    let mut head = format!("{method} {target} HTTP/1.1\r\nContent-Length: {}\r\n", body.len());
+fn request(
+    mut s: Wire,
+    method: &str,
+    target: &str,
+    headers: &[(&str, &str)],
+    body: impl AsRef<[u8]>,
+    ended: Option<Ended>,
+) -> std::io::Result<Reply> {
+    let bytes = body.as_ref();
+    let mut head = format!("{method} {target} HTTP/1.1\r\nContent-Length: {}\r\n", bytes.len());
     for (k, v) in headers {
         // (Header values come from this server's options and the client's request line.)
         if !v.contains(['\r', '\n']) {
@@ -1078,10 +1086,17 @@ fn request(mut s: Wire, method: &str, target: &str, headers: &[(&str, &str)], bo
         }
     }
     head.push_str("\r\n");
-    // (One write: the request leaves in one go.)
-    let mut out = head.into_bytes();
-    out.extend_from_slice(body);
-    s.write_all(&out)?;
+    // Coalesce small requests. Large uploads already fill a TLS record.
+    // An owned body can be freed before a long wait for the response head.
+    if bytes.len() < 16 << 10 {
+        let mut out = head.into_bytes();
+        out.extend_from_slice(bytes);
+        s.write_all(&out)?;
+    } else {
+        s.write_all(head.as_bytes())?;
+        s.write_all(bytes)?;
+    }
+    drop(body);
     let mut r = BufReader::with_capacity(
         64 << 10,
         Watched {

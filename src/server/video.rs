@@ -225,7 +225,7 @@ struct Request {
     attention_mask: Option<std::path::PathBuf>,
     /// DubIt's video (`dubit`).
     dubit: Option<std::path::PathBuf>,
-    /// Every field of the request (LTX reads its own: `fps`, `one_stage`,
+    /// Non-media fields of the request (LTX reads its own: `fps`, `one_stage`,
     /// `temporal_upscale`, `audio`, `eta`, `sigmas`, `stage2_sigmas`, `noise`, `strength`).
     fields: Value,
     _temp: TempFiles,
@@ -273,47 +273,46 @@ impl Request {
             }
             (Value::Object(fields), first, last, refs)
         } else {
-            let v = super::json_body(req)?;
-            let url = |k: &'static str| -> ApiResult<Option<String>> {
+            let mut v = super::json_body(req)?;
+            let url = |k: &'static str| -> ApiResult<Option<&str>> {
                 match v.get(k) {
                     None | Some(Value::Null) => Ok(None),
-                    Some(Value::String(s)) => Ok(Some(s.clone())),
+                    Some(Value::String(s)) => Ok(Some(s)),
                     // OpenAI's image references: {"image_url": "..."} or {"url": "..."}.
                     Some(Value::Object(o)) => Ok(o
                         .get("image_url")
                         .or_else(|| o.get("url"))
-                        .and_then(|u| u.as_str().or_else(|| u.get("url").and_then(Value::as_str)))
-                        .map(str::to_string)),
+                        .and_then(|u| u.as_str().or_else(|| u.get("url").and_then(Value::as_str)))),
                     Some(_) => Err(ApiError::bad(format!("{k}: a data: or http(s):// URL")).param(k)),
                 }
             };
             let first = match url("input_reference")?.or(url("first_frame")?) {
-                Some(u) => Some(to_file(api, &u, &mut temp)?),
+                Some(u) => Some(to_file(api, u, &mut temp)?),
                 None => None,
             };
             let last = match url("last_frame")? {
-                Some(u) => Some(to_file(api, &u, &mut temp)?),
+                Some(u) => Some(to_file(api, u, &mut temp)?),
                 None => None,
             };
             if let Some(u) = url("audio_input")? {
-                audio_input = Some(to_file(api, &u, &mut temp)?);
+                audio_input = Some(to_file(api, u, &mut temp)?);
             }
             if let Some(u) = url("video_input")? {
-                video_input = Some(to_file(api, &u, &mut temp)?);
+                video_input = Some(to_file(api, u, &mut temp)?);
             }
             if let Some(u) = url("conditioning_attention_mask")? {
-                attention_mask = Some(to_file(api, &u, &mut temp)?);
+                attention_mask = Some(to_file(api, u, &mut temp)?);
             }
             if let Some(u) = url("dubit")? {
-                dubit = Some(to_file(api, &u, &mut temp)?);
+                dubit = Some(to_file(api, u, &mut temp)?);
             }
             // IC-LoRA's references: a URL, or an array of URLs or `{"url", "strength"}` objects.
             let entries = match v.get("video_conditioning") {
-                None | Some(Value::Null) => Vec::new(),
-                Some(Value::Array(a)) => a.clone(),
-                Some(x) => vec![x.clone()],
+                None | Some(Value::Null) => &[][..],
+                Some(Value::Array(a)) => a.as_slice(),
+                Some(x) => std::slice::from_ref(x),
             };
-            for e in &entries {
+            for e in entries {
                 let bad = || {
                     ApiError::bad("video_conditioning: data: or http(s):// URLs, or {\"url\", \"strength\"} objects")
                         .param("video_conditioning")
@@ -339,6 +338,22 @@ impl Request {
                     }
                 }
                 Some(_) => return Err(ApiError::bad("references: an array of URLs").param("references")),
+            }
+            // The temp files now own the inputs. A queued job needs the
+            // remaining options, but no copies of the data URLs.
+            let fields = v.as_object_mut().unwrap();
+            for key in [
+                "input_reference",
+                "first_frame",
+                "last_frame",
+                "audio_input",
+                "video_input",
+                "conditioning_attention_mask",
+                "dubit",
+                "video_conditioning",
+                "references",
+            ] {
+                fields.remove(key);
             }
             (v, first, last, refs)
         };

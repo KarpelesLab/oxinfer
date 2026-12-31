@@ -52,6 +52,12 @@ pub(crate) fn decode(s: &str) -> Option<Vec<u8>> {
 /// Encodes with the standard alphabet and padding.
 pub(crate) fn encode(bytes: &[u8]) -> String {
     let mut out = Vec::with_capacity(bytes.len().div_ceil(3) * 4);
+    encode_into(bytes, &mut out);
+    String::from_utf8(out).expect("base64 is ASCII")
+}
+
+/// Appends one padded base64 value to an existing output.
+pub(crate) fn encode_into(bytes: &[u8], out: &mut Vec<u8>) {
     let (groups, tail) = bytes.as_chunks::<3>();
     let encode = |a: u8, b: u8, c: u8| [a >> 2, (a & 3) << 4 | b >> 4, (b & 15) << 2 | c >> 6, c & 63].map(|i| ALPHABET[i as usize]);
     for &[a, b, c] in groups {
@@ -62,7 +68,6 @@ pub(crate) fn encode(bytes: &[u8]) -> String {
         last[tail.len() + 1..].fill(b'=');
         out.extend_from_slice(&last);
     }
-    String::from_utf8(out).expect("base64 is ASCII")
 }
 
 #[cfg(test)]

@@ -37,7 +37,7 @@ fn start(port: u16, body: &Value) -> ApiResult<Reply> {
             ("Content-Type", "application/json"),
             ("Connection", "close"),
         ],
-        &serde_json::to_vec(body).map_err(|_| invalid())?,
+        serde_json::to_vec(body).map_err(|_| invalid())?,
         Some(std::sync::Arc::new(move || activity::cancelled() || Instant::now() >= end)),
     )
     .map_err(unavailable)?;
