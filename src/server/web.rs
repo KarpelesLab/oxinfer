@@ -644,12 +644,15 @@ fn find_job(api: &Api, id: &str) -> ApiResult<Arc<Job>> {
 
 /// The family of the model in `path` when it answers in speech (`lfm3_omni`, `haru`): the GUI's voice chat.
 pub(crate) fn speaks(path: &Path) -> Option<&'static str> {
-    if crate::lfm3_omni::is_omni(path) {
-        Some("lfm3_omni")
-    } else if crate::haru::is_haru(path) {
-        Some("haru")
-    } else {
-        None
+    // Both speech checkpoints have a directory config. Avoid parsing the
+    // same file twice for every model or reading a GGUF header for this hint.
+    if !path.is_dir() {
+        return None;
+    }
+    match crate::config::model_type(path).ok()?.as_str() {
+        mt if crate::lfm3_omni::is_model_type(mt) => Some("lfm3_omni"),
+        "haru" => Some("haru"),
+        _ => None,
     }
 }
 

@@ -291,6 +291,15 @@ fn an_admin_key_and_a_user_key_on_every_endpoint() {
             "{m}"
         );
     }
+    for view in ["inventory", "members", "full", "unknown"] {
+        let (status, mut list) = call(&a, "GET", &format!("/v1/cluster/models?view={view}"), "", Some(&user));
+        assert_eq!(status, 200, "{list}");
+        if view == "members" {
+            assert_eq!(list["models"], json!([]));
+            list["models"] = v["models"].clone();
+        }
+        assert_eq!(list, v, "unexpected user view {view}");
+    }
     // The page is told the role of the key it holds, without needing one to ask.
     let role = |key: Option<&str>| {
         let (status, v) = call(&a, "GET", "/api/web/info", "", key);

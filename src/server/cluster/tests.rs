@@ -891,6 +891,48 @@ fn the_models_of_the_cluster_from_any_member() {
     );
     assert!(small["loaded"].as_array().unwrap().is_empty(), "{small}");
     assert!(small["place"]["id"] == b.id() && small["place"]["how"] == "load", "{small}");
+    // The picker and monitor views retain the same membership and model locations.
+    for view in ["members", "inventory"] {
+        let (status, body) = request(a.addr(), "GET", &format!("/v1/cluster/models?view={view}"), "");
+        assert_eq!(status, 200, "{body}");
+        let compact = json_of(&body);
+        assert_eq!(compact["downloads"], json!([]));
+        for entry in members {
+            let got = compact["members"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["id"] == entry["id"])
+                .unwrap();
+            for field in ["name", "self", "state", "backend", "version", "budget", "auto_models", "disk_total"] {
+                assert_eq!(entry[field], got[field], "{field}: {got}");
+            }
+        }
+        if view == "members" {
+            assert_eq!(compact["models"], json!([]));
+            continue;
+        }
+        for full in cat["models"].as_array().unwrap() {
+            let quick = model_of(&compact, full["id"].as_str().unwrap()).unwrap();
+            for field in [
+                "kind",
+                "state",
+                "audio_out",
+                "world_mode",
+                "loaded",
+                "loading",
+                "disk",
+                "listed",
+                "usable",
+                "split",
+            ] {
+                assert_eq!(quick[field], full[field], "{field}: {quick}");
+            }
+            for omitted in ["members", "place", "placement", "source", "size", "need", "options"] {
+                assert!(quick.get(omitted).is_none(), "{omitted}: {quick}");
+            }
+        }
+    }
     // b's own list says the same, of itself.
     let theirs = model_of(&catalogue(&b), "org/small").unwrap();
     assert!(theirs["state"] == "disk_here" && theirs["place"]["self"] == true, "{theirs}");

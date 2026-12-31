@@ -903,6 +903,11 @@ impl Registry {
     /// The memory the model takes on this machine: its `memory_gb`, its side of a split, else
     /// its files' size.
     pub fn need_of(&self, spec: &ModelSpec) -> u64 {
+        self.need_with_size(spec, || self.size_on_disk(spec).unwrap_or(0))
+    }
+
+    /// The node advert has already measured the files.
+    pub(super) fn need_with_size(&self, spec: &ModelSpec, size: impl FnOnce() -> u64) -> u64 {
         if let Some(g) = spec.option("memory_gb").and_then(|g| g.parse::<f64>().ok()) {
             return (g * 1e9) as u64;
         }
@@ -911,7 +916,7 @@ impl Registry {
         {
             return *bytes;
         }
-        self.size_on_disk(spec).unwrap_or(0)
+        size()
     }
 
     /// Makes the next load of chat model `id` a split one over cluster link `name`, this side

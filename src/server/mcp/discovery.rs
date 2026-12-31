@@ -147,9 +147,16 @@ fn visible(id: &str, admin: bool) -> bool {
     !id.is_empty() && !id.starts_with(['.', '~']) && !id.contains(['\\', '@'])
 }
 
-fn cluster(ctx: &Context<'_>) -> Result {
+fn cluster(ctx: &Context<'_>, models: bool) -> Result {
     if ctx.admin || ctx.user {
-        get(ctx, "/v1/cluster/models")
+        get(
+            ctx,
+            if models {
+                "/v1/cluster/models?view=inventory"
+            } else {
+                "/v1/cluster/models?view=members"
+            },
+        )
     } else {
         Ok(Value::Null)
     }
@@ -218,7 +225,7 @@ fn inventory(served: &Value, cluster: &Value, admin: bool) -> BTreeMap<String, V
 
 fn models(ctx: &Context<'_>, args: &Value) -> Result {
     let served = get(ctx, "/v1/models")?;
-    let mut cluster = cluster(ctx)?;
+    let mut cluster = cluster(ctx, true)?;
     let local: BTreeMap<_, _> = if cluster.is_null() {
         BTreeMap::new()
     } else {
@@ -309,7 +316,7 @@ fn system(ctx: &Context<'_>) -> Result {
         "inference":"Use IDs from oxinfer_models. The kind determines which inference tool to call."
     });
     if ctx.admin || ctx.user {
-        data["cluster"] = members(&cluster(ctx)?, ctx.admin);
+        data["cluster"] = members(&cluster(ctx, false)?, ctx.admin);
     }
     if ctx.admin {
         data["auto_models"] = json!(ctx.api.may_admit(ctx.req));

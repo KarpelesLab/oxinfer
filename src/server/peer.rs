@@ -289,7 +289,7 @@ struct Info {
     /// after a newer one is dropped.
     seq: Option<(u64, u64)>,
     /// All it said (a cluster member's advertisement: docs/cluster.md).
-    raw: Value,
+    raw: Arc<Value>,
 }
 
 #[derive(Debug, Default)]
@@ -1635,6 +1635,12 @@ impl Peer {
 
     /// What it last said of itself (None before its first answer).
     pub fn raw(&self) -> Option<Value> {
+        self.snapshot().as_deref().cloned()
+    }
+
+    /// Read many fields from one advert without copying the full list of
+    /// models and files under the peer lock. Updates replace the whole advert.
+    pub(super) fn snapshot(&self) -> Option<Arc<Value>> {
         lock(&self.st).info.as_ref().map(|i| i.raw.clone())
     }
 
@@ -2187,7 +2193,7 @@ fn parse_info(v: &Value) -> Option<Info> {
         seq: v
             .pointer("/node/seq")
             .and_then(|s| Some((s.get(0)?.as_u64()?, s.get(1)?.as_u64()?))),
-        raw: v.clone(),
+        raw: Arc::new(v.clone()),
     })
 }
 
@@ -3565,14 +3571,33 @@ fn parallel_of(api: &Api, m: &super::registry::EntryStatus) -> usize {
         .max(1)
 }
 
+/// Fields shared by the placement advert and the lightweight model list.
+pub(super) fn describe_availability(api: &Api, m: &mut Value, s: &super::registry::EntryStatus, path: Option<&std::path::Path>) {
+    // For the other members' model lists: where a load by hand stands.
+    let (state, load) = super::web::load_state(api, s);
+    m["state"] = json!(state);
+    if let Some(l) = load {
+        m["load"] = l;
+    }
+    if let Some(a) = path.and_then(super::web::speaks) {
+        m["audio_out"] = json!(a);
+    }
+    // (From the moment the split is decided: the other members then leave the model
+    // to this one instead of setting up a split of their own.)
+    if let Some(worker) = api.cluster.auto.front_of(&s.spec.id) {
+        m["split"] = json!({"worker": worker, "worker_name": api.cluster.name_of(&worker)});
+    }
+}
+
 /// `GET /v1/cluster`: what this machine tells the servers that name it as a peer.
 pub(crate) fn node_json(api: &Api) -> Value {
     let requests = api.activity.requests();
     let status = api.models.status();
+    let by_id: std::collections::HashMap<_, _> = status.iter().map(|s| (s.spec.id.as_str(), s)).collect();
     let mut entries = api.models_local_json();
     for m in &mut entries {
         let id = m["id"].as_str().unwrap_or_default().to_string();
-        let st = status.iter().find(|s| s.spec.id == id);
+        let st = by_id.get(id.as_str()).copied();
         // For the cluster's resolver: whether a load here would have to download first, how
         // much it takes, and what the loaded model runs on.
         if let Some(s) = st {
@@ -3580,7 +3605,7 @@ pub(crate) fn node_json(api: &Api) -> Value {
             m["source"] = json!(s.spec.source);
             m["on_disk"] = json!(size.is_some());
             m["size"] = json!(size);
-            m["need"] = json!(size.map(|_| api.models.need_of(&s.spec)));
+            m["need"] = json!(size.map(|bytes| api.models.need_with_size(&s.spec, || bytes)));
             m["options"] = json!(
                 s.spec
                     .options
@@ -3595,27 +3620,11 @@ pub(crate) fn node_json(api: &Api) -> Value {
             // (What a token reads layer by layer, of a model whose layers do not each run once,
             // GLM-5.4: the placement on members without its files counts its layer slots; loaded
             // or not, its headers read once.)
-            if let Some(c) = api
-                .models
-                .local_path(&id)
-                .and_then(|p| super::cluster::place::layer_work_cached(&p))
-            {
+            let path = api.models.path_of(&s.spec);
+            if let Some(c) = path.as_deref().and_then(super::cluster::place::layer_work_cached) {
                 m["layer_work"] = super::cluster::place::layer_work_json(&c);
             }
-            // For the other members' model lists: where a load by hand stands.
-            let (state, load) = super::web::load_state(api, s);
-            m["state"] = json!(state);
-            if let Some(l) = load {
-                m["load"] = l;
-            }
-            if let Some(a) = api.models.local_path(&id).and_then(|p| super::web::speaks(&p)) {
-                m["audio_out"] = json!(a);
-            }
-            // (From the moment the split is decided: the other members then leave the model
-            // to this one instead of setting up a split of their own.)
-            if let Some(worker) = api.cluster.auto.front_of(&id) {
-                m["split"] = json!({"worker": worker, "worker_name": api.cluster.name_of(&worker)});
-            }
+            describe_availability(api, m, s, path.as_deref());
         }
         let here = || {
             requests

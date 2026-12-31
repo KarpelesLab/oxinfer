@@ -16,9 +16,10 @@
 //! and the secret is never sent.
 
 use super::super::peer::{self, Standing, Wire};
-use super::super::{Api, ApiError, ApiRequest, ApiResponse, ApiResult, Output, registry, web};
+use super::super::{Api, ApiError, ApiRequest, ApiResponse, ApiResult, Kind, Output, registry, web};
 use super::{lock, place};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,7 +32,7 @@ struct Seat {
     /// `up`, `down`, `draining`, `upgrading`, `incompatible`.
     state: &'static str,
     /// What it last said of itself.
-    raw: Option<Value>,
+    raw: Option<Arc<Value>>,
     /// As a place to run things now (None: it does not answer, or speaks another protocol).
     standing: Option<Standing>,
 }
@@ -42,7 +43,7 @@ impl Seat {
     }
 
     fn raw(&self) -> Option<&Value> {
-        self.raw.as_ref().filter(|_| self.standing.is_some())
+        self.raw.as_deref().filter(|_| self.standing.is_some())
     }
 
     fn backend(&self) -> Option<&str> {
@@ -57,10 +58,74 @@ fn name_of(raw: Option<&Value>, id: &str) -> String {
         .unwrap_or_else(|| id[..id.len().min(8)].to_string())
 }
 
-/// This member, then the others it knows (not those that left).
+/// A picker only needs to know where each model is. A member list or download
+/// monitor needs no models at all. Only placement needs full node adverts.
+#[derive(Clone, Copy, PartialEq)]
+enum View {
+    Full,
+    Inventory,
+    Members,
+    Downloads,
+}
+
+impl View {
+    fn requested(req: &ApiRequest) -> Self {
+        match req.query_param("view").as_deref() {
+            Some("inventory") => Self::Inventory,
+            Some("members") => Self::Members,
+            _ => Self::Full,
+        }
+    }
+
+    fn local(self, api: &Api) -> Value {
+        let c = &api.cluster;
+        if self == Self::Full {
+            return peer::node_json(api);
+        }
+        let mut me = json!({"node": {"name": c.name}});
+        if self == Self::Downloads {
+            me["downloads"] = json!(web::downloads_brief(api));
+            return me;
+        }
+        let (backend, gpu) = c.backend();
+        let space = crate::model_cache::disk_space(api.models.cache_dir());
+        me["version"] = json!(c.version());
+        me["auto_models"] = json!(api.opts.auto_models && api.admin());
+        me["device"] = json!({"backend": backend, "name": gpu.map(|g| &g.name)});
+        me["memory"] = json!({"budget": api.models.budget(), "free": api.memory_free()});
+        me["cache"] = json!({"free": space.map(|d| d.0), "total": space.map(|d| d.1)});
+        if self == Self::Inventory {
+            me["disk"] = c.disk(api);
+            me["models"] = api
+                .models
+                .status()
+                .iter()
+                .map(|s| {
+                    let path = api.models.path_of(&s.spec);
+                    let mut model = json!({
+                        "id": s.spec.id, "kind": s.kind.map(Kind::as_str),
+                        "source": s.spec.source, "loaded": s.loaded, "on_disk": path.is_some(),
+                    });
+                    if s.kind == Some(Kind::Image) {
+                        model["world_mode"] = json!(api.models.panorama_mode(&s.spec.id));
+                    }
+                    peer::describe_availability(api, &mut model, s, path.as_deref());
+                    model
+                })
+                .collect();
+        }
+        me
+    }
+}
+
 fn seats(api: &Api) -> Vec<Seat> {
+    seats_for(api, View::Full)
+}
+
+/// This member, then the others it knows (not those that left).
+fn seats_for(api: &Api, view: View) -> Vec<Seat> {
     let c = &api.cluster;
-    let me = peer::node_json(api);
+    let me = view.local(api);
     let id = c.node_id();
     let state = if c.auto.upgrading() {
         "upgrading"
@@ -74,7 +139,7 @@ fn seats(api: &Api) -> Vec<Seat> {
         id,
         me: true,
         state,
-        raw: Some(me),
+        raw: Some(Arc::new(me)),
         standing: Some(Standing {
             draining: c.auto.draining(),
             version: peer::version_fields(c.version()),
@@ -98,7 +163,7 @@ fn seats(api: &Api) -> Vec<Seat> {
         .map(|(id, m)| (id.clone(), m.peer.clone(), m.incompatible.is_some()))
         .collect();
     for (id, p, incompatible) in members {
-        let raw = p.raw();
+        let raw = p.snapshot();
         let up = p.is_up() && !incompatible;
         let said = |at: &str| raw.as_ref().and_then(|r| r.pointer(at));
         let state = match (incompatible, up) {
@@ -109,7 +174,7 @@ fn seats(api: &Api) -> Vec<Seat> {
             _ => "up",
         };
         out.push(Seat {
-            name: name_of(raw.as_ref(), &id),
+            name: name_of(raw.as_deref(), &id),
             standing: if up { p.standing(api) } else { None },
             id,
             me: false,
@@ -508,8 +573,7 @@ fn download_places(seats: &[Seat], spec: &str, total: Option<u64>) -> (Vec<Value
 
 /// `GET /v1/cluster/models`: every model the cluster has (listed, loaded, or in a member's
 /// cache) with where it is and where it would load, the members, and the downloads that run.
-fn catalogue(api: &Api) -> Value {
-    let seats = seats(api);
+fn model_rows(api: &Api, seats: &[Seat], view: View, user: Option<&ApiRequest>) -> Vec<Value> {
     struct Row {
         id: String,
         kind: Option<String>,
@@ -522,14 +586,16 @@ fn catalogue(api: &Api) -> Value {
         at: Vec<(usize, Value)>,
     }
     let mut rows: Vec<Row> = Vec::new();
+    let mut by_id = HashMap::new();
     let own = |v: &Value, key: &str| text(v, key).map(str::to_string);
     for (n, s) in seats.iter().enumerate() {
         let Some(raw) = s.raw() else { continue };
         for m in array(raw, "models") {
             let Some(id) = text(m, "id") else { continue };
-            let at = match rows.iter().position(|r| r.id == id) {
+            let at = match by_id.get(id).copied() {
                 Some(at) => at,
                 None => {
+                    by_id.insert(id, rows.len());
                     rows.push(Row {
                         id: id.to_string(),
                         kind: None,
@@ -549,22 +615,28 @@ fn catalogue(api: &Api) -> Value {
             row.world_mode = row.world_mode.take().or_else(|| own(m, "world_mode"));
             if row.source.is_none() {
                 row.source = own(m, "source");
-                row.options = m
-                    .get("options")
-                    .and_then(Value::as_object)
-                    .map(|o| o.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect())
-                    .unwrap_or_default();
+                if view == View::Full {
+                    row.options = m
+                        .get("options")
+                        .and_then(Value::as_object)
+                        .map(|o| o.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect())
+                        .unwrap_or_default();
+                }
             }
             let loaded = flag(m, "loaded");
             let mut v = s.json();
             v["listed"] = json!(true);
             v["loaded"] = json!(loaded);
             v["state"] = json!(text(m, "state").unwrap_or(if loaded { "ready" } else { "unloaded" }));
-            v["load"] = m.get("load").cloned().unwrap_or(Value::Null);
-            v["memory"] = m.get("memory").cloned().unwrap_or(Value::Null);
-            v["device"] = m.get("device").cloned().unwrap_or(Value::Null);
-            v["requests"] = m.get("requests").cloned().unwrap_or(Value::Null);
-            v["disk"] = if flag(m, "on_disk") {
+            if view == View::Full {
+                v["load"] = m.get("load").cloned().unwrap_or(Value::Null);
+                v["memory"] = m.get("memory").cloned().unwrap_or(Value::Null);
+                v["device"] = m.get("device").cloned().unwrap_or(Value::Null);
+                v["requests"] = m.get("requests").cloned().unwrap_or(Value::Null);
+            }
+            v["disk"] = if view == View::Inventory && flag(m, "on_disk") {
+                Value::Bool(true)
+            } else if flag(m, "on_disk") {
                 m.get("size").cloned().unwrap_or(Value::Null)
             } else {
                 Value::Null
@@ -625,20 +697,9 @@ fn catalogue(api: &Api) -> Value {
     // A request for a model nobody lists runs when this member and one that has the files take
     // models on request ([`peer::Peers::plan`]).
     let takes = |s: &Seat| s.raw().is_some_and(|r| flag(r, "auto_models"));
-    let models: Vec<Value> = rows
-        .iter()
+    rows.into_iter()
+        .filter(|r| user.is_none_or(|req| api.user_can_use(req, &r.id)))
         .map(|r| {
-            let source = r.source.as_deref().unwrap_or(&r.id);
-            let ranked = places(
-                &seats,
-                &Query {
-                    id: &r.id,
-                    source,
-                    options: &r.options,
-                    local: None,
-                    purpose: place::Purpose::Load,
-                },
-            );
             let names = |keep: &dyn Fn(&Value) -> bool| -> Vec<Value> {
                 r.at.iter().filter(|(_, v)| keep(v)).map(|(n, _)| seats[*n].json()).collect()
             };
@@ -667,36 +728,67 @@ fn catalogue(api: &Api) -> Value {
             };
             let usable = r.listed
                 || (registry::auto_name(&r.id) && takes(&seats[0]) && r.at.iter().any(|(n, v)| !v["disk"].is_null() && takes(&seats[*n])));
-            json!({
-                "id": r.id,
-                "kind": r.kind,
-                "audio_out": r.audio_out,
-                "world_mode": r.world_mode,
-                "source": source,
-                "options": r.options.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>(),
-                "listed": r.listed,
-                "usable": usable,
-                "size": r.at.iter().filter_map(|(_, v)| v["disk"].as_u64()).max(),
-                "need": ranked.places.iter().filter_map(|p| p.need).max(),
-                "state": state,
-                "loaded": loaded,
-                "loading": loading,
-                "disk": disk,
-                "split": split,
-                "members": r.at.iter().map(|(_, v)| v.clone()).collect::<Vec<_>>(),
-                "place": ranked.places.first().map(|p| p.json(&seats)),
-                "placement": ranked.report,
-            })
+            // This allowlist is also the entire model record for a user key.
+            let mut model = json!({
+                "id": r.id, "kind": r.kind, "audio_out": r.audio_out, "world_mode": r.world_mode,
+                "listed": r.listed, "usable": usable, "state": state, "loaded": loaded,
+                "loading": loading, "disk": disk, "split": split,
+            });
+            if view == View::Inventory {
+                // Retain the empty fields in the original user response.
+                if user.is_some() {
+                    model["members"] = json!([]);
+                    model["place"] = Value::Null;
+                }
+                return model;
+            }
+            let source = r.source.as_deref().unwrap_or(&r.id);
+            let ranked = places(
+                seats,
+                &Query {
+                    id: &r.id,
+                    source,
+                    options: &r.options,
+                    local: None,
+                    purpose: place::Purpose::Load,
+                },
+            );
+            model["source"] = json!(source);
+            model["options"] = json!(r.options.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>());
+            model["size"] = json!(r.at.iter().filter_map(|(_, v)| v["disk"].as_u64()).max());
+            model["need"] = json!(ranked.places.iter().filter_map(|p| p.need).max());
+            model["members"] = r.at.into_iter().map(|(_, v)| v).collect();
+            model["place"] = ranked.places.first().map(|p| p.json(seats)).unwrap_or(Value::Null);
+            model["placement"] = ranked.report;
+            model
         })
-        .collect();
+        .collect()
+}
+
+fn downloads(seats: &[Seat]) -> Vec<Value> {
     let mut downloads = Vec::new();
-    for s in &seats {
+    for s in seats {
         for d in s.raw().map_or(&[][..], |r| array(r, "downloads")) {
             let mut d = d.clone();
             d["member"] = s.json();
             downloads.push(d);
         }
     }
+    downloads
+}
+
+fn catalogue(api: &Api, view: View, user: Option<&ApiRequest>) -> Value {
+    let view = match (view, user) {
+        (View::Full, Some(_)) => View::Inventory,
+        _ => view,
+    };
+    let seats = seats_for(api, view);
+    let models = if view == View::Members {
+        Vec::new()
+    } else {
+        model_rows(api, &seats, view, user)
+    };
+    let downloads = if view == View::Full { downloads(&seats) } else { Vec::new() };
     let members: Vec<Value> = seats
         .iter()
         .map(|s| {
@@ -704,6 +796,9 @@ fn catalogue(api: &Api) -> Value {
             let at = |p: &str| raw.and_then(|r| r.pointer(p)).cloned().unwrap_or(Value::Null);
             let mut v = s.json();
             v["state"] = json!(s.state);
+            if user.is_some() {
+                return v;
+            }
             v["version"] = at("/version");
             v["backend"] = at("/device/backend");
             v["device"] = at("/device/name");
@@ -730,26 +825,7 @@ fn catalogue(api: &Api) -> Value {
 /// comes from, its options, what each member says of it, where it would load, the members'
 /// memory and disks, or the downloads.
 pub(crate) fn catalogue_user(api: &Api, req: &ApiRequest) -> Value {
-    let mut v = catalogue(api);
-    if let Some(models) = v["models"].as_array_mut() {
-        models.retain(|m| m["id"].as_str().is_some_and(|id| api.user_can_use(req, id)));
-        for m in models {
-            m["members"] = json!([]);
-            m["place"] = Value::Null;
-            if let Some(o) = m.as_object_mut() {
-                for k in ["source", "options", "size", "need", "placement"] {
-                    o.remove(k);
-                }
-            }
-        }
-    }
-    if let Some(members) = v["members"].as_array_mut() {
-        for m in members {
-            *m = json!({"id": m["id"], "name": m["name"], "self": m["self"], "state": m["state"]});
-        }
-    }
-    v["downloads"] = json!([]);
-    v
+    catalogue(api, View::requested(req), Some(req))
 }
 
 // ---- asking a member --------------------------------------------------------------------------
@@ -1068,12 +1144,12 @@ pub(crate) fn route(api: &Arc<Api>, req: &ApiRequest, path: &str) -> Option<ApiR
         "models" if get => {
             api.manage(req, false)?;
             api.cluster.watch(api);
-            json_ok(catalogue(api))
+            json_ok(catalogue(api, View::requested(req), None))
         }
         "downloads" if get => {
             api.manage(req, false)?;
             api.cluster.watch(api);
-            json_ok(json!({"data": catalogue(api)["downloads"]}))
+            json_ok(json!({"data": downloads(&seats_for(api, View::Downloads))}))
         }
         "models/place" if post => {
             operator(true)?;

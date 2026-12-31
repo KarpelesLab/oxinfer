@@ -1283,6 +1283,14 @@ more is asked of a member to show the list.
 `GET /v1/cluster/models` (the API key, as for `/v1/models`) is every model the cluster has:
 those a member lists, loaded or not, and those that are only in a member's cache.
 
+For a picker, use `GET /v1/cluster/models?view=inventory`. It keeps the model IDs, kinds,
+capabilities such as `world_mode` and `audio_out`, state, `listed`, `usable` and locations
+(`loaded`, `loading`, `disk`, `split`). It skips placement, file sizes, options and per-member
+model details. For a resource monitor use `?view=members` to skip models altogether.
+Both return an empty `downloads` array. Read `GET /v1/cluster/downloads` for jobs.
+The same permissions apply in all views. A user key sees only models it can use, member
+names and IDs, the local flag and state. It gets no memory or disk figures.
+
 ```json
 {
   "object": "cluster.models", "enabled": true, "self": "c1a3…",
