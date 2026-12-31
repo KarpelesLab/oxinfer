@@ -3372,6 +3372,55 @@ pub(crate) fn encode_mv(
     e.dispatch((w.n_out.div_ceil(nr), 1), 32 * ks);
 }
 
+/// Run a plan's matvec over all its tokens. On M3, split Qwen4's
+/// larger Q5_K projections into two balanced groups of up to eight
+/// so each takes its own specialized kernel. The 16-token kernel
+/// uses sweeps of four. At 12 and 16 tokens the 248320 x 2048
+/// head costs 2 x 1709 and 2 x 2250 us, down from 6323 and 8620
+/// (`decode_mvk_bench`, M3 Ultra). Every row still uses the exact
+/// one-token reduction. Fast and mixed plans retain their own policy.
+#[allow(clippy::too_many_arguments)]
+fn encode_mvk_plan(
+    e: &FastEnc,
+    pipes: &MvkPipe,
+    w: &MvWeight,
+    w2: Option<&MvWeight>,
+    mode: MvMode,
+    t: usize,
+    x: (Id, usize),
+    y: (Id, usize),
+    gate: (Id, usize),
+    (sx, sy, sgate): (usize, usize, usize),
+) {
+    let dispatch = |off: usize, n: usize| {
+        encode_mvk_t(
+            e,
+            pipes.pick(n),
+            w,
+            w2,
+            mode,
+            n,
+            (x.0, x.1 + 4 * off * sx),
+            (y.0, y.1 + 4 * off * sy),
+            (gate.0, gate.1 + 4 * off * sgate),
+            (sx, sy, sgate),
+        );
+    };
+    if t > 8
+        && matches!(pipes, MvkPipe::Exact(_))
+        && crate::metal::gpu_class() == crate::metal::GpuClass::M3
+        && w.fmt == MvFmt::Gguf(GgmlType::Q5_K)
+        && w2.is_none()
+        && matches!((w.n_out, w.n_in), (4096.., 2048) | (2048.., 4096))
+    {
+        let h = t.div_ceil(2);
+        dispatch(0, h);
+        dispatch(h, t - h);
+    } else {
+        dispatch(0, t);
+    }
+}
+
 /// Encodes an exact multi-token matvec (`mvk_*`: a token's outputs are the one-token kernel's
 /// bits, see `decode_mvk_matches_single_token`) of `ntok` tokens with the kernel `pick` (pipeline,
 /// rows per threadgroup, threads per threadgroup: [`MvkPipe::pick`]): x / y rows `sx` / `sy`
@@ -9371,43 +9420,19 @@ impl MetalPlan<'_> {
                 t: Some(tk),
                 ..
             } => {
-                let (pipes, sx, sy, sgate) = *tk;
-                let (pipe, nr, threads) = pipes.pick(t);
-                let w2 = w2.as_ref().unwrap_or(w);
-                let p = MvkParams {
-                    m: MvParams {
-                        n_out: w.n_out as u32,
-                        n_in: w.n_in as u32,
-                        mode: *mode as u32,
-                        rows_per_tg: nr as u32,
-                        w_off: w.data_off,
-                        s_off: w.scales_off,
-                        w2_off: w2.data_off,
-                        s2_off: w2.scales_off,
-                        o_off: w.offs_off,
-                        o2_off: w2.offs_off,
-                        gpr: w.gpr,
-                        gk: w.gk,
-                        ldy: 0,
-                        _p: 0,
-                    },
-                    ntok: t as u32,
-                    sx,
-                    sy,
-                    sgate,
-                };
-                e.pipe(pipe);
-                e.buf(w.data, 0, 0);
-                e.buf(w.scales, 0, 1);
-                e.buf(arena, *x, 2);
-                e.buf(arena, *y, 3);
-                e.bytes(&p, 4);
-                e.buf(w2.data, 0, 5);
-                e.buf(w2.scales, 0, 6);
-                e.buf(w.offs, 0, 7);
-                e.buf(w2.offs, 0, 8);
-                e.buf(arena, *gate, 9);
-                e.dispatch((w.n_out.div_ceil(nr), 1), threads);
+                let (pipes, sx, sy, sgate) = tk;
+                encode_mvk_plan(
+                    e,
+                    pipes,
+                    w,
+                    w2.as_ref(),
+                    *mode,
+                    t,
+                    (arena, *x),
+                    (arena, *y),
+                    (arena, *gate),
+                    (*sx as usize, *sy as usize, *sgate as usize),
+                );
             }
             MOp::QkRope {
                 qkv,
@@ -13904,9 +13929,9 @@ mod tests {
         // GSQ-RCO's dense projections and the Q5_K head. Exercise
         // odd batch sizes and a last partial threadgroup.
         let gsq: &[(usize, usize, &[usize])] = &[
-            (2049, 4096, &[2, 4, 5, 6, 7, 8]),
-            (4097, 2048, &[2, 4, 5, 7, 8]),
-            (MVK_TALL + 1, 2048, &[2, 3, 4, 8]),
+            (2049, 4096, &[2, 4, 5, 6, 7, 8, 9, 16]),
+            (4097, 2048, &[2, 4, 5, 7, 8, 13]),
+            (MVK_TALL + 1, 2048, &[2, 3, 4, 8, 9, 16]),
         ];
         let q4k: &[(usize, usize, &[usize])] = &[
             (1025, 4096, &[2, 3, 8]),
@@ -14072,9 +14097,20 @@ mod tests {
                             }
                             reset();
                             // Take the same kernel as a plan for this many tokens.
-                            let pick = be.mvk_pipes(fmt, n_out, n_in, ks, ntok, pair.is_some()).unwrap().pick(ntok);
+                            let pipes = be.mvk_pipes(fmt, n_out, n_in, ks, ntok, pair.is_some()).unwrap();
                             let (ok, _) = run_concurrent(&be, &f, &[std::ops::Range { start: 0, end: 1 }], |e, _| {
-                                encode_mvk(e, pick, &wt(0), pair, mode, ntok, (st.x, 0), (st.y, 0), (st.y, n_out * 4), sx, sy);
+                                encode_mvk_plan(
+                                    e,
+                                    &pipes,
+                                    &wt(0),
+                                    pair,
+                                    mode,
+                                    ntok,
+                                    (st.x, 0),
+                                    (st.y, 0),
+                                    (st.y, n_out * 4),
+                                    (sx, sy, sy),
+                                );
                             });
                             assert!(ok);
                             let got = unsafe { std::slice::from_raw_parts(f.contents(st.y) as *const f32, y0.len()) };
