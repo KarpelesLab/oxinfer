@@ -4632,19 +4632,22 @@ mod tests {
         // A chain of small dispatches (folds of 2048 values, one threadgroup each): with a barrier
         // between them, and without.
         {
-            let ab = new_buffer(be, 1 << 20).unwrap();
-            let cst = new_buffer(be, 1 << 16).unwrap();
             for (barrier, tgs) in [(true, 1usize), (false, 1), (true, 64), (false, 64)] {
-                let reps = 500;
+                // One shared input, one complete output per dispatch. Concurrent
+                // dispatches without barriers must have disjoint writes.
+                let stride = tgs * 2048 * size_of::<f32>();
+                let reps = if tgs == 1 { 500 } else { 64 };
+                let mut owned = Owned::new(be);
+                let ab = owned.buffer((reps + 1) * stride).unwrap();
                 let t = unsafe {
                     let cb = (f.msg0)(be.queue, f.s_cb);
                     let enc = (f.enc_type)(cb, f.s_enc_type, 1);
                     let e = FastEnc::new(enc, &f);
                     for i in 0..reps {
                         e.pipe(pipes.fold);
-                        e.buf(ab, (i % 2) * 8192 * 64, 0);
-                        e.buf(ab, ((i + 1) % 2) * 8192 * 64 + 4096, 1);
-                        e.buf(cst, 0, 2);
+                        e.buf(ab, 0, 0);
+                        e.buf(ab, (i + 1) * stride, 1);
+                        e.buf(ab, 0, 2); // signs unused
                         e.bytes_slice(
                             std::slice::from_raw_parts([2048u32 * tgs as u32, 2048, 0, 0x3d000000].as_ptr() as *const f32, 4),
                             3,
@@ -4657,6 +4660,7 @@ mod tests {
                     (f.void)(enc, f.s_end);
                     (f.void)(cb, f.s_commit);
                     (f.void)(cb, f.s_wait);
+                    assert_eq!((f.status)(cb, f.s_status), 4, "command buffer failed");
                     time(cb, be.o.sel(c"GPUEndTime")) - time(cb, be.o.sel(c"GPUStartTime"))
                 };
                 eprintln!(
@@ -4683,8 +4687,9 @@ mod tests {
             sc.extend((0..tl).map(|i| i as f32 / tl as f32 - 0.5));
             let x: Vec<f32> = (0..n_in).map(|i| (i % 7) as f32 * 0.1).collect();
             let m = crate::lamq::matrix(kind, codes.into(), &sc[..n_out], &sc[n_out..], n_out, n_in).unwrap();
-            let wb = new_buffer(be, m.data.len()).unwrap();
-            let ab = new_buffer(be, (n_in + n_out) * 4 + 4096).unwrap();
+            let mut owned = Owned::new(be);
+            let wb = owned.buffer(m.data.len()).unwrap();
+            let ab = owned.buffer((n_in + n_out) * 4 + 4096).unwrap();
             unsafe {
                 std::ptr::copy_nonoverlapping(m.data.as_ptr(), f.contents(wb), m.data.len());
                 std::ptr::copy_nonoverlapping(x.as_ptr(), f.contents(ab) as *mut f32, n_in);
@@ -4709,7 +4714,7 @@ mod tests {
                 None,
             )
             .unwrap();
-            let cst = new_buffer(be, bd.consts.len()).unwrap();
+            let cst = owned.buffer(bd.consts.len()).unwrap();
             unsafe { std::ptr::copy_nonoverlapping(bd.consts.as_ptr(), f.contents(cst), bd.consts.len()) };
             let LOp::D {
                 pipe,
@@ -4751,6 +4756,7 @@ mod tests {
                     (f.void)(enc, f.s_end);
                     (f.void)(cb, f.s_commit);
                     (f.void)(cb, f.s_wait);
+                    assert_eq!((f.status)(cb, f.s_status), 4, "command buffer failed");
                     time(cb, be.o.sel(c"GPUEndTime")) - time(cb, be.o.sel(c"GPUStartTime"))
                 };
                 let us = t / reps as f64 * 1e6;
