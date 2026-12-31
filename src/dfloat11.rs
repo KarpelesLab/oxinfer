@@ -324,6 +324,41 @@ fn decoder(luts: &[u8]) -> Result<Vec<u16>> {
     Ok(entries)
 }
 
+// The common 2- to 4-bit exponents can be read several at a time.
+// A 12-bit index gives a 32 KiB table, built only for large inputs.
+const LOOK: usize = 12;
+
+#[derive(Clone, Copy, Default)]
+struct Run {
+    exp: [u8; 4],
+    /// Bit j marks the last bit of a code at position j in the prefix.
+    ends: u16,
+    bits: u8,
+    count: u8,
+}
+
+/// The complete codes covered by each prefix, up to four. Stop at any
+/// code that needs a second lookup or cannot fit in the remaining bits.
+fn short_runs(root: &[u16]) -> Vec<Run> {
+    let mut runs = vec![Run::default(); 1 << LOOK];
+    for (prefix, r) in runs.iter_mut().enumerate() {
+        let mut word = (prefix as u32) << (32 - LOOK);
+        for j in 0..4 {
+            let entry = root[(word >> 24) as usize];
+            let n = (entry >> 8) as u8;
+            if n == 0 || usize::from(n) + usize::from(r.bits) > LOOK {
+                break;
+            }
+            r.exp[j] = entry as u8;
+            r.bits += n;
+            r.count += 1;
+            r.ends |= 1 << (r.bits - 1);
+            word <<= n;
+        }
+    }
+    runs
+}
+
 impl DFloat11Ref<'_> {
     /// Bytes occupied by all five buffers.
     pub fn encoded_bytes(&self) -> usize {
@@ -348,12 +383,24 @@ impl DFloat11Ref<'_> {
     pub fn decode_into(&self, out: &mut [u16]) -> Result<()> {
         ensure!(out.len() == self.sign_mantissa.len(), "DFloat11 output length mismatch");
         self.walk(|i, exp| {
-            let sm = u16::from(self.sign_mantissa[i]);
-            out[i] = (sm & 128) << 8 | u16::from(exp) << 7 | (sm & 127);
+            // Store four lanes while there is room. A short run advances
+            // by its actual length so the next store replaces any extra
+            // lanes. The final three positions are decoded one at a time.
+            if i + 4 <= out.len() {
+                let sign = &self.sign_mantissa[i..i + 4];
+                let dst = &mut out[i..i + 4];
+                for j in 0..4 {
+                    let sm = u16::from(sign[j]);
+                    dst[j] = (sm & 128) << 8 | u16::from(exp[j]) << 7 | (sm & 127);
+                }
+            } else {
+                let sm = u16::from(self.sign_mantissa[i]);
+                out[i] = (sm & 128) << 8 | u16::from(exp[0]) << 7 | (sm & 127);
+            }
         })
     }
 
-    fn walk(&self, mut put: impl FnMut(usize, u8)) -> Result<()> {
+    fn walk(&self, mut put: impl FnMut(usize, [u8; 4])) -> Result<()> {
         let count = self.sign_mantissa.len();
         let bytes = self.encoded_exponent.len();
         let blocks = bytes.div_ceil(BYTES_PER_BLOCK);
@@ -371,7 +418,13 @@ impl DFloat11Ref<'_> {
         let table = decoder(self.luts)?;
         let mut src = self.encoded_exponent;
         let (mut buffer, mut pending, mut total) = (0u64, 0u8, 0usize);
-        for i in 0..count {
+        let fast = if count >= 32768 && bytes < count {
+            short_runs(&table)
+        } else {
+            Vec::new()
+        };
+        let mut i = 0;
+        while i < count {
             if pending < 32 {
                 let word = if let Some((word, rest)) = src.split_first_chunk::<4>() {
                     src = rest;
@@ -385,32 +438,50 @@ impl DFloat11Ref<'_> {
                 buffer |= u64::from(u32::from_be_bytes(word)) << (32 - pending);
                 pending += 32;
             }
-            let mut entry = table[(buffer >> 56) as usize];
-            for shift in [48, 40, 32] {
-                if entry >= 256 {
-                    break;
+            let mut run = fast.get((buffer >> (64 - LOOK)) as usize).copied().unwrap_or_default();
+            if run.count == 0 || i + 4 > count {
+                let mut entry = table[(buffer >> 56) as usize];
+                for shift in [48, 40, 32] {
+                    if entry >= 256 {
+                        break;
+                    }
+                    entry = table[usize::from(entry) * 256 + usize::from((buffer >> shift) as u8)];
                 }
-                entry = table[usize::from(entry) * 256 + usize::from((buffer >> shift) as u8)];
+                ensure!(entry != u16::MAX, "ambiguous DFloat11 prefix at value {i}");
+                run.count = 1;
+                run.bits = (entry >> 8) as u8;
+                run.exp[0] = entry as u8;
             }
-            ensure!(entry != u16::MAX, "ambiguous DFloat11 prefix at value {i}");
-            let n = (entry >> 8) as u8;
+            let n = run.bits;
             let end = total + usize::from(n);
             ensure!(end <= bytes * 8, "truncated DFloat11 code at value {i}");
             if end / GROUP_BITS != total / GROUP_BITS && end / GROUP_BITS < groups {
                 let group = end / GROUP_BITS;
                 let skip = gap(self.gaps, group);
+                // A run can cross a group boundary in the middle of a
+                // code. The first code ending on or past the boundary
+                // gives the skip and the output index of the next group.
+                let (jump, next) = if run.count == 1 {
+                    (end % GROUP_BITS, i + 1)
+                } else {
+                    let before = GROUP_BITS - 1 - total % GROUP_BITS;
+                    let jump = (run.ends >> before).trailing_zeros() as usize;
+                    let earlier = (run.ends & ((1 << before) - 1)).count_ones() as usize;
+                    (jump, i + earlier + 1)
+                };
                 // In the reference encoder a byte-aligned last code ending
                 // in the next group can leave that empty group's gap at zero.
-                let empty = i + 1 == count && end == bytes * 8 && skip == 0;
-                ensure!(skip == end % GROUP_BITS || empty, "invalid DFloat11 gap at group {group}");
+                let empty = next == count && end == bytes * 8 && skip == 0;
+                ensure!(skip == jump || empty, "invalid DFloat11 gap at group {group}");
                 if group.is_multiple_of(THREADS_PER_BLOCK) {
                     ensure!(
-                        positions[group / THREADS_PER_BLOCK] as usize == i + 1,
+                        positions[group / THREADS_PER_BLOCK] as usize == next,
                         "invalid DFloat11 position at group {group}"
                     );
                 }
             }
-            put(i, entry as u8);
+            put(i, run.exp);
+            i += usize::from(run.count);
             total = end;
             pending -= n;
             buffer <<= n;
@@ -553,6 +624,49 @@ mod tests {
         let mut bad = data;
         bad.output_positions[1] += 1;
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn check_every_restart() {
+        // Independent bit-by-bit reader starting each thread at its gap.
+        // Exercise a mixture of short codes and fourth-level escapes.
+        let mut words = vec![0u16; 32767];
+        words.push(0xffc1);
+        for i in 0..70000 {
+            let n = (i as u16).leading_zeros() as u16;
+            words.push(if i % 17 == 0 { 0xff80 } else { n << 7 });
+        }
+        let data = round_trip(&words);
+        let mut value = 0;
+        let mut end = 0;
+        let pages = data.luts.as_chunks::<256>().0;
+        for g in 0..data.encoded_exponent.len().div_ceil(8) {
+            let bit = |v: &[u8], j: usize| v.get(j / 8).copied().unwrap_or(0) >> (7 - j % 8) & 1;
+            let skip = (5 * g..5 * g + 5).fold(0, |acc, j| acc * 2 + usize::from(bit(&data.gaps, j)));
+            let mut at = 64 * g + skip;
+            assert_eq!(at, end);
+            if g % 512 == 0 {
+                assert_eq!(data.output_positions[g / 512] as usize, value);
+            }
+            while at < 64 * (g + 1) && value < words.len() {
+                let mut row = 0;
+                for level in 0..4 {
+                    let start = at + level * 8;
+                    let index = (start..start + 8).fold(0, |acc, j| acc * 2 + usize::from(bit(&data.encoded_exponent, j)));
+                    let sym = pages[row][index];
+                    if sym < 240 || level == 3 {
+                        assert_eq!(sym, (words[value] >> 7) as u8);
+                        value += 1;
+                        at += usize::from(pages.last().unwrap()[usize::from(sym)]);
+                        break;
+                    }
+                    row = 256 - usize::from(sym);
+                }
+            }
+            end = at;
+        }
+        assert_eq!(value, words.len());
+        assert_eq!(end.div_ceil(8), data.encoded_exponent.len());
     }
 
     #[test]
