@@ -959,8 +959,11 @@ unsafe fn store_x16<const R: usize>(acc: [__m512; R], y: *mut f32, n_out: usize,
 
 /// Transpose a 16×16 tile. First transpose the 4×4 blocks within
 /// lanes, then exchange the lanes between groups of four rows.
+///
+/// # Safety
+/// The CPU has AVX-512F.
 #[inline(always)]
-unsafe fn transpose16(v: [__m512; 16]) -> [__m512; 16] {
+pub(crate) unsafe fn transpose16(v: [__m512; 16]) -> [__m512; 16] {
     let mut f = [_mm512_setzero_ps(); 16];
     for r in (0..16).step_by(4) {
         let a = _mm512_unpacklo_ps(v[r], v[r + 1]);

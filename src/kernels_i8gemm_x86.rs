@@ -25,7 +25,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use crate::kernels::QMat;
-use crate::kernels::simd::reduce4;
+use crate::kernels::simd::{reduce4, transpose16};
 use crate::quant::QBLOCK;
 use std::arch::x86_64::*;
 
@@ -676,19 +676,49 @@ pub(crate) unsafe fn gemm_rows_at<M: QMat + ?Sized>(
                 }
             }
         }
-        for g in 0..ng {
-            for ci in 0..(c1 - c0 - T * g).min(T) {
-                let yc = y.add((yc0 + T * g + ci) * n_out + r0);
-                for rg in 0..nrg {
-                    let a = acc.as_ptr().add((rg * ng + g) * R * T + ci);
-                    for i in 0..(r1 - r0 - R * rg).min(R) {
-                        *yc.add(R * rg + i) = *a.add(T * i);
-                    }
-                }
-            }
-        }
+        store_rows(&acc, y.add(yc0 * n_out + r0), n_out, r1 - r0, c1 - c0);
         tl.acc = acc;
     });
+}
+
+/// Convert the micro-kernel's [row group][token group][8 rows][16 tokens]
+/// to contiguous output rows. The scratch tiles include padding on both
+/// axes. Only valid cells of the requested output region may be written.
+#[target_feature(enable = "avx512f")]
+unsafe fn store_rows(acc: &[f32], y: *mut f32, n_out: usize, rows: usize, tokens: usize) {
+    let ng = tokens.div_ceil(T);
+    let nrg = rows.div_ceil(R);
+    debug_assert_eq!(acc.len(), nrg * ng * R * T);
+    for g in 0..ng {
+        let nt = (tokens - T * g).min(T);
+        if nt == 1 {
+            // A single token uses one lane per scratch vector.
+            let dst = y.add(g * T * n_out);
+            for rg in 0..nrg {
+                let a = acc.as_ptr().add((rg * ng + g) * R * T);
+                for i in 0..(rows - rg * R).min(R) {
+                    *dst.add(rg * R + i) = *a.add(i * T);
+                }
+            }
+            continue;
+        }
+        for rg in (0..nrg).step_by(2) {
+            let a = acc.as_ptr().add((rg * ng + g) * R * T);
+            // Transpose two groups together. For an unpaired final
+            // group, reuse the first eight rows as masked-off padding.
+            let b = if rg + 1 < nrg { a.add(ng * R * T) } else { a };
+            let mut tile = [_mm512_setzero_ps(); 16];
+            for i in 0..R {
+                tile[i] = _mm512_loadu_ps(a.add(i * T));
+                tile[i + R] = _mm512_loadu_ps(b.add(i * T));
+            }
+            let nr = (rows - rg * R).min(2 * R);
+            let mask = u16::MAX >> (2 * R - nr);
+            for (c, &v) in transpose16(tile).iter().take(nt).enumerate() {
+                _mm512_mask_storeu_ps(y.add((g * T + c) * n_out + rg * R), mask, v);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -701,6 +731,34 @@ mod tests {
         (0..t * n_in)
             .map(|i| (((i * 7919) % 2001) as f32 / 1000.0 - 1.0) * if i % 61 == 0 { 9.0 } else { 1.0 })
             .collect()
+    }
+
+    #[test]
+    fn stores_leave_other_rows_and_tokens_untouched() {
+        if !is_x86_feature_detected!("avx512f") {
+            return;
+        }
+        let (n_out, r0, yc0) = (41, 3, 7);
+        for rows in [1usize, 7, 8, 9, 15, 16, 17, 23, 24, 31, 32, 33] {
+            for tokens in [1usize, 3, 11, 16, 17, 32, 35] {
+                let ng = tokens.div_ceil(T);
+                let mut acc = vec![-1.0; rows.div_ceil(R) * ng * R * T];
+                let mut want = vec![-2.0; (yc0 + tokens + 1) * n_out];
+                let mut got = want.clone();
+                for c in 0..tokens {
+                    for r in 0..rows {
+                        let src = ((r / R * ng + c / T) * R + r % R) * T + c % T;
+                        let dst = (yc0 + c) * n_out + r0 + r;
+                        acc[src] = dst as f32;
+                        want[dst] = dst as f32;
+                    }
+                }
+                // SAFETY: checked AVX-512F. Both scratch and the
+                // non-aligned output window above cover the entire job.
+                unsafe { store_rows(&acc, got.as_mut_ptr().add(yc0 * n_out + r0), n_out, rows, tokens) };
+                assert_eq!(got, want, "rows={rows}, tokens={tokens}");
+            }
+        }
     }
 
     #[test]
