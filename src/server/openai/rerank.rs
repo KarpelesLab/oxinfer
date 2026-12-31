@@ -1,7 +1,7 @@
-//! Local Qwen3-Reranker requests. A language engine lease keeps the
-//! model resident. Documents share only their common token prefix.
+//! Document ranking. Cross-encoders score pairs in one language session.
+//! Embedding models score vectors and release each document after use.
 use super::*;
-use crate::rerank::RerankOptions;
+use crate::rerank::{EmbeddingRankOptions, RankWeights, RerankOptions};
 
 pub(in crate::server) fn run(api: &Api, body: &Value) -> ApiResult<Output> {
     let name = string(body, "model")?.ok_or_else(|| ApiError::bad("model is required").param("model"))?;
@@ -46,23 +46,56 @@ pub(in crate::server) fn run(api: &Api, body: &Value) -> ApiResult<Output> {
     }
     let echo = boolean(body, "return_documents")?.unwrap_or(false);
     let id = super::super::learn::resolve(api, name)?.0;
-    let lease = api.models.acquire_reranker(&id)?;
-    let mut engine = lease.engine(&[], None, None)?;
-    if !crate::rerank::is_reranker(&engine.info().path) {
-        return Err(ApiError::bad("use a Qwen3-Reranker checkpoint for this endpoint").param("model"));
-    }
-    let ranking = engine
-        .rerank_with(query, &documents, opts, |_, _| {
-            anyhow::ensure!(!super::super::activity::cancelled(), "reranking cancelled");
-            Ok(())
-        })
-        .map_err(|e| {
-            if super::super::activity::cancelled() {
-                super::super::activity::cancelled_error()
-            } else {
-                ApiError::bad(format!("{e:#}"))
+    let progress = |_: usize, _: usize| {
+        anyhow::ensure!(!super::super::activity::cancelled(), "reranking cancelled");
+        Ok(())
+    };
+    let ranking = if api.models.kind_of(&id)? == Kind::Embedding {
+        for k in ["instruction", "max_length"] {
+            if !body[k].is_null() {
+                return Err(ApiError::bad(format!("{k} is specific to cross-encoders")).param(k));
             }
-        })?;
+        }
+        let weights: RankWeights = if body["weights"].is_null() {
+            RankWeights::default()
+        } else if !body["weights"].is_object() {
+            return Err(ApiError::bad("weights must be an object").param("weights"));
+        } else {
+            serde_json::from_value(body["weights"].clone()).map_err(|e| ApiError::bad(format!("invalid weights: {e}")).param("weights"))?
+        };
+        weights.validate().map_err(|e| ApiError::bad(e.to_string()).param("weights"))?;
+        let dimensions = count(body, "dimensions")?;
+        let mut lease = api.models.acquire(&id, Kind::Embedding)?;
+        let default = lease.spec().option("prompt_name").map(str::to_owned);
+        let rank = EmbeddingRankOptions {
+            weights,
+            top_n: opts.top_n,
+            dimensions,
+            query_prompt_name: string(body, "query_prompt_name")?.or(default.as_deref()),
+            document_prompt_name: string(body, "document_prompt_name")?.or(default.as_deref()),
+        };
+        let Loaded::Embedding(m) = lease.model() else { unreachable!() };
+        m.emb.rerank_with(query, &documents, rank, progress)
+    } else {
+        for k in ["weights", "dimensions", "query_prompt_name", "document_prompt_name"] {
+            if !body[k].is_null() {
+                return Err(ApiError::bad(format!("{k} requires an embedding model")).param(k));
+            }
+        }
+        let lease = api.models.acquire_reranker(&id)?;
+        let mut engine = lease.engine(&[], None, None)?;
+        if !crate::rerank::is_reranker(&engine.info().path) {
+            return Err(ApiError::bad("use a Qwen3-Reranker or embedding checkpoint for this endpoint").param("model"));
+        }
+        engine.rerank_with(query, &documents, opts, progress)
+    }
+    .map_err(|e| {
+        if super::super::activity::cancelled() {
+            super::super::activity::cancelled_error()
+        } else {
+            ApiError::bad(format!("{e:#}"))
+        }
+    })?;
     let mut results = Vec::with_capacity(ranking.results.len());
     for hit in ranking.results {
         let mut item = json!(hit);

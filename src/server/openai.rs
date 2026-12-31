@@ -2685,6 +2685,8 @@ mod tests {
                 .all(|w| w[0]["relevance_score"].as_f64() >= w[1]["relevance_score"].as_f64())
         );
         for (key, bad) in [
+            ("weights", json!({"dense":1})),
+            ("query_prompt_name", json!("query")),
             ("documents", json!([])),
             ("documents", json!([{"title":"no text"}])),
             ("rank_fields", json!(["title", "text"])),
@@ -2773,6 +2775,7 @@ mod tests {
             let req = json!({"model":"m","input":["aba",[97],"aba",[97]],"dimensions":8,"encoding_format":fmt,"include":include});
             request(&api, "/v1/embeddings", req, 200)
         };
+        assert_eq!(api.models_local_json()[0]["capabilities"], json!(["embeddings", "rerank"]));
         let dense = embed(Value::Null, "float");
         assert_eq!(dense["usage"], json!({"prompt_tokens":8,"total_tokens":8}));
         assert_eq!(dense["data"][0].as_object().unwrap().len(), 3);
@@ -2801,6 +2804,38 @@ mod tests {
             crate::b64::decode(row["colbert"][0].as_str().unwrap()).unwrap(),
             [0.6f32, 0.8].into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>()
         );
+
+        // A constant ColBERT row contributes 1, and each shared ID
+        // contributes 2 x 2 to the lexical score, independent of repeats.
+        let mut rank = json!({"model":"m","query":"aba","documents":["xy",{"text":"ba","id":"original"},"ba","ax"],
+            "weights":{"sparse":1,"colbert":1},"return_documents":true,"top_n":3});
+        let result = request(&api, "/v2/rerank", rank.clone(), 200);
+        let hits = result["results"].as_array().unwrap();
+        assert_eq!(hits.len(), 3);
+        assert_eq!(result["usage"]["prompt_tokens"], 11);
+        assert_eq!(hits[0]["document"]["id"], "original");
+        for (row, (index, score)) in hits.iter().zip([(1, 4.5), (2, 4.5), (3, 2.5)]) {
+            assert_eq!(row["index"], index);
+            assert!((row["relevance_score"].as_f64().unwrap() - score).abs() < 1e-5);
+        }
+        rank["weights"] = Value::Null;
+        rank["documents"] = json!(["aba", "ab"]);
+        let dense_rank = request(&api, "/v1/rerank", rank.clone(), 200);
+        assert_eq!(dense_rank["results"][0]["index"], 0);
+        assert!((dense_rank["results"][0]["relevance_score"].as_f64().unwrap() - 1.).abs() < 1e-5);
+        for (key, v) in [
+            ("weights", json!({})),
+            ("weights", json!([1, 0, 0])),
+            ("weights", json!({"dense":-1})),
+            ("weights", json!({"unknown":1})),
+            ("weights", json!({"colbert":"1"})),
+            ("instruction", json!("Compare")),
+            ("max_length", json!(10)),
+        ] {
+            let mut bad = rank.clone();
+            bad[key] = v;
+            assert_eq!(request(&api, "/v1/rerank", bad, 400)["error"]["param"], key);
+        }
     }
 
     #[test]

@@ -79,9 +79,12 @@ pub(super) fn tools(_ctx: &Context<'_>) -> Vec<Value> {
     );
     inference(
         "rerank",
-        "Rank documents by relevance to a query. Returns scores and original indices.",
+        "Rank documents with a rerank model or text embedding model. Embeddings default to dense cosine. For BGE-M3 combine dense, sparse and colbert weights. Scores are model-specific. Higher is better.",
         json!({"query":text,"documents":{"type":"array","minItems":1,"maxItems":128,"items":{"type":["string","object"]}},
-               "instruction":text,"top_n":int,"max_length":int,"return_documents":flag}),
+               "instruction":text,"top_n":int,"max_length":int,"return_documents":flag,
+               "weights":{"type":"object","properties":{"dense":number,"sparse":number,"colbert":number},"additionalProperties":false,
+                 "description":"Embedding models only. Nonnegative relative weights. Omitted heads get zero weight. At least one must be positive."},
+               "dimensions":int,"query_prompt_name":text,"document_prompt_name":text}),
         &["query", "documents"],
     );
     inference(

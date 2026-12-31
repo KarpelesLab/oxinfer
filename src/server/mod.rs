@@ -2615,6 +2615,10 @@ impl Api {
                 {
                     m["world_mode"] = json!(mode);
                 }
+                if kind == Some(Kind::Embedding) {
+                    m["capabilities"] = json!(["embeddings", "rerank"]);
+                    return m;
+                }
                 if kind == Some(Kind::Rerank) {
                     m["capabilities"] = json!(["rerank"]);
                     return m;

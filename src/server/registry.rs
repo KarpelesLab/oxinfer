@@ -300,9 +300,12 @@ impl Entry {
                 local_path(&spec.source, cache_dir)
                     .map(|p| detect_path(&p, &spec.source))
                     .or_else(|| {
-                        crate::advisor::lookup(&spec.source)
-                            .is_some_and(|m| m.can(crate::advisor::Cap::Rerank))
-                            .then_some((Kind::Rerank, None))
+                        let m = crate::advisor::lookup(&spec.source)?;
+                        match m.kind {
+                            crate::advisor::Kind::Embedding => Some((Kind::Embedding, None)),
+                            crate::advisor::Kind::Chat if m.can(crate::advisor::Cap::Rerank) => Some((Kind::Rerank, None)),
+                            _ => None,
+                        }
                     })
                     // Told apart by their names (no config file to probe), as `detect` does.
                     .or_else(|| {

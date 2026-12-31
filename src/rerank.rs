@@ -1,9 +1,13 @@
-//! Qwen3-Reranker cross-encoders. The model evaluates the query and each
+//! Document ranking with [embedding models](crate::embed::Embedder::rerank) and
+//! Qwen3-Reranker cross-encoders. For Qwen3-Reranker, the model evaluates the query and each
 //! document together. The score is the probability of "yes" when the
 //! only two possible continuations are "yes" and "no".
 //!
 //! The input format and default instruction follow Qwen's
 //! [model card](https://huggingface.co/Qwen/Qwen3-Reranker-0.6B).
+
+mod embedding;
+pub use embedding::{EmbeddingRankOptions, RankWeights};
 
 use crate::engine::Engine;
 use crate::qwen::QwenModel;

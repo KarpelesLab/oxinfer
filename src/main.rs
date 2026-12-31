@@ -257,6 +257,7 @@ struct Args {
     embed: bool,
     rerank: Option<String>,
     rank_instruction: Option<String>,
+    rank_weights: Option<oxinfer::rerank::RankWeights>,
     top_n: Option<usize>,
     prompt_name: Option<String>,
     similarity: bool,
@@ -800,9 +801,10 @@ fn usage() -> ! {
          \x20                      tools/coreml_convert.py packages without recurrent state) | batch |\n\
          \x20                      pad (batch + padded last batch: fastest, not bit-exact) | single\n\
          \n\
-         retrieval (Qwen3-Reranker):\n\
+         retrieval (Qwen3-Reranker or embedding model):\n\
          \x20 --rerank QUERY       rank one document per stdin line, or one -p document, as JSON\n\
-         \x20 --rank-instruction S describe the retrieval task (default web search)\n\
+         \x20 --rank-instruction S Qwen3-Reranker task (default web search)\n\
+         \x20 --rank-weights D,S,C dense, sparse and ColBERT weights for embedding models (1,0,0)\n\
          \x20 --top-n N            number of ranked results to keep (default all)\n\
          embeddings (sentence-transformers models are detected; --embed forces it):\n\
          \x20 --embed              embed the prompt, or each stdin line: one JSON array per line\n\
@@ -1064,6 +1066,7 @@ fn parse_args() -> Result<Args> {
         embed: false,
         rerank: None,
         rank_instruction: None,
+        rank_weights: None,
         top_n: None,
         prompt_name: None,
         similarity: false,
@@ -1482,6 +1485,15 @@ fn parse_args() -> Result<Args> {
             "--embed" => a.embed = true,
             "--rerank" => a.rerank = Some(val()?),
             "--rank-instruction" => a.rank_instruction = Some(val()?),
+            "--rank-weights" => {
+                let values = val()?.split(',').map(|s| s.trim().parse::<f32>()).collect::<Result<Vec<_>, _>>()?;
+                let [dense, sparse, colbert] = values[..] else {
+                    bail!("--rank-weights takes three weights: dense,sparse,colbert")
+                };
+                let weights = oxinfer::rerank::RankWeights { dense, sparse, colbert };
+                weights.validate()?;
+                a.rank_weights = Some(weights);
+            }
             "--top-n" => a.top_n = Some(val()?.parse()?),
             "--prompt-name" => a.prompt_name = Some(val()?),
             "--similarity" => a.similarity = true,
@@ -2214,8 +2226,11 @@ fn cli() -> Result<()> {
     // explicit opt-out through dispatch so ordinary generation cannot turn it back on.
     let cache_off = matches!(args.prompt_cache.as_deref(), Some("" | "off" | "none" | "0"));
     let session = (args.prompt_cache.is_some() && !cache_off) || args.save_session.is_some() || args.load_session.is_some();
-    if args.rerank.is_none() && (args.top_n.is_some() || args.rank_instruction.is_some()) {
-        bail!("--top-n and --rank-instruction go with --rerank QUERY");
+    if args.rerank.is_none() && (args.top_n.is_some() || args.rank_instruction.is_some() || args.rank_weights.is_some()) {
+        bail!("--top-n, --rank-instruction and --rank-weights go with --rerank QUERY");
+    }
+    if args.rerank.is_some() && (args.sparse || args.colbert) {
+        bail!("--sparse and --colbert output vectors. Use --rank-weights D,S,C with --rerank");
     }
     if args.rerank.is_some() && (args.embed || args.similarity || args.decide.is_some() || args.decide_json.is_some()) {
         bail!("--rerank cannot be combined with embedding or decision mode");
@@ -2361,6 +2376,17 @@ fn cli() -> Result<()> {
     // (the default system prompt's, and the one a chat template writes itself), in every loop
     // below, those that render the conversation again at each turn included.
     let _date = oxinfer::clock::prompt_dated(oxinfer::clock::today());
+    if args.rerank.is_some() {
+        if oxinfer::embed::is_embedding_model(&args.model) {
+            if session || args.rank_instruction.is_some() || !mm_request(&args).is_empty() {
+                bail!("embedding reranking takes text and does not use sessions or --rank-instruction");
+            }
+            return run_embed(&args);
+        }
+        if args.rank_weights.is_some() {
+            bail!("--rank-weights requires an embedding model");
+        }
+    }
     if session || args.rerank.is_some() {
         return run_session(&args);
     }
@@ -2507,20 +2533,13 @@ fn run_session(args: &Args) -> Result<()> {
         e.calibrate(text)?;
     }
     if let Some(query) = &args.rerank {
-        let docs = if let Some(p) = &args.prompt {
-            vec![p.clone()]
-        } else {
-            std::io::stdin().lock().lines().collect::<std::io::Result<Vec<_>>>()?
-        };
+        let docs = rank_documents(args)?;
         let documents = docs.iter().map(String::as_str).collect::<Vec<_>>();
         let mut rank = oxinfer::rerank::RerankOptions::default();
         rank.instruction = args.rank_instruction.as_deref();
         rank.top_n = args.top_n;
         let r = e.rerank(query, &documents, rank)?;
-        println!(
-            "{}",
-            serde_json::json!({"results":r.results,"usage":{"prompt_tokens":r.prompt_tokens,"total_tokens":r.prompt_tokens}})
-        );
+        print_ranking(r);
         return Ok(());
     }
     let info = e.info().clone();
@@ -3773,6 +3792,21 @@ fn attachments(args: &Args) -> oxinfer::engine::Attachments {
     media
 }
 
+fn rank_documents(args: &Args) -> Result<Vec<String>> {
+    Ok(if let Some(p) = &args.prompt {
+        vec![p.clone()]
+    } else {
+        std::io::stdin().lock().lines().collect::<std::io::Result<_>>()?
+    })
+}
+
+fn print_ranking(r: oxinfer::rerank::Ranking) {
+    println!(
+        "{}",
+        serde_json::json!({"results":r.results,"usage":{"prompt_tokens":r.prompt_tokens,"total_tokens":r.prompt_tokens}})
+    );
+}
+
 /// Embeddings for the prompt or each stdin line.
 fn run_embed(args: &Args) -> Result<()> {
     let t0 = Instant::now();
@@ -3793,6 +3827,17 @@ fn run_embed(args: &Args) -> Result<()> {
         emb.prompts.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(", "),
         t0.elapsed().as_secs_f64()
     );
+    if let Some(query) = &args.rerank {
+        let docs = rank_documents(args)?;
+        let documents = docs.iter().map(String::as_str).collect::<Vec<_>>();
+        let mut rank = oxinfer::rerank::EmbeddingRankOptions::default();
+        rank.top_n = args.top_n;
+        rank.dimensions = args.dim;
+        rank.query_prompt_name = args.prompt_name.as_deref();
+        rank.weights = args.rank_weights.unwrap_or_default();
+        print_ranking(emb.rerank(query, &documents, rank)?);
+        return Ok(());
+    }
     if (args.sparse && !emb.has_sparse()) || (args.colbert && !emb.has_colbert()) {
         bail!("this model has no {} head", if args.sparse { "sparse" } else { "colbert" });
     }

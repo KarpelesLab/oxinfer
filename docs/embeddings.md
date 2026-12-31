@@ -133,6 +133,54 @@ available heads. Use `embed_with` to select them.
 Identical text or token sequences within one HTTP batch run once. Each occurrence
 counts toward usage and response limits. Results are local to the request.
 
+## Ranking documents
+
+Use an embedding checkpoint with `--rerank` to score one text per line.
+Dense cosine similarity is the default. With BGE-M3, you can also score
+keyword and token matches without sending token vectors back to the client.
+
+```sh
+printf '%s\n' 'Train fares to Osaka' 'Flight times to Berlin' |
+  oxinfer --model BAAI/bge-m3 --rerank 'rail ticket prices' --rank-weights 1,0.3,1 --top-n 1
+```
+
+With `oxinfer serve --model m3=BAAI/bge-m3`, send the following to
+`POST /v1/rerank` or the MCP tool `oxinfer_rerank`. In the web UI, open
+**Tools → Rerank**, choose an embedding model and set **Score weights**.
+
+```json
+{
+  "model": "m3",
+  "query": "rail ticket prices",
+  "documents": [{"text": "Train fares to Osaka", "id": 41}, "Flight times to Berlin"],
+  "weights": {"dense": 1, "sparse": 0.3, "colbert": 1},
+  "top_n": 1,
+  "return_documents": true
+}
+```
+
+`relevance_score` is the weighted mean of dense cosine similarity, the dot
+product of matching sparse token weights and ColBERT MaxSim. MaxSim takes
+the best document token dot product for each query token, then averages
+over query tokens. Higher scores are better. Scores may be negative or
+exceed one. The example weights are a starting point for tuning on your data.
+
+Omit `weights` for dense retrieval. Within an explicit object, omitted
+fields count as zero. Weights must be finite, nonnegative and include at
+least one positive value. A missing requested head is an error. The server
+processes one distinct document at a time, reuses duplicate scores, keeps
+ties in input order and counts the query once and every document for usage.
+It accepts 1 to 128 documents in the [usual rerank format](server.md#document-reranking).
+
+By default, the model's named `query` and `document` (or `passage`) prompts
+apply when available. Otherwise each uses the model default. Override them
+with `query_prompt_name` (CLI `--prompt-name`) and `document_prompt_name`.
+`dimensions` controls the dense vector. `instruction` and `max_length` apply
+only to cross-encoders.
+
+Rust callers can use `Embedder::rerank` with `EmbeddingRankOptions`, or
+`query.relevance(&document, weights)` to reuse precomputed embeddings.
+
 ## EmbeddingGemma 2
 
 [google/embeddinggemma-2](https://huggingface.co/google/embeddinggemma-2) (`model_type:
