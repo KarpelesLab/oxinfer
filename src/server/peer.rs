@@ -2609,7 +2609,7 @@ impl Peers {
         // What the members said a while ago is asked again first.
         self.freshen(api);
         // (`MODEL@PROFILE`, unless a machine lists that very name.)
-        let listed = |id: &str| api.models.find(id).is_ok() || list.iter().any(|p| p.model(id).is_some());
+        let listed = |id: &str| api.models.lookup(id).is_some() || list.iter().any(|p| p.model(id).is_some());
         let (model, profile) = match learn::base_model(&name) {
             base if base != name && !listed(&name) => (base.to_string(), Some(name[base.len() + 1..].to_string())),
             _ => (name.clone(), None),

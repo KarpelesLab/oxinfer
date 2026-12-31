@@ -1755,15 +1755,11 @@ impl Api {
     /// ([`ServerOptions::auto_models`]), one that is in this machine's cache or in the cache of
     /// a member that takes such requests.
     pub(crate) fn user_can_use(&self, req: &ApiRequest, id: &str) -> bool {
-        if let Some(m) = self.models.status().into_iter().find(|m| m.spec.id == id)
-            && (m.loaded || self.models.downloaded(&m.spec))
-        {
+        let local = self.models.locally_available(id);
+        if local == Some(true) || self.peers.has_downloaded(id) {
             return true;
         }
-        if self.peers.has_downloaded(id) {
-            return true;
-        }
-        self.models.find(id).is_err()
+        local.is_none()
             && self.may_admit(req)
             && registry::auto_name(id)
             && (ModelSpec::new(id).is_ok_and(|s| self.models.downloaded(&s)) || self.peers.has_cached(id))
@@ -2343,7 +2339,7 @@ impl Api {
         } else {
             &id
         };
-        if user && !(self.models.find(id).is_ok() || ModelSpec::new(id).is_ok_and(|s| self.models.downloaded(&s))) {
+        if user && !(self.models.lookup(id).is_some() || ModelSpec::new(id).is_ok_and(|s| self.models.downloaded(&s))) {
             return Ok(());
         }
         self.models.admit(id)

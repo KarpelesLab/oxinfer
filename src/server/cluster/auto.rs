@@ -515,7 +515,7 @@ pub(crate) fn split_for(api: &Arc<Api>, req: &ApiRequest, path: &str, here: bool
     let Some(name) = super::super::requested_model(req) else {
         return Ok(());
     };
-    let model = if api.models.find(&name).is_ok() {
+    let model = if api.models.lookup(&name).is_some() {
         name
     } else {
         learn::base_model(&name).to_string()

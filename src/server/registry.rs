@@ -394,11 +394,28 @@ pub(crate) struct EntryStatus {
     pub split: Option<String>,
 }
 
-pub(crate) struct Registry {
+struct Entries {
     /// Boxed, and never removed or replaced while the registry lives (a replaced model is only
     /// marked `retired`), so references to entries stay valid for as long as `&self`.
     #[allow(clippy::vec_box)] // the boxes are what keeps the entries' addresses stable
-    entries: Mutex<Vec<Box<Entry>>>,
+    all: Vec<Box<Entry>>,
+    /// Live entries only. Indices are stable even when the vector grows.
+    by_id: std::collections::HashMap<String, usize>,
+}
+
+impl Entries {
+    fn push(&mut self, entry: Box<Entry>) {
+        self.by_id.insert(entry.spec.id.clone(), self.all.len());
+        self.all.push(entry);
+    }
+
+    fn get(&self, id: &str) -> Option<&Entry> {
+        self.by_id.get(id).map(|&i| self.all[i].as_ref())
+    }
+}
+
+pub(crate) struct Registry {
+    entries: Mutex<Entries>,
     budget: Option<u64>,
     cache_dir: Option<PathBuf>,
     /// The server-wide prompt cache of chat models (a model's own `prompt_cache` overrides it).
@@ -600,7 +617,13 @@ fn server_key(k: &str) -> bool {
 
 impl Registry {
     pub fn new(specs: &[ModelSpec], budget: Option<u64>, cache_dir: Option<PathBuf>, log: bool) -> Self {
-        let entries = specs.iter().map(|s| Box::new(Entry::new(s, cache_dir.as_deref()))).collect();
+        let mut entries = Entries {
+            all: Vec::with_capacity(specs.len()),
+            by_id: std::collections::HashMap::with_capacity(specs.len()),
+        };
+        for spec in specs {
+            entries.push(Box::new(Entry::new(spec, cache_dir.as_deref())));
+        }
         Self {
             entries: Mutex::new(entries),
             budget,
@@ -707,7 +730,7 @@ impl Registry {
         let g = lock(&self.entries);
         // SAFETY: each entry is boxed (its address does not move when the vector grows) and is
         // never removed or replaced before the registry is dropped, which `&self` outlives.
-        g.iter().map(|b| unsafe { &*(&**b as *const Entry) }).collect()
+        g.all.iter().map(|b| unsafe { &*(&**b as *const Entry) }).collect()
     }
 
     /// The entries clients can use.
@@ -715,10 +738,19 @@ impl Registry {
         self.all().into_iter().filter(|e| !e.retired.load(Ordering::Relaxed)).collect()
     }
 
+    /// Resolve an ID without walking every model or building an error for a
+    /// normal miss (for example, a model served only by another cluster node).
+    pub fn lookup(&self, id: &str) -> Option<&Entry> {
+        let entries = lock(&self.entries);
+        let e = entries.get(id)?;
+        // SAFETY: as in all(), the box stays in entries.all for the lifetime
+        // of the registry. Replacement changes only the index and retired flag.
+        Some(unsafe { &*(e as *const Entry) })
+    }
+
     pub fn find(&self, id: &str) -> ApiResult<&Entry> {
-        let active = self.active();
-        active.iter().find(|e| e.spec.id == id).copied().ok_or_else(|| {
-            let known: Vec<&str> = active.iter().map(|e| e.spec.id.as_str()).collect();
+        self.lookup(id).ok_or_else(|| {
+            let known: Vec<&str> = self.active().into_iter().map(|e| e.spec.id.as_str()).collect();
             ApiError::new(404, format!("the model {id:?} does not exist (available: {})", known.join(", ")))
                 .param("model")
                 .code("model_not_found")
@@ -732,8 +764,7 @@ impl Registry {
         // Entry::new reads the model's configuration when it is on disk: before the lock.
         let fresh = Box::new(Entry::new(&spec, self.cache_dir.as_deref()));
         let mut entries = lock(&self.entries);
-        let old = entries.iter().find(|e| !e.retired.load(Ordering::Relaxed) && e.spec.id == spec.id);
-        if let Some(old) = old {
+        if let Some(old) = entries.get(&spec.id) {
             if old.spec == spec {
                 return Ok(false);
             }
@@ -756,7 +787,7 @@ impl Registry {
     /// the load are then those of the request's [`Registry::acquire_with`]. Ok without listing
     /// anything when `id` is not such a name (the request then fails as for any unknown model).
     pub fn admit(&self, id: &str) -> ApiResult<()> {
-        if self.find(id).is_ok() || !auto_name(id) {
+        if self.lookup(id).is_some() || !auto_name(id) {
             return Ok(());
         }
         let spec = ModelSpec::new(id).map_err(|e| ApiError::bad(format!("{e:#}")).param("model"))?;
@@ -855,6 +886,13 @@ impl Registry {
         let cache = self.cache_dir.as_deref();
         local_path(&spec.source, cache).is_some()
             || (!spec.source.contains(':') && crate::model_cache::folder_of(&spec.source, cache).is_some_and(|f| f.is_dir()))
+    }
+
+    /// For user-key routing, distinguish an unlisted model from a listed
+    /// one with missing files. Only the former can use automatic admission.
+    pub fn locally_available(&self, id: &str) -> Option<bool> {
+        let entry = self.lookup(id)?;
+        Some(entry.bytes.load(Ordering::Relaxed) > 0 || self.downloaded(&entry.spec))
     }
 
     /// Where the model's files are on this machine's disk.
@@ -989,14 +1027,14 @@ impl Registry {
 
     /// `f` on the loaded model when it is loaded and idle (never waits, never loads).
     pub fn peek<R>(&self, id: &str, f: impl FnOnce(&mut Loaded) -> R) -> Option<R> {
-        let e = self.find(id).ok()?;
+        let e = self.lookup(id)?;
         let mut g = e.slot.try_lock().ok()?;
         g.as_mut().map(f)
     }
 
     /// The model's files when they are on disk (a local path, or a repo in the cache).
     pub fn local_path(&self, id: &str) -> Option<PathBuf> {
-        let e = self.find(id).ok()?;
+        let e = self.lookup(id)?;
         local_path(&e.spec.source, self.cache_dir.as_deref())
     }
 
@@ -1238,7 +1276,7 @@ impl Registry {
     /// Why chat model `id` takes no images, as its engine said when it was loaded (None: it
     /// takes them, or it has not been loaded yet).
     pub fn no_images(&self, id: &str) -> Option<String> {
-        let e = self.find(id).ok()?;
+        let e = self.lookup(id)?;
         lock(&e.no_images).clone()
     }
 
@@ -2739,6 +2777,29 @@ mod tests {
             assert_eq!((e.status, e.code, e.param), (400, Some("model_quant_required"), Some("model")));
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn replacing_an_alias_keeps_existing_references_and_order() {
+        let specs = ["first", "second"].map(|id| ModelSpec::new(id).unwrap());
+        let r = Registry::new(&specs, None, None, false);
+        let first = r.find("first").unwrap();
+        assert!(!r.add(specs[0].clone()).unwrap());
+        assert!(std::ptr::eq(first, r.lookup("first").unwrap()));
+        let mut replacement = specs[0].clone();
+        replacement.source = "replacement".into();
+        let held = lock(&first.slot);
+        assert_eq!(r.add(replacement.clone()).unwrap_err().status, 409);
+        assert!(std::ptr::eq(first, r.lookup("first").unwrap()));
+        drop(held);
+        assert!(r.add(replacement.clone()).unwrap());
+        assert_eq!(first.spec, specs[0]);
+        assert_eq!(r.lookup("first").unwrap().spec, replacement);
+        assert!(r.lookup("missing").is_none());
+        assert_eq!(
+            r.active().iter().map(|e| e.spec.id.as_str()).collect::<Vec<_>>(),
+            ["second", "first"]
+        );
     }
 
     #[test]

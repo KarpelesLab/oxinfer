@@ -478,13 +478,13 @@ impl Learn {
 /// listed id is itself, whatever it holds.
 pub(crate) fn resolve(api: &Api, name: &str) -> ApiResult<(String, Option<String>)> {
     let plain = || Ok((name.to_string(), None));
-    if api.models.find(name).is_ok() {
+    if api.models.lookup(name).is_some() {
         return plain();
     }
     let Some((model, profile)) = name.rsplit_once(SEPARATOR) else {
         return plain();
     };
-    if model.is_empty() || api.models.find(model).is_err() {
+    if model.is_empty() || api.models.lookup(model).is_none() {
         return plain();
     }
     let bad = |status: u16, msg: String| Err(ApiError::new(status, msg).param("model"));
