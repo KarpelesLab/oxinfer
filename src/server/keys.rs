@@ -1322,61 +1322,59 @@ pub(crate) mod tests {
     #[test]
     fn direct_writes_race_the_servers_own() {
         const KEYS: usize = 40;
-        const WRITES: u64 = 400;
+        const WRITES_PER_KEY: usize = 10;
         let tmp = TempDir::new("race");
         let dir = tmp.0.join("keys");
         let server = Keys::open(Some(dir.clone())).unwrap();
         let (k0, r0) = server.add(Some("used"), Role::User).unwrap();
         let h0 = hash_of(&k0);
-        let done = std::sync::atomic::AtomicBool::new(false);
-        // (Set also when an assertion below fails: the writer then ends, and the test with it.)
-        struct Done<'a>(&'a std::sync::atomic::AtomicBool);
-        impl Drop for Done<'_> {
-            fn drop(&mut self) {
-                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
-            }
-        }
         let mut made = Vec::new();
         std::thread::scope(|s| {
-            let ended = Done(&done);
-            // The server: a later last use of its key, written at once, again and again.
-            let writer = s.spawn(|| {
-                let mut n = 0u64;
-                while n < WRITES || !done.load(std::sync::atomic::Ordering::SeqCst) {
-                    n += 1;
-                    {
-                        let mut st = lock(&server.st);
-                        st.keys.get_mut(&h0).unwrap().last_used = 1_000_000 + n;
-                        st.stale = Some(Instant::now());
+            // Race each command with ten forced flushes. An unbounded writer can
+            // reacquire the lock between every poll for the entire 30 s timeout
+            // on Windows. The rendezvous bounds each burst without serializing
+            // the writes. Dropping the sender also ends the writer on panic.
+            let (start, turns) = std::sync::mpsc::sync_channel::<usize>(0);
+            let server = &server;
+            s.spawn(move || {
+                for i in turns {
+                    for j in 1..=WRITES_PER_KEY {
+                        {
+                            let mut st = lock(&server.st);
+                            st.keys.get_mut(&h0).unwrap().last_used = 1_000_000 + (i * WRITES_PER_KEY + j) as u64;
+                            st.stale = Some(Instant::now());
+                        }
+                        server.flush(true);
                     }
-                    server.flush(true);
                 }
-                n
             });
             // The command: keys made one after the other, every other one revoked.
             for i in 0..KEYS {
+                start.send(i).unwrap();
                 let v = local_add(&dir, Some(&format!("k{i}")), Role::User).unwrap();
                 if i % 2 == 0 {
                     local_revoke(&dir, &format!("k{i}")).unwrap();
                 }
                 made.push(v["key"].as_str().unwrap().to_string());
             }
-            drop(ended);
-            let n = writer.join().unwrap();
-            // The file: every key, every revocation, the server's last write of the last use.
-            let list = local_list(&dir).unwrap();
-            let rows = list["data"].as_array().unwrap();
-            assert_eq!(rows.len(), KEYS + 1, "{list}");
-            for i in 0..KEYS {
-                let row = rows
-                    .iter()
-                    .find(|k| k["name"] == format!("k{i}").as_str())
-                    .unwrap_or_else(|| panic!("k{i} is lost: {list}"));
-                assert_eq!(row["revoked"].is_null(), i % 2 == 1, "k{i}: {row}");
-            }
-            let used = rows.iter().find(|k| k["id"] == r0["id"]).unwrap();
-            assert_eq!(used["last_used"].as_u64(), Some(1_000_000 + n), "{used}");
         });
+        // The file: every key, every revocation, the server's last write of the last use.
+        let list = local_list(&dir).unwrap();
+        let rows = list["data"].as_array().unwrap();
+        assert_eq!(rows.len(), KEYS + 1, "{list}");
+        for i in 0..KEYS {
+            let row = rows
+                .iter()
+                .find(|k| k["name"] == format!("k{i}").as_str())
+                .unwrap_or_else(|| panic!("k{i} is lost: {list}"));
+            assert_eq!(row["revoked"].is_null(), i % 2 == 1, "k{i}: {row}");
+        }
+        let used = rows.iter().find(|k| k["id"] == r0["id"]).unwrap();
+        assert_eq!(
+            used["last_used"].as_u64(),
+            Some(1_000_000 + (KEYS * WRITES_PER_KEY) as u64),
+            "{used}"
+        );
         // The server: the same, without having been told anything but through the file.
         server.reload();
         for (i, k) in made.iter().enumerate() {
