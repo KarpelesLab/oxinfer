@@ -43,6 +43,7 @@ img = client.images.generate(model="sd", prompt="a lighthouse at dusk", size="51
 
 | Endpoint | Models | Notes |
 |---|---|---|
+| `POST /mcp` (also `/v1/mcp`) | all | [Model Context Protocol](mcp.md) over Streamable HTTP, with model discovery, inference tools and administrator controls |
 | `GET /metrics` | admin | [Prometheus metrics](#prometheus-metrics) from this server, including batching and expert caches |
 | `GET /health` (also `/v1/health`, no key needed) | | `{"status": "ok", "degraded", "warnings"}`: `degraded` is true when the process runs slower than its hardware allows, and `warnings` says why (the GPU's matrix-unit kernels failed to compile, so everything runs on the slower kernels; a kernel's pipeline failed; the GPU backend failed to start and the CPU took over). The same pair is in `GET /api/web/activity`, each warning is printed to the server log as a `[WARNING: ...]` line when it happens, `gpu::warnings()` returns them in the library and `oxi_warnings()` in C |
 | `GET /v1/models`, `/v1/models/{id}` | all | the whitelist, with `kind` and `loaded`; a chat model, once loaded, also has `capabilities` (`["completion", "vision"]` when it takes images, else `["completion"]`) and `modalities` (`{"input": ["text", "image"], "output": ["text"]}`) |

@@ -87,7 +87,7 @@ before that.
 | **Speak** | text to speech (the speech models, and LFM3-Omni's) with a voice picker filled from [`/v1/audio/voices`](server.md#spoken-replies-lfm3-omni-haru) (the model is loaded to list them; ZONOS3's with their language, a text field for pretrained Orpheus checkpoints, which take any name), temperature, top-p, repetition penalty and seed; each clip with a player and a *Download WAV* link |
 | **Voice chat** | the models that answer in speech (LFM3-Omni, Haru): a recording from the microphone or an audio file (made into a 24 kHz WAV in the page), and for LFM3-Omni a typed question too; the system prompt (Haru: its character card), Haru's voice reference clip and longest answer, the seed; each turn with your recording, the model's transcript, a player and *Download WAV* (`/v1/chat/completions` with `modalities: ["text", "audio"]`) |
 | **Video** | MiniMax-H3 video jobs (`/v1/videos`): the prompt, seconds, size, steps, seed, first and last frames, references (Ref2VA); the job's progress (its stage, *Step N of M*, the time so far) followed as server-sent events, *Cancel*; the jobs of the server listed (they run on without the page: leave and come back); the file format (MP4: H.264 + AAC, the default; WebM: VP9 + Opus; AVI: Motion JPEG + PCM); a finished video played in a `<video>` element with its soundtrack, *Download MP4* (or WebM / AVI) and *Download WAV*, *Delete* |
-| **Connect apps** | copy-paste configuration for other programs, with this server's address, API key (hidden until shown) and chat model ids: an `opencode.json` provider block (`@ai-sdk/openai-compatible`), Claude Code's environment (it speaks Anthropic's API, which the server answers at [`/v1/messages`](server.md#anthropic-messages-api)), curl for both APIs, `OPENAI_BASE_URL` / `OPENAI_API_KEY`, the `openai` Python and JavaScript SDKs, Aider, and notes for Continue, Open WebUI and other OpenAI-compatible clients; a copy button on each; a warning when the server listens on loopback only (other machines cannot reach it) |
+| **Connect apps** | [Model and MCP setup commands](#connecting-other-programs), local MCP installation and removal, and copy-paste configuration for other programs, with this server's address, API key (hidden until shown) and chat model ids: an `opencode.json` provider block (`@ai-sdk/openai-compatible`), Claude Code's environment (it speaks Anthropic's API, which the server answers at [`/v1/messages`](server.md#anthropic-messages-api)), curl for both APIs, `OPENAI_BASE_URL` / `OPENAI_API_KEY`, the `openai` Python and JavaScript SDKs, Aider, and notes for Continue, Open WebUI and other OpenAI-compatible clients; a copy button on each; a warning when the server listens on loopback only (other machines cannot reach it) |
 | **Embed** | a query against texts, one per line, ranked by cosine similarity, with the prompt name and Matryoshka dimensions |
 | **Rerank** | [Qwen3-Reranker](server.md#document-reranking) scores up to 128 passages for a query, one per line, with an optional task instruction and result limit |
 | **Status** | what the server is doing, refreshed every second while shown (`GET /api/web/activity`): the requests running (id, kind, model, what it does: waiting for the model, loading, reading the prompt with its progress, generating, *Step N of M*; time, tokens, tokens per second, the client) and those waiting for their model, each with *Cancel*; the running video jobs; the loaded models (state, device, memory and GPU memory, how they stream from disk: resident weights, the experts cached and their hit rate, predicted experts used, storage reads and waits, the page-cache budget, decode batch sizes and shared prompt restores; when they were loaded) with *Unload* (*Stop and unload* when a request uses one: its requests are cancelled first, after a confirmation) and *Free cache* for a streamed model's cached experts; the server (version, uptime, address, requests served and cancelled), this process (CPU use, memory, peak, GPU memory allocated) and the machine (memory, free memory, memory pressure), the models' memory against the budget; the prompt cache per directory and model (snapshots, tokens, size, last use) with *Clear* per model and *Clear all*; the last 20 requests finished with how they ended |
@@ -136,10 +136,30 @@ other clients can use, and the memory budget unloads the least recently used idl
 
 ### Connecting other programs
 
-The snippets use the address the page was opened at (`http://127.0.0.1:8080/v1` by default) and
-the model ids of the server's list (Models in use): clients can only name those, and one that is
-not loaded loads on its first request, which waits for it (a downloaded model that is not in the
-list must be loaded once from the GUI, or given with `--model`).
+Open **Tools → Connect apps** or use **Connect apps** beside a chat model in
+**Models**. Choose an app, then choose **MCP tools** to give the app access to
+[oxinfer's tools](mcp.md) or **Chat model** to use a particular model for chat.
+
+**Copy command** puts a POSIX shell command on the clipboard. Run it on the
+computer where you use the app. Check that the address you opened in your
+browser works from that computer. When the server requires authentication,
+export `OXINFER_API_KEY` in the client's shell. The command uses a reference
+to that variable even if you reveal the key in the configuration examples.
+
+- OpenCode, Claude Code and Codex use their own CLI to register the MCP URL.
+- For a chat model, Claude Code and Codex start one session. OpenCode can
+  also save the provider for future sessions. This uses Python 3 to back up
+  and merge JSON, preserving your other providers, models and default.
+  Conflicting entries and JSONC files containing comments or trailing commas
+  are left untouched. Clear **Save in OpenCode** for a single session.
+- Direct local administrators can also add or remove MCP for OpenCode,
+  Claude Code, Cursor and Gemini CLI on the server machine. This writes
+  the loopback URL to the server user's settings and gives the app **local
+  administrator access**. To limit the app to a user key, follow the
+  [keyed setup instructions](mcp.md#add-the-server-to-your-client).
+
+The other examples use the same server address and selected chat model ID.
+The first request can take longer if the model needs to load.
 
 - **opencode**: `opencode.json` at a project's root, or merged into
   `~/.config/opencode/opencode.json`:
@@ -203,10 +223,10 @@ this member uses its own. The page warns when it is not on HTTPS and not on this
 since the token typed there crosses the network unencrypted. The fields are disabled on a
 read-only server, and the section is absent on a server of a release without the setting.
 
-With a user key the page shows the views that run models (Chat, Image, Transcribe, Speak, Voice
-chat, Video, Embed, Rerank) with the models that key can use, and none of Models, Connect apps,
-Status, Cluster and API keys; the model pickers have no *Load now*, *Unload* or catalog link. The
-server refuses the rest whatever the page shows. The form that asks for a key takes either kind.
+User keys can access Connect apps and the inference views for available
+models. The server restricts model and client configuration changes to
+administrators. The user interface hides the catalog, load and unload
+controls, server status, cluster management and API key management.
 
 Checked in headless Chrome against a server on this machine (in a cluster of two): the Keys
 view as an admin at 1500 and at 420 pixels wide; through the page's own controls (driven over
@@ -431,6 +451,7 @@ version, the models it can use and their load state, and is refused everything e
 | `GET /api/web/prompt-cache` | the prompt caches (`--prompt-cache`, and the models' own `prompt_cache` options): `{dirs, entries, bytes, cap}`, per directory `path`, `exists`, `entries`, `bytes`, `models`: per fingerprint `fingerprint`, `model_type`, `ids` (the listed models loaded with it since the start), `entries`, `bytes`, `tokens`, `last_used` |
 | `POST /api/web/prompt-cache/clear` | removes snapshots: `{"model": ID}` (a model loaded since the start; 409 otherwise, as its snapshots cannot be told apart), `{"fingerprint": F}`, or `{}` for all of them; `"dir"` (one of the prompt-cache directories, else 400) limits it to that directory. Only `*.oxsnap` files directly in those directories are touched. Loaded idle models forget them too (a model busy meanwhile notices on its next restore). Answers `{removed, bytes}` |
 | `POST /api/web/caches/free` | `{"model": ID}` or `{}` (all): the models streamed from disk let go of the experts their part cache keeps between uses (dropped from the page cache in the background; read from storage again when next needed). Answers `{freed}` bytes |
+| `GET /api/web/mcp`, `POST /api/web/mcp` | Inspect, add or remove local MCP settings. Requires a direct loopback administrator. POST accepts `{"client":"opencode","action":"install"}` or action `remove`. Clients are `opencode`, `claude`, `cursor` and `gemini`. |
 | `GET /api/web/opencode`, `POST /api/web/opencode/add`, `POST /api/web/opencode/remove`, `POST /api/web/opencode/plugin` | opencode's configuration and the chat models' entries in it: see [docs/server.md](server.md#opencode); only for requests from this machine |
 | `GET /api/web/update` | `{enabled, state, current, latest, newer, url, checked, checking, error, can_update, why_not, command, job, auto}`: `state` is `checking`, `available`, `up_to_date`, `error`, `unknown`, `disabled` (`--no-update-check`) or `unsupported` (a build without the `update` feature); `url` the release notes; `checked` the Unix time of the answer; `can_update` whether `POST` would install it, else `why_not` and `command` (`oxinfer --update`); `job` the update started from the GUI (or by the server itself), if any; `auto` the update the server makes by itself (see [Updates](#updates)) |
 | `POST /api/web/update` | installs the latest release and restarts into it (see [Updates](#updates)); answers the job: `state` (`checking`, `downloading`, `restarting`, `updated`: installed, restart by hand; `up_to_date`, `error`), `version`, `file`, `size`, `message`, `error`, `started`. 403 when read-only (`read_only`) or turned off (`update_check_off`), 409 while busy (`busy`) or when this process cannot replace itself (`cannot_update`); a job already running (or done, waiting for a restart) is returned as it is |

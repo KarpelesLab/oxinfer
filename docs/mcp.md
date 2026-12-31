@@ -1,0 +1,234 @@
+# Connect an agent to oxinfer over MCP
+
+`oxinfer serve` and `oxinfer web` expose a Model Context Protocol server at
+`/mcp` on the [usual HTTP or HTTPS listener](server.md). An agent can find
+a model, run inference and return the result to its client. An administrator
+can also compare the hardware across a cluster, download weights and load
+models. The agent's own model can stay with its current provider.
+
+## Try it on this machine
+
+Start a server with a small chat model. This downloads the weights on startup
+so a user key can run the model immediately.
+
+```sh
+oxinfer serve --listen 127.0.0.1:8080 --download \
+  --model qwen=Qwen/Qwen3.5-0.8B,quant=q8
+```
+
+In a second terminal, create a [user key](server.md#api-keys) once. The command
+prints the key on standard output. Keep it in a secret store for future sessions.
+The first stored key also makes keys mandatory for network clients.
+
+```sh
+OXINFER_API_KEY="$(oxinfer keys add --name mcp-agent --role user --server 127.0.0.1:8080)"
+export OXINFER_API_KEY
+export OXINFER_MCP_URL=http://127.0.0.1:8080/mcp
+```
+
+Use a key even on loopback to limit the agent's permissions. A direct local
+connection without a key normally has **administrator access**. For a remote
+server, use its reachable [HTTPS address](server.md#https) ending in `/mcp`
+and a key issued there. Check the listener's actual port when using automatic
+port selection.
+
+### Add the server to your client
+
+An administrator connected directly over loopback can use **Connect apps**
+in the web GUI to install or remove an MCP entry for OpenCode, Claude Code,
+Cursor or Gemini CLI on the server machine. **This shortcut gives the client
+local administrator access.** It writes a keyless loopback URL in the
+server user's client settings. A conflicting entry is left alone.
+
+For a client on another machine, **Connect apps** offers separate commands
+for model providers and MCP tools. Copy the command and run it where the
+client runs.
+
+To configure manually, choose one command below. Keep the single quotes
+around the header so the client saves the variable reference. Start the
+client with `OXINFER_API_KEY` exported each time.
+
+```sh
+opencode mcp add oxinfer --url "$OXINFER_MCP_URL" \
+  --header 'Authorization=Bearer {env:OXINFER_API_KEY}'
+
+claude mcp add --scope user --transport http oxinfer "$OXINFER_MCP_URL" \
+  --header 'Authorization: Bearer ${OXINFER_API_KEY}'
+
+codex mcp add oxinfer --url "$OXINFER_MCP_URL" \
+  --bearer-token-env-var OXINFER_API_KEY
+```
+
+Check the registration with `opencode mcp list`, `claude mcp list` or
+`codex mcp list`. For client-specific settings see the
+[OpenCode](https://opencode.ai/docs/mcp-servers/),
+[Claude Code](https://code.claude.com/docs/en/mcp) and
+[Codex](https://developers.openai.com/codex/cli/reference/) guides.
+A useful first request is “Use oxinfer to check your permissions, list the
+available chat models and ask qwen to explain why the sky is blue.”
+
+### Check the endpoint with curl
+
+The following shell function sends one JSON-RPC request at a time. Run it
+in the terminal containing both variables. The first two calls list the
+available tools and read the built-in instructions for the current role.
+
+```sh
+oxinfer_mcp_request() {
+  test -n "$OXINFER_API_KEY" || return 1
+  printf 'Authorization: Bearer %s\n' "$OXINFER_API_KEY" |
+    curl --silent --show-error --fail-with-body "$OXINFER_MCP_URL" \
+      -H @- -H 'Content-Type: application/json' \
+      -H 'Accept: application/json, text/event-stream' \
+      -H 'MCP-Protocol-Version: 2025-11-25' \
+      --data-binary "$1" --write-out '\n'
+}
+
+oxinfer_mcp_request '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+oxinfer_mcp_request '{"jsonrpc":"2.0","id":2,"method":"resources/read",
+  "params":{"uri":"oxinfer://guide"}}'
+oxinfer_mcp_request '{"jsonrpc":"2.0","id":3,"method":"tools/call",
+  "params":{"name":"oxinfer_system","arguments":{}}}'
+oxinfer_mcp_request '{"jsonrpc":"2.0","id":4,"method":"tools/call",
+  "params":{"name":"oxinfer_models","arguments":{"kind":"chat","usable":true}}}'
+oxinfer_mcp_request '{"jsonrpc":"2.0","id":5,"method":"tools/call",
+  "params":{"name":"oxinfer_chat","arguments":{"model":"qwen",
+    "prompt":"Why is the sky blue?","max_tokens":128}}}'
+```
+
+For the last call, read `result.structuredContent.choices[0].message.content`.
+Check both the JSON-RPC `error` and `result.isError` before using a result.
+
+## Discover models and permissions
+
+Read `oxinfer://guide` with `resources/read` for a short workflow. Use
+`tools/list` for the exact input schemas visible with your credentials.
+`oxinfer_system` takes no arguments and returns `role`, `admin`, `catalog`
+and `downloaded_only`. The server checks access on every request.
+
+| Access | What the agent sees |
+|---|---|
+| User key | Inference on models already downloaded where the request can run. The model and member lists use the same restrictions as `/v1/models` and `/v1/cluster/models`. No profiles, hardware details, catalog or management tools. |
+| Administrator | Full discovery, inference and model management. `oxinfer_system` includes the local machine, memory budget, disk space, accelerators and cluster member resources. |
+| Anonymous, when enabled | Publicly served models and inference, plus static catalog descriptions. Hardware, cache state and management tools are hidden. |
+
+Use **`oxinfer_models`** for inference IDs. Pass an exact `model`, a
+case-insensitive `query`, a `kind` or a `loaded` flag. Administrators and
+users can also filter by `usable`, `downloaded` and `cached`.
+
+- `listed` means configured. `usable` includes routable models that the
+  server can admit [on request](server.md#models-on-request). A configured
+  model can still need a download.
+- `cached` refers to files on this machine. `downloaded` includes files on
+  a peer or cluster member. The loader checks completeness. `loaded` means
+  resident, so prefer a suitable loaded model when latency matters.
+- Match `loaded_on`, `loading_on` and `cached_on` IDs to `cluster.members`.
+  Send requests to the same endpoint and let the server route them. For
+  local chat models, administrators can check `local.capabilities` after a
+  load for vision, thinking, tools and context length.
+
+Use **`oxinfer_catalog`** to search curated checkpoints by `model`, `query`,
+`kind`, `capability` or `max_download_gb`. Administrators also have `cached`,
+`fits` and `runs_on` filters. For example, the following arguments find
+checkpoints with image input and an estimated GPU variant.
+
+```json
+{"query":"qwen","capability":"image-input","runs_on":"gpu","limit":5}
+```
+
+Inspect `note`, `servable`, `download_gb` and `variants`. A variant's
+`runs_on` is `gpu`, `cpu`, `memory`, `streamed`, `over-budget` or
+`catalog-only`. `fits` means the advisor estimates that at least one variant
+fits in memory. Allow for context, working buffers and concurrent workloads.
+A GGUF suffix such as `:Q4_K_M` selects specific files. Quantizing a
+safetensors checkpoint at load time can reduce RAM while leaving the download
+size unchanged. `repository_bytes` includes other files in the same repository.
+
+Both lists return `models`, `total`, `offset` and `next_offset`. Pass the
+same filters and set `offset` to `next_offset` until it is null. The default
+limit is 10 and the maximum is 50. A catalog match alone says nothing about
+availability. Pass the exact `id` from `oxinfer_models` to the inference tool.
+
+## Run inference
+
+These tools require `model` and use the corresponding [server API](server.md).
+Pass extra native request fields in `params`, each field only once. Omit
+streaming options. Each call returns a complete result. Function calls
+emitted by a chat model are for the caller to handle.
+
+| Tool | Main arguments |
+|---|---|
+| `oxinfer_chat` | `prompt` or OpenAI `messages`, optional `system`, `tools`, `tool_choice`, `response_format` |
+| `oxinfer_complete` | `prompt`, optional infill `suffix` |
+| `oxinfer_responses`, `oxinfer_messages` | OpenAI `input` or Anthropic `messages`, respectively |
+| `oxinfer_count_tokens` | `input` for Responses or `messages` for Anthropic |
+| `oxinfer_tokenize`, `oxinfer_detokenize` | Encode `prompt` or `messages`, decode `tokens` |
+| `oxinfer_embeddings`, `oxinfer_rerank` | Embed `input` or rank `documents` against a `query` |
+| `oxinfer_systemone`, `oxinfer_perturbations` | Clef-2 `state` and `questions`, or CellGemma `decoder` and perturbation fields |
+| `oxinfer_generate_image`, `oxinfer_edit_image` | `prompt`, optional `size`, `steps`, `seed`. Edits require `image` and can take a `mask` |
+| `oxinfer_transcribe`, `oxinfer_translate` | `file` or array of files, optional `language` and `response_format` |
+| `oxinfer_voices`, `oxinfer_speech` | List voices with `model` alone. Synthesize `input` with an optional `voice` as WAV |
+| `oxinfer_isolate_audio`, `oxinfer_depth`, `oxinfer_ocr` | `file`. For video depth set `kind` to `video` |
+| `oxinfer_generate_video` | `prompt`, optional `first_frame`, `last_frame` or `references`. Keep the returned job ID |
+
+For uploads, send base64 bytes or a `data:` URL. Use image URL parts in chat
+messages for vision. JSON objects appear in `structuredContent` and text
+in `content`. Images and audio use native MCP content blocks. A
+`content_index` in metadata points to the corresponding block. Video and
+other binary results use an embedded resource with a base64 `blob`.
+
+For video, call `oxinfer_video_jobs` with `action` set to `list`, `get` or
+`content`. The latter two take `id`. Retrieve completed content with
+`variant` set to `video`, `audio` or `thumbnail` where available.
+`oxinfer_cancel_video` and `oxinfer_delete_video` each take `id`.
+With [response storage](server.md#stored-responses) enabled, use
+`oxinfer_stored_response` with `id` and `action` of `get` or `input_items`.
+`oxinfer_delete_response` deletes a stored response by ID.
+
+## Manage models as an administrator
+
+Confirm permission before starting downloads, loading models or interrupting
+work. Use a member ID, name or `"self"` for the receiving server.
+
+1. Call `oxinfer_download_plan` with `model` to check local disk needs. This
+   can read hub metadata. `total`, `cached_bytes`, `missing` and `free` are
+   bytes. If `unknown_sizes` is nonzero, totals are lower bounds.
+2. Call `oxinfer_model_place` with the same `model` to compare [cluster
+   placement](cluster.md). Optional fields include `id`, `options`, `total`
+   and `purpose` (`load` or `request`).
+3. Start with `oxinfer_download_start` and `model`. Omit `member` for
+   automatic placement. Pass the returned `job.id` as `id` and `member.id`
+   as `member` to `oxinfer_download_status` or `oxinfer_download_cancel`.
+4. Call `oxinfer_model_load` to register and load in the background. It may
+   fetch files or evict idle models. For example, use
+   `{"model":"Qwen/Qwen3.5-0.8B","id":"qwen","options":{"quant":"q8"},"member":"self"}`.
+   Recheck `oxinfer_models` for the alias and load state.
+5. To free memory, call `oxinfer_model_unload` with `id` and `member`.
+   **Omitting the member targets the whole cluster.** The listing and
+   downloaded weights remain available.
+
+## HTTP protocol
+
+Send one JSON-RPC 2.0 object per `POST /mcp` or `POST /v1/mcp`, with
+`Content-Type: application/json` and a string or integer request ID. The
+Streamable HTTP endpoint is stateless. It supports JSON replies, `ping`,
+tools and resources. An accepted notification returns HTTP 202. A GET
+returns 405. The API works with the web UI disabled.
+
+- For `2025-11-25`, `2025-06-18` or `2025-03-26`, clients can negotiate
+  with `initialize` followed by `notifications/initialized`. The curl
+  examples above send the version directly.
+- For `2026-07-28`, use `server/discover`. Set both `MCP-Protocol-Version`
+  and `params._meta["io.modelcontextprotocol/protocolVersion"]` to
+  `2026-07-28`. Send `Mcp-Method` matching the JSON-RPC method and
+  `Mcp-Name` matching the tool name for `tools/call` or the resource URI
+  for `resources/read`. Include the client identity and an object for
+  `params._meta["io.modelcontextprotocol/clientCapabilities"]` (use `{}`
+  for a client with no additional capabilities).
+
+Send `Authorization: Bearer KEY` with each authenticated request. HTTP 401
+indicates a missing or rejected credential. For 403 check the listener's
+Host and Origin rules. A browser Origin must match the host or the explicit
+allowed origin. When proxying locally, review
+[local administrator access](server.md#from-the-machine-itself) and
+`--no-local-admin`.

@@ -38,7 +38,7 @@ const auto = params.get('auto') === '1';
 const WASM_MODES = ['chat', 'image'];
 const NATIVE_MODES = ALL_MODES;
 // What a user key may do (the server refuses it the rest): the models that are downloaded.
-const USER_MODES = NATIVE_MODES.filter((m) => ['chat', 'image', 'transcribe', 'speak', 'voice', 'video', 'embed', 'rerank'].includes(m));
+const USER_MODES = NATIVE_MODES.filter((m) => ['chat', 'image', 'transcribe', 'speak', 'voice', 'video', 'embed', 'rerank', 'connect'].includes(m));
 const mode = ref(params.get('mode') || 'chat');
 // null while the backend is being detected.
 const backend = ref(null);
@@ -46,8 +46,10 @@ const native = computed(() => backend.value?.native === true);
 const userKey = computed(() => native.value && store.status?.role === 'user');
 const modes = computed(() => (!native.value ? WASM_MODES : userKey.value ? USER_MODES : NATIVE_MODES));
 
-function setMode(m) {
+const connectId = ref('');
+function setMode(m, id = '') {
   if (!modes.value.includes(m)) return;
+  connectId.value = m === 'connect' ? id : '';
   mode.value = m;
   const u = new URL(location.href);
   u.searchParams.set('mode', m);
@@ -274,7 +276,7 @@ onMounted(async () => {
       <a class="repo" :href="REPO">Source on GitHub</a>
     </NavBar>
   </header>
-  <UpdateBanner v-if="native && store.api && !store.needKey && !userKey" />
+  <UpdateBanner v-if="native && store.api && store.status && !store.needKey && !userKey" />
 
   <main v-if="!backend" class="layout single" aria-busy="true"><p class="empty pad">Starting…</p></main>
 
@@ -290,7 +292,7 @@ onMounted(async () => {
     </main>
     <template v-else>
       <p v-if="store.error" class="banner error" role="alert">{{ store.error }}</p>
-      <ModelsView v-if="mode === 'models'" @use="setMode" />
+      <ModelsView v-if="mode === 'models'" @use="setMode" @connect="setMode('connect', $event)" />
       <ChatView
         v-else-if="mode === 'chat'"
         :session="httpSession"
@@ -319,7 +321,7 @@ onMounted(async () => {
       <VoiceView v-else-if="mode === 'voice'" @manage="setMode('models')" />
       <VideoView v-else-if="mode === 'video'" @manage="setMode('models')" />
       <EmbedView v-else-if="mode === 'embed' || mode === 'rerank'" :key="mode" :rerank="mode === 'rerank'" @manage="setMode('models')" />
-      <ConnectView v-else-if="mode === 'connect'" @manage="setMode('models')" />
+      <ConnectView v-else-if="mode === 'connect' && store.status" :initial-model="connectId" @manage="setMode('models')" />
       <StatusView v-else-if="mode === 'status'" />
       <ClusterView v-else-if="mode === 'cluster'" />
       <KeysView v-else-if="mode === 'keys'" />

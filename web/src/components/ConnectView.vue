@@ -1,9 +1,12 @@
 <script setup>
 // Connecting other programs to this server: coding agents (opencode, Claude Code) and any
 // OpenAI-compatible client, with the server's address, API key and model ids filled in.
-import { computed, onMounted, ref, watch } from 'vue';
-import { store, opencode as oc, refreshOpencode } from '../lib/native.js';
+import { computed, ref, watch } from 'vue';
+import { store, modelsOf, opencode as oc, refreshOpencode } from '../lib/native.js';
+import { quote } from '../lib/connect.js';
+import ClientSetup from './ClientSetup.vue';
 
+const props = defineProps({ initialModel: String });
 const emit = defineEmits(['manage']);
 
 const origin = location.origin;
@@ -13,27 +16,28 @@ const reveal = ref(false);
 const copied = ref('');
 
 const key = computed(() => store.api?.key || '');
-const needsKey = computed(() => !!store.status?.auth_required);
+const user = computed(() => store.status?.role === 'user');
+const needsKey = computed(() => user.value || !!store.status?.auth_required);
 const shownKey = computed(() => (needsKey.value ? (reveal.value ? key.value || 'YOUR_API_KEY' : '••••••••') : ''));
 // What goes into the snippets: the real key only when shown.
 const keyIn = computed(() => (needsKey.value ? (reveal.value && key.value ? key.value : 'YOUR_API_KEY') : 'oxinfer'));
-const models = computed(() => (store.status?.models || []).filter((m) => m.kind === 'chat' || !m.kind));
-const chosen = ref('');
-const model = computed(() => chosen.value || models.value.find((m) => m.loaded)?.id || models.value[0]?.id || 'MODEL_ID');
+const models = computed(() => modelsOf('chat'));
+const chosen = ref(props.initialModel || '');
+const model = computed(() => models.value.find((m) => m.id === chosen.value)?.id || models.value.find((m) => m.loaded)?.id || models.value[0]?.id || 'MODEL_ID');
 const loopback = computed(() => !!store.status?.loopback);
-const localHost = /^(localhost|127\.|\[::1\])/.test(location.hostname);
+const localHost = /^(localhost|127(?:\.\d+){3}|\[::1\])$/i.test(location.hostname);
 
 // Each model's entry as the server writes it (GET /api/web/opencode: images, thinking, tools,
 // context): opencode sends a model images only when its entry says it takes them.
-onMounted(() => refreshOpencode(true));
 watch(
-  () => models.value.map((m) => `${m.id}:${m.loaded}`).join(),
-  () => refreshOpencode(true),
+  [user, () => models.value.map((m) => `${m.id}:${m.loaded}`).join()],
+  () => { if (!user.value) refreshOpencode(true); },
+  { immediate: true },
 );
 
 const opencode = computed(() => {
-  const ms = {};
-  const entries = oc.status?.entries || {};
+  const ms = Object.create(null);
+  const entries = user.value ? {} : oc.status?.entries || {};
   for (const m of models.value.length ? models.value : [{ id: model.value }]) ms[m.id] = entries[m.id] || { name: `${m.id} (oxinfer)` };
   const options = { baseURL: base };
   if (needsKey.value) options.apiKey = keyIn.value;
@@ -50,28 +54,28 @@ const opencode = computed(() => {
 
 const claude = computed(
   () => `export ANTHROPIC_BASE_URL=${origin}
-export ANTHROPIC_AUTH_TOKEN=${keyIn.value}
-export ANTHROPIC_MODEL=${model.value}
-export ANTHROPIC_SMALL_FAST_MODEL=${model.value}
-export ANTHROPIC_DEFAULT_HAIKU_MODEL=${model.value}
+export ANTHROPIC_AUTH_TOKEN=${quote(keyIn.value)}
+export ANTHROPIC_MODEL=${quote(model.value)}
+export ANTHROPIC_SMALL_FAST_MODEL=${quote(model.value)}
+export ANTHROPIC_DEFAULT_HAIKU_MODEL=${quote(model.value)}
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 claude`,
 );
 
 const curl = computed(
   () => `curl ${base}/chat/completions \\
-  -H "Content-Type: application/json" \\${needsKey.value ? `\n  -H "Authorization: Bearer ${keyIn.value}" \\` : ''}
-  -d '{"model": "${model.value}", "messages": [{"role": "user", "content": "Hello!"}]}'`,
+  -H "Content-Type: application/json" \\${needsKey.value ? `\n  -H ${quote('Authorization: Bearer ' + keyIn.value)} \\` : ''}
+  -d ${quote(JSON.stringify({ model: model.value, messages: [{ role: 'user', content: 'Hello!' }] }))}`,
 );
 
-const env = computed(() => `export OPENAI_BASE_URL=${base}\nexport OPENAI_API_KEY=${keyIn.value}`);
+const env = computed(() => `export OPENAI_BASE_URL=${base}\nexport OPENAI_API_KEY=${quote(keyIn.value)}`);
 
 const python = computed(
   () => `from openai import OpenAI
 
-client = OpenAI(base_url="${base}", api_key="${keyIn.value}")
+client = OpenAI(base_url="${base}", api_key=${JSON.stringify(keyIn.value)})
 r = client.chat.completions.create(
-    model="${model.value}",
+    model=${JSON.stringify(model.value)},
     messages=[{"role": "user", "content": "Hello!"}],
 )
 print(r.choices[0].message.content)`,
@@ -80,9 +84,9 @@ print(r.choices[0].message.content)`,
 const js = computed(
   () => `import OpenAI from 'openai';
 
-const client = new OpenAI({ baseURL: '${base}', apiKey: '${keyIn.value}' });
+const client = new OpenAI({ baseURL: '${base}', apiKey: ${JSON.stringify(keyIn.value)} });
 const r = await client.chat.completions.create({
-  model: '${model.value}',
+  model: ${JSON.stringify(model.value)},
   messages: [{ role: 'user', content: 'Hello!' }],
 });
 console.log(r.choices[0].message.content);`,
@@ -90,13 +94,15 @@ console.log(r.choices[0].message.content);`,
 
 const anthropicCurl = computed(
   () => `curl ${origin}/v1/messages \\
-  -H "Content-Type: application/json" -H "anthropic-version: 2023-06-01" \\${needsKey.value ? `\n  -H "x-api-key: ${keyIn.value}" \\` : ''}
-  -d '{"model": "${model.value}", "max_tokens": 256, "messages": [{"role": "user", "content": "Hello!"}]}'`,
+  -H "Content-Type: application/json" -H "anthropic-version: 2023-06-01" \\${needsKey.value ? `\n  -H ${quote('x-api-key: ' + keyIn.value)} \\` : ''}
+  -d ${quote(JSON.stringify({ model: model.value, max_tokens: 256, messages: [{ role: 'user', content: 'Hello!' }] }))}`,
 );
 
-const aider = computed(() => `OPENAI_API_BASE=${base} OPENAI_API_KEY=${keyIn.value} aider --model openai/${model.value}`);
+const aider = computed(() => `OPENAI_API_BASE=${base} OPENAI_API_KEY=${quote(keyIn.value)} aider --model ${quote('openai/' + model.value)}`);
 
+const copyError = ref('');
 async function copy(name, text) {
+  copyError.value = '';
   try {
     await navigator.clipboard.writeText(text);
   } catch {
@@ -105,8 +111,14 @@ async function copy(name, text) {
     t.value = text;
     document.body.appendChild(t);
     t.select();
-    document.execCommand('copy');
-    t.remove();
+    try {
+      if (!document.execCommand('copy')) throw new Error();
+    } catch {
+      copyError.value = 'Clipboard access was blocked. Select the text and copy it manually.';
+      return;
+    } finally {
+      t.remove();
+    }
   }
   copied.value = name;
   setTimeout(() => copied.value === name && (copied.value = ''), 1500);
@@ -146,8 +158,10 @@ const snippets = computed(() => [
           <dd class="mono">{{ base }}</dd>
           <dt>Anthropic API</dt>
           <dd class="mono">{{ origin }}/v1/messages</dd>
-          <dt>Listening on</dt>
-          <dd class="mono">{{ store.status?.listen }}</dd>
+          <template v-if="store.status?.listen">
+            <dt>Listening on</dt>
+            <dd class="mono">{{ store.status.listen }}</dd>
+          </template>
           <dt>API key</dt>
           <dd>
             <template v-if="needsKey">
@@ -168,16 +182,15 @@ const snippets = computed(() => [
         <template v-if="models.length">
           <label class="block">
             <span class="sr-only">Model for the snippets</span>
-            <select v-model="chosen" class="field">
-              <option value="">{{ model }}{{ models.find((m) => m.id === model)?.loaded ? ' (loaded)' : '' }}</option>
-              <option v-for="m in models.filter((x) => x.id !== model)" :key="m.id" :value="m.id">{{ m.id }}{{ m.loaded ? ' (loaded)' : '' }}</option>
+            <select :value="model" class="field" @change="chosen = $event.target.value">
+              <option v-for="m in models" :key="m.id" :value="m.id">{{ m.id }}{{ m.loaded ? ' (loaded)' : '' }}</option>
             </select>
           </label>
-          <p class="hint">Clients name a model by this id. Only the models listed here answer (as in Models › Models in use); one that is not loaded loads on its first request, which then waits for it. The least recently used idle models are unloaded when memory runs short.</p>
+          <p class="hint">These chat models are available on this server or a cluster member. The first request may need to wait for the model to load.</p>
         </template>
         <p v-else class="hint">
-          No chat model is set up yet, so clients have nothing to use.
-          <button type="button" class="link" @click="emit('manage')">Load one in Models</button>; it then joins this list.
+          No chat model is set up yet.
+          <button v-if="!user" type="button" class="link" @click="emit('manage')">Open Models</button>
         </p>
       </section>
 
@@ -194,7 +207,10 @@ const snippets = computed(() => [
     <section class="pane" aria-label="Snippets">
       <div class="stack wide-stack">
         <h2>Connect apps</h2>
-        <p class="hint">Copy a snippet into the program’s configuration. The address, key and model id are this server’s.</p>
+        <ClientSetup :start-with-model="!!initialModel" :model="model" :models="models" :needs-key="needsKey" :copied="copied" @select="chosen = $event" @copy="copy" />
+        <p v-if="copyError" role="alert">{{ copyError }}</p>
+        <h2>Configuration examples</h2>
+        <p class="hint">These snippets use this server’s address and the selected model id.</p>
         <article v-for="s in snippets" :key="s.id" class="snippet">
           <div class="snippet-head">
             <h3>{{ s.title }}</h3>
@@ -212,6 +228,7 @@ const snippets = computed(() => [
 <style scoped>
 .wide-stack {
   max-width: 88ch;
+  grid-template-columns: minmax(0, 1fr);
 }
 .snippet {
   padding: 0.5rem 0 1rem;

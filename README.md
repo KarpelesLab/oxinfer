@@ -103,6 +103,7 @@ optional.
 | [Supported models](docs/models.md) | every tested checkpoint with its size and measured agreement with the reference |
 | [Getting weights](docs/weights.md) | Hugging Face downloads, the mirror, GGUF files, MLX checkpoints |
 | [OpenAI-compatible server](docs/server.md) | chat, embeddings, images, audio; structured outputs, forced tool calls, log probabilities |
+| [MCP server](docs/mcp.md) | connect OpenCode, Claude Code or Codex to discover models, run inference and manage downloads |
 | [Several machines](docs/cluster.md) | a cluster without a master (`--cluster`, `--join`: members authenticated from a shared secret, a measured map of their links, requests routed to the member that should run them, a model too large for one split between two), static peers (`--peer`), one model across two by hand (`split`), with the link's measurements |
 | [Inference over homomorphic encryption](docs/fhe.md) | experimental and off by default (the `fhe` cargo feature, `oxinfer serve --fhe`): a documented protocol and a CKKS prototype where the client encrypts the request and decrypts the answer, and the server computes without seeing either; two tiny models, research code, not audited |
 | [Web GUI on this machine](docs/web.md) | `oxinfer web`: the browser GUI with native models, the catalog, downloads, the model cache |

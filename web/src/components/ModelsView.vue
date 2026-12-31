@@ -9,7 +9,7 @@ import SetupDialog from './SetupDialog.vue';
 import CatalogList from './CatalogList.vue';
 import OpencodeButtons from './OpencodeButtons.vue';
 
-const emit = defineEmits(['use']);
+const emit = defineEmits(['use', 'connect']);
 
 const KIND_LABEL = { chat: 'chat', embedding: 'embeddings', rerank: 'reranking', image: 'images', transcription: 'speech to text', speech: 'text to speech' };
 
@@ -248,6 +248,7 @@ onUnmounted(() => clearInterval(timer));
             <span :class="['state', m.state]">{{ modelLine(m) }}</span>
             <span class="row-actions">
               <button v-if="m.kind" type="button" class="link" @click="useKind(m.kind, m.id)">Use for {{ KIND_LABEL[m.kind] || m.kind }}</button>
+              <button v-if="(m.kind || 'chat') === 'chat'" type="button" class="link" @click="emit('connect', m.id)">Connect apps</button>
               <button v-if="m.loaded || ['queued', 'waiting', 'downloading', 'loading'].includes(m.state)" type="button" class="link" :disabled="m.busy && m.loaded" @click="unload(m.id)">Unload</button>
             </span>
             <OpencodeButtons v-if="(m.kind || 'chat') === 'chat' && !m.remote" :id="m.id" />
