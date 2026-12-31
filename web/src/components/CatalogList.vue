@@ -23,6 +23,7 @@ const GROUPS = [
   ['tts', 'Text to speech'],
   ['embedding', 'Embeddings'],
   ['rerank', 'Rerankers'],
+  ['segmentation', 'Segmentation'],
   ['video', 'Video'],
   ['other', 'Other'],
 ];
@@ -37,6 +38,7 @@ const KIND_LABEL = {
   video: 'Video',
   audio: 'Audio',
   depth: 'Depth',
+  segmentation: 'Segmentation',
   ocr: 'OCR',
 };
 // What a capability reads as on a chip ("text" goes without saying).
@@ -62,6 +64,7 @@ const CAP_LABEL = {
   'image-to-video': 'image to video',
   'voice-isolation': 'voice isolation',
   'depth-estimation': 'depth',
+  segmentation: 'segmentation',
   ocr: 'OCR',
   upscaling: 'upscaling',
 };
@@ -141,7 +144,7 @@ const counts = computed(() => {
 });
 
 // Abilities that make a kind (all its models have them; the kind tabs filter by those).
-const KIND_CAPS = ['embeddings', 'rerank', 'text-to-image', 'speech-to-text', 'text-to-speech', 'text-to-video', 'depth-estimation', 'ocr', 'voice-isolation'];
+const KIND_CAPS = ['embeddings', 'rerank', 'text-to-image', 'speech-to-text', 'text-to-speech', 'text-to-video', 'depth-estimation', 'segmentation', 'ocr', 'voice-isolation'];
 // The abilities to filter by: those of the models of the kind shown that some of them lack.
 const capChoices = computed(() => {
   const seen = new Map();
@@ -194,7 +197,7 @@ function toggle(f) {
 }
 
 // The abilities a row lists: not the one its kind is named for.
-const KIND_CAP = { embedding: 'embeddings', image: 'text-to-image', 'speech-to-text': 'speech-to-text', 'text-to-speech': 'text-to-speech', video: 'text-to-video', depth: 'depth-estimation', ocr: 'ocr', audio: 'voice-isolation' };
+const KIND_CAP = { embedding: 'embeddings', image: 'text-to-image', 'speech-to-text': 'speech-to-text', 'text-to-speech': 'text-to-speech', video: 'text-to-video', depth: 'depth-estimation', segmentation: 'segmentation', ocr: 'ocr', audio: 'voice-isolation' };
 function rowCaps(f) {
   const m = current(f);
   const kind = catalogGroup(m);

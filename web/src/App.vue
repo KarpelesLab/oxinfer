@@ -18,6 +18,7 @@ import TranscribeView from './components/TranscribeView.vue';
 import SpeechView from './components/SpeechView.vue';
 import VoiceView from './components/VoiceView.vue';
 import VideoView from './components/VideoView.vue';
+import SegmentView from './components/SegmentView.vue';
 import EmbedView from './components/EmbedView.vue';
 import ConnectView from './components/ConnectView.vue';
 import StatusView from './components/StatusView.vue';
@@ -38,7 +39,7 @@ const auto = params.get('auto') === '1';
 const WASM_MODES = ['chat', 'image'];
 const NATIVE_MODES = ALL_MODES;
 // What a user key may do (the server refuses it the rest): the models that are downloaded.
-const USER_MODES = NATIVE_MODES.filter((m) => ['chat', 'image', 'transcribe', 'speak', 'voice', 'video', 'embed', 'rerank', 'connect'].includes(m));
+const USER_MODES = NATIVE_MODES.filter((m) => ['chat', 'image', 'transcribe', 'speak', 'voice', 'video', 'embed', 'rerank', 'segment', 'connect'].includes(m));
 const mode = ref(params.get('mode') || 'chat');
 // null while the backend is being detected.
 const backend = ref(null);
@@ -320,6 +321,7 @@ onMounted(async () => {
       <SpeechView v-else-if="mode === 'speak'" @manage="setMode('models')" />
       <VoiceView v-else-if="mode === 'voice'" @manage="setMode('models')" />
       <VideoView v-else-if="mode === 'video'" @manage="setMode('models')" />
+      <SegmentView v-else-if="mode === 'segment'" @manage="setMode('models')" />
       <EmbedView v-else-if="mode === 'embed' || mode === 'rerank'" :key="mode" :rerank="mode === 'rerank'" @manage="setMode('models')" />
       <ConnectView v-else-if="mode === 'connect' && store.status" :initial-model="connectId" @manage="setMode('models')" />
       <StatusView v-else-if="mode === 'status'" />

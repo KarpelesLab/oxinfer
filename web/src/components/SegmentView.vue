@@ -1,0 +1,207 @@
+<script setup>
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
+import { store } from '../lib/native.js';
+import ModelPicker from './ModelPicker.vue';
+
+const emit = defineEmits(['manage']);
+const model = computed({ get: () => store.chosen.segmentation || '', set: (v) => (store.chosen.segmentation = v) });
+const prompt = ref('');
+const threshold = ref(0.5);
+const maskThreshold = ref(0.5);
+const limit = ref(12);
+const file = ref(null);
+const preview = ref('');
+const busy = ref(false);
+const error = ref('');
+const result = ref(null);
+const selected = ref([]);
+const canvas = ref(null);
+const mode = ref('Overlay');
+const ready = computed(() => model.value && file.value && prompt.value.trim() && !busy.value
+  && [threshold.value, maskThreshold.value].every((v) => Number.isFinite(v) && v >= 0 && v <= 1)
+  && Number.isInteger(limit.value) && limit.value > 0 && limit.value <= 100);
+let controller;
+let revision = 0;
+
+function clear() {
+  controller?.abort();
+  ++revision;
+  error.value = '';
+  result.value = null;
+  selected.value = [];
+}
+
+watch([model, prompt, threshold, maskThreshold, limit], clear);
+onBeforeUnmount(() => {
+  clear();
+  URL.revokeObjectURL(preview.value);
+});
+
+function choose(event) {
+  clear();
+  file.value = event.target.files[0] || null;
+  URL.revokeObjectURL(preview.value);
+  preview.value = file.value ? URL.createObjectURL(file.value) : '';
+}
+
+async function run() {
+  if (!ready.value) return;
+  clear();
+  busy.value = true;
+  controller = new AbortController();
+  const { signal } = controller;
+  const body = new FormData();
+  body.append('model', model.value);
+  body.append('image', file.value);
+  body.append('prompt', prompt.value.trim());
+  body.append('threshold', threshold.value);
+  body.append('mask_threshold', maskThreshold.value);
+  body.append('max_masks', limit.value);
+  try {
+    const r = await store.api.raw('v1/images/segment', { method: 'POST', body, signal });
+    const data = await r.json();
+    if (!signal.aborted) {
+      result.value = data;
+      selected.value = data.instances.map((_, i) => i);
+    }
+  } catch (e) {
+    if (!signal.aborted) error.value = e.message;
+  } finally {
+    busy.value = false;
+    controller = null;
+  }
+}
+
+async function loadImage(src) {
+  const image = new Image();
+  image.src = src;
+  await image.decode();
+  return image;
+}
+
+// Recombine the selected one-bit masks in the browser. Changing the view
+// or exporting a different object never reruns inference.
+async function render(view, data, indices) {
+  const { width, height, instances } = data;
+  const output = document.createElement('canvas');
+  output.width = width;
+  output.height = height;
+  const ctx = output.getContext('2d', { willReadFrequently: true });
+  const original = preview.value;
+  ctx.fillStyle = 'black';
+  ctx.fillRect(0, 0, width, height);
+  ctx.globalCompositeOperation = 'lighten';
+  for (const i of indices) {
+    if (data !== result.value) return;
+    ctx.drawImage(await loadImage('data:image/png;base64,' + instances[i].mask), 0, 0);
+  }
+  if (view === 'Mask') return output;
+  ctx.globalCompositeOperation = 'source-over';
+  const layer = ctx.getImageData(0, 0, width, height);
+  const pixels = layer.data;
+  for (let i = 0; i < pixels.length; i += 4) {
+    pixels[i + 3] = pixels[i] ? (view === 'Cutout' ? 255 : 115) : 0;
+    pixels[i] = 29;
+    pixels[i + 1] = 190;
+    pixels[i + 2] = 235;
+  }
+  ctx.putImageData(layer, 0, 0);
+  ctx.globalCompositeOperation = view === 'Cutout' ? 'source-in' : 'destination-over';
+  ctx.drawImage(await loadImage(original), 0, 0, width, height);
+  return output;
+}
+
+watch([selected, mode, canvas], async () => {
+  const id = ++revision;
+  if (!canvas.value || !result.value) return;
+  try {
+    const image = await render(mode.value, result.value, selected.value);
+    if (!image || id !== revision) return;
+    canvas.value.width = image.width;
+    canvas.value.height = image.height;
+    canvas.value.getContext('2d').drawImage(image, 0, 0);
+  } catch (e) {
+    if (id === revision) error.value = e.message;
+  }
+}, { flush: 'post' });
+
+async function save(view) {
+  try {
+    const image = await render(view, result.value, selected.value);
+    if (!image) return;
+    const blob = await new Promise((resolve) => image.toBlob(resolve));
+    if (!blob) throw new Error('Could not create the PNG.');
+    const link = document.createElement('a');
+    link.download = view.toLowerCase() + '.png';
+    link.href = URL.createObjectURL(blob);
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+  } catch (e) {
+    error.value = e.message;
+  }
+}
+</script>
+
+<template>
+  <main class="layout">
+    <aside class="side">
+      <ModelPicker v-model="model" kind="segmentation" title="Segmentation model" @manage="emit('manage')" />
+      <section aria-labelledby="seg-settings">
+        <h2 id="seg-settings">Settings</h2>
+        <label class="inline">Confidence <input v-model="threshold" class="num" type="number" min="0" max="1" step="0.05" /></label>
+        <p class="hint">Lower this to include less certain matches.</p>
+        <label class="inline">Mask threshold <input v-model="maskThreshold" class="num" type="number" min="0" max="1" step="0.05" /></label>
+        <p class="hint">Higher values keep fewer pixels around the edges.</p>
+        <label class="inline">Maximum objects <input v-model="limit" class="num" type="number" min="1" max="100" /></label>
+      </section>
+    </aside>
+    <section class="pane" aria-label="Image segmentation">
+      <div class="stack">
+        <h2>Segment an image</h2>
+        <label class="block">Image <input type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp" @change="choose" /></label>
+        <label class="block">Objects to find
+          <input v-model="prompt" class="field" type="text" placeholder="e.g. red bicycle" @keydown.enter="run" />
+        </label>
+        <div class="actions">
+          <button class="primary" type="button" :disabled="!ready" @click="run">{{ busy ? 'Finding objects…' : 'Find objects' }}</button>
+          <button v-if="busy" type="button" @click="clear">Cancel</button>
+          <span v-if="!model" class="hint">Choose an image segmentation model such as facebook/sam3.</span>
+        </div>
+        <p v-if="error" role="alert" class="error">{{ error }}</p>
+        <template v-if="result?.instances.length">
+          <div class="actions">
+            <label class="inline">Preview
+              <select v-model="mode"><option>Overlay</option><option>Mask</option><option>Cutout</option></select>
+            </label>
+            <button type="button" :disabled="!selected.length" @click="save('Mask')">Save mask</button>
+            <button type="button" :disabled="!selected.length" @click="save('Cutout')">Save cutout</button>
+          </div>
+          <canvas ref="canvas" :aria-label="mode + ' of selected objects'" />
+          <div class="actions">
+            <strong role="status">{{ selected.length }} of {{ result.instances.length }} selected</strong>
+            <button type="button" class="link" @click="selected = result.instances.map((_, i) => i)">Select all</button>
+            <button type="button" class="link" @click="selected = []">Clear selection</button>
+          </div>
+          <label v-for="(obj, i) in result.instances" :key="i" class="match">
+            <input v-model="selected" type="checkbox" :value="i" />
+            <img :src="'data:image/png;base64,' + obj.mask" alt="" />
+            <span>Object {{ i + 1 }} · {{ (obj.score * 100).toFixed(1) }}% confidence · {{ obj.area.toLocaleString() }} pixels</span>
+          </label>
+        </template>
+        <template v-else>
+          <p v-if="result" class="hint" role="status">No objects found. Try a shorter phrase or lower confidence.</p>
+          <img v-if="preview" class="preview" :src="preview" alt="Selected input" />
+        </template>
+      </div>
+    </section>
+  </main>
+</template>
+
+<style scoped>
+.actions, .match { display: flex; align-items: center; gap: 0.85rem; }
+.actions { flex-wrap: wrap; }
+.match { cursor: pointer; padding-block: 0.5rem; border-top: 1px solid var(--line); }
+.match img { width: 4.5rem; height: 3.5rem; object-fit: contain; background: black; }
+canvas, .preview { display: block; max-height: 50vh; max-width: 100%; object-fit: contain; }
+canvas { background: repeating-conic-gradient(#9994 0 25%, #aaa1 0 50%) 0 / 18px 18px; }
+</style>

@@ -164,7 +164,7 @@ function dlLine(d) {
 
 function useKind(kind, id) {
   if (id) store.chosen[kind] = id;
-  const tab = { chat: 'chat', image: 'image', transcription: 'transcribe', speech: 'speak', embedding: 'embed', rerank: 'rerank', video: 'video' }[kind];
+  const tab = { chat: 'chat', image: 'image', transcription: 'transcribe', speech: 'speak', embedding: 'embed', rerank: 'rerank', segmentation: 'segment', video: 'video' }[kind];
   if (tab) emit('use', tab);
 }
 

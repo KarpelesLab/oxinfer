@@ -282,7 +282,7 @@ export function loadLine(m) {
 // ---- the catalog (GET /api/web/catalog) ---------------------------------------------------------
 
 export function catalogGroup(m) {
-  if (m.capabilities.includes('rerank')) return 'rerank';
+  if (m.kind === 'chat' && m.capabilities.includes('rerank')) return 'rerank';
   switch (m.kind) {
     case 'chat':
       return m.capabilities.includes('image-input') || m.capabilities.includes('video-input') ? 'vision' : 'chat';
@@ -290,6 +290,7 @@ export function catalogGroup(m) {
       return 'stt';
     case 'text-to-speech':
       return 'tts';
+    case 'segmentation':
     case 'embedding':
     case 'image':
     case 'video':

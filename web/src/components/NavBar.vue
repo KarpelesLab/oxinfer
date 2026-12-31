@@ -27,6 +27,7 @@ export const NAV = [
     items: [
       { mode: 'embed', label: 'Embed' },
       { mode: 'rerank', label: 'Rerank' },
+      { mode: 'segment', label: 'Segment' },
       { mode: 'connect', label: 'Connect apps' },
     ],
   },
