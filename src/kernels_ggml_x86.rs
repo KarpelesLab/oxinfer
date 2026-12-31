@@ -3129,7 +3129,7 @@ unsafe fn q4k_block<const FIVE: bool>(b: *const u8) -> ([__m512i; 4], __m512, __
 }
 
 /// [`q4k_k`] with AVX-512 VNNI. Each register holds two consecutive sub-blocks of 32
-/// weights. `maddubs` adds pairs of products, then `dpwssd` scales and accumulates them.
+/// weights. Pack four-product dots in pairs of registers before applying their scales.
 /// These sums fit i32 even for Q5_K (256 * 31 * 127 * 63 * 31). The only floating-point
 /// operations are still the two scaled products per super-block, in the same order.
 #[inline(always)]
@@ -3147,16 +3147,23 @@ unsafe fn q4k_wide<const TC: usize, const FIVE: bool>(row: *const u8, n_in: usiz
             let xq = x.kq.add(c * n_in + sb * QK_K);
             let ks = x.ks.add(c * n_in / 32 + sb * 8);
             let f = _mm512_castsi256_si512(_mm256_mullo_epi16(sc, _mm256_loadu_si256(ks.cast())));
-            let mut s = _mm512_setzero_si512();
+            // A dot of four products fits in i16 even for Q5_K
+            // (4 * 31 * 127), so packing never saturates.
+            let mut p = [_mm512_setzero_si512(); 4];
             for k in 0..4 {
-                // Factor i is in half-word 2i. Each factor fits i16 (at most 63 * 31).
-                let idx = _mm512_mask_blend_epi16(
-                    0xffff_0000,
-                    _mm512_set1_epi16((4 * k) as i16),
-                    _mm512_set1_epi16((4 * k + 2) as i16),
-                );
-                let p = _mm512_maddubs_epi16(w[k], _mm512_loadu_si512(xq.add(64 * k).cast()));
-                s = _mm512_dpwssd_epi32(s, p, _mm512_permutexvar_epi16(idx, f));
+                p[k] = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w[k], _mm512_loadu_si512(xq.add(64 * k).cast()));
+            }
+            // Within each 128-bit lane, packs takes four dots from
+            // each register. This puts the sub-blocks in the order
+            // 0,2,0,2,1,3,1,3. Factor i occupies half-word 2i of f.
+            let order = _mm512_set_epi16(
+                6, 6, 6, 6, 2, 2, 2, 2, 6, 6, 6, 6, 2, 2, 2, 2, 4, 4, 4, 4, 0, 0, 0, 0, 4, 4, 4, 4, 0, 0, 0, 0,
+            );
+            let mut s = _mm512_setzero_si512();
+            for i in 0..2 {
+                let idx = _mm512_add_epi16(order, _mm512_set1_epi16((8 * i) as i16));
+                let dots = _mm512_packs_epi32(p[2 * i], p[2 * i + 1]);
+                s = _mm512_add_epi32(s, _mm512_madd_epi16(dots, _mm512_permutexvar_epi16(idx, f)));
             }
             let kb = x.kbs.add(c * n_in / 16 + sb * 16);
             let m = _mm512_mullo_epi32(mins, _mm512_loadu_si512(kb.cast()));
@@ -4208,7 +4215,7 @@ mod tests {
         }
         let mut seed = 72;
         for kind in [GgmlType::Q4_K, GgmlType::Q5_K] {
-            for n in [512, 3 * QK_K, 2048] {
+            for n in [512, 3 * QK_K, 2048, 4096] {
                 let mut raw = random_blocks(kind, 13 * n / QK_K, &mut seed);
                 let ext = blocks(kind, &mut seed);
                 raw[..ext.len()].copy_from_slice(&ext);
@@ -4262,6 +4269,12 @@ mod tests {
                         rows_k_wide::<3>(&m, &act, got.as_mut_ptr(), 13, 0, 13);
                         rows_k_wide::<5>(&m, &act.at(3), got.as_mut_ptr().add(3 * 13), 13, 0, 13);
                         assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits), "{kind} width {n} VNNI");
+                        got.fill(f32::NAN);
+                        rows_k_wide::<1>(&m, &act, got.as_mut_ptr(), 13, 0, 13);
+                        rows_k_wide::<2>(&m, &act.at(1), got.as_mut_ptr().add(13), 13, 0, 13);
+                        rows_k_wide::<4>(&m, &act.at(3), got.as_mut_ptr().add(3 * 13), 13, 0, 13);
+                        rows_k_wide::<1>(&m, &act.at(7), got.as_mut_ptr().add(7 * 13), 13, 0, 13);
+                        assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits), "{kind} width {n} VNNI short tiles");
                     }
                 }
             }
