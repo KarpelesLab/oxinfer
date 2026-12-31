@@ -4761,6 +4761,12 @@ __device__ __forceinline__ void packed_jobs(const PkJob* jobs, u32 n_in, u32 n_o
             packed_rows<16, 4>(w, j.x, j.y, n_in, n_out, 16);
             return;
         }
+        // Keep the first eight and the tail together. Only stage and
+        // store the rows that exist in the second group.
+        if (j.nt > 8 && j.nt < 16) {
+            packed_rows<16, 4>(w, j.x, j.y, n_in, n_out, (u32)j.nt);
+            return;
+        }
     }
     if (j.nt == 8) packed_rows<8, 4>(w, j.x, j.y, n_in, n_out, 8);
     else if (j.nt <= 4) packed_rows<4, 4>(w, j.x, j.y, n_in, n_out, (u32)j.nt);
@@ -4769,7 +4775,7 @@ __device__ __forceinline__ void packed_jobs(const PkJob* jobs, u32 n_in, u32 n_o
 extern "C" __global__ void MVJ_BOUNDS mvj4_201(const PkJob* jobs, u32 n_in, u32 n_out) {
     packed_jobs<false>(jobs, n_in, n_out);
 }
-// For a batch with many complete groups of 16 tokens, allow two
+// For a batch with many groups of 9 to 16 tokens, allow two
 // blocks per SM so a thread can keep 64 accumulators. Keep the last
 // short group adjacent to each expert's full groups for reuse in L2.
 extern "C" __global__ void __launch_bounds__(256, 2) mvj4t16_201(const PkJob* jobs, u32 n_in, u32 n_out) {

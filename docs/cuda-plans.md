@@ -611,8 +611,8 @@ logits.
 On GB10 a packed Mistral 5 expert can share one weight tile across
 16 tokens. Its last partial group stays beside the full groups in
 the same launch. Allowing 64 accumulators per thread costs occupancy,
-so the kernel runs on batches of at least 64 jobs where at least a
-third have 16 tokens. The earlier eight-token sweeps handle the rest.
+so the initial version ran on batches of at least 64 jobs where
+at least a third had 16 tokens. Eight-token sweeps handled the rest.
 The host output limit of 256 KiB per job still applies.
 
 With the Nano command above, 16384 prompt tokens went from
@@ -620,6 +620,19 @@ With the Nano command above, 16384 prompt tokens went from
 opposite orders. The hidden rows, logits and selected positions
 matched byte for byte at 4096 and 16384 tokens. All 3145728 logits
 of the 12 replayed steps matched in each run.
+
+Groups of 9 to 15 now share that tile too. For each such group the
+GPU loads the weights once and stages only the requested inputs. The
+same threshold counts every group longer than eight. A shortened input
+slice and a sentinel past the output in the mixed-group test check the
+last partial group.
+
+On Nano at 16,384 tokens, the time per call in the expert phase went
+from 24.04 / 23.47 to 22.81 / 23.10 ms. Prompt throughput changed
+from 590.9 / 598.0 to 604.1 / 598.9 tokens/s. At 4,096 tokens it
+varied from 533.0 / 532.8 to 546.1 / 521.5 tokens/s. Both lengths
+matched across builds on all hidden rows, logged positions and logits,
+including all 3,145,728 logits of the 12 replayed steps.
 
 ## Qwen4 expert down projections
 

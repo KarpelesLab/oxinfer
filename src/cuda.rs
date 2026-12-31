@@ -5302,14 +5302,14 @@ impl CudaBackend {
             && ni.is_multiple_of(128)
             && no.is_multiple_of(32);
         // A second set of accumulators reduces occupancy. Use it when
-        // at least a third of the jobs fill both groups of eight.
-        let wide = four && !k.mvj4t16.is_null() && jobs.iter().filter(|j| j.t == 16).count() * 3 >= jobs.len();
+        // at least a third of the jobs need a second group of eight.
+        let wide = four && !k.mvj4t16.is_null() && jobs.iter().filter(|j| j.t > ROWS_MAX).count() * 3 >= jobs.len();
         let mut table = Vec::with_capacity(jobs.len());
         for j in jobs.iter_mut() {
             let (w, x, y) = (j.w, j.x.as_ptr() as u64, j.y.as_mut_ptr() as u64);
             let step = if !sweep {
                 1
-            } else if wide && j.t == 16 {
+            } else if wide {
                 16
             } else {
                 ROWS_MAX
@@ -8926,6 +8926,7 @@ mod tests {
                 for (i, j) in jobs.iter_mut().enumerate() {
                     if i % 2 == 1 {
                         j.t = i % 15 + 1;
+                        j.x = &j.x[..j.t * j.n_in];
                     }
                     j.y.fill(-9.0);
                 }
