@@ -262,8 +262,12 @@ fn field<'a, 'b>(parts: &'a [Part<'b>], name: &str) -> Option<&'a Part<'b>> {
 struct ImageJob {
     model: String,
     prompt: String,
+    prompt_missing: bool,
     negative: Option<String>,
     n: usize,
+    /// Qwen-Image-Layered decomposes one image into a joint set of layers.
+    layers: Option<usize>,
+    resolution: Option<usize>,
     size: Option<(usize, usize)>,
     seed: Option<u64>,
     steps: Option<usize>,
@@ -300,7 +304,19 @@ impl ImageJob {
             }
         };
         let model = s("model").ok_or_else(|| ApiError::bad("model is required").param("model"))?;
-        let prompt = s("prompt").ok_or_else(|| ApiError::bad("prompt is required").param("prompt"))?;
+        // Only Layered can omit a prompt. Check that after model selection.
+        let prompt = match get("prompt") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(t)) => Some(t),
+            _ => return Err(ApiError::bad("prompt must be a string").param("prompt")),
+        };
+        let integer = |key: &'static str| -> ApiResult<Option<usize>> {
+            let Some(n) = num(key)? else { return Ok(None) };
+            if n < 0.0 || n.fract() != 0.0 || n >= usize::MAX as f64 {
+                return Err(ApiError::bad(format!("{key} must be a nonnegative integer")).param(key));
+            }
+            Ok(Some(n as usize))
+        };
         if get("world_mode").is_some_and(|v| !v.is_null()) {
             return Err(ApiError::bad("world_mode is a model setting. Choose the configured panorama model by id.").param("world_mode"));
         }
@@ -360,12 +376,15 @@ impl ImageJob {
         };
         Ok(Self {
             model,
-            prompt,
+            prompt_missing: prompt.is_none(),
+            prompt: prompt.unwrap_or_default(),
+            layers: integer("layers")?,
+            resolution: integer("resolution")?,
             negative: s("negative_prompt").or_else(|| s("negative")),
             n: n as usize,
             size,
             seed,
-            steps: num("steps")?.or(num("num_inference_steps")?).map(|v| v as usize),
+            steps: integer("steps")?.or(integer("num_inference_steps")?),
             guidance: num("guidance")?.or(num("guidance_scale")?).map(|v| v as f32),
             true_cfg: num("true_cfg_scale")?.or(num("true_cfg")?).map(|v| v as f32),
             strength: num("strength")?.map(|v| v as f32),
@@ -383,6 +402,53 @@ impl ImageJob {
             stream,
             ..Self::default()
         })
+    }
+
+    /// One joint denoising run. The caption and aspect ratio apply to all layers.
+    fn layered_options(&self) -> ApiResult<crate::qwen_image::Params> {
+        let [image] = self.images.as_slice() else {
+            return Err(ApiError::bad("Qwen-Image-Layered needs one image at /v1/images/edits").param("image"));
+        };
+        if self.n != 1 {
+            return Err(ApiError::bad("Qwen-Image-Layered requires n=1. Use layers to choose the output count.").param("n"));
+        }
+        if self.mask.is_some() {
+            return Err(ApiError::bad("layer decomposition does not take a mask").param("mask"));
+        }
+        if self.strength.is_some() {
+            return Err(ApiError::bad("layer decomposition does not take strength").param("strength"));
+        }
+        if self.transparent == Some(false) {
+            return Err(ApiError::bad("layer decomposition always returns transparent PNGs").param("background"));
+        }
+        if self.size.is_some() {
+            return Err(ApiError::bad("layer decomposition uses resolution and the input aspect ratio").param("size"));
+        }
+        let layers = self.layers.unwrap_or(4);
+        if !(1..=8).contains(&layers) {
+            return Err(ApiError::bad("layers must be between 1 and 8").param("layers"));
+        }
+        let mut p = crate::qwen_image::Params::layered(&self.prompt, layers);
+        p.resolution = self.resolution.unwrap_or(p.resolution);
+        if !matches!(p.resolution, 640 | 1024) {
+            return Err(ApiError::bad("resolution must be 640 or 1024").param("resolution"));
+        }
+        // Rounding a very narrow side to zero would produce an empty latent grid.
+        let (w, h) =
+            crate::qwen_image::calculate_dimensions((p.resolution * p.resolution) as f64, image.width as f64 / image.height as f64);
+        if !(32..=4096).contains(&w) || !(32..=4096).contains(&h) {
+            return Err(ApiError::bad("the input aspect ratio would produce a layer side outside 32 to 4096 pixels").param("image"));
+        }
+        p.steps = self.steps.unwrap_or(p.steps);
+        if !(1..=200).contains(&p.steps) {
+            return Err(ApiError::bad("layer decomposition needs between 1 and 200 steps").param("steps"));
+        }
+        p.true_cfg = self.true_cfg.or(self.guidance).unwrap_or(p.true_cfg);
+        if !p.true_cfg.is_finite() {
+            return Err(ApiError::bad("layer decomposition guidance must be finite").param("guidance"));
+        }
+        p.negative = self.negative.clone().or(p.negative);
+        Ok(p)
     }
 
     /// Check the inputs before loading a FLUX base. A mask means the input is
@@ -601,6 +667,8 @@ struct ImageBatch {
     images: Vec<(usize, usize, Vec<u8>)>,
     seed: Option<u64>,
     shared_seed: bool,
+    layered: bool,
+    caption: Option<String>,
     steps: Vec<usize>,
     step_unit: &'static str,
     node: String,
@@ -628,9 +696,9 @@ impl ImageBatch {
             ImageModel::Janus(j) if j.variant == crate::janus::Variant::Pro => "tokens",
             _ => "denoising",
         };
-        // Janus samples the entire batch from one RNG and reports joint
-        // progress. For the other pipelines image i has its own seed.
-        let shared_seed = matches!(m, ImageModel::Janus(_));
+        // Janus batches and Qwen layers use one RNG and report joint progress.
+        let layered = matches!(m, ImageModel::QwenImage(pipe) if pipe.kind == crate::qwen_image::Kind::Layered);
+        let shared_seed = layered || matches!(m, ImageModel::Janus(_));
         let mut steps = vec![0; job.n];
         // The public member name and ID, as in /v1/cluster/models for a user
         // key. No peer address, model source or private server options.
@@ -646,13 +714,19 @@ impl ImageBatch {
         let generation_seconds = t0.elapsed().as_secs_f64();
         let elapsed_seconds = started.elapsed().as_secs_f64();
         if shared_seed {
-            let n = steps[0];
-            steps.fill(n);
+            steps = vec![steps[0]; images.len()];
         }
+        // A caption belongs only to the request that generated it.
+        let caption = match m {
+            ImageModel::QwenImage(pipe) if layered && job.prompt.trim().is_empty() => pipe.caption.take(),
+            _ => None,
+        };
         Ok(Self {
             images,
             seed,
             shared_seed,
+            layered,
+            caption,
             steps,
             step_unit,
             node,
@@ -677,6 +751,16 @@ impl ImageBatch {
         if self.shared_seed {
             item["batch_seed"] = json!(true);
         }
+        if self.layered {
+            item["layers"] = json!(self.images.len());
+            item["layer_index"] = json!(i);
+            item["layer_order"] = json!("back_to_front");
+            item["resolution"] = json!(job.resolution.unwrap_or(640));
+            item["background"] = json!("transparent");
+            if let Some(caption) = &self.caption {
+                item["caption"] = json!(caption);
+            }
+        }
         item["steps"] = json!(self.steps[i]);
         item["step_unit"] = json!(self.step_unit);
         if let Some(requested) = job.steps {
@@ -695,8 +779,20 @@ impl ImageBatch {
 /// Runs an image request: one JSON response, or with `stream` server-sent events
 /// ([`stream_images`]). `event` is OpenAI's event prefix (`image_generation`, `image_edit`).
 fn run_images(api: &Arc<Api>, job: ImageJob, event: &'static str) -> ApiResult<Output> {
-    if let Some(mode) = api.models.check_image(&job.model)? {
-        job.panorama_options(mode)?;
+    let panorama = api.models.check_image(&job.model)?;
+    if api.models.is_layered(&job.model) {
+        job.layered_options()?;
+    } else {
+        if job.prompt_missing {
+            return Err(ApiError::bad("prompt is required").param("prompt"));
+        }
+        if job.layers.is_some() || job.resolution.is_some() {
+            let key = if job.layers.is_some() { "layers" } else { "resolution" };
+            return Err(ApiError::bad("layers and resolution require Qwen-Image-Layered").param(key));
+        }
+        if let Some(mode) = panorama {
+            job.panorama_options(mode)?;
+        }
     }
     if job.stream {
         let api = api.clone();
@@ -824,7 +920,8 @@ fn qwen_pixels(img: crate::qwen_image::RgbaImage, transparent: Option<bool>) -> 
 }
 
 /// Generates `n` images (seeds `seed`, `seed + 1`, ...; one RNG for a Janus batch,
-/// no seed for Kandinsky ImageSR). Qwen-Image-2.1 shares its prefix. `on_step`
+/// no seed for Kandinsky ImageSR) or one set of Qwen layers with one RNG.
+/// Qwen-Image-2.1 shares its prefix. `on_step`
 /// receives `(image, step, steps)` after each denoising step (Janus: each image token row);
 /// false stops the pipelines that can stop between steps (the request then fails).
 ///
@@ -909,6 +1006,19 @@ fn generate_images(
             if on_step(0, p.step, p.steps) { Flow::Continue } else { Flow::Stop }
         })?;
         return Ok(imgs.into_iter().map(|i| (i.width, i.height, i.rgb)).collect());
+    }
+    if let ImageModel::QwenImage(pipe) = m
+        && pipe.kind == crate::qwen_image::Kind::Layered
+    {
+        let mut p = job.layered_options().map_err(|e| anyhow::anyhow!(e.message))?;
+        p.seed = seed;
+        let cancel = pipe.cancel_handle();
+        let (layers, _) = pipe.decompose(&job.images[0], &p, &mut |step, total| {
+            if !on_step(0, step, total) {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        })?;
+        return Ok(layers.into_iter().map(|img| (img.width, img.height, img.rgba)).collect());
     }
     let qwen_params = |pipe: &crate::qwen_image::Pipeline, seed: u64| {
         let r = crate::qwen_image::Request {
@@ -1005,9 +1115,6 @@ fn generate_images(
             }
             ImageModel::QwenImage(pipe) => {
                 let p = qwen_params(pipe, seed);
-                if pipe.kind == crate::qwen_image::Kind::Layered {
-                    bail!("Qwen-Image-Layered returns RGBA layers; use the command line or the library");
-                }
                 let (img, _) = if job.images.is_empty() {
                     pipe.generate(&p, &mut |k, n| {
                         step(k, n);
@@ -2095,6 +2202,27 @@ mod tests {
         assert_eq!(ImageJob::parse(&|k| bad.get(k).cloned()).err().unwrap().param, Some("size"));
         let bad = json!({"model": "sd", "prompt": "x", "n": 0});
         assert!(ImageJob::parse(&|k| bad.get(k).cloned()).is_err());
+    }
+
+    #[test]
+    fn layered_defaults_and_limits() {
+        let body = json!({"model":"layers"});
+        let mut job = ImageJob::parse(&|k| body.get(k).cloned()).unwrap();
+        job.images.push(RgbImage {
+            width: 1,
+            height: 1,
+            data: vec![0; 3],
+        });
+        let p = job.layered_options().unwrap();
+        assert!(p.prompt.is_empty());
+        assert_eq!((p.layers, p.resolution, p.steps, p.true_cfg), (4, 640, 50, 4.0));
+        job.layers = Some(8);
+        job.resolution = Some(1024);
+        job.steps = Some(200);
+        let p = job.layered_options().unwrap();
+        assert_eq!((p.layers, p.resolution, p.steps), (8, 1024, 200));
+        job.images[0].height = 4096;
+        assert_eq!(job.layered_options().err().unwrap().param, Some("image"));
     }
 
     #[cfg(feature = "media")]

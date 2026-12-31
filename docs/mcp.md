@@ -195,7 +195,10 @@ detected pipeline even before the weights load. Look for `text-to-image`
 for generation, `image-edit` for instruction-based edits, `image-to-image`
 for an initial image, `inpainting` for masks and `upscaling` for higher
 resolution. Qwen-Image-2.1 supports generation and edits without masks.
-Qwen-Image-Layered requires the CLI or library and has no HTTP actions.
+For `layer-decomposition` models such as Qwen-Image-Layered, call
+`oxinfer_edit_image` with one `image` (an image ID works), `layers` from 1 to
+8 and an optional caption in `prompt`. The output contains transparent
+PNGs in back-to-front order. Omit `n` when replaying this operation.
 
 `oxinfer_system.catalog_hardware` reports whether hardware estimates are
 available. Only administrators see cache state, disk space, memory budget

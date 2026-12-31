@@ -112,8 +112,7 @@ impl ImageKind {
             },
             Janus | Moss | H3Image => &[TextToImage],
             KandinskySr => &[Upscaling],
-            // Layer decomposition only has CLI and library frontends.
-            QwenImage(crate::qwen_image::Kind::Layered) => &[],
+            QwenImage(crate::qwen_image::Kind::Layered) => &[LayerDecomposition],
             QwenImage(crate::qwen_image::Kind::TextToImage) | Sd(Some(EditKind::Img2Img | EditKind::InpaintBlend)) => {
                 &[TextToImage, ImageToImage, Inpainting]
             }
@@ -1179,6 +1178,11 @@ impl Registry {
             return None;
         };
         kind.capabilities(Some(&e.spec))
+    }
+
+    pub(super) fn is_layered(&self, id: &str) -> bool {
+        self.image_capabilities(id)
+            .is_some_and(|caps| caps.contains(&crate::advisor::Cap::LayerDecomposition))
     }
 
     /// The input contract for a registered panorama model, including when

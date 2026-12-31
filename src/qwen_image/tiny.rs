@@ -17,19 +17,24 @@ use std::path::Path;
 /// Writes the transformer folder `dir` (`config.json`, `diffusion_pytorch_model.safetensors`):
 /// two heads of 16, two blocks, 16 latent channels in 2 x 2 patches, text states of 24.
 pub fn write_transformer(dir: &Path) -> Result<()> {
-    write_transformer_sized(dir, 24)
+    write_transformer_sized(dir, 24, false)
 }
 
 /// [`write_transformer`] with text states of `ja`.
-fn write_transformer_sized(dir: &Path, ja: usize) -> Result<()> {
+fn write_transformer_sized(dir: &Path, ja: usize, layered: bool) -> Result<()> {
     let (heads, hd, inc, layers) = (2, 16, 16, 2);
     let d = heads * hd;
-    let cfg = json!({
+    let mut cfg = json!({
         "_class_name": "QwenImageTransformer2DModel", "patch_size": 2, "in_channels": inc, "out_channels": 4,
         "num_layers": layers, "attention_head_dim": hd, "num_attention_heads": heads,
         "joint_attention_dim": ja, "guidance_embeds": false, "axes_dims_rope": [4, 6, 6],
     });
     let mut t = Tensors::new(0x9e);
+    if layered {
+        cfg["use_layer3d_rope"] = json!(true);
+        cfg["use_additional_t_cond"] = json!(true);
+        t.add("time_text_embed.addition_t_embedding.weight", &[2, d], 0.2, 0.0);
+    }
     t.linear("time_text_embed.timestep_embedder.linear_1", d, 256);
     t.linear("time_text_embed.timestep_embedder.linear_2", d, d);
     t.linear("img_in", d, inc);
@@ -97,7 +102,14 @@ pub fn run_transformer(dir: &Path) -> Result<()> {
 /// layout, as Qwen-Image's): base width 8, widths 8, 16, 16, 16, one ResNet a level, 4 latent
 /// channels, the encoder included.
 pub fn write_vae(dir: &Path) -> Result<()> {
-    let (b, mult, z, nrb) = (8usize, [1usize, 2, 2, 2], 4usize, 1usize);
+    write_vae_channels(dir, 3)
+}
+
+fn write_vae_channels(dir: &Path, channels: usize) -> Result<()> {
+    // Layered always runs at 640 or 1024, so keep the fixture narrow
+    // with a further downsampling level to shorten the joint sequence.
+    let (b, mult): (usize, &[usize]) = if channels == 4 { (4, &[1, 2, 2, 2, 2]) } else { (8, &[1, 2, 2, 2]) };
+    let (z, nrb) = (4usize, 1usize);
     let cfg = json!({
         "_class_name": "AutoencoderKLQwenImage", "base_dim": b, "z_dim": z, "dim_mult": mult,
         "num_res_blocks": nrb, "attn_scales": [], "temperal_downsample": [false, true, true], "dropout": 0.0,
@@ -138,7 +150,7 @@ pub fn write_vae(dir: &Path) -> Result<()> {
     };
     let dims: Vec<usize> = std::iter::once(b).chain(mult.iter().map(|m| b * m)).collect();
     let nm = mult.len();
-    conv3(&mut t, "encoder.conv_in", b, 3, 3);
+    conv3(&mut t, "encoder.conv_in", b, channels, 3);
     let mut idx = 0;
     for i in 0..nm {
         let mut cin = dims[i];
@@ -172,7 +184,7 @@ pub fn write_vae(dir: &Path) -> Result<()> {
         }
     }
     t.add("decoder.norm_out.gamma", &[ddims[nm]], 0.2, 1.0);
-    conv3(&mut t, "decoder.conv_out", 3, ddims[nm], 3);
+    conv3(&mut t, "decoder.conv_out", channels, ddims[nm], 3);
     std::fs::create_dir_all(dir)?;
     std::fs::write(dir.join("config.json"), serde_json::to_vec(&cfg)?)?;
     t.write(&dir.join("diffusion_pytorch_model.safetensors"))
@@ -194,7 +206,7 @@ pub fn write_pipeline(dir: &Path) -> Result<()> {
     crate::qwen::tiny::write_dense(&dir.join("text_encoder"), false)?;
     std::fs::create_dir_all(dir.join("tokenizer"))?;
     std::fs::copy(dir.join("text_encoder/tokenizer.json"), dir.join("tokenizer/tokenizer.json"))?;
-    write_transformer_sized(&dir.join("transformer"), 64)?;
+    write_transformer_sized(&dir.join("transformer"), 64, false)?;
     write_vae(&dir.join("vae"))?;
     let sched = json!({
         "_class_name": "FlowMatchEulerDiscreteScheduler", "base_image_seq_len": 256, "base_shift": 0.5,
@@ -219,6 +231,23 @@ pub fn write_edit_pipeline(dir: &Path) -> Result<()> {
     crate::qwen::tiny::write_dense_vl(&te)?;
     std::fs::copy(te.join("tokenizer.json"), dir.join("tokenizer/tokenizer.json"))?;
     Ok(())
+}
+
+/// A tiny Qwen-Image-Layered pipeline with a captioner, 3D RoPE and RGBA VAE.
+pub fn write_layered_pipeline(dir: &Path) -> Result<()> {
+    write_edit_pipeline(dir)?;
+    let file = dir.join("model_index.json");
+    let mut index: serde_json::Value = serde_json::from_slice(&std::fs::read(&file)?)?;
+    index["_class_name"] = json!("QwenImageLayeredPipeline");
+    std::fs::write(file, serde_json::to_vec(&index)?)?;
+    // Layered uses a linear time shift without a terminal stretch.
+    let file = dir.join("scheduler/scheduler_config.json");
+    let mut sched: serde_json::Value = serde_json::from_slice(&std::fs::read(&file)?)?;
+    sched["time_shift_type"] = json!("linear");
+    sched["shift_terminal"] = json!(null);
+    std::fs::write(file, serde_json::to_vec(&sched)?)?;
+    write_transformer_sized(&dir.join("transformer"), 64, true)?;
+    write_vae_channels(&dir.join("vae"), 4)
 }
 
 /// Loads [`write_edit_pipeline`]'s folder on the CPU and edits a 40 x 28 picture (through the

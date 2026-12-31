@@ -216,10 +216,12 @@ pub enum Cap {
     Ocr,
     /// An image at a higher resolution (super-resolution), or enhanced at its own.
     Upscaling,
+    /// Separate an image into ordered RGBA layers.
+    LayerDecomposition,
 }
 
 impl Cap {
-    pub const ALL: [Cap; 25] = [
+    pub const ALL: [Cap; 26] = [
         Cap::Text,
         Cap::ImageInput,
         Cap::VideoInput,
@@ -245,6 +247,7 @@ impl Cap {
         Cap::Segmentation,
         Cap::Ocr,
         Cap::Upscaling,
+        Cap::LayerDecomposition,
     ];
     pub fn as_str(self) -> &'static str {
         match self {
@@ -273,6 +276,7 @@ impl Cap {
             Cap::Segmentation => "segmentation",
             Cap::Ocr => "ocr",
             Cap::Upscaling => "upscaling",
+            Cap::LayerDecomposition => "layer-decomposition",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
@@ -1437,6 +1441,8 @@ pub const CATALOG: &[Model] = &[
     )
     .note("ControlNet: InstantX/Qwen-Image-ControlNet-Union"),
     Model::new("Qwen/Qwen-Image-Edit-2511", Kind::Image, 28.3, 57.9, &[ImageEdit, Inpainting]).note("one or more input images"),
+    Model::new("Qwen/Qwen-Image-Layered", Kind::Image, 28.3, 57.7, &[LayerDecomposition])
+        .note("Separate a single image into RGBA layers with oxinfer_edit_image. Optional caption. Tested on tiny weights."),
     Model::new(crate::qwen_image::omni::REPO, Kind::Image, 16.2, 23.4, &[TextToImage, ImageEdit])
         .fixed(Format::GgufQ4K, "Omni v0.2 Q4_K_M transformer")
         .note("Merged Omni v0.2. Includes the Qwen-Image-2.1 text encoder and RGBA VAE. 35 steps, CFG 5."),
@@ -4205,7 +4211,12 @@ mod tests {
                     Kind::Depth => has(Cap::DepthEstimation),
                     Kind::Segmentation => has(Cap::Segmentation),
                     Kind::Ocr => has(Cap::Ocr),
-                    Kind::Image => has(Cap::TextToImage) || has(Cap::ImageEdit) || has(Cap::Inpainting) || has(Cap::Upscaling),
+                    Kind::Image =>
+                        has(Cap::TextToImage)
+                            || has(Cap::ImageEdit)
+                            || has(Cap::Inpainting)
+                            || has(Cap::Upscaling)
+                            || has(Cap::LayerDecomposition),
                 },
                 "{}",
                 m.repo

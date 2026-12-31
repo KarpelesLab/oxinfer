@@ -297,7 +297,10 @@ fn actions(kind: Option<&str>, caps: &[advisor::Cap], world: Option<&str>, fermi
                 names.push("oxinfer_generate_image");
             }
             if matches!(world, Some("image" | "scene" | "sky"))
-                || (world.is_none() && [ImageToImage, ImageEdit, Inpainting, Upscaling].into_iter().any(can))
+                || (world.is_none()
+                    && [ImageToImage, ImageEdit, Inpainting, Upscaling, LayerDecomposition]
+                        .into_iter()
+                        .any(can))
             {
                 names.push("oxinfer_edit_image");
             }
@@ -771,6 +774,7 @@ mod tests {
     fn suggested_actions_are_real_tools_and_respect_specialized_routes() {
         let rows = public_catalog();
         let find = |repo: &str| rows.iter().find(|r| r["model"] == repo).unwrap()["actions"].clone();
+        assert_eq!(find("Qwen/Qwen-Image-Layered"), json!(["oxinfer_edit_image"]));
         assert_eq!(find("facebook/sam3"), json!(["oxinfer_segment"]));
         assert_eq!(find("Lightricks/LTX-2.5"), json!(["oxinfer_generate_video"]));
         assert_eq!(find("MiniMaxAI/MiniMax-H3"), json!(["oxinfer_generate_video"]));
@@ -802,6 +806,8 @@ mod tests {
             }
             if row["servable"] == false {
                 assert_eq!(row["actions"], json!([]));
+            } else {
+                assert!(!array(row, "actions").is_empty(), "missing inference tool for {}", row["model"]);
             }
         }
     }

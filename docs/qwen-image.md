@@ -402,6 +402,22 @@ single files (the 265-tensor layout), int8 / NVFP4 / MLX / bitsandbytes checkpoi
 prompt's keys and values stay in memory for the run (float32, 32 blocks): 1 MB per text token,
 4.3 GB per 1024x1024 input image.
 
+### Serve Qwen-Image-Layered
+
+```sh
+oxinfer serve --model "layers=Qwen/Qwen-Image-Layered,mmap=1"
+curl http://localhost:8080/v1/images/edits -F model=layers -F image=@poster.png -F layers=4
+```
+
+Use the port reported at startup. The image studio can also split an image
+into layers. With MCP, use `oxinfer_edit_image` and the same `model`,
+`image` and `layers` fields. The model captions the input when the prompt
+is omitted. Use one input image, 1 to 8 layers (default 4) and a
+`resolution` of 640 or 1024. Each PNG keeps its alpha channel and the
+response orders the layers from back to front. Use `layer_index` to
+identify each layer. For another decomposition, reuse the original input
+and batch seed with the same settings. HTTP checks used tiny weights.
+
 ### Pottokao Heretic text encoder
 
 [Pottokao](https://huggingface.co/pottokao/Qwen-Image-2.1-Text-Encoder-Heretic-GGUF)

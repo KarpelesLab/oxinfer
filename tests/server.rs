@@ -3124,6 +3124,98 @@ fn events(body: &str) -> Vec<(String, Value)> {
         .collect()
 }
 
+/// One shared denoising pass gives every layer, in back-to-front order.
+#[cfg(feature = "media")]
+#[test]
+fn qwen_image_layered_edits() {
+    let dir = oxinfer::testdir::path("server-layered");
+    oxinfer::qwen_image::tiny::write_layered_pipeline(&dir).unwrap();
+    let s = serve(&format!("model=layers={},device=cpu", dir.display()));
+    let a = s.addr();
+    let path = "/v1/images/edits";
+    let png = oxinfer::png::encode_rgb(32, 32, &vec![127; 32 * 32 * 3]);
+    let image = b64_encode(&png);
+    let post = |body: &Value| request(a, "POST", path, &body.to_string());
+    // Rejected before a streamed request starts, even without a caption.
+    for (key, value) in [
+        ("layers", json!(0)),
+        ("layers", json!(9)),
+        ("layers", json!(1.25)),
+        ("resolution", json!(768)),
+        ("n", json!(2)),
+        ("image", json!([image, image])),
+        ("steps", json!(201)),
+        ("size", json!("640x640")),
+        ("background", json!("opaque")),
+        ("mask", json!(image)),
+        ("strength", json!(0.5)),
+        ("prompt", json!(7)),
+    ] {
+        let mut body = json!({"model":"layers","image":image,"stream":true});
+        body[key] = value;
+        let (st, text) = post(&body);
+        assert_eq!(st, 400, "{key}");
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["error"]["param"], key);
+    }
+    let (st, body) = request(a, "POST", "/v1/images/generations", r#"{"model":"layers","prompt":"x"}"#);
+    assert_eq!(st, 400);
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["error"]["param"], "image");
+
+    // No prompt in the form. The model writes a caption.
+    let mut raw = Vec::new();
+    for (k, v) in [
+        ("model", "layers"),
+        ("layers", "1"),
+        ("steps", "1"),
+        ("guidance", "1"),
+        ("seed", "7"),
+    ] {
+        write!(raw, "--B\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").unwrap();
+    }
+    raw.extend_from_slice(b"--B\r\nContent-Disposition: form-data; name=\"image\"; filename=\"in.png\"\r\nContent-Type: image/png\r\n\r\n");
+    raw.extend_from_slice(&png);
+    raw.extend_from_slice(b"\r\n--B--\r\n");
+    let (st, body) = request_bytes(a, path, "multipart/form-data; boundary=B", &raw);
+    assert_eq!(st, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let single = &v["data"][0];
+    assert_eq!(single["layers"], 1);
+    assert_eq!(single["resolution"], 640);
+    assert!(single["caption"].is_string());
+    assert_eq!(b64_decode(single["b64_json"].as_str().unwrap()).unwrap()[25], 6);
+
+    // Supplying the caption must not echo the last caller's automatic one.
+    let body = json!({"model":"layers","image":image,"prompt":"a grey square","layers":2,"resolution":640,
+        "stream":true,"steps":1,"seed":7,"true_cfg_scale":1,"response_format":"url"});
+    let (st, text) = post(&body);
+    assert_eq!(st, 200);
+    let events = events(&text);
+    assert_eq!(events.iter().filter(|(_, v)| v["stage"] == "generating").count(), 1);
+    let done: Vec<_> = events
+        .iter()
+        .filter(|(name, _)| name == "image_edit.completed")
+        .map(|(_, v)| v)
+        .collect();
+    assert_eq!(done.len(), 2);
+    assert!(done[0]["url"] != done[1]["url"]);
+    for (index, layer) in done.into_iter().enumerate() {
+        assert!(layer.get("caption").is_none());
+        assert_eq!(layer["layer_index"], index);
+        assert_eq!(layer["image_index"], index);
+        assert_eq!(layer["layers"], 2);
+        assert_eq!(layer["layer_order"], "back_to_front");
+        assert_eq!(layer["seed"], 7);
+        assert_eq!(layer["batch_seed"], true);
+        assert_eq!(layer["steps"], 1);
+        assert_eq!(layer["size"], "640x640");
+        assert_eq!(layer["background"], "transparent");
+        let b64 = layer["url"].as_str().unwrap().strip_prefix("data:image/png;base64,").unwrap();
+        assert_eq!(b64_decode(b64).unwrap()[25], 6); // RGBA, even for opaque pixels.
+    }
+    s.stop().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn sd3_images_with_step_progress() {
     let dir = oxinfer::testdir::path("sd3-tiny");
@@ -3132,6 +3224,15 @@ fn sd3_images_with_step_progress() {
     let a = s.addr();
     let (_, body) = request(a, "GET", "/v1/models/sd3", "");
     assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["kind"], "image", "{body}");
+    for (request_body, param) in [
+        (json!({"model":"sd3"}), "prompt"),
+        (json!({"model":"sd3","prompt":"x","layers":2}), "layers"),
+        (json!({"model":"sd3","prompt":"x","resolution":640}), "resolution"),
+    ] {
+        let (st, text) = request(a, "POST", "/v1/images/generations", &request_body.to_string());
+        assert_eq!(st, 400);
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["error"]["param"], param);
+    }
     // The plain request and response are as before.
     let req = json!({"model": "sd3", "prompt": "a red fox", "size": "64x64", "steps": 3, "seed": 1});
     let (st, body) = request(a, "POST", "/v1/images/generations", &req.to_string());

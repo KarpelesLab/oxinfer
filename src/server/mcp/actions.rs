@@ -114,11 +114,13 @@ pub(super) fn tools(_ctx: &Context<'_>) -> Vec<Value> {
     image["image"] = json!({"oneOf":[picture,{"type":"array","items":picture,"minItems":1}]});
     image["mask"] = picture.clone();
     image["strength"] = number.clone();
+    image["layers"] = json!({"type":"integer","minimum":1,"maximum":8,"default":4,"description":"Qwen-Image-Layered only. Return this many RGBA layers ordered back to front."});
+    image["resolution"] = json!({"type":"integer","enum":[640,1024],"description":"Working resolution for layer decomposition."});
     inference(
         "edit_image",
-        "Edit one or more images. Pass an image_id returned by generation or an earlier edit as image to reuse its pixels. For panorama inpainting provide a matching mask, white where repainting is desired.",
+        "Edit one or more images. Pass an image_id returned by generation or an earlier edit as image to reuse its pixels. Supply a prompt for an edit. Panorama inpainting needs a matching mask, white where repainting is desired. For layer-decomposition use one image, optional caption as prompt, and omit size, mask and n.",
         image,
-        &["image", "prompt"],
+        &["image"],
     );
     let audio = json!({"file":files,"language":text,"prompt":text,"response_format":{"enum":["json","text","verbose_json","srt","vtt"]},
         "timestamp_granularities":{"type":"array","items":{"enum":["word","segment"]}}});

@@ -70,6 +70,9 @@ const CAP_LABEL = {
   segmentation: 'segmentation',
   ocr: 'OCR',
   upscaling: 'upscaling',
+  'layer-decomposition': 'RGBA layers',
+  'emotion-recognition': 'emotion recognition',
+  'speech-to-speech': 'speech to speech',
 };
 const SORTS = [
   ['recommended', 'Recommended'],

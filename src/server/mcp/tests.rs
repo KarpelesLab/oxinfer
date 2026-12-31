@@ -485,7 +485,7 @@ fn local_image_actions_follow_the_pipeline_even_before_loading() {
         models.iter().map(|m| m["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
     };
     assert_eq!(ids("oxinfer_generate_image"), ["alias", "paint", "plain"]);
-    assert_eq!(ids("oxinfer_edit_image"), ["alias", "paint"]);
+    assert_eq!(ids("oxinfer_edit_image"), ["alias", "layers", "paint"]);
     let args = json!({"name":"oxinfer_models","arguments":{"capabilities":["text-to-image","image-edit"],"loaded":false}});
     let page = rpc(&api, "tools/call", args, "boot");
     let filtered = &page["result"]["structuredContent"];
@@ -497,7 +497,10 @@ fn local_image_actions_follow_the_pipeline_even_before_loading() {
         list.iter().find(|m| m["id"] == "alias").unwrap()["capabilities"],
         json!(["text-to-image", "image-edit"])
     );
-    assert_eq!(list.iter().find(|m| m["id"] == "layers").unwrap()["capabilities"], json!([]));
+    assert_eq!(
+        list.iter().find(|m| m["id"] == "layers").unwrap()["capabilities"],
+        json!(["layer-decomposition"])
+    );
 }
 
 #[test]
