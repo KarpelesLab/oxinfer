@@ -26,13 +26,15 @@ pub(super) fn tools(ctx: &Context<'_>) -> Vec<Value> {
     let cached = json!({"type":"boolean","description":"Files detected on this node, including the requested GGUF quant. Completeness is checked at load time."});
     let mut models = page.clone();
     models["loaded"] = flag.clone();
+    models["compact"] = json!({"type":"boolean","default":false,
+        "description":"Omit cluster and local details. Resolve each model's action_set in the page's action_sets. Locations use unique member names or IDs."});
     models["min_context"] =
         json!({"type":"integer","minimum":1,"description":"Minimum advertised conversation length in tokens. Excludes unknown limits."});
     models["video_pipeline"] = json!({"enum":["h3","ltx","joi",crate::longcat_avatar::PIPELINE],"description":"Video pipeline behind a served ID, including aliases."});
     models["sort"] = json!({"enum":["id","availability"],"default":"id","description":"Availability prefers usable models, then loaded, then downloaded. Ties use ID order."});
     if ctx.admin || ctx.user {
         models["cached"] = cached.clone();
-        models["member"] = json!({"type":"string","minLength":1,"description":"Cluster member ID. Require a cached, loading or loaded copy there. With loaded=true require residency there. Does not force routing."});
+        models["member"] = json!({"type":"string","minLength":1,"description":"Cluster member ID or unique name. Require a cached, loading or loaded copy there. With loaded=true require residency there. Does not force routing."});
         models["downloaded"] = json!({"type":"boolean","description":"Present here or reported available on a peer or cluster member."});
         models["usable"] = json!({"type":"boolean","description":"Listed or routable on demand. A listed model may need a download."});
     }
@@ -378,6 +380,77 @@ fn served_page(args: &Value, rows: &BTreeMap<String, Value>) -> Result {
     page(args, candidates.into_iter())
 }
 
+// Compact labels must round-trip through the member filter. An ID wins
+// over a name, and duplicate or blank names keep their original IDs.
+fn member_names(cluster: &Value) -> BTreeMap<&str, &str> {
+    let nodes = array(cluster, "members");
+    let mut counts = BTreeMap::new();
+    for node in nodes {
+        for key in ["name", "id"] {
+            if let Some(s) = node[key].as_str() {
+                *counts.entry(s).or_insert(0usize) += 1;
+            }
+        }
+    }
+    nodes
+        .iter()
+        .filter_map(|node| {
+            let id = node["id"].as_str()?;
+            let name = node["name"].as_str()?;
+            (!name.trim().is_empty() && counts[name] == 1).then_some((id, name))
+        })
+        .collect()
+}
+
+fn inventory_page(args: &Value, rows: &BTreeMap<String, Value>, cluster: &Value, admin: bool) -> Result {
+    let compact = args["compact"] == true;
+    let labels = member_names(cluster);
+    let mut filters = args.clone();
+    if let Some(member) = args["member"].as_str()
+        && let Some((id, _)) = labels.iter().find(|(_, label)| **label == member)
+    {
+        filters["member"] = json!(id);
+    }
+    let mut data = served_page(&filters, rows)?;
+    if !compact {
+        if !cluster.is_null() {
+            data["cluster"] = members(cluster, admin);
+        }
+        return Ok(data);
+    }
+
+    // Group by the exact action list. Even two chat models may route to
+    // different tools. Only include sets actually used on this page.
+    let mut sets = Vec::<Value>::new();
+    for model in data["models"].as_array_mut().unwrap() {
+        let fields = model.as_object_mut().unwrap();
+        let actions = fields.remove("actions").unwrap_or_else(|| json!([]));
+        let index = sets.iter().position(|set| set == &actions).unwrap_or_else(|| {
+            sets.push(actions);
+            sets.len() - 1
+        });
+        fields.insert("action_set".into(), json!(index));
+        for key in ["local", "state", "modalities", "checkpoint_bytes"] {
+            fields.remove(key);
+        }
+        for key in ["loaded_on", "loading_on", "cached_on"] {
+            if let Some(nodes) = fields.get_mut(key).and_then(Value::as_array_mut) {
+                if nodes.is_empty() {
+                    fields.remove(key);
+                    continue;
+                }
+                for node in nodes {
+                    if let Some(label) = node.as_str().and_then(|id| labels.get(id)) {
+                        *node = json!(label);
+                    }
+                }
+            }
+        }
+    }
+    data["action_sets"] = Value::Array(sets);
+    Ok(data)
+}
+
 fn models(ctx: &Context<'_>, args: &Value) -> Result {
     validate_capabilities(args)?;
     let served = get(ctx, "/v1/models")?;
@@ -474,11 +547,7 @@ fn models(ctx: &Context<'_>, args: &Value) -> Result {
             row["downloaded"] = json!(row["downloaded"] == true || ctx.api.peers.has_downloaded(id));
         }
     }
-    let mut data = served_page(args, &rows)?;
-    if !cluster.is_null() {
-        data["cluster"] = members(&cluster, ctx.admin);
-    }
-    Ok(data)
+    inventory_page(args, &rows, &cluster, ctx.admin)
 }
 
 // The web UI is optional. Its catalog uses the same cache and advisor regardless of whether
@@ -754,6 +823,50 @@ mod tests {
             &json!({"variants":[{"memory_gb":null}]})
         ));
         assert!(variant_matches(&json!({}), &json!({})));
+    }
+
+    #[test]
+    fn compact_inventory_preserves_routes_and_unambiguous_names() {
+        let cluster = json!({"members":[
+            {"id":"id1","name":"spark-4361","disk_free":999},
+            {"id":"id2","name":"shared"}, {"id":"id3","name":"shared"}, {"id":"id4","name":"id2"}
+        ]});
+        let rows = ["a", "b", "c"]
+            .into_iter()
+            .map(|id| {
+                let tools = actions(Some("chat"), &[], None, id == "c");
+                (
+                    id.to_owned(),
+                    json!({"id":id,"actions":tools,"kind":"chat","local":{"memory":456},
+                "cached_on":["id1","id2","id3","id4","gone"],"loaded_on":["id1"],"loading_on":[]}),
+                )
+            })
+            .collect();
+        let full = inventory_page(&json!({}), &rows, &cluster, true).unwrap();
+        let small = inventory_page(&json!({"compact":true,"member":"spark-4361","loaded":true}), &rows, &cluster, true).unwrap();
+        assert_eq!(small["total"], 3);
+        assert_eq!(small["models"][0]["cached_on"], json!(["spark-4361", "id2", "id3", "id4", "gone"]));
+        assert_eq!(full["models"][0]["loaded_on"], json!(["id1"]));
+        assert!(small.get("cluster").is_none());
+        assert_eq!(array(&small, "action_sets").len(), 2);
+        for (row, original) in array(&small, "models").iter().zip(array(&full, "models")) {
+            assert!(row.get("local").is_none() && row.get("loading_on").is_none() && row.get("actions").is_none());
+            assert_eq!(
+                small["action_sets"][row["action_set"].as_u64().unwrap() as usize],
+                original["actions"]
+            );
+        }
+        let next = inventory_page(
+            &json!({"compact":true,"action":"oxinfer_complete","offset":1,"limit":1}),
+            &rows,
+            &cluster,
+            false,
+        )
+        .unwrap();
+        assert_eq!(next["total"], 2);
+        assert_eq!(next["models"][0]["id"], "b");
+        assert_eq!(array(&next, "action_sets").len(), 1);
+        assert!(small.to_string().len() < full.to_string().len());
     }
 
     #[test]

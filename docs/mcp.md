@@ -116,6 +116,13 @@ Use **`oxinfer_models`** for inference IDs. Pass an exact `model`, a
 case-insensitive `query`, a `kind`, an `action` or a `loaded` flag. Administrators and
 users can also filter by `usable`, `downloaded`, `cached` and `member`.
 
+For smaller responses, pass `"compact":true`. The page omits cluster and
+local resource details. Read each row's tools as
+`result.action_sets[model.action_set]`. This index is local to the page.
+Nonempty `cached_on`, `loaded_on` and `loading_on` lists use unique node
+names and fall back to IDs for ambiguous or missing names. Either form
+works in the `member` filter. Full responses always use stable IDs.
+
 To find a chat model for a tool-using agent, call `oxinfer_models` with
 
 ```json
@@ -144,7 +151,7 @@ To find a chat model for a tool-using agent, call `oxinfer_models` with
   a peer or cluster member. The loader checks completeness. `loaded` means
   resident, so prefer a suitable loaded model when latency matters.
 - Match `loaded_on`, `loading_on` and `cached_on` IDs to `cluster.members`.
-  Use `member` with a member ID to find cached, loading or loaded copies
+  Use `member` with an ID or unique member name to find cached, loading or loaded copies
   there. With this filter, `loaded` tests residency on that member. The
   returned `loaded` field still describes the cluster as a whole. The
   filter leaves request routing unchanged. For
