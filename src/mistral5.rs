@@ -1827,16 +1827,49 @@ impl<T> SendSel<T> {
     }
 }
 
-/// A four-tap depthwise convolution on a complete window of one
-/// projection. Read each weight and input once, then write only the
-/// final SiLU value. Keep the zero and tap order of the history path.
-fn gdp_conv4(dst: &mut [f32], x: &[f32], weights: &[f32], stride: usize) {
-    let n = dst.len();
-    let [a, b, c, d] = [0, 1, 2, 3].map(|j| &x[j * n..(j + 1) * n]);
-    let [p, q, r, s] = [0, 1, 2, 3].map(|j| &weights[j * stride..j * stride + n]);
-    for i in 0..n {
-        dst[i] = silu(0. + p[i] * a[i] + q[i] * b[i] + r[i] * c[i] + s[i] * d[i]);
-    }
+/// Four-tap Q, K and V convolutions. Spread short passes across channels
+/// so a one-token step also computes the exponentials in parallel.
+fn gdp_conv4(mixed: &mut [f32], history: &[f32], projections: [&[f32]; 3], widths: [usize; 3], weights: &[f32]) {
+    const PARTS: usize = 16;
+    let [nq, nk, nv] = widths;
+    let ch = nq + nk + nv;
+    // Keep each task within one token, breaking large rows into tiles
+    // if there are too few tokens to occupy the pool.
+    let parts = if ch >= 8192 && ch.is_multiple_of(PARTS) && mixed.len() / ch <= crate::pool::threads() / 2 {
+        PARTS
+    } else {
+        1
+    };
+    let size = ch / parts;
+    for_chunks(mixed, size, mixed.len() > size, |i, row| {
+        let ti = i / parts;
+        let start = i % parts * size;
+        let mut project = |offset: usize, width: usize, src: &[f32]| {
+            let lo = start.max(offset);
+            let hi = (start + size).min(offset + width);
+            if hi <= lo {
+                return;
+            }
+            let n = hi - lo;
+            let dst = &mut row[lo - start..hi - start];
+            // Older inputs are concatenated Q | K | V rows. Current
+            // inputs live in separate projection arrays.
+            let [a, b, c, d] = [0, 1, 2, 3].map(|j| {
+                if ti + j < 3 {
+                    &history[(ti + j) * ch + lo..][..n]
+                } else {
+                    &src[(ti + j - 3) * width + lo - offset..][..n]
+                }
+            });
+            let [p, q, r, s] = [0, 1, 2, 3].map(|j| &weights[j * ch + lo..][..n]);
+            for i in 0..n {
+                dst[i] = silu(0.0 + p[i] * a[i] + q[i] * b[i] + r[i] * c[i] + s[i] * d[i]);
+            }
+        };
+        project(0, nq, projections[0]);
+        project(nq, nk, projections[1]);
+        project(nq + nk, nv, projections[2]);
+    });
 }
 
 /// `(clamp tanh(relu(x) / clamp))^2` in place: the squared ReLU of a pre-activation clamped
@@ -4011,40 +4044,34 @@ impl<'a> Mistral5Model<'a> {
                 row[nq + nk..].copy_from_slice(&v[ti * nv..(ti + 1) * nv]);
             };
             let mut mixed = crate::kernels::Scratch::new(t * ch);
-            for_chunks(&mut mixed, ch, t > 1, |ti, row| {
-                if kn == 4 && ti >= history {
-                    let mut project = |offset: usize, width: usize, src: &[f32]| {
-                        let first = (ti - history) * width;
-                        gdp_conv4(&mut row[offset..offset + width], &src[first..], &m.conv_w[offset..], ch);
-                    };
-                    project(0, nq, q);
-                    project(nq, nk, k);
-                    project(nq + nk, nv, v);
-                    return;
-                }
-                row.fill(0.0);
-                for j in 0..kn {
-                    let w = &m.conv_w[j * ch..(j + 1) * ch];
-                    let mut add = |offset: usize, src: &[f32]| {
-                        let o = &mut row[offset..offset + src.len()];
-                        for ((y, &x), &a) in o.iter_mut().zip(src).zip(&w[offset..]) {
-                            *y += a * x;
+            if kn == 4 {
+                gdp_conv4(&mut mixed, conv, [q, k, v], [nq, nk, nv], &m.conv_w);
+            } else {
+                for_chunks(&mut mixed, ch, t > 1, |ti, row| {
+                    row.fill(0.0);
+                    for j in 0..kn {
+                        let w = &m.conv_w[j * ch..(j + 1) * ch];
+                        let mut add = |offset: usize, src: &[f32]| {
+                            let o = &mut row[offset..offset + src.len()];
+                            for ((y, &x), &a) in o.iter_mut().zip(src).zip(&w[offset..]) {
+                                *y += a * x;
+                            }
+                        };
+                        let i = ti + j;
+                        if i < history {
+                            add(0, &conv[i * ch..(i + 1) * ch]);
+                        } else {
+                            let i = i - history;
+                            add(0, &q[i * nq..(i + 1) * nq]);
+                            add(nq, &k[i * nk..(i + 1) * nk]);
+                            add(nq + nk, &v[i * nv..(i + 1) * nv]);
                         }
-                    };
-                    let i = ti + j;
-                    if i < history {
-                        add(0, &conv[i * ch..(i + 1) * ch]);
-                    } else {
-                        let i = i - history;
-                        add(0, &q[i * nq..(i + 1) * nq]);
-                        add(nq, &k[i * nk..(i + 1) * nk]);
-                        add(nq + nk, &v[i * nv..(i + 1) * nv]);
                     }
-                }
-                for o in row.iter_mut() {
-                    *o = silu(*o);
-                }
-            });
+                    for o in row.iter_mut() {
+                        *o = silu(*o);
+                    }
+                });
+            }
             if let Some(rec) = sq.rec.as_deref_mut() {
                 rec.s0 = state.to_vec();
                 rec.conv0 = conv.to_vec();
@@ -4821,18 +4848,31 @@ pub(crate) mod tests {
 
     #[test]
     fn gdp_conv4_matches_taps_in_sequence() {
-        for width in [1, 7, 32, 96, 128, 3072] {
-            let stride = width + 9;
-            let x = (0..4 * width).map(|i| ((i * 97 % 431) as f32 - 210.) * 0.071).collect::<Vec<_>>();
-            let w = (0..4 * stride).map(|i| ((i * 13 % 29) as f32 - 15.) * 0.321).collect::<Vec<_>>();
-            let mut out = vec![f32::NAN; width];
-            gdp_conv4(&mut out, &x, &w[5..], stride);
-            for (i, y) in out.iter().enumerate() {
-                let mut sum = 0.;
-                for j in 0..4 {
-                    sum += w[5 + j * stride + i] * x[j * width + i];
+        for widths in [[1, 7, 32], [96, 192, 128], [1024, 4097, 3072], [3072, 9216, 4608]] {
+            let ch = widths.iter().sum::<usize>();
+            let rows = (0..8 * ch).map(|i| ((i * 97 % 431) as f32 - 210.) * 0.071).collect::<Vec<_>>();
+            let w = (0..4 * ch).map(|i| ((i * 13 % 29) as f32 - 15.) * 0.321).collect::<Vec<_>>();
+            let (history, current) = rows.split_at(3 * ch);
+            let mut offset = 0;
+            let projections = widths.map(|width| {
+                let mut p = Vec::new();
+                for row in current.chunks_exact(ch) {
+                    p.extend_from_slice(&row[offset..offset + width]);
                 }
-                assert_eq!(y.to_bits(), silu(sum).to_bits(), "width {width} channel {i}");
+                offset += width;
+                p
+            });
+            for t in [1, 2, 5] {
+                let mut out = vec![f32::NAN; t * ch];
+                let inputs = std::array::from_fn(|j| &projections[j][..t * widths[j]]);
+                gdp_conv4(&mut out, history, inputs, widths, &w);
+                for (i, y) in out.iter().enumerate() {
+                    let mut sum = 0.;
+                    for j in 0..4 {
+                        sum += w[j * ch + i % ch] * rows[j * ch + i];
+                    }
+                    assert_eq!(y.to_bits(), silu(sum).to_bits(), "{widths:?} {t} {i}");
+                }
             }
         }
     }
