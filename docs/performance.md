@@ -8888,6 +8888,39 @@ median of six passes.
 | 6 | 2766 → 848 | 4429 → 3720 |
 | 8 | 572 → 371 | 1808 → 1805 |
 
+#### Q4_K and Q5_K integer sums on x86 (December 31)
+
+With Q8K activations, each 256-weight block needs two integer sums,
+one for the scaled products and one for the minimum correction. AVX2
+and AVX-512 VNNI now reduce them together and convert the pair to float
+in one instruction. Each pair of sub-block scales fits in 16 bits even
+after multiplication (at most 63 × 31). AVX2 computes all eight products
+together. The two floating-point multiply-adds keep their original order.
+
+These are **nanoseconds of thread CPU time per 256 weights per input
+row** on the Threadripper 9970X, with synthetic 1024 × 2048 matrices
+and prequantized activations. The standalone row kernels ran seven
+interleaved passes each, twice on each of three pinned cores in turn.
+The table gives the median of the six per-run medians. Every pass
+checked the output bits.
+
+| Instruction set | Weights | 1 input row | 3 rows | 5 rows |
+|---|---|---:|---:|---:|
+| AVX2 | Q4_K | 8.25 → 6.05 | 6.52 → 5.10 | 5.99 → 4.70 |
+| AVX2 | Q5_K | 10.18 → 7.57 | 6.71 → 5.59 | 6.37 → 5.14 |
+| AVX-512 VNNI | Q4_K | 5.53 → 5.10 | 3.84 → 3.45 | 3.58 → 3.29 |
+| AVX-512 VNNI | Q5_K | 6.67 → 6.02 | 4.29 → 3.68 | 3.55 → 3.60 |
+
+Larger matrices with three workers running concurrently gave mixed
+results. On Qwen4-35B-A3B GSQ-RCO IQ2_S, the 248320 × 2048 Q5_K
+output head took a median 8.45 → 8.30 ms per decode token on 12 threads
+and 12.15 → 11.50 ms on eight threads with `OXINFER_SIMD=avx2`.
+Each comparison used A, B, B, A order twice on a shared host, with
+119 prompt and 24 generated tokens on 12 threads, 68 and 16 on eight.
+All greedy outputs matched. Separate checks compared every logit
+before and after, including prompt chunks of 3, 8 and 64 on the native
+path and 3 and 32 on AVX2. All five comparisons were byte-identical.
+
 #### Inkling-2-Mini decoding on Metal (November 2026)
 
 The goal of this round was the 125 tok/s of decoding (and 1750 of prefill) reported for

@@ -2703,12 +2703,13 @@ pub(super) fn q8k_kind(kind: GgmlType) -> bool {
     matches!(kind, GgmlType::Q4_K | GgmlType::Q5_K)
 }
 
-/// The sum of the eight i32 lanes.
+/// Four interleaved pairs of partial integer sums (scaled products,
+/// minima). Finish both reductions together before converting to f32.
 #[inline(always)]
-unsafe fn hsum_i32(v: __m256i) -> i32 {
-    let s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
-    let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0b01_00_11_10>(s));
-    _mm_cvtsi128_si32(_mm_add_epi32(s, _mm_shuffle_epi32::<0b10_11_00_01>(s)))
+unsafe fn k_sum_pair(v: __m256i) -> (f32, f32) {
+    let p = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+    let sums = _mm_cvtepi32_ps(_mm_add_epi32(p, _mm_shuffle_epi32::<0x4e>(p)));
+    (_mm_cvtss_f32(sums), _mm_cvtss_f32(_mm_shuffle_ps::<0x55>(sums, sums)))
 }
 
 /// Rows `r0..r1` of `m` (Q4_K or Q5_K) against TC activation rows in their [`crate::quant::Q8K`]
@@ -2800,27 +2801,34 @@ unsafe fn q4k_k<const TC: usize, const FIVE: bool>(row: *const u8, n_in: usize, 
             w[2 * j] = lo;
             w[2 * j + 1] = hi;
         }
-        let sc8 = sc.to_le_bytes();
+        let sc = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(sc as i64));
         for c in 0..TC {
             let xq = x.kq.add(c * n_in + sb * QK_K);
             let ks = x.ks.add(c * n_in / 32 + sb * 8);
+            // The scales (0..63 and 1..31) fit in the low half-word
+            // of each i32. Duplicate their product for both input pairs
+            // of madd, then broadcast one i32 per sub-block.
+            let f = _mm256_mullo_epi16(sc, _mm256_loadu_si256(ks.cast()));
+            let dup = _mm_setr_epi8(0, 1, 0, 1, 4, 5, 4, 5, 8, 9, 8, 9, 12, 13, 12, 13);
+            let fs = _mm256_shuffle_epi8(f, _mm256_broadcastsi128_si256(dup));
             let mut s = _mm256_setzero_si256();
             for k in 0..8 {
                 // |w * x| pairs stay below 2 * 31 * 127 and the factors `sc * ks` below 63 * 31:
                 // no saturation, and each sub-block's sum fits i32 (see `quant::Q8K`).
                 let p = _mm256_maddubs_epi16(w[k], _mm256_loadu_si256(xq.add(32 * k) as *const __m256i));
-                let f = _mm256_set1_epi16((sc8[k] as i32 * *ks.add(k)) as i16);
+                let f = _mm256_permutevar8x32_epi32(fs, _mm256_set1_epi32(k as i32));
                 s = _mm256_add_epi32(s, _mm256_madd_epi16(p, f));
             }
-            let si = hsum_i32(s);
             let kb = x.kbs.add(c * n_in / 16 + sb * 16);
-            let sm = hsum_i32(_mm256_add_epi32(
+            let m = _mm256_add_epi32(
                 _mm256_mullo_epi32(mlo, _mm256_loadu_si256(kb as *const __m256i)),
                 _mm256_mullo_epi32(mhi, _mm256_loadu_si256(kb.add(8) as *const __m256i)),
-            ));
+            );
+            let v = _mm256_add_epi32(_mm256_unpacklo_epi32(s, m), _mm256_unpackhi_epi32(s, m));
+            let (si, sm) = k_sum_pair(v);
             let dx = *x.kd.add(c * n_in / QK_K + sb);
-            acc[c] = (si as f32).mul_add(d * dx, acc[c]);
-            acc[c] = (-(sm as f32)).mul_add(dmin * dx, acc[c]);
+            acc[c] = si.mul_add(d * dx, acc[c]);
+            acc[c] = (-sm).mul_add(dmin * dx, acc[c]);
         }
     }
     acc
@@ -2883,7 +2891,7 @@ unsafe fn q4k_wide<const TC: usize, const FIVE: bool>(row: *const u8, n_in: usiz
         for c in 0..TC {
             let xq = x.kq.add(c * n_in + sb * QK_K);
             let ks = x.ks.add(c * n_in / 32 + sb * 8);
-            let f = _mm512_castsi256_si512(_mm256_mullo_epi32(sc, _mm256_loadu_si256(ks.cast())));
+            let f = _mm512_castsi256_si512(_mm256_mullo_epi16(sc, _mm256_loadu_si256(ks.cast())));
             let mut s = _mm512_setzero_si512();
             for k in 0..4 {
                 // Factor i is in half-word 2i. Each factor fits i16 (at most 63 * 31).
@@ -2895,12 +2903,13 @@ unsafe fn q4k_wide<const TC: usize, const FIVE: bool>(row: *const u8, n_in: usiz
                 let p = _mm512_maddubs_epi16(w[k], _mm512_loadu_si512(xq.add(64 * k).cast()));
                 s = _mm512_dpwssd_epi32(s, p, _mm512_permutexvar_epi16(idx, f));
             }
-            let si = _mm512_reduce_add_epi32(s);
             let kb = x.kbs.add(c * n_in / 16 + sb * 16);
-            let sm = _mm512_reduce_add_epi32(_mm512_mullo_epi32(mins, _mm512_loadu_si512(kb.cast())));
+            let m = _mm512_mullo_epi32(mins, _mm512_loadu_si512(kb.cast()));
+            let v = _mm512_add_epi32(_mm512_unpacklo_epi32(s, m), _mm512_unpackhi_epi32(s, m));
+            let (si, sm) = k_sum_pair(_mm256_add_epi32(_mm512_castsi512_si256(v), _mm512_extracti64x4_epi64::<1>(v)));
             let dx = *x.kd.add(c * n_in / QK_K + sb);
-            acc[c] = (si as f32).mul_add(d * dx, acc[c]);
-            acc[c] = (-(sm as f32)).mul_add(dmin * dx, acc[c]);
+            acc[c] = si.mul_add(d * dx, acc[c]);
+            acc[c] = (-sm).mul_add(dmin * dx, acc[c]);
         }
     }
     acc
@@ -3911,8 +3920,8 @@ mod tests {
     /// Use the same Q8K activations in both kernels. Include the extremes of each
     /// weight field, activation blocks at full scale and a nonzero first row.
     #[test]
-    fn wide_k_rows_match_avx2_bit_for_bit() {
-        if !crate::kernels::i8gemm::cpu_has_vnni512() {
+    fn k_rows_match_scalar_integer_sums_bit_for_bit() {
+        if !crate::kernels::simd::avx2() {
             return;
         }
         let mut seed = 72;
@@ -3932,17 +3941,46 @@ mod tests {
                     .collect();
                 let xa = crate::quant::quantize_act_with(&input, 9, n, false, true);
                 let act = Act::new(&xa, 1);
-                // SAFETY: the feature checks above cover both kernels. Eight activation
-                // rows remain and the outputs each hold 8 rows of 13 values.
-                unsafe {
-                    let mut want = [0f32; 8 * 13];
-                    let mut got = want;
-                    for c in 0..8 {
-                        rows_k_inner::<1, false>(&m, &act.at(c), want.as_mut_ptr().add(c * 13), 13, 0, 13);
+                let x = xa.k.as_ref().unwrap();
+                let five = kind == GgmlType::Q5_K;
+                let mut want = [0f32; 8 * 13];
+                // Accumulate each weight and its minimum in separate integer
+                // sums, applying the activation sub-scale one element at a time.
+                for (i, out) in want.iter_mut().enumerate() {
+                    let first = (i / 13 + 1) * n;
+                    for (sb, block) in m.row(i % 13).chunks_exact(kind.type_size()).enumerate() {
+                        // SAFETY: AVX2/F16C checked above, full block header present.
+                        let (d, dm, sc, mn) = unsafe { k_factors(block.as_ptr()) };
+                        let mut sum = 0;
+                        let mut offset = 0;
+                        let at = first + sb * QK_K;
+                        for j in 0..QK_K {
+                            let g = j / 32;
+                            let q = block[(if five { 48 } else { 16 }) + g / 2 * 32 + j % 32];
+                            let lo = (q >> (4 * (g % 2))) & 15;
+                            let hi = if five { ((block[16 + j % 32] >> g) & 1) << 4 } else { 0 };
+                            let a = i32::from(x.q[at + j]) * x.s[(at + j) / 32];
+                            sum += a * i32::from(lo | hi) * i32::from(sc.to_le_bytes()[g]);
+                            offset += a * i32::from(mn.to_le_bytes()[g]);
+                        }
+                        let dx = x.d[at / QK_K];
+                        *out = (sum as f32).mul_add(d * dx, *out);
+                        *out = (-(offset as f32)).mul_add(dm * dx, *out);
                     }
-                    rows_k_wide::<3>(&m, &act, got.as_mut_ptr(), 13, 0, 13);
-                    rows_k_wide::<5>(&m, &act.at(3), got.as_mut_ptr().add(3 * 13), 13, 0, 13);
-                    assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits), "{kind} width {n}");
+                }
+                // SAFETY: eight activation rows remain, and the output covers
+                // all 13 rows of each. The wide kernel has its own feature check.
+                unsafe {
+                    let mut got = [0f32; 8 * 13];
+                    rows_k_inner::<1, false>(&m, &act, got.as_mut_ptr(), 13, 0, 13);
+                    rows_k_inner::<7, false>(&m, &act.at(1), got.as_mut_ptr().add(13), 13, 0, 13);
+                    assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits), "{kind} width {n} AVX2");
+                    if crate::kernels::i8gemm::cpu_has_vnni512() {
+                        got.fill(f32::NAN);
+                        rows_k_wide::<3>(&m, &act, got.as_mut_ptr(), 13, 0, 13);
+                        rows_k_wide::<5>(&m, &act.at(3), got.as_mut_ptr().add(3 * 13), 13, 0, 13);
+                        assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits), "{kind} width {n} VNNI");
+                    }
                 }
             }
         }
