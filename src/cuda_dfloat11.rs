@@ -3,7 +3,7 @@
 //! reconstruct one matrix (or a gate/up pair) for the usual BF16 kernels.
 
 use super::{CudaBackend, CudaWeight, DevBlock, DeviceWeight, WeightRef};
-use crate::dfloat11::{BYTES_PER_BLOCK, BYTES_PER_THREAD, THREADS_PER_BLOCK, encode};
+use crate::dfloat11::{BYTES_PER_BLOCK, BYTES_PER_THREAD, THREADS_PER_BLOCK, encode_parallel};
 use std::ffi::c_void;
 
 const _: () = assert!(THREADS_PER_BLOCK == 512 && BYTES_PER_THREAD == 8);
@@ -106,7 +106,7 @@ impl CudaBackend {
         }))?;
         // Only accept freshly encoded streams. The kernel trusts restart
         // positions, links and lengths produced by the encoder.
-        let s = encode(w).ok()?;
+        let s = encode_parallel(w, crate::pool::get()).ok()?;
         let original = std::mem::size_of_val(w);
         let bytes = s.encoded_exponent.len();
         // One 32-bit lookahead after the last 64-bit region. Place all
