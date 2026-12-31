@@ -1041,6 +1041,12 @@ impl Mistral5Model<'_> {
         self.dev_plan().map_or(0, |_| RMAX)
     }
 
+    /// Rows the output projection can read together. A streamed head
+    /// can stay on the host even when the trunk runs on the device.
+    pub(super) fn dev_head_rows(&self) -> usize {
+        self.dev_plan().filter(|p| p.head.is_some()).map_or(0, |_| RMAX)
+    }
+
     /// The blocks of a pass on the device, from the streams `x` (`[rows, streams * dim]`) to
     /// the final hidden states (`[rows, dim]`): `rows` consecutive tokens of `sess[0]` from
     /// position `start` (`seq`), or one token of each of `rows` sessions. `layers` and `feats`

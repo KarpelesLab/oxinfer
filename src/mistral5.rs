@@ -4346,6 +4346,10 @@ impl crate::generate::TextLm for Mistral5Model<'_> {
         let hs = Mistral5Model::forward_rows(self, sess, tokens);
         let v = self.cfg.vocab_size;
         let per = rows_width();
+        // The Metal step plan also has an exact eight-row head. Splitting
+        // eight sessions into seven and one reads that matrix twice.
+        #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+        let per = per.max(self.dev_head_rows());
         let _wide = (per > decode_max_tokens()).then(|| crate::kernels::decode_max_scope(per));
         hs.chunks(per * self.cfg.dim)
             .flat_map(|rows| {
