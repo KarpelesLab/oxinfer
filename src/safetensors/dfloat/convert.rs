@@ -5,7 +5,7 @@ use crate::dfloat11::encode_parallel;
 use crate::safetensors::{as_bytes, dtype_size};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -160,6 +160,7 @@ pub fn pack(input: &Path, output: &Path) -> Result<usize> {
     ensure!(cfg.get("dfloat11_config").is_none(), "model already has a dfloat11_config");
     let files = sources(input, false)?;
     let mut shapes = Shapes::new();
+    let mut seen = HashSet::new();
     let mut out = Output::new(output)?;
     for file in files {
         let s = SafeTensors::open(&file, false)?;
@@ -167,6 +168,9 @@ pub fn pack(input: &Path, output: &Path) -> Result<usize> {
         let mut names: Vec<_> = s.names().collect();
         names.sort();
         for name in names {
+            // Compression replaces the original name with six part names.
+            // A raw copy in another shard would evade output-name checks.
+            ensure!(seen.insert(name.clone()), "duplicate input tensor {name}");
             ensure!(
                 !name.rsplit_once('.').is_some_and(|(_, k)| super::PARTS.contains(&k)),
                 "reserved DFloat11 name {name}"
@@ -286,6 +290,27 @@ mod tests {
         let bad = root.path().join("bad");
         assert!(unpack(&packed, &bad).is_err());
         assert!(!bad.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn pack_rejects_duplicate_names_across_compressed_and_raw_shards() -> Result<()> {
+        let root = TestDir::new("dfloat11-duplicate");
+        fs::write(root.path().join("config.json"), "{}")?;
+        for (shard, n) in [(1, 2048), (2, 2047)] {
+            let dir = root.path().join(shard.to_string());
+            let mut out = Output::new(&dir)?;
+            out.append([tensor("linear.weight", "BF16", &[1, n], &vec![0; 2 * n])])?;
+            out.finish(root.path(), json!({}))?;
+            fs::rename(
+                dir.join("model-weights-00001.safetensors"),
+                root.path().join(format!("model-{shard}-of-2.safetensors")),
+            )?;
+        }
+        let packed = root.path().join("packed");
+        let err = pack(root.path(), &packed).unwrap_err();
+        assert!(err.to_string().contains("duplicate input tensor linear.weight"));
+        assert!(!packed.exists());
         Ok(())
     }
 
