@@ -293,13 +293,12 @@ unsafe fn quantize_group(
 }
 
 /// `R` rows of one column block, unpacked: `q[r * kn + i]` int8, `s` and `m` per 16 inputs
-/// (`[r * kn / 16 + g]`), `n16` / `n32` the `-128 * sum(q)` of each 16 / 32 inputs.
+/// (`[r * kn / 16 + g]`), `bias` the `-128 * sum(q)` per scale group of 16 or 32 inputs.
 struct Tile {
     q: Vec<i8>,
     s: Vec<f32>,
     m: Vec<f32>,
-    n16: Vec<i32>,
-    n32: Vec<i32>,
+    bias: Vec<i32>,
     /// Partial sums of a job: `[row group][token group][R][T]`.
     acc: Vec<f32>,
 }
@@ -310,8 +309,7 @@ impl Tile {
             q: Vec::new(),
             s: Vec::new(),
             m: Vec::new(),
-            n16: Vec::new(),
-            n32: Vec::new(),
+            bias: Vec::new(),
             acc: Vec::new(),
         }
     }
@@ -320,44 +318,93 @@ impl Tile {
             self.q.resize(R * kb, 0);
             self.s.resize(R * kb / 16, 0.0);
             self.m.resize(R * kb / 16, 0.0);
-            self.n16.resize(R * kb / 16, 0);
-            self.n32.resize(R * kb / 32, 0);
+            self.bias.resize(R * kb / 16, 0);
         }
     }
 
     /// Columns `k0..k0 + kn` of rows `r..r + R` of `m` (rows from `r1` on as zeros).
     #[target_feature(enable = "avx512f,avx512bw,avx2,fma")]
-    unsafe fn fill<M: QMat + ?Sized>(&mut self, m: &M, r: usize, r1: usize, k0: usize, kn: usize) {
-        let (g16, g32) = (kn / 16, kn / 32);
+    unsafe fn fill<M: QMat + ?Sized>(&mut self, m: &M, r: usize, r1: usize, k0: usize, kn: usize, sc16: bool) {
+        let g16 = kn / 16;
+        let groups = if sc16 { g16 } else { kn / 32 };
         for i in 0..R {
             let (q, s, mn) = (
                 self.q.as_mut_ptr().add(i * kn),
                 self.s.as_mut_ptr().add(i * g16),
                 self.m.as_mut_ptr().add(i * g16),
             );
-            let (n16, n32) = (self.n16.as_mut_ptr().add(i * g16), self.n32.as_mut_ptr().add(i * g32));
+            let bias = &mut self.bias[i * groups..(i + 1) * groups];
             if r + i >= r1 {
                 std::ptr::write_bytes(q, 0, kn);
                 std::ptr::write_bytes(s, 0, g16);
                 std::ptr::write_bytes(mn, 0, g16);
-                std::ptr::write_bytes(n16, 0, g16);
-                std::ptr::write_bytes(n32, 0, g32);
+                bias.fill(0);
                 continue;
             }
             m.unpack_cols_i8(r + i, k0, k0 + kn, q, s, mn);
-            // -128 * sum(q) per 16 and per 32: sums of `q + 128` over 8 bytes by `psadbw`.
-            let bias = _mm256_set1_epi8(-128);
-            for b in 0..g32 {
-                let v = _mm256_xor_si256(_mm256_loadu_si256(q.add(32 * b) as *const __m256i), bias);
-                let sad = _mm256_sad_epu8(v, _mm256_setzero_si256());
-                let mut t = [0u64; 4];
-                _mm256_storeu_si256(t.as_mut_ptr() as *mut __m256i, sad);
-                let lo = (t[0] + t[1]) as i32 - 128 * 16;
-                let hi = (t[2] + t[3]) as i32 - 128 * 16;
-                *n16.add(2 * b) = -128 * lo;
-                *n16.add(2 * b + 1) = -128 * hi;
-                *n32.add(b) = -128 * (lo + hi);
+            let row = &self.q[i * kn..(i + 1) * kn];
+            if sc16 {
+                weight_bias::<16>(row, bias);
+            } else {
+                weight_bias::<32>(row, bias);
             }
+        }
+    }
+}
+
+/// Compensate for the +128 in each activation byte by starting
+/// each dot product at -128 times the sum of its signed weights.
+/// Only the group size used by the kernel needs to be stored.
+#[target_feature(enable = "avx512f,avx512bw,avx2")]
+unsafe fn weight_bias<const GROUP: usize>(row: &[i8], bias: &mut [i32]) {
+    debug_assert!(matches!(GROUP, 16 | 32));
+    debug_assert_eq!(row.len(), GROUP * bias.len());
+    let (blocks, tail) = row.as_chunks::<256>();
+    let mut out = bias.chunks_exact_mut(256 / GROUP);
+    for (block, dst) in blocks.iter().zip(out.by_ref()) {
+        // Each 128-bit lane holds two sums of eight unsigned bytes,
+        // each in the low word of a u64. Pack those words and add
+        // adjacent sums so each lane covers one group per load.
+        let sums = |i: usize| {
+            let v = _mm512_loadu_si512(block.as_ptr().add(i * 64).cast());
+            let u = _mm512_xor_si512(v, _mm512_set1_epi8(-128));
+            _mm512_castsi512_ps(_mm512_sad_epu8(u, _mm512_setzero_si512()))
+        };
+        let ab = _mm512_shuffle_ps::<0x88>(sums(0), sums(1));
+        let cd = _mm512_shuffle_ps::<0x88>(sums(2), sums(3));
+        let lo = _mm512_castps_si512(_mm512_shuffle_ps::<0x88>(ab, cd));
+        let hi = _mm512_castps_si512(_mm512_shuffle_ps::<0xdd>(ab, cd));
+        let order = _mm512_setr_epi32(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+        let sum = _mm512_permutexvar_epi32(order, _mm512_add_epi32(lo, hi));
+        // Negated sums of 16 signed bytes fit in i16 even for -128.
+        let neg = _mm512_sub_epi32(_mm512_set1_epi32(16 * 128), sum);
+        if GROUP == 16 {
+            _mm512_storeu_si512(dst.as_mut_ptr().cast(), _mm512_slli_epi32::<7>(neg));
+        } else {
+            let pairs = _mm256_madd_epi16(_mm512_cvtepi32_epi16(neg), _mm256_set1_epi16(128));
+            _mm256_storeu_si256(dst.as_mut_ptr().cast(), pairs);
+        }
+    }
+    // Narrow matrices and final partial tiles still have whole
+    // 32-byte activation blocks. Sum each half as above with AVX2.
+    for (block, dst) in tail
+        .as_chunks::<32>()
+        .0
+        .iter()
+        .zip(out.into_remainder().chunks_exact_mut(32 / GROUP))
+    {
+        let v = _mm256_loadu_si256(block.as_ptr().cast());
+        let u = _mm256_xor_si256(v, _mm256_set1_epi8(-128));
+        let sums = _mm256_sad_epu8(u, _mm256_setzero_si256());
+        let mut lanes = [0u64; 4];
+        _mm256_storeu_si256(lanes.as_mut_ptr().cast(), sums);
+        let lo = (lanes[0] + lanes[1]) as i32 - 128 * 16;
+        let hi = (lanes[2] + lanes[3]) as i32 - 128 * 16;
+        if GROUP == 16 {
+            dst[0] = -128 * lo;
+            dst[1] = -128 * hi;
+        } else {
+            dst[0] = -128 * (lo + hi);
         }
     }
 }
@@ -385,7 +432,7 @@ unsafe fn kern<const S16: bool, const MIN: bool, const NP: usize>(
     f: *mut f32,
 ) {
     let (wq, ws, wm) = (tile.q.as_ptr(), tile.s.as_ptr(), tile.m.as_ptr());
-    let (n16, n32) = (tile.n16.as_ptr(), tile.n32.as_ptr());
+    let bias = tile.bias.as_ptr();
     let (g16, g32) = (kn / 16, kn / 32);
     let mut fa: [__m512; R] = std::array::from_fn(|r| _mm512_loadu_ps(f.add(T * r)));
     for b in 0..nb {
@@ -395,7 +442,7 @@ unsafe fn kern<const S16: bool, const MIN: bool, const NP: usize>(
             if S16 {
                 let mut fl = [_mm512_setzero_ps(); R];
                 for h in 0..2 {
-                    let mut a: [__m512i; R] = std::array::from_fn(|r| _mm512_set1_epi32(*n16.add(r * g16 + 2 * b + h)));
+                    let mut a: [__m512i; R] = std::array::from_fn(|r| _mm512_set1_epi32(*bias.add(r * g16 + 2 * b + h)));
                     for j in 0..4 {
                         for r in 0..R {
                             a[r] = _mm512_dpbusd_epi32(a[r], xv[4 * h + j], bcast4(wq.add(r * kn + 32 * b + 16 * h + 4 * j)));
@@ -409,7 +456,7 @@ unsafe fn kern<const S16: bool, const MIN: bool, const NP: usize>(
                     fa[r] = _mm512_fmadd_ps(fl[r], xsv, fa[r]);
                 }
             } else {
-                let mut a: [__m512i; R] = std::array::from_fn(|r| _mm512_set1_epi32(*n32.add(r * g32 + b)));
+                let mut a: [__m512i; R] = std::array::from_fn(|r| _mm512_set1_epi32(*bias.add(r * g32 + b)));
                 for (j, x) in xv.iter().enumerate() {
                     for r in 0..R {
                         a[r] = _mm512_dpbusd_epi32(a[r], *x, bcast4(wq.add(r * kn + 32 * b + 4 * j)));
@@ -519,7 +566,7 @@ pub(crate) unsafe fn gemm_rows_at<M: QMat + ?Sized>(
         while k0 < n_in {
             let kn = (n_in - k0).min(kb);
             for rg in 0..nrg {
-                tl.fill(m, r0 + R * rg, r1, k0, kn);
+                tl.fill(m, r0 + R * rg, r1, k0, kn, lay.sc16);
                 for g in 0..ng {
                     let xq = xa.q.as_ptr().add(xa.qo + ((g0 + g) * n_in + k0) * T * np);
                     let xs = xa.s.as_ptr().add(((g0 + g) * nb + k0 / QBLOCK) * T * np);
@@ -580,6 +627,29 @@ mod tests {
         (0..t * n_in)
             .map(|i| (((i * 7919) % 2001) as f32 / 1000.0 - 1.0) * if i % 61 == 0 { 9.0 } else { 1.0 })
             .collect()
+    }
+
+    #[test]
+    fn weight_bias_matches_signed_sums() {
+        if !cpu_has_vnni512() {
+            return;
+        }
+        fn check<const GROUP: usize>(row: &[i8]) {
+            let mut got = vec![i32::MIN; row.len() / GROUP];
+            // SAFETY: CPU checked above, each group has one output.
+            unsafe { weight_bias::<GROUP>(row, &mut got) };
+            for (i, weights) in row.as_chunks::<GROUP>().0.iter().enumerate() {
+                let sum: i32 = weights.iter().map(|&q| i32::from(q)).sum();
+                assert_eq!(got[i], -128 * sum, "group {GROUP}, row width {}, index {i}", row.len());
+            }
+        }
+        let mut q: Vec<i8> = (0..1024).map(|i| (i * 71 + i / 11) as i8).collect();
+        q[32..96].fill(i8::MIN);
+        q[160..192].fill(i8::MAX);
+        for n in (32..=q.len()).step_by(32) {
+            check::<16>(&q[..n]);
+            check::<32>(&q[..n]);
+        }
     }
 
     /// The activations are the decode kernels' int8 values and scales.
