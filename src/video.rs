@@ -145,6 +145,9 @@ mod decode {
             let files = frame_files(path)?;
             let fps = frames_fps.unwrap_or(DEFAULT_FPS);
             let indices = select(files.len(), fps);
+            if indices.is_empty() || indices.iter().any(|&i| i >= files.len()) {
+                bail!("{}: no frames selected or frame index outside the sequence", path.display());
+            }
             let mut frames = Vec::with_capacity(indices.len());
             let (mut w, mut h) = (0, 0);
             for &i in &indices {
@@ -252,7 +255,7 @@ mod decode {
             }
             Ok(())
         };
-        let last = *want.last().unwrap();
+        let last = *want.last().with_context(|| format!("{}: no frames selected", path.display()))?;
         loop {
             let pkt = match demux.next_packet() {
                 Ok(p) => p,
@@ -284,14 +287,7 @@ mod decode {
             bail!("{}: no frame decoded", path.display());
         }
         let (w, h) = size.unwrap();
-        // Frames past the decoder's output (fewer frames than packets) repeat the last one.
-        let frames = indices
-            .iter()
-            .map(|&i| {
-                let k = kept.partition_point(|k| k.0 <= i).max(1) - 1;
-                kept[k].1.clone()
-            })
-            .collect();
+        let frames = in_sample_order(kept, &indices);
         Ok(Clip {
             frames,
             width: w,
@@ -301,6 +297,48 @@ mod decode {
             total,
             pts: None,
         })
+    }
+
+    // Move decoded buffers into the result. Most video references read the
+    // entire clip in order, so cloning here would double peak RGB memory.
+    fn in_sample_order(mut kept: Vec<(usize, Vec<u8>)>, indices: &[usize]) -> Vec<Vec<u8>> {
+        if kept.len() == indices.len() && kept.iter().zip(indices).all(|((k, _), i)| k == i) {
+            return kept.into_iter().map(|(_, frame)| frame).collect();
+        }
+        // Repeated, out-of-order, or beyond the last decoded frame (some
+        // containers have fewer frames than packets). Only duplicates copy.
+        let mut uses = vec![0usize; kept.len()];
+        let slot = |i: usize| kept.partition_point(|k| k.0 <= i).saturating_sub(1);
+        let slots: Vec<_> = indices.iter().map(|&i| slot(i)).collect();
+        for &k in &slots {
+            uses[k] += 1;
+        }
+        slots
+            .into_iter()
+            .map(|k| {
+                uses[k] -= 1;
+                if uses[k] == 0 {
+                    std::mem::take(&mut kept[k].1)
+                } else {
+                    kept[k].1.clone()
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn moves_unique_frames_and_repeats_the_last_when_the_decoder_stops_early() {
+        let kept = vec![(1, vec![10]), (4, vec![40]), (5, vec![50])];
+        let p = kept[0].1.as_ptr();
+        let ordered = in_sample_order(kept, &[1, 4, 5]);
+        assert_eq!(ordered[0].as_ptr(), p);
+        let kept: Vec<_> = [1, 4, 5].into_iter().zip(ordered).collect();
+        let p = kept[1].1.as_ptr();
+        let unique = kept[2].1.as_ptr();
+        let mixed = in_sample_order(kept, &[4, 1, 4, 1, 9]);
+        assert_eq!(mixed, [[40], [10], [40], [10], [50]]);
+        assert_eq!(mixed[2].as_ptr(), p);
+        assert_eq!(mixed[4].as_ptr(), unique);
     }
 
     /// Converts a decoded frame to RGB8 through oxideav-image. Decoders do not always report
