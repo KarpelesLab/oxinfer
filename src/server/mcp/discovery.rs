@@ -134,6 +134,12 @@ fn matches_search(args: &Value, query: &str, row: &Value) -> bool {
 
 // Apply filters before paging. Both the offset and the page end may exceed the length.
 fn page<'a>(args: &Value, rows: impl Iterator<Item = &'a Value>) -> Result {
+    let query = args["query"].as_str().unwrap_or("").trim().to_lowercase();
+    paginate(args, rows.filter(|row| matches_search(args, &query, row)), Value::clone)
+}
+
+// Only read live counters or copy metadata for the requested page.
+pub(super) fn paginate<T>(args: &Value, rows: impl Iterator<Item = T>, render: impl Fn(T) -> Value) -> Result {
     let offset = args
         .get("offset")
         .map_or(Some(0), Value::as_u64)
@@ -143,15 +149,11 @@ fn page<'a>(args: &Value, rows: impl Iterator<Item = &'a Value>) -> Result {
         .map_or(Some(10), Value::as_u64)
         .filter(|v| (1..=50).contains(v))
         .ok_or("limit must be between 1 and 50")?;
-    let query = args["query"].as_str().unwrap_or("").trim().to_lowercase();
     let mut models = Vec::new();
     let mut total = 0u64;
     for row in rows {
-        if !matches_search(args, &query, row) {
-            continue;
-        }
         if total >= offset && (models.len() as u64) < limit {
-            models.push(row.clone());
+            models.push(render(row));
         }
         total += 1;
     }

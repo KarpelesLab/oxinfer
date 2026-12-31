@@ -129,6 +129,87 @@ fn discover_and_modern_metadata() {
 }
 
 #[test]
+fn local_cache_counters_without_gui() {
+    let dir = TestDir::new("mcp-cache");
+    let root = dir.path();
+    let pc = root.join("private-cache");
+    let path = root.join("private-weights");
+    std::fs::create_dir_all(&pc).unwrap();
+    crate::qwen::tiny::write_qwen3_moe(&path).unwrap();
+    let api = server(
+        &dir,
+        &format!(
+            "api_key=boot;prompt_cache={};model=z={},device=cpu,stream=on,resident_mb=0,expert_cache_mb=1,lookup=0,mtp=0,prompt_cache=none;model=a={},device=cpu",
+            pc.display(),
+            path.display(),
+            path.display()
+        ),
+    );
+    let read = |args: Value| {
+        let res = rpc(&api, "tools/call", json!({"name":"oxinfer_cache_status","arguments":args}), "boot");
+        assert_ne!(res["result"]["isError"], true, "{res}");
+        res["result"]["structuredContent"].clone()
+    };
+    let first = read(json!({"limit":1}));
+    assert_eq!(first["scope"], "local");
+    assert_eq!(first["total"], 2);
+    assert_eq!(first["next_offset"], 1);
+    assert_eq!(first["models"][0]["id"], "a");
+    assert!(first["models"][0]["matching_snapshots"].is_null());
+    assert_eq!(read(json!({"loaded":true}))["total"], 0);
+    let mut req = ApiRequest::post_json(
+        "/v1/completions",
+        r#"{"model":"z","prompt":"secret prompt","temperature":0,"max_tokens":3}"#,
+    );
+    req.authorization = Some("Bearer boot".into());
+    let response = api.handle(&req).collect();
+    assert_eq!(response.status, 200, "{}", String::from_utf8_lossy(&response.body));
+    let live = read(json!({"loaded":true,"include_disk":false}));
+    assert!(live.get("disk").is_none());
+    assert_eq!(live["total"], 1);
+    let row = &live["models"][0];
+    assert_eq!(row["id"], "z");
+    assert!(row["stream"]["parts"].as_u64().unwrap() > 0);
+    assert!(row["batching"]["prompt_batches"].is_u64());
+    assert!(row.get("matching_snapshots").is_none());
+
+    let fp = api
+        .models
+        .status()
+        .into_iter()
+        .find(|m| m.spec.id == "z")
+        .unwrap()
+        .fingerprint
+        .unwrap();
+    let write = |file: &str, model: &str| {
+        let f = std::fs::File::create(pc.join(file)).unwrap();
+        let mut w = crate::snapshot::SnapWriter::new(f).unwrap();
+        w.u32s("tokens", &[1, 2]).unwrap();
+        w.finish(json!({"model":model,"tokens":2})).unwrap();
+    };
+    write("one.oxsnap", &fp);
+    write("two.oxsnap", &fp);
+    write("other.oxsnap", "private-fingerprint");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(pc.join("one.oxsnap"), pc.join("ignore.oxsnap")).unwrap();
+    let report = read(json!({"offset":1}));
+    let snapshots = &report["models"][0]["matching_snapshots"];
+    assert_eq!(report["disk"]["entries"], 3);
+    assert_eq!(snapshots["entries"], 2);
+    assert_eq!(snapshots["tokens"], 4);
+    for secret in ["private-", "secret prompt", fp.as_str()] {
+        assert!(!report.to_string().contains(secret));
+    }
+    assert!(api.unload("z").unwrap());
+    std::fs::remove_file(pc.join("one.oxsnap")).unwrap();
+    let last = read(json!({"model":"z"}));
+    assert_eq!(last["total"], 1);
+    assert_eq!(last["disk"]["entries"], 2);
+    assert_eq!(last["models"][0]["matching_snapshots"]["entries"], 1);
+    assert!(last["models"][0]["stream"].is_null());
+}
+
+#[test]
 fn permissions_and_inference_follow_the_api() {
     let dir = TestDir::new("mcp-api");
     let path = dir.path().join("model");
@@ -173,7 +254,7 @@ fn permissions_and_inference_follow_the_api() {
     ] {
         assert!(restricted.contains(name));
     }
-    for name in ["oxinfer_model_load", "oxinfer_download_start"] {
+    for name in ["oxinfer_model_load", "oxinfer_download_start", "oxinfer_cache_status"] {
         assert!(admin.contains(name) && !restricted.contains(name));
         assert_eq!(rpc(&api, "tools/call", json!({"name":name}), user)["error"]["code"], -32602);
     }

@@ -2,7 +2,7 @@
 //! server even when clustering is off. The local file planner also works on
 //! servers that do not serve the web UI.
 
-use super::super::web;
+use super::super::{status::CacheReport, web};
 use super::{Context, failure, success, tool};
 use serde_json::{Value, json};
 
@@ -25,6 +25,19 @@ pub(super) fn tools(ctx: &Context<'_>) -> Vec<Value> {
         "description":"Per-model options, e.g. {\"device\":\"cpu\",\"quant\":\"q8\"}. Omit to keep a listed model's options."
     });
     vec![
+        tool(
+            "oxinfer_cache_status",
+            r#"Read local session memory, prompt sharing, batching and streamed expert cache hits, misses and stalls. Disk totals cover all local prompt directories. Matching snapshots can overlap between aliases. For live counters only try {"loaded":true,"include_disk":false}. No loads or cache changes."#,
+            json!({
+                "model":text("Exact local model ID."),
+                "loaded":{"type":"boolean","description":"Filter by local residency."},
+                "include_disk":{"type":"boolean","default":true,"description":"Scan prompt snapshots on disk. Disable for frequent polling."},
+                "offset":{"type":"integer","minimum":0,"default":0},
+                "limit":{"type":"integer","minimum":1,"maximum":50,"default":10}
+            }),
+            &[],
+            true,
+        ),
         tool(
             "oxinfer_download_plan",
             r#"Preview a local download without fetching weights or starting a job. May read hub metadata. Returns files with size and have, total, cached_bytes, missing and free in bytes, plus fits. Unknown sizes make totals lower bounds. Presets plan the base model. Try {"model":"Qwen/Qwen3-0.6B"}. Use oxinfer_model_place for cluster disks and caches."#,
@@ -161,12 +174,36 @@ fn status(ctx: &Context<'_>, args: &Value) -> Value {
     success(v)
 }
 
+fn cache_status(ctx: &Context<'_>, args: &Value) -> Value {
+    let mut models = ctx.api.models.status();
+    models.sort_by(|a, b| a.spec.id.cmp(&b.spec.id));
+    let report = if args["include_disk"] == false {
+        CacheReport::default()
+    } else {
+        CacheReport::with_disk(ctx.api, &models)
+    };
+    let rows = models
+        .iter()
+        .filter(|m| args["loaded"].as_bool().is_none_or(|v| v == m.loaded) && args["model"].as_str().is_none_or(|id| id == m.spec.id));
+    match super::discovery::paginate(args, rows, |m| report.model(m)) {
+        Ok(mut page) => {
+            page["scope"] = json!("local");
+            page["session_cache"] = json!({"bytes": ctx.api.models.session_cache_bytes(), "budget": ctx.api.models.session_cache});
+            if let Some(disk) = report.disk {
+                page["disk"] = disk;
+            }
+            success(page)
+        }
+        Err(message) => failure(message),
+    }
+}
+
 pub(super) fn call(ctx: &Context<'_>, name: &str, args: &Value) -> Option<Value> {
     if !operator(ctx) {
         return None;
     }
     let path = match name {
-        "oxinfer_download_plan" | "oxinfer_download_status" => None,
+        "oxinfer_cache_status" | "oxinfer_download_plan" | "oxinfer_download_status" => None,
         "oxinfer_download_start" => Some("/v1/cluster/downloads"),
         "oxinfer_download_cancel" => Some("/v1/cluster/downloads/cancel"),
         "oxinfer_model_place" => Some("/v1/cluster/models/place"),
@@ -178,6 +215,7 @@ pub(super) fn call(ctx: &Context<'_>, name: &str, args: &Value) -> Option<Value>
         return Some(failure(message));
     }
     Some(match path {
+        None if name == "oxinfer_cache_status" => cache_status(ctx, args),
         None if name == "oxinfer_download_plan" => plan(ctx, args),
         None => status(ctx, args),
         Some(path) if name == "oxinfer_download_start" => {

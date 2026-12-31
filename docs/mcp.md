@@ -287,6 +287,31 @@ work. Use a member ID, name or `"self"` for the receiving server.
    **Omitting the member targets the whole cluster.** The listing and
    downloaded weights remain available.
 
+### Inspect local caches
+
+Administrators can call `oxinfer_cache_status` even with the web UI disabled.
+It reads the receiving server only. It does not load models or change cache
+contents. Filter by exact local `model` ID or `loaded`, and use `offset` and
+`limit` to page through IDs in order.
+
+For live monitoring, pass `{"loaded":true,"include_disk":false}` to skip
+file scans. Compare two readings during the same model load. Counters can
+reset on unload, and a null section means the counters are unavailable.
+
+- `session_cache` reports server-wide usage and budget in bytes.
+- `batching` includes prompt and decode batches, shared prompt bytes and
+  published and restored prompts.
+- `stream` includes expert cache capacity and use, reads, evictions, prefetch
+  use and stall time. `cold_experts` separates LookAtMyQuant host and device
+  capacity and breaks down hits, misses and bytes read by phase.
+
+By default `disk` counts prompt snapshots across all configured local
+directories, even when you filter models. `matching_snapshots` counts files
+matching a model's last known fingerprint across those directories. It is
+null until the fingerprint is known. Aliases can share files, so use the
+server total when estimating disk use. The response omits prompts,
+fingerprints, source paths and cache directories' names.
+
 ## HTTP protocol
 
 Send one JSON-RPC 2.0 object per `POST /mcp` or `POST /v1/mcp`, with

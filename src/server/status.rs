@@ -344,6 +344,62 @@ fn cold_experts_json(store: &crate::lamq::ColdStore) -> Value {
     })
 }
 
+// Read the live counters through weak handles, without checking out a session.
+fn add_cache_stats(m: &EntryStatus, row: &mut Value) {
+    let d = m.details.as_ref();
+    let group = d.and_then(|d| d.group.as_ref()).and_then(|w| w.upgrade());
+    let stream = d.and_then(|d| d.streamer.as_ref()).and_then(|w| w.upgrade());
+    let cold = d.and_then(|d| d.cold.as_ref()).and_then(|w| w.upgrade());
+    row["batching"] = group.as_deref().map_or(Value::Null, batching_json);
+    row["stream"] = stream.as_deref().map_or(Value::Null, stream_json);
+    row["cold_experts"] = cold.as_deref().map_or(Value::Null, cold_experts_json);
+}
+
+/// Compact local cache counters. Keep paths, fingerprints and activity records
+/// out of the report. Disk totals cover all configured caches even on filtered pages.
+#[derive(Default)]
+pub(super) struct CacheReport {
+    pub disk: Option<Value>,
+    totals: HashMap<String, (usize, u64, u64)>,
+}
+
+impl CacheReport {
+    pub fn with_disk(api: &Api, models: &[EntryStatus]) -> Self {
+        let dirs = cache_inventory(api, models);
+        let disk = Some(json!({
+            "directories": dirs.len(),
+            "entries": dirs.iter().map(|d| d.entries).sum::<usize>(),
+            "bytes": dirs.iter().map(|d| d.bytes).sum::<u64>(),
+            "default_cap_per_dir": prompt_cache_cap(api),
+        }));
+        let mut totals = HashMap::<String, (usize, u64, u64)>::new();
+        for dir in dirs {
+            for (n, g) in dir.groups {
+                let (entries, bytes, tokens) = totals.entry(g.fingerprint).or_default();
+                *entries += n;
+                *bytes += g.bytes;
+                *tokens = tokens.saturating_add(g.tokens);
+            }
+        }
+        Self { disk, totals }
+    }
+
+    pub fn model(&self, m: &EntryStatus) -> Value {
+        let mut row = json!({
+            "id":m.spec.id, "kind":m.kind.map(super::Kind::as_str),
+            "loaded":m.loaded, "busy":m.busy, "memory":m.bytes, "vram":m.vram,
+        });
+        add_cache_stats(m, &mut row);
+        if self.disk.is_some() {
+            row["matching_snapshots"] = m.fingerprint.as_ref().map_or(Value::Null, |fp| {
+                let (entries, bytes, tokens) = self.totals.get(fp).copied().unwrap_or_default();
+                json!({"entries":entries,"bytes":bytes,"tokens":tokens})
+            });
+        }
+        row
+    }
+}
+
 /// The whole report (see [`Api::status`]).
 pub(crate) fn status_json(api: &Api) -> Value {
     let a = &api.activity;
@@ -354,11 +410,8 @@ pub(crate) fn status_json(api: &Api) -> Value {
         .iter()
         .map(|m| {
             let d = m.details.as_ref();
-            let group = d.and_then(|d| d.group.as_ref()).and_then(|w| w.upgrade());
-            let stream = d.and_then(|d| d.streamer.as_ref()).and_then(|w| w.upgrade());
-            let cold = d.and_then(|d| d.cold.as_ref()).and_then(|w| w.upgrade());
             let running = requests.iter().filter(|r| r.model.as_deref() == Some(m.spec.id.as_str()));
-            json!({
+            let mut row = json!({
                 "id": m.spec.id,
                 "source": m.spec.source,
                 "kind": m.kind.map(super::Kind::as_str),
@@ -386,10 +439,9 @@ pub(crate) fn status_json(api: &Api) -> Value {
                 "idle_secs": (!m.busy && m.loaded).then_some(m.idle_secs.round()),
                 "requests": running.count(),
                 "fingerprint": m.fingerprint,
-                "batching": group.as_deref().map(batching_json),
-                "stream": stream.as_deref().map(stream_json),
-                "cold_experts": cold.as_deref().map(cold_experts_json),
-            })
+            });
+            add_cache_stats(m, &mut row);
+            row
         })
         .collect();
     let web = api.web.as_ref();
