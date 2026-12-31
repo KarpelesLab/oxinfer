@@ -166,11 +166,12 @@ pub(super) fn tools(_ctx: &Context<'_>) -> Vec<Value> {
     );
     inference(
         "generate_video",
-        "Start a video job. Supply a prompt and optionally inline media data URLs. Joi requires first_frame (portrait), accepts audio_input (speech) or seconds (silent clip), and takes an optional motion prompt. Omit other settings for Joi. Poll oxinfer_video_jobs with the returned id.",
+        "Start a video job. Supply a prompt and optionally inline media data URLs. Joi requires first_frame (portrait), accepts audio_input (speech) or seconds (silent clip), and takes an optional motion prompt. Omit other settings for Joi. LongCat avatar requires prompt and audio_input, optionally first_frame. Use 4n+1 frames (5 to 93) and 8 steps. Poll oxinfer_video_jobs with the returned id.",
         json!({"prompt":text,"seconds":{"type":"number","minimum":0.1,"maximum":60},"frames":{"type":"integer","minimum":1,"maximum":1441},
             "size":{"type":"string","description":"WIDTHxHEIGHT in multiples of 32, e.g. 1024x576."},
             "steps":{"type":"integer","minimum":2,"maximum":200},"seed":int,"first_frame":text,"last_frame":text,"references":refs,
-            "audio_input":{"type":"string","description":"Audio data URL for Joi speech or the LTX soundtrack."},
+            "segments":{"type":"integer","minimum":1,"description":"LongCat avatar clips. Each additional clip adds frames minus 13."},
+            "audio_input":{"type":"string","description":"Audio data URL for Joi or LongCat speech or the LTX soundtrack."},
             "response_format":{"enum":["mp4","webm","avi"]}}),
         &[],
     );

@@ -50,7 +50,6 @@ pub const PIPELINE: &str = "longcat-avatar";
 
 /// The files of the release this crate reads, besides the transformer's shards (which the index
 /// of the chosen `base_model*/` names).
-#[cfg(feature = "hf")]
 const AVATAR_FILES: &[&str] = &[
     "config.json",
     "model_index.json",
@@ -100,7 +99,6 @@ pub fn repo_files(names: &[&str]) -> Option<Vec<String>> {
 }
 
 /// The shard files a safetensors index names, under `folder/`.
-#[cfg(feature = "hf")]
 fn shards_of(dir: &std::path::Path, folder: &str, index: &str) -> anyhow::Result<Vec<String>> {
     use anyhow::Context;
     let p = dir.join(folder).join(index);
@@ -114,6 +112,50 @@ fn shards_of(dir: &std::path::Path, folder: &str, index: &str) -> anyhow::Result
     names.sort();
     names.dedup();
     Ok(names)
+}
+
+/// Locate both halves of a downloaded avatar without fetching listings. A
+/// transformer alone is not enough to admit a request from a user key.
+pub(crate) fn cached(spec: &str, base: Option<&str>, int8: bool, cache_dir: Option<&std::path::Path>) -> Option<Sources> {
+    use std::path::Path;
+    fn local(spec: &str, cache_dir: Option<&Path>) -> Option<std::path::PathBuf> {
+        if Path::new(spec).is_dir() {
+            Some(spec.into())
+        } else {
+            crate::model_cache::folder_of(spec, cache_dir)
+        }
+    }
+    // Tiny and locally consolidated releases have one file without an index.
+    fn complete(dir: &Path, folder: &str, stem: &str) -> bool {
+        let part = dir.join(folder);
+        let index = format!("{stem}.safetensors.index.json");
+        if !part.join("config.json").is_file() {
+            return false;
+        }
+        if !part.join(&index).is_file() {
+            return part.join(format!("{stem}.safetensors")).is_file() || part.join(format!("{stem}-00001-of-00001.safetensors")).is_file();
+        }
+        shards_of(dir, folder, &index).is_ok_and(|files| !files.is_empty() && files.iter().all(|f| dir.join(f).is_file()))
+    }
+    let avatar = local(spec, cache_dir)?;
+    let base = match base {
+        Some(src) => local(src, cache_dir)?,
+        None => avatar
+            .parent()
+            .map(|p| p.join("LongCat-Video"))
+            .filter(|p| Path::new(spec).is_dir() && p.join("vae").is_dir())
+            .or_else(|| local(BASE_REPO, cache_dir))?,
+    };
+    let stem = if int8 { "quantized_model" } else { "diffusion_pytorch_model" };
+    if !AVATAR_FILES.iter().all(|f| avatar.join(f).is_file())
+        || !complete(&avatar, transformer_dir(int8), stem)
+        || !complete(&base, "text_encoder", "model")
+        || !base.join("tokenizer/tokenizer.json").is_file()
+        || !complete(&base, "vae", "diffusion_pytorch_model")
+    {
+        return None;
+    }
+    Some(Sources::new(avatar, base, int8, crate::model::Quant::Bf16))
 }
 
 /// Where the parts of a request are: `spec` is the release as a folder or a repository id
@@ -130,6 +172,10 @@ pub fn resolve(
     cache_dir: Option<&std::path::Path>,
 ) -> anyhow::Result<Sources> {
     use std::path::{Path, PathBuf};
+    if let Some(mut src) = cached(spec, base, int8, cache_dir) {
+        src.text_quant = text_quant;
+        return Ok(src);
+    }
     let sub = transformer_dir(int8);
     let local = Path::new(spec).is_dir();
     let avatar: PathBuf = if local {

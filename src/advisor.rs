@@ -1478,11 +1478,11 @@ pub const CATALOG: &[Model] = &[
              10.47 GB backbone and decoder, 44.53 GB including upload dependencies. Allow another 50.32 GB for the layer cache. \
              Optional 720p upscaler adds 10.84 GB. MiniMax H3 Community License with territory restrictions. See docs/joi.md.",
         ),
-    Model::new("meituan-longcat/LongCat-Video-Avatar-1.6", Kind::Video, 22.2, 47.3, &[TextToVideo, ImageToVideo])
+    Model::new(crate::longcat_avatar::AVATAR_REPO, Kind::Video, 22.2, 47.3, &[TextToVideo, ImageToVideo, AudioInput])
         .note(
             "audio-driven avatar video (--audio, --init-image), 25 fps, 93 frames a clip; the int8 transformer, the two LoRAs \
              and Whisper of the repository with umT5 and the VAE of meituan-longcat/LongCat-Video; presets \
-             longcat-avatar-int8, longcat-avatar; CUDA or the CPU; not in the server: docs/longcat-avatar.md",
+             longcat-avatar-int8, longcat-avatar; CUDA or CPU. Video jobs take audio_input, prompt and optional first_frame. See docs/longcat-avatar.md",
         ),
     Model::new("Lightricks/LTX-2.5", Kind::Video, 34.6, 39.7, &[TextToVideo, ImageToVideo])
         .fixed(Format::Q8, "ComfyUI int8 ConvRot transformer and text encoder")
@@ -2302,6 +2302,8 @@ impl Row {
         let dir = hw.cache_dir.join(cache_folder(m.repo));
         let on_disk = if matches!(m.repo, crate::neutrino::REPO | crate::joi::REPO) || !dir.is_dir() {
             false
+        } else if m.repo == crate::longcat_avatar::AVATAR_REPO {
+            crate::longcat_avatar::cached(m.repo, None, true, Some(&hw.cache_dir)).is_some()
         } else if m.repo == crate::qwen_image::omni::REPO {
             crate::qwen_image::omni::ready(&dir)
         } else if let Some((repo, quant)) = m.repo.split_once(':') {

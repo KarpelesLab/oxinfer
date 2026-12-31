@@ -639,6 +639,8 @@ mod tests {
         assert_eq!(find("facebook/sam3"), json!(["oxinfer_segment"]));
         assert_eq!(find("Lightricks/LTX-2.5"), json!(["oxinfer_generate_video"]));
         assert_eq!(find("MiniMaxAI/MiniMax-H3"), json!(["oxinfer_generate_video"]));
+        #[cfg(feature = "media")]
+        assert_eq!(find(crate::longcat_avatar::AVATAR_REPO), json!(["oxinfer_generate_video"]));
         assert_eq!(
             find(crate::qwen_image::omni::REPO),
             json!(["oxinfer_generate_image", "oxinfer_edit_image"])

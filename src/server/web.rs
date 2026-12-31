@@ -738,17 +738,21 @@ impl CatalogFiles {
 }
 
 /// The catalog's presets ([`crate::advisor::PRESETS`]) with whether their base model is
-/// downloaded and whether one is listed under the preset's id. The ones the
-/// server has no route for (LongCat-Video-Avatar's) are left out.
+/// downloaded and whether one is listed under the preset's id.
 fn presets(api: &Api, files: &mut CatalogFiles) -> Value {
     let root = crate::model_cache::root(api.models.cache_dir());
     let listed: Vec<String> = api.models.status().into_iter().map(|s| s.spec.id).collect();
     let mut v = crate::advisor::presets_json();
     if let Some(list) = v.as_array_mut() {
+        #[cfg(not(feature = "media"))]
         list.retain(|p| p["pipeline"] != crate::longcat_avatar::PIPELINE);
         for p in list {
             let base = p["base"].as_str().unwrap_or_default();
-            p["base_cached"] = json!(files.get(&root, base).is_some_and(|e| e.usable));
+            p["base_cached"] = if base == crate::longcat_avatar::AVATAR_REPO {
+                json!(crate::longcat_avatar::cached(base, None, p["id"] == "longcat-avatar-int8", Some(&root)).is_some())
+            } else {
+                json!(files.get(&root, base).is_some_and(|e| e.usable))
+            };
             p["listed"] = json!(listed.iter().any(|id| p["id"] == id.as_str()));
         }
     }
@@ -1162,7 +1166,7 @@ fn status(api: &Api, w: &WebState) -> Value {
 /// The public part of a catalog record. No hardware or registry lookup.
 pub(super) fn catalog_kind(m: &crate::advisor::Model) -> Option<&'static str> {
     use crate::advisor::{Cap, Kind};
-    if m.repo == crate::longcat_avatar::AVATAR_REPO
+    if (!cfg!(feature = "media") && m.repo == crate::longcat_avatar::AVATAR_REPO)
         || crate::magi2::is_repo(m.repo)
         || matches!(m.repo, crate::neutrino::REPO | crate::joi::REPO)
     {
@@ -1223,7 +1227,7 @@ pub(super) fn catalog_for(
                 if quant.is_some()
                     || file.is_some()
                     || crate::model_cache::mixed_repo(base)
-                    || matches!(base, crate::neutrino::REPO | crate::joi::REPO)
+                    || matches!(base, crate::neutrino::REPO | crate::joi::REPO | crate::longcat_avatar::AVATAR_REPO)
                 {
                     row.on_disk
                 } else {

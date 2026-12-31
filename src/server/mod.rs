@@ -187,12 +187,12 @@ impl ModelSpec {
         if source.is_empty() {
             bail!("empty model source");
         }
-        // LongCat-Video-Avatar (its presets or its repository) has no route here.
+        #[cfg(not(feature = "media"))]
         if !std::path::Path::new(source).exists()
             && (source == crate::longcat_avatar::AVATAR_REPO
                 || crate::advisor::preset(source).is_some_and(|p| p.pipeline == crate::longcat_avatar::PIPELINE))
         {
-            bail!("{source}: LongCat-Video-Avatar is not served (the command line and the library run it: docs/longcat-avatar.md)");
+            bail!("{source}: LongCat-Video-Avatar requires the media feature (docs/longcat-avatar.md)");
         }
         // A preset of the catalog (`kromoss-famegrid`): its base model with `preset=ID`, which the
         // pipeline expands into its LoRAs and generation defaults.
@@ -2900,12 +2900,10 @@ fn holding(out: Output, guard: Option<peer::KeyGuard>) -> Output {
 mod tests {
     use super::*;
 
-    /// The avatar pipeline has no route: its presets and its repository are refused by name.
     #[test]
-    fn avatar_presets_are_not_served() {
+    fn avatar_presets_need_media() {
         for id in ["longcat-avatar", "longcat-avatar-int8", crate::longcat_avatar::AVATAR_REPO] {
-            let e = ModelSpec::new(id).expect_err(id).to_string();
-            assert!(e.contains("not served"), "{e}");
+            assert_eq!(ModelSpec::new(id).is_ok(), cfg!(feature = "media"), "{id}");
         }
         assert!(ModelSpec::new("kromoss-dmd2").is_ok());
     }

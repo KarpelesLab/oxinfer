@@ -1333,3 +1333,66 @@ fn joi_video_jobs_use_only_the_configured_local_service() {
     assert_eq!(r.body, MP4);
     server.join().unwrap();
 }
+
+#[cfg(feature = "media")]
+#[test]
+fn longcat_avatar_runs_from_cached_components_for_user_keys() {
+    let tmp = TempDir::new("longcat-server");
+    let (avatar, base) = crate::longcat_avatar::tiny::write_tiny_release(&tmp.0).unwrap();
+    let a = api(&format!(
+        "api_key=boot;model=talk={},device=cpu,transformer=base_model_int8",
+        avatar.display()
+    ));
+    let key = make(&a, "avatar-user", "user", Some("boot"));
+    let post = |v: &Value| call(&a, "POST", "/v1/videos", &v.to_string(), Some(&key));
+    let mut body = json!({"model":"talk", "prompt":"a talking robot", "size":"64x64","frames":9,"seed":17});
+    let e = post(&body);
+    assert_eq!(e.0, 400, "{e:?}");
+    let wav = crate::tts::wav_bytes(&[0.1; 3200], 16000);
+    body["audio_input"] = json!(format!("data:audio/wav;base64,{}", crate::b64::encode(&wav)));
+    for (k, v) in [
+        ("steps", json!(4)),
+        ("frames", json!(12)),
+        ("segments", json!(2)),
+        ("seconds", json!(1)),
+    ] {
+        let mut bad = body.clone();
+        bad[k] = v;
+        let response = post(&bad);
+        assert_eq!(response.0, 400, "{k} {response:?}");
+    }
+    let token = base.join("tokenizer/tokenizer.json");
+    let missing = base.join("tokenizer/saved.json");
+    std::fs::rename(&token, &missing).unwrap();
+    let response = post(&body);
+    assert_eq!((response.0, code(&response.1)), (404, NOT_AVAILABLE), "{response:?}");
+    std::fs::rename(&missing, &token).unwrap();
+    let generate = || {
+        let (code, job) = post(&body);
+        assert_eq!(code, 200, "{job}");
+        assert_eq!(job["fps"], 25.);
+        let uri = format!("/v1/videos/{}", job["id"].as_str().unwrap());
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        loop {
+            let (status, state) = call(&a, "GET", &uri, "", Some(&key));
+            assert_eq!(status, 200, "{state}");
+            if state["status"] == "completed" {
+                assert_eq!(state["frames"], 9);
+                assert_eq!(state["seconds"], "0.36");
+                assert_eq!(state["size"], "64x64");
+                assert_eq!(state["has_audio"], true);
+                for variant in ["video", "thumbnail", "audio"] {
+                    assert!(state["variants"][variant].as_u64().unwrap() > 0);
+                }
+                let r = a
+                    .handle(&request("GET", &format!("{uri}/content?variant=thumbnail"), "", Some(&key)))
+                    .collect();
+                assert_eq!(r.status, 200);
+                return r.body;
+            }
+            assert!(state["status"] != "failed" && std::time::Instant::now() < end, "{state}");
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    };
+    assert_eq!(generate(), generate());
+}

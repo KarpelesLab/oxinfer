@@ -218,7 +218,7 @@ emitted by a chat model are for the caller to handle.
 | `oxinfer_voices`, `oxinfer_speech` | List voices with `model` alone. Synthesize `input` with an optional `voice` as WAV |
 | `oxinfer_segment` | [Find matching objects](sam3.md) with an inline `image` and `prompt`. Choose `response_format` of `json`, `boxes`, `png` or `cutout` |
 | `oxinfer_isolate_audio`, `oxinfer_depth`, `oxinfer_ocr` | `file`. For video depth set `kind` to `video` |
-| `oxinfer_generate_video` | For [Joi](joi.md) supply `first_frame`, optional `audio_input` and a motion prompt. Other pipelines require `prompt` and may take `first_frame`, `last_frame`, `references` or LTX `audio_input`. Keep the returned job ID |
+| `oxinfer_generate_video` | For [Joi](joi.md) supply `first_frame`, optional `audio_input` and an optional motion prompt. [LongCat avatar](longcat-avatar.md#serving-a-talking-avatar) needs `audio_input` plus `prompt`, with optional `first_frame`, `frames` and `segments`. Other pipelines require `prompt` and may take `first_frame`, `last_frame`, `references` or LTX `audio_input`. Keep the returned job ID |
 
 For uploads, send base64 bytes or a `data:` URL. Use image URL parts in chat
 messages for vision. JSON objects appear in `structuredContent` and text

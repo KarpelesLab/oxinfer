@@ -265,15 +265,13 @@ fn web_gui_and_management_api() {
         (dmd2["base"].as_str(), dmd2["base_cached"].as_bool(), dmd2["listed"].as_bool()),
         (Some("lodestones/Kromoss"), Some(false), Some(false))
     );
-    // (The avatar presets are not listed: the server has no route for that pipeline.)
-    assert!(
-        presets["data"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|p| p["pipeline"] != "longcat-avatar"),
-        "{body}"
-    );
+    let avatars = presets["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["pipeline"] == "longcat-avatar")
+        .count();
+    assert_eq!(avatars, if cfg!(feature = "media") { 2 } else { 0 });
     let (st, body) = request_with(a, "GET", "/api/web/info", &local, "");
     let v: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(
@@ -320,8 +318,9 @@ fn web_gui_and_management_api() {
         *picks.entry(m["family"].as_str().unwrap()).or_insert(0) += usize::from(m["family_pick"] == true);
     }
     assert!(picks.len() < models.len());
-    // Neutrino-2 requires an external runtime. Only native families get a recommendation.
+    // Only native families get a recommendation.
     assert_eq!(picks.remove("neutrino-2"), Some(0));
+    assert_eq!(picks.remove("joi-c1-avatar"), Some(0));
     assert!(picks.values().all(|&n| n == 1), "{picks:?}");
     // The status lists them too: the CPU first, then the GPUs (or a line saying there is none).
     let (st, body) = request_with(a, "GET", "/api/web/status", &local, "");

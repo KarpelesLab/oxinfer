@@ -81,6 +81,8 @@ pub struct AvatarParams {
     pub ref_img_index: usize,
     pub mask_frame_range: usize,
     pub seed: u64,
+    /// Checked before each conditioning stage and between diffusion steps.
+    pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Default for AvatarParams {
@@ -104,8 +106,26 @@ impl Default for AvatarParams {
             ref_img_index: 10,
             mask_frame_range: 0,
             seed: 42,
+            cancel: None,
         }
     }
+}
+
+impl AvatarParams {
+    fn check_cancelled(&self) -> Result<()> {
+        if self.cancel.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            bail!("cancelled");
+        }
+        Ok(())
+    }
+}
+
+/// Reusable encoder outputs for one pipeline. The server indexes the two
+/// entries independently. Standalone runs get fresh entries per call.
+#[derive(Default)]
+pub(crate) struct Conditioning {
+    pub text: Option<(Vec<f32>, Option<Vec<f32>>)>,
+    pub audio: Option<(Vec<Vec<f32>>, usize)>,
 }
 
 /// What a run is doing, for progress reports.
@@ -553,6 +573,7 @@ impl AvatarPipeline {
         let zero_audio = if guided { vec![0f32; input.audio.len()] } else { Vec::new() };
         let max_len = self.dit.cfg.model_max_length;
         for i in 0..p.steps {
+            p.check_cancelled()?;
             let t0 = Instant::now();
             let nets: Vec<(&LoraNet, f32)> = match (&self.loras, p.distill) {
                 (Some(l), true) => {
@@ -754,6 +775,11 @@ impl AvatarPipeline {
 
     /// Runs a request: text and audio encoders, every clip, the VAE.
     pub fn generate(&self, p: &AvatarParams, progress: &mut dyn FnMut(Stage)) -> Result<Clip> {
+        self.generate_with(p, &mut Conditioning::default(), progress)
+    }
+
+    pub(crate) fn generate_with(&self, p: &AvatarParams, conditioning: &mut Conditioning, progress: &mut dyn FnMut(Stage)) -> Result<Clip> {
+        p.check_cancelled()?;
         let st = self.vae.scale_t();
         if p.frames == 0 || !(p.frames - 1).is_multiple_of(st) {
             bail!("frames must be {st} n + 1 (got {})", p.frames);
@@ -781,8 +807,8 @@ impl AvatarPipeline {
         // Text.
         let mut secs = [0f64; 4];
         let mut t0 = Instant::now();
-        progress(Stage::Text);
-        let (text, neg) = {
+        if conditioning.text.is_none() {
+            progress(Stage::Text);
             let enc = self.text_encoder()?;
             let max_len = self.dit.cfg.model_max_length;
             let text = encode_text(&enc, &p.prompt, max_len)?;
@@ -791,9 +817,10 @@ impl AvatarPipeline {
             } else {
                 None
             };
-            (text, neg)
-        };
-
+            conditioning.text = Some((text, neg));
+        }
+        let (text, neg) = conditioning.text.as_ref().unwrap();
+        p.check_cancelled()?;
         secs[0] = t0.elapsed().as_secs_f64();
         t0 = Instant::now();
         // Audio: the speech cut (or zero-padded) to the video's length plus a second.
@@ -806,7 +833,7 @@ impl AvatarPipeline {
             p.frames + continuations * (p.frames - COND_FRAMES)
         };
         let samples = ((total_frames as f64 / FPS as f64 + 1.0) * SPEECH_RATE as f64).ceil() as usize;
-        let (embs, rows) = {
+        if conditioning.audio.is_none() {
             let enc = self.audio_encoder()?;
             if enc.dim() != self.dit.cfg.audio_channel {
                 bail!(
@@ -818,9 +845,11 @@ impl AvatarPipeline {
             let mut embs = Vec::with_capacity(humans);
             let mut rows = 0;
             for (i, s) in p.speech.iter().enumerate() {
-                let mut s = s.clone();
-                s.resize(samples, 0.0);
-                let (e, r) = enc.embed(&s, FPS, &mut |done, total| {
+                p.check_cancelled()?;
+                let mut track = vec![0.; samples];
+                let n = samples.min(s.len());
+                track[..n].copy_from_slice(&s[..n]);
+                let (e, r) = enc.embed(&track, FPS, &mut |done, total| {
                     progress(Stage::Audio {
                         done: i * total + done,
                         total: humans * total,
@@ -829,11 +858,16 @@ impl AvatarPipeline {
                 rows = r;
                 embs.push(e);
             }
-            (embs, rows)
-        };
+            conditioning.audio = Some((embs, rows));
+        }
+        let (embs, rows) = conditioning.audio.as_ref().unwrap();
+        p.check_cancelled()?;
         let window = self.dit.cfg.audio_window;
-        let clip_audio =
-            |start: usize| -> Vec<f32> { embs.iter().flat_map(|e| clip_window(e, rows, start, p.frames, 1, window)).collect() };
+        let clip_audio = |start: usize| -> Vec<f32> {
+            embs.iter()
+                .flat_map(|e| clip_window(e, *rows, start, p.frames, 1, window))
+                .collect()
+        };
 
         // The reference image and the speakers' regions.
         secs[1] = t0.elapsed().as_secs_f64();
@@ -850,7 +884,7 @@ impl AvatarPipeline {
         let n_noise = self.dit.cfg.in_channels * shape.0 * shape.1 * shape.2;
         let mut lat = self.first_clip(
             p,
-            &text,
+            text,
             neg.as_deref(),
             (width, height),
             image.as_deref(),
@@ -871,6 +905,7 @@ impl AvatarPipeline {
         self.dit.make_device_room(vae_room);
         secs[2] += t0.elapsed().as_secs_f64();
         t0 = Instant::now();
+        p.check_cancelled()?;
         let mut last = self.decode(&lat, shape, 1, progress)?;
         secs[3] += t0.elapsed().as_secs_f64();
         // A continuation reads the previous decode's tail, including overlap
@@ -883,7 +918,7 @@ impl AvatarPipeline {
             let start = seg * (p.frames - COND_FRAMES);
             lat = self.next_clip(
                 p,
-                &text,
+                text,
                 neg.as_deref(),
                 (width, height),
                 &last,
@@ -899,6 +934,7 @@ impl AvatarPipeline {
             self.dit.make_device_room(vae_room);
             secs[2] += t0.elapsed().as_secs_f64();
             t0 = Instant::now();
+            p.check_cancelled()?;
             last = self.decode(&lat, shape, seg + 1, progress)?;
             secs[3] += t0.elapsed().as_secs_f64();
         }

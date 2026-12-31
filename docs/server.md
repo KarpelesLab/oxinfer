@@ -67,7 +67,7 @@ img = client.images.generate(model="sd", prompt="a lighthouse at dusk", size="51
 | `POST /v1/videos/depth` | depth (Depth Pro 2) | `file` or `video` (MP4, MOV, Matroska / WebM, AVI), `mode` (buffered / unbuffered), `window`, `overlap`, `focal_px`, `response_format` json (each frame's depth range, `depth` with `include_depth`) / mp4 (the color preview) / f32: see [Depth estimation](depth.md#video) |
 | `POST /v1/ocr` | ocr (OCRia-nano-1) | the image as `file` or `image` (multipart, or base64 in a JSON body), `response_format` json (the page: `lines` with `text`, `confidence`, `box`, `bbox`, `script`, `words`; `text`, `script`, `upside_down`, `sideways`; with LayoutNet loaded (`layoutnet=1` in the model's options) `layout`: blocks, tables with their cells, Markdown; the default) / text / markdown (LayoutNet's), `structure`, `dpi`, `plain`, `det_long_side`, `det_thresh`, `det_merge`, `adaptive`, `gutter`, `orient`, `rescue`, `junk`, `faint`, `clean`, `bidi`, `layout`, `exif` (photos upright per their EXIF orientation, default on; the page's `exif_orientation`): see [OCR with OCRia-nano-1](ocr-nano.md) |
 | `GET /v1/audio/voices?model=ID` | speech models, LFM3-Omni | the model's voices up front (it is loaded first when needed): `data` (`id`, `name`, and `label` / `language` for ZONOS3), `default`, `aliases` (OpenAI's names, which take the default), `accepts_any`; `/v1/models/{id}` also has `voices` once the model is loaded |
-| `POST /v1/videos` (also `/v1/videos/generations`), `GET /v1/videos`, `GET /v1/videos/{id}`, `GET /v1/videos/{id}/content`, `POST /v1/videos/{id}/cancel`, `DELETE /v1/videos/{id}` | video (MiniMax-H3) | asynchronous jobs in the shape of OpenAI's videos API: see [below](#video-generation) |
+| `POST /v1/videos` (also `/v1/videos/generations`), `GET /v1/videos`, `GET /v1/videos/{id}`, `GET /v1/videos/{id}/content`, `POST /v1/videos/{id}/cancel`, `DELETE /v1/videos/{id}` | video (MiniMax-H3, LTX, LongCat, Joi) | asynchronous jobs in the shape of OpenAI's videos API: see [below](#video-generation) |
 
 `prompt` on `/v1/completions` and `input` on `/v1/embeddings` accept text, a nonempty array of
 token IDs, or a batch of either. Each ID must be an unsigned 32-bit integer in the model's
@@ -285,6 +285,10 @@ model may also be ComfyUI's single-file transformer with the `vae` option (its i
 `attention` (`f32`, `split`, `half`) and `inputs` (`half`, `split`) are as for the video model ([video.md](video.md#minimax-h3-image-on-metal)).
 
 ### Video generation
+
+The same jobs support [LongCat avatars](longcat-avatar.md#serving-a-talking-avatar)
+with a required prompt and speech recording, and [Joi](joi.md) with a required portrait
+and optional speech or motion instructions. See their guides for model-specific fields.
 
 MiniMax-H3 (a release folder, or a single-file transformer with the `vae` option) is a `video`
 model: `/v1/videos` follows OpenAI's videos API (Sora's) with asynchronous jobs, as a generation

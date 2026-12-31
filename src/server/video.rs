@@ -26,7 +26,10 @@
 //! multipart body files (`references[]` repeated).
 
 use super::media::{TempFiles, extension, multipart, to_file};
-use super::registry::{Kind, Loaded, Stage};
+use super::registry::{Kind, Loaded, Stage, VideoModel};
+
+#[cfg(feature = "media")]
+pub(super) mod avatar;
 use super::{Api, ApiError, ApiRequest, ApiResponse, ApiResult, Output, now};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -225,7 +228,7 @@ struct Request {
     /// Every field of the request (LTX reads its own: `fps`, `one_stage`,
     /// `temporal_upscale`, `audio`, `eta`, `sigmas`, `stage2_sigmas`, `noise`, `strength`).
     fields: Value,
-    temp: TempFiles,
+    _temp: TempFiles,
 }
 
 fn parse_size(sz: &str) -> ApiResult<(usize, usize)> {
@@ -442,7 +445,7 @@ impl Request {
             attention_mask,
             dubit,
             fields,
-            temp,
+            _temp: temp,
         })
     }
 }
@@ -498,6 +501,14 @@ pub(super) fn create(api: &Arc<Api>, req: &ApiRequest) -> ApiResult<Output> {
         .seconds
         .or(r.frames.map(|f| f as f64 / crate::minimax_h3::video::FPS as f64))
         .unwrap_or(if joi.is_some() { 5.0 } else { 124.0 / 24.0 });
+    #[cfg(feature = "media")]
+    let avatar_frames = if avatar::is_source(&api.models.find(&r.model)?.spec.source) {
+        Some(avatar::check(&r)?)
+    } else {
+        None
+    };
+    #[cfg(not(feature = "media"))]
+    let avatar_frames = None::<usize>;
     let job = Arc::new(Job {
         id: api.new_id("video_"),
         model: r.model.clone(),
@@ -518,8 +529,8 @@ pub(super) fn create(api: &Arc<Api>, req: &ApiRequest) -> ApiResult<Output> {
             finished: None,
             completed_at: None,
             size: None,
-            frames: None,
-            fps: None,
+            frames: avatar_frames,
+            fps: avatar_frames.map(|_| crate::longcat_avatar::FPS as f64),
             has_audio: false,
             files: Files::default(),
         }),
@@ -641,13 +652,24 @@ fn run(api: &Api, j: &Job, r: Request) -> ApiResult<()> {
         return Err(ApiError::new(499, "cancelled"));
     }
     let Loaded::Video(m) = lease.model() else { unreachable!() };
-    if let Some(l) = &m.ltx {
-        let video = run_ltx(j, &r, l)?;
-        drop(lease);
-        drop(r.temp);
-        return finish(j, video, r.format);
-    }
-    let Some(pipe) = &m.pipe else { unreachable!() };
+    let video = match m {
+        VideoModel::H3 { pipe, steps } => run_h3(j, &r, pipe, *steps)?,
+        VideoModel::Ltx(l) => run_ltx(j, &r, l)?,
+        #[cfg(feature = "media")]
+        VideoModel::Avatar(model) => avatar::run(j, &r, model)?,
+    };
+    let format = r.format;
+    drop(lease);
+    drop(r);
+    finish(j, video, format)
+}
+
+fn run_h3(
+    j: &Job,
+    r: &Request,
+    pipe: &crate::minimax_h3::video::VideoPipeline,
+    steps: Option<usize>,
+) -> ApiResult<crate::minimax_h3::video::Video> {
     j.set(|s| {
         s.status = "in_progress";
         s.stage = "generating";
@@ -662,7 +684,7 @@ fn run(api: &Api, j: &Job, r: Request) -> ApiResult<()> {
     } else if let Some(sec) = r.seconds {
         p.frames = (sec * crate::minimax_h3::video::FPS as f64).round().max(1.0) as usize;
     }
-    if let Some(s) = r.steps.or(m.steps) {
+    if let Some(s) = r.steps.or(steps) {
         p.steps = s;
     }
     p.seed = r.seed.unwrap_or_else(super::media::random_seed);
@@ -700,7 +722,7 @@ fn run(api: &Api, j: &Job, r: Request) -> ApiResult<()> {
         })
     };
     let fail = |e: anyhow::Error| {
-        if cancelled() {
+        if j.cancel.load(Ordering::Relaxed) {
             ApiError::new(499, "cancelled")
         } else {
             ApiError::internal(e)
@@ -733,9 +755,7 @@ fn run(api: &Api, j: &Job, r: Request) -> ApiResult<()> {
         #[cfg(not(feature = "media"))]
         return Err(ApiError::bad("built without the `media` feature: references cannot be decoded"));
     };
-    drop(lease);
-    drop(r.temp);
-    finish(j, video, r.format)
+    Ok(video)
 }
 
 /// An LTX job (LTX-2.5, LTX-2.3): the request's fields as [`crate::ltx::api::params_from_json`] reads them.

@@ -124,12 +124,15 @@ pub(crate) enum ImageModel {
     KandinskySr(crate::kandinsky_sr::Pipeline),
 }
 
-/// A video pipeline with the settings its options gave: MiniMax-H3, or LTX (`ltx`: LTX-2.5, LTX-2.3).
-pub(crate) struct VideoModel {
-    pub pipe: Option<crate::minimax_h3::video::VideoPipeline>,
-    /// The step count a turbo LoRA is distilled for (requests without `steps` take it).
-    pub steps: Option<usize>,
-    pub ltx: Option<Box<crate::ltx::Pipeline>>,
+/// Exactly one video pipeline and its defaults.
+pub(crate) enum VideoModel {
+    H3 {
+        pipe: Box<crate::minimax_h3::video::VideoPipeline>,
+        steps: Option<usize>,
+    },
+    Ltx(Box<crate::ltx::Pipeline>),
+    #[cfg(feature = "media")]
+    Avatar(Box<super::video::avatar::Model>),
 }
 /// A loaded model.
 pub(crate) enum Loaded {
@@ -147,7 +150,7 @@ pub(crate) enum Loaded {
     Arktts(Box<crate::arktts::Arktts>),
     /// Haru (speech to speech: `/v1/chat/completions` with audio in and out).
     Haru(Box<crate::haru::Haru>),
-    Video(Box<VideoModel>),
+    Video(VideoModel),
     Isolation(Box<crate::voice_isolator::VoiceIsolator>),
     Depth(Box<crate::depth_pro::DepthPro>),
     Segmentation(Box<crate::sam3::Sam3>),
@@ -313,7 +316,9 @@ impl Entry {
                         let m = crate::advisor::lookup(&spec.source)?;
                         match m.kind {
                             crate::advisor::Kind::Embedding => Some((Kind::Embedding, None)),
-                            crate::advisor::Kind::Video if m.repo == crate::joi::REPO => Some((Kind::Video, None)),
+                            crate::advisor::Kind::Video if matches!(m.repo, crate::joi::REPO | crate::longcat_avatar::AVATAR_REPO) => {
+                                Some((Kind::Video, None))
+                            }
                             crate::advisor::Kind::Chat if m.repo == crate::neutrino::REPO => Some((Kind::Chat, None)),
                             crate::advisor::Kind::Segmentation => Some((Kind::Segmentation, None)),
                             crate::advisor::Kind::Chat if m.can(crate::advisor::Cap::Rerank) => Some((Kind::Rerank, None)),
@@ -903,6 +908,10 @@ impl Registry {
     /// key may load; a folder that turns out to lack a file fails its load, which fetches
     /// nothing for such a key ([`super::keys::no_fetch`]).
     pub fn downloaded(&self, spec: &ModelSpec) -> bool {
+        #[cfg(feature = "media")]
+        if super::video::avatar::is_source(&spec.source) {
+            return super::video::avatar::cached(spec, self.cache_dir.as_deref()).is_some();
+        }
         if crate::neutrino::is_repo(&spec.source) || crate::joi::is_repo(&spec.source) {
             return false;
         }
@@ -1345,6 +1354,11 @@ impl Registry {
         for e in self.active() {
             if e.spec.source.eq_ignore_ascii_case(crate::neutrino::REPO) || e.spec.source.eq_ignore_ascii_case(crate::joi::REPO) {
                 // Managed by a separately started local runtime.
+                continue;
+            }
+            #[cfg(feature = "media")]
+            if super::video::avatar::is_source(&e.spec.source) {
+                super::video::avatar::resolve(&e.spec, self.cache_dir.as_deref())?;
                 continue;
             }
             if let (_, Some(ImageKind::HunyuanWorld)) = self.detect(e)? {
@@ -1867,7 +1881,7 @@ impl Registry {
                 let ik = image.context("not an image pipeline oxinfer knows")?;
                 Loaded::Image(Box::new(load_image(ik, src, &opts, self.cache_dir.as_deref(), cache.as_deref())?))
             }
-            Kind::Video => Loaded::Video(Box::new(load_video(src, &opts, self.cache_dir.as_deref())?)),
+            Kind::Video => Loaded::Video(load_video(spec, &opts, self.cache_dir.as_deref())?),
             Kind::Isolation => {
                 let mut o = crate::voice_isolator::IsolatorOptions {
                     cache_dir: self.cache_dir.clone(),
@@ -2172,7 +2186,12 @@ fn load_image(ik: ImageKind, src: &str, opts: &[(&str, &str)], cache_dir: Option
 
 /// Loads a MiniMax-H3 video model with its options
 /// ([`crate::minimax_h3::video::load_with_options`]).
-fn load_video(src: &str, opts: &[(&str, &str)], cache_dir: Option<&Path>) -> Result<VideoModel> {
+fn load_video(spec: &ModelSpec, opts: &[(&str, &str)], cache_dir: Option<&Path>) -> Result<VideoModel> {
+    let src = spec.source.as_str();
+    #[cfg(feature = "media")]
+    if super::video::avatar::is_source(src) {
+        return Ok(VideoModel::Avatar(Box::new(super::video::avatar::Model::load(spec, cache_dir)?)));
+    }
     // LTX-2.5 or LTX-2.3: a release's repository id (the parts a run reads fetched) or a local
     // folder / transformer file.
     let ltx = if crate::ltx::is_repo(src) || crate::ltx::is_ltx(Path::new(src)) {
@@ -2184,17 +2203,12 @@ fn load_video(src: &str, opts: &[(&str, &str)], cache_dir: Option<&Path>) -> Res
     };
     if let Some(src) = ltx {
         let pipe = crate::ltx::api::load_with_options(&src, opts, cache_dir)?;
-        return Ok(VideoModel {
-            pipe: None,
-            steps: None,
-            ltx: Some(Box::new(pipe)),
-        });
+        return Ok(VideoModel::Ltx(Box::new(pipe)));
     }
     let (pipe, steps) = crate::minimax_h3::video::load_with_options(src, opts, cache_dir)?;
-    Ok(VideoModel {
-        pipe: Some(pipe),
+    Ok(VideoModel::H3 {
+        pipe: Box::new(pipe),
         steps,
-        ltx: None,
     })
 }
 
@@ -2320,7 +2334,7 @@ pub(crate) fn detect_path(path: &Path, source: &str) -> (Kind, Option<ImageKind>
             (Kind::Chat, None)
         };
     }
-    if crate::minimax_h3::video::is_h3_video(path) || crate::ltx::is_ltx(path) {
+    if crate::minimax_h3::video::is_h3_video(path) || crate::ltx::is_ltx(path) || crate::longcat_avatar::is_avatar(path) {
         return (Kind::Video, None);
     }
     if crate::moss_image::is_moss_image(path) {
@@ -2489,6 +2503,19 @@ fn estimate(spec: &ModelSpec, cache_dir: Option<&Path>) -> u64 {
             + part("text_encoder_2", "text_encoder", spec.option("text_quant").or(quant))
             + base.as_ref().map_or(0, |dir| disk_bytes(&dir.join("text_encoder"), 0))
             + part("vae", "vae", None);
+    }
+    #[cfg(feature = "media")]
+    if super::video::avatar::is_source(&spec.source)
+        && let Some(src) = super::video::avatar::cached(spec, cache_dir)
+    {
+        // Only the selected transformer. The two encoders run in succession.
+        let transformer = if src.int8 { "base_model_int8" } else { "base_model" };
+        return disk_bytes(&src.avatar.join(transformer), 0)
+            + disk_bytes(&src.avatar.join("loraA"), 0)
+            + disk_bytes(&src.avatar.join("loraB"), 0)
+            + disk_bytes(&src.base.join("vae"), 0)
+            + weight_bytes(&src.base.join("text_encoder"), spec.option("text_quant").or(spec.option("quant")))
+                .max(disk_bytes(&src.avatar.join("whisper-large-v3"), 0));
     }
     // Ora's file size measures the trellises. Admission must budget for
     // the reconstructed projections, including for a renamed directory.

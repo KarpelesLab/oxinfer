@@ -62,8 +62,33 @@ Both are the model card's "Quick Inference" setting (`--use_distill --mix_steps=
 --mix_alpha=1.0`, with `--use_int8` for the first). They are listed by `oxinfer --presets` and
 `oxinfer::advisor::presets_json()` / `oxi_presets_json()` with the image presets
 ([MOSS-Image](moss-image.md#presets)), under the pipeline name `longcat-avatar`, and taken by
-`--preset ID` or `--model ID`. The server does not run this model (see
-[below](#not-supported)): it answers a request for one of these presets with an error.
+`--preset ID` or `--model ID`.
+
+## Serving a talking avatar
+
+With the `server` and `media` features, use the normal [video jobs](server.md#video-generation)
+endpoint. Choose a preset to make the transformer precision explicit. On the server the bare
+hub ID selects int8. A local directory with both transformers selects bf16.
+
+```sh
+oxinfer serve --model talk=longcat-avatar-int8,device=cuda
+# In another terminal, add your Authorization header if required.
+curl localhost:8080/v1/videos -F model=talk -F prompt="A robot says hello" \
+  -F audio_input=@speech.wav -F first_frame=@robot.png -F frames=93
+```
+
+Supply a prompt and one speech recording. The portrait sets the canvas. Without a portrait
+you can set `size` (default `832x480`). Each clip uses 8 steps and 5 to 93 frames of the
+form `4n+1` at 25 fps (default 93). Use `seconds` in place of `frames` to round to a clip.
+With more than one `segments`, each clip after the first adds `frames - 13` new frames.
+The maximum total is 1,441 frames. The default seed is 42. Poll the job ID or follow
+its events, then download the video, WAV or thumbnail. The same inputs work with
+[`oxinfer_generate_video`](mcp.md) using inline data URLs.
+
+Use `avatar_base=/path/to/LongCat-Video` when the base components live elsewhere.
+The server checks both downloads for user keys. `device` takes `auto`, `cpu` or `cuda`.
+A loaded model keeps the last text and speech encodings separately for reuse across
+requests. Unloading clears them. Set `avatar_cache=0` on the model to disable reuse.
 
 ## The release
 
@@ -357,8 +382,8 @@ A full-size clip on the CPU was not run.
   ONNX Runtime before Whisper): oxinfer has no ONNX path and does not port that network. The
   speech goes to the audio encoder as given, so a recording with music or noise under the voice
   drives the mouth with all of it; separate the vocals beforehand for such audio.
-- **The server, the web GUI and the C API**: the model is in the CLI and the library
-  (`oxinfer::longcat_avatar::AvatarPipeline`) only. `/v1/videos` is MiniMax-H3's.
+- Direct C pipeline bindings. Use the HTTP server, CLI or Rust library
+  (`oxinfer::longcat_avatar::AvatarPipeline`). Two speakers require the CLI or library.
 - **Two speakers on CUDA**: the transformer runs on the CPU for those requests (the engine
   declines them); a third, silent "background" speaker (`others` boxes of the reference's JSON)
   is not offered at all.
