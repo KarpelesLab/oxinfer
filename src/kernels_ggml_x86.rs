@@ -1194,13 +1194,20 @@ fn b32_on() -> bool {
     *ON.get_or_init(|| std::env::var("OXINFER_B32").map_or(true, |v| v != "0"))
 }
 
+/// Offset of the second load in 16-bit words. With a single
+/// header word, two consecutive loads include all eight scales.
+const fn b32_middle(header: usize) -> usize {
+    if header == 1 { 32 } else { 4 * (header + 8) - 16 }
+}
+
 /// The 16-bit permutation indices used by b32_block.
-/// The three vectors overlap the two ends and the middle of
-/// eight consecutive blocks. Pair 0 uses the first vector and
-/// pair 3 the last. Pairs 1 and 2 span adjacent vectors.
+/// Pair 0 uses the first vector and pair 3 the last.
+/// The two inner pairs may span adjacent vectors. With one
+/// header word the first two vectors cover all eight scales
+/// and the entire third pair without overlap.
 const fn b32_indices(header: usize) -> [[u16; 32]; 6] {
     let words = header + 8;
-    let middle = 4 * words - 16;
+    let middle = b32_middle(header);
     let last = 8 * words - 32;
     let mut idx = [[0; 32]; 6];
     let mut i = 0;
@@ -1223,6 +1230,7 @@ const fn b32_indices(header: usize) -> [[u16; 32]; 6] {
         };
         let at = r * words + off;
         match r {
+            _ if header == 1 => idx[4][i] = (r * words) as u16,
             0..3 => idx[4][i] = at as u16,
             3..6 => idx[4][i] = (32 + at - middle) as u16,
             _ => idx[5][i] = (at - last) as u16,
@@ -1240,20 +1248,29 @@ unsafe fn b32_block<const H: usize, const IQ: bool>(p: *const u8) -> ([__m512i; 
     // Each of these three loads is within the eight-block slice.
     let words = 8 + H;
     let a = _mm512_loadu_si512(p.cast());
-    let b = _mm512_loadu_si512(p.add(8 * words - 32).cast());
+    let middle = b32_middle(H);
+    let b = _mm512_loadu_si512(p.add(2 * middle).cast());
     let c = _mm512_loadu_si512(p.add(16 * words - 64).cast());
     let indices = &const { b32_indices(H) };
     let idx = |i: usize| _mm512_loadu_si512(indices[i].as_ptr().cast());
     let pairs = [
         _mm512_permutexvar_epi16(idx(0), a),
         _mm512_permutex2var_epi16(a, idx(1), b),
-        _mm512_permutex2var_epi16(b, idx(2), c),
+        if H == 1 {
+            _mm512_permutexvar_epi16(idx(2), b)
+        } else {
+            _mm512_permutex2var_epi16(b, idx(2), c)
+        },
         _mm512_permutexvar_epi16(idx(3), c),
     ];
-    // Blocks 0..3 supply headers from a, 3..6 from b. Select the
-    // remaining two from c in lanes 6, 7, 14, 15 and 28..32.
+    // For Q4_0 and IQ4_NL the scale words are 0, 9, ..., 63.
+    // Larger headers need two more blocks from the last load.
     let h0 = _mm512_permutex2var_epi16(a, idx(4), b);
-    let h1 = _mm512_mask_permutexvar_epi16(h0, 0xf000c0c0, idx(5), c);
+    let h1 = if H == 1 {
+        h0
+    } else {
+        _mm512_mask_permutexvar_epi16(h0, 0xf000c0c0, idx(5), c)
+    };
     let scale = _mm256_cvtph_ps(_mm512_castsi512_si128(h1));
     // Keep decode_i8's multiply, then add for the affine offset.
     let mn = if H == 2 || H == 4 {
@@ -4026,7 +4043,7 @@ mod tests {
         for h in 1..=4 {
             let idx = b32_indices(h);
             let words = 8 + h;
-            let middle = 4 * words - 16;
+            let middle = b32_middle(h);
             let last = 8 * words - 32;
             let pick = |i: u16, a, b| if i < 32 { a + i as usize } else { b + i as usize - 32 };
             for (pair, (a, b)) in [(0, 0), (0, middle), (middle, last), (last, last)].into_iter().enumerate() {
@@ -4035,8 +4052,12 @@ mod tests {
                     assert_eq!(pick(i, a, b), block * words + h + lane % 8);
                 }
             }
+            if h == 1 {
+                assert_eq!(&idx[4][..8], &[0, 9, 18, 27, 36, 45, 54, 63]);
+                assert!(idx[2].iter().all(|&i| i < 32));
+            }
             let header = |lane| {
-                if (0xf000_c0c0u32 >> lane) & 1 != 0 {
+                if h != 1 && (0xf000_c0c0u32 >> lane) & 1 != 0 {
                     last + idx[5][lane] as usize
                 } else {
                     pick(idx[4][lane], 0, middle)
