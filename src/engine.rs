@@ -3069,6 +3069,7 @@ impl Engine {
             m if crate::unlimited_svg::is_model_type(m) => Family::UnlimitedSvg,
             "ricursive" => Family::Ripple,
             "raon1_nano" => Family::Raon,
+            "groovamusic" => bail!("{}", crate::groova::STATUS),
             crate::neutrino::MODEL_TYPE => bail!("{}", crate::neutrino::STATUS),
             other => bail!("unsupported model_type {other}"),
         };

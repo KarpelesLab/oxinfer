@@ -104,6 +104,7 @@ pub mod glm5;
 pub mod glm_loop_vision;
 pub mod glp;
 pub mod gpu;
+pub mod groova;
 pub mod hadamard;
 pub mod haru;
 pub mod heretic;

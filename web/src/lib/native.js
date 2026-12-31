@@ -351,6 +351,7 @@ export function catalogGroup(m) {
     case 'text-to-speech':
       return 'tts';
     case 'audio':
+    case 'music':
     case 'depth':
     case 'ocr':
     case 'segmentation':
@@ -422,6 +423,7 @@ export function recommendedVariant(m) {
 /// `hardware.memory_budget_gb`).
 export function catalogFit(m, budgetGb) {
   const v = recommendedVariant(m);
+  if (m.model === 'inclusionAI/GroovaMusic') return { rank: 5, cls: 'warn', text: 'Command line only' };
   if (v.runs_on === 'catalog-only') return { rank: 5, cls: 'warn', text: 'Catalog only' };
   if (m.servable === false) return { rank: 5, cls: 'warn', text: 'Command line only' };
   if (m.disk_short_gb && !m.cached) return { rank: 4, cls: 'bad', text: 'Disk short' };

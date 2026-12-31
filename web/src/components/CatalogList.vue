@@ -23,6 +23,7 @@ const GROUPS = [
   ['stt', 'Speech to text'],
   ['tts', 'Text to speech'],
   ['audio', 'Audio'],
+  ['music', 'Music'],
   ['embedding', 'Embeddings'],
   ['rerank', 'Rerankers'],
   ['segmentation', 'Segmentation'],
@@ -42,6 +43,7 @@ const KIND_LABEL = {
   rerank: 'Reranker',
   video: 'Video',
   audio: 'Audio',
+  music: 'Music',
   depth: 'Depth',
   segmentation: 'Segmentation',
   ocr: 'OCR',
@@ -68,6 +70,7 @@ const CAP_LABEL = {
   'text-to-video': 'text to video',
   'image-to-video': 'image to video',
   'voice-isolation': 'voice isolation',
+  'text-to-music': 'text to music',
   'depth-estimation': 'depth',
   segmentation: 'segmentation',
   ocr: 'OCR',
@@ -152,7 +155,7 @@ const counts = computed(() => {
 });
 
 // Abilities that make a kind (all its models have them; the kind tabs filter by those).
-const KIND_CAPS = ['embeddings', 'rerank', 'text-to-image', 'speech-to-text', 'text-to-speech', 'text-to-video', 'depth-estimation', 'segmentation', 'ocr', 'voice-isolation'];
+const KIND_CAPS = ['embeddings', 'rerank', 'text-to-image', 'speech-to-text', 'text-to-speech', 'text-to-video', 'depth-estimation', 'segmentation', 'ocr', 'voice-isolation', 'text-to-music'];
 // The abilities to filter by: those of the models of the kind shown that some of them lack.
 const capChoices = computed(() => {
   const seen = new Map();
@@ -205,7 +208,7 @@ function toggle(f) {
 }
 
 // The abilities a row lists: not the one its kind is named for.
-const KIND_CAP = { embedding: 'embeddings', image: 'text-to-image', 'speech-to-text': 'speech-to-text', 'text-to-speech': 'text-to-speech', video: 'text-to-video', depth: 'depth-estimation', segmentation: 'segmentation', ocr: 'ocr', audio: 'voice-isolation' };
+const KIND_CAP = { embedding: 'embeddings', image: 'text-to-image', 'speech-to-text': 'speech-to-text', 'text-to-speech': 'text-to-speech', video: 'text-to-video', depth: 'depth-estimation', segmentation: 'segmentation', ocr: 'ocr', audio: 'voice-isolation', music: 'text-to-music' };
 function rowCaps(f) {
   const m = current(f);
   const kind = catalogGroup(m);
@@ -225,6 +228,7 @@ function variantLine(m) {
   const size = m.cached && m.checkpoint_bytes != null
     ? `${fmtWeights(m.checkpoint_bytes)} on disk`
     : `${fmtGb(m.download_gb)} download`;
+  if (m.model === 'inclusionAI/GroovaMusic') return `${size} · Local CUDA runtime`;
   if (v.runs_on === 'catalog-only') return `${size} · Catalog only`;
   const parts = [size, `${fmtGb(v.memory_gb)} in memory`];
   if (v.label && v.label !== m.packaging && v.label !== 'as stored') parts.push(`runs as ${v.label.replace('--quant ', '')}`);
@@ -251,6 +255,17 @@ const visiblePresets = computed(() => (props.catalog?.presets || []).filter((p) 
 
 function presetsOf(f) {
   return (props.catalog?.presets || []).filter((p) => f.members.some((m) => m.model === p.base));
+}
+
+const musicCmd = 'oxinfer music --model inclusionAI/GroovaMusic --input request.json -o song.wav';
+const copyStatus = ref('');
+async function copyMusic() {
+  try {
+    await navigator.clipboard.writeText(musicCmd);
+    copyStatus.value = 'Command copied';
+  } catch {
+    copyStatus.value = 'Select and copy the command above.';
+  }
 }
 
 function setup(m) {
@@ -351,7 +366,8 @@ function clearFilters() {
           <td data-label="Fit"><span :class="['badge', 'fit-badge', catalogFit(current(f), budget).cls]">{{ catalogFit(current(f), budget).text }}</span></td>
           <td class="num-col" data-label="Speed">{{ speedText(current(f)) }}</td>
           <td class="act-cell">
-            <button type="button" class="quiet small" :disabled="current(f).servable === false" :aria-label="`${setupLabel(current(f)).replace('…', '')} ${current(f).model}`" @click="setup(current(f))">{{ setupLabel(current(f)) }}</button>
+            <button v-if="current(f).model === 'inclusionAI/GroovaMusic'" type="button" class="quiet small" :aria-expanded="!!open[f.id]" :aria-controls="`fam-${f.id}`" @click="toggle(f)">Local CLI</button>
+            <button v-else type="button" class="quiet small" :disabled="current(f).servable === false" :aria-label="`${setupLabel(current(f)).replace('…', '')} ${current(f).model}`" @click="setup(current(f))">{{ setupLabel(current(f)) }}</button>
           </td>
         </tr>
         <tr v-if="open[f.id]" :id="`fam-${f.id}`" class="detail">
@@ -397,7 +413,17 @@ function clearFilters() {
                   Presets of this model:
                   <template v-for="(p, i) in presetsOf(f)" :key="p.id"><template v-if="i">, </template><button type="button" class="link" @click="emit('setup', p.id, null)">{{ p.id }}</button></template>
                 </p>
-                <button type="button" class="primary" :disabled="current(f).servable === false" @click="setup(current(f))">{{ setupLabel(current(f)) === 'Load…' ? 'Load' : 'Set up' }}{{ f.members.length > 1 ? ` ${current(f).packaging}` : '' }}…</button>
+                <div v-if="current(f).model === 'inclusionAI/GroovaMusic'" class="stack" data-testid="music-cli">
+                  <p>Review the <a href="https://huggingface.co/inclusionAI/GroovaMusic/blob/main/LICENSE.txt" target="_blank" rel="noreferrer">research license</a>.
+                    Install the <a href="https://github.com/inclusionAI/GroovaMusic" target="_blank" rel="noreferrer">CUDA runtime</a> on your own machine and set <code>OXINFER_GROOVA_RUNTIME</code> to its folder.</p>
+                  <p>Save <code>style_prompt</code> and <code>lyrics</code> as strings in <code>request.json</code>. The first run downloads the checkpoint locally.</p>
+                  <code class="mono spec">{{ musicCmd }}</code>
+                  <div class="row-actions wrap">
+                    <button type="button" class="quiet" @click="copyMusic">Copy command</button>
+                    <span role="status">{{ copyStatus }}</span>
+                  </div>
+                </div>
+                <button v-else type="button" class="primary" :disabled="current(f).servable === false" @click="setup(current(f))">{{ setupLabel(current(f)) === 'Load…' ? 'Load' : 'Set up' }}{{ f.members.length > 1 ? ` ${current(f).packaging}` : '' }}…</button>
               </div>
             </div>
           </td>

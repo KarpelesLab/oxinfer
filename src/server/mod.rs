@@ -184,6 +184,9 @@ impl ModelSpec {
     }
 
     fn check_source(source: &str) -> Result<()> {
+        if crate::groova::is_repo(source) || crate::groova::is_checkpoint(std::path::Path::new(source)) {
+            bail!("{}", crate::groova::STATUS);
+        }
         if let Some(c) = crate::model_cache::component(source) {
             bail!("{source} provides the {} for {}. {}", c.role, c.parent, c.usage);
         }

@@ -44,6 +44,8 @@ pub enum Kind {
     Segmentation,
     /// Images in, text out (OCR).
     Ocr,
+    /// Style prompt and lyrics to a song.
+    Music,
 }
 
 impl Kind {
@@ -59,6 +61,7 @@ impl Kind {
             Kind::Depth => "depth",
             Kind::Segmentation => "segmentation",
             Kind::Ocr => "ocr",
+            Kind::Music => "music",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
@@ -73,6 +76,7 @@ impl Kind {
             "depth" | "depth-estimation" => Kind::Depth,
             "segmentation" | "segment" => Kind::Segmentation,
             "ocr" => Kind::Ocr,
+            "music" | "text-to-music" => Kind::Music,
             _ => return None,
         })
     }
@@ -102,6 +106,8 @@ pub enum Format {
     W4A8,
     /// Platform-specific .weights served by Fermion. No native kernel.
     Fermion,
+    /// GroovaMusic Producer and the MSVAE decoder (external research runtime).
+    GroovaMusic,
 }
 
 impl Format {
@@ -133,6 +139,7 @@ impl Format {
             Format::W4A8 => "w4a8",
             Format::W3A8 => "w3a8",
             Format::Fermion => "fermion",
+            Format::GroovaMusic => "groovamusic",
         }
     }
     /// The GGUF block type timed for this format.
@@ -151,7 +158,7 @@ impl Format {
             Format::Bf16 => 4,
             Format::Q8 | Format::GgufQ8 => 3,
             Format::Q4 | Format::GgufQ4K | Format::GgufQ4 => 2,
-            Format::GgufLow | Format::W3A8 | Format::W4A8 | Format::Fermion => 1,
+            Format::GgufLow | Format::W3A8 | Format::W4A8 | Format::Fermion | Format::GroovaMusic => 1,
         }
     }
 }
@@ -223,10 +230,12 @@ pub enum Cap {
     EmotionRecognition,
     /// Separate an image into ordered RGBA layers.
     LayerDecomposition,
+    /// Generate a song from a style prompt and lyrics.
+    TextToMusic,
 }
 
 impl Cap {
-    pub const ALL: [Cap; 28] = [
+    pub const ALL: [Cap; 29] = [
         Cap::Text,
         Cap::ImageInput,
         Cap::VideoInput,
@@ -255,6 +264,7 @@ impl Cap {
         Cap::SpeechToSpeech,
         Cap::EmotionRecognition,
         Cap::LayerDecomposition,
+        Cap::TextToMusic,
     ];
     pub fn as_str(self) -> &'static str {
         match self {
@@ -286,6 +296,7 @@ impl Cap {
             Cap::SpeechToSpeech => "speech-to-speech",
             Cap::EmotionRecognition => "emotion-recognition",
             Cap::LayerDecomposition => "layer-decomposition",
+            Cap::TextToMusic => "text-to-music",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
@@ -1605,6 +1616,11 @@ pub const CATALOG: &[Model] = &[
              The 214.73 GB covers the transformer alone. The text encoder, tokenizer, TurboVAED and EAR VAE are separate. \
              Non-commercial MAGI license. oxinfer cannot run the packed expert banks or the full pipeline (docs/magi2.md).",
         ),
+    // Producer (2,981,655,616 floats) and MSVAE (113,575,430 floats), plus tokenizer and configs.
+    Model::new(crate::groova::REPO, Kind::Music, 3.095, 12.392_568_434, &[TextToMusic])
+        .family("GroovaMusic")
+        .fixed(Format::GroovaMusic, "Producer + MSVAE")
+        .note("Style prompt and structured lyrics to 48 kHz stereo WAV. Local CUDA research CLI only (`oxinfer music --help`). Requires the upstream runtime. Noncommercial academic research only. Production and hosted generation for others are prohibited."),
     Model::new("inworld/voice-isolator", Kind::Audio, 0.064, 0.49, &[AudioInput, VoiceIsolation]).note(
         "48 kHz voice isolation (oxinfer isolate, /v1/audio/isolations): voice-isolator-v1 offline (64M, 256 MB; 2.4x real \
          time on an M5 Max with Metal), --mode streaming the realtime one (58M, 233 MB; 63 ms latency, about real time \
@@ -2380,7 +2396,9 @@ impl Row {
     fn with_files(m: &'static Model, hw: &Hardware, files: &mut crate::model_cache::QuantFiles) -> Row {
         let dir = hw.cache_dir.join(cache_folder(m.repo));
         let mut checkpoint_bytes = None;
-        let on_disk = if matches!(m.repo, crate::neutrino::REPO | crate::joi::REPO) || !dir.is_dir() {
+        let on_disk = if m.repo == crate::groova::REPO {
+            crate::groova::complete(&dir)
+        } else if matches!(m.repo, crate::neutrino::REPO | crate::joi::REPO) || !dir.is_dir() {
             false
         } else if m.repo == crate::longcat_avatar::AVATAR_REPO {
             crate::longcat_avatar::cached(m.repo, None, true, Some(&hw.cache_dir)).is_some()
@@ -3128,7 +3146,7 @@ fn path_of(m: &Model) -> EnginePath {
         Kind::Speech => EnginePath::Matmuls,
         Kind::Tts if has(&["orpheus"]) => EnginePath::Graph,
         Kind::Video if has(&["ltx-2"]) => EnginePath::Pipeline,
-        Kind::Tts | Kind::Video | Kind::Audio | Kind::Ocr | Kind::Segmentation => EnginePath::Cpu,
+        Kind::Tts | Kind::Video | Kind::Audio | Kind::Music | Kind::Ocr | Kind::Segmentation => EnginePath::Cpu,
         Kind::Image | Kind::Embedding | Kind::Depth => EnginePath::Pipeline,
     }
 }
@@ -4014,6 +4032,7 @@ mod tests {
         // An external-only family must have zero native recommendations.
         assert_eq!(picks.remove("neutrino-2"), Some(0));
         assert_eq!(picks.remove("joi-c1-avatar"), Some(0));
+        assert_eq!(picks.remove("groovamusic"), Some(0));
         assert!(picks.values().all(|&n| n == 1), "{picks:?}");
         // The two Llama GGUFs both decode on the card: the more precise one.
         assert_eq!(get("bartowski/Llama-3.2-1B-Instruct-GGUF:Q8_0")["family_pick"], true);
@@ -4189,6 +4208,18 @@ mod tests {
     }
 
     #[test]
+    fn groovamusic_has_a_local_research_route() {
+        let rows = survey(&hw(128.0, None, 500.0));
+        let m = lookup(crate::groova::REPO).unwrap();
+        assert_eq!(Kind::parse("music"), Some(m.kind));
+        assert_eq!(m.caps, &[Cap::TextToMusic]);
+        assert_eq!(Cap::parse("text-to-music"), Some(Cap::TextToMusic));
+        assert_eq!(row(&rows, m.repo).variants[0].runs, Runs::CatalogOnly);
+        assert!(m.note.contains("oxinfer music"));
+        assert_eq!(family_name(m), "GroovaMusic");
+    }
+
+    #[test]
     fn neutrino_has_no_native_profile_or_download() {
         let h = hw(128.0, Some((GpuKind::Cuda, "GB10", 128.0)), 250.0);
         let m = lookup(crate::neutrino::REPO).unwrap();
@@ -4237,6 +4268,7 @@ mod tests {
                     Kind::Tts => has(Cap::TextToSpeech) || has(Cap::SpeechToSpeech),
                     Kind::Video => has(Cap::TextToVideo) || has(Cap::ImageToVideo),
                     Kind::Audio => has(Cap::VoiceIsolation),
+                    Kind::Music => has(Cap::TextToMusic),
                     Kind::Depth => has(Cap::DepthEstimation),
                     Kind::Segmentation => has(Cap::Segmentation),
                     Kind::Ocr => has(Cap::Ocr),

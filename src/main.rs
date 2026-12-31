@@ -70,6 +70,7 @@ mod minimax_h3_cli;
 mod minimax_h3_video_cli;
 mod models_cli;
 mod moss_image_cli;
+mod music_cli;
 mod nemotron_image_cli;
 #[cfg(feature = "server")]
 mod neutrino_cli;
@@ -374,6 +375,7 @@ fn usage() -> ! {
          options:\n\
          \x20 --prompt TEXT        single prompt (default: read from stdin)\n\
          \x20 --joi-cache DIR       build Tencent's local Qwen layer cache under JOI_MODEL_ROOT (hf feature)\n\
+         \x20 music --help         GroovaMusic Producer with its local CUDA research runtime\n\
          \x20 --joi-port PORT       tencent/Joi-C1-Avatar via Tencent's local service (server feature)\n\
          \x20                       --init-image PORTRAIT [--audio SPEECH | --seconds S] [-p MOTION] -o FILE.mp4\n\
          \x20 --fermion-port PORT   Neutrino-2 via local fermion serve (requires the server feature)\n\
@@ -804,7 +806,7 @@ fn usage() -> ! {
          \x20 --models             list the model catalog and local run estimates, including download size against\n\
          \x20                      the free disk space, memory against RAM and GPU memory, where each decodes\n\
          \x20                      and an estimated tokens/s (CPU kernels are timed for about a second);\n\
-         \x20                      --all lists every precision; --kind chat|embedding|image|video|speech|tts|segmentation,\n\
+         \x20                      --all lists every precision; --kind chat|embedding|image|video|music|speech|tts|segmentation,\n\
          \x20                      --can CAP[,CAP] (image-input, tools, image-edit, speech-to-text, ...: the\n\
          \x20                      CAN column) and --model TEXT filter; --device cpu ignores the GPU; --json\n\
          \x20 --device D           auto (default) | cpu | cuda | metal | vulkan\n\
@@ -1411,8 +1413,9 @@ fn parse_args() -> Result<Args> {
             }
             "--kind" => {
                 let v = val()?;
-                a.models_kind =
-                    Some(oxinfer::advisor::Kind::parse(&v).with_context(|| format!("unknown kind {v} (chat|embedding|image|speech|tts)"))?);
+                a.models_kind = Some(oxinfer::advisor::Kind::parse(&v).with_context(|| {
+                    format!("unknown kind {v} (chat|embedding|image|video|speech|tts|audio|music|depth|segmentation|ocr)")
+                })?);
             }
             "--output" | "-o" => a.output = Some(PathBuf::from(val()?)),
             "--steps" => a.steps = Some(val()?.parse()?),
@@ -2212,6 +2215,10 @@ fn cli() -> Result<()> {
         let rest: Vec<String> = std::env::args().skip(2).filter(|a| !is_global_flag(a)).collect();
         return depth_pro_cli::run(&rest);
     }
+    if std::env::args().nth(1).as_deref() == Some("music") {
+        let rest: Vec<String> = std::env::args().skip(2).filter(|a| !is_global_flag(a)).collect();
+        return music_cli::run(&rest);
+    }
     if std::env::args().nth(1).as_deref() == Some("isolate") {
         let rest: Vec<String> = std::env::args().skip(2).filter(|a| !is_global_flag(a)).collect();
         return voice_isolator_cli::run(&rest);
@@ -2373,6 +2380,9 @@ fn cli() -> Result<()> {
             bail!("Neutrino-2 manages its cache inside Fermion");
         }
         return neutrino_cli::run(&args, port);
+    }
+    if oxinfer::groova::is_repo(&spec) || oxinfer::groova::is_checkpoint(&args.model) {
+        bail!("{}", oxinfer::groova::STATUS);
     }
     if oxinfer::joi::is_repo(&spec) || oxinfer::joi::is_checkpoint(&args.model) {
         bail!("{}", oxinfer::joi::STATUS);
@@ -3315,6 +3325,7 @@ fn run(mut args: Args) -> Result<()> {
         m if oxinfer::unlimited_ocr::is_model_type(m) || oxinfer::unlimited_svg::is_model_type(m) => unlimited_ocr_cli::run(&args),
         "ricursive" => generate(args, run_ripple),
         "raon1_nano" => generate(args, run_raon),
+        "groovamusic" => bail!("{}", oxinfer::groova::STATUS),
         oxinfer::neutrino::MODEL_TYPE => bail!("{}", oxinfer::neutrino::STATUS),
         other => bail!("unsupported model_type {other}"),
     }

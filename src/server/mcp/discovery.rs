@@ -813,6 +813,7 @@ mod tests {
         assert_eq!(find("openai/whisper-large-v3-turbo"), json!(["oxinfer_transcribe"]));
         assert_eq!(find(crate::neutrino::REPO), json!([]));
         assert_eq!(find(crate::joi::REPO), json!([]));
+        assert_eq!(find(crate::groova::REPO), json!([]));
         assert_eq!(actions(Some("chat"), &[], None, true), json!(["oxinfer_chat"]));
         for mode in ["image", "sky", "scene"] {
             assert_eq!(actions(Some("image"), &[], Some(mode), false), json!(["oxinfer_edit_image"]));

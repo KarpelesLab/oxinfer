@@ -1292,6 +1292,7 @@ pub(super) fn catalog_kind(m: &crate::advisor::Model) -> Option<&'static str> {
         Kind::Tts => "speech",
         Kind::Video => "video",
         Kind::Audio => "isolation",
+        Kind::Music => return None,
         Kind::Depth => "depth",
         Kind::Segmentation => "segmentation",
         Kind::Ocr => "ocr",
@@ -1338,7 +1339,10 @@ pub(super) fn catalog_for(
                 if quant.is_some()
                     || file.is_some()
                     || crate::model_cache::mixed_repo(base)
-                    || matches!(base, crate::neutrino::REPO | crate::joi::REPO | crate::longcat_avatar::AVATAR_REPO)
+                    || matches!(
+                        base,
+                        crate::neutrino::REPO | crate::joi::REPO | crate::groova::REPO | crate::longcat_avatar::AVATAR_REPO
+                    )
                 {
                     row.on_disk
                 } else {

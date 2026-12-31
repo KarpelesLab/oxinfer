@@ -143,6 +143,9 @@ pub fn resolve_for(spec: &str, cache_dir: Option<&Path>, mmproj: &crate::pixtral
     if let Some(model) = crate::gguf::local_model(p)? {
         return Ok(model);
     }
+    if crate::groova::is_repo(spec) {
+        bail!("{}", crate::groova::STATUS);
+    }
     if crate::joi::is_repo(spec) {
         bail!("{}", crate::joi::STATUS);
     }
@@ -1018,6 +1021,9 @@ type Planned<'a, T> = dyn Fn(&str, &Path, &Listing, Vec<String>) -> Result<T> + 
 /// Runs `f(repository, its cache folder, its listing, names)` on the files a [`resolve`] of
 /// `spec` would fetch (see [`plan`]); as [`with_listing`], it may run `f` twice.
 fn with_planned<T>(spec: &str, cache_dir: Option<&Path>, choose: Option<fn(Vec<GgufVariant>) -> T>, f: &Planned<T>) -> Result<T> {
+    if crate::groova::is_repo(spec) {
+        bail!("{}", crate::groova::STATUS);
+    }
     if crate::joi::is_repo(spec) {
         bail!("{}", crate::joi::STATUS);
     }
@@ -2045,6 +2051,9 @@ const EXTRA_FOLDERS: &[&str] = &[
 
 /// The files a fetch of the repository takes (besides the small ones `meta` reads).
 fn repo_files(repo: &str, list: &Listing, meta: &mut Meta, dir: Option<&Path>) -> Result<Vec<String>> {
+    if crate::groova::is_repo(repo) {
+        bail!("{}", crate::groova::STATUS);
+    }
     if crate::joi::is_repo(repo) {
         bail!("{}", crate::joi::STATUS);
     }

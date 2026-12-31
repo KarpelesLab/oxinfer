@@ -22,6 +22,15 @@ async function smoke(page, url) {
       return send({ members: [], models: [] });
     }
     if (!admin) errors.push(pathname);
+    if (pathname === '/api/web/cache') return send({ entries: [] });
+    if (pathname === '/api/web/catalog') return send({
+      calibrated: true,
+      models: [{
+        model: 'inclusionAI/GroovaMusic', family: 'groovamusic', family_name: 'GroovaMusic',
+        kind: 'music', params_b: 3.095, download_gb: 12.393, servable: false,
+        capabilities: ['text-to-music'], variants: [{ runs_on: 'catalog-only' }],
+      }],
+    });
     if (pathname === '/v1/keys') return send({ data: [{ name: 'sample', id: '0123456789ab', role: 'user' }] });
     return send({});
   });
@@ -50,6 +59,13 @@ async function smoke(page, url) {
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
     assert.equal(overflow, 0, 'Keys page overflow at ' + width);
   }
+  await page.goto(url + '?mode=models');
+  await page.getByRole('button', { name: 'Local CLI' }).click();
+  const music = page.getByTestId('music-cli');
+  assert.match(await music.innerText(), /oxinfer music --model inclusionAI\/GroovaMusic/);
+  await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', { value: { writeText: text => { window.copied = text; } } }));
+  await music.getByRole('button', { name: 'Copy command' }).click();
+  assert.equal(await page.evaluate(() => window.copied), 'oxinfer music --model inclusionAI/GroovaMusic --input request.json -o song.wav');
   assert.deepEqual(errors, []);
 }
 

@@ -222,7 +222,7 @@ systems whether the Neural Engine is available.
 
 The `CAN` column (`"capabilities"` in the JSON) lists what the README states for each model, and
 `--can A,B` keeps the models that have all of them: `text`, `image-input`, `video-input`,
-`audio-input`, `thinking`, `tools`, `decisions`, `embeddings`, `text-to-image`, `image-to-image`,
+`audio-input`, `text-to-music`, `thinking`, `tools`, `decisions`, `embeddings`, `text-to-image`, `image-to-image`,
 `image-edit`, `inpainting`, `control`, `speech-to-text`, `translation`, `text-to-speech`,
 `voice-cloning`, `upscaling`. The catalog is the [model table](models.md) with one entry per repository or file (79 entries),
 the MiniMax models included; it is a list kept by hand in `src/advisor.rs`, not read from the
@@ -288,6 +288,7 @@ the same verdicts, and sets a model up from it: size and disk check, download wi
 | `oxinfer split-worker MODEL --listen ADDR:PORT --key KEY` | Run the last layers of a [model split across two machines](cluster.md#a-split-model-by-hand-one-model-two-machines). |
 | `oxinfer depth IMAGE\|VIDEO\|FRAMES_DIR...` | Estimate metric depth from images, videos or directories of frames with [Depth Pro 2](depth.md). |
 | `oxinfer ocr IMAGE... [--json] [--markdown]` | Extract text and document layout with [OCRia-nano-1](ocr-nano.md). |
+| `oxinfer music --input request.json -o song.wav` | Run [GroovaMusic Producer](groovamusic.md) locally with its CUDA runtime. Noncommercial academic research only. |
 | `oxinfer isolate IN [OUT] [--mode streaming]` | Separate voice and background with [Inworld Voice Isolator](voice-isolation.md). |
 | `oxinfer separate IN [OUT_DIR] [--model htdemucs\|htdemucs_ft\|htdemucs_6s\|FILE] [--stems A,B] [--two-stems STEM] [--shifts N]` | [music source separation](demucs.md) with Demucs: one WAV per stem (drums, bass, other, vocals) in `OUT_DIR` (default `IN_stems`) |
 | `oxinfer models list [--json]` | the folders of the model cache (`$OXINFER_CACHE`, default `~/.cache/oxinfer/hub`) with their size, when oxinfer last loaded them and the specs that load them (`org/name`, `org/name:QUANT` for each GGUF file), and the free space of its disk |
