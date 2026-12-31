@@ -214,10 +214,13 @@ fn set_gap(gaps: &mut [u8], group: usize, gap: usize) {
 /// For very small or high-entropy inputs the result may exceed the raw size.
 pub fn encode(weights: &[u16]) -> Result<DFloat11> {
     let count = u32::try_from(weights.len())?;
-    let mut hist = [0u32; 256];
-    for &w in weights {
-        hist[usize::from((w >> 7) as u8)] += 1;
+    // Repeated exponents dominate trained weights. Rotate among four
+    // histograms so their counter increments can execute independently.
+    let mut bins = [[0u32; 256]; 4];
+    for (i, &w) in weights.iter().enumerate() {
+        bins[i & 3][usize::from((w >> 7) as u8)] += 1;
     }
+    let hist = std::array::from_fn(|i| bins.iter().map(|b| b[i]).sum::<u32>());
     let mut lens = lengths(&hist);
     let (codes, luts) = codebook(&lens).unwrap_or_else(|| {
         collapse(&mut lens);
@@ -233,30 +236,50 @@ pub fn encode(weights: &[u16]) -> Result<DFloat11> {
     output_positions[blocks] = count;
     let sign_mantissa = weights.iter().map(|&w| ((w >> 8) & 128 | (w & 127)) as u8).collect();
     let mut encoded_exponent = Vec::with_capacity(nbytes);
-    let (mut buffer, mut pending, mut total) = (0u64, 0u8, 0usize);
-    for (i, &w) in weights.iter().enumerate() {
-        let exp = usize::from((w >> 7) as u8);
-        let len = lens[exp];
-        buffer = (buffer << len) | u64::from(codes[exp]);
-        pending += len;
-        if pending >= 32 {
-            pending -= 32;
-            encoded_exponent.extend_from_slice(&((buffer >> pending) as u32).to_be_bytes());
+    // Pair each left-aligned code (up to 32 bits) with its length in
+    // the low six bits. One load fetches both.
+    let mut words = [0u64; 256];
+    for i in 0..256 {
+        if lens[i] > 0 {
+            words[i] = (u64::from(codes[i]) << (64 - lens[i])) | u64::from(lens[i]);
         }
-        // A code is at most 32 bits, so it crosses at most one group boundary.
-        let end = total + usize::from(len);
-        if end / GROUP_BITS != total / GROUP_BITS && end / GROUP_BITS < groups {
+    }
+    let (mut buffer, mut total) = (0u64, 0usize);
+    // Two codes together fit a 64-bit group and cross at most one
+    // boundary. A missing member of the last pair has zero length.
+    for (i, pair) in weights.chunks(2).enumerate() {
+        let a = words[usize::from((pair[0] >> 7) as u8)];
+        let b = pair.get(1).map_or(0, |&w| words[usize::from((w >> 7) as u8)]);
+        let la = a as usize & 63;
+        let lb = b as usize & 63;
+        let code = (a & !63) | ((b & !63) >> la);
+        let used = total % GROUP_BITS;
+        buffer |= code >> used;
+        let end = total + la + lb;
+        if end / GROUP_BITS != total / GROUP_BITS {
+            encoded_exponent.extend_from_slice(&buffer.to_be_bytes());
+            // A shift of 64 leaves an empty buffer (two 32-bit codes).
+            buffer = code.checked_shl((GROUP_BITS - used) as u32).unwrap_or(0);
             let group = end / GROUP_BITS;
-            set_gap(&mut gaps, group, end % GROUP_BITS);
-            if group.is_multiple_of(THREADS_PER_BLOCK) {
-                output_positions[group / THREADS_PER_BLOCK] = (i + 1) as u32;
+            if group < groups {
+                // A boundary exactly between the codes starts the next
+                // group at the second code, with zero bits to skip.
+                let (jump, next) = if total + la >= group * GROUP_BITS {
+                    (total + la, 2 * i + 1)
+                } else {
+                    (end, 2 * i + 2)
+                };
+                set_gap(&mut gaps, group, jump % GROUP_BITS);
+                if group.is_multiple_of(THREADS_PER_BLOCK) {
+                    output_positions[group / THREADS_PER_BLOCK] = next as u32;
+                }
             }
         }
         total = end;
     }
-    if pending != 0 {
-        let last = ((buffer << (32 - pending)) as u32).to_be_bytes();
-        encoded_exponent.extend_from_slice(&last[..usize::from(pending).div_ceil(8)]);
+    if !total.is_multiple_of(GROUP_BITS) {
+        let n = (total % GROUP_BITS).div_ceil(8);
+        encoded_exponent.extend_from_slice(&buffer.to_be_bytes()[..n]);
     }
     debug_assert_eq!(encoded_exponent.len(), nbytes);
     Ok(DFloat11 {
@@ -534,6 +557,33 @@ mod tests {
         words.extend((0..=255).map(|v| v << 7));
         let data = round_trip(&words);
         assert!(data.encoded_bytes() < words.len() * 3 / 2);
+    }
+
+    #[test]
+    fn long_codes_and_empty_last_block() {
+        // A Fibonacci frequency distribution can need codes wider
+        // than a 32-bit lookup. Exercise the bounded fallback without
+        // allocating the corresponding number of values.
+        let mut hist = [0u32; 256];
+        hist[0] = 1;
+        hist[1] = 1;
+        for i in 2..39 {
+            hist[i] = hist[i - 1] + hist[i - 2];
+        }
+        let mut lens = lengths(&hist);
+        assert!(lens.iter().any(|&n| n > 32));
+        assert!(codebook(&lens).is_none());
+        collapse(&mut lens);
+        let (_, luts) = codebook(&lens).unwrap();
+        decoder(&luts).unwrap();
+
+        // The last 28-bit code starts before a block boundary but is
+        // the only code with any bits in the final block.
+        let mut words = vec![0u16; 32767];
+        words.push(0xff81);
+        let data = round_trip(&words);
+        assert_eq!(data.output_positions, [0, 32768, 32768]);
+        assert_eq!(gap(&data.gaps, 512), 27);
     }
 
     #[test]
