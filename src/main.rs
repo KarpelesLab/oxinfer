@@ -819,13 +819,13 @@ fn usage() -> ! {
          \x20                      (Metal; Llama 3, Orpheus, Qwen3, Qwen3.5 / 3.8 dense; CUDA: also\n\
          \x20                      Inkling-2, whose prefill then runs whole on the GPU too)\n\
          \x20                      Vulkan: accelerate large resident matmuls during generation (set OXINFER_VULKAN_PLAN=1\n\
-         \x20                      to try whole steps on resident dense models with f32 caches)\n\
+         \x20                      to try whole steps on resident dense models with f32 or f16 caches)\n\
          \x20 --gpu-chain M        on (default) | off: greedy decoding chained on the device (the argmax and\n\
          \x20                      the next token's embedding on the GPU, the next pass queued before the\n\
          \x20                      host reads a token; the same tokens)\n\
-         \x20 --gpu-kv T           f16 (default) | f32 | q8: the device's copies of the attention caches\n\
-         \x20                      (Metal and CUDA whole-pass plans; f16 halves their traffic at long contexts;\n\
-         \x20                      q8, CUDA only: int8 with a half scale per 32 values, 47% fewer bytes again)\n\
+         \x20 --gpu-kv T           f16 | f32 | q8: precision of the device copies of attention caches\n\
+         \x20                      (Metal and CUDA default to f16, Vulkan to f32 with the session cache).\n\
+         \x20                      Metal and CUDA also support q8 with a half scale per 32 values.\n\
          \x20 --gpu-expert-tiles M auto (default) | on | off: tiled copies of a GGUF checkpoint's routed\n\
          \x20                      experts for the GPU (faster MoE prefill; decoding reads them too, in\n\
          \x20                      the checkpoint's place: no extra memory; auto: GPUs with matrix units)\n\

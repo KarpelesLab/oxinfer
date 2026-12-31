@@ -3,7 +3,9 @@
 // reductions use shared memory, independent of the native subgroup width.
 layout(local_size_x=256) in;
 layout(set=0, binding=0) buffer Arena { float a[]; };
-layout(set=0, binding=1) buffer Cache { float kv[]; };
+// A word holds one f32 or two adjacent f16 values. Keep the packed
+// representation integer throughout, even if it resembles an f32 NaN.
+layout(set=0, binding=1) buffer Cache { uint kv[]; };
 // Matches Params in decode.rs. Offsets and row strides are measured in floats.
 layout(push_constant) uniform Push {
     uint op, pos, cap;
@@ -61,6 +63,24 @@ void element() {
     a[p.y+j]=x;
 }
 
+float rotated(uint j, bool v) {
+    if (v || j>=2*p.rot) return head[j];
+    bool interleaved=(p.flags&16u)!=0;
+    uint k=interleaved?j/2:j%p.rot;
+    uint low=interleaved?2*k:k;
+    uint high=interleaved?low+1:low+p.rot;
+    float c=a[p.rope+k], s=a[p.rope+p.rot+k];
+    return (j==low)?head[low]*c-head[high]*s:head[high]*c+head[low]*s;
+}
+
+float cached(uint i) {
+#ifdef KV_HALF
+    return unpackHalf2x16(kv[i/2])[i%2];
+#else
+    return uintBitsToFloat(kv[i]);
+#endif
+}
+
 void rotary() {
     uint i=gl_LocalInvocationIndex, h=gl_WorkGroupID.x;
     bool q=h<p.nh, v=h>=p.nh+p.nkv;
@@ -82,18 +102,22 @@ void rotary() {
         }
     }
     barrier();
-    for (uint j=i; j<p.hd; j+=256) {
-        float z=head[j];
-        if (!v && j<2*p.rot) {
-            bool interleaved=(p.flags&16u)!=0;
-            uint k=interleaved?j/2:j%p.rot;
-            uint low=interleaved?2*k:k;
-            uint high=interleaved?low+1:low+p.rot;
-            float c=a[p.rope+k], s=a[p.rope+p.rot+k];
-            z=(j==low)?head[low]*c-head[high]*s:head[high]*c+head[low]*s;
+    uint base=(((p.pos&(p.cap-1))+(v?p.cap:0))*p.nkv+hh)*p.hd;
+#ifdef KV_HALF
+    // One writer per word, including for split-half rotary positions.
+    if (!q) {
+        uint j=2*i;
+        if (j<p.hd) {
+            vec2 pair=vec2(rotated(j,v),rotated(j+1,v));
+            kv[(base+j)/2]=packHalf2x16(pair);
         }
+        return;
+    }
+#endif
+    for (uint j=i; j<p.hd; j+=256) {
+        float z=rotated(j,v);
         if (q) a[p.y+hh*p.hd+j]=z;
-        else kv[(((p.pos&(p.cap-1))+(v?p.cap:0))*p.nkv+hh)*p.hd+j]=z;
+        else kv[base+j]=floatBitsToUint(z);
     }
 }
 
@@ -107,29 +131,32 @@ void scores(uint first, uint h, uint offset) {
     float sum=0;
     if (t<=p.pos) {
         uint k=((t&(p.cap-1))*p.nkv+h/(p.nh/p.nkv))*p.hd;
-        for (uint j=lane; j<p.hd; j+=8) sum=fma(a[p.x+h*p.hd+j],kv[k+j],sum);
+        for (uint j=lane; j<p.hd; j+=8) sum=fma(a[p.x+h*p.hd+j],cached(k+j),sum);
     }
     tmp[i]=sum;
     for (uint s=4; s>0; s>>=1) {
         barrier();
         if (lane<s) tmp[i]+=tmp[i+s];
     }
-    if (lane==0 && t<=p.pos) kv[offset+(t-first)]=tmp[i]*p.scale;
+    if (lane==0 && t<=p.pos) kv[offset+(t-first)]=floatBitsToUint(tmp[i]*p.scale);
 }
 
 void probabilities(uint first, uint offset) {
     uint i=gl_LocalInvocationIndex;
     float m=-3.402823466e+38;
-    for (uint j=first+i; j<=p.pos; j+=256) m=max(m,kv[offset+(j-first)]);
+    for (uint j=first+i; j<=p.pos; j+=256) m=max(m,uintBitsToFloat(kv[offset+(j-first)]));
     m=reduce(m,true);
     float sum=0;
     for (uint j=first+i; j<=p.pos; j+=256) {
-        float v=exp(kv[offset+(j-first)]-m);
-        kv[offset+(j-first)]=v;
+        float v=exp(uintBitsToFloat(kv[offset+(j-first)])-m);
+        kv[offset+(j-first)]=floatBitsToUint(v);
         sum+=v;
     }
     float inv=1.0/reduce(sum,false);
-    for (uint j=first+i; j<=p.pos; j+=256) kv[offset+(j-first)]*=inv;
+    for (uint j=first+i; j<=p.pos; j+=256) {
+        uint index=offset+(j-first);
+        kv[index]=floatBitsToUint(uintBitsToFloat(kv[index])*inv);
+    }
 }
 
 void mix_values(uint first, uint h, uint offset) {
@@ -138,7 +165,7 @@ void mix_values(uint first, uint h, uint offset) {
     float sum=0;
     if(j<p.hd){
         uint k=(p.cap*p.nkv+h/(p.nh/p.nkv))*p.hd+j;
-        for(uint t=first+i/32; t<=p.pos; t+=8) sum=fma(kv[offset+(t-first)],kv[k+(t&(p.cap-1))*p.nkv*p.hd],sum);
+        for(uint t=first+i/32; t<=p.pos; t+=8) sum=fma(uintBitsToFloat(kv[offset+(t-first)]),cached(k+(t&(p.cap-1))*p.nkv*p.hd),sum);
     }
     tmp[i]=sum;
     for (uint s=128; s>=32; s>>=1) {
@@ -159,7 +186,12 @@ void main(){
     else {
         uint h=gl_WorkGroupID.y;
         uint first=p.window==0?0:p.pos+1-min(p.pos+1,p.window);
+        // Softmax scratch always holds f32 scores.
+#ifdef KV_HALF
+        uint offset=(p.nkv*p.hd+h)*p.cap;
+#else
         uint offset=(2*p.nkv*p.hd+h)*p.cap;
+#endif
         if (p.op==7) scores(first,h,offset);
         if (p.op==8) probabilities(first,offset);
         if (p.op==9) mix_values(first,h,offset);

@@ -110,15 +110,16 @@ struct Layer {
     written: bool,
 }
 impl Layer {
-    fn width(&self) -> usize {
-        self.nkv * self.hd
+    // 32-bit words per K or V row. Half rows have an even head dimension.
+    fn words(&self, half: bool) -> usize {
+        (self.nkv * self.hd) >> usize::from(half)
     }
     fn cap(&self, cap: usize) -> usize {
         cap.min(self.bound)
     }
-    fn size(&self, cap: usize) -> Option<usize> {
+    fn size(&self, cap: usize, half: bool) -> Option<usize> {
         // Keys and values are followed by a scratch row for each query head.
-        (2 * self.width() + self.heads).checked_mul(self.cap(cap))
+        (2 * self.words(half) + self.heads).checked_mul(self.cap(cap))
     }
 }
 
@@ -126,6 +127,7 @@ pub(crate) struct Session {
     owner: Arc<()>,
     layers: Vec<Allocation>,
     history: Option<Allocation>,
+    half: bool,
     cap: usize,
     bound: usize,
     len: usize,
@@ -574,7 +576,7 @@ impl<'a> Plan<'a> {
             || !g.strengths.is_empty()
             || g.head_from == 0
             || g.head_from > g.ops.len()
-            || be.pipelines[STEP_PIPELINE] == 0
+            || be.pipelines[STEP_PIPELINE..GDN_PIPELINE].contains(&0)
         {
             return None;
         }
@@ -655,9 +657,7 @@ impl<'a> Plan<'a> {
             return None;
         }
         let arena = Allocation::new(be, b.data.len())?;
-        // SAFETY: initialized f32 constants and scratch, copied synchronously.
-        let bytes = unsafe { std::slice::from_raw_parts(b.data.as_ptr().cast::<u8>(), b.data.len() * 4) };
-        if !be.fill(&mut be.st.lock().unwrap(), &arena.buf, &[(0, bytes)]) {
+        if !be.fill(&mut be.st.lock().unwrap(), &arena.buf, &[(0, bytes(&b.data))]) {
             return None;
         }
         if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
@@ -689,12 +689,12 @@ impl<'a> Plan<'a> {
         })
     }
 
-    fn session<'s>(&self, slot: &'s mut Slot, len: usize) -> Option<&'s mut Session> {
+    fn session<'s>(&self, slot: &'s mut Slot, len: usize, half: bool) -> Option<&'s mut Session> {
         let reuse = slot
             .0
             .as_ref()
             .and_then(|s| s.downcast_ref::<Session>())
-            .is_some_and(|s| Arc::ptr_eq(&s.owner, &self.owner) && !s.grows(len));
+            .is_some_and(|s| Arc::ptr_eq(&s.owner, &self.owner) && s.half == half && !s.grows(len));
         if !reuse {
             // Release the old copy first. The host holds all committed rows.
             slot.0 = None;
@@ -702,10 +702,11 @@ impl<'a> Plan<'a> {
             let layers = self
                 .layers
                 .iter()
-                .map(|l| Allocation::new(self.be, l.size(cap)?))
+                .map(|l| Allocation::new(self.be, l.size(cap, half)?))
                 .collect::<Option<_>>()?;
             slot.0 = Some(Box::new(Session {
                 owner: self.owner.clone(),
+                half,
                 layers,
                 history: if self.state_len > 0 {
                     Some(Allocation::new(self.be, self.state_len)?)
@@ -759,7 +760,9 @@ impl<'a> Plan<'a> {
         infos
     }
 
-    fn record(&self, st: &State, ops: &[Command], pos: u32, cap: u32) {
+    fn record(&self, st: &State, ops: &[Command], pos: u32, session: &Session) {
+        let cap = session.cap as u32;
+        let pipeline = STEP_PIPELINE + usize::from(session.half);
         let be = self.be;
         let vk = &be.core.vk;
         let mut set = 0;
@@ -800,7 +803,7 @@ impl<'a> Plan<'a> {
                 }
                 Command::Compute { p, groups, layer } => {
                     unsafe {
-                        vk.vkCmdBindPipeline(st.cmd, BIND_POINT_COMPUTE, be.pipelines[STEP_PIPELINE]);
+                        vk.vkCmdBindPipeline(st.cmd, BIND_POINT_COMPUTE, be.pipelines[pipeline]);
                     }
                     let cap = layer.map_or(cap, |i| self.layers[i].cap(cap as usize) as u32);
                     let params = Params { pos, cap, ..*p };
@@ -819,7 +822,31 @@ impl<'a> Plan<'a> {
     }
 }
 
-// All offsets crossing this boundary are float offsets on the respective buffers.
+// Staging transfers copy complete 32-bit words. View half rows as bytes
+// during upload because the source only guarantees two-byte alignment.
+fn bytes(v: &[f32]) -> &[u8] {
+    // SAFETY: f32 has no uninitialized bytes.
+    unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v)) }
+}
+fn kv_bytes(cache: &crate::model::LayerCache) -> (&[u8], &[u8]) {
+    if cache.is_half() {
+        fn raw(v: &[half::f16]) -> &[u8] {
+            // SAFETY: f16 is a transparent u16.
+            unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v)) }
+        }
+        let (k, v) = cache.data_half();
+        (raw(k), raw(v))
+    } else {
+        let (k, v) = cache.data();
+        (bytes(k), bytes(v))
+    }
+}
+fn half_row(words: &[f32]) -> &[half::f16] {
+    // SAFETY: f32 words are at least as aligned as f16 and every
+    // 16-bit pattern is a valid half. The staging copy is complete.
+    unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), words.len() * 2) }
+}
+
 fn copy(vk: &Vk, cmd: Ptr, from: H, to: H, src: usize, dst: usize, n: usize) {
     if n == 0 {
         return;
@@ -839,6 +866,7 @@ impl DecodePlan for Plan<'_> {
 
     fn step(&self, slot: &mut Slot, s: Step) -> bool {
         let be = self.be;
+        let half = s.kv.first().is_some_and(|cache| cache.is_half());
         if s.t != 1
             || s.pos >= u32::MAX as usize
             || (s.pos + 1).div_ceil(32) > be.max_groups[0] as usize
@@ -854,16 +882,20 @@ impl DecodePlan for Plan<'_> {
             || s.logits.as_ref().is_some_and(|dst| self.logits.is_none_or(|(_, n)| dst.len() != n))
             || s.kv.len() != self.layers.len()
             || s.kv.iter().zip(&self.layers).any(|(c, l)| {
-                if !c.is_f32() || (c.n_kv, c.hd, c.len, c.aux_dim) != (l.nkv, l.hd, s.pos, 0) {
+                if c.is_q8()
+                    || c.is_half() != half
+                    || (half && !l.hd.is_multiple_of(2))
+                    || (c.n_kv, c.hd, c.len, c.aux_dim) != (l.nkv, l.hd, s.pos, 0)
+                {
                     return true;
                 }
-                let (k, v) = c.data();
-                k.len() != s.pos * l.width() || v.len() != k.len()
+                let (k, v) = kv_bytes(c);
+                k.len() != s.pos * l.words(half) * 4 || v.len() != k.len()
             })
         {
             return false;
         }
-        let Some(session) = self.session(slot, s.pos + 1) else {
+        let Some(session) = self.session(slot, s.pos + 1, half) else {
             return false;
         };
         let mut nx = self.n_input + s.x2.len() + self.rope_len;
@@ -890,9 +922,9 @@ impl DecodePlan for Plan<'_> {
             }
         };
         for (cache, l) in s.kv.iter().zip(&self.layers) {
-            nx += 2 * l.width() * (s.pos - first(l, cache.kept));
+            nx += 2 * l.words(half) * (s.pos - first(l, cache.kept));
             if !s.scratch {
-                ny += 2 * l.width();
+                ny += 2 * l.words(half);
             }
         }
         let mut st = be.st.lock().unwrap();
@@ -917,38 +949,40 @@ impl DecodePlan for Plan<'_> {
         let arena = self.arena.buf.buffer;
         // SAFETY: the mapped, coherent staging allocation is at least nx floats,
         // exclusively owned for this submission until the queue has drained.
-        let input = unsafe { std::slice::from_raw_parts_mut(st.xh.ptr.cast::<f32>(), nx) };
+        let input = unsafe { std::slice::from_raw_parts_mut(st.xh.ptr.cast::<u8>(), nx * 4) };
         let mut sent = 0;
-        let mut send = |dst: H, at: usize, v: &[f32]| {
-            input[sent..sent + v.len()].copy_from_slice(v);
-            copy(vk, st.cmd, st.xh.buffer, dst, sent, at, v.len());
-            sent += v.len();
+        let mut send = |dst: H, at: usize, v: &[u8]| {
+            debug_assert!(v.len().is_multiple_of(4));
+            let words = v.len() / 4;
+            input[sent * 4..(sent + words) * 4].copy_from_slice(v);
+            copy(vk, st.cmd, st.xh.buffer, dst, sent, at, words);
+            sent += words;
         };
-        send(arena, self.x as usize, s.x);
+        send(arena, self.x as usize, bytes(s.x));
         if let Some((at, _)) = self.input2 {
-            send(arena, at as usize, s.x2);
+            send(arena, at as usize, bytes(s.x2));
         }
-        send(arena, self.rope as usize, s.rope_cs);
+        send(arena, self.rope as usize, bytes(s.rope_cs));
         for ((cache, l), dev) in s.kv.iter().zip(&self.layers).zip(&session.layers) {
             let from = first(l, cache.kept);
             if from == s.pos {
                 continue;
             }
             let cap = l.cap(session.cap);
-            let (k, v) = cache.data();
-            let width = l.width();
+            let (k, v) = kv_bytes(cache);
+            let width = l.words(half);
             let at = from % cap;
             let mid = s.pos.min(from + cap - at);
             for (src, base) in [(k, 0), (v, cap)] {
-                send(dev.buf.buffer, (base + at) * width, &src[from * width..mid * width]);
+                send(dev.buf.buffer, (base + at) * width, &src[from * width * 4..mid * width * 4]);
                 if mid < s.pos {
-                    send(dev.buf.buffer, base * width, &src[mid * width..]);
+                    send(dev.buf.buffer, base * width, &src[mid * width * 4..]);
                 }
             }
         }
         if upload_state && let Some(all) = &session.history {
             for (block, src) in self.states.iter().zip(s.states.iter()) {
-                send(all.buf.buffer, block.at, src);
+                send(all.buf.buffer, block.at, bytes(src));
             }
         }
         debug_assert_eq!(sent, nx);
@@ -960,7 +994,7 @@ impl DecodePlan for Plan<'_> {
             ),
             (PIPELINE_STAGE_COMPUTE, ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
         );
-        self.record(&st, ops, s.pos as u32, session.cap as u32);
+        self.record(&st, ops, s.pos as u32, session);
         be.barrier(
             &st,
             (PIPELINE_STAGE_COMPUTE, ACCESS_SHADER_WRITE),
@@ -979,8 +1013,8 @@ impl DecodePlan for Plan<'_> {
             for (l, dev) in self.layers.iter().zip(&session.layers) {
                 let cap = l.cap(session.cap);
                 let row = s.pos % cap;
-                get(dev.buf.buffer, row * l.width(), l.width());
-                get(dev.buf.buffer, (cap + row) * l.width(), l.width());
+                get(dev.buf.buffer, row * l.words(half), l.words(half));
+                get(dev.buf.buffer, (cap + row) * l.words(half), l.words(half));
             }
         }
         if let Some(all) = &session.history {
@@ -1012,9 +1046,13 @@ impl DecodePlan for Plan<'_> {
         session.len = s.pos;
         if !s.scratch {
             for (cache, l) in s.kv.iter_mut().zip(&self.layers) {
-                let k = output.split_off(..l.width()).unwrap();
-                let v = output.split_off(..l.width()).unwrap();
-                cache.push(k, v, 1);
+                let k = output.split_off(..l.words(half)).unwrap();
+                let v = output.split_off(..l.words(half)).unwrap();
+                if half {
+                    cache.push_f16(half_row(k), half_row(v), 1);
+                } else {
+                    cache.push(k, v, 1);
+                }
                 cache.kept = s.pos + 1;
             }
             session.len += 1;
@@ -1254,7 +1292,6 @@ mod tests {
             g.head_from = g.ops.len();
             let plan = Plan::new(&be, &g).unwrap();
             let mut slot = Slot(None);
-            let mut cache = LayerCache::new(1, 2);
             let step = |cache: &mut LayerCache, slot: &mut Slot, scratch: bool, value: f32| {
                 let pos = cache.len;
                 let mut hidden = [f32::NAN; 4];
@@ -1279,7 +1316,14 @@ mod tests {
                 assert!(ok);
                 // Quarter turn. The queries are [0,1] and [-1,0]. Include
                 // previous nonzero rows in the reference after a wrap.
-                let (keys, values) = cache.data();
+                let (keys, values, value) = if cache.is_half() {
+                    let (k, v) = cache.data_half();
+                    let unpack = |x: &[half::f16]| x.iter().map(|v| v.to_f32()).collect::<Vec<_>>();
+                    (unpack(k), unpack(v), half::f16::from_f32(value).to_f32())
+                } else {
+                    let (k, v) = cache.data();
+                    (k.to_vec(), v.to_vec(), value)
+                };
                 for (h, weight) in [std::f32::consts::E, 1.].into_iter().enumerate() {
                     let mut total = weight;
                     let mut sum = [weight * value, weight * 5.];
@@ -1297,52 +1341,56 @@ mod tests {
                 }
                 assert_eq!(cache.len, pos + usize::from(!scratch));
                 if !scratch {
-                    let (k, v) = cache.data();
-                    assert_eq!(&k[pos * 2..], &[0., 1.]);
-                    assert_eq!(&v[pos * 2..], &[value, 5.]);
+                    assert_eq!(&keys[pos * 2..], &[0., 1.]);
+                    assert_eq!(&values[pos * 2..], &[value, 5.]);
                 }
             };
-            step(&mut cache, &mut slot, true, 7.);
-            step(&mut cache, &mut slot, false, 2.);
-            cache.truncate(0);
-            cache.push(&[0.; 126], &[0.; 126], 63);
-            step(&mut cache, &mut slot, false, 3.);
-            assert!(slot.kv_grows(65));
-            cache.truncate(63);
-            cache.push(&[0.; 2], &[0.; 2], 1);
-            step(&mut cache, &mut slot, false, 8.);
-            assert!(!slot.kv_grows(65));
-            // Overwrite committed positions on the host and cross several
-            // score workgroups. A window omits the oldest 23 rows.
-            cache.truncate(60);
-            cache.push(&[0.; 66], &[0.; 66], 33);
-            step(&mut cache, &mut slot, true, 9.);
-            let bytes = slot.bytes();
-            assert!(bytes > 0);
-            assert_eq!(slot.release_kv(), bytes);
-            assert_eq!(slot.bytes(), 0);
-            step(&mut cache, &mut slot, false, 4.);
-            // A host prefix longer than the ring spans both physical runs.
-            // Scratch at 220 overwrites 92, which is needed at 136 again.
-            let bytes = slot.bytes();
-            cache.truncate(0);
-            let mut keys = [0.; 440];
-            let mut values = [0.; 440];
-            for t in [92, 149, 150, 203] {
-                keys[2 * t] = 1.;
-                values[2 * t + 1] = 7.;
+            for half in [false, true] {
+                let mut cache = LayerCache::new_with(1, 2, half);
+                step(&mut cache, &mut slot, true, 7.);
+                step(&mut cache, &mut slot, false, -2.34567);
+                cache.truncate(0);
+                cache.push(&[0.; 126], &[0.; 126], 63);
+                step(&mut cache, &mut slot, false, 3.);
+                assert!(slot.kv_grows(65));
+                cache.truncate(63);
+                cache.push(&[0.; 2], &[0.; 2], 1);
+                step(&mut cache, &mut slot, false, 8.);
+                assert!(!slot.kv_grows(65));
+                // Overwrite committed positions on the host and cross several
+                // score workgroups. A window omits the oldest 23 rows.
+                cache.truncate(60);
+                cache.push(&[0.; 66], &[0.; 66], 33);
+                step(&mut cache, &mut slot, true, 9.);
+                let bytes = slot.bytes();
+                assert!(bytes > 0);
+                assert_eq!(slot.release_kv(), bytes);
+                assert_eq!(slot.bytes(), 0);
+                step(&mut cache, &mut slot, false, 4.);
+                // A host prefix longer than the ring spans both physical runs.
+                // Scratch at 220 overwrites 92, which is needed at 136 again.
+                let bytes = slot.bytes();
+                cache.truncate(0);
+                let mut keys = [0.; 440];
+                let mut values = [0.; 440];
+                for t in [92, 149, 150, 203] {
+                    keys[2 * t] = 1.;
+                    values[2 * t + 1] = 7.;
+                }
+                cache.push(&keys, &values, 220);
+                step(&mut cache, &mut slot, true, 7.);
+                cache.truncate(136);
+                step(&mut cache, &mut slot, false, 8.);
+                cache.push(&keys[274..], &values[274..], 83);
+                step(&mut cache, &mut slot, false, 3.);
+                step(&mut cache, &mut slot, false, 5.);
+                cache.truncate(138);
+                step(&mut cache, &mut slot, false, 6.);
+                assert_eq!(slot.bytes(), bytes);
+                assert!(!slot.kv_grows(4096));
+                // 128 positions, two query heads' scores, two K and two V values.
+                assert_eq!(bytes, 128 * (8 + if half { 8 } else { 16 }));
             }
-            cache.push(&keys, &values, 220);
-            step(&mut cache, &mut slot, true, 7.);
-            cache.truncate(136);
-            step(&mut cache, &mut slot, false, 8.);
-            cache.push(&keys[274..], &values[274..], 83);
-            step(&mut cache, &mut slot, false, 3.);
-            step(&mut cache, &mut slot, false, 5.);
-            cache.truncate(138);
-            step(&mut cache, &mut slot, false, 6.);
-            assert_eq!(slot.bytes(), bytes);
-            assert!(!slot.kv_grows(4096));
             // A shared layer with any global reader must grow normally.
             if let Op::Attend { window, .. } = &mut g.ops[1] {
                 *window = None;

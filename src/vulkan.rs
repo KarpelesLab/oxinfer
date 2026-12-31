@@ -60,11 +60,11 @@ macro_rules! shaders {
     ($($fmt:literal),+) => {
         &[$(include_bytes!(concat!("vulkan/gemm_", $fmt, ".spv")) as &[u8],
             include_bytes!(concat!("vulkan/gemv_", $fmt, ".spv")) as &[u8]),+,include_bytes!("vulkan/decode.spv") as &[u8],
-            include_bytes!("vulkan/gdn.spv") as &[u8]]
+            include_bytes!("vulkan/decode_half.spv") as &[u8], include_bytes!("vulkan/gdn.spv") as &[u8]]
     };
 }
-const STEP_PIPELINE: usize = SPIRV.len() - 2;
-const GDN_PIPELINE: usize = STEP_PIPELINE + 1;
+const STEP_PIPELINE: usize = SPIRV.len() - 3;
+const GDN_PIPELINE: usize = STEP_PIPELINE + 2;
 const SPIRV: &[&[u8]] = shaders!("bf16", "q8", "q4", "q4a", "gguf", "f16");
 
 // Dispatchable handles are pointers; the others are 64-bit on every platform.
@@ -1561,6 +1561,12 @@ impl Backend for VulkanBackend {
             return self.hybrid_decode() && elements >= self.min_gemv;
         }
         2.0 * t as f64 * elements as f64 >= min_flops
+    }
+
+    fn kv_half_copies(&self) -> bool {
+        // Preserve f32 by default. An explicit half cache also works per
+        // session, independently of this process-wide preference.
+        self.whole_steps && crate::gpu::kv_fmt_explicit() && crate::gpu::kv_half_enabled() && !crate::gpu::exact_attention()
     }
 
     fn decodes(&self) -> bool {

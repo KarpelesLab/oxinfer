@@ -2736,9 +2736,14 @@ memory first within a type); `OXINFER_VULKAN_DEVICE=N` picks the device listed a
   in the profile. Use `OXINFER_GPU_CHECK=1 OXINFER_GPU_CHECK_TRACE=1` to compare with
   CPU inference on load. Gated DeltaNet supports a four-tap convolution and
   128-wide key and value heads. Unsupported graphs, including routed experts, still
-  use the individual matrix kernels where possible.
-- **Cache space.** A whole step needs a second copy of the f32 keys and values
-  on the device, plus one score per query head per position. The allocation grows in
+  use the individual matrix kernels where possible. See [prompt and generation
+  measurements](performance-vulkan.md) for the effect on throughput.
+- **Cache space.** A whole step needs a second copy of the keys and values on
+  the device, plus one f32 score per query head per position. The default is f32.
+  Use `--kv-cache f16` for half-size keys and values on both the host and device.
+  The session format takes precedence over `--gpu-kv`. The shaders use packed
+  pairs of halves and f32 arithmetic. Rounding can change generated tokens.
+  A q8 session uses the individual matrix kernels. The allocation grows in
   powers of two from 64 positions. Sliding attention caps each layer at its largest
   window rounded up to a power of two, reusing those rows in a ring. A shared layer
   keeps the full prefix if any reader requires it. The host keeps every position.
