@@ -8736,6 +8736,22 @@ mod tests {
                 return None;
             }
             drop(jobs);
+            if shapes.len() >= 64 {
+                // Compare every token of a tiled job with the smaller
+                // kernel, including the final partial group of tokens.
+                let (n_out, n_in) = shapes[0];
+                let mut separate = vec![0.0; t * n_out];
+                assert!(be.matvec_packed(&mut [crate::gpu::PackedJob {
+                    codes: &mats[0].0,
+                    scales: &mats[0].1,
+                    n_out,
+                    n_in,
+                    t,
+                    x: &xs[0],
+                    y: &mut separate,
+                }]));
+                assert!(ys[0].iter().zip(&separate).all(|(x, y)| x.to_bits() == y.to_bits()));
+            }
             for (k, &(n_out, n_in)) in shapes.iter().enumerate() {
                 for j in 0..t {
                     for o in 0..n_out {

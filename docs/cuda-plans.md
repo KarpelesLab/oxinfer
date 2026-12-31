@@ -277,3 +277,19 @@ The scan test compares every output and the entire final state under
 both update orders. The Nano runs above retained all three binary
 dumps at both prompt lengths. End-to-end throughput at 16384 tokens
 was similar, 538.6 / 534.1 tokens/s before and 536.6 / 539.9 after.
+
+## Packed MXFP4 experts
+
+The GB10 sweep for large batches of Mistral 5 experts computes four
+output rows per warp across up to eight tokens. It now stages the next
+128 input columns while computing the current ones. The warp reduces
+all the sums together. On a full tile each XOR exchange leaves each
+lane with half as many sums, keeping the same additions for each
+output. Up to 32 lanes write the results together. The last incomplete
+token group writes only its own rows.
+
+Nano prefill on the 16384-token test above improved from
+542.4 / 535.9 to 582.8 / 578.8 tokens/s. Hidden rows, logits and
+selected positions matched byte for byte at 4096 and 16384 tokens.
+The kernel test compares a tiled job against the two-row sweep on
+every output of groups of one through eight tokens.

@@ -1103,16 +1103,22 @@ __device__ __forceinline__ void packed_rows(const W& w, const float* x, float* y
     const u8* codes = w.q + (u64)r * (n_in / 2) + 2 * lane;
     const u8* scales = (const u8*)w.s + (u64)r * (n_in / 32) + (lane >> 3);
     float acc[NT][ROWS] = {};
+    // The four-row kernel (GB10) has exactly eight warps. Each
+    // stages one input token 128 columns at a time.
+    auto stage = [&](u32 i) {
+#if __CUDA_ARCH__ == 1210
+        u32 warp = threadIdx.x >> 5;
+        if (warp < nt) {
+            const float* src = x + (u64)warp * n_in + (i * 128 + 4 * lane);
+            u32 sm = (u32)__cvta_generic_to_shared(&tile[i & 1][warp][lane]);
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" :: "r"(sm), "l"(src) : "memory");
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+#endif
+    };
+    if constexpr (ROWS == 4) stage(0);
 #pragma unroll 1
     for (u32 i = 0; i < n_in / 128; i++) {
-        if constexpr (ROWS == 4) {
-            // Eight warps cooperatively stage one token row each.
-            // Alternate the tiles, so the barrier below also finishes
-            // all reads before the next iteration overwrites that tile.
-            u32 warp = threadIdx.x >> 5;
-            if (warp < nt)
-                tile[i & 1][warp][lane] = *(const float4*)(x + (u64)warp * n_in + (i * 128 + 4 * lane));
-        }
         float4 v[ROWS];
         float f[ROWS];
 #pragma unroll
@@ -1120,7 +1126,14 @@ __device__ __forceinline__ void packed_rows(const W& w, const float* x, float* y
             v[j] = packed_mxfp4(codes + i * 64 + j * (n_in / 2));
             f[j] = e8m0_half(scales[i * 4 + j * (n_in / 32)]);
         }
-        if constexpr (ROWS == 4) __syncthreads();
+        if constexpr (ROWS == 4) {
+#if __CUDA_ARCH__ == 1210
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
+#endif
+            // Finish reading the other tile before overwriting it.
+            __syncthreads();
+            if (i + 1 < n_in / 128) stage(i + 1);
+        }
 #pragma unroll
         for (int t = 0; t < NT; t++) {
             if ((u32)t >= nt) continue;
@@ -1133,6 +1146,28 @@ __device__ __forceinline__ void packed_rows(const W& w, const float* x, float* y
                 acc[t][j] += p * f[j];
             }
         }
+    }
+    if constexpr (ROWS == 4) {
+        // Each lane finishes one (token, output row) in warp_sum's
+        // XOR order. At each stage, exchange the halves the partners
+        // need, then keep just the half selected by this lane's bit.
+        constexpr int N = NT * ROWS;
+        static_assert(N == 16 || N == 32);
+        float z[N];
+#pragma unroll
+        for (int i = 0; i < N; i++) z[i] = acc[i / ROWS][i % ROWS];
+#pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+#pragma unroll
+            for (int i = 0; i < d; i++) {
+                float a = z[i], b = N > d ? z[i + d] : a;
+                float send = (lane & d) ? a : b;
+                float keep = (lane & d) ? b : a;
+                z[i] = keep + __shfl_xor_sync(0xffffffffu, send, d);
+            }
+        }
+        if (lane / ROWS < nt) y[(lane / ROWS) * n_out + r + lane % ROWS] = z[0];
+        return;
     }
 #pragma unroll
     for (int t = 0; t < NT; t++) {
@@ -4541,7 +4576,8 @@ extern "C" __global__ void MVJ_BOUNDS mvj4_201(const PkJob* jobs, u32 n_in, u32 
     __builtin_assume(__isGlobal(j.x));
     __builtin_assume(__isGlobal(j.y));
     W w = wglob(j.w);
-    if (j.nt <= 4) packed_rows<4, 4>(w, j.x, j.y, n_in, n_out, (u32)j.nt);
+    if (j.nt == 8) packed_rows<8, 4>(w, j.x, j.y, n_in, n_out, 8);
+    else if (j.nt <= 4) packed_rows<4, 4>(w, j.x, j.y, n_in, n_out, (u32)j.nt);
     else packed_rows<8, 4>(w, j.x, j.y, n_in, n_out, (u32)j.nt);
 }
 #else
