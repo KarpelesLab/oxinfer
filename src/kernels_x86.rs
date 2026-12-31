@@ -252,6 +252,40 @@ unsafe fn kernel_scalar<W: Load8, const R: usize, const TC: usize>(
     out
 }
 
+/// Transpose sixteen rows of eight words. Each input vector
+/// holds adjacent rows in its low and high halves.
+///
+/// # Safety
+/// The CPU has AVX-512F.
+#[inline(always)]
+pub(crate) unsafe fn transpose16x8(v: [__m512i; 8]) -> [__m512i; 8] {
+    // SAFETY: AVX-512F enabled by the caller. Interleave within
+    // each 128-bit lane, then merge the even and odd rows.
+    unsafe {
+        let mut halves = [_mm512_setzero_si512(); 8];
+        for k in [0, 4] {
+            let x0 = _mm512_unpacklo_epi32(v[k], v[k + 1]);
+            let x1 = _mm512_unpacklo_epi32(v[k + 2], v[k + 3]);
+            let x2 = _mm512_unpackhi_epi32(v[k], v[k + 1]);
+            let x3 = _mm512_unpackhi_epi32(v[k + 2], v[k + 3]);
+            halves[k] = _mm512_unpacklo_epi64(x0, x1);
+            halves[k + 1] = _mm512_unpackhi_epi64(x0, x1);
+            halves[k + 2] = _mm512_unpacklo_epi64(x2, x3);
+            halves[k + 3] = _mm512_unpackhi_epi64(x2, x3);
+        }
+        let lo = _mm512_setr_epi32(0, 8, 1, 9, 2, 10, 3, 11, 16, 24, 17, 25, 18, 26, 19, 27);
+        let hi = _mm512_add_epi32(lo, _mm512_set1_epi32(4));
+        let mut columns = [_mm512_setzero_si512(); 8];
+        for j in 0..4 {
+            let a = _mm512_permutex2var_epi32(halves[j], lo, halves[j + 4]);
+            let b = _mm512_permutex2var_epi32(halves[j], hi, halves[j + 4]);
+            columns[j] = a;
+            columns[j + 4] = b;
+        }
+        columns
+    }
+}
+
 /// The eight columns of an 8 x 8 tile of f32 vectors.
 ///
 /// # Safety

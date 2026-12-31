@@ -144,6 +144,8 @@ impl I8Act {
         h.clear();
         q.reserve(groups * n_in * T * np + 63);
         let qo = q.as_ptr().align_offset(64);
+        // The final length includes the prefix before the aligned data.
+        q.resize(qo, 0);
         s.reserve(groups * nb * T * np);
         f.reserve(groups * nb * T);
         h.reserve(groups * nb * 2 * T);
@@ -168,6 +170,12 @@ impl I8Act {
         // Skipping the zero tails of grouped inputs can leave no live rows
         // (for example after ReLU). In that case there are no packing tasks.
         let chunks = (2 * crate::pool::threads()).div_ceil(groups.max(1)).min(nb / 8).max(1);
+        let pack = match np {
+            1 => quantize_group::<1>,
+            2 => quantize_group::<2>,
+            3 => quantize_group::<3>,
+            _ => unreachable!(),
+        };
         let run = |task: usize| {
             let p = &p;
             let (g, c) = (task / chunks, task % chunks);
@@ -176,11 +184,10 @@ impl I8Act {
             // SAFETY: the caller of the GEMM checked the CPU features; each group's blocks
             // `b0..b1` are written by one task, which reads rows inside `x`.
             unsafe {
-                quantize_group(
+                pack(
                     x.as_ptr().add(r * n_in),
                     n_in,
                     n,
-                    np,
                     b0..b1,
                     p.0.0.add(g * n_in * T * np),
                     p.1.0.add(g * nb * T * np),
@@ -207,18 +214,51 @@ impl I8Act {
     }
 }
 
+/// Reduce four 16-lane vectors with the same pairings as the
+/// AVX-512 horizontal sum or maximum. Combine the halves, then
+/// the quarters, then reduce within each 128-bit lane.
+#[inline(always)]
+unsafe fn reduce4<const MAX: bool>(x: [__m512; 4]) -> __m128 {
+    #[inline(always)]
+    unsafe fn op<const MAX: bool>(a: __m512, b: __m512) -> __m512 {
+        if MAX { _mm512_max_ps(a, b) } else { _mm512_add_ps(a, b) }
+    }
+    let ab = op::<MAX>(_mm512_shuffle_f32x4::<0x44>(x[0], x[1]), _mm512_shuffle_f32x4::<0xee>(x[0], x[1]));
+    let cd = op::<MAX>(_mm512_shuffle_f32x4::<0x44>(x[2], x[3]), _mm512_shuffle_f32x4::<0xee>(x[2], x[3]));
+    let t = op::<MAX>(_mm512_shuffle_f32x4::<0x88>(ab, cd), _mm512_shuffle_f32x4::<0xdd>(ab, cd));
+    let t = op::<MAX>(t, _mm512_permute_ps::<0xee>(t));
+    let t = op::<MAX>(t, _mm512_permute_ps::<0xb1>(t));
+    _mm512_castps512_ps128(_mm512_permutexvar_ps(
+        _mm512_setr_epi32(0, 4, 8, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+        t,
+    ))
+}
+
+/// Transpose sixteen tokens of eight packed words into eight
+/// vectors, one word of each token per vector.
+#[inline(always)]
+unsafe fn store_quads(quads: &[[u32; 8]; T], o: *mut u32) {
+    let mut v = [_mm512_setzero_si512(); 8];
+    for (i, a) in v.iter_mut().enumerate() {
+        *a = _mm512_loadu_si512(quads.as_ptr().add(2 * i).cast());
+    }
+    let columns = crate::kernels::simd::transpose16x8(v);
+    for (j, column) in columns.into_iter().enumerate() {
+        _mm512_storeu_si512(o.add(T * j).cast(), column);
+    }
+}
+
 /// Blocks `blocks` of one group of `tokens` (up to 16) tokens of `n_in` values each at `x` into
-/// its `q`, `s`, `f` and `h` (the lanes past `tokens` as zeros), in `np` planes: per block, plane
-/// `p`'s 8 vectors are at `q + (b * np + p) * 512` and its scales at `s + (b * np + p) * 16`. The first plane's
+/// its `q`, `s`, `f` and `h` (the lanes past `tokens` as zeros), in `NP` planes: per block, plane
+/// `p`'s 8 vectors are at `q + (b * NP + p) * 512` and its scales at `s + (b * NP + p) * 16`. The first plane's
 /// int8 values are `quant::quantize_act`'s: `(v * (127 / amax)).round()`; the others' are the
 /// aarch64 GEMM's (see [`I8Act`]; `kernels::i8_planes_ref` is their scalar form).
 #[target_feature(enable = "avx512f,avx512bw,avx2,fma")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn quantize_group(
+unsafe fn quantize_group<const NP: usize>(
     x: *const f32,
     n_in: usize,
     tokens: usize,
-    np: usize,
     blocks: std::ops::Range<usize>,
     q: *mut u8,
     s: *mut f32,
@@ -239,55 +279,80 @@ unsafe fn quantize_group(
         _mm512_mask_add_ps(r, up, r, step)
     };
     // `[plane][token][8]` quads of one block, then stored as `[plane][8][token]`.
-    let mut quads = [[[0u32; 8]; T]; MAX_PLANES];
+    let mut quads = [[[0u32; 8]; T]; NP];
+    let padded = tokens.next_multiple_of(4);
     for b in blocks {
-        for c in 0..tokens {
-            let xp = x.add(c * n_in + 32 * b);
-            let v = [_mm512_loadu_ps(xp), _mm512_loadu_ps(xp.add(16))];
-            let amax = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_abs_ps(v[0]), _mm512_abs_ps(v[1])));
-            let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
-            let s1 = amax / 127.0;
-            // What the planes so far leave of the values, and this plane's step and its inverse.
-            let mut e = v;
-            let (mut sp, mut ip) = (s1, inv);
-            for p in 0..np {
-                for (h, eh) in e.iter_mut().enumerate() {
-                    let mut r = round(_mm512_mul_ps(*eh, _mm512_set1_ps(ip)));
-                    if p > 0 {
-                        // (A residual is within half a step of the plane before: 127 of this one's.)
-                        r = _mm512_max_ps(_mm512_min_ps(r, _mm512_set1_ps(127.0)), _mm512_set1_ps(-128.0));
-                    }
-                    let i = _mm512_cvtepi32_epi8(_mm512_cvtps_epi32(r));
-                    _mm_storeu_si128(
-                        (quads[p][c].as_mut_ptr() as *mut __m128i).add(h),
-                        _mm_xor_si128(i, _mm_set1_epi8(-128)),
-                    );
-                    if p + 1 < np {
-                        *eh = _mm512_fnmadd_ps(r, _mm512_set1_ps(sp), *eh);
+        // Use zero inputs for missing rows in the last set of four.
+        // Leave their packed bytes zero, like the remaining padding.
+        for c0 in (0..tokens).step_by(4) {
+            let mut lo = [_mm512_setzero_ps(); 4];
+            let mut hi = lo;
+            let mut both = lo;
+            let mut abs = lo;
+            for k in 0..4 {
+                if c0 + k < tokens {
+                    let xp = x.add((c0 + k) * n_in + 32 * b);
+                    lo[k] = _mm512_loadu_ps(xp);
+                    hi[k] = _mm512_loadu_ps(xp.add(16));
+                }
+                both[k] = _mm512_add_ps(lo[k], hi[k]);
+                abs[k] = _mm512_max_ps(_mm512_abs_ps(lo[k]), _mm512_abs_ps(hi[k]));
+            }
+            let amax = reduce4::<true>(abs);
+            _mm_storeu_ps(f.add(T * b + c0), reduce4::<false>(both));
+            _mm_storeu_ps(h.add(T * 2 * b + c0), reduce4::<false>(lo));
+            _mm_storeu_ps(h.add(T * (2 * b + 1) + c0), reduce4::<false>(hi));
+            let mut maxima = [0f32; 4];
+            _mm_storeu_ps(maxima.as_mut_ptr(), amax);
+            let mut scale = [[0f32; 4]; NP];
+            let mut mult = [[0f32; 4]; NP];
+            for (k, &peak) in maxima.iter().enumerate() {
+                let inv = if peak > 0.0 { 127.0 / peak } else { 0.0 };
+                for p in 0..NP {
+                    (scale[p][k], mult[p][k]) = crate::kernels::i8_plane_step(peak / 127.0, inv, p);
+                }
+            }
+            for (p, scales) in scale.iter().enumerate() {
+                std::ptr::copy_nonoverlapping(scales.as_ptr(), s.add(T * (b * NP + p) + c0), 4);
+            }
+            for k in 0..4 {
+                let c = c0 + k;
+                if c >= tokens {
+                    break;
+                }
+
+                // Round the residual left by the preceding planes.
+                let mut e = [lo[k], hi[k]];
+                for p in 0..NP {
+                    let (sp, ip) = (scale[p][k], mult[p][k]);
+                    for (h, eh) in e.iter_mut().enumerate() {
+                        let mut r = round(_mm512_mul_ps(*eh, _mm512_set1_ps(ip)));
+                        if p > 0 {
+                            // (A residual is within half a step of the plane before: 127 of this one's.)
+                            r = _mm512_max_ps(_mm512_min_ps(r, _mm512_set1_ps(127.0)), _mm512_set1_ps(-128.0));
+                        }
+                        let i = _mm512_cvtepi32_epi8(_mm512_cvtps_epi32(r));
+                        _mm_storeu_si128(
+                            (quads[p][c].as_mut_ptr() as *mut __m128i).add(h),
+                            _mm_xor_si128(i, _mm_set1_epi8(-128)),
+                        );
+                        if p + 1 < NP {
+                            *eh = _mm512_fnmadd_ps(r, _mm512_set1_ps(sp), *eh);
+                        }
                     }
                 }
-                *s.add(T * (b * np + p) + c) = sp;
-                (sp, ip) = crate::kernels::i8_plane_step(s1, inv, p + 1);
             }
-            *f.add(T * b + c) = _mm512_reduce_add_ps(_mm512_add_ps(v[0], v[1]));
-            *h.add(T * 2 * b + c) = _mm512_reduce_add_ps(v[0]);
-            *h.add(T * (2 * b + 1) + c) = _mm512_reduce_add_ps(v[1]);
         }
-        for c in tokens..T {
-            for p in 0..np {
-                *s.add(T * (b * np + p) + c) = 0.0;
+        for c in padded..T {
+            for p in 0..NP {
+                *s.add(T * (b * NP + p) + c) = 0.0;
             }
             *f.add(T * b + c) = 0.0;
             *h.add(T * 2 * b + c) = 0.0;
             *h.add(T * (2 * b + 1) + c) = 0.0;
         }
-        for (p, quads) in quads.iter().enumerate().take(np) {
-            let o = q.add((b * np + p) * 512) as *mut u32;
-            for j in 0..8 {
-                for (c, qc) in quads.iter().enumerate() {
-                    *o.add(T * j + c) = qc[j];
-                }
-            }
+        for (p, quads) in quads.iter().enumerate() {
+            store_quads(quads, q.add((b * NP + p) * 512).cast());
         }
     }
 }
@@ -703,6 +768,49 @@ mod tests {
                 }
                 for b in 0..n_in / 32 {
                     assert_eq!(got.s[((c / T) * (n_in / 32) + b) * T + c % T], want.scales[c * (n_in / 32) + b]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn activation_sums_and_padding() {
+        if !cpu_has_vnni512() {
+            return;
+        }
+        fn sum(mut v: [f32; 16]) -> f32 {
+            for stride in [8, 4, 2, 1] {
+                for i in 0..stride {
+                    v[i] += v[i + stride];
+                }
+            }
+            v[0]
+        }
+        let x = input(T, 32);
+        for np in 1..=MAX_PLANES {
+            for tokens in 1..=T {
+                let a = I8Act::new(&x[..tokens * 32], tokens, 32, np);
+                for c in 0..tokens {
+                    let block = &x[c * 32..][..32];
+                    let lo = &block[..16];
+                    let hi = &block[16..];
+                    assert_eq!(a.h[c].to_bits(), sum(lo.try_into().unwrap()).to_bits());
+                    assert_eq!(a.h[T + c].to_bits(), sum(hi.try_into().unwrap()).to_bits());
+                    let both = std::array::from_fn(|i| lo[i] + hi[i]);
+                    assert_eq!(a.f[c].to_bits(), sum(both).to_bits());
+                }
+                assert!(a.q[..a.qo].iter().all(|&v| v == 0));
+                for words in a.q[a.qo..].as_chunks::<{ 4 * T }>().0 {
+                    assert!(words[4 * tokens..].iter().all(|&v| v == 0));
+                }
+                for lane in
+                    a.f.as_chunks::<T>()
+                        .0
+                        .iter()
+                        .chain(a.h.as_chunks::<T>().0)
+                        .chain(a.s.as_chunks::<T>().0)
+                {
+                    assert!(lane[tokens..].iter().all(|v| v.to_bits() == 0));
                 }
             }
         }
