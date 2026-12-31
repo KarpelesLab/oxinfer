@@ -670,59 +670,97 @@ fn shared_part_links(name: &str, parts: &[String]) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Select the first shard by the unsplit name. Some publishers keep
+/// the extension in `name.Q4_K_M.gguf-00001-of-00005.gguf`.
+fn gguf_stem(name: &str) -> Option<&str> {
+    let stem = match crate::gguf::split_name(name) {
+        Some((pre, 1, _, _)) => pre,
+        Some(_) => return None,
+        None => name,
+    };
+    Some(
+        stem.rsplit_once('.')
+            .filter(|(_, ext)| ext.eq_ignore_ascii_case("gguf"))
+            .map_or(stem, |(base, _)| base),
+    )
+}
+
+fn gguf_draft_name(name: &str) -> bool {
+    let base = name.rsplit('/').next().unwrap_or(name).to_ascii_lowercase();
+    ["mtp-", "dflash-"].iter().any(|p| base.starts_with(p)) || crate::gguf::is_dspark_name(&base)
+}
+
+/// Match the requested suffix at a separator. Prefer models over draft
+/// sidecars, then a single file nearer the root than any dated copies.
+fn gguf_hits<'a>(files: impl Iterator<Item = (&'a str, &'a str)>, quant: &str) -> Vec<&'a str> {
+    let mut hits: Vec<_> = files
+        .filter_map(|(name, stem)| {
+            let at = stem.len().checked_sub(quant.len())?;
+            let (p, suffix) = stem.split_at_checked(at)?;
+            (p.ends_with(['-', '.', '_', '/']) && suffix.eq_ignore_ascii_case(quant)).then_some(name)
+        })
+        .collect();
+    if hits.len() > 1 && hits.iter().any(|f| !gguf_draft_name(f)) {
+        hits.retain(|f| !gguf_draft_name(f));
+    }
+    if hits.len() > 1 {
+        let depth = |f: &str| f.matches('/').count();
+        let top = hits.iter().map(|f| depth(f)).min().unwrap();
+        let mut nearest = hits.iter().filter(|f| depth(f) == top);
+        if let (Some(&one), None) = (nearest.next(), nearest.next()) {
+            return vec![one];
+        }
+    }
+    hits
+}
+
+// Distinguish a missing or ambiguous suffix from hub and file errors.
+// The setup dialog can offer choices from this same listing.
+#[derive(Debug)]
+struct PickGguf(String);
+
+impl std::fmt::Display for PickGguf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// The GGUF file of `repo` for `quant` and its parts (itself alone unless it is split).
 fn gguf_parts(repo: &str, quant: &str, list: &Listing, dir: Option<&Path>) -> Result<(String, Vec<String>)> {
     let ggufs = gguf_models(list);
-    let want = format!("{}.gguf", quant.to_ascii_lowercase());
-    // A split model is matched by its first part's name without `-00001-of-0000N`; the later
-    // parts are not models of their own.
-    // (DevQuasar's parts are `name.Q4_K_M.gguf-00001-of-00005.gguf`: the name is whole already.)
-    let model_name = |f: &str| -> Option<String> {
-        match crate::gguf::split_name(f) {
-            Some((pre, 1, _, _)) if pre.to_ascii_lowercase().ends_with(".gguf") => Some(pre.to_string()),
-            Some((pre, 1, _, _)) => Some(format!("{pre}.gguf")),
-            Some(_) => None,
-            None => Some(f.to_string()),
-        }
-    };
-    let hits: Vec<&&String> = ggufs
-        .iter()
-        .filter(|f| {
-            let Some(f) = model_name(f) else { return false };
-            let f = f.to_ascii_lowercase();
-            f.ends_with(&want) && f[..f.len() - want.len()].ends_with(['-', '.', '_', '/'])
-        })
-        .collect();
-    // A repository's draft sidecars (`mtp-*.gguf`, `dflash-*.gguf`, `dspark-*.gguf`) often carry the same quant
-    // suffix as its models: with several matches, they give way to the model.
-    let is_sidecar = |f: &str| {
-        let base = f.rsplit('/').next().unwrap_or(f).to_ascii_lowercase();
-        ["mtp-", "dflash-"].iter().any(|p| base.starts_with(p)) || crate::gguf::is_dspark_name(&base)
-    };
-    let models: Vec<&&String> = hits.iter().copied().filter(|f| !is_sidecar(f)).collect();
-    let hits = if hits.len() > 1 && !models.is_empty() { models } else { hits };
-    // A repository may keep a file again in a dated folder (`research/2026-11-26/`): with
-    // several matches, the one nearest the top level is the model, when there is one such.
-    let depth = |f: &str| f.matches('/').count();
-    let top = hits.iter().map(|f| depth(f)).min().unwrap_or(0);
-    let nearest: Vec<&&String> = hits.iter().copied().filter(|f| depth(f) == top).collect();
-    let hits = if nearest.len() == 1 { nearest } else { hits };
+    let files = ggufs.iter().filter_map(|f| Some((f.as_str(), gguf_stem(f)?)));
+    let hits = gguf_hits(files, quant);
     let name = match hits.as_slice() {
         [one] => one.to_string(),
-        [] => bail!(
+        [] => bail!(PickGguf(format!(
             "{repo}: no GGUF file for {quant}; available: {}",
             ggufs.iter().map(|f| f.as_str()).collect::<Vec<_>>().join(", ")
-        ),
-        many => bail!(
-            "{repo}: several GGUF files match {quant}: {}",
-            many.iter().map(|f| f.as_str()).collect::<Vec<_>>().join(", ")
-        ),
+        ))),
+        many => bail!(PickGguf(format!("{repo}: several GGUF files match {quant}: {}", many.join(", ")))),
     };
-    let mut parts: Vec<String> = match crate::gguf::split_name(&name) {
+    let parts = gguf_shards(&name, list, dir)?;
+    Ok((name, parts))
+}
+
+fn gguf_shards(name: &str, list: &Listing, dir: Option<&Path>) -> Result<Vec<String>> {
+    let mut parts: Vec<String> = match crate::gguf::split_name(name) {
+        Some((_, _, 0, _)) => bail!("{name}: split GGUF with no parts"),
+        Some((pre, _, count, digits)) if count > list.len() => {
+            // A split needs one listed file per part, including any shared
+            // table. Report the missing name without allocating a list of
+            // the size claimed by the filename.
+            for i in 1..=count {
+                let part = format!("{pre}-{i:0digits$}-of-{count:0digits$}.gguf");
+                if !list.contains_key(&part) {
+                    bail!("{name}: missing part {part}");
+                }
+            }
+            unreachable!("more distinct part names than files in the listing")
+        }
         Some((pre, _, count, digits)) => (1..=count)
             .map(|i| format!("{pre}-{i:0digits$}-of-{count:0digits$}.gguf"))
             .collect(),
-        None => vec![name.clone()],
+        None => return Ok(vec![name.to_owned()]),
     };
     // A part the listing does not have can be a file every quantization of the repository shares
     // and that is named as none of them: ISTA-DASLab's DeepSeek V4.1 builds count
@@ -736,8 +774,9 @@ fn gguf_parts(repo: &str, quant: &str, list: &Listing, dir: Option<&Path>) -> Re
     // that says "ngram" (as "engram" does) one folder down counts too. Of several, the one
     // already in the cache (`dir`), else the smallest download: the table is read a few rows per
     // token, so its precision costs neither memory nor speed.
-    let at = folder_of(&name);
+    let at = folder_of(name);
     let missing: Vec<usize> = (0..parts.len()).filter(|&i| !list.contains_key(&parts[i])).collect();
+    let [missing] = missing.as_slice() else { return Ok(parts) };
     let mut shared: Vec<&String> = list
         .keys()
         .filter(|f| {
@@ -763,10 +802,116 @@ fn gguf_parts(repo: &str, quant: &str, list: &Listing, dir: Option<&Path>) -> Re
             f.as_str(),
         )
     });
-    if let ([i], Some(f)) = (missing.as_slice(), shared.first()) {
-        parts[*i] = f.to_string();
+    if let Some(f) = shared.first() {
+        parts[*missing] = f.to_string();
     }
-    Ok((name, parts))
+    Ok(parts)
+}
+
+/// One unambiguous `org/name:QUANT` selection. Sizes include split weights
+/// and any shared tables, excluding optional projectors and draft models.
+#[derive(Clone, Debug, serde::Serialize)]
+#[non_exhaustive]
+pub struct GgufVariant {
+    pub model: String,
+    pub quant: String,
+    /// The single file or the first part of a split model.
+    pub file: String,
+    pub parts: usize,
+    /// Weight bytes. None if the listing omits a size.
+    pub bytes: Option<u64>,
+    /// Bytes to fetch before resuming partial files. Reusable links cost zero.
+    pub missing: Option<u64>,
+    /// Every weight is present under its final name at the listed size.
+    pub cached: bool,
+    /// Same-size files whose recorded checksums differ from the listing.
+    pub changed_files: usize,
+    /// The specific selection has an entry in the built-in catalog.
+    pub curated: bool,
+}
+
+/// Compare GGUFs using one repository listing, without fetching weights,
+/// projectors, draft metadata or checksums. Offline this sees only the cache.
+/// A filename alone cannot establish support. Use [`plan`] on a selection
+/// to include the additional files a load would request.
+pub fn gguf_variants(repo: &str, cache_dir: Option<&Path>) -> Result<Vec<GgufVariant>> {
+    check_repo_id(repo)?;
+    if repo.contains([':', '\\']) || Path::new(repo).exists() {
+        bail!("expected a repository ID (org/name)");
+    }
+    let dir = repo_dir(repo, cache_dir);
+    with_listing(repo, &dir, &|list| Ok(list_ggufs(repo, &dir, list)))
+}
+
+fn list_ggufs(repo: &str, dir: &Path, list: &Listing) -> Vec<GgufVariant> {
+    let files: Vec<_> = gguf_models(list)
+        .into_iter()
+        .filter_map(|f| Some((f.as_str(), gguf_stem(f)?)))
+        .collect();
+    let selects = |file: &str, q: &str| gguf_hits(files.iter().copied(), q) == [file];
+    let curated: Vec<_> = crate::advisor::CATALOG
+        .iter()
+        .filter_map(|m| {
+            let (r, q) = m.repo.split_once(':')?;
+            r.eq_ignore_ascii_case(repo).then_some(q)
+        })
+        .collect();
+    let mut rows = Vec::new();
+    for &(name, stem) in &files {
+        let base = stem.rsplit('/').next().unwrap_or(stem);
+        let lower = base.to_ascii_lowercase();
+        if gguf_draft_name(name) || lower.contains("engram") || lower.ends_with("-lora") || lower.starts_with("lora-") {
+            continue;
+        }
+        // Keep published catalog IDs. Otherwise try successively longer
+        // suffixes, preserving UD-/AD- when present. Only offer a selector
+        // that the actual loader resolves to this exact first file.
+        let known = curated.iter().copied().find(|q| selects(name, q));
+        let suffixes = base
+            .rmatch_indices(['-', '.'])
+            .map(|(i, _)| &base[i + 1..])
+            .filter(|q| !q.is_empty() && q.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-.+".contains(&c)));
+        let quant = known.or_else(|| {
+            let mut valid = suffixes.filter(|q| selects(name, q));
+            let short = valid.next()?;
+            if let Some(q) = valid.next()
+                && (q.starts_with("UD-") || q.starts_with("AD-"))
+            {
+                return Some(q);
+            }
+            Some(short)
+        });
+        let Some(quant) = quant else { continue };
+        let Ok(parts) = gguf_shards(name, list, Some(dir)) else { continue };
+        if !parts.iter().all(|p| list.contains_key(p)) {
+            continue;
+        }
+        let mut row = GgufVariant {
+            model: format!("{repo}:{quant}"),
+            quant: quant.to_string(),
+            file: name.to_string(),
+            parts: parts.len(),
+            bytes: Some(0),
+            missing: Some(0),
+            cached: true,
+            changed_files: 0,
+            curated: known.is_some(),
+        };
+        for part in parts {
+            let entry = list.get(&part);
+            let file = PlanFile::inspect(repo, dir, part, entry);
+            row.bytes = row.bytes.and_then(|n| n.checked_add(file.size?));
+            row.missing = row.missing.and_then(|n| n.checked_add(file.size?.saturating_sub(file.have)));
+            row.cached &= matches!(
+                file.cache,
+                CacheState::Matches | CacheState::Recorded | CacheState::Unverified | CacheState::Changed
+            );
+            row.changed_files += usize::from(file.cache == CacheState::Changed);
+        }
+        rows.push(row);
+    }
+    rows.sort_by(|a, b| (a.bytes.unwrap_or(u64::MAX), &a.model).cmp(&(b.bytes.unwrap_or(u64::MAX), &b.model)));
+    rows
 }
 
 /// What the download planner can tell from the listing and cache records.
@@ -888,18 +1033,33 @@ impl Plan {
 /// downloading anything (the few small files that decide which weights are needed, such as a
 /// weight index, are read into memory). Errors for a local path.
 pub fn plan(spec: &str, cache_dir: Option<&Path>) -> Result<Plan> {
-    with_planned(spec, cache_dir, &|repo, dir, list, names| {
-        Ok(Plan {
-            repo: repo.to_string(),
-            dir: dir.to_path_buf(),
-            files: names
-                .into_iter()
-                .map(|name| {
-                    let entry = list.get(&name);
-                    PlanFile::inspect(repo, dir, name, entry)
-                })
-                .collect(),
-        })
+    with_planned(spec, cache_dir, None, &inspect_plan)
+}
+
+fn inspect_plan(repo: &str, dir: &Path, list: &Listing, names: Vec<String>) -> Result<Plan> {
+    Ok(Plan {
+        repo: repo.to_string(),
+        dir: dir.to_path_buf(),
+        files: names
+            .into_iter()
+            .map(|name| {
+                let entry = list.get(&name);
+                PlanFile::inspect(repo, dir, name, entry)
+            })
+            .collect(),
+    })
+}
+
+#[cfg(feature = "server")]
+pub(crate) enum SetupPlan {
+    Ready(Plan),
+    Choose(Vec<GgufVariant>),
+}
+
+#[cfg(feature = "server")]
+pub(crate) fn setup_plan(spec: &str, cache_dir: Option<&Path>) -> Result<SetupPlan> {
+    with_planned(spec, cache_dir, Some(SetupPlan::Choose), &|repo, dir, list, names| {
+        inspect_plan(repo, dir, list, names).map(SetupPlan::Ready)
     })
 }
 
@@ -908,7 +1068,7 @@ type Planned<'a, T> = dyn Fn(&str, &Path, &Listing, Vec<String>) -> Result<T> + 
 
 /// Runs `f(repository, its cache folder, its listing, names)` on the files a [`resolve`] of
 /// `spec` would fetch (see [`plan`]); as [`with_listing`], it may run `f` twice.
-fn with_planned<T>(spec: &str, cache_dir: Option<&Path>, f: &Planned<T>) -> Result<T> {
+fn with_planned<T>(spec: &str, cache_dir: Option<&Path>, choose: Option<fn(Vec<GgufVariant>) -> T>, f: &Planned<T>) -> Result<T> {
     if crate::joi::is_repo(spec) {
         bail!("{}", crate::joi::STATUS);
     }
@@ -937,9 +1097,22 @@ fn with_planned<T>(spec: &str, cache_dir: Option<&Path>, f: &Planned<T>) -> Resu
         let names = match &file {
             Some((_, path)) if list.contains_key(path) => vec![path.clone()],
             Some((_, path)) => bail!("{repo}: no file {path}"),
-            None => spec_files(repo, quant, &dir, list, crate::dspark::Fetch::Default, &mut |name| {
+            None => match spec_files(repo, quant, &dir, list, crate::dspark::Fetch::Default, &mut |name| {
                 peek_meta(repo, &dir, list, name)
-            })?,
+            }) {
+                Ok(names) => names,
+                Err(e) => {
+                    if let Some(choose) = choose
+                        && e.is::<PickGguf>()
+                    {
+                        let rows = list_ggufs(repo, &dir, list);
+                        if !rows.is_empty() {
+                            return Ok(choose(rows));
+                        }
+                    }
+                    return Err(e);
+                }
+            },
         };
         // A file the cache's own listing lacks is one the cache cannot give.
         if let Some(gone) = names.iter().find(|n| is_cached_listing(list) && !list.contains_key(*n)) {
@@ -1016,7 +1189,7 @@ impl Verification {
 /// The error is of the listing or of reading a file; wrong files are in the result
 /// ([`Verification::count`] of [`Checked::Wrong`]), not an error.
 pub fn verify(spec: &str, cache_dir: Option<&Path>, refetch: bool) -> Result<Verification> {
-    with_planned(spec, cache_dir, &|repo, dir, list, names| {
+    with_planned(spec, cache_dir, None, &|repo, dir, list, names| {
         let cfg = net::cfg();
         eprintln!(
             "[verifying {} file{} of {repo} in {}]",
@@ -2060,7 +2233,7 @@ fn repo_files(repo: &str, list: &Listing, meta: &mut Meta, dir: Option<&Path>) -
         files.extend(shards);
     } else if !gguf_models(list).is_empty() {
         let ggufs: Vec<&str> = gguf_models(list).iter().map(|f| f.as_str()).collect();
-        bail!("{}", crate::model_cache::pick_quant_message(repo, &ggufs));
+        bail!(PickGguf(crate::model_cache::pick_quant_message(repo, &ggufs)));
     } else {
         let (n, s) = (list.len(), if list.len() == 1 { "" } else { "s" });
         bail!(
@@ -3266,9 +3439,13 @@ mod tests {
         let names = quants.map(|q| format!("Muse-Glimmer-1.5-30B-CHiPS-Abliterated-V2-{q}.gguf"));
         let list = listing_of(&names.each_ref().map(String::as_str));
         let dir = crate::testdir::TestDir::new("hf-chips");
+        let all = list_ggufs(repo, &dir, &list);
+        assert_eq!(all.len(), quants.len());
+        assert_eq!(all.iter().filter(|row| row.curated).count(), 4);
         for (q, name) in quants.into_iter().zip(names) {
             let (selected, parts) = gguf_parts(repo, q, &list, None).unwrap();
             assert_eq!(selected, name);
+            assert!(all.iter().any(|v| v.file == name && v.quant == q && v.parts == 1 && !v.cached));
             assert_eq!(parts, [name]);
             assert!(gguf_mmproj(&list, &selected, &[], &crate::pixtral::Mmproj::Auto).is_none());
             assert!(gguf_draft(repo, &list, &dir, &selected, crate::dspark::Fetch::Any).is_none());
@@ -4059,6 +4236,80 @@ mod tests {
         assert!(shared_part_links(&name, &parts).is_empty());
     }
 
+    #[cfg(feature = "server")]
+    #[test]
+    fn setup_offers_gguf_choices_only_for_missing_or_ambiguous_suffixes() {
+        let dir = crate::testdir::TestDir::new("hf-gguf-setup");
+        let repo = "r/setup";
+        let cache = repo_dir(repo, Some(&dir));
+        std::fs::create_dir_all(&cache).unwrap();
+        for name in ["m-AD-Q4_K.gguf", "m-UD-Q4_K.gguf", "m-Q8_0.gguf"] {
+            std::fs::write(cache.join(name), [1; 10]).unwrap();
+        }
+        cache_only(|| {
+            for spec in [repo, "r/setup:Q4_K", "r/setup:Q3"] {
+                assert!(plan(spec, Some(&dir)).is_err());
+                let SetupPlan::Choose(choices) = setup_plan(spec, Some(&dir)).unwrap() else {
+                    panic!("expected choices for {spec}");
+                };
+                assert_eq!(choices.len(), 3);
+                for c in choices {
+                    let SetupPlan::Ready(p) = setup_plan(&c.model, Some(&dir)).unwrap() else {
+                        panic!("{} must select a file", c.model);
+                    };
+                    assert_eq!(p.files[0].name, c.file);
+                }
+            }
+            assert!(setup_plan("r/setup/no-file.gguf", Some(&dir)).is_err());
+            assert!(setup_plan("r/absent", Some(&dir)).is_err());
+        });
+    }
+
+    #[test]
+    fn gguf_variants_round_trip_parts_and_skip_ambiguous_or_incomplete_files() {
+        let dir = crate::testdir::TestDir::new("gguf-variants");
+        let a = "model-UD-Q4_K_M-00001-of-00002.gguf";
+        let b = "model-UD-Q4_K_M-00002-of-00002.gguf";
+        let mut list = listing_of(&[
+            a,
+            b,
+            "mmproj-model-BF16.gguf",
+            "mtp-model-F16.gguf",
+            "dflash-model-Q4_K.gguf",
+            "model-LoRA.gguf",
+            "dspark-Q4.gguf",
+            "model-IQ1_S-00001-of-00003.gguf",
+            "model-AD-Q4_K_M.gguf",
+            "model.Q8_0.gguf-00001-of-00002.gguf",
+            "model.Q8_0.gguf-00002-of-00002.gguf",
+            "a/first-Q3_K.gguf",
+            "b/first-Q3_K.gguf",
+            "old/model-AD-Q4_K_M.gguf",
+            "m-IQ4_XS.gguf",
+        ]);
+        list.get_mut(a).unwrap().0 = Some(10);
+        list.get_mut(b).unwrap().0 = Some(7);
+        list.get_mut("m-IQ4_XS.gguf").unwrap().0 = None;
+        std::fs::write(dir.join(a), [1; 10]).unwrap();
+        let rows = list_ggufs("r/x", &dir, &list);
+        assert_eq!(
+            rows.iter().map(|r| r.quant.as_str()).collect::<Vec<_>>(),
+            ["AD-Q4_K_M", "Q8_0", "UD-Q4_K_M", "IQ4_XS"]
+        );
+        assert_eq!(rows[0].file, "model-AD-Q4_K_M.gguf");
+        assert_eq!(rows[1].parts, 2);
+        assert_eq!((rows[2].bytes, rows[2].missing, rows[2].cached), (Some(17), Some(7), false));
+        assert_eq!((rows[3].bytes, rows[3].missing), (None, None));
+        for row in rows {
+            let (name, parts) = gguf_parts("r/x", &row.quant, &list, None).unwrap();
+            assert_eq!((name, parts.len()), (row.file, row.parts));
+        }
+        std::fs::write(dir.join(b), [2; 7]).unwrap();
+        let rows = list_ggufs("r/x", &dir, &list);
+        assert!(rows[2].cached);
+        assert_eq!(rows[2].missing, Some(0));
+    }
+
     #[test]
     fn shared_ngram_part() {
         // ISTA-DASLab's Qwen4-35B-A3B builds: the n-gram table, part 2 of every build, in
@@ -4097,6 +4348,13 @@ mod tests {
         std::fs::create_dir_all(dir.join("ngram")).unwrap();
         list.get_mut("ngram/Qwen4-35B-A3B-ngram-BF16.gguf").unwrap().0 = Some(3);
         std::fs::write(dir.join("ngram/Qwen4-35B-A3B-ngram-BF16.gguf"), b"abc").unwrap();
+        let choices = list_ggufs("r/x", &dir, &list);
+        assert_eq!(choices.len(), 4);
+        assert!(
+            choices
+                .iter()
+                .all(|row| row.parts == 2 && row.bytes == Some(4) && row.missing == Some(1))
+        );
         let (_, parts) = gguf_parts("r/x", "IQ2_S", &list, Some(&dir)).unwrap();
         assert_eq!(parts[1], "ngram/Qwen4-35B-A3B-ngram-BF16.gguf");
         std::fs::remove_dir_all(&dir).unwrap();

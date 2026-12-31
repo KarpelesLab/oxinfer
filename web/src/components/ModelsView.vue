@@ -372,7 +372,11 @@ onUnmounted(() => clearInterval(timer));
       </section>
     </section>
 
-    <SetupDialog v-if="setup" :spec="setup.spec" :model="setup.model" @close="closeSetup" @use="(k, id) => (closeSetup(), useKind(k, id))" />
+    <SetupDialog
+      v-if="setup" :key="setup.spec" :spec="setup.spec" :model="setup.model"
+      @variant="(spec) => openSetup(spec, catalog?.models.find((m) => m.model === spec))"
+      @close="closeSetup" @use="(k, id) => (closeSetup(), useKind(k, id))"
+    />
 
     <dialog ref="dialog" class="confirm" aria-labelledby="del-h" @close="confirmDelete = null">
       <template v-if="confirmDelete">

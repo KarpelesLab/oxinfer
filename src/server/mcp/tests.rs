@@ -267,6 +267,8 @@ fn permissions_and_inference_follow_the_api() {
         "oxinfer_cache_status",
         #[cfg(feature = "hf")]
         "oxinfer_cache_verify",
+        #[cfg(feature = "hf")]
+        "oxinfer_gguf_variants",
     ] {
         assert!(admin.contains(name) && !restricted.contains(name));
         assert_eq!(rpc(&api, "tools/call", json!({"name":name}), user)["error"]["code"], -32602);

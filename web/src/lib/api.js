@@ -164,7 +164,10 @@ export class HttpApi {
     return this.get('api/web/models');
   }
   plan(model) {
-    return this.post('api/web/plan', { model });
+    return this.post('api/web/plan', { model, offer_ggufs: true });
+  }
+  ggufVariants(model) {
+    return this.post('api/web/ggufs', { model });
   }
   verifyCache(model) {
     return this.post('api/web/cache/verify', { model });

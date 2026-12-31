@@ -119,6 +119,11 @@ dialog says which quants the repository has), one file of a repository, a path o
 1. *What it needs*: the files a download takes and their size, what the cache already has and
    the free space on its disk (`POST /api/web/plan`, which lists the repository and reads its
    small index files into memory, writing nothing). The download is refused when it does not fit.
+   Enter a GGUF repository without a suffix to see the available files,
+   or use **Compare GGUF files** on a selected quant. The list shows weight
+   sizes including all parts, catalog membership and local cache status.
+   Filter a long list by filename or quant. Choosing a file updates the
+   plan, including any projector or draft model. Downloads start separately.
 2. *Download and verify* runs a background job with progress streamed as server-sent events. The dialog shows bytes done of
    the total, speed, time left, the file being fetched and each file's progress. *Cancel* stops
    it (the partial file is kept and the next download resumes it). The job runs in the server, so
@@ -441,6 +446,7 @@ version, the models it can use and their load state, and is refused everything e
 | `POST /api/web/cache/delete` | `{"name"}` (also `DELETE /api/web/cache/{name}`): the folder `org--name` or repo id `org/name`; 409 while in use or downloading, 404 when not in the cache, 400 for a name that is not one plain folder; answers `freed` bytes |
 | `GET /api/web/disk` | `{path, free, total}` |
 | `POST /api/web/plan` | Send `{"model":"org/name"}` for `{repo, dir, total, missing, free, fits, changed_files, files: [{name, size, have, cache}]}` |
+| `POST /api/web/ggufs` | Send `{"model":"org/name"}` for `{repo, models: [{model, quant, file, parts, bytes, missing, cached, changed_files, curated}]}`. The planner also accepts `"offer_ggufs":true` to return `{model, ggufs}` when a file must be chosen. |
 | `POST /api/web/cache/verify` | Send `{"model":"org/name"}` to start a local file check or join a running one. Follow the job under `/api/web/downloads/{id}`. |
 | `GET /api/web/downloads` | the jobs (the last 50) |
 | `POST /api/web/downloads` | `{"model"}`: starts a job, or returns the one already running for it |

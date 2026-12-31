@@ -567,6 +567,11 @@ fn management(api: &Arc<Api>, w: &WebState, req: &ApiRequest, rest: &str) -> Api
         }
         (["cache", name], _, _, true) => delete_entry(api, name),
         (["plan"], _, true, _) => plan(api, &body(req)?),
+        #[cfg(feature = "hf")]
+        (["ggufs"], _, true, _) => {
+            let (repo, variants) = gguf_variants(api, &body(req)?)?;
+            json_ok(json!({"repo": repo, "models": variants}))
+        }
         (["cache", "verify"], _, true, _) => json_ok(verify_here(api, &body(req)?)?),
         (["downloads"], true, _, _) => {
             let jobs: Vec<Value> = lock(&api.work.jobs).iter().map(|j| j.to_json()).collect();
@@ -836,6 +841,20 @@ fn presets(api: &Api, files: &mut CatalogFiles) -> Value {
     v
 }
 
+/// One listing of the repository, with weight sizes and local cache state.
+/// Sidecars depend on load options. Use the normal planner after selection.
+#[cfg(feature = "hf")]
+pub(super) fn gguf_variants(api: &Api, b: &Value) -> ApiResult<(String, Vec<crate::hf::GgufVariant>)> {
+    let body = listed_body(api, b);
+    let spec = str_field(&body, &["model", "spec"]).ok_or_else(|| ApiError::bad("expected a hub model").param("model"))?;
+    if Path::new(spec).exists() {
+        return Err(ApiError::bad("GGUF variants require a hub repository").param("model"));
+    }
+    let repo = spec.split_once(':').map_or(spec, |(repo, _)| repo);
+    let variants = crate::hf::gguf_variants(repo, api.models.cache_dir()).map_err(|e| ApiError::bad(format!("{e:#}")).param("model"))?;
+    Ok((repo.to_owned(), variants))
+}
+
 pub(super) fn plan(api: &Api, b: &Value) -> ApiResult<Output> {
     let spec = str_field(b, &["model", "spec"]).ok_or_else(|| ApiError::bad("plan: no \"model\"").param("model"))?;
     let shown = spec;
@@ -849,7 +868,16 @@ pub(super) fn plan(api: &Api, b: &Value) -> ApiResult<Output> {
     }
     #[cfg(feature = "hf")]
     {
-        let p = crate::hf::plan(spec, cache_dir).map_err(|e| ApiError::bad(format!("{e:#}")).param("model"))?;
+        use crate::hf::SetupPlan;
+        let result = if b["offer_ggufs"] == true {
+            crate::hf::setup_plan(spec, cache_dir)
+        } else {
+            crate::hf::plan(spec, cache_dir).map(SetupPlan::Ready)
+        };
+        let p = match result.map_err(|e| ApiError::bad(format!("{e:#}")).param("model"))? {
+            SetupPlan::Ready(p) => p,
+            SetupPlan::Choose(rows) => return json_ok(json!({"model": shown, "ggufs": rows})),
+        };
         let mut v = p.to_json();
         v["model"] = json!(shown);
         v["base"] = json!(spec);

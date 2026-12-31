@@ -11,7 +11,7 @@ const props = defineProps({
   spec: { type: String, required: true },
   model: { type: Object, default: null }, // its catalog entry, when it has one
 });
-const emit = defineEmits(['close', 'use']);
+const emit = defineEmits(['close', 'use', 'variant']);
 
 const dlg = ref(null);
 const plan = ref(null);
@@ -36,6 +36,30 @@ const loadMember = ref(null);
 let loadAsked = 0;
 
 const isPath = computed(() => /^(\/|~|\.|[A-Za-z]:\\)/.test(props.spec));
+// These are separate checkpoint files. The precision choices below
+// control how one selected file loads into memory.
+const ggufs = ref(null);
+const listing = ref(false);
+const listingError = ref('');
+const ggufSearch = ref('');
+const picking = computed(() => !plan.value && ggufs.value?.length);
+const ggufRepo = computed(() => picking.value || (!isPath.value && /^[^/:]+\/[^/:]+:.+/.test(props.spec)));
+const choices = computed(() => {
+  const q = ggufSearch.value.trim().toLowerCase();
+  return (ggufs.value || []).filter((m) => !q || m.file.toLowerCase().includes(q));
+});
+async function compareFiles() {
+  listing.value = true;
+  listingError.value = '';
+  try {
+    ggufs.value = (await store.api.ggufVariants(props.spec)).models;
+  } catch (e) {
+    listingError.value = e.message;
+  } finally {
+    listing.value = false;
+  }
+}
+
 const variants = computed(() => props.model?.variants || []);
 // The variant picked below (the recommended one at first): where it runs on this machine.
 const chosen = computed(() => variants.value[variant.value]);
@@ -113,12 +137,16 @@ async function check() {
   }
   planning.value = true;
   try {
-    plan.value = await store.api.plan(props.spec);
+    const result = await store.api.plan(props.spec);
+    plan.value = result.ggufs ? null : result;
+    ggufs.value = result.ggufs || null;
+    ggufSearch.value = '';
+    listingError.value = '';
   } catch (e) {
     planError.value = e.message;
   }
   planning.value = false;
-  locate();
+  if (!picking.value) locate();
 }
 
 // In a cluster: where the model is and where it would go.
@@ -290,6 +318,36 @@ onUnmounted(() => watching?.abort());
             <p v-if="chosen?.accelerator" class="accel"><strong>Runs on:</strong> {{ chosen.accelerator }}</p>
           </template>
         </template>
+        <div v-if="ggufRepo && !planning && !entry && !downloading" class="ggufs">
+          <button v-if="!ggufs" type="button" class="link" :disabled="listing" @click="compareFiles">{{ listing ? 'Listing files…' : 'Compare GGUF files' }}</button>
+          <p v-if="listingError" class="error" role="alert">{{ listingError }}</p>
+          <template v-if="ggufs?.length">
+            <h4>Choose a GGUF file</h4>
+            <p class="hint">Sizes include split parts. Projectors and draft models can add to the download. Files marked “Repository only” may need a loader oxinfer doesn’t support.</p>
+            <input v-if="ggufs.length > 6" v-model="ggufSearch" class="field" type="search" aria-label="Filter GGUF files" placeholder="Filter by quant or filename" />
+            <ul class="plain" data-testid="gguf-files">
+              <li v-for="row in choices" :key="row.model">
+                <button
+                  type="button" :aria-current="row.model === spec ? 'true' : undefined"
+                  :disabled="row.model === spec" :title="row.file" @click="emit('variant', row.model)"
+                >
+                  <span class="mono">{{ row.quant }}</span>
+                  <span>{{ row.bytes === null ? 'Unknown size' : fmtBytes(row.bytes) }}</span>
+                  <span class="hint">
+                    {{ row.curated ? 'Catalog' : 'Repository only' }}
+                    <template v-if="row.parts > 1"> · {{ row.parts }} parts</template>
+                    <template v-if="row.changed_files"> · Checksum changed</template>
+                    <template v-else-if="row.cached"> · Cached here</template>
+                    <template v-else-if="row.missing === 0"> · Can link locally</template>
+                    <template v-else-if="row.missing !== null && row.missing < row.bytes"> · {{ fmtBytes(row.missing) }} to fetch</template>
+                  </span>
+                </button>
+              </li>
+            </ul>
+            <p v-if="!choices.length" class="hint">No matching files.</p>
+          </template>
+          <p v-else-if="ggufs" class="hint">No complete GGUF selections found.</p>
+        </div>
       </li>
 
       <li v-if="clustered && places.length" class="done">
@@ -304,7 +362,7 @@ onUnmounted(() => watching?.abort());
         <p v-if="target" class="hint">{{ memberName(target) }}: {{ target.why }}.</p>
       </li>
 
-      <li v-if="!isPath" :class="{ done: plan && !needsDownload && !downloading && !checkWarning, warning: checkWarning }">
+      <li v-if="!isPath && !picking" :class="{ done: plan && !needsDownload && !downloading && !checkWarning, warning: checkWarning }">
         <h3>Download and verify</h3>
         <template v-if="verifying && !remote">
           <div v-if="downloading" class="bar"><div class="fill" :style="{ width: `${(fraction * 100).toFixed(1)}%` }"></div></div>
@@ -354,7 +412,7 @@ onUnmounted(() => watching?.abort());
         </div>
       </li>
 
-      <li :class="{ done: entry && (entry.state === 'ready' || entry.state === 'busy') }">
+      <li v-if="!picking" :class="{ done: entry && (entry.state === 'ready' || entry.state === 'busy') }">
         <h3>Load</h3>
         <fieldset v-if="variants.length > 1" class="choices">
           <legend class="sr-only">Precision</legend>
@@ -459,6 +517,42 @@ onUnmounted(() => watching?.abort());
 }
 .steps p {
   margin: 0.3rem 0 0;
+}
+.ggufs {
+  margin-top: 0.8rem;
+}
+.ggufs h4 {
+  margin: 0;
+}
+.ggufs .field {
+  width: 100%;
+  margin-top: 0.5rem;
+}
+.ggufs ul {
+  margin: 0.5rem 0;
+  max-height: 16rem;
+  overflow: auto;
+}
+.ggufs li button {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  overflow-wrap: anywhere;
+  width: 100%;
+  gap: 0.2rem 0.5rem;
+  padding: 0.45rem 0.55rem;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  font-size: 0.88rem;
+  border: 1px solid transparent;
+}
+.ggufs li button:hover,
+.ggufs li button[aria-current] {
+  border-color: var(--verdigris);
+  opacity: 1;
+}
+.ggufs .hint {
+  grid-column: 1 / -1;
 }
 .files ul {
   max-height: 12rem;

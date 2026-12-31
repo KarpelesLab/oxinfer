@@ -270,6 +270,20 @@ and storage limits.
 Confirm permission before starting downloads, loading models or interrupting
 work. Use a member ID, name or `"self"` for the receiving server.
 
+For a repository of GGUF files, call `oxinfer_gguf_variants` with
+`model` set to `org/name` or `org/name:QUANT`. This reads a single hub
+listing. Offline, it sees only the server's cache. Filter by `query`
+(part of a filename), `curated`, `cached` or `max_bytes`. Pages contain
+10 results by default. Set `limit` up to 50 and pass `next_offset` as
+`offset` for the next page.
+
+Results are sorted by weight size and combine the parts of a split model.
+`bytes` and `missing` are null when the size is unknown. A size limit excludes
+those results. `cached` means all weight files are present on this server.
+Check `changed_files` for revisions. `curated` marks catalog entries.
+Other files may require an unsupported loader. Copy the selected `model`
+into the planner to include projectors, draft models and other sidecars.
+
 1. Call `oxinfer_download_plan` with `model` to check local disk needs. This
    can read hub metadata. `total`, `cached_bytes`, `missing` and `free` are
    bytes. If `unknown_sizes` is nonzero, totals are lower bounds.

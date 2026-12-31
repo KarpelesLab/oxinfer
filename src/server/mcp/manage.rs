@@ -47,6 +47,22 @@ pub(super) fn tools(ctx: &Context<'_>) -> Vec<Value> {
         ),
         #[cfg(feature = "hf")]
         tool(
+            "oxinfer_gguf_variants",
+            r#"Compare selectable GGUF weights in one hub repository. Reads one listing, or only the local cache offline. Returns models ordered by weight bytes, combining split parts. Curated means listed by oxinfer. Other filenames do not establish compatibility. Cached refers to weight files on this server. Check changed_files. Use oxinfer_download_plan on the selected model for extra projectors and drafts."#,
+            json!({
+                "model": text("Hub repository org/name, org/name:QUANT, or a listed alias for either."),
+                "query": text("Optional substring of the quant or filename, ignoring case."),
+                "cached":{"type":"boolean","description":"Filter by presence of every weight part on this server."},
+                "curated":{"type":"boolean","description":"Filter by membership in the curated catalog."},
+                "max_bytes":{"type":"integer","minimum":0,"description":"Maximum total weight bytes, excluding unknown sizes."},
+                "offset":{"type":"integer","minimum":0,"default":0},
+                "limit":{"type":"integer","minimum":1,"maximum":50,"default":10}
+            }),
+            &["model"],
+            true,
+        ),
+        #[cfg(feature = "hf")]
+        tool(
             "oxinfer_cache_verify",
             r#"Check this server's cached files for a hub model against available checksums. Reads hub metadata and may hash large local files. Saves verification records, never downloads or replaces weights. Pass job.id with member "self" to oxinfer_download_status. On completion check verification.wrong, missing and no_hash even if status is done. Use oxinfer_download_cancel to stop."#,
             json!({"model":text("Listed hub model ID, preset or org/name with optional :QUANT or /FILE.")}),
@@ -156,6 +172,29 @@ fn plan(ctx: &Context<'_>, args: &Value) -> Value {
     }
 }
 
+#[cfg(feature = "hf")]
+fn ggufs(ctx: &Context<'_>, args: &Value) -> Value {
+    let result = ctx.api.manage(ctx.req, true).and_then(|()| web::gguf_variants(ctx.api, args));
+    let (repo, rows) = match result {
+        Ok(v) => v,
+        Err(e) => return ctx.result(e.response()),
+    };
+    let query = args["query"].as_str().unwrap_or_default().trim().to_ascii_lowercase();
+    let rows = rows.into_iter().filter(|row| {
+        args["cached"].as_bool().is_none_or(|v| row.cached == v)
+            && args["curated"].as_bool().is_none_or(|v| row.curated == v)
+            && args["max_bytes"].as_u64().is_none_or(|n| row.bytes.is_some_and(|size| size <= n))
+            && (query.is_empty() || row.file.to_ascii_lowercase().contains(&query))
+    });
+    match super::discovery::paginate(args, rows, |row| json!(row)) {
+        Ok(mut page) => {
+            page["repo"] = json!(repo);
+            success(page)
+        }
+        Err(message) => failure(message),
+    }
+}
+
 fn matches_job(job: &Value, args: &Value) -> bool {
     args.get("id").is_none_or(|id| job["id"] == *id)
         && args.get("member").and_then(Value::as_str).is_none_or(|name| {
@@ -213,7 +252,7 @@ pub(super) fn call(ctx: &Context<'_>, name: &str, args: &Value) -> Option<Value>
     let path = match name {
         "oxinfer_cache_status" | "oxinfer_download_plan" | "oxinfer_download_status" => None,
         #[cfg(feature = "hf")]
-        "oxinfer_cache_verify" => None,
+        "oxinfer_cache_verify" | "oxinfer_gguf_variants" => None,
         "oxinfer_download_start" => Some("/v1/cluster/downloads"),
         "oxinfer_download_cancel" => Some("/v1/cluster/downloads/cancel"),
         "oxinfer_model_place" => Some("/v1/cluster/models/place"),
@@ -227,6 +266,8 @@ pub(super) fn call(ctx: &Context<'_>, name: &str, args: &Value) -> Option<Value>
     Some(match path {
         None if name == "oxinfer_cache_status" => cache_status(ctx, args),
         None if name == "oxinfer_download_plan" => plan(ctx, args),
+        #[cfg(feature = "hf")]
+        None if name == "oxinfer_gguf_variants" => ggufs(ctx, args),
         #[cfg(feature = "hf")]
         None if name == "oxinfer_cache_verify" => {
             match ctx
@@ -343,7 +384,40 @@ mod tests {
         assert!(tools(&user).is_empty());
         assert!(call(&user, "oxinfer_download_plan", &args).is_none());
         assert!(call(&user, "oxinfer_cache_verify", &args).is_none());
+        assert!(call(&user, "oxinfer_gguf_variants", &args).is_none());
         assert!(call(&user, "oxinfer_model_unload", &json!({"id":"listed"})).is_none());
+    }
+
+    #[cfg(feature = "hf")]
+    #[test]
+    fn compare_cached_gguf_variants_without_a_hub_or_web_ui() {
+        let dir = TempDir::new("mcp-ggufs");
+        let api = local(&dir, false);
+        let req = ApiRequest::post_json("/mcp", "{}");
+        let ctx = Context {
+            api: &api,
+            req: &req,
+            admin: true,
+            user: false,
+        };
+        let repo = "Kujirachan/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-V2-GGUF";
+        let cache = dir.0.join("cache").join(repo.replace('/', "--"));
+        std::fs::create_dir_all(&cache).unwrap();
+        for (q, size) in [("NVFP4", 16), ("UD-IQ2_M", 12), ("UD-IQ2_XXS", 10), ("Q8_0", 30)] {
+            std::fs::write(cache.join(format!("chips-{q}.gguf")), vec![0; size]).unwrap();
+        }
+        let run = |mut args: Value| {
+            args["model"] = json!(format!("{repo}:NVFP4"));
+            crate::hf::cache_only(|| call(&ctx, "oxinfer_gguf_variants", &args).unwrap()["structuredContent"].clone())
+        };
+        let page = run(json!({"limit":1,"query":"iq2","cached":true}));
+        assert_eq!(page["total"], 2, "{page}");
+        assert_eq!(page["next_offset"], 1);
+        assert_eq!(page["models"][0]["quant"], "UD-IQ2_XXS");
+        assert_eq!(page["models"][0]["missing"], 0);
+        assert_eq!(run(json!({"max_bytes":12,"offset":1}))["models"][0]["quant"], "UD-IQ2_M");
+        assert_eq!(run(json!({"curated":true}))["total"], 3);
+        assert_eq!(run(json!({"cached":false}))["total"], 0);
     }
 
     #[test]

@@ -105,6 +105,8 @@ const MANAGEMENT: &[(&str, &str, bool)] = &[
     ("DELETE", "/api/web/cache/org--nothing", true),
     ("GET", "/api/web/disk", true),
     ("POST", "/api/web/plan", true),
+    #[cfg(feature = "hf")]
+    ("POST", "/api/web/ggufs", true),
     ("POST", "/api/web/cache/verify", true),
     ("GET", "/api/web/downloads", true),
     ("POST", "/api/web/downloads", true),

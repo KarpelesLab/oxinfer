@@ -104,6 +104,16 @@ or DFlash drafter.
 | `:NVFP4` | 16.36 GB | NVFP4 projections and output, Q8_0 token embedding |
 | `:Q8_0` | 29.61 GB | Eight-bit matrices |
 
+To compare all 16 files in the December 29 listing, choose **Compare GGUF
+files** in the web UI or call `oxinfer_gguf_variants` over MCP.
+
+```json
+{"model":"Kujirachan/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-V2-GGUF","limit":50}
+```
+
+Add `"curated":true` for the four catalog entries above. For example,
+`"max_bytes":11000000000` narrows the list to the smallest file.
+
 ```sh
 repo=Kujirachan/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-V2-GGUF
 oxinfer --model "$repo:UD-Q4_K_XL" -p "What causes tides?"
