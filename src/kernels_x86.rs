@@ -1405,9 +1405,8 @@ pub(super) unsafe fn native_rows<const TC: usize, W: RowPair>(
         return r0;
     }
     // Eight Q4 rows share a single scale conversion and correction.
-    // At three tokens, four rows run faster on Zen 5.
     let mut r = r0;
-    if W::Q4 && matches!(TC, 1 | 2 | 4) && r1 - r >= 8 {
+    if W::Q4 && r1 - r >= 8 {
         r = native_vnni::<4, TC, W>(m, xq, xs, sums, y, r, r1);
     }
     if r1 - r >= 4 {
@@ -1495,20 +1494,25 @@ unsafe fn native_vnni<const PAIRS: usize, const TC: usize, W: RowPair>(
                 }
             }
         }
-        for j in 0..PAIRS {
-            for c in 0..TC {
-                let v = acc[j][c];
-                let mut a = hsum(_mm512_castps512_ps256(v));
-                let mut b = hsum(_mm256_castsi256_ps(_mm512_extracti64x4_epi64::<1>(_mm512_castps_si512(v))));
-                if W::Q4 {
-                    let mut values = [0f32; 16];
-                    _mm512_storeu_ps(values.as_mut_ptr(), corr[c]);
-                    a -= 8.0 * values[2 * j];
-                    b -= 8.0 * values[2 * j + 1];
-                }
-                let dst = y.add(c * rows + r + 2 * j);
-                *dst = a;
-                *dst.add(1) = b;
+        // Keep hsum's 4 + 2 + 1 reduction order. Each 128-bit lane
+        // holds one row after summing the halves of four partial dots.
+        for c in 0..TC {
+            let halves = |a, b| _mm512_add_ps(_mm512_shuffle_f32x4::<0x88>(a, b), _mm512_shuffle_f32x4::<0xdd>(a, b));
+            let a = halves(acc[0][c], acc[1][c]);
+            let b = if PAIRS == 4 { halves(acc[2][c], acc[3][c]) } else { a };
+            // Two partial sums of row i followed by two of row i + 4.
+            let v = _mm512_add_ps(_mm512_shuffle_ps::<0x44>(a, b), _mm512_shuffle_ps::<0xee>(a, b));
+            let v = _mm512_add_ps(v, _mm512_permute_ps::<0xb1>(v));
+            let order = _mm512_setr_epi32(0, 4, 8, 12, 2, 6, 10, 14, 0, 0, 0, 0, 0, 0, 0, 0);
+            let mut sum = _mm512_castps512_ps256(_mm512_permutexvar_ps(order, v));
+            if W::Q4 {
+                sum = _mm256_sub_ps(sum, _mm256_mul_ps(_mm512_castps512_ps256(corr[c]), _mm256_set1_ps(8.0)));
+            }
+            let dst = y.add(c * rows + r);
+            if PAIRS == 4 {
+                _mm256_storeu_ps(dst, sum);
+            } else {
+                _mm_storeu_ps(dst, _mm256_castps256_ps128(sum));
             }
         }
         r += 2 * PAIRS;
@@ -2449,7 +2453,7 @@ mod tests {
         use crate::quant::{quantize_f32, quantize_q4_f32};
         let mut seed = 0x1e1a;
         let rows = 17;
-        for n in [32, 96, 4096] {
+        for n in [32, 96, 512, 2048, 4096] {
             let w: Vec<f32> = (0..rows * n).map(|_| unit(&mut seed)).collect();
             let q4 = quantize_q4_f32(&w, rows, n);
             let q8 = quantize_f32(&w, rows, n);
