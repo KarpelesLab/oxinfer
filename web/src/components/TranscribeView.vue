@@ -1,15 +1,22 @@
 <script setup>
-// Speech to text on the native backend (/v1/audio/transcriptions and /translations): a file or a
-// recording from the microphone, in, the text (or subtitles) out.
-import { computed, onUnmounted, ref } from 'vue';
-import { store } from '../lib/native.js';
+// Transcription, translation and GigaAM emotion classification share the audio upload.
+import { computed, onUnmounted, ref, shallowRef, watch } from 'vue';
+import { modelsOf, store } from '../lib/native.js';
 import { startRecording } from '../lib/audio.js';
 import ModelPicker from './ModelPicker.vue';
 
 const emit = defineEmits(['manage']);
 
 const model = computed({ get: () => store.chosen.transcription || '', set: (v) => (store.chosen.transcription = v) });
-const task = ref('transcribe');
+// A user key may only see a public alias. Read the selected checkpoint's
+// capabilities, including those announced by another cluster member.
+const caps = computed(() => modelsOf('transcription').find((m) => m.id === model.value)?.capabilities);
+const classify = computed(() => caps.value?.includes('emotion-recognition'));
+const canTranslate = computed(() => !caps.value?.length || caps.value.includes('translation'));
+// GigaAM ASR exposes its encoder too. It decodes greedily without a prompt.
+const greedy = computed(() => caps.value?.includes('embeddings') && caps.value.includes('speech-to-text'));
+const selectedTask = ref('transcribe');
+const task = computed(() => classify.value ? 'classify' : canTranslate.value ? selectedTask.value : 'transcribe');
 const language = ref('');
 const format = ref('verbose_json');
 const words = ref(false);
@@ -19,10 +26,21 @@ const beam = ref('');
 const audio = ref(null); // { blob, url, name }
 const recording = ref(null);
 const recSecs = ref(0);
-const working = ref(false);
+const request = shallowRef(null);
 const error = ref('');
-const result = ref(null); // { text, segments, raw, secs, format }
+const result = shallowRef(null);
+const scores = computed(() => Object.entries(result.value?.emotions || {}).sort((a, b) => b[1] - a[1]));
 let recTimer = null;
+
+function clear() {
+  request.value?.abort();
+  request.value = null;
+  result.value = null;
+  error.value = '';
+}
+
+watch(model, () => { selectedTask.value = 'transcribe'; });
+watch([model, task, audio], clear);
 
 function pickFile(e) {
   const f = e.target.files?.[0];
@@ -34,7 +52,6 @@ function pickFile(e) {
 function setAudio(blob, name) {
   if (audio.value) URL.revokeObjectURL(audio.value.url);
   audio.value = { blob, name, url: URL.createObjectURL(blob) };
-  result.value = null;
 }
 
 async function record() {
@@ -61,35 +78,40 @@ async function stopRecording() {
 }
 
 async function run() {
-  if (!audio.value || !model.value) return;
-  error.value = '';
-  working.value = true;
+  if (!audio.value || !model.value || recording.value || request.value) return;
+  clear();
+  request.value = new AbortController();
+  const { signal } = request.value;
+  const output = classify.value ? 'verbose_json' : format.value;
   const t0 = performance.now();
   try {
     const f = new FormData();
     f.append('model', model.value);
     f.append('file', audio.value.blob, audio.value.name);
-    f.append('response_format', format.value);
-    if (language.value.trim() && task.value === 'transcribe') f.append('language', language.value.trim());
-    if (prompt.value.trim()) f.append('prompt', prompt.value.trim());
-    if (temperature.value) f.append('temperature', String(temperature.value));
-    if (beam.value) f.append('beam_size', String(beam.value));
-    if (format.value === 'verbose_json') {
-      f.append('timestamp_granularities[]', 'segment');
-      if (words.value) f.append('timestamp_granularities[]', 'word');
+    f.append('response_format', output);
+    if (!classify.value) {
+      if (language.value.trim() && task.value === 'transcribe') f.append('language', language.value.trim());
+      if (!greedy.value) {
+        if (prompt.value.trim()) f.append('prompt', prompt.value.trim());
+        if (temperature.value) f.append('temperature', String(temperature.value));
+        if (beam.value) f.append('beam_size', String(beam.value));
+      }
+      if (output === 'verbose_json') {
+        f.append('timestamp_granularities[]', 'segment');
+        if (words.value) f.append('timestamp_granularities[]', 'word');
+      }
     }
-    const r = await store.api.raw(`v1/audio/${task.value === 'translate' ? 'translations' : 'transcriptions'}`, { method: 'POST', body: f });
-    const secs = (performance.now() - t0) / 1e3;
-    if (format.value === 'json' || format.value === 'verbose_json') {
-      const v = await r.json();
-      result.value = { text: v.text, segments: v.segments || [], words: v.words || [], language: v.language, duration: v.duration, secs, format: format.value };
-    } else {
-      result.value = { text: await r.text(), segments: [], words: [], secs, format: format.value };
-    }
+    const path = task.value === 'translate' ? 'translations' : 'transcriptions';
+    const r = await store.api.raw(`v1/audio/${path}`, { method: 'POST', body: f, signal });
+    const v = output === 'verbose_json' ? await r.json() : { text: await r.text() };
+    if (signal.aborted) return;
+    if (classify.value && !v.emotions) throw new Error('The model returned no emotion scores.');
+    result.value = { ...v, format: output, secs: (performance.now() - t0) / 1e3 };
   } catch (e) {
-    error.value = e.message;
+    if (!signal.aborted) error.value = e.message;
+  } finally {
+    if (!signal.aborted) request.value = null;
   }
-  working.value = false;
 }
 
 function ts(t) {
@@ -106,15 +128,19 @@ async function copy() {
 }
 
 function download() {
-  const ext = { srt: 'srt', vtt: 'vtt' }[result.value.format] || 'txt';
+  const { text, emotions, duration, format } = result.value;
+  const ext = emotions ? 'emotions.json' : { srt: 'srt', vtt: 'vtt' }[format] || 'txt';
+  const data = emotions ? JSON.stringify({ text, emotions, duration }, null, 2) : text;
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([result.value.text], { type: 'text/plain' }));
+  a.href = URL.createObjectURL(new Blob([data], { type: emotions ? 'application/json' : 'text/plain' }));
   a.download = `${(audio.value?.name || 'transcript').replace(/\.[^.]+$/, '')}.${ext}`;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 5000);
 }
 
 onUnmounted(() => {
+  clear();
+  if (audio.value) URL.revokeObjectURL(audio.value.url);
   clearInterval(recTimer);
   recording.value?.cancel();
 });
@@ -123,17 +149,21 @@ onUnmounted(() => {
 <template>
   <main class="layout">
     <aside class="side">
-      <ModelPicker v-model="model" kind="transcription" title="Speech-to-text model" @manage="emit('manage')" />
-      <section aria-labelledby="stt-set-h">
+      <ModelPicker v-model="model" kind="transcription" title="Speech or emotion model" @manage="emit('manage')" />
+      <section v-if="classify" aria-labelledby="emo-set-h">
+        <h2 id="emo-set-h">Emotion recognition</h2>
+        <p class="hint">The model scores the tone of the whole recording. A score describes the sound of the voice and may differ from how the speaker feels.</p>
+      </section>
+      <section v-else aria-labelledby="stt-set-h">
         <h2 id="stt-set-h">Settings</h2>
-        <label class="inline">Task
-          <select v-model="task">
+        <label v-if="canTranslate" class="inline">Task
+          <select v-model="selectedTask">
             <option value="transcribe">Write down what is said</option>
             <option value="translate">Translate it to English</option>
           </select>
         </label>
         <label v-if="task === 'transcribe'" class="inline">Language <input v-model="language" class="num" type="text" placeholder="auto" spellcheck="false" aria-describedby="lang-hint" /></label>
-        <p v-if="task === 'transcribe'" id="lang-hint" class="hint">A code such as en, fr, ja; empty to detect it.</p>
+        <p v-if="task === 'transcribe'" id="lang-hint" class="hint">{{ greedy ? 'For multilingual v2 use a tag such as ru, en or ru-en.' : 'Use a code such as en, fr or ja.' }} Leave blank for the model’s default.</p>
         <label class="inline">Output
           <select v-model="format">
             <option value="verbose_json">Text with timings</option>
@@ -143,15 +173,17 @@ onUnmounted(() => {
           </select>
         </label>
         <label v-if="format === 'verbose_json'" class="inline"><input v-model="words" type="checkbox" /> Word timings</label>
-        <label class="inline">Temperature <input v-model.number="temperature" class="num" type="number" min="0" max="1" step="0.1" /></label>
-        <label class="inline">Beam size <input v-model.number="beam" class="num" type="number" min="1" max="10" placeholder="1" /></label>
-        <label class="block">Prompt (names, spelling, style)
-          <input v-model="prompt" class="field" type="text" spellcheck="false" />
-        </label>
+        <template v-if="!greedy">
+          <label class="inline">Temperature <input v-model.number="temperature" class="num" type="number" min="0" max="1" step="0.1" /></label>
+          <label class="inline">Beam size <input v-model.number="beam" class="num" type="number" min="1" max="10" placeholder="1" /></label>
+          <label class="block">Prompt (names, spelling, style)
+            <input v-model="prompt" class="field" type="text" spellcheck="false" />
+          </label>
+        </template>
       </section>
     </aside>
 
-    <section class="pane" aria-label="Speech to text">
+    <section class="pane" :aria-label="classify ? 'Emotion recognition' : 'Speech to text'">
       <div class="stack">
         <h2>Audio</h2>
         <div class="row-actions wrap">
@@ -165,27 +197,35 @@ onUnmounted(() => {
           <audio :src="audio.url" controls class="player"></audio>
         </template>
         <div>
-          <button type="button" class="primary" :disabled="!audio || !model || working || !!recording" @click="run">{{ working ? 'Working…' : task === 'translate' ? 'Translate' : 'Transcribe' }}</button>
+          <button v-if="request" type="button" class="quiet" @click="clear">Cancel</button>
+          <button v-else type="button" class="primary" :disabled="!audio || !model || !!recording" @click="run">{{ classify ? 'Classify emotion' : task === 'translate' ? 'Translate' : 'Transcribe' }}</button>
         </div>
-        <p v-if="!model" class="hint">Set up a speech-to-text model first, such as openai/whisper-small.</p>
+        <p v-if="!model" class="hint">Choose a speech model such as openai/whisper-small or an emotion model such as gigaam:emo.</p>
         <p v-if="error" class="error" role="alert">{{ error }}</p>
-        <p v-if="working" class="working" role="status">Listening… long recordings take a while.</p>
+        <p v-if="request" class="working" role="status">Listening… long recordings take a while.</p>
 
         <section v-if="result" aria-labelledby="stt-out-h">
-          <h2 id="stt-out-h">Text</h2>
+          <h2 id="stt-out-h">{{ result.emotions ? 'Top prediction · ' + result.text : 'Text' }}</h2>
           <p class="hint">
             {{ result.secs.toFixed(1) }} s<template v-if="result.duration"> for {{ result.duration.toFixed(1) }} s of audio</template><template v-if="result.language">, language {{ result.language }}</template>.
-            <button type="button" class="link" @click="copy">Copy</button> ·
-            <button type="button" class="link" @click="download">Download</button>
+            <button type="button" class="link" @click="copy">{{ result.emotions ? 'Copy label' : 'Copy' }}</button> ·
+            <button type="button" class="link" @click="download">{{ result.emotions ? 'Download scores (JSON)' : 'Download' }}</button>
           </p>
-          <ol v-if="result.segments.length" class="segments">
+          <ol v-if="result.emotions" class="scores plain" aria-label="Emotion probabilities">
+            <li v-for="[label, probability] in scores" :key="label">
+              <span>{{ label }}</span>
+              <meter :aria-label="label" :value="probability" min="0" max="1"></meter>
+              <span>{{ (100 * probability).toFixed(1) }}%</span>
+            </li>
+          </ol>
+          <ol v-else-if="result.segments?.length" class="segments">
             <li v-for="(s, i) in result.segments" :key="i">
               <span class="t">{{ ts(s.start) }}–{{ ts(s.end) }}</span>
               <span>{{ s.text.trim() }}</span>
             </li>
           </ol>
           <pre v-else class="out">{{ result.text }}</pre>
-          <details v-if="result.words.length" class="more">
+          <details v-if="result.words?.length" class="more">
             <summary>Words ({{ result.words.length }})</summary>
             <p class="words"><span v-for="(w, i) in result.words" :key="i" :title="`${ts(w.start)}–${ts(w.end)}`">{{ w.word }} </span></p>
           </details>
@@ -196,6 +236,25 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.scores {
+  max-width: 32rem;
+}
+.scores li {
+  display: grid;
+  grid-template-columns: 1fr 2fr 4rem;
+  align-items: center;
+  gap: 0.5rem;
+  overflow-wrap: anywhere;
+  margin-top: 0.4rem;
+}
+.scores meter {
+  width: 100%;
+  min-width: 0;
+}
+.scores li span:last-child {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
 .segments {
   margin: 0.5rem 0 0;
   padding: 0;
