@@ -3974,6 +3974,47 @@ __device__ __forceinline__ void mvqt_body(const W& w, const W& w2, const u8* xq,
         }
     }
 }
+#if __CUDA_ARCH__ == 1210 && defined(HAS_8) && defined(GGML_ONLY)
+// A short Q8_0 row in planes. Each lane takes the same 32-value
+// block it would in mvqt_body, but only SUB lanes are needed for the
+// row. The omitted stages of warp_sum only add zeros.
+template <int SUB>
+__device__ __forceinline__ void mvqs_short(W w, const u8* xq, const float2* xd, float* y, u32 n_out, u32 ys, u32 mode, u32 np, u64 qs,
+                                          u64 ds, u32 nt) {
+    u32 id = blockIdx.x * blockDim.x + threadIdx.x, row = id / SUB, b = id % SUB;
+    u64 base = blockIdx.y;
+    // The last partial warp still takes the shuffles with a full mask.
+    MQ<K_Q8_0> q;
+    q.load(w.q + (u64)min(row, n_out - 1) * w.rb, b);
+#pragma unroll
+    for (int t = 0; t < MVQT; t++) {
+        if ((u32)t >= nt) break;
+        float s = 0.f;
+        u64 block = (base + t) * SUB + b;
+#pragma unroll
+        for (int pl = 0; pl < MQ_PLANES; pl++) {
+            if ((u32)pl >= np) break;
+            const int4* xp = (const int4*)(xq + (u64)pl * qs + block * 32);
+            int4 p = xp[0], z = xp[1];
+            const int v[8] = {p.x, p.y, p.z, p.w, z.x, z.y, z.z, z.w};
+            s = __fadd_rn(s, q.dot(v, xd[(u64)pl * ds + block]));
+        }
+#pragma unroll
+        for (int o = SUB / 2; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+        if (!b && row < n_out) {
+            float* out = y + (base + t) * ys + row;
+            *out = mode ? __fadd_rn(*out, __fmul_rn(s, w.f)) : s * w.f;
+        }
+    }
+}
+extern "C" __global__ void __launch_bounds__(128) mvqs_short_8(W w, const u8* xq, const float2* xd, float* y, u32 n_in, u32 n_out, u32 ys,
+                                                               u32 mode, u32 np, u64 qs, u64 ds, u32 nt) {
+    if (n_in == 256)
+        mvqs_short<8>(w, xq, xd, y, n_out, ys, mode, np, qs, ds, nt);
+    else
+        mvqs_short<16>(w, xq, xd, y, n_out, ys, mode, np, qs, ds, nt);
+}
+#endif
 // (MMA: `mvqs_mma`'s blocks of MVQS_MMA_ROWS rows, or the plain sweep where the operands are not
 // aligned.)
 template <int K, bool SUM = false, int NT = MVQT, bool MMA = false>
@@ -3999,6 +4040,19 @@ __device__ __forceinline__ void mvq3t_body(const W& w0, const W& w1, const W& w2
     else
         one(w2, y2, n2, ys2, b - b0 - b1);
 }
+#if __CUDA_ARCH__ == 1210 && defined(HAS_8) && defined(GGML_ONLY)
+// Too few output rows for one sweep of all the tokens to fill the SMs
+// (e.g. Qwen4's joined projections with 256 and 4 rows). Give each
+// pair of tokens its own grid row.
+extern "C" __global__ void __launch_bounds__(256)
+    mvq3s2_8(W w0, W w1, W w2, const u8* xq, const float2* xd, float* y0, float* y1, float* y2, u32 n_in, u32 n0, u32 n1, u32 n2,
+             u32 ys0, u32 ys1, u32 ys2, u32 np, u64 qs, u64 ds, u32 nt) {
+    u64 j = blockIdx.y;
+    // mvqt_body already offsets by one token per grid row. Add one more.
+    mvq3t_body<K_Q8_0, true, 2>(w0, w1, w2, xq + j * n_in, xd + j * (n_in / 32), y0 + j * ys0, y1 + j * ys1,
+                                n2 ? y2 + j * ys2 : y2, n_in, n0, n1, n2, ys0, ys1, ys2, min(2u, nt - 2 * blockIdx.y), np, qs, ds);
+}
+#endif
 // Up to three matvecs over one x in one launch (`mvq3_K`: the q / k / v of a layer, one format):
 // the grid's blocks are the three's `mvq_K` blocks in turn (n2 0: two), each block's sums its own
 // launch's.

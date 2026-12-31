@@ -1675,8 +1675,13 @@ struct GgKernels {
     /// `mvqst_K`, `mvqpst_K`, `mvq3st_K`: the same over up to `MVQT` tokens in one sweep of the
     /// weights (as `mvqt_K` beside `mvq_K`), each token its `mvqs_K` bits.
     pub(crate) mvqst: *mut c_void,
+    /// GB10's Q8_0 projection of 256 or 512 inputs in planes, one
+    /// subgroup of 8 or 16 lanes per row.
+    pub(crate) mvqs_short: *mut c_void,
     pub(crate) mvqpst: *mut c_void,
     pub(crate) mvq3st: *mut c_void,
+    /// GB10's Q8_0 sweep in planes of two tokens per grid row.
+    pub(crate) mvq3s2: *mut c_void,
     /// NVFP4 only (else null): `df4_x`, an NVFP4 MLP's quantized input (`Ew::Nvfp4Act`) as
     /// exact int16 integers and a power of two per 16, and the matvecs over such rows: `mvf4_K`,
     /// `mvf4p_K` (a grid row per token) and `mvf4t_K`, `mvf4pt_K` (up to [`MVQT`] tokens a sweep,
@@ -3043,6 +3048,13 @@ impl CudaBackend {
                     ],
                 );
                 let get = |name: String| self.module_kernel(module, &name);
+                let gb10_q8 = |kernel: &str| {
+                    if id == crate::ggml::GgmlType::Q8_0 as u32 && self.sm == (12, 1) && self.integrated {
+                        self.module_kernel(module, kernel).unwrap_or(std::ptr::null_mut())
+                    } else {
+                        std::ptr::null_mut()
+                    }
+                };
                 Some(GgKernels {
                     mv: get(format!("mv_{id}"))?,
                     gemmi: get(format!("gemmi_{id}"))?,
@@ -3104,6 +3116,8 @@ impl CudaBackend {
                     mvqps: q8.then(|| get(format!("mvqps_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
                     mvq3s: q8.then(|| get(format!("mvq3s_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
                     mvqst: q8.then(|| get(format!("mvqst_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
+                    mvqs_short: gb10_q8("mvqs_short_8"),
+                    mvq3s2: gb10_q8("mvq3s2_8"),
                     mvqpst: q8.then(|| get(format!("mvqpst_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
                     mvq3st: q8.then(|| get(format!("mvq3st_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
                     df4_x: get("df4_x".to_string()).unwrap_or(std::ptr::null_mut()),
@@ -13388,11 +13402,25 @@ mod tests {
         // (Rows of 1280 values are 16-byte aligned, for the tensor-core sweeps; of 1088 they are
         // not, and take the plain sweep in the same blocks.)
         for n_in in [1280usize, 1088] {
-            nvfp4_plane_sweeps(&be, n_in);
+            plane_sweeps(&be, crate::ggml::GgmlType::NVFP4, n_in);
         }
     }
 
-    fn nvfp4_plane_sweeps(be: &CudaBackend, n_in: usize) {
+    /// Both GB10 Q8_0 specializations give the grid rows' bits, including
+    /// the last partial group of rows and the last unpaired token.
+    #[test]
+    fn gb10_q8_plane_sweeps_match_rows() {
+        let Some(be) = backend() else { return };
+        if be.sm != (12, 1) || !be.integrated {
+            return;
+        }
+        assert!(be.bind());
+        for n_in in [256, 512, 8192] {
+            plane_sweeps(&be, crate::ggml::GgmlType::Q8_0, n_in);
+        }
+    }
+
+    fn plane_sweeps(be: &CudaBackend, kind: crate::ggml::GgmlType, n_in: usize) {
         use crate::ggml::{GgmlType, GgufMatrix, random_blocks};
         let t = 11usize;
         let ns = [100usize, 24, 40];
@@ -13406,14 +13434,15 @@ mod tests {
         for v in &mut x[2 * n_in + 64..2 * n_in + 96] {
             *v *= 1e4;
         }
-        let kind = GgmlType::NVFP4;
+        let short = kind == GgmlType::Q8_0 && matches!(n_in, 256 | 512);
+        let pairs = kind == GgmlType::Q8_0 && n_in == 8192;
         let cws: Vec<CudaWeight> = ns
             .iter()
             .enumerate()
             .map(|(i, &n)| {
                 let bytes = random_blocks(kind, n * n_in / kind.block_size(), &mut seed);
                 let mut m = GgufMatrix::from_bytes(kind, &bytes, n, n_in).unwrap();
-                if i == 1 {
+                if i == 1 || short {
                     m.set_factor(1.9).unwrap();
                 }
                 be.upload_weight(&WeightRef::Gguf(&m)).unwrap()
@@ -13422,6 +13451,8 @@ mod tests {
         let (k, _) = Wg::of(&cws[0]).unwrap();
         let ws: Vec<Wg> = cws.iter().map(|c| Wg::of(c).unwrap().1).collect();
         assert!(!k.dq8_p.is_null() && !k.mvqs.is_null() && !k.mvqst.is_null() && !k.mvq3s.is_null() && !k.mvq3st.is_null());
+        assert!(!short || !k.mvqs_short.is_null());
+        assert!(!pairs || !k.mvq3s2.is_null());
         let ys = 128u32;
         let y0: Vec<f32> = (0..3 * t * ys as usize).map(|_| rnd(&mut seed)).collect();
         let dx = be.upload_bytes(x.as_ptr() as *const u8, x.len() * 4).unwrap();
@@ -13455,13 +13486,23 @@ mod tests {
                     let (xq, xd) = (xq + (j0 * ni) as u64, xd + (j0 * (ni / 32) * 8) as u64);
                     let y: Vec<u64> = (0..3).map(|i| dy + 4 * ((i * tt + j0) * ys) as u64).collect();
                     let pick = |three: bool| {
-                        if sweep {
+                        if sweep && !three && short {
+                            (k.mvqs_short, 128 / (ni / 32), 128)
+                        } else if sweep && three && pairs {
+                            (k.mvq3s2, rows * k.mvqt_rows, k.mv_threads)
+                        } else if sweep {
                             k.mvqst_pick(nt, three)
                         } else {
                             (if three { k.mvq3s } else { k.mvqs }, rows, k.mv_threads)
                         }
                     };
-                    let gy = if sweep { 1 } else { tt };
+                    let gy = if !sweep {
+                        tt
+                    } else if three && pairs {
+                        nt.div_ceil(2)
+                    } else {
+                        1
+                    };
                     if three {
                         let (n0, n1, n2) = (ns[0] as u32, ns[1] as u32, ns[2] as u32);
                         let (f, r, th) = pick(true);

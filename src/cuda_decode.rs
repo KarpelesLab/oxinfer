@@ -8627,11 +8627,22 @@ impl CudaPlan<'_> {
                         let (xq, xd) = (xq + (j0 * n_in) as u64, xd + (j0 * (n_in / 32) * 8) as u64);
                         let at = |y: u64, s: u32| y + 4 * (j0 * s) as u64;
                         let (y0, y1, y2) = (at(y0, s0), at(y1, s1), at(y2, s2));
-                        let (f3, rb, th) = k.mvqst_pick(nt, true);
-                        let blocks_t: u32 = n.iter().map(|&m| m.div_ceil(rb)).sum();
+                        // A sweep of two tokens per grid row if even all
+                        // the joined projections leave SMs idle on GB10.
+                        let (f3, gx, gy, th) = if !k.mvq3s2.is_null()
+                            && nt >= 3
+                            && blocks_t <= super::sms()
+                            && (2048..=8192).contains(&n_in)
+                            && k.mvqt_rows == 1
+                        {
+                            (k.mvq3s2, blocks_t, nt.div_ceil(2), k.mv_threads)
+                        } else {
+                            let (f3, rb, th) = k.mvqst_pick(nt, true);
+                            (f3, n.iter().map(|&m| m.div_ceil(rb)).sum(), 1, th)
+                        };
                         be.launch(
                             f3,
-                            (blocks_t, 1),
+                            (gx, gy),
                             th,
                             &mut args![w0, w1, w2, xq, xd, y0, y1, y2, n_in, n0, n1, n2, s0, s1, s2, np, qs, ds, nt],
                         )
@@ -9122,7 +9133,15 @@ impl CudaPlan<'_> {
                             &mut args![w, w2, xq, xd, y, n_in, n_out, ys, mode, np, qs, ds, nt],
                         ),
                         None => {
-                            let (f, rs, th) = if sweep { k.mvqst_pick(nt, false) } else { (f1, rows, k.mv_threads) };
+                            let (f, rs, th) = if matches!(n_in, 256 | 512) && n_out >= 2048 && !k.mvqs_short.is_null() {
+                                // A lane per block of 32 inputs. Covers both a
+                                // grid row per token and sweeps of up to MVQT.
+                                (k.mvqs_short, 128 / (n_in / 32), 128)
+                            } else if sweep {
+                                k.mvqst_pick(nt, false)
+                            } else {
+                                (f1, rows, k.mv_threads)
+                            };
                             be.launch(
                                 f,
                                 (n_out.div_ceil(rs), gy),

@@ -59,3 +59,38 @@ at 12 teacher-forced steps. With `pf_check`, 48 greedy tokens and their
 top 20 log probabilities matched byte for byte after prompts of 160, 512
 and 2100 tokens. MiniCPM5 and Qwen3.8 also matched over 24 greedy tokens
 and their top 20 log probabilities after 160 and 2100 prompt tokens.
+
+## Batched decoding
+
+Two of Qwen4's Q8_0 projection shapes benefit from smaller groups
+on GB10 when the plan rounds the input in multiple int8 planes.
+
+- For a 256- or 512-wide input and at least 2048 output rows, groups
+  of 8 or 16 lanes cover one row. This keeps the same 32-element
+  blocks and skips the stages of the reduction that only added zeros.
+- For joined projections with too few output rows to keep the GPU
+  busy, each grid row handles two tokens. Qwen4's 8192-wide input
+  projects to just 256 and 4 rows. With eight sessions this gives
+  132 thread blocks in place of 33 on the Spark's 48 SMs.
+
+These are aggregate tokens/s for Qwen4-35B-A3B UD-Q4_K_M in two rounds
+run in opposite orders. Each run uses a 137-token synthetic prompt per
+session, two warmup steps and 32 timed steps.
+
+| Sessions | Earlier kernels | Smaller groups |
+|---:|---:|---:|
+| 1 | 55.4 / 55.4 | 55.7 / 55.6 |
+| 2 | 85.5 / 85.1 | 86.2 / 88.1 |
+| 4 | 124.2 / 125.0 | 131.0 / 131.3 |
+| 8 | 157.0 / 157.3 | 169.7 / 169.3 |
+
+```sh
+cargo build --profile ci --example rows_bench
+target/ci/examples/rows_bench "$MODEL" 32 1,2,4,8
+ROWS_CHECK=1 OXINFER_ROWS_CORPUS=tools/bench/corpus.txt \
+    target/ci/examples/rows_bench "$MODEL" 12 2,3,4,5,6,7,8
+```
+
+The check compares each batch with one-token steps from copies of
+its sessions. Across all 490 tokens, including the warmup steps, the
+largest logit difference and mean KL divergence were both zero.
