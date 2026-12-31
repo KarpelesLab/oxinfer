@@ -321,11 +321,16 @@ pub trait Backend: Send + Sync {
     /// Prepare kernels for a native Mistral 5 prompt with MXFP4
     /// experts that the device can read in place.
     fn prepare_packed(&self, _tokens: usize, _trunk: crate::model::Quant) {}
+    /// Most rows of one packed expert [`Self::matvec_packed`] takes
+    /// in a job for this matrix shape.
+    fn packed_rows_max(&self, _n_out: usize, _n_in: usize) -> usize {
+        self.matvec_rows_max()
+    }
     /// The products of `jobs` in one submission, their weights read in place from the host's
     /// memory (a mapped checkpoint: nothing is copied to the device, which must be able to
     /// read the host's pages: CUDA on a device that walks the host's page tables). Each row
     /// of each product is computed alone, as [`Self::matvec_rows`]'s, and a job has at most
-    /// [`Self::matvec_rows_max`] rows. Returns false, with nothing the caller may use, when
+    /// [`Self::packed_rows_max`] rows. Returns false, with nothing the caller may use, when
     /// the device does not take them.
     fn matvec_packed(&self, _jobs: &mut [PackedJob]) -> bool {
         false

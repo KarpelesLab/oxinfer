@@ -1557,6 +1557,7 @@ struct RowKernels {
     mvft: *mut c_void,
     mvj: *mut c_void,
     mvj4: *mut c_void,
+    mvj4t16: *mut c_void,
     mvjr: *mut c_void,
     mv_threads: u32,
     mv_block: u32,
@@ -1572,6 +1573,7 @@ impl From<GgKernels> for RowKernels {
             mvft: k.mvft,
             mvj: k.mvj,
             mvj4: std::ptr::null_mut(),
+            mvj4t16: std::ptr::null_mut(),
             mvjr: k.mvjr,
             mv_threads: k.mv_threads,
             mv_block: k.mv_block,
@@ -4998,16 +5000,20 @@ impl CudaBackend {
             .ok()?;
         let get = |op: &str| self.module_kernel(module, &format!("{op}_{id}"));
         let threads = mv_threads(self.integrated);
+        let packed = |op: &str| {
+            if self.sm == (12, 1) && defs.contains("PACKED_MXFP4") {
+                get(op).unwrap_or(std::ptr::null_mut())
+            } else {
+                std::ptr::null_mut()
+            }
+        };
         Some(RowKernels {
             mv: get("mv")?,
             mvp: get("mvp")?,
             mvft: get("mvft")?,
             mvj: get("mvj")?,
-            mvj4: if self.sm == (12, 1) && defs.contains("PACKED_MXFP4") {
-                get("mvj4").unwrap_or(std::ptr::null_mut())
-            } else {
-                std::ptr::null_mut()
-            },
+            mvj4: packed("mvj4"),
+            mvj4t16: packed("mvj4t16"),
             mvjr: get("mvjr")?,
             mv_threads: threads,
             mv_block: threads / 32 * rows.max(1),
@@ -5240,7 +5246,8 @@ impl CudaBackend {
         activation: &mut Option<crate::mistral5::ExpertActivation<'_>>,
     ) -> bool {
         let fits = |j: &HostJob| {
-            (1..=ROWS_MAX).contains(&j.t)
+            let limit = if packed { self.packed_rows_max(j.n_out, j.n_in) } else { ROWS_MAX };
+            (1..=limit).contains(&j.t)
                 // Packed and GGUF sweeps read each input as float4.
                 && j.n_in > 0
                 && (j.x.as_ptr() as usize).is_multiple_of(16)
@@ -5275,41 +5282,41 @@ impl CudaBackend {
         let sweep = k.mvft_on && !k.mvft.is_null() && decode::mvqt_on();
         let (ni, no, zero) = (jobs[0].n_in as u32, jobs[0].n_out as u32, 0u32);
         let one_shape = jobs.iter().all(|j| (j.n_in as u32, j.n_out as u32) == (ni, no));
-        // (The device reads the table where the host has it too.)
-        let table: Vec<PkJob> = if sweep {
-            jobs.iter_mut()
-                .map(|j| PkJob {
-                    w: j.w,
-                    x: j.x.as_ptr() as u64,
-                    y: j.y.as_mut_ptr() as u64,
-                    nt: j.t as u64,
-                })
-                .collect()
-        } else {
-            jobs.iter_mut()
-                .flat_map(|j| {
-                    let (w, x, y, ni, no) = (j.w, j.x.as_ptr() as u64, j.y.as_mut_ptr() as u64, j.n_in, j.n_out);
-                    (0..j.t).map(move |r| PkJob {
-                        w,
-                        x: x + (r * ni * 4) as u64,
-                        y: y + (r * no * 4) as u64,
-                        nt: 1,
-                    })
-                })
-                .collect()
-        };
         // The shared input tile needs all eight warps at the barrier.
         // Keep the pairwise sweep for smaller batches and partial tiles.
         let four = sweep
             && packed
+            && one_shape
             && !k.mvj4.is_null()
             && k.mv_threads == 256
-            && table.len() >= 64
+            && jobs.len() >= 64
             && ni.is_multiple_of(128)
             && no.is_multiple_of(32);
+        // A second set of accumulators reduces occupancy. Use it when
+        // at least a third of the jobs fill both groups of eight.
+        let wide = four && !k.mvj4t16.is_null() && jobs.iter().filter(|j| j.t == 16).count() * 3 >= jobs.len();
+        let mut table = Vec::with_capacity(jobs.len());
+        for j in jobs.iter_mut() {
+            let (w, x, y) = (j.w, j.x.as_ptr() as u64, j.y.as_mut_ptr() as u64);
+            let step = if !sweep {
+                1
+            } else if wide && j.t == 16 {
+                16
+            } else {
+                ROWS_MAX
+            };
+            for r in (0..j.t).step_by(step) {
+                table.push(PkJob {
+                    w,
+                    x: x + (r * j.n_in * 4) as u64,
+                    y: y + (r * j.n_out * 4) as u64,
+                    nt: (j.t - r).min(step) as u64,
+                });
+            }
+        }
         let block = if sweep && packed { 2 * k.mv_block } else { k.mv_block };
         let (table_kernel, table_block) = if four {
-            (k.mvj4, 4 * k.mv_block)
+            (if wide { k.mvj4t16 } else { k.mvj4 }, 4 * k.mv_block)
         } else {
             (if sweep { k.mvj } else { k.mvjr }, block)
         };
@@ -5339,7 +5346,7 @@ impl CudaBackend {
                     &no as *const _ as *mut c_void,
                     &zero as *const _ as *mut c_void,
                 ];
-                if tt > 1 && sweep {
+                if tt > 1 && tt <= ROWS_MAX as u32 && sweep {
                     args.push(&tt as *const _ as *mut c_void);
                     self.launch(k.mvft, (no.div_ceil(block), 1), k.mv_threads, &mut args)
                 } else {
@@ -6083,6 +6090,14 @@ impl Backend for CudaBackend {
     /// caller inside `gpu::quant_rows`.
     fn matvec_rows_max(&self) -> usize {
         ROWS_MAX
+    }
+
+    fn packed_rows_max(&self, n_out: usize, n_in: usize) -> usize {
+        if self.host_rows && self.sm == (12, 1) && n_in.is_multiple_of(128) && n_out.is_multiple_of(32) && n_out <= HOST_ROWS_MAX / 16 {
+            16
+        } else {
+            ROWS_MAX
+        }
     }
 
     fn takes_packed(&self) -> bool {
@@ -8265,7 +8280,7 @@ mod tests {
     }
 
     /// `matvec_packed`: MXFP4 as Mistral 5's releases store it, read where the host has it, 1
-    /// to 8 rows a matrix and several matrices a submission, against the stored values in
+    /// to 16 rows a matrix and several matrices a submission, against the stored values in
     /// f64; each row its own bits whatever the rows beside it, and whether the matrices are
     /// of one shape (one launch for them all) or not (a launch each). Declined (false) by a
     /// device that does not read the host's pages.
@@ -8300,7 +8315,12 @@ mod tests {
             let each = packed_rows_case(&be, &mixed).unwrap();
             assert_eq!(one, each);
             if be.sm == (12, 1) {
-                assert!(!be.packed_kernels().unwrap().mvj4.is_null());
+                let kernels = be.packed_kernels().unwrap();
+                assert!(!kernels.mvj4.is_null() && !kernels.mvj4t16.is_null());
+                assert_eq!(be.packed_rows_max(4096, 768), 16);
+                assert_eq!(be.packed_rows_max(8192, 768), ROWS_MAX);
+                assert_eq!(be.packed_rows_max(63, 768), ROWS_MAX);
+                packed_rows_case(&be, &[(64, 128), (32, 768)]).unwrap();
             }
         }
     }
@@ -8835,7 +8855,8 @@ mod tests {
             })
             .collect();
         let mut alone: Vec<Vec<f32>> = Vec::new();
-        for t in 1..=8usize {
+        let max = shapes.iter().map(|&(o, i)| be.packed_rows_max(o, i)).min().unwrap();
+        for t in 1..=max {
             let xs: Vec<Vec<f32>> = shapes
                 .iter()
                 .map(|&(_, n_in)| (0..t * n_in).map(|i| ((i * 13 + 5) % 31) as f32 / 9.0 - 1.5).collect())
@@ -8862,6 +8883,24 @@ mod tests {
                 );
                 eprintln!("this device does not read the host's memory in place: skipped");
                 return None;
+            }
+            if t == 16 && shapes.len() >= 64 {
+                // Full expert groups and short tails share a launch.
+                // Preserve the unused rows beyond each tail.
+                let want: Vec<_> = jobs.iter().map(|j| j.y.to_vec()).collect();
+                for (i, j) in jobs.iter_mut().enumerate() {
+                    if i % 2 == 1 {
+                        j.t = i % 15 + 1;
+                    }
+                    j.y.fill(-9.0);
+                }
+                assert!(be.matvec_packed(&mut jobs));
+                for (j, want) in jobs.iter_mut().zip(want) {
+                    let n = j.t * j.n_out;
+                    assert!(j.y[..n].iter().zip(&want).all(|(x, y)| x.to_bits() == y.to_bits()));
+                    assert!(j.y[n..].iter().all(|&x| x == -9.0));
+                    j.y.copy_from_slice(&want);
+                }
             }
             drop(jobs);
             if shapes.len() >= 64 {

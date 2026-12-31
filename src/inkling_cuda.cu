@@ -1096,22 +1096,26 @@ struct BlockF {
 // four-row path needs complete thread blocks.
 template <int NT, int ROWS = 2>
 __device__ __forceinline__ void packed_rows(const W& w, const float* x, float* y, u32 n_in, u32 n_out, u32 nt) {
-    __shared__ float4 tile[2][8][32];
+    constexpr int GROUPS = NT == 16 ? 2 : 1;
+    __shared__ float4 tile[2][8 * GROUPS][32];
     u32 lane = threadIdx.x & 31;
     u32 r = ROWS * (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5));
     if (r >= n_out) return;
     const u8* codes = w.q + (u64)r * (n_in / 2) + 2 * lane;
     const u8* scales = (const u8*)w.s + (u64)r * (n_in / 32) + (lane >> 3);
     float acc[NT][ROWS] = {};
-    // The four-row kernel (GB10) has exactly eight warps. Each
-    // stages one input token 128 columns at a time.
+    // The four-row kernel (GB10) has eight warps. Each stages
+    // one token per group, 128 columns at a time.
     auto stage = [&](u32 i) {
 #if __CUDA_ARCH__ == 1210
-        u32 warp = threadIdx.x >> 5;
-        if (warp < nt) {
-            const float* src = x + (u64)warp * n_in + (i * 128 + 4 * lane);
-            u32 sm = (u32)__cvta_generic_to_shared(&tile[i & 1][warp][lane]);
-            asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" :: "r"(sm), "l"(src) : "memory");
+#pragma unroll
+        for (int g = 0; g < GROUPS; g++) {
+            u32 t = (threadIdx.x >> 5) + 8 * g;
+            if (t < nt) {
+                const float* src = x + (u64)t * n_in + (i * 128 + 4 * lane);
+                u32 sm = (u32)__cvta_generic_to_shared(&tile[i & 1][t][lane]);
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" :: "r"(sm), "l"(src) : "memory");
+            }
         }
         asm volatile("cp.async.commit_group;" ::: "memory");
 #endif
@@ -1148,25 +1152,29 @@ __device__ __forceinline__ void packed_rows(const W& w, const float* x, float* y
         }
     }
     if constexpr (ROWS == 4) {
-        // Each lane finishes one (token, output row) in warp_sum's
-        // XOR order. At each stage, exchange the halves the partners
+        // One (token, row) per lane and group. In warp_sum's
+        // XOR order, exchange the halves the partners
         // need, then keep just the half selected by this lane's bit.
-        constexpr int N = NT * ROWS;
+        constexpr int N = NT * ROWS / GROUPS;
         static_assert(N == 16 || N == 32);
-        float z[N];
 #pragma unroll
-        for (int i = 0; i < N; i++) z[i] = acc[i / ROWS][i % ROWS];
+        for (int g = 0; g < GROUPS; g++) {
+            float z[N];
 #pragma unroll
-        for (int d = 16; d > 0; d >>= 1) {
+            for (int i = 0; i < N; i++) z[i] = acc[g * 8 + i / ROWS][i % ROWS];
 #pragma unroll
-            for (int i = 0; i < d; i++) {
-                float a = z[i], b = N > d ? z[i + d] : a;
-                float send = (lane & d) ? a : b;
-                float keep = (lane & d) ? b : a;
-                z[i] = keep + __shfl_xor_sync(0xffffffffu, send, d);
+            for (int d = 16; d > 0; d >>= 1) {
+#pragma unroll
+                for (int i = 0; i < d; i++) {
+                    float a = z[i], b = N > d ? z[i + d] : a;
+                    float send = (lane & d) ? a : b;
+                    float keep = (lane & d) ? b : a;
+                    z[i] = keep + __shfl_xor_sync(0xffffffffu, send, d);
+                }
             }
+            u32 t = g * 8 + lane / ROWS;
+            if (t < nt) y[t * n_out + r + lane % ROWS] = z[0];
         }
-        if (lane / ROWS < nt) y[(lane / ROWS) * n_out + r + lane % ROWS] = z[0];
         return;
     }
 #pragma unroll
@@ -4692,14 +4700,30 @@ struct PkJob {
 #define MVJ_BOUNDS __launch_bounds__(256, 3)
 // Only for complete blocks of 32 outputs and groups of 128 inputs.
 // The host keeps the two-row kernel for individual decode steps.
-extern "C" __global__ void MVJ_BOUNDS mvj4_201(const PkJob* jobs, u32 n_in, u32 n_out) {
+template <bool WIDE>
+__device__ __forceinline__ void packed_jobs(const PkJob* jobs, u32 n_in, u32 n_out) {
     PkJob j = jobs[blockIdx.y];
     __builtin_assume(__isGlobal(j.x));
     __builtin_assume(__isGlobal(j.y));
     W w = wglob(j.w);
+    if constexpr (WIDE) {
+        if (j.nt == 16) {
+            packed_rows<16, 4>(w, j.x, j.y, n_in, n_out, 16);
+            return;
+        }
+    }
     if (j.nt == 8) packed_rows<8, 4>(w, j.x, j.y, n_in, n_out, 8);
     else if (j.nt <= 4) packed_rows<4, 4>(w, j.x, j.y, n_in, n_out, (u32)j.nt);
     else packed_rows<8, 4>(w, j.x, j.y, n_in, n_out, (u32)j.nt);
+}
+extern "C" __global__ void MVJ_BOUNDS mvj4_201(const PkJob* jobs, u32 n_in, u32 n_out) {
+    packed_jobs<false>(jobs, n_in, n_out);
+}
+// For a batch with many complete groups of 16 tokens, allow two
+// blocks per SM so a thread can keep 64 accumulators. Keep the last
+// short group adjacent to each expert's full groups for reuse in L2.
+extern "C" __global__ void __launch_bounds__(256, 2) mvj4t16_201(const PkJob* jobs, u32 n_in, u32 n_out) {
+    packed_jobs<true>(jobs, n_in, n_out);
 }
 #else
 #define MVJ_BOUNDS __launch_bounds__(256)

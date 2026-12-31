@@ -603,3 +603,18 @@ took eight sessions from 188.3 / 190.3 to 192.0 / 191.9 tokens/s
 and 16 sessions from 231.2 / 233.6 to 237.3 / 236.3. All 714 tokens
 checked with the batch size changing from run to run matched solo
 logits.
+
+## Groups of 16 for packed MXFP4
+
+On GB10 a packed Mistral 5 expert can share one weight tile across
+16 tokens. Its last partial group stays beside the full groups in
+the same launch. Allowing 64 accumulators per thread costs occupancy,
+so the kernel runs on batches of at least 64 jobs where at least a
+third have 16 tokens. The earlier eight-token sweeps handle the rest.
+The host output limit of 256 KiB per job still applies.
+
+With the Nano command above, 16384 prompt tokens went from
+560.5 / 555.3 to 578.6 / 575.5 tokens/s in two rounds run in
+opposite orders. The hidden rows, logits and selected positions
+matched byte for byte at 4096 and 16384 tokens. All 3145728 logits
+of the 12 replayed steps matched in each run.

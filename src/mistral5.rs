@@ -743,7 +743,7 @@ fn packed_products(
         && let Some(be) = crate::gpu::active()
     {
         let _timer = prof::start(Cat::Matmul);
-        let max = be.matvec_rows_max().max(1);
+        let max = be.packed_rows_max(n_out, n_in).max(1);
         let mut rest = &mut y[..off[ps.len()] * n_out];
         let mut jobs = Vec::with_capacity(ps.len());
         for (j, p) in ps.iter().enumerate() {
