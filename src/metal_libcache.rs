@@ -263,19 +263,28 @@ fn only_macro_calls(code: &str) -> bool {
 
 /// `src` without its kernels: the definitions `kernel void name(...) { ... }` at the top
 /// level and the lines that only instantiate kernel macros go; the types, functions,
-/// templates, macros and pragmas stay, in their order. What a library of a weight format's
+/// templates, macros and top-level pragmas stay, in their order. What a library of a weight format's
 /// matvec kernels is compiled after: they need the templates of the decode source, not its
 /// 550 kernels (which were 2 s of each such library's 2.2 to 2.8 s).
 pub(crate) fn without_kernels(src: &str) -> String {
     let mut out = String::with_capacity(src.len());
-    let (mut depth, mut directive, mut skipping, mut body) = (0i32, false, false, false);
+    let (mut depth, mut skipping, mut body) = (0i32, false, false);
+    let mut directive = false;
+    let mut pragma = false;
     for line in src.lines() {
         let t = line.trim();
         if directive || t.starts_with('#') {
-            // (A preprocessor directive and the lines it continues on: kept as they are.)
+            // Directives can span lines. A pragma in a removed kernel belongs
+            // to that kernel. Hoisting it can change a later function's math
+            // or leave a loop hint where Metal expects a declaration.
+            if !directive {
+                pragma = t[1..].split_ascii_whitespace().next() == Some("pragma");
+            }
             directive = t.ends_with('\\');
-            out.push_str(line);
-            out.push('\n');
+            if !(skipping && pragma) {
+                out.push_str(line);
+                out.push('\n');
+            }
             continue;
         }
         let code = line.split("//").next().unwrap_or("");
@@ -563,6 +572,23 @@ fn cached(rt: &Rt, dir: Option<&Path>, src: &str, mode: Mode) -> Result<(Id, boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_kernel_local_pragma_does_not_escape_to_file_scope() {
+        let src = r#"#pragma clang fp reassociate(off)
+kernel void one(device float* x [[buffer(0)]]) {
+    #pragma clang fp contract(off)
+    # pragma unroll \
+        4
+    for (uint i = 0; i < 4; i++) x[i] *= x[i];
+}
+inline float twice(float x) { return x + x; }
+"#;
+        assert_eq!(
+            without_kernels(src),
+            "#pragma clang fp reassociate(off)\ninline float twice(float x) { return x + x; }\n"
+        );
+    }
 
     #[test]
     fn a_source_without_its_kernels_keeps_everything_else() {
