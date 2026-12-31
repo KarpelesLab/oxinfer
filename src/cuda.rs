@@ -1690,6 +1690,8 @@ struct GgKernels {
     pub(crate) mvq3st: *mut c_void,
     /// GB10's Q8_0 sweep in planes of two tokens per grid row.
     pub(crate) mvq3s2: *mut c_void,
+    /// GB10's four-token sweep for 8192 columns over three Q8_0 planes.
+    pub(crate) mvq3s4: *mut c_void,
     /// NVFP4 only (else null): `df4_x`, an NVFP4 MLP's quantized input (`Ew::Nvfp4Act`) as
     /// exact int16 integers and a power of two per 16, and the matvecs over such rows: `mvf4_K`,
     /// `mvf4p_K` (a grid row per token) and `mvf4t_K`, `mvf4pt_K` (up to [`MVQT`] tokens a sweep,
@@ -3165,6 +3167,7 @@ impl CudaBackend {
                     mvqst: q8.then(|| get(format!("mvqst_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
                     mvqs_short: gb10_q8("mvqs_short_8"),
                     mvq3s2: gb10_q8("mvq3s2_8"),
+                    mvq3s4: gb10_q8("mvq3s4_8"),
                     mvqpst: q8.then(|| get(format!("mvqpst_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
                     mvq3st: q8.then(|| get(format!("mvq3st_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
                     df4_x: get("df4_x".to_string()).unwrap_or(std::ptr::null_mut()),
@@ -13861,7 +13864,7 @@ mod tests {
         let ws: Vec<Wg> = cws.iter().map(|c| Wg::of(c).unwrap().1).collect();
         assert!(!k.dq8_p.is_null() && !k.mvqs.is_null() && !k.mvqst.is_null() && !k.mvq3s.is_null() && !k.mvq3st.is_null());
         assert!(!short || !k.mvqs_short.is_null());
-        assert!(!pairs || !k.mvq3s2.is_null());
+        assert!(!pairs || (!k.mvq3s2.is_null() && !k.mvq3s4.is_null()));
         if n_in == 2048 && k.mvqst_mma > 0 && k.mvqst_mma <= MVQT {
             assert!(!k.mvqsm.is_null() && !k.mvq3sm.is_null());
             assert_eq!(k.mvqst_pick(MVQT, 3, 2048, &ws).0, k.mvq3sm);
@@ -13913,6 +13916,8 @@ mod tests {
                     let pick = |three: bool| {
                         if sweep && !three && short {
                             (k.mvqs_short, 128 / (ni / 32), 128)
+                        } else if sweep && three && pairs && np == 3 && k.mvqt_rows == 1 {
+                            (k.mvq3s4, 2, 64)
                         } else if sweep && three && pairs {
                             (k.mvq3s2, rows * k.mvqt_rows, k.mv_threads)
                         } else if sweep {
@@ -13923,6 +13928,8 @@ mod tests {
                     };
                     let gy = if !sweep {
                         tt
+                    } else if three && pairs && np == 3 && k.mvqt_rows == 1 {
+                        nt.div_ceil(4)
                     } else if three && pairs {
                         nt.div_ceil(2)
                     } else {

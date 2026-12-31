@@ -690,3 +690,23 @@ prompts. The difference is smaller than the variation between controls.
 The hidden rows, selected positions and logits at 4096 and 16384
 tokens matched byte for byte, including all 3145728 logits of
 each 12-step replay.
+
+## Narrow Q8_0 projections in Qwen4
+
+Two projections of the hyper-connections have 8192 input columns
+and just 260 output rows between them. The earlier 33 blocks per
+grid row left some of GB10's 48 SMs idle. At up to eight sessions,
+each block now takes two output rows and up to four tokens. This
+gives 130 blocks per grid row, even for a single session.
+
+Nsight Systems measured 1760 launches per batch size in a 20-step
+corpus profile with two warmup steps. Mean kernel times went from
+17.2 to 15.0 μs at one session and 21.1 to 20.0 μs at eight. At
+16 sessions this would have raised the time from 41.2 to 43.7 μs,
+so larger batches keep the two-token sweep. Single-session generation
+went from 55.9 / 55.5 to 56.1 / 56.3 tokens/s in two rounds in opposite
+orders, each the median of five 128-token runs.
+
+The Qwen4 hidden rows, logits and greedy traces above matched.
+All 1040 tokens after 137-token corpus prompts and 290 tokens
+starting at position 2046 matched the solo logits.

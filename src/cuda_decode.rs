@@ -9034,6 +9034,8 @@ impl CudaPlan<'_> {
         let ([w0, w1, w2], [y0, y1, y2], [n0, n1, n2], [s0, s1, s2]) = (w, y, n, ys);
         if self.planes > 1 {
             let (np, (qs, ds), no_flag) = (self.planes, self.q8p, 0u64);
+            // Above eight tokens the two-token grid is faster.
+            let mixer = t <= super::MVQT && np == 3 && n_in == 8192 && !k.mvq3s4.is_null() && k.mvqt_rows == 1 && blocks_t <= super::sms();
             return (fresh
                 || be.launch(
                     k.dq8_p,
@@ -9041,16 +9043,18 @@ impl CudaPlan<'_> {
                     256,
                     &mut args![x, n_in, xs, xq, xd, no_flag, np, qs, ds],
                 ))
-                && if t > 1 && !k.mvq3st.is_null() && mvqt_on() {
+                && if (t > 1 || mixer) && !k.mvq3st.is_null() && mvqt_on() {
                     let step = k.mvqst_step(t, np, n_in, &w);
                     (0..t).step_by(step as usize).all(|j0| {
                         let nt = (t - j0).min(step);
                         let (xq, xd) = (xq + (j0 * n_in) as u64, xd + (j0 * (n_in / 32) * 8) as u64);
                         let at = |y: u64, s: u32| y + 4 * (j0 * s) as u64;
                         let (y0, y1, y2) = (at(y0, s0), at(y1, s1), at(y2, s2));
-                        // A sweep of two tokens per grid row if even all
-                        // the joined projections leave SMs idle on GB10.
-                        let (f3, gx, gy, th) = if !k.mvq3s2.is_null()
+                        // Use smaller blocks when even all the joined
+                        // projections leave SMs idle on GB10.
+                        let (f3, gx, gy, th) = if mixer {
+                            (k.mvq3s4, n.iter().map(|m| m.div_ceil(2)).sum(), nt.div_ceil(4), 64)
+                        } else if !k.mvq3s2.is_null()
                             && nt >= 3
                             && blocks_t <= super::sms()
                             && (2048..=8192).contains(&n_in)

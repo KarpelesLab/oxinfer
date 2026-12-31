@@ -4170,6 +4170,17 @@ extern "C" __global__ void __launch_bounds__(256)
     mvq3t_body<K_Q8_0, true, 2>(w0, w1, w2, xq + j * n_in, xd + j * (n_in / 32), y0 + j * ys0, y1 + j * ys1,
                                 n2 ? y2 + j * ys2 : y2, n_in, n0, n1, n2, ys0, ys1, ys2, min(2u, nt - 2 * blockIdx.y), np, qs, ds);
 }
+// The 8192 columns of Qwen4's stream mixer project to just 256 and
+// four rows. Give each block two rows and up to four tokens, keeping
+// enough blocks to cover the SMs even for a single token.
+extern "C" __global__ void __launch_bounds__(64)
+    mvq3s4_8(W w0, W w1, W w2, const u8* xq, const float2* xd, float* y0, float* y1, float* y2, u32 n_in, u32 n0, u32 n1, u32 n2,
+             u32 ys0, u32 ys1, u32 ys2, u32 np, u64 qs, u64 ds, u32 nt) {
+    // mvqt_body advances by one token per grid row. Add the other three.
+    u64 j = 3 * blockIdx.y;
+    mvq3t_body<K_Q8_0, true, 4>(w0, w1, w2, xq + j * n_in, xd + j * (n_in / 32), y0 + j * ys0, y1 + j * ys1,
+                                n2 ? y2 + j * ys2 : y2, 8192, n0, n1, n2, ys0, ys1, ys2, min(4u, nt - 4 * blockIdx.y), 3, qs, ds);
+}
 // Q8_0 over three int8 planes, 16 output rows and one or two groups of eight tokens.
 // Each MMA gives the exact integer dots of one block of 32 inputs. Do
 // the scaling, plane sums and reductions in mvqt_body's order, so every
