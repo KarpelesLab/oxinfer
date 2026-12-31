@@ -1080,11 +1080,11 @@ unsafe fn transpose_words([x0, x1, x2, x3]: [__m512i; 4]) -> [__m512i; 4] {
 }
 
 /// Use a single transposed copy per task. A single token usually
-/// costs less in the original order. NVFP4, IQ1 and IQ2 produce
-/// packed weight words directly, even for a single token.
+/// costs less in the original order. NVFP4 and the IQ1, IQ2 and IQ3
+/// grids produce packed weight words directly, even for a single token.
 #[inline(always)]
 unsafe fn with_inputs<const TC: usize>(kind: GgmlType, x: &Act, run: impl FnOnce(&[[__m512i; 4]])) {
-    if TC == 1 && kind != GgmlType::NVFP4 && grid_k(kind).is_none() {
+    if TC == 1 && !matches!(kind, GgmlType::NVFP4 | GgmlType::IQ3_XXS | GgmlType::IQ3_S) && grid_k(kind).is_none() {
         return run(&[]);
     }
     thread_local! {
@@ -1173,10 +1173,9 @@ fn b32_kind(kind: GgmlType) -> bool {
 }
 
 /// How many tokens share a VNNI weight decode in one group.
-/// The grid formats switch to [`rows_lanes`] after five tokens,
-/// Q2_K and [`rows_b32`] after seven. With packed VNNI words the
-/// other kernels are faster through all eight columns. Set
-/// `OXINFER_COLS` to compare the two paths.
+/// The grids, Q2_K and [`rows_b32`] switch to [`rows_lanes`] after
+/// seven tokens. The other kernels are faster through all eight
+/// columns. Set `OXINFER_COLS` to compare the two paths.
 pub(super) fn wide_cols(m: &GgufMatrix, t: usize) -> bool {
     use GgmlType::*;
     // The wide row kernels consume full 256-value groups. A shorter
@@ -1188,9 +1187,7 @@ pub(super) fn wide_cols(m: &GgufMatrix, t: usize) -> bool {
     static MAX: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let max = *MAX.get_or_init(|| std::env::var("OXINFER_COLS").ok().and_then(|v| v.parse().ok()));
     let grid = (matches!(kind, IQ3_XXS | IQ3_S) && iq3_on()) || (grid_k(kind).is_some() && grid_on());
-    let columns = if grid {
-        5
-    } else if kind == Q2_K || b32_kind(kind) {
+    let columns = if grid || kind == Q2_K || b32_kind(kind) {
         7
     } else {
         crate::kernels::COLS_MAX
@@ -1728,49 +1725,64 @@ fn iq3_on() -> bool {
     *ON.get_or_init(|| is_x86_feature_detected!("avx512vbmi") && std::env::var("OXINFER_IQ3").map_or(true, |v| v != "0"))
 }
 
-/// The IQ3_XXS grid (256 entries) or IQ3_S's (512) by byte: `[k][i]` is byte `k` of entry `i`.
-fn iq3_planes(s: bool) -> &'static [[u8; 512]; 4] {
-    static P: std::sync::OnceLock<[[[u8; 512]; 4]; 2]> = std::sync::OnceLock::new();
+/// Each IQ3 grid entry has four magnitudes from a set of eight.
+/// Encode the first pair in one byte and the second pair in another.
+fn iq3_planes(s: bool) -> &'static [[u8; 512]; 2] {
+    static P: std::sync::OnceLock<[[[u8; 512]; 2]; 2]> = std::sync::OnceLock::new();
     &P.get_or_init(|| {
         std::array::from_fn(|t| {
             let grid: &[u32] = if t == 1 { &IQ3S_GRID } else { &IQ3XXS_GRID };
-            std::array::from_fn(|k| std::array::from_fn(|i| grid.get(i).map_or(0, |e| (e >> (8 * k)) as u8)))
+            let mut planes = [[0u8; 512]; 2];
+            let shift = if t == 1 { 1 } else { 3 };
+            for (i, &entry) in grid.iter().enumerate() {
+                for (j, v) in entry.to_le_bytes().into_iter().enumerate() {
+                    let code = v >> shift;
+                    debug_assert_eq!(IQ3_VALUES[t][code as usize], v);
+                    planes[j / 2][i] |= code << (4 * (j % 2));
+                }
+            }
+            planes
         })
     })[s as usize]
 }
 
-/// The byte order [`iq3_block`] reads the indices in: byte p = 16L + 4m + e of the reordered
-/// indices is index 16m + 4L + e.
-#[inline(always)]
-unsafe fn iq3_order() -> __m512i {
-    const O: [u8; 64] = {
-        let mut o = [0u8; 64];
-        let mut p = 0;
-        while p < 64 {
-            o[p] = (16 * ((p / 4) % 4) + 4 * (p / 16) + p % 4) as u8;
-            p += 1;
-        }
-        o
-    };
-    _mm512_loadu_si512(O.as_ptr().cast())
-}
+const IQ3_VALUES: [[u8; 8]; 2] = [[4, 12, 20, 28, 36, 44, 52, 62], [1, 3, 5, 7, 9, 11, 13, 15]];
 
-/// The 256 weights of the IQ3_XXS (`xxs`) or IQ3_S super-block `b` plus `off`, 64 per register
-/// in order, and its scale per 32 (as `unpack`: the same f32 operations). The grid entries of its
-/// 64 indices are looked up by byte in registers (`vpermi2b` on each byte of the grid, 128
-/// entries per pair of registers, then the four bytes interleaved), the signs applied as a byte
-/// mask: `off + g` or `off - g`.
+/// Each 32-bit lane takes both code bytes of a single entry.
+/// Select consecutive entries to unpack or every fourth entry
+/// for the packed dot product (the same layout as [`transpose_words`]).
+const IQ3_ORDER: [[[u8; 64]; 4]; 2] = {
+    let mut order = [[[0u8; 64]; 4]; 2];
+    let mut j = 0;
+    while j < 4 {
+        let mut l = 0;
+        while l < 16 {
+            order[0][j][4 * l] = (16 * j + l) as u8;
+            order[0][j][4 * l + 1] = (16 * j + l + 64) as u8;
+            order[1][j][4 * l] = (4 * l + j) as u8;
+            order[1][j][4 * l + 1] = (4 * l + j + 64) as u8;
+            l += 1;
+        }
+        j += 1;
+    }
+    order
+};
+
+/// The 256 weights of the IQ3_XXS (`xxs`) or IQ3_S super-block `b`
+/// plus `off`, and the scales per 32. Negate by subtracting the biased
+/// magnitude from twice the offset, including when unpacking at zero.
 #[inline(always)]
-unsafe fn iq3_block(xxs: bool, b: &[u8], planes: &[[u8; 512]; 4], order: __m512i, off: __m512i) -> ([__m512i; 4], __m256) {
+unsafe fn iq3_block<const PACKED: bool>(xxs: bool, b: &[u8], planes: &[[u8; 512]; 2], off: __m512i) -> ([__m512i; 4], __m256) {
     let p = b.as_ptr();
     let d = _mm256_set1_ps(f16at(b, 0));
     // The scales per sub-block (as `unpack`: the same f32 operations) and the signs.
     let (sc, signs) = if xxs {
-        // `d * (0.5 + (aux >> 28)) * 0.5`; the signs of each 7-bit field `l` of `aux`:
+        // Fold the exact factor of 0.5 into the scale before multiplying
+        // by d. The signs of each 7-bit field `l` of `aux`:
         // `l` and its parity in bit 7 (`KSIGNS_IQ2XS`).
         let aux = _mm256_loadu_si256(p.add(66).cast());
         let k = _mm256_cvtepi32_ps(_mm256_srli_epi32::<28>(aux));
-        let sc = _mm256_mul_ps(_mm256_mul_ps(d, _mm256_add_ps(_mm256_set1_ps(0.5), k)), _mm256_set1_ps(0.5));
+        let sc = _mm256_mul_ps(d, _mm256_fmadd_ps(k, _mm256_set1_ps(0.5), _mm256_set1_ps(0.25)));
         let mut sg = [0u64; 4];
         _mm256_storeu_si256(sg.as_mut_ptr().cast(), ksigns8(aux));
         (sc, sg)
@@ -1781,53 +1793,50 @@ unsafe fn iq3_block(xxs: bool, b: &[u8], planes: &[[u8; 512]; 4], order: __m512i
             _mm256_srlv_epi32(w, _mm256_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28)),
             _mm256_set1_epi32(15),
         );
-        let k = _mm256_add_epi32(_mm256_add_epi32(nib, nib), _mm256_set1_epi32(1));
+        let k = _mm256_fmadd_ps(_mm256_cvtepi32_ps(nib), _mm256_set1_ps(2.0), _mm256_set1_ps(1.0));
         let mut sg = [0u64; 4];
         std::ptr::copy_nonoverlapping(p.add(74), sg.as_mut_ptr().cast::<u8>(), 32);
-        (_mm256_mul_ps(d, _mm256_cvtepi32_ps(k)), sg)
+        (_mm256_mul_ps(d, k), sg)
     };
-    // The 64 indices, reordered so that the byte interleave below puts the grid entries in
-    // order; for IQ3_S their bits 8 (bit k of sub-block i's `qh` byte for index 8i + k) as a
-    // byte mask in the same order.
-    let idx = _mm512_permutexvar_epi8(order, _mm512_loadu_si512(p.add(2).cast()));
-    let b8 = if xxs {
-        0
-    } else {
-        let h = _mm512_movm_epi8(p.add(66).cast::<u64>().read_unaligned());
-        _mm512_movepi8_mask(_mm512_permutexvar_epi8(order, h))
-    };
-    let b7 = _mm512_movepi8_mask(idx);
-    // Byte `k` of each entry (`planes[k]`, 128 entries per pair of registers). (No closures in
-    // this function: they would not have its callers' target features.)
-    let mut z = [_mm512_setzero_si512(); 4];
-    for (k, z) in z.iter_mut().enumerate() {
-        let mut t = [_mm512_setzero_si512(); 4];
-        for (q, t) in t.iter_mut().enumerate().take(if xxs { 2 } else { 4 }) {
-            let pl = planes[k].as_ptr().add(128 * q);
-            *t = _mm512_permutex2var_epi8(_mm512_loadu_si512(pl.cast()), idx, _mm512_loadu_si512(pl.add(64).cast()));
-        }
-        let lo = _mm512_mask_blend_epi8(b7, t[0], t[1]);
-        *z = if xxs {
-            lo
+    // The low seven bits of each index select an entry within
+    // a pair of registers. Bits 7 and 8 pick the pair.
+    let idx = _mm512_loadu_si512(p.add(2).cast());
+    let b8 = if xxs { 0 } else { p.add(66).cast::<u64>().read_unaligned() };
+    let hm = [_mm512_movepi8_mask(idx), b8, 0, 0];
+    let mut z = [_mm512_setzero_si512(); 2];
+    for j in 0..2 {
+        z[j] = if xxs {
+            grid_plane::<2>(planes[j].as_ptr(), idx, &hm)
         } else {
-            _mm512_mask_blend_epi8(b8, lo, _mm512_mask_blend_epi8(b7, t[2], t[3]))
+            grid_plane::<4>(planes[j].as_ptr(), idx, &hm)
         };
     }
-    // Lane L of `w[m]`: entries 16m + 4L.. + 4 (bytes 4 x 4 interleaved).
-    let (a0, a1) = (_mm512_unpacklo_epi8(z[0], z[1]), _mm512_unpackhi_epi8(z[0], z[1]));
-    let (c0, c1) = (_mm512_unpacklo_epi8(z[2], z[3]), _mm512_unpackhi_epi8(z[2], z[3]));
-    let g = [
-        _mm512_unpacklo_epi16(a0, c0),
-        _mm512_unpackhi_epi16(a0, c0),
-        _mm512_unpacklo_epi16(a1, c1),
-        _mm512_unpackhi_epi16(a1, c1),
-    ];
-    // `off + g` or `off - g`.
-    let mut w = g;
+    let magnitudes = IQ3_VALUES[usize::from(!xxs)];
+    let lut = _mm512_add_epi8(off, _mm512_set1_epi64(i64::from_le_bytes(magnitudes)));
+    let ctrl = _mm512_set1_epi64(0x2c28_2420_0c08_0400);
+    let neg = _mm512_castsi256_si512(_mm256_loadu_si256(signs.as_ptr().cast()));
+    let mut w = [_mm512_setzero_si512(); 4];
     for j in 0..4 {
-        w[j] = _mm512_mask_sub_epi8(_mm512_add_epi8(off, g[j]), signs[j], off, g[j]);
+        let sel = _mm512_loadu_si512(IQ3_ORDER[PACKED as usize][j].as_ptr().cast());
+        let fields = _mm512_multishift_epi64_epi8(ctrl, _mm512_permutex2var_epi8(z[0], sel, z[1]));
+        let t = _mm512_permutexvar_epi8(fields, lut);
+        let mask = if PACKED {
+            let sel = _mm512_loadu_si512(GRID_IDX.words[0][j / 2].as_ptr().cast());
+            word_signs(sel, neg, j)
+        } else {
+            signs[j]
+        };
+        w[j] = _mm512_mask_sub_epi8(t, mask, _mm512_add_epi8(off, off), t);
     }
     (w, sc)
+}
+
+/// Packed IQ2 and IQ3 words use the same sign layout. One byte
+/// supplies two words, the low nibble first and then the high nibble.
+#[inline(always)]
+unsafe fn word_signs(sel: __m512i, signs: __m512i, j: usize) -> u64 {
+    let sign = _mm512_permutexvar_epi8(sel, signs);
+    _mm512_test_epi8_mask(sign, _mm512_set1_epi32(0x0804_0201 << (4 * (j % 2))))
 }
 
 /// Keep about 16 KiB of contiguous rows ahead for the single-row kernels.
@@ -1870,7 +1879,7 @@ const PF_ROWS: usize = 4;
 
 /// IQ3_XXS and IQ3_S a super-block at a time ([`iq3_block`]), with an offset (64 for IQ3_XXS's
 /// magnitudes up to 62, 32 for IQ3_S's up to 15) so that `vpdpbusd` takes the weights unsigned
-/// ([`dot_16x16`]); the offset times each 16 activations' sum ([`Act::n32h`]) is then taken off
+/// ([`packed_dot`]); the offset times each 16 activations' sum ([`Act::n32h`]) is then taken off
 /// in integers. The floating-point products and sums are [`dot_row`]'s in its order.
 ///
 /// # Safety
@@ -1909,7 +1918,6 @@ unsafe fn rows_iq3_of<const TC: usize, const XXS: bool>(
     } else {
         (_mm512_set1_epi8(32), iq3_planes(true))
     };
-    let order = iq3_order();
     // One per token (fewer than four), for both rows of a pair. (Every row pair leaves them
     // empty: set up once.)
     let mut folds = [PairFolds::new(); TC];
@@ -1925,16 +1933,16 @@ unsafe fn rows_iq3_of<const TC: usize, const XXS: bool>(
         for sb in 0..nsb {
             prefetch_rows_ahead(m, r, rr, m.row(r).as_ptr().add(sb * ts), ts);
             // Both rows' weights first (one row left: its block twice).
-            let w0 = iq3_block(xxs, &m.row(r)[sb * ts..(sb + 1) * ts], planes, order, off);
-            let wb = [w0, iq3_block(xxs, &m.row(r + rr - 1)[sb * ts..(sb + 1) * ts], planes, order, off)];
+            let w0 = iq3_block::<true>(xxs, &m.row(r)[sb * ts..(sb + 1) * ts], planes, off);
+            let wb = [w0, iq3_block::<true>(xxs, &m.row(r + rr - 1)[sb * ts..(sb + 1) * ts], planes, off)];
             for (k, &(w, sc)) in wb.iter().enumerate().take(rr) {
                 let s = _mm512_permutexvar_ps(twice, _mm512_castps256_ps512(sc));
-                let w = weight_words::<TC>(w);
                 for (c, f) in folds.iter_mut().enumerate() {
                     let at = c * n + sb * QK_K;
                     let o = _mm512_loadu_si512(x.n32h.add(at / 16).cast());
                     let o = if xxs { _mm512_slli_epi32::<1>(o) } else { o };
-                    let sum = group_dot::<TC>(w, x, packed, at, o);
+                    // SAFETY: with_inputs packs all IQ3 blocks, even at TC=1.
+                    let sum = packed_dot(w, packed.get_unchecked(at / QK_K), o);
                     let xs = _mm512_permutexvar_ps(twice, _mm512_castps256_ps512(_mm256_loadu_ps(x.s.add(at / 32))));
                     let p = _mm512_mul_ps(_mm512_mul_ps(s, xs), _mm512_cvtepi32_ps(sum));
                     if TC >= 4 {
@@ -2414,12 +2422,7 @@ unsafe fn grid_vals<const K: u8, const PACKED: bool>(
                 let sel = _mm512_loadu_si512(GRID_IDX.words[h][j / 2].as_ptr().cast());
                 let ctrl = _mm512_set1_epi64(0x2624_2220_0604_0200);
                 let c = _mm512_multishift_epi64_epi8(ctrl, _mm512_permutexvar_epi8(sel, pl[j % 2]));
-                let mask = if K >= G_IQ1S {
-                    neg[j]
-                } else {
-                    let sign = _mm512_permutexvar_epi8(sel, signs);
-                    _mm512_test_epi8_mask(sign, _mm512_set1_epi32(0x0804_0201 << (4 * (j % 2))))
-                };
+                let mask = if K >= G_IQ1S { neg[j] } else { word_signs(sel, signs, j) };
                 (c, mask)
             } else {
                 // Lane l: entry 8j + l of block h, low then high code byte.
@@ -2547,9 +2550,8 @@ unsafe fn unpack_grid(kind: GgmlType, blocks: &[u8], q: *mut i8, s: *mut f32) {
             let xxs = kind == GgmlType::IQ3_XXS;
             let ts = kind.type_size();
             let planes = iq3_planes(!xxs);
-            let order = iq3_order();
             for (b, blk) in blocks.chunks_exact(ts).enumerate() {
-                let (w, sc) = iq3_block(xxs, blk, planes, order, _mm512_setzero_si512());
+                let (w, sc) = iq3_block::<false>(xxs, blk, planes, _mm512_setzero_si512());
                 for (j, w) in w.iter().enumerate() {
                     _mm512_storeu_si512(q.add(QK_K * b + 64 * j).cast(), *w);
                 }
@@ -3863,6 +3865,22 @@ mod tests {
             let ts = kind.type_size();
             let mut seed = 900 + kind.id() as u64;
             let mut raw = blocks(kind, &mut seed);
+            if matches!(kind, IQ3_XXS | IQ3_S) {
+                // Every IQ3 entry, including both halves of the IQ3_S
+                // grid and its separate high bits. Keep the random signs.
+                let mut all = random_blocks(kind, 8, &mut seed);
+                for (b, block) in all.chunks_exact_mut(ts).enumerate() {
+                    for j in 0..64 {
+                        let index = (64 * b + j) * 173 % 512;
+                        block[2 + j] = index as u8;
+                        if kind == IQ3_S {
+                            let high = &mut block[66 + j / 8];
+                            *high = (*high & !(1 << (j % 8))) | ((index >> 8) as u8) << (j % 8);
+                        }
+                    }
+                }
+                raw.extend_from_slice(&all);
+            }
             if kind == IQ1_M {
                 // Exercise every split in the compressed IQ1 high plane.
                 // An odd stride permutes all 2048 indices across lanes.

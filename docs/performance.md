@@ -8964,6 +8964,28 @@ twice and gave identical greedy output. All logits matched byte for
 byte on a 68-token prompt and six greedy steps, with prompt chunks of
 3, 8 and 64.
 
+#### IQ3 packed dot products on x86
+
+IQ3_XXS and IQ3_S have eight distinct magnitudes apiece. Two table
+lookups per grid entry supply the four codes, each in a nibble. A
+byte shuffle puts them in the order needed for the same packed sign
+and dot product operations as IQ2. The IQ1, IQ2 and IQ3 kernels now
+share the decoded weights across up to seven tokens. The eighth
+switches to the lane kernel.
+
+The same single-thread protocol as above gave these medians in
+nanoseconds per 256 weights per token, comparing the previous IQ3
+kernels to the packed ones.
+
+| Format | 1 token | 2 tokens | 3 tokens |
+|---|---:|---:|---:|
+| IQ3_XXS | 6.845 → 4.765 | 4.775 → 3.805 | 4.330 → 3.240 |
+| IQ3_S | 8.605 → 5.510 | 6.150 → 4.585 | 4.805 → 3.580 |
+
+```sh
+target/ci/examples/kernel_bench IQ3_XXS,IQ3_S 1 1024 2048 1,2,3,4,5,6,7,8
+```
+
 #### Inkling-2-Mini decoding on Metal (November 2026)
 
 The goal of this round was the 125 tok/s of decoding (and 1750 of prefill) reported for
