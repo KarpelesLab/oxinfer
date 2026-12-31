@@ -9,9 +9,11 @@
 //! 512 such groups, `output_positions` records the corresponding output index.
 //! Codewords and gaps both start at the most significant bit of a byte.
 
+use crate::pool::Pool;
 use anyhow::{Result, ensure};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::sync::{Mutex, OnceLock};
 
 /// Bytes assigned to one decoder thread.
 pub const BYTES_PER_THREAD: usize = 8;
@@ -209,33 +211,75 @@ fn set_gap(gaps: &mut [u8], group: usize, gap: usize) {
     }
 }
 
-/// Compress BF16 bit patterns into the five DFloat11 buffers. The upstream
-/// position index is 32-bit, so a stream can contain at most `u32::MAX` values.
-/// For very small or high-entropy inputs the result may exceed the raw size.
-pub fn encode(weights: &[u16]) -> Result<DFloat11> {
-    let count = u32::try_from(weights.len())?;
+fn histogram(weights: &[u16]) -> [u32; 256] {
     // Repeated exponents dominate trained weights. Rotate among four
     // histograms so their counter increments can execute independently.
     let mut bins = [[0u32; 256]; 4];
     for (i, &w) in weights.iter().enumerate() {
         bins[i & 3][usize::from((w >> 7) as u8)] += 1;
     }
-    let hist = std::array::from_fn(|i| bins.iter().map(|b| b[i]).sum::<u32>());
+    std::array::from_fn(|i| bins.iter().map(|b| b[i]).sum::<u32>())
+}
+
+/// Compress BF16 bit patterns into the five DFloat11 buffers. The upstream
+/// position index is 32-bit, so a stream can contain at most `u32::MAX` values.
+/// For very small or high-entropy inputs the result may exceed the raw size.
+pub fn encode(weights: &[u16]) -> Result<DFloat11> {
+    encode_inner(weights, None)
+}
+
+/// Compress a tensor on the supplied pool, with the same five buffers as
+/// [`encode`]. Small tensors and single-thread pools use the serial path.
+pub fn encode_parallel(weights: &[u16], pool: &Pool) -> Result<DFloat11> {
+    encode_inner(weights, Some(pool))
+}
+
+fn encode_inner(weights: &[u16], pool: Option<&Pool>) -> Result<DFloat11> {
+    let count = u32::try_from(weights.len())?;
+    // A split moves forward to a complete decoder block. Even at one
+    // bit per value, that moves fewer than half a chunk of input.
+    const MIN_CHUNK: usize = 2 * BYTES_PER_BLOCK * 8;
+    let pool = pool.filter(|p| p.threads() > 1 && weights.len() >= 2 * MIN_CHUNK);
+    let jobs = pool.map_or(1, |p| (p.threads() * 2).min(weights.len() / MIN_CHUNK));
+    let step = weights.len() / jobs;
+    let mut parts = Vec::new();
+    // A single codebook for the entire tensor keeps tie breaking and
+    // every codeword independent of the number of jobs.
+    let hist = if let Some(pool) = pool {
+        parts.resize_with(jobs, OnceLock::new);
+        pool.run(jobs, &|i| {
+            let end = if i + 1 == jobs { weights.len() } else { step * (i + 1) };
+            parts[i].set(histogram(&weights[step * i..end])).unwrap();
+        });
+        std::array::from_fn(|j| parts.iter().map(|p| p.get().unwrap()[j]).sum())
+    } else {
+        histogram(weights)
+    };
     let mut lens = lengths(&hist);
     let (codes, luts) = codebook(&lens).unwrap_or_else(|| {
         collapse(&mut lens);
         codebook(&lens).expect("one secondary page and a fourth-level escape fit")
     });
-    let nbits = hist.iter().zip(lens).map(|(&n, len)| u64::from(n) * u64::from(len)).sum::<u64>();
-    let nbits = usize::try_from(nbits)?;
+    let bit_count = |hist: &[u32; 256]| hist.iter().zip(lens).map(|(&n, len)| u64::from(n) * u64::from(len)).sum::<u64>();
+    let nbits = usize::try_from(bit_count(&hist))?;
     let nbytes = nbits.div_ceil(8);
-    let groups = nbits.div_ceil(GROUP_BITS);
     let blocks = nbytes.div_ceil(BYTES_PER_BLOCK);
-    let mut gaps = vec![0; blocks * GAP_BYTES];
-    let mut output_positions = vec![0; blocks + 1];
-    output_positions[blocks] = count;
-    let sign_mantissa = weights.iter().map(|&w| ((w >> 8) & 128 | (w & 127)) as u8).collect();
-    let mut encoded_exponent = Vec::with_capacity(nbytes);
+    let mut data = DFloat11 {
+        luts,
+        encoded_exponent: vec![0; nbytes],
+        sign_mantissa: vec![0; weights.len()],
+        output_positions: vec![0; blocks + 1],
+        gaps: vec![0; blocks * GAP_BYTES],
+    };
+    data.output_positions[blocks] = count;
+    let mut dst = Chunk {
+        start: 0,
+        carry: (0, 0),
+        exponents: &mut data.encoded_exponent,
+        sign: &mut data.sign_mantissa,
+        positions: &mut data.output_positions[..blocks],
+        gaps: &mut data.gaps,
+    };
     // Pair each left-aligned code (up to 32 bits) with its length in
     // the low six bits. One load fetches both.
     let mut words = [0u64; 256];
@@ -244,51 +288,119 @@ pub fn encode(weights: &[u16]) -> Result<DFloat11> {
             words[i] = (u64::from(codes[i]) << (64 - lens[i])) | u64::from(lens[i]);
         }
     }
-    let (mut buffer, mut total) = (0u64, 0usize);
-    // Two codes together fit a 64-bit group and cross at most one
-    // boundary. A missing member of the last pair has zero length.
-    for (i, pair) in weights.chunks(2).enumerate() {
-        let a = words[usize::from((pair[0] >> 7) as u8)];
-        let b = pair.get(1).map_or(0, |&w| words[usize::from((w >> 7) as u8)]);
-        let la = a as usize & 63;
-        let lb = b as usize & 63;
-        let code = (a & !63) | ((b & !63) >> la);
-        let used = total % GROUP_BITS;
-        buffer |= code >> used;
-        let end = total + la + lb;
-        if end / GROUP_BITS != total / GROUP_BITS {
-            encoded_exponent.extend_from_slice(&buffer.to_be_bytes());
-            // A shift of 64 leaves an empty buffer (two 32-bit codes).
-            buffer = code.checked_shl((GROUP_BITS - used) as u32).unwrap_or(0);
-            let group = end / GROUP_BITS;
-            if group < groups {
-                // A boundary exactly between the codes starts the next
-                // group at the second code, with zero bits to skip.
-                let (jump, next) = if total + la >= group * GROUP_BITS {
-                    (total + la, 2 * i + 1)
-                } else {
-                    (end, 2 * i + 2)
-                };
-                set_gap(&mut gaps, group, jump % GROUP_BITS);
-                if group.is_multiple_of(THREADS_PER_BLOCK) {
-                    output_positions[group / THREADS_PER_BLOCK] = next as u32;
+    if let Some(pool) = pool {
+        // A chunk's histogram locates its first bit in the complete stream.
+        // Advance to the next block boundary so the chunks can write their
+        // four output slices independently, carrying any split codeword.
+        let mut prefix = 0;
+        let mut block = 0;
+        let mut work = Vec::with_capacity(jobs);
+        for (i, part) in parts[..jobs - 1].iter().enumerate() {
+            prefix += bit_count(part.get().unwrap()) as usize;
+            let end_block = prefix.div_ceil(BYTES_PER_BLOCK * 8);
+            let target = end_block * BYTES_PER_BLOCK * 8;
+            let mut end = step * (i + 1);
+            let mut at = prefix;
+            let mut next = (0, 0);
+            while at < target {
+                let w = words[usize::from((weights[end] >> 7) as u8)];
+                let n = w as usize & 63;
+                if at + n > target {
+                    next = ((w & !63) << (target - at), at + n - target);
+                }
+                at += n;
+                end += 1;
+            }
+            work.push(Mutex::new(dst.take(end, end_block - block, next)));
+            block = end_block;
+        }
+        // Each lock belongs to one job, giving exclusive access to its
+        // own output slices without raw pointers or a second copy.
+        work.push(Mutex::new(dst));
+        pool.run(jobs, &|i| work[i].lock().unwrap().emit(weights, &words));
+    } else {
+        dst.emit(weights, &words);
+    }
+    Ok(data)
+}
+
+/// Disjoint ranges of the four outputs whose sizes vary with the tensor.
+struct Chunk<'a> {
+    /// First input index, and any leading bits of the preceding code
+    /// (left-aligned suffix and its length).
+    start: usize,
+    carry: (u64, usize),
+    exponents: &'a mut [u8],
+    sign: &'a mut [u8],
+    positions: &'a mut [u32],
+    gaps: &'a mut [u8],
+}
+
+impl<'a> Chunk<'a> {
+    /// Split off a prefix, leaving the remaining input and its restart.
+    fn take(&mut self, end: usize, blocks: usize, next: (u64, usize)) -> Self {
+        let count = end - self.start;
+        Self {
+            start: std::mem::replace(&mut self.start, end),
+            carry: std::mem::replace(&mut self.carry, next),
+            exponents: self.exponents.split_off_mut(..blocks * BYTES_PER_BLOCK).unwrap(),
+            sign: self.sign.split_off_mut(..count).unwrap(),
+            positions: self.positions.split_off_mut(..blocks).unwrap(),
+            gaps: self.gaps.split_off_mut(..blocks * GAP_BYTES).unwrap(),
+        }
+    }
+
+    fn emit(&mut self, weights: &[u16], words: &[u64; 256]) {
+        let start = self.start;
+        let weights = &weights[start..start + self.sign.len()];
+        let groups = self.exponents.len().div_ceil(BYTES_PER_THREAD);
+        if groups == 0 {
+            return;
+        }
+        for (s, &w) in self.sign.iter_mut().zip(weights) {
+            *s = ((w >> 8) & 128 | (w & 127)) as u8;
+        }
+        let (mut buffer, mut total) = self.carry;
+        self.positions[0] = start as u32;
+        set_gap(self.gaps, 0, total);
+        // Two codes together fit a 64-bit group and cross at most one
+        // boundary. A missing member of the last pair has zero length.
+        for (i, pair) in weights.chunks(2).enumerate() {
+            let a = words[usize::from((pair[0] >> 7) as u8)];
+            let b = pair.get(1).map_or(0, |&w| words[usize::from((w >> 7) as u8)]);
+            let la = a as usize & 63;
+            let lb = b as usize & 63;
+            let code = (a & !63) | ((b & !63) >> la);
+            let used = total % GROUP_BITS;
+            buffer |= code >> used;
+            let end = total + la + lb;
+            if end / GROUP_BITS != total / GROUP_BITS {
+                let pos = total / GROUP_BITS * BYTES_PER_THREAD;
+                self.exponents[pos..pos + BYTES_PER_THREAD].copy_from_slice(&buffer.to_be_bytes());
+                // A shift of 64 leaves an empty buffer (two 32-bit codes).
+                buffer = code.checked_shl((GROUP_BITS - used) as u32).unwrap_or(0);
+                let group = end / GROUP_BITS;
+                if group < groups {
+                    // A boundary exactly between the codes starts the next
+                    // group at the second code, with zero bits to skip.
+                    let (jump, next) = if total + la >= group * GROUP_BITS {
+                        (total + la, 2 * i + 1)
+                    } else {
+                        (end, 2 * i + 2)
+                    };
+                    set_gap(self.gaps, group, jump % GROUP_BITS);
+                    if group.is_multiple_of(THREADS_PER_BLOCK) {
+                        self.positions[group / THREADS_PER_BLOCK] = (start + next) as u32;
+                    }
                 }
             }
+            total = end;
         }
-        total = end;
+        // A nonfinal job may reach into the next block. Its initial bits
+        // are already carried by the next job.
+        let tail = &mut self.exponents[total / GROUP_BITS * BYTES_PER_THREAD..];
+        tail.copy_from_slice(&buffer.to_be_bytes()[..tail.len()]);
     }
-    if !total.is_multiple_of(GROUP_BITS) {
-        let n = (total % GROUP_BITS).div_ceil(8);
-        encoded_exponent.extend_from_slice(&buffer.to_be_bytes()[..n]);
-    }
-    debug_assert_eq!(encoded_exponent.len(), nbytes);
-    Ok(DFloat11 {
-        luts,
-        encoded_exponent,
-        sign_mantissa,
-        output_positions,
-        gaps,
-    })
 }
 
 #[inline]
@@ -531,6 +643,25 @@ mod tests {
         data.as_ref().decode_into(&mut out).unwrap();
         assert_eq!(out, words);
         data
+    }
+
+    #[test]
+    fn parallel_encoding_is_byte_identical() {
+        let pool = Pool::new(3);
+        // Two histogram chunks. The first split moves to bit 98304,
+        // inside a 28-bit escape whose 27 remaining bits start job two.
+        let mut split = vec![0; 2 * 65_537];
+        split[98_303] = 0xffff;
+        let expected = encode(&split).unwrap();
+        assert_eq!(gap(&expected.gaps, 3 * THREADS_PER_BLOCK), 27);
+        assert_eq!(encode_parallel(&split, &pool).unwrap(), expected);
+
+        // Exact boundaries, all BF16 patterns, uneven final chunks and
+        // the fallback for small tensors.
+        let words: Vec<_> = (0..=u16::MAX).cycle().take(7 * 65_536 + 31).collect();
+        for input in [&[][..], &words[..13], &vec![0; 2 * 65_536], &words] {
+            assert_eq!(encode_parallel(input, &pool).unwrap(), encode(input).unwrap());
+        }
     }
 
     #[test]
