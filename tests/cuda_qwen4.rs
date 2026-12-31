@@ -498,15 +498,17 @@ fn qwen4_gguf_multi_token_passes_and_rewinds() {
 /// see), then one-token steps again on the sessions the rows advanced; the base model and the
 /// looped one (its passes' own caches), bf16, Q8 and Q4 weights. The logits and the residual
 /// streams the MTP head reads are bit for bit the one-token steps', and the device took every
-/// batched step.
+/// batched step. On GB10 also move between 9, 16 and 17 sessions,
+/// using a single plan up through 16 and two groups above that.
 #[test]
 fn qwen4_batched_rows_match_one_token_steps() {
     let plat = oxinfer::platform::detect();
     let pref = oxinfer::platform::DevicePref::Gpu(oxinfer::platform::GpuKind::Cuda);
-    let Ok(Some(_)) = oxinfer::gpu::init(&plat, pref) else {
+    let Ok(Some(be)) = oxinfer::gpu::init(&plat, pref) else {
         eprintln!("no CUDA device: skipped");
         return;
     };
+    let wide = be.wide_qwen4_rows() && !oxinfer::batch::fast_for(16);
     let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
     let (g, a) = ("linear_attention", "full_attention");
     for (what, layers, looped) in [
@@ -526,7 +528,10 @@ fn qwen4_batched_rows_match_one_token_steps() {
             if looped {
                 m.attach_loop(&ck, &Default::default()).unwrap();
             }
-            let lens = [3usize, 6, 17, 37, 61, 130];
+            let mut lens = vec![3usize, 6, 17, 37, 61, 130];
+            if wide {
+                lens.extend(7..18);
+            }
             let mut alone = Vec::new();
             let mut toks: Vec<u32> = Vec::new();
             for (i, &n) in lens.iter().enumerate() {
@@ -546,12 +551,15 @@ fn qwen4_batched_rows_match_one_token_steps() {
                 // Three or four of the sessions a step, all six once, two once; then the same
                 // four, but for a step of two others and a step two of the four take alone.
                 let live: Vec<usize> = match step {
-                    5 => (0..lens.len()).collect(),
+                    5 => (0..6).collect(),
+                    6 if wide => (0..9).collect(),
+                    7 | 8 | 10 if wide => (0..16).collect(),
+                    11 if wide => (0..17).collect(),
                     9 => vec![1, 4],
                     13..=17 | 20 | 21 => vec![0, 2, 3, 5],
                     18 => vec![1, 4],
                     19 => vec![0, 3],
-                    _ => (0..lens.len()).filter(|j| (step * 5 + j * 3) % 7 < 4).collect(),
+                    _ => (0..6).filter(|j| (step * 5 + j * 3) % 7 < 4).collect(),
                 };
                 let ts: Vec<u32> = live.iter().map(|&j| toks[j]).collect();
                 let want: Vec<Vec<f32>> = live.iter().map(|&j| m.forward(&mut alone[j], &[toks[j]])).collect();
@@ -590,7 +598,7 @@ fn qwen4_batched_rows_match_one_token_steps() {
             }
             assert_eq!(
                 QwenModel::gpu_row_steps() - before,
-                rows_until as u64 - 1,
+                rows_until as u64 - 1 + u64::from(wide),
                 "{what} {quant:?}: batched steps the device took as rows"
             );
         }

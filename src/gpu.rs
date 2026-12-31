@@ -743,6 +743,11 @@ pub trait Backend: Send + Sync {
     fn fast_rows_from(&self) -> Option<usize> {
         None
     }
+    /// Prefer a Qwen4 verification plan of [`crate::qwen::MULTI_TOKENS`]
+    /// for more than eight independent rows of exact decoding.
+    fn wide_qwen4_rows(&self) -> bool {
+        false
+    }
     /// Compiles a decode graph as a prefill plan: steps of up to `tokens` tokens (at least; the
     /// plan may round up, see [`decode::DecodePlan::tokens`]) on batched kernels, the
     /// activations kept on the device for the whole step. Its results differ from one-token

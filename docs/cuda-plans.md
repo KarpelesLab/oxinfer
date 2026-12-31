@@ -187,7 +187,7 @@ The kernel test checks the raw outputs and final state bit for bit.
 
 ## Q8_0 tensor-core sweeps
 
-On GB10, one block can read 16 Q8_0 weight rows for up to eight
+The first GB10 kernel reads 16 Q8_0 weight rows for up to eight
 tokens. Each integer matrix multiply handles the 32 values of one
 quantization block. The kernel applies each scale separately and sums
 the three planes and the blocks in the same order as a one-token
@@ -562,3 +562,34 @@ the gain. At 2048 tokens two runs in opposite orders gave 2601 and
 The 7102 prompt hidden rows and three greedy traces above matched.
 Across batches of 2 through 9, 13 and 16 sessions the 730 tokens
 after 137-token corpus prompts also had identical logits to solo steps.
+
+## Qwen4 groups of 9 to 16 sessions
+
+On GB10, Qwen4 can run up to 16 exact decode rows in one verification
+plan. Two groups of eight use the same Q8_0 weights and scales in
+the tensor-core sweeps above. Larger batches split evenly. If the
+larger plan declines a group, the runner retries with groups of at
+most eight. Fast verification retains its earlier grouping.
+
+Qwen4-35B-A3B UD-Q4_K_M aggregate tokens/s in two rounds in opposite
+orders, 48 steps after the 137-token corpus prompts above.
+
+| Sessions | Groups up to 8 | Groups up to 16 |
+|---:|---:|---:|
+| 4 | 125.7 / 130.0 | 129.9 / 129.4 |
+| 8 | 184.8 / 189.1 | 190.2 / 190.0 |
+| 9 | 134.1 / 136.3 | 195.5 / 195.6 |
+| 12 | 163.6 / 165.0 | 213.6 / 213.5 |
+| 14 | 171.6 / 173.8 | 220.6 / 219.4 |
+| 16 | 186.8 / 188.6 | 235.6 / 234.6 |
+| 24 | 184.7 / 189.6 | 216.6 / 216.4 |
+| 32 | 185.4 / 190.5 | 239.7 / 238.3 |
+
+```sh
+OXINFER_ROWS_CORPUS=tools/bench/corpus.txt target/ci/examples/rows_bench "$MODEL" 48 4,8,9,12,14,16,24,32
+```
+
+Logits matched solo steps on 2580 corpus tokens at widths 2 through
+17, 19, 24, 31 and 32, and on 550 tokens starting at position 2046
+at widths 9, 13, 16 and 17. The prompt hidden rows and three greedy
+traces above matched again.

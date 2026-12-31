@@ -8953,9 +8953,9 @@ impl CudaPlan<'_> {
                     &mut args![x, n_in, xs, xq, xd, no_flag, np, qs, ds],
                 ))
                 && if t > 1 && !k.mvq3st.is_null() && mvqt_on() {
-                    // One sweep of the weights for up to `MVQT` tokens, as below.
-                    (0..t).step_by(super::MVQT as usize).all(|j0| {
-                        let nt = (t - j0).min(super::MVQT);
+                    let step = k.mvqst_step(t, np, n_in, &w);
+                    (0..t).step_by(step as usize).all(|j0| {
+                        let nt = (t - j0).min(step);
                         let (xq, xd) = (xq + (j0 * n_in) as u64, xd + (j0 * (n_in / 32) * 8) as u64);
                         let at = |y: u64, s: u32| y + 4 * (j0 * s) as u64;
                         let (y0, y1, y2) = (at(y0, s0), at(y1, s1), at(y2, s2));
@@ -9435,12 +9435,18 @@ impl CudaPlan<'_> {
         self.q8_y.set(in_y);
         self.q8_np.set(self.planes);
         if self.planes > 1 {
-            // The rows in planes: one sweep of the weights for up to `MVQT` tokens, or a grid
-            // row per token for a few rows over a prefill step's many (as below), the same bits.
+            // A sweep of the weights per group of tokens, or a grid row
+            // per token for a few outputs over a prefill step's many.
             let (np, (qs, ds), no_flag) = (self.planes, self.q8p, 0u64);
             let few = n_out <= PF_MV_MAX_OUT && t > 8 * super::MVQT;
             let sweep = t > 1 && !few && mvqt_on() && !k.mvqst.is_null() && !k.mvqpst.is_null();
-            let (step, gy) = if sweep { (super::MVQT, 1) } else { (t, t) };
+            let (step, gy) = if !sweep {
+                (t, t)
+            } else if w2.is_some() {
+                (super::MVQT, 1)
+            } else {
+                (k.mvqst_step(t, np, n_in, std::slice::from_ref(&w)), 1)
+            };
             let (fp, f1) = if sweep { (k.mvqpst, k.mvqst) } else { (k.mvqps, k.mvqs) };
             let rows_p = if sweep { rows * k.mvqt_rows } else { rows };
             return (fresh

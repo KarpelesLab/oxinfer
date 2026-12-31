@@ -177,25 +177,30 @@ impl QwenModel<'_> {
         }
         // With a device: its plan's rows, or one after the other where it has none. Without one
         // (`device=cpu`) the steps are the CPU kernels' whatever the GPU decoding switch says.
-        if self.gpu_decode_on() && crate::gpu::active().is_some() {
+        if self.gpu_decode_on()
+            && let Some(be) = crate::gpu::active()
+        {
+            // GB10 can read a Q8_0 projection once for 16 independent Qwen4 rows.
+            let wide = b > 8 && self.exp.is_some() && be.wide_qwen4_rows() && !crate::batch::fast_for(b);
+            let width = if wide { MULTI_TOKENS } else { 8 };
+            if b <= width
+                && let Some(l) = self.gpu_step_rows(sess, tokens)
+            {
+                GPU_ROW_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return l;
+            }
             if b > 8 {
-                // More rows than a plan's 8 (`max_batch` over 8, a caller's own batch): steps
-                // of at most 8 rows each, split evenly, in place of every session alone. (A
-                // row is its one-token step whatever rows it runs beside.)
-                let per = b.div_ceil(b.div_ceil(8));
+                // Split evenly. If the larger plan declined the rows, try
+                // the regular eight-row plan before individual sessions.
+                let limit = if b > width { width } else { 8 };
+                let per = b.div_ceil(b.div_ceil(limit));
                 return sess
                     .chunks_mut(per)
                     .zip(tokens.chunks(per))
                     .flat_map(|(s, t)| self.forward_batch(s, t))
                     .collect();
             }
-            return match self.gpu_step_rows(sess, tokens) {
-                Some(l) => {
-                    GPU_ROW_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    l
-                }
-                None => one_by_one(sess),
-            };
+            return one_by_one(sess);
         }
         let plain = sess.iter().all(|s| !s.iv.active() && s.capture.is_empty());
         if !plain {
@@ -262,7 +267,7 @@ impl QwenModel<'_> {
     /// `OXINFER_BATCH_TRACE=1` says why).
     fn gpu_step_rows(&self, sess: &mut [&mut QwenSession], tokens: &[u32]) -> Option<Vec<Vec<f32>>> {
         let b = tokens.len();
-        let why = if !(2..=8).contains(&b) {
+        let why = if !(2..=MULTI_TOKENS).contains(&b) || (b > 8 && self.exp.is_none()) {
             Some("more rows than a plan's")
         } else if self.stream.is_some() && (self.exp.is_some() || !streamed_rows()) {
             Some("streamed weights")
@@ -285,9 +290,10 @@ impl QwenModel<'_> {
         } else {
             None
         };
+        let fallback = if b > 8 { "in smaller groups" } else { "one after the other" };
         if let Some(why) = why {
             if crate::batch::trace() {
-                eprintln!("batch: {b} rows one after the other ({why})");
+                eprintln!("batch: {b} rows {fallback} ({why})");
             }
             return None;
         }
@@ -295,7 +301,7 @@ impl QwenModel<'_> {
         if let Some(ex) = &self.exp {
             let l = self.exp_gpu_step_rows(ex, sess, tokens, crate::batch::fast_for(b));
             if l.is_none() && crate::batch::trace() {
-                eprintln!("batch: the Qwen4 device plan did not take {b} rows: one after the other");
+                eprintln!("batch: the Qwen4 device plan did not take {b} rows: {fallback}");
             }
             return l;
         }

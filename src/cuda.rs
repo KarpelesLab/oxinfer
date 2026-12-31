@@ -1451,7 +1451,8 @@ struct CudaWeight {
     gg: Option<(GgKernels, u64, f32)>,
 }
 
-/// Most tokens of a launch of the multi-token int8 matvecs (`MVQT` in `inkling_cuda.cu`).
+/// Tokens per group of the multi-token int8 matvecs (`MVQT` in `inkling_cuda.cu`).
+/// Most sweeps run one group, GB10's Q8_0 in three planes can run two.
 pub(crate) const MVQT: u32 = 8;
 
 /// Rows a warp of the int8 sweeps over a step's tokens of ggml kernel id `id` (`mvqt_K`, `mvqpt_K`,
@@ -1656,6 +1657,9 @@ struct GgKernels {
     pub(crate) mvqsm_q8: bool,
     pub(crate) mvqsm: *mut c_void,
     pub(crate) mvq3sm: *mut c_void,
+    /// Q8_0 tensor-core sweeps over two groups of eight tokens.
+    mvqsm16: *mut c_void,
+    mvq3sm16: *mut c_void,
     /// `mvqt_K`, `mvqpt_K`, `mvq3t_K`: the three over up to [`MVQT`] tokens in one sweep of the
     /// weights (null with `mvq`).
     pub(crate) mvqt: *mut c_void,
@@ -1730,19 +1734,37 @@ struct GgKernels {
 }
 
 impl GgKernels {
+    /// A GB10 Q8_0 tile copies 32 blocks of each row in aligned pieces of 16 bytes.
+    fn q8_mma(&self, np: u32, n_in: u32, w: &[Wg]) -> bool {
+        self.mvqsm_q8 && np == 3 && (1024..=8192).contains(&n_in) && n_in.is_multiple_of(1024) && w.iter().all(|v| (v.q | v.rb) & 15 == 0)
+    }
+
+    /// Only the two-group Q8_0 kernels can take more than MVQT rows.
+    /// All other sweeps, including gate/up pairs, keep the original bound.
+    fn mvqst_step(&self, t: u32, np: u32, n_in: u32, w: &[Wg]) -> u32 {
+        let wide = if w.len() == 3 { self.mvq3sm16 } else { self.mvqsm16 };
+        if t > MVQT && !wide.is_null() && (1..=MVQT).contains(&self.mvqst_mma) && self.q8_mma(np, n_in, w) {
+            2 * MVQT
+        } else {
+            MVQT
+        }
+    }
+
     /// The sweep over rows in planes of `nt` tokens, of one matrix or of three (`mvqst_K` or
     /// `mvq3st_K`, or their tensor-core kernels), its rows a block and its threads.
     pub(crate) fn mvqst_pick(&self, nt: u32, np: u32, n_in: u32, w: &[Wg]) -> (*mut c_void, u32, u32) {
         let three = w.len() == 3;
+        if nt > MVQT {
+            debug_assert!(nt <= self.mvqst_step(nt, np, n_in, w));
+            return (if three { self.mvq3sm16 } else { self.mvqsm16 }, 16, 256);
+        }
         let m = if three { self.mvq3sm } else { self.mvqsm };
         if self.mvqst_mma > 0 && nt >= self.mvqst_mma && !m.is_null() {
             if !self.mvqsm_q8 {
                 // NVFP4. The kernel itself checks its operands' alignment.
                 return (m, mvqs_mma_rows(), 256);
             }
-            // GB10 Q8_0. Each tile copies 32 whole blocks per row
-            // into shared memory in aligned pieces of 16 bytes.
-            if np == 3 && (1024..=8192).contains(&n_in) && n_in.is_multiple_of(1024) && w.iter().all(|v| (v.q | v.rb) & 15 == 0) {
+            if self.q8_mma(np, n_in, w) {
                 return (m, 16, 256);
             }
         }
@@ -3116,6 +3138,8 @@ impl CudaBackend {
                     mvqt_rows: mvqt_rows(id),
                     mvqst_mma: mma,
                     mvqsm_q8: gb10,
+                    mvqsm16: gb10_q8("mvqsm16_8"),
+                    mvq3sm16: gb10_q8("mvq3sm16_8"),
                     mvqsm: (q8 && mma > 0)
                         .then(|| get(format!("mvqsm_{id}")))
                         .flatten()
@@ -6644,6 +6668,10 @@ impl Backend for CudaBackend {
 
     fn steps_bound_by_reads(&self) -> bool {
         integrated()
+    }
+
+    fn wide_qwen4_rows(&self) -> bool {
+        self.sm == (12, 1) && self.integrated
     }
 
     /// With the fast plans asked for (`multi_fast`, `OXINFER_CUDA_MULTI_FAST=1`), from two
@@ -13729,16 +13757,22 @@ mod tests {
             return;
         }
         assert!(be.bind());
-        for n_in in [256, 512, 2048, 8192] {
+        for n_in in [256, 512, 1024, 2048, 3072, 4096, 8192] {
             plane_sweeps(&be, crate::ggml::GgmlType::Q8_0, n_in);
         }
     }
 
     fn plane_sweeps(be: &CudaBackend, kind: crate::ggml::GgmlType, n_in: usize) {
         use crate::ggml::{GgmlType, GgufMatrix, random_blocks};
-        // A full sweep, then seven tokens on the Q8_0 and NVFP4
-        // tensor-core paths or three on the smaller sweeps.
-        let t = if matches!(n_in, 2048 | 6656) { 15usize } else { 11 };
+        // Both sizes of Q8_0 tile, including one extra token in the
+        // second half, a full tile and seven more tokens in a new tile.
+        let t = match (kind, n_in) {
+            (GgmlType::Q8_0, 1024) => 9,
+            (GgmlType::Q8_0, 3072) => 16,
+            (GgmlType::Q8_0, 4096) => 23,
+            (_, 2048 | 6656) => 15,
+            _ => 11,
+        };
         let ns = [100usize, 24, 40];
         let mut seed = 17;
         let mut x: Vec<f32> = (0..t * n_in).map(|_| rnd(&mut seed) * 3.0).collect();
@@ -13776,6 +13810,10 @@ mod tests {
             let mut offset = ws[0];
             offset.q += 8;
             assert_eq!(k.mvqst_pick(MVQT, 3, 2048, &[offset]).0, k.mvqst);
+            assert_eq!(k.mvqst_step(15, 3, 2048, &[offset]), MVQT);
+            assert_eq!(k.mvqst_step(16, 2, 2048, &ws), MVQT);
+            assert_eq!(k.mvqst_step(15, 3, 2048, &ws), 16);
+            assert_eq!(k.mvqst_step(16, 3, 2048, &ws[..1]), 16);
         }
         let ys = 128u32;
         let y0: Vec<f32> = (0..3 * t * ys as usize).map(|_| rnd(&mut seed)).collect();
@@ -13800,13 +13838,17 @@ mod tests {
                 &ds as *const _ as *mut c_void,
             ];
             assert!(be.launch(k.dq8_p, ((ni / 32).div_ceil(8), tt), 256, &mut a));
-            // A grid row per token (sweep false) or sweeps of up to `MVQT` tokens; `three`: the
+            // A grid row per token (sweep false) or sweeps of up to 8 or 16 tokens; `three`: the
             // three matrices in one launch (`mvq3s` / `mvq3st`), else the first alone.
             let run = |sweep: bool, three: bool, mode: u32| -> Vec<f32> {
                 assert!(be.htod(dy, &y0));
-                let step = if sweep { MVQT } else { tt };
+                let step = if sweep {
+                    k.mvqst_step(tt, np, ni, if three { &ws } else { &ws[..1] })
+                } else {
+                    tt
+                };
                 for j0 in (0..tt).step_by(step as usize) {
-                    let nt = if sweep { (tt - j0).min(MVQT) } else { 1 };
+                    let nt = if sweep { (tt - j0).min(step) } else { 1 };
                     let (xq, xd) = (xq + (j0 * ni) as u64, xd + (j0 * (ni / 32) * 8) as u64);
                     let y: Vec<u64> = (0..3).map(|i| dy + 4 * ((i * tt + j0) * ys) as u64).collect();
                     let pick = |three: bool| {
