@@ -80,9 +80,13 @@ for eligibility and workspace accounting. Omit the debug flag for timing.
 On an RTX 5080, 252 Qwen3-4B projections used 4,941,310,764 bytes in place
 of 7,266,631,680 bytes. The 512-token prompt plan and one-token decode plan
 each reserved 99,614,720 additional bytes, leaving 2.13 GB saved across
-these allocations. Logits were byte-identical for two prompts across both
+these allocations. First-token logits were byte-identical for two prompts across both
 checkpoint choices and both CUDA storage settings.
 
-The option trades time for memory. On a DGX Spark, warm single-session
+The option trades time for memory. With the original Qwen3-4B checkpoint
+on that RTX 5080, generation fell from 85.5 to 41.6 tokens/s (median of
+four runs, 280 input tokens, 96 generated tokens). The first prompt in
+a process also pays for encoding the projections before upload.
+On a DGX Spark, warm single-session
 Qwen3-0.6B generation went from 169 to 115 tokens/s and Qwen3.5-0.8B from
 134 to 91 tokens/s. Leave the option off when speed matters and BF16 fits.
