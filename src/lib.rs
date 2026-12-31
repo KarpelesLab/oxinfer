@@ -139,6 +139,7 @@ pub mod media;
 #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
 pub mod metal;
 pub mod minicpm;
+pub mod minicpmo_audio;
 pub mod minimax;
 pub mod minimax_h3;
 pub mod minimax_vision;

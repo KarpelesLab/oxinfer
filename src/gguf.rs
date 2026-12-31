@@ -2075,11 +2075,17 @@ pub fn hf_tensors_of(h: &Header, first: &Header) -> Vec<HfTensor> {
 /// Whether the tensors of `h` keep their own names ([`hf_tensors`]: diffusion transformers,
 /// `clip` files, drafts, T5 encoders), every one of them read under it.
 pub(crate) fn own_names(h: &Header) -> bool {
+    // MiniCPM-o ships a Whisper encoder and its audio projector together.
+    let minicpmo_audio = h.arch() == "whisper"
+        && h.get("audio_pool_step").is_some()
+        && h.get("d_model").is_some()
+        && h.tensors.iter().any(|t| t.name == "audio_projector.linear1.weight");
     let bare_diffusion = h.arch().is_empty()
         && h.tensors
             .iter()
             .any(|t| t.name.starts_with("model.diffusion_model.") || t.name == "img_in.weight");
     bare_diffusion
+        || minicpmo_audio
         || matches!(
             h.arch(),
             "flux"
