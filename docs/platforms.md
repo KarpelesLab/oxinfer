@@ -138,6 +138,33 @@ weights (`--stream`), bidirectional configurations, the vision / audio towers, a
 decode graph backend yet). Multi-token passes run on multi-token plans (speculative
 verification, bit-identical to one-token steps) and prefill plans (below).
 
+**Q6_K with several sessions on Metal.** On M3-class GPUs with
+verified fused multiply-add chains, large Q6_K projections can run
+on SIMD-group matrices. Each of the four eight-value groups in a
+chunk keeps its two independent four-term sums. The kernel applies
+the four sub-block scales in the same order as a one-token step.
+Gate/up pairs, small projections and steps of up to three tokens
+keep their vector kernels.
+
+On an M3 Ultra running Qwen3-8B `Q4_K_M`, these are median aggregate
+tokens/s over four runs per `ci` build in opposite orders.
+`rows_bench` took 48 timed steps after two warm-up steps, with
+137 tokens from different offsets in `tools/bench/corpus.txt` per
+session. A separate check from two through eight sessions compared
+280 logit vectors against independent sessions. The largest
+difference was zero.
+
+| Sessions | Before | Q6_K matrix products |
+|---:|---:|---:|
+| 1 | 110.9 | 109.9 |
+| 2 | 125.9 | 123.8 |
+| 3 | 159.9 | 159.3 |
+| 4 | 204.3 | 208.6 |
+| 5 | 231.9 | 261.3 |
+| 6 | 257.2 | 289.6 |
+| 7 | 285.8 | 330.1 |
+| 8 | 316.5 | 364.7 |
+
 Prefill passes of 32 tokens and more run whole on the GPU too, for every model with a decode
 graph (Llama 3, Qwen3, Qwen3.5 / 3.6 / 3.8 dense and MoE, Gemma 3 / 4 incl. 26B-A4B,
 Qwen3.8-Flash-Next): the graph without its LM head compiled as a prefill plan
@@ -1141,7 +1168,9 @@ Several step sizes can share a compiled kernel. The SIMD-group matrix
 kernels use one tile for one through eight tokens and two for nine
 through sixteen. The four-token sweeps read the actual count at run
 time. Sharing those kernels cut the number of kernels across the format
-libraries from 2,454 to 2,159 on the M3 Ultra.
+libraries from 2,454 to 2,159 on the M3 Ultra. The Q8_0
+hyper-connection read and Q6_K matrix kernels later added one and
+eighteen kernels respectively, bringing the count to 2,178.
 
 With Qwen4-35B-A3B GSQ-RCO IQ2_S on that Mac, loading with an empty
 kernel cache took 13.99 and 14.06 s, down from 15.59 and 15.72 s.

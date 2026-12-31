@@ -115,7 +115,7 @@ fn mvk_variant_with(fmt: MvFmt, n_out: usize, n_in: usize, ks: usize, tt: usize,
 
 /// Whether [`mma_chains`] found the device's f32 SIMD-group multiply-accumulate to be a chain of
 /// fused multiply-adds in k order (and its SIMD-group sum an xor butterfly): the exact matrix
-/// kernels of NVFP4, Q8_0, IQ4_XS, Q4_K and oxinfer Q4 ([`MvkKind::Mma`]) are taken only then, on M3-class
+/// kernels of NVFP4, Q8_0, IQ4_XS, Q4_K, Q6_K and oxinfer Q4 ([`MvkKind::Mma`]) are taken only then, on M3-class
 /// GPUs (measured there). `OXINFER_MVK_MMA=0`: never (see [`mma_fmt_on`]).
 pub(crate) fn mma_ok() -> bool {
     MMA_CHAINS.get() == Some(&true)
@@ -141,6 +141,10 @@ fn mma_fmt_on(fmt: MvFmt) -> bool {
 ///   at eight tokens: 8192 x 2048 99 / 43 us (two SIMD-groups on the matrices),
 ///   4096 x 2048 60 / 29, 2048 x 4096 69 / 30. Keep the vector kernels on
 ///   smaller projections, pairs and steps of up to three tokens.
+/// - Q6_K splits each quarter's eight products in half and applies its
+///   scale after the dot. 4096 x 12288 at 4 tokens 193 / 157 us, 151936 x 4096
+///   at 8 tokens 2947 / 1449. At 4096 x 4096 the crossover is later, 62 / 64
+///   at 6 and 75 / 64 at 7 tokens. Keep pairs and small matrices on vectors.
 /// - NVFP4: 3 for rows of more than 8192 values, else 4; gate / up pairs 3 (fewer tokens: the
 ///   packed codes, see [`mvk_variant`]). Muse Glimmer's shapes at 2 / 3 / 8 / 16 tokens, before
 ///   the packed codes: 6656 x 19968
@@ -188,6 +192,12 @@ fn mma_from(fmt: MvFmt, n_out: usize, n_in: usize, pair: bool) -> usize {
         },
         MvFmt::Gguf(GgmlType::IQ4_XS) => match (n_out, n_in, pair) {
             (4096.., 2048.., false) | (2048.., 4096.., false) => 4,
+            _ => usize::MAX,
+        },
+        MvFmt::Gguf(GgmlType::Q6_K) => match (n_out, n_in, pair) {
+            (2048.., 8192.., false) => 4,
+            (32768.., 2048.., false) => 5,
+            (2048.., 2048.., false) => 7,
             _ => usize::MAX,
         },
         MvFmt::Q4 if pair => 4,
@@ -561,7 +571,7 @@ pub(crate) enum MvkKind {
     /// into the mantissas of two halves of 1024, 1024 taken off, the exact values): fewer
     /// integer conversions at each use, the same products.
     PackedH = 4,
-    /// NVFP4, Q8_0, IQ4_XS, Q4_K and oxinfer Q4 on SIMD-group matrices, every row its one-token kernel's bits
+    /// NVFP4, Q8_0, IQ4_XS, Q4_K, Q6_K and oxinfer Q4 on SIMD-group matrices, every row its one-token kernel's bits
     /// (`mvk_mma` in the shader): 8 rows a threadgroup, the tokens 8 a tile, where an f32
     /// multiply-accumulate is a chain of fused multiply-adds ([`mma_chains`]).
     Mma = 5,
@@ -610,7 +620,7 @@ impl MvkKind {
             MvkKind::PackedH => fmt == MvFmt::Gguf(GgmlType::Q4_K),
             MvkKind::Mma => matches!(
                 fmt,
-                MvFmt::Q4 | MvFmt::Gguf(GgmlType::NVFP4 | GgmlType::Q4_K | GgmlType::Q8_0 | GgmlType::IQ4_XS)
+                MvFmt::Q4 | MvFmt::Gguf(GgmlType::NVFP4 | GgmlType::Q4_K | GgmlType::Q8_0 | GgmlType::IQ4_XS | GgmlType::Q6_K)
             ),
             _ => true,
         }
@@ -795,6 +805,7 @@ impl MvFmt {
         let mma = match self {
             MvFmt::Gguf(GgmlType::Q8_0) => Some("MVK_Q80M"),
             MvFmt::Gguf(GgmlType::Q4_K) => Some("MVK_Q4KM"),
+            MvFmt::Gguf(GgmlType::Q6_K) => Some("MVK_Q6KM"),
             MvFmt::Gguf(GgmlType::IQ4_XS) => Some("MVK_IQ4M"),
             MvFmt::Q4 => Some("MVK_Q4M"),
             _ => None,
@@ -14025,7 +14036,7 @@ mod tests {
         assert_ne!(matrix(8), matrix(16));
     }
 
-    /// The SIMD-group matrix kernels ([`MvkKind::Mma`]) of NVFP4, Q8_0, IQ4_XS, Q4_K and oxinfer Q4 (with no
+    /// The SIMD-group matrix kernels ([`MvkKind::Mma`]) of NVFP4, Q8_0, IQ4_XS, Q4_K, Q6_K and oxinfer Q4 (with no
     /// offsets, an offset per block of 32 and one per 256 values, the INT4 folder's) against the
     /// one-token kernel, bit for bit: every mode, 1 to 16 tokens, 1, 2 and 4 SIMD-groups a row
     /// (NVFP4: 4, its only one-token split), Muse Glimmer's row lengths and a last partial
@@ -14043,6 +14054,7 @@ mod tests {
         let fmts = [
             (MvFmt::Gguf(GgmlType::Q8_0), 0u32),
             (MvFmt::Gguf(GgmlType::Q4_K), 0),
+            (MvFmt::Gguf(GgmlType::Q6_K), 0),
             (MvFmt::Gguf(GgmlType::IQ4_XS), 0),
             (MvFmt::Q4, 0),
             (MvFmt::Q4, 1),
@@ -14053,9 +14065,12 @@ mod tests {
         const T: usize = 16;
         let mut checked = 0usize;
         for &(fmt, gk) in &fmts {
-            // An odd number of NVFP4 blocks ends with a partial batch
-            // of lanes, two chunks in the last block.
-            let tail = (fmt == MvFmt::Gguf(GgmlType::NVFP4)).then_some((33, 2112));
+            // Odd numbers of blocks end in a partial group of lanes.
+            let tail = match fmt {
+                MvFmt::Gguf(GgmlType::NVFP4) => Some((33, 2112)),
+                MvFmt::Gguf(GgmlType::Q6_K) => Some((33, 2304)),
+                _ => None,
+            };
             for (n_out, n_in) in shapes.into_iter().chain(tail) {
                 let (d1, s1, _) = matrix(fmt, n_out, n_in, &mut seed);
                 let (d2, s2, _) = matrix(fmt, n_out, n_in, &mut seed);
