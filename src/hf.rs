@@ -2182,6 +2182,20 @@ fn repo_files(repo: &str, list: &Listing, meta: &mut Meta, dir: Option<&Path>) -
         .find(|n| list.contains_key(*n) && (n.starts_with("model") || list.contains_key("config.json") || native));
     if list.contains_key("model.safetensors") {
         files.push("model.safetensors".into());
+        // Upstream DFloat11 leaves norms and other uncompressed weights in
+        // model.safetensors and ships the compressed layers separately.
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        if list.contains_key("model_layers_0.safetensors") && list.contains_key("config.json") {
+            let cfg: serde_json::Value = serde_json::from_slice(&meta("config.json")?)?;
+            if cfg["dfloat11_config"].is_object() {
+                files.extend(
+                    names
+                        .iter()
+                        .filter(|n| crate::safetensors::dfloat::sidecar(n))
+                        .map(|n| n.to_string()),
+                );
+            }
+        }
     } else if let Some(index) = index {
         let idx: serde_json::Value = serde_json::from_slice(&meta(index)?)?;
         let mut shards: Vec<String> = idx["weight_map"]
@@ -2819,6 +2833,47 @@ mod tests {
     /// The files a fetch takes from a listing of `names` (no small file is read).
     fn files_of(names: &[&str]) -> Result<Vec<String>> {
         repo_files("org/name", &listing_of(names), &mut |n| bail!("{n}: not to be read"), None)
+    }
+
+    #[test]
+    fn dfloat11_downloads_compressed_groups_beside_native_weights() -> Result<()> {
+        let listing = listing_of(&[
+            "config.json",
+            "model.safetensors",
+            "model_layers_0.safetensors",
+            "model_layers_11.safetensors",
+            "model_embed_tokens.safetensors",
+            "lm_head.safetensors",
+            "model_layers_bad.safetensors",
+            "nested/model_layers_0.safetensors",
+            "draft.safetensors",
+        ]);
+        for df11 in [false, true] {
+            let got = repo_files(
+                "org/name",
+                &listing,
+                &mut |name| {
+                    assert_eq!(name, "config.json");
+                    Ok(if df11 {
+                        br#"{"dfloat11_config":{}}"#.to_vec()
+                    } else {
+                        b"{}".to_vec()
+                    })
+                },
+                None,
+            )?;
+            let mut expected = vec!["config.json", "model.safetensors"];
+            if df11 {
+                expected.extend([
+                    "lm_head.safetensors",
+                    "model_embed_tokens.safetensors",
+                    "model_layers_0.safetensors",
+                    "model_layers_11.safetensors",
+                ]);
+            }
+            assert_eq!(got, expected);
+        }
+        Ok(())
     }
 
     #[test]

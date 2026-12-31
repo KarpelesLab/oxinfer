@@ -539,6 +539,11 @@ pub const CATALOG: &[Model] = &[
     Model::new("ibm-granite/granite-4.2-3b-GGUF:Q4_K_M", Kind::Chat, 3.7, 2.2, AGENT)
         .fixed(Format::GgufQ4K, "GGUF Q4_K_M")
         .speed(2.10, 40),
+    Model::new("DFloat11/Qwen3-4B-DF11", Kind::Chat, 4.0, 5.74, AGENT)
+        .family("Qwen3-4B")
+        .memory(8.05)
+        .speed(8.04,36)
+        .note("Lossless DFloat11. Loading restores BF16 in host memory. Use --quant bf16 to keep it and OXINFER_CUDA_DFLOAT11=1 for compressed CUDA projections."),
     Model::new("mlx-community/Qwen3-4B-4bit", Kind::Chat, 4.0, 2.4, AGENT)
         .fixed(Format::Q4, "MLX 4-bit")
         .speed(2.39, 36),

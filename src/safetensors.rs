@@ -1,5 +1,8 @@
 //! Minimal zero-copy safetensors reader (single file or sharded directory).
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub mod dfloat;
+
 use crate::pool;
 use crate::quant::PageVec;
 use crate::quant::{Q4Matrix, QBuf, QKind, QMatrix};
@@ -1422,10 +1425,15 @@ impl ModelFiles {
                 bail!("no model.safetensors, index or pytorch_model.bin found in {}", dir.display());
             }
         }
-        let mut shards = Vec::with_capacity(files.len());
-        for p in &files {
-            shards.push(SafeTensors::open(p, in_memory)?);
-        }
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        let decoded = dfloat::open(dir)?;
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        let decoded = None;
+        let shards = if let Some(shards) = decoded {
+            shards
+        } else {
+            files.iter().map(|p| SafeTensors::open(p, in_memory)).collect::<Result<Vec<_>>>()?
+        };
         let native_mistral5 = crate::mistral5::is_native(&shards);
         let mut index = HashMap::with_capacity(shards.iter().map(|s| s.tensors.len()).sum());
         // Native Mistral 5 gets indexed as part of renaming below. Only

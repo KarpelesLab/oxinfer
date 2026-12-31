@@ -178,6 +178,7 @@ optional.
 | [Audio8 TTS](docs/audio8-tts.md) | text to speech at 44.1 kHz in 23 languages, cloning from a clip and its transcript, its codec |
 | [Haru-4B](docs/haru.md) | full-duplex speech to speech at 24 kHz: a recording of the user in, what the model says meanwhile out |
 | [Depth Pro 2](docs/depth.md) | metric depth of a photo or a video at full resolution, focal length estimation (`oxinfer depth`) |
+| [GroovaMusic](docs/groovamusic.md) | local music research with the separately installed Producer runtime |
 | [Voice Isolator](docs/voice-isolation.md) | 48 kHz voice isolation (denoising), offline and as a live stream with 63 ms latency (`oxinfer isolate`) |
 | [Demucs](docs/demucs.md) | music source separation at 44.1 kHz: drums, bass, vocals and the rest of a song (guitar and piano too) with Hybrid Transformer Demucs (`oxinfer separate`) |
 | [OCRia-nano-1](docs/ocr-nano.md) | OCR of images on the CPU or the GPU (Metal) with LiteParse's 4M-parameter ONNX models (line detector, script router, Latin / CJK / right-to-left / world recognizers) on oxinfer's own ONNX interpreter, and LayoutNet with LiteParse's projection and table decoder: layout blocks, tables and Markdown (`oxinfer ocr`, `/v1/ocr`) |
@@ -187,6 +188,7 @@ optional.
 
 | | |
 |---|---|
+| [DFloat11](docs/dfloat11.md) | lossless BF16 checkpoints and optional CUDA weight compression |
 | [Performance](docs/performance.md) | measurements, GPU decoding, comparison with llama.cpp, quantization |
 | [Extra tests](docs/extra-tests.md) | local checkpoints, generated media, CUDA rollback and the ignored test inventory |
 | [Speculative decoding](docs/speculative-decoding.md) | drafters, MTP, multi-token passes, prompt lookup |

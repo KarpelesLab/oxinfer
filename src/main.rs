@@ -54,6 +54,8 @@ mod haru_cli;
 mod heretic_cli;
 mod hunyuan_world_cli;
 // SIGHUP restarts `serve` / `web` into the executable on disk.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+mod dfloat11_cli;
 #[cfg(all(feature = "server", any(unix, target_os = "fullrust")))]
 mod hup;
 mod intervene_cli;
@@ -375,6 +377,7 @@ fn usage() -> ! {
          options:\n\
          \x20 --prompt TEXT        single prompt (default: read from stdin)\n\
          \x20 --joi-cache DIR       build Tencent's local Qwen layer cache under JOI_MODEL_ROOT (hf feature)\n\
+         \x20 dfloat11 --help      Pack, verify or unpack lossless BF16 checkpoints\n\
          \x20 music --help         GroovaMusic Producer with its local CUDA research runtime\n\
          \x20 --joi-port PORT       tencent/Joi-C1-Avatar via Tencent's local service (server feature)\n\
          \x20                       --init-image PORTRAIT [--audio SPEECH | --seconds S] [-p MOTION] -o FILE.mp4\n\
@@ -2214,6 +2217,11 @@ fn cli() -> Result<()> {
     if std::env::args().nth(1).as_deref() == Some("depth") {
         let rest: Vec<String> = std::env::args().skip(2).filter(|a| !is_global_flag(a)).collect();
         return depth_pro_cli::run(&rest);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    if std::env::args().nth(1).as_deref() == Some("dfloat11") {
+        let rest: Vec<String> = std::env::args().skip(2).filter(|a| !is_global_flag(a)).collect();
+        return dfloat11_cli::run(&rest);
     }
     if std::env::args().nth(1).as_deref() == Some("music") {
         let rest: Vec<String> = std::env::args().skip(2).filter(|a| !is_global_flag(a)).collect();
