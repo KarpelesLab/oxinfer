@@ -18,7 +18,7 @@ use super::*;
 use purecrypto::hash::{Digest, Md5, Sha1, Sha256};
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
 /// The record of the verified files of a repository's cache folder: a JSON object,
@@ -288,7 +288,8 @@ pub(super) enum Check {
 
 /// huggingface.co's listings asked for their sums, by endpoint and repository, with the time
 /// each was asked at; None: it gave none.
-type HubLists = Vec<(String, Instant, Option<Arc<Listing>>)>;
+type HubList = OnceLock<(Instant, Option<Arc<Listing>>)>;
+type HubLists = Vec<(String, Arc<HubList>)>;
 static HUB_LISTS: Mutex<HubLists> = Mutex::new(Vec::new());
 
 /// huggingface.co's listing of `repo`, for the sums of files that come from the mirror: asked
@@ -301,24 +302,33 @@ fn hub_listing(cfg: &net::Cfg, repo: &str) -> Option<Arc<Listing>> {
         return None;
     }
     let key = format!("{} {repo}", cfg.hf);
-    let mut lists = HUB_LISTS.lock().unwrap_or_else(|e| e.into_inner());
-    lists.retain(|(_, at, _)| at.elapsed() < cfg.down_for);
-    if let Some((_, _, l)) = lists.iter().find(|(k, _, _)| *k == key) {
-        return l.clone();
-    }
-    // (The lock is held while it is asked: two loads of one repository ask once.)
-    let l = match list_hf(cfg, repo, cfg.check) {
-        Ok(l) => Some(Arc::new(l)),
-        Err(e) => {
-            eprintln!(
-                "note: {} gave no hashes for {repo} ({e:#}); its files from the mirror are checked by size only",
-                cfg.hf
-            );
-            None
+    // Share the in-flight lookup for this repository. Neither a cached hit
+    // nor a different repository waits for another repository's network I/O.
+    let cell = {
+        let mut lists = HUB_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+        lists.retain(|(_, c)| c.get().is_none_or(|(at, _)| at.elapsed() < cfg.down_for));
+        if let Some((_, c)) = lists.iter().find(|(k, _)| *k == key) {
+            c.clone()
+        } else {
+            let c = Arc::new(OnceLock::new());
+            lists.push((key, c.clone()));
+            c
         }
     };
-    lists.push((key, Instant::now(), l.clone()));
-    l
+    let (_, listing) = cell.get_or_init(|| {
+        let l = match list_hf(cfg, repo, cfg.check) {
+            Ok(l) => Some(Arc::new(l)),
+            Err(e) => {
+                eprintln!(
+                    "note: {} gave no hashes for {repo} ({e:#}); its files from the mirror are checked by size only",
+                    cfg.hf
+                );
+                None
+            }
+        };
+        (Instant::now(), l)
+    });
+    listing.clone()
 }
 
 /// What file `name` of `repo`, of `size` bytes and from `src`, is checked against: the sum its

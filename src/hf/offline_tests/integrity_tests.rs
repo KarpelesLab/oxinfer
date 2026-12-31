@@ -174,6 +174,41 @@ fn mirror_listing(config: &[u8], weights: usize, url: &str) -> Vec<u8> {
     .into_bytes()
 }
 
+#[test]
+fn independent_repositories_do_not_queue_behind_a_slow_hub_listing() {
+    use std::sync::{Mutex, mpsc};
+    let (announced, started) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    let (hf, hits) = serve(move |head, s| {
+        if path_of(head).starts_with("/api/models/org/slow?") {
+            announced.send(()).unwrap();
+            let _ = wait.lock().unwrap().recv_timeout(STALL);
+        }
+        reply(s, "200 OK", "", &hub_listing(b"{}", b"weights"));
+    });
+    let mut c = cfg(hf, hf, Hub::Auto);
+    c.check = STALL;
+    let check = |repo| {
+        integrity::check_of(&c, repo, "config.json", None, &Source::Inline(b"{}".to_vec()))
+            .0
+            .is_some()
+    };
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| check("org/slow"));
+        started.recv_timeout(SOON).unwrap();
+        let second = scope.spawn(|| check("org/slow"));
+        let (ready, done) = mpsc::channel();
+        scope.spawn(move || ready.send(check("org/fast")).unwrap());
+        let fast = done.recv_timeout(SOON);
+        release.send(()).unwrap();
+        assert!(fast.unwrap());
+        assert!(first.join().unwrap() && second.join().unwrap());
+        assert!(check("org/fast"));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    });
+}
+
 /// The mirror lists no sums: its files are checked against huggingface.co's listing of the
 /// repository, asked once. A file the mirror has in another state than huggingface.co lists is
 /// fetched from huggingface.co instead; pinned to the mirror, huggingface.co is not asked.
@@ -219,7 +254,13 @@ fn files_of_the_mirror_are_checked_against_the_hub() {
         });
         let repo = format!("org/mirrored-{stale}");
         let (root, dir) = cache(&format!("mirrored-{stale}"), &repo);
-        net::with_cfg(cfg(hf, mirror, Hub::Auto), || {
+        // Both mock servers answer. This checks the returned contents,
+        // independent of how promptly a busy scheduler runs the handlers.
+        let mut online = cfg(hf, mirror, Hub::Auto);
+        online.check = SOON;
+        online.meta = SOON;
+        online.stall = SOON;
+        net::with_cfg(online, || {
             assert_eq!(resolve(&repo, Some(&root)).unwrap(), dir);
             assert_eq!(std::fs::read(dir.join("config.json")).unwrap(), config);
             assert!(std::fs::read(dir.join("model.safetensors")).unwrap() == *body);
