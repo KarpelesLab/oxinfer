@@ -702,6 +702,15 @@ The eight-session figures count only batched launches.
 | 1 | 510 | 68.45 / 68.88 | 10.03 / 7.89 |
 | 8 | 500 | 77.77 / 77.72 | 25.26 / 25.55 |
 
+End-to-end aggregate tokens/s without the profiler, after warming
+both builds. The two rounds again ran in opposite orders.
+
+| Prompt tokens | Sessions | Timed steps | Original | Eight lanes per key |
+|---:|---:|---:|---:|---:|
+| 4,097 | 1 | 96 | 55.0 / 55.0 | 56.9 / 56.9 |
+| 4,097 | 8 | 96 | 205.4 / 205.2 | 207.6 / 208.2 |
+| 16,385 | 1 | 128 | 54.4 / 54.4 | 56.3 / 56.2 |
+
 The three entry points matched the generic kernel on every score,
 including partial rotary embeddings and the untouched padding. Solo
 and batched logits agreed on all 472 tokens at widths 2, 8, 17 and
@@ -713,6 +722,46 @@ and forced steps in the shorter tests.
 ROWS_CHECK=1 OXINFER_ROWS_CTX=2046 target/ci/examples/rows_bench "$MODEL" 6 2,8,17,32
 OXINFER_ROWS_CTX=4097 target/ci/examples/rows_bench "$MODEL" 96 1,8
 OXINFER_ROWS_CTX=16385 target/ci/examples/rows_bench "$MODEL" 128 1
+```
+
+## MiniCPM5 routed experts on GB10
+
+MiniCPM5-15B-A2.5B Q4_K_M routes each token to 16 experts with
+2,048 inputs and 512 intermediate values each. Starting at four
+sessions, the Q4_K gate and up projections visit 16 outputs at a
+time across sessions before moving to the next 16. Sessions that
+share an expert can reuse its weights in cache. The Q4_K and Q6_K
+down projections use two slots per warp and interleave 128 output
+rows across sessions starting at five sessions. Each token still
+adds all 16 slots in order.
+
+Aggregate tokens/s over 72 timed steps after 137-token corpus prompts.
+Both builds warmed up first. The two rounds ran in opposite orders.
+The 16-session comparison uses two groups of eight in both builds.
+
+| Sessions | Original | Tiled experts |
+|---:|---:|---:|
+| 1 | 118.5 / 120.3 | 122.0 / 122.2 |
+| 2 | 166.5 / 166.7 | 169.9 / 169.7 |
+| 3 | 199.8 / 200.0 | 203.9 / 203.8 |
+| 4 | 212.9 / 220.9 | 238.9 / 238.4 |
+| 5 | 232.5 / 236.6 | 270.4 / 270.3 |
+| 6 | 244.6 / 248.1 | 290.5 / 290.4 |
+| 7 | 255.2 / 258.3 | 310.8 / 308.6 |
+| 8 | 265.7 / 266.4 | 339.6 / 338.9 |
+| 16 | 258.0 / 263.1 | 336.4 / 336.1 |
+
+The CUDA tests compare both down formats against the general kernel
+with and without addition. Gate/up comparisons include raw projections
+for LoRA. Hidden rows, chunk logits and forced and greedy steps
+matched the original build. Solo and batched logits matched on
+3,094 tokens starting at position 137 and 530 starting at position
+512.
+
+```sh
+ROWS_CHECK=1 OXINFER_ROWS_CORPUS=tools/bench/corpus.txt target/ci/examples/rows_bench "$MODEL" 12 2,3,4,5,6,7,8,9,11,13,16,17,24,31,32,33
+ROWS_CHECK=1 OXINFER_ROWS_CTX=512 target/ci/examples/rows_bench "$MODEL" 8 3,4,6,7,8,9,16
+OXINFER_ROWS_CORPUS=tools/bench/corpus.txt target/ci/examples/rows_bench "$MODEL" 72 1,2,3,4,5,6,7,8,16
 ```
 
 ## Groups of 16 for packed MXFP4

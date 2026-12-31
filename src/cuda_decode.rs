@@ -543,16 +543,23 @@ fn check_glimmer_sweeps(kind: crate::ggml::GgmlType, short: u32) {
     }
 }
 
-/// Qwen4's per-session and interleaved down projections must keep
+/// The per-session and interleaved down projections must keep
 /// the generic kernel's slot order, rounding and optional addition.
 #[test]
 fn gb10_expert_down_matches_rows() {
-    use crate::ggml::{GgmlType, GgufMatrix, random_blocks};
+    use crate::ggml::GgmlType;
+    expert_down::<8>([GgmlType::Q5_K, GgmlType::Q6_K]);
+    expert_down::<16>([GgmlType::Q4_K, GgmlType::Q6_K]);
+}
+
+#[cfg(test)]
+fn expert_down<const SLOTS: usize>(kinds: [crate::ggml::GgmlType; 2]) {
+    use crate::ggml::{GgufMatrix, random_blocks};
     let Some(be) = super::tests::backend() else { return };
     if !be.integrated || be.sm != (12, 1) {
         return;
     }
-    let (h, inter, slots, n) = (2048u32, 512u32, 8u32, 13u32);
+    let (h, inter, slots, n) = (2048u32, 512u32, SLOTS as u32, 13u32);
     let (ys, ss) = (h + 9, 2 * slots + 3);
     let qs = (n * slots * inter) as u64;
     let ds = qs / 32;
@@ -560,9 +567,9 @@ fn gb10_expert_down_matches_rows() {
     let xd: Vec<f32> = (0..6 * ds).map(|i| (i % 127) as f32 * 0.00017 - 0.007).collect();
     let mut sel = vec![0u32; (n * ss) as usize];
     for (t, row) in sel.chunks_mut(ss as usize).enumerate() {
-        for j in 0..8 {
-            row[j] = ((t + j) % 8) as u32;
-            row[j + 8] = (0.0267 * (j + 1) as f32).to_bits();
+        for j in 0..SLOTS {
+            row[j] = ((t + j) % SLOTS) as u32;
+            row[j + SLOTS] = (0.0267 * (j + 1) as f32).to_bits();
         }
     }
     let q = be.upload_bytes(xq.as_ptr(), xq.len()).unwrap();
@@ -571,11 +578,11 @@ fn gb10_expert_down_matches_rows() {
     let init = vec![0.123f32; (n * ys) as usize];
     let out = be.upload_bytes(init.as_ptr().cast(), init.len() * 4).unwrap();
     let mut seed = 83u64;
-    for kind in [GgmlType::Q5_K, GgmlType::Q6_K] {
+    for kind in kinds {
         if !super::mvxq_kind(kind as u32) {
             continue;
         }
-        let weights = [(); 8].map(|_| {
+        let weights = [(); SLOTS].map(|_| {
             let bytes = random_blocks(kind, (h * inter) as usize / kind.block_size(), &mut seed);
             let mut w = GgufMatrix::from_bytes(kind, &bytes, h as usize, inter as usize).unwrap();
             w.set_factor(1.31).unwrap();
@@ -584,24 +591,26 @@ fn gb10_expert_down_matches_rows() {
         let (k, _) = Wg::of(&weights[0]).unwrap();
         let table = weights.each_ref().map(|w| Wg::of(w).unwrap().1);
         let tab = be.upload_bytes(table.as_ptr().cast(), std::mem::size_of_val(&table)).unwrap();
-        assert!(!k.mvxsqpt.is_null() && !k.mvxsqp.is_null());
+        let (plain, specialized) = if SLOTS == 16 { (k.mvxsq, k.mvxsqt) } else { (k.mvxsqp, k.mvxsqpt) };
+        assert!(!plain.is_null() && !specialized.is_null());
         for add in [0u32, 1] {
             let run = |f, grid| {
                 assert!(be.htod(out, &init));
+                let count = if SLOTS == 16 { 12 } else { 15 };
                 assert!(be.launch3(
                     f,
                     grid,
                     256,
-                    &mut args![tab, q, d, out, h, inter, slots, add, selected, ys, ss, 16u32, 3u32, qs, ds]
+                    &mut args![tab, q, d, out, h, inter, slots, add, selected, ys, ss, 16u32, 3u32, qs, ds][..count]
                 ));
                 let mut y = init.clone();
                 assert!(be.dtoh(&mut y, out));
                 y
             };
             for rows in [1, 8, 9, n] {
-                let reference = run(k.mvxsqp, (h / 2, 1, rows));
-                for strip in [h / 2, 32] {
-                    let tiled = run(k.mvxsqpt, (strip, rows, h / 2 / strip));
+                let reference = run(plain, (h / 2, 1, rows));
+                for strip in [h / 2, 32, 64] {
+                    let tiled = run(specialized, (strip, rows, h / 2 / strip));
                     assert!(
                         reference.iter().zip(tiled).all(|(x, y)| x.to_bits() == y.to_bits()),
                         "{kind} add {add} rows {rows} strip {strip}"
@@ -656,18 +665,28 @@ fn gb10_tiled_expert_pairs_match_rows() {
         for mode in [0u32, 2] {
             let run = |f, grid| {
                 assert!(be.htod(out, &init));
+                let count = if f == k.mvxq || f == k.mvxqt { 13 } else { 16 };
                 assert!(be.launch3(
                     f,
                     grid,
                     128,
                     &mut args![
                         tab, tab, q, d, out, inter, h, inter, mode, selected, stride, 4u32, 32u32, 3u32, qs, ds
-                    ]
+                    ][..count]
                 ));
                 let mut y = init.clone();
                 assert!(be.dtoh(&mut y, out));
                 y
             };
+            if kind == GgmlType::Q4_K {
+                assert!(!k.mvxqt.is_null() && !k.mvxq.is_null());
+                let reference = run(k.mvxq, (inter / 4, slots, n));
+                let tiled = run(k.mvxqt, (4 * n, slots, inter / 16));
+                assert!(
+                    reference.iter().zip(&tiled).all(|(x, y)| x.to_bits() == y.to_bits()),
+                    "single-plane {kind} mode {mode}"
+                );
+            }
             let reference = run(k.mvxqp, (inter / 4, slots, n));
             let tiled = run(k.mvxqpt, (4 * n, slots, inter / 16));
             assert!(
@@ -1265,7 +1284,7 @@ enum COp {
         /// `dq8`; null: the f32 kernels), which every step takes when present (a multi-token
         /// step a grid row per token: the single-token steps' bits).
         qpair: F,
-        /// Optional tiled grid for batched three-plane pairs on GB10.
+        /// Optional tiled grids for batched expert projections on GB10.
         qpair_t: F,
         qsum: F,
         qsum_t: F,
@@ -6242,8 +6261,8 @@ impl CudaBackend {
                                 // (The ballots of `mvxg_K` take at most 16 experts a token.)
                                 gpair: if ex.k <= 16 { kgk.mvxg } else { std::ptr::null_mut() },
                                 qpair: if q8e { qpair } else { std::ptr::null_mut() },
-                                qpair_t: kgk.mvxqpt,
-                                qsum_t: kdk.mvxsqpt,
+                                qpair_t: if planes > 1 { kgk.mvxqpt } else { kgk.mvxqt },
+                                qsum_t: if planes > 1 { kdk.mvxsqpt } else { kdk.mvxsqt },
                                 qsum: if q8e { qsum } else { std::ptr::null_mut() },
                                 dq8: if q8e { dq8 } else { std::ptr::null_mut() },
                                 lora,
@@ -7937,10 +7956,15 @@ impl CudaPlan<'_> {
                 )
         } else if q8 {
             let sub = mvxq_sub(h);
+            let (pair, grid) = if !qpair_t.is_null() && n >= 4 && h == 2048 && inter == 512 && k == 16 {
+                (qpair_t, (4 * n, k, inter / 16))
+            } else {
+                (qpair, (inter.div_ceil(4 * 32 / sub), k, n))
+            };
             (kept == key || be.launch(dq8, ((h / 32).div_ceil(8), n), 256, &mut args![xa, h, xs, xq, xd]))
                 && be.launch3(
-                    qpair,
-                    (inter.div_ceil(4 * 32 / sub), k, n),
+                    pair,
+                    grid,
                     128,
                     &mut args![tab_g, tab_u, xq, xd, pa, inter, h, r2off, pgelu, sa, pas, ss, sub],
                 )
@@ -8000,10 +8024,18 @@ impl CudaPlan<'_> {
             )
         } else if q8 {
             let (sub, ki) = (mvxq_sub(inter), k * inter);
+            let (sum, grid) = if !qsum_t.is_null() && h == 2048 && inter == 512 && k == 16 {
+                // MiniCPM5 touches twice as many experts per token as
+                // Qwen4. Use strips at a smaller batch size.
+                let strip = if n >= 5 { 64 } else { h / 2 };
+                (qsum_t, (strip, n, h / 2 / strip))
+            } else {
+                (qsum, (h.div_ceil(32 / sub), 1, n))
+            };
             be.launch(dq8, ((ki / 32).div_ceil(8), n), 256, &mut args![aa, ki, as_, aq, ad])
                 && be.launch3(
-                    qsum,
-                    (h.div_ceil(32 / sub), 1, n),
+                    sum,
+                    grid,
                     32 * k.next_power_of_two().clamp(1, 8),
                     &mut args![tab_d, aq, ad, ya, h, inter, k, add, sa, ys, ss, sub],
                 )

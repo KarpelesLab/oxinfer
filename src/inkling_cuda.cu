@@ -4581,6 +4581,28 @@ extern "C" __global__ void __launch_bounds__(256, 5)
     mvxsq_body<K, true>(tab, aq, ad, y, 2048, 512, 8, add, sel, ys, ss, 16, 3, qs, ds);
 }
 #endif
+#if __CUDA_ARCH__ == 1210 && (defined(HAS_12) || defined(HAS_14))
+// MiniCPM5's single-plane experts. The gate and up matrices share
+// the same four-block strip layout as the three-plane pairs. Each
+// down warp takes two of the 16 slots, in the ordinary kernel's order.
+#ifdef HAS_12
+extern "C" __global__ void __launch_bounds__(128, 4)
+    mvxqt(const W* tab, const W* tab2, const u8* xq, const float2* xd, float* act, u32 inter, u32 h, u32 r2off, u32 gelu, const float* sel,
+           u32 as, u32 ss, u32 sub) {
+    mvxq_body<K_Q4_K, true>(tab, tab2, xq, xd, act, inter, h, r2off, gelu, sel, as, ss, 32);
+}
+#endif
+extern "C" __global__ void __launch_bounds__(256, 2)
+    mvxsqt(const W* tab, const u8* aq, const float2* ad, float* y, u32 h, u32 inter, u32 k, u32 add, const float* sel,
+            u32 ys, u32 ss, u32 sub) {
+#ifdef HAS_12
+    constexpr int K = K_Q4_K;
+#else
+    constexpr int K = K_Q6_K;
+#endif
+    mvxsq_body<K, true>(tab, aq, ad, y, 2048, 512, 16, add, sel, ys, ss, 16);
+}
+#endif
 // Tests (`cuda::tests::ggml_int8_blocks_match_dequantization`): block b's 32 integers as `MQ<K>`
 // loads them at q[32 b ..] and its two scales per 16 (what multiplies each integer: d s0 or d s1;
 // 0 for the formats `MQ` does not take) at sc[2 b ..].

@@ -1712,6 +1712,9 @@ struct GgKernels {
     pub(crate) mvxsqp: *mut c_void,
     /// GB10's three-plane sum over eight experts of 512 inputs.
     pub(crate) mvxsqpt: *mut c_void,
+    /// GB10's single-plane pairs and sum for 16 experts of 512 inputs.
+    pub(crate) mvxqt: *mut c_void,
+    pub(crate) mvxsqt: *mut c_void,
     /// `mvx_K` / `mvxs_K`: the routed experts of a decode plan over a table of the experts'
     /// matrices (the gate / up pair with its activation, the weighted down sum; null when the
     /// module has none).
@@ -3123,6 +3126,13 @@ impl CudaBackend {
                         std::ptr::null_mut()
                     }
                 };
+                let gb10_expert = |supported, kernel: &str| {
+                    if self.sm == (12, 1) && self.integrated && supported {
+                        self.module_kernel(module, kernel).unwrap_or(std::ptr::null_mut())
+                    } else {
+                        std::ptr::null_mut()
+                    }
+                };
                 Some(GgKernels {
                     mv: get(format!("mv_{id}"))?,
                     gemmi: get(format!("gemmi_{id}"))?,
@@ -3203,14 +3213,10 @@ impl CudaBackend {
                         .then(|| get(format!("mvxqp_{id}")))
                         .flatten()
                         .unwrap_or(std::ptr::null_mut()),
-                    mvxqpt: (self.sm == (12, 1) && self.integrated && matches!(id, 12 | 13 | 23))
-                        .then(|| self.module_kernel(module, "mvxqpt"))
-                        .flatten()
-                        .unwrap_or(std::ptr::null_mut()),
-                    mvxsqpt: (self.sm == (12, 1) && self.integrated && matches!(id, 13 | 14))
-                        .then(|| self.module_kernel(module, "mvxsqpt"))
-                        .flatten()
-                        .unwrap_or(std::ptr::null_mut()),
+                    mvxqpt: gb10_expert(matches!(id, 12 | 13 | 23), "mvxqpt"),
+                    mvxsqpt: gb10_expert(matches!(id, 13 | 14), "mvxsqpt"),
+                    mvxqt: gb10_expert(id == 12, "mvxqt"),
+                    mvxsqt: gb10_expert(matches!(id, 12 | 14), "mvxsqt"),
                     mvxsqp: mvxq_kind(id)
                         .then(|| get(format!("mvxsqp_{id}")))
                         .flatten()
