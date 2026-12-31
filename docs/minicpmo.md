@@ -80,3 +80,18 @@ the correct order with either setting. The whole prompt used 102 tokens
 with the overview and 367 with the crops. An 80-token visual budget
 restored the 102-token prompt. The LCO variants have a separate expert
 layout and have not been validated.
+
+## Performance
+
+On eight Threadripper 9970X cores, the CPU audio encoder now packs the
+attention keys and values once per layer for complete blocks of audio.
+Each second sees the same prefix as before. In two timing runs with the
+published F16 encoder, median encoding time fell by 16–22% for 12 seconds
+of audio and 31–38% for 30 seconds. One run processed the 30-second clip
+in 1.92 seconds, down from 2.80. The measurements cover mel extraction
+through pooling and exclude model loading and text generation. Embedding
+bytes matched the previous implementation at 13 input lengths, including
+a partial final second and a clip crossing the 30-second boundary.
+
+For concurrent text generation, see [Metal batching on M3 Ultra](metal-batching.md)
+and [CUDA plans on GB10](cuda-plans.md#minicpm-o-55-on-gb10).
