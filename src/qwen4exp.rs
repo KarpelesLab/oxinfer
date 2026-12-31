@@ -2681,9 +2681,10 @@ impl<'a> QwenModel<'a> {
             self.exp_gpu_pool(ex, s, pos);
         }
         let mut hidden = vec![0f32; b * h];
-        // The pool helps GB10's wider batches. Waking it for short
-        // batches on Metal slowed two sessions on M3 Ultra.
-        let parallel = b >= 4 && crate::gpu::active().is_some_and(|be| be.wide_qwen4_rows());
+        // On M3 Ultra, reusing the buffer and splitting logits across
+        // the pool pays from five sessions. Four Qwen4 rows still fit
+        // below 4 MiB and copy faster on the caller. GB10 starts at four.
+        let parallel = b >= 4 && crate::gpu::active().is_some_and(|be| be.wide_qwen4_rows() && (b > 4 || be.name() != "metal"));
         let mut logits = if parallel {
             crate::qwen::batch::row_logits(b * v)
         } else {
