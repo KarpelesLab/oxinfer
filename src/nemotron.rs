@@ -1091,6 +1091,91 @@ fn relu2(x: &mut [f32]) {
     }
 }
 
+/// One head's Mamba-2 update, including the readout and skip connection.
+#[allow(clippy::too_many_arguments)]
+fn mamba_state(s: &mut [f32], da: f32, dt: f32, d: f32, x: &[f32], b: &[f32], c: &[f32], y: &mut [f32]) {
+    debug_assert_eq!(s.len(), b.len() * x.len());
+    debug_assert_eq!(x.len(), y.len());
+    debug_assert_eq!(b.len(), c.len());
+    #[cfg(target_arch = "x86_64")]
+    if b.len() == 128 && simd::avx2() {
+        let rows = s.as_chunks_mut::<128>().0;
+        let (b, c) = (b.try_into().unwrap(), c.try_into().unwrap());
+        // SAFETY: both paths require AVX2. The wider one checks for AVX-512F as well.
+        unsafe {
+            if simd::avx512() && x.len().is_multiple_of(4) {
+                return mamba_state_avx512(rows, da, dt, d, x, b, c, y);
+            }
+            return mamba_state_avx2(rows, da, dt, d, x, b, c, y);
+        }
+    }
+    for ((r, &v), o) in s.chunks_mut(b.len()).zip(x).zip(y) {
+        *o = mamba_state_row(r, da, dt * v, b, c) + d * v;
+    }
+}
+
+/// Fixed bounds give the compiler eight lanes for the running sums.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn mamba_state_avx2(s: &mut [[f32; 128]], da: f32, dt: f32, d: f32, x: &[f32], b: &[f32; 128], c: &[f32; 128], y: &mut [f32]) {
+    for ((r, &v), o) in s.iter_mut().zip(x).zip(y) {
+        let dx = dt * v;
+        let mut acc = [0f32; 8];
+        for g in 0..16 {
+            for (j, a) in acc.iter_mut().enumerate() {
+                let i = g * 8 + j;
+                r[i] = r[i] * da + dx * b[i];
+                *a += r[i] * c[i];
+            }
+        }
+        *o = acc.into_iter().sum::<f32>() + d * v;
+    }
+}
+
+/// Update four rows at a time so each group of B and C gets four uses.
+/// Keep the eight running sums of mamba_state_row in each row, adding
+/// the low and then the high half of every vector of 16 products.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn mamba_state_avx512(s: &mut [[f32; 128]], da: f32, dt: f32, d: f32, x: &[f32], b: &[f32; 128], c: &[f32; 128], y: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let da = _mm512_set1_ps(da);
+    for ((rs, xs), out) in s
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(x.as_chunks::<4>().0)
+        .zip(y.as_chunks_mut::<4>().0)
+    {
+        let mut acc = [_mm256_setzero_ps(); 4];
+        let dx = xs.map(|v| _mm512_set1_ps(dt * v));
+        for i in (0..128).step_by(16) {
+            // SAFETY: b, c and each of the four disjoint rows have
+            // 128 floats. The final unaligned vector spans 112..128.
+            unsafe {
+                let b = _mm512_loadu_ps(b.as_ptr().add(i));
+                let c = _mm512_loadu_ps(c.as_ptr().add(i));
+                for p in 0..4 {
+                    let r = rs[p].as_mut_ptr().add(i);
+                    let v = _mm512_add_ps(_mm512_mul_ps(_mm512_loadu_ps(r), da), _mm512_mul_ps(dx[p], b));
+                    _mm512_storeu_ps(r, v);
+                    let v = _mm512_mul_ps(v, c);
+                    acc[p] = _mm256_add_ps(acc[p], _mm512_castps512_ps256(v));
+                    acc[p] = _mm256_add_ps(acc[p], _mm256_castsi256_ps(_mm512_extracti64x4_epi64::<1>(_mm512_castps_si512(v))));
+                }
+            }
+        }
+        for p in 0..4 {
+            let mut lanes = [0f32; 8];
+            // SAFETY: the array has space for all eight lanes.
+            unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), acc[p]) };
+            out[p] = lanes.into_iter().sum::<f32>() + d * xs[p];
+        }
+    }
+}
+
 /// One Mamba state row and its readout in one pass. Preserve the separate
 /// products of `scale_inplace` and `axpy` and the eight running sums of `dot`.
 #[inline]
@@ -1947,9 +2032,7 @@ impl<'a> NemotronModel<'a> {
                 let z = proj[ti * pw + inner + cd + hh] + m.dt_bias[hh];
                 let dt = (if z > 20.0 { z } else { z.exp().ln_1p() }).max(dt_limit.0).min(dt_limit.1);
                 let da = (dt * m.a[hh]).exp();
-                for (p, s) in st.chunks_mut(ns).enumerate() {
-                    yh[ti * hd + p] = mamba_state_row(s, da, dt * xs[p], b, cc) + m.d[hh] * xs[p];
-                }
+                mamba_state(st, da, dt, m.d[hh], xs, b, cc, &mut yh[ti * hd..(ti + 1) * hd]);
             }
         });
         recycle_local(xbc);
@@ -3181,6 +3264,37 @@ pub(crate) mod tests {
                 let out = mamba_state_row(&mut s, da, dx, &b, &c);
                 assert_eq!(out.to_bits(), dot(&want, &c).to_bits(), "state width {n}");
                 assert_eq!(s, want);
+            }
+        }
+    }
+
+    #[test]
+    fn mamba_heads_keep_every_state_and_readout_bit() {
+        let mut seed = 85u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed as i32 as f32 / i32::MAX as f32
+        };
+        // A whole Cascade 3 head, shorter heads with and without a
+        // remainder, and widths served by the generic loop.
+        for (hd, ns) in [(64, 128), (4, 128), (7, 128), (1, 128), (12, 127), (8, 129), (64, 64)] {
+            let mut state: Vec<_> = (0..hd * ns).map(|_| next()).collect();
+            let mut reference = state.clone();
+            let mut out = vec![0f32; hd];
+            for _ in 0..9 {
+                let b: Vec<_> = (0..ns).map(|_| next()).collect();
+                let c: Vec<_> = (0..ns).map(|_| next()).collect();
+                let x: Vec<_> = (0..hd).map(|_| next()).collect();
+                let (da, dt, d) = (next().abs(), next(), next());
+                mamba_state(&mut state, da, dt, d, &x, &b, &c, &mut out);
+                for ((row, &input), &got) in reference.chunks_mut(ns).zip(&x).zip(&out) {
+                    let want = mamba_state_row(row, da, dt * input, &b, &c) + d * input;
+                    assert_eq!(got.to_bits(), want.to_bits(), "head {hd} state width {ns}");
+                }
+                assert!(
+                    state.iter().zip(&reference).all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "head {hd} state width {ns}"
+                );
             }
         }
     }

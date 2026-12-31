@@ -655,6 +655,33 @@ A 13,221-token prompt in bf16: 2,292 tok/s, the passphrase found.
 without it the load holds the bf16 file and the quantized matrices together, and a q8 run on
 the CPU was then 3 times slower than it should be (compressed memory).
 
+**Threadripper 9970X, CPU (eight threads)**
+
+The 128-wide Mamba-2 state update uses eight running sums on AVX2.
+On AVX-512F four state rows share each load of B and C. Each row
+adds the low eight products and then the high eight to keep the
+original floating-point order.
+
+On the saved Cascade 3 Q4 checkpoint the prompt profiler's
+`attention` category, which includes the 23 Mamba-2 cores and six
+attention blocks, went from **8.43 to 3.53 ms per call**. These are
+medians of four runs per build on the shared host, alternating A, B,
+B, A twice. Both builds used the `ci` profile without default features
+and cores 0–7. Whole-prompt throughput ranged from 76 to 147 tok/s
+before and 133 to 164 tok/s after. Model reads and host load varied.
+Decode was comparable at 9.4–10.5 and 8.4–10.4 tok/s.
+
+```sh
+taskset -c 0-7 target/ci/oxinfer --offline --raw --model "$CASCADE_Q4" \
+    --device cpu --threads 8 --mmap --prompt-cache none --no-lookup \
+    --temp 0 --max-tokens 12 -p "$(head -c 1490 tools/bench/corpus.txt)" --profile
+```
+
+All eight replies matched. Separately, every hidden row and logit
+of 64 prompt tokens in chunks of 7 or 64, plus four teacher-forced
+steps' logits, matched the prior build byte for byte in each test
+with AVX-512 and with `OXINFER_SIMD=avx2`.
+
 **DGX Spark (GB10, 121 GB unified, 20 cores), `--mmap`**
 
 | | load | prompt | decode | device memory |
