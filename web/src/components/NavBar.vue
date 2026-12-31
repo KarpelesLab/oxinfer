@@ -31,6 +31,8 @@ export const NAV = [
       { mode: 'segment', label: 'Segment' },
       { mode: 'depth', label: 'Depth' },
       { mode: 'ocr', label: 'OCR' },
+      { mode: 'decide', label: 'Decisions' },
+      { mode: 'perturb', label: 'Reports' },
       { mode: 'connect', label: 'Connect apps' },
     ],
   },

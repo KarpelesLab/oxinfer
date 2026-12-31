@@ -68,7 +68,12 @@ export function startPolling() {
 /// image, transcription, speech (text to speech: the speech models but Haru, and LFM3-Omni),
 /// voice (spoken replies: LFM3-Omni and Haru), video.
 export function serves(m, want) {
+  if (m.component) return false;
   const kind = m.kind || 'chat';
+  const decisions = m.systemone || (m.capabilities?.includes('decisions') && !m.capabilities.includes('text'));
+  if (want === 'decision') return !!decisions;
+  if (want === 'chat' && decisions) return false;
+  if (want === 'transcription' && m.capabilities?.includes('embeddings') && !m.capabilities.includes('speech-to-text') && !m.capabilities.includes('emotion-recognition')) return false;
   // Older servers and some cluster members report the kind alone.
   if (want === 'audio_embedding') return kind === 'transcription' && (!Array.isArray(m.capabilities) || m.capabilities.includes('embeddings'));
   if (want === 'rerank') return kind === 'rerank' || kind === 'embedding';
@@ -124,6 +129,7 @@ function remoteEntry(c) {
     options: c.options,
     kind: c.kind,
     capabilities: c.capabilities,
+    systemone: c.systemone,
     audio_out: c.audio_out,
     world_mode: c.world_mode,
     video_pipeline: c.video_pipeline,

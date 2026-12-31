@@ -4,14 +4,14 @@
 // models in use and the cache on disk. In a cluster: also the models loaded on the other
 // members, their downloads, and what is in their caches.
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
-import { cacheJobRunning as running, cacheJobFraction as dlFraction, verificationLine, store, refresh, fmtBytes, fmtWeights, fmtSecs, fmtAgo, allModels, modelLine, whereLine, unloadModel, opencode } from '../lib/native.js';
+import { cacheJobRunning as running, cacheJobFraction as dlFraction, verificationLine, serves, store, refresh, fmtBytes, fmtWeights, fmtSecs, fmtAgo, allModels, modelLine, whereLine, unloadModel, opencode } from '../lib/native.js';
 import SetupDialog from './SetupDialog.vue';
 import CatalogList from './CatalogList.vue';
 import OpencodeButtons from './OpencodeButtons.vue';
 
 const emit = defineEmits(['use', 'connect']);
 
-const KIND_LABEL = { chat: 'chat', embedding: 'embeddings', rerank: 'reranking', image: 'images', isolation: 'voice isolation', depth: 'depth', ocr: 'OCR', transcription: 'speech to text', speech: 'text to speech' };
+const KIND_LABEL = { decision: 'decisions', audio_embedding: 'audio embeddings', voice: 'voice chat', chat: 'chat', embedding: 'embeddings', rerank: 'reranking', image: 'images', isolation: 'voice isolation', depth: 'depth', ocr: 'OCR', transcription: 'speech to text', speech: 'text to speech' };
 
 const catalog = ref(null);
 const catalogError = ref('');
@@ -166,9 +166,18 @@ function dlLine(d) {
   return parts.join(' · ');
 }
 
+function viewKind(m) {
+  if (serves(m, 'decision')) return 'decision';
+  if (m.audio_out === 'haru') return 'voice';
+  if (m.kind === 'transcription' && !serves(m, 'transcription')) return 'audio_embedding';
+  return m.kind;
+}
+
 function useKind(kind, id) {
+  const current = allModels().find((m) => m.id === id);
+  if (current) kind = viewKind(current);
   if (id) store.chosen[kind] = id;
-  const tab = { chat: 'chat', image: 'image', transcription: 'transcribe', speech: 'speak', embedding: 'embed', rerank: 'rerank', segmentation: 'segment', isolation: 'isolate', depth: 'depth', ocr: 'ocr', video: 'video' }[kind];
+  const tab = { decision: 'decide', voice: 'voice', audio_embedding: 'embed', chat: 'chat', image: 'image', transcription: 'transcribe', speech: 'speak', embedding: 'embed', rerank: 'rerank', segmentation: 'segment', isolation: 'isolate', depth: 'depth', ocr: 'ocr', video: 'video' }[kind];
   if (tab) emit('use', tab);
 }
 
@@ -262,7 +271,7 @@ onUnmounted(() => clearInterval(timer));
             <strong class="mono">{{ m.id }}</strong>
             <span :class="['state', m.state]">{{ modelLine(m) }}</span>
             <span class="row-actions">
-              <button v-if="m.kind" type="button" class="link" @click="useKind(m.kind, m.id)">Use for {{ KIND_LABEL[m.kind] || m.kind }}</button>
+              <button v-if="m.kind" type="button" class="link" @click="useKind(m.kind, m.id)">Use for {{ KIND_LABEL[viewKind(m)] || m.kind }}</button>
               <button v-if="(m.kind || 'chat') === 'chat'" type="button" class="link" @click="emit('connect', m.id)">Connect apps</button>
               <button v-if="m.loaded || ['queued', 'waiting', 'downloading', 'loading'].includes(m.state)" type="button" class="link" :disabled="m.busy && m.loaded" @click="unload(m.id)">Unload</button>
             </span>
@@ -336,7 +345,13 @@ onUnmounted(() => clearInterval(timer));
                   <span v-if="e.catalog.length" class="badge">catalog</span>
                   <span v-if="e.loaded" class="badge good">in use</span>
                   <span v-if="e.downloading" class="badge warn">downloading</span>
-                  <span v-if="!e.usable" class="badge bad">incomplete</span>
+                  <template v-if="e.component">
+                    <span class="badge">component</span>
+                    <div class="wrap">{{ e.component.role }}</div>
+                    <div class="hint wrap">{{ e.component.usage }}</div>
+                    <button type="button" class="link wrap" @click="openSetup(e.component.parent)">Set up {{ e.component.parent }}</button>
+                  </template>
+                  <span v-else-if="!e.usable" class="badge bad">incomplete</span>
                   <select v-else-if="e.specs.length > 1" class="checkpoint" data-testid="cached-checkpoints"
                           :aria-label="'Checkpoint in ' + (e.repo || e.name)" :value="cachedModel(e)"
                           @change="cacheChoice.set(e.name, $event.target.value)">
@@ -344,7 +359,7 @@ onUnmounted(() => clearInterval(timer));
                   </select>
                   <div v-else-if="e.ggufs.length && e.specs.length && e.specs[0] !== e.repo" class="hint wrap">{{ checkpointLabel(e, e.specs[0]) }}</div>
                 </td>
-                <td>{{ e.kind || '—' }}</td>
+                <td>{{ e.component ? 'component' : e.kind || '—' }}</td>
                 <td class="num-col">{{ fmtBytes(e.bytes) }}</td>
                 <td>{{ fmtAgo(e.last_used) }}</td>
                 <td class="row-actions">
