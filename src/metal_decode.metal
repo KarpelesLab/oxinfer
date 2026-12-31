@@ -1778,8 +1778,8 @@ inline void mma_tail(threadgroup float* red, thread const uint* nt, uint t0, boo
 // SIMD-groups' sums in order, then the mode's output (`mvk_out`). The weights of a chunk are
 // the one-token kernel's values, x as stored: each (row, token) gets the one-token kernel's bits.
 // Steps of 9 to 16 tokens take two tiles at once (each chunk's weights made once for both). The
-// lanes l go in batches of 32 / max(tiles, C) (C 1, 2 or 4): the butterfly over a batch's lanes,
-// then its last steps across the batches' sums, which is the same tree.
+// lanes l go in batches of LB, usually 32 / max(tiles, C). Apply the butterfly over a batch's
+// lanes, then its last steps across the batches' sums, which is the same tree.
 // The lane's weights of chunk c of a row, k = fc and fc + 1 (`mma_w`), and x's offset of the
 // chunk's float4 k (`mma_xo`). NVFP4: sub-block 2 (c % 2) + fc / 4, the low or high nibbles.
 inline void mma_w(NvfW w, uint row, uint c, uint fc, thread float4& wl, thread float4& wh) {
@@ -1891,7 +1891,14 @@ template <typename W, int KS, int TT, int C, int SP>
 inline void mvk_mma(W w, W w2, device const float* x, device float* y, device const float* gate, constant MVK& q, uint tg,
                     uint sg, uint lane, threadgroup float* red, threadgroup float* xs) {
 #pragma clang fp contract(off)
-    constexpr uint NT = TT > 8 ? 2 : 1, LB = 32 / (NT > C ? NT : C), NB = 32 / LB, NBL = NB / SP;
+    // NVFP4 stores two consecutive chunks in one 64-value block.
+    // With one tile, check the bound once per block. Four chunks
+    // at a time keep the live sums small. The split kernels keep
+    // their original batches so the threadgroup storage still fits.
+    constexpr bool nv_pair = is_same<W, NvfW>::value && TT <= 8;
+    constexpr uint NT = TT > 8 ? 2 : 1;
+    constexpr uint LB = nv_pair && SP == 1 && C == 4 ? 4 : 32 / (NT > C ? NT : C);
+    constexpr uint NB = 32 / LB, NBL = NB / SP;
     static_assert(NB % SP == 0, "SP divides the batches");
     constant MV& p = q.m;
     const bool pair = mvk_pair(p.mode);
@@ -1924,7 +1931,7 @@ inline void mvk_mma(W w, W w2, device const float* x, device float* y, device co
 #pragma unroll
                 for (uint l = 0; l < LB; l++) {
                     const uint c = k0 + l;
-                    if (c >= nch) break;
+                    if ((!nv_pair || l % 2 == 0) && c >= nch) break;
                     float4 wl, wh;
                     mma_w(wm, row, c, fc, wl, wh);
                     const float d = mma_scale(wm, row, c);

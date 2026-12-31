@@ -1828,6 +1828,32 @@ prompt. The rate uses the median step time after two warm-up steps.
 A separate `glimmer_check --rows MODEL 2 2,3,4,5,6,7,8,9,16 19 --check-rows`
 matched every logit in all 240 rows against independent sessions.
 
+Each 64-value NVFP4 block supplies two consecutive 32-value chunks.
+When the exact matrix kernel processes one tile, it now checks the
+bounds once per block. For large projections it keeps four chunks
+of partial sums at a time. The order of the products and sums stays
+the same, including when a row ends in a partial group of chunks.
+Sixteen sessions run as two steps of eight.
+
+On the same M3 Ultra with the released NVFP4 weights and the
+`glimmer_check --rows` settings above, these are median aggregate
+tokens/s across four runs per build in alternating order.
+
+| Sessions | Packed loads | Paired chunks |
+|---:|---:|---:|
+| 1 | 42.6 | 42.8 |
+| 2 | 60.5 | 60.5 |
+| 3 | 66.3 | 71.0 |
+| 4 | 88.5 | 97.3 |
+| 6 | 129.8 | 143.7 |
+| 8 | 168.4 | 186.2 |
+| 16 | 168.3 | 186.1 |
+
+At two through nine, twelve and sixteen sessions, all 288 logit rows
+matched independent one-token steps. The two builds also matched all
+24 greedy IDs and top-five log probabilities after each 32- and
+128-token prompt.
+
 ## AtomicChat's Uncensored GGUFs
 
 `AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF` (Apache-2.0) is llama.cpp's conversion of

@@ -214,6 +214,8 @@ fn mma_from(fmt: MvFmt, n_out: usize, n_in: usize, pair: bool) -> usize {
 
 /// [`MvkKind::Mma`]'s geometry: the lanes' sums in four batches of 8 (`C` 4 in the shader;
 /// fewer registers than 32 or 16 at once: 6656 x 19968 at 8 tokens 261.2 / 231.7 / 220.4 us).
+/// For a single NVFP4 tile without a split, `mvk_mma` subdivides each batch into two groups
+/// of four for the same reduction tree with fewer live sums.
 const MVK_MMA_GEO: MvkGeo = MvkGeo { g: 1, c: 4 };
 /// [`MvkKind::Mma`] for matrices of fewer rows, whose threadgroups of 8 rows are too few for the
 /// GPU: the four batches of lanes on two copies of the SIMD-groups (`MVK_MMA_MID`, below
@@ -14051,7 +14053,10 @@ mod tests {
         const T: usize = 16;
         let mut checked = 0usize;
         for &(fmt, gk) in &fmts {
-            for &(n_out, n_in) in &shapes {
+            // An odd number of NVFP4 blocks ends with a partial batch
+            // of lanes, two chunks in the last block.
+            let tail = (fmt == MvFmt::Gguf(GgmlType::NVFP4)).then_some((33, 2112));
+            for (n_out, n_in) in shapes.into_iter().chain(tail) {
                 let (d1, s1, _) = matrix(fmt, n_out, n_in, &mut seed);
                 let (d2, s2, _) = matrix(fmt, n_out, n_in, &mut seed);
                 let dl = d1.len().next_multiple_of(4096);
