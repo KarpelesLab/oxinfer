@@ -1069,3 +1069,17 @@ saving 243.9 MiB across those allocations. All 7,102 hidden rows,
 the seven chunk-end logits, 12 forced steps and three 48-step greedy
 traces matched native BF16 byte for byte. All 900 batched token
 positions matched individual steps with zero maximum logit difference.
+Qwen3.5-0.8B passed the same checks. Its 150 eligible matrices took
+646.1 MiB, down from 948 MiB, with two 14 MiB workspaces for a net
+saving of 273.9 MiB.
+
+On a DGX Spark the extra reconstruction work reduced throughput.
+These are tokens/s from two warm runs in opposite orders, each the
+median of three passes with `pp=160,512,2048 tg=64 reps=3`.
+
+| Model | Workload | BF16 | DFloat11 |
+|---|---|---:|---:|
+| Qwen3-0.6B | 2048-token prompt | 16929 / 17213 | 14784 / 14456 |
+| Qwen3-0.6B | 64 generated tokens | 168.8 / 168.8 | 115.7 / 114.8 |
+| Qwen3.5-0.8B | 2048-token prompt | 13652 / 13598 | 11866 / 11911 |
+| Qwen3.5-0.8B | 64 generated tokens | 134.6 / 133.9 | 90.3 / 91.1 |
