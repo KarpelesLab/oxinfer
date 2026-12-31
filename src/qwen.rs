@@ -4772,7 +4772,7 @@ impl<'a> QwenModel<'a> {
         // Causal depthwise conv over time (kernel kc, left context from the state), then SiLU.
         let _timer = prof::start(Cat::Attention);
         let mut c = crate::kernels::scratch(t * conv_dim);
-        gdn_conv(gd, &st.conv, &qkv, &mut c, conv_dim, kc);
+        gdn_conv(&gd.conv_w, &st.conv, &qkv, &mut c, conv_dim, kc);
         let rule = DeltaRule {
             nk,
             nv,
@@ -4793,7 +4793,7 @@ impl<'a> QwenModel<'a> {
             r.a.clone_from(&a);
             r.conv_dim = conv_dim;
         }
-        gdn_conv_keep(&mut st.conv, &qkv, conv_dim, kc);
+        gdn_conv_keep(&mut st.conv, &qkv);
 
         // Gated delta rule, recurrent over time, parallel over value heads.
         // The CPU rule writes every output (a device's pass gets zeros).
@@ -4847,7 +4847,7 @@ impl<'a> QwenModel<'a> {
 /// Gated DeltaNet's causal depthwise convolution over the tokens `qkv` (`[t, conv_dim]`, kernel
 /// `kc`, the left context from the state `st_conv`: the last `kc - 1` inputs before the pass),
 /// then SiLU, into `c`.
-fn gdn_conv(gd: &Gdn, st_conv: &[f32], qkv: &[f32], c: &mut [f32], conv_dim: usize, kc: usize) {
+fn gdn_conv(weights: &[f32], st_conv: &[f32], qkv: &[f32], c: &mut [f32], conv_dim: usize, kc: usize) {
     let t = qkv.len() / conv_dim;
     // Input row `i` (negative: the rows kept from before the pass).
     let src = |i: isize| -> &[f32] {
@@ -4858,24 +4858,36 @@ fn gdn_conv(gd: &Gdn, st_conv: &[f32], qkv: &[f32], c: &mut [f32], conv_dim: usi
             &st_conv[r * conv_dim..(r + 1) * conv_dim]
         }
     };
-    // The taps as `[tap][channel]`, so that each tap is one pass over the channels: every
-    // channel still adds its taps in order from zero.
-    let mut wt = vec![0f32; kc * conv_dim];
-    for (ch, w) in gd.conv_w.chunks_exact(kc).enumerate() {
-        for (j, &v) in w.iter().enumerate() {
-            wt[j * conv_dim + ch] = v;
+    // Qwen keeps each channel's four taps together. Other kernel
+    // sizes use one pass over the channels per tap.
+    let mut wt = Vec::new();
+    if kc != 4 {
+        wt.resize(kc * conv_dim, 0.0);
+        for (ch, w) in weights.chunks_exact(kc).enumerate() {
+            for (j, &v) in w.iter().enumerate() {
+                wt[j * conv_dim + ch] = v;
+            }
         }
     }
     for_chunks(c, conv_dim, t > 1, |i, row| {
         crate::kernels::wide(
             #[inline(always)]
             || {
-                row.fill(0.0);
-                for j in 0..kc {
-                    let x = src(i as isize - (kc as isize - 1) + j as isize);
-                    let w = &wt[j * conv_dim..(j + 1) * conv_dim];
-                    for ((s, &w), &x) in row.iter_mut().zip(w).zip(x) {
-                        *s += w * x;
+                if kc == 4 {
+                    let [a, b, c, d] = [0, 1, 2, 3].map(|j| src(i as isize - 3 + j));
+                    let taps = weights.as_chunks::<4>().0;
+                    assert_eq!(taps.len(), conv_dim);
+                    for (ch, (o, &[u, v, w, x])) in row.iter_mut().zip(taps).enumerate() {
+                        *o = 0.0 + u * a[ch] + v * b[ch] + w * c[ch] + x * d[ch];
+                    }
+                } else {
+                    row.fill(0.0);
+                    for j in 0..kc {
+                        let x = src(i as isize - (kc as isize - 1) + j as isize);
+                        let w = &wt[j * conv_dim..(j + 1) * conv_dim];
+                        for ((s, &w), &x) in row.iter_mut().zip(w).zip(x) {
+                            *s += w * x;
+                        }
                     }
                 }
                 for s in row.iter_mut() {
@@ -4887,21 +4899,50 @@ fn gdn_conv(gd: &Gdn, st_conv: &[f32], qkv: &[f32], c: &mut [f32], conv_dim: usi
 }
 
 /// The convolution's state after the tokens `qkv`: the last `kc - 1` raw inputs.
-fn gdn_conv_keep(st_conv: &mut [f32], qkv: &[f32], conv_dim: usize, kc: usize) {
-    let t = qkv.len() / conv_dim;
-    let keep = kc - 1;
-    let mut new_state = vec![0f32; keep * conv_dim];
-    for slot in 0..keep {
-        // slot 0 is the oldest kept input: time index t - keep + slot
-        let ti = t as isize - keep as isize + slot as isize;
-        if ti >= 0 {
-            new_state[slot * conv_dim..(slot + 1) * conv_dim].copy_from_slice(&qkv[ti as usize * conv_dim..(ti as usize + 1) * conv_dim]);
-        } else {
-            let old = (keep as isize + ti) as usize;
-            new_state[slot * conv_dim..(slot + 1) * conv_dim].copy_from_slice(&st_conv[old * conv_dim..(old + 1) * conv_dim]);
+fn gdn_conv_keep(st_conv: &mut [f32], qkv: &[f32]) {
+    let keep = st_conv.len();
+    let new = keep.min(qkv.len());
+    // Keep the suffix of the old history when a short pass only
+    // replaces part of it. Longer passes replace the entire history.
+    st_conv.copy_within(new.., 0);
+    st_conv[keep - new..].copy_from_slice(&qkv[qkv.len() - new..]);
+}
+
+#[test]
+fn gdn_convolution_matches_windows_and_preserves_history() {
+    let mut seed = 12345u32;
+    let mut values = |len| {
+        (0..len)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                seed as i32 as f32 / 1.0e9
+            })
+            .collect::<Vec<_>>()
+    };
+    for (kc, dim) in [(1, 9), (3, 33), (4, 129), (4, 8192), (5, 23)] {
+        let weights = values(kc * dim);
+        let past = (kc - 1) * dim;
+        let inputs = values(past + 8 * dim);
+        let mut history = inputs[..past].to_vec();
+        let mut start = 0;
+        for t in [1, 2, 5] {
+            let end = start + t * dim;
+            let qkv = &inputs[past + start..past + end];
+            let mut got = vec![f32::NAN; t * dim];
+            gdn_conv(&weights, &history, qkv, &mut got, dim, kc);
+            for (i, y) in got.iter().enumerate() {
+                let mut v = 0.0;
+                for j in 0..kc {
+                    v += weights[(i % dim) * kc + j] * inputs[start + i + j * dim];
+                }
+                let expected = v / (1.0 + fast_exp(-v));
+                assert_eq!(y.to_bits(), expected.to_bits(), "taps={kc} channels={dim} t={t} index={i}");
+            }
+            gdn_conv_keep(&mut history, qkv);
+            assert_eq!(&history, &inputs[end..end + past]);
+            start = end;
         }
     }
-    st_conv.copy_from_slice(&new_state);
 }
 
 impl QwenModel<'_> {
@@ -4952,8 +4993,8 @@ impl QwenModel<'_> {
         for (i, st) in sts.iter_mut().enumerate() {
             let row = &qkv[i * conv_dim..(i + 1) * conv_dim];
             let ci = &mut c[i * conv_dim..(i + 1) * conv_dim];
-            gdn_conv(gd, &st.conv, row, ci, conv_dim, kc);
-            gdn_conv_keep(&mut st.conv, row, conv_dim, kc);
+            gdn_conv(&gd.conv_w, &st.conv, row, ci, conv_dim, kc);
+            gdn_conv_keep(&mut st.conv, row);
             rule.run(
                 &mut st.s,
                 ci,
