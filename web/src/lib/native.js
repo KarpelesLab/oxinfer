@@ -11,6 +11,7 @@ export const store = reactive({
   needKey: false,
   // Model chosen per kind (chat, embedding, rerank, image, transcription, speech), by id.
   chosen: {},
+  embedAudio: false,
   // In a cluster with other members: its models, members and downloads (GET /v1/cluster/models).
   // Null otherwise, and every view is then about this computer alone.
   cluster: null,
@@ -70,16 +71,41 @@ export function startPolling() {
 export function serves(m, want) {
   if (m.component) return false;
   const kind = m.kind || 'chat';
-  const decisions = m.systemone || (m.capabilities?.includes('decisions') && !m.capabilities.includes('text'));
-  if (want === 'decision') return !!decisions;
+  const has = (cap) => Array.isArray(m.capabilities) && m.capabilities.includes(cap);
+  const decisions = m.systemone === true || (has('decisions') && !has('text'));
+  if (want === 'decision') return decisions;
   if (want === 'chat' && decisions) return false;
-  if (want === 'transcription' && m.capabilities?.includes('embeddings') && !m.capabilities.includes('speech-to-text') && !m.capabilities.includes('emotion-recognition')) return false;
-  // Older servers and some cluster members report the kind alone.
-  if (want === 'audio_embedding') return kind === 'transcription' && (!Array.isArray(m.capabilities) || m.capabilities.includes('embeddings'));
+  // GigaAM SSL only produces audio vectors. Older servers and some
+  // cluster members report just the kind, so allow selection there.
+  if (want === 'transcription' && has('embeddings') && !has('speech-to-text') && !has('emotion-recognition')) return false;
+  if (want === 'audio_embedding') return kind === 'transcription' && (!Array.isArray(m.capabilities) || has('embeddings'));
   if (want === 'rerank') return kind === 'rerank' || kind === 'embedding';
-  if (want === 'voice') return !!m.audio_out;
-  if (want === 'speech') return (kind === 'speech' && m.audio_out !== 'haru') || m.audio_out === 'lfm3_omni';
+  if (want === 'voice') return !!m.audio_out || has('speech-to-speech');
+  if (want === 'speech') return (kind === 'speech' && m.audio_out !== 'haru' && !has('speech-to-speech')) || m.audio_out === 'lfm3_omni';
   return kind === want;
+}
+
+const PAGES = {
+  chat: 'chat', decision: 'decide', voice: 'voice', image: 'image', video: 'video',
+  transcription: 'transcribe', speech: 'speak', isolation: 'isolate', embedding: 'embed',
+  audio_embedding: 'embed', rerank: 'rerank', segmentation: 'segment', depth: 'depth', ocr: 'ocr',
+};
+
+export function viewKind(m) {
+  if (m.component) return null;
+  if (serves(m, 'decision')) return 'decision';
+  if (serves(m, 'voice') && !serves(m, 'speech') && m.kind === 'speech') return 'voice';
+  if (m.kind === 'transcription' && !serves(m, 'transcription')) return 'audio_embedding';
+  return m.kind;
+}
+
+export function selectModelView(m) {
+  const kind = viewKind(m);
+  const page = PAGES[kind];
+  if (!page) return null;
+  if (m.id) store.chosen[kind] = m.id;
+  if (page === 'embed') store.embedAudio = kind === 'audio_embedding';
+  return page;
 }
 
 // The server lists loadable checkpoints separately from files. In a
@@ -315,6 +341,7 @@ export function loadLine(m) {
 // ---- the catalog (GET /api/web/catalog) ---------------------------------------------------------
 
 export function catalogGroup(m) {
+  if (serves(m, 'decision')) return 'decision';
   if (m.kind === 'chat' && m.capabilities.includes('rerank')) return 'rerank';
   switch (m.kind) {
     case 'chat':

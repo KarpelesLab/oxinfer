@@ -9,7 +9,7 @@ import ModelPicker from './ModelPicker.vue';
 
 const props = defineProps({ rerank: Boolean });
 const emit = defineEmits(['manage']);
-const audio = ref(false);
+const audio = computed({ get: () => !props.rerank && store.embedAudio, set: (v) => (store.embedAudio = v) });
 const kind = computed(() => audio.value ? 'audio_embedding' : props.rerank ? 'rerank' : 'embedding');
 const limit = documentLimit(props.rerank);
 const maxLength = ref('');

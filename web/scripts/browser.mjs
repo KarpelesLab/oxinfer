@@ -7,7 +7,28 @@ import { depthAt, inspect } from '../src/lib/vision.js';
 import { HttpImage, imageFeatures, validImageSeed } from '../src/lib/image.js';
 import { HttpChat, WasmChat } from '../src/lib/chat.js';
 import { loadFromFolder, loadModel } from '../src/lib/loader.js';
-import { cachedCheckpoints, catalogFamilies, catalogFit, catalogVersion } from '../src/lib/native.js';
+import { serves, selectModelView, store, cachedCheckpoints, catalogFamilies, catalogFit, catalogVersion } from '../src/lib/native.js';
+
+// A model selected from Models must be usable in the view it opens.
+for (const [kind, page] of Object.entries({
+  chat: 'chat', image: 'image', transcription: 'transcribe', speech: 'speak',
+  video: 'video', embedding: 'embed', rerank: 'rerank', segmentation: 'segment',
+  isolation: 'isolate', depth: 'depth', ocr: 'ocr',
+})) {
+  assert.equal(selectModelView({ id: 'alias', kind }), page);
+  assert.equal(store.chosen[kind], 'alias');
+}
+assert.equal(selectModelView({ kind: 'chat', component: { role: 'audio codec' } }), null);
+assert.equal(selectModelView({ kind: 'chat', capabilities: ['decisions'] }), 'decide');
+assert.equal(selectModelView({ kind: 'chat', capabilities: ['decisions', 'text'] }), 'chat');
+assert.equal(selectModelView({ kind: 'speech', audio_out: 'haru' }), 'voice');
+const ssl = { id: 'ssl', kind: 'transcription', capabilities: ['embeddings', 'audio-input'] };
+assert.equal(selectModelView(ssl), 'embed');
+assert.ok(store.embedAudio && store.chosen.audio_embedding === 'ssl');
+assert.equal(serves(ssl, 'transcription'), false);
+assert.equal(serves({ ...ssl, capabilities: ['emotion-recognition', 'embeddings'] }, 'transcription'), true);
+assert.equal(selectModelView({ id: 'vectors', kind: 'embedding' }), 'embed');
+assert.equal(store.embedAudio, false);
 
 const baseModel = { model: 'sand-ai/MAGI-2', family: 'magi-2', family_name: 'MAGI-2', family_pick: true };
 const packed = { ...baseModel, model: 'AtomicChat/MAGI-2-W3A8', packaging: 'W3A8', family_pick: false, servable: false, variants: [{ runs_on: 'catalog-only' }] };

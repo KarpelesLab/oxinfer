@@ -4,7 +4,7 @@
 // models in use and the cache on disk. In a cluster: also the models loaded on the other
 // members, their downloads, and what is in their caches.
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
-import { cacheJobRunning as running, cacheJobFraction as dlFraction, verificationLine, serves, store, refresh, fmtBytes, fmtWeights, fmtSecs, fmtAgo, allModels, modelLine, whereLine, unloadModel, opencode } from '../lib/native.js';
+import { cacheJobRunning as running, cacheJobFraction as dlFraction, verificationLine, serves, viewKind, selectModelView, store, refresh, fmtBytes, fmtWeights, fmtSecs, fmtAgo, allModels, modelLine, whereLine, unloadModel, opencode } from '../lib/native.js';
 import SetupDialog from './SetupDialog.vue';
 import CatalogList from './CatalogList.vue';
 import OpencodeButtons from './OpencodeButtons.vue';
@@ -166,18 +166,8 @@ function dlLine(d) {
   return parts.join(' · ');
 }
 
-function viewKind(m) {
-  if (serves(m, 'decision')) return 'decision';
-  if (m.audio_out === 'haru') return 'voice';
-  if (m.kind === 'transcription' && !serves(m, 'transcription')) return 'audio_embedding';
-  return m.kind;
-}
-
 function useKind(kind, id) {
-  const current = allModels().find((m) => m.id === id);
-  if (current) kind = viewKind(current);
-  if (id) store.chosen[kind] = id;
-  const tab = { decision: 'decide', voice: 'voice', audio_embedding: 'embed', chat: 'chat', image: 'image', transcription: 'transcribe', speech: 'speak', embedding: 'embed', rerank: 'rerank', segmentation: 'segment', isolation: 'isolate', depth: 'depth', ocr: 'ocr', video: 'video' }[kind];
+  const tab = selectModelView(allModels().find((m) => m.id === id) || { kind, id });
   if (tab) emit('use', tab);
 }
 
@@ -275,7 +265,7 @@ onUnmounted(() => clearInterval(timer));
               <button v-if="(m.kind || 'chat') === 'chat'" type="button" class="link" @click="emit('connect', m.id)">Connect apps</button>
               <button v-if="m.loaded || ['queued', 'waiting', 'downloading', 'loading'].includes(m.state)" type="button" class="link" :disabled="m.busy && m.loaded" @click="unload(m.id)">Unload</button>
             </span>
-            <OpencodeButtons v-if="(m.kind || 'chat') === 'chat' && !m.remote" :id="m.id" />
+            <OpencodeButtons v-if="serves(m, 'chat') && !m.remote" :id="m.id" />
           </li>
         </ul>
         <p v-if="opencode.error" class="error" role="alert">{{ opencode.error }}</p>

@@ -18,6 +18,7 @@ const GROUPS = [
   ['all', 'All'],
   ['chat', 'Chat'],
   ['vision', 'Vision'],
+  ['decision', 'Decisions'],
   ['image', 'Images'],
   ['stt', 'Speech to text'],
   ['tts', 'Text to speech'],
@@ -33,6 +34,7 @@ const GROUPS = [
 const KIND_LABEL = {
   chat: 'Chat',
   vision: 'Vision',
+  decision: 'Decisions',
   image: 'Image',
   stt: 'Speech to text',
   tts: 'Text to speech',
