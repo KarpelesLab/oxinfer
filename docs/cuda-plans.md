@@ -400,12 +400,22 @@ These Glimmer runs repeat the prompt benchmark with 2048 tokens
 added. Each entry gives the median of five passes in tokens/s in
 two rounds run in opposite orders.
 
-| Prompt tokens | Earlier | FP16 unpacking |
-|---:|---:|---:|
-| 160 | 531.4 / 529.4 | 629.8 / 623.1 |
-| 512 | 845.0 / 842.7 | 912.6 / 905.7 |
-| 1024 | 847.3 / 841.1 | 914.0 / 905.8 |
-| 2048 | 845.2 / 843.2 | 913.6 / 900.5 |
+| Prompt tokens | Earlier | FP16 unpacking | With tile reordering |
+|---:|---:|---:|---:|
+| 160 | 531.4 / 529.4 | 629.8 / 623.1 | 631.9 / 621.7 |
+| 512 | 845.0 / 842.7 | 912.6 / 905.7 | 967.7 / 959.8 |
+| 1024 | 847.3 / 841.1 | 914.0 / 905.8 | 970.0 / 958.9 |
+| 2048 | 845.2 / 843.2 | 913.6 / 900.5 | 968.6 / 959.1 |
 
-The full Glimmer logit comparisons and all three corpus traces
-still matched.
+For a wide NVFP4 down projection the GB10 stream-K kernel also
+reorders tiles within each block. A block that starts partway through
+a tile can save that part for last. More blocks then start reading the
+same input columns together, so the activations stay in L2 for more
+readers. The kernel still splits the same tiles at the same positions
+and sums the partials in the same order. This applies to the 256-row
+tile for at least 512 prompt rows and 16384 input columns, with
+fewer output columns than inputs.
+
+A kernel test compares a wide projection with whole tiles against
+three stream-K grids, using operands whose sums are exact. The full
+Glimmer logit comparisons and all three corpus traces still matched.

@@ -13461,6 +13461,63 @@ mod tests {
         }
     }
 
+    /// A wide NVFP4 down projection split both between and within
+    /// stream-K tiles. Unit scales and signed unit inputs keep every
+    /// sum exact, so all assignments must match an unsplit product.
+    #[test]
+    fn nvfp4_wide_stream_k_matches_whole_tiles() {
+        use crate::ggml::{GgmlType, GgufMatrix, random_blocks};
+        let Some(be) = backend() else { return };
+        let (n, rows, tokens) = (16448usize, 145usize, 525usize);
+        let mut seed = 59;
+        let mut bytes = random_blocks(GgmlType::NVFP4, rows * n / 64, &mut seed);
+        for b in bytes.as_chunks_mut::<36>().0 {
+            b[..4].fill(0x38);
+        }
+        let m = GgufMatrix::from_bytes(GgmlType::NVFP4, &bytes, rows, n).unwrap();
+        let cw = be.upload_weight(&WeightRef::Gguf(&m)).unwrap();
+        let (k, w) = Wg::of(&cw).unwrap();
+        let x: Vec<u16> = (0..n * tokens)
+            .map(|_| half::f16::from_f32(rnd(&mut seed).signum()).to_bits())
+            .collect();
+        let xh = be.upload_bytes(x.as_ptr().cast(), 2 * x.len()).unwrap();
+        let init = vec![1f32; rows * tokens];
+        let y = be.upload_bytes(init.as_ptr().cast(), 4 * init.len()).unwrap();
+        let p = GemmH {
+            xh,
+            y,
+            n_in: n as u32,
+            n_out: rows as u32,
+            rows: tokens as u32,
+            xs: n as u32,
+            ys: rows as u32,
+            mode: 1,
+        };
+        let mut args = [&w as *const _ as *mut c_void, &p as *const _ as *mut c_void];
+        let mut want = init.clone();
+        assert!(be.launch(k.gemmh, (2, 5), 256, &mut args));
+        assert!(be.dtoh(&mut want, y));
+        let (bm, bn) = (256u32, 128u32);
+        for g in [1u32, 4, 7] {
+            let mut fix = 0u64;
+            assert_eq!(unsafe { be.cu.cuMemAlloc_v2(&mut fix, (g * bm * bn) as usize * 4) }, 0);
+            assert!(be.htod(y, &init));
+            let mut a = [args[0], args[1], &fix as *const _ as *mut c_void];
+            assert!(be.launch_shm(k.gemmhk2, (g, 1, 1), 256, GEMMHK2_SHMEM, &mut a));
+            let mut f = [args[1], a[2], &bm as *const _ as *mut c_void, &bn as *const _ as *mut c_void];
+            assert!(be.launch(k.gemmhk_fix, (g, bm * bn / 1024), 256, &mut f));
+            let mut got = vec![f32::NAN; want.len()];
+            assert!(be.dtoh(&mut got, y));
+            for (i, (&a, &b)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "grid {g}, index {i}: {a} vs {b}");
+            }
+            mem_free(&be.cu, fix);
+        }
+        be.free_weight(&cw);
+        mem_free(&be.cu, xh);
+        mem_free(&be.cu, y);
+    }
+
     /// Multiplying by the identity exposes the half GEMM's exact
     /// weight values. Exercise every code with all 256 scale bytes.
     #[test]

@@ -3215,12 +3215,32 @@ __device__ __forceinline__ void gemmhk_body(const W& w, const GemmH& p, float* f
     u32 nb = p.n_in / 32, ntm = (p.rows + BM - 1) / BM;
     u64 k0, k1;
     hk_range(p, blockIdx.x, gridDim.x, BM, BN, k0, k1);
+#if __CUDA_ARCH__ == 1210
+    // Glimmer's down projection reads up to 40 MiB of activations
+    // for 1024 tokens. Start the SMs on the same input columns so
+    // more of their loads can hit L2. Save a leading partial tile
+    // for last. The steps in each tile and its fix slot stay put.
+    u64 first = k0, split = k0;
+    if constexpr (K == K_NVFP4 && BM == 256) {
+        if (p.rows >= 512 && p.n_in >= 16384 && p.n_in > p.n_out) {
+            u64 next = (k0 + nb - 1) / nb * nb;
+            if (next < k1) split = k0 = next;
+        }
+    }
+#endif
     while (k0 < k1) {
         u32 tile = (u32)(k0 / nb), kb0 = (u32)(k0 % nb);
         u32 kb1 = (u32)min((u64)nb, kb0 + (k1 - k0));
         u32 m0 = (tile % ntm) * BM, n0 = (tile / ntm) * BN;
         gemmh_seg<K, BM, BN, NTH>(w, p, m0, n0, kb0, kb1, kb0 ? fix + (u64)blockIdx.x * BM * BN : nullptr);
         k0 += kb1 - kb0;
+#if __CUDA_ARCH__ == 1210
+        if (k0 == k1 && first < split) {
+            k0 = first;
+            k1 = split;
+            first = split;
+        }
+#endif
     }
 }
 
