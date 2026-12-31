@@ -25,7 +25,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use crate::kernels::QMat;
-use crate::kernels::simd::{reduce4, transpose16};
+use crate::kernels::simd::{bias_for_rounding, reduce4, transpose16};
 use crate::quant::QBLOCK;
 use std::arch::x86_64::*;
 
@@ -246,19 +246,6 @@ unsafe fn quantize_group<const NP: usize>(
     f: *mut f32,
     h: *mut f32,
 ) {
-    // (Bit operations as integers: the float forms are AVX-512 DQ, which this function does not
-    // enable, and were calls.)
-    let sign = _mm512_set1_epi32(i32::MIN);
-    let half = _mm512_set1_ps(0.5);
-    let one = _mm512_set1_epi32(1f32.to_bits() as i32);
-    // Round half away from zero: truncate, then one more where the fraction reaches 0.5.
-    let round = |y: __m512| {
-        let r = _mm512_roundscale_ps::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(y);
-        let d = _mm512_abs_ps(_mm512_sub_ps(y, r));
-        let up = _mm512_cmp_ps_mask::<_CMP_GE_OQ>(d, half);
-        let step = _mm512_castsi512_ps(_mm512_or_si512(one, _mm512_and_si512(_mm512_castps_si512(y), sign)));
-        _mm512_mask_add_ps(r, up, r, step)
-    };
     // `[plane][token][8]` quads of one block, then stored as `[plane][8][token]`.
     let mut quads = [[[0u32; 8]; T]; NP];
     let padded = tokens.next_multiple_of(4);
@@ -307,12 +294,18 @@ unsafe fn quantize_group<const NP: usize>(
                 for p in 0..NP {
                     let (sp, ip) = (scale[p][k], mult[p][k]);
                     for (h, eh) in e.iter_mut().enumerate() {
-                        let mut r = round(_mm512_mul_ps(*eh, _mm512_set1_ps(ip)));
+                        // The last plane goes straight to integer bytes.
+                        // Earlier planes also need the rounded float to
+                        // subtract from the next residual.
+                        let mut r = bias_for_rounding(_mm512_mul_ps(*eh, _mm512_set1_ps(ip)));
+                        if p + 1 < NP {
+                            r = _mm512_roundscale_ps::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(r);
+                        }
                         if p > 0 {
-                            // (A residual is within half a step of the plane before: 127 of this one's.)
+                            // Clamping to integer bounds commutes with truncation.
                             r = _mm512_max_ps(_mm512_min_ps(r, _mm512_set1_ps(127.0)), _mm512_set1_ps(-128.0));
                         }
-                        let i = _mm512_cvtepi32_epi8(_mm512_cvtps_epi32(r));
+                        let i = _mm512_cvtepi32_epi8(_mm512_cvttps_epi32(r));
                         _mm_storeu_si128(
                             (quads[p][c].as_mut_ptr() as *mut __m128i).add(h),
                             _mm_xor_si128(i, _mm_set1_epi8(-128)),
@@ -862,10 +855,19 @@ mod tests {
         if !cpu_has_vnni512() {
             return;
         }
-        let (t, n_in) = (19, 96);
+        let (t, n_in) = (19, 256);
         let mut x = input(t, n_in);
         x[..32].copy_from_slice(&std::array::from_fn::<f32, 32, _>(|i| (i as f32 - 16.0) / 2.0));
         x[32..64].fill(0.0);
+        // Unit scale, every possible half-integer, and several
+        // neighbors on each side. Include both signs in each block.
+        for (k, block) in x[64..].chunks_exact_mut(32).take(127).enumerate() {
+            block[0] = 127.0;
+            for (j, v) in block[1..].iter_mut().enumerate() {
+                let mag = f32::from_bits((k as f32 + 0.5).to_bits() + j as u32 / 2 - 8);
+                *v = if j % 2 == 0 { mag } else { -mag };
+            }
+        }
         let nb = n_in / 32;
         for np in 1..=MAX_PLANES {
             let got = I8Act::new(&x, t, n_in, np);

@@ -194,6 +194,25 @@ impl LoadW4 for f32 {
     }
 }
 
+/// Add with the sign of x, then truncate to round ties away. This is
+/// the f32 just below 0.5. At a half-integer the sum rounds to the
+/// next integer in magnitude, even at 0.5 (a tie to even). The f32
+/// just below the half-integer still rounds below that integer. Using
+/// 0.5 itself would incorrectly round 0.49999997 to 1.
+pub(crate) const ROUND_BIAS: f32 = f32::from_bits(0x3eff_ffff);
+
+/// Apply the signed bias for rounding byte values by truncation.
+/// Use integer bit operations so this needs no AVX-512DQ.
+///
+/// # Safety
+/// The CPU has AVX-512F.
+#[inline(always)]
+pub(crate) unsafe fn bias_for_rounding(x: __m512) -> __m512 {
+    let sign = _mm512_and_si512(_mm512_set1_epi32(i32::MIN), _mm512_castps_si512(x));
+    let adj = _mm512_or_si512(_mm512_set1_epi32(ROUND_BIAS.to_bits() as i32), sign);
+    _mm512_add_ps(x, _mm512_castsi512_ps(adj))
+}
+
 /// Reduce four 16-lane vectors with the same pairings as the
 /// AVX-512 horizontal sum or maximum. Combine the halves, then
 /// the quarters, then reduce within each 128-bit lane.

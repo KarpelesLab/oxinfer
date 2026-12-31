@@ -3,15 +3,8 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use super::{Q4Matrix, QBLOCK, QMatrix, RowOut, WeightInput};
-use crate::kernels::simd::{f16c_to_f32, reduce4};
+use crate::kernels::simd::{ROUND_BIAS, bias_for_rounding, f16c_to_f32, reduce4};
 use std::arch::x86_64::*;
-
-/// Add with the sign of x, then truncate to round ties away. This is
-/// the f32 just below 0.5. At a half-integer the sum rounds to the
-/// next integer in magnitude, even at 0.5 (a tie to even). The f32
-/// just below the half-integer still rounds below that integer. Using
-/// 0.5 itself would incorrectly round 0.49999997 to 1.
-const BIAS: f32 = f32::from_bits(0x3eff_ffff);
 
 /// One block of 32 inputs, four 256-bit or two 512-bit registers.
 trait Block: Copy {
@@ -66,7 +59,7 @@ impl Block for [__m256; 4] {
             let x = _mm256_mul_ps(a, _mm256_set1_ps(inv));
             let x = _mm256_and_ps(x, _mm256_cmp_ps::<_CMP_ORD_Q>(x, x));
             let x = _mm256_min_ps(_mm256_set1_ps(hi), _mm256_max_ps(x, _mm256_set1_ps(lo)));
-            let adj = _mm256_or_ps(_mm256_set1_ps(BIAS), _mm256_and_ps(x, sign));
+            let adj = _mm256_or_ps(_mm256_set1_ps(ROUND_BIAS), _mm256_and_ps(x, sign));
             *z = _mm256_cvttps_epi32(_mm256_add_ps(x, adj));
         }
         let w = _mm256_packs_epi16(_mm256_packs_epi32(r[0], r[1]), _mm256_packs_epi32(r[2], r[3]));
@@ -127,9 +120,7 @@ impl Block for [__m512; 2] {
             // conversion. In particular, infinity times zero casts to zero.
             let valid = _mm512_cmp_ps_mask::<_CMP_ORD_Q>(x, x);
             let x = _mm512_min_ps(_mm512_set1_ps(hi), _mm512_max_ps(x, _mm512_set1_ps(lo)));
-            let sign = _mm512_and_si512(_mm512_set1_epi32(i32::MIN), _mm512_castps_si512(x));
-            let adj = _mm512_castsi512_ps(_mm512_or_si512(_mm512_set1_epi32(BIAS.to_bits() as i32), sign));
-            *z = _mm512_cvtsepi32_epi8(_mm512_maskz_cvttps_epi32(valid, _mm512_add_ps(x, adj)));
+            *z = _mm512_cvtsepi32_epi8(_mm512_maskz_cvttps_epi32(valid, bias_for_rounding(x)));
         }
         _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(r[0]), r[1])
     }
@@ -703,7 +694,7 @@ mod tests {
             for (j, x) in blk[1..].iter_mut().enumerate() {
                 let v = f32::from_bits((k as f32 + 0.5).to_bits() + (j / 2) as u32 - 8);
                 *x = if j % 2 == 0 { v } else { -v };
-                assert_eq!((*x + BIAS.copysign(*x)).trunc(), x.round());
+                assert_eq!((*x + ROUND_BIAS.copysign(*x)).trunc(), x.round());
             }
             w.extend(blk);
         }
