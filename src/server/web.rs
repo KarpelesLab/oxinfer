@@ -1164,15 +1164,12 @@ pub(super) fn catalog(api: &Arc<Api>, w: &WebState) -> Value {
             // (LTX-2.5 is in the cache under its public mirror.)
             let base = crate::ltx::fetch_repo(base);
             let e = entries.iter().find(|e| e.repo.as_deref() == Some(base));
-            let cached = e.is_some_and(|e| match quant {
-                Some(q) => e
-                    .ggufs
-                    .iter()
-                    .any(|g| crate::model_cache::gguf_quant(g).is_some_and(|x| x.eq_ignore_ascii_case(q))),
-                None => match &file {
-                    Some((_, path)) => e.path.join(path).is_file(),
-                    None => e.usable,
-                },
+            let cached = e.is_some_and(|e| {
+                if quant.is_some() || file.is_some() || crate::model_cache::mixed_repo(base) {
+                    row.on_disk
+                } else {
+                    e.usable
+                }
             });
             m["cached"] = json!(cached);
             m["cache_bytes"] = json!(e.map(|e| e.bytes));

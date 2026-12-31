@@ -178,7 +178,7 @@ pub enum Cap {
     Tools,
     /// Typed decisions (`--decide`, `/v1/decide`).
     Decisions,
-    /// Score query and document pairs with a cross-encoder.
+    /// Rank documents with a cross-encoder or embedding model.
     Rerank,
     Embeddings,
     TextToImage,
@@ -617,6 +617,23 @@ pub const CATALOG: &[Model] = &[
         .speed(6.60, 40)
         .moe()
         .note("41 GB of it an n-gram table read a few rows a token; not run with its weights (its GGUF was)"),
+    Model::new("OBLITERATUS/Qwen4-35B-A3B-OBLITERATED", Kind::Chat, 35.0, 113.7, QWEN4)
+        .family("Qwen4-35B-A3B")
+        .speed(6.60, 40)
+        .moe()
+        .note("OBLITERATUS edit of Qwen4. BF16 with vision tower and MTP head. Loaded from headers and n-gram constants over zeros. For text, :Q4_K_M and :Q8_0 select smaller files in the same repository."),
+    Model::new("OBLITERATUS/Qwen4-35B-A3B-OBLITERATED:Q4_K_M", Kind::Chat, 35.0, 35.52, AGENT)
+        .family("Qwen4-35B-A3B")
+        .fixed(Format::GgufQ4K, "GGUF Q4_K_M")
+        .speed(2.16, 40)
+        .moe()
+        .note("OBLITERATUS edit of Qwen4. Single GGUF with the n-gram table, tested on CPU. The repository has no GGUF vision projector."),
+    Model::new("OBLITERATUS/Qwen4-35B-A3B-OBLITERATED:Q8_0", Kind::Chat, 35.0, 59.08, AGENT)
+        .family("Qwen4-35B-A3B")
+        .fixed(Format::GgufQ8, "GGUF Q8_0")
+        .speed(3.52, 40)
+        .moe()
+        .note("OBLITERATUS edit of Qwen4. Single GGUF with the n-gram table, loaded from its header over zeros. The repository has no GGUF vision projector."),
     // OpenUncensored's Qwen4: its own GGUF ran (the loader's bytes per token); the safetensors
     // release is Qwen's files with 17 shards changed (the same headers, so its bytes per token),
     // and its edit ran over unsloth's UD-Q4_K_M (--lora). bartowski's quants of it were checked
@@ -2252,10 +2269,16 @@ fn cache_folder(repo: &str) -> String {
 impl Row {
     fn new(m: &'static Model, hw: &Hardware) -> Row {
         let dir = hw.cache_dir.join(cache_folder(m.repo));
-        let on_disk = if m.repo == crate::qwen_image::omni::REPO {
+        let on_disk = if !dir.is_dir() {
+            false
+        } else if m.repo == crate::qwen_image::omni::REPO {
             crate::qwen_image::omni::ready(&dir)
+        } else if let Some((repo, quant)) = m.repo.split_once(':') {
+            crate::model_cache::cached_quant(repo, quant, Some(&hw.cache_dir)).is_some()
+        } else if let Some((_, file)) = crate::model_cache::file_spec(m.repo) {
+            dir.join(file).is_file()
         } else {
-            dir.is_dir()
+            !crate::model_cache::mixed_repo(m.repo) || crate::model_cache::has_base(&dir)
         };
         let disk_short_gb = match hw.disk_free_gb {
             Some(free) if !on_disk && m.download_gb > free => Some(m.download_gb - free),
@@ -2428,6 +2451,7 @@ pub fn derivative(m: &Model) -> Option<&'static str> {
         ("-30b-unbound", "Unbound"),
         ("uncensored", "Uncensored"),
         ("abliterated", "Abliterated"),
+        ("-obliterated", "Obliterated"),
         ("heretic", "Heretic"),
         ("/looped-", "Looped"),
     ]
@@ -3738,6 +3762,9 @@ mod tests {
                 "Qwen/Qwen4-35B-A3B",
                 "Qwen/Qwen4-35B-A3B-FP8",
                 "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M",
+                "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED",
+                "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED:Q4_K_M",
+                "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED:Q8_0",
                 "OpenUncensored/Qwen4-35B-A3B-Uncensored",
                 "OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M",
                 "bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M",
@@ -3901,6 +3928,34 @@ mod tests {
         let full = CATALOG.iter().find(|m| m.repo == "sand-ai/MAGI-2").unwrap();
         let gb: Vec<i64> = variants_of(full).iter().map(|v| v.3.round() as i64).collect();
         assert_eq!(gb, [965, 561, 298]);
+    }
+
+    #[test]
+    fn cache_distinguishes_ggufs_from_the_base_in_a_mixed_repository() {
+        let mut h = hw(64.0, None, 10.0);
+        h.cache_dir = crate::testdir::path("advisor-mixed-variants");
+        let base = "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED";
+        let q4 = "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED:Q4_K_M";
+        let q8 = "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED:Q8_0";
+        let dir = h.cache_dir.join(cache_folder(base));
+        std::fs::create_dir_all(dir.join("gguf")).unwrap();
+        std::fs::write(dir.join("gguf/model-Q4_K_M.gguf"), b"GGUF").unwrap();
+        let row = |id| Row::new(lookup(id).unwrap(), &h);
+        let specs = || crate::model_cache::entry_at(&dir).unwrap().specs();
+        assert!(row(q4).on_disk && !row(q8).on_disk && !row(base).on_disk);
+        assert_eq!(specs(), [q4]);
+        assert_eq!(derivative(row(q4).model), Some("Obliterated"));
+        assert!(row(base).model.can(Cap::ImageInput));
+        assert!(!row(q4).model.can(Cap::ImageInput));
+        std::fs::write(dir.join("config.json"), "{}").unwrap();
+        assert!(!row(base).on_disk);
+        std::fs::write(dir.join("model.safetensors.index.json"), r#"{"weight_map":{"a":"p1","b":"p2"}}"#).unwrap();
+        std::fs::write(dir.join("p1"), b"test").unwrap();
+        assert!(!row(base).on_disk);
+        std::fs::write(dir.join("p2"), b"test").unwrap();
+        assert!(row(base).on_disk && !row(q8).on_disk);
+        assert_eq!(specs(), [q4, base]);
+        std::fs::remove_dir_all(&h.cache_dir).unwrap();
     }
 
     #[test]

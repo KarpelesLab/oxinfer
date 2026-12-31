@@ -66,7 +66,11 @@ impl Entry {
                 _ => out.push(self.path.join(g).to_string_lossy().into_owned()),
             }
         }
-        if self.ggufs.is_empty() || has_config(&self.path) {
+        if let Some(repo) = self.repo.as_deref().filter(|r| mixed_repo(r)) {
+            if has_base(&self.path) {
+                out.push(repo.to_owned());
+            }
+        } else if self.ggufs.is_empty() || has_config(&self.path) {
             match &self.repo {
                 Some(r) if self.ggufs.is_empty() => out.push(r.clone()),
                 _ => out.push(self.path.to_string_lossy().into_owned()),
@@ -157,6 +161,46 @@ pub fn pick_quant_message(repo: &str, files: &[&str]) -> String {
 /// The cache directory: `cache_dir`, else `$OXINFER_CACHE`, else `~/.cache/oxinfer/hub`.
 pub fn root(cache_dir: Option<&Path>) -> PathBuf {
     cache_dir.map(Path::to_path_buf).unwrap_or_else(crate::advisor::default_cache_dir)
+}
+
+// A repository can publish both its safetensors and several independent
+// GGUFs. A quant download alone must never make the larger base look ready.
+pub(crate) fn mixed_repo(repo: &str) -> bool {
+    crate::advisor::lookup(repo).is_some_and(|m| matches!(m.source, crate::advisor::Source::Safetensors))
+        && crate::advisor::CATALOG
+            .iter()
+            .any(|m| m.repo.split_once(':').is_some_and(|(r, _)| r.eq_ignore_ascii_case(repo)))
+}
+
+pub(crate) fn has_base(dir: &Path) -> bool {
+    if !dir.join("config.json").is_file() {
+        return false;
+    }
+    let index = dir.join("model.safetensors.index.json");
+    dir.join("model.safetensors").is_file()
+        || (index.metadata().is_ok_and(|m| m.is_file() && m.len() <= 16 << 20)
+            && crate::safetensors::indexed_shards(dir, &index).is_ok_and(|v| !v.is_empty() && v.iter().all(|p| p.is_file())))
+}
+
+// The same check for CLI estimates, server admission and catalog queries.
+// Check all parts, even in a build that only opens local files.
+pub(crate) fn cached_quant(repo: &str, quant: &str, cache: Option<&Path>) -> Option<PathBuf> {
+    #[cfg(feature = "hf")]
+    {
+        crate::hf::cached_gguf(repo, quant, cache)
+    }
+    #[cfg(not(feature = "hf"))]
+    {
+        let dir = root(cache).join(repo.replace('/', "--"));
+        let e = entry_at(&dir).ok()?;
+        let suffix = format!("{quant}.gguf").to_ascii_lowercase();
+        let name = e
+            .ggufs
+            .iter()
+            .find(|f| f.to_ascii_lowercase().ends_with(&suffix) || gguf_quant(f).is_some_and(|q| q.eq_ignore_ascii_case(quant)))?;
+        let path = dir.join(name);
+        crate::gguf::split_files(&path).ok().map(|_| path)
+    }
 }
 
 fn has_config(dir: &Path) -> bool {

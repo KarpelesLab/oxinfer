@@ -891,6 +891,7 @@ impl Registry {
         local_path(&spec.source, cache).is_some()
             || (spec.source != crate::qwen_image::omni::REPO
                 && !spec.source.contains(':')
+                && !crate::model_cache::mixed_repo(&spec.source)
                 && crate::model_cache::folder_of(&spec.source, cache).is_some_and(|f| f.is_dir()))
     }
 
@@ -2385,16 +2386,8 @@ fn local_path(source: &str, cache_dir: Option<&Path>) -> Option<PathBuf> {
     match quant {
         // The file a load opens, as the fetch names it: one file, or the first part of a model
         // in several, at the top of the repository's folder or in a folder of it.
-        #[cfg(feature = "hf")]
-        Some(q) => crate::hf::cached_gguf(repo, q, cache_dir),
-        #[cfg(not(feature = "hf"))]
-        Some(q) => {
-            let want = format!("{}.gguf", q.to_ascii_lowercase());
-            std::fs::read_dir(&dir).ok()?.flatten().map(|e| e.path()).find(|f| {
-                f.file_name()
-                    .is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().ends_with(&want))
-            })
-        }
+        Some(q) => crate::model_cache::cached_quant(repo, q, cache_dir),
+        None if crate::model_cache::mixed_repo(repo) => crate::model_cache::has_base(&dir).then_some(dir),
         None if repo == crate::qwen_image::omni::REPO => crate::qwen_image::omni::ready(&dir).then_some(dir),
         None => ["config.json", "model_index.json", "modules.json", "meta.yaml", "params.json"]
             .iter()

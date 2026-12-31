@@ -372,8 +372,7 @@ fn cached_quant(ctx: &Context<'_>, source: &str) -> bool {
     ModelSpec::new(source).is_ok_and(|s| ctx.api.models.downloaded(&s))
 }
 
-// The advisor's on_disk means the repository directory exists. Use the file-level
-// cache status instead, and recompute disk shortage accordingly.
+// Use the web catalog's cache status and recompute disk shortage accordingly.
 // cache_bytes likewise covers the entire repository, not just the selected GGUF.
 fn normalize(model: &mut Value, free: Option<f64>) {
     let cached = model["cached"] == true;
@@ -400,9 +399,6 @@ fn catalog(ctx: &Context<'_>, args: &Value) -> Result {
         info["calibrated"] = catalog["calibrated"].take();
         let mut rows = catalog["models"].as_array_mut().map(std::mem::take).unwrap_or_default();
         for model in &mut rows {
-            if let Some(source) = model["model"].as_str().filter(|s| s.contains(':')) {
-                model["cached"] = json!(cached_quant(ctx, source));
-            }
             normalize(model, free);
         }
         rows

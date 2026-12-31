@@ -1179,7 +1179,7 @@ pub(crate) fn is_shard_name(name: &str) -> bool {
 
 /// The index repeats the shard name for each tensor (60,861 names for
 /// four shards in NemoChonk Nano). Keep only the distinct names, in order.
-fn indexed_shards(dir: &Path, idx: &Path) -> Result<Vec<PathBuf>> {
+pub(crate) fn indexed_shards(dir: &Path, idx: &Path) -> Result<Vec<PathBuf>> {
     use serde::de::{MapAccess, Visitor};
     use std::collections::BTreeSet;
 
