@@ -1707,7 +1707,7 @@ pub unsafe fn dots_avx2<T: crate::kernels::KvElem>(q: *const f32, hd: usize, key
 /// `out[r][c] = sum_j w[r * ws + j] * values[j * stride + c]` for the first columns `c` of `hd`,
 /// from zero (or, with `add`, from what `out` holds) in order of `j`, a multiply then an add (the
 /// bits of an `axpy` per key into the row); returns the number of columns done (the rest is the
-/// caller's). The sums of up to four
+/// caller's). The sums of up to six
 /// rows stay in registers while the keys pass, so each value is loaded once for
 /// the rows that share it and nothing is stored per key.
 ///
@@ -1733,14 +1733,31 @@ pub unsafe fn weighted_values<T: crate::kernels::KvElem>(
     // each head in registers and reuse each weight across them.
     while r < rows {
         let left = rows - r;
-        let g = if wide && left >= 4 { 4 } else { left.min(2) };
+        // Up to 24 accumulators. With seven or eight rows left, prefer
+        // 4+3 or 4+4 to a final block of only one or two rows.
+        let g = if !wide {
+            left.min(2)
+        } else if left == 7 || left == 8 {
+            4
+        } else {
+            left.min(6)
+        };
         let pass = match (wide, g) {
             (true, 1) if hd.is_multiple_of(256) => weighted_avx512::<T, 1, 16>,
+            (true, 1) if hd.is_multiple_of(192) => weighted_avx512::<T, 1, 12>,
             (true, 1) if hd.is_multiple_of(128) => weighted_avx512::<T, 1, 8>,
+            (true, 1) if hd.is_multiple_of(96) => weighted_avx512::<T, 1, 6>,
             (true, 1) => weighted_avx512::<T, 1, 4>,
             (true, 2) if hd.is_multiple_of(128) => weighted_avx512::<T, 2, 8>,
+            (true, 2) if hd.is_multiple_of(96) => weighted_avx512::<T, 2, 6>,
             (true, 2) => weighted_avx512::<T, 2, 4>,
-            (true, _) => weighted_avx512::<T, 4, 4>,
+            (true, 3) if hd.is_multiple_of(128) => weighted_avx512::<T, 3, 8>,
+            (true, 3) if hd.is_multiple_of(96) => weighted_avx512::<T, 3, 6>,
+            (true, 3) => weighted_avx512::<T, 3, 4>,
+            (true, 4) if hd.is_multiple_of(96) => weighted_avx512::<T, 4, 6>,
+            (true, 4) => weighted_avx512::<T, 4, 4>,
+            (true, 5) => weighted_avx512::<T, 5, 4>,
+            (true, _) => weighted_avx512::<T, 6, 4>,
             (false, 1) if hd.is_multiple_of(64) => weighted_avx2::<T, 1, 8>,
             (false, 1) => weighted_avx2::<T, 1, 4>,
             (false, _) => weighted_avx2::<T, 2, 4>,

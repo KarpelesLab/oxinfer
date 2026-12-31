@@ -5851,7 +5851,7 @@ mod tests {
     #[test]
     fn attention_kernels_match_dot_and_axpy_bitwise() {
         let mut seed = 31u64;
-        for hd in [1usize, 7, 8, 16, 24, 48, 64, 100, 128, 200, 256] {
+        for hd in [1usize, 7, 8, 16, 24, 48, 64, 96, 100, 128, 192, 200, 256] {
             for n in [0usize, 1, 3, 4, 5, 8, 13, 16, 21, 32] {
                 let stride = 3 * hd + 5;
                 let keys: Vec<f32> = (0..n.max(1) * stride).map(|_| lcg(&mut seed)).collect();
@@ -5869,7 +5869,7 @@ mod tests {
                     let want = dot_kv(&q, &half[j * stride..j * stride + hd]);
                     assert_eq!(g.to_bits(), want.to_bits(), "half dots hd {hd} key {j} of {n}");
                 }
-                for rows in 1..=7 {
+                for rows in (1..=9).chain([12, 16, 32]) {
                     let w: Vec<f32> = (0..rows * n).map(|_| lcg(&mut seed)).collect();
                     let mut want = vec![0f32; rows * hd];
                     for j in 0..n {
