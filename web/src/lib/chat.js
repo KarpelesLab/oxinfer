@@ -100,7 +100,7 @@ export class HttpChat {
     this.supports = { images: true, tools: true, think: true, stages: true };
   }
 
-  userMessage(text, media) {
+  userMessage(text, media, detail = false) {
     if (!media?.length) return { role: 'user', content: text };
     const parts = [];
     for (const m of media) {
@@ -113,12 +113,12 @@ export class HttpChat {
       }
     }
     if (text) parts.push({ type: 'text', text });
-    return { role: 'user', content: parts };
+    return { role: 'user', content: parts, ...(detail ? { pan_and_scan: true } : {}) };
   }
 
   async send(text, s, hooks) {
     this.stopped = false;
-    const turn = [this.userMessage(text, s.images)];
+    const turn = [this.userMessage(text, s.images, s.detail)];
     const tools = s.tools ? TOOL_SPECS.map((t) => ({ type: 'function', function: t })) : undefined;
     let promptTokens = 0;
     let tokens = 0;

@@ -310,6 +310,7 @@ onMounted(async () => {
         v-else-if="mode === 'chat'"
         :session="httpSession"
         :model-name="chatModel"
+        :model-source="chatModelInfo?.source"
         :ready="!!chatModelInfo"
         :log="log"
         :system="nativeSystem"

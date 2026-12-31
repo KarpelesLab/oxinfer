@@ -34,6 +34,8 @@ struct InMessage {
     role: Role,
     text: String,
     media: Vec<MediaPart>,
+    pan_and_scan: bool,
+    max_soft_tokens: usize,
     /// The text and image parts in the order sent ([`Message::parts`]), for a content of
     /// several parts that are text and images only; else empty.
     parts: Vec<Part>,
@@ -552,6 +554,16 @@ fn tools(v: &Value) -> ApiResult<(Vec<ToolSpec>, ToolChoice, Vec<String>)> {
     Ok((out, choice, namespaced))
 }
 
+/// A token budget can also set the target image area. Bound it before
+/// multiplying by a model's pixel count per token in the image processors.
+fn image_budget(v: &Value) -> ApiResult<Option<usize>> {
+    let n = count(v, "max_soft_tokens")?;
+    if n.is_some_and(|n| n > 65536) {
+        return Err(ApiError::bad("max_soft_tokens cannot exceed 65536").param("max_soft_tokens"));
+    }
+    Ok(n)
+}
+
 impl ChatRequest {
     fn parse(v: &Value) -> ApiResult<Self> {
         Self::parse_with(v, OPENAI_MAX_STOP)
@@ -565,6 +577,8 @@ impl ChatRequest {
             .and_then(Value::as_array)
             .filter(|m| !m.is_empty())
             .ok_or_else(|| ApiError::bad("messages must be a non-empty array").param("messages"))?;
+        let pan_and_scan = boolean(v, "pan_and_scan")?.unwrap_or(false);
+        let max_soft_tokens = image_budget(v)?.unwrap_or(0);
         let mut messages: Vec<InMessage> = Vec::new();
         for m in msgs {
             let role = match m.get("role").and_then(Value::as_str) {
@@ -642,6 +656,8 @@ impl ChatRequest {
                 role,
                 text,
                 media,
+                pan_and_scan: boolean(m, "pan_and_scan")?.unwrap_or(pan_and_scan),
+                max_soft_tokens: image_budget(m)?.unwrap_or(max_soft_tokens),
                 parts,
                 tool_calls: calls,
                 name,
@@ -799,7 +815,11 @@ fn no_image_input(model: &str, why: &str) -> ApiError {
 
 impl InMessage {
     /// The engine's message, `media` being this one's attachments as files.
-    fn to_message(&self, media: Attachments) -> Message {
+    fn to_message(&self, mut media: Attachments) -> Message {
+        if !media.images.is_empty() {
+            media.pan_and_scan = self.pan_and_scan;
+            media.max_soft_tokens = self.max_soft_tokens;
+        }
         let mut msg = Message::new(self.role, self.text.clone()).with_media(media);
         msg.parts = self.parts.clone();
         msg.tool_calls = self.tool_calls.iter().map(|(_, c)| c.clone()).collect();
@@ -2904,6 +2924,27 @@ mod tests {
             bad[key] = v;
             assert_eq!(request(&api, "/v1/rerank", bad, 400)["error"]["param"], key);
         }
+    }
+
+    #[test]
+    fn image_detail_settings_follow_their_turn() {
+        let mut v = json!({"model":"m","pan_and_scan":true,"max_soft_tokens":512,"messages":[
+            {"role":"user","content":[{"type":"image_url","image_url":{"url":"a.png"}}]},
+            {"role":"user","pan_and_scan":false,"max_soft_tokens":70,"content":[{"type":"image_url","image_url":{"url":"b.png"}}]}
+        ]});
+        let r = ChatRequest::parse(&v).unwrap();
+        for (i, settings) in [(true, 512), (false, 70)].into_iter().enumerate() {
+            let msg = r.messages[i].to_message(Attachments {
+                images: vec!["a.png".into()],
+                ..Default::default()
+            });
+            assert_eq!((msg.media.pan_and_scan, msg.media.max_soft_tokens), settings);
+        }
+        v["max_soft_tokens"] = json!(65537);
+        assert!(ChatRequest::parse(&v).is_err());
+        v["max_soft_tokens"] = json!(0);
+        v["messages"][1]["pan_and_scan"] = json!(1);
+        assert!(ChatRequest::parse(&v).is_err());
     }
 
     #[test]

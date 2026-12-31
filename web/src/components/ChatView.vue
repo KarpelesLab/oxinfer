@@ -10,6 +10,7 @@ import { runTool } from '../lib/tools.js';
 const props = defineProps({
   session: { type: Object, default: null },
   modelName: { type: String, default: '' },
+  modelSource: { type: String, default: '' },
   // The session can take a message (a model is loaded and idle).
   ready: { type: Boolean, default: false },
   log: { type: Function, default: () => {} },
@@ -40,6 +41,8 @@ const error = ref('');
 const transcript = ref(null);
 const attachments = ref([]); // { url, kind, name }
 const fileInput = ref(null);
+const detail = ref(false);
+const canCrop = computed(() => props.native && /minicpm[-_ ]?o|gemma[-_ ]?3[-_ ]/i.test([props.modelSource, props.modelName].join(' ')));
 
 watch(
   () => props.system,
@@ -51,6 +54,7 @@ watch(
   () => props.session,
   () => {
     messages.value = [];
+    detail.value = false;
     stats.value = null;
     error.value = '';
   },
@@ -84,6 +88,7 @@ async function send() {
   if (!canSend.value || !props.session) return;
   draft.value = '';
   const media = attachments.value;
+  const useDetail = canCrop.value && detail.value && media.some((m) => m.kind === 'image');
   attachments.value = [];
   error.value = '';
   stage.value = '';
@@ -96,7 +101,7 @@ async function send() {
   try {
     stats.value = await props.session.send(
       text,
-      { images: media, system: systemText.value.trim(), think: think.value, maxTokens: maxTokens.value, temperature: temperature.value, topP: topP.value, noRepeatNgram: noRepeatNgram.value, tools: useTools.value },
+      { images: media, detail: useDetail, system: systemText.value.trim(), think: think.value, maxTokens: maxTokens.value, temperature: temperature.value, topP: topP.value, noRepeatNgram: noRepeatNgram.value, tools: useTools.value },
       {
         onText(t, thinking) {
           reply.text = t;
@@ -267,6 +272,9 @@ defineExpose({ newConversation, send, draft, messages, useTools });
             {{ a.kind }}: {{ a.name }}
             <button type="button" class="link" :aria-label="`Remove ${a.name}`" @click="attachments.splice(i, 1)">×</button>
           </span>
+          <label v-if="canCrop && attachments.some((a) => a.kind === 'image')" title="Include detail crops for large MiniCPM-o images or elongated Gemma 3 images. This uses more tokens.">
+            <input v-model="detail" type="checkbox" /> Include detail crops
+          </label>
         </div>
         <textarea
           v-model="draft"

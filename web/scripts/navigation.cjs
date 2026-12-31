@@ -9,17 +9,22 @@ async function smoke(page, url) {
   page.on('pageerror', (e) => errors.push(e.message));
   let admin = false;
   let release;
+  let chat;
   const cluster = new Promise((resolve) => { release = resolve; });
   await page.route(/\/(api|v1)\//, async (route) => {
     const pathname = new URL(route.request().url()).pathname;
     const send = (json) => route.fulfill({ json });
     if (pathname === '/api/web/info') return send({ oxinfer: true });
     if (pathname === '/api/web/status') {
-      return send({ role: admin ? 'admin' : 'user', admin, models: [], downloads: [], cluster: admin ? 0 : 1 });
+      return send({ role: admin ? 'admin' : 'user', admin, models: [{ id: 'local', source: 'AtomicChat/MiniCPM-o-5_5-Uncensored-GGUF', kind: 'chat', loaded: true }], downloads: [], cluster: admin ? 0 : 1 });
     }
     if (pathname === '/v1/cluster/models') {
       await cluster;
       return send({ members: [], models: [] });
+    }
+    if (pathname === '/v1/chat/completions') {
+      chat = route.request().postDataJSON();
+      return route.fulfill({ contentType: 'text/event-stream', body: 'data: [DONE]\n\n' });
     }
     if (!admin) errors.push(pathname);
     if (pathname === '/api/web/cache') return send({ entries: [] });
@@ -50,6 +55,16 @@ async function smoke(page, url) {
     await page.locator('nav a[aria-current="page"][href*="mode=chat"]').waitFor();
   }
   assert.deepEqual(errors, []);
+
+  // The source identifies a model listed under an alias. The detail
+  // option belongs to the turn so replaying history keeps its crops.
+  await page.locator('input[type=file]').setInputFiles({ name: 'test.png', mimeType: 'image/png', buffer: Buffer.from('test') });
+  await page.getByLabel('Include detail crops').check();
+  await page.getByRole('button', { name: 'Send', exact: true }).click();
+  await page.getByRole('button', { name: 'Stop', exact: true }).waitFor({ state: 'hidden' });
+  assert.equal(chat.model, 'local');
+  assert.equal(chat.messages.at(-1).pan_and_scan, true);
+  assert.equal(chat.messages.at(-1).content[0].type, 'image_url');
 
   admin = true;
   await page.goto(url + '?mode=keys');

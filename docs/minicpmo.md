@@ -11,6 +11,7 @@ vocoder and continuous full-duplex conversation are outside this integration.
 ```sh
 model=AtomicChat/MiniCPM-o-5_5-Uncensored-GGUF:Q4_K_M
 oxinfer --model "$model" --mmap --image photo.png --prompt 'Describe the picture.'
+oxinfer --model "$model" --mmap --image page.png --pan-and-scan --max-soft-tokens 640 --prompt 'Read the labels.'
 oxinfer --model "$model" --mmap --audio speech.wav --prompt 'Transcribe this clip.'
 oxinfer --model "$model" --mmap --video clip.mp4 --video-frames 8 --prompt 'What changes?'
 ```
@@ -26,9 +27,17 @@ its directory. You can also select the vision file with `--mmproj FILE`.
 | `vision/MiniCPM-o-5_5-vision-F16.gguf` | Images and sampled frames | 1.11 GB |
 | `audio/MiniCPM-o-5_5-audio-F16.gguf` | Audio input | 0.63 GB |
 
-The model processes a whole image per attachment, without extra high-resolution
-slices. An ordinary square image gives an 8 by 8 token grid. Video uses the
-same encoder on frames in order, by default one frame per second up to 16.
+By default each image gets a single overview. A square image gives an 8 by 8
+token grid. For small text and fine detail, `--pan-and-scan` adds up to nine
+crops on photos larger than 448 × 448 pixels by area. The processor resizes
+the image once for all the crops, then encodes them in row order on a shared
+spatial grid. An 896 × 896 image uses 64 overview tokens and four crops of
+64 tokens each. Encoding the extra crops and processing a longer prompt
+both cost time. `--max-soft-tokens` limits the visual tokens per photo.
+If the detail grid does not fit, the overview alone is used. The budget must
+cover at least the overview. Delimiters and line breaks count separately.
+
+Video uses the same encoder without detail crops on frames in order, by default one frame per second up to 16.
 Supply sound separately with `--audio` if needed. The audio path uses mono
 16 kHz samples, 30-second chunks and about ten embedding rows per second.
 An audio clip must contain at least 1,281 samples after resampling.
@@ -43,7 +52,11 @@ For `/v1/chat/completions` and `oxinfer_chat`, pass OpenAI messages with
 `image_url`, `video_url` or `input_audio` user content parts. Multiple kinds
 can appear in a turn. Audio takes base64 in `input_audio.data` and a format
 such as `wav` in `input_audio.format`. The server lists the available inputs
-according to the installed encoders. The web chat uses the same route.
+according to the installed encoders. For detail crops, set `pan_and_scan` to
+`true` and optionally set `max_soft_tokens` on the request or on individual
+user messages. Message settings take precedence. Web chat offers **Include
+detail crops** when you attach an image. This setting travels with that
+message when you continue the conversation.
 
 ## Verification
 
@@ -53,5 +66,8 @@ test sentence and identified the colors of circles in separate images.
 A combined turn distinguished the color shown from the one in the spoken
 sentence. The CLI recovered the order of three colors in a frame sequence.
 The encoder tests compare with independent float32 calculations on the real
-F16 sidecars. These checks cover Q4_K_M and whole images. The LCO variants
-have a separate expert layout and have not been validated.
+F16 sidecars. On the same 896 × 896 image, HTTP chat read four labels in
+the correct order with either setting. The whole prompt used 102 tokens
+with the overview and 367 with the crops. An 80-token visual budget
+restored the 102-token prompt. The LCO variants have a separate expert
+layout and have not been validated.
