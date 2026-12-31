@@ -613,15 +613,25 @@ pub(super) unsafe fn rows<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32,
             Q6_K => return with_inputs::<TC>(m.kind, x, |packed| rows_scaled::<TC, 210, 32>(m, x, y, ys, r0..r1, packed)),
             IQ4_XS => return with_inputs::<TC>(m.kind, x, |packed| rows_scaled::<TC, 136, 128>(m, x, y, ys, r0..r1, packed)),
             NVFP4 => return with_inputs::<TC>(m.kind, x, |packed| rows_nvfp4::<TC>(m, x, y, ys, r0, r1, packed)),
-            Q8_0 => return with_inputs::<TC>(m.kind, x, |packed| rows_symmetric::<TC, false>(m, x, y, ys, r0, r1, packed)),
-            MXFP4 => return with_inputs::<TC>(m.kind, x, |packed| rows_symmetric::<TC, true>(m, x, y, ys, r0, r1, packed)),
+            Q8_0 => return with_inputs::<TC>(m.kind, x, |packed| rows_b32::<TC, 34, 128>(m, x, y, ys, r0, r1, packed)),
+            MXFP4 => return with_inputs::<TC>(m.kind, x, |packed| rows_b32::<TC, 17, 128>(m, x, y, ys, r0, r1, packed)),
             IQ3_XXS | IQ3_S if !m.x4 && iq3_on() => {
                 return with_inputs::<TC>(m.kind, x, |packed| rows_iq3::<TC>(m, x, y, ys, r0, r1, packed));
             }
             IQ2_XXS | IQ2_XS | IQ2_S | IQ1_S | IQ1_M if !m.x4 && grid_on() => {
                 return with_inputs::<TC>(m.kind, x, |packed| rows_grid::<TC>(m, x, y, ys, r0, r1, packed));
             }
-            _ if b32_kind(m.kind) && !m.x4 && b32_on() => return rows_b32::<TC>(m, x, y, ys, r0, r1),
+            _ if b32_kind(m.kind) && !m.x4 && b32_on() => {
+                let run = match m.kind {
+                    Q4_0 => rows_b32::<TC, 18, 8>,
+                    Q4_1 => rows_b32::<TC, 20, 8>,
+                    Q5_0 => rows_b32::<TC, 22, 16>,
+                    Q5_1 => rows_b32::<TC, 24, 16>,
+                    IQ4_NL => rows_b32::<TC, 18, 128>,
+                    _ => unreachable!(),
+                };
+                return with_inputs::<TC>(m.kind, x, |packed| run(m, x, y, ys, r0, r1, packed));
+            }
             _ => {}
         }
     }
@@ -806,103 +816,6 @@ unsafe fn mx_block(p: *const u8, bias: i8) -> ([__m512i; 4], __m256) {
         *v = map_nibbles::<false>(_mm256_set_m128i(b, a), lut);
     }
     (w, mx_scales(p))
-}
-
-/// Decode eight Q8_0 or MXFP4 blocks. For multiple tokens, transpose
-/// the packed words to match the activation columns.
-#[inline(always)]
-unsafe fn symmetric_weights<const TC: usize, const MX: bool>(p: *const u8) -> ([__m512i; 4], __m256) {
-    let (w, s) = if MX {
-        mx_block(p, -128)
-    } else {
-        let d: [u16; 8] = std::array::from_fn(|i| p.add(i * 34).cast::<u16>().read_unaligned());
-        let s = _mm256_cvtph_ps(_mm_loadu_si128(d.as_ptr().cast()));
-        let mut w = [_mm512_setzero_si512(); 4];
-        for (i, vw) in w.iter_mut().enumerate() {
-            let q = p.add(i * 68 + 2);
-            let a = _mm256_loadu_si256(q.cast());
-            let b = _mm256_loadu_si256(q.add(34).cast());
-            let v = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(a), b);
-            *vw = _mm512_xor_si512(v, _mm512_set1_epi8(-128));
-        }
-        (w, s)
-    };
-    (weight_words::<TC>(w), s)
-}
-
-/// Eight consecutive Q8_0 or MXFP4 blocks, keeping both 16-value dot products of
-/// each block separate until after applying the float scale. Flipping the
-/// high bit adds 128 to each signed byte for `vpdpbusd`. `n32h` supplies
-/// a quarter of the corresponding correction.
-///
-/// # Safety
-/// As `rows` for plain Q8_0 (or MXFP4 for MX) with a multiple of 256
-/// columns. The CPU also has AVX-512 BW and VNNI.
-#[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx2,fma,f16c")]
-unsafe fn rows_symmetric<const TC: usize, const MX: bool>(
-    m: &GgufMatrix,
-    x: &Act,
-    y: *mut f32,
-    ys: usize,
-    r0: usize,
-    r1: usize,
-    packed: &[[__m512i; 4]],
-) {
-    let n = m.n_in;
-    let ahead = stream_ahead(m);
-    let size = if MX { 8 * 17 } else { 8 * 34 };
-    if TC >= 2 {
-        let ahead = 2 * ahead;
-        let mut r = r0;
-        while r < r1 {
-            let rr = (r1 - r).min(2);
-            let mut acc = [_mm256_setzero_ps(); 2];
-            let a = m.row(r).chunks_exact(size);
-            let b = m.row(r + rr - 1).chunks_exact(size);
-            let future = (r + ahead < r1).then(|| m.row(r + ahead).as_ptr());
-            let future_b = (r + ahead + 1 < r1).then(|| m.row(r + ahead + 1).as_ptr());
-            for (sb, (a, b)) in a.zip(b).enumerate() {
-                prefetch_step(future, sb, size);
-                prefetch_step(future_b, sb, size);
-                let (wa, sa) = symmetric_weights::<TC, MX>(a.as_ptr());
-                let (wb, scale_b) = symmetric_weights::<TC, MX>(b.as_ptr());
-                let mut p = pair_terms::<TC, 128>(x, packed, n, sb, [wa, wb], [per16(sa), per16(scale_b)]);
-                // Lane 2b holds block b's sum of two scaled half-blocks.
-                for row in &mut p {
-                    for v in row {
-                        *v = _mm512_add_ps(*v, _mm512_permute_ps::<0xb1>(*v));
-                    }
-                }
-                add_block_pair(&p, &mut acc);
-            }
-            store_pair::<TC>(acc, y, ys, r, rr);
-            r += rr;
-        }
-        return;
-    }
-
-    // Keep the one-token reads sequential. Form all eight sums at
-    // once, then add the even lanes in block order.
-    for r in r0..r1 {
-        let future = (r + ahead < r1).then(|| m.row(r + ahead).as_ptr());
-        let mut acc = 0f32;
-        for (sb, b) in m.row(r).chunks_exact(size).enumerate() {
-            prefetch_step(future, sb, size);
-            let (w, s) = symmetric_weights::<1, MX>(b.as_ptr());
-            let at = sb * QK_K;
-            let off = _mm512_loadu_si512(x.n32h.add(at / 16).cast());
-            let sum = group_dot::<1>(w, x, packed, at, dot_bias::<128>(off));
-            let xs = _mm256_mul_ps(s, _mm256_loadu_ps(x.s.add(at / 32)));
-            let p = _mm512_mul_ps(per16(xs), _mm512_cvtepi32_ps(sum));
-            let t = _mm512_add_ps(p, _mm512_permute_ps::<0xb1>(p));
-            let mut terms = [0f32; 16];
-            _mm512_storeu_ps(terms.as_mut_ptr(), t);
-            for pair in terms.as_chunks::<2>().0 {
-                acc += pair[0];
-            }
-        }
-        *y.add(r) = acc;
-    }
 }
 
 /// Four consecutive NVFP4 blocks in column order for row expansion.
@@ -1259,16 +1172,15 @@ unsafe fn rows_nvfp4<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: 
     }
 }
 
-/// The formats of [`rows_b32`].
+/// The 4- and 5-bit formats controlled by `OXINFER_B32`.
 fn b32_kind(kind: GgmlType) -> bool {
     use GgmlType::*;
     matches!(kind, Q4_0 | Q4_1 | Q5_0 | Q5_1 | IQ4_NL)
 }
 
 /// How many tokens share a VNNI weight decode in one group.
-/// The [`rows_b32`] formats switch to [`rows_lanes`] after
-/// seven tokens. The other kernels are faster through all eight
-/// columns. Set `OXINFER_COLS` to compare the two paths.
+/// The VNNI decoders share the weights for up to eight tokens.
+/// Set `OXINFER_COLS` to compare with [`rows_lanes`].
 pub(super) fn wide_cols(m: &GgufMatrix, t: usize) -> bool {
     use GgmlType::*;
     // The wide row kernels consume full 256-value groups. A shorter
@@ -1280,8 +1192,7 @@ pub(super) fn wide_cols(m: &GgufMatrix, t: usize) -> bool {
     static MAX: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let max = *MAX.get_or_init(|| std::env::var("OXINFER_COLS").ok().and_then(|v| v.parse().ok()));
     let grid = (matches!(kind, IQ3_XXS | IQ3_S) && iq3_on()) || (grid_k(kind).is_some() && grid_on());
-    let columns = if b32_kind(kind) { 7 } else { crate::kernels::COLS_MAX };
-    t <= max.unwrap_or(columns)
+    t <= max.unwrap_or(crate::kernels::COLS_MAX)
         && crate::kernels::i8gemm::available()
         && (matches!(kind, Q2_K | Q3_K | Q6_K | IQ4_XS | Q8_0 | MXFP4 | NVFP4) || (b32_kind(kind) && b32_on()) || grid)
 }
@@ -1408,100 +1319,131 @@ unsafe fn b32_tile(kind: GgmlType, p: *const u8) -> ([__m512i; 4], __m256, __m25
     }
 }
 
-/// Q4_0, Q4_1, Q5_0, Q5_1 and IQ4_NL eight blocks (256 weights) at a time: the weights unpacked in
-/// registers as unsigned bytes for `vpdpbusd` ([`dot_16x16`]), and the integer sums of each 16
-/// brought back by the activations' sums ([`Act::n32h`], `-32` times each) times the bias. The
-/// floating-point products and sums are [`dot_row`]'s in its order (with the offsets of Q4_1 /
-/// Q5_1 after each block's two products), two rows side by side so that each one's chain of
-/// additions overlaps the other's.
+/// Eight blocks of B bytes. The integer bias distinguishes Q4_0
+/// and IQ4_NL, which both use 18 bytes. Return the packed words,
+/// scales, and any affine offsets for Q4_1 and Q5_1.
+#[inline(always)]
+unsafe fn columns_b32<const TC: usize, const B: usize, const BIAS: usize>(p: *const u8) -> ([__m512i; 4], __m256, __m256) {
+    let (w, s) = if B == 17 {
+        mx_block(p, -128)
+    } else if B == 34 {
+        let d: [u16; 8] = std::array::from_fn(|i| p.add(i * 34).cast::<u16>().read_unaligned());
+        let s = _mm256_cvtph_ps(_mm_loadu_si128(d.as_ptr().cast()));
+        let mut w = [_mm512_setzero_si512(); 4];
+        for (i, vw) in w.iter_mut().enumerate() {
+            let q = p.add(i * 68 + 2);
+            let a = _mm256_loadu_si256(q.cast());
+            let b = _mm256_loadu_si256(q.add(34).cast());
+            let v = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(a), b);
+            *vw = _mm512_xor_si512(v, _mm512_set1_epi8(-128));
+        }
+        (w, s)
+    } else {
+        let (w, s, mn) = match (B, BIAS) {
+            (18, 8) => b32_block::<1, false>(p),
+            (18, 128) => b32_block::<1, true>(p),
+            (20, 8) => b32_block::<2, false>(p),
+            (22, 16) => b32_block::<3, false>(p),
+            (24, 16) => b32_block::<4, false>(p),
+            _ => unreachable!(),
+        };
+        return (weight_words::<TC>(w), s, mn);
+    };
+    (weight_words::<TC>(w), s, _mm256_setzero_ps())
+}
+
+/// For Q4_1 and Q5_1, add the affine corrections to the sum
+/// of both half-block products, in dot_row's order.
+#[inline(always)]
+unsafe fn add_b32_offsets(sum: __m512, offsets: __m512, x: &Act, at: usize) -> __m512 {
+    let h = _mm512_loadu_ps(x.h.add(at / 16));
+    let u = _mm512_mul_ps(offsets, h);
+    _mm512_add_ps(_mm512_add_ps(sum, u), _mm512_permute_ps::<0xb1>(u))
+}
+
+/// Decode 256 weights at a time. For one token keep the reads
+/// sequential. Otherwise pack each activation once and reuse it for
+/// both rows, accumulating each token's blocks in order.
 ///
 /// # Safety
-/// As `rows` for plain rows of these formats with a multiple of 256 columns. The CPU also has
-/// AVX-512 BW and VNNI.
+/// As [`rows`] for plain rows of complete 256-value groups. B and
+/// BIAS must match the format. The CPU also has AVX-512 BW and VNNI.
 #[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx2,fma,f16c")]
-unsafe fn rows_b32<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usize, r0: usize, r1: usize) {
-    use GgmlType::*;
-    let kind = m.kind;
-    let ts = kind.type_size();
-    let has_min = matches!(kind, Q4_1 | Q5_1);
-    let twice = _mm512_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7);
+unsafe fn rows_b32<const TC: usize, const B: usize, const BIAS: usize>(
+    m: &GgufMatrix,
+    x: &Act,
+    y: *mut f32,
+    ys: usize,
+    r0: usize,
+    r1: usize,
+    packed: &[[__m512i; 4]],
+) {
+    debug_assert_eq!(m.kind.type_size(), B);
+    let bytes = 8 * B;
     let n = m.n_in;
-    // `-bias * sum(x)` from `-32 * sum(x)`: exact shifts of a multiple of 32.
-    let bias = |off: __m512i| match kind {
-        Q4_0 | Q4_1 => _mm512_srai_epi32::<2>(off),
-        Q5_0 | Q5_1 => _mm512_srai_epi32::<1>(off),
-        _ => _mm512_slli_epi32::<2>(off),
-    };
-    let rb = m.row_bytes();
-    // (Rows ahead of the prefetch, [`PF_ROWS`]: an LM head of 151936 x 2560 on one thread, ns
-    // per 256 weights: none 18.5, 2 rows 7.9, 4 rows 7.3, 8 rows 7.2; the AVX2 kernels 11.0.)
-    let mut r = r0;
-    while r < r1 {
-        let rr = (r1 - r).min(2);
-        let mut acc = [[0f32; TC]; 2];
-        // Four tokens or more: the blocks' sums of all of them added side by side.
-        let mut accv = [_mm256_setzero_ps(); 2];
-        let mut tv = [_mm512_setzero_ps(); TC];
-        for sb in 0..n / QK_K {
-            for (k, acc) in acc.iter_mut().enumerate().take(rr) {
-                let p = m.row(r + k).as_ptr().add(sb * 8 * ts);
-                // The same blocks of the rows two pairs on, fetched ahead: a decode step streams
-                // its weights from memory, two rows at a time here.
-                if r + k + PF_ROWS < m.n_out {
-                    let f = p.add(PF_ROWS * rb);
-                    for l in (0..8 * ts).step_by(64) {
-                        _mm_prefetch::<_MM_HINT_T0>(f.add(l).cast());
+    let ahead = stream_ahead(m);
+    if TC >= 2 {
+        let ahead = 2 * ahead;
+        let mut r = r0;
+        while r < r1 {
+            let rr = (r1 - r).min(2);
+            let mut acc = [_mm256_setzero_ps(); 2];
+            let a = m.row(r).chunks_exact(bytes);
+            let b = m.row(r + rr - 1).chunks_exact(bytes);
+            let future = (r + ahead < r1).then(|| m.row(r + ahead).as_ptr());
+            let future_b = (r + ahead + 1 < r1).then(|| m.row(r + ahead + 1).as_ptr());
+            for (sb, (a, b)) in a.zip(b).enumerate() {
+                prefetch_step(future, sb, bytes);
+                prefetch_step(future_b, sb, bytes);
+                let (wa, sa, ma) = columns_b32::<TC, B, BIAS>(a.as_ptr());
+                let (wb, scale_b, mb) = columns_b32::<TC, B, BIAS>(b.as_ptr());
+                let weights = [wa, wb];
+                let scales = [per16(sa), per16(scale_b)];
+                let mut p = pair_terms::<TC, BIAS>(x, packed, n, sb, weights, scales);
+                // Lane 2b holds block b's sum of the two scaled products.
+                for row in &mut p {
+                    for v in row {
+                        *v = _mm512_add_ps(*v, _mm512_permute_ps::<0xb1>(*v));
                     }
                 }
-                let (w, s, mn) = b32_tile(kind, p);
-                for (c, a) in acc.iter_mut().enumerate() {
-                    let at = c * n + sb * QK_K;
-                    let off = _mm512_loadu_si512(x.n32h.add(at / 16).cast());
-                    let sum = _mm512_add_epi32(dot_16x16(w, x.q.add(at)), bias(off));
-                    let xs = _mm256_mul_ps(s, _mm256_loadu_ps(x.s.add(at / 32)));
-                    let p = _mm512_mul_ps(_mm512_permutexvar_ps(twice, _mm512_castps256_ps512(xs)), _mm512_cvtepi32_ps(sum));
-                    // Each block's two products added (`p0 + p1`, the same bits either way
-                    // round), then (Q4_1 / Q5_1) its offset times each half's activation sum.
-                    let mut t = _mm512_add_ps(p, _mm512_permute_ps::<0b10_11_00_01>(p));
-                    if has_min {
-                        let xh = _mm512_loadu_ps(x.h.add(at / 16));
-                        let mv = _mm512_permutexvar_ps(twice, _mm512_castps256_ps512(mn));
-                        // Lane 2b: the first half's term; the second half's moved there.
-                        let m1 = _mm512_mul_ps(mv, xh);
-                        t = _mm512_add_ps(t, m1);
-                        t = _mm512_add_ps(t, _mm512_permute_ps::<0b10_11_00_01>(m1));
-                    }
-                    if TC >= 4 {
-                        tv[c] = t;
-                        continue;
-                    }
-                    let mut terms = [0f32; 16];
-                    _mm512_storeu_ps(terms.as_mut_ptr(), t);
-                    for b in 0..8 {
-                        *a += terms[2 * b];
+                if B == 20 || B == 24 {
+                    let offsets = [per16(ma), per16(mb)];
+                    for (k, row) in p.iter_mut().enumerate() {
+                        for (c, v) in row.iter_mut().enumerate() {
+                            *v = add_b32_offsets(*v, offsets[k], x, c * n + sb * QK_K);
+                        }
                     }
                 }
-                if TC >= 4 {
-                    add_blocks_by_column(&tv, &mut accv[k]);
-                }
+                add_block_pair(&p, &mut acc);
+            }
+            store_pair::<TC>(acc, y, ys, r, rr);
+            r += rr;
+        }
+        return;
+    }
+    for r in r0..r1 {
+        let future = (r + ahead < r1).then(|| m.row(r + ahead).as_ptr());
+        let mut acc = 0f32;
+        for (sb, b) in m.row(r).chunks_exact(bytes).enumerate() {
+            prefetch_step(future, sb, bytes);
+            let (w, s, mn) = columns_b32::<TC, B, BIAS>(b.as_ptr());
+            let at = sb * QK_K;
+            let off = _mm512_loadu_si512(x.n32h.add(at / 16).cast());
+            let bias = dot_bias::<BIAS>(off);
+            let sum = group_dot::<1>(w, x, packed, at, bias);
+            let xs = _mm256_mul_ps(s, _mm256_loadu_ps(x.s.add(at / 32)));
+            let v = _mm512_mul_ps(per16(xs), _mm512_cvtepi32_ps(sum));
+            let mut t = _mm512_add_ps(v, _mm512_permute_ps::<0xb1>(v));
+            if B == 20 || B == 24 {
+                t = add_b32_offsets(t, per16(mn), x, at);
+            }
+            let mut terms = [0f32; 16];
+            _mm512_storeu_ps(terms.as_mut_ptr(), t);
+            for pair in terms.as_chunks::<2>().0 {
+                acc += pair[0];
             }
         }
-        if TC >= 4 {
-            for (k, a) in accv.iter().enumerate().take(rr) {
-                let mut v = [0f32; 8];
-                _mm256_storeu_ps(v.as_mut_ptr(), *a);
-                for (c, v) in v.iter().enumerate().take(TC) {
-                    *y.add(c * ys + r + k) = *v;
-                }
-            }
-        } else {
-            for (k, acc) in acc.iter().enumerate().take(rr) {
-                for (c, a) in acc.iter().enumerate() {
-                    *y.add(c * ys + r + k) = *a;
-                }
-            }
-        }
-        r += rr;
+        *y.add(r) = acc;
     }
 }
 
@@ -1804,6 +1746,8 @@ unsafe fn dot_bias<const BIAS: usize>(sum: __m512i) -> __m512i {
     match BIAS {
         2 => _mm512_srai_epi32::<4>(sum),
         4 => _mm512_srai_epi32::<3>(sum),
+        8 => _mm512_srai_epi32::<2>(sum),
+        16 => _mm512_srai_epi32::<1>(sum),
         32 => sum,
         64 => _mm512_slli_epi32::<1>(sum),
         128 => _mm512_slli_epi32::<2>(sum),
@@ -2045,7 +1989,7 @@ unsafe fn prefetch_rows_ahead(m: &GgufMatrix, r: usize, rr: usize, p: *const u8,
     }
 }
 
-/// Rows ahead of [`prefetch_rows_ahead`] and [`rows_b32`]'s prefetch.
+/// Rows ahead of [`prefetch_rows_ahead`] and iteration limit for [`stream_ahead`].
 const PF_ROWS: usize = 4;
 
 /// For two or more tokens, apply each packed input to both rows
@@ -4146,7 +4090,7 @@ mod tests {
         }
     }
 
-    /// The VNNI row kernels ([`rows_b32`], [`rows_symmetric`], [`rows_scaled`], [`rows_q2`], [`rows_iq3`], [`rows_grid`]) on column groups of 2 to 8
+    /// The VNNI row kernels ([`rows_b32`], [`rows_scaled`], [`rows_q2`], [`rows_iq3`], [`rows_grid`]) on column groups of 2 to 8
     /// tokens (several tokens' decoding).
     fn check_wide_groups(kind: GgmlType) {
         if !crate::kernels::i8gemm::available()
