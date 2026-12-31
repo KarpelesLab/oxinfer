@@ -387,19 +387,28 @@ fn models(ctx: &Context<'_>, args: &Value) -> Result {
     } else {
         ctx.api.models.status().into_iter().map(|s| (s.spec.id.clone(), s)).collect()
     };
-    // A cluster advertisement can outlive a local file. Recheck complete
-    // GGUFs against one fresh directory listing per repository per call.
+    // A cluster advertisement can outlive a local file. Recheck the required
+    // pipeline components or GGUF shards before reporting a local copy.
     let mut files = crate::model_cache::QuantFiles::default();
     if let Some(models) = cluster.get_mut("models").and_then(Value::as_array_mut) {
         models.retain_mut(|m| {
             let Some(id) = m["id"].as_str() else { return false };
             let source = local.get(id).map_or(id, |s| s.spec.source.as_str());
-            let Some((repo, quant)) = source.split_once(':') else { return true };
-            if !array(m, "disk").iter().any(|n| n["self"] == true) || !registry::auto_name(source) {
+            let pipeline = crate::model_cache::qwen21_pipeline(source);
+            if (pipeline.is_none() && !source.contains(':'))
+                || !array(m, "disk").iter().any(|n| n["self"] == true)
+                || !registry::auto_name(source)
+            {
                 return true;
             }
-            if !repo.contains("..")
-                && let Some((_, bytes)) = files.find(repo, quant, ctx.api.models.cache_dir())
+            let cache = ctx.api.models.cache_dir();
+            if let Some(ready) = pipeline {
+                if crate::model_cache::folder_of(source, cache).is_some_and(|dir| ready(&dir)) {
+                    return true;
+                }
+            } else if let Some((repo, quant)) = source.split_once(':')
+                && !repo.contains("..")
+                && let Some((_, bytes)) = files.find(repo, quant, cache)
             {
                 if ctx.admin {
                     m["checkpoint_bytes"] = json!(bytes);
@@ -816,6 +825,38 @@ mod tests {
         args["offset"] = json!(u64::MAX);
         assert_eq!(page(&args, rows.iter()).unwrap()["models"], json!([]));
         assert!(page(&json!({"limit":0}), std::iter::empty()).is_err());
+    }
+
+    #[test]
+    fn heretic_cache_loses_its_image_actions_if_the_projector_is_removed() {
+        use crate::qwen_image::heretic;
+        let root = crate::testdir::TestDir::new("mcp-heretic");
+        let dir = root.join(heretic::REPO.replace('/', "--"));
+        for name in [heretic::ENCODER, heretic::PROJECTOR].iter().chain(heretic::BASE_FILES) {
+            let file = dir.join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, r#"{"_class_name":"QwenImage21Pipeline"}"#).unwrap();
+        }
+        let api = Api::new(ServerOptions {
+            web: false,
+            cache_dir: Some(root.to_path_buf()),
+            log: false,
+            ..ServerOptions::default()
+        })
+        .unwrap();
+        let req = ApiRequest::post_json("/mcp", "{}");
+        let ctx = Context {
+            api: &api,
+            req: &req,
+            admin: true,
+            user: false,
+        };
+        let args = json!({"model":heretic::REPO,"cached":true,"action":"oxinfer_edit_image"});
+        assert_eq!(models(&ctx, &args).unwrap()["total"], 1);
+        assert_eq!(catalog(&ctx, &args).unwrap()["total"], 1);
+        std::fs::remove_file(dir.join(heretic::PROJECTOR)).unwrap();
+        assert_eq!(models(&ctx, &args).unwrap()["total"], 0);
+        assert_eq!(catalog(&ctx, &args).unwrap()["total"], 0);
     }
 
     #[test]
