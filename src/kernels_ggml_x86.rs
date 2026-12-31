@@ -1161,7 +1161,7 @@ fn b32_kind(kind: GgmlType) -> bool {
 }
 
 /// How many tokens share a VNNI weight decode in one group.
-/// Q2_K and [`rows_b32`] switch to [`rows_lanes`] after
+/// The [`rows_b32`] formats switch to [`rows_lanes`] after
 /// seven tokens. The other kernels are faster through all eight
 /// columns. Set `OXINFER_COLS` to compare the two paths.
 pub(super) fn wide_cols(m: &GgufMatrix, t: usize) -> bool {
@@ -1175,11 +1175,7 @@ pub(super) fn wide_cols(m: &GgufMatrix, t: usize) -> bool {
     static MAX: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let max = *MAX.get_or_init(|| std::env::var("OXINFER_COLS").ok().and_then(|v| v.parse().ok()));
     let grid = (matches!(kind, IQ3_XXS | IQ3_S) && iq3_on()) || (grid_k(kind).is_some() && grid_on());
-    let columns = if kind == Q2_K || b32_kind(kind) {
-        7
-    } else {
-        crate::kernels::COLS_MAX
-    };
+    let columns = if b32_kind(kind) { 7 } else { crate::kernels::COLS_MAX };
     t <= max.unwrap_or(columns)
         && crate::kernels::i8gemm::available()
         && (matches!(kind, Q2_K | Q3_K | Q6_K | IQ4_XS | Q8_0 | MXFP4 | NVFP4) || (b32_kind(kind) && b32_on()) || grid)
@@ -1480,64 +1476,94 @@ unsafe fn q2_block(b: &[u8; 84], columns: bool) -> ([__m512i; 4], __m512, __m512
     let c = _mm512_cvtepu8_epi32(_mm_loadu_si128(p.cast()));
     let sc = _mm512_cvtepi32_ps(_mm512_and_si512(c, _mm512_set1_epi32(15)));
     let mn = _mm512_cvtepi32_ps(_mm512_srli_epi32::<4>(c));
-    let s = _mm512_mul_ps(_mm512_set1_ps(f16at(b, 80)), sc);
-    let m = _mm512_mul_ps(_mm512_set1_ps(f16at(b, 82)), mn);
+    // Convert both adjacent half-precision factors together. Loading
+    // them separately can tie the second load to the product sum.
+    let d = _mm_cvtph_ps(_mm_cvtsi32_si128(u32at(b, 80) as i32));
+    let s = _mm512_mul_ps(_mm512_broadcastss_ps(d), sc);
+    let m = _mm512_mul_ps(_mm512_broadcastss_ps(_mm_shuffle_ps::<0x55>(d, d)), mn);
     (q2_codes(p.add(16), columns), s, m)
 }
 
 /// Q2_K has 32 dependent additions per super-block, 16 products
-/// then 16 offsets. Do eight super-blocks side by side (or, from
-/// four tokens, the tokens side by side), preserving that order.
+/// then 16 offsets. Preserve that order with one token per lane for
+/// a row pair, or with eight adjacent blocks for a single token.
 ///
 /// # Safety
 /// As `rows` for plain Q2_K rows. The CPU has AVX-512 BW and VNNI.
 #[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx2,fma,f16c")]
 unsafe fn rows_q2<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usize, r0: usize, r1: usize, packed: &[[__m512i; 4]]) {
     let n = m.n_in;
-    let mut products = [[_mm512_setzero_ps(); 8]; TC];
-    let mut offsets = [[_mm512_setzero_ps(); 8]; TC];
     let ahead = stream_ahead(m);
-    for r in r0..r1 {
-        let future = (r + ahead < r1).then(|| m.row(r + ahead).as_ptr());
-        let mut acc = [0f32; TC];
-        let mut accv = _mm256_setzero_ps();
-        let mut tv = [_mm512_setzero_ps(); TC];
-        let mut mv = [_mm512_setzero_ps(); TC];
-        for (sb, b) in m.row(r).as_chunks::<84>().0.iter().enumerate() {
-            prefetch_step(future, sb, 84);
-            let (w, s, min) = q2_block(b, TC > 1);
-            let mn = _mm512_sub_ps(_mm512_add_ps(s, s), min);
-            for (c, a) in acc.iter_mut().enumerate() {
-                let at = c * n + sb * QK_K;
-                let off = _mm512_loadu_si512(x.n32h.add(at / 16).cast());
-                let sum = group_dot::<TC>(w, x, packed, at, _mm512_srai_epi32::<4>(off));
-                let xs = per16(_mm256_loadu_ps(x.s.add(at / 32)));
-                let p = _mm512_mul_ps(_mm512_mul_ps(s, xs), _mm512_cvtepi32_ps(sum));
-                let q = _mm512_mul_ps(mn, _mm512_loadu_ps(x.h.add(at / 16)));
-                if TC >= 4 {
-                    tv[c] = p;
-                    mv[c] = q;
-                    continue;
-                }
-                let j = sb % 8;
-                products[c][j] = p;
-                offsets[c][j] = q;
-                if j == 7 || sb + 1 == n / QK_K {
-                    let s = sum_groups_by_column(&products[c], _mm256_setzero_ps());
-                    let v = sum_groups_by_column(&offsets[c], s);
-                    let mut sums = [0f32; 8];
-                    _mm256_storeu_ps(sums.as_mut_ptr(), v);
-                    for term in &sums[..=j] {
-                        *a += term;
+    if TC >= 2 {
+        // Advance both streams the same number of iterations ahead.
+        let ahead = 2 * ahead;
+        let mut r = r0;
+        while r < r1 {
+            let rr = (r1 - r).min(2);
+            let mut acc = [_mm256_setzero_ps(); 2];
+            let ra = m.row(r).as_chunks::<84>().0;
+            let rb = m.row(r + rr - 1).as_chunks::<84>().0;
+            let future = (r + ahead < r1).then(|| m.row(r + ahead).as_ptr());
+            let future_b = (r + ahead + 1 < r1).then(|| m.row(r + ahead + 1).as_ptr());
+            for (sb, (a, b)) in ra.iter().zip(rb).enumerate() {
+                prefetch_step(future, sb, 84);
+                prefetch_step(future_b, sb, 84);
+                let (wa, sa, ma) = q2_block(a, true);
+                let (wb, scale_b, mb) = q2_block(b, true);
+                let p = pair_terms::<TC, 2>(x, packed, n, sb, [wa, wb], [sa, scale_b]);
+                let mut sums = sum_pair(&p, [_mm256_setzero_ps(); 2]);
+
+                // Finish the same lanes with their sixteen offsets.
+                let mn = [
+                    _mm512_sub_ps(_mm512_add_ps(sa, sa), ma),
+                    _mm512_sub_ps(_mm512_add_ps(scale_b, scale_b), mb),
+                ];
+                let mut offsets = [[_mm512_setzero_ps(); TC]; 2];
+                for c in 0..TC {
+                    let h = _mm512_loadu_ps(x.h.add((c * n + sb * QK_K) / 16));
+                    for k in 0..2 {
+                        offsets[k][c] = _mm512_mul_ps(mn[k], h);
                     }
                 }
+                sums = sum_pair(&offsets, sums);
+                for k in 0..2 {
+                    acc[k] = _mm256_add_ps(acc[k], sums[k]);
+                }
             }
-            if TC >= 4 {
-                let s = sum_groups_by_column(&tv, _mm256_setzero_ps());
-                accv = _mm256_add_ps(accv, sum_groups_by_column(&mv, s));
+            store_pair::<TC>(acc, y, ys, r, rr);
+            r += rr;
+        }
+        return;
+    }
+
+    // One token streams single rows. Sum up to eight blocks together.
+    let mut products = [_mm512_setzero_ps(); 8];
+    let mut offsets = [_mm512_setzero_ps(); 8];
+    for r in r0..r1 {
+        let future = (r + ahead < r1).then(|| m.row(r + ahead).as_ptr());
+        let mut acc = 0f32;
+        for (sb, b) in m.row(r).as_chunks::<84>().0.iter().enumerate() {
+            prefetch_step(future, sb, 84);
+            let (w, s, min) = q2_block(b, false);
+            let mn = _mm512_sub_ps(_mm512_add_ps(s, s), min);
+            let at = sb * QK_K;
+            let off = _mm512_loadu_si512(x.n32h.add(at / 16).cast());
+            let sum = group_dot::<1>(w, x, packed, at, dot_bias::<2>(off));
+            let xs = per16(_mm256_loadu_ps(x.s.add(at / 32)));
+            let j = sb % 8;
+            products[j] = _mm512_mul_ps(_mm512_mul_ps(s, xs), _mm512_cvtepi32_ps(sum));
+            offsets[j] = _mm512_mul_ps(mn, _mm512_loadu_ps(x.h.add(at / 16)));
+            if j == 7 || sb + 1 == n / QK_K {
+                let s = sum_groups_by_column(&products, _mm256_setzero_ps());
+                let v = sum_groups_by_column(&offsets, s);
+                let mut sums = [0f32; 8];
+                _mm256_storeu_ps(sums.as_mut_ptr(), v);
+                for term in &sums[..=j] {
+                    acc += term;
+                }
             }
         }
-        store_cols::<TC>(&acc, accv, y, ys, r);
+        *y.add(r) = acc;
     }
 }
 
@@ -1645,11 +1671,12 @@ unsafe fn q6_block(b: &[u8; 210], columns: bool) -> ([__m512i; 4], __m512) {
     (if columns { transpose_words(w) } else { w }, s)
 }
 
-/// Convert the activation's -32 times each integer group sum to
-/// the correction for weights stored with a positive bias.
+/// Convert each activation sum, already scaled by -32, into the
+/// integer correction for weights stored with a positive bias.
 #[inline(always)]
 unsafe fn dot_bias<const BIAS: usize>(sum: __m512i) -> __m512i {
     match BIAS {
+        2 => _mm512_srai_epi32::<4>(sum),
         4 => _mm512_srai_epi32::<3>(sum),
         32 => sum,
         64 => _mm512_slli_epi32::<1>(sum),
@@ -1694,6 +1721,8 @@ unsafe fn rows_scaled<const TC: usize, const B: usize, const BIAS: usize>(
     if TC >= 2 {
         // Pair rows only for multi-token passes. Keep prefetching every
         // line of both streams, including Q6_K's 210-byte blocks.
+        // Advance both streams the same number of iterations ahead.
+        let ahead = 2 * ahead;
         let mut r = rows.start;
         while r < r1 {
             let rr = (r1 - r).min(2);
@@ -1856,8 +1885,7 @@ unsafe fn word_signs(sel: __m512i, signs: __m512i, j: usize) -> u64 {
     _mm512_test_epi8_mask(sign, _mm512_set1_epi32(0x0804_0201 << (4 * (j % 2))))
 }
 
-/// Keep about 16 KiB of contiguous rows ahead for the single-row kernels.
-/// The same row limit as the paired kernels bounds the lead for short rows.
+/// Limit the prefetch lead to about 16 KiB per stream, up to four iterations.
 #[inline(always)]
 fn stream_ahead(m: &GgufMatrix) -> usize {
     (16_384 / m.row_bytes().max(1)).clamp(1, PF_ROWS)
@@ -1908,6 +1936,39 @@ unsafe fn pair_products<const TC: usize, const BIAS: usize>(
     scale: [__m512; 2],
     acc: &mut [__m256; 2],
 ) {
+    let terms = pair_terms::<TC, BIAS>(x, packed, n, sb, w, scale);
+    let sums = sum_pair(&terms, [_mm256_setzero_ps(); 2]);
+    for k in 0..2 {
+        acc[k] = _mm256_add_ps(acc[k], sums[k]);
+    }
+}
+
+/// Continue the per-block sums, keeping the rows separate. For
+/// two to four tokens both rows fit in one vector of eight lanes.
+#[inline(always)]
+unsafe fn sum_pair<const TC: usize>(terms: &[[__m512; TC]; 2], mut sums: [__m256; 2]) -> [__m256; 2] {
+    match TC {
+        2 => sums[0] = sum_groups_by_column::<4>(terms.as_flattened().try_into().unwrap(), sums[0]),
+        3 => sums[0] = sum_groups_by_column::<6>(terms.as_flattened().try_into().unwrap(), sums[0]),
+        4 => sums[0] = sum_groups_by_column::<8>(terms.as_flattened().try_into().unwrap(), sums[0]),
+        _ => {
+            for k in 0..2 {
+                sums[k] = sum_groups_by_column(&terms[k], sums[k]);
+            }
+        }
+    }
+    sums
+}
+
+#[inline(always)]
+unsafe fn pair_terms<const TC: usize, const BIAS: usize>(
+    x: &Act,
+    packed: &[[__m512i; 4]],
+    n: usize,
+    sb: usize,
+    w: [[__m512i; 4]; 2],
+    scale: [__m512; 2],
+) -> [[__m512; TC]; 2] {
     let mut terms = [[_mm512_setzero_ps(); TC]; 2];
     for c in 0..TC {
         let at = c * n + sb * QK_K;
@@ -1921,17 +1982,7 @@ unsafe fn pair_products<const TC: usize, const BIAS: usize>(
             terms[k][c] = _mm512_mul_ps(_mm512_mul_ps(scale[k], xs), _mm512_cvtepi32_ps(sum));
         }
     }
-    // Two to four tokens fit both rows in one ordered sum.
-    match TC {
-        2 => add_groups_by_column::<4>(terms.as_flattened().try_into().unwrap(), &mut acc[0]),
-        3 => add_groups_by_column::<6>(terms.as_flattened().try_into().unwrap(), &mut acc[0]),
-        4 => add_groups_by_column::<8>(terms.as_flattened().try_into().unwrap(), &mut acc[0]),
-        _ => {
-            for k in 0..2 {
-                add_groups_by_column(&terms[k], &mut acc[k]);
-            }
-        }
-    }
+    terms
 }
 
 /// Store only the live rows of a pair. For two through four
