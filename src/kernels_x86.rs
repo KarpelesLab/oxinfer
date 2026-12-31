@@ -753,13 +753,17 @@ pub unsafe fn gemm_tiles_avx512<W: LoadW4>(
             (xa, (t - c0).min(8))
         };
         let mut r = 0;
-        if cv <= 8 && n_in.is_multiple_of(16) {
+        let bf16 = std::mem::size_of::<W>() == 2;
+        // BF16 pair broadcasts cost more than float broadcasts, so
+        // transposed weights still win for part of a second panel.
+        let short = cv <= 8 || (bf16 && cv <= 12);
+        if short && n_in.is_multiple_of(16) {
             while r + 16 <= rows {
                 gemm_short::<W, false>(w.add(r * n_in), n_in, xa, cv, y.add(c0 * n_out + rb + r), n_out);
                 r += 16;
             }
         }
-        if std::mem::size_of::<W>() == 2 && tile + 2 < g1 {
+        if bf16 && tile + 2 < g1 {
             // Share each pair of adjacent weights across two pairs of
             // panels. Three panels repeat the last one as above.
             let xc = xb.add(n_in * 8);
@@ -774,7 +778,7 @@ pub unsafe fn gemm_tiles_avx512<W: LoadW4>(
         }
         // A 4 KiB multiple between rows sends every bf16 stream to
         // the same L1 set. Read eight rows at a time at these strides.
-        let narrow = std::mem::size_of::<W>() == 2 && n_in.is_multiple_of(2048);
+        let narrow = bf16 && n_in.is_multiple_of(2048);
         while !narrow && r + 16 <= rows {
             gemm_x16_avx512::<W, 16, 1>(w.add(r * n_in), n_in, [[xa, xb]], y, n_out, rb + r, c0, cv);
             r += 16;
@@ -836,16 +840,30 @@ unsafe fn gemm_x16_avx512<W: LoadW4, const R: usize, const P: usize>(
     }
 }
 
-/// Keep the variable-width scatter separate from the products so all
+/// Keep the output transpose separate from the products so all
 /// 16 accumulators stay in registers over the input columns.
 #[target_feature(enable = "avx512f,avx2,fma")]
 #[inline(never)]
 unsafe fn store_x16<const R: usize>(acc: [__m512; R], y: *mut f32, n_out: usize, rb: usize, c0: usize, c_valid: usize) {
-    let mut tmp = [0f32; 16];
-    for r in 0..R {
-        _mm512_storeu_ps(tmp.as_mut_ptr(), acc[r]);
-        for c in 0..c_valid {
-            *y.add((c0 + c) * n_out + rb + r) = tmp[c];
+    let y = y.add(c0 * n_out + rb);
+    if R == 16 {
+        let v = transpose16(std::array::from_fn(|i| acc[i]));
+        for (c, &out) in v.iter().take(c_valid).enumerate() {
+            _mm512_storeu_ps(y.add(c * n_out), out);
+        }
+    } else {
+        debug_assert_eq!(R, 8);
+        let lo = transpose8(std::array::from_fn(|i| _mm512_castps512_ps256(acc[i])));
+        for (c, &out) in lo.iter().take(c_valid).enumerate() {
+            _mm256_storeu_ps(y.add(c * n_out), out);
+        }
+        if c_valid > 8 {
+            let hi = transpose8(std::array::from_fn(|i| {
+                _mm256_castsi256_ps(_mm512_extracti64x4_epi64::<1>(_mm512_castps_si512(acc[i])))
+            }));
+            for (c, &out) in hi.iter().take(c_valid - 8).enumerate() {
+                _mm256_storeu_ps(y.add((c + 8) * n_out), out);
+            }
         }
     }
 }
@@ -885,7 +903,8 @@ unsafe fn transpose16(v: [__m512; 16]) -> [__m512; 16] {
 ///
 /// # Safety
 /// AVX-512F, AVX2 and FMA. `w` holds 16 rows of `kn` weights, `kn` a
-/// multiple of 16. `xt` holds a panel of `kn` groups of eight tokens.
+/// multiple of 16. `xt` holds a panel of `kn` groups of eight tokens,
+/// followed by a second such panel for BF16 with more than eight tokens.
 /// `dst` holds 16 outputs per token at a stride of `stride` floats,
 /// initialized to the partial sums of earlier blocks if `ADD` is set.
 pub(super) unsafe fn gemm_short<W: LoadW4, const ADD: bool>(
@@ -906,10 +925,21 @@ pub(super) unsafe fn gemm_short<W: LoadW4, const ADD: bool>(
         }
         for k in (0..kn).step_by(16) {
             let cols = transpose16(std::array::from_fn(|i| W::load16(w.add(i * kn + k))));
-            for (c, sum) in sums.iter_mut().enumerate() {
+            if T > 8 {
+                // Two BF16 panels. Finish each weight vector before
+                // moving to the next to leave more space for the sums.
                 for (j, &weights) in cols.iter().enumerate() {
-                    let x = _mm512_set1_ps(*xt.add((k + j) * 8 + c));
-                    *sum = _mm512_fmadd_ps(weights, x, *sum);
+                    for (c, sum) in sums.iter_mut().enumerate() {
+                        let x = _mm512_set1_ps(*xt.add((c / 8 * kn + k + j) * 8 + c % 8));
+                        *sum = _mm512_fmadd_ps(weights, x, *sum);
+                    }
+                }
+            } else {
+                for (c, sum) in sums.iter_mut().enumerate() {
+                    for (j, &weights) in cols.iter().enumerate() {
+                        let x = _mm512_set1_ps(*xt.add((k + j) * 8 + c));
+                        *sum = _mm512_fmadd_ps(weights, x, *sum);
+                    }
                 }
             }
         }
@@ -923,7 +953,17 @@ pub(super) unsafe fn gemm_short<W: LoadW4, const ADD: bool>(
             product::<W, ADD, $tc>(w, kn, xt, dst, stride)
         };
     }
-    crate::kernels::with_cols!(tokens, go);
+    if std::mem::size_of::<W>() == 2 && tokens > 8 {
+        match tokens {
+            9 => go!(9),
+            10 => go!(10),
+            11 => go!(11),
+            12 => go!(12),
+            _ => unreachable!("short panel of {tokens}"),
+        }
+    } else {
+        crate::kernels::with_cols!(tokens, go);
+    }
 }
 
 /// Store a blocked product, transposing its accumulators in 8x8
@@ -1981,7 +2021,9 @@ mod tests {
         for n_in in [1usize, 7, 37, 96, 1056, 2048] {
             let (n_out, rb) = (47usize, 3usize);
             let w: Vec<W> = (0..40 * n_in).map(|_| W::of(unit(seed))).collect();
-            for t in [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 24, 29, 32, 40] {
+            for t in [
+                1usize, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 24, 29, 32, 40, 41, 44,
+            ] {
                 let tiles = t.div_ceil(8);
                 // The padding tokens of the last panel hold values too: they must not reach `y`.
                 let xt: Vec<f32> = (0..tiles * n_in * 8).map(|_| unit(seed) * 2.0).collect();
