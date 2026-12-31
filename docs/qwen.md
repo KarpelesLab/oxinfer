@@ -54,12 +54,33 @@ oxinfer --model HauhauCS/Qwen3.5-2B-Uncensored-HauhauCS-Aggressive:Q4_K_M --mmpr
 oxinfer --model HauhauCS/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive:Q8_0 --image photo.png -p 'Describe this photo.'
 ```
 
-The four catalog GGUFs were checked on x86-64 and an RTX 5080 against
-the publishers’ file checksums. All four answered a text prompt and
-identified a red square on both devices. On CUDA they also reported the
-red-to-blue change in four frames and invoked the calculator. With
+All eight weight files and both projectors matched the publisher’s checksums.
+Each variant answered a text prompt and identified a red square on x86-64.
+The RTX 5080 ran the same checks on all except 9B BF16, which exceeds its
+memory. All four catalog entries also reported the red-to-blue change in
+four frames and invoked the calculator on that card. With
 `--think --temp 0`, 2B Q4_K_M reached the 8,192-token limit on a fraction
 comparison. Start with the default non-thinking mode for short replies.
+
+The following comparison uses the first 128 tokens of `tools/bench/corpus.txt`.
+Both implementations received the same token IDs. We compared the RTX 5080’s
+one-token decode with llama.cpp (`12994e6f`, CPU, eight-token passes) at every
+eighth position. The mean and maximum are KL(oxinfer || llama.cpp) in nats.
+
+| GGUF | Top token matches | Mean | Maximum |
+|---|---:|---:|---:|
+| 2B Q4_K_M | 16/16 | 0.00582 | 0.0216 |
+| 2B Q8_0 | 16/16 | 0.00104 | 0.00213 |
+| 9B Q4_K_M | 15/16 | 0.0467 | 0.472 |
+| 9B Q8_0 | 16/16 | 0.00103 | 0.00263 |
+
+The largest difference was on 9B Q4_K_M. On the same sample the maximum
+between oxinfer’s CUDA decode and its CPU decode with one scale per 256
+activations was 0.00983 nats. These numbers measure agreement on one sample.
+To repeat the comparison, use `decode_kl --ids-out` to prepare the IDs,
+`tools/llama_pass_logits.cpp` to record the reference, then
+`decode_kl MODEL tools/bench/corpus.txt 128 --gpu --against FILE --worst`
+to find the largest difference and the top tokens at that position.
 
 ## Qwen3 MoE (Qwen3-30B-A3B, Qwen3-235B-A22B, Qwen3-Coder-30B-A3B)
 
