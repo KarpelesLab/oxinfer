@@ -46,7 +46,7 @@ fn transcription(translate: bool) -> Caps {
 }
 
 impl Tasks {
-    pub fn detect(kind: Option<Kind>, source: &str, path: Option<&Path>) -> Option<Self> {
+    pub fn detect(kind: Option<Kind>, source: &str, path: Option<&Path>, mmproj: &crate::pixtral::Mmproj) -> Option<Self> {
         // Exact catalog matches can identify an unprobed source. A JEV bundle
         // also supports decisions, but generates text and has no Clef joint head.
         let known = || advisor::lookup(source);
@@ -68,6 +68,17 @@ impl Tasks {
         let caps: Caps =
             match kind {
                 Kind::Chat if clef() => &[Decisions],
+                Kind::Chat if path.is_some_and(crate::minicpmo::is_model) => {
+                    let p = path?;
+                    let vision = crate::minicpmo::vision_path(p, mmproj).is_some();
+                    let audio = *mmproj != crate::pixtral::Mmproj::None && crate::minicpmo::audio_path(p).is_some();
+                    match (vision, audio) {
+                        (true, true) => &[Text, ImageInput, VideoInput, AudioInput],
+                        (true, false) => &[Text, ImageInput, VideoInput],
+                        (false, true) => &[Text, AudioInput],
+                        (false, false) => &[Text],
+                    }
+                }
                 Kind::Chat if path.is_some_and(|p| p.is_dir() && crate::lfm3_omni::is_omni(p)) => {
                     &[Text, AudioInput, SpeechToSpeech, TextToSpeech]
                 }
@@ -181,7 +192,7 @@ impl Api {
             let Some(caps) = observed else { return };
             let mut labels = tasks.map_or(&[Text][..], |t| t.caps).to_vec();
             for (enabled, label) in [(caps.vision, ImageInput), (caps.tools, Tools), (caps.thinking, Thinking)] {
-                if enabled {
+                if enabled && !labels.contains(&label) {
                     labels.push(label);
                 }
             }
@@ -192,6 +203,9 @@ impl Api {
             let mut input = vec!["text"];
             if caps.vision {
                 input.push("image");
+            }
+            if labels.contains(&VideoInput) {
+                input.push("video");
             }
             if labels.contains(&AudioInput) {
                 input.push("audio");
@@ -222,7 +236,12 @@ pub(super) fn describe_cache(row: &mut Value, e: &crate::model_cache::Entry) -> 
             "h3"
         };
         video(row, pipeline);
-    } else if let Some(tasks) = Tasks::detect(Some(kind), e.repo.as_deref().unwrap_or(&e.name), Some(&path)) {
+    } else if let Some(tasks) = Tasks::detect(
+        Some(kind),
+        e.repo.as_deref().unwrap_or(&e.name),
+        Some(&path),
+        &crate::pixtral::Mmproj::Auto,
+    ) {
         write_caps(row, tasks.caps);
     }
     Some(kind)

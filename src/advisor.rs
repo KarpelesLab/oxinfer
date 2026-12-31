@@ -443,7 +443,7 @@ impl Model {
 
 use Cap::*;
 const QWEN_VL: &[Cap] = &[Text, ImageInput, VideoInput, Thinking, Tools];
-const GEMMA_E: &[Cap] = &[Text, ImageInput, VideoInput, AudioInput, Thinking, Tools];
+const OMNI_INPUT: &[Cap] = &[Text, ImageInput, VideoInput, AudioInput, Thinking, Tools];
 const GEMMA_L: &[Cap] = &[Text, ImageInput, Thinking, Tools];
 const QWEN4: &[Cap] = &[Text, ImageInput, Thinking, Tools];
 const AGENT: &[Cap] = &[Text, Thinking, Tools];
@@ -554,7 +554,7 @@ pub const CATALOG: &[Model] = &[
         .speed(8.41, 32)
         .note("the pre-trained model without post-training, a base for fine-tuning: it continues a text (--raw, /v1/completions); chat requests use its template"),
     Model::new("mlx-community/gemma-3-4b-it-4bit", Kind::Chat, 4.3, 3.4, &[Text]).fixed(Format::Q4, "MLX 4-bit"),
-    Model::new("google/gemma-4-E2B-it", Kind::Chat, 5.1, 10.2, GEMMA_E).speed(4.6, 35),
+    Model::new("google/gemma-4-E2B-it", Kind::Chat, 5.1, 10.2, OMNI_INPUT).speed(4.6, 35),
     Model::new(
         "mlx-community/gemma-4-e2b-it-4bit",
         Kind::Chat,
@@ -564,7 +564,7 @@ pub const CATALOG: &[Model] = &[
     )
     .fixed(Format::Q4, "MLX 4-bit"),
     Model::new("MiniMaxAI/SynLogic-7B", Kind::Chat, 7.6, 15.0, &[Text]).note("a Qwen2.5 fine-tune"),
-    Model::new("google/gemma-4-E4B-it", Kind::Chat, 8.0, 16.0, GEMMA_E).speed(9.3, 42),
+    Model::new("google/gemma-4-E4B-it", Kind::Chat, 8.0, 16.0, OMNI_INPUT).speed(9.3, 42),
     Model::new(
         "mlx-community/gemma-4-e4b-it-4bit",
         Kind::Chat,
@@ -664,6 +664,13 @@ pub const CATALOG: &[Model] = &[
         .speed(6.0, 40)
         .moe()
         .note("bytes per token from the active parameter count"),
+    Model::new("AtomicChat/MiniCPM-o-5_5-Uncensored-GGUF:Q4_K_M", Kind::Chat, 35.0, 23.88, OMNI_INPUT)
+        .family("MiniCPM-o-5_5")
+        .fixed(Format::GgufQ4K, "GGUF Q4_K_M")
+        .speed(2.65, 40)
+        .moe()
+        .active(3.0)
+        .note("Text replies from text, whole images, sampled video frames and audio. Includes vision and audio encoders. Use --mmproj none for text only. No speech output or full duplex."),
     Model::new("PixilabAI/Zawen-v0.1-35B-A3B", Kind::Chat, 35.0, 69.3, AGENT)
         .speed(6.0, 40)
         .moe()
@@ -4029,6 +4036,9 @@ mod tests {
         assert_eq!(get("bartowski/Llama-3.2-1B-Instruct-GGUF:Q8_0")["packaging"], "GGUF Q8_0");
         assert_eq!(get("Qwen/Qwen4-35B-A3B")["active_params_b"], 3.0);
         assert_eq!(get("openbmb/MiniCPM5-15B-A2.5B")["active_params_b"], 2.5);
+        let omni = get("AtomicChat/MiniCPM-o-5_5-Uncensored-GGUF:Q4_K_M");
+        assert_eq!(omni["family_name"], "MiniCPM-o-5_5");
+        assert_eq!(omni["active_params_b"], 3.0);
         assert!(get("Qwen/Qwen3.5-4B")["active_params_b"].is_null());
         let mut picks: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         for m in models {

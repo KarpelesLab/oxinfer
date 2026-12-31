@@ -136,6 +136,7 @@ optional.
 | [Nemotron 3.5 Lightning, Nemotron-Labs Cascade 3 and Transcribe](docs/nemotron.md) | Mamba-2 / attention / MoE hybrid. Cascade 3 supports CPU streaming, Metal and CUDA decoding, with checks against NumPy. Transcribe is a 34B speech model. |
 | [Neutrino-2](docs/neutrino.md) | text chat through an optional local Fermion server, via CLI, HTTP or MCP |
 | [Inkling-2 Small](docs/inkling.md) | 594B MoE with images (relative-bias attention, short convolutions, attention residual); the decoder on tiny checkpoints only |
+| [MiniCPM-o 5.5](docs/minicpmo.md) | AtomicChat GGUF chat with local images, video frames and audio input |
 | [MiniCPM5-15B-A2.5B](docs/minicpm.md) | 15B MoE (2.5B active) with gated attention, sigmoid-routed experts; bf16 and GGUF, CUDA decoding |
 | [Raon-1 nano](docs/raon.md) | delta-rule linear attention and gated MLA on four residual streams, per-layer embeddings |
 | [Ripple-65B Preview](docs/ripple.md) | dense 65B with sliding and full attention layers, gated attention, value residuals; run as NVFP4 |

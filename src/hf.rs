@@ -277,11 +277,26 @@ pub fn resolve_file(spec: &str, cache_dir: Option<&Path>) -> Result<PathBuf> {
     })
 }
 
+/// Input towers shared by MiniCPM-o 5.5 quantizations. Both are optional,
+/// so text-only or partially downloaded installations keep working.
+fn minicpmo_inputs(repo: &str, list: &Listing, choice: &crate::pixtral::Mmproj) -> Vec<String> {
+    if !repo.eq_ignore_ascii_case(crate::minicpmo::REPO) || *choice != crate::pixtral::Mmproj::Auto {
+        return vec![];
+    }
+    [crate::minicpmo::VISION, crate::minicpmo::AUDIO]
+        .into_iter()
+        .filter(|n| list.contains_key(*n))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// The GGUF files of a listing that can be selected by quant, sorted.
 fn gguf_models(list: &Listing) -> Vec<&String> {
     let mut v: Vec<&String> = list
         .keys()
-        .filter(|k| k.ends_with(".gguf") && !crate::gguf::is_mmproj_name(k) && !crate::gguf::is_ngram_name(k))
+        .filter(|k| {
+            k.ends_with(".gguf") && !crate::minicpmo::auxiliary(k) && !crate::gguf::is_mmproj_name(k) && !crate::gguf::is_ngram_name(k)
+        })
         .collect();
     v.sort();
     v
@@ -402,7 +417,8 @@ fn fetch_gguf(
     let (name, parts) = gguf_parts(repo, quant, list, Some(dir))?;
     let proj = gguf_mmproj(list, &name, &mmprojs_present(dir, &name), mmproj);
     let draft = gguf_draft(repo, list, dir, &name, draft);
-    let count = parts.len() + usize::from(proj.is_some()) + usize::from(draft.is_some());
+    let towers = minicpmo_inputs(repo, list, mmproj);
+    let count = parts.len() + towers.len() + usize::from(proj.is_some()) + usize::from(draft.is_some());
     for (i, p) in parts.iter().enumerate() {
         let (size, src) = list
             .get(p)
@@ -420,6 +436,12 @@ fn fetch_gguf(
         }
         if let Err(e) = fetch_file(repo, dir, p, *size, src, parts.len() + 1, count) {
             eprintln!("note: {p} was not fetched ({e:#}); {name} loads without image input until a later load completes it");
+        }
+    }
+    for (i, p) in towers.iter().enumerate() {
+        let (size, src) = &list[p];
+        if let Err(e) = fetch_file(repo, dir, p, *size, src, parts.len() + usize::from(proj.is_some()) + i + 1, count) {
+            eprintln!("note: MiniCPM-o input encoder {p} was not fetched ({e:#}). Text input is still available.");
         }
     }
     if let Some(p) = &draft {
@@ -834,7 +856,10 @@ fn list_ggufs(repo: &str, dir: &Path, list: &Listing) -> Vec<GgufVariant> {
     let mut rows = Vec::new();
     for (name, quant, curated) in gguf_selections(repo, gguf_models(list)) {
         let Some(quant) = quant else { continue };
-        let Ok(parts) = gguf_shards(name, list, Some(dir)) else { continue };
+        let Ok(mut parts) = gguf_shards(name, list, Some(dir)) else {
+            continue;
+        };
+        parts.extend(minicpmo_inputs(repo, list, &crate::pixtral::Mmproj::Auto));
         if !parts.iter().all(|p| list.contains_key(p)) {
             continue;
         }
@@ -1332,6 +1357,7 @@ fn spec_files(
                 &mmprojs_present(dir, &name),
                 &crate::pixtral::Mmproj::Auto,
             ));
+            parts.extend(minicpmo_inputs(repo, list, &crate::pixtral::Mmproj::Auto));
             parts.extend(gguf_draft(repo, list, dir, &name, draft));
             Ok(parts)
         }
@@ -3452,6 +3478,38 @@ mod tests {
         // (The LoRA is neither a model's quant nor a projector or a drafter.)
         let lora = format!("{p}LoRA.gguf");
         assert!(!crate::gguf::is_dspark_name(&lora) && !crate::gguf::is_mmproj_name(&lora));
+    }
+
+    #[test]
+    fn minicpmo_plans_input_towers_without_listing_them_as_chat_models() -> Result<()> {
+        use crate::minicpmo::{AUDIO, REPO, VISION};
+        use crate::pixtral::Mmproj;
+        let dir = crate::testdir::TestDir::new("hf-minicpmo");
+        let model = "MiniCPM-o-5_5-Uncensored-Q4_K_M.gguf";
+        let list = listing_of(&[
+            model,
+            VISION,
+            AUDIO,
+            "tts/MiniCPM-o-5_5-projector-F16.gguf",
+            "tts/MiniCPM-o-5_5-tts-F16.gguf",
+            "token2wav-gguf/encoder.gguf",
+            "token2wav-gguf/prompt_cache.gguf",
+            "token2wav-gguf/flow_extra.gguf",
+            "token2wav-gguf/causal_hift.gguf",
+            "token2wav-gguf/flow_matching.gguf",
+        ]);
+        assert_eq!(gguf_models(&list), [model]);
+        let rows = list_ggufs(REPO, &dir, &list);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].curated);
+        assert_eq!(rows[0].parts, 3);
+        let plan = spec_files(REPO, Some("Q4_K_M"), &dir, &list, crate::dspark::Fetch::None, &mut |_| {
+            bail!("unexpected metadata read")
+        })?;
+        assert_eq!(plan, [model, VISION, AUDIO]);
+        assert!(minicpmo_inputs(REPO, &list, &Mmproj::None).is_empty());
+        assert!(minicpmo_inputs("other/model", &list, &Mmproj::Auto).is_empty());
+        Ok(())
     }
 
     #[test]

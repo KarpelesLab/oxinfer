@@ -5754,6 +5754,11 @@ impl Engine {
         match self.info.family {
             Family::Gemma4 => {}
             Family::Qwen if self.mmproj == crate::pixtral::Mmproj::None => bail!("image input is disabled (mmproj none)"),
+            Family::Qwen if crate::minicpmo::is_model(&self.info.path) => {
+                if crate::minicpmo::vision_path(&self.info.path, &self.mmproj).is_none() {
+                    bail!("MiniCPM-o requires {} for image input", crate::minicpmo::VISION);
+                }
+            }
             Family::Qwen if crate::lfm3_omni::is_omni(&self.info.path) => {}
             Family::Qwen if crate::qwen_vision::QwenMmConfig::load_with(&self.info.path, &self.mmproj)?.is_some() => {}
             Family::Qwen if crate::minimax_vl01::Vl01Config::load(&self.info.path)?.is_some() => {}
@@ -5841,7 +5846,10 @@ impl Engine {
     /// [`Engine::prepare_media`] of attachments there are: their towers run.
     fn prepare_media_towers(&self, media: &Attachments) -> Result<(String, Vec<mm::MmFeature>)> {
         Ok({
-            self.check_media()?;
+            // MiniCPM-o audio-only setups can omit the independent vision tower.
+            if !crate::minicpmo::is_model(&self.info.path) {
+                self.check_media()?;
+            }
             let req = mm::MmRequest {
                 model: &self.info.path,
                 images: &media.images,

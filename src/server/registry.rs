@@ -393,7 +393,7 @@ impl Entry {
                 Some(k) if k != d.0 => None,
                 _ => Some(d),
             });
-        let tasks = Tasks::detect(detected.map(|d| d.0).or(given), &spec.source, path.as_deref());
+        let tasks = Tasks::detect(detected.map(|d| d.0).or(given), &spec.source, path.as_deref(), &spec_mmproj(spec));
         Entry {
             spec: spec.clone(),
             slot: Mutex::new(None),
@@ -1717,7 +1717,7 @@ impl Registry {
             }
         };
         let path = self.path_of(&e.spec);
-        *lock(&e.tasks) = Tasks::detect(Some(d.0), &e.spec.source, path.as_deref());
+        *lock(&e.tasks) = Tasks::detect(Some(d.0), &e.spec.source, path.as_deref(), &spec_mmproj(&e.spec));
         *lock(&e.detected) = Some(d);
         Ok(d)
     }
@@ -2016,7 +2016,7 @@ impl Registry {
             *lock(&e.fingerprint) = Some(engine.prompt_cache_fingerprint().to_string());
             *lock(&e.no_images) = engine.image_input_error();
             *lock(&e.caps) = Some(engine.capabilities());
-            *lock(&e.tasks) = Tasks::detect(Some(kind), src, Some(&engine.info().path));
+            *lock(&e.tasks) = Tasks::detect(Some(kind), src, Some(&engine.info().path), &spec_mmproj(&e.spec));
         } else if let Loaded::Transcription(t) = &loaded {
             *lock(&e.tasks) = Some(Tasks::transcriber(src, t));
         }

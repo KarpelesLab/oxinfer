@@ -267,10 +267,95 @@ pub fn prepare_frames(args: &MmRequest, frames: MmFrames, files: &ModelFiles, te
     prepare_sources(&src, files, text_hidden)
 }
 
+/// MiniCPM-o uses the same <unk> placeholder for both towers. Keep the
+/// prompt and feature order identical, including frames extracted from clips.
+fn prepare_minicpmo(src: &Sources, hidden: usize) -> Result<(String, Vec<MmFeature>)> {
+    use crate::minicpmo::{self, PLACEHOLDER};
+    let req = src.req;
+    let mut text = String::new();
+    let mut feats = Vec::new();
+    if src.n_images() + src.n_videos() > 0 {
+        let path = minicpmo::vision_path(req.model, &req.mmproj).with_context(|| {
+            format!(
+                "MiniCPM-o image input requires {} beside the model, or --mmproj FILE",
+                minicpmo::VISION
+            )
+        })?;
+        let tower = crate::minicpmo_vision::load(&path)?;
+        anyhow::ensure!(tower.output_dim() == hidden, "MiniCPM-o vision output width mismatch");
+        let mut add = |pixels: &[u8], w: usize, h: usize| -> Result<()> {
+            let (emb, gw, gh) = tower.encode(pixels, w, h)?;
+            let n = gw * gh;
+            anyhow::ensure!(n > 0 && emb.len() == n * hidden, "MiniCPM-o vision output shape mismatch");
+            if req.max_soft_tokens != 0 && n > req.max_soft_tokens {
+                bail!("MiniCPM-o image needs {n} tokens, above --max-soft-tokens {}", req.max_soft_tokens);
+            }
+            if let (Some(prefix), true) = (req.dump_mm, feats.is_empty()) {
+                dump(&format!("{}_image.bin", prefix.display()), &emb)?;
+            }
+            text.push_str(&format!("<image_id>{}</image_id><image>", feats.len()));
+            text.push_str(&"<unk>".repeat(n));
+            text.push_str("</image>\n");
+            feats.push(MmFeature {
+                token_id: PLACEHOLDER,
+                emb,
+                n,
+                grids: vec![(gh, gw)],
+            });
+            Ok(())
+        };
+        for i in 0..src.n_images() {
+            let (_, img) = src.image(i)?;
+            add(&img.data, img.width, img.height)?;
+        }
+        for i in 0..src.n_videos() {
+            let wanted = req.video.fps.unwrap_or(1.0);
+            let limit = req.video.max_frames.unwrap_or(16);
+            anyhow::ensure!(
+                wanted.is_finite() && wanted > 0. && limit > 0,
+                "MiniCPM-o video needs positive fps and max frames"
+            );
+            let (_, clip) = src.video(i, &|n, fps| video::sample_qwen(n, fps, wanted, 1, limit))?;
+            anyhow::ensure!(!clip.frames.is_empty(), "video contains no frames");
+            for rgb in &clip.frames {
+                add(rgb, clip.width, clip.height)?;
+            }
+        }
+    }
+    if src.n_audios() > 0 {
+        let path = minicpmo::audio_path(req.model)
+            .with_context(|| format!("MiniCPM-o audio input requires {} beside the model", minicpmo::AUDIO))?;
+        let tower = crate::minicpmo_audio::load(&path)?;
+        anyhow::ensure!(tower.output_dim() == hidden, "MiniCPM-o audio output width mismatch");
+        for i in 0..src.n_audios() {
+            let (_, pcm) = src.audio(i, 16000)?;
+            let emb = tower.encode(&pcm)?;
+            let n = crate::minicpmo_audio::token_count(pcm.len());
+            anyhow::ensure!(n > 0 && emb.len() == n * hidden, "MiniCPM-o audio output shape mismatch");
+            if let (Some(prefix), 0) = (req.dump_mm, i) {
+                dump(&format!("{}_audio.bin", prefix.display()), &emb)?;
+            }
+            text.push_str("<|audio_start|>");
+            text.push_str(&"<unk>".repeat(n));
+            text.push_str("<|audio_end|>\n");
+            feats.push(MmFeature {
+                token_id: PLACEHOLDER,
+                emb,
+                n,
+                grids: vec![],
+            });
+        }
+    }
+    Ok((text, feats))
+}
+
 fn prepare_sources(src: &Sources, files: &ModelFiles, text_hidden: usize) -> Result<(String, Vec<MmFeature>)> {
     let args = src.req;
     if args.mmproj == crate::pixtral::Mmproj::None && src.n_images() + src.n_videos() + src.n_audios() > 0 {
         bail!("image input is disabled (mmproj none)");
+    }
+    if crate::minicpmo::is_model(args.model) {
+        return prepare_minicpmo(src, text_hidden);
     }
     if let Some(pc) = crate::pixtral::PixtralConfig::load_with(args.model, &args.mmproj)? {
         return prepare_pixtral(src, files, text_hidden, pc);
@@ -1474,6 +1559,17 @@ pub fn vision_spans(ids: &[u32], feats: &[MmFeature]) -> Result<Vec<(usize, usiz
     let mut out = Vec::new();
     let mut cursor = 0usize;
     for f in feats {
+        // MiniCPM-o may have audio placeholders before a later image in
+        // the same conversation. They share an id but only images use M-RoPE.
+        if f.grids.is_empty() && f.token_id == crate::minicpmo::PLACEHOLDER {
+            for _ in 0..f.n {
+                cursor += ids[cursor..]
+                    .iter()
+                    .position(|&t| t == f.token_id)
+                    .context("missing audio placeholder")?
+                    + 1;
+            }
+        }
         for &(gh, gw) in &f.grids {
             let pos = ids[cursor..]
                 .iter()

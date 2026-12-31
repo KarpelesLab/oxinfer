@@ -1015,6 +1015,9 @@ pub struct QwenConfig {
     /// the time, the next `sections[1]` with the height, the rest with the width).
     #[serde(skip, default = "d_true")]
     pub mrope_interleaved: bool,
+    /// MiniCPM-o places the image delimiters on the same spatial canvas.
+    #[serde(default)]
+    pub(crate) mrope_canvas: bool,
     /// Qwen4-Exp (Qwen3.8-Flash-Next, see `crate::qwen4exp`): residual streams (hyper-connections)
     /// in place of the layer norms; 0 for the other models.
     #[serde(default)]

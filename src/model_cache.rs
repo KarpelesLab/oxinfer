@@ -355,7 +355,10 @@ fn walk(dir: &Path, rel: &str, depth: usize, acc: &mut Inventory) {
                 continue;
             }
             if !crate::gguf::is_mmproj_name(&name) && !crate::gguf::is_ngram_name(&name) {
-                acc.gguf_bytes.insert(relative(), md.len());
+                let path = relative();
+                if !crate::minicpmo::auxiliary(&path) {
+                    acc.gguf_bytes.insert(path, md.len());
+                }
             }
         }
     }

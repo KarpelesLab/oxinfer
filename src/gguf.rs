@@ -784,16 +784,19 @@ impl Header {
                 json!(self.arch_u64("expert_shared_feed_forward_length").unwrap_or(0)),
             );
         }
+        if crate::minicpmo::is_header(self) {
+            c["mrope_canvas"] = json!(true);
+        }
         // Qwen3-VL uses plain RoPE on text but interleaves the three axes for
         // image spans. llama.cpp pads (time, height, width) with a fourth zero.
-        if self.arch() == "qwen3vl"
-            && let Some(sections) = self.get("qwen3vl.rope.dimension_sections")
+        if matches!(self.arch(), "qwen3vl" | "qwen35" | "qwen35moe")
+            && let Some(sections) = self.get(&format!("{}.rope.dimension_sections", self.arch()))
         {
             let axes = sections
                 .as_array()
                 .and_then(|s| s.get(..3))
                 .and_then(|s| s.iter().map(Value::as_u64).collect::<Option<Vec<_>>>())
-                .context("GGUF: expected three Qwen3-VL rotary sections")?;
+                .context("GGUF: expected three Qwen rotary sections")?;
             c["rope_scaling"] = json!({ "mrope_section": axes });
         }
         if mt == "qwen4_exp_text" {

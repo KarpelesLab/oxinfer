@@ -4056,7 +4056,12 @@ impl<'a> QwenModel<'a> {
         let half = self.inv_freq.len();
         let mut cos = crate::kernels::zeros(t * half);
         let mut sin = crate::kernels::zeros(t * half);
-        for (i, p) in mrope_positions(spans, start, t).iter().enumerate() {
+        let positions = if self.cfg.mrope_canvas {
+            crate::minicpmo::positions(spans, start, t)
+        } else {
+            mrope_positions(spans, start, t)
+        };
+        for (i, p) in positions.iter().enumerate() {
             for (j, (&f, &ax)) in self.inv_freq.iter().zip(axis).enumerate() {
                 let a = p[ax as usize] as f32 * f;
                 cos[i * half + j] = a.cos();

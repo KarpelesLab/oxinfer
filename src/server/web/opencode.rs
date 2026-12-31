@@ -102,6 +102,9 @@ fn vision_files(path: &Path, mmproj: &crate::pixtral::Mmproj) -> bool {
         return false;
     }
     if crate::gguf::is_gguf(path) {
+        if crate::minicpmo::is_model(path) {
+            return crate::minicpmo::vision_path(path, mmproj).is_some();
+        }
         return mmproj.file_for(path).is_some();
     }
     let dir = if path.is_dir() { path } else { path.parent().unwrap_or(path) };
