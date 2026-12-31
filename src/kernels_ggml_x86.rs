@@ -1111,6 +1111,72 @@ unsafe fn group_dot<const TC: usize>(w: [__m512i; 4], x: &Act, packed: &[[__m512
     }
 }
 
+/// Transpose four columns, padding missing columns with zeros.
+/// In 128-bit lane j, output m holds element 4j + m of each column.
+#[inline(always)]
+unsafe fn quad<const TC: usize>(t: &[__m512; TC], h: usize) -> [__m512; 4] {
+    #[inline(always)]
+    unsafe fn col<const TC: usize>(t: &[__m512; TC], c: usize) -> __m512 {
+        if c < TC { t[c] } else { _mm512_setzero_ps() }
+    }
+    let (a, b, c, d) = (col(t, 4 * h), col(t, 4 * h + 1), col(t, 4 * h + 2), col(t, 4 * h + 3));
+    let (l0, h0) = (_mm512_unpacklo_ps(a, b), _mm512_unpackhi_ps(a, b));
+    let (l1, h1) = (_mm512_unpacklo_ps(c, d), _mm512_unpackhi_ps(c, d));
+    [
+        _mm512_shuffle_ps::<0x44>(l0, l1),
+        _mm512_shuffle_ps::<0xEE>(l0, l1),
+        _mm512_shuffle_ps::<0x44>(h0, h1),
+        _mm512_shuffle_ps::<0xEE>(h0, h1),
+    ]
+}
+
+/// Accumulate four columns in the low half of the result. In each
+/// 128-bit lane, add the N terms in order before moving to the next.
+#[inline(always)]
+unsafe fn add_quad<const N: usize>(q: [__m512; N], sum: __m256) -> __m256 {
+    let mut h = _mm256_castps256_ps128(sum);
+    for lane in 0..4 {
+        for x in q {
+            let v = match lane {
+                0 => _mm512_castps512_ps128(x),
+                1 => _mm512_extractf32x4_ps::<1>(x),
+                2 => _mm512_extractf32x4_ps::<2>(x),
+                _ => _mm512_extractf32x4_ps::<3>(x),
+            };
+            h = _mm_add_ps(h, v);
+        }
+    }
+    _mm256_insertf128_ps::<0>(sum, h)
+}
+
+/// Sum four NVFP4 blocks of four 16-weight products per token.
+/// Up to four columns share one 128-bit lane per block.
+/// Add those blocks to the total in order.
+#[inline(always)]
+unsafe fn sum_nv<const TC: usize>(p: &[__m512; TC], acc: &mut __m256) {
+    let mut blocks = [_mm512_setzero_ps(); 2];
+    for h in 0..2 {
+        let [x0, x1, x2, x3] = quad(p, h);
+        blocks[h] = _mm512_add_ps(_mm512_add_ps(_mm512_add_ps(x0, x1), x2), x3);
+    }
+    let [a, d] = blocks;
+    if TC == 4 {
+        *acc = add_quad([a], *acc);
+        return;
+    }
+    // Interleave the two sets of four columns, eight lanes per block.
+    let lo = _mm512_permutex2var_ps(a, _mm512_setr_epi32(0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 20, 21, 22, 23), d);
+    let hi = _mm512_permutex2var_ps(
+        a,
+        _mm512_setr_epi32(8, 9, 10, 11, 24, 25, 26, 27, 12, 13, 14, 15, 28, 29, 30, 31),
+        d,
+    );
+    for v in [lo, hi] {
+        *acc = _mm256_add_ps(*acc, _mm512_castps512_ps256(v));
+        *acc = _mm256_add_ps(*acc, _mm256_castsi256_ps(_mm512_extracti64x4_epi64::<1>(_mm512_castps_si512(v))));
+    }
+}
+
 /// Four blocks of 64 weights against each token. Restore signed dot products
 /// using the activations' sums. Sum a block's four 16-value groups in order,
 /// then the blocks in order, as in [`dot_row`].
@@ -1121,36 +1187,61 @@ unsafe fn group_dot<const TC: usize>(w: [__m512i; 4], x: &Act, packed: &[[__m512
 #[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx2,fma,f16c")]
 unsafe fn rows_nvfp4<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usize, r0: usize, r1: usize, packed: &[[__m512i; 4]]) {
     let n = m.n_in;
-    let blocks = n / QK_K;
     let ahead = stream_ahead(m);
+    if TC >= 2 {
+        let ahead = 2 * ahead;
+        let mut r = r0;
+        while r < r1 {
+            let rr = (r1 - r).min(2);
+            let mut acc = [_mm256_setzero_ps(); 2];
+            let (a, b) = (m.row(r).as_chunks::<144>().0, m.row(r + rr - 1).as_chunks::<144>().0);
+            let future = (r + ahead < r1).then(|| m.row(r + ahead).as_ptr());
+            let future_b = (r + ahead + 1 < r1).then(|| m.row(r + ahead + 1).as_ptr());
+            for (sb, (a, b)) in a.iter().zip(b).enumerate() {
+                prefetch_step(future, sb, 144);
+                prefetch_step(future_b, sb, 144);
+                let (wa, sa) = nvfp4_columns(a);
+                let (wb, scale_b) = nvfp4_columns(b);
+                let p = pair_terms::<TC, 32>(x, packed, n, sb, [wa, wb], [sa, scale_b]);
+                match TC {
+                    2 => sum_nv::<4>(p.as_flattened().try_into().unwrap(), &mut acc[0]),
+                    3 => sum_nv::<6>(p.as_flattened().try_into().unwrap(), &mut acc[0]),
+                    4 => sum_nv::<8>(p.as_flattened().try_into().unwrap(), &mut acc[0]),
+                    _ => {
+                        for k in 0..2 {
+                            sum_nv(&p[k], &mut acc[k])
+                        }
+                    }
+                }
+            }
+            store_pair::<TC>(acc, y, ys, r, rr);
+            r += rr;
+        }
+        return;
+    }
     for r in r0..r1 {
         let future = (r + ahead < r1).then(|| m.row(r + ahead).as_ptr());
-        let mut acc = [0f32; TC];
+        let mut acc = 0f32;
         for (sb, b) in m.row(r).as_chunks::<{ 4 * 36 }>().0.iter().enumerate() {
             prefetch_step(future, sb, 4 * 36);
             let (w, s) = nvfp4_columns(b);
-            for (c, a) in acc.iter_mut().enumerate() {
-                let at = c * n + sb * QK_K;
-                let off = _mm512_loadu_si512(x.n32h.add(at / 16).cast());
-                // Each of TC inputs has blocks packed entries. sb < blocks
-                // because an NVFP4 row has four 36-byte blocks per 256 values.
-                let sum = packed_dot(w, packed.get_unchecked(c * blocks + sb), off);
-                let xs = per16(_mm256_loadu_ps(x.s.add(at / 32)));
-                let p = _mm512_mul_ps(_mm512_mul_ps(s, xs), _mm512_cvtepi32_ps(sum));
-                // Lane 4b of each successive register holds block b's running sum.
-                let t = _mm512_add_ps(p, _mm512_permute_ps::<0x55>(p));
-                let t = _mm512_add_ps(t, _mm512_permute_ps::<0xaa>(p));
-                let t = _mm512_add_ps(t, _mm512_permute_ps::<0xff>(p));
-                let mut terms = [0f32; 16];
-                _mm512_storeu_ps(terms.as_mut_ptr(), t);
-                for block in terms.as_chunks::<4>().0 {
-                    *a += block[0];
-                }
+            let at = sb * QK_K;
+            let off = _mm512_loadu_si512(x.n32h.add(at / 16).cast());
+            // SAFETY: with_inputs packs all four-block groups of this input.
+            let sum = packed_dot(w, packed.get_unchecked(sb), off);
+            let xs = per16(_mm256_loadu_ps(x.s.add(at / 32)));
+            let p = _mm512_mul_ps(_mm512_mul_ps(s, xs), _mm512_cvtepi32_ps(sum));
+            // Lane 4b of each successive register holds block b's running sum.
+            let t = _mm512_add_ps(p, _mm512_permute_ps::<0x55>(p));
+            let t = _mm512_add_ps(t, _mm512_permute_ps::<0xaa>(p));
+            let t = _mm512_add_ps(t, _mm512_permute_ps::<0xff>(p));
+            let mut terms = [0f32; 16];
+            _mm512_storeu_ps(terms.as_mut_ptr(), t);
+            for block in terms.as_chunks::<4>().0 {
+                acc += block[0];
             }
         }
-        for (c, a) in acc.iter().enumerate() {
-            *y.add(c * ys + r) = *a;
-        }
+        *y.add(r) = acc;
     }
 }
 
@@ -2841,23 +2932,6 @@ unsafe fn add_groups_by_column<const TC: usize>(t: &[__m512; TC], acc: &mut __m2
 #[inline(always)]
 unsafe fn sum_groups_by_column<const TC: usize>(t: &[__m512; TC], mut sum: __m256) -> __m256 {
     #[inline(always)]
-    unsafe fn col<const TC: usize>(t: &[__m512; TC], c: usize) -> __m512 {
-        if c < TC { t[c] } else { _mm512_setzero_ps() }
-    }
-    // Per 128-bit lane j, for columns 4h..4h + 4: `e[h][m]` holds element 4j + m of each.
-    #[inline(always)]
-    unsafe fn quad<const TC: usize>(t: &[__m512; TC], h: usize) -> [__m512; 4] {
-        let (a, b, c, d) = (col(t, 4 * h), col(t, 4 * h + 1), col(t, 4 * h + 2), col(t, 4 * h + 3));
-        let (l0, h0) = (_mm512_unpacklo_ps(a, b), _mm512_unpackhi_ps(a, b));
-        let (l1, h1) = (_mm512_unpacklo_ps(c, d), _mm512_unpackhi_ps(c, d));
-        [
-            _mm512_shuffle_ps::<0x44>(l0, l1),
-            _mm512_shuffle_ps::<0xEE>(l0, l1),
-            _mm512_shuffle_ps::<0x44>(h0, h1),
-            _mm512_shuffle_ps::<0xEE>(h0, h1),
-        ]
-    }
-    #[inline(always)]
     unsafe fn half(x: __m512, h: bool) -> __m256 {
         _mm256_castsi256_ps(if h {
             _mm512_extracti64x4_epi64::<1>(_mm512_castps_si512(x))
@@ -2868,20 +2942,7 @@ unsafe fn sum_groups_by_column<const TC: usize>(t: &[__m512; TC], mut sum: __m25
     // Exactly four columns fill one 128-bit lane. Add each lane in
     // sequence and skip the interleave with the empty second quad.
     if TC == 4 {
-        let q = quad(t, 0);
-        let mut h = _mm256_castps256_ps128(sum);
-        for lane in 0..4 {
-            for x in q {
-                let v = match lane {
-                    0 => _mm512_castps512_ps128(x),
-                    1 => _mm512_extractf32x4_ps::<1>(x),
-                    2 => _mm512_extractf32x4_ps::<2>(x),
-                    _ => _mm512_extractf32x4_ps::<3>(x),
-                };
-                h = _mm_add_ps(h, v);
-            }
-        }
-        return _mm256_insertf128_ps::<0>(sum, h);
+        return add_quad(quad(t, 0), sum);
     }
     let (e0, e1) = (quad(t, 0), quad(t, 1));
     // `v[j][m]`: element 4j + m of the eight columns (columns 0-3 from `e0`, 4-7 from `e1`).
