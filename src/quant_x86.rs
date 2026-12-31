@@ -8,6 +8,8 @@ use std::arch::x86_64::*;
 
 /// One block of 32 inputs, four 256-bit or two 512-bit registers.
 trait Block: Copy {
+    /// This implementation runs with AVX-512F enabled.
+    const WIDE: bool;
     /// Inputs and their absolute maximum. Keep the running maximum
     /// second in vmaxps so NaNs do not change it, as for f32::max.
     unsafe fn load<T: WeightInput>(p: *const T) -> (Self, f32);
@@ -27,6 +29,7 @@ trait Block: Copy {
     unsafe fn pack(self, inv: f32, lo: f32, hi: f32) -> __m256i;
 }
 impl Block for [__m256; 4] {
+    const WIDE: bool = false;
     #[inline(always)]
     unsafe fn load<T: WeightInput>(p: *const T) -> (Self, f32) {
         let mut v = [_mm256_setzero_ps(); 4];
@@ -92,6 +95,7 @@ unsafe fn load_four<T: WeightInput>(p: *const T) -> ([[__m512; 2]; 4], __m128) {
 }
 
 impl Block for [__m512; 2] {
+    const WIDE: bool = true;
     #[inline(always)]
     unsafe fn load<T: WeightInput>(p: *const T) -> (Self, f32) {
         let (v, m) = load_wide(p);
@@ -346,6 +350,9 @@ unsafe fn activations_wide(row: &[f32], o: RowOut) {
 unsafe fn activations<B: Block>(row: &[f32], o: RowOut) {
     debug_assert_eq!(row.len(), o.scales.len() * QBLOCK);
     debug_assert_eq!(row.len(), o.q.len());
+    debug_assert_eq!(o.sums.len(), o.scales.len());
+    debug_assert_eq!(o.neg8.len(), o.scales.len());
+    debug_assert_eq!(o.neg32h.len(), 2 * o.scales.len());
     debug_assert_eq!(o.fsums.len(), o.scales.len());
     debug_assert_eq!(o.hsums.len(), 2 * o.scales.len());
     // Four independent scales and both integer half sums in registers.
@@ -388,8 +395,31 @@ unsafe fn activations<B: Block>(row: &[f32], o: RowOut) {
     }
 
     // Each block needs three exact left-to-right sums, two halves
-    // and the whole. Run eight blocks independently in eight lanes.
+    // and the whole. Run one independent block per lane.
     let mut b0 = 0;
+    if B::WIDE {
+        // Each lane follows one block through both halves, in order.
+        // Keep a separate chain for the second half's own sum.
+        while b0 + 16 <= nb {
+            let p = row.as_ptr().add(b0 * QBLOCK);
+            let mut h0 = _mm512_set1_ps(-0.0);
+            let mut h1 = h0;
+            for v in transpose_wide(p) {
+                h0 = _mm512_add_ps(h0, v);
+            }
+            let mut f = h0;
+            for v in transpose_wide(p.add(16)) {
+                h1 = _mm512_add_ps(h1, v);
+                f = _mm512_add_ps(f, v);
+            }
+            _mm512_storeu_ps(fsums.as_mut_ptr().add(b0), f);
+            let ix = _mm512_setr_epi32(0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
+            let iy = _mm512_add_epi32(ix, _mm512_set1_epi32(8));
+            _mm512_storeu_ps(hsums.as_mut_ptr().add(2 * b0), _mm512_permutex2var_ps(h0, ix, h1));
+            _mm512_storeu_ps(hsums.as_mut_ptr().add(2 * b0 + 16), _mm512_permutex2var_ps(h0, iy, h1));
+            b0 += 16;
+        }
+    }
     while b0 + 8 <= nb {
         let p = row.as_ptr().add(b0 * QBLOCK);
         let mut h0 = _mm256_set1_ps(-0.0);
@@ -421,6 +451,12 @@ unsafe fn activations<B: Block>(row: &[f32], o: RowOut) {
         hsums[2 * b + 1] = h1;
         fsums[b] = blk.iter().sum();
     }
+}
+
+/// The columns of a 16 x 16 tile with row stride QBLOCK.
+#[inline(always)]
+unsafe fn transpose_wide(p: *const f32) -> [__m512; 16] {
+    crate::kernels::simd::transpose16(std::array::from_fn(|i| _mm512_loadu_ps(p.add(i * QBLOCK))))
 }
 
 /// The eight columns of an 8 x 8 tile with row stride QBLOCK.
@@ -656,7 +692,8 @@ mod tests {
         if !crate::kernels::simd::avx2() {
             return;
         }
-        for n in 1..=25 {
+        // Two full 16-block groups plus every narrower remainder.
+        for n in 1..=39 {
             let x: Vec<f32> = (0..n * QBLOCK)
                 .map(|i| match i / QBLOCK % 7 {
                     1 => -0.0,
