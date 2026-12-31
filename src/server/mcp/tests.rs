@@ -133,7 +133,10 @@ fn permissions_and_inference_follow_the_api() {
     let dir = TestDir::new("mcp-api");
     let path = dir.path().join("model");
     crate::inkling::tiny::write_tiny(&path, 5).unwrap();
-    let api = server(&dir, &format!("api_key=boot;model=m={},device=cpu", path.display()));
+    let api = server(
+        &dir,
+        &format!("api_key=boot;model=m={},device=cpu,max_context=1024", path.display()),
+    );
     let mut key_req = ApiRequest::new(
         "POST",
         "/v1/keys",
@@ -230,8 +233,22 @@ fn permissions_and_inference_follow_the_api() {
     let models = call("oxinfer_models", json!({"model":"m","action":"oxinfer_chat"}));
     assert_eq!(models["structuredContent"]["models"][0]["id"], "m", "{models}");
     assert!(!models.to_string().contains(&path.display().to_string()));
+    let find = |n| {
+        call(
+            "oxinfer_models",
+            json!({"model":"m","capability":"text","min_context":n,"sort":"availability"}),
+        )
+    };
+    assert_eq!(find(1)["structuredContent"]["total"], 0);
+    assert_eq!(call("oxinfer_models", json!({"capabilities":["tools","other"]}))["isError"], true);
     let chat = call("oxinfer_chat", json!({"model":"m","prompt":"Hi","max_tokens":2,"temperature":0}));
     assert!(chat["structuredContent"]["choices"][0]["message"].is_object(), "{chat}");
+    let served = find(1024);
+    let m = &served["structuredContent"]["models"][0];
+    assert_eq!(m["context_length"], 1024, "{served}");
+    assert!(m.get("local").is_none());
+    assert!(!served.to_string().contains(&path.display().to_string()));
+    assert_eq!(find(1025)["structuredContent"]["total"], 0);
     let denied = call("oxinfer_chat", json!({"model":"org/uncached","prompt":"Hi"}));
     assert_eq!(denied["isError"], true, "{denied}");
     key_req.path = "/v1/keys/revoke".into();
@@ -264,6 +281,11 @@ fn local_image_actions_follow_the_pipeline_even_before_loading() {
     };
     assert_eq!(ids("oxinfer_generate_image"), ["alias", "paint", "plain"]);
     assert_eq!(ids("oxinfer_edit_image"), ["alias", "paint"]);
+    let args = json!({"name":"oxinfer_models","arguments":{"capabilities":["text-to-image","image-edit"],"loaded":false}});
+    let page = rpc(&api, "tools/call", args, "boot");
+    let filtered = &page["result"]["structuredContent"];
+    assert_eq!(filtered["total"], 1, "{page}");
+    assert_eq!(filtered["models"][0]["id"], "alias");
     let list = api.models_local_json();
     assert!(list.iter().all(|m| m["loaded"] == false));
     assert_eq!(

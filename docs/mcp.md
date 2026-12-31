@@ -116,6 +116,26 @@ Use **`oxinfer_models`** for inference IDs. Pass an exact `model`, a
 case-insensitive `query`, a `kind`, an `action` or a `loaded` flag. Administrators and
 users can also filter by `usable`, `downloaded`, `cached` and `member`.
 
+To find a chat model for a tool-using agent, call `oxinfer_models` with
+
+```json
+{"kind":"chat","capabilities":["text","tools"],"min_context":32768,"sort":"availability","limit":5}
+```
+
+- `capability` and `capabilities` use the same names as the curated catalog.
+  All requested features must be advertised by the same ID. The API labels
+  `completion` and `vision` match `text` and `image-input` respectively.
+  Chat features come from the last load. Tool support describes the chat
+  format. It cannot guarantee a correct call for any given prompt.
+- `min_context` requires a known `context_length` in tokens, including
+  room for the reply. A model that has never loaded can be absent from a
+  filtered result. Remove the capability and context filters to see it.
+- `sort` defaults to `id`. With `availability`, usable models come first,
+  then residency and download status break ties, followed by ID. With
+  `member`, residency refers to that member. Sorting happens before paging.
+- `video_pipeline` accepts `h3`, `ltx`, `joi` and `longcat-avatar`. For
+  example, `{"video_pipeline":"joi","loaded":true}` finds loaded Joi
+  aliases without relying on their names.
 - `listed` means configured. `usable` includes routable models that the
   server can admit [on request](server.md#models-on-request). A configured
   model can still need a download.

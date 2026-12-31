@@ -13,6 +13,8 @@ pub(super) fn tools(ctx: &Context<'_>) -> Vec<Value> {
         .map(|(name, _)| format!("oxinfer_{name}"))
         .collect();
     let page = json!({
+        "capability":{"enum":advisor::Cap::ALL.map(advisor::Cap::as_str)},
+        "capabilities":{"type":"array","minItems":1,"items":{"type":"string","enum":advisor::Cap::ALL.map(advisor::Cap::as_str)},"description":"Require every listed capability on one model."},
         "action":{"type":"string","enum":names,"description":"An inference tool name. Only known routes match. Use tools/list for arguments."},
         "model":{"type":"string","description":"Exact model ID."},
         "query":{"type":"string","description":"Case-insensitive substring of the ID, kind, capability or catalog description."},
@@ -24,6 +26,10 @@ pub(super) fn tools(ctx: &Context<'_>) -> Vec<Value> {
     let cached = json!({"type":"boolean","description":"Files detected on this node, including the requested GGUF quant. Completeness is checked at load time."});
     let mut models = page.clone();
     models["loaded"] = flag.clone();
+    models["min_context"] =
+        json!({"type":"integer","minimum":1,"description":"Minimum advertised conversation length in tokens. Excludes unknown limits."});
+    models["video_pipeline"] = json!({"enum":["h3","ltx","joi",crate::longcat_avatar::PIPELINE],"description":"Video pipeline behind a served ID, including aliases."});
+    models["sort"] = json!({"enum":["id","availability"],"default":"id","description":"Availability prefers usable models, then loaded, then downloaded. Ties use ID order."});
     if ctx.admin || ctx.user {
         models["cached"] = cached.clone();
         models["member"] = json!({"type":"string","minLength":1,"description":"Cluster member ID. Require a cached, loading or loaded copy there. With loaded=true require residency there. Does not force routing."});
@@ -33,7 +39,7 @@ pub(super) fn tools(ctx: &Context<'_>) -> Vec<Value> {
     let mut out = vec![
         tool(
             "oxinfer_models",
-            "Find model IDs for inference and see which are loaded. When authorized, includes cluster members and cache-only entries. Check usable for routing.",
+            "Find inference IDs by action and advertised capabilities. Chat tools, thinking, image-input and context may only be known after loading. Check usable for routing.",
             models,
             &[],
             true,
@@ -47,8 +53,6 @@ pub(super) fn tools(ctx: &Context<'_>) -> Vec<Value> {
         ),
     ];
     let mut catalog = page;
-    catalog["capability"] = json!({"enum":advisor::Cap::ALL.map(advisor::Cap::as_str)});
-    catalog["capabilities"] = json!({"type":"array","minItems":1,"items":{"type":"string","enum":advisor::Cap::ALL.map(advisor::Cap::as_str)},"description":"Require every listed capability on a single checkpoint."});
     catalog["family"] =
         json!({"type":"string","description":"Exact family ID or name, ignoring case. Compare alternate formats of one model."});
     catalog["moe"] = flag.clone();
@@ -219,7 +223,14 @@ fn inventory(served: &Value, cluster: &Value, admin: bool) -> BTreeMap<String, V
             continue;
         };
         let mut row = json!({"id":id,"kind":m["kind"],"listed":true,"usable":true,"loaded":m["loaded"]==true});
-        for field in ["world_mode", "video_pipeline", "capabilities", "modalities", "runtime"] {
+        for field in [
+            "world_mode",
+            "video_pipeline",
+            "capabilities",
+            "modalities",
+            "runtime",
+            "context_length",
+        ] {
             if !m[field].is_null() {
                 row[field] = m[field].clone();
             }
@@ -320,7 +331,55 @@ fn variant_matches(args: &Value, row: &Value) -> bool {
     })
 }
 
+fn validate_capabilities(args: &Value) -> std::result::Result<(), &'static str> {
+    if array(args, "capabilities")
+        .iter()
+        .any(|v| v.as_str().and_then(advisor::Cap::parse).is_none())
+    {
+        return Err("Unknown capability in capabilities.");
+    }
+    Ok(())
+}
+
+// Use only what the caller can already see in the model list. The
+// curated checkpoint may support more than the installed components.
+fn advertised(args: &Value, row: &Value) -> bool {
+    let caps = array(row, "capabilities");
+    let has = |want: &Value| {
+        caps.contains(want)
+            || (want == "text" && caps.iter().any(|v| v == "completion"))
+            || (want == "image-input" && caps.iter().any(|v| v == "vision"))
+    };
+    args.get("capability").is_none_or(has)
+        && array(args, "capabilities").iter().all(has)
+        && matches(args, "video_pipeline", &row["video_pipeline"])
+        && args["min_context"]
+            .as_u64()
+            .is_none_or(|n| row["context_length"].as_u64().is_some_and(|limit| limit >= n))
+}
+
+fn served_page(args: &Value, rows: &BTreeMap<String, Value>) -> Result {
+    let mut candidates: Vec<_> = rows
+        .values()
+        .filter(|row| {
+            ["downloaded", "cached", "usable"].iter().all(|k| matches(args, k, &row[*k]))
+                && (args.get("member").is_some() || matches(args, "loaded", &row["loaded"]))
+                && advertised(args, row)
+        })
+        .collect();
+    if args["sort"] == "availability" {
+        candidates.sort_by_key(|row| {
+            let resident = args
+                .get("member")
+                .map_or_else(|| row["loaded"] == true, |m| array(row, "loaded_on").contains(m));
+            (row["usable"] != true, !resident, row["downloaded"] != true)
+        });
+    }
+    page(args, candidates.into_iter())
+}
+
 fn models(ctx: &Context<'_>, args: &Value) -> Result {
+    validate_capabilities(args)?;
     let served = get(ctx, "/v1/models")?;
     let mut cluster = cluster(ctx, true)?;
     let local: BTreeMap<_, _> = if cluster.is_null() {
@@ -400,13 +459,7 @@ fn models(ctx: &Context<'_>, args: &Value) -> Result {
             row["downloaded"] = json!(row["downloaded"] == true || ctx.api.peers.has_downloaded(id));
         }
     }
-    let mut data = page(
-        args,
-        rows.values().filter(|row| {
-            ["downloaded", "cached", "usable"].iter().all(|k| matches(args, k, &row[*k]))
-                && (args.get("member").is_some() || matches(args, "loaded", &row["loaded"]))
-        }),
-    )?;
+    let mut data = served_page(args, &rows)?;
     if !cluster.is_null() {
         data["cluster"] = members(&cluster, ctx.admin);
     }
@@ -522,10 +575,8 @@ fn normalize(model: &mut Value, free: Option<f64>) {
 }
 
 pub(super) fn catalog(ctx: &Context<'_>, args: &Value) -> Result {
+    validate_capabilities(args)?;
     let caps = array(args, "capabilities");
-    if caps.iter().any(|c| !advisor::Cap::ALL.iter().any(|cap| c == cap.as_str())) {
-        return Err("Unknown capability in capabilities.");
-    }
     let mut info = json!({"scope":"Curated catalog. A listing does not imply the model is downloaded, configured or running."});
     let selected = |row: &Value| {
         matches(args, "moe", &row["moe"])
@@ -693,6 +744,34 @@ mod tests {
             &json!({"variants":[{"memory_gb":null}]})
         ));
         assert!(variant_matches(&json!({}), &json!({})));
+    }
+
+    #[test]
+    fn serving_filters_use_observed_fields_and_rank_before_paging() {
+        let rows = [
+            json!({"id":"a","loaded":true,"usable":false}),
+            json!({"id":"b","loaded":true,"loaded_on":["other"],"cached_on":["east"],"usable":true,"downloaded":true}),
+            json!({"id":"c","usable":true,"downloaded":true}),
+            json!({"id":"d","loaded":true,"loaded_on":["east"],"usable":true,"capabilities":["completion","tools","vision"],"context_length":8192}),
+            json!({"id":"e","usable":true,"video_pipeline":"joi"}),
+        ];
+        let rows = rows.into_iter().map(|v| (v["id"].as_str().unwrap().to_owned(), v)).collect();
+        let ids = |args: Value| {
+            let result = served_page(&args, &rows).unwrap();
+            array(&result, "models")
+                .iter()
+                .map(|m| m["id"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(json!({"limit":1})), ["a"]);
+        assert_eq!(ids(json!({"sort":"availability"})), ["b", "d", "c", "e", "a"]);
+        assert_eq!(ids(json!({"sort":"availability","member":"east","limit":1})), ["d"]);
+        assert_eq!(
+            ids(json!({"capabilities":["text","image-input","tools"],"min_context":8192})),
+            ["d"]
+        );
+        assert!(ids(json!({"capabilities":["tools","thinking"]})).is_empty());
+        assert_eq!(ids(json!({"video_pipeline":"joi"})), ["e"]);
     }
 
     #[test]

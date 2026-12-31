@@ -290,8 +290,6 @@ pub(crate) struct Entry {
     /// The prompt-cache fingerprint of the chat model, once loaded (kept after an unload, so
     /// that its snapshots can still be told apart).
     fingerprint: Mutex<Option<String>>,
-    /// Whether the chat model takes images, once it has been loaded (kept after an unload).
-    vision: Mutex<Option<bool>>,
     /// Why it takes no images ([`crate::engine::Engine::image_input_error`]), once loaded.
     no_images: Mutex<Option<String>>,
     /// What the chat model can do, from its last load (kept after an unload).
@@ -349,7 +347,6 @@ impl Entry {
             served: AtomicBool::new(false),
             details: Mutex::new(None),
             fingerprint: Mutex::new(None),
-            vision: Mutex::new(None),
             no_images: Mutex::new(None),
             caps: Mutex::new(None),
             split: Mutex::new(None),
@@ -1332,12 +1329,11 @@ impl Registry {
             .collect()
     }
 
-    /// [`Self::list`] with whether each chat model takes images (None until it has been loaded).
-    pub fn list_vision(&self) -> Vec<(String, Option<Kind>, bool, Option<bool>)> {
+    /// Advertise only what the chat engine observed on its most recent load.
+    pub(super) fn list_capabilities(&self) -> impl Iterator<Item = (String, Option<Kind>, bool, Option<crate::engine::Capabilities>)> {
         self.active()
             .into_iter()
-            .map(|e| (e.spec.id.clone(), e.kind(), e.bytes.load(Ordering::Relaxed) > 0, *lock(&e.vision)))
-            .collect()
+            .map(|e| (e.spec.id.clone(), e.kind(), e.bytes.load(Ordering::Relaxed) > 0, *lock(&e.caps)))
     }
 
     /// Why chat model `id` takes no images, as its engine said when it was loaded (None: it
@@ -1937,7 +1933,6 @@ impl Registry {
         if let Loaded::Language(_, pool) = &loaded {
             let engine = pool.slot(0);
             *lock(&e.fingerprint) = Some(engine.prompt_cache_fingerprint().to_string());
-            *lock(&e.vision) = Some(engine.accepts_images());
             *lock(&e.no_images) = engine.image_input_error();
             *lock(&e.caps) = Some(engine.capabilities());
         }

@@ -2705,9 +2705,8 @@ impl Api {
     /// This machine's models, as `/v1/models` entries.
     pub(crate) fn models_local_json(&self) -> Vec<Value> {
         self.models
-            .list_vision()
-            .into_iter()
-            .map(|(id, kind, loaded, vision)| {
+            .list_capabilities()
+            .map(|(id, kind, loaded, capabilities)| {
                 let mut m = json!({
                     "id": id,
                     "object": "model",
@@ -2731,6 +2730,9 @@ impl Api {
                         m["runtime"] = json!("joi");
                         m["capabilities"] = json!(["image-to-video", "image-input", "audio-input"]);
                         m["modalities"] = json!({"input":["image","audio","text"],"output":["video"]});
+                    } else if pipeline == Some("h3") {
+                        m["capabilities"] = json!(["text-to-video", "image-to-video", "image-input"]);
+                        m["modalities"] = json!({"input":["text","image"],"output":["video"]});
                     } else if matches!(pipeline, Some(crate::longcat_avatar::PIPELINE | "ltx")) {
                         m["capabilities"] = json!(["text-to-video", "image-to-video", "image-input", "audio-input"]);
                         m["modalities"] = json!({"input":["text","image","audio"],"output":["video"]});
@@ -2751,12 +2753,21 @@ impl Api {
                     m["capabilities"] = json!(["rerank"]);
                     return m;
                 }
-                // Chat models once loaded: what they take besides text (extra fields, which
-                // OpenAI clients ignore; vision-aware ones read `capabilities` / `modalities`).
-                if let Some(v) = vision {
-                    m["capabilities"] = json!(if v { vec!["completion", "vision"] } else { vec!["completion"] });
+                // Preserve OpenAI clients' completion and vision labels. Use the
+                // effective context limit, which can be lower than the trained one.
+                if let Some(caps) = capabilities {
+                    let mut labels = vec!["completion"];
+                    for (enabled, label) in [(caps.vision, "vision"), (caps.tools, "tools"), (caps.thinking, "thinking")] {
+                        if enabled {
+                            labels.push(label);
+                        }
+                    }
+                    m["capabilities"] = json!(labels);
+                    if let Some(limit) = caps.context {
+                        m["context_length"] = json!(limit);
+                    }
                     m["modalities"] = json!({
-                        "input": if v { vec!["text", "image"] } else { vec!["text"] },
+                        "input": if caps.vision { vec!["text", "image"] } else { vec!["text"] },
                         "output": ["text"],
                     });
                 }
