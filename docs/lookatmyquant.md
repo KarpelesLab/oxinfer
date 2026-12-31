@@ -188,6 +188,38 @@ and decoding stayed near 2.6 tokens/s. The host was shared, so timings
 varied. Every prompt and greedy logit in the separate byte comparison
 matched again.
 
+### Lloyd-Max lookups on AVX-512F
+
+The LM4, LM5 and LM6 kernels extract sixteen codes by shuffling the
+bytes of one vector into four words. The last group stays inside
+the packed row, including rows of 32 weights. For LM8 matrix products,
+a worker checks whether the table's second half mirrors its first
+half with the sign bit reversed. Only exact matches take the smaller
+128-entry lookup.
+
+The table gives **nanoseconds per 256 weights per token** for the
+matrix product on a Threadripper 9970X. Each value is the median of
+three cores' median thread CPU times, with seven interleaved passes
+per build and core. Each matrix had 1,024 rows of 2,048 weights,
+processed in tiles of 64 rows. The 10.6 GB split supplied all four
+tables and the LM6 and LM8 output head codes. LM4 and LM5 used
+repeating bytes 0 through 255. All inputs and row scales were synthetic.
+
+| Format | 1 token | 2 tokens | 4 tokens | 8 tokens |
+|---|---:|---:|---:|---:|
+| LM4 | 16.65 → 14.94 | 10.73 → 9.25 | 8.39 → 7.47 | 8.37 → 8.22 |
+| LM5 | 37.82 → 23.37 | 21.30 → 9.52 | 14.12 → 7.64 | 10.77 → 7.68 |
+| LM6 | 44.13 → 20.54 | 24.23 → 12.08 | 15.45 → 9.49 | 11.08 → 8.31 |
+| LM8 | 34.93 → 25.93 | 19.84 → 16.62 | 12.98 → 11.68 | 10.19 → 9.48 |
+
+All outputs matched bit for bit. On the full split pack, every logit
+of 68 prompt tokens and eight greedy steps matched at chunk sizes
+3, 8 and 64. In two A/B/B/A runs of the 119-token CLI prompt with
+24 greedy tokens, 12 threads, stock routing and a 256 MiB host cache,
+the medians were 57.4 and 58.9 prompt tokens/s and 7.1 and 7.15 decode
+tokens/s. These small differences fall within the shared host's
+run-to-run variation.
+
 ### Earlier AVX-512F measurements (December 30)
 
 The first AVX-512F implementation handled widths divisible by 32. Two to

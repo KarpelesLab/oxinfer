@@ -35,14 +35,16 @@ pub(super) unsafe fn run(job: &Job, scales: &[f32], table: &[f32], mut r0: usize
             return true;
         }
     }
+    let mirrored = wide && kind == LM8 && mirrored_lm8(table);
     let run = |c0, c1, r0, r1| {
         macro_rules! go {
             ($tc:literal) => {
                 match kind {
-                    LM4 if wide => rows16::<4, $tc>(job, scales, table, c0, r0, r1),
-                    LM5 if wide => rows16::<5, $tc>(job, scales, table, c0, r0, r1),
-                    LM6 if wide => rows16::<6, $tc>(job, scales, table, c0, r0, r1),
-                    LM8 if wide => rows16::<8, $tc>(job, scales, table, c0, r0, r1),
+                    LM4 if wide => rows16::<4, $tc, false>(job, scales, table, c0, r0, r1),
+                    LM5 if wide => rows16::<5, $tc, false>(job, scales, table, c0, r0, r1),
+                    LM6 if wide => rows16::<6, $tc, false>(job, scales, table, c0, r0, r1),
+                    LM8 if mirrored => rows16::<8, $tc, true>(job, scales, table, c0, r0, r1),
+                    LM8 if wide => rows16::<8, $tc, false>(job, scales, table, c0, r0, r1),
                     LM4 => rows8::<4, false, $tc>(job, scales, table, c0, r0, r1),
                     LM5 => rows8::<5, false, $tc>(job, scales, table, c0, r0, r1),
                     LM6 => rows8::<6, false, $tc>(job, scales, table, c0, r0, r1),
@@ -289,8 +291,36 @@ unsafe fn trellis_pairs<const K: usize, const TC: usize>(
     }
 }
 
+/// Many LM8 tables have two exactly mirrored halves. Check the sign
+/// bits too, including those of zeros. A custom table can be asymmetric.
+fn mirrored_lm8(table: &[f32]) -> bool {
+    table[..128]
+        .iter()
+        .zip(table[128..256].iter().rev())
+        .all(|(a, b)| a.to_bits() ^ (1 << 31) == b.to_bits())
+}
+
+/// A sign-extended byte maps 128..255 to -128..-1. Complementing
+/// just the negative lanes gives indices 127..0 into the first half.
+/// Flip their sign bits after the lookup.
+#[inline(always)]
+unsafe fn lookup_mirrored(table: *const f32, src: *const u8) -> __m512 {
+    let raw = _mm512_cvtepi8_epi32(_mm_loadu_si128(src.cast()));
+    let ix = _mm512_xor_si512(raw, _mm512_srai_epi32::<31>(raw));
+    let v = lookup::<7>(table, ix);
+    let sign = _mm512_and_si512(raw, _mm512_set1_epi32(i32::MIN));
+    _mm512_castsi512_ps(_mm512_xor_si512(_mm512_castps_si512(v), sign))
+}
+
 #[target_feature(enable = "avx2,avx512f")]
-unsafe fn rows16<const K: usize, const TC: usize>(job: &Job, scales: &[f32], table: &[f32], c0: usize, r0: usize, r1: usize) {
+unsafe fn rows16<const K: usize, const TC: usize, const MIRRORED: bool>(
+    job: &Job,
+    scales: &[f32],
+    table: &[f32],
+    c0: usize,
+    r0: usize,
+    r1: usize,
+) {
     let n = job.m.n_in;
     let groups = n / 16;
     let rb = groups * 2 * K;
@@ -299,8 +329,12 @@ unsafe fn rows16<const K: usize, const TC: usize>(job: &Job, scales: &[f32], tab
         let src = &job.m.data[r * rb..(r + 1) * rb];
         let mut sums = [_mm256_setzero_ps(); TC];
         for g in 0..groups {
-            let ix = indices16::<K>(src, g * 2 * K);
-            let w = lookup::<K>(table.as_ptr(), ix);
+            let w = if MIRRORED {
+                debug_assert_eq!(K, 8);
+                lookup_mirrored(table.as_ptr(), src.as_ptr().add(g * 16))
+            } else {
+                lookup::<K>(table.as_ptr(), indices16::<K>(src, g * 2 * K))
+            };
             // The 16 products are independent. Add the first eight and
             // then the other eight into the same lanes, as in dot_row.
             for (j, a) in sums.iter_mut().enumerate() {
@@ -346,22 +380,37 @@ unsafe fn read8(src: &[u8], start: usize) -> u64 {
     src.as_ptr().add(p).cast::<u64>().read_unaligned() >> ((start - p) * 8)
 }
 
-/// Four groups of four codes. Four adjacent codes fit in 32 bits, the
-/// full group in one or two 64-bit loads.
+/// Sixteen adjacent codes. Only the low K bits of each lane are used
+/// by lookup. A nibble group needs eight bytes. For LM5 or LM6, take
+/// the last group from the row's final 16-byte window if necessary.
 #[inline(always)]
 unsafe fn indices16<const K: usize>(src: &[u8], start: usize) -> __m512i {
+    let p = src.as_ptr().add(start);
     if K == 8 {
-        return _mm512_cvtepu8_epi32(_mm_loadu_si128(src.as_ptr().add(start).cast()));
+        return _mm512_cvtepu8_epi32(_mm_loadu_si128(p.cast()));
     }
-    let lo = read8(src, start);
-    let hi = if K == 4 { lo >> (8 * K) } else { read8(src, start + K) };
-    let parts = _mm_setr_epi32(lo as i32, (lo >> (4 * K)) as i32, hi as i32, (hi >> (4 * K)) as i32);
+    let bytes = if K == 4 {
+        _mm_loadu_si64(p)
+    } else if start + 16 <= src.len() {
+        _mm_loadu_si128(p.cast())
+    } else {
+        // At least two groups per row (32 columns). The final ten
+        // or twelve bytes can always be loaded with this overlap.
+        debug_assert!(start >= 2 * K);
+        if K == 5 {
+            _mm_srli_si128::<6>(_mm_loadu_si128(p.sub(6).cast()))
+        } else {
+            _mm_srli_si128::<4>(_mm_loadu_si128(p.sub(4).cast()))
+        }
+    };
+    // Gather one word per four codes. LM5's second and fourth words
+    // each start half a byte early, so add four to their shifts.
+    let bytes_of_words: [u8; 16] = std::array::from_fn(|i| (i / 4 * K / 2 + i % 4) as u8);
+    let shifts: [u32; 16] = std::array::from_fn(|i| (i % 4 * K + (i / 4 * K % 2) * 4) as u32);
+    let parts = _mm_shuffle_epi8(bytes, _mm_loadu_si128(bytes_of_words.as_ptr().cast()));
     let order = _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
     let v = _mm512_permutexvar_epi32(order, _mm512_castsi128_si512(parts));
-    let k = K as i32;
-    let shifts = _mm_setr_epi32(0, k, 2 * k, 3 * k);
-    let v = _mm512_srlv_epi32(v, _mm512_broadcast_i32x4(shifts));
-    _mm512_and_si512(v, _mm512_set1_epi32((1 << K) - 1))
+    _mm512_srlv_epi32(v, _mm512_loadu_si512(shifts.as_ptr().cast()))
 }
 
 /// One token has the reduction of `dot_row`. Several have that of
@@ -435,6 +484,37 @@ mod tests {
     use super::super::{decode_table, dot_row, matrix};
     use super::*;
     use crate::quant::PageVec;
+
+    #[test]
+    fn mirrored_lm8_accepts_only_exact_opposites() {
+        let mut table = [0f32; 256];
+        for i in 0..128 {
+            table[i] = -(i as f32 * 0.125);
+            table[255 - i] = -table[i];
+        }
+        assert!(mirrored_lm8(&table));
+        if crate::kernels::simd::avx512() {
+            // Check the bits directly, including the two signs of zero.
+            for first in (0..256).step_by(16) {
+                let bytes: [u8; 16] = std::array::from_fn(|i| (first + i) as u8);
+                let mut lanes = [0f32; 16];
+                // SAFETY: AVX-512F was detected, the table has 256
+                // entries, and both vectors contain 16 elements.
+                unsafe {
+                    let v = lookup_mirrored(table.as_ptr(), bytes.as_ptr());
+                    _mm512_storeu_ps(lanes.as_mut_ptr(), v);
+                }
+                for (i, v) in lanes.into_iter().enumerate() {
+                    assert_eq!(v.to_bits(), table[first + i].to_bits());
+                }
+            }
+        }
+        table[255] = -0.0;
+        assert!(!mirrored_lm8(&table));
+        table[255] = 0.0;
+        table[161] = f32::from_bits(table[161].to_bits() + 1);
+        assert!(!mirrored_lm8(&table));
+    }
 
     #[test]
     fn wide_rows_match_portable_bit_for_bit() {
