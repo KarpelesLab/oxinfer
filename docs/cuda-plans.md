@@ -12,18 +12,30 @@ int8 expert matvec inputs and grouped expert projections. The compute
 stream finishes each operation before starting the next. The grouped
 expert path consumes the gate and up projections before reusing their
 space for the down projections. This order holds when sending expert
-weights in pieces too. The activations needed by the down projection,
-cached rows, and asynchronous state and KV copies have separate storage.
+weights in pieces too.
 
-| Model | Planned tokens | Earlier arena (MiB) | Shared scratch (MiB) |
-|---|---:|---:|---:|
-| Qwen4-35B-A3B UD-Q4_K_M | 2048 | 1003 | 860 |
-| MiniCPM5-15B-A2.5B Q4_K_M | 2048 | 1038 | 855 |
-| Qwen3.8-27B UD-Q4_K_M | 512 | 380 | 366 |
+The rounded activations for a grouped down projection reuse the FP16
+input rows after the gate and up projections finish reading them.
+The plan sizes the second int8 input buffer to the widest pair output
+that could feed another matrix product. The scales of expert matvec
+inputs share the temporary region with their values. State and KV
+copies run asynchronously and keep separate buffers.
+
+| Model | Planned tokens | Earlier arena (MiB) | Shared scratch (MiB) | With row reuse (MiB) |
+|---|---:|---:|---:|---:|
+| Qwen4-35B-A3B UD-Q4_K_M | 2048 | 1003 | 860 | 823 |
+| MiniCPM5-15B-A2.5B Q4_K_M | 2048 | 1038 | 855 | 819 |
+| Qwen3.8-27B UD-Q4_K_M | 512 | 380 | 366 | 366 |
 
 `OXINFER_GPU_PLAN_DEBUG=1` reports the size of the plan's device
 activation arena. Weights and session caches are outside this figure.
 The earlier build was `551d3cf2`.
+
+On Qwen4 the same row reuse reduced the arena from 840 to 822 MiB
+with `OXINFER_CUDA_GEMM_I8=0` and from 900 to 862 MiB with either
+`OXINFER_PREFILL_GEMM=int8x3` or `OXINFER_CUDA_PREFILL_PLANES=3`.
+Each configuration kept its own `pf_check` trace for 24 greedy
+tokens and their top 20 log probabilities after 2100 prompt tokens.
 
 ## Rounding during prompt processing
 

@@ -1807,6 +1807,8 @@ struct PfFuncs {
     /// The fast GEMM (`gemmh_K`, unless `gpu::exact`): `dhalf_t` and its f16 rows (`tokens` rows
     /// of the widest GEMM input), else null.
     half: F,
+    /// Input rows for dense projections and grouped gate / up. After gate / up,
+    /// the same space holds the grouped activations for the down projections.
     xh: u64,
     /// Halves per row of `xh` (the widest GEMM input), and the norm / GLU kernels that write it.
     xh_n: u32,
@@ -1911,7 +1913,7 @@ unsafe impl Sync for CudaPlan<'_> {}
 
 /// The scratch and kernels of a prefill plan's routed experts grouped by expert
 /// ([`CudaPlan::launch_moe`]): the entries by expert, the tiles, the gate / up outputs, the
-/// activations as f16 rows, the down outputs.
+/// down outputs. The rounded activations use [`PfFuncs::xh`].
 struct MoeBufs {
     /// The words of a piece's tiles at `tiles` ([`Piece`]: each piece's list after the one
     /// before).
@@ -1926,7 +1928,6 @@ struct MoeBufs {
     /// First the gate and up products, then the down products. Even with
     /// card pieces all the former are consumed before any of the latter.
     proj: u64,
-    acth: u64,
 }
 
 /// Entries of one expert per tile of `gemmhx_K` (its 64-row tile).
@@ -4051,6 +4052,8 @@ impl CudaBackend {
         };
         let mut part_floats = 0usize;
         let mut pair_floats = 0usize;
+        // A gate / up pair can round its output for the next matmul (q8y).
+        let mut pair_out_max = 0usize;
         // Groups a row of the widest affine Q4 matrix of a prefill plan (`COp::QaFix`'s sums).
         let mut qa_gpr = 0usize;
         // A token's row of the split Gated DeltaNet rule's scratch (prefill plans).
@@ -4503,6 +4506,7 @@ impl CudaBackend {
                                         }
                                         let f4 = f4(&k);
                                         f4_any |= f4;
+                                        pair_out_max = pair_out_max.max(n_out);
                                         ops.push(COp::Gmv {
                                             k,
                                             w: wg,
@@ -5986,9 +5990,7 @@ impl CudaBackend {
         };
         // The flag, then a word per block of an int8 GEMM's launch (a block per SM at most).
         let flag_off = region(4 * (1 + super::sms() as usize));
-        // The fast prefill GEMM's f16 input rows.
-
-        let xh_off = region(if fast_gemm { gemm_in_max * tokens * 2 } else { 4 });
+        let xh_bytes = if fast_gemm { gemm_in_max * tokens * 2 } else { 4 };
         let tops_off = region(4 * ops.len().max(1));
         let fix_bytes = if fast_gemm {
             super::gemmh_fix_floats().max(if gemm_i8 { super::gemmq_fix_floats() } else { 0 }) * 4
@@ -6007,12 +6009,14 @@ impl CudaBackend {
         } else {
             4
         });
-        let q8a_bytes = (q8a_need * tokens * planes).max(4);
+        // Expert matvecs: scales after the last plane of the rounded activations.
+        let q8a_bytes = (q8a_need * tokens * planes).next_multiple_of(256);
+        let q8ad_bytes = q8a_need / 32 * 8 * tokens * planes;
         // (Prefill plans: the int8 pairs' outputs rounded for the GEMM after them.)
-        let q8y_on = q8 && planes == 1 && (!pf || (gemm_i8 && super::gemm_pair() && epi_q8_on()));
-        let q8y_off = region(if q8y_on { gemm_in_max * tokens } else { 4 });
-        let q8yd_off = region(if q8y_on { gemm_in_max / 32 * 8 * tokens } else { 4 });
-        let q8ad_off = region((q8a_need / 32 * 8 * tokens * planes).max(4));
+        let q8y_need = pair_out_max.min(gemm_in_max);
+        let q8y_on = q8 && q8y_need > 0 && planes == 1 && (!pf || (gemm_i8 && super::gemm_pair() && epi_q8_on()));
+        let q8y_off = region(if q8y_on { q8y_need * tokens } else { 4 });
+        let q8yd_off = region(if q8y_on { q8y_need / 32 * 8 * tokens } else { 4 });
         let part_bytes = part_floats.max(1) * 4;
         let pair_off = region(pair_floats.max(1) * tokens * 4);
         let gdn_floats = gdn_floats.next_multiple_of(16);
@@ -6023,14 +6027,13 @@ impl CudaBackend {
         let (mk, mi, mh, mn) = moe_need;
         let ment = tokens * mk;
         let moe_tiles = 1 + 3 * (ment.div_ceil(MOE_BM as usize) + mn + 1);
-        let moe_off = (ment > 0 && gx_min() <= tokens).then(|| {
-            (
-                region(ment * 4),
-                region(moe_tiles * 4 * moe_np),
-                // (f16 rows, or the int8 rows of every plane and their blocks' scales after them.)
-                region(ment * mi * if planes > 1 { planes * 5 / 4 + 1 } else { 2 }),
-            )
-        });
+        let moe_off = (ment > 0 && gx_min() <= tokens).then(|| (region(ment * 4), region(moe_tiles * 4 * moe_np)));
+        // Grouped gate / up finishes reading the fast GEMM's input rows before
+        // the down projections need their activations (f16 or int8 with float2
+        // scales per 32 elements per plane). The input cache is invalidated in
+        // launch_moe, including for a card plan's pieces.
+        let acts = if moe_off.is_some() { ment * mi } else { 0 };
+        let xh_off = region(xh_bytes.max(acts * 2).max(acts * planes + acts / 32 * 8 * planes));
         // These products live only within one operation on the compute stream.
         // Even in a card plan the pieces of a grouped expert op are consecutive,
         // and those steps bypass the expert matvecs (q8a). Keep the cached input
@@ -6042,7 +6045,7 @@ impl CudaBackend {
                 .max(part_bytes)
                 .max(fix_bytes)
                 .max(qa_bytes)
-                .max(q8a_bytes),
+                .max(q8a_bytes + q8ad_bytes),
         );
         let save_off: Vec<usize> = saves.iter().map(|&n| region(n * 4)).collect();
         // Greedy chains: the two token slots and the argmax's partials (one-token plans).
@@ -6313,7 +6316,7 @@ impl CudaBackend {
             pf_i8,
             q8p: ((gemm_in_max * tokens) as u64, (gemm_in_max / 32 * tokens) as u64),
             q8ap: ((q8a_need * tokens) as u64, (q8a_need / 32 * tokens) as u64),
-            q8a: (arena + scratch as u64, arena + q8ad_off as u64),
+            q8a: (arena + scratch as u64, arena + (scratch + q8a_bytes) as u64),
             q8_last: Default::default(),
             q8_y: Default::default(),
             q8_made: Default::default(),
@@ -6409,7 +6412,7 @@ impl CudaBackend {
             fast_mt,
             gemm_all,
             moe: match moe_off {
-                Some((list, tiles, acth)) => Some(MoeBufs {
+                Some((list, tiles)) => Some(MoeBufs {
                     stride: moe_tiles as u32,
                     group: self.func("dmoe_group")?,
                     glu: self.func("dmoe_glu")?,
@@ -6418,7 +6421,6 @@ impl CudaBackend {
                     list: arena + list as u64,
                     tiles: arena + tiles as u64,
                     proj: arena + scratch as u64,
-                    acth: arena + acth as u64,
                 }),
                 None => None,
             },
@@ -7583,7 +7585,7 @@ impl CudaPlan<'_> {
         let st = |p: P| (p.ts / 4) as u32;
         let (tt, flag, xh) = (t as u32, pf.flag, pf.xh);
         let (sa, ss, xa, xs, ya, ys) = (sel.a, st(sel), x.a, st(x), y.a, st(y));
-        let (list, tiles, raw, acth, d) = (m.list, m.tiles, m.proj, m.acth, m.proj);
+        let (list, tiles, raw, acth, d) = (m.list, m.tiles, m.proj, xh, m.proj);
         let (bm, one) = (MOE_BM, 1u32);
         // A piece of the op (a card plan's, [`Piece`]): the tiles of its experts, and its part of
         // the launches (the grouping and x's rows at the first gate / up piece, the activation
