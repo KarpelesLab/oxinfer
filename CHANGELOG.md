@@ -7,6 +7,401 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/KarpelesLab/oxinfer/compare/v0.1.0...v0.2.0) - 2026-12-31
+
+### Added
+
+- *(cuda)* run streamed Glimmer prompts and batched sessions on mapped units
+- *(catalog)* add Enpitsu JA and its Unbound base to Muse Glimmer
+- *(glimmer)* load Ora 1.9 bpw root weights and budget for expanded projections
+- *(schema)* constrain JSON tuples with prefixItems and closed array tails
+- *(server)* accept Anthropic structured outputs and reasoning effort
+- *(server)* page through the input items of a stored response
+- *(server)* continue, retrieve and delete explicitly stored Responses
+- *(world)* embed GLB scenes in an interactive offline WebGL viewer
+- *(server)* serve all four HunyuanWorld panorama adapters on the image routes
+- *(advisor)* list HunyuanWorld panorama and inpainting capabilities
+- *(metal)* run FLUX and HunyuanWorld passes on SIMD-group GPUs
+- *(world)* offer wrapped RealESRGAN 2x upscaling before scene extraction
+- *(world)* upscale panoramas with native RealESRGAN x2plus and wrapped RGB boundaries
+- *(cuda)* keep HunyuanWorld attention adapters on device in FLUX passes
+- *(cli)* generate HunyuanWorld panoramas and export layered GLB and PLY scenes
+- *(world)* segment labelled objects and compose occlusion-aware scene layers
+- *(flux)* denoise and decode HunyuanWorld panoramas with wrapped PanoDiT and PanoInpaint conditioning
+- *(world)* resolve Tencent adapters and align 12 depth views on the sphere
+- *(flux)* validate HunyuanWorld panorama adapter shapes before loading the base
+- *(flux)* project perspective views and masks for HunyuanWorld PanoDiT
+- *(tools)* time Mistral 5 through the first greedy token and skip zero-step rewinds
+- *(lamq)* report cold expert traffic by phase and count warm GPU prompt hits
+- *(nemotron)* run ShimQuant GGUF matrices on the CPU with padded activations
+- *(tools)* trace every Mistral 5 prompt hidden row and device weight lock
+- *(cuda)* support exact Mistral 5 GDP prompt scans over unified memory
+- *(server)* serve stateless OpenAI Responses with streaming and function replay
+- *(metal)* run mixed nvfp4r LookAtMyQuant prompt experts on device
+- *(metal)* preload split LookAtMyQuant experts and route entirely on device
+- *(cuda)* run Mistral 5 sparse prompt attention over host KV pages
+
+### Fixed
+
+- *(qwen4)* keep serial logits copies on Metal and in small groups
+- *(cuda)* honor host prompt selection for mapped Glimmer weights
+- *(metal)* keep kernel-local pragmas out of format libraries
+- *(glimmer)* show one consistent estimate on low-memory Ora loads
+- *(catalog)* distinguish text and vision editions within a model family
+- *(cuda)* compile native row products on Turing without Ampere instructions
+- *(cuda)* guard direct row products against unaligned float4 inputs
+- *(metal)* include packed code readers in every GGUF shader library
+- *(metal)* release replaced staging buffers and keep prior storage on resize failure
+- *(ios)* limit mapped expert offsets and Whisper test helper to macOS
+- *(metal)* narrow mixed nvfp4r prompt projections with the pack grid
+- *(cuda)* check host page access on the backend running each operation
+- *(cluster)* forward conversation dates on counts without changing routes
+- *(server)* include lazily uploaded world models in GPU eviction
+- *(world)* preserve distant skies with bounded depth predictions and far-plane rendering
+- *(world)* plan the CLIPSeg BPE files and MoGe archive for offline use
+- *(world)* cover GLB mask and depth cuts with a removable panoramic backdrop
+- *(world)* guard layer exports against overwriting masks and other outputs
+- *(world)* isolate Fill weights, protect scene inputs and skip empty mesh layers
+- *(build)* compile device KV views only for CUDA, Metal and tests
+- *(cuda)* account for locked file pages absent from Linux unevictable counters
+- *(lora)* preserve per-session rounding for packed Qwen4 ARM adapters
+- *(hf)* explain missing Qwen-Image-3.5 weights on offline cache misses
+- *(cuda)* reserve Mistral 5 prelocks for eligible experts and honor memory caps
+- *(cpu)* handle grouped int8 projections with no live input rows
+- *(lamq)* assign complete rows to CUDA warps and Metal SIMD groups
+- *(cpu)* keep mixed BF16 projections exact in wide decode batches
+- *(cuda)* keep GGUF expert uploads on pinned staging memory
+- *(hf)* explain the local checkpoint requirement for Qwen-Image-3.5
+- *(metal)* complete pending expert reads before waiting in the LookAtMyQuant profiler
+
+### Other
+
+- Report prompt reuse, snapshot restore time and checkpoint size per model load
+- Expose paged local prompt and expert cache counters to MCP administrators
+- Share each AVX-512 value load across up to six attention rows
+- Index prompt snapshots by path and fingerprint for linear status scans
+- Reuse the AVX-512 packed transpose for attention key tiles and separate full tiles
+- Share the prompt cache index across session forks until it changes
+- Score up to three shared attention heads per AVX-512 group and align key tasks
+- Compare prompt prefixes in blocks and reuse the session match across scheduling
+- Pack VNNI activation planes four tokens at a time and transpose their packed words
+- Keep LongCat clip checks and H3 frame tests clean on Rust 1.100
+- Find served MCP models by observed features, context limit and video pipeline
+- Convert H3 video to RGB8 clip by clip and bypass stitching for single tiles
+- Specialize VNNI 32-weight blocks and share packed inputs across GGML row pairs
+- *(cuda)* share Qwen4 expert gate and up weights in shorter GB10 strips
+- Build web cache status from a single inventory and skip work on non-GGUF shards
+- Release H3 and LTX weight mappings at unload and share monolithic LTX files
+- *(cuda)* spread narrow Qwen4 projections over more GB10 blocks
+- *(metal)* unpack Nano MXFP4 step weights directly and reuse prompt weights
+- Share VNNI activations across Q8_0 and MXFP4 rows and sum adjacent products in registers
+- Transpose NVFP4 block sums across paired VNNI rows
+- *(cuda)* prefetch GB10 BF16 prompt tiles into registers
+- Reuse bounded H3 and LTX conditioning across repeated server jobs
+- Pair Q2_K products and offsets and prefetch both VNNI streams ahead
+- *(metal)* share NVFP4 activation scales and rounded quotients across lanes
+- Encode local video, frame folders and optional soundtracks as H3LT
+- *(cuda)* prefetch routed weights and handle 16-row prompt tiles on GB10
+- Normalize H3 reference frames inside each encoder tile
+- Pair VNNI scaled row products and run eight-column grid decodes together
+- Move sampled video frames into the clip and copy only repeated indices
+- *(metal)* preserve Q6_K quarter sums in batched SIMD-group projections
+- Start the chosen accelerator on first H3 or LTX load and scope CPU aliases
+- Offer TAEH3 for H3 text, keyframe and reference video pipelines
+- *(metal)* load short NVFP4 prompt tiles directly into SIMD-group matrices
+- Share VNNI activations across paired IQ1, IQ2 and IQ3 rows
+- *(cuda)* interleave Qwen4 expert down projections across GB10 sessions
+- Transpose AVX-512 BF16 output tiles and reuse weights for up to twelve tokens
+- Render saved MiniMax-H3 video and audio with standalone VAEs
+- Reuse AVX2 inputs across six in-place MXFP4 rows
+- Add a streaming TAEH3 video autoencoder for CPU and CUDA
+- Sum eight x86 attention scores together and keep wider value rows in registers
+- *(cuda)* share packed MXFP4 weights across sixteen expert rows on GB10
+- Release uploaded media after staging and avoid copying large HTTP bodies
+- Share float prompt weights across six AVX-512 panels and transpose output tiles
+- *(metal)* process Glimmer NVFP4 step chunks in pairs
+- Match web video controls and MCP discovery to each local or cluster pipeline
+- Limit register spills in multi-plane VNNI prompt products
+- *(metal)* batch Qwen4 hyper-connection reads on Q8_0 matrix tiles
+- Serve LongCat talking avatars with reusable text and speech encodings
+- Transpose prompt weights for sparsely routed x86 experts
+- *(qwen4)* reuse GPU row logits and split them across the CPU pool
+- *(cuda)* share Q8_0 tiles across sixteen Qwen4 decode rows on GB10
+- Batch VNNI prefill weight offsets over 256 bytes on AVX-512
+- Move decoded LongCat frames into the output without cloning clip buffers
+- share matrix tiles and token sweeps across step sizes
+- Build Tencent's verified Joi Qwen layer cache in bounded parallel tiles
+- *(cuda)* tile Qwen4 float routers over prompt and session rows on GB10
+- *(metal)* preserve both IQ4_XS dot products in batched SIMD-group projections
+- Pair Lloyd-Max output rows in AVX-512 LookAtMyQuant products
+- Run Joi Turbo through an opt-in local service from the CLI, video jobs and MCP
+- Catalog Tencent Joi C1-Avatar Turbo with its external upload dependencies
+- Index the new model and MCP guides and document concurrent CUDA compilation
+- Parallelize four-tap Mistral 5 GDP convolutions across short rows
+- Advertise image generation and editing for local pipeline aliases before loading
+- Reuse each expanded weight across three trailing AVX-512 prompt panels
+- *(cuda)* reuse Qwen4 expert weights for six- and seven-session GB10 batches
+- Survey matching catalog families and count only their cache files once per search
+- *(cuda)* scan grouped expert tile offsets in parallel across a warp
+- Convolve Qwen DeltaNet taps in place and retain history without allocating
+- Filter MCP models by inference tool and cluster member, and catalog variants by speed and memory
+- *(cuda)* align Glimmer stream-K activation reads across GB10 blocks
+- Share packed BF16 pairs across 32-token AVX-512 prompt products
+- *(cuda)* unpack Glimmer NVFP4 weight tiles into half pairs on GB10
+- Expand IQ1, IQ2 and IQ3 prompt weights straight from AVX-512 grid tiles
+- Share identical in-flight NVRTC images across independent CUDA backends
+- Let unrelated model downloads look up Hub file metadata concurrently
+- Broadcast paired BF16 weights for short AVX-512 prompt products
+- *(cuda)* reduce Glimmer NVFP4 activations by half warp and emit GEMM inputs
+- Connect Neutrino-2 to CLI, HTTP chat and MCP through an opt-in loopback Fermion runtime
+- *(cuda)* simplify GB10 Glimmer tensor-core loads across NVFP4 token planes
+- Require exactly zero native recommendations for the external-only Neutrino family
+- *(metal)* stage four LookAtMyQuant codebook entries per thread
+- Identify FermionResearch Neutrino-2 and explain its local runtime before a native download
+- *(metal)* batch MXFP4 prompt experts with exact SIMD-group products
+- Resize SAM3 mask probabilities directly into thresholded output bytes
+- *(metal)* isolate concurrent LookAtMyQuant fold benchmark outputs
+- *(cuda)* reuse GB10 Qwen4 expert weights across groups of sessions
+- Map SAM3 projections and keep consecutive local blocks in window order
+- Preview, select and export SAM 3 objects in the web UI
+- Segment still images with SAM 3 from the CLI, HTTP and MCP and export masks and cutouts
+- Run text-prompted SAM3 instance segmentation on the native Rust CPU kernels
+- *(metal)* load BF16 prompt weights directly into SIMD-group matrices
+- *(cuda)* pipeline packed MXFP4 expert sweeps and share warp reductions on GB10
+- Search the curated catalog with any API key over MCP and HTTP, keeping host details admin-only
+- *(cuda)* pipeline GB10 Mistral 5 GDP updates over thirty-two value channels
+- Catalog OBLITERATUS Qwen4 and check each download independently in mixed GGUF and safetensors repositories
+- *(metal)* unpack NVFP4 signs together in batched projections
+- Pipeline GB10 Mistral 5 router tiles and vectorize index loads
+- *(cuda)* bound split attention grids and scratch by visible keys
+- Pack IQ3 grid codes for VNNI and share decoded grids across seven tokens
+- Preserve frequent cold routes in saturated LookAtMyQuant caches
+- Decode IQ1 and IQ2 directly into packed VNNI words on x86
+- Apply rustfmt to the base64 encoder and round-trip test
+- Expose dense, sparse and token scoring controls in the web reranker
+- Rank documents with embedding models, including hybrid BGE-M3 scoring through HTTP, MCP and CLI
+- Share reference-image KV between CPU guidance passes on Qwen-Image 2.1 edits
+- *(cuda)* reuse grouped activation rows and size pair scratch to its outputs
+- Run stored Responses in the background with owner-scoped polling and cancellation over HTTP and MCP
+- *(cuda)* use GB10 integer tensor cores for three-plane Q8_0 sweeps
+- Keep BF16 weights compact in batched Metal projections
+- Reduce the Q4_K and Q5_K integer sums together on x86
+- *(cuda)* split GB10 Gated DeltaNet prompt recurrence over state columns
+- Share large cold expert reads across idle CPU workers
+- Decode base64 directly from the upload and encode whole triples at a time
+- Accept inline JSON inputs and masks on image edits, including a previous generation result
+- Borrow multipart media and use memmem for upload boundary searches
+- Reuse Qwen-Image-2.1 prompt and reference prefixes across image variations and preserve PNG alpha
+- Bound groups of cold CPU expert reads during LookAtMyQuant prompts
+- *(cuda)* batch QSA cache updates, selection and attention across sessions
+- *(cuda)* right-size short and joined Q8_0 projections on GB10
+- *(metal)* share IQ4_XS codebook lookups and tune batched Q5_K rows
+- Add Chatrlabs Omni v0.2 as a local Qwen-Image-2.1 generation and editing pipeline
+- Count dense LookAtMyQuant CPU table jobs alongside routed projections in --profile
+- Shuffle packed Lloyd-Max input groups and use mirrored LM8 tables on AVX-512F
+- Serve BGE-M3 lexical and ColBERT outputs and reuse identical inputs within embedding batches
+- *(cuda)* round prompt hyper-connections and expert activations in place
+- *(metal)* reuse warm split weights within numeric GPU budgets
+- Offer lightweight cluster inventory and member views for pickers and MCP
+- *(cuda)* reuse scratch across prompt operations and expert projections
+- Vectorize Nemotron-H 128-wide Mamba-2 state updates on x86-64
+- Index live model aliases and check user availability without cloning the registry
+- Mark role-dependent MCP discovery results private for 2026 clients
+- Keep served aliases discoverable and cover MCP cluster routing and image round trips
+- Offer copyable MCP and model commands in Connect apps and one-click local MCP setup
+- Allow direct loopback admins to add and remove local MCP client settings
+- Serve MCP over HTTP with API-key roles, cluster discovery, inference and model management
+- Show the matching checkpoint when searching for a catalog version
+- Offer HunyuanWorld panorama sizes, photo inputs and masked edits in the local web UI
+- Batch affine Q4 offset corrections on AVX-512F in BF16 dot order
+- Specialize affine Q4 expansion for common group sizes on x86
+- Expand GGUF Q4, Q5 and IQ4_NL prompt blocks directly to floats with AVX-512F
+- Widen BF16 prompt tiles at the detected CPU vector width
+- Project just two class rows for host Q8 and symmetric Q4 rerankers
+- Keep reranking prefix reuse on the original prompt kernel at chunk boundaries
+- *(metal)* complete partial read-ahead hints before preloading experts
+- *(minimax)* expand sparse attention blocks directly in position order
+- *(sampler)* rank bounded top-k cuts with packed keys and block masks
+- *(metal)* accelerate exact batched Q8_0 projections on M3
+- *(cuda)* vectorize Mistral 5 index scores on GB10
+- *(mistral5)* reuse prompt score buffers in the device index benchmark
+- Rank passages in the local web interface with Qwen3-Reranker
+- Identify rerankers in model discovery and keep them out of chat sessions
+- Benchmark scaled and LookAtMyQuant CPU prompt products on synthetic weights
+- Enable cache-blocked GEMM for scaled NVFP4, int8, FP8 and MXFP8
+- Decode LookAtMyQuant column tiles across reverse trellis windows
+- *(metal)* parallelize Mistral 5 route ordering and reuse expert inputs
+- *(metal)* preload split Qwen4 files in place for explicit all
+- *(dspark)* use SIMD top-k for DSpine candidate refinement
+- *(cpu)* use packed route selection for Mistral 5 and LongCat biases
+- Specialize Qwen gated delta state updates for 128-wide heads
+- *(metal)* group Mistral 5 prompt routes in two passes and specialize each expert batch
+- *(moe)* select experts by packed score and ID
+- Cache-block AVX2 quantized and bf16 prompt products
+- Compile CUDA multi-token Q4 sweeps only for the active weight layout
+- Compile CUDA attention modules for the KV formats in use
+- Reuse common query tokens and read only the two BF16 class rows for reranking
+- Share AVX-512 prompt weight loads across 32-token tiles
+- *(mistral5)* accumulate complete four-tap windows in one pass
+- Rank local documents with Qwen3-Reranker via Rust, CLI and the server
+- *(cuda)* share packed MXFP4 tiles across four output rows on GB10
+- Build a standalone local server cleanly without hub, update or media features
+- Include all prompt rows in chunked Qwen logit dumps
+- Share Q4 scales and offset corrections across packed VNNI row pairs
+- *(cuda)* warm the exact Nano gates with a quantized trunk
+- *(cuda)* compile native Q8 and Q4 decode products separately on GB10
+- Support literal fill-in-the-middle suffixes for Qwen and StarCoder tokenizers and completions
+- Scan QSA top-k histograms in one CUDA warp and stop at a complete boundary bin
+- *(cuda)* compile native Nano row and prompt kernels concurrently on GB10
+- *(cuda)* keep wide prompt products for batches with a 64-row tail
+- List AtomicChat/MAGI-2-W3A8 with its published size and catalog-only status
+- *(metal)* trim dense prompt tiles to their useful SIMD-group rows
+- Merge LookAtMyQuant expert outputs in parallel token ranges
+- Pack long LookAtMyQuant expert batches across up to 24 columns
+- Share Qwen4 sparse index keys across 16 CUDA prompt queries
+- *(cuda)* target three resident blocks for GB10 packed MXFP4 expert sweeps
+- *(mistral5)* overlap host activations with CUDA packed expert projections
+- *(metal)* batch Qwen4 sparse prompt selection across queries
+- Add raw and chat tokenization and sequence decoding endpoints using the model tokenizer
+- Reuse routed expert inputs and gate storage for LookAtMyQuant
+- Share Qwen4 prompt scratch across disjoint mixer, attention, n-gram and MLP operations
+- Bound CUDA Qwen4 prompt score storage and launch only the visible QSA blocks
+- *(cuda)* reuse native BF16, Q8 and Q4 projections across 128 tokens on GB10
+- Pair LookAtMyQuant trellis rows on AVX-512F
+- Decode Q2_K, Q3_K and IQ4_XS straight into VNNI columns
+- *(metal)* parallelize large full-precision GEMM transfers
+- *(macos)* let the full Qwen4 GPU cache reuse warm expert files
+- *(metal)* send Qwen4 packed prompt projections with adapters to the GPU
+- Account for routed LookAtMyQuant table products and profile CPU expert phases
+- Run host-driven Qwen4 prompt recurrence on CUDA with ordered sums and checked fallback
+- *(macos)* read cold NVFP4 ranges ahead of parallel repacking
+- Scope a Clippy workaround for already-const thread locals to Android
+- Share Mistral 5 CUDA key tiles across query heads and overlap attention checks
+- Reuse transposed activation groups in multi-token GGUF VNNI kernels
+- Expose server throughput, model residency and expert cache traffic to Prometheus
+- *(metal)* skip empty NVFP4 prompt rows in the final SIMD-group tile
+- *(metal)* share packed Qwen4 code loads across prompt projections
+- *(cuda)* prefetch the next GDP token and overlap host checks with the scan
+- Decode Mistral 5 and Ergo MXFP4 in AVX2 byte planes and AVX-512 word groups
+- Read ahead through VNNI GGUF rows for Q2_K, Q3_K, IQ4_XS, Q6_K, Q8_0 and MXFP4
+- *(cuda)* bound unified-memory upload staging to 16 MiB
+- *(metal)* cache the LookAtMyQuant kernel library across launches
+- *(cuda)* compile just the short row products for packed MXFP4 and native BF16
+- *(metal)* decode Qwen4 pack windows with byte-aligned 32-bit loads
+- Exercise native packed MXFP4 in the synthetic Mistral 5 CPU benchmark
+- *(cuda)* free more mixed expert slots for reuse in small Qwen4 caches
+- *(cuda)* write full dense prompt tiles directly to unified output buffers
+- *(qwen4)* recycle wide projection buffers across prompt layers
+- *(cuda)* compile graph attention only for active head widths
+- Vectorize LookAtMyQuant Lloyd-Max projections on AVX2 and expand scaled rows directly
+- *(metal)* keep Mistral index keys mapped across prompt groups
+- Accumulate NVFP4 groups in VNNI lanes and prefetch packed Glimmer rows
+- *(metal)* score Mistral 5 prompt positions with the host's rounding order
+- *(cuda)* load graph kernels on demand and cache dense kernels separately
+- Specialize the small Hadamard butterflies for folded checkpoints and ConvRot
+- *(cuda)* shorten packed Mistral 5 expert sweeps for partial token groups
+- *(attention)* reuse sparse prompt keys and values across query heads
+- Speed up Qwen4 LookAtMyQuant trellis products and tile larger expert batches on x86
+- *(world)* link the panorama API and offline viewer from the model list
+- *(server)* reclaim idle device memory before loading another HunyuanWorld base
+- *(world)* share panoramic RGB, depth and GLB textures between masked layers
+- *(world)* document checkpoint access, generation, scene layers and export
+- *(world)* bound RealESRGAN dense intermediates on large panoramas
+- *(world)* reuse unchanged depth views between foreground removals
+- *(world)* distinguish cache-only and offline RealESRGAN errors
+- Fuse MoGe output convolutions and match the camera shift trust-region fit
+- Expose the native MoGe depth backend for world reconstruction
+- Run the MoGe v1 ViT-L depth model on HunyuanWorld perspective views
+- Read fixed-width mesh test records as arrays for strict Clippy
+- Share ViT blocks, transposed convolution and bicubic resizing for world models
+- Reconstruct layered panoramic scenes and export textured GLB or coloured PLY
+- *(cuda)* reuse each Mistral 5 index key across four query heads
+- *(qwen4)* reuse packed n-gram reads within CPU and GPU prompt passes
+- *(cache)* grow long indexer keys with the KV cache policy and parallel moves
+- *(lamq)* release NVFP4 expert input buffers after repacking on CPU
+- Limit grouped NEON prompt jobs to 192 KiB of packed weights
+- Avoid allocating a whole-row fallback after blocked CPU products finish
+- Balance Mistral 5 CPU MXFP4 expert jobs by token count
+- Benchmark complete Mistral 5 CPU passes on a local checkpoint
+- Skip unused NEON prompt accumulators on short expert segments
+- *(cuda)* fall back to grouped host experts when packed weights cannot be locked
+- Widen bf16 inside short NEON prompt products
+- *(cuda)* wait once per round of packed Qwen4 expert uploads
+- *(cuda)* enable verified Mistral 5 prompt attention, GDP and indexing on unified memory
+- Fuse Mistral 5 Nano CPU state updates with the next GDP projection
+- *(hf)* control partial download growth between cache checks
+- *(cuda)* specialize Qwen4 hyper-connection transforms for four 2048-wide streams
+- Benchmark synthetic Mistral 5 CPU expert batches and check every hidden state
+- *(cuda)* overlap Mistral 5 index scoring and position selection within 32 MiB
+- Vectorize Q8_K scales on x86 and reuse sub-block scales across residual lanes
+- Batch Mistral 5 CPU expert decode for GGUF and repacked weights
+- *(mistral5)* read GDP convolution inputs directly and recycle layer buffers
+- *(lamq)* fit mixed GPU caches in smaller budgets and retain frequent decode routes
+- *(qwen4)* share CPU LookAtMyQuant expert loads across concurrent requests
+- *(metal)* page in the Mistral 5 trunk with its routed experts
+- Prepare Mistral 5 ARM expert inputs once for packed MXFP4 nibbles
+- Quantize only activation layouts read by the CPU expert batch
+- Recycle quantized expert inputs by size and gather directly into cached storage
+- *(arm)* skip empty groups when collecting sparse top-k positions
+- *(metal)* keep eight fixed state entries per Nano recurrence thread
+- *(arm)* score sparse Mistral 5 and Qwen4 keys in NEON groups of four
+- *(mistral5)* reuse attention, index and feed-forward prompt buffers
+- *(cuda)* transpose Qwen4 Hadamard tiles in shared memory and unroll attention reads
+- *(stream)* retain frequent experts across changes in batch size and routes
+- *(qwen)* measure expert cache hits at fixed budgets on tokenized prompts
+- Reuse contiguous buffers for batched MoE gate and down projections
+- *(mistral5)* select independent prompt routes in parallel
+- *(metal)* request Mistral 5 expert residency in parallel at load
+- *(metal)* use packed NVFP4 code loads for batched decode too
+- *(cuda)* compute prompt router logits in exact f32 tiles on unified memory
+- *(cuda)* normalize Qwen4 prompt streams in the hyper-connection update
+- Use SMMLA for multi-plane ARM prompt GEMMs while preserving SDOT rounding
+- Reuse CPU Mamba work buffers and convolve Nemotron history in place
+- *(mistral5)* sum expert outputs across independent tokens and gather the selecting suffix once
+- Time and verify whole CPU prompt passes with pass_bench
+- Share compact expert row segments with CPU training
+- Fuse Nemotron-H Mamba state updates with the CPU readout
+- Run CPU head and audio band projections directly on compact input rows
+- *(metal)* unpack four NVFP4 code bytes at a time in decode matvecs
+- *(metal)* benchmark NVFP4 matvecs against scaled reference rows
+- *(cuda)* isolate the split Qwen4 backend and routing counters
+- *(metal)* exercise split rows in LookAtMyQuant additive projections
+- *(bench)* compare every Glimmer and Gemma row with solo logits
+- *(gemma)* share CPU projections across concurrent Gemma 3 and 4 sessions
+- *(mistral5)* compact positive activations before squaring the smooth clamp
+- *(attention)* filter sparse index scores and pack selected positions with NEON
+- Transpose full and short CPU prompt panels with AVX2 and NEON
+- Check grouped CPU matrix shapes and disjoint output segments before dispatch
+- *(metal)* reuse warm split expert files on Macs with room to spare
+- Keep CPU prompt expert rows compact through grouped projections
+- Share MXFP4 activations across two CUDA expert rows and specialize full prompt groups
+- Read residual activation planes in place for wide CPU projections
+- *(ggml)* use vectorized expansion before applying external row scales
+- *(qwen)* decode up to fifteen BF16 sessions in one CPU pass
+- *(qwen4)* hold the streamed final mixer through the language head
+- *(qwen4)* gather n-gram and word rows across independent sessions
+- *(qwen4)* share streamed layers and expert reads across CPU sessions
+- Quantize CPU expert activations only in the form the down matrix consumes
+- *(mistral5)* reuse prompt buffers for routed expert passes
+- Fill each routed down projection directly during fused CPU decode
+- *(cuda)* group Qwen4 stream norms across prompt rows
+- Expand native and affine Q4 using exact NEON float byte tables
+- Group CPU routes once and share activation rows among experts
+- *(cuda)* copy aligned GGUF expert banks directly on GB10
+- *(arm)* interleave MXFP4 and NVFP4 codes with NEON during load
+- Decode Mistral 5 MXFP4 rows with one AVX-512 table per scale
+- *(cuda)* handle Mistral 5 dense prefix chunks directly on GB10
+- *(cuda)* compile repeated GGUF formats in parallel on DGX Spark
+- *(metal)* specialize LookAtMyQuant Hadamard butterflies for register reuse
+- *(metal)* pack mixed-size LookAtMyQuant expert cache slots
+- Respect the CPU decode width in the per-expert MoE fallback
+- Share packed MXFP4 weight expansion across Mistral 5 CPU rows on ARM
+- Reuse ARM integer matrix tiles for three-plane GGUF decode
+- Gather quantized MoE rows by contiguous slices
+- Batch Nemotron-H routed CPU decode across experts and sessions
+- Expand low-bit and Q2_K GGUF rows with NEON
+- *(glimmer)* read each streamed host layer once for a decode batch
+
 ## [0.1.0](https://github.com/KarpelesLab/oxinfer/compare/v0.0.56...v0.1.0) - 2026-12-30
 
 ### Added
