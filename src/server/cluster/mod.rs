@@ -3155,7 +3155,8 @@ impl Cluster {
         for e in crate::model_cache::list(api.models.cache_dir()).unwrap_or_default() {
             // A folder no loader can open yet: an interrupted download, which one to this
             // member would resume.
-            if !e.usable {
+            let checkpoints = e.checkpoints();
+            if !e.usable || checkpoints.is_empty() {
                 partial.push(json!({"name": e.name, "bytes": e.bytes}));
                 continue;
             }
@@ -3182,8 +3183,8 @@ impl Cluster {
                 .filter(|a| crate::glm5::is_model_type(a))
                 .and_then(|_| place::layer_work_cached(&e.path))
                 .map(|c| place::layer_work_json(&c));
-            for spec in e.specs() {
-                let mut row = json!({"model": spec, "bytes": e.bytes, "name": e.name, "kind": kind, "audio_out": audio_out, "world_mode": world_mode, "video_pipeline":video_pipeline, "arch": arch});
+            for (spec, bytes) in checkpoints {
+                let mut row = json!({"model": spec, "bytes": bytes, "name": e.name, "kind": kind, "audio_out": audio_out, "world_mode": world_mode, "video_pipeline":video_pipeline, "arch": arch});
                 if let Some(w) = &work {
                     row["layer_work"] = w.clone();
                 }

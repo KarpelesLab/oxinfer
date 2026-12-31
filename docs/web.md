@@ -106,6 +106,12 @@ The two dots were seen with the page's status answers rewritten in the browser t
 download and a member that is down, not with a real download or a real cluster. Not looked at:
 another browser, a touch screen, a screen reader.
 
+Under **Models → Downloaded**, a folder with several checkpoints has a
+selector. Choose a file before pressing **Load…**. For GGUF the size next
+to the choice includes its shards. **Folder size** includes all variants,
+sidecars and partial downloads. **Delete** still removes the entire folder
+after confirmation. Files that lack a numbered shard do not appear as choices.
+
 Each view has a model picker: the server's models of that kind, their state (loaded, loading
 with its progress, an error), *Load now* / *Unload*, and the downloaded models of that kind not
 loaded yet (with a precision for chat checkpoints). A kind is told from the files as the server
@@ -442,7 +448,7 @@ version, the models it can use and their load state, and is refused everything e
 | `GET /api/web/info` | `{"oxinfer": true, "native": true, "version", "auth_required", "admin", "role", "api_base": "/v1"}`: `auth_required`, a request without a key is refused; `admin`, the server can be managed at all (not read-only); `role`, `admin` or `user` for the key sent with the request (or for a loopback listener's open access), null otherwise |
 | `GET /api/web/status` | platform, cores, memory, GPUs, `accelerators` (as in `--models --json`: per accelerator `backend`, `name`, `available`, `used`, `features`, `memory_gb`, `budget_gb`, `unified_memory`, `prefill`, `decode`, `status`), memory budget, the cache's `{path, free, total}`, `admin`, `listen`, `loopback`, `auth_required`, the models (below), the downloads, and `cluster` (the other members of its cluster this server knows; 0 outside one) |
 | `GET /api/web/catalog` | `oxinfer --models --json` (hardware and every tested model with its variants), plus per model `cached`, `cache_bytes`, `servable` and `server_kind`, and `presets` (the catalog's presets with `base_cached` and `listed`; also `GET /api/web/presets`; `plan` and `downloads` take a preset id and fetch its base model); the CPU kernels are timed once in the background on the first call (`calibrated` false until then, without speed estimates) |
-| `GET /api/web/cache` | `{path, free, total, bytes, entries}`: per folder `name`, `repo`, `path`, `bytes`, `files`, `modified`, `last_used`, `ggufs`, `usable`, `specs` (what loads it: `org/name`, `org/name:QUANT` per GGUF file, or the path), `kind`, `catalog` (the catalog entries it holds), `loaded`, `downloading` |
+| `GET /api/web/cache` | `{path, free, total, bytes, entries}`: per folder `name`, `repo`, `path`, `bytes`, `files`, `modified`, `last_used`, `ggufs`, `usable`, `specs` (what loads it: `org/name`, `org/name:QUANT` per GGUF file, or the path), `checkpoints` (one `{model, bytes}` per choice), `kind`, `catalog` (the catalog entries it holds), `loaded`, `downloading` |
 | `POST /api/web/cache/delete` | `{"name"}` (also `DELETE /api/web/cache/{name}`): the folder `org--name` or repo id `org/name`; 409 while in use or downloading, 404 when not in the cache, 400 for a name that is not one plain folder; answers `freed` bytes |
 | `GET /api/web/disk` | `{path, free, total}` |
 | `POST /api/web/plan` | Send `{"model":"org/name"}` for `{repo, dir, total, missing, free, fits, changed_files, files: [{name, size, have, cache}]}` |

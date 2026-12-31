@@ -170,9 +170,22 @@ function useKind(kind, id) {
   if (tab) emit('use', tab);
 }
 
+// Keep the choice across status refreshes. If a checkpoint disappears,
+// fall back to the first complete one still on disk.
+const cacheChoice = ref(new Map());
+function cachedModel(e) {
+  const selected = cacheChoice.value.get(e.name);
+  return e.specs.includes(selected) ? selected : e.specs[0];
+}
+function checkpointLabel(e, model) {
+  const size = e.checkpoints?.find((c) => c.model === model)?.bytes;
+  const label = e.repo && model.startsWith(e.repo + ':') ? model.slice(e.repo.length + 1) : model;
+  return size == null ? label : label + ' · ' + fmtBytes(size);
+}
 function setupFromCache(e) {
-  const spec = e.specs[0];
-  const model = catalog.value?.models.find((m) => e.catalog.includes(m.model));
+  const spec = cachedModel(e);
+  if (!spec) return;
+  const model = catalog.value?.models.find((m) => m.model === spec);
   openSetup(spec, model || null);
 }
 
@@ -311,7 +324,7 @@ onUnmounted(() => clearInterval(timer));
               <tr>
                 <th scope="col">Model</th>
                 <th scope="col">Kind</th>
-                <th scope="col" class="num-col">Size</th>
+                <th scope="col" class="num-col">Folder size</th>
                 <th scope="col">Last used</th>
                 <th scope="col"><span class="sr-only">Actions</span></th>
               </tr>
@@ -319,17 +332,23 @@ onUnmounted(() => clearInterval(timer));
             <tbody>
               <tr v-for="e in cacheShown" :key="e.name">
                 <td>
-                  <span class="mono">{{ e.repo || e.name }}</span>
+                  <span class="mono wrap">{{ e.repo || e.name }}</span>
                   <span v-if="e.catalog.length" class="badge">catalog</span>
                   <span v-if="e.loaded" class="badge good">in use</span>
                   <span v-if="e.downloading" class="badge warn">downloading</span>
                   <span v-if="!e.usable" class="badge bad">incomplete</span>
+                  <select v-else-if="e.specs.length > 1" class="checkpoint" data-testid="cached-checkpoints"
+                          :aria-label="'Checkpoint in ' + (e.repo || e.name)" :value="cachedModel(e)"
+                          @change="cacheChoice.set(e.name, $event.target.value)">
+                    <option v-for="spec in e.specs" :key="spec" :value="spec">{{ checkpointLabel(e, spec) }}</option>
+                  </select>
+                  <div v-else-if="e.ggufs.length && e.specs.length && e.specs[0] !== e.repo" class="hint wrap">{{ checkpointLabel(e, e.specs[0]) }}</div>
                 </td>
                 <td>{{ e.kind || '—' }}</td>
                 <td class="num-col">{{ fmtBytes(e.bytes) }}</td>
                 <td>{{ fmtAgo(e.last_used) }}</td>
                 <td class="row-actions">
-                  <button v-if="e.usable && e.kind" type="button" class="link" @click="setupFromCache(e)">Load…</button>
+                  <button v-if="e.usable && e.kind && e.specs.length" type="button" class="link" @click="setupFromCache(e)">Load…</button>
                   <button type="button" class="link danger" :disabled="e.loaded || e.downloading || readOnly" :title="e.loaded ? 'Unload it first' : e.downloading ? 'Cancel the download first' : ''" @click="askDelete(e)">Delete</button>
                 </td>
               </tr>
@@ -520,6 +539,12 @@ onUnmounted(() => clearInterval(timer));
   width: 100%;
   border-collapse: collapse;
   font-size: 0.9rem;
+}
+.checkpoint {
+  display: block;
+  margin-top: 0.35rem;
+  max-width: min(26rem, 72vw);
+  font-size: inherit;
 }
 .cache th {
   text-align: left;

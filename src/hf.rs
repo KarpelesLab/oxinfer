@@ -710,13 +710,17 @@ fn gguf_draft_name(name: &str) -> bool {
 /// Match the requested suffix at a separator. Prefer models over draft
 /// sidecars, then a single file nearer the root than any dated copies.
 fn gguf_hits<'a>(files: impl Iterator<Item = (&'a str, &'a str)>, quant: &str) -> Vec<&'a str> {
-    let mut hits: Vec<_> = files
+    let hits: Vec<_> = files
         .filter_map(|(name, stem)| {
             let at = stem.len().checked_sub(quant.len())?;
             let (p, suffix) = stem.split_at_checked(at)?;
             (p.ends_with(['-', '.', '_', '/']) && suffix.eq_ignore_ascii_case(quant)).then_some(name)
         })
         .collect();
+    prefer_gguf(hits)
+}
+
+fn prefer_gguf(mut hits: Vec<&str>) -> Vec<&str> {
     if hits.len() > 1 && hits.iter().any(|f| !gguf_draft_name(f)) {
         hits.retain(|f| !gguf_draft_name(f));
     }
@@ -860,12 +864,28 @@ pub fn gguf_variants(repo: &str, cache_dir: Option<&Path>) -> Result<Vec<GgufVar
     with_listing(repo, &dir, &|list| Ok(list_ggufs(repo, &dir, list)))
 }
 
-fn list_ggufs(repo: &str, dir: &Path, list: &Listing) -> Vec<GgufVariant> {
-    let files: Vec<_> = gguf_models(list)
+/// Resolve all file names against the same suffix rules as a load. A
+/// quant can be ambiguous on its own, e.g. AD-Q4_K_M beside UD-Q4_K_M.
+/// The local inventory already has first shards, without sidecar tables.
+pub(crate) fn gguf_selections<'a>(repo: &str, names: impl IntoIterator<Item = &'a String>) -> Vec<(&'a str, Option<&'a str>, bool)> {
+    let files: Vec<_> = names.into_iter().filter_map(|f| Some((f.as_str(), gguf_stem(f)?))).collect();
+    // Index suffixes once. A repository can hold hundreds of builds.
+    // Borrow each suffix from one lowercase copy of the filename.
+    let folded: Vec<_> = files.iter().map(|(_, stem)| stem.to_ascii_lowercase()).collect();
+    let mut suffixes: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (&(name, _), stem) in files.iter().zip(&folded) {
+        for (at, _) in stem.rmatch_indices(['-', '.', '_', '/']) {
+            suffixes.entry(&stem[at + 1..]).or_default().push(name);
+        }
+    }
+    let selected: HashMap<_, _> = suffixes
         .into_iter()
-        .filter_map(|f| Some((f.as_str(), gguf_stem(f)?)))
+        .filter_map(|(suffix, hits)| match prefer_gguf(hits).as_slice() {
+            [one] => Some((suffix, *one)),
+            _ => None,
+        })
         .collect();
-    let selects = |file: &str, q: &str| gguf_hits(files.iter().copied(), q) == [file];
+    let selects = |file: &str, q: &str| selected.get(q.to_ascii_lowercase().as_str()) == Some(&file);
     let curated: Vec<_> = crate::advisor::CATALOG
         .iter()
         .filter_map(|m| {
@@ -898,6 +918,14 @@ fn list_ggufs(repo: &str, dir: &Path, list: &Listing) -> Vec<GgufVariant> {
             }
             Some(short)
         });
+        rows.push((name, quant, known.is_some()));
+    }
+    rows
+}
+
+fn list_ggufs(repo: &str, dir: &Path, list: &Listing) -> Vec<GgufVariant> {
+    let mut rows = Vec::new();
+    for (name, quant, curated) in gguf_selections(repo, gguf_models(list)) {
         let Some(quant) = quant else { continue };
         let Ok(parts) = gguf_shards(name, list, Some(dir)) else { continue };
         if !parts.iter().all(|p| list.contains_key(p)) {
@@ -912,7 +940,7 @@ fn list_ggufs(repo: &str, dir: &Path, list: &Listing) -> Vec<GgufVariant> {
             missing: Some(0),
             cached: true,
             changed_files: 0,
-            curated: known.is_some(),
+            curated,
         };
         for part in parts {
             let entry = list.get(&part);

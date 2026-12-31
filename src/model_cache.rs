@@ -48,32 +48,63 @@ impl Entry {
     /// be told), the folder's path for the others; for the Demucs checkpoints' folder, the names
     /// of the models whose files are all there (`htdemucs`, ...).
     pub fn specs(&self) -> Vec<String> {
+        self.checkpoints().into_iter().map(|(spec, _)| spec).collect()
+    }
+
+    /// Loadable specs and bytes per checkpoint. For GGUFs, count the
+    /// selected weights and their shards. The entry's own byte count
+    /// remains the disk usage of the entire folder.
+    pub(crate) fn checkpoints(&self) -> Vec<(String, u64)> {
+        let folder = |spec| (spec, self.bytes);
         if self.repo.as_deref() == Some(crate::qwen_image::omni::REPO) {
             // This GGUF alone is a component, never an independent model.
-            return self.usable.then(|| crate::qwen_image::omni::REPO.to_string()).into_iter().collect();
+            return self
+                .usable
+                .then(|| crate::qwen_image::omni::REPO.to_string())
+                .into_iter()
+                .map(folder)
+                .collect();
         }
         if self.name == crate::demucs::CACHE_FOLDER {
-            return crate::demucs::cached_models(&self.path);
+            return crate::demucs::cached_models(&self.path).into_iter().map(folder).collect();
         }
         // A ZONOS3 repository: its GGUF files are the parts of one model, named by the repo id.
         if crate::zonos::is_zonos(&self.path) {
-            return vec![self.repo.clone().unwrap_or_else(|| self.path.to_string_lossy().into_owned())];
+            return vec![folder(
+                self.repo.clone().unwrap_or_else(|| self.path.to_string_lossy().into_owned()),
+            )];
         }
-        let mut out = Vec::new();
-        for g in &self.ggufs {
-            match (&self.repo, gguf_quant(g)) {
-                (Some(r), Some(q)) => out.push(format!("{r}:{q}")),
-                _ => out.push(self.path.join(g).to_string_lossy().into_owned()),
-            }
-        }
+        // Reuse the inventory walk. Only stat the selected GGUFs
+        // and any further shards, without opening every other file.
+        #[cfg(feature = "hf")]
+        let files = crate::hf::gguf_selections(self.repo.as_deref().unwrap_or_default(), &self.ggufs)
+            .into_iter()
+            .map(|(file, q, _)| (file, q.map(str::to_owned)));
+        #[cfg(not(feature = "hf"))]
+        let files = self.ggufs.iter().map(|f| (f.as_str(), gguf_quant(f)));
+        let mut out: Vec<_> = files
+            .filter_map(|(g, q)| {
+                let path = self.path.join(g);
+                let parts = crate::gguf::split_files(&path).ok()?;
+                let bytes = parts.iter().try_fold(0u64, |size, p| {
+                    let md = p.metadata().ok()?;
+                    (md.is_file() && md.len() > 0).then(|| size.saturating_add(md.len()))
+                })?;
+                let model = match (&self.repo, q) {
+                    (Some(r), Some(q)) if g.ends_with(".gguf") => format!("{r}:{q}"),
+                    _ => path.to_string_lossy().into_owned(),
+                };
+                Some((model, bytes))
+            })
+            .collect();
         if let Some(repo) = self.repo.as_deref().filter(|r| mixed_repo(r)) {
             if has_base(&self.path) {
-                out.push(repo.to_owned());
+                out.push(folder(repo.to_owned()));
             }
         } else if self.ggufs.is_empty() || has_config(&self.path) {
             match &self.repo {
-                Some(r) if self.ggufs.is_empty() => out.push(r.clone()),
-                _ => out.push(self.path.to_string_lossy().into_owned()),
+                Some(r) if self.ggufs.is_empty() => out.push(folder(r.clone())),
+                _ => out.push(folder(self.path.to_string_lossy().into_owned())),
             }
         }
         out.dedup();
@@ -81,6 +112,7 @@ impl Entry {
     }
 
     pub fn to_json(&self) -> serde_json::Value {
+        let models = self.checkpoints();
         serde_json::json!({
             "name": self.name,
             "repo": self.repo,
@@ -90,8 +122,9 @@ impl Entry {
             "modified": self.modified,
             "last_used": self.last_used,
             "ggufs": self.ggufs,
-            "usable": self.usable,
-            "specs": self.specs(),
+            "usable": self.usable && !models.is_empty(),
+            "specs": models.iter().map(|(spec, _)| spec).collect::<Vec<_>>(),
+            "checkpoints": models.iter().map(|(model, bytes)| serde_json::json!({"model":model,"bytes":bytes})).collect::<Vec<_>>(),
         })
     }
 }
@@ -548,6 +581,69 @@ mod tests {
         assert!(m.contains("for example o/r:IQ2_S (its quants: IQ2_S)"), "{m}");
         // No quant to name.
         assert!(pick_quant_message("o/r", &["model.gguf"]).contains("o/r/FILE: model.gguf"));
+    }
+
+    #[test]
+    fn incomplete_gguf_is_not_a_checkpoint() {
+        let root = tmp("checkpoint-parts");
+        let folder = root.join("org--bundle");
+        std::fs::create_dir_all(&folder).unwrap();
+        let first = folder.join("m-Q4_K_M-00001-of-00002.gguf");
+        let second = folder.join("m-Q4_K_M-00002-of-00002.gguf");
+        std::fs::write(&first, b"first").unwrap();
+        std::fs::write(folder.join("other.bin"), b"other file").unwrap();
+        for empty in [false, true] {
+            if empty {
+                std::fs::write(&second, []).unwrap();
+            }
+            let e = entry_at(&folder).unwrap();
+            assert!(e.specs().is_empty());
+            assert_eq!(e.to_json()["usable"], false);
+        }
+        std::fs::write(&second, b"next").unwrap();
+        let e = entry_at(&folder).unwrap();
+        assert_eq!(e.bytes, 19);
+        assert_eq!(e.checkpoints(), [("org/bundle:Q4_K_M".to_string(), 9)]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(feature = "hf")]
+    #[test]
+    fn cached_variants_keep_unambiguous_names_and_separate_sizes() {
+        let root = tmp("checkpoint-variants");
+        let folder = root.join("org--bundle");
+        std::fs::create_dir_all(&folder).unwrap();
+        for (name, len) in [
+            ("m-AD-Q4_K_M.gguf", 11),
+            ("m-UD-Q4_K_M-00001-of-00002.gguf", 5),
+            ("m-UD-Q4_K_M-00002-of-00002.gguf", 8),
+            ("dflash-m-Q4_K_M.gguf", 7),
+            ("m-UD-IQ2_XXS.gguf", 4),
+            ("m-Q8_0-01-of-02.gguf", 15),
+            ("text.bin", 10),
+        ] {
+            std::fs::write(folder.join(name), vec![0; len]).unwrap();
+        }
+        let e = entry_at(&folder).unwrap();
+        assert_eq!(e.bytes, 60);
+        let json = e.to_json();
+        assert_eq!(
+            json["specs"],
+            serde_json::json!(["org/bundle:AD-Q4_K_M", "org/bundle:UD-IQ2_XXS", "org/bundle:UD-Q4_K_M"])
+        );
+        assert_eq!(
+            json["checkpoints"],
+            serde_json::json!([
+                {"model":"org/bundle:AD-Q4_K_M","bytes":11},
+                {"model":"org/bundle:UD-IQ2_XXS","bytes":4},
+                {"model":"org/bundle:UD-Q4_K_M","bytes":13},
+            ])
+        );
+        for spec in e.specs() {
+            let (_, quant) = spec.split_once(':').unwrap();
+            assert!(QuantFiles::default().find("org/bundle", quant, Some(&root)).is_some());
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

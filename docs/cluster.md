@@ -1275,6 +1275,12 @@ the run, and leaves it when it ends.
 
 ### The models of a cluster
 
+For GGUF editions in one repository, each member advertises the bytes of the
+selected weights, including their split parts. A shared n-gram table may count
+toward several models. Use the folder size for total disk usage. A member with
+only incomplete parts lists the folder as a partial download. A file listing
+alone cannot establish integrity, so use `--verify` to check it against the hub.
+
 Any member answers for the whole cluster, and a load, an unload or a download asked of one
 member is done on the member it belongs on. What each member tells the others
 ([How often the members talk](#how-often-the-members-talk)) is all this is made from: nothing
