@@ -781,6 +781,114 @@ fn gb10_tiled_expert_pairs_match_rows() {
     }
 }
 
+/// Compare both projections at all the short-tile boundaries. The
+/// fused pair also has to scatter the int8 codes and both scales.
+#[test]
+fn gb10_four_step_experts_match_eight_steps() {
+    use crate::ggml::{GgmlType, GgufMatrix, random_blocks};
+    let Some(be) = super::tests::backend() else { return };
+    if !be.integrated || be.sm != (12, 1) {
+        return;
+    }
+    let list: Vec<u32> = (0..256).map(|i| (i * 73 + 67) % 256).collect();
+    let mut tiles = vec![7u32];
+    let mut start = 0;
+    for count in [16, 17, 31, 32, 33, 63, 64] {
+        tiles.extend([count & 1, start, count]);
+        start += count;
+    }
+    let list = be.upload_bytes(list.as_ptr().cast(), 256 * 4).unwrap();
+    let tiles = be.upload_bytes(tiles.as_ptr().cast(), tiles.len() * 4).unwrap();
+    let glu = be.func("dmoe_glu_f").unwrap();
+    let shm = super::gemmq_shmem(64, 128, 4);
+    let mut seed = 17u64;
+    for kind in [GgmlType::Q4_K, GgmlType::Q5_K, GgmlType::Q6_K] {
+        let (ni, no, div, stride) = if kind == GgmlType::Q4_K {
+            (2048u32, 512u32, 2u32, 1024u32)
+        } else {
+            (512, 2048, 1, 2048)
+        };
+        let weights = [0.05, 0.0625].map(|factor| {
+            let bytes = random_blocks(kind, (ni * no) as usize / kind.block_size(), &mut seed);
+            let mut m = GgufMatrix::from_bytes(kind, &bytes, no as usize, ni as usize).unwrap();
+            m.set_factor(factor).unwrap();
+            be.upload_weight(&WeightRef::Gguf(&m)).unwrap()
+        });
+        let (k, _) = Wg::of(&weights[0]).unwrap();
+        assert!(!k.gemmqx4.is_null());
+        let ws = weights.each_ref().map(|w| Wg::of(w).unwrap().1);
+        let table = |t: &[Wg]| be.upload_bytes(t.as_ptr().cast(), std::mem::size_of_val(t)).unwrap();
+        let (a, b) = (table(&ws), table(&[ws[1], ws[0]]));
+        let codes: Vec<u8> = (0..256 * ni / div).map(|i| (i * 13 + i / 41) as u8).collect();
+        let scales = vec![0.03125f32; codes.len() / 16];
+        let xq = be.upload_bytes(codes.as_ptr(), codes.len()).unwrap();
+        let xd = be.upload_bytes(scales.as_ptr().cast(), scales.len() * 4).unwrap();
+        let init = vec![42f32; 256 * stride as usize + 64];
+        let y = be.upload_bytes(init.as_ptr().cast(), init.len() * 4).unwrap();
+        let read = |addr, buf: &[f32]| {
+            let mut out = buf.to_vec();
+            assert!(be.dtoh(&mut out, addr));
+            out.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+        };
+        let p = super::GemmQ {
+            xq,
+            xd,
+            y,
+            n_in: ni,
+            n_out: no,
+            ys: stride,
+            ..Default::default()
+        };
+        let grid = (no / 128, 9, 1);
+        for mode in [0u32, 1] {
+            let run = |f, bytes| {
+                assert!(be.htod(y, &init));
+                let p = super::GemmQ { mode, ..p };
+                assert!(be.launch_shm(f, grid, 256, bytes, &mut args![a, p, list, tiles, div]));
+                read(y, &init)
+            };
+            assert!(run(k.gemmqx4, shm) == run(k.gemmqx, super::GEMMQX_SHMEM), "{kind} mode {mode}");
+        }
+        if kind == GgmlType::Q4_K {
+            assert!(!k.gemmqxp4.is_null());
+            let up = super::GemmQ { y: y + 4 * no as u64, ..p };
+            for (tab, proj) in [(a, p), (b, up)] {
+                assert!(be.launch_shm(k.gemmqx, grid, 256, super::GEMMQX_SHMEM, &mut args![tab, proj, list, tiles, div]));
+            }
+            let init = vec![0f32; 256 * no as usize * 5 / 16 + 64];
+            let oq = be.upload_bytes(init.as_ptr().cast(), init.len() * 4).unwrap();
+            let od = oq + 256 * no as u64;
+            let flag = od + 64 * no as u64;
+            for gelu in [0u32, 1] {
+                assert!(be.launch(glu, (no / 256, 256), 256, &mut args![y, 0u64, no, gelu, oq, od, flag]));
+                let want = read(oq, &init);
+                assert_eq!(want[want.len() - 64], 0);
+                assert!(be.htod(oq, &init));
+                let pair = super::GemmQ {
+                    y: 0,
+                    mode: gelu,
+                    flag,
+                    oq,
+                    od,
+                    ..p
+                };
+                assert!(be.launch_shm(k.gemmqxp4, (no / 64, 9, 1), 256, shm, &mut args![a, b, pair, list, tiles, div]));
+                assert!(want == read(oq, &init), "paired activation {gelu}");
+            }
+            super::mem_free(&be.cu, oq);
+        }
+        for ptr in [a, b, xq, xd, y] {
+            super::mem_free(&be.cu, ptr);
+        }
+        for w in &weights {
+            be.free_weight(w);
+        }
+    }
+    for ptr in [list, tiles] {
+        super::mem_free(&be.cu, ptr);
+    }
+}
+
 /// The entries of each expert may arrive in any order, but the
 /// list must be a permutation grouped by expert and the tiles must
 /// cover each entry exactly once, including empty card pieces.
@@ -1389,6 +1497,8 @@ enum COp {
         /// The same on int8 (`gemmqx_K`, with the plan's int8 GEMM: x and the activations
         /// rounded by `dq8`), or null.
         gq: (F, F),
+        /// Four-step GEMMs of the gate / up pair and down projection on GB10.
+        gq4: (F, F),
         /// The same on the exact GEMM (`gemmix_K`: a plan with planes), or null.
         gi: (F, F),
         dq8t: F,
@@ -2616,6 +2726,7 @@ fn gx_copy(op: &COp) -> Option<COp> {
         gx,
         gx2,
         gq,
+        gq4,
         gi,
         dq8t,
         dq8p,
@@ -2650,6 +2761,7 @@ fn gx_copy(op: &COp) -> Option<COp> {
         gx,
         gx2,
         gq,
+        gq4,
         gi,
         dq8t,
         dq8p,
@@ -6193,6 +6305,7 @@ impl CudaBackend {
                                     std::ptr::null_mut()
                                 },
                                 gq: (std::ptr::null_mut(), std::ptr::null_mut()),
+                                gq4: Default::default(),
                                 gi: (std::ptr::null_mut(), std::ptr::null_mut()),
                                 dq8t: std::ptr::null_mut(),
                                 dq8p: std::ptr::null_mut(),
@@ -6295,6 +6408,7 @@ impl CudaBackend {
                                 gx: (kgk.gemmhx, kdk.gemmhx),
                                 gx2: std::ptr::null_mut(),
                                 gq: (std::ptr::null_mut(), std::ptr::null_mut()),
+                                gq4: Default::default(),
                                 gi: (std::ptr::null_mut(), std::ptr::null_mut()),
                                 dq8t: std::ptr::null_mut(),
                                 dq8p: std::ptr::null_mut(),
@@ -6432,6 +6546,11 @@ impl CudaBackend {
                                     (kgk.gemmqx, kdk.gemmqx)
                                 } else {
                                     (std::ptr::null_mut(), std::ptr::null_mut())
+                                },
+                                gq4: if (ex.h, ex.inter) == (2048, 512) {
+                                    (kgk.gemmqxp4, kdk.gemmqx4)
+                                } else {
+                                    Default::default()
                                 },
                                 gi: if gi_ok {
                                     (kgk.gemmix, kdk.gemmix)
@@ -8255,6 +8374,7 @@ impl CudaPlan<'_> {
             gx: (gxg, gxd),
             gx2,
             gq: (gqg, gqd),
+            gq4: (pair, small_d),
             gi: (gig, gid),
             dq8t,
             dq8p,
@@ -8433,11 +8553,28 @@ impl CudaPlan<'_> {
                 seq: 0,
                 ..Default::default()
             };
-            let shm = super::GEMMQX_SHMEM;
+            // Four steps halve the space for the tile's inputs, allowing
+            // two blocks per SM. Keep the original kernels for short prompts.
+            let shm4 = super::gemmq_shmem(64, 128, 4);
+            let busy = tt * k >= 24 * n_exp;
+            let (gqd, shd) = if busy && !small_d.is_null() {
+                (small_d, shm4)
+            } else {
+                (gqd, super::GEMMQX_SHMEM)
+            };
+            // A fused pair keeps the activation in registers. Use it for
+            // full, single-plane steps that need only the int8 output.
+            let fused = busy && !pair.is_null() && np == 1 && pf.epi_q8 && dn.is_none() && pc.is_none() && tab_g != tab_u && gelu <= 1;
             let gu = |tab: u64, y: u64, n_out: u32| {
                 (0..np).all(|pl| {
                     let p = q(xq + pl as u64 * xqs, xd + 8 * pl as u64 * xds, y, h, n_out, 2 * inter, pl);
-                    be.launch_shm(gqg, (n_out.div_ceil(128), maxt, 1), 256, shm, &mut args![tab, p, list, tiles, k])
+                    be.launch_shm(
+                        gqg,
+                        (n_out.div_ceil(128), maxt, 1),
+                        256,
+                        super::GEMMQX_SHMEM,
+                        &mut args![tab, p, list, tiles, k],
+                    )
                 })
             };
             let round = |x: u64, n: u32, xs: u32, rows: u32, q: u64, d: u64, qs: u64, ds: u64| {
@@ -8457,7 +8594,22 @@ impl CudaPlan<'_> {
                         &mut args![sa, ss, tt, k, n_exp, bm, list, tiles_all, per, stride],
                     ) && round(xa, h, xs, tt, xq, xd, xqs, xds)))
                     && (!do_gu
-                        || if gelu == 3 {
+                        || if fused {
+                            let p = super::GemmQ {
+                                oq: aq,
+                                od: ad,
+                                flag,
+                                mode: gelu,
+                                ..q(xq, xd, 0, h, inter, inter, 0)
+                            };
+                            be.launch_shm(
+                                pair,
+                                (inter.div_ceil(64), maxt, 1),
+                                256,
+                                shm4,
+                                &mut args![tab_g, tab_u, p, list, tiles, k],
+                            )
+                        } else if gelu == 3 {
                             // (Squared ReLU: the gate rows alone.)
                             gu(tab_g, raw, inter)
                         } else if tab_u == tab_g {
@@ -8466,6 +8618,7 @@ impl CudaPlan<'_> {
                             gu(tab_g, raw, inter) && gu(tab_u, raw + 4 * inter as u64, inter)
                         })
                     && (!first_dn
+                        || fused
                         || if np == 1 && pf.epi_q8 {
                             // The down LoRA side path still needs the f32 activations.
                             glu(if dn.is_some() { actf } else { 0 }, aq, ad)
@@ -8475,7 +8628,7 @@ impl CudaPlan<'_> {
                     && (!do_dn
                         || (0..np).all(|pl| {
                             let pd = q(aq + pl as u64 * aqs, ad + 8 * pl as u64 * ads, d, inter, h, h, pl);
-                            be.launch_shm(gqd, (h.div_ceil(128), maxt, 1), 256, shm, &mut args![tab_d, pd, list, tiles, one])
+                            be.launch_shm(gqd, (h.div_ceil(128), maxt, 1), 256, shd, &mut args![tab_d, pd, list, tiles, one])
                         }))
                     && (!last_dn || be.launch(m.comb, (h.div_ceil(256), tt), 256, &mut args![d, sa, ya, h, k, add, ss, ys, one_f]))
                     && dn.is_none_or(|(l, (a, bt, sc, r))| {

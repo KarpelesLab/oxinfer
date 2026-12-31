@@ -479,7 +479,8 @@ __device__ __forceinline__ void gq_finish(const W& w, const W& w2, const GemmQ& 
                     float act = p.mode ? v / (1.0f + expf(-2.0f * (0.7978845608f * (v + 0.044715f * v * v * v)))) : v / (1.0f + expf(-v));
                     v = act * (acc[mt][nt + NT / 2][q] * w2.f);
                     acc[mt][nt][q] = v;
-                    if (rr < p.rows && cc < p.n_out) p.y[(u64)(map ? map[rr] : rr) * p.ys + cc] = v;
+                    // Grouped pairs only need the rounded values below.
+                    if (!map && rr < p.rows && cc < p.n_out) p.y[(u64)rr * p.ys + cc] = v;
                 } else if (rr < p.rows && cc < p.n_out) {
                     float* o = p.y + (u64)(map ? map[rr] : rr) * p.ys + cc;
                     *o = p.mode ? *o + v : v;
@@ -523,12 +524,13 @@ __device__ __forceinline__ void gq_finish(const W& w, const W& w2, const GemmQ& 
                     sq += __shfl_xor_sync(0xffffffffu, sq, 1);
                     sq += __shfl_xor_sync(0xffffffffu, sq, 2);
                     if (rr < p.rows && cb < p.n_out) {
-                        u8* orow = p.oq + (u64)rr * p.n_out + cb;
+                        u32 row = map ? map[rr] : rr;
+                        u8* orow = p.oq + (u64)row * p.n_out + cb;
 #pragma unroll
                         for (int nt = 0; nt < NT / 2; nt++) *(u16*)(orow + 8 * nt + 2 * c4) = (u16)by[nt];
                         if (c4 == 0) {
                             float d = __fdiv_rn(am, 127.f);
-                            p.od[(u64)rr * nbo + cb / 32] = make_float2(d, __fmul_rn(d, (float)sq));
+                            p.od[(u64)row * nbo + cb / 32] = make_float2(d, __fmul_rn(d, (float)sq));
                             if (top >= 0x7f800000u) *p.flag = 1u;
                         }
                     }
@@ -694,11 +696,12 @@ __device__ __forceinline__ void gemmg_seg(const W& w, const W& w2, const GemmQ& 
     bool bok;
     const u8* wrow = gq_wrow<BN, WNW, PAIR>(w, w2, p, n0, br, bok);
     auto prefetch = [&](u32 kg) {
-        // Only whole groups. A partial group might end at the last
-        // byte of the allocation.
-        if (kg < kg1 && (kg + 1) * KS <= nb && bok) {
-            constexpr u32 GB = qgbytes<K>() * (KS / qgroup<K>());
-            for (u32 o = 64 * bh; o < GB + 64; o += 128) prefetch_l1(wrow + (u64)GB * kg + min(o, GB - 1));
+        // Fetch a whole superblock once even when it takes two groups.
+        // A partial group might end at the last byte of the allocation.
+        constexpr u32 groups = qgroup<K>() > KS ? qgroup<K>() / KS : 1;
+        if (kg < kg1 && kg % groups == 0 && (kg + groups) * KS <= nb && bok) {
+            constexpr u32 GB = qgbytes<K>() * (KS * groups / qgroup<K>());
+            for (u32 o = 64 * bh; o < GB + 64; o += 128) prefetch_l1(wrow + (u64)GB * (kg / groups) + min(o, GB - 1));
         }
     };
     // Start the first weight loads before the activation copies.
@@ -714,12 +717,12 @@ __device__ __forceinline__ void gemmg_seg(const W& w, const W& w2, const GemmQ& 
             for (int c = 0; c < 4; c++) acc[a][b][c] = 0.f;
     u32 wm = (warp / WNW) * RPW, wn = (warp % WNW) * (BN / WNW);
     for (u32 kg = kg0; kg < kg1; kg++) {
-        // A GGUF row holds whole superblocks. When one such block is a group, all KS
+        // A GGUF row holds whole superblocks. When a group evenly divides one, all KS
         // steps exist even in the last group. Keep the tail check for smaller blocks.
-        u32 b0 = kg * KS, jn = qgroup<K>() == KS ? KS : min((u32)KS, nb - b0);
+        u32 b0 = kg * KS, jn = qgroup<K>() % KS == 0 ? KS : min((u32)KS, nb - b0);
 #pragma unroll
         for (int i = 0; i < KS / TPA; i++) {
-            // On a 16-row tile only the first 128 threads stage activations.
+            // Only the first BM * TPA threads stage activations on a short tile.
             if constexpr (NTH / TPA > BM) {
                 if (ar >= BM) break;
             }
@@ -772,8 +775,8 @@ __device__ __forceinline__ void gemmg_body(const W& w, const W& w2, const GemmQ&
 // `tiles` their count then (expert, first entry, entries) per tile of at most 64 entries of one
 // expert, `list` the entries by expert; block (n tile, tile) multiplies expert e's matrix by the
 // int8 rows of its entries (`map[i] / adiv`) into the entries' output rows), a whole tile per
-// block over groups of 8 steps (the 64-row tile of `gemmq*_K`).
-template <int K>
+// block over groups of 8 or 4 steps.
+template <int K, int KS = 8>
 __device__ __forceinline__ void gemmqx_body(const W* tab, GemmQ p, const u32* list, const u32* tiles, u32 adiv) {
     u32 tile = blockIdx.y;
     if (tile >= tiles[0]) return;
@@ -782,21 +785,50 @@ __device__ __forceinline__ void gemmqx_body(const W* tab, GemmQ p, const u32* li
     if (n0 >= p.n_out) return;
     p.rows = d[2];
     const W w = tab[d[0]];
-    u32 ng = (p.n_in / 32 + 7) / 8;
+    u32 ng = (p.n_in / 32 + KS - 1) / KS;
     // Short groups and the tails of busy experts often leave half a tile empty. Keep
     // the same weight loads and order of sums, with one row of MMAs per warp in place
     // of two. All threads of the block take the same branch.
     if constexpr (gq_small_group<K>()) {
         if (p.rows <= 16) {
-            gemmg_seg<K, 16, 128, 256, 8, false, 8>(w, w, p, 0, n0, 0, ng, nullptr, 0, list + d[1], adiv);
+            gemmg_seg<K, 16, 128, 256, 8, false, KS>(w, w, p, 0, n0, 0, ng, nullptr, 0, list + d[1], adiv);
             return;
         }
     }
     if (p.rows <= 32)
-        gemmg_seg<K, 32, 128, 256, 4, false, 8>(w, w, p, 0, n0, 0, ng, nullptr, 0, list + d[1], adiv);
+        gemmg_seg<K, 32, 128, 256, 4, false, KS>(w, w, p, 0, n0, 0, ng, nullptr, 0, list + d[1], adiv);
     else
-        gemmg_seg<K, 64, 128, 256, 4, false, 8>(w, w, p, 0, n0, 0, ng, nullptr, 0, list + d[1], adiv);
+        gemmg_seg<K, 64, 128, 256, 4, false, KS>(w, w, p, 0, n0, 0, ng, nullptr, 0, list + d[1], adiv);
 }
+
+// GB10: four steps (half a K superblock) leave room for a second
+// resident block. The MMAs and their order of additions stay the same.
+#if __CUDA_ARCH__ == 1210
+#define GEMMQX4(K)                                                                                                                \
+    extern "C" __global__ void __launch_bounds__(256, 2) gemmqx4_##K(const W* tab, GemmQ p, const u32* list, const u32* tiles,     \
+                                                                     u32 adiv) {                                                   \
+        gemmqx_body<K, 4>(tab, p, list, tiles, adiv);                                                                             \
+    }
+#ifdef HAS_12
+GEMMQX4(12)
+// Pair the Q4_K gate and up matrices and write only the rounded
+// activations, in the original entry order for the down projection.
+extern "C" __global__ void __launch_bounds__(256, 2) gemmqxp4_12(const W* gate, const W* up, GemmQ p, const u32* list,
+                                                                const u32* tiles, u32 adiv) {
+    u32 tile = blockIdx.y;
+    if (tile >= tiles[0]) return;
+    const u32* d = tiles + 1 + 3 * tile;
+    p.rows = d[2];
+    gemmg_seg<12, 64, 128, 256, 2, true, 4>(gate[d[0]], up[d[0]], p, 0, blockIdx.x * 64, 0, p.n_in / 128, nullptr, 0, list + d[1], adiv);
+}
+#endif
+#ifdef HAS_13
+GEMMQX4(13)
+#endif
+#ifdef HAS_14
+GEMMQX4(14)
+#endif
+#endif
 
 // The tiles (`GEMMQ_TILES` in `cuda.rs`): rows x weight rows, threads, warps along the weight
 // rows (and steps a group); `gemmqp*_K` their gate / up pairs.

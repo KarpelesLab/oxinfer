@@ -861,6 +861,40 @@ For Qwen4, Nsight Systems recorded 1080 grouped launches in the 512- and
 of 1169 ms. The 160-token MiniCPM5 control varied widely. The hidden
 rows, logits and greedy traces above matched on all three models.
 
+## Longer prompts with GGUF experts on GB10
+
+With 2,048 hidden channels, a 512-column expert intermediate and at
+least 24 assignments per expert on average, the int8 prompt plan
+stages four 32-column steps at a time for Q4_K, Q5_K and Q6_K down
+projections. This fits two blocks per SM. Each still prefetches a
+whole 256-value superblock, and each row keeps the same order of
+products and additions.
+
+For separate Q4_K gate and up weights the plan also multiplies
+both matrices together and rounds the activated products in the
+same launch. It scatters the int8 values and their two scales back
+to the original token and slot positions. This requires a single
+plane and a whole expert table. The plan keeps separate launches
+when an adapter needs the float activations.
+
+On MiniCPM5-15B-A2.5B Q4_K_M the switch is at 240 prompt tokens.
+Five passes per round after warm-up gave these median tokens/s
+in two rounds run in opposite orders.
+
+| Tokens | Original | Four steps and paired projections |
+|---:|---:|---:|
+| 512 | 4302.6 / 4309.7 | 4547.4 / 4514.2 |
+| 1024 | 5045.8 / 5035.5 | 5408.6 / 5377.3 |
+| 1536 | 5273.7 / 5272.1 | 5689.1 / 5654.2 |
+| 2048 | 5359.0 / 5338.1 | 5718.0 / 5724.3 |
+
+This model and Qwen4-35B-A3B UD-Q4_K_M matched the original
+7,102 hidden rows, seven chunk-end logits, 12 forced steps and
+three 48-token greedy traces byte for byte. The CUDA test
+`gb10_four_step_experts_match_eight_steps` checks store and add,
+SiLU and GELU, and shuffled groups on either side of the 16- and
+32-row tile boundaries.
+
 ## BF16 lookahead on GB10
 
 The native BF16 prompt GEMM fetches the next 32 input columns while

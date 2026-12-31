@@ -1748,6 +1748,10 @@ struct GgKernels {
     /// `gemmqx_K`: `gemmhx_K` on int8 (`cuda_gemmq.cu`: rows rounded by `dq8_t`, the formats with
     /// the int8 GEMM; null for the others), [`GEMMQX_SHMEM`] bytes of dynamic shared memory.
     pub(crate) gemmqx: *mut c_void,
+    /// GB10: four steps per group in shared memory, with an optional
+    /// gate / up pair that writes the down projection's int8 inputs.
+    pub(crate) gemmqx4: *mut c_void,
+    pub(crate) gemmqxp4: *mut c_void,
 }
 
 impl GgKernels {
@@ -3252,6 +3256,8 @@ impl CudaBackend {
                             unsafe { self.cu.cuFuncSetAttribute(f, 8, GEMMQX_SHMEM as c_int) == 0 }
                         })
                         .unwrap_or(std::ptr::null_mut()),
+                    gemmqx4: gb10_expert(matches!(id, 12..=14), &format!("gemmqx4_{id}")),
+                    gemmqxp4: gb10_expert(id == 12, "gemmqxp4_12"),
                 })
             }
             Err(e) => {
