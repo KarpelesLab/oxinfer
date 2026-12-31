@@ -8921,6 +8921,49 @@ All greedy outputs matched. Separate checks compared every logit
 before and after, including prompt chunks of 3, 8 and 64 on the native
 path and 3 and 32 on AVX2. All five comparisons were byte-identical.
 
+#### Packed IQ1 and IQ2 products on x86 (December 31)
+
+On CPUs with AVX-512 VNNI, VBMI, VL and BMI2, the grid lookup can
+produce the four words of each 16-weight group in the same lanes as
+the activation words. That saves a transpose at each weight block.
+Even a single input can use the packed dot product, with the activation
+transpose shared across the output rows.
+
+The IQ1 grid has another useful property. In each aligned group of
+16 entries, the upper four values are either constant or change once.
+The CPU now reads the first value pattern, the last pattern and the
+index where the first run ends. This takes three 128-entry table
+lookups for the high byte, down from 16. The int8 unpacker uses this
+shortcut too. Its test checks all 2,048 entries against `decode_i8`.
+
+These are nanoseconds per 256 weights per token on one thread of the
+Threadripper 9970X, synthetic 1024 × 2048 matrices in the `ci` profile.
+The builds ran in A, B, B, A order on each of three pinned cores.
+Each entry is the median of six runs per build. `kernel_bench` takes
+the best of 15 passes, using `pairs` for one token and `auto` here for
+multiple tokens.
+
+| Format | 1 token | 2 tokens | 3 tokens |
+|---|---:|---:|---:|
+| IQ2_XXS | 7.220 → 6.280 | 5.160 → 4.690 | 4.485 → 3.990 |
+| IQ2_XS | 8.260 → 6.800 | 5.475 → 4.785 | 4.720 → 4.170 |
+| IQ2_S | 8.100 → 7.330 | 5.975 → 5.270 | 4.995 → 4.745 |
+| IQ1_S | 11.855 → 8.920 | 8.125 → 5.765 | 6.345 → 4.315 |
+| IQ1_M | 12.585 → 9.800 | 8.055 → 6.500 | 6.305 → 4.530 |
+
+```sh
+target/ci/examples/kernel_bench IQ2_XXS,IQ2_XS,IQ2_S,IQ1_S,IQ1_M 1 1024 2048 1,2,3,4,5,6,7,8
+```
+
+At width 4096 the IQ2 results varied, including some slower runs.
+Whole-model results were sensitive to other jobs on the host. On
+Qwen4-35B-A3B GSQ-RCO IQ2_S the median decode rate was 6.60 → 7.00
+tok/s on four threads (68 prompt and 12 generated tokens) and
+8.35 → 8.40 on 12 threads (119 and 24). Each comparison used A, B, B, A
+twice and gave identical greedy output. All logits matched byte for
+byte on a 68-token prompt and six greedy steps, with prompt chunks of
+3, 8 and 64.
+
 #### Inkling-2-Mini decoding on Metal (November 2026)
 
 The goal of this round was the 125 tok/s of decoding (and 1750 of prefill) reported for
