@@ -66,7 +66,9 @@ async function loadCache() {
   }
 }
 
-function openSetup(spec, model = null) {
+// Pasted specs get the same notes and load options as a selection from
+// the catalog. Only an exact match applies, including a quant if present.
+function openSetup(spec, model = catalog.value?.models.find((m) => m.model === spec) || null) {
   setup.value = { spec, model };
 }
 
@@ -184,9 +186,7 @@ function checkpointLabel(e, model) {
 }
 function setupFromCache(e) {
   const spec = cachedModel(e);
-  if (!spec) return;
-  const model = catalog.value?.models.find((m) => m.model === spec);
-  openSetup(spec, model || null);
+  if (spec) openSetup(spec);
 }
 
 onMounted(() => {
@@ -382,7 +382,7 @@ onUnmounted(() => clearInterval(timer));
                 <td class="num-col">{{ fmtBytes(c.size) }}</td>
                 <td>{{ whereLine(c) }}</td>
                 <td class="row-actions">
-                  <button type="button" class="link" :disabled="readOnly" @click="openSetup(c.source, catalog?.models.find((m) => m.model === c.source) || null)">Load…</button>
+                  <button type="button" class="link" :disabled="readOnly" @click="openSetup(c.source)">Load…</button>
                 </td>
               </tr>
             </tbody>
@@ -393,7 +393,7 @@ onUnmounted(() => clearInterval(timer));
 
     <SetupDialog
       v-if="setup" :key="setup.spec" :spec="setup.spec" :model="setup.model"
-      @variant="(spec) => openSetup(spec, catalog?.models.find((m) => m.model === spec))"
+      @variant="openSetup"
       @close="closeSetup" @use="(k, id) => (closeSetup(), useKind(k, id))"
     />
 

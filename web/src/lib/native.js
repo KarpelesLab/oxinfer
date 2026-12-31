@@ -75,6 +75,21 @@ export function serves(m, want) {
   return kind === want;
 }
 
+// The server lists loadable checkpoints separately from files. In a
+// pipeline the GGUFs can be components of one model, while a collection
+// of standalone quants has a separate size and spec for each one.
+export function cachedCheckpoints(entries, kind, listed) {
+  const out = [];
+  for (const e of entries) {
+    if (!e.usable || !serves(e, kind)) continue;
+    const sizes = new Map(e.checkpoints?.map((c) => [c.model, c.bytes]));
+    for (const spec of e.specs) {
+      if (!listed.has(spec)) out.push({ spec, bytes: sizes.get(spec) ?? e.bytes });
+    }
+  }
+  return out;
+}
+
 /// The models of the backend that serve `kind` (see `serves`). In a cluster: also the models
 /// of the other members that a request can name (listed there, or in a cache), each with the
 /// cluster's entry for it (`cluster`), those of other members marked `remote`.

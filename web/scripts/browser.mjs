@@ -4,7 +4,7 @@ import { gzipSync } from 'node:zlib';
 import { HttpImage } from '../src/lib/image.js';
 import { HttpChat, WasmChat } from '../src/lib/chat.js';
 import { loadFromFolder, loadModel } from '../src/lib/loader.js';
-import { catalogFamilies, catalogFit, catalogVersion } from '../src/lib/native.js';
+import { cachedCheckpoints, catalogFamilies, catalogFit, catalogVersion } from '../src/lib/native.js';
 
 const baseModel = { model: 'sand-ai/MAGI-2', family: 'magi-2', family_name: 'MAGI-2', family_pick: true };
 const packed = { ...baseModel, model: 'AtomicChat/MAGI-2-W3A8', packaging: 'W3A8', family_pick: false, servable: false, variants: [{ runs_on: 'catalog-only' }] };
@@ -31,6 +31,26 @@ assert.equal(catalogVersion(glimmer, enpitsu), ja[0]);
 assert.equal(catalogVersion(glimmer, '日本語'), ja[0]);
 assert.equal(catalogVersion(glimmer, 'Enpitsu Q4_K_M'), ja[2]);
 assert.equal(catalogVersion(glimmer, 'Muse-Glimmer'), null);
+
+// A complete image pipeline can contain GGUF components. Use the
+// loadable spec even when the repo itself ends in "-GGUF".
+const qwenImage = { model: 'Qwen/Qwen-Image-2.1', kind: 'image', family: 'qwen-image-2.1', family_pick: true };
+const heretic = 'pottokao/Qwen-Image-2.1-Text-Encoder-Heretic-GGUF';
+const pipeline = { ...qwenImage, model: heretic, family_pick: false, derivative: 'Heretic' };
+const [images] = catalogFamilies([qwenImage, pipeline], 'image');
+assert.equal(catalogVersion(images, heretic), pipeline);
+assert.equal(catalogVersion(images, 'heretic'), pipeline);
+const cached = [
+  { kind: 'image', usable: true, specs: [heretic], ggufs: ['encoder.gguf', 'mmproj.gguf'], bytes: 47 },
+  { kind: 'image', usable: false, specs: [qwenImage.model], bytes: 2 },
+  { kind: 'chat', usable: true, specs: ja.map((m) => m.model), bytes: 100,
+    checkpoints: ja.map((m, i) => ({ model: m.model, bytes: i + 10 })).reverse() },
+];
+assert.deepEqual(cachedCheckpoints(cached, 'image', new Set()), [{ spec: heretic, bytes: 47 }]);
+assert.deepEqual(cachedCheckpoints(cached, 'image', new Set([heretic])), []);
+assert.deepEqual(cachedCheckpoints(cached, 'chat', new Set([ja[0].model])), [
+  { spec: ja[1].model, bytes: 11 }, { spec: ja[2].model, bytes: 12 },
+]);
 
 const files = new Map();
 const g = {

@@ -4,7 +4,7 @@
 // downloads, the cache) is the Models view (`manage`). In a cluster the list is the cluster's:
 // each model says where it is, and a load goes to the member that suits it.
 import { computed, ref, watch } from 'vue';
-import { store, modelsOf, serves, modelLine, whereLine, loadModel, unloadModel, refresh, fmtBytes } from '../lib/native.js';
+import { store, modelsOf, serves, cachedCheckpoints, modelLine, whereLine, loadModel, unloadModel, refresh, fmtBytes, fmtWeights } from '../lib/native.js';
 
 const props = defineProps({
   kind: { type: String, required: true },
@@ -22,22 +22,19 @@ const userKey = computed(() => store.status?.role === 'user');
 const cached = ref([]);
 const pick = ref('');
 const quant = ref('');
+const canQuantize = computed(() => pick.value && props.kind === 'chat' && !pick.value.includes(':') && !/gguf$/i.test(pick.value));
 const error = ref('');
 const working = ref(false);
 
 // Downloaded models of this kind that are not listed yet.
 const downloaded = computed(() => {
   const listed = new Set((store.status?.models || []).map((m) => m.source));
-  const out = [];
-  for (const e of cached.value) {
-    if (!e.usable || !serves(e, props.kind)) continue;
-    for (const s of e.specs) if (!listed.has(s)) out.push({ spec: s, bytes: e.bytes, name: e.name });
-  }
+  const out = cachedCheckpoints(cached.value, props.kind, listed);
   // In a cluster: what is only on other members' disks and that a request cannot name (a file's
   // path there, a member that takes no models on request). Loaded where it is.
   for (const c of store.cluster?.models || []) {
     if (c.listed || c.usable || !serves(c, props.kind) || c.disk.some((d) => d.self) || out.some((d) => d.spec === c.source)) continue;
-    out.push({ spec: c.source, bytes: c.size, name: c.id.split('/').pop(), on: c.disk.map((d) => d.name).join(', ') });
+    out.push({ spec: c.source, bytes: c.size, on: c.disk.map((d) => d.name).join(', ') });
   }
   return out;
 });
@@ -73,7 +70,7 @@ async function loadSpec() {
   error.value = '';
   working.value = true;
   try {
-    const options = quant.value ? { quant: quant.value } : {};
+    const options = canQuantize.value && quant.value ? { quant: quant.value } : {};
     const r = await loadModel(pick.value, { options });
     emit('update:modelValue', r.id);
     pick.value = '';
@@ -181,10 +178,10 @@ watch(() => !!store.status && !userKey.value, (allowed) => {
       <label class="block">Load a downloaded model
         <select v-model="pick" class="field">
           <option value="">Choose…</option>
-          <option v-for="d in downloaded" :key="d.spec" :value="d.spec">{{ d.spec.length > 60 ? d.name : d.spec }} ({{ fmtBytes(d.bytes) }}{{ d.on ? `, on ${d.on}` : '' }})</option>
+          <option v-for="d in downloaded" :key="d.spec" :value="d.spec">{{ d.spec }} ({{ fmtWeights(d.bytes) }}{{ d.on ? `, on ${d.on}` : '' }})</option>
         </select>
       </label>
-      <div v-if="pick && kind === 'chat' && !pick.includes(':') && !/gguf$/i.test(pick)" class="inline">
+      <div v-if="canQuantize" class="inline">
         Precision
         <select v-model="quant" aria-label="Precision">
           <option value="">As stored</option>
