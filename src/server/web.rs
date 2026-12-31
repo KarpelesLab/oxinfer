@@ -1321,7 +1321,7 @@ pub(super) fn catalog_for(
         // Timing the kernels takes 2 to 3 seconds: once, in the background.
         None => calibrate_later(api),
     }
-    let rows: Vec<_> = models.map(|m| crate::advisor::Row::new(m, &hw)).collect();
+    let rows = crate::advisor::survey_models(&hw, models);
     let mut v = crate::advisor::to_json(&hw, &rows);
     let mut files = CatalogFiles::default();
     if let Some(list) = v["models"].as_array_mut() {

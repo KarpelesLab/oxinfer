@@ -182,25 +182,46 @@ pub(crate) fn has_base(dir: &Path) -> bool {
             && crate::safetensors::indexed_shards(dir, &index).is_ok_and(|v| !v.is_empty() && v.iter().all(|p| p.is_file())))
 }
 
-// The same check for CLI estimates, server admission and catalog queries.
-// Check all parts, even in a build that only opens local files.
-pub(crate) fn cached_quant(repo: &str, quant: &str, cache: Option<&Path>) -> Option<PathBuf> {
+// One cache root per survey. Read each repository at most once, and
+// check every part even in a build that only opens local files.
+#[derive(Default)]
+pub(crate) struct QuantFiles {
     #[cfg(feature = "hf")]
-    {
-        crate::hf::cached_gguf(repo, quant, cache)
-    }
+    repos: std::collections::HashMap<String, crate::hf::CachedGgufs>,
     #[cfg(not(feature = "hf"))]
-    {
-        let dir = root(cache).join(repo.replace('/', "--"));
-        let e = entry_at(&dir).ok()?;
-        let suffix = format!("{quant}.gguf").to_ascii_lowercase();
-        let name = e
-            .ggufs
-            .iter()
-            .find(|f| f.to_ascii_lowercase().ends_with(&suffix) || gguf_quant(f).is_some_and(|q| q.eq_ignore_ascii_case(quant)))?;
-        let path = dir.join(name);
-        crate::gguf::split_files(&path).ok().map(|_| path)
+    repos: std::collections::HashMap<String, Entry>,
+}
+
+impl QuantFiles {
+    pub(crate) fn find(&mut self, repo: &str, quant: &str, cache: Option<&Path>) -> Option<PathBuf> {
+        #[cfg(feature = "hf")]
+        {
+            self.repos
+                .entry(repo.to_owned())
+                .or_insert_with(|| crate::hf::CachedGgufs::read(repo, cache))
+                .find(repo, quant)
+        }
+        #[cfg(not(feature = "hf"))]
+        {
+            use std::collections::hash_map;
+            let e = match self.repos.entry(repo.to_owned()) {
+                hash_map::Entry::Occupied(e) => e.into_mut(),
+                hash_map::Entry::Vacant(e) => e.insert(entry_at(&root(cache).join(repo.replace('/', "--"))).ok()?),
+            };
+            let suffix = format!("{quant}.gguf").to_ascii_lowercase();
+            let name = e
+                .ggufs
+                .iter()
+                .find(|f| f.to_ascii_lowercase().ends_with(&suffix) || gguf_quant(f).is_some_and(|q| q.eq_ignore_ascii_case(quant)))?;
+            let path = e.path.join(name);
+            crate::gguf::split_files(&path).ok().map(|_| path)
+        }
     }
+}
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+pub(crate) fn cached_quant(repo: &str, quant: &str, cache: Option<&Path>) -> Option<PathBuf> {
+    QuantFiles::default().find(repo, quant, cache)
 }
 
 fn has_config(dir: &Path) -> bool {

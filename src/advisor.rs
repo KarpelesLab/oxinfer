@@ -2320,7 +2320,12 @@ fn cache_folder(repo: &str) -> String {
 }
 
 impl Row {
-    pub(crate) fn new(m: &'static Model, hw: &Hardware) -> Row {
+    #[cfg(test)]
+    fn new(m: &'static Model, hw: &Hardware) -> Row {
+        Self::with_files(m, hw, &mut crate::model_cache::QuantFiles::default())
+    }
+
+    fn with_files(m: &'static Model, hw: &Hardware, files: &mut crate::model_cache::QuantFiles) -> Row {
         let dir = hw.cache_dir.join(cache_folder(m.repo));
         let on_disk = if matches!(m.repo, crate::neutrino::REPO | crate::joi::REPO) || !dir.is_dir() {
             false
@@ -2329,7 +2334,7 @@ impl Row {
         } else if m.repo == crate::qwen_image::omni::REPO {
             crate::qwen_image::omni::ready(&dir)
         } else if let Some((repo, quant)) = m.repo.split_once(':') {
-            crate::model_cache::cached_quant(repo, quant, Some(&hw.cache_dir)).is_some()
+            files.find(repo, quant, Some(&hw.cache_dir)).is_some()
         } else if let Some((_, file)) = crate::model_cache::file_spec(m.repo) {
             dir.join(file).is_file()
         } else {
@@ -2447,7 +2452,12 @@ impl Row {
 
 /// Every catalog entry on `hw`, in catalog order (by kind, then size).
 pub fn survey(hw: &Hardware) -> Vec<Row> {
-    CATALOG.iter().map(|m| Row::new(m, hw)).collect()
+    survey_models(hw, CATALOG.iter())
+}
+
+pub(crate) fn survey_models(hw: &Hardware, models: impl Iterator<Item = &'static Model>) -> Vec<Row> {
+    let mut files = crate::model_cache::QuantFiles::default();
+    models.map(|m| Row::with_files(m, hw, &mut files)).collect()
 }
 
 // ---- families: the entries that package one model -----------------------------------------------
@@ -3999,6 +4009,35 @@ mod tests {
         let full = CATALOG.iter().find(|m| m.repo == "sand-ai/MAGI-2").unwrap();
         let gb: Vec<i64> = variants_of(full).iter().map(|v| v.3.round() as i64).collect();
         assert_eq!(gb, [965, 561, 298]);
+    }
+
+    #[test]
+    fn catalog_rechecks_shards_after_download_and_removal() {
+        let root = crate::testdir::TestDir::new("advisor-cache-shards");
+        let mut h = hw(64.0, None, 10.0);
+        h.cache_dir = root.to_path_buf();
+        let repo = "Kujirachan/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-V2-GGUF";
+        let dir = root.join(cache_folder(repo)).join("subdir");
+        std::fs::create_dir_all(&dir).unwrap();
+        let ready = || {
+            let models = CATALOG.iter().filter(|m| m.repo.starts_with(repo));
+            survey_models(&h, models)
+                .into_iter()
+                .filter(|r| r.on_disk)
+                .map(|r| r.model.repo.split_once(':').unwrap().1)
+                .collect::<Vec<_>>()
+        };
+        let split = dir.join("model-Q8_0-00002-of-00002.gguf");
+        let one = dir.join("model-NVFP4.gguf");
+        std::fs::write(dir.join("model-Q8_0-00001-of-00002.gguf"), b"GGUF").unwrap();
+        std::fs::write(&one, b"GGUF").unwrap();
+        assert_eq!(ready(), ["NVFP4"]);
+        std::fs::write(&split, b"GGUF").unwrap();
+        assert_eq!(ready().len(), 2);
+        std::fs::remove_file(&one).unwrap();
+        assert_eq!(ready(), ["Q8_0"]);
+        std::fs::remove_file(&split).unwrap();
+        assert!(ready().is_empty());
     }
 
     #[test]

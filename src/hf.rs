@@ -326,13 +326,30 @@ pub fn resolve_gguf_for(
 /// folder of the repository (`UD-Q4_K_M/name-00001-of-00002.gguf`). None when a part is missing
 /// or the name matches no file or several.
 pub fn cached_gguf(repo: &str, quant: &str, cache_dir: Option<&Path>) -> Option<PathBuf> {
-    let dir = repo_dir(repo, cache_dir);
-    let list = cached_listing(&dir);
-    if list.is_empty() {
-        return None;
+    CachedGgufs::read(repo, cache_dir).find(repo, quant)
+}
+
+/// A local repository snapshot, scoped to one catalog request. The next
+/// request sees downloads and removals, even in nested shard folders.
+pub(crate) struct CachedGgufs {
+    dir: PathBuf,
+    files: Listing,
+}
+
+impl CachedGgufs {
+    pub(crate) fn read(repo: &str, cache_dir: Option<&Path>) -> Self {
+        let dir = repo_dir(repo, cache_dir);
+        let files = cached_files(&dir, true);
+        Self { dir, files }
     }
-    let (name, parts) = gguf_parts(repo, quant, &list, Some(&dir)).ok()?;
-    parts.iter().all(|p| list.contains_key(p)).then(|| dir.join(name))
+
+    pub(crate) fn find(&self, repo: &str, quant: &str) -> Option<PathBuf> {
+        if self.files.is_empty() {
+            return None;
+        }
+        let (name, parts) = gguf_parts(repo, quant, &self.files, Some(&self.dir)).ok()?;
+        parts.iter().all(|p| self.files.contains_key(p)).then(|| self.dir.join(name))
+    }
 }
 
 /// Fetches the MTP sidecar of GGUF repository `repo` for its `quant` model
@@ -1817,24 +1834,45 @@ fn listing(cfg: &net::Cfg, repo: &str, total: Duration) -> Result<Listing> {
 /// `.rsurlpart` file beside the final name until it is whole, so a file under its final name is
 /// a complete one; empty files (never a download's result) and the part files are left out.
 fn cached_listing(dir: &Path) -> Listing {
-    fn walk(dir: &Path, prefix: &str, out: &mut Listing) {
+    cached_files(dir, false)
+}
+
+fn cached_files(dir: &Path, gguf_only: bool) -> Listing {
+    fn walk(dir: &Path, prefix: &str, out: &mut Listing, gguf_only: bool) {
         let Ok(rd) = std::fs::read_dir(dir) else { return };
         for e in rd.flatten() {
-            let name = format!("{prefix}{}", e.file_name().to_string_lossy());
-            // Through links: a shared GGUF part is also there under the name of the part it
-            // stands for.
-            let Ok(md) = std::fs::metadata(e.path()) else { continue };
+            // DirEntry often already knows the type. In a mixed repo skip
+            // unrelated files before constructing paths and reading sizes.
+            let file = e.file_name();
+            let file = file.to_string_lossy();
+            let wanted = !gguf_only || file.ends_with(".gguf");
+            let Ok(ty) = e.file_type() else { continue };
+            if !wanted && !ty.is_symlink() && !ty.is_dir() {
+                continue;
+            }
+            // Follow file links, e.g. shared GGUF parts, and folders.
+            let md = if ty.is_symlink() {
+                std::fs::metadata(e.path())
+            } else {
+                e.metadata()
+            };
+            let Ok(md) = md else { continue };
             if md.is_dir() {
-                if name != lock::DIR {
-                    walk(&e.path(), &format!("{name}/"), out);
+                if !prefix.is_empty() || file != lock::DIR {
+                    walk(&e.path(), &format!("{prefix}{file}/"), out, gguf_only);
                 }
-            } else if md.len() > 0 && !name.ends_with(".rsurlpart") && name != DRAFT_NOTES && name != integrity::RECORDS {
-                out.insert(name, (Some(md.len()), Source::Cached));
+            } else if wanted
+                && md.is_file()
+                && md.len() > 0
+                && !file.ends_with(".rsurlpart")
+                && (!prefix.is_empty() || (file != DRAFT_NOTES && file != integrity::RECORDS))
+            {
+                out.insert(format!("{prefix}{file}"), (Some(md.len()), Source::Cached));
             }
         }
     }
     let mut out = Listing::new();
-    walk(dir, "", &mut out);
+    walk(dir, "", &mut out, gguf_only);
     out
 }
 
