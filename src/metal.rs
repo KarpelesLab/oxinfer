@@ -10,11 +10,11 @@
 //! whole forward pass in one command buffer (`metal_decode.rs`, through `gpu::decode` graphs).
 //! Prefill is compute-bound and the GEMM below reaches ~11 TFLOP/s against ~1.3 on the CPU.
 //!
-//! GEMM: a threadgroup of 128 threads (2x2 SIMD-groups) computes a 64 (out) x 64 (tokens) tile.
-//! Per 32-wide K block the weights are dequantized to f32 in threadgroup memory; x fragments are
-//! read straight from device memory with transposed 8x8 loads; `simdgroup_float8x8` FMAs do the
-//! math. Accumulators must be named variables: arrays of `simdgroup_float8x8` are spilled to
-//! memory by the shader compiler and run 12x slower. Results are bit-identical to the CPU path.
+//! GEMM: a threadgroup of 128 threads (2x2 SIMD-groups) computes a 64 (out) x 64 (tokens) tile,
+//! or 32 x 16 for small BF16 grids. Quantized weights expand to f32 in threadgroup memory in
+//! blocks of 32. BF16 weights expand in registers. Transposed 8x8 loads read x fragments
+//! directly from device memory. `simdgroup_float8x8` FMAs do the math. Accumulators must be
+//! named variables. Arrays of `simdgroup_float8x8` spill to memory and run 12x slower. Results are bit-identical to the CPU path.
 //! The weight formats: bf16, oxinfer's Q8 / Q4, the GGUF block types, and FP8 E4M3 with 128x128
 //! block scales (the official Mistral Large 4 checkpoint), each read in place.
 //!
@@ -164,6 +164,29 @@ inline void load_half(W w, uint row, uint b, uint dhalf, threadgroup float4* wd)
     load(w, row, b, wv);
     wd[0] = wv[dhalf * 4]; wd[1] = wv[dhalf * 4 + 1]; wd[2] = wv[dhalf * 4 + 2]; wd[3] = wv[dhalf * 4 + 3];
 }
+// Each lane of an 8 x 8 SIMD-group matrix holds adjacent columns of one row.
+// BF16 needs no shared dequantization. Read just those two elements directly
+// (a safetensors slice can start at a two-byte offset) and widen exactly.
+inline void gemm_bf_a(BfW w, thread simdgroup_float8x8& a, uint o0, uint r, uint k, uint lane) {
+    uint row = o0 + r + 4 * (lane / 16) + (lane % 8) / 2;
+    uint col = k + 4 * ((lane / 8) % 2) + 2 * (lane % 2);
+    device const ushort* p = w.w + (ulong)row * w.n_in + col;
+    ushort2 u = ushort2(*(device const packed_ushort2*)p);
+#if defined(__HAVE_BFLOAT__) && __HAVE_BFLOAT__
+    float2 v = float2(as_type<bfloat2>(u));
+#else
+    float2 v = as_type<float2>(uint2(u) << 16);
+#endif
+    a.thread_elements()[0] = v.x;
+    a.thread_elements()[1] = v.y;
+}
+inline void gemm_a(BfW w, thread simdgroup_float8x8& a, threadgroup float*, uint o0, uint r, uint k, uint lane) {
+    gemm_bf_a(w, a, o0, r, k, lane);
+}
+template <typename W>
+inline void gemm_a(W, thread simdgroup_float8x8& a, threadgroup float* ws, uint, uint r, uint k, uint) {
+    simdgroup_load(a, ws + r * LD + k % 32, LD);
+}
 template <typename W>
 inline void gemm_body(W w, device const float* x, device float* y, constant P& p, uint2 tg, uint tid, uint sg, threadgroup float* Ws) {
     uint o0 = tg.x * 64, t0 = tg.y * 64;
@@ -173,17 +196,20 @@ inline void gemm_body(W w, device const float* x, device float* y, constant P& p
     uint sr = (sg / 2) * 32, sc = (sg % 2) * 32;
     uint drow = tid / 2, dhalf = tid % 2;   // each thread dequantizes half a block of one row
     device const float* xs = x + (ulong)(t0 + sc) * p.n_in;
+    constexpr bool stage = !is_same<W, BfW>::value;
     for (uint b = 0; b < nblk; b++) {
-        threadgroup float4* wd = (threadgroup float4*)(Ws + drow * LD + dhalf * 16);
-        load_half(w, o0 + drow, b, dhalf, wd);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (stage) {
+            threadgroup float4* wd = (threadgroup float4*)(Ws + drow * LD + dhalf * 16);
+            load_half(w, o0 + drow, b, dhalf, wd);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
 #pragma unroll
         for (uint k = 0; k < 32; k += 8) {
             simdgroup_float8x8 a0, a1, a2, a3, b0, b1, b2, b3;
-            simdgroup_load(a0, Ws + (sr + 0) * LD + k, LD);
-            simdgroup_load(a1, Ws + (sr + 8) * LD + k, LD);
-            simdgroup_load(a2, Ws + (sr + 16) * LD + k, LD);
-            simdgroup_load(a3, Ws + (sr + 24) * LD + k, LD);
+            gemm_a(w, a0, Ws, o0, sr + 0, b * 32 + k, tid % 32);
+            gemm_a(w, a1, Ws, o0, sr + 8, b * 32 + k, tid % 32);
+            gemm_a(w, a2, Ws, o0, sr + 16, b * 32 + k, tid % 32);
+            gemm_a(w, a3, Ws, o0, sr + 24, b * 32 + k, tid % 32);
             simdgroup_load(b0, xs + (ulong)0 * p.n_in + b * 32 + k, p.n_in, ulong2(0, 0), true);
             simdgroup_load(b1, xs + (ulong)8 * p.n_in + b * 32 + k, p.n_in, ulong2(0, 0), true);
             simdgroup_load(b2, xs + (ulong)16 * p.n_in + b * 32 + k, p.n_in, ulong2(0, 0), true);
@@ -191,7 +217,7 @@ inline void gemm_body(W w, device const float* x, device float* y, constant P& p
             MMA(0, 0); MMA(0, 1); MMA(0, 2); MMA(0, 3); MMA(1, 0); MMA(1, 1); MMA(1, 2); MMA(1, 3);
             MMA(2, 0); MMA(2, 1); MMA(2, 2); MMA(2, 3); MMA(3, 0); MMA(3, 1); MMA(3, 2); MMA(3, 3);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (stage) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     // c_ij is [out 8][tok 8]; y is [tok][n_out], so store transposed.
     ST(0, 0); ST(0, 1); ST(0, 2); ST(0, 3); ST(1, 0); ST(1, 1); ST(1, 2); ST(1, 3);
@@ -286,6 +312,28 @@ kernel void NAME(device const void* qb [[buffer(0)]], device const void* sb [[bu
 #define MK_BF BfW{ (device const ushort*)qb + p.w_off, p.n_in }
 #define MK_F32 F32W{ (device const float*)qb + p.w_off, p.n_in }
 GEMM(gemm_bf, BfW, MK_BF) GEMM(gemm_q8, Q8W, MK_Q8) GEMM(gemm_q4, Q4W, MK_Q4) GEMM(gemm_f32, F32W, MK_F32)
+// At low threadgroup counts trade some reuse for more independent 8x8 products.
+// Each SIMD-group covers 16 outputs and 8 tokens, in gemm_bf's accumulation order.
+kernel void gemm_bf_s(device const void* qb [[buffer(0)]], device const float* x [[buffer(2)]], device float* y [[buffer(3)]],
+                      constant P& p [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    BfW w = MK_BF;
+    uint o0 = tg.x * 32, t0 = tg.y * 16;
+    uint sr = (sg / 2) * 16, sc = (sg % 2) * 8;
+    device const float* xs = x + (ulong)(t0 + sc) * p.n_in;
+    simdgroup_float8x8 c00(0.f), c10(0.f);
+    for (uint b = 0; b < p.n_in; b += 32) {
+#pragma unroll
+        for (uint k = 0; k < 32; k += 8) {
+            simdgroup_float8x8 a0, a1, b0;
+            gemm_bf_a(w, a0, o0, sr, b + k, lane);
+            gemm_bf_a(w, a1, o0, sr + 8, b + k, lane);
+            simdgroup_load(b0, xs + b + k, p.n_in, ulong2(0, 0), true);
+            MMA(0, 0); MMA(1, 0);
+        }
+    }
+    ST(0, 0); ST(1, 0);
+}
 // f32 weights for few outputs (MoE routers): 32 outputs x 32 tokens per threadgroup, 4
 // SIMD-groups of 16 x 16 reading the weights straight from device memory; the same 8x8 products
 // in the same order as gemm_f32, so the same results, with 8x the threadgroups.
@@ -2928,6 +2976,8 @@ pub struct MetalBackend {
     queue: Id,
     /// GEMM pipelines indexed by format: bf16, q8, q4.
     pipes: [Id; 3],
+    /// 32 outputs x 16 tokens for short BF16 passes.
+    pipe_bf_s: Id,
     /// GEMM over affine Q4 weights.
     pipe_q4a: Id,
     /// Implicit-GEMM convolution pipelines, same order.
@@ -3205,6 +3255,7 @@ impl MetalBackend {
             guard::kernel_pipeline(&o, device, &the_guard, lib, &name.to_string_lossy(), &narrow).map_err(|e| anyhow!("{e}"))
         };
         let pipes = [pipeline(c"gemm_bf")?, pipeline(c"gemm_q8")?, pipeline(c"gemm_q4")?];
+        let pipe_bf_s = pipeline(c"gemm_bf_s")?;
         let pipe_q4a = pipeline(c"gemm_q4a")?;
         let conv_pipes = [pipeline(c"conv_bf")?, pipeline(c"conv_q8")?, pipeline(c"conv_q4")?];
         let gemm_f32 = pipeline(c"gemm_f32")?;
@@ -3347,6 +3398,7 @@ impl MetalBackend {
             device,
             queue,
             pipes,
+            pipe_bf_s,
             pipe_q4a,
             conv_pipes,
             gemm_f32,
@@ -5907,6 +5959,14 @@ impl Backend for MetalBackend {
                             if mw.offsets.is_some() { self.pipe_q4a } else { self.pipes[fi] },
                         ),
                     };
+                    // Short BF16 grids leave much of an M3 Ultra idle. Keep the
+                    // 64-token staging stride, but dispatch only the 16-token tiles used.
+                    let (pipe, cols, rows) =
+                        if matches!(j.w, WeightRef::Bf16(_)) && gpu_class() == GpuClass::M3 && j.n_out / TILE * (t_pad / TILE) <= 64 {
+                            (self.pipe_bf_s, j.n_out / 32, t.div_ceil(16))
+                        } else {
+                            (pipe, j.n_out / TILE, t_pad / TILE)
+                        };
                     let params = Params {
                         n_out: j.n_out as u32,
                         n_in: n_in as u32,
@@ -5946,11 +6006,7 @@ impl Backend for MetalBackend {
                         std::mem::size_of::<Params>(),
                         4,
                     );
-                    let groups = MtlSize {
-                        w: j.n_out / TILE,
-                        h: t_pad / TILE,
-                        d: 1,
-                    };
+                    let groups = MtlSize { w: cols, h: rows, d: 1 };
                     let threads = MtlSize { w: 128, h: 1, d: 1 };
                     dispatch(enc, &groups, &threads);
                     y_off += t_pad * j.n_out;
@@ -6382,6 +6438,43 @@ mod tests {
                     project(&zero, 64);
                     let short = project(&x, t);
                     assert!(short.iter().zip(&full).all(|(a, b)| a.to_bits() == b.to_bits()), "{t} rows");
+                }
+            }
+        }
+    }
+
+    /// The float32 GEMM with a two-byte aligned BF16 slice, including
+    /// incomplete token tiles and a final 32-wide block of weights.
+    #[test]
+    fn bf16_matmul_matches_cpu() {
+        let Some(be) = backend() else { return };
+        let (n_out, n_in) = (1024, 96);
+        let mut seed = 19;
+        let data = bf16(n_out * n_in + 1, &mut seed);
+        let w = &data[1..];
+        let dev = be.upload(&WeightRef::Bf16(w), n_out, n_in).unwrap();
+        let chained = decode::mma_chains(&be);
+        for t in [1, 16, 37, 64, 65, 256, 257] {
+            let x = input(t, n_in, &mut seed);
+            let mut y = vec![0f32; t * n_out];
+            let mut jobs = [Job {
+                w: WeightRef::Bf16(w),
+                dev: &dev,
+                n_out,
+                y: &mut y,
+            }];
+            assert!(crate::gpu::exact_here(|| be.matmul(&x, t, n_in, &mut jobs)));
+            let err = row_err(&y, &cpu(&WeightRef::Bf16(w), n_out, n_in, &x, t), n_out);
+            assert!(err < 1e-5, "{t} tokens: relative error {err}");
+            if chained {
+                for (token, (xi, yi)) in x.chunks_exact(n_in).zip(y.chunks_exact(n_out)).enumerate() {
+                    for (row, (wi, actual)) in w.chunks_exact(n_in).zip(yi).enumerate() {
+                        let expected = wi
+                            .iter()
+                            .zip(xi)
+                            .fold(0.0f32, |sum, (&b, &v)| f32::from_bits(u32::from(b) << 16).mul_add(v, sum));
+                        assert_eq!(actual.to_bits(), expected.to_bits(), "token {token}, row {row}");
+                    }
                 }
             }
         }

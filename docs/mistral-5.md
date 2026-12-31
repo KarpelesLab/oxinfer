@@ -1567,6 +1567,28 @@ grows.
   warm-up steps and 26 timed greedy steps. All generated IDs matched.
   A separate check at two through nine, twelve and sixteen sessions
   matched all 432 logit rows bit for bit against independent sessions.
+- **BF16 prompt projections on Metal.** In the full-precision path,
+  each lane loads two BF16 values directly into the registers for a
+  SIMD-group matrix. This saves a round trip through threadgroup memory
+  and two barriers per 32 input columns. M3-class devices split small
+  grids into tiles of 32 outputs by 16 tokens to keep more cores busy.
+  The order of the float32 multiply-adds stays the same.
+
+  On an M3 Ultra with Nano, these are median prompt tokens/s over six
+  passes per length and build. The `ci` builds ran twice in opposite
+  orders, with three passes per length after each load. Each prompt
+  used the first tokens of `tools/bench/corpus.txt`, with no draft,
+  lookup or prompt cache. The 16 greedy IDs and top-five log
+  probabilities after each prompt matched bit for bit.
+
+  | Prompt tokens | Before, tok/s | Direct BF16 loads, tok/s |
+  |---:|---:|---:|
+  | 64 | 232.7 | 280.0 |
+  | 128 | 344.2 | 367.2 |
+  | 256 | 401.0 | 416.6 |
+  | 512 | 501.2 | 513.0 |
+  | 1,024 | 563.7 | 586.1 |
+  | 2,048 | 588.1 | 606.5 |
 - **Kept in memory whole, not streamed.** The release (63.3 GB) is more than 60% of 96
   GiB, where the general rule streams a checkpoint (8.3 GB resident, the experts read on
   demand through a 63 GB page cache). A device does not read streamed experts: their pages
