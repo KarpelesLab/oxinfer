@@ -682,6 +682,39 @@ matched the original build. The row checks matched solo logits for
 2,720 tokens at 137-token corpus prompts, 567 starting at position
 2,046 and 485 with `OXINFER_CUDA_PLANES_MMA=0`.
 
+## Scoring pooled QSA keys on GB10
+
+Qwen4's indexer has four heads of 128. Eight lanes now score a pooled
+key together. Each lane keeps one of the eight partial sums per head.
+Warp shuffles add them in the original order, followed by the ReLU
+and the sum over heads. Each block works on 32 keys at a time and
+can cover more keys in strides, so a captured grid handles the full
+range of context lengths. Short contexts still skip scoring and the
+16-query prefill tiles keep their existing path.
+
+Two Nsight Systems runs in opposite orders, after 4,097 prompt tokens
+on Qwen4-35B-A3B UD-Q4_K_M, gave the following average launch times.
+The one-session profiles include ten launches at the prompt boundary.
+The eight-session figures count only batched launches.
+
+| Sessions | Launches | Original (µs) | Eight lanes per key (µs) |
+|---:|---:|---:|---:|
+| 1 | 510 | 68.45 / 68.88 | 10.03 / 7.89 |
+| 8 | 500 | 77.77 / 77.72 | 25.26 / 25.55 |
+
+The three entry points matched the generic kernel on every score,
+including partial rotary embeddings and the untouched padding. Solo
+and batched logits agreed on all 472 tokens at widths 2, 8, 17 and
+32 starting at position 2,046. The 48-step trace after a 16,389-token
+prompt matched the previous build, as did the hidden rows, logits
+and forced steps in the shorter tests.
+
+```sh
+ROWS_CHECK=1 OXINFER_ROWS_CTX=2046 target/ci/examples/rows_bench "$MODEL" 6 2,8,17,32
+OXINFER_ROWS_CTX=4097 target/ci/examples/rows_bench "$MODEL" 96 1,8
+OXINFER_ROWS_CTX=16385 target/ci/examples/rows_bench "$MODEL" 128 1
+```
+
 ## Groups of 16 for packed MXFP4
 
 On GB10 a packed Mistral 5 expert can share one weight tile across

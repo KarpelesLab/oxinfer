@@ -2402,6 +2402,79 @@ extern "C" __global__ void dqsa_score_t(const float* q, const float* vc, const f
     dqsa_score_body(q + t * qs, vc, w, sc + t * ss, cs + t * css, sp + 4 * t, p);
 }
 
+#if __CUDA_ARCH__ == 1210
+// GB10, four indexer heads of 128. Assign eight lanes to each key
+// so even a few hundred pooled keys can use many blocks. Each lane
+// keeps one of the original eight partial sums per head. The grid
+// still covers the plan's full capacity in strides of 32 keys.
+__device__ __forceinline__ void dqsa_score4_body(const float* q, const float* vc, const float* w, float* sc, const float* cs,
+                                                 const unsigned int* sp, DQS p) {
+    unsigned int nb = (sp[0] + 1) / p.r;
+    if (nb <= p.top || blockIdx.x * 32 >= nb) return;
+    unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, hr = p.half_rot;
+    __shared__ float qn[4][128];
+    if (warp < 4) {
+        const float* x = q + warp * 128;
+        float sum = 0.f;
+#pragma unroll
+        for (unsigned int i = lane; i < 128; i += 32) sum += x[i] * x[i];
+        float norm = rsqrtf(warp_sum(sum) / 128.f + p.eps);
+#pragma unroll
+        for (unsigned int a = lane; a < 128; a += 32) {
+            float v = (x[a] * norm) * w[a];
+            if (a < 2 * hr) {
+                unsigned int e = a < hr ? a : a - hr;
+                float co = cs[e], si = cs[hr + e];
+                float x1 = (x[e] * norm) * w[e], x2 = (x[e + hr] * norm) * w[e + hr];
+                v = a < hr ? x1 * co - x2 * si : x2 * co + x1 * si;
+            }
+            qn[warp][a] = v;
+        }
+    }
+    __syncthreads();
+    unsigned int sub = lane & 7;
+    for (unsigned int b0 = blockIdx.x * 32; b0 < nb; b0 += gridDim.x * 32) {
+        unsigned int b = b0 + tid / 8;
+        // The last valid key supplies any spare lanes in the last block.
+        const float* key = vc + ((size_t)(min(b, nb - 1) + 1) * p.r - 1) * 128;
+        float acc[4] = {};
+#pragma unroll 4
+        for (unsigned int i = 0; i < 128; i += 8) {
+            float k = key[i + sub];
+#pragma unroll
+            for (int h = 0; h < 4; h++)
+                acc[h] = __fadd_rn(acc[h], __fmul_rn(qn[h][i + sub], k));
+        }
+        // Preserve the order of the scalar sums, including the ReLU
+        // on each head before adding it to the score.
+        float s = 0.f;
+#pragma unroll
+        for (int h = 0; h < 4; h++) {
+            float dot = 0.f;
+#pragma unroll
+            for (int l = 0; l < 8; l++)
+                dot = __fadd_rn(dot, __shfl_sync(0xffffffffu, acc[h], l, 8));
+            s = __fadd_rn(s, fmaxf(dot, 0.f));
+        }
+        if (sub == 0 && b < nb) sc[b] = s * p.scale;
+    }
+}
+extern "C" __global__ void dqsa_score4(const float* q, const float* vc, const float* w, float* sc, const float* cs, const unsigned int* sp,
+                                       DQS p) {
+    dqsa_score4_body(q, vc, w, sc, cs, sp, p);
+}
+extern "C" __global__ void dqsa_score4_r(const float* q, const unsigned long long* kvt, const float* w, float* sc, const float* cs,
+                                         const unsigned int* sp, DQS p, unsigned int qs, unsigned int ss, unsigned int css) {
+    size_t t = blockIdx.y;
+    dqsa_score4_body(q + t * qs, (const float*)kvt[2 * t + 1], w, sc + t * ss, cs + t * css, sp + 4 * t, p);
+}
+extern "C" __global__ void dqsa_score4_t(const float* q, const float* vc, const float* w, float* sc, const float* cs,
+                                         const unsigned int* sp, DQS p, unsigned int qs, unsigned int ss, unsigned int css) {
+    size_t t = blockIdx.y;
+    dqsa_score4_body(q + t * qs, vc, w, sc + t * ss, cs + t * css, sp + 4 * t, p);
+}
+#endif
+
 // Qwen4's four indexer heads of 128. Sixteen queries share 64
 // transposed pooled keys. Each warp normalizes its own query and each
 // lane keeps the eight ordered partial sums for two of the keys.

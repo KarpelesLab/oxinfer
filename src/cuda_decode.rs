@@ -902,28 +902,51 @@ fn qsa_tiled_scores_match_individual_queries() {
             scale: 0.089,
             _p: 0,
         };
-        let run = |tiled: bool| {
+        let run = |name: &str| {
             let mut out = vec![u32::MAX; (ss * t) as usize];
             let sc = upload(&out);
-            if tiled {
-                let f = be.func("dqsa_score_tile").unwrap();
-                assert!(be.launch(
-                    f,
-                    (ss / 64, t.div_ceil(16)),
-                    512,
-                    &mut args![q, vc, w, sc, cs, sp, p, qs, ss, css, t]
-                ));
-            } else {
-                let f = be.func("dqsa_score_t").unwrap();
-                assert!(be.launch(f, (ss.div_ceil(256), t), 256, &mut args![q, vc, w, sc, cs, sp, p, qs, ss, css]));
+            let f = be.func(name).unwrap();
+            let grid = ss.div_ceil(256);
+            match name {
+                "dqsa_score_tile" => {
+                    assert!(be.launch(
+                        f,
+                        (ss / 64, t.div_ceil(16)),
+                        512,
+                        &mut args![q, vc, w, sc, cs, sp, p, qs, ss, css, t]
+                    ));
+                }
+                "dqsa_score4" => {
+                    for j in 0..t as u64 {
+                        let at = |addr, stride| addr + j * stride as u64 * 4;
+                        let (a, b, c, d) = (at(q, qs), at(sc, ss), at(cs, css), at(sp, 4));
+                        assert!(be.launch(f, (grid, 1), 256, &mut args![a, vc, w, b, c, d, p]));
+                    }
+                }
+                "dqsa_score4_r" => {
+                    let kv = [0, vc].repeat(t as usize);
+                    let table = be.upload_bytes(kv.as_ptr().cast(), kv.len() * 8).unwrap();
+                    assert!(be.launch(f, (grid, t), 256, &mut args![q, table, w, sc, cs, sp, p, qs, ss, css]));
+                    super::mem_free(&be.cu, table);
+                }
+                _ => assert!(be.launch(f, (grid, t), 256, &mut args![q, vc, w, sc, cs, sp, p, qs, ss, css])),
             }
             // SAFETY: sc is the device copy of the same buffer, still live.
             assert_eq!(unsafe { be.cu.cuMemcpyDtoH_v2(out.as_mut_ptr().cast(), sc, out.len() * 4) }, 0);
             super::mem_free(&be.cu, sc);
             out
         };
-        let expected = run(false);
-        let got = run(true);
+        let expected = run("dqsa_score_t");
+        if be.sm == (12, 1) && be.integrated {
+            // This small grid takes multiple strides over the keys.
+            for name in ["dqsa_score4", "dqsa_score4_t", "dqsa_score4_r"] {
+                let scores = run(name);
+                for (i, (a, b)) in scores.iter().zip(&expected).enumerate() {
+                    assert_eq!(a, b, "{name} score {i}, half_rot {half_rot}");
+                }
+            }
+        }
+        let got = run("dqsa_score_tile");
         assert_eq!(got[0], u32::MAX);
         assert_ne!(got[((t - 1) * ss) as usize], u32::MAX);
         for (i, (a, b)) in got.iter().zip(&expected).enumerate() {
@@ -1299,9 +1322,12 @@ enum COp {
         cs: P,
         p: QkeyP,
     },
-    /// `Op::QsaSelect` (`dqsa_score` over `blocks` blocks of 256, then `dqsa_topk`).
+    /// `Op::QsaSelect`: scores for one token, several tokens or
+    /// independent sessions, then selection by `dqsa_topk`.
     QsaSel {
         score: F,
+        score_t: F,
+        score_r: F,
         topk: F,
         q: P,
         kv: usize,
@@ -2300,7 +2326,6 @@ struct PfFuncs {
     /// QSA's keys (`dqsa_key_t`), block scores and selection (`dqsa_score_t`, `dqsa_topk_t`),
     /// the n-gram gate (`dple_gate_t`).
     qkey: F,
-    qscore: F,
     qscore_tile: F,
     qtopk: F,
     ple: F,
@@ -2506,7 +2531,6 @@ struct RowFuncs {
     ew: F,
     qk: F,
     qkey: F,
-    qscore: F,
     combine: F,
     kvt: u64,
     /// `dgdn_conv_r`, `dgdn_rule_r`, and the table of the rows' recurrent states (per state,
@@ -2526,7 +2550,6 @@ struct TokFuncs {
     qk: F,
     topk: F,
     qkey: F,
-    qscore: F,
     qtopk: F,
     ple: F,
     blend: F,
@@ -5573,8 +5596,11 @@ impl CudaBackend {
                         {
                             return None;
                         }
+                        let four = self.sm == (12, 1) && self.integrated && nh == 4 && d == 128;
                         ops.push(COp::QsaSel {
-                            score: self.func("dqsa_score")?,
+                            score: self.func(if four { "dqsa_score4" } else { "dqsa_score" })?,
+                            score_t: self.func(if four { "dqsa_score4_t" } else { "dqsa_score_t" })?,
+                            score_r: self.func(if four { "dqsa_score4_r" } else { "dqsa_score_r" })?,
                             topk: self.func("dqsa_topk")?,
                             q: byte(q),
                             kv,
@@ -6856,7 +6882,6 @@ impl CudaBackend {
                     ew: self.func("dew_t")?,
                     qk: self.func("dqk_rope_r")?,
                     qkey: self.func("dqsa_key_r")?,
-                    qscore: self.func("dqsa_score_r")?,
                     combine: self.func("dattn_combine_t")?,
                     kvt: arena + kvt_off as u64,
                     conv: self.func("dgdn_conv_r")?,
@@ -6867,7 +6892,6 @@ impl CudaBackend {
                         qk: self.func("dqk_rope_t")?,
                         topk: self.func("dtopk_t")?,
                         qkey: self.func("dqsa_key_t")?,
-                        qscore: self.func("dqsa_score_t")?,
                         qtopk: self.func("dqsa_topk_t")?,
                         ple: self.func("dple_gate_t")?,
                         blend: self.func("dloop_blend_t")?,
@@ -6928,7 +6952,6 @@ impl CudaBackend {
                     mv_f32t: self.func("dmvk_f32_t")?,
                     topk: self.func("dtopk_t")?,
                     qkey: self.func("dqsa_key_t")?,
-                    qscore: self.func("dqsa_score_t")?,
                     qscore_tile: self.func("dqsa_score_tile")?,
                     qtopk: self.func("dqsa_topk_t")?,
                     ple: self.func("dple_gate_t")?,
@@ -7642,6 +7665,7 @@ impl CudaPlan<'_> {
                 sel,
                 p,
                 blocks,
+                ..
             } => {
                 let vc = slot.kv[kv].v;
                 // Sequential launches finish top-k before the next token
@@ -8819,6 +8843,7 @@ impl CudaPlan<'_> {
                 be.launch(pf.qkey, (1, tt), p.d, &mut args![ka, kc, vc, ko, vo, wa, ca, sp, p, ks, os, css])
             }
             COp::QsaSel {
+                score_t,
                 q,
                 kv,
                 w,
@@ -8856,7 +8881,7 @@ impl CudaPlan<'_> {
                             &mut args![qa, vc, wa, sa, ca, sp, p, qs, ss, css, count],
                         )
                     } else {
-                        be.launch(pf.qscore, (grid, count), 256, &mut args![qa, vc, wa, sa, ca, sp, p, qs, ss, css])
+                        be.launch(score_t, (grid, count), 256, &mut args![qa, vc, wa, sa, ca, sp, p, qs, ss, css])
                     };
                     // More concurrent queries until a thread scans over 16 keys.
                     let threads = if ss <= 8192 { 512 } else { 1024 };
@@ -10099,6 +10124,7 @@ impl CudaPlan<'_> {
                 be.launch(tf.qkey, (1, tt), p.d, &mut args![ka, kc, vc, ko, vo, wa, ca, sp, p, ks, os, css])
             }
             COp::QsaSel {
+                score_t,
                 q,
                 kv,
                 w,
@@ -10112,7 +10138,7 @@ impl CudaPlan<'_> {
                 let vc = slot.kv[kv].v;
                 let (qa, wa, ca, sa, la, qs, ss, css, ls, top, r) =
                     (q.a, w.a, cs.a, scores.a, sel.a, st(q), st(scores), st(cs), st(sel), p.top, p.r);
-                be.launch(tf.qscore, (blocks, tt), 256, &mut args![qa, vc, wa, sa, ca, sp, p, qs, ss, css])
+                be.launch(score_t, (blocks, tt), 256, &mut args![qa, vc, wa, sa, ca, sp, p, qs, ss, css])
                     && be.launch(tf.qtopk, (tt, 1), 1024, &mut args![sa, la, sp, top, r, ss, ls])
             }
             COp::QkRope {
@@ -10628,6 +10654,7 @@ impl CudaPlan<'_> {
                     be.launch(rf.qkey, (1, bb), p.d, &mut args![ka, kvt, ko, vo, wa, ca, sp, p, ks, os, css])
                 }
                 COp::QsaSel {
+                    score_r,
                     q,
                     kv,
                     w,
@@ -10643,7 +10670,7 @@ impl CudaPlan<'_> {
                     let kvt = kv_table(kv);
                     let (qa, wa, ca, sa, la, sp) = (q.a, w.a, cs.a, scores.a, sel.a, self.sp);
                     let (qs, ss, css, ls, top, r) = (st(q), st(scores), st(cs), st(sel), p.top, p.r);
-                    be.launch(rf.qscore, (blocks, bb), 256, &mut args![qa, kvt, wa, sa, ca, sp, p, qs, ss, css])
+                    be.launch(score_r, (blocks, bb), 256, &mut args![qa, kvt, wa, sa, ca, sp, p, qs, ss, css])
                         && be.launch(rf.tok.qtopk, (bb, 1), 1024, &mut args![sa, la, sp, top, r, ss, ls])
                 }
                 COp::QkRope {
