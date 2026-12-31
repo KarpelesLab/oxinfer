@@ -797,6 +797,60 @@ ROWS_CHECK=1 OXINFER_ROWS_CTX=512 target/ci/examples/rows_bench "$MODEL" 8 3,4,6
 OXINFER_ROWS_CORPUS=tools/bench/corpus.txt target/ci/examples/rows_bench "$MODEL" 72 1,2,3,4,5,6,7,8,16
 ```
 
+## MiniCPM-o 5.5 on GB10
+
+The [AtomicChat Q4_K_M checkpoint](https://huggingface.co/AtomicChat/MiniCPM-o-5_5-Uncensored-GGUF/tree/b71cc2aa44bbd5d12baf3802a4aa334f46ac7c2b)
+selects eight of 256 experts per token. Each has 2,048 hidden
+channels and 512 intermediate channels. On the single-plane path,
+the Q4_K gate and up projections interleave 16 output rows across
+the batch when it contains at least seven sessions. Starting at
+two sessions, the Q5_K down projection visits 64 outputs across
+the batch before proceeding to the next strip. Each warp takes
+two output rows of one expert and the block adds all eight slots
+in order.
+
+At eight sessions, Nsight Systems recorded 400 launches of each
+kernel. Total time fell from 131.87 to 108.83 ms for the gate and
+up pairs and from 81.40 to 70.02 ms for the down sums. With the
+eight-session limit held fixed, 56 timed steps gave 220.0 / 219.6
+tokens/s before the change and 234.5 / 233.8 after it.
+
+Together with the 16-row Qwen3.5 MoE plan, these kernels gave
+the following aggregate tokens/s. Both builds ran twice in
+opposite orders, after warmup, with 137-token corpus prompts
+and 64 timed steps.
+
+| Sessions | Original | Expert strips and 16-row plan |
+|---:|---:|---:|
+| 1 | 71.5 / 71.5 | 71.5 / 71.6 |
+| 4 | 162.0 / 162.3 | 163.8 / 163.8 |
+| 7 | 208.2 / 208.5 | 218.6 / 218.5 |
+| 8 | 219.2 / 218.6 | 233.4 / 233.2 |
+| 9 | 171.7 / 171.5 | 216.8 / 217.0 |
+| 10 | 181.4 / 181.4 | 228.2 / 228.3 |
+| 12 | 196.5 / 196.4 | 244.5 / 245.2 |
+| 15 | 211.6 / 211.5 | 270.0 / 269.1 |
+| 16 | 218.6 / 219.0 | 274.8 / 275.2 |
+
+The 16-row build matched every one-token logit over 800 positions
+at widths 9 through 16. A separate run with 19 sessions of unequal
+lengths rotated the active sessions, varying the batch size between
+two and 19. All 187 logit vectors matched bit for bit. The new
+kernels also matched the original 7,102 hidden rows, seven chunk
+logits, 12 forced steps and three 48-step greedy traces.
+
+The grouped prompt path starts at 768 tokens on this model.
+Traces at 767, 768 and 769 tokens matched. Prompt speed varied
+more than decode speed. Over two rounds of five passes, median
+throughput at 2,048 tokens went from 3,880 / 3,895 to
+4,019 / 3,902 tokens/s. At 1,536 it went from 3,759 / 3,750
+to 3,709 / 3,756 tokens/s.
+
+```sh
+OXINFER_ROWS_CORPUS=tools/bench/corpus.txt target/ci/examples/rows_bench "$MODEL" 64 1,4,7,8,9,10,12,15,16
+ROWS_CHECK=1 OXINFER_ROWS_CORPUS=tools/bench/corpus.txt target/ci/examples/rows_bench "$MODEL" 6 9,10,11,12,13,14,15,16
+```
+
 ## Groups of 16 for packed MXFP4
 
 On GB10 a packed Mistral 5 expert can share one weight tile across
