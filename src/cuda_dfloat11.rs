@@ -50,15 +50,17 @@ struct Descriptor {
 pub(super) struct Launch {
     kernel: usize,
     q: Descriptor,
+    shared: u32,
 }
 
 impl Launch {
     pub(super) fn run(self, be: &CudaBackend, dst: u64) -> bool {
-        let grid = (self.q.bytes.div_ceil(BYTES_PER_BLOCK as u32), 1);
-        be.launch(
+        let grid = (self.q.bytes.div_ceil(BYTES_PER_BLOCK as u32), 1, 1);
+        be.launch_shm(
             self.kernel as *mut c_void,
             grid,
             THREADS_PER_BLOCK as u32,
+            self.shared,
             &mut [&self.q as *const _ as *mut c_void, &dst as *const _ as *mut c_void],
         )
     }
@@ -118,6 +120,10 @@ impl CudaBackend {
         if bytes == 0 || (require_savings && stored >= original) {
             return None;
         }
+        // The largest block's exponent bytes, plus space for any
+        // speculative symbols in the final 64-bit window and alignment.
+        let max_block = s.output_positions.windows(2).map(|p| p[1] - p[0]).max()?;
+        let shared = max_block + (BYTES_PER_THREAD * 8) as u32 + 4;
         let mut blob = s.encoded_exponent;
         blob.reserve_exact(stored - bytes);
         blob.resize(positions, 0);
@@ -146,7 +152,7 @@ impl CudaBackend {
                 ctx: self.ctx,
                 ptr,
             },
-            launch: Launch { kernel, q },
+            launch: Launch { kernel, q, shared },
             original,
             stored,
         })
@@ -170,7 +176,7 @@ fn decodes_every_bf16_pattern_and_stream_tails() {
             panic!("DFloat11 at {i}/{}: {:04x} != {:04x}", w.len(), w[i], out[i]);
         }
     };
-    for n in [1, 63, 64, 65, 32767, 32768, 32769] {
+    for n in [1, 2, 3, 4, 5, 63, 64, 65, 32767, 32768, 32769, 32770, 32771] {
         check(&vec![0xff80; n]);
         check(&vec![0x3f80; n]);
     }
