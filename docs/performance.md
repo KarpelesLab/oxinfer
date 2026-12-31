@@ -12916,9 +12916,9 @@ The benchmark also accepts `--quant bf16|q8|q4`.
 
 For short prompts on AVX-512F, the BF16 GEMM now broadcasts two adjacent
 weights from one 32-bit load. It widens each half exactly and keeps the
-two fused multiply-adds in column order. Up to 16 tokens use the packed
-weights directly. At row strides divisible by 4 KiB, the kernel reads
-eight rows at a time to reduce L1 cache conflicts.
+two fused multiply-adds in column order. The first change reads packed
+weights directly for up to 16 tokens. At row strides divisible by 4 KiB,
+the kernel reads eight rows at a time to reduce L1 cache conflicts.
 
 The same native Nano checkpoint and `--cpu-bench` driver as above ran on
 a shared Threadripper 9970X with BF16 weights and in-place MXFP4 experts.
@@ -12940,6 +12940,24 @@ export OXINFER_MISTRAL5_EXPERTS=inplace
 taskset -c 16-19 "$bench" --cpu-bench "$MODEL" --threads 4 --tokens 16 --chunks 8,16 --runs 2 --profile
 taskset -c 12-23 "$bench" --cpu-bench "$MODEL" --threads 12 --tokens 16 --chunks 8,16 --runs 2 --profile
 ```
+
+A second change shares those weight pairs across 17 to 32 tokens,
+using two 16-token accumulators for each of eight output rows. In an
+isolated BF16 matrix product of width 3,072, the median thread CPU time
+per 256 weights went from 105.7 to 66.7 ns at 24 tokens and from 93.5
+to 68.6 ns at 32 tokens. All outputs matched on 48 matrix shapes.
+
+With Nano, the same four-load comparison against the first change
+showed a gain on four threads and little change on eight. Each pass
+ran a single chunk, with three timed passes per load on four threads
+and two on eight. Hashes of the returned logits matched at both sizes.
+
+| Threads | Tokens per pass | Before (tok/s) | After (tok/s) |
+|---:|---:|---:|---:|
+| 4 | 24 | 16.80 | 18.12 |
+| 4 | 32 | 20.84 | 21.71 |
+| 8 | 24 | 28.36 | 28.17 |
+| 8 | 32 | 31.45 | 31.29 |
 
 #### Mistral 5 CPU expert batches (December 30)
 

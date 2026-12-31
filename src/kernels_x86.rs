@@ -692,8 +692,8 @@ unsafe fn gemm_8x8_avx2<W: LoadW4>(
 
 /// The prefill GEMM on AVX-512: `rows` (a multiple of 8) weight rows starting at `w` times the
 /// tokens of the 8-token panels `g0..g1` of `xt` (as [`gemm_8x8`] takes them; `t` tokens in all),
-/// two panels and up to 16 rows per kernel call, the panels outermost so that a pair stays in
-/// L2 while all the rows pass over it. Every output is the fused multiply-add chain over `k` of
+/// two or four panels and up to 16 rows per kernel call. The panels stay in L2 while the
+/// rows pass over them. Every output is the fused multiply-add chain over `k` of
 /// [`gemm_8x8`]'s AVX2 kernel, so the results are bit-identical to it.
 ///
 /// # Safety
@@ -723,56 +723,88 @@ pub unsafe fn gemm_tiles_avx512<W: LoadW4>(
             (xa, (t - c0).min(8))
         };
         let mut r = 0;
+        if std::mem::size_of::<W>() == 2 && tile + 2 < g1 {
+            // Share each pair of adjacent weights across two pairs of
+            // panels. Three panels repeat the last one as above.
+            let xc = xb.add(n_in * 8);
+            let (xd, count) = if tile + 3 < g1 { (xc.add(n_in * 8), 32) } else { (xc, 24) };
+            let panels = [[xa, xb], [xc, xd]];
+            while r < rows {
+                gemm_x16_avx512::<W, 8, 2>(w.add(r * n_in), n_in, panels, y, n_out, rb + r, c0, (t - c0).min(count));
+                r += 8;
+            }
+            tile += 4;
+            continue;
+        }
         // A 4 KiB multiple between rows sends every bf16 stream to
         // the same L1 set. Read eight rows at a time at these strides.
         let narrow = std::mem::size_of::<W>() == 2 && n_in.is_multiple_of(2048);
         while !narrow && r + 16 <= rows {
-            gemm_x16_avx512::<W, 16>(w.add(r * n_in), n_in, xa, xb, y, n_out, rb + r, c0, cv);
+            gemm_x16_avx512::<W, 16, 1>(w.add(r * n_in), n_in, [[xa, xb]], y, n_out, rb + r, c0, cv);
             r += 16;
         }
         while r < rows {
-            gemm_x16_avx512::<W, 8>(w.add(r * n_in), n_in, xa, xb, y, n_out, rb + r, c0, cv);
+            gemm_x16_avx512::<W, 8, 1>(w.add(r * n_in), n_in, [[xa, xb]], y, n_out, rb + r, c0, cv);
             r += 8;
         }
         tile += 2;
     }
 }
 
-/// R weight rows times the 16 tokens of two 8-token panels (`xa`, `xb`: `[n_in][8]`): one
-/// accumulator of 16 tokens per row, weights broadcast.
+/// R weight rows by P pairs of 8-token panels, each panel shaped
+/// `[n_in][8]`. One accumulator of 16 tokens per row and pair.
 #[target_feature(enable = "avx512f,avx2,fma")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn gemm_x16_avx512<W: LoadW4, const R: usize>(
+unsafe fn gemm_x16_avx512<W: LoadW4, const R: usize, const P: usize>(
     w: *const W,
     n_in: usize,
-    xa: *const f32,
-    xb: *const f32,
+    panels: [[*const f32; 2]; P],
     y: *mut f32,
     n_out: usize,
     rb: usize,
     c0: usize,
     c_valid: usize,
 ) {
-    let mut acc = [_mm512_setzero_ps(); R];
+    let mut acc = [[_mm512_setzero_ps(); R]; P];
     let inputs = |k| {
-        let lo = _mm512_castpd256_pd512(_mm256_castps_pd(_mm256_loadu_ps(xa.add(k * 8))));
-        _mm512_castpd_ps(_mm512_insertf64x4::<1>(lo, _mm256_castps_pd(_mm256_loadu_ps(xb.add(k * 8)))))
+        let mut v = [_mm512_setzero_ps(); P];
+        for p in 0..P {
+            let [a, b] = panels[p];
+            let lo = _mm512_castpd256_pd512(_mm256_castps_pd(_mm256_loadu_ps(a.add(k * 8))));
+            v[p] = _mm512_castpd_ps(_mm512_insertf64x4::<1>(lo, _mm256_castps_pd(_mm256_loadu_ps(b.add(k * 8)))));
+        }
+        v
     };
     let paired = if std::mem::size_of::<W>() == 2 { n_in / 2 * 2 } else { 0 };
     for k in (0..paired).step_by(2) {
         let (a, b) = (inputs(k), inputs(k + 1));
         for r in 0..R {
             let [u, v] = W::pair16(w.add(r * n_in + k));
-            acc[r] = _mm512_fmadd_ps(u, a, acc[r]);
-            acc[r] = _mm512_fmadd_ps(v, b, acc[r]);
+            for p in 0..P {
+                acc[p][r] = _mm512_fmadd_ps(u, a[p], acc[p][r]);
+                acc[p][r] = _mm512_fmadd_ps(v, b[p], acc[p][r]);
+            }
         }
     }
     for k in paired..n_in {
         let xv = inputs(k);
         for r in 0..R {
-            acc[r] = _mm512_fmadd_ps(W::bcast16(w.add(r * n_in + k)), xv, acc[r]);
+            let v = W::bcast16(w.add(r * n_in + k));
+            for p in 0..P {
+                acc[p][r] = _mm512_fmadd_ps(v, xv[p], acc[p][r]);
+            }
         }
     }
+    for p in 0..P {
+        store_x16(acc[p], y, n_out, rb, c0 + 16 * p, (c_valid - 16 * p).min(16));
+    }
+}
+
+/// Keep the variable-width scatter separate from the products so all
+/// 16 accumulators stay in registers over the input columns.
+#[target_feature(enable = "avx512f,avx2,fma")]
+#[inline(never)]
+unsafe fn store_x16<const R: usize>(acc: [__m512; R], y: *mut f32, n_out: usize, rb: usize, c0: usize, c_valid: usize) {
     let mut tmp = [0f32; 16];
     for r in 0..R {
         _mm512_storeu_ps(tmp.as_mut_ptr(), acc[r]);
@@ -1732,7 +1764,7 @@ mod tests {
         for n_in in [1usize, 7, 37, 96, 1056, 2048] {
             let (n_out, rb) = (47usize, 3usize);
             let w: Vec<W> = (0..40 * n_in).map(|_| W::of(unit(seed))).collect();
-            for t in [1usize, 7, 8, 9, 16, 17, 24, 29, 40] {
+            for t in [1usize, 7, 8, 9, 16, 17, 24, 29, 32, 40] {
                 let tiles = t.div_ceil(8);
                 // The padding tokens of the last panel hold values too: they must not reach `y`.
                 let xt: Vec<f32> = (0..tiles * n_in * 8).map(|_| unit(seed) * 2.0).collect();

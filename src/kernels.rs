@@ -392,9 +392,9 @@ pub fn matmul_multi_post(jobs: &mut [(&[u16], usize, &mut [f32])], n_in: usize, 
     // products too. The prompt GEMM sums in a different order.
     let prefill = t > decode_max_tokens();
     #[cfg(target_arch = "x86_64")]
-    if prefill && n_in.is_multiple_of(32) && ((t > 2 * TN && simd::avx512()) || (t >= 24 && simd::avx2())) {
+    if prefill && n_in.is_multiple_of(32) && simd::avx2() && (t > 4 * TN || (t >= 3 * TN && !simd::avx512())) {
         // Keep bf16 packed until there are enough panels to reuse the expanded
-        // weights. AVX-512 reads two columns together and handles up to 16 tokens
+        // weights. AVX-512 reads two columns together and handles up to 32 tokens
         // in a single pass. Longer spans use the blocked GEMM (the same bits).
         let mats: Vec<Bf16Mat> = jobs.iter().map(|(w, n_out, _)| Bf16Mat { w, n_out: *n_out, n_in }).collect();
         let mut qj: Vec<(&Bf16Mat, &mut [f32])> = mats.iter().zip(jobs.iter_mut()).map(|(m, (_, _, y))| (m, &mut **y)).collect();
@@ -1936,7 +1936,7 @@ unsafe fn matmul_block(w: &[u16], n_out: usize, n_in: usize, x: &[f32], xt: Opti
             let mut rr = r0;
             #[cfg(target_arch = "x86_64")]
             if simd::avx512() {
-                // Two panels and 16 rows per step, the same bits.
+                // Two or four panels per step, the same bits.
                 while rr < full {
                     let rows = (full - rr).min(16);
                     simd::gemm_tiles_avx512::<u16>(wp.add(rr * n_in), rows, n_in, xt.as_ptr(), g0, g1, t, y, n_out, rr);
