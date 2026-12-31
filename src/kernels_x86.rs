@@ -926,8 +926,45 @@ pub(super) unsafe fn gemm_short<W: LoadW4, const ADD: bool>(
     crate::kernels::with_cols!(tokens, go);
 }
 
+/// Store a blocked product, transposing its accumulators in 8x8
+/// squares. A power-of-two output stride can send every token to the
+/// same L1 set, so finish one panel of eight tokens at a time.
+///
+/// # Safety
+/// AVX2. `rows` is a multiple of eight. `acc` holds one 16x16 tile per
+/// group of 16 rows and pair of panels (padded on the right and below).
+/// `y` covers `rows` outputs per token at a stride of `n_out` floats.
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn gemm_store(acc: &[f32], rows: usize, t: usize, y: *mut f32, n_out: usize, short: bool) {
+    let np = t.div_ceil(16);
+    debug_assert!(rows.is_multiple_of(8));
+    debug_assert_eq!(acc.len(), rows.div_ceil(16) * np * 256);
+    debug_assert!(!short || t <= 8);
+    for start in (0..t).step_by(8) {
+        let valid = (t - start).min(8);
+        let dst = y.add(start * n_out);
+        for (g, a) in acc.as_chunks::<256>().0.iter().skip(start / 16).step_by(np).enumerate() {
+            let dst = dst.add(16 * g);
+            let count = (rows - 16 * g).min(16);
+            if short && count == 16 {
+                // gemm_short has already accumulated in token order.
+                for c in 0..valid {
+                    std::ptr::copy_nonoverlapping(a.as_ptr().add(16 * c), dst.add(c * n_out), 16);
+                }
+                continue;
+            }
+            for r in (0..count).step_by(8) {
+                let v = transpose8(std::array::from_fn(|i| _mm256_loadu_ps(a.as_ptr().add(16 * (r + i) + start % 16))));
+                for (c, &out) in v.iter().take(valid).enumerate() {
+                    _mm256_storeu_ps(dst.add(c * n_out + r), out);
+                }
+            }
+        }
+    }
+}
+
 /// Add a column block of dequantized weights to each token panel's
-/// partial sums. Four panels of eight tokens share each weight load.
+/// partial sums. Up to six panels of eight tokens share each weight load.
 /// The last one or two panels use the 16-token kernel, repeating
 /// the last panel if needed. Only valid tokens are stored by the caller.
 ///
@@ -938,21 +975,32 @@ pub(super) unsafe fn gemm_short<W: LoadW4, const ADD: bool>(
 /// `acc` holds a 16-by-16 tile for each pair of panels, rounded up.
 pub unsafe fn gemm_acc_avx512(w: *const f32, rows: usize, kn: usize, xt: *const f32, stride: usize, tiles: usize, acc: *mut f32) {
     debug_assert!(matches!(rows, 8 | 16));
-    let full = tiles / 4 * 4;
-    for t in (0..full).step_by(4) {
-        let x = xt.add(t * stride);
-        for r in (0..rows).step_by(8) {
-            gemm_acc::<8, 2, false>(w.add(r * kn), kn, x, stride, acc.add(t / 2 * 256 + 16 * r));
-        }
-    }
-    if tiles - full == 3 {
-        // Repeat the third panel in the unused half of the second
-        // vector. All three panels can then share each weight load.
+    // Six panels use 24 accumulators and share eight broadcasts
+    // per column. Leave seven or eight panels to two smaller calls
+    // instead of finishing with a single pair of panels.
+    let mut full = 0;
+    while tiles - full >= 3 {
+        let count = match tiles - full {
+            3 => 3,
+            4 | 7 | 8 => 4,
+            5 => 5,
+            _ => 6,
+        };
         let x = xt.add(full * stride);
         for r in (0..rows).step_by(8) {
-            gemm_acc::<8, 2, true>(w.add(r * kn), kn, x, stride, acc.add(full / 2 * 256 + 16 * r));
+            let w = w.add(r * kn);
+            let a = acc.add(full / 2 * 256 + 16 * r);
+            // An odd final panel is repeated in the unused lanes.
+            match count {
+                3 => gemm_acc::<8, 2, true>(w, kn, x, stride, a),
+                4 => gemm_acc::<8, 2, false>(w, kn, x, stride, a),
+                5 => gemm_acc::<8, 3, true>(w, kn, x, stride, a),
+                _ => gemm_acc::<8, 3, false>(w, kn, x, stride, a),
+            }
         }
-    } else if full < tiles {
+        full += count;
+    }
+    if full < tiles {
         let x = xt.add(full * stride);
         let pitch = if full + 1 < tiles { stride } else { 0 };
         let a = acc.add(full / 2 * 256);

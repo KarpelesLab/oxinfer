@@ -4218,21 +4218,7 @@ unsafe fn gemm_blocked<M: QMat>(m: &M, xt: &[f32], t: usize, kb: usize, r0: usiz
             }
             k0 += kn;
         }
-        for p in 0..np {
-            for c in 0..(t - 16 * p).min(16) {
-                let yc = y.add((16 * p + c) * n_out + r0);
-                for (i, a) in acc.as_chunks::<256>().0.iter().skip(p).step_by(np).enumerate() {
-                    let rows = (full - r0 - 16 * i).min(16);
-                    if short && rows == 16 {
-                        std::ptr::copy_nonoverlapping(a.as_ptr().add(16 * c), yc.add(16 * i), 16);
-                    } else {
-                        for r in 0..rows {
-                            *yc.add(16 * i + r) = a[16 * r + c];
-                        }
-                    }
-                }
-            }
-        }
+        simd::gemm_store(acc, full - r0, t, y.add(r0), n_out, short);
         full
     })
 }
@@ -5199,6 +5185,9 @@ mod tests {
                 (48, 512, 16),
                 (55, 256, 3),
                 (71, 512, 0),
+                (83, 512, 8),
+                (96, 512, 0),
+                (127, 256, 3),
                 (40, 4096, 3),
             ] {
                 let x: Vec<f32> = (0..t * n_in).map(|_| lcg(&mut s)).collect();
