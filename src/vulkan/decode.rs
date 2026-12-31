@@ -114,6 +114,7 @@ pub(super) struct Plan<'a> {
     x: u32,
     hidden: u32,
     n_input: usize,
+    input2: Option<(u32, usize)>,
     n_hidden: usize,
     logits: Option<(u32, usize)>,
     rope: u32,
@@ -230,24 +231,33 @@ impl Builder<'_> {
                 eps,
                 add,
             } => {
-                if rows != 1 {
+                if rows == 0 || rows > 1 && (x_stride < n || out_stride < n) {
                     return None;
                 }
+                let width = |stride: usize| (rows - 1).checked_mul(stride)?.checked_add(n);
                 let weights = w.as_deref();
+                let weight_stride = match weights {
+                    Some(w) if w.len() != n => {
+                        (w.len() == n.checked_mul(rows)?).then_some(())?;
+                        n
+                    }
+                    _ => 0,
+                };
                 let p = Params {
-                    x: self.view(x, n)?,
-                    y: self.view(out, n)?,
+                    x: self.view(x, width(x_stride)?)?,
+                    y: self.view(out, width(out_stride)?)?,
                     n: n as u32,
                     eps,
                     pre,
                     scale: 1.,
                     flags: u32::from(weights.is_some()) + 2 * u32::from(add),
-                    w: if let Some(w) = weights { self.add(n, Some(w))? } else { 0 },
+                    w: if let Some(w) = weights { self.add(w.len(), Some(w))? } else { 0 },
+                    v_off: weight_stride as u32,
                     stride: x_stride as u32,
                     k_off: out_stride as u32,
                     ..Default::default()
                 };
-                self.compute(p, None, 1)
+                self.compute(p, None, rows)
             }
             Op::AddNorm {
                 x,
@@ -341,7 +351,16 @@ impl Builder<'_> {
                 v_from_k,
             } => {
                 let l = self.layers.get_mut(kv)?;
-                if (l.nkv, l.hd) != (nkv, hd) || l.written || nh == 0 || nh > 65536 || q_stride < hd || half_rot > hd / 2 {
+                // Gemma 4 layers can consume an earlier layer's keys and values.
+                // Such a layer has only query heads in the rotary projection.
+                if l.hd != hd
+                    || (nkv == 0 && !l.written)
+                    || (nkv > 0 && (l.written || l.nkv != nkv))
+                    || nh == 0
+                    || nh > 65536
+                    || q_stride < hd
+                    || half_rot > hd / 2
+                {
                     return None;
                 }
                 l.written = true;
@@ -349,9 +368,12 @@ impl Builder<'_> {
                 if half != half_rot {
                     return None;
                 }
-                let mut width = (nh - 1).checked_mul(q_stride)?.checked_add(hd)?.max(k_off.checked_add(nkv * hd)?);
-                if !v_from_k {
-                    width = width.max(v_off.checked_add(nkv * hd)?);
+                let mut width = (nh - 1).checked_mul(q_stride)?.checked_add(hd)?;
+                if nkv > 0 {
+                    width = width.max(k_off.checked_add(nkv * hd)?);
+                    if !v_from_k {
+                        width = width.max(v_off.checked_add(nkv * hd)?);
+                    }
                 }
                 let x = self.view(qkv, width)?;
                 let y = self.view(q_out, nh * hd)?;
@@ -429,8 +451,6 @@ impl<'a> Plan<'a> {
     pub(super) fn new(be: &'a VulkanBackend, g: &Graph) -> Option<Self> {
         if g.card
             || g.gate.is_some()
-            || g.input2.is_some()
-            || g.embed2.is_some()
             || g.params.is_some()
             || g.capture.is_some()
             || !g.states.is_empty()
@@ -466,6 +486,10 @@ impl<'a> Plan<'a> {
         }
         let n_input = if g.n_input == 0 { g.n_hidden } else { g.n_input };
         let x = b.view(g.input, n_input)?;
+        let input2 = match g.input2 {
+            Some((v, n)) => Some((b.view(v, n)?, n)),
+            None => None,
+        };
         let hidden = b.view(g.hidden, g.n_hidden)?;
         let logits = match g.logits {
             Some((v, n)) => Some((b.view(v, n)?, n)),
@@ -525,6 +549,7 @@ impl<'a> Plan<'a> {
             x,
             hidden,
             n_input,
+            input2,
             n_hidden: g.n_hidden,
             logits,
             rope,
@@ -665,7 +690,7 @@ impl DecodePlan for Plan<'_> {
             || s.pos >= u32::MAX as usize
             || (s.pos + 1).div_ceil(32) > be.max_groups[0] as usize
             || !s.states.is_empty()
-            || !s.x2.is_empty()
+            || s.x2.len() != self.input2.map_or(0, |(_, n)| n)
             || s.params.is_some()
             || s.capture.is_some()
             || s.rope_cs.len() != self.rope_len
@@ -686,7 +711,7 @@ impl DecodePlan for Plan<'_> {
         let Some(session) = self.session(slot, s.pos + 1) else {
             return false;
         };
-        let mut nx = self.n_input + self.rope_len;
+        let mut nx = self.n_input + s.x2.len() + self.rope_len;
         let mut ny = self.n_hidden + s.logits.as_ref().map_or(0, |v| v.len());
         let first = |kept: usize| s.pos.min(session.len).min(kept);
         for (cache, l) in s.kv.iter().zip(&self.layers) {
@@ -725,6 +750,9 @@ impl DecodePlan for Plan<'_> {
             sent += v.len();
         };
         send(arena, self.x as usize, s.x);
+        if let Some((at, _)) = self.input2 {
+            send(arena, at as usize, s.x2);
+        }
         send(arena, self.rope as usize, s.rope_cs);
         for ((cache, l), dev) in s.kv.iter().zip(&self.layers).zip(&session.layers) {
             let from = first(cache.kept) * l.width();
@@ -843,6 +871,38 @@ mod tests {
                 gate: None,
                 block: None,
             });
+            // A later Gemma layer produces queries only and reads the same cache.
+            g.ops.push(Op::QkRope {
+                qkv: g.input,
+                q_out: q,
+                kv: 0,
+                nh: 2,
+                nkv: 0,
+                hd: 2,
+                half_rot: 1,
+                q_stride: 2,
+                k_off: 4,
+                v_off: 6,
+                interleaved: false,
+                q_norm: None,
+                k_norm: None,
+                eps: 1e-5,
+                rope: 0,
+                v_norm: false,
+                v_from_k: false,
+            });
+            g.ops.push(Op::Attend {
+                q,
+                out: g.hidden,
+                kv: 0,
+                nh: 2,
+                nkv: 1,
+                hd: 2,
+                scale: 1.,
+                window: Some(71),
+                gate: None,
+                block: None,
+            });
             g.head_from = g.ops.len();
             let plan = Plan::new(&be, &g).unwrap();
             let mut slot = Slot(None);
@@ -904,6 +964,65 @@ mod tests {
             assert_eq!(slot.bytes(), 0);
             step(&mut cache, &mut slot, false, 4.);
             g.bufs[0] = 7;
+            assert!(Plan::new(&be, &g).is_none());
+        }
+    }
+
+    #[test]
+    fn layer_embeddings_with_strided_row_norm_and_second_input() {
+        for be in backends() {
+            let mut g = Graph::new();
+            g.n_hidden = 4;
+            g.n_input = 5;
+            g.input = g.buf(5);
+            let emb = g.buf(4);
+            g.input2 = Some((emb, 4));
+            g.hidden = g.buf(4);
+            g.ops.push(Op::Norm {
+                x: g.input,
+                out: g.hidden,
+                w: Some(vec![1., 2., 3., 4.].into()),
+                pre: 0.5,
+                n: 2,
+                rows: 2,
+                x_stride: 3,
+                out_stride: 2,
+                eps: 0.,
+                add: false,
+            });
+            g.ops.push(Op::Ew {
+                a: g.hidden,
+                b: Some(emb),
+                out: g.hidden,
+                n: 4,
+                kind: Ew::Combine { sa: 1., sb: 2., s: 0.5 },
+            });
+            g.head_from = g.ops.len();
+            let plan = Plan::new(&be, &g).unwrap();
+            let mut slot = Slot(None);
+            let mut out = [0.; 4];
+            assert!(plan.step(
+                &mut slot,
+                Step {
+                    pos: 0,
+                    t: 1,
+                    x: &[2., 2., 99., -4., 4.],
+                    x2: &[1., 2., 3., 4.],
+                    rope_cs: &[],
+                    kv: &mut [],
+                    states: &mut [],
+                    hidden: &mut out,
+                    logits: None,
+                    params: None,
+                    capture: None,
+                    scratch: false,
+                    states_kept: false
+                }
+            ));
+            for (got, want) in out.into_iter().zip([1.5, 3., 1.5, 6.]) {
+                assert!((got - want).abs() < 1e-6);
+            }
+            g.bufs[0] = 4;
             assert!(Plan::new(&be, &g).is_none());
         }
     }

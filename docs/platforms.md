@@ -2729,7 +2729,7 @@ memory first within a type); `OXINFER_VULKAN_DEVICE=N` picks the device listed a
   Time individual shapes with `T=1,4,64 membench gpu 4096 4096 --device vulkan`.
 - **Whole decode steps (opt in).** Try
   `OXINFER_VULKAN_PLAN=1 oxinfer --device vulkan --model Qwen/Qwen3-0.6B --profile`.
-  With resident dense Qwen3, Llama 3 and Gemma 3 models, a single submission can run
+  With resident dense Qwen3, Llama 3, Gemma 3 and Gemma 4 E2B models, a single submission can run
   the projections, normalization, rotary positions, attention, gated MLP and logits
   for one token. The host samples the token. Look for a nonzero `whole steps` count
   in the profile. Use `OXINFER_GPU_CHECK=1 OXINFER_GPU_CHECK_TRACE=1` to compare with
