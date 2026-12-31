@@ -4,7 +4,7 @@ use super::detector::Predictions;
 use super::ops::{Activation, Attention, Mlp, Weights, dim, sigmoid};
 use super::vision::Vision;
 use crate::kernels::{add_inplace, for_chunks};
-use crate::sd::ops::{Conv, GroupNorm, LayerNorm, matmul_f32};
+use crate::sd::ops::{Conv, GroupNorm, LayerNorm, matmul_f32, par_chunks};
 use anyhow::{Result, ensure};
 use serde_json::Value;
 
@@ -87,13 +87,55 @@ impl Masks {
     }
 }
 
-pub(super) fn resize(logits: &[f32], side: usize, width: usize, height: usize, threshold: f32) -> Vec<u8> {
-    // Interpolate probabilities, then threshold at the original image size.
-    let probabilities: Vec<_> = logits.iter().copied().map(sigmoid).collect();
-    crate::omnigen2::resize_bilinear(&probabilities, side, side, 1, width, height)
-        .into_iter()
-        .map(|p| if p > threshold { 255 } else { 0 })
-        .collect()
+/// Output pixel centers in the mask grid, shared across all instances.
+/// Interpolate probabilities and threshold straight into the byte mask,
+/// avoiding a full-resolution float image for each instance.
+pub(super) struct Resizer {
+    side: usize,
+    x: Vec<(usize, usize, f32)>,
+    y: Vec<(usize, usize, f32)>,
+}
+
+impl Resizer {
+    pub fn new(side: usize, width: usize, height: usize) -> Self {
+        let axis = |len: usize| {
+            let scale = side as f32 / len as f32;
+            (0..len)
+                .map(|i| {
+                    let coordinate = ((i as f32 + 0.5) * scale - 0.5).max(0.0);
+                    let left = (coordinate as usize).min(side - 1);
+                    (left, (left + 1).min(side - 1), coordinate - left as f32)
+                })
+                .collect()
+        };
+        Self {
+            side,
+            x: axis(width),
+            y: axis(height),
+        }
+    }
+
+    pub fn apply(&self, logits: &[f32], threshold: f32) -> Vec<u8> {
+        let mut probabilities = logits.to_vec();
+        for_chunks(&mut probabilities, 4096, logits.len() >= 8192, |_, chunk| {
+            chunk.iter_mut().for_each(|v| *v = sigmoid(*v));
+        });
+        let width = self.x.len();
+        let mut mask = vec![0; width * self.y.len()];
+        let rows = (4096 / width).max(1);
+        par_chunks(&mut mask, rows * width, &|i, chunk| {
+            for (row, &(a, b, fy)) in chunk.chunks_exact_mut(width).zip(&self.y[i * rows..]) {
+                let top = &probabilities[a * self.side..][..self.side];
+                let bot = &probabilities[b * self.side..][..self.side];
+                for (out, &(l, r, fx)) in row.iter_mut().zip(&self.x) {
+                    let u = top[l] * (1.0 - fx) + top[r] * fx;
+                    let v = bot[l] * (1.0 - fx) + bot[r] * fx;
+                    *out = if u * (1.0 - fy) + v * fy > threshold { 255 } else { 0 };
+                }
+            }
+        });
+        mask
+    }
 }
 
 #[cfg(test)]
@@ -104,7 +146,19 @@ mod tests {
     fn mask_resizes_probabilities_before_thresholding() {
         // sigmoid(-2) and sigmoid(10) average to about 0.56.
         let logits = [-2.0, 10.0, -2.0, 10.0];
-        assert_eq!(resize(&logits, 2, 3, 1, 0.6), [0, 0, 255]);
-        assert_eq!(resize(&[0.0], 1, 2, 2, 0.5), [0; 4]);
+        assert_eq!(Resizer::new(2, 3, 1).apply(&logits, 0.6), [0, 0, 255]);
+        assert_eq!(Resizer::new(1, 2, 2).apply(&[0.0], 0.5), [0; 4]);
+    }
+
+    #[test]
+    fn fused_mask_matches_bilinear_float_output() {
+        let side = 96;
+        let logits: Vec<_> = (0..side * side).map(|i| ((i % 113) as f32 - 53.0) / 9.0).collect();
+        let probabilities: Vec<_> = logits.iter().copied().map(sigmoid).collect();
+        for (w, h) in [(1, 1), (7, 3), (257, 83), (160, 113)] {
+            let reference = crate::omnigen2::resize_bilinear(&probabilities, side, side, 1, w, h);
+            let expected: Vec<_> = reference.into_iter().map(|p| if p > 0.4 { 255 } else { 0 }).collect();
+            assert_eq!(Resizer::new(side, w, h).apply(&logits, 0.4), expected);
+        }
     }
 }

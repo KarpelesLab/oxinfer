@@ -194,7 +194,7 @@ const LOAD_CHUNK: usize = 1 << 18;
 /// `f(i, chunk)` over the consecutive chunks of `size` values of `out` (chunk `i` from `i size`
 /// on), on the thread pool when there are several (loading: format conversions of large
 /// tensors).
-fn par_chunks<T: Send>(out: &mut [T], size: usize, f: &(dyn Fn(usize, &mut [T]) + Sync)) {
+pub(crate) fn par_chunks<T: Send>(out: &mut [T], size: usize, f: &(dyn Fn(usize, &mut [T]) + Sync)) {
     struct P<T>(*mut T);
     // SAFETY: the chunks handed out are disjoint and `out` outlives the call.
     unsafe impl<T> Sync for P<T> {}

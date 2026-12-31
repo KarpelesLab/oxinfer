@@ -147,13 +147,14 @@ impl Sam3 {
             }
             let logits = self.masks.forward(&self.vision, &backbone, &text, &pred, &selected, &mut tick)?;
             let side = self.vision.grid * 4;
+            let resizer = mask::Resizer::new(side, width, height);
             let mut result = Vec::with_capacity(selected.len());
             for ((i, score), mask) in selected.into_iter().zip(logits.chunks_exact(side * side)) {
                 let [x0, y0, x1, y1] = pred.boxes[i];
                 result.push(Instance {
                     score,
                     bbox: [x0 * width as f32, y0 * height as f32, x1 * width as f32, y1 * height as f32],
-                    mask: mask::resize(mask, side, width, height, options.mask_threshold),
+                    mask: resizer.apply(mask, options.mask_threshold),
                 });
             }
             Ok(result)
