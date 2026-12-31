@@ -89,6 +89,32 @@ identified a red circle as 「赤い円」 with the projector and draft enabled.
 For Unbound, the check covered the configuration, index and tensor headers of all
 12 shards. For IQ2_M and Q4_K_M it covered the GGUF headers.
 
+## CHiPS Abliterated V2
+
+[Kujirachan’s CHiPS edition](https://huggingface.co/Kujirachan/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-V2-GGUF)
+contains individual GGUFs for text chat, reasoning and tool calls. Search for
+`CHiPS` in the web UI or pass `{"query":"CHiPS"}` to `oxinfer_catalog` over MCP.
+Each selection downloads one model file. The repository has no vision projector
+or DFlash drafter.
+
+| Catalog suffix | Download | Weights |
+|---|---:|---|
+| `:UD-Q4_K_XL` | 15.69 GB | Q4_K matrices |
+| `:UD-IQ2_XXS` | 10.74 GB | Mixed IQ and K blocks, smallest file |
+| `:Q8_0` | 29.61 GB | Eight-bit matrices |
+
+```sh
+repo=Kujirachan/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-V2-GGUF
+oxinfer --model "$repo:UD-Q4_K_XL" -p "What causes tides?"
+oxinfer serve --model "chips=$repo:UD-IQ2_XXS"
+```
+
+The publisher updated the weights on December 29, 2026 and calls them V3.
+The V2 repository ID, filenames and file sizes stayed the same. If you cached
+a file earlier, compare its `sha256sum` with the
+[updated checksums](https://huggingface.co/Kujirachan/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-V2-GGUF/blob/9c0bbd09f5a4d2d5baca2af7220283a78ba0f01f/SHA256SUMS.txt)
+before relying on the revision.
+
 ## The model
 
 The decoder (`glimmer.rs`) is Gemma 3's layer with a few changes, and runs as a variant of the

@@ -754,6 +754,23 @@ pub const CATALOG: &[Model] = &[
         .fixed(Format::GgufQ4K, "GGUF Q4_K_M")
         .speed(16.16, 52)
         .note("日本語向けの4ビット版。Japanese-focused GGUF of Unbound. Images use the 3.85 GB BF16 projector. The Q4_K_M drafter is a separate file."),
+    // Kujirachan retained the V2 ID for the V3 update. Each file stands alone.
+    // Read volume excludes the GGUF header and token embedding.
+    Model::new("Kujirachan/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-V2-GGUF:UD-Q4_K_XL", Kind::Chat, 30.0, 15.69, AGENT)
+        .family("Muse-Glimmer-1.5-30B")
+        .fixed(Format::GgufQ4K, "GGUF UD-Q4_K_XL")
+        .speed(14.92, 52)
+        .note("CHiPS Abliterated V2 (December 29 V3 update). Q4_K throughout. Text only. No projector or drafter in this repository."),
+    Model::new("Kujirachan/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-V2-GGUF:UD-IQ2_XXS", Kind::Chat, 30.0, 10.74, AGENT)
+        .family("Muse-Glimmer-1.5-30B")
+        .fixed(Format::GgufLow, "GGUF UD-IQ2_XXS")
+        .speed(10.15, 52)
+        .note("CHiPS Abliterated V2 (December 29 V3 update). Smallest file, with a mix of IQ, Q3_K and Q4_K blocks. Text only. No projector or drafter in this repository."),
+    Model::new("Kujirachan/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-V2-GGUF:Q8_0", Kind::Chat, 30.0, 29.61, AGENT)
+        .family("Muse-Glimmer-1.5-30B")
+        .fixed(Format::GgufQ8, "GGUF Q8_0")
+        .speed(28.17, 52)
+        .note("CHiPS Abliterated V2 (December 29 V3 update). Eight-bit weights. Text only. No projector or drafter in this repository."),
     // AtomicChat's Uncensored GGUFs of the bf16 release (llama.cpp's conversion, a rank-1
     // refusal-direction edit merged at strength 1.1 into the 105 writers of the residual stream):
     // 20 quants from 7.2 to 29.6 GB, ggml-org's DFlash-2 drafters, a BF16 / F16 projector.
@@ -2480,6 +2497,7 @@ pub fn family_id(m: &Model) -> String {
 pub fn derivative(m: &Model) -> Option<&'static str> {
     let lower = m.repo.to_ascii_lowercase();
     [
+        ("-chips-abliterated-v2", "CHiPS Abliterated V2"),
         ("-enpitsu-ja-uncensored", "Enpitsu JA (日本語, Uncensored)"),
         ("-30b-unbound", "Unbound"),
         ("uncensored", "Uncensored"),
@@ -3921,6 +3939,15 @@ mod tests {
         assert_eq!(unbound["derivative"], "Unbound");
         assert_eq!(unbound["family_pick"], false);
         assert_eq!(unbound["variants"].as_array().unwrap().len(), 3);
+        for quant in ["UD-Q4_K_XL", "UD-IQ2_XXS", "Q8_0"] {
+            let edition = get(&format!("Kujirachan/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-V2-GGUF:{quant}"));
+            assert_eq!(edition["family"], unbound["family"]);
+            assert_eq!(edition["family_pick"], false);
+            assert_eq!(edition["derivative"], "CHiPS Abliterated V2");
+            assert_eq!(edition["capabilities"], serde_json::json!(["text", "thinking", "tools"]));
+            assert_eq!(edition["variants"].as_array().unwrap().len(), 1);
+            assert_eq!(edition["packaging"], format!("GGUF {quant}"));
+        }
         for quant in ["IQ3_S", "IQ2_M", "Q4_K_M"] {
             let edition = get(&format!("yasono-enpitsu/Muse-Glimmer-1.5-30B-Enpitsu-JA-Uncensored:{quant}"));
             assert_eq!(edition["family_pick"], false);

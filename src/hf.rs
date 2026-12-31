@@ -3167,6 +3167,39 @@ mod tests {
     }
 
     #[test]
+    fn chips_gguf_selects_one_file_per_quant() {
+        let repo = "Kujirachan/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-V2-GGUF";
+        let quants = [
+            "BF16",
+            "NVFP4",
+            "Q8_0",
+            "UD-IQ2_M",
+            "UD-IQ2_XS",
+            "UD-IQ2_XXS",
+            "UD-IQ3_M",
+            "UD-IQ3_XXS",
+            "UD-IQ4_XS",
+            "UD-Q2_K_XL",
+            "UD-Q3_K_XL",
+            "UD-Q4_K_XL",
+            "UD-Q5_K_L",
+            "UD-Q5_K_M",
+            "UD-Q5_K_XL",
+            "UD-Q6_K_XL",
+        ];
+        let names = quants.map(|q| format!("Muse-Glimmer-1.5-30B-CHiPS-Abliterated-V2-{q}.gguf"));
+        let list = listing_of(&names.each_ref().map(String::as_str));
+        let dir = crate::testdir::TestDir::new("hf-chips");
+        for (q, name) in quants.into_iter().zip(names) {
+            let (selected, parts) = gguf_parts(repo, q, &list, None).unwrap();
+            assert_eq!(selected, name);
+            assert_eq!(parts, [name]);
+            assert!(gguf_mmproj(&list, &selected, &[], &crate::pixtral::Mmproj::Auto).is_none());
+            assert!(gguf_draft(repo, &list, &dir, &selected, crate::dspark::Fetch::Any).is_none());
+        }
+    }
+
+    #[test]
     fn enpitsu_ja_models_and_sidecars() {
         let repo = "yasono-enpitsu/Muse-Glimmer-1.5-30B-Enpitsu-JA-Uncensored";
         let prefix = repo.split_once('/').unwrap().1;
