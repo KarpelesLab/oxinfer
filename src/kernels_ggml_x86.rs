@@ -609,21 +609,9 @@ pub(super) unsafe fn rows<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32,
         match m.kind {
             // (Any column group: the weights unpacked once for all of its tokens.)
             Q2_K => return with_inputs::<TC>(m.kind, x, |packed| rows_q2::<TC>(m, x, y, ys, r0, r1, packed)),
-            Q3_K => {
-                return with_inputs::<TC>(m.kind, x, |packed| {
-                    rows_scaled::<TC, 110, 4>(m, x, y, ys, r0..r1, packed, |b| q3_block(b, TC > 1))
-                });
-            }
-            Q6_K => {
-                return with_inputs::<TC>(m.kind, x, |packed| {
-                    rows_scaled::<TC, 210, 32>(m, x, y, ys, r0..r1, packed, |b| q6_block(b, TC > 1))
-                });
-            }
-            IQ4_XS => {
-                return with_inputs::<TC>(m.kind, x, |packed| {
-                    rows_scaled::<TC, 136, 128>(m, x, y, ys, r0..r1, packed, |b| iq4xs_block::<TC>(b))
-                });
-            }
+            Q3_K => return with_inputs::<TC>(m.kind, x, |packed| rows_scaled::<TC, 110, 4>(m, x, y, ys, r0..r1, packed)),
+            Q6_K => return with_inputs::<TC>(m.kind, x, |packed| rows_scaled::<TC, 210, 32>(m, x, y, ys, r0..r1, packed)),
+            IQ4_XS => return with_inputs::<TC>(m.kind, x, |packed| rows_scaled::<TC, 136, 128>(m, x, y, ys, r0..r1, packed)),
             NVFP4 => return with_inputs::<TC>(m.kind, x, |packed| rows_nvfp4::<TC>(m, x, y, ys, r0, r1, packed)),
             Q8_0 => return with_inputs::<TC>(m.kind, x, |packed| rows_symmetric::<TC, false>(m, x, y, ys, r0, r1, packed)),
             MXFP4 => return with_inputs::<TC>(m.kind, x, |packed| rows_symmetric::<TC, true>(m, x, y, ys, r0, r1, packed)),
@@ -1173,7 +1161,7 @@ fn b32_kind(kind: GgmlType) -> bool {
 }
 
 /// How many tokens share a VNNI weight decode in one group.
-/// The grids, Q2_K and [`rows_b32`] switch to [`rows_lanes`] after
+/// Q2_K and [`rows_b32`] switch to [`rows_lanes`] after
 /// seven tokens. The other kernels are faster through all eight
 /// columns. Set `OXINFER_COLS` to compare the two paths.
 pub(super) fn wide_cols(m: &GgufMatrix, t: usize) -> bool {
@@ -1187,7 +1175,7 @@ pub(super) fn wide_cols(m: &GgufMatrix, t: usize) -> bool {
     static MAX: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let max = *MAX.get_or_init(|| std::env::var("OXINFER_COLS").ok().and_then(|v| v.parse().ok()));
     let grid = (matches!(kind, IQ3_XXS | IQ3_S) && iq3_on()) || (grid_k(kind).is_some() && grid_on());
-    let columns = if grid || kind == Q2_K || b32_kind(kind) {
+    let columns = if kind == Q2_K || b32_kind(kind) {
         7
     } else {
         crate::kernels::COLS_MAX
@@ -1610,9 +1598,7 @@ unsafe fn iq4xs_block<const TC: usize>(b: &[u8; 136]) -> ([__m512i; 4], __m512) 
 
     let table = _mm_xor_si128(_mm_loadu_si128(KVALUES_IQ4NL.as_ptr().cast()), _mm_set1_epi8(-128));
     let lut = _mm512_broadcast_i32x4(table);
-    // At five and six columns the unpack-then-transpose variant
-    // is about 15% faster on Zen 5 for widths 512 through 5120.
-    if TC > 1 && !matches!(TC, 5 | 6) {
+    if TC > 1 {
         // Each word supplies the same four positions to adjacent
         // groups of 16, low nibbles first and high nibbles second.
         let base = _mm512_setr_epi32(0, 0, 4, 4, 8, 8, 12, 12, 16, 16, 20, 20, 24, 24, 28, 28);
@@ -1659,6 +1645,32 @@ unsafe fn q6_block(b: &[u8; 210], columns: bool) -> ([__m512i; 4], __m512) {
     (if columns { transpose_words(w) } else { w }, s)
 }
 
+/// Convert the activation's -32 times each integer group sum to
+/// the correction for weights stored with a positive bias.
+#[inline(always)]
+unsafe fn dot_bias<const BIAS: usize>(sum: __m512i) -> __m512i {
+    match BIAS {
+        4 => _mm512_srai_epi32::<3>(sum),
+        32 => sum,
+        64 => _mm512_slli_epi32::<1>(sum),
+        128 => _mm512_slli_epi32::<2>(sum),
+        _ => unreachable!(),
+    }
+}
+
+/// Keep both unpack operations inside the VNNI loop. A closure
+/// passed from the AVX2 caller may compile without AVX-512 and
+/// exchange all the vectors through memory twice per block.
+#[inline(always)]
+unsafe fn scaled_block<const TC: usize, const B: usize>(b: &[u8; B]) -> ([__m512i; 4], __m512) {
+    match B {
+        110 => q3_block(b.as_slice().try_into().unwrap(), TC > 1),
+        210 => q6_block(b.as_slice().try_into().unwrap(), TC > 1),
+        136 => iq4xs_block::<TC>(b.as_slice().try_into().unwrap()),
+        _ => unreachable!(),
+    }
+}
+
 /// One scale per 16 weights, no offsets. Convert the activations'
 /// precomputed -32 times each group sum into the correction for BIAS.
 /// The floating-point products and additions follow `dot_row`'s order.
@@ -1674,47 +1686,52 @@ unsafe fn rows_scaled<const TC: usize, const B: usize, const BIAS: usize>(
     ys: usize,
     rows: std::ops::Range<usize>,
     packed: &[[__m512i; 4]],
-    unpack: impl Fn(&[u8; B]) -> ([__m512i; 4], __m512),
 ) {
     debug_assert_eq!(m.kind.type_size(), B);
     let n = m.n_in;
-    // (Every row leaves them empty: set up once.)
-    let mut folds = [Folds::new(); TC];
     let ahead = stream_ahead(m);
     let r1 = rows.end;
+    if TC >= 2 {
+        // Pair rows only for multi-token passes. Keep prefetching every
+        // line of both streams, including Q6_K's 210-byte blocks.
+        let mut r = rows.start;
+        while r < r1 {
+            let rr = (r1 - r).min(2);
+            let future = (r + ahead < r1).then(|| m.row(r + ahead).as_ptr());
+            let future_b = (r + ahead + 1 < r1).then(|| m.row(r + ahead + 1).as_ptr());
+            let mut accv = [_mm256_setzero_ps(); 2];
+            let a = m.row(r).as_chunks::<B>().0;
+            let b = m.row(r + rr - 1).as_chunks::<B>().0;
+            for (sb, (a, b)) in a.iter().zip(b).enumerate() {
+                prefetch_step(future, sb, B);
+                prefetch_step(future_b, sb, B);
+                let (wa, sa) = scaled_block::<TC, B>(a);
+                let (wb, scale_b) = scaled_block::<TC, B>(b);
+                pair_products::<TC, BIAS>(x, packed, n, sb, [wa, wb], [sa, scale_b], &mut accv);
+            }
+            store_pair::<TC>(accv, y, ys, r, rr);
+            r += rr;
+        }
+        return;
+    }
+    // One token streams a single row at a time. Each row flushes
+    // the last partial sum before moving to the next row.
+    let mut fold = Folds::new();
     for r in rows {
         let future = (r + ahead < r1).then(|| m.row(r + ahead).as_ptr());
-        let mut acc = [0f32; TC];
-        // Four tokens or more: their sums side by side ([`add_groups_by_column`]).
-        let mut accv = _mm256_setzero_ps();
-        let mut tv = [_mm512_setzero_ps(); TC];
-        let nsb = n / QK_K;
+        let mut acc = 0f32;
         for (sb, b) in m.row(r).as_chunks::<B>().0.iter().enumerate() {
             prefetch_step(future, sb, B);
-            let (w, s) = unpack(b);
-            for (c, a) in acc.iter_mut().enumerate() {
-                let at = c * n + sb * QK_K;
-                let off = _mm512_loadu_si512(x.n32h.add(at / 16).cast());
-                let bias = match BIAS {
-                    4 => _mm512_srai_epi32::<3>(off),
-                    32 => off,
-                    128 => _mm512_slli_epi32::<2>(off),
-                    _ => unreachable!(),
-                };
-                let sum = group_dot::<TC>(w, x, packed, at, bias);
-                let xs = per16(_mm256_loadu_ps(x.s.add(at / 32)));
-                let p = _mm512_mul_ps(_mm512_mul_ps(s, xs), _mm512_cvtepi32_ps(sum));
-                if TC >= 4 {
-                    tv[c] = p;
-                    continue;
-                }
-                folds[c].push(p, a, sb + 1 == nsb);
-            }
-            if TC >= 4 {
-                add_groups_by_column(&tv, &mut accv);
-            }
+            let (w, s) = scaled_block::<TC, B>(b);
+            let at = sb * QK_K;
+            let off = _mm512_loadu_si512(x.n32h.add(at / 16).cast());
+            let bias = dot_bias::<BIAS>(off);
+            let sum = group_dot::<1>(w, x, packed, at, bias);
+            let xs = per16(_mm256_loadu_ps(x.s.add(at / 32)));
+            let p = _mm512_mul_ps(_mm512_mul_ps(s, xs), _mm512_cvtepi32_ps(sum));
+            fold.push(p, &mut acc, sb + 1 == n / QK_K);
         }
-        store_cols::<TC>(&acc, accv, y, ys, r);
+        *y.add(r) = acc;
     }
 }
 
@@ -1882,7 +1899,7 @@ const PF_ROWS: usize = 4;
 /// the integer offset and the packed bytes. An odd final row already
 /// has two copies of its weights, and only the first sum is stored.
 #[inline(always)]
-unsafe fn grid_products<const TC: usize, const DOUBLE: bool>(
+unsafe fn pair_products<const TC: usize, const BIAS: usize>(
     x: &Act,
     packed: &[[__m512i; 4]],
     n: usize,
@@ -1895,7 +1912,7 @@ unsafe fn grid_products<const TC: usize, const DOUBLE: bool>(
     for c in 0..TC {
         let at = c * n + sb * QK_K;
         let bias = _mm512_loadu_si512(x.n32h.add(at / 16).cast());
-        let bias = if DOUBLE { _mm512_slli_epi32::<1>(bias) } else { bias };
+        let bias = dot_bias::<BIAS>(bias);
         let xs = per16(_mm256_loadu_ps(x.s.add(at / 32)));
         // SAFETY: with_inputs packs every block of these formats.
         let q = packed.get_unchecked(at / QK_K);
@@ -1917,17 +1934,11 @@ unsafe fn grid_products<const TC: usize, const DOUBLE: bool>(
     }
 }
 
-/// Store only the live rows of a grid pair. For two through four
+/// Store only the live rows of a pair. For two through four
 /// tokens both rows' sums occupy consecutive lanes of `columns[0]`.
 #[inline(always)]
-unsafe fn store_grid<const TC: usize>(acc: &[[f32; TC]; 2], columns: [__m256; 2], y: *mut f32, ys: usize, r: usize, rows: usize) {
-    if TC == 1 {
-        *y.add(r) = acc[0][0];
-        if rows == 2 {
-            *y.add(r + 1) = acc[1][0];
-        }
-        return;
-    }
+unsafe fn store_pair<const TC: usize>(columns: [__m256; 2], y: *mut f32, ys: usize, r: usize, rows: usize) {
+    debug_assert!((2..=8).contains(&TC));
     let mut values = [0f32; 16];
     _mm256_storeu_ps(values.as_mut_ptr(), columns[0]);
     if TC > 4 {
@@ -2001,7 +2012,8 @@ unsafe fn rows_iq3_of<const TC: usize, const XXS: bool>(
             let weights = [w0, iq3_block::<true>(xxs, &m.row(r + rr - 1)[sb * ts..(sb + 1) * ts], planes, off)];
             if TC >= 2 {
                 let [(wa, sa), (wb, scale_b)] = weights;
-                grid_products::<TC, XXS>(x, packed, n, sb, [wa, wb], [per16(sa), per16(scale_b)], &mut accv);
+                let products = if XXS { pair_products::<TC, 64> } else { pair_products::<TC, 32> };
+                products(x, packed, n, sb, [wa, wb], [per16(sa), per16(scale_b)], &mut accv);
                 continue;
             }
             for (k, &(w, sc)) in weights.iter().enumerate().take(rr) {
@@ -2023,7 +2035,14 @@ unsafe fn rows_iq3_of<const TC: usize, const XXS: bool>(
                 f.advance(&mut a0[c], &mut a1[c], sb + 1 == nsb);
             }
         }
-        store_grid(&acc, accv, y, ys, r, rr);
+        if TC == 1 {
+            *y.add(r) = acc[0][0];
+            if rr == 2 {
+                *y.add(r + 1) = acc[1][0];
+            }
+        } else {
+            store_pair::<TC>(accv, y, ys, r, rr);
+        }
         r += rr;
     }
 }
@@ -2552,7 +2571,7 @@ unsafe fn rows_grid_of<const TC: usize, const K: u8>(
             prefetch_rows_ahead(m, r, rr, pa, ts);
             let (w, s) = grid_vals::<K, true>(pa, pb, planes, luts);
             if TC >= 2 {
-                grid_products::<TC, true>(x, packed, n, sb, w, s, &mut accv);
+                pair_products::<TC, 64>(x, packed, n, sb, w, s, &mut accv);
                 continue;
             }
             for k in 0..rr {
@@ -2573,7 +2592,14 @@ unsafe fn rows_grid_of<const TC: usize, const K: u8>(
                 f.advance(&mut a0[c], &mut a1[c], sb + 1 == nsb);
             }
         }
-        store_grid(&acc, accv, y, ys, r, rr);
+        if TC == 1 {
+            *y.add(r) = acc[0][0];
+            if rr == 2 {
+                *y.add(r + 1) = acc[1][0];
+            }
+        } else {
+            store_pair::<TC>(accv, y, ys, r, rr);
+        }
         r += rr;
     }
 }
@@ -2701,7 +2727,7 @@ impl Folds {
 /// docs/performance.md). The grid formats' rows likewise: Qwen3-4B UD-IQ2_XXS, UD-IQ2_M and
 /// UD-IQ1_S 5-7% faster at 2 threads, level to 5% at 8 (sixth round).
 ///
-/// Not Q6_K: its rows go one at a time, the matrix read as one sequential stream; two rows side
+/// Single-token Q6_K streams one row at a time. Two rows side
 /// by side (to share a [`PairFolds`]) decoded Qwen3-4B Q6_K at 2 threads at half the speed.
 #[derive(Clone, Copy)]
 struct PairFolds {
@@ -3973,7 +3999,7 @@ mod tests {
         }
     }
 
-    /// The VNNI row kernels ([`rows_b32`], [`rows_symmetric`], [`rows_scaled`], [`rows_q2`], [`rows_iq3`], [`rows_grid`]) on column groups of 4 to 8
+    /// The VNNI row kernels ([`rows_b32`], [`rows_symmetric`], [`rows_scaled`], [`rows_q2`], [`rows_iq3`], [`rows_grid`]) on column groups of 2 to 8
     /// tokens (several tokens' decoding).
     fn check_wide_groups(kind: GgmlType) {
         if !crate::kernels::i8gemm::available()
