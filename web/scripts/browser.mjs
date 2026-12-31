@@ -1,6 +1,7 @@
 // Headless model loader and tool cancellation checks. Only browser I/O and the engines are fakes.
 import assert from 'node:assert/strict';
 import { gzipSync } from 'node:zlib';
+import { isolate } from '../src/lib/audio.js';
 import { cosine, documentLimit, embedAudio, validCount } from '../src/lib/embeddings.js';
 import { depthAt, inspect } from '../src/lib/vision.js';
 import { HttpImage } from '../src/lib/image.js';
@@ -239,4 +240,32 @@ for (const n of [0, -1, 1.1, Infinity, NaN]) assert.equal(validCount(n), false);
   assert.deepEqual(frames.vector(1), [0, -2.5]);
   await assert.rejects(embedAudio(api, 'giga', inputs, 'none', AbortSignal.abort()), /abort/i);
 }
-console.log('Browser loader, chat, vision and embedding checks passed');
+const transcription = [
+  { kind: 'transcription', specs: ['alias'], usable: true },
+  { kind: 'transcription', specs: ['giga'], usable: true, capabilities: ['speech-to-text', 'embeddings'] },
+  { kind: 'transcription', specs: ['asr'], usable: true, capabilities: ['speech-to-text'] },
+];
+assert.deepEqual(cachedCheckpoints(transcription, 'audio_embedding', new Set()).map((m) => m.spec), ['alias', 'giga']);
+assert.equal(cachedCheckpoints(transcription, 'transcription', new Set()).length, 3);
+assert.equal(catalogFamilies([{ kind: 'audio', model: 'inworld/voice-isolator' }], 'audio').length, 1);
+{
+  const { signal } = new AbortController();
+  const file = new File(['clip'], 'clip.wav');
+  const api = {
+    async raw(path, init) {
+      assert.equal(path, 'v1/audio/isolations');
+      assert.equal(init.method, 'POST');
+      assert.equal(init.signal, signal);
+      assert.deepEqual(Object.fromEntries(init.body), {
+        model: 'speaker', file, response_format: 'json', output_sample_rate: '0', lookahead_frames: '0',
+      });
+      return Response.json({ sample_rate: 44100, duration: 1, seconds: 0.5, voice: 'YQ==', background: 'Yg==' });
+    },
+  };
+  const tracks = await isolate(api, 'speaker', file, { output_sample_rate: 0, lookahead_frames: 0, cache_frames: '' }, signal);
+  assert.equal(tracks.rate, 44100);
+  assert.equal(tracks.voice.type, 'audio/wav');
+  assert.equal(await tracks.voice.text(), 'a');
+  assert.equal(await tracks.background.text(), 'b');
+}
+console.log('Browser loader, chat, vision, embedding and voice isolation checks passed');

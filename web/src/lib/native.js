@@ -69,6 +69,8 @@ export function startPolling() {
 /// voice (spoken replies: LFM3-Omni and Haru), video.
 export function serves(m, want) {
   const kind = m.kind || 'chat';
+  // Older servers and some cluster members report the kind alone.
+  if (want === 'audio_embedding') return kind === 'transcription' && (!Array.isArray(m.capabilities) || m.capabilities.includes('embeddings'));
   if (want === 'rerank') return kind === 'rerank' || kind === 'embedding';
   if (want === 'voice') return !!m.audio_out;
   if (want === 'speech') return (kind === 'speech' && m.audio_out !== 'haru') || m.audio_out === 'lfm3_omni';
@@ -121,6 +123,7 @@ function remoteEntry(c) {
     source: c.source,
     options: c.options,
     kind: c.kind,
+    capabilities: c.capabilities,
     audio_out: c.audio_out,
     world_mode: c.world_mode,
     video_pipeline: c.video_pipeline,
@@ -314,6 +317,7 @@ export function catalogGroup(m) {
       return 'stt';
     case 'text-to-speech':
       return 'tts';
+    case 'audio':
     case 'depth':
     case 'ocr':
     case 'segmentation':

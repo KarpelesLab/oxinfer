@@ -21,6 +21,7 @@ const GROUPS = [
   ['image', 'Images'],
   ['stt', 'Speech to text'],
   ['tts', 'Text to speech'],
+  ['audio', 'Audio'],
   ['embedding', 'Embeddings'],
   ['rerank', 'Rerankers'],
   ['segmentation', 'Segmentation'],

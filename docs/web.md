@@ -56,7 +56,7 @@ streamed chat, server-sent events). In native mode the page is titled `oxinfer o
 machine's name, from `/api/web/info`'s `hostname`).
 
 The pages are in two levels (`web/src/components/NavBar.vue`). The top row has six entries:
-**Models**, **Chat**, **Create** (Image, Video), **Audio** (Transcribe, Speak, Voice chat),
+**Models**, **Chat**, **Create** (Image, Video), **Audio** (Transcribe, Speak, Voice chat, Isolate),
 **Tools** (Embed, Rerank, Segment, Depth, OCR, Connect apps) and **Server** (Status, Cluster, API keys). Models and Chat are
 pages; the four others are groups, and the pages of the group shown are a second row under the
 first, with the group and the page both marked. A group opens on the page last used in it (kept
@@ -66,7 +66,7 @@ before that.
 - A group with a single page for this backend and this key shows as that page: the wasm site has
   Chat and Image and no second row, and a user key has Chat, Create, Audio and Tools.
 - Every page has its address, `?mode=NAME`, with the names the flat row of tabs had (`models`,
-  `chat`, `image`, `video`, `transcribe`, `speak`, `voice`, `embed`, `rerank`, `segment`, `depth`, `ocr`, `connect`, `status`,
+  `chat`, `image`, `video`, `transcribe`, `speak`, `voice`, `isolate`, `embed`, `rerank`, `segment`, `depth`, `ocr`, `connect`, `status`,
   `cluster`, `keys`): the entries are links to them, and the address follows the page shown.
   Without `mode`, an admin lands on Chat when a chat model is loaded and on Models otherwise; a
   name that is not a page of this backend and key gives the same page.
@@ -86,6 +86,7 @@ before that.
 | **Transcribe** | a file (any format the server decodes, video included) or a recording from the microphone (made into a 16 kHz WAV in the page), transcription or translation to English, language, plain text, text with segment and word timings, SRT or WebVTT, temperature, beam size, a prompt; copy or download the text |
 | **Speak** | text to speech (the speech models, and LFM3-Omni's) with a voice picker filled from [`/v1/audio/voices`](server.md#spoken-replies-lfm3-omni-haru) (the model is loaded to list them; ZONOS3's with their language, a text field for pretrained Orpheus checkpoints, which take any name), temperature, top-p, repetition penalty and seed; each clip with a player and a *Download WAV* link |
 | **Voice chat** | the models that answer in speech (LFM3-Omni, Haru): a recording from the microphone or an audio file (made into a 24 kHz WAV in the page), and for LFM3-Omni a typed question too; the system prompt (Haru: its character card), Haru's voice reference clip and longest answer, the seed; each turn with your recording, the model's transcript, a player and *Download WAV* (`/v1/chat/completions` with `modalities: ["text", "audio"]`) |
+| **Isolate** | [Separate voice and background](voice-isolation.md) from a recording, listen to each track, and download the two float32 WAVs. Choose an output sample rate or keep the original. Load the model with `mode=streaming` for the realtime checkpoint. |
 | **Video** | MiniMax-H3 video jobs (`/v1/videos`): the prompt, seconds, size, steps, seed, first and last frames, references (Ref2VA); the job's progress (its stage, *Step N of M*, the time so far) followed as server-sent events, *Cancel*; the jobs of the server listed (they run on without the page: leave and come back); the file format (MP4: H.264 + AAC, the default; WebM: VP9 + Opus; AVI: Motion JPEG + PCM); a finished video played in a `<video>` element with its soundtrack, *Download MP4* (or WebM / AVI) and *Download WAV*, *Delete* |
 | **Connect apps** | [Model and MCP setup commands](#connecting-other-programs), local MCP installation and removal, and copy-paste configuration for other programs, with this server's address, API key (hidden until shown) and chat model ids: an `opencode.json` provider block (`@ai-sdk/openai-compatible`), Claude Code's environment (it speaks Anthropic's API, which the server answers at [`/v1/messages`](server.md#anthropic-messages-api)), curl for both APIs, `OPENAI_BASE_URL` / `OPENAI_API_KEY`, the `openai` Python and JavaScript SDKs, Aider, and notes for Continue, Open WebUI and other OpenAI-compatible clients; a copy button on each; a warning when the server listens on loopback only (other machines cannot reach it) |
 | **Embed** | Compare a query with up to 2,047 texts by cosine similarity and download [vectors](embeddings.md), including optional BGE-M3 sparse weights and ColBERT vectors. Select *Audio* and a [GigaAM](gigaam.md) transcription model to compare recordings or inspect one vector per frame. Download the float32 values for each recording. |

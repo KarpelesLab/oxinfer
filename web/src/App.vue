@@ -15,6 +15,7 @@ import ImageStudio from './components/ImageStudio.vue';
 import ModelPicker from './components/ModelPicker.vue';
 import ModelsView from './components/ModelsView.vue';
 import TranscribeView from './components/TranscribeView.vue';
+import IsolateView from './components/IsolateView.vue';
 import SpeechView from './components/SpeechView.vue';
 import VoiceView from './components/VoiceView.vue';
 import VideoView from './components/VideoView.vue';
@@ -40,7 +41,7 @@ const auto = params.get('auto') === '1';
 const WASM_MODES = ['chat', 'image'];
 const NATIVE_MODES = ALL_MODES;
 // What a user key may do (the server refuses it the rest): the models that are downloaded.
-const USER_MODES = NATIVE_MODES.filter((m) => ['chat', 'image', 'transcribe', 'speak', 'voice', 'video', 'embed', 'rerank', 'segment', 'depth', 'ocr', 'connect'].includes(m));
+const USER_MODES = NATIVE_MODES.filter((m) => ['chat', 'image', 'transcribe', 'speak', 'voice', 'isolate', 'video', 'embed', 'rerank', 'segment', 'depth', 'ocr', 'connect'].includes(m));
 const mode = ref(params.get('mode') || 'chat');
 // null while the backend is being detected.
 const backend = ref(null);
@@ -320,6 +321,7 @@ onMounted(async () => {
       <ImageStudio v-else-if="mode === 'image'" :device="device" :log="log" native @manage="setMode('models')" />
       <TranscribeView v-else-if="mode === 'transcribe'" @manage="setMode('models')" />
       <SpeechView v-else-if="mode === 'speak'" @manage="setMode('models')" />
+      <IsolateView v-else-if="mode === 'isolate'" @manage="setMode('models')" />
       <VoiceView v-else-if="mode === 'voice'" @manage="setMode('models')" />
       <VideoView v-else-if="mode === 'video'" @manage="setMode('models')" />
       <VisionView v-else-if="mode === 'depth' || mode === 'ocr'" :key="mode" :kind="mode" @manage="setMode('models')" />

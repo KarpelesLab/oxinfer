@@ -1,6 +1,8 @@
 // Microphone recording as a 16 kHz mono WAV file, which every speech-to-text model of the server
 // reads (the browser's own recording formats vary: WebM / Opus, MP4 / AAC, Ogg).
 
+import { decodeBase64 } from './binary.js';
+
 /// Starts recording; resolves to { stop(): Promise<Blob WAV>, cancel() }.
 export async function startRecording() {
   if (!navigator.mediaDevices?.getUserMedia) {
@@ -72,4 +74,23 @@ export function encodeWav(samples, rate) {
     out.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
   }
   return new Blob([out], { type: 'audio/wav' });
+}
+
+// One isolation pass returns two float32 WAVs. Keep the original input
+// bytes and sample rate, even if the browser cannot play that format.
+export async function isolate(api, model, file, options, signal) {
+  const body = new FormData();
+  body.append('model', model);
+  body.append('file', file);
+  body.append('response_format', 'json');
+  for (const [key, value] of Object.entries(options)) {
+    if (value !== '') body.append(key, value);
+  }
+  const response = await api.raw('v1/audio/isolations', { method: 'POST', body, signal });
+  const data = await response.json();
+  const wav = (s) => new Blob([decodeBase64(s)], { type: 'audio/wav' });
+  return {
+    duration: data.duration, rate: data.sample_rate, seconds: data.seconds,
+    voice: wav(data.voice), background: wav(data.background),
+  };
 }

@@ -19,6 +19,7 @@ export const NAV = [
       { mode: 'transcribe', label: 'Transcribe' },
       { mode: 'speak', label: 'Speak' },
       { mode: 'voice', label: 'Voice chat' },
+      { mode: 'isolate', label: 'Isolate' },
     ],
   },
   {
