@@ -206,8 +206,8 @@ impl QwenModel<'_> {
                 return l;
             }
             if b > 8 {
-                // Split evenly. If a plan declined, try the next smaller
-                // width before falling back to individual sessions.
+                // If a plan declined, try the next smaller width
+                // before falling back to individual sessions.
                 let limit = if b > width {
                     width
                 } else if b > MULTI_TOKENS {
@@ -215,7 +215,7 @@ impl QwenModel<'_> {
                 } else {
                     8
                 };
-                let per = b.div_ceil(b.div_ceil(limit));
+                let per = crate::batch::rows_per_pass(b, limit, be.name() == "metal");
                 return sess
                     .chunks_mut(per)
                     .zip(tokens.chunks(per))

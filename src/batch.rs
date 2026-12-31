@@ -134,6 +134,19 @@ pub fn fast_for(rows: usize) -> bool {
     }
 }
 
+/// Rows per device pass, balanced across as few passes as possible.
+/// Metal's 16-row Qwen and Glimmer plans use two 8-row matrix tiles
+/// above eight rows. Keep the last pass within one tile when this
+/// saves a tile overall (24 sessions as 16 + 8 instead of 12 + 12).
+pub(crate) fn rows_per_pass(rows: usize, limit: usize, metal: bool) -> usize {
+    let passes = rows.div_ceil(limit);
+    if metal && limit == 16 && passes > 1 && matches!(rows % 16, 1..=8) {
+        (rows - 8).div_ceil(passes - 1)
+    } else {
+        rows.div_ceil(passes)
+    }
+}
+
 impl Default for BatchOptions {
     fn default() -> Self {
         Self {
@@ -1452,6 +1465,21 @@ mod tests {
     use super::*;
     use crate::generate::TextLm;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn metal_rows_minimize_passes_and_tiles() {
+        for rows in 1usize..=512 {
+            let per = rows_per_pass(rows, 16, true);
+            let passes = rows.div_ceil(per);
+            assert_eq!(passes, rows.div_ceil(16));
+            let last = rows - (passes - 1) * per;
+            assert_eq!((passes - 1) * per.div_ceil(8) + last.div_ceil(8), rows.div_ceil(8));
+        }
+        assert_eq!(rows_per_pass(24, 16, true), 16);
+        assert_eq!(rows_per_pass(25, 16, true), 13);
+        assert_eq!(rows_per_pass(24, 16, false), 12);
+        assert_eq!(rows_per_pass(18, 8, true), 6);
+    }
 
     /// A model whose "logits" are the token plus the session's position, and that counts the
     /// rows of each batched step.
