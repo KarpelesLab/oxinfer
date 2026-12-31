@@ -625,6 +625,7 @@ pub(super) unsafe fn rows<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32,
             Q6_K => return with_inputs::<TC>(m.kind, x, |packed| rows_scaled::<TC, 210, 32>(m, x, y, ys, r0..r1, packed)),
             IQ4_XS => return with_inputs::<TC>(m.kind, x, |packed| rows_scaled::<TC, 136, 128>(m, x, y, ys, r0..r1, packed)),
             NVFP4 => return with_inputs::<TC>(m.kind, x, |packed| rows_nvfp4::<TC>(m, x, y, ys, r0, r1, packed)),
+            Q8_0 if TC == 1 && m.n_in == QK_K => return rows_q8_group(m, x, y, r0, r1),
             Q8_0 => return with_inputs::<TC>(m.kind, x, |packed| rows_b32::<TC, 34, 128>(m, x, y, ys, r0, r1, packed)),
             MXFP4 => return with_inputs::<TC>(m.kind, x, |packed| rows_b32::<TC, 17, 128>(m, x, y, ys, r0, r1, packed)),
             IQ3_XXS | IQ3_S if !m.x4 && iq3_on() => {
@@ -1436,6 +1437,29 @@ unsafe fn b32_pair<const TC: usize, const B: usize, const BIAS: usize>(
     add_block_pair(&p, acc);
 }
 
+/// For a single group of eight Q8_0 blocks, treat four adjacent rows
+/// as columns of the ordered sum, reusing the same input.
+///
+/// # Safety
+/// As [`rows_b32`] for one input and plain 256-wide Q8_0 rows.
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx2,fma,f16c")]
+unsafe fn rows_q8_group(m: &GgufMatrix, x: &Act, y: *mut f32, r0: usize, r1: usize) {
+    const BYTES: usize = 8 * 34;
+    let groups = m.data[r0 * BYTES..r1 * BYTES].as_chunks::<{ 4 * BYTES }>().0;
+    for (i, rows) in groups.iter().enumerate() {
+        let future = groups.get(i + PF_ROWS).map(|g| g.as_ptr());
+        prefetch_step(future, 0, 4 * BYTES);
+        let terms: [__m512; 4] = std::array::from_fn(|j| b32_vector::<34, 128>(rows.as_ptr().add(j * BYTES), x, 0));
+        let mut acc = _mm256_setzero_ps();
+        add_blocks_by_column(&terms, &mut acc);
+        _mm_storeu_ps(y.add(r0 + 4 * i), _mm256_castps256_ps128(acc));
+    }
+    let start = r0 + 4 * groups.len();
+    if start < r1 {
+        rows_b32::<1, 34, 128>(m, x, y, 0, start, r1, &[]);
+    }
+}
+
 /// Decode 256 weights at a time. For one token keep the reads
 /// sequential. Otherwise pack each activation once and reuse it for
 /// both rows, accumulating each token's blocks in order.
@@ -1510,7 +1534,7 @@ unsafe fn rows_b32<const TC: usize, const B: usize, const BIAS: usize>(
 
 /// Eight block sums against a single input, in even lanes.
 #[inline(always)]
-unsafe fn b32_terms<const B: usize, const BIAS: usize>(b: *const u8, x: &Act, at: usize) -> [f32; 16] {
+unsafe fn b32_vector<const B: usize, const BIAS: usize>(b: *const u8, x: &Act, at: usize) -> __m512 {
     let (w, s, mn) = columns_b32::<1, B, BIAS>(b);
     let off = _mm512_loadu_si512(x.n32h.add(at / 16).cast());
     let bias = dot_bias::<BIAS>(off);
@@ -1521,6 +1545,12 @@ unsafe fn b32_terms<const B: usize, const BIAS: usize>(b: *const u8, x: &Act, at
     if B == 20 || B == 24 {
         t = add_b32_offsets(t, per16(mn), x, at);
     }
+    t
+}
+
+#[inline(always)]
+unsafe fn b32_terms<const B: usize, const BIAS: usize>(b: *const u8, x: &Act, at: usize) -> [f32; 16] {
+    let t = b32_vector::<B, BIAS>(b, x, at);
     let mut terms = [0f32; 16];
     _mm512_storeu_ps(terms.as_mut_ptr(), t);
     terms
@@ -4182,6 +4212,36 @@ mod tests {
         #[target_feature(enable = "avx2")]
         unsafe fn read_scales(b: &[u8; 8 * 17], v: &mut [f32; 8]) {
             _mm256_storeu_ps(v.as_mut_ptr(), mx_scales(b.as_ptr()));
+        }
+    }
+
+    #[test]
+    fn q8_single_group_handles_every_row_remainder() {
+        if !crate::kernels::i8gemm::available() {
+            return;
+        }
+        // Exercise a full prefetch distance, all four remainders and
+        // untouched output rows on both sides of the assigned range.
+        const ROWS: usize = 4 * (PF_ROWS + 2) + 1;
+        let kind = GgmlType::Q8_0;
+        let raw = random_blocks(kind, ROWS * 8, &mut 733);
+        let m = GgufMatrix::from_bytes(kind, &raw, ROWS, QK_K).unwrap();
+        let input: Vec<f32> = (0..QK_K).map(|i| (i % 31) as f32 - 15.0).collect();
+        let xa = crate::quant::quantize_act_with(&input, 1, QK_K, true, false);
+        let x = Act::new(&xa, 0);
+        for start in 1..=4 {
+            let mut got = [f32::NAN; ROWS];
+            // SAFETY: one complete activation, all outputs and VNNI checked above.
+            unsafe { rows::<1>(&m, &x, got.as_mut_ptr(), 0, start, ROWS - 1) };
+            for (r, v) in got.into_iter().enumerate() {
+                if (start..ROWS - 1).contains(&r) {
+                    // SAFETY: the same complete activation and a full Q8_0 row.
+                    let [expected] = unsafe { dot_row_generic::<1>(kind, m.row(r), &x) };
+                    assert_eq!(v.to_bits(), expected.to_bits(), "start {start}, row {r}");
+                } else {
+                    assert!(v.is_nan());
+                }
+            }
         }
     }
 
