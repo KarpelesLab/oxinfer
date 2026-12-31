@@ -280,7 +280,12 @@ fn check_reuse<M: Split>(cases: &[Case], p1: &[u32], p2: &[u32], whole: &[(Vec<f
 #[test]
 fn host_layers_streamed_to_the_card() {
     // SAFETY: first thing in the process's only test, before any other thread reads it.
-    unsafe { std::env::set_var("OXINFER_CUDA_PREFILL_TOKENS", "32") };
+    unsafe {
+        std::env::set_var("OXINFER_CUDA_PREFILL_TOKENS", "32");
+        // On a unified-memory device mapped weights bypass hybrid splitting.
+        // Exercise the card plans and the explicit split on that device too.
+        std::env::set_var("OXINFER_CUDA_MAP", "0");
+    }
     let dir = oxinfer::testdir::path("cuda-hybrid-card");
     let qv = oxinfer::qwen::tiny::SPECIAL_BASE;
     oxinfer::qwen::tiny::write_qwen3_moe(&dir).unwrap();
