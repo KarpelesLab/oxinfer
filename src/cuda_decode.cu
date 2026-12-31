@@ -659,11 +659,35 @@ extern "C" __global__ void dnorm(const float* x, float* out, const float* w, DNP
 extern "C" __global__ void dnorm_rt(const float* x, float* out, const float* w, DNP p, unsigned int xts, unsigned int ots) {
     dnorm_body(x + (size_t)blockIdx.y * xts, out + (size_t)blockIdx.y * ots, w, p);
 }
+// A warp's 32 values (v, lane `lane`) rounded to int8 for the ggml module's int8 matvecs, as its
+// `dq8_x` rounds a block (operation for operation: both modules are compiled alike): 32 bytes at
+// q, (d, d sum q) at *d.
+__device__ __forceinline__ void dq8_round32(float v, unsigned int lane, unsigned char* q, float2* d) {
+    float amax = warp_max(fabsf(v));
+    float inv = amax > 0.f ? __fdiv_rn(127.f, amax) : 0.f;
+    int qi = (int)roundf(__fmul_rn(v, inv));
+    int qs = __reduce_add_sync(0xffffffffu, qi);
+    unsigned int by = (unsigned int)(qi & 255) << (8 * (lane & 3));
+    by |= __shfl_xor_sync(0xffffffffu, by, 1);
+    by |= __shfl_xor_sync(0xffffffffu, by, 2);
+    if ((lane & 3) == 0) ((unsigned int*)q)[lane >> 2] = by;
+    if (lane == 0) {
+        float dd = __fdiv_rn(amax, 127.f);
+        *d = make_float2(dd, __fmul_rn(dd, (float)qs));
+    }
+}
+// The prompt path also checks every value as dq8_t does, so a
+// non-finite row still declines the step.
+__device__ __forceinline__ void dq8_checked(float v, size_t i, unsigned char* q, float2* d, unsigned int* flag) {
+    dq8_round32(v, i & 31, q + (i & ~(size_t)31), d + i / 32);
+    if ((__float_as_uint(v) & 0x7fffffffu) >= 0x7f800000u) *flag = 1u;
+}
 // The hyper-connection write of Qwen4-Exp and the next mixer's
 // four per-stream norms. A block handles one stream of width 2048.
 // Same updates as dew_one(kind 5), then dnorm_rt's 1024-thread sum.
 extern "C" __global__ void dhc_norm(const float* y, const float* inj, float* x, float* out, const float* w, float eps,
-                                    unsigned int ys, unsigned int is, unsigned int xs, unsigned int os) {
+                                    unsigned int ys, unsigned int is, unsigned int xs, unsigned int os,
+                                    unsigned char* q, float2* d, unsigned int* flag) {
     PDL_GO();
     PDL_WAIT();
     __shared__ float red[32];
@@ -682,24 +706,13 @@ extern "C" __global__ void dhc_norm(const float* y, const float* inj, float* x, 
     s += a * a;
     s += b * b;
     float k = rsqrtf(dblock_sum(s, red) / 2048.f + eps);
-    out[0] = a * k * w[0];
-    out[1024] = b * k * w[1024];
-}
-// A warp's 32 values (v, lane `lane`) rounded to int8 for the ggml module's int8 matvecs, as its
-// `dq8_x` rounds a block (operation for operation: both modules are compiled alike): 32 bytes at
-// q, (d, d sum q) at *d.
-__device__ __forceinline__ void dq8_round32(float v, unsigned int lane, unsigned char* q, float2* d) {
-    float amax = warp_max(fabsf(v));
-    float inv = amax > 0.f ? __fdiv_rn(127.f, amax) : 0.f;
-    int qi = (int)roundf(__fmul_rn(v, inv));
-    int qs = __reduce_add_sync(0xffffffffu, qi);
-    unsigned int by = (unsigned int)(qi & 255) << (8 * (lane & 3));
-    by |= __shfl_xor_sync(0xffffffffu, by, 1);
-    by |= __shfl_xor_sync(0xffffffffu, by, 2);
-    if ((lane & 3) == 0) ((unsigned int*)q)[lane >> 2] = by;
-    if (lane == 0) {
-        float dd = __fdiv_rn(amax, 127.f);
-        *d = make_float2(dd, __fmul_rn(dd, (float)qs));
+    float u = a * k * w[0], v = b * k * w[1024];
+    out[0] = u;
+    out[1024] = v;
+    if (q) {
+        // Also make the next GEMM's contiguous int8 rows, as dq8_t.
+        dq8_checked(u, t * 8192 + off, q, d, flag);
+        dq8_checked(v, t * 8192 + off + 1024, q, d, flag);
     }
 }
 // `dnorm` (p.add 0) and the int8 rounding of its row that the next matvec takes (`dq8_x` of the
@@ -3899,14 +3912,18 @@ extern "C" __global__ void dmoe_glu(const float* raw, unsigned short* acth, floa
     acth[e * n + i] = hv;
     dh_flag(__float_as_uint(a * sc) & 0x7fffffffu, flag, top_out);
 }
-// `dmoe_glu` with f32 rows only (the int8 path's: `dq8_t` rounds them and flags what is not
-// finite).
-extern "C" __global__ void dmoe_glu_f(const float* raw, float* actf, unsigned int n, unsigned int gelu) {
+// `dmoe_glu` for the exact and int8 paths. Keep the f32 rows for
+// multi-plane rounding or LoRA. With one plane also produce the int8
+// rows here, skipping the separate dq8_t pass. n is a multiple of 32.
+extern "C" __global__ void dmoe_glu_f(const float* raw, float* actf, unsigned int n, unsigned int gelu, unsigned char* q, float2* d,
+                                      unsigned int* flag) {
     size_t e = blockIdx.y;
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     float g = raw[e * 2 * n + i], r = fmaxf(g, 0.f);
-    actf[e * n + i] = gelu == 3 ? r * r : (gelu ? dgelu(g) : g / (1.0f + expf(-g))) * raw[e * 2 * n + n + i];
+    float a = gelu == 3 ? r * r : (gelu ? dgelu(g) : g / (1.0f + expf(-g))) * raw[e * 2 * n + n + i];
+    if (actf) actf[e * n + i] = a;
+    if (q) dq8_checked(a, e * n + i, q, d, flag);
 }
 // y[t] (+)= inv sum_s weight_s d[t k + s] (the down GEMM's rows of h, slots in order; `inv` undoes
 // the activations' scale); grid (blocks of h, tokens), y rows `ys` floats apart.

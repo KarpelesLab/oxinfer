@@ -342,6 +342,87 @@ struct QselP {
 
 type F = *mut c_void;
 
+/// Fused prompt rounding must give the separate dq8_t's bytes, scale
+/// pairs and non-finite flag, including on padded rows and partial blocks.
+#[test]
+fn prompt_epilogues_match_separate_rounding() {
+    let Some(be) = super::tests::backend() else { return };
+    let round = be.gg_kernels(crate::ggml::GgmlType::Q8_0).unwrap().dq8_t;
+    let upload = |v: &[u32]| be.upload_bytes(v.as_ptr().cast(), std::mem::size_of_val(v)).unwrap();
+    let mut seed = 5u32;
+    let mut data = |n: usize| {
+        (0..n)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed as i32 as f32 / 2147483648.0).to_bits()
+            })
+            .collect::<Vec<_>>()
+    };
+    let t = 5u32;
+    for (n, stride, mode) in [
+        (8192u32, 8256u32, None),
+        (288, 288, Some(0u32)),
+        (512, 512, Some(1)),
+        (32, 32, Some(3)),
+    ] {
+        let (ys, is, xs, eps) = (2112u32, 64u32, 8256u32, 1e-6f32);
+        let mut raw = data((t * ys) as usize);
+        raw[..mode.map_or(ys as usize, |_| n as usize * 2)].fill(0);
+        let (inj, w) = (upload(&data((t * is) as usize)), upload(&data(8192)));
+        let x0 = data((t * xs) as usize);
+        for bad in [false, true] {
+            if bad {
+                raw[mode.map_or(ys as usize + 7, |_| n as usize * 2 + 7)] = f32::INFINITY.to_bits();
+            }
+            let src = upload(&raw);
+            let run = |fused: bool| {
+                let x = upload(&x0);
+                let mut results = Vec::new();
+                let mut buffer = |words: u32| {
+                    let v = vec![0u32; words as usize];
+                    let ptr = upload(&v);
+                    results.push((ptr, v));
+                    ptr
+                };
+                let (out, q, d, flag) = (buffer(t * stride), buffer(t * n / 4), buffer(t * n / 16), buffer(1));
+                let (oq, od) = if fused { (q, d) } else { (0u64, 0u64) };
+                if let Some(gelu) = mode {
+                    let f = be.func("dmoe_glu_f").unwrap();
+                    assert!(be.launch(f, (n.div_ceil(256), t), 256, &mut args![src, out, n, gelu, oq, od, flag]));
+                } else {
+                    let f = be.func("dhc_norm").unwrap();
+                    assert!(be.launch(
+                        f,
+                        (4, t),
+                        1024,
+                        &mut args![src, inj, x, out, w, eps, ys, is, xs, stride, oq, od, flag]
+                    ));
+                }
+                if !fused {
+                    assert!(be.launch(round, (n.div_ceil(256), t), 256, &mut args![out, n, stride, q, d, flag]));
+                }
+                let mut host = Vec::new();
+                for (ptr, mut v) in results {
+                    // SAFETY: ptr is the live device copy of v.
+                    assert_eq!(unsafe { be.cu.cuMemcpyDtoH_v2(v.as_mut_ptr().cast(), ptr, v.len() * 4) }, 0);
+                    super::mem_free(&be.cu, ptr);
+                    host.push(v);
+                }
+                super::mem_free(&be.cu, x);
+                assert_eq!(host[3], [u32::from(bad)]);
+                host
+            };
+            let (separate, fused) = (run(false), run(true));
+            if !bad {
+                assert!(separate == fused, "different rows or rounding for {mode:?}");
+            }
+            super::mem_free(&be.cu, src);
+        }
+        super::mem_free(&be.cu, w);
+        super::mem_free(&be.cu, inj);
+    }
+}
+
 /// Straddle the first sparse query with padded strides, a partial group of queries,
 /// a partial tile of keys, and both full and partial rotary heads. Compare even
 /// the untouched rows and padding to catch a write past a query's complete keys.
@@ -1774,6 +1855,7 @@ struct PfFuncs {
     add_norm: F,
     norm_rt: F,
     hc_norm: F,
+    epi_q8: bool,
 }
 
 /// The block-per-head Gated DeltaNet recurrence has a specialization for 128 x 128 states.
@@ -1833,7 +1915,7 @@ struct MoeBufs {
     stride: u32,
     group: F,
     glu: F,
-    /// `dmoe_glu_f`: the activations as f32 rows only (the int8 path rounds them).
+    /// `dmoe_glu_f`: f32 activations or their int8 rows, or both.
     glu_f: F,
     comb: F,
     list: u64,
@@ -3398,9 +3480,9 @@ fn norm_q8_on() -> bool {
     std::env::var("OXINFER_CUDA_NORM_Q8").map_or(true, |v| v != "0")
 }
 
-/// Whether the attention's combine and the int8 gate / up pairs round their output for the int8
-/// matvec after them in their own launch (`dattn_combine_q8`, `mvqpq_K`; `OXINFER_CUDA_EPI_Q8=0`:
-/// `dq8_x` after them, as before). Read as a plan is built.
+/// Whether the attention's combine, int8 gate / up pairs, prompt hyper-connection norms and
+/// expert activations round their output for the next int8 product in their own launch.
+/// `OXINFER_CUDA_EPI_Q8=0` keeps separate rounding. Read as a plan is built.
 fn epi_q8_on() -> bool {
     std::env::var("OXINFER_CUDA_EPI_Q8").map_or(true, |v| v != "0")
 }
@@ -6365,6 +6447,7 @@ impl CudaBackend {
                     add_norm: self.func("dadd_norm_t")?,
                     norm_rt: self.func("dnorm_rt")?,
                     hc_norm: self.func("dhc_norm")?,
+                    epi_q8: epi_q8_on(),
                 })
             } else {
                 None
@@ -7530,6 +7613,14 @@ impl CudaPlan<'_> {
         // combination undoes; the tokens' rows (normed) stay unscaled.
         let (sc, top) = (self.rscale_of(opi), self.top_of(pf, opi));
         let (one_f, inv, no_top) = (1f32, 1.0 / sc, 0u64);
+        let glu = |dst: u64, q: u64, d: u64| {
+            be.launch(
+                m.glu_f,
+                (inter.div_ceil(256), tt * k),
+                256,
+                &mut args![raw, dst, inter, gelu, q, d, flag],
+            )
+        };
         if xi {
             // The exact GEMMs (`gemmix_K`) over the f32 rows: x's, then the activations'.
             let gp = |x: u64, xs: u32, y: u64, n_in: u32, n_out: u32, ys: u32| GemmP {
@@ -7565,7 +7656,7 @@ impl CudaPlan<'_> {
                         } else {
                             gu(tab_g, raw, inter) && gu(tab_u, raw + 4 * inter as u64, inter)
                         })
-                    && (!first_dn || be.launch(m.glu_f, (inter.div_ceil(256), tt * k), 256, &mut args![raw, actf, inter, gelu]))
+                    && (!first_dn || glu(actf, 0, 0))
                     && (!do_dn || be.launch(gid, (h.div_ceil(64), maxt), 128, &mut args![tab_d, pd, list, tiles, one]))
                     && (!last_dn || be.launch(m.comb, (h.div_ceil(256), tt), 256, &mut args![d, sa, ya, h, k, add, ss, ys, one_f]))
                     && dn.is_none_or(|(l, (a, bt, sc, r))| {
@@ -7642,8 +7733,12 @@ impl CudaPlan<'_> {
                             gu(tab_g, raw, inter) && gu(tab_u, raw + 4 * inter as u64, inter)
                         })
                     && (!first_dn
-                        || (be.launch(m.glu_f, (inter.div_ceil(256), nent), 256, &mut args![raw, actf, inter, gelu])
-                            && round(actf, inter, inter, nent, aq, ad, aqs, ads)))
+                        || if np == 1 && pf.epi_q8 {
+                            // The down LoRA side path still needs the f32 activations.
+                            glu(if dn.is_some() { actf } else { 0 }, aq, ad)
+                        } else {
+                            glu(actf, 0, 0) && round(actf, inter, inter, nent, aq, ad, aqs, ads)
+                        })
                     && (!do_dn
                         || (0..np).all(|pl| {
                             let pd = q(aq + pl as u64 * aqs, ad + 8 * pl as u64 * ads, d, inter, h, h, pl);
@@ -7826,7 +7921,7 @@ impl CudaPlan<'_> {
     // A prompt's HcPost followed immediately by the grouped stream
     // norms. Only use this where the original launches also operate on
     // all tokens at once, with independent rows and no intervening load.
-    fn launch_hc_norm(&self, op: &COp, next: &COp, t: usize) -> Option<bool> {
+    fn launch_hc_norm(&self, op: &COp, next: &COp, after: Option<&COp>, t: usize) -> Option<bool> {
         let pf = self.pf.as_ref()?;
         let COp::Ew {
             a: y,
@@ -7876,11 +7971,30 @@ impl CudaPlan<'_> {
         let tt = t as u32;
         let st = |v: P| (v.ts / 4) as u32;
         let (ys, is, xs, os) = (st(y), st(inj), st(x), st(out));
-        let (y, inj, x, out, w, eps) = (y.a, inj.a, x.a, out.a, w.a, p.eps);
-        Some(
-            self.be
-                .launch(pf.hc_norm, (4, tt), 1024, &mut args![y, inj, x, out, w, eps, ys, is, xs, os]),
-        )
+        // As in launch_gemmq, round only the rows the next int8 GEMM
+        // consumes. The inject projection may then reuse those same rows.
+        let (q, d) = match after {
+            Some(&COp::Gmv {
+                k,
+                x,
+                n_in: 8192,
+                n_out,
+                w2: None,
+                ..
+            }) if x == out && pf.qst != 0 && self.planes == 1 && k.i8() && n_out > PF_MV_MAX_OUT && t >= gemm_min() && pf.epi_q8 => {
+                self.q8_last.set((out.a, os, 8192, tt));
+                self.q8_np.set(1);
+                self.q8x
+            }
+            _ => (0, 0),
+        };
+        let (y, inj, x, out, w, eps, flag) = (y.a, inj.a, x.a, out.a, w.a, p.eps, pf.flag);
+        Some(self.be.launch(
+            pf.hc_norm,
+            (4, tt),
+            1024,
+            &mut args![y, inj, x, out, w, eps, ys, is, xs, os, q, d, flag],
+        ))
     }
 
     /// A prefill plan's launch of `op` over the step's `t` tokens at once; None for the ops
@@ -10735,7 +10849,7 @@ impl CudaPlan<'_> {
             }
             let launched = if can_pair
                 && let Some(next) = self.ops[..end].get(i + 1)
-                && let Some(ok) = self.launch_hc_norm(op, next, t)
+                && let Some(ok) = self.launch_hc_norm(op, next, self.ops[..end].get(i + 2), t)
             {
                 norm_done = true;
                 ok
