@@ -616,7 +616,7 @@ unsafe fn dot_row<const TC: usize>(kind: GgmlType, row: &[u8], x: &Act) -> [f32;
 /// The CPU has AVX2, FMA and F16C (`simd::avx2()`); `x` and `y` cover TC activation rows and the outputs written.
 #[target_feature(enable = "avx2,fma,f16c")]
 pub(super) unsafe fn rows<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usize, r0: usize, r1: usize) {
-    if m.n_in.is_multiple_of(QK_K) && crate::kernels::i8gemm::available() {
+    if wide_groups(m) && crate::kernels::i8gemm::available() {
         use GgmlType::*;
         match m.kind {
             // (Any column group: the weights unpacked once for all of its tokens.)
@@ -1028,11 +1028,16 @@ unsafe fn with_inputs<const TC: usize>(kind: GgmlType, x: &Act, run: impl FnOnce
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx2")]
 unsafe fn pack_inputs(x: &Act, tokens: usize, packed: &mut Vec<[__m512i; 4]>) {
-    let blocks = tokens * (x.n_in / QK_K);
+    let n = x.n_in;
+    let groups = n.div_ceil(QK_K);
     packed.clear();
-    packed.reserve(blocks);
-    for j in 0..blocks {
-        packed.push(pack_input(x.q.add(j * QK_K)));
+    packed.reserve(tokens * groups);
+    for c in 0..tokens {
+        for sb in 0..groups {
+            // Match rows_b32's overlapping last group, within this token.
+            let at = (sb * QK_K).min(n - QK_K);
+            packed.push(pack_input(x.q.add(c * n + at)));
+        }
     }
 }
 
@@ -1167,14 +1172,18 @@ fn b32_kind(kind: GgmlType) -> bool {
     matches!(kind, Q4_0 | Q4_1 | Q5_0 | Q5_1 | IQ4_NL)
 }
 
+/// The block-of-32 decoders can overlap the last two groups when a row
+/// contains at least 256 weights. Other kernels need whole groups.
+fn wide_groups(m: &GgufMatrix) -> bool {
+    m.n_in.is_multiple_of(QK_K) || (m.n_in >= QK_K && (matches!(m.kind, GgmlType::Q8_0 | GgmlType::MXFP4) || b32_kind(m.kind)))
+}
+
 /// How many tokens share a VNNI weight decode in one group.
 /// The VNNI decoders share the weights for up to eight tokens.
 /// Set `OXINFER_COLS` to compare with [`rows_lanes`].
 pub(super) fn wide_cols(m: &GgufMatrix, t: usize) -> bool {
     use GgmlType::*;
-    // The wide row kernels consume full 256-value groups. A shorter
-    // tail keeps the lane kernel (e.g. for NVFP4 widths 64, 128, ...).
-    if !m.n_in.is_multiple_of(QK_K) {
+    if !wide_groups(m) {
         return false;
     }
     let kind = m.kind;
@@ -1391,13 +1400,49 @@ unsafe fn add_b32_offsets(sum: __m512, offsets: __m512, x: &Act, at: usize) -> _
     _mm512_add_ps(_mm512_add_ps(sum, u), _mm512_permute_ps::<0xb1>(u))
 }
 
+/// Accumulate two rows, one group of eight blocks each. The mask
+/// keeps both half-block lanes for each block to be added.
+#[inline(always)]
+unsafe fn b32_pair<const TC: usize, const B: usize, const BIAS: usize>(
+    [a, b]: [*const u8; 2],
+    x: &Act,
+    packed: &[[__m512i; 4]],
+    at: usize,
+    mask: u16,
+    acc: &mut [__m256; 2],
+) {
+    let (wa, sa, ma) = columns_b32::<TC, B, BIAS>(a);
+    let (wb, scale_b, mb) = columns_b32::<TC, B, BIAS>(b);
+    let weights = [wa, wb];
+    let scales = [per16(sa), per16(scale_b)];
+    let mut p = pair_terms_at::<TC, BIAS>(x, packed, x.n_in.div_ceil(QK_K), at, weights, scales);
+    // Lane 2b holds block b's sum of the two scaled products.
+    for row in &mut p {
+        for v in row {
+            *v = _mm512_add_ps(*v, _mm512_permute_ps::<0xb1>(*v));
+        }
+    }
+    if B == 20 || B == 24 {
+        let offsets = [per16(ma), per16(mb)];
+        for (k, row) in p.iter_mut().enumerate() {
+            for (c, v) in row.iter_mut().enumerate() {
+                *v = add_b32_offsets(*v, offsets[k], x, c * x.n_in + at);
+            }
+        }
+    }
+    for v in p.as_flattened_mut() {
+        *v = _mm512_maskz_mov_ps(mask, *v);
+    }
+    add_block_pair(&p, acc);
+}
+
 /// Decode 256 weights at a time. For one token keep the reads
 /// sequential. Otherwise pack each activation once and reuse it for
 /// both rows, accumulating each token's blocks in order.
 ///
 /// # Safety
-/// As [`rows`] for plain rows of complete 256-value groups. B and
-/// BIAS must match the format. The CPU also has AVX-512 BW and VNNI.
+/// As [`rows`] for plain rows of at least 256 values with a scale per 32.
+/// B and BIAS must match the format. The CPU also has AVX-512 BW and VNNI.
 #[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx2,fma,f16c")]
 unsafe fn rows_b32<const TC: usize, const B: usize, const BIAS: usize>(
     m: &GgufMatrix,
@@ -1411,6 +1456,11 @@ unsafe fn rows_b32<const TC: usize, const B: usize, const BIAS: usize>(
     debug_assert_eq!(m.kind.type_size(), B);
     let bytes = 8 * B;
     let n = m.n_in;
+    // Read the last eight blocks together for a partial group too,
+    // ignoring the blocks it shares with the preceding full group.
+    // E.g. a 1152-wide Gemma 3 projection uses blocks 32..36 of the
+    // final load (28..36), with no padding or cross-row reads.
+    let tail = n % QK_K;
     let ahead = stream_ahead(m);
     if TC >= 2 {
         let ahead = 2 * ahead;
@@ -1425,26 +1475,12 @@ unsafe fn rows_b32<const TC: usize, const B: usize, const BIAS: usize>(
             for (sb, (a, b)) in a.zip(b).enumerate() {
                 prefetch_step(future, sb, bytes);
                 prefetch_step(future_b, sb, bytes);
-                let (wa, sa, ma) = columns_b32::<TC, B, BIAS>(a.as_ptr());
-                let (wb, scale_b, mb) = columns_b32::<TC, B, BIAS>(b.as_ptr());
-                let weights = [wa, wb];
-                let scales = [per16(sa), per16(scale_b)];
-                let mut p = pair_terms::<TC, BIAS>(x, packed, n, sb, weights, scales);
-                // Lane 2b holds block b's sum of the two scaled products.
-                for row in &mut p {
-                    for v in row {
-                        *v = _mm512_add_ps(*v, _mm512_permute_ps::<0xb1>(*v));
-                    }
-                }
-                if B == 20 || B == 24 {
-                    let offsets = [per16(ma), per16(mb)];
-                    for (k, row) in p.iter_mut().enumerate() {
-                        for (c, v) in row.iter_mut().enumerate() {
-                            *v = add_b32_offsets(*v, offsets[k], x, c * n + sb * QK_K);
-                        }
-                    }
-                }
-                add_block_pair(&p, &mut acc);
+                b32_pair::<TC, B, BIAS>([a.as_ptr(), b.as_ptr()], x, packed, sb * QK_K, u16::MAX, &mut acc);
+            }
+            if tail != 0 {
+                let last = |i| m.row(i).as_ptr().add((n - QK_K) / QBLOCK * B);
+                let mask = u16::MAX << ((QK_K - tail) / 16);
+                b32_pair::<TC, B, BIAS>([last(r), last(r + rr - 1)], x, packed, n - QK_K, mask, &mut acc);
             }
             store_pair::<TC>(acc, y, ys, r, rr);
             r += rr;
@@ -1456,25 +1492,38 @@ unsafe fn rows_b32<const TC: usize, const B: usize, const BIAS: usize>(
         let mut acc = 0f32;
         for (sb, b) in m.row(r).chunks_exact(bytes).enumerate() {
             prefetch_step(future, sb, bytes);
-            let (w, s, mn) = columns_b32::<TC, B, BIAS>(b.as_ptr());
-            let at = sb * QK_K;
-            let off = _mm512_loadu_si512(x.n32h.add(at / 16).cast());
-            let bias = dot_bias::<BIAS>(off);
-            let sum = group_dot::<1>(w, x, packed, at, bias);
-            let xs = _mm256_mul_ps(s, _mm256_loadu_ps(x.s.add(at / 32)));
-            let v = _mm512_mul_ps(per16(xs), _mm512_cvtepi32_ps(sum));
-            let mut t = _mm512_add_ps(v, _mm512_permute_ps::<0xb1>(v));
-            if B == 20 || B == 24 {
-                t = add_b32_offsets(t, per16(mn), x, at);
-            }
-            let mut terms = [0f32; 16];
-            _mm512_storeu_ps(terms.as_mut_ptr(), t);
+            let terms = b32_terms::<B, BIAS>(b.as_ptr(), x, sb * QK_K);
             for pair in terms.as_chunks::<2>().0 {
+                acc += pair[0];
+            }
+        }
+        if tail != 0 {
+            let at = n - QK_K;
+            let terms = b32_terms::<B, BIAS>(m.row(r).as_ptr().add(at / QBLOCK * B), x, at);
+            for pair in &terms.as_chunks::<2>().0[(QK_K - tail) / QBLOCK..] {
                 acc += pair[0];
             }
         }
         *y.add(r) = acc;
     }
+}
+
+/// Eight block sums against a single input, in even lanes.
+#[inline(always)]
+unsafe fn b32_terms<const B: usize, const BIAS: usize>(b: *const u8, x: &Act, at: usize) -> [f32; 16] {
+    let (w, s, mn) = columns_b32::<1, B, BIAS>(b);
+    let off = _mm512_loadu_si512(x.n32h.add(at / 16).cast());
+    let bias = dot_bias::<BIAS>(off);
+    let sum = _mm512_add_epi32(dot_16x16(w, x.q.add(at)), bias);
+    let xs = _mm256_mul_ps(s, _mm256_loadu_ps(x.s.add(at / 32)));
+    let v = _mm512_mul_ps(per16(xs), _mm512_cvtepi32_ps(sum));
+    let mut t = _mm512_add_ps(v, _mm512_permute_ps::<0xb1>(v));
+    if B == 20 || B == 24 {
+        t = add_b32_offsets(t, per16(mn), x, at);
+    }
+    let mut terms = [0f32; 16];
+    _mm512_storeu_ps(terms.as_mut_ptr(), t);
+    terms
 }
 
 /// `acc[c] += t[c][0]`, then `+= t[c][2]`, ..., `+= t[c][14]` for each column `c` (up to 8; lane
@@ -2069,14 +2118,28 @@ unsafe fn pair_terms<const TC: usize, const BIAS: usize>(
     w: [[__m512i; 4]; 2],
     scale: [__m512; 2],
 ) -> [[__m512; TC]; 2] {
+    pair_terms_at::<TC, BIAS>(x, packed, n / QK_K, sb * QK_K, w, scale)
+}
+
+/// Advance by `stride` packed groups for each token. A last group
+/// overlapping its predecessor is at the next packed index.
+#[inline(always)]
+unsafe fn pair_terms_at<const TC: usize, const BIAS: usize>(
+    x: &Act,
+    packed: &[[__m512i; 4]],
+    stride: usize,
+    start: usize,
+    w: [[__m512i; 4]; 2],
+    scale: [__m512; 2],
+) -> [[__m512; TC]; 2] {
     let mut terms = [[_mm512_setzero_ps(); TC]; 2];
     for c in 0..TC {
-        let at = c * n + sb * QK_K;
+        let at = c * x.n_in + start;
         let bias = _mm512_loadu_si512(x.n32h.add(at / 16).cast());
         let bias = dot_bias::<BIAS>(bias);
         let xs = per16(_mm256_loadu_ps(x.s.add(at / 32)));
         // SAFETY: with_inputs packs every block of these formats.
-        let q = packed.get_unchecked(at / QK_K);
+        let q = packed.get_unchecked(c * stride + start.div_ceil(QK_K));
         for k in 0..2 {
             let sum = packed_dot(w[k], q, bias);
             terms[k][c] = _mm512_mul_ps(_mm512_mul_ps(scale[k], xs), _mm512_cvtepi32_ps(sum));
@@ -4209,8 +4272,25 @@ mod tests {
         {
             return;
         }
+        check_width(kind, 3 * QK_K);
+    }
+
+    #[test]
+    fn wide_groups_with_partial_last_group() {
+        use GgmlType::*;
+        if !crate::kernels::i8gemm::available() {
+            return;
+        }
+        for kind in [Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL, Q8_0, MXFP4] {
+            for blocks in 1..8 {
+                check_width(kind, QK_K + blocks * QBLOCK);
+            }
+            check_width(kind, 1152);
+        }
+    }
+
+    fn check_width(kind: GgmlType, n: usize) {
         let mut seed = 211;
-        let n = 3 * QK_K;
         let raw = random_blocks(kind, 11 * n / kind.block_size(), &mut seed);
         let m = GgufMatrix::from_bytes(kind, &raw, 11, n).unwrap();
         let input: Vec<f32> = (0..9 * n)
@@ -4247,11 +4327,12 @@ mod tests {
                 assert_eq!(
                     got[..k].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                     want[..k].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                    "{kind} x {}",
+                    "{kind} width {n} x {}",
                     $TC
                 );
             }};
         }
+        check!(1);
         check!(2);
         check!(3);
         check!(4);
