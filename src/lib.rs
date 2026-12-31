@@ -140,6 +140,7 @@ pub mod media;
 pub mod metal;
 pub mod minicpm;
 pub mod minicpmo_audio;
+pub mod minicpmo_vision;
 pub mod minimax;
 pub mod minimax_h3;
 pub mod minimax_vision;
