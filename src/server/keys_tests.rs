@@ -1225,6 +1225,28 @@ fn fermion_uses_only_an_operator_selected_local_runtime() {
 }
 
 #[test]
+fn configured_video_pipelines_have_types_before_download() {
+    let cache = TempDir::new("video-catalog");
+    let a = api(&format!(
+        "api_key=boot;web=1;cache_dir={};model=clip=MiniMaxAI/MiniMax-H3;model=film=Lightricks/LTX-2.5",
+        cache.0.display()
+    ));
+    let user = make(&a, "video-user", "user", Some("boot"));
+    for (endpoint, rows) in [("/v1/models", "data"), ("/api/web/status", "models")] {
+        let (status, list) = call(&a, "GET", endpoint, "", Some("boot"));
+        assert_eq!(status, 200, "{list}");
+        for (id, tag) in [("clip", "h3"), ("film", "ltx")] {
+            let model = list[rows].as_array().unwrap().iter().find(|m| m["id"] == id).unwrap();
+            assert_eq!(model["video_pipeline"], tag, "{model}");
+            assert_eq!(model["kind"], "video");
+        }
+        let (status, list) = call(&a, "GET", endpoint, "", Some(&user));
+        assert_eq!(status, 200, "{list}");
+        assert_eq!(list[rows], json!([]));
+    }
+}
+
+#[test]
 fn joi_video_jobs_use_only_the_configured_local_service() {
     let repo = crate::joi::REPO;
     for pair in ["joi_port=0", "joi_port=http://localhost:8834"] {
@@ -1240,7 +1262,9 @@ fn joi_video_jobs_use_only_the_configured_local_service() {
     }
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    let a = api(&format!("api_key=boot;model=avatar={repo};joi_port={port};preload=1;download=1"));
+    let a = api(&format!(
+        "api_key=boot;web=1;model=avatar={repo};joi_port={port};preload=1;download=1"
+    ));
     let key = make(&a, "avatar", "user", Some("boot"));
     let run = |path: &str, body: &Value| call(&a, "POST", path, &body.to_string(), Some(&key));
     let (status, list) = call(&a, "GET", "/v1/models", "", Some(&key));
@@ -1248,6 +1272,10 @@ fn joi_video_jobs_use_only_the_configured_local_service() {
     assert_eq!(list["data"][0]["id"], "avatar");
     assert_eq!(list["data"][0]["kind"], "video");
     assert_eq!(list["data"][0]["runtime"], "joi");
+    assert_eq!(list["data"][0]["video_pipeline"], "joi");
+    let (_, web) = call(&a, "GET", "/api/web/status", "", Some(&key));
+    assert_eq!(web["models"][0]["video_pipeline"], "joi", "{web}");
+    assert!(web["models"][0].get("source").is_none());
     assert!(!a.models.downloaded(&a.models.lookup("avatar").unwrap().spec));
     let path = "/v1/videos";
     let mut request_body = json!({"model":"avatar","first_frame":"data:image/png;base64,AAEC",
@@ -1340,10 +1368,17 @@ fn longcat_avatar_runs_from_cached_components_for_user_keys() {
     let tmp = TempDir::new("longcat-server");
     let (avatar, base) = crate::longcat_avatar::tiny::write_tiny_release(&tmp.0).unwrap();
     let a = api(&format!(
-        "api_key=boot;model=talk={},device=cpu,transformer=base_model_int8",
+        "api_key=boot;web=1;model=talk={},device=cpu,transformer=base_model_int8",
         avatar.display()
     ));
     let key = make(&a, "avatar-user", "user", Some("boot"));
+    let (_, list) = call(&a, "GET", "/v1/models", "", Some(&key));
+    assert_eq!(list["data"][0]["video_pipeline"], "longcat-avatar", "{list}");
+    assert!(list["data"][0]["capabilities"].as_array().unwrap().contains(&json!("audio-input")));
+    for k in [&*key, "boot"] {
+        let (_, web) = call(&a, "GET", "/api/web/status", "", Some(k));
+        assert_eq!(web["models"][0]["video_pipeline"], "longcat-avatar", "{web}");
+    }
     let post = |v: &Value| call(&a, "POST", "/v1/videos", &v.to_string(), Some(&key));
     let mut body = json!({"model":"talk", "prompt":"a talking robot", "size":"64x64","frames":9,"seed":17});
     let e = post(&body);

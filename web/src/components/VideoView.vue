@@ -1,9 +1,8 @@
 <script setup>
-// Video generation on the native backend (MiniMax-H3, /v1/videos): a job per request, followed
-// while it waits for the model, loads it and denoises; once it is done its MP4 (H.264 and AAC)
-// plays in a <video> element and, with the soundtrack (the WAV variant), can be saved.
+// Video jobs on the native backend. Use the pipeline advertised for the
+// selected ID so aliases and remote models get the same controls.
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
-import { store, fmtBytes, fmtSecs } from '../lib/native.js';
+import { store, fmtBytes, fmtSecs, modelsOf } from '../lib/native.js';
 import { readSse } from '../lib/api.js';
 import ModelPicker from './ModelPicker.vue';
 
@@ -17,6 +16,9 @@ const steps = ref('');
 const seed = ref('');
 const format = ref('mp4');
 const first = ref(null);
+const audio = ref(null);
+const frames = ref(93);
+const segments = ref(1);
 const last = ref(null);
 const refs = ref([]);
 const working = ref(false);
@@ -28,7 +30,32 @@ const watching = new Map(); // id -> AbortController
 
 const job = computed(() => jobs.value.find((j) => j.id === selected.value));
 
+const pipeline = computed(() => modelsOf('video').find((m) => m.id === model.value)?.video_pipeline || 'h3');
+const joi = computed(() => pipeline.value === 'joi');
+const longcat = computed(() => pipeline.value === 'longcat-avatar');
+const avatar = computed(() => longcat.value || joi.value);
+const totalFrames = computed(() => frames.value + (segments.value - 1) * (frames.value - 13));
+const validClips = computed(() =>
+  Number.isInteger(frames.value) && frames.value >= 5 && frames.value <= 93 && frames.value % 4 === 1 &&
+  Number.isInteger(segments.value) && segments.value >= 1 && (segments.value === 1 || frames.value > 13) &&
+  totalFrames.value <= 1441,
+);
+const ready = computed(() => {
+  if (!model.value || working.value) return false;
+  if (joi.value) return !!first.value;
+  return !!prompt.value.trim() && (!longcat.value || (audio.value && validClips.value));
+});
+watch([model, pipeline], () => {
+  first.value = last.value = audio.value = null;
+  refs.value = [];
+  error.value = '';
+});
+
 const STAGE = {
+  preparing: 'Preparing inputs',
+  receiving: 'Receiving the finished clip',
+  text: 'Encoding the prompt',
+  audio: 'Encoding the speech',
   queued: 'Queued',
   waiting: 'Waiting for the model to be free',
   downloading: 'Downloading the model',
@@ -57,7 +84,7 @@ async function refreshJobs() {
     const live = new Map(jobs.value.map((j) => [j.id, j]));
     jobs.value = r.data.map((j) => (watching.has(j.id) && live.get(j.id)?.progress >= j.progress ? live.get(j.id) : j));
     for (const j of jobs.value) if (['queued', 'in_progress'].includes(j.status)) follow(j.id);
-    if (!selected.value && jobs.value.length) selected.value = jobs.value[0].id;
+    if (!job.value) selected.value = jobs.value[0]?.id || '';
   } catch (e) {
     error.value = e.message;
   }
@@ -86,20 +113,27 @@ async function follow(id) {
 function form() {
   const f = new FormData();
   f.append('model', model.value);
-  f.append('prompt', prompt.value.trim());
-  if (seconds.value) f.append('seconds', seconds.value);
-  if (size.value.trim()) f.append('size', size.value.trim());
-  if (steps.value) f.append('steps', steps.value);
-  if (seed.value) f.append('seed', seed.value);
-  f.append('response_format', format.value);
+  if (prompt.value.trim()) f.append('prompt', prompt.value.trim());
   if (first.value) f.append('first_frame', first.value, first.value.name);
-  if (last.value) f.append('last_frame', last.value, last.value.name);
-  for (const r of refs.value) f.append('references[]', r, r.name);
+  if (pipeline.value !== 'h3' && audio.value) f.append('audio_input', audio.value, audio.value.name);
+  if (!longcat.value && !(joi.value && audio.value) && seconds.value) f.append('seconds', seconds.value);
+  if (joi.value) return f;
+  if (!(longcat.value && first.value) && size.value.trim()) f.append('size', size.value.trim());
+  if (seed.value !== '') f.append('seed', seed.value);
+  f.append('response_format', format.value);
+  if (longcat.value) {
+    f.append('frames', frames.value);
+    f.append('segments', segments.value);
+  } else {
+    if (steps.value) f.append('steps', steps.value);
+    if (last.value) f.append('last_frame', last.value, last.value.name);
+    if (pipeline.value === 'h3') for (const r of refs.value) f.append('references[]', r, r.name);
+  }
   return f;
 }
 
 async function generate() {
-  if (!model.value || !prompt.value.trim()) return;
+  if (!ready.value) return;
   error.value = '';
   working.value = true;
   try {
@@ -133,39 +167,70 @@ async function remove(j) {
 }
 
 // ---- the player ------------------------------------------------------------------------------
-// The video file (MP4: H.264 and AAC, by default) in a <video> element with its own soundtrack.
-const player = ref(null); // { id, url, type, name, wavUrl, bytes }
+// has_audio describes the clip. Only variants.audio offers a separate WAV.
+// Fetch that file on demand and abort stale downloads on a selection change.
+const player = ref(null);
 const loadingPlayer = ref(false);
-const EXT = { 'video/mp4': 'mp4', 'video/webm': 'webm', 'video/x-msvideo': 'avi' };
+const EXT = { 'video/mp4': 'mp4', 'video/webm': 'webm', 'video/x-msvideo': 'avi', 'audio/wav': 'wav' };
+let playback;
+
+async function content(id, variant, signal) {
+  const r = await store.api.raw(`v1/videos/${encodeURIComponent(id)}/content?variant=${variant}`, { signal });
+  return r.blob();
+}
 
 async function openPlayer(j) {
-  if (player.value?.id === j.id || j.status !== 'completed') return;
-  closePlayer();
+  playback = new AbortController();
+  const { signal } = playback;
   loadingPlayer.value = true;
   try {
-    const base = `v1/videos/${encodeURIComponent(j.id)}/content?variant=`;
-    const blob = await (await store.api.raw(`${base}video`)).blob();
-    const type = blob.type || 'video/mp4';
-    let wavUrl = '';
-    if (j.has_audio) wavUrl = URL.createObjectURL(await (await store.api.raw(`${base}audio`)).blob());
-    player.value = { id: j.id, url: URL.createObjectURL(blob), type, name: `oxinfer-video.${EXT[type] || 'mp4'}`, wavUrl, bytes: blob.size };
+    const audioOnly = j.variants?.audio && !j.variants.video;
+    const blob = await content(j.id, audioOnly ? 'audio' : 'video', signal);
+    if (signal.aborted) return;
+    const ext = audioOnly ? 'wav' : (EXT[blob.type] || 'mp4');
+    player.value = { id: j.id, url: URL.createObjectURL(blob), ext, audioOnly, bytes: blob.size, busy: false };
   } catch (e) {
-    error.value = `The video could not be opened (${e.message}).`;
+    if (!signal.aborted) error.value = `The video could not be opened (${e.message}).`;
+  } finally {
+    if (!signal.aborted) loadingPlayer.value = false;
   }
-  loadingPlayer.value = false;
+}
+
+async function downloadAudio() {
+  const { signal } = playback;
+  const p = player.value;
+  if (p.busy) return;
+  p.busy = true;
+  try {
+    if (!p.wavUrl) {
+      const wav = await content(p.id, 'audio', signal);
+      if (signal.aborted) return;
+      p.wavUrl = URL.createObjectURL(wav);
+    }
+    const a = document.createElement('a');
+    a.href = p.wavUrl;
+    a.download = 'oxinfer-video.wav';
+    a.click();
+  } catch (e) {
+    if (!signal.aborted) error.value = e.message;
+  } finally {
+    p.busy = false;
+  }
 }
 
 function closePlayer() {
-  const p = player.value;
-  if (!p) return;
-  URL.revokeObjectURL(p.url);
-  if (p.wavUrl) URL.revokeObjectURL(p.wavUrl);
-  player.value = null;
+  playback?.abort();
+  loadingPlayer.value = false;
+  if (player.value) {
+    URL.revokeObjectURL(player.value.url);
+    if (player.value.wavUrl) URL.revokeObjectURL(player.value.wavUrl);
+    player.value = null;
+  }
 }
 
-watch(job, (j) => {
-  if (j?.status === 'completed' && player.value?.id !== j.id) openPlayer(j);
-  if (j && j.status !== 'completed' && player.value) closePlayer();
+watch(() => job.value?.status === 'completed' ? job.value.id : '', (id) => {
+  closePlayer();
+  if (id) openPlayer(job.value);
 });
 
 onMounted(() => {
@@ -183,39 +248,59 @@ onUnmounted(() => {
   <main class="layout">
     <aside class="side">
       <ModelPicker v-model="model" kind="video" title="Video model" @manage="emit('manage')" />
-      <section aria-labelledby="video-set-h">
-        <h2 id="video-set-h">Settings</h2>
-        <label class="inline">Seconds <input v-model="seconds" class="num" type="number" min="0.5" max="15" step="0.5" /></label>
-        <label class="inline">Size <input v-model="size" class="num wide" type="text" placeholder="1344x768" spellcheck="false" /></label>
-        <label class="inline">Steps <input v-model="steps" class="num" type="number" min="2" max="200" placeholder="50" /></label>
-        <label class="inline">File
+      <section :key="model + ':' + pipeline" aria-labelledby="video-set-h">
+        <h2 id="video-set-h">{{ avatar ? 'Talking avatar' : 'Settings' }}</h2>
+        <template v-if="avatar">
+          <label class="block">Portrait {{ joi ? '(required)' : '(optional)' }}
+            <input type="file" accept="image/*" data-testid="portrait" @change="first = $event.target.files[0] || null" />
+          </label>
+          <label class="block">Speech {{ longcat ? '(required)' : '(optional)' }}
+            <input type="file" accept="audio/*" data-testid="speech" @change="audio = $event.target.files[0] || null" />
+          </label>
+        </template>
+        <template v-if="longcat">
+          <label class="inline">Frames per clip <input v-model="frames" class="num" type="number" min="5" max="93" step="4" /></label>
+          <label class="inline">Clips <input v-model="segments" class="num" type="number" min="1" step="1" /></label>
+          <p v-if="validClips" class="hint">{{ totalFrames }} frames · {{ (totalFrames / 25).toFixed(2) }} s at 25 fps · 8 steps per clip. {{ first ? 'The portrait sets the size.' : 'Use the prompt to describe your speaker.' }}</p>
+          <p v-else class="error" role="alert">Choose 5, 9, 13, …, 93 frames. Multiple clips need at least 17 frames each and overlap by 13. Maximum total 1,441 frames.</p>
+        </template>
+        <label v-else-if="!joi || !audio" class="inline">Seconds <input v-model="seconds" class="num" type="number" :min="joi ? 0.1 : 0.5" :max="joi ? 60 : 15" :step="joi ? 0.1 : 0.5" /></label>
+        <p v-if="joi" class="hint">{{ audio ? 'Speech sets the clip length.' : 'Add speech or choose the length of a silent clip.' }} Joi returns an MP4.</p>
+        <label v-if="!joi && !(longcat && first)" class="inline">Size <input v-model="size" class="num wide" type="text" :placeholder="longcat ? '832x480' : 'auto'" spellcheck="false" /></label>
+        <label v-if="!avatar" class="inline">Steps <input v-model="steps" class="num" type="number" min="2" max="200" placeholder="auto" /></label>
+        <label v-if="!joi" class="inline">File
           <select v-model="format" aria-label="Video file format">
             <option value="mp4">MP4 (H.264 + AAC)</option>
             <option value="webm">WebM (VP9 + Opus)</option>
             <option value="avi">AVI (Motion JPEG + PCM)</option>
           </select>
         </label>
-        <label class="inline">Seed <input v-model="seed" class="num" type="number" min="0" placeholder="random" /></label>
-        <p class="hint">At 24 frames a second, rounded up to 17 n + 5 frames; the size in multiples of 32. MiniMax-H3 is made for 5 to 15 seconds.</p>
-        <label class="block">First frame <input type="file" accept="image/*" @change="first = $event.target.files[0] || null" /></label>
-        <label class="block">Last frame <input type="file" accept="image/*" @change="last = $event.target.files[0] || null" /></label>
-        <label class="block">References (Ref2VA) <input type="file" accept="image/*,audio/*,video/*" multiple @change="refs = [...$event.target.files]" /></label>
-        <p class="hint">References are for a model set up from the release's Ref2VA/ folder, in the order the prompt names them.</p>
+        <label v-if="!joi" class="inline">Seed <input v-model="seed" class="num" type="number" min="0" :placeholder="longcat ? '42' : 'random'" /></label>
+        <template v-if="!avatar">
+          <p v-if="pipeline === 'h3'" class="hint">MiniMax-H3 uses 24 fps, rounded up to 17 n + 5 frames, and sizes in multiples of 32. It works best at 5 to 15 seconds.</p>
+          <label class="block">First frame <input type="file" accept="image/*" @change="first = $event.target.files[0] || null" /></label>
+          <label class="block">Last frame <input type="file" accept="image/*" @change="last = $event.target.files[0] || null" /></label>
+          <label v-if="pipeline === 'ltx'" class="block">Soundtrack (optional) <input type="file" accept="audio/*" @change="audio = $event.target.files[0] || null" /></label>
+          <template v-else>
+            <label class="block">References (Ref2VA) <input type="file" accept="image/*,audio/*,video/*" multiple @change="refs = [...$event.target.files]" /></label>
+            <p class="hint">Use a model set up from the release's Ref2VA/ folder and list references in the order the prompt names them.</p>
+          </template>
+        </template>
       </section>
     </aside>
 
     <section class="pane" aria-label="Video">
       <div class="stack">
-        <h2>Prompt</h2>
-        <textarea v-model="prompt" class="field big" rows="4" aria-label="Prompt" placeholder="A red fox trots across a snowy clearing at dawn, its breath steaming…"></textarea>
+        <h2>{{ joi ? 'Motion prompt (optional)' : 'Prompt' }}</h2>
+        <textarea v-model="prompt" class="field big" rows="4" aria-label="Prompt" :placeholder="avatar ? 'The speaker smiles and nods gently…' : 'A red fox trots across a snowy clearing at dawn, its breath steaming…'"></textarea>
         <div>
-          <button type="button" class="primary" :disabled="!model || !prompt.trim() || working" data-testid="video-generate" @click="generate">{{ working ? 'Starting…' : 'Generate video' }}</button>
+          <button type="button" class="primary" :disabled="!ready" data-testid="video-generate" @click="generate">{{ working ? 'Starting…' : 'Generate video' }}</button>
         </div>
-        <p v-if="!model" class="hint">Set up a video model first (MiniMax-H3, a release folder).</p>
+        <p v-if="!model" class="hint">Select a video model or set one up in Models.</p>
         <p v-if="error" class="error" role="alert">{{ error }}</p>
 
         <div v-if="job" class="job" data-testid="video-job">
-          <p class="title"><strong>{{ job.prompt }}</strong></p>
+          <p class="title"><strong>{{ job.prompt || job.model }}</strong></p>
           <p class="hint">{{ job.model }} · {{ job.size || 'auto size' }} · {{ job.seconds }} s{{ job.frames ? ` (${job.frames} frames)` : '' }}</p>
           <template v-if="['queued', 'in_progress'].includes(job.status)">
             <div class="bar" role="progressbar" :aria-valuenow="job.progress" aria-valuemin="0" aria-valuemax="100"><div class="fill" :style="{ width: `${job.progress}%` }"></div></div>
@@ -226,11 +311,12 @@ onUnmounted(() => {
           <template v-else>
             <p v-if="loadingPlayer" class="working" role="status">Opening the video…</p>
             <div v-if="player" class="player-box">
-              <video :src="player.url" controls playsinline class="screen" data-testid="video-player"></video>
+              <audio v-if="player.audioOnly" :src="player.url" controls></audio>
+              <video v-else :src="player.url" controls playsinline class="screen" data-testid="video-player"></video>
               <p class="hint">
-                {{ job.size }}, {{ job.frames }} frames{{ job.has_audio ? ', with sound' : ', no soundtrack' }} · {{ (player.bytes / 1e6).toFixed(1) }} MB ·
-                <a :href="player.url" :download="player.name">Download {{ player.name.split('.').pop().toUpperCase() }}</a>
-                <template v-if="player.wavUrl"> · <a :href="player.wavUrl" download="oxinfer-video.wav">Download WAV</a></template>
+                <template v-if="!player.audioOnly">{{ job.has_audio ? 'With sound' : 'Silent' }} · </template> {{ (player.bytes / 1e6).toFixed(1) }} MB ·
+                <a :href="player.url" :download="'oxinfer-video.' + player.ext">Download {{ player.ext.toUpperCase() }}</a>
+                <template v-if="!player.audioOnly && job.variants?.audio"> · <button type="button" class="link" :disabled="player.busy" @click="downloadAudio">{{ player.busy ? 'Fetching WAV…' : 'Download WAV' }}</button></template>
               </p>
             </div>
           </template>
@@ -240,13 +326,13 @@ onUnmounted(() => {
           <h2>Videos</h2>
           <ul class="plain list">
             <li v-for="j in jobs" :key="j.id" :class="{ on: j.id === selected }">
-              <button type="button" class="link" @click="selected = j.id">{{ j.prompt.length > 70 ? `${j.prompt.slice(0, 70)}…` : j.prompt }}</button>
+              <button type="button" class="link" @click="selected = j.id">{{ j.prompt?.length > 70 ? `${j.prompt.slice(0, 70)}…` : j.prompt || j.model }}</button>
               <span class="hint"> · {{ j.status === 'in_progress' || j.status === 'queued' ? `${j.progress}%` : STAGE[j.status] }}</span>
               <button type="button" class="link" @click="remove(j)">Delete</button>
             </li>
           </ul>
         </template>
-        <p v-else class="empty">Write a prompt, then press Generate video. Generating takes a long time; you can leave the page and come back.</p>
+        <p v-else class="empty">Once a job starts you can leave this page and return to see the result.</p>
       </div>
     </section>
   </main>

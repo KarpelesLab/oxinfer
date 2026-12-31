@@ -316,9 +316,7 @@ impl Entry {
                         let m = crate::advisor::lookup(&spec.source)?;
                         match m.kind {
                             crate::advisor::Kind::Embedding => Some((Kind::Embedding, None)),
-                            crate::advisor::Kind::Video if matches!(m.repo, crate::joi::REPO | crate::longcat_avatar::AVATAR_REPO) => {
-                                Some((Kind::Video, None))
-                            }
+                            crate::advisor::Kind::Video if !crate::magi2::is_repo(m.repo) => Some((Kind::Video, None)),
                             crate::advisor::Kind::Chat if m.repo == crate::neutrino::REPO => Some((Kind::Chat, None)),
                             crate::advisor::Kind::Segmentation => Some((Kind::Segmentation, None)),
                             crate::advisor::Kind::Chat if m.can(crate::advisor::Cap::Rerank) => Some((Kind::Rerank, None)),

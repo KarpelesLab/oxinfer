@@ -54,7 +54,7 @@ curl -fsS -H "Authorization: Bearer $OXINFER_KEY" "$OXINFER_URL/v1/videos" \
 
 Poll `GET /v1/videos/{id}` and fetch `GET /v1/videos/{id}/content` when completed. The service returns one MP4 with embedded sound. It does not supply separate WAV and thumbnail variants. Cancelling stops oxinfer waiting for the result. Work already submitted to Tencent's service may continue on its GPU.
 
-The JSON endpoint and the [MCP](mcp.md) tool `oxinfer_generate_video` accept the same fields. Send `first_frame` and `audio_input` as inline data URLs. Find the configured ID with `oxinfer_models` and poll with `oxinfer_video_jobs`. The prompt is optional. For a silent clip omit the audio and optionally specify `seconds` (CLI `--seconds`, 0.1 to 60, default 5). With speech the service derives the duration from the recording. Keep the combined media under 70 MiB and within the oxinfer request limit (64 MiB by default, including base64).
+The JSON endpoint and the [MCP](mcp.md) tool `oxinfer_generate_video` accept the same fields. Send `first_frame` and `audio_input` as inline data URLs. Select the alias on the web UI’s Video page or find the configured ID with `oxinfer_models` and poll with `oxinfer_video_jobs`. The prompt is optional. For a silent clip omit the audio and optionally specify `seconds` (CLI `--seconds`, 0.1 to 60, default 5). With speech the service derives the duration from the recording. Keep the combined media under 70 MiB and within the oxinfer request limit (64 MiB by default, including base64).
 
 Only an operator can configure the loopback port. The client cannot select the upstream address, service profile, sample cache or output location. Ordinary inference keys have access to explicitly configured aliases. The service accepts a single GPU job at a time. Use Tencent’s own player for live sessions.
 
@@ -71,3 +71,16 @@ oxinfer --model tencent/Joi-C1-Avatar --joi-cache "$JOI_MODEL_ROOT" --threads 8
 The converter writes the embedding and the first 50 layers to `models/qwen_text_encoder/llm_layers/`. It checks each SHA-256 against Tencent’s manifest before installing the file. Restart the same command to verify and reuse completed layers. A conflicting file stops conversion and stays untouched. Run Tencent’s `assets prepare` and `assets verify` commands afterward for the other components and GPU checks.
 
 On a Threadripper 9970X pinned to eight logical CPUs, conversion and hashing took 216 seconds, with 47.3 MiB peak resident memory. The embedding and first ten layers took 38 seconds versus 397 seconds for the same subset with Tencent’s Python converter at `cf860e4`. Those eleven files matched byte for byte. All 51 outputs matched the release hashes. These timings include disk I/O on a busy machine.
+
+## Checked locally
+
+On a 16 GB RTX 5080 with Tencent's `h3only352` profile, an original robot portrait
+and synthetic speech produced 39 frames at 352×352 and 24 fps with embedded AAC.
+Both the CLI and an authenticated MCP job returned playable MP4s. The test followed
+the job through the HTTP endpoint, decoded the downloaded clip and deleted the job.
+
+The Rust cache builder converted the full 51 files in 216 seconds on eight CPU cores
+with peak resident memory of 47.3 MiB. The embedding and first ten layers took
+38 seconds versus 397 seconds in the Python preparation run on the same cores.
+Those eleven files were byte-identical. Tencent's full asset verifier accepted
+the generated cache. These times depend on storage and host load.

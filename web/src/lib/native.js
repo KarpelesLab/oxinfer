@@ -108,6 +108,7 @@ function remoteEntry(c) {
     kind: c.kind,
     audio_out: c.audio_out,
     world_mode: c.world_mode,
+    video_pipeline: c.video_pipeline,
     loaded: c.loaded.length > 0,
     busy: false,
     memory: at?.memory || 0,
@@ -153,6 +154,7 @@ export function placeText(p) {
 
 /// What a model's state reads as: `loadLine`, and in a cluster where the model is.
 export function modelLine(m) {
+  if (m.video_pipeline === 'joi') return 'Managed by the local Joi service';
   const c = m.cluster;
   if (!c || (!m.remote && m.state !== 'unloaded')) return loadLine(m);
   const failed = c.members.find((x) => x.state === 'error');

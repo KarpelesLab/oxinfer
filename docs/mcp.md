@@ -199,6 +199,11 @@ runtime manages the weights, so a user key can use this route even with
 
 ## Run inference
 
+For video aliases, check `video_pipeline` in `oxinfer_models`. It identifies
+`joi`, `longcat-avatar`, `ltx` or `h3` even when a user key cannot see the source.
+After generation check `variants` for separate downloads. A video with an
+embedded soundtrack can have `has_audio: true` and no WAV.
+
 These tools require `model` and use the corresponding [server API](server.md).
 Pass extra native request fields in `params`, each field only once. Omit
 streaming options. Each call returns a complete result. Function calls

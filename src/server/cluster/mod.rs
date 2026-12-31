@@ -3163,6 +3163,15 @@ impl Cluster {
             let kind = super::web::cache_kind(&e);
             let audio_out = super::web::speaks(&e.path);
             let world_mode = (kind == Some("image") && crate::hunyuan_world::is_world(&e.path)).then_some("text");
+            let video_pipeline = (kind == Some("video")).then(|| {
+                if crate::ltx::is_ltx(&e.path) {
+                    "ltx"
+                } else if crate::longcat_avatar::is_avatar(&e.path) {
+                    crate::longcat_avatar::PIPELINE
+                } else {
+                    "h3"
+                }
+            });
             // (Its architecture, for the placement: which GPU backends decode it,
             // [`crate::advisor::family_decodes`].)
             let arch = (kind == Some("chat")).then(|| arch_of(&e)).flatten();
@@ -3174,7 +3183,7 @@ impl Cluster {
                 .and_then(|_| place::layer_work_cached(&e.path))
                 .map(|c| place::layer_work_json(&c));
             for spec in e.specs() {
-                let mut row = json!({"model": spec, "bytes": e.bytes, "name": e.name, "kind": kind, "audio_out": audio_out, "world_mode": world_mode, "arch": arch});
+                let mut row = json!({"model": spec, "bytes": e.bytes, "name": e.name, "kind": kind, "audio_out": audio_out, "world_mode": world_mode, "video_pipeline":video_pipeline, "arch": arch});
                 if let Some(w) = &work {
                     row["layer_work"] = w.clone();
                 }

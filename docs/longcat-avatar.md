@@ -80,7 +80,7 @@ curl localhost:8080/v1/videos -F model=talk -F prompt="A robot says hello" \
 Supply a prompt and one speech recording. The portrait sets the canvas. Without a portrait
 you can set `size` (default `832x480`). Each clip uses 8 steps and 5 to 93 frames of the
 form `4n+1` at 25 fps (default 93). Use `seconds` in place of `frames` to round to a clip.
-With more than one `segments`, each clip after the first adds `frames - 13` new frames.
+When `segments` exceeds one, each clip after the first adds `frames - 13` new frames.
 The maximum total is 1,441 frames. The default seed is 42. Poll the job ID or follow
 its events, then download the video, WAV or thumbnail. The same inputs work with
 [`oxinfer_generate_video`](mcp.md) using inline data URLs.
@@ -411,3 +411,11 @@ A full-size clip on the CPU was not run.
 - More than two clips in a row.
 - Windows, macOS, iOS, Android and wasm: compiled by the CI's checks, not run (no CUDA engine
   outside Linux / Windows with an NVIDIA GPU; the CPU path is plain Rust).
+
+## Repeated server jobs
+
+On a DGX Spark, a CUDA int8 job at 640×608 with 13 frames, a portrait and a speech
+recording took 63 seconds including model load. With the same loaded pipeline
+and inputs, two more jobs took 43.0 and 43.4 seconds with the encoder cache,
+and 45.8 seconds each with `avatar_cache=0`. All six MP4s matched the CLI
+output byte for byte at seed 42. Longer clips spend more of their time denoising.

@@ -1721,6 +1721,24 @@ impl Api {
         self.configured_runtime(id, crate::joi::REPO, self.opts.joi_port)
     }
 
+    /// A public pipeline name for choosing inputs, including for a server alias.
+    /// A user key must not need the model's source path or load options.
+    fn video_pipeline(&self, id: &str) -> Option<&'static str> {
+        let entry = self.models.lookup(id)?;
+        let source = &entry.spec.source;
+        if self.joi(id).is_some() {
+            return Some("joi");
+        }
+        #[cfg(feature = "media")]
+        if video::avatar::is_source(source) {
+            return Some(crate::longcat_avatar::PIPELINE);
+        }
+        if crate::ltx::is_repo(source) || self.models.path_of(&entry.spec).is_some_and(|p| crate::ltx::is_ltx(&p)) {
+            return Some("ltx");
+        }
+        Some("h3")
+    }
+
     /// A user key's request ([`keys::Role::User`]): inference, on a model that is downloaded.
     /// Everything else is refused before it is looked at, and nothing the request does on this
     /// thread reaches the hub ([`keys::no_fetch`]).
@@ -2706,10 +2724,17 @@ impl Api {
                         m["capabilities"] = json!(caps.iter().map(|c| c.as_str()).collect::<Vec<_>>());
                     }
                 }
-                if self.joi(&id).is_some() {
-                    m["runtime"] = json!("joi");
-                    m["capabilities"] = json!(["image-to-video", "image-input", "audio-input"]);
-                    m["modalities"] = json!({"input":["image","audio","text"],"output":["video"]});
+                if kind == Some(Kind::Video) {
+                    let pipeline = self.video_pipeline(&id);
+                    m["video_pipeline"] = json!(pipeline);
+                    if pipeline == Some("joi") {
+                        m["runtime"] = json!("joi");
+                        m["capabilities"] = json!(["image-to-video", "image-input", "audio-input"]);
+                        m["modalities"] = json!({"input":["image","audio","text"],"output":["video"]});
+                    } else if matches!(pipeline, Some(crate::longcat_avatar::PIPELINE | "ltx")) {
+                        m["capabilities"] = json!(["text-to-video", "image-to-video", "image-input", "audio-input"]);
+                        m["modalities"] = json!({"input":["text","image","audio"],"output":["video"]});
+                    }
                     return m;
                 }
                 if self.fermion(&id).is_some() {

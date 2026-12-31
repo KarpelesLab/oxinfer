@@ -919,6 +919,7 @@ fn the_models_of_the_cluster_from_any_member() {
                 "state",
                 "audio_out",
                 "world_mode",
+                "video_pipeline",
                 "loaded",
                 "loading",
                 "disk",

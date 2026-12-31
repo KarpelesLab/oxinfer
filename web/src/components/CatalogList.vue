@@ -234,6 +234,10 @@ function accelText(m) {
   return v.runs_on === 'catalog-only' ? '' : (v.accelerator || '').replace(/, streamed from disk$/, '');
 }
 
+const visiblePresets = computed(() => (props.catalog?.presets || []).filter((p) =>
+  group.value === 'all' || (p.pipeline === 'longcat-avatar' ? 'video' : 'image') === group.value,
+));
+
 function presetsOf(f) {
   return (props.catalog?.presets || []).filter((p) => f.members.some((m) => m.model === p.base));
 }
@@ -390,11 +394,11 @@ function clearFilters() {
       </tbody>
     </table>
 
-    <template v-if="catalog?.presets?.length && (group === 'all' || group === 'image') && !query && !caps.length">
+    <template v-if="visiblePresets.length && !query && !caps.length">
       <h3 class="presets-h">Presets</h3>
       <p class="hint">A catalog model with LoRAs and generation settings, set up under the preset's name (its LoRAs download with the first load).</p>
       <ul class="plain presets">
-        <li v-for="p in catalog.presets" :key="p.id" class="preset" :data-preset="p.id">
+        <li v-for="p in visiblePresets" :key="p.id" class="preset" :data-preset="p.id">
           <div class="preset-head">
             <strong class="mono">{{ p.id }}</strong>
             <span v-if="p.listed" class="badge good">Set up</span>

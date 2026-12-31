@@ -219,7 +219,7 @@ fn inventory(served: &Value, cluster: &Value, admin: bool) -> BTreeMap<String, V
             continue;
         };
         let mut row = json!({"id":id,"kind":m["kind"],"listed":true,"usable":true,"loaded":m["loaded"]==true});
-        for field in ["world_mode", "capabilities", "modalities", "runtime"] {
+        for field in ["world_mode", "video_pipeline", "capabilities", "modalities", "runtime"] {
             if !m[field].is_null() {
                 row[field] = m[field].clone();
             }
@@ -233,7 +233,7 @@ fn inventory(served: &Value, cluster: &Value, admin: bool) -> BTreeMap<String, V
         let row = rows
             .entry(id.to_owned())
             .or_insert_with(|| json!({"id":id,"listed":m["listed"],"usable":m["usable"]}));
-        for field in ["kind", "world_mode", "state", "audio_out"] {
+        for field in ["kind", "world_mode", "video_pipeline", "state", "audio_out"] {
             if !m[field].is_null() {
                 row[field] = m[field].clone();
             }

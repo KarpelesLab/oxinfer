@@ -1123,6 +1123,7 @@ fn models(api: &Api) -> Value {
                 "source": s.spec.source,
                 "options": s.spec.options.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>(),
                 "kind": s.kind.map(super::Kind::as_str),
+                "video_pipeline": s.kind.filter(|&k| k == super::Kind::Video).and_then(|_| api.video_pipeline(&s.spec.id)),
                 "world_mode": s.kind.filter(|&k| k == super::Kind::Image).and_then(|_| api.models.panorama_mode(&s.spec.id)),
                 "loaded": s.loaded,
                 "busy": s.busy,

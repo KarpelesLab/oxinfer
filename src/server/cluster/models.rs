@@ -106,6 +106,9 @@ impl View {
                         "id": s.spec.id, "kind": s.kind.map(Kind::as_str),
                         "source": s.spec.source, "loaded": s.loaded, "on_disk": path.is_some(),
                     });
+                    if s.kind == Some(Kind::Video) {
+                        model["video_pipeline"] = json!(api.video_pipeline(&s.spec.id));
+                    }
                     if s.kind == Some(Kind::Image) {
                         model["world_mode"] = json!(api.models.panorama_mode(&s.spec.id));
                     }
@@ -579,6 +582,7 @@ fn model_rows(api: &Api, seats: &[Seat], view: View, user: Option<&ApiRequest>) 
         kind: Option<String>,
         audio_out: Option<String>,
         world_mode: Option<String>,
+        video_pipeline: Option<String>,
         source: Option<String>,
         options: Vec<(String, String)>,
         listed: bool,
@@ -601,6 +605,7 @@ fn model_rows(api: &Api, seats: &[Seat], view: View, user: Option<&ApiRequest>) 
                         kind: None,
                         audio_out: None,
                         world_mode: None,
+                        video_pipeline: None,
                         source: None,
                         options: Vec::new(),
                         listed: true,
@@ -613,6 +618,7 @@ fn model_rows(api: &Api, seats: &[Seat], view: View, user: Option<&ApiRequest>) 
             row.kind = row.kind.take().or_else(|| own(m, "kind"));
             row.audio_out = row.audio_out.take().or_else(|| own(m, "audio_out"));
             row.world_mode = row.world_mode.take().or_else(|| own(m, "world_mode"));
+            row.video_pipeline = row.video_pipeline.take().or_else(|| own(m, "video_pipeline"));
             if row.source.is_none() {
                 row.source = own(m, "source");
                 if view == View::Full {
@@ -659,6 +665,7 @@ fn model_rows(api: &Api, seats: &[Seat], view: View, user: Option<&ApiRequest>) 
                 row.kind = row.kind.take().or_else(|| own(d, "kind"));
                 row.audio_out = row.audio_out.take().or_else(|| own(d, "audio_out"));
                 row.world_mode = row.world_mode.take().or_else(|| own(d, "world_mode"));
+                row.video_pipeline = row.video_pipeline.take().or_else(|| own(d, "video_pipeline"));
                 match row.at.iter_mut().find(|(seat, _)| *seat == n) {
                     Some((_, v)) => {
                         if v["disk"].is_null() {
@@ -686,6 +693,7 @@ fn model_rows(api: &Api, seats: &[Seat], view: View, user: Option<&ApiRequest>) 
                     kind: own(d, "kind"),
                     audio_out: own(d, "audio_out"),
                     world_mode: own(d, "world_mode"),
+                    video_pipeline: own(d, "video_pipeline"),
                     source: Some(spec.to_string()),
                     options: Vec::new(),
                     listed: false,
@@ -731,6 +739,7 @@ fn model_rows(api: &Api, seats: &[Seat], view: View, user: Option<&ApiRequest>) 
             // This allowlist is also the entire model record for a user key.
             let mut model = json!({
                 "id": r.id, "kind": r.kind, "audio_out": r.audio_out, "world_mode": r.world_mode,
+                "video_pipeline": r.video_pipeline,
                 "listed": r.listed, "usable": usable, "state": state, "loaded": loaded,
                 "loading": loading, "disk": disk, "split": split,
             });

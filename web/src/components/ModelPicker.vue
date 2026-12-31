@@ -3,7 +3,7 @@
 // of the server's models, or a downloaded one loaded here. Setting models up (the catalog,
 // downloads, the cache) is the Models view (`manage`). In a cluster the list is the cluster's:
 // each model says where it is, and a load goes to the member that suits it.
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { store, modelsOf, serves, modelLine, whereLine, loadModel, unloadModel, refresh, fmtBytes } from '../lib/native.js';
 
 const props = defineProps({
@@ -112,14 +112,15 @@ const fraction = computed(() => {
   return l?.total ? l.done / l.total : 0;
 });
 
-// Image models: the catalog's presets (a base model with LoRAs and settings, `kromoss-dmd2`) not
+// Image and video models: the catalog's presets (a base model with LoRAs and settings, `kromoss-dmd2`) not
 // listed yet; loading one fetches what it lacks.
 const presets = ref([]);
 const preset = ref('');
 async function loadPresets() {
-  if (props.kind !== 'image' || userKey.value) return;
+  if (!['image', 'video'].includes(props.kind) || userKey.value) return;
   try {
-    presets.value = (await store.api.get('api/web/presets')).data;
+    const { data } = await store.api.get('api/web/presets');
+    presets.value = data.filter((p) => (p.pipeline === 'longcat-avatar' ? 'video' : 'image') === props.kind);
   } catch {
     presets.value = [];
   }
@@ -140,10 +141,17 @@ async function loadPreset() {
   working.value = false;
 }
 
-onMounted(() => {
-  loadCache();
-  loadPresets();
-});
+// On a direct link the initial status can arrive after mount. Wait for the
+// role before requesting either management endpoint.
+watch(() => !!store.status && !userKey.value, (allowed) => {
+  if (allowed) {
+    loadCache();
+    loadPresets();
+  } else {
+    cached.value = [];
+    presets.value = [];
+  }
+}, { immediate: true });
 </script>
 
 <template>
@@ -161,7 +169,7 @@ onMounted(() => {
       </p>
       <p v-if="store.cluster && store.placed[current?.id]" class="hint" role="status">{{ store.placed[current.id] }}</p>
       <div v-if="moving && current.load?.total" class="bar" aria-hidden="true"><div class="fill" :style="{ width: `${(fraction * 100).toFixed(1)}%` }"></div></div>
-      <div v-if="!userKey" class="actions">
+      <div v-if="!userKey && current?.video_pipeline !== 'joi'" class="actions">
         <button v-if="current && !current.loaded && !moving" type="button" class="quiet" @click="loadCurrent">Load now</button>
         <button v-if="current && (current.loaded || moving)" type="button" class="quiet" :disabled="current.busy && !moving" @click="unload">{{ moving ? 'Cancel' : 'Unload' }}</button>
       </div>
