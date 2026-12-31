@@ -278,17 +278,23 @@ unsafe fn trellis_pairs<const K: usize, const TC: usize>(
             }
         }
         for (j, &a) in sums.iter().enumerate() {
-            let dst = job.y.add((c0 + j) * job.m.n_out + r);
-            let lo = _mm512_castps512_ps256(a);
-            let hi = _mm256_castsi256_ps(_mm512_extracti64x4_epi64::<1>(_mm512_castps_si512(a)));
-            *dst = reduce(lo, one) * scales[r];
-            *dst.add(1) = reduce(hi, one) * scales[r + 1];
+            store_pair(job, scales, c0 + j, r, a, one);
         }
         r += 2;
     }
     if TC <= 8 && r < r1 {
         rows8::<K, true, TC>(job, scales, table, c0, r, r1);
     }
+}
+
+/// Reduce each half independently and scale by its own output row.
+#[inline(always)]
+unsafe fn store_pair(job: &Job, scales: &[f32], token: usize, row: usize, a: __m512, one: bool) {
+    let dst = job.y.add(token * job.m.n_out + row);
+    let lo = _mm512_castps512_ps256(a);
+    let hi = _mm256_castsi256_ps(_mm512_extracti64x4_epi64::<1>(_mm512_castps_si512(a)));
+    *dst = reduce(lo, one) * scales[row];
+    *dst.add(1) = reduce(hi, one) * scales[row + 1];
 }
 
 /// Many LM8 tables have two exactly mirrored halves. Check the sign
@@ -325,16 +331,62 @@ unsafe fn rows16<const K: usize, const TC: usize, const MIRRORED: bool>(
     let groups = n / 16;
     let rb = groups * 2 * K;
     debug_assert_eq!(rb, job.m.row_bytes());
-    for r in r0..r1 {
+    let weights = |src: &[u8], g: usize| {
+        if MIRRORED {
+            debug_assert_eq!(K, 8);
+            lookup_mirrored(table.as_ptr(), src.as_ptr().add(g * 16))
+        } else {
+            lookup::<K>(table.as_ptr(), indices16::<K>(src, g * 2 * K))
+        }
+    };
+    // Each half of an accumulator holds the same eight sums as
+    // rows8, for two output rows at once. Keep a few pairs in flight
+    // so each input broadcast feeds more than one product. Leave
+    // registers for LM8's larger table and for more tokens.
+    let pairs = if TC <= 4 && K <= 6 {
+        4
+    } else if TC <= 6 {
+        2
+    } else {
+        1
+    };
+    let one = job.t == 1 || job.independent;
+    let mut r = r0;
+    while r + 2 * pairs <= r1 {
+        let rows = &job.m.data[r * rb..(r + 2 * pairs) * rb];
+        let mut sums = [[_mm512_setzero_ps(); TC]; 4];
+        for g in 0..groups {
+            for (p, pair) in sums[..pairs].iter_mut().enumerate() {
+                let (first, second) = rows[2 * p * rb..(2 * p + 2) * rb].split_at(rb);
+                let u = weights(first, g);
+                let v = weights(second, g);
+                // Join the low halves, then the high halves. Adding
+                // them in this order preserves each lane's rounding.
+                let lo = _mm512_shuffle_f32x4::<0x44>(u, v);
+                let hi = _mm512_shuffle_f32x4::<0xee>(u, v);
+                for (j, a) in pair.iter_mut().enumerate() {
+                    let ptr = job.x.as_ptr().add((c0 + j) * n + 16 * g);
+                    let x0 = _mm512_castsi512_ps(_mm512_broadcast_i64x4(_mm256_loadu_si256(ptr.cast())));
+                    let x1 = _mm512_castsi512_ps(_mm512_broadcast_i64x4(_mm256_loadu_si256(ptr.add(8).cast())));
+                    *a = _mm512_add_ps(*a, _mm512_mul_ps(lo, x0));
+                    *a = _mm512_add_ps(*a, _mm512_mul_ps(hi, x1));
+                }
+            }
+        }
+        for (p, pair) in sums[..pairs].iter().enumerate() {
+            let row = r + 2 * p;
+            for (j, &a) in pair.iter().enumerate() {
+                store_pair(job, scales, c0 + j, row, a, one);
+            }
+        }
+        r += 2 * pairs;
+    }
+    // Short blocks and any trailing rows.
+    for r in r..r1 {
         let src = &job.m.data[r * rb..(r + 1) * rb];
         let mut sums = [_mm256_setzero_ps(); TC];
         for g in 0..groups {
-            let w = if MIRRORED {
-                debug_assert_eq!(K, 8);
-                lookup_mirrored(table.as_ptr(), src.as_ptr().add(g * 16))
-            } else {
-                lookup::<K>(table.as_ptr(), indices16::<K>(src, g * 2 * K))
-            };
+            let w = weights(src, g);
             // The 16 products are independent. Add the first eight and
             // then the other eight into the same lanes, as in dot_row.
             for (j, a) in sums.iter_mut().enumerate() {
@@ -524,8 +576,9 @@ mod tests {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             (seed >> 32) as u32
         };
-        // Starting at row 1 leaves three pairs and one tail.
-        let rows = 8;
+        // Starting at row 1 leaves a full eight-row block, three
+        // additional pairs and an odd tail.
+        let rows = 16;
         for kind in [LM4, LM5, LM6, LM8, RTR1, RTR2, RTR3, RTR4] {
             for n in [32, 64, 96, 512, 2048, 16384] {
                 let rb = kind.row_bytes(n);
@@ -534,7 +587,13 @@ mod tests {
                     *v = next() as u8;
                 }
                 codes[rb..2 * rb].fill(255);
-                let table: Vec<_> = (0..table_len(kind)).map(|_| (next() % 2001) as f32 * 0.001 - 1.0).collect();
+                let mut table: Vec<_> = (0..table_len(kind)).map(|_| (next() % 2001) as f32 * 0.001 - 1.0).collect();
+                // Exercise both the unrestricted and symmetric LM8 lookups.
+                if kind == LM8 && n == 512 {
+                    for i in 0..128 {
+                        table[255 - i] = -table[i];
+                    }
+                }
                 let scales: Vec<_> = (0..rows).map(|r| r as f32 * 0.131 - 0.5).collect();
                 let m = matrix(kind, codes.into(), &scales, &table, rows, n).unwrap();
                 let mut got = vec![0f32; n];
