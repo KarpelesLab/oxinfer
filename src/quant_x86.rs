@@ -3,7 +3,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use super::{Q4Matrix, QBLOCK, QMatrix, RowOut, WeightInput};
-use crate::kernels::simd::f16c_to_f32;
+use crate::kernels::simd::{f16c_to_f32, reduce4};
 use std::arch::x86_64::*;
 
 /// Add with the sign of x, then truncate to round ties away. This is
@@ -64,14 +64,35 @@ impl Block for [__m256; 4] {
         _mm256_permutevar8x32_epi32(w, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7))
     }
 }
+
+/// Load a 32-value block and keep its maxima in 16 lanes so a
+/// caller can reduce several independent blocks together.
+#[inline(always)]
+unsafe fn load_wide<T: WeightInput>(p: *const T) -> ([__m512; 2], __m512) {
+    let v = [T::load16(p), T::load16(p.add(16))];
+    let mut m = _mm512_setzero_ps();
+    for x in v {
+        m = _mm512_max_ps(_mm512_abs_ps(x), m);
+    }
+    (v, m)
+}
+
+/// Four blocks share the reduction. Each maximum covers one block,
+/// ignoring NaNs in exactly the same way as a single load.
+#[inline(always)]
+unsafe fn load_four<T: WeightInput>(p: *const T) -> ([[__m512; 2]; 4], __m128) {
+    let mut values = [[_mm512_setzero_ps(); 2]; 4];
+    let mut maxima = [_mm512_setzero_ps(); 4];
+    for j in 0..4 {
+        (values[j], maxima[j]) = load_wide(p.add(j * QBLOCK));
+    }
+    (values, reduce4::<true>(maxima))
+}
+
 impl Block for [__m512; 2] {
     #[inline(always)]
     unsafe fn load<T: WeightInput>(p: *const T) -> (Self, f32) {
-        let v = [T::load16(p), T::load16(p.add(16))];
-        let mut m = _mm512_setzero_ps();
-        for x in v {
-            m = _mm512_max_ps(_mm512_abs_ps(x), m);
-        }
+        let (v, m) = load_wide(p);
         (v, _mm512_reduce_max_ps(m))
     }
     #[inline(always)]
@@ -89,11 +110,13 @@ impl Block for [__m512; 2] {
         let mut r = [_mm_setzero_si128(); 2];
         for (a, z) in self.into_iter().zip(&mut r) {
             let x = _mm512_mul_ps(a, _mm512_set1_ps(inv));
-            let x = _mm512_maskz_mov_ps(_mm512_cmp_ps_mask::<_CMP_ORD_Q>(x, x), x);
+            // Remember NaN lanes before clipping and zero them on
+            // conversion. In particular, infinity times zero casts to zero.
+            let valid = _mm512_cmp_ps_mask::<_CMP_ORD_Q>(x, x);
             let x = _mm512_min_ps(_mm512_set1_ps(hi), _mm512_max_ps(x, _mm512_set1_ps(lo)));
             let sign = _mm512_and_si512(_mm512_set1_epi32(i32::MIN), _mm512_castps_si512(x));
             let adj = _mm512_castsi512_ps(_mm512_or_si512(_mm512_set1_epi32(BIAS.to_bits() as i32), sign));
-            *z = _mm512_cvtsepi32_epi8(_mm512_cvttps_epi32(_mm512_add_ps(x, adj)));
+            *z = _mm512_cvtsepi32_epi8(_mm512_maskz_cvttps_epi32(valid, _mm512_add_ps(x, adj)));
         }
         _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(r[0]), r[1])
     }
@@ -202,7 +225,44 @@ pub(super) unsafe fn q4<T: WeightInput>(row: &[T], q: &mut [u8], s: &mut [u16]) 
 
 #[target_feature(enable = "avx2,f16c,fma,avx512f")]
 unsafe fn q4_wide<T: WeightInput>(row: &[T], q: &mut [u8], s: &mut [u16]) {
-    q4_row::<[__m512; 2], _>(row, q, s);
+    debug_assert_eq!(row.len(), s.len() * QBLOCK);
+    debug_assert_eq!(q.len() * 2, row.len());
+    // Four 32-value blocks share the peak reduction, half conversion
+    // and reciprocal. Select the signed maximum in input order, just as
+    // in q4_row, including ties and all-zero blocks.
+    let end = s.len() / 4 * 4;
+    for b in (0..end).step_by(4) {
+        let (values, m) = load_four(row.as_ptr().add(b * QBLOCK));
+        let mut peaks = [0f32; 4];
+        _mm_storeu_ps(peaks.as_mut_ptr(), m);
+        let mut signed = [0f32; 4];
+        for j in 0..4 {
+            if peaks[j] != 0.0 {
+                let first = values[j].mask(peaks[j]).trailing_zeros() as usize;
+                signed[j] = row[(b + j) * QBLOCK + first].f32();
+            }
+        }
+        let h = _mm_cvtps_ph::<0>(_mm_div_ps(_mm_loadu_ps(signed.as_ptr()), _mm_set1_ps(-8.0)));
+        _mm_storel_epi64(s.as_mut_ptr().add(b).cast(), h);
+        let scale = _mm_cvtph_ps(h);
+        let nonzero = _mm_cmpneq_ps(scale, _mm_setzero_ps());
+        let one = _mm_set1_ps(1.0);
+        let reciprocal = _mm_div_ps(one, _mm_blendv_ps(one, scale, nonzero));
+        let mut inv = [0f32; 4];
+        _mm_storeu_ps(inv.as_mut_ptr(), _mm_and_ps(nonzero, reciprocal));
+        for j in 0..4 {
+            store_q4(values[j], inv[j], q.as_mut_ptr().add((b + j) * 16));
+        }
+    }
+    q4_row::<[__m512; 2], _>(&row[end * QBLOCK..], &mut q[end * 16..], &mut s[end..]);
+}
+
+#[inline(always)]
+unsafe fn store_q4<B: Block>(v: B, inv: f32, dst: *mut u8) {
+    let w = _mm256_add_epi8(v.pack(inv, -8.0, 7.0), _mm256_set1_epi8(8));
+    let lo = _mm256_castsi256_si128(w);
+    let hi = _mm256_extracti128_si256::<1>(w);
+    _mm_storeu_si128(dst.cast(), _mm_or_si128(lo, _mm_slli_epi16::<4>(hi)));
 }
 
 #[inline(always)]
@@ -224,10 +284,7 @@ unsafe fn q4_row<B: Block, T: WeightInput>(row: &[T], q: &mut [u8], s: &mut [u16
         *d = _mm_cvtsi128_si32(h) as u16;
         let scale = _mm_cvtss_f32(_mm_cvtph_ps(h));
         let inv = if scale != 0.0 { 1.0 / scale } else { 0.0 };
-        let w = _mm256_add_epi8(v.pack(inv, -8.0, 7.0), _mm256_set1_epi8(8));
-        let lo = _mm256_castsi256_si128(w);
-        let hi = _mm256_extracti128_si256::<1>(w);
-        _mm_storeu_si128(q.as_mut_ptr().add(b * 16).cast(), _mm_or_si128(lo, _mm_slli_epi16::<4>(hi)));
+        store_q4(v, inv, q.as_mut_ptr().add(b * 16));
     }
 }
 
@@ -618,6 +675,11 @@ mod tests {
         compare(&w);
         let bits: Vec<_> = w.iter().map(|v| (v.to_bits() >> 16) as u16).collect();
         compare(&bits);
+        for blocks in 1..=9 {
+            let range = QBLOCK..(blocks + 1) * QBLOCK;
+            compare(&w[range.clone()]);
+            compare(&bits[range]);
+        }
         let xa = crate::quant::quantize_act_with(&w, 1, w.len(), true, false);
         for (b, blk) in w.as_chunks::<QBLOCK>().0.iter().enumerate() {
             let mut q = [0i8; QBLOCK];
