@@ -1037,10 +1037,6 @@ fn map_part(path: &Path) -> Result<ModelFiles> {
     files.with_context(|| path.display().to_string())
 }
 
-fn open_part(path: &Path) -> Result<&'static ModelFiles> {
-    Ok(Box::leak(Box::new(map_part(path)?)))
-}
-
 fn video_vae_config(path: &Path, files: &ModelFiles, original: bool) -> Result<serde_json::Value> {
     if original {
         release_vae_json(path.parent().context("video VAE folder")?)
@@ -1124,7 +1120,7 @@ pub struct VideoPipeline {
     /// The release partition the folder is (`fl2va`, `ref2va`), when it says.
     pub partition: Option<String>,
     /// Only the full encoder needs separate weights and a diffusers config.
-    encoder_source: Option<(&'static ModelFiles, serde_json::Value)>,
+    encoder_source: Option<(std::sync::Arc<ModelFiles>, serde_json::Value)>,
     /// The sigma shifts of the video and audio schedules.
     pub shifts: (f32, f32),
     /// A corrector on the video velocity ([`super::corrector`]; Sulphur-3's `s3_corrector`).
@@ -1336,14 +1332,14 @@ impl VideoPipeline {
         }
         let release = partition.is_some();
         let tpath = part(&src.transformer, "transformer")?;
-        let dit_files = open_part(&tpath)?;
+        let dit_files = map_part(&tpath)?;
         let cfg = if tpath.is_file() {
-            DitConfig::from_files(dit_files)
+            DitConfig::from_files(&dit_files)
                 .with_context(|| format!("{}: not a MiniMax-H3 transformer in ComfyUI's layout", tpath.display()))?
         } else {
             DitConfig::load(&tpath)?
         };
-        let dit = Dit::load(cfg, dit_files, None)?;
+        let dit = Dit::load_owned(cfg, dit_files, None)?;
         if !dit.has_audio() {
             bail!("{}: the transformer has no audio stream (not MiniMax-H3)", tpath.display());
         }
@@ -1362,8 +1358,8 @@ impl VideoPipeline {
         } else {
             let json = video_vae_config(&vpath, &files, release && src.vae.is_none())?;
             let cfg = VaeConfig::from_json(&json)?;
-            let files: &ModelFiles = Box::leak(Box::new(files));
-            (VaeDecoder::load(cfg, files)?, Some((files, json)))
+            let files = std::sync::Arc::new(files);
+            (VaeDecoder::load_owned(cfg, files.clone())?, Some((files, json)))
         };
         if vae.cfg.axes != 3 {
             bail!("{}: not a video VAE", vpath.display());
@@ -1827,6 +1823,25 @@ pub fn load_with_options(src: &str, opts: &[(&str, &str)], cache_dir: Option<&Pa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_mapping_follows_decoder() {
+        let dir = crate::testdir::path("h3-video-mapping");
+        super::super::tiny::write_tiny_video_release(&dir).unwrap();
+        let (owner, mut decoder) = {
+            let pipe = VideoPipeline::load(&dir, &dir.join("text_encoder")).unwrap();
+            let (files, _) = pipe.encoder_source.as_ref().unwrap();
+            (std::sync::Arc::downgrade(files), pipe.vae)
+        };
+        assert!(owner.upgrade().is_some());
+        decoder.gpu = false;
+        let z = vec![0.0; decoder.cfg.latent_channels * 7 * 4 * 4];
+        let (pixels, frames) = decoder.decode_video(&z, 7, 4, 4).unwrap();
+        assert!(frames > 0 && !pixels.is_empty() && pixels.iter().all(|x| x.is_finite()));
+        drop(decoder);
+        assert!(owner.upgrade().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn geometry_helpers() {

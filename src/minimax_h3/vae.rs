@@ -221,6 +221,8 @@ pub struct VaeDecoder<'a> {
     /// Allow an accelerator for whole-pass sessions and the compact video VAE.
     pub gpu: bool,
     model: Decoder<'a>,
+    // The mapping must outlive the private weights and the session.
+    _source: Option<std::sync::Arc<ModelFiles>>,
 }
 
 enum Decoder<'a> {
@@ -281,6 +283,16 @@ impl super::stack_dev::Source for VitPass<'_, '_> {
             norm_qk: None,
             scale: Some((&b.scale1, &b.scale2)),
         })
+    }
+}
+
+impl VaeDecoder<'static> {
+    pub(super) fn load_owned(cfg: VaeConfig, source: std::sync::Arc<ModelFiles>) -> Result<Self> {
+        // SAFETY: the stable allocation is retained by the decoder itself.
+        // Only its private Vit weights borrow it. No borrowed layer escapes.
+        let mut vae = Self::load(cfg, unsafe { &*std::sync::Arc::as_ptr(&source) })?;
+        vae._source = Some(source);
+        Ok(vae)
     }
 }
 
@@ -368,6 +380,7 @@ impl<'a> VaeDecoder<'a> {
             cfg,
             gpu: true,
             model: Decoder::Vit(Box::new(weights)),
+            _source: None,
         })
     }
 
@@ -376,6 +389,7 @@ impl<'a> VaeDecoder<'a> {
             cfg: Taeh3::config(),
             gpu: true,
             model: Decoder::Compact(Box::new(model)),
+            _source: None,
         }
     }
 

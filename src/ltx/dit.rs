@@ -150,6 +150,8 @@ pub struct Connector<'a> {
     dim: usize,
     max_pos: f32,
     theta: f64,
+    // A public connector can be moved out of the transformer.
+    pub(super) source: Option<std::sync::Arc<ModelFiles>>,
 }
 
 impl<'a> Connector<'a> {
@@ -170,6 +172,7 @@ impl<'a> Connector<'a> {
             dim,
             max_pos,
             theta,
+            source: None,
         })
     }
 
@@ -334,6 +337,7 @@ pub struct Dit<'a> {
     /// The device twins, made on the first device pass.
     twins: std::sync::OnceLock<Box<super::device::Twins<'a>>>,
     session: std::sync::Mutex<Option<Box<dyn crate::gpu::dit::LtxSession>>>,
+    pub(super) source: Option<std::sync::Arc<ModelFiles>>,
 }
 
 /// The tensor-name prefix of a transformer file (ComfyUI's `model.diffusion_model.`, or none).
@@ -342,6 +346,19 @@ pub fn prefix(files: &ModelFiles) -> &'static str {
         "model.diffusion_model."
     } else {
         ""
+    }
+}
+
+impl Dit<'static> {
+    pub(super) fn load_owned(source: std::sync::Arc<ModelFiles>) -> Result<Self> {
+        // SAFETY: the allocation stays at a fixed address. Private layers
+        // and their device views drop before source. Each independently
+        // movable connector and its device views retain their own owners.
+        let mut dit = Self::load(unsafe { &*std::sync::Arc::as_ptr(&source) })?;
+        dit.video_connector.source = Some(source.clone());
+        dit.audio_connector.source = Some(source.clone());
+        dit.source = Some(source);
+        Ok(dit)
     }
 }
 
@@ -436,6 +453,7 @@ impl<'a> Dit<'a> {
             lora_gain: None,
             twins: std::sync::OnceLock::new(),
             session: std::sync::Mutex::new(None),
+            source: None,
         })
     }
 

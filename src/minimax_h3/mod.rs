@@ -246,7 +246,7 @@ impl Pipeline {
             bail!("{}: not a MiniMax-H3-Image release", dir.display());
         }
         let tdir = dir.join("transformer");
-        let dit_files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&tdir, false)?));
+        let dit_files = ModelFiles::open(&tdir, false)?;
         let index: serde_json::Value = crate::config::read_config(&dir.join("model_index.json"))?;
         let heads = index
             .get("_minimax_h3")
@@ -254,10 +254,10 @@ impl Pipeline {
             .and_then(|v| v.as_str())
             .map(|f| ModelFiles::open(&dir.join(f), false))
             .transpose()?;
-        let dit = Dit::load(DitConfig::load(&tdir)?, dit_files, heads.as_ref())?;
+        let dit = Dit::load_owned(DitConfig::load(&tdir)?, dit_files, heads.as_ref())?;
         let vdir = dir.join("vae");
-        let vae_files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&vdir, false)?));
-        let vae = VaeDecoder::load(VaeConfig::load(&vdir)?, vae_files)?;
+        let vae_files = ModelFiles::open(&vdir, false)?;
+        let vae = VaeDecoder::load_owned(VaeConfig::load(&vdir)?, vae_files.into())?;
         let pdd: serde_json::Value = crate::config::read_config(&dir.join("pdd_config.json"))?;
         let sigmas: Vec<f32> = pdd
             .get("sigmas")
@@ -294,10 +294,10 @@ impl Pipeline {
         if !is_h3_image_file(transformer) {
             bail!("{}: not a single-file MiniMax-H3-Image transformer", transformer.display());
         }
-        let dit_files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open_file(transformer, false)?));
-        let cfg = DitConfig::from_files(dit_files)?;
-        let dit = Dit::load(cfg, dit_files, None)?;
-        let sigmas = dit::comfy_pdd_sigmas(dit_files).unwrap_or_else(|| PDD_SIGMAS.to_vec());
+        let dit_files = ModelFiles::open_file(transformer, false)?;
+        let cfg = DitConfig::from_files(&dit_files)?;
+        let sigmas = dit::comfy_pdd_sigmas(&dit_files).unwrap_or_else(|| PDD_SIGMAS.to_vec());
+        let dit = Dit::load_owned(cfg, dit_files, None)?;
         if sigmas.len() != dit.n_heads() + 1 {
             bail!("{} sigmas for {} output heads", sigmas.len(), dit.n_heads());
         }
@@ -307,8 +307,7 @@ impl Pipeline {
         } else {
             (ModelFiles::open(vae, false)?, VaeConfig::load(vae)?)
         };
-        let vae_files: &'static ModelFiles = Box::leak(Box::new(vae_files));
-        let vae_dec = VaeDecoder::load(vcfg, vae_files).with_context(|| format!("image VAE {}", vae.display()))?;
+        let vae_dec = VaeDecoder::load_owned(vcfg, vae_files.into()).with_context(|| format!("image VAE {}", vae.display()))?;
         if vae_dec.cfg.axes != 2 || vae_dec.cfg.latent_channels != dit.cfg.in_channels {
             bail!("{}: not MiniMax-H3-Image's VAE", vae.display());
         }

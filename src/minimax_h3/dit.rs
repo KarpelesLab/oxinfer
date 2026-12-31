@@ -446,6 +446,8 @@ pub struct Dit<'a> {
     /// The session's view of int8 layers and LoRA side paths, made on the first device pass.
     twins: std::sync::OnceLock<crate::ltx::device::Twins<'a>>,
     session: std::sync::Mutex<Option<Box<dyn crate::gpu::dit::H3Session>>>,
+    // Last, after every view of mapped weights and device session.
+    _source: Option<std::sync::Arc<ModelFiles>>,
 }
 
 impl super::stack_dev::Source for Dit<'_> {
@@ -499,6 +501,18 @@ pub struct Packed<'p> {
     pub timestep_index: &'p [usize],
     /// Each row's modality tag.
     pub tags: &'p [u8],
+}
+
+impl Dit<'static> {
+    pub(super) fn load_owned(cfg: DitConfig, files: ModelFiles, heads: Option<&ModelFiles>) -> Result<Self> {
+        let source = std::sync::Arc::new(files);
+        // SAFETY: the allocation is stable. All borrowing layers and their
+        // device views are private to this Dit, which retains the source
+        // until after they drop. Loading copies any separate output heads.
+        let mut dit = Self::load(cfg, unsafe { &*std::sync::Arc::as_ptr(&source) }, heads)?;
+        dit._source = Some(source);
+        Ok(dit)
+    }
 }
 
 impl<'a> Dit<'a> {
@@ -691,6 +705,7 @@ impl<'a> Dit<'a> {
             gpu_inputs: None,
             twins: Default::default(),
             session: Default::default(),
+            _source: None,
             cfg,
         })
     }

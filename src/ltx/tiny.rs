@@ -910,6 +910,28 @@ mod tests {
     }
 
     #[test]
+    fn monolith_mapping_follows_connectors_and_device_views() {
+        use std::sync::Arc;
+        let d = TempDir::new("mapped23");
+        write_tiny_release_23(&d.0).unwrap();
+        for keep_views in [false, true] {
+            let (owner, connector, views) = {
+                let paths = super::super::locate(&d.0.to_string_lossy(), None, &Default::default(), Some(&d.0)).unwrap();
+                let pipe = Pipeline::load(paths).unwrap();
+                let files = pipe.vae_files.as_ref().unwrap();
+                assert!(Arc::ptr_eq(files, pipe.dit.video_connector.source.as_ref().unwrap()));
+                let views = keep_views.then(|| super::super::device::Twins::build(&pipe.dit));
+                (Arc::downgrade(files), pipe.dit.video_connector, views)
+            };
+            assert!(owner.upgrade().is_some());
+            drop(connector);
+            assert_eq!(owner.upgrade().is_some(), keep_views);
+            drop(views);
+            assert!(owner.upgrade().is_none());
+        }
+    }
+
+    #[test]
     fn tiny_release_23() {
         use super::super::{FetchOptions, Variant, v23};
         let d = TempDir::new("release23");

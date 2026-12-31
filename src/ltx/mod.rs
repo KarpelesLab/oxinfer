@@ -897,7 +897,7 @@ pub struct Pipeline {
     /// `reference_downscale_factor` / `reference_temporal_scale_factor`.
     lora_switch: std::sync::Arc<std::sync::atomic::AtomicBool>,
     reference_factors: (usize, usize),
-    vae_files: Option<&'static ModelFiles>,
+    vae_files: Option<std::sync::Arc<ModelFiles>>,
 }
 
 /// How one denoising stage runs.
@@ -952,10 +952,10 @@ pub fn parse_version(v: &str) -> Vec<u32> {
 /// sampler (eta 1) from LTX-2.5 on, with plain Euler steps before.
 pub const ANCESTRAL_SINCE: [u32; 2] = [2, 5];
 
-fn open_static(p: &Path) -> Result<&'static ModelFiles> {
-    Ok(Box::leak(Box::new(
+fn open_mapped(p: &Path) -> Result<std::sync::Arc<ModelFiles>> {
+    Ok(std::sync::Arc::new(
         ModelFiles::open_file(p, false).with_context(|| format!("open {}", p.display()))?,
-    )))
+    ))
 }
 
 /// Progress of a run: `(stage, done, total)`.
@@ -963,8 +963,8 @@ pub type Progress<'a> = &'a mut dyn FnMut(&str, usize, usize);
 
 impl Pipeline {
     pub fn load(paths: Paths) -> Result<Self> {
-        let files = open_static(&paths.transformer)?;
-        let mut dit = Dit::load(files)?;
+        let files = open_mapped(&paths.transformer)?;
+        let mut dit = Dit::load_owned(files.clone())?;
         let lora_switch = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         let mut reference_factors = (1, 1);
         if !paths.loras.is_empty() {
@@ -982,7 +982,12 @@ impl Pipeline {
             }
             None => None,
         };
-        let vae_files = paths.video_vae.as_deref().map(open_static).transpose()?;
+        // LTX-2.3 packages both the transformer and VAE in one file.
+        let vae_files = match &paths.video_vae {
+            Some(p) if p == &paths.transformer => Some(files.clone()),
+            Some(p) => Some(open_mapped(p)?),
+            None => None,
+        };
         Ok(Self {
             #[cfg(feature = "server")]
             contexts: Default::default(),
@@ -1052,6 +1057,7 @@ impl Pipeline {
     pub fn image_crf(&self) -> u32 {
         let version = self
             .vae_files
+            .as_deref()
             .and_then(|f| f.metadata("model_version"))
             .map(parse_version)
             .unwrap_or_default();
@@ -1205,8 +1211,8 @@ impl Pipeline {
         }
     }
 
-    fn vae_files(&self) -> Result<&'static ModelFiles> {
-        self.vae_files
+    fn vae_files(&self) -> Result<&ModelFiles> {
+        self.vae_files.as_deref()
             .with_context(|| format!("{} needs its video VAE (LTX-2.5: vae/ltx-2.5-video-vae-conv-bf16.safetensors or vae/ltx-2.5-video-vae-bf16.safetensors; LTX-2.3: its checkpoint's)", self.name()))
     }
 

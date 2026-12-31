@@ -42,6 +42,8 @@ pub(crate) struct Twins<'a> {
     /// rather than their products with the scales rounded to half.
     pub(crate) unit_scales: bool,
     out_scales: HashMap<usize, Vec<f32>>,
+    // Device views borrow the transformer and both independently replaceable connectors.
+    _sources: [Option<std::sync::Arc<crate::safetensors::ModelFiles>>; 3],
 }
 
 /// A layer's LoRA updates as one side path: `down` (each update's rank rows at its fixed scale)
@@ -161,8 +163,15 @@ fn fp8_twin<'a>(d: &DLin<'a>, unit: bool) -> Option<(crate::model::Lin<'a>, Opti
 }
 
 impl<'a> Twins<'a> {
-    pub(crate) fn build(dit: &Dit<'a>) -> Self {
-        let mut t = Self::default();
+    pub(super) fn build(dit: &Dit<'a>) -> Self {
+        let mut t = Self {
+            _sources: [
+                dit.source.clone(),
+                dit.video_connector.source.clone(),
+                dit.audio_connector.source.clone(),
+            ],
+            ..Default::default()
+        };
         dit.for_each_block_layer(&mut |d, gate| t.add(d, gate));
         t
     }

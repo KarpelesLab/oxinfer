@@ -181,6 +181,7 @@ pub struct Corrector {
     /// None: some layer has no such form).
     twins: std::sync::OnceLock<Option<Vec<[Pair; 8]>>>,
     session: std::sync::Mutex<Option<Box<dyn crate::gpu::dit::CorrSession>>>,
+    _source: std::sync::Arc<ModelFiles>,
 }
 
 /// A float32 layer as `hi + lo` float16 matrices, and its bias.
@@ -313,9 +314,10 @@ fn rope_segment(x: &mut [f32], pos: &[f32], heads: usize, dh: usize, start: usiz
 impl Corrector {
     /// Loads a corrector file (its architecture from the `h3_corrector` metadata entry).
     pub fn load(path: &Path) -> Result<Self> {
-        let files: &'static ModelFiles = Box::leak(Box::new(
-            ModelFiles::open_file(path, false).with_context(|| format!("H3 corrector {}", path.display()))?,
-        ));
+        let source = std::sync::Arc::new(ModelFiles::open_file(path, false).with_context(|| format!("H3 corrector {}", path.display()))?);
+        // SAFETY: all layers referencing this stable allocation are private
+        // and drop before the corrector releases its final field.
+        let files = unsafe { &*std::sync::Arc::as_ptr(&source) };
         let meta = files
             .metadata("h3_corrector")
             .with_context(|| format!("{}: not an H3 corrector (no h3_corrector metadata entry)", path.display()))?;
@@ -375,6 +377,7 @@ impl Corrector {
             gpu: true,
             twins: Default::default(),
             session: Default::default(),
+            _source: source,
             cfg,
         })
     }
