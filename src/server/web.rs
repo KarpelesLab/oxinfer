@@ -670,8 +670,8 @@ pub(crate) fn cache_kind(e: &crate::model_cache::Entry) -> Option<&'static str> 
 
 fn cache(api: &Api) -> ApiResult<Value> {
     let cache_dir = api.models.cache_dir();
-    let mut v = crate::model_cache::to_json(cache_dir)?;
     let entries = crate::model_cache::list(cache_dir)?;
+    let mut v = crate::model_cache::entries_json(cache_dir, &entries);
     let catalog: Vec<&str> = crate::advisor::CATALOG.iter().map(|m| m.repo).collect();
     if let Some(list) = v["entries"].as_array_mut() {
         for (j, e) in list.iter_mut().zip(&entries) {

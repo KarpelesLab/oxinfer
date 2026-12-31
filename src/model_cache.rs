@@ -219,12 +219,21 @@ fn secs(t: std::io::Result<std::time::SystemTime>) -> Option<u64> {
 fn walk(dir: &Path, rel: &str, depth: usize, acc: &mut (u64, usize, Option<u64>, Vec<String>)) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for e in rd.flatten() {
-        let Ok(md) = e.path().symlink_metadata() else { continue };
-        let name = e.file_name().to_string_lossy().into_owned();
-        let path = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+        // DirEntry::metadata never follows a symlink. Only directories
+        // and actual model files need a relative path in the inventory.
+        let Ok(md) = e.metadata() else { continue };
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        let relative = || {
+            if rel.is_empty() {
+                name.to_string()
+            } else {
+                format!("{rel}/{name}")
+            }
+        };
         if md.is_dir() {
             if depth < 8 {
-                walk(&e.path(), &path, depth + 1, acc);
+                walk(&e.path(), &relative(), depth + 1, acc);
             }
         } else if md.is_file() {
             if name == LAST_USED_FILE {
@@ -233,10 +242,12 @@ fn walk(dir: &Path, rel: &str, depth: usize, acc: &mut (u64, usize, Option<u64>,
             acc.0 += md.len();
             acc.1 += 1;
             acc.2 = acc.2.max(secs(md.modified()));
-            let lower = name.to_ascii_lowercase();
+            if !name.as_bytes().last_chunk::<5>().is_some_and(|s| s.eq_ignore_ascii_case(b".gguf")) {
+                continue;
+            }
             let later_part = matches!(crate::gguf::split_name(&name), Some((_, i, _, _)) if i > 1);
-            if lower.ends_with(".gguf") && !crate::gguf::is_mmproj_name(&lower) && !crate::gguf::is_ngram_name(&lower) && !later_part {
-                acc.3.push(path);
+            if !later_part && !crate::gguf::is_mmproj_name(&name) && !crate::gguf::is_ngram_name(&name) {
+                acc.3.push(relative());
             }
         }
     }
@@ -296,10 +307,10 @@ pub fn list(cache_dir: Option<&Path>) -> Result<Vec<Entry>> {
     let mut out: Vec<Entry> = rd
         .flatten()
         .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
-        .filter(|e| e.path().symlink_metadata().is_ok_and(|m| m.is_dir() || m.file_type().is_symlink()))
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir() || t.is_symlink()))
         .filter_map(|e| entry_at(&e.path()).ok())
         .collect();
-    out.sort_by_key(|a| a.name.to_lowercase());
+    out.sort_by_cached_key(|a| a.name.to_lowercase());
     Ok(out)
 }
 
@@ -420,15 +431,19 @@ pub fn disk_space(cache_dir: Option<&Path>) -> Option<(u64, u64)> {
 /// The cache as JSON: `{"path", "free", "total", "entries": [...]}` (the C API's and the web
 /// GUI's format).
 pub fn to_json(cache_dir: Option<&Path>) -> Result<serde_json::Value> {
-    let entries = list(cache_dir)?;
+    Ok(entries_json(cache_dir, &list(cache_dir)?))
+}
+
+/// Allow the web server to attach live status to the same snapshot it serializes.
+pub(crate) fn entries_json(cache_dir: Option<&Path>, entries: &[Entry]) -> serde_json::Value {
     let disk = disk_space(cache_dir);
-    Ok(serde_json::json!({
+    serde_json::json!({
         "path": root(cache_dir).display().to_string(),
         "free": disk.map(|d| d.0),
         "total": disk.map(|d| d.1),
         "bytes": entries.iter().map(|e| e.bytes).sum::<u64>(),
         "entries": entries.iter().map(Entry::to_json).collect::<Vec<_>>(),
-    }))
+    })
 }
 
 #[cfg(test)]
@@ -512,6 +527,34 @@ mod tests {
         assert!(m.contains("for example o/r:IQ2_S (its quants: IQ2_S)"), "{m}");
         // No quant to name.
         assert!(pick_quant_message("o/r", &["model.gguf"]).contains("o/r/FILE: model.gguf"));
+    }
+
+    #[test]
+    fn inventory_keeps_one_snapshot_and_only_first_shards() {
+        let root = tmp("inventory");
+        let nested = root.join("org--one/weights");
+        std::fs::create_dir_all(&nested).unwrap();
+        for name in [
+            "first-01-of-02.gguf",
+            "first-02-of-02.gguf",
+            "second.GGUF",
+            "MMProj-F16.GGUF",
+            "f",
+            "文",
+        ] {
+            std::fs::write(nested.join(name), b"x").unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(nested.join("f"), nested.join("ignored.gguf")).unwrap();
+        let entries = list(Some(&root)).unwrap();
+        assert_eq!(entries[0].ggufs, ["weights/first-01-of-02.gguf", "weights/second.GGUF"]);
+        assert_eq!(entries[0].files, 6);
+        std::fs::write(nested.join("new.gguf"), b"1").unwrap();
+        let snapshot = entries_json(Some(&root), &entries);
+        assert_eq!(snapshot["bytes"], 6);
+        assert_eq!(snapshot["entries"][0], entries[0].to_json());
+        assert_eq!(to_json(Some(&root)).unwrap()["bytes"], 7);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
