@@ -357,15 +357,27 @@ impl Linear {
         if w.len() != n_out * n_in {
             bail!("weight has {} values, expected {n_out}x{n_in}", w.len());
         }
-        Ok(Self {
-            w: Lin::bf16_owned(to_bf16_pages(w)),
+        Ok(Self::new(Lin::bf16_owned(to_bf16_pages(w)), n_out, n_in, b))
+    }
+
+    /// Keep all 24 bits of a float32 significand in a single matrix.
+    pub(crate) fn from_f32(w: &[f32], n_out: usize, n_in: usize, b: Option<Vec<f32>>) -> Result<Self> {
+        if w.len() != n_out * n_in || b.as_ref().is_some_and(|v| v.len() != n_out) {
+            bail!("expected a {n_out}x{n_in} matrix with an optional bias of {n_out} values");
+        }
+        Ok(Self::new(f32_lin(w, n_out, n_in), n_out, n_in, b))
+    }
+
+    fn new(w: Lin<'static>, n_out: usize, n_in: usize, b: Option<Vec<f32>>) -> Self {
+        Self {
+            w,
             b,
             n_out,
             n_in,
             lo: None,
             padded: std::sync::OnceLock::new(),
             exact: None,
-        })
+        }
     }
 
     /// `x` is `[rows, n_in]`; returns `[rows, n_out]`.
@@ -434,14 +446,27 @@ impl Conv {
             bail!("convolution kernel: {} values for {cout}x{cin}x{k}x{k}", w.len());
         }
         let lin = Linear::from_parts(&kernel_rows(w, cout, cin, k), cout, k * k * cin, bias)?;
-        Ok(Self {
+        Ok(Self::new(lin, cout, cin, k))
+    }
+
+    /// A full-precision kernel, also accepting even-sized patches with explicit padding.
+    pub(crate) fn from_f32(w: &[f32], cout: usize, cin: usize, k: usize, bias: Option<Vec<f32>>) -> Result<Self> {
+        if w.len() != cout * cin * k * k || k == 0 {
+            bail!("convolution kernel: {} values for {cout}x{cin}x{k}x{k}", w.len());
+        }
+        let lin = Linear::from_f32(&kernel_rows(w, cout, cin, k), cout, k * k * cin, bias)?;
+        Ok(Self::new(lin, cout, cin, k))
+    }
+
+    fn new(lin: Linear, cout: usize, cin: usize, k: usize) -> Self {
+        Self {
             lin,
             k,
             cin,
             cout,
             pad: (k / 2, k / 2),
             plan_lin: std::sync::OnceLock::new(),
-        })
+        }
     }
 
     /// [`Conv::from_kernel`], exact in float32 when `exact` (the bf16 weights plus their rounding
@@ -969,6 +994,10 @@ impl GroupNorm {
     pub fn load(t: &Tensors, prefix: &str, groups: usize, eps: f32) -> Result<Self> {
         let w = t.f32(&format!("{prefix}.weight"))?;
         let b = t.f32(&format!("{prefix}.bias"))?;
+        Self::from_parts(prefix, w, b, groups, eps)
+    }
+
+    pub(crate) fn from_parts(prefix: &str, w: Vec<f32>, b: Vec<f32>, groups: usize, eps: f32) -> Result<Self> {
         if w.is_empty() || !w.len().is_multiple_of(groups) || b.len() != w.len() {
             bail!("{prefix}: {} channels do not split into {groups} groups", w.len());
         }
@@ -1068,6 +1097,10 @@ impl LayerNorm {
 
     pub fn load(t: &Tensors, prefix: &str, eps: f32) -> Result<Self> {
         let (w, b) = (t.f32(&format!("{prefix}.weight"))?, t.f32(&format!("{prefix}.bias"))?);
+        Self::from_parts(prefix, w, b, eps)
+    }
+
+    pub(crate) fn from_parts(prefix: &str, w: Vec<f32>, b: Vec<f32>, eps: f32) -> Result<Self> {
         if w.len() != b.len() {
             bail!("{prefix}: a weight of {} and a bias of {}", w.len(), b.len());
         }

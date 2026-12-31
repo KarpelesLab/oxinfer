@@ -178,6 +178,7 @@ pub mod resample;
 pub mod ripple;
 pub mod sae;
 pub mod safetensors;
+pub mod sam3;
 pub mod sampler;
 pub mod sd;
 pub mod sd3;

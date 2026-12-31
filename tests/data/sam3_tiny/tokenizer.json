@@ -1,0 +1,183 @@
+{
+  "version": "1.0",
+  "truncation": null,
+  "padding": null,
+  "added_tokens": [
+    {
+      "id": 78,
+      "content": "<|startoftext|>",
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": true
+    },
+    {
+      "id": 79,
+      "content": "<|endoftext|>",
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": true
+    }
+  ],
+  "normalizer": {
+    "type": "Sequence",
+    "normalizers": [
+      {
+        "type": "NFC"
+      },
+      {
+        "type": "Replace",
+        "pattern": {
+          "Regex": "\\s+"
+        },
+        "content": " "
+      },
+      {
+        "type": "Lowercase"
+      }
+    ]
+  },
+  "pre_tokenizer": {
+    "type": "Sequence",
+    "pretokenizers": [
+      {
+        "type": "Split",
+        "pattern": {
+          "Regex": "<\\|startoftext\\|>|<\\|endoftext\\|>|'s|'t|'re|'ve|'m|'ll|'d|[\\p{L}]+|[\\p{N}]|[^\\s\\p{L}\\p{N}]+"
+        },
+        "behavior": "Removed",
+        "invert": true
+      },
+      {
+        "type": "ByteLevel",
+        "add_prefix_space": false,
+        "trim_offsets": true,
+        "use_regex": true
+      }
+    ]
+  },
+  "post_processor": {
+    "type": "RobertaProcessing",
+    "sep": [
+      "<|endoftext|>",
+      79
+    ],
+    "cls": [
+      "<|startoftext|>",
+      78
+    ],
+    "trim_offsets": false,
+    "add_prefix_space": false
+  },
+  "decoder": {
+    "type": "ByteLevel",
+    "add_prefix_space": true,
+    "trim_offsets": true,
+    "use_regex": true
+  },
+  "model": {
+    "type": "BPE",
+    "dropout": null,
+    "unk_token": "<|endoftext|>",
+    "continuing_subword_prefix": "",
+    "end_of_word_suffix": "</w>",
+    "fuse_unk": false,
+    "byte_fallback": false,
+    "ignore_merges": false,
+    "vocab": {
+      "a": 0,
+      "b": 1,
+      "c": 2,
+      "d": 3,
+      "e": 4,
+      "f": 5,
+      "g": 6,
+      "h": 7,
+      "i": 8,
+      "j": 9,
+      "k": 10,
+      "l": 11,
+      "m": 12,
+      "n": 13,
+      "o": 14,
+      "p": 15,
+      "q": 16,
+      "r": 17,
+      "s": 18,
+      "t": 19,
+      "u": 20,
+      "v": 21,
+      "w": 22,
+      "x": 23,
+      "y": 24,
+      "z": 25,
+      "0": 26,
+      "1": 27,
+      "2": 28,
+      "3": 29,
+      "4": 30,
+      "5": 31,
+      "6": 32,
+      "7": 33,
+      "8": 34,
+      "9": 35,
+      ",": 36,
+      ".": 37,
+      "a</w>": 38,
+      "b</w>": 39,
+      "c</w>": 40,
+      "d</w>": 41,
+      "e</w>": 42,
+      "f</w>": 43,
+      "g</w>": 44,
+      "h</w>": 45,
+      "i</w>": 46,
+      "j</w>": 47,
+      "k</w>": 48,
+      "l</w>": 49,
+      "m</w>": 50,
+      "n</w>": 51,
+      "o</w>": 52,
+      "p</w>": 53,
+      "q</w>": 54,
+      "r</w>": 55,
+      "s</w>": 56,
+      "t</w>": 57,
+      "u</w>": 58,
+      "v</w>": 59,
+      "w</w>": 60,
+      "x</w>": 61,
+      "y</w>": 62,
+      "z</w>": 63,
+      "0</w>": 64,
+      "1</w>": 65,
+      "2</w>": 66,
+      "3</w>": 67,
+      "4</w>": 68,
+      "5</w>": 69,
+      "6</w>": 70,
+      "7</w>": 71,
+      "8</w>": 72,
+      "9</w>": 73,
+      ",</w>": 74,
+      ".</w>": 75,
+      "re": 76,
+      "red</w>": 77,
+      "<|startoftext|>": 78,
+      "<|endoftext|>": 79
+    },
+    "merges": [
+      [
+        "r",
+        "e"
+      ],
+      [
+        "re",
+        "d</w>"
+      ]
+    ]
+  }
+}

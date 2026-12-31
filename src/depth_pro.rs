@@ -388,8 +388,15 @@ impl Deconv {
         if kh != kw {
             bail!("{p}: square kernels only");
         }
-        let k = kh;
         let w = t.f32(&format!("{p}.weight"))?;
+        let b = t.has(&format!("{p}.bias")).then(|| t.f32(&format!("{p}.bias"))).transpose()?;
+        Self::from_kernel(&w, cin, cout, kh, b).with_context(|| p.to_string())
+    }
+
+    pub(crate) fn from_kernel(w: &[f32], cin: usize, cout: usize, k: usize, bias: Option<Vec<f32>>) -> Result<Self> {
+        if k == 0 || w.len() != cin * cout * k * k || bias.as_ref().is_some_and(|b| b.len() != cout) {
+            bail!("expected a {cin}x{cout}x{k}x{k} kernel with an optional bias of {cout} values");
+        }
         // Rows (ky, kx, co), columns ci.
         let mut m = vec![0f32; k * k * cout * cin];
         for ci in 0..cin {
@@ -401,12 +408,7 @@ impl Deconv {
                 }
             }
         }
-        let b = if t.has(&format!("{p}.bias")) {
-            let b = t.f32(&format!("{p}.bias"))?;
-            Some((0..k * k).flat_map(|_| b.iter().copied()).collect())
-        } else {
-            None
-        };
+        let b = bias.map(|b| b.repeat(k * k));
         Ok(Self {
             lin: Dense::new(&m, b, k * k * cout, cin)?,
             k,

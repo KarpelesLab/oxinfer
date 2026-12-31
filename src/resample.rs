@@ -132,6 +132,11 @@ pub fn resize_bilinear_rgb8(rgb: &[u8], w: usize, h: usize, tw: usize, th: usize
     resize(rgb, w, h, tw, th, dh > 0 && dh > dw * 2, false, Filter::Bilinear)
 }
 
+/// Resizes interleaved RGB8 `w`x`h` to `tw`x`th` like torchvision's uint8 antialiased bilinear.
+pub fn resize_bilinear_rgb8_torchvision(rgb: &[u8], w: usize, h: usize, tw: usize, th: usize) -> Vec<u8> {
+    resize(rgb, w, h, tw, th, false, true, Filter::Bilinear)
+}
+
 /// Resizes interleaved RGB8 `w`x`h` to `tw`x`th` like torchvision's uint8 antialiased bicubic.
 pub fn resize_bicubic_rgb8_torchvision(rgb: &[u8], w: usize, h: usize, tw: usize, th: usize) -> Vec<u8> {
     resize(rgb, w, h, tw, th, false, true, Filter::Bicubic)
