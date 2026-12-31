@@ -9018,6 +9018,30 @@ IQ2_S used 68 prompt tokens in chunks of 8 or 64 followed by six greedy
 steps. Qwen3.8-27B IQ2_XS used 42 prompt tokens in chunks of 32 followed
 by four greedy steps.
 
+#### Short final panels in AVX-512 float prompt products
+
+When a prompt has 17 to 24 tokens left after groups of 32, three
+eight-token panels now share a single load of each expanded weight.
+The second accumulator repeats the last panel in its unused lanes.
+Only real tokens are written to the output.
+
+On the same Threadripper, the single-thread rate for a 512 × 2,048
+matrix rose 12–16% at 24 tokens and 8–11% at 56 tokens across Q8_0,
+Q4_K, IQ2_S, IQ3_S and MLX4. The 32-token control was 1–2% slower.
+Each result is the median of 16 runs per build, A/B/B/A on each of
+eight pinned cores, with the best of 17 rounds per run.
+
+```sh
+for n in 17 24 32 56; do
+    ROUNDS=17 GEMMS=f32 target/ci/examples/gemm_bench Q8_0,Q4_K,IQ2_S,IQ3_S,MLX4 1 512 2048 "$n"
+done
+```
+
+With `OXINFER_PREFILL_GEMM=f32`, all logits matched byte for byte on
+Qwen4-35B-A3B IQ2_S (119 prompt tokens, chunks of 24 or 119) and
+Qwen3.8-27B IQ2_XS (68 tokens, chunks of 24 or 56), including four
+greedy steps in each case.
+
 #### Inkling-2-Mini decoding on Metal (November 2026)
 
 The goal of this round was the 125 tok/s of decoding (and 1750 of prefill) reported for

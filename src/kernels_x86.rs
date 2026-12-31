@@ -816,7 +816,7 @@ unsafe fn store_x16<const R: usize>(acc: [__m512; R], y: *mut f32, n_out: usize,
 
 /// Add a column block of dequantized weights to each token panel's
 /// partial sums. Four panels of eight tokens share each weight load.
-/// The last one to three panels use the 16-token kernel, repeating
+/// The last one or two panels use the 16-token kernel, repeating
 /// the last panel if needed. Only valid tokens are stored by the caller.
 ///
 /// # Safety
@@ -830,17 +830,24 @@ pub unsafe fn gemm_acc_avx512(w: *const f32, rows: usize, kn: usize, xt: *const 
     for t in (0..full).step_by(4) {
         let x = xt.add(t * stride);
         for r in (0..rows).step_by(8) {
-            gemm_acc::<8, 2>(w.add(r * kn), kn, x, stride, acc.add(t / 2 * 256 + 16 * r));
+            gemm_acc::<8, 2, false>(w.add(r * kn), kn, x, stride, acc.add(t / 2 * 256 + 16 * r));
         }
     }
-    for t in (full..tiles).step_by(2) {
-        let x = xt.add(t * stride);
-        let pitch = if t + 1 < tiles { stride } else { 0 };
-        let a = acc.add(t / 2 * 256);
+    if tiles - full == 3 {
+        // Repeat the third panel in the unused half of the second
+        // vector. All three panels can then share each weight load.
+        let x = xt.add(full * stride);
+        for r in (0..rows).step_by(8) {
+            gemm_acc::<8, 2, true>(w.add(r * kn), kn, x, stride, acc.add(full / 2 * 256 + 16 * r));
+        }
+    } else if full < tiles {
+        let x = xt.add(full * stride);
+        let pitch = if full + 1 < tiles { stride } else { 0 };
+        let a = acc.add(full / 2 * 256);
         if rows == 16 {
-            gemm_acc::<16, 1>(w, kn, x, pitch, a);
+            gemm_acc::<16, 1, false>(w, kn, x, pitch, a);
         } else {
-            gemm_acc::<8, 1>(w, kn, x, pitch, a);
+            gemm_acc::<8, 1, false>(w, kn, x, pitch, a);
         }
     }
 }
@@ -848,18 +855,24 @@ pub unsafe fn gemm_acc_avx512(w: *const f32, rows: usize, kn: usize, xt: *const 
 /// Keep the row stride constant in the default block, and support
 /// arbitrary block sizes and the last, possibly shorter, block.
 #[inline(always)]
-unsafe fn gemm_acc<const R: usize, const P: usize>(w: *const f32, kn: usize, xt: *const f32, stride: usize, acc: *mut f32) {
+unsafe fn gemm_acc<const R: usize, const P: usize, const REPEAT_LAST: bool>(
+    w: *const f32,
+    kn: usize,
+    xt: *const f32,
+    stride: usize,
+    acc: *mut f32,
+) {
     if kn == 512 {
-        gemm_acc_tile::<R, P, 512>(w, kn, xt, stride, acc)
+        gemm_acc_tile::<R, P, REPEAT_LAST, 512>(w, kn, xt, stride, acc)
     } else {
-        gemm_acc_tile::<R, P, 0>(w, kn, xt, stride, acc)
+        gemm_acc_tile::<R, P, REPEAT_LAST, 0>(w, kn, xt, stride, acc)
     }
 }
 
 /// R rows by P pairs of panels. Each output keeps one fused
 /// multiply-add chain, in column order across successive calls.
 #[target_feature(enable = "avx512f,avx2,fma")]
-unsafe fn gemm_acc_tile<const R: usize, const P: usize, const K: usize>(
+unsafe fn gemm_acc_tile<const R: usize, const P: usize, const REPEAT_LAST: bool, const K: usize>(
     w: *const f32,
     kn: usize,
     xt: *const f32,
@@ -877,7 +890,7 @@ unsafe fn gemm_acc_tile<const R: usize, const P: usize, const K: usize>(
         let mut xv = [_mm512_setzero_ps(); P];
         for p in 0..P {
             let xa = xt.add(2 * p * stride + k * 8);
-            let xb = xa.add(stride);
+            let xb = if REPEAT_LAST && p + 1 == P { xa } else { xa.add(stride) };
             let lo = _mm512_castpd256_pd512(_mm256_castps_pd(_mm256_loadu_ps(xa)));
             xv[p] = _mm512_castpd_ps(_mm512_insertf64x4::<1>(lo, _mm256_castps_pd(_mm256_loadu_ps(xb))));
         }
