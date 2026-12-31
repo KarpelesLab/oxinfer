@@ -784,6 +784,18 @@ impl Header {
                 json!(self.arch_u64("expert_shared_feed_forward_length").unwrap_or(0)),
             );
         }
+        // Qwen3-VL uses plain RoPE on text but interleaves the three axes for
+        // image spans. llama.cpp pads (time, height, width) with a fourth zero.
+        if self.arch() == "qwen3vl"
+            && let Some(sections) = self.get("qwen3vl.rope.dimension_sections")
+        {
+            let axes = sections
+                .as_array()
+                .and_then(|s| s.get(..3))
+                .and_then(|s| s.iter().map(Value::as_u64).collect::<Option<Vec<_>>>())
+                .context("GGUF: expected three Qwen3-VL rotary sections")?;
+            c["rope_scaling"] = json!({ "mrope_section": axes });
+        }
         if mt == "qwen4_exp_text" {
             self.qwen4exp_config(c.as_object_mut().unwrap())?;
         }
@@ -2414,6 +2426,31 @@ pub fn scalar_metadata(h: &Header) -> BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qwen3vl_image_rotary_sections() {
+        let mut h = Header::default();
+        h.meta.insert("general.architecture".into(), Value::Str("qwen3vl".into()));
+        h.meta
+            .insert("tokenizer.ggml.tokens".into(), Value::Array(vec![Value::Str("a".into())]));
+        for (key, n) in [
+            ("block_count", 1),
+            ("embedding_length", 4096),
+            ("feed_forward_length", 12288),
+            ("attention.head_count", 32),
+        ] {
+            h.meta.insert(format!("qwen3vl.{key}"), Value::U(n));
+        }
+        let config = |h: &Header| crate::config::QwenConfig::from_json(h.config_json().unwrap(), true).unwrap();
+        assert_eq!(config(&h).mrope_section(), None);
+        let key = "qwen3vl.rope.dimension_sections";
+        h.meta.insert(key.into(), Value::Array([24, 20, 20, 0].map(Value::I).into()));
+        let cfg = config(&h);
+        assert_eq!(cfg.mrope_section(), Some([24, 20, 20].as_slice()));
+        assert!(cfg.mrope_interleaved);
+        h.meta.insert(key.into(), Value::Array(vec![Value::I(1)]));
+        assert!(h.config_json().is_err());
+    }
 
     /// Loading directly uses the same token numbers, merge priority, added tokens and
     /// fallbacks as loading a tokenizer.json exported from this header.
