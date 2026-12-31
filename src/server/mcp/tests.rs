@@ -499,3 +499,28 @@ fn local_image_actions_follow_the_pipeline_even_before_loading() {
     );
     assert_eq!(list.iter().find(|m| m["id"] == "layers").unwrap()["capabilities"], json!([]));
 }
+
+#[test]
+fn stored_pngs_follow_the_callers_key_even_with_mixed_inline_files() {
+    let dir = TestDir::new("mcp-image-ids");
+    let api = server(&dir, "api_key=boot");
+    let mut key_req = ApiRequest::post_json("/v1/keys", r#"{"name":"reader","role":"user"}"#);
+    key_req.authorization = Some("Bearer boot".into());
+    let issued = send(&api, &key_req, 200);
+    let user = request("tools/list", json!({}), issued["key"].as_str().unwrap());
+    let admin = request("tools/list", json!({}), "boot");
+    let caller = context(&api, &user, Access::User);
+    let other = context(&api, &admin, Access::Admin);
+    let mut pngs = json!({"data":[{"b64_json":"YQ=="},{"url":"data:image/png;base64,Yg=="}]});
+    images::remember(&caller, &mut pngs);
+    let first = &pngs["data"][0]["image_id"];
+    let second = &pngs["data"][1]["image_id"];
+    assert!(first.is_string() && second.is_string() && first != second);
+    let mut args = json!({"image":[first,"Yw=="],"mask":second});
+    assert!(images::resolve(&other, "edit_image", &mut args).is_err());
+    images::resolve(&caller, "edit_image", &mut args).unwrap();
+    assert_eq!(args, json!({"image":["YQ==","Yw=="],"mask":"Yg=="}));
+    let mut ocr = json!({"file":first});
+    images::resolve(&caller, "ocr", &mut ocr).unwrap();
+    assert_eq!(ocr["file"], "YQ==");
+}

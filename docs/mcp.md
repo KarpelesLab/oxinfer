@@ -158,7 +158,7 @@ To find a chat model for a tool-using agent, call `oxinfer_models` with
   local chat models, administrators can check `local.capabilities` after a
   load for `image-input`, thinking, tools and context length.
 
-Administrators can also call `oxinfer_cache_list` with `components:true`
+Administrators can also call `oxinfer_cache_list` with `component:true`
 to see dependencies such as SNAC, Depth Pro's focal estimator and
 LongCat's video base. Each component explains its role, an example
 parent model and how to use it. Load the parent for inference.
