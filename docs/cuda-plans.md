@@ -317,8 +317,9 @@ every output of groups of one through eight tokens.
 
 ## Qwen4 routed pairs
 
-On GB10 the gate and up projections of a group of six to eight sessions
-run in strips of 64 output rows. Visiting the same rows of all sessions
+These first tests on GB10 grouped the gate and up projections in
+strips of 64 output rows. The shorter strips below now cover groups
+of six to 16 sessions. Visiting the same rows of all sessions
 together lets sessions choosing the same expert reuse its weights in
 L2. This applies to Q4_K, Q5_K and IQ4_XS pairs with three input planes,
 2048 inputs and 512 outputs. Each warp computes the same row in the same
@@ -327,7 +328,7 @@ order, including when a LoRA needs its two projections separately.
 These are Qwen4-35B-A3B UD-Q4_K_M aggregate tokens/s from two runs in
 opposite orders. The corpus prompts are 137 consecutive tokens starting
 at evenly spaced offsets in `tools/bench/corpus.txt`. This first test
-used strips only for groups of eight. At 12 sessions the runner makes
+used strips only for groups of eight. At 12 sessions the runner made
 two groups of six, so neither used the new grid.
 
 | Prompt | Timed steps | Sessions | Earlier grid | Strips |
@@ -348,7 +349,7 @@ ROWS_CHECK=1 OXINFER_ROWS_CTX=2046 target/ci/examples/rows_bench "$MODEL" 8 8,13
 All 1026 tokens compared against individual steps had identical logits.
 The 7102 prompt hidden rows and the traces above still matched.
 
-The same strips now also run on groups of six and seven. These runs
+The same strips also helped groups of six and seven. These runs
 compare that extension against a build that used them for eight only.
 
 | Prompt | Timed steps | Sessions | Eight only | Six to eight |
@@ -710,3 +711,25 @@ orders, each the median of five 128-token runs.
 The Qwen4 hidden rows, logits and greedy traces above matched.
 All 1040 tokens after 137-token corpus prompts and 290 tokens
 starting at position 2046 matched the solo logits.
+
+## Shorter strips for Qwen4 routed pairs
+
+On GB10, groups of six to 16 sessions run gate and up projections in
+strips of 16 output rows per token. Each warp handles 32 input
+blocks per iteration. For Q5_K, fixing the projection sizes and
+plane count during compilation also helped. Q4_K and IQ4_XS keep
+these parameters at run time.
+
+In the 20-step corpus profile above, the 880 launches of these pairs
+at eight sessions took 235.5 ms in place of 247.5 ms. At 16 sessions
+they took 361.6 ms in place of 379.8 ms.
+
+For 72 timed steps in opposite orders, eight sessions went from
+192.4 / 193.0 to 195.4 / 195.3 tokens/s and 16 went from 244.3 / 245.2
+to 248.2 / 249.4. Above eight sessions this comparison also includes
+the return to the earlier Q8_0 sweep described above.
+
+The 1040 corpus tokens, 290 longer-context tokens and Qwen4 traces
+above matched again. Disabling the weight sweeps with
+`OXINFER_CUDA_MVQT=0` gave the same logits as solo steps on all
+273 tokens checked.

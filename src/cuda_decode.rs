@@ -530,7 +530,7 @@ fn gb10_expert_down_matches_rows() {
     }
 }
 
-/// A grid interleaving 64 output rows at a time across sessions
+/// A grid interleaving 16 output rows at a time across sessions
 /// must keep every token's bits, including the raw projections for LoRA.
 #[test]
 fn gb10_tiled_expert_pairs_match_rows() {
@@ -580,7 +580,7 @@ fn gb10_tiled_expert_pairs_match_rows() {
                 y
             };
             let reference = run(k.mvxqp, (inter / 4, slots, n));
-            let tiled = run(k.mvxqpt, (16 * n, slots, inter / 64));
+            let tiled = run(k.mvxqpt, (4 * n, slots, inter / 16));
             assert!(
                 reference.iter().zip(&tiled).all(|(x, y)| x.to_bits() == y.to_bits()),
                 "{kind} mode {mode}"
@@ -7794,8 +7794,8 @@ impl CudaPlan<'_> {
         let paired = if q8 && np > 1 {
             let sub = mvxq_sub(h);
             let (pair, grid) = if !qpair_t.is_null() && n >= 6 && np == 3 && h == 2048 && inter == 512 {
-                // Qwen4: four rows a block, 16 blocks a strip.
-                (qpair_t, (16 * n, k, inter / 64))
+                // Qwen4: four rows a block, four blocks a strip.
+                (qpair_t, (4 * n, k, inter / 16))
             } else {
                 (qpair, (inter.div_ceil(4 * 32 / sub), k, n))
             };

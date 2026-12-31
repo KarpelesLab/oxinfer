@@ -1701,7 +1701,7 @@ struct GgKernels {
     /// `mvxqp_K` / `mvxsqp_K`: `mvxq_K` / `mvxsq_K` over rows in several planes. Null where
     /// they are.
     pub(crate) mvxqp: *mut c_void,
-    /// GB10: the same pairs in 16-block strips shared across sessions.
+    /// GB10: the same pairs in four-block strips shared across sessions.
     pub(crate) mvxqpt: *mut c_void,
     pub(crate) mvxsqp: *mut c_void,
     /// GB10's three-plane sum over eight experts of 512 inputs.

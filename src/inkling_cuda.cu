@@ -4435,13 +4435,13 @@ template <int K, bool TILED = false>
 __device__ __forceinline__ void mvxq_body(const W* tab, const W* tab2, const u8* xq, const float2* xd, float* act, u32 inter, u32 h, u32 r2off,
                                           u32 gelu, const float* sel, u32 as, u32 ss, u32 sub, u32 np = 0, u64 qs = 0, u64 ds = 0) {
     u32 lane = threadIdx.x & 31, rpw = 32 / sub, s = blockIdx.y, t = blockIdx.z;
-    // A tiled grid covers the same 16 blocks of output rows across
+    // A tiled grid covers the same four blocks of output rows across
     // the tokens before going on to the next strip of rows. Sessions
     // choosing the same expert can then reuse those weights in L2.
     u32 bx = blockIdx.x;
     if constexpr (TILED) {
-        t = blockIdx.x / 16;
-        bx = blockIdx.z * 16 + blockIdx.x % 16;
+        t = blockIdx.x / 4;
+        bx = blockIdx.z * 4 + blockIdx.x % 4;
     }
     u32 row = (bx * (blockDim.x >> 5) + (threadIdx.x >> 5)) * rpw + lane / sub, sl = lane % sub;
     u32 nb = h / 32;
@@ -4494,7 +4494,11 @@ extern "C" __global__ void __launch_bounds__(128)
 #else
     constexpr int K = K_IQ4_XS;
 #endif
-    mvxq_body<K, true>(tab, tab2, xq, xd, act, inter, h, r2off, gelu, sel, as, ss, sub, np, qs, ds);
+    // Fix the whole shape for Q5_K. On Q4_K and IQ4_XS only
+    // specialize the warp width to keep register use down.
+    constexpr bool fixed = K == K_Q5_K;
+    mvxq_body<K, true>(tab, tab2, xq, xd, act, fixed ? 512 : inter, fixed ? 2048 : h, r2off, gelu, sel, as, ss, 32,
+                       fixed ? 3 : np, qs, ds);
 }
 #endif
 // Sum (grid (rows / (32 / sub), 1, tokens), a warp per slot): the k slots' activations, one row
