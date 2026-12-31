@@ -25,6 +25,37 @@ fn run(root: &Path, args: &[&str], success: bool) -> String {
 }
 
 #[test]
+fn gguf_without_a_vision_projector_explains_the_missing_file() {
+    use oxinfer::qwen::tiny;
+    let dir = temp("missing-mmproj");
+    let src = dir.join("src");
+    tiny::write_dense_device(&src, false).unwrap();
+    tiny::write_qwen3_gguf(&src, &dir.join("model.gguf"), &|_, _| None).unwrap();
+    for flag in ["--image", "--video"] {
+        let log = run(
+            &dir,
+            &[
+                "--model",
+                "model.gguf",
+                "--device",
+                "cpu",
+                "--threads",
+                "2",
+                "--prompt-cache",
+                "none",
+                flag,
+                "input.png",
+                "-p",
+                "Describe it.",
+            ],
+            false,
+        );
+        assert!(log.contains("no vision tower") && log.contains("--mmproj FILE"), "{log}");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn atomic_magi2_is_identified_before_any_download() {
     let dir = temp("magi2-w3a8");
     let local = dir.join("renamed");

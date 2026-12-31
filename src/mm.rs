@@ -312,6 +312,14 @@ fn prepare_sources(src: &Sources, files: &ModelFiles, text_hidden: usize) -> Res
     if crate::config::model_type(args.model).is_ok_and(|m| crate::unlimited_svg::is_model_type(&m)) {
         return prepare_unlimited_svg(src, files, text_hidden);
     }
+    // The remaining loader reads a checkpoint folder. A GGUF with no matching
+    // projector would otherwise report an error opening model.gguf/config.json.
+    if crate::gguf::is_gguf(args.model) && (src.n_images() > 0 || src.n_videos() > 0) {
+        bail!(
+            "this GGUF has no vision tower. If the model supports images, place its matching mmproj*.gguf \
+             beside the model or pass --mmproj FILE"
+        );
+    }
     let mmc = mm_config::MmConfig::load(args.model)?;
     let mut text = String::new();
     let mut feats = Vec::new();
