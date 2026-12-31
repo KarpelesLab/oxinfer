@@ -124,6 +124,16 @@ pub trait LoadW4: Copy + Load8 {
     unsafe fn bcast(p: *const Self) -> __m256;
     /// The same over 16 lanes. Inlined into `#[target_feature(enable = "avx512f")]` functions only.
     unsafe fn bcast16(p: *const Self) -> __m512;
+    /// For BF16, transpose a tile of sixteen rows by sixteen columns
+    /// with adjacent weights still packed into words.
+    ///
+    /// # Safety
+    /// AVX-512F and AVX2. Each row has `remaining` readable weights,
+    /// at least sixteen, and rows start `stride` weights apart.
+    #[inline(always)]
+    unsafe fn packed_columns(_w: *const Self, _stride: usize, _remaining: usize) -> Option<[__m512i; 8]> {
+        None
+    }
     /// Two consecutive columns. Only the bf16 kernel uses this.
     #[inline(always)]
     unsafe fn pair16(p: *const Self) -> [__m512; 2] {
@@ -140,16 +150,39 @@ impl LoadW4 for u16 {
         _mm512_set1_ps(f32::from_bits((*p as u32) << 16))
     }
     #[inline(always)]
+    unsafe fn packed_columns(w: *const u16, stride: usize, remaining: usize) -> Option<[__m512i; 8]> {
+        // Six cache lines ahead on each of the sixteen streams. Keep
+        // even the last hint within the weight row being read.
+        const AHEAD: usize = 192;
+        if remaining > AHEAD {
+            for r in 0..16 {
+                _mm_prefetch::<_MM_HINT_T0>(w.add(r * stride + AHEAD).cast());
+            }
+        }
+        let mut rows = [_mm512_setzero_si512(); 8];
+        for (i, pair) in rows.iter_mut().enumerate() {
+            let lo = _mm256_loadu_si256(w.add(2 * i * stride).cast());
+            let hi = _mm256_loadu_si256(w.add((2 * i + 1) * stride).cast());
+            *pair = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi);
+        }
+        Some(transpose16x8(rows))
+    }
+    #[inline(always)]
     unsafe fn pair16(p: *const u16) -> [__m512; 2] {
         // Broadcast the packed pair once. Each bf16 widens exactly by
         // putting its bits in the upper half of a float.
-        let v = _mm512_set1_epi32(p.cast::<i32>().read_unaligned());
-        [
-            _mm512_castsi512_ps(_mm512_slli_epi32::<16>(v)),
-            _mm512_castsi512_ps(_mm512_and_si512(v, _mm512_set1_epi32(-65536))),
-        ]
+        bf16_pair(_mm512_set1_epi32(p.cast::<i32>().read_unaligned()))
     }
 }
+
+#[inline(always)]
+unsafe fn bf16_pair(v: __m512i) -> [__m512; 2] {
+    [
+        _mm512_castsi512_ps(_mm512_slli_epi32::<16>(v)),
+        _mm512_castsi512_ps(_mm512_and_si512(v, _mm512_set1_epi32(-65536))),
+    ]
+}
+
 impl LoadW4 for f32 {
     #[inline(always)]
     unsafe fn bcast(p: *const f32) -> __m256 {
@@ -958,20 +991,22 @@ pub(super) unsafe fn gemm_short<W: LoadW4, const ADD: bool>(
             }
         }
         for k in (0..kn).step_by(16) {
-            let cols = transpose16(std::array::from_fn(|i| W::load16(w.add(i * kn + k))));
-            if T > 8 {
-                // Two BF16 panels. Finish each weight vector before
-                // moving to the next to leave more space for the sums.
-                for (j, &weights) in cols.iter().enumerate() {
+            if let Some(cols) = W::packed_columns(w.add(k), kn, kn - k) {
+                // Keep only eight packed columns live across the transpose.
+                // Widen each pair once, then add it to every real token in order.
+                for (j, &pair) in cols.iter().enumerate() {
+                    let [lo, hi] = bf16_pair(pair);
                     for (c, sum) in sums.iter_mut().enumerate() {
-                        let x = _mm512_set1_ps(*xt.add((c / 8 * kn + k + j) * 8 + c % 8));
-                        *sum = _mm512_fmadd_ps(weights, x, *sum);
+                        let xp = xt.add((c / 8 * kn + k + 2 * j) * 8 + c % 8);
+                        *sum = _mm512_fmadd_ps(lo, _mm512_set1_ps(*xp), *sum);
+                        *sum = _mm512_fmadd_ps(hi, _mm512_set1_ps(*xp.add(8)), *sum);
                     }
                 }
             } else {
+                let cols = transpose16(std::array::from_fn(|i| W::load16(w.add(i * kn + k))));
                 for (c, sum) in sums.iter_mut().enumerate() {
                     for (j, &weights) in cols.iter().enumerate() {
-                        let x = _mm512_set1_ps(*xt.add((k + j) * 8 + c));
+                        let x = _mm512_set1_ps(*xt.add((c / 8 * kn + k + j) * 8 + c % 8));
                         *sum = _mm512_fmadd_ps(weights, x, *sum);
                     }
                 }
@@ -2069,7 +2104,7 @@ mod tests {
     /// The AVX-512 GEMM gives the AVX2 GEMM's bits: 8 to 40 rows, any number of panels (an odd
     /// last one included) and of valid tokens in the last panel, and it writes nothing else.
     fn gemm_wide<W: Wt>(seed: &mut u64) {
-        for n_in in [1usize, 7, 37, 96, 1056, 2048] {
+        for n_in in [1usize, 7, 16, 37, 96, 192, 208, 1056, 2048, 3072] {
             let (n_out, rb) = (47usize, 3usize);
             let w: Vec<W> = (0..40 * n_in).map(|_| W::of(unit(seed))).collect();
             for t in [
