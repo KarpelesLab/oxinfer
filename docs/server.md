@@ -52,7 +52,7 @@ img = client.images.generate(model="sd", prompt="a lighthouse at dusk", size="51
 | `POST /v1/messages`, `/v1/messages/count_tokens` | chat | Anthropic's Messages API (Claude Code, the `anthropic` SDKs): see [below](#anthropic-messages-api) |
 | `POST /v1/tokenize`, `POST /v1/detokenize` | chat | [Inspect the tokenizer](#tokenization) for raw text, a chat prompt or token IDs |
 | `POST /v1/completions` | chat | raw continuations and fill-in-the-middle with `suffix`, `prompt` as text, texts or token ids, `echo`, `stop`, `stream` |
-| `GET /v1/catalog` | all | [Search the model catalog](mcp.md#discover-models-and-permissions). Use `query`, `family`, `capabilities`, `max_download_gb`, `offset` and `limit` as query parameters |
+| `GET /v1/catalog` | all | [Search the model catalog](mcp.md#discover-models-and-permissions). Filter by `query`, `action`, `family`, `capabilities` or `max_download_gb` and page with `offset` and `limit` |
 | `POST /v1/rerank` | rerank, embedding | [Rank documents](#document-reranking) with Qwen3-Reranker or [score embedding similarity](embeddings.md#ranking-documents) |
 | `POST /v1/embeddings` | embedding | `encoding_format` float / base64, `dimensions` (Matryoshka), `prompt_name` and [`include` for BGE-M3](embeddings.md#optional-embedding-outputs) |
 | `POST /v1/perturbations` | chat (CellGemma) | CellGemma's predicted expression response of a control cell to a perturbation: `decoder`, `perturbation` / `drug` / `knockdown`, `control` (a sample cell or a cell given in full), `temperature`, `top_k`, `top_p`, `seed`, `max_tokens`, `text` (decode a given output), `top`, `vectors`: see [CellGemma](cellgemma.md#server-library-c-api) |

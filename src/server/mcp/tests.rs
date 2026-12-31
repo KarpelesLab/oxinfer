@@ -192,6 +192,10 @@ fn permissions_and_inference_follow_the_api() {
     assert_eq!(public["structuredContent"]["catalog_hardware"], false);
     for args in [
         json!({"fits":true}),
+        json!({"min_decode_tok_s":1}),
+        json!({"max_memory_gb":16}),
+        json!({"family_pick":false}),
+        json!({"action":"oxinfer_model_load"}),
         json!({"cached":false}),
         json!({"runs_on":"cpu"}),
         json!({"capabilities":["typo"]}),
@@ -205,6 +209,10 @@ fn permissions_and_inference_follow_the_api() {
     assert_eq!(send(&api, &cat_req, 200), *data);
     for q in [
         "cached=true",
+        "min_decode_tok_s=0",
+        "max_memory_gb=16",
+        "family_pick=true",
+        "action=unknown",
         "fits=true",
         "limit=-1",
         "moe=yes",
@@ -218,7 +226,8 @@ fn permissions_and_inference_follow_the_api() {
     cat_req.authorization = Some("Bearer boot".into());
     cat_req.query = "query=obliteratus&cached=false&limit=1".into();
     assert!(send(&api, &cat_req, 200)["models"][0]["variants"].is_array());
-    let models = call("oxinfer_models", json!({"model":"m"}));
+    assert_eq!(call("oxinfer_models", json!({"member":" "}))["isError"], true);
+    let models = call("oxinfer_models", json!({"model":"m","action":"oxinfer_chat"}));
     assert_eq!(models["structuredContent"]["models"][0]["id"], "m", "{models}");
     assert!(!models.to_string().contains(&path.display().to_string()));
     let chat = call("oxinfer_chat", json!({"model":"m","prompt":"Hi","max_tokens":2,"temperature":0}));

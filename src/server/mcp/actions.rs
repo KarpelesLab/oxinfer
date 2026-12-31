@@ -228,31 +228,32 @@ pub(super) fn tools(_ctx: &Context<'_>) -> Vec<Value> {
 
 // Only these relative routes can be called. Options are request body fields,
 // never HTTP headers, paths or query fragments.
+pub(super) const INFERENCE_ROUTES: &[(&str, &str)] = &[
+    ("chat", "/v1/chat/completions"),
+    ("complete", "/v1/completions"),
+    ("responses", "/v1/responses"),
+    ("messages", "/v1/messages"),
+    ("count_tokens", "/v1/messages/count_tokens"),
+    ("tokenize", "/v1/tokenize"),
+    ("detokenize", "/v1/detokenize"),
+    ("embeddings", "/v1/embeddings"),
+    ("rerank", "/v1/rerank"),
+    ("systemone", "/v1/systemone"),
+    ("perturbations", "/v1/perturbations"),
+    ("generate_image", "/v1/images/generations"),
+    ("edit_image", "/v1/images/edits"),
+    ("transcribe", "/v1/audio/transcriptions"),
+    ("translate", "/v1/audio/translations"),
+    ("speech", "/v1/audio/speech"),
+    ("isolate_audio", "/v1/audio/isolations"),
+    ("depth", "/v1/images/depth"),
+    ("segment", "/v1/images/segment"),
+    ("ocr", "/v1/ocr"),
+    ("generate_video", "/v1/videos"),
+];
+
 fn inference_path(name: &str) -> Option<&'static str> {
-    Some(match name {
-        "chat" => "/v1/chat/completions",
-        "complete" => "/v1/completions",
-        "responses" => "/v1/responses",
-        "messages" => "/v1/messages",
-        "count_tokens" => "/v1/messages/count_tokens",
-        "tokenize" => "/v1/tokenize",
-        "detokenize" => "/v1/detokenize",
-        "embeddings" => "/v1/embeddings",
-        "rerank" => "/v1/rerank",
-        "systemone" => "/v1/systemone",
-        "perturbations" => "/v1/perturbations",
-        "generate_image" => "/v1/images/generations",
-        "edit_image" => "/v1/images/edits",
-        "transcribe" => "/v1/audio/transcriptions",
-        "translate" => "/v1/audio/translations",
-        "speech" => "/v1/audio/speech",
-        "isolate_audio" => "/v1/audio/isolations",
-        "depth" => "/v1/images/depth",
-        "segment" => "/v1/images/segment",
-        "ocr" => "/v1/ocr",
-        "generate_video" => "/v1/videos",
-        _ => return None,
-    })
+    INFERENCE_ROUTES.iter().find_map(|&(tool, path)| (tool == name).then_some(path))
 }
 
 fn body(name: &str, args: &Value) -> Result<Value, String> {

@@ -113,8 +113,8 @@ and `downloaded_only`. The server checks access on every request.
 | Anonymous, when enabled | Publicly served models and inference, plus static catalog descriptions. Hardware, cache state and management tools are hidden. |
 
 Use **`oxinfer_models`** for inference IDs. Pass an exact `model`, a
-case-insensitive `query`, a `kind` or a `loaded` flag. Administrators and
-users can also filter by `usable`, `downloaded` and `cached`.
+case-insensitive `query`, a `kind`, an `action` or a `loaded` flag. Administrators and
+users can also filter by `usable`, `downloaded`, `cached` and `member`.
 
 - `listed` means configured. `usable` includes routable models that the
   server can admit [on request](server.md#models-on-request). A configured
@@ -123,12 +123,15 @@ users can also filter by `usable`, `downloaded` and `cached`.
   a peer or cluster member. The loader checks completeness. `loaded` means
   resident, so prefer a suitable loaded model when latency matters.
 - Match `loaded_on`, `loading_on` and `cached_on` IDs to `cluster.members`.
-  Send requests to the same endpoint and let the server route them. For
+  Use `member` with a member ID to find cached, loading or loaded copies
+  there. With this filter, `loaded` tests residency on that member. The
+  returned `loaded` field still describes the cluster as a whole. The
+  filter leaves request routing unchanged. For
   local chat models, administrators can check `local.capabilities` after a
   load for vision, thinking, tools and context length.
 
 Use **`oxinfer_catalog`** with any valid API key to search curated checkpoints.
-Combine `model`, `query`, `kind`, `family`, `moe`, `servable`, `capability` and
+Combine `model`, `query`, `kind`, `action`, `family`, `moe`, `servable`, `capability` and
 `max_download_gb`. Use `capabilities` to require several features on the same
 checkpoint. The following example finds Qwen4 variants with both tool calling
 and image input.
@@ -143,14 +146,29 @@ Use `true` or `false` for boolean filters. Family IDs and names ignore case.
 `servable` means the server has a route for that model type. Check
 `oxinfer_models` for availability.
 
+Both searches accept an `action` from `tools/list`. For example, call
+`oxinfer_catalog` with `{"action":"oxinfer_segment"}` to find SAM 3. Then
+call `oxinfer_models` with `{"action":"oxinfer_segment","downloaded":true}`
+to find copies you can use. Use the returned `id` for inference. A served
+alias can differ from the repository name.
+
+The `actions` array suggests tools based on the advertised model kind,
+known checkpoint and mode. It can be empty for an unknown pipeline or
+a checkpoint requiring an external runtime. Inspect the capabilities and
+notes for optional inputs. Check the schema for accepted arguments.
+
 `oxinfer_system.catalog_hardware` reports whether hardware estimates are
 available. Only administrators see cache state, disk space, memory budget
-and execution estimates in this catalog. Only they can filter by `cached`,
-`fits` and `runs_on`. For example, the following arguments find
-checkpoints with image input and an estimated GPU variant.
+and execution estimates in this catalog. Administrators can filter by `cached`,
+`fits`, `family_pick`, `runs_on`, `max_memory_gb` and `min_decode_tok_s`.
+Use `family_pick` to find the advisor's recommendation within a family.
+The last three filters must match a single variant with known estimates.
+The response retains the other variants for comparison. For example, the
+following arguments require a GPU variant estimated to fit within 32 GB
+and decode at least 20 tokens per second.
 
 ```json
-{"query":"qwen","capability":"image-input","runs_on":"gpu","limit":5}
+{"query":"qwen","runs_on":"gpu","max_memory_gb":32,"min_decode_tok_s":20,"limit":5}
 ```
 
 Inspect `note`, `servable`, `download_gb` and `variants`. A variant's

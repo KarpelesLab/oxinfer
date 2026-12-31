@@ -8,7 +8,12 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 pub(super) fn tools(ctx: &Context<'_>) -> Vec<Value> {
+    let names: Vec<_> = super::actions::INFERENCE_ROUTES
+        .iter()
+        .map(|(name, _)| format!("oxinfer_{name}"))
+        .collect();
     let page = json!({
+        "action":{"type":"string","enum":names,"description":"An inference tool name. Only known routes match. Use tools/list for arguments."},
         "model":{"type":"string","description":"Exact model ID."},
         "query":{"type":"string","description":"Case-insensitive substring of the ID, kind, capability or catalog description."},
         "kind":{"type":"string","description":"Model kind, e.g. chat, image, embedding, video."},
@@ -21,6 +26,7 @@ pub(super) fn tools(ctx: &Context<'_>) -> Vec<Value> {
     models["loaded"] = flag.clone();
     if ctx.admin || ctx.user {
         models["cached"] = cached.clone();
+        models["member"] = json!({"type":"string","minLength":1,"description":"Cluster member ID. Require a cached, loading or loaded copy there. With loaded=true require residency there. Does not force routing."});
         models["downloaded"] = json!({"type":"boolean","description":"Present here or reported available on a peer or cluster member."});
         models["usable"] = json!({"type":"boolean","description":"Listed or routable on demand. A listed model may need a download."});
     }
@@ -51,6 +57,11 @@ pub(super) fn tools(ctx: &Context<'_>) -> Vec<Value> {
     catalog["max_download_gb"] = json!({"type":"number","minimum":0});
     if ctx.admin {
         catalog["cached"] = cached;
+        catalog["max_memory_gb"] = json!({"type":"number","minimum":0,"description":"At most this estimated memory for one variant satisfying all execution filters."});
+        catalog["min_decode_tok_s"] =
+            json!({"type":"number","minimum":0,"description":"Minimum estimated text decode speed. Excludes variants without estimates."});
+        catalog["family_pick"] =
+            json!({"type":"boolean","description":"Whether this checkpoint is the advisor's recommendation in its family on this server."});
         catalog["runs_on"] = json!({"enum":["gpu","cpu","memory","streamed","over-budget","catalog-only"]});
         catalog["fits"] = json!({"type":"boolean","description":"At least one variant fits in memory on this machine, per the advisor."});
     }
@@ -110,6 +121,10 @@ fn page<'a>(args: &Value, rows: impl Iterator<Item = &'a Value>) -> Result {
     for row in rows {
         let id = row.get("id").unwrap_or(&row["model"]);
         if !matches(args, "model", id)
+            || args.get("action").is_some_and(|action| !array(row, "actions").contains(action))
+            || args
+                .get("member")
+                .is_some_and(|member| !on_member(row, member, args["loaded"].as_bool()))
             || !(matches(args, "kind", &row["kind"]) || row.get("server_kind").is_some_and(|k| matches(args, "kind", k)))
         {
             continue;
@@ -226,6 +241,78 @@ fn inventory(served: &Value, cluster: &Value, admin: bool) -> BTreeMap<String, V
     rows
 }
 
+// Report routes separately from optional model capabilities. For example,
+// text chat works without a vision projector, but image editing needs a
+// pipeline that actually supports it. Never infer either from an alias.
+fn actions(kind: Option<&str>, catalog: Option<&advisor::Model>, world: Option<&str>, fermion: bool) -> Value {
+    use advisor::Cap::*;
+    let can = |c| catalog.is_some_and(|m| m.can(c));
+    match kind {
+        Some("chat") if fermion => json!(["oxinfer_chat"]),
+        Some("chat") if can(Decisions) && !can(Text) => json!(["oxinfer_systemone"]),
+        Some("chat") => json!([
+            "oxinfer_chat",
+            "oxinfer_messages",
+            "oxinfer_responses",
+            "oxinfer_complete",
+            "oxinfer_tokenize",
+            "oxinfer_detokenize",
+            "oxinfer_count_tokens"
+        ]),
+        // Every embedding backend also scores documents via vector similarity.
+        Some("embedding") => json!(["oxinfer_embeddings", "oxinfer_rerank"]),
+        Some("rerank") => json!(["oxinfer_rerank"]),
+        Some("image") => {
+            let mut names = Vec::new();
+            if world == Some("text") || (world.is_none() && can(TextToImage)) {
+                names.push("oxinfer_generate_image");
+            }
+            if matches!(world, Some("image" | "scene" | "sky"))
+                || (world.is_none() && [ImageToImage, ImageEdit, Inpainting, Upscaling].into_iter().any(can))
+            {
+                names.push("oxinfer_edit_image");
+            }
+            json!(names)
+        }
+        Some("transcription") if can(Translation) => json!(["oxinfer_transcribe", "oxinfer_translate"]),
+        Some("transcription") => json!(["oxinfer_transcribe"]),
+        Some("speech") => json!(["oxinfer_speech"]),
+        Some("isolation") => json!(["oxinfer_isolate_audio"]),
+        Some("depth") => json!(["oxinfer_depth"]),
+        Some("segmentation") => json!(["oxinfer_segment"]),
+        Some("ocr") => json!(["oxinfer_ocr"]),
+        Some("video") => json!(["oxinfer_generate_video"]),
+        _ => json!([]),
+    }
+}
+
+fn on_member(row: &Value, member: &Value, loaded: Option<bool>) -> bool {
+    let resident = array(row, "loaded_on").contains(member);
+    loaded.is_none_or(|want| resident == want)
+        && (resident || ["loading_on", "cached_on"].iter().any(|field| array(row, field).contains(member)))
+}
+
+// All execution constraints must hold on one and the same variant.
+// A model with only a fast GPU variant and a small CPU variant must
+// not be returned as a small fast GPU model.
+fn variant_matches(args: &Value, row: &Value) -> bool {
+    if ["runs_on", "max_memory_gb", "min_decode_tok_s"]
+        .iter()
+        .all(|k| args.get(k).is_none())
+    {
+        return true;
+    }
+    array(row, "variants").iter().any(|v| {
+        matches(args, "runs_on", &v["runs_on"])
+            && args["max_memory_gb"]
+                .as_f64()
+                .is_none_or(|max| v["memory_gb"].as_f64().is_some_and(|g| g <= max))
+            && args["min_decode_tok_s"]
+                .as_f64()
+                .is_none_or(|min| v["decode_tok_s"].as_f64().is_some_and(|t| t >= min))
+    })
+}
+
 fn models(ctx: &Context<'_>, args: &Value) -> Result {
     let served = get(ctx, "/v1/models")?;
     let mut cluster = cluster(ctx, true)?;
@@ -259,6 +346,22 @@ fn models(ctx: &Context<'_>, args: &Value) -> Result {
         });
     }
     let mut rows = inventory(&served, &cluster, ctx.admin);
+    for (id, row) in &mut rows {
+        // Match exact curated sources only. Never expose a local source
+        // path, a private repo name or an administrator's load options.
+        let source = local
+            .get(id)
+            .map(|s| s.spec.source.as_str())
+            .or_else(|| (row["listed"] == false).then_some(id.as_str()));
+        let model = source.filter(|s| !s.starts_with('/') && s.contains('/')).and_then(advisor::lookup);
+        if row["kind"].is_null()
+            && let Some(kind) = model.and_then(web::catalog_kind)
+        {
+            row["kind"] = json!(kind);
+        }
+        let kind = row["kind"].as_str();
+        row["actions"] = actions(kind, model, row["world_mode"].as_str(), row["runtime"] == "fermion");
+    }
     if !cluster.is_null() {
         // A configured peer may serve models without being a cluster member.
         for (id, row) in &mut rows {
@@ -282,9 +385,8 @@ fn models(ctx: &Context<'_>, args: &Value) -> Result {
     let mut data = page(
         args,
         rows.values().filter(|row| {
-            ["loaded", "downloaded", "cached", "usable"]
-                .iter()
-                .all(|k| matches(args, k, &row[*k]))
+            ["downloaded", "cached", "usable"].iter().all(|k| matches(args, k, &row[*k]))
+                && (args.get("member").is_some() || matches(args, "loaded", &row["loaded"]))
         }),
     )?;
     if !cluster.is_null() {
@@ -318,7 +420,7 @@ fn system(ctx: &Context<'_>) -> Result {
         "catalog_hardware":ctx.admin,
         "downloaded_only":ctx.user,
         "response_storage":crate::server::openai::responses::store::available(ctx.api,ctx.req),
-        "inference":"Use IDs from oxinfer_models. The kind determines which inference tool to call."
+        "inference":"Use IDs from oxinfer_models. Filter by action and check the actions array for suggested tools. An empty array means no known route."
     });
     if ctx.admin || ctx.user {
         data["cluster"] = members(&cluster(ctx, false)?, ctx.admin);
@@ -361,6 +463,7 @@ fn public_catalog() -> &'static [Value] {
                 let kind = web::catalog_kind(m);
                 json!({
                     "model":m.repo,"family":advisor::family_id(m),"family_name":advisor::family_name(m),"kind":m.kind.as_str(),
+                    "actions":actions(kind,Some(m),None,false),
                     "server_kind":kind,"servable":kind.is_some(),"derivative":advisor::derivative(m),
                     "packaging":advisor::packaging(m),"params_b":m.params_b,"moe":m.moe,
                     "capabilities":m.caps.iter().map(|c|c.as_str()).collect::<Vec<_>>(),
@@ -412,7 +515,9 @@ pub(super) fn catalog(ctx: &Context<'_>, args: &Value) -> Result {
         info["memory_budget_gb"] = catalog["hardware"]["memory_budget_gb"].take();
         info["calibrated"] = catalog["calibrated"].take();
         let mut rows = catalog["models"].as_array_mut().map(std::mem::take).unwrap_or_default();
-        for model in &mut rows {
+        for (model, entry) in rows.iter_mut().zip(advisor::CATALOG) {
+            debug_assert_eq!(model["model"], entry.repo);
+            model["actions"] = actions(web::catalog_kind(entry), Some(entry), None, false);
             normalize(model, free);
         }
         live = rows;
@@ -436,9 +541,8 @@ pub(super) fn catalog(ctx: &Context<'_>, args: &Value) -> Result {
                 && args["max_download_gb"]
                     .as_f64()
                     .is_none_or(|max| row["download_gb"].as_f64().is_some_and(|n| n <= max))
-                && args
-                    .get("runs_on")
-                    .is_none_or(|runs| array(row, "variants").iter().any(|v| v["runs_on"] == *runs))
+                && matches(args, "family_pick", &row["family_pick"])
+                && variant_matches(args, row)
                 && matches(args, "fits", &row["fits"])
         }),
     )?;
@@ -488,6 +592,87 @@ mod tests {
         assert_eq!(members(&cluster, true)["members"][0]["disk_free"], 456);
         let admin = inventory(&served, &cluster, true);
         assert!(!admin["public-id"].to_string().contains("secret"));
+    }
+
+    #[test]
+    fn suggested_actions_are_real_tools_and_respect_specialized_routes() {
+        let rows = public_catalog();
+        let find = |repo: &str| rows.iter().find(|r| r["model"] == repo).unwrap()["actions"].clone();
+        assert_eq!(find("facebook/sam3"), json!(["oxinfer_segment"]));
+        assert_eq!(find("Lightricks/LTX-2.5"), json!(["oxinfer_generate_video"]));
+        assert_eq!(find("MiniMaxAI/MiniMax-H3"), json!(["oxinfer_generate_video"]));
+        assert_eq!(
+            find(crate::qwen_image::omni::REPO),
+            json!(["oxinfer_generate_image", "oxinfer_edit_image"])
+        );
+        assert_eq!(find("BAAI/bge-m3"), json!(["oxinfer_embeddings", "oxinfer_rerank"]));
+        assert_eq!(find("Qwen/Qwen3-Reranker-0.6B"), json!(["oxinfer_rerank"]));
+        assert_eq!(find("Cloudflare/clef-2"), json!(["oxinfer_systemone"]));
+        assert_eq!(find("openai/whisper-large-v3-turbo"), json!(["oxinfer_transcribe"]));
+        assert_eq!(find(crate::neutrino::REPO), json!([]));
+        assert_eq!(actions(Some("chat"), None, None, true), json!(["oxinfer_chat"]));
+        for mode in ["image", "sky", "scene"] {
+            assert_eq!(actions(Some("image"), None, Some(mode), false), json!(["oxinfer_edit_image"]));
+        }
+        assert_eq!(actions(Some("image"), None, Some("text"), false), json!(["oxinfer_generate_image"]));
+        assert_eq!(actions(Some("image"), None, None, false), json!([]));
+        for row in rows {
+            for name in array(row, "actions") {
+                assert!(
+                    super::super::actions::INFERENCE_ROUTES
+                        .iter()
+                        .any(|(n, _)| name == &format!("oxinfer_{n}")),
+                    "{name}"
+                );
+            }
+            if row["servable"] == false {
+                assert_eq!(row["actions"], json!([]));
+            }
+        }
+    }
+
+    #[test]
+    fn execution_filters_require_one_variant_with_known_estimates() {
+        let row = json!({"variants":[
+            {"runs_on":"gpu","memory_gb":24,"decode_tok_s":140},
+            {"runs_on":"cpu","memory_gb":8,"decode_tok_s":20},
+            {"runs_on":"gpu","memory_gb":6,"decode_tok_s":null}
+        ]});
+        assert!(variant_matches(
+            &json!({"runs_on":"gpu","max_memory_gb":24,"min_decode_tok_s":140}),
+            &row
+        ));
+        assert!(!variant_matches(&json!({"max_memory_gb":8,"min_decode_tok_s":21}), &row));
+        assert!(!variant_matches(
+            &json!({"runs_on":"gpu","max_memory_gb":8,"min_decode_tok_s":0}),
+            &row
+        ));
+        assert!(!variant_matches(
+            &json!({"max_memory_gb":10}),
+            &json!({"variants":[{"memory_gb":null}]})
+        ));
+        assert!(variant_matches(&json!({}), &json!({})));
+    }
+
+    #[test]
+    fn member_and_action_filters_apply_together_before_paging() {
+        let rows = [
+            json!({"id":"A","actions":["oxinfer_chat"],"loaded_on":["east"]}),
+            json!({"id":"B","actions":["oxinfer_segment"],"cached_on":["east"],"loaded_on":["west"]}),
+            json!({"id":"C","actions":["oxinfer_segment"],"loaded_on":["east"]}),
+            json!({"id":"D","actions":["oxinfer_segment"],"loading_on":["east"]}),
+            json!({"id":"E","actions":["oxinfer_segment"]}),
+        ];
+        let mut args = json!({"action":"oxinfer_segment","member":"east","limit":1});
+        let first = page(&args, rows.iter()).unwrap();
+        assert_eq!(first["total"], 3);
+        assert_eq!(first["models"][0]["id"], "B");
+        args["loaded"] = json!(true);
+        let result = page(&args, rows.iter()).unwrap();
+        assert_eq!(result["total"], 1);
+        assert_eq!(result["models"][0]["id"], "C");
+        args["loaded"] = json!(false);
+        assert_eq!(page(&args, rows.iter()).unwrap()["total"], 2);
     }
 
     #[test]
