@@ -138,6 +138,36 @@ fn ranked_vocabulary_matches_all_splits_in_export() {
 }
 
 #[test]
+fn large_bpe_tables_keep_merge_order_across_batches() {
+    let build = |merges, by_id| {
+        BpeSpec {
+            settings: serde_json::json!({"model":{"type":"BPE","rank_by_id":by_id}}),
+            vocab: ["a", "b", "c", "ab", "bc", "cc"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, s)| (s.to_owned(), i as u32))
+                .collect(),
+            merges: BpeMerges::Text(merges),
+        }
+        .build()
+    };
+    // Exercise the worker path when the test host has multiple threads.
+    let _ = crate::pool::get();
+    let mut merges = vec!["c c"; 32_769];
+    merges[0] = "a b";
+    merges[8192] = "b c";
+    merges[32_768] = "a b";
+    for (by_id, expected) in [(false, [0, 4]), (true, [3, 2])] {
+        let tokenizer = build(merges.clone(), by_id).unwrap();
+        assert_eq!(tokenizer.encode("abc", false).unwrap().get_ids(), expected);
+    }
+    merges[8191] = "a x";
+    merges[8192] = "bad";
+    let err = build(merges, false).err().unwrap();
+    assert!(format!("{err:#}").contains("merge token \"x\""), "{err:#}");
+}
+
+#[test]
 fn short_bpe_matches_the_heap_for_both_ranking_rules() {
     // Identical merge graphs on two alphabets. Greek letters are beyond
     // the ByteLevel table so the second always uses the general heap.

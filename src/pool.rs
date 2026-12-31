@@ -620,13 +620,18 @@ pub fn options() -> PoolOptions {
     get().opts
 }
 
+/// Reuse the existing pool without starting workers for standalone
+/// operations such as reading a tokenizer in a library client.
+pub(crate) fn current() -> Option<&'static Pool> {
+    // Installed pools stay allocated even when replaced (see init_with).
+    unsafe { GLOBAL.load(Acquire).as_ref() }
+}
+
 pub fn get() -> &'static Pool {
-    let p = GLOBAL.load(Acquire);
-    if p.is_null() {
+    current().unwrap_or_else(|| {
         init(default_threads());
-        return get();
-    }
-    unsafe { &*p }
+        get()
+    })
 }
 
 #[inline]

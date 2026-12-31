@@ -164,7 +164,11 @@ impl Model {
                 let merges = m.merges.take().unwrap_or_default();
                 Model::Bpe(Bpe::new(
                     Vocab::new(map(vocab)?),
-                    merges.into_iter().map(|MergeJson(a, b)| Ok((a, b))),
+                    merges.len(),
+                    |i| {
+                        let MergeJson(a, b) = &merges[i];
+                        Ok((a, b))
+                    },
                     m.bpe_options(),
                 )?)
             }
@@ -199,15 +203,19 @@ impl Model {
         Ok(Model::Bpe(match merges {
             super::BpeMerges::Text(m) => Bpe::new(
                 vocab,
-                m.into_iter().map(|s| merge_pair(s).ok_or_else(|| anyhow!("bad merge {s:?}"))),
+                m.len(),
+                |i| {
+                    let s = m[i];
+                    merge_pair(s).ok_or_else(|| anyhow!("bad merge {s:?}"))
+                },
                 opts,
             )?,
-            super::BpeMerges::Pairs(m) => Bpe::new(vocab, m.into_iter().map(Ok), opts)?,
+            super::BpeMerges::Pairs(m) => Bpe::new(vocab, m.len(), |i| Ok(m[i]), opts)?,
             super::BpeMerges::Ranked(ids) => {
                 let merges = Merges::ranked(&vocab, ids);
                 Bpe::from_table(vocab, merges, opts)
             }
-            super::BpeMerges::Cows(m) => Bpe::new(vocab, m.into_iter().map(Ok), opts)?,
+            super::BpeMerges::Cows(m) => Bpe::new(vocab, m.len(), |i| Ok((&m[i].0, &m[i].1)), opts)?,
         }))
     }
 
@@ -428,22 +436,51 @@ pub struct Bpe {
 }
 
 impl Bpe {
-    fn new<S: AsRef<str>>(vocab: Vocab, merges: impl ExactSizeIterator<Item = Result<(S, S)>>, o: BpeOptions) -> Result<Bpe> {
+    fn new<'a>(vocab: Vocab, count: usize, entry: impl Fn(usize) -> Result<(&'a str, &'a str)> + Sync, o: BpeOptions) -> Result<Bpe> {
         let plen = o.prefix.as_ref().map_or(0, String::len);
-        let mut map = HashMap::with_capacity(merges.len());
-        let mut merged = String::new();
-        for (rank, pair) in merges.enumerate() {
-            let (a, b) = pair?;
-            let (a, b) = (a.as_ref(), b.as_ref());
+        let resolve = |i: usize, merged: &mut String| {
+            let (a, b) = entry(i)?;
             let ia = vocab.id(a).ok_or_else(|| anyhow!("merge token {a:?} is not in the vocabulary"))?;
             let ib = vocab.id(b).ok_or_else(|| anyhow!("merge token {b:?} is not in the vocabulary"))?;
             merged.clear();
             merged.push_str(a);
             merged.push_str(b.get(plen..).unwrap_or(""));
             let im = vocab
-                .id(&merged)
+                .id(merged)
                 .ok_or_else(|| anyhow!("merged token {merged:?} is not in the vocabulary"))?;
-            map.insert((ia, ib), (if o.rank_by_id { im } else { rank as u32 }, im));
+            Ok::<_, anyhow::Error>((ia, ib, im))
+        };
+        let mut map = HashMap::with_capacity(count);
+        let mut insert = |rank, (a, b, id)| {
+            map.insert((a, b), (if o.rank_by_id { id } else { rank as u32 }, id));
+        };
+        // Large merge lists need three independent vocabulary lookups per
+        // pair. Resolve batches on the existing workers, then commit in
+        // source order so duplicate ranks and the first error are stable.
+        const BATCH: usize = 8192;
+        if count >= 4 * BATCH
+            && let Some(pool) = crate::pool::current().filter(|p| p.threads() > 1)
+        {
+            use std::sync::OnceLock;
+            let batches: Vec<_> = (0..count.div_ceil(BATCH)).map(|_| OnceLock::new()).collect();
+            pool.run(batches.len(), &|i| {
+                let mut merged = String::new();
+                let start = i * BATCH;
+                let rows = (start..count.min(start + BATCH))
+                    .map(|rank| resolve(rank, &mut merged))
+                    .collect::<Result<Vec<_>>>();
+                let _ = batches[i].set(rows);
+            });
+            for (i, batch) in batches.into_iter().enumerate() {
+                for (j, triple) in batch.into_inner().unwrap()?.into_iter().enumerate() {
+                    insert(i * BATCH + j, triple);
+                }
+            }
+        } else {
+            let mut merged = String::new();
+            for i in 0..count {
+                insert(i, resolve(i, &mut merged)?);
+            }
         }
         Ok(Self::from_table(vocab, Merges::Explicit(map), o))
     }
