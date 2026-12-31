@@ -1801,6 +1801,33 @@ interleaved), ms a step, before / now: 1 row 9.21 / 9.13-9.14, 2 rows 16.26-16.3
 16.09-16.16, 3 rows 21.17-21.18 / 18.63-18.65, 4 rows 26.17-26.19 / 19.94-20.04, 8 rows
 42.33-43.48 / 24.08-26.25.
 
+### Packed NVFP4 loads for concurrent sessions on Metal
+
+In the SIMD-group matrix kernel, each lane reads eight bytes with the
+same packed loads as a one-token step. It moves the eight sign bits
+together before separating even and odd elements. This also handles
+weights starting at any byte offset.
+
+On an M3 Ultra with the released NVFP4 checkpoint, the table gives the
+range of aggregate tokens/s over two runs per build in opposite orders.
+Each run used the `ci` profile and
+`glimmer_check --rows MODEL 28 1,2,3,4,6,8,16 37`.
+Each session started with a different 37-token
+prompt. The rate uses the median step time after two warm-up steps.
+
+| Sessions | Before, tok/s | Packed loads, tok/s |
+|---:|---:|---:|
+| 1 | 41.5–41.6 | 41.5 |
+| 2 | 59.1–59.7 | 59.0–59.1 |
+| 3 | 62.3 | 65.2 |
+| 4 | 81.1–81.4 | 87.1–87.2 |
+| 6 | 119.1–119.2 | 127.9–128.6 |
+| 8 | 153.8–154.5 | 165.5–167.0 |
+| 16 | 153.6–154.2 | 165.2–165.6 |
+
+A separate `glimmer_check --rows MODEL 2 2,3,4,5,6,7,8,9,16 19 --check-rows`
+matched every logit in all 240 rows against independent sessions.
+
 ## AtomicChat's Uncensored GGUFs
 
 `AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF` (Apache-2.0) is llama.cpp's conversion of

@@ -13800,9 +13800,13 @@ mod tests {
             for &(n_out, n_in, toks) in shapes.iter().chain(more) {
                 let (d1, s1, _) = matrix(fmt, n_out, n_in, &mut seed);
                 let (d2, s2, _) = matrix(fmt, n_out, n_in, &mut seed);
-                // The first BF16 weight starts two bytes into its page, as a
-                // safetensors slice can. Keep the second one aligned.
-                let start = if fmt == MvFmt::Bf16 { 2 } else { 0 };
+                // Exercise two-byte BF16 and byte-aligned NVFP4 slices.
+                // Keep the second matrix page-aligned.
+                let start = match fmt {
+                    MvFmt::Bf16 => 2,
+                    MvFmt::Gguf(GgmlType::NVFP4) => 1,
+                    _ => 0,
+                };
                 let dl = (start + d1.len()).next_multiple_of(4096);
                 let sl = s1.len().next_multiple_of(4096);
                 // Affine offsets: bf16 values per (row, group), as MLX stores them.

@@ -1779,26 +1779,23 @@ inline void mma_tail(threadgroup float* red, thread const uint* nt, uint t0, boo
 // then its last steps across the batches' sums, which is the same tree.
 // The lane's weights of chunk c of a row, k = fc and fc + 1 (`mma_w`), and x's offset of the
 // chunk's float4 k (`mma_xo`). NVFP4: sub-block 2 (c % 2) + fc / 4, the low or high nibbles.
-inline void mma_w(NvfW w, bool aligned, uint row, uint c, uint fc, thread float4& wl, thread float4& wh) {
+inline void mma_w(NvfW w, uint row, uint c, uint fc, thread float4& wl, thread float4& wh) {
 #pragma clang fp contract(off)
     device const uchar* B = w.q + (ulong)row * w.rb + (c / 2) * 36;
     const uint sb = 2 * (c % 2) + fc / 4, sh = (fc % 4) != 0 ? 4 : 0;
     float d = float(as_type<half>(ushort(ushort(B[sb] & 0x7f) << 7))) * (128.f * 32768.f) * w.f;
-    uint q0, q1;
-    if (aligned) {
-        q0 = *(device const uint*)(B + 4 + 8 * sb);
-        q1 = *(device const uint*)(B + 8 + 8 * sb);
-    } else {
-        q0 = rd32(B + 4 + 8 * sb);
-        q1 = rd32(B + 8 + 8 * sb);
-    }
-    wl = e2m1x4(q0 >> sh) * d;
-    wh = e2m1x4(q1 >> sh) * d;
+    // Move all eight sign bits to bit 6 of their byte, then separate
+    // even and odd bytes. Each shift puts both signs at bit 15.
+    uint2 v = nv_words(B, sb) >> sh;
+    uint2 q = (v & 0x07070707u) | ((v & 0x08080808u) << 3);
+    uint2 lo = (q & 0x00ff00ffu) << 9, hi = (q & 0xff00ff00u) << 1;
+    wl = e2m1_pairs(lo.x, hi.x) * d;
+    wh = e2m1_pairs(lo.y, hi.y) * d;
 }
 inline uint mma_xo(NvfW w, uint c, uint k) { return c * 32 + 4 * k; }
 // Q8_0 keeps its scale outside the chain, as in q8_0_dot. Each lane
 // supplies two adjacent groups of four signed bytes to the matrix.
-inline void mma_w(MQ8_0 w, bool, uint row, uint c, uint fc, thread float4& wl, thread float4& wh) {
+inline void mma_w(MQ8_0 w, uint row, uint c, uint fc, thread float4& wl, thread float4& wh) {
     device const ushort* b = (device const ushort*)(w.w + (ulong)row * w.rb + c * 34) + 1 + 2 * fc;
     wl = c4(b[0], b[1]);
     wh = c4(b[2], b[3]);
@@ -1811,7 +1808,7 @@ inline float mma_scale(MQ8_0 w, uint row, uint c) {
 }
 // Q4_K: words fc % 4 and fc % 4 + 1 of the chunk's four, their low nibbles (k 0-3, the low
 // sub-block) or high ones (k 4-7).
-inline void mma_w(MQ4_K f, bool, uint row, uint c, uint fc, thread float4& wl, thread float4& wh) {
+inline void mma_w(MQ4_K f, uint row, uint c, uint fc, thread float4& wl, thread float4& wh) {
     uint kk = c % 8, g = kk / 2;
     device const uchar* B = f.w + (ulong)row * f.rb + (c / 8) * 144;
     float4 ab = q4k_ab(float2(*(device const half2*)B), kscale2(B + 4, g));
@@ -1827,7 +1824,7 @@ inline uint mma_xo(MQ4_K f, uint c, uint k) {
     return (c / 8) * 256 + 64 * (kk / 2) + 16 * (kk % 2) + (k < 4 ? 4 * k : 16 + 4 * k);
 }
 // oxinfer Q4: the same words of the chunk's block.
-inline void mma_w(MQ4 f, bool, uint row, uint c, uint fc, thread float4& wl, thread float4& wh) {
+inline void mma_w(MQ4 f, uint row, uint c, uint fc, thread float4& wl, thread float4& wh) {
     float d = float(f.s[(ulong)row * (f.n_in / 32) + c]);
     float o = f.gk != 0 ? q4_off(f.o, row, f.gpr, c, f.gk) : 0.f;
     uint2 u = *(device const uint2*)(f.q + (ulong)row * (f.n_in / 2) + c * 16 + 4 * (fc % 4));
@@ -1842,7 +1839,7 @@ inline uint mma_xo(MQ4 f, uint c, uint k) { return c * 32 + 4 * k; }
 // across all the batches as one SIMD-group does: the same tree.
 template <typename W, int KS, int TT, int C, int SP>
 inline void mvk_mma(W w, W w2, device const float* x, device float* y, device const float* gate, constant MVK& q, uint tg,
-                    uint sg, uint lane, threadgroup float* red, threadgroup float* xs, bool aligned) {
+                    uint sg, uint lane, threadgroup float* red, threadgroup float* xs) {
 #pragma clang fp contract(off)
     constexpr uint NT = TT > 8 ? 2 : 1, LB = 32 / (NT > C ? NT : C), NB = 32 / LB, NBL = NB / SP;
     static_assert(NB % SP == 0, "SP divides the batches");
@@ -1879,7 +1876,7 @@ inline void mvk_mma(W w, W w2, device const float* x, device float* y, device co
                     const uint c = k0 + l;
                     if (c >= nch) break;
                     float4 wl, wh;
-                    mma_w(wm, aligned, row, c, fc, wl, wh);
+                    mma_w(wm, row, c, fc, wl, wh);
                     const float d = mma_scale(wm, row, c);
                     const uint xo = mma_xo(wm, c, fr);
 #pragma unroll
@@ -1961,8 +1958,7 @@ MVK_SIG(NAME) { \
     threadgroup float xsm[H == 5 && G > 1 ? MMA_XS(KS, TT, C) : 1]; \
     if (H == 5) { \
         constant MV& p = q.m; \
-        bool al = ((p.w_off | p.w2_off) & 3) == 0; \
-        mvk_mma<NvfW, KS, TT, C, H == 5 ? G : 1>(MK_NVW(wb, sb, p.w_off, p.s_off), MK_NVW(wb2, sb2, p.w2_off, p.s2_off), x, y, gate, q, tg, sg, lane, redm, xsm, al); \
+        mvk_mma<NvfW, KS, TT, C, H == 5 ? G : 1>(MK_NVW(wb, sb, p.w_off, p.s_off), MK_NVW(wb2, sb2, p.w2_off, p.s2_off), x, y, gate, q, tg, sg, lane, redm, xsm); \
         return; \
     } \
     MVK_G(NR, KS, TT, H, G) \
@@ -1973,7 +1969,7 @@ MVK_SIG(NAME) { \
 MVK_SIG(NAME) { threadgroup float redm[(TT > 8 ? 4 : 2) * KS * 64]; threadgroup float xsm[G > 1 ? MMA_XS(KS, TT, C) : 1]; \
     constant MV& p = q.m; \
     W f = { wb + p.w_off, p.gpr }; W f2 = { wb2 + p.w2_off, p.gpr }; \
-    mvk_mma<W, KS, TT, C, G>(f, f2, x, y, gate, q, tg, sg, lane, redm, xsm, true); }
+    mvk_mma<W, KS, TT, C, G>(f, f2, x, y, gate, q, tg, sg, lane, redm, xsm); }
 #define MVK_Q80M(NAME, KS, TT, G, C) MVK_GGUF_M(MQ8_0, NAME, KS, TT, G, C)
 #define MVK_Q4KM(NAME, KS, TT, G, C) MVK_GGUF_M(MQ4_K, NAME, KS, TT, G, C)
 #define MVK_Q4M(NAME, KS, TT, G, C) \
@@ -1981,7 +1977,7 @@ MVK_SIG(NAME) { threadgroup float redm[(TT > 8 ? 4 : 2) * KS * 64]; threadgroup 
     constant MV& p = q.m; \
     MQ4 f = { wb + p.w_off, (device const half*)(sb + p.s_off), p.n_in, (device const ushort*)(ob + p.o_off), p.gpr, p.gk }; \
     MQ4 f2 = { wb2 + p.w2_off, (device const half*)(sb2 + p.s2_off), p.n_in, (device const ushort*)(ob2 + p.o2_off), p.gpr, p.gk }; \
-    mvk_mma<MQ4, KS, TT, C, G>(f, f2, x, y, gate, q, tg, sg, lane, redm, xsm, true); }
+    mvk_mma<MQ4, KS, TT, C, G>(f, f2, x, y, gate, q, tg, sg, lane, redm, xsm); }
 
 // ---- RMSNorm over rows of n: out = x * rsqrt(mean(x^2) + eps) * w (w optional; `add`: out += ...).
 // One threadgroup per row.

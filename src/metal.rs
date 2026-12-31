@@ -1150,13 +1150,17 @@ GEMM(gemm_F8_E4M3, F8W, MK_F8)
 // holding elements j and j + 8 of a sub-block of 16; the codes through MXFP4's doubled table),
 // times the tensor-wide factor (the matrix's one block scale, at s_off floats): chunk b of 32
 // values is half of block b / 2. Rows of n_in / 64 blocks of 36 bytes.
-// Four E2M1 codes (the low nibbles of v's bytes) as floats over 2^-14: the code's exponent and
-// mantissa bits are a half's (subnormal for exponent 0), its sign the half's sign (no lookups).
+// Four E2M1 codes as floats over 2^-14. The even elements are in lo, the odd in hi.
+// The exponent and mantissa bits are a half's (subnormal for exponent 0), its sign the half's sign.
+inline float4 e2m1_pairs(uint lo, uint hi) {
+    half2 a = as_type<half2>(lo), b = as_type<half2>(hi);
+    return float4(float(a.x), float(b.x), float(a.y), float(b.y));
+}
+// One code in the low nibble of each byte.
 inline float4 e2m1x4(uint v) {
     uint lo = ((v & 0x00070007u) << 9) | ((v & 0x00080008u) << 12);
     uint hi = (((v >> 8) & 0x00070007u) << 9) | (((v >> 8) & 0x00080008u) << 12);
-    half2 a = as_type<half2>(lo), b = as_type<half2>(hi);
-    return float4(float(a.x), float(b.x), float(a.y), float(b.y));
+    return e2m1_pairs(lo, hi);
 }
 struct NvfW { device const uchar* q; float f; uint rb; };
 #define MK_NV NvfW{ (device const uchar*)qb + p.w_off, ((device const float*)sb)[p.s_off], (p.n_in / 64) * 36 }
