@@ -1318,10 +1318,54 @@ pub fn attention_fast(q: &[f32], k: &[f32], v: &[f32], tq: usize, tk: usize, hea
 pub fn attention_fast_cpu(q: &[f32], k: &[f32], v: &[f32], tq: usize, tk: usize, heads: usize, dh: usize) -> Vec<f32> {
     let _t = timing::start(timing::ATTN);
     #[cfg(has_simd)]
-    if tq * tk >= 64 * 64 {
-        return attention_blocked(q, k, v, tq, tk, heads, dh, false, None, true);
+    if tq * tk >= ATT_BLOCKED_MIN {
+        return attention_blocked::<0>(q, k, v, tq, tk, heads, dh, false, None, true);
     }
     attention_two_pass(q, k, v, tq, tk, heads, dh, false, None)
+}
+
+/// Each query sees all keys through the end of its chunk, including
+/// later rows of that chunk. On the CPU, pack K and V just once for the
+/// full chunks that use blocked attention. Small prefixes and a partial
+/// last chunk use the same algorithm as separate calls to [`attention_fast`].
+pub(crate) fn attention_fast_chunks<const CHUNK: usize>(q: &[f32], k: &[f32], v: &[f32], heads: usize, dh: usize) -> Vec<f32> {
+    let d = heads * dh;
+    let chunk = CHUNK * d;
+    assert!(chunk > 0 && q.len().is_multiple_of(d));
+    let mut out = Vec::with_capacity(q.len());
+    #[cfg(has_simd)]
+    let full = q.len() / chunk * chunk;
+    while out.len() < q.len() {
+        let start = out.len();
+        let end = (start + chunk).min(q.len());
+        #[cfg(has_simd)]
+        if full >= start + 2 * chunk && CHUNK * (end / d) >= ATT_BLOCKED_MIN && crate::gpu::active().is_none() {
+            let _t = timing::start(timing::ATTN);
+            out.extend(attention_blocked::<CHUNK>(
+                &q[start..full],
+                &k[..full],
+                &v[..full],
+                (full - start) / d,
+                full / d,
+                heads,
+                dh,
+                false,
+                None,
+                true,
+            ));
+            continue;
+        }
+        out.extend(attention_fast(
+            &q[start..end],
+            &k[..end],
+            &v[..end],
+            (end - start) / d,
+            end / d,
+            heads,
+            dh,
+        ));
+    }
+    out
 }
 
 /// [`attention`] (not causal) with a rank-one bias added to the scaled scores: `qb[i] * kb[j]`
@@ -1361,12 +1405,15 @@ type Bias<'a> = Option<(&'a [f32], &'a [f32])>;
 #[allow(clippy::too_many_arguments)]
 fn attention_cpu(q: &[f32], k: &[f32], v: &[f32], tq: usize, tk: usize, heads: usize, dh: usize, causal: bool, bias: Bias) -> Vec<f32> {
     #[cfg(has_simd)]
-    if tq * tk >= 64 * 64 && std::env::var_os("OXINFER_ATTN_TWO_PASS").is_none() {
-        return attention_blocked(q, k, v, tq, tk, heads, dh, causal, bias, false);
+    if tq * tk >= ATT_BLOCKED_MIN && std::env::var_os("OXINFER_ATTN_TWO_PASS").is_none() {
+        return attention_blocked::<0>(q, k, v, tq, tk, heads, dh, causal, bias, false);
     }
     attention_two_pass(q, k, v, tq, tk, heads, dh, causal, bias)
 }
 
+/// Minimum query-key pairs for blocked attention.
+#[cfg(has_simd)]
+const ATT_BLOCKED_MIN: usize = 64 * 64;
 /// Query rows per task of [`attention_blocked`] (a multiple of the GEMM tile's 8).
 const ATT_QB: usize = 32;
 /// Keys per block of [`attention_blocked`] (a multiple of 8).
@@ -1378,9 +1425,11 @@ const ATT_KB: usize = 64;
 /// small products (which spends most of the time in the pool at a few thousand rows). The
 /// softmax is the same up to rounding (running maxima instead of one maximum per row). `fast`:
 /// the exponentials of a block's scores vectorized (see [`attention_fast`]).
+/// With nonzero `CHUNK`, queries cover the last `tq` of `tk` rows in whole
+/// chunks. Reset the query tiling at each boundary to preserve rounding.
 #[cfg(has_simd)]
 #[allow(clippy::too_many_arguments)]
-fn attention_blocked(
+fn attention_blocked<const CHUNK: usize>(
     q: &[f32],
     k: &[f32],
     v: &[f32],
@@ -1416,7 +1465,12 @@ fn attention_blocked(
             }
         }
     });
-    let nqb = tq.div_ceil(ATT_QB);
+    let nqb = if CHUNK == 0 {
+        tq.div_ceil(ATT_QB)
+    } else {
+        debug_assert!(tk >= tq && tq.is_multiple_of(CHUNK) && !causal && bias.is_none());
+        (tq / CHUNK) * CHUNK.div_ceil(ATT_QB)
+    };
     let mut out = vec![0f32; tq * d];
     let op = SendPtr(out.as_mut_ptr());
     // With AVX-512 the two products take 16 rows by 16 queries a step
@@ -1426,9 +1480,18 @@ fn attention_blocked(
     #[cfg(not(target_arch = "x86_64"))]
     let wide16 = false;
     crate::pool::run(heads * nqb, &|task| {
-        let (h, qb) = (task / nqb, task % nqb);
-        let q0 = qb * ATT_QB;
-        let nq = (tq - q0).min(ATT_QB);
+        let (h, q0, nq, tk) = if CHUNK == 0 {
+            let q0 = (task % nqb) * ATT_QB;
+            (task / nqb, q0, (tq - q0).min(ATT_QB), tk)
+        } else {
+            // Schedule long prefixes first. Each tile uses the original
+            // packed head strides, but only the keys of its own prefix.
+            let qb = nqb - 1 - task / heads;
+            let per = CHUNK.div_ceil(ATT_QB);
+            let start = (qb / per) * CHUNK;
+            let offset = (qb % per) * ATT_QB;
+            (task % heads, start + offset, (CHUNK - offset).min(ATT_QB), tk - tq + start + CHUNK)
+        };
         let tiles = nq.div_ceil(8);
         // The queries as GEMM panels `[tile][dh][8]`, scaled.
         let mut qt = vec![0f32; tiles * dh * 8];
@@ -1448,7 +1511,11 @@ fn attention_blocked(
         let kh = &kp[h * tkp * dh..(h + 1) * tkp * dh];
         let vh = &vt[h * nkb * dhp * ATT_KB..(h + 1) * nkb * dhp * ATT_KB];
         // Causal: the blocks up to the last query's key.
-        let last_kb = if causal { ((q0 + nq - 1) / ATT_KB + 1).min(nkb) } else { nkb };
+        let last_kb = if causal {
+            ((q0 + nq - 1) / ATT_KB + 1).min(nkb)
+        } else {
+            tk.div_ceil(ATT_KB)
+        };
         for b in 0..last_kb {
             let j0 = b * ATT_KB;
             // Scores `[tiles * 8, KB]`.
@@ -1808,7 +1875,7 @@ mod tests {
             let q: Vec<f32> = rng.normals(tq * d).iter().map(|x| x * 2.0).collect();
             let k: Vec<f32> = rng.normals(tk * d).iter().map(|x| x * 2.0).collect();
             let v = rng.normals(tk * d);
-            let a = attention_blocked(&q, &k, &v, tq, tk, heads, dh, causal, None, false);
+            let a = attention_blocked::<0>(&q, &k, &v, tq, tk, heads, dh, causal, None, false);
             let b = attention_two_pass(&q, &k, &v, tq, tk, heads, dh, causal, None);
             let max = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
             assert!(max < 2e-5, "tq {tq} tk {tk} heads {heads} dh {dh} causal {causal}: max diff {max}");
@@ -1822,7 +1889,7 @@ mod tests {
                 // A rank-one bias: the same in both, and not a no-op.
                 let qb: Vec<f32> = (0..tq).map(|i| (i % 3) as f32).collect();
                 let kb: Vec<f32> = (0..tk).map(|j| (j % 5) as f32 - 1.5).collect();
-                let ab = attention_blocked(&q, &k, &v, tq, tk, heads, dh, false, Some((&qb, &kb)), false);
+                let ab = attention_blocked::<0>(&q, &k, &v, tq, tk, heads, dh, false, Some((&qb, &kb)), false);
                 let bb = attention_two_pass(&q, &k, &v, tq, tk, heads, dh, false, Some((&qb, &kb)));
                 let max = ab.iter().zip(&bb).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
                 assert!(max < 2e-5, "biased, tq {tq} tk {tk} heads {heads} dh {dh}: max diff {max}");

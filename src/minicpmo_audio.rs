@@ -149,23 +149,9 @@ impl Layer {
     }
 }
 
-/// MiniCPM-o gives each query the entire current second and all earlier
-/// seconds, so each query block can use ordinary attention over a prefix.
+/// MiniCPM-o gives each query the entire current second and all earlier seconds.
 fn chunk_attention(q: &[f32], k: &[f32], v: &[f32]) -> Vec<f32> {
-    let mut out = Vec::with_capacity(q.len());
-    for rows in q.chunks(CHUNK * WIDTH) {
-        let end = out.len() + rows.len();
-        out.extend(crate::sd::ops::attention_fast(
-            rows,
-            &k[..end],
-            &v[..end],
-            rows.len() / WIDTH,
-            end / WIDTH,
-            HEADS,
-            WIDTH / HEADS,
-        ));
-    }
-    out
+    crate::sd::ops::attention_fast_chunks::<CHUNK>(q, k, v, HEADS, WIDTH / HEADS)
 }
 
 /// Owned F16 weights of the MiniCPM-o audio sidecar.
@@ -306,6 +292,30 @@ mod tests {
                 _ => 51.0,
             };
             assert!(row.iter().all(|v| (v - mean).abs() < 1e-4), "query {i}");
+        }
+    }
+
+    #[test]
+    fn shared_key_and_value_packing_preserves_prefix_bits() {
+        let mut rng = crate::sd::ops::Rng::new(17);
+        let [q, k, v] = std::array::from_fn(|_| rng.normals(7 * CHUNK * WIDTH));
+        // Two full seconds still use separate calls. From the third,
+        // compare shared packing both with and without a partial tail.
+        // A tail of one row uses two-pass attention, 49 rows blocked.
+        for n in [100, 150, 151, 199, 350] {
+            let len = n * WIDTH;
+            let got = crate::gpu::on_cpu(|| chunk_attention(&q[..len], &k[..len], &v[..len]));
+            assert_eq!(got.len(), len);
+            for (i, rows) in q[..len].chunks(CHUNK * WIDTH).enumerate() {
+                let start = i * CHUNK * WIDTH;
+                let end = start + rows.len();
+                let want =
+                    crate::sd::ops::attention_fast_cpu(rows, &k[..end], &v[..end], rows.len() / WIDTH, end / WIDTH, HEADS, WIDTH / HEADS);
+                assert!(
+                    got[start..end].iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "{n} rows, chunk {i}"
+                );
+            }
         }
     }
 
