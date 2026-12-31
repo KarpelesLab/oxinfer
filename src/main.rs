@@ -97,6 +97,8 @@ struct Args {
     fermion_port: Option<std::num::NonZeroU16>,
     #[cfg(feature = "server")]
     joi_port: Option<std::num::NonZeroU16>,
+    #[cfg(feature = "hf")]
+    joi_cache: Option<PathBuf>,
     model: PathBuf,
     prompt: Option<String>,
     system: Option<String>,
@@ -369,6 +371,7 @@ fn usage() -> ! {
          \n\
          options:\n\
          \x20 --prompt TEXT        single prompt (default: read from stdin)\n\
+         \x20 --joi-cache DIR       build Tencent's local Qwen layer cache under JOI_MODEL_ROOT (hf feature)\n\
          \x20 --joi-port PORT       tencent/Joi-C1-Avatar via Tencent's local service (server feature)\n\
          \x20                       --init-image PORTRAIT [--audio SPEECH | --seconds S] [-p MOTION] -o FILE.mp4\n\
          \x20 --fermion-port PORT   Neutrino-2 via local fermion serve (requires the server feature)\n\
@@ -962,6 +965,8 @@ fn parse_args() -> Result<Args> {
         fermion_port: None,
         #[cfg(feature = "server")]
         joi_port: None,
+        #[cfg(feature = "hf")]
+        joi_cache: None,
         prompt: None,
         system: None,
         no_system: false,
@@ -1196,6 +1201,8 @@ fn parse_args() -> Result<Args> {
             "--joi-port" => a.joi_port = Some(val()?.parse().context("--joi-port needs a port from 1 to 65535")?),
             #[cfg(feature = "server")]
             "--fermion-port" => a.fermion_port = Some(val()?.parse().context("--fermion-port needs a port from 1 to 65535")?),
+            #[cfg(feature = "hf")]
+            "--joi-cache" => a.joi_cache = Some(val()?.into()),
             "--system" => a.system = Some(val()?),
             "--no-system" => a.no_system = true,
             "--tools" => a.tools = true,
@@ -2277,6 +2284,33 @@ fn cli() -> Result<()> {
     }
     // Resolve repo ids to cached local directories.
     let spec = args.model.to_string_lossy().to_string();
+    #[cfg(feature = "hf")]
+    if let Some(root) = &args.joi_cache {
+        anyhow::ensure!(
+            spec.eq_ignore_ascii_case(oxinfer::joi::REPO)
+                && !session
+                && args.output.is_none()
+                && !args.download_only
+                && args.audios.is_empty()
+                && args.init_images.is_empty()
+                && args.images.is_empty(),
+            "For cache preparation alone use --model {} --joi-cache DIR",
+            oxinfer::joi::REPO
+        );
+        #[cfg(feature = "server")]
+        anyhow::ensure!(
+            args.joi_port.is_none() && args.fermion_port.is_none(),
+            "Do not specify a service port with --joi-cache"
+        );
+        if let Some(threads) = args.threads {
+            pool::init(threads);
+        }
+        let start = std::time::Instant::now();
+        return oxinfer::joi::cache::prepare(root, |name, cached| {
+            let status = if cached { "verified" } else { "built" };
+            eprintln!("[Joi {status} {name} at {:.1}s]", start.elapsed().as_secs_f64());
+        });
+    }
     #[cfg(feature = "server")]
     if let Some(port) = args.joi_port {
         anyhow::ensure!(

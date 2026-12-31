@@ -57,3 +57,17 @@ Poll `GET /v1/videos/{id}` and fetch `GET /v1/videos/{id}/content` when complete
 The JSON endpoint and the [MCP](mcp.md) tool `oxinfer_generate_video` accept the same fields. Send `first_frame` and `audio_input` as inline data URLs. Find the configured ID with `oxinfer_models` and poll with `oxinfer_video_jobs`. The prompt is optional. For a silent clip omit the audio and optionally specify `seconds` (CLI `--seconds`, 0.1 to 60, default 5). With speech the service derives the duration from the recording. Keep the combined media under 70 MiB and within the oxinfer request limit (64 MiB by default, including base64).
 
 Only an operator can configure the loopback port. The client cannot select the upstream address, service profile, sample cache or output location. Ordinary inference keys have access to explicitly configured aliases. The service accepts a single GPU job at a time. Use Tencent’s own player for live sessions.
+
+## Faster first setup
+
+If you have already downloaded [Unsloth’s Qwen3-VL Q4_K_M](https://huggingface.co/unsloth/Qwen3-VL-32B-Instruct-GGUF/blob/b9262a359f54dead8e2609f6146e2fc3398fd0d9/Qwen3-VL-32B-Instruct-Q4_K_M.gguf), oxinfer can build the text encoder cache before you run Tencent’s asset preparation. The `hf` feature is required. This conversion uses the CPU and makes no network requests.
+
+Place the pinned 19,762,151,200-byte file at `$JOI_MODEL_ROOT/models/Qwen3-VL-32B-Instruct-Q4_K_M.gguf` and run the following command. Leave room for 50.32 GB of additional files.
+
+```sh
+oxinfer --model tencent/Joi-C1-Avatar --joi-cache "$JOI_MODEL_ROOT" --threads 8
+```
+
+The converter writes the embedding and the first 50 layers to `models/qwen_text_encoder/llm_layers/`. It checks each SHA-256 against Tencent’s manifest before installing the file. Restart the same command to verify and reuse completed layers. A conflicting file stops conversion and stays untouched. Run Tencent’s `assets prepare` and `assets verify` commands afterward for the other components and GPU checks.
+
+On a Threadripper 9970X pinned to eight logical CPUs, conversion and hashing took 216 seconds, with 47.3 MiB peak resident memory. The embedding and first ten layers took 38 seconds versus 397 seconds for the same subset with Tencent’s Python converter at `cf860e4`. Those eleven files matched byte for byte. All 51 outputs matched the release hashes. These timings include disk I/O on a busy machine.

@@ -1,5 +1,8 @@
 //! Tencent's Joi C1-Avatar Turbo uses a separate local GPU runtime.
 
+#[cfg(feature = "hf")]
+pub mod cache;
+
 /// The public release, with a 44-layer H3 LipSync backbone and TAEH3 decoder.
 pub const REPO: &str = "tencent/Joi-C1-Avatar";
 
