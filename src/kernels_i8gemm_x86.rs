@@ -936,7 +936,7 @@ mod tests {
         x[32..64].fill(0.0);
         // Unit scale, every possible half-integer, and several
         // neighbors on each side. Include both signs in each block.
-        for (k, block) in x[64..].chunks_exact_mut(32).take(127).enumerate() {
+        for (k, block) in x[64..].as_chunks_mut::<32>().0.iter_mut().take(127).enumerate() {
             block[0] = 127.0;
             for (j, v) in block[1..].iter_mut().enumerate() {
                 let mag = f32::from_bits((k as f32 + 0.5).to_bits() + j as u32 / 2 - 8);
