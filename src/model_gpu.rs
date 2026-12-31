@@ -1497,9 +1497,19 @@ impl Model<'_> {
         } else {
             8
         };
-        if b > rows && self.gpu_decode_on() && crate::gpu::active().is_some() {
-            // Split larger batches as evenly as possible.
-            let per = b.div_ceil(b.div_ceil(rows));
+        if b > rows
+            && self.gpu_decode_on()
+            && let Some(be) = crate::gpu::active()
+        {
+            let groups = b.div_ceil(rows);
+            // On M3 a Glimmer step with 9 to 16 rows reads the
+            // matrices for two tiles. Leave up to 8 rows in the
+            // final group when this saves a tile (24 -> 16 + 8).
+            let per = if rows == 16 && matches!(b % rows, 1..=8) && be.name() == "metal" {
+                (b - 8).div_ceil(groups - 1)
+            } else {
+                b.div_ceil(groups)
+            };
             return sess
                 .chunks_mut(per)
                 .zip(tokens.chunks(per))

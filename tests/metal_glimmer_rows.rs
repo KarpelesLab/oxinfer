@@ -6,7 +6,7 @@
 //!
 //! - a verification pass of 2 to 16 tokens (`Target::forward_verify`, what a drafter's round
 //!   runs) gives every token the logits of its one-token step;
-//! - a batched step of 2 to 17 sessions (`TextLm::forward_batch`, the server's requests at
+//! - a batched step of 2 to 24 sessions (`TextLm::forward_batch`, the server's requests at
 //!   once) gives every row the logits of its session's own one-token step.
 //!
 //! Passes on an M3 Ultra (December 2026). Asked for with `OXINFER_METAL_GLIMMER_TEST=1`, as
@@ -74,7 +74,9 @@ fn glimmer_rows_are_one_token_steps_bit_for_bit() {
             checked += n;
         }
         // Batched steps of several sessions.
-        let lens = [3usize, 9, 17, 40, 70, 5, 12, 33, 21, 2, 6, 31, 65, 8, 22, 3, 19];
+        let lens = [
+            3usize, 9, 17, 40, 70, 5, 12, 33, 21, 2, 6, 31, 65, 8, 22, 3, 19, 8, 14, 9, 55, 18, 3, 33,
+        ];
         let wide = what == "nvfp4" && oxinfer::gpu::active().unwrap().wide_glimmer_rows(oxinfer::ggml::GgmlType::NVFP4);
         let mut alone = Vec::new();
         let mut next = Vec::new();
@@ -86,7 +88,7 @@ fn glimmer_rows_are_one_token_steps_bit_for_bit() {
         }
         let mut batch = alone.clone();
         let mut rows = 0;
-        for (step, k) in [2, 3, 4, 5, 6, 7, 8, 9, 13, 16, 17, 8].into_iter().enumerate() {
+        for (step, k) in [2, 3, 4, 5, 6, 7, 8, 9, 13, 16, 17, 18, 21, 24, 8].into_iter().enumerate() {
             let want: Vec<Vec<f32>> = alone.iter_mut().zip(&next).map(|(s, &t)| TextLm::forward(&m, s, &[t])).collect();
             let mut refs: Vec<&mut _> = batch.iter_mut().take(k).collect();
             let passes = oxinfer::gpu::metal_passes();
