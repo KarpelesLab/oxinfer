@@ -4313,11 +4313,19 @@ __device__ __forceinline__ float sub_sum(float v, u32 sub) {
     return v;
 }
 // (np > 0: the rows in np planes, `mq_rows_p`.)
-template <int K>
+template <int K, bool TILED = false>
 __device__ __forceinline__ void mvxq_body(const W* tab, const W* tab2, const u8* xq, const float2* xd, float* act, u32 inter, u32 h, u32 r2off,
                                           u32 gelu, const float* sel, u32 as, u32 ss, u32 sub, u32 np = 0, u64 qs = 0, u64 ds = 0) {
     u32 lane = threadIdx.x & 31, rpw = 32 / sub, s = blockIdx.y, t = blockIdx.z;
-    u32 row = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * rpw + lane / sub, sl = lane % sub;
+    // A tiled grid covers the same 16 blocks of output rows across
+    // the tokens before going on to the next strip of rows. Sessions
+    // choosing the same expert can then reuse those weights in L2.
+    u32 bx = blockIdx.x;
+    if constexpr (TILED) {
+        t = blockIdx.x / 16;
+        bx = blockIdx.z * 16 + blockIdx.x % 16;
+    }
+    u32 row = (bx * (blockDim.x >> 5) + (threadIdx.x >> 5)) * rpw + lane / sub, sl = lane % sub;
     u32 nb = h / 32;
     const float* st = sel + (u64)t * ss;
     u32 e = __float_as_uint(st[s]);
@@ -4357,6 +4365,20 @@ __device__ __forceinline__ void mvxq_body(const W* tab, const W* tab2, const u8*
         act[(u64)t * as + (u64)s * inter + row] = a * u;
     }
 }
+#if __CUDA_ARCH__ == 1210 && (defined(HAS_12) || defined(HAS_13) || defined(HAS_23))
+extern "C" __global__ void __launch_bounds__(128)
+    mvxqpt(const W* tab, const W* tab2, const u8* xq, const float2* xd, float* act, u32 inter, u32 h, u32 r2off, u32 gelu, const float* sel,
+           u32 as, u32 ss, u32 sub, u32 np, u64 qs, u64 ds) {
+#ifdef HAS_12
+    constexpr int K = K_Q4_K;
+#elif defined(HAS_13)
+    constexpr int K = K_Q5_K;
+#else
+    constexpr int K = K_IQ4_XS;
+#endif
+    mvxq_body<K, true>(tab, tab2, xq, xd, act, inter, h, r2off, gelu, sel, as, ss, sub, np, qs, ds);
+}
+#endif
 // Sum (grid (rows / (32 / sub), 1, tokens), a warp per slot): the k slots' activations, one row
 // of k inter bytes a token at `aq` (blocks' scales at `ad`); y[row] (+)= sum_s weight_s (down_e
 // act[s]), the slots added in order by one thread a row.

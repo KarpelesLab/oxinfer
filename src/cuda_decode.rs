@@ -377,6 +377,72 @@ struct QselP {
 
 type F = *mut c_void;
 
+/// A grid interleaving 64 output rows at a time across sessions
+/// must keep every token's bits, including the raw projections for LoRA.
+#[test]
+fn gb10_tiled_expert_pairs_match_rows() {
+    use crate::ggml::{GgmlType, GgufMatrix, random_blocks};
+    let Some(be) = super::tests::backend() else { return };
+    if !be.integrated || be.sm != (12, 1) {
+        return;
+    }
+    let (h, inter, slots, n) = (2048u32, 512u32, 2u32, 13u32);
+    let (qs, ds) = ((h * n) as u64, (h * n / 32) as u64);
+    let mut seed = 13u64;
+    let xq: Vec<u8> = (0..3 * qs).map(|i| (i * 13 + i / 41) as u8).collect();
+    let xd = vec![0.03125f32; 6 * ds as usize];
+    let sel: Vec<u32> = (0..n).flat_map(|i| [i & 1, (i + 1) & 1, 0, 0]).collect();
+    let q = be.upload_bytes(xq.as_ptr(), xq.len()).unwrap();
+    let d = be.upload_bytes(xd.as_ptr().cast(), xd.len() * 4).unwrap();
+    let selected = be.upload_bytes(sel.as_ptr().cast(), sel.len() * 4).unwrap();
+    let stride = slots * 2 * inter + 17;
+    let init = vec![42f32; (n * stride) as usize];
+    let out = be.upload_bytes(init.as_ptr().cast(), init.len() * 4).unwrap();
+    for kind in [GgmlType::Q4_K, GgmlType::Q5_K, GgmlType::IQ4_XS] {
+        if !super::mvxq_kind(kind as u32) {
+            continue;
+        }
+        let weights = [0, 1].map(|_| {
+            let bytes = random_blocks(kind, (2 * inter * h) as usize / kind.block_size(), &mut seed);
+            let w = GgufMatrix::from_bytes(kind, &bytes, 2 * inter as usize, h as usize).unwrap();
+            be.upload_weight(&WeightRef::Gguf(&w)).unwrap()
+        });
+        let (k, _) = Wg::of(&weights[0]).unwrap();
+        let table = weights.each_ref().map(|w| Wg::of(w).unwrap().1);
+        let tab = be.upload_bytes(table.as_ptr().cast(), std::mem::size_of_val(&table)).unwrap();
+        assert!(!k.mvxqpt.is_null() && !k.mvxqp.is_null());
+        for mode in [0u32, 2] {
+            let run = |f, grid| {
+                assert!(be.htod(out, &init));
+                assert!(be.launch3(
+                    f,
+                    grid,
+                    128,
+                    &mut args![
+                        tab, tab, q, d, out, inter, h, inter, mode, selected, stride, 4u32, 32u32, 3u32, qs, ds
+                    ]
+                ));
+                let mut y = init.clone();
+                assert!(be.dtoh(&mut y, out));
+                y
+            };
+            let reference = run(k.mvxqp, (inter / 4, slots, n));
+            let tiled = run(k.mvxqpt, (16 * n, slots, inter / 64));
+            assert!(
+                reference.iter().zip(&tiled).all(|(x, y)| x.to_bits() == y.to_bits()),
+                "{kind} mode {mode}"
+            );
+        }
+        super::mem_free(&be.cu, tab);
+        for weight in &weights {
+            be.free_weight(weight);
+        }
+    }
+    for ptr in [q, d, selected, out] {
+        super::mem_free(&be.cu, ptr);
+    }
+}
+
 /// Fused prompt rounding must give the separate dq8_t's bytes, scale
 /// pairs and non-finite flag, including on padded rows and partial blocks.
 #[test]
@@ -822,6 +888,8 @@ enum COp {
         /// `dq8`; null: the f32 kernels), which every step takes when present (a multi-token
         /// step a grid row per token: the single-token steps' bits).
         qpair: F,
+        /// Optional tiled grid for batched three-plane pairs on GB10.
+        qpair_t: F,
         qsum: F,
         dq8: F,
         lora: Option<Box<CxLora>>,
@@ -2034,6 +2102,7 @@ fn gx_copy(op: &COp) -> Option<COp> {
         add,
         gpair,
         qpair,
+        qpair_t,
         qsum,
         dq8,
         lora: None,
@@ -2065,6 +2134,7 @@ fn gx_copy(op: &COp) -> Option<COp> {
         add,
         gpair,
         qpair,
+        qpair_t,
         qsum,
         dq8,
         lora: None,
@@ -5563,6 +5633,7 @@ impl CudaBackend {
                                 add: ex.add as u32,
                                 gpair: if ex.k <= 16 { kb.mvxg } else { std::ptr::null_mut() },
                                 qpair: std::ptr::null_mut(),
+                                qpair_t: std::ptr::null_mut(),
                                 qsum: std::ptr::null_mut(),
                                 dq8: std::ptr::null_mut(),
                                 lora: None,
@@ -5662,6 +5733,7 @@ impl CudaBackend {
                                 add: ex.add as u32,
                                 gpair: if ex.k <= 16 { kgk.mvxg } else { std::ptr::null_mut() },
                                 qpair: std::ptr::null_mut(),
+                                qpair_t: std::ptr::null_mut(),
                                 qsum: std::ptr::null_mut(),
                                 dq8: std::ptr::null_mut(),
                                 lora: None,
@@ -5773,6 +5845,7 @@ impl CudaBackend {
                                 // (The ballots of `mvxg_K` take at most 16 experts a token.)
                                 gpair: if ex.k <= 16 { kgk.mvxg } else { std::ptr::null_mut() },
                                 qpair: if q8e { qpair } else { std::ptr::null_mut() },
+                                qpair_t: kgk.mvxqpt,
                                 qsum: if q8e { qsum } else { std::ptr::null_mut() },
                                 dq8: if q8e { dq8 } else { std::ptr::null_mut() },
                                 lora,
@@ -7406,6 +7479,7 @@ impl CudaPlan<'_> {
             add,
             gpair,
             qpair,
+            qpair_t,
             qsum,
             dq8,
             ref lora,
@@ -7443,6 +7517,12 @@ impl CudaPlan<'_> {
         let had = self.q8_np.replace(np);
         let paired = if q8 && np > 1 {
             let sub = mvxq_sub(h);
+            let (pair, grid) = if !qpair_t.is_null() && n >= 8 && np == 3 && h == 2048 && inter == 512 {
+                // Qwen4: four rows a block, 16 blocks a strip.
+                (qpair_t, (16 * n, k, inter / 64))
+            } else {
+                (qpair, (inter.div_ceil(4 * 32 / sub), k, n))
+            };
             ((kept == key && had >= np)
                 || be.launch(
                     dq8,
@@ -7451,8 +7531,8 @@ impl CudaPlan<'_> {
                     &mut args![xa, h, xs, xq, xd, no_flag, np, xqs, xds],
                 ))
                 && be.launch3(
-                    qpair,
-                    (inter.div_ceil(4 * 32 / sub), k, n),
+                    pair,
+                    grid,
                     128,
                     &mut args![tab_g, tab_u, xq, xd, pa, inter, h, r2off, pgelu, sa, pas, ss, sub, np, xqs, xds],
                 )

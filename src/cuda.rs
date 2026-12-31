@@ -1693,6 +1693,8 @@ struct GgKernels {
     /// `mvxqp_K` / `mvxsqp_K`: `mvxq_K` / `mvxsq_K` over rows in several planes. Null where
     /// they are.
     pub(crate) mvxqp: *mut c_void,
+    /// GB10: the same pairs in 16-block strips shared across sessions.
+    pub(crate) mvxqpt: *mut c_void,
     pub(crate) mvxsqp: *mut c_void,
     /// `mvx_K` / `mvxs_K`: the routed experts of a decode plan over a table of the experts'
     /// matrices (the gate / up pair with its activation, the weighted down sum; null when the
@@ -3141,6 +3143,10 @@ impl CudaBackend {
                     mvf4: ["mvf4", "mvf4p", "mvf4t", "mvf4pt"].map(|f| get(format!("{f}_{id}")).unwrap_or(std::ptr::null_mut())),
                     mvxqp: mvxq_kind(id)
                         .then(|| get(format!("mvxqp_{id}")))
+                        .flatten()
+                        .unwrap_or(std::ptr::null_mut()),
+                    mvxqpt: (self.sm == (12, 1) && self.integrated && matches!(id, 12 | 13 | 23))
+                        .then(|| self.module_kernel(module, "mvxqpt"))
                         .flatten()
                         .unwrap_or(std::ptr::null_mut()),
                     mvxsqp: mvxq_kind(id)

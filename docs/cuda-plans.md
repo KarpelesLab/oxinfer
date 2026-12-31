@@ -293,3 +293,35 @@ Nano prefill on the 16384-token test above improved from
 selected positions matched byte for byte at 4096 and 16384 tokens.
 The kernel test compares a tiled job against the two-row sweep on
 every output of groups of one through eight tokens.
+
+## Qwen4 routed pairs
+
+On GB10 the gate and up projections of a full eight-session group now
+run in strips of 64 output rows. Visiting the same rows of all sessions
+together lets sessions choosing the same expert reuse its weights in
+L2. This applies to Q4_K, Q5_K and IQ4_XS pairs with three input planes,
+2048 inputs and 512 outputs. Each warp computes the same row in the same
+order, including when a LoRA needs its two projections separately.
+
+These are Qwen4-35B-A3B UD-Q4_K_M aggregate tokens/s from two runs in
+opposite orders. The corpus prompts are 137 consecutive tokens starting
+at evenly spaced offsets in `tools/bench/corpus.txt`. At 12 sessions
+the runner makes two groups of six, so neither uses the new grid.
+
+| Prompt | Timed steps | Sessions | Earlier grid | Strips |
+|---|---:|---:|---:|---:|
+| Synthetic, 137 | 40 | 8 | 200.4 / 198.4 | 211.2 / 211.9 |
+| Synthetic, 2100 | 48 | 8 | 181.6 / 180.2 | 183.5 / 190.1 |
+| Corpus | 36 | 8 | 181.5 / 181.9 | 190.4 / 189.2 |
+| Corpus | 36 | 12 | 161.3 / 160.4 | 160.9 / 161.2 |
+| Corpus | 36 | 15 | 170.4 / 176.0 | 180.5 / 180.9 |
+| Corpus | 36 | 16 | 181.4 / 181.7 | 189.6 / 190.0 |
+
+```sh
+OXINFER_ROWS_CORPUS=tools/bench/corpus.txt target/ci/examples/rows_bench "$MODEL" 36 8,9,10,11,12,13,14,15,16
+ROWS_CHECK=1 OXINFER_ROWS_CORPUS=tools/bench/corpus.txt target/ci/examples/rows_bench "$MODEL" 10 7,8,9,13,15,16
+ROWS_CHECK=1 OXINFER_ROWS_CTX=2046 target/ci/examples/rows_bench "$MODEL" 8 8,13
+```
+
+All 1026 tokens compared against individual steps had identical logits.
+The 7102 prompt hidden rows and the traces above still matched.
