@@ -767,6 +767,29 @@ fn render(vae: &VaeDecoder<'_>, lat: &[f32], g: Geometry) -> Result<Video> {
     })
 }
 
+#[cfg(feature = "media")]
+pub(super) fn encode_saved_rows(model: &Path, frames: &[&[u8]], g: Geometry) -> Result<Vec<f32>> {
+    let files = map_part(model)?;
+    let (w, h) = (g.lw * 16, g.lh * 16);
+    let latents = if model.is_file() && Taeh3::recognizes(&files) {
+        Taeh3::from_files(&files)?.encode(frames, h, w)?
+    } else {
+        let json = video_vae_config(model, &files, false)?;
+        let cfg = VaeConfig::from_json(&json)?;
+        if cfg.latent_channels != 24 || cfg.axes != 3 || cfg.patch != 16 {
+            bail!("expected the H3 video VAE, with 24 latent channels and 16x spatial compression");
+        }
+        let enc = VideoEncoder::load_json(&json, &cfg, &files)?;
+        let (z, lt, lh, lw) = encode_normalized(&cfg, &enc, frames, w, h)?;
+        if (lt, lh, lw) != (g.lt, g.lh, g.lw) {
+            bail!("expected H3 VAE geometry {g:?}, got {lt}x{lh}x{lw}");
+        }
+        z
+    };
+    g.check_video(latents.len(), 24, 2)?;
+    Ok(patchify_video(&latents, 24, g.lt, g.lh, g.lw, 2))
+}
+
 /// Decode an H3LT file with a standalone video VAE, optionally restoring
 /// the audio stream as well. No transformer, tokenizer or text encoder.
 pub fn decode_saved(path: &Path, model: &Path, audio: Option<&Path>) -> Result<Video> {

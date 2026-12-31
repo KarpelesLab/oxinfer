@@ -4,9 +4,7 @@
 //! [`load_reference`] for ref2va (an image, an audio clip or a video with its soundtrack).
 
 use super::ref2va::RefInput;
-#[cfg(test)]
-use super::video::FPS;
-use super::video::{Soundtrack, Video};
+use super::video::{FPS, Soundtrack, Video};
 use crate::sd::Image;
 use anyhow::{Context, Result, bail};
 use std::path::Path;
@@ -50,6 +48,128 @@ pub fn load_reference(path: &Path) -> Result<RefInput> {
         fps: clip.fps,
         audio,
     })
+}
+
+/// Options for converting a local video or a directory of RGB frames to H3LT.
+#[derive(Default)]
+#[non_exhaustive]
+pub struct LatentOptions<'a> {
+    /// Explicit pixel canvas (width, height). Otherwise keep the input dimensions.
+    pub size: Option<(usize, usize)>,
+    /// Keep at most this many frames at 24 fps, before padding.
+    pub frames: Option<usize>,
+    /// Rate for a directory of images (default 24 fps).
+    pub frames_fps: Option<f64>,
+    /// Encode a soundtrack only when the audio VAE is supplied.
+    pub audio_vae: Option<&'a Path>,
+    /// A separate audio file overrides the video soundtrack.
+    pub audio: Option<&'a Path>,
+}
+
+// As in ref2va::resample_frames, but pick the frames at decode time.
+// The same frame can be selected twice for low-rate source material.
+fn frame_indices(n: usize, fps: f64, limit: usize) -> Vec<usize> {
+    if !fps.is_finite() || fps <= 0. || n == 0 || limit == 0 {
+        return Vec::new();
+    }
+    let scale = FPS as f64 / fps;
+    let slot = |i: usize| (i as f64 * scale + 0.5).floor() as usize;
+    let mut idx = Vec::new();
+    if slot(n).min(limit) > u32::MAX as usize / 24 {
+        return idx;
+    }
+    for i in 0..n {
+        let end = slot(i + 1).min(limit);
+        idx.resize(end, i);
+        if end == limit {
+            break;
+        }
+    }
+    if idx.is_empty() {
+        idx.push(0);
+    }
+    idx
+}
+
+/// Save a local clip as normalized H3 video rows with an optional stereo
+/// soundtrack. Returns its geometry and the number of real frames before
+/// repeating the last one to fill a legal H3 clip.
+pub fn encode_latents(input: &Path, output: &Path, model: &Path, opts: &LatentOptions<'_>) -> Result<(super::video::Geometry, usize)> {
+    use super::video::{Geometry, align_frames, audio_latents, latent_frames, write_latents};
+    if opts.audio.is_some() && opts.audio_vae.is_none() {
+        bail!("--audio needs --audio-vae to encode a soundtrack");
+    }
+    if opts.frames == Some(0) || opts.frames_fps.is_some_and(|fps| fps <= 0.0 || !fps.is_finite()) {
+        bail!("expected a positive frame limit and rate");
+    }
+    let media = crate::media::Media::new();
+    let mut clip = crate::video::load_clip(
+        &media,
+        input,
+        &|n, fps| frame_indices(n, fps, opts.frames.unwrap_or(usize::MAX)),
+        opts.frames_fps.or(Some(FPS as f64)),
+    )?;
+    let (w, h) = opts.size.unwrap_or((clip.width, clip.height));
+    if [w, h].iter().any(|v| !(32..=4096).contains(v) || !v.is_multiple_of(32)) {
+        bail!("H3LT requires multiples of 32 up to 4096 pixels, got {w}x{h}. Use --size WIDTHxHEIGHT to resize");
+    }
+    let sampled = clip.frames.len();
+    let frames = align_frames(sampled, 17, 5);
+    let g = Geometry {
+        lt: latent_frames(frames, 17, 5),
+        lh: h / 16,
+        lw: w / 16,
+        n_audio: if opts.audio_vae.is_some() { audio_latents(frames) } else { 0 },
+    };
+    if g.lt > u32::MAX as usize / (24 * g.lh * g.lw) {
+        bail!("too many frames for H3LT, use --frames to select a shorter clip");
+    }
+    if (w, h) != (clip.width, clip.height) {
+        for rgb in &mut clip.frames {
+            *rgb = crate::resample::resize_lanczos_rgb8(rgb, clip.width, clip.height, w, h);
+        }
+    }
+    let mut inputs: Vec<_> = clip.frames.iter().map(Vec::as_slice).collect();
+    inputs.resize(frames, *inputs.last().context("no frames in video")?);
+    let video = super::video::encode_saved_rows(model, &inputs, g)?;
+    drop(clip);
+    let audio = if let Some(path) = opts.audio_vae {
+        let source = opts.audio.unwrap_or(input);
+        let (channels, from) = media
+            .decode_audio(source)
+            .with_context(|| format!("read soundtrack from {} (omit --audio-vae for silent clips)", source.display()))?
+            .to_channels()?;
+        let enc = super::audio_vae::AudioEncoder::load(path)?;
+        let rate = enc.cfg.sampling_rate;
+        let hop = enc.cfg.hop();
+        if hop.checked_mul(40) != Some(rate as usize) {
+            bail!("H3LT needs an audio VAE with 40 latents per second");
+        }
+        let mut stereo = super::ref2va::normalize_audio(&channels, from, rate, sampled as f64 / FPS as f64)?;
+        for ch in &mut stereo {
+            ch.resize(g.n_audio * hop, 0.);
+        }
+        let audio = enc.encode_rows(&stereo)?;
+        g.check_audio(audio.len(), enc.cfg.latent_channels)?;
+        audio
+    } else {
+        Vec::new()
+    };
+    write_latents(output, g, &video, &audio)?;
+    Ok((g, sampled))
+}
+
+#[test]
+fn sample_before_decoding_matches_reference_resampling() {
+    for fps in [12., 23.976, 24., 25., 29.97, 50., 60.] {
+        let frames: Vec<_> = (0..75).collect();
+        let expected = super::ref2va::resample_frames(&frames, fps);
+        assert_eq!(frame_indices(frames.len(), fps, usize::MAX), expected);
+        assert_eq!(frame_indices(frames.len(), fps, 17), expected[..17]);
+    }
+    assert_eq!(frame_indices(1, 60., 22), [0]);
+    assert!(frame_indices(5, 0., 5).is_empty());
+    assert!(frame_indices(0, 24., 1).is_empty());
 }
 
 /// Motion JPEG frames in an AVI (RIFF) container with an index; the soundtrack, when there is

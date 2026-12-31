@@ -235,6 +235,7 @@ struct Args {
     /// MiniMax-H3: the audio VAE (a folder or ComfyUI's single file) instead of `audio_vae/`.
     audio_vae: Option<String>,
     decode_latents: Option<PathBuf>,
+    encode_latents: Option<PathBuf>,
     /// MiniMax-H3: an H3 corrector file (Sulphur-3's `s3_corrector.safetensors`) and its
     /// settings by option name (`corrector_strength`, ...).
     h3_corrector: Option<String>,
@@ -713,6 +714,8 @@ fn usage() -> ! {
          \x20                      768p files)\n\
          \x20 --transformer FILE, --vae FILE, --text-encoder DIR|GGUF   a part from another place:\n\
          \x20                      ComfyUI files, taeh3.safetensors, Qwen3-VL-32B GGUF (text only)\n\
+         \x20 --encode-latents FILE convert video or a frame folder to -o clip.h3lt with --model VAE\n\
+         \x20                      --audio-vae keeps sound, --audio FILE replaces it. Requires media\n\
          \x20 --decode-latents FILE render saved MiniMax-H3 rows with --model VAE (full or TAEH3)\n\
          \x20                      and optional --audio-vae, with no transformer or prompt\n\
          \x20 --audio-vae DIR|FILE the audio VAE when the model folder has no audio_vae/ (a\n\
@@ -1068,6 +1071,7 @@ fn parse_args() -> Result<Args> {
         audio_shift: None,
         audio_vae: None,
         decode_latents: None,
+        encode_latents: None,
         h3_corrector: None,
         h3_corrector_opts: Vec::new(),
         h3_attention: None,
@@ -1430,6 +1434,7 @@ fn parse_args() -> Result<Args> {
             "--shift" => a.shift = Some(val()?.parse()?),
             "--audio-shift" => a.audio_shift = Some(val()?.parse()?),
             "--decode-latents" => a.decode_latents = Some(PathBuf::from(val()?)),
+            "--encode-latents" => a.encode_latents = Some(PathBuf::from(val()?)),
             "--audio-vae" => a.audio_vae = Some(val()?),
             "--corrector" => a.h3_corrector = Some(val()?),
             "--attention" => a.h3_attention = Some(val()?),
@@ -3102,6 +3107,12 @@ fn run(mut args: Args) -> Result<()> {
         }
         // Questions about images: the model's Qwen2.5-VL as a chat model.
         args = omnigen2_cli::understanding_args(args);
+    }
+    if let Some(path) = &args.encode_latents {
+        if args.decode_latents.is_some() {
+            bail!("choose one of --encode-latents and --decode-latents");
+        }
+        return minimax_h3_video_cli::encode_clip(&args, path);
     }
     if let Some(path) = &args.decode_latents {
         return minimax_h3_video_cli::decode_saved(&args, path);

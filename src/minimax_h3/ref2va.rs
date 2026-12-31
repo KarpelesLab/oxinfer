@@ -143,9 +143,12 @@ pub fn resample_frames<T: Clone>(frames: &[T], fps: f64) -> Vec<T> {
 }
 
 /// A soundtrack onto `rate` Hz stereo, truncated at its own rate to `secs` seconds.
-fn normalize_audio(channels: &[Vec<f32>], from: u32, rate: u32, secs: f64) -> Result<[Vec<f32>; 2]> {
+pub(super) fn normalize_audio(channels: &[Vec<f32>], from: u32, rate: u32, secs: f64) -> Result<[Vec<f32>; 2]> {
     if channels.is_empty() || channels.len() > 2 || channels[0].is_empty() {
         bail!("a reference soundtrack must be mono or stereo, got {} channels", channels.len());
+    }
+    if from == 0 || rate == 0 || channels.iter().any(|c| c.len() != channels[0].len()) {
+        bail!("a reference soundtrack needs a valid rate and equally long channels");
     }
     let keep = ((secs * from as f64) as usize).min(channels[0].len());
     let cut = |c: &Vec<f32>| crate::zonos::speaker::resample_sinc(&c[..keep], from as usize, rate as usize);

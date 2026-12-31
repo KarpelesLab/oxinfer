@@ -185,6 +185,49 @@ pub(crate) fn write_video(v: &Video, out: &Path) -> Result<String> {
     }
 }
 
+pub fn encode_clip(args: &Args, path: &Path) -> Result<()> {
+    #[cfg(not(feature = "media"))]
+    {
+        let _ = (args, path);
+        bail!("--encode-latents needs the media feature")
+    }
+    #[cfg(feature = "media")]
+    {
+        use oxinfer::minimax_h3::{
+            encode::{LatentOptions, encode_latents},
+            taeh3::frame_count,
+        };
+        let out = args.output.as_deref().context("--encode-latents requires -o FILE.h3lt")?;
+        if !out.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("h3lt")) {
+            bail!("--encode-latents writes H3LT, use -o FILE.h3lt");
+        }
+        if args.audios.len() > 1 {
+            bail!("--encode-latents takes one optional --audio file");
+        }
+        let audio = args.audio_vae.as_deref().map(|a| resolve_part(a, args)).transpose()?;
+        let mut opts = LatentOptions::default();
+        opts.size = args.size;
+        opts.frames = args.frames;
+        opts.frames_fps = args.video.frames_fps;
+        opts.audio_vae = audio.as_deref();
+        opts.audio = args.audios.first().map(PathBuf::as_path);
+        let start = Instant::now();
+        let (g, n) = encode_latents(path, out, &args.model, &opts)?;
+        let frames = frame_count(g.lt)?;
+        eprintln!(
+            "[H3LT: {}x{}, {n} frames at {FPS} fps + {} held, {} latent frames, {} audio rows/channel, {:.3}s, wrote {}]",
+            g.lw * 16,
+            g.lh * 16,
+            frames - n,
+            g.lt,
+            g.n_audio,
+            start.elapsed().as_secs_f64(),
+            out.display()
+        );
+        Ok(())
+    }
+}
+
 pub fn decode_saved(args: &Args, path: &Path) -> Result<()> {
     let audio = args.audio_vae.as_deref().map(|a| resolve_part(a, args)).transpose()?;
     let start = Instant::now();

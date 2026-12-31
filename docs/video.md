@@ -135,6 +135,34 @@ Joi TAEH3 PyTorch FP32 reference, including a multi-chunk clip, the CPU, RTX 508
 DGX Spark decoders agreed within one RGB8 level. That check compares two implementations of the
 same compact network.
 
+### Convert a local clip to H3LT
+
+With the `media` feature, `--encode-latents` takes a video or a directory of images in
+filename order. This runs just the encoder. Use it to compare decoders, inspect the
+loss from a round trip or move a clip between machines in H3 latent space.
+
+```sh
+oxinfer --device cuda --model ./taeh3.safetensors \
+    --encode-latents source.mp4 --audio-vae ./MiniMax-H3/audio_vae -o take.h3lt
+oxinfer --device cuda --model ./taeh3.safetensors \
+    --encode-latents frames/ --frames-fps 30 --size 448x256 --frames 124 \
+    --audio voice.wav --audio-vae ./MiniMax-H3/audio_vae -o narrated.h3lt
+```
+
+- The video VAE can also be the release's `vae/` directory or the ComfyUI FP16 file.
+  The full encoder uses the same seed-42 posterior sampling as H3 reference conditioning.
+- Input is sampled at 24 fps. `--frames-fps` sets the source rate for a frame directory
+  (default 24). `--frames` limits the number of sampled frames. The final frame repeats to
+  reach a valid H3 length (22, 39, 56, …). The command reports the number of held frames.
+- Input dimensions are preserved. To resize, give `--size WIDTHxHEIGHT`. Each output
+  dimension must be a multiple of 32 and at most 4096. Start with a short clip as sampled
+  RGB frames stay in memory through encoding.
+- Omit `--audio-vae` for silent video. Supply it to encode the source soundtrack or add
+  `--audio FILE` to use a separate mono or stereo recording. Audio is resampled to the VAE's
+  rate, trimmed at the sampled length and padded with silence for the held frames.
+- H3LT is lossy. Keep the original media. A soundtrack needs a matching audio decoder when
+  you render it.
+
 ## The release
 
 | component | folder | size | |
