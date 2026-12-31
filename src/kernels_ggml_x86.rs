@@ -1868,7 +1868,7 @@ unsafe fn rows_scaled<const TC: usize, const B: usize, const BIAS: usize>(
     let ahead = stream_ahead(m);
     let r1 = rows.end;
     if TC >= 2 {
-        // Pair rows only for multi-token passes. Keep prefetching every
+        // Pair adjacent rows for multi-token passes. Prefetch every
         // line of both streams, including Q6_K's 210-byte blocks.
         // Advance both streams the same number of iterations ahead.
         let ahead = 2 * ahead;
@@ -1892,24 +1892,36 @@ unsafe fn rows_scaled<const TC: usize, const B: usize, const BIAS: usize>(
         }
         return;
     }
-    // One token streams a single row at a time. Each row flushes
-    // the last partial sum before moving to the next row.
-    let mut fold = Folds::new();
-    for r in rows {
-        let future = (r + ahead < r1).then(|| m.row(r + ahead).as_ptr());
-        let mut acc = 0f32;
-        for (sb, b) in m.row(r).as_chunks::<B>().0.iter().enumerate() {
+    // Stream both halves in order. If the first half is one row
+    // longer, use the unpaired row in both lanes and store it once.
+    let half = rows.len().div_ceil(2);
+    let mut fold = PairFolds::new();
+    for r in rows.start..rows.start + half {
+        let second = if r + half < r1 { r + half } else { r };
+        let future = (r + ahead < rows.start + half).then(|| m.row(r + ahead).as_ptr());
+        let future_b = (r + half + ahead < r1).then(|| m.row(r + half + ahead).as_ptr());
+        let (mut left, mut right) = (0f32, 0f32);
+        let a = m.row(r).as_chunks::<B>().0;
+        let b = m.row(second).as_chunks::<B>().0;
+        for (sb, (a, b)) in a.iter().zip(b).enumerate() {
             prefetch_step(future, sb, B);
-            let (w, s) = scaled_block::<TC, B>(b);
+            prefetch_step(future_b, sb, B);
             let at = sb * QK_K;
             let off = _mm512_loadu_si512(x.n32h.add(at / 16).cast());
             let bias = dot_bias::<BIAS>(off);
-            let sum = group_dot::<1>(w, x, packed, at, bias);
             let xs = per16(_mm256_loadu_ps(x.s.add(at / 32)));
-            let p = _mm512_mul_ps(_mm512_mul_ps(s, xs), _mm512_cvtepi32_ps(sum));
-            fold.push(p, &mut acc, sb + 1 == n / QK_K);
+            for (k, b) in [a, b].into_iter().enumerate() {
+                let (w, s) = scaled_block::<1, B>(b);
+                let sum = group_dot::<1>(w, x, packed, at, bias);
+                let p = _mm512_mul_ps(_mm512_mul_ps(s, xs), _mm512_cvtepi32_ps(sum));
+                fold.put(k, p);
+            }
+            fold.advance(&mut left, &mut right, sb + 1 == n / QK_K);
         }
-        *y.add(r) = acc;
+        *y.add(r) = left;
+        if second != r {
+            *y.add(second) = right;
+        }
     }
 }
 
@@ -2187,7 +2199,7 @@ unsafe fn rows_iq3<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: us
 /// [`rows_iq3`] for IQ3_XXS (`XXS`) or IQ3_S, compiled for each format rather than testing it at
 /// run time. kernel_bench, one thread, 4096 x 4096, ns per 256 weights, before -> after: IQ3_XXS
 /// t1 6.9 -> 6.0, t2 5.5 -> 4.5; IQ3_S t1 9.1 -> 8.5 (the fifth round's [`PairFolds`] had taken
-/// it from 8.5 to 9.0), t2 6.6 -> 5.8. (A [`Folds`] per row for IQ3_S instead: t1 8.35, t2 6.2,
+/// it from 8.5 to 9.0), t2 6.6 -> 5.8. (A `Folds` per row for IQ3_S instead: t1 8.35, t2 6.2,
 /// and the same whole-model speeds; December 22, sixth round in docs/performance.md.)
 #[inline(always)]
 unsafe fn rows_iq3_of<const TC: usize, const XXS: bool>(
@@ -2890,59 +2902,22 @@ unsafe fn unpack_grid_of<const K: u8>(blocks: &[u8], mut emit: impl FnMut(usize,
     }
 }
 
-/// One chain's 16 products per super-block (`a += ((0 + t[0]) + t[1]) + ... + t[15]` per
-/// super-block, in order), kept for up to 8 super-blocks and then summed together: each
-/// super-block's sum in a lane ([`add_groups_by_column`], its additions in the same order), then
-/// added to `a` super-block by super-block. The same bits as the scalar loop, without its chain
-/// of 16 dependent additions per super-block.
-#[derive(Clone, Copy)]
-struct Folds {
-    t: [__m512; 8],
-    n: usize,
-}
-
-impl Folds {
-    #[inline(always)]
-    unsafe fn new() -> Self {
-        Folds {
-            t: [_mm512_setzero_ps(); 8],
-            n: 0,
-        }
-    }
-
-    /// Takes a super-block's 16 products; with 8 of them waiting or `last`, adds their sums to `a`.
-    #[inline(always)]
-    unsafe fn push(&mut self, p: __m512, a: &mut f32, last: bool) {
-        self.t[self.n] = p;
-        self.n += 1;
-        if self.n == 8 || last {
-            // `0 + sum` is `sum`: a sum from +0 is never -0.
-            let mut v = _mm256_setzero_ps();
-            add_groups_by_column::<8>(&self.t, &mut v);
-            let mut s = [0f32; 8];
-            _mm256_storeu_ps(s.as_mut_ptr(), v);
-            for s in &s[..self.n] {
-                *a += s;
-            }
-            self.n = 0;
-        }
-    }
-}
-
-/// [`Folds`] for a row pair's two chains (one token each): both rows' products of up to 8
-/// super-blocks, then summed four super-blocks of both rows per [`add_groups_by_column`] and
-/// added to each row's total super-block by super-block. The same bits as the scalar loop, and
-/// as [`Folds`]: each chain's additions in the same order.
+/// Two rows' 16 products per super-block. Transpose four super-blocks
+/// of both rows per [`add_groups_by_column`] and add each group's terms
+/// in order, then add the group sums super-block by super-block. This
+/// preserves both scalar chains and avoids a 16-add dependency chain
+/// per super-block.
 ///
-/// IQ3 rows take this rather than a [`Folds`] per row: one transposition for both rows (a row
+///
+/// IQ3 rows take this rather than a `Folds` per row: one transposition for both rows (a row
 /// of 10 super-blocks: 3 per row pair instead of 4); plain decoding of UD-IQ3_XXS on a
-/// Threadripper 9970X 5% faster at 8 threads and 18% at 2, where a [`Folds`] per row had made the
+/// Threadripper 9970X 5% faster at 8 threads and 18% at 2, where a `Folds` per row had made the
 /// 8-thread decode 3% slower than the scalar sums (December 22, fifth round in
 /// docs/performance.md). The grid formats' rows likewise: Qwen3-4B UD-IQ2_XXS, UD-IQ2_M and
 /// UD-IQ1_S 5-7% faster at 2 threads, level to 5% at 8 (sixth round).
 ///
-/// Single-token Q6_K streams one row at a time. Two rows side
-/// by side (to share a [`PairFolds`]) decoded Qwen3-4B Q6_K at 2 threads at half the speed.
+/// Single-token Q6_K pairs two sequential half-ranges in [`rows_scaled`].
+/// Pairing adjacent rows put Qwen3-4B Q6_K at half the speed at two threads.
 #[derive(Clone, Copy)]
 struct PairFolds {
     /// Super-block `j`'s products of row `k` at `2 j + k`.
@@ -4503,6 +4478,18 @@ mod tests {
                 rows::<3>(&m, &x.at(3), got.as_mut_ptr().add(45), 15, 5, 13);
             }
             assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits), "{kind} width {n}");
+
+            // Exercise a nonzero start, an even range and a lone row.
+            // SAFETY: activation 4 is one of the six checked above.
+            let mut window = [f32::NAN; 15];
+            unsafe {
+                rows::<1>(&m, &x.at(4), window.as_mut_ptr(), 0, 1, 11);
+                rows::<1>(&m, &x.at(4), window.as_mut_ptr(), 0, 11, 12);
+            }
+            for (r, v) in window.into_iter().enumerate() {
+                let expected = if (1..12).contains(&r) { want[4 * 15 + r] } else { f32::NAN };
+                assert_eq!(v.to_bits(), expected.to_bits(), "{kind} width {n}, row {r}");
+            }
         }
     }
 
