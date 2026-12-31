@@ -1,6 +1,6 @@
 #version 450
-// Tiled f32 GEMM of the Vulkan backend (see ../vulkan.rs), one source for the four weight formats:
-// compile with -DFMT_BF16, -DFMT_Q8, -DFMT_Q4 or -DFMT_Q4A (affine Q4, MLX). The compiled SPIR-V
+// Tiled f32 GEMM of the Vulkan backend (see ../vulkan.rs), one source for the weight formats:
+// compile with -DFMT_BF16, -DFMT_Q8, -DFMT_Q4, -DFMT_Q4A (affine Q4, MLX) or -DFMT_GGUF. The compiled SPIR-V
 // is checked in next to this file (gemm_*.spv); regenerate it with tools/vulkan_shaders.sh.
 //
 // A workgroup of 256 invocations computes 64 (out rows) x 64 (tokens): per 32-wide K block the

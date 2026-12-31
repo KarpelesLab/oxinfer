@@ -26,6 +26,9 @@ float f16f(uint h) {
     return uintBitsToFloat(sign | ((e + 112u) << 23) | (m << 13));
 }
 
+#ifdef FMT_GGUF
+#include "gguf.glsl"
+#else
 // Eight consecutive weights in a block of 32, shared by the prompt and decode kernels.
 void load_w(uint row, uint k0, uint lc, out float v8[8]) {
 #if defined(FMT_BF16)
@@ -68,3 +71,4 @@ void load_w(uint row, uint k0, uint lc, out float v8[8]) {
     }
 #endif
 }
+#endif

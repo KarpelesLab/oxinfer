@@ -4,7 +4,7 @@
 //! with their compiled SPIR-V checked in next to them and embedded here, so nothing is needed at
 //! build time either; `tools/vulkan_shaders.sh` regenerates the SPIR-V (it needs `glslc`).
 //!
-//! Dense matmuls in both prefill and generation (see `wants`): bf16, Q8, Q4 and affine Q4.
+//! Dense matmuls in both prefill and generation (see `wants`): bf16, Q8, Q4, affine Q4 and GGUF.
 //! Convolutions, attention and sampling stay on the CPU with this backend.
 //!
 //! Only Vulkan 1.0 core features are required (no extension, no 8- or 16-bit storage access:
@@ -59,7 +59,7 @@ macro_rules! shaders {
             include_bytes!(concat!("vulkan/gemv_", $fmt, ".spv")) as &[u8]),+]
     };
 }
-const SPIRV: &[&[u8]] = shaders!("bf16", "q8", "q4", "q4a");
+const SPIRV: &[&[u8]] = shaders!("bf16", "q8", "q4", "q4a", "gguf");
 
 // Dispatchable handles are pointers; the others are 64-bit on every platform.
 type Ptr = *mut c_void;
@@ -680,7 +680,7 @@ pub struct VulkanBackend {
     set_layout: H,
     layout: H,
     modules: [H; SPIRV.len()],
-    /// bf16, q8, q4, affine q4.
+    /// bf16, q8, q4, affine q4, GGUF.
     pipelines: [H; SPIRV.len()],
     cmd_pool: H,
     /// Weights in device-local memory behind a staging buffer, activations copied up and down
@@ -1136,8 +1136,8 @@ impl VulkanBackend {
         true
     }
 
-    /// Device copy of one weight matrix: None for GGUF weights and shapes the kernel does not
-    /// take, or when the device has no room.
+    /// Device copy of a weight matrix. Decline unsupported formats and shapes, and
+    /// weights that do not fit in the device's remaining memory.
     fn upload_weight(&self, w: &WeightRef, n_out: usize, n_in: usize) -> Option<VkWeight> {
         fn bytes<T>(v: &[T]) -> &[u8] {
             // SAFETY: plain numeric data viewed as bytes.
@@ -1154,7 +1154,23 @@ impl VulkanBackend {
         }
         // The values, scales and offsets with their bytes per row.
         let (fmt, q, s, o, gpr, gk): (usize, &[u8], &[u8], &[u8], usize, usize) = match w {
-            WeightRef::Gguf(_) => return None,
+            WeightRef::Gguf(m) if (m.n_out, m.n_in) == (n_out, n_in) && m.block_scales.is_none() => {
+                use crate::ggml::GgmlType::*;
+                if !n_in.is_multiple_of(m.kind.block_size()) || m.x4 && !crate::ggml::can_interleave(m.kind, n_out, n_in) {
+                    return None;
+                }
+                let stride = (n_in / m.kind.block_size()).checked_mul(m.kind.type_size())?;
+                if m.data.len() != n_out.checked_mul(stride)? {
+                    return None;
+                }
+                match m.kind {
+                    BF16 => (0, &m.data[..], &[], &[], 0, 0),
+                    F16 | F32 | Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q8_0 | Q2_K | Q3_K | Q4_K | Q5_K | Q6_K | IQ4_NL | IQ4_XS | MXFP4 => {
+                        (4, &m.data[..], &[], &[], stride, m.kind as usize)
+                    }
+                    _ => return None,
+                }
+            }
             WeightRef::Bf16(v) => (0, bytes(v), &[], &[], 0, 0),
             WeightRef::Q8(m) if (m.n_out, m.n_in) == (n_out, n_in) => (1, bytes(&m.q[..]), bytes(&m.scales[..]), &[], 0, 0),
             WeightRef::Q4(m) if (m.n_out, m.n_in) == (n_out, n_in) => match &m.offsets {
@@ -1175,14 +1191,23 @@ impl VulkanBackend {
         if q.len() != q_row * n_out
             || s.len() != s_row * n_out
             || o.len() != o_row * n_out
-            || q_row != [n_in * 2, n_in, n_in / 2, n_in / 2][fmt]
-            || s_row != [0, n_in / 8, n_in / 16, n_in / 16][fmt]
-            || o_row != gpr * 2
+            || q_row != [n_in * 2, n_in, n_in / 2, n_in / 2, gpr][fmt]
+            || s_row != [0, n_in / 8, n_in / 16, n_in / 16, 0][fmt]
+            || o_row != if fmt == 3 { gpr * 2 } else { 0 }
         {
             return None;
         }
         // Whole tiles of rows per chunk, within the binding, allocation and dispatch limits.
-        let limit = self.range_limit.min(self.alloc_limit) as usize;
+        // CPU kernels can interleave groups of four GGUF rows. Restore the file layout
+        // in bounded chunks, without a model-sized copy or altering the CPU's view.
+        let interleaved = match w {
+            WeightRef::Gguf(m) if m.x4 => Some(*m),
+            _ => None,
+        };
+        let mut limit = self.range_limit.min(self.alloc_limit) as usize;
+        if interleaved.is_some() {
+            limit = limit.min(UPLOAD_STAGE as usize);
+        }
         // Both kernels use the same chunks. Bound the tighter GEMV dispatch and the
         // shader's 32-bit element index even for drivers allowing very large bindings.
         let per_chunk = (limit.saturating_sub(16) / (q_row + s_row + o_row))
@@ -1209,6 +1234,7 @@ impl VulkanBackend {
         };
         let mut st = self.st.lock().unwrap();
         let mut row0 = 0;
+        let mut plain = Vec::new();
         while row0 < n_out {
             let rows = per_chunk.min(n_out - row0);
             // Each part starts on a word (the row counts are multiples of 64, so only odd
@@ -1218,11 +1244,20 @@ impl VulkanBackend {
             let size = (o_off + rows * o_row).next_multiple_of(16);
             // Dropping `dw` on failure frees the chunks made so far.
             let mut buf = self.core.create_buf(size as u64, usage, place, !self.staged, Some(VRAM_RESERVE))?;
+            let values = if let Some(m) = interleaved {
+                plain.clear();
+                for r in row0..row0 + rows {
+                    plain.extend_from_slice(&m.plain_row(r));
+                }
+                plain.as_slice()
+            } else {
+                &q[row0 * q_row..(row0 + rows) * q_row]
+            };
             let ok = self.fill(
                 &mut st,
                 &buf,
                 &[
-                    (0, &q[row0 * q_row..(row0 + rows) * q_row]),
+                    (0, values),
                     (s_off as u64, &s[row0 * s_row..(row0 + rows) * s_row]),
                     (o_off as u64, &o[row0 * o_row..(row0 + rows) * o_row]),
                 ],
@@ -1998,6 +2033,55 @@ mod tests {
             let mut m = quantize_q4(&[0; 64 * 64], 64, 64);
             m.scales = qbuf(&[0; 64]);
             assert!(be.upload(&WeightRef::Q4(&m), 64, 64).is_none());
+        }
+    }
+
+    #[test]
+    fn packed_gguf_matches_host_dequantization() {
+        use crate::ggml::{GgmlType::*, GgufMatrix, random_blocks};
+        for mut be in backends() {
+            let mut seed = 41;
+            // Odd blocks per row and split weight buffers exercise the unaligned half words.
+            let n = 128;
+            for kind in [
+                F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, MXFP4,
+            ] {
+                let k = if kind.block_size() == 256 { 768 } else { 352 };
+                let bytes = random_blocks(kind, n * k / kind.block_size(), &mut seed);
+                let m = GgufMatrix::from_bytes(kind, &bytes, n, k).unwrap();
+                let mut dense = vec![0.; n * k];
+                m.dequantize_rows(0, n, &mut dense);
+                let mut forms = vec![m];
+                if crate::ggml::can_interleave(kind, n, k) {
+                    let repacked = forms[0].to_interleaved().unwrap();
+                    assert!(repacked.x4);
+                    forms.push(repacked);
+                }
+                for m in &forms {
+                    let wr = WeightRef::Gguf(m);
+                    let range = be.range_limit;
+                    be.range_limit = (64 * m.row_bytes() + 16) as u64;
+                    let dev = be.upload(&wr, n, k).unwrap();
+                    be.range_limit = range;
+                    assert_eq!(dev.downcast_ref::<VkWeight>().unwrap().chunks.len(), 2);
+                    for t in [1, 5, 16] {
+                        let x = input(t, k, &mut seed);
+                        let mut y = vec![f32::NAN; t * n];
+                        let mut jobs = [Job {
+                            w: wref(&wr),
+                            dev: &dev,
+                            n_out: n,
+                            y: &mut y,
+                        }];
+                        assert!(be.matmul(&x, t, k, &mut jobs));
+                        let e = row_err(&y, &gemm_ref(&dense, n, k, &x, t), n);
+                        assert!(e < 1e-5, "{kind} t={t} x4={}: {e}", m.x4);
+                    }
+                }
+            }
+            let raw = random_blocks(IQ2_S, n, &mut seed);
+            let m = GgufMatrix::from_bytes(IQ2_S, &raw, n, 256).unwrap();
+            assert!(be.upload(&WeightRef::Gguf(&m), n, 256).is_none());
         }
     }
 

@@ -3140,7 +3140,7 @@ fn path_of(m: &Model) -> EnginePath {
 /// with its scales per tensor, row, block or MXFP8 run (`CudaBackend::upload_fp8`: the prompt
 /// GEMMs, the matvecs, the experts, the decode and prefill plans); of NVFP4, Muse Glimmer's
 /// on both (its decode plans read the blocks and quantize the MLPs' inputs; Ripple's steps
-/// stay on the host, its long passes' products alone go to the device); Vulkan bf16 and the Q8 / Q4 blocks, no GGUF or FP8
+/// stay on the host, its long passes' products alone go to the device); Vulkan bf16, Q8 / Q4 and selected GGUF types
 /// (`vulkan.rs` `upload_weight`).
 /// A GGUF file is also recognized by its repo id (entries such as the Orpheus GGUFs are listed
 /// without a fixed format).
@@ -3156,7 +3156,17 @@ fn gpu_takes(kind: GpuKind, format: Format, label: &str, repo: &str) -> bool {
     match kind {
         GpuKind::Metal => true,
         GpuKind::Cuda => !(gguf && ternary(&lower)),
-        GpuKind::Vulkan => matches!(format, Format::Bf16 | Format::Q8 | Format::Q4) && !label.contains("FP8") && !gguf,
+        // The advisor groups multiple GGUF types into the same speed profile.
+        // Only advertise a known block type, e.g. Q2_K and IQ2_S share GgufLow.
+        GpuKind::Vulkan if gguf => {
+            !ternary(&lower)
+                && [
+                    "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "IQ4_NL", "IQ4_XS", "MXFP4",
+                ]
+                .iter()
+                .any(|k| label.contains(k))
+        }
+        GpuKind::Vulkan => matches!(format, Format::Bf16 | Format::Q8 | Format::Q4) && !label.contains("FP8"),
     }
 }
 
@@ -4527,6 +4537,15 @@ mod tests {
             "thinkingmachines/Inkling-2-Small-MXFP8"
         ));
         assert!(!gpu_takes(GpuKind::Vulkan, Format::Q8, "FP8", "Qwen/Qwen4-35B-A3B-FP8"));
+        for (format, quant, takes) in [
+            (Format::GgufQ4K, "GGUF Q4_K_M", true),
+            (Format::GgufQ8, "GGUF Q8_0", true),
+            (Format::GgufLow, "GGUF UD-Q2_K_XL", true),
+            (Format::GgufLow, "GGUF IQ2_S", false),
+            (Format::GgufQ4, "GGUF Q4_CR_L", false),
+        ] {
+            assert_eq!(gpu_takes(GpuKind::Vulkan, format, quant, "sample/model-GGUF"), takes, "{quant}");
+        }
         let v = &row(&pro, "Qwen/Qwen4-35B-A3B-FP8").variants[0];
         assert_eq!(v.runs, Runs::Gpu, "{v:?}");
         // On a DGX Spark (CUDA, unified memory) the device's copy of its FP8 matrices is a

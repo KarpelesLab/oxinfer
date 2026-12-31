@@ -2674,7 +2674,7 @@ settings agreed on the first 6, 8 and 64 of 64 greedy tokens respectively.
 
 Use `--device vulkan` for dense matrix products in prompts and generation. The host
 runs the generation loop, including attention and sampling. The GPU can multiply bf16,
-Q8, Q4 and affine Q4 weights. Eligible products have a multiple of 64 output rows and
+Q8, Q4, affine Q4 and packed GGUF weights. Eligible products have a multiple of 64 output rows and
 a multiple of 32 input columns. Unsupported shapes, streamed weights during generation
 and allocations that do not fit fall back to the CPU.
 
@@ -2713,6 +2713,11 @@ memory first within a type); `OXINFER_VULKAN_DEVICE=N` picks the device listed a
   in device memory stays on the CPU: with `VK_EXT_memory_budget` the heap's budget is checked
   (512 MB kept free), otherwise the allocation's failure decides. Device weights are freed with
   their layer.
+- **GGUF.** Both kernels read F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K,
+  Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS and MXFP4 directly. A mixed file such as Q4_K_M
+  keeps each matrix in its own format. The upload restores CPU-interleaved rows in
+  chunks of up to 32 MiB. The CPU retains its interleaved copy. Other types and
+  matrices with external scales use the host path.
 - **Generation.** For 1–15 tokens, `gemv.comp` assigns 32 lanes to a dot product and
   reduces their partial sums in f32. Each group computes eight rows for one token.
   The minimum resident matrix size defaults to 2,097,152 elements on discrete GPUs and
@@ -2904,7 +2909,7 @@ How to read the rows that are not bit-identical:
   activations and on the CPU with int8 ones. `OXINFER_GPU_DECODE_CHECK=1` over 64 tokens of the
   five prompts (every GPU step also on the CPU): bf16 KL 1.6e-12 on average with the same token
   on 271 of 271 steps; Q8 4.2e-4, 267 of 267; Q4 5.0e-4, 305 of 309; Llama-3.2-1B Q4_K_M
-  2.3e-4, 251 of 252. Vulkan does not decode, so its text follows from the prompt.
+  2.3e-4, 251 of 252. These Vulkan measurements used prefill only (`--gpu-decode off`).
 
 Llama-3.2-1B Q4_K_M with `examples/qwen_greedy_dump.rs` as in [CUDA](#cuda) (five raw prompts of
 1,500 characters fed as one batch, 48 greedy tokens): against the CPU's f32 prompt GEMM the
