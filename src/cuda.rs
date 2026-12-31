@@ -13511,7 +13511,7 @@ mod tests {
         assert!(be.bind());
         // (Rows of 1280 values are 16-byte aligned, for the tensor-core sweeps; of 1088 they are
         // not, and take the plain sweep in the same blocks.)
-        for n_in in [1280usize, 1088] {
+        for n_in in [1280usize, 1088, 4096, 6656] {
             plane_sweeps(&be, crate::ggml::GgmlType::NVFP4, n_in);
         }
     }
@@ -13532,9 +13532,9 @@ mod tests {
 
     fn plane_sweeps(be: &CudaBackend, kind: crate::ggml::GgmlType, n_in: usize) {
         use crate::ggml::{GgmlType, GgufMatrix, random_blocks};
-        // A full sweep, then seven tokens for the Q8_0 tensor-core
-        // kernel (the last column is unused) or three for the others.
-        let t = if n_in == 2048 { 15usize } else { 11 };
+        // A full sweep, then seven tokens on the Q8_0 and NVFP4
+        // tensor-core paths or three on the smaller sweeps.
+        let t = if matches!(n_in, 2048 | 6656) { 15usize } else { 11 };
         let ns = [100usize, 24, 40];
         let mut seed = 17;
         let mut x: Vec<f32> = (0..t * n_in).map(|_| rnd(&mut seed) * 3.0).collect();

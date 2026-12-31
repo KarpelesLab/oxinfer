@@ -325,3 +325,35 @@ ROWS_CHECK=1 OXINFER_ROWS_CTX=2046 target/ci/examples/rows_bench "$MODEL" 8 8,13
 
 All 1026 tokens compared against individual steps had identical logits.
 The 7102 prompt hidden rows and the traces above still matched.
+
+## Glimmer NVFP4 batched decoding
+
+On GB10 the NVFP4 attention projections can assign two warps to each
+token's 1024 input bytes in a plane. The warps also load the scales,
+one warp per token. Each thread now knows which token and plane to load
+without dividing by the batch size. Weight rows with 4096 or 6656
+inputs use only full or half tiles, so their addresses can also use
+constant divisors. The tensor-core products and sums stay the same.
+
+These are aggregate tokens/s on Muse-Glimmer-1.5-30B-NVFP4. Each
+entry gives two runs in opposite orders and uses the median time for
+a step after two warmups.
+
+| Sessions | Earlier | New loads |
+|---:|---:|---:|
+| 4 | 53.5 / 53.4 | 53.7 / 53.3 |
+| 6 | 76.5 / 75.9 | 78.2 / 77.4 |
+| 7 | 88.4 / 87.5 | 90.4 / 89.5 |
+| 8 | 99.2 / 99.6 | 102.0 / 101.6 |
+
+```sh
+cargo build --profile ci --example glimmer_check
+target/ci/examples/glimmer_check --rows "$GLIMMER" 28 4,6,7,8 137
+target/ci/examples/glimmer_check --rows "$GLIMMER" 5 2,3,4,5,6,7,8,9,13,16 137 --check-rows
+```
+
+All 511 rows in the second check matched solo logits. A separate
+comparison with the earlier binary used 65 sessions in groups of 2,
+4, 6, 7, 8, 9, 13 and 16. In each group session `i` started with
+`137 + i` prompt tokens and took six forced steps. All 91,931,840
+logits across prompts and steps matched byte for byte.

@@ -3814,22 +3814,52 @@ __device__ __forceinline__ void mvqs_mma(const W& w, const u8* xq, const float2*
     for (u32 c = 0; c < nb; c += 32) {
         u32 cb = min(32u, nb - c);
         // x's planes: 64 pieces of 16 bytes a plane and token (cb * 2 of them).
+#if __CUDA_ARCH__ == 1210
+        // GB10: each warp pair stages two tokens of every plane. The
+        // lane and warp identify the piece without dividing by nt.
+        static_assert(MVQS_MMA_THREADS == 256 && MVQT == 8);
+        u32 pcq = tid & 63;
+#pragma unroll
+        for (u32 pl = 0; pl < MQ_PLANES; pl++) {
+#pragma unroll
+            for (u32 tk = tid >> 6; tk < MVQT; tk += 4) {
+                if (pl < np && tk < nt && pcq < 2 * cb)
+                    cp16n(sx + (pl * MVQT + tk) * MMA_XR + 16 * pcq, xq + pl * qs + (u64)tk * n_in + 32 * c + 16 * pcq, 16);
+            }
+        }
+#else
         for (u32 k = tid; k < np * nt * 64; k += blockDim.x) {
             u32 pt = k >> 6, pc = k & 63, pl = pt / nt, tk = pt % nt;
             if (pc < 2 * cb) cp16n(sx + (pl * MVQT + tk) * MMA_XR + 16 * pc, xq + pl * qs + (u64)tk * n_in + 32 * c + 16 * pc, 16);
         }
+#endif
         // The rows' bytes: cb / 2 half-blocks of 36 bytes, in 16-byte pieces (the last one partly).
         u32 rbytes = 18 * cb, rp = (rbytes + 15) / 16;
         for (u32 k = tid; k < MVQS_MMA_ROWS * rp; k += blockDim.x) {
+#if __CUDA_ARCH__ == 1210
+            // Glimmer's 4096 and 6656 input columns use only full and
+            // half chunks, with 36 and 18 pieces of 16 bytes per row.
+            u32 r = cb == 32 ? k / 36 : cb == 16 ? k / 18 : k / rp, pc = k - r * rp;
+#else
             u32 r = k / rp, pc = k % rp;
+#endif
             const u8* src = w.q + (u64)(r0 + min(r, nr - 1)) * w.rb + 18 * (u64)c + 16 * pc;
             cp16n(sw + r * MMA_WR + 16 * pc, src, min(16u, rbytes - 16 * pc));
         }
         asm volatile("cp.async.commit_group;");
+#if __CUDA_ARCH__ == 1210
+        // The scales take one warp per token.
+#pragma unroll
+        for (u32 pl = 0; pl < MQ_PLANES; pl++) {
+            if (pl < np && wv < nt && lane < cb)
+                sd[(pl * MVQT + wv) * 32 + lane] = xd[pl * ds + (u64)wv * td + c + lane].x;
+        }
+#else
         for (u32 k = tid; k < np * nt * 32; k += blockDim.x) {
             u32 pt = k >> 5, bl = k & 31, pl = pt / nt, tk = pt % nt;
             if (bl < cb) sd[(pl * MVQT + tk) * 32 + bl] = xd[pl * ds + (u64)tk * td + c + bl].x;
         }
+#endif
         asm volatile("cp.async.wait_group 0;");
         __syncthreads();
         const u8* wr = sw + (8 * rg + g) * MMA_WR + 4 + 4 * (tq & 1);
