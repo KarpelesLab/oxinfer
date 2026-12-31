@@ -3844,6 +3844,9 @@ pub(crate) fn mv_variant(fmt: MvFmt, n_in: usize) -> (usize, usize) {
 /// 480 / 572, 12288 x 4096 488 / 581, 128256 x 4096 555 / 726 (4 rows); Q5_K 4096 x 12288
 /// 532 / 596; q4 4096 x 12288 384 / 523; Q4_0 and Q8_0 2-5% faster; IQ4_XS 4 rows from 48M
 /// weights (12288 x 4096 521 / 587); Q6_K, bf16 and F16 are fastest with one row.
+/// For Q8_0 with a hidden size of 2048, two rows also help the vocabulary
+/// head and the larger projections (M3 Ultra, 248168 x 2048: 695 to 675 us,
+/// 8192 x 2048: 27.7 to 27.0 us). Keep a single row for smaller projections.
 /// `OXINFER_MV_ROWS=0`: one row everywhere.
 pub(crate) fn mv_rows(fmt: MvFmt, n_out: usize, n_in: usize, ks: usize, pair: bool) -> Option<usize> {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3852,12 +3855,16 @@ pub(crate) fn mv_rows(fmt: MvFmt, n_out: usize, n_in: usize, ks: usize, pair: bo
         || ks != 4
         || !fmt.specialized()
         || crate::metal::gpu_class() != crate::metal::GpuClass::M3
-        || n_out < 4096
-        || n_in < 4096
     {
         return None;
     }
     use GgmlType::*;
+    if fmt == MvFmt::Gguf(Q8_0) && matches!((n_out, n_in), (32768.., 2048) | (8192, 2048) | (2048, 4096)) {
+        return Some(2);
+    }
+    if n_out < 4096 || n_in < 4096 {
+        return None;
+    }
     let head = n_out >= 32768;
     match fmt {
         MvFmt::Gguf(Q4_K | Q5_K) => Some(if head { 4 } else { 2 }),
@@ -13474,7 +13481,7 @@ mod tests {
 
     /// The one-token matvecs of 1, 2 and 4 rows a threadgroup (four SIMD-groups a row, as
     /// [`mv_rows`] picks them) give the same bits, in the store, add and SiLU pair modes, with
-    /// rows that leave partial threadgroups and rows of one and of 1.5 chunks a lane.
+    /// rows that leave partial threadgroups and rows of 0.5, 1 and 1.5 chunks a lane.
     #[test]
     fn decode_mv_rows_do_not_change_bits() {
         let Ok(be) = MetalBackend::new() else { return };
@@ -13493,7 +13500,8 @@ mod tests {
             MvFmt::Gguf(GgmlType::IQ4_XS),
         ];
         for fmt in fmts {
-            for (n_out, n_in) in [(37, 4096), (70, 6144)] {
+            let narrow = (fmt == MvFmt::Gguf(GgmlType::Q8_0)).then_some((37, 2048));
+            for (n_out, n_in) in [(37, 4096), (70, 6144)].into_iter().chain(narrow) {
                 let (d1, s1, _) = matrix(fmt, n_out, n_in, &mut seed);
                 let (d2, s2, _) = matrix(fmt, n_out, n_in, &mut seed);
                 let dl = d1.len().next_multiple_of(4096);
