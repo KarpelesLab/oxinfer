@@ -773,3 +773,21 @@ and `OXINFER_MISTRAL5_DEVICE_ATTN=0`. Both columns use the same build.
 All hidden rows, the final token's selected positions at every attention
 layer and its entire logit vector matched byte for byte, including the
 one- and 32-row controls. The checks also passed at 4,096 tokens.
+
+## Direct BF16 inputs
+
+For complete 64-row tiles with aligned inputs and outputs, GB10 reads
+the activations directly from host pages when all weights are BF16.
+The same synchronization that protects the output buffers also keeps
+the input alive. An unaligned input still uses staging. Padding, mixed
+weights and the host-page switch retain their previous behavior.
+
+On Nano at 4,096 tokens, copy-in time fell from 215.5 / 218.4 ms to
+35.6 / 35.3 ms. The GPU spent longer on the products themselves. Adding
+all three reported CUDA stages gave 1,878 / 1,932 ms before and
+1,854 / 1,801 ms after. Whole-prompt throughput rose slightly from
+531.6 / 535.2 to 535.3 / 539.0 tokens/s. At 8,192 tokens the same CUDA
+total fell from 3,779 / 3,786 to 3,634 / 3,625 ms, while whole-prompt
+rates varied from 569.2 / 567.9 to 580.3 / 554.5 tokens/s. The 1,535-,
+4,096- and 8,192-token runs matched every saved hidden row, selection
+and logit across builds.

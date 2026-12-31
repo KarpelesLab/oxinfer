@@ -535,9 +535,10 @@ step. The prompt kernels described below also cover the GDP scan and attention.
   with it.
 - **Dense prompt outputs.** When the GPU walks the host's page tables,
   native dense GEMMs with complete 64-row tiles write to the caller's
-  16-byte-aligned buffers. Inputs still use device staging. Partial tiles,
-  unaligned outputs, GGUF weights and `OXINFER_CUDA_HOST_ROWS=0` keep the
-  output copy. On a DGX Spark, Mistral 5 Nano read 4,096 tokens in chunks
+  16-byte-aligned buffers. On GB10, when every weight in such a call
+  is BF16, the GPU also reads 16-byte-aligned input rows directly.
+  Partial tiles, unaligned outputs, GGUF weights and
+  `OXINFER_CUDA_HOST_ROWS=0` keep both copies. On a DGX Spark, Mistral 5 Nano read 4,096 tokens in chunks
   of 1,024 at 365.8 tok/s before and 378.2 after (medians of three runs
   each, alternating order). Decode stayed at 18.6 tok/s. Every hidden row,
   selection and logit matched byte for byte at 511, 512 and 4,096 tokens.

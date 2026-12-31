@@ -6007,20 +6007,28 @@ impl Backend for CudaBackend {
         // On GB10 the dense kernels can write the caller's output pages.
         // They store float4s and fill every row of the last tile. Keep
         // staging for unaligned slices, partial tiles and GGUF kernels.
-        // The input is reused by many warps and stays in device memory.
         let direct = self.host_rows
             && t > 0
             && t == t_pad
             && jobs
                 .iter()
                 .all(|j| j.n_out > 0 && j.y.as_ptr().addr().is_multiple_of(16) && !matches!(j.w, WeightRef::Gguf(_)));
+        // GB10 can read full BF16 prompts from the same pages too.
+        // Its float4 loads require an aligned start on every row.
+        let direct_x = direct
+            && self.sm == (12, 1)
+            && n_in > 0
+            && x.as_ptr().addr().is_multiple_of(16)
+            && jobs.iter().all(|j| matches!(j.w, WeightRef::Bf16(_)));
         let mut st = self.staging.lock().unwrap();
-        if !self.ensure_staging(&mut st, t_pad * n_in * 4, if direct { 0 } else { y_total * 4 }) {
+        let x_bytes = if direct_x { 0 } else { t_pad * n_in * 4 };
+        if !self.ensure_staging(&mut st, x_bytes, if direct { 0 } else { y_total * 4 }) {
             return false;
         }
         let t0 = Instant::now();
+        let input = if direct_x { x.as_ptr() as u64 } else { st.x };
         unsafe {
-            if self.cu.cuMemcpyHtoD_v2(st.x, x.as_ptr() as *const c_void, t * n_in * 4) != 0 {
+            if !direct_x && self.cu.cuMemcpyHtoD_v2(st.x, x.as_ptr() as *const c_void, t * n_in * 4) != 0 {
                 return false;
             }
             if t_pad > t {
@@ -6041,7 +6049,7 @@ impl Backend for CudaBackend {
         }
         let t1 = Instant::now();
         // A later job can load a new kernel module while an earlier
-        // product is writing the caller's pages. Wait even on unwind.
+        // product is reading or writing the caller's pages. Wait even on unwind.
         let submitted = self.with_device_work(|| {
             let mut y_off = 0usize;
             for j in jobs.iter_mut() {
@@ -6053,9 +6061,9 @@ impl Backend for CudaBackend {
                 };
                 let ok = match Wg::of(cw) {
                     // GGUF rows: the tensor-core GEMM over the stored blocks.
-                    Some((k, w)) => self.gemm_gg(k, w, st.x, n_in, y, j.n_out, t, 0),
+                    Some((k, w)) => self.gemm_gg(k, w, input, n_in, y, j.n_out, t, 0),
                     None => match self.gemm_func(&j.w) {
-                        Some(func) => self.gemm(func, cw, st.x, y, j.n_out, n_in, t_pad),
+                        Some(func) => self.gemm(func, cw, input, y, j.n_out, n_in, t_pad),
                         None => false,
                     },
                 };
@@ -7393,8 +7401,11 @@ mod tests {
         let mut seed = 7;
         let weights = bf16(no * ni, &mut seed);
         let dev = be.upload(&WeightRef::Bf16(&weights), no, ni).unwrap();
-        let x = input(rows, ni, &mut seed);
-        let run = |t: usize, offset: usize| {
+        let mut buf = vec![0.; rows * ni + 4];
+        let start = buf.as_ptr().align_offset(16);
+        let x = &mut buf[start..start + rows * ni];
+        x.copy_from_slice(&input(rows, ni, &mut seed));
+        let run = |x: &[f32], t: usize, offset: usize| {
             let mut y = vec![f32::INFINITY; t * no + 16];
             let first = 4 + y.as_ptr().align_offset(16) + offset;
             let end = first + t * no;
@@ -7408,11 +7419,18 @@ mod tests {
             assert!(y[..first].iter().chain(&y[end..]).all(|v| *v == f32::INFINITY));
             y[first..end].to_vec()
         };
-        let full = run(rows, 0);
+        let full = run(x, rows, 0);
         assert_eq!(be.staging.lock().unwrap().y_cap == 0, be.host_rows);
-        assert_eq!(run(rows, 1), full);
+        assert_eq!(be.staging.lock().unwrap().x_cap == 0, be.host_rows && be.sm == (12, 1));
+        let mut shifted = vec![0.; x.len() + 4];
+        let first = shifted.as_ptr().align_offset(16) + 1;
+        shifted[first..first + x.len()].copy_from_slice(x);
+        assert_eq!(run(&shifted[first..], rows, 0), full);
+        assert!(be.staging.lock().unwrap().x_cap > 0);
+        assert_eq!(be.staging.lock().unwrap().y_cap == 0, be.host_rows);
+        assert_eq!(run(x, rows, 1), full);
         assert!(be.staging.lock().unwrap().y_cap > 0);
-        assert_eq!(run(rows - 1, 0), full[..(rows - 1) * no]);
+        assert_eq!(run(x, rows - 1, 0), full[..(rows - 1) * no]);
     }
 
     #[test]
