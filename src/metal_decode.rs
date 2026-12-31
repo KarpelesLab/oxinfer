@@ -2520,9 +2520,11 @@ impl MetalBackend {
             // its reduction. On an M3 Ultra at 8 tokens the Q8_0 8192 x 2048
             // matvec falls from 138 to 95 us and the Q5_K 248320 x 2048 head
             // from 3388 to 2249 us on two half rows (at 2 tokens keep four
-            // groups and one float row, 749 us against 1019).
+            // groups and one float row, 749 us against 1019). On wide
+            // Q8_0 projections at 16 tokens, two groups still help the
+            // matrix kernel (8192 x 2048, 59.6 to 50.7 us).
             let two = match fmt {
-                MvFmt::Gguf(GgmlType::Q8_0) => (4096..MVK_TALL).contains(&n_out) && (2..=8).contains(&tt),
+                MvFmt::Gguf(GgmlType::Q8_0) => (4096..MVK_TALL).contains(&n_out) && tt >= 2,
                 MvFmt::Gguf(GgmlType::Q5_K) => n_out >= MVK_TALL && (3..=8).contains(&tt),
                 _ => false,
             };
@@ -3377,8 +3379,11 @@ pub(crate) fn encode_mv(
 /// so each takes its own specialized kernel. The 16-token kernel
 /// uses sweeps of four. At 12 and 16 tokens the 248320 x 2048
 /// head costs 2 x 1709 and 2 x 2250 us, down from 6323 and 8620
-/// (`decode_mvk_bench`, M3 Ultra). Every row still uses the exact
-/// one-token reduction. Fast and mixed plans retain their own policy.
+/// (`decode_mvk_bench`, M3 Ultra). At 16 tokens the same split also
+/// helps two Q8_0 shapes, the 256 x 8192 low-rank projections (43
+/// to 2 x 15 us) and 512 x 2048 shared expert pairs (35.7 to
+/// 2 x 13 us). Every row still uses the exact one-token reduction.
+/// Fast and mixed plans retain their own policy.
 #[allow(clippy::too_many_arguments)]
 fn encode_mvk_plan(
     e: &FastEnc,
@@ -3409,9 +3414,13 @@ fn encode_mvk_plan(
     if t > 8
         && matches!(pipes, MvkPipe::Exact(_))
         && crate::metal::gpu_class() == crate::metal::GpuClass::M3
-        && w.fmt == MvFmt::Gguf(GgmlType::Q5_K)
-        && w2.is_none()
-        && matches!((w.n_out, w.n_in), (4096.., 2048) | (2048.., 4096))
+        && matches!(
+            (w.fmt, w.n_out, w.n_in, w2.is_some()),
+            (MvFmt::Gguf(GgmlType::Q5_K), 4096.., 2048, false)
+                | (MvFmt::Gguf(GgmlType::Q5_K), 2048.., 4096, false)
+                | (MvFmt::Gguf(GgmlType::Q8_0), 256, 8192, false)
+                | (MvFmt::Gguf(GgmlType::Q8_0), 512, 2048, true)
+        )
     {
         let h = t.div_ceil(2);
         dispatch(0, h);
@@ -13919,7 +13928,9 @@ mod tests {
         // With the shapes of `mvk_rows_m3`'s batched-rows choices (M3-class GPUs; elsewhere
         // the table's).
         let qwen: &[(usize, usize, &[usize])] = &[
-            (4097, 2048, &[2, 3, 4, 5, 6, 7, 8]),
+            (4097, 2048, &[2, 3, 4, 5, 6, 7, 8, 9, 16]),
+            (256, 8192, &[9, 13, 16]),
+            (512, 2048, &[9, 12, 16]),
             (2049, 2048, &[6, 8]),
             (2049, 4096, &[6, 8]),
             (257, 8192, &[2, 8]),
