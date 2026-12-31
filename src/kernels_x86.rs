@@ -194,6 +194,29 @@ impl LoadW4 for f32 {
     }
 }
 
+/// Reduce four 16-lane vectors with the same pairings as the
+/// AVX-512 horizontal sum or maximum. Combine the halves, then
+/// the quarters, then reduce within each 128-bit lane.
+///
+/// # Safety
+/// The CPU has AVX-512F.
+#[inline(always)]
+pub(crate) unsafe fn reduce4<const MAX: bool>(x: [__m512; 4]) -> __m128 {
+    #[inline(always)]
+    unsafe fn op<const MAX: bool>(a: __m512, b: __m512) -> __m512 {
+        if MAX { _mm512_max_ps(a, b) } else { _mm512_add_ps(a, b) }
+    }
+    let ab = op::<MAX>(_mm512_shuffle_f32x4::<0x44>(x[0], x[1]), _mm512_shuffle_f32x4::<0xee>(x[0], x[1]));
+    let cd = op::<MAX>(_mm512_shuffle_f32x4::<0x44>(x[2], x[3]), _mm512_shuffle_f32x4::<0xee>(x[2], x[3]));
+    let t = op::<MAX>(_mm512_shuffle_f32x4::<0x88>(ab, cd), _mm512_shuffle_f32x4::<0xdd>(ab, cd));
+    let t = op::<MAX>(t, _mm512_permute_ps::<0xee>(t));
+    let t = op::<MAX>(t, _mm512_permute_ps::<0xb1>(t));
+    _mm512_castps512_ps128(_mm512_permutexvar_ps(
+        _mm512_setr_epi32(0, 4, 8, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+        t,
+    ))
+}
+
 #[inline(always)]
 unsafe fn hsum(v: __m256) -> f32 {
     let lo = _mm256_castps256_ps128(v);
@@ -590,12 +613,11 @@ unsafe fn run_wide<W: Load8, const TC: usize, const STREAM: bool>(
             }
             i += 16;
         }
-        for (j, row) in acc.iter().enumerate() {
-            for (c, v) in row.iter().enumerate() {
-                let lo = _mm512_castps512_ps256(*v);
-                let hi = _mm256_castsi256_ps(_mm512_extracti64x4_epi64::<1>(_mm512_castps_si512(*v)));
-                *y.add((c0 + c) * n_out + r + j) = hsum(_mm256_add_ps(lo, hi));
-            }
+        // Each reduction combines the halves of a row before
+        // following hsum's 4, 2, 1 pairings, just as in kernel_avx2.
+        for c in 0..TC {
+            let v = reduce4::<false>([acc[0][c], acc[1][c], acc[2][c], acc[3][c]]);
+            _mm_storeu_ps(y.add((c0 + c) * n_out + r), v);
         }
         r += R;
     }
@@ -2284,12 +2306,15 @@ mod tests {
             let x: Vec<_> = (0..4 * width).map(|_| unit(&mut seed)).collect();
             let mut a = vec![0f32; 4 * rows];
             let mut b = a.clone();
+            let mut narrow = a.clone();
             for (r0, r1) in [(2, 38), (3, 11), (7, rows)] {
-                // SAFETY: whole four-row tiles in both buffers.
+                // SAFETY: whole four-row tiles in all buffers.
                 unsafe {
+                    block_tc_narrow(w.as_ptr(), width, x.as_ptr(), narrow.as_mut_ptr(), rows, r0, r1, 0, 4);
                     run_wide::<_, 4, false>(w.as_ptr(), width, x.as_ptr(), a.as_mut_ptr(), rows, r0, r1, 0);
                     run_wide::<_, 4, true>(w.as_ptr(), width, x.as_ptr(), b.as_mut_ptr(), rows, r0, r1, 0);
                 }
+                assert!(a.iter().zip(&narrow).all(|(x, y)| x.to_bits() == y.to_bits()));
                 assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()));
             }
         }

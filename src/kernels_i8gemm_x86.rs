@@ -25,6 +25,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use crate::kernels::QMat;
+use crate::kernels::simd::reduce4;
 use crate::quant::QBLOCK;
 use std::arch::x86_64::*;
 
@@ -212,26 +213,6 @@ impl I8Act {
         }
         a
     }
-}
-
-/// Reduce four 16-lane vectors with the same pairings as the
-/// AVX-512 horizontal sum or maximum. Combine the halves, then
-/// the quarters, then reduce within each 128-bit lane.
-#[inline(always)]
-unsafe fn reduce4<const MAX: bool>(x: [__m512; 4]) -> __m128 {
-    #[inline(always)]
-    unsafe fn op<const MAX: bool>(a: __m512, b: __m512) -> __m512 {
-        if MAX { _mm512_max_ps(a, b) } else { _mm512_add_ps(a, b) }
-    }
-    let ab = op::<MAX>(_mm512_shuffle_f32x4::<0x44>(x[0], x[1]), _mm512_shuffle_f32x4::<0xee>(x[0], x[1]));
-    let cd = op::<MAX>(_mm512_shuffle_f32x4::<0x44>(x[2], x[3]), _mm512_shuffle_f32x4::<0xee>(x[2], x[3]));
-    let t = op::<MAX>(_mm512_shuffle_f32x4::<0x88>(ab, cd), _mm512_shuffle_f32x4::<0xdd>(ab, cd));
-    let t = op::<MAX>(t, _mm512_permute_ps::<0xee>(t));
-    let t = op::<MAX>(t, _mm512_permute_ps::<0xb1>(t));
-    _mm512_castps512_ps128(_mm512_permutexvar_ps(
-        _mm512_setr_epi32(0, 4, 8, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
-        t,
-    ))
 }
 
 /// Transpose sixteen tokens of eight packed words into eight
