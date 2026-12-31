@@ -174,29 +174,37 @@ unsafe fn pairs<const T: usize, const R: usize>(codes: &[[u8; 16]], scales: &[u8
 }
 
 /// # Safety
-/// AVX2. `codes` and `scales` contain one complete row of n values.
+/// AVX2. `codes` and `scales` contain R complete rows of n values.
 /// `x` has T rows.
 #[target_feature(enable = "avx2")]
-unsafe fn dots<const T: usize>(codes: &[[u8; 16]], scales: &[u8], n: usize, x: &[f32]) -> [f32; T] {
-    let mut acc = [_mm256_setzero_ps(); T];
-    for (i, (p, &s)) in codes.iter().zip(scales).enumerate() {
-        let w = weights(p, s);
-        for (t, a) in acc.iter_mut().enumerate() {
-            for (k, w) in w.iter().enumerate() {
+unsafe fn dots<const T: usize, const R: usize>(codes: &[[u8; 16]], scales: &[u8], n: usize, x: &[f32]) -> [[f32; T]; R] {
+    let nb = n / 32;
+    let mut acc = [[_mm256_setzero_ps(); T]; R];
+    for i in 0..nb {
+        let w: [[__m256; 4]; R] = std::array::from_fn(|r| {
+            let p = r * nb + i;
+            weights(codes.get_unchecked(p), *scales.get_unchecked(p))
+        });
+        for t in 0..T {
+            for k in 0..4 {
                 let xv = _mm256_loadu_ps(x.as_ptr().add(t * n + 32 * i + 8 * k));
-                *a = _mm256_add_ps(*a, _mm256_mul_ps(xv, *w));
+                for r in 0..R {
+                    acc[r][t] = _mm256_add_ps(acc[r][t], _mm256_mul_ps(xv, w[r][k]));
+                }
             }
         }
     }
-    acc.map(|a| {
-        let mut v = [0f32; 8];
-        _mm256_storeu_ps(v.as_mut_ptr(), a);
-        v.iter().sum()
+    acc.map(|row| {
+        row.map(|a| {
+            let mut v = [0f32; 8];
+            _mm256_storeu_ps(v.as_mut_ptr(), a);
+            v.iter().sum()
+        })
     })
 }
 
 /// Multiply a tile of T tokens, two output rows per register with
-/// AVX-512F (one for a final odd row), one row per register with AVX2.
+/// AVX-512F, one row per register with AVX2.
 ///
 /// # Safety
 /// AVX2. Whole rows of n values in the codes and scales, T complete
@@ -237,7 +245,22 @@ unsafe fn group<const T: usize>(codes: &[[u8; 16]], scales: &[u8], n: usize, x: 
             r += 2;
         }
     }
-    // On AVX2 a single long row also benefits from reading ahead.
+    // Six independent rows reuse one vector of inputs and overlap
+    // the multiplies with the ordered additions on AVX2. On AVX-512
+    // fewer than two rows remain, so only the last loop can run.
+    const R: usize = 6;
+    while r + R <= nr {
+        let start = r * nb;
+        // SAFETY: AVX2 checked above and R full rows remain.
+        let ys = dots::<T, R>(&codes[start..], &scales[start..], n, x);
+        for (i, y) in ys.into_iter().enumerate() {
+            for (ti, v) in y.into_iter().enumerate() {
+                emit(r + i, ti, v);
+            }
+        }
+        r += R;
+    }
+    // Read ahead for the last few long rows.
     for r in r..nr {
         if n >= 2048 {
             let start = r * nb + AHEAD;
@@ -249,7 +272,7 @@ unsafe fn group<const T: usize>(codes: &[[u8; 16]], scales: &[u8], n: usize, x: 
         }
         let ix = r * nb..(r + 1) * nb;
         // SAFETY: features and lengths checked in rows.
-        let y = unsafe { dots::<T>(&codes[ix.clone()], &scales[ix], n, x) };
+        let [y] = unsafe { dots::<T, 1>(&codes[ix.clone()], &scales[ix], n, x) };
         for (ti, v) in y.into_iter().enumerate() {
             emit(r, ti, v);
         }
@@ -303,24 +326,26 @@ mod tests {
             let w = KVALUES_MXFP4[code as usize] as f32 * e8m0_half(scales[i / 32]);
             assert_eq!(v.to_bits(), w.to_bits());
         }
-        // Groups of four, a pair and an odd tail. Include both Nano expert widths.
+        // Several groups of six on AVX2 or four on AVX-512, a pair
+        // and an odd tail. Include both Nano expert widths.
+        let nr = 23;
         let mut seed = 321u64;
         let mut rnd = || {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
             (seed >> 43) as u32
         };
         for n in [32, 96, 768, 4096] {
-            let p: Vec<u8> = (0..11 * n / 2).map(|_| rnd() as u8).collect();
-            let s: Vec<u8> = (0..11 * n / 32).map(|_| (115 + rnd() % 15) as u8).collect();
+            let p: Vec<u8> = (0..nr * n / 2).map(|_| rnd() as u8).collect();
+            let s: Vec<u8> = (0..nr * n / 32).map(|_| (115 + rnd() % 15) as u8).collect();
             let x: Vec<f32> = (0..9 * n).map(|_| rnd() as f32 / 12345.0 - 85.0).collect();
-            let mut w = vec![0f32; 11 * n];
+            let mut w = vec![0f32; nr * n];
             super::super::mxfp4_row(&p, &s, &mut w);
             for t in 1..=9 {
-                let mut got = vec![f32::NAN; 11 * t];
-                assert!(rows(&p, &s, n, &x[..t * n], |r, ti, v| got[ti * 11 + r] = v));
+                let mut got = vec![f32::NAN; nr * t];
+                assert!(rows(&p, &s, n, &x[..t * n], |r, ti, v| got[ti * nr + r] = v));
                 for (r, w) in w.chunks_exact(n).enumerate() {
                     for (ti, x) in x[..t * n].chunks_exact(n).enumerate() {
-                        assert_eq!(got[ti * 11 + r].to_bits(), crate::kernels::dot(w, x).to_bits());
+                        assert_eq!(got[ti * nr + r].to_bits(), crate::kernels::dot(w, x).to_bits());
                     }
                 }
             }
