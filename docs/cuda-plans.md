@@ -296,7 +296,7 @@ every output of groups of one through eight tokens.
 
 ## Qwen4 routed pairs
 
-On GB10 the gate and up projections of a full eight-session group now
+On GB10 the gate and up projections of a group of six to eight sessions
 run in strips of 64 output rows. Visiting the same rows of all sessions
 together lets sessions choosing the same expert reuse its weights in
 L2. This applies to Q4_K, Q5_K and IQ4_XS pairs with three input planes,
@@ -305,8 +305,9 @@ order, including when a LoRA needs its two projections separately.
 
 These are Qwen4-35B-A3B UD-Q4_K_M aggregate tokens/s from two runs in
 opposite orders. The corpus prompts are 137 consecutive tokens starting
-at evenly spaced offsets in `tools/bench/corpus.txt`. At 12 sessions
-the runner makes two groups of six, so neither uses the new grid.
+at evenly spaced offsets in `tools/bench/corpus.txt`. This first test
+used strips only for groups of eight. At 12 sessions the runner makes
+two groups of six, so neither used the new grid.
 
 | Prompt | Timed steps | Sessions | Earlier grid | Strips |
 |---|---:|---:|---:|---:|
@@ -325,6 +326,28 @@ ROWS_CHECK=1 OXINFER_ROWS_CTX=2046 target/ci/examples/rows_bench "$MODEL" 8 8,13
 
 All 1026 tokens compared against individual steps had identical logits.
 The 7102 prompt hidden rows and the traces above still matched.
+
+The same strips now also run on groups of six and seven. These runs
+compare that extension against a build that used them for eight only.
+
+| Prompt | Timed steps | Sessions | Eight only | Six to eight |
+|---|---:|---:|---:|---:|
+| Synthetic, 137 | 72 | 6 | 173.1 / 173.1 | 173.8 / 179.2 |
+| Synthetic, 137 | 72 | 7 | 187.5 / 187.7 | 195.8 / 195.8 |
+| Corpus | 48 | 6 | 148.3 / 159.1 | 164.2 / 163.6 |
+| Corpus | 48 | 7 | 162.4 / 170.5 | 176.8 / 176.6 |
+| Corpus | 48 | 12 | 150.2 / 161.1 | 166.0 / 165.3 |
+| Corpus | 48 | 14 | 161.4 / 169.2 | 175.8 / 175.1 |
+
+```sh
+OXINFER_ROWS_CORPUS=tools/bench/corpus.txt target/ci/examples/rows_bench "$MODEL" 48 6,7,12,14
+ROWS_CHECK=1 OXINFER_ROWS_CORPUS=tools/bench/corpus.txt target/ci/examples/rows_bench "$MODEL" 10 6,7,12,14
+ROWS_CHECK=1 OXINFER_ROWS_CORPUS=tools/bench/corpus.txt target/ci/examples/rows_bench "$MODEL" 8 11,13,15
+ROWS_CHECK=1 OXINFER_ROWS_CTX=2046 target/ci/examples/rows_bench "$MODEL" 8 6,7
+```
+
+All 988 tokens in these three checks had the same logits as
+individual steps, including the uneven groups and the QSA boundary.
 
 ## Glimmer NVFP4 batched decoding
 

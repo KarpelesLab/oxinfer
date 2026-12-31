@@ -7631,7 +7631,7 @@ impl CudaPlan<'_> {
         let had = self.q8_np.replace(np);
         let paired = if q8 && np > 1 {
             let sub = mvxq_sub(h);
-            let (pair, grid) = if !qpair_t.is_null() && n >= 8 && np == 3 && h == 2048 && inter == 512 {
+            let (pair, grid) = if !qpair_t.is_null() && n >= 6 && np == 3 && h == 2048 && inter == 512 {
                 // Qwen4: four rows a block, 16 blocks a strip.
                 (qpair_t, (16 * n, k, inter / 64))
             } else {
