@@ -433,7 +433,7 @@ struct CachedHeader {
 #[derive(Clone)]
 struct LoadedHeader {
     header: Arc<Header>,
-    bpe: Arc<Mutex<Option<CachedBpe>>>,
+    bpe: Arc<Mutex<CachedBpe>>,
 }
 
 // A checkpoint and its sidecars can use several headers during a load.
@@ -457,7 +457,8 @@ pub(crate) fn load_tokenizer(path: &Path) -> Result<crate::tokenizer::Tokenizer>
 impl LoadedHeader {
     fn tokenizer(&self) -> Result<crate::tokenizer::Tokenizer> {
         let mut bpe = self.bpe.lock().unwrap();
-        CachedBpe::load(&mut bpe, || self.header.bpe_spec()).map_err(|e| anyhow::anyhow!("GGUF tokenizer: {e}"))
+        bpe.load(|| self.header.bpe_spec())
+            .map_err(|e| anyhow::anyhow!("GGUF tokenizer: {e}"))
     }
 }
 
@@ -485,7 +486,7 @@ fn cached_header(path: &Path, cache: &Mutex<Vec<CachedHeader>>) -> Result<Loaded
     // vocabularies. We never infer equivalence from the filename.
     let candidates: Vec<_> = cache.lock().unwrap().iter().rev().map(|e| e.loaded.clone()).collect();
     for h in candidates {
-        if h.bpe.try_lock().is_ok_and(|s| s.as_ref().is_some_and(CachedBpe::live)) && loaded.header.same_tokenizer(&h.header) {
+        if h.bpe.try_lock().is_ok_and(|s| s.live()) && loaded.header.same_tokenizer(&h.header) {
             loaded.bpe = h.bpe;
             break;
         }
@@ -2706,7 +2707,7 @@ mod tests {
         assert_eq!(alias.encode("abc", false).unwrap().get_ids(), &[3, 2]);
         assert_eq!(changed.encode("abc", false).unwrap().get_ids(), &[0, 4]);
         drop((one, alias, other));
-        assert!(!first.bpe.lock().unwrap().as_ref().unwrap().live());
+        assert!(!first.bpe.lock().unwrap().live());
         let fresh = first.tokenizer().unwrap();
         assert_eq!(fresh.encode("abc", false).unwrap().get_ids(), &[3, 2]);
         assert!(fresh.shares_model(&first.tokenizer().unwrap()));

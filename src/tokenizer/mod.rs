@@ -589,6 +589,8 @@ enum Seg {
 #[derive(Clone)]
 pub struct Tokenizer {
     model: Arc<Model>,
+    // A cached GGUF's original settings live only as long as its users.
+    source: Option<Arc<BpeSource>>,
     normalizer: Option<Normalizer>,
     pre_tokenizer: Option<PreTokenizer>,
     post_processor: Option<PostProcessor>,
@@ -697,28 +699,33 @@ impl BpeSpec<'_> {
 
 /// Share only a live tokenizer's read-only vocabulary and merge table.
 /// The settings rebuild the smaller per-tokenizer matchers and options.
-pub(crate) struct CachedBpe {
+#[derive(Default)]
+pub(crate) struct CachedBpe(Weak<BpeSource>);
+
+struct BpeSource {
     settings: Value,
-    model: Weak<Model>,
+    model: Arc<Model>,
 }
 
 impl CachedBpe {
     pub(crate) fn live(&self) -> bool {
-        self.model.strong_count() > 0
+        self.0.strong_count() > 0
     }
 
-    pub(crate) fn load<'a>(slot: &mut Option<Self>, spec: impl FnOnce() -> Result<BpeSpec<'a>>) -> Result<Tokenizer> {
-        if let Some(entry) = slot
-            && let Some(model) = entry.model.upgrade()
-        {
-            let f = FileJson::deserialize(&entry.settings).context("tokenizer.json")?;
-            return Tokenizer::from_parts(f, |_| Ok(model));
-        }
-        let (tok, settings) = spec()?.build_with_settings()?;
-        *slot = Some(Self {
-            model: Arc::downgrade(&tok.model),
-            settings,
-        });
+    pub(crate) fn load<'a>(&mut self, spec: impl FnOnce() -> Result<BpeSpec<'a>>) -> Result<Tokenizer> {
+        let (mut tok, source) = if let Some(source) = self.0.upgrade() {
+            let f = FileJson::deserialize(&source.settings).context("tokenizer.json")?;
+            (Tokenizer::from_parts(f, |_| Ok(source.model.clone()))?, source)
+        } else {
+            let (tok, settings) = spec()?.build_with_settings()?;
+            let source = Arc::new(BpeSource {
+                model: tok.model.clone(),
+                settings,
+            });
+            self.0 = Arc::downgrade(&source);
+            (tok, source)
+        };
+        tok.source = Some(source);
         Ok(tok)
     }
 }
@@ -773,6 +780,7 @@ impl Tokenizer {
         });
         let mut t = Tokenizer {
             model,
+            source: None,
             normalizer,
             pre_tokenizer,
             post_processor,
