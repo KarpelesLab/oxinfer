@@ -618,8 +618,8 @@ kernel's own tile.
 The 32-row plan only accepts independent sessions. Speculative
 verification stays at 16 tokens. Larger batches split into groups
 of at most 32. If a plan declines, the runner retries at 16 and
-then eight rows. Fast batches, other models and other devices keep
-their previous limits.
+then eight rows. On CUDA this 32-row plan is specific to exact
+Qwen4 batches on GB10.
 
 The CUDA tests compare logits and MTP residuals with one-token
 steps through reordered batches, graph replay and a return to
@@ -648,6 +648,39 @@ Both builds use Q8_0 sweeps of at most 16 rows.
 | 31 | 240.0 / 251.7 | 293.2 / 294.2 |
 | 32 | 245.0 / 256.6 | 296.0 / 295.9 |
 | 33 | 211.9 / 221.4 | 242.7 / 242.7 |
+
+## Qwen3.5 MoE groups of 9 to 16 sessions
+
+On GB10 the exact 16-token verification plan can also advance
+independent sessions of a resident Qwen3.5-style MoE with Gated
+DeltaNet. Each row updates only its own attention cache and
+recurrent states. Larger batches split evenly. A declined plan
+retries in groups of at most eight. Fast batches and streamed
+weights retain the eight-row limit, as does the server's default
+`max_batch`.
+
+On Qwen3.6-35B-A3B BF16, two rounds in opposite orders with
+137-token corpus prompts gave these aggregate tokens/s for
+40 timed steps. Both builds use the native BF16 expert strips.
+
+| Sessions | Eight-row limit | 16-row limit |
+|---:|---:|---:|
+| 8 | 89.6 / 99.6 | 98.0 / 98.5 |
+| 9 | 78.0 / 75.7 | 92.6 / 84.3 |
+| 10 | 80.9 / 76.6 | 87.1 / 98.2 |
+| 12 | 79.5 / 86.4 | 104.3 / 96.8 |
+| 15 | 96.1 / 89.0 | 101.0 / 112.4 |
+| 16 | 93.9 / 101.2 | 120.8 / 119.5 |
+
+Every logit matched one-token steps at all 800 positions over
+widths 9 through 16. The `cuda_rows_split` integration test
+checks unequal prompt lengths and the number of plan steps
+at and beyond each model's limit.
+
+```sh
+OXINFER_ROWS_CORPUS=tools/bench/corpus.txt target/ci/examples/rows_bench "$MODEL" 40 8,9,10,12,15,16
+ROWS_CHECK=1 OXINFER_ROWS_CORPUS=tools/bench/corpus.txt target/ci/examples/rows_bench "$MODEL" 6 9,10,11,12,13,14,15,16
+```
 
 ## Q8_0 sweeps of up to 32 rows
 
