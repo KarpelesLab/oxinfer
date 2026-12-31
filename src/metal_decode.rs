@@ -17220,6 +17220,106 @@ mod tests {
         }
     }
 
+    /// A fused gate/up GEMM must produce the same activation as the
+    /// two projections followed by silu_half, including its row scales.
+    #[test]
+    fn grouped_simd_pairs_match_separate_projections() {
+        let be = MetalBackend::new().unwrap();
+        let Some(m) = be.mma.as_ref().filter(|m| !m.units) else { return };
+        let f = Fns::new(&be);
+        const N: usize = 256;
+        const D: usize = 128;
+        const ROWS: usize = 208;
+        // All tile classes, including a partial 16 and a partial 32.
+        let tiles = [
+            ("_l", 0, 128, 0),
+            ("", 0, 160, 128),
+            ("", 160, 24, 0),
+            ("_s", 184, 16, 0),
+            ("_s", 200, 8, 0),
+        ];
+        let mut seed = 29u64;
+        let mut x = PageVec::<u16>::zeroed(ROWS * N);
+        for v in x.iter_mut() {
+            *v = half::f16::from_f32(lcg(&mut seed) * 1024.0).to_bits();
+        }
+        let scales: [f32; ROWS] = std::array::from_fn(|i| (i % 5 + 1) as f32 / 8192.0);
+        let xb = be.wrap(x.as_ptr().cast(), x.len() * 2).unwrap();
+        let tmp = PageVec::<f32>::zeroed(2 * ROWS * D);
+        let scratch = be.wrap(tmp.as_ptr().cast(), tmp.len() * 4).unwrap();
+        let n = ROWS * D / 2;
+        let mut out = PageVec::<u32>::zeroed((n + ROWS).next_multiple_of(1024));
+        let yb = be.wrap(out.as_ptr().cast(), out.len() * 4).unwrap();
+        use GgmlType::*;
+        for kind in [Q4_K, Q5_K, IQ4_XS, IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S] {
+            let data = crate::ggml::random_blocks(kind, 2 * N * D / kind.block_size(), &mut seed);
+            let mut weights = PageVec::<u8>::zeroed(data.len().next_multiple_of(4096));
+            weights[..data.len()].copy_from_slice(&data);
+            let wb = be.wrap(weights.as_ptr(), weights.len()).unwrap();
+            let base = be.buffer_gpu_address(wb.id) + wb.offset_bytes as u64;
+            let up = base + (data.len() / 2) as u64;
+            let rb = kind.row_bytes(N) as u32;
+            for gelu in [0u32, 1] {
+                let mut run = |paired: bool| {
+                    out.fill(u32::MAX);
+                    let (ok, _) = run_concurrent(&be, &f, &[std::ops::Range { start: 0, end: 1 }], |e, _| {
+                        e.use_resources(&[wb.id]);
+                        let proj = |ep: u64, offset| {
+                            let name = if paired { "mmagq" } else { "mmag" };
+                            let width = if paired { 2 * D } else { D };
+                            for (suffix, start, count, first) in tiles {
+                                e.pipe(be.named_pipeline(&format!("{name}_{}{suffix}", kind.name())).unwrap());
+                                e.bytes(&[ep, ep], 0);
+                                e.bytes(&[0u32, start, count, first], 1);
+                                e.buf(xb.id, xb.offset_bytes, 2);
+                                e.buf(scratch.id, scratch.offset_bytes + offset, 3);
+                                e.bytes(
+                                    &crate::metal::MmaParams {
+                                        n_out: width as u32,
+                                        n_in: N as u32,
+                                        w_off: 0,
+                                        s_off: rb,
+                                        rows: ROWS as u32,
+                                        _p: [D as u32, rb, gelu],
+                                    },
+                                    4,
+                                );
+                                e.bytes(&scales, 5);
+                                if paired {
+                                    e.bytes(&[up, up], 6);
+                                }
+                                e.dispatch((width / 64, 1), 128);
+                            }
+                        };
+                        proj(base, 0);
+                        if !paired {
+                            proj(up, ROWS * D * 4);
+                        }
+                        e.barrier();
+                        e.pipe(if paired { m.x_half } else { m.silu_half });
+                        e.buf(scratch.id, scratch.offset_bytes, 0);
+                        e.buf(yb.id, yb.offset_bytes, 1);
+                        e.buf(yb.id, yb.offset_bytes + n * 4, 2);
+                        if paired {
+                            e.bytes(&[D as u32, 0, D as u32, 0], 3);
+                            e.buf(xb.id, xb.offset_bytes, 4);
+                        } else {
+                            e.bytes(&[D as u32, gelu, ROWS as u32, 0], 3);
+                        }
+                        e.dispatch((ROWS, 1), 256);
+                    });
+                    assert!(ok);
+                    out[..n + ROWS].to_vec()
+                };
+                let (want, got) = (run(false), run(true));
+                assert!(want[n..].iter().all(|&v| f32::from_bits(v).is_finite()));
+                for (i, (a, b)) in want.iter().zip(&got).enumerate() {
+                    assert_eq!(a, b, "{kind:?} gelu={gelu} activation word {i}");
+                }
+            }
+        }
+    }
+
     /// The prefill plans' grouped expert GEMMs (`mmag_<fmt>` with `_l` / `_s`, one grid per tile
     /// size, tiles as `pf_route` cuts them) at Qwen4-35B-A3B's shapes: `OXINFER_GG_KINDS=Q4_K,..`,
     /// `OXINFER_GG_SHAPE=n_out x n_in` (512x2048: the gate / up GEMMs; 2048x512: the down ones),

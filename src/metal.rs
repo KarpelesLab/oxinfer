@@ -1664,9 +1664,17 @@ inline void sg_tile(W w, device const half* xh, device const float* rs, device f
 // products in the same order: the same results. M3 Ultra, Qwen4-35B-A3B's expert shapes at 512
 // tokens (`pf_grouped_bench`): 512 x 2048 Q4_K 810 -> 709 us, 2048 x 512 736 -> 648 us.
 #define SG_LDX 68
-template <typename W, int TM>
+// For a paired projection each SIMD-group computes eight gate and
+// eight matching up rows. Their products can stay in registers for
+// the activation. The 64 staged weight rows alternate in groups of 8.
+template <typename W> struct SgPair { W gate; W up; };
+template <typename W>
+inline void loadh(SgPair<W> w, uint row, uint b, thread half4* out) {
+    loadh((row & 8u) != 0 ? w.up : w.gate, (row / 16) * 8 + row % 8, b, out);
+}
+template <typename W, int TM, bool PAIR = false>
 inline void sg_tile_x(W w, device const half* xh, device const float* rs, device float* y, uint n_out, uint n_in, uint rows,
-                      uint o0, uint t0, uint tid, threadgroup half* Ws, threadgroup half* Xs) {
+                      uint o0, uint t0, uint tid, threadgroup half* Ws, threadgroup half* Xs, uint gelu = 0) {
     constexpr int NA = 2, NB = TM / 8;
     constexpr uint XV = TM * 8;   // 8-half pieces of the token tile's K step
     uint sg = tid / 32, so = sg * (8 * NA);
@@ -1713,6 +1721,15 @@ inline void sg_tile_x(W w, device const half* xh, device const float* rs, device
         uint tt = t0 + 8 * j;
         if (tt >= rows) break;
         float2 sc = float2(rs[tt + fc], rs[tt + fc + 1]);
+        if (PAIR) {
+            thread float2& g = reinterpret_cast<thread float2&>(c[j].thread_elements());
+            thread float2& u = reinterpret_cast<thread float2&>(c[NB + j].thread_elements());
+            g *= sc;
+            u *= sc;
+            g = gelu != 0 ? g / (1.0f + exp(-1.5957691f * (g + 0.044715f * g * g * g))) * u : g / (1.0f + exp(-g)) * u;
+            simdgroup_store(c[j], y + (ulong)tt * n_out + (o0 + so) / 2, n_out, ulong2(0, 0), true);
+            continue;
+        }
 #pragma unroll
         for (int i = 0; i < NA; i++) {
             thread float2& e = reinterpret_cast<thread float2&>(c[i * NB + j].thread_elements());
@@ -2054,6 +2071,32 @@ MMAGP(mmagp_q8, mmagq_q8, Q8W, MK_Q8) MMAGP(mmagp_q4, mmagq_q4, Q4W, MK_Q4)
 #define GGXP(T) MMAGP(mmagp_##T, mmagq_##T, T##W, MK_GG(T##W))
 GGXP(Q4_0) GGXP(Q4_1) GGXP(Q5_0) GGXP(Q5_1) GGXP(Q8_0) GGXP(IQ4_NL) GGXP(IQ4_XS) GGXP(MXFP4)
 GGXP(Q2_K) GGXP(Q3_K) GGXP(Q4_K) GGXP(Q5_K) GGXP(Q6_K)
+#else
+// Grouped gate and up tensors in the same GGUF format. The grid
+// covers two output rows per activation. The scales and SiLU/GELU
+// expression match the separate projections followed by silu_half.
+#define SGQ_ARGS w, xh + (ulong)g.r0 * p.n_in, rs + g.r0, y + (ulong)g.r0 * p._p0, p._p0, p.n_in, g.rows, tg.x * 64, g.t0, tid, Ws, Xs, p._p2
+#define SGQ_K(NAME, WT, TM) \
+kernel void NAME(device const EP* ep [[buffer(0)]], device const GT* tiles [[buffer(1)]], device const half* xh [[buffer(2)]], \
+                 device float* y [[buffer(3)]], constant MP& p [[buffer(4)]], device const float* rs [[buffer(5)]], \
+                 device const EP* ep2 [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) { \
+    threadgroup half Ws[64 * SG_LDW]; threadgroup half Xs[(TM == 128 ? 64 : TM) * SG_LDX]; \
+    GT g = tiles[tg.y]; \
+    WT gate = { { (device const uchar*)ep[g.e].q + p.w_off, p.s_off } }; \
+    WT up = { { (device const uchar*)ep2[g.e].q, p._p1 } }; \
+    SgPair<WT> w = { gate, up }; \
+    if (TM == 128) { \
+        sg_tile_x<SgPair<WT>, 64, true>(SGQ_ARGS); \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        g.t0 += 64; \
+        sg_tile_x<SgPair<WT>, 64, true>(SGQ_ARGS); \
+    } else if (g.rows - g.t0 <= TM - 8) sg_tile_x<SgPair<WT>, TM - 8, true>(SGQ_ARGS); \
+    else sg_tile_x<SgPair<WT>, TM, true>(SGQ_ARGS); }
+#define SGQ(T) SGQ_K(mmagq_##T, T##W, GTM) SGQ_K(mmagq_##T##_l, T##W, 128) SGQ_K(mmagq_##T##_s, T##W, 16)
+SGQ(Q4_K) SGQ(Q5_K) SGQ(IQ4_XS) SGQ(IQ1_M) SGQ(IQ1_S) SGQ(IQ2_S) SGQ(IQ2_XS) SGQ(IQ2_XXS) SGQ(IQ3_S)
+#undef SGQ
+#undef SGQ_K
+#undef SGQ_ARGS
 #endif
 
 // Input rows (optionally gathered: row r is source row src[r], zeros for ~0) to half with a
