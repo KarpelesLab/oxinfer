@@ -1614,6 +1614,47 @@ grows.
   build before both projection changes, the one with just BF16 and
   the one with both matched byte for byte on all 4,631 prompt hidden
   rows, final index selections and 13 logit rows.
+- **Packed MXFP4 weights in the Metal expert kernels.** During a
+  step, each lane extracts four consecutive E2M1 values from two
+  bytes without a table lookup. A one-hot input test checks 64,256
+  weights against the file's definition, bit for bit. During a prompt,
+  the matrix kernel loads half as many code bytes per lane. It uses
+  the same weights twice, zeroing alternate halves of the input to
+  preserve the two independent four-term sums.
+
+  On the M3 Ultra with Nano's released weights, the largest gain
+  came with several sessions. At two, four, six and eight sessions,
+  aggregate rates rose from 95.2, 150.5, 176.5 and 185.0 to 99.2,
+  161.1, 189.1 and 198.3 tokens/s. These are medians over four runs
+  per `ci` build in opposite orders. Each session used 31 tokens of
+  context from a different offset in `tools/bench/corpus.txt`, two
+  warm-up steps and 26 timed greedy steps. All token IDs matched.
+  A separate run compared every logit at 100 positions against steps
+  taken alone. All 26,214,400 values matched bit for bit.
+
+  The prompt benchmark above gave these medians over twelve passes
+  per build, with 16 generated tokens each. The 128- and 256-token
+  prompts still use the scalar kernel.
+
+  | Prompt tokens | Before, tok/s | Packed MXFP4, tok/s |
+  |---:|---:|---:|
+  | 128 | 352.8 | 329.7 |
+  | 256 | 430.8 | 423.2 |
+  | 512 | 513.9 | 528.5 |
+  | 1,024 | 605.9 | 624.2 |
+  | 2,048 | 630.6 | 646.5 |
+
+  The two shorter prompts varied across runs. A separate check of
+  just those lengths, with eight generated tokens and 32 passes per
+  build, gave 328.2 to 325.3 tokens/s at 128 and 429.0 to 433.5 at 256.
+
+  For one session over 96 greedy tokens, the median over four runs
+  per build changed from 52.0 to 53.1 tokens/s after 19 tokens,
+  51.8 to 52.4 after 128, 50.1 to 49.7 after 512 and 47.3 to 48.2
+  after 4,096. IDs and top-five log probabilities matched at every
+  length in both benchmarks. A separate `mistral5_check --long`
+  comparison in 513-token chunks matched all 4,631 prompt hidden
+  rows, final index selections and 13 logit rows byte for byte.
 - **Kept in memory whole, not streamed.** The release (63.3 GB) is more than 60% of 96
   GiB, where the general rule streams a checkpoint (8.3 GB resident, the experts read on
   demand through a 63 GB page cache). A device does not read streamed experts: their pages

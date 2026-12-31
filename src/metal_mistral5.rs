@@ -1724,6 +1724,39 @@ mod tests {
                 crate::kernels::rmsnorm_f32w_inplace(o, &norm, 1e-5);
             }
             close(&got, &want, 1e-3, "experts");
+
+            // A one-hot input to the second projection picks out the exact
+            // MXFP4 weight. Vary the column within each packed group and
+            // include the last block of Nano's long rows.
+            let mut unit = vec![0f32; RMAX * k * f];
+            for (i, x) in unit.chunks_mut(f).enumerate() {
+                x[f - 1 - i % f] = 1.0;
+            }
+            let got = eng.run(
+                1..2,
+                &Pass {
+                    rows: RMAX,
+                    seq: false,
+                    states: &[],
+                },
+                |a| {
+                    a.put(ea, k * f, &unit);
+                    a.put(sel, 2 * k, &sels);
+                },
+                &mut |_, _| {},
+                &|_| false,
+                |a| a.get(eo, RMAX, k * l),
+            );
+            for (i, out) in got.chunks(l).enumerate() {
+                let expert = routes[i / k].0[i % k];
+                let col = f - 1 - i % f;
+                for (r, v) in out.iter().enumerate() {
+                    let j = (expert * l + r) * f + col;
+                    let code = (c2[j / 2] >> (4 * (j % 2))) & 15;
+                    let w = crate::ggml::tables::KVALUES_MXFP4[code as usize] as f32 * crate::ggml::e8m0_half(s2[j / 32]);
+                    assert_eq!(v.to_bits(), w.to_bits(), "expert {expert}, row {r}, column {col}");
+                }
+            }
         }
     }
 

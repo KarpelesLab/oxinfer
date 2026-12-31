@@ -191,6 +191,22 @@ kernel void m5_route(device const float* logits [[buffer(0)]], device const floa
 // adds a row's blocks of 32 values l, l + 32, ..., and the lanes' sums are added. `mxfp4_h[b]`
 // is byte b's two values as halves (doubled, the scale halved: ggml's table).
 struct M5Xp { uint n_out; uint n_in; uint xs; uint xrs; uint yrs; uint ss; float clamp; float inv; uint act; uint nr; uint mma; uint _p; };
+
+// Four consecutive E2M1 values, doubled as in mxfp4_h. Put codes
+// 0, 2, 1, 3 in the low nibbles of separate bytes. Adding seven
+// sets bit 3 only for nonzero magnitudes, keeping both zeros positive.
+inline float4 m5_codes(uchar2 b) {
+    uint u = uint(as_type<ushort>(b));
+    uint v = u | (u << 12);
+    uint mag = v & 0x07070707u;
+    uint sign = v & (mag + 0x07070707u) & 0x08080808u;
+    uint q = mag | (sign << 3);
+    // Move the signs and magnitudes into half format, restoring
+    // code order. The half exponent bias contributes a factor of 2^-15.
+    uint2 h = uint2((q & 0x00ff00ffu) << 9, (q & 0xff00ff00u) << 1);
+    return float4(as_type<half4>(h)) * 32768.f;
+}
+
 template <uint ROWS, uint BLOCKS>
 inline void m5_xp_rows(device const uchar* codes, device const uchar* scales, device const float4* xv, device float* y,
                        constant M5Xp& p, uint group, uint lane) {
@@ -217,8 +233,8 @@ inline void m5_xp_rows(device const uchar* codes, device const uchar* scales, de
                     uchar4 b = uchar4(*(device const packed_uchar4*)(C + 16 * c + 4 * i));
                     float4 a0 = ROWS == 4 ? x[2 * i] : xv[8 * c + 2 * i];
                     float4 a1 = ROWS == 4 ? x[2 * i + 1] : xv[8 * c + 2 * i + 1];
-                    s = fma(float4(as_type<half4>(uint2(mxfp4_h[b.x], mxfp4_h[b.y]))), a0, s);
-                    t = fma(float4(as_type<half4>(uint2(mxfp4_h[b.z], mxfp4_h[b.w]))), a1, t);
+                    s = fma(m5_codes(b.xy), a0, s);
+                    t = fma(m5_codes(b.zw), a1, t);
                 }
                 s += t;
                 acc += d * ((s.x + s.y) + (s.z + s.w));
@@ -338,33 +354,33 @@ inline void m5_xpg_matrix(device const uchar* base, device const ulong* tab, dev
     // Extra columns read the last valid pair. Only live columns store.
     uint j = min(fc, it[1] - 1), k = min(fc + 1, it[1] - 1);
     uint2 token(it[2 + 2 * j], it[2 + 2 * k]), slot(it[3 + 2 * j], it[3 + 2 * k]);
-    ulong2 xo = ulong2(token) * p.xrs + ulong2(slot) * p.xs + 8 * (fr % 4);
+    // The two halves of the inner matrix dimension hold the
+    // even and odd float4s of a block, in the order used by
+    // m5_xpg_body. Each lane reads only its own half.
+    ulong2 xo = ulong2(token) * p.xrs + ulong2(slot) * p.xs + 8 * (fr % 4) + 4 * (fr / 4);
     ulong2 yo = ulong2(token) * p.yrs + ulong2(slot) * p.n_out + row;
     ulong tc = tab[2 * e], ts = tab[2 * e + 1], low = 0x7fffffffffffffffUL;
-    device const uchar* C = ((tc >> 63) != 0 ? base1 : base) + (tc & low) + (ulong)row * (p.n_in / 2) + 4 * (fc % 4);
+    device const uchar* C = ((tc >> 63) != 0 ? base1 : base) + (tc & low) + (ulong)row * (p.n_in / 2) + 4 * (fc % 4) + 2 * (fc / 4);
     device const uchar* S = ((ts >> 63) != 0 ? base1 : base) + (ts & low) + (ulong)row * nb;
     float2 acc = 0.f;
     for (uint c = 0; c < nb; c++) {
         uint e8 = S[c];
         float d = e8 < 2 ? as_type<float>(0x00200000u << e8) : as_type<float>((e8 - 1) << 23);
-        uchar4 a = uchar4(*(device const packed_uchar4*)(C + 16 * c));
-        uchar4 b = uchar4(*(device const packed_uchar4*)(C + 16 * c + 4));
-        float2 v[8];
-        for (uint h = 0; h < 2; h++) {
-            float4 xa = fr < 4 ? *(device const float4*)(x + xo.x + 32 * c + 4 * h) : 0.f;
-            float4 xb = fr < 4 ? *(device const float4*)(x + xo.y + 32 * c + 4 * h) : 0.f;
-            for (uint i = 0; i < 2; i++) {
-                float2 u = float2(as_type<half2>(mxfp4_h[a[2 * h + i]]));
-                float2 t = float2(as_type<half2>(mxfp4_h[b[2 * h + i]]));
-                for (uint m = 0; m < 2; m++) {
-                    uint col = 2 * i + m;
-                    float2 w = fc < 4 ? float2(u[m], t[m]) : float2(0.f);
-                    v[4 * h + col] = m5_xpg_sum(w, float2(xa[col], xb[col]));
-                }
-            }
+        uchar2 a = uchar2(*(device const packed_uchar2*)(C + 16 * c));
+        uchar2 b = uchar2(*(device const packed_uchar2*)(C + 16 * c + 4));
+        float4 xa = *(device const float4*)(x + xo.x + 32 * c);
+        float4 xb = *(device const float4*)(x + xo.y + 32 * c);
+        float4 u = float4(as_type<half4>(uint2(mxfp4_h[a.x], mxfp4_h[a.y])));
+        float4 t = float4(as_type<half4>(uint2(mxfp4_h[b.x], mxfp4_h[b.y])));
+        // Reuse the weights for both four-term sums. Zeroing
+        // alternate halves of the input keeps the sums separate.
+        float2 v[4];
+#pragma unroll
+        for (uint m = 0; m < 4; m++) {
+            float2 w = float2(u[m], t[m]), z = float2(xa[m], xb[m]);
+            v[m] = m5_xpg_sum(w, fr < 4 ? z : float2(0.f)) + m5_xpg_sum(w, fr >= 4 ? z : float2(0.f));
         }
-        float2 left = (v[0] + v[4]) + (v[1] + v[5]), right = (v[2] + v[6]) + (v[3] + v[7]);
-        acc += d * (left + right);
+        acc += d * ((v[0] + v[1]) + (v[2] + v[3]));
     }
     if (p.act != 0) {
         float2 g = p.clamp * precise::tanh(max(acc, 0.f) * p.inv);
