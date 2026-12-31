@@ -419,3 +419,28 @@ fewer output columns than inputs.
 A kernel test compares a wide projection with whole tiles against
 three stream-K grids, using operands whose sums are exact. The full
 Glimmer logit comparisons and all three corpus traces still matched.
+
+## Grouped expert lists
+
+One CUDA warp scans expert counts and their tile counts before each
+grouped prompt GEMM. Each thread then writes the tiles of one expert.
+The entry offsets span all experts, and the tile offsets start at zero
+for each piece when sending experts to a card in pieces. The test
+checks the whole tile table, empty pieces, experts with more than one
+tile and the permutation of token slots for up to 1024 experts.
+
+These are median microseconds per grouping kernel in two rounds in
+opposite orders. Each round took five samples of 64 calls. Each token
+had eight slots with uniformly sampled expert IDs.
+
+| Experts | Tokens | Serial offsets | Warp scan |
+|---:|---:|---:|---:|
+| 128 | 160 | 18.45 / 18.46 | 4.20 / 4.18 |
+| 256 | 160 | 34.81 / 34.83 | 6.14 / 6.15 |
+| 256 | 2048 | 51.24 / 51.24 | 20.50 / 20.50 |
+| 1024 | 160 | 120.39 / 120.34 | 10.03 / 10.03 |
+| 1024 | 2048 | 141.39 / 141.38 | 24.60 / 24.60 |
+
+These timings isolate the grouping kernel. Qwen4's 7102 hidden rows,
+chunk-end logits, forced steps and the three prompt traces above
+matched the earlier build.

@@ -3972,7 +3972,7 @@ extern "C" __global__ void dhalf_t(const float* x, unsigned int n, unsigned int 
 extern "C" __global__ void __launch_bounds__(1024) dmoe_group(const float* sel, unsigned int ss, unsigned int t, unsigned int k,
                                                               unsigned int n_exp, unsigned int bm, unsigned int* list,
                                                               unsigned int* tiles, unsigned int per, unsigned int stride) {
-    __shared__ unsigned int cnt[1024], at[1024];
+    __shared__ unsigned int cnt[1025], at[1025];
     unsigned int n = t * k;
     for (unsigned int e = threadIdx.x; e < n_exp; e += blockDim.x) cnt[e] = 0;
     __syncthreads();
@@ -3981,26 +3981,47 @@ extern "C" __global__ void __launch_bounds__(1024) dmoe_group(const float* sel, 
         atomicAdd(&cnt[min(e, n_exp - 1)], 1u);
     }
     __syncthreads();
-    if (threadIdx.x == 0) {
-        unsigned int o = 0, nt = 0, p = 0;
-        unsigned int* tp = tiles;
-        for (unsigned int e = 0; e < n_exp; e++) {
-            if (e / per != p) {
-                tp[0] = nt;
-                p = e / per;
-                tp = tiles + (size_t)p * stride;
-                nt = 0;
+    // One warp scans the counts of entries and tiles per expert.
+    // at[e] and cnt[e] become the first entry and tile of expert e,
+    // with sentinels at n_exp for the last expert and piece.
+    if (threadIdx.x < 32) {
+        unsigned int lane = threadIdx.x, entries = 0, nt = 0;
+        for (unsigned int base = 0; base < n_exp; base += 32) {
+            unsigned int e = base + lane;
+            unsigned int count = e < n_exp ? cnt[e] : 0;
+            unsigned int blocks = (count + bm - 1) / bm;
+            unsigned int x = count, y = blocks;
+#pragma unroll
+            for (unsigned int d = 1; d < 32; d *= 2) {
+                unsigned int a = __shfl_up_sync(0xffffffffu, x, d);
+                unsigned int b = __shfl_up_sync(0xffffffffu, y, d);
+                if (lane >= d) x += a, y += b;
             }
-            at[e] = o;
-            for (unsigned int b = 0; b < cnt[e]; b += bm) {
-                tp[1 + 3 * nt] = e;
-                tp[2 + 3 * nt] = o + b;
-                tp[3 + 3 * nt] = min(bm, cnt[e] - b);
-                nt++;
+            if (e < n_exp) {
+                at[e] = entries + x - count;
+                cnt[e] = nt + y - blocks;
             }
-            o += cnt[e];
+            entries += __shfl_sync(0xffffffffu, x, 31);
+            nt += __shfl_sync(0xffffffffu, y, 31);
         }
-        tp[0] = nt;
+        if (lane == 0) {
+            at[n_exp] = entries;
+            cnt[n_exp] = nt;
+        }
+    }
+    __syncthreads();
+    // One thread per expert. Tile indices are local to each piece.
+    if (threadIdx.x < n_exp) {
+        unsigned int e = threadIdx.x, p = e / per, first = p * per;
+        unsigned int* tp = tiles + (size_t)p * stride;
+        if (e == first) tp[0] = cnt[min(first + per, n_exp)] - cnt[first];
+        unsigned int i = cnt[e] - cnt[first];
+        for (unsigned int b = at[e]; b < at[e + 1]; b += bm) {
+            tp[1 + 3 * i] = e;
+            tp[2 + 3 * i] = b;
+            tp[3 + 3 * i] = min(bm, at[e + 1] - b);
+            i++;
+        }
     }
     __syncthreads();
     for (unsigned int i = threadIdx.x; i < n; i += blockDim.x) {

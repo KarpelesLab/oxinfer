@@ -443,6 +443,59 @@ fn gb10_tiled_expert_pairs_match_rows() {
     }
 }
 
+/// The entries of each expert may arrive in any order, but the
+/// list must be a permutation grouped by expert and the tiles must
+/// cover each entry exactly once, including empty card pieces.
+#[test]
+fn grouped_expert_tiles_cover_rows_and_pieces() {
+    let Some(be) = super::tests::backend() else { return };
+    let group = be.func("dmoe_group").unwrap();
+    for (ne, per, t, k) in [(1u32, 1u32, 70u32, 1u32), (33, 8, 157, 4), (256, 256, 161, 8), (1024, 87, 257, 8)] {
+        let n = t * k;
+        let ss = 2 * k + 1;
+        let mut ids = vec![0u32; (ss * t) as usize];
+        let mut counts = vec![0u32; ne as usize];
+        for i in 0..n {
+            let e = if i % k == 0 { 0 } else { ne - 1 - i % (ne / 2) };
+            ids[(i / k * ss + i % k) as usize] = e;
+            counts[e as usize] += 1;
+        }
+        let stride = 1 + 3 * (ne + n.div_ceil(MOE_BM));
+        let mut expected = vec![u32::MAX; (stride * ne.div_ceil(per)) as usize];
+        let mut off = 0;
+        for (j, (piece, out)) in counts.chunks(per as usize).zip(expected.chunks_mut(stride as usize)).enumerate() {
+            let mut nt = 0;
+            for (e, &count) in piece.iter().enumerate() {
+                for b in (0..count).step_by(MOE_BM as usize) {
+                    let p = 1 + 3 * nt;
+                    out[p..p + 3].copy_from_slice(&[j as u32 * per + e as u32, off + b, MOE_BM.min(count - b)]);
+                    nt += 1;
+                }
+                off += count;
+            }
+            out[0] = nt as u32;
+        }
+        let mut out = vec![f32::from_bits(u32::MAX); n as usize + expected.len()];
+        let sel = be.upload_bytes(ids.as_ptr().cast(), 4 * ids.len()).unwrap();
+        let list = be.upload_bytes(out.as_ptr().cast(), 4 * out.len()).unwrap();
+        let tiles = list + 4 * n as u64;
+        assert!(be.launch(group, (1, 1), 1024, &mut args![sel, ss, t, k, ne, MOE_BM, list, tiles, per, stride]));
+        assert!(be.dtoh(&mut out, list));
+        let mut got: Vec<_> = out.into_iter().map(f32::to_bits).collect();
+        assert_eq!(got.split_off(n as usize), expected);
+        let grouped = got.iter().map(|i| ids[(i / k * ss + i % k) as usize]);
+        let reference = counts
+            .iter()
+            .enumerate()
+            .flat_map(|(e, &n)| std::iter::repeat_n(e as u32, n as usize));
+        assert!(grouped.eq(reference));
+        got.sort_unstable();
+        assert!(got.into_iter().eq(0..n));
+        super::mem_free(&be.cu, sel);
+        super::mem_free(&be.cu, list);
+    }
+}
+
 /// A final half warp, padded rows, E2M1 ties, signed zeros, NaNs,
 /// tiny and saturated blocks. Compare the quantized values to the
 /// CPU and the half rows and overflow report to a separate dhalf_t.
