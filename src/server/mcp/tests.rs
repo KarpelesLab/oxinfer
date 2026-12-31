@@ -161,14 +161,63 @@ fn permissions_and_inference_follow_the_api() {
     };
     let admin = tools("boot");
     let restricted = tools(user);
-    for name in ["oxinfer_chat", "oxinfer_generate_image", "oxinfer_transcribe", "oxinfer_models"] {
+    for name in [
+        "oxinfer_chat",
+        "oxinfer_generate_image",
+        "oxinfer_transcribe",
+        "oxinfer_models",
+        "oxinfer_catalog",
+    ] {
         assert!(restricted.contains(name));
     }
-    for name in ["oxinfer_model_load", "oxinfer_download_start", "oxinfer_catalog"] {
+    for name in ["oxinfer_model_load", "oxinfer_download_start"] {
         assert!(admin.contains(name) && !restricted.contains(name));
         assert_eq!(rpc(&api, "tools/call", json!({"name":name}), user)["error"]["code"], -32602);
     }
     let call = |name: &str, args: Value| rpc(&api, "tools/call", json!({"name":name,"arguments":args}), user)["result"].clone();
+    let cat = call(
+        "oxinfer_catalog",
+        json!({"family":"Qwen4-35B-A3B","query":"obliteratus","moe":true,
+        "capabilities":["text","tools"],"servable":true,"max_download_gb":48}),
+    );
+    let data = &cat["structuredContent"];
+    assert_eq!(data["total"], 1, "{cat}");
+    let row = &data["models"][0];
+    assert_eq!(row["model"], "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED:Q4_K_M");
+    for key in ["cached", "variants", "cache_bytes", "disk_short_gb", "fits", "repository_bytes"] {
+        assert!(row.get(key).is_none(), "{key}");
+    }
+    let public = call("oxinfer_system", json!({}));
+    assert_eq!(public["structuredContent"]["catalog"], true);
+    assert_eq!(public["structuredContent"]["catalog_hardware"], false);
+    for args in [
+        json!({"fits":true}),
+        json!({"cached":false}),
+        json!({"runs_on":"cpu"}),
+        json!({"capabilities":["typo"]}),
+    ] {
+        assert_eq!(call("oxinfer_catalog", args)["isError"], true);
+    }
+    let mut cat_req = ApiRequest::new("GET", "/v1/catalog", None, vec![]);
+    cat_req.query = "family=Qwen4-35B-A3B&query=obliteratus&capabilities=text%2Ctools&servable=true&moe=true&max_download_gb=48".into();
+    send(&api, &cat_req, 401);
+    cat_req.authorization = Some(format!("Bearer {user}"));
+    assert_eq!(send(&api, &cat_req, 200), *data);
+    for q in [
+        "cached=true",
+        "fits=true",
+        "limit=-1",
+        "moe=yes",
+        "model=a&model=b",
+        "capabilities=text,unknown",
+        "unknown=true",
+    ] {
+        cat_req.query = q.into();
+        send(&api, &cat_req, 400);
+    }
+    cat_req.authorization = Some("Bearer boot".into());
+    cat_req.query = "query=obliteratus&cached=false&limit=1".into();
+    assert!(send(&api, &cat_req, 200)["models"][0]["variants"].is_array());
     let models = call("oxinfer_models", json!({"model":"m"}));
     assert_eq!(models["structuredContent"]["models"][0]["id"], "m", "{models}");
     assert!(!models.to_string().contains(&path.display().to_string()));

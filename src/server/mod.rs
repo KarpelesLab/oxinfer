@@ -1610,6 +1610,9 @@ impl Api {
             )
             .code("request_too_large"));
         }
+        if path == "/v1/catalog" {
+            return mcp::catalog_http(self, req, access);
+        }
         if path == "/v1/mcp" {
             return mcp::route(self, req, access);
         }

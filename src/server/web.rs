@@ -1139,6 +1139,26 @@ fn status(api: &Api, w: &WebState) -> Value {
     })
 }
 
+/// The public part of a catalog record. No hardware or registry lookup.
+pub(super) fn catalog_kind(m: &crate::advisor::Model) -> Option<&'static str> {
+    use crate::advisor::{Cap, Kind};
+    if m.repo == crate::longcat_avatar::AVATAR_REPO || crate::magi2::is_repo(m.repo) {
+        return None;
+    }
+    Some(match m.kind {
+        Kind::Chat if m.can(Cap::Rerank) => "rerank",
+        Kind::Chat => "chat",
+        Kind::Embedding => "embedding",
+        Kind::Image => "image",
+        Kind::Speech => "transcription",
+        Kind::Tts => "speech",
+        Kind::Video => "video",
+        Kind::Audio => "isolation",
+        Kind::Depth => "depth",
+        Kind::Ocr => "ocr",
+    })
+}
+
 pub(super) fn catalog(api: &Arc<Api>, w: &WebState) -> Value {
     let cache_dir = api.models.cache_dir();
     let mut hw = crate::advisor::Hardware::from_platform(w.platform(), crate::platform::DevicePref::Auto, cache_dir);
@@ -1173,22 +1193,9 @@ pub(super) fn catalog(api: &Arc<Api>, w: &WebState) -> Value {
             });
             m["cached"] = json!(cached);
             m["cache_bytes"] = json!(e.map(|e| e.bytes));
-            // These video models have no server route.
-            let served = row.model.repo != crate::longcat_avatar::AVATAR_REPO && !crate::magi2::is_repo(row.model.repo);
-            m["servable"] = json!(served);
-            m["server_kind"] = json!(match row.model.kind {
-                _ if !served => None,
-                crate::advisor::Kind::Chat if row.model.can(crate::advisor::Cap::Rerank) => Some("rerank"),
-                crate::advisor::Kind::Chat => Some("chat"),
-                crate::advisor::Kind::Embedding => Some("embedding"),
-                crate::advisor::Kind::Image => Some("image"),
-                crate::advisor::Kind::Speech => Some("transcription"),
-                crate::advisor::Kind::Tts => Some("speech"),
-                crate::advisor::Kind::Video => Some("video"),
-                crate::advisor::Kind::Audio => Some("isolation"),
-                crate::advisor::Kind::Depth => Some("depth"),
-                crate::advisor::Kind::Ocr => Some("ocr"),
-            });
+            let kind = catalog_kind(row.model);
+            m["servable"] = json!(kind.is_some());
+            m["server_kind"] = json!(kind);
         }
     }
     v["calibrated"] = json!(rates.is_some());

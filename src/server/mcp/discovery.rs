@@ -40,22 +40,25 @@ pub(super) fn tools(ctx: &Context<'_>) -> Vec<Value> {
             true,
         ),
     ];
-    if !ctx.user {
-        let mut catalog = page;
-        catalog["capability"] = json!({"enum":advisor::Cap::ALL.map(advisor::Cap::as_str)});
-        catalog["max_download_gb"] = json!({"type":"number","minimum":0});
-        if ctx.admin {
-            catalog["cached"] = cached;
-            catalog["runs_on"] = json!({"enum":["gpu","cpu","memory","streamed","over-budget","catalog-only"]});
-            catalog["fits"] =
-                json!({"type":"boolean","description":"At least one variant fits in memory on this machine, per the advisor."});
-        }
-        out.push(tool(
-            "oxinfer_catalog",
-            "Browse all curated models, including ones unavailable here. Administrators see local cache status, storage and estimated execution options per variant. Check oxinfer_models for actual inference IDs.",
-            catalog, &[], true,
-        ));
+    let mut catalog = page;
+    catalog["capability"] = json!({"enum":advisor::Cap::ALL.map(advisor::Cap::as_str)});
+    catalog["capabilities"] = json!({"type":"array","minItems":1,"items":{"type":"string","enum":advisor::Cap::ALL.map(advisor::Cap::as_str)},"description":"Require every listed capability on a single checkpoint."});
+    catalog["family"] =
+        json!({"type":"string","description":"Exact family ID or name, ignoring case. Compare alternate formats of one model."});
+    catalog["moe"] = flag.clone();
+    catalog["servable"] =
+        json!({"type":"boolean","description":"The server implements this model type. Does not imply local availability."});
+    catalog["max_download_gb"] = json!({"type":"number","minimum":0});
+    if ctx.admin {
+        catalog["cached"] = cached;
+        catalog["runs_on"] = json!({"enum":["gpu","cpu","memory","streamed","over-budget","catalog-only"]});
+        catalog["fits"] = json!({"type":"boolean","description":"At least one variant fits in memory on this machine, per the advisor."});
     }
+    out.push(tool(
+        "oxinfer_catalog",
+        "Search curated model descriptions, including checkpoints unavailable here. Combine filters to narrow results. Only administrators see cache, disk and execution estimates. Use oxinfer_models for inference IDs.",
+        catalog, &[], true,
+    ));
     out
 }
 
@@ -63,7 +66,7 @@ pub(super) fn call(ctx: &Context<'_>, name: &str, args: &Value) -> Option<Value>
     let result = match name {
         "oxinfer_models" => models(ctx, args),
         "oxinfer_system" => system(ctx),
-        "oxinfer_catalog" if !ctx.user => catalog(ctx, args),
+        "oxinfer_catalog" => catalog(ctx, args),
         _ => return None,
     };
     Some(match result {
@@ -91,7 +94,7 @@ fn matches(args: &Value, key: &str, actual: &Value) -> bool {
 }
 
 // Apply filters before paging. Both the offset and the page end may exceed the length.
-fn page(args: &Value, rows: impl Iterator<Item = Value>) -> Result {
+fn page<'a>(args: &Value, rows: impl Iterator<Item = &'a Value>) -> Result {
     let offset = args
         .get("offset")
         .map_or(Some(0), Value::as_u64)
@@ -115,14 +118,14 @@ fn page(args: &Value, rows: impl Iterator<Item = Value>) -> Result {
             && !["id", "model", "family_name", "kind", "server_kind", "packaging", "note"]
                 .iter()
                 .any(|k| row[*k].as_str().is_some_and(|s| s.to_lowercase().contains(&query)))
-            && !array(&row, "capabilities")
+            && !array(row, "capabilities")
                 .iter()
                 .any(|v| v.as_str().is_some_and(|s| s.to_lowercase().contains(&query)))
         {
             continue;
         }
         if total >= offset && (models.len() as u64) < limit {
-            models.push(row);
+            models.push(row.clone());
         }
         total += 1;
     }
@@ -278,7 +281,7 @@ fn models(ctx: &Context<'_>, args: &Value) -> Result {
     }
     let mut data = page(
         args,
-        rows.into_values().filter(|row| {
+        rows.values().filter(|row| {
             ["loaded", "downloaded", "cached", "usable"]
                 .iter()
                 .all(|k| matches(args, k, &row[*k]))
@@ -311,7 +314,8 @@ fn system(ctx: &Context<'_>) -> Result {
         "version": env!("CARGO_PKG_VERSION"),
         "role":role,
         "admin":ctx.admin,
-        "catalog":!ctx.user,
+        "catalog":true,
+        "catalog_hardware":ctx.admin,
         "downloaded_only":ctx.user,
         "response_storage":crate::server::openai::responses::store::available(ctx.api,ctx.req),
         "inference":"Use IDs from oxinfer_models. The kind determines which inference tool to call."
@@ -346,20 +350,25 @@ fn system(ctx: &Context<'_>) -> Result {
     Ok(data)
 }
 
-// For an open, unprivileged listener the curated descriptions are public, but nothing
-// (including filter counts) should indicate which models are cached or fit this machine.
-fn public_catalog() -> Vec<Value> {
-    advisor::CATALOG
-        .iter()
-        .map(|m| {
-            json!({
-                "model":m.repo,"family_name":advisor::family_name(m),"kind":m.kind.as_str(),
-                "packaging":advisor::packaging(m),"params_b":m.params_b,"moe":m.moe,
-                "capabilities":m.caps.iter().map(|c|c.as_str()).collect::<Vec<_>>(),
-                "note":m.note,"download_gb":m.download_gb
+// Public descriptions must not leak host state, even through filter
+// counts. Build them once from static metadata, never the live catalog.
+fn public_catalog() -> &'static [Value] {
+    static ROWS: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
+    ROWS.get_or_init(|| {
+        advisor::CATALOG
+            .iter()
+            .map(|m| {
+                let kind = web::catalog_kind(m);
+                json!({
+                    "model":m.repo,"family":advisor::family_id(m),"family_name":advisor::family_name(m),"kind":m.kind.as_str(),
+                    "server_kind":kind,"servable":kind.is_some(),"derivative":advisor::derivative(m),
+                    "packaging":advisor::packaging(m),"params_b":m.params_b,"moe":m.moe,
+                    "capabilities":m.caps.iter().map(|c|c.as_str()).collect::<Vec<_>>(),
+                    "note":m.note,"download_gb":m.download_gb
+                })
             })
-        })
-        .collect()
+            .collect()
+    })
 }
 
 fn fits(variant: &Value) -> bool {
@@ -389,8 +398,13 @@ fn normalize(model: &mut Value, free: Option<f64>) {
     model["fits"] = json!(array(model, "variants").iter().any(fits));
 }
 
-fn catalog(ctx: &Context<'_>, args: &Value) -> Result {
+pub(super) fn catalog(ctx: &Context<'_>, args: &Value) -> Result {
+    let caps = array(args, "capabilities");
+    if caps.iter().any(|c| !advisor::Cap::ALL.iter().any(|cap| c == cap.as_str())) {
+        return Err("Unknown capability in capabilities.");
+    }
     let mut info = json!({"scope":"Curated catalog. A listing does not imply the model is downloaded, configured or running."});
+    let live;
     let rows = if ctx.admin {
         let mut catalog = with_platform(ctx, |w| web::catalog(ctx.api, w));
         let free = catalog["hardware"]["disk_free_gb"].as_f64();
@@ -401,14 +415,23 @@ fn catalog(ctx: &Context<'_>, args: &Value) -> Result {
         for model in &mut rows {
             normalize(model, free);
         }
-        rows
+        live = rows;
+        &live[..]
     } else {
         public_catalog()
     };
     let mut data = page(
         args,
-        rows.into_iter().filter(|row| {
+        rows.iter().filter(|row| {
             matches(args, "cached", &row["cached"])
+                && matches(args, "moe", &row["moe"])
+                && matches(args, "servable", &row["servable"])
+                && args["family"].as_str().is_none_or(|want| {
+                    ["family", "family_name"]
+                        .iter()
+                        .any(|key| row[*key].as_str().is_some_and(|f| f.eq_ignore_ascii_case(want)))
+                })
+                && caps.iter().all(|cap| array(row, "capabilities").contains(cap))
                 && args.get("capability").is_none_or(|cap| array(row, "capabilities").contains(cap))
                 && args["max_download_gb"]
                     .as_f64()
@@ -475,17 +498,17 @@ mod tests {
             json!({"id":"C","kind":"image","capabilities":["example"]}),
         ];
         let query = json!({"query":"EXAMPLE","kind":"image","limit":1});
-        let first = page(&query, rows.clone().into_iter()).unwrap();
+        let first = page(&query, rows.iter()).unwrap();
         assert_eq!(first["total"], 2);
         assert_eq!(first["models"][0]["id"], "B");
         assert_eq!(first["next_offset"], 1);
         let mut args = query;
         args["offset"] = first["next_offset"].clone();
-        let last = page(&args, rows.clone().into_iter()).unwrap();
+        let last = page(&args, rows.iter()).unwrap();
         assert_eq!(last["models"][0]["id"], "C");
         assert!(last["next_offset"].is_null());
         args["offset"] = json!(u64::MAX);
-        assert_eq!(page(&args, rows.into_iter()).unwrap()["models"], json!([]));
+        assert_eq!(page(&args, rows.iter()).unwrap()["models"], json!([]));
         assert!(page(&json!({"limit":0}), std::iter::empty()).is_err());
     }
 
@@ -528,7 +551,7 @@ mod tests {
         assert!(result["models"][0].get("cached").is_none());
         assert!(result["catalog"].get("disk_free_gb").is_none());
         ctx.user = true;
-        assert!(call(&ctx, "oxinfer_catalog", &args).is_none());
-        assert!(!tools(&ctx).iter().any(|t| t["name"] == "oxinfer_catalog"));
+        assert_eq!(catalog(&ctx, &args).unwrap(), result);
+        assert!(tools(&ctx).iter().any(|t| t["name"] == "oxinfer_catalog"));
     }
 }

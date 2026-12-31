@@ -108,7 +108,7 @@ and `downloaded_only`. The server checks access on every request.
 
 | Access | What the agent sees |
 |---|---|
-| User key | Inference on models already downloaded where the request can run. The model and member lists use the same restrictions as `/v1/models` and `/v1/cluster/models`. No profiles, hardware details, catalog or management tools. |
+| User key | Inference on models already downloaded where the request can run. The model and member lists use the same restrictions as `/v1/models` and `/v1/cluster/models`. Static catalog descriptions. No profiles, hardware details, cache inventory beyond available models or management tools. |
 | Administrator | Full discovery, inference and model management. `oxinfer_system` includes the local machine, memory budget, disk space, accelerators and cluster member resources. |
 | Anonymous, when enabled | Publicly served models and inference, plus static catalog descriptions. Hardware, cache state and management tools are hidden. |
 
@@ -127,9 +127,26 @@ users can also filter by `usable`, `downloaded` and `cached`.
   local chat models, administrators can check `local.capabilities` after a
   load for vision, thinking, tools and context length.
 
-Use **`oxinfer_catalog`** to search curated checkpoints by `model`, `query`,
-`kind`, `capability` or `max_download_gb`. Administrators also have `cached`,
-`fits` and `runs_on` filters. For example, the following arguments find
+Use **`oxinfer_catalog`** with any valid API key to search curated checkpoints.
+Combine `model`, `query`, `kind`, `family`, `moe`, `servable`, `capability` and
+`max_download_gb`. Use `capabilities` to require several features on the same
+checkpoint. The following example finds Qwen4 variants with both tool calling
+and image input.
+
+```json
+{"family":"Qwen4-35B-A3B","capabilities":["tools","image-input"],"servable":true}
+```
+
+For the same results over HTTP, use
+`GET /v1/catalog?family=Qwen4-35B-A3B&capabilities=tools,image-input&servable=true`.
+Use `true` or `false` for boolean filters. Family IDs and names ignore case.
+`servable` means the server has a route for that model type. Check
+`oxinfer_models` for availability.
+
+`oxinfer_system.catalog_hardware` reports whether hardware estimates are
+available. Only administrators see cache state, disk space, memory budget
+and execution estimates in this catalog. Only they can filter by `cached`,
+`fits` and `runs_on`. For example, the following arguments find
 checkpoints with image input and an estimated GPU variant.
 
 ```json

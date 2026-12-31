@@ -988,6 +988,8 @@ fn handle(api: &Arc<Api>, tls: &Tls, req: &Request) -> Response {
                 if full.status == 401 {
                     resp = resp.header("WWW-Authenticate", "Bearer");
                 }
+            } else if matches!(r.path.trim_end_matches('/'), "/catalog" | "/v1/catalog") {
+                resp = resp.header("Cache-Control", "private, no-store");
             } else if api.options().web && !req.path().starts_with("/v1/") && !req.path().starts_with("/api/") {
                 // The GUI's files: those under assets/ have their hash in their name.
                 let cc = if req.path().starts_with("/assets/") {

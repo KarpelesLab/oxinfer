@@ -14,7 +14,7 @@ const MODERN: &str = "2026-07-28";
 const LEGACY: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
 const VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 const GUIDE: &str = "oxinfer://guide";
-const INSTRUCTIONS: &str = "Start with oxinfer_system and oxinfer_models. Use the exact served model id, including an alias, for inference. Check availability, node and capabilities before choosing a model. Prefer a suitable loaded model, then one already downloaded. If offered, use oxinfer_catalog to compare variants and check disk, RAM, accelerator fit and download size separately. Ask before downloading weights or changing another workload. Read oxinfer://guide for workflows.";
+const INSTRUCTIONS: &str = "Start with oxinfer_system and oxinfer_models. Use the exact served model id, including an alias, for inference. Check availability, node and capabilities before choosing a model. Prefer a suitable loaded model, then one already downloaded. Use oxinfer_catalog to compare checkpoints. Administrators can also check disk, RAM, accelerator fit and download size separately. Ask before downloading weights or changing another workload. Read oxinfer://guide for workflows.";
 
 struct Context<'a> {
     api: &'a Arc<Api>,
@@ -92,7 +92,7 @@ impl Context<'_> {
         if self.admin {
             text.push_str("\n4. When nothing served fits, search oxinfer_catalog by task and inspect the exact variant, capabilities and notes. Compare disk free with missing download bytes, and memory with resident weights plus working buffers and KV cache. A GGUF quant suffix selects a file. A load-time quant can reduce RAM without shrinking the download. Use oxinfer_model_place and oxinfer_download_plan before starting work. With permission use oxinfer_download_start, check oxinfer_download_status, then oxinfer_model_load. Recheck oxinfer_models for the served id. Unloading frees memory and leaves files cached.");
         } else {
-            text.push_str("\nModel management requires administrator access. If a required model is unavailable, ask the server operator to make it available.");
+            text.push_str("\nUse oxinfer_catalog for static model descriptions. Only oxinfer_models lists available IDs. Ask the server operator about unavailable models.");
         }
         text
     }
@@ -196,6 +196,47 @@ fn header_matches(req: &ApiRequest, method: &str, params: &Value) -> bool {
     params[key].as_str().is_some_and(|s| s.as_bytes() == name)
 }
 
+fn context<'a>(api: &'a Arc<Api>, req: &'a ApiRequest, access: Access) -> Context<'a> {
+    Context {
+        api,
+        req,
+        admin: access == Access::Admin && api.admin_for(req) && req.cluster.is_none() && req.forwarded.is_none(),
+        user: access == Access::User,
+    }
+}
+
+/// GET /v1/catalog uses the same role-specific filters and projection as MCP.
+/// Reject unknown or repeated filters to avoid silently broadening a search.
+pub(super) fn catalog_http(api: &Arc<Api>, req: &ApiRequest, access: Access) -> ApiResult<Output> {
+    if !req.method.eq_ignore_ascii_case("GET") {
+        return Err(ApiError::new(405, "use GET for the model catalog"));
+    }
+    api.manage(req, false)?;
+    let ctx = context(api, req, access);
+    let tool = ctx.tools().iter().find(|t| t["name"] == "oxinfer_catalog").expect("catalog tool");
+    let schema = &tool["inputSchema"];
+    let mut args = json!({});
+    for item in req.query.split('&').filter(|item| !item.is_empty()) {
+        let (name, value) = item.split_once('=').unwrap_or((item, ""));
+        let name = super::percent_decode(name);
+        let v = super::percent_decode(value);
+        if args.get(&name).is_some() {
+            return Err(ApiError::bad(format!("repeated filter {name}")));
+        }
+        let ty = &schema["properties"][&name]["type"];
+        args[&name] = match ty.as_str() {
+            Some("number" | "integer" | "boolean") => {
+                serde_json::from_str(&v).map_err(|_| ApiError::bad(format!("invalid filter {name}")))?
+            }
+            Some("array") => json!(v.split(',').map(str::trim).collect::<Vec<_>>()),
+            _ => Value::String(v),
+        };
+    }
+    validate(schema, &args).map_err(ApiError::bad)?;
+    let data = discovery::catalog(&ctx, &args).map_err(ApiError::bad)?;
+    Ok(output(200, data))
+}
+
 pub(super) fn route(api: &Arc<Api>, req: &ApiRequest, access: Access) -> ApiResult<Output> {
     api.manage(req, false)?;
     if let Some(origin) = req.origin.as_deref() {
@@ -266,12 +307,7 @@ pub(super) fn route(api: &Arc<Api>, req: &ApiRequest, access: Access) -> ApiResu
     if current && !p["_meta"]["io.modelcontextprotocol/clientCapabilities"].is_object() {
         return Ok(error(400, id, -32602, "Missing client capabilities in request metadata"));
     }
-    let ctx = Context {
-        api,
-        req,
-        admin: access == Access::Admin && api.admin_for(req) && req.cluster.is_none() && req.forwarded.is_none(),
-        user: access == Access::User,
-    };
+    let ctx = context(api, req, access);
     let info = json!({"name":"oxinfer","version":env!("CARGO_PKG_VERSION")});
     let capabilities = json!({"tools":{},"resources":{}});
     let mut result = match method {
