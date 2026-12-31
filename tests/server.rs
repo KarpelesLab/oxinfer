@@ -323,6 +323,7 @@ fn web_gui_and_management_api() {
     // Only native families get a recommendation.
     assert_eq!(picks.remove("neutrino-2"), Some(0));
     assert_eq!(picks.remove("joi-c1-avatar"), Some(0));
+    assert_eq!(picks.remove("groovamusic"), Some(0));
     assert!(picks.values().all(|&n| n == 1), "{picks:?}");
     // The status lists them too: the CPU first, then the GPUs (or a line saying there is none).
     let (st, body) = request_with(a, "GET", "/api/web/status", &local, "");
