@@ -788,7 +788,14 @@ fn gb10_tiled_expert_pairs_match_rows() {
 fn grouped_expert_tiles_cover_rows_and_pieces() {
     let Some(be) = super::tests::backend() else { return };
     let group = be.func("dmoe_group").unwrap();
-    for (ne, per, t, k) in [(1u32, 1u32, 70u32, 1u32), (33, 8, 157, 4), (256, 256, 161, 8), (1024, 87, 257, 8)] {
+    for (ne, per, t, k, bm) in [
+        (1u32, 1u32, 70u32, 1u32, MOE_BM),
+        (33, 8, 157, 4, MOE_BM),
+        (256, 256, 161, 8, MOE_BM),
+        (1024, 87, 257, 8, MOE_BM),
+        (160, 160, 2048, 16, 128),
+        (160, 37, 1535, 16, 128),
+    ] {
         let n = t * k;
         let ss = 2 * k + 1;
         let mut ids = vec![0u32; (ss * t) as usize];
@@ -804,9 +811,9 @@ fn grouped_expert_tiles_cover_rows_and_pieces() {
         for (j, (piece, out)) in counts.chunks(per as usize).zip(expected.chunks_mut(stride as usize)).enumerate() {
             let mut nt = 0;
             for (e, &count) in piece.iter().enumerate() {
-                for b in (0..count).step_by(MOE_BM as usize) {
+                for b in (0..count).step_by(bm as usize) {
                     let p = 1 + 3 * nt;
-                    out[p..p + 3].copy_from_slice(&[j as u32 * per + e as u32, off + b, MOE_BM.min(count - b)]);
+                    out[p..p + 3].copy_from_slice(&[j as u32 * per + e as u32, off + b, bm.min(count - b)]);
                     nt += 1;
                 }
                 off += count;
@@ -817,7 +824,7 @@ fn grouped_expert_tiles_cover_rows_and_pieces() {
         let sel = be.upload_bytes(ids.as_ptr().cast(), 4 * ids.len()).unwrap();
         let list = be.upload_bytes(out.as_ptr().cast(), 4 * out.len()).unwrap();
         let tiles = list + 4 * n as u64;
-        assert!(be.launch(group, (1, 1), 1024, &mut args![sel, ss, t, k, ne, MOE_BM, list, tiles, per, stride]));
+        assert!(be.launch(group, (1, 1), 1024, &mut args![sel, ss, t, k, ne, bm, list, tiles, per, stride]));
         assert!(be.dtoh(&mut out, list));
         let mut got: Vec<_> = out.into_iter().map(f32::to_bits).collect();
         assert_eq!(got.split_off(n as usize), expected);
@@ -1377,6 +1384,8 @@ enum COp {
         /// Prefill plans: the grouped GEMMs (`gemmhx_K`) of the gate / up format and of the down
         /// one (null: none, the steps take `gpair`), over `n_exp` experts.
         gx: (F, F),
+        /// The 128-row tile for both projections of native BF16 experts on GB10.
+        gx2: F,
         /// The same on int8 (`gemmqx_K`, with the plan's int8 GEMM: x and the activations
         /// rounded by `dq8`), or null.
         gq: (F, F),
@@ -2605,6 +2614,7 @@ fn gx_copy(op: &COp) -> Option<COp> {
         dq8,
         lora: None,
         gx,
+        gx2,
         gq,
         gi,
         dq8t,
@@ -2638,6 +2648,7 @@ fn gx_copy(op: &COp) -> Option<COp> {
         dq8,
         lora: None,
         gx,
+        gx2,
         gq,
         gi,
         dq8t,
@@ -6176,6 +6187,11 @@ impl CudaBackend {
                                 dq8: std::ptr::null_mut(),
                                 lora: None,
                                 gx: (kb.gemmhx, kb.gemmhx),
+                                gx2: if self.integrated && self.sm == (12, 1) && (ex.h, ex.inter) == (2048, 512) {
+                                    kb.gemmhx2
+                                } else {
+                                    std::ptr::null_mut()
+                                },
                                 gq: (std::ptr::null_mut(), std::ptr::null_mut()),
                                 gi: (std::ptr::null_mut(), std::ptr::null_mut()),
                                 dq8t: std::ptr::null_mut(),
@@ -6277,6 +6293,7 @@ impl CudaBackend {
                                 dq8: std::ptr::null_mut(),
                                 lora: None,
                                 gx: (kgk.gemmhx, kdk.gemmhx),
+                                gx2: std::ptr::null_mut(),
                                 gq: (std::ptr::null_mut(), std::ptr::null_mut()),
                                 gi: (std::ptr::null_mut(), std::ptr::null_mut()),
                                 dq8t: std::ptr::null_mut(),
@@ -6392,6 +6409,7 @@ impl CudaBackend {
                                 // (With planes only beside the int8 GEMMs below, which take the
                                 // planes: on its own the f16 GEMM is one plane's rounding, and
                                 // a format without `gemmqx_K` keeps its experts token by token.)
+                                gx2: std::ptr::null_mut(),
                                 gx: if fast_gemm
                                     && pf
                                     && !kgk.gemmhx.is_null()
@@ -8235,6 +8253,7 @@ impl CudaPlan<'_> {
             gelu,
             add,
             gx: (gxg, gxd),
+            gx2,
             gq: (gqg, gqd),
             gi: (gig, gid),
             dq8t,
@@ -8278,7 +8297,15 @@ impl CudaPlan<'_> {
         let (tt, flag, xh) = (t as u32, pf.flag, pf.xh);
         let (sa, ss, xa, xs, ya, ys) = (sel.a, st(sel), x.a, st(x), y.a, st(y));
         let (list, tiles, raw, acth, d) = (m.list, m.tiles, m.proj, xh, m.proj);
-        let (bm, one) = (MOE_BM, 1u32);
+        // With enough tokens per expert, larger groups cut the number of
+        // passes over the BF16 weights. A partial tile still reads the
+        // whole matrix. Keep the 64-row tile on shorter steps.
+        let (bm, gxg, gxd) = if !gx2.is_null() && tt * k >= 96 * n_exp {
+            (128u32, gx2, gx2)
+        } else {
+            (MOE_BM, gxg, gxd)
+        };
+        let one = 1u32;
         // A piece of the op (a card plan's, [`Piece`]): the tiles of its experts, and its part of
         // the launches (the grouping and x's rows at the first gate / up piece, the activation
         // at the first down piece, the combination at the last).
@@ -8290,7 +8317,7 @@ impl CudaPlan<'_> {
         let last_dn = pc.is_none_or(|c| c.down && c.p + 1 == c.np);
         let opi = pc.map_or(self.cur_op.get(), |c| c.base);
         // The most tiles: an expert's entries end a partial tile at most once.
-        let maxt = (tt * k).div_ceil(MOE_BM) + n_exp;
+        let maxt = (tt * k).div_ceil(bm) + n_exp;
         self.xh_last.set(Default::default());
         let gu = |tab: u64, y: u64, n_out: u32| {
             let p = super::GemmH {

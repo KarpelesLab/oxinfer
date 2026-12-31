@@ -1018,6 +1018,15 @@ timed steps with eight sessions, aggregate throughput rose from
 75.9 / 74.7 to 95.0 / 95.9 tokens/s. Four sessions went from
 64.8 / 63.3 to 73.2 / 70.7 tokens/s.
 
+For longer prompts, native BF16 experts of this shape use the existing
+128-row grouped GEMM when the number of assignments per expert averages
+at least 96. The 64-row tile still handles shorter steps. On MiniCPM5
+this changes the tile at 960 prompt tokens. Over five passes per build
+in each order, median prompt throughput rose from 3,479 / 3,456 to
+3,536 / 3,561 tokens/s at 1,024 tokens, and from 4,150 / 4,106 to
+4,369 / 4,371 at 2,048 tokens. The 959-, 960- and 961-token traces
+matched the smaller tile, as did the 7,102-row comparison.
+
 ## Lossless BF16 weight compression
 
 Set `OXINFER_CUDA_DFLOAT11=1` before starting oxinfer to compress
