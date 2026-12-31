@@ -1047,6 +1047,73 @@ impl Mistral5Model<'_> {
         self.dev_plan().filter(|p| p.head.is_some()).map_or(0, |_| RMAX)
     }
 
+    /// A token per session. Project the index keys together while no session
+    /// needs to select. Attend to each session's own positions, with one
+    /// parallel pass over all the rows in each phase.
+    fn attention_rows(
+        &self,
+        sess: &mut [&mut Mistral5Session],
+        l: usize,
+        ix: &Indexer,
+        [xa, mut q, k, v]: [Vec<f32>; 4],
+        per: usize,
+    ) -> Scratch {
+        let (n, h, d) = (sess.len(), self.cfg.dim, ix.cfg.dim);
+        let (nh, nk, hd) = (self.cfg.n_heads, self.cfg.n_kv_heads, self.cfg.head_dim);
+        let (kv, rep) = (nk * hd, nh / nk);
+        let dense = sess.iter().all(|s| s.pos < ix.cfg.topk);
+        let mut keys = Scratch::new(n * d);
+        if dense {
+            for (x, y) in xa.chunks(per * h).zip(keys.chunks_mut(per * d)) {
+                linear(&ix.k, d, h, x, x.len() / h, y);
+            }
+            crate::mistral4::layer_norm_rows(&mut keys, d, &ix.k_norm_w, &ix.k_norm_b, ix.cfg.eps);
+        }
+        let mut sel = vec![None; n];
+        let caches: Vec<&LayerCache> = sess
+            .iter_mut()
+            .enumerate()
+            .map(|(j, s)| {
+                let BlockState::Attn(cache) = &mut s.blocks[l] else {
+                    unreachable!("session of another model")
+                };
+                debug_assert_eq!(s.pos, cache.len);
+                if dense {
+                    cache.aux_push(&keys[j * d..(j + 1) * d], d);
+                } else {
+                    sel[j] = self.select(ix, &xa[j * h..(j + 1) * h], 1, s.pos, cache).pop().unwrap();
+                }
+                cache.push(&k[j * kv..(j + 1) * kv], &v[j * kv..(j + 1) * kv], 1);
+                &*cache
+            })
+            .collect();
+        scale_inplace(&mut q, (hd as f32).powf(-0.5));
+        let mut out = Scratch::zeroed(q.len());
+        if dense && caches.iter().all(|c| c.len <= 1024) {
+            crate::model::attention_rows(&q, &caches, nh, None, &mut out);
+            return out;
+        }
+        // Longer lists benefit from loading each KV row once across the heads
+        // sharing it, as in a single session. One unit per session and KV head.
+        let _timer = prof::start(Cat::Attention);
+        let pos = |u: usize, j: usize| sel[u / nk].as_ref().map_or(j, |list| list[j] as usize);
+        crate::attn::attend_shared(
+            n * nk,
+            rep,
+            hd,
+            &|u| sel[u / nk].as_ref().map_or(caches[u / nk].len, Vec::len),
+            &|u, keys, sc| {
+                let qs: Vec<&[f32]> = q[u * rep * hd..(u + 1) * rep * hd].chunks_exact(hd).collect();
+                crate::attn::score_rows(&qs, keys, &|j| caches[u / nk].k_at(pos(u, j), u % nk), None, sc);
+            },
+            &|_, _, row| crate::kernels::softmax_inplace(row),
+            &|u, j| caches[u / nk].v_at(pos(u, j), u % nk),
+            &|u, r| (u * rep + r) * hd,
+            &mut out,
+        );
+        out
+    }
+
     /// The blocks of a pass on the device, from the streams `x` (`[rows, streams * dim]`) to
     /// the final hidden states (`[rows, dim]`): `rows` consecutive tokens of `sess[0]` from
     /// position `start` (`seq`), or one token of each of `rows` sessions. `layers` and `feats`
@@ -1140,28 +1207,25 @@ impl Mistral5Model<'_> {
             Island::Attn { l, xa, q, k, v, att } => {
                 let _p = prof::phase(17, "steps on the device: the host's indexers and attention");
                 let Mixer::Attn(at) = &self.layers[*l].mixer else { unreachable!() };
-                let mut r0 = 0;
-                for ss in sess.chunks_mut(per) {
-                    let n = if seq { rows } else { ss.len() };
-                    let mut seqs: Vec<(usize, usize, &mut LayerCache)> = ss
-                        .iter_mut()
-                        .map(|s| match &mut s.blocks[*l] {
-                            BlockState::Attn(cache) => (if seq { rows } else { 1 }, s.pos, cache),
-                            _ => unreachable!("session of another model"),
-                        })
-                        .collect();
-                    let out = self.attn_mix(
-                        at,
-                        &a.get_rows(*xa, r0, n, h),
-                        a.get_rows(*q, r0, n, aq),
-                        &a.get_rows(*k, r0, n, akv),
-                        &a.get_rows(*v, r0, n, akv),
-                        n,
-                        &mut seqs,
-                    );
-                    a.put_at(*att, r0, aq, &out);
-                    r0 += n;
+                if !seq && rows > 1 {
+                    let inputs = [a.get(*xa, rows, h), a.get(*q, rows, aq), a.get(*k, rows, akv), a.get(*v, rows, akv)];
+                    let out = self.attention_rows(sess, *l, &at.indexer, inputs, per);
+                    a.put(*att, aq, &out);
+                    return;
                 }
+                let BlockState::Attn(cache) = &mut sess[0].blocks[*l] else {
+                    unreachable!("session of another model")
+                };
+                let out = self.attn_mix(
+                    at,
+                    &a.get(*xa, rows, h),
+                    a.get(*q, rows, aq),
+                    &a.get(*k, rows, akv),
+                    &a.get(*v, rows, akv),
+                    rows,
+                    &mut [(rows, sess[0].pos, cache)],
+                );
+                a.put(*att, aq, &out);
             }
             Island::Routed { l, sc, lat, y } => {
                 let Ffn::Moe(me, ..) = &self.layers[*l].ffn else { unreachable!() };

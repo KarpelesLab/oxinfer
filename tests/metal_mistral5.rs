@@ -270,6 +270,23 @@ fn mistral5_prompt_products_on_the_device() {
                 "{quant:?}: a step of {n} sessions on the device is not the sessions' own steps"
             );
         }
+        // Eight sessions share one output projection. Advance them past
+        // the tiny indexer's six-key cutoff to exercise the index keys
+        // saved during dense steps, including rows of different lengths.
+        {
+            use oxinfer::generate::TextLm;
+            let mut sessions: Vec<_> = (0..8).map(|i| steps(1 + i % 4).1).collect();
+            let mut solo = sessions.clone();
+            for t in 0..6 {
+                let tokens = &ids[20 + 8 * t..28 + 8 * t];
+                let mut refs: Vec<_> = sessions.iter_mut().collect();
+                let logits = m.forward_batch(&mut refs, tokens);
+                assert_eq!(logits.len(), solo.len());
+                for (j, (s, row)) in solo.iter_mut().zip(&logits).enumerate() {
+                    assert!(bits(row, &m.forward(s, &tokens[j..j + 1])), "{quant:?}: step {t}, session {j}");
+                }
+            }
+        }
         // The output matrix of a step is the device's too, a row at a time.
         let l1: Vec<f32> = alone.chunks(h).take(5).flat_map(|r| m.logits(r, 1)).collect();
         assert!(
