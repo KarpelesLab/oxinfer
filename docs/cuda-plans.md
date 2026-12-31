@@ -94,3 +94,34 @@ ROWS_CHECK=1 OXINFER_ROWS_CORPUS=tools/bench/corpus.txt \
 The check compares each batch with one-token steps from copies of
 its sessions. Across all 490 tokens, including the warmup steps, the
 largest logit difference and mean KL divergence were both zero.
+
+## Batched QSA
+
+Qwen4's QSA kernels can pool keys, score and select blocks, attend
+and combine partial results across sessions in five launches per layer.
+Every session uses its own position and KV cache. At eight sessions this
+replaces forty launches per layer and lets a single grid cover all
+eight rows. `OXINFER_CUDA_ROWS_FUSED=0` requests per-session launches
+for these and other operations.
+
+The comparison starts from the smaller projection groups above.
+Each pair of figures gives aggregate tokens/s in two reversed rounds
+on Qwen4-35B-A3B UD-Q4_K_M, with 32 timed steps at 137 prompt tokens
+and 48 at 2100. At 2100 tokens the indexer selects a subset of blocks.
+
+| Prompt tokens | Sessions | Per-session QSA | Batched QSA |
+|---:|---:|---:|---:|
+| 137 | 2 | 87.3 / 87.7 | 86.3 / 86.1 |
+| 137 | 4 | 130.1 / 130.3 | 134.5 / 134.2 |
+| 137 | 8 | 169.5 / 168.9 | 177.4 / 176.5 |
+| 2100 | 4 | 109.5 / 112.6 | 123.0 / 122.8 |
+| 2100 | 8 | 143.0 / 142.1 | 162.5 / 162.1 |
+
+```sh
+OXINFER_ROWS_CTX=2100 target/ci/examples/rows_bench "$MODEL" 48 4,8
+ROWS_CHECK=1 OXINFER_ROWS_CTX=2046 target/ci/examples/rows_bench "$MODEL" 12 3,8
+```
+
+The check starts before the indexer selects blocks and crosses that
+boundary in the recorded CUDA graph. All 154 tokens matched, with zero
+logit difference and zero KL divergence against the one-token steps.

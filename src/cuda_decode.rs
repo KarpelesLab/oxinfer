@@ -900,8 +900,8 @@ enum COp {
         f: F,
         /// The kernel over a batch of tokens (multi-token and prefill plans; else null).
         ft: F,
-        /// The kernel over batched rows, each on its own cache (`dattnr_*`: multi-token plans;
-        /// else null).
+        /// The kernel over batched rows, each on its own cache (`dattnr_*` or
+        /// QSA's `dattnsr_*` on multi-token plans, else null).
         fr: F,
         /// The tensor-core kernel over the whole step (`dfattn_D`: fast prefill plans, head
         /// dimensions 64, 128, 256 and 512; else null).
@@ -2045,6 +2045,8 @@ struct RowFuncs {
     glu: F,
     ew: F,
     qk: F,
+    qkey: F,
+    qscore: F,
     combine: F,
     kvt: u64,
     /// `dgdn_conv_r`, `dgdn_rule_r`, and the table of the rows' recurrent states (per state,
@@ -4985,7 +4987,11 @@ impl CudaBackend {
                             } else {
                                 std::ptr::null_mut()
                             },
-                            fr: std::ptr::null_mut(),
+                            fr: if mt && !pf {
+                                self.graph_func(hd, kv_half[kv], &format!("dattnsr_{d}_{grp}"))?
+                            } else {
+                                std::ptr::null_mut()
+                            },
                             fa: if sel_fast {
                                 self.graph_func(hd, kv_half[kv], &format!("{fa_name}_{hd}"))?
                             } else {
@@ -6369,6 +6375,8 @@ impl CudaBackend {
                     glu: self.func("dglu_t")?,
                     ew: self.func("dew_t")?,
                     qk: self.func("dqk_rope_r")?,
+                    qkey: self.func("dqsa_key_r")?,
+                    qscore: self.func("dqsa_score_r")?,
                     combine: self.func("dattn_combine_t")?,
                     kvt: arena + kvt_off as u64,
                     conv: self.func("dgdn_conv_r")?,
@@ -9768,10 +9776,9 @@ impl CudaPlan<'_> {
         }
     }
 
-    /// [`DecodePlan::step_rows`]: a multi-token step's launches over `rows.len()` tokens, but for
-    /// the ops that touch a KV cache (the attention inputs and the attention) or a recurrent
-    /// state, which run per row with the one-token kernels on the row's own device copies at its
-    /// own position, as a one-token step of its session would.
+    /// [`DecodePlan::step_rows`]: a multi-token step's launches over `rows.len()` tokens.
+    /// Ops that touch caches or recurrent states take each row's own device copies and
+    /// position, through the address tables in [`RowFuncs`] or a launch per session.
     ///
     /// `capture`: the rows' captured values too (`[rows, n]`, [`DecodePlan::step_rows_capture`]).
     fn step_rows_impl(
@@ -9898,6 +9905,7 @@ impl CudaPlan<'_> {
         if !kvt.is_empty() && !be.htod(rf.kvt, &kvt) {
             return false;
         }
+        let kv_table = |kv: usize| rf.kvt + (kv * self.tokens * 16) as u64;
         // Per recurrent state, the rows' own (the host's pages where the device reads them).
         let mut stt = vec![0u64; self.states.len() * self.tokens];
         for (j, &ms) in mss.iter().enumerate() {
@@ -10065,6 +10073,39 @@ impl CudaPlan<'_> {
                         &mut args![aa, ba, oa, n, kind, p[0], p[1], p[2], sa, sb, so],
                     )
                 }
+                COp::QsaKey {
+                    k,
+                    kv,
+                    kout,
+                    vout,
+                    w,
+                    cs,
+                    p,
+                    ..
+                } if !per_row => {
+                    let kvt = kv_table(kv);
+                    let (ka, ko, vo, wa, ca, sp, ks, os, css) = (k.a, kout.a, vout.a, w.a, cs.a, self.sp, st(k), st(kout), st(cs));
+                    be.launch(rf.qkey, (1, bb), p.d, &mut args![ka, kvt, ko, vo, wa, ca, sp, p, ks, os, css])
+                }
+                COp::QsaSel {
+                    q,
+                    kv,
+                    w,
+                    cs,
+                    scores,
+                    sel,
+                    p,
+                    blocks,
+                    ..
+                } if !per_row => {
+                    // Each row here has its full score workspace. Only a
+                    // prompt plan shares one between tokens.
+                    let kvt = kv_table(kv);
+                    let (qa, wa, ca, sa, la, sp) = (q.a, w.a, cs.a, scores.a, sel.a, self.sp);
+                    let (qs, ss, css, ls, top, r) = (st(q), st(scores), st(cs), st(sel), p.top, p.r);
+                    be.launch(rf.qscore, (blocks, bb), 256, &mut args![qa, kvt, wa, sa, ca, sp, p, qs, ss, css])
+                        && be.launch(rf.tok.qtopk, (bb, 1), 1024, &mut args![sa, la, sp, top, r, ss, ls])
+                }
                 COp::QkRope {
                     qkv,
                     qo,
@@ -10077,7 +10118,7 @@ impl CudaPlan<'_> {
                     p,
                     ..
                 } if !per_row && kv < self.kv.len() => {
-                    let kvt = rf.kvt + (kv * self.tokens * 16) as u64;
+                    let kvt = kv_table(kv);
                     let (qa, oa, ko, vo, qn, kn, cs, sp, qs, os) =
                         (qkv.a, qo.a, kout.a, vout.a, qn.a, kn.a, cs.a, self.sp, st(qkv), st(qo));
                     be.launch(
@@ -10096,16 +10137,18 @@ impl CudaPlan<'_> {
                     p,
                     grp,
                     hd,
+                    idx,
                     ..
                 } if !per_row && !fr.is_null() => {
-                    let kvt = rf.kvt + (kv * self.tokens * 16) as u64;
+                    let kvt = kv_table(kv);
                     let (qa, oa, ga, sp, qs, os, gs, part) = (q.a, out.a, gate.a, self.sp, st(q), st(out), st(gate), self.part);
-                    be.launch3(
-                        fr,
-                        (p.nh / grp, ATTN_SPLIT as u32, bb),
-                        256,
-                        &mut args![qa, kvt, oa, ga, part, sp, p, qs, os, gs],
-                    ) && self.launch_combine_t(rf.combine, part, out, gate, sp, p, hd, bb)
+                    let grid = (p.nh / grp, ATTN_SPLIT as u32, bb);
+                    (if p.block == 4 {
+                        let (ia, is) = (idx.a, st(idx));
+                        be.launch3(fr, grid, 256, &mut args![qa, kvt, oa, ga, part, sp, p, ia, qs, os, gs, is])
+                    } else {
+                        be.launch3(fr, grid, 256, &mut args![qa, kvt, oa, ga, part, sp, p, qs, os, gs])
+                    }) && self.launch_combine_t(rf.combine, part, out, gate, sp, p, hd, bb)
                 }
                 // The recurrent ops: a grid row per row of the step, each on its session's state.
                 COp::GdnConv {

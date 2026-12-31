@@ -2112,12 +2112,21 @@ extern "C" __global__ void dattnst_##D##_##G(const float* q, const float* kc, co
     size_t t = blockIdx.z; \
     dattn_body<D, G, true>(q + t * qs, kc, vc, out + t * os, gate + t * gs, part + t * p.nh * 64 * (D * 32 + 2), sp + 4 * t, p, \
                            idx + t * is); }
+// The same over batched sessions. Row t reads its own cache and list of positions.
+#define DATTNSR(D, G) \
+extern "C" __global__ void dattnsr_##D##_##G(const float* q, const unsigned long long* kvt, float* out, const float* gate, float* part, \
+                                             const unsigned int* sp, DAP p, const unsigned int* idx, unsigned int qs, unsigned int os, \
+                                             unsigned int gs, unsigned int is) { \
+    size_t t = blockIdx.z; \
+    dattn_body<D, G, true>(q + t * qs, (const float*)kvt[2 * t], (const float*)kvt[2 * t + 1], out + t * os, gate + t * gs, \
+                           part + t * p.nh * 64 * (D * 32 + 2), sp + 4 * t, p, idx + t * is); }
 #if ATTN_KV == 32
 #if ATTN_WIDTH == 512
-DATTNS(16, 1) DATTNST(16, 1)
+DATTNS(16, 1) DATTNST(16, 1) DATTNSR(16, 1)
 #else
 DATTN_GROUPS(DATTNS)
 DATTN_GROUPS(DATTNST)
+DATTN_GROUPS(DATTNSR)
 #endif
 #endif
 
@@ -2129,8 +2138,8 @@ DATTN_GROUPS(DATTNST)
 // the block's pooled key (the mean of its raw keys, RMS-normed with w, rotated with the cos / sin
 // of the block's first position at cs), else zeros.
 struct DQK { unsigned int d, r, half_rot, _p; float eps, inv_r; unsigned int _q[2]; };
-extern "C" __global__ void dqsa_key(const float* k, float* kc, float* vc, float* kout, float* vout, const float* w, const float* cs,
-                                    const unsigned int* sp, DQK p) {
+__device__ __forceinline__ void dqsa_key_body(const float* k, float* kc, float* vc, float* kout, float* vout, const float* w,
+                                              const float* cs, const unsigned int* sp, DQK p) {
     __shared__ float m[1024];
     __shared__ float red[32];
     unsigned int i = threadIdx.x, d = p.d, pos = sp[0];
@@ -2157,6 +2166,16 @@ extern "C" __global__ void dqsa_key(const float* k, float* kc, float* vc, float*
     }
     vc[(size_t)pos * d + i] = out;
     vout[i] = out;
+}
+extern "C" __global__ void dqsa_key(const float* k, float* kc, float* vc, float* kout, float* vout, const float* w, const float* cs,
+                                    const unsigned int* sp, DQK p) {
+    dqsa_key_body(k, kc, vc, kout, vout, w, cs, sp, p);
+}
+// In a batched step session t owns its cache and contributes just one token.
+extern "C" __global__ void dqsa_key_r(const float* k, const unsigned long long* kvt, float* kout, float* vout, const float* w,
+                                      const float* cs, const unsigned int* sp, DQK p, unsigned int ks, unsigned int os, unsigned int css) {
+    size_t t = blockIdx.y;
+    dqsa_key_body(k + t * ks, (float*)kvt[2 * t], (float*)kvt[2 * t + 1], kout + t * os, vout + t * os, w, cs + t * css, sp + 4 * t, p);
 }
 // `dqsa_key` for every token of a multi-token step (grid y: token j at position sp[4 j], the step's
 // first at sp[4 j + 1]; k rows `ks` floats apart, kout / vout rows `os`, RoPE rows `css`): a block's
@@ -2289,6 +2308,12 @@ __device__ __forceinline__ void dqsa_score_body(const float* q, const float* vc,
 extern "C" __global__ void dqsa_score(const float* q, const float* vc, const float* w, float* sc, const float* cs, const unsigned int* sp,
                                       DQS p) {
     dqsa_score_body(q, vc, w, sc, cs, sp, p);
+}
+// One token per session, with its own pooled keys and scores.
+extern "C" __global__ void dqsa_score_r(const float* q, const unsigned long long* kvt, const float* w, float* sc, const float* cs,
+                                        const unsigned int* sp, DQS p, unsigned int qs, unsigned int ss, unsigned int css) {
+    size_t t = blockIdx.y;
+    dqsa_score_body(q + t * qs, (const float*)kvt[2 * t + 1], w, sc + t * ss, cs + t * css, sp + 4 * t, p);
 }
 // `dqsa_score` for every token of a step (grid y: token j; q, sc and the RoPE rows `qs`, `ss` and
 // `css` floats apart), after `dqsa_key_t` pooled the blocks the step's tokens end.
