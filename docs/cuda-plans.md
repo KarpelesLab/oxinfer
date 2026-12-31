@@ -635,6 +635,53 @@ ROWS_CHECK=1 OXINFER_ROWS_CTX=2046 target/ci/examples/rows_bench "$MODEL" 5 17,2
 OXINFER_ROWS_CORPUS=tools/bench/corpus.txt target/ci/examples/rows_bench "$MODEL" 48 16,17,20,24,31,32,33
 ```
 
+Aggregate tokens/s after warming both builds, with two rounds in
+opposite orders. These results isolate the change in plan width.
+Both builds use Q8_0 sweeps of at most 16 rows.
+
+| Sessions | 16-session cap | 32-session cap |
+|---:|---:|---:|
+| 16 | 248.7 / 248.2 | 247.8 / 248.2 |
+| 17 | 189.6 / 197.3 | 233.2 / 232.6 |
+| 20 | 203.4 / 212.7 | 246.0 / 247.8 |
+| 24 | 218.6 / 226.7 | 269.4 / 269.2 |
+| 31 | 240.0 / 251.7 | 293.2 / 294.2 |
+| 32 | 245.0 / 256.6 | 296.0 / 295.9 |
+| 33 | 211.9 / 221.4 | 242.7 / 242.7 |
+
+## Q8_0 sweeps of up to 32 rows
+
+The three-plane GB10 kernels now share a tile of 16 output rows
+across up to four groups of eight inputs. An extra 16 bytes per
+weight row spread shared-memory reads across more banks. A half
+block finishes each group of scores, keeping the order of the
+one-token reductions. Single and joined projections have the same
+alignment and width requirements as before.
+
+For 24 and 32 sessions the 24-step profiles with two warmups took
+2,912 tensor-core sweep launches in place of 5,824. At 24 sessions
+their total time fell from 473.8 / 473.5 to 354.7 / 351.5 ms. At
+32 it fell from 514.8 / 514.1 to 399.1 / 398.6 ms. At eight and
+16 sessions the totals were within 2% of the earlier runs.
+
+Aggregate tokens/s with 48 timed steps, using the 32-session plan in
+both builds. As above, the two rounds ran in opposite orders.
+
+| Sessions | 16-row sweeps | Up to 32-row sweeps |
+|---:|---:|---:|
+| 8 | 193.3 / 193.8 | 193.6 / 193.0 |
+| 16 | 248.6 / 248.8 | 248.0 / 249.0 |
+| 17 | 225.9 / 231.9 | 251.7 / 251.0 |
+| 20 | 240.5 / 247.4 | 269.1 / 269.8 |
+| 24 | 264.0 / 267.8 | 283.5 / 285.2 |
+| 31 | 283.2 / 281.5 | 308.7 / 309.1 |
+| 32 | 285.6 / 294.3 | 309.9 / 310.5 |
+
+All prompt hidden rows, chunk logits, forced steps and greedy traces
+matched the original build. The row checks matched solo logits for
+2,720 tokens at 137-token corpus prompts, 567 starting at position
+2,046 and 485 with `OXINFER_CUDA_PLANES_MMA=0`.
+
 ## Groups of 16 for packed MXFP4
 
 On GB10 a packed Mistral 5 expert can share one weight tile across

@@ -4196,15 +4196,17 @@ extern "C" __global__ void __launch_bounds__(64)
     mvq3t_body<K_Q8_0, true, 4>(w0, w1, w2, xq + j * n_in, xd + j * (n_in / 32), y0 + j * ys0, y1 + j * ys1,
                                 n2 ? y2 + j * ys2 : y2, 8192, n0, n1, n2, ys0, ys1, ys2, min(4u, nt - 4 * blockIdx.y), 3, qs, ds);
 }
-// Q8_0 over three int8 planes, 16 output rows and one or two groups of eight tokens.
+// Q8_0 over three int8 planes, 16 output rows and up to four groups of eight tokens.
 // Each MMA gives the exact integer dots of one block of 32 inputs. Do
 // the scaling, plane sums and reductions in mvqt_body's order, so every
 // token gets the bits of its own one-token launch.
 template <int GROUPS>
 __device__ __forceinline__ void q8_mma(const W& w, const u8* xq, const float2* xd, float* y, u32 n_in, u32 n_out, u32 ys,
                                         u32 mode, u32 bx, u64 qs, u64 ds, u32 nt) {
-    constexpr u32 RB = 32 * 34;
-    __shared__ __align__(16) u8 sm[16 * RB];
+    // Offset successive 32-block rows by an extra four banks.
+    constexpr u32 RB = 32 * 34, RS = RB + 16;
+    __shared__ __align__(16) u8 sm[16 * RS];
+    static_assert(GROUPS * 1024 * sizeof(float) <= sizeof(sm));
     u32 tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, q = lane & 3;
     u32 row = bx * 16, nb = n_in / 32;
     // This warp takes the one-row kernel's lanes warp + 8 j. Each
@@ -4215,8 +4217,8 @@ __device__ __forceinline__ void q8_mma(const W& w, const u8* xq, const float2* x
         for (u32 i = tid; i < 16 * RB / 16; i += 256) {
             u32 r = min(row + i / (RB / 16), n_out - 1);
             const u8* src = w.q + (u64)r * w.rb + c * 34 + 16 * (i % (RB / 16));
-            u32 dst = (u32)__cvta_generic_to_shared(sm + 16 * i);
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(src) : "memory");
+            u32 dst = (u32)__cvta_generic_to_shared(sm + 16 * (i + i / (RB / 16)));
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(src) : "memory");
         }
         asm volatile("cp.async.commit_group;" ::: "memory");
         asm volatile("cp.async.wait_group 0;" ::: "memory");
@@ -4224,12 +4226,12 @@ __device__ __forceinline__ void q8_mma(const W& w, const u8* xq, const float2* x
 #pragma unroll
         for (int j = 0; j < 4; j++) {
             u32 b = warp + j * 8;
-            const u8* r0 = sm + g * RB + b * 34;
-            const u8* r1 = r0 + 8 * RB;
+            const u8* r0 = sm + g * RS + b * 34;
+            const u8* r1 = r0 + 8 * RS;
             float d0 = h2f(*(const u16*)r0), d1 = h2f(*(const u16*)r1);
             u32 u0 = rd32h(r0 + 2 + q * 4), u1 = rd32h(r1 + 2 + q * 4);
             u32 u2 = rd32h(r0 + 18 + q * 4), u3 = rd32h(r1 + 18 + q * 4);
-            // Both groups use the same unpacked scales and integers.
+            // All groups use the same unpacked scales and integers.
 #pragma unroll
             for (u32 group = 0; group < GROUPS; group++) {
                 float s[4] = {};
@@ -4267,18 +4269,21 @@ __device__ __forceinline__ void q8_mma(const W& w, const u8* xq, const float2* x
         }
     }
     __syncthreads();
-    // Each half block finishes one group's 16 x 8 scores.
-    u32 t = (tid / 128) * 8 + tid % 8, r = row + (tid % 128) / 8;
-    if (tid >= GROUPS * 128 || t >= nt || r >= n_out) return;
-    float e[8];
+    // A half block finishes 16 x 8 scores at a time.
 #pragma unroll
-    for (int i = 0; i < 8; i++) e[i] = part[(tid / 128) * 1024 + i * 128 + tid % 128];
+    for (u32 i = tid; i < GROUPS * 128; i += 256) {
+        u32 t = (i / 128) * 8 + i % 8, r = row + (i % 128) / 8;
+        if (t >= nt || r >= n_out) return;
+        float e[8];
 #pragma unroll
-    for (int o = 4; o > 0; o >>= 1)
+        for (int j = 0; j < 8; j++) e[j] = part[(i / 128) * 1024 + j * 128 + i % 128];
 #pragma unroll
-        for (int i = 0; i < o; i++) e[i] += e[i + o];
-    float* out = y + (u64)t * ys + r;
-    *out = mode ? __fadd_rn(*out, __fmul_rn(e[0], w.f)) : e[0] * w.f;
+        for (int o = 4; o > 0; o >>= 1)
+#pragma unroll
+            for (int j = 0; j < o; j++) e[j] += e[j + o];
+        float* out = y + (u64)t * ys + r;
+        *out = mode ? __fadd_rn(*out, __fmul_rn(e[0], w.f)) : e[0] * w.f;
+    }
 }
 template <int GROUPS>
 __device__ __forceinline__ void q8_mma3(const W& w0, const W& w1, const W& w2, const u8* xq, const float2* xd, float* y0, float* y1,
@@ -4308,6 +4313,15 @@ extern "C" __global__ void __launch_bounds__(256)
     mvq3sm16_8(W w0, W w1, W w2, const u8* xq, const float2* xd, float* y0, float* y1, float* y2, u32 n_in, u32 n0, u32 n1, u32 n2,
              u32 ys0, u32 ys1, u32 ys2, u32 np, u64 qs, u64 ds, u32 nt) {
     q8_mma3<2>(w0, w1, w2, xq, xd, y0, y1, y2, n_in, n0, n1, n2, ys0, ys1, ys2, qs, ds, nt);
+}
+extern "C" __global__ void __launch_bounds__(256, 1)
+    mvqsm32_8(W w, const u8* xq, const float2* xd, float* y, u32 n_in, u32 n_out, u32 ys, u32 mode, u32 np, u64 qs, u64 ds, u32 nt) {
+    q8_mma<4>(w, xq, xd, y, n_in, n_out, ys, mode, blockIdx.x, qs, ds, nt);
+}
+extern "C" __global__ void __launch_bounds__(256, 1)
+    mvq3sm32_8(W w0, W w1, W w2, const u8* xq, const float2* xd, float* y0, float* y1, float* y2, u32 n_in, u32 n0, u32 n1, u32 n2,
+             u32 ys0, u32 ys1, u32 ys2, u32 np, u64 qs, u64 ds, u32 nt) {
+    q8_mma3<4>(w0, w1, w2, xq, xd, y0, y1, y2, n_in, n0, n1, n2, ys0, ys1, ys2, qs, ds, nt);
 }
 #endif
 // Up to three matvecs over one x in one launch (`mvq3_K`: the q / k / v of a layer, one format):

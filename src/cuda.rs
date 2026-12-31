@@ -1452,7 +1452,7 @@ struct CudaWeight {
 }
 
 /// Tokens per group of the multi-token int8 matvecs (`MVQT` in `inkling_cuda.cu`).
-/// Most sweeps run one group, GB10's Q8_0 in three planes can run two.
+/// Most sweeps run one group. GB10's Q8_0 in three planes can run four.
 pub(crate) const MVQT: u32 = 8;
 
 /// Rows a warp of the int8 sweeps over a step's tokens of ggml kernel id `id` (`mvqt_K`, `mvqpt_K`,
@@ -1659,9 +1659,11 @@ struct GgKernels {
     pub(crate) mvqsm_q8: bool,
     pub(crate) mvqsm: *mut c_void,
     pub(crate) mvq3sm: *mut c_void,
-    /// Q8_0 tensor-core sweeps over two groups of eight tokens.
+    /// Q8_0 tensor-core sweeps over two or four groups of eight tokens.
     mvqsm16: *mut c_void,
     mvq3sm16: *mut c_void,
+    mvqsm32: *mut c_void,
+    mvq3sm32: *mut c_void,
     /// `mvqt_K`, `mvqpt_K`, `mvq3t_K`: the three over up to [`MVQT`] tokens in one sweep of the
     /// weights (null with `mvq`).
     pub(crate) mvqt: *mut c_void,
@@ -1749,14 +1751,20 @@ impl GgKernels {
         self.mvqsm_q8 && np == 3 && (1024..=8192).contains(&n_in) && n_in.is_multiple_of(1024) && w.iter().all(|v| (v.q | v.rb) & 15 == 0)
     }
 
-    /// Only the two-group Q8_0 kernels can take more than MVQT rows.
+    /// Only the wider Q8_0 kernels can take more than MVQT rows.
     /// All other sweeps, including gate/up pairs, keep the original bound.
     fn mvqst_step(&self, t: u32, np: u32, n_in: u32, w: &[Wg]) -> u32 {
-        let wide = if w.len() == 3 { self.mvq3sm16 } else { self.mvqsm16 };
-        if t > MVQT && !wide.is_null() && (1..=MVQT).contains(&self.mvqst_mma) && self.q8_mma(np, n_in, w) {
-            2 * MVQT
+        let (wide, widest) = if w.len() == 3 {
+            (self.mvq3sm16, self.mvq3sm32)
         } else {
+            (self.mvqsm16, self.mvqsm32)
+        };
+        if t <= MVQT || wide.is_null() || !(1..=MVQT).contains(&self.mvqst_mma) || !self.q8_mma(np, n_in, w) {
             MVQT
+        } else if t > 2 * MVQT && !widest.is_null() {
+            4 * MVQT
+        } else {
+            2 * MVQT
         }
     }
 
@@ -1766,6 +1774,9 @@ impl GgKernels {
         let three = w.len() == 3;
         if nt > MVQT {
             debug_assert!(nt <= self.mvqst_step(nt, np, n_in, w));
+            if nt > 2 * MVQT {
+                return (if three { self.mvq3sm32 } else { self.mvqsm32 }, 16, 256);
+            }
             return (if three { self.mvq3sm16 } else { self.mvqsm16 }, 16, 256);
         }
         let m = if three { self.mvq3sm } else { self.mvqsm };
@@ -3157,6 +3168,8 @@ impl CudaBackend {
                     mvqsm_q8: gb10,
                     mvqsm16: gb10_q8("mvqsm16_8"),
                     mvq3sm16: gb10_q8("mvq3sm16_8"),
+                    mvqsm32: gb10_q8("mvqsm32_8"),
+                    mvq3sm32: gb10_q8("mvq3sm32_8"),
                     mvqsm: (q8 && mma > 0)
                         .then(|| get(format!("mvqsm_{id}")))
                         .flatten()
@@ -13864,7 +13877,7 @@ mod tests {
         // (Rows of 1280 values are 16-byte aligned, for the tensor-core sweeps; of 1088 they are
         // not, and take the plain sweep in the same blocks.)
         for n_in in [1280usize, 1088, 4096, 6656] {
-            plane_sweeps(&be, crate::ggml::GgmlType::NVFP4, n_in);
+            plane_sweeps(&be, crate::ggml::GgmlType::NVFP4, n_in, if n_in == 6656 { 15 } else { 11 });
         }
     }
 
@@ -13877,22 +13890,28 @@ mod tests {
             return;
         }
         assert!(be.bind());
-        for n_in in [256, 512, 1024, 2048, 3072, 4096, 8192] {
-            plane_sweeps(&be, crate::ggml::GgmlType::Q8_0, n_in);
+        // Full and partial tiles, including a tail after a full sweep.
+        for (n_in, t) in [
+            (256, 11),
+            (512, 11),
+            (1024, 9),
+            (2048, 15),
+            (3072, 16),
+            (4096, 23),
+            (8192, 11),
+            (1024, 17),
+            (2048, 24),
+            (3072, 25),
+            (4096, 31),
+            (2048, 32),
+            (4096, 39),
+        ] {
+            plane_sweeps(&be, crate::ggml::GgmlType::Q8_0, n_in, t);
         }
     }
 
-    fn plane_sweeps(be: &CudaBackend, kind: crate::ggml::GgmlType, n_in: usize) {
+    fn plane_sweeps(be: &CudaBackend, kind: crate::ggml::GgmlType, n_in: usize, t: usize) {
         use crate::ggml::{GgmlType, GgufMatrix, random_blocks};
-        // Both sizes of Q8_0 tile, including one extra token in the
-        // second half, a full tile and seven more tokens in a new tile.
-        let t = match (kind, n_in) {
-            (GgmlType::Q8_0, 1024) => 9,
-            (GgmlType::Q8_0, 3072) => 16,
-            (GgmlType::Q8_0, 4096) => 23,
-            (_, 2048 | 6656) => 15,
-            _ => 11,
-        };
         let ns = [100usize, 24, 40];
         let mut seed = 17;
         let mut x: Vec<f32> = (0..t * n_in).map(|_| rnd(&mut seed) * 3.0).collect();
@@ -13934,6 +13953,12 @@ mod tests {
             assert_eq!(k.mvqst_step(16, 2, 2048, &ws), MVQT);
             assert_eq!(k.mvqst_step(15, 3, 2048, &ws), 16);
             assert_eq!(k.mvqst_step(16, 3, 2048, &ws[..1]), 16);
+            assert_eq!(k.mvqst_step(32, 3, 2048, &[offset]), MVQT);
+            assert_eq!(k.mvqst_step(32, 2, 2048, &ws), MVQT);
+            assert_eq!(k.mvqst_step(17, 3, 2048, &ws), 32);
+            assert_eq!(k.mvqst_step(32, 3, 2048, &ws[..1]), 32);
+            assert_eq!(k.mvqst_pick(17, 3, 2048, &ws).0, k.mvq3sm32);
+            assert_eq!(k.mvqst_pick(32, 3, 2048, &ws[..1]).0, k.mvqsm32);
         }
         let ys = 128u32;
         let y0: Vec<f32> = (0..3 * t * ys as usize).map(|_| rnd(&mut seed)).collect();
