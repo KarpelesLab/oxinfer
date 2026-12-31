@@ -882,6 +882,8 @@ pub struct PromptContext {
 }
 
 pub struct Pipeline {
+    #[cfg(feature = "server")]
+    pub(crate) contexts: crate::conditioning::Cache<Vec<PromptContext>>,
     pub paths: Paths,
     pub dit: Dit<'static>,
     /// A dev (non-distilled) transformer: guided by default ([`Params::guidance`]).
@@ -982,6 +984,8 @@ impl Pipeline {
         };
         let vae_files = paths.video_vae.as_deref().map(open_static).transpose()?;
         Ok(Self {
+            #[cfg(feature = "server")]
+            contexts: Default::default(),
             dev: is_dev_file(&paths.transformer),
             version: files.metadata("model_version").map(parse_version).unwrap_or_default(),
             paths,
@@ -1592,14 +1596,24 @@ impl Pipeline {
         };
         let guidance = self.guidance_of(p);
         let neg = guidance.as_ref().filter(|g| g.uses_uncond()).map(|g| g.negative_prompt.as_str());
-        let mut ctxs = self.encode_prompts(&[&p.prompt, neg.unwrap_or_default()][..1 + neg.is_some() as usize])?;
-        let neg = (ctxs.len() > 1).then(|| ctxs.pop().unwrap());
-        if let Some(n) = &neg {
+        let inputs = [&*p.prompt, neg.unwrap_or_default()];
+        let prompts = &inputs[..1 + neg.is_some() as usize];
+        let build = || self.encode_prompts(prompts);
+        #[cfg(feature = "server")]
+        let ctxs = self.contexts.resolve(
+            || crate::conditioning::prompts(prompts, None),
+            build,
+            |v| v.iter().map(|c| 4 * (c.video.capacity() + c.audio.capacity())).sum(),
+        )?;
+        #[cfg(not(feature = "server"))]
+        let ctxs = build()?;
+        let neg = ctxs.get(1);
+        if let Some(n) = neg {
             dump("ctx_neg_video", &n.video);
             dump("ctx_neg_audio", &n.audio);
         }
         let t_text = t0.elapsed().as_secs_f64();
-        self.generate_guided(p, &ctxs[0], neg.as_ref(), t_text, progress)
+        self.generate_guided(p, &ctxs[0], neg, t_text, progress)
     }
 
     /// [`Self::generate`] from context rows already made (the negative prompt's encoded here when

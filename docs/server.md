@@ -305,6 +305,19 @@ To offer a faster H3 preview, list another alias with
 `vae=/path/to/taeh3.safetensors`. See [saved clips and TAEH3](video.md#preview-or-re-render-a-saved-clip)
 for the quality tradeoff and the weights needed for visual references.
 
+For repeated jobs, each loaded H3, H3-Image or LTX alias keeps the last prompt
+encoding in memory (up to 32 MiB). H3 video also keeps up to 32 MiB of encoded
+keyframes or references independently. Reusing the same inputs with a different
+seed or sampling schedule skips the corresponding encoders. A different prompt,
+negative or still caption, or changed input pixels or audio causes a fresh
+encoding as needed. Sampling and rendering always run again.
+
+These entries are shared across requests to the alias, including requests using
+different API keys. They contain derived tensors and input digests and are never
+written to disk. Unload the model to clear them or set `conditioning_cache=off`
+on the alias to disable reuse. For example, `--model 'h3=./MiniMax-H3,conditioning_cache=off'`.
+LongCat Avatar has its own [`avatar_cache` option](longcat-avatar.md).
+
 ```sh
 curl -s localhost:8080/v1/videos -H 'Content-Type: application/json' \
   -d '{"model": "h3", "prompt": "A red fox trots across a snowy clearing ...", "seconds": "5", "size": "448x256"}'

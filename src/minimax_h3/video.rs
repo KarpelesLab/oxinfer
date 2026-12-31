@@ -1093,7 +1093,25 @@ impl VisualEncoder<'_> {
     }
 }
 
+pub(super) type EncodedMedia = (Vec<super::ref2va::CondLatents>, Vec<Vec<f32>>);
+
+#[cfg(feature = "server")]
+pub(super) fn media_bytes((vis, aud): &EncodedMedia) -> usize {
+    let video = vis.iter().map(|v| v.lat.capacity()).sum::<usize>();
+    let audio = aud.iter().map(Vec::capacity).sum::<usize>();
+    4 * (video + audio)
+}
+
+#[cfg(feature = "server")]
+pub(super) fn context_bytes(v: &[Conditioning]) -> usize {
+    v.iter().map(|c| 4 * c.text.capacity() + c.tags.capacity()).sum()
+}
+
 pub struct VideoPipeline {
+    #[cfg(feature = "server")]
+    pub(crate) contexts: crate::conditioning::Cache<Vec<Conditioning>>,
+    #[cfg(feature = "server")]
+    pub(crate) references: crate::conditioning::Cache<EncodedMedia>,
     pub dir: PathBuf,
     pub text_encoder_dir: PathBuf,
     pub text_quant: crate::model::Quant,
@@ -1398,6 +1416,10 @@ impl VideoPipeline {
                 .clone()
                 .or_else(|| src.text_encoder.parent().map(Path::to_path_buf))
                 .unwrap_or_default(),
+            #[cfg(feature = "server")]
+            contexts: Default::default(),
+            #[cfg(feature = "server")]
+            references: Default::default(),
             text_encoder_dir: src.text_encoder.clone(),
             text_quant: src.text_quant.unwrap_or(crate::model::Quant::Bf16),
             dit,
@@ -1584,16 +1606,33 @@ impl VideoPipeline {
             .still_prompt
             .as_deref()
             .filter(|_| p.guidance.as_ref().is_some_and(|g| g.motion_scale != 0.0));
-        let (cond, still_cond) = match (cond, still_prompt) {
-            (Some(c), None) => (c, None),
-            (Some(c), Some(sp)) => (c, self.encode_prompts(&[sp], &kf)?.pop()),
-            (None, sp) => {
-                let mut prompts = vec![p.prompt.as_str()];
-                prompts.extend(sp);
-                let mut cs = self.encode_prompts(&prompts, &kf)?.into_iter();
-                (cs.next().context("no conditioning")?, cs.next())
+        #[cfg(feature = "server")]
+        let key = std::cell::OnceCell::new();
+        #[cfg(feature = "server")]
+        let media_key = || *key.get_or_init(|| crate::conditioning::keyframes(&kf));
+        let contexts = if let Some(c) = cond {
+            // Never store caller-supplied rows under a textual key.
+            let mut v = vec![c];
+            if let Some(sp) = still_prompt {
+                v.extend(self.encode_prompts(&[sp], &kf)?);
             }
+            std::sync::Arc::new(v)
+        } else {
+            let mut prompts = vec![p.prompt.as_str()];
+            prompts.extend(still_prompt);
+            let build = || self.encode_prompts(&prompts, &kf);
+            #[cfg(feature = "server")]
+            let result = self.contexts.resolve(
+                || crate::conditioning::prompts(&prompts, Some(media_key())),
+                build,
+                |c| context_bytes(c),
+            )?;
+            #[cfg(not(feature = "server"))]
+            let result = std::sync::Arc::new(build()?);
+            result
         };
+        let cond = contexts.first().context("no conditioning")?;
+        let still_cond = contexts.get(1);
         let t_enc = t0.elapsed().as_secs_f64();
         let cfg = &self.dit.cfg;
         let (c, patch) = (self.vae.cfg.latent_channels, cfg.patch[1]);
@@ -1603,9 +1642,21 @@ impl VideoPipeline {
         let mut rng = Rng::new(p.seed);
         let mut video = Vec::new();
         if !keys.is_empty() {
-            let enc = self.visual_encoder()?;
-            for (_, k) in &keys {
-                let (z, _, _, _) = enc.encode(&[&k.rgb], w, h)?;
+            let build = || -> Result<EncodedMedia> {
+                let enc = self.visual_encoder()?;
+                let mut vis = Vec::with_capacity(keys.len());
+                for (_, k) in &keys {
+                    let (lat, t, h, w) = enc.encode(&[&k.rgb], w, h)?;
+                    vis.push(super::ref2va::CondLatents { lat, t, h, w });
+                }
+                Ok((vis, Vec::new()))
+            };
+            #[cfg(feature = "server")]
+            let encoded = self.references.resolve(media_key, build, media_bytes)?;
+            #[cfg(not(feature = "server"))]
+            let encoded = build()?;
+            for k in &encoded.0 {
+                let z = &k.lat;
                 let noise = rng.normals(c * plane);
                 let noised: Vec<f32> = z
                     .iter()
@@ -1621,15 +1672,13 @@ impl VideoPipeline {
         let (sv, sa) = (sigmas(p.steps, self.shifts.0), sigmas(p.steps, self.shifts.1));
         let t1 = Instant::now();
         let lay = layout(&cond.tags, g.lt, g.lh, g.lw, g.n_audio, cfg.patch[1], &anchors);
-        let still_lay = still_cond
-            .as_ref()
-            .map(|sc| layout(&sc.tags, g.lt, g.lh, g.lw, g.n_audio, cfg.patch[1], &anchors));
+        let still_lay = still_cond.map(|sc| layout(&sc.tags, g.lt, g.lh, g.lw, g.n_audio, cfg.patch[1], &anchors));
         let hooks = StepHooks {
             cancel: p.cancel.as_deref(),
             corrector: self.corrector_run(g),
             guidance: p.guidance.clone().map(|settings| GuidanceRun {
                 settings,
-                still: still_cond.as_ref().zip(still_lay.as_ref()).map(|(c, l)| (&c.text[..], l)),
+                still: still_cond.zip(still_lay.as_ref()).map(|(c, l)| (&c.text[..], l)),
             }),
         };
         let (video, audio) = denoise_cancellable(&self.dit, &cond.text, &lay, video, audio, (&sv, &sa), progress, &hooks)?;

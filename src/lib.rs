@@ -62,6 +62,8 @@ pub mod cohere_align;
 pub mod cohere_asr;
 #[doc(hidden)]
 pub mod comfy_quant;
+#[cfg(feature = "server")]
+mod conditioning;
 pub mod config;
 pub mod constrain;
 #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]

@@ -158,6 +158,8 @@ impl Params {
 }
 
 pub struct Pipeline {
+    #[cfg(feature = "server")]
+    pub(crate) contexts: crate::conditioning::Cache<Vec<f32>>,
     pub dir: PathBuf,
     /// The text encoder: the release's `text_encoder/` folder, or a file ([`Pipeline::load_files`]).
     pub text_encoder_dir: PathBuf,
@@ -271,6 +273,8 @@ impl Pipeline {
             .map_err(|e| anyhow::anyhow!("tokenizer: {e}"))?;
         Ok(Self {
             dir: dir.to_path_buf(),
+            #[cfg(feature = "server")]
+            contexts: Default::default(),
             text_encoder_dir: text_encoder.to_path_buf(),
             dit,
             vae,
@@ -318,6 +322,8 @@ impl Pipeline {
         };
         Ok(Self {
             dir,
+            #[cfg(feature = "server")]
+            contexts: Default::default(),
             text_encoder_dir: text_encoder.to_path_buf(),
             dit,
             vae: vae_dec,
@@ -419,6 +425,13 @@ impl Pipeline {
     pub fn generate(&self, p: &Params, progress: &mut dyn FnMut(usize, usize)) -> Result<Image> {
         let _scope = crate::gpu::cpu_scope(!self.dit.gpu && !self.vae.gpu);
         let t0 = Instant::now();
+        #[cfg(feature = "server")]
+        let text = self.contexts.resolve(
+            || crate::conditioning::prompts(&[&p.prompt], None),
+            || self.encode_prompt(&p.prompt),
+            |v| 4 * v.capacity(),
+        )?;
+        #[cfg(not(feature = "server"))]
         let text = self.encode_prompt(&p.prompt)?;
         let t_enc = t0.elapsed().as_secs_f64();
         let (ch, cw) = canvas(p.height, p.width, p.min_area, 16 * self.dit.cfg.patch[1]);

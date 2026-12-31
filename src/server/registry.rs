@@ -2124,6 +2124,7 @@ fn load_image(ik: ImageKind, src: &str, opts: &[(&str, &str)], cache_dir: Option
             &options!(crate::sd3::LoadOptions::default(), true),
         )?),
         ImageKind::H3Image => {
+            let mut reuse = true;
             let gpu = crate::gpu::media_device(opts)?;
             let _scope = crate::gpu::cpu_scope(!gpu);
             let path = std::path::Path::new(src);
@@ -2147,6 +2148,7 @@ fn load_image(ik: ImageKind, src: &str, opts: &[(&str, &str)], cache_dir: Option
                     "text_encoder" => te = Some(part(v)?),
                     "vae" => vae = Some(part(v)?),
                     "device" => {}
+                    "conditioning_cache" => reuse = crate::sd::parse_flag(k, v)?,
                     "attention" | "gpu_attention" => {
                         attention =
                             Some(crate::gpu::dit::AttnPrecision::parse(v).with_context(|| format!("{k}: {v:?} (half, split, f32)"))?)
@@ -2154,7 +2156,7 @@ fn load_image(ik: ImageKind, src: &str, opts: &[(&str, &str)], cache_dir: Option
                     "inputs" | "gpu_inputs" => {
                         inputs = Some(crate::gpu::dit::InputPrecision::parse(v).with_context(|| format!("{k}: {v:?} (half, split)"))?)
                     }
-                    k => bail!("unknown MiniMax-H3-Image option {k:?} (text_encoder, vae, device, attention, inputs)"),
+                    k => bail!("unknown MiniMax-H3-Image option {k:?} (text_encoder, vae, device, attention, inputs, conditioning_cache)"),
                 }
             }
             let te = match te {
@@ -2167,6 +2169,7 @@ fn load_image(ik: ImageKind, src: &str, opts: &[(&str, &str)], cache_dir: Option
             } else {
                 crate::minimax_h3::Pipeline::load(&dir, &te)?
             };
+            p.contexts.enabled = reuse;
             p.dit.gpu = gpu;
             p.vae.gpu = gpu;
             if attention.is_some() {
@@ -2192,6 +2195,15 @@ fn load_video(spec: &ModelSpec, opts: &[(&str, &str)], cache_dir: Option<&Path>)
     if super::video::avatar::is_source(src) {
         return Ok(VideoModel::Avatar(Box::new(super::video::avatar::Model::load(spec, cache_dir)?)));
     }
+    let mut reuse = true;
+    let mut parts = Vec::with_capacity(opts.len());
+    for &(k, v) in opts {
+        if k == "conditioning_cache" {
+            reuse = crate::sd::parse_flag(k, v)?;
+        } else {
+            parts.push((k, v));
+        }
+    }
     // LTX-2.5 or LTX-2.3: a release's repository id (the parts a run reads fetched) or a local
     // folder / transformer file.
     let ltx = if crate::ltx::is_repo(src) || crate::ltx::is_ltx(Path::new(src)) {
@@ -2202,10 +2214,13 @@ fn load_video(spec: &ModelSpec, opts: &[(&str, &str)], cache_dir: Option<&Path>)
             .map(|p| p.to_string_lossy().to_string())
     };
     if let Some(src) = ltx {
-        let pipe = crate::ltx::api::load_with_options(&src, opts, cache_dir)?;
+        let mut pipe = crate::ltx::api::load_with_options(&src, &parts, cache_dir)?;
+        pipe.contexts.enabled = reuse;
         return Ok(VideoModel::Ltx(Box::new(pipe)));
     }
-    let (pipe, steps) = crate::minimax_h3::video::load_with_options(src, opts, cache_dir)?;
+    let (mut pipe, steps) = crate::minimax_h3::video::load_with_options(src, &parts, cache_dir)?;
+    pipe.contexts.enabled = reuse;
+    pipe.references.enabled = reuse;
     Ok(VideoModel::H3 {
         pipe: Box::new(pipe),
         steps,

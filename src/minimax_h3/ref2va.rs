@@ -487,16 +487,37 @@ impl VideoPipeline {
             return Ok(out);
         }
         let t0 = Instant::now();
-        let cond = match cond {
-            Some(c) => c,
-            None => {
+        #[cfg(feature = "server")]
+        let key = std::cell::OnceCell::new();
+        #[cfg(feature = "server")]
+        let media_key = || *key.get_or_init(|| crate::conditioning::references(refs));
+        let contexts = if let Some(c) = cond {
+            std::sync::Arc::new(vec![c])
+        } else {
+            let build = || -> Result<Vec<Conditioning>> {
                 let vl = super::video::load_text_encoder(&self.dir, &self.text_encoder_dir, self.text_quant, true)?;
-                encode_presentation(&vl, &p.prompt, refs)?
-            }
+                Ok(vec![encode_presentation(&vl, &p.prompt, refs)?])
+            };
+            #[cfg(feature = "server")]
+            let result = self.contexts.resolve(
+                || crate::conditioning::prompts(&[&p.prompt], Some(media_key())),
+                build,
+                |c| super::video::context_bytes(c),
+            )?;
+            #[cfg(not(feature = "server"))]
+            let result = std::sync::Arc::new(build()?);
+            result
         };
+        let cond = &contexts[0];
         let t_enc = t0.elapsed().as_secs_f64();
         let t1 = Instant::now();
-        let (vis, aud) = self.encode_references(refs)?;
+        #[cfg(feature = "server")]
+        let encoded = self
+            .references
+            .resolve(media_key, || self.encode_references(refs), super::video::media_bytes)?;
+        #[cfg(not(feature = "server"))]
+        let encoded = std::sync::Arc::new(self.encode_references(refs)?);
+        let (vis, aud) = &*encoded;
         let t_ref = t1.elapsed().as_secs_f64();
         let cfg = &self.dit.cfg;
         let (c, patch) = (self.vae.cfg.latent_channels, cfg.patch[1]);
@@ -522,7 +543,7 @@ impl VideoPipeline {
         // audio noise.
         let mut rng = Rng::new(p.seed);
         let mut video = Vec::new();
-        for v in &vis {
+        for v in vis {
             let noise = rng.normals(v.lat.len());
             let noised: Vec<f32> = v
                 .lat
