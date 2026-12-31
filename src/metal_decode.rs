@@ -1027,6 +1027,9 @@ pub(crate) fn format_kernels_src(format: &str) -> Option<String> {
             }
         }
     }
+    if f == MvFmt::Gguf(GgmlType::Q8_0) {
+        let _ = writeln!(s, "MVH_Q80M(mvh_Q8_0_8m)");
+    }
     // A few rows at once (`mvt_<fmt>_1_<ks>`, see `MetalBackend::mvt_pipe`).
     for ks in [1, 2, 4] {
         let name = format!("mvt_{n}_1_{ks}");
@@ -1672,7 +1675,7 @@ fn dec_norm_after(g: &Graph) -> Vec<bool> {
     v
 }
 
-/// Decode plans (one-token and multi-token, a dispatch a token): Qwen4-Exp's hyper-connection
+/// Decode plans (one-token and multi-token): Qwen4-Exp's hyper-connection
 /// reads (`Ew::SiluScale(1 / hc)` of the down
 /// projection's outputs in place, the up projection of them, `Op::HcPre` of its outputs) as one
 /// kernel, `mvh_<fmt>_<L>` (L = 32 / hc lanes a row, the up projection's rows of at most L
@@ -5626,6 +5629,19 @@ impl MetalBackend {
                         return None;
                     };
                     let mw = MvWeight::new(w, dev, n_out, n_in)?;
+                    // The Q8_0 matrix kernel reads eight outputs per
+                    // threadgroup, four streams each. Keep the existing
+                    // per-token dispatch for other shapes and devices.
+                    let t =
+                        if mt && (n_in, hc, n) == (256, 4, 2048) && mw.fmt == MvFmt::Gguf(GgmlType::Q8_0) && mma_ok() && mma_fmt_on(mw.fmt)
+                        {
+                            self.named_pipeline("mvh_Q8_0_8m").filter(|&p| self.guard.limit(p) >= 128).map(|p| {
+                                let pipes = MvkPipe::Exact([(p, 32, 128); MVK_CLASSES.len()]);
+                                (pipes, ts(a) as u32, ts(out) as u32, ts(xn) as u32)
+                            })
+                        } else {
+                            None
+                        };
                     emit.push(MOp::Mv {
                         pipe: self.named_pipeline(&format!("mvh_{}_{}", mw.fmt.name(), 32 / hc))?,
                         nr: 4 * hc,
@@ -5636,7 +5652,7 @@ impl MetalBackend {
                         y: byte(out),
                         mode: MvMode::Store,
                         gate: byte(xn),
-                        t: None,
+                        t,
                         each: if mt { (ts(a) * 4, ts(out) * 4, ts(xn) * 4) } else { (0, 0, 0) },
                     });
                     (vec![rng(a, n_in), rng(xn, hc * n)], vec![rng(out, n)])
@@ -14249,6 +14265,58 @@ mod tests {
                 for i in 0..n {
                     let (a, b) = (y[8192 + i], y[4096 + i]);
                     assert!((a - b).abs() <= 1e-6 * m, "{fmt:?} hc {hc} output {i}: {a} vs {b} (largest {m})");
+                }
+                if fmt == MvFmt::Gguf(GgmlType::Q8_0) && hc == 4 && mma_chains(&be) {
+                    // Every column of a full or partial tile must match
+                    // the fused one-token kernel, including the second
+                    // tile and the gaps between rows.
+                    let mp = be.named_pipeline("mvh_Q8_0_8m").unwrap();
+                    const T: usize = 16;
+                    let (sx, sg, sy) = (n_in + 32, n_out + 8, n + 8);
+                    let input: Vec<_> = (0..T * (sx + sg)).map(|_| lcg(&mut seed) * 6.0).collect();
+                    assert!(be.ensure_staging(st, input.len() * 4, 2 * T * sy * 4));
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(input.as_ptr(), f.contents(st.x) as *mut f32, input.len());
+                    }
+                    for t in 1..=T {
+                        unsafe {
+                            std::ptr::write_bytes(f.contents(st.y) as *mut u32, 0, 2 * T * sy);
+                        }
+                        let (ok, _) = run_concurrent(&be, &f, std::slice::from_ref(&(0..1)), |e, _| {
+                            for j in 0..t {
+                                encode_mv(
+                                    e,
+                                    hpipe,
+                                    16,
+                                    4,
+                                    &w,
+                                    None,
+                                    (st.x, j * sx * 4),
+                                    (st.y, j * sy * 4),
+                                    MvMode::Store,
+                                    (st.x, (T * sx + j * sg) * 4),
+                                );
+                            }
+                            encode_mvk_t(
+                                e,
+                                (mp, 32, 128),
+                                &w,
+                                None,
+                                MvMode::Store,
+                                t,
+                                (st.x, 0),
+                                (st.y, T * sy * 4),
+                                (st.x, T * sx * 4),
+                                (sx, sy, sg),
+                            );
+                        });
+                        assert!(ok);
+                        let y = unsafe { std::slice::from_raw_parts(f.contents(st.y) as *const u32, 2 * T * sy) };
+                        let (want, got) = y.split_at(T * sy);
+                        for (i, (a, b)) in want.iter().zip(got).enumerate() {
+                            assert_eq!(a, b, "{t} tokens, output {i}");
+                        }
+                    }
                 }
                 for b in [db.id, sb.id] {
                     unsafe { (f.void)(b, f.s_release) };

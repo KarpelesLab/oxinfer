@@ -1783,6 +1783,28 @@ order with the same 137-token contexts and 64 timed steps as above.
 eight sessions. After 128 and 512 prompt tokens the 48 greedy IDs
 and top-five log probabilities matched the prior build bit for bit.
 
+**Batched hyper-connection reads.** Both GGUFs store the 256-input
+up projections in Q8_0. The fused read now handles up to eight tokens
+per tile on the same GPUs. Its eight matrix rows cover four streams
+for each of two outputs. It sums the chunks and then the streams in
+the same order as the one-token kernel.
+
+The table shows median aggregate tokens/s on the M3 Ultra. Both builds
+included the IQ4_XS change and ran four times with the contexts and
+timing above. At two sessions throughput stayed within 1%. On each file,
+all logits matched independent sessions at 350 positions. After 128 and
+512 prompt tokens, the 32 greedy IDs and top-five log probabilities
+matched the earlier build.
+
+| GGUF | Sessions | Per-token reads | Batched reads |
+|---|---:|---:|---:|
+| GSQ-RCO IQ2_S | 4 | 236.0 | 242.3 |
+| GSQ-RCO IQ2_S | 6 | 276.0 | 288.5 |
+| GSQ-RCO IQ2_S | 8 | 308.3 | 325.0 |
+| UD-Q4_K_M | 4 | 245.3 | 250.6 |
+| UD-Q4_K_M | 6 | 305.7 | 316.2 |
+| UD-Q4_K_M | 8 | 349.8 | 366.2 |
+
 **The CPU.** `forward_batch` takes Qwen4 on the CPU too (`QwenModel::exp_forward_rows`):
 the rows are the columns of the layers' matmuls (the hyper-connections' mixes, the Gated
 DeltaNet and attention projections, the routers and the experts), and each row's n-gram

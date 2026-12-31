@@ -1849,6 +1849,40 @@ inline void mma_w(MQ4 f, uint row, uint c, uint fc, thread float4& wl, thread fl
     wh = q4_dq(u.y >> sh, d, o);
 }
 inline uint mma_xo(MQ4 f, uint c, uint k) { return c * 32 + 4 * k; }
+// Eight rows by eight tokens. The weight and activation fragments hold
+// two float4s per lane, with a separate matrix product per component.
+// Split the chain at four only for IQ4_XS, as its one-token dot does.
+template <bool Split>
+inline float2 mma_dot(float4 wl, float4 wh, float4 xa, float4 xb, uint fr) {
+#pragma clang fp contract(off)
+    float2 m[4];
+#pragma unroll
+    for (uint e = 0; e < 4; e++) {
+        simdgroup_float8x8 ma, mb, mc = make_filled_simdgroup_matrix<float, 8, 8>(-0.f);
+        ma.thread_elements()[0] = wl[e];
+        ma.thread_elements()[1] = wh[e];
+        if (Split) {
+            // wdot adds two independent four-term chains. Zero the
+            // other four inputs of each matrix product to keep that
+            // order, then add the halves before the horizontal sum.
+            simdgroup_float8x8 mc1 = mc;
+            mb.thread_elements()[0] = fr < 4 ? xa[e] : 0.f;
+            mb.thread_elements()[1] = fr < 4 ? xb[e] : 0.f;
+            simdgroup_multiply_accumulate(mc, ma, mb, mc);
+            mb.thread_elements()[0] = fr >= 4 ? xa[e] : 0.f;
+            mb.thread_elements()[1] = fr >= 4 ? xb[e] : 0.f;
+            simdgroup_multiply_accumulate(mc1, ma, mb, mc1);
+            m[e] = float2(mc.thread_elements()[0], mc.thread_elements()[1])
+                 + float2(mc1.thread_elements()[0], mc1.thread_elements()[1]);
+        } else {
+            mb.thread_elements()[0] = xa[e];
+            mb.thread_elements()[1] = xb[e];
+            simdgroup_multiply_accumulate(mc, ma, mb, mc);
+            m[e] = float2(mc.thread_elements()[0], mc.thread_elements()[1]);
+        }
+    }
+    return (m[0] + m[1]) + (m[2] + m[3]);
+}
 // SP > 1 (matrices of few rows, whose threadgroups of 8 rows are too few for the GPU): SP times
 // the SIMD-groups, each running 1 / SP of the batches of lanes; their sums go through
 // threadgroup memory (`xs`) to the first SIMD-groups, which take the butterfly's last steps
@@ -1898,34 +1932,9 @@ inline void mvk_mma(W w, W w2, device const float* x, device float* y, device co
 #pragma unroll
                     for (uint j = 0; j < NT; j++) {
                         float4 xa = *(device const float4*)(xr[j][0] + xo), xb = *(device const float4*)(xr[j][1] + xo);
-                        float2 m[4];
-#pragma unroll
-                        for (uint e = 0; e < 4; e++) {
-                            simdgroup_float8x8 ma, mb, mc = make_filled_simdgroup_matrix<float, 8, 8>(-0.f);
-                            ma.thread_elements()[0] = wl[e];
-                            ma.thread_elements()[1] = wh[e];
-                            if (is_same<W, MIQ4_XS>::value) {
-                                // wdot adds two independent four-term chains. Zero the
-                                // other four inputs of each matrix product to keep that
-                                // order, then add the halves before the horizontal sum.
-                                simdgroup_float8x8 mc1 = mc;
-                                mb.thread_elements()[0] = fr < 4 ? xa[e] : 0.f;
-                                mb.thread_elements()[1] = fr < 4 ? xb[e] : 0.f;
-                                simdgroup_multiply_accumulate(mc, ma, mb, mc);
-                                mb.thread_elements()[0] = fr >= 4 ? xa[e] : 0.f;
-                                mb.thread_elements()[1] = fr >= 4 ? xb[e] : 0.f;
-                                simdgroup_multiply_accumulate(mc1, ma, mb, mc1);
-                                m[e] = float2(mc.thread_elements()[0], mc.thread_elements()[1])
-                                     + float2(mc1.thread_elements()[0], mc1.thread_elements()[1]);
-                            } else {
-                                mb.thread_elements()[0] = xa[e];
-                                mb.thread_elements()[1] = xb[e];
-                                simdgroup_multiply_accumulate(mc, ma, mb, mc);
-                                m[e] = float2(mc.thread_elements()[0], mc.thread_elements()[1]);
-                            }
-                        }
-                        v[l][j][0] += d * ((m[0].x + m[1].x) + (m[2].x + m[3].x));
-                        v[l][j][1] += d * ((m[0].y + m[1].y) + (m[2].y + m[3].y));
+                        float2 dot8 = mma_dot<is_same<W, MIQ4_XS>::value>(wl, wh, xa, xb, fr);
+                        v[l][j][0] += d * dot8.x;
+                        v[l][j][1] += d * dot8.y;
                     }
                 }
             }
@@ -3743,6 +3752,54 @@ MV_SIG(NAME) { MQ4 f = { wb + p.w_off, (device const half*)(sb + p.s_off), p.n_i
     mvh_body<MQ4, X32, 32, L>(f, x, y, p, tg, sg, lane, gate); }
 #define MVH_IQ4(NAME, L, KS) \
 MV_SIG(NAME) { IQ4_TABLE MIQ4_XS f = { wb + p.w_off, p.gpr, kvt }; mvh_body<MIQ4_XS, X32, 32, L>(f, x, y, p, tg, sg, lane, gate); }
+
+// Qwen4's batched Q8_0 up projection and read. The eight matrix rows
+// are two outputs by four streams, the columns up to eight tokens.
+// Each chunk uses the same dot as q8_0_dot. Combine the eight chunks
+// in mvh_body's XOR tree, then visit the four streams in order.
+inline void mvh_q80_m(MQ8_0 w, device const float* x, device float* y, constant MVK& q, uint tg, uint sg, uint lane,
+                       device const float* xn) {
+    constant MV& p = q.m;
+    const uint n = p.n_out / 4;
+    const uint fr = 4 * (lane / 16) + (lane % 8) / 2, fc = 4 * ((lane / 8) % 2) + 2 * (lane % 2);
+    const uint i = tg * (p.rows_per_tg / 4) + 2 * sg + fr / 4;
+    const uint row = i + n * (fr % 4);
+    for (uint t0 = 0; t0 < q.ntok; t0 += 8) {
+        const uint t = t0 + fc;
+        device const float4* xa = (device const float4*)(x + (ulong)(t < q.ntok ? t : t0) * q.sx);
+        device const float4* xb = (device const float4*)(x + (ulong)(t + 1 < q.ntok ? t + 1 : t0) * q.sx);
+        float2 v[8];
+#pragma unroll
+        for (uint c = 0; c < 8; c++) {
+            float4 wl, wh;
+            mma_w(w, row, c, fc, wl, wh);
+            const float d = mma_scale(w, row, c);
+            float4 a = xa[c * 8 + fr] * 0.25f, b = xb[c * 8 + fr] * 0.25f;
+            a = a / (1.0f + exp(-a));
+            b = b / (1.0f + exp(-b));
+            v[c] = d * mma_dot<false>(wl, wh, a, b, fr);
+        }
+        {
+#pragma clang fp contract(off)
+#pragma unroll
+            for (uint o = 1; o < 8; o *= 2)
+#pragma unroll
+                for (uint c = 0; c < 8; c += 2 * o) v[c] += v[c + o];
+        }
+        float2 g[4];
+        for (uint j = 0; j < 4; j++) g[j] = simd_shuffle(v[0], (lane & ~6u) + 2 * j);
+        if ((fr % 4) == 0) {
+            for (uint k = 0; k < 2; k++) {
+                if (t + k >= q.ntok) break;
+                float sum = 0.f;
+                for (uint j = 0; j < 4; j++) sum += xn[(ulong)(t + k) * q.sgate + j * n + i] / (1.0f + precise::exp(-g[j][k]));
+                y[(ulong)(t + k) * q.sy + i] = sum * 0.25f;
+            }
+        }
+    }
+}
+#define MVH_Q80M(NAME) \
+MVK_SIG(NAME) { mvh_q80_m(MQ8_0{wb + q.m.w_off, q.m.gpr}, x, y, q, tg, sg, lane, gate); }
 
 kernel void dec_ew(device const float* a [[buffer(0)]], device const float* b [[buffer(1)]], device float* out [[buffer(2)]],
                    constant float4& p [[buffer(3)]], constant uint& n [[buffer(4)]], uint i [[thread_position_in_grid]]) {
