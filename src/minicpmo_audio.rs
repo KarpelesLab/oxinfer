@@ -6,7 +6,7 @@ use crate::bert::{LayerNorm, gelu_erf};
 use crate::ggml::{GgmlType, GgufMatrix};
 use crate::kernels::{add_inplace, for_chunks};
 use crate::model::{Lin, linear_multi};
-use crate::safetensors::ModelFiles;
+use crate::safetensors::{ModelFiles, TensorInfo};
 use crate::whisper::mel;
 use anyhow::{Context, Result, ensure};
 use std::path::Path;
@@ -34,10 +34,10 @@ struct Projection {
     no: usize,
 }
 
-fn check_shape(files: &ModelFiles, name: &str, shape: &[usize]) -> Result<()> {
+fn check_shape<'a>(files: &'a ModelFiles, name: &str, shape: &[usize]) -> Result<&'a TensorInfo> {
     let info = files.info(name).with_context(|| format!("missing MiniCPM-o audio tensor {name}"))?;
     ensure!(info.shape == shape, "{name} has shape {:?}, expected {shape:?}", info.shape);
-    Ok(())
+    Ok(info)
 }
 
 impl Projection {
@@ -45,8 +45,8 @@ impl Projection {
         let no = shape[0];
         let ni = shape[1..].iter().product();
         let key = format!("{name}.weight");
-        check_shape(files, &key, shape)?;
-        ensure!(files.info(&key).unwrap().dtype == "F16", "{key} must have F16 weights");
+        let info = check_shape(files, &key, shape)?;
+        ensure!(info.dtype == "F16", "{key} must have F16 weights");
         let w = Lin::gguf(GgufMatrix::from_bytes(GgmlType::F16, files.bytes(&key)?, no, ni)?);
         let b = if bias {
             let key = format!("{name}.bias");
@@ -235,10 +235,12 @@ impl Audio {
             let mut used = frames;
             if pcm16k.len() > mel::CHUNK_SAMPLES {
                 // The processor stacks 30-second chunks with zero mel padding.
-                // For a partial last chunk only keys visible from its last
-                // requested output are needed. The padding mask uses mel frames.
+                // The padding mask limits attention keys by the number of
+                // mel frames. Keep enough zero padding for the last visible
+                // key, and all real frames for the convolution's right tap.
                 features[frames * MELS..].fill(0.0);
-                used = 2 * (count * POOL).next_multiple_of(CHUNK).min(frames);
+                let keys = (count * POOL).next_multiple_of(CHUNK).min(frames);
+                used = frames.max(2 * keys);
             }
             let conv = self.conv1.conv_gelu(&features[..used * MELS], 1);
             let mut x = self.conv2.conv_gelu(&conv, 2);
@@ -252,10 +254,10 @@ impl Audio {
             let mut h = self.first.forward(&x[..count * POOL * WIDTH]);
             h.iter_mut().for_each(|v| *v = v.max(0.0));
             let y = self.second.forward(&h);
-            for group in y.chunks_exact(POOL * EMBED) {
+            for group in y.as_chunks::<{ POOL * EMBED }>().0 {
                 let start = out.len();
                 out.extend_from_slice(&group[..EMBED]);
-                for row in group[EMBED..].chunks_exact(EMBED) {
+                for row in group[EMBED..].as_chunks::<EMBED>().0 {
                     add_inplace(&mut out[start..], row);
                 }
                 for v in &mut out[start..] {
@@ -265,5 +267,112 @@ impl Audio {
         }
         ensure!(out.iter().all(|v| v.is_finite()), "non-finite MiniCPM-o audio embedding");
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hops_convolutions_and_pooling_round_at_different_boundaries() {
+        for (samples, want) in [
+            (0, 0),
+            (1280, 0),
+            (1281, 1),
+            (1600, 1),
+            (2880, 1),
+            (2881, 2),
+            (16_000, 10),
+            (480_000, 300),
+            (481_280, 300),
+            (481_281, 301),
+        ] {
+            assert_eq!(token_count(samples), want, "{samples} samples");
+        }
+    }
+
+    #[test]
+    fn each_query_sees_the_whole_second_and_all_earlier_seconds() {
+        // Zero scores make the result the mean index of visible keys.
+        let n = 103;
+        let q = vec![0.0; n * WIDTH];
+        let v: Vec<_> = (0..n * WIDTH).map(|i| (i / WIDTH) as f32).collect();
+        let out = crate::gpu::on_cpu(|| chunk_attention(&q, &q, &v));
+        for (i, row) in out.as_chunks::<WIDTH>().0.iter().enumerate() {
+            let mean = match i {
+                0..50 => 24.5,
+                50..100 => 49.5,
+                _ => 51.0,
+            };
+            assert!(row.iter().all(|v| (v - mean).abs() < 1e-4), "query {i}");
+        }
+    }
+
+    #[test]
+    fn plain_whisper_files_do_not_claim_the_audio_projector() {
+        use crate::gguf::{Header, Tensor, Value, own_names};
+        let mut h = Header::default();
+        h.meta.insert("general.architecture".into(), Value::Str("whisper".into()));
+        h.meta.insert("d_model".into(), Value::U(1024));
+        h.meta.insert("audio_pool_step".into(), Value::U(5));
+        assert!(!own_names(&h));
+        h.tensors.push(Tensor {
+            name: "audio_projector.linear1.weight".into(),
+            ..Tensor::default()
+        });
+        assert!(own_names(&h));
+    }
+
+    #[test]
+    fn audio_sidecar_matches_reference() {
+        let Some(path) = std::env::var_os("OXINFER_TEST_MINICPMO_AUDIO") else {
+            return;
+        };
+        let a = load(Path::new(&path)).unwrap();
+        assert_eq!(a.output_dim(), 2048);
+        assert!(a.encode(&[]).is_err());
+        assert!(a.encode(&[0.0; 1280]).is_err());
+        assert!(a.encode(&[f32::NAN; 2000]).is_err());
+        // Deterministic noise bursts extend across the first attention
+        // boundary and end inside a mel hop. Reference from the F16
+        // sidecar using NumPy, the supplied mel bank and an explicit mask.
+        let mut state = 7u32;
+        let pcm: Vec<_> = (0..496_321)
+            .map(|i| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                if i % 4000 < 2400 {
+                    ((state >> 16) as f32 - 32768.0) / 131072.0
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let y = crate::gpu::on_cpu(|| a.encode(&pcm[..19_337])).unwrap();
+        assert_eq!(y.len(), 12 * 2048);
+        let n = y.len();
+        for (i, want) in [
+            (0, -0.03870436),
+            (1, -0.05977814),
+            (23, -0.03889127),
+            (567, 0.04966496),
+            (2047, 0.01585754),
+            (n - 2020, -0.00749456),
+            (n - 114, 0.00453604),
+            (n - 1, -0.0361174),
+        ] {
+            assert!((y[i] - want).abs() < 5e-4, "value {i} was {}, expected {want}", y[i]);
+        }
+        let norm = y.iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!((norm - 7.0072556).abs() < 0.01, "output norm was {norm}");
+
+        // The last chunk has 103 real mel frames. The 101st is read by
+        // conv1 even though pooling only returns ten more embeddings.
+        let y = crate::gpu::on_cpu(|| a.encode(&pcm)).unwrap();
+        assert_eq!(y.len(), 310 * 2048);
+        for (i, want) in [(0, -0.07864394), (23, -0.00575794), (2047, 0.02074985)] {
+            let v = y[309 * 2048 + i];
+            assert!((v - want).abs() < 5e-4, "last row value {i} was {v}, expected {want}");
+        }
     }
 }
