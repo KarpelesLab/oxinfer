@@ -126,7 +126,7 @@ fn common_prefix(prompts: &[Vec<u32>]) -> usize {
     }
     let mut prefix = prompts[0].as_slice();
     for ids in &prompts[1..] {
-        let n = prefix.iter().zip(ids).take_while(|(a, b)| a == b).count();
+        let n = crate::snapshot::common_tokens(prefix, ids);
         prefix = &prefix[..n];
     }
     prefix.len().min(prompts.iter().map(Vec::len).min().unwrap().saturating_sub(1))

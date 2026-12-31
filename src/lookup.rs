@@ -468,7 +468,7 @@ impl Lookup {
         let common = if self.toks[..n] == tokens[..n] {
             n
         } else {
-            self.toks.iter().zip(tokens).take_while(|(a, b)| a == b).count()
+            crate::snapshot::common_tokens(&self.toks, tokens)
         };
         self.truncate(common);
         self.extend(&tokens[common..]);

@@ -218,8 +218,25 @@ pub fn hash64(parts: &[&[u8]]) -> u64 {
     h
 }
 
-fn tokens_bytes(tokens: &[u32]) -> Vec<u8> {
-    tokens.iter().flat_map(|t| t.to_le_bytes()).collect()
+/// The length of the common token prefix. Call [`media_agree`] as well
+/// before reusing entries that may contain image or audio placeholders.
+pub fn common_tokens(a: &[u32], b: &[u32]) -> usize {
+    common_prefix(a, b)
+}
+
+/// Slice equality lets the platform compare entire blocks at a time.
+/// Locate the exact first difference only in the mismatching block
+/// or the short tail. Also used for partial messages in the pool.
+pub(crate) fn common_prefix<T: Eq>(a: &[T], b: &[T]) -> usize {
+    const BLOCK: usize = 64;
+    let mut n = 0;
+    for (left, right) in a.as_chunks::<BLOCK>().0.iter().zip(b.as_chunks::<BLOCK>().0) {
+        if left != right {
+            break;
+        }
+        n += BLOCK;
+    }
+    n + a[n..].iter().zip(&b[n..]).take_while(|(l, r)| l == r).count()
 }
 
 /// Element types of sections.
@@ -1200,7 +1217,7 @@ impl PromptCache {
             .flat_map(|&(p, h)| [(p as u64).to_le_bytes(), h.to_le_bytes()])
             .flatten()
             .collect();
-        let h = hash64(&[model.as_bytes(), &tokens_bytes(tokens), &m]);
+        let h = hash64(&[model.as_bytes(), &as_bytes(tokens), &m]);
         self.dir.join(format!("{h:016x}-{}.{EXT}", tokens.len()))
     }
 
@@ -1210,22 +1227,18 @@ impl PromptCache {
     /// is left to feed. The prompt's soft tokens (`media`, see [`MediaMarks`]) must be the
     /// snapshot's in the part used.
     pub fn best(&self, model: &str, ids: &[u32], media: &[(usize, u64)], truncatable: bool) -> Option<(&CacheEntry, usize)> {
-        let mut best: Option<(&CacheEntry, usize)> = None;
-        for e in self.entries.iter().filter(|e| e.model == model) {
-            let common = e.tokens.iter().zip(ids).take_while(|(a, b)| a == b).count();
-            let common = media_agree(&e.media, media, common);
-            let usable = if truncatable {
-                common.min(ids.len().saturating_sub(1))
-            } else if common == e.tokens.len() && common < ids.len() {
-                common
+        let (_, head) = ids.split_last()?;
+        self.best_by(model, |e| {
+            let common = if truncatable {
+                common_tokens(&e.tokens, head)
+            } else if head.starts_with(&e.tokens) {
+                e.tokens.len()
             } else {
-                0
+                return 0;
             };
-            if usable > 0 && best.is_none_or(|b| usable > b.1 || (usable == b.1 && e.tokens.len() < b.0.tokens.len())) {
-                best = Some((e, usable));
-            }
-        }
-        best
+            let usable = media_agree(&e.media, media, common);
+            if truncatable || usable == e.tokens.len() { usable } else { 0 }
+        })
     }
 
     /// [`PromptCache::best`] with the caller's count of the tokens of a snapshot that are
@@ -1366,6 +1379,20 @@ impl PromptCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefix_blocks_find_exact_divergence_and_shorter_inputs() {
+        let a: Vec<_> = (0..1027).map(|i| (i as u32).wrapping_mul(0x12345678)).collect();
+        let mut b = a.clone();
+        for i in 0..a.len() {
+            assert_eq!(common_tokens(&a[..i], &b), i);
+            assert_eq!(common_tokens(&a, &b[..i]), i);
+            b[i] ^= 1 << (i % 32);
+            assert_eq!(common_tokens(&a, &b), i);
+            b[i] = a[i];
+        }
+        assert_eq!(common_tokens(&a, &b), a.len());
+    }
 
     /// Two threads writing one snapshot path at once: each write is whole, both succeed, no
     /// temporary file stays.

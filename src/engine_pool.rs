@@ -432,25 +432,22 @@ fn same_media(a: &Attachments, b: &Attachments) -> bool {
             && a.pan_and_scan == b.pan_and_scan)
 }
 
-/// Whether two messages differ by the paths of their attachments only.
-fn same_but_paths(a: &Message, b: &Message) -> bool {
-    a.content == b.content && a.parts == b.parts && a.tool_calls == b.tool_calls && a.name == b.name && same_media(&a.media, &b.media)
-}
-
 /// How much of `new`'s beginning `old` has: the length of the leading messages they share and of
 /// the common start of the first that differs if at least [`MIN_PARTIAL`] (bytes of content).
 fn shared(old: &[Message], new: &[Message]) -> usize {
     let mut n = 0;
     for (a, b) in old.iter().zip(new) {
-        if a.role != b.role {
+        // Two paths can refer to the same attachment. Differences in
+        // reasoning or tool-result order can change the rendered prefix.
+        if a.role != b.role || a.task != b.task || a.call != b.call || a.reasoning != b.reasoning || !same_media(&a.media, &b.media) {
             break;
         }
-        if a == b || same_but_paths(a, b) {
+        if a.content == b.content && a.parts == b.parts && a.tool_calls == b.tool_calls && a.name == b.name {
             n += a.content.len() + 1;
             continue;
         }
-        if same_media(&a.media, &b.media) {
-            let c = a.content.bytes().zip(b.content.bytes()).take_while(|(x, y)| x == y).count();
+        if a.content.len().min(b.content.len()) >= MIN_PARTIAL {
+            let c = crate::snapshot::common_prefix(a.content.as_bytes(), b.content.as_bytes());
             if c >= MIN_PARTIAL {
                 n += c;
             }
@@ -1997,6 +1994,19 @@ mod tests {
             }
         });
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn slot_affinity_stops_at_changed_reasoning_and_tool_result_order() {
+        let a = [Message::assistant("answer"), Message::user("the next request")];
+        let mut b = a.clone();
+        b[0].reasoning = Some("extra reasoning".into());
+        assert_eq!(shared(&a, &b), 0);
+        let mut a = a;
+        a[0].role = Role::Tool;
+        let mut b = a.clone();
+        b[0].call = Some(1);
+        assert_eq!(shared(&a, &b), 0);
     }
 
     #[test]

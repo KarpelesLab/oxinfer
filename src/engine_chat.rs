@@ -830,11 +830,9 @@ impl Engine {
         // With other sessions of the model: what follows runs in the group's turns.
         // (Waiting turns go to the shortest prompts first: what this one has left, as far as
         // the cache in memory goes.)
-        let fresh = ids.len()
-            - self
-                .chat_ids
-                .as_ref()
-                .map_or(0, |c| c.iter().zip(&ids).take_while(|(a, b)| a == b).count());
+        let common = |c: &[u32]| crate::snapshot::common_tokens(c, &ids);
+        let held = self.chat_ids.as_deref().map_or(0, common);
+        let fresh = ids.len() - held;
         // (Whatever way the request ends, its note of a pass left to the host is not the
         // thread's next request's: `crate::batch::on_host`. One left by the model's load on
         // this thread is this request's: it is the reason its passes are the host's.)
@@ -900,7 +898,6 @@ impl Engine {
         let first_soft = media.marks.first().map_or(usize::MAX, |m| m.0);
         let marks_before = |b: usize| &media.marks[..media.marks.partition_point(|m| m.0 < b)];
         let truncatable = self.lm.truncatable();
-        let common = |c: &[u32]| c.iter().zip(&ids).take_while(|(a, b)| a == b).count();
         // What the cache in memory saves: all of it when the conversation extends it, else the
         // common prefix as far as the cache can be cut back (models without recurrent state: all
         // of it; Inkling-2, DeepSeek V4, Qwen3.5: to a checkpoint, see `prompt_checkpoints`).
@@ -931,7 +928,7 @@ impl Engine {
         // (Nothing of a session a device computed before it was taken out of use.)
         let mut skip = match self.chat_ids.take() {
             Some(c) if self.context_len() == c.len() && !self.device_left() => {
-                let n = crate::snapshot::media_agree(self.session_media(), &media.marks, common(&c));
+                let n = crate::snapshot::media_agree(self.session_media(), &media.marks, held);
                 if exact {
                     let (passes, keys) = (std::mem::take(&mut self.passes), std::mem::take(&mut self.pass_keys));
                     let at = cuts.kept(self, &ids, &passes, &keys, (n.min(ids.len() - 1), n), &|p| {
@@ -1904,9 +1901,7 @@ impl<'a> PromptCuts<'a> {
             self.rendered += 1;
         }
         let prompt = prompt.ok().and_then(|(p, _)| p.encode(&e.tok).ok());
-        self.at[i] = Some(prompt.map_or(0, |p| {
-            p.iter().zip(ids).take_while(|(a, b)| a == b).count().min(p.len().saturating_sub(1))
-        }));
+        self.at[i] = Some(prompt.map_or(0, |p| crate::snapshot::common_tokens(&p, ids).min(p.len().saturating_sub(1))));
     }
 
     /// The cuts of the turns rendered so far, ascending: past the head and before the last
@@ -2072,7 +2067,7 @@ pub fn shared_prefix_len(
         fmt.first_turn_prompt(system.as_deref(), c.think, &c.tools, &chat::Prompt::new())
     };
     let Ok(head) = head.encode(tok) else { return 0 };
-    head.iter().zip(ids).take_while(|(a, b)| a == b).count()
+    crate::snapshot::common_tokens(&head, ids)
 }
 
 /// [`conversation_ids`] for messages with attachments: `media` gives the placeholders of a

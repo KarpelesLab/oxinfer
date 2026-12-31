@@ -3812,7 +3812,7 @@ fn run_chat_rendered<M: oxinfer::dspark::CheckpointTarget + oxinfer::intervene::
             // What the session keeps: the tokens it shares with the prompt (one at least is
             // left to feed), as far back as it can go.
             let n = model.session_len(&sess);
-            let common = held.iter().zip(&ids).take_while(|(a, b)| a == b).count().min(ids.len() - 1);
+            let common = oxinfer::snapshot::common_tokens(&held, &ids).min(ids.len() - 1);
             let keep = if common >= n { n } else { model.reachable(&sess, common) };
             if keep < n {
                 if keep == 0 {
@@ -6240,7 +6240,7 @@ fn run_dspark_rendered<M: oxinfer::dspark::CheckpointTarget<Sess: Clone>>(
         // is left to feed), as far back as the target and the draft can both go. A reply's last
         // token that was committed but never run is not in the session: the prompt brings it.
         let n = model.session_len(&dec.sess);
-        let common = held.iter().zip(&ids).take_while(|(a, b)| a == b).count().min(ids.len() - 1);
+        let common = oxinfer::snapshot::common_tokens(&held, &ids).min(ids.len() - 1);
         let keep = if common >= n { n } else { dec.reachable(common) };
         if keep < n {
             if keep == 0 {
