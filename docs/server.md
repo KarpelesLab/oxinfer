@@ -48,7 +48,7 @@ img = client.images.generate(model="sd", prompt="a lighthouse at dusk", size="51
 | `GET /health` (also `/v1/health`, no key needed) | | `{"status": "ok", "degraded", "warnings"}`: `degraded` is true when the process runs slower than its hardware allows, and `warnings` says why (the GPU's matrix-unit kernels failed to compile, so everything runs on the slower kernels; a kernel's pipeline failed; the GPU backend failed to start and the CPU took over). The same pair is in `GET /api/web/activity`, each warning is printed to the server log as a `[WARNING: ...]` line when it happens, `gpu::warnings()` returns them in the library and `oxi_warnings()` in C |
 | `GET /v1/models`, `/v1/models/{id}` | all | the whitelist, with `kind` and `loaded`; a chat model, once loaded, also has `capabilities` (`["completion", "vision"]` when it takes images, else `["completion"]`) and `modalities` (`{"input": ["text", "image"], "output": ["text"]}`) |
 | `POST /v1/chat/completions` | chat (Gemma 4 / 3, Qwen 3.5 / 3.8 / 3, Llama 3, Mistral Large 4, DeepSeek V4, Core ML) | system / developer, multi-turn, `image_url` (data: or http(s) URLs) and `video_url` parts (vision checkpoints; [other clients' image parts and what a text model answers](#images-from-clients)), `input_audio` (Gemma 4), `tools` / `tool_choice` (`auto`, `none`, `required` or a function: forced calls) with `tool_calls` out, `response_format` (`json_object`, `json_schema`: constrained decoding), `logprobs` / `top_logprobs`, `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `no_repeat_ngram_size` (an extension, as transformers' `generate`: no n-gram of that many tokens twice in the context, the prompt included), `max_tokens` / `max_completion_tokens`, `stop`, `seed`, `n`, `stream` (SSE, `stream_options.include_usage`), thinking with `reasoning_effort` (`none` off, anything else on; DeepSeek V4.1 also takes it as its reasoning budget: a number from 1 to 100, `low` / `minimal` 50, `medium` / `high` / `xhigh` 75, `max` 100, and DeepSeek V4 `max`), `enable_thinking` or `chat_template_kwargs.enable_thinking`, returned as `reasoning_content`; an assistant message's `reasoning_content` sent back (written where the model's template keeps it: DeepSeek V4 / V4.1 for the turns their encoder keeps the reasoning of, after the last user message and all of them with tools; most others in the current tool loop or in every past reply, see [the formats against their templates](tool-calling.md#the-chat-formats-against-the-models-templates)); tools with a `namespace` (declared and called as `NAMESPACE::NAME`, DeepSeek V4.1's naming; such calls come back with their `namespace`); for DeepSeek V4 / V4.1, their encoder's other inputs under its own names ([details](deepseek-v4.md#reminders-tasks-response-format-and-kept-reasoning)): messages of role `latest_reminder`, `task` on a user or assistant message (`action`, `query`, `authority`, `domain`, `title`, `read_url`), `drop_thinking` (`false` keeps the reasoning of past replies in the prompt; also read from `chat_template_kwargs`; `truncate_history_thinking`, the Nemotron-H templates' name, is read the same way, and `true` makes [Nemotron-Labs Cascade 3](nemotron.md#chat-format) drop the reasoning of the replies before the last user message, which its template keeps by default), `response_format` also written in the system message, and for V4.1 `image_url` parts in a `tool` message's content (other models refuse images in a tool result, a reminder or a task); `modalities: ["text", "audio"]` with `audio` (LFM3-Omni, Haru: a spoken reply, [below](#spoken-replies-lfm3-omni-haru)) |
-| `POST /v1/responses`, `/v1/responses/input_tokens` | chat | [Responses API](#responses-api), including streamed events, structured output, function tools and input token counts |
+| `POST /v1/responses`, `/v1/responses/input_tokens` | chat | [Responses API](#responses-api), including [background jobs](#background-responses), streamed events, structured output, function tools and input token counts |
 | `POST /v1/messages`, `/v1/messages/count_tokens` | chat | Anthropic's Messages API (Claude Code, the `anthropic` SDKs): see [below](#anthropic-messages-api) |
 | `POST /v1/tokenize`, `POST /v1/detokenize` | chat | [Inspect the tokenizer](#tokenization) for raw text, a chat prompt or token IDs |
 | `POST /v1/completions` | chat | raw continuations and fill-in-the-middle with `suffix`, `prompt` as text, texts or token ids, `echo`, `stop`, `stream` |
@@ -406,8 +406,9 @@ The endpoint is stateless by default. Keep the input and append the
 previous output items to continue a conversation. Repeating `instructions`
 keeps the same system prompt. The usual prompt cache, conversation dates
 and cluster routing apply. An optional [in-memory store](#stored-responses)
-lets a client send a response ID instead. Background jobs, stored prompts,
-item references and server-managed conversation objects are unavailable.
+lets a client send a response ID or run a [background job](#background-responses).
+Stored prompt templates, item references and server-managed conversation objects
+are unavailable.
 
 - For tools, use `{"type":"function","name":"lookup","parameters":{...}}`.
   Append the returned `function_call` items, then a `function_call_output`
@@ -457,7 +458,7 @@ client.responses.delete(reply.id)
   a response. The expanded request must fit `--max-body-mb`.
 - `GET /v1/responses/ID` returns the response. `DELETE /v1/responses/ID`
   removes it. Each stored reply owns its full history, so deleting a parent
-  leaves its children intact. The oldest replies go first when the byte
+  leaves its children intact. The oldest finished replies go first when the byte
   limit or 4,096 entries would be exceeded. If one entry exceeds the limit,
   generation returns HTTP 413 or a streamed `response.failed`. A restart
   clears the store. The [prompt cache](sessions.md) is independent.
@@ -472,6 +473,42 @@ client.responses.delete(reply.id)
   `store=true` or `previous_response_id` run on the addressed server.
   For a peer-only model, connect directly to its server or use explicit
   history. Forwarded requests cannot use the store.
+
+#### Background responses
+
+With [response storage](#stored-responses) enabled, send
+`"background": true` to `POST /v1/responses`. This implies `store: true`.
+Keep the returned ID and poll `GET /v1/responses/ID` on the same server
+with the same key. The initial response has status `queued`. The server
+reports `in_progress` during generation. Both `completed` and `incomplete`
+results can be continued with `previous_response_id`.
+
+```python
+import time
+
+job = client.responses.create(
+    model="qwen", input="Explain how tides work.", background=True,
+)
+while job.status in ("queued", "in_progress"):
+    time.sleep(1)
+    job = client.responses.retrieve(job.id)
+if job.status in ("completed", "incomplete"):
+    print(job.output_text)
+else:
+    print(job.status, job.error)
+```
+
+- `client.responses.cancel(job.id)` sends `POST /v1/responses/ID/cancel`.
+  Repeating it returns the terminal response, including its result if
+  generation finished first. Deleting an active job also stops it.
+- Disconnecting after submission leaves the job running. Background
+  mode rejects `stream: true` and `store: false`. The normal local
+  model queue, session limits and user key download restrictions apply.
+- A server admits at most 16 background workers. Active jobs reserve
+  their input, the response envelope and 1 KiB for a failure report.
+  If active jobs exhaust the budget, new writes return HTTP 429.
+  A result that outgrows the budget leaves a `failed` job with an
+  error. Cancelled, failed and running jobs cannot serve as parents.
 
 ### Anthropic Messages API
 
@@ -2585,7 +2622,7 @@ from loopback addresses. Every user of the machine is local too.
   `/v1/audio/translations`, `/v1/audio/speech`, `/v1/audio/isolations`, `/v1/ocr`, `/v1/videos`,
   `/v1/videos/generations`, `/v1/videos/depth`; `GET /v1/audio/voices`; the video jobs (`GET /v1/videos`, and `GET`,
   `POST`, `DELETE` under `/v1/videos/ID`).
-- `GET` and `DELETE` of the key's own [stored responses](#stored-responses).
+- Retrieval, deletion and cancellation of the key's own [stored responses](#stored-responses).
 - `GET /v1/models` and `/v1/models/ID`: the models it can use, and only those, without the
   profiles. `GET /v1/cluster/models`: the same models with where they are (loaded, on which
   member's disk) and the members' names; no source, options, sizes, placement, memory, disks or
@@ -3392,7 +3429,7 @@ Inkling-2 does the same for its steps. Other quantized models keep one plane
 
 Not supported: schema keywords outside the table above, several forced calls in one reply
 (`tool_choice: "required"` gives exactly one), audio
-output from chat models, stored Responses and the Assistants API, image `url` responses other than data
+output from chat models, the Assistants API, image `url` responses other than data
 URLs, and speech formats other than WAV and PCM. Requests that take over 20 s are answered as 200
 before they finish (a connection whose client sends nothing for 30 s is dropped),
 so an error after that point arrives in a 200 body.

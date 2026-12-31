@@ -6274,6 +6274,78 @@ fn responses_over_http_count_the_prompt_and_replay_output() {
 }
 
 #[test]
+fn background_responses_are_private_and_continuable() {
+    let dir = oxinfer::testdir::path("responses-background");
+    oxinfer::glimmer::tiny::write_engine_model(&dir).unwrap();
+    let server = serve(&format!("model=g={},device=cpu; response_store_mb=1", dir.display()));
+    let call = |method, path: &str, key: &str, payload: &str, status| {
+        let headers = [
+            "Host: localhost",
+            "Content-Type: application/json",
+            &format!("Authorization: Bearer {key}"),
+        ];
+        let (st, body) = request_with(server.addr(), method, path, &headers, payload);
+        assert_eq!(st, status, "{method} {path}: {body}");
+        json_of(&body)
+    };
+    let route = "/v1/responses";
+    let mut body =
+        json!({"model":"g","input":"Name a planet","temperature":0,"max_output_tokens":4,"background":true,"metadata":{"job":"test"}});
+    for (field, value) in [("stream", json!(true)), ("store", json!(false)), ("background", json!("true"))] {
+        let mut bad = body.clone();
+        bad[field] = value;
+        let error = call("POST", route, "one", &bad.to_string(), 400);
+        assert_eq!(error["error"]["param"], field);
+    }
+    let received = call("POST", route, "one", &body.to_string(), 200);
+    assert_eq!(received["status"], "queued");
+    assert_eq!(received["background"], true);
+    assert_eq!(received["store"], true);
+    let id = received["id"].as_str().unwrap();
+    let url = format!("{route}/{id}");
+    let cancel = format!("{url}/cancel");
+    call("GET", &url, "two", "", 404);
+    call("POST", &cancel, "two", "{}", 404);
+    call("DELETE", &url, "two", "", 404);
+    call("GET", &cancel, "one", "", 405);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let result = loop {
+        let v = call("GET", &url, "one", "", 200);
+        assert_eq!(v["id"], id);
+        if v["status"] != "in_progress" && v["status"] != "queued" {
+            break v;
+        }
+        assert!(std::time::Instant::now() < until, "{v}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    assert!(result["status"] == "completed" || result["status"] == "incomplete", "{result}");
+    assert_eq!(result["metadata"], body["metadata"]);
+    assert_eq!(call("POST", &cancel, "one", "{}", 200), result);
+    let items = call("GET", &format!("{url}/input_items"), "one", "", 200);
+    assert_eq!(items["data"].as_array().unwrap().len(), 1);
+    body["background"] = false.into();
+    body["store"] = true.into();
+    let sync = call("POST", route, "one", &body.to_string(), 200);
+    assert_eq!(result["usage"]["output_tokens"], sync["usage"]["output_tokens"]);
+    assert_eq!(result["output"][0]["content"], sync["output"][0]["content"]);
+    call(
+        "POST",
+        &format!("{route}/{}/cancel", sync["id"].as_str().unwrap()),
+        "one",
+        "{}",
+        400,
+    );
+    body["previous_response_id"] = id.into();
+    body["input"] = "What else?".into();
+    let next = call("POST", route, "one", &body.to_string(), 200);
+    assert_eq!(next["previous_response_id"], id);
+    call("DELETE", &url, "one", "", 200);
+    call("GET", &url, "one", "", 404);
+    server.stop().unwrap();
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
 fn responses_can_continue_count_stream_and_delete_private_history() {
     let dir = oxinfer::testdir::path("responses-stored");
     oxinfer::glimmer::tiny::write_engine_model(&dir).unwrap();

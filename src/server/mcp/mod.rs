@@ -103,7 +103,7 @@ fn tool(name: &str, description: &str, properties: Value, required: &[&str], rea
         "inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false},
         "annotations":{"readOnlyHint":read_only,"destructiveHint": matches!(name,
             "oxinfer_model_load"|"oxinfer_model_unload"|"oxinfer_download_cancel"|
-            "oxinfer_cancel_video"|"oxinfer_delete_video"|"oxinfer_delete_response")}})
+            "oxinfer_cancel_video"|"oxinfer_delete_video"|"oxinfer_cancel_response"|"oxinfer_delete_response")}})
 }
 
 fn success(v: Value) -> Value {

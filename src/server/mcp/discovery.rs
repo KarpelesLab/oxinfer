@@ -313,6 +313,7 @@ fn system(ctx: &Context<'_>) -> Result {
         "admin":ctx.admin,
         "catalog":!ctx.user,
         "downloaded_only":ctx.user,
+        "response_storage":crate::server::openai::responses::store::available(ctx.api,ctx.req),
         "inference":"Use IDs from oxinfer_models. The kind determines which inference tool to call."
     });
     if ctx.admin || ctx.user {

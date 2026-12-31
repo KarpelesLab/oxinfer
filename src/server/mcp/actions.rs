@@ -41,8 +41,8 @@ pub(super) fn tools(_ctx: &Context<'_>) -> Vec<Value> {
     );
     inference(
         "responses",
-        "Create an OpenAI Response from text or input items. Use text.format for structured output, store for later retrieval and previous_response_id to continue.",
-        json!({"input":inputs,"instructions":text,"tools":functions,"text":{"type":"object","examples":[{"format":{"type":"json_object"}}]},"previous_response_id":text,"store":flag,
+        "Create an OpenAI Response from text or input items. Use text.format for structured output, store for later retrieval and previous_response_id to continue. With response storage enabled, set background to poll with oxinfer_stored_response or cancel with oxinfer_cancel_response.",
+        json!({"input":inputs,"instructions":text,"tools":functions,"text":{"type":"object","examples":[{"format":{"type":"json_object"}}]},"previous_response_id":text,"store":flag,"background":flag,
             "max_output_tokens":int,"temperature":number}),
         &["input"],
     );
@@ -198,6 +198,11 @@ pub(super) fn tools(_ctx: &Context<'_>) -> Vec<Value> {
             "oxinfer_delete_video",
             "Cancel and permanently remove a video job and its content.",
             &video_id,
+        ),
+        (
+            "oxinfer_cancel_response",
+            "Cancel a background response under the same credentials. The response remains available for retrieval.",
+            &response_id,
         ),
         (
             "oxinfer_delete_response",
@@ -437,6 +442,7 @@ fn lookup(name: &str, args: &Value) -> Result<(&'static str, String), String> {
                 _ => return Err("stored response action must be get or input_items".into()),
             }
         }
+        "cancel_response" => return Ok(("POST", format!("/v1/responses/{}/cancel", response()?))),
         "delete_response" => return Ok(("DELETE", format!("/v1/responses/{}", response()?))),
         "cancel_video" => return Ok(("POST", format!("/v1/videos/{}/cancel", video()?))),
         "delete_video" => return Ok(("DELETE", format!("/v1/videos/{}", video()?))),
@@ -451,7 +457,7 @@ pub(super) fn call(ctx: &Context<'_>, name: &str, args: &Value) -> Option<Value>
         inference(ctx, name, path, args)
     } else if matches!(
         name,
-        "voices" | "video_jobs" | "stored_response" | "delete_response" | "cancel_video" | "delete_video"
+        "voices" | "video_jobs" | "stored_response" | "cancel_response" | "delete_response" | "cancel_video" | "delete_video"
     ) {
         lookup(name, args).map(|(method, path)| result(ctx, name, &path, ctx.request(method, &path, &Value::Null)))
     } else {
@@ -632,6 +638,11 @@ mod tests {
             lookup("video_jobs", &json!({"id":"video_1","action":"content","variant":"thumbnail"})).unwrap(),
             ("GET", "/v1/videos/video_1/content?variant=thumbnail".to_string())
         );
+        assert_eq!(
+            lookup("cancel_response", &json!({"id":"resp_x"})).unwrap(),
+            ("POST", "/v1/responses/resp_x/cancel".to_string())
+        );
+        assert!(lookup("cancel_response", &json!({"id":"resp_x/other"})).is_err());
         assert_eq!(
             lookup("stored_response", &json!({"id":"resp_x","action":"input_items","limit":3})).unwrap(),
             ("GET", "/v1/responses/resp_x/input_items?limit=3".to_string())

@@ -141,9 +141,6 @@ pub(in crate::server) fn history(body: &Value) -> ApiResult<Vec<Value>> {
 }
 
 fn chat_body(body: &Value) -> ApiResult<Value> {
-    if boolean(body, "background")?.unwrap_or(false) {
-        return Err(ApiError::bad("background responses are unavailable").param("background"));
-    }
     for k in ["conversation", "prompt"] {
         if !body[k].is_null() {
             return Err(ApiError::bad("send the previous output items in input or use previous_response_id").param(k));
@@ -228,7 +225,7 @@ fn envelope(body: &Value, req: &ChatRequest, id: &str) -> ApiResult<Value> {
         "parallel_tool_calls":boolean(body,"parallel_tool_calls")?.unwrap_or(true),
         "tool_choice":body.get("tool_choice").filter(|v|!v.is_null()).cloned().unwrap_or_else(||json!("auto")),
         "tools":tools, "temperature":req.params.temperature, "top_p":req.params.top_p,
-        "store":body["store"] == true,"background":false,"previous_response_id":body["previous_response_id"],
+        "store":body["store"] == true,"background":body["background"] == true,"previous_response_id":body["previous_response_id"],
         "metadata":body["metadata"],"reasoning":body["reasoning"],
         "text":body.get("text").filter(|v|!v.is_null()).cloned().unwrap_or_else(||json!({"format":{"type":"text"}})),
         "top_logprobs":req.params.logprobs.unwrap_or(0)
@@ -295,6 +292,9 @@ fn calls(api: &Api, req: &ChatRequest, response: &Value, choice: &Choice) -> Vec
 /// The same template and conversation date as generation, with no
 /// speculative estimate for formats that cannot render the prompt here.
 pub(in crate::server) fn input_tokens(api: &Api, client: &ApiRequest, mut body: Value) -> ApiResult<Output> {
+    if boolean(&body, "background")?.unwrap_or(false) {
+        return Err(ApiError::bad("token counting runs synchronously").param("background"));
+    }
     store::prepare(api, client, &mut body, true)?;
     let oa = chat_body(&body)?;
     ChatRequest::parse(&oa)?.resolved(api, None)?.check_images(api)?;
@@ -306,6 +306,16 @@ pub(in crate::server) fn input_tokens(api: &Api, client: &ApiRequest, mut body: 
 }
 
 pub(in crate::server) fn create(api: &Arc<Api>, client: &ApiRequest, mut body: Value) -> ApiResult<Output> {
+    let background = boolean(&body, "background")?.unwrap_or(false);
+    if background {
+        if boolean(&body, "store")? == Some(false) {
+            return Err(ApiError::bad("background responses require storage").param("store"));
+        }
+        if boolean(&body, "stream")?.unwrap_or(false) {
+            return Err(ApiError::bad("poll background responses by ID instead of streaming").param("stream"));
+        }
+        body["store"] = true.into();
+    }
     let pending = store::prepare(api, client, &mut body, false)?;
     let oa = chat_body(&body)?;
     let req = ChatRequest::parse(&oa)?.resolved(api, client.session.as_deref())?;
@@ -313,6 +323,9 @@ pub(in crate::server) fn create(api: &Arc<Api>, client: &ApiRequest, mut body: V
     req.check_images(api)?;
     let id = store::response_id(api, &pending);
     let mut response = envelope(&body, &req, &id)?;
+    if background {
+        return store::start(api, client, pending.expect("background requested storage"), id, req, response);
+    }
     if req.params.stream {
         let api = api.clone();
         return Ok(Output::Stream {
@@ -323,10 +336,16 @@ pub(in crate::server) fn create(api: &Arc<Api>, client: &ApiRequest, mut body: V
             }),
         });
     }
-    let mut choices = run_chat(api, &req, &id, &mut |_, _, _, _| true, None)?;
+    generate_response(api, &req, &id, &mut response)?;
+    store::save(api, pending, &id, &response)?;
+    Ok(Output::Full(ApiResponse::json(200, &response)))
+}
+
+fn generate_response(api: &Arc<Api>, req: &ChatRequest, id: &str, response: &mut Value) -> ApiResult<()> {
+    let mut choices = run_chat(api, req, id, &mut |_, _, _, _| true, None)?;
     api.flush_prompt_cache_later(&req.model);
     let choice = choices.pop().ok_or_else(crate::server::activity::cancelled_error)?;
-    let status = finish(&mut response, &choice);
+    let status = finish(response, &choice);
     let mut output = Vec::new();
     if !choice.thinking.is_empty() {
         output.push(thought(&api.new_id("rs_"), status, &choice.thinking));
@@ -338,10 +357,9 @@ pub(in crate::server) fn create(api: &Arc<Api>, client: &ApiRequest, mut body: V
             vec![text_part(&choice.text, choice.logprobs.as_deref().unwrap_or_default())],
         ));
     }
-    output.extend(calls(api, &req, &response, &choice));
+    output.extend(calls(api, req, response, &choice));
     response["output"] = Value::Array(output);
-    store::save(api, pending, &id, &response)?;
-    Ok(Output::Full(ApiResponse::json(200, &response)))
+    Ok(())
 }
 
 /// Number every event, including failures. After the first failed write,

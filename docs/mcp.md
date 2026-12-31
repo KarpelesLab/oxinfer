@@ -181,9 +181,15 @@ For video, call `oxinfer_video_jobs` with `action` set to `list`, `get` or
 `content`. The latter two take `id`. Retrieve completed content with
 `variant` set to `video`, `audio` or `thumbnail` where available.
 `oxinfer_cancel_video` and `oxinfer_delete_video` each take `id`.
-With [response storage](server.md#stored-responses) enabled, use
-`oxinfer_stored_response` with `id` and `action` of `get` or `input_items`.
-`oxinfer_delete_response` deletes a stored response by ID.
+
+Check `response_storage` in `oxinfer_system` before using stored Responses.
+When enabled, `oxinfer_responses` with `background: true` returns a job ID.
+Poll `oxinfer_stored_response` with that `id` and `action: "get"`, or use
+`action: "input_items"` to inspect its input. `oxinfer_cancel_response`
+stops a running job and `oxinfer_delete_response` removes a response.
+Use the same API key and server throughout.
+See [background responses](server.md#background-responses) for status values
+and storage limits.
 
 ## Manage models as an administrator
 
