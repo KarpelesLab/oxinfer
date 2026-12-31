@@ -478,6 +478,23 @@ fn routing_and_placement() {
             .any(|x| x["id"] == "only-a" && x["loaded"] == true)
     });
     assert!(b.api.models().iter().all(|x| !x.2), "nothing was loaded on b");
+    // A client of b discovers the exact alias and the member running it
+    // through MCP. An MCP tool call follows the same route as direct chat.
+    let call = |name: &str, args: Value| {
+        let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}});
+        let (status, out) = request(b.addr(), "POST", "/mcp", &body.to_string());
+        assert_eq!(status, 200, "{out}");
+        let v = json_of(&out);
+        assert!(v["result"]["structuredContent"].is_object(), "{out}");
+        v["result"]["structuredContent"].clone()
+    };
+    wait_for("MCP sees only-a loaded on a", || {
+        let v = call("oxinfer_models", json!({"model":"only-a","loaded":true}));
+        v["models"][0]["id"] == "only-a" && v["models"][0]["loaded_on"] == json!([a.id()])
+    });
+    let answer = call("oxinfer_chat", json!({"model":"only-a","prompt":"hello","max_tokens":3}));
+    assert!(answer["choices"][0]["message"]["content"].is_string(), "{answer}");
+    assert!(b.api.models().iter().all(|x| !x.2));
     // Streamed too.
     let body = json!({"model": "only-a", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 6, "stream": true});
     let (status, out) = request(b.addr(), "POST", "/v1/chat/completions", &body.to_string());

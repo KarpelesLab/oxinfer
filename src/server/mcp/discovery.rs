@@ -142,7 +142,9 @@ fn visible(id: &str, admin: bool) -> bool {
     if id.contains('/') {
         return registry::auto_name(id);
     }
-    !id.is_empty() && !id.starts_with(['.', '~']) && !id.contains(['\\', ':', '@']) && !std::path::Path::new(id).exists()
+    // A served alias can coincide with a directory in the server's working
+    // directory. Looking it up on disk would hide valid API names.
+    !id.is_empty() && !id.starts_with(['.', '~']) && !id.contains(['\\', '@'])
 }
 
 fn cluster(ctx: &Context<'_>) -> Result {
@@ -424,6 +426,8 @@ mod tests {
 
     #[test]
     fn model_and_member_projection_drops_management_fields_and_paths() {
+        assert!(visible("src", false));
+        assert!(visible("chat:q4", false));
         let served = json!({"data":[
             {"id":"public-id","kind":"chat","profiles":["secret"],"options":["system=secret"],"capabilities":["completion"]},
             {"id":"/home/secret/model"},

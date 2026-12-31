@@ -3181,6 +3181,55 @@ fn sd3_images_with_step_progress() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// An MCP client can use the result of text-to-image as a reference for
+/// another tool. The caller needs neither a shared directory nor the GUI.
+#[test]
+fn mcp_generates_and_edits_an_inline_image() {
+    let dir = oxinfer::testdir::TestDir::new("mcp-flux2");
+    oxinfer::flux2::tiny::write_tiny_release(dir.path(), true).unwrap();
+    let s = serve(&format!("web=0;model=flux2={},device=cpu", dir.path().display()));
+    let image = |name: &str, args: Value| {
+        let body = json!({"jsonrpc":"2.0","id":42,"method":"tools/call","params":{
+            "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                "io.modelcontextprotocol/clientInfo":{"name":"test","version":"1"},
+                "io.modelcontextprotocol/clientCapabilities":{}},
+            "name":name, "arguments":args
+        }});
+        let headers = [
+            "Host: localhost",
+            "Content-Type: application/json",
+            "Accept: application/json, text/event-stream",
+            "MCP-Protocol-Version: 2026-07-28",
+            "Mcp-Method: tools/call",
+            &format!("Mcp-Name: {name}"),
+        ];
+        let (st, text) = request_with(s.addr(), "POST", "/mcp", &headers, &body.to_string());
+        assert_eq!(st, 200, "{text}");
+        let v: Value = serde_json::from_str(&text).unwrap();
+        let r = &v["result"];
+        assert_eq!(r["resultType"], "complete", "{text}");
+        let index = r["structuredContent"]["data"][0]["b64_json"]["content_index"]
+            .as_u64()
+            .expect("image index");
+        let block = &r["content"][index as usize];
+        assert_eq!(block["type"], "image", "{text}");
+        assert_eq!(block["mimeType"], "image/png");
+        let data = block["data"].as_str().unwrap();
+        assert!(b64_decode(data).unwrap().starts_with(b"\x89PNG"));
+        assert!(!r["content"][0]["text"].as_str().unwrap().contains(data));
+        data.to_owned()
+    };
+    let png = image(
+        "oxinfer_generate_image",
+        json!({"model":"flux2","prompt":"a fox","size":"96x64","steps":1,"seed":1}),
+    );
+    image(
+        "oxinfer_edit_image",
+        json!({"model":"flux2","prompt":"snow","image":format!("data:image/png;base64,{png}"),"steps":1,"seed":2}),
+    );
+    s.stop().unwrap();
+}
+
 /// FLUX.2 on the image routes (the tiny random release): text to image, and an edit whose
 /// uploaded image is the reference (the output takes its size).
 #[test]
