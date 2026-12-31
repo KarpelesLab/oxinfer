@@ -1,5 +1,7 @@
 //! Memory bandwidth and matmul-kernel microbenchmark.
 //! usage: `membench [GB]`   (default 4 GB buffer)
+//! `membench gpu [n_out n_in] [--device auto|cuda|metal|vulkan]`
+//! `membench gpu-bandwidth [--device auto|cuda|metal|vulkan]`
 // The tile macros expand `r + $R <= rows` with `$R` = 1 in one instance.
 #![allow(clippy::int_plus_one)]
 
@@ -42,16 +44,26 @@ fn bench_matmul(w: &[u16], n_out: usize, n_in: usize, t: usize, threads: usize) 
     best
 }
 
-/// `membench gpu [n_out n_in]`: checks and times the accelerator matmul against the CPU kernels.
 #[cfg(feature = "gpu")]
-fn bench_gpu(n_out: usize, n_in: usize) {
-    use oxinfer::gpu::{self, WeightRef};
+fn accelerator(args: &mut Vec<String>) -> anyhow::Result<Option<&'static dyn oxinfer::gpu::Backend>> {
+    use oxinfer::platform::DevicePref;
+    let mut pref = DevicePref::Auto;
+    if let Some(i) = args.iter().position(|s| s == "--device") {
+        let name = args.get(i + 1).ok_or_else(|| anyhow::anyhow!("missing value for --device"))?;
+        pref = DevicePref::parse(name)
+            .filter(|d| *d != DevicePref::Cpu)
+            .ok_or_else(|| anyhow::anyhow!("invalid accelerator {name:?}, expected auto, cuda, metal or vulkan"))?;
+        args.drain(i..=i + 1);
+    }
     let plat = oxinfer::platform::detect();
     println!("{}", plat.summary());
-    let Ok(Some(be)) = gpu::init(&plat, oxinfer::platform::DevicePref::Auto) else {
-        println!("no accelerator backend");
-        return;
-    };
+    oxinfer::gpu::init(&plat, pref)
+}
+
+/// Checks and times the accelerator matmul against the CPU kernels.
+#[cfg(feature = "gpu")]
+fn bench_gpu(be: &dyn oxinfer::gpu::Backend, n_out: usize, n_in: usize) {
+    use oxinfer::gpu::{self, WeightRef};
     pool::init(pool::threads().max(1));
     let w: Vec<u16> = (0..n_out * n_in)
         .map(|i| ((((i as u32).wrapping_mul(2654435761) >> 8) as f32 / (1u32 << 24) as f32 - 0.5).to_bits() >> 16) as u16)
@@ -91,8 +103,11 @@ fn bench_gpu(n_out: usize, n_in: usize) {
     ];
     refs.extend(gg.iter().map(|m| (m.kind.name(), WeightRef::Gguf(m))));
     for (name, wr) in refs.iter() {
-        let dev = be.upload(wr, n_out, n_in).expect("upload");
         println!("\n{name} [{n_out} x {n_in}] on {}:", be.name());
+        let Some(dev) = be.upload(wr, n_out, n_in) else {
+            println!("  skipped (backend declined upload)");
+            continue;
+        };
         // T=a,b,c overrides the token counts (e.g. convolution-sized batches).
         let ts: Vec<usize> = std::env::var("T")
             .ok()
@@ -246,6 +261,31 @@ fn bench_gguf(n_out: usize, n_in: usize, threads: usize) {
     }
 }
 
+#[cfg(feature = "gpu")]
+fn run_gpu() -> anyhow::Result<()> {
+    let mut args: Vec<_> = std::env::args().skip(2).collect();
+    let bandwidth = std::env::args().nth(1).as_deref() == Some("gpu-bandwidth");
+    let be = accelerator(&mut args)?;
+    anyhow::ensure!(args.len() <= if bandwidth { 0 } else { 2 }, "unexpected arguments: {args:?}");
+    let Some(be) = be else {
+        println!("no accelerator backend");
+        return Ok(());
+    };
+    if bandwidth {
+        for _ in 0..5 {
+            let t = Instant::now();
+            let gbps = be.measure_bandwidth();
+            println!("{}: {gbps:?} GB/s in {:.2} s", be.name(), t.elapsed().as_secs_f64());
+        }
+    } else {
+        let size = |i: usize, default| args.get(i).map_or(Ok(default), |s| s.parse::<usize>());
+        let (n_out, n_in) = (size(0, 10240)?, size(1, 2560)?);
+        anyhow::ensure!(n_out > 0 && n_in > 0, "expected positive matrix dimensions");
+        bench_gpu(be, n_out, n_in);
+    }
+    Ok(())
+}
+
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("gguf") {
         let arg = |i: usize, d: usize| std::env::args().nth(i).and_then(|s| s.parse().ok()).unwrap_or(d);
@@ -254,32 +294,13 @@ fn main() {
     }
     // `membench gpu-bandwidth`: what a cluster member measures of its GPU at its start
     // (`Backend::measure_bandwidth`), five times.
-    if std::env::args().nth(1).as_deref() == Some("gpu-bandwidth") {
+    if matches!(std::env::args().nth(1).as_deref(), Some("gpu-bandwidth" | "gpu")) {
         #[cfg(feature = "gpu")]
         {
-            let plat = oxinfer::platform::detect();
-            println!("{}", plat.summary());
-            match oxinfer::gpu::init(&plat, oxinfer::platform::DevicePref::Auto) {
-                Ok(Some(be)) => {
-                    for _ in 0..5 {
-                        let t = Instant::now();
-                        let gbps = be.measure_bandwidth();
-                        println!("{}: {gbps:?} GB/s in {:.2} s", be.name(), t.elapsed().as_secs_f64());
-                    }
-                }
-                _ => println!("no accelerator backend"),
+            if let Err(e) = run_gpu() {
+                eprintln!("membench: {e:#}");
+                std::process::exit(2);
             }
-        }
-        #[cfg(not(feature = "gpu"))]
-        println!("built without the gpu feature");
-        return;
-    }
-    if std::env::args().nth(1).as_deref() == Some("gpu") {
-        #[cfg(feature = "gpu")]
-        {
-            let n_out: usize = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(10240);
-            let n_in: usize = std::env::args().nth(3).and_then(|s| s.parse().ok()).unwrap_or(2560);
-            bench_gpu(n_out, n_in);
         }
         #[cfg(not(feature = "gpu"))]
         println!("built without the gpu feature");
