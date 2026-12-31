@@ -4581,6 +4581,15 @@ extern "C" __global__ void __launch_bounds__(256, 5)
     mvxsq_body<K, true>(tab, aq, ad, y, 2048, 512, 8, add, sel, ys, ss, 16, 3, qs, ds);
 }
 #endif
+#if __CUDA_ARCH__ == 1210 && defined(HAS_13)
+// Single-plane Q5_K down projections of eight routed experts. A
+// block covers all eight slots, two 512-column rows per warp.
+extern "C" __global__ void __launch_bounds__(256, 4)
+    mvxsqt8(const W* tab, const u8* aq, const float2* ad, float* y, u32 h, u32 inter, u32 k, u32 add, const float* sel,
+            u32 ys, u32 ss, u32 sub) {
+    mvxsq_body<K_Q5_K, true>(tab, aq, ad, y, 2048, 512, 8, add, sel, ys, ss, 16);
+}
+#endif
 #if __CUDA_ARCH__ == 1210 && (defined(HAS_12) || defined(HAS_14))
 // MiniCPM5's single-plane experts. The gate and up matrices share
 // the same four-block strip layout as the three-plane pairs. Each

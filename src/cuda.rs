@@ -1714,9 +1714,10 @@ struct GgKernels {
     pub(crate) mvxsqp: *mut c_void,
     /// GB10's three-plane sum over eight experts of 512 inputs.
     pub(crate) mvxsqpt: *mut c_void,
-    /// GB10's single-plane pairs and sum for 16 experts of 512 inputs.
+    /// GB10's single-plane pairs and sums for 16 or 8 experts of 512 inputs.
     pub(crate) mvxqt: *mut c_void,
     pub(crate) mvxsqt: *mut c_void,
+    pub(crate) mvxsqt8: *mut c_void,
     /// `mvx_K` / `mvxs_K`: the routed experts of a decode plan over a table of the experts'
     /// matrices (the gate / up pair with its activation, the weighted down sum; null when the
     /// module has none).
@@ -3228,6 +3229,7 @@ impl CudaBackend {
                     mvxsqpt: gb10_expert(matches!(id, 13 | 14), "mvxsqpt"),
                     mvxqt: gb10_expert(id == 12, "mvxqt"),
                     mvxsqt: gb10_expert(matches!(id, 12 | 14), "mvxsqt"),
+                    mvxsqt8: gb10_expert(id == 13, "mvxsqt8"),
                     mvxsqp: mvxq_kind(id)
                         .then(|| get(format!("mvxsqp_{id}")))
                         .flatten()

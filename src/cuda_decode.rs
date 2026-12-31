@@ -550,12 +550,13 @@ fn check_glimmer_sweeps(kind: crate::ggml::GgmlType, short: u32) {
 #[test]
 fn gb10_expert_down_matches_rows() {
     use crate::ggml::GgmlType;
-    expert_down::<8>([GgmlType::Q5_K, GgmlType::Q6_K]);
-    expert_down::<16>([GgmlType::Q4_K, GgmlType::Q6_K]);
+    expert_down::<8>(&[GgmlType::Q5_K, GgmlType::Q6_K], true);
+    expert_down::<8>(&[GgmlType::Q5_K], false);
+    expert_down::<16>(&[GgmlType::Q4_K, GgmlType::Q6_K], false);
 }
 
 #[cfg(test)]
-fn expert_down<const SLOTS: usize>(kinds: [crate::ggml::GgmlType; 2]) {
+fn expert_down<const SLOTS: usize>(kinds: &[crate::ggml::GgmlType], planes: bool) {
     use crate::ggml::{GgufMatrix, random_blocks};
     let Some(be) = super::tests::backend() else { return };
     if !be.integrated || be.sm != (12, 1) {
@@ -580,7 +581,7 @@ fn expert_down<const SLOTS: usize>(kinds: [crate::ggml::GgmlType; 2]) {
     let init = vec![0.123f32; (n * ys) as usize];
     let out = be.upload_bytes(init.as_ptr().cast(), init.len() * 4).unwrap();
     let mut seed = 83u64;
-    for kind in kinds {
+    for &kind in kinds {
         if !super::mvxq_kind(kind as u32) {
             continue;
         }
@@ -593,12 +594,18 @@ fn expert_down<const SLOTS: usize>(kinds: [crate::ggml::GgmlType; 2]) {
         let (k, _) = Wg::of(&weights[0]).unwrap();
         let table = weights.each_ref().map(|w| Wg::of(w).unwrap().1);
         let tab = be.upload_bytes(table.as_ptr().cast(), std::mem::size_of_val(&table)).unwrap();
-        let (plain, specialized) = if SLOTS == 16 { (k.mvxsq, k.mvxsqt) } else { (k.mvxsqp, k.mvxsqpt) };
+        let (plain, specialized) = if planes {
+            (k.mvxsqp, k.mvxsqpt)
+        } else if SLOTS == 8 {
+            (k.mvxsq, k.mvxsqt8)
+        } else {
+            (k.mvxsq, k.mvxsqt)
+        };
         assert!(!plain.is_null() && !specialized.is_null());
         for add in [0u32, 1] {
             let run = |f, grid| {
                 assert!(be.htod(out, &init));
-                let count = if SLOTS == 16 { 12 } else { 15 };
+                let count = if planes { 15 } else { 12 };
                 assert!(be.launch3(
                     f,
                     grid,
@@ -6516,7 +6523,13 @@ impl CudaBackend {
                                 gpair: if ex.k <= 16 { kgk.mvxg } else { std::ptr::null_mut() },
                                 qpair: if q8e { qpair } else { std::ptr::null_mut() },
                                 qpair_t: if planes > 1 { kgk.mvxqpt } else { kgk.mvxqt },
-                                qsum_t: if planes > 1 { kdk.mvxsqpt } else { kdk.mvxsqt },
+                                qsum_t: if planes > 1 {
+                                    kdk.mvxsqpt
+                                } else if ex.k == 8 {
+                                    kdk.mvxsqt8
+                                } else {
+                                    kdk.mvxsqt
+                                },
                                 qsum: if q8e { qsum } else { std::ptr::null_mut() },
                                 dq8: if q8e { dq8 } else { std::ptr::null_mut() },
                                 lora,
@@ -8241,7 +8254,8 @@ impl CudaPlan<'_> {
                 )
         } else if q8 {
             let sub = mvxq_sub(h);
-            let (pair, grid) = if !qpair_t.is_null() && n >= 4 && h == 2048 && inter == 512 && k == 16 {
+            let tiled = (k == 16 && n >= 4) || (k == 8 && n >= 7);
+            let (pair, grid) = if !qpair_t.is_null() && tiled && h == 2048 && inter == 512 {
                 (qpair_t, (4 * n, k, inter / 16))
             } else {
                 (qpair, (inter.div_ceil(4 * 32 / sub), k, n))
@@ -8309,10 +8323,17 @@ impl CudaPlan<'_> {
             )
         } else if q8 {
             let (sub, ki) = (mvxq_sub(inter), k * inter);
-            let (sum, grid) = if !qsum_t.is_null() && h == 2048 && inter == 512 && k == 16 {
-                // MiniCPM5 touches twice as many experts per token as
-                // Qwen4. Use strips at a smaller batch size.
-                let strip = if n >= 5 { 64 } else { h / 2 };
+            let tiled = k == 16 || (k == 8 && n >= 2);
+            let (sum, grid) = if !qsum_t.is_null() && tiled && h == 2048 && inter == 512 {
+                // A block handles two rows. MiniCPM-o's Q5_K projections
+                // use 64-row strips and MiniCPM5's use 128-row strips.
+                let strip = if k == 8 {
+                    32
+                } else if n >= 5 {
+                    64
+                } else {
+                    h / 2
+                };
                 (qsum_t, (strip, n, h / 2 / strip))
             } else {
                 (qsum, (h.div_ceil(32 / sub), 1, n))
