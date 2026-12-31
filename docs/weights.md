@@ -129,6 +129,12 @@ A file goes from nothing to complete in these steps:
 5. A file whose content was checked is written down in `.oxinfer-verified`, a small JSON file
    in the repository's cache folder: its name, size, modification time and hash.
 
+When checking existing files, oxinfer saves matching records together at
+the end of the pass and periodically during longer checks. It keeps completed
+checks if a later file fails. If a file changes during a read, retry the
+check after the writer finishes. Files replaced before a batch is saved
+are skipped when their size, modification time or Unix file identity changes.
+
 A file the hub lists a SHA-256 of is not downloaded when the repository's cache folder already
 holds that content under another name: a file with a record of the same SHA-256 and size,
 whose size and modification time still are the recorded ones. The new name becomes a hard link

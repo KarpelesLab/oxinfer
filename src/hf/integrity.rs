@@ -129,10 +129,17 @@ pub(super) fn sum_of_bytes(bytes: &[u8], like: &Sum) -> Sum {
 /// The sum of the file at `path`, of the kind of `like`; `progress(bytes read, of)` is called
 /// as it is read.
 pub(super) fn sum_of_file(path: &Path, like: &Sum, progress: &mut dyn FnMut(u64, u64)) -> std::io::Result<Sum> {
+    hash_file(path, like, progress).map(|(sum, _)| sum)
+}
+
+// Also return the metadata of the open file so a later record cannot
+// attach this checksum to another file installed at the same path.
+fn hash_file(path: &Path, like: &Sum, progress: &mut dyn FnMut(u64, u64)) -> std::io::Result<(Sum, std::fs::Metadata)> {
     let mut f = std::fs::File::open(path)?;
-    let len = f.metadata()?.len();
+    let md = f.metadata()?;
+    let len = md.len();
     let mut h = Hasher::new(like, len);
-    let mut buf = vec![0u8; (4usize << 20).min(len.max(1) as usize)];
+    let mut buf = vec![0u8; len.clamp(1, 4 << 20) as usize];
     let mut done = 0u64;
     loop {
         let n = match f.read(&mut buf) {
@@ -145,14 +152,30 @@ pub(super) fn sum_of_file(path: &Path, like: &Sum, progress: &mut dyn FnMut(u64,
         done += n as u64;
         progress(done, len);
     }
-    // (A git blob's id starts with its length: a file that changed size while it was read has
-    // the sum of neither.)
-    Ok(h.sum())
+    if done != len || !unchanged(&md, path) {
+        return Err(std::io::Error::other("file changed during verification; retry the check"));
+    }
+    Ok((h.sum(), md))
+}
+
+fn unchanged(before: &std::fs::Metadata, path: &Path) -> bool {
+    let Ok(now) = std::fs::metadata(path) else { return false };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (now.dev(), now.ino()) != (before.dev(), before.ino()) {
+            return false;
+        }
+    }
+    now.len() == before.len() && now.modified().ok() == before.modified().ok()
 }
 
 /// The size and the modification time (nanoseconds since 1970) of the file at `path`.
 pub(super) fn stamp(path: &Path) -> Option<(u64, u64)> {
-    let md = std::fs::metadata(path).ok()?;
+    metadata_stamp(&std::fs::metadata(path).ok()?)
+}
+
+fn metadata_stamp(md: &std::fs::Metadata) -> Option<(u64, u64)> {
     if !md.is_file() {
         return None;
     }
@@ -255,10 +278,77 @@ fn rewrite(dir: &Path, change: &dyn Fn(&mut Records)) -> Result<()> {
     done
 }
 
+/// A verification pass can visit hundreds of files. Rewriting the
+/// entire record after each one takes quadratic work. Save them together
+/// at the end of the pass, checkpointing progress on long checks.
+/// As for single files, a read-only cache can be checked without saving.
+pub(super) struct Checks<'a> {
+    pub dir: &'a Path,
+    pending: Vec<(String, std::fs::Metadata, Sum)>,
+    last_save: Instant,
+}
+
+impl<'a> Checks<'a> {
+    pub(super) fn new(dir: &'a Path) -> Self {
+        Self {
+            dir,
+            pending: Vec::new(),
+            last_save: Instant::now(),
+        }
+    }
+
+    pub(super) fn check(&mut self, name: &str, size: u64, want: &Sum, progress: &mut dyn FnMut(u64, u64)) -> Result<Sum> {
+        let path = self.dir.join(name);
+        let (got, md) = hash_file(&path, want, progress).with_context(|| format!("read {}", path.display()))?;
+        if md.len() != size {
+            bail!("{} changed size during verification; retry the check", path.display());
+        }
+        if got == *want {
+            self.pending.push((name.to_owned(), md, got));
+            if self.last_save.elapsed() >= Duration::from_secs(2) {
+                self.save();
+            }
+        }
+        Ok(got)
+    }
+
+    fn save(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        // Merge with records from other writers under the usual lock.
+        // Re-check each file before replacing any existing record.
+        let _ = rewrite(self.dir, &|files| {
+            for (name, md, sum) in &self.pending {
+                let path = self.dir.join(name);
+                if let Some(at) = metadata_stamp(md)
+                    && unchanged(md, &path)
+                {
+                    files.insert(name.clone(), record_value(at, sum));
+                    forget_accepted(&path);
+                }
+            }
+        });
+        self.pending.clear();
+        self.last_save = Instant::now();
+    }
+}
+
+impl Drop for Checks<'_> {
+    fn drop(&mut self) {
+        // Keep completed work even if a later file fails or is cancelled.
+        self.save();
+    }
+}
+
+fn record_value(at: (u64, u64), sum: &Sum) -> serde_json::Value {
+    serde_json::json!({"size": at.0, "mtime_ns": at.1, sum.key(): sum.hex()})
+}
+
 /// Writes down that file `name` of the cache folder `dir`, as it is now, has the sum `sum`.
 pub(super) fn record(dir: &Path, name: &str, sum: &Sum) -> Result<()> {
     let at = stamp(&dir.join(name)).with_context(|| format!("{}: not a file", dir.join(name).display()))?;
-    let e = serde_json::json!({"size": at.0, "mtime_ns": at.1, sum.key(): sum.hex()});
+    let e = record_value(at, sum);
     rewrite(dir, &|files| {
         files.insert(name.to_string(), e.clone());
     })?;

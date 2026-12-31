@@ -1197,6 +1197,7 @@ pub fn verify(spec: &str, cache_dir: Option<&Path>, refetch: bool) -> Result<Ver
             if names.len() == 1 { "" } else { "s" },
             dir.display()
         );
+        let mut checks = integrity::Checks::new(dir);
         let mut files = Vec::with_capacity(names.len());
         for (i, name) in names.iter().enumerate() {
             let (listed, src) = list.get(name).with_context(|| format!("{repo}: {name} is not in the listing"))?;
@@ -1210,7 +1211,7 @@ pub fn verify(spec: &str, cache_dir: Option<&Path>, refetch: bool) -> Result<Ver
                 done: 0,
                 total: *listed,
             });
-            let mut f = verify_file(&cfg, repo, dir, name, *listed, src, (i + 1, names.len()))?;
+            let mut f = verify_file(&cfg, repo, &mut checks, name, *listed, src, (i + 1, names.len()))?;
             if f.state == Checked::Wrong && refetch {
                 if matches!(src, Source::Cached) {
                     f.note += "; not fetched again: no hub was asked";
@@ -1257,13 +1258,14 @@ pub fn verify(spec: &str, cache_dir: Option<&Path>, refetch: bool) -> Result<Ver
 fn verify_file(
     cfg: &net::Cfg,
     repo: &str,
-    dir: &Path,
+    checks: &mut integrity::Checks<'_>,
     name: &str,
     listed: Option<u64>,
     src: &Source,
     nth: (usize, usize),
 ) -> Result<VerifiedFile> {
     use std::io::IsTerminal;
+    let dir = checks.dir;
     let path = dir.join(name);
     let size = std::fs::metadata(&path).ok().filter(|m| m.is_file()).map(|m| m.len());
     let found = |state, note: String| {
@@ -1313,7 +1315,7 @@ fn verify_file(
     let (t0, tty) = (Instant::now(), std::io::stderr().is_terminal());
     let label = format!("[{}/{}] {name}", nth.0, nth.1);
     let mut last = Instant::now();
-    let got = integrity::sum_of_file(&path, &sum, &mut |done, total| {
+    let got = checks.check(name, have, &sum, &mut |done, total| {
         report(&Progress {
             repo,
             file: name,
@@ -1332,8 +1334,7 @@ fn verify_file(
                 eprintln!("{line}");
             }
         }
-    })
-    .with_context(|| format!("read {}", path.display()))?;
+    })?;
     if tty {
         eprint!("\r\x1b[K");
     }
@@ -1343,8 +1344,6 @@ fn verify_file(
             format!("its {} is {}, the hub lists {}", sum.kind(), got.hex(), sum.hex()),
         );
     }
-    // (Not written down in a cache that cannot be written to: it is hashed again next time.)
-    let _ = integrity::record(dir, name, &sum);
     let secs = t0.elapsed().as_secs_f64().max(1e-3);
     found(
         Checked::Ok,

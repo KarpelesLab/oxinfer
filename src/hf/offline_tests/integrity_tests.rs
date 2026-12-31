@@ -61,6 +61,57 @@ fn sums_and_hex() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+#[test]
+fn a_file_changed_while_hashing_is_not_verified() {
+    let dir = crate::testdir::TestDir::new("changed-while-hashing");
+    let path = dir.join("model");
+    std::fs::write(&path, b"first").unwrap();
+    touch(&path, 200);
+    let want = integrity::sum_of_bytes(b"first", &Sum::Sha256([0; 32]));
+    let mut checks = integrity::Checks::new(&dir);
+    let err = checks
+        .check("model", 5, &want, &mut |_, _| {
+            std::fs::write(&path, b"other").unwrap();
+            touch(&path, 300);
+        })
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("changed during verification"));
+    drop(checks);
+    assert_eq!(integrity::recorded(&dir, "model"), None);
+}
+
+#[test]
+fn verification_keeps_valid_checks_and_other_writers_records() {
+    let dir = crate::testdir::TestDir::new("checked-together");
+    let hash = |data| integrity::sum_of_bytes(data, &Sum::Sha256([0; 32]));
+    let want = hash(b"first");
+    for name in ["a", "b", "c", "d", "e"] {
+        std::fs::write(dir.join(name), b"first").unwrap();
+        touch(&dir.join(name), 200);
+    }
+    {
+        let mut checks = integrity::Checks::new(&dir);
+        for name in ["a", "b", "c"] {
+            assert_eq!(checks.check(name, 5, &want, &mut |_, _| {}).unwrap(), want);
+        }
+        // A file changed before the pass finished. Another writer also
+        // installed a new verified copy of b and checked d independently.
+        for name in ["b", "c"] {
+            std::fs::write(dir.join(name), b"other").unwrap();
+            touch(&dir.join(name), 300);
+        }
+        integrity::record(&dir, "b", &hash(b"other")).unwrap();
+        integrity::record(&dir, "d", &want).unwrap();
+        assert_ne!(checks.check("e", 5, &hash(b"wrong"), &mut |_, _| {}).unwrap(), hash(b"wrong"));
+        assert!(checks.check("missing", 5, &want, &mut |_, _| {}).is_err());
+    }
+    assert_eq!(integrity::recorded(&dir, "a"), Some(want));
+    assert_eq!(integrity::recorded(&dir, "b"), Some(hash(b"other")));
+    assert_eq!(integrity::recorded(&dir, "c"), None);
+    assert_eq!(integrity::recorded(&dir, "d"), Some(want));
+    assert_eq!(integrity::recorded(&dir, "e"), None);
+}
+
 /// A record holds for the file as it was: a file that changed (its size or its time) has none,
 /// and neither has one that was removed; the record is not a file of the repository.
 #[test]
