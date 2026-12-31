@@ -2672,7 +2672,7 @@ settings agreed on the first 6, 8 and 64 of 64 greedy tokens respectively.
 
 ## Vulkan
 
-Use `--device vulkan` for dense matrix products in prompts and generation. The host
+Use `--device vulkan` for dense matrix products in prompts and generation. By default the host
 runs the generation loop, including attention and sampling. The GPU can multiply bf16,
 Q8, Q4, affine Q4 and packed GGUF weights. Eligible products have a multiple of 64 output rows and
 a multiple of 32 input columns. Unsupported shapes, streamed weights during generation
@@ -2726,6 +2726,20 @@ memory first within a type); `OXINFER_VULKAN_DEVICE=N` picks the device listed a
   this path. The first use includes uploading the weights, so very short replies can
   take longer. `--profile` reports GPU submissions, including a separate GEMV count.
   Time individual shapes with `T=1,4,64 membench gpu 4096 4096 --device vulkan`.
+- **Whole decode steps (opt in).** Try
+  `OXINFER_VULKAN_PLAN=1 oxinfer --device vulkan --model Qwen/Qwen3-0.6B --profile`.
+  With resident dense Qwen3, Llama 3 and Gemma 3 models, a single submission can run
+  the projections, normalization, rotary positions, attention, gated MLP and logits
+  for one token. The host samples the token. Look for a nonzero `whole steps` count
+  in the profile. Use `OXINFER_GPU_CHECK=1 OXINFER_GPU_CHECK_TRACE=1` to compare with
+  CPU inference on load. Unsupported graphs, including routed experts and recurrent
+  layers, still use the individual matrix kernels where possible.
+- **Cache space.** A whole step needs a second copy of the f32 keys and values
+  on the device, plus one score per query head per position. Each session grows
+  this storage in powers of two from 64 positions. New rows go back to the host
+  after each step so generation can continue if the next allocation fails.
+  The first step after prompt processing, cache release or growth copies the
+  host prefix to the device. Subsequent steps upload only changed rows.
 - **Prompt arithmetic.** For 16 or more tokens the kernel is a tiled GEMM (a 64 x 64 tile of outputs
   per workgroup, weights dequantized to f32 in shared memory), each output one accumulator taking
   one `fma` per input in order, as the CPU prefill GEMM does. Vulkan lets a driver compile `fma`

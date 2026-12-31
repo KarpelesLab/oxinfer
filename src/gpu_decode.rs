@@ -1959,6 +1959,10 @@ impl Slot {
     /// Bytes of device memory it holds (the KV cache copies; 0 for backends that do not tell).
     pub fn bytes(&self) -> usize {
         let Some(_s) = &self.0 else { return 0 };
+        #[cfg(all(feature = "gpu", target_pointer_width = "64", not(target_arch = "wasm32")))]
+        if let Some(s) = _s.downcast_ref::<crate::vulkan::decode::Session>() {
+            return s.bytes();
+        }
         #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
         if let Some(n) = crate::metal::decode::slot_bytes(&**_s) {
             return n;
@@ -1990,6 +1994,10 @@ impl Slot {
     /// memory or, on a unified-memory device, of the system's;
     /// false elsewhere and for a session that never ran on the device).
     pub fn kv_grows(&self, _pos: usize) -> bool {
+        #[cfg(all(feature = "gpu", target_pointer_width = "64", not(target_arch = "wasm32")))]
+        if let Some(s) = self.0.as_ref().and_then(|s| s.downcast_ref::<crate::vulkan::decode::Session>()) {
+            return s.cap < _pos;
+        }
         #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
         if let Some(s) = &self.0 {
             return crate::cuda::slot_kv_grows(&**s, _pos);
@@ -2001,6 +2009,12 @@ impl Slot {
     /// holds them, and the session's next step copies them to the device again. The bytes
     /// freed (0: it held none, or the device keeps none of its own).
     pub fn release_kv(&mut self) -> usize {
+        #[cfg(all(feature = "gpu", target_pointer_width = "64", not(target_arch = "wasm32")))]
+        if self.0.as_ref().is_some_and(|s| s.is::<crate::vulkan::decode::Session>()) {
+            let bytes = self.bytes();
+            self.0 = None;
+            return bytes;
+        }
         #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
         if let Some(s) = &mut self.0 {
             return crate::cuda::slot_release_kv(&mut **s);

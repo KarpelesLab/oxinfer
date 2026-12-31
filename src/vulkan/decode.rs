@@ -1,0 +1,980 @@
+//! Single-token command buffers. A plan owns the immutable views of device
+//! weights and a reusable activation arena. The backend submission lock covers
+//! the arena as well as the command buffer. Only the KV copy is per session.
+//! A failed submission leaves the authoritative host state untouched.
+
+use super::*;
+use crate::gpu::decode::{DecodePlan, Ew, Graph, LinMode, Op, Slot, Step, View};
+
+// The push-constant block in decode.comp. All members are 32-bit scalars.
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub(super) struct Params {
+    op: u32,
+    pos: u32,
+    cap: u32,
+    x: u32,
+    y: u32,
+    w: u32,
+    w2: u32,
+    n: u32,
+    flags: u32,
+    nh: u32,
+    nkv: u32,
+    hd: u32,
+    rot: u32,
+    stride: u32,
+    k_off: u32,
+    v_off: u32,
+    rope: u32,
+    window: u32,
+    eps: f32,
+    scale: f32,
+    pre: f32,
+    mult: f32,
+}
+
+// One allocation from a device heap. The arena also holds all small constants.
+struct Allocation {
+    core: Arc<Core>,
+    buf: Buf,
+}
+// Only accessed under VulkanBackend::st. The pointer field, if host visible,
+// is used once to install constants before the allocation can be shared.
+unsafe impl Send for Allocation {}
+unsafe impl Sync for Allocation {}
+impl Drop for Allocation {
+    fn drop(&mut self) {
+        self.core.destroy_buf(&mut self.buf);
+    }
+}
+impl Allocation {
+    fn new(be: &VulkanBackend, floats: usize) -> Option<Self> {
+        let size = floats.checked_mul(4)? as u64;
+        if size == 0 || size > be.range_limit.min(be.alloc_limit) || floats > u32::MAX as usize {
+            return None;
+        }
+        let place = if be.staged { Place::Device } else { Place::Shared };
+        let buf = be.core.create_buf(
+            size,
+            USAGE_TRANSFER_SRC | USAGE_TRANSFER_DST | USAGE_STORAGE,
+            place,
+            !be.staged,
+            Some(VRAM_RESERVE),
+        )?;
+        Some(Self {
+            core: be.core.clone(),
+            buf,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Layer {
+    nkv: usize,
+    hd: usize,
+    heads: usize,
+    written: bool,
+}
+impl Layer {
+    fn width(&self) -> usize {
+        self.nkv * self.hd
+    }
+    fn size(&self, cap: usize) -> Option<usize> {
+        // Keys and values are followed by a scratch row for each query head.
+        (2 * self.width() + self.heads).checked_mul(cap)
+    }
+}
+
+pub(crate) struct Session {
+    owner: Arc<()>,
+    layers: Vec<Allocation>,
+    pub(crate) cap: usize,
+    len: usize,
+}
+impl Session {
+    pub(crate) fn bytes(&self) -> usize {
+        self.layers.iter().map(|a| a.buf.size as usize).sum()
+    }
+}
+
+enum Command {
+    Gemv { weight: Arc<VkWeight>, x: u32, y: u32 },
+    Compute { p: Params, layer: Option<usize>, groups: u32 },
+}
+
+pub(super) struct Plan<'a> {
+    be: &'a VulkanBackend,
+    owner: Arc<()>,
+    arena: Allocation,
+    layers: Vec<Layer>,
+    ops: Vec<Command>,
+    nsets: usize,
+    head_from: usize,
+    x: u32,
+    hidden: u32,
+    n_input: usize,
+    n_hidden: usize,
+    logits: Option<(u32, usize)>,
+    rope: u32,
+    rope_len: usize,
+}
+
+// Convert virtual views to checked absolute float offsets. Align every
+// activation to 256 bytes (the Vulkan maximum SSBO offset alignment).
+struct Builder<'a> {
+    be: &'a VulkanBackend,
+    views: Vec<(usize, usize)>,
+    data: Vec<f32>,
+    temp: [u32; 2],
+    layers: Vec<Layer>,
+    ops: Vec<Command>,
+    nsets: usize,
+}
+
+impl Builder<'_> {
+    fn view(&self, v: View, n: usize) -> Option<u32> {
+        let &(at, size) = self.views.get(v.buf)?;
+        (n > 0 && v.off.checked_add(n)? <= size).then_some(())?;
+        (at + v.off).try_into().ok()
+    }
+
+    fn add(&mut self, n: usize, init: Option<&[f32]>) -> Option<u32> {
+        let off = self.data.len();
+        let end = off.checked_add(n)?;
+        // Bound temporary host storage even if the binding limit is several GiB.
+        if end > 64 << 20 || (end * 4) as u64 > self.be.range_limit.min(self.be.alloc_limit) {
+            return None;
+        }
+        if let Some(w) = init {
+            (w.len() == n).then_some(())?;
+            self.data.extend_from_slice(w);
+        } else {
+            self.data.resize(end, 0.);
+        }
+        Some(off as u32)
+    }
+
+    fn compute(&mut self, p: Params, layer: Option<usize>, groups: usize) -> Option<()> {
+        let groups = u32::try_from(groups).ok()?;
+        if groups == 0 || groups > self.be.max_groups[0] || p.nh > self.be.max_groups[1] {
+            return None;
+        }
+        self.ops.push(Command::Compute { p, layer, groups });
+        self.nsets += 1;
+        Some(())
+    }
+
+    fn gemv(&mut self, dev: &DeviceWeight, x: u32, y: u32, n_in: usize, n_out: usize) -> Option<()> {
+        let weight = dev.downcast_ref::<Arc<VkWeight>>()?;
+        (Arc::ptr_eq(&weight.core, &self.be.core)
+            && weight.n_in == n_in
+            && weight.n_out == n_out
+            && x.is_multiple_of(64)
+            && (x as usize + n_in <= y as usize || y as usize + n_out <= x as usize))
+            .then_some(())?;
+        self.nsets += weight.chunks.len();
+        self.ops.push(Command::Gemv {
+            weight: weight.clone(),
+            x,
+            y,
+        });
+        Some(())
+    }
+
+    fn element(&mut self, op: u32, x: u32, w: u32, y: u32, n: usize) -> Option<()> {
+        self.compute(
+            Params {
+                op,
+                x,
+                y,
+                w,
+                n: n as u32,
+                pre: 1.,
+                mult: 1.,
+                scale: 1.,
+                ..Default::default()
+            },
+            None,
+            n.div_ceil(256),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rms(&mut self, x: View, out: View, w: &[f32], n: usize, eps: f32, scale: f32, add: bool) -> Option<()> {
+        let p = Params {
+            x: self.view(x, n)?,
+            y: self.view(out, n)?,
+            w: self.add(n, Some(w))?,
+            n: n as u32,
+            flags: 1 + 2 * u32::from(add),
+            eps,
+            scale,
+            pre: 1.,
+            ..Default::default()
+        };
+        self.compute(p, None, 1)
+    }
+
+    fn op(&mut self, op: &Op, ropes: &[(u32, usize)]) -> Option<()> {
+        match *op {
+            Op::Norm {
+                x,
+                out,
+                ref w,
+                pre,
+                n,
+                rows,
+                x_stride,
+                out_stride,
+                eps,
+                add,
+            } => {
+                if rows != 1 {
+                    return None;
+                }
+                let weights = w.as_deref();
+                let p = Params {
+                    x: self.view(x, n)?,
+                    y: self.view(out, n)?,
+                    n: n as u32,
+                    eps,
+                    pre,
+                    scale: 1.,
+                    flags: u32::from(weights.is_some()) + 2 * u32::from(add),
+                    w: if let Some(w) = weights { self.add(n, Some(w))? } else { 0 },
+                    stride: x_stride as u32,
+                    k_off: out_stride as u32,
+                    ..Default::default()
+                };
+                self.compute(p, None, 1)
+            }
+            Op::AddNorm {
+                x,
+                y,
+                ref wy,
+                scale,
+                next,
+                n,
+                eps,
+            } => {
+                self.rms(y, x, wy, n, eps, scale, true)?;
+                if let Some((out, w)) = next {
+                    self.rms(x, out, w, n, eps, 1., false)?;
+                }
+                Some(())
+            }
+            Op::Linear {
+                dev,
+                ref w2,
+                n_in,
+                n_out,
+                x,
+                y,
+                mode,
+                ..
+            } => {
+                let x = self.view(x, n_in)?;
+                let y = self.view(y, n_out)?;
+                let [a, b] = self.temp;
+                match (mode, w2) {
+                    (LinMode::Store, None) => self.gemv(dev, x, y, n_in, n_out),
+                    (LinMode::Add, None) => {
+                        self.gemv(dev, x, a, n_in, n_out)?;
+                        self.element(1, a, y, y, n_out)
+                    }
+                    (LinMode::SiluPair | LinMode::GeluPair, Some((_, other))) => {
+                        self.gemv(dev, x, a, n_in, n_out)?;
+                        self.gemv(other, x, b, n_in, n_out)?;
+                        self.element(if mode == LinMode::SiluPair { 2 } else { 3 }, a, b, y, n_out)
+                    }
+                    _ => None,
+                }
+            }
+            Op::Glu { g, u, out, n, gelu } => {
+                self.element(if gelu { 3 } else { 2 }, self.view(g, n)?, self.view(u, n)?, self.view(out, n)?, n)
+            }
+            Op::Ew { kind, a, b, out, n } => {
+                let mut p = Params {
+                    x: self.view(a, n)?,
+                    y: self.view(out, n)?,
+                    n: n as u32,
+                    ..Default::default()
+                };
+                match kind {
+                    Ew::Combine { sa, sb, s } => {
+                        p.op = 1;
+                        p.pre = sa;
+                        p.mult = sb;
+                        p.scale = s;
+                        p.w = self.view(b?, n)?;
+                    }
+                    Ew::Softcap(s) if s > 0. => {
+                        p.op = 4;
+                        p.scale = s;
+                    }
+                    Ew::Scale(s) => {
+                        p.op = 5;
+                        p.scale = s;
+                    }
+                    _ => return None,
+                }
+                self.compute(p, None, n.div_ceil(256))
+            }
+            Op::QkRope {
+                qkv,
+                q_out,
+                kv,
+                nh,
+                nkv,
+                hd,
+                half_rot,
+                q_stride,
+                k_off,
+                v_off,
+                interleaved,
+                q_norm,
+                k_norm,
+                eps,
+                rope,
+                v_norm,
+                v_from_k,
+            } => {
+                let l = self.layers.get_mut(kv)?;
+                if (l.nkv, l.hd) != (nkv, hd) || l.written || nh == 0 || nh > 65536 || q_stride < hd || half_rot > hd / 2 {
+                    return None;
+                }
+                l.written = true;
+                let &(table, half) = ropes.get(rope)?;
+                if half != half_rot {
+                    return None;
+                }
+                let mut width = (nh - 1).checked_mul(q_stride)?.checked_add(hd)?.max(k_off.checked_add(nkv * hd)?);
+                if !v_from_k {
+                    width = width.max(v_off.checked_add(nkv * hd)?);
+                }
+                let x = self.view(qkv, width)?;
+                let y = self.view(q_out, nh * hd)?;
+                if x as usize + width > y as usize && y as usize + nh * hd > x as usize {
+                    return None;
+                }
+                let p = Params {
+                    op: 6,
+                    x,
+                    y,
+                    nh: nh as u32,
+                    nkv: nkv as u32,
+                    hd: hd as u32,
+                    rot: half_rot as u32,
+                    stride: q_stride as u32,
+                    k_off: k_off as u32,
+                    v_off: v_off as u32,
+                    rope: table,
+                    eps,
+                    flags: u32::from(q_norm.is_some())
+                        + 2 * u32::from(k_norm.is_some())
+                        + 4 * u32::from(v_norm)
+                        + 8 * u32::from(v_from_k)
+                        + 16 * u32::from(interleaved),
+                    w: if let Some(w) = q_norm { self.add(hd, Some(w))? } else { 0 },
+                    w2: if let Some(w) = k_norm { self.add(hd, Some(w))? } else { 0 },
+                    ..Default::default()
+                };
+                self.compute(p, Some(kv), nh + 2 * nkv)
+            }
+            Op::Attend {
+                q,
+                out,
+                kv,
+                nh,
+                nkv,
+                hd,
+                scale,
+                window,
+                gate,
+                block: None,
+            } => {
+                let l = self.layers.get_mut(kv)?;
+                if (l.nkv, l.hd) != (nkv, hd) || !l.written || nh == 0 || nh > 65536 || !nh.is_multiple_of(nkv) || window == Some(0) {
+                    return None;
+                }
+                l.heads = l.heads.max(nh);
+                let mut p = Params {
+                    x: self.view(q, nh * hd)?,
+                    y: self.view(out, nh * hd)?,
+                    nh: nh as u32,
+                    nkv: nkv as u32,
+                    hd: hd as u32,
+                    scale,
+                    window: window.unwrap_or(0).min(u32::MAX as usize) as u32,
+                    ..Default::default()
+                };
+                if let Some((g, s)) = gate {
+                    p.flags = 1;
+                    p.stride = s as u32;
+                    p.w = self.view(g, (nh - 1).checked_mul(s)?.checked_add(hd)?)?;
+                }
+                for op in 7..=9 {
+                    p.op = op;
+                    self.compute(p, Some(kv), if op == 9 { hd.div_ceil(32) } else { 1 })?;
+                }
+                Some(())
+            }
+            _ => None,
+        }
+    }
+}
+
+impl<'a> Plan<'a> {
+    pub(super) fn new(be: &'a VulkanBackend, g: &Graph) -> Option<Self> {
+        if g.card
+            || g.gate.is_some()
+            || g.input2.is_some()
+            || g.embed2.is_some()
+            || g.params.is_some()
+            || g.capture.is_some()
+            || !g.states.is_empty()
+            || !g.strengths.is_empty()
+            || g.head_from == 0
+            || g.head_from > g.ops.len()
+            || be.pipelines[STEP_PIPELINE] == 0
+        {
+            return None;
+        }
+        let mut b = Builder {
+            be,
+            views: Vec::new(),
+            data: Vec::new(),
+            temp: [0; 2],
+            layers: Vec::new(),
+            ops: Vec::new(),
+            nsets: 0,
+        };
+        for &(nkv, hd) in &g.kv {
+            if !(1..=512).contains(&hd) || !(1..=65536).contains(&nkv) {
+                return None;
+            }
+            b.layers.push(Layer {
+                nkv,
+                hd,
+                ..Default::default()
+            });
+        }
+        for &len in &g.bufs {
+            let offset = b.add(len.checked_next_multiple_of(64)?, None)?;
+            b.views.push((offset as usize, len));
+        }
+        let n_input = if g.n_input == 0 { g.n_hidden } else { g.n_input };
+        let x = b.view(g.input, n_input)?;
+        let hidden = b.view(g.hidden, g.n_hidden)?;
+        let logits = match g.logits {
+            Some((v, n)) => Some((b.view(v, n)?, n)),
+            None => None,
+        };
+        let wide = g
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Linear { mode, n_out, .. } if *mode != LinMode::Store => Some(*n_out),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        b.temp = [b.add(wide, None)?, b.add(wide, None)?];
+        let rope = b.data.len() as u32;
+        let mut ropes = Vec::new();
+        for &half in &g.rope_halves {
+            ropes.push((b.add(half.checked_mul(2)?, None)?, half));
+        }
+        let rope_len = b.data.len() - rope as usize;
+        let mut head_from = 0;
+        for (i, op) in g.ops.iter().enumerate() {
+            if i >= g.head_from && matches!(op, Op::QkRope { .. } | Op::Attend { .. }) {
+                return None;
+            }
+            b.op(op, &ropes)?;
+            if i + 1 == g.head_from {
+                head_from = b.ops.len();
+            }
+        }
+        if b.layers.iter().any(|l| !l.written || l.heads == 0) {
+            return None;
+        }
+        let arena = Allocation::new(be, b.data.len())?;
+        // SAFETY: initialized f32 constants and scratch, copied synchronously.
+        let bytes = unsafe { std::slice::from_raw_parts(b.data.as_ptr().cast::<u8>(), b.data.len() * 4) };
+        if !be.fill(&mut be.st.lock().unwrap(), &arena.buf, &[(0, bytes)]) {
+            return None;
+        }
+        if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
+            eprintln!(
+                "vulkan decode: {} commands, {} KV layers, {} arena bytes",
+                b.ops.len(),
+                b.layers.len(),
+                arena.buf.size
+            );
+        }
+        Some(Self {
+            be,
+            owner: Arc::new(()),
+            arena,
+            layers: b.layers,
+            ops: b.ops,
+            nsets: b.nsets,
+            head_from,
+            x,
+            hidden,
+            n_input,
+            n_hidden: g.n_hidden,
+            logits,
+            rope,
+            rope_len,
+        })
+    }
+
+    fn session<'s>(&self, slot: &'s mut Slot, len: usize) -> Option<&'s mut Session> {
+        let reuse = slot
+            .0
+            .as_ref()
+            .and_then(|s| s.downcast_ref::<Session>())
+            .is_some_and(|s| Arc::ptr_eq(&s.owner, &self.owner) && s.cap >= len);
+        if !reuse {
+            // Release the old copy first. The host holds all committed rows.
+            slot.0 = None;
+            let cap = len.max(64).checked_next_power_of_two()?;
+            let layers = self
+                .layers
+                .iter()
+                .map(|l| Allocation::new(self.be, l.size(cap)?))
+                .collect::<Option<_>>()?;
+            slot.0 = Some(Box::new(Session {
+                owner: self.owner.clone(),
+                layers,
+                cap,
+                len: 0,
+            }));
+        }
+        slot.0.as_mut()?.downcast_mut()
+    }
+
+    fn descriptors(&self, ops: &[Command], session: &Session) -> Vec<DescriptorBufferInfo> {
+        let a = &self.arena.buf;
+        let all = |b: &Buf| DescriptorBufferInfo {
+            buffer: b.buffer,
+            offset: 0,
+            range: b.size,
+        };
+        let mut infos = Vec::with_capacity(self.nsets * 3);
+        for op in ops {
+            match op {
+                Command::Gemv { weight, x, .. } => {
+                    for c in &weight.chunks {
+                        infos.push(all(&c.buf));
+                        infos.push(DescriptorBufferInfo {
+                            buffer: a.buffer,
+                            offset: u64::from(*x) * 4,
+                            range: weight.n_in as u64 * 4,
+                        });
+                        infos.push(all(a));
+                    }
+                }
+                Command::Compute { layer, .. } => {
+                    infos.push(all(a));
+                    infos.push(all(layer.map_or(a, |i| &session.layers[i].buf)));
+                    infos.push(all(a));
+                }
+            }
+        }
+        infos
+    }
+
+    fn record(&self, st: &State, ops: &[Command], pos: u32, cap: u32) {
+        let be = self.be;
+        let vk = &be.core.vk;
+        let mut set = 0;
+        let mut launch = |params: *const c_void, size: usize, gx: u32, gy: u32| {
+            // SAFETY: each dispatch was assigned a descriptor set in the same order.
+            // Push data points at a repr(C) block for the bound shader.
+            unsafe {
+                vk.vkCmdBindDescriptorSets(st.cmd, BIND_POINT_COMPUTE, be.layout, 0, 1, &st.sets[set], 0, std::ptr::null());
+                vk.vkCmdPushConstants(st.cmd, be.layout, STAGE_COMPUTE, 0, size as u32, params);
+                vk.vkCmdDispatch(st.cmd, gx, gy, 1);
+            }
+            set += 1;
+        };
+        for op in ops {
+            match op {
+                Command::Gemv { weight: w, y, .. } => {
+                    unsafe {
+                        vk.vkCmdBindPipeline(st.cmd, BIND_POINT_COMPUTE, be.pipelines[w.fmt * 2 + 1]);
+                    }
+                    for c in &w.chunks {
+                        let push = Push {
+                            n_in: w.n_in as u32,
+                            n_out: w.n_out as u32,
+                            row0: *y + c.row0 as u32,
+                            s_base: (c.s_off / 4) as u32,
+                            o_base: (c.o_off / 4) as u32,
+                            gpr: w.gpr,
+                            gk: w.gk,
+                        };
+                        launch((&raw const push).cast(), size_of::<Push>(), (c.rows / MV_ROWS) as u32, 1);
+                    }
+                }
+                Command::Compute { p, groups, .. } => {
+                    unsafe {
+                        vk.vkCmdBindPipeline(st.cmd, BIND_POINT_COMPUTE, be.pipelines[STEP_PIPELINE]);
+                    }
+                    let params = Params { pos, cap, ..*p };
+                    let n = if p.window == 0 { pos + 1 } else { p.window.min(pos + 1) };
+                    let gx = if p.op == 7 { n.div_ceil(32) } else { *groups };
+                    let gy = if p.op >= 7 { p.nh } else { 1 };
+                    launch((&raw const params).cast(), size_of::<Params>(), gx, gy);
+                }
+            }
+            be.barrier(
+                st,
+                (PIPELINE_STAGE_COMPUTE, ACCESS_SHADER_WRITE),
+                (PIPELINE_STAGE_COMPUTE, ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+            );
+        }
+    }
+}
+
+// All offsets crossing this boundary are float offsets on the respective buffers.
+fn copy(vk: &Vk, cmd: Ptr, from: H, to: H, src: usize, dst: usize, n: usize) {
+    if n == 0 {
+        return;
+    }
+    let region = BufferCopy {
+        src_offset: src as u64 * 4,
+        dst_offset: dst as u64 * 4,
+        size: n as u64 * 4,
+    };
+    unsafe { vk.vkCmdCopyBuffer(cmd, from, to, 1, &region) }
+}
+
+impl DecodePlan for Plan<'_> {
+    fn device_bytes(&self) -> Option<(usize, usize)> {
+        Some((self.arena.buf.size as usize, 0))
+    }
+
+    fn step(&self, slot: &mut Slot, s: Step) -> bool {
+        let be = self.be;
+        if s.t != 1
+            || s.pos >= u32::MAX as usize
+            || (s.pos + 1).div_ceil(32) > be.max_groups[0] as usize
+            || !s.states.is_empty()
+            || !s.x2.is_empty()
+            || s.params.is_some()
+            || s.capture.is_some()
+            || s.rope_cs.len() != self.rope_len
+            || s.x.len() != self.n_input
+            || s.hidden.len() != self.n_hidden
+            || s.logits.as_ref().is_some_and(|dst| self.logits.is_none_or(|(_, n)| dst.len() != n))
+            || s.kv.len() != self.layers.len()
+            || s.kv.iter().zip(&self.layers).any(|(c, l)| {
+                if !c.is_f32() || (c.n_kv, c.hd, c.len, c.aux_dim) != (l.nkv, l.hd, s.pos, 0) {
+                    return true;
+                }
+                let (k, v) = c.data();
+                k.len() != s.pos * l.width() || v.len() != k.len()
+            })
+        {
+            return false;
+        }
+        let Some(session) = self.session(slot, s.pos + 1) else {
+            return false;
+        };
+        let mut nx = self.n_input + self.rope_len;
+        let mut ny = self.n_hidden + s.logits.as_ref().map_or(0, |v| v.len());
+        let first = |kept: usize| s.pos.min(session.len).min(kept);
+        for (cache, l) in s.kv.iter().zip(&self.layers) {
+            nx += 2 * l.width() * (s.pos - first(cache.kept));
+            if !s.scratch {
+                ny += 2 * l.width();
+            }
+        }
+        let mut st = be.st.lock().unwrap();
+        if nx as u64 * 4 > be.alloc_limit
+            || ny as u64 * 4 > be.alloc_limit
+            || !be.ensure_staging(&mut st, nx as u64 * 4, ny as u64 * 4, false)
+            || !be.ensure_sets(&mut st, self.nsets)
+        {
+            return false;
+        }
+        let t0 = Instant::now();
+        let ops = if s.logits.is_some() {
+            &self.ops[..]
+        } else {
+            &self.ops[..self.head_from]
+        };
+        be.update_sets(&st, &self.descriptors(ops, session));
+        if !be.begin(&st) {
+            return false;
+        }
+        let vk = &be.core.vk;
+        let arena = self.arena.buf.buffer;
+        // SAFETY: the mapped, coherent staging allocation is at least nx floats,
+        // exclusively owned for this submission until the queue has drained.
+        let input = unsafe { std::slice::from_raw_parts_mut(st.xh.ptr.cast::<f32>(), nx) };
+        let mut sent = 0;
+        let mut send = |dst: H, at: usize, v: &[f32]| {
+            input[sent..sent + v.len()].copy_from_slice(v);
+            copy(vk, st.cmd, st.xh.buffer, dst, sent, at, v.len());
+            sent += v.len();
+        };
+        send(arena, self.x as usize, s.x);
+        send(arena, self.rope as usize, s.rope_cs);
+        for ((cache, l), dev) in s.kv.iter().zip(&self.layers).zip(&session.layers) {
+            let from = first(cache.kept) * l.width();
+            let (k, v) = cache.data();
+            send(dev.buf.buffer, from, &k[from..]);
+            send(dev.buf.buffer, session.cap * l.width() + from, &v[from..]);
+        }
+        debug_assert_eq!(sent, nx);
+        be.barrier(
+            &st,
+            (
+                PIPELINE_STAGE_TRANSFER | PIPELINE_STAGE_COMPUTE,
+                ACCESS_TRANSFER_WRITE | ACCESS_SHADER_WRITE,
+            ),
+            (PIPELINE_STAGE_COMPUTE, ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+        );
+        self.record(&st, ops, s.pos as u32, session.cap as u32);
+        be.barrier(
+            &st,
+            (PIPELINE_STAGE_COMPUTE, ACCESS_SHADER_WRITE),
+            (PIPELINE_STAGE_TRANSFER, ACCESS_TRANSFER_READ),
+        );
+        let mut read = 0;
+        let mut get = |src: H, at: usize, n: usize| {
+            copy(vk, st.cmd, src, st.yh.buffer, at, read, n);
+            read += n;
+        };
+        get(arena, self.hidden as usize, self.n_hidden);
+        if let (Some((at, n)), Some(_)) = (self.logits, &s.logits) {
+            get(arena, at as usize, n);
+        }
+        if !s.scratch {
+            for (l, dev) in self.layers.iter().zip(&session.layers) {
+                get(dev.buf.buffer, s.pos * l.width(), l.width());
+                get(dev.buf.buffer, (session.cap + s.pos) * l.width(), l.width());
+            }
+        }
+        debug_assert_eq!(read, ny);
+        let t1 = Instant::now();
+        if !be.run(&st) {
+            slot.0 = None;
+            return false;
+        }
+        let t2 = Instant::now();
+        // SAFETY: the completed transfer wrote ny elements into the coherent
+        // result buffer, which remains locked until all the rows are consumed.
+        let mut output = unsafe { std::slice::from_raw_parts(st.yh.ptr.cast::<f32>(), ny) };
+        s.hidden.copy_from_slice(output.split_off(..self.n_hidden).unwrap());
+        if let Some(dst) = s.logits {
+            dst.copy_from_slice(output.split_off(..dst.len()).unwrap());
+        }
+        session.len = s.pos;
+        if !s.scratch {
+            for (cache, l) in s.kv.iter_mut().zip(&self.layers) {
+                let k = output.split_off(..l.width()).unwrap();
+                let v = output.split_off(..l.width()).unwrap();
+                cache.push(k, v, 1);
+                cache.kept = s.pos + 1;
+            }
+            session.len += 1;
+        }
+        be.stats.calls.fetch_add(1, Ordering::Relaxed);
+        be.stats.steps.fetch_add(1, Ordering::Relaxed);
+        be.stats.copy_in_ns.fetch_add((t1 - t0).as_nanos() as u64, Ordering::Relaxed);
+        be.stats.gpu_ns.fetch_add((t2 - t1).as_nanos() as u64, Ordering::Relaxed);
+        be.stats.copy_out_ns.fetch_add(t2.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::backends;
+    use super::*;
+    use crate::model::LayerCache;
+
+    #[test]
+    fn attention_survives_append_growth_rewind_and_release() {
+        for be in backends() {
+            let mut g = Graph::new();
+            g.n_input = 8;
+            g.n_hidden = 4;
+            g.input = g.buf(8);
+            g.hidden = g.buf(4);
+            let q = g.buf(4);
+            g.rope_halves.push(1);
+            g.kv.push((1, 2));
+            g.ops.push(Op::QkRope {
+                qkv: g.input,
+                q_out: q,
+                kv: 0,
+                nh: 2,
+                nkv: 1,
+                hd: 2,
+                half_rot: 1,
+                q_stride: 2,
+                k_off: 4,
+                v_off: 6,
+                interleaved: false,
+                q_norm: None,
+                k_norm: None,
+                eps: 1e-5,
+                rope: 0,
+                v_norm: false,
+                v_from_k: false,
+            });
+            g.ops.push(Op::Attend {
+                q,
+                out: g.hidden,
+                kv: 0,
+                nh: 2,
+                nkv: 1,
+                hd: 2,
+                scale: 1.,
+                window: Some(71),
+                gate: None,
+                block: None,
+            });
+            g.head_from = g.ops.len();
+            let plan = Plan::new(&be, &g).unwrap();
+            let mut slot = Slot(None);
+            let mut cache = LayerCache::new(1, 2);
+            let step = |cache: &mut LayerCache, slot: &mut Slot, scratch: bool, value: f32| {
+                let pos = cache.len;
+                let mut hidden = [f32::NAN; 4];
+                let ok = plan.step(
+                    slot,
+                    Step {
+                        pos,
+                        t: 1,
+                        rope_cs: &[0., 1.],
+                        x: &[1., 0., 0., 1., 1., 0., value, 5.],
+                        x2: &[],
+                        kv: &mut [cache],
+                        states: &mut [],
+                        hidden: &mut hidden,
+                        logits: None,
+                        params: None,
+                        capture: None,
+                        scratch,
+                        states_kept: false,
+                    },
+                );
+                assert!(ok);
+                // Quarter turn. Scores against older rows are zero and the
+                // two queries see a 1 and 0 respectively for the new row.
+                for (h, weight) in [std::f32::consts::E, 1.].into_iter().enumerate() {
+                    let p = weight / (weight + pos.min(70) as f32);
+                    assert!((hidden[h * 2] - p * value).abs() < 2e-6, "{hidden:?}");
+                    assert!((hidden[h * 2 + 1] - p * 5.).abs() < 2e-6);
+                }
+                assert_eq!(cache.len, pos + usize::from(!scratch));
+                if !scratch {
+                    let (k, v) = cache.data();
+                    assert_eq!(&k[pos * 2..], &[0., 1.]);
+                    assert_eq!(&v[pos * 2..], &[value, 5.]);
+                }
+            };
+            step(&mut cache, &mut slot, true, 7.);
+            step(&mut cache, &mut slot, false, 2.);
+            cache.truncate(0);
+            cache.push(&[0.; 126], &[0.; 126], 63);
+            step(&mut cache, &mut slot, false, 3.);
+            assert!(slot.kv_grows(65));
+            cache.truncate(63);
+            cache.push(&[0.; 2], &[0.; 2], 1);
+            step(&mut cache, &mut slot, false, 8.);
+            assert!(!slot.kv_grows(65));
+            // Overwrite committed positions on the host and cross several
+            // score workgroups. A window omits the oldest 23 rows.
+            cache.truncate(60);
+            cache.push(&[0.; 66], &[0.; 66], 33);
+            step(&mut cache, &mut slot, true, 9.);
+            let bytes = slot.bytes();
+            assert!(bytes > 0);
+            assert_eq!(slot.release_kv(), bytes);
+            assert_eq!(slot.bytes(), 0);
+            step(&mut cache, &mut slot, false, 4.);
+            g.bufs[0] = 7;
+            assert!(Plan::new(&be, &g).is_none());
+        }
+    }
+
+    #[test]
+    fn norm_paired_projections_residual_and_optional_head() {
+        for be in backends() {
+            let n = 64;
+            let plan = {
+                let mut w = vec![0u16; n * n];
+                for i in 0..n {
+                    w[i * n + i] = 0x3f80;
+                }
+                let dev = be.upload(&WeightRef::Bf16(&w), n, n).unwrap();
+                let mut g = Graph::new();
+                g.n_hidden = n;
+                g.input = g.buf(n);
+                g.hidden = g.buf(n);
+                let logits = g.buf(n);
+                let act = g.buf(n);
+                let norm = [1.; 64];
+                g.ops.push(Op::norm(g.input, act, &norm, n, 0.));
+                let linear = |x, y, mode| Op::Linear {
+                    w: WeightRef::Bf16(&w),
+                    dev: &dev,
+                    w2: (mode == LinMode::SiluPair).then_some((WeightRef::Bf16(&w), &dev)),
+                    n_out: n,
+                    n_in: n,
+                    x,
+                    y,
+                    mode,
+                };
+                g.ops.push(linear(act, g.hidden, LinMode::SiluPair));
+                g.ops.push(linear(g.input, g.hidden, LinMode::Add));
+                g.head_from = g.ops.len();
+                g.ops.push(linear(g.hidden, logits, LinMode::Store));
+                g.logits = Some((logits, n));
+                let plan = Plan::new(&be, &g).unwrap();
+                g.states.push(1);
+                assert!(Plan::new(&be, &g).is_none());
+                plan
+            };
+            let mut slot = Slot(None);
+            for (t, head, sign) in [(2, true, -1.), (1, true, 1.), (1, false, -1.)] {
+                let mut hidden = [0.; 64];
+                let mut logits = [0.; 64];
+                let ok = plan.step(
+                    &mut slot,
+                    Step {
+                        pos: 0,
+                        t,
+                        rope_cs: &[],
+                        x: &[2. * sign; 64],
+                        x2: &[],
+                        kv: &mut [],
+                        states: &mut [],
+                        hidden: &mut hidden,
+                        logits: head.then_some(&mut logits),
+                        params: None,
+                        capture: None,
+                        scratch: false,
+                        states_kept: false,
+                    },
+                );
+                assert_eq!(ok, t == 1);
+                let expected = if ok { 2. * sign + 1. / (1. + (-sign).exp()) } else { 0. };
+                for (y, l) in hidden.into_iter().zip(logits) {
+                    assert!((y - expected).abs() < 1e-6, "{y} vs {expected}");
+                    assert_eq!(l, if head { y } else { 0. });
+                }
+            }
+        }
+    }
+}

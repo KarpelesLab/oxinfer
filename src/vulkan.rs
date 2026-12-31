@@ -5,7 +5,8 @@
 //! build time either; `tools/vulkan_shaders.sh` regenerates the SPIR-V (it needs `glslc`).
 //!
 //! Dense matmuls in both prefill and generation (see `wants`): bf16, Q8, Q4, affine Q4 and GGUF.
-//! Convolutions, attention and sampling stay on the CPU with this backend.
+//! Sampling stays on the CPU. With OXINFER_VULKAN_PLAN=1 eligible dense models also
+//! run the intervening kernels (including attention) in the same submission during decode.
 //!
 //! Only Vulkan 1.0 core features are required (no extension, no 8- or 16-bit storage access:
 //! the shaders read the weights as 32-bit words), plus compute workgroups of 256 invocations
@@ -28,6 +29,8 @@
 //! For short batches 32 lanes sum each dot product in parallel, with an f32 tree reduction.
 //! `cargo test --lib vulkan::` compares each format with references computed from its
 //! definition, in both memory modes; the tests skip on machines without a Vulkan device.
+
+pub(crate) mod decode;
 
 use crate::gpu::{Backend, DeviceWeight, Job, WeightRef};
 use anyhow::{Result, anyhow, bail};
@@ -56,9 +59,10 @@ const SETS_PER_POOL: u32 = 64;
 macro_rules! shaders {
     ($($fmt:literal),+) => {
         &[$(include_bytes!(concat!("vulkan/gemm_", $fmt, ".spv")) as &[u8],
-            include_bytes!(concat!("vulkan/gemv_", $fmt, ".spv")) as &[u8]),+]
+            include_bytes!(concat!("vulkan/gemv_", $fmt, ".spv")) as &[u8]),+,include_bytes!("vulkan/decode.spv") as &[u8]]
     };
 }
+const STEP_PIPELINE: usize = SPIRV.len() - 1;
 const SPIRV: &[&[u8]] = shaders!("bf16", "q8", "q4", "q4a", "gguf");
 
 // Dispatchable handles are pointers; the others are 64-bit on every platform.
@@ -669,6 +673,7 @@ struct State {
 struct Stats {
     calls: AtomicU64,
     gemv: AtomicU64,
+    steps: AtomicU64,
     copy_in_ns: AtomicU64,
     gpu_ns: AtomicU64,
     copy_out_ns: AtomicU64,
@@ -689,6 +694,7 @@ pub struct VulkanBackend {
     /// Minimum elements for a resident short-row product. Integrated devices share
     /// bandwidth with a CPU that may already be competitive on quantized weights.
     min_gemv: usize,
+    whole_steps: bool,
     /// Largest storage-buffer binding and largest allocation, in bytes.
     range_limit: u64,
     alloc_limit: u64,
@@ -827,7 +833,7 @@ impl VulkanBackend {
                  (workgroup of {max_invocations} invocations, {shared_mem} bytes shared; 256 and 16384 needed)"
             );
         }
-        if (max_push as usize) < std::mem::size_of::<Push>() || max_storage < 3 {
+        if (max_push as usize) < std::mem::size_of::<decode::Params>() || max_storage < 3 {
             bail!("{dev_name}: push constant or storage buffer limits below the Vulkan minimum");
         }
         // maxMemoryAllocationSize is a 1.1 property; the specification's floor (1 GiB) otherwise.
@@ -952,6 +958,7 @@ impl VulkanBackend {
             pipelines: [0; SPIRV.len()],
             cmd_pool: 0,
             staged: staged.unwrap_or(dev_type != DEVICE_TYPE_INTEGRATED && dev_type != DEVICE_TYPE_CPU),
+            whole_steps: std::env::var("OXINFER_VULKAN_PLAN").is_ok_and(|v| v == "1"),
             min_gemv: std::env::var("OXINFER_VULKAN_GEMV_MIN")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -973,7 +980,7 @@ impl VulkanBackend {
         let push = PushConstantRange {
             stage_flags: STAGE_COMPUTE,
             offset: 0,
-            size: std::mem::size_of::<Push>() as u32,
+            size: std::mem::size_of::<decode::Params>() as u32,
         };
         let pinfo = PipelineLayoutCreateInfo {
             s_type: ST_PIPELINE_LAYOUT_CREATE_INFO,
@@ -989,6 +996,9 @@ impl VulkanBackend {
             "vkCreatePipelineLayout",
         )?;
         for (i, bytes) in SPIRV.iter().enumerate() {
+            if i == STEP_PIPELINE && !be.whole_steps && !cfg!(test) {
+                continue;
+            }
             // SPIR-V is a stream of little-endian words.
             let code: Vec<u32> = bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
             let minfo = ShaderModuleCreateInfo {
@@ -1319,6 +1329,27 @@ impl VulkanBackend {
         true
     }
 
+    fn update_sets(&self, st: &State, infos: &[DescriptorBufferInfo]) {
+        let vk = &self.core.vk;
+        let writes: Vec<WriteDescriptorSet> = infos
+            .iter()
+            .enumerate()
+            .map(|(i, info)| WriteDescriptorSet {
+                s_type: ST_WRITE_DESCRIPTOR_SET,
+                p_next: std::ptr::null(),
+                dst_set: st.sets[i / 3],
+                dst_binding: (i % 3) as u32,
+                dst_array_element: 0,
+                descriptor_count: 1,
+                descriptor_type: DESCRIPTOR_STORAGE_BUFFER,
+                image_info: std::ptr::null(),
+                buffer_info: info,
+                texel_buffer_view: std::ptr::null(),
+            })
+            .collect();
+        unsafe { vk.vkUpdateDescriptorSets(self.core.dev, writes.len() as u32, writes.as_ptr(), 0, std::ptr::null()) };
+    }
+
     /// Staging buffers of at least `x_bytes` and `y_bytes` (grown with room to spare, within
     /// the allocation limit).
     fn ensure_staging(&self, st: &mut State, x_bytes: u64, y_bytes: u64, staged: bool) -> bool {
@@ -1356,7 +1387,10 @@ impl VulkanBackend {
         let t_pad = t.next_multiple_of(tokens);
         let x_bytes = t_pad * n_in * 4;
         let y_bytes: usize = jobs.iter().map(|j| t_pad * j.n_out * 4).sum();
-        let n_dispatch: usize = jobs.iter().map(|j| j.dev.downcast_ref::<VkWeight>().unwrap().chunks.len()).sum();
+        let n_dispatch: usize = jobs
+            .iter()
+            .map(|j| j.dev.downcast_ref::<Arc<VkWeight>>().unwrap().chunks.len())
+            .sum();
         // A small product can read and write the coherent host buffers directly,
         // keeping just the weights in VRAM. Avoid two copies and two pipeline barriers.
         let staged = self.staged && (!gemv || x_bytes + y_bytes > 64 << 10);
@@ -1379,7 +1413,7 @@ impl VulkanBackend {
         let mut infos = Vec::with_capacity(3 * n_dispatch);
         let mut y_off = 0u64;
         for j in jobs.iter() {
-            let dw = j.dev.downcast_ref::<VkWeight>().unwrap();
+            let dw = j.dev.downcast_ref::<Arc<VkWeight>>().unwrap();
             let y_len = (t_pad * j.n_out * 4) as u64;
             for c in &dw.chunks {
                 infos.push(DescriptorBufferInfo {
@@ -1400,23 +1434,7 @@ impl VulkanBackend {
             }
             y_off += y_len;
         }
-        let writes: Vec<WriteDescriptorSet> = infos
-            .iter()
-            .enumerate()
-            .map(|(i, info)| WriteDescriptorSet {
-                s_type: ST_WRITE_DESCRIPTOR_SET,
-                p_next: std::ptr::null(),
-                dst_set: st.sets[i / 3],
-                dst_binding: (i % 3) as u32,
-                dst_array_element: 0,
-                descriptor_count: 1,
-                descriptor_type: DESCRIPTOR_STORAGE_BUFFER,
-                image_info: std::ptr::null(),
-                buffer_info: info,
-                texel_buffer_view: std::ptr::null(),
-            })
-            .collect();
-        unsafe { vk.vkUpdateDescriptorSets(self.core.dev, writes.len() as u32, writes.as_ptr(), 0, std::ptr::null()) };
+        self.update_sets(st, &infos);
 
         if !self.begin(st) {
             return false;
@@ -1438,7 +1456,7 @@ impl VulkanBackend {
         let mut regions = Vec::with_capacity(jobs.len());
         let mut y_off = 0u64;
         for j in jobs.iter() {
-            let dw = j.dev.downcast_ref::<VkWeight>().unwrap();
+            let dw = j.dev.downcast_ref::<Arc<VkWeight>>().unwrap();
             unsafe { vk.vkCmdBindPipeline(st.cmd, BIND_POINT_COMPUTE, self.pipelines[dw.fmt * 2 + usize::from(gemv)]) };
             for c in &dw.chunks {
                 let push = Push {
@@ -1513,8 +1531,9 @@ impl Backend for VulkanBackend {
         }
         let ms = |a: &AtomicU64| a.load(Ordering::Relaxed) as f64 / 1e6;
         Some(format!(
-            "{n} submissions ({} GEMV): copy-in {:.1} ms, gpu {:.1} ms, copy-out {:.1} ms",
+            "{n} submissions ({} GEMV, {} whole steps): copy-in {:.1} ms, gpu {:.1} ms, copy-out {:.1} ms",
             self.stats.gemv.load(Ordering::Relaxed),
+            self.stats.steps.load(Ordering::Relaxed),
             ms(&self.stats.copy_in_ns),
             ms(&self.stats.gpu_ns),
             ms(&self.stats.copy_out_ns)
@@ -1533,6 +1552,15 @@ impl Backend for VulkanBackend {
         2.0 * t as f64 * elements as f64 >= min_flops
     }
 
+    fn decodes(&self) -> bool {
+        self.whole_steps
+    }
+
+    fn decode_plan<'s>(&'s self, g: &crate::gpu::decode::Graph) -> Option<Box<dyn crate::gpu::decode::DecodePlan + 's>> {
+        self.whole_steps.then_some(())?;
+        Some(Box::new(decode::Plan::new(self, g)?))
+    }
+
     fn hybrid_decode(&self) -> bool {
         crate::gpu::decode_enabled()
     }
@@ -1542,7 +1570,7 @@ impl Backend for VulkanBackend {
     }
 
     fn upload(&self, w: &WeightRef, n_out: usize, n_in: usize) -> Option<DeviceWeight> {
-        Some(Box::new(self.upload_weight(w, n_out, n_in)?))
+        Some(Box::new(Arc::new(self.upload_weight(w, n_out, n_in)?)))
     }
 
     fn matmul(&self, x: &[f32], t: usize, n_in: usize, jobs: &mut [Job]) -> bool {
@@ -1551,7 +1579,7 @@ impl Backend for VulkanBackend {
         }
         let (mut widest, mut total) = (0, 0usize);
         for j in jobs.iter() {
-            match j.dev.downcast_ref::<VkWeight>() {
+            match j.dev.downcast_ref::<Arc<VkWeight>>() {
                 Some(dw) if dw.n_out == j.n_out && dw.n_in == n_in && j.y.len() / dw.n_out >= t && Arc::ptr_eq(&dw.core, &self.core) => {}
                 _ => return false,
             }
@@ -1595,7 +1623,7 @@ mod tests {
     /// The backend in each memory mode, or nothing without a Vulkan loader or device. With one,
     /// a backend that cannot start fails the tests (it would otherwise never be tested), except
     /// on a device whose compute limits are below the kernel's.
-    fn backends() -> Vec<VulkanBackend> {
+    pub(super) fn backends() -> Vec<VulkanBackend> {
         let plat = crate::platform::detect();
         let Some(g) = plat.gpus.iter().find(|g| g.kind == crate::platform::GpuKind::Vulkan) else {
             return Vec::new();
@@ -1931,7 +1959,7 @@ mod tests {
                 be.range_limit = 40 << 10;
                 let dev = be.upload(w, n_out, n_in).expect("upload");
                 be.range_limit = range;
-                let chunks = dev.downcast_ref::<VkWeight>().unwrap().chunks.len();
+                let chunks = dev.downcast_ref::<Arc<VkWeight>>().unwrap().chunks.len();
                 assert!(chunks >= 2, "{chunks} chunk(s)");
                 if matches!(w, WeightRef::Bf16(_)) {
                     assert_eq!(chunks, 7);
@@ -2063,7 +2091,7 @@ mod tests {
                     be.range_limit = (64 * m.row_bytes() + 16) as u64;
                     let dev = be.upload(&wr, n, k).unwrap();
                     be.range_limit = range;
-                    assert_eq!(dev.downcast_ref::<VkWeight>().unwrap().chunks.len(), 2);
+                    assert_eq!(dev.downcast_ref::<Arc<VkWeight>>().unwrap().chunks.len(), 2);
                     for t in [1, 5, 16] {
                         let x = input(t, k, &mut seed);
                         let mut y = vec![f32::NAN; t * n];

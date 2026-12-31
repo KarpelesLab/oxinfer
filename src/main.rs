@@ -816,7 +816,8 @@ fn usage() -> ! {
          \x20 --gpu-decode M       on (default) | off: generate a whole token per GPU submission\n\
          \x20                      (Metal; Llama 3, Orpheus, Qwen3, Qwen3.5 / 3.8 dense; CUDA: also\n\
          \x20                      Inkling-2, whose prefill then runs whole on the GPU too)\n\
-         \x20                      Vulkan: accelerate large resident matmuls during generation\n\
+         \x20                      Vulkan: accelerate large resident matmuls during generation (set OXINFER_VULKAN_PLAN=1\n\
+         \x20                      to try whole steps on resident dense models with f32 caches)\n\
          \x20 --gpu-chain M        on (default) | off: greedy decoding chained on the device (the argmax and\n\
          \x20                      the next token's embedding on the GPU, the next pass queued before the\n\
          \x20                      host reads a token; the same tokens)\n\

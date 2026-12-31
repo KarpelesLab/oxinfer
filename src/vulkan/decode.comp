@@ -1,0 +1,165 @@
+#version 450
+// Operations between packed matrix products in a one-token decoder. All
+// reductions use shared memory, independent of the native subgroup width.
+layout(local_size_x=256) in;
+layout(set=0, binding=0) buffer Arena { float a[]; };
+layout(set=0, binding=1) buffer Cache { float kv[]; };
+// Matches Params in decode.rs. Offsets and row strides are measured in floats.
+layout(push_constant) uniform Push {
+    uint op, pos, cap;
+    uint x, y, w, w2, n, flags;
+    uint nh, nkv, hd, rot, stride, k_off, v_off, rope, window;
+    float eps, scale, pre, mult;
+} p;
+
+shared float tmp[256];
+shared float head[512];
+
+float reduce(float x, bool maximum) {
+    uint i = gl_LocalInvocationIndex;
+    tmp[i] = x;
+    for (uint step = 128; step > 0; step >>= 1) {
+        barrier();
+        if (i < step) {
+            tmp[i] = maximum ? max(tmp[i], tmp[i+step]) : tmp[i]+tmp[i+step];
+        }
+    }
+    barrier();
+    float result = tmp[0];
+    // A subsequent reduction can reuse tmp only after all lanes read it.
+    barrier();
+    return result;
+}
+
+void norm() {
+    uint i = gl_LocalInvocationIndex;
+    uint r = gl_WorkGroupID.x;
+    uint x = p.x + r * p.stride, y = p.y + r * p.k_off;
+    float sum = 0;
+    for (uint j=i; j<p.n; j+=256) {
+        float v = a[x+j] * p.pre;
+        sum = fma(v, v, sum);
+    }
+    float inv = inversesqrt(reduce(sum,false)/float(p.n) + p.eps);
+    for (uint j=i; j<p.n; j+=256) {
+        float v = a[x+j] * p.pre * inv;
+        if ((p.flags & 1u)!=0) v *= a[p.w + r*p.v_off + j];
+        if ((p.flags & 2u)!=0) v += a[y+j];
+        a[y+j] = v * p.scale;
+    }
+}
+
+void element() {
+    uint j = gl_GlobalInvocationID.x;
+    if (j>=p.n) return;
+    float x=a[p.x+j];
+    if (p.op==1) x = (x*p.pre + a[p.w+j]*p.mult)*p.scale;
+    if (p.op==2) x = (x/(1.0+exp(-x))) * a[p.w+j];
+    if (p.op==3) x = (0.5*x*(1.0+tanh(0.7978845608*x*(1.0+0.044715*x*x)))) * a[p.w+j];
+    if (p.op==4) x = tanh(x/p.scale)*p.scale;
+    if (p.op==5) x *= p.scale;
+    a[p.y+j]=x;
+}
+
+void rotary() {
+    uint i=gl_LocalInvocationIndex, h=gl_WorkGroupID.x;
+    bool q=h<p.nh, v=h>=p.nh+p.nkv;
+    uint hh=q?h:(v?h-p.nh-p.nkv:h-p.nh);
+    uint at=p.x + (q?hh*p.stride:((v && (p.flags&8u)==0?p.v_off:p.k_off)+hh*p.hd));
+    bool apply_norm=(p.flags&(q?1u:(v?4u:2u)))!=0;
+    float sum=0;
+    for (uint j=i; j<p.hd; j+=256) {
+        float z=a[at+j];
+        head[j]=z;
+        sum=fma(z,z,sum);
+    }
+    if (apply_norm) {
+        float inv=inversesqrt(reduce(sum,false)/float(p.hd)+p.eps);
+        for (uint j=i; j<p.hd; j+=256) {
+            float z=head[j]*inv;
+            if (!v) z*=a[(q?p.w:p.w2)+j];
+            head[j]=z;
+        }
+    }
+    barrier();
+    for (uint j=i; j<p.hd; j+=256) {
+        float z=head[j];
+        if (!v && j<2*p.rot) {
+            bool interleaved=(p.flags&16u)!=0;
+            uint k=interleaved?j/2:j%p.rot;
+            uint low=interleaved?2*k:k;
+            uint high=interleaved?low+1:low+p.rot;
+            float c=a[p.rope+k], s=a[p.rope+p.rot+k];
+            z=(j==low)?head[low]*c-head[high]*s:head[high]*c+head[low]*s;
+        }
+        if (q) a[p.y+hh*p.hd+j]=z;
+        else kv[((p.pos+(v?p.cap:0))*p.nkv+hh)*p.hd+j]=z;
+    }
+}
+
+// Cache layout [K, V, score scratch], K and V each [cap, nkv, hd].
+// Compute 32 dot products per group, with eight lanes per position.
+void scores(uint first, uint h, uint offset) {
+    uint i=gl_LocalInvocationIndex, lane=i%8;
+    uint t=first+gl_WorkGroupID.x*32+i/8;
+    float sum=0;
+    if (t<=p.pos) {
+        uint k=(t*p.nkv+h/(p.nh/p.nkv))*p.hd;
+        for (uint j=lane; j<p.hd; j+=8) sum=fma(a[p.x+h*p.hd+j],kv[k+j],sum);
+    }
+    tmp[i]=sum;
+    for (uint s=4; s>0; s>>=1) {
+        barrier();
+        if (lane<s) tmp[i]+=tmp[i+s];
+    }
+    if (lane==0 && t<=p.pos) kv[offset+t]=tmp[i]*p.scale;
+}
+
+void probabilities(uint first, uint offset) {
+    uint i=gl_LocalInvocationIndex;
+    float m=-3.402823466e+38;
+    for (uint j=first+i; j<=p.pos; j+=256) m=max(m,kv[offset+j]);
+    m=reduce(m,true);
+    float sum=0;
+    for (uint j=first+i; j<=p.pos; j+=256) {
+        float v=exp(kv[offset+j]-m);
+        kv[offset+j]=v;
+        sum+=v;
+    }
+    float inv=1.0/reduce(sum,false);
+    for (uint j=first+i; j<=p.pos; j+=256) kv[offset+j]*=inv;
+}
+
+void mix_values(uint first, uint h, uint offset) {
+    uint i=gl_LocalInvocationIndex;
+    uint j=gl_WorkGroupID.x*32+i%32;
+    float sum=0;
+    if(j<p.hd){
+        uint k=(p.cap*p.nkv+h/(p.nh/p.nkv))*p.hd+j;
+        for(uint t=first+i/32; t<=p.pos; t+=8) sum=fma(kv[offset+t],kv[k+t*p.nkv*p.hd],sum);
+    }
+    tmp[i]=sum;
+    for (uint s=128; s>=32; s>>=1) {
+        barrier();
+        if(i<s) tmp[i]+=tmp[i+s];
+    }
+    if(i<32 && j<p.hd){
+        float v=tmp[i];
+        if(p.flags!=0) v/=1.0+exp(-a[p.w+h*p.stride+j]);
+        a[p.y+h*p.hd+j]=v;
+    }
+}
+
+void main(){
+    if (p.op==0) norm();
+    else if (p.op<6) element();
+    else if (p.op==6) rotary();
+    else {
+        uint h=gl_WorkGroupID.y;
+        uint first=p.window==0?0:p.pos+1-min(p.pos+1,p.window);
+        uint offset=(2*p.nkv*p.hd+h)*p.cap;
+        if (p.op==7) scores(first,h,offset);
+        if (p.op==8) probabilities(first,offset);
+        if (p.op==9) mix_values(first,h,offset);
+    }
+}
