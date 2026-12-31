@@ -3,8 +3,8 @@
 use super::detector::Predictions;
 use super::ops::{Activation, Attention, Mlp, Weights, dim, sigmoid};
 use super::vision::Vision;
-use crate::kernels::add_inplace;
-use crate::sd::ops::{Conv, GroupNorm, LayerNorm, matmul_f32, upsample2x};
+use crate::kernels::{add_inplace, for_chunks};
+use crate::sd::ops::{Conv, GroupNorm, LayerNorm, matmul_f32};
 use anyhow::{Result, ensure};
 use serde_json::Value;
 
@@ -63,7 +63,15 @@ impl Masks {
         add_inplace(&mut x, &pred.image);
         for (i, (conv, norm)) in self.stages.iter().enumerate() {
             let mut skip = vision.level(backbone, i + 1);
-            add_inplace(&mut skip, &upsample2x(&x, side, side, d));
+            // Nearest-neighbour expansion straight into the skip connection.
+            for_chunks(&mut skip, side * 2 * d, true, |y, line| {
+                for (col, pixel) in line.chunks_exact_mut(d).enumerate() {
+                    let source = (y / 2 * side + col / 2) * d;
+                    for (a, &b) in pixel.iter_mut().zip(&x[source..][..d]) {
+                        *a += b;
+                    }
+                }
+            });
             side *= 2;
             x = conv.forward(&skip, side, side, 1).0;
             norm.apply(&mut x, side * side, false);

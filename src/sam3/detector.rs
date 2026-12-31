@@ -1,9 +1,9 @@
 //! Prompt-conditioned DETR. The encoder mixes text into the image grid.
 //! Each decoder layer predicts a delta in logit space to refine its boxes.
 
-use super::ops::{Attention, Mlp, Stack, Weights, add, dim, sigmoid};
+use super::ops::{Attention, Linear, Mlp, Stack, Weights, add, dim, sigmoid};
 use crate::kernels::{add_inplace, dot, dots, for_chunks, softmax_inplace, weighted_values};
-use crate::sd::ops::{LayerNorm, Linear};
+use crate::sd::ops::LayerNorm;
 use anyhow::{Result, ensure};
 use serde_json::Value;
 use std::f32::consts::TAU;
@@ -203,10 +203,10 @@ impl Scoring {
             add_inplace(&mut pooled, token);
         }
         pooled.iter_mut().for_each(|v| *v /= n as f32);
-        let prompt = self.text.forward(&pooled, 1);
+        let prompt = self.text.forward(&pooled);
         let scale = 1.0 / (d as f32).sqrt();
         self.query
-            .forward(query, query.len() / d)
+            .forward(query)
             .chunks_exact(d)
             .map(|row| (dot(row, &prompt) * scale).clamp(-12.0, 12.0))
             .collect()

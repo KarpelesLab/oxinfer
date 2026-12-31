@@ -1,10 +1,10 @@
 //! The detector projects the CLIP text encoder's token features, before the
 //! separate CLIP pooling and projection used for image/text similarity.
 
-use super::ops::{Block, Stack, Weights, dim, positive};
+use super::ops::{Block, Linear, Matrix, Stack, Weights, dim, positive};
 use crate::kernels::add_inplace;
 use crate::sd::clip::ClipTokenizer;
-use crate::sd::ops::{LayerNorm, Linear, attention};
+use crate::sd::ops::{LayerNorm, attention};
 use crate::tokenizer::Tokenizer;
 use anyhow::{Result, ensure};
 use serde_json::Value;
@@ -17,7 +17,7 @@ enum Tokens {
 
 pub(super) struct Text {
     tokenizer: Tokens,
-    token: Vec<f32>,
+    token: Matrix,
     position: Vec<f32>,
     pub blocks: Vec<Block>,
     norm: LayerNorm,
@@ -49,7 +49,7 @@ impl Text {
             .collect::<Result<_>>()?;
         Ok(Self {
             tokenizer,
-            token: t.tensor(&format!("{p}.embeddings.token_embedding.weight"), &[vocab, d])?,
+            token: t.matrix(&format!("{p}.embeddings.token_embedding.weight"), vocab, d)?,
             position: t.tensor(&format!("{p}.embeddings.position_embedding.weight"), &[positions, d])?,
             blocks,
             norm: t.norm(&format!("{p}.final_layer_norm"), d, eps)?,
@@ -76,7 +76,7 @@ impl Text {
             ids.len()
         );
         ensure!(
-            ids.iter().all(|&id| (id as usize) < self.token.len() / d),
+            ids.iter().all(|&id| (id as usize) < self.token.rows),
             "SAM3 prompt token outside the CLIP vocabulary"
         );
         Ok(ids)
@@ -86,10 +86,12 @@ impl Text {
         // Padding is to the right. Causal CLIP never sees it and the detector
         // masks it out of every cross-attention and the final text pool.
         let (n, d) = (ids.len(), self.norm.width());
-        let mut x = self.position[..n * d].to_vec();
+        let mut x = vec![0.0; n * d];
+        let table = self.token.table();
         for (row, &id) in x.chunks_exact_mut(d).zip(ids) {
-            add_inplace(row, &self.token[id as usize * d..][..d]);
+            table.row(id as usize, row);
         }
+        add_inplace(&mut x, &self.position[..n * d]);
         for block in &self.blocks {
             block.forward(&mut x, |attn, z| {
                 let [q, k, v] = attn.project(z, z, z);
@@ -97,6 +99,6 @@ impl Text {
             });
             tick()?;
         }
-        Ok(self.projection.forward(&self.norm.forward(&x, n), n))
+        Ok(self.projection.forward(&self.norm.forward(&x, n)))
     }
 }

@@ -230,18 +230,33 @@ impl Vision {
             }
         });
         let mut x = self.norm.forward(&x, self.grid * self.grid);
+        // With complete windows all the residual and feed-forward operations
+        // are row-wise. Keep that ordering between consecutive local blocks.
+        // Padded windows must reintroduce zeros after each pre-norm.
+        let mut packed = false;
         for (block, &global) in self.blocks.iter().zip(&self.is_global) {
+            let local = !global && self.windows.padded == self.grid * self.grid;
+            if local != packed {
+                x = if local {
+                    self.windows.pack(&x, d)
+                } else {
+                    self.windows.unpack(&x, d)
+                };
+                packed = local;
+            }
             block.forward(&mut x, |attn, z| {
                 if global {
                     self.global.attention(attn, z)
+                } else if packed {
+                    self.local.attention(attn, z)
                 } else {
-                    let packed = self.windows.pack(z, d);
-                    self.windows.unpack(&self.local.attention(attn, &packed), d)
+                    let windows = self.windows.pack(z, d);
+                    self.windows.unpack(&self.local.attention(attn, &windows), d)
                 }
             });
             tick()?;
         }
-        Ok(x)
+        Ok(if packed { self.windows.unpack(&x, d) } else { x })
     }
 
     pub fn level(&self, backbone: &[f32], index: usize) -> Vec<f32> {

@@ -1,12 +1,15 @@
 //! Shared weight loading and transformer layers. Activations are contiguous
 //! [tokens, channels] matrices, including spatial features in row-major order.
 
-use crate::kernels::{add_inplace, for_chunks};
+use crate::ggml::GgmlType;
+use crate::kernels::{self, add_inplace, for_chunks};
+use crate::model::{Lin, Table, Weight};
 use crate::safetensors::ModelFiles;
-use crate::sd::ops::{self, Conv, LayerNorm, Linear};
+use crate::sd::ops::{self, Conv, LayerNorm};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use std::path::Path;
+use std::sync::Arc;
 
 pub(super) fn dim(cfg: &Value, key: &str, default: usize, max: usize) -> Result<usize> {
     let Some(value) = cfg.get(key) else { return Ok(default) };
@@ -68,13 +71,13 @@ impl Stack {
 }
 
 pub(super) struct Weights {
-    files: ModelFiles,
+    files: Arc<ModelFiles>,
     prefix: &'static str,
 }
 
 impl Weights {
     pub fn open(dir: &Path) -> Result<Self> {
-        let files = ModelFiles::open(dir, false)?;
+        let files = Arc::new(ModelFiles::open(dir, false)?);
         // Sam3VideoModel includes the still-image detector alongside the tracker.
         let prefix = if files.has("detector_model.text_projection.weight") {
             "detector_model."
@@ -97,9 +100,37 @@ impl Weights {
         self.tensor(&format!("{name}.bias"), &[width])
     }
 
+    pub fn matrix(&self, name: &str, rows: usize, cols: usize) -> Result<Matrix> {
+        let key = format!("{}{name}", self.prefix);
+        let info = self.files.info(&key).with_context(|| format!("missing SAM3 tensor {key}"))?;
+        ensure!(
+            info.shape == [rows, cols],
+            "{key}: shape {:?}, expected [{rows}, {cols}]",
+            info.shape
+        );
+        let kind = match info.dtype.as_str() {
+            "F32" => GgmlType::F32,
+            "F16" => GgmlType::F16,
+            "BF16" => GgmlType::BF16,
+            other => bail!("{key}: unsupported SAM3 matrix type {other}"),
+        };
+        // Validate the borrowed view now. Matrix holds the immutable shards
+        // alive, including cached host storage on platforms without mmap.
+        Lin::from_gguf(kind, self.files.bytes(&key)?, rows, cols)?;
+        Ok(Matrix {
+            files: self.files.clone(),
+            key,
+            kind,
+            rows,
+            cols,
+        })
+    }
+
     pub fn linear(&self, name: &str, input: usize, output: usize) -> Result<Linear> {
-        let w = self.tensor(&format!("{name}.weight"), &[output, input])?;
-        Linear::from_f32(&w, output, input, Some(self.bias(name, output)?))
+        Ok(Linear {
+            weight: self.matrix(&format!("{name}.weight"), output, input)?,
+            bias: self.bias(name, output)?,
+        })
     }
 
     pub fn conv(&self, name: &str, input: usize, output: usize, k: usize, bias: bool) -> Result<Conv> {
@@ -123,11 +154,89 @@ pub(super) enum Activation {
 
 impl Activation {
     pub fn apply(self, x: &mut [f32]) {
-        for_chunks(x, 16384, x.len() > 32768, |_, chunk| match self {
+        for_chunks(x, 16384, x.len() > 32768, |_, chunk| self.block(chunk));
+    }
+
+    fn block(self, chunk: &mut [f32]) {
+        match self {
             Self::Gelu => chunk.iter_mut().for_each(|v| *v = ops::gelu_erf_f32(*v)),
             Self::QuickGelu => chunk.iter_mut().for_each(|v| *v = ops::quick_gelu(*v)),
             Self::Relu => chunk.iter_mut().for_each(|v| *v = v.max(0.0)),
-        });
+        }
+    }
+}
+
+/// Tensor identity and shape, with a borrow of the mapped bytes scoped to
+/// each use. The text embedding table needs only the prompt's handful of rows.
+pub(super) struct Matrix {
+    files: Arc<ModelFiles>,
+    key: String,
+    kind: GgmlType,
+    pub rows: usize,
+    cols: usize,
+}
+
+impl Matrix {
+    fn bytes(&self) -> &[u8] {
+        self.files.bytes(&self.key).expect("validated immutable SAM3 tensor")
+    }
+
+    fn view(&self) -> Lin<'_> {
+        Lin::from_gguf(self.kind, self.bytes(), self.rows, self.cols).expect("validated SAM3 matrix")
+    }
+
+    pub fn table(&self) -> Table<'_> {
+        Table::from_gguf(self.kind, self.bytes(), self.rows, self.cols).expect("validated SAM3 embeddings")
+    }
+}
+
+pub(super) struct Linear {
+    weight: Matrix,
+    bias: Vec<f32>,
+}
+
+impl Linear {
+    /// A single packed input for parallel projections such as Q/K/V.
+    /// Apply bias and activation in the matmul job while its tile is hot.
+    fn project<const N: usize>(layers: [&Self; N], x: &[f32], act: Option<Activation>) -> [Vec<f32>; N] {
+        let cols = layers[0].weight.cols;
+        let rows = x.len() / cols;
+        let views = layers.map(|layer| layer.weight.view());
+        let mut out = layers.map(|layer| vec![0.0; rows * layer.weight.rows]);
+        let post = |j: usize, _: usize, offset: usize, dst: &mut [f32]| {
+            let bias = &layers[j].bias[offset..][..dst.len()];
+            for (v, &b) in dst.iter_mut().zip(bias) {
+                *v += b;
+            }
+            if let Some(a) = act {
+                a.block(dst);
+            }
+        };
+        if views.iter().all(|view| matches!(view.w, Weight::Gguf(_))) {
+            let mut jobs: Vec<_> = views
+                .iter()
+                .zip(&mut out)
+                .map(|(view, y)| {
+                    let Weight::Gguf(w) = &view.w else { unreachable!() };
+                    (w, y.as_mut_slice())
+                })
+                .collect();
+            kernels::matmul_quant_multi_post_at(&mut jobs, x, rows, kernels::decode_max_tokens(), Some(&post));
+        } else {
+            let mut jobs: Vec<_> = views
+                .iter()
+                .zip(&mut out)
+                .zip(layers)
+                .map(|((view, y), layer)| (view, layer.weight.rows, y.as_mut_slice()))
+                .collect();
+            crate::model::linear_multi_post(&mut jobs, cols, x, rows, &post);
+        }
+        out
+    }
+
+    pub fn forward(&self, x: &[f32]) -> Vec<f32> {
+        let [y] = Self::project([self], x, None);
+        y
     }
 }
 
@@ -165,11 +274,10 @@ impl Mlp {
     }
 
     pub fn forward(&self, x: &[f32]) -> Vec<f32> {
-        let rows = x.len() / self.layers[0].n_in;
-        let mut y = self.layers[0].forward(x, rows);
-        for next in &self.layers[1..] {
-            self.act.apply(&mut y);
-            y = next.forward(&y, rows);
+        let [mut y] = Linear::project([&self.layers[0]], x, Some(self.act));
+        for (i, next) in self.layers.iter().enumerate().skip(1) {
+            let act = (i + 1 < self.layers.len()).then_some(self.act);
+            [y] = Linear::project([next], &y, act);
         }
         y
     }
@@ -198,15 +306,14 @@ impl Attention {
     }
 
     pub fn project(&self, query: &[f32], key: &[f32], value: &[f32]) -> [Vec<f32>; 3] {
-        [
-            self.q.forward(query, query.len() / self.width),
-            self.k.forward(key, key.len() / self.width),
-            self.v.forward(value, value.len() / self.width),
-        ]
+        if std::ptr::eq(query, key) && std::ptr::eq(key, value) {
+            return Linear::project([&self.q, &self.k, &self.v], query, None);
+        }
+        [self.q.forward(query), self.k.forward(key), self.v.forward(value)]
     }
 
     pub fn finish(&self, x: &[f32]) -> Vec<f32> {
-        self.out.forward(x, x.len() / self.width)
+        self.out.forward(x)
     }
 
     pub fn forward(&self, query: &[f32], key: &[f32], value: &[f32]) -> Vec<f32> {

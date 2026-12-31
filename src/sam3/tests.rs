@@ -25,21 +25,39 @@ fn input_checks() {
 /// deterministic random weights, a rectangular input, and a tiny CLIP BPE.
 #[test]
 fn transformers_reference() -> Result<()> {
-    let dir = fixture();
+    compare_reference(&fixture(), false)
+}
+
+/// Optional full architecture check. Run tools/sam3_reference.py --full DIR first.
+#[test]
+#[ignore = "set OXINFER_SAM3_REFERENCE to the full synthetic checkpoint"]
+fn full_size_reference() -> Result<()> {
+    let dir = std::path::PathBuf::from(std::env::var_os("OXINFER_SAM3_REFERENCE").context("set OXINFER_SAM3_REFERENCE")?);
+    compare_reference(&dir, true)
+}
+
+fn compare_reference(dir: &Path, full: bool) -> Result<()> {
     let reference = ModelFiles::open_file(&dir.join("reference.safetensors"), false)?;
     let check = |key, x: &[f32], tolerance| -> Result<()> {
         let expected = reference.f32(key)?;
         assert_eq!(x.len(), expected.len(), "{key} length");
+        // Accumulated rounding in the full 32-layer image tower scales
+        // with the activations. Keep the tiny fixture's absolute limits.
+        let scale = if full {
+            expected.iter().map(|v| v.abs()).fold(1.0, f32::max)
+        } else {
+            1.0
+        };
         let error = x.iter().zip(expected).map(|(a, b)| (a - b).abs()).max_by(f32::total_cmp).unwrap();
-        eprintln!("{key}: max abs {error:.4e}");
-        ensure!(error <= tolerance, "{key} error {error} > {tolerance}");
+        eprintln!("{key}: max abs {error:.4e}, scale {scale:.4e}");
+        ensure!(error <= tolerance * scale, "{key} error {error} exceeds tolerance");
         Ok(())
     };
-    assert!(is_model(&dir));
+    assert!(is_model(dir));
     let rgb = std::fs::read(dir.join("input.rgb"))?;
     let (width, height) = (47, 25);
     let prompt = "Red cat";
-    let model = Sam3::load(&dir)?;
+    let model = Sam3::load(dir)?;
     assert!(model.text.ids("  ").is_err());
     assert!(model.text.ids(&"red ".repeat(31)).is_err());
     let mut tick = || Ok(());
@@ -78,10 +96,12 @@ fn transformers_reference() -> Result<()> {
     });
     assert_eq!(cancel.unwrap_err().to_string(), "cancelled");
     let mut steps = Vec::new();
+    let start = crate::clock::Instant::now();
     let out = model.segment_with(&rgb, width, height, prompt, &opt, |done, total| {
         steps.push((done, total));
         Ok(())
     })?;
+    eprintln!("segment: {:.2} ms", start.elapsed().as_secs_f64() * 1000.0);
     assert_eq!(steps, (0..steps.len()).map(|i| (i, steps.len() - 1)).collect::<Vec<_>>());
     let scores = reference.f32("logits")?;
     let presence = ops::sigmoid(reference.f32("presence")?[0]);
