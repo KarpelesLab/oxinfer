@@ -1,18 +1,18 @@
 //! The load's device self-check of the families without a decode plan on CUDA (Mistral 5,
 //! Mistral Large 4, GLM-5.3 and GLM-5.3-Flash, LongCat, Kimi, Ripple, Raon, DeepSeek V4 and
 //! V4.1), on their tiny checkpoints at widths the device's kernels take (multiples of its
-//! tiles of 64 outputs and 32 inputs). Their decode steps run on the host and compare
-//! nothing; their prompt's long passes send matrix products (and, for some, the attention
-//! and the routed experts) to the device, and those are what the check compares
-//! (`TextLm::products_checked`, `oxinfer::devcheck::How::LoadSteps`): a prompt pass long
-//! enough for the device to take its products, on the device and on the CPU.
+//! tiles of 64 outputs and 32 inputs). Most run their decode steps on the host. Mistral 5
+//! can send step products to the device on unified memory. All send matrix products of
+//! long prompts to the device. Some also send attention and routed experts. The load
+//! checks a prompt long enough for these products to run on the device by comparing
+//! its output with the CPU's (`TextLm::products_checked`, `oxinfer::devcheck::How::LoadSteps`).
 //!
 //! For each family, in each of the formats its weights are loaded in (bf16, `q8`, `q4`):
 //!
 //! - a sound device is kept, by a comparison that ran products on it
-//!   (`oxinfer::gpu::device_products`) and no decode plan; the comparison is one row, of
-//!   the long prompt pass, well inside the tolerance; the doctor's report agrees and says
-//!   what it ran;
+//!   (`oxinfer::gpu::device_products`) and no decode plan. The long prompt pass and any
+//!   device steps are well inside the tolerance. The doctor's report agrees and says
+//!   what it ran.
 //! - a device whose products come back wrong (`oxinfer::gpu::inject_wrong`,
 //!   `OXINFER_CUDA_WRONG=1`) is caught at the load and taken out of use, and the model then
 //!   computes what a load on the CPU computes, bit for bit.
@@ -150,7 +150,8 @@ fn family(name: &str, dir: &Path, quant: &str) -> (f64, f64, f64, f64) {
         kinds == ["prefill"] || (steps && kinds == ["prefill", "step"]),
         "{name}: the load's check: {kinds:?}"
     );
-    let load_row = devcheck::last_rows().into_iter().next().expect("a row");
+    let load_rows = devcheck::last_rows();
+    let load_row = load_rows.first().expect("a row");
     // (The third criterion, of the pass whose reference is the CPU's exact products: the
     // logits themselves, a tenth of their tolerance at most.)
     assert!(
@@ -168,15 +169,16 @@ fn family(name: &str, dir: &Path, quant: &str) -> (f64, f64, f64, f64) {
     );
     let sentence = sound.check_ids(devcheck::PROMPT).unwrap();
     assert!((4..MIN_T).contains(&sentence.len()), "{name}: {} tokens", sentence.len());
-    // The comparison: one row, of the long prompt pass, and none of what the host computed
-    // on both sides.
+    // On unified memory Mistral 5 can run the short prompt's steps on the GPU. Only
+    // when the device does no work there does this repeat the load's long prompt pass.
     let rows = sound.device_check(&sentence, 2).unwrap();
     assert!(
         (steps || (rows.len() == 1 && rows[0].pass == "prefill")) && !rows.is_empty() && rows.iter().all(|d| d.ok()),
         "{name}: the comparison's rows: {rows:?}"
     );
-    let near = rows.iter().map(|d| d.kl).fold(0.0, f64::max);
-    let near_rel = rows.iter().map(|d| d.scaled).fold(0.0, f64::max);
+    let comparisons = load_rows.iter().chain(&rows);
+    let near = comparisons.clone().map(|d| d.kl).fold(0.0, f64::max);
+    let near_rel = comparisons.map(|d| d.scaled).fold(0.0, f64::max);
     // (And by the second criterion: 0.00000 too.)
     assert!(
         near_rel < devcheck::TOLERANCE_NATS / 10.0,
@@ -189,7 +191,7 @@ fn family(name: &str, dir: &Path, quant: &str) -> (f64, f64, f64, f64) {
     );
     let report = devcheck::report(&sound).unwrap();
     assert!(report.1 && report.0.contains("agrees with the CPU"), "{name}: {}", report.0);
-    // (The report says what it ran: one prompt pass, not the short prompt and its steps.)
+    // The report describes the long prompt when only that pass ran on the device.
     assert!(
         steps || (report.0.contains("as one prompt pass") && !report.0.contains("the last 4 as decode steps")),
         "{name}: {}",
@@ -214,19 +216,6 @@ fn family(name: &str, dir: &Path, quant: &str) -> (f64, f64, f64, f64) {
         (steps || rows.len() == 1) && rows.iter().any(|d| !d.ok()),
         "{name}: a wrong device's rows: {rows:?}"
     );
-    let far = rows.iter().map(|d| d.kl).fold(0.0, f64::max);
-    let far_rel = rows.iter().map(|d| d.scaled).fold(0.0, f64::max);
-    // (The second criterion: never under the first.)
-    assert!(
-        far_rel >= far,
-        "{name}: {far_rel} nats at the reference spread, {far} as the logits are"
-    );
-    // (Twice the tolerance at least: the tiny Kimi's flat distributions are 1.08 away, the
-    // others 4.6 and more.)
-    assert!(
-        far > 2.0 * devcheck::TOLERANCE_NATS,
-        "{name}: a wrong device is only {far} nats from the CPU"
-    );
     let report = devcheck::report(&sound).unwrap();
     assert!(
         !report.1 && report.0.contains("DIFFERENT") && report.0.contains("does NOT compute"),
@@ -234,6 +223,24 @@ fn family(name: &str, dir: &Path, quant: &str) -> (f64, f64, f64, f64) {
         report.0
     );
     let mut e = load(dir, quant);
+    // Measure the injected fault on the load's actual long prompt. On a Spark the
+    // separate short Mistral 5 comparison above catches the fault at 0.34 nats, but
+    // never exercises the long pass (over 17 nats on the same device).
+    let wrong = devcheck::last_rows();
+    let row = wrong.first().expect("a wrong device's prefill");
+    assert!(
+        row.pass == "prefill" && row.pos == load_row.pos && row.exact && !row.ok(),
+        "{name}: a wrong device's load: {wrong:?}"
+    );
+    let (far, far_rel) = (row.kl, row.scaled);
+    assert!(
+        far_rel >= far,
+        "{name}: {far_rel} nats at the reference spread, {far} as the logits are"
+    );
+    assert!(
+        far > 2.0 * devcheck::TOLERANCE_NATS,
+        "{name}: a wrong device is only {far} nats from the CPU"
+    );
     assert!(oxinfer::gpu::distrusted(), "{name}: the load's check did not catch the device");
     assert!(e.info().device.starts_with("cpu (cuda"), "{name}: {}", e.info().device);
     let w = oxinfer::gpu::warnings();
