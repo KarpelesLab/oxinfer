@@ -68,8 +68,9 @@ struct Allocation {
     core: Arc<Core>,
     buf: Buf,
 }
-// Only accessed under VulkanBackend::st. The pointer field, if host visible,
-// is used once to install constants before the allocation can be shared.
+// GPU access is serialized under VulkanBackend::st. Host writes finish before
+// sharing an allocation. A completed submission's mapped data may be read
+// while holding the queue lock or owning the buffer or session exclusively.
 unsafe impl Send for Allocation {}
 unsafe impl Sync for Allocation {}
 impl Drop for Allocation {
@@ -855,7 +856,9 @@ impl DecodePlan for Plan<'_> {
         if upload_state {
             nx += self.state_len;
         }
-        ny += self.state_len;
+        if be.staged {
+            ny += self.state_len;
+        }
         let first = |kept: usize| s.pos.min(session.len).min(kept);
         for (cache, l) in s.kv.iter().zip(&self.layers) {
             nx += 2 * l.width() * (s.pos - first(cache.kept));
@@ -939,7 +942,15 @@ impl DecodePlan for Plan<'_> {
             }
         }
         if let Some(all) = &session.history {
-            get(all.buf.buffer, 0, self.state_len);
+            if be.staged {
+                get(all.buf.buffer, 0, self.state_len);
+            } else {
+                be.barrier(
+                    &st,
+                    (PIPELINE_STAGE_COMPUTE, ACCESS_SHADER_WRITE),
+                    (PIPELINE_STAGE_HOST, ACCESS_HOST_READ),
+                );
+            }
         }
         debug_assert_eq!(read, ny);
         let t1 = Instant::now();
@@ -949,7 +960,8 @@ impl DecodePlan for Plan<'_> {
         }
         let t2 = Instant::now();
         // SAFETY: the completed transfer wrote ny elements into the coherent
-        // result buffer, which remains locked until all the rows are consumed.
+        // result buffer. Read it under the lock, taking ownership of the
+        // allocation before releasing the lock if a state copy remains.
         let mut output = unsafe { std::slice::from_raw_parts(st.yh.ptr.cast::<f32>(), ny) };
         s.hidden.copy_from_slice(output.split_off(..self.n_hidden).unwrap());
         if let Some(dst) = s.logits {
@@ -965,8 +977,41 @@ impl DecodePlan for Plan<'_> {
             }
             session.len += 1;
         }
-        for dst in s.states {
-            dst.copy_from_slice(output.split_off(..dst.len()).unwrap());
+        if let Some(all) = &session.history {
+            // Qwen3.5-0.8B returns 19 MiB per token. Read the session's
+            // mapped state directly on unified memory. For a staging
+            // copy, take ownership until the host has finished reading.
+            // Leave the queue unlocked before entering the worker pool.
+            let mut held = be.staged.then(|| Allocation {
+                core: be.core.clone(),
+                buf: std::mem::take(&mut st.yh),
+            });
+            drop(st);
+            let src = if be.staged {
+                output
+            } else {
+                // SAFETY: a shared allocation is mapped and coherent.
+                // Its last write completed before run returned and the
+                // session is exclusively borrowed until the copy ends.
+                unsafe { std::slice::from_raw_parts(all.buf.ptr.cast::<f32>(), self.state_len) }
+            };
+            if self.state_len >= 1 << 20 && self.states.len() > 1 {
+                let dst: Vec<_> = s.states.iter_mut().map(Mutex::new).collect();
+                crate::pool::run(dst.len(), &|i| {
+                    let b = &self.states[i];
+                    dst[i].lock().unwrap().copy_from_slice(&src[b.at..b.at + b.n]);
+                });
+            } else {
+                for (dst, b) in s.states.iter_mut().zip(&self.states) {
+                    dst.copy_from_slice(&src[b.at..b.at + b.n]);
+                }
+            }
+            if let Some(h) = &mut held {
+                let mut st = be.st.lock().unwrap();
+                if st.yh.size < h.buf.size {
+                    std::mem::swap(&mut st.yh, &mut h.buf);
+                }
+            }
         }
         be.stats.calls.fetch_add(1, Ordering::Relaxed);
         be.stats.steps.fetch_add(1, Ordering::Relaxed);
