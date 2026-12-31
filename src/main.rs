@@ -234,6 +234,7 @@ struct Args {
     audio_shift: Option<f32>,
     /// MiniMax-H3: the audio VAE (a folder or ComfyUI's single file) instead of `audio_vae/`.
     audio_vae: Option<String>,
+    decode_latents: Option<PathBuf>,
     /// MiniMax-H3: an H3 corrector file (Sulphur-3's `s3_corrector.safetensors`) and its
     /// settings by option name (`corrector_strength`, ...).
     h3_corrector: Option<String>,
@@ -712,6 +713,8 @@ fn usage() -> ! {
          \x20                      768p files)\n\
          \x20 --transformer FILE, --vae FILE, --text-encoder DIR|GGUF   a part from another place:\n\
          \x20                      ComfyUI's single files, a Qwen3-VL-32B-Instruct GGUF (text only)\n\
+         \x20 --decode-latents FILE render saved MiniMax-H3 rows with --model VAE (full or TAEH3)\n\
+         \x20                      and optional --audio-vae, with no transformer or prompt\n\
          \x20 --audio-vae DIR|FILE the audio VAE when the model folder has no audio_vae/ (a\n\
          \x20                      single-file --model): the release's folder or ComfyUI's fp32 file\n\
          \x20 --quant q8           the text encoder quantized at load\n\
@@ -1064,6 +1067,7 @@ fn parse_args() -> Result<Args> {
         shift: None,
         audio_shift: None,
         audio_vae: None,
+        decode_latents: None,
         h3_corrector: None,
         h3_corrector_opts: Vec::new(),
         h3_attention: None,
@@ -1425,6 +1429,7 @@ fn parse_args() -> Result<Args> {
             "--ref-image-edge" => a.ref_image_edge = Some(val()?.parse()?),
             "--shift" => a.shift = Some(val()?.parse()?),
             "--audio-shift" => a.audio_shift = Some(val()?.parse()?),
+            "--decode-latents" => a.decode_latents = Some(PathBuf::from(val()?)),
             "--audio-vae" => a.audio_vae = Some(val()?),
             "--corrector" => a.h3_corrector = Some(val()?),
             "--attention" => a.h3_attention = Some(val()?),
@@ -3097,6 +3102,9 @@ fn run(mut args: Args) -> Result<()> {
         }
         // Questions about images: the model's Qwen2.5-VL as a chat model.
         args = omnigen2_cli::understanding_args(args);
+    }
+    if let Some(path) = &args.decode_latents {
+        return minimax_h3_video_cli::decode_saved(&args, path);
     }
     if longcat_avatar_cli::wants(&args) {
         return longcat_avatar_cli::run(&args);

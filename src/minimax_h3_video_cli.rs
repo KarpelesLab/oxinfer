@@ -185,6 +185,23 @@ pub(crate) fn write_video(v: &Video, out: &Path) -> Result<String> {
     }
 }
 
+pub fn decode_saved(args: &Args, path: &Path) -> Result<()> {
+    let audio = args.audio_vae.as_deref().map(|a| resolve_part(a, args)).transpose()?;
+    let start = Instant::now();
+    let video = oxinfer::minimax_h3::video::decode_saved(path, &args.model, audio.as_deref())?;
+    let seconds = start.elapsed().as_secs_f64();
+    let default = if cfg!(feature = "media") { "video.mp4" } else { "video.png" };
+    let out = args.output.as_deref().unwrap_or_else(|| Path::new(default));
+    let what = write_video(&video, out)?;
+    eprintln!(
+        "[H3LT: {}x{}, {} frames, load and decode {seconds:.3}s, wrote {what}]",
+        video.width,
+        video.height,
+        video.frames.len()
+    );
+    Ok(())
+}
+
 pub fn run(args: &Args) -> Result<()> {
     let t0 = Instant::now();
     let prompt = args.prompt.clone().context("--prompt is required")?;

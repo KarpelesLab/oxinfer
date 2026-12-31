@@ -472,6 +472,7 @@ impl VideoPipeline {
         let (h, w, frames, g) = self.geometry(p)?;
         if let Some(f) = p.latents.as_ref().filter(|f| f.exists()) {
             let (video, audio) = read_latents(f, g)?;
+            g.check_audio(audio.len(), self.dit.cfg.audio_channels)?;
             let mut out = self.decode(&video, g)?;
             out.audio = self.decode_audio(&audio)?;
             eprintln!("[MiniMax-H3 ref2va: {w}x{h}, {frames} frames from the rows in {}]", f.display());

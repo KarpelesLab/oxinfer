@@ -87,6 +87,39 @@ The server runs it too, as asynchronous jobs in the shape of OpenAI's videos API
 see [video generation](server.md#video-generation)), and the web GUI has a *Video* page that
 follows a job and plays the result; in C it is `oxi_video_load` / `oxi_video_generate`.
 
+## Preview or re-render a saved clip
+
+Set `OXINFER_H3_LATENTS=clip.h3lt` on a generation run to save its denoised rows. **Choose a
+fresh path for each new clip.** If the file already exists oxinfer reuses it after checking
+geometry. H3LT stores normalized float32 video and audio rows and their dimensions. It does
+not store the prompt, seed or model identity.
+
+Use `--decode-latents` with the video VAE as `--model` to render those rows on their own.
+This works on a machine without the transformer, tokenizer or text encoder. Add the audio
+VAE to restore the soundtrack. Leave it out for a silent clip.
+
+```sh
+oxinfer --device cuda --model ./taeh3.safetensors --decode-latents clip.h3lt -o preview.mp4
+oxinfer --device cuda --model ./MiniMax-H3/vae --decode-latents clip.h3lt \
+    --audio-vae ./MiniMax-H3/audio_vae -o final.mp4
+```
+
+The video and audio parts can also be the ComfyUI files listed below. The standalone
+reader expects the released 24-channel, 2×2-patch H3 geometry and 24 fps. Use a `.png`
+output for a frame sequence on builds without `media`.
+
+[TAEH3](https://github.com/madebyollin/taehv/tree/main/safetensors) is a 23 MB approximate
+autoencoder. Its colors, detail and motion can differ from the full VAE. oxinfer also reads
+the [Joi fine-tune](joi.md) of that file. Check the license for the weights you use.
+The compact path runs in Rust on CPU or CUDA and does not require the Joi service.
+
+On a 39-frame 352×352 test clip, loading and decoding the same rows in fresh processes on
+an RTX 5080 with warm files took 0.15–0.16 s with TAEH3 and 3.72 s with the ComfyUI FP16
+video VAE. This excludes sampling, audio and MP4 compression. In five comparisons with the
+Joi TAEH3 PyTorch FP32 reference, including a multi-chunk clip, the CPU, RTX 5080 and
+DGX Spark decoders agreed within one RGB8 level. That check compares two implementations of the
+same compact network.
+
 ## The release
 
 | component | folder | size | |

@@ -331,12 +331,34 @@ pub fn unpatchify_video(rows: &[f32], c: usize, t: usize, h: usize, w: usize, p:
 }
 
 /// The latent geometry of one request.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Geometry {
     pub lt: usize,
     pub lh: usize,
     pub lw: usize,
     pub n_audio: usize,
+}
+
+impl Geometry {
+    fn check_video(self, n: usize, channels: usize, patch: usize) -> Result<()> {
+        let dims = [channels, self.lt, self.lh, self.lw];
+        if patch == 0
+            || dims.contains(&0)
+            || !self.lh.is_multiple_of(patch)
+            || !self.lw.is_multiple_of(patch)
+            || dims.into_iter().try_fold(1usize, usize::checked_mul) != Some(n)
+        {
+            bail!("expected H3 video rows for {channels} channels and {patch}x{patch} patches, got {n} values for {self:?}");
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_audio(self, n: usize, channels: usize) -> Result<()> {
+        if self.n_audio == 0 || self.n_audio.checked_mul(AUDIO_CHANNELS).and_then(|a| a.checked_mul(channels)) != Some(n) {
+            bail!("H3LT soundtrack length does not match the audio decoder");
+        }
+        Ok(())
+    }
 }
 
 /// The joint denoising loop over a packed sequence: `video` holds the keyframe rows (already at
@@ -626,45 +648,146 @@ const LATENTS_MAGIC: &[u8; 4] = b"H3LT";
 /// Denoised rows as a file: `H3LT`, then `lt`, `lh`, `lw`, `n_audio` and the two value counts as
 /// little-endian u32, then the video rows (generated rows only) and the audio rows in float32.
 pub fn write_latents(path: &Path, g: Geometry, video: &[f32], audio: &[f32]) -> Result<()> {
-    let mut b = LATENTS_MAGIC.to_vec();
-    for x in [g.lt, g.lh, g.lw, g.n_audio, video.len(), audio.len()] {
-        b.extend_from_slice(&(x as u32).to_le_bytes());
+    use std::io::Write;
+    let dims = [g.lt, g.lh, g.lw, g.n_audio, video.len(), audio.len()];
+    let mut header = [0; 28];
+    header[..4].copy_from_slice(LATENTS_MAGIC);
+    for (bytes, dim) in header[4..].as_chunks_mut::<4>().0.iter_mut().zip(dims) {
+        *bytes = u32::try_from(dim)
+            .context("H3LT: dimensions or row counts exceed u32")?
+            .to_le_bytes();
     }
-    video.iter().chain(audio).for_each(|v| b.extend_from_slice(&v.to_le_bytes()));
-    std::fs::write(path, b).with_context(|| format!("write {}", path.display()))
+    let mut out = std::io::BufWriter::new(std::fs::File::create(path).with_context(|| format!("write {}", path.display()))?);
+    out.write_all(&header)?;
+    for part in [video, audio] {
+        for v in part {
+            out.write_all(&v.to_le_bytes())?;
+        }
+    }
+    out.flush().with_context(|| format!("write {}", path.display()))
+}
+
+fn saved_rows(path: &Path, validate: impl FnOnce(Geometry, usize, usize) -> Result<()>) -> Result<(Geometry, Vec<f32>, Vec<f32>)> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).with_context(|| path.display().to_string())?;
+    let mut header = [0; 28];
+    if file.read_exact(&mut header).is_err() || &header[..4] != LATENTS_MAGIC {
+        bail!("{}: not a MiniMax-H3 latent file", path.display());
+    }
+    let dims: &[[u8; 4]; 6] = header[4..].as_chunks::<4>().0.try_into().unwrap();
+    let [lt, lh, lw, n_audio, nv, na] = dims.map(|b| u32::from_le_bytes(b) as usize);
+    let expected = 28 + 4 * (nv as u64 + na as u64);
+    if file.metadata()?.len() != expected {
+        bail!("{}: wrong latent file length, expected {expected} bytes", path.display());
+    }
+    let g = Geometry { lt, lh, lw, n_audio };
+    validate(g, nv, na)?;
+    // Keep only the returned rows and a small conversion buffer, even on
+    // a long clip. Never allocate from an unchecked count in the header.
+    let mut buf = [0u8; 64 << 10];
+    let mut read = |n: usize| -> Result<Vec<f32>> {
+        let mut out = Vec::new();
+        out.try_reserve_exact(n)?;
+        while out.len() < n {
+            let take = (n - out.len()).min(buf.len() / 4) * 4;
+            file.read_exact(&mut buf[..take])?;
+            out.extend(buf[..take].as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)));
+        }
+        Ok(out)
+    };
+    Ok((g, read(nv)?, read(na)?))
 }
 
 /// The video and audio rows of [`write_latents`], for the geometry `g`.
 pub fn read_latents(path: &Path, g: Geometry) -> Result<(Vec<f32>, Vec<f32>)> {
-    let b = std::fs::read(path).with_context(|| path.display().to_string())?;
-    if b.len() < 28 || &b[..4] != LATENTS_MAGIC {
-        bail!("{}: not a MiniMax-H3 latent file", path.display());
-    }
-    let h: Vec<usize> = b[4..28]
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| u32::from_le_bytes(*c) as usize)
+    let (_, video, audio) = saved_rows(path, |stored, _, _| {
+        if stored != g {
+            bail!("{}: latent geometry {stored:?} differs from the request {g:?}", path.display());
+        }
+        Ok(())
+    })?;
+    Ok((video, audio))
+}
+
+fn render(vae: &VaeDecoder<'_>, lat: &[f32], g: Geometry) -> Result<Video> {
+    let decoded = vae.decode_video(lat, g.lt, g.lh, g.lw);
+    vae.release_device();
+    let (px, nf) = decoded?;
+    let (h, w) = (g.lh * vae.cfg.patch, g.lw * vae.cfg.patch);
+    let plane = h * w;
+    let frames = (0..nf)
+        .map(|f| {
+            let mut rgb = vec![0u8; plane * 3];
+            for ch in 0..3 {
+                let src = &px[(ch * nf + f) * plane..(ch * nf + f + 1) * plane];
+                for (i, &v) in src.iter().enumerate() {
+                    rgb[i * 3 + ch] = ((v * PIXEL_STD[ch] + PIXEL_MEAN[ch]).clamp(0.0, 1.0) * 255.0).round_ties_even() as u8;
+                }
+            }
+            rgb
+        })
         .collect();
-    if h[..4] != [g.lt, g.lh, g.lw, g.n_audio] {
-        bail!(
-            "{}: latents of {} frames of {}x{} with {} audio latents, the request has {} of {}x{} with {}",
-            path.display(),
-            h[0],
-            h[1],
-            h[2],
-            h[3],
-            g.lt,
-            g.lh,
-            g.lw,
-            g.n_audio
-        );
+    Ok(Video {
+        width: w,
+        height: h,
+        frames,
+        fps: FPS,
+        rate: None,
+        audio: None,
+    })
+}
+
+/// Decode an H3LT file with a standalone video VAE, optionally restoring
+/// the audio stream as well. No transformer, tokenizer or text encoder.
+pub fn decode_saved(path: &Path, model: &Path, audio: Option<&Path>) -> Result<Video> {
+    // H3LT v1 carries no model ID or patch metadata. Check the released
+    // geometry before allocating the rows or unpatchifying them.
+    let (g, rows, soundtrack) = saved_rows(path, |g, nv, _| {
+        g.check_video(nv, 24, 2)?;
+        if g.lh > 256 || g.lw > 256 || g.lt % 5 != 2 {
+            bail!("expected H3 latent geometry (5n + 2 latent frames, up to 4096 pixels per side), got {g:?}");
+        }
+        Ok(())
+    })?;
+    let (h, w, t) = (g.lh, g.lw, g.lt);
+    let z = unpatchify_video(&rows, 24, t, h, w, 2);
+    drop(rows);
+    let files = if model.is_file() {
+        ModelFiles::open_file(model, false)?
+    } else {
+        ModelFiles::open(model, false)?
+    };
+    let mut out = if files.has("decoder.1.weight") && files.has("decoder.22.weight") {
+        let model = super::taeh3::Taeh3::from_files(&files)?;
+        Video {
+            width: w * 16,
+            height: h * 16,
+            frames: model.decode(&z, t, h, w)?,
+            fps: FPS,
+            rate: None,
+            audio: None,
+        }
+    } else {
+        let cfg = if model.is_file() {
+            VaeConfig::from_json(&VaeConfig::comfy_json(&files).context("expected an H3 video VAE or taeh3.safetensors")??)?
+        } else {
+            VaeConfig::load(model)?
+        };
+        if cfg.latent_channels != 24 || cfg.axes != 3 || cfg.patch != 16 {
+            bail!("expected the H3 video VAE, with 24 latent channels and 16x spatial compression");
+        }
+        let vae = VaeDecoder::load(cfg, &files)?;
+        render(&vae, &z, g)?
+    };
+    if let Some(apath) = audio {
+        let dec = AudioDecoder::load(apath)?;
+        g.check_audio(soundtrack.len(), dec.cfg.latent_channels)?;
+        out.audio = Some(Soundtrack {
+            sample_rate: dec.cfg.sampling_rate,
+            channels: dec.decode_rows(&soundtrack, AUDIO_CHANNELS)?,
+        });
     }
-    let vals: Vec<f32> = b[28..].as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
-    if vals.len() != h[4] + h[5] {
-        bail!("{}: truncated", path.display());
-    }
-    Ok((vals[..h[4]].to_vec(), vals[h[4]..].to_vec()))
+    Ok(out)
 }
 
 /// What [`VideoPipeline::generate`] needs.
@@ -1324,6 +1447,7 @@ impl VideoPipeline {
     /// Decodes video rows (generated rows only) into RGB8 frames.
     pub fn decode(&self, rows: &[f32], g: Geometry) -> Result<Video> {
         let c = self.vae.cfg.latent_channels;
+        g.check_video(rows.len(), c, self.dit.cfg.patch[1])?;
         let lat = unpatchify_video(rows, c, g.lt, g.lh, g.lw, self.dit.cfg.patch[1]);
         // On an accelerator the transformer's blocks make room for the decoder's, and those for
         // the next sampling's.
@@ -1331,31 +1455,7 @@ impl VideoPipeline {
         if let Some(c) = &self.corrector {
             c.release_device();
         }
-        let decoded = self.vae.decode_video(&lat, g.lt, g.lh, g.lw);
-        self.vae.release_device();
-        let (px, nf) = decoded?;
-        let (h, w) = (g.lh * self.vae.cfg.patch, g.lw * self.vae.cfg.patch);
-        let plane = h * w;
-        let frames = (0..nf)
-            .map(|f| {
-                let mut rgb = vec![0u8; plane * 3];
-                for ch in 0..3 {
-                    let src = &px[(ch * nf + f) * plane..(ch * nf + f + 1) * plane];
-                    for (i, &v) in src.iter().enumerate() {
-                        rgb[i * 3 + ch] = ((v * PIXEL_STD[ch] + PIXEL_MEAN[ch]).clamp(0.0, 1.0) * 255.0).round_ties_even() as u8;
-                    }
-                }
-                rgb
-            })
-            .collect();
-        Ok(Video {
-            width: w,
-            height: h,
-            frames,
-            fps: FPS,
-            rate: None,
-            audio: None,
-        })
+        render(&self.vae, &lat, g)
     }
 
     /// Decodes the audio rows (`[2 n, channels]`, channel-major) into the stereo soundtrack;
@@ -1382,6 +1482,7 @@ impl VideoPipeline {
         let (h, w, frames, g) = self.geometry(p)?;
         if let Some(f) = p.latents.as_ref().filter(|f| f.exists()) {
             let (video, audio) = read_latents(f, g)?;
+            g.check_audio(audio.len(), self.dit.cfg.audio_channels)?;
             let t2 = Instant::now();
             let mut out = self.decode(&video, g)?;
             let t_vae = t2.elapsed().as_secs_f64();
@@ -1729,6 +1830,40 @@ mod tests {
         assert_eq!(read_latents(&path, g).unwrap(), (video, audio));
         // Rows of another request are refused.
         assert!(read_latents(&path, Geometry { lt: 3, ..g }).is_err());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn saved_latents_validate_lengths_and_boundaries() {
+        let g = Geometry {
+            lt: 7,
+            lh: 16,
+            lw: 28,
+            n_audio: 37,
+        };
+        let video: Vec<f32> = (0..24 * g.lt * g.lh * g.lw).map(|i| i as f32 / 8192.).collect();
+        let audio = vec![-0.25; 2 * 32 * g.n_audio];
+        let path = crate::testdir::path("h3-latent-lengths.bin");
+        write_latents(&path, g, &video, &audio).unwrap();
+        assert_eq!(read_latents(&path, g).unwrap(), (video, audio));
+        let mut data = std::fs::read(&path).unwrap();
+        // A short row, trailing bytes, then an inconsistent row count.
+        std::fs::write(&path, &data[..data.len() - 1]).unwrap();
+        assert!(read_latents(&path, g).is_err());
+        data.push(0);
+        std::fs::write(&path, &data).unwrap();
+        assert!(read_latents(&path, g).is_err());
+        data[20..24].copy_from_slice(&u32::MAX.to_le_bytes());
+        std::fs::write(&path, &data[..28]).unwrap();
+        assert!(read_latents(&path, g).is_err());
+        write_latents(&path, g, &[1.0], &[]).unwrap();
+        let err = decode_saved(&path, Path::new("unused"), None).err().unwrap();
+        assert!(err.to_string().contains("24 channels"));
+        assert!(g.check_audio(36 * 2 * 32, 32).is_err());
+        assert!(g.check_audio(37 * 2 * 32, 32).is_ok());
+        assert!(Geometry { lt: 0, ..g }.check_video(0, 24, 2).is_err());
+        assert!(Geometry { lw: usize::MAX - 1, ..g }.check_video(1, 24, 2).is_err());
+        assert!(Geometry { lw: 3, ..g }.check_video(24 * g.lt * g.lh * 3, 24, 2).is_err());
         std::fs::remove_file(&path).unwrap();
     }
 
