@@ -7,6 +7,89 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1](https://github.com/KarpelesLab/oxinfer/compare/v0.2.0...v0.2.1) - 2026-12-31
+
+### Added
+
+- *(server)* share checkpoint capabilities across model lists, aliases, cluster and MCP
+- *(images)* serve Qwen-Image-Layered and return ordered RGBA layers through MCP
+- *(web)* connect decisions, reports and supporting components in the native UI
+- *(mcp)* edit and inspect recent images by caller-scoped image ID
+- *(mcp)* compact model pages with shared actions and unambiguous node names
+- *(qwen-image)* run Pottokao Heretic GGUF with the 2.1 transformer and verify both sources
+- *(bench)* compare Gemma and Qwen GPU decoding directly with reference logits
+
+### Fixed
+
+- *(advisor)* preserve the published numeric values of Cap variants
+- *(web)* wait for role before opening admin views and contain the keys table on mobile
+- *(cache)* preserve GigaAM CDN IDs and admit only complete local checkpoints
+- *(web)* keep decision-only models out of OpenCode chat configuration
+- *(web)* route model selection to matching tools and refresh the native UI
+- *(discovery)* use text and image-input consistently for live models and catalog filters
+- *(cli)* explain missing vision projectors on direct GGUF image and video input
+
+### Other
+
+- *(web)* ship the updated transcription and emotion views
+- *(catalog)* allow bare IDs for composed Qwen Image GGUF pipelines
+- Flow matching: keep one-step samplers finite with a terminal shift
+- *(mcp)* exercise image ownership across admin and user credentials
+- report exact seeds, step counts, timings and worker for each output
+- Carry image capabilities from cached pipelines through cluster and MCP discovery
+- *(cache)* use one pipeline manifest for download, repair and offline readiness
+- Keep catalog load options on pasted specs and show each cached checkpoint’s size
+- Separate supporting components from inference IDs and expose the local cache to MCP admins
+- Recheck cached Qwen-Image pipeline files during MCP discovery
+- preserve interleaved image rotary sections for Qwen3-VL
+- Look up MXFP4 block scales in the AVX2 GGUF fallback
+- Reuse MiniCPM5 routed expert weights across GB10 sessions
+- Reuse Q4_K weights across sixteen independent Glimmer sessions on GB10
+- Catalog HauhauCS Qwen3.5 2B and 9B Aggressive GGUFs with vision and the original 2B
+- Extract all eight Q4_0 and IQ4_NL scales from two AVX-512 loads
+- Share a cache snapshot across MCP model IDs and distinguish checkpoint bytes from folder totals
+- Use fixed-size blocks in the AVX-512 prefill rounding test
+- Compute ordered activation sums in 16 independent AVX-512 lanes
+- Skip unused activation sums in mixed AVX-512 prefill batches
+- Score Qwen4 pooled keys with eight lanes per key on GB10
+- Share exact ties-away rounding in AVX-512 int8 prefill packing
+- Select complete cached GGUF variants and report their sizes per cluster member
+- Transpose AVX-512 int8 prefill outputs in 16-row tiles
+- Share Q8_0 weight tiles across up to 32 independent rows on GB10
+- Share Glimmer NVFP4 weights over up to 16 single-plane rows on GB10
+- Pack AVX2 and AVX-512 activations in groups of four blocks
+- *(metal)* prepare Nano command buffers during device work
+- Batch AVX-512 Q4 weight scales and mask NaNs on byte conversion
+- Extract Q8_0 scales and codes together from five AVX-512 loads
+- Share GGUF cache scans across quants within a catalog request
+- Run up to 32 independent Qwen4 sessions per exact GB10 plan step
+- *(metal)* use narrower NVFP4 prompt tiles for Glimmer
+- Resolve large BPE merge lists on the existing compute pool
+- Batch cache verification records and check file identity before saving
+- *(metal)* choose Nano prompt products by occupied expert groups
+- Reduce four dense AVX-512 row products in parallel
+- Compare selectable GGUF files in web setup and MCP from one hub listing
+- Allow five resident blocks for Qwen4's GB10 expert down projection
+- Share AVX-512 NVFP4 inputs for paired decode rows
+- *(metal)* group Mistral 5 sparse index projections across sessions
+- *(cuda)* reuse MXFP4 tiles across partial nine- to fifteen-row groups
+- Pack exact AVX-512 four-product dots before scaling Q4_K and Q5_K
+- Verify cached model files from the web UI and MCP without replacing weights
+- Pair MXFP4 weights inside AVX-512 lanes for ordered expert dots
+- *(cuda)* read aligned dense BF16 inputs directly on GB10
+- Release cached GGUF tokenizer settings with the last live tokenizer
+- *(metal)* reuse BF16 weights across exact SIMD-group decode tiles
+- Reduce paired VNNI Q4 and Q8 rows together in AVX-512 registers
+- *(cuda)* score short Nano groups and selected tails on GB10
+- Flag same-size weight revisions and distinguish partial files in download plans
+- Share live GGUF tokenizer tables across aliases and matching quantizations
+- *(metal)* batch Mistral 5 attention over independent session caches
+- Transpose packed BF16 pairs and prefetch short AVX-512 prompt tiles
+- Load scaled Muse Glimmer NVFP4 GGUF matrices and catalog the CHiPS edition
+- *(cuda)* fetch four input groups per single-token Nano expert iteration
+- *(metal)* project all eight Mistral 5 session heads in one pass
+- Catalog Kujirachan CHiPS Abliterated V2 Glimmer GGUFs and check all 16 file selectors
+
 ## [0.2.0](https://github.com/KarpelesLab/oxinfer/compare/v0.1.0...v0.2.0) - 2026-12-31
 
 ### Added
