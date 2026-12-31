@@ -487,6 +487,17 @@ pub const CATALOG: &[Model] = &[
         .speed(3.06, 24)
         .note("half of its parameters are a per-layer embedding table read one row a token"),
     Model::new("LiquidAI/LFM3-1.7B", Kind::Chat, 1.7, 3.5, AGENT).speed(3.46, 24),
+    Model::new("Qwen/Qwen3.5-2B", Kind::Chat, 2.0, 4.57, QWEN_VL).speed(3.76, 24),
+    Model::new("HauhauCS/Qwen3.5-2B-Uncensored-HauhauCS-Aggressive:Q4_K_M", Kind::Chat, 2.0, 1.94, QWEN_VL)
+        .family("Qwen3.5-2B")
+        .fixed(Format::GgufQ4K, "GGUF Q4_K_M")
+        .speed(1.26, 24)
+        .note("HauhauCS Aggressive (Uncensored). Includes the 0.67 GB F16 vision projector for images and video. Use --mmproj none for text only."),
+    Model::new("HauhauCS/Qwen3.5-2B-Uncensored-HauhauCS-Aggressive:Q8_0", Kind::Chat, 2.0, 2.68, QWEN_VL)
+        .family("Qwen3.5-2B")
+        .fixed(Format::GgufQ8, "GGUF Q8_0")
+        .speed(2.00, 24)
+        .note("HauhauCS Aggressive (Uncensored). Includes the 0.67 GB F16 vision projector for images and video. Use --mmproj none for text only."),
     Model::new("LiquidAI/LFM3-Omni-2B", Kind::Chat, 2.2, 4.5, &[Text, ImageInput, AudioInput, SpeechToText, TextToSpeech])
         .speed(3.46, 24)
         .note("text, images and audio in; text or 24 kHz speech out (--speak TEXT -o out.wav, --audio Q.wav -o reply.wav); on the CPU"),
@@ -530,6 +541,16 @@ pub const CATALOG: &[Model] = &[
         .speed(5.11, 40)
         .note("a Granite 4.2 8B fine-tune that reasons at length (--think)"),
     Model::new("Qwen/Qwen3.5-9B", Kind::Chat, 9.0, 19.3, QWEN_VL).speed(15.87, 32),
+    Model::new("HauhauCS/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive:Q4_K_M", Kind::Chat, 9.0, 6.55, QWEN_VL)
+        .family("Qwen3.5-9B")
+        .fixed(Format::GgufQ4K, "GGUF Q4_K_M")
+        .speed(5.04, 32)
+        .note("HauhauCS Aggressive (Uncensored). Includes the 0.92 GB BF16 vision projector for images and video. Use --mmproj none for text only."),
+    Model::new("HauhauCS/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive:Q8_0", Kind::Chat, 9.0, 10.45, QWEN_VL)
+        .family("Qwen3.5-9B")
+        .fixed(Format::GgufQ8, "GGUF Q8_0")
+        .speed(8.43, 32)
+        .note("HauhauCS Aggressive (Uncensored). Includes the 0.92 GB BF16 vision projector for images and video. Use --mmproj none for text only."),
     Model::new("autotrust/JEV-9B", Kind::Chat, 9.0, 18.2, &[Decisions, Text]).note("typed decisions; image decisions with its vl/ folder"),
     Model::new("google/gemma-4-12B-it", Kind::Chat, 12.0, 24.0, GEMMA_L).note("supported, untested"),
     Model::new("openbmb/MiniCPM5-15B-A2.5B", Kind::Chat, 15.0, 30.0, AGENT)
@@ -2519,6 +2540,7 @@ pub fn family_id(m: &Model) -> String {
 pub fn derivative(m: &Model) -> Option<&'static str> {
     let lower = m.repo.to_ascii_lowercase();
     [
+        ("-uncensored-hauhaucs-aggressive", "HauhauCS Aggressive (Uncensored)"),
         ("-chips-abliterated-v2", "CHiPS Abliterated V2"),
         ("-enpitsu-ja-uncensored", "Enpitsu JA (日本語, Uncensored)"),
         ("-30b-unbound", "Unbound"),
@@ -3962,6 +3984,22 @@ mod tests {
         assert_eq!(unbound["derivative"], "Unbound");
         assert_eq!(unbound["family_pick"], false);
         assert_eq!(unbound["variants"].as_array().unwrap().len(), 3);
+        for size in [2, 9] {
+            let base = get(&format!("Qwen/Qwen3.5-{size}B"));
+            assert_eq!(base["family_pick"], true);
+            for quant in ["Q4_K_M", "Q8_0"] {
+                let edition = get(&format!("HauhauCS/Qwen3.5-{size}B-Uncensored-HauhauCS-Aggressive:{quant}"));
+                assert_eq!(edition["family"], base["family"]);
+                assert_eq!(edition["family_pick"], false);
+                assert_eq!(edition["derivative"], "HauhauCS Aggressive (Uncensored)");
+                assert_eq!(
+                    edition["capabilities"],
+                    serde_json::json!(["text", "image-input", "video-input", "thinking", "tools"])
+                );
+                assert_eq!(edition["packaging"], format!("GGUF {quant}"));
+                assert_eq!(edition["variants"].as_array().unwrap().len(), 1);
+            }
+        }
         for quant in ["UD-Q4_K_XL", "UD-IQ2_XXS", "NVFP4", "Q8_0"] {
             let edition = get(&format!("Kujirachan/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-V2-GGUF:{quant}"));
             assert_eq!(edition["family"], unbound["family"]);

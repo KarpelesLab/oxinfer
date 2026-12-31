@@ -31,6 +31,36 @@ otherwise the generation prompt closes the think block.
 
 Text, images, video and audio are supported (E2B/E4B have both towers).
 
+## HauhauCS Aggressive GGUFs
+
+Search for `HauhauCS` in the web catalog or call `oxinfer_catalog` with
+`{"query":"HauhauCS"}`. Both editions use the Qwen3.5 chat template,
+including thinking and tool calls. Each repository includes a separate
+vision projector for images and video. The default download includes
+that projector. Use `--mmproj none` for a text-only download.
+
+| Repository | Q4_K_M | Q8_0 | Projector |
+|---|---:|---:|---:|
+| [HauhauCS/Qwen3.5-2B-Uncensored-HauhauCS-Aggressive](https://huggingface.co/HauhauCS/Qwen3.5-2B-Uncensored-HauhauCS-Aggressive) | 1.27 GB | 2.01 GB | 0.67 GB F16 |
+| [HauhauCS/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive](https://huggingface.co/HauhauCS/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive) | 5.63 GB | 9.53 GB | 0.92 GB BF16 |
+
+The table lists file sizes separately. The projector is shared by the
+quants within each repository. The GGUF picker also offers `:Q6_K` and
+`:BF16`. The original `Qwen/Qwen3.5-2B` and `Qwen/Qwen3.5-9B` are listed
+alongside their derivatives.
+
+```sh
+oxinfer --model HauhauCS/Qwen3.5-2B-Uncensored-HauhauCS-Aggressive:Q4_K_M --mmproj none -p 'Explain how tides work.'
+oxinfer --model HauhauCS/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive:Q8_0 --image photo.png -p 'Describe this photo.'
+```
+
+The four catalog GGUFs were checked on x86-64 and an RTX 5080 against
+the publishers’ file checksums. All four answered a text prompt and
+identified a red square on both devices. On CUDA they also reported the
+red-to-blue change in four frames and invoked the calculator. With
+`--think --temp 0`, 2B Q4_K_M reached the 8,192-token limit on a fraction
+comparison. Start with the default non-thinking mode for short replies.
+
 ## Qwen3 MoE (Qwen3-30B-A3B, Qwen3-235B-A22B, Qwen3-Coder-30B-A3B)
 
 `qwen3_moe` checkpoints and llama.cpp's `qwen3moe` GGUF files: Qwen3-30B-A3B, Qwen3-235B-A22B,
