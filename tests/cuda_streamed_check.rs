@@ -71,6 +71,7 @@ fn family(name: &str, dir: &Path, quant: &str, pinned: bool) -> Option<(f64, f64
     // Asked for: the prompt pass's products, compared.
     devcheck::set_streamed_asked(true);
     let before = products();
+    let passes = oxinfer::gpu::device_passes().unwrap();
     let mut sound = load(dir, quant, true);
     let rows = devcheck::last_rows();
     if rows.is_empty() {
@@ -79,7 +80,12 @@ fn family(name: &str, dir: &Path, quant: &str, pinned: bool) -> Option<(f64, f64
         eprintln!("[{name}: the device takes no product of this tiny model streamed: {said}]");
         return None;
     }
-    assert!(products() > before, "{name}: the check ran no product on the device");
+    // On GB10 a mapped prompt can run as a prefill plan, which counts
+    // one device pass per chunk instead of standalone matrix products.
+    // Exclude the two decode passes of the optional step comparison.
+    let step_passes = if rows.len() == 2 { 2 } else { 0 };
+    let planned = oxinfer::cuda::stream_units() && oxinfer::gpu::device_passes().unwrap() > passes + step_passes;
+    assert!(products() > before || planned, "{name}: the check ran no prompt work on the device");
     assert!(
         rows[0].pass == "prefill"
             && rows.iter().all(|r| r.ok())
