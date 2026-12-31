@@ -1,0 +1,586 @@
+//! Lossless DFloat11 compression of BF16 weights (arXiv:2504.11651).
+//!
+//! This is the five-buffer format of LeanModels/DFloat11. A prefix code compresses
+//! just the exponent. The sign and fraction occupy one byte per value, so all 16
+//! input bits survive, including NaN payloads. Sizes and positions refer to one
+//! flat sequence of BF16 values. Tensor shapes and splits belong to the caller.
+//!
+//! A decoder can start at each 64-bit boundary using the packed `gaps`. Every
+//! 512 such groups, `output_positions` records the corresponding output index.
+//! Codewords and gaps both start at the most significant bit of a byte.
+
+use anyhow::{Result, ensure};
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
+/// Bytes assigned to one decoder thread.
+pub const BYTES_PER_THREAD: usize = 8;
+/// Threads in a decoder block.
+pub const THREADS_PER_BLOCK: usize = 512;
+/// Exponent bytes between consecutive output positions.
+pub const BYTES_PER_BLOCK: usize = BYTES_PER_THREAD * THREADS_PER_BLOCK;
+
+const GROUP_BITS: usize = 8 * BYTES_PER_THREAD;
+const GAP_BITS: usize = 5;
+const GAP_BYTES: usize = THREADS_PER_BLOCK * GAP_BITS / 8;
+const LINK: usize = 240;
+const MAX_TABLES: usize = 1 + (256 - LINK);
+
+/// The five buffers for a single BF16 stream. See [`DFloat11Ref`] for their layout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DFloat11 {
+    pub luts: Vec<u8>,
+    pub encoded_exponent: Vec<u8>,
+    pub sign_mantissa: Vec<u8>,
+    pub output_positions: Vec<u32>,
+    pub gaps: Vec<u8>,
+}
+
+/// A DFloat11 stream borrowed from memory. Validate external buffers before
+/// passing them to a device decoder. Host decoding includes this validation.
+#[derive(Clone, Copy, Debug)]
+pub struct DFloat11Ref<'a> {
+    /// Flat rows of 256 bytes. The last row gives the bit length of each exponent.
+    /// In the first three lookup levels, values 240..=255 link to row `256 - value`.
+    pub luts: &'a [u8],
+    /// Concatenated codewords with up to seven padding bits in the last byte.
+    pub encoded_exponent: &'a [u8],
+    /// Sign at bit 7, fraction in the low seven bits. The length is the BF16 count.
+    pub sign_mantissa: &'a [u8],
+    /// Index of the first value starting in each 4096-byte block, followed by the
+    /// value count. Stored as little-endian u32s on disk.
+    pub output_positions: &'a [u32],
+    /// Five bits per eight exponent bytes, padded to whole blocks of 320 bytes.
+    pub gaps: &'a [u8],
+}
+
+impl DFloat11 {
+    /// Borrow all buffers without copying.
+    pub fn as_ref(&self) -> DFloat11Ref<'_> {
+        DFloat11Ref {
+            luts: &self.luts,
+            encoded_exponent: &self.encoded_exponent,
+            sign_mantissa: &self.sign_mantissa,
+            output_positions: &self.output_positions,
+            gaps: &self.gaps,
+        }
+    }
+
+    /// Bytes occupied by all five buffers.
+    pub fn encoded_bytes(&self) -> usize {
+        self.as_ref().encoded_bytes()
+    }
+
+    /// Check the prefix tables, the exponent stream and both restart indexes.
+    pub fn validate(&self) -> Result<()> {
+        self.as_ref().validate()
+    }
+
+    /// Reconstruct the BF16 bit patterns.
+    pub fn decode(&self) -> Result<Vec<u16>> {
+        self.as_ref().decode()
+    }
+
+    /// Reconstruct the BF16 bit patterns into a slice of exactly the original size.
+    pub fn decode_into(&self, out: &mut [u16]) -> Result<()> {
+        self.as_ref().decode_into(out)
+    }
+}
+
+/// Huffman lengths with deterministic tie breaking. The remaining 16 exponents
+/// share one escape prefix, so reserve one leaf for them when present.
+fn lengths(hist: &[u32; 256]) -> [u8; 256] {
+    let mut heap = BinaryHeap::new();
+    for (i, &n) in hist[..LINK].iter().enumerate() {
+        if n != 0 {
+            heap.push(Reverse((n, i)));
+        }
+    }
+    if hist[LINK..].iter().any(|&n| n != 0) {
+        heap.push(Reverse((1, LINK)));
+    }
+    if heap.is_empty() {
+        heap.push(Reverse((1, 0)));
+    }
+    let mut parent = [0; 2 * LINK + 1];
+    let mut next = LINK + 1;
+    while heap.len() > 1 {
+        let Reverse((a, i)) = heap.pop().unwrap();
+        let Reverse((b, j)) = heap.pop().unwrap();
+        parent[i] = next;
+        parent[j] = next;
+        heap.push(Reverse((a + b, next)));
+        next += 1;
+    }
+    let Reverse((_, root)) = heap.pop().unwrap();
+    let mut lens = [0u8; 256];
+    for i in 0..=LINK {
+        if parent[i] != 0 || i == root {
+            let mut j = i;
+            while j != root {
+                j = parent[j];
+                lens[i] += 1;
+            }
+            // The decoder always consumes at least one bit.
+            lens[i] = lens[i].max(1);
+        }
+    }
+    // Only the fourth lookup level can return bytes 240..=255 literally.
+    // Reserve a 24-bit prefix and use four additional bits for these symbols.
+    // If the escape was deeper, first collapse the long tail as below.
+    if lens[LINK] > 24 {
+        collapse(&mut lens);
+    }
+    for i in LINK..256 {
+        lens[i] = if hist[i] != 0 { 28 } else { 0 };
+    }
+    lens
+}
+
+/// A very deep or bushy tree can exceed the 32-bit code or 16-link limit.
+/// Preserve the first page's short codes and fit all other ordinary exponents
+/// into one secondary page. At most 240 of its 256 slots are needed.
+fn collapse(lens: &mut [u8; 256]) {
+    for n in &mut lens[..LINK] {
+        if *n > 8 {
+            *n = 16;
+        }
+    }
+}
+
+/// Canonical prefix codes in order of length, then exponent. Each full byte
+/// before a leaf follows a link to another 256-entry page. The final byte
+/// indexes all completions of the remaining (one to eight) bits.
+fn codebook(lens: &[u8; 256]) -> Option<([u32; 256], Vec<u8>)> {
+    let mut symbols: Vec<_> = lens.iter().enumerate().filter_map(|(i, &n)| (n > 0).then_some((n, i))).collect();
+    symbols.sort_unstable();
+    let mut codes = [0; 256];
+    let mut luts = vec![0; 256];
+    let mut filled = [0; MAX_TABLES];
+    let (mut next, mut prev) = (0u64, 0u8);
+    for (n, symbol) in symbols {
+        if n > 32 {
+            return None;
+        }
+        next <<= n - prev;
+        let code = next as u32;
+        codes[symbol] = code;
+        next += 1;
+        prev = n;
+        let mut row = 0;
+        let mut bits = n;
+        while bits > 8 {
+            bits -= 8;
+            let col = (code >> bits) as u8 as usize;
+            let slot = 256 * row + col;
+            if filled[row] <= col {
+                let child = luts.len() / 256;
+                if child == MAX_TABLES {
+                    return None;
+                }
+                luts[slot] = (256 - child) as u8;
+                luts.resize(luts.len() + 256, 0);
+                filled[row] = col + 1;
+            }
+            row = 256 - usize::from(luts[slot]);
+        }
+        let first = ((code << (8 - bits)) as u8) as usize;
+        let end = first + (1 << (8 - bits));
+        luts[256 * row + first..256 * row + end].fill(symbol as u8);
+        filled[row] = end;
+    }
+    // Device threads can speculatively decode padding. Give every unused
+    // slot a terminating lookup of nonzero length, as in the reference LUTs.
+    for (page, n) in luts.as_chunks_mut::<256>().0.iter_mut().zip(filled) {
+        let last = page[n - 1];
+        page[n..].fill(last);
+    }
+    luts.extend_from_slice(lens);
+    Some((codes, luts))
+}
+
+#[inline]
+fn set_gap(gaps: &mut [u8], group: usize, gap: usize) {
+    let at = GAP_BITS * group;
+    let v = (gap as u16) << (11 - at % 8);
+    gaps[at / 8] |= (v >> 8) as u8;
+    if at % 8 > 3 {
+        gaps[at / 8 + 1] |= v as u8;
+    }
+}
+
+/// Compress BF16 bit patterns into the five DFloat11 buffers. The upstream
+/// position index is 32-bit, so a stream can contain at most `u32::MAX` values.
+/// For very small or high-entropy inputs the result may exceed the raw size.
+pub fn encode(weights: &[u16]) -> Result<DFloat11> {
+    let count = u32::try_from(weights.len())?;
+    let mut hist = [0u32; 256];
+    for &w in weights {
+        hist[usize::from((w >> 7) as u8)] += 1;
+    }
+    let mut lens = lengths(&hist);
+    let (codes, luts) = codebook(&lens).unwrap_or_else(|| {
+        collapse(&mut lens);
+        codebook(&lens).expect("one secondary page and a fourth-level escape fit")
+    });
+    let nbits = hist.iter().zip(lens).map(|(&n, len)| u64::from(n) * u64::from(len)).sum::<u64>();
+    let nbits = usize::try_from(nbits)?;
+    let nbytes = nbits.div_ceil(8);
+    let groups = nbits.div_ceil(GROUP_BITS);
+    let blocks = nbytes.div_ceil(BYTES_PER_BLOCK);
+    let mut gaps = vec![0; blocks * GAP_BYTES];
+    let mut output_positions = vec![0; blocks + 1];
+    output_positions[blocks] = count;
+    let sign_mantissa = weights.iter().map(|&w| ((w >> 8) & 128 | (w & 127)) as u8).collect();
+    let mut encoded_exponent = Vec::with_capacity(nbytes);
+    let (mut buffer, mut pending, mut total) = (0u64, 0u8, 0usize);
+    for (i, &w) in weights.iter().enumerate() {
+        let exp = usize::from((w >> 7) as u8);
+        let len = lens[exp];
+        buffer = (buffer << len) | u64::from(codes[exp]);
+        pending += len;
+        if pending >= 32 {
+            pending -= 32;
+            encoded_exponent.extend_from_slice(&((buffer >> pending) as u32).to_be_bytes());
+        }
+        // A code is at most 32 bits, so it crosses at most one group boundary.
+        let end = total + usize::from(len);
+        if end / GROUP_BITS != total / GROUP_BITS && end / GROUP_BITS < groups {
+            let group = end / GROUP_BITS;
+            set_gap(&mut gaps, group, end % GROUP_BITS);
+            if group.is_multiple_of(THREADS_PER_BLOCK) {
+                output_positions[group / THREADS_PER_BLOCK] = (i + 1) as u32;
+            }
+        }
+        total = end;
+    }
+    if pending != 0 {
+        let last = ((buffer << (32 - pending)) as u32).to_be_bytes();
+        encoded_exponent.extend_from_slice(&last[..usize::from(pending).div_ceil(8)]);
+    }
+    debug_assert_eq!(encoded_exponent.len(), nbytes);
+    Ok(DFloat11 {
+        luts,
+        encoded_exponent,
+        sign_mantissa,
+        output_positions,
+        gaps,
+    })
+}
+
+#[inline]
+fn gap(gaps: &[u8], group: usize) -> usize {
+    let at = GAP_BITS * group;
+    let i = at / 8;
+    let v = u16::from_be_bytes([gaps[i], gaps.get(i + 1).copied().unwrap_or(0)]);
+    usize::from((v >> (11 - at % 8)) & 31)
+}
+
+/// Check every reachable lookup, including the slots a device thread could
+/// read after the final code. Combine the symbol and length into a single
+/// host lookup. Links have zero length and store the target page instead.
+fn decoder(luts: &[u8]) -> Result<Vec<u16>> {
+    let (rows, tail) = luts.as_chunks::<256>();
+    ensure!(
+        tail.is_empty() && (2..=MAX_TABLES + 1).contains(&rows.len()),
+        "invalid DFloat11 LUT dimensions"
+    );
+    let (lens, pages) = rows.split_last().unwrap();
+    let mut depths = [0; MAX_TABLES];
+    depths[0] = 1;
+    let mut entries = vec![0; pages.len() * 256];
+    for level in 1..=4 {
+        for (r, page) in pages.iter().enumerate() {
+            if depths[r] != level {
+                continue;
+            }
+            for (col, &v) in page.iter().enumerate() {
+                let symbol = usize::from(v);
+                entries[r * 256 + col] = if level < 4 && symbol >= LINK {
+                    let target = 256 - symbol;
+                    ensure!(target < pages.len(), "DFloat11 LUT link out of range in row {r}");
+                    ensure!(
+                        depths[target] == 0 || depths[target] == level + 1,
+                        "inconsistent DFloat11 LUT link in row {r}"
+                    );
+                    depths[target] = level + 1;
+                    target as u16
+                } else {
+                    let n = lens[symbol];
+                    ensure!(n.div_ceil(8) == level, "invalid DFloat11 code length {n} at level {level}");
+                    // An unused EOF slot can repeat its predecessor in a
+                    // reference table. Reject ambiguous prefixes if read.
+                    let mask = (1 << (8 * level - n)) - 1;
+                    if !page[col & !mask..=col | mask].iter().all(|&x| x == v) {
+                        u16::MAX
+                    } else {
+                        u16::from(n) << 8 | u16::from(v)
+                    }
+                };
+            }
+        }
+    }
+    ensure!(!depths[..pages.len()].contains(&0), "unreachable DFloat11 lookup table");
+    Ok(entries)
+}
+
+impl DFloat11Ref<'_> {
+    /// Bytes occupied by all five buffers.
+    pub fn encoded_bytes(&self) -> usize {
+        self.luts.len() + self.encoded_exponent.len() + self.sign_mantissa.len() + 4 * self.output_positions.len() + self.gaps.len()
+    }
+
+    /// Check the prefix tables, the exponent stream and both restart indexes.
+    /// The format has no checksum and cannot detect all content changes.
+    pub fn validate(&self) -> Result<()> {
+        self.walk(|_, _| {})
+    }
+
+    /// Reconstruct the BF16 bit patterns.
+    pub fn decode(&self) -> Result<Vec<u16>> {
+        let mut out = vec![0; self.sign_mantissa.len()];
+        self.decode_into(&mut out)?;
+        Ok(out)
+    }
+
+    /// Reconstruct the BF16 bit patterns into a slice of exactly the original
+    /// size. An invalid input can leave a partially written destination.
+    pub fn decode_into(&self, out: &mut [u16]) -> Result<()> {
+        ensure!(out.len() == self.sign_mantissa.len(), "DFloat11 output length mismatch");
+        self.walk(|i, exp| {
+            let sm = u16::from(self.sign_mantissa[i]);
+            out[i] = (sm & 128) << 8 | u16::from(exp) << 7 | (sm & 127);
+        })
+    }
+
+    fn walk(&self, mut put: impl FnMut(usize, u8)) -> Result<()> {
+        let count = self.sign_mantissa.len();
+        let bytes = self.encoded_exponent.len();
+        let blocks = bytes.div_ceil(BYTES_PER_BLOCK);
+        let groups = bytes.div_ceil(BYTES_PER_THREAD);
+        let positions = self.output_positions;
+        ensure!(bytes <= (usize::MAX - 32) / 8 && count <= bytes * 8, "invalid DFloat11 stream size");
+        ensure!(
+            positions.len() == blocks + 1 && positions[0] == 0 && positions[blocks] == u32::try_from(count)?,
+            "invalid DFloat11 output positions"
+        );
+        ensure!(self.gaps.len() == blocks * GAP_BYTES, "invalid DFloat11 gaps size");
+        if blocks != 0 {
+            ensure!(gap(self.gaps, 0) == 0, "invalid first DFloat11 gap");
+        }
+        let table = decoder(self.luts)?;
+        let mut src = self.encoded_exponent;
+        let (mut buffer, mut pending, mut total) = (0u64, 0u8, 0usize);
+        for i in 0..count {
+            if pending < 32 {
+                let word = if let Some((word, rest)) = src.split_first_chunk::<4>() {
+                    src = rest;
+                    *word
+                } else {
+                    let mut last = [0u8; 4];
+                    last[..src.len()].copy_from_slice(src);
+                    src = &[];
+                    last
+                };
+                buffer |= u64::from(u32::from_be_bytes(word)) << (32 - pending);
+                pending += 32;
+            }
+            let mut entry = table[(buffer >> 56) as usize];
+            for shift in [48, 40, 32] {
+                if entry >= 256 {
+                    break;
+                }
+                entry = table[usize::from(entry) * 256 + usize::from((buffer >> shift) as u8)];
+            }
+            ensure!(entry != u16::MAX, "ambiguous DFloat11 prefix at value {i}");
+            let n = (entry >> 8) as u8;
+            let end = total + usize::from(n);
+            ensure!(end <= bytes * 8, "truncated DFloat11 code at value {i}");
+            if end / GROUP_BITS != total / GROUP_BITS && end / GROUP_BITS < groups {
+                let group = end / GROUP_BITS;
+                let skip = gap(self.gaps, group);
+                // In the reference encoder a byte-aligned last code ending
+                // in the next group can leave that empty group's gap at zero.
+                let empty = i + 1 == count && end == bytes * 8 && skip == 0;
+                ensure!(skip == end % GROUP_BITS || empty, "invalid DFloat11 gap at group {group}");
+                if group.is_multiple_of(THREADS_PER_BLOCK) {
+                    ensure!(
+                        positions[group / THREADS_PER_BLOCK] as usize == i + 1,
+                        "invalid DFloat11 position at group {group}"
+                    );
+                }
+            }
+            put(i, entry as u8);
+            total = end;
+            pending -= n;
+            buffer <<= n;
+        }
+        ensure!(total.div_ceil(8) == bytes, "trailing DFloat11 exponent bytes");
+        for i in groups..blocks * THREADS_PER_BLOCK {
+            ensure!(gap(self.gaps, i) == 0, "invalid DFloat11 gap padding");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn round_trip(words: &[u16]) -> DFloat11 {
+        let data = encode(words).unwrap();
+        data.validate().unwrap();
+        assert_eq!(data.decode().unwrap(), words);
+        let mut out = vec![0xdeadu16; words.len()];
+        data.as_ref().decode_into(&mut out).unwrap();
+        assert_eq!(out, words);
+        data
+    }
+
+    #[test]
+    fn all_bf16_patterns() {
+        let words = (0..=u16::MAX).collect::<Vec<_>>();
+        let data = round_trip(&words);
+        assert_eq!(data, encode(&words).unwrap());
+        for (&sm, &w) in data.sign_mantissa.iter().zip(&words) {
+            assert_eq!(sm, ((w >> 8) as u8 & 128) | (w as u8 & 127));
+        }
+    }
+
+    #[test]
+    fn empty_constant_and_skewed() {
+        for n in [0, 1, 7, 8, 9, 63, 64, 65, 32767, 32768, 32769] {
+            let data = round_trip(&vec![0x8000; n]);
+            assert_eq!(data.encoded_exponent.len(), n.div_ceil(8));
+            assert_eq!(data.output_positions.len(), n.div_ceil(32768) + 1);
+        }
+        round_trip(&[0x7f80, 0xff80, 0xffff, 0x7f81, 0xffc0]);
+        // Many infrequent exponents require more than 16 secondary pages
+        // in the original Huffman tree. The short head still compresses.
+        let mut words = vec![0u16; 65536];
+        words.extend((0..=255).map(|v| v << 7));
+        let data = round_trip(&words);
+        assert!(data.encoded_bytes() < words.len() * 3 / 2);
+    }
+
+    #[test]
+    fn random_values_across_groups_and_blocks() {
+        let mut s = 123u64;
+        let mut next = || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (s >> 48) as u16
+        };
+        for n in [19, 127, 4095, 8192, 32768, 100003] {
+            let words: Vec<_> = (0..n)
+                .map(|i| {
+                    let w = next();
+                    if i % 35 == 0 {
+                        w
+                    } else {
+                        (w & 0x807f) | ((127 - next().leading_zeros() as u16) << 7)
+                    }
+                })
+                .collect();
+            round_trip(&words);
+        }
+    }
+
+    // Produced by LeanModels/DFloat11 45773388's get_luts and encode
+    // with the indicated synthetic code lengths and a 26-bit EOF. Each
+    // deeper code starts with all ones up to the next byte boundary.
+    fn reference() -> DFloat11 {
+        let mut luts = vec![0; 5 * 256];
+        luts[..128].fill(127);
+        luts[128..192].fill(126);
+        luts[192..254].fill(128);
+        luts[254] = 109;
+        luts[255] = 255;
+        luts[256..511].fill(111);
+        luts[511] = 254;
+        luts[512..767].fill(122);
+        luts[767] = 253;
+        luts[768..896].fill(239);
+        luts[896..1024].fill(255);
+        for (e, n) in [(127, 1), (126, 2), (128, 3), (109, 8), (111, 9), (122, 17), (239, 25), (255, 26)] {
+            luts[1024 + e] = n;
+        }
+        let mut gaps = vec![0; 320];
+        gaps[..3].copy_from_slice(&[0, 64, 224]);
+        DFloat11 {
+            luts,
+            encoded_exponent: vec![
+                91, 251, 253, 255, 254, 255, 255, 255, 127, 255, 255, 223, 223, 255, 255, 244, 255, 255, 127, 255, 255, 191, 207, 255, 255,
+                250, 255, 255, 255, 111,
+            ],
+            sign_mantissa: (0..20).map(|i| (53 * i) as u8).collect(),
+            output_positions: vec![0, 20],
+            gaps,
+        }
+    }
+
+    #[test]
+    fn reads_reference_four_level_stream() {
+        let data = reference();
+        let exponents = [
+            127, 126, 128, 109, 111, 122, 239, 255, 109, 255, 126, 127, 122, 239, 111, 127, 255, 126, 239, 128,
+        ];
+        let out = data.decode().unwrap();
+        for (i, &w) in out.iter().enumerate() {
+            assert_eq!((w >> 7) as u8, exponents[i]);
+            assert_eq!((w >> 15) as u8, data.sign_mantissa[i] >> 7);
+            assert_eq!(w as u8 & 127, data.sign_mantissa[i] & 127);
+        }
+    }
+
+    // A 3-bit code starts one bit before the 4096-byte boundary. The
+    // next block skips both remaining bits and starts at value 32768.
+    // Reference encode uses codewords 0, 10, 110, 111 for 127..=130.
+    #[test]
+    fn writes_reference_block_boundary() {
+        let mut words = vec![127u16 << 7; 32767];
+        words.extend([129, 128, 128, 128, 128, 130, 130].map(|e| e << 7));
+        let data = round_trip(&words);
+        assert_eq!(data.encoded_exponent.len(), 4098);
+        assert_eq!(&data.encoded_exponent[..4095], &[0; 4095]);
+        assert_eq!(&data.encoded_exponent[4095..], &[1, 170, 191]);
+        assert_eq!(data.output_positions, [0, 32768, 32774]);
+        let mut expected = [0; 640];
+        expected[320] = 16;
+        assert_eq!(data.gaps, expected);
+        assert_eq!(data.sign_mantissa, vec![0; words.len()]);
+        assert_eq!(data.luts.len(), 512);
+        assert_eq!(&data.luts[383..387], &[1, 2, 3, 3]);
+        let mut bad = data;
+        bad.output_positions[1] += 1;
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn invalid_metadata_and_bitstreams_fail() {
+        let good = reference();
+        assert!(good.decode_into(&mut [0u16; 19]).is_err());
+        for change in [
+            (|d: &mut DFloat11| d.luts.clear()) as fn(&mut DFloat11),
+            |d| d.luts.truncate(1023),
+            |d| d.luts[255] = 240,
+            |d| d.luts[511] = 255,
+            |d| d.luts[1024 + 127] = 0,
+            |d| d.luts[1024 + 255] = 33,
+            |d| d.luts[1] = 126,
+            |d| d.encoded_exponent.truncate(29),
+            |d| d.encoded_exponent.push(0),
+            |d| d.sign_mantissa.clear(),
+            |d| d.gaps.truncate(319),
+            |d| d.gaps[1] ^= 128,
+            |d| d.gaps[319] = 1,
+            |d| d.output_positions[0] = 1,
+            |d| d.output_positions[1] = 21,
+            |d| d.output_positions.clear(),
+        ] {
+            let mut data = good.clone();
+            change(&mut data);
+            assert!(data.validate().is_err());
+            assert!(data.decode().is_err());
+        }
+    }
+}
