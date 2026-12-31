@@ -1575,6 +1575,7 @@ impl Pipeline {
 
     /// Text (and images) to video.
     pub fn generate(&self, p: &Params, progress: Progress) -> Result<Video> {
+        let _scope = crate::gpu::cpu_scope(!self.dit.device);
         let t0 = Instant::now();
         prof::begin("prompt (text encoder, connectors)");
         let enhanced;

@@ -29,9 +29,11 @@ pub fn is_ltx_source(src: &str) -> bool {
 /// `temporal_upsampler`, `duration_head` (files), `text_bf16` (fetch LTX-2.5's bf16 text
 /// encoder), `temporal` (fetch the temporal upsampler), `distilled_lora` (the release's, on the
 /// dev transformer; LTX-2.3: `1.0` or `1.1` (true) for its version), `lora` (`FILE[:SCALE]`,
-/// repeatable), `device` (`cpu`: the transformer on the CPU), `exact_attention` (the device's
+/// repeatable), `device` (auto, cpu, cuda, metal or vulkan), `exact_attention` (the device's
 /// video attention on float32 operands).
 pub fn load_with_options(src: &str, opts: &[(&str, &str)], cache_dir: Option<&Path>) -> Result<Pipeline> {
+    let device = crate::gpu::media_device(opts)?;
+    let _scope = crate::gpu::cpu_scope(!device);
     let flag = |v: &str| matches!(v, "1" | "true" | "yes" | "on");
     let mut fo = FetchOptions::default();
     let mut transformer_file = None;
@@ -73,7 +75,7 @@ pub fn load_with_options(src: &str, opts: &[(&str, &str)], cache_dir: Option<&Pa
     if let Some(t) = transformer_file {
         paths.transformer = t;
     }
-    let (mut device, mut exact) = (true, false);
+    let mut exact = false;
     for (k, v) in opts {
         match *k {
             "transformer" | "text_bf16" | "distilled_lora" | "temporal" => {}
@@ -89,7 +91,7 @@ pub fn load_with_options(src: &str, opts: &[(&str, &str)], cache_dir: Option<&Pa
                 let l = crate::sd::lora::LoraSpec::parse(v)?;
                 paths.loras.push((part(&l.path.to_string_lossy(), cache_dir)?, l.scale));
             }
-            "device" => device = !v.eq_ignore_ascii_case("cpu"),
+            "device" => {}
             "exact_attention" => exact = flag(v),
             k => bail!(
                 "unknown LTX option {k:?} (transformer, text_encoder, vae, audio_vae, upsampler, temporal_upsampler, \

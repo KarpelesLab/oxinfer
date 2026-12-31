@@ -294,6 +294,17 @@ MiniMax-H3 (a release folder, or a single-file transformer with the `vae` option
 model: `/v1/videos` follows OpenAI's videos API (Sora's) with asynchronous jobs, as a generation
 takes minutes to hours.
 
+H3, H3-Image and LTX initialize the accelerator on first load, including on a
+video-only server. The default `device=auto` uses the process backend. A named
+backend (`cuda`, `metal` or `vulkan`) must be available and agree with any
+accelerator already selected by the process. Individual operations can still
+run on the CPU when a backend lacks a kernel. Use `device=cpu` to keep the
+pipeline on the host while other aliases use the accelerator.
+
+To offer a faster H3 preview, list another alias with
+`vae=/path/to/taeh3.safetensors`. See [saved clips and TAEH3](video.md#preview-or-re-render-a-saved-clip)
+for the quality tradeoff and the weights needed for visual references.
+
 ```sh
 curl -s localhost:8080/v1/videos -H 'Content-Type: application/json' \
   -d '{"model": "h3", "prompt": "A red fox trots across a snowy clearing ...", "seconds": "5", "size": "448x256"}'

@@ -1521,6 +1521,7 @@ impl VideoPipeline {
     /// Text (and keyframes) to video. `cond`: a conditioning computed earlier
     /// ([`VideoPipeline::encode_prompt`]) instead of running the text encoder.
     pub fn generate(&self, p: &VideoParams, cond: Option<Conditioning>, progress: &mut dyn FnMut(usize, usize)) -> Result<Video> {
+        let _scope = crate::gpu::cpu_scope(!self.dit.gpu && !self.vae.gpu);
         if self.partition.as_deref() == Some("ref2va") {
             bail!("the release's Ref2VA/ generates from references only (--ref); text and keyframes need FL2VA/");
         }
@@ -1651,6 +1652,8 @@ fn video_part(spec: &str, cache_dir: Option<&Path>) -> Result<PathBuf> {
 /// is distilled for.
 pub fn load_with_options(src: &str, opts: &[(&str, &str)], cache_dir: Option<&Path>) -> Result<(VideoPipeline, Option<usize>)> {
     use crate::model::Quant;
+    let gpu = crate::gpu::media_device(opts)?;
+    let _scope = crate::gpu::cpu_scope(!gpu);
     let path = Path::new(src);
     let model = if path.exists() {
         path.to_path_buf()
@@ -1666,7 +1669,7 @@ pub fn load_with_options(src: &str, opts: &[(&str, &str)], cache_dir: Option<&Pa
     };
     let (mut te, mut loras, mut shift, mut audio_shift) = (None, Vec::new(), None, None);
     let (mut corrector, mut corr_settings) = (None, CorrectorSettings::default());
-    let (mut gpu, mut attention, mut inputs) = (true, None, None);
+    let (mut attention, mut inputs) = (None, None);
     let num = |k: &str, v: &str| -> Result<f32> { v.parse().with_context(|| format!("{k}: not a number: {v:?}")) };
     for (k, v) in opts {
         match *k {
@@ -1689,7 +1692,7 @@ pub fn load_with_options(src: &str, opts: &[(&str, &str)], cache_dir: Option<&Pa
             "shift" => shift = Some(num(k, v)?),
             "audio_shift" => audio_shift = Some(num(k, v)?),
             "corrector" => corrector = Some(video_part(v, cache_dir)?),
-            "device" => gpu = !v.eq_ignore_ascii_case("cpu"),
+            "device" => {}
             "attention" | "gpu_attention" => {
                 attention = Some(crate::gpu::dit::AttnPrecision::parse(v).with_context(|| format!("{k}: {v:?} (half, split, f32)"))?)
             }

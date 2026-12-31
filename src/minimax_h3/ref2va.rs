@@ -464,6 +464,7 @@ impl VideoPipeline {
         cond: Option<Conditioning>,
         progress: &mut dyn FnMut(usize, usize),
     ) -> Result<Video> {
+        let _scope = crate::gpu::cpu_scope(!self.dit.gpu && !self.vae.gpu);
         if self.partition.as_deref() == Some("fl2va") {
             bail!("references need the release's Ref2VA/ transformer; FL2VA/ generates from text and keyframes");
         }

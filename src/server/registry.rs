@@ -2124,6 +2124,8 @@ fn load_image(ik: ImageKind, src: &str, opts: &[(&str, &str)], cache_dir: Option
             &options!(crate::sd3::LoadOptions::default(), true),
         )?),
         ImageKind::H3Image => {
+            let gpu = crate::gpu::media_device(opts)?;
+            let _scope = crate::gpu::cpu_scope(!gpu);
             let path = std::path::Path::new(src);
             let dir = if path.is_file() {
                 path.to_path_buf()
@@ -2139,12 +2141,12 @@ fn load_image(ik: ImageKind, src: &str, opts: &[(&str, &str)], cache_dir: Option
                     crate::engine::resolve_model(v, cache_dir)
                 }
             };
-            let (mut te, mut vae, mut gpu, mut attention, mut inputs) = (None, None, true, None, None);
+            let (mut te, mut vae, mut attention, mut inputs) = (None, None, None, None);
             for (k, v) in opts {
                 match *k {
                     "text_encoder" => te = Some(part(v)?),
                     "vae" => vae = Some(part(v)?),
-                    "device" => gpu = !v.eq_ignore_ascii_case("cpu"),
+                    "device" => {}
                     "attention" | "gpu_attention" => {
                         attention =
                             Some(crate::gpu::dit::AttnPrecision::parse(v).with_context(|| format!("{k}: {v:?} (half, split, f32)"))?)

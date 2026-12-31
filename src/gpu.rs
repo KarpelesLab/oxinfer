@@ -1807,7 +1807,13 @@ pub fn init(plat: &crate::platform::Platform, pref: crate::platform::DevicePref)
 pub fn ensure(pref: crate::platform::DevicePref) -> anyhow::Result<Option<&'static dyn Backend>> {
     use crate::platform::DevicePref;
     if !initialized() {
-        return init(crate::platform::detected(), pref);
+        // Two initial model loads can arrive together. Start one backend
+        // and check the other request against the one actually installed.
+        static START: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _lock = START.lock().unwrap_or_else(|e| e.into_inner());
+        if !initialized() {
+            return init(crate::platform::detected(), pref);
+        }
     }
     let b = active();
     let current = b.map_or("cpu", |b| b.name());
@@ -1819,6 +1825,28 @@ pub fn ensure(pref: crate::platform::DevicePref) -> anyhow::Result<Option<&'stat
         DevicePref::Gpu(k) => anyhow::bail!("device {}: this process already runs on {current}", k.as_str()),
     }
     Ok(b)
+}
+
+/// A media pipeline may opt out of the process-wide accelerator. It
+/// then runs inside `cpu_scope` and leaves the backend choice open for
+/// the next model. An explicit accelerator is checked even on first load.
+pub(crate) fn media_device(opts: &[(&str, &str)]) -> anyhow::Result<bool> {
+    use crate::platform::DevicePref;
+    let name = opts.iter().rev().find(|(key, _)| *key == "device").map_or("auto", |(_, v)| *v);
+    let pref = DevicePref::parse(&name.to_ascii_lowercase())
+        .ok_or_else(|| anyhow::anyhow!("unknown device {name:?}, expected auto, cpu, cuda, metal or vulkan"))?;
+    if pref == DevicePref::Cpu {
+        return Ok(false);
+    }
+    Ok(ensure(pref)?.is_some())
+}
+
+#[cfg(test)]
+#[test]
+fn explicit_cpu_and_invalid_media_devices_do_not_select_an_accelerator() {
+    assert!(!media_device(&[("device", "CUDA"), ("device", "cpu")]).unwrap());
+    assert!(!media_device(&[("device", "CPU")]).unwrap());
+    assert!(media_device(&[("device", "cpuu")]).unwrap_err().to_string().contains("cpuu"));
 }
 
 /// With `OXINFER_PF_PROFILE` set, prints the GPU time per kind of op of the prefill plans

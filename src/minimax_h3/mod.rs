@@ -417,6 +417,7 @@ impl Pipeline {
 
     /// Text to image.
     pub fn generate(&self, p: &Params, progress: &mut dyn FnMut(usize, usize)) -> Result<Image> {
+        let _scope = crate::gpu::cpu_scope(!self.dit.gpu && !self.vae.gpu);
         let t0 = Instant::now();
         let text = self.encode_prompt(&p.prompt)?;
         let t_enc = t0.elapsed().as_secs_f64();
