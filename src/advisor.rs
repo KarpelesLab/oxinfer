@@ -4230,10 +4230,11 @@ mod tests {
                 m.repo
             );
             // The id is what a request, `--model` and the GUI's download take as it stands: a
-            // repository of GGUF files is named with the quant of the file (`org/name:QUANT`).
+            // single GGUF is named with its quant (`org/name:QUANT`). A composed image
+            // pipeline uses its bare repository ID to resolve all required components.
             let repo = m.repo.split(':').next().unwrap_or(m.repo);
             assert!(
-                !repo.to_ascii_lowercase().contains("gguf") || m.repo.contains(':'),
+                !repo.to_ascii_lowercase().contains("gguf") || m.repo.contains(':') || crate::model_cache::qwen21_pipeline(m.repo).is_some(),
                 "{}: a GGUF repository needs its :QUANT",
                 m.repo
             );
