@@ -104,6 +104,30 @@ fn matches(args: &Value, key: &str, actual: &Value) -> bool {
     args.get(key).is_none_or(|v| v == actual)
 }
 
+fn matches_search(args: &Value, query: &str, row: &Value) -> bool {
+    let id = row.get("id").unwrap_or(&row["model"]);
+    if !matches(args, "model", id)
+        || args.get("action").is_some_and(|action| !array(row, "actions").contains(action))
+        || args
+            .get("member")
+            .is_some_and(|member| !on_member(row, member, args["loaded"].as_bool()))
+        || !(matches(args, "kind", &row["kind"]) || row.get("server_kind").is_some_and(|k| matches(args, "kind", k)))
+    {
+        return false;
+    }
+    if !query.is_empty()
+        && !["id", "model", "family_name", "kind", "server_kind", "packaging", "note"]
+            .iter()
+            .any(|k| row[*k].as_str().is_some_and(|s| s.to_lowercase().contains(query)))
+        && !array(row, "capabilities")
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| s.to_lowercase().contains(query)))
+    {
+        return false;
+    }
+    true
+}
+
 // Apply filters before paging. Both the offset and the page end may exceed the length.
 fn page<'a>(args: &Value, rows: impl Iterator<Item = &'a Value>) -> Result {
     let offset = args
@@ -119,24 +143,7 @@ fn page<'a>(args: &Value, rows: impl Iterator<Item = &'a Value>) -> Result {
     let mut models = Vec::new();
     let mut total = 0u64;
     for row in rows {
-        let id = row.get("id").unwrap_or(&row["model"]);
-        if !matches(args, "model", id)
-            || args.get("action").is_some_and(|action| !array(row, "actions").contains(action))
-            || args
-                .get("member")
-                .is_some_and(|member| !on_member(row, member, args["loaded"].as_bool()))
-            || !(matches(args, "kind", &row["kind"]) || row.get("server_kind").is_some_and(|k| matches(args, "kind", k)))
-        {
-            continue;
-        }
-        if !query.is_empty()
-            && !["id", "model", "family_name", "kind", "server_kind", "packaging", "note"]
-                .iter()
-                .any(|k| row[*k].as_str().is_some_and(|s| s.to_lowercase().contains(&query)))
-            && !array(row, "capabilities")
-                .iter()
-                .any(|v| v.as_str().is_some_and(|s| s.to_lowercase().contains(&query)))
-        {
+        if !matches_search(args, &query, row) {
             continue;
         }
         if total >= offset && (models.len() as u64) < limit {
@@ -457,12 +464,14 @@ fn system(ctx: &Context<'_>) -> Result {
 fn public_catalog() -> &'static [Value] {
     static ROWS: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
     ROWS.get_or_init(|| {
+        let names = advisor::family_names(advisor::CATALOG.iter());
         advisor::CATALOG
             .iter()
             .map(|m| {
                 let kind = web::catalog_kind(m);
+                let family = advisor::family_id(m);
                 json!({
-                    "model":m.repo,"family":advisor::family_id(m),"family_name":advisor::family_name(m),"kind":m.kind.as_str(),
+                    "model":m.repo,"family":family,"family_name":names[&family],"kind":m.kind.as_str(),
                     "actions":actions(kind,Some(m),None,false),
                     "server_kind":kind,"servable":kind.is_some(),"derivative":advisor::derivative(m),
                     "packaging":advisor::packaging(m),"params_b":m.params_b,"moe":m.moe,
@@ -507,17 +516,46 @@ pub(super) fn catalog(ctx: &Context<'_>, args: &Value) -> Result {
         return Err("Unknown capability in capabilities.");
     }
     let mut info = json!({"scope":"Curated catalog. A listing does not imply the model is downloaded, configured or running."});
+    let selected = |row: &Value| {
+        matches(args, "moe", &row["moe"])
+            && matches(args, "servable", &row["servable"])
+            && args["family"].as_str().is_none_or(|want| {
+                ["family", "family_name"]
+                    .iter()
+                    .any(|key| row[*key].as_str().is_some_and(|f| f.eq_ignore_ascii_case(want)))
+            })
+            && caps.iter().all(|cap| array(row, "capabilities").contains(cap))
+            && args.get("capability").is_none_or(|cap| array(row, "capabilities").contains(cap))
+            && args["max_download_gb"]
+                .as_f64()
+                .is_none_or(|max| row["download_gb"].as_f64().is_some_and(|n| n <= max))
+    };
     let live;
     let rows = if ctx.admin {
-        let mut catalog = with_platform(ctx, |w| web::catalog(ctx.api, w));
+        // Apply static constraints first. Survey each matching family in
+        // full, otherwise filtering by a derivative could make it the pick.
+        let query = args["query"].as_str().unwrap_or("").trim().to_lowercase();
+        let families: std::collections::HashSet<_> = public_catalog()
+            .iter()
+            .filter(|row| selected(row) && matches_search(args, &query, row))
+            .filter_map(|row| row["family"].as_str())
+            .collect();
+        let entries: Vec<_> = public_catalog()
+            .iter()
+            .zip(advisor::CATALOG)
+            .filter(|(row, _)| row["family"].as_str().is_some_and(|f| families.contains(f)))
+            .collect();
+        let mut catalog = with_platform(ctx, |w| {
+            web::catalog_for(ctx.api, w, entries.iter().map(|(_, entry)| *entry), false)
+        });
         let free = catalog["hardware"]["disk_free_gb"].as_f64();
         info["disk_free_gb"] = json!(free);
         info["memory_budget_gb"] = catalog["hardware"]["memory_budget_gb"].take();
         info["calibrated"] = catalog["calibrated"].take();
         let mut rows = catalog["models"].as_array_mut().map(std::mem::take).unwrap_or_default();
-        for (model, entry) in rows.iter_mut().zip(advisor::CATALOG) {
+        for (model, (description, entry)) in rows.iter_mut().zip(entries) {
             debug_assert_eq!(model["model"], entry.repo);
-            model["actions"] = actions(web::catalog_kind(entry), Some(entry), None, false);
+            model["actions"] = description["actions"].clone();
             normalize(model, free);
         }
         live = rows;
@@ -528,19 +566,8 @@ pub(super) fn catalog(ctx: &Context<'_>, args: &Value) -> Result {
     let mut data = page(
         args,
         rows.iter().filter(|row| {
-            matches(args, "cached", &row["cached"])
-                && matches(args, "moe", &row["moe"])
-                && matches(args, "servable", &row["servable"])
-                && args["family"].as_str().is_none_or(|want| {
-                    ["family", "family_name"]
-                        .iter()
-                        .any(|key| row[*key].as_str().is_some_and(|f| f.eq_ignore_ascii_case(want)))
-                })
-                && caps.iter().all(|cap| array(row, "capabilities").contains(cap))
-                && args.get("capability").is_none_or(|cap| array(row, "capabilities").contains(cap))
-                && args["max_download_gb"]
-                    .as_f64()
-                    .is_none_or(|max| row["download_gb"].as_f64().is_some_and(|n| n <= max))
+            selected(row)
+                && matches(args, "cached", &row["cached"])
                 && matches(args, "family_pick", &row["family_pick"])
                 && variant_matches(args, row)
                 && matches(args, "fits", &row["fits"])
@@ -731,6 +758,17 @@ mod tests {
         assert!(find(":Q8_0").get("on_disk").is_none());
         assert!(find(":Q4_K_M")["variants"][0]["runs_on"].is_string());
         assert!(!result.to_string().contains("mcp-catalog-gguf"));
+        // A search must not promote the sole matching derivative to family pick.
+        let derived = "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED:Q4_K_M";
+        let result = catalog(&ctx, &json!({"model":derived})).unwrap();
+        assert_eq!(result["total"], 1);
+        assert_eq!(result["models"][0]["family_pick"], false);
+        assert_eq!(catalog(&ctx, &json!({"model":derived,"family_pick":true})).unwrap()["total"], 0);
+        // No cross-request cache of file status or size.
+        std::fs::write(models.join("name-Q8_0-00002-of-00002.gguf"), b"part").unwrap();
+        let complete = catalog(&ctx, &json!({"model":"bartowski/Llama-3.2-1B-Instruct-GGUF:Q8_0","cached":true})).unwrap();
+        assert_eq!(complete["total"], 1);
+        assert_eq!(complete["models"][0]["repository_bytes"], 12);
         ctx.admin = false;
         let result = catalog(&ctx, &args).unwrap();
         assert!(result["models"][0].get("cached").is_none());

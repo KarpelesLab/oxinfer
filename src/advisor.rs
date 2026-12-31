@@ -2285,7 +2285,7 @@ fn cache_folder(repo: &str) -> String {
 }
 
 impl Row {
-    fn new(m: &'static Model, hw: &Hardware) -> Row {
+    pub(crate) fn new(m: &'static Model, hw: &Hardware) -> Row {
         let dir = hw.cache_dir.join(cache_folder(m.repo));
         let on_disk = if m.repo == crate::neutrino::REPO || !dir.is_dir() {
             false
@@ -3590,6 +3590,20 @@ pub fn render(hw: &Hardware, rows: &[Row], all: bool) -> String {
     s
 }
 
+pub(crate) fn family_names<'a>(models: impl Iterator<Item = &'a Model>) -> std::collections::HashMap<String, String> {
+    // A family's name: as its original release writes it (its first entry that is no
+    // derivative, a checkpoint as stored before a fixed format), else as its first entry does.
+    let mut family_names: std::collections::HashMap<String, (u8, String)> = std::collections::HashMap::new();
+    for m in models {
+        let rank = u8::from(derivative(m).is_some()) * 2 + u8::from(matches!(m.source, Source::Fixed(..)) || m.repo.contains(':'));
+        let e = family_names.entry(family_id(m)).or_insert((u8::MAX, String::new()));
+        if rank < e.0 {
+            *e = (rank, family_name(m));
+        }
+    }
+    family_names.into_iter().map(|(k, (_, v))| (k, v)).collect()
+}
+
 /// The same as JSON: `{"hardware": {...}, "models": [{..., "variants": [...]}]}`.
 pub fn to_json(hw: &Hardware, rows: &[Row]) -> serde_json::Value {
     use serde_json::json;
@@ -3601,18 +3615,7 @@ pub fn to_json(hw: &Hardware, rows: &[Row]) -> serde_json::Value {
         .filter(|f| hw.cpu_rates[f.index()] > 0.0)
         .map(|f| (f.as_str().to_string(), json!(r(hw.cpu_rates[f.index()]))))
         .collect();
-    // A family's name: as its original release writes it (its first entry that is no
-    // derivative, a checkpoint as stored before a fixed format), else as its first entry does.
-    let mut family_names: std::collections::HashMap<String, (u8, String)> = std::collections::HashMap::new();
-    for row in rows {
-        let m = row.model;
-        let rank = u8::from(derivative(m).is_some()) * 2 + u8::from(matches!(m.source, Source::Fixed(..)) || m.repo.contains(':'));
-        let e = family_names.entry(family_id(m)).or_insert((u8::MAX, String::new()));
-        if rank < e.0 {
-            *e = (rank, family_name(m));
-        }
-    }
-    let family_names: std::collections::HashMap<String, String> = family_names.into_iter().map(|(k, (_, v))| (k, v)).collect();
+    let family_names = family_names(rows.iter().map(|row| row.model));
     json!({
         "hardware": {
             "summary": hw.summary,

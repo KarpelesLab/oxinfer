@@ -483,7 +483,7 @@ fn management(api: &Arc<Api>, w: &WebState, req: &ApiRequest, rest: &str) -> Api
             json_ok(v)
         }
         (["catalog"], true, _, _) => json_ok(catalog(api, w)),
-        (["presets"], true, _, _) => json_ok(json!({"data": presets(api)})),
+        (["presets"], true, _, _) => json_ok(json!({"data": presets(api, &mut CatalogFiles::default())})),
         (["disk"], true, _, _) => {
             let d = crate::model_cache::disk_space(cache_dir);
             json_ok(
@@ -717,18 +717,38 @@ pub(crate) fn base_of(spec: &str) -> &str {
     }
 }
 
+// One lookup per repository across all its quants and presets in a
+// request. Do not walk unrelated cache entries, or retain stale sizes
+// across requests while a download may be running.
+#[derive(Default)]
+struct CatalogFiles(std::collections::HashMap<String, Option<crate::model_cache::Entry>>);
+impl CatalogFiles {
+    fn get(&mut self, root: &Path, repo: &str) -> Option<&crate::model_cache::Entry> {
+        self.0
+            .entry(repo.to_owned())
+            .or_insert_with(|| {
+                let dir = root.join(crate::model_cache::folder_name(repo).ok()?);
+                if !dir.is_dir() {
+                    return None;
+                }
+                crate::model_cache::entry_at(&dir).ok().filter(|e| e.repo.as_deref() == Some(repo))
+            })
+            .as_ref()
+    }
+}
+
 /// The catalog's presets ([`crate::advisor::PRESETS`]) with whether their base model is
 /// downloaded and whether one is listed under the preset's id. The ones the
 /// server has no route for (LongCat-Video-Avatar's) are left out.
-fn presets(api: &Api) -> Value {
-    let entries = crate::model_cache::list(api.models.cache_dir()).unwrap_or_default();
+fn presets(api: &Api, files: &mut CatalogFiles) -> Value {
+    let root = crate::model_cache::root(api.models.cache_dir());
     let listed: Vec<String> = api.models.status().into_iter().map(|s| s.spec.id).collect();
     let mut v = crate::advisor::presets_json();
     if let Some(list) = v.as_array_mut() {
         list.retain(|p| p["pipeline"] != crate::longcat_avatar::PIPELINE);
         for p in list {
-            let base = p["base"].as_str().unwrap_or_default().to_string();
-            p["base_cached"] = json!(entries.iter().any(|e| e.usable && e.repo.as_deref() == Some(base.as_str())));
+            let base = p["base"].as_str().unwrap_or_default();
+            p["base_cached"] = json!(files.get(&root, base).is_some_and(|e| e.usable));
             p["listed"] = json!(listed.iter().any(|id| p["id"] == id.as_str()));
         }
     }
@@ -1160,7 +1180,18 @@ pub(super) fn catalog_kind(m: &crate::advisor::Model) -> Option<&'static str> {
     })
 }
 
-pub(super) fn catalog(api: &Arc<Api>, w: &WebState) -> Value {
+fn catalog(api: &Arc<Api>, w: &WebState) -> Value {
+    catalog_for(api, w, crate::advisor::CATALOG.iter(), true)
+}
+
+/// Only visit the requested families. Include all their variants so that
+/// recommendations are independent of which checkpoint the caller asked for.
+pub(super) fn catalog_for(
+    api: &Arc<Api>,
+    w: &WebState,
+    models: impl Iterator<Item = &'static crate::advisor::Model>,
+    include_presets: bool,
+) -> Value {
     let cache_dir = api.models.cache_dir();
     let mut hw = crate::advisor::Hardware::from_platform(w.platform(), crate::platform::DevicePref::Auto, cache_dir);
     let rates = *lock(&w.rates);
@@ -1169,9 +1200,9 @@ pub(super) fn catalog(api: &Arc<Api>, w: &WebState) -> Value {
         // Timing the kernels takes 2 to 3 seconds: once, in the background.
         None => calibrate_later(api),
     }
-    let rows = crate::advisor::survey(&hw);
+    let rows: Vec<_> = models.map(|m| crate::advisor::Row::new(m, &hw)).collect();
     let mut v = crate::advisor::to_json(&hw, &rows);
-    let entries = crate::model_cache::list(cache_dir).unwrap_or_default();
+    let mut files = CatalogFiles::default();
     if let Some(list) = v["models"].as_array_mut() {
         for (m, row) in list.iter_mut().zip(&rows) {
             let repo = row.model.repo;
@@ -1184,7 +1215,7 @@ pub(super) fn catalog(api: &Arc<Api>, w: &WebState) -> Value {
             };
             // (LTX-2.5 is in the cache under its public mirror.)
             let base = crate::ltx::fetch_repo(base);
-            let e = entries.iter().find(|e| e.repo.as_deref() == Some(base));
+            let e = files.get(&hw.cache_dir, base);
             let cached = e.is_some_and(|e| {
                 if quant.is_some() || file.is_some() || crate::model_cache::mixed_repo(base) || base == crate::neutrino::REPO {
                     row.on_disk
@@ -1200,7 +1231,9 @@ pub(super) fn catalog(api: &Arc<Api>, w: &WebState) -> Value {
         }
     }
     v["calibrated"] = json!(rates.is_some());
-    v["presets"] = presets(api);
+    if include_presets {
+        v["presets"] = presets(api, &mut files);
+    }
     v
 }
 
