@@ -760,7 +760,8 @@ pub fn matmul_quant_grouped<M: QMat>(ms: &[&M], segs: &[(usize, usize)], x: &[f3
                 (s, e - s)
             })
             .collect();
-        let (xa, base) = i8gemm::I8Act::segments(x, n_in, &live, np);
+        let sums = i8gemm::Sums::for_layouts(ms.iter().filter_map(|m| m.i8_layout()));
+        let (xa, base) = i8gemm::I8Act::segments(x, n_in, &live, np, sums);
         let (jr, jt, _, _) = i8gemm::tuning();
         let starts = line_aligned_rows(y.as_ptr(), n_out, jr);
         let mut jobs: Vec<(u32, u32, u32, u32)> = Vec::new();
@@ -3361,8 +3362,13 @@ pub(crate) fn matmul_quant_multi_post_at<M: QMat>(
     #[cfg(target_arch = "aarch64")]
     let xs32 = uses[Path::Sme as usize].then(|| sme::pack_x(x, t, n_in));
     let xa = uses[Path::Decode as usize].then(|| decode_act(refs.iter().map(|j| j.m), x, t, n_in));
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
     let xg = uses[Path::I8 as usize].then(|| i8gemm::I8Act::new(x, t, n_in, planes.unwrap()));
+    #[cfg(target_arch = "x86_64")]
+    let xg = uses[Path::I8 as usize].then(|| {
+        let sums = i8gemm::Sums::for_layouts(refs.iter().filter_map(|j| j.m.i8_layout()));
+        i8gemm::I8Act::new(x, t, n_in, planes.unwrap(), sums)
+    });
     let mode = multi_token_kernels();
     // Two tokens: the pair kernels already unpack each block once, and keep both accumulators in
     // registers.

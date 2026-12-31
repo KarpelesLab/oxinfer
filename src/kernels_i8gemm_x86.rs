@@ -46,6 +46,25 @@ const R: usize = 8;
 /// Tokens per micro-kernel call (the lanes of a 512-bit register).
 const T: usize = 16;
 
+/// Exact sums needed by the offsets of all projections sharing
+/// these activations. Symmetric formats read neither set.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Sums {
+    full: bool,
+    halves: bool,
+}
+
+impl Sums {
+    pub(crate) fn for_layouts(layouts: impl Iterator<Item = crate::kernels::I8Layout>) -> Self {
+        let mut sums = Self::default();
+        for lay in layouts {
+            sums.full |= lay.min32 && !lay.sc16;
+            sums.halves |= lay.min32 && lay.sc16;
+        }
+        sums
+    }
+}
+
 /// Activations `[t, n_in]` for the GEMM, by groups of 16 tokens (the last one padded with
 /// zeros): per group, block of 32 and plane, `q` holds 8 vectors of `[16 tokens][4]` bytes
 /// `x + 128` and `s` the tokens' scales; `f` holds the exact f32 sums per group and block, `h`
@@ -103,16 +122,16 @@ impl Drop for I8Act {
 
 impl I8Act {
     /// The activations in `np` planes (1 to [`MAX_PLANES`]).
-    pub(crate) fn new(x: &[f32], t: usize, n_in: usize, np: usize) -> Self {
+    pub(crate) fn new(x: &[f32], t: usize, n_in: usize, np: usize, sums: Sums) -> Self {
         assert_eq!(x.len(), t * n_in);
         let groups: Vec<(usize, usize)> = (0..t.div_ceil(T)).map(|g| (T * g, (t - T * g).min(T))).collect();
-        Self::groups(x, n_in, &groups, np)
+        Self::groups(x, n_in, &groups, np, sums)
     }
 
     /// The row segments `(first row, rows)` of `x` (`[_, n_in]`), each in groups of 16 of its
     /// own (a grouped matmul's segments start anywhere): the activations, and the token index
     /// in them of each segment's first row (a multiple of 16).
-    pub(crate) fn segments(x: &[f32], n_in: usize, segs: &[(usize, usize)], np: usize) -> (Self, Vec<usize>) {
+    pub(crate) fn segments(x: &[f32], n_in: usize, segs: &[(usize, usize)], np: usize, sums: Sums) -> (Self, Vec<usize>) {
         let mut groups = Vec::new();
         let mut base = Vec::with_capacity(segs.len());
         for &(s, len) in segs {
@@ -120,11 +139,11 @@ impl I8Act {
             base.push(groups.len() * T);
             groups.extend((0..len.div_ceil(T)).map(|g| (s + T * g, (len - T * g).min(T))));
         }
-        (Self::groups(x, n_in, &groups, np), base)
+        (Self::groups(x, n_in, &groups, np, sums), base)
     }
 
     /// Groups of up to 16 consecutive rows of `x`, each `(first row, rows)`, in `np` planes.
-    fn groups(x: &[f32], n_in: usize, rows: &[(usize, usize)], np: usize) -> Self {
+    fn groups(x: &[f32], n_in: usize, rows: &[(usize, usize)], np: usize, sums: Sums) -> Self {
         assert!(n_in.is_multiple_of(QBLOCK) && (1..=MAX_PLANES).contains(&np));
         let nb = n_in / QBLOCK;
         let groups = rows.len();
@@ -148,8 +167,10 @@ impl I8Act {
         // The final length includes the prefix before the aligned data.
         q.resize(qo, 0);
         s.reserve(groups * nb * T * np);
-        f.reserve(groups * nb * T);
-        h.reserve(groups * nb * 2 * T);
+        let nf = if sums.full { groups * nb * T } else { 0 };
+        let nh = if sums.halves { groups * nb * 2 * T } else { 0 };
+        f.reserve(nf);
+        h.reserve(nh);
         let mut a = Self {
             q,
             qo,
@@ -192,8 +213,12 @@ impl I8Act {
                     b0..b1,
                     p.0.0.add(g * n_in * T * np),
                     p.1.0.add(g * nb * T * np),
-                    p.2.0.add(g * nb * T),
-                    p.3.0.add(g * nb * 2 * T),
+                    if sums.full { p.2.0.add(g * nb * T) } else { std::ptr::null_mut() },
+                    if sums.halves {
+                        p.3.0.add(g * nb * 2 * T)
+                    } else {
+                        std::ptr::null_mut()
+                    },
                 )
             }
         };
@@ -203,13 +228,13 @@ impl I8Act {
             crate::pool::run(groups * chunks, &run);
         }
 
-        // SAFETY: `quantize_group` wrote all 16 lanes of every block (and half block) of every
-        // group.
+        // SAFETY: `quantize_group` wrote all 16 lanes of every block and
+        // every requested sum. Omitted sum buffers stay at length zero.
         unsafe {
             a.q.set_len(qo + groups * n_in * T * np);
             a.s.set_len(groups * nb * T * np);
-            a.f.set_len(groups * nb * T);
-            a.h.set_len(groups * nb * 2 * T);
+            a.f.set_len(nf);
+            a.h.set_len(nh);
         }
         a
     }
@@ -230,8 +255,8 @@ unsafe fn store_quads(quads: &[[u32; 8]; T], o: *mut u32) {
 }
 
 /// Blocks `blocks` of one group of `tokens` (up to 16) tokens of `n_in` values each at `x` into
-/// its `q`, `s`, `f` and `h` (the lanes past `tokens` as zeros), in `NP` planes: per block, plane
-/// `p`'s 8 vectors are at `q + (b * NP + p) * 512` and its scales at `s + (b * NP + p) * 16`. The first plane's
+/// its `q`, `s`, `f` and `h` (the lanes past `tokens` as zeros, null `f` or `h` skips that set
+/// of sums), in `NP` planes. Per block, plane `p`'s 8 vectors are at `q + (b * NP + p) * 512` and its scales at `s + (b * NP + p) * 16`. The first plane's
 /// int8 values are `quant::quantize_act`'s: `(v * (127 / amax)).round()`; the others' are the
 /// aarch64 GEMM's (see [`I8Act`]; `kernels::i8_planes_ref` is their scalar form).
 #[target_feature(enable = "avx512f,avx512bw,avx2,fma")]
@@ -255,7 +280,6 @@ unsafe fn quantize_group<const NP: usize>(
         for c0 in (0..tokens).step_by(4) {
             let mut lo = [_mm512_setzero_ps(); 4];
             let mut hi = lo;
-            let mut both = lo;
             let mut abs = lo;
             for k in 0..4 {
                 if c0 + k < tokens {
@@ -263,13 +287,17 @@ unsafe fn quantize_group<const NP: usize>(
                     lo[k] = _mm512_loadu_ps(xp);
                     hi[k] = _mm512_loadu_ps(xp.add(16));
                 }
-                both[k] = _mm512_add_ps(lo[k], hi[k]);
                 abs[k] = _mm512_max_ps(_mm512_abs_ps(lo[k]), _mm512_abs_ps(hi[k]));
             }
             let amax = reduce4::<true>(abs);
-            _mm_storeu_ps(f.add(T * b + c0), reduce4::<false>(both));
-            _mm_storeu_ps(h.add(T * 2 * b + c0), reduce4::<false>(lo));
-            _mm_storeu_ps(h.add(T * (2 * b + 1) + c0), reduce4::<false>(hi));
+            if !f.is_null() {
+                let both = std::array::from_fn(|i| _mm512_add_ps(lo[i], hi[i]));
+                _mm_storeu_ps(f.add(T * b + c0), reduce4::<false>(both));
+            }
+            if !h.is_null() {
+                _mm_storeu_ps(h.add(T * 2 * b + c0), reduce4::<false>(lo));
+                _mm_storeu_ps(h.add(T * (2 * b + 1) + c0), reduce4::<false>(hi));
+            }
             let mut maxima = [0f32; 4];
             _mm_storeu_ps(maxima.as_mut_ptr(), amax);
             let mut scale = [[0f32; 4]; NP];
@@ -321,9 +349,13 @@ unsafe fn quantize_group<const NP: usize>(
             for p in 0..NP {
                 *s.add(T * (b * NP + p) + c) = 0.0;
             }
-            *f.add(T * b + c) = 0.0;
-            *h.add(T * 2 * b + c) = 0.0;
-            *h.add(T * (2 * b + 1) + c) = 0.0;
+            if !f.is_null() {
+                *f.add(T * b + c) = 0.0;
+            }
+            if !h.is_null() {
+                *h.add(T * 2 * b + c) = 0.0;
+                *h.add(T * (2 * b + 1) + c) = 0.0;
+            }
         }
         for (p, quads) in quads.iter().enumerate() {
             store_quads(quads, q.add((b * NP + p) * 512).cast());
@@ -607,6 +639,14 @@ pub(crate) unsafe fn gemm_rows_at<M: QMat + ?Sized>(
         return;
     }
     let nb = n_in / QBLOCK;
+    // A shared activation buffer must include this matrix's offsets.
+    if lay.min32 {
+        assert!(if lay.sc16 {
+            xa.h.len() == 2 * xa.t * nb
+        } else {
+            xa.f.len() == xa.t * nb
+        });
+    }
     let (g0, ng) = (c0 / T, (c1 - c0).div_ceil(T));
     let nrg = (r1 - r0).div_ceil(R);
     let np = xa.np;
@@ -626,8 +666,11 @@ pub(crate) unsafe fn gemm_rows_at<M: QMat + ?Sized>(
                 for g in 0..ng {
                     let xq = xa.q.as_ptr().add(xa.qo + ((g0 + g) * n_in + k0) * T * np);
                     let xs = xa.s.as_ptr().add(((g0 + g) * nb + k0 / QBLOCK) * T * np);
-                    let xf = xa.f.as_ptr().add(((g0 + g) * nb + k0 / QBLOCK) * T);
-                    let xh = xa.h.as_ptr().add(((g0 + g) * nb + k0 / QBLOCK) * 2 * T);
+                    // An omitted buffer has no allocation. Only a kernel
+                    // that uses the corresponding offset dereferences it.
+                    let pos = ((g0 + g) * nb + k0 / QBLOCK) * T;
+                    let xf = xa.f.as_ptr().wrapping_add(pos);
+                    let xh = xa.h.as_ptr().wrapping_add(2 * pos);
                     let f = acc.as_mut_ptr().add((rg * ng + g) * R * T);
                     macro_rules! go {
                         ($K:literal, $NP:literal) => {
@@ -720,6 +763,8 @@ mod tests {
     use crate::ggml::{GgmlType, GgufMatrix, random_blocks};
     use crate::quant::quantize_act;
 
+    const ALL_SUMS: Sums = Sums { full: true, halves: true };
+
     fn input(t: usize, n_in: usize) -> Vec<f32> {
         (0..t * n_in)
             .map(|i| (((i * 7919) % 2001) as f32 / 1000.0 - 1.0) * if i % 61 == 0 { 9.0 } else { 1.0 })
@@ -791,7 +836,7 @@ mod tests {
             x[0] = 127.0;
             x[32..64].fill(0.0);
             let want = quantize_act(&x, t, n_in);
-            let got = I8Act::new(&x, t, n_in, 1);
+            let got = I8Act::new(&x, t, n_in, 1, ALL_SUMS);
             for c in 0..t {
                 for i in 0..n_in {
                     let (b, j, e) = (i / 32, (i % 32) / 4, i % 4);
@@ -801,6 +846,36 @@ mod tests {
                 for b in 0..n_in / 32 {
                     assert_eq!(got.s[((c / T) * (n_in / 32) + b) * T + c % T], want.scales[c * (n_in / 32) + b]);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn segmented_inputs_keep_only_requested_sums() {
+        use crate::kernels::I8Layout;
+        if !cpu_has_vnni512() {
+            return;
+        }
+        let x = input(31, 128);
+        let segs = [(0, 0), (1, 3), (4, 17), (22, 9)];
+        let sym = I8Layout { sc16: true, min32: false };
+        let full = I8Layout { sc16: false, min32: true };
+        let half = I8Layout { sc16: true, min32: true };
+        for np in 1..=MAX_PLANES {
+            let (want, base) = I8Act::segments(&x, 128, &segs, np, ALL_SUMS);
+            for (layouts, f, h) in [
+                ([sym, sym], false, false),
+                ([full, sym], true, false),
+                ([sym, half], false, true),
+                ([half, full], true, true),
+            ] {
+                let sums = Sums::for_layouts(layouts.into_iter());
+                let (a, offsets) = I8Act::segments(&x, 128, &segs, np, sums);
+                assert_eq!(offsets, base);
+                assert_eq!(&a.q[a.qo..], &want.q[want.qo..]);
+                assert_eq!(a.s, want.s);
+                assert_eq!(&a.f[..], if f { &want.f[..] } else { &[] });
+                assert_eq!(&a.h[..], if h { &want.h[..] } else { &[] });
             }
         }
     }
@@ -821,7 +896,7 @@ mod tests {
         let x = input(T, 32);
         for np in 1..=MAX_PLANES {
             for tokens in 1..=T {
-                let a = I8Act::new(&x[..tokens * 32], tokens, 32, np);
+                let a = I8Act::new(&x[..tokens * 32], tokens, 32, np, ALL_SUMS);
                 for c in 0..tokens {
                     let block = &x[c * 32..][..32];
                     let lo = &block[..16];
@@ -870,7 +945,7 @@ mod tests {
         }
         let nb = n_in / 32;
         for np in 1..=MAX_PLANES {
-            let got = I8Act::new(&x, t, n_in, np);
+            let got = I8Act::new(&x, t, n_in, np, ALL_SUMS);
             assert_eq!(
                 (got.q.len() - got.qo, got.s.len(), got.f.len()),
                 (32 * n_in * np, 32 * nb * np, 32 * nb)
@@ -958,7 +1033,7 @@ mod tests {
             })
             .collect();
         for (np, want, tol) in [(1, &dec, 2e-5), (2, &exact, 1e-4), (3, &exact, 3e-6)] {
-            let ga = I8Act::new(&x, t, n_in, np);
+            let ga = I8Act::new(&x, t, n_in, np, Sums::for_layouts(m.i8_layout().into_iter()));
             let mut got = vec![f32::NAN; t * n_out];
             // Rows 0..8 for tokens 0..16 then 16..37, the other rows in one call.
             unsafe {
