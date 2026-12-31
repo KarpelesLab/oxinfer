@@ -56,6 +56,7 @@ pub mod keys;
 #[cfg(test)]
 mod keys_tests;
 mod learn;
+mod mcp;
 mod media;
 mod metrics;
 mod openai;
@@ -929,6 +930,10 @@ pub struct ApiRequest {
     /// connection's address is the proxy's, not the client's. It only ever narrows what the
     /// request may do (`Api::local`); no address is read from those headers.
     pub proxied: bool,
+    /// Streamable HTTP metadata (MCP-Protocol-Version, Mcp-Method and Mcp-Name).
+    pub mcp_version: Option<String>,
+    pub mcp_method: Option<String>,
+    pub mcp_name: Option<String>,
     pub body: Vec<u8>,
 }
 
@@ -960,6 +965,9 @@ impl ApiRequest {
             hops: 0,
             conversation_time: None,
             proxied: false,
+            mcp_version: None,
+            mcp_method: None,
+            mcp_name: None,
             body,
         }
     }
@@ -1601,6 +1609,9 @@ impl Api {
                 ),
             )
             .code("request_too_large"));
+        }
+        if path == "/v1/mcp" {
+            return mcp::route(self, req, access);
         }
         if path == "/v1/metrics" {
             if access != keys::Access::Admin || !self.admin_for(req) {

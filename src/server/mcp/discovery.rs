@@ -1,0 +1,526 @@
+//! Read-only discovery. Keep the IDs a caller may use separate from the curated catalog.
+//! Build tool descriptions without inspecting hardware, reading the cache or polling peers.
+
+use super::super::{ModelSpec, registry, web};
+use super::{Context, failure, success, tool};
+use crate::advisor;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+pub(super) fn tools(ctx: &Context<'_>) -> Vec<Value> {
+    let page = json!({
+        "model":{"type":"string","description":"Exact model ID."},
+        "query":{"type":"string","description":"Case-insensitive substring of the ID, kind, capability or catalog description."},
+        "kind":{"type":"string","description":"Model kind, e.g. chat, image, embedding, video."},
+        "offset":{"type":"integer","minimum":0,"default":0},
+        "limit":{"type":"integer","minimum":1,"maximum":50,"default":10}
+    });
+    let flag = json!({"type":"boolean"});
+    let cached = json!({"type":"boolean","description":"Files detected on this node, including the requested GGUF quant. Completeness is checked at load time."});
+    let mut models = page.clone();
+    models["loaded"] = flag.clone();
+    if ctx.admin || ctx.user {
+        models["cached"] = cached.clone();
+        models["downloaded"] = json!({"type":"boolean","description":"Present here or reported available on a peer or cluster member."});
+        models["usable"] = json!({"type":"boolean","description":"Listed or routable on demand. A listed model may need a download."});
+    }
+    let mut out = vec![
+        tool(
+            "oxinfer_models",
+            "Find model IDs for inference and see which are loaded. When authorized, includes cluster members and cache-only entries. Check usable for routing.",
+            models,
+            &[],
+            true,
+        ),
+        tool(
+            "oxinfer_system",
+            "Show caller permissions and server capabilities. Administrators also see RAM, GPUs, cache disk space and cluster resources in bytes.",
+            json!({}),
+            &[],
+            true,
+        ),
+    ];
+    if !ctx.user {
+        let mut catalog = page;
+        catalog["capability"] = json!({"enum":advisor::Cap::ALL.map(advisor::Cap::as_str)});
+        catalog["max_download_gb"] = json!({"type":"number","minimum":0});
+        if ctx.admin {
+            catalog["cached"] = cached;
+            catalog["runs_on"] = json!({"enum":["gpu","cpu","memory","streamed","over-budget","catalog-only"]});
+            catalog["fits"] =
+                json!({"type":"boolean","description":"At least one variant fits in memory on this machine, per the advisor."});
+        }
+        out.push(tool(
+            "oxinfer_catalog",
+            "Browse all curated models, including ones unavailable here. Administrators see local cache status, storage and estimated execution options per variant. Check oxinfer_models for actual inference IDs.",
+            catalog, &[], true,
+        ));
+    }
+    out
+}
+
+pub(super) fn call(ctx: &Context<'_>, name: &str, args: &Value) -> Option<Value> {
+    let result = match name {
+        "oxinfer_models" => models(ctx, args),
+        "oxinfer_system" => system(ctx),
+        "oxinfer_catalog" if !ctx.user => catalog(ctx, args),
+        _ => return None,
+    };
+    Some(match result {
+        Ok(data) => success(data),
+        Err(message) => failure(message),
+    })
+}
+
+type Result = std::result::Result<Value, &'static str>;
+
+fn get(ctx: &Context<'_>, path: &str) -> Result {
+    let response = ctx.request("GET", path, &Value::Null);
+    if response.status != 200 {
+        return Err("Unable to read the model list with these credentials.");
+    }
+    serde_json::from_slice(&response.body).map_err(|_| "Invalid model list.")
+}
+
+fn array<'a>(v: &'a Value, key: &str) -> &'a [Value] {
+    v[key].as_array().map_or(&[], Vec::as_slice)
+}
+
+fn matches(args: &Value, key: &str, actual: &Value) -> bool {
+    args.get(key).is_none_or(|v| v == actual)
+}
+
+// Apply filters before paging. Both the offset and the page end may exceed the length.
+fn page(args: &Value, rows: impl Iterator<Item = Value>) -> Result {
+    let offset = args
+        .get("offset")
+        .map_or(Some(0), Value::as_u64)
+        .ok_or("offset must be a nonnegative integer")?;
+    let limit = args
+        .get("limit")
+        .map_or(Some(10), Value::as_u64)
+        .filter(|v| (1..=50).contains(v))
+        .ok_or("limit must be between 1 and 50")?;
+    let query = args["query"].as_str().unwrap_or("").trim().to_lowercase();
+    let mut models = Vec::new();
+    let mut total = 0u64;
+    for row in rows {
+        let id = row.get("id").unwrap_or(&row["model"]);
+        if !matches(args, "model", id)
+            || !(matches(args, "kind", &row["kind"]) || row.get("server_kind").is_some_and(|k| matches(args, "kind", k)))
+        {
+            continue;
+        }
+        if !query.is_empty()
+            && !["id", "model", "family_name", "kind", "server_kind", "packaging", "note"]
+                .iter()
+                .any(|k| row[*k].as_str().is_some_and(|s| s.to_lowercase().contains(&query)))
+            && !array(&row, "capabilities")
+                .iter()
+                .any(|v| v.as_str().is_some_and(|s| s.to_lowercase().contains(&query)))
+        {
+            continue;
+        }
+        if total >= offset && (models.len() as u64) < limit {
+            models.push(row);
+        }
+        total += 1;
+    }
+    let end = offset.saturating_add(limit);
+    Ok(json!({"models":models,"total":total,"offset":offset,"next_offset":(end < total).then_some(end)}))
+}
+
+// Only the two authenticated lists determine which IDs a key may see. In particular, never
+// infer rights from an ID in the catalog, or pass through profiles, load options or job data.
+fn visible(id: &str, admin: bool) -> bool {
+    if id.contains("://") || id.contains(['=', '?', '#']) || id.chars().any(char::is_control) {
+        return false;
+    }
+    if admin {
+        return true;
+    }
+    if id.contains('/') {
+        return registry::auto_name(id);
+    }
+    !id.is_empty() && !id.starts_with(['.', '~']) && !id.contains(['\\', ':', '@']) && !std::path::Path::new(id).exists()
+}
+
+fn cluster(ctx: &Context<'_>) -> Result {
+    if ctx.admin || ctx.user {
+        get(ctx, "/v1/cluster/models")
+    } else {
+        Ok(Value::Null)
+    }
+}
+
+fn members(list: &Value, admin: bool) -> Value {
+    let rows: Vec<_> = array(list, "members")
+        .iter()
+        .map(|m| {
+            let mut row = json!({"id":m["id"],"name":m["name"],"self":m["self"],"state":m["state"]});
+            if admin {
+                for key in [
+                    "version",
+                    "backend",
+                    "device",
+                    "budget",
+                    "free",
+                    "disk_free",
+                    "disk_total",
+                    "auto_models",
+                ] {
+                    row[key] = m[key].clone();
+                }
+            }
+            row
+        })
+        .collect();
+    json!({"enabled":list["enabled"],"self":list["self"],"members":rows})
+}
+
+fn inventory(served: &Value, cluster: &Value, admin: bool) -> BTreeMap<String, Value> {
+    let mut rows = BTreeMap::new();
+    for m in array(served, "data") {
+        let Some(id) = m["id"].as_str().filter(|id| visible(id, admin)) else {
+            continue;
+        };
+        let mut row = json!({"id":id,"kind":m["kind"],"listed":true,"usable":true,"loaded":m["loaded"]==true});
+        for field in ["world_mode", "capabilities", "modalities"] {
+            if !m[field].is_null() {
+                row[field] = m[field].clone();
+            }
+        }
+        rows.insert(id.to_owned(), row);
+    }
+    for m in array(cluster, "models") {
+        let Some(id) = m["id"].as_str().filter(|id| visible(id, admin)) else {
+            continue;
+        };
+        let row = rows
+            .entry(id.to_owned())
+            .or_insert_with(|| json!({"id":id,"listed":m["listed"],"usable":m["usable"]}));
+        for field in ["kind", "world_mode", "state", "audio_out"] {
+            if !m[field].is_null() {
+                row[field] = m[field].clone();
+            }
+        }
+        row["loaded"] = json!(row["loaded"] == true || !array(m, "loaded").is_empty());
+        for (field, key) in [("loaded", "loaded_on"), ("loading", "loading_on"), ("disk", "cached_on")] {
+            row[key] = json!(array(m, field).iter().filter_map(|n| n["id"].as_str()).collect::<Vec<_>>());
+        }
+        row["cached"] = json!(array(m, "disk").iter().any(|n| n["self"] == true));
+        row["downloaded"] = json!(!array(m, "disk").is_empty());
+    }
+    rows
+}
+
+fn models(ctx: &Context<'_>, args: &Value) -> Result {
+    let served = get(ctx, "/v1/models")?;
+    let mut cluster = cluster(ctx)?;
+    let local: BTreeMap<_, _> = if cluster.is_null() {
+        BTreeMap::new()
+    } else {
+        ctx.api.models.status().into_iter().map(|s| (s.spec.id.clone(), s)).collect()
+    };
+    // A member advertises the first file of a split GGUF. For a local copy check
+    // the resolver too, since the other parts might still be downloading.
+    if let Some(models) = cluster.get_mut("models").and_then(Value::as_array_mut) {
+        models.retain_mut(|m| {
+            let Some(id) = m["id"].as_str() else { return false };
+            let source = local.get(id).map_or(id, |s| s.spec.source.as_str());
+            if !source.contains(':')
+                || !array(m, "disk").iter().any(|n| n["self"] == true)
+                || !registry::auto_name(source)
+                || cached_quant(ctx, source)
+            {
+                return true;
+            }
+            m["disk"].as_array_mut().unwrap().retain(|n| n["self"] != true);
+            if m["state"] == "disk_here" {
+                let elsewhere = !array(m, "disk").is_empty();
+                if !elsewhere && m["listed"] != true {
+                    return false;
+                }
+                m["state"] = json!(if elsewhere { "disk" } else { "listed" });
+            }
+            true
+        });
+    }
+    let mut rows = inventory(&served, &cluster, ctx.admin);
+    if !cluster.is_null() {
+        // A configured peer may serve models without being a cluster member.
+        for (id, row) in &mut rows {
+            if ctx.admin
+                && let Some(s) = local.get(id)
+            {
+                // Only report observed capabilities. A model's architecture alone says
+                // nothing about whether, for example, its vision projector was loaded.
+                row["local"] = json!({
+                    "loaded":s.loaded,"busy":s.busy,"memory":s.bytes,"vram":s.vram,
+                    "device":s.details.as_ref().and_then(|d|d.device.as_deref()).map(crate::gpu::device_now),
+                    "capabilities":s.caps.map(|c|json!({"vision":c.vision,"thinking":c.thinking,"tools":c.tools,"context":c.context}))
+                });
+            }
+            if row["cached"].is_null() {
+                row["cached"] = json!(false);
+            }
+            row["downloaded"] = json!(row["downloaded"] == true || ctx.api.peers.has_downloaded(id));
+        }
+    }
+    let mut data = page(
+        args,
+        rows.into_values().filter(|row| {
+            ["loaded", "downloaded", "cached", "usable"]
+                .iter()
+                .all(|k| matches(args, k, &row[*k]))
+        }),
+    )?;
+    if !cluster.is_null() {
+        data["cluster"] = members(&cluster, ctx.admin);
+    }
+    Ok(data)
+}
+
+// The web UI is optional. Its catalog uses the same cache and advisor regardless of whether
+// the listener serves the UI. A temporary state neither starts the UI nor runs its updater.
+fn with_platform(ctx: &Context<'_>, f: impl FnOnce(&web::WebState) -> Value) -> Value {
+    match &ctx.api.web {
+        Some(w) => f(w),
+        None => f(&web::WebState::new(&ctx.api.opts)),
+    }
+}
+
+fn system(ctx: &Context<'_>) -> Result {
+    let role = if ctx.admin {
+        "admin"
+    } else if ctx.user {
+        "user"
+    } else {
+        "anonymous"
+    };
+    let mut data = json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "role":role,
+        "admin":ctx.admin,
+        "catalog":!ctx.user,
+        "downloaded_only":ctx.user,
+        "inference":"Use IDs from oxinfer_models. The kind determines which inference tool to call."
+    });
+    if ctx.admin || ctx.user {
+        data["cluster"] = members(&cluster(ctx)?, ctx.admin);
+    }
+    if ctx.admin {
+        data["auto_models"] = json!(ctx.api.may_admit(ctx.req));
+        data["build"] = json!({"hub":cfg!(feature="hf"),"gpu":cfg!(feature="gpu"),"media":cfg!(feature="media")});
+        data["machine"] = with_platform(ctx, |w| {
+            let platform = w.platform();
+            let disk = crate::model_cache::disk_space(ctx.api.models.cache_dir());
+            let accelerators = advisor::accelerators(platform, crate::platform::DevicePref::Auto);
+            json!({
+                "platform":platform.summary(),
+                "cores":platform.cpu.cores,
+                "memory":platform.cpu.memory_bytes,
+                "memory_available":crate::platform::available_memory(),
+                "memory_budget":ctx.api.models.budget(),
+                "disk_free":disk.map(|d|d.0),
+                "disk_total":disk.map(|d|d.1),
+                "accelerators":accelerators.iter().map(|a|{
+                    let mut v = a.to_json();
+                    // Backend error strings may contain filesystem paths.
+                    v.as_object_mut().unwrap().remove("status");
+                    v
+                }).collect::<Vec<_>>(),
+            })
+        });
+    }
+    Ok(data)
+}
+
+// For an open, unprivileged listener the curated descriptions are public, but nothing
+// (including filter counts) should indicate which models are cached or fit this machine.
+fn public_catalog() -> Vec<Value> {
+    advisor::CATALOG
+        .iter()
+        .map(|m| {
+            json!({
+                "model":m.repo,"family_name":advisor::family_name(m),"kind":m.kind.as_str(),
+                "packaging":advisor::packaging(m),"params_b":m.params_b,"moe":m.moe,
+                "capabilities":m.caps.iter().map(|c|c.as_str()).collect::<Vec<_>>(),
+                "note":m.note,"download_gb":m.download_gb
+            })
+        })
+        .collect()
+}
+
+fn fits(variant: &Value) -> bool {
+    matches!(variant["runs_on"].as_str(), Some("gpu" | "cpu" | "memory"))
+}
+
+// Use the load's own resolver for a named GGUF, including multi-part models
+// and compound file suffixes such as Q4_K_M-balanced.
+fn cached_quant(ctx: &Context<'_>, source: &str) -> bool {
+    ModelSpec::new(source).is_ok_and(|s| ctx.api.models.downloaded(&s))
+}
+
+// The advisor's on_disk means the repository directory exists. Use the file-level
+// cache status instead, and recompute disk shortage accordingly.
+// cache_bytes likewise covers the entire repository, not just the selected GGUF.
+fn normalize(model: &mut Value, free: Option<f64>) {
+    let cached = model["cached"] == true;
+    let short = free
+        .zip(model["download_gb"].as_f64())
+        .and_then(|(free, size)| (!cached && size > free).then_some(size - free));
+    if let Some(row) = model.as_object_mut() {
+        row.remove("on_disk");
+        if let Some(bytes) = row.remove("cache_bytes") {
+            row.insert("repository_bytes".into(), bytes);
+        }
+    }
+    model["disk_short_gb"] = json!(short);
+    model["fits"] = json!(array(model, "variants").iter().any(fits));
+}
+
+fn catalog(ctx: &Context<'_>, args: &Value) -> Result {
+    let mut info = json!({"scope":"Curated catalog. A listing does not imply the model is downloaded, configured or running."});
+    let rows = if ctx.admin {
+        let mut catalog = with_platform(ctx, |w| web::catalog(ctx.api, w));
+        let free = catalog["hardware"]["disk_free_gb"].as_f64();
+        info["disk_free_gb"] = json!(free);
+        info["memory_budget_gb"] = catalog["hardware"]["memory_budget_gb"].take();
+        info["calibrated"] = catalog["calibrated"].take();
+        let mut rows = catalog["models"].as_array_mut().map(std::mem::take).unwrap_or_default();
+        for model in &mut rows {
+            if let Some(source) = model["model"].as_str().filter(|s| s.contains(':')) {
+                model["cached"] = json!(cached_quant(ctx, source));
+            }
+            normalize(model, free);
+        }
+        rows
+    } else {
+        public_catalog()
+    };
+    let mut data = page(
+        args,
+        rows.into_iter().filter(|row| {
+            matches(args, "cached", &row["cached"])
+                && args.get("capability").is_none_or(|cap| array(row, "capabilities").contains(cap))
+                && args["max_download_gb"]
+                    .as_f64()
+                    .is_none_or(|max| row["download_gb"].as_f64().is_some_and(|n| n <= max))
+                && args
+                    .get("runs_on")
+                    .is_none_or(|runs| array(row, "variants").iter().any(|v| v["runs_on"] == *runs))
+                && matches(args, "fits", &row["fits"])
+        }),
+    )?;
+    data["catalog"] = info;
+    Ok(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::{Api, ApiRequest, ServerOptions};
+
+    #[test]
+    fn model_and_member_projection_drops_management_fields_and_paths() {
+        let served = json!({"data":[
+            {"id":"public-id","kind":"chat","profiles":["secret"],"options":["system=secret"],"capabilities":["completion"]},
+            {"id":"/home/secret/model"},
+            {"id":r"C:\secret\model"},
+            {"id":"user@secret"},
+            {"id":"../secret"},
+        ]});
+        let cluster = json!({
+            "members":[{"id":"one","name":"front","self":true,"state":"up","disk_free":456,"device":"secret"}],
+            "models":[
+                {"id":"public-id","state":"loaded","loaded":[{"id":"other"}],"disk":[{"id":"other"}],
+                "source":"secret","options":["system=secret"],"size":123,"members":[{"load":"secret"}]},
+                {"id":"/var/secret","listed":false},
+                {"id":"org/name:Q4_K_M","listed":false,"usable":true,"disk":[{"id":"one","self":true}]}],
+            "downloads":[{"url":"secret"}]
+        });
+        let rows = inventory(&served, &cluster, false);
+        assert_eq!(rows.len(), 2);
+        let listed = &rows["public-id"];
+        assert_eq!(listed["loaded"], true);
+        assert_eq!(listed["downloaded"], true);
+        assert_eq!(listed["cached"], false);
+        assert_eq!(listed["capabilities"], json!(["completion"]));
+        assert!(listed.get("size").is_none());
+        let cache = &rows["org/name:Q4_K_M"];
+        assert_eq!(cache["listed"], false);
+        assert_eq!(cache["cached"], true);
+        let public = members(&cluster, false);
+        assert!(public["members"][0].get("disk_free").is_none());
+        assert!(!json!([public, rows]).to_string().contains("secret"));
+        assert_eq!(members(&cluster, true)["members"][0]["disk_free"], 456);
+        let admin = inventory(&served, &cluster, true);
+        assert!(!admin["public-id"].to_string().contains("secret"));
+    }
+
+    #[test]
+    fn paging_follows_filters_and_handles_extreme_offsets() {
+        let rows = [
+            json!({"id":"A","kind":"chat"}),
+            json!({"id":"B","kind":"image","note":"Example"}),
+            json!({"id":"C","kind":"image","capabilities":["example"]}),
+        ];
+        let query = json!({"query":"EXAMPLE","kind":"image","limit":1});
+        let first = page(&query, rows.clone().into_iter()).unwrap();
+        assert_eq!(first["total"], 2);
+        assert_eq!(first["models"][0]["id"], "B");
+        assert_eq!(first["next_offset"], 1);
+        let mut args = query;
+        args["offset"] = first["next_offset"].clone();
+        let last = page(&args, rows.clone().into_iter()).unwrap();
+        assert_eq!(last["models"][0]["id"], "C");
+        assert!(last["next_offset"].is_null());
+        args["offset"] = json!(u64::MAX);
+        assert_eq!(page(&args, rows.into_iter()).unwrap()["models"], json!([]));
+        assert!(page(&json!({"limit":0}), std::iter::empty()).is_err());
+    }
+
+    #[test]
+    fn catalog_with_ui_off_checks_the_named_gguf_and_separates_the_roles() {
+        let dir = crate::testdir::TestDir::new("mcp-catalog-gguf");
+        let models = dir.join("bartowski--Llama-3.2-1B-Instruct-GGUF");
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::write(models.join("name-Q4_K_M.gguf"), b"gguf").unwrap();
+        std::fs::write(models.join("name-Q8_0-00001-of-00002.gguf"), b"gguf").unwrap();
+        let api = Api::new(ServerOptions {
+            web: false,
+            cache_dir: Some(dir.path().to_owned()),
+            log: false,
+            ..ServerOptions::default()
+        })
+        .unwrap();
+        let req = ApiRequest::new("POST", "/mcp", Some("application/json"), vec![]);
+        let mut ctx = Context {
+            api: &api,
+            req: &req,
+            admin: true,
+            user: false,
+        };
+        let args = json!({"query":"bartowski/Llama-3.2-1B-Instruct-GGUF:"});
+        let result = catalog(&ctx, &args).unwrap();
+        let find = |id: &str| {
+            array(&result, "models")
+                .iter()
+                .find(|row| row["model"].as_str().unwrap().ends_with(id))
+                .unwrap()
+        };
+        assert_eq!(find(":Q4_K_M")["cached"], true);
+        assert_eq!(find(":Q8_0")["cached"], false);
+        assert!(find(":Q8_0").get("on_disk").is_none());
+        assert!(find(":Q4_K_M")["variants"][0]["runs_on"].is_string());
+        assert!(!result.to_string().contains("mcp-catalog-gguf"));
+        ctx.admin = false;
+        let result = catalog(&ctx, &args).unwrap();
+        assert!(result["models"][0].get("cached").is_none());
+        assert!(result["catalog"].get("disk_free_gb").is_none());
+        ctx.user = true;
+        assert!(call(&ctx, "oxinfer_catalog", &args).is_none());
+        assert!(!tools(&ctx).iter().any(|t| t["name"] == "oxinfer_catalog"));
+    }
+}

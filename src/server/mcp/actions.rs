@@ -1,0 +1,658 @@
+//! Inference tools. All execution goes back through the authenticated API.
+//! Only the two upload-only endpoints need a multipart adapter.
+use super::super::ApiResponse;
+use super::{Context, failure, success, tool};
+use serde_json::{Value, json};
+use std::fmt::Write as _;
+
+pub(super) fn tools(_ctx: &Context<'_>) -> Vec<Value> {
+    let text = json!({"type":"string"});
+    let number = json!({"type":"number"});
+    let int = json!({"type":"integer"});
+    let flag = json!({"type":"boolean"});
+    let messages = json!({"type":"array","items":{"type":"object"},"minItems":1,
+        "description":"Conversation turns, e.g. [{\"role\":\"user\",\"content\":\"Hello\"}]. For vision use text and image_url content parts with data:image/png;base64,… URLs."});
+    let functions = json!({"type":"array","items":{"type":"object"},"description":"Native tool definitions. The caller executes any returned calls and supplies their results on the next turn."});
+    let inputs = json!({"type":["string","array"],"description":"Text or a list of native input items."});
+    let file = json!({"type":"string","description":"Base64 file contents or a data:MIME;base64,… URL."});
+    let files = json!({"oneOf":[file,{"type":"array","items":file,"minItems":1}]});
+    let refs = json!({"type":"array","items":{"type":"string"},"description":"Media references in order. Prefer inline data: URLs."});
+    let mut out = Vec::new();
+    let mut inference = |name: &str, desc: &str, mut props: Value, required: &[&str]| {
+        props["model"] = json!({"type":"string","minLength":1,"description":"Served model ID."});
+        props["params"] = json!({"type":"object","description":"Additional native API body fields. Omit streaming options. Do not repeat fields supplied above."});
+        let mut keys = vec!["model"];
+        keys.extend_from_slice(required);
+        out.push(tool(&format!("oxinfer_{name}"), desc, props, &keys, false));
+    };
+    inference(
+        "chat",
+        "Generate a chat reply. Supply prompt for one turn or OpenAI messages for history, vision and tool results. Use response_format for structured output.",
+        json!({"prompt":text,"system":text,"messages":messages,"tools":functions,"tool_choice":{"type":["string","object"]},
+            "response_format":{"type":"object","examples":[{"type":"json_object"},{"type":"json_schema","json_schema":{"name":"answer","schema":{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]}}}]},
+            "temperature":number,"max_tokens":int,"seed":int}),
+        &[],
+    );
+    inference(
+        "complete",
+        "Continue a raw prompt or token IDs. Supply suffix for fill-in-the-middle on a compatible model.",
+        json!({"prompt":{"type":["string","array"]},"suffix":text,"max_tokens":int,"temperature":number,"seed":int,"echo":flag}),
+        &["prompt"],
+    );
+    inference(
+        "responses",
+        "Create an OpenAI Response from text or input items. Use text.format for structured output, store for later retrieval and previous_response_id to continue.",
+        json!({"input":inputs,"instructions":text,"tools":functions,"text":{"type":"object","examples":[{"format":{"type":"json_object"}}]},"previous_response_id":text,"store":flag,
+            "max_output_tokens":int,"temperature":number}),
+        &["input"],
+    );
+    inference(
+        "messages",
+        "Generate an Anthropic Messages reply. Use native image, tool_use and tool_result content blocks.",
+        json!({"messages":{"type":"array","items":{"type":"object"}},"system":{"type":["string","array"]},"max_tokens":int,"tools":functions,"temperature":number}),
+        &["messages"],
+    );
+    inference(
+        "count_tokens",
+        "Count tokens before generation. Supply messages for Anthropic Messages or input for OpenAI Responses, with matching native options.",
+        json!({"messages":{"type":"array","items":{"type":"object"}},"input":inputs,"system":{"type":["string","array"]},"instructions":text,"tools":functions}),
+        &[],
+    );
+    inference(
+        "tokenize",
+        "Encode a raw prompt or messages rendered with the model's chat template. Set return_token_strs for token pieces.",
+        json!({"prompt":text,"messages":messages,"suffix":text,"return_token_strs":flag,"add_special_tokens":flag,"parse_special":flag}),
+        &[],
+    );
+    inference(
+        "detokenize",
+        "Decode model token IDs to text.",
+        json!({"tokens":{"type":"array","items":{"type":"integer","minimum":0}},"skip_special_tokens":flag}),
+        &["tokens"],
+    );
+    inference(
+        "embeddings",
+        "Embed text, token IDs, batches or GigaAM input_audio parts. Returns vectors in input order.",
+        json!({"input":{"type":["string","array","object"]},"dimensions":int,"encoding_format":{"enum":["float","base64"]},"prompt_name":text}),
+        &["input"],
+    );
+    inference(
+        "rerank",
+        "Rank documents by relevance to a query. Returns scores and original indices.",
+        json!({"query":text,"documents":{"type":"array","minItems":1,"maxItems":128,"items":{"type":["string","object"]}},
+               "instruction":text,"top_n":int,"max_length":int,"return_documents":flag}),
+        &["query", "documents"],
+    );
+    inference(
+        "systemone",
+        "Answer Clef-2 typed questions about a state. Key questions by ID and supply optional image or video data URLs.",
+        json!({"state":{"description":"Text or JSON record."},"questions":{"type":"object"},"images":refs,"videos":refs}),
+        &["state", "questions"],
+    );
+    inference(
+        "perturbations",
+        "Run a native CellGemma prediction request. Supply the checkpoint's decoder and a perturbation description or native fields in params.",
+        json!({"decoder":text,"perturbation":text,"control":{},"seed":int}),
+        &["decoder"],
+    );
+
+    let mut image = json!({"prompt":text,"negative_prompt":text,"size":{"type":"string","description":"WIDTHxHEIGHT, e.g. 1024x512 for a panorama."},
+        "steps":{"type":"integer","minimum":1},"seed":int,"guidance":number,"n":{"type":"integer","minimum":1,"maximum":10}});
+    inference(
+        "generate_image",
+        "Generate one or more PNG images from text. Choose the configured panorama model for a 2:1 HunyuanWorld scene.",
+        image.clone(),
+        &["prompt"],
+    );
+    image["image"] = files.clone();
+    image["mask"] = file.clone();
+    image["strength"] = number.clone();
+    inference(
+        "edit_image",
+        "Edit one or more inline images and return PNGs. For panorama inpainting provide a matching mask, white where repainting is desired.",
+        image,
+        &["image", "prompt"],
+    );
+    let audio = json!({"file":files,"language":text,"prompt":text,"response_format":{"enum":["json","text","verbose_json","srt","vtt"]},
+        "timestamp_granularities":{"type":"array","items":{"enum":["word","segment"]}}});
+    inference(
+        "transcribe",
+        "Transcribe inline audio. For timestamps choose verbose_json. Send several files with json or verbose_json to batch.",
+        audio.clone(),
+        &["file"],
+    );
+    inference(
+        "translate",
+        "Translate speech into English with a compatible transcription model. Accepts one or more inline audio files.",
+        audio,
+        &["file"],
+    );
+    inference(
+        "speech",
+        "Synthesize text or a list of utterances as WAV audio. Use oxinfer_voices for available voices.",
+        json!({"input":{"type":["string","array"]},"voice":{"type":["string","array"]},"seed":int,"temperature":number}),
+        &["input"],
+    );
+    inference(
+        "isolate_audio",
+        "Extract the voice or background from inline audio. Request json for both tracks and timing information.",
+        json!({"file":file,"output":{"enum":["voice","background"]},"output_sample_rate":int,"response_format":{"enum":["wav","wav16","json","pcm"]}}),
+        &["file"],
+    );
+    inference(
+        "depth",
+        "Estimate metric depth from an inline image or video. Use png or png16 for images, mp4 for video preview, json for measurements, or f32 for raw values.",
+        json!({"file":file,"kind":{"enum":["image","video"],"default":"image"},"response_format":{"enum":["png","png16","json","mp4","f32"]},"focal_px":number,"include_depth":flag}),
+        &["file"],
+    );
+    inference(
+        "ocr",
+        "Read text from an inline image. JSON includes boxes and confidence. Markdown requires LayoutNet.",
+        json!({"file":file,"response_format":{"enum":["json","text","markdown"]},"dpi":int}),
+        &["file"],
+    );
+    inference(
+        "generate_video",
+        "Start a video job. Optionally supply first and last frames or a list of references as data URLs. Poll oxinfer_video_jobs with the returned id.",
+        json!({"prompt":text,"seconds":{"type":"number","minimum":0.1,"maximum":60},"frames":{"type":"integer","minimum":1,"maximum":1441},
+            "size":{"type":"string","description":"WIDTHxHEIGHT in multiples of 32, e.g. 1024x576."},
+            "steps":{"type":"integer","minimum":2,"maximum":200},"seed":int,"first_frame":text,"last_frame":text,"references":refs,
+            "response_format":{"enum":["mp4","webm","avi"]}}),
+        &["prompt"],
+    );
+    out.push(tool(
+        "oxinfer_voices",
+        "List voices for a served speech model.",
+        json!({"model":text}),
+        &["model"],
+        true,
+    ));
+    let mut page = json!({"order":{"enum":["asc","desc"]},"after":text,"limit":{"type":"integer","minimum":1,"maximum":100}});
+    let video_id = json!({"type":"string","pattern":"^video_[a-zA-Z0-9_-]+$"});
+    let response_id = json!({"type":"string","pattern":"^resp_[a-zA-Z0-9_-]+$"});
+    page["id"] = video_id.clone();
+    page["action"] = json!({"enum":["list","get","content"]});
+    page["variant"] = json!({"enum":["video","audio","thumbnail"]});
+    out.push(tool(
+        "oxinfer_video_jobs",
+        "List jobs, get a job by id, or fetch completed content by id and variant. Video is an embedded binary resource.",
+        page.clone(),
+        &["action"],
+        true,
+    ));
+    page.as_object_mut().unwrap().remove("variant");
+    page["action"] = json!({"enum":["get","input_items"],"default":"get"});
+    page["id"] = response_id.clone();
+    out.push(tool(
+        "oxinfer_stored_response",
+        "Read a stored OpenAI Response or page through its input_items using the same credentials.",
+        page,
+        &["id"],
+        true,
+    ));
+    for (name, desc, id) in [
+        ("oxinfer_cancel_video", "Stop a running video job.", &video_id),
+        (
+            "oxinfer_delete_video",
+            "Cancel and permanently remove a video job and its content.",
+            &video_id,
+        ),
+        (
+            "oxinfer_delete_response",
+            "Permanently delete a stored OpenAI Response.",
+            &response_id,
+        ),
+    ] {
+        out.push(tool(name, desc, json!({"id":id}), &["id"], false));
+    }
+    out
+}
+
+// Only these relative routes can be called. Options are request body fields,
+// never HTTP headers, paths or query fragments.
+fn inference_path(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "chat" => "/v1/chat/completions",
+        "complete" => "/v1/completions",
+        "responses" => "/v1/responses",
+        "messages" => "/v1/messages",
+        "count_tokens" => "/v1/messages/count_tokens",
+        "tokenize" => "/v1/tokenize",
+        "detokenize" => "/v1/detokenize",
+        "embeddings" => "/v1/embeddings",
+        "rerank" => "/v1/rerank",
+        "systemone" => "/v1/systemone",
+        "perturbations" => "/v1/perturbations",
+        "generate_image" => "/v1/images/generations",
+        "edit_image" => "/v1/images/edits",
+        "transcribe" => "/v1/audio/transcriptions",
+        "translate" => "/v1/audio/translations",
+        "speech" => "/v1/audio/speech",
+        "isolate_audio" => "/v1/audio/isolations",
+        "depth" => "/v1/images/depth",
+        "ocr" => "/v1/ocr",
+        "generate_video" => "/v1/videos",
+        _ => return None,
+    })
+}
+
+fn body(name: &str, args: &Value) -> Result<Value, String> {
+    let mut fields = args.as_object().ok_or("expected an object")?.clone();
+    if let Some(params) = fields.remove("params") {
+        let Value::Object(extra) = params else {
+            return Err("params must be an object".into());
+        };
+        for (k, v) in extra {
+            if fields.contains_key(&k) {
+                return Err(format!("field {k} also supplied in params"));
+            }
+            fields.insert(k, v);
+        }
+    }
+    for k in ["headers", "authorization", "path", "method"] {
+        if fields.contains_key(k) {
+            return Err(format!("{k} is not an inference parameter"));
+        }
+    }
+    if fields.get("stream").is_some_and(|v| v != false) || fields.contains_key("stream_format") {
+        return Err("MCP tools return complete results. Omit stream and stream_format.".into());
+    }
+    if fields.get("model").and_then(Value::as_str).is_none_or(str::is_empty) {
+        return Err("model is required".into());
+    }
+    if name == "chat" {
+        if let Some(prompt) = fields.remove("prompt") {
+            if !prompt.is_string() || fields.contains_key("messages") {
+                return Err("supply exactly one of a text prompt or messages".into());
+            }
+            fields.insert("messages".into(), json!([{"role":"user","content":prompt}]));
+        }
+        let system = fields.remove("system");
+        let messages = fields
+            .get_mut("messages")
+            .and_then(Value::as_array_mut)
+            .filter(|m| !m.is_empty())
+            .ok_or("supply prompt or a nonempty messages array")?;
+        if let Some(system) = system {
+            messages.insert(0, json!({"role":"system","content":system}));
+        }
+    }
+    if name == "count_tokens" && fields.contains_key("input") == fields.contains_key("messages") {
+        return Err("supply either input or messages".into());
+    }
+    // The native speech endpoint streams raw PCM. WAV is a complete response.
+    if name == "speech" && fields.get("response_format").is_some_and(|v| v != "wav") {
+        return Err("speech output must be wav".into());
+    }
+    Ok(Value::Object(fields))
+}
+
+fn inference(ctx: &Context<'_>, name: &str, mut path: &str, args: &Value) -> Result<Value, String> {
+    let mut data = body(name, args)?;
+    if name == "count_tokens" && data.get("input").is_some() {
+        path = "/v1/responses/input_tokens";
+    }
+    if name == "depth" {
+        match data.as_object_mut().unwrap().remove("kind") {
+            None => {}
+            Some(s) if s == "video" => path = "/v1/videos/depth",
+            Some(s) if s == "image" => {}
+            _ => return Err("depth kind must be image or video".into()),
+        }
+    }
+    let res = if matches!(name, "edit_image" | "transcribe" | "translate") {
+        let boundary = ctx.api.new_id("oxinfer_mcp_");
+        let bytes = form(&data, &boundary, name == "edit_image")?;
+        let ct = format!("multipart/form-data; boundary={boundary}");
+        ctx.request_bytes("POST", path, &ct, bytes)
+    } else {
+        ctx.request("POST", path, &data)
+    };
+    Ok(result(ctx, name, path, res))
+}
+
+/// Generate multipart headers ourselves, including filenames and extensions.
+/// No client string is interpolated into a header without validation.
+fn form(data: &Value, boundary: &str, edit: bool) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let delimiter = format!("--{boundary}");
+    let mut files = 0;
+    for (key, value) in data.as_object().ok_or("expected form fields")? {
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'[' | b']')) {
+            return Err(format!("invalid form field {key:?}"));
+        }
+        let file = if edit {
+            matches!(key.as_str(), "image" | "mask")
+        } else {
+            key == "file"
+        };
+        if !file && matches!(key.as_str(), "image[]" | "images[]" | "file" | "image" | "mask") {
+            return Err("use image and mask for edits, file for audio".into());
+        }
+        let repeat = file || key.starts_with("timestamp_granularities");
+        let parts = if repeat { value.as_array().map(Vec::as_slice) } else { None }.unwrap_or_else(|| std::slice::from_ref(value));
+        for part in parts {
+            if part.is_null() {
+                continue;
+            }
+            let mut header = format!("{delimiter}\r\nContent-Disposition: form-data; name=\"{key}\"");
+            let bytes = if file {
+                let s = part.as_str().ok_or_else(|| format!("{key} must be base64"))?;
+                let (mime, encoded) = if let Some(d) = s.strip_prefix("data:") {
+                    let (m, b) = d.split_once(";base64,").ok_or("expected a base64 data URL")?;
+                    (Some(m), b)
+                } else {
+                    (None, s)
+                };
+                let bytes = crate::b64::decode(encoded)
+                    .filter(|b| !b.is_empty())
+                    .ok_or_else(|| format!("invalid or empty base64 for {key}"))?;
+                let ext = super::super::media::extension(&bytes, mime, None);
+                write!(header, "; filename=\"upload.{ext}\"").unwrap();
+                if key != "mask" {
+                    files += 1;
+                }
+                bytes
+            } else {
+                match part {
+                    Value::String(s) => s.as_bytes().to_vec(),
+                    Value::Array(items) => items
+                        .iter()
+                        .map(|v| v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string()))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                        .into_bytes(),
+                    _ => part.to_string().into_bytes(),
+                }
+            };
+            if bytes.windows(delimiter.len()).any(|s| s == delimiter.as_bytes()) {
+                return Err("upload boundary collision, retry the request".into());
+            }
+            out.extend_from_slice(header.as_bytes());
+            out.extend_from_slice(b"\r\n\r\n");
+            out.extend_from_slice(&bytes);
+            out.extend_from_slice(b"\r\n");
+        }
+    }
+    if files == 0 {
+        return Err(if edit { "image is required" } else { "file is required" }.into());
+    }
+    out.extend_from_slice(format!("{delimiter}--\r\n").as_bytes());
+    Ok(out)
+}
+
+// Path segments are opaque server-issued IDs. Cursors and model names may
+// contain punctuation, so always encode them as individual query values.
+fn id<'a>(args: &'a Value, prefix: &str) -> Result<&'a str, String> {
+    args["id"]
+        .as_str()
+        .filter(|s| {
+            s.starts_with(prefix) && s.len() > prefix.len() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        })
+        .ok_or_else(|| format!("expected a {prefix}… id"))
+}
+
+fn query(mut path: String, args: &Value, keys: &[&str]) -> Result<String, String> {
+    let mut sep = '?';
+    for key in keys {
+        let Some(v) = args.get(*key) else { continue };
+        let value = match v {
+            Value::String(s) => s.clone(),
+            Value::Number(n) if *key == "limit" && n.is_u64() => n.to_string(),
+            _ => return Err(format!("invalid {key}")),
+        };
+        write!(path, "{sep}{key}=").unwrap();
+        for b in value.bytes() {
+            if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+                path.push(char::from(b));
+            } else {
+                write!(path, "%{b:02X}").unwrap();
+            }
+        }
+        sep = '&';
+    }
+    Ok(path)
+}
+
+fn lookup(name: &str, args: &Value) -> Result<(&'static str, String), String> {
+    let page = |path| query(path, args, &["after", "order", "limit"]);
+    let video = || id(args, "video_");
+    let response = || id(args, "resp_");
+    let path = match name {
+        "voices" => query("/v1/audio/voices".into(), args, &["model"])?,
+        "video_jobs" => match args["action"].as_str() {
+            Some("list") => page("/v1/videos".into())?,
+            Some("get") => format!("/v1/videos/{}", video()?),
+            Some("content") => query(format!("/v1/videos/{}/content", video()?), args, &["variant"])?,
+            _ => return Err("video action must be list, get or content".into()),
+        },
+        "stored_response" => {
+            let path = format!("/v1/responses/{}", response()?);
+            match args.get("action") {
+                None => path,
+                Some(v) if v == "get" => path,
+                Some(v) if v == "input_items" => page(format!("{path}/input_items"))?,
+                _ => return Err("stored response action must be get or input_items".into()),
+            }
+        }
+        "delete_response" => return Ok(("DELETE", format!("/v1/responses/{}", response()?))),
+        "cancel_video" => return Ok(("POST", format!("/v1/videos/{}/cancel", video()?))),
+        "delete_video" => return Ok(("DELETE", format!("/v1/videos/{}", video()?))),
+        _ => return Err("unknown action".into()),
+    };
+    Ok(("GET", path))
+}
+
+pub(super) fn call(ctx: &Context<'_>, name: &str, args: &Value) -> Option<Value> {
+    let name = name.strip_prefix("oxinfer_")?;
+    let answer = if let Some(path) = inference_path(name) {
+        inference(ctx, name, path, args)
+    } else if matches!(
+        name,
+        "voices" | "video_jobs" | "stored_response" | "delete_response" | "cancel_video" | "delete_video"
+    ) {
+        lookup(name, args).map(|(method, path)| result(ctx, name, &path, ctx.request(method, &path, &Value::Null)))
+    } else {
+        return None;
+    };
+    Some(answer.unwrap_or_else(failure))
+}
+
+// Image and audio blocks are directly displayable by MCP clients. Other
+// binary content (including a video or raw depth map) is an inline resource.
+// Its URI labels the result and never points to a server-side file.
+fn media(path: &str, mime: &str, data: Value) -> Value {
+    if mime.starts_with("image/") || mime.starts_with("audio/") {
+        let mut block = json!({"type":if mime.starts_with("image/") {"image"}else{"audio"},"mimeType":mime});
+        block["data"] = data;
+        block
+    } else {
+        let mut block = json!({"type":"resource","resource":{"uri":format!("oxinfer://inference{path}"),"mimeType":mime}});
+        block["resource"]["blob"] = data;
+        block
+    }
+}
+
+/// Keep native metadata, timing, transcripts and usage. Move each large
+/// base64 string into a content block instead of duplicating it in text.
+fn attachments(name: &str, path: &str, mut value: Value) -> Value {
+    let mut blocks = Vec::new();
+    let mut take = |item: &mut Value, key: &str, mime: &str| {
+        let Some(slot) = item.get_mut(key).filter(|v| v.is_string()) else {
+            return;
+        };
+        let mut data = slot.take();
+        if let Value::String(s) = &mut data
+            && s.starts_with("data:image/png;base64,")
+        {
+            s.drain(.."data:image/png;base64,".len());
+        }
+        *slot = json!({"content_index":blocks.len()+1});
+        blocks.push(media(path, mime, data));
+    };
+    match name {
+        "generate_image" | "edit_image" | "speech" => {
+            if let Some(items) = value.get_mut("data").and_then(Value::as_array_mut) {
+                for item in items {
+                    if name == "speech" {
+                        take(item, "audio", "audio/wav");
+                    } else {
+                        take(item, "b64_json", "image/png");
+                        take(item, "url", "image/png");
+                    }
+                }
+            }
+        }
+        "chat" => {
+            if let Some(choices) = value.get_mut("choices").and_then(Value::as_array_mut) {
+                for choice in choices {
+                    if let Some(audio) = choice.pointer_mut("/message/audio") {
+                        let mime = if audio["format"] == "pcm16" { "audio/pcm" } else { "audio/wav" };
+                        take(audio, "data", mime);
+                    }
+                }
+            }
+        }
+        "depth" => {
+            take(&mut value, "png", "image/png");
+            take(&mut value, "png16", "image/png");
+            take(&mut value, "depth", "application/octet-stream");
+        }
+        "isolate_audio" => {
+            take(&mut value, "voice", "audio/wav");
+            take(&mut value, "background", "audio/wav");
+        }
+        _ => {}
+    }
+    let mut result = success(value);
+    result["content"].as_array_mut().unwrap().extend(blocks);
+    result
+}
+
+fn result(ctx: &Context<'_>, name: &str, path: &str, response: ApiResponse) -> Value {
+    if !(200..300).contains(&response.status) {
+        return ctx.result(response);
+    }
+    let ct = response.content_type.split(';').next().unwrap_or_default().trim();
+    if ct.starts_with("image/") || ct.starts_with("audio/") || ct.starts_with("video/") || ct == "application/octet-stream" {
+        let mut result = json!({"content":[],"isError":false});
+        result["content"] = Value::Array(vec![media(path, ct, Value::String(crate::b64::encode(&response.body)))]);
+        return result;
+    }
+    if ct == "application/json"
+        && matches!(
+            name,
+            "generate_image" | "edit_image" | "speech" | "chat" | "isolate_audio" | "depth"
+        )
+        && let Ok(value) = serde_json::from_slice(&response.body)
+    {
+        return attachments(name, path, value);
+    }
+    ctx.result(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::{ApiRequest, media::multipart};
+
+    #[test]
+    fn chat_shorthand_and_native_fields() {
+        let r = body(
+            "chat",
+            &json!({"model":"m","prompt":"Hello","system":"Be concise.","params":{"top_p":0.9},"response_format":{"type":"json_object"}}),
+        )
+        .unwrap();
+        assert_eq!(
+            r["messages"],
+            json!([{"role":"system","content":"Be concise."},{"role":"user","content":"Hello"}])
+        );
+        assert_eq!(r["response_format"]["type"], "json_object");
+        assert_eq!(r["top_p"], 0.9);
+        for field in ["params", "system", "prompt"] {
+            assert!(r.get(field).is_none());
+        }
+        let request = json!({"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]}],"tools":[{"type":"function"}]});
+        assert_eq!(body("chat", &request).unwrap(), request);
+        for bad in [
+            json!({"stream":true}),
+            json!({"stream_format":"sse"}),
+            json!({"headers":{}}),
+            json!({"model":"other"}),
+            json!({"messages":[]}),
+        ] {
+            assert!(body("chat", &json!({"model":"m","prompt":"a","params":bad})).is_err());
+        }
+        assert!(body("speech", &json!({"model":"m","input":"hello","params":{"response_format":"pcm"}})).is_err());
+    }
+
+    #[test]
+    fn uploads_round_trip_through_the_server_parser() {
+        let input = json!({"model":"m","prompt":"Hello\r\nworld","image":["data:image/png;base64,AQID","BAU="],"mask":"Bg==","steps":3});
+        let bytes = form(&input, "B4", true).unwrap();
+        let parse = |body: &[u8]| multipart(Some("multipart/form-data; boundary=B4"), body).unwrap();
+        let p = parse(&bytes);
+        let images = p.iter().filter(|p| p.name == "image").collect::<Vec<_>>();
+        assert_eq!(images.len(), 2);
+        assert_eq!(images[0].filename.as_deref(), Some("upload.png"));
+        assert_eq!(images[0].data, [1, 2, 3]);
+        assert_eq!(images[1].data, [4, 5]);
+        assert_eq!(p.iter().find(|p| p.name == "mask").unwrap().data, [6]);
+        assert_eq!(p.iter().find(|p| p.name == "prompt").unwrap().data, b"Hello\r\nworld");
+        let p = parse(
+            &form(
+                &json!({"file":["AQ==","Ag=="],"timestamp_granularities":["segment","word"]}),
+                "B4",
+                false,
+            )
+            .unwrap(),
+        );
+        assert_eq!(p.iter().filter(|p| p.name == "file").count(), 2);
+        assert!(p.iter().any(|p| p.name == "timestamp_granularities" && p.data == b"word"));
+        for args in [
+            json!({"file":"file:///tmp/no"}),
+            json!({"file":"AQ==","prompt":"\r\n--B4\r\n"}),
+            json!({"file":"AQ==","hello\"\r\n":"header"}),
+        ] {
+            assert!(form(&args, "B4", false).is_err());
+        }
+    }
+
+    #[test]
+    fn identifiers_cannot_change_the_route() {
+        for bad in ["video_a?x", "video_x/content", "video_%2f", "video_..", "resp_1", "video_"] {
+            assert!(lookup("delete_video", &json!({"id":bad})).is_err());
+        }
+        let (method, url) = lookup("voices", &json!({"model":"org/m+1 &a=b"})).unwrap();
+        let r = ApiRequest::new(method, &url, None, Vec::new());
+        assert_eq!(r.query_param("model").unwrap(), "org/m+1 &a=b");
+        assert_eq!(r.query_param("a"), None);
+        assert_eq!(
+            lookup("video_jobs", &json!({"id":"video_1","action":"content","variant":"thumbnail"})).unwrap(),
+            ("GET", "/v1/videos/video_1/content?variant=thumbnail".to_string())
+        );
+        assert_eq!(
+            lookup("stored_response", &json!({"id":"resp_x","action":"input_items","limit":3})).unwrap(),
+            ("GET", "/v1/responses/resp_x/input_items?limit=3".to_string())
+        );
+    }
+
+    #[test]
+    fn binary_results_are_inline_and_json_metadata_survives() {
+        let r = attachments(
+            "generate_image",
+            "/v1/images/generations",
+            json!({"created":12,"data":[{"b64_json":"YWJj"},{"url":"data:image/png;base64,YQ=="}]}),
+        );
+        assert_eq!(r["structuredContent"]["created"], 12);
+        assert_eq!(r["content"][1], json!({"type":"image","mimeType":"image/png","data":"YWJj"}));
+        assert_eq!(r["content"][2]["data"], "YQ==");
+        assert!(!r["content"][0]["text"].as_str().unwrap().contains("YWJj"));
+        let r = attachments("speech", "/v1/audio/speech", json!({"data":[{"audio":"AQI=","duration":0.4}]}));
+        assert_eq!(r["content"][1]["type"], "audio");
+        assert_eq!(r["structuredContent"]["data"][0]["duration"], 0.4);
+        let r = media("/v1/videos/video_1/content", "video/mp4", json!("YWJj"));
+        assert_eq!(r["resource"]["blob"], "YWJj");
+        assert_eq!(r["resource"]["mimeType"], "video/mp4");
+    }
+}

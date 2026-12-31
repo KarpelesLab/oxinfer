@@ -841,6 +841,7 @@ fn send_queued(session: &mut Session, mut stream: &TcpStream) -> std::io::Result
 fn status(code: u16) -> StatusCode {
     let reason = match code {
         200 => "OK",
+        202 => "Accepted",
         204 => "No Content",
         308 => "Permanent Redirect",
         400 => "Bad Request",
@@ -868,7 +869,7 @@ fn with_cors(api: &Api, mut r: Response) -> Response {
             .header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
             .header(
                 "Access-Control-Allow-Headers",
-                "Authorization, Content-Type, X-Api-Key, Anthropic-Version, Anthropic-Beta",
+                "Authorization, Content-Type, X-Api-Key, Anthropic-Version, Anthropic-Beta, MCP-Protocol-Version, Mcp-Method, Mcp-Name",
             )
             .header("Access-Control-Max-Age", "86400");
         if origin != "*" {
@@ -961,6 +962,12 @@ fn handle(api: &Arc<Api>, tls: &Tls, req: &Request) -> Response {
         .get("authorization")
         .map(str::to_string)
         .or_else(|| h.get("x-api-key").map(|k| format!("Bearer {k}")));
+    let mcp = matches!(r.path.trim_end_matches('/'), "/mcp" | "/v1/mcp");
+    if mcp {
+        r.mcp_version = h.get("mcp-protocol-version").map(str::to_string);
+        r.mcp_method = h.get("mcp-method").map(str::to_string);
+        r.mcp_name = h.get("mcp-name").map(str::to_string);
+    }
     r.origin = h.get("origin").map(str::to_string);
     r.host = h.get("host").map(str::to_string);
     r.peer = req.peer_addr().map(|a| a.to_string());
@@ -973,7 +980,15 @@ fn handle(api: &Arc<Api>, tls: &Tls, req: &Request) -> Response {
     let resp = match api.handle(&r) {
         Output::Full(full) => {
             let mut resp = Response::new(status(full.status)).header("Content-Type", full.content_type.clone());
-            if api.options().web && !req.path().starts_with("/v1/") && !req.path().starts_with("/api/") {
+            if mcp {
+                resp = resp.header("Cache-Control", "no-store");
+                if full.status == 405 {
+                    resp = resp.header("Allow", "POST");
+                }
+                if full.status == 401 {
+                    resp = resp.header("WWW-Authenticate", "Bearer");
+                }
+            } else if api.options().web && !req.path().starts_with("/v1/") && !req.path().starts_with("/api/") {
                 // The GUI's files: those under assets/ have their hash in their name.
                 let cc = if req.path().starts_with("/assets/") {
                     "public, max-age=31536000, immutable"

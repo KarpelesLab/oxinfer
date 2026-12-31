@@ -1,0 +1,313 @@
+//! Admin tools for models and their files. The cluster endpoints include this
+//! server even when clustering is off. The local file planner also works on
+//! servers that do not serve the web UI.
+
+use super::super::web;
+use super::{Context, failure, success, tool};
+use serde_json::{Value, json};
+
+fn operator(ctx: &Context<'_>) -> bool {
+    ctx.admin && !ctx.user && ctx.req.cluster.is_none()
+}
+
+pub(super) fn tools(ctx: &Context<'_>) -> Vec<Value> {
+    if !operator(ctx) {
+        return Vec::new();
+    }
+    let text = |description: &str| json!({"type":"string", "minLength":1, "description":description});
+    let source = text("Locally listed model ID, preset, hub source (org/name, org/name:QUANT or org/name/FILE), or path on the server.");
+    let member = text("Member ID or name. Use \"self\" for this server.");
+    let total = json!({"type":"integer","minimum":0,"description":"Optional size hint in bytes for ranking downloads. Use total from oxinfer_download_plan when all file sizes are known."});
+    let id = text("ID clients will use. Omit when referring to a listed model by ID.");
+    let job = text("Download job ID returned as job.id by oxinfer_download_start.");
+    let options = json!({
+        "type":"object", "additionalProperties":{"type":["string","number","boolean"]},
+        "description":"Per-model options, e.g. {\"device\":\"cpu\",\"quant\":\"q8\"}. Omit to keep a listed model's options."
+    });
+    vec![
+        tool(
+            "oxinfer_download_plan",
+            r#"Preview a local download without fetching weights or starting a job. May read hub metadata. Returns files with size and have, total, cached_bytes, missing and free in bytes, plus fits. Unknown sizes make totals lower bounds. Presets plan the base model. Try {"model":"Qwen/Qwen3-0.6B"}. Use oxinfer_model_place for cluster disks and caches."#,
+            json!({"model":source}),
+            &["model"],
+            true,
+        ),
+        tool(
+            "oxinfer_model_place",
+            r#"Rank model placement without loading or downloading. Returns load candidates and reasons, placement estimates, download.have (cached copies) and download.places (including partial bytes and disk_free). Example {"model":"Qwen/Qwen3-0.6B","purpose":"load"}."#,
+            json!({"model":source,"id":id,"options":options,"total":total,
+                "purpose":{"type":"string","enum":["load","request"],"description":"Rank for loading or for serving a request now. Defaults to load."}}),
+            &["model"],
+            true,
+        ),
+        tool(
+            "oxinfer_download_status",
+            r#"List active and recent downloads across members. Filter by job ID and member to track progress, e.g. {"id":"dl-1","member":"self"}. Returns data with status, done and total bytes, speed, ETA and errors. Completed jobs age out after ten minutes."#,
+            json!({"id":job,"member":text("Exact member ID, name or \"self\". Omit for all members.")}),
+            &[],
+            true,
+        ),
+        tool(
+            "oxinfer_download_start",
+            r#"Start or resume a model download to disk. Reuses a running job. Omit member for automatic placement, which refuses a duplicate already cached in the cluster. Example {"model":"Qwen/Qwen3-0.6B","member":"self"}. Pass job.id and member.id to oxinfer_download_status or oxinfer_download_cancel."#,
+            json!({"model":source,"member":member,"total":total}),
+            &["model"],
+            false,
+        ),
+        tool(
+            "oxinfer_download_cancel",
+            r#"Request cancellation of one download, leaving partial files for resume. Use its member.id and job.id. Omitting member targets this server. Example {"id":"dl-1","member":"self"}."#,
+            json!({"id":job,"member":member}),
+            &["id"],
+            false,
+        ),
+        tool(
+            "oxinfer_model_load",
+            r#"Register or update a model and start loading it in the background. This may download files and evict idle models. Omit member for automatic placement. Examples {"model":"Qwen/Qwen3-0.6B","id":"small","member":"self"} or {"model":"small"} for a listed model."#,
+            json!({"model":source,"id":id,"options":options,"member":member}),
+            &["model"],
+            false,
+        ),
+        tool(
+            "oxinfer_model_unload",
+            r#"Unload a listed model or stop a pending load. Omitting member targets every member currently loading or running it. Example {"id":"small","member":"self"}. Check members for individual errors. Files and listing remain available for future requests."#,
+            json!({"id":text("Listed model ID."),"member":member,
+                "cancel":{"type":"boolean","description":"Also cancel in-flight requests for this model before unloading. Defaults to false."}}),
+            &["id"],
+            false,
+        ),
+    ]
+}
+
+// A missing member can broaden an unload to the whole cluster. In particular,
+// an explicitly supplied empty member must never be treated as an omission.
+fn validate(args: &Value) -> Result<(), String> {
+    for key in ["model", "id", "member"] {
+        if let Some(v) = args.get(key)
+            && v.as_str().is_none_or(|s| s.trim().is_empty())
+        {
+            return Err(format!("{key} must be a nonempty string"));
+        }
+    }
+    if let Some(v) = args.get("total")
+        && v.as_u64().is_none()
+    {
+        return Err("total must be a nonnegative integer in bytes".into());
+    }
+    if let Some(v) = args.get("options") {
+        let options = v.as_object().ok_or("options must be an object")?;
+        for (key, value) in options {
+            if key.trim().is_empty() || !matches!(value, Value::String(_) | Value::Bool(_) | Value::Number(_)) {
+                return Err("model options need nonempty names and string, number or boolean values".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+// The web planner counts known bytes, so zero missing bytes alone cannot
+// establish that all files are present or that the download will fit.
+fn summarize_plan(mut plan: Value) -> Value {
+    let files = plan["files"].as_array().map_or(&[][..], Vec::as_slice);
+    let cached: u64 = files.iter().filter_map(|f| f["have"].as_u64()).sum();
+    let unknown = files.iter().filter(|f| f["size"].is_null()).count();
+    plan["cached_bytes"] = json!(cached);
+    plan["unknown_sizes"] = json!(unknown);
+    if plan["fits"] == true && (unknown != 0 || (plan["free"].is_null() && plan["missing"] != 0)) {
+        plan["fits"] = Value::Null;
+    }
+    plan
+}
+
+fn plan(ctx: &Context<'_>, args: &Value) -> Value {
+    // The web route is absent on plain 'serve'. Use the same planner with
+    // the management POST checks before any metadata lookup.
+    let result = ctx
+        .api
+        .manage(ctx.req, true)
+        .and_then(|()| web::plan(ctx.api, &web::listed_body(ctx.api, args)));
+    match result {
+        Err(e) => ctx.result(e.response()),
+        Ok(out) => match serde_json::from_slice(&out.collect().body) {
+            Ok(v) => success(summarize_plan(v)),
+            Err(_) => failure("Invalid download plan from the server"),
+        },
+    }
+}
+
+fn matches_job(job: &Value, args: &Value) -> bool {
+    args.get("id").is_none_or(|id| job["id"] == *id)
+        && args.get("member").and_then(Value::as_str).is_none_or(|name| {
+            let node = &job["member"];
+            match name.trim() {
+                "self" | "local" | "here" => node["self"] == true,
+                name => node["id"] == name || node["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name)),
+            }
+        })
+}
+
+fn status(ctx: &Context<'_>, args: &Value) -> Value {
+    let response = ctx.request("GET", "/v1/cluster/downloads", &Value::Null);
+    if response.status != 200 {
+        return ctx.result(response);
+    }
+    let Ok(mut v) = serde_json::from_slice::<Value>(&response.body) else {
+        return failure("Invalid download status from the server");
+    };
+    let Some(jobs) = v["data"].as_array_mut() else {
+        return failure("Missing download list from the server");
+    };
+    jobs.retain(|job| matches_job(job, args));
+    success(v)
+}
+
+pub(super) fn call(ctx: &Context<'_>, name: &str, args: &Value) -> Option<Value> {
+    if !operator(ctx) {
+        return None;
+    }
+    let path = match name {
+        "oxinfer_download_plan" | "oxinfer_download_status" => None,
+        "oxinfer_download_start" => Some("/v1/cluster/downloads"),
+        "oxinfer_download_cancel" => Some("/v1/cluster/downloads/cancel"),
+        "oxinfer_model_place" => Some("/v1/cluster/models/place"),
+        "oxinfer_model_load" => Some("/v1/cluster/models/load"),
+        "oxinfer_model_unload" => Some("/v1/cluster/models/unload"),
+        _ => return None,
+    };
+    if let Err(message) = validate(args) {
+        return Some(failure(message));
+    }
+    Some(match path {
+        None if name == "oxinfer_download_plan" => plan(ctx, args),
+        None => status(ctx, args),
+        Some(path) if name == "oxinfer_download_start" => {
+            // Resolve a listed alias as for placement/load. Only the source
+            // is relevant to downloading, never the listing's load options.
+            let mut body = args.clone();
+            body["model"] = web::listed_body(ctx.api, args)["model"].take();
+            ctx.result(ctx.request("POST", path, &body))
+        }
+        Some(path) => ctx.result(ctx.request("POST", path, args)),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::{Api, ApiRequest, ModelSpec, ServerOptions, keys::tests::TempDir};
+
+    #[test]
+    fn cached_bytes_and_partial_sizes() {
+        let p = summarize_plan(json!({
+            "files":[{"size":100,"have":40},{"size":null,"have":5}],
+            "total":105, "missing":60, "free":80, "fits":true
+        }));
+        assert_eq!(p["cached_bytes"], 45);
+        assert_eq!(p["unknown_sizes"], 1);
+        assert!(p["fits"].is_null());
+        let mut full = p;
+        full["fits"] = json!(false);
+        assert_eq!(summarize_plan(full)["fits"], false);
+    }
+
+    #[test]
+    fn downloads_are_scoped_to_the_member_and_job() {
+        let job = json!({"member":{"self":false,"id":"abcd1234","name":"node2"},"id":"dl-1"});
+        assert!(matches_job(&job, &json!({})));
+        assert!(matches_job(&job, &json!({"id":"dl-1","member":"abcd1234"})));
+        assert!(matches_job(&job, &json!({"member":"NODE2"})));
+        assert!(!matches_job(&job, &json!({"id":"dl-1","member":"self"})));
+        assert!(!matches_job(&job, &json!({"id":"dl-2","member":"node2"})));
+    }
+
+    #[test]
+    fn malformed_targets_never_become_automatic_or_cluster_wide() {
+        for member in [json!(""), json!(" \t"), Value::Null, json!(true), json!(42)] {
+            assert!(validate(&json!({"id":"listed","member":member})).is_err());
+        }
+        assert!(validate(&json!({"model":"listed","total":-1})).is_err());
+        assert!(validate(&json!({"model":"listed","options":{"device":["cpu"]}})).is_err());
+        assert!(validate(&json!({"model":"listed","options":{"device":"cpu","think":false,"parallel":2}})).is_ok());
+    }
+
+    fn local(dir: &TempDir, preload: bool) -> std::sync::Arc<Api> {
+        let mut opts = ServerOptions::from_pairs("web=0;log=0;update_check=0;learn_dir=none").unwrap();
+        let path = dir.0.join("files");
+        crate::inkling::tiny::write_tiny(&path, 5).unwrap();
+        let mut spec = ModelSpec::new(path.to_str().unwrap()).unwrap();
+        spec.id = "listed".into();
+        spec.options.push(("device".into(), "cpu".into()));
+        opts.models.push(spec);
+        opts.preload = preload;
+        opts.cache_dir = Some(dir.0.join("cache"));
+        Api::new(opts).unwrap()
+    }
+
+    #[test]
+    fn listed_local_model_can_be_planned_without_the_web_ui() {
+        let dir = TempDir::new("mcp-plan");
+        let path = dir.0.join("files");
+        let api = local(&dir, false);
+        let req = ApiRequest::post_json("/mcp", "{}");
+        let ctx = Context {
+            api: &api,
+            req: &req,
+            admin: true,
+            user: false,
+        };
+        let args = json!({"model":"listed"});
+        let v = call(&ctx, "oxinfer_download_plan", &args).unwrap();
+        let plan = &v["structuredContent"];
+        assert_eq!(plan["model"], path.to_str().unwrap(), "{v}");
+        assert_eq!(plan["local"], true);
+        assert_eq!(plan["missing"], 0);
+        assert_eq!(plan["cached_bytes"], 0);
+        assert!(plan.get("free").is_some());
+        let v = call(&ctx, "oxinfer_model_place", &args).unwrap();
+        assert_eq!(v["structuredContent"]["load"][0]["self"], true, "{v}");
+        assert!(api.models().iter().all(|m| !m.2));
+        let v = call(&ctx, "oxinfer_download_status", &json!({})).unwrap();
+        assert_eq!(v["structuredContent"]["data"], json!([]), "{v}");
+        let v = call(&ctx, "oxinfer_download_start", &json!({"model":"listed","member":"self"})).unwrap();
+        assert_eq!(v["isError"], true, "{v}");
+        let v = call(&ctx, "oxinfer_download_cancel", &json!({"id":"dl-missing","member":"self"})).unwrap();
+        assert_eq!(v["isError"], true, "{v}");
+        assert!(call(&ctx, "oxinfer_model_delete", &args).is_none());
+
+        let user = Context {
+            user: true,
+            admin: false,
+            ..ctx
+        };
+        assert!(tools(&user).is_empty());
+        assert!(call(&user, "oxinfer_download_plan", &args).is_none());
+        assert!(call(&user, "oxinfer_model_unload", &json!({"id":"listed"})).is_none());
+    }
+
+    #[test]
+    fn loading_a_resident_alias_preserves_its_options_and_unloading_keeps_it_listed() {
+        let dir = TempDir::new("mcp-load");
+        let api = local(&dir, true);
+        let req = ApiRequest::post_json("/mcp", "{}");
+        let ctx = Context {
+            api: &api,
+            req: &req,
+            admin: true,
+            user: false,
+        };
+        let v = call(&ctx, "oxinfer_model_load", &json!({"model":"listed","member":"self"})).unwrap();
+        let r = &v["structuredContent"];
+        assert_eq!(r["member"]["self"], true, "{v}");
+        assert_eq!(r["load"]["state"], "ready", "{v}");
+
+        let v = call(&ctx, "oxinfer_model_unload", &json!({"id":"listed","member":"  "})).unwrap();
+        assert_eq!(v["isError"], true);
+        assert!(api.models()[0].2);
+
+        let v = call(&ctx, "oxinfer_model_unload", &json!({"id":"listed","member":"self"})).unwrap();
+        assert_eq!(v["structuredContent"]["unloaded"], true, "{v}");
+        let listed = api.models();
+        assert_eq!(listed[0].0, "listed");
+        assert!(!listed[0].2);
+    }
+}

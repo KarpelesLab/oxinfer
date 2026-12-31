@@ -1,0 +1,164 @@
+//! Exercise the public request path. A handshake and an earlier tools/list must
+//! never give a later call any authority.
+use super::*;
+use crate::server::ServerOptions;
+use crate::testdir::TestDir;
+
+fn server(dir: &TestDir, options: &str) -> Arc<Api> {
+    let opts = ServerOptions::from_pairs(&format!(
+        "listen=0.0.0.0:1;web=0;learn_dir=none;update_check=0;log=0;cache_dir={0}/cache;keys_dir={0}/keys;{options}",
+        dir.path().display()
+    ))
+    .unwrap();
+    Api::new(opts).unwrap()
+}
+
+fn request(method: &str, params: Value, key: &str) -> ApiRequest {
+    let mut req = ApiRequest::new(
+        "POST",
+        "/mcp",
+        Some("application/json; charset=UTF-8"),
+        json!({"jsonrpc":"2.0","id":"abc","method":method,"params":params})
+            .to_string()
+            .into_bytes(),
+    );
+    if !key.is_empty() {
+        req.authorization = Some(format!("Bearer {key}"));
+    }
+    req
+}
+
+fn send(api: &Arc<Api>, r: &ApiRequest, status: u16) -> Value {
+    let response = api.handle(r).collect();
+    let v: Value = serde_json::from_slice(&response.body).unwrap_or_default();
+    assert_eq!(response.status, status, "{v}");
+    v
+}
+
+fn rpc(api: &Arc<Api>, method: &str, params: Value, key: &str) -> Value {
+    let v = send(api, &request(method, params, key), 200);
+    assert_eq!(v["id"], "abc");
+    v
+}
+
+#[test]
+fn streamable_http_without_gui() {
+    let dir = TestDir::new("mcp-http");
+    let api = server(&dir, "api_key=boot");
+    let mut req = request("initialize", json!({"protocolVersion":"2025-06-18","capabilities":{}}), "boot");
+    let r = send(&api, &req, 200);
+    assert_eq!(r["result"]["protocolVersion"], "2025-06-18");
+    assert!(r["result"]["capabilities"]["tools"].is_object());
+    req.path = "/v1/mcp".into();
+    req.body = br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_vec();
+    let note = api.handle(&req).collect();
+    assert!(note.status == 202 && note.body.is_empty());
+    req.body = br#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"oxinfer_model_unload"}}"#.to_vec();
+    assert_eq!(send(&api, &req, 400)["error"]["code"], -32600);
+    req.body = b"{".to_vec();
+    assert_eq!(send(&api, &req, 400)["error"]["code"], -32700);
+    req.method = "GET".into();
+    send(&api, &req, 405);
+    req = request("ping", json!({}), "boot");
+    req.host = Some("localhost:2712".into());
+    req.origin = Some("https://unrelated.test".into());
+    send(&api, &req, 403);
+    req.origin = Some("http://localhost:2712".into());
+    send(&api, &req, 200);
+    req.content_type = Some("text/plain".into());
+    send(&api, &req, 415);
+    let guide = rpc(&api, "resources/read", json!({"uri":GUIDE}), "boot");
+    assert!(
+        guide["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("oxinfer_download_plan")
+    );
+    let bad = rpc(
+        &api,
+        "tools/call",
+        json!({"name":"oxinfer_models","arguments":{"limit":1000}}),
+        "boot",
+    );
+    assert_eq!(bad["result"]["isError"], true);
+    assert_eq!(rpc(&api, "other", json!({}), "boot")["error"]["code"], -32601);
+}
+
+#[test]
+fn discover_and_modern_metadata() {
+    let dir = TestDir::new("mcp-modern");
+    let api = server(&dir, "web=1");
+    let meta = json!({(VERSION):MODERN,"io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"test","version":"1"}});
+    let mut r = request("server/discover", json!({"_meta":meta}), "");
+    r.mcp_method = Some("server/discover".into());
+    r.mcp_version = Some(MODERN.into());
+    let discover = send(&api, &r, 200);
+    assert_eq!(discover["result"]["supportedVersions"][0], MODERN);
+    assert_eq!(discover["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"], "oxinfer");
+    r.mcp_version = Some("bad".into());
+    assert_eq!(send(&api, &r, 400)["error"]["code"], -32022);
+    let mut r = request("tools/call", json!({"_meta":meta,"name":"oxinfer_system"}), "");
+    r.mcp_method = Some("tools/call".into());
+    r.mcp_version = Some(MODERN.into());
+    r.mcp_name = Some("different".into());
+    assert_eq!(send(&api, &r, 400)["error"]["code"], -32020);
+    r.mcp_name = Some(format!("=?base64?{}?=", crate::b64::encode(b"oxinfer_system")));
+    let v = send(&api, &r, 200);
+    assert_eq!(v["result"]["resultType"], "complete");
+    assert_eq!(v["result"]["structuredContent"]["role"], "anonymous");
+    assert!(v["result"]["structuredContent"].get("machine").is_none());
+}
+
+#[test]
+fn permissions_and_inference_follow_the_api() {
+    let dir = TestDir::new("mcp-api");
+    let path = dir.path().join("model");
+    crate::inkling::tiny::write_tiny(&path, 5).unwrap();
+    let api = server(&dir, &format!("api_key=boot;model=m={},device=cpu", path.display()));
+    let mut key_req = ApiRequest::new(
+        "POST",
+        "/v1/keys",
+        Some("application/json"),
+        br#"{"name":"alice","role":"user"}"#.to_vec(),
+    );
+    key_req.authorization = Some("Bearer boot".into());
+    let key = send(&api, &key_req, 200);
+    let user = key["key"].as_str().unwrap();
+    for key in ["", "invalid"] {
+        send(&api, &request("tools/list", json!({}), key), 401);
+    }
+    let tools = |key: &str| {
+        let v = rpc(&api, "tools/list", json!({}), key);
+        let mut names = std::collections::HashSet::new();
+        for t in v["result"]["tools"].as_array().unwrap() {
+            let schema = &t["inputSchema"];
+            assert_eq!(schema["type"], "object");
+            for field in schema["required"].as_array().unwrap() {
+                assert!(schema["properties"].get(field.as_str().unwrap()).is_some(), "{t}");
+            }
+            assert!(names.insert(t["name"].as_str().unwrap().to_owned()));
+        }
+        names
+    };
+    let admin = tools("boot");
+    let restricted = tools(user);
+    for name in ["oxinfer_chat", "oxinfer_generate_image", "oxinfer_transcribe", "oxinfer_models"] {
+        assert!(restricted.contains(name));
+    }
+    for name in ["oxinfer_model_load", "oxinfer_download_start", "oxinfer_catalog"] {
+        assert!(admin.contains(name) && !restricted.contains(name));
+        assert_eq!(rpc(&api, "tools/call", json!({"name":name}), user)["error"]["code"], -32602);
+    }
+    let call = |name: &str, args: Value| rpc(&api, "tools/call", json!({"name":name,"arguments":args}), user)["result"].clone();
+    let models = call("oxinfer_models", json!({"model":"m"}));
+    assert_eq!(models["structuredContent"]["models"][0]["id"], "m", "{models}");
+    assert!(!models.to_string().contains(&path.display().to_string()));
+    let chat = call("oxinfer_chat", json!({"model":"m","prompt":"Hi","max_tokens":2,"temperature":0}));
+    assert!(chat["structuredContent"]["choices"][0]["message"].is_object(), "{chat}");
+    let denied = call("oxinfer_chat", json!({"model":"org/uncached","prompt":"Hi"}));
+    assert_eq!(denied["isError"], true, "{denied}");
+    key_req.path = "/v1/keys/revoke".into();
+    key_req.body = br#"{"key":"alice"}"#.to_vec();
+    send(&api, &key_req, 200);
+    send(&api, &request("tools/list", json!({}), user), 401);
+}

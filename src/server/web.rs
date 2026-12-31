@@ -342,7 +342,7 @@ impl WebState {
         }
     }
 
-    fn platform(&self) -> &crate::platform::Platform {
+    pub(super) fn platform(&self) -> &crate::platform::Platform {
         self.platform.get_or_init(crate::platform::detect)
     }
 }
@@ -729,7 +729,7 @@ fn presets(api: &Api) -> Value {
     v
 }
 
-fn plan(api: &Api, b: &Value) -> ApiResult<Output> {
+pub(super) fn plan(api: &Api, b: &Value) -> ApiResult<Output> {
     let spec = str_field(b, &["model", "spec"]).ok_or_else(|| ApiError::bad("plan: no \"model\"").param("model"))?;
     let shown = spec;
     let spec = base_of(spec);
@@ -1133,7 +1133,7 @@ fn status(api: &Api, w: &WebState) -> Value {
     })
 }
 
-fn catalog(api: &Arc<Api>, w: &WebState) -> Value {
+pub(super) fn catalog(api: &Arc<Api>, w: &WebState) -> Value {
     let cache_dir = api.models.cache_dir();
     let mut hw = crate::advisor::Hardware::from_platform(w.platform(), crate::platform::DevicePref::Auto, cache_dir);
     let rates = *lock(&w.rates);
