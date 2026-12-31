@@ -808,6 +808,28 @@ unsafe fn mx_block(p: *const u8, bias: i8) -> ([__m512i; 4], __m256) {
     (w, mx_scales(p))
 }
 
+/// Decode eight Q8_0 or MXFP4 blocks. For multiple tokens, transpose
+/// the packed words to match the activation columns.
+#[inline(always)]
+unsafe fn symmetric_weights<const TC: usize, const MX: bool>(p: *const u8) -> ([__m512i; 4], __m256) {
+    let (w, s) = if MX {
+        mx_block(p, -128)
+    } else {
+        let d: [u16; 8] = std::array::from_fn(|i| p.add(i * 34).cast::<u16>().read_unaligned());
+        let s = _mm256_cvtph_ps(_mm_loadu_si128(d.as_ptr().cast()));
+        let mut w = [_mm512_setzero_si512(); 4];
+        for (i, vw) in w.iter_mut().enumerate() {
+            let q = p.add(i * 68 + 2);
+            let a = _mm256_loadu_si256(q.cast());
+            let b = _mm256_loadu_si256(q.add(34).cast());
+            let v = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(a), b);
+            *vw = _mm512_xor_si512(v, _mm512_set1_epi8(-128));
+        }
+        (w, s)
+    };
+    (weight_words::<TC>(w), s)
+}
+
 /// Eight consecutive Q8_0 or MXFP4 blocks, keeping both 16-value dot products of
 /// each block separate until after applying the float scale. Flipping the
 /// high bit adds 128 to each signed byte for `vpdpbusd`. `n32h` supplies
@@ -826,68 +848,60 @@ unsafe fn rows_symmetric<const TC: usize, const MX: bool>(
     r1: usize,
     packed: &[[__m512i; 4]],
 ) {
-    let twice = _mm512_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7);
     let n = m.n_in;
     let ahead = stream_ahead(m);
+    let size = if MX { 8 * 17 } else { 8 * 34 };
+    if TC >= 2 {
+        let ahead = 2 * ahead;
+        let mut r = r0;
+        while r < r1 {
+            let rr = (r1 - r).min(2);
+            let mut acc = [_mm256_setzero_ps(); 2];
+            let a = m.row(r).chunks_exact(size);
+            let b = m.row(r + rr - 1).chunks_exact(size);
+            let future = (r + ahead < r1).then(|| m.row(r + ahead).as_ptr());
+            let future_b = (r + ahead + 1 < r1).then(|| m.row(r + ahead + 1).as_ptr());
+            for (sb, (a, b)) in a.zip(b).enumerate() {
+                prefetch_step(future, sb, size);
+                prefetch_step(future_b, sb, size);
+                let (wa, sa) = symmetric_weights::<TC, MX>(a.as_ptr());
+                let (wb, scale_b) = symmetric_weights::<TC, MX>(b.as_ptr());
+                let mut p = pair_terms::<TC, 128>(x, packed, n, sb, [wa, wb], [per16(sa), per16(scale_b)]);
+                // Lane 2b holds block b's sum of two scaled half-blocks.
+                for row in &mut p {
+                    for v in row {
+                        *v = _mm512_add_ps(*v, _mm512_permute_ps::<0xb1>(*v));
+                    }
+                }
+                add_block_pair(&p, &mut acc);
+            }
+            store_pair::<TC>(acc, y, ys, r, rr);
+            r += rr;
+        }
+        return;
+    }
+
+    // Keep the one-token reads sequential. Form all eight sums at
+    // once, then add the even lanes in block order.
     for r in r0..r1 {
         let future = (r + ahead < r1).then(|| m.row(r + ahead).as_ptr());
-        let mut acc = [0f32; TC];
-        // Four tokens or more: their sums side by side ([`add_blocks_by_column`]).
-        let mut accv = _mm256_setzero_ps();
-        let mut tv = [_mm512_setzero_ps(); TC];
-        let ts = if MX { 17 } else { 34 };
-        for (sb, b) in m.row(r).chunks_exact(8 * ts).enumerate() {
-            prefetch_step(future, sb, 8 * ts);
-            let p = b.as_ptr();
-            let (w, s) = if MX {
-                mx_block(p, -128)
-            } else {
-                let d: [u16; 8] = std::array::from_fn(|i| p.add(i * 34).cast::<u16>().read_unaligned());
-                let s = _mm256_cvtph_ps(_mm_loadu_si128(d.as_ptr().cast()));
-                let w = std::array::from_fn(|i| {
-                    let q = p.add(i * 68 + 2);
-                    let a = _mm256_loadu_si256(q.cast());
-                    let b = _mm256_loadu_si256(q.add(34).cast());
-                    let v = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(a), b);
-                    _mm512_xor_si512(v, _mm512_set1_epi8(-128))
-                });
-                (w, s)
-            };
-            let w = weight_words::<TC>(w);
-            for (c, a) in acc.iter_mut().enumerate() {
-                let at = c * n + sb * QK_K;
-                let off = _mm512_loadu_si512(x.n32h.add(at / 16).cast());
-                let sum = group_dot::<TC>(w, x, packed, at, _mm512_slli_epi32::<2>(off));
-                let xs = _mm256_mul_ps(s, _mm256_loadu_ps(x.s.add(at / 32)));
-                let scales = _mm512_permutexvar_ps(twice, _mm512_castps256_ps512(xs));
-                let p = _mm512_mul_ps(scales, _mm512_cvtepi32_ps(sum));
-                if TC >= 4 {
-                    // Lane 2b: block b's `p0 + p1` (the same bits either way round).
-                    tv[c] = _mm512_add_ps(p, _mm512_permute_ps::<0b10_11_00_01>(p));
-                    continue;
-                }
-                let mut terms = [0f32; 16];
-                _mm512_storeu_ps(terms.as_mut_ptr(), p);
-                for pair in terms.as_chunks::<2>().0 {
-                    *a += pair[0] + pair[1];
-                }
-            }
-            if TC >= 4 {
-                add_blocks_by_column(&tv, &mut accv);
+        let mut acc = 0f32;
+        for (sb, b) in m.row(r).chunks_exact(size).enumerate() {
+            prefetch_step(future, sb, size);
+            let (w, s) = symmetric_weights::<1, MX>(b.as_ptr());
+            let at = sb * QK_K;
+            let off = _mm512_loadu_si512(x.n32h.add(at / 16).cast());
+            let sum = group_dot::<1>(w, x, packed, at, dot_bias::<128>(off));
+            let xs = _mm256_mul_ps(s, _mm256_loadu_ps(x.s.add(at / 32)));
+            let p = _mm512_mul_ps(per16(xs), _mm512_cvtepi32_ps(sum));
+            let t = _mm512_add_ps(p, _mm512_permute_ps::<0xb1>(p));
+            let mut terms = [0f32; 16];
+            _mm512_storeu_ps(terms.as_mut_ptr(), t);
+            for pair in terms.as_chunks::<2>().0 {
+                acc += pair[0];
             }
         }
-        store_cols::<TC>(&acc, accv, y, ys, r);
-    }
-}
-
-/// Row `r`'s outputs for TC tokens into `y[c * ys + r]`: `acc`, or from four tokens on the lanes
-/// of `accv`.
-#[inline(always)]
-unsafe fn store_cols<const TC: usize>(acc: &[f32; TC], accv: __m256, y: *mut f32, ys: usize, r: usize) {
-    let mut v = [0f32; 8];
-    _mm256_storeu_ps(v.as_mut_ptr(), accv);
-    for c in 0..TC {
-        *y.add(c * ys + r) = if TC >= 4 { v[c] } else { acc[c] };
+        *y.add(r) = acc;
     }
 }
 
@@ -1503,6 +1517,12 @@ unsafe fn add_blocks_by_column<const TC: usize>(t: &[__m512; TC], acc: &mut __m2
         std::array::from_fn(|k| _mm512_castps_si512(_mm512_mask_permute_ps::<0b10_11_00_01>(col(2 * k), 0xAAAA, col(2 * k + 1))));
     // 128-bit lane j of `lo01`: block 2j of columns 0-3 with `lo23`'s of columns 4-7; `hi*`: 2j + 1.
     let (lo01, hi01) = (_mm512_unpacklo_epi64(b[0], b[1]), _mm512_unpackhi_epi64(b[0], b[1]));
+    // Four columns fill one 128-bit lane. Skip the empty second
+    // half and add each pair of blocks directly.
+    if TC == 4 {
+        *acc = add_quad([_mm512_castsi512_ps(lo01), _mm512_castsi512_ps(hi01)], *acc);
+        return;
+    }
     let (lo23, hi23) = (_mm512_unpacklo_epi64(b[2], b[3]), _mm512_unpackhi_epi64(b[2], b[3]));
     let (i0, i1) = (
         _mm512_setr_epi64(0, 1, 8, 9, 2, 3, 10, 11),
@@ -1527,6 +1547,21 @@ unsafe fn add_blocks_by_column<const TC: usize>(t: &[__m512; TC], acc: &mut __m2
         for hi in [false, true] {
             *acc = _mm256_add_ps(*acc, half(q[h], hi));
             *acc = _mm256_add_ps(*acc, half(q[h + 1], hi));
+        }
+    }
+}
+
+/// Accumulate both rows together when they fit in eight columns.
+#[inline(always)]
+unsafe fn add_block_pair<const TC: usize>(p: &[[__m512; TC]; 2], acc: &mut [__m256; 2]) {
+    match TC {
+        2 => add_blocks_by_column::<4>(p.as_flattened().try_into().unwrap(), &mut acc[0]),
+        3 => add_blocks_by_column::<6>(p.as_flattened().try_into().unwrap(), &mut acc[0]),
+        4 => add_blocks_by_column::<8>(p.as_flattened().try_into().unwrap(), &mut acc[0]),
+        _ => {
+            for k in 0..2 {
+                add_blocks_by_column(&p[k], &mut acc[k])
+            }
         }
     }
 }
