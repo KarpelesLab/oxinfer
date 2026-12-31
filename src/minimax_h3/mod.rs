@@ -23,6 +23,7 @@ pub mod encode;
 pub mod lora;
 pub mod ref2va;
 mod stack_dev;
+pub mod taeh3;
 #[doc(hidden)]
 pub mod tiny;
 pub mod vae;

@@ -163,6 +163,7 @@ pub(crate) struct Engine {
     gn: F,
     /// `magi2::wan_vae`'s: frame sums, `AvgDown3D` / `DupUp3D`, the attention's pieces.
     add: F,
+    relu: F,
     fold_down: F,
     fold_up: F,
     qkv_part: F,
@@ -302,6 +303,7 @@ impl Engine {
         let (conv, conv_h, conv_h1, max, rms) = (get("vconv")?, get("vconv_h")?, get("vconv_h1")?, get("vmax")?, get("vrms")?);
         let conv_h3 = get("vconv_h3")?;
         let (gn_part, gn_fin, gn) = (get("vgn_part")?, get("vgn_fin")?, get("vgn")?);
+        let relu = get("vrelu")?;
         let (add, fold_down, fold_up) = (get("vadd")?, get("vfold_down")?, get("vfold_up")?);
         let (qkv_part, softmax) = (get("vqkv_part")?, get("vsoftmax")?);
         let mut stream = std::ptr::null_mut();
@@ -323,6 +325,7 @@ impl Engine {
             gn_fin,
             gn,
             add,
+            relu,
             fold_down,
             fold_up,
             qkv_part,
@@ -372,6 +375,12 @@ impl Engine {
 
     /// `f` over a pass's buffers and the weights on the device.
     pub(crate) fn pass<T>(&self, f: impl FnOnce(&mut Pass) -> Result<T>) -> Option<T> {
+        self.run(crate::cuda::integrated(), f)
+    }
+
+    /// Small, fixed VAEs such as TAEH3 can keep their filters between
+    /// passes. The engine still releases the activations on every return.
+    pub(crate) fn run<T>(&self, keep_weights: bool, f: impl FnOnce(&mut Pass) -> Result<T>) -> Option<T> {
         let mut st = self.state.lock().unwrap();
         if unsafe { self.x.cuCtxSetCurrent(self.ctx) } != 0 {
             return None;
@@ -391,7 +400,7 @@ impl Engine {
             unsafe { self.x.cuMemFree_v2(p) };
         }
         debug(&format!("a pass took {:.2} GB of buffers", pool.bytes.get() as f64 / 1e9));
-        if !crate::cuda::integrated() || out.is_err() {
+        if !keep_weights || out.is_err() {
             self.free_weights(&mut st);
         }
         match out {
@@ -951,6 +960,20 @@ impl<'p> Pass<'p, '_> {
 
     fn launch_flat(&self, f: F, n: usize, args: &mut [*mut c_void]) -> Result<()> {
         self.go(f, (n.div_ceil(256) as u32, 1), 256, args)
+    }
+
+    /// ReLU of one whole, unshared output frame. Modification invalidates
+    /// the maximum used to scale it for subsequent tensor-core products.
+    pub(crate) fn relu(&self, x: &mut DFrame<'p>, npix: usize) -> Result<()> {
+        let n = npix.checked_mul(x.stride).ok_or_else(|| anyhow!("ReLU frame is too large"))?;
+        let buf = Rc::get_mut(&mut x.buf).ok_or_else(|| anyhow!("shared ReLU input"))?;
+        if x.off != 0 || n != buf.floats {
+            bail!("partial ReLU frame");
+        }
+        *buf.max.get_mut() = None;
+        let count = n as u64;
+        let mut args = [&buf.p as *const _ as *mut c_void, &count as *const _ as *mut c_void];
+        self.launch_flat(self.e.relu, n, &mut args)
     }
 
     /// `a + b`, two frames of one layout.

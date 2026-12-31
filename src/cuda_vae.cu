@@ -425,6 +425,12 @@ extern "C" __global__ void __launch_bounds__(128) vconv_h(VConvHP p) { vconv_h_b
 extern "C" __global__ void __launch_bounds__(128) vconv_h1(VConvHP p) { vconv_h_body<false>(p); }
 extern "C" __global__ void __launch_bounds__(128) vconv_h3(VConvHP p) { vconv_h_body<true, true>(p); }
 
+// ReLU of a freshly computed TAEH3 frame (including any zero padding).
+extern "C" __global__ void __launch_bounds__(256) vrelu(float* x, u64 n) {
+    u64 i = (u64)blockIdx.x * 256 + threadIdx.x;
+    if (i < n) x[i] = fmaxf(0.0f, x[i]);
+}
+
 // ---- MAGI-2's Wan2.2 VAE (`magi2::wan_vae`): sums of frames, the parameter-free shortcuts of its
 // down and up blocks, and the pieces of its middle block's attention.
 
