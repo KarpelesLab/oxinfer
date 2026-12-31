@@ -4,7 +4,7 @@
 //! (`OXINFER_DEC_MOE_FUSE=0`), on the tiny random checkpoints of Qwen3.5 (the routed experts
 //! adding after the shared expert) and Qwen4 (the routed experts storing, the gated shared expert
 //! adding after them): the logits of a prompt and of greedy steps bit for bit, with bf16, Q8 and
-//! Q4 weights; and batched steps of three sessions (`QwenModel::forward_batch`, the multi-token
+//! Q4 weights; and batched steps of three to sixteen sessions (`QwenModel::forward_batch`, the multi-token
 //! plan's rows) both ways, bit for bit each other and the sessions' one-token steps.
 //!
 //! Its own test binary: it installs the process-wide GPU backend and sets the switch, which each
@@ -61,26 +61,35 @@ fn moe_stages_keep_the_bits() {
                 assert!(a.iter().all(|v| v.is_finite()), "{what} {quant:?}, row {i}: finite logits");
                 assert_eq!(bits(b), bits(a), "{what} {quant:?}, row {i}: logits");
             }
-            // Three sessions as the rows of batched steps (each step's logits, session by
-            // session), and with `alone` the same sessions' one-token steps.
+            // On M3, move Qwen3.5 sessions between the 8- and 16-row
+            // plans, leaving some sessions idle at each smaller step.
+            let wide = what == "qwen35" && oxinfer::gpu::active().unwrap().wide_qwen4_rows() && !oxinfer::batch::fast_for(16);
+            let count = if wide { 16 } else { 3 };
             let rows = |fuse: &str, alone: bool| {
                 let m = load(fuse);
-                let mut ss: Vec<_> = (0..3).map(|_| m.new_session()).collect();
+                let mut ss: Vec<_> = (0..count).map(|_| m.new_session()).collect();
                 let mut toks: Vec<u32> = ss
                     .iter_mut()
                     .enumerate()
-                    .map(|(i, s)| argmax(&m.forward(s, &prompt[..9 + 7 * i])))
+                    .map(|(i, s)| {
+                        let len = if wide { 8 + i } else { 9 + 7 * i };
+                        argmax(&m.forward(s, &prompt[..len]))
+                    })
                     .collect();
                 let before = QwenModel::gpu_row_steps();
                 let mut out = Vec::new();
-                for _ in 0..12 {
+                for step in 0..12 {
+                    let n = if wide { [3, 9, 12, 16][step % 4] } else { count };
+                    let active = &mut ss[..n];
                     let got: Vec<Vec<f32>> = if alone {
-                        ss.iter_mut().zip(&toks).map(|(s, &t)| m.forward(s, &[t])).collect()
+                        active.iter_mut().zip(&toks).map(|(s, &t)| m.forward(s, &[t])).collect()
                     } else {
-                        let mut refs: Vec<_> = ss.iter_mut().collect();
-                        m.forward_batch(&mut refs, &toks)
+                        let mut refs: Vec<_> = active.iter_mut().collect();
+                        m.forward_batch(&mut refs, &toks[..n])
                     };
-                    toks = got.iter().map(|l| argmax(l)).collect();
+                    for (tok, row) in toks.iter_mut().zip(&got) {
+                        *tok = argmax(row);
+                    }
                     out.push(got);
                 }
                 if !alone {

@@ -180,10 +180,18 @@ impl QwenModel<'_> {
         if self.gpu_decode_on()
             && let Some(be) = crate::gpu::active()
         {
-            // Metal uses the exact verification plan up to 16 rows. GB10
-            // can also keep the expert and recurrent steps together when
+            // Metal's exact 16-token plan has a Gated DeltaNet state
+            // per row for Qwen4 and Qwen3.5-style MoE models. GB10 can
+            // also keep Qwen4's expert and recurrent steps together when
             // the dense projections take two 16-row sweeps.
-            let wide = b > 8 && self.exp.is_some() && be.wide_qwen4_rows() && !crate::batch::fast_for(b);
+            let wide = b > 8
+                && be.wide_qwen4_rows()
+                && !crate::batch::fast_for(b)
+                && (self.exp.is_some()
+                    || (be.name() == "metal"
+                        && self.stream.is_none()
+                        && self.cfg.num_experts.is_some()
+                        && self.layers.iter().any(|l| matches!(l.mixer, Mixer::Gdn(_)))));
             let width = if !wide {
                 8
             } else if be.name() == "metal" {
@@ -281,7 +289,7 @@ impl QwenModel<'_> {
     /// `OXINFER_BATCH_TRACE=1` says why).
     fn gpu_step_rows(&self, sess: &mut [&mut QwenSession], tokens: &[u32]) -> Option<Vec<Vec<f32>>> {
         let b = tokens.len();
-        let why = if !(2..=QWEN4_ROWS).contains(&b) || (b > 8 && self.exp.is_none()) {
+        let why = if !(2..=QWEN4_ROWS).contains(&b) || (b > MULTI_TOKENS && self.exp.is_none()) {
             Some("more rows than a plan's")
         } else if self.stream.is_some() && (self.exp.is_some() || !streamed_rows()) {
             Some("streamed weights")
@@ -320,7 +328,7 @@ impl QwenModel<'_> {
             return l;
         }
         // (Streamed weights: the exact rows, the plans that enter units.)
-        let plan = self.gpu_multi_plan(&[], 8, crate::batch::fast_for(b) && self.stream.is_none())?;
+        let plan = self.gpu_rows_plan(b, crate::batch::fast_for(b) && self.stream.is_none())?;
         let _timer = prof::start(Cat::Matmul);
         let cfg = &self.cfg;
         let (h, v) = (cfg.hidden_size, cfg.vocab_size);
