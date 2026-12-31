@@ -2022,6 +2022,30 @@ pub(crate) struct ColdCounters {
 
 type ExpertKey = (u32, u32);
 
+/// The raw file entry. Table-only weights also keep their f32 scales
+/// and lookup tables in this buffer, after the on-disk bytes.
+struct ColdRead<'a> {
+    expert: usize,
+    entry: &'a ColdEntry,
+    gu: Option<GgmlType>,
+    dn: Option<GgmlType>,
+    /// Number of f32 scale and table entries for gate/up and down.
+    floats: (usize, usize),
+    buf: Box<[u64]>,
+}
+
+impl ColdRead<'_> {
+    fn raw(&mut self) -> &mut [u8] {
+        &mut words_as_bytes(&mut self.buf)[..self.entry.nbytes]
+    }
+}
+
+fn words_as_bytes(words: &mut [u64]) -> &mut [u8] {
+    // SAFETY: the whole slice is initialized, with no padding.
+    // Every byte pattern is valid and the borrow remains exclusive.
+    unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast(), std::mem::size_of_val(words)) }
+}
+
 struct ColdLookup {
     expert: usize,
     priority: u64,
@@ -2438,9 +2462,30 @@ impl ColdStore {
         if miss.is_empty() {
             return Ok(items.iter_mut().map(take).collect());
         }
+        let expert = |j: usize| items[miss[j]].expert;
+        // During decode a layer can have fewer misses than workers. Read
+        // large entries in pieces so the idle workers can help. For wide
+        // prompts each worker can already read and convert a whole entry.
+        const PIECE: usize = 128 << 10;
+        let split = miss.len() < crate::pool::threads()
+            && miss
+                .iter()
+                .all(|&i| self.index[l].get(&(items[i].expert as u32)).is_some_and(|e| e.nbytes >= 2 * PIECE));
+        let ready = if split {
+            let mut reads = (0..miss.len()).map(|j| self.prepare(l, expert(j))).collect::<Result<Vec<_>>>()?;
+            self.read_parts(l, &mut reads, counters, PIECE)?;
+            reads.into_iter().map(|read| Mutex::new(Some(read))).collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let loaded: Vec<Mutex<Option<Result<ExpertW<'static>>>>> = miss.iter().map(|_| Mutex::new(None)).collect();
         let run = |j: usize| {
-            *loaded[j].lock().unwrap() = Some(self.load(l, items[miss[j]].expert, counters));
+            let input = if let Some(slot) = ready.get(j) {
+                Ok(slot.lock().unwrap().take().unwrap())
+            } else {
+                self.read_one(l, expert(j), counters)
+            };
+            *loaded[j].lock().unwrap() = Some(input.and_then(|read| self.convert(l, read)));
         };
         if miss.len() == 1 {
             run(0);
@@ -2504,13 +2549,40 @@ impl ColdStore {
         vec![0u64; words].into_boxed_slice()
     }
 
-    /// Reads and decodes cold expert `e` of layer `l`. A single backing allocation
-    /// holds any table codes together with their f32 row scales and tables.
-    fn load(&self, l: usize, e: usize, counters: &ColdCounters) -> Result<ExpertW<'static>> {
+    fn read_one(&self, l: usize, e: usize, counters: &ColdCounters) -> Result<ColdRead<'_>> {
+        let mut read = self.prepare(l, e)?;
+        self.read_entry_at(l, e, 0, read.raw())?;
+        counters.note(0, 0, read.entry.nbytes as u64);
+        Ok(read)
+    }
+
+    /// Split the reads into disjoint, independently scheduled pieces. A
+    /// failed read leaves the whole group out of the cache.
+    fn read_parts(&self, l: usize, reads: &mut [ColdRead], counters: &ColdCounters, size: usize) -> Result<()> {
+        let mut tasks = Vec::new();
+        for input in reads {
+            let e = input.expert;
+            for (j, part) in input.raw().chunks_mut(size).enumerate() {
+                tasks.push((e, j * size, Mutex::new(part)));
+            }
+        }
+        let error = std::sync::OnceLock::new();
+        crate::pool::run(tasks.len(), &|i| {
+            let (e, start, dst) = &tasks[i];
+            let mut dst = dst.lock().unwrap();
+            if let Err(err) = self.read_entry_at(l, *e, *start, &mut dst) {
+                let _ = error.set(err);
+            } else {
+                counters.note(0, 0, dst.len() as u64);
+            }
+        });
+        error.into_inner().map_or(Ok(()), Err)
+    }
+
+    fn prepare(&self, l: usize, e: usize) -> Result<ColdRead<'_>> {
         let ent = self.index[l]
             .get(&(e as u32))
             .with_context(|| format!("layer {l}: expert {e} is not in the cold file"))?;
-        let f = self.files[l].as_ref().context("no cold file")?;
         let (h, mi) = self.dims[l];
         // (None: nvfp4r, decoded on its own, no scales or table in the buffer.)
         let kd = |f: &str| -> Result<Option<GgmlType>> {
@@ -2522,6 +2594,29 @@ impl ColdStore {
             }
         };
         let (gk, dk) = (kd(&ent.gu_fmt)?, kd(&ent.dn_fmt)?);
+        let (gf, df) = (gk.map_or(0, |k| 2 * mi + table_len(k)), dk.map_or(0, |k| h + table_len(k)));
+        let extra = if gk.is_some() && dk.is_some() { (gf + df).div_ceil(2) } else { 0 };
+        let buf = self.buffer(ent.nbytes.div_ceil(8) + extra);
+        Ok(ColdRead {
+            expert: e,
+            entry: ent,
+            gu: gk,
+            dn: dk,
+            floats: (gf, df),
+            buf,
+        })
+    }
+
+    fn convert(&self, l: usize, input: ColdRead) -> Result<ExpertW<'static>> {
+        let ColdRead {
+            expert: e,
+            entry: ent,
+            gu: gk,
+            dn: dk,
+            floats: (gf, df),
+            buf,
+        } = input;
+        let (h, mi) = self.dims[l];
         // Both matrices can borrow a single read buffer on a table-only
         // expert. An NVFP4 side owns repacked blocks instead. Keep only
         // the *other* side's codes in that case, and return the original
@@ -2534,26 +2629,24 @@ impl ColdStore {
         };
         let code_bytes = keep.unwrap_or(ent.nbytes);
         ensure!(code_bytes <= ent.nbytes, "layer {l}, expert {e}: codes past the entry");
-        let (gf, df) = (gk.map_or(0, |k| 2 * mi + table_len(k)), dk.map_or(0, |k| h + table_len(k)));
-        let mut staging = keep.map(|_| self.buffer(ent.nbytes.div_ceil(8)));
         let words = code_bytes.div_ceil(8);
-        let mut buf = self.buffer(words + (gf + df).div_ceil(2));
+        let (mut staging, mut buf) = if keep.is_some() {
+            (Some(buf), self.buffer(words + (gf + df).div_ceil(2)))
+        } else {
+            (None, buf)
+        };
         let (code_w, fl_w) = buf.split_at_mut(words);
-        fn bytes(words: &mut [u64]) -> &mut [u8] {
-            // SAFETY: the whole slice is initialized, with no padding.
-            // Every byte pattern is valid and the borrow remains exclusive.
-            unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast(), std::mem::size_of_val(words)) }
-        }
         // SAFETY: fl_w holds at least ceil((gf + df) / 2) u64s, aligned
         // for f32 and disjoint from code_w. Every f32 bit pattern is valid.
         let fl = unsafe { std::slice::from_raw_parts_mut(fl_w.as_mut_ptr().cast::<f32>(), gf + df) };
         let (raw, mut compact) = if let Some(temp) = &mut staging {
-            (&mut bytes(temp)[..ent.nbytes], Some(&mut bytes(code_w)[..code_bytes]))
+            (
+                &mut words_as_bytes(temp)[..ent.nbytes],
+                Some(&mut words_as_bytes(code_w)[..code_bytes]),
+            )
         } else {
-            (&mut bytes(code_w)[..ent.nbytes], None)
+            (&mut words_as_bytes(code_w)[..ent.nbytes], None)
         };
-        pread(f, raw, ent.offset).with_context(|| format!("layer {l}: reading cold expert {e}"))?;
-        counters.note(0, 0, ent.nbytes as u64);
         let mut parts: HashMap<(&str, &str), (usize, usize)> = HashMap::new();
         let mut pos = 0;
         for p in &ent.parts {

@@ -1617,6 +1617,50 @@ fn repacked_cold_experts_release_the_source_immediately() {
 }
 
 #[test]
+fn cold_reads_in_pieces_match_whole_entries_including_short_tails() {
+    let base = crate::testdir::path("lamq-pieces");
+    let split = base.join("split");
+    write_tiny_pack(&split, &base.join("twin"), true);
+    let files = ModelFiles::open(&split, false).unwrap();
+    let cold = files.lamq().unwrap().cold().unwrap();
+    // The two entries cover direct table weights and an NVFP4 side
+    // whose read buffer returns to the free list after conversion.
+    let counters = ColdCounters::default();
+    let mut reads = [cold.prepare(0, 2).unwrap(), cold.prepare(0, 3).unwrap()];
+    let bytes = reads.iter().map(|r| r.entry.nbytes as u64).sum::<u64>();
+    cold.read_parts(0, &mut reads, &counters, 127).unwrap();
+    assert_eq!(
+        counters.snapshot(),
+        ColdTraffic {
+            hits: 0,
+            misses: 0,
+            bytes_read: bytes
+        }
+    );
+    for mut read in reads {
+        let mut one = cold.read_one(0, read.expert, &counters).unwrap();
+        assert_eq!(read.raw(), one.raw());
+        let a = cold.convert(0, read).unwrap();
+        let b = cold.convert(0, one).unwrap();
+        for (u, v) in [(&a.gu, &b.gu), (&a.dn, &b.dn)] {
+            let (crate::model::Weight::Gguf(u), crate::model::Weight::Gguf(v)) = (&u.w, &v.w) else {
+                unreachable!()
+            };
+            assert_eq!(&*u.data, &*v.data);
+            assert_eq!(&*u.block_scales.as_ref().unwrap().s, &*v.block_scales.as_ref().unwrap().s);
+        }
+    }
+    assert_eq!(counters.snapshot().bytes_read, 2 * bytes);
+    let mut bad = cold.prepare(0, 2).unwrap();
+    bad.expert = usize::MAX;
+    assert!(cold.read_parts(0, &mut [bad], &counters, 4096).is_err());
+    assert_eq!(counters.snapshot().bytes_read, 2 * bytes);
+    assert_eq!(cold.stats().cached_bytes, 0);
+    drop(files);
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn cold_cache_recycles_after_the_last_reader_and_discards_failed_batches() {
     let base = crate::testdir::path("lamq-recycle");
     let split = base.join("split");

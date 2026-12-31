@@ -874,6 +874,32 @@ other jobs on the host. In a separate check, every logit matched
 bit for bit for 68 prompt tokens and eight greedy steps at prompt
 chunk sizes of 3, 8 and 64.
 
+### CPU reads during generation
+
+A decode step often has fewer missing experts in a layer than CPU
+threads. If every missing entry is at least 256 KiB in that case,
+the workers read it in 128 KiB pieces and convert the complete entries
+in parallel. Each expert still counts as one miss. A larger batch can
+already keep the workers busy, so they read entire entries.
+
+The table compares whole reads with split reads on the same Linux
+machine and pack as above, with a 256 MiB cache, four runs per build
+in ABBA order twice. The raw prompt used the first 495 bytes of
+`tools/bench/corpus.txt` (119 tokens), followed by 32 greedy tokens.
+The read columns show median milliseconds per generated token in
+`--profile`'s `expert reads` phase, including conversion. The OS could
+serve reads from its file cache.
+
+| Router | Whole reads | Split reads | Previous tok/s | New tok/s |
+|---|---:|---:|---:|---:|
+| stock | 18.15 | 11.95 | 5.90 | 6.15 |
+| fast | 10.35 | 6.55 | 7.35 | 7.20 |
+
+The read phase took less time for both routers. Whole-model speed
+varied with other work on the host. Each router produced the same
+text in every run. A separate stock check matched every logit for
+68 prompt tokens and eight greedy steps at chunk sizes 3, 8 and 64.
+
 ## GPU expert cache in split packs (December 21)
 
 The pack's hot experts stay resident. On CUDA and Metal, the cache for cold
