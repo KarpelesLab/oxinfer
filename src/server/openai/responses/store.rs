@@ -147,7 +147,7 @@ impl Store {
 
 /// Called after the API has authenticated the request. A shared credential
 /// between peers does not identify the client. A keyless client must be local.
-fn owner(api: &Api, req: &ApiRequest) -> ApiResult<Owner> {
+pub(in crate::server) fn owner(api: &Api, req: &ApiRequest) -> ApiResult<Owner> {
     let key = req.bearer();
     if req.forwarded.is_some()
         || req.cluster.is_some()

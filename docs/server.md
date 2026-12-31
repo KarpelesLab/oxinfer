@@ -254,6 +254,22 @@ The default `background` is `auto`. As in the CLI, a transparent region
 channel. Use `transparent` to keep every alpha value or `opaque` for RGB.
 The model determines which pixels are transparent.
 
+### Image result metadata
+
+Each image in `data` and each completed streaming event includes the
+actual `size`, `seed`, `steps`, `step_unit`, `model`, `image_index`, batch
+size `n` and executing worker's `node` and `node_id`. `elapsed_seconds`
+includes model acquisition. `generation_seconds` counts generation on
+that worker. Both measure the batch through completion before PNG encoding.
+
+To replay an output, keep the same inputs and options. Use `seed_str`
+as the request's `seed` to preserve values larger than JavaScript's safe
+integer range. Use `requested_steps` when present, since an edit may run
+only part of the schedule. A seedless upscaler reports null. For a
+shared batch seed (`batch_seed:true`), replay the entire batch to obtain
+the same item. [MCP image IDs](mcp.md#reuse-a-generated-image) let an
+agent reuse the PNG without resending the bytes.
+
 ### Image progress
 
 `/v1/images/generations` and `/v1/images/edits` (also a `stream` form field) take `"stream": true`

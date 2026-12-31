@@ -16,6 +16,7 @@ pub(super) fn tools(_ctx: &Context<'_>) -> Vec<Value> {
     let inputs = json!({"type":["string","array"],"description":"Text or a list of native input items."});
     let file = json!({"type":"string","description":"Base64 file contents or a data:MIME;base64,… URL."});
     let files = json!({"oneOf":[file,{"type":"array","items":file,"minItems":1}]});
+    let picture = json!({"type":"string","description":"An earlier image_id from the same server and API key, inline base64 or a data:image/... URL."});
     let refs = json!({"type":"array","items":{"type":"string"},"description":"Media references in order. Prefer inline data: URLs."});
     let mut out = Vec::new();
     let mut inference = |name: &str, desc: &str, mut props: Value, required: &[&str]| {
@@ -102,19 +103,20 @@ pub(super) fn tools(_ctx: &Context<'_>) -> Vec<Value> {
 
     let mut image = json!({"prompt":text,"negative_prompt":text,"size":{"type":"string","description":"WIDTHxHEIGHT, e.g. 1024x512 for a panorama."},
         "background":{"enum":["auto","opaque","transparent"],"description":"Qwen-Image-2.1 only. Keep the PNG alpha channel with transparent."},
-        "steps":{"type":"integer","minimum":1},"seed":int,"guidance":number,"n":{"type":"integer","minimum":1,"maximum":10}});
+        "steps":{"type":"integer","minimum":1},"seed":{"type":["integer","string"],"description":"Unsigned 64-bit integer. Reuse seed_str for exact replay."},
+        "keep_image":{"type":"boolean","default":true,"description":"Retain PNGs in bounded memory for up to 30 minutes for reuse by image_id. Requires a direct authenticated or local client."},"guidance":number,"n":{"type":"integer","minimum":1,"maximum":10}});
     inference(
         "generate_image",
         "Generate one or more PNG images from text. Choose the configured panorama model for a 2:1 HunyuanWorld scene.",
         image.clone(),
         &["prompt"],
     );
-    image["image"] = files.clone();
-    image["mask"] = file.clone();
+    image["image"] = json!({"oneOf":[picture,{"type":"array","items":picture,"minItems":1}]});
+    image["mask"] = picture.clone();
     image["strength"] = number.clone();
     inference(
         "edit_image",
-        "Edit one or more inline images and return PNGs. For panorama inpainting provide a matching mask, white where repainting is desired.",
+        "Edit one or more images. Pass an image_id returned by generation or an earlier edit as image to reuse its pixels. For panorama inpainting provide a matching mask, white where repainting is desired.",
         image,
         &["image", "prompt"],
     );
@@ -147,21 +149,21 @@ pub(super) fn tools(_ctx: &Context<'_>) -> Vec<Value> {
     inference(
         "segment",
         "Find all matching objects with SAM 3 from an inline image and a short phrase, e.g. red cat. JSON returns pixel boxes [left, top, right, bottom], scores and one PNG per object. Use png for a combined mask or cutout for the objects on transparent pixels.",
-        json!({"image":file,"prompt":text,"threshold":{"type":"number","minimum":0,"maximum":1,"default":0.5},
+        json!({"image":picture,"prompt":text,"threshold":{"type":"number","minimum":0,"maximum":1,"default":0.5},
                 "mask_threshold":{"type":"number","minimum":0,"maximum":1,"default":0.5},"max_masks":{"type":"integer","minimum":1,"maximum":100},
                 "response_format":{"enum":["json","png","cutout","boxes"]}}),
         &["image", "prompt"],
     );
     inference(
         "depth",
-        "Estimate metric depth from an inline image or video. Use png or png16 for images, mp4 for video preview, json for measurements, or f32 for raw values.",
+        "Estimate metric depth from an inline image, earlier image_id or inline video. Use png or png16 for images, mp4 for video preview, json for measurements, or f32 for raw values.",
         json!({"file":file,"kind":{"enum":["image","video"],"default":"image"},"response_format":{"enum":["png","png16","json","mp4","f32"]},"focal_px":number,"include_depth":flag}),
         &["file"],
     );
     inference(
         "ocr",
         "Read text from an inline image. JSON includes boxes and confidence. Markdown requires LayoutNet.",
-        json!({"file":file,"response_format":{"enum":["json","text","markdown"]},"dpi":int}),
+        json!({"file":picture,"response_format":{"enum":["json","text","markdown"]},"dpi":int}),
         &["file"],
     );
     inference(
@@ -311,6 +313,9 @@ fn body(name: &str, args: &Value) -> Result<Value, String> {
 
 fn inference(ctx: &Context<'_>, name: &str, mut path: &str, args: &Value) -> Result<Value, String> {
     let mut data = body(name, args)?;
+    super::images::resolve(ctx, name, &mut data)?;
+    let keep_image =
+        matches!(name, "generate_image" | "edit_image") && data.as_object_mut().unwrap().remove("keep_image").is_none_or(|v| v == true);
     if name == "count_tokens" && data.get("input").is_some() {
         path = "/v1/responses/input_tokens";
     }
@@ -330,7 +335,7 @@ fn inference(ctx: &Context<'_>, name: &str, mut path: &str, args: &Value) -> Res
     } else {
         ctx.request("POST", path, &data)
     };
-    Ok(result(ctx, name, path, res))
+    Ok(result(ctx, name, path, res, keep_image))
 }
 
 /// Generate multipart headers ourselves, including filenames and extensions.
@@ -474,7 +479,7 @@ pub(super) fn call(ctx: &Context<'_>, name: &str, args: &Value) -> Option<Value>
         name,
         "voices" | "video_jobs" | "stored_response" | "cancel_response" | "delete_response" | "cancel_video" | "delete_video"
     ) {
-        lookup(name, args).map(|(method, path)| result(ctx, name, &path, ctx.request(method, &path, &Value::Null)))
+        lookup(name, args).map(|(method, path)| result(ctx, name, &path, ctx.request(method, &path, &Value::Null), false))
     } else {
         return None;
     };
@@ -559,7 +564,7 @@ fn attachments(name: &str, path: &str, mut value: Value) -> Value {
     result
 }
 
-fn result(ctx: &Context<'_>, name: &str, path: &str, response: ApiResponse) -> Value {
+fn result(ctx: &Context<'_>, name: &str, path: &str, response: ApiResponse, keep_image: bool) -> Value {
     if !(200..300).contains(&response.status) {
         return ctx.result(response);
     }
@@ -574,8 +579,11 @@ fn result(ctx: &Context<'_>, name: &str, path: &str, response: ApiResponse) -> V
             name,
             "generate_image" | "edit_image" | "speech" | "chat" | "isolate_audio" | "depth" | "segment"
         )
-        && let Ok(value) = serde_json::from_slice(&response.body)
+        && let Ok(mut value) = serde_json::from_slice(&response.body)
     {
+        if keep_image {
+            super::images::remember(ctx, &mut value);
+        }
         return attachments(name, path, value);
     }
     ctx.result(response)

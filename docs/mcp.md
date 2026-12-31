@@ -158,6 +158,11 @@ To find a chat model for a tool-using agent, call `oxinfer_models` with
   local chat models, administrators can check `local.capabilities` after a
   load for `image-input`, thinking, tools and context length.
 
+Administrators can also call `oxinfer_cache_list` with `components:true`
+to see dependencies such as SNAC, Depth Pro's focal estimator and
+LongCat's video base. Each component explains its role, an example
+parent model and how to use it. Load the parent for inference.
+
 Use **`oxinfer_catalog`** with any valid API key to search curated checkpoints.
 Combine `model`, `query`, `kind`, `action`, `family`, `moe`, `servable`, `capability` and
 `max_download_gb`. Use `capabilities` to require several features on the same
@@ -264,6 +269,38 @@ messages for vision. JSON objects appear in `structuredContent` and text
 in `content`. Images and audio use native MCP content blocks. A
 `content_index` in metadata points to the corresponding block. Video and
 other binary results use an embedded resource with a base64 `blob`.
+
+### Reuse a generated image
+
+For each generated or edited PNG, read `structuredContent.data[i]`.
+Save `seed_str` with the model, prompt, requested steps, size and any
+other inputs for replay. It preserves all 64 bits in JavaScript. `steps`
+counts work actually performed and `step_unit` distinguishes denoising
+steps, tokens and tiles. A deterministic upscaler has no seed. For
+`batch_seed:true` keep the batch settings and `image_index` too. The
+executing worker reports `node`, `node_id`, `elapsed_seconds` and
+`generation_seconds` for the batch.
+
+Pass the returned `image_id` directly to `oxinfer_edit_image` as `image`.
+For example, replace the sample ID below with the value from the first call.
+
+```json
+{"model":"heretic","image":"img_…","prompt":"Change the teapot to blue","seed":42}
+```
+
+You can mix IDs and inline images in a list. The same IDs work for
+`mask`, for `image` in segmentation and for `file` in OCR and still-image
+depth. Keep using the same MCP server and API key. The server resolves
+the pixels before routing, so an edit can run on a different worker.
+This requires no filesystem access, URL fetch or transfer through the model's context.
+
+The server keeps up to 128 images and 64 MiB of encoded PNGs in memory
+across callers. IDs expire after 30 minutes, on eviction or on restart.
+Use `keep_image:false` to skip storage. Only direct authenticated calls
+or trusted local clients can receive IDs. Native image content blocks
+are returned even if the server cannot retain the image.
+
+### Video jobs
 
 For video, call `oxinfer_video_jobs` with `action` set to `list`, `get` or
 `content`. The latter two take `id`. Retrieve completed content with

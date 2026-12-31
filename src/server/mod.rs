@@ -1224,6 +1224,7 @@ pub struct Api {
     /// Signs and checks the thinking blocks of `/v1/messages`.
     signer: sign::ThinkingSigner,
     responses: openai::responses::store::Store,
+    mcp_images: mcp::images::Images,
     /// The video jobs (`/v1/videos`).
     videos: video::Videos,
     /// The listener is a loopback address.
@@ -1347,6 +1348,7 @@ impl Api {
             web: opts.web.then(|| web::WebState::new(&opts)),
             work: Default::default(),
             responses: Default::default(),
+            mcp_images: Default::default(),
             signer: sign::ThinkingSigner::new(opts.thinking_key.as_deref()),
             learn: learn::Learn::new(opts.learn_dir.clone()),
             opts,

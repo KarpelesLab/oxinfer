@@ -3283,16 +3283,32 @@ fn mcp_generates_and_edits_an_inline_image() {
         let data = block["data"].as_str().unwrap();
         assert!(b64_decode(data).unwrap().starts_with(b"\x89PNG"));
         assert!(!r["content"][0]["text"].as_str().unwrap().contains(data));
-        data.to_owned()
+        (data.to_owned(), r["structuredContent"]["data"][0].clone())
     };
-    let png = image(
+    let (png, generated) = image(
         "oxinfer_generate_image",
-        json!({"model":"flux2","prompt":"a fox","size":"96x64","steps":1,"seed":1}),
+        json!({"model":"flux2","prompt":"a fox","size":"96x64","steps":1}),
     );
-    image(
+    assert!(generated["image_id"].as_str().unwrap().starts_with("img_"));
+    assert_eq!(generated["size"], "96x64");
+    assert_eq!(generated["steps"], 1);
+    assert!(generated["node"].is_string() && generated["elapsed_seconds"].is_number());
+    let (replay, result) = image(
+        "oxinfer_generate_image",
+        json!({"model":"flux2","prompt":"a fox","size":"96x64","steps":1,"keep_image":false,"seed":generated["seed_str"]}),
+    );
+    assert_eq!(png, replay);
+    assert!(result.get("image_id").is_none());
+    let (inline, _) = image(
         "oxinfer_edit_image",
         json!({"model":"flux2","prompt":"snow","image":format!("data:image/png;base64,{png}"),"steps":1,"seed":2}),
     );
+    let (by_id, edited) = image(
+        "oxinfer_edit_image",
+        json!({"model":"flux2","prompt":"snow","image":generated["image_id"],"steps":1,"seed":2}),
+    );
+    assert_eq!(by_id, inline);
+    assert!(edited["image_id"].is_string() && edited["image_id"] != generated["image_id"]);
     s.stop().unwrap();
 }
 
