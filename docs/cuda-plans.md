@@ -593,3 +593,11 @@ Logits matched solo steps on 2580 corpus tokens at widths 2 through
 17, 19, 24, 31 and 32, and on 550 tokens starting at position 2046
 at widths 9, 13, 16 and 17. The prompt hidden rows and three greedy
 traces above matched again.
+
+Qwen4 now reuses the calling thread's logits buffer and splits it
+across the CPU pool, as other Qwen models already did. The buffer
+holds about 15 MiB at 16 sessions. Over 72 timed steps the change
+took eight sessions from 188.3 / 190.3 to 192.0 / 191.9 tokens/s
+and 16 sessions from 231.2 / 233.6 to 237.3 / 236.3. All 714 tokens
+checked with the batch size changing from run to run matched solo
+logits.

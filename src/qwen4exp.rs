@@ -2682,7 +2682,7 @@ impl<'a> QwenModel<'a> {
             self.exp_gpu_pool(ex, s, pos);
         }
         let mut hidden = vec![0f32; b * h];
-        let mut logits = vec![0f32; b * v];
+        let mut logits = crate::qwen::batch::row_logits(b * v);
         let mut cap = vec![0f32; b * w];
         let ok = {
             let _timer = crate::prof::start(crate::prof::Cat::Matmul);
@@ -2718,7 +2718,7 @@ impl<'a> QwenModel<'a> {
                     states_lazy: true,
                 })
                 .collect();
-            plan.step_rows_capture(&mut rows, &mut hidden, Some(&mut logits), &mut cap)
+            plan.step_rows_capture(&mut rows, &mut hidden, Some(&mut logits[..b * v]), &mut cap)
         };
         if !ok {
             if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
@@ -2742,7 +2742,7 @@ impl<'a> QwenModel<'a> {
             s.rec_span = None;
             s.pos += 1;
         }
-        Some(self.prompt_heads(sess, &hidden, logits.chunks(v).map(<[f32]>::to_vec).collect()))
+        Some(self.prompt_heads(sess, &hidden, crate::qwen::batch::split_logits(logits, b, v)))
     }
 
     /// After a pass on the device at `pos` returned false: the n-gram contexts are cut back to

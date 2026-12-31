@@ -323,16 +323,7 @@ impl QwenModel<'_> {
             })
             .collect();
         let mut hidden = crate::kernels::zeros(b * h);
-        // The step's logits: a buffer this thread keeps from step to step (4.1 MB for 8 rows
-        // over a 128k vocabulary: made anew, its pages were touched at every step), split
-        // into the rows' own vectors across the pool.
-        thread_local! {
-            static LOGITS: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
-        }
-        let mut logits = LOGITS.with(|l| std::mem::take(&mut *l.borrow_mut()));
-        if logits.len() < b * v {
-            logits = crate::kernels::zeros(b * v);
-        }
+        let mut logits = row_logits(b * v);
         type Part<'a> = (
             &'a mut crate::gpu::decode::Slot,
             Vec<&'a mut LayerCache>,
@@ -420,9 +411,7 @@ impl QwenModel<'_> {
             s.rec_span = None;
             s.pos += 1;
         }
-        let rows = split_rows(&logits[..b * v], v);
-        LOGITS.with(|l| *l.borrow_mut() = logits);
-        Some(self.prompt_heads(sess, &hidden, rows))
+        Some(self.prompt_heads(sess, &hidden, split_logits(logits, b, v)))
     }
 }
 
@@ -439,6 +428,23 @@ fn streamed_rows() -> bool {
     {
         false
     }
+}
+
+// A thread can reuse the device's destination across steps. Sixteen rows
+// of Qwen4 logits occupy 15 MiB, otherwise faulted in anew at each step.
+thread_local! {
+    static LOGITS: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn row_logits(n: usize) -> Vec<f32> {
+    let logits = LOGITS.with(|l| std::mem::take(&mut *l.borrow_mut()));
+    if logits.len() < n { crate::kernels::zeros(n) } else { logits }
+}
+
+pub(crate) fn split_logits(logits: Vec<f32>, b: usize, v: usize) -> Vec<Vec<f32>> {
+    let rows = split_rows(&logits[..b * v], v);
+    LOGITS.with(|l| *l.borrow_mut() = logits);
+    rows
 }
 
 /// The rows of `v` each (`[rows, n]`) as vectors of their own, copied across the pool: megabytes
