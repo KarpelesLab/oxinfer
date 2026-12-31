@@ -11634,6 +11634,12 @@ mod tests {
                 let together = run_on(&fast, &[65], &rows, &zeros);
                 let split = run_on(&fast, &[32, 33], &rows, &zeros);
                 assert!(together.iter().zip(&split).all(|(a, b)| a.to_bits() == b.to_bits()));
+                // Reuse the same plan for a short step (expert matvecs) between
+                // grouped steps. Each path must fully overwrite its scratch.
+                let alternating = run_on(&fast, &[32, 1, 32], &rows, &zeros);
+                for i in (0..32 * h).chain(33 * h..65 * h) {
+                    assert_eq!(alternating[i].to_bits(), together[i].to_bits(), "{kg} / {kd}: output {i}");
+                }
             }
             let r1 = run(&one, &vec![1; n]);
             let scale = want.iter().fold(0f32, |m, v| m.max(v.abs()));
