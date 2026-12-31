@@ -1121,7 +1121,10 @@ __device__ __forceinline__ void packed_rows(const W& w, const float* x, float* y
 #endif
     };
     if constexpr (ROWS == 4) stage(0);
-#pragma unroll 1
+    // A single token leaves room for several independent loads.
+    // Keep the inner loop small for the multi-token accumulators.
+    constexpr int UNROLL = NT == 1 ? 4 : 1;
+#pragma unroll UNROLL
     for (u32 i = 0; i < n_in / 128; i++) {
         float4 v[ROWS];
         float f[ROWS];
@@ -1258,6 +1261,18 @@ __device__ __forceinline__ void mvft_body(const W& w, const float* x, float* y, 
     }
 #elif PACKED_MXFP4
     if (!mode && xs == n_in && ys == n_out && n_in % 128 == 0 && n_out % 2 == 0) {
+#if __CUDA_ARCH__ == 1210
+        // Nano's one-token steps. Fix the row strides and iteration
+        // counts so each lane can fetch four groups of codes at once.
+        if (nt == 1 && n_in == 4096) {
+            packed_rows<1>(w, x, y, 4096, n_out, 1);
+            return;
+        }
+        if (nt == 1 && n_in == 768) {
+            packed_rows<1>(w, x, y, 768, n_out, 1);
+            return;
+        }
+#endif
         if (nt <= 4)
             packed_rows<4>(w, x, y, n_in, n_out, nt);
         else
