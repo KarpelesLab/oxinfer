@@ -310,7 +310,7 @@ fn web_gui_and_management_api() {
                 .all(|v| v["accelerator"].is_string() && v["accel"]["decode"].is_string())
     }));
     assert_eq!(v["hardware"]["accelerators"][0]["backend"], "cpu");
-    // One family per model: its packagings name it, and one of each is proposed.
+    // Each model belongs to one family, which can have multiple packagings.
     let mut picks = std::collections::HashMap::new();
     for m in models {
         assert!(
@@ -319,7 +319,10 @@ fn web_gui_and_management_api() {
         );
         *picks.entry(m["family"].as_str().unwrap()).or_insert(0) += usize::from(m["family_pick"] == true);
     }
-    assert!(picks.len() < models.len() && picks.values().all(|&n| n == 1), "{picks:?}");
+    assert!(picks.len() < models.len());
+    // Neutrino-2 requires an external runtime. Only native families get a recommendation.
+    assert_eq!(picks.remove("neutrino-2"), Some(0));
+    assert!(picks.values().all(|&n| n == 1), "{picks:?}");
     // The status lists them too: the CPU first, then the GPUs (or a line saying there is none).
     let (st, body) = request_with(a, "GET", "/api/web/status", &local, "");
     assert_eq!(st, 200);
