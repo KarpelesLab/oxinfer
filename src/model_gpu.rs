@@ -1478,17 +1478,17 @@ impl Model<'_> {
         if b > 1 && !self.cfg.bidirectional() && crate::gpu::active().is_none() && sess.iter().all(|s| Self::hybrid_session(s)) {
             return self.host_rows(None, sess, tokens);
         }
-        // Only the GB10 single-plane NVFP4 kernels take the wider group.
+        // Only the GB10 single-plane NVFP4 and Q4_K kernels take the wider group.
         // Keep the usual small plan when at most eight sessions are active.
         let rows = if b > 8
             && self.cfg.glimmer
             && crate::model::device_act_planes(&self.cfg, self.act_planes) <= 1
             && self.stream.is_none()
             && self.gpu_decode_on()
-            && crate::gpu::active().is_some_and(|be| be.wide_glimmer_rows())
             && !crate::batch::fast_for(b)
             && self.layers.first().is_some_and(|l| {
-                l.act_scale.is_none() && matches!(&l.gate.w, super::Weight::Gguf(w) if w.kind == crate::ggml::GgmlType::NVFP4)
+                l.act_scale.is_none()
+                    && matches!(&l.gate.w, super::Weight::Gguf(w) if crate::gpu::active().is_some_and(|be|be.wide_glimmer_rows(w.kind)))
             })
             && self.hybrid().is_none()
         {

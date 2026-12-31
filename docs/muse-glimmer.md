@@ -169,6 +169,26 @@ input precision. For a busy server set the model options `parallel=16`
 and `max_batch=16` if the individual KV caches fit. The defaults remain
 four sessions and eight rows per batch.
 
+### CHiPS UD-Q4_K_XL on a DGX Spark
+
+The same comparison on the Q4_K file gives the following aggregate
+decode rates. Its CUDA kernel uses one output row per warp. As with
+NVFP4, the wider group shares the weight reads without changing the
+order of the sums within a session.
+
+| Sessions | Up to 8 rows per read | Up to 16 |
+|---:|---:|---:|
+| 9 | 61–63 | 103–111 |
+| 12 | 82 | 130 |
+| 16 | 106 | 144 |
+| 17 | 77–78 | 108 |
+| 24 | 105–106 | 130 |
+| 32 | 105–106 | 143–144 |
+
+All 756 comparisons at 137 tokens matched solo logits. The device test
+also checks the individual products, paired gates and joined projections
+with output padding at each width from 9 through 16.
+
 ## The model
 
 The decoder (`glimmer.rs`) is Gemma 3's layer with a few changes, and runs as a variant of the

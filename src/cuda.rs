@@ -1669,7 +1669,7 @@ struct GgKernels {
     pub(crate) mvqt: *mut c_void,
     pub(crate) mvqpt: *mut c_void,
     pub(crate) mvq3t: *mut c_void,
-    /// The same sweeps for 9 to 16 single-plane NVFP4 rows on GB10.
+    /// The same sweeps for 9 to 16 single-plane NVFP4 or Q4_K rows on GB10.
     pub(crate) mvqt16: *mut c_void,
     pub(crate) mvqpt16: *mut c_void,
     pub(crate) mvq3t16: *mut c_void,
@@ -3103,9 +3103,9 @@ impl CudaBackend {
                     ],
                 );
                 let get = |name: String| self.module_kernel(module, &name);
-                let nv16 = |kernel: &str| {
-                    if q8 && id == crate::ggml::GgmlType::NVFP4 as u32 && self.wide_glimmer_rows() {
-                        self.module_kernel(module, kernel).unwrap_or(std::ptr::null_mut())
+                let wide = |kernel: &str| {
+                    if q8 && crate::ggml::GgmlType::from_id(id).is_some_and(|kind| self.wide_glimmer_rows(kind)) {
+                        get(format!("{kernel}_{id}")).unwrap_or(std::ptr::null_mut())
                     } else {
                         std::ptr::null_mut()
                     }
@@ -3182,9 +3182,9 @@ impl CudaBackend {
                     mvqt: q8.then(|| get(format!("mvqt_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
                     mvqpt: q8.then(|| get(format!("mvqpt_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
                     mvq3t: q8.then(|| get(format!("mvq3t_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
-                    mvqt16: nv16("mvqt16_40"),
-                    mvqpt16: nv16("mvqpt16_40"),
-                    mvq3t16: nv16("mvq3t16_40"),
+                    mvqt16: wide("mvqt16"),
+                    mvqpt16: wide("mvqpt16"),
+                    mvq3t16: wide("mvq3t16"),
                     dq8_x: get("dq8_x".to_string())?,
                     dq8_t: get("dq8_t".to_string()).unwrap_or(std::ptr::null_mut()),
                     dq8_p: get("dq8_p".to_string()).unwrap_or(std::ptr::null_mut()),
@@ -6733,14 +6733,12 @@ impl Backend for CudaBackend {
         integrated()
     }
 
-    fn wide_glimmer_rows(&self) -> bool {
-        let kind = crate::ggml::GgmlType::NVFP4;
+    fn wide_glimmer_rows(&self, kind: crate::ggml::GgmlType) -> bool {
         self.sm == (12, 1)
             && self.integrated
             && decode::effective_planes(1) == 1
             && decode::mvqt_on()
-            && mvq_nvfp4(kind)
-            && mvqt_rows(kind as u32) == 4
+            && ((mvq_nvfp4(kind) && mvqt_rows(kind as u32) == 4) || (kind == crate::ggml::GgmlType::Q4_K && mvqt_rows(kind as u32) == 1))
     }
 
     fn wide_qwen4_rows(&self) -> bool {

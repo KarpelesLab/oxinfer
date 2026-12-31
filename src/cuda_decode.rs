@@ -456,25 +456,33 @@ fn gb10_router_tiles_match_single_steps() {
     }
 }
 
-/// The 9–16 row NVFP4 sweeps must give each session its own
+/// The 9–16 row NVFP4 and Q4_K sweeps must give each session its own
 /// single-row result. Check output padding, tails and fused gates too.
 #[test]
-fn gb10_nvfp4_wide_sweeps_match_rows() {
+fn gb10_wide_sweeps_match_rows() {
+    use crate::ggml::GgmlType;
+    check_glimmer_sweeps(GgmlType::NVFP4, 1088);
+    check_glimmer_sweeps(GgmlType::Q4_K, 1280);
+}
+
+#[cfg(test)]
+fn check_glimmer_sweeps(kind: crate::ggml::GgmlType, short: u32) {
     use crate::ggml::{GgmlType, GgufMatrix, random_blocks};
     use crate::gpu::Backend;
     let Some(be) = super::tests::backend() else { return };
-    if !be.wide_glimmer_rows() {
+    if !be.wide_glimmer_rows(kind) {
         return;
     }
     assert!(be.bind());
-    let kind = GgmlType::NVFP4;
     let mut seed = 17;
-    for n in [1088u32, 6656, 19968] {
+    for n in [short, 6656, 19968] {
         let (out, tail, ys) = (77u32, 23u32, 89u32);
         let ws = [out, out, tail].map(|height| {
             let bytes = random_blocks(kind, (height * n) as usize / kind.block_size(), &mut seed);
             let mut w = GgufMatrix::from_bytes(kind, &bytes, height as usize, n as usize).unwrap();
-            w.set_factor(1.23).unwrap();
+            if kind == GgmlType::NVFP4 {
+                w.set_factor(1.23).unwrap();
+            }
             be.upload_weight(&WeightRef::Gguf(&w)).unwrap()
         });
         let (k, _) = Wg::of(&ws[0]).unwrap();
