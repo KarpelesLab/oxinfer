@@ -206,8 +206,9 @@ fn set_gap(gaps: &mut [u8], group: usize, gap: usize) {
     let at = GAP_BITS * group;
     let v = (gap as u16) << (11 - at % 8);
     gaps[at / 8] |= (v >> 8) as u8;
-    if at % 8 > 3 {
-        gaps[at / 8 + 1] |= v as u8;
+    // The low byte is zero when the field fits in the first byte.
+    if let Some(next) = gaps.get_mut(at / 8 + 1) {
+        *next |= v as u8;
     }
 }
 
@@ -236,9 +237,8 @@ pub fn encode_parallel(weights: &[u16], pool: &Pool) -> Result<DFloat11> {
 
 fn encode_inner(weights: &[u16], pool: Option<&Pool>) -> Result<DFloat11> {
     let count = u32::try_from(weights.len())?;
-    // A split moves forward to a complete decoder block. Even at one
-    // bit per value, that moves fewer than half a chunk of input.
-    const MIN_CHUNK: usize = 2 * BYTES_PER_BLOCK * 8;
+    // Amortize the per-job histogram and scheduling overhead.
+    const MIN_CHUNK: usize = 65_536;
     let pool = pool.filter(|p| p.threads() > 1 && weights.len() >= 2 * MIN_CHUNK);
     let jobs = pool.map_or(1, |p| (p.threads() * 2).min(weights.len() / MIN_CHUNK));
     let step = weights.len() / jobs;
@@ -274,14 +274,15 @@ fn encode_inner(weights: &[u16], pool: Option<&Pool>) -> Result<DFloat11> {
     data.output_positions[blocks] = count;
     let mut dst = Chunk {
         start: 0,
+        first_group: 0,
         carry: (0, 0),
         exponents: &mut data.encoded_exponent,
         sign: &mut data.sign_mantissa,
         positions: &mut data.output_positions[..blocks],
         gaps: &mut data.gaps,
     };
-    // Pair each left-aligned code (up to 32 bits) with its length in
-    // the low six bits. One load fetches both.
+    // Keep the length in the low byte of each left-aligned code (up
+    // to 32 bits). One load fetches both.
     let mut words = [0u64; 256];
     for i in 0..256 {
         if lens[i] > 0 {
@@ -289,30 +290,29 @@ fn encode_inner(weights: &[u16], pool: Option<&Pool>) -> Result<DFloat11> {
         }
     }
     if let Some(pool) = pool {
-        // A chunk's histogram locates its first bit in the complete stream.
-        // Advance to the next block boundary so the chunks can write their
-        // four output slices independently, carrying any split codeword.
+        // Eight decoder groups occupy exactly five bytes of packed
+        // gaps. Round the histogram's bit count up to that boundary so
+        // workers can write disjoint slices. The split moves at most 511
+        // values even at one bit per value, well below MIN_CHUNK.
         let mut prefix = 0;
-        let mut block = 0;
         let mut work = Vec::with_capacity(jobs);
         for (i, part) in parts[..jobs - 1].iter().enumerate() {
             prefix += bit_count(part.get().unwrap()) as usize;
-            let end_block = prefix.div_ceil(BYTES_PER_BLOCK * 8);
-            let target = end_block * BYTES_PER_BLOCK * 8;
+            let end_group = prefix.div_ceil(8 * GROUP_BITS) * 8;
+            let target = end_group * GROUP_BITS;
             let mut end = step * (i + 1);
             let mut at = prefix;
             let mut next = (0, 0);
             while at < target {
                 let w = words[usize::from((weights[end] >> 7) as u8)];
-                let n = w as usize & 63;
+                let n = usize::from(w as u8);
                 if at + n > target {
-                    next = ((w & !63) << (target - at), at + n - target);
+                    next = ((w & !255) << (target - at), at + n - target);
                 }
                 at += n;
                 end += 1;
             }
-            work.push(Mutex::new(dst.take(end, end_block - block, next)));
-            block = end_block;
+            work.push(Mutex::new(dst.take(end, end_group, next)));
         }
         // Each lock belongs to one job, giving exclusive access to its
         // own output slices without raw pointers or a second copy.
@@ -326,9 +326,10 @@ fn encode_inner(weights: &[u16], pool: Option<&Pool>) -> Result<DFloat11> {
 
 /// Disjoint ranges of the four outputs whose sizes vary with the tensor.
 struct Chunk<'a> {
-    /// First input index, and any leading bits of the preceding code
-    /// (left-aligned suffix and its length).
+    /// First input index and first 64-bit group of this chunk.
     start: usize,
+    first_group: usize,
+    /// A split code's left-aligned suffix and its bit length.
     carry: (u64, usize),
     exponents: &'a mut [u8],
     sign: &'a mut [u8],
@@ -337,69 +338,86 @@ struct Chunk<'a> {
 }
 
 impl<'a> Chunk<'a> {
-    /// Split off a prefix, leaving the remaining input and its restart.
-    fn take(&mut self, end: usize, blocks: usize, next: (u64, usize)) -> Self {
+    /// Each chunk owns the positions of all decoder blocks starting
+    /// in its range of groups, even if it starts partway into a block.
+    fn take(&mut self, end: usize, end_group: usize, next: (u64, usize)) -> Self {
         let count = end - self.start;
+        let groups = end_group - self.first_group;
+        let blocks = end_group.div_ceil(THREADS_PER_BLOCK) - self.first_group.div_ceil(THREADS_PER_BLOCK);
         Self {
             start: std::mem::replace(&mut self.start, end),
+            first_group: std::mem::replace(&mut self.first_group, end_group),
             carry: std::mem::replace(&mut self.carry, next),
-            exponents: self.exponents.split_off_mut(..blocks * BYTES_PER_BLOCK).unwrap(),
+            exponents: self.exponents.split_off_mut(..groups * BYTES_PER_THREAD).unwrap(),
             sign: self.sign.split_off_mut(..count).unwrap(),
             positions: self.positions.split_off_mut(..blocks).unwrap(),
-            gaps: self.gaps.split_off_mut(..blocks * GAP_BYTES).unwrap(),
+            gaps: self.gaps.split_off_mut(..groups / 8 * GAP_BITS).unwrap(),
         }
     }
 
     fn emit(&mut self, weights: &[u16], words: &[u64; 256]) {
         let start = self.start;
         let weights = &weights[start..start + self.sign.len()];
-        let groups = self.exponents.len().div_ceil(BYTES_PER_THREAD);
-        if groups == 0 {
+        if self.exponents.is_empty() {
             return;
         }
         for (s, &w) in self.sign.iter_mut().zip(weights) {
             *s = ((w >> 8) & 128 | (w & 127)) as u8;
         }
-        let (mut buffer, mut total) = self.carry;
-        self.positions[0] = start as u32;
-        set_gap(self.gaps, 0, total);
-        // Two codes together fit a 64-bit group and cross at most one
-        // boundary. A missing member of the last pair has zero length.
-        for (i, pair) in weights.chunks(2).enumerate() {
-            let a = words[usize::from((pair[0] >> 7) as u8)];
-            let b = pair.get(1).map_or(0, |&w| words[usize::from((w >> 7) as u8)]);
-            let la = a as usize & 63;
-            let lb = b as usize & 63;
-            let code = (a & !63) | ((b & !63) >> la);
-            let used = total % GROUP_BITS;
-            buffer |= code >> used;
-            let end = total + la + lb;
-            if end / GROUP_BITS != total / GROUP_BITS {
-                let pos = total / GROUP_BITS * BYTES_PER_THREAD;
-                self.exponents[pos..pos + BYTES_PER_THREAD].copy_from_slice(&buffer.to_be_bytes());
-                // A shift of 64 leaves an empty buffer (two 32-bit codes).
-                buffer = code.checked_shl((GROUP_BITS - used) as u32).unwrap_or(0);
-                let group = end / GROUP_BITS;
-                if group < groups {
-                    // A boundary exactly between the codes starts the next
-                    // group at the second code, with zero bits to skip.
-                    let (jump, next) = if total + la >= group * GROUP_BITS {
-                        (total + la, 2 * i + 1)
-                    } else {
-                        (end, 2 * i + 2)
-                    };
-                    set_gap(self.gaps, group, jump % GROUP_BITS);
-                    if group.is_multiple_of(THREADS_PER_BLOCK) {
-                        self.positions[group / THREADS_PER_BLOCK] = (start + next) as u32;
-                    }
+        let mut pending = self.carry;
+        let mut group = 0;
+        if self.first_group.is_multiple_of(THREADS_PER_BLOCK) {
+            self.positions[0] = start as u32;
+        }
+        set_gap(self.gaps, 0, pending.1);
+        // Fetch two independent pairs at once. The only missing
+        // code, in an odd final pair, has zero length.
+        let word = |w: u16| words[usize::from((w >> 7) as u8)];
+        let (quads, tail) = weights.as_chunks::<4>();
+        for (i, q) in quads.iter().enumerate() {
+            let [a, b, c, d] = q.map(word);
+            self.emit_pair(&mut group, &mut pending, 4 * i, a, b);
+            self.emit_pair(&mut group, &mut pending, 4 * i + 2, c, d);
+        }
+        for (j, pair) in tail.chunks(2).enumerate() {
+            let b = pair.get(1).copied().map_or(0, word);
+            self.emit_pair(&mut group, &mut pending, 4 * quads.len() + 2 * j, word(pair[0]), b);
+        }
+        // A nonfinal chunk can end mid-code. Its remainder is already
+        // carried by the next chunk.
+        let tail = &mut self.exponents[group * BYTES_PER_THREAD..];
+        tail.copy_from_slice(&pending.0.to_be_bytes()[..tail.len()]);
+    }
+
+    /// Two codes fit in 64 bits and can cross at most one group boundary.
+    #[inline(always)]
+    fn emit_pair(&mut self, group: &mut usize, pending: &mut (u64, usize), i: usize, a: u64, b: u64) {
+        let (bits, used) = pending;
+        let la = usize::from(a as u8);
+        let lb = usize::from(b as u8);
+        let code = (a & !255) | ((b & !255) >> la);
+        let mid = *used + la;
+        let end = mid + lb;
+        *bits |= code >> *used;
+        if end >= GROUP_BITS {
+            let pos = *group * BYTES_PER_THREAD;
+            self.exponents[pos..pos + BYTES_PER_THREAD].copy_from_slice(&bits.to_be_bytes());
+            // A shift of 64 leaves an empty buffer (two 32-bit codes).
+            *bits = code.checked_shl((GROUP_BITS - *used) as u32).unwrap_or(0);
+            *group += 1;
+            if *group < self.exponents.len().div_ceil(BYTES_PER_THREAD) {
+                // An exact boundary after the first code starts the next
+                // group at the second code, with zero bits to skip.
+                let (jump, next) = if mid >= GROUP_BITS { (mid, i + 1) } else { (end, i + 2) };
+                set_gap(self.gaps, *group, jump % GROUP_BITS);
+                if (self.first_group + *group).is_multiple_of(THREADS_PER_BLOCK) {
+                    // The first block start in a chunk is always in its
+                    // first THREADS_PER_BLOCK groups.
+                    self.positions[*group / THREADS_PER_BLOCK] = (self.start + next) as u32;
                 }
             }
-            total = end;
         }
-        // A nonfinal job may reach into the next block. Its initial bits
-        // are already carried by the next job.
-        let tail = &mut self.exponents[total / GROUP_BITS * BYTES_PER_THREAD..];
-        tail.copy_from_slice(&buffer.to_be_bytes()[..tail.len()]);
+        *used = end % GROUP_BITS;
     }
 }
 
@@ -648,13 +666,16 @@ mod tests {
     #[test]
     fn parallel_encoding_is_byte_identical() {
         let pool = Pool::new(3);
-        // Two histogram chunks. The first split moves to bit 98304,
-        // inside a 28-bit escape whose 27 remaining bits start job two.
-        let mut split = vec![0; 2 * 65_537];
-        split[98_303] = 0xffff;
-        let expected = encode(&split).unwrap();
-        assert_eq!(gap(&expected.gaps, 3 * THREADS_PER_BLOCK), 27);
-        assert_eq!(encode_parallel(&split, &pool).unwrap(), expected);
+        // Two histogram chunks. Split a 28-bit escape after its first
+        // bit, both within a decoder block and exactly at a block start.
+        for group in [2 * THREADS_PER_BLOCK + 8, 3 * THREADS_PER_BLOCK] {
+            let first = group * GROUP_BITS - 1;
+            let mut split = vec![0; 2 * first];
+            split[first] = 0xffff;
+            let expected = encode(&split).unwrap();
+            assert_eq!(gap(&expected.gaps, group), 27);
+            assert_eq!(encode_parallel(&split, &pool).unwrap(), expected);
+        }
 
         // Exact boundaries, all BF16 patterns, uneven final chunks and
         // the fallback for small tensors.
