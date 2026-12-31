@@ -18,6 +18,15 @@ trait Block: Copy {
     /// Inputs and their absolute maximum. Keep the running maximum
     /// second in vmaxps so NaNs do not change it, as for f32::max.
     unsafe fn load<T: WeightInput>(p: *const T) -> (Self, f32);
+    /// Absolute maxima of four consecutive blocks of activations.
+    #[inline(always)]
+    unsafe fn peaks(p: *const f32) -> __m128 {
+        let mut peaks = [0f32; 4];
+        for j in 0..4 {
+            peaks[j] = Self::load(p.add(j * QBLOCK)).1;
+        }
+        _mm_loadu_ps(peaks.as_ptr())
+    }
     /// For the sign of Q4's maximum, the bits of all tied positions.
     unsafe fn mask(self, peak: f32) -> u32;
     /// Clip, round half away from zero and narrow. A NaN (including
@@ -96,6 +105,10 @@ impl Block for [__m512; 2] {
         (v, _mm512_reduce_max_ps(m))
     }
     #[inline(always)]
+    unsafe fn peaks(p: *const f32) -> __m128 {
+        load_four(p).1
+    }
+    #[inline(always)]
     unsafe fn mask(self, peak: f32) -> u32 {
         let mut mask = 0u32;
         for (j, a) in self.iter().enumerate() {
@@ -130,6 +143,27 @@ unsafe fn half_sums(w: __m256i) -> [i32; 2] {
     [_mm256_cvtsi256_si32(t), _mm256_extract_epi32::<4>(t)]
 }
 
+/// Quantize four activation blocks together. Each 128-bit lane holds
+/// the sums of the corresponding halves of blocks 0, 1, 2 and 3.
+#[inline(always)]
+unsafe fn pack_four<B: Block>(p: *const f32, q: *mut i8, inv: &[f32; 4]) -> __m256i {
+    let mut partial = [_mm256_setzero_si256(); 4];
+    for j in 0..4 {
+        let w = B::load(p.add(j * QBLOCK)).0.pack(inv[j], -128.0, 127.0);
+        _mm256_storeu_si256(q.add(j * QBLOCK).cast(), w);
+        let pairs = _mm256_maddubs_epi16(_mm256_set1_epi8(1), w);
+        partial[j] = _mm256_madd_epi16(pairs, _mm256_set1_epi16(1));
+    }
+    let [a, b, c, d] = partial;
+    _mm256_hadd_epi32(_mm256_hadd_epi32(a, b), _mm256_hadd_epi32(c, d))
+}
+
+/// Place a block's low and high half sums in neighboring lanes.
+#[inline(always)]
+unsafe fn interleave_halves(halves: __m256i) -> __m256i {
+    _mm256_permutevar8x32_epi32(halves, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7))
+}
+
 /// A Q8_K block uses the same signed byte rounding and half-block sums
 /// as the per-32 form. Compute its eight integer scales and reciprocals
 /// together, preserving both divisions and the scalar ceil and clamp.
@@ -138,7 +172,10 @@ unsafe fn block_k<B: Block>(blk: &[f32], q: &mut [i8], s: &mut [i32], bs: &mut [
     use super::{Q8K_SUB, QK8K};
     assert!(blk.len() == QK8K && q.len() == QK8K && s.len() == 8 && bs.len() == 16);
     let p = blk.as_ptr();
-    let a32: [f32; 8] = std::array::from_fn(|j| B::load(p.add(32 * j)).1);
+    let mut a32 = [0f32; 8];
+    for j in [0, 4] {
+        _mm_storeu_ps(a32.as_mut_ptr().add(j), B::peaks(p.add(j * QBLOCK)));
+    }
     let amax = a32.iter().fold(0f32, |m, &v| m.max(v));
     let base = if amax > 0.0 { 127.0 * Q8K_SUB / amax } else { 0.0 };
     let den = _mm256_set1_ps(if amax > 0.0 { amax } else { 1.0 });
@@ -148,12 +185,13 @@ unsafe fn block_k<B: Block>(blk: &[f32], q: &mut [i8], s: &mut [i32], bs: &mut [
     let mut inv = [0f32; 8];
     _mm256_storeu_si256(s.as_mut_ptr().cast(), _mm256_cvttps_epi32(scale));
     _mm256_storeu_ps(inv.as_mut_ptr(), _mm256_div_ps(_mm256_set1_ps(base), scale));
-    for (j, (&sj, inv)) in s.iter().zip(inv).enumerate() {
-        let w = B::load(p.add(32 * j)).0.pack(inv, -128.0, 127.0);
-        _mm256_storeu_si256(q.as_mut_ptr().add(32 * j).cast(), w);
-        let [lo, hi] = half_sums(w);
-        bs[2 * j] = lo * sj;
-        bs[2 * j + 1] = hi * sj;
+    for (group, inv) in inv.as_chunks::<4>().0.iter().enumerate() {
+        let b = group * 4;
+        let parts = pack_four::<B>(p.add(b * QBLOCK), q.as_mut_ptr().add(b * QBLOCK), inv);
+        let halves = interleave_halves(parts);
+        let sc = _mm256_cvtepu32_epi64(_mm_loadu_si128(s.as_ptr().add(b).cast()));
+        let twice = _mm256_shuffle_epi32::<0xa0>(sc);
+        _mm256_storeu_si256(bs.as_mut_ptr().add(2 * b).cast(), _mm256_mullo_epi32(halves, twice));
     }
     amax / (127.0 * Q8K_SUB)
 }
@@ -319,6 +357,26 @@ unsafe fn activations<B: Block>(row: &[f32], o: RowOut) {
     debug_assert_eq!(row.len(), o.q.len());
     debug_assert_eq!(o.fsums.len(), o.scales.len());
     debug_assert_eq!(o.hsums.len(), 2 * o.scales.len());
+    // Four independent scales and both integer half sums in registers.
+    // Keep zero blocks at a zero reciprocal even when the row is mixed.
+    let end = row.len() / QBLOCK / 4 * 4;
+    for b in (0..end).step_by(4) {
+        let p = row.as_ptr().add(b * QBLOCK);
+        let peaks = B::peaks(p);
+        let limit = _mm_set1_ps(127.0);
+        _mm_storeu_ps(o.scales.as_mut_ptr().add(b), _mm_div_ps(peaks, limit));
+        let valid = _mm_cmpgt_ps(peaks, _mm_setzero_ps());
+        let den = _mm_blendv_ps(_mm_set1_ps(1.0), peaks, valid);
+        let mut inv = [0f32; 4];
+        _mm_storeu_ps(inv.as_mut_ptr(), _mm_and_ps(valid, _mm_div_ps(limit, den)));
+        let parts = pack_four::<B>(p, o.q.as_mut_ptr().add(b * QBLOCK), &inv);
+        let sums = _mm_add_epi32(_mm256_castsi256_si128(parts), _mm256_extracti128_si256::<1>(parts));
+        let neg8 = _mm_slli_epi32::<3>(_mm_sub_epi32(_mm_setzero_si128(), sums));
+        let neg32 = _mm256_slli_epi32::<5>(_mm256_sub_epi32(_mm256_setzero_si256(), interleave_halves(parts)));
+        _mm_storeu_si128(o.sums.as_mut_ptr().add(b).cast(), sums);
+        _mm_storeu_si128(o.neg8.as_mut_ptr().add(b).cast(), neg8);
+        _mm256_storeu_si256(o.neg32h.as_mut_ptr().add(2 * b).cast(), neg32);
+    }
     let RowOut {
         q,
         scales,
@@ -329,7 +387,7 @@ unsafe fn activations<B: Block>(row: &[f32], o: RowOut) {
         neg32h,
     } = o;
     let nb = row.len() / QBLOCK;
-    for b in 0..nb {
+    for b in end..nb {
         let (amax, [s0, s1]) = q8_block::<B, _, true>(row.as_ptr().add(b * QBLOCK), q.as_mut_ptr().add(b * QBLOCK));
         scales[b] = amax / 127.0;
         sums[b] = s0 + s1;
@@ -600,6 +658,40 @@ mod tests {
         unsafe { q4(w, &mut v, &mut d) };
         assert_eq!(q, v);
         assert_eq!(s, d);
+    }
+
+    #[test]
+    fn activation_groups_and_tails_match_scalar() {
+        if !crate::kernels::simd::avx2() {
+            return;
+        }
+        for n in 1..=25 {
+            let x: Vec<f32> = (0..n * QBLOCK)
+                .map(|i| match i / QBLOCK % 7 {
+                    1 => -0.0,
+                    2 => f32::from_bits(1 + i as u32),
+                    _ => ((i * 137 % 201) as f32 - 100.0) / 9.0,
+                })
+                .collect();
+            let xa = crate::quant::quantize_act_with(&x, 1, x.len(), true, false);
+            for (b, blk) in x.as_chunks::<QBLOCK>().0.iter().enumerate() {
+                let peak = blk.iter().fold(0f32, |m, v| m.max(v.abs()));
+                let inv = if peak > 0.0 { 127.0 / peak } else { 0.0 };
+                let q = blk.map(|v| (v * inv).round() as i8);
+                let sum = q.iter().map(|&x| x as i32).sum::<i32>();
+                assert_eq!(&xa.q[b * QBLOCK..][..QBLOCK], &q);
+                assert_eq!(xa.scales[b].to_bits(), (peak / 127.0).to_bits());
+                assert_eq!(xa.sums[b], sum);
+                assert_eq!(xa.neg8[b], -8 * sum);
+                assert_eq!(xa.fsums[b].to_bits(), blk.iter().sum::<f32>().to_bits());
+                for h in 0..2 {
+                    let range = 16 * h..16 * (h + 1);
+                    let half = q[range.clone()].iter().map(|&x| x as i32).sum::<i32>();
+                    assert_eq!(xa.neg32h[2 * b + h], -32 * half);
+                    assert_eq!(xa.hsums[2 * b + h].to_bits(), blk[range].iter().sum::<f32>().to_bits());
+                }
+            }
+        }
     }
 
     #[test]
