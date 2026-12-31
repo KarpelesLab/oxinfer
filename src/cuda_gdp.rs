@@ -66,6 +66,9 @@ impl CudaBackend {
             let channel: [f32; 128] = state[start..start + 128].try_into().unwrap();
             (h, p, channel, vec![0f32; t])
         });
+        // Eight lanes per value channel. On GB10 the scan stages 32
+        // channels together to share the four key/query rows.
+        let threads = if self.sm == (12, 1) { 256 } else { 64 };
         // Run both host reference channels while the GPU works on its
         // private state. Do not inspect either device output until the
         // kernel finishes, including on failure or an unwind.
@@ -73,8 +76,8 @@ impl CudaBackend {
             .with_device_work(|| {
                 let ok = self.launch(
                     f as *mut c_void,
-                    (8, nh32),
-                    64,
+                    (512 / threads, nh32),
+                    threads,
                     &mut [
                         &xp as *const _ as *mut c_void,
                         &fp as *const _ as *mut c_void,

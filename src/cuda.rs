@@ -8457,6 +8457,7 @@ mod tests {
         for t in [1, 73, 127, 128, 257] {
             gdp_scan_case(&be, t, 5);
         }
+        gdp_scan_case(&be, 33, 24);
     }
 
     fn gdp_scan_case(be: &CudaBackend, t: usize, nh: usize) {
@@ -8481,6 +8482,23 @@ mod tests {
             assert!(!be.gdp_scan(&mixed, &factors[1..], t, order, &mut state, &mut out));
             assert_eq!(state, reference);
             assert!(be.gdp_scan(&mixed, &factors, t, order, &mut state, &mut out));
+            if nh == 24 {
+                // Either set of inputs can be a subslice with only f32 alignment.
+                for shift_keys in [false, true] {
+                    let mut shifted = vec![0.0];
+                    shifted.extend_from_slice(if shift_keys { &mixed } else { &factors });
+                    let (x, f) = if shift_keys {
+                        (&shifted[1..], &factors[..])
+                    } else {
+                        (&mixed[..], &shifted[1..])
+                    };
+                    let mut saved = reference.clone();
+                    let mut other = vec![0.0; out.len()];
+                    assert!(be.gdp_scan(x, f, t, order, &mut saved, &mut other));
+                    assert!(state.iter().zip(&saved).all(|(x, y)| x.to_bits() == y.to_bits()));
+                    assert!(out.iter().zip(&other).all(|(x, y)| x.to_bits() == y.to_bits()));
+                }
+            }
             for h in 0..nh {
                 let st = &mut reference[h * 8192..(h + 1) * 8192];
                 for (ti, row) in mixed.chunks_exact(nh * 704).enumerate() {

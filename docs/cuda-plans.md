@@ -253,3 +253,27 @@ cargo build --profile ci --example mistral5_check
 target/ci/examples/mistral5_check --long "$NANO" /tmp/nano-corpus.txt 16384 \
     --chunk 1024 --steps 12 --dump nano.bin --dump-hidden nano.hidden --locks
 ```
+
+## Mistral 5 recurrent scan
+
+In the Gated DeltaProduct scan, each GB10 thread block advances 32
+value channels of one head. While computing a token it stages the next
+token's keys, query, factors and values in the other shared buffer.
+Inputs aligned only to a float take scalar copies. The same eight lanes
+still compute each dot product in host order.
+
+Median microseconds per backend call under the same timing protocol,
+including the state copy and checks of the first and last channels.
+These use head-major updates.
+
+| Heads | Tokens | Earlier | Pipelined |
+|---:|---:|---:|---:|
+| 24 | 512 | 785 / 784 | 528 / 526 |
+| 24 | 1024 | 1486 / 1490 | 960 / 956 |
+| 40 | 512 | 1036 / 1036 | 928 / 928 |
+| 40 | 1024 | 1944 / 1947 | 1722 / 1729 |
+
+The scan test compares every output and the entire final state under
+both update orders. The Nano runs above retained all three binary
+dumps at both prompt lengths. End-to-end throughput at 16384 tokens
+was similar, 538.6 / 534.1 tokens/s before and 536.6 / 539.9 after.
