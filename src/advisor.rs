@@ -177,6 +177,7 @@ pub enum Source {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Cap {
+    // Append new capabilities at the end to preserve published discriminants.
     /// Text in, text out.
     Text,
     ImageInput,
@@ -202,10 +203,6 @@ pub enum Cap {
     /// Speech in any language to English text.
     Translation,
     TextToSpeech,
-    /// A spoken response to a recording.
-    SpeechToSpeech,
-    /// Per-class probabilities for a recorded voice.
-    EmotionRecognition,
     VoiceCloning,
     TextToVideo,
     /// A first and / or last frame to video.
@@ -220,6 +217,10 @@ pub enum Cap {
     Ocr,
     /// An image at a higher resolution (super-resolution), or enhanced at its own.
     Upscaling,
+    /// A spoken response to a recording.
+    SpeechToSpeech,
+    /// Per-class probabilities for a recorded voice.
+    EmotionRecognition,
     /// Separate an image into ordered RGBA layers.
     LayerDecomposition,
 }
@@ -243,8 +244,6 @@ impl Cap {
         Cap::SpeechToText,
         Cap::Translation,
         Cap::TextToSpeech,
-        Cap::SpeechToSpeech,
-        Cap::EmotionRecognition,
         Cap::VoiceCloning,
         Cap::TextToVideo,
         Cap::ImageToVideo,
@@ -253,6 +252,8 @@ impl Cap {
         Cap::Segmentation,
         Cap::Ocr,
         Cap::Upscaling,
+        Cap::SpeechToSpeech,
+        Cap::EmotionRecognition,
         Cap::LayerDecomposition,
     ];
     pub fn as_str(self) -> &'static str {
@@ -274,8 +275,6 @@ impl Cap {
             Cap::SpeechToText => "speech-to-text",
             Cap::Translation => "translation",
             Cap::TextToSpeech => "text-to-speech",
-            Cap::SpeechToSpeech => "speech-to-speech",
-            Cap::EmotionRecognition => "emotion-recognition",
             Cap::VoiceCloning => "voice-cloning",
             Cap::TextToVideo => "text-to-video",
             Cap::ImageToVideo => "image-to-video",
@@ -284,6 +283,8 @@ impl Cap {
             Cap::Segmentation => "segmentation",
             Cap::Ocr => "ocr",
             Cap::Upscaling => "upscaling",
+            Cap::SpeechToSpeech => "speech-to-speech",
+            Cap::EmotionRecognition => "emotion-recognition",
             Cap::LayerDecomposition => "layer-decomposition",
         }
     }
