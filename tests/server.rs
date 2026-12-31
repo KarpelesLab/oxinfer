@@ -67,6 +67,8 @@ fn default_prompt_cache() {
     assert_eq!(opts.prompt_cache, ServerOptions::default().prompt_cache);
 }
 
+// Keep generated fixtures on device=cpu. The backend is process-wide, and an auto
+// load winning the race on a GPU host would break every subsequent explicit CPU load.
 fn serve(opts: &str) -> http::Running {
     let mut o = options(opts).unwrap();
     o.set("listen", "127.0.0.1:0").unwrap();
@@ -2927,7 +2929,11 @@ fn videos_ltx_ic_lora() {
 fn videos_routing_and_jobs() {
     let h3 = fake_model("h3", "model_index.json", r#"{"_class_name": "MiniMaxH3ModularPipeline"}"#);
     let chat = fake_model("chat", "config.json", r#"{"model_type": "llama", "vocab_size": 128256}"#);
-    let s = serve(&format!("model=v={}; model=c={}", h3.display(), chat.display()));
+    let s = serve(&format!(
+        "model=v={},device=cpu; model=c={},device=cpu",
+        h3.display(),
+        chat.display()
+    ));
     let a = s.addr();
     let (st, body) = request(a, "GET", "/v1/models/v", "");
     assert_eq!(
@@ -3026,7 +3032,7 @@ fn voices_spoken_chat_and_image_streams() {
     let tts = fake_model("tts", "config.json", r#"{"model_type": "llama", "vocab_size": 156940}"#);
     let sd = fake_model("sd", "model_index.json", r#"{"_class_name": "StableDiffusionPipeline"}"#);
     let s = serve(&format!(
-        "model=c={}; model=t={}; model=sd={}",
+        "model=c={},device=cpu; model=t={},device=cpu; model=sd={},device=cpu",
         chat.display(),
         tts.display(),
         sd.display()
@@ -3106,7 +3112,7 @@ fn events(body: &str) -> Vec<(String, Value)> {
 fn sd3_images_with_step_progress() {
     let dir = oxinfer::testdir::path("sd3-tiny");
     oxinfer::sd3::tiny::write_tiny_release(&dir).unwrap();
-    let s = serve(&format!("model=sd3={}", dir.display()));
+    let s = serve(&format!("model=sd3={},device=cpu", dir.display()));
     let a = s.addr();
     let (_, body) = request(a, "GET", "/v1/models/sd3", "");
     assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["kind"], "image", "{body}");
@@ -3510,7 +3516,11 @@ fn video_jobs_with_a_tiny_minimax_h3() {
     let (video, image) = (base.join("video"), base.join("image"));
     oxinfer::minimax_h3::tiny::write_tiny_video_release(&video).unwrap();
     oxinfer::minimax_h3::tiny::write_tiny_image_release(&image).unwrap();
-    let s = serve(&format!("model=h3={}; model=h3i={}", video.display(), image.display()));
+    let s = serve(&format!(
+        "model=h3={},device=cpu; model=h3i={},device=cpu",
+        video.display(),
+        image.display()
+    ));
     let a = s.addr();
     // Text to video, then first and last frame to video (images as data: URLs).
     let req = json!({"model": "h3", "prompt": "A red fox trots across the snow.", "size": "64x64", "frames": 22, "steps": 4, "seed": 3});
@@ -3665,7 +3675,7 @@ fn video_jobs_with_a_tiny_minimax_h3() {
 fn video_jobs_with_a_tiny_ltx() {
     let base = oxinfer::testdir::path("ltx-tiny");
     oxinfer::ltx::tiny::write_tiny_release(&base).unwrap();
-    let s = serve(&format!("model=ltx={}", base.display()));
+    let s = serve(&format!("model=ltx={},device=cpu", base.display()));
     let a = s.addr();
     // Two stages; the frame count from `seconds` at the request's rate.
     let req = json!({"model": "ltx", "prompt": "A red fox trots across the snow.", "size": "64x128", "seconds": 0.5, "fps": 16, "seed": 3});
@@ -4042,7 +4052,7 @@ fn wait_request(a: SocketAddr, what: &str, pred: impl Fn(&Value) -> bool) -> Val
 fn cancel_requests_and_unload_models() {
     let dir = oxinfer::testdir::path("cancel-sd3");
     oxinfer::sd3::tiny::write_tiny_release(&dir).unwrap();
-    let s = serve(&format!("web=1; model=sd3={}", dir.display()));
+    let s = serve(&format!("web=1; model=sd3={},device=cpu", dir.display()));
     let a = s.addr();
     // Far more steps than the test waits for.
     let slow = json!({"model": "sd3", "prompt": "a fox", "size": "256x256", "steps": 100000, "seed": 1}).to_string();
