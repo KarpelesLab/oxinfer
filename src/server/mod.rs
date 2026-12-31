@@ -2280,7 +2280,7 @@ impl Api {
             "/v1/detokenize" if post => openai::tokenize::decode(self, &json_body(req)?),
             "/v1/completions" if post => openai::completions(self, &json_body(req)?),
             "/v1/rerank" if post => openai::rerank::run(self, &json_body(req)?),
-            "/v1/embeddings" if post => openai::embeddings(self, &json_body(req)?),
+            "/v1/embeddings" if post => openai::embeddings::run(self, &json_body(req)?),
             "/v1/perturbations" if post => openai::perturbations(self, &json_body(req)?),
             "/v1/systemone" if post => systemone::systemone(self, &json_body(req)?),
             "/v1/images/generations" if post => media::image_generations(self, &json_body(req)?),

@@ -1,5 +1,6 @@
 //! Chat completions, Responses, Anthropic Messages, legacy completions and embeddings.
 
+pub(super) mod embeddings;
 pub(super) mod rerank;
 pub(super) mod responses;
 pub(super) mod tokenize;
@@ -2206,6 +2207,7 @@ fn prompt_tokens(api: &Api, lease: &super::registry::ChatLease<'_>, req: &ChatRe
 
 // ---- completions ------------------------------------------------------------------------------
 
+#[derive(Hash, PartialEq, Eq)]
 enum Prompt {
     Text(String),
     Tokens(Vec<u32>),
@@ -2485,56 +2487,6 @@ impl Completion {
     }
 }
 
-// ---- embeddings -------------------------------------------------------------------------------
-
-/// `POST /v1/embeddings` (`encoding_format` float or base64, `dimensions`; extension:
-/// `prompt_name` for models with named prompts).
-pub(super) fn embeddings(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
-    // Audio (`input_audio` parts): the GigaAM encoders' embeddings.
-    if super::media::is_audio_input(body) {
-        return super::media::audio_embeddings(api, body);
-    }
-    let model = string(body, "model")?.ok_or_else(|| ApiError::bad("model is required").param("model"))?;
-    let inputs = prompts(body, "input", 2048)?;
-    let base64 = match string(body, "encoding_format")? {
-        None | Some("float") => false,
-        Some("base64") => true,
-        Some(f) => return Err(ApiError::bad(format!("encoding_format {f:?}: expected float or base64")).param("encoding_format")),
-    };
-    let dims = count(body, "dimensions")?;
-    api.models.check(model, Kind::Embedding)?;
-    let mut lease = api.models.acquire(model, Kind::Embedding)?;
-    let prompt_name = string(body, "prompt_name")?
-        .map(str::to_string)
-        .or_else(|| lease.spec().option("prompt_name").map(str::to_string));
-    let Loaded::Embedding(m) = lease.model() else { unreachable!() };
-    if let Some(d) = dims
-        && (d == 0 || (d > m.emb.dim() && !m.emb.head_dims().contains(&d)))
-    {
-        return Err(ApiError::bad(format!("cannot give {d} dimensions (the model has {})", m.emb.dim())).param("dimensions"));
-    }
-    let (mut data, mut tokens) = (Vec::new(), 0);
-    for (i, inp) in inputs.iter().enumerate() {
-        let e = match inp {
-            Prompt::Text(text) => m.emb.embed_dim(text, prompt_name.as_deref(), dims),
-            Prompt::Tokens(ids) => m.emb.embed_ids(ids, prompt_name.as_deref(), dims),
-        }
-        .map_err(|e| ApiError::bad(format!("{e:#}")).param("input"))?;
-        tokens += e.prompt_tokens;
-        let embedding = if base64 {
-            let bytes: Vec<u8> = e.dense.iter().flat_map(|x| x.to_le_bytes()).collect();
-            Value::String(crate::b64::encode(&bytes))
-        } else {
-            json!(e.dense)
-        };
-        data.push(json!({ "object": "embedding", "index": i, "embedding": embedding }));
-    }
-    Ok(Output::Full(ApiResponse::json(
-        200,
-        &json!({ "object": "list", "data": data, "model": model, "usage": { "prompt_tokens": tokens, "total_tokens": tokens } }),
-    )))
-}
-
 // ---- perturbations (CellGemma) ---------------------------------------------------------------
 
 /// `POST /v1/perturbations`: CellGemma's predicted expression response of a control cell to a
@@ -2784,6 +2736,71 @@ mod tests {
         for bad in [json!([[]]), json!([4294967393u64]), json!([97, 99999]), json!([1.5])] {
             assert_eq!(embed(bad, None, 400)["error"]["param"], "input");
         }
+        for include in [json!("sparse"), json!(["unknown"]), json!(["sparse"]), json!(["colbert"])] {
+            let req = json!({"model":"m","input":"hello","include":include});
+            assert_eq!(request(&api, "/v1/embeddings", req, 400)["error"]["param"], "include");
+        }
+    }
+
+    #[test]
+    fn embedding_optional_outputs_and_batch_reuse() {
+        let dir = TempDir::new("embedding-heads");
+        crate::qwen::tiny::write_dense(&dir.0, false).unwrap();
+        std::fs::write(dir.0.join("modules.json"), "[]").unwrap();
+        // A fixed lexical weight of 2 and a normalized [3,4] token vector.
+        let head = |name: &str, bias: &[f32]| {
+            let n = bias.len();
+            let bytes = n * 64 * 4;
+            let meta = json!({
+                "weight":{"dtype":"F32","shape":[n,64],"data_offsets":[0,bytes]},
+                "bias":{"dtype":"F32","shape":[n],"data_offsets":[bytes,bytes+4*n]}
+            })
+            .to_string();
+            let mut data = (meta.len() as u64).to_le_bytes().to_vec();
+            data.extend_from_slice(meta.as_bytes());
+            data.resize(data.len() + bytes, 0);
+            data.extend(bias.iter().flat_map(|v| v.to_le_bytes()));
+            std::fs::write(dir.0.join(name), data).unwrap();
+        };
+        head("sparse_linear.pt", &[2.]);
+        head("colbert_linear.pt", &[3., 4.]);
+        let opts = format!(
+            "keys_dir=none; update_check=0; log=0; threads=2; model=m={},kind=embedding",
+            dir.0.display()
+        );
+        let api = Api::new(ServerOptions::from_pairs(&opts).unwrap()).unwrap();
+        let embed = |include: Value, fmt| {
+            let req = json!({"model":"m","input":["aba",[97],"aba",[97]],"dimensions":8,"encoding_format":fmt,"include":include});
+            request(&api, "/v1/embeddings", req, 200)
+        };
+        let dense = embed(Value::Null, "float");
+        assert_eq!(dense["usage"], json!({"prompt_tokens":8,"total_tokens":8}));
+        assert_eq!(dense["data"][0].as_object().unwrap().len(), 3);
+        let all = embed(json!(["colbert", "sparse"]), "float");
+        assert_eq!(dense["usage"], all["usage"]);
+        for (i, row) in all["data"].as_array().unwrap().iter().enumerate() {
+            assert_eq!(row["index"], i);
+            assert_eq!(row["embedding"], dense["data"][i % 2]["embedding"]);
+            assert_eq!(row["embedding"].as_array().unwrap().len(), 8);
+            if i % 2 == 0 {
+                assert_eq!(row["sparse"], json!([[97, 2.0], [98, 2.0]]));
+                assert_eq!(row["colbert"], json!([[0.6, 0.8], [0.6, 0.8]]));
+            } else {
+                assert_eq!(row["sparse"], json!([[97, 2.0]]));
+                assert_eq!(row["colbert"], json!([]));
+            }
+        }
+        let lexical = embed(json!(["sparse"]), "float");
+        assert_eq!(lexical["data"][0]["sparse"], all["data"][0]["sparse"]);
+        assert!(lexical["data"][0].get("colbert").is_none());
+        let token = embed(json!(["colbert"]), "base64");
+        let row = &token["data"][0];
+        assert!(row.get("sparse").is_none());
+        assert_eq!(crate::b64::decode(row["embedding"].as_str().unwrap()).unwrap().len(), 32);
+        assert_eq!(
+            crate::b64::decode(row["colbert"][0].as_str().unwrap()).unwrap(),
+            [0.6f32, 0.8].into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>()
+        );
     }
 
     #[test]

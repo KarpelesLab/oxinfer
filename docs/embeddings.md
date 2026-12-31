@@ -101,7 +101,37 @@ let mut e = emb.embed("what is a panda?", None)?;          // or Some("query") w
 e.truncate(256)?;                                         // Matryoshka (--dim)
 let e256 = emb.embed_dim("what is a panda?", None, Some(256))?;  // --dim: stella's head of that size, else truncation
 let lexical = emb.sparse_tokens(&e);                      // BGE-M3 heads: e.sparse / e.colbert
+use oxinfer::embed::{Input, Outputs};
+let dense = emb.embed_with(Input::Text("what is a panda?"), None, None, Outputs::DENSE)?;
 ```
+
+## Optional embedding outputs
+
+`POST /v1/embeddings` produces a dense vector for each input. To also get BGE-M3
+lexical weights or vectors for late interaction, request either or both heads
+in `include`. For example, send this body to a server listing BGE-M3 as `m3`.
+
+```json
+{"model":"m3","input":["rail fares","train ticket prices"],"include":["sparse","colbert"]}
+```
+
+Each item in `data` retains its original `index` and dense `embedding`.
+
+- `sparse` contains `[token_id, weight]` pairs in ascending token ID order.
+  Repeated IDs use the largest positive weight. Compare two such lists by
+  summing products for matching IDs.
+- `colbert` holds one normalized vector per token after the first. With
+  `encoding_format: "base64"`, each row and the dense embedding are separate
+  base64 strings of little-endian f32 values. The sparse pairs stay numeric.
+  `dimensions` applies only to the dense embedding. Split large batches to
+  keep the number of ColBERT floats per response at or below 16,777,216.
+
+Requesting a missing head returns HTTP 400. The server and CLI skip unused
+heads. The Rust methods `embed`, `embed_dim` and `embed_ids` still compute all
+available heads. Use `embed_with` to select them.
+
+Identical text or token sequences within one HTTP batch run once. Each occurrence
+counts toward usage and response limits. Results are local to the request.
 
 ## EmbeddingGemma 2
 

@@ -3822,7 +3822,15 @@ fn run_embed(args: &Args) -> Result<()> {
     let t1 = Instant::now();
     let mut vecs = Vec::with_capacity(texts.len());
     for text in &texts {
-        let e = emb.embed_dim(text, args.prompt_name.as_deref(), args.dim)?;
+        let e = emb.embed_with(
+            oxinfer::embed::Input::Text(text),
+            args.prompt_name.as_deref(),
+            args.dim,
+            oxinfer::embed::Outputs {
+                sparse: args.sparse && !args.similarity,
+                colbert: args.colbert && !args.sparse && !args.similarity,
+            },
+        )?;
         if args.similarity {
             vecs.push(e.dense);
             continue;

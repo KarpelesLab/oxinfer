@@ -85,9 +85,33 @@ pub struct Embedding {
     pub colbert: Option<Vec<Vec<f32>>>,
 }
 
-enum Input<'a> {
+/// Input to [`Embedder::embed_with`]. Token IDs bypass text tokenization.
+#[derive(Clone, Copy, Debug)]
+pub enum Input<'a> {
     Text(&'a str),
     Tokens(&'a [u32]),
+}
+
+/// Optional outputs to compute alongside the dense vector. Missing heads
+/// give `None`. Use [`Embedder::has_sparse`] and [`Embedder::has_colbert`]
+/// to check which ones the checkpoint provides.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Outputs {
+    pub sparse: bool,
+    pub colbert: bool,
+}
+
+impl Outputs {
+    /// Just the pooled vector. Skips both per-token projections.
+    pub const DENSE: Self = Self {
+        sparse: false,
+        colbert: false,
+    };
+    /// The same outputs as [`Embedder::embed`].
+    pub const ALL: Self = Self {
+        sparse: true,
+        colbert: true,
+    };
 }
 
 impl Embedding {
@@ -156,7 +180,11 @@ fn load_linear(path: &Path, prefix: &str, act: Act) -> Result<Dense> {
         bail!("{}: weight shape {shape:?}", path.display());
     }
     let b = if st.info(&format!("{prefix}bias")).is_some() {
-        Some(tensor_f32(&st, &format!("{prefix}bias"))?.0)
+        let (v, dims) = tensor_f32(&st, &format!("{prefix}bias"))?;
+        if v.len() != shape[0] {
+            bail!("{}: bias shape {dims:?} for weight {shape:?}", path.display());
+        }
+        Some(v)
     } else {
         None
     };
@@ -371,7 +399,13 @@ impl<'a> Embedder<'a> {
             _ => None,
         };
         let colbert = match dir.join("colbert_linear.pt") {
-            p if crate::fsx::exists(&p) => Some(load_linear(&p, "", Act::Identity)?),
+            p if crate::fsx::exists(&p) => {
+                let d = load_linear(&p, "", Act::Identity)?;
+                if d.n_in != hidden || d.n_out == 0 {
+                    bail!("colbert_linear.pt: shape [{}, {}] for hidden size {hidden}", d.n_out, d.n_in);
+                }
+                Some(d)
+            }
             _ => None,
         };
         let special = |k: &str| -> Option<u32> {
@@ -526,26 +560,30 @@ impl<'a> Embedder<'a> {
     /// size (stella) uses the head of that size; any other model truncates the vector to its
     /// first `dim` values and renormalizes (Matryoshka, [`Embedding::truncate`]).
     pub fn embed_dim(&self, text: &str, prompt_name: Option<&str>, dim: Option<usize>) -> Result<Embedding> {
-        self.embed_input(Input::Text(text), prompt_name, dim)
+        self.embed_with(Input::Text(text), prompt_name, dim, Outputs::ALL)
     }
 
     /// Like [`Self::embed_dim`] with token IDs in place of text. The model's named prompt,
     /// truncation and special-token template still apply. Input tokens are never re-tokenized.
     pub fn embed_ids(&self, ids: &[u32], prompt_name: Option<&str>, dim: Option<usize>) -> Result<Embedding> {
-        let vocab_size = match &self.backbone {
-            Backbone::Gemma(m) => m.cfg.vocab_size,
-            Backbone::Gemma2(m) => m.cfg.vocab_size,
-            Backbone::Qwen(m) => m.cfg.vocab_size,
-            Backbone::Bert(m) => m.cfg.vocab_size,
-            Backbone::Mpnet(m) => m.cfg.vocab_size,
-            Backbone::Nomic(m) => m.vocab_size,
-            Backbone::ModernBert(m) => m.cfg.vocab_size,
-        };
-        self.tok.validate_ids(ids, vocab_size)?;
-        self.embed_input(Input::Tokens(ids), prompt_name, dim)
+        self.embed_with(Input::Tokens(ids), prompt_name, dim, Outputs::ALL)
     }
 
-    fn embed_input(&self, input: Input<'_>, prompt_name: Option<&str>, dim: Option<usize>) -> Result<Embedding> {
+    /// Embed text or pre-tokenized input, selecting the optional per-token
+    /// outputs. As in [`Self::embed_dim`], `dim` affects only the dense vector.
+    pub fn embed_with(&self, input: Input<'_>, prompt_name: Option<&str>, dim: Option<usize>, outputs: Outputs) -> Result<Embedding> {
+        if let Input::Tokens(ids) = input {
+            let vocab_size = match &self.backbone {
+                Backbone::Gemma(m) => m.cfg.vocab_size,
+                Backbone::Gemma2(m) => m.cfg.vocab_size,
+                Backbone::Qwen(m) => m.cfg.vocab_size,
+                Backbone::Bert(m) => m.cfg.vocab_size,
+                Backbone::Mpnet(m) => m.cfg.vocab_size,
+                Backbone::Nomic(m) => m.vocab_size,
+                Backbone::ModernBert(m) => m.cfg.vocab_size,
+            };
+            self.tok.validate_ids(ids, vocab_size)?;
+        }
         let head = match dim {
             Some(d) if !self.heads.is_empty() && d != self.dim() => {
                 let Some((n_out, path, cell)) = self.heads.iter().find(|h| h.0 == d) else {
@@ -566,7 +604,7 @@ impl<'a> Embedder<'a> {
             }
             _ => None,
         };
-        let mut e = self.embed_head(input, prompt_name, head)?;
+        let mut e = self.embed_head(input, prompt_name, head, outputs)?;
         if let Some(d) = dim
             && d != e.dense.len()
         {
@@ -576,7 +614,7 @@ impl<'a> Embedder<'a> {
     }
 
     /// Embeds `input` with `head` replacing the last dense module.
-    fn embed_head(&self, input: Input<'_>, prompt_name: Option<&str>, head: Option<&Dense>) -> Result<Embedding> {
+    fn embed_head(&self, input: Input<'_>, prompt_name: Option<&str>, head: Option<&Dense>, outputs: Outputs) -> Result<Embedding> {
         let name = prompt_name.or(self.default_prompt.as_deref());
         let prompt = match name {
             Some(n) => self.prompt(n).with_context(|| format!("the model has no prompt named {n}"))?,
@@ -656,31 +694,37 @@ impl<'a> Embedder<'a> {
         if self.normalize {
             l2_normalize(&mut v);
         }
-        let sparse = self.sparse.as_ref().map(|(w, b)| {
-            let mut out: Vec<(u32, f32)> = Vec::new();
-            for (i, r) in hs.chunks(h).enumerate() {
-                if self.unused.contains(&ids[i]) {
-                    continue;
-                }
-                let x = (crate::kernels::dot(w, r) + b).max(0.0);
-                match out.iter_mut().find(|(id, _)| *id == ids[i]) {
-                    Some(e) => e.1 = e.1.max(x),
-                    None => out.push((ids[i], x)),
+        let sparse = self.sparse.as_ref().filter(|_| outputs.sparse).map(|(w, b)| {
+            // Max over occurrences, ordered by ID. Avoid scanning every
+            // distinct token again for every position in a long document.
+            let mut weights = std::collections::BTreeMap::<u32, f32>::new();
+            for (&id, r) in ids.iter().zip(hs.chunks_exact(h)) {
+                if !self.unused.contains(&id) {
+                    let x = crate::kernels::dot(w, r) + b;
+                    if x > 0.0 {
+                        weights.entry(id).and_modify(|v| *v = v.max(x)).or_insert(x);
+                    }
                 }
             }
-            out.retain(|&(_, x)| x > 0.0);
-            out.sort_by_key(|&(id, _)| id);
-            out
+            weights.into_iter().collect()
         });
-        let colbert = self.colbert.as_ref().map(|c| {
-            hs.chunks(h)
-                .skip(1)
-                .map(|r| {
-                    let mut v = c.apply(r);
-                    l2_normalize(&mut v);
-                    v
-                })
-                .collect()
+        let colbert = self.colbert.as_ref().filter(|_| outputs.colbert).map(|c| {
+            // Each token projection is independent. Keep the same dot products
+            // and normalization, and collect the rows in their original order.
+            let project = |i: usize| {
+                let mut v = c.apply(&hs[(i + 1) * h..(i + 2) * h]);
+                l2_normalize(&mut v);
+                v
+            };
+            let n = t - 1;
+            if n < 2 || n.saturating_mul(c.w.len()) < 1 << 20 || crate::pool::threads() == 1 {
+                return (0..n).map(project).collect();
+            }
+            let rows: Vec<_> = (0..n).map(|_| std::sync::OnceLock::new()).collect();
+            crate::pool::run(n, &|i| {
+                let _ = rows[i].set(project(i));
+            });
+            rows.into_iter().map(|r| r.into_inner().unwrap()).collect()
         });
         Ok(Embedding {
             prompt_tokens: t,

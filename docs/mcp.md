@@ -163,7 +163,7 @@ emitted by a chat model are for the caller to handle.
 | `oxinfer_responses`, `oxinfer_messages` | OpenAI `input` or Anthropic `messages`, respectively |
 | `oxinfer_count_tokens` | `input` for Responses or `messages` for Anthropic |
 | `oxinfer_tokenize`, `oxinfer_detokenize` | Encode `prompt` or `messages`, decode `tokens` |
-| `oxinfer_embeddings`, `oxinfer_rerank` | Embed `input` or rank `documents` against a `query` |
+| `oxinfer_embeddings`, `oxinfer_rerank` | Embed `input` or rank `documents` against a `query`. BGE-M3 also supports [lexical weights and per-token vectors](embeddings.md#optional-embedding-outputs) through `include` |
 | `oxinfer_systemone`, `oxinfer_perturbations` | Clef-2 `state` and `questions`, or CellGemma `decoder` and perturbation fields |
 | `oxinfer_generate_image`, `oxinfer_edit_image` | `prompt`, optional `size`, `steps`, `seed`. Edits require `image` and can take a `mask` |
 | `oxinfer_transcribe`, `oxinfer_translate` | `file` or array of files, optional `language` and `response_format` |

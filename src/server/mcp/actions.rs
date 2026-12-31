@@ -72,8 +72,9 @@ pub(super) fn tools(_ctx: &Context<'_>) -> Vec<Value> {
     );
     inference(
         "embeddings",
-        "Embed text, token IDs, batches or GigaAM input_audio parts. Returns vectors in input order.",
-        json!({"input":{"type":["string","array","object"]},"dimensions":int,"encoding_format":{"enum":["float","base64"]},"prompt_name":text}),
+        "Embed text, token IDs, batches or GigaAM input_audio parts in input order. For BGE-M3 include sparse for [token ID, weight] pairs or colbert for one vector per token after the first. Prefer short inputs for ColBERT.",
+        json!({"input":{"type":["string","array","object"]},"dimensions":int,"encoding_format":{"enum":["float","base64"]},"prompt_name":text,
+               "include":{"type":"array","items":{"enum":["sparse","colbert"]},"uniqueItems":true}}),
         &["input"],
     );
     inference(
