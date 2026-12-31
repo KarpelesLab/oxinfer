@@ -720,6 +720,21 @@ pub(crate) fn gguf_bytes_as(
     tensors: &[(String, Vec<usize>, Vec<f32>)],
     kind: &dyn Fn(&str, &[usize]) -> Option<crate::ggml::GgmlType>,
 ) -> Vec<u8> {
+    gguf_bytes_with(meta, tensors, |name, shape, values| match kind(name, shape) {
+        Some(k) => (
+            k.id(),
+            crate::ggml_quant::quantize_matrix(k, values, *shape.last().expect("a matrix"), None),
+        ),
+        None => (0, values.iter().flat_map(|x| x.to_le_bytes()).collect()),
+    })
+}
+
+/// Also accepts ggml blocks that the test quantizer does not produce.
+pub(crate) fn gguf_bytes_with(
+    meta: &[(&str, Meta)],
+    tensors: &[(String, Vec<usize>, Vec<f32>)],
+    encode: impl Fn(&str, &[usize], &[f32]) -> (u32, Vec<u8>),
+) -> Vec<u8> {
     let put_str = |b: &mut Vec<u8>, s: &str| {
         b.extend((s.len() as u64).to_le_bytes());
         b.extend(s.as_bytes());
@@ -799,19 +814,10 @@ pub(crate) fn gguf_bytes_as(
             }
         }
     }
-    let data: Vec<(u32, Vec<u8>)> = tensors
-        .iter()
-        .map(|(name, shape, values)| match kind(name, shape) {
-            Some(k) => (
-                k.id(),
-                crate::ggml_quant::quantize_matrix(k, values, *shape.last().expect("a matrix"), None),
-            ),
-            // F32
-            None => (0, values.iter().flat_map(|x| x.to_le_bytes()).collect()),
-        })
-        .collect();
     let mut off = 0u64;
-    for ((name, shape, _), (id, bytes)) in tensors.iter().zip(&data) {
+    let mut blocks = Vec::with_capacity(tensors.len());
+    for (name, shape, values) in tensors {
+        let (id, bytes) = encode(name, shape, values);
         put_str(&mut b, name);
         b.extend((shape.len() as u32).to_le_bytes());
         for &d in shape.iter().rev() {
@@ -820,9 +826,10 @@ pub(crate) fn gguf_bytes_as(
         b.extend(id.to_le_bytes());
         b.extend(off.to_le_bytes());
         off += (bytes.len() as u64).next_multiple_of(32);
+        blocks.push(bytes);
     }
     b.resize(b.len().next_multiple_of(32), 0);
-    for (_, bytes) in &data {
+    for bytes in blocks {
         let start = b.len();
         b.extend(bytes);
         b.resize(start + (b.len() - start).next_multiple_of(32), 0);

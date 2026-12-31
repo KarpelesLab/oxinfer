@@ -101,6 +101,7 @@ or DFlash drafter.
 |---|---:|---|
 | `:UD-Q4_K_XL` | 15.69 GB | Q4_K matrices |
 | `:UD-IQ2_XXS` | 10.74 GB | Mixed IQ and K blocks, smallest file |
+| `:NVFP4` | 16.36 GB | NVFP4 projections and output, Q8_0 token embedding |
 | `:Q8_0` | 29.61 GB | Eight-bit matrices |
 
 ```sh
@@ -111,9 +112,22 @@ oxinfer serve --model "chips=$repo:UD-IQ2_XXS"
 
 The publisher updated the weights on December 29, 2026 and calls them V3.
 The V2 repository ID, filenames and file sizes stayed the same. If you cached
-a file earlier, compare its `sha256sum` with the
+a file earlier, run `oxinfer --model "$repo:UD-Q4_K_XL" --verify` with your
+chosen suffix while online. You can also compare its `sha256sum` with the
 [updated checksums](https://huggingface.co/Kujirachan/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-V2-GGUF/blob/9c0bbd09f5a4d2d5baca2af7220283a78ba0f01f/SHA256SUMS.txt)
-before relying on the revision.
+before relying on the revision. Verification alone leaves the file in place.
+Adding `--refetch` deletes and downloads a mismatched file again.
+
+The NVFP4 GGUF keeps a separate multiplier per matrix alongside its 36-byte
+blocks. oxinfer applies these multipliers without rounding the MLP inputs to
+four bits. Set `OXINFER_GLIMMER_ACT=nvfp4` to also use the file's input scales.
+The ModelOpt folder still uses four-bit inputs by default.
+
+On a 384-token sample from `tools/bench/corpus.txt` with 128-token chunks,
+the default CPU path agreed with llama.cpp (`12994e6f`) on the most likely
+token in 47 of 48 sampled positions. Mean KL divergence from that reference
+was 0.00063 nats. With four-bit inputs the figures were 44 of 48 and 0.0275
+nats. This checks agreement on one sample, not generation quality.
 
 ## The model
 

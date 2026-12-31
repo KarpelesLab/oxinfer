@@ -1981,6 +1981,24 @@ impl ModelFiles {
         self.raw(name)
     }
 
+    /// The extra tensor-wide factor on a Muse Glimmer NVFP4 GGUF matrix.
+    /// One E4M3 byte per group of 16 codes is already in the blocks.
+    pub(crate) fn gguf_nvfp4_scale(&self, name: &str) -> Result<Option<f32>> {
+        if self.metadata("general.architecture") != Some("muse-glimmer") {
+            return Ok(None);
+        }
+        let key = format!("{name}.gguf_scale");
+        let info = self.info(&key).with_context(|| format!("missing NVFP4 scale {key}"))?;
+        if info.dtype != "F32" || info.shape != [1] {
+            bail!("{key}: expected one F32 NVFP4 scale");
+        }
+        let scale = f32::from_le_bytes(self.bytes(&key)?.try_into().context("NVFP4 scale length")?);
+        if !(scale.is_finite() && scale >= f32::MIN_POSITIVE) {
+            bail!("{key}: invalid NVFP4 scale {scale}");
+        }
+        Ok(Some(scale))
+    }
+
     /// Tensor `name` as f32, whatever its float dtype (small vectors: norms, biases).
     pub fn f32(&self, name: &str) -> Result<Vec<f32>> {
         let info = self.info(name).with_context(|| format!("missing tensor {name}"))?;
@@ -1996,6 +2014,13 @@ impl ModelFiles {
             ) {
                 let mut out = vec![0f32; info.shape.iter().product()];
                 crate::ggml::dequantize_row(kind, bytes, &mut out);
+                if kind == crate::ggml::GgmlType::NVFP4
+                    && let Some(scale) = self.gguf_nvfp4_scale(name)?
+                {
+                    for x in &mut out {
+                        *x *= scale;
+                    }
+                }
                 return Ok(out);
             }
         }

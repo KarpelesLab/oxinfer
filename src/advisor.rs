@@ -766,6 +766,11 @@ pub const CATALOG: &[Model] = &[
         .fixed(Format::GgufLow, "GGUF UD-IQ2_XXS")
         .speed(10.15, 52)
         .note("CHiPS Abliterated V2 (December 29 V3 update). Smallest file, with a mix of IQ, Q3_K and Q4_K blocks. Text only. No projector or drafter in this repository."),
+    Model::new("Kujirachan/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-V2-GGUF:NVFP4", Kind::Chat, 30.0, 16.36, AGENT)
+        .family("Muse-Glimmer-1.5-30B")
+        .fixed(Format::Q4, "GGUF NVFP4")
+        .speed(14.92, 52)
+        .note("CHiPS Abliterated V2 (December 29 V3 update). NVFP4 weights with a Q8_0 token embedding. Text only. No projector or drafter in this repository."),
     Model::new("Kujirachan/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-V2-GGUF:Q8_0", Kind::Chat, 30.0, 29.61, AGENT)
         .family("Muse-Glimmer-1.5-30B")
         .fixed(Format::GgufQ8, "GGUF Q8_0")
@@ -3939,7 +3944,7 @@ mod tests {
         assert_eq!(unbound["derivative"], "Unbound");
         assert_eq!(unbound["family_pick"], false);
         assert_eq!(unbound["variants"].as_array().unwrap().len(), 3);
-        for quant in ["UD-Q4_K_XL", "UD-IQ2_XXS", "Q8_0"] {
+        for quant in ["UD-Q4_K_XL", "UD-IQ2_XXS", "NVFP4", "Q8_0"] {
             let edition = get(&format!("Kujirachan/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-V2-GGUF:{quant}"));
             assert_eq!(edition["family"], unbound["family"]);
             assert_eq!(edition["family_pick"], false);

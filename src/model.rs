@@ -463,6 +463,16 @@ fn load_lin_stored<'a>(files: &'a ModelFiles, full: &str, n_out: usize, n_in: us
     // GGUF: used in its own format whatever `q` asks for.
     if let Some(g) = files.ggml_cpu(full, n_out, n_in) {
         let (kind, bytes, x4) = g?;
+        if kind == GgmlType::NVFP4
+            && let Some(scale) = files.gguf_nvfp4_scale(full)?
+        {
+            // Like a saved ModelOpt checkpoint, the file already contains
+            // complete 36-byte blocks. Keep them mapped and scale the result.
+            debug_assert!(!x4);
+            // SAFETY: Lin<'a> borrows the checkpoint for 'a.
+            let data = unsafe { crate::quant::QBuf::borrowed(bytes) };
+            return Ok(Lin::gguf(nvfp4_with_factor(data, scale, n_out, n_in)?));
+        }
         if x4 {
             // SAFETY: Lin<'a> cannot outlive `bytes`.
             return Ok(Lin::gguf(unsafe { GgufMatrix::borrowed_interleaved(kind, bytes, n_out, n_in)? }));

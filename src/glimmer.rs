@@ -177,31 +177,41 @@ pub fn gguf_config(h: &crate::gguf::Header) -> Result<Value> {
 pub fn gguf_name(name: &str, ne: &[usize]) -> Option<(String, Vec<usize>)> {
     let shape: Vec<usize> = ne.iter().rev().copied().collect();
     let p = "model.language_model.";
-    let to = match name {
-        "token_embd.weight" => format!("{p}embed_tokens.weight"),
-        "output.weight" => "lm_head.weight".to_string(),
-        "output_norm.weight" => format!("{p}norm.weight"),
-        n => {
-            let (l, rest) = n.strip_prefix("blk.")?.split_once('.')?;
+    let (base, suffix) = name.rsplit_once('.')?;
+    let to = match (base, suffix) {
+        ("token_embd", "weight") => format!("{p}embed_tokens.weight"),
+        ("output_norm", "weight") => format!("{p}norm.weight"),
+        ("output", "weight") => "lm_head.weight".to_string(),
+        ("output", "scale") => "lm_head.weight.gguf_scale".to_string(),
+        _ => {
+            let (l, part) = base.strip_prefix("blk.")?.split_once('.')?;
             let l: usize = l.parse().ok()?;
-            let to = match rest {
-                "attn_q.weight" => "self_attn.q_proj.weight",
-                "attn_k.weight" => "self_attn.k_proj.weight",
-                "attn_v.weight" => "self_attn.v_proj.weight",
-                "attn_gate.weight" => "self_attn.gate_proj.weight",
-                "attn_output.weight" => "self_attn.o_proj.weight",
-                "attn_q_norm.weight" => "self_attn.q_norm.weight",
-                "attn_k_norm.weight" => "self_attn.k_norm.weight",
-                "attn_norm.weight" => "input_layernorm.weight",
-                "post_attention_norm.weight" => "post_attention_layernorm.weight",
-                "ffn_norm.weight" => "pre_feedforward_layernorm.weight",
-                "post_ffw_norm.weight" => "post_feedforward_layernorm.weight",
-                "ffn_gate.weight" => "mlp.gate_proj.weight",
-                "ffn_up.weight" => "mlp.up_proj.weight",
-                "ffn_down.weight" => "mlp.down_proj.weight",
+            let to = match part {
+                "attn_q" => "self_attn.q_proj",
+                "attn_k" => "self_attn.k_proj",
+                "attn_v" => "self_attn.v_proj",
+                "attn_gate" => "self_attn.gate_proj",
+                "attn_output" => "self_attn.o_proj",
+                "ffn_gate" => "mlp.gate_proj",
+                "ffn_up" => "mlp.up_proj",
+                "ffn_down" => "mlp.down_proj",
+                "attn_q_norm" if suffix == "weight" => "self_attn.q_norm",
+                "attn_k_norm" if suffix == "weight" => "self_attn.k_norm",
+                "attn_norm" if suffix == "weight" => "input_layernorm",
+                "post_attention_norm" if suffix == "weight" => "post_attention_layernorm",
+                "ffn_norm" if suffix == "weight" => "pre_feedforward_layernorm",
+                "post_ffw_norm" if suffix == "weight" => "post_feedforward_layernorm",
                 _ => return None,
             };
-            format!("{p}layers.{l}.{to}")
+            // GGUF stores the NVFP4 multiplier next to the raw ggml blocks.
+            // Its MLP input scales use the same convention as ModelOpt.
+            let suffix = match suffix {
+                "weight" => "weight",
+                "scale" => "weight.gguf_scale",
+                "input_scale" if to.starts_with("mlp.") => "input_scale",
+                _ => return None,
+            };
+            format!("{p}layers.{l}.{to}.{suffix}")
         }
     };
     Some((to, shape))
@@ -313,6 +323,16 @@ pub fn nvfp4_act(x: &mut [f32], n: usize, act_scale: f32) {
 /// in the NVFP4 release ([`nvfp4_act`]): of the gate and up projections' input (one scale: the
 /// release's kernels fuse the two) and of the down projection's. None without them.
 pub fn act_scales(files: &crate::safetensors::ModelFiles, lp: &str, h: usize, inter: usize) -> Result<Option<(f32, f32)>> {
+    act_scales_with(files, lp, h, inter, std::env::var("OXINFER_GLIMMER_ACT").ok().as_deref())
+}
+
+fn act_scales_with(
+    files: &crate::safetensors::ModelFiles,
+    lp: &str,
+    h: usize,
+    inter: usize,
+    mode: Option<&str>,
+) -> Result<Option<(f32, f32)>> {
     let get = |name: &str| -> Result<Option<f32>> {
         let full = format!("{lp}mlp.{name}.input_scale");
         if !files.has(&full) {
@@ -324,10 +344,6 @@ pub fn act_scales(files: &crate::safetensors::ModelFiles, lp: &str, h: usize, in
             _ => bail!("{full}: not one positive scale"),
         }
     };
-    // `OXINFER_GLIMMER_ACT=bf16`: the MLPs read their inputs as they are (weights alone in NVFP4).
-    if std::env::var("OXINFER_GLIMMER_ACT").is_ok_and(|v| v == "bf16") {
-        return Ok(None);
-    }
     match (get("gate_proj")?, get("up_proj")?, get("down_proj")?) {
         (None, None, None) => Ok(None),
         (Some(g), Some(u), Some(d)) => {
@@ -337,7 +353,14 @@ pub fn act_scales(files: &crate::safetensors::ModelFiles, lp: &str, h: usize, in
             if !h.is_multiple_of(16) || !inter.is_multiple_of(16) {
                 bail!("{lp}mlp: NVFP4 activations of {h} and {inter} values are not whole blocks of 16");
             }
-            Ok(Some((g, d)))
+            // ModelOpt rounds MLP inputs to NVFP4. The GGUF reference
+            // applies the tensor multipliers without this extra rounding.
+            let enabled = match mode {
+                Some("bf16") => false,
+                Some("nvfp4") => true,
+                _ => files.metadata("general.architecture") != Some("muse-glimmer"),
+            };
+            Ok(enabled.then_some((g, d)))
         }
         _ => bail!("{lp}mlp: activation scales on some of its projections only"),
     }
@@ -561,6 +584,71 @@ mod tests {
         let (p, s) = (worst(&whole, &parts), worst(&whole, &steps));
         assert!(p < 1e-4 * top, "passes of 7: {p} of {top}");
         assert!(s < 1e-4 * top, "one-token steps: {s} of {top}");
+    }
+
+    #[test]
+    fn gguf_nvfp4_reads_multipliers_and_mlp_input_scales() {
+        use crate::deepseek4::tiny::{Meta, gguf_bytes_with};
+        let dir = crate::testdir::TestDir::new("glimmer-nvfp4-gguf");
+        let path = dir.path().join("weights.gguf");
+        let meta = [
+            ("general.architecture", Meta::Str("muse-glimmer")),
+            ("muse-glimmer.block_count", Meta::U32(1)),
+        ];
+        // E4M3 byte 56 = 1 and E2M1 code 4 = 2. Every matrix
+        // contains the same codes but has its own tensor multiplier.
+        let mut block = [0x44u8; 36];
+        block[..4].fill(56);
+        let linear = [
+            ("output", "lm_head", 0.125),
+            ("blk.0.attn_q", "model.language_model.layers.0.self_attn.q_proj", 0.25),
+            ("blk.0.ffn_gate", "model.language_model.layers.0.mlp.gate_proj", 0.5),
+        ];
+        let write = |factor: Option<f32>| {
+            let mut tensors = vec![];
+            let scalar = |key: String, v: f32| (key, vec![1usize], vec![v]);
+            for (base, _, multiplier) in linear {
+                tensors.push((format!("{base}.weight"), vec![2, 64], vec![]));
+                if let Some(f) = factor {
+                    let value = f * multiplier;
+                    tensors.push(scalar(format!("{base}.scale"), value));
+                }
+            }
+            for (part, value) in [("gate", 0.015625f32), ("up", 0.015625), ("down", 0.0625)] {
+                tensors.push(scalar(format!("blk.0.ffn_{part}.input_scale"), value));
+            }
+            let file = gguf_bytes_with(&meta, &tensors, |name, _, values| {
+                if name.ends_with(".weight") {
+                    (40, block.repeat(2))
+                } else {
+                    (0, values[0].to_le_bytes().to_vec())
+                }
+            });
+            std::fs::write(&path, file).unwrap();
+        };
+        write(Some(1.0));
+        for in_memory in [false, true] {
+            let files = ModelFiles::open_file(&path, in_memory).unwrap();
+            for (_, full, factor) in linear {
+                let name = format!("{full}.weight");
+                assert_eq!(files.f32(&name).unwrap(), vec![2.0 * factor; 128]);
+                let w = crate::model::load_lin(&files, &name, 2, 64, Quant::Q4).unwrap();
+                let mut row = [0.0; 64];
+                assert!(w.rows(&[1], 64, &mut row));
+                assert_eq!(row, [2.0 * factor; 64]);
+            }
+            let read = |mode| act_scales_with(&files, "model.language_model.layers.0.", 64, 64, mode).unwrap();
+            assert_eq!(read(None), None);
+            assert_eq!(read(Some("bf16")), None);
+            assert_eq!(read(Some("nvfp4")), Some((0.015625, 0.0625)));
+        }
+        for bad in [None, Some(0.0), Some(f32::NAN)] {
+            write(bad);
+            let files = ModelFiles::open_file(&path, false).unwrap();
+            assert!(crate::model::load_lin(&files, "lm_head.weight", 2, 64, Quant::Bf16).is_err());
+        }
+        assert!(gguf_name("blk.0.attn_norm.scale", &[1]).is_none());
+        assert!(gguf_name("blk.0.attn_q.input_scale", &[1]).is_none());
     }
 
     /// The bf16 layout, llama.cpp's GGUF dialect of it and the INT4 release's packed codes.
