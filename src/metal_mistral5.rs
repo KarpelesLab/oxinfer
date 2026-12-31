@@ -1227,9 +1227,11 @@ impl Engine {
                 return false;
             }
             let ni = items.len();
-            // The matrix kernel groups eight tokens. On sparse batches the
-            // scalar kernel fills more lanes, even for the largest experts.
-            let mma = n >= 128 && n * k >= 6 * mx.ne && super::decode::mma_chains(self.be);
+            // Count the actual groups of up to eight pairs. On Nano even
+            // a short prompt can fill many groups for popular experts.
+            // Below three pairs per group the extra threadgroups mostly
+            // sit idle (m5_xpg keeps groups of fewer than five scalar).
+            let mma = n >= 5 && n * k >= 3 * ni && super::decode::mma_chains(self.be);
             // SAFETY: the buffer holds `cap` rows of each part (sized above), n <= cap, and
             // at most n k items.
             unsafe {
@@ -1910,16 +1912,17 @@ mod tests {
             same(&part, &want[r0 * l..(r0 + n) * l]),
             "a token's values depend on the pass it is in"
         );
-        // A 128-token pass can use matrices on devices with fused chains.
-        // Exercise each possible last group size against short scalar passes.
-        let fixed = sels[..2 * k].repeat(128 + PAIRS);
+        // One full group can use matrices on devices with fused chains.
+        // Compare each possible tail against passes of at most four,
+        // which always use scalar products.
+        let fixed = sels[..2 * k].repeat(2 * PAIRS);
         for extra in 0..PAIRS {
-            let rows = 128 + extra;
+            let rows = PAIRS + extra;
             let mut all = vec![0f32; rows * l];
             assert!(eng.experts(&mx, &xs[..rows * l], &fixed[..rows * 2 * k], rows, &mut all));
-            for (chunk, out) in all.chunks(64 * l).enumerate() {
+            for (chunk, out) in all.chunks(4 * l).enumerate() {
                 let count = out.len() / l;
-                let start = chunk * 64 * l;
+                let start = chunk * 4 * l;
                 let mut part = vec![0f32; out.len()];
                 assert!(eng.experts(&mx, &xs[start..start + out.len()], &fixed[..count * 2 * k], count, &mut part));
                 assert!(same(out, &part), "last group of {extra} pairs, chunk {chunk}");
