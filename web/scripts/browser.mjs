@@ -1,6 +1,7 @@
 // Headless model loader and tool cancellation checks. Only browser I/O and the engines are fakes.
 import assert from 'node:assert/strict';
 import { gzipSync } from 'node:zlib';
+import { depthAt, inspect } from '../src/lib/vision.js';
 import { HttpImage } from '../src/lib/image.js';
 import { HttpChat, WasmChat } from '../src/lib/chat.js';
 import { loadFromFolder, loadModel } from '../src/lib/loader.js';
@@ -166,4 +167,41 @@ for (const stop of [true, false]) {
     assert.equal(body.world_mode, undefined);
   }
 }
-console.log('browser loader and chat checks passed');
+// Keep input bytes and filenames intact. Depth statistics and previews
+// use distinct video response formats, while OCR always returns a page.
+{
+  const calls = [];
+  const { signal } = new AbortController();
+  const source = new File(['data'], 'frame.png');
+  const pixels = Buffer.alloc(8);
+  pixels.writeFloatLE(2.25);
+  pixels.writeFloatLE(Infinity, 4);
+  let reply;
+  const api = {
+    async raw(path, init) {
+      assert.equal(init.method, 'POST');
+      assert.equal(init.signal, signal);
+      calls.push([path, Object.fromEntries(init.body)]);
+      return reply;
+    },
+  };
+  reply = Response.json({ width: 2, height: 1, depth: pixels.toString('base64') });
+  const data = await inspect(api, 'depth', 'depth', source, { focal_px: '', exif: false, include_depth: true }, signal);
+  assert.equal(depthAt(data, 0, 0), 2.25);
+  assert.equal(depthAt(data, 1, 0), Infinity);
+  assert.deepEqual(calls.pop(), ['v1/images/depth', { model: 'depth', file: source, exif: 'false', include_depth: 'true' }]);
+  reply = Response.json({ width: 3, height: 1, depth: pixels.toString('base64') });
+  await assert.rejects(inspect(api, 'depth', 'depth', source, {}, signal), /Incomplete depth/);
+  reply = Response.json({ text: '日本語' });
+  assert.equal((await inspect(api, 'ocr', 'reader', source, { det_thresh: 0, plain: true }, signal)).text, '日本語');
+  assert.deepEqual(calls.pop(), ['v1/ocr', { model: 'reader', file: source, det_thresh: '0', plain: 'true' }]);
+  const clip = new File(['video'], 'test.mkv');
+  for (const response_format of ['mp4', 'f32', 'json']) {
+    reply = response_format === 'json' ? Response.json({ frames: 4 }) : new Response('blob');
+    const video = await inspect(api, 'video', 'depth', clip, { response_format, overlap: 0 }, signal);
+    assert.deepEqual(calls.pop(), ['v1/videos/depth', { model: 'depth', file: clip, response_format, overlap: '0' }]);
+    if (response_format === 'json') assert.equal(video.frames, 4);
+    else assert.equal(await video.text(), 'blob');
+  }
+}
+console.log('Browser loader, chat and vision checks passed');

@@ -314,6 +314,8 @@ export function catalogGroup(m) {
       return 'stt';
     case 'text-to-speech':
       return 'tts';
+    case 'depth':
+    case 'ocr':
     case 'segmentation':
     case 'embedding':
     case 'image':
@@ -439,4 +441,14 @@ export function verificationLine(job) {
     v.no_hash && `${v.no_hash} without a checksum`,
     v.missing && `${v.missing} missing`,
   ].filter(Boolean).join(' · ') || 'No files to check.';
+}
+
+// Trigger a local download while the user gesture is active. Keep the
+// object URL alive until the browser has picked up the file.
+export function saveBlob(blob, name) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 30000);
 }

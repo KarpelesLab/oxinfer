@@ -1,0 +1,163 @@
+<script setup>
+// Depth and OCR use the same file picker and authenticated upload. Changing
+// the input, model or settings detaches the previous request and its result.
+import { computed, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue';
+import { store } from '../lib/native.js';
+import { inspect } from '../lib/vision.js';
+import ModelPicker from './ModelPicker.vue';
+import DepthResult from './DepthResult.vue';
+import OcrResult from './OcrResult.vue';
+
+const props = defineProps({ kind: { type: String, required: true } });
+const emit = defineEmits(['manage']);
+const ocr = props.kind === 'ocr';
+const model = computed({ get: () => store.chosen[props.kind] || '', set: (v) => (store.chosen[props.kind] = v) });
+const video = ref(false);
+const file = shallowRef(null);
+const preview = ref('');
+const page = reactive({ plain: false, structure: true, dpi: '', det_long_side: '', det_thresh: '', det_merge: '' });
+const focal = ref('');
+const exif = ref(true);
+const includeDepth = ref(false);
+const clip = reactive({ response_format: 'mp4', mode: 'buffered', window: 16, overlap: 4 });
+const options = computed(() => {
+  if (ocr) return {
+    plain: page.plain, det_long_side: page.det_long_side, det_thresh: page.det_thresh, det_merge: page.det_merge,
+    structure: !page.plain && page.structure, dpi: !page.plain && page.structure ? page.dpi : '',
+  };
+  if (video.value) return {
+    focal_px: focal.value, mode: clip.mode, window: clip.window, overlap: clip.mode === 'buffered' ? clip.overlap : '',
+    response_format: clip.response_format,
+  };
+  return { focal_px: focal.value, exif: exif.value, include_depth: includeDepth.value };
+});
+const result = shallowRef(null);
+const error = ref('');
+const busy = ref(false);
+let controller;
+
+function clear() {
+  controller?.abort();
+  controller = null;
+  busy.value = false;
+  result.value = null;
+  error.value = '';
+}
+
+watch(video, () => { file.value = null; });
+watch(file, (f, _, cleanup) => {
+  const url = f && URL.createObjectURL(f);
+  preview.value = url || '';
+  if (url) cleanup(() => URL.revokeObjectURL(url));
+});
+watch([model, file, options], clear);
+onBeforeUnmount(clear);
+
+async function run() {
+  if (!file.value || !model.value || busy.value) return;
+  clear();
+  busy.value = true;
+  controller = new AbortController();
+  const { signal } = controller;
+  try {
+    const data = await inspect(store.api, video.value ? 'video' : props.kind, model.value, file.value, options.value, signal);
+    if (!signal.aborted) result.value = data;
+  } catch (e) {
+    if (!signal.aborted) error.value = e.message;
+  } finally {
+    if (!signal.aborted) {
+      busy.value = false;
+      controller = null;
+    }
+  }
+}
+</script>
+
+<template>
+  <main class="layout">
+    <aside class="side">
+      <ModelPicker v-model="model" :kind="kind" :title="ocr ? 'OCR model' : 'Depth model'" @manage="emit('manage')" />
+      <section aria-labelledby="vision-settings">
+        <h2 id="vision-settings">Settings</h2>
+        <form id="vision-form" @submit.prevent="run">
+          <template v-if="ocr">
+            <label class="inline"><input v-model="page.plain" type="checkbox" /> Plain recognition</label>
+            <p class="hint">Skip automatic rotation, reading order and cleanup.</p>
+            <template v-if="!page.plain">
+              <label class="inline"><input v-model="page.structure" type="checkbox" /> Document structure</label>
+              <p class="hint">For Markdown and tables, load the model with <code>layoutnet=1</code>.</p>
+              <label v-if="page.structure" class="inline">Page DPI <input v-model="page.dpi" class="num" type="number" min="1" max="10000" step="any" placeholder="auto" /></label>
+            </template>
+            <details class="more">
+              <summary>Text detection</summary>
+              <label class="inline">Long side (px) <input v-model="page.det_long_side" class="num" type="number" min="32" max="16384" placeholder="auto" /></label>
+              <label class="inline">Threshold <input v-model="page.det_thresh" class="num" type="number" min="0" max="1" step="any" placeholder="auto" /></label>
+              <label class="inline">Merge gap <input v-model="page.det_merge" class="num" type="number" min="0" step="any" placeholder="auto" /></label>
+              <p class="hint">Merge boxes within this many line heights. Set to 0 to keep them separate.</p>
+            </details>
+          </template>
+          <template v-else>
+            <label class="inline">Focal length (px) <input v-model="focal" class="num" type="number" min="0" step="any" placeholder="auto" /></label>
+            <p v-if="focal !== '' && focal <= 0" class="error" role="alert">Enter a positive focal length or leave it blank.</p>
+            <template v-if="video">
+              <p class="hint">Leave blank to estimate from the first window.</p>
+              <label class="block">Output
+                <select v-model="clip.response_format" class="field">
+                  <option value="mp4">Color preview (MP4)</option>
+                  <option value="json">Per-frame statistics (JSON)</option>
+                  <option value="f32">Depth in meters (float32)</option>
+                </select>
+              </label>
+              <p v-if="clip.response_format === 'f32'" class="hint">Large download. Each frame uses four bytes per pixel.</p>
+              <label class="block">Processing
+                <select v-model="clip.mode" class="field">
+                  <option value="buffered">Buffered (overlapping clips)</option>
+                  <option value="unbuffered">Unbuffered (past frames only)</option>
+                </select>
+              </label>
+              <label class="inline">Window (frames) <input v-model="clip.window" type="number" class="num" min="1" required /></label>
+              <label v-if="clip.mode === 'buffered'" class="inline">Overlap (frames) <input v-model="clip.overlap" type="number" class="num" min="0" :max="clip.window - 1" required /></label>
+            </template>
+            <template v-else>
+              <label class="inline"><input v-model="exif" type="checkbox" :disabled="focal !== ''" /> Use EXIF focal length</label>
+              <p class="hint">The model estimates the focal length if none is available.</p>
+              <label class="inline"><input v-model="includeDepth" type="checkbox" /> Include per-pixel distances</label>
+              <p class="hint">Inspect pixels and save depth in meters as float32. Adds four bytes per pixel before encoding.</p>
+            </template>
+          </template>
+        </form>
+      </section>
+    </aside>
+    <section class="pane" :aria-label="ocr ? 'Optical character recognition' : 'Depth estimation'">
+      <div class="stack">
+        <h2>{{ ocr ? 'Read text from an image' : 'Estimate depth' }}</h2>
+        <div v-if="!ocr && store.info?.features?.media" class="modes" role="group" aria-label="Input type">
+          <button type="button" :aria-pressed="!video" @click="video = false">Image</button>
+          <button type="button" :aria-pressed="video" @click="video = true">Video</button>
+        </div>
+        <label class="block">{{ video ? 'Video file' : 'Image file' }}
+          <input :key="video" type="file" :accept="video ? '.mp4,.m4v,.mov,.mkv,.webm,.avi' : 'image/png,image/jpeg,image/webp,image/gif,image/bmp'" @change="file = $event.target.files[0] || null" />
+        </label>
+        <div class="row">
+          <button class="primary" type="submit" form="vision-form" :disabled="!model || !file || busy || (focal !== '' && focal <= 0)">
+            {{ busy ? 'Processing…' : ocr ? 'Read text' : 'Estimate depth' }}
+          </button>
+          <button v-if="busy" type="button" class="link" @click="clear">Cancel</button>
+        </div>
+        <p v-if="!model" class="hint">Choose a model such as {{ ocr ? 'llamaindex/OCRia-nano-1' : 'apple/DepthPro2-S' }}.</p>
+        <p v-if="error" role="alert" class="error">{{ error }}</p>
+        <OcrResult v-if="result && ocr" :page="result" :image="preview" />
+        <DepthResult v-else-if="result" :data="result" :format="video ? clip.response_format : 'image'" />
+        <video v-else-if="preview && video" :src="preview" controls playsinline />
+        <img v-else-if="preview" :src="preview" alt="Selected input" />
+      </div>
+    </section>
+  </main>
+</template>
+
+<style scoped>
+.stack { grid-template-columns: minmax(0, 1fr); }
+.modes { justify-self: start; }
+video, img { max-height: 50vh; max-width: 100%; }
+input[type=file] { min-width: 0; max-width: 100%; }
+</style>

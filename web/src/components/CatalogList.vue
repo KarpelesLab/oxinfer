@@ -24,6 +24,8 @@ const GROUPS = [
   ['embedding', 'Embeddings'],
   ['rerank', 'Rerankers'],
   ['segmentation', 'Segmentation'],
+  ['depth', 'Depth'],
+  ['ocr', 'OCR'],
   ['video', 'Video'],
   ['other', 'Other'],
 ];

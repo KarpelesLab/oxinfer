@@ -28,6 +28,8 @@ export const NAV = [
       { mode: 'embed', label: 'Embed' },
       { mode: 'rerank', label: 'Rerank' },
       { mode: 'segment', label: 'Segment' },
+      { mode: 'depth', label: 'Depth' },
+      { mode: 'ocr', label: 'OCR' },
       { mode: 'connect', label: 'Connect apps' },
     ],
   },

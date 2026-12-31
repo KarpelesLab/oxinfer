@@ -57,16 +57,16 @@ machine's name, from `/api/web/info`'s `hostname`).
 
 The pages are in two levels (`web/src/components/NavBar.vue`). The top row has six entries:
 **Models**, **Chat**, **Create** (Image, Video), **Audio** (Transcribe, Speak, Voice chat),
-**Tools** (Embed, Rerank, Connect apps) and **Server** (Status, Cluster, API keys). Models and Chat are
+**Tools** (Embed, Rerank, Segment, Depth, OCR, Connect apps) and **Server** (Status, Cluster, API keys). Models and Chat are
 pages; the four others are groups, and the pages of the group shown are a second row under the
 first, with the group and the page both marked. A group opens on the page last used in it (kept
 in the browser's session storage, so it holds across a reload of the tab), on its first page
 before that.
 
 - A group with a single page for this backend and this key shows as that page: the wasm site has
-  Chat and Image and no second row, and a user key has Chat, Create, Audio and Tools (Embed and Rerank).
+  Chat and Image and no second row, and a user key has Chat, Create, Audio and Tools.
 - Every page has its address, `?mode=NAME`, with the names the flat row of tabs had (`models`,
-  `chat`, `image`, `video`, `transcribe`, `speak`, `voice`, `embed`, `rerank`, `connect`, `status`,
+  `chat`, `image`, `video`, `transcribe`, `speak`, `voice`, `embed`, `rerank`, `segment`, `depth`, `ocr`, `connect`, `status`,
   `cluster`, `keys`): the entries are links to them, and the address follows the page shown.
   Without `mode`, an admin lands on Chat when a chat model is loaded and on Models otherwise; a
   name that is not a page of this backend and key gives the same page.
@@ -90,6 +90,9 @@ before that.
 | **Connect apps** | [Model and MCP setup commands](#connecting-other-programs), local MCP installation and removal, and copy-paste configuration for other programs, with this server's address, API key (hidden until shown) and chat model ids: an `opencode.json` provider block (`@ai-sdk/openai-compatible`), Claude Code's environment (it speaks Anthropic's API, which the server answers at [`/v1/messages`](server.md#anthropic-messages-api)), curl for both APIs, `OPENAI_BASE_URL` / `OPENAI_API_KEY`, the `openai` Python and JavaScript SDKs, Aider, and notes for Continue, Open WebUI and other OpenAI-compatible clients; a copy button on each; a warning when the server listens on loopback only (other machines cannot reach it) |
 | **Embed** | a query against texts, one per line, ranked by cosine similarity, with the prompt name and Matryoshka dimensions |
 | **Rerank** | [Qwen3-Reranker](server.md#document-reranking) scores up to 128 passages for a query, one per line, with an optional task instruction and result limit |
+| **Segment** | Find objects from a text description and save a combined mask or cutout of the selected objects. |
+| **Depth** | Estimate [depth](depth.md) from a photo and save the color preview or 16-bit inverse depth PNG. Select *Include per-pixel distances* to measure distances on the preview and download float32 meters. Servers with `media` also accept video and return an MP4 preview, per-frame statistics or raw float32 depth. |
+| **OCR** | Extract [text from images](ocr-nano.md), inspect each detected line and its confidence, and save text or JSON with boxes. Load the model with `layoutnet=1` for Markdown, tables and text with columns. |
 | **Status** | what the server is doing, refreshed every second while shown (`GET /api/web/activity`): the requests running (id, kind, model, what it does: waiting for the model, loading, reading the prompt with its progress, generating, *Step N of M*; time, tokens, tokens per second, the client) and those waiting for their model, each with *Cancel*; the running video jobs; the loaded models (state, device, memory and GPU memory, how they stream from disk: resident weights, the experts cached and their hit rate, predicted experts used, storage reads and waits, the page-cache budget, decode batch sizes and shared prompt restores; when they were loaded) with *Unload* (*Stop and unload* when a request uses one: its requests are cancelled first, after a confirmation) and *Free cache* for a streamed model's cached experts; the server (version, uptime, address, requests served and cancelled), this process (CPU use, memory, peak, GPU memory allocated) and the machine (memory, free memory, memory pressure), the models' memory against the budget; the prompt cache per directory and model (snapshots, tokens, size, last use) with *Clear* per model and *Clear all*; the last 20 requests finished with how they ended |
 | **Cluster** | this server's part in a [cluster](cluster.md): see [The Cluster page](#the-cluster-page) |
 | **API keys** | the [API keys](server.md#api-keys): making one (shown once), the list, revoking; and the [Hugging Face token](server.md#the-hugging-face-token) the server and its cluster download gated repositories with; for an admin (see [The Keys page](#the-keys-page)) |

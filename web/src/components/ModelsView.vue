@@ -11,7 +11,7 @@ import OpencodeButtons from './OpencodeButtons.vue';
 
 const emit = defineEmits(['use', 'connect']);
 
-const KIND_LABEL = { chat: 'chat', embedding: 'embeddings', rerank: 'reranking', image: 'images', transcription: 'speech to text', speech: 'text to speech' };
+const KIND_LABEL = { chat: 'chat', embedding: 'embeddings', rerank: 'reranking', image: 'images', depth: 'depth', ocr: 'OCR', transcription: 'speech to text', speech: 'text to speech' };
 
 const catalog = ref(null);
 const catalogError = ref('');
@@ -168,7 +168,7 @@ function dlLine(d) {
 
 function useKind(kind, id) {
   if (id) store.chosen[kind] = id;
-  const tab = { chat: 'chat', image: 'image', transcription: 'transcribe', speech: 'speak', embedding: 'embed', rerank: 'rerank', segmentation: 'segment', video: 'video' }[kind];
+  const tab = { chat: 'chat', image: 'image', transcription: 'transcribe', speech: 'speak', embedding: 'embed', rerank: 'rerank', segmentation: 'segment', depth: 'depth', ocr: 'ocr', video: 'video' }[kind];
   if (tab) emit('use', tab);
 }
 
