@@ -97,7 +97,7 @@ impl ModelSpec {
     /// Server-side keys of a model, besides those of its loader (for chat models,
     /// [`crate::engine::EngineOptions::KEYS`]):
     /// - `kind`: `chat`, `rerank`, `embedding`, `image`, `transcription`, `speech`, `video`, `isolation`,
-    ///   `depth` or `ocr` (default: detected);
+    ///   `depth`, `segmentation` or `ocr` (default: detected);
     /// - `system`: the system prompt when a request has none (default none; `default` for the
     ///   CLI's prompt with the local date, weekday and time zone);
     /// - `think`: thinking by default (`1` / `0`; requests override it);
@@ -2670,10 +2670,13 @@ impl Api {
                     "kind": kind.map(Kind::as_str),
                     "loaded": loaded,
                 });
-                if kind == Some(Kind::Image)
-                    && let Some(mode) = self.models.panorama_mode(&id)
-                {
-                    m["world_mode"] = json!(mode);
+                if kind == Some(Kind::Image) {
+                    if let Some(mode) = self.models.panorama_mode(&id) {
+                        m["world_mode"] = json!(mode);
+                    }
+                    if let Some(caps) = self.models.image_capabilities(&id) {
+                        m["capabilities"] = json!(caps.iter().map(|c| c.as_str()).collect::<Vec<_>>());
+                    }
                 }
                 if self.fermion(&id).is_some() {
                     m["runtime"] = json!("fermion");

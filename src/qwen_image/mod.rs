@@ -86,7 +86,7 @@ pub fn is_qwen_image(dir: &Path) -> bool {
     kind_of(dir).is_some()
 }
 
-fn kind_of(dir: &Path) -> Option<Kind> {
+pub(crate) fn kind_of(dir: &Path) -> Option<Kind> {
     let v: serde_json::Value = serde_json::from_slice(&crate::fsx::read(&dir.join("model_index.json")).ok()?).ok()?;
     match v["_class_name"].as_str()? {
         "QwenImagePipeline"

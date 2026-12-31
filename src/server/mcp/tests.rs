@@ -239,3 +239,36 @@ fn permissions_and_inference_follow_the_api() {
     send(&api, &key_req, 200);
     send(&api, &request("tools/list", json!({}), user), 401);
 }
+
+#[test]
+fn local_image_actions_follow_the_pipeline_even_before_loading() {
+    let dir = TestDir::new("mcp-local-images");
+    let mut options = String::from("api_key=boot");
+    for (id, class, extra) in [
+        ("alias", "QwenImage21Pipeline", ""),
+        ("layers", "QwenImageLayeredPipeline", ""),
+        ("paint", "StableDiffusionPipeline", ""),
+        ("plain", "FluxPipeline", ",vae_encoder=0"),
+    ] {
+        let path = dir.join(id);
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("model_index.json"), json!({"_class_name":class}).to_string()).unwrap();
+        options.push_str(&format!(";model={id}={}{extra}", path.display()));
+    }
+    let api = server(&dir, &options);
+    let ids = |action: &str| {
+        let args = json!({"name":"oxinfer_models","arguments":{"action":action,"loaded":false}});
+        let result = rpc(&api, "tools/call", args, "boot");
+        let models = result["result"]["structuredContent"]["models"].as_array().unwrap();
+        models.iter().map(|m| m["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+    };
+    assert_eq!(ids("oxinfer_generate_image"), ["alias", "paint", "plain"]);
+    assert_eq!(ids("oxinfer_edit_image"), ["alias", "paint"]);
+    let list = api.models_local_json();
+    assert!(list.iter().all(|m| m["loaded"] == false));
+    assert_eq!(
+        list.iter().find(|m| m["id"] == "alias").unwrap()["capabilities"],
+        json!(["text-to-image", "image-edit"])
+    );
+    assert_eq!(list.iter().find(|m| m["id"] == "layers").unwrap()["capabilities"], json!([]));
+}

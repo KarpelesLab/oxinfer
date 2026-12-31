@@ -251,9 +251,9 @@ fn inventory(served: &Value, cluster: &Value, admin: bool) -> BTreeMap<String, V
 // Report routes separately from optional model capabilities. For example,
 // text chat works without a vision projector, but image editing needs a
 // pipeline that actually supports it. Never infer either from an alias.
-fn actions(kind: Option<&str>, catalog: Option<&advisor::Model>, world: Option<&str>, fermion: bool) -> Value {
+fn actions(kind: Option<&str>, caps: &[advisor::Cap], world: Option<&str>, fermion: bool) -> Value {
     use advisor::Cap::*;
-    let can = |c| catalog.is_some_and(|m| m.can(c));
+    let can = |c| caps.contains(&c);
     match kind {
         Some("chat") if fermion => json!(["oxinfer_chat"]),
         Some("chat") if can(Decisions) && !can(Text) => json!(["oxinfer_systemone"]),
@@ -367,7 +367,18 @@ fn models(ctx: &Context<'_>, args: &Value) -> Result {
             row["kind"] = json!(kind);
         }
         let kind = row["kind"].as_str();
-        row["actions"] = actions(kind, model, row["world_mode"].as_str(), row["runtime"] == "fermion");
+        let image_caps;
+        let caps = if kind == Some("image") && row["capabilities"].is_array() {
+            image_caps = array(row, "capabilities")
+                .iter()
+                .filter_map(Value::as_str)
+                .filter_map(advisor::Cap::parse)
+                .collect::<Vec<_>>();
+            &image_caps[..]
+        } else {
+            model.map_or(&[][..], |m| m.caps)
+        };
+        row["actions"] = actions(kind, caps, row["world_mode"].as_str(), row["runtime"] == "fermion");
     }
     if !cluster.is_null() {
         // A configured peer may serve models without being a cluster member.
@@ -472,7 +483,7 @@ fn public_catalog() -> &'static [Value] {
                 let family = advisor::family_id(m);
                 json!({
                     "model":m.repo,"family":family,"family_name":names[&family],"kind":m.kind.as_str(),
-                    "actions":actions(kind,Some(m),None,false),
+                    "actions":actions(kind,m.caps,None,false),
                     "server_kind":kind,"servable":kind.is_some(),"derivative":advisor::derivative(m),
                     "packaging":advisor::packaging(m),"params_b":m.params_b,"moe":m.moe,
                     "capabilities":m.caps.iter().map(|c|c.as_str()).collect::<Vec<_>>(),
@@ -637,12 +648,12 @@ mod tests {
         assert_eq!(find("Cloudflare/clef-2"), json!(["oxinfer_systemone"]));
         assert_eq!(find("openai/whisper-large-v3-turbo"), json!(["oxinfer_transcribe"]));
         assert_eq!(find(crate::neutrino::REPO), json!([]));
-        assert_eq!(actions(Some("chat"), None, None, true), json!(["oxinfer_chat"]));
+        assert_eq!(actions(Some("chat"), &[], None, true), json!(["oxinfer_chat"]));
         for mode in ["image", "sky", "scene"] {
-            assert_eq!(actions(Some("image"), None, Some(mode), false), json!(["oxinfer_edit_image"]));
+            assert_eq!(actions(Some("image"), &[], Some(mode), false), json!(["oxinfer_edit_image"]));
         }
-        assert_eq!(actions(Some("image"), None, Some("text"), false), json!(["oxinfer_generate_image"]));
-        assert_eq!(actions(Some("image"), None, None, false), json!([]));
+        assert_eq!(actions(Some("image"), &[], Some("text"), false), json!(["oxinfer_generate_image"]));
+        assert_eq!(actions(Some("image"), &[], None, false), json!([]));
         for row in rows {
             for name in array(row, "actions") {
                 assert!(

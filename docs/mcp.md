@@ -157,6 +157,13 @@ known checkpoint and mode. It can be empty for an unknown pipeline or
 a checkpoint requiring an external runtime. Inspect the capabilities and
 notes for optional inputs. Check the schema for accepted arguments.
 
+For local image directories, `/v1/models` and `oxinfer_models` use the
+detected pipeline even before the weights load. Look for `text-to-image`
+for generation, `image-edit` for instruction-based edits, `image-to-image`
+for an initial image, `inpainting` for masks and `upscaling` for higher
+resolution. Qwen-Image-2.1 supports generation and edits without masks.
+Qwen-Image-Layered requires the CLI or library and has no HTTP actions.
+
 `oxinfer_system.catalog_hardware` reports whether hardware estimates are
 available. Only administrators see cache state, disk space, memory budget
 and execution estimates in this catalog. Administrators can filter by `cached`,

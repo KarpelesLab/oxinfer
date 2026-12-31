@@ -80,7 +80,7 @@ pub(crate) enum ImageKind {
     Sd,
     Flux,
     HunyuanWorld,
-    QwenImage,
+    QwenImage(crate::qwen_image::Kind),
     OmniGen2,
     Step1x,
     Bagel,
@@ -327,7 +327,10 @@ impl Entry {
                             .or_else(|| crate::voice_isolator::is_repo_id(&spec.source).then_some((Kind::Isolation, None)))
                             .or_else(|| crate::ocria::is_repo_id(&spec.source).then_some((Kind::Ocr, None)))
                             .or_else(|| hunyuan_world::is_world(p).then_some((Kind::Image, Some(ImageKind::HunyuanWorld))))
-                            .or_else(|| (spec.source == crate::qwen_image::omni::REPO).then_some((Kind::Image, Some(ImageKind::QwenImage))))
+                            .or_else(|| {
+                                (spec.source == crate::qwen_image::omni::REPO)
+                                    .then_some((Kind::Image, Some(ImageKind::QwenImage(crate::qwen_image::Kind::V21))))
+                            })
                     })
                     .and_then(|d| match spec.option("kind").and_then(Kind::parse) {
                         Some(k) if k != d.0 => None,
@@ -1094,6 +1097,35 @@ impl Registry {
         }
     }
 
+    /// Image operations supported by the detected pipeline. Use the
+    /// same metadata as the loader, even for a local path or alias.
+    /// No model slot, files or network access are needed for listing.
+    pub(super) fn image_capabilities(&self, id: &str) -> Option<&'static [crate::advisor::Cap]> {
+        use crate::advisor::Cap::*;
+        use ImageKind::*;
+        let e = self.lookup(id)?;
+        let Some((Kind::Image, Some(kind))) = *lock(&e.detected) else {
+            return None;
+        };
+        Some(match kind {
+            HunyuanWorld => match world_mode(e.spec.option("world_mode").unwrap_or("text")).ok()? {
+                WorldMode::Text => &[TextToImage],
+                WorldMode::Image => &[ImageToImage, Inpainting],
+                WorldMode::Scene | WorldMode::Sky => &[Inpainting],
+            },
+            Janus | Moss | H3Image => &[TextToImage],
+            KandinskySr => &[Upscaling],
+            // Layer decomposition only has CLI and library frontends.
+            QwenImage(crate::qwen_image::Kind::Layered) => &[],
+            QwenImage(crate::qwen_image::Kind::TextToImage) | Sd => &[TextToImage, ImageToImage, Inpainting],
+            QwenImage(crate::qwen_image::Kind::V21) => &[TextToImage, ImageEdit],
+            QwenImage(_) => &[TextToImage, ImageEdit, Inpainting],
+            Flux if matches!(e.spec.option("vae_encoder"), Some("0" | "false" | "no")) => &[TextToImage],
+            Flux | Flux2 | OmniGen2 | Step1x | Bagel | NemotronImage => &[TextToImage, ImageEdit],
+            Sd3 => &[TextToImage, ImageToImage],
+        })
+    }
+
     /// The input contract for a registered panorama model, including when
     /// the client is a user key and cannot read model paths or options.
     pub(super) fn panorama_mode(&self, id: &str) -> Option<&'static str> {
@@ -1567,7 +1599,7 @@ impl Registry {
             // Told apart by its name: the repository has no config.json to probe.
             _ if crate::zonos::is_zonos(Path::new(&e.spec.source)) => (Kind::Speech, None),
             _ if crate::ltx::is_repo(&e.spec.source) => (Kind::Video, None),
-            _ if e.spec.source == crate::qwen_image::omni::REPO => (Kind::Image, Some(ImageKind::QwenImage)),
+            _ if e.spec.source == crate::qwen_image::omni::REPO => (Kind::Image, Some(ImageKind::QwenImage(crate::qwen_image::Kind::V21))),
             _ if hunyuan_world::is_world(Path::new(&e.spec.source)) => (Kind::Image, Some(ImageKind::HunyuanWorld)),
             _ if !Path::new(&e.spec.source).exists() && crate::fish::is_drama(Path::new(&e.spec.source)) => (Kind::Speech, None),
             _ if !Path::new(&e.spec.source).exists() && crate::voice_isolator::is_repo_id(&e.spec.source) => (Kind::Isolation, None),
@@ -2039,7 +2071,7 @@ fn load_image(ik: ImageKind, src: &str, opts: &[(&str, &str)], cache_dir: Option
             }
             ImageModel::HunyuanWorld(hunyuan_world::load(Path::new(src), mode, o)?, mode)
         }
-        ImageKind::QwenImage => {
+        ImageKind::QwenImage(_) => {
             let mut o = options!(crate::qwen_image::Options::default(), false);
             if let Some(path) = &o.transformer
                 && !path.is_dir()
@@ -2300,8 +2332,8 @@ pub(crate) fn detect_path(path: &Path, source: &str) -> (Kind, Option<ImageKind>
         img(ImageKind::OmniGen2)
     } else if crate::flux::is_flux_dir(path) {
         img(ImageKind::Flux)
-    } else if crate::qwen_image::is_qwen_image(path) {
-        img(ImageKind::QwenImage)
+    } else if let Some(kind) = crate::qwen_image::kind_of(path) {
+        img(ImageKind::QwenImage(kind))
     } else if crate::bagel::is_bagel(path) {
         img(ImageKind::Bagel)
     } else if crate::step1x::is_step1x(path) {
@@ -2603,7 +2635,10 @@ mod tests {
         }
         assert!(r.downloaded(&spec));
         assert_eq!(r.local_path("art").as_ref(), Some(&dir));
-        assert_eq!(detect_path(&dir, omni::REPO), (Kind::Image, Some(ImageKind::QwenImage)));
+        assert_eq!(
+            detect_path(&dir, omni::REPO),
+            (Kind::Image, Some(ImageKind::QwenImage(crate::qwen_image::Kind::V21)))
+        );
         let e = crate::model_cache::entry_at(&dir).unwrap();
         assert_eq!(e.specs(), [omni::REPO]);
         assert_eq!(crate::server::web::cache_kind(&e), Some("image"));
