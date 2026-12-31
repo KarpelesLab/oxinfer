@@ -52,7 +52,7 @@ export const ALL_MODES = NAV.flatMap((e) => (e.items ? e.items.map((i) => i.mode
 // Chat and Image and no group); one with none is left out. A group opens on the page last used
 // in it (kept for the session).
 import { computed, reactive, watch } from 'vue';
-import { store } from '../lib/native.js';
+import { cacheJobRunning, store } from '../lib/native.js';
 
 const props = defineProps({
   // The page shown.
@@ -77,14 +77,13 @@ function readLast() {
 // What needs a look, from what the page already polls: a download or a load under way (Models),
 // a member of the cluster that does not answer (Cluster).
 const MOVING = ['queued', 'waiting', 'downloading', 'loading'];
-const FETCHING = ['planning', 'downloading'];
 const marks = computed(() => {
   const out = {};
   const s = store.status;
   const c = store.cluster;
   if (
-    s?.downloads?.some((d) => FETCHING.includes(d.status)) ||
-    c?.downloads?.some((d) => FETCHING.includes(d.status)) ||
+    s?.downloads?.some(cacheJobRunning) ||
+    c?.downloads?.some(cacheJobRunning) ||
     s?.models?.some((m) => MOVING.includes(m.state)) ||
     c?.models?.some((m) => m.loading?.length)
   ) {

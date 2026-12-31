@@ -132,7 +132,7 @@ struct FileProg {
 
 #[derive(Debug)]
 struct JobState {
-    /// `planning`, `downloading`, `done`, `error`, `cancelled`.
+    /// `planning`, `downloading`, `verifying`, `done`, `error`, `cancelled`.
     status: &'static str,
     files: Vec<FileProg>,
     /// The file being fetched (1-based index of `count`).
@@ -145,11 +145,27 @@ struct JobState {
     samples: VecDeque<(Instant, u64)>,
     error: Option<String>,
     path: Option<String>,
+    verification: Option<Value>,
     finished: Option<Instant>,
 }
 
-/// A download running in the background ([`WebState::start_download`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Operation {
+    Download,
+    Verify,
+}
+
+#[cfg(feature = "hf")]
+enum JobResult {
+    Download(PathBuf),
+    Verify(crate::hf::Verification),
+}
+
+/// A background cache job. Both operations protect the folder from
+/// deletion and support cancellation and progress via the same API.
 struct Job {
+    operation: Operation,
     id: String,
     spec: String,
     /// The cache folder it writes to.
@@ -160,15 +176,41 @@ struct Job {
 }
 
 impl Job {
+    #[cfg(feature = "hf")]
+    fn new(id: String, spec: &str, operation: Operation, folder: PathBuf) -> Self {
+        Self {
+            id,
+            operation,
+            spec: spec.to_string(),
+            folder: Some(folder),
+            cancel: AtomicBool::new(false),
+            started: Instant::now(),
+            st: Mutex::new(JobState {
+                status: "planning",
+                files: Vec::new(),
+                file: String::new(),
+                index: 0,
+                count: 0,
+                start_bytes: None,
+                samples: VecDeque::new(),
+                error: None,
+                path: None,
+                verification: None,
+                finished: None,
+            }),
+        }
+    }
+
     fn running(&self) -> bool {
-        matches!(lock(&self.st).status, "planning" | "downloading")
+        matches!(lock(&self.st).status, "planning" | "downloading" | "verifying")
     }
 
     fn to_json(&self) -> Value {
         let s = lock(&self.st);
         let done: u64 = s.files.iter().map(|f| f.done).sum();
         let known: u64 = s.files.iter().map(|f| f.total.unwrap_or(f.done)).sum();
-        let total = (!s.files.is_empty() && s.files.iter().all(|f| f.total.is_some())).then_some(known);
+        let listed = self.operation == Operation::Download || s.files.len() == s.count;
+        let total = (listed && !s.files.is_empty() && s.files.iter().all(|f| f.total.is_some())).then_some(known);
         let speed = match (s.samples.front(), s.samples.back()) {
             (Some(a), Some(b)) if b.0 > a.0 && s.finished.is_none() => (b.1.saturating_sub(a.1)) as f64 / (b.0 - a.0).as_secs_f64(),
             _ => 0.0,
@@ -181,6 +223,8 @@ impl Job {
         json!({
             "id": self.id,
             "model": self.spec,
+            "operation": self.operation,
+            "verification": s.verification,
             "status": s.status,
             "file": s.file,
             "index": s.index,
@@ -188,7 +232,7 @@ impl Job {
             "done": done,
             "total": total,
             "known": known,
-            "downloaded": done.saturating_sub(s.start_bytes.unwrap_or(done)),
+            "downloaded": if self.operation == Operation::Verify {0} else {done.saturating_sub(s.start_bytes.unwrap_or(done))},
             "speed": speed.round(),
             "eta": eta,
             "elapsed": (elapsed * 10.0).round() / 10.0,
@@ -202,7 +246,11 @@ impl Job {
     #[cfg(feature = "hf")]
     fn progress(&self, p: &crate::hf::Progress) -> bool {
         let mut s = lock(&self.st);
-        s.status = "downloading";
+        s.status = if self.operation == Operation::Verify {
+            "verifying"
+        } else {
+            "downloading"
+        };
         if p.index > 0 {
             s.file = p.file.to_string();
             s.index = p.index;
@@ -245,11 +293,32 @@ impl Job {
     }
 
     #[cfg(feature = "hf")]
-    fn finish(&self, r: anyhow::Result<PathBuf>) {
+    fn finish(&self, r: anyhow::Result<JobResult>) {
         let mut s = lock(&self.st);
         s.finished = Some(Instant::now());
         match r {
-            Ok(p) => {
+            Ok(JobResult::Verify(v)) => {
+                use crate::hf::Checked;
+                s.status = "done";
+                // Limit the file list carried in cluster status. A completed
+                // check can report mismatches, missing files or no hub hash.
+                let problems = v
+                    .files
+                    .iter()
+                    .filter(|f| matches!(f.state, Checked::Wrong | Checked::Missing | Checked::NoHash))
+                    .take(8)
+                    .map(|f| json!({"name":f.name, "note":f.note}))
+                    .collect::<Vec<_>>();
+                s.verification = Some(json!({
+                    "checked": v.count(Checked::Ok),
+                    "recorded": v.count(Checked::Recorded),
+                    "wrong": v.count(Checked::Wrong),
+                    "missing": v.count(Checked::Missing),
+                    "no_hash": v.count(Checked::NoHash),
+                    "problems": problems,
+                }));
+            }
+            Ok(JobResult::Download(p)) => {
                 s.status = "done";
                 s.path = Some(p.display().to_string());
                 for f in &mut s.files {
@@ -498,6 +567,7 @@ fn management(api: &Arc<Api>, w: &WebState, req: &ApiRequest, rest: &str) -> Api
         }
         (["cache", name], _, _, true) => delete_entry(api, name),
         (["plan"], _, true, _) => plan(api, &body(req)?),
+        (["cache", "verify"], _, true, _) => json_ok(verify_here(api, &body(req)?)?),
         (["downloads"], true, _, _) => {
             let jobs: Vec<Value> = lock(&api.work.jobs).iter().map(|j| j.to_json()).collect();
             json_ok(json!({"data": jobs}))
@@ -596,7 +666,14 @@ pub(crate) fn unload_here(api: &Api, b: &Value) -> ApiResult<Value> {
 pub(crate) fn download_here(api: &Api, b: &Value) -> ApiResult<Value> {
     let spec = str_field(b, &["model", "spec"]).ok_or_else(|| ApiError::bad("downloads: no \"model\"").param("model"))?;
     // A preset (`kromoss-dmd2`) downloads its base model; its LoRAs come with the load.
-    Ok(start_download(api, base_of(spec))?.to_json())
+    Ok(start_job(api, base_of(spec), Operation::Download)?.to_json())
+}
+
+/// Check files already on this member. Fetching replacements stays an
+/// explicit CLI action. Presets use the same base as the download plan.
+pub(super) fn verify_here(api: &Api, b: &Value) -> ApiResult<Value> {
+    let spec = str_field(b, &["model", "spec"]).ok_or_else(|| ApiError::bad("verification needs a model").param("model"))?;
+    Ok(start_job(api, base_of(spec), Operation::Verify)?.to_json())
 }
 
 /// Cancels download job `id` of this server (the partial file stays).
@@ -787,17 +864,14 @@ pub(super) fn plan(api: &Api, b: &Value) -> ApiResult<Output> {
     )))
 }
 
-fn start_download(api: &Api, spec: &str) -> ApiResult<Arc<Job>> {
-    if let Some(j) = lock(&api.work.jobs).iter().find(|j| j.spec == spec && j.running()) {
-        return Ok(j.clone());
-    }
+fn start_job(api: &Api, spec: &str, operation: Operation) -> ApiResult<Arc<Job>> {
     if Path::new(spec).exists() {
-        return Err(ApiError::bad(format!("{spec} is a local path: nothing to download")).param("model"));
+        return Err(ApiError::bad(format!("{spec} is a local path. Cache jobs require a hub model.")).param("model"));
     }
     #[cfg(not(feature = "hf"))]
     {
-        let _ = api;
-        Err(ApiError::bad("this build cannot fetch models (the `hf` feature)"))
+        let _ = (api, operation);
+        Err(ApiError::bad("this build cannot fetch or verify models (the `hf` feature)"))
     }
     #[cfg(feature = "hf")]
     {
@@ -807,27 +881,19 @@ fn start_download(api: &Api, spec: &str) -> ApiResult<Arc<Job>> {
             crate::model_cache::folder_name(repo.as_deref().unwrap_or(spec)).map_err(|e| ApiError::bad(format!("{e:#}")).param("model"))?;
         let cache_dir = api.models.cache_dir().map(Path::to_path_buf);
         let cluster = api.cluster.clone();
-        let job = Arc::new(Job {
-            id: api.work.new_id("dl-"),
-            spec: spec.to_string(),
-            folder: Some(crate::model_cache::root(cache_dir.as_deref()).join(folder_name)),
-            cancel: AtomicBool::new(false),
-            started: Instant::now(),
-            st: Mutex::new(JobState {
-                status: "planning",
-                files: Vec::new(),
-                file: String::new(),
-                index: 0,
-                count: 0,
-                start_bytes: None,
-                samples: VecDeque::new(),
-                error: None,
-                path: None,
-                finished: None,
-            }),
-        });
+        let id = api.work.new_id(if operation == Operation::Verify { "verify-" } else { "dl-" });
+        let folder = crate::model_cache::root(cache_dir.as_deref()).join(folder_name);
+        let job = Arc::new(Job::new(id, spec, operation, folder));
         {
             let mut jobs = lock(&api.work.jobs);
+            // Test and register under the same lock so two concurrent requests
+            // for this file cannot both start a worker.
+            if let Some(j) = jobs.iter().find(|j| j.spec == spec && j.running()) {
+                if j.operation == operation {
+                    return Ok(j.clone());
+                }
+                return Err(ApiError::new(409, format!("{spec} already has a running cache job")).code("cache_busy"));
+            }
             // Finished jobs are kept for the GUI, the last 50.
             if jobs.len() >= 50
                 && let Some(i) = jobs.iter().position(|j| !j.running())
@@ -838,14 +904,24 @@ fn start_download(api: &Api, spec: &str) -> ApiResult<Arc<Job>> {
         }
         let j = job.clone();
         let log = api.opts.log;
-        std::thread::Builder::new()
-            .name("oxinfer-download".into())
+        let spawn = std::thread::Builder::new()
+            .name(
+                if operation == Operation::Verify {
+                    "oxinfer-verify"
+                } else {
+                    "oxinfer-download"
+                }
+                .into(),
+            )
             .spawn(move || {
                 if log {
-                    eprintln!("[download {}: {}]", j.id, j.spec);
+                    eprintln!("[cache {}: {}]", j.id, j.spec);
                 }
-                // The sizes up front (a failure only leaves the totals unknown).
-                if let Ok(p) = crate::hf::plan(&j.spec, cache_dir.as_deref()) {
+                // Verification already lists the files. It reports progress
+                // for all files, including ones with existing records.
+                if operation == Operation::Download
+                    && let Ok(p) = crate::hf::plan(&j.spec, cache_dir.as_deref())
+                {
                     let mut s = lock(&j.st);
                     s.count = p.files.len();
                     s.files = p
@@ -863,18 +939,27 @@ fn start_download(api: &Api, spec: &str) -> ApiResult<Arc<Job>> {
                     Err(anyhow::anyhow!("download cancelled"))
                 } else {
                     let mut hook = |p: &crate::hf::Progress| j.progress(p);
-                    crate::hf::with_progress(&mut hook, || crate::engine::resolve_model(&j.spec, cache_dir.as_deref()))
+                    crate::hf::with_progress(&mut hook, || match operation {
+                        Operation::Download => crate::engine::resolve_model(&j.spec, cache_dir.as_deref()).map(JobResult::Download),
+                        Operation::Verify => crate::hf::verify(&j.spec, cache_dir.as_deref(), false).map(JobResult::Verify),
+                    })
                 };
                 if log {
                     match &r {
-                        Ok(p) => eprintln!("[download {}: done, {}]", j.id, p.display()),
-                        Err(e) => eprintln!("[download {}: {e:#}]", j.id),
+                        Ok(JobResult::Download(p)) => eprintln!("[download {}: done, {}]", j.id, p.display()),
+                        Ok(JobResult::Verify(v)) => eprintln!("[verify {}: done, {} files]", j.id, v.files.len()),
+                        Err(e) => eprintln!("[cache {}: {e:#}]", j.id),
                     }
                 }
                 j.finish(r);
-                cluster.disk_changed();
-            })
-            .map_err(|e| ApiError::internal(e.into()))?;
+                if operation == Operation::Download {
+                    cluster.disk_changed();
+                }
+            });
+        if let Err(e) = spawn {
+            job.finish(Err(anyhow::anyhow!("starting cache worker: {e}")));
+            return Err(ApiError::internal(e.into()));
+        }
         Ok(job)
     }
 }
@@ -1262,4 +1347,55 @@ pub(crate) fn calibrate_later(api: &Arc<Api>) {
             *lock(&w.rates) = Some(r);
         }
     });
+}
+
+#[cfg(all(test, feature = "hf"))]
+#[test]
+fn verification_jobs_keep_mismatches_distinct_from_errors_and_transfers() {
+    use crate::hf::{Checked, Progress, Verification, VerifiedFile};
+    let job = || Job::new("verify-1".into(), "org/repo", Operation::Verify, "cache".into());
+    let mut progress = Progress {
+        file: "model.gguf",
+        index: 1,
+        count: 2,
+        total: Some(50),
+        done: 10,
+        ..Progress::default()
+    };
+    let check = job();
+    assert!(check.progress(&progress));
+    assert_eq!(check.to_json()["status"], "verifying");
+    assert!(check.running());
+    assert!(check.to_json()["total"].is_null());
+    progress.done = 50;
+    assert!(check.progress(&progress));
+    progress.index = 2;
+    progress.file = "config.json";
+    assert!(check.progress(&progress));
+    let file = |name: &str, state| VerifiedFile {
+        name: name.to_string(),
+        size: Some(50),
+        state,
+        note: format!("{state:?}"),
+    };
+    check.finish(Ok(JobResult::Verify(Verification {
+        repo: "org/repo".into(),
+        dir: "cache".into(),
+        files: vec![file("model.gguf", Checked::Wrong), file("config.json", Checked::Recorded)],
+    })));
+    let report = check.to_json();
+    assert!(!check.running());
+    assert_eq!(report["operation"], "verify");
+    assert_eq!(report["status"], "done");
+    assert_eq!(report["downloaded"], 0);
+    assert_eq!(report["verification"]["recorded"], 1);
+    assert_eq!(report["verification"]["wrong"], 1);
+    assert_eq!(report["verification"]["problems"][0]["name"], "model.gguf");
+
+    let cancelled = job();
+    cancelled.cancel.store(true, Ordering::Relaxed);
+    assert!(!cancelled.progress(&progress));
+    cancelled.finish(Err(anyhow::anyhow!("interrupted")));
+    assert_eq!(cancelled.to_json()["status"], "cancelled");
+    assert!(cancelled.to_json()["verification"].is_null());
 }

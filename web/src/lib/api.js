@@ -166,6 +166,9 @@ export class HttpApi {
   plan(model) {
     return this.post('api/web/plan', { model });
   }
+  verifyCache(model) {
+    return this.post('api/web/cache/verify', { model });
+  }
   download(model) {
     return this.post('api/web/downloads', { model });
   }

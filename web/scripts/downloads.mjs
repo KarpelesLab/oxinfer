@@ -1,5 +1,6 @@
 // Cache Storage can be missing, full or populated by a previous browser build.
 import assert from 'node:assert/strict';
+import { cacheJobFraction, cacheJobRunning, verificationLine } from '../src/lib/native.js';
 import { MIRROR_API, loadModel, sourceBase } from '../src/lib/loader.js';
 import { Oxinfer } from '../src/lib/oxinfer.js';
 
@@ -111,3 +112,16 @@ assert.throws(() => writer.write(new Uint8Array(1)), /closed/);
 assert.equal(live.size, 0);
 assert.throws(() => g.putFileStream('oversize', 2 ** 32), /invalid file size/);
 console.log('Model retry and cache checks passed');
+
+// Native file checks have a count before they know the byte total.
+// A finished check can include both verified and mismatched files.
+const check = { operation: 'verify', status: 'verifying', index: 2, count: 4, file: 'b', files: [{ name: 'b', done: 10, total: 20 }] };
+assert.equal(cacheJobRunning(check), true);
+assert.equal(cacheJobFraction(check), 0.375);
+assert.match(verificationLine(check), /2 of 4/);
+const result = { ...check, status: 'done', verification: { wrong: 1, missing: 2, recorded: 10, no_hash: 3, checked: 7 } };
+assert.equal(cacheJobRunning(result), false);
+assert.equal(cacheJobFraction(result), 1);
+assert.match(verificationLine(result), /7 checked now.*10 verified earlier.*1 mismatched.*3 without a checksum.*2 missing/);
+assert.equal(cacheJobFraction({ done: 20, total: 40 }), 0.5);
+assert.equal(cacheJobRunning({ status: 'cancelled' }), false);

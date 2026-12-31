@@ -261,7 +261,13 @@ fn permissions_and_inference_follow_the_api() {
     ] {
         assert!(restricted.contains(name));
     }
-    for name in ["oxinfer_model_load", "oxinfer_download_start", "oxinfer_cache_status"] {
+    for name in [
+        "oxinfer_model_load",
+        "oxinfer_download_start",
+        "oxinfer_cache_status",
+        #[cfg(feature = "hf")]
+        "oxinfer_cache_verify",
+    ] {
         assert!(admin.contains(name) && !restricted.contains(name));
         assert_eq!(rpc(&api, "tools/call", json!({"name":name}), user)["error"]["code"], -32602);
     }

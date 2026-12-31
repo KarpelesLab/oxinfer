@@ -50,9 +50,9 @@ export async function refresh() {
   // Faster while something moves.
   const moving =
     store.status?.models?.some((m) => MOVING.includes(m.state)) ||
-    store.status?.downloads?.some((d) => ['planning', 'downloading'].includes(d.status)) ||
+    store.status?.downloads?.some(cacheJobRunning) ||
     store.cluster?.models?.some((m) => m.loading.length) ||
-    store.cluster?.downloads?.some((d) => ['planning', 'downloading'].includes(d.status));
+    store.cluster?.downloads?.some(cacheJobRunning);
   if (moving !== fast) {
     fast = moving;
     startPolling();
@@ -389,4 +389,32 @@ export function fmtGb(gb) {
   if (gb >= 1000) return `${(gb / 1000).toFixed(1)} TB`;
   if (gb < 0.1) return `${Math.max(1, Math.round(gb * 1000))} MB`;
   return `${gb >= 10 ? gb.toFixed(0) : gb.toFixed(1)} GB`;
+}
+
+// A file check uses the same progress feed as a download. It can skip
+// already verified files and complete with mismatches or missing files.
+export const cacheJobRunning = (job) => ['planning', 'downloading', 'verifying'].includes(job?.status);
+
+export function cacheJobFraction(job) {
+  if (!job) return 0;
+  if (job.operation !== 'verify') return job.total ? Math.min(1, job.done / job.total) : 0;
+  if (job.status === 'done') return 1;
+  if (!job.index || !job.count) return 0;
+  const file = job.files?.find((f) => f.name === job.file);
+  return Math.min(1, (job.index - 1 + (file?.total ? file.done / file.total : 0)) / job.count);
+}
+
+export function verificationLine(job) {
+  if (job.status === 'planning') return 'Listing files to check…';
+  if (job.status === 'cancelled') return 'File check cancelled.';
+  if (job.status === 'error') return job.error || 'Could not check the files.';
+  const v = job.verification;
+  if (!v) return job.index ? `Checking file ${job.index} of ${job.count}…` : 'Checking files…';
+  return [
+    v.checked && `${v.checked} checked now`,
+    v.recorded && `${v.recorded} verified earlier`,
+    v.wrong && `${v.wrong} mismatched`,
+    v.no_hash && `${v.no_hash} without a checksum`,
+    v.missing && `${v.missing} missing`,
+  ].filter(Boolean).join(' · ') || 'No files to check.';
 }

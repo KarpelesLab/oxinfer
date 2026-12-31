@@ -19,7 +19,7 @@ pub(super) fn tools(ctx: &Context<'_>) -> Vec<Value> {
     let member = text("Member ID or name. Use \"self\" for this server.");
     let total = json!({"type":"integer","minimum":0,"description":"Optional size hint in bytes for ranking downloads. Use total from oxinfer_download_plan when all file sizes are known."});
     let id = text("ID clients will use. Omit when referring to a listed model by ID.");
-    let job = text("Download job ID returned as job.id by oxinfer_download_start.");
+    let job = text("Job ID returned as job.id by oxinfer_download_start or oxinfer_cache_verify.");
     let options = json!({
         "type":"object", "additionalProperties":{"type":["string","number","boolean"]},
         "description":"Per-model options, e.g. {\"device\":\"cpu\",\"quant\":\"q8\"}. Omit to keep a listed model's options."
@@ -45,6 +45,14 @@ pub(super) fn tools(ctx: &Context<'_>) -> Vec<Value> {
             &["model"],
             true,
         ),
+        #[cfg(feature = "hf")]
+        tool(
+            "oxinfer_cache_verify",
+            r#"Check this server's cached files for a hub model against available checksums. Reads hub metadata and may hash large local files. Saves verification records, never downloads or replaces weights. Pass job.id with member "self" to oxinfer_download_status. On completion check verification.wrong, missing and no_hash even if status is done. Use oxinfer_download_cancel to stop."#,
+            json!({"model":text("Listed hub model ID, preset or org/name with optional :QUANT or /FILE.")}),
+            &["model"],
+            false,
+        ),
         tool(
             "oxinfer_model_place",
             r#"Rank model placement without loading or downloading. Returns load candidates and reasons, placement estimates, download.have (cached copies) and download.places (including partial bytes and disk_free). Example {"model":"Qwen/Qwen3-0.6B","purpose":"load"}."#,
@@ -55,7 +63,7 @@ pub(super) fn tools(ctx: &Context<'_>) -> Vec<Value> {
         ),
         tool(
             "oxinfer_download_status",
-            r#"List active and recent downloads across members. Filter by job ID and member to track progress, e.g. {"id":"dl-1","member":"self"}. Returns data with status, done and total bytes, speed, ETA and errors. Completed jobs age out after ten minutes."#,
+            r#"List active and recent downloads and cache checks across members. Filter by job ID and member to track progress, e.g. {"id":"dl-1","member":"self"}. Returns data with status, done and total bytes, speed, ETA and errors. Completed jobs age out after ten minutes."#,
             json!({"id":job,"member":text("Exact member ID, name or \"self\". Omit for all members.")}),
             &[],
             true,
@@ -204,6 +212,8 @@ pub(super) fn call(ctx: &Context<'_>, name: &str, args: &Value) -> Option<Value>
     }
     let path = match name {
         "oxinfer_cache_status" | "oxinfer_download_plan" | "oxinfer_download_status" => None,
+        #[cfg(feature = "hf")]
+        "oxinfer_cache_verify" => None,
         "oxinfer_download_start" => Some("/v1/cluster/downloads"),
         "oxinfer_download_cancel" => Some("/v1/cluster/downloads/cancel"),
         "oxinfer_model_place" => Some("/v1/cluster/models/place"),
@@ -217,6 +227,17 @@ pub(super) fn call(ctx: &Context<'_>, name: &str, args: &Value) -> Option<Value>
     Some(match path {
         None if name == "oxinfer_cache_status" => cache_status(ctx, args),
         None if name == "oxinfer_download_plan" => plan(ctx, args),
+        #[cfg(feature = "hf")]
+        None if name == "oxinfer_cache_verify" => {
+            match ctx
+                .api
+                .manage(ctx.req, true)
+                .and_then(|()| web::verify_here(ctx.api, &web::listed_body(ctx.api, args)))
+            {
+                Ok(job) => success(json!({"job": job, "member": {"id":"self","self":true}})),
+                Err(e) => ctx.result(e.response()),
+            }
+        }
         None => status(ctx, args),
         Some(path) if name == "oxinfer_download_start" => {
             // Resolve a listed alias as for placement/load. Only the source
@@ -308,6 +329,8 @@ mod tests {
         assert_eq!(v["structuredContent"]["data"], json!([]), "{v}");
         let v = call(&ctx, "oxinfer_download_start", &json!({"model":"listed","member":"self"})).unwrap();
         assert_eq!(v["isError"], true, "{v}");
+        #[cfg(feature = "hf")]
+        assert_eq!(call(&ctx, "oxinfer_cache_verify", &args).unwrap()["isError"], true);
         let v = call(&ctx, "oxinfer_download_cancel", &json!({"id":"dl-missing","member":"self"})).unwrap();
         assert_eq!(v["isError"], true, "{v}");
         assert!(call(&ctx, "oxinfer_model_delete", &args).is_none());
@@ -319,6 +342,7 @@ mod tests {
         };
         assert!(tools(&user).is_empty());
         assert!(call(&user, "oxinfer_download_plan", &args).is_none());
+        assert!(call(&user, "oxinfer_cache_verify", &args).is_none());
         assert!(call(&user, "oxinfer_model_unload", &json!({"id":"listed"})).is_none());
     }
 

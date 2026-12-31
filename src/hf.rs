@@ -1027,6 +1027,16 @@ pub fn verify(spec: &str, cache_dir: Option<&Path>, refetch: bool) -> Result<Ver
         let mut files = Vec::with_capacity(names.len());
         for (i, name) in names.iter().enumerate() {
             let (listed, src) = list.get(name).with_context(|| format!("{repo}: {name} is not in the listing"))?;
+            // A recorded or missing file needs no hashing loop. Still give
+            // a background caller a chance to cancel between files.
+            report(&Progress {
+                repo,
+                file: name,
+                index: i + 1,
+                count: names.len(),
+                done: 0,
+                total: *listed,
+            });
             let mut f = verify_file(&cfg, repo, dir, name, *listed, src, (i + 1, names.len()))?;
             if f.state == Checked::Wrong && refetch {
                 if matches!(src, Source::Cached) {
@@ -1052,6 +1062,14 @@ pub fn verify(spec: &str, cache_dir: Option<&Path>, refetch: bool) -> Result<Ver
                 Checked::Missing => "missing",
             };
             eprintln!("  {tag:<9} {name}: {}", f.note);
+            report(&Progress {
+                repo,
+                file: name,
+                index: i + 1,
+                count: names.len(),
+                done: f.size.unwrap_or(0),
+                total: f.size,
+            });
             files.push(f);
         }
         Ok(Verification {

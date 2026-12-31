@@ -873,6 +873,11 @@ fn plan_distinguishes_equal_size_revisions_without_replacing_or_hashing_weights(
         cache_only(|| check(CacheState::Recorded, 0));
         record(b"weights");
         check(CacheState::Matches, 0);
+        // A previously recorded file can be cancelled too, even though
+        // verification does not have to read any weight bytes.
+        let result = with_progress(&mut |_| false, || verify("org/revisions/model.safetensors", Some(&root), false));
+        assert!(result.unwrap_err().to_string().contains("cancelled"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"weights");
         let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
         std::fs::File::options()
             .write(true)

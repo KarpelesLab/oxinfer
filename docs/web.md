@@ -119,11 +119,15 @@ dialog says which quants the repository has), one file of a repository, a path o
 1. *What it needs*: the files a download takes and their size, what the cache already has and
    the free space on its disk (`POST /api/web/plan`, which lists the repository and reads its
    small index files into memory, writing nothing). The download is refused when it does not fit.
-2. *Download*: a background job with its progress streamed as server-sent events: bytes done of
+2. *Download and verify* runs a background job with progress streamed as server-sent events. The dialog shows bytes done of
    the total, speed, time left, the file being fetched and each file's progress. *Cancel* stops
    it (the partial file is kept and the next download resumes it). The job runs in the server, so
    closing or reloading the page does not stop it: the dialog and the Models view find it again
-   and follow it.
+   and follow it. **Check cached files** runs on this server. It checks the
+   selected files against available checksums and saves matching verification
+   records. It reports differences and leaves the weights in place. The
+   [file states](weights.md#downloads-that-run-together-and-what-a-finished-file-is)
+   distinguish changes from missing files and previously verified copies.
 3. *Load*: the precision (for a catalog checkpoint, each variant with its memory, the accelerator it runs on
    and the estimated speed, the recommended one selected), an optional name and model options
    (`think=1`, `max_context=8192`, `device=cpu`, ...: those of `serve --model`). The load runs in
@@ -436,10 +440,11 @@ version, the models it can use and their load state, and is refused everything e
 | `GET /api/web/cache` | `{path, free, total, bytes, entries}`: per folder `name`, `repo`, `path`, `bytes`, `files`, `modified`, `last_used`, `ggufs`, `usable`, `specs` (what loads it: `org/name`, `org/name:QUANT` per GGUF file, or the path), `kind`, `catalog` (the catalog entries it holds), `loaded`, `downloading` |
 | `POST /api/web/cache/delete` | `{"name"}` (also `DELETE /api/web/cache/{name}`): the folder `org--name` or repo id `org/name`; 409 while in use or downloading, 404 when not in the cache, 400 for a name that is not one plain folder; answers `freed` bytes |
 | `GET /api/web/disk` | `{path, free, total}` |
-| `POST /api/web/plan` | `{"model"}`: `{repo, dir, total, missing, free, fits, files: [{name, size, have}]}` |
+| `POST /api/web/plan` | Send `{"model":"org/name"}` for `{repo, dir, total, missing, free, fits, changed_files, files: [{name, size, have, cache}]}` |
+| `POST /api/web/cache/verify` | Send `{"model":"org/name"}` to start a local file check or join a running one. Follow the job under `/api/web/downloads/{id}`. |
 | `GET /api/web/downloads` | the jobs (the last 50) |
 | `POST /api/web/downloads` | `{"model"}`: starts a job, or returns the one already running for it |
-| `GET /api/web/downloads/{id}` | one job: `status` (`planning`, `downloading`, `done`, `error`, `cancelled`), `done`, `total`, `downloaded` (this run), `speed` (bytes/s over the last seconds), `eta` (s), `file`, `index`, `count`, `files`, `error`, `path` |
+| `GET /api/web/downloads/{id}` | A job includes `operation` (`download` or `verify`), `verification` (results of a completed file check), `status` (`planning`, `downloading`, `verifying`, `done`, `error`, `cancelled`), `done`, `total`, `downloaded` (this run), `speed` (bytes/s over the last seconds), `eta` (s), `file`, `index`, `count`, `files`, `error`, `path` |
 | `GET /api/web/downloads/{id}/events` | the job as server-sent events (`data: {...}` every half second) until it ends |
 | `POST /api/web/downloads/{id}/cancel` | cancels it (also `DELETE /api/web/downloads/{id}`) |
 | `GET /api/web/models` | the models: `id`, `source`, `options`, `kind`, `loaded`, `busy`, `memory`, `state` (`unloaded`, `queued`, `waiting`, `downloading`, `loading`, `ready`, `busy`, `error`), `load` (the stage's details: file and bytes while downloading, the error) |

@@ -4,7 +4,7 @@
 // models in use and the cache on disk. In a cluster: also the models loaded on the other
 // members, their downloads, and what is in their caches.
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
-import { store, refresh, fmtBytes, fmtSecs, fmtAgo, allModels, modelLine, whereLine, unloadModel, opencode } from '../lib/native.js';
+import { cacheJobRunning as running, cacheJobFraction as dlFraction, verificationLine, store, refresh, fmtBytes, fmtSecs, fmtAgo, allModels, modelLine, whereLine, unloadModel, opencode } from '../lib/native.js';
 import SetupDialog from './SetupDialog.vue';
 import CatalogList from './CatalogList.vue';
 import OpencodeButtons from './OpencodeButtons.vue';
@@ -126,7 +126,6 @@ async function doDelete() {
   deleting.value = false;
 }
 
-const running = (d) => d.status === 'planning' || d.status === 'downloading';
 // This server's downloads and, in a cluster, the other members' (`member`), running ones first.
 const downloads = computed(() => {
   const local = [...(store.status?.downloads || [])].reverse();
@@ -147,11 +146,14 @@ const usedFraction = computed(() => (disk.value?.total ? 1 - disk.value.free / d
 const cacheTotal = computed(() => (cache.value?.entries || []).reduce((a, e) => a + e.bytes, 0));
 const readOnly = computed(() => store.status && !store.status.admin);
 
-function dlFraction(d) {
-  return d.total ? Math.min(1, d.done / d.total) : 0;
+function jobStyle(d) {
+  if (d.status === 'error' || d.verification?.wrong) return 'error';
+  if (d.verification?.missing || d.verification?.no_hash) return 'warn-text';
+  return d.status === 'done' ? 'ready' : '';
 }
 
 function dlLine(d) {
+  if (d.operation === 'verify') return verificationLine(d);
   if (d.status === 'planning') return 'Listing the files…';
   if (d.status === 'done') return `Done: ${fmtBytes(d.done)}${d.elapsed ? ` in ${fmtSecs(d.elapsed)}` : ''}.`;
   if (d.status === 'cancelled') return `Cancelled at ${fmtBytes(d.done)}${d.total ? ` of ${fmtBytes(d.total)}` : ''}. Downloading again resumes it.`;
@@ -262,16 +264,16 @@ onUnmounted(() => clearInterval(timer));
 
     <section class="pane" aria-label="Models">
       <section v-if="downloads.length" class="block-section" aria-labelledby="dl-h">
-        <h2 id="dl-h">Downloads</h2>
+        <h2 id="dl-h">Downloads and file checks</h2>
         <ul class="plain">
           <li v-for="d in downloads.slice(0, 6)" :key="d.member ? `${d.member.id}/${d.id}` : d.id" class="download">
             <div class="dl-head">
               <span><strong class="mono">{{ d.model }}</strong> <span v-if="d.member" class="badge">on {{ d.member.name }}</span></span>
-              <button v-if="d.status === 'downloading' || d.status === 'planning'" type="button" class="quiet small" @click="cancel(d)">Cancel</button>
+              <button v-if="running(d)" type="button" class="quiet small" @click="cancel(d)">Cancel</button>
             </div>
-            <div v-if="d.status === 'downloading' || d.status === 'planning'" class="bar"><div class="fill" :style="{ width: `${(dlFraction(d) * 100).toFixed(1)}%` }"></div></div>
-            <p :class="['status', d.status === 'error' ? 'error' : d.status === 'done' ? 'ready' : '']">{{ dlLine(d) }}</p>
-            <p v-if="d.status === 'downloading' && d.file" class="hint">File {{ d.index }} of {{ d.count }}: {{ d.file }}</p>
+            <div v-if="running(d)" class="bar"><div class="fill" :style="{ width: `${(dlFraction(d) * 100).toFixed(1)}%` }"></div></div>
+            <p :class="['status', jobStyle(d)]">{{ dlLine(d) }}</p>
+            <p v-if="running(d) && d.file" class="hint">File {{ d.index }} of {{ d.count }}: {{ d.file }}</p>
           </li>
         </ul>
       </section>

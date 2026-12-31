@@ -95,7 +95,7 @@ watch(
 );
 
 const loadedSources = computed(() => new Set((store.status?.models || []).filter((m) => m.loaded || ['queued', 'waiting', 'downloading', 'loading'].includes(m.state)).map((m) => m.source)));
-const downloadingSpecs = computed(() => new Set((store.status?.downloads || []).filter((d) => d.status === 'planning' || d.status === 'downloading').map((d) => d.model)));
+const downloadingSpecs = computed(() => new Set((store.status?.downloads || []).filter((d) => d.operation !== 'verify' && (d.status === 'planning' || d.status === 'downloading')).map((d) => d.model)));
 
 // Where an entry is: in use, downloading, downloaded, on another member, or nowhere yet.
 function stateOf(m) {

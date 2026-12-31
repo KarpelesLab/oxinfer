@@ -5,7 +5,7 @@
 // cluster it also says which members have the files, proposes the member to download to or to
 // load on (with why), and lets another be picked; the download and the load then run there.
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
-import { store, refresh, fmtBytes, fmtSecs, loadLine, loadModel, clusterModel } from '../lib/native.js';
+import { cacheJobFraction, cacheJobRunning, verificationLine, store, refresh, fmtBytes, fmtSecs, loadLine, loadModel, clusterModel } from '../lib/native.js';
 
 const props = defineProps({
   spec: { type: String, required: true },
@@ -52,7 +52,19 @@ const options = computed(() => {
   }
   return o;
 });
-const downloading = computed(() => job.value && (job.value.status === 'planning' || job.value.status === 'downloading'));
+const downloading = computed(() => cacheJobRunning(job.value));
+const verifying = computed(() => job.value?.operation === 'verify');
+const downloaded = computed(() => !verifying.value && job.value?.status === 'done');
+const fileStates = {
+  matches: 'Checksum matches the listing',
+  changed: 'Checksum differs from the listing',
+  recorded: 'Verified earlier',
+  unverified: 'Unchecked',
+  partial: 'Partial download',
+  reusable: 'Can link from cache',
+  wrong_size: 'Wrong size',
+  missing: 'Missing',
+};
 const clustered = computed(() => !!store.cluster);
 // The members that have the files, and those to choose from: where it can be loaded when the
 // files are somewhere, else where it can be downloaded to. Best first.
@@ -61,10 +73,15 @@ const places = computed(() => (!place.value ? [] : isPath.value || have.value.le
 const target = computed(() => places.value.find((p) => p.id === member.value) || places.value[0] || null);
 const remote = computed(() => clustered.value && target.value && !target.value.self);
 const targetHas = computed(() => !!target.value && (isPath.value ? target.value.how !== 'download' : have.value.some((h) => h.id === target.value.id)));
+const canCheck = computed(() => !remote.value && store.status?.admin && !plan.value?.local && plan.value?.files?.some((f) =>
+  ['changed', 'recorded', 'unverified', 'matches', 'wrong_size'].includes(f.cache)));
+const changed = computed(() => !remote.value && (plan.value?.changed_files > 0 || (verifying.value && job.value?.verification?.wrong > 0)));
+const checkWarning = computed(() => changed.value || (!remote.value && verifying.value && (job.value?.verification?.no_hash || job.value?.verification?.missing || job.value?.status === 'error')));
+const unknown = computed(() => plan.value?.files.some((f) => f.size == null && !f.have));
 const needsDownload = computed(() => {
   if (isPath.value || !plan.value) return false;
-  if (!remote.value) return plan.value.missing > 0 && job.value?.status !== 'done';
-  return !targetHas.value && job.value?.status !== 'done';
+  if (!remote.value) return (plan.value.missing > 0 || unknown.value) && !downloaded.value;
+  return !targetHas.value && !downloaded.value;
 });
 const entry = computed(() => {
   if (!loadMember.value) return (store.status?.models || []).find((m) => m.id === loadedId.value);
@@ -85,7 +102,7 @@ function memberName(p) {
   return p.self ? 'This computer' : p.name;
 }
 const loadMoving = computed(() => ['queued', 'waiting', 'downloading', 'loading'].includes(entry.value?.state));
-const fraction = computed(() => (job.value?.total ? Math.min(1, job.value.done / job.value.total) : 0));
+const fraction = computed(() => cacheJobFraction(job.value));
 
 async function check() {
   planError.value = '';
@@ -125,6 +142,18 @@ async function follow(id) {
   if (job.value?.status === 'done') {
     await check();
     refresh();
+  }
+}
+
+async function verify() {
+  jobError.value = '';
+  try {
+    job.value = await store.api.verifyCache(props.spec);
+    jobMember.value = null;
+    refresh();
+    follow(job.value.id);
+  } catch (e) {
+    jobError.value = e.message;
   }
 }
 
@@ -201,8 +230,8 @@ onMounted(async () => {
   await nextTick();
   dlg.value?.showModal();
   // A download of this model already running (the page was reloaded): follow it.
-  const running = (store.status?.downloads || []).find((d) => d.model === props.spec && (d.status === 'planning' || d.status === 'downloading'));
-  const elsewhere = (store.cluster?.downloads || []).find((d) => !d.member.self && d.model === props.spec && (d.status === 'planning' || d.status === 'downloading'));
+  const running = (store.status?.downloads || []).find((d) => d.model === props.spec && cacheJobRunning(d));
+  const elsewhere = (store.cluster?.downloads || []).find((d) => !d.member.self && d.operation !== 'verify' && d.model === props.spec && cacheJobRunning(d));
   if (running) {
     job.value = running;
     follow(running.id);
@@ -225,7 +254,7 @@ onUnmounted(() => watching?.abort());
     <p v-if="model?.note" class="hint">{{ model.note }}</p>
 
     <ol class="steps">
-      <li :class="{ done: plan && !needsDownload }">
+      <li :class="{ done: plan && !needsDownload && !changed, warning: changed }">
         <h3>What it needs</h3>
         <p v-if="planning" role="status">Listing its files…</p>
         <p v-else-if="planError" class="error" role="alert">{{ planError }}</p>
@@ -234,11 +263,25 @@ onUnmounted(() => watching?.abort());
           <template v-else>
             <p>
               {{ plan.files.length }} file{{ plan.files.length === 1 ? '' : 's' }}, {{ fmtBytes(plan.total) }}.
-              <template v-if="remote">{{ targetHas || job?.status === 'done' ? `All on ${target.name}.` : `To download to ${target.name}.` }}</template>
-              <template v-else-if="plan.missing === 0">All downloaded.</template>
+              <template v-if="remote">{{ targetHas || downloaded ? `All on ${target.name}.` : `To download to ${target.name}.` }}</template>
+              <template v-else-if="unknown">Some download sizes are unknown.</template>
+              <template v-else-if="plan.missing === 0 && !changed">No download needed.</template>
+              <template v-else-if="plan.missing === 0">Files cached.</template>
               <template v-else-if="plan.missing < plan.total">{{ fmtBytes(plan.missing) }} still to download.</template>
               <template v-else>{{ fmtBytes(plan.missing) }} to download.</template>
             </p>
+            <p v-if="!remote && changed" class="error" role="alert" data-testid="changed-weights">
+              Cached files differ from the hub listing. Checking leaves them in place. Review the differences before loading.
+            </p>
+            <details v-if="!remote && plan.files.some((f) => f.cache)" class="files">
+              <summary>Cached files and checksums</summary>
+              <ul class="plain">
+                <li v-for="f in plan.files" :key="f.name">
+                  <span class="mono">{{ f.name }}</span>
+                  <span :class="{ error: f.cache === 'changed' || f.cache === 'wrong_size' }">{{ fileStates[f.cache] || f.cache }}</span>
+                </li>
+              </ul>
+            </details>
             <p v-if="have.length" class="hint" data-testid="have">In the cluster already: {{ have.map((h) => `${h.self ? 'this computer' : h.name} (${fmtBytes(h.bytes)})`).join(', ') }}.</p>
             <p v-if="plan.free !== null && plan.missing > 0 && !remote" :class="plan.fits ? 'hint' : 'error'">
               {{ fmtBytes(plan.free) }} free on the disk{{ plan.fits ? '.' : ': not enough room. Delete downloaded models in the list below first.' }}
@@ -261,9 +304,21 @@ onUnmounted(() => watching?.abort());
         <p v-if="target" class="hint">{{ memberName(target) }}: {{ target.why }}.</p>
       </li>
 
-      <li v-if="!isPath" :class="{ done: plan && !needsDownload && !downloading }">
-        <h3>Download</h3>
-        <template v-if="job">
+      <li v-if="!isPath" :class="{ done: plan && !needsDownload && !downloading && !checkWarning, warning: checkWarning }">
+        <h3>Download and verify</h3>
+        <template v-if="verifying && !remote">
+          <div v-if="downloading" class="bar"><div class="fill" :style="{ width: `${(fraction * 100).toFixed(1)}%` }"></div></div>
+          <p role="status" data-testid="verification" :class="{ error: job.status === 'error' || job.verification?.wrong }">{{ verificationLine(job) }}</p>
+          <p v-if="downloading && job.file" class="hint mono">{{ job.file }}</p>
+          <details v-if="job.verification?.problems?.length" class="problems">
+            <summary>Review file checks</summary>
+            <ul class="plain">
+              <li v-for="f in job.verification.problems" :key="f.name" class="hint"><span class="mono">{{ f.name }}</span> · {{ f.note }}</li>
+            </ul>
+            <p class="hint" v-if="job.verification.problems.length < job.verification.missing + job.verification.no_hash + job.verification.wrong">Showing the first eight files with issues.</p>
+          </details>
+        </template>
+        <template v-else-if="job && !verifying">
           <div class="bar"><div class="fill" :style="{ width: `${(fraction * 100).toFixed(1)}%` }"></div></div>
           <p role="status">
             <template v-if="job.status === 'planning'">Listing the files…</template>
@@ -286,14 +341,16 @@ onUnmounted(() => watching?.abort());
             </ul>
           </details>
         </template>
-        <p v-else-if="plan && !needsDownload" class="hint">{{ remote ? `Already on ${target.name}.` : 'Already downloaded.' }}</p>
+        <p v-else-if="plan && !needsDownload && !changed" class="hint">{{ remote ? `Already on ${target.name}.` : 'Files available locally.' }}</p>
+        <p v-if="canCheck && !downloading" class="hint">Compare cached files with available checksums. Large files may take a few minutes. This keeps the weights in place.</p>
         <p v-if="job && jobMember" class="hint">On {{ jobMember.name }}.</p>
         <p v-if="jobError" class="error" role="alert">{{ jobError }}</p>
         <div class="actions">
-          <button v-if="downloading" type="button" class="quiet" @click="cancel">Cancel the download</button>
-          <button v-else-if="needsDownload || job?.status === 'cancelled' || job?.status === 'error'" type="button" class="primary" :disabled="blocked" @click="download">
-            {{ job?.status === 'cancelled' || job?.status === 'error' ? 'Resume the download' : remote ? `Download to ${target.name}` : 'Download' }}
+          <button v-if="downloading" type="button" class="quiet" @click="cancel">{{ verifying ? 'Cancel check' : 'Cancel the download' }}</button>
+          <button v-else-if="needsDownload || (!verifying && ['cancelled', 'error'].includes(job?.status))" type="button" class="primary" :disabled="blocked" @click="download">
+            {{ !verifying && ['cancelled', 'error'].includes(job?.status) ? 'Resume the download' : remote ? `Download to ${target.name}` : 'Download' }}
           </button>
+          <button v-if="canCheck && !downloading" type="button" class="quiet" data-testid="verify-cache" @click="verify">Check cached files</button>
         </div>
       </li>
 
@@ -363,6 +420,7 @@ onUnmounted(() => watching?.abort());
   position: relative;
   padding: 0 0 1.1rem 2.2rem;
   counter-increment: step;
+  overflow-wrap: anywhere;
 }
 .steps > li::before {
   content: counter(step);
@@ -385,6 +443,14 @@ onUnmounted(() => watching?.abort());
   border-color: var(--verdigris-deep);
   color: var(--paper);
 }
+.steps > li.warning::before {
+  content: '!';
+  color: var(--copper);
+  border-color: currentColor;
+}
+.problems {
+  margin-top: 0.3rem;
+}
 .steps h3 {
   margin: 0 0 0.3rem;
   font-family: var(--display);
@@ -402,6 +468,7 @@ onUnmounted(() => watching?.abort());
 .files li {
   display: flex;
   justify-content: space-between;
+  align-items: baseline;
   gap: 1rem;
 }
 .files .num {

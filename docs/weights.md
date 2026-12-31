@@ -139,6 +139,25 @@ several times are the case: the six DeepSeek V4.1 GSQ-RCO builds of AtomicChat s
 engram part and, in pairs, 138 to 181 GB of layers. The sizes `--download-only` and the
 server's download plan report count such a file as there, when the listing they read has the hash.
 
+The download plan in the web UI and MCP compares the listing with these records.
+It reads no weight data. Each file has a `cache` state.
+
+| State | Meaning |
+|---|---|
+| `matches` | The file's size and modification time still match its record, and the listing gives the same checksum. |
+| `changed` | The recorded checksum differs from the listing even though the file size agrees. A normal load keeps this copy. |
+| `recorded` | A record exists, but the listing has no comparable checksum. This can happen offline or on a mirror. |
+| `unverified` | The file is present without a valid verification record. |
+| `reusable` | A verified copy under another name can be linked into place. |
+| `partial` | An interrupted download left a part file. The planner counts the full file size until the downloader determines how much it can resume. |
+| `wrong_size` | The file under its final name has the wrong size. A load fetches it again. |
+| `missing` | A load needs to fetch the file. |
+
+The planner's `changed_files` count covers same-size checksum differences.
+Use **Check cached files** in the web UI or `oxinfer_cache_verify` over MCP to
+run the same checks as `--verify` on that server. Both leave existing weights
+in place. A check can record a match even when other files have issues.
+
 What a download is checked against depends on where the file is listed:
 
 | The file | Checked against | |
@@ -188,10 +207,9 @@ or none was asked: with `--offline` the records are all there is to go by) and `
 in the cache: a load fetches it). It exits with an error when a file is wrong, which includes a
 file of another size than the hub lists, and downloads and removes nothing. `--refetch` in
 place of `--verify` also removes each wrong file and fetches it again, checked like any
-download: a file that is not the one the hub lists cannot load correctly, so nothing is lost
-but the download; it is a separate flag because that download may be hundreds of gigabytes.
-A wrong file may also be an older revision of a repository that changed since: fetching it again
-is what a load of a file whose size changed does by itself. To hash everything again whatever
+download. A mismatch can be an older, working revision. Keep a separate copy
+before using `--refetch` if you want to retain that revision. A normal load
+also fetches files again when the size has changed. To hash everything again whatever
 the records say (after disk trouble, which leaves sizes and times alone), delete
 `.oxinfer-verified` from the repository's folder first. The files that a model's loader fetches
 on its own beyond its repository's layout (another repository's codec, say) are not in the

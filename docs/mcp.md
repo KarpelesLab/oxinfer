@@ -278,6 +278,13 @@ work. Use a member ID, name or `"self"` for the receiving server.
    A normal load keeps the cached copy. See [weight verification](weights.md)
    before changing revisions. The planner reads existing records without
    hashing weights or fetching extra checksums from another hub.
+   To check existing files on this server, call `oxinfer_cache_verify` with
+   `model`. This can read large files and saves verification records. It
+   leaves the weights in place. Follow `job.id` with
+   `oxinfer_download_status` using `member: "self"`, or stop it with
+   `oxinfer_download_cancel`. A status of `done` means the check finished.
+   Inspect `verification` for counts of `checked`, `recorded`, `wrong`,
+   `missing` and `no_hash`. The first eight issues are in `problems`.
 2. Call `oxinfer_model_place` with the same `model` to compare [cluster
    placement](cluster.md). Optional fields include `id`, `options`, `total`
    and `purpose` (`load` or `request`).
