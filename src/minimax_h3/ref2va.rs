@@ -420,7 +420,7 @@ impl VideoPipeline {
     /// reference and the normalized soundtrack rows of every reference that carries one, in
     /// packed order.
     pub fn encode_references(&self, refs: &[Reference]) -> Result<(Vec<CondLatents>, Vec<Vec<f32>>)> {
-        let enc = self.encoder()?;
+        let mut enc = None;
         let aenc: Option<AudioEncoder> = if refs.iter().any(Reference::has_audio) {
             Some(self.audio_encoder()?)
         } else {
@@ -441,7 +441,11 @@ impl VideoPipeline {
             };
             if let Some(f0) = frames.first() {
                 let px: Vec<&[u8]> = frames.iter().map(|f| f.rgb.as_slice()).collect();
-                let (lat, t, h, w) = self.encode_frames(&enc, &px, f0.width, f0.height)?;
+                let encoder = match enc.as_ref() {
+                    Some(e) => e,
+                    None => enc.insert(self.visual_encoder()?),
+                };
+                let (lat, t, h, w) = encoder.encode(&px, f0.width, f0.height)?;
                 vis.push(CondLatents { lat, t, h, w });
             }
             if let (Some(a), Some(e)) = (r.audio(), &aenc) {

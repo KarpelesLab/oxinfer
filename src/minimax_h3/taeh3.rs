@@ -196,11 +196,19 @@ impl Stage {
 /// H3's final two tokens produce five frames. A complete five-token group
 /// produces seventeen, with the same three-frame prefix to be skipped.
 pub fn frame_count(tokens: usize) -> Result<usize> {
+    if tokens == 1 {
+        return Ok(1);
+    }
     ensure!(tokens % TOKENS == 2, "TAEH3 expects 5n+2 latent frames, got {tokens}");
     (tokens / TOKENS)
         .checked_mul(CHUNK)
         .and_then(|x| x.checked_add(5))
         .context("TAEH3: too many frames")
+}
+
+fn encoded_tokens(n: usize) -> Result<usize> {
+    ensure!(n > 0, "TAEH3: no input frames");
+    Ok(if n == 1 { 1 } else { n.div_ceil(CHUNK) * TOKENS - 3 })
 }
 
 fn check_plane(h: usize, w: usize) -> Result<usize> {
@@ -314,7 +322,7 @@ impl Network {
             // skip the twelve input frames that contribute only to them.
             'frame: for f in 0..count * 4 {
                 let (mut a, mut b) = (h * 8, w * 8);
-                let rgb = f.checked_sub(3).map(|i| frames[start / TOKENS * CHUNK + i]);
+                let rgb = f.checked_sub(3).map(|i| frames[(start / TOKENS * CHUNK + i).min(frames.len() - 1)]);
                 let z = be.put(pack(rgb, a, b), 12)?;
                 let mut x = be.conv(&self.input, &[Some(&z)], (a, b), Scale::Same, None, true)?;
                 for (i, stage) in self.stages.iter().enumerate() {
@@ -358,6 +366,38 @@ pub struct Taeh3 {
 }
 
 impl Taeh3 {
+    pub(super) fn recognizes(files: &ModelFiles) -> bool {
+        files.has("decoder.1.weight") && files.has("decoder.22.weight")
+    }
+
+    pub(super) fn config() -> super::vae::VaeConfig {
+        // The compact model reads and writes normalized latents directly.
+        // Transformer dimensions and tiling do not apply to this network.
+        super::vae::VaeConfig {
+            latent_channels: C,
+            patch: PATCH,
+            patch_t: 4,
+            clip_length: CHUNK,
+            token_drop: 3,
+            axes: 3,
+            latents_mean: vec![0.; C],
+            latents_std: vec![1.; C],
+            dim: 0,
+            heads: 0,
+            layers: 0,
+            registers: 0,
+            tile: 0,
+            overlap: 0,
+            rope_theta: 0.,
+            rope_ratio: 0.,
+            eps: 0.,
+        }
+    }
+
+    pub fn has_encoder(&self) -> bool {
+        self.encoder.is_some()
+    }
+
     /// Read a local taeh3.safetensors file. Decoder-only exports are accepted.
     pub fn load(path: &Path) -> Result<Self> {
         Self::from_files(&ModelFiles::open_file(path, false)?)
@@ -393,8 +433,8 @@ impl Taeh3 {
         self.decoder.decode(&mut Host, latents, t, h, w)
     }
 
-    /// Encode an RGB8 keyframe or 17n+5 video frames of the given pixel
-    /// dimensions. The result is already in H3's normalized latent space,
+    /// Encode an RGB8 keyframe or video, repeating the final frame to
+    /// fill an incomplete clip as the released H3 encoder does. The result is already in H3's normalized latent space,
     /// `[24, t, height/16, width/16]`. A keyframe gives one latent frame.
     pub fn encode(&self, frames: &[&[u8]], height: usize, width: usize) -> Result<Vec<f32>> {
         let enc = self.encoder.as_ref().context("TAEH3: no encoder in this checkpoint")?;
@@ -404,12 +444,7 @@ impl Taeh3 {
             height.is_multiple_of(PATCH) && width.is_multiple_of(PATCH) && frames.iter().all(|f| f.len() == plane * PATCH * PATCH * 3),
             "TAEH3: expected RGB8 frames with sides divisible by 16"
         );
-        let tokens = if frames.len() == 1 {
-            1
-        } else {
-            ensure!(frames.len() % CHUNK == 5, "TAEH3 needs a keyframe or 17n+5 video frames");
-            frames.len() / CHUNK * TOKENS + 2
-        };
+        let tokens = encoded_tokens(frames.len())?;
         #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
         if let Some(engine) = self.accelerator()
             && let Some(result) = engine.run(true, |be| enc.encode(be, frames, h, w, tokens))
@@ -426,10 +461,14 @@ mod tests {
 
     #[test]
     fn chunks_and_pixel_order() {
-        for (t, n) in [(2, 5), (7, 22), (12, 39), (37, 124)] {
+        for (t, n) in [(1, 1), (2, 5), (7, 22), (12, 39), (37, 124)] {
             assert_eq!(frame_count(t).unwrap(), n);
+            assert_eq!(encoded_tokens(n).unwrap(), t);
         }
-        for t in [0, 1, 3, 5, 6, usize::MAX] {
+        assert!(encoded_tokens(0).is_err());
+        assert_eq!(encoded_tokens(3).unwrap(), 2);
+        assert_eq!(encoded_tokens(19).unwrap(), 7);
+        for t in [0, 3, 5, 6, usize::MAX] {
             assert!(frame_count(t).is_err());
         }
         let bytes = (0..24).collect::<Vec<u8>>();

@@ -14,6 +14,7 @@
 //! `[gate; value]`) loads as stored, as does diffusers'.
 
 use super::dit::DLin;
+use super::taeh3::Taeh3;
 use crate::kernels::*;
 use crate::safetensors::ModelFiles;
 use anyhow::{Context, Result, bail};
@@ -44,6 +45,17 @@ pub struct VaeConfig {
 }
 
 impl VaeConfig {
+    /// The temporal chunking (`AutoencoderKLMiniMaxH3`): latent frames per clip, the latent frames a
+    /// decoded clip overlaps the next one by, the pixel frames cut at the start of a clip and the
+    /// pixel frames two clips cross-fade over.
+    fn chunking(&self) -> (usize, usize, usize, usize) {
+        let (clip, drop, r) = (self.clip_length, self.token_drop, self.patch_t);
+        let pre = (r - clip % r) % r;
+        let tcs = clip.div_ceil(r);
+        let token_overlap = (tcs - drop % tcs) % tcs;
+        (tcs, token_overlap, pre, (token_overlap * r).saturating_sub(pre))
+    }
+
     /// `vae/config.json` (the release's `MiniMaxH3ImageVAE` keys or diffusers').
     pub fn load(dir: &std::path::Path) -> Result<Self> {
         Self::from_json(&crate::config::read_config(&dir.join("config.json"))?)
@@ -206,6 +218,17 @@ struct Block<'a> {
 
 pub struct VaeDecoder<'a> {
     pub cfg: VaeConfig,
+    /// Allow an accelerator for whole-pass sessions and the compact video VAE.
+    pub gpu: bool,
+    model: Decoder<'a>,
+}
+
+enum Decoder<'a> {
+    Vit(Box<VitWeights<'a>>),
+    Compact(Box<Taeh3>),
+}
+
+struct VitWeights<'a> {
     post_quant: DLin<'a>,
     proj_in: DLin<'a>,
     registers: Vec<f32>,
@@ -215,37 +238,40 @@ pub struct VaeDecoder<'a> {
     inv_freq: Vec<f32>,
     /// The engine that runs the block stack on an accelerator, if any.
     device: super::stack_dev::Device,
-    /// Run the block stack on the accelerator's whole-pass session when it has one (Metal; else,
-    /// or when it declines, on `device` or the CPU).
-    pub gpu: bool,
     twins: std::sync::OnceLock<crate::ltx::device::Twins<'a>>,
     session: std::sync::Mutex<Option<Box<dyn crate::gpu::dit::H3Session>>>,
     /// The query / key norms' weights (none stored: ones).
     ones: Vec<f32>,
 }
 
-impl super::stack_dev::Source for VaeDecoder<'_> {
+struct VitPass<'s, 'a> {
+    cfg: &'s VaeConfig,
+    weights: &'s VitWeights<'a>,
+    gpu: bool,
+}
+
+impl super::stack_dev::Source for VitPass<'_, '_> {
     fn spec(&self) -> super::stack_dev::StackSpec {
-        let c = &self.cfg;
+        let c = self.cfg;
         super::stack_dev::StackSpec {
             hidden: c.dim,
             heads: c.heads,
             head_dim: c.dim / c.heads,
             ffn: 4 * c.dim,
-            half: c.axes * self.inv_freq.len(),
+            half: c.axes * self.weights.inv_freq.len(),
             norm_eps: c.eps,
             qk_eps: c.eps,
             stacked: false,
-            gate_first: self.blocks.first().is_some_and(|b| b.gate_first),
+            gate_first: self.weights.blocks.first().is_some_and(|b| b.gate_first),
         }
     }
     fn n_blocks(&self) -> usize {
-        self.blocks.len()
+        self.weights.blocks.len()
     }
     fn block(&self, i: usize) -> Option<super::stack_dev::BlockSpec<'_>> {
-        let b = &self.blocks[i];
+        let b = &self.weights.blocks[i];
         let Qkv::Interleaved(qkv) = &b.qkv else { return None };
-        if b.gate_first != self.blocks[0].gate_first {
+        if b.gate_first != self.weights.blocks[0].gate_first {
             return None;
         }
         Some(super::stack_dev::BlockSpec {
@@ -325,7 +351,7 @@ impl<'a> VaeDecoder<'a> {
             DLin::from_f32(&w, Some(v("post_quant_conv.bias", c)?), c, c)?
         };
         let pin = if original { "decoder.x_embedder" } else { "decoder.proj_in" };
-        Ok(Self {
+        let weights = VitWeights {
             post_quant,
             proj_in: DLin::load(files, pin, d, c, true)?,
             registers: v("decoder.register_tokens", cfg.registers * d)?,
@@ -334,14 +360,78 @@ impl<'a> VaeDecoder<'a> {
             proj_out: DLin::load(files, "decoder.proj_out", 3 * cfg.patch_t * cfg.patch * cfg.patch, d, true)?,
             inv_freq,
             device: Default::default(),
-            gpu: true,
             twins: Default::default(),
             session: Default::default(),
             ones: vec![1.0; hd],
+        };
+        Ok(Self {
             cfg,
+            gpu: true,
+            model: Decoder::Vit(Box::new(weights)),
         })
     }
 
+    pub(super) fn compact(model: Taeh3) -> Self {
+        Self {
+            cfg: Taeh3::config(),
+            gpu: true,
+            model: Decoder::Compact(Box::new(model)),
+        }
+    }
+
+    /// The optional compact encoder and decoder share a checkpoint.
+    pub fn taeh3(&self) -> Option<&Taeh3> {
+        match &self.model {
+            Decoder::Compact(tae) => Some(tae),
+            Decoder::Vit(_) => None,
+        }
+    }
+
+    fn vit<'s>(&'s self, weights: &'s VitWeights<'a>) -> VitPass<'s, 'a> {
+        VitPass {
+            cfg: &self.cfg,
+            weights,
+            gpu: self.gpu,
+        }
+    }
+
+    /// Frees the device memory held by a full decoder's transformer stack.
+    pub fn release_device(&self) {
+        if let Decoder::Vit(v) = &self.model {
+            v.device.release();
+            *v.session.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    /// Decodes normalized image latents `[C, h, w]` into ImageNet-normalized RGB.
+    pub fn decode(&self, latents: &[f32], h: usize, w: usize) -> Vec<f32> {
+        match &self.model {
+            Decoder::Vit(v) => self.vit(v).decode(latents, h, w),
+            Decoder::Compact(_) => self.decode_video(latents, 1, h, w).expect("invalid TAEH3 keyframe").0,
+        }
+    }
+
+    /// Decodes normalized video latents `[C, t, h, w]` into ImageNet-normalized
+    /// `[3, F, 16h, 16w]` and the output frame count `F`.
+    pub fn decode_video(&self, latents: &[f32], t: usize, h: usize, w: usize) -> Result<(Vec<f32>, usize)> {
+        match &self.model {
+            Decoder::Vit(v) => self.vit(v).decode_video(latents, t, h, w),
+            Decoder::Compact(tae) => {
+                let _scope = crate::gpu::cpu_scope(!self.gpu);
+                let frames = tae.decode(latents, t, h, w)?;
+                let rgb: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
+                Ok((super::video::normalize_rgb(&rgb, h * w * self.cfg.patch.pow(2))?, frames.len()))
+            }
+        }
+    }
+
+    /// Latent frames per clip, latent overlap, pixel prefix and pixel overlap.
+    pub fn chunking(&self) -> (usize, usize, usize, usize) {
+        self.cfg.chunking()
+    }
+}
+
+impl VitPass<'_, '_> {
     /// The block stack over `x` on the accelerator's whole-pass session (`OXINFER_H3_GPU=0` or
     /// [`VaeDecoder::gpu`] false: never); false when there is none or it declined.
     fn blocks_session(&self, x: &mut [f32], cos: &[f32], sin: &[f32]) -> bool {
@@ -350,9 +440,9 @@ impl<'a> VaeDecoder<'a> {
             return false;
         }
         let Some(be) = crate::gpu::active() else { return false };
-        let twins = self.twins.get_or_init(|| {
+        let twins = self.weights.twins.get_or_init(|| {
             let mut t = crate::ltx::device::Twins::default();
-            for b in &self.blocks {
+            for b in &self.weights.blocks {
                 if let Qkv::Interleaved(w) = &b.qkv {
                     t.add(w, false);
                 }
@@ -362,10 +452,10 @@ impl<'a> VaeDecoder<'a> {
             }
             t
         });
-        let c = &self.cfg;
-        let Some(first) = self.blocks.first() else { return false };
-        let mut blocks = Vec::with_capacity(self.blocks.len());
-        for b in &self.blocks {
+        let c = self.cfg;
+        let Some(first) = self.weights.blocks.first() else { return false };
+        let mut blocks = Vec::with_capacity(self.weights.blocks.len());
+        for b in &self.weights.blocks {
             let Qkv::Interleaved(qkv) = &b.qkv else { return false };
             if b.gate_first != first.gate_first {
                 return false;
@@ -377,8 +467,8 @@ impl<'a> VaeDecoder<'a> {
             blocks.push(H3Block {
                 norm1: &b.norm1,
                 norm2: &b.norm2,
-                q_norm: &self.ones,
-                k_norm: &self.ones,
+                q_norm: &self.weights.ones,
+                k_norm: &self.weights.ones,
                 qkv,
                 out,
                 fc1,
@@ -392,7 +482,7 @@ impl<'a> VaeDecoder<'a> {
             heads: c.heads,
             head_dim: c.dim / c.heads,
             ffn: 4 * c.dim,
-            rope_half: c.axes * self.inv_freq.len(),
+            rope_half: c.axes * self.weights.inv_freq.len(),
             eps: c.eps,
             qk_eps: c.eps,
             stacked: false,
@@ -412,7 +502,7 @@ impl<'a> VaeDecoder<'a> {
             sin,
             skip: &[],
         };
-        let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sess = self.weights.session.lock().unwrap_or_else(|e| e.into_inner());
         if sess.is_none() {
             *sess = be.h3_session();
         }
@@ -433,7 +523,7 @@ impl<'a> VaeDecoder<'a> {
     /// Decodes one `[C, t, h, w]` latent block into `[3, t * patch_t, 16h, 16w]` (no tiling): every
     /// latent voxel is one token.
     fn decode_block(&self, z: &[f32], t: usize, h: usize, w: usize) -> Vec<f32> {
-        let cfg = &self.cfg;
+        let cfg = self.cfg;
         let (c, d, nh) = (cfg.latent_channels, cfg.dim, cfg.heads);
         let hd = d / nh;
         let np = t * h * w;
@@ -444,13 +534,13 @@ impl<'a> VaeDecoder<'a> {
                 row[ch] = z[ch * np + i];
             }
         }
-        let px = self.post_quant.forward(&px, np);
+        let px = self.weights.post_quant.forward(&px, np);
         let n = np + cfg.registers + 1;
         let mut x = vec![0f32; n * d];
-        x[..np * d].copy_from_slice(&self.proj_in.forward(&px, np));
-        x[np * d..(np + cfg.registers) * d].copy_from_slice(&self.registers);
+        x[..np * d].copy_from_slice(&self.weights.proj_in.forward(&px, np));
+        x[np * d..(np + cfg.registers) * d].copy_from_slice(&self.weights.registers);
         // RoPE: (h, w) or (t, h, w) in [-1, 1), the extra tokens at 0; angles [t | h | w] duplicated.
-        let f = self.inv_freq.len();
+        let f = self.weights.inv_freq.len();
         let half = cfg.axes * f;
         let centre = |i: usize, size: usize| 2.0 * ((i as f32 + 0.5) / size as f32) - 1.0;
         let (mut cos, mut sin) = (vec![1f32; n * half], vec![0f32; n * half]);
@@ -459,7 +549,7 @@ impl<'a> VaeDecoder<'a> {
             let (fr, r, col) = (i / (h * w), i / w % h, i % w);
             let pos3 = [centre(fr, t), centre(r, h), centre(col, w)];
             for (axis, &p) in pos3[3 - cfg.axes..].iter().enumerate() {
-                for (j, &fr) in self.inv_freq.iter().enumerate() {
+                for (j, &fr) in self.weights.inv_freq.iter().enumerate() {
                     let a = two_pi * p * fr;
                     cos[i * half + axis * f + j] = a.cos();
                     sin[i * half + axis * f + j] = a.sin();
@@ -470,10 +560,11 @@ impl<'a> VaeDecoder<'a> {
         // The whole stack on the accelerator when it takes it.
         let on_device = self.blocks_session(&mut x, &cos, &sin)
             || self
+                .weights
                 .device
                 .get(self, "video VAE")
                 .is_some_and(|dev| dev.stack(self, &mut x, None, &cos, &sin));
-        for b in self.blocks.iter().filter(|_| !on_device) {
+        for b in self.weights.blocks.iter().filter(|_| !on_device) {
             let mut hn = x.clone();
             rmsnorm_f32w_rows_inplace(&mut hn, d, &b.norm1, cfg.eps);
             let (mut q, mut k, v) = match &b.qkv {
@@ -537,7 +628,7 @@ impl<'a> VaeDecoder<'a> {
             });
         }
         // LayerNorm, the patch head over the latent voxels, then [3, t * pt, 16h, 16w].
-        let (nw, nb) = &self.norm_out;
+        let (nw, nb) = &self.weights.norm_out;
         for_chunks(&mut x[..np * d], d, true, |_, r| {
             let mean = r.iter().sum::<f32>() / d as f32;
             let var = r.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / d as f32;
@@ -547,7 +638,7 @@ impl<'a> VaeDecoder<'a> {
             }
         });
         let (p, pt) = (cfg.patch, cfg.patch_t);
-        let out = self.proj_out.forward(&x[..np * d], np);
+        let out = self.weights.proj_out.forward(&x[..np * d], np);
         let (of, oh, ow) = (t * pt, h * p, w * p);
         let row = 3 * pt * p * p;
         let mut img = vec![0f32; 3 * of * oh * ow];
@@ -564,12 +655,6 @@ impl<'a> VaeDecoder<'a> {
             }
         }
         img
-    }
-
-    /// Frees the device memory the block stack holds on an accelerator.
-    pub fn release_device(&self) {
-        self.device.release();
-        *self.session.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// `_split_tiles`: tile starts and overlaps over `length` pixels.
@@ -597,8 +682,8 @@ impl<'a> VaeDecoder<'a> {
 
     /// Decodes normalized latents `[C, h, w]` (denormalized here) into RGB `[3, 16h, 16w]` in the
     /// VAE's output range (ImageNet-normalized), tiled as released.
-    pub fn decode(&self, latents: &[f32], h: usize, w: usize) -> Vec<f32> {
-        let cfg = &self.cfg;
+    fn decode(&self, latents: &[f32], h: usize, w: usize) -> Vec<f32> {
+        let cfg = self.cfg;
         let c = cfg.latent_channels;
         let np = h * w;
         let z: Vec<f32> = latents
@@ -635,7 +720,7 @@ impl<'a> VaeDecoder<'a> {
     /// `_decode_clip`: one temporal clip `[C, t, h, w]` (denormalized) into `[3, t * patch_t, 16h,
     /// 16w]`, spatially tiled like [`VaeDecoder::decode`].
     fn decode_clip(&self, z: &[f32], t: usize, h: usize, w: usize) -> Vec<f32> {
-        let cfg = &self.cfg;
+        let cfg = self.cfg;
         let (c, p) = (cfg.latent_channels, cfg.patch);
         let (ys, th, yov) = self.split(h * p);
         let (xs, tw, xov) = self.split(w * p);
@@ -663,25 +748,14 @@ impl<'a> VaeDecoder<'a> {
         stitch(&tiles, 3 * of, th, tw, &yov, &xov, h * p, w * p)
     }
 
-    /// The temporal chunking (`AutoencoderKLMiniMaxH3`): latent frames per clip, the latent frames a
-    /// decoded clip overlaps the next one by, the pixel frames cut at the start of a clip and the
-    /// pixel frames two clips cross-fade over.
-    pub fn chunking(&self) -> (usize, usize, usize, usize) {
-        let (clip, drop, r) = (self.cfg.clip_length, self.cfg.token_drop, self.cfg.patch_t);
-        let pre = (r - clip % r) % r;
-        let tcs = clip.div_ceil(r);
-        let token_overlap = (tcs - drop % tcs) % tcs;
-        (tcs, token_overlap, pre, (token_overlap * r).saturating_sub(pre))
-    }
-
     /// Decodes normalized video latents `[C, t, h, w]` (denormalized here) into `[3, F, 16h, 16w]`
     /// in the VAE's output range (ImageNet-normalized) and `F` (`AutoencoderKLMiniMaxH3._decode`):
     /// clips of `tokens_chunk_size + token_overlap` latent frames, each decoded on its own
     /// (spatially tiled), consecutive clips cross-faded over `frame_overlap` pixel frames.
-    pub fn decode_video(&self, latents: &[f32], t: usize, h: usize, w: usize) -> Result<(Vec<f32>, usize)> {
-        let cfg = &self.cfg;
+    fn decode_video(&self, latents: &[f32], t: usize, h: usize, w: usize) -> Result<(Vec<f32>, usize)> {
+        let cfg = self.cfg;
         let (c, r, drop) = (cfg.latent_channels, cfg.patch_t, cfg.token_drop);
-        let (tcs, token_overlap, pre, frame_overlap) = self.chunking();
+        let (tcs, token_overlap, pre, frame_overlap) = self.cfg.chunking();
         if cfg.axes != 3 || latents.len() != c * t * h * w {
             bail!("video decode: {} latent values for [{c}, {t}, {h}, {w}]", latents.len());
         }

@@ -252,7 +252,7 @@ pub fn run(args: &Args) -> Result<()> {
     };
     if single && src.vae.is_none() {
         bail!(
-            "{} is a single-file transformer: name the video VAE with --vae (ComfyUI's minimax_h3_video_vae_fp16.safetensors or a diffusers vae folder)",
+            "{} is a single-file transformer: name the video VAE with --vae (ComfyUI's minimax_h3_video_vae_fp16.safetensors, taeh3.safetensors or a diffusers vae folder)",
             args.model.display()
         );
     }

@@ -712,7 +712,7 @@ fn usage() -> ! {
          \x20 --shift F, --audio-shift F   sigma shifts (default 12 and 3; a turbo LoRA: 6 for its\n\
          \x20                      768p files)\n\
          \x20 --transformer FILE, --vae FILE, --text-encoder DIR|GGUF   a part from another place:\n\
-         \x20                      ComfyUI's single files, a Qwen3-VL-32B-Instruct GGUF (text only)\n\
+         \x20                      ComfyUI files, taeh3.safetensors, Qwen3-VL-32B GGUF (text only)\n\
          \x20 --decode-latents FILE render saved MiniMax-H3 rows with --model VAE (full or TAEH3)\n\
          \x20                      and optional --audio-vae, with no transformer or prompt\n\
          \x20 --audio-vae DIR|FILE the audio VAE when the model folder has no audio_vae/ (a\n\

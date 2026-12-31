@@ -32,6 +32,7 @@
 use super::audio_vae::AudioDecoder;
 use super::corrector::{Corrector, CorrectorSettings};
 use super::dit::{Dit, DitConfig, PackedAv, TAG_AUDIO, TAG_IMAGE, TAG_TEXT};
+use super::taeh3::Taeh3;
 use super::vae::{VaeConfig, VaeDecoder};
 use super::video_vae::VideoEncoder;
 use crate::clock::Instant;
@@ -709,7 +710,36 @@ pub fn read_latents(path: &Path, g: Geometry) -> Result<(Vec<f32>, Vec<f32>)> {
     Ok((video, audio))
 }
 
+pub(super) fn normalize_rgb(frames: &[&[u8]], plane: usize) -> Result<Vec<f32>> {
+    let nf = frames.len();
+    if nf == 0 || plane == 0 || frames.iter().any(|f| plane.checked_mul(3) != Some(f.len())) {
+        bail!("expected RGB8 frames with {plane} pixels");
+    }
+    let mut px = vec![0f32; 3 * nf * plane];
+    for (f, rgb) in frames.iter().enumerate() {
+        for i in 0..plane {
+            for ch in 0..3 {
+                px[(ch * nf + f) * plane + i] = (rgb[i * 3 + ch] as f32 / 255.0 - PIXEL_MEAN[ch]) / PIXEL_STD[ch];
+            }
+        }
+    }
+    Ok(px)
+}
+
 fn render(vae: &VaeDecoder<'_>, lat: &[f32], g: Geometry) -> Result<Video> {
+    // TAEH3 already emits RGB8. Avoid expanding an entire video to
+    // channel-first floats just to quantize it back to the same bytes.
+    if let Some(tae) = vae.taeh3() {
+        let _scope = crate::gpu::cpu_scope(!vae.gpu);
+        return Ok(Video {
+            width: g.lw * vae.cfg.patch,
+            height: g.lh * vae.cfg.patch,
+            frames: tae.decode(lat, g.lt, g.lh, g.lw)?,
+            fps: FPS,
+            rate: None,
+            audio: None,
+        });
+    }
     let decoded = vae.decode_video(lat, g.lt, g.lh, g.lw);
     vae.release_device();
     let (px, nf) = decoded?;
@@ -752,33 +782,18 @@ pub fn decode_saved(path: &Path, model: &Path, audio: Option<&Path>) -> Result<V
     let (h, w, t) = (g.lh, g.lw, g.lt);
     let z = unpatchify_video(&rows, 24, t, h, w, 2);
     drop(rows);
-    let files = if model.is_file() {
-        ModelFiles::open_file(model, false)?
+    let files = map_part(model)?;
+    let vae = if model.is_file() && Taeh3::recognizes(&files) {
+        VaeDecoder::compact(Taeh3::from_files(&files)?)
     } else {
-        ModelFiles::open(model, false)?
-    };
-    let mut out = if files.has("decoder.1.weight") && files.has("decoder.22.weight") {
-        let model = super::taeh3::Taeh3::from_files(&files)?;
-        Video {
-            width: w * 16,
-            height: h * 16,
-            frames: model.decode(&z, t, h, w)?,
-            fps: FPS,
-            rate: None,
-            audio: None,
-        }
-    } else {
-        let cfg = if model.is_file() {
-            VaeConfig::from_json(&VaeConfig::comfy_json(&files).context("expected an H3 video VAE or taeh3.safetensors")??)?
-        } else {
-            VaeConfig::load(model)?
-        };
+        let json = video_vae_config(model, &files, false)?;
+        let cfg = VaeConfig::from_json(&json)?;
         if cfg.latent_channels != 24 || cfg.axes != 3 || cfg.patch != 16 {
             bail!("expected the H3 video VAE, with 24 latent channels and 16x spatial compression");
         }
-        let vae = VaeDecoder::load(cfg, &files)?;
-        render(&vae, &z, g)?
+        VaeDecoder::load(cfg, &files)?
     };
+    let mut out = render(&vae, &z, g)?;
     if let Some(apath) = audio {
         let dec = AudioDecoder::load(apath)?;
         g.check_audio(soundtrack.len(), dec.cfg.latent_channels)?;
@@ -990,13 +1005,48 @@ pub struct Sources {
 }
 
 /// The tensors of a checkpoint folder or of a single safetensors file, mapped.
-fn open_part(path: &Path) -> Result<&'static ModelFiles> {
+fn map_part(path: &Path) -> Result<ModelFiles> {
     let files = if path.is_file() {
         ModelFiles::open_file(path, false)
     } else {
         ModelFiles::open(path, false)
     };
-    Ok(Box::leak(Box::new(files.with_context(|| path.display().to_string())?)))
+    files.with_context(|| path.display().to_string())
+}
+
+fn open_part(path: &Path) -> Result<&'static ModelFiles> {
+    Ok(Box::leak(Box::new(map_part(path)?)))
+}
+
+fn video_vae_config(path: &Path, files: &ModelFiles, original: bool) -> Result<serde_json::Value> {
+    if original {
+        release_vae_json(path.parent().context("video VAE folder")?)
+    } else if path.is_file() {
+        VaeConfig::comfy_json(files)
+            .with_context(|| format!("{}: expected ComfyUI's MiniMax-H3 video VAE or taeh3.safetensors", path.display()))?
+    } else {
+        crate::config::read_config(&path.join("config.json"))
+    }
+}
+
+pub(super) enum VisualEncoder<'a> {
+    Full(&'a VideoPipeline, Box<VideoEncoder>),
+    Compact(&'a Taeh3, bool),
+}
+
+impl VisualEncoder<'_> {
+    pub(super) fn encode(&self, frames: &[&[u8]], w: usize, h: usize) -> Result<(Vec<f32>, usize, usize, usize)> {
+        match self {
+            Self::Full(pipe, enc) => pipe.encode_frames(enc, frames, w, h),
+            Self::Compact(tae, gpu) => {
+                let _scope = crate::gpu::cpu_scope(!gpu);
+                let z = tae.encode(frames, h, w)?;
+                let (lh, lw) = (h / 16, w / 16);
+                let t = z.len() / (24 * lh * lw);
+                Ok((z, t, lh, lw))
+            }
+        }
+    }
 }
 
 pub struct VideoPipeline {
@@ -1005,15 +1055,14 @@ pub struct VideoPipeline {
     pub text_quant: crate::model::Quant,
     pub dit: Dit<'static>,
     pub vae: VaeDecoder<'static>,
-    vae_files: &'static ModelFiles,
     /// The audio VAE's decoder, when the folder has `audio_vae/` or one was named.
     pub audio_vae: Option<AudioDecoder>,
     /// Where the audio VAE is (its encoder is loaded on demand: only `ref2va` needs it).
     pub audio_vae_path: Option<PathBuf>,
     /// The release partition the folder is (`fl2va`, `ref2va`), when it says.
     pub partition: Option<String>,
-    /// The VAE's configuration in diffusers' keys (the encoder reads its geometry).
-    vae_json: serde_json::Value,
+    /// Only the full encoder needs separate weights and a diffusers config.
+    encoder_source: Option<(&'static ModelFiles, serde_json::Value)>,
     /// The sigma shifts of the video and audio schedules.
     pub shifts: (f32, f32),
     /// A corrector on the video velocity ([`super::corrector`]; Sulphur-3's `s3_corrector`).
@@ -1244,22 +1293,26 @@ impl VideoPipeline {
             }
             _ => part(&src.vae, "vae")?,
         };
-        let vae_files = open_part(&vpath)?;
-        let vae_json: serde_json::Value = if release && src.vae.is_none() {
-            release_vae_json(vpath.parent().context("video VAE folder")?)?
-        } else if vpath.is_file() {
-            VaeConfig::comfy_json(vae_files).with_context(|| {
-                format!(
-                    "{}: not ComfyUI's single-file MiniMax-H3 video VAE (no minimax_h3_video_vae header entry)",
-                    vpath.display()
-                )
-            })??
+        let files = map_part(&vpath)?;
+        let (vae, encoder_source) = if src.vae.is_some() && vpath.is_file() && Taeh3::recognizes(&files) {
+            // The compact model owns its filters. No mapping is retained.
+            (VaeDecoder::compact(Taeh3::from_files(&files)?), None)
         } else {
-            crate::config::read_config(&vpath.join("config.json"))?
+            let json = video_vae_config(&vpath, &files, release && src.vae.is_none())?;
+            let cfg = VaeConfig::from_json(&json)?;
+            let files: &ModelFiles = Box::leak(Box::new(files));
+            (VaeDecoder::load(cfg, files)?, Some((files, json)))
         };
-        let vae = VaeDecoder::load(VaeConfig::from_json(&vae_json)?, vae_files)?;
         if vae.cfg.axes != 3 {
             bail!("{}: not a video VAE", vpath.display());
+        }
+        if vae.cfg.latent_channels != dit.cfg.in_channels {
+            bail!(
+                "{}: video VAE has {} latent channels but transformer expects {}",
+                vpath.display(),
+                vae.cfg.latent_channels,
+                dit.cfg.in_channels
+            );
         }
         // The audio VAE: the one named, or the release folder's; without one there is no soundtrack.
         let apath = match (&src.audio_vae, &src.dir) {
@@ -1305,11 +1358,10 @@ impl VideoPipeline {
             text_quant: src.text_quant.unwrap_or(crate::model::Quant::Bf16),
             dit,
             vae,
-            vae_files,
+            encoder_source,
             audio_vae,
             audio_vae_path: apath,
             partition,
-            vae_json,
             shifts,
             corrector: None,
             corrector_settings: CorrectorSettings::default(),
@@ -1380,13 +1432,7 @@ impl VideoPipeline {
     /// A keyframe's conditioning latents `[C, 1, lh, lw]` (normalized): the posterior sampled with
     /// `noise`, rounded through float16.
     pub fn encode_keyframe(&self, enc: &VideoEncoder, k: &Image, noise: &[f32]) -> Result<Vec<f32>> {
-        let plane = k.width * k.height;
-        let mut px = vec![0f32; 3 * plane];
-        for i in 0..plane {
-            for ch in 0..3 {
-                px[ch * plane + i] = (k.rgb[i * 3 + ch] as f32 / 255.0 - PIXEL_MEAN[ch]) / PIXEL_STD[ch];
-            }
-        }
+        let px = normalize_rgb(&[&k.rgb], k.width * k.height)?;
         let (m, t, lh, lw) = enc.encode(&px, 1, k.height, k.width)?;
         let c = self.vae.cfg.latent_channels;
         let n = c * t * lh * lw;
@@ -1407,15 +1453,8 @@ impl VideoPipeline {
     /// `w`x`h` (one: a keyframe or an image reference; `17 n + 5`: a video reference): the
     /// posterior sampled under its own generator (seed 42), rounded through float16.
     pub fn encode_frames(&self, enc: &VideoEncoder, frames: &[&[u8]], w: usize, h: usize) -> Result<(Vec<f32>, usize, usize, usize)> {
-        let (plane, nf) = (w * h, frames.len());
-        let mut px = vec![0f32; 3 * nf * plane];
-        for (f, rgb) in frames.iter().enumerate() {
-            for i in 0..plane {
-                for ch in 0..3 {
-                    px[(ch * nf + f) * plane + i] = (rgb[i * 3 + ch] as f32 / 255.0 - PIXEL_MEAN[ch]) / PIXEL_STD[ch];
-                }
-            }
-        }
+        let nf = frames.len();
+        let px = normalize_rgb(frames, w * h)?;
         let (m, t, lh, lw) = enc.encode(&px, nf, h, w)?;
         let n = self.vae.cfg.latent_channels * t * lh * lw;
         let noise = Rng::new(42).normals(n);
@@ -1439,9 +1478,18 @@ impl VideoPipeline {
         super::audio_vae::AudioEncoder::load(p).with_context(|| format!("audio VAE encoder in {}", p.display()))
     }
 
-    /// The video encoder (loaded on demand: only keyframes need it).
+    /// The full video encoder. With TAEH3, use `vae.taeh3()` directly.
     pub fn encoder(&self) -> Result<VideoEncoder> {
-        VideoEncoder::load_json(&self.vae_json, &self.vae.cfg, self.vae_files)
+        let (files, json) = self.encoder_source.as_ref().context("TAEH3 has its own compact encoder")?;
+        VideoEncoder::load_json(json, &self.vae.cfg, files)
+    }
+
+    pub(super) fn visual_encoder(&self) -> Result<VisualEncoder<'_>> {
+        match self.vae.taeh3() {
+            Some(tae) if !tae.has_encoder() => bail!("keyframes and visual references need a TAEH3 checkpoint with an encoder"),
+            Some(tae) => Ok(VisualEncoder::Compact(tae, self.vae.gpu)),
+            None => Ok(VisualEncoder::Full(self, Box::new(self.encoder()?))),
+        }
     }
 
     /// Decodes video rows (generated rows only) into RGB8 frames.
@@ -1524,9 +1572,9 @@ impl VideoPipeline {
         let mut rng = Rng::new(p.seed);
         let mut video = Vec::new();
         if !keys.is_empty() {
-            let enc = self.encoder()?;
+            let enc = self.visual_encoder()?;
             for (_, k) in &keys {
-                let z = self.encode_keyframe(&enc, k, &Rng::new(42).normals(c * plane))?;
+                let (z, _, _, _) = enc.encode(&[&k.rgb], w, h)?;
                 let noise = rng.normals(c * plane);
                 let noised: Vec<f32> = z
                     .iter()

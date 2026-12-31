@@ -113,6 +113,21 @@ autoencoder. Its colors, detail and motion can differ from the full VAE. oxinfer
 the [Joi fine-tune](joi.md) of that file. Check the license for the weights you use.
 The compact path runs in Rust on CPU or CUDA and does not require the Joi service.
 
+To use the compact network during generation, choose it explicitly. This skips the
+full video VAE. The transformer and text encoder are still required.
+
+```sh
+OXINFER_H3_LATENTS=take1.h3lt oxinfer --model ./MiniMax-H3 --vae ./taeh3.safetensors \
+    --device cuda --size 448x256 --frames 124 -p 'A red fox trots across the snow.' -o take1.mp4
+oxinfer serve --model 'preview=./MiniMax-H3,vae=./taeh3.safetensors,device=cuda'
+```
+
+The server alias works with the video API, MCP and web UI. `oxi_video_load` takes the same
+`vae` option. A decoder-only file works for text prompts. Keyframes and visual references
+need both halves of TAEH3 and use its deterministic encoder. Changing the encoder changes
+the conditioning, so a full-quality run with the original references should use the full
+autoencoder throughout. Text-only sampling with the same settings keeps the same rows.
+
 On a 39-frame 352×352 test clip, loading and decoding the same rows in fresh processes on
 an RTX 5080 with warm files took 0.15–0.16 s with TAEH3 and 3.72 s with the ComfyUI FP16
 video VAE. This excludes sampling, audio and MP4 compression. In five comparisons with the
