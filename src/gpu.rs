@@ -744,7 +744,8 @@ pub trait Backend: Send + Sync {
         None
     }
     /// Prefer a Qwen4 verification plan of [`crate::qwen::MULTI_TOKENS`]
-    /// for more than eight independent rows of exact decoding.
+    /// for more than eight independent rows of exact decoding and
+    /// split Qwen4 logits across the host pool from four rows on.
     fn wide_qwen4_rows(&self) -> bool {
         false
     }

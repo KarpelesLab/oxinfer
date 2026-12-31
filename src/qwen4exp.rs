@@ -2682,7 +2682,14 @@ impl<'a> QwenModel<'a> {
             self.exp_gpu_pool(ex, s, pos);
         }
         let mut hidden = vec![0f32; b * h];
-        let mut logits = crate::qwen::batch::row_logits(b * v);
+        // The pool helps GB10's wider batches. Waking it for short
+        // batches on Metal slowed two sessions on M3 Ultra.
+        let parallel = b >= 4 && crate::gpu::active().is_some_and(|be| be.wide_qwen4_rows());
+        let mut logits = if parallel {
+            crate::qwen::batch::row_logits(b * v)
+        } else {
+            vec![0f32; b * v]
+        };
         let mut cap = vec![0f32; b * w];
         let ok = {
             let _timer = crate::prof::start(crate::prof::Cat::Matmul);
@@ -2742,7 +2749,12 @@ impl<'a> QwenModel<'a> {
             s.rec_span = None;
             s.pos += 1;
         }
-        Some(self.prompt_heads(sess, &hidden, crate::qwen::batch::split_logits(logits, b, v)))
+        let rows = if parallel {
+            crate::qwen::batch::split_logits(logits, b, v)
+        } else {
+            logits.chunks(v).map(<[f32]>::to_vec).collect()
+        };
+        Some(self.prompt_heads(sess, &hidden, rows))
     }
 
     /// After a pass on the device at `pos` returned false: the n-gram contexts are cut back to
