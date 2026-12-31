@@ -421,7 +421,7 @@ unsafe fn bcast4(p: *const i8) -> __m512i {
 /// change per 16 inputs; `MIN`: the rows have offsets (per 32, or per 16 with `S16`).
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx2,fma")]
-unsafe fn kern<const S16: bool, const MIN: bool, const NP: usize>(
+unsafe fn kern<const K: usize, const S16: bool, const MIN: bool, const NP: usize>(
     tile: &Tile,
     kn: usize,
     nb: usize,
@@ -431,14 +431,26 @@ unsafe fn kern<const S16: bool, const MIN: bool, const NP: usize>(
     xh: *const f32,
     f: *mut f32,
 ) {
+    debug_assert!(K == 0 || K == kn);
+    // In the two-plane kernel with offsets per 32 inputs, the
+    // unrolled loop is large enough that the shorter indexed loads
+    // still win over fixed displacements.
+    let kn = if K == 0 || (NP == 2 && !S16 && MIN) { kn } else { K };
     let (wq, ws, wm) = (tile.q.as_ptr(), tile.s.as_ptr(), tile.m.as_ptr());
     let bias = tile.bias.as_ptr();
     let (g16, g32) = (kn / 16, kn / 32);
     let mut fa: [__m512; R] = std::array::from_fn(|r| _mm512_loadu_ps(f.add(T * r)));
-    for b in 0..nb {
-        for p in 0..NP {
-            let xv: [__m512i; 8] = std::array::from_fn(|j| _mm512_loadu_si512(xq.add((8 * (b * NP + p) + j) * 64) as *const __m512i));
-            let xsv = _mm512_loadu_ps(xs.add(T * (b * NP + p)));
+    // Keep one plane in registers at a time. The 32-input kernel
+    // has room for a pair, but unrolling three planes (or two with
+    // half-block scales) spills the dot products to the stack.
+    let pair = if NP == 2 && !S16 { 2 } else { 1 };
+    let steps = NP / pair;
+    for step in 0..nb * steps {
+        let b = step / steps;
+        for p in 0..pair {
+            let plane = step * pair + p;
+            let xv: [__m512i; 8] = std::array::from_fn(|j| _mm512_loadu_si512(xq.add((8 * plane + j) * 64) as *const __m512i));
+            let xsv = _mm512_loadu_ps(xs.add(T * plane));
             if S16 {
                 let mut fl = [_mm512_setzero_ps(); R];
                 for h in 0..2 {
@@ -467,6 +479,11 @@ unsafe fn kern<const S16: bool, const MIN: bool, const NP: usize>(
                     fa[r] = _mm512_fmadd_ps(v, xsv, fa[r]);
                 }
             }
+        }
+        // Each offset weights the original input sum once, after all
+        // the activation planes of this block.
+        if MIN && step % steps != steps - 1 {
+            continue;
         }
         if MIN && S16 {
             // Offsets per 16 inputs (Q2_K), with the halves' sums.
@@ -574,19 +591,30 @@ pub(crate) unsafe fn gemm_rows_at<M: QMat + ?Sized>(
                     let xh = xa.h.as_ptr().add(((g0 + g) * nb + k0 / QBLOCK) * 2 * T);
                     let f = acc.as_mut_ptr().add((rg * ng + g) * R * T);
                     macro_rules! go {
-                        ($NP:literal) => {
+                        ($K:literal, $NP:literal) => {
                             match (lay.sc16, lay.min32) {
-                                (false, false) => kern::<false, false, $NP>(&tl, kn, kn / QBLOCK, xq, xs, xf, xh, f),
-                                (false, true) => kern::<false, true, $NP>(&tl, kn, kn / QBLOCK, xq, xs, xf, xh, f),
-                                (true, false) => kern::<true, false, $NP>(&tl, kn, kn / QBLOCK, xq, xs, xf, xh, f),
-                                (true, true) => kern::<true, true, $NP>(&tl, kn, kn / QBLOCK, xq, xs, xf, xh, f),
+                                (false, false) => kern::<$K, false, false, $NP>(&tl, kn, kn / QBLOCK, xq, xs, xf, xh, f),
+                                (false, true) => kern::<$K, false, true, $NP>(&tl, kn, kn / QBLOCK, xq, xs, xf, xh, f),
+                                (true, false) => kern::<$K, true, false, $NP>(&tl, kn, kn / QBLOCK, xq, xs, xf, xh, f),
+                                (true, true) => kern::<$K, true, true, $NP>(&tl, kn, kn / QBLOCK, xq, xs, xf, xh, f),
                             }
                         };
                     }
-                    match np {
-                        1 => go!(1),
-                        2 => go!(2),
-                        _ => go!(3),
+                    // The common row strides fit in the instructions'
+                    // displacement fields, avoiding per-row pointers.
+                    macro_rules! planes {
+                        ($K:literal) => {
+                            match np {
+                                1 => go!($K, 1),
+                                2 => go!($K, 2),
+                                _ => go!($K, 3),
+                            }
+                        };
+                    }
+                    match kn {
+                        1024 => planes!(1024),
+                        512 => planes!(512),
+                        _ => planes!(0),
                     }
                 }
             }
@@ -719,6 +747,45 @@ mod tests {
         }
     }
 
+    /// Rebuild a row from signed dot products, scaling each 16- or
+    /// 32-column group before the next plane and adding offsets last.
+    /// The order here is the prefill kernel's, unlike the decode oracle.
+    fn ordered_dot<M: QMat>(m: &M, xa: &I8Act, c: usize, r: usize) -> f32 {
+        let lay = m.i8_layout().unwrap();
+        let n = m.n_in();
+        let mut q = vec![0i8; n];
+        let mut s = vec![0f32; n / 16];
+        let mut off = vec![0f32; n / 16];
+        // SAFETY: a complete row and one scale and offset per 16 inputs.
+        unsafe { m.unpack_cols_i8(r, 0, n, q.as_mut_ptr(), s.as_mut_ptr(), off.as_mut_ptr()) }
+        let mut sum = 0f32;
+        let step = if lay.sc16 { 16 } else { 32 };
+        for b in 0..n / 32 {
+            let block = c / T * (n / 32) + b;
+            for p in 0..xa.np {
+                let plane = block * xa.np + p;
+                let mut scaled = 0f32;
+                for j in (0..32).step_by(step) {
+                    let mut dot = 0i32;
+                    for k in j..j + step {
+                        let idx = xa.qo + ((8 * plane + k / 4) * T + c % T) * 4 + k % 4;
+                        dot += i32::from(q[32 * b + k]) * (i32::from(xa.q[idx]) - 128);
+                    }
+                    scaled = (dot as f32).mul_add(s[2 * b + j / 16], scaled);
+                }
+                sum = scaled.mul_add(xa.s[plane * T + c % T], sum);
+            }
+            if lay.min32 && lay.sc16 {
+                for j in 0..2 {
+                    sum = off[2 * b + j].mul_add(xa.h[(2 * block + j) * T + c % T], sum);
+                }
+            } else if lay.min32 {
+                sum = off[2 * b].mul_add(xa.f[block * T + c % T], sum);
+            }
+        }
+        sum * m.i8_row_factor(r).unwrap_or(1.0)
+    }
+
     /// The GEMM over row and token counts that leave partial tiles and several column blocks:
     /// with one plane against the one-token decode kernels (same int8 activations; only the f32
     /// summation order differs), with two and three against the dequantized weights times the
@@ -749,6 +816,10 @@ mod tests {
                 gemm_rows(m, &ga, 0, 16, 0, 8, got.as_mut_ptr());
                 gemm_rows(m, &ga, 16, t, 0, 8, got.as_mut_ptr());
                 gemm_rows(m, &ga, 0, t, 8, n_out, got.as_mut_ptr());
+            }
+            for (c, r) in [(0, 0), (16, 7), (t - 1, n_out - 1)] {
+                let ordered = ordered_dot(m, &ga, c, r);
+                assert_eq!(got[c * n_out + r].to_bits(), ordered.to_bits(), "{name}, {np} planes [{c}, {r}]");
             }
             let scale = want.iter().fold(0f32, |a, v| a.max(v.abs()));
             for (i, (a, b)) in got.iter().zip(want.iter()).enumerate() {
