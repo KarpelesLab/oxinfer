@@ -204,7 +204,13 @@ Inspect `note`, `servable`, `download_gb` and `variants`. A variant's
 fits in memory. Allow for context, working buffers and concurrent workloads.
 A GGUF suffix such as `:Q4_K_M` selects specific files. Quantizing a
 safetensors checkpoint at load time can reduce RAM while leaving the download
-size unchanged. `repository_bytes` includes other files in the same repository.
+size unchanged. For administrators, `checkpoint_bytes` counts the local
+files of a complete GGUF selection, including shards. The catalog also gives
+this figure for a cached single-file model. `repository_bytes` includes other
+files in the same repository. A shared table may belong to several variants,
+so use the repository total to estimate the space deleting a folder would free.
+The `oxinfer_models` inventory rechecks local GGUFs on each call and can
+report `checkpoint_bytes` even for a checkpoint outside the curated catalog.
 
 Both lists return `models`, `total`, `offset` and `next_offset`. Pass the
 same filters and set `offset` to `next_offset` until it is null. The default

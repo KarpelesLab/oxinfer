@@ -201,6 +201,13 @@ export function fmtBytes(n) {
   return `${n} B`;
 }
 
+// Two cached quants can both round to 16 GB in a compact disk summary.
+// Show enough precision to compare weights in the selectors.
+export function fmtWeights(bytes) {
+  if (bytes >= 1e9 && bytes < 1e12) return `${(bytes / 1e9).toFixed(2)} GB`;
+  return fmtBytes(bytes);
+}
+
 export function fmtSecs(s) {
   if (s === null || s === undefined || !Number.isFinite(s)) return '';
   s = Math.round(s);

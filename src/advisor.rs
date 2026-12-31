@@ -2240,6 +2240,9 @@ pub struct Row {
     pub model: &'static Model,
     /// Already in the cache directory.
     pub on_disk: bool,
+    /// Exact size of the selected cached GGUF weights or named file.
+    /// Repository totals can include other variants and sidecars.
+    pub checkpoint_bytes: Option<u64>,
     /// Not on disk and more to download than there is free space.
     pub disk_short_gb: Option<f64>,
     pub variants: Vec<Variant>,
@@ -2327,6 +2330,7 @@ impl Row {
 
     fn with_files(m: &'static Model, hw: &Hardware, files: &mut crate::model_cache::QuantFiles) -> Row {
         let dir = hw.cache_dir.join(cache_folder(m.repo));
+        let mut checkpoint_bytes = None;
         let on_disk = if matches!(m.repo, crate::neutrino::REPO | crate::joi::REPO) || !dir.is_dir() {
             false
         } else if m.repo == crate::longcat_avatar::AVATAR_REPO {
@@ -2334,9 +2338,11 @@ impl Row {
         } else if m.repo == crate::qwen_image::omni::REPO {
             crate::qwen_image::omni::ready(&dir)
         } else if let Some((repo, quant)) = m.repo.split_once(':') {
-            files.find(repo, quant, Some(&hw.cache_dir)).is_some()
+            checkpoint_bytes = files.find(repo, quant, Some(&hw.cache_dir)).map(|(_, bytes)| bytes);
+            checkpoint_bytes.is_some()
         } else if let Some((_, file)) = crate::model_cache::file_spec(m.repo) {
-            dir.join(file).is_file()
+            checkpoint_bytes = dir.join(file).metadata().ok().filter(|m| m.is_file()).map(|m| m.len());
+            checkpoint_bytes.is_some()
         } else {
             !crate::model_cache::mixed_repo(m.repo) || crate::model_cache::has_base(&dir)
         };
@@ -2440,6 +2446,7 @@ impl Row {
         Row {
             model: m,
             on_disk,
+            checkpoint_bytes,
             disk_short_gb,
             variants,
         }
@@ -3699,6 +3706,7 @@ pub fn to_json(hw: &Hardware, rows: &[Row]) -> serde_json::Value {
             "params_b": row.model.params_b,
             "download_gb": row.model.download_gb,
             "on_disk": row.on_disk,
+            "checkpoint_bytes": row.checkpoint_bytes,
             "disk_short_gb": ro(row.disk_short_gb),
             "moe": row.model.moe,
             "note": row.model.note,

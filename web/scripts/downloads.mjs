@@ -1,12 +1,17 @@
 // Cache Storage can be missing, full or populated by a previous browser build.
 import assert from 'node:assert/strict';
-import { cacheJobFraction, cacheJobRunning, verificationLine } from '../src/lib/native.js';
+import { cacheJobFraction, cacheJobRunning, fmtWeights, verificationLine } from '../src/lib/native.js';
 import { MIRROR_API, loadModel, sourceBase } from '../src/lib/loader.js';
 import { Oxinfer } from '../src/lib/oxinfer.js';
 
 assert.equal(sourceBase('./tiny/'), './tiny');
 assert.equal(sourceBase('../tiny'), '../tiny');
 assert.equal(sourceBase('org/tiny'), 'https://huggingface.co/org/tiny/resolve/main');
+
+assert.equal(fmtWeights(16358746144), '16.36 GB');
+assert.equal(fmtWeights(15686273120), '15.69 GB');
+assert.equal(fmtWeights(4500000), '5 MB');
+assert.equal(fmtWeights(null), '?');
 
 const entries = new Map();
 const cache = {

@@ -1,7 +1,7 @@
 //! Read-only discovery. Keep the IDs a caller may use separate from the curated catalog.
 //! Build tool descriptions without inspecting hardware, reading the cache or polling peers.
 
-use super::super::{ModelSpec, registry, web};
+use super::super::{registry, web};
 use super::{Context, failure, success, tool};
 use crate::advisor;
 use serde_json::{Value, json};
@@ -256,6 +256,9 @@ fn inventory(served: &Value, cluster: &Value, admin: bool) -> BTreeMap<String, V
             row[key] = json!(array(m, field).iter().filter_map(|n| n["id"].as_str()).collect::<Vec<_>>());
         }
         row["cached"] = json!(array(m, "disk").iter().any(|n| n["self"] == true));
+        if admin && row["cached"] == true && m["checkpoint_bytes"].is_u64() {
+            row["checkpoint_bytes"] = m["checkpoint_bytes"].clone();
+        }
         row["downloaded"] = json!(!array(m, "disk").is_empty());
     }
     rows
@@ -389,17 +392,23 @@ fn models(ctx: &Context<'_>, args: &Value) -> Result {
     } else {
         ctx.api.models.status().into_iter().map(|s| (s.spec.id.clone(), s)).collect()
     };
-    // A member advertises the first file of a split GGUF. For a local copy check
-    // the resolver too, since the other parts might still be downloading.
+    // A cluster advertisement can outlive a local file. Recheck complete
+    // GGUFs against one fresh directory listing per repository per call.
+    let mut files = crate::model_cache::QuantFiles::default();
     if let Some(models) = cluster.get_mut("models").and_then(Value::as_array_mut) {
         models.retain_mut(|m| {
             let Some(id) = m["id"].as_str() else { return false };
             let source = local.get(id).map_or(id, |s| s.spec.source.as_str());
-            if !source.contains(':')
-                || !array(m, "disk").iter().any(|n| n["self"] == true)
-                || !registry::auto_name(source)
-                || cached_quant(ctx, source)
+            let Some((repo, quant)) = source.split_once(':') else { return true };
+            if !array(m, "disk").iter().any(|n| n["self"] == true) || !registry::auto_name(source) {
+                return true;
+            }
+            if !repo.contains("..")
+                && let Some((_, bytes)) = files.find(repo, quant, ctx.api.models.cache_dir())
             {
+                if ctx.admin {
+                    m["checkpoint_bytes"] = json!(bytes);
+                }
                 return true;
             }
             m["disk"].as_array_mut().unwrap().retain(|n| n["self"] != true);
@@ -553,12 +562,6 @@ fn fits(variant: &Value) -> bool {
     matches!(variant["runs_on"].as_str(), Some("gpu" | "cpu" | "memory"))
 }
 
-// Use the load's own resolver for a named GGUF, including multi-part models
-// and compound file suffixes such as Q4_K_M-balanced.
-fn cached_quant(ctx: &Context<'_>, source: &str) -> bool {
-    ModelSpec::new(source).is_ok_and(|s| ctx.api.models.downloaded(&s))
-}
-
 // Use the web catalog's cache status and recompute disk shortage accordingly.
 // cache_bytes likewise covers the entire repository, not just the selected GGUF.
 fn normalize(model: &mut Value, free: Option<f64>) {
@@ -663,7 +666,7 @@ mod tests {
                 {"id":"public-id","state":"loaded","loaded":[{"id":"other"}],"disk":[{"id":"other"}],
                 "source":"secret","options":["system=secret"],"size":123,"members":[{"load":"secret"}]},
                 {"id":"/var/secret","listed":false},
-                {"id":"org/name:Q4_K_M","listed":false,"usable":true,"disk":[{"id":"one","self":true}]}],
+                {"id":"org/name:Q4_K_M","listed":false,"usable":true,"checkpoint_bytes":4567,"disk":[{"id":"one","self":true}]}],
             "downloads":[{"url":"secret"}]
         });
         let rows = inventory(&served, &cluster, false);
@@ -677,12 +680,14 @@ mod tests {
         let cache = &rows["org/name:Q4_K_M"];
         assert_eq!(cache["listed"], false);
         assert_eq!(cache["cached"], true);
+        assert!(cache.get("checkpoint_bytes").is_none());
         let public = members(&cluster, false);
         assert!(public["members"][0].get("disk_free").is_none());
         assert!(!json!([public, rows]).to_string().contains("secret"));
         assert_eq!(members(&cluster, true)["members"][0]["disk_free"], 456);
         let admin = inventory(&served, &cluster, true);
         assert!(!admin["public-id"].to_string().contains("secret"));
+        assert_eq!(admin["org/name:Q4_K_M"]["checkpoint_bytes"], 4567);
     }
 
     #[test]
@@ -849,6 +854,8 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(find(":Q4_K_M")["cached"], true);
+        assert_eq!(find(":Q4_K_M")["checkpoint_bytes"], 4);
+        assert!(find(":Q8_0")["checkpoint_bytes"].is_null());
         assert_eq!(find(":Q8_0")["cached"], false);
         assert!(find(":Q8_0").get("on_disk").is_none());
         assert!(find(":Q4_K_M")["variants"][0]["runs_on"].is_string());
@@ -864,9 +871,11 @@ mod tests {
         let complete = catalog(&ctx, &json!({"model":"bartowski/Llama-3.2-1B-Instruct-GGUF:Q8_0","cached":true})).unwrap();
         assert_eq!(complete["total"], 1);
         assert_eq!(complete["models"][0]["repository_bytes"], 12);
+        assert_eq!(complete["models"][0]["checkpoint_bytes"], 8);
         ctx.admin = false;
         let result = catalog(&ctx, &args).unwrap();
         assert!(result["models"][0].get("cached").is_none());
+        assert!(result["models"][0].get("checkpoint_bytes").is_none());
         assert!(result["catalog"].get("disk_free_gb").is_none());
         ctx.user = true;
         assert_eq!(catalog(&ctx, &args).unwrap(), result);

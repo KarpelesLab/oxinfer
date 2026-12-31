@@ -4,7 +4,7 @@
 // models in use and the cache on disk. In a cluster: also the models loaded on the other
 // members, their downloads, and what is in their caches.
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
-import { cacheJobRunning as running, cacheJobFraction as dlFraction, verificationLine, store, refresh, fmtBytes, fmtSecs, fmtAgo, allModels, modelLine, whereLine, unloadModel, opencode } from '../lib/native.js';
+import { cacheJobRunning as running, cacheJobFraction as dlFraction, verificationLine, store, refresh, fmtBytes, fmtWeights, fmtSecs, fmtAgo, allModels, modelLine, whereLine, unloadModel, opencode } from '../lib/native.js';
 import SetupDialog from './SetupDialog.vue';
 import CatalogList from './CatalogList.vue';
 import OpencodeButtons from './OpencodeButtons.vue';
@@ -180,7 +180,7 @@ function cachedModel(e) {
 function checkpointLabel(e, model) {
   const size = e.checkpoints?.find((c) => c.model === model)?.bytes;
   const label = e.repo && model.startsWith(e.repo + ':') ? model.slice(e.repo.length + 1) : model;
-  return size == null ? label : label + ' · ' + fmtBytes(size);
+  return size == null ? label : label + ' · ' + fmtWeights(size);
 }
 function setupFromCache(e) {
   const spec = cachedModel(e);

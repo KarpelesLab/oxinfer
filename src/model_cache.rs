@@ -11,8 +11,11 @@
 //! the cache is removed as a link, never followed).
 
 use anyhow::{Context, Result, bail};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
+
+pub(crate) mod select;
 
 /// The file a load writes in a model's folder to record when it was last used ([`touch`]).
 pub const LAST_USED_FILE: &str = ".oxinfer-last-used";
@@ -35,6 +38,9 @@ pub struct Entry {
     pub last_used: Option<u64>,
     /// The GGUF model files in it (relative paths; vision projectors and n-gram tables left out), sorted.
     pub ggufs: Vec<String>,
+    // Includes the later shards. Keep the lengths from the very same
+    // directory walk as the file count and total bytes.
+    gguf_bytes: BTreeMap<String, u64>,
     /// It holds a model's configuration (`config.json`, `model_index.json`, `modules.json`,
     /// `meta.yaml`), a GGUF file, a checkpoint of the voice isolator or the checkpoints of a
     /// Demucs model: something a loader can open, though weights may still be missing (an
@@ -74,25 +80,13 @@ impl Entry {
                 self.repo.clone().unwrap_or_else(|| self.path.to_string_lossy().into_owned()),
             )];
         }
-        // Reuse the inventory walk. Only stat the selected GGUFs
-        // and any further shards, without opening every other file.
-        #[cfg(feature = "hf")]
-        let files = crate::hf::gguf_selections(self.repo.as_deref().unwrap_or_default(), &self.ggufs)
+        let mut out: Vec<_> = select::gguf_selections(self.repo.as_deref().unwrap_or_default(), &self.ggufs)
             .into_iter()
-            .map(|(file, q, _)| (file, q.map(str::to_owned)));
-        #[cfg(not(feature = "hf"))]
-        let files = self.ggufs.iter().map(|f| (f.as_str(), gguf_quant(f)));
-        let mut out: Vec<_> = files
-            .filter_map(|(g, q)| {
-                let path = self.path.join(g);
-                let parts = crate::gguf::split_files(&path).ok()?;
-                let bytes = parts.iter().try_fold(0u64, |size, p| {
-                    let md = p.metadata().ok()?;
-                    (md.is_file() && md.len() > 0).then(|| size.saturating_add(md.len()))
-                })?;
+            .filter_map(|(g, q, _)| {
+                let bytes = self.weight_bytes(g)?;
                 let model = match (&self.repo, q) {
                     (Some(r), Some(q)) if g.ends_with(".gguf") => format!("{r}:{q}"),
-                    _ => path.to_string_lossy().into_owned(),
+                    _ => self.path.join(g).to_string_lossy().into_owned(),
                 };
                 Some((model, bytes))
             })
@@ -109,6 +103,34 @@ impl Entry {
         }
         out.dedup();
         out
+    }
+
+    fn weight_bytes(&self, name: &str) -> Option<u64> {
+        let first = self.gguf_bytes.get(name).copied().filter(|&n| n > 0)?;
+        let Some((pre, _, count, digits)) = crate::gguf::split_name(name) else {
+            return Some(first);
+        };
+        if count == 0 {
+            return None;
+        }
+        let mut size = first;
+        for i in 2..=count {
+            let part = format!("{pre}-{i:0digits$}-of-{count:0digits$}.gguf");
+            let Some(&bytes) = self.gguf_bytes.get(&part) else {
+                // A shared table can have an unrelated name. Ask the
+                // loader only when the ordinary numbered parts fall short.
+                let parts = crate::gguf::split_files(&self.path.join(name)).ok()?;
+                return parts.iter().try_fold(0u64, |size, p| {
+                    let md = p.metadata().ok()?;
+                    (md.is_file() && md.len() > 0).then(|| size.saturating_add(md.len()))
+                });
+            };
+            if bytes == 0 {
+                return None;
+            }
+            size = size.saturating_add(bytes);
+        }
+        Some(size)
     }
 
     pub fn to_json(&self) -> serde_json::Value {
@@ -226,13 +248,13 @@ pub(crate) struct QuantFiles {
 }
 
 impl QuantFiles {
-    pub(crate) fn find(&mut self, repo: &str, quant: &str, cache: Option<&Path>) -> Option<PathBuf> {
+    pub(crate) fn find(&mut self, repo: &str, quant: &str, cache: Option<&Path>) -> Option<(PathBuf, u64)> {
         #[cfg(feature = "hf")]
         {
             self.repos
                 .entry(repo.to_owned())
                 .or_insert_with(|| crate::hf::CachedGgufs::read(repo, cache))
-                .find(repo, quant)
+                .find(quant)
         }
         #[cfg(not(feature = "hf"))]
         {
@@ -241,20 +263,17 @@ impl QuantFiles {
                 hash_map::Entry::Occupied(e) => e.into_mut(),
                 hash_map::Entry::Vacant(e) => e.insert(entry_at(&root(cache).join(repo.replace('/', "--"))).ok()?),
             };
-            let suffix = format!("{quant}.gguf").to_ascii_lowercase();
-            let name = e
-                .ggufs
-                .iter()
-                .find(|f| f.to_ascii_lowercase().ends_with(&suffix) || gguf_quant(f).is_some_and(|q| q.eq_ignore_ascii_case(quant)))?;
-            let path = e.path.join(name);
-            crate::gguf::split_files(&path).ok().map(|_| path)
+            let files = e.ggufs.iter().filter_map(|g| Some((g.as_str(), select::gguf_stem(g)?)));
+            let names = select::gguf_hits(files, quant);
+            let [name] = names.as_slice() else { return None };
+            Some((e.path.join(name), e.weight_bytes(name)?))
         }
     }
 }
 
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub(crate) fn cached_quant(repo: &str, quant: &str, cache: Option<&Path>) -> Option<PathBuf> {
-    QuantFiles::default().find(repo, quant, cache)
+    QuantFiles::default().find(repo, quant, cache).map(|(path, _)| path)
 }
 
 fn has_config(dir: &Path) -> bool {
@@ -269,8 +288,16 @@ fn secs(t: std::io::Result<std::time::SystemTime>) -> Option<u64> {
     t.ok()?.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs())
 }
 
-/// Walks `dir` without following links: (bytes, files, newest modification, GGUF files).
-fn walk(dir: &Path, rel: &str, depth: usize, acc: &mut (u64, usize, Option<u64>, Vec<String>)) {
+#[derive(Default)]
+struct Inventory {
+    bytes: u64,
+    files: usize,
+    modified: Option<u64>,
+    gguf_bytes: BTreeMap<String, u64>,
+}
+
+/// Walks `dir` without following links.
+fn walk(dir: &Path, rel: &str, depth: usize, acc: &mut Inventory) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         // DirEntry::metadata never follows a symlink. Only directories
@@ -293,15 +320,14 @@ fn walk(dir: &Path, rel: &str, depth: usize, acc: &mut (u64, usize, Option<u64>,
             if name == LAST_USED_FILE {
                 continue;
             }
-            acc.0 += md.len();
-            acc.1 += 1;
-            acc.2 = acc.2.max(secs(md.modified()));
+            acc.bytes += md.len();
+            acc.files += 1;
+            acc.modified = acc.modified.max(secs(md.modified()));
             if !name.as_bytes().last_chunk::<5>().is_some_and(|s| s.eq_ignore_ascii_case(b".gguf")) {
                 continue;
             }
-            let later_part = matches!(crate::gguf::split_name(&name), Some((_, i, _, _)) if i > 1);
-            if !later_part && !crate::gguf::is_mmproj_name(&name) && !crate::gguf::is_ngram_name(&name) {
-                acc.3.push(relative());
+            if !crate::gguf::is_mmproj_name(&name) && !crate::gguf::is_ngram_name(&name) {
+                acc.gguf_bytes.insert(relative(), md.len());
             }
         }
     }
@@ -311,7 +337,7 @@ fn walk(dir: &Path, rel: &str, depth: usize, acc: &mut (u64, usize, Option<u64>,
 pub fn entry_at(path: &Path) -> Result<Entry> {
     let md = path.symlink_metadata().with_context(|| format!("{}", path.display()))?;
     let name = path.file_name().context("no folder name")?.to_string_lossy().into_owned();
-    let mut acc = (0u64, 0usize, None, Vec::new());
+    let mut acc = Inventory::default();
     let target = if md.file_type().is_symlink() {
         std::fs::canonicalize(path).ok()
     } else {
@@ -321,10 +347,17 @@ pub fn entry_at(path: &Path) -> Result<Entry> {
         if t.is_dir() {
             walk(t, "", 0, &mut acc);
         } else if let Ok(m) = t.metadata() {
-            acc = (m.len(), 1, secs(m.modified()), Vec::new());
+            acc.bytes = m.len();
+            acc.files = 1;
+            acc.modified = secs(m.modified());
         }
     }
-    acc.3.sort();
+    let ggufs: Vec<_> = acc
+        .gguf_bytes
+        .keys()
+        .filter(|g| !matches!(crate::gguf::split_name(g), Some((_, i, _, _)) if i != 1))
+        .cloned()
+        .collect();
     let last_used = std::fs::read_to_string(path.join(LAST_USED_FILE))
         .ok()
         .and_then(|s| s.trim().parse().ok())
@@ -337,15 +370,16 @@ pub fn entry_at(path: &Path) -> Result<Entry> {
         usable: if repo.as_deref() == Some(crate::qwen_image::omni::REPO) {
             crate::qwen_image::omni::ready(path)
         } else {
-            has_config(path) || !acc.3.is_empty() || (name == crate::demucs::CACHE_FOLDER && !crate::demucs::cached_models(path).is_empty())
+            has_config(path) || !ggufs.is_empty() || (name == crate::demucs::CACHE_FOLDER && !crate::demucs::cached_models(path).is_empty())
         },
         repo,
         path: path.to_path_buf(),
-        bytes: acc.0,
-        files: acc.1,
-        modified: acc.2,
+        bytes: acc.bytes,
+        files: acc.files,
+        modified: acc.modified,
         last_used,
-        ggufs: acc.3,
+        ggufs,
+        gguf_bytes: acc.gguf_bytes,
         name,
     })
 }
@@ -607,7 +641,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    #[cfg(feature = "hf")]
     #[test]
     fn cached_variants_keep_unambiguous_names_and_separate_sizes() {
         let root = tmp("checkpoint-variants");
@@ -667,7 +700,13 @@ mod tests {
         assert_eq!(entries[0].ggufs, ["weights/first-01-of-02.gguf", "weights/second.GGUF"]);
         assert_eq!(entries[0].files, 6);
         std::fs::write(nested.join("new.gguf"), b"1").unwrap();
+        std::fs::remove_file(nested.join("first-02-of-02.gguf")).unwrap();
         let snapshot = entries_json(Some(&root), &entries);
+        let checkpoints = &snapshot["entries"][0]["checkpoints"];
+        assert_eq!(checkpoints[0]["bytes"], 2);
+        assert_eq!(checkpoints[1]["bytes"], 1);
+        assert!(checkpoints[1]["model"].as_str().unwrap().ends_with("second.GGUF"));
+        std::fs::write(nested.join("first-02-of-02.gguf"), b"x").unwrap();
         assert_eq!(snapshot["bytes"], 6);
         assert_eq!(snapshot["entries"][0], entries[0].to_json());
         assert_eq!(to_json(Some(&root)).unwrap()["bytes"], 7);
