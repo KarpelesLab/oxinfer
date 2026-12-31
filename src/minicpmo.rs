@@ -5,6 +5,7 @@ use crate::pixtral::Mmproj;
 use crate::qwen::VisionSpan;
 use std::path::{Path, PathBuf};
 
+#[cfg(feature = "hf")]
 pub(crate) const REPO: &str = "AtomicChat/MiniCPM-o-5_5-Uncensored-GGUF";
 pub(crate) const VISION: &str = "vision/MiniCPM-o-5_5-vision-F16.gguf";
 pub(crate) const AUDIO: &str = "audio/MiniCPM-o-5_5-audio-F16.gguf";
