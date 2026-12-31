@@ -125,3 +125,29 @@ ROWS_CHECK=1 OXINFER_ROWS_CTX=2046 target/ci/examples/rows_bench "$MODEL" 12 3,8
 The check starts before the indexer selects blocks and crosses that
 boundary in the recorded CUDA graph. All 154 tokens matched, with zero
 logit difference and zero KL divergence against the one-token steps.
+
+## Gated DeltaNet during prompt processing
+
+GB10's block recurrence for a 128 × 128 state uses four blocks per
+value head. Each covers 32 independent columns of the state. All four
+warps handle the same columns, with each warp accumulating 32 key
+dimensions in order. Each lane reads its next inputs two tokens ahead.
+The four partial sums combine in the original order.
+
+This gives Qwen4 128 blocks on the Spark's 48 SMs, up from 32. The
+earlier and new kernels took 1341 and 758 μs per launch in separate
+Nsight Systems profiles of a 2048-token prompt. The table gives
+end-to-end prompt throughput from two rounds in opposite orders,
+each the median of five warm passes with the command above.
+
+| Qwen4 prompt tokens | One block per head | Four blocks per head |
+|---:|---:|---:|
+| 160 | 1038.4 / 1043.7 | 1050.4 / 1048.6 |
+| 512 | 1910.1 / 1921.8 | 1940.2 / 1943.4 |
+| 2048 | 2551.1 / 2559.8 | 2631.3 / 2635.7 |
+
+Qwen3.8-27B UD-Q4_K_M showed no consistent end-to-end change.
+Across four runs per build (two with four repeats, two with five),
+the 2048-token medians ranged from 836.4 to 847.3 before and 812.4
+to 857.0 after. Both models retained their earlier `pf_check` traces.
+The kernel test checks the raw outputs and final state bit for bit.

@@ -972,10 +972,10 @@ enum COp {
         /// Prefill plans: the rule in three launches (`dgdn_seq_HDK` between the per-token
         /// parts, see `cuda_decode.cu`), when the output shares no buffer with the inputs;
         /// `seq_warp`: `dgdn_seqw_HDK`, a warp per column of the state (fast plans);
-        /// `seq_block`: `dgdn_seqb`, a block per value head (many heads on few SMs).
+        /// `seq_blocks`: blocks per value head of `dgdn_seqb*`, else zero.
         seq: F,
         seq_warp: bool,
-        seq_block: bool,
+        seq_blocks: u32,
         /// Fast prefill plans: the rule in chunks (`dgdn_ca_HDK`, `dgdn_cb_HDK_JW` in place of
         /// `seq`, see `cuda_decode.cu`), `chunk_jw` the state's columns a block of the second
         /// takes; null without.
@@ -1858,11 +1858,14 @@ struct PfFuncs {
     epi_q8: bool,
 }
 
-/// The block-per-head Gated DeltaNet recurrence has a specialization for 128 x 128 states.
-pub(super) fn gdn_block_kernel(hdk: usize, hdv: usize) -> &'static str {
+/// The Gated DeltaNet block recurrence and the number of blocks per
+/// value head. GB10 distributes a 128 x 128 state over four blocks of
+/// 32 columns to keep more of its 48 SMs active on Qwen4's 32 heads.
+pub(super) fn gdn_block_kernel(be: &CudaBackend, hdk: usize, hdv: usize) -> (&'static str, u32) {
     match (hdk, hdv) {
-        (128, 128) => "dgdn_seqb_128",
-        _ => "dgdn_seqb",
+        (128, 128) if be.sm == (12, 1) && be.integrated => ("dgdn_seqb_128x32", 4),
+        (128, 128) => ("dgdn_seqb_128", 1),
+        _ => ("dgdn_seqb", 1),
     }
 }
 
@@ -4008,7 +4011,7 @@ impl CudaBackend {
         // `OXINFER_CUDA_GDN_SPLIT`: `0` the prefill plans' Gated DeltaNet rule in one kernel
         // (`dgdn_rule_t`), `exact` the split rule in its order of sums on fast plans too.
         let gdn_split = std::env::var("OXINFER_CUDA_GDN_SPLIT").unwrap_or_default();
-        // The recurrence with a block per value head (`dgdn_seqb`, in `dgdn_seq`'s order): on a
+        // The block recurrence (`dgdn_seqb*`, in `dgdn_seq`'s order): on a
         // unified-memory device from 32 value heads on, where a warp per state column leaves
         // its few SMs many more blocks than they hold (DGX Spark, the rule of a 512-token step:
         // Qwen3.5-9B's 32 heads and Qwen3.8-27B's 48, docs/platforms.md; Qwen3.5-0.8B's 16 were
@@ -4025,7 +4028,7 @@ impl CudaBackend {
         };
         // The chunked rule (`dgdn_ca_HDK` / `dgdn_cb_HDK_JW`) where the recurrence would be a
         // warp per column (fast plans, the rule split; a unified-memory device's heads of 32
-        // and more keep the block per head, which `OXINFER_CUDA_GDN_SPLIT=chunk` overrides):
+        // and more keep the block recurrence, which `OXINFER_CUDA_GDN_SPLIT=chunk` overrides):
         // the state's columns a block takes, so that the blocks are about as many as the SMs
         // (each holds one: up to 94 KB of shared memory). On a DGX Spark, a 512-token step of
         // Qwen3.5-0.8B 11.2k -> 12.3k tok/s against the warps, Qwen3.5-4B Q4_K_M 4.41k with the
@@ -5277,6 +5280,7 @@ impl CudaBackend {
                         v.extend_from_slice(r.norm_w);
                         let key_dim = r.nk * r.hdk;
                         let lens = [2 * key_dim + r.nv * r.hdv, r.nv * r.hdv, r.nv, r.nv];
+                        let block = gdn_block(r).then(|| gdn_block_kernel(self, r.hdk, r.hdv));
                         ops.push(COp::GdnRule {
                             f: self.func("dgdn_rule")?,
                             c: byte(r.c),
@@ -5307,8 +5311,8 @@ impl CudaBackend {
                                 && gdn_split != "0"
                             {
                                 gdn_floats = gdn_floats.max(2 * key_dim + 2 * r.nv);
-                                if gdn_block(r) {
-                                    self.func(gdn_block_kernel(r.hdk, r.hdv))?
+                                if let Some((name, _)) = block {
+                                    self.func(name)?
                                 } else {
                                     let name = if fast_gemm && gdn_split != "exact" {
                                         "dgdn_seqw"
@@ -5320,8 +5324,8 @@ impl CudaBackend {
                             } else {
                                 std::ptr::null_mut()
                             },
-                            seq_warp: fast_gemm && gdn_split != "exact" && !gdn_block(r),
-                            seq_block: gdn_block(r),
+                            seq_warp: fast_gemm && gdn_split != "exact" && block.is_none(),
+                            seq_blocks: block.map_or(0, |(_, n)| n),
                             chunk: if let Some(jw) = gdn_chunk(r) {
                                 gdn_floats = gdn_floats.max(gdn_chunk_floats(key_dim, r.nv, r.hdk));
                                 let b = self.func(&format!("dgdn_cb_{}_{jw}", r.hdk))?;
@@ -8461,7 +8465,7 @@ impl CudaPlan<'_> {
                 threads,
                 seq,
                 seq_warp,
-                seq_block,
+                seq_blocks,
                 chunk,
                 chunk_jw,
                 ..
@@ -8491,8 +8495,13 @@ impl CudaPlan<'_> {
                                     gdn_cb_shmem(p.hdk, chunk_jw),
                                     &mut args![sc, oa, sa, p, tt, ss, os],
                                 )
-                            } else if seq_block {
-                                be.launch(seq, (p.nv, 1), threads, &mut args![ca, sc, oa, sa, p, tt, cs, ss, os])
+                            } else if seq_blocks > 0 {
+                                be.launch(
+                                    seq,
+                                    (p.nv, seq_blocks),
+                                    threads / seq_blocks,
+                                    &mut args![ca, sc, oa, sa, p, tt, cs, ss, os],
+                                )
                             } else if seq_warp {
                                 be.launch(seq, (p.hdv.div_ceil(4), p.nv), 128, &mut args![ca, sc, oa, sa, p, tt, cs, ss, os])
                             } else {
@@ -11632,7 +11641,7 @@ impl CudaPlan<'_> {
                     lens,
                     seq,
                     seq_warp,
-                    seq_block,
+                    seq_blocks,
                     chunk,
                     chunk_jw,
                     ..
@@ -11652,7 +11661,7 @@ impl CudaPlan<'_> {
                         lens,
                         seq,
                         seq_warp,
-                        seq_block,
+                        seq_blocks,
                         chunk,
                         chunk_jw,
                     };

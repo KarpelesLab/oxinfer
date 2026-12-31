@@ -3556,6 +3556,80 @@ extern "C" __global__ void __launch_bounds__(512) dgdn_seqb_128(const float* c, 
     p.hdk = p.hdv = 128;
     dgdn_seqb_body(c, sc, out, state, p, nt, cs, ss, os);
 }
+// On GB10, four blocks of 32 state columns per head. Each warp takes
+// the same 32 key dimensions as a part of dgdn_seqb_128. Each lane reads
+// its q and k entries two tokens ahead and shares them within the warp.
+// The two reductions still sum the four parts in order.
+extern "C" __global__ void __launch_bounds__(128)
+    dgdn_seqb_128x32(const float* c, const float* sc, float* out, float* state, DGR p, unsigned int nt, unsigned int cs, unsigned int ss,
+                     unsigned int os) {
+    if (!nt) return;
+    __shared__ float qs[128], ks[128], red[128], redo[128];
+    unsigned int hv = blockIdx.x, tid = threadIdx.x, lane = tid & 31, part = tid >> 5;
+    unsigned int hk = (p.flags & 1u) ? hv % p.nk : hv / (p.nv / p.nk);
+    unsigned int j = blockIdx.y * 32 + lane;
+    float* S = state + (size_t)hv * 128 * 128 + part * 32 * 128 + j;
+    float s[32];
+#pragma unroll
+    for (int d = 0; d < 32; d++) s[d] = S[d * 128];
+    const float* q = sc + hk * 128 + tid;
+    const float* k = q + p.key_dim;
+    const float* bd = sc + 2 * p.key_dim + hv;
+    const float* v = c + 2 * p.key_dim + hv * 128 + j;
+    float qt[2], kt[2], bt[2], dt[2], vt[2];
+#pragma unroll
+    for (unsigned int i = 0; i < 2; i++) {
+        size_t t = min(i, nt - 1);
+        qt[i] = q[t * ss];
+        kt[i] = k[t * ss];
+        bt[i] = bd[t * ss];
+        dt[i] = bd[t * ss + p.nv];
+        vt[i] = v[t * cs];
+    }
+    for (size_t t = 0; t < nt; t++) {
+        qs[tid] = qt[0];
+        ks[tid] = kt[0];
+        float beta = bt[0], decay = dt[0], value = vt[0];
+        qt[0] = qt[1]; kt[0] = kt[1]; bt[0] = bt[1]; dt[0] = dt[1]; vt[0] = vt[1];
+        if (t + 2 < nt) {
+            size_t next = (t + 2) * ss;
+            qt[1] = q[next];
+            kt[1] = k[next];
+            bt[1] = bd[next];
+            dt[1] = bd[next + p.nv];
+            vt[1] = v[(t + 2) * cs];
+        }
+        __syncwarp();
+        float kv = 0.f;
+#pragma unroll
+        for (int d = 0; d < 32; d++) {
+            s[d] *= decay;
+            kv = fmaf(s[d], ks[part * 32 + d], kv);
+        }
+        red[tid] = kv;
+        __syncthreads();
+        float kvm = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; i++) kvm += red[i * 32 + lane];
+        float delta = (value - kvm) * beta;
+        float o = 0.f;
+#pragma unroll
+        for (int d = 0; d < 32; d++) {
+            s[d] = fmaf(ks[part * 32 + d], delta, s[d]);
+            o = fmaf(s[d], qs[part * 32 + d], o);
+        }
+        redo[tid] = o;
+        __syncthreads();
+        if (part == 0) {
+            float ov = 0.f;
+#pragma unroll
+            for (int i = 0; i < 4; i++) ov += redo[i * 32 + lane];
+            out[t * os + hv * 128 + j] = ov;
+        }
+    }
+#pragma unroll
+    for (int d = 0; d < 32; d++) S[d * 128] = s[d];
+}
 // ---- The gated delta rule in chunks of GDN_C tokens (fast prefill plans; flash-linear-attention's
 // WY / UT form). With S the head's state (hdk x hdv) before a chunk, a_t a token's decay, G_t the
 // sum of log a over the chunk up to t, g_t = exp(G_t), the rule's token-by-token update

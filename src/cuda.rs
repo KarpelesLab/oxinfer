@@ -9520,14 +9520,15 @@ mod tests {
                 hdv as u32,
                 &mut args![dc, dsc, do1, ds1, p, tt, csu, ssu, osu]
             ));
-            // The block-per-head recurrence (`dgdn_seqb`): dgdn_seq's states and raw outputs,
+            // The block recurrence (`dgdn_seqb*`): dgdn_seq's states and raw outputs,
             // bit for bit.
             if threads <= 512 {
                 let (ds2, do2) = (up(&st0), up(&zeros));
+                let (name, blocks) = decode::gdn_block_kernel(&be, hdk, hdv);
                 assert!(be.launch(
-                    f(decode::gdn_block_kernel(hdk, hdv)),
-                    (nv as u32, 1),
-                    threads,
+                    f(name),
+                    (nv as u32, blocks),
+                    threads / blocks,
                     &mut args![dc, dsc, do2, ds2, p, tt, csu, ssu, osu]
                 ));
                 let get = |d: u64, n: usize| {
