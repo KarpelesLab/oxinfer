@@ -182,11 +182,19 @@ impl ModelSpec {
         Ok(spec)
     }
 
+    fn check_source(source: &str) -> Result<()> {
+        if let Some(c) = crate::model_cache::component(source) {
+            bail!("{source} provides the {} for {}. {}", c.role, c.parent, c.usage);
+        }
+        Ok(())
+    }
+
     /// A model with its source as id and no options.
     pub fn new(source: &str) -> Result<Self> {
         if source.is_empty() {
             bail!("empty model source");
         }
+        Self::check_source(source)?;
         #[cfg(not(feature = "media"))]
         if !std::path::Path::new(source).exists()
             && (source == crate::longcat_avatar::AVATAR_REPO
@@ -1287,6 +1295,7 @@ impl Api {
         }
         let mut seen = std::collections::HashSet::new();
         for m in &opts.models {
+            ModelSpec::check_source(&m.source)?;
             if !seen.insert(m.id.as_str()) {
                 bail!("model id {:?} is listed twice (give one an alias: ID=SOURCE)", m.id);
             }

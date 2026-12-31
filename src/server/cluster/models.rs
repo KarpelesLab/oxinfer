@@ -655,6 +655,10 @@ fn model_rows(api: &Api, seats: &[Seat], view: View, user: Option<&ApiRequest>) 
         let Some(raw) = s.raw() else { continue };
         for d in array(raw, "disk") {
             let Some(spec) = text(d, "model") else { continue };
+            // Older peers advertised supporting checkpoints as chat models.
+            if crate::model_cache::component(spec).is_some() {
+                continue;
+            }
             let bytes = d.get("bytes").cloned().unwrap_or(Value::Null);
             let mut any = false;
             for row in rows

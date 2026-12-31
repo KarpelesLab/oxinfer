@@ -817,6 +817,7 @@ impl Registry {
     /// same source and options is kept as it is (returns false); one that differs is replaced
     /// once it is idle (it is unloaded first; a 409 while a request uses it).
     pub fn add(&self, spec: ModelSpec) -> ApiResult<bool> {
+        ModelSpec::check_source(&spec.source).map_err(|e| ApiError::bad(e.to_string()).param("model"))?;
         // Entry::new reads the model's configuration when it is on disk: before the lock.
         let fresh = Box::new(Entry::new(&spec, self.cache_dir.as_deref()));
         let mut entries = lock(&self.entries);

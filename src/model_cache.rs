@@ -15,7 +15,11 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+mod component;
 pub(crate) mod select;
+
+pub use component::Component;
+pub(crate) use component::component;
 
 /// The bare ID of a Qwen-Image-2.1 pipeline assembled from two repositories.
 /// Its GGUF is a component, and by itself cannot serve image requests.
@@ -52,10 +56,12 @@ pub struct Entry {
     // Includes the later shards. Keep the lengths from the very same
     // directory walk as the file count and total bytes.
     gguf_bytes: BTreeMap<String, u64>,
+    /// Files only used inside another model's pipeline.
+    pub component: Option<&'static Component>,
     /// It holds a model's configuration (`config.json`, `model_index.json`, `modules.json`,
     /// `meta.yaml`), a GGUF file, a checkpoint of the voice isolator or the checkpoints of a
     /// Demucs model: something a loader can open, though weights may still be missing (an
-    /// interrupted download).
+    /// interrupted download). Always false for a known supporting component.
     pub usable: bool,
 }
 
@@ -72,9 +78,12 @@ impl Entry {
     /// selected weights and their shards. The entry's own byte count
     /// remains the disk usage of the entire folder.
     pub(crate) fn checkpoints(&self) -> Vec<(String, u64)> {
+        if !self.usable {
+            return Vec::new();
+        }
         let folder = |spec| (spec, self.bytes);
         if let Some(repo) = self.repo.as_ref().filter(|repo| qwen21_pipeline(repo).is_some()) {
-            return self.usable.then(|| folder(repo.clone())).into_iter().collect();
+            return vec![folder(repo.clone())];
         }
         if self.name == crate::demucs::CACHE_FOLDER {
             return crate::demucs::cached_models(&self.path).into_iter().map(folder).collect();
@@ -149,6 +158,7 @@ impl Entry {
             "modified": self.modified,
             "last_used": self.last_used,
             "ggufs": self.ggufs,
+            "component": self.component,
             "usable": self.usable && !models.is_empty(),
             "specs": models.iter().map(|(spec, _)| spec).collect::<Vec<_>>(),
             "checkpoints": models.iter().map(|(model, bytes)| serde_json::json!({"model":model,"bytes":bytes})).collect::<Vec<_>>(),
@@ -371,8 +381,12 @@ pub fn entry_at(path: &Path) -> Result<Entry> {
         .split_once("--")
         .filter(|(o, n)| !o.is_empty() && !n.is_empty() && !n.contains("--"))
         .map(|(o, n)| format!("{o}/{n}"));
+    let component = component(repo.as_deref().unwrap_or(&name));
     Ok(Entry {
-        usable: if let Some(ready) = repo.as_deref().and_then(qwen21_pipeline) {
+        component,
+        usable: if component.is_some() {
+            false
+        } else if let Some(ready) = repo.as_deref().and_then(qwen21_pipeline) {
             ready(path)
         } else {
             has_config(path) || !ggufs.is_empty() || (name == crate::demucs::CACHE_FOLDER && !crate::demucs::cached_models(path).is_empty())

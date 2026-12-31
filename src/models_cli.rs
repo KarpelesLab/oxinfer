@@ -71,11 +71,15 @@ pub fn run(args: &[String]) -> Result<()> {
                 let w = entries.iter().map(|e| e.name.len()).max().unwrap_or(4).max(4);
                 println!("{:w$}  {:>8}  {:>10}  LOADS AS", "NAME", "SIZE", "LAST USED");
                 for e in &entries {
-                    let specs = e.specs().join(", ");
-                    let specs = if e.usable {
-                        specs
+                    let specs = if let Some(c) = e.component {
+                        format!("{} for {}", c.role, c.parent)
                     } else {
-                        "(incomplete: no configuration or GGUF file)".into()
+                        let specs = e.specs();
+                        if specs.is_empty() {
+                            "(incomplete)".into()
+                        } else {
+                            specs.join(", ")
+                        }
                     };
                     println!("{:w$}  {:>8}  {:>10}  {specs}", e.name, gb(e.bytes), ago(e.last_used));
                 }

@@ -26,6 +26,19 @@ pub(super) fn tools(ctx: &Context<'_>) -> Vec<Value> {
     });
     vec![
         tool(
+            "oxinfer_cache_list",
+            r#"List local cache folders, including incomplete downloads and supporting components. The bytes field counts the entire folder. Components are consumed by their parent pipeline and cannot be served separately. Check oxinfer_models for usable inference IDs. Use oxinfer_cache_status for prompt caches."#,
+            json!({
+                "model":text("Exact repository ID or cache folder name."),
+                "component":{"type":"boolean","description":"True for known supporting components only. False excludes them."},
+                "query":text("Case-insensitive substring of the repository, folder, component role or parent model."),
+                "offset":{"type":"integer","minimum":0,"default":0},
+                "limit":{"type":"integer","minimum":1,"maximum":50,"default":10}
+            }),
+            &[],
+            true,
+        ),
+        tool(
             "oxinfer_cache_status",
             r#"Read local session memory, checkpoint size, prompt reuse, batching and streamed expert cache hits, misses and stalls. Compare prompt_usage.cached_tokens with tokens during one load. Memory is the server budget estimate. Disk totals cover all local prompt directories. Matching snapshots can overlap between aliases. For live counters only try {"loaded":true,"include_disk":false}. No loads or cache changes."#,
             json!({
@@ -221,6 +234,42 @@ fn status(ctx: &Context<'_>, args: &Value) -> Value {
     success(v)
 }
 
+fn cache_list(ctx: &Context<'_>, args: &Value) -> Value {
+    let Ok(entries) = crate::model_cache::list(ctx.api.models.cache_dir()) else {
+        return failure("Unable to read this server's model cache");
+    };
+    let query = args["query"].as_str().unwrap_or_default().trim().to_lowercase();
+    let contains = |s: &str| s.to_lowercase().contains(&query);
+    let rows = entries.iter().filter(|e| {
+        args["model"].as_str().is_none_or(|m| e.repo.as_deref() == Some(m) || e.name == m)
+            && args["component"].as_bool().is_none_or(|v| v == e.component.is_some())
+            && (query.is_empty()
+                || contains(&e.name)
+                || e.repo.as_deref().is_some_and(contains)
+                || e.component.is_some_and(|c| contains(c.role) || contains(c.parent)))
+    });
+    // Keep the server's filesystem paths private, including local file specs.
+    match super::discovery::paginate(args, rows, |e| {
+        let checkpoints = e.checkpoints();
+        let usable = !checkpoints.is_empty();
+        let listed: Vec<_> = checkpoints
+            .into_iter()
+            .filter(|(name, _)| !std::path::Path::new(name).starts_with(&e.path))
+            .map(|(model, bytes)| json!({"model": model, "bytes": bytes}))
+            .collect();
+        json!({
+            "name":e.name, "repo":e.repo, "bytes":e.bytes, "files":e.files, "last_used":e.last_used,
+            "kind":web::cache_kind(e).filter(|_| usable), "component":e.component, "usable":usable, "checkpoints":listed
+        })
+    }) {
+        Ok(mut page) => {
+            page["scope"] = json!("local");
+            success(page)
+        }
+        Err(message) => failure(message),
+    }
+}
+
 fn cache_status(ctx: &Context<'_>, args: &Value) -> Value {
     let mut models = ctx.api.models.status();
     models.sort_by(|a, b| a.spec.id.cmp(&b.spec.id));
@@ -250,7 +299,7 @@ pub(super) fn call(ctx: &Context<'_>, name: &str, args: &Value) -> Option<Value>
         return None;
     }
     let path = match name {
-        "oxinfer_cache_status" | "oxinfer_download_plan" | "oxinfer_download_status" => None,
+        "oxinfer_cache_status" | "oxinfer_cache_list" | "oxinfer_download_plan" | "oxinfer_download_status" => None,
         #[cfg(feature = "hf")]
         "oxinfer_cache_verify" | "oxinfer_gguf_variants" => None,
         "oxinfer_download_start" => Some("/v1/cluster/downloads"),
@@ -264,6 +313,7 @@ pub(super) fn call(ctx: &Context<'_>, name: &str, args: &Value) -> Option<Value>
         return Some(failure(message));
     }
     Some(match path {
+        None if name == "oxinfer_cache_list" => cache_list(ctx, args),
         None if name == "oxinfer_cache_status" => cache_status(ctx, args),
         None if name == "oxinfer_download_plan" => plan(ctx, args),
         #[cfg(feature = "hf")]

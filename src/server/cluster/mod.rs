@@ -3153,6 +3153,10 @@ impl Cluster {
         }
         let (mut out, mut partial) = (Vec::new(), Vec::new());
         for e in crate::model_cache::list(api.models.cache_dir()).unwrap_or_default() {
+            // Components are neither runnable models nor interrupted downloads.
+            if e.component.is_some() {
+                continue;
+            }
             // A folder no loader can open yet: an interrupted download, which one to this
             // member would resume.
             let checkpoints = e.checkpoints();

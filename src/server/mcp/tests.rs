@@ -129,6 +129,58 @@ fn discover_and_modern_metadata() {
 }
 
 #[test]
+fn cached_components_explain_their_parent_and_stay_out_of_inference() {
+    let dir = TestDir::new("mcp-cache-components");
+    for repo in [
+        crate::tts::DEFAULT_SNAC,
+        crate::depth_pro::FOCAL_REPO,
+        crate::longcat_avatar::BASE_REPO,
+        "org/chat",
+    ] {
+        let folder = dir.join("cache").join(repo.replace('/', "--"));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("config.json"), b"{}").unwrap();
+        std::fs::write(folder.join("model.safetensors"), b"data").unwrap();
+    }
+    let api = server(&dir, "api_key=boot");
+    let call = |name: &str, args: Value| {
+        let res = rpc(&api, "tools/call", json!({"name":name, "arguments":args}), "boot");
+        assert!(res.get("error").is_none(), "{res}");
+        res["result"]["structuredContent"].clone()
+    };
+    let page = call("oxinfer_cache_list", json!({"component":true,"limit":2}));
+    assert_eq!(page["total"], 3, "{page}");
+    assert_eq!(page["next_offset"], 2);
+    assert!(!page.to_string().contains("mcp-cache-components"));
+    for row in page["models"].as_array().unwrap() {
+        assert_eq!(row["usable"], false);
+        assert!(row["kind"].is_null());
+        assert!(row["component"]["parent"].is_string());
+        assert_eq!(row["checkpoints"], json!([]));
+    }
+    let video = call("oxinfer_cache_list", json!({"query":"VIDEO"}));
+    assert_eq!(video["total"], 1, "{video}");
+    assert_eq!(video["models"][0]["component"]["parent"], crate::longcat_avatar::AVATAR_REPO);
+    assert_eq!(call("oxinfer_cache_list", json!({"query":"orpheus"}))["total"], 1);
+    assert_eq!(
+        call("oxinfer_cache_list", json!({"model":crate::depth_pro::FOCAL_REPO}))["models"][0]["bytes"],
+        6
+    );
+    let other = call("oxinfer_cache_list", json!({"component":false}));
+    assert_eq!(other["total"], 1);
+    assert_eq!(other["models"][0]["checkpoints"][0]["model"], "org/chat");
+    let models = call("oxinfer_models", json!({"cached":true}));
+    assert_eq!(models["total"], 1, "{models}");
+    assert_eq!(models["models"][0]["id"], "org/chat");
+    let load = call(
+        "oxinfer_model_load",
+        json!({"model":crate::tts::DEFAULT_SNAC, "id":"voice", "member":"self"}),
+    );
+    assert_eq!(load["http_status"], 400, "{load}");
+    assert!(load["error"]["message"].as_str().unwrap().contains("orpheus"));
+}
+
+#[test]
 fn local_cache_counters_without_gui() {
     let dir = TestDir::new("mcp-cache");
     let root = dir.path();
@@ -265,6 +317,7 @@ fn permissions_and_inference_follow_the_api() {
         "oxinfer_model_load",
         "oxinfer_download_start",
         "oxinfer_cache_status",
+        "oxinfer_cache_list",
         #[cfg(feature = "hf")]
         "oxinfer_cache_verify",
         #[cfg(feature = "hf")]
