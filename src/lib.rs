@@ -114,6 +114,7 @@ pub mod inkling_draft;
 pub mod inkling_vision;
 pub mod intervene;
 pub mod janus;
+pub mod joi;
 pub mod kandinsky_sr;
 pub mod kernels;
 pub mod kimi;

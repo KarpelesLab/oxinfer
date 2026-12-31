@@ -98,6 +98,8 @@ pub enum Format {
     GgufLow,
     /// Atomic Chat's prequantized MAGI-2. No calibrated text kernel.
     W3A8,
+    /// Tencent Joi Turbo. Served by its local W4A8 or NVFP4 runtime.
+    W4A8,
     /// Platform-specific .weights served by Fermion. No native kernel.
     Fermion,
 }
@@ -128,6 +130,7 @@ impl Format {
             Format::GgufQ4K => "gguf-q4_k",
             Format::GgufQ4 => "gguf-q4_0",
             Format::GgufLow => "gguf-q2_k",
+            Format::W4A8 => "w4a8",
             Format::W3A8 => "w3a8",
             Format::Fermion => "fermion",
         }
@@ -148,7 +151,7 @@ impl Format {
             Format::Bf16 => 4,
             Format::Q8 | Format::GgufQ8 => 3,
             Format::Q4 | Format::GgufQ4K | Format::GgufQ4 => 2,
-            Format::GgufLow | Format::W3A8 | Format::Fermion => 1,
+            Format::GgufLow | Format::W3A8 | Format::W4A8 | Format::Fermion => 1,
         }
     }
 }
@@ -1465,6 +1468,16 @@ pub const CATALOG: &[Model] = &[
         "Sulphur-3's experimental Ref2VA transformer (int8 ConvRot blocks 2-48, 22.1 GB): references with --ref, the \
          text encoder's vision tower from mmproj-F16.gguf beside the GGUF (1.2 GB); CPU: one image reference, 448x256, 22 frames, 12 forwards in 7 min (32 s each), 37 GB resident: docs/video.md#sulphur-3",
     ),
+    // Turbo backbone only for the parameter count. Include the upload dependencies
+    // (H3 VAEs, shard 14, processor, Qwen3-VL GGUF and QuickSRNet) in the download.
+    Model::new(crate::joi::REPO, Kind::Video, 20.7, 44.530_433_793, &[ImageToVideo, ImageInput, AudioInput])
+        .family("Joi C1-Avatar")
+        .fixed(Format::W4A8, "Turbo W4A8")
+        .note(
+            "Lip-synced video from a portrait, optional speech and motion prompt. Requires Tencent's local NVIDIA service. \
+             10.47 GB backbone and decoder, 44.53 GB including upload dependencies. Allow another 50.32 GB for the layer cache. \
+             Optional 720p upscaler adds 10.84 GB. MiniMax H3 Community License with territory restrictions. See docs/joi.md.",
+        ),
     Model::new("meituan-longcat/LongCat-Video-Avatar-1.6", Kind::Video, 22.2, 47.3, &[TextToVideo, ImageToVideo])
         .note(
             "audio-driven avatar video (--audio, --init-image), 25 fps, 93 frames a clip; the int8 transformer, the two LoRAs \
@@ -2287,7 +2300,7 @@ fn cache_folder(repo: &str) -> String {
 impl Row {
     pub(crate) fn new(m: &'static Model, hw: &Hardware) -> Row {
         let dir = hw.cache_dir.join(cache_folder(m.repo));
-        let on_disk = if m.repo == crate::neutrino::REPO || !dir.is_dir() {
+        let on_disk = if matches!(m.repo, crate::neutrino::REPO | crate::joi::REPO) || !dir.is_dir() {
             false
         } else if m.repo == crate::qwen_image::omni::REPO {
             crate::qwen_image::omni::ready(&dir)
@@ -3896,6 +3909,7 @@ mod tests {
         }
         // An external-only family must have zero native recommendations.
         assert_eq!(picks.remove("neutrino-2"), Some(0));
+        assert_eq!(picks.remove("joi-c1-avatar"), Some(0));
         assert!(picks.values().all(|&n| n == 1), "{picks:?}");
         // The two Llama GGUFs both decode on the card: the more precise one.
         assert_eq!(get("bartowski/Llama-3.2-1B-Instruct-GGUF:Q8_0")["family_pick"], true);
@@ -4022,6 +4036,20 @@ mod tests {
     }
 
     #[test]
+    fn joi_turbo_is_an_external_video_pipeline() {
+        let h = hw(128.0, Some((GpuKind::Cuda, "RTX 5080", 16.0)), 30.0);
+        let m = lookup(crate::joi::REPO).unwrap();
+        assert_eq!(m.kind, Kind::Video);
+        assert!(m.can(ImageToVideo) && m.can(AudioInput) && !m.can(TextToVideo));
+        let row = Row::new(m, &h);
+        assert_eq!(row.variants.len(), 1);
+        assert_eq!(row.variants[0].format.as_str(), "w4a8");
+        assert_eq!(row.variants[0].runs, Runs::CatalogOnly);
+        assert!(!row.variants[0].recommended && !row.on_disk);
+        assert!(row.disk_short_gb.is_some_and(|g| (g - 14.53).abs() < 0.01));
+    }
+
+    #[test]
     fn catalog_is_consistent() {
         for m in CATALOG {
             assert!(
@@ -4040,7 +4068,7 @@ mod tests {
                     Kind::Embedding => has(Cap::Embeddings),
                     Kind::Speech => has(Cap::SpeechToText),
                     Kind::Tts => has(Cap::TextToSpeech),
-                    Kind::Video => has(Cap::TextToVideo),
+                    Kind::Video => has(Cap::TextToVideo) || has(Cap::ImageToVideo),
                     Kind::Audio => has(Cap::VoiceIsolation),
                     Kind::Depth => has(Cap::DepthEstimation),
                     Kind::Segmentation => has(Cap::Segmentation),

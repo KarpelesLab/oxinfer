@@ -2276,6 +2276,9 @@ fn cli() -> Result<()> {
         }
         return neutrino_cli::run(&args, port);
     }
+    if oxinfer::joi::is_repo(&spec) || oxinfer::joi::is_checkpoint(&args.model) {
+        bail!("{}", oxinfer::joi::STATUS);
+    }
     if (oxinfer::neutrino::is_repo(&spec) && !args.model.is_dir()) || oxinfer::neutrino::is_file(&args.model) {
         bail!("{}", oxinfer::neutrino::STATUS);
     }
