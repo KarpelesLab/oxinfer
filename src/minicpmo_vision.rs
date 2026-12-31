@@ -385,4 +385,58 @@ mod tests {
         assert!(out[D..FLAT].iter().all(|&v| v == 2.5));
         assert!(out[FLAT..].iter().all(|&v| v == 6.5));
     }
+
+    #[test]
+    #[ignore = "needs OXINFER_TEST_MINICPMO_VISION pointing to MiniCPM-o-5_5-vision-F16.gguf"]
+    fn released_vision_sidecar() -> Result<()> {
+        let path = std::env::var_os("OXINFER_TEST_MINICPMO_VISION").context("vision GGUF path")?;
+        let model = load(Path::new(&path))?;
+        assert_eq!(model.output_dim(), 2048);
+        assert!(model.encode(&[], 0, 0).is_err());
+        assert!(model.encode(&[0; 3], 2, 2).is_err());
+        assert!(model.encode(&[], usize::MAX, 1).is_err());
+
+        let (w, h) = (256, 144);
+        let rgb: Vec<_> = (0..w * h)
+            .flat_map(|i| {
+                let (x, y) = (i % w, i / w);
+                [
+                    (255 * x / (w - 1)) as u8,
+                    (255 * y / (h - 1)) as u8,
+                    (255 * (((x / 16) ^ (y / 16)) & 1)) as u8,
+                ]
+            })
+            .collect();
+        let (rows, gw, gh) = crate::gpu::on_cpu(|| model.encode(&rgb, w, h))?;
+        assert_eq!((gw, gh), (11, 6));
+        assert_eq!(rows.len(), gw * gh * model.output_dim());
+
+        // Independent Pillow resize and NumPy f32 evaluation of the
+        // released sidecar. Sample across the entire row-major output.
+        let reference = [
+            -0.19596481,
+            0.050616607,
+            0.024799645,
+            -0.21392368,
+            0.020392831,
+            -0.086951114,
+            -0.024286538,
+            0.021464303,
+            -0.053822085,
+            0.0089035789,
+            -0.14113319,
+            -0.0039140508,
+            0.032753814,
+            0.038133666,
+            0.031622037,
+            -0.2058681,
+        ];
+        for (i, &expected) in reference.iter().enumerate() {
+            let actual = rows[i * (rows.len() - 1) / (reference.len() - 1)] as f64;
+            assert!((actual - expected).abs() < 1e-4, "sample {i}: {actual} vs {expected}");
+        }
+        let length = rows.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>().sqrt();
+        assert!((length - 31.33299165).abs() < 0.002);
+        Ok(())
+    }
 }
