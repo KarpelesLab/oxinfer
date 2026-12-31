@@ -1185,7 +1185,7 @@ pub struct Attachments {
     pub video: crate::video::VideoOptions,
     /// Image token budget, 0 for the model's default (see [`mm::MmRequest::max_soft_tokens`]).
     pub max_soft_tokens: usize,
-    /// Gemma 3: pan-and-scan crops besides elongated images ([`mm::MmRequest::pan_and_scan`]).
+    /// Include pan-and-scan crops (Gemma 3) or high-resolution detail slices (MiniCPM-o) ([`mm::MmRequest::pan_and_scan`]).
     pub pan_and_scan: bool,
     /// What the files hold, when their paths do not tell: a server writes the attachments of
     /// each request to new temporary files, so the same picture sent again has another path. A

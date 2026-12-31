@@ -24,6 +24,8 @@ pub(crate) fn is_header(h: &Header) -> bool {
         (PLACEHOLDER as usize, "<unk>"),
         (248078, "<image>"),
         (248079, "</image>"),
+        (248088, "<slice>"),
+        (248089, "</slice>"),
         (248090, "<image_id>"),
         (248091, "</image_id>"),
         (248102, "<|listen|>"),
@@ -65,45 +67,127 @@ pub(crate) fn audio_path(p: &Path) -> Option<PathBuf> {
     audio.is_file().then_some(audio)
 }
 
-/// MiniCPM-o's unsliced canvas. The opening and closing delimiters share the
-/// image's time coordinate and lie just outside the spatial grid. After the
-/// closing delimiter text resumes one past the longer edge. Account for
-/// spans before the requested chunk, including when it starts inside a grid.
-pub(crate) fn positions(spans: &[VisionSpan], start: usize, len: usize) -> Vec<[usize; 3]> {
-    let mut spans = spans.iter().peekable();
+/// Group the overview and its optional detail grid. The shared vision span
+/// format also travels over split links and through session snapshots.
+/// In our prompt, </image><slice> and </slice><slice> take two tokens,
+/// and a row break adds one newline. Every new image has its own image id.
+fn group(spans: &[VisionSpan]) -> (usize, usize) {
+    let end = |s: VisionSpan| s.start + s.gh * s.gw;
+    if spans.len() < 2 || spans[1].start != end(spans[0]) + 2 {
+        return (1, 0);
+    }
+    let mut cols = None;
+    let mut count = 1;
+    for pair in spans[1..].windows(2) {
+        let s = pair[1];
+        if (s.gh, s.gw) != (spans[1].gh, spans[1].gw) {
+            break;
+        }
+        match s.start.checked_sub(end(pair[0])) {
+            Some(2) => {}
+            Some(3) => {
+                cols.get_or_insert(count);
+            }
+            _ => break,
+        }
+        count += 1;
+    }
+    let cols = cols.unwrap_or(count);
+    (count + 1, if count.is_multiple_of(cols) { cols } else { count })
+}
+
+/// MiniCPM-o canvas positions. The overview is stretched across the full
+/// canvas. Detail rows use the same time coordinate, with one spatial
+/// coordinate per token. After the group, text resumes past the longer edge.
+/// Only materialize the requested chunk, even inside a row of tiles.
+pub(crate) fn positions(mut spans: &[VisionSpan], start: usize, len: usize) -> Vec<[usize; 3]> {
+    let end = start + len;
+    let mut pos = start;
     let mut skipped = 0;
     let mut out = Vec::with_capacity(len);
-    for pos in start..start + len {
-        while let Some(s) = spans.peek() {
-            let n = s.gh * s.gw;
-            if pos <= s.start + n {
-                break;
-            }
-            skipped += n + 1 - s.gh.max(s.gw);
-            spans.next();
+    while pos < end && !spans.is_empty() {
+        let (count, cols) = group(spans);
+        let (image, rest) = spans.split_at(count);
+        spans = rest;
+        let overview = image[0];
+        let open = overview.start.saturating_sub(1);
+        let last = image[count - 1];
+        let close = last.start + last.gh * last.gw;
+        let cells = &image[1..];
+        let (height, width) = match cells.first() {
+            None => (overview.gh, overview.gw),
+            Some(cell) => (cell.gh * (cells.len() / cols), cell.gw * cols),
+        };
+        let base = open.saturating_sub(skipped);
+        while pos < end && pos < open {
+            out.push([pos.saturating_sub(skipped); 3]);
+            pos += 1;
         }
-        let mut axes = [pos.saturating_sub(skipped); 3];
-        if let Some(s) = spans.peek() {
-            let open = s.start.saturating_sub(1);
-            let base = open.saturating_sub(skipped);
-            if pos == open {
-                let lo = base.saturating_sub(1);
-                axes = [base, lo, lo];
-            } else if pos == s.start + s.gh * s.gw {
-                axes = [base, base + s.gh, base + s.gw];
-            } else if pos >= s.start {
-                let k = pos - s.start;
-                axes = [base, base + k / s.gw, base + k % s.gw];
-            }
+        while pos < end && pos <= close {
+            let axes = if pos == open {
+                [base, base.saturating_sub(1), base.saturating_sub(1)]
+            } else if pos == overview.start + overview.gh * overview.gw {
+                [base, base + height, base + width]
+            } else if pos < overview.start + overview.gh * overview.gw {
+                let k = pos - overview.start;
+                // torch.linspace(0, canvas-1, n).round()
+                let map = |i: usize, n: usize, canvas: usize| {
+                    base + ((i * (canvas - 1)) as f64 / n.saturating_sub(1).max(1) as f64).round_ties_even() as usize
+                };
+                [
+                    base,
+                    map(k / overview.gw, overview.gh, height),
+                    map(k % overview.gw, overview.gw, width),
+                ]
+            } else {
+                let i = cells.partition_point(|s| s.start <= pos + 1) - 1;
+                let cell = cells[i];
+                let row = base + (i / cols) * cell.gh;
+                let col = base + (i % cols) * cell.gw;
+                let n = cell.gh * cell.gw;
+                if pos > cell.start + n {
+                    // The newline is just beyond the right edge of this row.
+                    [base, row + cell.gh - 1, base + width]
+                } else {
+                    // Slice delimiters sit on the first and last cells.
+                    let k = pos.saturating_sub(cell.start).min(n - 1);
+                    [base, row + k / cell.gw, col + k % cell.gw]
+                }
+            };
+            out.push(axes);
+            pos += 1;
         }
-        out.push(axes);
+        skipped += close - open - height.max(width);
     }
+    out.extend((pos..end).map(|p| [p.saturating_sub(skipped); 3]));
     out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn overview_and_detail_use_one_canvas_across_chunks() {
+        // Two-by-two overview, then four two-by-two slices. Newline at
+        // 20. A separate image follows after its own id.
+        let spans = [3, 9, 15, 22, 28, 38].map(|start| VisionSpan { start, gh: 2, gw: 2 });
+        let all = positions(&spans, 0, 44);
+        assert_eq!(&all[2..8], &[[2, 1, 1], [2, 2, 2], [2, 2, 5], [2, 5, 2], [2, 5, 5], [2, 6, 6]]);
+        assert_eq!(&all[8..14], &[[2, 2, 2], [2, 2, 2], [2, 2, 3], [2, 3, 2], [2, 3, 3], [2, 3, 3]]);
+        assert_eq!(all[19], [2, 3, 5]);
+        assert_eq!(all[20], [2, 3, 6]);
+        assert_eq!(all[21], [2, 4, 2]);
+        assert_eq!(all[32], [2, 5, 5]);
+        assert_eq!(all[33], [7; 3]);
+        assert_eq!(all[37], [11, 10, 10]);
+        assert_eq!(all[43], [14; 3]);
+        for i in 0..all.len() {
+            for j in i..=all.len() {
+                assert_eq!(positions(&spans, i, j - i), &all[i..j]);
+            }
+        }
+    }
+
     #[test]
     fn audio_placeholders_do_not_start_the_next_image() {
         use crate::mm::{MmFeature, overrides, vision_spans};

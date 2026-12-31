@@ -2,7 +2,7 @@
 //! runs a SigLIP encoder on a variable grid of 14-pixel patches. After
 //! block 6 it merges each 2x2 window with local attention and an MLP.
 //! A second 2x2 merge projects the post-normalized rows into text space.
-//! One pass encodes the whole source image, without additional HD slices.
+//! A pass encodes the overview or one cell of an optional high-resolution grid.
 
 use crate::ggml::{GgmlType, GgufMatrix};
 use crate::gguf::Value;
@@ -318,9 +318,13 @@ impl Vision {
             width.checked_mul(height).and_then(|n| n.checked_mul(3)) == Some(rgb.len()),
             "expected RGB8 data for {width}x{height}"
         );
-        let (mut w, mut h) = patch_grid(width, height)?;
+        let (w, h) = patch_grid(width, height)?;
         let image = crate::resample::resize_bicubic_rgb8(rgb, width, height, w * PATCH, h * PATCH);
-        let mut x = self.embed(&image, w, h);
+        Ok((self.encode_patches(&image, w, h), w / 4, h / 4))
+    }
+
+    fn encode_patches(&self, image: &[u8], mut w: usize, mut h: usize) -> Vec<f32> {
+        let mut x = self.embed(image, w, h);
         for (i, (attn, mlp)) in self.blocks.iter().enumerate() {
             attn.residual(&mut x, false);
             let delta = mlp.forward(&x, gelu_tanh);
@@ -340,14 +344,145 @@ impl Vision {
             }
         }
         let normalized = self.post.forward(&x, w * h);
-        let projected = self.projector.forward(&windows(&normalized, w, h), gelu_erf);
-        Ok((projected, w / 2, h / 2))
+        self.projector.forward(&windows(&normalized, w, h), gelu_erf)
+    }
+}
+
+/// A still image is encoded as one overview followed by an optional grid
+/// of detail crops. All cells have the same resolution. Keep one embedding
+/// array per source so dumping and indexing work just as for whole images.
+pub(crate) struct Picture {
+    pub emb: Vec<f32>,
+    pub grids: Vec<(usize, usize)>,
+    cols: usize,
+}
+impl Picture {
+    pub fn placeholder(&self, index: usize) -> String {
+        let (h, w) = self.grids[0];
+        let mut text = format!("<image_id>{index}</image_id><image>{}</image>", "<unk>".repeat(h * w));
+        for (i, &(h, w)) in self.grids[1..].iter().enumerate() {
+            if i > 0 && i.is_multiple_of(self.cols) {
+                text.push('\n');
+            }
+            text.push_str("<slice>");
+            text.push_str(&"<unk>".repeat(h * w));
+            text.push_str("</slice>");
+        }
+        text.push('\n');
+        text
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Details {
+    cols: usize,
+    rows: usize,
+    /// Width and height of a cell, measured in ViT patches.
+    w: usize,
+    h: usize,
+}
+
+/// MiniCPM's processor considers divisors of the estimated number of
+/// cells and its two neighbors. Prefer the closest log aspect ratio.
+fn details(width: usize, height: usize, budget: usize) -> Option<Details> {
+    let estimate = width.checked_mul(height)?.div_ceil(SCALE * SCALE).min(9);
+    if estimate <= 1 {
+        return None;
+    }
+    let ratio = (width as f64 / height as f64).ln();
+    let mut best = None;
+    let mut error = f64::INFINITY;
+    for count in (estimate - 1).max(2)..=(estimate + 1).min(9) {
+        for cols in 1..=count {
+            if !count.is_multiple_of(cols) {
+                continue;
+            }
+            let rows = count / cols;
+            let diff = (ratio - (cols as f64 / rows as f64).ln()).abs();
+            if diff >= error {
+                continue;
+            }
+            // Round the original dimensions to multiples of the grid
+            // first. The encoder receives the exact resized cell.
+            let cell = |n: usize, m: usize| ((n as f64 / m as f64).round_ties_even() as usize).max(1);
+            let Ok((w, h)) = patch_grid(cell(width, cols), cell(height, rows)) else {
+                continue;
+            };
+            if count * (w / 4) * (h / 4) <= budget {
+                error = diff;
+                best = Some(Details { cols, rows, w, h });
+            }
+        }
+    }
+    best
+}
+
+impl Vision {
+    pub(crate) fn picture(&self, rgb: &[u8], width: usize, height: usize, slice: bool, limit: usize) -> Result<Picture> {
+        let (w, h) = patch_grid(width, height)?;
+        let n = w * h / 16;
+        ensure!(
+            limit == 0 || n <= limit,
+            "MiniCPM-o image needs {n} tokens, above --max-soft-tokens {limit}"
+        );
+        let (emb, gw, gh) = self.encode(rgb, width, height)?;
+        let mut picture = Picture {
+            emb,
+            grids: vec![(gh, gw)],
+            cols: 0,
+        };
+        let budget = if limit == 0 { usize::MAX } else { limit - n };
+        if slice && let Some(Details { cols, rows, w, h }) = details(width, height, budget) {
+            picture.cols = cols;
+            let (cw, ch) = (w * PATCH, h * PATCH);
+            // A single bicubic resize before cropping keeps filters continuous
+            // at cell boundaries. Reuse one cell buffer in raster order.
+            let refined = crate::resample::resize_bicubic_rgb8(rgb, width, height, cw * cols, ch * rows);
+            let mut cell = vec![0u8; cw * ch * 3];
+            for row in 0..rows {
+                for col in 0..cols {
+                    for (j, dst) in cell.chunks_exact_mut(cw * 3).enumerate() {
+                        let at = ((row * ch + j) * cols + col) * cw * 3;
+                        dst.copy_from_slice(&refined[at..at + cw * 3]);
+                    }
+                    picture.emb.extend(self.encode_patches(&cell, w, h));
+                    picture.grids.push((h / 4, w / 4));
+                }
+            }
+        }
+        Ok(picture)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detail_grid_and_placeholders() {
+        let four = Details {
+            cols: 2,
+            rows: 2,
+            w: 32,
+            h: 32,
+        };
+        assert_eq!(details(896, 896, 256), Some(four));
+        assert_eq!(details(448, 448, 1000), None);
+        assert_eq!(details(896, 448, 128), Some(Details { cols: 2, rows: 1, ..four }));
+        assert_eq!(details(448, 896, 128), Some(Details { cols: 1, rows: 2, ..four }));
+        assert_eq!(details(896, 448, 127), None);
+        assert_eq!(details(4096, 4096, usize::MAX), Some(Details { cols: 3, rows: 3, ..four }));
+        let p = Picture {
+            emb: vec![],
+            grids: vec![(1, 2), (1, 1), (1, 1), (1, 1), (1, 1)],
+            cols: 2,
+        };
+        let row = "<slice><unk></slice><slice><unk></slice>";
+        assert_eq!(
+            p.placeholder(4),
+            format!("<image_id>4</image_id><image><unk><unk></image>{row}\n{row}\n")
+        );
+    }
 
     #[test]
     fn processor_grid() {

@@ -551,6 +551,8 @@ fn usage() -> ! {
          \x20                      Muse Glimmer: tokens of 28x28 pixels (default and most 4096)\n\
          \x20 --pan-and-scan       Gemma 3: an elongated image goes in with 2 to 4 crops of it besides\n\
          \x20                      (the processor's do_pan_and_scan, off by default)\n\
+         \x20                      MiniCPM-o: include up to 9 detail slices on large photos. Cap total image\n\
+         \x20                      tokens per photo with --max-soft-tokens\n\
          \x20 --dump-mm PREFIX     write multimodal soft tokens / patches as f32 files (for reference checks)\n\
          \x20 --mmproj FILE|none   Mistral Large 4, Mistral 5, Qwen3.5-family (Qwen3.8-Flash-Next), DeepSeek V4.1,\n\
          \x20                      Muse Glimmer: the vision tower\n\

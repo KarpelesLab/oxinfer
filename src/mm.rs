@@ -33,7 +33,7 @@ pub struct MmRequest<'a> {
     pub mmproj: crate::pixtral::Mmproj,
     /// Gemma 3: pan-and-scan (the release's processor's `do_pan_and_scan`, off by default
     /// there): an elongated image goes in with up to 4 crops of it besides
-    /// ([`crate::gemma3_vision::pan_and_scan_crops`]).
+    /// ([`crate::gemma3_vision::pan_and_scan_crops`]). MiniCPM-o: include detail slices on large still images.
     pub pan_and_scan: bool,
 }
 
@@ -283,30 +283,25 @@ fn prepare_minicpmo(src: &Sources, hidden: usize) -> Result<(String, Vec<MmFeatu
         })?;
         let tower = crate::minicpmo_vision::load(&path)?;
         anyhow::ensure!(tower.output_dim() == hidden, "MiniCPM-o vision output width mismatch");
-        let mut add = |pixels: &[u8], w: usize, h: usize| -> Result<()> {
-            let (emb, gw, gh) = tower.encode(pixels, w, h)?;
-            let n = gw * gh;
-            anyhow::ensure!(n > 0 && emb.len() == n * hidden, "MiniCPM-o vision output shape mismatch");
-            if req.max_soft_tokens != 0 && n > req.max_soft_tokens {
-                bail!("MiniCPM-o image needs {n} tokens, above --max-soft-tokens {}", req.max_soft_tokens);
-            }
+        let mut add = |pixels: &[u8], w: usize, h: usize, slice: bool| -> Result<()> {
+            let pic = tower.picture(pixels, w, h, slice, req.max_soft_tokens)?;
+            let n: usize = pic.grids.iter().map(|(h, w)| h * w).sum();
+            anyhow::ensure!(n > 0 && pic.emb.len() == n * hidden, "MiniCPM-o vision output shape mismatch");
             if let (Some(prefix), true) = (req.dump_mm, feats.is_empty()) {
-                dump(&format!("{}_image.bin", prefix.display()), &emb)?;
+                dump(&format!("{}_image.bin", prefix.display()), &pic.emb)?;
             }
-            text.push_str(&format!("<image_id>{}</image_id><image>", feats.len()));
-            text.push_str(&"<unk>".repeat(n));
-            text.push_str("</image>\n");
+            text.push_str(&pic.placeholder(feats.len()));
             feats.push(MmFeature {
                 token_id: PLACEHOLDER,
-                emb,
+                emb: pic.emb,
                 n,
-                grids: vec![(gh, gw)],
+                grids: pic.grids,
             });
             Ok(())
         };
         for i in 0..src.n_images() {
             let (_, img) = src.image(i)?;
-            add(&img.data, img.width, img.height)?;
+            add(&img.data, img.width, img.height, req.pan_and_scan)?;
         }
         for i in 0..src.n_videos() {
             let wanted = req.video.fps.unwrap_or(1.0);
@@ -318,7 +313,7 @@ fn prepare_minicpmo(src: &Sources, hidden: usize) -> Result<(String, Vec<MmFeatu
             let (_, clip) = src.video(i, &|n, fps| video::sample_qwen(n, fps, wanted, 1, limit))?;
             anyhow::ensure!(!clip.frames.is_empty(), "video contains no frames");
             for rgb in &clip.frames {
-                add(rgb, clip.width, clip.height)?;
+                add(rgb, clip.width, clip.height, false)?;
             }
         }
     }
@@ -370,7 +365,7 @@ fn prepare_sources(src: &Sources, files: &ModelFiles, text_hidden: usize) -> Res
         return prepare_gemma3(src, files, text_hidden, gc, side);
     }
     if args.pan_and_scan && src.n_images() > 0 {
-        bail!("pan-and-scan is Gemma 3's (its processor's do_pan_and_scan), not this model's");
+        bail!("pan-and-scan requires Gemma 3 or MiniCPM-o");
     }
     if crate::gguf::is_gguf(args.model) && crate::config::model_type(args.model).is_ok_and(|m| m == "gemma3_text") {
         bail!("no gemma3 mmproj file beside the GGUF model (give one with --mmproj)");
