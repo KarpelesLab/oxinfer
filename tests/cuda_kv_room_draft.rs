@@ -29,6 +29,8 @@
 
 #![cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
 
+mod kv_room;
+
 use oxinfer::batch::BatchOptions;
 use oxinfer::cuda::{kv_copies_bytes, kv_copy_failures, kv_room_counts, set_kv_budget};
 use oxinfer::engine::{Delta, Engine, EngineOptions, EnginePool, Message};
@@ -198,6 +200,7 @@ fn case(name: &str, dir: &std::path::Path, with: &[(&str, String)]) {
                         set_kv_budget(Some(held + target + draft / 4));
                     }
                     let mut g = pool.acquire(&first(i), every, &mut patient()).unwrap();
+                    let _pair = kv_room::pair(pool, i);
                     let mut n = 0;
                     let a = g
                         .chat(&first(i), &mut |_: &Delta| {

@@ -19,6 +19,7 @@
 #![cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
 
 mod isolate;
+mod kv_room;
 
 use oxinfer::batch::BatchOptions;
 use oxinfer::cuda::{kv_copies_bytes, kv_copy_failures, kv_room_counts};
@@ -140,6 +141,7 @@ fn two_models_share_the_memory_a_card_has_for_kv_copies() {
                     }
                     let pool = if i == 2 { b } else { a };
                     let mut g = pool.acquire(&first(i), every, &mut patient()).unwrap();
+                    let _pair = kv_room::pair(pool, i);
                     let mut n = 0;
                     let r = g
                         .chat(&first(i), &mut |_: &Delta| {

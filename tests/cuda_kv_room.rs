@@ -28,6 +28,8 @@
 
 #![cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
 
+mod kv_room;
+
 use oxinfer::batch::BatchOptions;
 use oxinfer::cuda::{kv_copies_bytes, kv_room_counts};
 use oxinfer::engine::{Delta, Engine, EngineOptions, EnginePool, Message};
@@ -149,6 +151,7 @@ fn sessions_share_the_memory_a_card_has_for_kv_copies() {
                         std::thread::sleep(Duration::from_millis(2));
                     }
                     let mut g = pool.acquire(&first(i), every, &mut patient()).unwrap();
+                    let _pair = kv_room::pair(pool, i);
                     let mut n = 0;
                     let a = g
                         .chat(&first(i), &mut |_: &Delta| {
