@@ -361,7 +361,13 @@ impl Pipeline {
         let mut pre: Prefix = tr.prefill(&pos.hidden, &pos.slots, &cond_tokens, &cond_shapes, target)?;
         self.check_cancel()?;
         let mut pre_neg = match &neg {
-            Some(n) => Some(tr.prefill(&n.hidden, &n.slots, &cond_tokens, &cond_shapes, target)?),
+            Some(n) => Some(tr.alternative(
+                &mut pre,
+                (&pos.hidden, &pos.slots),
+                (&n.hidden, &n.slots),
+                &cond_tokens,
+                &cond_shapes,
+            )?),
             None => None,
         };
         drop((pos, neg, cond_tokens, cond_rgb));
@@ -382,7 +388,7 @@ impl Pipeline {
                 let mut v = tr.step(&mut pre, &x, s);
                 tm.transformer_calls += 1;
                 if let Some(pn) = &mut pre_neg {
-                    let vn = tr.step(pn, &x, s);
+                    let vn = tr.alternate_step(&mut pre, pn, &x, s);
                     tm.transformer_calls += 1;
                     guide(&mut v, &vn, z, p.true_cfg, false);
                 }

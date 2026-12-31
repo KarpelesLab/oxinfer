@@ -189,6 +189,41 @@ pub struct Prefix {
     rope: CosSin,
 }
 
+/// The other branch of classifier-free guidance. With matching condition
+/// images the alternate holds only the text after the last image. Both
+/// branches use the positive prefix's large, contiguous attention buffers.
+pub(super) enum Alternative {
+    Independent(Prefix),
+    Shared { start: usize, tail: Prefix },
+}
+
+// Exchange only the small text rows, dropping any denoising scratch. Reserve
+// exactly what is needed so a few new rows don't double a multi-GiB cache.
+fn exchange(x: &mut Vec<f32>, start: usize, end: usize, tail: &mut Vec<f32>) {
+    let n = tail.len();
+    let keep = end - start;
+    x.truncate(end);
+    let len = n.max(keep);
+    x.reserve_exact(len - keep);
+    x.resize(start + len, 0.0);
+    tail.resize(len, 0.0);
+    x[start..].swap_with_slice(tail);
+    x.truncate(start + n);
+    tail.truncate(keep);
+}
+
+impl Prefix {
+    fn swap_tail(&mut self, start: usize, tail: &mut Self, d: usize) {
+        for ((k, v), (ak, av)) in self.kv.iter_mut().zip(&mut tail.kv) {
+            exchange(k, start * d, self.n * d, ak);
+            exchange(v, start * d, self.n * d, av);
+        }
+        std::mem::swap(&mut self.n, &mut tail.n);
+        std::mem::swap(&mut self.rope, &mut tail.rope);
+        std::mem::swap(&mut self.segs, &mut tail.segs);
+    }
+}
+
 pub struct Transformer21<'a> {
     pub cfg: Config21,
     img_in: Dense<'a>,
@@ -472,6 +507,17 @@ impl<'a> Transformer21<'a> {
         gated_add(x, &y, d, &[&m[3 * d..4 * d]], |_| 0);
     }
 
+    fn project_text(&self, hidden: &[f32]) -> Vec<f32> {
+        let ctx = self.cfg.context_in_dim;
+        let nt = hidden.len() / ctx;
+        let mut hn = vec![0f32; nt * ctx];
+        rmsnorm_f32w_rows(hidden, ctx, &self.txt_norm, 1e-6, &mut hn);
+        let mut mid = self.txt_in.forward(&hn, nt);
+        drop(hn);
+        for_chunks(&mut mid, 4096, true, |_, r| r.iter_mut().for_each(|v| *v = gelu_tanh_exact(*v)));
+        self.txt_out.forward(&mid, nt)
+    }
+
     /// Runs the tokens before the target (modulated as at timestep 0): `hidden` holds the text
     /// encoder's hidden states (`[slots.len(), context_in_dim]`, the last layer's output before
     /// its final norm), `slots` marks the image placeholders among them, `cond` the latent
@@ -491,13 +537,7 @@ impl<'a> Transformer21<'a> {
             bail!("condition latents do not match their grids");
         }
         // Text rows, with the condition images' latent tokens at their placeholders.
-        let mut hn = vec![0f32; nt * ctx];
-        rmsnorm_f32w_rows(hidden, ctx, &self.txt_norm, 1e-6, &mut hn);
-        let mut mid = self.txt_in.forward(&hn, nt);
-        drop(hn);
-        for_chunks(&mut mid, 4096, true, |_, r| r.iter_mut().for_each(|v| *v = gelu_tanh_exact(*v)));
-        let te = self.txt_out.forward(&mid, nt);
-        drop(mid);
+        let te = self.project_text(hidden);
         let ce = self.img_in.forward(cond, cond.len() / cfg.in_channels);
         let mut x = Vec::with_capacity(n * d);
         let (mut ti, mut ci) = (0usize, 0usize);
@@ -552,6 +592,92 @@ impl<'a> Transformer21<'a> {
         })
     }
 
+    /// The reference has already been encoded once. Its latents replace
+    /// placeholder rows and all preceding text sees only earlier tokens.
+    /// When the text and placeholder positions through the last image
+    /// match, every block's keys and values match up to that point too.
+    pub(super) fn alternative(
+        &self,
+        pre: &mut Prefix,
+        positive: (&[f32], &[bool]),
+        negative: (&[f32], &[bool]),
+        cond: &[f32],
+        shapes: &[ImageShape],
+    ) -> Result<Alternative> {
+        let (hidden, slots) = negative;
+        let ctx = self.cfg.context_in_dim;
+        let cut = slots.iter().rposition(|s| *s).map_or(0, |i| i + 1);
+        // A short suffix can change the device matmul tile and its
+        // rounding. The independent pass is faster there as well.
+        if crate::gpu::active().is_some()
+            || cut == 0
+            || cut == slots.len()
+            || hidden.len() != slots.len() * ctx
+            || positive.1.get(..cut) != Some(&slots[..cut])
+            || positive.1[cut..].contains(&true)
+            || slots[..cut]
+                .iter()
+                .enumerate()
+                .any(|(i, image)| !image && positive.0[i * ctx..(i + 1) * ctx] != hidden[i * ctx..(i + 1) * ctx])
+        {
+            return self.prefill(hidden, slots, cond, shapes, pre.target).map(Alternative::Independent);
+        }
+        let segs = segments(slots, shapes)?;
+        let nt = slots.len() - cut;
+        let start: usize = segs[..segs.len() - 1].iter().map(Seg::tokens).sum();
+        let n = start + nt;
+        let pos = positions(&segs, pre.target);
+        // Keep the row count on the same side of the quantized prefill
+        // threshold as the original sequence. The decode kernels round
+        // activations to int8, which changes classifier-free guidance.
+        let rows = nt.max(16.min(n));
+        let rope = self.rope(&pos[n - rows..n]);
+        let d = self.cfg.inner();
+        let (nh, hd) = (self.cfg.num_attention_heads, self.cfg.attention_head_dim);
+        let mut x = vec![0.0; (rows - nt) * d];
+        x.extend_from_slice(&self.project_text(hidden)[cut * d..]);
+        let offset = (rows - nt) * d;
+        let (_, m) = self.modulate(0.0);
+        let zero = vec![0f32; d];
+        let mut kv = Vec::with_capacity(self.blocks.len());
+        for (b, (pk, pv)) in self.blocks.iter().zip(&mut pre.kv) {
+            let xm = norm_modulate(&x, d, &[(&zero, &m[..d])], |_| 0);
+            let [q, mut k, mut v] = self.qkv(b, &xm, rows, &rope);
+            k.drain(..offset);
+            v.drain(..offset);
+            exchange(pk, start * d, pre.n * d, &mut k);
+            exchange(pv, start * d, pre.n * d, &mut v);
+            let mut att = vec![0.0; offset];
+            att.extend(attend_causal(&q[offset..], pk, pv, nt, start, nh, hd));
+            exchange(pk, start * d, n * d, &mut k);
+            exchange(pv, start * d, n * d, &mut v);
+            self.finish(b, &mut x, &att, rows, &m);
+            kv.push((k, v));
+        }
+        Ok(Alternative::Shared {
+            start,
+            tail: Prefix {
+                n,
+                segs,
+                kv,
+                target: pre.target,
+                rope: self.rope(&pos[n..]),
+            },
+        })
+    }
+
+    pub(super) fn alternate_step(&self, pre: &mut Prefix, alt: &mut Alternative, x: &[f32], sigma: f32) -> Vec<f32> {
+        match alt {
+            Alternative::Independent(other) => self.step(other, x, sigma),
+            Alternative::Shared { start, tail } => {
+                pre.swap_tail(*start, tail, self.cfg.inner());
+                let y = self.step(pre, x, sigma);
+                pre.swap_tail(*start, tail, self.cfg.inner());
+                y
+            }
+        }
+    }
+
     /// One denoising pass: the velocity of the target's latent tokens `x` (`[tokens,
     /// in_channels]`) at noise level `sigma`, against the prefix `pre` (whose buffers it uses as
     /// scratch space).
@@ -570,8 +696,10 @@ impl<'a> Transformer21<'a> {
             let [q, k, v] = self.qkv(b, &xm, n, &pre.rope);
             drop(xm);
             pk.truncate(p * d);
+            pk.reserve_exact(k.len());
             pk.extend_from_slice(&k);
             pv.truncate(p * d);
+            pv.reserve_exact(v.len());
             pv.extend_from_slice(&v);
             drop((k, v));
             let att = attend(&q, pk, pv, n, p + n, nh, hd);
@@ -592,6 +720,92 @@ mod tests {
 
     fn img(rows: usize, cols: usize) -> ImageShape {
         ImageShape { frames: 1, rows, cols }
+    }
+
+    #[test]
+    fn shared_edit_prefix_matches_independent_guidance() -> Result<()> {
+        use crate::flux::tiny::Tensors;
+        let mut t = Tensors::new(31);
+        let cfg: Config21 = serde_json::from_value(serde_json::json!({
+            "in_channels":4,"num_layers":2,"num_attention_heads":2,
+            "attention_head_dim":16,"axes_dims_rope":[4,6,6],"context_in_dim":24
+        }))?;
+        let d = cfg.inner();
+        let mut linear = |p: &str, o: usize, i: usize| t.add(&format!("{p}.weight"), &[o, i], 2.0 / (i as f32).sqrt(), 0.0);
+        linear("img_in", d, 4);
+        linear("txt_in.in_layer", d, 24);
+        linear("txt_in.out_layer", d, d);
+        linear("time_text_embed.timestep_embedder.linear_1", d, 256);
+        linear("time_text_embed.timestep_embedder.linear_2", d, d);
+        linear("modulation.1", 4 * d, d);
+        linear("norm_out.linear", d, d);
+        linear("proj_out", 4, d);
+        for l in 0..2 {
+            let b = format!("transformer_blocks.{l}");
+            for q in ["to_q", "to_k", "to_v", "to_out.0"] {
+                linear(&format!("{b}.attn.{q}"), d, d);
+            }
+            for name in ["proj", "gate_layer"] {
+                linear(&format!("{b}.img_mlp.{name}"), d * 3, d);
+            }
+            linear(&format!("{b}.img_mlp.out"), d, d * 3);
+        }
+        t.add("txt_in.text_norm.weight", &[24], 0.1, 0.0);
+        for l in 0..2 {
+            for name in ["norm_q", "norm_k"] {
+                t.add(&format!("transformer_blocks.{l}.attn.{name}.weight"), &[16], 0.2, 1.0);
+            }
+        }
+        let dir = crate::testdir::path("qi-21-guided-prefix");
+        std::fs::create_dir_all(&dir)?;
+        t.write(&dir.join("diffusion_pytorch_model.safetensors"))?;
+        let files = crate::safetensors::ModelFiles::open(&dir, true)?;
+        let ld = Loader {
+            files: &files,
+            quant: crate::model::Quant::Bf16,
+            lora: None,
+            prefix: String::new(),
+        };
+        crate::gpu::on_cpu(|| -> Result<()> {
+            let tr = Transformer21::load(cfg, &ld)?;
+            let pos = [false, true, true, false, true, false, false, false];
+            let shapes = [img(2, 4), img(2, 2)];
+            let target = img(2, 4);
+            let data = |n| (0..n).map(|i| ((i * 17 + 9) % 59) as f32 / 29.0 - 1.0).collect::<Vec<_>>();
+            let hidden = data(pos.len() * 24);
+            let cond = data(12 * 4);
+            for (len, shared) in [(1, true), (3, true), (6, true), (2, false)] {
+                let mut neg = pos[..5].to_vec();
+                neg.resize(neg.len() + len, false);
+                let mut alt = data(neg.len() * 24);
+                // Placeholder rows are unused. A different text row between
+                // the two references, however, requires independent prefill.
+                alt[24] += 0.5;
+                alt[5 * 24..].iter_mut().for_each(|v| *v = -*v);
+                if !shared {
+                    alt[3 * 24] += 0.1;
+                }
+                let mut base = tr.prefill(&hidden, &pos, &cond, &shapes, target)?;
+                let mut standalone = tr.prefill(&alt, &neg, &cond, &shapes, target)?;
+                let mut pre = tr.prefill(&hidden, &pos, &cond, &shapes, target)?;
+                let mut other = tr.alternative(&mut pre, (&hidden, &pos), (&alt, &neg), &cond, &shapes)?;
+                assert_eq!(matches!(other, Alternative::Shared { .. }), shared);
+                if let Alternative::Shared { start, tail } = &other {
+                    assert_eq!(*start, 14);
+                    assert!(tail.kv.iter().all(|(k, v)| k.len() == len * d && v.len() == len * d));
+                }
+                for sigma in [1.0, 0.3, 0.8] {
+                    let x = data(8 * 4);
+                    let y = tr.step(&mut pre, &x, sigma);
+                    let z = tr.alternate_step(&mut pre, &mut other, &x, sigma);
+                    assert_eq!(y, tr.step(&mut base, &x, sigma));
+                    let want = tr.step(&mut standalone, &x, sigma);
+                    let max = z.iter().zip(want).map(|(u, v)| (u - v).abs()).fold(0.0f32, f32::max);
+                    assert!(max < 1e-5, "len={len}, diff={max}");
+                }
+            }
+            Ok(())
+        })
     }
 
     /// The layout of `QwenImage21Rope` / `build_token_metadata` (diffusers 0.44.0.dev0).

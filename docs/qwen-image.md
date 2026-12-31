@@ -382,7 +382,8 @@ half alpha; an opaque picture still has stray pixels a few levels under 255; ask
 for transparency as the model card does, "This is an RGBA image with transparency. ... The image has
 alpha channel and the background is transparent.") and RGB otherwise; the library returns the
 RGB channels as they are (whatever colour the model put under a transparent region) and keeps
-the alpha in `Pipeline::alpha`; the C API and the server return those RGB channels.
+the alpha in `Pipeline::alpha`. The C API returns RGB. The server supports
+`background` values `auto`, `transparent` and `opaque` for 2.1 PNGs.
 
 | Flag | Meaning with Qwen-Image-2.1 |
 |---|---|
@@ -423,6 +424,13 @@ MCP tools. The default 35 steps and CFG 5 follow the author's standard sampling
 recommendation. oxinfer uses its Qwen-Image-2.1 Euler scheduler. The optional
 4-step and 8-step adapters are separate downloads. The Omni LoRA is already
 merged into the transformer.
+
+For a guided edit on the CPU, the two guidance passes share the keys and
+values of the input images and the text preceding them when their hidden
+states match. Only the text after the last reference needs a second pass.
+On a 128×128 Omni Q4_K_M edit with three steps, this saved 868 MiB of
+peak process memory and produced identical latents and PNG bytes. The
+accelerator path keeps the two independent passes to preserve rounding.
 
 ### Reference comparisons
 
