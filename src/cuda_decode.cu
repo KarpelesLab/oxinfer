@@ -598,8 +598,8 @@ extern "C" __global__ void dcopy_rows(const float* src, unsigned int ss, float* 
 // rows at r2off of the same matrix, tab2 == tab); sum: y (+)= sum_s weight_s * (down_e act[s]).
 template <int F>
 __device__ __forceinline__ void dmvx_pair(const DW* tab, const DW* tab2, const float* x, float* act, unsigned int inter,
-                                          unsigned int h, unsigned int r2off, unsigned int gelu, const float* sel) {
-    unsigned int lane = threadIdx.x & 31, row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), s = blockIdx.y;
+                                          unsigned int h, unsigned int r2off, unsigned int gelu, const float* sel, unsigned int bx) {
+    unsigned int lane = threadIdx.x & 31, row = bx * (blockDim.x >> 5) + (threadIdx.x >> 5), s = blockIdx.y;
     if (row >= inter) return;
     unsigned int e = __float_as_uint(sel[s]);
     float a = warp_sum(rowdot<F>(tab[e], row, x, h, lane));
@@ -615,12 +615,13 @@ __device__ __forceinline__ void dmvx_pair(const DW* tab, const DW* tab2, const f
         act[(size_t)s * inter + row] = gelu == 3 ? r * r : (gelu ? dgelu(a) : a / (1.0f + expf(-a))) * b;
     }
 }
-template <int F>
+template <int F, int UNROLL = 1>
 __device__ __forceinline__ void dmvx_sum(const DW* tab, const float* act, float* y, unsigned int h, unsigned int inter, unsigned int k,
-                                         unsigned int add, const float* sel) {
-    unsigned int lane = threadIdx.x & 31, row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+                                         unsigned int add, const float* sel, unsigned int bx) {
+    unsigned int lane = threadIdx.x & 31, row = bx * (blockDim.x >> 5) + (threadIdx.x >> 5);
     if (row >= h) return;
     float acc = 0.f;
+#pragma unroll UNROLL
     for (unsigned int s = 0; s < k; s++) {
         unsigned int e = __float_as_uint(sel[s]);
         acc += sel[k + s] * rowdot<F>(tab[e], row, act + (size_t)s * inter, inter, lane);
@@ -631,10 +632,28 @@ __device__ __forceinline__ void dmvx_sum(const DW* tab, const float* act, float*
 #define DMVX(NAME, F) \
 extern "C" __global__ void NAME##_pair(const DW* tab, const DW* tab2, const float* x, float* act, unsigned int inter, unsigned int h, \
                                        unsigned int r2off, unsigned int gelu, const float* sel) { \
-    dmvx_pair<F>(tab, tab2, x, act, inter, h, r2off, gelu, sel); } \
+    dmvx_pair<F>(tab, tab2, x, act, inter, h, r2off, gelu, sel, blockIdx.x); } \
 extern "C" __global__ void NAME##_sum(const DW* tab, const float* act, float* y, unsigned int h, unsigned int inter, unsigned int k, \
-                                      unsigned int add, const float* sel) { dmvx_sum<F>(tab, act, y, h, inter, k, add, sel); }
+                                      unsigned int add, const float* sel) { dmvx_sum<F>(tab, act, y, h, inter, k, add, sel, blockIdx.x); }
 DMVX(dmvx_bf, 0) DMVX(dmvx_q8, 1) DMVX(dmvx_q4, 2) DMVX(dmvx_q4a, 3)
+
+// On GB10 keep one strip of an expert's weights in L2 while all tokens
+// visit it. Each block still computes four rows for a single token.
+extern "C" __global__ void dmvxt_bf_pair(const DW* tab, const DW* tab2, const float* x, float* act, unsigned int inter, unsigned int h,
+                                        unsigned int r2off, unsigned int gelu, const float* sel, unsigned int xs, unsigned int as,
+                                        unsigned int ss) {
+    size_t t = blockIdx.x / 4;
+    unsigned int bx = blockIdx.z * 4 + blockIdx.x % 4;
+    dmvx_pair<0>(tab, tab2, x + t * xs, act + t * as, inter, h, r2off, gelu, sel + t * ss, bx);
+}
+extern "C" __global__ void dmvxt_bf_sum(const DW* tab, const float* act, float* y, unsigned int h, unsigned int inter,
+                                       unsigned int k, unsigned int add, const float* sel, unsigned int as, unsigned int ys,
+                                       unsigned int ss) {
+    size_t t = blockIdx.y;
+    unsigned int bx = blockIdx.z * gridDim.x + blockIdx.x;
+    // Overlap reads of the next slots while preserving the lane's slot order.
+    dmvx_sum<0, 4>(tab, act + t * as, y + t * ys, h, inter, k, add, sel + t * ss, bx);
+}
 
 // ---- Top k of n router logits (ties to the lower index), softmax over the chosen, times
 // scale[id] if `has_scale` is 1: ids (uint bits) then weights into `sel`. One block, a thread per

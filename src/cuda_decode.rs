@@ -628,6 +628,81 @@ fn expert_down<const SLOTS: usize>(kinds: [crate::ggml::GgmlType; 2]) {
     }
 }
 
+/// Interleave sessions with overlapping but different expert sets.
+/// Exercise the two alignments of native BF16 copies, padded token
+/// strides and both ways of updating the output.
+#[test]
+fn gb10_bf16_expert_strips_match_steps() {
+    let Some(be) = super::tests::backend() else { return };
+    if !be.integrated || be.sm != (12, 1) {
+        return;
+    }
+    let (h, inter, rows) = (2048u32, 512u32, 9u32);
+    let (xs, as_, ys, ss) = (h + 3, 16 * inter + 5, h + 7, 35u32);
+    let (pair, sum) = (be.func("dmvx_bf_pair").unwrap(), be.func("dmvx_bf_sum").unwrap());
+    let (pt, st) = (be.func("dmvxt_bf_pair").unwrap(), be.func("dmvxt_bf_sum").unwrap());
+    let mut seed = 71u64;
+    let mut rnd = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (seed >> 40) as f32 * (1.0 / 16777216.0) - 0.5
+    };
+    let data: Vec<_> = (0..2 * h * inter + 4)
+        .map(|_| half::bf16::from_f32(rnd() * 0.1).to_bits())
+        .collect();
+    let q = be.upload_bytes(data.as_ptr().cast(), data.len() * 2).unwrap();
+    let table = [q, q + 8].map(|q| Dw { q, ..Dw::default() });
+    let tab = be.upload_bytes(table.as_ptr().cast(), std::mem::size_of_val(&table)).unwrap();
+    let input: Vec<_> = (0..rows * xs).map(|_| rnd()).collect();
+    let upload = |v: &[f32]| be.upload_bytes(v.as_ptr().cast(), std::mem::size_of_val(v)).unwrap();
+    let init_a = vec![42f32; (rows * as_) as usize];
+    let init_y = vec![0.137f32; (rows * ys) as usize];
+    let (x, a, y) = (upload(&input), upload(&init_a), upload(&init_y));
+    for k in [8u32, 16] {
+        let mut sel = vec![0f32; (rows * ss) as usize];
+        for t in 0..rows {
+            for j in 0..k {
+                sel[(t * ss + j) as usize] = f32::from_bits((t + j + j / 3) % 2);
+                sel[(t * ss + k + j) as usize] = rnd();
+            }
+        }
+        let s = upload(&sel);
+        for (n, add, gelu) in [(1u32, 0u32, 0u32), (8, 1, 1), (rows, 1, 0)] {
+            let run = |tiled| {
+                assert!(be.htod(a, &init_a) && be.htod(y, &init_y));
+                if tiled {
+                    assert!(be.launch3(
+                        pt,
+                        (4 * n, k, inter / 16),
+                        128,
+                        &mut args![tab, tab, x, a, inter, h, inter, gelu, s, xs, as_, ss],
+                    ));
+                    assert!(be.launch3(st, (16, n, h / 64), 128, &mut args![tab, a, y, h, inter, k, add, s, as_, ys, ss]));
+                } else {
+                    for t in 0..n {
+                        let at = |p: u64, stride: u32| p + (t * stride * 4) as u64;
+                        let (xt, act, yt, sel) = (at(x, xs), at(a, as_), at(y, ys), at(s, ss));
+                        assert!(be.launch(pair, (inter / 4, k), 128, &mut args![tab, tab, xt, act, inter, h, inter, gelu, sel]));
+                        assert!(be.launch(sum, (h / 4, 1), 128, &mut args![tab, act, yt, h, inter, k, add, sel]));
+                    }
+                }
+                let (mut av, mut yv) = (init_a.clone(), init_y.clone());
+                assert!(be.dtoh(&mut av, a) && be.dtoh(&mut yv, y));
+                av.extend(yv);
+                av
+            };
+            let reference = run(false);
+            assert!(
+                reference.iter().zip(run(true)).all(|(x, y)| x.to_bits() == y.to_bits()),
+                "{k} slots, {n} tokens"
+            );
+        }
+        super::mem_free(&be.cu, s);
+    }
+    for addr in [q, tab, x, a, y] {
+        super::mem_free(&be.cu, addr);
+    }
+}
+
 /// A grid interleaving 16 output rows at a time across sessions
 /// must keep every token's bits, including the raw projections for LoRA.
 #[test]
@@ -1244,6 +1319,8 @@ enum COp {
     Experts {
         pair: F,
         sum: F,
+        /// BF16 gate/up and down over strips of rows shared across tokens on GB10.
+        tiled: Option<(F, F)>,
         tab_g: u64,
         tab_u: u64,
         tab_d: u64,
@@ -6351,6 +6428,17 @@ impl CudaBackend {
                         ops.push(COp::Experts {
                             pair: self.func(&format!("dmvx_{fg}_pair"))?,
                             sum: self.func(&format!("dmvx_{fd}_sum"))?,
+                            tiled: if self.integrated
+                                && self.sm == (12, 1)
+                                && (fg, fd) == ("bf", "bf")
+                                && (ex.h, ex.inter) == (2048, 512)
+                                && matches!(ex.k, 8 | 16)
+                                && lora.is_none()
+                            {
+                                Some((self.func("dmvxt_bf_pair")?, self.func("dmvxt_bf_sum")?))
+                            } else {
+                                None
+                            },
                             tab_g,
                             tab_u,
                             tab_d,
@@ -7572,6 +7660,7 @@ impl CudaPlan<'_> {
             COp::Experts {
                 pair,
                 sum,
+                tiled: _,
                 tab_g,
                 tab_u,
                 tab_d,
@@ -9970,6 +10059,41 @@ impl CudaPlan<'_> {
                         &mut args![w, xa, ya, n_in, n_out, xs, ys, mode],
                     ),
                 };
+            }
+            COp::Experts {
+                tiled: Some((pair, sum)),
+                tab_g,
+                tab_u,
+                tab_d,
+                x,
+                act,
+                y,
+                sel,
+                h,
+                inter,
+                k,
+                r2off,
+                gelu,
+                add,
+                ..
+            } => {
+                let n = t as u32;
+                let st = |p: P| (p.ts / 4) as u32;
+                let (xs, as_, ys, ss) = (st(x), st(act), st(y), st(sel));
+                let (xa, aa, ya, sa) = (x.a, act.a, y.a, sel.a);
+                // Four blocks of gate/up rows or sixteen blocks of down
+                // rows across all tokens before starting the next strip.
+                return be.launch3(
+                    pair,
+                    (4 * n, k, inter / (4 * MV_ROWS)),
+                    32 * MV_ROWS,
+                    &mut args![tab_g, tab_u, xa, aa, inter, h, r2off, gelu, sa, xs, as_, ss],
+                ) && be.launch3(
+                    sum,
+                    (16, n, h / (16 * MV_ROWS)),
+                    32 * MV_ROWS,
+                    &mut args![tab_d, aa, ya, h, inter, k, add, sa, as_, ys, ss],
+                );
             }
             COp::GExperts { gx, ref lora, .. } if t >= gx_min() && !gx.0.is_null() && lora.as_ref().is_none_or(|l| l.gate_up.is_none()) => {
                 if let Some(ok) = self.launch_moe(op, t, None) {

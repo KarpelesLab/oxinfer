@@ -979,3 +979,36 @@ total fell from 3,779 / 3,786 to 3,634 / 3,625 ms, while whole-prompt
 rates varied from 569.2 / 567.9 to 580.3 / 554.5 tokens/s. The 1,535-,
 4,096- and 8,192-token runs matched every saved hidden row, selection
 and logit across builds.
+
+## Native BF16 routed experts
+
+GB10 can reuse BF16 expert weights in L2 across sessions. For 2,048
+inputs, 512 intermediate values and 8 or 16 selected experts, the gate
+and up projections visit 16 outputs at a time across sessions. The down
+projection visits 64 and unrolls four slots at a time. Each lane still
+adds its weighted products in slot order before the warp reduction.
+Expert LoRA updates keep the separate launches.
+
+MiniCPM5-15B-A2.5B in BF16 ran 64 timed steps after 137-token corpus
+prompts. Both builds warmed up first. Each cell gives aggregate tokens/s
+in two rounds run in opposite orders.
+
+| Sessions | Separate launches | Tiled experts |
+|---:|---:|---:|
+| 1 | 42.1 / 43.4 | 44.0 / 43.9 |
+| 2 | 55.3 / 55.5 | 61.5 / 61.4 |
+| 3 | 60.6 / 61.4 | 74.8 / 74.7 |
+| 4 | 63.9 / 65.0 | 85.2 / 85.2 |
+| 6 | 68.1 / 69.2 | 103.0 / 103.1 |
+| 8 | 69.7 / 71.7 | 119.9 / 119.9 |
+
+All 900 batched positions matched the solo logits exactly. The same
+7,102 hidden rows, seven chunk-end logits, 12 forced steps and three
+48-step greedy traces matched the previous build. The CUDA test checks
+both slot counts, padded strides, 8- and 16-byte weight alignment and
+addition to an existing output.
+
+```sh
+OXINFER_ROWS_CORPUS=tools/bench/corpus.txt target/ci/examples/rows_bench "$MODEL" 64 1,2,3,4,6,8
+ROWS_CHECK=1 OXINFER_ROWS_CORPUS=tools/bench/corpus.txt target/ci/examples/rows_bench "$MODEL" 10 2,3,4,5,6,7,8,9,15,16
+```
