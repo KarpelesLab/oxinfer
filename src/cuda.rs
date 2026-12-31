@@ -4419,6 +4419,53 @@ fn module_name(tag: &str, (ma, mi): (c_int, c_int), threads: Option<usize>) -> S
     }
 }
 
+/// Separate backends own separate CUDA modules. Only a compilation in
+/// progress can be shared, and only for the exact same compiler inputs.
+/// Keeping weak entries drops both source and image with the last caller,
+/// including failed compilations. No lock spans disk I/O or a compiler call.
+struct Compilation {
+    src: Box<str>,
+    unit: Box<str>,
+    name: Box<str>,
+    sm: (c_int, c_int),
+    fast: bool,
+    threads: Option<usize>,
+    image: std::sync::OnceLock<Result<Vec<u8>, String>>,
+    published: std::sync::OnceLock<()>,
+}
+
+impl Compilation {
+    fn join(src: &str, unit: &str, name: &str, sm: (c_int, c_int), fast: bool, threads: Option<usize>) -> std::sync::Arc<Self> {
+        use std::sync::{Arc, Weak};
+        static ACTIVE: Mutex<Vec<Weak<Compilation>>> = Mutex::new(Vec::new());
+        let mut jobs = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.retain(|job| job.strong_count() != 0);
+        for job in jobs.iter().filter_map(Weak::upgrade) {
+            if job.name.as_ref() == name
+                && job.sm == sm
+                && job.fast == fast
+                && job.threads == threads
+                && job.unit.as_ref() == unit
+                && job.src.as_ref() == src
+            {
+                return job;
+            }
+        }
+        let job = Arc::new(Self {
+            src: src.into(),
+            unit: unit.into(),
+            name: name.into(),
+            sm,
+            fast,
+            threads,
+            image: Default::default(),
+            published: Default::default(),
+        });
+        jobs.push(Arc::downgrade(&job));
+        job
+    }
+}
+
 /// The primary context must already be current. Also used during backend construction, before
 /// there is a `CudaBackend` to bind it. `tag` distinguishes compilation options such as fast math.
 fn cached_module_current(cu: &Cu, sm: (c_int, c_int), src: &str, tag: &str, unit: &str, fast: bool) -> Result<*mut c_void> {
@@ -4453,13 +4500,21 @@ fn cached_module_current(cu: &Cu, sm: (c_int, c_int), src: &str, tag: &str, unit
     {
         return Ok(m);
     }
-    let img = nvrtc_image_as(src, unit, sm, fast, threads)?;
-    let module = load(&img)?;
+    let job = Compilation::join(src, unit, &name, sm, fast, threads);
+    let img = job
+        .image
+        .get_or_init(|| nvrtc_image_as(src, unit, sm, fast, threads).map_err(|e| format!("{e:#}")))
+        .as_ref()
+        .map_err(|e| anyhow!("{e}"))?;
+    let module = load(img)?;
     if let Some(d) = &dir {
-        let mut f = (src.len() as u64).to_le_bytes().to_vec();
-        f.extend_from_slice(src.as_bytes());
-        f.extend_from_slice(&img);
-        let _ = write_kernel_cache(d, &name, &f);
+        job.published.get_or_init(|| {
+            let mut f = Vec::with_capacity(8 + src.len() + img.len());
+            f.extend_from_slice(&(src.len() as u64).to_le_bytes());
+            f.extend_from_slice(src.as_bytes());
+            f.extend_from_slice(img);
+            let _ = write_kernel_cache(d, &name, &f);
+        });
     }
     Ok(module)
 }
@@ -4495,6 +4550,45 @@ fn write_kernel_cache(dir: &std::path::Path, name: &str, bytes: &[u8]) -> std::i
 
 #[cfg(test)]
 mod kernel_cache_tests {
+    #[test]
+    fn overlapping_backends_share_only_identical_compilations() {
+        use super::Compilation;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+        let make = || Compilation::join("test", "unit.cu", "probe", (9, 0), true, None);
+        let one = make();
+        for other in [
+            Compilation::join("TEST", "unit.cu", "probe", (9, 0), true, None),
+            Compilation::join("test", "unit.cu", "probe", (8, 0), true, None),
+            Compilation::join("test", "unit.cu", "probe", (9, 0), false, None),
+            Compilation::join("test", "unit.cu", "probe", (9, 0), true, Some(4)),
+            Compilation::join("test", "other.cu", "probe", (9, 0), true, None),
+        ] {
+            assert!(!Arc::ptr_eq(&one, &other));
+        }
+        let start = Barrier::new(8);
+        let calls = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    start.wait();
+                    let job = make();
+                    assert!(Arc::ptr_eq(&one, &job));
+                    let image = job.image.get_or_init(|| {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        Ok(vec![1, 2, 3])
+                    });
+                    assert_eq!(image.as_ref().unwrap(), &[1, 2, 3]);
+                });
+            }
+        });
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let weak = Arc::downgrade(&one);
+        drop(one);
+        assert!(weak.upgrade().is_none());
+        assert!(make().image.get().is_none());
+    }
+
     #[test]
     fn auto_warmup_skips_singletons() {
         let ids = vec![20, 8, 30, 12, 12, 23, 8, 8, 30, 12, 8, 14];
