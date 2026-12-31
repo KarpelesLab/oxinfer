@@ -662,7 +662,7 @@ pub(crate) fn cache_kind(e: &crate::model_cache::Entry) -> Option<&'static str> 
         return None;
     }
     let path = match e.ggufs.first() {
-        Some(g) if !e.path.join("config.json").is_file() => e.path.join(g),
+        Some(g) if !e.path.join("config.json").is_file() && !e.path.join("model_index.json").is_file() => e.path.join(g),
         _ => e.path.clone(),
     };
     Some(detect_path(&path, e.repo.as_deref().unwrap_or(&e.name)).0.as_str())

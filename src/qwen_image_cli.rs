@@ -84,7 +84,7 @@ pub fn run(args: &Args) -> Result<()> {
         "[Qwen-Image {:?}: {} blocks, transformer {} | VAE loaded in {:.2}s]",
         pipe.kind,
         pipe.tcfg.num_layers,
-        match &args.transformer {
+        match &pipe.opts.transformer {
             Some(p) => p.display().to_string(),
             None => args.quant.as_str().to_string(),
         },

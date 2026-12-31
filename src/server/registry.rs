@@ -312,6 +312,7 @@ impl Entry {
                             .or_else(|| crate::voice_isolator::is_repo_id(&spec.source).then_some((Kind::Isolation, None)))
                             .or_else(|| crate::ocria::is_repo_id(&spec.source).then_some((Kind::Ocr, None)))
                             .or_else(|| hunyuan_world::is_world(p).then_some((Kind::Image, Some(ImageKind::HunyuanWorld))))
+                            .or_else(|| (spec.source == crate::qwen_image::omni::REPO).then_some((Kind::Image, Some(ImageKind::QwenImage))))
                     })
                     .and_then(|d| match spec.option("kind").and_then(Kind::parse) {
                         Some(k) if k != d.0 => None,
@@ -885,7 +886,9 @@ impl Registry {
     pub fn downloaded(&self, spec: &ModelSpec) -> bool {
         let cache = self.cache_dir.as_deref();
         local_path(&spec.source, cache).is_some()
-            || (!spec.source.contains(':') && crate::model_cache::folder_of(&spec.source, cache).is_some_and(|f| f.is_dir()))
+            || (spec.source != crate::qwen_image::omni::REPO
+                && !spec.source.contains(':')
+                && crate::model_cache::folder_of(&spec.source, cache).is_some_and(|f| f.is_dir()))
     }
 
     /// For user-key routing, distinguish an unlisted model from a listed
@@ -1537,6 +1540,7 @@ impl Registry {
             // Told apart by its name: the repository has no config.json to probe.
             _ if crate::zonos::is_zonos(Path::new(&e.spec.source)) => (Kind::Speech, None),
             _ if crate::ltx::is_repo(&e.spec.source) => (Kind::Video, None),
+            _ if e.spec.source == crate::qwen_image::omni::REPO => (Kind::Image, Some(ImageKind::QwenImage)),
             _ if hunyuan_world::is_world(Path::new(&e.spec.source)) => (Kind::Image, Some(ImageKind::HunyuanWorld)),
             _ if !Path::new(&e.spec.source).exists() && crate::fish::is_drama(Path::new(&e.spec.source)) => (Kind::Speech, None),
             _ if !Path::new(&e.spec.source).exists() && crate::voice_isolator::is_repo_id(&e.spec.source) => (Kind::Isolation, None),
@@ -1999,10 +2003,16 @@ fn load_image(ik: ImageKind, src: &str, opts: &[(&str, &str)], cache_dir: Option
             }
             ImageModel::HunyuanWorld(hunyuan_world::load(Path::new(src), mode, o)?, mode)
         }
-        ImageKind::QwenImage => ImageModel::QwenImage(crate::qwen_image::Pipeline::load(
-            src,
-            options!(crate::qwen_image::Options::default(), false),
-        )?),
+        ImageKind::QwenImage => {
+            let mut o = options!(crate::qwen_image::Options::default(), false);
+            if let Some(path) = &o.transformer
+                && !path.is_dir()
+            {
+                o.transformer = Some(crate::engine::resolve_file(&path.to_string_lossy(), cache_dir)?);
+            }
+            let dir = crate::engine::resolve_model(src, cache_dir)?;
+            ImageModel::QwenImage(crate::qwen_image::Pipeline::load(&dir.to_string_lossy(), o)?)
+        }
         ImageKind::OmniGen2 => ImageModel::OmniGen2(crate::omnigen2::Pipeline::load(
             src,
             options!(crate::omnigen2::Options::default(), false),
@@ -2382,6 +2392,7 @@ fn local_path(source: &str, cache_dir: Option<&Path>) -> Option<PathBuf> {
                     .is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().ends_with(&want))
             })
         }
+        None if repo == crate::qwen_image::omni::REPO => crate::qwen_image::omni::ready(&dir).then_some(dir),
         None => ["config.json", "model_index.json", "modules.json", "meta.yaml", "params.json"]
             .iter()
             .any(|f| dir.join(f).is_file())
@@ -2534,6 +2545,36 @@ mod tests {
             "{}",
             e.message
         );
+    }
+
+    #[test]
+    fn omni_is_an_image_pipeline_even_when_its_gguf_arrives_first() {
+        use crate::qwen_image::omni;
+        let root = crate::testdir::TestDir::new("omni-cache");
+        let dir = root.join(omni::REPO.replace('/', "--"));
+        let spec = ModelSpec::parse(&format!("art={}", omni::REPO)).unwrap();
+        let model = crate::advisor::lookup(omni::REPO).unwrap();
+        assert!(model.can(crate::advisor::Cap::TextToImage) && model.can(crate::advisor::Cap::ImageEdit));
+        let r = Registry::new(std::slice::from_ref(&spec), None, Some(root.to_path_buf()), false);
+        assert_eq!(r.find("art").unwrap().kind(), Some(Kind::Image));
+        let write = |file: &str| {
+            let path = dir.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, r#"{"_class_name":"QwenImage21Pipeline"}"#).unwrap();
+        };
+        write(omni::TRANSFORMER);
+        assert!(!r.downloaded(&spec));
+        assert!(r.local_path("art").is_none());
+        assert!(!crate::model_cache::entry_at(&dir).unwrap().usable);
+        for f in omni::BASE_FILES {
+            write(f);
+        }
+        assert!(r.downloaded(&spec));
+        assert_eq!(r.local_path("art").as_ref(), Some(&dir));
+        assert_eq!(detect_path(&dir, omni::REPO), (Kind::Image, Some(ImageKind::QwenImage)));
+        let e = crate::model_cache::entry_at(&dir).unwrap();
+        assert_eq!(e.specs(), [omni::REPO]);
+        assert_eq!(crate::server::web::cache_kind(&e), Some("image"));
     }
 
     #[test]

@@ -826,7 +826,7 @@ pub fn plan(spec: &str, cache_dir: Option<&Path>) -> Result<Plan> {
                     // (A file the cache has under another name is linked, not fetched.)
                     let have = match (size, list.get(&name)) {
                         (Some(s), Some((_, Source::Url(_, Some(Check::Sum(sum))))))
-                            if have < s && integrity::same_content(dir, &name, sum, s).is_some() =>
+                            if have < s && reusable_file(repo, dir, &name, sum, s).is_some() =>
                         {
                             s
                         }
@@ -847,6 +847,9 @@ type Planned<'a, T> = dyn Fn(&str, &Path, &Listing, Vec<String>) -> Result<T> + 
 fn with_planned<T>(spec: &str, cache_dir: Option<&Path>, f: &Planned<T>) -> Result<T> {
     if Path::new(spec).exists() {
         bail!("{spec}: a local path, nothing to fetch");
+    }
+    if spec == crate::qwen_image::omni::REPO {
+        return with_omni(&repo_dir(spec, cache_dir), f);
     }
     let file = crate::model_cache::file_spec(spec);
     let (repo, quant) = match (&file, spec.split_once(':')) {
@@ -1360,6 +1363,7 @@ const SMALL_FILES: [&str; 9] = [
 ];
 
 /// Where a repository file comes from.
+#[derive(Clone)]
 enum Source {
     /// A URL, with what the content is checked against, when anything: the sum huggingface.co's
     /// listing gives (the SHA-256 of a file kept in LFS, the git blob id of any other), or for
@@ -1676,7 +1680,52 @@ fn anemll_wanted(name: &str) -> bool {
         || name.contains(".mlpackage/"))
 }
 
+/// Plan and download agree on files reusable without another transfer.
+/// The shared Qwen components can be linked in either direction, only
+/// when their verified SHA-256 and file metadata match the listing.
+fn reusable_file(repo: &str, dir: &Path, name: &str, sum: &integrity::Sum, size: u64) -> Option<PathBuf> {
+    use crate::qwen_image::omni;
+    if let Some(other) = integrity::same_content(dir, name, sum, size) {
+        return Some(dir.join(other));
+    }
+    let sibling = match repo {
+        omni::REPO => omni::BASE,
+        omni::BASE => omni::REPO,
+        _ => return None,
+    };
+    if !matches!(sum, integrity::Sum::Sha256(_)) || !omni::BASE_FILES.contains(&name) {
+        return None;
+    }
+    let base = dir.parent()?.join(sibling.replace('/', "--"));
+    let path = base.join(name);
+    let md = path.symlink_metadata().ok()?;
+    (md.is_file() && md.len() == size && integrity::recorded(&base, name).as_ref() == Some(sum)).then_some(path)
+}
+
+// Keep the file paths from both repositories, so the normal download,
+// offline, verification and repair paths all use the same manifest. File
+// and :QUANT requests still use the unmodified Chatrlabs repository.
+fn with_omni<T>(dir: &Path, f: &Planned<T>) -> Result<T> {
+    use crate::qwen_image::omni::{BASE, BASE_FILES, REPO, TRANSFORMER};
+    with_listing(REPO, dir, &|weights| {
+        let gguf = weights.get(TRANSFORMER).with_context(|| format!("{REPO}: missing {TRANSFORMER}"))?;
+        with_listing(BASE, dir, &|base| {
+            let mut files = vec![TRANSFORMER.to_string()];
+            let mut list = Listing::from([(TRANSFORMER.to_string(), gguf.clone())]);
+            for &name in BASE_FILES {
+                let file = base.get(name).with_context(|| format!("{BASE}: missing {name}"))?;
+                list.insert(name.to_string(), file.clone());
+                files.push(name.to_string());
+            }
+            f(REPO, dir, &list, files)
+        })
+    })
+}
+
 fn fetch_repo(repo: &str, dir: &Path) -> Result<()> {
+    if repo == crate::qwen_image::omni::REPO {
+        return with_omni(dir, &|repo, dir, list, files| fetch_listed(repo, dir, list, &files));
+    }
     with_listing(repo, dir, &|list| {
         let files = repo_files(repo, list, &mut |name| fetch_meta(repo, dir, list, name), Some(dir))?;
         fetch_listed(repo, dir, list, &files)
@@ -2236,14 +2285,15 @@ fn fetch_file(repo: &str, dir: &Path, name: &str, expected: Option<u64>, src: &S
     // build and its compact-table twin the same four parts of experts.) A file system that
     // refuses the link leaves the download.
     if let (Some(s), Some(size), Source::Url(..)) = (sum, expected, src)
-        && let Some(other) = integrity::same_content(dir, name, &s, size)
+        && let Some(other) = reusable_file(repo, dir, name, &s, size)
     {
         let _ = std::fs::remove_file(&path);
-        if std::fs::hard_link(dir.join(&other), &path).is_ok() {
+        if std::fs::hard_link(&other, &path).is_ok() {
             let _ = std::fs::remove_file(part_file(&path));
             let _ = integrity::record(dir, name, &s);
             eprintln!(
-                "[{repo}/{name}: the content of {other} ({}, the same {}), linked to it]",
+                "[{repo}/{name}: the content of {} ({}, the same {}), linked to it]",
+                other.display(),
                 human_gb(size),
                 s.kind()
             );

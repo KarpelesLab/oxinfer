@@ -401,6 +401,31 @@ single files (the 265-tensor layout), int8 / NVFP4 / MLX / bitsandbytes checkpoi
 prompt's keys and values stay in memory for the run (float32, 32 blocks): 1 MB per text token,
 4.3 GB per 1024x1024 input image.
 
+### Chatrlabs Omni v0.2
+
+The [Chatrlabs release](https://huggingface.co/chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized/tree/main/omni_v0.2)
+contains several alternative transformers. Use the repository ID for the merged
+Omni v0.2 Q4_K_M transformer. The normal download includes the Qwen-Image-2.1
+text encoder, processor, scheduler, transformer configuration and RGBA VAE.
+The complete pipeline takes 23.38 GB on disk, including the 4.47 GB GGUF.
+The downloader can hard-link identical, verified weights already in the base
+model's cache folder. A standalone GGUF is insufficient for generation.
+
+```sh
+model=chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized
+oxinfer --model "$model" --mmap --size 768x768 -p "A red lighthouse in watercolor" -o lighthouse.png
+oxinfer --model "$model" --mmap --init-image lighthouse.png -p "Paint the lighthouse gold" -o gold.png
+oxinfer serve --model "omni=$model,mmap=1"
+```
+
+Use `omni` for `/v1/images/generations`, `/v1/images/edits` or the corresponding
+MCP tools. The default 35 steps and CFG 5 follow the author's standard sampling
+recommendation. oxinfer uses its Qwen-Image-2.1 Euler scheduler. The optional
+4-step and 8-step adapters are separate downloads. The Omni LoRA is already
+merged into the transformer.
+
+### Reference comparisons
+
 **Agreement** with diffusers 0.44.0.dev0 (from source; the released 0.43 ships the same pipeline)
 and transformers 5.23, `tools/qwen_image_tiny.py ref21`: the same prompt and initial noise, the
 reference in float32. On real weights, Qwen-Image-2.1-Turbo with abenzerps' Q4_K_M GGUF

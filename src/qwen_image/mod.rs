@@ -38,6 +38,7 @@
 
 pub mod caption;
 pub mod controlnet;
+pub mod omni;
 pub mod sched;
 #[doc(hidden)]
 pub mod tiny;
@@ -584,8 +585,14 @@ impl Pipeline {
     /// configs and the VAE now, the text encoder and transformer on first use.
     pub fn load(path_or_repo: &str, opts: Options) -> Result<Self> {
         let dir = crate::engine::resolve_model(path_or_repo, None)?;
+        let mut opts = opts;
         crate::gpu::ensure(opts.device)?;
         let kind = kind_of(&dir).with_context(|| format!("{}: not a Qwen-Image diffusers pipeline", dir.display()))?;
+        // The Omni release ships a merged GGUF. A caller-supplied
+        // transformer still wins, as for an ordinary diffusers folder.
+        if kind == Kind::V21 && opts.transformer.is_none() && crate::fsx::exists(&dir.join(omni::TRANSFORMER)) {
+            opts.transformer = Some(dir.join(omni::TRANSFORMER));
+        }
         let tdir = dir.join("transformer");
         let cfg21 = match kind {
             Kind::V21 => Some(transformer21::Config21::load(&tdir)?),

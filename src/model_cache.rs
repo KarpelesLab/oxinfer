@@ -48,6 +48,10 @@ impl Entry {
     /// be told), the folder's path for the others; for the Demucs checkpoints' folder, the names
     /// of the models whose files are all there (`htdemucs`, ...).
     pub fn specs(&self) -> Vec<String> {
+        if self.repo.as_deref() == Some(crate::qwen_image::omni::REPO) {
+            // This GGUF alone is a component, never an independent model.
+            return self.usable.then(|| crate::qwen_image::omni::REPO.to_string()).into_iter().collect();
+        }
         if self.name == crate::demucs::CACHE_FOLDER {
             return crate::demucs::cached_models(&self.path);
         }
@@ -221,9 +225,11 @@ pub fn entry_at(path: &Path) -> Result<Entry> {
         .filter(|(o, n)| !o.is_empty() && !n.is_empty() && !n.contains("--"))
         .map(|(o, n)| format!("{o}/{n}"));
     Ok(Entry {
-        usable: has_config(path)
-            || !acc.3.is_empty()
-            || (name == crate::demucs::CACHE_FOLDER && !crate::demucs::cached_models(path).is_empty()),
+        usable: if repo.as_deref() == Some(crate::qwen_image::omni::REPO) {
+            crate::qwen_image::omni::ready(path)
+        } else {
+            has_config(path) || !acc.3.is_empty() || (name == crate::demucs::CACHE_FOLDER && !crate::demucs::cached_models(path).is_empty())
+        },
         repo,
         path: path.to_path_buf(),
         bytes: acc.0,

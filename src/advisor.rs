@@ -1358,6 +1358,9 @@ pub const CATALOG: &[Model] = &[
     )
     .note("ControlNet: InstantX/Qwen-Image-ControlNet-Union"),
     Model::new("Qwen/Qwen-Image-Edit-2511", Kind::Image, 28.3, 57.9, &[ImageEdit, Inpainting]).note("one or more input images"),
+    Model::new(crate::qwen_image::omni::REPO, Kind::Image, 16.2, 23.4, &[TextToImage, ImageEdit])
+        .fixed(Format::GgufQ4K, "Omni v0.2 Q4_K_M transformer")
+        .note("Merged Omni v0.2. Includes the Qwen-Image-2.1 text encoder and RGBA VAE. 35 steps, CFG 5."),
     Model::new("Qwen/Qwen-Image-2.1-Turbo", Kind::Image, 16.2, 32.4, &[TextToImage, ImageEdit])
         .note("8 steps; GGUF transformers: abenzerps/Qwen-Image-2.1-Turbo-Quantized"),
     Model::new("Qwen/Qwen-Image-2.1", Kind::Image, 16.2, 33.1, &[TextToImage, ImageEdit]).note("40 steps; RGBA output"),
@@ -2248,7 +2251,12 @@ fn cache_folder(repo: &str) -> String {
 
 impl Row {
     fn new(m: &'static Model, hw: &Hardware) -> Row {
-        let on_disk = hw.cache_dir.join(cache_folder(m.repo)).is_dir();
+        let dir = hw.cache_dir.join(cache_folder(m.repo));
+        let on_disk = if m.repo == crate::qwen_image::omni::REPO {
+            crate::qwen_image::omni::ready(&dir)
+        } else {
+            dir.is_dir()
+        };
         let disk_short_gb = match hw.disk_free_gb {
             Some(free) if !on_disk && m.download_gb > free => Some(m.download_gb - free),
             _ => None,

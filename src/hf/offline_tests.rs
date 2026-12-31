@@ -942,3 +942,74 @@ fn qwen_image_service_name_never_substitutes_a_different_model() {
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn omni_pipeline_uses_one_gguf_and_shared_qwen_components() {
+    use crate::qwen_image::omni::{self, BASE, BASE_FILES, REPO, TRANSFORMER};
+    let shared = "text_encoder/model-00001-of-00004.safetensors";
+    let (hub, hits) = serve(move |head, stream| {
+        let path = path_of(head);
+        if path.starts_with("/api/models/") {
+            let files: Vec<_> = if path.contains(REPO) {
+                vec![TRANSFORMER, "original-Q4_K_M.gguf", "omni_v0.2/unused-Q8_0.gguf"]
+            } else {
+                assert!(path.contains(BASE), "{path}");
+                BASE_FILES
+                    .iter()
+                    .copied()
+                    .chain(["transformer/diffusion_pytorch_model.safetensors"])
+                    .collect()
+            };
+            let files: Vec<_> = files.into_iter().map(|name| {
+                serde_json::json!({"rfilename":name,"size":name.len(),"lfs":{"size":name.len(),"sha256":sha256_hex(name.as_bytes())}})
+            }).collect();
+            reply(stream, "200 OK", "", serde_json::json!({"siblings":files}).to_string().as_bytes());
+        } else {
+            let (repo, name) = path.trim_start_matches('/').split_once("/resolve/main/").unwrap();
+            assert!(
+                (repo == BASE && BASE_FILES.contains(&name)) || (repo == REPO && name == TRANSFORMER),
+                "{path}"
+            );
+            reply(stream, "200 OK", "", name.as_bytes());
+        }
+    });
+    let (root, dir) = cache("omni", REPO);
+    net::with_cfg(cfg_of(hub), || {
+        let plan_before = plan(REPO, Some(&root)).unwrap();
+        assert_eq!(plan_before.files.len(), BASE_FILES.len() + 1);
+        assert_eq!(plan_before.total(), plan_before.missing());
+        let existing = resolve_file(&format!("{BASE}/{shared}"), Some(&root)).unwrap();
+        assert_eq!(
+            plan(REPO, Some(&root)).unwrap().missing() + shared.len() as u64,
+            plan_before.total()
+        );
+        assert_eq!(resolve(REPO, Some(&root)).unwrap(), dir);
+        assert!(omni::ready(&dir));
+        assert_eq!(plan(REPO, Some(&root)).unwrap().missing(), 0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(existing.metadata().unwrap().ino(), dir.join(shared).metadata().unwrap().ino());
+        }
+        assert_eq!(std::fs::read(existing).unwrap(), shared.as_bytes());
+        let report = verify(REPO, Some(&root), false).unwrap();
+        assert_eq!(report.count(Checked::Recorded), BASE_FILES.len() + 1);
+        // Refetch only the changed component from its proper origin.
+        std::fs::write(dir.join(TRANSFORMER), b"truncated").unwrap();
+        assert_eq!(verify(REPO, Some(&root), true).unwrap().count(Checked::Refetched), 1);
+        assert_eq!(std::fs::read(dir.join(TRANSFORMER)).unwrap(), TRANSFORMER.as_bytes());
+        assert_eq!(crate::model_cache::entry_at(&dir).unwrap().specs(), [REPO]);
+    });
+    let before = hits.load(Ordering::SeqCst);
+    let mut offline = cfg_of(hub);
+    offline.offline = true;
+    net::with_cfg(offline, || {
+        assert_eq!(resolve(REPO, Some(&root)).unwrap(), dir);
+        std::fs::remove_file(dir.join(shared)).unwrap();
+        assert!(!omni::ready(&dir));
+        assert!(crate::model_cache::entry_at(&dir).unwrap().specs().is_empty());
+        assert!(resolve(REPO, Some(&root)).unwrap_err().to_string().contains(shared));
+    });
+    assert_eq!(hits.load(Ordering::SeqCst), before);
+    std::fs::remove_dir_all(root).unwrap();
+}

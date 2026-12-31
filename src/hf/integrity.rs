@@ -332,6 +332,14 @@ pub(super) fn check_of(cfg: &net::Cfg, repo: &str, name: &str, size: Option<u64>
         Source::Inline(b) => Some(b.len() as u64),
         Source::Url(_, None) | Source::Cached => return (None, None),
     };
+    // A mirror supplies URLs without hashes. For the shared pipeline
+    // components ask the repository that actually publishes those files.
+    use crate::qwen_image::omni;
+    let repo = if repo == omni::REPO && omni::BASE_FILES.contains(&name) {
+        omni::BASE
+    } else {
+        repo
+    };
     let Some(list) = hub_listing(cfg, repo) else {
         return (None, None);
     };

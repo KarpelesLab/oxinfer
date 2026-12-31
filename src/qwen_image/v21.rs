@@ -69,6 +69,21 @@ impl Pipeline {
     /// [`Params`] for Qwen-Image-2.1: no guidance, the checkpoint's saved schedule (Turbo: 8
     /// steps) or 40 steps.
     pub(super) fn params21(&self, prompt: &str) -> Params {
+        // Standard sampling for the merged Omni v0.2 release, without
+        // either of its optional step-distillation adapters.
+        if self.sample_sigmas.is_none()
+            && self
+                .opts
+                .transformer
+                .as_deref()
+                .is_some_and(|p| p.ends_with(super::omni::TRANSFORMER))
+        {
+            return Params {
+                steps: 35,
+                true_cfg: 5.0,
+                ..Params::new(prompt)
+            };
+        }
         Params {
             negative: None,
             true_cfg: 1.0,

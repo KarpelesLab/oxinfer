@@ -2329,7 +2329,7 @@ pub fn is_dspark_name(name: &str) -> bool {
 /// `mtp-*.gguf` heads), when the folder holds no other checkpoint. A folder that holds nothing
 /// but one `mtp-*.gguf` head (what `--mtp-from DIR` may name) is that file.
 pub fn model_in_dir(dir: &Path) -> Option<std::path::PathBuf> {
-    if !dir.is_dir() || dir.join("config.json").is_file() {
+    if !dir.is_dir() || dir.join("config.json").is_file() || dir.join("model_index.json").is_file() {
         return None;
     }
     let (mut heads, mut ggufs): (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) = std::fs::read_dir(dir)
