@@ -1877,6 +1877,71 @@ unsafe fn prefetch_rows_ahead(m: &GgufMatrix, r: usize, rr: usize, p: *const u8,
 /// Rows ahead of [`prefetch_rows_ahead`] and [`rows_b32`]'s prefetch.
 const PF_ROWS: usize = 4;
 
+/// For two or more tokens, apply each packed input to both rows
+/// before moving to the next token. The pair shares the scale loads,
+/// the integer offset and the packed bytes. An odd final row already
+/// has two copies of its weights, and only the first sum is stored.
+#[inline(always)]
+unsafe fn grid_products<const TC: usize, const DOUBLE: bool>(
+    x: &Act,
+    packed: &[[__m512i; 4]],
+    n: usize,
+    sb: usize,
+    w: [[__m512i; 4]; 2],
+    scale: [__m512; 2],
+    acc: &mut [__m256; 2],
+) {
+    let mut terms = [[_mm512_setzero_ps(); TC]; 2];
+    for c in 0..TC {
+        let at = c * n + sb * QK_K;
+        let bias = _mm512_loadu_si512(x.n32h.add(at / 16).cast());
+        let bias = if DOUBLE { _mm512_slli_epi32::<1>(bias) } else { bias };
+        let xs = per16(_mm256_loadu_ps(x.s.add(at / 32)));
+        // SAFETY: with_inputs packs every block of these formats.
+        let q = packed.get_unchecked(at / QK_K);
+        for k in 0..2 {
+            let sum = packed_dot(w[k], q, bias);
+            terms[k][c] = _mm512_mul_ps(_mm512_mul_ps(scale[k], xs), _mm512_cvtepi32_ps(sum));
+        }
+    }
+    // Two to four tokens fit both rows in one ordered sum.
+    match TC {
+        2 => add_groups_by_column::<4>(terms.as_flattened().try_into().unwrap(), &mut acc[0]),
+        3 => add_groups_by_column::<6>(terms.as_flattened().try_into().unwrap(), &mut acc[0]),
+        4 => add_groups_by_column::<8>(terms.as_flattened().try_into().unwrap(), &mut acc[0]),
+        _ => {
+            for k in 0..2 {
+                add_groups_by_column(&terms[k], &mut acc[k]);
+            }
+        }
+    }
+}
+
+/// Store only the live rows of a grid pair. For two through four
+/// tokens both rows' sums occupy consecutive lanes of `columns[0]`.
+#[inline(always)]
+unsafe fn store_grid<const TC: usize>(acc: &[[f32; TC]; 2], columns: [__m256; 2], y: *mut f32, ys: usize, r: usize, rows: usize) {
+    if TC == 1 {
+        *y.add(r) = acc[0][0];
+        if rows == 2 {
+            *y.add(r + 1) = acc[1][0];
+        }
+        return;
+    }
+    let mut values = [0f32; 16];
+    _mm256_storeu_ps(values.as_mut_ptr(), columns[0]);
+    if TC > 4 {
+        _mm256_storeu_ps(values.as_mut_ptr().add(8), columns[1]);
+    }
+    let second = if TC <= 4 { TC } else { 8 };
+    for c in 0..TC {
+        *y.add(c * ys + r) = values[c];
+        if rows == 2 {
+            *y.add(c * ys + r + 1) = values[c + second];
+        }
+    }
+}
+
 /// IQ3_XXS and IQ3_S a super-block at a time ([`iq3_block`]), with an offset (64 for IQ3_XXS's
 /// magnitudes up to 62, 32 for IQ3_S's up to 15) so that `vpdpbusd` takes the weights unsigned
 /// ([`packed_dot`]); the offset times each 16 activations' sum ([`Act::n32h`]) is then taken off
@@ -1918,24 +1983,28 @@ unsafe fn rows_iq3_of<const TC: usize, const XXS: bool>(
     } else {
         (_mm512_set1_epi8(32), iq3_planes(true))
     };
-    // One per token (fewer than four), for both rows of a pair. (Every row pair leaves them
-    // empty: set up once.)
+    // Only the single-token path uses PairFolds. Each row pair
+    // leaves it empty, so initialize it once.
     let mut folds = [PairFolds::new(); TC];
     // Two rows side by side: each one's chains of additions overlap the other's.
     let mut r = r0;
     while r < r1 {
         let rr = (r1 - r).min(2);
         let mut acc = [[0f32; TC]; 2];
-        // Four tokens or more: their sums side by side ([`add_groups_by_column`]).
+        // From two tokens on, sum both rows by column.
         let mut accv = [_mm256_setzero_ps(); 2];
-        let mut tv = [_mm512_setzero_ps(); TC];
         let nsb = n / QK_K;
         for sb in 0..nsb {
             prefetch_rows_ahead(m, r, rr, m.row(r).as_ptr().add(sb * ts), ts);
             // Both rows' weights first (one row left: its block twice).
             let w0 = iq3_block::<true>(xxs, &m.row(r)[sb * ts..(sb + 1) * ts], planes, off);
-            let wb = [w0, iq3_block::<true>(xxs, &m.row(r + rr - 1)[sb * ts..(sb + 1) * ts], planes, off)];
-            for (k, &(w, sc)) in wb.iter().enumerate().take(rr) {
+            let weights = [w0, iq3_block::<true>(xxs, &m.row(r + rr - 1)[sb * ts..(sb + 1) * ts], planes, off)];
+            if TC >= 2 {
+                let [(wa, sa), (wb, scale_b)] = weights;
+                grid_products::<TC, XXS>(x, packed, n, sb, [wa, wb], [per16(sa), per16(scale_b)], &mut accv);
+                continue;
+            }
+            for (k, &(w, sc)) in weights.iter().enumerate().take(rr) {
                 let s = _mm512_permutexvar_ps(twice, _mm512_castps256_ps512(sc));
                 for (c, f) in folds.iter_mut().enumerate() {
                     let at = c * n + sb * QK_K;
@@ -1945,29 +2014,16 @@ unsafe fn rows_iq3_of<const TC: usize, const XXS: bool>(
                     let sum = packed_dot(w, packed.get_unchecked(at / QK_K), o);
                     let xs = _mm512_permutexvar_ps(twice, _mm512_castps256_ps512(_mm256_loadu_ps(x.s.add(at / 32))));
                     let p = _mm512_mul_ps(_mm512_mul_ps(s, xs), _mm512_cvtepi32_ps(sum));
-                    if TC >= 4 {
-                        tv[c] = p;
-                        continue;
-                    }
                     f.put(k, p);
                 }
-                if TC >= 4 {
-                    add_groups_by_column(&tv, &mut accv[k]);
-                }
             }
-            // Fewer than four tokens: both rows' sums together, 8 super-blocks at a time.
-            if TC < 4 {
-                let [a0, a1] = &mut acc;
-                for (c, f) in folds.iter_mut().enumerate() {
-                    f.advance(&mut a0[c], &mut a1[c], sb + 1 == nsb);
-                }
+            // One token: both rows' sums together, 8 super-blocks at a time.
+            let [a0, a1] = &mut acc;
+            for (c, f) in folds.iter_mut().enumerate() {
+                f.advance(&mut a0[c], &mut a1[c], sb + 1 == nsb);
             }
         }
-        // (Not a loop: LLVM made one a `memcpy` call, then reloaded every constant.)
-        store_cols::<TC>(&acc[0], accv[0], y, ys, r);
-        if rr == 2 {
-            store_cols::<TC>(&acc[1], accv[1], y, ys, r + 1);
-        }
+        store_grid(&acc, accv, y, ys, r, rr);
         r += rr;
     }
 }
@@ -2479,16 +2535,15 @@ unsafe fn rows_grid_of<const TC: usize, const K: u8>(
     let n = m.n_in;
     let planes = grid_codes(K).as_ptr();
     let luts = grid_luts::<K>(64);
-    // Fewer than four tokens: one per token for both rows of a pair ([`PairFolds`]; every row
-    // pair leaves them empty: set up once).
+    // Only the single-token path uses PairFolds. Each row pair
+    // leaves it empty, so initialize it once.
     let mut folds = [PairFolds::new(); TC];
     let mut r = r0;
     while r < r1 {
         let rr = (r1 - r).min(2);
         let mut acc = [[0f32; TC]; 2];
-        // Four tokens or more: their sums side by side ([`add_groups_by_column`]).
+        // From two tokens on, sum both rows by column.
         let mut accv = [_mm256_setzero_ps(); 2];
-        let mut tv = [_mm512_setzero_ps(); TC];
         let nsb = n / QK_K;
         for sb in 0..nsb {
             let pa = m.row(r).as_ptr().add(sb * ts);
@@ -2496,6 +2551,10 @@ unsafe fn rows_grid_of<const TC: usize, const K: u8>(
             let pb = m.row(r + rr - 1).as_ptr().add(sb * ts);
             prefetch_rows_ahead(m, r, rr, pa, ts);
             let (w, s) = grid_vals::<K, true>(pa, pb, planes, luts);
+            if TC >= 2 {
+                grid_products::<TC, true>(x, packed, n, sb, w, s, &mut accv);
+                continue;
+            }
             for k in 0..rr {
                 let w = w[k];
                 for (c, f) in folds.iter_mut().enumerate() {
@@ -2505,29 +2564,16 @@ unsafe fn rows_grid_of<const TC: usize, const K: u8>(
                     let sum = packed_dot(w, packed.get_unchecked(at / QK_K), o);
                     let xs = _mm512_permutexvar_ps(twice, _mm512_castps256_ps512(_mm256_loadu_ps(x.s.add(at / 32))));
                     let p = _mm512_mul_ps(_mm512_mul_ps(s[k], xs), _mm512_cvtepi32_ps(sum));
-                    if TC >= 4 {
-                        tv[c] = p;
-                        continue;
-                    }
                     f.put(k, p);
                 }
-                if TC >= 4 {
-                    add_groups_by_column(&tv, &mut accv[k]);
-                }
             }
-            // Fewer than four tokens: both rows' sums together, 8 super-blocks at a time.
-            if TC < 4 {
-                let [a0, a1] = &mut acc;
-                for (c, f) in folds.iter_mut().enumerate() {
-                    f.advance(&mut a0[c], &mut a1[c], sb + 1 == nsb);
-                }
+            // One token: both rows' sums together, 8 super-blocks at a time.
+            let [a0, a1] = &mut acc;
+            for (c, f) in folds.iter_mut().enumerate() {
+                f.advance(&mut a0[c], &mut a1[c], sb + 1 == nsb);
             }
         }
-        // (Not a loop: LLVM made one a `memcpy` call, then reloaded every constant.)
-        store_cols::<TC>(&acc[0], accv[0], y, ys, r);
-        if rr == 2 {
-            store_cols::<TC>(&acc[1], accv[1], y, ys, r + 1);
-        }
+        store_grid(&acc, accv, y, ys, r, rr);
         r += rr;
     }
 }
@@ -3962,11 +4008,15 @@ mod tests {
         macro_rules! check {
             ($TC:literal) => {{
                 let mut got = [f32::NAN; 8 * 11];
+                // The odd last row of the first task must not write
+                // into the second task's range.
                 // SAFETY: as above; `got` holds TC rows of 11 outputs.
-                unsafe {
-                    rows::<$TC>(&m, &x, got.as_mut_ptr(), 11, 0, 5);
-                    rows::<$TC>(&m, &x, got.as_mut_ptr(), 11, 5, 11);
+                unsafe { rows::<$TC>(&m, &x, got.as_mut_ptr(), 11, 0, 5) };
+                for row in got.chunks_exact(11) {
+                    assert!(row[5..].iter().all(|x| x.is_nan()));
                 }
+                // SAFETY: as above for rows 5..11.
+                unsafe { rows::<$TC>(&m, &x, got.as_mut_ptr(), 11, 5, 11) };
                 let k = $TC * 11;
                 assert_eq!(
                     got[..k].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
@@ -3976,6 +4026,8 @@ mod tests {
                 );
             }};
         }
+        check!(2);
+        check!(3);
         check!(4);
         check!(5);
         check!(6);
