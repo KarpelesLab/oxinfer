@@ -25,6 +25,8 @@ use std::time::Instant;
 
 #[path = "cuda_decode.rs"]
 mod decode;
+#[path = "cuda_dfloat11.rs"]
+mod dfloat11;
 #[path = "cuda_flux.rs"]
 mod flux;
 #[path = "cuda_gdn.rs"]
@@ -2515,6 +2517,9 @@ pub struct CudaBackend {
     /// Multi-token Q4 products, symmetric and affine. The affine module
     /// also includes its int8 activation kernels.
     q4_sweeps: [std::sync::OnceLock<Option<usize>>; 2],
+    /// DFloat11 is opt-in. Compile the decoder once on the first eligible weight.
+    dfloat11: bool,
+    dfloat11_kernel: std::sync::OnceLock<Option<usize>>,
     /// Device where the graph will run, captured before another backend can initialize.
     integrated: bool,
     /// This GPU walks the host's page tables and may read or write caller
@@ -2705,6 +2710,8 @@ impl CudaBackend {
             ctx,
             decode_modules: Default::default(),
             q4_sweeps: Default::default(),
+            dfloat11: std::env::var("OXINFER_CUDA_DFLOAT11").is_ok_and(|v| v == "1"),
+            dfloat11_kernel: Default::default(),
             integrated: integrated != 0,
             host_rows: integrated != 0 && host_pages != 0 && std::env::var("OXINFER_CUDA_HOST_ROWS").map_or(true, |v| v != "0"),
             wcache: Default::default(),
@@ -5807,7 +5814,7 @@ impl Backend for CudaBackend {
         });
     }
 
-    fn upload(&self, w: &WeightRef, _n_out: usize, _n_in: usize) -> Option<DeviceWeight> {
+    fn upload(&self, w: &WeightRef, n_out: usize, n_in: usize) -> Option<DeviceWeight> {
         if !self.bind() {
             return None;
         }
@@ -5816,6 +5823,12 @@ impl Backend for CudaBackend {
             && let Some((cw, ranges, owned)) = self.view_weight(w)
         {
             return Some(Box::new(CudaWeightBox(cw, self.cu.clone(), self.ctx, Some(ranges), owned)));
+        }
+        if self.dfloat11
+            && let WeightRef::Bf16(v) = w
+            && let Some(p) = self.try_dfloat11(v, n_out, n_in)
+        {
+            return Some(p);
         }
         Some(Box::new(CudaWeightBox(self.upload_weight(w)?, self.cu.clone(), self.ctx, None, 0)))
     }
@@ -5841,19 +5854,21 @@ impl Backend for CudaBackend {
         {
             return false;
         }
-        let Some(cw) = job.dev.downcast_ref::<CudaWeightBox>() else {
-            return false;
-        };
-        if cw.0.offsets != 0 {
-            return false; // no affine convolution kernel
-        }
-        let cw = &cw.0;
         let t_pad = t.div_ceil(TILE) * TILE;
         let mut st = self.staging.lock().unwrap();
         let st = &mut *st;
-        if !self.ensure_staging(st, npx * g.cin * 4, t_pad * job.n_out * 4) {
+        let packed = job.dev.downcast_ref::<dfloat11::Packed>();
+        let x_bytes = npx * g.cin * 4;
+        if !self.ensure_staging(st, x_bytes + packed.map_or(0, |p| p.original), t_pad * job.n_out * 4) {
             return false;
         }
+        let cw = match packed {
+            Some(p) if p.matches(&job.w, job.n_out, n_in) => p.unpack(self, st.x + x_bytes as u64),
+            _ => job.dev.downcast_ref::<CudaWeightBox>().map(|b| b.0),
+        };
+        let Some(cw) = cw.as_ref().filter(|cw| cw.offsets == 0) else {
+            return false; // no affine convolution kernel
+        };
         let n_stats = match norm.map(|n| n.kind) {
             Some(NormKind::Group(gr)) => gr,
             Some(NormKind::Layer) => npx,
@@ -6031,9 +6046,16 @@ impl Backend for CudaBackend {
         }
         let t_pad = t.div_ceil(TILE) * TILE;
         let mut y_total = 0;
+        let mut df_bytes = 0;
         for j in jobs.iter() {
-            if j.n_out % TILE != 0 || j.y.len() < t * j.n_out || j.dev.downcast_ref::<CudaWeightBox>().is_none() {
+            if j.n_out % TILE != 0 || j.y.len() < t * j.n_out {
                 return false;
+            }
+            if !j.dev.is::<CudaWeightBox>() {
+                let Some(p) = j.dev.downcast_ref::<dfloat11::Packed>().filter(|p| p.matches(&j.w, j.n_out, n_in)) else {
+                    return false;
+                };
+                df_bytes = df_bytes.max(p.original);
             }
             y_total += t_pad * j.n_out;
         }
@@ -6055,7 +6077,7 @@ impl Backend for CudaBackend {
             && jobs.iter().all(|j| matches!(j.w, WeightRef::Bf16(_)));
         let mut st = self.staging.lock().unwrap();
         let x_bytes = if direct_x { 0 } else { t_pad * n_in * 4 };
-        if !self.ensure_staging(&mut st, x_bytes, if direct { 0 } else { y_total * 4 }) {
+        if !self.ensure_staging(&mut st, x_bytes + df_bytes, if direct { 0 } else { y_total * 4 }) {
             return false;
         }
         let t0 = Instant::now();
@@ -6086,7 +6108,10 @@ impl Backend for CudaBackend {
         let submitted = self.with_device_work(|| {
             let mut y_off = 0usize;
             for j in jobs.iter_mut() {
-                let cw = &j.dev.downcast_ref::<CudaWeightBox>().unwrap().0;
+                let cw = &match j.dev.downcast_ref::<CudaWeightBox>() {
+                    Some(b) => b.0,
+                    None => j.dev.downcast_ref::<dfloat11::Packed>()?.unpack(self, st.x + x_bytes as u64)?,
+                };
                 let y = if direct {
                     j.y.as_mut_ptr() as u64
                 } else {
@@ -6502,12 +6527,14 @@ impl Backend for CudaBackend {
         let quant = [const { std::cell::OnceCell::new() }; 2];
         let mut ws = Vec::with_capacity(jobs.len());
         let mut y_total = 0usize;
+        let mut df_bytes = 0;
         for j in jobs.iter() {
             // (Or any matrix of a caller that sends all of them here: `gpu::quant_rows`.)
             let head = (crate::gpu::quant_rows_here()
                 || (jobs.len() == 1 && j.up.is_none() && j.n_out >= QUANT_ROWS_MIN && !crate::gpu::exact()))
                 && crate::qwen::prefill_gpu(usize::MAX, "plan");
-            let gg = |w: &WeightRef, d: &DeviceWeight| match w {
+            let mut cursor = 0;
+            let mut gg = |w: &WeightRef, d: &DeviceWeight| match w {
                 WeightRef::Gguf(_) => d
                     .downcast_ref::<CudaWeightBox>()
                     .and_then(|b| Wg::of(&b.0))
@@ -6516,11 +6543,20 @@ impl Backend for CudaBackend {
                 // op-by-op prompt path then gives the CPU's logits bit for bit.)
                 WeightRef::Bf16(v) if v.len() == j.n_out * n_in && crate::qwen::prefill_gpu(usize::MAX, "plan") => {
                     let k = (*bf16.get_or_init(|| self.bf16_row_kernels()))?;
-                    let b = d.downcast_ref::<CudaWeightBox>()?;
+                    let q = match d.downcast_ref::<CudaWeightBox>() {
+                        Some(b) => b.0.data,
+                        None => {
+                            // Offset in staging, resolved immediately before the product.
+                            let p = d.downcast_ref::<dfloat11::Packed>().filter(|p| p.matches(w, j.n_out, n_in))?;
+                            let off = cursor;
+                            cursor += p.original;
+                            off as u64
+                        }
+                    };
                     Some((
                         k,
                         Wg {
-                            q: b.0.data,
+                            q,
                             rb: 2 * n_in as u64,
                             f: 1.0,
                             sr: 1,
@@ -6552,6 +6588,7 @@ impl Backend for CudaBackend {
                 return false;
             }
             ws.push((k, w, up, y_total));
+            df_bytes = df_bytes.max(cursor);
             y_total += t * j.n_out;
         }
         // Where the device reads and writes the host's memory through its page tables (a DGX
@@ -6564,8 +6601,10 @@ impl Backend for CudaBackend {
         let t_rows = Instant::now();
         // An offset slice can be aligned for f32 yet unsuitable for
         // float4 loads. The staging buffer has the required alignment.
-        let direct =
-            self.host_rows && (x.as_ptr() as usize).is_multiple_of(16) && jobs.iter().all(|j| (1..=HOST_ROWS_MAX).contains(&(t * j.n_out)));
+        let direct = df_bytes == 0
+            && self.host_rows
+            && (x.as_ptr() as usize).is_multiple_of(16)
+            && jobs.iter().all(|j| (1..=HOST_ROWS_MAX).contains(&(t * j.n_out)));
         let mut staging = None;
         let x_dev = if direct {
             for j in jobs.iter_mut() {
@@ -6580,7 +6619,7 @@ impl Backend for CudaBackend {
             x.as_ptr() as u64
         } else {
             let mut st = self.staging.lock().unwrap_or_else(|p| p.into_inner());
-            if !self.ensure_staging(&mut st, t * n_in * 4, y_total * 4) || !self.htod(st.x, &x[..t * n_in]) {
+            if !self.ensure_staging(&mut st, t * n_in * 4 + df_bytes, y_total * 4) || !self.htod(st.x, &x[..t * n_in]) {
                 return false;
             }
             let x = st.x;
@@ -6588,7 +6627,19 @@ impl Backend for CudaBackend {
             x
         };
         let (tt, ni, xs) = (t as u32, n_in as u32, n_in as u32);
-        for (j, &(k, w, up, off)) in jobs.iter_mut().zip(&ws) {
+        for (j, &(k, mut w, mut up, off)) in jobs.iter_mut().zip(&ws) {
+            if df_bytes != 0 {
+                let unpack = |d: &DeviceWeight, wg: &mut Wg| {
+                    let Some(p) = d.downcast_ref::<dfloat11::Packed>() else {
+                        return true;
+                    };
+                    wg.q += x_dev + (t * n_in * 4) as u64;
+                    p.launch.run(self, wg.q)
+                };
+                if !unpack(j.dev, &mut w) || j.up.as_ref().zip(up.as_mut()).is_some_and(|((_, d), wg)| !unpack(d, wg)) {
+                    return false;
+                }
+            }
             let y = match &staging {
                 Some(st) => st.y + (off * 4) as u64,
                 None => j.y.as_mut_ptr() as u64,

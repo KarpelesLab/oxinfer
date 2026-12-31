@@ -254,6 +254,8 @@ const C: u64 = 1 << 61;
 const S: u64 = 1 << 60;
 /// The scratch of GGUF gate / up pairs (the gate's outputs).
 const G: u64 = 1 << 59;
+/// Reusable BF16 workspace, one matrix or a gate/up pair.
+const D: u64 = 1 << 58;
 
 /// Kernel name suffix of a weight format.
 fn fmt(w: &WeightRef) -> Option<&'static str> {
@@ -1186,6 +1188,7 @@ impl COp {
     /// The op's kind, for the traces.
     fn kind(&self) -> &'static str {
         match self {
+            COp::Unpack { .. } => "dfloat11",
             COp::Mv { fk: Some(_), .. } => "matvec",
             COp::Mv { .. } => "matvec-1",
             COp::Mq4a { .. } | COp::Mq4a3 { .. } => "matvec-q4a",
@@ -1232,6 +1235,10 @@ impl COp {
 }
 
 enum COp {
+    Unpack {
+        launch: super::dfloat11::Launch,
+        dst: u64,
+    },
     Mv {
         f: F,
         /// The one-token kernel uses a block per output (`dmv_row`, mode 0).
@@ -1649,7 +1656,8 @@ impl COp {
     /// Every address of the op, to resolve the region tags once the arena exists.
     fn ptrs(&mut self) -> Vec<&mut u64> {
         match self {
-            COp::Mv { w, x, y, gate, .. } => vec![&mut w.q, &mut x.a, &mut y.a, &mut gate.a],
+            COp::Unpack { dst, .. } => vec![dst],
+            COp::Mv { w, w2, x, y, gate, .. } => vec![&mut w.q, &mut w2.q, &mut x.a, &mut y.a, &mut gate.a],
             COp::Mq4a { w, x, y, .. } => vec![&mut w.q, &mut x.a, &mut y.a],
             COp::Mq4a3 {
                 w: [w0, w1, w2],
@@ -1657,8 +1665,19 @@ impl COp {
                 y: [a, b, c],
                 ..
             } => vec![&mut w0.q, &mut w1.q, &mut w2.q, &mut x.a, &mut a.a, &mut b.a, &mut c.a],
-            COp::Gmv { x, y, .. } => vec![&mut x.a, &mut y.a],
-            COp::Gmv3 { x, y: [a, b, c], .. } => vec![&mut x.a, &mut a.a, &mut b.a, &mut c.a],
+            COp::Gmv { w, w2, x, y, .. } => {
+                let mut v = vec![&mut w.q, &mut x.a, &mut y.a];
+                if let Some(up) = w2 {
+                    v.push(&mut up.q);
+                }
+                v
+            }
+            COp::Gmv3 {
+                w: [u, v, w],
+                x,
+                y: [a, b, c],
+                ..
+            } => vec![&mut u.q, &mut v.q, &mut w.q, &mut x.a, &mut a.a, &mut b.a, &mut c.a],
             COp::Topk { logits, sel, scale, .. } => vec![&mut logits.a, &mut sel.a, &mut scale.a],
             COp::Experts { x, act, y, sel, lora, .. } | COp::GExperts { x, act, y, sel, lora, .. } => {
                 let mut v = vec![&mut x.a, &mut act.a, &mut y.a, &mut sel.a];
@@ -4707,6 +4726,8 @@ impl CudaBackend {
             }
         };
         let mut ops: Vec<COp> = Vec::new();
+        let mut df_workspace = 0;
+        let mut df_sizes = std::collections::HashMap::new();
         // The outputs of the NVFP4 MLPs' quantizers (`Ew::Nvfp4Act`), whose NVFP4 matvecs read
         // them as exact integers ([`MODE_F4`]), and whether any does.
         let mut f4_src: Vec<u64> = Vec::new();
@@ -4904,7 +4925,32 @@ impl CudaBackend {
                         if !n_in.is_multiple_of(32) {
                             return None;
                         }
-                        let cw = &cw_of(w, dev)?;
+                        // Unpack before the kernels that read this projection.
+                        // Both members of a pair must survive until the fused
+                        // matvec (or both GEMMs) has consumed them.
+                        let mut cursor = 0usize;
+                        let mut prepare = |w: &WeightRef, dev: &crate::gpu::DeviceWeight| {
+                            let Some(p) = dev.downcast_ref::<super::dfloat11::Packed>() else {
+                                return cw_of(w, dev);
+                            };
+                            if !p.matches(w, n_out, n_in) {
+                                return None;
+                            }
+                            let dst = D | cursor as u64;
+                            ops.push(COp::Unpack { launch: p.launch, dst });
+                            cursor += p.original.next_multiple_of(256);
+                            df_workspace = df_workspace.max(cursor);
+                            df_sizes.insert(std::ptr::from_ref(p), (p.original, p.stored));
+                            Some(CudaWeight {
+                                data: dst,
+                                ..CudaWeight::default()
+                            })
+                        };
+                        let cw = &prepare(w, dev)?;
+                        let second = match w2 {
+                            Some((w2, d2)) => Some(prepare(w2, d2)?),
+                            None => None,
+                        };
                         // Prefill plans read bf16 matrices as the ggml BF16 format (the same
                         // rows of bf16 values), through its GEMM.
                         let as_gg = |w: &WeightRef, cw: &CudaWeight| -> Option<Option<(super::GgKernels, Wg)>> {
@@ -5083,8 +5129,8 @@ impl CudaBackend {
                                         p: [0.0; 3],
                                     });
                                 }
-                                (LinMode::SiluPair | LinMode::GeluPair, Some((w2, d2))) => {
-                                    let cw2 = cw_of(w2, d2)?;
+                                (LinMode::SiluPair | LinMode::GeluPair, Some((w2, _))) => {
+                                    let cw2 = second?;
                                     let (k2, wg2) = as_gg(w2, &cw2)??;
                                     let aw2 = affine(w2, &cw2);
                                     // One format: one launch for both and the activation (a
@@ -5150,11 +5196,11 @@ impl CudaBackend {
                         }
                         let name = fmt(w)?;
                         let cw2 = match w2 {
-                            Some((w2, d2)) => {
+                            Some((w2, _)) => {
                                 if fmt(w2)? != name || !crate::gpu::decode::pairable(w, w2) {
                                     return None;
                                 }
-                                Some(Dw::of(&cw_of(w2, d2)?))
+                                Some(Dw::of(&second?))
                             }
                             None => None,
                         };
@@ -6490,7 +6536,8 @@ impl CudaBackend {
         // experts' among them): their plan is taken only when each of its ops runs a step's
         // tokens in one launch (`launch_pf`), not token by token.
         let batched = |op: &COp| match op {
-            COp::Gmv { w2: None, .. }
+            COp::Unpack { .. }
+            | COp::Gmv { w2: None, .. }
             | COp::Norm { .. }
             | COp::Glu { .. }
             | COp::Ew { .. }
@@ -6632,6 +6679,7 @@ impl CudaBackend {
         let q8yd_off = region(if q8y_on { q8y_need / 32 * 8 * tokens } else { 4 });
         let part_bytes = part_floats.max(1) * 4;
         let pair_off = region(pair_floats.max(1) * tokens * 4);
+        let df_off = region(df_workspace);
         let gdn_floats = gdn_floats.next_multiple_of(16);
         let gdn_bytes = gdn_floats.max(1) * tokens * 4;
         // Batched rows: per cache and token, the addresses of the row's keys and values.
@@ -6749,6 +6797,14 @@ impl CudaBackend {
             return None;
         };
         owned.push(cbuf);
+        if df_workspace > 0 {
+            let raw: usize = df_sizes.values().map(|p| p.0).sum();
+            let stored: usize = df_sizes.values().map(|p| p.1).sum();
+            debug(&format!(
+                "DFloat11: {} BF16 matrices, {raw} -> {stored} device bytes, {df_workspace} workspace bytes in this {tokens}-token plan",
+                df_sizes.len(),
+            ));
+        }
         for op in ops.iter_mut() {
             for p in op.ptrs() {
                 if *p & A != 0 {
@@ -6759,6 +6815,8 @@ impl CudaBackend {
                     *p = arena + save_off[(*p & !S) as usize] as u64;
                 } else if *p & G != 0 {
                     *p = arena + pair_off as u64;
+                } else if *p & D != 0 {
+                    *p = arena + df_off as u64 + (*p & !D);
                 }
             }
         }
@@ -7580,6 +7638,7 @@ impl CudaPlan<'_> {
         let be = self.be;
         let sp = self.sp + 16 * j as u64;
         match *op {
+            COp::Unpack { launch, dst } => launch.run(be, dst),
             COp::Mv {
                 f,
                 row,
@@ -9898,6 +9957,9 @@ impl CudaPlan<'_> {
 
     fn launch_tokens(&self, op: &COp, slot: &CudaSlot, t: usize) -> bool {
         let be = self.be;
+        if let COp::Unpack { launch, dst } = *op {
+            return launch.run(be, dst);
+        }
         // (A piece of a routed experts op: its grouped GEMMs alone; its slot holds its experts'
         // matrices only.)
         if !self.pieces.is_empty()

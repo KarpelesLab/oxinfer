@@ -1012,3 +1012,51 @@ addition to an existing output.
 OXINFER_ROWS_CORPUS=tools/bench/corpus.txt target/ci/examples/rows_bench "$MODEL" 64 1,2,3,4,6,8
 ROWS_CHECK=1 OXINFER_ROWS_CORPUS=tools/bench/corpus.txt target/ci/examples/rows_bench "$MODEL" 10 2,3,4,5,6,7,8,9,15,16
 ```
+
+Qwen3.6-35B-A3B in BF16 also matched those output checks. Over 48
+timed steps with eight sessions, aggregate throughput rose from
+75.9 / 74.7 to 95.0 / 95.9 tokens/s. Four sessions went from
+64.8 / 63.3 to 73.2 / 70.7 tokens/s.
+
+## Lossless BF16 weight compression
+
+Set `OXINFER_CUDA_DFLOAT11=1` before starting oxinfer to compress
+eligible native BF16 weights on upload. [DFloat11](https://arxiv.org/abs/2504.11651)
+codes the exponent separately from the sign and fraction. Its name
+describes a typical average size. The original BF16 bits, including
+signed zeros and NaN payloads, survive the round trip.
+
+The device holds one compressed copy of each eligible matrix. A CUDA
+kernel reconstructs it before each projection with integer operations.
+The regular BF16 matvec and GEMM kernels consume the result, so the
+same reduction order and precision settings apply. Each plan reuses
+its own space for one matrix or a fused gate/up pair. A prompt chunk
+or a batch of sessions pays for one reconstruction per projection.
+Generating one token at a time pays that cost at every step.
+
+The encoder runs on the host. This option leaves the checkpoint and
+host weights unchanged. It applies to matrices of 262,144 to
+33,554,432 elements, with input widths divisible by 32 and fewer than
+65,536 output rows. This keeps large vocabulary heads native and
+bounds the plan workspace at 128 MiB. Routed expert tables, GGUF and
+quantized matrices retain their storage. If the kernel is unavailable
+or compression gives no saving, upload uses the usual BF16 path.
+
+```sh
+cargo build --profile ci --example parity_bench
+OXINFER_GPU_PLAN_DEBUG=1 OXINFER_CUDA_DFLOAT11=1 target/ci/examples/parity_bench \
+    "$MODEL" pp=512 tg=16 reps=1 device=cuda lookup=0 draft=none mtp=0
+```
+
+With plan debugging on, the `DFloat11` line reports the original and
+compressed sizes of the distinct matrices in each plan and the bytes
+of workspace in its arena. The model shares the compressed allocations
+between plans. Each plan has a separate workspace. Disable plan
+debugging for throughput measurements, as it synchronizes each launch.
+
+On Qwen3-0.6B, 196 matrices occupied 572.1 MiB instead of 840 MiB.
+The decode and 1,024-token prompt plans each used another 12 MiB,
+saving 243.9 MiB across those allocations. All 7,102 hidden rows,
+the seven chunk-end logits, 12 forced steps and three 48-step greedy
+traces matched native BF16 byte for byte. All 900 batched token
+positions matched individual steps with zero maximum logit difference.
