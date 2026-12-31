@@ -1199,7 +1199,14 @@ struct WF16 { float4 w[4]; };
 template <int H> struct WDec<MBf, H> { typedef WF16 T; };
 inline void wdec(MBf f, uint row, uint c, thread WF16& w) {
     device const packed_ushort4* p = (device const packed_ushort4*)(f.w + (ulong)row * f.rb + c * 32);
+    // Keep the packed load (only two-byte alignment). Native bfloat
+    // expansion lets the compiler keep the shared weights in 16 bits
+    // until the float operations of wdot, including the first product.
+#if defined(__HAVE_BFLOAT__) && __HAVE_BFLOAT__
+    for (int i = 0; i < 4; i++) w.w[i] = float4(as_type<bfloat4>(ushort4(p[i])));
+#else
     for (int i = 0; i < 4; i++) w.w[i] = bf4(p[i]);
+#endif
 }
 template <int H> struct WDec<MF16, H> { typedef WF16 T; };
 inline void wdec(MF16 f, uint row, uint c, thread WF16& w) {
@@ -1476,20 +1483,21 @@ inline void mvk_finish(thread float (&a)[T][NR], thread float (&b)[T][NR], bool 
         mvk_out(y + (ulong)t * q.sy, r0 + r, p.mode, va, vb, gate + (ulong)t * q.sgate);
     }
 }
+inline bool mvk_pair(uint mode) { return mode == 2 || mode == 3 || mode == 6; }
 // nt <= T tokens: per chunk, the NR rows' quants are decoded once (`wdec`; with a pair, the
 // second matrix's too), then each token's x chunk is loaded once and dotted with every row
 // (`wdot`, the single-token kernel's arithmetic): the weights are read once for all the tokens.
 // (Decoding a pair's second matrix into the first's registers after the first's tokens, x loaded
 // again, measured 1.5x slower in passes, for the other modes too: Inkling-2-Mini Q8_0 4-token
 // pass, its 2304 x 3072 matvecs 26.4 -> 41.9 us a stage.)
-template <typename F, typename X, uint CH, int NR, int KS, int T, int H>
+template <typename F, typename X, uint CH, int NR, int KS, int T, int H, bool MayPair = true>
 inline void mvk_part(F f, F f2, device const float* x, device float* y, device const float* gate, uint nt, constant MVK& q, uint tg,
                      uint sg, uint lane, threadgroup float* red) {
     // (Each chunk's dot product rounded, then added: not fused with the sum, whatever the loop
     // around it, so that every kernel adds the chunks alike; see `mv_acc`.)
 #pragma clang fp contract(off)
     constant MV& p = q.m;
-    const bool pair = p.mode == 2 || p.mode == 3 || p.mode == 6;
+    const bool pair = MayPair && mvk_pair(p.mode);
     const uint r0 = tg * NR, nch = p.n_in / CH;
     uint rows[NR];
     for (int r = 0; r < NR; r++) rows[r] = min(r0 + r, p.n_out - 1);
@@ -1535,7 +1543,7 @@ inline void mvk_one(F f, F f2, device const float* x, device float* y, device co
     // around it, so that every kernel adds the chunks alike; see `mv_acc`.)
 #pragma clang fp contract(off)
     constant MV& p = q.m;
-    const bool pair = p.mode == 2 || p.mode == 3 || p.mode == 6;
+    const bool pair = mvk_pair(p.mode);
     const uint r0 = tg * NR, nch = p.n_in / CH;
     uint cs[C];
     bool on[C];
@@ -1618,7 +1626,7 @@ inline void mvk_sweeps(F f, F f2, device const float* x, device float* y, consta
     // around it, so that every kernel adds the chunks alike; see `mv_acc`.)
 #pragma clang fp contract(off)
     constant MV& p = q.m;
-    const bool pair = p.mode == 2 || p.mode == 3 || p.mode == 6;
+    const bool pair = mvk_pair(p.mode);
     const uint r0 = tg * NR, nch = p.n_in / CH;
     uint rows[NR];
     for (int r = 0; r < NR; r++) rows[r] = min(r0 + r, p.n_out - 1);
@@ -1669,7 +1677,13 @@ inline void mvk_body(F f, F f2, device const float* x, device float* y, constant
         return;
     }
     if (T <= 8) {
-        mvk_part<F, X, CH, NR, KS, T, H>(f, f2, x, y, gate, T, q, tg, sg, lane, red);
+        // Give a lone BF16 matrix a loop without the pair's registers.
+        // M3 Ultra, 3072 x 4096 at 8 tokens, 133 us originally, 69 with
+        // native expansion, 63 with the separate loop as well.
+        if (is_same<F, MBf>::value && !mvk_pair(q.m.mode))
+            mvk_part<F, X, CH, NR, KS, T, H, false>(f, f2, x, y, gate, T, q, tg, sg, lane, red);
+        else
+            mvk_part<F, X, CH, NR, KS, T, H>(f, f2, x, y, gate, T, q, tg, sg, lane, red);
         return;
     }
     for (uint t0 = 0; t0 < q.ntok; t0 += 8) {
@@ -1833,7 +1847,7 @@ inline void mvk_mma(W w, W w2, device const float* x, device float* y, device co
     constexpr uint NT = TT > 8 ? 2 : 1, LB = 32 / (NT > C ? NT : C), NB = 32 / LB, NBL = NB / SP;
     static_assert(NB % SP == 0, "SP divides the batches");
     constant MV& p = q.m;
-    const bool pair = p.mode == 2 || p.mode == 3 || p.mode == 6;
+    const bool pair = mvk_pair(p.mode);
     const uint grp = KS * (pair ? 2 : 1), bi = SP > 1 ? sg / grp : 0, mat = (SP > 1 ? sg % grp : sg) / KS, s = sg % KS;
     W wm = mat != 0 ? w2 : w;
     const uint r0 = tg * 8, nch = p.n_in / 32;

@@ -13745,6 +13745,8 @@ mod tests {
             (5, 12288, &[2, 8]),
             (29, 256, &[2, 3]),
         ];
+        // Mistral 5 Nano's BF16 projections. Include a last partial row group.
+        let bf16: &[(usize, usize, &[usize])] = &[(3073, 4096, &[2, 3, 4, 5, 6, 7, 8]), (4097, 3072, &[2, 4, 6, 8, 11])];
         // Glimmer's row lengths, enough rows to take the larger threadgroups. Leave
         // a last partial group in both cases.
         let glimmer: &[(usize, usize, &[usize])] = &[(1025, 6656, &[2, 3, 4, 5, 6, 7, 8, 11]), (1025, 19968, &[2, 4, 8, 16])];
@@ -13785,6 +13787,7 @@ mod tests {
         ];
         for &(fmt, gk) in &fmts {
             let more = match fmt {
+                MvFmt::Bf16 => bf16,
                 MvFmt::Gguf(GgmlType::NVFP4) => glimmer,
                 MvFmt::Gguf(GgmlType::Q8_0) => qwen,
                 MvFmt::Gguf(GgmlType::Q5_K) => gsq,
@@ -13797,7 +13800,10 @@ mod tests {
             for &(n_out, n_in, toks) in shapes.iter().chain(more) {
                 let (d1, s1, _) = matrix(fmt, n_out, n_in, &mut seed);
                 let (d2, s2, _) = matrix(fmt, n_out, n_in, &mut seed);
-                let dl = d1.len().next_multiple_of(4096);
+                // The first BF16 weight starts two bytes into its page, as a
+                // safetensors slice can. Keep the second one aligned.
+                let start = if fmt == MvFmt::Bf16 { 2 } else { 0 };
+                let dl = (start + d1.len()).next_multiple_of(4096);
                 let sl = s1.len().next_multiple_of(4096);
                 // Affine offsets: bf16 values per (row, group), as MLX stores them.
                 let gpr_aff = if gk != 0 { n_in / 32 / gk as usize } else { 0 };
@@ -13805,7 +13811,7 @@ mod tests {
                 let mut data = PageVec::<u8>::zeroed(2 * dl);
                 let mut sc = PageVec::<u8>::zeroed(2 * sl);
                 let mut ob = PageVec::<u8>::zeroed(2 * ol);
-                data[..d1.len()].copy_from_slice(&d1);
+                data[start..start + d1.len()].copy_from_slice(&d1);
                 data[dl..dl + d2.len()].copy_from_slice(&d2);
                 sc[..s1.len()].copy_from_slice(&s1);
                 sc[sl..sl + s2.len()].copy_from_slice(&s2);
@@ -13822,7 +13828,7 @@ mod tests {
                     n_out,
                     n_in,
                     data: db.id,
-                    data_off: (db.offset_bytes + i * dl) as u64,
+                    data_off: (db.offset_bytes + if i == 0 { start } else { dl }) as u64,
                     scales: sb.id,
                     scales_off: (sb.offset_bytes + i * sl) as u64,
                     offs: obb.id,

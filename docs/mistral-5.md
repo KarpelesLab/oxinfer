@@ -1553,6 +1553,20 @@ grows.
   after 512 and 46.7 to 48.3 after 4,096. Each build ran twice in
   opposite orders with the same settings as above. All 96 greedy IDs
   and top-five log probabilities after each prompt matched bit for bit.
+- **Several sessions on Metal.** When the Metal compiler supports
+  `bfloat`, the batched projections expand BF16 weights directly to
+  float. A single projection has its own loop so it needs no registers
+  for a second matrix. The products and sums keep the order of a
+  one-token step.
+
+  On the M3 Ultra, Nano's median aggregate throughput rose from 141
+  to 151 tokens/s at four sessions, 151 to 177 at six, 140 to 185 at
+  eight and 141 to 190 at sixteen. The same `ci` binary ran each shader
+  twice in opposite orders. Each session started at a different point
+  in `tools/bench/corpus.txt` with 31 tokens of context, then took two
+  warm-up steps and 26 timed greedy steps. All generated IDs matched.
+  A separate check at two through nine, twelve and sixteen sessions
+  matched all 432 logit rows bit for bit against independent sessions.
 - **Kept in memory whole, not streamed.** The release (63.3 GB) is more than 60% of 96
   GiB, where the general rule streams a checkpoint (8.3 GB resident, the experts read on
   demand through a 63 GB page cache). A device does not read streamed experts: their pages
