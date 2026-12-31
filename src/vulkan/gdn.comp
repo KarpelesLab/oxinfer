@@ -1,0 +1,101 @@
+#version 450
+// Qwen3.5 Gated DeltaNet for one token and 128-wide key/value heads.
+// Only core Vulkan 1.0. Binding 0 is the same arena as in decode.comp.
+layout(local_size_x=256) in;
+layout(set=0, binding=0) buffer Arena { float a[]; };
+layout(set=0, binding=1) buffer History { float state[]; };
+layout(push_constant) uniform Push {
+    uint op, x, y, w, history, dim;
+    uint nk, nv, z, alpha, beta, decay, bias, flags;
+    float eps;
+} p;
+
+void conv() {
+    uint i=gl_GlobalInvocationID.x;
+    if (i>=p.dim) return;
+    uint x=p.x+i, j=p.history+i, w=p.w+4*i;
+    float t0=state[j], t1=state[j+p.dim], t2=state[j+2*p.dim], t3=a[x];
+    float v=t0*a[w]+t1*a[w+1]+t2*a[w+2]+t3*a[w+3];
+    state[j]=t1;
+    state[j+p.dim]=t2;
+    state[j+2*p.dim]=t3;
+    a[p.y+i]=v/(1.0+exp(-v));
+}
+
+shared float tmp[256];
+shared float qk[256];
+
+// One sum of squares per half-workgroup.
+float inv_norm(uint i, float v, float scale, float eps) {
+    tmp[i]=v*v;
+    for (uint s=64; s>0; s>>=1) {
+        barrier();
+        if (i%128<s) tmp[i]+=tmp[i+s];
+    }
+    barrier();
+    return inversesqrt(tmp[i/128*128]*scale+eps);
+}
+
+// Sum the eight contributions to each of 32 columns.
+float sum_columns(uint i, float v) {
+    tmp[i]=v;
+    for (uint s=128; s>=32; s>>=1) {
+        barrier();
+        if (i<s) tmp[i]+=tmp[i+s];
+    }
+    barrier();
+    float total=tmp[i%32];
+    barrier();
+    return total;
+}
+
+void rule(uint h) {
+    uint i=gl_LocalInvocationIndex;
+    uint khead=(p.flags&1u)!=0 ? h%p.nk : h/(p.nv/p.nk);
+    uint d=i%128, lane=i%32, group=i/32;
+    uint col=gl_WorkGroupID.x*32+lane;
+    float v=a[p.x+(khead+(i/128)*p.nk)*128+d];
+    float norm=inv_norm(i,v,1.0,1e-6);
+    qk[i]=v*norm*(i<128 ? inversesqrt(128.0) : 1.0);
+    barrier();
+
+    float alpha=a[p.alpha+h]+a[p.bias+h];
+    float dt=alpha>20.0?alpha:log(1.0+exp(alpha));
+    float decay=exp(a[p.decay+h]*dt);
+    float beta=1.0/(1.0+exp(-a[p.beta+h]));
+    // Each invocation keeps its sixteen elements of the decayed state
+    // until the old value at the normalized key has been reduced.
+    uint start=p.history+(h*128+group)*128+col;
+    float old[16];
+    float value=0.0;
+    for (uint j=0; j<16; j++) {
+        old[j]=state[start+j*1024]*decay;
+        value=fma(old[j],qk[128+8*j+group],value);
+    }
+    float delta=(a[p.x+(2*p.nk+h)*128+col]-sum_columns(i,value))*beta;
+    float result=0.0;
+    for (uint j=0; j<16; j++) {
+        float updated=fma(qk[128+8*j+group],delta,old[j]);
+        state[start+j*1024]=updated;
+        result=fma(updated,qk[8*j+group],result);
+    }
+    float total=sum_columns(i,result);
+    if (i<32) a[p.y+h*128+col]=total;
+}
+
+void gate() {
+    uint i=gl_LocalInvocationIndex, j=gl_GlobalInvocationID.x;
+    float v=j<p.dim?a[p.y+j]:0.0;
+    float inv=inv_norm(i,v,1.0/128.0,p.eps);
+    if (j<p.dim) {
+        float z=a[p.z+j];
+        float g=((p.flags&2u)!=0?1.0:z)/(1.0+exp(-z));
+        a[p.y+j]=v*inv*a[p.w+j%128]*g;
+    }
+}
+
+void main() {
+    if (p.op==0) conv();
+    else if (p.op==1) rule(gl_WorkGroupID.y);
+    else gate();
+}

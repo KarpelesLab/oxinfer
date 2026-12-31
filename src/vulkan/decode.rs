@@ -1,6 +1,6 @@
 //! Single-token command buffers. A plan owns the immutable views of device
 //! weights and a reusable activation arena. The backend submission lock covers
-//! the arena as well as the command buffer. Only the KV copy is per session.
+//! the arena as well as the command buffer. Each session has its own KV and recurrent state.
 //! A failed submission leaves the authoritative host state untouched.
 
 use super::*;
@@ -32,6 +32,35 @@ pub(super) struct Params {
     scale: f32,
     pre: f32,
     mult: f32,
+}
+
+// A second shader uses its own (shorter) push-constant block. Offsets are
+// floats in the activation arena except history, in a session's state buffer.
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+struct Gdn {
+    op: u32,
+    x: u32,
+    y: u32,
+    w: u32,
+    history: u32,
+    dim: u32,
+    nk: u32,
+    nv: u32,
+    z: u32,
+    alpha: u32,
+    beta: u32,
+    decay: u32,
+    bias: u32,
+    flags: u32,
+    eps: f32,
+}
+const _: () = assert!(size_of::<Gdn>() <= size_of::<Params>());
+
+struct Block {
+    at: usize,
+    n: usize,
+    assigned: bool,
 }
 
 // One allocation from a device heap. The arena also holds all small constants.
@@ -89,16 +118,18 @@ impl Layer {
 pub(crate) struct Session {
     owner: Arc<()>,
     layers: Vec<Allocation>,
+    history: Option<Allocation>,
     pub(crate) cap: usize,
     len: usize,
 }
 impl Session {
     pub(crate) fn bytes(&self) -> usize {
-        self.layers.iter().map(|a| a.buf.size as usize).sum()
+        self.layers.iter().chain(&self.history).map(|a| a.buf.size as usize).sum()
     }
 }
 
 enum Command {
+    Recurrent { p: Gdn, gx: u32, gy: u32 },
     Gemv { weight: Arc<VkWeight>, x: u32, y: u32 },
     Compute { p: Params, layer: Option<usize>, groups: u32 },
 }
@@ -108,8 +139,10 @@ pub(super) struct Plan<'a> {
     owner: Arc<()>,
     arena: Allocation,
     layers: Vec<Layer>,
+    states: Vec<Block>,
     ops: Vec<Command>,
     nsets: usize,
+    state_len: usize,
     head_from: usize,
     x: u32,
     hidden: u32,
@@ -129,6 +162,7 @@ struct Builder<'a> {
     data: Vec<f32>,
     temp: [u32; 2],
     layers: Vec<Layer>,
+    states: Vec<Block>,
     ops: Vec<Command>,
     nsets: usize,
 }
@@ -217,8 +251,77 @@ impl Builder<'_> {
         self.compute(p, None, 1)
     }
 
+    fn history(&mut self, index: usize, n: usize) -> Option<u32> {
+        let block = self.states.get_mut(index)?;
+        if block.n != n || block.assigned {
+            return None;
+        }
+        block.assigned = true;
+        Some(block.at as u32)
+    }
+
+    fn recurrent(&mut self, p: Gdn, gx: usize, gy: usize) -> Option<()> {
+        if gx == 0 || gy == 0 || gx > self.be.max_groups[0] as usize || gy > self.be.max_groups[1] as usize {
+            return None;
+        }
+        self.ops.push(Command::Recurrent {
+            p,
+            gx: gx as u32,
+            gy: gy as u32,
+        });
+        self.nsets += 1;
+        Some(())
+    }
+
+    fn rule(&mut self, r: &crate::gpu::decode::GdnRule) -> Option<()> {
+        let (nk, nv) = (r.nk, r.nv);
+        if r.hdk != 128 || r.hdv != 128 || nk == 0 || nv == 0 || nv > 65536 || !nv.is_multiple_of(nk) {
+            return None;
+        }
+        let dim = nv * 128;
+        let p = Gdn {
+            op: 1,
+            x: self.view(r.c, (2 * nk + nv) * 128)?,
+            y: self.view(r.out, dim)?,
+            w: self.add(128, Some(r.norm_w))?,
+            history: self.history(r.state, dim * 128)?,
+            dim: dim as u32,
+            nk: nk as u32,
+            nv: nv as u32,
+            z: self.view(r.z, dim)?,
+            alpha: self.view(r.a, nv)?,
+            beta: self.view(r.b, nv)?,
+            decay: self.add(nv, Some(r.decay_coef))?,
+            bias: self.add(nv, Some(r.dt_bias))?,
+            flags: u32::from(r.tiled) + 2 * u32::from(r.sigmoid_gate),
+            eps: r.eps,
+        };
+        self.recurrent(p, 4, nv)?;
+        self.recurrent(Gdn { op: 2, ..p }, dim.div_ceil(256), 1)
+    }
+
     fn op(&mut self, op: &Op, ropes: &[(u32, usize)]) -> Option<()> {
         match *op {
+            Op::GdnConv {
+                x,
+                out,
+                state,
+                w,
+                dim,
+                kc: 4,
+                bias: None,
+            } => {
+                let p = Gdn {
+                    x: self.view(x, dim)?,
+                    y: self.view(out, dim)?,
+                    w: self.add(4 * dim, Some(w))?,
+                    history: self.history(state, 3 * dim)?,
+                    dim: dim as u32,
+                    ..Default::default()
+                };
+                self.recurrent(p, dim.div_ceil(256), 1)
+            }
+            Op::GdnRule(ref r) => self.rule(r),
             Op::Norm {
                 x,
                 out,
@@ -453,7 +556,7 @@ impl<'a> Plan<'a> {
             || g.gate.is_some()
             || g.params.is_some()
             || g.capture.is_some()
-            || !g.states.is_empty()
+            || !g.states.is_empty() && be.pipelines[GDN_PIPELINE] == 0
             || !g.strengths.is_empty()
             || g.head_from == 0
             || g.head_from > g.ops.len()
@@ -467,9 +570,22 @@ impl<'a> Plan<'a> {
             data: Vec::new(),
             temp: [0; 2],
             layers: Vec::new(),
+            states: Vec::new(),
             ops: Vec::new(),
             nsets: 0,
         };
+        let mut state_len = 0usize;
+        for &n in &g.states {
+            b.states.push(Block {
+                at: state_len,
+                n,
+                assigned: false,
+            });
+            state_len = state_len.checked_add(n)?;
+            if state_len > u32::MAX as usize || state_len as u64 * 4 > be.range_limit.min(be.alloc_limit) {
+                return None;
+            }
+        }
         for &(nkv, hd) in &g.kv {
             if !(1..=512).contains(&hd) || !(1..=65536).contains(&nkv) {
                 return None;
@@ -513,7 +629,7 @@ impl<'a> Plan<'a> {
         let rope_len = b.data.len() - rope as usize;
         let mut head_from = 0;
         for (i, op) in g.ops.iter().enumerate() {
-            if i >= g.head_from && matches!(op, Op::QkRope { .. } | Op::Attend { .. }) {
+            if i >= g.head_from && matches!(op, Op::QkRope { .. } | Op::Attend { .. } | Op::GdnConv { .. } | Op::GdnRule(_)) {
                 return None;
             }
             b.op(op, &ropes)?;
@@ -521,7 +637,7 @@ impl<'a> Plan<'a> {
                 head_from = b.ops.len();
             }
         }
-        if b.layers.iter().any(|l| !l.written || l.heads == 0) {
+        if b.layers.iter().any(|l| !l.written || l.heads == 0) || b.states.iter().any(|s| !s.assigned) {
             return None;
         }
         let arena = Allocation::new(be, b.data.len())?;
@@ -543,6 +659,8 @@ impl<'a> Plan<'a> {
             owner: Arc::new(()),
             arena,
             layers: b.layers,
+            states: b.states,
+            state_len,
             ops: b.ops,
             nsets: b.nsets,
             head_from,
@@ -575,6 +693,11 @@ impl<'a> Plan<'a> {
             slot.0 = Some(Box::new(Session {
                 owner: self.owner.clone(),
                 layers,
+                history: if self.state_len > 0 {
+                    Some(Allocation::new(self.be, self.state_len)?)
+                } else {
+                    None
+                },
                 cap,
                 len: 0,
             }));
@@ -602,6 +725,11 @@ impl<'a> Plan<'a> {
                         });
                         infos.push(all(a));
                     }
+                }
+                Command::Recurrent { .. } => {
+                    infos.push(all(a));
+                    infos.push(all(&session.history.as_ref().unwrap().buf));
+                    infos.push(all(a));
                 }
                 Command::Compute { layer, .. } => {
                     infos.push(all(a));
@@ -646,6 +774,12 @@ impl<'a> Plan<'a> {
                         launch((&raw const push).cast(), size_of::<Push>(), (c.rows / MV_ROWS) as u32, 1);
                     }
                 }
+                Command::Recurrent { p, gx, gy } => {
+                    unsafe {
+                        vk.vkCmdBindPipeline(st.cmd, BIND_POINT_COMPUTE, be.pipelines[GDN_PIPELINE]);
+                    }
+                    launch((p as *const Gdn).cast(), size_of::<Gdn>(), *gx, *gy);
+                }
                 Command::Compute { p, groups, .. } => {
                     unsafe {
                         vk.vkCmdBindPipeline(st.cmd, BIND_POINT_COMPUTE, be.pipelines[STEP_PIPELINE]);
@@ -689,7 +823,9 @@ impl DecodePlan for Plan<'_> {
         if s.t != 1
             || s.pos >= u32::MAX as usize
             || (s.pos + 1).div_ceil(32) > be.max_groups[0] as usize
-            || !s.states.is_empty()
+            || (s.scratch && !s.states.is_empty())
+            || s.states.len() != self.states.len()
+            || s.states.iter().zip(&self.states).any(|(v, b)| v.len() != b.n)
             || s.x2.len() != self.input2.map_or(0, |(_, n)| n)
             || s.params.is_some()
             || s.capture.is_some()
@@ -713,6 +849,13 @@ impl DecodePlan for Plan<'_> {
         };
         let mut nx = self.n_input + s.x2.len() + self.rope_len;
         let mut ny = self.n_hidden + s.logits.as_ref().map_or(0, |v| v.len());
+        // The session can skip the upload only after a contiguous step
+        // and an explicit guarantee that no host access changed the state.
+        let upload_state = !s.states_kept || session.len == 0 || session.len != s.pos;
+        if upload_state {
+            nx += self.state_len;
+        }
+        ny += self.state_len;
         let first = |kept: usize| s.pos.min(session.len).min(kept);
         for (cache, l) in s.kv.iter().zip(&self.layers) {
             nx += 2 * l.width() * (s.pos - first(cache.kept));
@@ -760,6 +903,11 @@ impl DecodePlan for Plan<'_> {
             send(dev.buf.buffer, from, &k[from..]);
             send(dev.buf.buffer, session.cap * l.width() + from, &v[from..]);
         }
+        if upload_state && let Some(all) = &session.history {
+            for (block, src) in self.states.iter().zip(s.states.iter()) {
+                send(all.buf.buffer, block.at, src);
+            }
+        }
         debug_assert_eq!(sent, nx);
         be.barrier(
             &st,
@@ -790,6 +938,9 @@ impl DecodePlan for Plan<'_> {
                 get(dev.buf.buffer, (session.cap + s.pos) * l.width(), l.width());
             }
         }
+        if let Some(all) = &session.history {
+            get(all.buf.buffer, 0, self.state_len);
+        }
         debug_assert_eq!(read, ny);
         let t1 = Instant::now();
         if !be.run(&st) {
@@ -814,6 +965,9 @@ impl DecodePlan for Plan<'_> {
             }
             session.len += 1;
         }
+        for dst in s.states {
+            dst.copy_from_slice(output.split_off(..dst.len()).unwrap());
+        }
         be.stats.calls.fetch_add(1, Ordering::Relaxed);
         be.stats.steps.fetch_add(1, Ordering::Relaxed);
         be.stats.copy_in_ns.fetch_add((t1 - t0).as_nanos() as u64, Ordering::Relaxed);
@@ -828,6 +982,113 @@ mod tests {
     use super::super::tests::backends;
     use super::*;
     use crate::model::LayerCache;
+
+    #[test]
+    fn delta_net_state_matches_a_one_hot_recurrence() {
+        use crate::gpu::decode::GdnRule;
+        let (nk, nv, hd) = (2, 4, 128);
+        let dim = (2 * nk + nv) * hd;
+        let value = nv * hd;
+        let mut input = vec![0.; dim + value + nv * 2];
+        for h in 0..nk {
+            input[h * hd + h] = 1.;
+            input[(nk + h) * hd + h] = 1.;
+        }
+        input[2 * nk * hd..dim].fill(1.);
+        input[dim..dim + value].fill(2.);
+        let taps = [0., 0., 0., 1.].repeat(dim);
+        for be in backends() {
+            for tiled in [false, true] {
+                let mut g = Graph::new();
+                g.n_input = input.len();
+                g.n_hidden = value;
+                g.input = g.buf(input.len());
+                g.hidden = g.buf(value);
+                let c = g.buf(dim);
+                g.states = vec![value * hd, dim * 3];
+                g.ops.push(Op::GdnConv {
+                    x: g.input,
+                    out: c,
+                    state: 1,
+                    w: &taps,
+                    dim,
+                    kc: 4,
+                    bias: None,
+                });
+                g.ops.push(Op::GdnRule(GdnRule {
+                    c,
+                    z: g.input.at(dim),
+                    b: g.input.at(dim + value),
+                    a: g.input.at(dim + value + nv),
+                    out: g.hidden,
+                    state: 0,
+                    nk,
+                    nv,
+                    hdk: hd,
+                    hdv: hd,
+                    tiled,
+                    sigmoid_gate: tiled,
+                    decay_coef: &[-1.; 4],
+                    dt_bias: &[0.; 4],
+                    norm_w: &[1.; 128],
+                    eps: 1e-5,
+                }));
+                g.head_from = 2;
+                let plan = Plan::new(&be, &g).unwrap();
+                let mut slot = Slot(None);
+                let mut state = vec![0.; value * hd];
+                let mut conv = vec![0.; dim * 3];
+                let v = 1.0 / (1.0 + (-1f32).exp());
+                let u = v / (v * v + 1e-6).sqrt();
+                let mut weight = 0.;
+                for pos in 0..5 {
+                    if pos == 2 {
+                        assert!(slot.release_kv() > 0);
+                    }
+                    if pos == 4 {
+                        state.fill(0.);
+                        weight = 0.;
+                    }
+                    let mut hidden = vec![0.; value];
+                    assert!(plan.step(
+                        &mut slot,
+                        Step {
+                            pos,
+                            t: 1,
+                            x: &input,
+                            x2: &[],
+                            kv: &mut [],
+                            states: &mut [&mut state, &mut conv],
+                            rope_cs: &[],
+                            hidden: &mut hidden,
+                            logits: None,
+                            capture: None,
+                            params: None,
+                            scratch: false,
+                            states_kept: pos != 4
+                        }
+                    ));
+                    // alpha and beta projections are zero: half decay,
+                    // half update. Only the row selected by the key changes.
+                    weight = 0.5 * weight + 0.5 * u * (v - 0.5 * weight * u);
+                    for (i, row) in state.chunks_exact(hd).enumerate() {
+                        let h = i / hd;
+                        let k = if tiled { h % nk } else { h / (nv / nk) };
+                        let expected = if i % hd == k { weight } else { 0. };
+                        assert!(row.iter().all(|&x| (x - expected).abs() < 1e-5));
+                    }
+                    let raw = weight * u / (hd as f32).sqrt();
+                    let gate = if tiled { 1. } else { 2. };
+                    let expected = raw / (raw * raw + 1e-5).sqrt() * gate / (1. + (-2f32).exp());
+                    assert!(hidden.iter().all(|&v| (v - expected).abs() < 1e-5), "{:?} {expected}", hidden[0]);
+                    let rows = (pos + 1).min(3);
+                    assert_eq!(&conv[(3 - rows) * dim..], &input[..dim].repeat(rows));
+                }
+                g.states[0] -= 1;
+                assert!(Plan::new(&be, &g).is_none());
+            }
+        }
+    }
 
     #[test]
     fn attention_survives_append_growth_rewind_and_release() {

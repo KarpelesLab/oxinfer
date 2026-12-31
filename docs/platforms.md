@@ -2729,18 +2729,22 @@ memory first within a type); `OXINFER_VULKAN_DEVICE=N` picks the device listed a
   Time individual shapes with `T=1,4,64 membench gpu 4096 4096 --device vulkan`.
 - **Whole decode steps (opt in).** Try
   `OXINFER_VULKAN_PLAN=1 oxinfer --device vulkan --model Qwen/Qwen3-0.6B --profile`.
-  With resident dense Qwen3, Llama 3, Gemma 3 and Gemma 4 E2B models, a single submission can run
+  On resident dense models including Qwen3, Qwen3.5, Llama 3, Gemma 3 and Gemma 4 E2B,
+  a single submission can run
   the projections, normalization, rotary positions, attention, gated MLP and logits
   for one token. The host samples the token. Look for a nonzero `whole steps` count
   in the profile. Use `OXINFER_GPU_CHECK=1 OXINFER_GPU_CHECK_TRACE=1` to compare with
-  CPU inference on load. Unsupported graphs, including routed experts and recurrent
-  layers, still use the individual matrix kernels where possible.
+  CPU inference on load. Gated DeltaNet supports a four-tap convolution and
+  128-wide key and value heads. Unsupported graphs, including routed experts, still
+  use the individual matrix kernels where possible.
 - **Cache space.** A whole step needs a second copy of the f32 keys and values
   on the device, plus one score per query head per position. Each session grows
   this storage in powers of two from 64 positions. New rows go back to the host
   after each step so generation can continue if the next allocation fails.
   The first step after prompt processing, cache release or growth copies the
   host prefix to the device. Subsequent steps upload only changed rows.
+  Qwen3.5 also keeps a device copy of the recurrent state (about 19 MB on the
+  0.8B model). Each step returns it to the host for snapshots and fallback.
 - **Prompt arithmetic.** For 16 or more tokens the kernel is a tiled GEMM (a 64 x 64 tile of outputs
   per workgroup, weights dequantized to f32 in shared memory), each output one accumulator taking
   one `fma` per input in order, as the CPU prefill GEMM does. Vulkan lets a driver compile `fma`

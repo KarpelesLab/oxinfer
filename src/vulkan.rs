@@ -59,10 +59,12 @@ const SETS_PER_POOL: u32 = 64;
 macro_rules! shaders {
     ($($fmt:literal),+) => {
         &[$(include_bytes!(concat!("vulkan/gemm_", $fmt, ".spv")) as &[u8],
-            include_bytes!(concat!("vulkan/gemv_", $fmt, ".spv")) as &[u8]),+,include_bytes!("vulkan/decode.spv") as &[u8]]
+            include_bytes!(concat!("vulkan/gemv_", $fmt, ".spv")) as &[u8]),+,include_bytes!("vulkan/decode.spv") as &[u8],
+            include_bytes!("vulkan/gdn.spv") as &[u8]]
     };
 }
-const STEP_PIPELINE: usize = SPIRV.len() - 1;
+const STEP_PIPELINE: usize = SPIRV.len() - 2;
+const GDN_PIPELINE: usize = STEP_PIPELINE + 1;
 const SPIRV: &[&[u8]] = shaders!("bf16", "q8", "q4", "q4a", "gguf", "f16");
 
 // Dispatchable handles are pointers; the others are 64-bit on every platform.
@@ -996,7 +998,7 @@ impl VulkanBackend {
             "vkCreatePipelineLayout",
         )?;
         for (i, bytes) in SPIRV.iter().enumerate() {
-            if i == STEP_PIPELINE && !be.whole_steps && !cfg!(test) {
+            if i >= STEP_PIPELINE && !be.whole_steps && !cfg!(test) {
                 continue;
             }
             // SPIR-V is a stream of little-endian words.
@@ -1155,8 +1157,10 @@ impl VulkanBackend {
         }
         // The F16 kernel covers partial tiles, in groups of eight.
         let half = matches!(w,WeightRef::Gguf(m) if m.kind==crate::ggml::GgmlType::F16);
+        // DeltaNet's small alpha and beta projections are GEMV-only.
+        let short = self.whole_steps && n_out < TILE;
         if n_out == 0
-            || !n_out.is_multiple_of(if half { MV_ROWS } else { TILE })
+            || !n_out.is_multiple_of(if half || short { MV_ROWS } else { TILE })
             || n_in == 0
             || !n_in.is_multiple_of(if half { 8 } else { 32 })
             || n_out > u32::MAX as usize
@@ -1582,10 +1586,16 @@ impl Backend for VulkanBackend {
         if jobs.is_empty() || t == 0 || n_in == 0 || x.len() / n_in < t {
             return false;
         }
+        let gemv = crate::gpu::asked_rows(t) < MIN_T;
         let (mut widest, mut total) = (0, 0usize);
         for j in jobs.iter() {
             match j.dev.downcast_ref::<Arc<VkWeight>>() {
-                Some(dw) if dw.n_out == j.n_out && dw.n_in == n_in && j.y.len() / dw.n_out >= t && Arc::ptr_eq(&dw.core, &self.core) => {}
+                Some(dw)
+                    if (gemv || dw.fmt == 5 || dw.n_out.is_multiple_of(TILE))
+                        && dw.n_out == j.n_out
+                        && dw.n_in == n_in
+                        && j.y.len() / dw.n_out >= t
+                        && Arc::ptr_eq(&dw.core, &self.core) => {}
                 _ => return false,
             }
             widest = widest.max(j.n_out);
@@ -1596,7 +1606,6 @@ impl Backend for VulkanBackend {
         let (range, alloc) = (self.range_limit as usize / 4, self.alloc_limit as usize / 4);
         // A split batch and a pass shared between sessions must use the same reduction
         // as the original request, including a short tail of a large GEMM.
-        let gemv = crate::gpu::asked_rows(t) < MIN_T;
         let tile = if gemv { 1 } else { TILE };
         let step = (range / n_in.max(widest))
             .min(alloc / n_in.max(total))
