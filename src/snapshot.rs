@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const MAGIC: &[u8; 8] = b"OXISNAP1";
 const VERSION: u64 = 1;
@@ -1148,9 +1149,9 @@ impl PromptCache {
 
     /// A store publishes by rename. Check for changes from other sessions or processes
     /// without opening every snapshot on each prompt.
-    pub(crate) fn refresh(&mut self) {
-        if self.changed.is_none() || self.changed != self.modified() {
-            self.rescan();
+    pub(crate) fn refresh(self: &mut Arc<Self>, force: bool) {
+        if force || self.changed.is_none() || self.changed != self.modified() {
+            Arc::make_mut(self).rescan();
         }
     }
 
@@ -1272,12 +1273,29 @@ impl PromptCache {
         self.covering(model, tokens, media, truncatable).is_some()
     }
 
-    /// Marks a snapshot as just used.
-    pub fn touch(&mut self, path: &Path) {
+    // A read by a fork must not copy every token list just to change
+    // one timestamp. The file is authoritative: store rescans before
+    // eviction, including when another process changed its timestamp.
+    pub(crate) fn touch_shared(self: &mut Arc<Self>, path: &Path) {
+        match Arc::get_mut(self) {
+            Some(cache) => cache.touch(path),
+            None => {
+                Self::touch_file(path);
+            }
+        }
+    }
+
+    fn touch_file(path: &Path) -> std::time::SystemTime {
         let now = std::time::SystemTime::now();
         if let Ok(f) = std::fs::OpenOptions::new().write(true).open(path) {
             let _ = f.set_modified(now);
         }
+        now
+    }
+
+    /// Marks a snapshot as just used.
+    pub fn touch(&mut self, path: &Path) {
+        let now = Self::touch_file(path);
         if let Some(e) = self.entries.iter_mut().find(|e| e.path == path) {
             e.used = now;
         }
@@ -1692,10 +1710,11 @@ mod tests {
         assert_eq!(PromptCache::open(&dir, 1 << 30).unwrap().entries()[0].media, m1);
         // Two caches of one directory: the second one's store evicts the first one's snapshots.
         let mut a = PromptCache::open(&dir, 300_000).unwrap();
-        let mut b = a.clone();
+        let mut b = Arc::new(a.clone());
         std::thread::sleep(std::time::Duration::from_millis(20));
         a.store("a", &[5, 5], &[], false, write(&[5, 5], &[], "a", 50_000)).unwrap();
-        b.refresh();
+        b.refresh(false);
+        let mut b = Arc::unwrap_or_clone(b);
         assert!(b.covers("a", &[5, 5], &[], false));
         std::thread::sleep(std::time::Duration::from_millis(20));
         b.store("b", &[6, 6], &[], false, write(&[6, 6], &[], "b", 50_000)).unwrap();

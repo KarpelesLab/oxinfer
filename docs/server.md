@@ -767,6 +767,13 @@ tokens. Use `--prompt-cache none` to disable disk caching, or set `prompt_cache=
 a single model. Use `--prompt-cache DIR` to choose a directory and `--prompt-cache-gb F`
 to adjust its 20 GB budget.
 
+Sessions initially share the prompt cache's directory index, including the token lists.
+Each session keeps its own decoding state. A session that changes or refreshes the index
+takes a private copy, so other sessions can keep reading during disk I/O. On a DGX Spark
+with 64 synthetic snapshots of 65,536 tokens each and a tiny model, creating 15 additional
+sessions added 17 MiB of resident memory, down from 257 MiB. An empty index also took
+17 MiB for the same sessions. The index is separate from the model's KV cache.
+
 ### Concurrent requests
 
 Several clients on one chat model (opencode sessions, agents, API clients) run at the same time:

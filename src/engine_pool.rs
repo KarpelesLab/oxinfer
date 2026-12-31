@@ -24,7 +24,8 @@ impl Engine {
             bail!("an engine with interventions or a token hook cannot fork");
         }
         let lm = self.lm.fork().context("this model runs one conversation per load")?;
-        // The first prompt refreshes this index if another session has published a snapshot.
+        // Share the immutable directory index, including its token lists.
+        // A write or refresh detaches without locking other sessions' I/O.
         let pcache = self.pcache.clone();
         Ok(Engine {
             lm,

@@ -982,11 +982,7 @@ impl Engine {
             if (ids.len() - 1).saturating_sub(in_memory) < min_gain {
                 break;
             }
-            if again {
-                pc.rescan();
-            } else {
-                pc.refresh();
-            }
+            pc.refresh(again);
             // (`exact`: up to a cut of the prompt the snapshot was read to in the prompt's
             // passes; a state that cannot be cut back, all of it or nothing.)
             let best = if exact {
@@ -1051,7 +1047,7 @@ impl Engine {
             ) {
                 Ok(len) => {
                     if let Some(pc) = &mut self.pcache {
-                        pc.touch(&path);
+                        pc.touch_shared(&path);
                     }
                     debug_assert_eq!(len, n);
                     skip = n;
@@ -1061,7 +1057,7 @@ impl Engine {
                 Err(e) => {
                     eprintln!("[prompt cache: {e:#}]");
                     if let Some(pc) = &mut self.pcache {
-                        pc.remove(&path);
+                        Arc::make_mut(pc).remove(&path);
                     }
                     skip = 0;
                 }
@@ -1149,7 +1145,7 @@ impl Engine {
                     _ => None,
                 };
                 if let (Some(path), Some(pc)) = (&covering, &mut self.pcache) {
-                    pc.touch(path);
+                    pc.touch_shared(path);
                 }
                 let store = is_cut && self.pcache.is_some() && !truncatable && b > skip && b >= self.pcache_min && covering.is_none();
                 let checkpoint = checkpoints && !self.lm.has_checkpoint(b);

@@ -2866,7 +2866,7 @@ pub struct Engine {
     token_hook: Option<crate::token_hook::SharedHook>,
     /// The prompt cache ([`EngineOptions::prompt_cache`]), its minimum, and whether the
     /// conversation waits to be stored.
-    pcache: Option<crate::snapshot::PromptCache>,
+    pcache: Option<Arc<crate::snapshot::PromptCache>>,
     pcache_min: usize,
     pcache_pending: bool,
     /// Whether the device was in use when the session started ([`Engine::device_left`]).
@@ -4070,7 +4070,7 @@ impl Engine {
             Some(d) => {
                 let cap = opts.prompt_cache_gb.unwrap_or(crate::snapshot::DEFAULT_CAP_GB);
                 match crate::snapshot::PromptCache::open(d, (cap * 1e9) as u64) {
-                    Ok(pc) => Some(pc),
+                    Ok(pc) => Some(Arc::new(pc)),
                     Err(err) if *d == crate::snapshot::default_dir() => {
                         eprintln!("[prompt cache {} unavailable, continuing without it: {err:#}]", d.display());
                         None
@@ -4522,6 +4522,7 @@ impl Engine {
         self.pcache_pending = false;
         let Some(pc) = &mut self.pcache else { return (0, 0) };
         // Snapshots written or removed by other engines and processes since it was read.
+        let pc = Arc::make_mut(pc);
         pc.rescan();
         pc.clear(Some(&self.fingerprint))
     }
@@ -4558,12 +4559,17 @@ impl Engine {
         if toks.len() < self.pcache_min || pc.covers(&self.fingerprint, toks, media, truncatable) {
             return Ok(false);
         }
-        let (toks, media) = (toks.to_vec(), media.to_vec());
         let mut pc = self.pcache.take().unwrap();
-        let r = pc.store(&self.fingerprint, &toks, &media, truncatable, |f| match shared {
-            Some(bytes) => Ok(std::io::Write::write_all(f, bytes)?),
-            None => self.write_snapshot(f, None),
-        });
+        let r = Arc::make_mut(&mut pc).store(
+            &self.fingerprint,
+            self.session_tokens(),
+            self.session_media(),
+            truncatable,
+            |f| match shared {
+                Some(bytes) => Ok(std::io::Write::write_all(f, bytes)?),
+                None => self.write_snapshot(f, None),
+            },
+        );
         if let Err(err) = &r
             && pc.is_default()
         {
@@ -8314,6 +8320,40 @@ mod tests {
         assert_eq!(again.tokens, first.tokens);
         std::fs::remove_dir_all(&cache).ok();
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn prompt_cache_forks_share_reads_and_publish_independently() {
+        let dir = tiny_inkling("pcache-fork");
+        let cache = dir.join("cached");
+        let mut opts = cpu_options();
+        opts.set("prompt_cache", cache.to_str().unwrap()).unwrap();
+        opts.set("prompt_cache_min_tokens", "8").unwrap();
+        let mut first = Engine::load(dir.to_str().unwrap(), &opts).unwrap();
+        first.config_mut().max_tokens = 4;
+        let convo = [Message::system("Be brief. ".repeat(12)), Message::user("Name a library.")];
+        let original = first.chat(&convo, &mut quiet).unwrap();
+        first.flush_prompt_cache().unwrap();
+        let mut second = first.fork().unwrap();
+        let shares = |a: &Engine, b: &Engine| Arc::ptr_eq(a.pcache.as_ref().unwrap(), b.pcache.as_ref().unwrap());
+        assert!(shares(&first, &second));
+        let again = second.chat(&convo, &mut quiet).unwrap();
+        assert!(again.stats.restored_tokens > 0);
+        assert_eq!(again.tokens, original.tokens);
+        assert!(shares(&first, &second));
+        // The writer detaches. A sibling must refresh before restoring a
+        // stale entry even though its in-memory view initially stays intact.
+        assert!(first.clear_prompt_cache().0 > 0);
+        assert!(!shares(&first, &second));
+        assert_eq!(first.prompt_cache_info().unwrap().1, 0);
+        let mut third = second.fork().unwrap();
+        let fresh = third.chat(&convo, &mut quiet).unwrap();
+        assert_eq!(fresh.stats.restored_tokens, 0);
+        assert_eq!(fresh.tokens, original.tokens);
+        third.flush_prompt_cache().unwrap();
+        assert!(third.prompt_cache_info().unwrap().1 > 0);
+        drop((first, second, third));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn tiny_deepseek(tag: &str, v41: bool) -> PathBuf {
