@@ -348,13 +348,23 @@ impl ImageJob {
         {
             return Err(ApiError::bad("partial_images must be between 0 and 3").param("partial_images"));
         }
+        // Multipart fields arrive as strings. Keep all 64 bits of either
+        // representation, including seeds copied from an earlier response.
+        let seed = match get("seed") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .or_else(|| v.as_str()?.trim().parse::<u64>().ok())
+                    .ok_or_else(|| ApiError::bad("seed must be an unsigned 64-bit integer").param("seed"))?,
+            ),
+        };
         Ok(Self {
             model,
             prompt,
             negative: s("negative_prompt").or_else(|| s("negative")),
             n: n as usize,
             size,
-            seed: num("seed")?.map(|v| v as u64),
+            seed,
             steps: num("steps")?.or(num("num_inference_steps")?).map(|v| v as usize),
             guidance: num("guidance")?.or(num("guidance_scale")?).map(|v| v as f32),
             true_cfg: num("true_cfg_scale")?.or(num("true_cfg")?).map(|v| v as f32),
@@ -576,10 +586,109 @@ fn image_json(job: &ImageJob, (w, h, rgb): &(usize, usize, Vec<u8>)) -> Value {
         crate::png::encode_rgb(*w, *h, rgb)
     };
     let b64 = crate::b64::encode(&png);
+    let mut item = json!({});
     if job.as_url {
-        json!({ "url": format!("data:image/png;base64,{b64}") })
+        item["url"] = Value::String(format!("data:image/png;base64,{b64}"));
     } else {
-        json!({ "b64_json": b64 })
+        item["b64_json"] = Value::String(b64);
+    }
+    item
+}
+
+/// Values from the machine that actually ran the batch. Both transports
+/// report the same timing, up to completion of the images before PNG encoding.
+struct ImageBatch {
+    images: Vec<(usize, usize, Vec<u8>)>,
+    seed: Option<u64>,
+    shared_seed: bool,
+    steps: Vec<usize>,
+    step_unit: &'static str,
+    node: String,
+    node_id: String,
+    elapsed_seconds: f64,
+    generation_seconds: f64,
+}
+
+impl ImageBatch {
+    fn generate(
+        api: &Api,
+        m: &mut ImageModel,
+        job: &ImageJob,
+        started: std::time::Instant,
+        on_step: &mut dyn FnMut(usize, usize, usize) -> bool,
+    ) -> anyhow::Result<Self> {
+        let seed = match m {
+            ImageModel::KandinskySr(_) => None,
+            ImageModel::HunyuanWorld(_, mode) => Some(job.seed.unwrap_or_else(|| mode.options().seed)),
+            _ => Some(job.seed.unwrap_or_else(random_seed)),
+        };
+        let step_unit = match m {
+            ImageModel::KandinskySr(_) => "tiles",
+            ImageModel::NemotronImage(_) => "tokens",
+            ImageModel::Janus(j) if j.variant == crate::janus::Variant::Pro => "tokens",
+            _ => "denoising",
+        };
+        // Janus samples the entire batch from one RNG and reports joint
+        // progress. For the other pipelines image i has its own seed.
+        let shared_seed = matches!(m, ImageModel::Janus(_));
+        let mut steps = vec![0; job.n];
+        // The public member name and ID, as in /v1/cluster/models for a user
+        // key. No peer address, model source or private server options.
+        let node_id = api.cluster.node_id();
+        let node = super::web::hostname().unwrap_or_else(|| node_id.chars().take(8).collect());
+        let t0 = std::time::Instant::now();
+        let images = generate_images(m, job, seed.unwrap_or_default(), &mut |i, step, total| {
+            // One callback per completed step. Nemotron's free-form progress
+            // saturates at the estimated grid size even if more tokens follow.
+            steps[i] += 1;
+            on_step(i, step, total)
+        })?;
+        let generation_seconds = t0.elapsed().as_secs_f64();
+        let elapsed_seconds = started.elapsed().as_secs_f64();
+        if shared_seed {
+            let n = steps[0];
+            steps.fill(n);
+        }
+        Ok(Self {
+            images,
+            seed,
+            shared_seed,
+            steps,
+            step_unit,
+            node,
+            node_id,
+            elapsed_seconds,
+            generation_seconds,
+        })
+    }
+
+    fn item(&self, job: &ImageJob, i: usize) -> Value {
+        let image = &self.images[i];
+        let mut item = image_json(job, image);
+        let seed = self
+            .seed
+            .map(|base| if self.shared_seed { base } else { base.wrapping_add(i as u64) });
+        item["model"] = json!(job.model);
+        item["image_index"] = json!(i);
+        item["n"] = json!(self.images.len());
+        item["seed"] = json!(seed);
+        // A JS client can copy even u64::MAX back verbatim.
+        item["seed_str"] = json!(seed.map(|s| s.to_string()));
+        if self.shared_seed {
+            item["batch_seed"] = json!(true);
+        }
+        item["steps"] = json!(self.steps[i]);
+        item["step_unit"] = json!(self.step_unit);
+        if let Some(requested) = job.steps {
+            // An image-to-image scheduler can skip part of the schedule.
+            item["requested_steps"] = json!(requested);
+        }
+        item["size"] = json!(format!("{}x{}", image.0, image.1));
+        item["node"] = json!(self.node);
+        item["node_id"] = json!(self.node_id);
+        item["elapsed_seconds"] = json!(self.elapsed_seconds);
+        item["generation_seconds"] = json!(self.generation_seconds);
+        item
     }
 }
 
@@ -596,16 +705,14 @@ fn run_images(api: &Arc<Api>, job: ImageJob, event: &'static str) -> ApiResult<O
             producer: Box::new(move |sink| stream_images(&api, &job, event, sink)),
         });
     }
+    let started = std::time::Instant::now();
     let mut lease = api.models.acquire(&job.model, Kind::Image)?;
     let Loaded::Image(m) = lease.model() else { unreachable!() };
-    let seed = job.seed.unwrap_or_else(random_seed);
-    let imgs = generate_images(m, &job, seed, &mut |_, _, _| true).map_err(|e| ApiError::new(500, format!("{e:#}")))?;
+    let batch = ImageBatch::generate(api, m, &job, started, &mut |_, _, _| true).map_err(|e| ApiError::new(500, format!("{e:#}")))?;
     drop(lease);
-    let data: Vec<Value> = imgs.iter().map(|i| image_json(&job, i)).collect();
-    Ok(Output::Full(ApiResponse::json(
-        200,
-        &json!({ "created": now(), "data": data, "output_format": "png" }),
-    )))
+    let mut body = json!({ "created": now(), "output_format": "png" });
+    body["data"] = Value::Array((0..batch.images.len()).map(|i| batch.item(&job, i)).collect());
+    Ok(Output::Full(ApiResponse::json(200, &body)))
 }
 
 /// One server-sent event: `event: TYPE` and the JSON (which has the same `type`).
@@ -657,7 +764,6 @@ fn stream_images(api: &Arc<Api>, job: &ImageJob, event: &'static str, sink: Sink
         }
     };
     let Loaded::Image(m) = lease.model() else { unreachable!() };
-    let seed = job.seed.unwrap_or_else(random_seed);
     let n = job.n;
     let mut on_step = |i: usize, step: usize, steps: usize| {
         if gone {
@@ -667,16 +773,14 @@ fn stream_images(api: &Arc<Api>, job: &ImageJob, event: &'static str, sink: Sink
         gone = !sse_event(&mut *sink, &v);
         !gone
     };
-    let r = generate_images(m, job, seed, &mut on_step);
+    let r = ImageBatch::generate(api, m, job, t0, &mut on_step);
     drop(lease);
     match r {
-        Ok(imgs) => {
-            for (i, img) in imgs.iter().enumerate() {
-                let mut v = image_json(job, img);
+        Ok(batch) => {
+            for (i, img) in batch.images.iter().enumerate() {
+                let mut v = batch.item(job, i);
                 v["type"] = json!(format!("{event}.completed"));
-                v["image_index"] = json!(i);
                 v["created_at"] = json!(now());
-                v["size"] = json!(format!("{}x{}", img.0, img.1));
                 v["output_format"] = json!("png");
                 v["quality"] = json!("auto");
                 v["background"] = json!(if img.2.len() == img.0 * img.1 * 4 {
@@ -719,7 +823,8 @@ fn qwen_pixels(img: crate::qwen_image::RgbaImage, transparent: Option<bool>) -> 
     (img.width, img.height, data)
 }
 
-/// Generates `n` images (seeds `seed`, `seed + 1`, ...). Qwen-Image-2.1 shares its prefix. `on_step`
+/// Generates `n` images (seeds `seed`, `seed + 1`, ...; one RNG for a Janus batch,
+/// no seed for Kandinsky ImageSR). Qwen-Image-2.1 shares its prefix. `on_step`
 /// receives `(image, step, steps)` after each denoising step (Janus: each image token row);
 /// false stops the pipelines that can stop between steps (the request then fails).
 ///
@@ -800,10 +905,8 @@ fn generate_images(
         if let (Some(w), Some(h)) = (w, h) {
             (o.width, o.height) = (w, h);
         }
-        let mut k = 0;
-        let (imgs, _) = j.generate_images(&job.prompt, &o, &mut |_| {
-            k += 1;
-            if on_step(0, k, 0) { Flow::Continue } else { Flow::Stop }
+        let (imgs, _) = j.generate_images(&job.prompt, &o, &mut |p| {
+            if on_step(0, p.step, p.steps) { Flow::Continue } else { Flow::Stop }
         })?;
         return Ok(imgs.into_iter().map(|i| (i.width, i.height, i.rgb)).collect());
     }
@@ -891,7 +994,7 @@ fn generate_images(
             }
             ImageModel::HunyuanWorld(pipe, mode) => {
                 let mut o = job.panorama_options(*mode).map_err(|e| anyhow::anyhow!(e.message))?;
-                o.seed = o.seed.wrapping_add(i as u64);
+                o.seed = seed;
                 let inputs = crate::flux::Inputs {
                     init: first,
                     mask: job.mask.as_ref(),
@@ -1977,6 +2080,17 @@ mod tests {
         let body = json!({"model": "sd", "prompt": "a cat", "size": "512x384", "n": 2, "seed": "7", "response_format": "url"});
         let j = ImageJob::parse(&|k| body.get(k).cloned()).unwrap();
         assert_eq!((j.size, j.n, j.seed, j.as_url), (Some((512, 384)), 2, Some(7), true));
+        for seed in [0, (1 << 53) + 1, u64::MAX] {
+            for repr in [json!(seed), json!(seed.to_string())] {
+                let body = json!({"model":"sd", "prompt":"x", "seed":repr});
+                let job = ImageJob::parse(&|k| body.get(k).cloned()).unwrap();
+                assert_eq!(job.seed, Some(seed));
+            }
+        }
+        for seed in [json!(-1), json!(2.5), json!("18446744073709551616"), json!("NaN")] {
+            let body = json!({"model":"sd", "prompt":"x", "seed":seed});
+            assert_eq!(ImageJob::parse(&|k| body.get(k).cloned()).err().unwrap().param, Some("seed"));
+        }
         let bad = json!({"model": "sd", "prompt": "x", "size": "huge"});
         assert_eq!(ImageJob::parse(&|k| bad.get(k).cloned()).err().unwrap().param, Some("size"));
         let bad = json!({"model": "sd", "prompt": "x", "n": 0});
@@ -2136,7 +2250,8 @@ mod tests {
     fn panorama_steps_on_tiny_flux() -> anyhow::Result<()> {
         let dir = crate::testdir::TestDir::new("server-tiny-world");
         crate::flux::tiny::write_pipeline(&dir, false)?;
-        let body = json!({"model":"pano","prompt":"lake","size":"128x64","seed":7,"steps":1});
+        let body = json!({"model":"pano","prompt":"lake","size":"128x64","steps":1});
+        let api = Api::new(super::super::ServerOptions::from_pairs("keys_dir=none; update_check=0; log=0").unwrap()).unwrap();
         let job = ImageJob::parse(&|k| body.get(k).cloned()).unwrap();
         crate::gpu::on_cpu(|| {
             let opts = crate::flux::LoadOptions {
@@ -2146,15 +2261,46 @@ mod tests {
             let pipe = crate::flux::Pipeline::load(dir.to_str().unwrap(), &opts)?;
             let mut model = ImageModel::HunyuanWorld(pipe, WorldMode::Text);
             let mut calls = Vec::new();
-            let images = generate_images(&mut model, &job, 7, &mut |i, k, n| {
+            let batch = ImageBatch::generate(&api, &mut model, &job, std::time::Instant::now(), &mut |i, k, n| {
                 calls.push((i, k, n));
                 true
             })?;
             assert_eq!(calls, [(0, 1, 1)]);
-            assert_eq!(images.len(), 1);
-            let (w, h, rgb) = &images[0];
+            assert_eq!(batch.images.len(), 1);
+            let (w, h, rgb) = &batch.images[0];
             assert_eq!((*w, *h, rgb.len()), (128, 64, 128 * 64 * 3));
-            assert!(image_json(&job, &images[0])["b64_json"].as_str().unwrap().starts_with("iVBOR"));
+            let item = batch.item(&job, 0);
+            assert!(item["b64_json"].as_str().unwrap().starts_with("iVBOR"));
+            assert_eq!(item["seed"], WorldMode::Text.options().seed);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn janus_flow_batch_seed_and_steps() -> anyhow::Result<()> {
+        let dir = crate::testdir::TestDir::new("server-tiny-janus");
+        crate::janus::tiny::write_flow(&dir)?;
+        let body = json!({"model":"janus","prompt":"lake","steps":2,"n":2,"seed":u64::MAX.to_string()});
+        let job = ImageJob::parse(&|k| body.get(k).cloned()).unwrap();
+        let api = Api::new(super::super::ServerOptions::from_pairs("keys_dir=none; update_check=0; log=0").unwrap()).unwrap();
+        crate::gpu::on_cpu(|| {
+            let opts = crate::janus::JanusOptions {
+                device: crate::platform::DevicePref::Cpu,
+                understanding: false,
+                ..Default::default()
+            };
+            let mut model = ImageModel::Janus(crate::janus::Janus::load(dir.to_str().unwrap(), &opts)?);
+            let batch = ImageBatch::generate(&api, &mut model, &job, std::time::Instant::now(), &mut |_, _, _| true)?;
+            assert_eq!(batch.images.len(), 2);
+            for i in 0..2 {
+                let item = batch.item(&job, i);
+                assert_eq!(item["image_index"], i);
+                assert_eq!(item["seed"], u64::MAX);
+                assert_eq!(item["seed_str"], u64::MAX.to_string());
+                assert_eq!(item["batch_seed"], true);
+                assert_eq!(item["steps"], 2);
+                assert_eq!(item["step_unit"], "denoising");
+            }
             Ok(())
         })
     }

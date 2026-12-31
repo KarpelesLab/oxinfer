@@ -3137,6 +3137,17 @@ fn sd3_images_with_step_progress() {
     let (st, body) = request(a, "POST", "/v1/images/generations", &req.to_string());
     assert_eq!(st, 200, "{body}");
     let v: Value = serde_json::from_str(&body).unwrap();
+    let one = &v["data"][0];
+    assert_eq!(one["model"], "sd3");
+    assert_eq!(one["seed"], 1);
+    assert_eq!(one["seed_str"], "1");
+    assert_eq!(one["steps"], 3);
+    assert_eq!(one["step_unit"], "denoising");
+    assert_eq!(one["size"], "64x64");
+    assert!(one["node"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(one["node_id"].as_str().is_some_and(|s| !s.is_empty()));
+    let generation = one["generation_seconds"].as_f64().unwrap();
+    assert!(generation >= 0.0 && one["elapsed_seconds"].as_f64().unwrap() >= generation);
     let png = b64_decode(v["data"][0]["b64_json"].as_str().unwrap()).unwrap();
     assert!(png.starts_with(b"\x89PNG"));
     // compel's prompt syntax is Stable Diffusion 1.x / 2.x / XL's: refused here, as is an
@@ -3175,7 +3186,16 @@ fn sd3_images_with_step_progress() {
         .map(|(_, v)| v)
         .collect();
     assert_eq!(done.len(), 2);
-    assert_eq!(done[0]["size"], "64x64");
+    for (i, item) in done.iter().enumerate() {
+        assert_eq!(item["image_index"], i);
+        assert_eq!(item["n"], 2);
+        assert_eq!(item["seed"], i + 1);
+        assert_eq!(item["seed_str"], (i + 1).to_string());
+        for key in ["model", "steps", "step_unit", "size", "node", "node_id"] {
+            assert_eq!(item[key], one[key]);
+        }
+        assert!(item["generation_seconds"].is_number() && item["elapsed_seconds"].is_number());
+    }
     assert_eq!(
         b64_decode(done[0]["b64_json"].as_str().unwrap()).unwrap(),
         png,
@@ -3220,6 +3240,9 @@ fn sd3_images_with_step_progress() {
         .1;
     assert!(done["b64_json"].is_string());
     assert_eq!(done["b64_json"], result["data"][0]["b64_json"]);
+    assert_eq!(done["requested_steps"], 5);
+    assert_eq!(done["steps"], 3); // Default 0.6 strength.
+    assert_eq!(done["seed"], 42);
     s.stop().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -3295,6 +3318,7 @@ fn flux2_images_and_edits() {
     assert_eq!(steps, 4, "{body}");
     let done = ev.iter().find(|(n, _)| n == "image_generation.completed").unwrap();
     assert_eq!(done.1["size"], "96x64");
+    assert_eq!(done.1["steps"], 4); // The model's default, absent from the request.
     let png = b64_decode(done.1["b64_json"].as_str().unwrap()).unwrap();
     assert!(png.starts_with(b"\x89PNG"));
     // The same seed without streaming: the same image.
@@ -3303,6 +3327,21 @@ fn flux2_images_and_edits() {
     assert_eq!(st, 200, "{body}");
     let v: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(b64_decode(v["data"][0]["b64_json"].as_str().unwrap()).unwrap(), png);
+    // Replay the second random seed as a decimal string on its own.
+    let mut batch = json!({"model":"flux2","prompt":"small boat","size":"64x64","n":2,"steps":1,"response_format":"url"});
+    let (st, body) = request(a, "POST", "/v1/images/generations", &batch.to_string());
+    assert_eq!(st, 200, "{body}");
+    let images = serde_json::from_str::<Value>(&body).unwrap()["data"].take();
+    let seed = images[0]["seed"].as_u64().unwrap();
+    assert!(seed < (1 << 53) - 1);
+    assert_eq!(images[1]["seed"], seed + 1);
+    batch["seed"] = images[1]["seed_str"].clone();
+    batch["n"] = json!(1);
+    let (st, body) = request(a, "POST", "/v1/images/generations", &batch.to_string());
+    assert_eq!(st, 200, "{body}");
+    let replay = serde_json::from_str::<Value>(&body).unwrap();
+    assert!(images[1]["url"].as_str().unwrap().starts_with("data:image/png;base64,"));
+    assert_eq!(replay["data"][0]["url"], images[1]["url"]);
     // An edit with the image as the reference.
     let form = "--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nflux2\r\n--B\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nwinter\r\n--B\r\nContent-Disposition: form-data; name=\"stream\"\r\n\r\ntrue\r\n--B\r\nContent-Disposition: form-data; name=\"steps\"\r\n\r\n2\r\n--B\r\nContent-Disposition: form-data; name=\"image\"; filename=\"in.png\"\r\nContent-Type: image/png\r\n\r\n";
     let mut raw = form.as_bytes().to_vec();
@@ -3379,6 +3418,7 @@ fn kandinsky_sr_upscales_an_upload() {
         text.contains("event: image_edit.completed") && text.contains("\"size\":\"120x64\""),
         "{text}"
     );
+    assert!(text.contains(r#""seed":null"#) && text.contains(r#""step_unit":"tiles""#), "{text}");
     // x2 at another creativity level.
     let text = edit(&[
         ("model", "sr"),

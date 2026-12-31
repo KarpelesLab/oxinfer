@@ -834,10 +834,18 @@ fn balancing_and_cancel() {
     let quick = json!({"model": "sd3", "prompt": "a fox", "size": "64x64", "steps": 2, "seed": 1}).to_string();
     let named = |body: &str| request_as(addr, "POST", "/v1/images/generations", Some("X-Session-Id: ses_1\r\n".into()), body);
     let forwarded = || a.api.status()["peers"][0]["forwarded"].as_u64().unwrap();
+    let node_id = |addr, key| json_of(&request(addr, "GET", "/v1/cluster/models?view=members", key, "").1)["self"].take();
+    let local_id = node_id(addr, None);
+    let peer_id = node_id(b.addr(), Some("link"));
+    assert!(local_id.is_string() && peer_id.is_string() && local_id != peer_id);
     let hold = spawn(slow(false));
     wait_for("a request denoising here", || running(&a.api) == 1 && b.api.requests().is_empty());
     let n = forwarded();
-    assert_eq!(named(&quick).0, 200);
+    let (status, body) = named(&quick);
+    assert_eq!(status, 200);
+    let result = json_of(&body);
+    assert_eq!(result["data"][0]["node_id"], peer_id);
+    assert_eq!(result["data"][0]["seed"], 1);
     assert_eq!(forwarded(), n + 1, "this machine was busy");
     for r in a.api.requests() {
         assert!(a.api.cancel(&r.id));
@@ -846,7 +854,9 @@ fn balancing_and_cancel() {
     wait_for("this machine idle", || a.api.requests().is_empty());
     assert_eq!(named(&quick).0, 200);
     assert_eq!(forwarded(), n + 2, "the conversation's machine");
-    assert_eq!(request(addr, "POST", "/v1/images/generations", None, &quick).0, 200);
+    let (status, body) = request(addr, "POST", "/v1/images/generations", None, &quick);
+    assert_eq!(status, 200);
+    assert_eq!(json_of(&body)["data"][0]["node_id"], local_id);
     assert_eq!(forwarded(), n + 2, "no conversation: this machine first");
 
     // The peer goes away while this machine is busy: the next request, sent to the peer (the
