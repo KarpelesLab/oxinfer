@@ -230,8 +230,13 @@ pub trait Backend: Send + Sync {
         false
     }
     /// Whether this backend should run a matmul of these dimensions. Dispatch has a fixed cost
-    /// (~0.15 ms on Metal), so small ops and single-token decode stay on the CPU.
+    /// (~0.15 ms on Metal), so some shapes stay on the CPU.
     fn wants(&self, n_out: usize, n_in: usize, t: usize) -> bool;
+    /// As [`Self::wants`] when device state is released after the call. A backend that
+    /// copies weights can decline products that would pay for a new upload every token.
+    fn wants_transient(&self, n_out: usize, n_in: usize, t: usize) -> bool {
+        self.wants(n_out, n_in, t)
+    }
     /// Optional hint for a newly opened GGUF checkpoint. The iterator yields the ggml IDs of
     /// its quantized matrices. Backends may use the hint to compile kernels concurrently.
     fn prepare_gguf(&self, _kinds: &mut dyn Iterator<Item = u32>) {}
@@ -655,6 +660,11 @@ pub trait Backend: Send + Sync {
     /// Whether [`Backend::decode_plan`] can return a plan at all (the start-up banner says where
     /// decoding runs).
     fn decodes(&self) -> bool {
+        false
+    }
+    /// Whether individual matmuls can run on the device during host-driven generation.
+    /// This does not imply that a whole-token [`Backend::decode_plan`] is available.
+    fn hybrid_decode(&self) -> bool {
         false
     }
     /// Bytes the device can keep resident for this process without losing performance (Metal's

@@ -1503,7 +1503,7 @@ fn linear_updates(jobs: &mut [(&Lin, usize, &mut [f32])], x: &[f32], t: usize) {
 pub(crate) fn linear_multi_post(jobs: &mut [(&Lin, usize, &mut [f32])], n_in: usize, x: &[f32], t: usize, post: Post) {
     let on_cpu = |l: &Lin, n: usize| match crate::gpu::active() {
         None => true,
-        Some(b) if l.is_transient() => l.fold.is_some() || !b.wants(n, n_in, t),
+        Some(b) if l.is_transient() => l.fold.is_some() || !b.wants_transient(n, n_in, crate::gpu::asked_rows(t)),
         Some(_) => l.device_state(n, n_in, t).is_none(),
     };
     if jobs
@@ -1610,7 +1610,7 @@ fn linear_multi_base(jobs: &mut [(&Lin, usize, &mut [f32])], n_in: usize, x: &[f
     let owned: Vec<Option<crate::gpu::DeviceWeight>> = jobs
         .iter()
         .map(|(l, n, _)| match be {
-            Some(b) if l.is_transient() && l.fold.is_none() && b.wants(*n, n_in, crate::gpu::asked_rows(t)) => {
+            Some(b) if l.is_transient() && l.fold.is_none() && b.wants_transient(*n, n_in, crate::gpu::asked_rows(t)) => {
                 b.upload(&l.as_ref(), *n, n_in)
             }
             _ => None,
@@ -1845,7 +1845,17 @@ pub(crate) fn linear_grouped(ls: &[&Lin], segs: &[(usize, usize)], n_out: usize,
 /// matmul: the caller adds the update of an active LoRA itself ([`Lin::active_lora`]), from the
 /// float inputs, after [`linear_batch_q`].
 pub(crate) fn cpu_decode_kernels(l: &Lin, n_out: usize, n_in: usize, t: usize) -> bool {
-    if l.fold.is_some() || t > decode_max_tokens() || crate::gpu::active().is_some_and(|b| b.wants(n_out, n_in, t)) {
+    if l.fold.is_some()
+        || t > decode_max_tokens()
+        || crate::gpu::active().is_some_and(|b| {
+            let rows = crate::gpu::asked_rows(t);
+            if l.is_transient() {
+                b.wants_transient(n_out, n_in, rows)
+            } else {
+                b.wants(n_out, n_in, rows)
+            }
+        })
+    {
         return false;
     }
     match &l.w {

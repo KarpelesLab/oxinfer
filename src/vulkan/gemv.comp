@@ -1,0 +1,31 @@
+#version 450
+// Short rows, including single-token generation. One token and eight output rows per
+// workgroup. Each row has 32 lanes, independent of the device's native subgroup size.
+// Use only core Vulkan 1.0 and the same packed weights as gemm.comp.
+layout(local_size_x = 256) in;
+#include "weights.glsl"
+
+shared float sums[256];
+
+void main() {
+    uint li = gl_LocalInvocationIndex;
+    uint lane = li % 32u;
+    uint row = gl_WorkGroupID.x * 8u + li / 32u;
+    uint tok = gl_WorkGroupID.y;
+    precise vec4 a = vec4(0.0);
+    precise vec4 b = vec4(0.0);
+    for (uint k = lane * 8u; k < p.n_in; k += 256u) {
+        float v[8];
+        load_w(row, k & ~31u, lane % 4u, v);
+        uint i = tok * p.n_in + k;
+        a = fma(vec4(v[0], v[1], v[2], v[3]), vec4(x[i], x[i+1], x[i+2], x[i+3]), a);
+        b = fma(vec4(v[4], v[5], v[6], v[7]), vec4(x[i+4], x[i+5], x[i+6], x[i+7]), b);
+    }
+    precise vec4 s = a + b;
+    sums[li] = (s.x + s.y) + (s.z + s.w);
+    for (uint stride = 16u; stride != 0u; stride >>= 1u) {
+        barrier();
+        if (lane < stride) sums[li] += sums[li + stride];
+    }
+    if (lane == 0u) y[tok * p.n_out + p.row0 + row] = sums[li];
+}

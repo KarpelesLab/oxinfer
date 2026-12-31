@@ -6,5 +6,7 @@
 set -e
 for f in bf16 q8 q4 q4a; do
     def=$(echo "$f" | tr a-z A-Z)
-    glslc -O --target-env=vulkan1.0 -fshader-stage=compute "-DFMT_$def" src/vulkan/gemm.comp -o "src/vulkan/gemm_$f.spv"
+    for kernel in gemm gemv; do
+        glslc -O --target-env=vulkan1.0 -fshader-stage=compute "-DFMT_$def" "src/vulkan/$kernel.comp" -o "src/vulkan/${kernel}_$f.spv"
+    done
 done

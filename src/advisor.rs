@@ -1820,7 +1820,7 @@ pub struct GpuRef {
 ///   The M3 Ultra's figures brought to an M5 Max (614 of 819 GB/s) are 22% and 25% under its
 ///   478 and 347 tokens/s of Llama 3.2 1B Q4_K_M and Q8_0 in docs/performance.md, 3% over its
 ///   351 of Qwen3.5-0.8B q8.)
-/// - Vulkan runs prefill matmuls only.
+/// - Vulkan offloads individual matmuls. The CPU orchestrates generation.
 pub const GPU_REFS: &[GpuRef] = &[
     GpuRef {
         kind: GpuKind::Cuda,
@@ -3308,6 +3308,7 @@ fn accel_of(m: &Model, label: &str, format: Format, memory_gb: f64, streamed: bo
         (_, Unit::Cpu, Unit::Cpu) => "CPU".to_string(),
         (_, Unit::Gpu(GpuKind::Vulkan), _) if single => "GPU (Vulkan) matmuls, the rest on the CPU".to_string(),
         (EnginePath::Encoder, p, _) => format!("{} encoder, CPU decode", p.label()),
+        (_, Unit::Gpu(GpuKind::Vulkan), _) if !streamed => "GPU (Vulkan) prefill and decode matmuls, CPU generation".to_string(),
         (_, p, _) if single => p.label().to_string(),
         (_, p, _) if measured => format!("{} prefill, GPU or CPU decode (the faster)", p.label()),
         (_, p, d) if p == d => format!("{} prefill + decode", p.label()),
@@ -4535,9 +4536,12 @@ mod tests {
         spark.gpu.as_mut().unwrap().unified = true;
         let rows = survey(&spark);
         assert_eq!(label(&rows, "Qwen/Qwen4-35B-A3B-FP8", 0), "GPU (CUDA) prefill, CPU decode");
-        // Vulkan: prompt matmuls only.
+        // Vulkan offloads individual matmuls while the CPU runs the generation loop.
         let rows = survey(&hw(128.0, Some((GpuKind::Vulkan, "Some GPU", 24.0)), 500.0));
-        assert_eq!(label(&rows, "Qwen/Qwen3.5-0.8B", 0), "GPU (Vulkan) prefill, CPU decode");
+        assert_eq!(
+            label(&rows, "Qwen/Qwen3.5-0.8B", 0),
+            "GPU (Vulkan) prefill and decode matmuls, CPU generation"
+        );
         assert_eq!(label(&rows, "stabilityai/sd-turbo", 0), "GPU (Vulkan) matmuls, the rest on the CPU");
         // No GPU.
         let rows = survey(&hw(128.0, None, 500.0));

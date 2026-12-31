@@ -4,8 +4,8 @@
 //! with their compiled SPIR-V checked in next to them and embedded here, so nothing is needed at
 //! build time either; `tools/vulkan_shaders.sh` regenerates the SPIR-V (it needs `glslc`).
 //!
-//! Only the prefill-sized matmuls are offloaded (see `wants`): bf16, Q8, Q4 and affine Q4 weights.
-//! Convolutions, attention, MoE experts and decode steps stay on the CPU with this backend.
+//! Dense matmuls in both prefill and generation (see `wants`): bf16, Q8, Q4 and affine Q4.
+//! Convolutions, attention and sampling stay on the CPU with this backend.
 //!
 //! Only Vulkan 1.0 core features are required (no extension, no 8- or 16-bit storage access:
 //! the shaders read the weights as 32-bit words), plus compute workgroups of 256 invocations
@@ -22,9 +22,10 @@
 //! CPU); with `VK_EXT_memory_budget` the heap's budget is checked first, since some drivers
 //! overcommit instead of failing.
 //!
-//! Every output is one accumulator taking one fused multiply-add per input in order, the CPU
+//! In prefill every output is one accumulator taking one fused multiply-add per input in order, the CPU
 //! prefill GEMM's arithmetic; whether the results are bit-identical to the CPU's depends on the
 //! driver compiling `fma` to a fused operation (see the README for what was measured).
+//! For short batches 32 lanes sum each dot product in parallel, with an f32 tree reduction.
 //! `cargo test --lib vulkan::` compares each format with references computed from its
 //! definition, in both memory modes; the tests skip on machines without a Vulkan device.
 
@@ -36,7 +37,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 const TILE: usize = 64;
-/// Smaller token counts stay on the CPU.
+/// GEMM processes a 64 by 64 tile. For fewer than MIN_T tokens use GEMV
+/// (eight output rows and a single token per group), with no token padding.
+const MV_ROWS: usize = 8;
 const MIN_T: usize = 16;
 /// Smallest matmul worth a submission: the CUDA backend's threshold where every batch is copied
 /// to the device and back, Metal's where the buffers are shared. Not tuned for Vulkan.
@@ -49,12 +52,14 @@ const UPLOAD_STAGE: u64 = 32 << 20;
 /// Descriptor sets (one per dispatch of a submission) per pool.
 const SETS_PER_POOL: u32 = 64;
 
-static SPIRV: [&[u8]; 4] = [
-    include_bytes!("vulkan/gemm_bf16.spv"),
-    include_bytes!("vulkan/gemm_q8.spv"),
-    include_bytes!("vulkan/gemm_q4.spv"),
-    include_bytes!("vulkan/gemm_q4a.spv"),
-];
+// The two kernels for each format are adjacent. A weight upload serves both.
+macro_rules! shaders {
+    ($($fmt:literal),+) => {
+        &[$(include_bytes!(concat!("vulkan/gemm_", $fmt, ".spv")) as &[u8],
+            include_bytes!(concat!("vulkan/gemv_", $fmt, ".spv")) as &[u8]),+]
+    };
+}
+const SPIRV: &[&[u8]] = shaders!("bf16", "q8", "q4", "q4a");
 
 // Dispatchable handles are pointers; the others are 64-bit on every platform.
 type Ptr = *mut c_void;
@@ -452,7 +457,7 @@ impl Default for Buf {
 enum Place {
     /// Device memory the host need not see (weights and activations of a discrete device).
     Device,
-    /// Host-visible memory the device only copies from or to.
+    /// Host-visible memory for transfers or small activations.
     Host,
     /// Host-visible memory the shaders work in (integrated devices): device-local if possible.
     Shared,
@@ -663,6 +668,7 @@ struct State {
 #[derive(Default)]
 struct Stats {
     calls: AtomicU64,
+    gemv: AtomicU64,
     copy_in_ns: AtomicU64,
     gpu_ns: AtomicU64,
     copy_out_ns: AtomicU64,
@@ -673,13 +679,16 @@ pub struct VulkanBackend {
     st: Mutex<State>,
     set_layout: H,
     layout: H,
-    modules: [H; 4],
+    modules: [H; SPIRV.len()],
     /// bf16, q8, q4, affine q4.
-    pipelines: [H; 4],
+    pipelines: [H; SPIRV.len()],
     cmd_pool: H,
     /// Weights in device-local memory behind a staging buffer, activations copied up and down
     /// per batch; otherwise everything in host-visible memory the shaders use directly.
     staged: bool,
+    /// Minimum elements for a resident short-row product. Integrated devices share
+    /// bandwidth with a CPU that may already be competitive on quantized weights.
+    min_gemv: usize,
     /// Largest storage-buffer binding and largest allocation, in bytes.
     range_limit: u64,
     alloc_limit: u64,
@@ -939,10 +948,18 @@ impl VulkanBackend {
             }),
             set_layout: 0,
             layout: 0,
-            modules: [0; 4],
-            pipelines: [0; 4],
+            modules: [0; SPIRV.len()],
+            pipelines: [0; SPIRV.len()],
             cmd_pool: 0,
             staged: staged.unwrap_or(dev_type != DEVICE_TYPE_INTEGRATED && dev_type != DEVICE_TYPE_CPU),
+            min_gemv: std::env::var("OXINFER_VULKAN_GEMV_MIN")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(if dev_type == DEVICE_TYPE_INTEGRATED || dev_type == DEVICE_TYPE_CPU {
+                    32 << 20
+                } else {
+                    2 << 20
+                }),
             range_limit: max_range,
             alloc_limit,
             max_groups,
@@ -1126,7 +1143,13 @@ impl VulkanBackend {
             // SAFETY: plain numeric data viewed as bytes.
             unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
         }
-        if n_out == 0 || !n_out.is_multiple_of(TILE) || n_in == 0 || !n_in.is_multiple_of(32) {
+        if n_out == 0
+            || !n_out.is_multiple_of(TILE)
+            || n_in == 0
+            || !n_in.is_multiple_of(32)
+            || n_out > u32::MAX as usize
+            || n_in > u32::MAX as usize / 2
+        {
             return None;
         }
         // The values, scales and offsets with their bytes per row.
@@ -1136,7 +1159,7 @@ impl VulkanBackend {
             WeightRef::Q8(m) if (m.n_out, m.n_in) == (n_out, n_in) => (1, bytes(&m.q[..]), bytes(&m.scales[..]), &[], 0, 0),
             WeightRef::Q4(m) if (m.n_out, m.n_in) == (n_out, n_in) => match &m.offsets {
                 None => (2, &m.q[..], bytes(&m.scales[..]), &[], 0, 0),
-                Some(off) if off.group.is_multiple_of(32) && n_in.is_multiple_of(off.group) => (
+                Some(off) if off.group > 0 && off.group.is_multiple_of(32) && n_in.is_multiple_of(off.group) => (
                     3,
                     &m.q[..],
                     bytes(&m.scales[..]),
@@ -1153,12 +1176,20 @@ impl VulkanBackend {
             || s.len() != s_row * n_out
             || o.len() != o_row * n_out
             || q_row != [n_in * 2, n_in, n_in / 2, n_in / 2][fmt]
+            || s_row != [0, n_in / 8, n_in / 16, n_in / 16][fmt]
+            || o_row != gpr * 2
         {
             return None;
         }
         // Whole tiles of rows per chunk, within the binding, allocation and dispatch limits.
         let limit = self.range_limit.min(self.alloc_limit) as usize;
-        let per_chunk = ((limit.saturating_sub(16) / (q_row + s_row + o_row)) / TILE * TILE).min(self.max_groups[0] as usize * TILE);
+        // Both kernels use the same chunks. Bound the tighter GEMV dispatch and the
+        // shader's 32-bit element index even for drivers allowing very large bindings.
+        let per_chunk = (limit.saturating_sub(16) / (q_row + s_row + o_row))
+            .min((self.max_groups[0] as usize).saturating_mul(MV_ROWS))
+            .min(u32::MAX as usize / n_in)
+            / TILE
+            * TILE;
         if per_chunk == 0 {
             return None;
         }
@@ -1255,7 +1286,7 @@ impl VulkanBackend {
 
     /// Staging buffers of at least `x_bytes` and `y_bytes` (grown with room to spare, within
     /// the allocation limit).
-    fn ensure_staging(&self, st: &mut State, x_bytes: u64, y_bytes: u64) -> bool {
+    fn ensure_staging(&self, st: &mut State, x_bytes: u64, y_bytes: u64, staged: bool) -> bool {
         let all = USAGE_STORAGE | USAGE_TRANSFER_SRC | USAGE_TRANSFER_DST;
         let host = if self.staged { Place::Host } else { Place::Shared };
         let grow = |b: &mut Buf, need: u64, place: Place, map: bool| -> bool {
@@ -1278,18 +1309,23 @@ impl VulkanBackend {
         };
         grow(&mut st.xh, x_bytes, host, true)
             && grow(&mut st.yh, y_bytes, host, true)
-            && (!self.staged || (grow(&mut st.xd, x_bytes, Place::Device, false) && grow(&mut st.yd, y_bytes, Place::Device, false)))
+            && (!staged || (grow(&mut st.xd, x_bytes, Place::Device, false) && grow(&mut st.yd, y_bytes, Place::Device, false)))
     }
 
     /// One submission: the jobs' matmuls over tokens `x` (`[t, n_in]`), results into the first
     /// `t` rows of each job's `y` from row `row` on.
-    fn pass(&self, st: &mut State, x: &[f32], t: usize, n_in: usize, jobs: &mut [Job], row: usize) -> bool {
+    fn pass(&self, st: &mut State, x: &[f32], n_in: usize, jobs: &mut [Job], row: usize, gemv: bool) -> bool {
         let vk = &self.core.vk;
-        let t_pad = t.div_ceil(TILE) * TILE;
+        let t = x.len() / n_in;
+        let (rows, tokens) = if gemv { (MV_ROWS, 1) } else { (TILE, TILE) };
+        let t_pad = t.next_multiple_of(tokens);
         let x_bytes = t_pad * n_in * 4;
         let y_bytes: usize = jobs.iter().map(|j| t_pad * j.n_out * 4).sum();
         let n_dispatch: usize = jobs.iter().map(|j| j.dev.downcast_ref::<VkWeight>().unwrap().chunks.len()).sum();
-        if !self.ensure_staging(st, x_bytes as u64, y_bytes as u64) || !self.ensure_sets(st, n_dispatch) {
+        // A small product can read and write the coherent host buffers directly,
+        // keeping just the weights in VRAM. Avoid two copies and two pipeline barriers.
+        let staged = self.staged && (!gemv || x_bytes + y_bytes > 64 << 10);
+        if !self.ensure_staging(st, x_bytes as u64, y_bytes as u64, staged) || !self.ensure_sets(st, n_dispatch) {
             return false;
         }
         let t0 = Instant::now();
@@ -1298,7 +1334,7 @@ impl VulkanBackend {
             std::ptr::copy_nonoverlapping(x.as_ptr() as *const u8, st.xh.ptr, t * n_in * 4);
             std::ptr::write_bytes(st.xh.ptr.add(t * n_in * 4), 0, (t_pad - t) * n_in * 4);
         }
-        let (xb, yb) = if self.staged {
+        let (xb, yb) = if staged {
             (st.xd.buffer, st.yd.buffer)
         } else {
             (st.xh.buffer, st.yh.buffer)
@@ -1350,7 +1386,7 @@ impl VulkanBackend {
         if !self.begin(st) {
             return false;
         }
-        if self.staged {
+        if staged {
             let region = BufferCopy {
                 src_offset: 0,
                 dst_offset: 0,
@@ -1368,7 +1404,7 @@ impl VulkanBackend {
         let mut y_off = 0u64;
         for j in jobs.iter() {
             let dw = j.dev.downcast_ref::<VkWeight>().unwrap();
-            unsafe { vk.vkCmdBindPipeline(st.cmd, BIND_POINT_COMPUTE, self.pipelines[dw.fmt]) };
+            unsafe { vk.vkCmdBindPipeline(st.cmd, BIND_POINT_COMPUTE, self.pipelines[dw.fmt * 2 + usize::from(gemv)]) };
             for c in &dw.chunks {
                 let push = Push {
                     n_out: dw.n_out as u32,
@@ -1389,7 +1425,7 @@ impl VulkanBackend {
                         std::mem::size_of::<Push>() as u32,
                         &push as *const Push as *const c_void,
                     );
-                    vk.vkCmdDispatch(st.cmd, (c.rows / TILE) as u32, (t_pad / TILE) as u32, 1);
+                    vk.vkCmdDispatch(st.cmd, (c.rows / rows) as u32, (t_pad / tokens) as u32, 1);
                 }
                 set += 1;
             }
@@ -1401,7 +1437,7 @@ impl VulkanBackend {
             });
             y_off += (t_pad * j.n_out * 4) as u64;
         }
-        if self.staged {
+        if staged {
             self.barrier(
                 st,
                 (PIPELINE_STAGE_COMPUTE, ACCESS_SHADER_WRITE),
@@ -1420,6 +1456,9 @@ impl VulkanBackend {
             unsafe { std::ptr::copy_nonoverlapping(st.yh.ptr.add(r.src_offset as usize), dst.as_mut_ptr() as *mut u8, dst.len() * 4) };
         }
         self.stats.calls.fetch_add(1, Ordering::Relaxed);
+        if gemv {
+            self.stats.gemv.fetch_add(1, Ordering::Relaxed);
+        }
         self.stats.copy_in_ns.fetch_add((t1 - t0).as_nanos() as u64, Ordering::Relaxed);
         self.stats.gpu_ns.fetch_add((t2 - t1).as_nanos() as u64, Ordering::Relaxed);
         self.stats.copy_out_ns.fetch_add(t2.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -1439,7 +1478,8 @@ impl Backend for VulkanBackend {
         }
         let ms = |a: &AtomicU64| a.load(Ordering::Relaxed) as f64 / 1e6;
         Some(format!(
-            "{n} submissions: copy-in {:.1} ms, gpu {:.1} ms, copy-out {:.1} ms",
+            "{n} submissions ({} GEMV): copy-in {:.1} ms, gpu {:.1} ms, copy-out {:.1} ms",
+            self.stats.gemv.load(Ordering::Relaxed),
             ms(&self.stats.copy_in_ns),
             ms(&self.stats.gpu_ns),
             ms(&self.stats.copy_out_ns)
@@ -1448,7 +1488,22 @@ impl Backend for VulkanBackend {
 
     fn wants(&self, n_out: usize, n_in: usize, t: usize) -> bool {
         let min_flops = if self.staged { MIN_FLOPS_STAGED } else { MIN_FLOPS_DIRECT };
-        t >= MIN_T && n_out.is_multiple_of(TILE) && n_in.is_multiple_of(32) && 2.0 * (t * n_out * n_in) as f64 >= min_flops
+        if t == 0 || n_in == 0 || n_out == 0 || !n_out.is_multiple_of(TILE) || !n_in.is_multiple_of(32) {
+            return false;
+        }
+        let elements = n_out.saturating_mul(n_in);
+        if t < MIN_T {
+            return self.hybrid_decode() && elements >= self.min_gemv;
+        }
+        2.0 * t as f64 * elements as f64 >= min_flops
+    }
+
+    fn hybrid_decode(&self) -> bool {
+        crate::gpu::decode_enabled()
+    }
+
+    fn wants_transient(&self, n_out: usize, n_in: usize, t: usize) -> bool {
+        t >= MIN_T && self.wants(n_out, n_in, t)
     }
 
     fn upload(&self, w: &WeightRef, n_out: usize, n_in: usize) -> Option<DeviceWeight> {
@@ -1456,26 +1511,30 @@ impl Backend for VulkanBackend {
     }
 
     fn matmul(&self, x: &[f32], t: usize, n_in: usize, jobs: &mut [Job]) -> bool {
-        if jobs.is_empty() || t == 0 || x.len() < t * n_in {
+        if jobs.is_empty() || t == 0 || n_in == 0 || x.len() / n_in < t {
             return false;
         }
-        let (mut widest, mut total) = (0, 0);
+        let (mut widest, mut total) = (0, 0usize);
         for j in jobs.iter() {
             match j.dev.downcast_ref::<VkWeight>() {
-                Some(dw) if dw.n_out == j.n_out && dw.n_in == n_in && j.y.len() >= t * j.n_out && Arc::ptr_eq(&dw.core, &self.core) => {}
+                Some(dw) if dw.n_out == j.n_out && dw.n_in == n_in && j.y.len() / dw.n_out >= t && Arc::ptr_eq(&dw.core, &self.core) => {}
                 _ => return false,
             }
             widest = widest.max(j.n_out);
-            total += j.n_out;
+            total = total.saturating_add(j.n_out);
         }
         // Tokens per submission: x and each job's y within a binding, x and all the y together
         // (one buffer each) within an allocation.
         let (range, alloc) = (self.range_limit as usize / 4, self.alloc_limit as usize / 4);
+        // A split batch and a pass shared between sessions must use the same reduction
+        // as the original request, including a short tail of a large GEMM.
+        let gemv = crate::gpu::asked_rows(t) < MIN_T;
+        let tile = if gemv { 1 } else { TILE };
         let step = (range / n_in.max(widest))
             .min(alloc / n_in.max(total))
-            .min(self.max_groups[1] as usize * TILE)
-            / TILE
-            * TILE;
+            .min((self.max_groups[1] as usize).saturating_mul(tile))
+            / tile
+            * tile;
         if step == 0 {
             return false;
         }
@@ -1483,7 +1542,7 @@ impl Backend for VulkanBackend {
         let mut row = 0;
         while row < t {
             let n = step.min(t - row);
-            if !self.pass(&mut st, &x[row * n_in..(row + n) * n_in], n, n_in, jobs, row) {
+            if !self.pass(&mut st, &x[row * n_in..(row + n) * n_in], n_in, jobs, row, gemv) {
                 return false;
             }
             row += n;
@@ -1530,6 +1589,7 @@ mod tests {
     /// Worst error of any row relative to that row's largest reference value.
     fn row_err(y: &[f32], r: &[f32], n: usize) -> f32 {
         assert_eq!(y.len(), r.len());
+        assert!(y.iter().chain(r).all(|v| v.is_finite()));
         y.chunks(n)
             .zip(r.chunks(n))
             .map(|(a, b)| {
@@ -1715,7 +1775,7 @@ mod tests {
             let (wa, wb) = (WeightRef::Bf16(&a), WeightRef::Q4(&q4));
             let (da, db) = (be.upload(&wa, 64, n_in).unwrap(), be.upload(&wb, 192, n_in).unwrap());
             let (ra, rb) = (dense_bf(&a), dense_q4(&q4));
-            for t in [40, 700, 40] {
+            for t in [1, 40, 700, 15, 40, 3] {
                 let x = input(t, n_in, &mut seed);
                 let (mut ya, mut yb) = (vec![0f32; t * 64], vec![0f32; t * 192]);
                 let mut jobs = [
@@ -1748,7 +1808,7 @@ mod tests {
             for group in [64, 32, 512] {
                 let (m, truth) = affine(n_out, n_in, group, &mut seed);
                 assert!(m.offsets.is_some());
-                for t in [64, 150, 37] {
+                for t in [1, 7, 64, 150, 37] {
                     let x = input(t, n_in, &mut seed);
                     let y = run_matmul(&be, &WeightRef::Q4(&m), n_out, n_in, &x, t);
                     // The offset and the f16 scale are rounded from the definition's values.
@@ -1756,6 +1816,9 @@ mod tests {
                     assert!(e < 1e-4, "group {group} t {t}: error {e} against the dequantized matrix");
                     let e = row_err(&y, &gemm_ref(&truth, n_out, n_in, &x, t), n_out);
                     assert!(e < 2e-2, "group {group} t {t}: error {e} against w = scale * q + bias");
+                    if t < 32 {
+                        continue;
+                    }
                     let mut c = vec![0f32; t * n_out];
                     kernels::matmul_quant_multi(&mut [(&m, &mut c[..])], &x, t);
                     let e = row_err(&y, &c, n_out);
@@ -1899,6 +1962,42 @@ mod tests {
             assert!(!be.matmul(&x, 16, 64, &mut [job(&w, &dev, &mut y[..15 * 64])]));
             assert!(!be.matmul(&x[..15 * 64], 16, 64, &mut [job(&w, &dev, &mut y)]));
             assert!(be.matmul(&x, 16, 64, &mut [job(&w, &dev, &mut y)]));
+        }
+    }
+
+    #[test]
+    fn short_rows_keep_the_same_reduction_when_combined_or_split() {
+        for mut be in backends() {
+            let mut seed = 17;
+            let (n, k, t) = (320, 352, 19);
+            let w = bf16(n * k, &mut seed);
+            let x = input(t, k, &mut seed);
+            let wr = WeightRef::Bf16(&w);
+            let alone: Vec<_> = x.chunks_exact(k).flat_map(|row| run_matmul(&be, &wr, n, k, row, 1)).collect();
+            assert!(row_err(&alone, &gemm_ref(&dense_bf(&w), n, k, &x, t), n) < 1e-5);
+            // 80 rows per dispatch, rounded down to 64. Three tokens at a time.
+            be.max_groups = [10, 3];
+            let before = be.stats.gemv.load(Ordering::Relaxed);
+            let joined = crate::gpu::rows_as(t, 1, || run_matmul(&be, &wr, n, k, &x, t));
+            assert_eq!(be.stats.gemv.load(Ordering::Relaxed) - before, t.div_ceil(3) as u64);
+            assert_eq!(joined, alone);
+            // The last three tokens in a split prompt pass still use GEMM.
+            let t = 67;
+            let x = input(t, k, &mut seed);
+            let prompt = run_matmul(&be, &wr, n, k, &x, t);
+            be.max_groups[1] = 1;
+            assert_eq!(run_matmul(&be, &wr, n, k, &x, t), prompt);
+        }
+    }
+
+    #[test]
+    fn short_rows_decline_transient_uploads_and_malformed_scales() {
+        for be in backends() {
+            assert!(!be.wants_transient(131072, 4096, 1));
+            assert!(be.wants_transient(4096, 4096, 64));
+            let mut m = quantize_q4(&[0; 64 * 64], 64, 64);
+            m.scales = qbuf(&[0; 64]);
+            assert!(be.upload(&WeightRef::Q4(&m), 64, 64).is_none());
         }
     }
 
