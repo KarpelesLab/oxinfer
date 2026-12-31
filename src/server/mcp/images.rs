@@ -57,13 +57,13 @@ impl History {
         Some(id)
     }
 
-    fn resolve(&mut self, owner: [u8; 32], id: &str, remaining: &mut usize) -> Result<String, &'static str> {
+    fn resolve(&mut self, owner: [u8; 32], id: &str, remaining: &mut usize) -> Result<&str, &'static str> {
         self.prune(Instant::now(), 0);
         let image = self.entries.iter().find(|e| e.owner == owner && e.id == id).ok_or(MISSING)?;
         *remaining = remaining
             .checked_sub(image.png.len())
             .ok_or("Combined images exceed the request size limit.")?;
-        Ok(image.png.to_string())
+        Ok(&image.png)
     }
 }
 
@@ -88,15 +88,53 @@ pub(super) fn remember(ctx: &Context<'_>, result: &mut Value) {
 }
 
 pub(super) fn resolve(ctx: &Context<'_>, name: &str, data: &mut Value) -> Result<(), String> {
+    // Resolve only native image inputs. Never substitute IDs in prompts,
+    // assistant text, tool arguments or other arbitrary JSON. All references
+    // in the request share one budget, including repeated IDs.
+    let mut remaining = ctx.api.opts.max_body;
+    let mut replace = |input: &mut Value, url: bool| -> Result<(), String> {
+        let Some(id) = input.as_str().filter(|s| s.starts_with("img_")) else {
+            return Ok(());
+        };
+        let prefix = if url { "data:image/png;base64," } else { "" };
+        remaining = remaining
+            .checked_sub(prefix.len())
+            .ok_or("Combined images exceed the request size limit.")?;
+        let key = owner(ctx.api, ctx.req).map_err(|_| MISSING)?;
+        let mut history = ctx.api.mcp_images.0.lock().unwrap_or_else(|e| e.into_inner());
+        let png = history.resolve(key, id, &mut remaining)?;
+        *input = Value::String(format!("{prefix}{png}"));
+        Ok(())
+    };
     let fields: &[&str] = match name {
         "edit_image" => &["image", "mask"],
         "segment" => &["image"],
         "depth" if data["kind"] != "video" => &["file"],
         "ocr" => &["file"],
+        "generate_video" => &["first_frame", "input_reference", "last_frame", "references"],
+        "chat" | "responses" | "messages" | "count_tokens" => {
+            let responses = name == "responses" || (name == "count_tokens" && data.get("input").is_some());
+            let field = if responses { "input" } else { "messages" };
+            let Some(messages) = data.get_mut(field).and_then(Value::as_array_mut) else {
+                return Ok(());
+            };
+            for message in messages {
+                if message["role"] != "user" {
+                    continue;
+                }
+                let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) else {
+                    continue;
+                };
+                for part in parts {
+                    if let Some(value) = image_part(part) {
+                        replace(value, true)?;
+                    }
+                }
+            }
+            return Ok(());
+        }
         _ => return Ok(()),
     };
-    // A repeated ID cannot expand an arbitrarily small request without bound.
-    let mut remaining = ctx.api.opts.max_body;
     for &field in fields {
         let Some(value) = data.get_mut(field) else { continue };
         let inputs = match value {
@@ -104,20 +142,43 @@ pub(super) fn resolve(ctx: &Context<'_>, name: &str, data: &mut Value) -> Result
             _ => std::slice::from_mut(value),
         };
         for input in inputs {
-            if let Some(id) = input.as_str().filter(|s| s.starts_with("img_")) {
-                let key = owner(ctx.api, ctx.req).map_err(|_| MISSING)?;
-                let png = ctx
-                    .api
-                    .mcp_images
-                    .0
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .resolve(key, id, &mut remaining)?;
-                *input = Value::String(png);
+            if name == "generate_video" {
+                let value = if field != "references" && input.get("image_url").is_some() {
+                    &mut input["image_url"]
+                } else {
+                    input
+                };
+                replace(url_value(value), true)?;
+            } else {
+                replace(input, false)?;
             }
         }
     }
     Ok(())
+}
+
+// Only rewrite the URL in a recognized image part. Preserve detail
+// flags and other siblings.
+fn image_part(part: &mut Value) -> Option<&mut Value> {
+    let keys: &[&str] = match part.get("type")?.as_str()? {
+        "image" if part.get("source").is_some() => {
+            let source = part.get_mut("source")?;
+            if source.get("type")? != "url" {
+                return None;
+            }
+            return source.get_mut("url");
+        }
+        "image" => &["image", "image_url", "url"],
+        "image_url" | "input_image" => &["image_url", "image"],
+        _ => return None,
+    };
+    let key = keys.iter().find(|&&key| part.get(key).is_some())?;
+    part.get_mut(*key).map(url_value)
+}
+
+// The HTTP API accepts either a string or {"url": "...", ...}.
+fn url_value(v: &mut Value) -> &mut Value {
+    if v.get("url").is_some() { &mut v["url"] } else { v }
 }
 
 #[cfg(test)]

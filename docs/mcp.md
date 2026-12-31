@@ -308,11 +308,34 @@ For example, replace the sample ID below with the value from the first call.
 {"model":"heretic","image":"img_…","prompt":"Change the teapot to blue","seed":42}
 ```
 
-You can mix IDs and inline images in a list. The same IDs work for
-`mask`, for `image` in segmentation and for `file` in OCR and still-image
-depth. Keep using the same MCP server and API key. The server resolves
-the pixels before routing, so an edit can run on a different worker.
+To ask a vision model about the same image, pass the ID as the URL of
+an image part in `oxinfer_chat`. Replace `omni` with a served model ID
+that advertises `image-input`, such as [MiniCPM-o](minicpmo.md).
+
+```json
+{"model":"omni","messages":[{"role":"user","content":[
+  {"type":"image_url","image_url":{"url":"img_…"}},
+  {"type":"text","text":"What color is the teapot?"}
+]}]}
+```
+
+You can mix IDs and inline images. Keep using the same MCP server and
+API key. The following inputs also accept an ID.
+
+| Tool | Where to put the ID |
+|---|---|
+| `oxinfer_responses` | `image_url` of a user `input_image` part |
+| `oxinfer_messages` | `source.url` of a user image block with `source.type` set to `url` |
+| `oxinfer_count_tokens` | The corresponding Responses or Messages field |
+| `oxinfer_generate_video` | `first_frame`, `last_frame` or an image in `references`, where the pipeline accepts it |
+| `oxinfer_edit_image`, `oxinfer_segment` | `image`, or `mask` when editing |
+| `oxinfer_ocr`, `oxinfer_depth` | `file` for a still image |
+
+The server resolves the pixels before routing, so a follow-up can run on a different worker.
 This requires no filesystem access, URL fetch or transfer through the model's context.
+The expanded request counts against the server's normal body limit.
+Any storage enabled for the destination API, such as saved Responses,
+applies to that request independently of the ID's lifetime.
 
 The server keeps up to 128 images and 64 MiB of encoded PNGs in memory
 across callers. IDs expire after 30 minutes, on eviction or on restart.

@@ -526,6 +526,36 @@ fn stored_pngs_follow_the_callers_key_even_with_mixed_inline_files() {
     let mut ocr = json!({"file":first});
     images::resolve(&caller, "ocr", &mut ocr).unwrap();
     assert_eq!(ocr["file"], "YQ==");
+    let mut chat = json!({"messages":[{"role":"user","content":[
+        {"type":"text","text":first},
+        {"type":"image_url","image_url":{"url":first,"detail":"high"}},
+        {"type":"image_url","image_url":"data:image/png;base64,Yw=="}
+    ]}]});
+    assert!(images::resolve(&other, "chat", &mut chat).is_err());
+    images::resolve(&caller, "chat", &mut chat).unwrap();
+    let parts = &chat["messages"][0]["content"];
+    assert_eq!(parts[0]["text"], *first);
+    assert_eq!(parts[1]["image_url"], json!({"url":"data:image/png;base64,YQ==","detail":"high"}));
+    assert_eq!(parts[2]["image_url"], "data:image/png;base64,Yw==");
+    for name in ["responses", "count_tokens"] {
+        let mut body = json!({"input":[{"role":"user","content":[{"type":"input_image","image_url":second}]}]});
+        images::resolve(&caller, name, &mut body).unwrap();
+        assert_eq!(body["input"][0]["content"][0]["image_url"], "data:image/png;base64,Yg==");
+    }
+    for name in ["messages", "count_tokens"] {
+        let mut body = json!({"messages":[{"role":"user","content":[{"type":"image","source":{"type":"url","url":first}}]}]});
+        images::resolve(&caller, name, &mut body).unwrap();
+        assert_eq!(body["messages"][0]["content"][0]["source"]["url"], "data:image/png;base64,YQ==");
+    }
+    let mut video = json!({"first_frame":first,"last_frame":{"image_url":second},"references":[second,{"url":first}],"prompt":second});
+    images::resolve(&caller, "generate_video", &mut video).unwrap();
+    assert_eq!(video["first_frame"], "data:image/png;base64,YQ==");
+    assert_eq!(video["last_frame"]["image_url"], "data:image/png;base64,Yg==");
+    assert_eq!(
+        video["references"],
+        json!(["data:image/png;base64,Yg==",{"url":"data:image/png;base64,YQ=="}])
+    );
+    assert_eq!(video["prompt"], *second);
 }
 
 #[test]

@@ -3,7 +3,8 @@
 For a repeatable [release comparison and CPU/CUDA agreement check](#release-comparison-and-greedy-agreement),
 use the local benchmark examples and a single checkpoint.
 See also the [AVX-512 GGUF measurements](performance-cpu-gguf.md),
-[Vulkan single-session comparisons](performance-vulkan.md) and
+[Vulkan single-session comparisons](performance-vulkan.md),
+[Metal batching measurements](metal-batching.md) and
 [CUDA batching measurements](cuda-plans.md#qwen35-moe-groups-of-9-to-16-sessions).
 
 Decode is memory-bandwidth bound: every generated token streams all dense weights once.

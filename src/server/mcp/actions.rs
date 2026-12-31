@@ -11,13 +11,13 @@ pub(super) fn tools(_ctx: &Context<'_>) -> Vec<Value> {
     let int = json!({"type":"integer"});
     let flag = json!({"type":"boolean"});
     let messages = json!({"type":"array","items":{"type":"object"},"minItems":1,
-        "description":"Conversation turns, e.g. [{\"role\":\"user\",\"content\":\"Hello\"}]. For vision use text and image_url content parts with data:image/png;base64,… URLs."});
+        "description":"Conversation turns, e.g. [{\"role\":\"user\",\"content\":\"Hello\"}]. For vision use text and image_url parts. Set image_url.url to an earlier image_id from this server and key or a data:image/png;base64,… URL. In Anthropic image blocks use source.type=url and source.url."});
     let functions = json!({"type":"array","items":{"type":"object"},"description":"Native tool definitions. The caller executes any returned calls and supplies their results on the next turn."});
     let inputs = json!({"type":["string","array"],"description":"Text or a list of native input items."});
     let file = json!({"type":"string","description":"Base64 file contents or a data:MIME;base64,… URL."});
     let files = json!({"oneOf":[file,{"type":"array","items":file,"minItems":1}]});
     let picture = json!({"type":"string","description":"An earlier image_id from the same server and API key, inline base64 or a data:image/... URL."});
-    let refs = json!({"type":"array","items":{"type":"string"},"description":"Media references in order. Prefer inline data: URLs."});
+    let refs = json!({"type":"array","items":{"type":"string"},"description":"Media references in order. Images may be earlier image_id values. Use data: URLs for inline media."});
     let mut out = Vec::new();
     let mut inference = |name: &str, desc: &str, mut props: Value, required: &[&str]| {
         props["model"] = json!({"type":"string","minLength":1,"description":"Served model ID."});
@@ -44,7 +44,7 @@ pub(super) fn tools(_ctx: &Context<'_>) -> Vec<Value> {
     );
     inference(
         "responses",
-        "Create an OpenAI Response from text or input items. Use text.format for structured output, store for later retrieval and previous_response_id to continue. With response storage enabled, set background to poll with oxinfer_stored_response or cancel with oxinfer_cancel_response.",
+        "Create an OpenAI Response from text or input items. An input_image part can use an earlier image_id as its image_url. Use text.format for structured output, store for later retrieval and previous_response_id to continue. With response storage enabled, set background to poll with oxinfer_stored_response or cancel with oxinfer_cancel_response.",
         json!({"input":inputs,"instructions":text,"tools":functions,"text":{"type":"object","examples":[{"format":{"type":"json_object"}}]},"previous_response_id":text,"store":flag,"background":flag,
             "max_output_tokens":int,"temperature":number}),
         &["input"],
@@ -172,7 +172,7 @@ pub(super) fn tools(_ctx: &Context<'_>) -> Vec<Value> {
     );
     inference(
         "generate_video",
-        "Start a video job. Supply a prompt and optionally inline media data URLs. Joi requires first_frame (portrait), accepts audio_input (speech) or seconds (silent clip), and takes an optional motion prompt. Omit other settings for Joi. LongCat avatar requires prompt and audio_input, optionally first_frame. Use 4n+1 frames (5 to 93) and 8 steps. Poll oxinfer_video_jobs with the returned id.",
+        "Start a video job. Use data URLs for inline media. Frames and image references also accept image_id from generation or editing. Joi requires first_frame (portrait), accepts audio_input (speech) or seconds (silent clip), and takes an optional motion prompt. Omit other settings for Joi. LongCat avatar requires prompt and audio_input, optionally first_frame. Use 4n+1 frames (5 to 93) and 8 steps. Poll oxinfer_video_jobs with the returned id.",
         json!({"prompt":text,"seconds":{"type":"number","minimum":0.1,"maximum":60},"frames":{"type":"integer","minimum":1,"maximum":1441},
             "size":{"type":"string","description":"WIDTHxHEIGHT in multiples of 32, e.g. 1024x576."},
             "steps":{"type":"integer","minimum":2,"maximum":200},"seed":int,"first_frame":text,"last_frame":text,"references":refs,
