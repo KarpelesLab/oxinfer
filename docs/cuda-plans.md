@@ -217,3 +217,39 @@ on eight sessions after 2100 prompt tokens was similar, 179.7 and
 179.3 tokens/s before, 180.2 and 178.8 after. The 154 tokens in the
 QSA boundary check above matched again, as did `pf_check` traces
 with `OXINFER_CUDA_QSA_FA=0` exercising the split prompt path.
+
+## Mistral 5 index and router
+
+On GB10 the 128-wide indexer for four or eight heads can copy four
+floats at a time from the host into shared memory. The router overlaps
+copies of its next 32 columns with its dot products on a full tile of
+32 experts and 32 tokens. Both paths keep the host's eight independent
+sums and their rounding order. Inputs starting between aligned groups
+of four floats still work through the scalar paths.
+
+These are median microseconds for 31 calls after five warmups in two
+rounds run in opposite orders. The measurements include the backend's
+host checks. The indexer scored 32 queries ending at the indicated key
+count. The router computed logits for 512 experts and 1024 tokens.
+
+| Operation | Earlier | With aligned copies |
+|---|---:|---:|
+| Index, 4 heads, 16384 keys | 120 / 119 | 108 / 108 |
+| Index, 4 heads, 131072 keys | 848 / 842 | 700 / 697 |
+| Index, 8 heads, 16384 keys | 211 / 210 | 191 / 192 |
+| Index, 8 heads, 131072 keys | 1535 / 1515 | 1316 / 1324 |
+| Router, 3072 inputs | 1077 / 1080 | 502 / 502 |
+| Router, 5632 inputs | 1989 / 2033 | 896 / 894 |
+
+NemoChonk Nano 95B A7B Preview processed 16384 prompt tokens at
+530.6 / 527.9 tokens/s before and 536.2 / 534.2 after. The binary
+hidden states, logits and selected positions matched at 4096 and
+16384 tokens. Rewinding to the prompt and repeating 12 steps gave
+the same 3145728 logits in each run.
+
+```sh
+for i in $(seq 1 12); do cat tools/bench/corpus.txt docs/sessions.md; done > /tmp/nano-corpus.txt
+cargo build --profile ci --example mistral5_check
+target/ci/examples/mistral5_check --long "$NANO" /tmp/nano-corpus.txt 16384 \
+    --chunk 1024 --steps 12 --dump nano.bin --dump-hidden nano.hidden --locks
+```

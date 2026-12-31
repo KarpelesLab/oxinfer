@@ -2497,7 +2497,7 @@ pub struct CudaBackend {
     /// other bits than the host once: [`Backend::index_scores`] declines from then on).
     index: std::sync::OnceLock<usize>,
     /// Exact router for unified-memory prompt passes.
-    router: std::sync::OnceLock<usize>,
+    router: std::sync::OnceLock<(usize, usize)>,
     router_off: std::sync::atomic::AtomicBool,
     sparse: sparse::Sparse,
     gdp: gdp::Gdp,
@@ -4966,11 +4966,20 @@ __device__ __forceinline__ void score_tile(const float* q, const float* w, const
     // group of eight lanes covers all 32 banks.
     constexpr bool vectors = __CUDA_ARCH__ == 1210 && heads != 0;
     constexpr u32 width = vectors ? 4 : 1;
-    for (u32 i = threadIdx.x; i < np * d; i += blockDim.x) {
-        u32 col = wide ? i ^ ((i >> 7) * width) : i;
-        sk[col] = keys[(u64)p0 * d + i];
+    if (vectors && !(((u64)q | (u64)keys) & 15u)) {
+        // Whole float4s across the host mapping too. With d = 128, XOR
+        // the float4 index by the key number, as in the scalar copy below.
+        for (u32 i = threadIdx.x; i < np * 32; i += blockDim.x)
+            ((float4*)sk)[i ^ (i >> 5)] = ((const float4*)keys)[(u64)p0 * 32 + i];
+        for (u32 i = threadIdx.x; i < nr * ni * 32; i += blockDim.x)
+            ((float4*)sq)[i] = ((const float4*)q)[(u64)r0 * ni * 32 + i];
+    } else {
+        for (u32 i = threadIdx.x; i < np * d; i += blockDim.x) {
+            u32 col = wide ? i ^ ((i >> 7) * width) : i;
+            sk[col] = keys[(u64)p0 * d + i];
+        }
+        for (u32 i = threadIdx.x; i < nr * ni * d; i += blockDim.x) sq[i] = q[(u64)r0 * ni * d + i];
     }
-    for (u32 i = threadIdx.x; i < nr * ni * d; i += blockDim.x) sq[i] = q[(u64)r0 * ni * d + i];
     __syncthreads();
     u32 j = threadIdx.x / TP, pp = threadIdx.x % TP;
     if (j >= nr || pp >= np) return;
@@ -6056,18 +6065,27 @@ impl Backend for CudaBackend {
         {
             return false;
         }
-        let f = *self.router.get_or_init(|| {
+        let (plain, vector) = *self.router.get_or_init(|| {
             let src = include_str!("cuda_router.cu");
             let Ok(module) = self.cached_module_as(src, "router-{sm}", "router.cu", false) else {
-                return 0;
+                return (0, 0);
             };
-            let mut f = std::ptr::null_mut();
-            // SAFETY: a module of this context and a name of its source.
-            match unsafe { self.cu.cuModuleGetFunction(&mut f, module, c"router_logits".as_ptr()) } {
-                0 => f as usize,
-                _ => 0,
-            }
+            let get = |name| self.module_kernel(module, name).map_or(0, |f| f as usize);
+            let vector = if self.sm == (12, 1) && self.integrated {
+                get("router_logits4")
+            } else {
+                0
+            };
+            (get("router_logits"), vector)
         });
+        // The pipelined kernel copies whole 32 × 32 tiles in aligned
+        // groups of four floats. The row width is a multiple of 32 above.
+        let f =
+            if vector != 0 && t.is_multiple_of(32) && ne.is_multiple_of(32) && (router.as_ptr() as usize | x.as_ptr() as usize) & 15 == 0 {
+                vector
+            } else {
+                plain
+            };
         if f == 0 {
             return false;
         }
@@ -8497,7 +8515,7 @@ mod tests {
     fn router_logits_are_the_hosts_bits() {
         let Some(be) = backend() else { return };
         let mut seed = 49;
-        for (t, ne, h) in [(1, 1, 32), (32, 32, 512), (67, 97, 96), (129, 65, 3072)] {
+        for (t, ne, h) in [(1, 1, 32), (32, 32, 512), (64, 64, 3072), (67, 97, 96), (129, 65, 3072)] {
             let mut w: Vec<f32> = (0..ne * h).map(|_| rnd(&mut seed)).collect();
             let mut x: Vec<f32> = (0..t * h).map(|_| rnd(&mut seed)).collect();
             w[..h].fill(-0.0);
@@ -8510,6 +8528,14 @@ mod tests {
             if !be.router_logits(&w, &x, h, t, &mut out[1..=t * ne]) {
                 assert!(!be.host_rows, "declined exact router on a unified-memory device");
                 return;
+            }
+            if t == 64 {
+                // Unaligned inputs on an otherwise complete tile.
+                let mut shifted = vec![0.0];
+                shifted.extend_from_slice(&x);
+                let mut other = vec![0f32; t * ne];
+                assert!(be.router_logits(&w, &shifted[1..], h, t, &mut other));
+                assert!(other.iter().zip(&out[1..]).all(|(x, y)| x.to_bits() == y.to_bits()));
             }
             assert_eq!((out[0], out[t * ne + 1]), (-7.0, -7.0));
             for (r, row) in x.chunks_exact(h).enumerate() {
@@ -8583,6 +8609,25 @@ mod tests {
                 assert!(!be.host_rows, "index_scores declined on a device that reads the host's pages");
                 eprintln!("this device does not read the host's memory in place: skipped");
                 return;
+            }
+            if d == 128 && matches!(ni, 4 | 8) {
+                // A subslice can be aligned only to f32. Either input
+                // starting a float later must keep the same scores.
+                let mut shifted = Vec::with_capacity(keys.len().max(q.len()) + 1);
+                let mut other = vec![-7f32; out.len()];
+                for query in [false, true] {
+                    shifted.clear();
+                    shifted.push(0.);
+                    shifted.extend_from_slice(if query { &q } else { &keys });
+                    let (qs, ks) = if query {
+                        (&shifted[1..], &keys[..])
+                    } else {
+                        (&q[..], &shifted[1..])
+                    };
+                    other.fill(-7.);
+                    assert!(be.index_scores(qs, &w, ks, d, ni, &counts, stride, &mut other));
+                    assert!(out.iter().zip(&other).all(|(x, y)| x.to_bits() == y.to_bits()));
+                }
             }
             for (r, &c) in counts.iter().enumerate() {
                 for p in 0..c {
