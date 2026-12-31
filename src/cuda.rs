@@ -11916,6 +11916,20 @@ mod tests {
             // At 32 tokens and more the fast prefill plan groups the experts. Explicitly
             // request int8 here so the optional IQ1/IQ2 grouped GEMMs are exercised too.
             let fast = decode::with_pf_i8(true, || decode::with_pf_exact(false, || be.build_plan_pf(&g, 2048))).expect("fast prefill plan");
+            if matches!(kg, Q4_K | IQ4_XS) {
+                // Force 16- and 17-row tails after a full tile. Splitting
+                // at 32 keeps both steps grouped and avoids short tails.
+                for n in [80, 81] {
+                    let rows = xin[..h].repeat(n);
+                    let zeros = vec![0f32; n * inter];
+                    let together = run_on(&fast, &[n], &rows, &zeros);
+                    let split = run_on(&fast, &[32, n - 32], &rows, &zeros);
+                    assert!(
+                        together.iter().zip(&split).all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "{kg} / {kd}: {n} rows"
+                    );
+                }
+            }
             if matches!(kg, Q4_K | IQ1_S | IQ2_S | IQ2_XXS) {
                 // Identical rows go to the same experts. Split the 65 rows (a full tile and
                 // a tail) at the 32-row cutoff for gemmqx_K. Zero the shared expert's input

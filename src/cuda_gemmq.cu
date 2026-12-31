@@ -649,6 +649,16 @@ __device__ __forceinline__ void gemmq_body(const W& w, const W& w2, const GemmQ&
     }
 }
 
+// Formats with GB10 tiles for small groups of routed experts.
+template <int K>
+__device__ __forceinline__ constexpr bool gq_small_group() {
+#if __CUDA_ARCH__ == 1210
+    return K == K_Q4_K || K == K_Q5_K || K == K_Q6_K || K == K_IQ4_XS;
+#else
+    return false;
+#endif
+}
+
 // ---- `gemmq*_K` over groups of KS steps (a 256-wide superblock at KS 8): one stage of shared
 // memory holds a group of the tile's activations and weights, every load of the group is issued
 // at once (their latencies overlap: a step with its own loads and barrier is bound by them when
@@ -661,7 +671,7 @@ __device__ __forceinline__ void gemmg_seg(const W& w, const W& w2, const GemmQ& 
     constexpr int WMW = NTH / 32 / WNW, RPW = BM / WMW;
     constexpr int MT = RPW / 16, NT = BN / (8 * WNW);
     constexpr int QS = 32 * KS + 16; // bytes per shared row: ldmatrix rows on distinct banks
-    constexpr int TPA = NTH / BM;    // threads per row of activations
+    constexpr int TPA = NTH / BM > KS ? KS : NTH / BM; // threads per row of activations
     constexpr int UB = 4;            // weight blocks loaded before they are unpacked
     static_assert(NTH == 2 * BN && NTH % BM == 0 && KS % TPA == 0 && KS % UB == 0, "tile");
     extern __shared__ __align__(16) u8 gq_dyn[];
@@ -683,6 +693,18 @@ __device__ __forceinline__ void gemmg_seg(const W& w, const W& w2, const GemmQ& 
     u32 br = tid >> 1, bh = tid & 1;
     bool bok;
     const u8* wrow = gq_wrow<BN, WNW, PAIR>(w, w2, p, n0, br, bok);
+    auto prefetch = [&](u32 kg) {
+        // Only whole groups. A partial group might end at the last
+        // byte of the allocation.
+        if (kg < kg1 && (kg + 1) * KS <= nb && bok) {
+            constexpr u32 GB = qgbytes<K>() * (KS / qgroup<K>());
+            for (u32 o = 64 * bh; o < GB + 64; o += 128) prefetch_l1(wrow + (u64)GB * kg + min(o, GB - 1));
+        }
+    };
+    // Start the first weight loads before the activation copies.
+    if constexpr (gq_small_group<K>()) {
+        if (map) prefetch(kg0);
+    }
     float acc[MT][NT][4];
 #pragma unroll
     for (int a = 0; a < MT; a++)
@@ -697,6 +719,10 @@ __device__ __forceinline__ void gemmg_seg(const W& w, const W& w2, const GemmQ& 
         u32 b0 = kg * KS, jn = qgroup<K>() == KS ? KS : min((u32)KS, nb - b0);
 #pragma unroll
         for (int i = 0; i < KS / TPA; i++) {
+            // On a 16-row tile only the first 128 threads stage activations.
+            if constexpr (NTH / TPA > BM) {
+                if (ar >= BM) break;
+            }
             u32 j = ap + TPA * i;
             bool ok = aok && j < jn;
             cp16(Aq + ar * QS + 32 * j, xq + 32 * (b0 + j), ok);
@@ -720,13 +746,7 @@ __device__ __forceinline__ void gemmg_seg(const W& w, const W& w2, const GemmQ& 
                 if (bh == 0) Bx[j * BN + br] = s;
             }
         }
-        if (kg + 1 < kg1 && (kg + 2) * KS <= nb && bok) {
-            // The next group's weight bytes on their way (a whole group, so nothing past the
-            // row): they come from memory, not from a cache, when the matrix is first read in
-            // the step.
-            constexpr u32 GB = qgbytes<K>() * (KS / qgroup<K>());
-            for (u32 o = 64 * bh; o < GB + 64; o += 128) prefetch_l1(wrow + (u64)GB * (kg + 1) + min(o, GB - 1));
-        }
+        prefetch(kg + 1);
         asm volatile("cp.async.wait_group 0;");
         __syncthreads();
         for (u32 j = 0; j < jn; j++) gq_step<K, MT, NT>(acc, Aq + 32 * j, Ax + j * BM, Bq + 32 * j, Bx + j * BN, QS, wm, wn, lane);
@@ -766,6 +786,12 @@ __device__ __forceinline__ void gemmqx_body(const W* tab, GemmQ p, const u32* li
     // Short groups and the tails of busy experts often leave half a tile empty. Keep
     // the same weight loads and order of sums, with one row of MMAs per warp in place
     // of two. All threads of the block take the same branch.
+    if constexpr (gq_small_group<K>()) {
+        if (p.rows <= 16) {
+            gemmg_seg<K, 16, 128, 256, 8, false, 8>(w, w, p, 0, n0, 0, ng, nullptr, 0, list + d[1], adiv);
+            return;
+        }
+    }
     if (p.rows <= 32)
         gemmg_seg<K, 32, 128, 256, 4, false, 8>(w, w, p, 0, n0, 0, ng, nullptr, 0, list + d[1], adiv);
     else

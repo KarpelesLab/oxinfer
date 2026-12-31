@@ -639,3 +639,34 @@ On Qwen4 the 1118 corpus tokens and 256 tokens starting at position
 2046 matched solo logits. Qwen4, MiniCPM5 and Qwen3.8 each matched the
 7102 hidden rows, chunk logits, 12 forced steps and 48 greedy steps
 with top 20 log probabilities after 160, 512 and 2100 prompt tokens.
+
+## Short groups of routed experts
+
+On GB10 the grouped prompt GEMM for Q4_K, Q5_K, Q6_K and IQ4_XS
+prefetches the first 256 columns of weights before copying the
+activations. When an expert has at most 16 tokens left, the block
+takes a 16-row tile. Half its threads load the activation rows and
+all eight warps multiply them. A test compares 16- and 17-token
+tails against a split that leaves no short tail.
+
+Prompt tokens/s for Qwen4-35B-A3B UD-Q4_K_M and MiniCPM5-15B-A2.5B
+Q4_K_M. Each entry gives the median of seven runs in each of two
+rounds in opposite orders after warmups.
+
+| Model | Tokens | Original | First tile prefetched, 16-row tails |
+|---|---:|---:|---:|
+| Qwen4 | 160 | 1058.3 / 1070.1 | 1112.2 / 1102.6 |
+| Qwen4 | 512 | 1976.8 / 1996.7 | 2049.1 / 2034.1 |
+| Qwen4 | 2048 | 2690.3 / 2708.4 | 2705.1 / 2695.7 |
+| MiniCPM5 | 160 | 2371.3 / 1808.9 | 2499.8 / 2510.4 |
+| MiniCPM5 | 512 | 4200.6 / 4209.4 | 4326.8 / 4324.9 |
+| MiniCPM5 | 2048 | 5266.7 / 5296.9 | 5373.7 / 5369.5 |
+
+```sh
+target/ci/examples/parity_bench "$MODEL" pp=160,512,2048 tg=0 reps=7 device=cuda lookup=0 draft=none mtp=0
+```
+
+For Qwen4, Nsight Systems recorded 1080 grouped launches in the 512- and
+2048-token profile with three repetitions. They took 1088 ms in place
+of 1169 ms. The 160-token MiniCPM5 control varied widely. The hidden
+rows, logits and greedy traces above matched on all three models.
