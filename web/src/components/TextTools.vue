@@ -4,7 +4,7 @@ import { store } from '../lib/native.js';
 import ModelPicker from './ModelPicker.vue';
 
 const emit = defineEmits(['manage']);
-const model = computed({ get: () => store.chosen.chat || '', set: (value) => { store.chosen.chat = value; } });
+const model = computed({ get: () => store.chosen.language || '', set: (value) => { store.chosen.language = value; } });
 const action = ref('tokenize');
 const labels = { tokenize: 'Tokenize', detokenize: 'Detokenize', completions: 'Complete' };
 const prompt = ref('');
@@ -93,7 +93,7 @@ async function run() {
 <template>
   <main class="layout">
     <aside class="side">
-      <ModelPicker v-model="model" kind="chat" title="Language model" @manage="emit('manage')" />
+      <ModelPicker v-model="model" kind="language" title="Language model" @manage="emit('manage')" />
       <section>
         <h2>Text tools</h2>
         <label class="block">Action

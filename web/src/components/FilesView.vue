@@ -1,7 +1,7 @@
 <script setup>
 import { computed, onBeforeUnmount, ref } from 'vue';
 import { store, fmtBytes } from '../lib/native.js';
-import { expired } from '../lib/files.js';
+import { expired, linkExpired } from '../lib/files.js';
 
 const files = store.api.files;
 const pending = ref([]);
@@ -123,7 +123,8 @@ onBeforeUnmount(() => { clearInterval(timer); controller?.abort(); });
           <div v-else class="row-actions wrap">
             <template v-if="!file.expired">
               <button class="link" @click="copy(file)">{{ copied === file.file_id ? 'ID copied' : 'Copy ID' }}</button>
-              <a :href="file.download_url" :download="file.name" referrerpolicy="no-referrer">Download</a>
+              <span v-if="linkExpired(file, now)" class="hint">Refresh the link to download.</span>
+              <a v-else :href="file.download_url" :download="file.name" referrerpolicy="no-referrer">Download</a>
               <button class="link" :disabled="!!busy" @click="lookup(file.file_id)">Refresh link</button>
             </template>
             <button class="link" :disabled="!!busy" @click="file.expired ? remove(file) : deleting = file.file_id">{{ file.expired ? 'Dismiss' : 'Delete' }}</button>

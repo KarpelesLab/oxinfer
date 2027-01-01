@@ -219,22 +219,38 @@ const chatModel = computed({
 });
 const chatModelInfo = computed(() => modelsOf('chat').find((m) => m.id === chatModel.value));
 const httpSession = computed(() => (native.value && chatModel.value ? new HttpChat(store.api, chatModel.value) : null));
+// Janus is an image pipeline with its own text-and-image chat interface.
+const imageChat = computed(() => chatModelInfo.value?.kind === 'image');
 const nativeSystem = ref('');
+watch(imageChat, resetNativeSystem);
 
 function resetNativeSystem() {
-  nativeSystem.value = systemPrompt({ tools: toolsOn.value, native: store.status?.platform || 'this computer', modelName: chatModelInfo.value?.id || '' });
+  nativeSystem.value = systemPrompt({ tools: toolsOn.value && !imageChat.value, native: store.status?.platform || 'this computer', modelName: chatModelInfo.value?.id || '' });
+}
+
+// The unauthenticated probe can hide capabilities. Check again with the
+// saved key, a key supplied in the URL fragment or a newly submitted key.
+async function refreshInfo() {
+  if (!store.api.key) return;
+  try {
+    const info = await store.api.get('api/web/info');
+    if (info.oxinfer) store.info = store.api.info = backend.value.info = info;
+  } catch {
+    // The status request below handles invalid keys and connection errors.
+  }
 }
 
 async function saveKey() {
   store.api.setKey(keyDraft.value.trim());
   keyDraft.value = '';
+  await refreshInfo();
   await refresh();
   fitMode();
 }
 
 // The page shows what the key it holds may do: a mode that is not one of them gives way.
 function fitMode() {
-  if (!modes.value.includes(mode.value)) mode.value = userKey.value ? 'chat' : 'models';
+  if (!store.needKey && !modes.value.includes(mode.value)) mode.value = userKey.value ? 'chat' : 'models';
 }
 
 // Status can arrive before the rest of refresh() (in particular the cluster list).
@@ -253,6 +269,7 @@ onMounted(async () => {
     document.title = host ? `oxinfer on ${host}` : 'oxinfer: local models';
     const api = new HttpApi(backend.value.info);
     setup(api, backend.value.info);
+    await refreshInfo();
     await refresh();
     startPolling();
     if (!params.get('mode')) mode.value = modelsOf('chat').some((m) => m.loaded) ? 'chat' : 'models';
@@ -311,6 +328,7 @@ onMounted(async () => {
       <ChatView
         v-else-if="mode === 'chat'"
         :session="httpSession"
+        :image-chat="imageChat"
         :model-name="chatModel"
         :model-source="chatModelInfo?.source"
         :ready="!!chatModelInfo"

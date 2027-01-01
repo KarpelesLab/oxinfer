@@ -22,6 +22,10 @@ export function expired(file) {
   return !!file.expires_at && Number(file.expires_at) * 1000 <= Date.now();
 }
 
+export function linkExpired(file, now = Date.now()) {
+  return !!file.url_expires_at && Number(file.url_expires_at) * 1000 <= now;
+}
+
 export function appendMedia(form, key, file, filename) {
   if (file.file_id) form.append(key, validId(file.file_id));
   else if (filename && filename !== file.name) form.append(key, file, filename);
@@ -69,7 +73,7 @@ export class TemporaryFiles {
     const id = validId(data.file_id || data.id);
     const download_url = signedUrl(data.download_url, this.api.base);
     const item = {
-      file_id: id, download_url, expires_at: data.expires_at,
+      file_id: id, download_url, expires_at: data.expires_at, url_expires_at: data.url_expires_at,
       name: data.filename || fallback.name || id,
       type: data.content_type || fallback.type || 'application/octet-stream',
       size: data.bytes ?? fallback.size,
@@ -96,6 +100,7 @@ export class TemporaryFiles {
     const cached = this.uploads.get(file);
     const item = cached && this.items.find((v) => v.file_id === cached && !expired(v));
     if (item) return item;
+    if (!file.size) throw new Error(`${filename} is empty.`);
     if (this.maxBytes && file.size > this.maxBytes) throw new Error(`${filename} exceeds this server’s upload limit.`);
     const key = this.api.key;
     const content_type = file.type || 'application/octet-stream';

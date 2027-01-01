@@ -54,7 +54,7 @@ export function imageFeatures(model) {
   const upscale = has('upscaling');
   const control = model?.control_type === 'controlnet';
   const edit = control ? false : world ? world !== 'text' : !known || layered || upscale || has('image-to-image') || has('image-edit') || has('inpainting');
-  const requiresImage = world ? world !== 'text' : edit && known && !has('text-to-image');
+  const requiresImage = model?.control_type === 'flux' ? false : world ? world !== 'text' : edit && known && !has('text-to-image');
   const mask = world ? world !== 'text' : !known || has('inpainting');
   const requiresMask = world ? world === 'scene' || world === 'sky' : requiresImage && mask && !has('image-edit') && !has('image-to-image');
   return { edit, requiresImage, mask, requiresMask, layered, upscale, strength: !known || has('image-to-image') };
@@ -110,7 +110,7 @@ export class HttpImage {
     if (!Number.isInteger(count) || count < 1 || count > 10) throw new Error('Choose 1 to 10 images.');
     if (!layered && count > 1) settings.n = count;
     if (this.api.files?.reference()) settings.file_mode = 'reference';
-    if (p.control) Object.assign(settings, opt('control_scale', p.controlScale));
+    if (p.control) Object.assign(settings, opt('control_scale', p.controlScale), opt('control_start', p.controlStart), opt('control_end', p.controlEnd));
     for (const [key, value] of Object.entries(p.options || {})) Object.assign(settings, opt(key, value));
     let r;
     if (p.image) {
@@ -130,7 +130,9 @@ export class HttpImage {
       r = await this.api.raw('v1/images/edits', { method: 'POST', body: f, signal });
     } else {
       if (p.control) {
-        settings.control_image = await this.api.files.dataUrl(p.control, signal);
+        const inputs = [];
+        for (const file of [p.control, ...p.extraControls || []]) inputs.push(await this.api.files.dataUrl(file, signal));
+        settings.control_image = inputs.length === 1 ? inputs[0] : inputs;
         if (p.controlMask) settings.mask = await this.api.files.dataUrl(p.controlMask, signal);
       }
       r = await this.api.raw('v1/images/generations', {

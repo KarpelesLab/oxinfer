@@ -80,6 +80,9 @@ const references = ref([]);
 const control = ref(null);
 const controlScale = ref('');
 const controlMask = ref(null);
+const extraControls = ref([]);
+const controlStart = ref('');
+const controlEnd = ref('');
 const options = ref({});
 const count = ref(1);
 const customWidth = ref(1024);
@@ -110,7 +113,7 @@ const nativeModel = computed({ get: () => store.chosen.image || '', set: (v) => 
 const current = computed(() => props.native && modelsOf('image').find((m) => m.id === nativeModel.value));
 const features = computed(() => imageFeatures(current.value));
 const type = computed(() => current.value?.control_type);
-const extraSources = computed(() => !world.value && current.value?.capabilities?.includes('image-edit') && current.value?.capabilities?.includes('text-to-image'));
+const extraSources = computed(() => !type.value && !world.value && current.value?.capabilities?.includes('image-edit') && current.value?.capabilities?.includes('text-to-image'));
 const world = computed(() => current.value?.world_mode);
 const layered = computed(() => features.value.layered);
 const promptText = computed({
@@ -148,7 +151,8 @@ if (props.native) {
       session.value?.stop();
       count.value = 1;
       control.value = controlMask.value = null;
-      controlScale.value = '';
+      controlStart.value = controlEnd.value = controlScale.value = '';
+      extraControls.value = [];
       options.value = {};
       references.value = [];
       size.value = current.value?.capabilities?.includes('text') || type.value ? 0 : 512;
@@ -372,7 +376,10 @@ async function generate() {
         n: layered.value || features.value.upscale ? 1 : count.value,
         options: options.value,
         control: type.value ? control.value : null,
+        extraControls: type.value === 'controlnet' ? extraControls.value : [],
         controlScale: type.value === 'controlnet' ? controlScale.value : null,
+        controlStart: type.value === 'controlnet' ? controlStart.value : null,
+        controlEnd: type.value === 'controlnet' ? controlEnd.value : null,
         controlMask: type.value === 'controlnet' ? controlMask.value : null,
         references: extraSources.value ? references.value : [],
         width: world.value ? 2 * height : custom ? customWidth.value : height,
@@ -381,7 +388,7 @@ async function generate() {
         ancestral: ancestral.value,
         image: editing.value ? inputImg.value : null,
         mask: usesMask.value ? maskImg.value : null,
-        strength: world.value ? 1 : usesStrength.value ? strength.value : null,
+        strength: world.value ? 1 : usesStrength.value && !references.value.length ? strength.value : null,
         imageGuidance: imageGuidance.value,
       },
       (i, n) => {
@@ -524,7 +531,11 @@ onMounted(async () => {
         <h2 id="control-h">{{ type === 'controlnet' ? 'ControlNet' : 'Flux control' }}</h2>
         <MediaInput label="Control image" accept="image" v-model="control" />
         <template v-if="type === 'controlnet'">
-          <label class="inline">Control scale <input type="number" step="0.1" min="0" class="num" v-model="controlScale" placeholder="default" /></label>
+          <MediaInput label="Additional control images" accept="image" multiple v-model="extraControls" />
+          <label v-if="extraControls.length" class="block">Control scales<input type="text" class="field" v-model.trim="controlScale" placeholder="One number or a comma list" /></label>
+          <label v-else class="inline">Control scale <input type="number" step="0.1" min="0" class="num" v-model="controlScale" placeholder="default" /></label>
+          <label class="inline">Control start <input type="number" step="0.05" min="0" max="1" class="num" v-model="controlStart" placeholder="0" /></label>
+          <label class="inline">Control end <input type="number" step="0.05" min="0" max="1" class="num" v-model="controlEnd" placeholder="1" /></label>
           <MediaInput label="Control mask (optional)" accept="image" v-model="controlMask" />
         </template>
       </section>
@@ -555,7 +566,7 @@ onMounted(async () => {
           <FileSource v-if="native && !busy" accept="image" label="Reuse mask" @pick="selectImage($event, true)" />
           <img v-if="maskImg" class="thumb" :src="maskImg.url" alt="Mask" />
         </template>
-        <template v-if="usesStrength && !world">
+        <template v-if="usesStrength && !world && !references.length">
           <label class="inline">Strength <input v-model.number="strength" class="num" type="number" min="0.05" max="1" step="0.05" /></label>
           <p class="hint">How much of the picture is redrawn: low keeps it, 1 starts from noise.</p>
         </template>

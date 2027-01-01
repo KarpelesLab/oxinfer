@@ -20,6 +20,7 @@ const props = defineProps({
   system: { type: String, default: '' },
   // Native models: attachments, top-p.
   native: { type: Boolean, default: false },
+  imageChat: Boolean,
   initialDraft: { type: String, default: '' },
   initialTemperature: { type: Number, default: 0.7 },
   initialMaxTokens: { type: Number, default: 512 },
@@ -98,6 +99,11 @@ function nativeOptions() {
   if (history.value) options.drop_thinking = history.value === 'drop';
   for (const [key, value] of Object.entries(sampling.value)) if (Number.isFinite(value)) options[key] = value;
   if (stops.value) options.stop = stops.value.split('\n').filter(Boolean);
+  if (props.imageChat) {
+    if (attachments.value.some((item) => item.kind !== 'image')) throw new Error('Janus accepts images and text.');
+    if (maxTokens.value >= 4096) throw new Error('Leave room for the input within 4096 tokens.');
+    return { top_k: options.top_k, seed: options.seed, stop: options.stop, reasoning_effort: 'none' };
+  }
   if (format.value === 'json_object') options.response_format = { type: 'json_object' };
   if (format.value === 'json_schema') {
     let definition;
@@ -133,7 +139,7 @@ async function send() {
   try {
     stats.value = await props.session.send(
       text,
-      { options, images: media, detail: useDetail, system: systemText.value.trim(), think: think.value, maxTokens: maxTokens.value, temperature: temperature.value, topP: topP.value, noRepeatNgram: noRepeatNgram.value, tools: useTools.value },
+      { options, images: media, detail: useDetail, system: systemText.value.trim(), think: think.value, maxTokens: maxTokens.value, temperature: temperature.value, topP: topP.value, noRepeatNgram: props.imageChat ? 0 : noRepeatNgram.value, tools: !props.imageChat && useTools.value },
       {
         onText(t, thinking) {
           reply.text = t;
@@ -264,8 +270,10 @@ defineExpose({ newConversation, send, draft, messages, useTools });
         <summary>Settings</summary>
         <label class="inline">Temperature <input v-model.number="temperature" class="num" type="number" min="0" max="2" step="0.1" /></label>
         <label v-if="native" class="inline">Top-p <input v-model.number="topP" class="num" type="number" min="0.05" max="1" step="0.05" /></label>
-        <label class="inline" title="No run of this many tokens appears twice in the conversation (0: off)">No repeated runs of <input v-model.number="noRepeatNgram" class="num" type="number" min="0" max="64" step="1" /> tokens</label>
-        <label class="inline">Longest reply <input v-model.number="maxTokens" class="num" type="number" min="1" max="32768" step="1" /> tokens</label>
+        <label v-if="!imageChat" class="inline" title="No run of this many tokens appears twice in the conversation (0: off)">No repeated runs of <input v-model.number="noRepeatNgram" class="num" type="number" min="0" max="64" step="1" /> tokens</label>
+        <label class="inline">Longest reply <input v-model.number="maxTokens" class="num" type="number" min="1" :max="imageChat ? 4095 : 32768" step="1" /> tokens</label>
+        <p v-if="imageChat" class="hint">Janus accepts text and pictures. Each picture uses 578 of the 4096 tokens shared by the conversation and reply.</p>
+        <template v-else>
         <label class="inline"><input v-model="think" type="checkbox" /> Let the model think first</label>
         <label v-if="native && think" class="inline">Reasoning effort
           <select v-model="effort">
@@ -276,6 +284,7 @@ defineExpose({ newConversation, send, draft, messages, useTools });
         <label v-if="native && think && effort === 'budget'" class="inline">Budget (1–100) <input type="number" class="num" min="1" max="100" v-model="budget" /></label>
         <label class="inline"><input v-model="useTools" type="checkbox" @change="onToolsChange" /> Let the model use tools</label>
         <p class="hint">It can read the date and time, and run JavaScript in a sandboxed worker of this page with no network or storage access.</p>
+        </template>
         <label class="block">System prompt
           <textarea v-model="systemText" class="sys" rows="7" spellcheck="false" aria-label="System prompt"></textarea>
         </label>
@@ -288,17 +297,17 @@ defineExpose({ newConversation, send, draft, messages, useTools });
       <details v-if="native" class="more">
         <summary>Sampling and output</summary>
         <label class="inline">Top-k <input v-model="sampling.top_k" class="num" type="number" min="0" placeholder="default" /></label>
-        <label class="inline">Min-p <input v-model="sampling.min_p" class="num" type="number" min="0" max="1" step="0.01" placeholder="default" /></label>
-        <label class="inline">Repetition penalty <input v-model="sampling.repetition_penalty" class="num" type="number" min="0.01" step="0.05" placeholder="default" /></label>
+        <label v-if="!imageChat" class="inline">Min-p <input v-model="sampling.min_p" class="num" type="number" min="0" max="1" step="0.01" placeholder="default" /></label>
+        <label v-if="!imageChat" class="inline">Repetition penalty <input v-model="sampling.repetition_penalty" class="num" type="number" min="0.01" step="0.05" placeholder="default" /></label>
         <label class="inline">Seed <input v-model="sampling.seed" class="num" type="number" placeholder="random" /></label>
         <label class="block">Stop sequences, one per line<textarea v-model="stops" class="field" rows="2"></textarea></label>
-        <label class="block">Previous reasoning
+        <label v-if="!imageChat" class="block">Previous reasoning
           <select class="field" v-model="history"><option value="">Model default</option><option value="keep">Keep</option><option value="drop">Drop</option></select>
         </label>
-        <label class="block">Reply format
+        <label v-if="!imageChat" class="block">Reply format
           <select class="field" v-model="format"><option value="">Text</option><option value="json_object">JSON object</option><option value="json_schema">JSON schema</option></select>
         </label>
-        <label v-if="format === 'json_schema'" class="block">Schema
+        <label v-if="!imageChat && format === 'json_schema'" class="block">Schema
           <textarea v-model="schema" class="field mono" rows="6" spellcheck="false"></textarea>
         </label>
       </details>
@@ -366,9 +375,9 @@ defineExpose({ newConversation, send, draft, messages, useTools });
           <button v-else type="submit" class="primary" :disabled="!canSend">Send</button>
           <button type="button" class="quiet" :disabled="generating || !messages.length" @click="newConversation">New conversation</button>
           <template v-if="native && session?.supports?.images">
-            <input ref="fileInput" class="sr-only" type="file" accept="image/*,audio/*,video/*" multiple tabindex="-1" aria-hidden="true" @change="attach" />
+            <input ref="fileInput" class="sr-only" type="file" :accept="imageChat ? 'image/*' : 'image/*,audio/*,video/*'" multiple tabindex="-1" aria-hidden="true" @change="attach" />
             <button type="button" class="quiet" :disabled="!session" title="Images for vision models, audio or video for the models that take them" @click="fileInput.click()">Attach…</button>
-            <FileSource accept="image,audio,video" label="Attach temporary file" @pick="reuse" />
+            <FileSource :accept="imageChat ? 'image' : 'image,audio,video'" label="Attach temporary file" @pick="reuse" />
           </template>
         </div>
       </form>

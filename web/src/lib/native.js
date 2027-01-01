@@ -76,6 +76,7 @@ export function serves(m, want) {
   if (want === 'decision') return decisions || has('decisions');
   if (want === 'image' && has('text-to-image')) return true;
   if (want === 'chat' && kind === 'image' && has('text')) return true;
+  if (want === 'language') return kind === 'chat' && !decisions;
   if (want === 'chat' && decisions) return false;
   // GigaAM SSL only produces audio vectors. Older servers and some
   // cluster members report just the kind, so allow selection there.

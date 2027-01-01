@@ -95,7 +95,7 @@ async function run() {
   const useGpu = process.argv.includes('--gpu');
   const mlx = process.env.OXINFER_MLX;
   const args = process.argv.slice(2).filter((arg) => arg !== '--gpu');
-  const browser = await chromium.launch({ args });
+  const browser = await chromium.launch({ args, executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH });
   try {
     const page = await browser.newPage();
     page.on('console', (event) => { if (event.type() === 'log') console.log(event.text()); });

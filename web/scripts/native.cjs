@@ -1,0 +1,311 @@
+// Run after npm run build:native with Playwright on NODE_PATH. Exercise the
+// embedded bundle with API fixtures only. No model weights or external hosts.
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const { chromium } = require('playwright');
+
+const model = (id, kind, capabilities, options) => ({ id, source: id, kind, capabilities, loaded: true, state: 'ready', ...options });
+const models = [
+  model('janus', 'image', ['text', 'image-input', 'text-to-image']),
+  model('judge', 'chat', ['text', 'decisions', 'image-input']),
+  model('control', 'image', ['text-to-image', 'inpainting', 'control'], { control_type: 'controlnet' }),
+  model('flux', 'image', ['image-to-image', 'inpainting', 'control'], { control_type: 'flux' }),
+  model('editor', 'image', ['text-to-image', 'image-edit']),
+  model('clone', 'speech', ['voice-cloning'], { voice_reference_text: true }),
+  model('haru', 'speech', ['speech-to-speech'], { audio_out: 'haru' }),
+  model('depth', 'depth'), model('segment', 'segmentation'),
+  ...['ltx', 'h3', 'magi2-preview'].map((id) => model(id, 'video', [], { video_pipeline: id })),
+];
+const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64');
+const wav = Buffer.from('UklGRiYAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQIAAAAAAA==', 'base64');
+const video = 'video_' + 'a'.repeat(32) + '_' + 'b'.repeat(32);
+const file = (id, type = 'image/png') => ({
+  file_id: 'file-' + id, download_url: '/v1/files/file-' + id + '/content?signature=download',
+  status: 'ready', expires_at: Math.floor(Date.now() / 1000) + 300, content_type: type, bytes: 100,
+});
+const sse = (rows) => ({ contentType: 'text/event-stream', body: rows.map((v) => 'data: ' + JSON.stringify(v) + '\n\n').join('') });
+
+async function smoke(page, url) {
+  page.setDefaultTimeout(6000);
+  const errors = [];
+  const requests = {};
+  const uploads = [];
+  const downloads = [];
+  const deleted = [];
+  const videos = [];
+  let supported = true;
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.route(/\/(api|v1)\//, async (route) => {
+    const req = route.request();
+    const { pathname, searchParams } = new URL(req.url());
+    const send = (json) => route.fulfill({ json });
+    const key = req.headers().authorization;
+    const signed = searchParams.get('signature');
+    if (signed && key) errors.push('signed request leaked authorization');
+    if (!signed && pathname.startsWith('/v1/') && key !== 'Bearer user-key') errors.push('missing authorization on ' + pathname);
+    if (pathname === '/api/web/info') return send({ oxinfer: true, features: { files: supported && key === 'Bearer user-key', file_max_bytes: 10000000 } });
+    if (pathname === '/api/web/status') return send({ role: 'user', models, downloads: [], cluster: 0 });
+    if (pathname === '/v1/files') {
+      const data = req.postDataJSON();
+      const id = String(uploads.length + 1);
+      uploads.push(data);
+      return send({ file_id: 'file-' + id, upload_url: '/v1/files/file-' + id + '/upload?signature=upload', status: 'pending' });
+    }
+    if (pathname.startsWith('/v1/files/')) {
+      const id = pathname.split('/')[3].slice(5);
+      if (req.method() === 'PUT') {
+        const meta = uploads[Number(id) - 1];
+        if (signed !== 'upload' || !req.postDataBuffer().equals(meta.content_type === 'audio/wav' ? wav : png)) errors.push('invalid PUT');
+        return send({ ...file(id), ...meta });
+      }
+      if (req.method() === 'DELETE') { deleted.push(id); return send({ deleted: true }); }
+      if (signed === 'download') {
+        downloads.push(id);
+        if (id === 'depth') return route.fulfill({ body: Buffer.from([0, 0, 128, 63]), contentType: 'application/octet-stream' });
+        if (['2', 'clip1', 'clip2', 'reply'].includes(id)) return route.fulfill({ body: wav, contentType: 'audio/wav' });
+        return route.fulfill({ body: png, contentType: 'image/png' });
+      }
+      return send(file(id));
+    }
+    if (pathname === '/v1/audio/voices') return send({ family: 'drama', data: [{ id: '0', name: 'Speaker' }] });
+    if (pathname === '/v1/videos' && req.method() === 'GET') return send({ data: [] });
+    if (pathname.endsWith('/events')) return route.fulfill(sse([]));
+    if (pathname === '/v1/videos/' + video + '/content') {
+      if (searchParams.get('file_mode') !== 'reference') errors.push('video mode');
+      return send(file('movie', 'video/mp4'));
+    }
+    const body = req.headers()['content-type']?.includes('multipart/form-data')
+      ? await new Response(req.postDataBuffer(), { headers: { 'content-type': req.headers()['content-type'] } }).formData()
+      : req.postDataJSON();
+    requests[pathname] = body;
+    switch (pathname) {
+      case '/v1/chat/completions':
+        if (body.audio) return send({ choices: [{ message: { audio: { ...file('reply', 'audio/wav'), transcript: 'Welcome!' } } }] });
+        return route.fulfill(sse([{ choices: [{ delta: { content: 'Answer.' }, finish_reason: 'stop' }] }]));
+      case '/v1/audio/speech': return send({ data: [1, 0].map((i) => ({ ...file('clip' + (i + 1), 'audio/wav'), index: i })) });
+      case '/v1/decide': return send({ model: body.model, usage: { prompt_tokens: 4 }, choice_index: 1, choice: 'B', options: ['A', 'B'], probabilities: [0.1, 0.9] });
+      case '/v1/images/depth': return send({ seconds: 1, width: 1, height: 1, png: file('preview'), png16: file('preview16'), depth: file('depth', 'application/octet-stream') });
+      case '/v1/images/segment': return send({ width: 1, height: 1, instances: [{ area: 1, score: 0.95, mask: file('mask') }] });
+      case '/v1/images/generations':
+      case '/v1/images/edits': {
+        const edit = body instanceof FormData;
+        const rows = Array.from({ length: Number(edit ? body.get('n') || 1 : body.n) }, (_, i) => ({
+          type: 'image_generation.completed', ...file((edit ? 'edit' : 'image') + i), image_index: i, seed: i + 5,
+        }));
+        return route.fulfill(sse(rows.reverse()));
+      }
+      case '/v1/videos':
+        videos.push(body);
+        return send({ id: video, model: body.get('model'), status: 'completed', has_audio: false, variants: { video: true } });
+      case '/v1/tokenize': return send({ tokens: [1, 12], token_strs: ['Test', '.'], count: 2, max_model_len: 4096 });
+      case '/v1/detokenize': return send({ content: 'Test.' });
+      case '/v1/completions': return send({ choices: [{ index: 0, text: 'Filled', finish_reason: 'stop' }], usage: { prompt_tokens: 4, completion_tokens: 2 } });
+      default: errors.push('unexpected ' + pathname); return send({});
+    }
+  });
+  const link = (name) => page.getByRole('link', { name, exact: true });
+  const button = (name) => page.getByRole('button', { name, exact: true });
+  const label = (name) => page.getByLabel(name, { exact: true });
+  const select = (name, value) => (name.endsWith(' model') ? page.locator('aside select').first() : label(name)).selectOption(value);
+  const go = async (group, name) => {
+    if (!await link(name).count()) await link(group).click();
+    if (name !== group) await link(name).click();
+  };
+
+  await page.goto(url + '?mode=files#key=user-key');
+  await page.getByLabel('Media in this tab').selectOption('reference');
+  await label('Choose files to upload').setInputFiles([
+    { name: 'scene-' + 'x'.repeat(120) + '.png', mimeType: 'image/png', buffer: png },
+    { name: 'voice.wav', mimeType: 'audio/wav', buffer: wav },
+  ]);
+  await button('Upload files').click();
+  await page.getByText('file-2', { exact: true }).waitFor();
+  assert.equal(uploads[0].bytes, png.length);
+  assert.equal(uploads[1].content_type, 'audio/wav');
+  await page.setViewportSize({ width: 360, height: 800 });
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await label('Find by file ID').fill('file-existing');
+  await button('Find file').click();
+  const existing = page.locator('article').filter({ hasText: 'file-existing' });
+  await existing.getByText('Delete', { exact: true }).click();
+  await button('Confirm delete').click();
+  await existing.waitFor({ state: 'hidden' });
+  assert.deepEqual(deleted, ['existing']);
+
+  await link('Chat').click();
+  await select('Chat model', 'janus');
+  await select('Attach temporary file', 'file-1');
+  await page.getByText('Sampling and output').click();
+  assert.equal(await page.getByLabel('Reply format').count(), 0);
+  await label('Top-k').fill('7');
+  await label('Message').fill('Describe.');
+  await button('Send').click();
+  await button('Stop').waitFor({ state: 'hidden' });
+  const chat = requests['/v1/chat/completions'];
+  assert.equal(chat.model, 'janus');
+  assert.deepEqual(chat.messages.at(-1).content[0], { type: 'image_url', file_id: 'file-1' });
+  assert.equal(chat.top_k, 7);
+  assert.equal(chat.tools, undefined);
+  assert.equal(chat.response_format, undefined);
+  await select('Chat model', 'judge');
+  await page.getByLabel('Reply format').selectOption('json_schema');
+  await label('Message').fill('Classify.');
+  await button('Send').click();
+  await button('Stop').waitFor({ state: 'hidden' });
+  assert.equal(requests['/v1/chat/completions'].response_format.type, 'json_schema');
+
+  await go('Create', 'Image');
+  await select('Image model', 'janus');
+  await label('Image description').fill('Lake');
+  await label('Image count').fill('2');
+  await button('Generate').click();
+  await button('Image 2').click();
+  assert.equal(requests['/v1/images/generations'].size, undefined);
+  assert.equal(requests['/v1/images/generations'].file_mode, 'reference');
+  assert.match(await link('Save as PNG').getAttribute('href'), /file-image1/);
+  await select('Image model', 'control');
+  await select('Reuse control image', 'file-1');
+  await label('Control scale').fill('0.75');
+  await label('Control end').fill('0.8');
+  await select('Reuse control mask (optional)', 'file-image0');
+  await button('Generate').click();
+  await button('Image 2').waitFor({ state: 'hidden' });
+  const controlled = requests['/v1/images/generations'];
+  assert.equal(controlled.control_image, 'file-1');
+  assert.equal(controlled.control_scale, 0.75);
+  assert.equal(controlled.control_end, 0.8);
+  assert.equal(controlled.mask, 'file-image0');
+  await select('Image model', 'flux');
+  await select('Reuse control image', 'file-1');
+  await select('Reuse input image', 'file-image1');
+  await button('Edit').click();
+  await page.locator('.picture[src*="file-edit0"]').waitFor();
+  const edit = requests['/v1/images/edits'];
+  assert.deepEqual(edit.getAll('image'), ['file-image1']);
+  assert.equal(edit.get('control_image'), 'file-1');
+  assert.equal(edit.get('file_mode'), 'reference');
+
+  await select('Image model', 'editor');
+  await select('Reuse input image', 'file-image1');
+  await select('Reuse additional images (multi-image models)', 'file-image0');
+  await Promise.all([page.waitForResponse('**/v1/images/edits'), button('Edit').click()]);
+  assert.deepEqual(requests['/v1/images/edits'].getAll('image'), ['file-image1', 'file-image0']);
+
+  await go('Audio', 'Speak');
+  await select('Reuse voice reference', 'file-2');
+  await label('Reference transcript').fill('Hello.');
+  await page.getByLabel('Generate one clip per line').check();
+  await label('Text to say').fill('First\nSecond');
+  await button('Speak').click();
+  await page.locator('.clips audio').nth(1).waitFor();
+  const speech = requests['/v1/audio/speech'];
+  assert.deepEqual(speech.input, ['First', 'Second']);
+  assert.equal(speech.voice_reference_text, 'Hello.');
+  assert.equal(speech.voice_reference, 'file-2');
+  assert.equal(speech.voice, undefined);
+  assert.match(await page.locator('.clips audio').first().getAttribute('src'), /file-clip1/);
+  await go('Audio', 'Voice chat');
+  await select('Reuse recording', 'file-clip1');
+  await select('Reuse voice reference', 'file-2');
+  await button('Send').click();
+  await page.getByText('Welcome!', { exact: true }).waitFor();
+  const voice = requests['/v1/chat/completions'];
+  assert.equal(voice.audio.voice_reference, 'file-2');
+  assert.equal(voice.messages.at(-1).content[0].file_id, 'file-clip1');
+  assert.equal(voice.file_mode, 'reference');
+
+  await go('Tools', 'Decisions');
+  await select('Use temporary file', 'file-1');
+  await label('Options, one per line').fill(Array.from({ length: 18 }, (_, i) => 'Option ' + i).join('\n'));
+  await page.getByLabel('Strategy for more than').selectOption('tournament');
+  await button('Run decisions').click();
+  await page.getByText('90% confidence', { exact: false }).waitFor();
+  assert.equal(requests['/v1/decide'].state[0].image, 'file-1');
+  assert.equal(requests['/v1/decide'].strategy, 'tournament');
+  await go('Tools', 'Depth');
+  await select('Use temporary file', 'file-1');
+  await label('Include per-pixel distances').check();
+  await button('Estimate depth').click();
+  const preview = page.getByAltText('Depth preview');
+  await preview.waitFor();
+  assert.equal(downloads.includes('depth'), false);
+  await preview.evaluate((img) => img.dispatchEvent(new MouseEvent('click', {
+    clientX: Math.ceil(img.getBoundingClientRect().x), clientY: Math.ceil(img.getBoundingClientRect().y),
+  })));
+  await page.getByText('1.000 m', { exact: false }).waitFor();
+  assert.equal(requests['/v1/images/depth'].get('file'), 'file-1');
+  await go('Tools', 'Segment');
+  await select('Use temporary file', 'file-1');
+  await label('Objects to find').fill('spot');
+  await button('Find objects').click();
+  await page.locator('canvas').waitFor();
+  assert.equal(requests['/v1/images/segment'].get('image'), 'file-1');
+  assert.equal(requests['/v1/images/segment'].get('file_mode'), 'reference');
+
+  await go('Create', 'Video');
+  await label('Prompt').fill('A boat');
+  await select('Reuse soundtrack', 'file-2');
+  await button('Generate video').click();
+  await page.getByTestId('video-player').waitFor();
+  assert.equal(videos[0].get('audio_input'), 'file-2');
+  await select('Video model', 'h3');
+  await page.getByText('Motion guidance').click();
+  await label('Motion scale').fill('1.25');
+  await select('Reuse references (ref2va)', 'file-1');
+  await Promise.all([page.waitForRequest('**/v1/videos'), button('Generate video').click()]);
+  await button('Generate video').waitFor();
+  assert.equal(videos[1].get('motion_scale'), '1.25');
+  assert.equal(videos[1].get('references[]'), 'file-1');
+  await select('Video model', 'magi2-preview');
+  await select('Reuse reference images', 'file-1');
+  await label('Refine to 1920 × 1088').check();
+  await Promise.all([page.waitForRequest('**/v1/videos'), button('Generate video').click()]);
+  await button('Generate video').waitFor();
+  assert.equal(videos[2].get('seconds'), '10');
+  assert.equal(videos[2].get('refine'), '1920x1088');
+  assert.equal(videos[2].has('first_frame'), false);
+  assert.equal(uploads.length, 2, 'reused inputs should never trigger additional uploads');
+
+  await go('Tools', 'Text tools');
+  await label('Prompt').fill('Test.');
+  await label('Apply chat template').check();
+  await button('Tokenize').click();
+  await button('Decode these IDs').click();
+  assert.equal(requests['/v1/tokenize'].messages[0].content, 'Test.');
+  await button('Detokenize').click();
+  await page.getByText('Test.', { exact: true }).waitFor();
+  assert.deepEqual(requests['/v1/detokenize'].tokens, [1, 12]);
+  await page.getByLabel('Action').selectOption('completions');
+  await label('Suffix (optional)').fill('after');
+  await button('Complete').click();
+  await page.getByText('Filled', { exact: true }).waitFor();
+  assert.equal(requests['/v1/completions'].suffix, 'after');
+  assert.deepEqual(errors, []);
+  const storage = await page.evaluate(() => JSON.stringify({ localStorage, sessionStorage }));
+  assert.doesNotMatch(storage, /signature=|file-clip/);
+  supported = false;
+  await page.goto(url + '?mode=files');
+  await label('Message').waitFor();
+  await go('Tools', 'Text tools');
+  assert.equal(await link('Files').count(), 0);
+  assert.deepEqual(errors, []);
+}
+
+async function main() {
+  const { preview } = await import('vite');
+  const vite = await preview({
+    root: path.resolve(__dirname, '..'), mode: 'native', base: '/', preview: { host: '127.0.0.1', port: 0 },
+  });
+  let browser;
+  try {
+    browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH });
+    const page = await browser.newPage({ locale: 'en-US' });
+    await smoke(page, vite.resolvedUrls.local[0]);
+    console.log('Native bundle checks passed for uploads, signed media, chat, decisions, images, video, speech, depth and text tools.');
+  } finally {
+    await browser?.close();
+    await vite.close();
+  }
+}
+main().catch((e) => { console.error(e); process.exitCode = 1; });
