@@ -5,8 +5,9 @@
 //! to three input frames where they are; the 2x nearest upsampling in front of a convolution is
 //! part of its input addressing, the bias and a residual part of its output), [`Pass::linear`]
 //! (a 1x1 one from a linear layer), [`Pass::rms`] (channel RMS norm, then SiLU) and
-//! [`Pass::group_norm`] (statistics in float64, then SiLU). What has no kernel here (a mid
-//! block's attention product) goes through the host with [`Pass::download`] / [`Pass::upload`].
+//! [`Pass::group_norm`] (statistics in float64, then SiLU). The middle block's attention runs
+//! on the device for MAGI-2 and for aligned SD frames. Other shapes go through the host with
+//! [`Pass::download`] / [`Pass::upload`].
 //!
 //! The products run on the tensor cores: the weights as float16 (times a power of two per layer:
 //! exact for the bf16-rounded kernels these VAEs run with, but for weights 2^30 times smaller
@@ -168,6 +169,9 @@ pub(crate) struct Engine {
     fold_up: F,
     qkv_part: F,
     softmax: F,
+    /// SD uses the same kernels as the backend's per-operation attention.
+    transpose: F,
+    dense_attention: [F; 2],
     /// Float32 products only.
     f32_only: bool,
     /// One product a step (`OXINFER_VAE_GPU_HALF=1`): the activations rounded to half instead
@@ -305,7 +309,7 @@ impl Engine {
         let (gn_part, gn_fin, gn) = (get("vgn_part")?, get("vgn_fin")?, get("vgn")?);
         let relu = get("vrelu")?;
         let (add, fold_down, fold_up) = (get("vadd")?, get("vfold_down")?, get("vfold_up")?);
-        let (qkv_part, softmax) = (get("vqkv_part")?, get("vsoftmax")?);
+        let (qkv_part, softmax, transpose) = (get("vqkv_part")?, get("vsoftmax")?, get("vtranspose")?);
         let mut stream = std::ptr::null_mut();
         if unsafe { x.cuStreamCreate(&mut stream, 1) } != 0 {
             bail!("cuStreamCreate failed");
@@ -330,6 +334,8 @@ impl Engine {
             fold_up,
             qkv_part,
             softmax,
+            transpose,
+            dense_attention: be.vae_attention_kernels(),
             f32_only: std::env::var("OXINFER_VAE_GPU_F32").is_ok_and(|v| v != "0"),
             one_product: std::env::var("OXINFER_VAE_GPU_HALF").is_ok_and(|v| v != "0"),
             state: Mutex::new(State::default()),
@@ -1123,6 +1129,75 @@ impl<'p> Pass<'p, '_> {
         let grid = (n.div_ceil(64) as u32, cols.div_ceil(64) as u32);
         self.go(self.e.conv, grid, 256, &mut [&p as *const _ as *mut c_void])?;
         Ok(y)
+    }
+
+    /// Single-head, non-causal attention over three separate SD frames. With complete
+    /// 64x64 tiles, Q and K already have the backend's exact GEMM layout. Transpose V
+    /// once, then feed a bounded scratch buffer of query rows through the same kernels
+    /// as `CudaBackend::attention_with`. No scores or projections cross the host.
+    pub(crate) fn image_attention(&self, q: &DFrame<'p>, k: &DFrame<'p>, v: &DFrame<'p>, n: usize, c: usize) -> Result<DFrame<'p>> {
+        if n == 0
+            || c == 0
+            || !n.is_multiple_of(64)
+            || !c.is_multiple_of(64)
+            || [q, k, v].iter().any(|f| f.off != 0 || f.stride != c || f.buf.floats != n * c)
+        {
+            bail!("unaligned VAE attention");
+        }
+        let vt = self.alloc(n * c, n)?;
+        let nu = u32::try_from(n)?;
+        let cu = u32::try_from(c)?;
+        self.go(
+            self.e.transpose,
+            (nu / 32, cu / 32),
+            256,
+            &mut [
+                &v.buf.p as *const _ as *mut c_void,
+                &vt.buf.p as *const _ as *mut c_void,
+                &nu as *const _ as *mut c_void,
+                &cu as *const _ as *mut c_void,
+            ],
+        )?;
+        let [gemm_f32, softmax_rows] = self.e.dense_attention;
+        let gemm = |x: u64, w: u64, y: u64, rows: u32, ni: u32, no: u32| {
+            self.go(
+                gemm_f32,
+                (no / 64, rows / 64),
+                256,
+                &mut [
+                    &w as *const _ as *mut c_void,
+                    &0u64 as *const _ as *mut c_void,
+                    &x as *const _ as *mut c_void,
+                    &y as *const _ as *mut c_void,
+                    &no as *const _ as *mut c_void,
+                    &ni as *const _ as *mut c_void,
+                ],
+            )
+        };
+        // Up to 16 MiB of scores, or one 64-row tile for very large images.
+        let chunk = ((1usize << 22) / n / 64 * 64).clamp(64, n);
+        let scores = self.alloc(chunk * n, n)?;
+        let out = self.alloc(n * c, c)?;
+        let scale = 1.0 / (c as f32).sqrt();
+        for start in (0..n).step_by(chunk) {
+            let rows = chunk.min(n - start) as u32;
+            let off = (start * c * 4) as u64;
+            gemm(q.buf.p + off, k.buf.p, scores.buf.p, rows, cu, nu)?;
+            self.go(
+                softmax_rows,
+                (rows, 1),
+                32,
+                &mut [
+                    &scores.buf.p as *const _ as *mut c_void,
+                    &nu as *const _ as *mut c_void,
+                    &nu as *const _ as *mut c_void,
+                    &scale as *const _ as *mut c_void,
+                    &0u32 as *const _ as *mut c_void,
+                ],
+            )?;
+            gemm(scores.buf.p, vt.buf.p, out.buf.p + off, rows, nu, cu)?;
+        }
+        Ok(out)
     }
 
     /// One head of attention over a frame's `n` pixels (`magi2::wan_vae`'s middle block):

@@ -4484,6 +4484,11 @@ impl CudaBackend {
     pub(crate) fn context(&self) -> Option<*mut c_void> {
         self.bind().then_some(self.ctx)
     }
+    /// The dense module's float32 GEMM and row softmax for a VAE using this
+    /// primary context. These handles stay valid for the life of the context.
+    pub(crate) fn vae_attention_kernels(&self) -> [*mut c_void; 2] {
+        [self.aux_funcs[0], self.aux_funcs[3]]
+    }
     /// The module for `src` (compiled as `unit`), compiled once per machine: kept in
     /// `$OXINFER_KERNEL_CACHE` (default `~/.cache/oxinfer/kernels`; `0` turns it off) as one file
     /// (`tag` with `{sm}` standing for the compute capability) holding the source and the binary,

@@ -1,8 +1,8 @@
 //! The `AutoencoderKL` decoder and encoder on CUDA with the activations kept on the device
 //! ([`crate::cuda_vae`]): the layers of [`super`] walked over device frames, the convolutions on
 //! the tensor cores (bf16-rounded kernels as float16, the activations as pairs of halves), the
-//! group norms with float64 statistics, the mid block's attention product on the host (its norm
-//! and its four projections on the device). Stable Diffusion's, SDXL's, SD 3's and FLUX.1's VAEs
+//! group norms with float64 statistics and the mid block's attention on the device for aligned
+//! frames. Stable Diffusion's, SDXL's, SD 3's and FLUX.1's VAEs
 //! and the models that share them all come through here.
 //!
 //! `OXINFER_SD_VAE_GPU=0` keeps the per-layer path; a pass that cannot run on the device (out of
@@ -48,6 +48,11 @@ fn attention<'p>(p: &mut Pass<'p, '_>, a: AttnParts, x: &DFrame<'p>, h: usize, w
     let kf = p.linear(k, &xn, h, w, None, Out::Frame)?;
     let vf = p.linear(v, &xn, h, w, None, Out::Frame)?;
     drop(xn);
+    if n.is_multiple_of(64) && c.is_multiple_of(64) && 4.0 * n as f64 * n as f64 * c as f64 >= 1e8 {
+        let af = p.image_attention(&qf, &kf, &vf, n, c)?;
+        drop((qf, kf, vf));
+        return p.linear(o, &af, h, w, Some(x), Out::Frame);
+    }
     let (qh, kh, vh) = (p.download(&qf, n, c)?, p.download(&kf, n, c)?, p.download(&vf, n, c)?);
     drop((qf, kf, vf));
     let att = crate::qwen_vision::attention_chunked(&qh, &kh, &vh, n, 1, c);
@@ -158,6 +163,29 @@ mod tests {
             for (v, want) in y.iter().zip(x.iter().cycle()) {
                 assert!((v - want).abs() < 1e-3, "{v} vs {want}");
             }
+        }
+    }
+
+    /// The device pass must preserve the per-operation CUDA result bit for bit,
+    /// including the final short chunk after the score scratch buffer fills.
+    #[test]
+    fn image_attention_matches_backend() {
+        use crate::gpu::Backend;
+        let Some(be) = backend() else { return };
+        let e = Engine::build(be).unwrap();
+        for (n, c) in [(256, 512), (2112, 64)] {
+            let frame = |salt: usize| -> Vec<f32> { (0..n * c).map(|i| ((i * salt) % 1013) as f32 * 0.002 - 1.0).collect() };
+            let (q, k, v) = (frame(31), frame(17), frame(83));
+            let mut expected = vec![0.0; q.len()];
+            assert!(be.attention(&q, &k, &v, n, n, 1, c, false, &mut expected));
+            let got = e
+                .pass(|p| {
+                    let (q, k, v) = (p.upload(&q, c)?, p.upload(&k, c)?, p.upload(&v, c)?);
+                    let y = p.image_attention(&q, &k, &v, n, c)?;
+                    p.download(&y, n, c)
+                })
+                .unwrap();
+            assert!(got == expected, "attention differs for {n} pixels and {c} channels");
         }
     }
 

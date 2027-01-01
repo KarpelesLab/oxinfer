@@ -571,6 +571,19 @@ order and excluding the first image of each run. The images differed by at most 
 255 per channel (85.4 dB PSNR). Across three prompts the largest relative L2 error
 of the final hidden state was 2.54e-6 against the per-operation path.
 
+**VAE decoding on CUDA** schedules neighboring 3x3 convolution blocks over the same
+image region, and computes each pixel's peak magnitude during group norm so scaling
+for a convolution reads fewer values. When the pixel count and channel count are
+multiples of 64, large single-head attention layers transpose V on the device and
+reuse the float32 GEMM and softmax kernels. They process up to 16 MiB of scores at
+a time, or one 64-row tile if larger. Small and unaligned shapes still use the
+per-operation attention path.
+
+In a separate ABBA comparison on the same Spark with CLIP already on the device,
+SD-Turbo's median VAE decode time fell from 210 to 165 ms at 512x512 (16 warm images
+per build) and from 1.11 s to 0.71 s at 1024x1024 (8 per build). The RGB output
+matched byte for byte at both sizes.
+
 **Loading** the float32 checkpoints then took longer than the rest of a Turbo run. Reading a
 tensor (and faulting its pages in), turning it into float32, reordering a convolution's kernel
 into rows and rounding to bf16 now run over chunks of 256k values on the thread pool instead

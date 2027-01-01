@@ -497,6 +497,20 @@ extern "C" __global__ void __launch_bounds__(256) vfold_up(const float* x, float
     y[i] = v;
 }
 
+// SD's single-head attention has separate Q/K/V frames. Transpose V from [n, c]
+// to [c, n] in 32 x 32 tiles with coalesced reads and writes (both dimensions
+// are multiples of 64). Pad one column to avoid shared memory bank conflicts.
+extern "C" __global__ void __launch_bounds__(256) vtranspose(const float* x, float* y, u32 n, u32 c) {
+    __shared__ float tile[32][33];
+    u32 row = blockIdx.x * 32, col = blockIdx.y * 32;
+    u32 i = threadIdx.x / 32, j = threadIdx.x % 32;
+#pragma unroll
+    for (int k = 0; k < 32; k += 8) tile[i + k][j] = x[(u64)(row + i + k) * c + col + j];
+    __syncthreads();
+#pragma unroll
+    for (int k = 0; k < 32; k += 8) y[(u64)(col + i + k) * n + row + j] = tile[j][i + k];
+}
+
 // Part `which` of an attention's `[n][qs]` projections (q, k, v at channels 0, c, 2c): 0 and 1
 // (q, k) as `[rows][cols]` (row r < n, column < c from the projections, zeros elsewhere); 2 (v)
 // transposed, `[rows][cols]` = v[col][row] for row < c, col < n.
