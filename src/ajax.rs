@@ -165,6 +165,20 @@ mod tests {
     }
 
     #[test]
+    fn ajax_mtp_head_can_be_selected_automatically_or_explicitly() -> Result<()> {
+        let root = crate::testdir::TestDir::new("ajax-mtp");
+        let model = root.join("Ajax-9B-MLX-8bit");
+        std::fs::create_dir_all(&model)?;
+        let file = model.join("mtp.safetensors");
+        assert!(crate::engine::mtp_sidecar(MLX8, &model, None)?.is_none());
+        std::fs::write(&file, b"head")?;
+        let auto = crate::engine::mtp_sidecar(MLX8, &model, None)?;
+        assert_eq!(auto, Some(crate::engine::resolve_mtp(file.to_str().unwrap(), None)?));
+        assert!(crate::engine::mtp_sidecar("other", root.path(), None)?.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn ajax_file_inventory_requires_the_adapter() -> Result<()> {
         let root = crate::testdir::TestDir::new("ajax-gguf");
         let folder = root.join("pewdsiepie--Ajax-9B-GGUF");

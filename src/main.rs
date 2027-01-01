@@ -2557,12 +2557,7 @@ fn cli() -> Result<()> {
     }
     if let Some(d) = &args.mtp_from {
         let spec = d.to_string_lossy().to_string();
-        args.mtp_from = Some(resolve_model_for(
-            &spec,
-            args.cache_dir.as_deref(),
-            &oxinfer::pixtral::Mmproj::None,
-            oxinfer::dspark::Fetch::None,
-        )?);
+        args.mtp_from = Some(oxinfer::engine::resolve_mtp(&spec, args.cache_dir.as_deref())?);
     }
     // --mtp on a GGUF file without an MTP layer: the release's `mtp-*.gguf` sidecar.
     if args.mtp && args.mtp_from.is_none() && !preset {

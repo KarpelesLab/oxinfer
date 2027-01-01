@@ -2943,15 +2943,7 @@ impl Engine {
         let side_dir = opts
             .mtp_from
             .as_deref()
-            .map(|s| {
-                // The CLI resolves the bundled MTP sidecar to a local file before
-                // handing it to the engine. ModelFiles can open that directly.
-                let path = Path::new(s);
-                if path.extension().is_some_and(|e| e == "safetensors") && path.is_file() {
-                    return Ok(path.to_owned());
-                }
-                resolve_model_for(s, opts.cache_dir.as_deref(), &no_mmproj, no_draft)
-            })
+            .map(|s| resolve_mtp(s, opts.cache_dir.as_deref()))
             .transpose()?;
         // MTP asked of a GGUF file without an MTP layer: the release's `mtp-*.gguf` sidecar.
         let side_dir = match side_dir {
@@ -7301,6 +7293,16 @@ pub fn resolve_model_for(
         } else {
             bail!("{spec}: not a directory or GGUF file (built without the `hf` feature, so repo ids cannot be fetched)")
         }
+    }
+}
+
+/// A draft head supplied with `--mtp-from` or `mtp_from`. A standalone
+/// safetensors file carries just the extra head, like a GGUF sidecar.
+pub fn resolve_mtp(spec: &str, cache_dir: Option<&Path>) -> Result<PathBuf> {
+    if spec.ends_with(".safetensors") {
+        resolve_file(spec, cache_dir)
+    } else {
+        resolve_model_for(spec, cache_dir, &crate::pixtral::Mmproj::None, crate::dspark::Fetch::None)
     }
 }
 
