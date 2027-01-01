@@ -38,8 +38,8 @@ static PASSES: AtomicU64 = AtomicU64::new(0);
 static PASS_NS: AtomicU64 = AtomicU64::new(0);
 
 /// The stages of a pass's profile.
-const STAGES: [&str; 5] = ["upload", "gemm", "attention", "norms / glu / conv", "download"];
-static STAGE_NS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+const STAGES: [&str; 6] = ["upload", "gemm", "attention", "norms / glu / conv", "download", "subsampling"];
+static STAGE_NS: [AtomicU64; STAGES.len()] = [const { AtomicU64::new(0) }; STAGES.len()];
 
 /// The passes run so far for `--profile`: their count and time, and with
 /// [`crate::gpu::profiling`] the device time per stage (each stage then waits for the device).
@@ -629,7 +629,25 @@ impl Session for CudaCohere {
         tap_out: &mut Vec<(usize, Vec<f32>)>,
     ) -> bool {
         let n = (sub.features.len() / 128).div_ceil(8);
-        self.subsample(sub, m.d, n).is_some() && self.run(m, None, n, taps, out, tap_out).is_ok()
+        let start = Instant::now();
+        let profile = crate::gpu::profiling();
+        if self.subsample(sub, m.d, n).is_none() {
+            return false;
+        }
+        // A following upload waits for the convolution kernels. Attribute
+        // that wait to subsampling when timing individual encoder stages.
+        if profile && unsafe { self.be.cu.cuCtxSynchronize() } != 0 {
+            return false;
+        }
+        let ns = start.elapsed().as_nanos() as u64;
+        if self.run(m, None, n, taps, out, tap_out).is_err() {
+            return false;
+        }
+        PASS_NS.fetch_add(ns, Relaxed);
+        if profile {
+            STAGE_NS[5].fetch_add(ns, Relaxed);
+        }
+        true
     }
 
     fn encode(

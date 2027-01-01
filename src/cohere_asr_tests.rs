@@ -299,6 +299,63 @@ fn device_decoder_matches_host() {
     }
 }
 
+#[test]
+fn greedy_group_restarts_after_a_failed_decoder_step() {
+    use crate::gpu::cohere::{DecSession, Decoder};
+    use std::sync::{Arc, atomic::AtomicUsize};
+
+    if device_backend().is_none() || crate::gpu::exact() || std::env::var("OXINFER_COHERE_DEC_DEVICE").is_ok_and(|v| v == "0") {
+        return;
+    }
+    // The first logits force a token. A subsequent failure must discard
+    // this partial group, leaving exactly the ordinary host result.
+    struct FailAfterPrompt {
+        start: bool,
+        steps: Arc<AtomicUsize>,
+    }
+    impl DecSession for FailAfterPrompt {
+        fn start(&mut self, _: &Decoder, _: &[Vec<(Vec<f32>, Vec<f32>)>], _: &[usize], _: usize) -> bool {
+            self.start
+        }
+
+        fn step(&mut self, m: &Decoder, _: &[usize], _: &[f32], _: &[f32], _: &[f32], logits: Option<&mut [f32]>) -> bool {
+            let Some(logits) = logits else { return true };
+            if self.steps.fetch_add(1, Ordering::Relaxed) > 0 {
+                return false;
+            }
+            for row in logits.chunks_exact_mut(m.vocab) {
+                row.fill(-10.);
+                row[0] = 10.;
+            }
+            true
+        }
+    }
+    let dir = TinyDir(crate::testdir::path("cohere-tiny-restart"));
+    tiny::write_sized(&dir.0, (32, 2, 48, 3, 5), (128, 4, 2, 32, 192, 2)).unwrap();
+    let m = CohereAsr::load(&dir.0, Quant::Bf16, Quant::Bf16, true).unwrap();
+    if m.decoder.device().is_none() {
+        return; // This backend declined the decoder weights.
+    }
+    let enc = crate::gpu::on_cpu(|| m.encode(&m.feature_extractor().features(&audio(0.7, 7), 1e-5), false));
+    let req = Request {
+        max_new_tokens: Some(4),
+        ..Default::default()
+    };
+    let prompt = m.prompt(&req).unwrap();
+    let steps = Arc::new(AtomicUsize::new(0));
+    let run = |start| {
+        *m.decoder.gpu.lock().unwrap() = Some(Box::new(FailAfterPrompt {
+            start,
+            steps: Arc::clone(&steps),
+        }));
+        let mut sampler = crate::sampler::Sampler::new(0., 0, 1., 0);
+        m.generate_many(&[&enc, &enc], &prompt, &req, &mut sampler, &|| false)
+    };
+    let host = run(false);
+    assert_eq!(run(true), host);
+    assert_eq!(steps.load(Ordering::Relaxed), 2);
+}
+
 #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
 fn cuda_backend() -> Option<&'static dyn crate::gpu::Backend> {
     device_backend().filter(|be| !crate::gpu::exact() && be.as_any().is_some_and(|a| a.is::<crate::cuda::CudaBackend>()))

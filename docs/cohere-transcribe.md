@@ -336,6 +336,11 @@ timestamp results also matched the preceding CUDA path at the same precision. Ag
 BF16 references the transcript counts were 56, 55 and 44 respectively. These runs kept
 the encoder at BF16.
 
+To time CUDA subsampling separately from uploads, use `OXINFER_GPU_PROFILE=1` with
+`--profile`. With `OXINFER_COHERE_PROF=1`, the decoder waits for the cross-attention
+projections before timing the prompt. Both settings add synchronization, so leave them
+unset when measuring throughput.
+
 ## Remaining work
 
 - **Metal decoder**: fewer stages per step by fusing normalization with matrix products and

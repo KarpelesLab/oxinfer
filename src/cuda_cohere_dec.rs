@@ -398,6 +398,11 @@ impl Group {
                 return None;
             }
         }
+        // Without this wait, the decoder profile attributes the pending
+        // projections to the first prompt token. Leave ordinary runs asynchronous.
+        if std::env::var_os("OXINFER_COHERE_PROF").is_some() && unsafe { be.cu.cuCtxSynchronize() } != 0 {
+            return None;
+        }
         Some(())
     }
 
