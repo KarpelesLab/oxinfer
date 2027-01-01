@@ -724,7 +724,11 @@ fn served_and_cached_operations_follow_the_checkpoint() {
             } else {
                 json!(["image-input", "depth-estimation"])
             },
-            json!(["oxinfer_depth", "oxinfer_world"]),
+            if cfg!(feature = "media") {
+                json!(["oxinfer_depth", "oxinfer_world"])
+            } else {
+                json!(["oxinfer_depth"])
+            },
         ),
         (
             "film",
@@ -1064,6 +1068,7 @@ fn magi_preview_is_a_video_job_and_rejects_incompatible_inputs_before_loading() 
     assert!(!dir.path().join("cache/sand-ai--MAGI-2-preview").exists());
 }
 
+#[cfg(feature = "media")]
 #[test]
 fn world_export_with_uploaded_depth_needs_no_checkpoint() {
     let dir = TestDir::new("mcp-world");
@@ -1152,4 +1157,21 @@ fn loaded_qwen25_alias_offers_images_without_video() {
         assert_eq!(models("video-input")["total"], 0);
         assert_eq!(models("audio-input")["total"], 0);
     }
+}
+
+#[cfg(not(feature = "media"))]
+#[test]
+fn panorama_requires_media_decoding() {
+    let dir = TestDir::new("mcp-no-images");
+    let api = server(&dir, "api_key=boot");
+    let methods = rpc(&api, "tools/list", json!({}), "boot");
+    assert!(
+        methods["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["name"] != "oxinfer_world")
+    );
+    let req = ApiRequest::post_json("/v1/images/world", "{}").with_authorization("Bearer boot");
+    assert_eq!(api.handle(&req).collect().status, 501);
 }

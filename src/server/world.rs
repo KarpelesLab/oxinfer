@@ -86,6 +86,12 @@ fn distances(api: &Arc<Api>, body: &Value, pano: &RgbImage) -> ApiResult<Vec<f32
 }
 
 pub(super) fn export(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
+    if !cfg!(feature = "media") {
+        return Err(ApiError::new(
+            501,
+            "panorama export needs the media feature to decode the input image",
+        ));
+    }
     let format = match body.get("response_format").map_or("glb", |v| v.as_str().unwrap_or_default()) {
         "glb" => GLB,
         "viewer" => VIEWER,

@@ -158,6 +158,7 @@ reuse its [file ID](files.md) in the next request.
 
 ## Export a 3D scene over HTTP
 
+HTTP export requires a server built with the `media` feature.
 The native web UI offers **Tools → Depth → 3D panorama**. For an agent
 use `oxinfer_world`. Over HTTP send this JSON to `POST /v1/images/world`
 with your own model alias and file ID.

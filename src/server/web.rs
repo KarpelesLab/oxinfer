@@ -503,7 +503,7 @@ fn management(api: &Arc<Api>, w: &WebState, req: &ApiRequest, rest: &str) -> Api
             "role": role_of(access),
             "api_base": "/v1",
             "hostname": hostname(),
-            "features": {"hf": cfg!(feature = "hf"), "media": cfg!(feature = "media"), "files": access.is_some() && super::files::available(api,req), "world":true, "file_max_bytes":super::files::upload_limit(api)},
+            "features": {"hf": cfg!(feature = "hf"), "media": cfg!(feature = "media"), "files": access.is_some() && super::files::available(api,req), "world":cfg!(feature="media"), "file_max_bytes":super::files::upload_limit(api)},
         }));
     }
     let access = api.access(req)?;

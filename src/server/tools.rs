@@ -660,7 +660,8 @@ mod tests {
     fn depth_endpoint() {
         let (dir, fdir) = crate::depth_pro::tests::tiny("srv");
         let mut opts = ServerOptions::default();
-        opts.set("model", &format!("d={},focal={}", dir.display(), fdir.display())).unwrap();
+        opts.set("model", &format!("d={},focal={},device=cpu", dir.display(), fdir.display()))
+            .unwrap();
         let api = Api::new(opts).unwrap();
         let (w, h) = (40, 30);
         let png = crate::png::encode_rgb(w, h, &crate::depth_pro::tests::image(w, h));

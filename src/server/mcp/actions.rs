@@ -185,6 +185,7 @@ pub(super) fn tools(_ctx: &Context<'_>) -> Vec<Value> {
         json!({"file":file,"kind":{"enum":["image","video"],"default":"image"},"response_format":{"enum":["png","png16","json","mp4","f32"]},"focal_px":number,"include_depth":flag}),
         &["file"],
     );
+    #[cfg(feature = "media")]
     inference(
         "world",
         "Turn a 2:1 panorama into a textured 3D scene. Use a Depth Pro model for twelve-view reconstruction, or omit model and supply a matching radial f32 depth_map. Prefer file_mode=reference. Download viewer as HTML and open locally.",
@@ -294,6 +295,7 @@ pub(super) const INFERENCE_ROUTES: &[(&str, &str)] = &[
     ("speech", "/v1/audio/speech"),
     ("isolate_audio", "/v1/audio/isolations"),
     ("depth", "/v1/images/depth"),
+    #[cfg(feature = "media")]
     ("world", "/v1/images/world"),
     ("segment", "/v1/images/segment"),
     ("ocr", "/v1/ocr"),

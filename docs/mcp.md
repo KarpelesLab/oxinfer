@@ -180,8 +180,8 @@ Find `decisions` with `oxinfer_systemone` for Clef-2 or `oxinfer_decide`
 for [JEV and GEV](decisions.md). Janus and BAGEL image models with `text` and
 `image-input` can also answer a question with `oxinfer_chat`. Use plain
 text and user image parts for these models. BAGEL also supports thinking.
-To export a 2:1 panorama, use `oxinfer_world` with a Depth Pro model
-or a previously computed radial depth map.
+On servers built with `media`, use `oxinfer_world` to export a 2:1 panorama
+with a Depth Pro model or a previously computed radial depth map.
 
 Administrators can also call `oxinfer_cache_list` with `component:true`
 to see dependencies such as SNAC, Depth Pro's focal estimator and

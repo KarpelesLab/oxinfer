@@ -352,6 +352,7 @@ fn uploaded_sam_image_returns_downloadable_masks() {
     }
 }
 
+#[cfg(feature = "media")]
 #[test]
 fn export_and_reuse_radial_depth_and_layered_meshes() {
     let dir = TestDir::new("file-world");
@@ -398,11 +399,12 @@ fn export_and_reuse_radial_depth_and_layered_meshes() {
     }
 }
 
+#[cfg(feature = "media")]
 #[test]
 fn depth_model_projects_twelve_views_for_panorama() {
     let (dir, fdir) = crate::depth_pro::tests::tiny("world");
     let mut opts = ServerOptions::from_pairs("keys_dir=none;api_key=boot;update_check=0;threads=2;log=0").unwrap();
-    opts.set("model", &format!("range={},focal={}", dir.display(), fdir.display()))
+    opts.set("model", &format!("range={},focal={},device=cpu", dir.display(), fdir.display()))
         .unwrap();
     let api = Api::new(opts).unwrap();
     let (w, h) = (40, 20);
