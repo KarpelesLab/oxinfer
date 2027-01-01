@@ -6,7 +6,8 @@ import { expired, linkExpired } from '../lib/files.js';
 const props = defineProps({ accept: String, label: { type: String, default: 'Use temporary file' } });
 const emit = defineEmits(['pick']);
 const files = computed(() => store.api?.files?.items.filter((f) =>
-  !expired(f) && (!props.accept || props.accept.split(',').some((type) => f.type.startsWith(type + '/')))) || []);
+  !expired(f) && (!props.accept || props.accept.split(',').some((type) =>
+    type.startsWith('.') ? f.name.toLowerCase().endsWith(type) : f.type === type || f.type.startsWith(type + '/')))) || []);
 const error = ref('');
 const controller = new AbortController();
 onBeforeUnmount(() => controller.abort());

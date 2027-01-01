@@ -1,4 +1,5 @@
 <script setup>
+import WorldView from './WorldView.vue';
 import FileSource from './FileSource.vue';
 import { mediaUrl, releaseUrl } from '../lib/files.js';
 // Depth and OCR use the same file picker and authenticated upload. Changing
@@ -14,7 +15,9 @@ const props = defineProps({ kind: { type: String, required: true } });
 const emit = defineEmits(['manage']);
 const ocr = props.kind === 'ocr';
 const model = computed({ get: () => store.chosen[props.kind] || '', set: (v) => (store.chosen[props.kind] = v) });
-const video = ref(false);
+const inputType = ref('image');
+const video = computed(() => inputType.value === 'video');
+const world = computed(() => inputType.value === 'world');
 const file = shallowRef(null);
 const preview = ref('');
 const page = reactive({ plain: false, structure: true, dpi: '', det_long_side: '', det_thresh: '', det_merge: '' });
@@ -46,7 +49,7 @@ function clear() {
   error.value = '';
 }
 
-watch(video, () => { file.value = null; });
+watch(inputType, () => { file.value = null; clear(); });
 watch(file, (f, _, cleanup) => {
   const url = f && mediaUrl(f);
   preview.value = url || '';
@@ -79,7 +82,11 @@ async function run() {
   <main class="layout">
     <aside class="side">
       <ModelPicker v-model="model" :kind="kind" :title="ocr ? 'OCR model' : 'Depth model'" @manage="emit('manage')" />
-      <section aria-labelledby="vision-settings">
+      <section v-if="world">
+        <h2>3D panorama</h2>
+        <p class="hint">Depth Pro estimates distances from twelve overlapping views of the panorama. You can also load a saved radial depth map.</p>
+      </section>
+      <section v-else aria-labelledby="vision-settings">
         <h2 id="vision-settings">Settings</h2>
         <form id="vision-form" @submit.prevent="run">
           <template v-if="ocr">
@@ -132,28 +139,32 @@ async function run() {
     </aside>
     <section class="pane" :aria-label="ocr ? 'Optical character recognition' : 'Depth estimation'">
       <div class="stack">
-        <h2>{{ ocr ? 'Read text from an image' : 'Estimate depth' }}</h2>
-        <div v-if="!ocr && store.info?.features?.media" class="modes" role="group" aria-label="Input type">
-          <button type="button" :aria-pressed="!video" @click="video = false">Image</button>
-          <button type="button" :aria-pressed="video" @click="video = true">Video</button>
+        <h2>{{ ocr ? 'Read text from an image' : world ? 'Export a 3D panorama' : 'Estimate depth' }}</h2>
+        <div v-if="!ocr && (store.info?.features?.media || store.info?.features?.world)" class="modes" role="group" aria-label="Input type">
+          <button type="button" :aria-pressed="inputType === 'image'" @click="inputType = 'image'">Image</button>
+          <button v-if="store.info.features.media" type="button" :aria-pressed="video" @click="inputType = 'video'">Video</button>
+          <button v-if="store.info.features.world" type="button" :aria-pressed="world" @click="inputType = 'world'">3D panorama</button>
         </div>
-        <label class="block">{{ video ? 'Video file' : 'Image file' }}
-          <input :key="video" type="file" :accept="video ? '.mp4,.m4v,.mov,.mkv,.webm,.avi' : 'image/png,image/jpeg,image/webp,image/gif,image/bmp'" @change="file = $event.target.files[0] || null" />
-        </label>
-        <FileSource :accept="video ? 'video' : 'image'" @pick="file = $event" />
-        <p v-if="file?.file_id" class="hint">{{ file.name }}</p>
-        <div class="row">
-          <button class="primary" type="submit" form="vision-form" :disabled="!model || !file || busy || (focal !== '' && focal <= 0)">
-            {{ busy ? 'Processing…' : ocr ? 'Read text' : 'Estimate depth' }}
-          </button>
-          <button v-if="busy" type="button" class="link" @click="clear">Cancel</button>
-        </div>
-        <p v-if="!model" class="hint">Choose a model such as {{ ocr ? 'llamaindex/OCRia-nano-1' : 'apple/DepthPro2-S' }}.</p>
-        <p v-if="error" role="alert" class="error">{{ error }}</p>
-        <OcrResult v-if="result && ocr" :page="result" :image="preview" />
-        <DepthResult v-else-if="result" :data="result" :format="video ? clip.response_format : 'image'" />
-        <video v-else-if="preview && video" :src="preview" controls playsinline />
-        <img v-else-if="preview" :src="preview" alt="Selected input" />
+        <WorldView v-if="world" :model="model" />
+        <template v-else>
+          <label class="block">{{ video ? 'Video file' : 'Image file' }}
+            <input :key="video" type="file" :accept="video ? '.mp4,.m4v,.mov,.mkv,.webm,.avi' : 'image/png,image/jpeg,image/webp,image/gif,image/bmp'" @change="file = $event.target.files[0] || null" />
+          </label>
+          <FileSource :accept="video ? 'video' : 'image'" @pick="file = $event" />
+          <p v-if="file?.file_id" class="hint">{{ file.name }}</p>
+          <div class="row">
+            <button class="primary" type="submit" form="vision-form" :disabled="!model || !file || busy || (focal !== '' && focal <= 0)">
+              {{ busy ? 'Processing…' : ocr ? 'Read text' : 'Estimate depth' }}
+            </button>
+            <button v-if="busy" type="button" class="link" @click="clear">Cancel</button>
+          </div>
+          <p v-if="!model" class="hint">Choose a model such as {{ ocr ? 'llamaindex/OCRia-nano-1' : 'apple/DepthPro2-S' }}.</p>
+          <p v-if="error" role="alert" class="error">{{ error }}</p>
+          <OcrResult v-if="result && ocr" :page="result" :image="preview" />
+          <DepthResult v-else-if="result" :data="result" :format="video ? clip.response_format : 'image'" />
+          <video v-else-if="preview && video" :src="preview" controls playsinline />
+          <img v-else-if="preview" :src="preview" alt="Selected input" />
+        </template>
       </div>
     </section>
   </main>

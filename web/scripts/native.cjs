@@ -45,7 +45,7 @@ async function smoke(page, url) {
     const signed = searchParams.get('signature');
     if (signed && key) errors.push('signed request leaked authorization');
     if (!signed && pathname.startsWith('/v1/') && key !== 'Bearer user-key') errors.push('missing authorization on ' + pathname);
-    if (pathname === '/api/web/info') return send({ oxinfer: true, features: { files: supported && key === 'Bearer user-key', file_max_bytes: 10000000 } });
+    if (pathname === '/api/web/info') return send({ oxinfer: true, features: { world: true, files: supported && key === 'Bearer user-key', file_max_bytes: 10000000 } });
     if (pathname === '/api/web/status' && login && !key) return route.fulfill({ status: 401, json: { error: { message: 'No key' } } });
     if (pathname === '/api/web/status') return send({ role: 'user', models, downloads: [], cluster: 0 });
     if (pathname === '/v1/files') {
@@ -87,6 +87,7 @@ async function smoke(page, url) {
         return route.fulfill(sse([{ choices: [{ delta: { content: 'Answer.' }, finish_reason: 'stop' }] }]));
       case '/v1/audio/speech': return send({ data: [1, 0].map((i) => ({ ...file('clip' + (i + 1), 'audio/wav'), index: i })) });
       case '/v1/decide': return send({ model: body.model, usage: { prompt_tokens: 4 }, choice_index: 1, choice: 'B', options: ['A', 'B'], probabilities: [0.1, 0.9] });
+      case '/v1/images/world': return send(file('world', body.response_format === 'viewer' ? 'text/html' : 'model/gltf-binary'));
       case '/v1/images/depth': return send({ seconds: 1, width: 1, height: 1, png: file('preview'), png16: file('preview16'), depth: file('depth', 'application/octet-stream') });
       case '/v1/images/segment': return send({ width: 1, height: 1, instances: [{ area: 1, score: 0.95, mask: file('mask') }] });
       case '/v1/images/generations':
@@ -248,6 +249,28 @@ async function smoke(page, url) {
   })));
   await page.getByText('1.000 m', { exact: false }).waitFor();
   assert.equal(requests['/v1/images/depth'].get('file'), 'file-1');
+  await button('3D panorama').click();
+  await select('Reuse panorama', 'file-1');
+  await button('Build GLB mesh').click();
+  await page.locator('[download="world.glb"]').waitFor();
+  assert.equal(requests['/v1/images/world'].model, 'depth');
+  assert.equal(requests['/v1/images/world'].image, 'file-1');
+  assert.equal(requests['/v1/images/world'].file_mode, 'reference');
+  await select('Reuse radial depth map (optional)', 'file-depth');
+  await page.getByLabel('Export format').selectOption('viewer');
+  await page.getByText('Layers and mesh').click();
+  await select('Reuse foreground masks', 'file-image1');
+  await select('Reuse sky mask', 'file-image0');
+  await button('Build Offline HTML viewer').click();
+  await page.locator('[download="world.html"]').waitFor();
+  const world = requests['/v1/images/world'];
+  assert.equal(world.depth_map, 'file-depth');
+  assert.equal(world.model, undefined);
+  assert.equal(world.sky_mask, 'file-image0');
+  assert.deepEqual(world.foreground_masks, ['file-image1']);
+  assert.equal(world.mesh_stride, 2);
+  assert.equal(world.backdrop, true);
+  assert(!downloads.includes('world'), 'the page must not load generated HTML');
   await go('Tools', 'Segment');
   await select('Use temporary file', 'file-1');
   await label('Objects to find').fill('spot');
@@ -322,7 +345,7 @@ async function main() {
     browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH });
     const page = await browser.newPage({ locale: 'en-US' });
     await smoke(page, vite.resolvedUrls.local[0]);
-    console.log('Native bundle checks passed for uploads, signed media, chat, decisions, images, video, speech, depth and text tools.');
+    console.log('Native bundle checks passed for uploads, signed media, chat, decisions, images, video, speech, depth, 3D panoramas and text tools.');
   } finally {
     await browser?.close();
     await vite.close();

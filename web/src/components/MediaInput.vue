@@ -23,7 +23,7 @@ function remove(index) {
 <template>
   <div class="media-input">
     <label class="block">{{ label }}
-      <input type="file" :multiple="multiple" :accept="accept.split(',').map(t => t + '/*').join(',')" :data-testid="testid" @change="choose" />
+      <input type="file" :multiple="multiple" :accept="accept.split(',').map(t => t.includes('/') || t.startsWith('.') ? t : t + '/*').join(',')" :data-testid="testid" @change="choose" />
     </label>
     <FileSource :accept="accept" :label="'Reuse ' + label.toLowerCase()" @pick="add([$event])" />
     <p v-for="(file, index) in list" :key="index" class="hint">
