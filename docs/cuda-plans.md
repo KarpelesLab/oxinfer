@@ -797,6 +797,35 @@ ROWS_CHECK=1 OXINFER_ROWS_CTX=512 target/ci/examples/rows_bench "$MODEL" 8 3,4,6
 OXINFER_ROWS_CORPUS=tools/bench/corpus.txt target/ci/examples/rows_bench "$MODEL" 72 1,2,3,4,5,6,7,8,16
 ```
 
+### Sixteen MiniCPM5 sessions per plan
+
+GB10 now groups up to 16 sessions in a single exact decode step for
+resident MiniCPM5 models with sigmoid routing. For MiniCPM5-15B-A2.5B
+Q4_K_M, 16 concurrent sessions produced about 453 tokens/s in total.
+Eight sessions still use the same plan. A seventeenth session starts
+a new group.
+
+Each column gives two runs of 48 timed steps with separate 137-token
+corpus prompts. The builds were warmed up and run in ABBA order.
+
+| Sessions | Eight-row limit (tokens/s) | Sixteen-row limit (tokens/s) |
+|---:|---:|---:|
+| 8 | 331.1 / 334.1 | 334.7 / 334.2 |
+| 9 | 261.4 / 259.5 | 347.5 / 348.2 |
+| 12 | 288.4 / 290.2 | 382.7 / 380.6 |
+| 16 | 337.5 / 338.7 | 454.8 / 451.3 |
+| 17 | 287.9 / 288.3 | 342.8 / 342.3 |
+| 24 | 331.9 / 332.3 | 389.7 / 388.8 |
+| 32 | 337.7 / 339.3 | 455.6 / 451.2 |
+
+Batched logits matched each session's individual logits exactly at
+all eleven widths checked, including the transitions at 16 and 32.
+
+```sh
+OXINFER_ROWS_CORPUS=tools/bench/corpus.txt target/ci/examples/rows_bench "$MODEL" 48 8,9,12,16,17,24,32
+ROWS_CHECK=1 OXINFER_ROWS_CORPUS=tools/bench/corpus.txt target/ci/examples/rows_bench "$MODEL" 4 8,9,11,13,15,16,17,23,31,32,33
+```
+
 ## MiniCPM-o 5.5 on GB10
 
 The [AtomicChat Q4_K_M checkpoint](https://huggingface.co/AtomicChat/MiniCPM-o-5_5-Uncensored-GGUF/tree/b71cc2aa44bbd5d12baf3802a4aa334f46ac7c2b)
