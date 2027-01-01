@@ -732,6 +732,17 @@ impl Conv {
         self.forward(&xn, h, w, stride)
     }
 
+    /// GroupNorm + SiLU followed by a stride-one convolution when this is
+    /// the input's last use. Reuse the frame for normalization on CPU and
+    /// retain fused normalization in device kernels.
+    pub(super) fn forward_group_silu(&self, mut x: Vec<f32>, h: usize, w: usize, norm: &GroupNorm) -> Vec<f32> {
+        if crate::gpu::active().is_some() {
+            return self.forward_pre(&x, h, w, 1, Pre::Group(norm, true)).0;
+        }
+        norm.apply(&mut x, h * w, true);
+        self.forward(&x, h, w, 1).0
+    }
+
     /// A stride-one convolution after 2x nearest-neighbor upsampling.
     /// CPU kernels can read the original frame, repeating pixels only
     /// within their row panels or unfold chunks.
@@ -2303,6 +2314,24 @@ mod tests {
                 assert_eq!(got.to_bits(), expected.to_bits(), "input {v}");
             }
         }
+    }
+
+    #[test]
+    fn consuming_group_norm_convolution_matches_the_borrowed_input() {
+        crate::gpu::on_cpu(|| {
+            let mut rng = Rng::new(409);
+            let (h, w, c) = (32, 35, 32);
+            let x = rng.normals(h * w * c);
+            let norm = GroupNorm {
+                w: rng.normals(c),
+                b: rng.normals(c),
+                groups: 8,
+                eps: 1e-6,
+            };
+            let conv = Conv::from_kernel(&rng.normals(c * 9 * c), c, c, 3, Some(rng.normals(c))).unwrap();
+            let expected = conv.forward_pre(&x, h, w, 1, Pre::Group(&norm, true)).0;
+            assert_eq!(conv.forward_group_silu(x, h, w, &norm), expected);
+        });
     }
 
     #[test]

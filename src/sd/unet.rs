@@ -82,7 +82,7 @@ impl Resnet {
             let add = l.forward(te, 1);
             for_chunks(&mut y, self.cout, true, |_, r| add_inplace(r, &add));
         }
-        let (mut y, _, _) = self.c2.forward_pre(&y, h, w, 1, Pre::Group(&self.n2, true));
+        let mut y = self.c2.forward_group_silu(y, h, w, &self.n2);
         match &self.short {
             Some(s) => add_inplace(&mut y, &s.forward(x, n)),
             None => add_inplace(&mut y, x),
@@ -652,7 +652,7 @@ impl Unet {
                 (h, w) = (h * 2, w * 2);
             }
         }
-        self.conv_out.forward_pre(&x, h, w, 1, Pre::Group(&self.norm_out, true)).0
+        self.conv_out.forward_group_silu(x, h, w, &self.norm_out)
     }
 
     /// Whether whole passes run on the accelerator when it can ([`Unet::forward_batch`]).

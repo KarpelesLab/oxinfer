@@ -163,7 +163,7 @@ impl VaeDecoder {
                 (h, w) = (h * 2, w * 2);
             }
         }
-        (self.conv_out.forward_pre(&x, h, w, 1, Pre::Group(&self.norm_out, true)).0, h, w)
+        (self.conv_out.forward_group_silu(x, h, w, &self.norm_out), h, w)
     }
 }
 
@@ -497,7 +497,7 @@ impl VaeEncoder {
         x = self.mid1.forward(&x, h, w, None);
         self.attn.forward(&mut x, h * w);
         x = self.mid2.forward(&x, h, w, None);
-        let (m, _, _) = self.conv_out.forward_pre(&x, h, w, 1, Pre::Group(&self.norm_out, true));
+        let m = self.conv_out.forward_group_silu(x, h, w, &self.norm_out);
         (m, h, w)
     }
 }
