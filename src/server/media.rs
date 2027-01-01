@@ -533,6 +533,9 @@ const EXTRA_KEYS: &[&str] = &[
     "structure",
     "system_prompt",
     "max_tokens",
+    "image_guidance",
+    "source_layout",
+    "source_prompt",
     // Kandinsky ImageSR.
     "scale",
     "upscale_factor",
@@ -2280,6 +2283,9 @@ mod tests {
 
     #[test]
     fn image_job_fields() {
+        for key in NEMO_KEYS.iter().chain(SR_KEYS) {
+            assert!(EXTRA_KEYS.contains(key), "missing inference field {key}");
+        }
         let body = json!({"model": "sd", "prompt": "a cat", "size": "512x384", "n": 2, "seed": "7", "response_format": "url"});
         let j = ImageJob::parse(&|k| body.get(k).cloned()).unwrap();
         assert_eq!((j.size, j.n, j.seed, j.as_url), (Some((512, 384)), 2, Some(7), true));
