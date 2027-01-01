@@ -1,10 +1,10 @@
 //! Chat completions, Responses, Anthropic Messages, legacy completions and embeddings.
 
 pub(super) mod embeddings;
-mod janus;
 pub(super) mod rerank;
 pub(super) mod responses;
 pub(super) mod tokenize;
+mod vision_chat;
 
 use super::media::{TempFiles, random_seed, to_file};
 use super::registry::{Kind, Loaded, OnStage, Stage};
@@ -1149,8 +1149,8 @@ impl<'a> Stages<'a> {
 /// has one, and each choice is logged as an episode: `id` for the first, `id.1`, `id.2`... for
 /// the others of `n`.
 fn run_chat(api: &Api, req: &ChatRequest, id: &str, emit: Emit, on: Option<OnStage<'_, '_>>) -> ApiResult<Vec<Choice>> {
-    if api.models.is_janus(&req.model) {
-        return janus::run(api, req, emit, on);
+    if let Some(kind) = api.models.vision_chat(&req.model) {
+        return vision_chat::run(api, req, kind, emit, on);
     }
     let mut temp = TempFiles::default();
     req.check_images(api)?;
@@ -1481,8 +1481,8 @@ pub(super) fn chat(api: &Arc<Api>, body: &Value, session: Option<&str>) -> ApiRe
         return super::speech::spoken_chat(api, body);
     }
     let req = ChatRequest::parse(body)?.resolved(api, session)?;
-    if api.models.is_janus(&req.model) {
-        janus::check(&req)?;
+    if let Some(kind) = api.models.vision_chat(&req.model) {
+        vision_chat::check(&req, kind)?;
     } else {
         api.models.check(&req.model, Kind::Chat)?;
     }

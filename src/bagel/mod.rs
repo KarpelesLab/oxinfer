@@ -551,17 +551,25 @@ impl Bagel {
         Ok(self.tok.encode(text, false).map_err(|e| anyhow!("encode: {e}"))?.get_ids().to_vec())
     }
 
-    /// `update_context_text`: `<|im_start|>` text `<|im_end|>`, causal, understanding expert.
-    fn add_text(&self, c: &mut Seq, text: &str) -> Result<()> {
+    fn text_ids(&self, text: &str) -> Result<Vec<u32>> {
         let mut ids = vec![self.special.im_start];
         ids.extend(self.encode_text(text)?);
         ids.push(self.special.im_end);
+        Ok(ids)
+    }
+
+    /// `update_context_text`: `<|im_start|>` text `<|im_end|>`, causal, understanding expert.
+    fn add_text(&self, c: &mut Seq, text: &str) -> Result<()> {
+        self.add_text_ids(c, &self.text_ids(text)?)
+    }
+
+    fn add_text_ids(&self, c: &mut Seq, ids: &[u32]) -> Result<()> {
         let llm = &self.parts.llm;
         let n = ids.len();
         llm.forward(
             Ctx::Append(&mut c.kv),
             Block {
-                und: llm.embed(&ids),
+                und: llm.embed(ids),
                 gen_: Vec::new(),
                 pos: c.rope,
                 text: true,
@@ -723,11 +731,14 @@ impl Bagel {
 
     /// `update_context_image` with `vit=True`: SigLIP tokens through the understanding expert.
     fn add_vit_image(&self, c: &mut Seq, img: &RgbImage) -> Result<()> {
-        let e = self.vit_embeddings(img)?;
+        self.add_vit_embeddings(c, &self.vit_embeddings(img)?)
+    }
+
+    fn add_vit_embeddings(&self, c: &mut Seq, embeddings: &[f32]) -> Result<()> {
         let llm = &self.parts.llm;
         let h = llm.cfg.hidden_size;
         let mut und = llm.embed(&[self.special.vision_start]);
-        und.extend_from_slice(&e);
+        und.extend_from_slice(embeddings);
         und.extend(llm.embed(&[self.special.vision_end]));
         debug_assert_eq!(und.len() % h, 0);
         llm.forward(
@@ -782,7 +793,7 @@ impl Bagel {
 
     /// Greedy or sampled text after the context (`gen_text`), up to `<|im_end|>`; the context is
     /// left as it was. `on_text` receives the text as it grows.
-    fn gen_text(&self, c: &mut Seq, o: &TextOptions, on_text: &mut dyn FnMut(&str) -> Flow) -> Result<String> {
+    fn gen_text(&self, c: &mut Seq, o: &TextOptions, on_text: &mut dyn FnMut(&str) -> Flow) -> Result<(String, Vec<u32>)> {
         let llm = &self.parts.llm;
         let (len0, rope0) = (c.kv.len, c.rope);
         let mut sampler = Sampler::new(o.temperature, o.top_k, o.top_p, o.seed);
@@ -837,7 +848,7 @@ impl Bagel {
         if full.len() > text.len() && full.starts_with(&text) {
             on_text(&full[text.len()..]);
         }
-        Ok(full)
+        Ok((full, out))
     }
 
     /// Answers `question` about `image` (or without one), streaming the text to `on_text`.
@@ -873,7 +884,56 @@ impl Bagel {
                 }
             }
         }
-        self.gen_text(&mut c, o, on_text)
+        self.gen_text(&mut c, o, on_text).map(|r| r.0)
+    }
+
+    /// Count the exact positions of a stateless chat, including each image's
+    /// SigLIP patches, before appending a block to the language model.
+    #[cfg(feature = "server")]
+    pub(crate) fn chat_history(
+        &self,
+        inputs: &[Input],
+        o: &TextOptions,
+        context: usize,
+        on_text: &mut dyn FnMut(&str) -> Flow,
+    ) -> Result<(Vec<u32>, Vec<u32>)> {
+        self.cancel.store(false, Ordering::Relaxed);
+        let mut c = self.new_context();
+        let mut ids = Vec::new();
+        let system = o.think.then_some(Input::Text(VLM_THINK_SYSTEM_PROMPT));
+        let limit = context.saturating_sub(o.max_tokens);
+        for i in system.iter().chain(inputs) {
+            if self.cancel.load(Ordering::Relaxed) {
+                bail!("cancelled");
+            }
+            match i {
+                Input::Text(text) => {
+                    let block = self.text_ids(text)?;
+                    if ids.len() + block.len() > limit {
+                        bail!("BAGEL prompt exceeds the {limit} positions left for input");
+                    }
+                    self.add_text_ids(&mut c, &block)?;
+                    ids.extend(block);
+                }
+                Input::Image(img) => {
+                    let img = Self::input_image(img, o.max_image_size, o.min_image_size)?;
+                    let embeddings = self.vit_embeddings(&img)?;
+                    let patches = embeddings.len() / self.parts.llm.cfg.hidden_size;
+                    if ids.len() + patches + 2 > limit {
+                        bail!("BAGEL prompt including images exceeds the {limit} positions left for input");
+                    }
+                    self.add_vit_embeddings(&mut c, &embeddings)?;
+                    // Patches have embeddings in place of IDs. Mark their
+                    // positions with the vision token for return_token_ids.
+                    ids.extend(std::iter::repeat_n(self.special.vision_start, patches + 1));
+                    ids.push(self.special.vision_end);
+                }
+            }
+        }
+        debug_assert_eq!(ids.len(), c.kv.len);
+        ids.push(self.special.im_start);
+        let (_, reply) = self.gen_text(&mut c, o, on_text)?;
+        Ok((ids, reply))
     }
 
     /// The next-token logits (`[vocab]`) of [`Bagel::understand`]'s first step, for checks.
@@ -999,7 +1059,7 @@ impl Bagel {
                 seed: o.seed,
                 ..Default::default()
             };
-            let plan = self.gen_text(&mut gen_c, &to, &mut |_| Flow::Continue)?;
+            let (plan, _) = self.gen_text(&mut gen_c, &to, &mut |_| Flow::Continue)?;
             self.add_text(&mut gen_c, &plan)?;
             st.think = t1.elapsed().as_secs_f64();
             st.thinking = Some(plan);

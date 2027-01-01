@@ -113,6 +113,7 @@ impl ImageKind {
                 WorldMode::Scene | WorldMode::Sky => &[Inpainting],
             },
             Janus => &[Text, ImageInput, TextToImage],
+            Bagel => &[Text, ImageInput, TextToImage, ImageEdit, Thinking],
             Moss | H3Image => &[TextToImage],
             KandinskySr => &[Upscaling],
             QwenImage(crate::qwen_image::Kind::Layered) => &[LayerDecomposition],
@@ -128,7 +129,7 @@ impl ImageKind {
             QwenImage(crate::qwen_image::Kind::V21) => &[TextToImage, ImageEdit],
             QwenImage(_) => &[TextToImage, ImageEdit, Inpainting],
             Flux if matches!(spec.and_then(|s| s.option("vae_encoder")), Some("0" | "false" | "no")) => &[TextToImage],
-            Flux | Flux2 | OmniGen2 | Step1x | Bagel | NemotronImage => &[TextToImage, ImageEdit],
+            Flux | Flux2 | OmniGen2 | Step1x | NemotronImage => &[TextToImage, ImageEdit],
             Sd3 => &[TextToImage, ImageToImage],
         })
     }
@@ -202,6 +203,10 @@ impl Loaded {
             // (Per session: [`ChatLease::engine`].)
             Loaded::Language(..) => return None,
             Loaded::Image(m) => {
+                if let ImageModel::Bagel(b) = m.as_ref() {
+                    let h = b.cancel_handle();
+                    return Some(Box::new(move || h.cancel()));
+                }
                 let ImageModel::Janus(j) = m.as_ref() else { return None };
                 let h = j.cancel_handle();
                 return Some(Box::new(move || h.cancel()));
@@ -379,6 +384,7 @@ impl Entry {
                 let m = crate::advisor::lookup(&spec.source)?;
                 match m.kind {
                     crate::advisor::Kind::Embedding => Some((Kind::Embedding, None)),
+                    crate::advisor::Kind::Image if m.repo == "ByteDance-Seed/BAGEL-7B-MoT" => Some((Kind::Image, Some(ImageKind::Bagel))),
                     crate::advisor::Kind::Image if m.repo.starts_with("deepseek-ai/Janus") => Some((Kind::Image, Some(ImageKind::Janus))),
                     #[cfg(feature = "media")]
                     crate::advisor::Kind::Video if m.repo == crate::magi2::PREVIEW_REPO => Some((Kind::Video, None)),
@@ -1198,10 +1204,12 @@ impl Registry {
         }
     }
 
-    /// A Janus checkpoint shares one load between chat and image generation.
-    pub(super) fn is_janus(&self, id: &str) -> bool {
-        self.lookup(id)
-            .is_some_and(|e| matches!(*lock(&e.detected), Some((Kind::Image, Some(ImageKind::Janus)))))
+    /// These checkpoints share a single load between chat and image generation.
+    pub(super) fn vision_chat(&self, id: &str) -> Option<ImageKind> {
+        match *lock(&self.lookup(id)?.detected) {
+            Some((Kind::Image, Some(kind @ (ImageKind::Janus | ImageKind::Bagel)))) => Some(kind),
+            _ => None,
+        }
     }
 
     /// A panorama entry selects one adapter at load time. Check its inputs
