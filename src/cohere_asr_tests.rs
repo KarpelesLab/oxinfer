@@ -372,6 +372,49 @@ fn cuda_device_decoder_keeps_each_slots_history() {
 
 #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
 #[test]
+fn cuda_device_decoder_projects_chunk_cross_keys() {
+    let Some(be) = cuda_backend() else { return };
+    if std::env::var("OXINFER_COHERE_DEC_DEVICE").is_ok_and(|v| v == "0") {
+        return;
+    }
+    let dir = TinyDir(crate::testdir::path("cohere-tiny-cuda-cross"));
+    tiny::write_sized(&dir.0, (64, 2, 96, 3, 5), (256, 2, 1, 128, 384, 2)).unwrap();
+    let m = CohereAsr::load(&dir.0, Quant::Bf16, Quant::Bf16, true).unwrap();
+    let dec = &m.decoder;
+    let mut sess = be.cohere_dec_session().expect("CUDA decoder session");
+    let dd = dec.device().unwrap();
+    let cross = dec.device_cross(64).unwrap();
+    assert!(sess.projects_cross());
+    let ns = [1, 339, 17];
+    let enc = ns
+        .iter()
+        .enumerate()
+        .map(|(i, &n)| {
+            (0..n * 64)
+                .map(|j| (((j * 93 + i * 23) % 223) as f32 / 111. - 1.) * [0.01, 4., 0.5][i])
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let refs = enc.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    let host = crate::gpu::on_cpu(|| refs.iter().zip(ns).map(|(x, n)| dec.cross_kv(x, n, 64)).collect::<Vec<_>>());
+    let slots = [2, 0, 1];
+    let x = dec.embed_rows(&[1, 2, 3]);
+    let (cos, sin) = rope_tables(&[0; 3], &dec.inv_freq);
+    let mut reference = vec![f32::NAN; tiny::VOCAB * 3];
+    let mut out = reference.clone();
+    assert!(sess.start(&dd, &host, &ns, 8));
+    assert!(sess.step(&dd, &slots, &x, &cos, &sin, Some(&mut reference)));
+    assert!(!sess.start_encoded(&dd, &cross, &refs[..2], &ns, 8));
+    assert!(!sess.start_encoded(&dd, &cross, &refs, &[2, 339, 17], 8));
+    assert!(sess.start_encoded(&dd, &cross, &refs, &ns, 8));
+    assert!(sess.step(&dd, &slots, &x, &cos, &sin, Some(&mut out)));
+    assert!(out.iter().chain(&reference).all(|x| x.is_finite()));
+    let err = reference.iter().zip(&out).fold(0f32, |e, (a, b)| e.max((a - b).abs()));
+    assert!(err < 2e-3, "projected logits differ by {err}");
+}
+
+#[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+#[test]
 fn cuda_device_encoder_matches_host() {
     // CUDA's whole-pass encoder (f16 GEMM rows with a scale per row, f32 everything else) against
     // the host path on the same weights, taps included: the pass must be taken. Nothing to check

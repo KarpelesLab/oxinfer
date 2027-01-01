@@ -108,6 +108,20 @@ pub struct Decoder<'a> {
     pub head: Lin<'a>,
 }
 
+/// The encoder bridge and each decoder layer's cross-attention projections.
+/// The bridge maps encoder rows to decoder width, with no bias.
+pub struct Cross<'a> {
+    pub bridge: Lin<'a>,
+    pub layers: Vec<CrossLayer<'a>>,
+}
+
+pub struct CrossLayer<'a> {
+    pub k: Lin<'a>,
+    pub v: Lin<'a>,
+    /// The key RMSNorm's weights, one per head dimension.
+    pub norm: &'a [f32],
+}
+
 /// Decoder steps on the device for several sequences at once (the chunks of a recording): each
 /// step feeds one token to each of some of the sequences, at its next position.
 pub trait DecSession: Send {
@@ -116,6 +130,19 @@ pub trait DecSession: Send {
     /// normed), their self-attention caches empty with room for `max_len` positions. False when
     /// the device declined.
     fn start(&mut self, m: &Decoder, cross: &[Vec<(Vec<f32>, Vec<f32>)>], ns: &[usize], max_len: usize) -> bool;
+    /// Whether to offer this session the encoder rows directly. Avoids
+    /// preparing extra device weights on backends that use [`Self::start`].
+    fn projects_cross(&self) -> bool {
+        false
+    }
+
+    /// As [`Self::start`], projecting keys and values directly into the cache from
+    /// the encoder states (`[ns[i], cross.bridge.n_in]` per sequence). False
+    /// lets the caller use the ordinary per-operation projections instead.
+    fn start_encoded(&mut self, _m: &Decoder, _cross: &Cross, _states: &[&[f32]], _ns: &[usize], _max_len: usize) -> bool {
+        false
+    }
+
     /// One step: row `j` is `x[j]` (`[d]`, the token's embedding) of sequence `slots[j]` at its
     /// next position and rotate-half RoPE rows `cos[j]` / `sin[j]` (`[head_dim / 2]` each; no
     /// slot twice); with `logits`, every row's (`[rows, vocab]`).

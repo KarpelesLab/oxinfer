@@ -315,6 +315,21 @@ extern "C" __global__ void __launch_bounds__(256) co_conv(const float* a, const 
 }
 
 // ---- Autoregressive decoder (cuda_cohere_dec.rs). One row per live recording.
+// Decode cross-cache projections. Both the bridge and its result were
+// scaled into half precision. Undo their two scales in place and normalize
+// keys independently in each head.
+extern "C" __global__ void co_dec_cross(float* k, float* v, const float* rs, const float* rs2,
+                                        const float* norm, float eps) {
+    __shared__ float red[8];
+    const u32 r = blockIdx.x, i = threadIdx.x;
+    const u64 at = ((u64)r * gridDim.y + blockIdx.y) * blockDim.x + i;
+    const float scale = rs[r] * rs2[r];
+    float x = k[at] * scale;
+    const float inv = rsqrtf(co_sum(x * x, red) / (float)blockDim.x + eps);
+    k[at] = x * inv * norm[i];
+    v[at] *= scale;
+}
+
 // meta[t] holds its self-cache offset in rows, number of self keys including this
 // token, offset in the concatenated cross rows and number of cross keys.
 extern "C" __global__ void co_dec_qk(float* q, const float* k, const float* v, float* kc, float* vc,

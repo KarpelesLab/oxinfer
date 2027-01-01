@@ -1051,10 +1051,44 @@ impl<'a> Decoder<'a> {
             .collect()
     }
 
+    /// Extra weights needed only by sessions that project the encoder
+    /// states directly into the cross-attention cache.
+    fn device_cross(&self, enc_d: usize) -> Option<crate::gpu::cohere::Cross<'_>> {
+        use crate::gpu::cohere::{Cross, CrossLayer};
+        let d = self.cfg.hidden_size;
+        if self.cfg.num_attention_heads.checked_mul(self.cfg.head_dim)? != d {
+            return None;
+        }
+        Some(Cross {
+            bridge: Self::device_lin(&self.bridge, d, enc_d)?,
+            layers: self
+                .layers
+                .iter()
+                .map(|l| {
+                    Some(CrossLayer {
+                        k: Self::device_lin(&l.ck, d, d)?,
+                        v: Self::device_lin(&l.cv, d, d)?,
+                        norm: &l.ck_norm,
+                    })
+                })
+                .collect::<Option<_>>()?,
+        })
+    }
+
+    fn device_lin<'s>(l: &'s Lin<'_>, n_out: usize, n_in: usize) -> Option<crate::gpu::cohere::Lin<'s>> {
+        Some(crate::gpu::cohere::Lin {
+            w: l.as_ref(),
+            dev: l.device_weight(n_out, n_in)?,
+            n_out,
+            n_in,
+            bias: None,
+        })
+    }
+
     /// The decoder as `crate::gpu::cohere` describes it to a device session; None without device
     /// weights for every matrix, in exact mode, or with `OXINFER_COHERE_DEC_DEVICE=0`.
     fn device(&self) -> Option<crate::gpu::cohere::Decoder<'_>> {
-        use crate::gpu::cohere::{DecLayer as DL, Decoder as DD, Ffn as DF, Lin as DLin};
+        use crate::gpu::cohere::{DecLayer as DL, Decoder as DD, Ffn as DF};
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if crate::gpu::exact() || *OFF.get_or_init(|| std::env::var("OXINFER_COHERE_DEC_DEVICE").is_ok_and(|v| v == "0")) {
             return None;
@@ -1067,15 +1101,7 @@ impl<'a> Decoder<'a> {
             c.head_dim,
             c.intermediate_size,
         );
-        fn lin<'s>(l: &'s Lin<'_>, n_out: usize, n_in: usize) -> Option<DLin<'s>> {
-            Some(DLin {
-                w: l.as_ref(),
-                dev: l.device_weight(n_out, n_in)?,
-                n_out,
-                n_in,
-                bias: None,
-            })
-        }
+        let lin = Self::device_lin;
         let layers = self
             .layers
             .iter()
@@ -1843,13 +1869,20 @@ impl CohereAsr {
         let room = self.cfg.max_length.saturating_sub(prompt.len());
         let max_new = req.max_new_tokens.map_or(room, |m| m.min(room));
         let t0 = crate::clock::Instant::now();
-        let cross: Vec<Vec<(Vec<f32>, Vec<f32>)>> = encs.iter().map(|e| dec.cross_kv(&e.states, e.n, d)).collect();
-        let t_cross = t0.elapsed().as_secs_f64();
         let ns: Vec<usize> = encs.iter().map(|e| e.n).collect();
-        if !sess.start(&dd, &cross, &ns, prompt.len() + max_new + 1) {
-            return None;
+        let capacity = prompt.len() + max_new + 1;
+        let projected = sess.projects_cross()
+            && dec.device_cross(d).is_some_and(|cross| {
+                let states = encs.iter().map(|e| e.states.as_slice()).collect::<Vec<_>>();
+                sess.start_encoded(&dd, &cross, &states, &ns, capacity)
+            });
+        if !projected {
+            let cross = encs.iter().map(|e| dec.cross_kv(&e.states, e.n, d)).collect::<Vec<_>>();
+            if !sess.start(&dd, &cross, &ns, capacity) {
+                return None;
+            }
         }
-        drop(cross);
+        let t_cross = t0.elapsed().as_secs_f64();
         // The prompt, its token j at position j of every chunk.
         let all: Vec<usize> = (0..k).collect();
         let mut logits = vec![0f32; k * v];

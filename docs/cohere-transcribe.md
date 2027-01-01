@@ -304,6 +304,15 @@ path at the same quantization. These medians exclude first use, when CUDA may ha
 the kernels. On BF16 the CUDA decoder matched all 56 reference transcripts (28 clips, both
 verbatim and clean) and the start and end times of all 1,883 words.
 
+### Projecting the cross-attention cache on CUDA
+
+The CUDA decoder now projects the encoder states for a group in one batch. It applies the
+bridge once, then writes each layer's keys and values directly into the cache. Keys are
+normalized per head. This avoids allocating and uploading a host copy of both caches.
+For the same 321 s clip, the BF16 decoder including setup took about 460 ms for 882 tokens,
+down from 697 ms. The three token sequences and all 56 reference transcripts and word times
+still matched. Sessions without this operation can use the original projection path.
+
 ## Remaining work
 
 - **Metal decoder**: fewer stages per step by fusing normalization with matrix products and

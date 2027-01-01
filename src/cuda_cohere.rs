@@ -73,6 +73,7 @@ struct Funcs {
     /// `co_attn_<hd / 32>` for heads of 64, 128 and 160.
     attn: [F; 3],
     conv: F,
+    dec_cross: F,
     dec_qk: F,
     dec_attn: F,
 }
@@ -103,6 +104,7 @@ enum B {
     SelfV,
     CrossK,
     CrossV,
+    CrossNorm,
     N,
 }
 
@@ -113,6 +115,18 @@ struct L {
     w: Wg,
     n_out: u32,
     n_in: u32,
+}
+
+impl L {
+    fn new(be: &CudaBackend, l: &Lin) -> Option<Self> {
+        let (k, w) = weight_kernels(be, &l.w, l.dev, l.n_out, l.n_in)?;
+        Some(Self {
+            k,
+            w,
+            n_out: l.n_out as u32,
+            n_in: l.n_in as u32,
+        })
+    }
 }
 
 /// Float offsets in `B::Const` of a layer's vectors.
@@ -190,6 +204,7 @@ impl CudaCohere {
             qk: get("co_qk")?,
             attn: [get("co_attn_2")?, get("co_attn_4")?, get("co_attn_5")?],
             conv: get("co_conv")?,
+            dec_cross: get("co_dec_cross")?,
             dec_qk: get("co_dec_qk")?,
             dec_attn: get("co_dec_attn")?,
         };
@@ -366,15 +381,7 @@ impl CudaCohere {
             return Err("no device context".into());
         }
         // The layers as the GEMM takes them: q k v o pw1 pw2, ff1 gate up down, ff2 gate up down.
-        let lin = |l: &Lin| -> Option<L> {
-            let (k, w) = weight_kernels(be, &l.w, l.dev, l.n_out, l.n_in)?;
-            Some(L {
-                k,
-                w,
-                n_out: l.n_out as u32,
-                n_in: l.n_in as u32,
-            })
-        };
+        let lin = |l: &Lin| L::new(be, l);
         let lins = m
             .layers
             .iter()

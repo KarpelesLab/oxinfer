@@ -4,9 +4,9 @@
 //! Each group owns its CUDA graph, so recording a new group can resize buffers
 //! and use different weights without replaying stale device pointers.
 
-use super::{B, CudaBackend, CudaCohere, F, Lin, Wg, weight_kernels};
+use super::{B, CudaBackend, CudaCohere, F, L, Lin, Wg, weight_kernels};
 use crate::cuda::{CudaWeightBox, ROWS_MAX};
-use crate::gpu::cohere::{DecSession, Decoder};
+use crate::gpu::cohere::{Cross, DecSession, Decoder};
 use std::ffi::c_void;
 
 struct Mat {
@@ -168,6 +168,15 @@ impl CudaCohereDec {
         }
     }
 
+    fn begin(&mut self, m: &Decoder, ns: &[usize], max_len: usize) -> Option<Group> {
+        self.group = None;
+        if crate::gpu::exact() || !self.session.be.bind() {
+            return None;
+        }
+        self.clear_graph();
+        Group::prepare(&mut self.session, m, ns, max_len)
+    }
+
     fn run(&mut self, rows: usize, want: bool) -> bool {
         let be = self.session.be;
         if let Some((t, exec)) = self.graph
@@ -196,13 +205,12 @@ impl CudaCohereDec {
 }
 
 impl Group {
-    fn prepare(s: &mut CudaCohere, m: &Decoder, cross: &[Vec<(Vec<f32>, Vec<f32>)>], ns: &[usize], max_len: usize) -> Option<Self> {
+    fn prepare(s: &mut CudaCohere, m: &Decoder, ns: &[usize], max_len: usize) -> Option<Self> {
         let be = s.be;
         let (d, hd, nkv, nl, count) = (m.d, m.head_dim, m.kv_heads, m.layers.len(), ns.len());
         // Bound all scratch sizes and offsets and the attention scores array.
         if usize::BITS < 64
             || !(1..=16).contains(&count)
-            || count != cross.len()
             || !(1..=4096).contains(&max_len)
             || !(1..=128).contains(&nl)
             || !(32..=256).contains(&hd)
@@ -215,10 +223,7 @@ impl Group {
             || !m.inter.is_multiple_of(32)
             || !(1..=1048576).contains(&m.vocab)
             || m.norm.len() != d
-            || ns
-                .iter()
-                .zip(cross)
-                .any(|(&n, c)| !(1..=4096).contains(&n) || c.len() != nl || c.iter().any(|(k, v)| k.len() != n * d || v.len() != n * d))
+            || ns.iter().any(|n| !(1..=4096).contains(n))
         {
             return None;
         }
@@ -281,13 +286,7 @@ impl Group {
         }
         let mut slots = Vec::with_capacity(count);
         let mut row = 0;
-        for (i, (&n, c)) in ns.iter().zip(cross).enumerate() {
-            for (li, (k, v)) in c.iter().enumerate() {
-                let o = (li * cross_stride + row * d * 4) as u64;
-                if !be.htod(s.at(B::CrossK) + o, k) || !be.htod(s.at(B::CrossV) + o, v) {
-                    return None;
-                }
-            }
+        for (i, &n) in ns.iter().enumerate() {
             slots.push([(i * max_len) as u32, 0, row as u32, n as u32]);
             row += n;
         }
@@ -304,6 +303,102 @@ impl Group {
             eps: m.eps,
             key: m.norm.as_ptr() as usize,
         })
+    }
+
+    fn upload(&self, s: &CudaCohere, cross: &[Vec<(Vec<f32>, Vec<f32>)>]) -> bool {
+        let d = self.head.ni as usize;
+        if self.slots.len() != cross.len() {
+            return false;
+        }
+        for (slot, c) in self.slots.iter().zip(cross) {
+            if c.len() != self.layers.len() {
+                return false;
+            }
+            for (li, (k, v)) in c.iter().enumerate() {
+                let o = li as u64 * self.cross_stride + (slot[2] as usize * d * 4) as u64;
+                if k.len() != slot[3] as usize * d
+                    || v.len() != k.len()
+                    || !s.be.htod(s.at(B::CrossK) + o, k)
+                    || !s.be.htod(s.at(B::CrossV) + o, v)
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    // All encoder rows in one GEMM, one copy of each chunk's states. The
+    // bridge result is reused across the layer projections. Writing directly
+    // into the cache avoids a second full set of keys and values on the host.
+    fn project(&self, s: &mut CudaCohere, cross: &Cross, states: &[&[f32]]) -> Option<()> {
+        let be = s.be;
+        let (d, hd, enc) = (self.head.ni as usize, self.hd, cross.bridge.n_in);
+        if !(32..=8192).contains(&enc)
+            || !enc.is_multiple_of(32)
+            || states.len() != self.slots.len()
+            || self.slots.iter().zip(states).any(|(slot, x)| x.len() != slot[3] as usize * enc)
+            || cross.layers.len() != self.layers.len()
+        {
+            return None;
+        }
+        let lin = |l: &Lin, ni| {
+            if l.bias.is_some() || l.n_in != ni || l.n_out != d {
+                return None;
+            }
+            L::new(be, l)
+        };
+        let bridge = lin(&cross.bridge, enc)?;
+        let mut layers = Vec::with_capacity(self.layers.len());
+        let mut norms = Vec::with_capacity(self.layers.len() * hd);
+        for l in &cross.layers {
+            if l.norm.len() != hd {
+                return None;
+            }
+            layers.push((lin(&l.k, d)?, lin(&l.v, d)?));
+            norms.extend_from_slice(l.norm);
+        }
+        let n = self.slots.iter().map(|slot| slot[3] as usize).sum::<usize>();
+        for (b, bytes) in [
+            (B::A, n * d.max(enc) * 4),
+            (B::Xh, n * d.max(enc) * 2),
+            (B::Rs, n * 4),
+            (B::Rs2, n * 4),
+            (B::Fix, crate::cuda::gemmh_fix_floats() * 4),
+            (B::CrossNorm, norms.len() * 4),
+        ] {
+            if !s.ensure(b, bytes) {
+                return None;
+            }
+        }
+        let (x, xh, rs, rs2) = (s.at(B::A), s.at(B::Xh), s.at(B::Rs), s.at(B::Rs2));
+        for (slot, state) in self.slots.iter().zip(states) {
+            if !be.htod(x + (slot[2] as usize * enc * 4) as u64, state) {
+                return None;
+            }
+        }
+        let n = n as u32;
+        let half = |width: usize, scale: u64| be.launch(s.f.half, (n, 1), 256, &mut args![x, xh, scale, width as u32]);
+        if !be.htod(s.at(B::CrossNorm), &norms) || !half(enc, rs) || !s.gemm(&bridge, xh, n, x) || !half(d, rs2) {
+            return None;
+        }
+        for (i, (k, v)) in layers.iter().enumerate() {
+            let off = i as u64 * self.cross_stride;
+            let norm = s.at(B::CrossNorm) + (i * hd * 4) as u64;
+            let (ck, cv) = (s.at(B::CrossK) + off, s.at(B::CrossV) + off);
+            if !s.gemm(k, xh, n, ck)
+                || !s.gemm(v, xh, n, cv)
+                || !be.launch(
+                    s.f.dec_cross,
+                    (n, (d / hd) as u32),
+                    hd as u32,
+                    &mut args![ck, cv, rs, rs2, norm, self.eps],
+                )
+            {
+                return None;
+            }
+        }
+        Some(())
     }
 
     fn live(&self, m: &Decoder) -> bool {
@@ -382,12 +477,18 @@ impl Group {
 
 impl DecSession for CudaCohereDec {
     fn start(&mut self, m: &Decoder, cross: &[Vec<(Vec<f32>, Vec<f32>)>], ns: &[usize], max_len: usize) -> bool {
-        self.group = None;
-        if crate::gpu::exact() || !self.session.be.bind() {
-            return false;
-        }
-        self.clear_graph();
-        self.group = Group::prepare(&mut self.session, m, cross, ns, max_len);
+        self.group = self.begin(m, ns, max_len).filter(|g| g.upload(&self.session, cross));
+        self.group.is_some()
+    }
+
+    fn projects_cross(&self) -> bool {
+        true
+    }
+
+    fn start_encoded(&mut self, m: &Decoder, cross: &Cross, states: &[&[f32]], ns: &[usize], max_len: usize) -> bool {
+        self.group = self
+            .begin(m, ns, max_len)
+            .filter(|g| g.project(&mut self.session, cross, states).is_some());
         self.group.is_some()
     }
 
