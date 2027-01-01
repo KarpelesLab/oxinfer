@@ -269,10 +269,22 @@ fn inventory(served: &Value, cluster: &Value, admin: bool) -> BTreeMap<String, V
             row["max_options"] = json!(limit);
         }
         // Preserve explicit restrictions of a served alias over disk defaults.
-        for field in ["capabilities", "lora_ids"] {
-            if !row[field].is_array() && m[field].is_array() {
-                row[field] = m[field].clone();
+        if !row["capabilities"].is_array() && m["capabilities"].is_array() {
+            for field in [
+                "capabilities",
+                "capabilities_source",
+                "voice_reference_text",
+                "control_type",
+                "context_length",
+                "runtime",
+            ] {
+                if !m[field].is_null() {
+                    row[field] = m[field].clone();
+                }
             }
+        }
+        if !row["lora_ids"].is_array() && m["lora_ids"].is_array() {
+            row["lora_ids"] = m["lora_ids"].clone();
         }
         row["loaded"] = json!(row["loaded"] == true || !array(m, "loaded").is_empty());
         for (field, key) in [("loaded", "loaded_on"), ("loading", "loading_on"), ("disk", "cached_on")] {

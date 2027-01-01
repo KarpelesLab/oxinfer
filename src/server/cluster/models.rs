@@ -569,9 +569,20 @@ fn download_places(seats: &[Seat], spec: &str, total: Option<u64>) -> (Vec<Value
 
 // ---- the list ---------------------------------------------------------------------------------
 
+// Keep the input contract with the capabilities of the same advert. An
+// alias may narrow the operations available on the underlying checkpoint.
+struct Operations {
+    names: Vec<&'static str>,
+    preview: bool,
+    control: Option<&'static str>,
+    reference_text: Option<bool>,
+    context: Option<u64>,
+    runtime: Option<&'static str>,
+}
+
 /// Only public capability labels may cross into the user inventory.
 /// An empty list is meaningful for a pipeline with no API operations.
-fn capabilities(model: &Value) -> Option<Vec<&'static str>> {
+fn capabilities(model: &Value) -> Option<Operations> {
     let mut names = Vec::new();
     for cap in model["capabilities"].as_array()? {
         if let Some(c) = cap.as_str().and_then(crate::advisor::Cap::parse)
@@ -580,7 +591,14 @@ fn capabilities(model: &Value) -> Option<Vec<&'static str>> {
             names.push(c.as_str());
         }
     }
-    Some(names)
+    Some(Operations {
+        names,
+        preview: model["capabilities_source"] == "catalog",
+        control: ["flux", "controlnet"].into_iter().find(|&v| model["control_type"] == v),
+        reference_text: model["voice_reference_text"].as_bool(),
+        context: model["context_length"].as_u64().filter(|v| (1..=u32::MAX as u64).contains(v)),
+        runtime: ["skycua", "fermion", "joi"].into_iter().find(|&v| model["runtime"] == v),
+    })
 }
 
 fn choice_limit(model: &Value) -> Option<u64> {
@@ -595,7 +613,7 @@ fn model_rows(api: &Api, seats: &[Seat], view: View, user: Option<&ApiRequest>) 
         kind: Option<String>,
         audio_out: Option<String>,
         world_mode: Option<String>,
-        capabilities: Option<Vec<&'static str>>,
+        capabilities: Option<Operations>,
         max_options: Option<u64>,
         video_pipeline: Option<String>,
         source: Option<String>,
@@ -791,7 +809,27 @@ fn model_rows(api: &Api, seats: &[Seat], view: View, user: Option<&ApiRequest>) 
             for (_, advert) in &r.at {
                 peer::merge_lora_ids(&mut model, advert);
             }
-            if let Some(caps) = r.capabilities {
+            if let Some(operations) = r.capabilities {
+                let caps = operations.names;
+                if operations.preview {
+                    model["capabilities_source"] = json!("catalog");
+                }
+                if caps.contains(&"voice-cloning")
+                    && let Some(required) = operations.reference_text
+                {
+                    model["voice_reference_text"] = json!(required);
+                }
+                if caps.contains(&"control")
+                    && let Some(control) = operations.control
+                {
+                    model["control_type"] = json!(control);
+                }
+                if let Some(length) = operations.context {
+                    model["context_length"] = json!(length);
+                }
+                if let Some(runtime) = operations.runtime {
+                    model["runtime"] = json!(runtime);
+                }
                 if r.kind.as_deref() == Some("chat") && caps == ["decisions"] {
                     model["systemone"] = json!(true);
                 }
@@ -1311,4 +1349,37 @@ fn inventory_matches_all_aliases_and_presets_in_listed_order() {
         assert_eq!(row["disk"].as_array().unwrap().len(), 2);
     }
     assert_eq!(rows[4]["listed"], false);
+}
+
+#[test]
+fn inventory_preserves_public_input_requirements_without_copying_private_options() {
+    let opts = crate::server::ServerOptions::from_pairs("web=0;update_check=0;keys_dir=none;learn_dir=none;log=0").unwrap();
+    let api = Api::new(opts).unwrap();
+    let mut here = seats_for(&api, View::Members).remove(0);
+    here.raw = Some(Arc::new(json!({
+        "models": [
+            {"id":"sound","source":"repo/sound","kind":"speech","capabilities":["text","voice-cloning"],
+             "voice_reference_text":false,"context_length":16384},
+            {"id":"canny","kind":"image","capabilities":["text-to-image","control"],
+             "control_type":"controlnet","capabilities_source":"catalog"},
+            {"id":"other","kind":"image","capabilities":["control","unknown"],"control_type":"/private/model",
+             "capabilities_source":"secret","runtime":"private","context_length":-1,"voice_reference_text":true}
+        ],
+        "disk": [{"model":"repo/sound","kind":"speech","capabilities":["voice-cloning"],"voice_reference_text":true}]
+    })));
+    let rows = model_rows(&api, &[here], View::Inventory, None);
+    assert_eq!(rows[0]["voice_reference_text"], false);
+    assert_eq!(rows[0]["context_length"], 16384);
+    assert_eq!(rows[1]["control_type"], "controlnet");
+    assert_eq!(rows[1]["capabilities_source"], "catalog");
+    assert_eq!(rows[2]["capabilities"], json!(["control"]));
+    for key in [
+        "control_type",
+        "capabilities_source",
+        "runtime",
+        "context_length",
+        "voice_reference_text",
+    ] {
+        assert!(rows[2].get(key).is_none(), "{key}");
+    }
 }
