@@ -2770,6 +2770,13 @@ memory first within a type); `OXINFER_VULKAN_DEVICE=N` picks the device listed a
   `OXINFER_GPU_PLAN_DEBUG=1` to see the session allocation in bytes.
   Qwen3.5 also keeps a device copy of the recurrent state (about 19 MB on the
   0.8B model). Each step returns it to the host for snapshots and fallback.
+  With staged Vulkan, single-token decoding transfers the new state directly
+  into a second set of host pages. The two sets swap only after the GPU
+  finishes successfully. This saves a CPU copy and costs one extra set of
+  states per session. If the driver cannot supply a coherent mapping,
+  oxinfer copies through a staging buffer. Set `OXINFER_VULKAN_MAPPED_STATES=0`
+  to keep a single host set and use the staging copy on every step.
+  See the [Ajax measurements](performance-vulkan.md#recurrent-state-transfers).
 - **Prompt arithmetic.** For 16 or more tokens the kernel is a tiled GEMM (a 64 x 64 tile of outputs
   per workgroup, weights dequantized to f32 in shared memory), each output one accumulator taking
   one `fma` per input in order, as the CPU prefill GEMM does. Vulkan lets a driver compile `fma`

@@ -91,6 +91,37 @@ bit for bit on each of Vulkan and CUDA. Across backends, at strength 1
 the top token agreed at 30 of 32 positions on Q4_K_M and 32 of 32 on
 Q8_0. Mean KL divergence from CUDA was 0.00070 and 0.00072 respectively.
 
+## Recurrent state transfers
+
+On discrete GPUs, a Vulkan step can transfer the new Qwen3.5 recurrent
+state directly to the session's spare host pages. This avoids copying
+the state a second time on the CPU. The previous pages remain available
+for recovery until the step succeeds.
+
+On a shared RTX 5080, Ajax-9B Q4_K_M with its adapter decoded 128 tokens
+after an 89-token prompt. Each row summarizes three fresh processes.
+Host load varied during the runs. The final profile's copy-out time
+counts cumulative host work after GPU submissions complete. The device
+transfer itself is included in GPU time.
+
+| Host state | Median tokens/s | Range | Median copy-out |
+|---|---:|---:|---:|
+| Single set, staging copy | 22.8 | 18.4–23.2 | 1,269 ms |
+| Two sets, direct transfer (default) | 25.2 | 22.8–29.0 | 231 ms |
+
+In a separate comparison, the logits matched byte for byte before and
+after this change on both Q4_K_M and Q8_0. Each test used the same 32
+input tokens at each of the five adapter strengths above.
+
+```sh
+for mapped in 0 1 1 0 0 1; do
+  OXINFER_VULKAN_MAPPED_STATES=$mapped oxinfer --device vulkan --threads 10 --mmap \
+    --model pewdsiepie/Ajax-9B-GGUF:Q4_K_M --temp 0 --no-draft \
+    --prompt-cache none --max-tokens 128 --profile \
+    --prompt 'Give me the first hundred numbers spelled out in English, separated by commas.'
+done
+```
+
 ## Reproduce a comparison
 
 Run in Bash. Use `--quant q4` or `--quant q8` for the corresponding
