@@ -461,19 +461,31 @@ impl MTile {
                 vst1q_s8(d, vreinterpretq_s8_s64(vzip1q_s64(a, b)));
                 vst1q_s8(d.add(16 * MRP), vreinterpretq_s8_s64(vzip2q_s64(a, b)));
             }
-            for b in 0..nb {
-                let o = (b * MRP + p) * 4;
-                self.ds[o..o + 4].copy_from_slice(&[u0.ds[b], u0.ds[b], u1.ds[b], u1.ds[b]]);
-                if lay.min32 {
-                    self.mn[o..o + 4].copy_from_slice(&[u0.mn[b], u0.mn[b], u1.mn[b], u1.mn[b]]);
+            // Pair metadata is repeated for both token lanes. Zip four
+            // groups at once, then duplicate each lane in the store order.
+            let pack = |dst: *mut u32, a: *const u32, b: *const u32, len: usize| {
+                let out = |i| dst.add((i * MRP + p) * 4);
+                let mut i = 0;
+                while i + 4 <= len {
+                    let (a, b) = (vld1q_u32(a.add(i)), vld1q_u32(b.add(i)));
+                    let (x, y) = (vzip1q_u32(a, b), vzip2q_u32(a, b));
+                    vst1q_u32(out(i), vzip1q_u32(x, x));
+                    vst1q_u32(out(i + 1), vzip2q_u32(x, x));
+                    vst1q_u32(out(i + 2), vzip1q_u32(y, y));
+                    vst1q_u32(out(i + 3), vzip2q_u32(y, y));
+                    i += 4;
                 }
-                if lay.sc16 {
-                    for h in 0..2 {
-                        let o = ((2 * b + h) * MRP + p) * 4;
-                        let (s0, s1) = (u0.sc[2 * b + h], u1.sc[2 * b + h]);
-                        self.sc[o..o + 4].copy_from_slice(&[s0, s0, s1, s1]);
-                    }
+                while i < len {
+                    vst1q_u32(out(i), vcombine_u32(vld1_dup_u32(a.add(i)), vld1_dup_u32(b.add(i))));
+                    i += 1;
                 }
+            };
+            pack(self.ds.as_mut_ptr().cast(), u0.ds.as_ptr().cast(), u1.ds.as_ptr().cast(), nb);
+            if lay.min32 {
+                pack(self.mn.as_mut_ptr().cast(), u0.mn.as_ptr().cast(), u1.mn.as_ptr().cast(), nb);
+            }
+            if lay.sc16 {
+                pack(self.sc.as_mut_ptr().cast(), u0.sc.as_ptr().cast(), u1.sc.as_ptr().cast(), nb * 2);
             }
         }
     }
@@ -1031,6 +1043,24 @@ unsafe fn gemm_rows_mmla<M: QMat + ?Sized>(
                 let pa = p0 + tg * tp;
                 for t in 0..(p1 - pa).min(tp) {
                     for i in 0..nt {
+                        let row = r + 2 * MRP * i;
+                        let c = 2 * (pa + t);
+                        if row + 2 * MRP <= r1 {
+                            // An SMMLA result is [r0c0,r0c1,r1c0,r1c1].
+                            // Unzip two pairs for four contiguous output rows.
+                            let a = acc.as_ptr().add((i * ntg + tg) * av + 4 * t);
+                            for p in (0..MRP).step_by(2) {
+                                let x = vld1q_f32(a.add(4 * p * stride));
+                                let z = vld1q_f32(a.add(4 * (p + 1) * stride));
+                                if c >= c0 {
+                                    vst1q_f32(y.add(c * n_out + row + 2 * p), vuzp1q_f32(x, z));
+                                }
+                                if c + 1 < c1 {
+                                    vst1q_f32(y.add((c + 1) * n_out + row + 2 * p), vuzp2q_f32(x, z));
+                                }
+                            }
+                            continue;
+                        }
                         for p in 0..MRP {
                             let a = acc.as_ptr().add((i * ntg + tg) * av + (p * stride + t) * 4);
                             for j in 0..4 {
@@ -1224,6 +1254,18 @@ mod tests {
                     assert_eq!(got.s[c * (n_in / 32) + b], s);
                 }
             }
+        }
+    }
+
+    /// Finish an incomplete vector of per-block scales and mins, with
+    /// both a partial row tile and a token range that cuts a pair.
+    #[test]
+    fn short_rows_match_decode_kernels() {
+        for (kind, n_in) in [(GgmlType::Q8_0, 96), (GgmlType::Q4_1, 224)] {
+            let n_out = 15;
+            let bytes = random_blocks(kind, n_out * n_in / kind.block_size(), &mut 89);
+            let m = GgufMatrix::from_bytes(kind, &bytes, n_out, n_in).unwrap();
+            check(&m, kind.name());
         }
     }
 
