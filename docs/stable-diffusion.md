@@ -371,8 +371,15 @@ row. Zero leaves the incoming weight unchanged, and negative values reverse the
 change. Stacking follows the supplied order. The same rules apply to fixed and
 per-request adapters.
 
-Keys without a matching layer and unsupported variants such as LoHa and LoKr
-are skipped and reported. A file with no matches, incompatible shapes or invalid
+**LyCORIS** adapters can also use Tucker LoCon (`lora_mid.weight` between
+the input and output projections) or LoHa (`hada_w1_a`, `hada_w1_b`,
+`hada_w2_a`, `hada_w2_b`, with optional spatial cores `hada_t1` and
+`hada_t2`). LoHa multiplies the two reconstructed updates element by
+element, then applies the strength once. Both paths support the original
+SDXL UNet names. Fixed and selectable adapters use the same merge code.
+
+Keys without a matching layer and unsupported variants such as full weight
+diffs are skipped and reported. A file with no matches, incompatible shapes or invalid
 DoRA magnitudes gives an error.
 `FILE` may also be a Hugging Face path, `org/name/file.safetensors` (or `org/name` when the repo
 holds one safetensors file), fetched into the cache like models; or download it yourself:

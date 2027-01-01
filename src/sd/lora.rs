@@ -18,9 +18,13 @@
 //! and the up projection a 1x1 one (`[out, rank, 1, 1]`), so both flatten to the same product
 //! `[out, rank] @ [rank, in * kh * kw]`.
 
+mod factors;
+#[cfg(test)]
+mod variants;
 use super::ops::Tensors;
-use crate::kernels::{axpy, for_chunks, recycle_local, scratch_local, weighted_values};
+use crate::kernels::{for_chunks, recycle_local, scratch_local};
 use anyhow::{Context, Result, bail};
+use factors::{Delta, Names, Piece, Shape};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -85,8 +89,8 @@ impl Part {
 
 #[derive(Clone, Copy)]
 enum Role {
-    Down,
-    Up,
+    LoRa(Piece),
+    LoHa(usize, Piece),
     Alpha,
     Magnitude,
 }
@@ -98,30 +102,63 @@ const SUFFIXES: &[(&str, Role)] = &[
     (".lora_magnitude_vector.default", Role::Magnitude),
     (".lora_magnitude_vector", Role::Magnitude),
     (".dora_scale", Role::Magnitude),
-    (".lora_down.weight", Role::Down),
-    (".lora_up.weight", Role::Up),
-    (".lora_A.default.weight", Role::Down),
-    (".lora_B.default.weight", Role::Up),
-    (".lora_A.weight", Role::Down),
-    (".lora_B.weight", Role::Up),
-    (".lora_linear_layer.down.weight", Role::Down),
-    (".lora_linear_layer.up.weight", Role::Up),
-    (".lora.down.weight", Role::Down),
-    (".lora.up.weight", Role::Up),
+    (".lora_down.weight", Role::LoRa(Piece::Down)),
+    (".lora_up.weight", Role::LoRa(Piece::Up)),
+    (".lora_A.default.weight", Role::LoRa(Piece::Down)),
+    (".lora_B.default.weight", Role::LoRa(Piece::Up)),
+    (".lora_A.weight", Role::LoRa(Piece::Down)),
+    (".lora_B.weight", Role::LoRa(Piece::Up)),
+    (".lora_linear_layer.down.weight", Role::LoRa(Piece::Down)),
+    (".lora_linear_layer.up.weight", Role::LoRa(Piece::Up)),
+    (".lora.down.weight", Role::LoRa(Piece::Down)),
+    (".lora.up.weight", Role::LoRa(Piece::Up)),
     // Attention processors of older diffusers files: `attn1.processor.to_q_lora.down.weight`.
-    ("_lora.down.weight", Role::Down),
-    ("_lora.up.weight", Role::Up),
+    ("_lora.down.weight", Role::LoRa(Piece::Down)),
+    ("_lora.up.weight", Role::LoRa(Piece::Up)),
+    (".lora_mid.weight", Role::LoRa(Piece::Core)),
+    (".hada_w1_a", Role::LoHa(0, Piece::Up)),
+    (".hada_w1_b", Role::LoHa(0, Piece::Down)),
+    (".hada_t1", Role::LoHa(0, Piece::Core)),
+    (".hada_w2_a", Role::LoHa(1, Piece::Up)),
+    (".hada_w2_b", Role::LoHa(1, Piece::Down)),
+    (".hada_t2", Role::LoHa(1, Piece::Core)),
     (".alpha", Role::Alpha),
 ];
 
-/// One low-rank pair of a LoRA file.
+/// Keys for one adapter module. A missing product can be an alpha
+/// belonging to an unsupported layout, reported with other skipped keys.
+enum Layout {
+    LoRa(Names),
+    LoHa([Names; 2]),
+}
+
+impl Layout {
+    fn shape(&self, t: &Tensors) -> Result<Shape> {
+        match self {
+            Self::LoRa(names) => names.shape(t, false),
+            Self::LoHa([a, b]) => {
+                let first = a.shape(t, true)?;
+                anyhow::ensure!(b.shape(t, true)? == first, "mismatched LoHa factors");
+                Ok(first)
+            }
+        }
+    }
+
+    fn load(&self, t: &Tensors) -> Result<Delta> {
+        Ok(match self {
+            Self::LoRa(names) => Delta::LowRank(names.load(t, false)?),
+            Self::LoHa([a, b]) => Delta::Hadamard(a.load(t, true)?, b.load(t, true)?),
+        })
+    }
+}
+
+/// One module of a LoRA file.
 #[derive(Default)]
 struct Module {
     file: usize,
     /// The original key prefix, for messages.
     key: String,
-    down: Option<String>,
-    up: Option<String>,
+    layout: Option<Layout>,
     alpha: Option<String>,
     magnitude: Option<String>,
     /// The alpha from a PEFT `lora_adapter_metadata` header, for files without `.alpha` keys.
@@ -152,7 +189,7 @@ pub struct Loras {
     modules: Vec<Module>,
     /// (part, module path, kohya underscore form) per module.
     targets: Vec<(Part, String, bool)>,
-    /// Keys that are not low-rank pairs (LoHa, LoKr, full diffs, ...), per file.
+    /// Keys that are not supported (full diffs, ...), per file.
     unsupported: Vec<Vec<String>>,
 }
 
@@ -161,6 +198,7 @@ pub struct Loras {
 fn target(prefix: &str) -> (Part, String, bool) {
     for (p, part) in [
         ("lora_unet_", Part::Unet),
+        ("lycoris_", Part::Unet),
         ("lora_te_", Part::Text),
         ("lora_te1_", Part::Text),
         ("lora_te2_", Part::Text2),
@@ -204,7 +242,10 @@ fn peft_metadata(meta: &serde_json::Value, modules: &mut [Module], targets: &[(P
                 .or_else(|| meta.get(section)?.get(k))
                 .or_else(|| meta.get(k))
         };
-        let alpha = get("lora_alpha").and_then(|v| v.as_f64()).map(|a| a as f32);
+        let alpha = get("lora_alpha")
+            .or_else(|| get("alpha"))
+            .and_then(|v| v.as_f64())
+            .map(|a| a as f32);
         let rs = get("use_rslora").and_then(|v| v.as_bool()).unwrap_or(false);
         let patterns = get("alpha_pattern").and_then(|v| v.as_object()).filter(|p| !p.is_empty());
         let mut pending = Vec::new();
@@ -277,7 +318,8 @@ impl Loras {
             let mut by_prefix: BTreeMap<String, Module> = BTreeMap::new();
             let mut odd = Vec::new();
             for k in t.names() {
-                let Some((prefix, role)) = SUFFIXES.iter().find_map(|(s, r)| k.strip_suffix(s).map(|p| (p, *r))) else {
+                let key = k.strip_suffix(".default").unwrap_or(k);
+                let Some((prefix, role)) = SUFFIXES.iter().find_map(|(s, r)| key.strip_suffix(s).map(|p| (p, *r))) else {
                     odd.push(k.clone());
                     continue;
                 };
@@ -287,8 +329,18 @@ impl Loras {
                     ..Default::default()
                 });
                 let slot = match role {
-                    Role::Down => &mut m.down,
-                    Role::Up => &mut m.up,
+                    Role::LoRa(piece) => {
+                        let Layout::LoRa(names) = m.layout.get_or_insert_with(|| Layout::LoRa(Names::default())) else {
+                            bail!("mixed adapter layouts for {prefix}");
+                        };
+                        names.slot(piece)
+                    }
+                    Role::LoHa(i, piece) => {
+                        let Layout::LoHa(names) = m.layout.get_or_insert_with(|| Layout::LoHa(Default::default())) else {
+                            bail!("mixed adapter layouts for {prefix}");
+                        };
+                        names[i].slot(piece)
+                    }
                     Role::Alpha => &mut m.alpha,
                     Role::Magnitude => &mut m.magnitude,
                 };
@@ -315,13 +367,21 @@ impl Loras {
             };
             let start = modules.len();
             for (prefix, m) in by_prefix {
-                if m.down.is_none() || m.up.is_none() {
-                    // An alpha without its pair belongs to an unsupported module kind.
-                    if m.magnitude.is_some() {
-                        bail!("DoRA {prefix}: missing low-rank projection");
+                match &m.layout {
+                    None if m.magnitude.is_some() => bail!("DoRA {prefix}: missing low-rank projection"),
+                    None => {
+                        odd.extend(m.alpha);
+                        continue;
                     }
-                    odd.extend([m.down, m.up, m.alpha].into_iter().flatten());
-                    continue;
+                    Some(Layout::LoRa(n)) if !n.complete() => {
+                        if m.magnitude.is_some() || n.core.is_some() {
+                            bail!("LoRA {prefix}: missing low-rank projection");
+                        }
+                        odd.extend([n.down.clone(), n.up.clone(), m.alpha].into_iter().flatten());
+                        continue;
+                    }
+                    Some(Layout::LoHa(n)) if !n.iter().all(Names::complete) => bail!("LoHa {prefix}: incomplete factors"),
+                    _ => {}
                 }
                 if meta.as_ref().is_some_and(|v| v["use_dora"] == true) && m.magnitude.is_none() {
                     bail!("DoRA {prefix}: missing magnitude vector");
@@ -373,7 +433,7 @@ impl Loras {
         } else {
             HashMap::new()
         };
-        let mut by_weight: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_weight: HashMap<String, Vec<Link>> = HashMap::new();
         let mut weight_bytes = 0u64;
         for (i, (p, path, k)) in me.targets.iter().enumerate() {
             if *p != part {
@@ -395,15 +455,15 @@ impl Loras {
             // Shapes must agree with the base weight: a LoRA for another model fails here.
             let f = &me.files[m.file];
             let ws = base.shape(&w)?;
-            let (ds, us) = (f.t.shape(m.down.as_ref().unwrap())?, f.t.shape(m.up.as_ref().unwrap())?);
-            let ok = matches!(
-                (matrix_shape(&ws), matrix_shape(&ds), matrix_shape(&us)),
-                (Some((out, cols)), Some((rank, input)), Some((rows, inner)))
-                    if out == rows && cols == input && rank == inner
-            );
-            if !ok {
+            let shape = m
+                .layout
+                .as_ref()
+                .unwrap()
+                .shape(&f.t)
+                .with_context(|| format!("LoRA {}: {} does not fit {w} {ws:?}", f.name, m.key))?;
+            if !shape.fits(&ws) {
                 bail!(
-                    "LoRA {}: {} (down {ds:?}, up {us:?}) does not fit {w} {ws:?}; is it made for another base model?",
+                    "LoRA {}: {} ({shape:?}) does not fit {w} {ws:?}; is it made for another base model?",
                     f.name,
                     m.key
                 );
@@ -425,7 +485,7 @@ impl Loras {
                 let size = ws.iter().fold(2u64, |n, &d| n.saturating_mul(d as u64));
                 weight_bytes = weight_bytes.saturating_add(size);
             }
-            patches.push(i);
+            patches.push(Link { module: i, shape });
         }
         if by_weight.is_empty() {
             return Ok(None);
@@ -488,10 +548,15 @@ impl Loras {
     }
 }
 
+struct Link {
+    module: usize,
+    shape: Shape,
+}
+
 /// The LoRA updates of one component, by base weight name.
 pub struct Patches {
     loras: Arc<Loras>,
-    by_weight: HashMap<String, Vec<usize>>,
+    by_weight: HashMap<String, Vec<Link>>,
     pub(super) weight_bytes: u64,
 }
 
@@ -518,28 +583,25 @@ impl Patches {
         Ok(())
     }
 
-    /// Materialise the two low-rank factors, never the full update matrix. A
+    /// Materialise the factors, never the full update matrix. A
     /// direct bf16 loader can then merge one tile at a time in full precision.
     pub(super) fn updates(&self, name: &str, out: usize, rest: usize) -> Result<Vec<Update<'_>>> {
         let Some(list) = self.by_weight.get(name) else {
             return Ok(Vec::new());
         };
         let mut updates = Vec::with_capacity(list.len());
-        for &i in list {
+        for &Link { module: i, shape } in list {
             let m = &self.loras.modules[i];
             let f = &self.loras.files[m.file];
-            // A direct caller can supply a slice with a different shape from the
-            // resolved weight. Never infer a new rank from such a slice.
-            let down_name = m.down.as_ref().unwrap();
-            let (rank, cols) = matrix_shape(&f.t.shape(down_name)?).context("invalid LoRA down projection")?;
-            let up = f.t.f32(m.up.as_ref().unwrap())?;
-            if cols != rest || out.checked_mul(rank) != Some(up.len()) {
+            // Never infer a new rank from a different slice supplied by a direct caller.
+            if shape.cols != rest || shape.out != out {
                 bail!(
-                    "LoRA {name}: expected {} rows of {cols} values, got {out} rows of {rest}",
-                    up.len() / rank
+                    "LoRA {name}: expected {} rows of {} values, got {out} rows of {rest}",
+                    shape.out,
+                    shape.cols
                 );
             }
-            let down = f.t.f32(down_name)?;
+            let delta = m.layout.as_ref().unwrap().load(&f.t)?;
             let alpha = match &m.alpha {
                 Some(a) => f.t.f32(a)?.first().copied(),
                 None => None,
@@ -558,11 +620,9 @@ impl Patches {
                 None
             };
             updates.push(Update {
-                rank,
-                cols,
-                up,
-                down,
-                scale: m.strength(if dora.is_some() { 1. } else { f.scale }, rank, alpha),
+                cols: rest,
+                delta,
+                scale: m.strength(if dora.is_some() { 1. } else { f.scale }, shape.rank, alpha),
                 dora,
                 applied: &m.applied,
             });
@@ -581,10 +641,8 @@ struct Dora {
 }
 
 pub(super) struct Update<'a> {
-    rank: usize,
     cols: usize,
-    up: Vec<f32>,
-    down: Vec<f32>,
+    delta: Delta,
     scale: f32,
     dora: Option<Dora>,
     applied: &'a AtomicBool,
@@ -635,24 +693,8 @@ impl Update<'_> {
         recycle_local(direction);
     }
 
-    /// Add `scale * (up @ down)` in row-major order. The attention kernel
-    /// preserves the multiply then add per rank, and scales only completed sums.
     fn add_direction(&self, first: usize, block: &mut [f32]) {
-        const COLS: usize = 1280;
-        let cols = self.cols;
-        let n = block.len() / cols;
-        debug_assert!(n <= ROWS && block.len().is_multiple_of(cols));
-        let u = &self.up[first * self.rank..][..n * self.rank];
-        let mut buf = scratch_local(n * cols.min(COLS));
-        for start in (0..cols).step_by(COLS) {
-            let width = COLS.min(cols - start);
-            let delta = &mut buf[..n * width];
-            weighted_values(u, &self.down[start..], cols, width, delta);
-            for (row, d) in block.chunks_exact_mut(cols).zip(delta.chunks_exact(width)) {
-                axpy(&mut row[start..][..width], self.scale, d);
-            }
-        }
-        recycle_local(buf);
+        self.delta.add(first, self.cols, self.scale, block)
     }
 }
 
@@ -792,10 +834,12 @@ mod tests {
             for scale in [-0.7, 0.0, 1.25] {
                 let flag = AtomicBool::new(false);
                 let u = Update {
-                    rank,
                     cols,
-                    up: up.clone(),
-                    down: down.clone(),
+                    delta: Delta::LowRank(factors::Product {
+                        rank,
+                        up: up.clone(),
+                        down: down.clone(),
+                    }),
                     scale,
                     dora: None,
                     applied: &flag,
