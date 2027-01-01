@@ -12,6 +12,7 @@ const models = [
   model('control', 'image', ['text-to-image', 'inpainting', 'control'], { control_type: 'controlnet' }),
   model('flux', 'image', ['image-to-image', 'inpainting', 'control'], { control_type: 'flux' }),
   model('editor', 'image', ['text-to-image', 'image-edit']),
+  model('sd', 'image', ['text-to-image', 'image-to-image', 'inpainting'], { lora_ids: ['ink'] }),
   model('clone', 'speech', ['voice-cloning'], { voice_reference_text: true }),
   model('haru', 'speech', ['speech-to-speech'], { audio_out: 'haru' }),
   model('sky', 'computer-use', ['image-input', 'computer-use'], { source: 'Accio-Lab/SkyCUA-27B', runtime: 'skycua' }),
@@ -33,10 +34,11 @@ const sse = (rows) => ({ contentType: 'text/event-stream', body: rows.map((v) =>
 async function smoke(page, url) {
   page.setDefaultTimeout(6000);
   const errors = [];
-  const remote = {
-    ...models.find((m) => m.id === 'control'), loaded: [{ name: 'worker' }], loading: [], members: [],
+  const remote = (id) => ({
+    ...models.find((m) => m.id === id), loaded: [{ name: 'worker' }], loading: [], members: [],
     usable: true, listed: true, state: 'loaded', disk: [],
-  };
+  });
+  const sd = { ...remote('sd'), lora_ids: ['ink', 'light', 'line', 'pen', 'flat', 'film', 'snow', 'autumn', 'oil'] };
   const requests = {};
   const uploads = [];
   const downloads = [];
@@ -56,7 +58,7 @@ async function smoke(page, url) {
     if (pathname === '/api/web/info') return send({ oxinfer: true, features: { world: true, files: supported && key === 'Bearer user-key', file_max_bytes: 10000000 } });
     if (pathname === '/api/web/status' && login && !key) return route.fulfill({ status: 401, json: { error: { message: 'No key' } } });
     if (pathname === '/api/web/status') return send({ role: 'user', models: models.filter((m) => m.id !== 'control'), downloads: [], cluster: 1 });
-    if (pathname === '/v1/cluster/models') return send({ members: [{ name: 'edge' }, { name: 'worker' }], models: [remote], downloads: [] });
+    if (pathname === '/v1/cluster/models') return send({ members: [{ name: 'edge' }, { name: 'worker' }], models: [remote('control'), sd], downloads: [] });
     if (pathname === '/v1/files') {
       const data = req.postDataJSON();
       const id = String(uploads.length + 1);
@@ -114,6 +116,7 @@ async function smoke(page, url) {
       case '/v1/images/edits': {
         const edit = body instanceof FormData;
         const rows = Array.from({ length: Number(edit ? body.get('n') || 1 : body.n) }, (_, i) => ({
+          loras: edit ? JSON.parse(body.get('loras')) : body.loras,
           type: 'image_generation.completed', ...file((edit ? 'edit' : 'image') + i), image_index: i, seed: i + 5,
         }));
         return route.fulfill(sse(rows.reverse()));
@@ -225,6 +228,40 @@ async function smoke(page, url) {
   await select('Reuse additional images (multi-image models)', 'file-image0');
   await Promise.all([page.waitForResponse('**/v1/images/edits'), button('Edit').click()]);
   assert.deepEqual(requests['/v1/images/edits'].getAll('image'), ['file-image1', 'file-image0']);
+
+  // LoRAs are advertised per model, including adapters on cluster workers.
+  assert.equal(await label('Add LoRA').count(), 0);
+  await select('Image model', 'sd');
+  await button('Clear the image').click();
+  await select('Add LoRA', 'light');
+  await select('Add LoRA', 'ink');
+  assert.equal(await label('Add LoRA').locator('option[value="ink"]').count(), 0);
+  await label('ink scale').fill('4.1');
+  assert.ok(await button('Generate').isDisabled());
+  await label('ink scale').fill('-0.25');
+  await label('Image count').fill('2');
+  await button('Generate').click();
+  await button('Image 2').click();
+  const mix = [{ id: 'light', scale: 1 }, { id: 'ink', scale: -0.25 }];
+  assert.deepEqual(requests['/v1/images/generations'].loras, mix);
+  await page.getByText('LoRA ink × -0.25', { exact: true }).waitFor();
+  await button('Remove light').click();
+  await label('ink scale').fill('0');
+  await button('Use as input').click();
+  await label('Image count').fill('1');
+  await Promise.all([page.waitForResponse('**/v1/images/edits'), button('Edit').click()]);
+  assert.deepEqual(JSON.parse(requests['/v1/images/edits'].get('loras')), [{ id: 'ink', scale: 0 }]);
+  await page.getByText('LoRA ink × 0', { exact: true }).waitFor();
+  for (const id of sd.lora_ids.slice(1, 8)) await select('Add LoRA', id);
+  assert.ok(await label('Add LoRA').isDisabled());
+  await button('Clear LoRAs').click();
+  await Promise.all([page.waitForResponse('**/v1/images/edits'), button('Edit').click()]);
+  assert.ok(!requests['/v1/images/edits'].has('loras'));
+  await select('Add LoRA', 'light');
+  await select('Image model', 'janus');
+  assert.equal(await label('Add LoRA').count(), 0);
+  await Promise.all([page.waitForResponse('**/v1/images/generations'), button('Generate').click()]);
+  assert.equal(requests['/v1/images/generations'].loras, undefined);
 
   await go('Audio', 'Speak');
   await select('Reuse voice reference', 'file-2');

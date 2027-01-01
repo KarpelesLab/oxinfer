@@ -203,6 +203,10 @@ for (const stop of [true, false]) {
 // Older servers do not include them.
 {
   assert.equal(imageFeatures({}).edit, true);
+  assert.deepEqual(imageFeatures({}).loraIds, []);
+  const cluster = { lora_ids: ['ink', 'light'] };
+  assert.deepEqual(imageFeatures({ cluster }).loraIds, ['ink', 'light']);
+  assert.deepEqual(imageFeatures({ cluster, lora_ids: ['light', 'oil'] }).loraIds, ['light', 'oil', 'ink']);
   assert.equal(imageFeatures({ capabilities: ['text-to-image'] }).edit, false);
   const v21 = imageFeatures({ capabilities: ['text-to-image', 'image-edit'] });
   assert.ok(v21.edit && !v21.mask && !v21.strength && !v21.requiresImage);

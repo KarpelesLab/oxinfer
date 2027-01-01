@@ -112,6 +112,19 @@ const nativeLine = computed(() => {
 const nativeModel = computed({ get: () => store.chosen.image || '', set: (v) => (store.chosen.image = v) });
 const current = computed(() => props.native && modelsOf('image').find((m) => m.id === nativeModel.value));
 const features = computed(() => imageFeatures(current.value));
+const loras = ref([]);
+const availableLoras = computed(() => features.value.loraIds.filter((id) => !loras.value.some((l) => l.id === id)));
+const validScale = (scale) => Number.isFinite(scale) && Math.abs(scale) <= 4;
+// An adapter can disappear on a status poll. Keep it visible so the user
+// can remove it before generating with a different mix.
+const validLoras = computed(() => loras.value.every(({ id, scale }) => features.value.loraIds.includes(id) && validScale(scale)));
+
+function addLora(event) {
+  const id = event.target.value;
+  event.target.value = '';
+  if (loras.value.length < 8 && availableLoras.value.includes(id)) loras.value.push({ id, scale: 1 });
+}
+
 const type = computed(() => current.value?.control_type);
 const extraSources = computed(() => !type.value && !world.value && current.value?.capabilities?.includes('image-edit') && current.value?.capabilities?.includes('text-to-image'));
 const world = computed(() => current.value?.world_mode);
@@ -154,6 +167,7 @@ if (props.native) {
       controlStart.value = controlEnd.value = controlScale.value = '';
       extraControls.value = [];
       options.value = {};
+      loras.value = [];
       references.value = [];
       size.value = current.value?.capabilities?.includes('text') || type.value ? 0 : 512;
       error.value = '';
@@ -326,7 +340,7 @@ const needsImage = computed(() => features.value.requiresImage || !!maskImg.valu
 const usesStrength = computed(() => editKind.value !== 'instruct' && features.value.strength);
 const usesMask = computed(() => editKind.value !== 'instruct' && features.value.mask);
 const ready = computed(() => session.value && phase.value === 'ready' && (!needsPrompt.value || promptText.value.trim())
-  && (!type.value || control.value) && validLayers.value && validSeed.value && (!needsImage.value || inputImg.value) && (!inpaint.value || maskImg.value));
+  && (!type.value || control.value) && validLayers.value && validSeed.value && validLoras.value && (!needsImage.value || inputImg.value) && (!inpaint.value || maskImg.value));
 // Image-to-image runs the last steps * strength steps of the schedule: at least one.
 const runSteps = computed(() =>
   props.native || !(editing.value && usesStrength.value && strength.value < 1) ? steps.value : Math.max(steps.value, Math.ceil(1 / strength.value - 1e-4)),
@@ -375,6 +389,7 @@ async function generate() {
         seed: features.value.upscale ? null : requestedSeed,
         n: layered.value || features.value.upscale ? 1 : count.value,
         options: options.value,
+        loras: loras.value,
         control: type.value ? control.value : null,
         extraControls: type.value === 'controlnet' ? extraControls.value : [],
         controlScale: type.value === 'controlnet' ? controlScale.value : null,
@@ -527,6 +542,26 @@ onMounted(async () => {
       </section>
 
       <p v-if="native && error" class="error" role="alert">{{ error }}</p>
+      <section v-if="features.loraIds.length || loras.length" aria-labelledby="loras-h">
+        <h2 id="loras-h">LoRA adapters</h2>
+        <select class="field" aria-label="Add LoRA" :disabled="busy || loras.length >= 8 || !availableLoras.length" @change="addLora">
+          <option value="">{{ loras.length >= 8 ? 'Limit of 8 adapters reached' : availableLoras.length ? 'Add LoRA…' : 'All adapters added' }}</option>
+          <option v-for="id in availableLoras" :key="id" :value="id">{{ id }}</option>
+        </select>
+        <p class="hint">Use adapters in the order shown. Choose a scale from −4 to 4. The default is 1.</p>
+        <div v-for="(lora, i) in loras" :key="lora.id">
+          <div class="inline">
+            <label class="inline lora">
+              <span>{{ lora.id }}<span class="sr-only"> scale</span></span>
+              <input v-model.number="lora.scale" class="num" type="number" min="-4" max="4" step="any" :disabled="busy" :aria-invalid="!validScale(lora.scale)" />
+            </label>
+            <button type="button" class="link" :aria-label="`Remove ${lora.id}`" :disabled="busy" @click="loras.splice(i, 1)">Remove</button>
+          </div>
+          <p v-if="!features.loraIds.includes(lora.id)" class="error" role="alert">This adapter is unavailable. Remove it to continue.</p>
+          <p v-else-if="!validScale(lora.scale)" class="error" role="alert">Enter a scale from −4 to 4.</p>
+        </div>
+        <button v-if="loras.length > 1" type="button" class="link" :disabled="busy" @click="loras = []">Clear LoRAs</button>
+      </section>
       <section v-if="type" aria-labelledby="control-h">
         <h2 id="control-h">{{ type === 'controlnet' ? 'ControlNet' : 'Flux control' }}</h2>
         <MediaInput label="Control image" accept="image" v-model="control" />
@@ -681,6 +716,7 @@ onMounted(async () => {
           <span v-if="result.elapsed != null">{{ result.elapsed.toFixed(2) }} s on server</span>
           <span v-else>{{ result.secs.toFixed(1) }} s</span>
           <span v-if="result.seed != null">Seed {{ result.seed }}</span>
+          <span v-for="lora in result.loras" :key="lora.id">LoRA {{ lora.id }} × {{ lora.scale }}</span>
           <button v-if="native && result.seed != null && !features.upscale" type="button" class="link" @click="reuseSeed">Reuse seed</button>
           <button v-if="!native" class="link" type="button" @click="save">Save as PNG</button>
           <template v-else-if="result.url">
@@ -767,6 +803,15 @@ h2 {
   align-items: center;
   gap: 0.45rem;
   margin: 0.35rem 0;
+}
+.lora {
+  flex: 1;
+  justify-content: space-between;
+  overflow-wrap: anywhere;
+}
+.lora .num {
+  flex: none;
+  width: 5rem;
 }
 .block {
   display: grid;

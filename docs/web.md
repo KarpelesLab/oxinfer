@@ -82,7 +82,7 @@ before that.
 |---|---|
 | **Models** | this computer (memory, the memory budget, one line per accelerator: the CPU with its SIMD features, each GPU with its memory, unified or not, and whether it runs prefill and decode, or that there is none, and the Neural Engine on Apple systems), the cache's disk (free and total), the models in use with their load state, the downloads, the [catalog](cli.md#what-runs-on-this-machine) grouped by kind (chat, vision-language, images, speech to text, text to speech, embeddings, video) with the download size, the memory of the recommended precision, whether it fits this machine, the accelerator it uses here (`GPU (Metal) prefill + decode`, `GPU (CUDA) prefill, CPU decode`, `CPU`, ...) and its estimated speed, whether it is downloaded and the notes; any other model by its spec; the downloaded models with size, kind, last use, `catalog` / `in use` / `downloading` / `incomplete` marks, *Load…* and *Delete* (after a confirmation; refused while the model is loaded or downloading) |
 | **Chat** | Stream replies, attach images, audio and video, set a system prompt, and enable the browser’s date or sandboxed JavaScript tools. Open *Sampling and output* for top-k, min-p, repetition penalty, seed, stop sequences, reasoning history and structured JSON replies. Janus and BAGEL accept text and pictures here and also appear in the Image picker. |
-| **Image** | Generate, edit, inpaint, upscale or make a panorama, depending on the selected model. Follow [progress](server.md#image-progress) through download, load and generation. The result shows dimensions, worker, steps, timing and seed when available. Choose *Reuse seed* to keep the exact seed for the next run. With [Qwen-Image-Layered](qwen-image.md#serve-qwen-image-layered), separate an input into transparent layers, toggle their visibility, save individual PNGs or use a layer as input. Request up to ten images in a batch. Choose additional references on multi-image editors. Configured Qwen ControlNet and FLUX control pipelines accept control images. *Pipeline settings* includes Stable Diffusion prompt syntax, Qwen transparency, MOSS-Image sampling and Nemotron generation options. |
+| **Image** | Generate, edit, inpaint, upscale or make a panorama, depending on the selected model. Follow [progress](server.md#image-progress) through download, load and generation. The result shows dimensions, worker, steps, timing and seed when available. For Stable Diffusion, [mix LoRAs](#stable-diffusion-loras) per request. Choose *Reuse seed* to keep the exact seed for the next run. With [Qwen-Image-Layered](qwen-image.md#serve-qwen-image-layered), separate an input into transparent layers, toggle their visibility, save individual PNGs or use a layer as input. Request up to ten images in a batch. Choose additional references on multi-image editors. Configured Qwen ControlNet and FLUX control pipelines accept control images. *Pipeline settings* includes Stable Diffusion prompt syntax, Qwen transparency, MOSS-Image sampling and Nemotron generation options. |
 | **Transcribe** | Choose a file (including video) or record a 16 kHz WAV in the page. Transcribe or, when supported, translate into English. View timed segments. Copy or download plain text, SRT or WebVTT. Options include language, word timings, temperature, beam size and an initial prompt. For [GigaAM Emo](gigaam.md), view the predicted label and probabilities for the whole recording, copy the label or download the scores as JSON. |
 | **Speak** | Select a [named voice](server.md#spoken-replies-lfm3-omni-haru) or give a voice reference on supported models. Supply the reference transcript when prompted. Drama and compatible Orpheus checkpoints take up to 16 reference clips. Speech models can generate up to 64 clips at once with one line per clip and a shared reference or individual voice IDs. ZONOS3 also exposes speaker conditioning and speaking rate. LFM3-Omni produces one clip per request. |
 | **Voice chat** | the models that answer in speech (LFM3-Omni, Haru): a recording from the microphone or an audio file (made into a 24 kHz WAV in the page), and for LFM3-Omni a typed question too; the system prompt (Haru: its character card), Haru's voice reference clip and longest answer, the seed; each turn with your recording, the model's transcript, a player and *Download WAV* (`/v1/chat/completions` with `modalities: ["text", "audio"]`) |
@@ -162,6 +162,25 @@ On **Models**, downloaded dependencies such as the SNAC audio codec,
 Depth Pro’s focal estimator and the LongCat video base carry a *component*
 badge. The row explains what uses the files. Choose *Set up* to open
 the parent model that runs inference.
+
+### Stable Diffusion LoRAs
+
+For [Stable Diffusion](stable-diffusion.md) 1.x, 2.x or XL, an administrator can register
+optional adapters in **Models → Load → Name and options**. For example, enter
+`lora.ink=/models/ink.safetensors,lora.light=/models/light.safetensors` in **Model options**
+and load the model. The paths refer to files on the machine running inference.
+
+Under **Create → Image**, select that model and use **Add LoRA** to choose up to eight
+adapters. The server applies them in the order shown. Set each scale from −4 to 4
+(default 1, zero disables its effect). The same mix applies to every image in the
+batch and stays selected for edits. Each result shows the requested adapters and
+scales. Use **Reuse seed** and vary one scale to compare results.
+
+**Remove** drops one adapter. **Clear LoRAs** clears a mix, as does switching models.
+An adapter merged at load time with `lora=/models/ink.safetensors:0.8` stays active
+even when the list is empty. In a cluster, the picker includes adapters on other
+members. A single member must have every adapter in the mix. The standalone
+WebAssembly site still takes LoRA files when loading the model.
 
 ### Temporary files
 

@@ -3,7 +3,7 @@
 //
 //   session.defaults() -> { size, steps, guidance, turbo, edit, native }
 //   session.generate({ prompt, negative, steps, guidance, seed, width, height, ancestral,
-//                      image, mask, strength, imageGuidance, layers, resolution }, onStep(i, n))
+//                      image, mask, strength, imageGuidance, layers, resolution, loras }, onStep(i, n))
 //     -> { width, height, rgb } or { width, height, url, layers?, ...metadata }
 // image / mask: { width, height, rgb, url } as ImageStudio decodes them (url: a PNG data URL).
 
@@ -57,7 +57,9 @@ export function imageFeatures(model) {
   const requiresImage = model?.control_type === 'flux' ? false : world ? world !== 'text' : edit && known && !has('text-to-image');
   const mask = world ? world !== 'text' : !known || has('inpainting');
   const requiresMask = world ? world === 'scene' || world === 'sky' : requiresImage && mask && !has('image-edit') && !has('image-to-image');
-  return { edit, requiresImage, mask, requiresMask, layered, upscale, strength: !known || has('image-to-image') };
+  // A local model and its cluster peers can advertise different adapter IDs.
+  const loraIds = [...new Set([...(model?.lora_ids || []), ...(model?.cluster?.lora_ids || [])])];
+  return { edit, requiresImage, mask, requiresMask, layered, upscale, loraIds, strength: !known || has('image-to-image') };
 }
 
 export function validImageSeed(seed) {
@@ -71,7 +73,7 @@ function details(item, fallbackSeed) {
   return {
     seed, node: item.node, nodeId: item.node_id, steps: item.steps, stepUnit: item.step_unit,
     requestedSteps: item.requested_steps, elapsed: item.elapsed_seconds, generation: item.generation_seconds,
-    caption: item.caption,
+    caption: item.caption, loras: item.loras,
   };
 }
 
@@ -109,6 +111,7 @@ export class HttpImage {
     const count = p.layers ?? p.n ?? 1;
     if (!Number.isInteger(count) || count < 1 || count > 10) throw new Error('Choose 1 to 10 images.');
     if (!layered && count > 1) settings.n = count;
+    if (p.loras?.length) settings.loras = p.image ? JSON.stringify(p.loras) : p.loras;
     if (this.api.files?.reference()) settings.file_mode = 'reference';
     if (p.control) Object.assign(settings, opt('control_scale', p.controlScale), opt('control_start', p.controlStart), opt('control_end', p.controlEnd));
     for (const [key, value] of Object.entries(p.options || {})) Object.assign(settings, opt(key, value));
