@@ -8,6 +8,7 @@
 //! The UNet's convolutions run through the same matmul as the language models, so they use the
 //! SIMD kernels on every CPU and the GPU backends (Metal, CUDA, WebGPU) when one is active.
 
+pub mod adapters;
 pub mod clip;
 pub mod compel;
 pub mod lora;
@@ -148,6 +149,15 @@ impl Pipeline {
     /// Loads the pipeline with LoRA files merged into the UNet and text-encoder weights;
     /// `report` receives one summary line per LoRA file.
     pub fn load_with_loras(dir: &Path, loras: &[lora::LoraSpec], report: &mut dyn FnMut(&str)) -> Result<Self> {
+        Self::load_inner(dir, loras, report, None)
+    }
+
+    fn load_inner(
+        dir: &Path,
+        loras: &[lora::LoraSpec],
+        report: &mut dyn FnMut(&str),
+        mut sources: Option<&mut Vec<adapters::Source>>,
+    ) -> Result<Self> {
         if !is_diffusers(dir) {
             bail!("{} is not a diffusers pipeline (no model_index.json)", dir.display());
         }
@@ -170,16 +180,20 @@ impl Pipeline {
             te_t.set_lora(set.resolve(lora::Part::Text, &te_t)?);
             un_t.set_lora(set.resolve(lora::Part::Unet, &un_t)?);
         }
+        let mut prepare = |part, path: &Path, t| adapters::Source::prepare(sources.as_deref_mut(), part, path, t);
+        let te_t = prepare(lora::Part::Text, &te, te_t)?;
         let text = clip::ClipText::load(&te, te_t)?;
         let xl = if is_xl {
             let mut t2 = ops::Tensors::open(&weights(&dir.join("text_encoder_2"), "model")?)?;
             if !set.is_empty() {
                 t2.set_lora(set.resolve(lora::Part::Text2, &t2)?);
             }
+            let t2 = prepare(lora::Part::Text2, &dir.join("text_encoder_2"), t2)?;
             Some(xl::TextXl::load(dir, &index, t2)?)
         } else {
             None
         };
+        let un_t = prepare(lora::Part::Unet, &un, un_t)?;
         let unet = unet::Unet::load(&un, un_t)?;
         if !set.is_empty() {
             for line in set.report()? {

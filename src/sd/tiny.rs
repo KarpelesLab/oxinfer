@@ -275,6 +275,18 @@ pub fn write_xl_pipeline(dir: &Path) -> Result<()> {
     write_unet_with(&dir.join("unet"), CROSS + h2, Some((pooled, time_dim)))
 }
 
+/// A deterministic LoCon on the input convolution and a PEFT pair on the first CLIP
+/// encoder, compatible with both tiny pipelines.
+pub fn write_lora(path: &Path) -> Result<()> {
+    let mut t = Writer::new(0xad);
+    t.add("lora_unet_conv_in.lora_down.weight", &[2, 4, 3, 3], 0.45, 0.0);
+    t.add("lora_unet_conv_in.lora_up.weight", &[32, 2, 1, 1], 0.45, 0.0);
+    let p = "text_encoder.text_model.encoder.layers.0.self_attn.v_proj";
+    t.add(&format!("{p}.lora_A.weight"), &[2, CROSS], 0.5, 0.0);
+    t.add(&format!("{p}.lora_B.weight"), &[CROSS, 2], 0.5, 0.0);
+    t.write(path)
+}
+
 /// Loads the pipeline folder `dir` on the CPU, generates a 64 x 64 image in two steps (with
 /// guidance) and edits it (image-to-image, the VAE's encoder).
 pub fn run_pipeline(dir: &Path) -> Result<()> {

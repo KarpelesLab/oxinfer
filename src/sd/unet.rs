@@ -11,36 +11,37 @@ use super::ops::{
 use crate::kernels::{add_inplace, for_chunks};
 use anyhow::{Context, Result, bail};
 use std::path::Path;
+use std::sync::Arc;
 
 pub struct Resnet {
     n1: GroupNorm,
-    c1: Conv,
-    temb: Option<Linear>,
+    c1: Arc<Conv>,
+    temb: Option<Arc<Linear>>,
     n2: GroupNorm,
-    c2: Conv,
-    short: Option<Linear>,
+    c2: Arc<Conv>,
+    short: Option<Arc<Linear>>,
     pub cout: usize,
 }
 
 impl Resnet {
     pub fn load(t: &Tensors, p: &str, eps: f32) -> Result<Self> {
-        let c1 = Conv::load(t, &format!("{p}.conv1"))?;
+        let c1 = t.shared_conv(&format!("{p}.conv1"))?;
         let cout = c1.cout;
         Ok(Self {
             n1: GroupNorm::load(t, &format!("{p}.norm1"), 32, eps)?,
             c1,
             temb: if t.has(&format!("{p}.time_emb_proj.weight")) {
-                Some(Linear::load(t, &format!("{p}.time_emb_proj"))?)
+                Some(t.shared_linear(&format!("{p}.time_emb_proj"))?)
             } else {
                 None
             },
             n2: GroupNorm::load(t, &format!("{p}.norm2"), 32, eps)?,
-            c2: Conv::load(t, &format!("{p}.conv2"))?,
+            c2: t.shared_conv(&format!("{p}.conv2"))?,
             short: if t.has(&format!("{p}.conv_shortcut.weight")) {
-                Some(Linear::load(t, &format!("{p}.conv_shortcut"))?)
+                Some(t.shared_linear(&format!("{p}.conv_shortcut"))?)
             } else if t.has(&format!("{p}.nin_shortcut.weight")) {
                 // Taming-transformers naming (the Janus / LlamaGen VQ decoder).
-                Some(Linear::load(t, &format!("{p}.nin_shortcut"))?)
+                Some(t.shared_linear(&format!("{p}.nin_shortcut"))?)
             } else {
                 None
             },
@@ -96,7 +97,7 @@ impl Resnet {
         allow(dead_code)
     )]
     pub(crate) fn vae_parts(&self) -> (&GroupNorm, &Conv, &GroupNorm, &Conv, Option<&Linear>) {
-        (&self.n1, &self.c1, &self.n2, &self.c2, self.short.as_ref())
+        (&self.n1, &self.c1, &self.n2, &self.c2, self.short.as_deref())
     }
 }
 
@@ -104,10 +105,10 @@ impl Resnet {
 type TextKv = std::sync::Arc<(Vec<f32>, Vec<f32>)>;
 
 struct Attn {
-    q: Linear,
-    k: Linear,
-    v: Linear,
-    o: Linear,
+    q: Arc<Linear>,
+    k: Arc<Linear>,
+    v: Arc<Linear>,
+    o: Arc<Linear>,
     heads: usize,
     /// Cross-attention: the keys and values of the contexts this generation's passes saw, by
     /// context id ([`Unet::text_id`]): the text never changes between steps.
@@ -117,10 +118,10 @@ struct Attn {
 impl Attn {
     fn load(t: &Tensors, p: &str, heads: usize) -> Result<Self> {
         Ok(Self {
-            q: Linear::load(t, &format!("{p}.to_q"))?,
-            k: Linear::load(t, &format!("{p}.to_k"))?,
-            v: Linear::load(t, &format!("{p}.to_v"))?,
-            o: Linear::load(t, &format!("{p}.to_out.0"))?,
+            q: t.shared_linear(&format!("{p}.to_q"))?,
+            k: t.shared_linear(&format!("{p}.to_k"))?,
+            v: t.shared_linear(&format!("{p}.to_v"))?,
+            o: t.shared_linear(&format!("{p}.to_out.0"))?,
             heads,
             kv: std::sync::Mutex::new(Vec::new()),
         })
@@ -174,8 +175,8 @@ struct Block {
     n2: LayerNorm,
     a2: Attn,
     n3: LayerNorm,
-    ff1: Linear,
-    ff2: Linear,
+    ff1: Arc<Linear>,
+    ff2: Arc<Linear>,
 }
 
 /// A text context of a pass: `[m, ctx_dim]` values and their id ([`Unet::text_id`]).
@@ -189,9 +190,9 @@ struct TextCtx<'a> {
 /// diffusers `Transformer2DModel` with one or more `BasicTransformerBlock`s.
 pub struct SpatialTransformer {
     norm: GroupNorm,
-    proj_in: Linear,
+    proj_in: Arc<Linear>,
     blocks: Vec<Block>,
-    proj_out: Linear,
+    proj_out: Arc<Linear>,
 }
 
 impl SpatialTransformer {
@@ -205,8 +206,8 @@ impl SpatialTransformer {
                 n2: LayerNorm::load(t, &format!("{b}.norm2"), 1e-5)?,
                 a2: Attn::load(t, &format!("{b}.attn2"), heads)?,
                 n3: LayerNorm::load(t, &format!("{b}.norm3"), 1e-5)?,
-                ff1: Linear::load(t, &format!("{b}.ff.net.0.proj"))?,
-                ff2: Linear::load(t, &format!("{b}.ff.net.2"))?,
+                ff1: t.shared_linear(&format!("{b}.ff.net.0.proj"))?,
+                ff2: t.shared_linear(&format!("{b}.ff.net.2"))?,
             });
         }
         if blocks.is_empty() {
@@ -215,9 +216,9 @@ impl SpatialTransformer {
         Ok(Self {
             norm: GroupNorm::load(t, &format!("{p}.norm"), 32, 1e-6)?,
             // A 1x1 conv (SD 1.x) and a linear layer (SD 2.x) are the same thing channels-last.
-            proj_in: Linear::load(t, &format!("{p}.proj_in"))?,
+            proj_in: t.shared_linear(&format!("{p}.proj_in"))?,
             blocks,
-            proj_out: Linear::load(t, &format!("{p}.proj_out"))?,
+            proj_out: t.shared_linear(&format!("{p}.proj_out"))?,
         })
     }
 
@@ -288,26 +289,26 @@ impl SpatialTransformer {
 struct DownBlock {
     resnets: Vec<Resnet>,
     attns: Vec<SpatialTransformer>,
-    down: Option<Conv>,
+    down: Option<Arc<Conv>>,
 }
 
 struct UpBlock {
     resnets: Vec<Resnet>,
     attns: Vec<SpatialTransformer>,
-    up: Option<Conv>,
+    up: Option<Arc<Conv>>,
 }
 
 pub struct Unet {
-    conv_in: Conv,
-    t1: Linear,
-    t2: Linear,
+    conv_in: Arc<Conv>,
+    t1: Arc<Linear>,
+    t2: Arc<Linear>,
     downs: Vec<DownBlock>,
     mid1: Resnet,
     mid_attn: SpatialTransformer,
     mid2: Resnet,
     ups: Vec<UpBlock>,
     norm_out: GroupNorm,
-    conv_out: Conv,
+    conv_out: Arc<Conv>,
     time_dim: usize,
     flip_sin_to_cos: bool,
     freq_shift: f32,
@@ -349,6 +350,10 @@ impl Unet {
     /// `dir` holds `config.json`; `t` is the opened weight file (with any LoRA updates attached).
     pub fn load(dir: &Path, t: Tensors) -> Result<Self> {
         let cfg: serde_json::Value = crate::config::read_config(&dir.join("config.json"))?;
+        Self::from_config(&cfg, t)
+    }
+
+    pub(super) fn from_config(cfg: &serde_json::Value, t: Tensors) -> Result<Self> {
         let n_blocks = cfg["block_out_channels"].as_array().context("block_out_channels")?.len();
         // diffusers names the head count `attention_head_dim` for these models (int or per block).
         let heads_cfg = if cfg["num_attention_heads"].is_null() {
@@ -381,7 +386,7 @@ impl Unet {
         }
         let add = match cfg["addition_embed_type"].as_str() {
             None => None,
-            Some("text_time") => Some(super::xl::AddEmbed::load(&t, &cfg)?),
+            Some("text_time") => Some(super::xl::AddEmbed::load(&t, cfg)?),
             Some(other) => bail!("UNet addition_embed_type = {other} is not supported"),
         };
         let mut downs = Vec::with_capacity(n_blocks);
@@ -397,7 +402,7 @@ impl Unet {
                     .map(|j| SpatialTransformer::load(&t, &format!("{p}.attentions.{j}"), heads[i]))
                     .collect::<Result<_>>()?,
                 down: if t.has(&format!("{p}.downsamplers.0.conv.weight")) {
-                    Some(Conv::load(&t, &format!("{p}.downsamplers.0.conv"))?)
+                    Some(t.shared_conv(&format!("{p}.downsamplers.0.conv"))?)
                 } else {
                     None
                 },
@@ -417,14 +422,14 @@ impl Unet {
                     .map(|j| SpatialTransformer::load(&t, &format!("{p}.attentions.{j}"), h))
                     .collect::<Result<_>>()?,
                 up: if t.has(&format!("{p}.upsamplers.0.conv.weight")) {
-                    Some(Conv::load(&t, &format!("{p}.upsamplers.0.conv"))?)
+                    Some(t.shared_conv(&format!("{p}.upsamplers.0.conv"))?)
                 } else {
                     None
                 },
             });
         }
-        let conv_in = Conv::load(&t, "conv_in")?;
-        let t1 = Linear::load(&t, "time_embedding.linear_1")?;
+        let conv_in = t.shared_conv("conv_in")?;
+        let t1 = t.shared_linear("time_embedding.linear_1")?;
         let cross_dim = cfg["cross_attention_dim"].as_u64().unwrap_or(768) as usize;
         // The default image is `sample_size * 8` pixels a side.
         let sample_size = cfg["sample_size"].as_u64().unwrap_or(64) as usize;
@@ -436,11 +441,11 @@ impl Unet {
         for (i, a) in attns.chain(std::iter::once(&mid_attn)).enumerate() {
             a.check(&format!("attention {i}"), cross_dim)?;
         }
-        let t2 = Linear::load(&t, "time_embedding.linear_2")?;
+        let t2 = t.shared_linear("time_embedding.linear_2")?;
         let mid1 = Resnet::load(&t, "mid_block.resnets.0", eps)?;
         let mid2 = Resnet::load(&t, "mid_block.resnets.1", eps)?;
         let norm_out = GroupNorm::load(&t, "conv_norm_out", 32, eps)?;
-        let conv_out = Conv::load(&t, "conv_out")?;
+        let conv_out = t.shared_conv("conv_out")?;
         // The layers against each other along the pass (their sizes come from the weights):
         // each block's input the channels before it, the up path's the skips it takes.
         {

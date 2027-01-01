@@ -18,6 +18,7 @@ use super::clip::{ClipText, ClipTokenizer};
 use super::ops::{Linear, Tensors, silu_inplace, timestep_embedding};
 use anyhow::{Context, Result, bail};
 use std::path::Path;
+use std::sync::Arc;
 
 /// The size conditioning of an SDXL image (`add_time_ids`), in pixels. The model was trained with
 /// the size of the source picture, the top-left corner of the training crop and the size of the
@@ -58,8 +59,8 @@ impl SizeCond {
 /// The UNet's `add_embedding` (`addition_embed_type: "text_time"`): an MLP over the pooled text
 /// embedding followed by the sinusoidal embedding of each time id.
 pub struct AddEmbed {
-    l1: Linear,
-    l2: Linear,
+    l1: Arc<Linear>,
+    l2: Arc<Linear>,
     /// Width of one time id's sinusoidal embedding (`addition_time_embed_dim`, 256).
     time_dim: usize,
     flip_sin_to_cos: bool,
@@ -70,8 +71,8 @@ impl AddEmbed {
     /// From the UNet's weights and `config.json`.
     pub fn load(t: &Tensors, cfg: &serde_json::Value) -> Result<Self> {
         Ok(Self {
-            l1: Linear::load(t, "add_embedding.linear_1")?,
-            l2: Linear::load(t, "add_embedding.linear_2")?,
+            l1: t.shared_linear("add_embedding.linear_1")?,
+            l2: t.shared_linear("add_embedding.linear_2")?,
             time_dim: cfg["addition_time_embed_dim"].as_u64().context("addition_time_embed_dim")? as usize,
             flip_sin_to_cos: cfg["flip_sin_to_cos"].as_bool().unwrap_or(true),
             freq_shift: cfg["freq_shift"].as_f64().unwrap_or(0.0) as f32,

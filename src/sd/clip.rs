@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail};
 use regex::Regex;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 pub struct ClipTokenizer {
     vocab: HashMap<String, u32>,
@@ -182,23 +183,23 @@ enum Act {
 
 struct Layer {
     ln1: LayerNorm,
-    q: Linear,
-    k: Linear,
-    v: Linear,
-    o: Linear,
+    q: Arc<Linear>,
+    k: Arc<Linear>,
+    v: Arc<Linear>,
+    o: Arc<Linear>,
     ln2: LayerNorm,
-    fc1: Linear,
-    fc2: Linear,
+    fc1: Arc<Linear>,
+    fc2: Arc<Linear>,
 }
 
 /// Token embedding rows, kept in their stored precision (fp16 bits or f32).
-enum Table {
+pub(super) enum Table {
     F16(Vec<u16>),
     F32(Vec<f32>),
 }
 
 pub struct ClipText {
-    tok: Table,
+    tok: Arc<Table>,
     pos: Vec<f32>,
     layers: Vec<Layer>,
     final_ln: LayerNorm,
@@ -206,7 +207,7 @@ pub struct ClipText {
     heads: usize,
     pub hidden: usize,
     /// `text_projection` of a `CLIPTextModelWithProjection` (SDXL's second encoder).
-    proj: Option<Linear>,
+    proj: Option<Arc<Linear>>,
     /// Whole encoder passes on the device (see [`ClipText::set_device_passes`]).
     device_passes: std::sync::atomic::AtomicBool,
     gpu: std::sync::Mutex<Option<Box<dyn crate::gpu::dit::ClipSession>>>,
@@ -238,28 +239,30 @@ impl ClipText {
         };
         let p = "text_model.";
         let te = format!("{p}embeddings.token_embedding.weight");
-        let tok = match t.f16_bits(&te)? {
-            Some(bits) => Table::F16(bits),
-            None => Table::F32(t.f32(&te)?),
-        };
+        let tok = t.shared_table(&te, || {
+            Ok(match t.f16_bits(&te)? {
+                Some(bits) => Table::F16(bits),
+                None => Table::F32(t.f32(&te)?),
+            })
+        })?;
         let pos = t.f32(&format!("{p}embeddings.position_embedding.weight"))?;
         let mut layers = Vec::with_capacity(n_layers);
         for l in 0..n_layers {
             let lp = format!("{p}encoder.layers.{l}.");
             layers.push(Layer {
                 ln1: LayerNorm::load(&t, &format!("{lp}layer_norm1"), eps)?,
-                q: Linear::load(&t, &format!("{lp}self_attn.q_proj"))?,
-                k: Linear::load(&t, &format!("{lp}self_attn.k_proj"))?,
-                v: Linear::load(&t, &format!("{lp}self_attn.v_proj"))?,
-                o: Linear::load(&t, &format!("{lp}self_attn.out_proj"))?,
+                q: t.shared_linear(&format!("{lp}self_attn.q_proj"))?,
+                k: t.shared_linear(&format!("{lp}self_attn.k_proj"))?,
+                v: t.shared_linear(&format!("{lp}self_attn.v_proj"))?,
+                o: t.shared_linear(&format!("{lp}self_attn.out_proj"))?,
                 ln2: LayerNorm::load(&t, &format!("{lp}layer_norm2"), eps)?,
-                fc1: Linear::load(&t, &format!("{lp}mlp.fc1"))?,
-                fc2: Linear::load(&t, &format!("{lp}mlp.fc2"))?,
+                fc1: t.shared_linear(&format!("{lp}mlp.fc1"))?,
+                fc2: t.shared_linear(&format!("{lp}mlp.fc2"))?,
             });
         }
         let final_ln = LayerNorm::load(&t, &format!("{p}final_layer_norm"), eps)?;
         let proj = if t.has("text_projection.weight") {
-            Some(Linear::load(&t, "text_projection")?)
+            Some(t.shared_linear("text_projection")?)
         } else {
             None
         };
@@ -268,7 +271,7 @@ impl ClipText {
             bail!("CLIP config: {heads} heads for a width of {hidden}");
         }
         let rows = |v: usize| v > 0 && v.is_multiple_of(hidden);
-        let tok_len = match &tok {
+        let tok_len = match &*tok {
             Table::F16(b) => b.len(),
             Table::F32(f) => f.len(),
         };
@@ -305,7 +308,7 @@ impl ClipText {
     /// Refuses a tokenizer whose ids or length this encoder has no embedding for (the token
     /// table's rows, the position table's).
     pub fn check_tokenizer(&self, tok: &ClipTokenizer) -> Result<()> {
-        let rows = match &self.tok {
+        let rows = match &*self.tok {
             Table::F16(b) => b.len(),
             Table::F32(f) => f.len(),
         };
@@ -394,12 +397,16 @@ impl ClipText {
         }
     }
 
+    pub(super) fn device_passes(&self) -> bool {
+        self.device_passes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// All layers and the final norm as one device pass over the embeddings `x`: the final
     /// hidden state (`[t, hidden]`) and with `pen` the penultimate one; None when the device has
     /// no CLIP plan or declines.
     fn forward_device(&self, x: &[f32], t: usize, pen: bool) -> Option<(Vec<f32>, Vec<f32>)> {
         use crate::gpu::dit::{ClipBlock, ClipModel};
-        if !self.device_passes.load(std::sync::atomic::Ordering::Relaxed) || self.layers.is_empty() {
+        if !self.device_passes() || self.layers.is_empty() {
             return None;
         }
         let be = crate::gpu::active()?;
@@ -459,7 +466,7 @@ impl ClipText {
         let mut x = vec![0f32; t * h];
         for_chunks(&mut x, h, false, |i, r| {
             let id = ids[i] as usize;
-            match &self.tok {
+            match &*self.tok {
                 Table::F16(b) => {
                     for (o, &v) in r.iter_mut().zip(&b[id * h..(id + 1) * h]) {
                         *o = half::f16::from_bits(v).to_f32();

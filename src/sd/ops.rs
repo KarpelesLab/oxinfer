@@ -10,6 +10,7 @@ use crate::quant::{PageVec, QAct};
 use crate::safetensors::SafeTensors;
 use anyhow::{Context, Result, bail};
 use std::path::Path;
+use std::sync::Arc;
 
 // ---- profiling ---------------------------------------------------------------------------------
 
@@ -60,8 +61,12 @@ pub mod timing {
 /// One safetensors file of a diffusers component (`unet/`, `vae/`, `text_encoder/`), with the
 /// LoRA updates to merge into its weights as they are read.
 pub struct Tensors {
-    st: SafeTensors,
-    lora: Option<super::lora::Patches>,
+    st: Arc<SafeTensors>,
+    lora: Option<Arc<super::lora::Patches>>,
+    /// Only switchable SD pipelines keep an index of unchanged layers and a second,
+    /// request-specific set of patches. Apply both before the single bf16 rounding.
+    pub(super) shared: Option<Arc<super::adapters::Layers>>,
+    pub(super) request: Option<super::lora::Patches>,
     /// Names the loaders ask for -> names stored in the file (checkpoints in another layout).
     alias: Option<std::collections::HashMap<String, String>>,
     /// Weights stored as F32 load as two bf16 parts (`w = hi + lo`, ~16 significant bits
@@ -74,7 +79,9 @@ impl Tensors {
     pub fn open(path: &Path) -> Result<Self> {
         // Mapped where the platform can: every weight is converted on load anyway.
         Ok(Self {
-            st: SafeTensors::open(path, cfg!(target_arch = "wasm32"))?,
+            st: Arc::new(SafeTensors::open(path, cfg!(target_arch = "wasm32"))?),
+            shared: None,
+            request: None,
             lora: None,
             alias: None,
             split_f32: false,
@@ -108,7 +115,20 @@ impl Tensors {
 
     /// Merges these LoRA updates into the weights read from now on.
     pub fn set_lora(&mut self, p: Option<super::lora::Patches>) {
-        self.lora = p;
+        self.lora = p.map(Arc::new);
+    }
+
+    /// The same mapped SD checkpoint and fixed adapters for a new blend.
+    pub(super) fn for_request(&self, request: Option<super::lora::Patches>) -> Self {
+        debug_assert!(self.alias.is_none() && !self.split_f32 && self.shared.is_some());
+        Self {
+            st: self.st.clone(),
+            lora: self.lora.clone(),
+            shared: self.shared.clone(),
+            request,
+            alias: None,
+            split_f32: false,
+        }
     }
 
     pub fn names(&self) -> impl Iterator<Item = &String> {
@@ -164,7 +184,7 @@ impl Tensors {
                 }
             }
         });
-        if let Some(p) = &self.lora {
+        for p in self.lora.as_deref().into_iter().chain(&self.request) {
             p.apply(name, info.shape.first().copied().unwrap_or(1), &mut v)?;
         }
         Ok(v)
@@ -173,7 +193,10 @@ impl Tensors {
     /// Raw fp16 bits when the tensor is stored as F16 (lookup tables keep them exact).
     pub fn f16_bits(&self, name: &str) -> Result<Option<Vec<u16>>> {
         let info = self.st.info(self.real(name)).with_context(|| format!("missing tensor {name}"))?;
-        if info.dtype != "F16" || self.lora.as_ref().is_some_and(|p| p.targets(name)) {
+        if info.dtype != "F16"
+            || self.lora.as_ref().is_some_and(|p| p.targets(name))
+            || self.request.as_ref().is_some_and(|p| p.targets(name))
+        {
             return Ok(None);
         }
         Ok(Some(

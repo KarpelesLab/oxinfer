@@ -1,0 +1,343 @@
+//! Selectable LoRA blends for Stable Diffusion. A blend owns the layers it changes and
+//! borrows the rest through shared handles, including the accelerator's device weights.
+//! The normal fixed-merge loader needs no index or retained checkpoint mappings.
+
+use super::Pipeline;
+use super::clip::{ClipText, Table};
+use super::lora::{LoraSpec, Loras, Part};
+use super::ops::{Conv, Linear, Tensors};
+use super::unet::Unet;
+use anyhow::{Result, ensure};
+use std::collections::{HashMap, VecDeque};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+type Index<T> = Mutex<HashMap<String, Arc<T>>>;
+
+/// Filled once by the ordinary component loaders. These handles include padding and
+/// device-side state, so a switch never uploads another copy of an unchanged matrix.
+#[derive(Default)]
+pub(super) struct Layers {
+    linear: Index<Linear>,
+    conv: Index<Conv>,
+    table: Index<Table>,
+}
+
+impl Tensors {
+    fn shared_layer<T>(&self, name: &str, index: impl FnOnce(&Layers) -> &Index<T>, load: impl FnOnce() -> Result<T>) -> Result<Arc<T>> {
+        let Some(base) = &self.shared else { return load().map(Arc::new) };
+        if let Some(patches) = &self.request {
+            if patches.targets(name) {
+                return load().map(Arc::new);
+            }
+            return index(base)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(name)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("missing base layer {name}"));
+        }
+        let layer = Arc::new(load()?);
+        index(base)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name.into(), layer.clone());
+        Ok(layer)
+    }
+
+    pub(super) fn shared_linear(&self, p: &str) -> Result<Arc<Linear>> {
+        self.shared_layer(&format!("{p}.weight"), |l| &l.linear, || Linear::load(self, p))
+    }
+
+    pub(super) fn shared_conv(&self, p: &str) -> Result<Arc<Conv>> {
+        self.shared_layer(&format!("{p}.weight"), |l| &l.conv, || Conv::load(self, p))
+    }
+
+    pub(super) fn shared_table(&self, name: &str, load: impl FnOnce() -> Result<Table>) -> Result<Arc<Table>> {
+        self.shared_layer(name, |l| &l.table, load)
+    }
+}
+
+/// Keep the original precision for layers we might need to re-merge. A second rounding
+/// (adding the requested delta to the already rounded fixed merge) changes the image.
+pub(super) struct Source {
+    part: Part,
+    config: serde_json::Value,
+    weights: Tensors,
+}
+
+impl Source {
+    pub(super) fn prepare(sources: Option<&mut Vec<Self>>, part: Part, dir: &Path, mut weights: Tensors) -> Result<Tensors> {
+        if let Some(sources) = sources {
+            weights.shared = Some(Arc::default());
+            sources.push(Self {
+                part,
+                config: crate::config::read_config(&dir.join("config.json"))?,
+                weights: weights.for_request(None),
+            });
+        }
+        Ok(weights)
+    }
+}
+
+#[derive(Default)]
+struct Blend {
+    specs: Vec<LoraSpec>,
+    unet: Option<Unet>,
+    text: Option<ClipText>,
+    text2: Option<ClipText>,
+}
+
+impl Blend {
+    fn matches(&self, specs: &[LoraSpec]) -> bool {
+        self.specs.len() == specs.len() && self.specs.iter().zip(specs).all(|(a, b)| a.path == b.path && a.scale == b.scale)
+    }
+
+    fn build(sources: &[Source], specs: Vec<LoraSpec>, report: &mut dyn FnMut(&str)) -> Result<Self> {
+        let set = Arc::new(Loras::open(&specs)?);
+        let mut blend = Self {
+            specs,
+            ..Default::default()
+        };
+        for source in sources {
+            let Some(patches) = set.resolve(source.part, &source.weights)? else {
+                continue;
+            };
+            let t = source.weights.for_request(Some(patches));
+            match source.part {
+                Part::Unet => blend.unet = Some(Unet::from_config(&source.config, t)?),
+                Part::Text => blend.text = Some(ClipText::from_config(&source.config, t)?),
+                Part::Text2 => blend.text2 = Some(ClipText::from_config(&source.config, t)?),
+            }
+        }
+        for line in set.report()? {
+            report(&line);
+        }
+        Ok(blend)
+    }
+
+    // An affected component gets its own device session and attention cache. Its
+    // immutable handles to untouched layers, the VAE and tokenizers stay shared.
+    fn swap(&mut self, pipe: &mut Pipeline) {
+        if let Some(u) = &mut self.unet {
+            std::mem::swap(&mut pipe.unet, u);
+        }
+        if let Some(te) = &mut self.text {
+            std::mem::swap(&mut pipe.text, te);
+        }
+        if let (Some(te), Some(xl)) = (&mut self.text2, &mut pipe.xl) {
+            std::mem::swap(&mut xl.text, te);
+        }
+    }
+}
+
+struct Active<'a> {
+    pipe: &'a mut Pipeline,
+    blend: &'a mut Blend,
+}
+
+impl Drop for Active<'_> {
+    fn drop(&mut self) {
+        self.blend.swap(self.pipe);
+    }
+}
+
+/// One SD 1.x, 2.x or XL pipeline plus a least-recently-used cache of request blends.
+/// Each call borrows the pipeline exclusively. Wrap it in a mutex to queue multiple
+/// callers. Weights and LoRA files should remain unchanged while it is loaded.
+pub struct AdapterPipeline {
+    pipe: Pipeline,
+    sources: Vec<Source>,
+    recent: VecDeque<Blend>,
+    capacity: usize,
+}
+
+impl AdapterPipeline {
+    /// Loads one base (including any permanently applied `fixed` adapters). Keep up to
+    /// `capacity` additional blends warm. Zero discards each at the end of the call.
+    pub fn load(dir: &Path, fixed: &[LoraSpec], capacity: usize, report: &mut dyn FnMut(&str)) -> Result<Self> {
+        let mut sources = Vec::new();
+        let pipe = Pipeline::load_inner(dir, fixed, report, Some(&mut sources))?;
+        Ok(Self {
+            pipe,
+            sources,
+            recent: VecDeque::new(),
+            capacity,
+        })
+    }
+
+    /// The base with its fixed merge. Generating directly on it skips the blend cache.
+    pub fn base(&self) -> &Pipeline {
+        &self.pipe
+    }
+
+    /// Release cached weights and device sessions. Use before replacing an adapter file.
+    pub fn clear(&mut self) {
+        self.recent.clear();
+    }
+
+    /// Run a request with extra adapters in the given order. `report` receives merge
+    /// summaries on a cache miss. An empty or all-zero selection runs on the base.
+    /// After the call the base is restored, including on errors and unwinding.
+    pub fn with_loras<T>(
+        &mut self,
+        specs: &[LoraSpec],
+        report: &mut dyn FnMut(&str),
+        run: impl FnOnce(&Pipeline) -> Result<T>,
+    ) -> Result<T> {
+        ensure!(specs.iter().all(|s| s.scale.is_finite()), "LoRA strengths must be finite");
+        let specs: Vec<_> = specs.iter().filter(|s| s.scale != 0.).cloned().collect();
+        if specs.is_empty() {
+            return run(&self.pipe);
+        }
+        let mut blend = if let Some(i) = self.recent.iter().position(|b| b.matches(&specs)) {
+            self.recent.remove(i).unwrap()
+        } else {
+            // Evict before allocating the next set of matrices and device plans.
+            if self.recent.len() == self.capacity {
+                self.recent.pop_front();
+            }
+            Blend::build(&self.sources, specs, report)?
+        };
+        let result = {
+            if let Some(u) = &blend.unet {
+                u.set_gpu_pass(self.pipe.unet.gpu_pass());
+            }
+            if let Some(text) = &blend.text {
+                text.set_device_passes(self.pipe.text.device_passes());
+            }
+            if let (Some(text), Some(xl)) = (&blend.text2, &self.pipe.xl) {
+                text.set_device_passes(xl.text.device_passes());
+            }
+            blend.swap(&mut self.pipe);
+            let active = Active {
+                pipe: &mut self.pipe,
+                blend: &mut blend,
+            };
+            run(active.pipe)
+        };
+        if self.capacity > 0 {
+            self.recent.push_back(blend);
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sd::tiny;
+    use crate::video::RgbImage;
+
+    fn image(pipe: &Pipeline, edit: bool) -> Result<Vec<u8>> {
+        let mut p = pipe.params("pine tree");
+        (p.steps, p.guidance, p.seed) = (1, 1., 71);
+        let (image, _) = if edit {
+            let im = RgbImage {
+                width: 64,
+                height: 64,
+                data: vec![123; 64 * 64 * 3],
+            };
+            pipe.img2img(&p, &im, 1., &mut |_, _| {})?
+        } else {
+            pipe.generate(&p, &mut |_, _| {})?
+        };
+        Ok(image.rgb)
+    }
+
+    #[test]
+    fn fixed_plus_selected_matches_a_single_merge() -> Result<()> {
+        crate::gpu::on_cpu(|| {
+            let dir = crate::testdir::path("sd-request-loRA-xl");
+            tiny::write_xl_pipeline(&dir)?;
+            let first = dir.join("first.safetensors");
+            tiny::write_lora(&first)?;
+            let second = dir.join("second.safetensors");
+            let mut t = crate::flux::tiny::Tensors::new(6);
+            t.add("lora_te2_text_projection.lora_down.weight", &[3, 16], 0.6, 0.);
+            t.add("lora_te2_text_projection.lora_up.weight", &[12, 3], 0.6, 0.);
+            t.add("unet.add_embedding.linear_1.lora_A.weight", &[3, 60], 0.1, 0.);
+            t.add("unet.add_embedding.linear_1.lora_B.weight", &[128, 3], 0.1, 0.);
+            t.write(&second)?;
+            let specs = [LoraSpec::new(&first, 0.3), LoraSpec::new(&first, -1.), LoraSpec::new(&second, 0.5)];
+            let mut pipeline = AdapterPipeline::load(&dir, &specs[..1], 2, &mut |_| {})?;
+            pipeline.base().set_gpu_pass(false);
+            let fixed = image(pipeline.base(), false)?;
+            let merged = Pipeline::load_with_loras(&dir, &specs, &mut |_| {})?;
+            let expected = image(&merged, false)?;
+            assert_ne!(expected, fixed);
+            let mut merges = 0;
+            let actual = pipeline.with_loras(&specs[1..], &mut |_| merges += 1, |p| {
+                assert!(!p.unet.gpu_pass() && !p.text.device_passes() && !p.xl.as_ref().unwrap().text.device_passes());
+                image(p, false)
+            })?;
+            assert_eq!(merges, 2);
+            assert_eq!(expected, actual);
+            assert_eq!(image(pipeline.base(), false)?, fixed);
+            let edited = pipeline.with_loras(&specs[1..], &mut |_| panic!("cache miss"), |p| image(p, true))?;
+            assert_eq!(edited, image(&merged, true)?);
+            let mixed = pipeline.with_loras(&specs[2..], &mut |_| {}, |p| image(p, false))?;
+            assert_ne!(mixed, actual);
+            assert_eq!(
+                pipeline.with_loras(&specs[1..], &mut |_| panic!("cache miss"), |p| image(p, false))?,
+                actual
+            );
+            // Touching the first blend just made the second the LRU.
+            pipeline.with_loras(&specs[..1], &mut |_| {}, |_| Ok(()))?;
+            assert_eq!(pipeline.recent.len(), 2);
+            assert!(pipeline.recent[0].matches(&specs[1..]));
+            pipeline.clear();
+            assert!(pipeline.recent.is_empty());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn switches_share_layers_and_restore_the_base_on_failures() -> Result<()> {
+        crate::gpu::on_cpu(|| {
+            let dir = crate::testdir::path("sd-request-lora");
+            tiny::write_pipeline(&dir)?;
+            let file = dir.join("conv.safetensors");
+            tiny::write_lora(&file)?;
+            let mut p = AdapterPipeline::load(&dir, &[], 0, &mut |_| {})?;
+            let unet = p
+                .sources
+                .iter()
+                .find(|s| s.part == Part::Unet)
+                .unwrap()
+                .weights
+                .shared
+                .clone()
+                .unwrap();
+            let count = |key: &str| Arc::strong_count(&unet.conv.lock().unwrap()[key]);
+            let base = p.base().encode_prompt("a cat");
+            assert_eq!(count("conv_out.weight"), 2);
+            for _ in 0..2 {
+                let mut merged = 0;
+                let error = p.with_loras(&[LoraSpec::new(&file, 1.)], &mut |_| merged += 1, |p| -> Result<()> {
+                    assert_ne!(p.encode_prompt("a cat"), base);
+                    assert_eq!(count("conv_out.weight"), 3);
+                    assert_eq!(count("conv_in.weight"), 2);
+                    anyhow::bail!("test cancellation")
+                });
+                assert_eq!(error.unwrap_err().to_string(), "test cancellation");
+                assert_eq!(merged, 1);
+                assert_eq!(count("conv_out.weight"), 2);
+                assert_eq!(p.base().encode_prompt("a cat"), base);
+            }
+            for spec in [
+                LoraSpec::new(&file, f32::NAN),
+                LoraSpec::new(dir.join("absent"), 1.),
+                LoraSpec::new(dir.join("text_encoder/model.safetensors"), 1.),
+            ] {
+                p.with_loras(&[spec], &mut |_| {}, |_| -> Result<()> { panic!("unexpected run") })
+                    .unwrap_err();
+            }
+            let zero = p.with_loras(&[LoraSpec::new(file, -0.)], &mut |_| panic!("zero scale"), |p| {
+                Ok(p.encode_prompt("a cat"))
+            })?;
+            assert_eq!(zero, base);
+            Ok(())
+        })
+    }
+}
