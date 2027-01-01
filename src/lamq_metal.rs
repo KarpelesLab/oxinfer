@@ -2293,7 +2293,9 @@ fn mv_op_f(
             l.nch as u32,
             vec![(B::A(l.u), 8), (l.bt, 9), (B::C(l.sc), 10), (B::A(usize::MAX), 11)],
         ),
-        None => (0, 0, vec![(B::A(y), 8), (B::A(y), 9), (B::C(0), 10), (B::A(usize::MAX), 11)]),
+        // Without a LoRA neither buffer is read. Use a valid constants
+        // binding even for stand-alone dispatches without a strength table.
+        None => (0, 0, vec![(B::A(y), 8), (B::A(y), 9), (B::C(0), 10), (B::C(0), 11)]),
     };
     // Tall matrices without a fused transform: the table in threadgroup memory (table lookups
     // from there; a trellis matrix of 8192 x 2048: 77 -> 38 us on an M3 Ultra, `lq_mv_bench`).
@@ -4334,12 +4336,12 @@ mod tests {
                     unsafe { crate::ggml::GgufMatrix::borrowed(kind, codes, n_out, n_in).unwrap() }
                 };
                 let mut bd = Build::new(be);
-                let ab = new_buffer(be, 4 * (n_in + n_out + 64)).unwrap();
-                let (xo, yo, go) = (
-                    0,
-                    4 * n_in.next_multiple_of(64),
-                    4 * (n_in.next_multiple_of(64) + n_out.next_multiple_of(64)),
-                );
+                // Each vector is padded independently. The 32-input,
+                // 67-output case needs 93 padding floats before the gate.
+                let xo = 0;
+                let yo = 4 * n_in.next_multiple_of(64);
+                let go = yo + 4 * n_out.next_multiple_of(64);
+                let ab = new_buffer(be, go + size_of::<f32>()).unwrap();
                 unsafe {
                     let a = f.contents(ab);
                     std::ptr::copy_nonoverlapping(x.as_ptr(), a.add(xo) as *mut f32, n_in);
