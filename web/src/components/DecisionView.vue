@@ -1,5 +1,5 @@
 <script setup>
-// Clef-2 evaluates several questions per record. JEV and GEV return one distribution.
+// Clef-2 evaluates several questions per record. Jeff, JEV and GEV return one distribution.
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import { modelsOf, store } from '../lib/native.js';
 import FileSource from './FileSource.vue';
@@ -7,8 +7,10 @@ import ModelPicker from './ModelPicker.vue';
 
 const emit = defineEmits(['manage']);
 const model = computed({ get: () => store.chosen.decision || '', set: (id) => (store.chosen.decision = id) });
-const selected = computed(() => modelsOf('decision').some((m) => m.id === model.value));
-const single = computed(() => modelsOf('decision').find((m) => m.id === model.value)?.capabilities?.includes('text'));
+const selected = computed(() => modelsOf('decision').find((m) => m.id === model.value));
+const choiceOnly = computed(() => selected.value?.capabilities?.includes('choice'));
+const single = computed(() => choiceOnly.value || selected.value?.capabilities?.includes('text'));
+const limit = computed(() => choiceOnly.value ? selected.value.max_options || 255 : 256);
 const decision = ref({
   kind: 'choice', question: 'Which team should handle the message?', options: 'Billing\nTechnical support', strategy: '',
 });
@@ -39,7 +41,8 @@ function reset() {
   error.value = '';
 }
 watch(single, () => { files.value = files.value.filter((f) => !f.type.startsWith('video/')); });
-watch([model, selected, single, decision, record, asJson, files, questions], reset, { deep: true });
+watch(choiceOnly, (only) => { if (only) files.value = []; });
+watch([model, () => selected.value?.id, single, choiceOnly, decision, record, asJson, files, questions], reset, { deep: true });
 onBeforeUnmount(reset);
 
 function buildRequest() {
@@ -51,16 +54,23 @@ function buildRequest() {
       throw new Error('Enter valid JSON for the record, or switch to plain text.');
     }
   } else if (!state.trim() && !files.value.length) {
-    throw new Error('Enter a record or attach an image or video.');
+    throw new Error(choiceOnly.value ? 'Enter a record.' : 'Enter a record or attach an image or video.');
   }
   if (single.value) {
-    const { kind, question, strategy } = decision.value;
+    const { question, strategy } = decision.value;
+    const kind = choiceOnly.value ? 'choice' : decision.value.kind;
+    if (choiceOnly.value && state && typeof state === 'object' && !Array.isArray(state) && !Object.keys(state).length) {
+      throw new Error('Include at least one field in the JSON record.');
+    }
     if (!question.trim()) throw new Error('Enter a question.');
     const body = { model: model.value, state, kind, question: question.trim() };
     if (kind === 'choice') {
-      if (options.value.length < 2 || options.value.length > 256) throw new Error('Enter 2 to 256 choices, one per line.');
+      const min = choiceOnly.value ? 1 : 2;
+      if (options.value.length < min || options.value.length > limit.value) {
+        throw new Error(`Enter ${min} to ${limit.value} choices, one per line.`);
+      }
       body.options = options.value;
-      if (options.value.length > 16 && strategy) body.strategy = strategy;
+      if (!choiceOnly.value && options.value.length > 16 && strategy) body.strategy = strategy;
     }
     return body;
   }
@@ -142,10 +152,11 @@ function probabilities(answer) {
         <h2 id="record-h">Record</h2>
         <label class="inline"><input v-model="asJson" type="checkbox" /> Interpret as JSON</label>
         <textarea v-model="record" class="field" rows="5" aria-label="Record" :spellcheck="!asJson"></textarea>
-        <label class="block">{{ single ? 'Attach images' : 'Attach images or videos' }}
+        <p v-if="choiceOnly" class="hint">Use text or JSON. Put the latest message in the last field of a JSON object.</p>
+        <label v-else class="block">{{ single ? 'Attach images' : 'Attach images or videos' }}
           <input type="file" :accept="single ? 'image/*' : 'image/*,video/*'" multiple @change="attach" />
         </label>
-        <FileSource :accept="single ? 'image' : 'image,video'" @pick="files.push($event)" />
+        <FileSource v-if="!choiceOnly" :accept="single ? 'image' : 'image,video'" @pick="files.push($event)" />
         <ul class="plain">
           <li v-for="(file, i) in files" :key="i" class="inline">
             <span>{{ file.name }}</span>
@@ -164,7 +175,7 @@ function probabilities(answer) {
           <h2 id="answers-h">Answers</h2>
           <p class="hint">{{ result.model }} · {{ result.usage.input_tokens ?? result.usage.prompt_tokens }} input tokens<template v-if="result.adaptation"> · {{ result.adaptation }}</template></p>
           <div v-if="single" class="answer">
-            <strong>{{ result.choice }}</strong>{{ percent.format(result.probabilities[result.choice_index]) }} confidence
+            <strong>{{ result.choice }}</strong>{{ percent.format(result.confidence ?? result.probabilities[result.choice_index]) }} confidence
             <div v-for="(p, i) in result.probabilities" :key="i" class="probability">
               <span>{{ result.options[i] }}</span>
               <div class="bar" aria-hidden="true"><div class="fill" :style="{ width: `${100 * p}%` }"></div></div>
@@ -185,7 +196,8 @@ function probabilities(answer) {
         </section>
         <template v-if="single">
           <h2>Question</h2>
-          <label class="inline">Type
+          <p v-if="choiceOnly" class="hint">Choose from up to {{ limit }} options, for example tool names with short descriptions. No tool runs automatically.</p>
+          <label v-else class="inline">Type
             <select v-model="decision.kind">
               <option value="choice">Choice</option>
               <option value="score">Score (0 to 5)</option>
@@ -195,11 +207,11 @@ function probabilities(answer) {
           <label class="block">Question
             <textarea v-model="decision.question" class="field" rows="2"></textarea>
           </label>
-          <template v-if="decision.kind === 'choice'">
+          <template v-if="choiceOnly || decision.kind === 'choice'">
             <label class="block">Options, one per line
               <textarea v-model="decision.options" class="field" rows="5"></textarea>
             </label>
-            <label v-if="options.length > 16" class="block">Strategy for more than 16 choices
+            <label v-if="!choiceOnly && options.length > 16" class="block">Strategy for more than 16 choices
               <select v-model="decision.strategy" class="field">
                 <option value="">Model default</option>
                 <option value="tournament">Tournament</option>

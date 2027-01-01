@@ -17,6 +17,13 @@ async function smoke(page, url) {
     const body = route.request().postDataJSON();
     requests.push(body);
     if (body.state === 'wait') await held;
+    if (body.model === 'router') {
+      await route.fulfill({ json: {
+        model: body.model, options: body.options, probabilities: [0.1, 0.9],
+        choice: body.options[1], choice_index: 1, confidence: 0.8, usage: { prompt_tokens: 102 },
+      } });
+      return;
+    }
     await route.fulfill({ json: {
       model: body.model,
       answers: {
@@ -86,6 +93,26 @@ async function smoke(page, url) {
   assert.equal(await page.locator('tbody tr').count(), 0);
   await button('Clear').click();
   assert.deepEqual(calls, Array(3).fill('/v1/systemone'));
+  await page.goto(url + '?router');
+  await page.getByText('Choose from up to 5 options', { exact: false }).waitFor();
+  assert.equal(await files.count(), 0);
+  await page.getByLabel('Interpret as JSON').check();
+  await record.fill('{}');
+  await run.click();
+  assert.match(await alert.innerText(), /at least one field/);
+  await record.fill('{"locale":"ja","latest":"こんにちは"}');
+  const choices = page.getByLabel('Options, one per line');
+  await choices.fill('a\nb\nc\nd\ne\nf');
+  await run.click();
+  assert.match(await alert.innerText(), /1 to 5 choices/);
+  await choices.fill('yes\nno');
+  await run.click();
+  await page.getByText('80% confidence', { exact: false }).waitFor();
+  assert.equal(calls[3], '/v1/decide');
+  assert.equal(requests[3].kind, 'choice');
+  assert.deepEqual(requests[3].options, ['yes', 'no']);
+  assert.deepEqual(Object.keys(requests[3].state), ['locale', 'latest']);
+  assert(await fits());
   assert.deepEqual(errors, []);
 }
 
@@ -107,10 +134,12 @@ async function main() {
           import DecisionView from './components/DecisionView.vue';
           import PerturbationView from './components/PerturbationView.vue';
           store.api = new HttpApi({});
-          store.status = { role: 'user', models: [
+          store.status = { role: 'user', models: location.search === '?router' ? [
+            { id: 'router', kind: 'chat', capabilities: ['decisions', 'choice'], max_options: 5, loaded: true, state: 'ready' }
+          ] : [
             { id: 'clef', kind: 'chat', source: 'Cloudflare/clef-2', capabilities: ['decisions'], systemone: true, loaded: true, state: 'ready' }
           ] };
-          createApp(location.search ? PerturbationView : DecisionView).mount('#app');`;
+          createApp(location.search === '?report' ? PerturbationView : DecisionView).mount('#app');`;
       },
     }],
   });

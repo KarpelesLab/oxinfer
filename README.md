@@ -112,7 +112,7 @@ optional.
 | [Session snapshots and the prompt cache](docs/sessions.md) | save and restore conversation state on disk or in memory, share prompt prefixes between requests |
 | [Embeddings and reranking](docs/embeddings.md) | dense, sparse and ColBERT vectors, including hybrid BGE-M3 document scoring |
 | [Document reranking](docs/server.md#document-reranking) | Qwen3-Reranker scores and orders search results locally |
-| [Typed decisions](docs/decisions.md) | the Jev decision models, over text and images |
+| [Typed decisions](docs/decisions.md) | JEV and GEV over text and images, Ajax Router for tool selection |
 | [Clef-2](docs/clef.md) | Cloudflare's decision model: typed questions about a state (text, JSON, images) scored in one pass, the SystemOne API (`--systemone`, `POST /v1/systemone`) |
 | [CellGemma](docs/cellgemma.md) | predicted gene expression responses to drugs, knockdowns and cytokines (`google/cellgemma-e4b` and its dataset decoders) |
 | [Runtime interventions](docs/interventions.md) | neuron edits, steering, abliteration, SAE features, GLP vectors ([weightless](https://weightle.ss/)) |

@@ -180,7 +180,10 @@ checkpoint returns probabilities through `oxinfer_transcribe`. Require
 For spoken replies, find `speech-to-speech` with `oxinfer_chat` and
 request [audio output](server.md#spoken-replies-lfm3-omni-haru).
 Find `decisions` with `oxinfer_systemone` for Clef-2 or `oxinfer_decide`
-for [JEV and GEV](decisions.md). Janus and BAGEL image models with `text` and
+for [JEV and GEV](decisions.md). Use the `choice` capability to find
+[Ajax Router](decisions.md#ajax-router). Supply tool names and short descriptions
+to `oxinfer_decide` to get probabilities in the same order. The caller decides
+which tools to run. Janus and BAGEL image models with `text` and
 `image-input` can also answer a question with `oxinfer_chat`. Use plain
 text and user image parts for these models. BAGEL also supports thinking.
 On servers built with `media`, use `oxinfer_world` to export a 2:1 panorama
@@ -302,7 +305,7 @@ emitted by a chat model are for the caller to handle.
 | `oxinfer_count_tokens` | `input` for Responses, optionally with `previous_response_id` to include saved history, or `messages` for Anthropic |
 | `oxinfer_tokenize`, `oxinfer_detokenize` | Encode `prompt` or `messages`, decode `tokens` |
 | `oxinfer_embeddings`, `oxinfer_rerank` | Embed `input` or rank `documents` against a `query` with a cross-encoder or text embedding model. Use `include` for [extra vectors](embeddings.md#optional-embedding-outputs) or `weights` for [hybrid retrieval](embeddings.md#ranking-documents) with BGE-M3 |
-| `oxinfer_decide` | JEV or GEV `state`, `question` and `kind` (`noul`, `score` or `choice`). For `choice`, include `options` |
+| `oxinfer_decide` | JEV or GEV `state`, `question` and `kind` (`noul`, `score` or `choice`). For `choice`, include `options`. Ajax Router takes `choice` only, up to the model's `max_options` |
 | `oxinfer_systemone`, `oxinfer_perturbations` | Clef-2 `state` and `questions`, or CellGemma `decoder` and perturbation fields |
 | `oxinfer_generate_image`, `oxinfer_edit_image` | `prompt`, optional `size`, `steps`, `seed`. Edits require `image` and can take a `mask`. Pass `loras` for models that advertise `lora_ids` |
 | `oxinfer_transcribe`, `oxinfer_translate` | `file` or array of files, optional `language` and `response_format` |

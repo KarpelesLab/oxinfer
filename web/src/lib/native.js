@@ -160,6 +160,7 @@ function remoteEntry(c) {
     kind: c.kind,
     capabilities: c.capabilities,
     systemone: c.systemone,
+    max_options: c.max_options,
     audio_out: c.audio_out,
     world_mode: c.world_mode,
     video_pipeline: c.video_pipeline,

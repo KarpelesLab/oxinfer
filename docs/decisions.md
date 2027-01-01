@@ -1,4 +1,4 @@
-# Typed decisions (Jev models)
+# Typed decisions
 
 ## HTTP API
 
@@ -18,6 +18,57 @@ or supply `attachments.images` with [temporary files](files.md). The
 usual server media policy applies. Configure `decision_from` as a model
 option at startup. [Clef-2](clef.md) uses `/v1/systemone` for its separate
 multi-question protocol.
+
+## Ajax Router
+
+[`pewdsiepie/Ajax-Router`](https://huggingface.co/pewdsiepie/Ajax-Router)
+scores an ordered list of tools in one prefill pass. Your application decides
+which tools to offer or run. Loading the router leaves Ajax-9B and the tools
+you send to chat models unchanged.
+
+```sh
+oxinfer --model pewdsiepie/Ajax-Router --decide choice \
+  --state 'What is the weather in Tokyo?' --question 'Pick a tool.' \
+  --option 'calendar: list appointments' --option 'timer: set an alarm' \
+  --option 'weather: look up the forecast'
+
+oxinfer --model pewdsiepie/Ajax-Router --decision-from ajax-think-router \
+  --decide choice --state 'What is 24 times 73?' \
+  --question 'Should the model think first?' --option yes --option no
+```
+
+The default `ajax-router` accepts 1–93 options. The optional
+`ajax-think-router` accepts 1–5. To host both, assign each a model ID.
+
+```sh
+oxinfer serve --model route=pewdsiepie/Ajax-Router \
+  --model think=pewdsiepie/Ajax-Router,decision_from=ajax-think-router
+```
+
+Use the Decisions view, filter `oxinfer_models` by `choice` and call
+`oxinfer_decide`, or POST the following JSON to `/v1/decide`.
+
+```json
+{"model":"route","kind":"choice","question":"Pick a tool.",
+ "state":{"locale":"ja","latest":"Set a timer for 15 minutes."},
+ "options":["calendar: list appointments","timer: set an alarm","weather: look up the forecast"]}
+```
+
+The router takes text or JSON. With [Jeff v1.3](https://github.com/firelex/jeff)
+live-last framing, the final field of a nonempty object goes after the option
+list. Preserve key order and put the latest user message last. Plain text goes
+before the question. The whole prompt must fit in 8,192 tokens. Media and
+tournament scoring are unavailable. Each reply includes the selected string
+and zero-based index, probabilities in request order and `confidence` scaled
+from 0 for a uniform distribution to 1 for a certain choice.
+
+The first download stores both adapters and their trained
+[`mstrasser/jeff-base` revision](https://huggingface.co/mstrasser/jeff-base/tree/398768e9104be9894b48244f87faca4e120186f2)
+in one folder (about 1.8 GB). Each adapter pairs a rank-16 LoRA with its own
+readout and temperature. The loader checks the base revision, answer codes
+and weight SHA-256. For separate local folders, pass that exact Jeff checkpoint
+as `--model` and the adapter subfolder as `--decision-from`. Adapter verification
+requires the default `hf` feature and works offline.
 
 ## How decisions work
 
