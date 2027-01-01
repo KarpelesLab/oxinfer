@@ -165,7 +165,7 @@ onUnmounted(() => {
           <button v-else type="button" class="primary rec" @click="stopRecording">Stop recording ({{ recSecs.toFixed(0) }} s)</button>
           <label class="quiet file">Choose a file <input type="file" accept="audio/*,video/*" :disabled="working" data-testid="voice-file" @change="onFile" /></label>
         </div>
-        <FileSource v-if="!working" accept="audio" label="Reuse recording" @pick="setPending($event, $event.name)" />
+        <FileSource v-if="!working" accept="audio" target="voice" label="Reuse recording" @pick="setPending($event, $event.name)" />
         <div v-if="pending" class="pending">
           <audio :src="pending.url" controls class="player"></audio>
           <span class="hint">{{ pending.name }} <button type="button" class="link" :disabled="working" @click="setPending(null)">Remove</button></span>

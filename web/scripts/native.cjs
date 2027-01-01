@@ -164,9 +164,35 @@ async function smoke(page, url) {
   await existing.waitFor({ state: 'hidden' });
   assert.deepEqual(deleted, ['existing']);
 
-  await link('Chat').click();
-  await select('Chat model', 'janus');
-  await select('Attach temporary file', 'file-1');
+  const openWith = async (id, destination) => {
+    const row = page.locator('article').filter({ hasText: id });
+    await row.getByRole('button', { name: 'Open with…' }).click();
+    const choice = row.getByLabel('Tool and model');
+    if (id === 'file-1') {
+      assert.equal(await choice.locator('[value="speech:clone"], [value="first:magi-text"], [value="image:janus"]').count(), 0);
+      assert.equal(await choice.locator('[value="control:control"], [value="first:ltx"], [value="references:h3"]').count(), 3);
+    }
+    await choice.selectOption(destination);
+    await row.getByRole('button', { name: 'Open', exact: true }).click();
+    await row.waitFor({ state: 'hidden' });
+    assert.equal(page.url().includes(id), false);
+    assert.equal(uploads.length, 2);
+  };
+  await page.setViewportSize({ width: 360, height: 800 });
+  await openWith('file-2', 'speech:clone');
+  await label('Reference transcript').waitFor();
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await go('Tools', 'Files');
+  await openWith('file-1', 'panorama:depth');
+  await page.getByRole('heading', { name: 'Export a 3D panorama' }).waitFor();
+  await button('Remove ' + uploads[0].filename).waitFor();
+  await go('Tools', 'Files');
+  await openWith('file-1', 'control:control');
+  await button('Remove ' + uploads[0].filename).waitFor();
+  await go('Tools', 'Files');
+  await openWith('file-1', 'chat:janus');
+  assert.equal(requests['/v1/chat/completions'], undefined);
   await page.getByText('Sampling and output').click();
   assert.equal(await page.getByLabel('Reply format').count(), 0);
   await label('Top-k').fill('7');
@@ -192,7 +218,9 @@ async function smoke(page, url) {
   await select('Chat model', 'small');
   assert.equal(await label('Let the model think first').count(), 0);
   await label('Message').fill('What do you hear?');
-  await select('Attach temporary file', 'file-2');
+  await go('Tools', 'Files');
+  await openWith('file-2', 'chat:small');
+  assert.equal(await label('Message').inputValue(), 'What do you hear?');
   await button('Send').click();
   await button('Stop').waitFor({ state: 'hidden' });
   const question = requests['/v1/chat/completions'];

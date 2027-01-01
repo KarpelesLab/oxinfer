@@ -3,12 +3,12 @@
 // tab as WebAssembly with WebGPU (lib/oxinfer.js). Served by `oxinfer web`, /api/web/info answers
 // and the page drives that machine's engine over HTTP instead (lib/api.js), with views for every
 // kind of model it serves and for setting models up.
-import { computed, nextTick, onMounted, provide, reactive, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, provide, reactive, ref, shallowRef, watch } from 'vue';
 import { Oxinfer, WebGpuHost, hasJspi } from './lib/oxinfer.js';
 import { cachedBytes, clearCache, loadFromFolder, loadModel } from './lib/loader.js';
 import { WasmChat, HttpChat } from './lib/chat.js';
 import { HttpApi, detectBackend } from './lib/api.js';
-import { store, setup, refresh, startPolling, modelsOf } from './lib/native.js';
+import { store, setup, refresh, startPolling, modelsOf, selectModelView } from './lib/native.js';
 import { systemPrompt } from './lib/tools.js';
 import ChatView from './components/ChatView.vue';
 import ImageStudio from './components/ImageStudio.vue';
@@ -231,6 +231,20 @@ const chatModelInfo = computed(() => modelsOf('chat').find((m) => m.id === chatM
 // Keep one in-memory conversation for this tab. An authentication boundary
 // must discard both the visible transcript and the messages replayed over HTTP.
 const chatBusy = ref(false);
+// Carry the file only through this navigation. Never put an ID, link or
+// API key in the page URL, history state or persistent storage.
+const openingFile = shallowRef(null);
+provide('openingFile', openingFile);
+function openFile({ route, file }) {
+  if (route.kind === 'chat' && chatBusy.value) return;
+  if (route.kind === 'chat' && chatModel.value && chatModel.value !== route.model.id &&
+    !window.confirm('Changing the chat model will clear the conversation. Continue?')) return;
+  const page = selectModelView(route.model, route.kind);
+  if (!modes.value.includes(page)) return;
+  openingFile.value = { target: route.target, file };
+  setMode(page);
+  nextTick(() => { openingFile.value = null; });
+}
 const access = computed(() => store.needKey || !store.status ? '' : store.status.role || 'local');
 const httpSession = computed(() => {
   if (!native.value || !access.value || !chatModel.value) return null;
@@ -238,6 +252,7 @@ const httpSession = computed(() => {
 });
 watch(access, (_, old) => {
   if (!old) return;
+  openingFile.value = null;
   logs.value = [];
   chatBusy.value = false;
   store.chosen = {};
@@ -412,7 +427,7 @@ onMounted(async () => {
       <SegmentView v-else-if="mode === 'segment'" @manage="setMode('models')" />
       <EmbedView v-else-if="mode === 'embed' || mode === 'rerank'" :key="mode" :rerank="mode === 'rerank'" @manage="setMode('models')" />
       <TextTools v-else-if="mode === 'text'" @manage="setMode('models')" />
-      <FilesView v-else-if="mode === 'files'" />
+      <FilesView v-else-if="mode === 'files'" :chat-busy="chatBusy" @open="openFile" />
       <ConnectView v-else-if="mode === 'connect'" :initial-model="connectId" @manage="setMode('models')" />
       <StatusView v-else-if="mode === 'status'" />
       <ClusterView v-else-if="mode === 'cluster'" />

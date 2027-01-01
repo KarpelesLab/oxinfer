@@ -520,7 +520,7 @@ defineExpose({ newConversation, send, draft, messages, useTools });
           <template v-if="native && session?.supports?.images && mediaKinds.length">
             <input ref="fileInput" class="sr-only" type="file" :accept="accepts" :multiple="!audioChat" tabindex="-1" aria-hidden="true" @change="attach" />
             <button type="button" class="quiet" :disabled="!session" :title="'Attach ' + mediaKinds.join(', ')" @click="fileInput.click()">Attach…</button>
-            <FileSource :accept="mediaKinds.join(',')" label="Attach temporary file" @pick="reuse" />
+            <FileSource target="chat" :accept="mediaKinds.join(',')" label="Attach temporary file" @pick="reuse" />
           </template>
         </div>
       </form>

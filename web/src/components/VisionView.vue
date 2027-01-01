@@ -5,7 +5,7 @@ import FileSource from './FileSource.vue';
 import { mediaUrl, releaseUrl } from '../lib/files.js';
 // Depth and OCR use the same file picker and authenticated upload. Changing
 // the input, model or settings detaches the previous request and its result.
-import { computed, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue';
+import { computed, inject, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue';
 import { store } from '../lib/native.js';
 import { inspect } from '../lib/vision.js';
 import ModelPicker from './ModelPicker.vue';
@@ -16,7 +16,12 @@ const props = defineProps({ kind: { type: String, required: true } });
 const emit = defineEmits(['manage']);
 const ocr = props.kind === 'ocr';
 const model = computed({ get: () => store.chosen[props.kind] || '', set: (v) => (store.chosen[props.kind] = v) });
-const inputType = ref('image');
+function initialInput() {
+  const incoming = inject('openingFile', null)?.value;
+  if (incoming?.target === 'panorama') return 'world';
+  return incoming?.target === 'depth' && incoming.file.type.startsWith('video/') ? 'video' : 'image';
+}
+const inputType = ref(initialInput());
 const video = computed(() => inputType.value === 'video');
 const world = computed(() => inputType.value === 'world');
 const file = shallowRef(null);
@@ -151,7 +156,7 @@ async function run() {
           <label class="block">{{ video ? 'Video file' : 'Image file' }}
             <input :key="video" type="file" :accept="video ? '.mp4,.m4v,.mov,.mkv,.webm,.avi' : 'image/png,image/jpeg,image/webp,image/gif,image/bmp'" @change="file = $event.target.files[0] || null" />
           </label>
-          <FileSource :accept="video ? 'video' : 'image'" @pick="file = $event" />
+          <FileSource :target="kind" :accept="video ? 'video' : 'image'" @pick="file = $event" />
           <p v-if="file?.file_id" class="hint">{{ file.name }}</p>
           <div class="row">
             <button class="primary" type="submit" form="vision-form" :disabled="!model || !file || busy || (focal !== '' && focal <= 0)">

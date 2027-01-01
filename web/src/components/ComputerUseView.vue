@@ -165,7 +165,7 @@ const points = computed(() => {
             <p role="status">Step {{ history.length + 1 }} · Choose the updated screenshot. <button class="link" type="button" @click="reset">Clear history</button></p>
             <p class="hint">Each request includes your confirmed steps and up to nine prior screenshots. Changing the task, model, domain or mode clears this history.</p>
           </div>
-          <MediaInput v-model="file" label="Screenshot" accept="image/png,image/jpeg" />
+          <MediaInput v-model="file" target="computer-use" label="Screenshot" accept="image/png,image/jpeg" />
           <p class="hint">PNG or JPEG up to 16 megapixels. Remove sensitive details before sharing.</p>
           <div class="actions">
             <button class="primary" type="submit" :disabled="!ready">{{ busy ? 'Checking screenshot…' : 'Propose actions' }}</button>

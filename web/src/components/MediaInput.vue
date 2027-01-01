@@ -2,7 +2,7 @@
 import { computed } from 'vue';
 import FileSource from './FileSource.vue';
 
-const props = defineProps({ label: String, accept: String, multiple: Boolean, testid: String });
+const props = defineProps({ target: String, label: String, accept: String, multiple: Boolean, testid: String });
 const model = defineModel();
 const list = computed(() => props.multiple ? model.value || [] : model.value ? [model.value] : []);
 
@@ -25,7 +25,7 @@ function remove(index) {
     <label class="block">{{ label }}
       <input type="file" :multiple="multiple" :accept="accept.split(',').map(t => t.includes('/') || t.startsWith('.') ? t : t + '/*').join(',')" :data-testid="testid" @change="choose" />
     </label>
-    <FileSource :accept="accept" :label="'Reuse ' + label.toLowerCase()" @pick="add([$event])" />
+    <FileSource :target="target" :accept="accept" :label="'Reuse ' + label.toLowerCase()" @pick="add([$event])" />
     <p v-for="(file, index) in list" :key="index" class="hint">
       {{ file.name }}
       <button type="button" class="link" :aria-label="'Remove ' + file.name" @click="remove(index)">Remove</button>

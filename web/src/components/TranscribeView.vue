@@ -198,7 +198,7 @@ onUnmounted(() => {
         <h2>Audio</h2>
         <div class="row-actions wrap">
           <label class="quiet as-button">Choose a file…<input class="sr-only" type="file" accept="audio/*,video/*" @change="pickFile" /></label>
-          <FileSource accept="audio,video" @pick="setAudio($event, $event.name)" />
+          <FileSource target="transcription" accept="audio,video" @pick="setAudio($event, $event.name)" />
           <button v-if="!recording" type="button" class="quiet" @click="record">Record</button>
           <button v-else type="button" class="primary rec" @click="stopRecording">Stop recording ({{ recSecs.toFixed(0) }} s)</button>
         </div>

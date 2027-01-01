@@ -57,7 +57,7 @@ function save() {
       <label class="block">Audio files
         <input type="file" multiple :accept="store.info?.features?.media ? 'audio/*' : 'audio/wav,.wav'" @change="files = Array.from($event.target.files)" />
       </label>
-      <FileSource accept="audio" label="Add temporary audio" @pick="files = [...files, $event]" />
+      <FileSource target="audio_embedding" accept="audio" label="Add temporary audio" @pick="files = [...files, $event]" />
       <p v-if="files.some(f => f.file_id)" class="hint">{{ files.map(f => f.name).join(', ') }} <button class="link" @click="files = []">Clear</button></p>
       <label class="block">Pooling
         <select v-model="pooling" class="field">

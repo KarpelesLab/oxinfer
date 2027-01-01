@@ -134,7 +134,7 @@ function pauseOthers(event) {
         <label class="block">Audio file
           <input type="file" :accept="store.info?.features?.media ? 'audio/*,.f32' : 'audio/wav,.wav,.f32'" @change="file = $event.target.files[0] || null" />
         </label>
-        <FileSource accept="audio" @pick="file = $event" />
+        <FileSource target="isolation" accept="audio" @pick="file = $event" />
         <p v-if="file?.file_id" class="hint">{{ file.name }}</p>
         <p class="hint">The server receives the original recording. Raw .f32 input must be mono at 48 kHz, little-endian.</p>
         <audio v-if="input" :src="input" aria-label="Original recording" controls @play="pauseOthers" />

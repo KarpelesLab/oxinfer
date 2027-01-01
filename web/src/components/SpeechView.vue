@@ -195,7 +195,7 @@ onUnmounted(() => {
           </label>
         </template>
         <template v-if="clone">
-          <MediaInput label="Voice reference" accept="audio" :multiple="multiReference" v-model="references" />
+          <MediaInput target="speech" label="Voice reference" accept="audio" :multiple="multiReference" v-model="references" />
           <p v-if="small" class="hint">Use up to 16 clips, one per speaker. Each needs at least one second. Keep the total under four minutes. Transcripts are optional.</p>
           <p v-else-if="multiReference" class="hint">Add up to 16 clips with one transcript per clip.</p>
           <template v-if="transcriptRequired || small">

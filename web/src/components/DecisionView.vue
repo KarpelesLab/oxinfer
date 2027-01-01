@@ -158,7 +158,7 @@ function probabilities(answer) {
         <label v-else class="block">{{ single ? 'Attach images' : 'Attach images or videos' }}
           <input type="file" :accept="single ? 'image/*' : 'image/*,video/*'" multiple @change="attach" />
         </label>
-        <FileSource v-if="!choiceOnly" :accept="single ? 'image' : 'image,video'" @pick="files.push($event)" />
+        <FileSource target="decision" v-if="!choiceOnly" :accept="single ? 'image' : 'image,video'" @pick="files.push($event)" />
         <ul class="plain">
           <li v-for="(file, i) in files" :key="i" class="inline">
             <span>{{ file.name }}</span>

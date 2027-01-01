@@ -164,7 +164,7 @@ async function save(view) {
       <div class="stack">
         <h2>Segment an image</h2>
         <label class="block">Image <input type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp" @change="choose($event.target.files[0])" /></label>
-        <FileSource accept="image" @pick="choose" />
+        <FileSource target="segmentation" accept="image" @pick="choose" />
         <p v-if="file?.file_id" class="hint">{{ file.name }}</p>
         <label class="block">Objects to find
           <input v-model="prompt" class="field" type="text" placeholder="e.g. red bicycle" @keydown.enter="run" />

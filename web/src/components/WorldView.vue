@@ -69,7 +69,7 @@ async function run() {
 
 <template>
   <form class="stack" @submit.prevent="run">
-    <MediaInput label="Panorama" accept="image" v-model="image" />
+    <MediaInput target="panorama" label="Panorama" accept="image" v-model="image" />
     <p class="hint">Choose a 2:1 panorama from 4 × 2 to 4096 × 2048 pixels.</p>
     <MediaInput label="Radial depth map (optional)" accept=".f32,.bin,application/octet-stream" v-model="depth" />
     <p class="hint">A saved map replaces model inference. It must contain one positive little-endian float32 distance per pixel, in row order.</p>

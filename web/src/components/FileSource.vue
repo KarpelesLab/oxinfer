@@ -1,13 +1,26 @@
 <script setup>
 // A file from this tab, chosen without reading the bytes back into the browser.
-import { computed, ref, onBeforeUnmount } from 'vue';
+import { computed, inject, ref, onActivated, onMounted, onBeforeUnmount } from 'vue';
 import { store, fmtBytes } from '../lib/native.js';
 import { expired, linkExpired } from '../lib/files.js';
-const props = defineProps({ accept: String, label: { type: String, default: 'Use temporary file' } });
+const props = defineProps({ target: String, accept: String, label: { type: String, default: 'Use temporary file' } });
 const emit = defineEmits(['pick']);
 const files = computed(() => store.api?.files?.items.filter((f) =>
   !expired(f) && (!props.accept || props.accept.split(',').some((type) =>
     type.startsWith('.') ? f.name.toLowerCase().endsWith(type) : f.type === type || f.type.startsWith(type + '/')))) || []);
+const opening = inject('openingFile', null);
+const expandSettings = inject('expandSettings', null);
+function receive() {
+  const incoming = opening?.value;
+  if (!incoming || incoming.target !== props.target ||
+    !files.value.some(f => f.file_id === incoming.file.file_id)) return;
+  opening.value = null;
+  expandSettings?.();
+  emit('pick', incoming.file);
+}
+onMounted(receive);
+onActivated(receive);
+
 const error = ref('');
 const controller = new AbortController();
 onBeforeUnmount(() => controller.abort());

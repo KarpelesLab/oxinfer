@@ -1,8 +1,11 @@
 <script setup>
 import { computed, onBeforeUnmount, ref } from 'vue';
-import { store, fmtBytes } from '../lib/native.js';
+import { store, fmtBytes, allModels } from '../lib/native.js';
 import { expired, linkExpired } from '../lib/files.js';
+import { fileTools } from '../lib/fileTools.js';
 
+defineProps({ chatBusy: Boolean });
+const emit = defineEmits(['open']);
 const files = store.api.files;
 const pending = ref([]);
 const id = ref('');
@@ -10,6 +13,12 @@ const busy = ref('');
 const error = ref('');
 const copied = ref('');
 const deleting = ref('');
+const choosing = ref('');
+const destination = ref('');
+const dragging = ref(false);
+const chosen = computed(() => files.items.find(f => f.file_id === choosing.value));
+const tools = computed(() => chosen.value ? fileTools(allModels(), chosen.value.type, store.info?.features) : []);
+const route = computed(() => tools.value.find(t => t.key === destination.value));
 const now = ref(Date.now());
 const timer = setInterval(() => { now.value = Date.now(); }, 5000);
 const rows = computed(() => files.items.map((file) => ({
@@ -39,6 +48,24 @@ function upload() {
       await files.upload(f, signal);
       pending.value.shift();
     }
+  });
+}
+
+function drop(event) {
+  dragging.value = false;
+  if (!busy.value && event.dataTransfer.files.length) pending.value.push(...event.dataTransfer.files);
+}
+
+function open() {
+  const file = chosen.value;
+  const key = destination.value;
+  if (!route.value || !file || expired(file)) return;
+  return perform(async (signal) => {
+    busy.value = 'Opening file…';
+    const item = linkExpired(file) ? await files.lookup(file.file_id, signal) : file;
+    if (signal.aborted) return;
+    if (expired(item) || route.value?.key !== key) throw new Error('This file or model is no longer available.');
+    emit('open', { file: item, route: route.value });
   });
 }
 
@@ -72,7 +99,7 @@ onBeforeUnmount(() => { clearInterval(timer); controller?.abort(); });
 </script>
 
 <template>
-  <main class="layout">
+  <main class="layout" @dragover.prevent="dragging = !busy && $event.dataTransfer.types.includes('Files')" @dragleave.self="dragging = false" @drop.prevent="drop">
     <aside class="side">
       <section>
         <h2>File handling</h2>
@@ -90,9 +117,13 @@ onBeforeUnmount(() => { clearInterval(timer); controller?.abort(); });
       </section>
       <section>
         <h2>Upload</h2>
-        <input type="file" multiple aria-label="Choose files to upload" :disabled="!!busy" @change="pending = [...$event.target.files]; $event.target.value = ''" />
+        <div class="drop" :class="{ dragging }" @dragleave="dragging = false">
+          <p class="hint">Drop files here or choose them below.</p>
+          <input type="file" multiple aria-label="Choose files to upload" :disabled="!!busy" @change="pending.push(...$event.target.files); $event.target.value = ''" />
+        </div>
         <ul v-if="pending.length"><li v-for="(f, i) in pending" :key="i">{{ f.name }} · {{ fmtBytes(f.size) }}</li></ul>
         <button class="primary" :disabled="!pending.length || !!busy" @click="upload">Upload files</button>
+        <button v-if="pending.length && !busy" class="link" @click="pending = []">Clear selection</button>
         <button v-if="busy && !busy.startsWith('Deleting')" class="quiet" @click="controller?.abort()">Cancel</button>
       </section>
       <form class="stack" @submit.prevent="lookup(id)">
@@ -122,6 +153,7 @@ onBeforeUnmount(() => { clearInterval(timer); controller?.abort(); });
           </div>
           <div v-else class="row-actions wrap">
             <template v-if="!file.expired">
+              <button class="link" :disabled="!!busy" :aria-expanded="choosing === file.file_id" @click="choosing = choosing === file.file_id ? '' : file.file_id; destination = ''">Open with…</button>
               <button class="link" @click="copy(file)">{{ copied === file.file_id ? 'ID copied' : 'Copy ID' }}</button>
               <span v-if="linkExpired(file, now)" class="hint">Refresh the link to download.</span>
               <a v-else :href="file.download_url" :download="file.name" referrerpolicy="no-referrer">Download</a>
@@ -129,6 +161,21 @@ onBeforeUnmount(() => { clearInterval(timer); controller?.abort(); });
             </template>
             <button class="link" :disabled="!!busy" @click="file.expired ? remove(file) : deleting = file.file_id">{{ file.expired ? 'Dismiss' : 'Delete' }}</button>
           </div>
+          <form v-if="choosing === file.file_id && !file.expired" class="stack chooser" @submit.prevent="open">
+            <template v-if="tools.length">
+              <label class="block">Tool and model
+                <select class="field" v-model="destination" :disabled="!!busy">
+                  <option value="">Choose a destination…</option>
+                  <option v-for="tool in tools" :key="tool.key" :value="tool.key" :disabled="chatBusy && tool.kind === 'chat'">
+                    {{ tool.label }} · {{ tool.model.id }}{{ tool.model.remote ? ' (cluster)' : '' }}
+                  </option>
+                </select>
+              </label>
+              <p class="hint">Review the input and settings before you run the model.</p>
+              <button class="primary" :disabled="!!busy || !route || (chatBusy && route.kind === 'chat')">Open</button>
+            </template>
+            <p v-else class="hint">No available model accepts this file type.</p>
+          </form>
         </article>
       </div>
     </section>
@@ -142,4 +189,9 @@ article { border-top: 1px solid var(--line); padding-top: 1rem; }
 h3 { margin: 0; }
 code { user-select: all; }
 .row-actions { margin-top: 0.75rem; }
+.chooser { max-width: 38rem; margin-top: .8rem; }
+.chooser button { justify-self: start; }
+.drop { border: 1px dashed var(--line); border-radius: .6rem; padding: .75rem; margin-bottom: .75rem; }
+.drop .hint { margin-top: 0; }
+.dragging { border-color: var(--verdigris-deep); background: var(--surface); }
 </style>

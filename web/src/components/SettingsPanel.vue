@@ -1,7 +1,7 @@
 <script setup>
 // Keep the controls mounted when folded, so resizing, switching the model
 // or returning from the file chooser doesn't throw away the form.
-import { ref, useId } from 'vue';
+import { provide, ref, useId } from 'vue';
 defineProps({
   label: { type: String, default: 'Model and settings' },
   summary: { type: String, default: '' },
@@ -10,6 +10,7 @@ defineProps({
 });
 const panel = useId();
 const expanded = ref(null);
+provide('expandSettings', () => { expanded.value = true; });
 </script>
 
 <template>

@@ -617,7 +617,7 @@ onMounted(async () => {
       </section>
       <section v-if="type" aria-labelledby="control-h">
         <h2 id="control-h">{{ type === 'controlnet' ? 'ControlNet' : 'Flux control' }}</h2>
-        <MediaInput label="Control image" accept="image" v-model="control" />
+        <MediaInput target="control" label="Control image" accept="image" v-model="control" />
         <template v-if="type === 'controlnet'">
           <MediaInput label="Additional control images" accept="image" multiple v-model="extraControls" />
           <label v-if="extraControls.length" class="block">Control scales<input type="text" class="field" v-model.trim="controlScale" placeholder="One number or a comma list" /></label>
@@ -644,7 +644,7 @@ onMounted(async () => {
         <label class="block">Image
           <input class="field" type="file" accept="image/*" :disabled="busy" @change="pick($event, false)" />
         </label>
-        <FileSource v-if="native && !busy" accept="image" label="Reuse input image" @pick="selectImage($event, false)" />
+        <FileSource v-if="native && !busy" accept="image" target="image" label="Reuse input image" @pick="selectImage($event, false)" />
         <MediaInput v-if="extraSources && inputImg" label="Additional images (multi-image models)" accept="image" multiple v-model="references" />
         <img v-if="inputImg" class="thumb" :src="inputImg.url" :alt="`Input image, ${inputImg.width}×${inputImg.height}`" />
         <template v-if="usesMask">

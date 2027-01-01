@@ -65,14 +65,14 @@ defineExpose({ apply });
       </select>
     </label>
     <template v-if="media">
-      <MediaInput label="Soundtrack" accept="audio" v-model="soundtrack" />
+      <MediaInput target="soundtrack" label="Soundtrack" accept="audio" v-model="soundtrack" />
       <template v-if="soundtrack">
         <label class="inline">Audio start (s) <input class="num" type="number" min="0" step="any" v-model="fields.audio_start" /></label>
         <label class="inline">Audio duration (s) <input class="num" type="number" min="0" step="any" v-model="fields.audio_max_duration" /></label>
       </template>
-      <details class="more">
+      <details class="more" :open="!!retake">
         <summary>Retake a section</summary>
-        <MediaInput label="Source video" accept="video" v-model="retake" />
+        <MediaInput target="retake" label="Source video" accept="video" v-model="retake" />
         <template v-if="retake">
           <label class="inline">Start (s) <input class="num" type="number" min="0" step="any" placeholder="0" v-model="fields.retake_start" /></label>
           <label class="inline">End (s) <input class="num" type="number" min="0" step="any" required v-model="fields.retake_end" /></label>

@@ -220,12 +220,14 @@ Open **Tools → Files** on a native server to choose how this tab sends media.
 - **Temporary files** also uploads small media and requests signed results where supported. This includes generated images, speech, audio vectors, separated tracks, segmentation masks and depth maps.
 - **Inline** sends new media with each request. You can still choose an existing file by ID.
 
-Choose one or more files and press **Upload files**. The page reserves each ID with
+Choose or drop one or more files and press **Upload files**. The page reserves each ID with
 `POST /v1/files`, then sends the bytes directly to the signed upload URL with
-`PUT`. Subsequent requests use the file ID. For example, generate a panorama in
-**Create → Image**, open **Tools → Depth → 3D panorama**, then select it under
-**Reuse panorama**. The browser talks to its current server even when another
-cluster member holds the file or runs the model.
+`PUT`. On an uploaded file or a saved result, choose **Open with…**, pick a
+tool and model, then press **Open**. Only compatible inputs are offered.
+For example, open a generated image as a control image, a first video frame
+or a 3D panorama. Review the settings before running the model. The request
+uses the file ID and goes to your current server even when another cluster
+member holds the file or runs the model.
 
 The list and mode last until this tab reloads or the API key changes. Copy an ID
 to reuse it later with **Find by file ID**, including a file created through the

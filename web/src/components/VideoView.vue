@@ -272,8 +272,8 @@ onUnmounted(() => {
       <section :key="model + ':' + pipeline" aria-labelledby="video-set-h">
         <h2 id="video-set-h">{{ avatar ? 'Talking avatar' : 'Settings' }}</h2>
         <template v-if="avatar">
-          <MediaInput v-model="first" accept="image" testid="portrait" :label="joi ? 'Portrait (required)' : 'Portrait (optional)'" />
-          <MediaInput v-model="audio" accept="audio" testid="speech" :label="longcat ? 'Speech (required)' : 'Speech (optional)'" />
+          <MediaInput v-model="first" accept="image" target="portrait" testid="portrait" :label="joi ? 'Portrait (required)' : 'Portrait (optional)'" />
+          <MediaInput v-model="audio" accept="audio" target="speech-track" testid="speech" :label="longcat ? 'Speech (required)' : 'Speech (optional)'" />
         </template>
         <template v-if="longcat">
           <label class="inline">Frames per clip <input v-model="frames" class="num" type="number" min="5" max="93" step="4" /></label>
@@ -295,11 +295,11 @@ onUnmounted(() => {
         <label v-if="!joi" class="inline">Seed <input v-model="seed" class="num" type="number" min="0" :placeholder="longcat ? '42' : 'random'" /></label>
         <template v-if="!avatar">
           <p v-if="pipeline === 'h3'" class="hint">MiniMax-H3 uses 24 fps, rounded up to 17 n + 5 frames, and sizes in multiples of 32. It works best at 5 to 15 seconds.</p>
-          <MediaInput v-if="images && !refsOnly && !refs.length" v-model="first" accept="image" label="First frame" />
+          <MediaInput v-if="images && !refsOnly && !refs.length" v-model="first" accept="image" target="first" label="First frame" />
           <MediaInput v-if="images && magi && !first" v-model="refs" accept="image" label="Reference images" multiple />
           <MediaInput v-if="images && !refsOnly && !magi && !refs.length" v-model="last" accept="image" label="Last frame" />
           <template v-if="pipeline === 'h3' && !first && !last && (!known || refsOnly || caps.includes('video-input'))">
-            <MediaInput v-model="refs" accept="image,audio,video" label="References (Ref2VA)" multiple />
+            <MediaInput v-model="refs" accept="image,audio,video" target="references" label="References (Ref2VA)" multiple />
             <p class="hint">Use a model set up from the release's Ref2VA/ folder and list references in the order the prompt names them.</p>
           </template>
           <VideoOptions :key="model + ':' + pipeline" ref="videoOptions" :pipeline="pipeline" :media="media" />
