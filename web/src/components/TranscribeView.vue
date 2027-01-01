@@ -17,6 +17,8 @@ const classify = computed(() => caps.value?.includes('emotion-recognition'));
 const canTranslate = computed(() => !caps.value?.length || caps.value.includes('translation'));
 // GigaAM ASR exposes its encoder too. It decodes greedily without a prompt.
 const greedy = computed(() => caps.value?.includes('embeddings') && caps.value.includes('speech-to-text'));
+const small = computed(() => caps.value?.includes('text-to-speech') && caps.value.includes('speech-to-text'));
+const target = ref('');
 const selectedTask = ref('transcribe');
 const task = computed(() => classify.value ? 'classify' : canTranslate.value ? selectedTask.value : 'transcribe');
 const language = ref('');
@@ -84,7 +86,7 @@ async function run() {
   clear();
   request.value = new AbortController();
   const { signal } = request.value;
-  const output = classify.value ? 'verbose_json' : format.value;
+  const output = classify.value || small.value ? 'verbose_json' : format.value;
   const t0 = performance.now();
   try {
     const f = new FormData();
@@ -92,13 +94,14 @@ async function run() {
     appendMedia(f, 'file', audio.value.blob, audio.value.name);
     f.append('response_format', output);
     if (!classify.value) {
-      if (language.value.trim() && task.value === 'transcribe') f.append('language', language.value.trim());
+      if (small.value && task.value === 'translate' && target.value.trim()) f.append('target_language', target.value.trim());
+      if (!small.value && language.value.trim() && task.value === 'transcribe') f.append('language', language.value.trim());
       if (!greedy.value) {
         if (prompt.value.trim()) f.append('prompt', prompt.value.trim());
         if (temperature.value) f.append('temperature', String(temperature.value));
-        if (beam.value) f.append('beam_size', String(beam.value));
+        if (!small.value && beam.value) f.append('beam_size', String(beam.value));
       }
-      if (output === 'verbose_json') {
+      if (!small.value && output === 'verbose_json') {
         f.append('timestamp_granularities[]', 'segment');
         if (words.value) f.append('timestamp_granularities[]', 'word');
       }
@@ -161,12 +164,16 @@ onUnmounted(() => {
         <label v-if="canTranslate" class="inline">Task
           <select v-model="selectedTask">
             <option value="transcribe">Write down what is said</option>
-            <option value="translate">Translate it to English</option>
+            <option value="translate">{{ small ? 'Translate speech' : 'Translate it to English' }}</option>
           </select>
         </label>
-        <label v-if="task === 'transcribe'" class="inline">Language <input v-model="language" class="num" type="text" placeholder="auto" spellcheck="false" aria-describedby="lang-hint" /></label>
-        <p v-if="task === 'transcribe'" id="lang-hint" class="hint">{{ greedy ? 'For multilingual v2 use a tag such as ru, en or ru-en.' : 'Use a code such as en, fr or ja.' }} Leave blank for the model’s default.</p>
-        <label class="inline">Output
+        <p v-if="small" class="hint">The model detects the input language. Recordings can be up to five minutes. Results have no timestamps.</p>
+        <label v-if="small && task === 'translate'" class="inline">Target language
+          <input v-model="target" class="field" type="text" placeholder="English" />
+        </label>
+        <label v-if="!small && task === 'transcribe'" class="inline">Language <input v-model="language" class="num" type="text" placeholder="auto" spellcheck="false" aria-describedby="lang-hint" /></label>
+        <p v-if="!small && task === 'transcribe'" id="lang-hint" class="hint">{{ greedy ? 'For multilingual v2 use a tag such as ru, en or ru-en.' : 'Use a code such as en, fr or ja.' }} Leave blank for the model’s default.</p>
+        <label v-if="!small" class="inline">Output
           <select v-model="format">
             <option value="verbose_json">Text with timings</option>
             <option value="text">Plain text</option>
@@ -174,11 +181,11 @@ onUnmounted(() => {
             <option value="vtt">WebVTT subtitles</option>
           </select>
         </label>
-        <label v-if="format === 'verbose_json'" class="inline"><input v-model="words" type="checkbox" /> Word timings</label>
+        <label v-if="!small && format === 'verbose_json'" class="inline"><input v-model="words" type="checkbox" /> Word timings</label>
         <template v-if="!greedy">
           <label class="inline">Temperature <input v-model.number="temperature" class="num" type="number" min="0" max="1" step="0.1" /></label>
-          <label class="inline">Beam size <input v-model.number="beam" class="num" type="number" min="1" max="10" placeholder="1" /></label>
-          <label class="block">Prompt (names, spelling, style)
+          <label v-if="!small" class="inline">Beam size <input v-model.number="beam" class="num" type="number" min="1" max="10" placeholder="1" /></label>
+          <label class="block">{{ small ? 'Instructions' : 'Prompt (names, spelling, style)' }}
             <input v-model="prompt" class="field" type="text" spellcheck="false" />
           </label>
         </template>

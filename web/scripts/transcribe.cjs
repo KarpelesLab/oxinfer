@@ -13,6 +13,7 @@ async function smoke(page, url) {
     tone: ['audio-input', 'embeddings', 'emotion-recognition'],
     legacy: undefined,
   }).map(([id, capabilities]) => ({ id, capabilities, kind: 'transcription', state: 'ready', loaded: true }));
+  models.push({ id: 'multi', kind: 'speech', capabilities: ['speech-to-text', 'text-to-speech', 'translation'], state: 'ready', loaded: true });
   const errors = [];
   const requests = [];
   page.on('pageerror', (e) => errors.push(e.message));
@@ -69,6 +70,19 @@ async function smoke(page, url) {
   assert.deepEqual(requests[2].fields.getAll('timestamp_granularities[]'), ['segment', 'word']);
   assert.equal(requests[2].fields.has('prompt'), false);
   assert.equal(requests[2].fields.has('beam_size'), false);
+  await picker.selectOption('multi');
+  await task.selectOption('translate');
+  await page.getByLabel('Target language').fill('Japanese');
+  await page.getByLabel('Instructions').fill('Keep names unchanged.');
+  assert.equal(await page.getByLabel('Beam size').count(), 0);
+  assert.equal(await page.getByLabel('Word timings').count(), 0);
+  await button('Translate').click();
+  await page.getByText('Hello', { exact: true }).waitFor();
+  assert.equal(requests[3].path, '/v1/audio/translations');
+  assert.equal(requests[3].fields.get('target_language'), 'Japanese');
+  assert.equal(requests[3].fields.get('prompt'), 'Keep names unchanged.');
+  assert.equal(requests[3].fields.has('timestamp_granularities[]'), false);
+  assert.equal(requests[3].fields.has('beam_size'), false);
   await picker.selectOption('legacy');
   await task.selectOption('translate');
   await Promise.all([page.waitForRequest('**/v1/audio/translations'), button('Translate').click()]);

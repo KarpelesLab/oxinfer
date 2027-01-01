@@ -147,7 +147,7 @@ export class HttpChat {
       }
       turn.push(this.userMessage(text, media, s.detail));
       for (let round = 0; !this.stopped; round++) {
-        const messages = [...(s.system ? [{ role: 'system', content: s.system }] : []), ...this.messages, ...turn];
+        const messages = [...(s.system ? [{ role: 'system', content: s.system }] : []), ...(s.options?.caption ? [] : this.messages), ...turn];
         content = '';
         reasoning = '';
         pending = true;
@@ -209,7 +209,13 @@ export class HttpChat {
     } finally {
       this.ctl = null;
       // What was said stays in the conversation, even when stopped.
-      if (turn.length > 1) this.messages.push(...turn);
+      if (s.textHistory) {
+        // The Small encoder accepts one recording in the final user turn. Retain
+        // completed text pairs only. A caption is an independent request.
+        if (!s.options?.caption && text.trim() && turn[1]?.content?.trim()) {
+          this.messages.push({ role: 'user', content: text }, turn[1]);
+        }
+      } else if (turn.length > 1) this.messages.push(...turn);
     }
     const t2 = performance.now();
     const t1 = firstAt || t2;

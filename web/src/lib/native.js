@@ -75,7 +75,8 @@ export function serves(m, want) {
   const decisions = m.systemone === true || (has('decisions') && !has('text'));
   if (want === 'decision') return decisions || has('decisions');
   if (want === 'image' && has('text-to-image')) return true;
-  if (want === 'chat' && kind === 'image' && has('text')) return true;
+  if (want === 'chat' && (kind === 'image' || kind === 'speech') && has('text')) return true;
+  if (want === 'transcription' && kind === 'speech' && has('speech-to-text')) return true;
   if (want === 'language') return kind === 'chat' && !decisions;
   if (want === 'chat' && decisions) return false;
   // GigaAM SSL only produces audio vectors. Older servers and some

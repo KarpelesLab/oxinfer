@@ -227,11 +227,12 @@ const imageChat = computed(() => {
   if (m?.kind !== 'image') return '';
   return m.capabilities?.includes('image-edit') ? 'bagel' : 'janus';
 });
+const audioChat = computed(() => chatModelInfo.value?.kind === 'speech' && chatModelInfo.value?.capabilities?.includes('text'));
 const nativeSystem = ref('');
-watch(imageChat, resetNativeSystem);
+watch([imageChat, audioChat], resetNativeSystem);
 
 function resetNativeSystem() {
-  nativeSystem.value = systemPrompt({ tools: toolsOn.value && !imageChat.value, native: store.status?.platform || 'this computer', modelName: chatModelInfo.value?.id || '' });
+  nativeSystem.value = audioChat.value ? '' : systemPrompt({ tools: toolsOn.value && !imageChat.value, native: store.status?.platform || 'this computer', modelName: chatModelInfo.value?.id || '' });
 }
 
 // The unauthenticated probe can hide capabilities. Check again with the
@@ -335,6 +336,7 @@ onMounted(async () => {
         v-else-if="mode === 'chat'"
         :session="httpSession"
         :image-chat="imageChat"
+        :audio-chat="audioChat"
         :model-name="chatModel"
         :model-source="chatModelInfo?.source"
         :ready="!!chatModelInfo"

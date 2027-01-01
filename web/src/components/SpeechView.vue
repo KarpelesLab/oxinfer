@@ -44,11 +44,18 @@ function voiceLabel(v) {
 const text = ref('Hello! This voice was made on your own computer.');
 const voice = ref('');
 const selected = computed(() => modelsOf('speech').find((m) => m.id === model.value));
-const clone = computed(() => selected.value?.capabilities?.includes('voice-cloning'));
-const transcriptRequired = computed(() => selected.value?.voice_reference_text ?? voices.value?.family !== 'zonos');
+const small = computed(() => selected.value?.capabilities?.includes('text-to-audio') || voices.value?.family === 'zonos3_small');
+const sound = ref(false);
+const instructions = ref('');
+const pauses = ref(true);
+const guidance = [
+  ['reference_cfg', 'Reference guidance'], ['instruction_cfg', 'Instruction guidance'], ['tag_cfg', 'Tag guidance'],
+];
+const clone = computed(() => selected.value?.capabilities?.includes('voice-cloning') && !sound.value);
+const transcriptRequired = computed(() => selected.value?.voice_reference_text ?? (!small.value && voices.value?.family !== 'zonos'));
 const batchAvailable = computed(() => selected.value?.audio_out !== 'lfm3_omni' && voices.value?.family !== 'lfm3_omni');
 const samples = ref([]);
-const multiReference = computed(() => ['drama', 'orpheus'].includes(voices.value?.family));
+const multiReference = computed(() => small.value || ['drama', 'orpheus'].includes(voices.value?.family));
 const references = computed({
   get: () => multiReference.value ? samples.value.map((item) => item.file) : samples.value[0]?.file,
   set(value) {
@@ -57,7 +64,7 @@ const references = computed({
     samples.value = files.map((file) => samples.value.find((s) => s.file === file) || { file, text: '' });
   },
 });
-const namedVoice = computed(() => !clone.value || !samples.value.length || voices.value?.family === 'drama');
+const namedVoice = computed(() => !small.value && (!clone.value || !samples.value.length || voices.value?.family === 'drama'));
 const batch = ref(false);
 const perLine = ref('');
 const sampling = ref({});
@@ -73,6 +80,9 @@ let controller;
 watch(model, () => {
   controller?.abort();
   samples.value = [];
+  sound.value = false;
+  pauses.value = true;
+  instructions.value = '';
   perLine.value = speakerMode.value = '';
   sampling.value = {};
   batch.value = false;
@@ -89,7 +99,14 @@ async function speak() {
   const body = { model: model.value, input: multiple ? inputs : inputs[0], response_format: 'wav' };
   const names = namedVoice.value && multiple && perLine.value.trim() ? inputLines(perLine.value) : [];
   const refs = clone.value ? [...samples.value] : [];
-  let speaker = voice.value.trim() || 'default';
+  let speaker = small.value ? (sound.value ? 'sound' : 'generated voice') : voice.value.trim() || 'default';
+  if (small.value) {
+    if (sound.value) body.generate = true;
+    else {
+      if (instructions.value.trim()) body.instructions = instructions.value.trim();
+      body.pauses = pauses.value;
+    }
+  }
   const files = store.api.files;
   for (const [key, value] of Object.entries(sampling.value)) if (Number.isFinite(value)) body[key] = value;
   if (speakerMode.value && !refs.length) body.speaker_mode = speakerMode.value;
@@ -107,7 +124,7 @@ async function speak() {
     } else if (namedVoice.value && voice.value.trim()) body.voice = voice.value.trim();
     if (refs.length) {
       if (refs.length > 16) throw new Error('Use at most 16 voice references.');
-      if (transcriptRequired.value) {
+      if (transcriptRequired.value || (small.value && refs.some((s) => s.text.trim()))) {
         const texts = refs.map((s) => s.text.trim());
         if (texts.some((t) => !t)) throw new Error('Enter the words spoken in each reference.');
         body.voice_reference_text = texts.length > 1 ? texts : texts[0];
@@ -162,10 +179,22 @@ onUnmounted(() => {
       <ModelPicker v-model="model" kind="speech" title="Text-to-speech model" @manage="emit('manage')" />
       <section aria-labelledby="tts-set-h">
         <h2 id="tts-set-h">Voice and sampling</h2>
+        <template v-if="small">
+          <label class="inline">Generate
+            <select v-model="sound">
+              <option :value="false">Speech</option>
+              <option :value="true">Sound from a description</option>
+            </select>
+          </label>
+          <label v-if="!sound" class="block">Voice instructions
+            <textarea v-model="instructions" class="field" rows="3" placeholder="A warm, relaxed voice with a gentle rhythm"></textarea>
+          </label>
+        </template>
         <template v-if="clone">
           <MediaInput label="Voice reference" accept="audio" :multiple="multiReference" v-model="references" />
-          <p v-if="multiReference" class="hint">Add up to 16 clips with one transcript per clip.</p>
-          <template v-if="transcriptRequired">
+          <p v-if="small" class="hint">Use up to 16 clips, one per speaker. Each needs at least one second. Keep the total under four minutes. Transcripts are optional.</p>
+          <p v-else-if="multiReference" class="hint">Add up to 16 clips with one transcript per clip.</p>
+          <template v-if="transcriptRequired || small">
             <label v-for="(sample, i) in samples" :key="i" class="block">
               {{ samples.length > 1 ? `Reference transcript ${i + 1} · ${sample.file.name}` : 'Reference transcript' }}
               <textarea class="field" rows="2" v-model="sample.text" placeholder="Exact words in the clip"></textarea>
@@ -187,15 +216,22 @@ onUnmounted(() => {
             <textarea class="field" v-model="perLine" rows="3" placeholder="One voice ID per line, or use the same voice throughout"></textarea>
           </label>
         </template>
-        <p v-if="voicesLoading" class="hint" role="status">Loading the model to list its voices…</p>
-        <p v-else-if="voices" class="hint">{{ voices.data.length }} voice{{ voices.data.length === 1 ? '' : 's' }}<template v-if="voices.note">: {{ voices.note }}</template>.</p>
+        <p v-if="voicesLoading && !small" class="hint" role="status">Loading the model to list its voices…</p>
+        <p v-else-if="voices && !small" class="hint">{{ voices.data.length }} voice{{ voices.data.length === 1 ? '' : 's' }}<template v-if="voices.note">: {{ voices.note }}</template>.</p>
         <p v-if="voicesError" class="error" role="alert">Voices: {{ voicesError }}</p>
         <label class="inline">Temperature <input v-model="sampling.temperature" class="num" type="number" min="0" max="2" step="0.1" placeholder="default" /></label>
         <label class="inline">Top-p <input v-model="sampling.top_p" class="num" type="number" min="0.05" max="1" step="0.05" placeholder="default" /></label>
-        <label v-if="['zonos', 'drama', 'arktts'].includes(voices?.family)" class="inline">Top-k <input v-model="sampling.top_k" class="num" type="number" min="1" placeholder="default" /></label>
-        <label v-if="batchAvailable" class="inline">Max tokens <input v-model="sampling.max_tokens" class="num" type="number" min="1" placeholder="default" /></label>
-        <label v-if="!['drama', 'arktts'].includes(voices?.family)" class="inline">Repetition penalty <input v-model="sampling.repetition_penalty" class="num" type="number" min="1" max="2" step="0.05" placeholder="default" /></label>
+        <label v-if="small || ['zonos', 'drama', 'arktts'].includes(voices?.family)" class="inline">Top-k <input v-model="sampling.top_k" class="num" type="number" min="1" placeholder="default" /></label>
+        <label v-if="batchAvailable" class="inline">{{ small ? 'Max frames (15/s)' : 'Max tokens' }} <input v-model="sampling.max_tokens" class="num" type="number" min="1" placeholder="default" /></label>
+        <label v-if="!['drama', 'arktts'].includes(voices?.family)" class="inline">Repetition penalty <input v-model="sampling.repetition_penalty" class="num" type="number" min="1" :max="small ? 5 : 2" step="0.05" placeholder="default" /></label>
         <label class="inline">Seed <input v-model="sampling.seed" class="num" type="number" min="0" placeholder="random" /></label>
+      </section>
+      <section v-if="small && !sound">
+        <h2>Speech guidance</h2>
+        <label class="inline"><input v-model="pauses" type="checkbox" /> Include pauses</label>
+        <label class="inline" v-for="[key, label] in guidance" :key="key">{{ label }}
+          <input v-model="sampling[key]" class="num" type="number" min="1" max="5" step="0.1" placeholder="default" />
+        </label>
       </section>
       <section v-if="voices?.family === 'zonos'">
         <h2>ZONOS3 speaker</h2>
@@ -214,11 +250,11 @@ onUnmounted(() => {
 
     <section class="pane" aria-label="Text to speech">
       <div class="stack">
-        <h2>Text</h2>
+        <h2>{{ sound ? 'Describe the sound' : 'Text' }}</h2>
         <label v-if="batchAvailable" class="inline"><input type="checkbox" v-model="batch" /> Generate one clip per line (up to 64)</label>
-        <textarea v-model="text" class="field big" rows="5" aria-label="Text to say" @keydown="onKey"></textarea>
+        <textarea v-model="text" class="field big" rows="5" :aria-label="sound ? 'Sound description' : 'Text to say'" @keydown="onKey"></textarea>
         <div>
-          <button type="button" class="primary" :disabled="!model || !text.trim() || working" @click="speak">{{ working ? 'Speaking…' : 'Speak' }}</button>
+          <button type="button" class="primary" :disabled="!model || !text.trim() || working" @click="speak">{{ sound ? (working ? 'Generating…' : 'Generate sound') : (working ? 'Speaking…' : 'Speak') }}</button>
           <button v-if="working" type="button" class="quiet" @click="controller?.abort()">Cancel</button>
           <span v-else class="hint key-hint">Ctrl+Enter</span>
         </div>

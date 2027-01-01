@@ -14,6 +14,7 @@ const models = [
   model('editor', 'image', ['text-to-image', 'image-edit']),
   model('sd', 'image', ['text-to-image', 'image-to-image', 'inpainting', 'size-conditioning'], { lora_ids: ['ink'] }),
   model('clone', 'speech', ['voice-cloning'], { voice_reference_text: true }),
+  model('small', 'speech', ['text', 'text-to-speech', 'text-to-audio', 'audio-input', 'speech-to-text', 'voice-cloning', 'translation'], { voice_reference_text: false }),
   model('haru', 'speech', ['speech-to-speech'], { audio_out: 'haru' }),
   model('sky', 'computer-use', ['image-input', 'computer-use'], { source: 'Accio-Lab/SkyCUA-27B', runtime: 'skycua' }),
   model('depth', 'depth'), model('segment', 'segmentation'),
@@ -81,6 +82,7 @@ async function smoke(page, url) {
       }
       return send(file(id));
     }
+    if (pathname === '/v1/audio/voices' && searchParams.get('model') === 'small') return send({ family: 'zonos3_small', data: [] });
     if (pathname === '/v1/audio/voices') return send({ family: 'drama', data: [{ id: '0', name: 'Speaker' }] });
     if (pathname === '/v1/videos' && req.method() === 'GET') return send({ data: [] });
     if (pathname.endsWith('/events')) return route.fulfill(sse([]));
@@ -96,7 +98,9 @@ async function smoke(page, url) {
       case '/v1/chat/completions':
         if (body.audio) return send({ choices: [{ message: { audio: { ...file('reply', 'audio/wav'), transcript: 'Welcome!' } } }] });
         return route.fulfill(sse([{ choices: [{ delta: { content: 'Answer.' }, finish_reason: 'stop' }] }]));
-      case '/v1/audio/speech': return send({ data: [1, 0].map((i) => ({ ...file('clip' + (i + 1), 'audio/wav'), index: i })) });
+      case '/v1/audio/speech':
+        if (!Array.isArray(body.input)) return send(file('clip1', 'audio/wav'));
+        return send({ data: [1, 0].map((i) => ({ ...file('clip' + (i + 1), 'audio/wav'), index: i })) });
       case '/v1/cua/act':
         if (body.task === 'Error') return send({ status: 'error', failure_kind: 'timeout' });
         return send({
@@ -185,6 +189,30 @@ async function smoke(page, url) {
   assert.equal(bagel.tools, undefined);
   assert.equal(bagel.reasoning_effort, 'medium');
   assert.equal(bagel.model, 'bagel');
+  await select('Chat model', 'small');
+  assert.equal(await label('Let the model think first').count(), 0);
+  await label('Message').fill('What do you hear?');
+  await select('Attach temporary file', 'file-2');
+  await button('Send').click();
+  await button('Stop').waitFor({ state: 'hidden' });
+  const question = requests['/v1/chat/completions'];
+  assert.equal(question.model, 'small');
+  assert.equal(question.tools, undefined);
+  assert.equal(question.reasoning_effort, undefined);
+  assert.deepEqual(question.messages.at(-1).content[0], { type: 'input_audio', file_id: 'file-2' });
+  await label('Message').fill('Another question.');
+  await button('Send').click();
+  await button('Stop').waitFor({ state: 'hidden' });
+  const followup = requests['/v1/chat/completions'].messages;
+  assert.equal(followup.filter((m) => m.role === 'user').length, 2);
+  assert.equal(followup.at(-3).content, 'What do you hear?');
+  await label('Caption a recording').check();
+  await select('Attach temporary file', 'file-2');
+  await button('Send').click();
+  await button('Stop').waitFor({ state: 'hidden' });
+  const caption = requests['/v1/chat/completions'];
+  assert.equal(caption.caption, true);
+  assert.equal(caption.messages.length, 1);
   await select('Chat model', 'judge');
   await page.getByLabel('Reply format').selectOption('json_schema');
   await label('Message').fill('Classify.');
@@ -295,6 +323,20 @@ async function smoke(page, url) {
   await Promise.all([page.waitForResponse('**/v1/audio/speech'), button('Speak').click()]);
   assert.deepEqual(requests['/v1/audio/speech'].voice_reference, ['file-2', 'file-clip1']);
   assert.deepEqual(requests['/v1/audio/speech'].voice_reference_text, ['Hello.', 'First.']);
+  await select('Text-to-speech model', 'small');
+  await label('Voice instructions').fill('Speak softly.');
+  await select('Reuse voice reference', 'file-2');
+  await label('Text to say').fill('A quiet voice.');
+  await Promise.all([page.waitForResponse('**/v1/audio/speech'), button('Speak').click()]);
+  assert.equal(requests['/v1/audio/speech'].instructions, 'Speak softly.');
+  assert.equal(requests['/v1/audio/speech'].voice_reference, 'file-2');
+  assert.equal(requests['/v1/audio/speech'].voice_reference_text, undefined);
+  await page.getByRole('combobox', { name: 'Generate', exact: true }).selectOption({ label: 'Sound from a description' });
+  await label('Sound description').fill('A doorbell chimes twice.');
+  await Promise.all([page.waitForResponse('**/v1/audio/speech'), button('Generate sound').click()]);
+  assert.equal(requests['/v1/audio/speech'].generate, true);
+  assert.equal(requests['/v1/audio/speech'].voice_reference, undefined);
+  assert.equal(requests['/v1/audio/speech'].instructions, undefined);
   await go('Audio', 'Voice chat');
   await select('Reuse recording', 'file-clip1');
   await select('Reuse voice reference', 'file-2');
