@@ -119,7 +119,17 @@ export class HttpChat {
     return { role: 'user', content: parts, ...(detail ? { pan_and_scan: true } : {}) };
   }
 
+  // A turn can expand into several tool calls, or be a stand-alone caption
+  // that doesn't contribute to history. Track the HTTP boundary separately
+  // from the visible transcript. Editing only replaces history on success.
+  checkpoint() {
+    return this.messages.length;
+  }
+
   async send(text, s, hooks) {
+    const start = s.from ?? this.messages.length;
+    if (!Number.isInteger(start) || start < 0 || start > this.messages.length) throw new Error('That turn is no longer available.');
+    const previous = this.messages.slice(0, start);
     this.stopped = false;
     const turn = [];
     const tools = s.tools ? TOOL_SPECS.map((t) => ({ type: 'function', function: t })) : undefined;
@@ -147,7 +157,7 @@ export class HttpChat {
       }
       turn.push(this.userMessage(text, media, s.detail));
       for (let round = 0; !this.stopped; round++) {
-        const messages = [...(s.system ? [{ role: 'system', content: s.system }] : []), ...(s.options?.caption ? [] : this.messages), ...turn];
+        const messages = [...(s.system ? [{ role: 'system', content: s.system }] : []), ...(s.options?.caption ? [] : previous), ...turn];
         content = '';
         reasoning = '';
         pending = true;
@@ -208,19 +218,25 @@ export class HttpChat {
       if (pending) turn.push(reply());
     } finally {
       this.ctl = null;
-      // What was said stays in the conversation, even when stopped.
+    }
+    // A failed request must not mutate the original conversation.
+    if (turn.length > 1) {
+      this.messages = previous;
       if (s.textHistory) {
         // The Small encoder accepts one recording in the final user turn. Retain
         // completed text pairs only. A caption is an independent request.
         if (!s.options?.caption && text.trim() && turn[1]?.content?.trim()) {
           this.messages.push({ role: 'user', content: text }, turn[1]);
         }
-      } else if (turn.length > 1) this.messages.push(...turn);
+      } else this.messages.push(...turn);
     }
     const t2 = performance.now();
     const t1 = firstAt || t2;
     return {
       promptTokens,
+      firstTokenMs: firstAt ? firstAt - t0 : null,
+      elapsedMs: t2 - t0,
+      committed: turn.length > 1,
       prefill: promptTokens / Math.max(1e-3, (t1 - t0) / 1e3),
       tokens: usageTokens || tokens,
       decode: (usageTokens || tokens) / Math.max(1e-3, (t2 - t1) / 1e3),

@@ -8,6 +8,7 @@ import { mediaUrl, releaseUrl } from '../lib/files.js';
 // follow (slot "after").
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import Reply from './Reply.vue';
+import CopyText from './CopyText.vue';
 import { runTool } from '../lib/tools.js';
 
 const props = defineProps({
@@ -35,6 +36,22 @@ const emit = defineEmits(['busy', 'error', 'reset-system', 'tools']);
 
 const messages = ref([]); // { role: 'user' | 'model' | 'tool', text, thinking, media, name, args, result, running }
 const draft = ref(props.initialDraft);
+const edit = ref(null);
+const lastUser = computed(() => messages.value.findLastIndex(m => m.role === 'user'));
+const follow = ref(true);
+let replacing = null;
+function editTurn(index) {
+  edit.value = { index, text: messages.value[index].text };
+  nextTick(() => transcript.value?.querySelector('.edit-turn textarea')?.focus());
+}
+function followScroll() {
+  const el = transcript.value;
+  if (el?.clientHeight) follow.value = el.scrollHeight - el.clientHeight - el.scrollTop < 80;
+}
+function jumpToEnd() {
+  follow.value = true;
+  scrollDown();
+}
 const temperature = ref(props.initialTemperature);
 const topP = ref(0.95);
 const noRepeatNgram = ref(0);
@@ -107,7 +124,7 @@ function toolLabel(m) {
 async function scrollDown() {
   await nextTick();
   const el = transcript.value;
-  if (el) el.scrollTop = el.scrollHeight;
+  if (el && follow.value) el.scrollTop = el.scrollHeight;
 }
 
 function friendly(e) {
@@ -119,22 +136,22 @@ function friendly(e) {
   return m;
 }
 
-function nativeOptions() {
+function nativeOptions(media, captioning) {
   if (!Number.isInteger(maxTokens.value) || maxTokens.value < 1 || maxTokens.value > replyLimit.value) {
     throw new Error(context.value ? `Leave room for the input within ${context.value} tokens.` : 'Choose a reply length between 1 and 32768 tokens.');
   }
-  const invalid = attachments.value.find(a => !mediaKinds.value.includes(a.kind));
+  const invalid = media.find(a => !mediaKinds.value.includes(a.kind));
   if (invalid) throw new Error(`Remove ${invalid.name} or choose a model that takes ${invalid.kind}.`);
   const options = { reasoning_effort: thinkingOn.value ? (effort.value === 'budget' ? budget.value : effort.value) : 'none' };
   if (canThink.value && history.value) options.drop_thinking = history.value === 'drop';
   for (const [key, value] of Object.entries(sampling.value)) if (Number.isFinite(value)) options[key] = value;
   if (stops.value) options.stop = stops.value.split('\n').filter(Boolean);
   if (props.audioChat) {
-    if (attachments.value.length > 1 || attachments.value.some((item) => item.kind !== 'audio')) throw new Error('Attach at most one recording to the question.');
-    return { top_k: options.top_k, seed: options.seed, stop: options.stop, reasoning_effort: undefined, caption: caption.value || undefined };
+    if (media.length > 1 || media.some((item) => item.kind !== 'audio')) throw new Error('Attach at most one recording to the question.');
+    return { top_k: options.top_k, seed: options.seed, stop: options.stop, reasoning_effort: undefined, caption: captioning || undefined };
   }
   if (props.imageChat) {
-    if (attachments.value.some((item) => item.kind !== 'image')) throw new Error('This model accepts images and text.');
+    if (media.some((item) => item.kind !== 'image')) throw new Error('This model accepts images and text.');
     return { top_k: options.top_k, seed: options.seed, stop: options.stop, reasoning_effort: props.imageChat === 'bagel' && think.value ? 'medium' : 'none' };
   }
   if (format.value === 'json_object') options.response_format = { type: 'json_object' };
@@ -148,25 +165,39 @@ function nativeOptions() {
 }
 
 async function send() {
-  const text = draft.value.trim();
-  if (!canSend.value || !props.session) return;
+  if (!canSend.value || edit.value) return;
+  await submit(draft.value.trim());
+}
+
+async function submit(text, index = null) {
+  const session = props.session;
+  const original = index == null ? null : messages.value[index];
+  if (!session || generating.value || !props.ready || (original && original.role !== 'user')) return;
+  const media = original?.media ?? attachments.value;
+  if (!text && !media.length) return;
+  const captioning = original?.caption ?? caption.value;
+  const useDetail = original?.detail ?? (canCrop.value && detail.value && media.some(m => m.kind === 'image'));
+  const from = original?.from ?? session.checkpoint?.();
   let options;
   try {
-    if (props.native) options = nativeOptions();
+    if (props.native) options = nativeOptions(media, captioning);
   } catch (e) {
     error.value = e.message;
     return;
   }
-  const session = props.session;
   const current = () => !disposed && props.session === session;
-  draft.value = '';
-  const media = attachments.value;
-  const useDetail = canCrop.value && detail.value && media.some((m) => m.kind === 'image');
-  attachments.value = [];
+  if (original) {
+    replacing = messages.value.splice(index);
+    edit.value = null;
+  } else {
+    draft.value = '';
+    attachments.value = [];
+  }
+  follow.value = true;
   error.value = '';
   stage.value = '';
   generating.value = true;
-  messages.value.push({ role: 'user', text, media });
+  messages.value.push({ role: 'user', text, media, from, caption: captioning, detail: useDetail });
   messages.value.push({ role: 'model', text: '', thinking: '' });
   let reply = messages.value[messages.value.length - 1];
   await scrollDown();
@@ -176,7 +207,7 @@ async function send() {
     const st = await session.send(
       text,
       {
-        options, images: media, detail: useDetail, system: options?.caption ? '' : systemText.value.trim(),
+        options, from, images: media, detail: useDetail, system: options?.caption ? '' : systemText.value.trim(),
         think: thinkingOn.value, maxTokens: maxTokens.value, temperature: temperature.value, topP: topP.value,
         textHistory: props.audioChat, noRepeatNgram: restrictedChat.value ? 0 : noRepeatNgram.value,
         tools: props.toolsAvailable && !restrictedChat.value && useTools.value,
@@ -214,19 +245,33 @@ async function send() {
       },
     );
     if (!current()) return;
-    stats.value = st;
+    if (original && !st.committed) restoreOriginal(index);
+    else {
+      stats.value = st;
+      reply.stats = st;
+      if (replacing) {
+        releaseMedia(replacing.slice(1));
+        replacing = null;
+      }
+    }
     props.log(`[prefill ${st.promptTokens} tok at ${st.prefill.toFixed(1)} tok/s | decode ${st.tokens} tok at ${st.decode.toFixed(1)} tok/s]`);
     if (props.auto) props.log(`[output] ${reply.text.replace(/\n/g, '\\n')}`);
   } catch (e) {
     if (!current()) return;
     error.value = friendly(e);
     props.log(`[error] ${e.message || e}`);
-    if (!reply.text && !reply.thinking) messages.value.splice(messages.value.indexOf(reply), 1);
+    if (original) restoreOriginal(index);
+    else if (!reply.text && !reply.thinking && messages.value.includes(reply)) messages.value.splice(messages.value.indexOf(reply), 1);
     emit('error', e);
   }
   stage.value = '';
   generating.value = false;
   scrollDown();
+}
+
+function restoreOriginal(index) {
+  messages.value = [...messages.value.slice(0, index), ...replacing];
+  replacing = null;
 }
 
 function stop() {
@@ -258,8 +303,15 @@ function readUrl(file) {
   });
 }
 
+function releaseMedia(list) {
+  for (const m of list) m.media?.forEach(a => releaseUrl(a.url));
+}
+
 function releaseMessages() {
-  for (const m of messages.value) m.media?.forEach((a) => releaseUrl(a.url));
+  releaseMedia(messages.value);
+  if (replacing) releaseMedia(replacing.slice(1));
+  replacing = null;
+  edit.value = null;
 }
 
 function removeAttachment(index) {
@@ -384,7 +436,7 @@ defineExpose({ newConversation, send, draft, messages, useTools });
     </SettingsPanel>
 
     <section class="chat" aria-label="Conversation">
-      <div ref="transcript" class="transcript" aria-live="polite">
+      <div ref="transcript" class="transcript" @scroll.passive="followScroll" aria-live="polite">
         <p v-if="!messages.length" class="empty">
           {{ ready ? 'Ask it something.' : native ? 'Load a chat model, then ask it something.' : 'Load a model, then ask it something.' }}
         </p>
@@ -395,7 +447,14 @@ defineExpose({ newConversation, send, draft, messages, useTools });
             <pre v-if="m.result" class="result">{{ m.result }}</pre>
           </details>
           <article v-else :class="['msg', m.role]">
-            <h3 class="who">{{ m.role === 'user' ? 'You' : modelName }}</h3>
+            <div class="turn-header">
+              <h3 class="who">{{ m.role === 'user' ? 'You' : modelName }}</h3>
+              <template v-if="m.role === 'user' && native && !generating && !edit">
+                <button v-if="!m.caption" type="button" class="link" @click="editTurn(i)">Edit</button>
+                <button v-if="i === lastUser" type="button" class="link" @click="submit(m.text, i)">Retry</button>
+              </template>
+              <CopyText v-if="m.text" :text="m.text" :label="m.role === 'user' ? 'Copy message' : 'Copy reply'" />
+            </div>
             <template v-if="m.role === 'user'">
               <div v-if="m.media?.length" class="media">
                 <template v-for="(a, j) in m.media" :key="j">
@@ -404,7 +463,15 @@ defineExpose({ newConversation, send, draft, messages, useTools });
                   <video v-else :src="a.url" controls muted></video>
                 </template>
               </div>
-              <p v-if="m.text" class="said">{{ m.text }}</p>
+              <form v-if="edit?.index === i" class="edit-turn" @submit.prevent="submit(edit.text.trim(), i)">
+                <textarea v-model="edit.text" class="field" rows="4" aria-label="Edit message" @keydown.esc.prevent="edit = null"></textarea>
+                <p class="hint">Sending this edit replaces the reply and any later turns.</p>
+                <div class="actions">
+                  <button class="primary" type="submit" :disabled="!edit.text.trim() && !m.media?.length">Send edit</button>
+                  <button class="quiet" type="button" @click="edit = null">Cancel edit</button>
+                </div>
+              </form>
+              <p v-else-if="m.text" class="said">{{ m.text }}</p>
             </template>
             <template v-else>
               <details v-if="m.thinking" class="thought" :open="!m.text">
@@ -412,8 +479,14 @@ defineExpose({ newConversation, send, draft, messages, useTools });
                 <p>{{ m.thinking }}</p>
               </details>
               <Reply v-if="m.text" :text="m.text" />
-              <p v-else-if="!m.thinking" class="thinking">
+              <p v-else-if="!m.thinking && !m.stats" class="thinking">
                 {{ i === messages.length - 1 && stage ? stage : i > 0 && messages[i - 1].role === 'tool' ? 'Reading the result…' : 'Reading your message…' }}
+              </p>
+              <p v-if="m.stats" class="metrics">
+                <span v-if="m.stats.stopped">Stopped</span>
+                <span v-if="m.stats.firstTokenMs != null">First token {{ (m.stats.firstTokenMs / 1000).toFixed(2) }} s</span>
+                <span v-if="m.stats.tokens">{{ m.stats.tokens }} tokens · {{ m.stats.decode.toFixed(1) }} tok/s</span>
+                <span v-if="m.stats.elapsedMs != null">{{ (m.stats.elapsedMs / 1000).toFixed(2) }} s total</span>
               </p>
             </template>
           </article>
@@ -422,6 +495,7 @@ defineExpose({ newConversation, send, draft, messages, useTools });
       </div>
 
       <form class="composer" @submit.prevent="send">
+        <button v-if="!follow && messages.length" type="button" class="jump quiet" @click="jumpToEnd">↓ Latest</button>
         <div v-if="attachments.length" class="attached" aria-label="Attachments">
           <span v-for="(a, i) in attachments" :key="i" class="chip">
             {{ a.kind }}: {{ a.name }}
@@ -441,7 +515,7 @@ defineExpose({ newConversation, send, draft, messages, useTools });
         ></textarea>
         <div class="actions">
           <button v-if="generating" type="button" class="primary" @click="stop">Stop</button>
-          <button v-else type="submit" class="primary" :disabled="!canSend">Send</button>
+          <button v-else type="submit" class="primary" :disabled="!canSend || !!edit">Send</button>
           <button type="button" class="quiet" :disabled="generating || !messages.length" @click="newConversation">New conversation</button>
           <template v-if="native && session?.supports?.images && mediaKinds.length">
             <input ref="fileInput" class="sr-only" type="file" :accept="accepts" :multiple="!audioChat" tabindex="-1" aria-hidden="true" @change="attach" />
@@ -455,6 +529,13 @@ defineExpose({ newConversation, send, draft, messages, useTools });
 </template>
 
 <style scoped>
+.turn-header, .metrics { display: flex; flex-wrap: wrap; align-items: baseline; gap: .2rem .8rem; }
+.turn-header { margin-bottom: .35rem; font-size: .82rem; }
+.turn-header .who { margin-right: auto; overflow-wrap: anywhere; }
+.metrics { margin: .6rem 0 0; color: var(--muted); font-size: .82rem; font-variant-numeric: tabular-nums; }
+.composer { position: relative; }
+.jump { position: absolute; left: 50%; transform: translateX(-50%); bottom: calc(100% + .5rem); border-radius: 2rem; background: var(--surface); }
+
 .media {
   display: flex;
   flex-wrap: wrap;

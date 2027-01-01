@@ -136,6 +136,17 @@ with its progress, an error), *Load now* / *Unload*, and the downloaded models o
 loaded yet (with a precision for chat checkpoints). A kind is told from the files as the server
 does (`kind` option to override it).
 
+**Working across tools**. Chat stays active while you visit another page in the
+native app. A dot beside Chat shows a reply in progress. The current transcript
+and draft stay in memory in this tab. Changing the chat model starts a separate
+conversation. Reloading the page or signing in again clears the tab's conversation.
+Use **Retry** to rerun the latest prompt or **Edit** to resend an earlier message
+with its original media. A successful edit replaces subsequent turns. An unsent
+draft stays in the composer. Each reply shows the time to the first token and
+total elapsed time as seen by the browser, including network and upload time.
+On narrow screens, tap the model name to see settings, or **Hardware and models**
+to check disk space, accelerators and loaded models.
+
 **Finding a model**. The catalog starts with all families, including entries that
 require the CLI or a separate local service. **Fits this computer** limits the list
 to versions that the server expects to fit in memory and on disk. Open **Filters**

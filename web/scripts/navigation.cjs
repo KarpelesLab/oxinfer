@@ -11,6 +11,7 @@ async function smoke(page, url) {
   let release;
   let chat;
   let gate;
+  let failReply = false;
   const cluster = new Promise((resolve) => { release = resolve; });
   await page.route(/\/(api|v1)\//, async (route) => {
     const pathname = new URL(route.request().url()).pathname;
@@ -35,6 +36,7 @@ async function smoke(page, url) {
     if (pathname === '/v1/chat/completions') {
       chat = route.request().postDataJSON();
       await gate;
+      if (failReply) return route.fulfill({ status: 503, json: { error: { message: 'No worker' } } });
       const body = 'data: {"choices":[{"delta":{"content":"A short reply."}}]}\n\ndata: [DONE]\n\n';
       return route.fulfill({ contentType: 'text/event-stream', body });
     }
@@ -117,6 +119,29 @@ async function smoke(page, url) {
   await send.click();
   await stop.waitFor({ state: 'hidden' });
   assert.deepEqual(chat.messages.filter(m => m.role === 'assistant').map(m => m.content), ['A short reply.', 'A short reply.']);
+  const retry = page.getByRole('button', { name: 'Retry', exact: true });
+  await message.fill('unsent');
+  await retry.click();
+  await stop.waitFor({ state: 'hidden' });
+  assert.equal(await message.inputValue(), 'unsent');
+  assert.equal(await page.locator('.reply').count(), 3);
+  assert.equal(chat.messages.filter(m => m.role === 'user').length, 3);
+  await page.getByRole('button', { name: 'Edit', exact: true }).first().click();
+  await page.getByLabel('Edit message').fill('describe the picture');
+  await page.getByRole('button', { name: 'Send edit' }).click();
+  await stop.waitFor({ state: 'hidden' });
+  assert.equal(await page.locator('.reply').count(), 1);
+  assert.equal(chat.messages.filter(m => m.role === 'user').length, 1);
+  assert.equal(chat.messages.at(-1).pan_and_scan, true);
+  assert.equal(chat.messages.at(-1).content[1].text, 'describe the picture');
+  failReply = true;
+  await retry.click();
+  await page.getByText('No worker', { exact: true }).waitFor();
+  assert.equal(await page.locator('.reply').count(), 1);
+  failReply = false;
+  await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: text => { window.copied = text; } } }));
+  await page.getByRole('button', { name: 'Copy reply' }).click();
+  assert.equal(await page.evaluate(() => window.copied), 'A short reply.');
   await chatModel.selectOption('words');
   assert.equal(await page.locator('.reply').count(), 0);
   assert.equal(await page.getByLabel('Let the model use tools').count(), 0);
