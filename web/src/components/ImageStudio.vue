@@ -7,7 +7,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { Oxinfer, WebGpuHost, hasJspi } from '../lib/oxinfer.js';
 import { cachedBytes, loadDiffusersFromFolder, loadDiffusersFromUrl, loadLoras, sourceBase, splitLoras } from '../lib/loader.js';
-import { HttpImage, WasmImage, imageFeatures, imageSize, validImageSeed } from '../lib/image.js';
+import { HttpImage, WasmImage, imageFeatures, imageSize, validImageSeed, wasmImageOptions } from '../lib/image.js';
 import { store, modelsOf } from '../lib/native.js';
 import ImageOptions from './ImageOptions.vue';
 import FileSource from './FileSource.vue';
@@ -73,7 +73,8 @@ const prompt = ref(params.get('prompt') || 'a red fox in a snowy forest, golden 
 const negative = ref('');
 const steps = ref(4);
 const guidance = ref(1);
-const ancestral = ref(true);
+const sampler = ref('euler_a');
+const promptSyntax = ref('plain');
 const size = ref(512);
 const seed = ref(params.get('seed') ?? '42');
 const randomSeed = ref(params.get('seed') === null);
@@ -225,11 +226,12 @@ async function load() {
   Object.assign(progress, { file: '', index: 0, count: 0, got: 0, size: 0, phase: '' });
   try {
     if (gpuHost) gpuHost.device.destroy();
+    const preset = PRESETS[source.value];
+    const settings = wasmImageOptions(params, preset?.ancestral);
     // Ask for an adapter directly: the page's own probe may still be running.
     gpuHost = useGpu.value && hasJspi ? await WebGpuHost.create(props.log) : null;
     engine = await Oxinfer.create(WASM_URL, { gpu: gpuHost, log: props.log });
     const onProgress = (p) => Object.assign(progress, p);
-    const preset = PRESETS[source.value];
     if (source.value === 'folder') {
       modelName.value = folderFiles.value[0]?.webkitRelativePath?.split('/')[0] || 'Local model';
       await loadDiffusersFromFolder(engine, folderFiles.value, onProgress);
@@ -250,10 +252,17 @@ async function load() {
     const d = preset || engine.sdDefaults();
     steps.value = Number(params.get('steps') || d.steps);
     guidance.value = Number(params.get('guidance') ?? d.guidance);
-    ancestral.value = params.has('sampler') ? params.get('sampler') !== 'euler' : (preset?.ancestral ?? true);
+    sampler.value = settings.sampler;
+    promptSyntax.value = settings.promptSyntax;
     const info = engine.sdDefaults();
     size.value = info.size;
     editKind.value = info.edit;
+    if (settings.imageGuidance != null && info.edit !== 'instruct') throw new Error('Image guidance requires an InstructPix2Pix model.');
+    imageGuidance.value = settings.imageGuidance ?? 1.5;
+    if (info.edit === 'instruct') {
+      maskImg.value = null;
+      if (params.get('mask')) throw new Error('InstructPix2Pix takes an image and an instruction. Remove the mask to continue.');
+    }
     strength.value = info.turbo ? 0.5 : 0.8;
     if (params.get('image')) inputImg.value = await decodeImage(await (await fetch(params.get('image'))).blob());
     if (params.get('mask')) maskImg.value = await decodeImage(await (await fetch(params.get('mask'))).blob());
@@ -359,7 +368,9 @@ const editing = computed(() => features.value.edit && !!inputImg.value);
 const needsImage = computed(() => features.value.requiresImage || !!maskImg.value || (editKind.value !== 'img2img' && editKind.value !== 'any'));
 const usesStrength = computed(() => editKind.value !== 'instruct' && features.value.strength);
 const usesMask = computed(() => editKind.value !== 'instruct' && features.value.mask);
-const ready = computed(() => session.value && phase.value === 'ready' && (!needsPrompt.value || promptText.value.trim())
+const usesImageGuidance = computed(() => !props.native && editKind.value === 'instruct' && guidance.value > 1);
+const validImageGuidance = computed(() => !usesImageGuidance.value || (Number.isFinite(imageGuidance.value) && imageGuidance.value >= 0));
+const ready = computed(() => session.value && phase.value === 'ready' && validImageGuidance.value && (!needsPrompt.value || promptText.value.trim())
   && (!type.value || control.value) && validLayers.value && validSeed.value && validLoras.value && (!needsImage.value || inputImg.value) && (!inpaint.value || maskImg.value));
 // Image-to-image runs the last steps * strength steps of the schedule: at least one.
 const runSteps = computed(() =>
@@ -420,11 +431,14 @@ async function generate() {
         width: world.value ? 2 * height : custom ? customWidth.value : height,
         height,
         trueCfg: world.value ? trueCfg.value : null,
-        ancestral: ancestral.value,
         image: editing.value ? inputImg.value : null,
         mask: usesMask.value ? maskImg.value : null,
         strength: world.value ? 1 : usesStrength.value && !references.value.length ? strength.value : null,
-        imageGuidance: imageGuidance.value,
+        ...(!props.native && {
+          sampler: sampler.value,
+          promptSyntax: promptSyntax.value,
+          imageGuidance: usesImageGuidance.value ? imageGuidance.value : undefined,
+        }),
       },
       (i, n) => {
         nativeStage.value = null;
@@ -637,9 +651,12 @@ onMounted(async () => {
           <label class="inline">Strength <input v-model.number="strength" class="num" type="number" min="0.05" max="1" step="0.05" /></label>
           <p class="hint">How much of the picture is redrawn: low keeps it, 1 starts from noise.</p>
         </template>
-        <template v-else-if="editKind === 'instruct'">
-          <label class="inline">Image guidance <input v-model.number="imageGuidance" class="num" type="number" min="1" max="5" step="0.1" /></label>
-          <p class="hint">How closely the result keeps to the picture. Used with a guidance above 1 (not with the LCM-LoRA).</p>
+        <template v-else-if="!native && editKind === 'instruct'">
+          <label class="inline">Image guidance
+            <input v-model.number="imageGuidance" class="num" type="number" min="0" step="any" :disabled="!usesImageGuidance || busy" :aria-invalid="!validImageGuidance" />
+          </label>
+          <p v-if="!validImageGuidance" class="error" role="alert">Enter a nonnegative number for image guidance.</p>
+          <p class="hint">Set Guidance above 1 to control how closely the edit follows the picture. Image guidance below 1 disables both guidance scales.</p>
         </template>
         <button v-if="inputImg || maskImg" class="link" type="button" :disabled="busy" @click="clearInput">Clear the image</button>
       </section>
@@ -665,12 +682,27 @@ onMounted(async () => {
         <label class="inline">Guidance <input v-model.number="guidance" class="num" type="number" min="0" :max="world ? 50 : 20" step="0.5" :placeholder="native ? 'default' : ''" /></label>
         <label v-if="world" class="inline">True CFG scale <input v-model.number="trueCfg" class="num" type="number" min="0" step="0.5" placeholder="default" /></label>
         <p v-if="native" class="hint">Leave fields blank for the model’s defaults.</p>
-        <label v-if="!native" class="inline">Sampler
-          <select v-model="ancestral">
-            <option :value="false">Euler</option>
-            <option :value="true">Euler ancestral</option>
-          </select>
-        </label>
+        <template v-if="!native">
+          <label class="inline">Sampler
+            <select v-model="sampler" :disabled="busy">
+              <option value="euler">Euler</option>
+              <option value="euler_a">Euler ancestral</option>
+              <option value="euler_trailing">Euler (trailing)</option>
+              <option value="euler_a_trailing">Euler ancestral (trailing)</option>
+            </select>
+          </label>
+          <p v-if="sampler.endsWith('_trailing')" class="hint">Trailing starts at the final training timestep, as some few-step models expect.</p>
+          <label class="inline">Prompt syntax
+            <select v-model="promptSyntax" :disabled="busy">
+              <option value="plain">Plain</option>
+              <option value="compel">Compel</option>
+              <option value="compel-truncate">Compel (truncate)</option>
+            </select>
+          </label>
+          <p v-if="promptSyntax !== 'plain'" class="hint">Weight either prompt with fox++ or (green pines)1.3.
+            {{ promptSyntax === 'compel' ? 'Long prompts use several chunks.' : 'Long prompts are cut to one chunk.' }}
+          </p>
+        </template>
         <label v-if="world && !masked" class="inline">Panorama size
           <select v-model.number="worldHeight">
             <option v-for="h in [256, 512, 768, 960, 1024, 2048]" :key="h" :value="h">{{ 2 * h }} × {{ h }}</option>

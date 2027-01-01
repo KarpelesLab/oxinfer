@@ -45,6 +45,21 @@ inpainting; see [Editing images](stable-diffusion.md#editing-images)); headless 
 native build. Diffusion weights stay in JavaScript memory and the module converts
 them tensor by tensor, so only the bf16 copy counts against the 4 GiB of wasm memory.
 
+In **Settings**, choose the sampler and prompt syntax for each image or edit. Standalone links
+accept `?mode=image&sampler=euler_a_trailing&prompt_syntax=compel`. The four samplers are
+`euler`, `euler_a` (default), `euler_trailing` and `euler_a_trailing`. Trailing spacing
+starts at the final training timestep. Prompt syntax defaults to `plain`. Use `compel`
+for weights like `fox++` or `(green pines)1.3` and multi-chunk prompts, or
+`compel-truncate` for the same syntax with one chunk. This applies to both prompts.
+
+For InstructPix2Pix edits, set `guidance` above 1 to use `image_guidance` (default 1.5).
+Image guidance must be finite and nonnegative. Values below 1 disable both guidance
+scales. These edits require an image and an instruction and do not accept a mask.
+In JavaScript, pass `sampler`, `promptSyntax` and, for an instruction edit, `imageGuidance`
+to `sdGenerate`. The sampler name overrides the older `ancestral` boolean. Passing
+`imageGuidance: 0` to `sdGenerate` disables guidance for one image. The older
+`sdSetInput` call still treats zero as a request for the default.
+
 In Image mode, open **Additional LoRAs** to pick local `.safetensors` files or enter URLs or
 Hugging Face paths. The default merges them once at load. To adjust strengths or change the
 selection between images and edits, enable **Choose LoRAs per image** before loading. The

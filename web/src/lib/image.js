@@ -2,13 +2,33 @@
 // pipeline of the wasm engine in this tab, or an image model of the native backend.
 //
 //   session.defaults() -> { size, steps, guidance, turbo, edit, native }
-//   session.generate({ prompt, negative, steps, guidance, seed, width, height, ancestral,
+//   session.generate({ prompt, negative, steps, guidance, seed, width, height, ancestral, sampler, promptSyntax,
 //                      image, mask, strength, imageGuidance, layers, resolution, loras }, onStep(i, n))
 //     -> { width, height, rgb } or { width, height, url, layers?, ...metadata }
 // image / mask: { width, height, rgb, url } as ImageStudio decodes them (url: a PNG data URL).
 
 import { appendMedia } from './files.js';
 import { readSse } from './api.js';
+
+// Parse standalone links before downloading the model. Canonicalize the aliases
+// accepted by the SD pipeline so the corresponding picker entry stays selected.
+export function wasmImageOptions(params, ancestral = true) {
+  const sampler = (params.get('sampler') ?? (ancestral ? 'euler_a' : 'euler')).replace(/^euler_ancestral(?=_trailing$|$)/, 'euler_a');
+  if (!['euler', 'euler_a', 'euler_trailing', 'euler_a_trailing'].includes(sampler)) {
+    throw new Error('Choose a sampler from euler, euler_a, euler_trailing or euler_a_trailing.');
+  }
+  const syntax = params.get('prompt_syntax')?.trim().toLowerCase().replace('_', '-');
+  const promptSyntax = !syntax || syntax === 'none' ? 'plain' : syntax;
+  if (!['plain', 'compel', 'compel-truncate'].includes(promptSyntax)) {
+    throw new Error('Choose plain, compel or compel-truncate for prompt_syntax.');
+  }
+  const raw = params.get('image_guidance');
+  const imageGuidance = raw === null ? undefined : Number(raw);
+  if (raw !== null && (!raw.trim() || !Number.isFinite(imageGuidance) || imageGuidance < 0)) {
+    throw new Error('Image guidance must be finite and nonnegative.');
+  }
+  return { sampler, promptSyntax, imageGuidance };
+}
 
 export class WasmImage {
   constructor(engine) {
@@ -22,9 +42,15 @@ export class WasmImage {
   async generate(p, onStep) {
     // Keep the result independent of subsequent changes to the scale controls.
     const loras = p.loras?.map(({ id, scale }) => ({ id, scale }));
-    this.engine.sdSetInput(p.image, p.mask, { strength: p.strength || 0, imageGuidance: p.imageGuidance || 0 });
+    // The original input ABI treats zero as "use default". An explicit zero
+    // needs the per-request option even if the host lacks the new export.
+    const legacy = !this.engine.sdGenerateRequestRaw && p.imageGuidance > 0;
+    this.engine.sdSetInput(p.image, p.mask, { strength: p.strength || 0, imageGuidance: legacy ? p.imageGuidance : 0 });
     const image = await this.engine.sdGenerate(
-      { prompt: p.prompt, negative: p.negative, steps: p.steps, guidance: p.guidance, seed: p.seed, width: p.width, height: p.height, ancestral: p.ancestral, loras },
+      {
+        prompt: p.prompt, negative: p.negative, steps: p.steps, guidance: p.guidance, seed: p.seed, width: p.width, height: p.height, loras,
+        ancestral: p.ancestral, sampler: p.sampler, promptSyntax: p.promptSyntax, imageGuidance: legacy ? undefined : p.imageGuidance,
+      },
       onStep,
     );
     return loras?.length ? { ...image, loras } : image;

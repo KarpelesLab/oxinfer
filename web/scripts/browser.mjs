@@ -4,7 +4,7 @@ import { gzipSync } from 'node:zlib';
 import { isolate } from '../src/lib/audio.js';
 import { cosine, documentLimit, embedAudio, validCount } from '../src/lib/embeddings.js';
 import { depthAt, inspect } from '../src/lib/vision.js';
-import { HttpImage, WasmImage, imageFeatures, validImageSeed } from '../src/lib/image.js';
+import { HttpImage, WasmImage, imageFeatures, validImageSeed, wasmImageOptions } from '../src/lib/image.js';
 import { HttpChat, WasmChat } from '../src/lib/chat.js';
 import { loadFromFolder, loadLoras, loadModel, splitLoras } from '../src/lib/loader.js';
 import { serves, selectModelView, store, cachedCheckpoints, catalogFamilies, catalogFit, catalogVersion } from '../src/lib/native.js';
@@ -113,6 +113,21 @@ await assert.rejects(loadFromFolder(g, [...root, file('other/tokenizer.json', '{
 
 // Fetch exposes decoded bytes, even when headers carry the wire length.
 const originalFetch = globalThis.fetch;
+const imageOptions = (query) => wasmImageOptions(new URLSearchParams(query));
+assert.deepEqual(imageOptions(''), { sampler: 'euler_a', promptSyntax: 'plain', imageGuidance: undefined });
+assert.deepEqual(imageOptions('sampler=euler_ancestral_trailing&prompt_syntax=compel_truncate&image_guidance=0'), {
+  sampler: 'euler_a_trailing', promptSyntax: 'compel-truncate', imageGuidance: 0,
+});
+for (const query of ['sampler=bad', 'prompt_syntax=bad', 'image_guidance=-1', 'image_guidance=Infinity', 'image_guidance=']) {
+  assert.throws(() => imageOptions(query));
+}
+const image = new WasmImage({
+  sdSetInput: noop,
+  sdGenerateRequestRaw: noop,
+  sdGenerate: ({ sampler, promptSyntax, imageGuidance }) => ({ sampler, promptSyntax, imageGuidance }),
+});
+const chosen = imageOptions('sampler=euler_trailing&prompt_syntax=compel&image_guidance=0');
+assert.deepEqual(await image.generate(chosen), chosen);
 try {
   // A fixed preset plus selectable URLs and local files. Repeated filenames,
   // Unicode and long names must still produce unique IDs usable by the engine.
