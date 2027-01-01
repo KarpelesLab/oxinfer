@@ -102,6 +102,7 @@ optional.
 | [Library use](docs/library.md) | the Rust and C API, features, use from other crates |
 | [Supported models](docs/models.md) | every tested checkpoint with its size and measured agreement with the reference |
 | [Getting weights](docs/weights.md) | Hugging Face downloads, the mirror, GGUF files, MLX checkpoints |
+| [Temporary files](docs/files.md) | signed uploads, reusable media IDs and cluster downloads for agents and applications |
 | [OpenAI-compatible server](docs/server.md) | chat, embeddings, images, audio; structured outputs, forced tool calls, log probabilities |
 | [MCP server](docs/mcp.md) | search the catalog by task, find downloaded models across the cluster and run inference from OpenCode, Claude Code or Codex |
 | [Several machines](docs/cluster.md) | a cluster without a master (`--cluster`, `--join`: members authenticated from a shared secret, a measured map of their links, requests routed to the member that should run them, a model too large for one split between two), static peers (`--peer`), one model across two by hand (`split`), with the link's measurements |

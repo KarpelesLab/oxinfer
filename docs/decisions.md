@@ -1,5 +1,26 @@
 # Typed decisions (Jev models)
 
+## HTTP API
+
+With a JEV or GEV model loaded as `judge`, send one question to
+`POST /v1/decide`, or use the MCP tool `oxinfer_decide`.
+
+```json
+{"model":"judge","kind":"choice","state":"The shipment arrived damaged.",
+ "question":"Which team should respond?","options":["Support","Billing"]}
+```
+
+The response contains `choice`, `choice_index`, `probabilities` in option
+order, `usage` and `elapsed_seconds`. Use `noul` or `score` without options.
+Choice questions also accept `strategy` of `auto`, `single` or `tournament`.
+For vision checkpoints include `{"image":"file-…"}` in a `state` array
+or supply `attachments.images` with [temporary files](files.md). The
+usual server media policy applies. Configure `decision_from` as a model
+option at startup. [Clef-2](clef.md) uses `/v1/systemone` for its separate
+multi-question protocol.
+
+## How decisions work
+
 The Jev models (`autotrust/JEV-9B`, `autotrust/JEV-27B`, ...) answer a typed question about a
 piece of text (or images: [Image decisions](#image-decisions)) with calibrated probabilities, in one
 prefill pass and with no generation ("System 1"): `noul` (yes / no, probabilities for `["false", "true"]`), `score` (a 0-5 scale) or

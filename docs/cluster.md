@@ -248,6 +248,21 @@ out), so a secret that leaked has to be replaced this way.
 
 None of this was reviewed by anyone but its author.
 
+### Temporary files between members
+
+[Temporary files](files.md) can be used from any reachable member that
+accepts the same credentials. The file ID identifies the member holding
+the bytes. A gateway sends the request on the authenticated cluster link,
+including a reverse link or a route via a member connected to both ends.
+Signed URLs use the gateway's origin, so a client never has to connect
+to a worker's advertised address. The storage member verifies the
+signature or checks the authenticated owner. API keys stay on the gateway.
+
+The gateway resolves file IDs before routing ordinary inference and
+stores requested output references when it receives the result. Static
+`--peer` servers can run that inference, but do not share a file namespace.
+The file store is memory-only and disappears on restart.
+
 ### The members and the map
 
 A member is known by its node id and reached at any of several addresses: those it lists

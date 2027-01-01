@@ -44,6 +44,7 @@ img = client.images.generate(model="sd", prompt="a lighthouse at dusk", size="51
 | Endpoint | Models | Notes |
 |---|---|---|
 | `POST /mcp` (also `/v1/mcp`) | all | [Model Context Protocol](mcp.md) over Streamable HTTP, with model discovery, inference tools and administrator controls |
+| `POST /v1/files`, `GET` or `DELETE /v1/files/{id}`, `PUT` or `GET /v1/files/{id}/content` | all | [Temporary files](files.md) with signed transfers and reusable file IDs across cluster members |
 | `GET /metrics` | admin | [Prometheus metrics](#prometheus-metrics) from this server, including batching and expert caches |
 | `GET /health` (also `/v1/health`, no key needed) | | `{"status": "ok", "degraded", "warnings"}`: `degraded` is true when the process runs slower than its hardware allows, and `warnings` says why (the GPU's matrix-unit kernels failed to compile, so everything runs on the slower kernels; a kernel's pipeline failed; the GPU backend failed to start and the CPU took over). The same pair is in `GET /api/web/activity`, each warning is printed to the server log as a `[WARNING: ...]` line when it happens, `gpu::warnings()` returns them in the library and `oxi_warnings()` in C |
 | `GET /v1/models`, `/v1/models/{id}` | all | The whitelist with `kind` and `loaded`. Detected image, video and audio pipelines and specialized models report [supported operations](mcp.md#discover-models-and-permissions) in `capabilities` even under a public alias. After a chat model first loads, `capabilities` includes `text` and, where supported, `image-input`, `tools` and `thinking`. See `modalities` for text and image input and `context_length` for the effective token limit when known |
@@ -56,6 +57,7 @@ img = client.images.generate(model="sd", prompt="a lighthouse at dusk", size="51
 | `POST /v1/rerank` | rerank, embedding | [Rank documents](#document-reranking) with Qwen3-Reranker or [score embedding similarity](embeddings.md#ranking-documents) |
 | `POST /v1/embeddings` | embedding | `encoding_format` float / base64, `dimensions` (Matryoshka), `prompt_name` and [`include` for BGE-M3](embeddings.md#optional-embedding-outputs) |
 | `POST /v1/perturbations` | chat (CellGemma) | CellGemma's predicted expression response of a control cell to a perturbation: `decoder`, `perturbation` / `drug` / `knockdown`, `control` (a sample cell or a cell given in full), `temperature`, `top_k`, `top_p`, `seed`, `max_tokens`, `text` (decode a given output), `top`, `vectors`: see [CellGemma](cellgemma.md#server-library-c-api) |
+| `POST /v1/decide` | chat with a JEV or GEV head | [One typed question](decisions.md#http-api) with probabilities and token usage |
 | `POST /v1/systemone` | chat (Clef-2) | the Jev / SystemOne decision request: `state`, `questions` (`choice`, `score`, `noul`), `images` / `videos` as URLs; the response's `answers` per question and `usage`: see [Clef-2](clef.md) |
 | `POST /v1/images/generations` | image (Stable Diffusion, MOSS-Image, SD 3 / 3.5, FLUX.1, FLUX.2, [HunyuanWorld](hunyuan-world.md#image-api), Chroma, Qwen-Image, OmniGen2, Step1X-Edit, BAGEL, Janus-Pro, MiniMax-H3-Image, Nemotron-Labs-Image) | `size`, `n`, `response_format` (`b64_json`, or `url` as a PNG data URL), `stream` (server-sent events with a progress event per step, [below](#image-progress)); extensions `seed`, `steps`, `guidance`, `negative_prompt` (Stable Diffusion 1.x / 2.x / XL: `prompt_syntax` `plain`, `compel` or `compel-truncate`, compel's prompt weighting, [stable-diffusion.md](stable-diffusion.md#prompt-weighting-compel-syntax); Nemotron-Labs-Image: `temperature`, `top_p`, `top_k`, `structure`, `system_prompt`, `max_tokens`, `guidance`, and for edits `image_guidance`, `source_layout`, `source_prompt`) |
 | `POST /v1/images/edits` | image | multipart or [JSON](#inline-image-edits), `image` (or `image[]`, several for Qwen-Image-Edit-2509+, OmniGen2 and FLUX.2), `mask` (Stable Diffusion, Qwen-Image and [HunyuanWorld](hunyuan-world.md#image-api)), `prompt`, the same fields, `strength` (SD 3: image to image). Kandinsky ImageSR answers on this route only: the image comes back at `scale` (1, 2 or 4; default 4) times its size, with `creativity`, `one_step_t` and `overlap` as [its settings](kandinsky-sr.md#library-server); `prompt` must be there and is not read |
@@ -107,6 +109,23 @@ one, each choice gets a distinct sampler state, including when `seed` is zero.
 Spoken replies, image progress and video jobs are described below; in the library they are
 `Api::handle` on their paths, in C `oxi_server_handle` (and the direct entry points named in each
 section).
+
+### Reusing media
+
+Pass a [temporary file ID](files.md) in a media field. Set `file_mode` to
+`reference` for a signed download URL and file ID in place of output
+bytes. The [MCP transfer guide](mcp.md#transfer-media-without-putting-bytes-in-the-conversation)
+shows the same workflow for a harness.
+
+Janus models that advertise `text` and `image-input` also accept multi-turn
+`POST /v1/chat/completions` with user text and images. A single load can
+also generate images through `/v1/images/generations`. Janus uses up to
+4,096 positions, including 578 per input image.
+
+A speech model advertising `voice-cloning` can take an uploaded
+`voice_reference` in `POST /v1/audio/speech`. When `voice_reference_text`
+is true in the model listing, supply the matching transcript. For Haru
+use `audio.voice_reference` on the chat route.
 
 ### Document reranking
 
@@ -228,8 +247,10 @@ JSON, supply `image` or `images` with one image or an array. Each entry
 can be base64, a base64 data URL, an object with `image_url` containing
 a data URL, or a result from `/v1/images/generations` with `b64_json` or
 `url`. The optional `mask` accepts one image in the same formats. The
-endpoint reads only inline data. Use multipart for large files to avoid
-the base64 overhead.
+endpoint also accepts a [temporary file ID](files.md). Use multipart for
+large files to avoid the base64 overhead. Configured Qwen ControlNet and
+FLUX pipelines can take `control_image`, with a mask where required.
+See the [control options](mcp.md#transfer-media-without-putting-bytes-in-the-conversation).
 
 ```python
 # generated is the JSON response from /v1/images/generations.
@@ -664,7 +685,7 @@ What coding agents and SDKs send for a pasted or attached picture, on both chat 
 | `{"type": "input_image", "image_url": "URL"}` | OpenAI's Responses API parts |
 | `{"type": "image", "source": {"type": "base64" \| "url", ...}}` | Anthropic's block, also inside a chat completions message |
 | `{"type": "image", "image": "URL"}` | the AI SDK's own part |
-| `{"type": "file", "file": {"filename", "file_data": "data:image/png;base64,..."}}`, `{"type": "input_file", "file_data" \| "file_url", "filename"}`, `{"type": "file", "mediaType", "data" \| "url"}` | file parts: an image, audio or video file is that attachment, a `text/*` file is its text; a PDF or another document is refused with its name and type (400), and so is a `file_id` (there is no Files API) |
+| `{"type": "file", "file": {"filename", "file_data": "data:image/png;base64,..."}}`, `{"type": "input_file", "file_data" \| "file_url", "filename"}`, `{"type": "file", "mediaType", "data" \| "url"}` | file parts: an image, audio or video file is that attachment, a `text/*` file is its text; a PDF or another document is refused with its name and type (400), a `file_id` can refer to a [temporary upload](files.md) |
 
 - **An image in a tool result** (an agent's file reader on a picture: Claude Code's
   `tool_result` block with an `image`, an OpenAI `tool` message whose content has an image
@@ -712,7 +733,7 @@ generation session. DeepSeek V4.1 counts image positions from the image
 size and tower geometry. MiniCPM-o counts its overview, detail crops,
 sampled video frames and audio placeholders. Both skip the media encoders.
 Other attachments use an estimate. The API does not support server tools, PDF
-documents, the Batches and Files APIs. In the library it is `Api::handle`
+documents, Batches or persistent Files storage. In the library it is `Api::handle`
 on that path, in C `oxi_server_handle`.
 
 ### Progress before the first token
@@ -2706,11 +2727,12 @@ from loopback addresses. Every user of the machine is local too.
 
 - Every inference endpoint: `POST /v1/chat/completions`, `/v1/responses`,
   `/v1/responses/input_tokens`, `/v1/messages`,
-  `/v1/messages/count_tokens`, `/v1/completions`, `/v1/embeddings`, `/v1/rerank`, `/v1/perturbations`, `/v1/systemone`,
+  `/v1/messages/count_tokens`, `/v1/completions`, `/v1/embeddings`, `/v1/rerank`, `/v1/perturbations`, `/v1/systemone`, `/v1/decide`,
   `/v1/images/generations`, `/v1/images/edits`, `/v1/images/depth`, `/v1/images/segment`, `/v1/audio/transcriptions`,
   `/v1/audio/translations`, `/v1/audio/speech`, `/v1/audio/isolations`, `/v1/ocr`, `/v1/videos`,
   `/v1/videos/generations`, `/v1/videos/depth`; `GET /v1/audio/voices`; the video jobs (`GET /v1/videos`, and `GET`,
   `POST`, `DELETE` under `/v1/videos/ID`).
+- Creation, retrieval and deletion of the key’s own [temporary files](files.md).
 - Retrieval, deletion and cancellation of the key's own [stored responses](#stored-responses).
 - `GET /v1/models` and `/v1/models/ID`: the models it can use, and only those, without the
   profiles. `GET /v1/cluster/models`: the same models with where they are (loaded, on which
