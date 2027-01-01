@@ -284,7 +284,10 @@ ordered mix with its strengths. Save it with the seed to repeat an image.
   16 for frequent switching. Add `lora_cache_mb=512` to also limit the cached
   changed weight matrices to 512 MiB. A larger mix can run once and is then
   released. Budget separately for device copies, scratch memory and the
-  active request. See [memory and performance](stable-diffusion.md#switching-loras).
+  active request. After each request the server counts cached matrices in
+  the model’s memory estimate. When another load needs space, idle adapter
+  caches can be released before unloading a base model.
+  See [memory and performance](stable-diffusion.md#switching-loras).
   Reload the model after replacing a registered file.
 * This works with SD 1.x, 2.x, SD-Turbo and SDXL. Other pipelines have
   their own adapter formats. In a cluster, one node must offer the whole

@@ -362,6 +362,8 @@ pub(crate) struct Entry {
     last_used: AtomicU64,
     /// Memory counted for the model while loaded (0: not loaded).
     bytes: AtomicU64,
+    /// Portion of `bytes` held in idle selectable SD matrices, updated under the slot lock.
+    blend_bytes: AtomicU64,
     /// Replaced by a later entry with the same id ([`Registry::add`]): no longer found by id.
     retired: AtomicBool,
     /// When the model was last used ([`now_ms`]): at the start and the end of each request.
@@ -437,6 +439,7 @@ impl Entry {
             tasks: Mutex::new(tasks),
             last_used: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
+            blend_bytes: AtomicU64::new(0),
             retired: AtomicBool::new(false),
             used_at: AtomicU64::new(now_ms()),
             vram: AtomicU64::new(0),
@@ -451,6 +454,7 @@ impl Entry {
 
     /// Forgets the loaded model's figures (it was just unloaded); returns the bytes it counted.
     fn unloaded(&self) -> u64 {
+        self.blend_bytes.store(0, Ordering::Relaxed);
         self.vram.store(0, Ordering::Relaxed);
         self.served.store(false, Ordering::Relaxed);
         *lock(&self.details) = None;
@@ -476,13 +480,41 @@ impl Entry {
         self.inuse.load(Ordering::SeqCst) > 0 || matches!(self.slot.try_lock(), Err(std::sync::TryLockError::WouldBlock))
     }
 
+    // Called with the slot locked. Add only the changed weights to the base
+    // estimate. Discarded blends no longer count against the server budget.
+    fn account_blends(&self, bytes: u64) {
+        let prev = self.blend_bytes.swap(bytes, Ordering::Relaxed);
+        if prev != bytes {
+            let base = self.bytes.load(Ordering::Relaxed).saturating_sub(prev);
+            self.bytes.store(base.saturating_add(bytes), Ordering::Relaxed);
+        }
+    }
+
+    fn discard_blends(&self) -> bool {
+        if self.blend_bytes.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
+        let Some(mut slot) = self.try_idle() else { return false };
+        let Some(Loaded::Image(image)) = slot.as_mut() else { return false };
+        let ImageModel::Sd(super::media::SdModel::Selectable { pipe, .. }) = image.as_mut() else {
+            return false;
+        };
+        let held = pipe.cached_blends() != 0;
+        pipe.clear();
+        self.account_blends(0);
+        held
+    }
+
     fn may_hold_device_weights(&self) -> bool {
-        // FLUX uploads weights lazily. After the first request it can hold
+        // SD and FLUX upload weights lazily. After the first request it can hold
         // most of a card even when the allocation delta at load was zero.
         self.vram.load(Ordering::Relaxed) > 0
             || (self.served.load(Ordering::Relaxed)
                 && self.spec.option("device").is_none_or(|d| !d.eq_ignore_ascii_case("cpu"))
-                && matches!(*lock(&self.detected), Some((_, Some(ImageKind::HunyuanWorld)))))
+                && matches!(
+                    *lock(&self.detected),
+                    Some((_, Some(ImageKind::HunyuanWorld | ImageKind::Sd(_) | ImageKind::Flux)))
+                ))
     }
 
     /// The slot when no request uses the model (never waits).
@@ -631,6 +663,11 @@ impl Lease<'_> {
 
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
+        if let Some(Loaded::Image(image)) = self.guard.as_ref()
+            && let ImageModel::Sd(super::media::SdModel::Selectable { pipe, .. }) = image.as_ref()
+        {
+            self.entry.account_blends(pipe.cached_weight_bytes());
+        }
         // The idle time counts from the end of the request.
         self.entry.used_at.store(now_ms(), Ordering::Relaxed);
     }
@@ -1562,6 +1599,17 @@ impl Registry {
             if !over_budget && !short_ram && !short_vram {
                 return;
             }
+            // Release disposable adapter weights before evicting an entire
+            // model. Explicit unload-all still takes the models themselves.
+            if !all
+                && entries.iter().copied().any(|e| {
+                    except.is_none_or(|x| !std::ptr::eq(e, x))
+                        && (over_budget || short_ram || e.may_hold_device_weights())
+                        && e.discard_blends()
+                })
+            {
+                continue;
+            }
             let victim = entries
                 .iter()
                 .copied()
@@ -1607,6 +1655,9 @@ impl Registry {
             })
             .collect();
         victims.sort_by_key(|e| (!e.served.load(Ordering::Relaxed), e.last_used.load(Ordering::Relaxed)));
+        if victims.iter().any(|e| e.discard_blends()) {
+            return true;
+        }
         victims
             .into_iter()
             .any(|v| self.drop_model(v, "to make room on the device for a request of another model"))
@@ -3012,6 +3063,47 @@ mod tests {
         .err()
         .unwrap();
         assert!(err.to_string().contains(WorldMode::Scene.adapter()), "{err}");
+    }
+
+    #[test]
+    fn idle_adapter_weights_go_before_the_loaded_base() {
+        let dir = crate::testdir::TestDir::new("idle-adapters");
+        let base = dir.join("sd");
+        let file = dir.join("ink.safetensors");
+        crate::sd::tiny::write_pipeline(&base).unwrap();
+        crate::sd::tiny::write_lora(&file).unwrap();
+        let spec = ModelSpec::parse(&format!("studio={},device=cpu,lora.ink={}", base.display(), file.display())).unwrap();
+        let mut registry = Registry::new(&[spec], None, None, false);
+        let mut held = registry.acquire("studio", Kind::Image).unwrap();
+        let entry = held.entry;
+        let base = entry.bytes.load(Ordering::Relaxed);
+        let add = |lease: &mut Lease<'_>| {
+            let Loaded::Image(image) = lease.model() else { panic!() };
+            let ImageModel::Sd(sd) = image.as_mut() else { panic!() };
+            let sel = serde_json::from_str::<Vec<crate::sd::named::Selection>>(r#"[{"id":"ink"}]"#).unwrap();
+            sd.with_selection(&sel, |_| ()).unwrap();
+        };
+        add(&mut held);
+        drop(held);
+        let cached = entry.blend_bytes.load(Ordering::Relaxed);
+        assert!(cached > 0);
+        assert_eq!(entry.bytes.load(Ordering::Relaxed), base + cached);
+        let held = registry.acquire("studio", Kind::Image).unwrap();
+        assert!(!entry.discard_blends());
+        drop(held);
+        assert_eq!(entry.bytes.load(Ordering::Relaxed), base + cached);
+        assert!(!entry.may_hold_device_weights());
+        registry.budget = Some(base + cached);
+        registry.unload_idle(1);
+        let entry = registry.find("studio").unwrap();
+        assert_eq!(entry.bytes.load(Ordering::Relaxed), base);
+        assert_eq!(entry.blend_bytes.load(Ordering::Relaxed), 0);
+        let mut held = registry.acquire("studio", Kind::Image).unwrap();
+        add(&mut held);
+        drop(held);
+        registry.unload_idle(u64::MAX);
+        assert_eq!(entry.bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(entry.blend_bytes.load(Ordering::Relaxed), 0);
     }
 
     #[test]
