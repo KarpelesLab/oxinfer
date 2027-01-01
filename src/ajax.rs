@@ -59,13 +59,17 @@ pub(crate) fn tensors(repo: &str) -> Option<&'static [&'static str]> {
     }
 }
 
+pub(crate) fn present(path: &Path) -> bool {
+    path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
 pub(crate) fn ready(repo: &str, dir: &Path) -> Option<bool> {
     let weights = tensors(repo)?;
     Some(
         ["config.json", "tokenizer.json"]
             .iter()
             .chain(weights)
-            .all(|f| dir.join(f).metadata().is_ok_and(|m| m.is_file() && m.len() > 0)),
+            .all(|f| present(&dir.join(f))),
     )
 }
 
@@ -97,13 +101,13 @@ pub fn include_adapter(base: &Path, specs: &mut Vec<LoraSpec>) -> Result<()> {
     );
     let adapter = if gguf_quant(name).is_some() {
         let path = base.with_file_name(GGUF_ADAPTER);
-        ensure!(path.is_file(), "Ajax-9B needs {} beside the base GGUF", path.display());
+        ensure!(present(&path), "Ajax-9B needs {} beside the base GGUF", path.display());
         path
     } else if tensor_bundle(base) {
         let dir = base.join("ajax-adapter");
         ensure!(
-            dir.join("adapter_config.json").is_file()
-                && (dir.join("adapter_model.safetensors").is_file() || dir.join("adapters.safetensors").is_file()),
+            present(&dir.join("adapter_config.json"))
+                && (present(&dir.join("adapter_model.safetensors")) || present(&dir.join("adapters.safetensors"))),
             "Ajax-9B needs the complete {} folder from the same release",
             dir.display()
         );
@@ -193,6 +197,7 @@ mod tests {
         let cached = || crate::model_cache::QuantFiles::default().find("pewdsiepie/Ajax-9B-GGUF", "Q4_K_M", Some(root.path()));
         assert_eq!(cached(), None);
         std::fs::write(&adapter, b"")?;
+        assert!(include_adapter(&base, &mut specs).is_err());
         assert_eq!(cached(), None);
         std::fs::write(&adapter, b"adapter")?;
         assert_eq!(cached(), Some((base.clone(), 11)));

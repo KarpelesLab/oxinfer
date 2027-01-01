@@ -2717,7 +2717,11 @@ fn cached_ggufs(source: &str, cache_dir: Option<&Path>) -> Option<Vec<String>> {
         .ok()?
         .flatten()
         .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| n.to_ascii_lowercase().ends_with(".gguf"))
+        .filter(|n| {
+            n.to_ascii_lowercase().ends_with(".gguf")
+                && !n.eq_ignore_ascii_case(crate::ajax::GGUF_ADAPTER)
+                && !crate::gguf::is_mmproj_name(n)
+        })
         .collect();
     names.sort();
     (!names.is_empty()).then_some(names)
@@ -2753,6 +2757,9 @@ fn local_path(source: &str, cache_dir: Option<&Path>) -> Option<PathBuf> {
     }
     // One file of a repository (`org/name/path/file`): where a fetch of it puts it.
     if let Some((repo, file)) = crate::model_cache::file_spec(source) {
+        if file.eq_ignore_ascii_case(crate::ajax::GGUF_ADAPTER) {
+            return None;
+        }
         if let Some(q) = crate::ajax::gguf_quant(&file) {
             return crate::model_cache::cached_quant(&repo, q, cache_dir);
         }
@@ -2829,6 +2836,33 @@ fn estimate(spec: &ModelSpec, cache_dir: Option<&Path>) -> u64 {
         && let Some(m) = crate::advisor::lookup(crate::magi2::PREVIEW_REPO)
     {
         return (crate::advisor::memory_of(m, spec.option("quant").or(Some("q4"))) * 1e9) as u64;
+    }
+    // Ajax needs its agent adapter. The MLX and GPTQ releases also
+    // expand some weights at load, even when given by local path.
+    if let Some(path) = &found {
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(crate::ajax::gguf_quant)
+            .is_some()
+        {
+            let adapter = path.with_file_name(crate::ajax::GGUF_ADAPTER);
+            let projector = path.with_file_name("mmproj-ajax-f16.gguf");
+            let vision = if spec.option("mmproj") == Some("none") {
+                0
+            } else {
+                disk_bytes(&projector, 0)
+            };
+            return disk_bytes(path, 0).saturating_add(disk_bytes(&adapter, 0)).saturating_add(vision);
+        }
+        if path.join("ajax-adapter").is_dir()
+            && let Some(m) = [crate::ajax::MLX4, crate::ajax::MLX8, crate::ajax::GPTQ]
+                .into_iter()
+                .find(|repo| crate::ajax::ready(repo, path) == Some(true))
+                .and_then(crate::advisor::lookup)
+        {
+            return (crate::advisor::memory_of(m, None) * 1e9) as u64;
+        }
     }
     // Ora's file size measures the trellises. Admission must budget for
     // the reconstructed projections, including for a renamed directory.
@@ -3132,6 +3166,41 @@ mod tests {
             entry.unloaded();
             assert!(!entry.may_hold_device_weights());
         }
+    }
+
+    #[test]
+    fn ajax_budget_and_cached_names_cover_companions() -> Result<()> {
+        let dir = crate::testdir::TestDir::new("server-ajax-estimate");
+        let repo = "pewdsiepie/Ajax-9B-GGUF";
+        let folder = dir.join(repo.replace('/', "--"));
+        std::fs::create_dir_all(&folder)?;
+        let file = "ajax-base-Q8_0.gguf";
+        let spec = format!("{repo}/{file}");
+        std::fs::write(folder.join(file), b"GGUF")?;
+        assert!(local_path(&spec, Some(&dir)).is_none());
+        std::fs::write(folder.join(crate::ajax::GGUF_ADAPTER), b"adapter")?;
+        std::fs::write(folder.join("mmproj-ajax-f16.gguf"), b"proj")?;
+        assert_eq!(cached_ggufs(repo, Some(&dir)), Some(vec![file.to_string()]));
+        for id in [spec, format!("{repo}:Q8_0"), folder.join(file).display().to_string()] {
+            let spec = |opts| ModelSpec::parse(&format!("agent={id}{opts}"));
+            assert_eq!(estimate(&spec("")?, Some(&dir)), 4 + 7 + 4);
+            assert_eq!(estimate(&spec(",mmproj=none")?, Some(&dir)), 4 + 7);
+        }
+        for repo in [crate::ajax::MLX4, crate::ajax::MLX8, crate::ajax::GPTQ] {
+            let folder = dir.join(repo.replace('/', "--"));
+            std::fs::create_dir_all(folder.join("ajax-adapter"))?;
+            for name in ["config.json", "tokenizer.json"].iter().chain(crate::ajax::tensors(repo).unwrap()) {
+                std::fs::write(folder.join(name), b"x")?;
+            }
+            let memory = crate::advisor::memory_of(crate::advisor::lookup(repo).unwrap(), None);
+            for id in [repo, folder.to_str().unwrap()] {
+                assert_eq!(
+                    estimate(&ModelSpec::parse(&format!("agent={id}"))?, Some(&dir)),
+                    (memory * 1e9) as u64
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]
