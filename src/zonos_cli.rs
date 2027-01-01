@@ -255,8 +255,8 @@ pub fn small(args: &Args) -> Result<()> {
         if args.ref_audio.len() > 16 || !o.transcripts.is_empty() && o.transcripts.len() != args.ref_audio.len() {
             bail!("give up to 16 --ref-audio clips, optionally with one --ref-text each");
         }
-        if o.generate && !args.ref_audio.is_empty() {
-            bail!("sound generation does not use voice references");
+        if o.generate && (!args.ref_audio.is_empty() || o.instructions.is_some()) {
+            bail!("sound generation takes a caption without voice references or instructions");
         }
         o.references = args.ref_audio.iter().map(|p| load_audio(p)).collect::<Result<_>>()?;
         let z = load()?;

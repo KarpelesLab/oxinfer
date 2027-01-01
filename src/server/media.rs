@@ -1421,6 +1421,11 @@ pub(super) fn transcriptions(api: &Arc<Api>, req: &ApiRequest, translate: bool) 
     if api.models.zonos_small(&model) {
         return zonos_small::transcriptions(api, &parts, &files, model, format, translate);
     }
+    if text("target_language").is_some() {
+        return Err(
+            ApiError::bad("target_language is supported by ZONOS3-Small. Omit it to translate into English").param("target_language"),
+        );
+    }
     let number = |k: &'static str| -> ApiResult<Option<f32>> {
         text(k)
             .map(|v| {
@@ -2021,13 +2026,10 @@ fn speech_batch(
     let mut lease = api.models.acquire(model, Kind::Speech)?;
     refs.check(lease.model(), body)?;
     let speeches = match lease.model() {
-        Loaded::ZonosSmall(z) => {
-            let options = small.as_ref().ok_or_else(|| ApiError::bad("expected ZONOS3-Small options"))?;
-            texts
-                .iter()
-                .map(|t| z.speak(t, options).map_err(|e| ApiError::new(500, format!("{e:#}"))))
-                .collect::<ApiResult<Vec<_>>>()?
-        }
+        Loaded::ZonosSmall(z) => texts
+            .iter()
+            .map(|t| zonos_small::speak(z, t, small.as_ref(), None))
+            .collect::<ApiResult<Vec<_>>>()?,
         // ZONOS3: one utterance after the other.
         Loaded::Zonos(z) => texts
             .iter()
@@ -2188,21 +2190,24 @@ pub(super) fn speech(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
             Loaded::Arktts(m) => Some(arktts_options(m, &body2, voice.as_deref(), o.seed, &refs)?),
             _ => None,
         };
-        // Either model, with the audio through `on` when streaming.
-        let speak = |on: Option<&mut dyn FnMut(&crate::tts::AudioChunk) -> Flow>| match (&*loaded, &zo, on) {
-            (Loaded::ZonosSmall(z), _, on) => zonos_small::speak(z, &input, small.as_ref(), on),
-            (Loaded::Zonos(z), Some(zo), Some(on)) => z.speak_stream(&input, zo, on),
-            (Loaded::Zonos(z), Some(zo), None) => z.speak(&input, zo),
-            (Loaded::Drama(d), _, Some(on)) => d.speak_stream(&input, &dro, on),
-            (Loaded::Drama(d), _, None) => d.speak(&input, &dro),
-            (Loaded::Arktts(m), _, Some(on)) => m.speak_stream(&input, ao.as_ref().expect("set above"), on),
-            (Loaded::Arktts(m), _, None) => m.speak(&input, ao.as_ref().expect("set above")),
-            (Loaded::Speech(sp), _, Some(on)) => sp.speak_stream(&input, &o, on),
-            (Loaded::Speech(sp), _, None) => sp.speak_detailed(&input, &o),
-            _ => unreachable!(),
+        // Each model sends audio through `on` when streaming.
+        let speak = |on: Option<&mut dyn FnMut(&crate::tts::AudioChunk) -> Flow>| {
+            match (&*loaded, &zo, on) {
+                (Loaded::ZonosSmall(z), _, on) => return zonos_small::speak(z, &input, small.as_ref(), on),
+                (Loaded::Zonos(z), Some(zo), Some(on)) => z.speak_stream(&input, zo, on),
+                (Loaded::Zonos(z), Some(zo), None) => z.speak(&input, zo),
+                (Loaded::Drama(d), _, Some(on)) => d.speak_stream(&input, &dro, on),
+                (Loaded::Drama(d), _, None) => d.speak(&input, &dro),
+                (Loaded::Arktts(m), _, Some(on)) => m.speak_stream(&input, ao.as_ref().expect("set above"), on),
+                (Loaded::Arktts(m), _, None) => m.speak(&input, ao.as_ref().expect("set above")),
+                (Loaded::Speech(sp), _, Some(on)) => sp.speak_stream(&input, &o, on),
+                (Loaded::Speech(sp), _, None) => sp.speak_detailed(&input, &o),
+                _ => unreachable!(),
+            }
+            .map_err(ApiError::internal)
         };
         match sink {
-            None => Ok(Some(speak(None).map_err(|e| ApiError::new(500, format!("{e:#}")))?)),
+            None => Ok(Some(speak(None)?)),
             Some(sink) => {
                 let r = speak(Some(&mut |c| {
                     let pcm: Vec<u8> = c
@@ -2228,7 +2233,7 @@ pub(super) fn speech(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
                         sink(format!("data: {ev}\n\n").as_bytes());
                     }
                     Ok(_) => {}
-                    Err(e) => return Err(ApiError::new(500, format!("{e:#}"))),
+                    Err(e) => return Err(e),
                 }
                 Ok(None)
             }

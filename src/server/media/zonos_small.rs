@@ -3,6 +3,7 @@
 use super::{
     Api, ApiError, ApiResponse, ApiResult, Flow, Kind, Loaded, OPENAI_VOICES, Output, Part, Sink, TempFiles, extension, field, voice,
 };
+use crate::server::activity;
 use crate::tts::{AudioChunk, Speech};
 use crate::zonos::small::{Small, Speak, Text};
 use serde_json::{Value, json};
@@ -49,6 +50,9 @@ pub(super) fn speech_options(
         settings["max_frames"] = body["max_tokens"].clone();
     }
     let mut o: Speak = serde_json::from_value(settings).map_err(|e| ApiError::bad(format!("ZONOS3-Small speech options: {e}")))?;
+    if o.generate && o.instructions.is_some() {
+        return Err(ApiError::bad("sound generation takes a caption as input without voice instructions").param("instructions"));
+    }
     if o.generate && !refs.is_empty() {
         return Err(ApiError::bad("sound generation takes a caption without voice references").param("voice_reference"));
     }
@@ -78,17 +82,53 @@ pub(super) fn speech_options(
     Ok(Some(o))
 }
 
+fn check_cancelled() -> ApiResult<()> {
+    if activity::cancelled() {
+        return Err(activity::cancelled_error());
+    }
+    Ok(())
+}
+
+fn inference_error(e: anyhow::Error) -> ApiError {
+    if activity::cancelled() {
+        return activity::cancelled_error();
+    }
+    let message = format!("{e:#}");
+    if message.starts_with("ZONOS3-Small instructions exceed")
+        || message.starts_with("transcription instructions exceed")
+        || message.starts_with("with pauses, speaker turns")
+        || message.starts_with("a speaker turn has no text")
+        || message.starts_with("ZONOS3-Small needs speech text")
+        || message.starts_with("ZONOS3-Small speech exceeds")
+    {
+        return ApiError::bad(message);
+    }
+    ApiError::internal(e)
+}
+
 /// The codec decodes a complete utterance. Deliver that single chunk to PCM and SSE callers.
-pub(super) fn speak(z: &Small, input: &str, o: Option<&Speak>, on: Option<&mut dyn FnMut(&AudioChunk) -> Flow>) -> anyhow::Result<Speech> {
-    let speech = z.speak(input, o.ok_or_else(|| anyhow::anyhow!("missing ZONOS3-Small options"))?)?;
-    if let Some(on) = on {
-        on(&AudioChunk {
-            samples: &speech.audio.samples,
-            start: 0,
-            sample_rate: speech.audio.sample_rate,
-            frames: speech.stats.frames,
-            last: true,
-        });
+pub(super) fn speak(z: &Small, input: &str, o: Option<&Speak>, on: Option<&mut dyn FnMut(&AudioChunk) -> Flow>) -> ApiResult<Speech> {
+    check_cancelled()?;
+    let speech = z
+        .speak(input, o.ok_or_else(|| ApiError::bad("missing ZONOS3-Small options"))?)
+        .map_err(inference_error)?;
+    if matches!(speech.finish, crate::engine::StopReason::Cancelled) {
+        return Err(activity::cancelled_error());
+    }
+    check_cancelled()?;
+    if let Some(on) = on
+        && matches!(
+            on(&AudioChunk {
+                samples: &speech.audio.samples,
+                start: 0,
+                sample_rate: speech.audio.sample_rate,
+                frames: speech.stats.frames,
+                last: true,
+            }),
+            Flow::Stop
+        )
+    {
+        return Err(activity::cancelled_error());
     }
     Ok(speech)
 }
@@ -154,6 +194,7 @@ pub(super) fn transcriptions(
     api.models.check(&model, Kind::Speech)?;
     let mut clips = Vec::with_capacity(files.len());
     for f in files {
+        check_cancelled()?;
         let ext = extension(&f.data, f.content_type.as_deref(), f.filename.as_deref());
         let mut temp = TempFiles::default();
         let path = temp.write(&f.data, &ext)?;
@@ -173,7 +214,9 @@ pub(super) fn transcriptions(
         };
         let mut results = Vec::with_capacity(clips.len());
         for (pcm, rate) in clips {
-            let text = z.transcribe(&pcm, rate, &o).map_err(|e| ApiError::new(500, format!("{e:#}")))?;
+            check_cancelled()?;
+            let text = z.transcribe(&pcm, rate, &o).map_err(inference_error)?;
+            check_cancelled()?;
             let seconds = pcm.len() as f64 / rate as f64;
             let mut object = json!({"text":text.trim(),"usage":{"type":"duration","seconds":seconds.ceil()}});
             if verbose {
@@ -282,10 +325,46 @@ mod tests {
         assert!(o.transcripts.is_empty());
         assert!(speech_options(&api, "z", &json!({"generate":true}), &[None], 42, &refs).is_err());
         let empty = voice::References::default();
+        assert!(speech_options(&api, "z", &json!({"generate":true,"instructions":"warm"}), &[None], 42, &empty).is_err());
+        assert!(speech_options(&api, "z", &json!({"max_frames":9001}), &[None], 42, &empty).is_err());
         let o = speech_options(&api, "z", &json!({"generate":true}), &[None], 42, &empty)
             .unwrap()
             .unwrap();
         assert!(o.generate);
+    }
+
+    #[test]
+    fn zonos_small_cancellation_stops_one_request_and_keeps_the_model_reusable() -> anyhow::Result<()> {
+        let dir = crate::testdir::TestDir::new("zonos-small-cancel");
+        crate::zonos::small::write_test_bundle(&dir)?;
+        let model = Small::load(&dir.to_string_lossy(), &Default::default())?;
+        let opts = Speak {
+            max_frames: 2,
+            ..Default::default()
+        };
+        let text = Text {
+            max_tokens: 2,
+            ..Default::default()
+        };
+        crate::gpu::on_cpu(|| -> anyhow::Result<()> {
+            let activity = Arc::new(activity::Activity::new());
+            let task = activity.start("speech", "/v1/audio/speech", Some("small".into()), None, None, None);
+            {
+                let _scope = activity::enter(&task.task);
+                let cancel = model.cancel_handle();
+                task.task.on_cancel(Box::new(move || cancel.cancel()));
+                task.task.cancel();
+                let error = speak(&model, "hi", Some(&opts), None).err().unwrap();
+                assert_eq!(error.status, 499);
+                // A request can be cancelled between acquiring the lease and the engine
+                // resetting its flag. The client state remains cancelled.
+                assert!(model.chat(&[], 0, "hi", &text).unwrap_err().to_string().contains("cancelled"));
+            }
+            model.chat(&[], 0, "hi", &text)?;
+            let stopped = speak(&model, "hi", Some(&opts), Some(&mut |_| Flow::Stop)).err().unwrap();
+            assert_eq!(stopped.status, 499);
+            Ok(())
+        })
     }
 
     #[test]

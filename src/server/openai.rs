@@ -1485,6 +1485,11 @@ pub(super) fn chat(api: &Arc<Api>, body: &Value, session: Option<&str>) -> ApiRe
         .and_then(Value::as_array)
         .is_some_and(|m| m.iter().any(|x| x == "audio"))
     {
+        if body["model"].as_str().is_some_and(|id| api.models.zonos_small(id)) {
+            return Err(
+                ApiError::bad("ZONOS3-Small chat returns text. Send that text to /v1/audio/speech for spoken output").param("modalities"),
+            );
+        }
         return super::speech::spoken_chat(api, body);
     }
     let req = ChatRequest::parse(body)?.resolved(api, session)?;

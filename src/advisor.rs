@@ -214,7 +214,7 @@ pub enum Cap {
     /// A control image (edges, depth) or a ControlNet.
     Control,
     SpeechToText,
-    /// Speech in any language to English text.
+    /// Translate speech to text in the target language (English by default).
     Translation,
     TextToSpeech,
     VoiceCloning,
@@ -1427,12 +1427,12 @@ pub const CATALOG: &[Model] = &[
         .fixed(Format::GgufQ4, "GGUF Q4_0")
         .moe()
         .active(3.9)
-        .note("44.1 kHz speech from instructions or a reference clip, transcription, speech translation and audio questions on CPU. Default for Zyphra/ZONOS3-Small."),
+        .note("44.1 kHz speech, voice cloning, sound generation, transcription, translation, captioning and audio chat on CPU. Default for Zyphra/ZONOS3-Small."),
     Model::new("Zyphra/ZONOS3-Small:Q8_0", Kind::Tts, 61.0, 68.306, ZONOS_SMALL)
         .fixed(Format::GgufQ8, "GGUF Q8_0")
         .moe()
         .active(3.9)
-        .note("44.1 kHz speech from instructions or a reference clip, transcription, speech translation and audio questions on CPU."),
+        .note("44.1 kHz speech, voice cloning, sound generation, transcription, translation, captioning and audio chat on CPU."),
     Model::new("fishaudio/drama-3", Kind::Tts, 35.9, 41.5, &[TextToSpeech, VoiceCloning])
         .fixed(Format::Q8, "FP8")
         .moe()
