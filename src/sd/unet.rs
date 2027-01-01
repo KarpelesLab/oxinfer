@@ -696,14 +696,16 @@ impl Unet {
         if items.is_empty() || items.iter().any(|it| it.ctx.len() != m * self.cross_dim) {
             return None;
         }
-        let _t = super::ops::timing::start(super::ops::timing::PASS);
-        let temb = self.time_embeddings(items, timestep);
-        let g = self.plan_graph(h, w, &temb, items.len())?;
+        // Planning uploads even weights too small for individual device ops.
+        // A backend without whole passes (WebGPU) should never pay that cost.
         let mut sess = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
         if sess.is_none() {
             *sess = Some(be.unet_session()?);
         }
         let s = sess.as_mut()?;
+        let _t = super::ops::timing::start(super::ops::timing::PASS);
+        let temb = self.time_embeddings(items, timestep);
+        let g = self.plan_graph(h, w, &temb, items.len())?;
         // Latents with zero channels up to what the plan's first convolution reads.
         let cp = self.conv_in.plan_cin();
         let padded: Vec<Vec<f32>> = items.iter().map(|it| pad_channels(it.latent, self.in_channels, cp)).collect();

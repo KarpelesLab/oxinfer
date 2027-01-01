@@ -102,17 +102,25 @@ for (const loraCache of [0, 1]) {
 // that evictions destroy only the selected convolution, never shared base layers.
 if (hasJspi) {
   const released = [];
+  const used = new Set();
   const gpu = Object.assign(Object.create(WebGpuHost.prototype), {
     maxBinding: Infinity, weights: [], freeWeightIds: [], bytesUploaded: 0, dummy: {},
     storage(data) {
       const bytes = data.slice();
       return { bytes, destroy: () => released.push(bytes) };
     },
-    conv() { throw new Error('use CPU'); },
-    matmul() { throw new Error('use CPU'); },
+    conv(x, d) { used.add(d.handle); throw new Error('use CPU'); },
+    matmul(x, t, n, jobs) { jobs.forEach(({ handle }) => used.add(handle)); throw new Error('use CPU'); },
     attention() { throw new Error('use CPU'); },
   });
   const g = await create(gpu);
+  // This per-op backend has no graph session. The tiny model executes only
+  // a few convolutions on it, so no other weights should have been uploaded.
+  g.sdLoad('/model');
+  g.sdSetInput(input, null, { strength: 1 });
+  await g.sdGenerate(params);
+  assert(used.size > 0);
+  assert.equal(gpu.weights.filter(Boolean).length, used.size);
   for (const loraCache of [0, 1]) {
     g.sdLoad('/model', [], { adapters, loraCache });
     assert.equal(gpu.weights.filter(Boolean).length, 0);

@@ -179,6 +179,13 @@ impl VaeDecoder {
         if super::ops::gpu_check::on() || crate::gpu::exact() {
             return None;
         }
+        // Check for a session before planning uploads the entire decoder.
+        let sess = self.gpu.session.get_or_init(|| std::sync::Mutex::new(None));
+        let mut sess = sess.lock().unwrap_or_else(|e| e.into_inner());
+        if sess.is_none() {
+            *sess = Some(be.unet_session()?);
+        }
+        let session = sess.as_mut()?;
         let _t = super::ops::timing::start(super::ops::timing::PASS);
         let mut g = Graph {
             tensors: vec![[h, w, self.conv_in.plan_cin()]],
@@ -209,11 +216,6 @@ impl VaeDecoder {
         g.ops
             .push(conv_op(&self.conv_out, x, y, Some((self.norm_out.plan_norm(), true)), None, false)?);
         g.output = y;
-        let sess = self.gpu.session.get_or_init(|| std::sync::Mutex::new(None));
-        let mut sess = sess.lock().unwrap_or_else(|e| e.into_inner());
-        if sess.is_none() {
-            *sess = Some(be.unet_session()?);
-        }
         let z = super::unet::pad_channels(z, self.latent_channels, self.conv_in.plan_cin());
         let item = Item {
             latent: &z,
@@ -221,7 +223,7 @@ impl VaeDecoder {
             ctx_len: 0,
         };
         let mut out = vec![Vec::new()];
-        sess.as_mut()?
+        session
             .forward(&g, std::slice::from_ref(&item), &mut out)
             .then(|| (out.pop().unwrap(), h, w))
     }
@@ -296,6 +298,9 @@ pub(crate) fn encode_on_device(e: &EncParts, slot: &PlanSlot, rgb: &[f32], h: us
         return Some(r);
     }
     let be = crate::gpu::active()?;
+    let sess = slot.session.get_or_init(|| std::sync::Mutex::new(be.unet_session()));
+    let mut sess = sess.lock().unwrap_or_else(|e| e.into_inner());
+    let session = sess.as_mut()?;
     let _t = super::ops::timing::start(super::ops::timing::PASS);
     let mut g = Graph {
         tensors: vec![[h, w, e.conv_in.plan_cin()]],
@@ -341,8 +346,6 @@ pub(crate) fn encode_on_device(e: &EncParts, slot: &PlanSlot, rgb: &[f32], h: us
     g.ops
         .push(conv_op(e.conv_out, x, y, Some((e.norm_out.plan_norm(), true)), None, false)?);
     g.output = y;
-    let sess = slot.session.get_or_init(|| std::sync::Mutex::new(be.unet_session()));
-    let mut sess = sess.lock().unwrap_or_else(|e| e.into_inner());
     let rgb = super::unet::pad_channels(rgb, e.conv_in.cin, e.conv_in.plan_cin());
     let item = Item {
         latent: &rgb,
@@ -350,7 +353,7 @@ pub(crate) fn encode_on_device(e: &EncParts, slot: &PlanSlot, rgb: &[f32], h: us
         ctx_len: 0,
     };
     let mut out = vec![Vec::new()];
-    sess.as_mut()?
+    session
         .forward(&g, std::slice::from_ref(&item), &mut out)
         .then(|| (out.pop().unwrap(), h, w))
 }
