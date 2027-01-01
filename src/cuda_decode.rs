@@ -967,6 +967,66 @@ fn gb10_iq_experts_match_half_gemm() {
     }
 }
 
+/// Partial prompt tiles and padded row strides must preserve both sums
+/// and leave padding untouched. Include multiple adapter strengths.
+#[test]
+fn gb10_lora_tiles_match_rows() {
+    let Some(be) = super::tests::backend() else { return };
+    if !be.integrated || be.sm != (12, 1) {
+        return;
+    }
+    let down = be.func("dlora_down").unwrap();
+    let down8 = be.func("dlora_down8").unwrap();
+    let up = be.func("dlora_up").unwrap();
+    let up8 = be.func("dlora_up8").unwrap();
+    let upload = |v: &[f32]| be.upload_bytes(v.as_ptr().cast(), v.len() * 4).unwrap();
+    let src = |n: u32| upload(&(0..n).map(|i| ((i * 137 % 131) as f32 - 65.) / 173.).collect::<Vec<_>>());
+    let read = |ptr, init: &[f32], reset: bool| {
+        let mut v = init.to_vec();
+        assert!(be.dtoh(&mut v, ptr));
+        if reset {
+            assert!(be.htod(ptr, init));
+        }
+        v.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+    };
+    for (rows, r, nch, n_out, has_gate) in [(33u32, 8u32, 1u32, 1025u32, 0u32), (48, 32, 12, 4096, 1), (63, 256, 4, 2555, 1)] {
+        let n_in = nch * 1024;
+        let (tx, tu, ty, tg) = (n_in + 12, r * nch + 4, n_out + 8, 3u32);
+        let (a, x, bt, gate) = (src(n_in * r), src(tx * rows), src(n_out * r), src(tg * rows));
+        let sc = upload(&(0..r).map(|i| f32::from_bits(i % 3)).collect::<Vec<_>>());
+        let st = upload(&[-0.75, 0., 1.25]);
+        let u0 = vec![7.5; (tu * rows) as usize];
+        let y0 = vec![-1.25; (ty * rows) as usize];
+        let (u, y) = (upload(&u0), upload(&y0));
+        assert!(be.launch3(down, (r * nch, 1, rows), 256, &mut args![a, x, u, n_in, r, tx, tu]));
+        let want = read(u, &u0, true);
+        assert!(be.launch3(
+            down8,
+            (r / 8, nch, rows.div_ceil(8)),
+            256,
+            &mut args![a, x, u, n_in, r, tx, tu, rows]
+        ));
+        assert!(want == read(u, &u0, false), "down {rows}x{r}");
+        assert!(be.launch3(
+            up,
+            (n_out.div_ceil(256), 1, rows),
+            256,
+            &mut args![bt, sc, st, u, y, gate, r, nch, n_out, has_gate, tu, ty, tg]
+        ));
+        let want = read(y, &y0, true);
+        assert!(be.launch3(
+            up8,
+            (n_out.div_ceil(256), 1, rows.div_ceil(8)),
+            256,
+            &mut args![bt, sc, st, u, y, gate, r, nch, n_out, has_gate, tu, ty, tg, rows]
+        ));
+        assert!(want == read(y, &y0, false), "up {rows}x{r}");
+        for ptr in [a, x, bt, gate, sc, st, u, y] {
+            super::mem_free(&be.cu, ptr);
+        }
+    }
+}
+
 /// Four-stream Qwen4 reads agree bit for bit with a Stream-K
 /// projection and dew_t. Include a short last tile and padded rows.
 #[test]
@@ -1858,6 +1918,7 @@ enum COp {
     /// `Op::LoraDown`: partial sums of `u = A x` over chunks of `LORA_CHUNK` inputs.
     LoraDown {
         f: F,
+        tile: F,
         a: P,
         x: P,
         u: P,
@@ -1865,7 +1926,6 @@ enum COp {
         r: u32,
         nch: u32,
     },
-    /// `Op::LoraUp`: `y += g sum_k u_k S_k bt_k` (`str`: the strengths).
     /// An affine Q4 matrix's offsets in a prefill plan: y += M S, S the rows' sums over each
     /// group of `group` values (`sum`: `dq4a_sums`, into `PfFuncs::qa`), M the matrix's n_out x
     /// gpr bf16 offsets at `off` (`fix`: `dq4a_fix`), after the GEMM of its codes.
@@ -1879,8 +1939,10 @@ enum COp {
         gpr: u32,
         group: u32,
     },
+    /// `Op::LoraUp`: `y += g sum_k u_k S_k bt_k` (`str`: the strengths).
     LoraUp {
         f: F,
+        tile: F,
         bt: P,
         sc: P,
         str: P,
@@ -2728,6 +2790,12 @@ struct PfFuncs {
     norm_rt: F,
     hc_norm: F,
     epi_q8: bool,
+}
+
+/// Eight prompt rows per LoRA tile. Narrow projections need longer
+/// prompts to fill GB10, and small Gated DeltaNet controls stay rowwise.
+fn lora_tiled(tile: F, t: usize, width: u32) -> bool {
+    !tile.is_null() && t >= if width >= 4096 { 32 } else { 128 }
 }
 
 /// The Gated DeltaNet block recurrence and the number of blocks per
@@ -4899,6 +4967,14 @@ impl CudaBackend {
         let kv_rows: Vec<usize> = g.kv.iter().map(|&(n, hd)| n * hd).collect();
         let kvout_len = 2 * tokens * kv_rows.iter().sum::<usize>();
         let kvout_off = region(kvout_len * 4);
+        let lora_tile = |name: &str, rank: usize, width: usize| {
+            if tokens >= 32 && self.sm == (12, 1) && self.integrated && (8..=256).contains(&rank) && rank.is_multiple_of(8) && width >= 1024
+            {
+                self.func(name)
+            } else {
+                Some(std::ptr::null_mut())
+            }
+        };
         let str_off = region(g.strengths.len().max(1) * 4);
         let str_p = P {
             a: A | str_off as u64,
@@ -5714,6 +5790,7 @@ impl CudaBackend {
                     }
                     Op::LoraDown { ref a, x, u, r, n_in } => ops.push(COp::LoraDown {
                         f: self.func("dlora_down")?,
+                        tile: lora_tile("dlora_down8", r, n_in)?,
                         a: cst(a),
                         x: byte(x),
                         u: byte(u),
@@ -5734,6 +5811,7 @@ impl CudaBackend {
                         let sc: Vec<f32> = scale.iter().map(|&i| f32::from_bits(i)).collect();
                         ops.push(COp::LoraUp {
                             f: self.func("dlora_up")?,
+                            tile: lora_tile("dlora_up8", r, n_out)?,
                             bt: cst(bt),
                             sc: cst(&sc),
                             str: str_p,
@@ -8287,7 +8365,9 @@ impl CudaPlan<'_> {
                 let (a, b, out) = (a.at(j), b.at(j), out.at(j));
                 be.launch(f, (n.div_ceil(256), 1), 256, &mut args![a, b, out, n, kind, p[0], p[1], p[2]])
             }
-            COp::LoraDown { f, a, x, u, n_in, r, nch } => {
+            COp::LoraDown {
+                f, a, x, u, n_in, r, nch, ..
+            } => {
                 let (a, x, u, z) = (a.a, x.at(j), u.at(j), 0u32);
                 be.launch(f, (r * nch, 1), 256, &mut args![a, x, u, n_in, r, z, z])
             }
@@ -8317,6 +8397,7 @@ impl CudaPlan<'_> {
                 r,
                 nch,
                 n_out,
+                ..
             } => {
                 let (bt, sc, st, u, y, gate, z) = (bt.a, sc.a, str.a, u.at(j), y.at(j), gate.at(j), 0u32);
                 let has_gate = (gate != 0) as u32;
@@ -10603,9 +10684,27 @@ impl CudaPlan<'_> {
             COp::GExperts { .. } if t > 1 => return self.launch_gx(op, 0, t),
             // The LoRA side paths over every token at once (grid z), each token's sums its
             // one-token launch's.
-            COp::LoraDown { f, a, x, u, n_in, r, nch } if t > 1 => {
+            COp::LoraDown {
+                f,
+                tile,
+                a,
+                x,
+                u,
+                n_in,
+                r,
+                nch,
+            } if t > 1 => {
                 let st = |p: P| (p.ts / 4) as u32;
                 let (aa, xa, ua, tx, tu) = (a.a, x.a, u.a, st(x), st(u));
+                if n_in.is_multiple_of(1024) && lora_tiled(tile, t, n_in) {
+                    let rows = t as u32;
+                    return be.launch3(
+                        tile,
+                        (r / 8, nch, rows.div_ceil(8)),
+                        256,
+                        &mut args![aa, xa, ua, n_in, r, tx, tu, rows],
+                    );
+                }
                 return be.launch3(f, (r * nch, 1, t as u32), 256, &mut args![aa, xa, ua, n_in, r, tx, tu]);
             }
             COp::LoraUp {
@@ -10619,10 +10718,20 @@ impl CudaPlan<'_> {
                 r,
                 nch,
                 n_out,
+                tile,
             } if t > 1 => {
                 let st = |p: P| (p.ts / 4) as u32;
                 let (bt, sc, sa, ua, ya, ga) = (bt.a, sc.a, str.a, u.a, y.a, gate.a);
                 let (tu, ty, tg, has_gate) = (st(u), st(y), st(gate), (ga != 0) as u32);
+                if lora_tiled(tile, t, n_out) {
+                    let rows = t as u32;
+                    return be.launch3(
+                        tile,
+                        (n_out.div_ceil(256), 1, rows.div_ceil(8)),
+                        256,
+                        &mut args![bt, sc, sa, ua, ya, ga, r, nch, n_out, has_gate, tu, ty, tg, rows],
+                    );
+                }
                 return be.launch3(
                     f,
                     (n_out.div_ceil(256), 1, t as u32),

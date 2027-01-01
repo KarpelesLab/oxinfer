@@ -3103,6 +3103,86 @@ extern "C" __global__ void dlora_up(const float* bt, const unsigned int* sc, con
     if (has_gate) acc *= dsig(gate[0]);
     y[o] += acc;
 }
+
+#if __CUDA_ARCH__ == 1210
+// Eight rank components by eight prompt rows per block. Keep dlora_down's
+// four FMAs per thread and its two reductions in the same order. The input
+// has whole chunks of 1024 and the rank is a multiple of eight.
+extern "C" __global__ void dlora_down8(const float* a, const float* x, float* u, unsigned int n_in, unsigned int r,
+                                       unsigned int tx, unsigned int tu, unsigned int rows) {
+    __shared__ float red[8][64];
+    unsigned int t0 = blockIdx.z * 8, k0 = blockIdx.x * 8, col = blockIdx.y * 1024 + threadIdx.x;
+    a += (size_t)k0 * n_in + col;
+    x += (size_t)t0 * tx + col;
+    u += (size_t)t0 * tu + blockIdx.y * r + k0;
+    float acc[8][8] = {};
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        float av[8], xv[8];
+#pragma unroll
+        for (int j = 0; j < 8; j++) av[j] = a[j * n_in + i * 256];
+#pragma unroll
+        for (int t = 0; t < 8; t++) xv[t] = t0 + t < rows ? x[t * tx + i * 256] : 0.f;
+#pragma unroll
+        for (int t = 0; t < 8; t++)
+#pragma unroll
+            for (int j = 0; j < 8; j++) acc[t][j] += av[j] * xv[t];
+    }
+#pragma unroll
+    for (int t = 0; t < 8; t++) {
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            float v = warp_sum(acc[t][j]);
+            if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5][t * 8 + j] = v;
+        }
+    }
+    __syncthreads();
+    unsigned int t = threadIdx.x / 8;
+    if (t < 8 && t0 + t < rows) {
+        float v = 0.f;
+#pragma unroll
+        for (int w = 0; w < 8; w++) v += red[w][threadIdx.x];
+        u[t * tu + threadIdx.x % 8] = v;
+    }
+}
+
+// Reuse each B coefficient over eight prompt rows. Chunk order, strength
+// indices, rank order and optional gate are the same as in dlora_up.
+extern "C" __global__ void dlora_up8(const float* bt, const unsigned int* sc, const float* str, const float* u, float* y,
+                                     const float* gate, unsigned int r, unsigned int nch, unsigned int n_out, unsigned int has_gate,
+                                     unsigned int tu, unsigned int ty, unsigned int tg, unsigned int rows) {
+    __shared__ float us[8][256];
+    unsigned int t0 = blockIdx.z * 8;
+    u += (size_t)t0 * tu;
+    y += (size_t)t0 * ty;
+    for (unsigned int i = threadIdx.x; i < 8 * r; i += blockDim.x) {
+        unsigned int t = i / r, k = i % r;
+        float v = 0.f;
+        if (t0 + t < rows)
+            for (unsigned int c = 0; c < nch; c++) v += u[t * tu + c * r + k];
+        us[t][k] = v * str[sc[k]];
+    }
+    __syncthreads();
+    unsigned int o = blockIdx.x * blockDim.x + threadIdx.x;
+    if (o >= n_out) return;
+    float acc[8] = {};
+#pragma unroll 8
+    for (unsigned int k = 0; k < r; k++) {
+        float b = bt[(size_t)k * n_out + o];
+#pragma unroll
+        for (int t = 0; t < 8; t++) acc[t] += us[t][k] * b;
+    }
+#pragma unroll
+    for (int t = 0; t < 8; t++) {
+        if (t0 + t >= rows) break;
+        // Round the gate product before the residual, as in dlora_up.
+        if (has_gate) acc[t] = __fmul_rn(acc[t], dsig(gate[(size_t)(t0 + t) * tg]));
+        y[t * ty + o] += acc[t];
+    }
+}
+
+#endif
+
 // Routed experts (`Experts::lora`): stacks [n_exp, r, ...]; `sel` holds the k ids then weights.
 // Grid z is the token of a multi-token step: its rows `t*` floats further (0 for one token).
 // u[s, c] = A_e[c] . x_s (x_s = x + s * xs): block (c, s).
