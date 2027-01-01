@@ -608,30 +608,37 @@ impl Unet {
 
         let (mut x, mut h, mut w) = self.conv_in.forward(latent, h, w, 1);
         let mut c = self.conv_in.cout;
-        let mut skips: Vec<(Vec<f32>, usize)> = vec![(x.clone(), c)];
+        // Keep the previous activation by moving it to the skip stack
+        // once its last reader on the down path has finished.
+        let mut skips = Vec::new();
         for b in &self.downs {
             for (j, r) in b.resnets.iter().enumerate() {
-                x = r.forward(&x, h, w, temb);
+                let y = r.forward(&x, h, w, temb);
+                skips.push((x, c));
+                x = y;
                 c = r.cout;
                 if let Some(a) = b.attns.get(j) {
                     x = a.forward(&x, h * w, &mut ctx);
                 }
-                skips.push((x.clone(), c));
             }
             if let Some(d) = &b.down {
                 let (y, oh, ow) = d.forward(&x, h, w, 2);
+                skips.push((x, c));
                 (x, h, w) = (y, oh, ow);
-                skips.push((x.clone(), c));
             }
         }
-        x = self.mid1.forward(&x, h, w, temb);
+        let y = self.mid1.forward(&x, h, w, temb);
+        skips.push((x, c));
+        x = y;
         x = self.mid_attn.forward(&x, h * w, &mut ctx);
         x = self.mid2.forward(&x, h, w, temb);
         for b in &self.ups {
             for (j, r) in b.resnets.iter().enumerate() {
                 let (s, cs) = skips.pop().expect("skip connections exhausted");
                 let cat = concat_channels(&x, c, &s, cs, h * w);
+                drop((x, s));
                 x = r.forward(&cat, h, w, temb);
+                drop(cat);
                 c = r.cout;
                 if let Some(a) = b.attns.get(j) {
                     x = a.forward(&x, h * w, &mut ctx);
