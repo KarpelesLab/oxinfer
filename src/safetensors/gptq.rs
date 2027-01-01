@@ -104,27 +104,12 @@ impl ModelFiles {
         if !matches!(s.dtype.as_str(), "BF16" | "F16") || s.shape != [rows, cols / group] {
             bail!("{scale}: expected BF16 or F16 [{rows}, {}]", cols / group);
         }
-        let scales = self
-            .f32(&scale)?
-            .into_iter()
-            .map(|v| {
-                let d = half::f16::from_f32(v);
-                if !v.is_finite() || v < 0. || d.to_f32() != v {
-                    bail!("{scale}: invalid or unrepresentable Q4 scale {v}");
-                }
-                Ok(d.to_bits())
-            })
-            .collect::<Result<Vec<_>>>()?;
         for n in [&packed, &scale, &shape] {
             self.note_use(n, true, false);
         }
-        Ok(Some(crate::quant::from_symmetric_q4(
-            self.bytes(&packed)?,
-            &scales,
-            rows,
-            cols,
-            group,
-        )))
+        crate::quant::from_symmetric_q4(self.bytes(&packed)?, self.bytes(&scale)?, s.dtype == "F16", rows, cols, group)
+            .map(Some)
+            .map_err(|v| anyhow::anyhow!("{scale}: invalid or unrepresentable Q4 scale {v}"))
     }
 }
 
@@ -223,6 +208,22 @@ mod tests {
             assert!(matches!(table, Table::Bf16(_)));
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn checked_scale_conversion() {
+        use crate::quant::from_symmetric_q4;
+        let make = |bits: u16, half| from_symmetric_q4(&[0x88; 64], &bits.to_le_bytes(), half, 1, 128, 128);
+        for v in [0.0, 0.015625, 1., 128.] {
+            let f = half::f16::from_f32(v).to_bits();
+            let b = half::bf16::from_f32(v).to_bits();
+            assert_eq!(&make(f, true).unwrap().scales[..], &[f; 4]);
+            assert_eq!(&make(b, false).unwrap().scales[..], &[f; 4]);
+        }
+        for v in [f32::NAN, f32::INFINITY, -1., 1e-30, 1e30] {
+            assert!(make(half::bf16::from_f32(v).to_bits(), false).is_err());
+        }
+        assert!(make(half::f16::INFINITY.to_bits(), true).is_err());
     }
 
     #[test]

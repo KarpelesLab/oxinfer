@@ -1875,13 +1875,29 @@ fn affine_q4<'a, const MLX: bool>(
 
 /// Symmetric compressed-tensors INT4 already uses Q4_0's offset of eight.
 /// Rearrange the nibbles and repeat each group's scale for its 32-value blocks.
-pub(crate) fn from_symmetric_q4(packed: &[u8], scales: &[u16], n_out: usize, n_in: usize, group: usize) -> Q4Matrix {
+/// Read F16 or BF16 scales directly alongside the codes. On error, return
+/// one offending scale that cannot be represented exactly.
+pub(crate) fn from_symmetric_q4(
+    packed: &[u8],
+    scales: &[u8],
+    half: bool,
+    n_out: usize,
+    n_in: usize,
+    group: usize,
+) -> Result<Q4Matrix, f32> {
     let n = n_out.checked_mul(n_in).expect("Q4 dimensions overflow");
     assert!(group != 0 && group.is_multiple_of(QBLOCK) && n_in.is_multiple_of(group));
     assert_eq!(packed.len(), n / 2);
-    assert_eq!(scales.len(), n / group);
-    let mut q = PageVec::<u8>::zeroed(n / 2);
-    let mut sc = PageVec::<u16>::zeroed(n / QBLOCK);
+    assert_eq!(scales.len(), n / group * 2);
+    let scales = scales.as_chunks::<2>().0;
+    let invalid = std::sync::OnceLock::new();
+    // Every element is overwritten by the group workers. Let them fault
+    // in their own pages instead of zeroing the matrix on the loader.
+    let mut q = PageVec::<u8>::zeroed_state(n / 2);
+    let mut sc = PageVec::<u16>::zeroed_state(n / QBLOCK);
+    if crate::huge_alloc::hinted(q.alloc_bytes()) {
+        crate::huge_alloc::advise(q.as_mut_ptr(), q.alloc_bytes());
+    }
     let (qp, sp) = (SendPtr(q.as_mut_ptr()), SendPtr(sc.as_mut_ptr()));
     let per = (256 * 1024 / group).max(1);
     let repeat = group / QBLOCK;
@@ -1897,7 +1913,13 @@ pub(crate) fn from_symmetric_q4(packed: &[u8], scales: &[u16], n_out: usize, n_i
             )
         };
         for (block, &scale) in out.chunks_exact_mut(repeat).zip(&scales[start..]) {
-            block.fill(scale);
+            let v = mlx_f32(u16::from_le_bytes(scale), half);
+            let d = f32_to_f16(v);
+            if !v.is_finite() || v < 0. || f16_to_f32(d) != v {
+                let _ = invalid.set(v);
+                return;
+            }
+            block.fill(d);
         }
         #[cfg(target_arch = "x86_64")]
         if crate::kernels::simd::avx2() {
@@ -1906,13 +1928,16 @@ pub(crate) fn from_symmetric_q4(packed: &[u8], scales: &[u16], n_out: usize, n_i
         }
         repack(src, dst);
     });
-    Q4Matrix {
+    if let Some(v) = invalid.into_inner() {
+        return Err(v);
+    }
+    Ok(Q4Matrix {
         q: q.into(),
         scales: sc.into(),
         n_out,
         n_in,
         offsets: None,
-    }
+    })
 }
 
 fn repack(src: &[u8], dst: &mut [u8]) {
