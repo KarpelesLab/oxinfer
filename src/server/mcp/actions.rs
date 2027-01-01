@@ -29,7 +29,7 @@ pub(super) fn tools(_ctx: &Context<'_>) -> Vec<Value> {
         }
         if matches!(
             name,
-            "chat" | "generate_image" | "edit_image" | "speech" | "isolate_audio" | "segment" | "depth"
+            "chat" | "generate_image" | "edit_image" | "speech" | "isolate_audio" | "segment" | "depth" | "embeddings"
         ) {
             props["file_mode"] = file_mode.clone();
         }

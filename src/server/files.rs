@@ -44,7 +44,20 @@ fn denied() -> ApiError {
     ApiError::new(403, "missing, invalid or expired file signature").code("invalid_file_signature")
 }
 
-fn upload_limit(api: &Api) -> usize {
+pub(super) fn available(api: &Api, req: &ApiRequest) -> bool {
+    owner(api, req).is_ok()
+}
+
+pub(super) fn limits(api: &Api, req: &ApiRequest) -> Value {
+    if !available(api, req) {
+        return json!({"enabled":false});
+    }
+    json!({"enabled":true, "max_upload_bytes":upload_limit(api), "max_request_bytes":api.opts.max_body,
+        "max_files":MAX_FILES, "capacity_bytes":MAX_BYTES, "max_pending_per_owner":MAX_PENDING,
+        "ttl_seconds":TTL, "url_ttl_seconds":URL_TTL, "upload_method":"PUT", "file_mode":["inline","reference"]})
+}
+
+pub(super) fn upload_limit(api: &Api) -> usize {
     api.opts.max_body.min(MAX_BYTES)
 }
 

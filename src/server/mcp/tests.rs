@@ -125,6 +125,7 @@ fn discover_and_modern_metadata() {
     let v = send(&api, &r, 200);
     assert_eq!(v["result"]["resultType"], "complete");
     assert_eq!(v["result"]["structuredContent"]["role"], "anonymous");
+    assert_eq!(v["result"]["structuredContent"]["temporary_files"]["enabled"], false);
     assert!(v["result"]["structuredContent"].get("machine").is_none());
 }
 
@@ -911,6 +912,11 @@ fn temporary_files_use_the_callers_api_credentials_and_signed_http_content() {
     let api = server(&dir, "api_key=boot");
     let user = api.add_key(None, crate::server::KeyRole::User).unwrap();
     let call = |name: &str, args: Value, key: &str| rpc(&api, "tools/call", json!({"name":name,"arguments":args}), key)["result"].clone();
+    let info = call("oxinfer_system", json!({}), &user);
+    let files = &info["structuredContent"]["temporary_files"];
+    assert_eq!(files["enabled"], true);
+    assert_eq!(files["upload_method"], "PUT");
+    assert_eq!(files["max_upload_bytes"], api.opts.max_body);
     let reserve = call(
         "oxinfer_create_file",
         json!({"filename":"clip.wav","content_type":"audio/wav","bytes":4}),

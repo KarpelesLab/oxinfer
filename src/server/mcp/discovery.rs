@@ -614,6 +614,7 @@ fn system(ctx: &Context<'_>) -> Result {
         "catalog":true,
         "catalog_hardware":ctx.admin,
         "downloaded_only":ctx.user,
+        "temporary_files":crate::server::files::limits(ctx.api,ctx.req),
         "response_storage":crate::server::openai::responses::store::available(ctx.api,ctx.req),
         "inference":"Use IDs from oxinfer_models. Filter by action and check the actions array for suggested tools. An empty array means no known route."
     });

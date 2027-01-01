@@ -979,13 +979,23 @@ fn handle(api: &Arc<Api>, tls: &Tls, req: &Request) -> Response {
     r.proxied = PROXY_HEADERS.iter().any(|k| h.get(k).is_some());
     let resp = match api.handle(&r) {
         Output::Full(full) => {
-            let mut resp = Response::new(status(full.status)).header("Content-Type", full.content_type.clone());
-            if r.path.starts_with("/v1/files/") || r.path.starts_with("/files/") || matches!(r.path.as_str(), "/files" | "/v1/files") {
-                resp = resp
-                    .header("Cache-Control", "private, no-store")
-                    .header("X-Content-Type-Options", "nosniff")
-                    .header("Referrer-Policy", "no-referrer");
-                if r.path.ends_with("/content") && r.method == "GET" && full.status == 200 {
+            let files =
+                r.path.starts_with("/v1/files/") || r.path.starts_with("/files/") || matches!(r.path.as_str(), "/files" | "/v1/files");
+            let download = files && r.path.ends_with("/content") && r.method.eq_ignore_ascii_case("GET") && full.status == 200;
+            // A client chooses the MIME type at upload time. Never let that
+            // turn a signed download into executable content on the UI origin.
+            let mime = full.content_type.as_str();
+            let safe = mime.starts_with("audio/")
+                || mime.starts_with("video/")
+                || matches!(
+                    mime,
+                    "image/png" | "image/jpeg" | "image/webp" | "image/bmp" | "image/gif" | "text/plain"
+                );
+            let ct = if download && !safe { "application/octet-stream" } else { mime };
+            let mut resp = Response::new(status(full.status)).header("Content-Type", ct.to_string());
+            if files {
+                resp = resp.header("Cache-Control", "private, no-store");
+                if download {
                     resp = resp
                         .header("Content-Security-Policy", "default-src 'none'; sandbox")
                         .header("Content-Disposition", "attachment");
@@ -1009,7 +1019,7 @@ fn handle(api: &Arc<Api>, tls: &Tls, req: &Request) -> Response {
                 };
                 resp = resp.header("Cache-Control", cc);
             }
-            if api.options().web {
+            if files || api.options().web {
                 resp = resp
                     .header("X-Content-Type-Options", "nosniff")
                     .header("Referrer-Policy", "no-referrer");
