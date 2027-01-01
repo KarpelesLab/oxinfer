@@ -110,6 +110,8 @@ mod tests {
             "lora.a=",
             "lora_cache=17",
             "lora_cache=-1",
+            "lora_cache_mb=-1",
+            "lora_cache_mb=18446744073709551615",
         ] {
             assert!(ModelSpec::parse(&format!("sd=org/repo,{s}")).is_err(), "{s}");
         }

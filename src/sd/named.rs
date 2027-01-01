@@ -19,6 +19,13 @@ fn capacity(s: &str) -> Result<usize> {
         .context("lora_cache must be a number of blends from 0 to 16")
 }
 
+fn cache_bytes(s: &str) -> Result<u64> {
+    s.parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(1 << 20))
+        .context("lora_cache_mb must be a nonnegative whole number of MiB")
+}
+
 pub(crate) fn check_registrations<'a>(opts: impl IntoIterator<Item = (&'a str, &'a str)>) -> Result<()> {
     let mut seen = std::collections::HashSet::new();
     for (key, file) in opts {
@@ -31,6 +38,8 @@ pub(crate) fn check_registrations<'a>(opts: impl IntoIterator<Item = (&'a str, &
             ensure!(seen.insert(id), "duplicate LoRA ID {id}");
         } else if key == "lora_cache" {
             capacity(file)?;
+        } else if key == "lora_cache_mb" {
+            cache_bytes(file)?;
         }
     }
     Ok(())
@@ -77,6 +86,7 @@ impl SdModel {
         let (mut device, mut fixed, mut gpu_pass) = (crate::platform::DevicePref::Auto, Vec::new(), None);
         let mut files = Vec::new();
         let mut cache = 1;
+        let mut limit = u64::MAX;
         for &(key, value) in opts {
             match key {
                 "device" => {
@@ -84,12 +94,13 @@ impl SdModel {
                 }
                 "lora" => fixed.push(LoraSpec::parse(value)?),
                 "lora_cache" => cache = capacity(value)?,
+                "lora_cache_mb" => limit = cache_bytes(value)?,
                 "gpu_pass" => gpu_pass = Some(crate::sd::parse_flag("gpu_pass", value)?),
                 k => {
                     if let Some(id) = k.strip_prefix("lora.") {
                         files.push((id.to_owned(), PathBuf::from(value)));
                     } else {
-                        bail!("unknown Stable Diffusion option {k:?} (device, lora, lora.ID, lora_cache, gpu_pass)");
+                        bail!("unknown Stable Diffusion option {k:?} (device, lora, lora.ID, lora_cache, lora_cache_mb, gpu_pass)");
                     }
                 }
             }
@@ -102,8 +113,10 @@ impl SdModel {
         let m = if files.is_empty() {
             Self::Fixed(Box::new(Pipeline::load_with_loras(&dir, &fixed, &mut |_| {})?))
         } else {
+            let mut pipe = AdapterPipeline::load(&dir, &fixed, cache, &mut |_| {})?;
+            pipe.set_cache_weight_limit(limit);
             Self::Selectable {
-                pipe: Box::new(AdapterPipeline::load(&dir, &fixed, cache, &mut |_| {})?),
+                pipe: Box::new(pipe),
                 files,
             }
         };

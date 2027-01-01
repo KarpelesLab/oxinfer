@@ -374,6 +374,7 @@ impl Loras {
             HashMap::new()
         };
         let mut by_weight: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut weight_bytes = 0u64;
         for (i, (p, path, k)) in me.targets.iter().enumerate() {
             if *p != part {
                 continue;
@@ -417,7 +418,14 @@ impl Loras {
                 }
             }
             m.state.store(2, Ordering::Relaxed);
-            by_weight.entry(w).or_default().push(i);
+            // Several adapters can modify the same matrix. The blend
+            // stores just one copy, with two bytes per bf16 element.
+            let patches = by_weight.entry(w).or_default();
+            if patches.is_empty() {
+                let size = ws.iter().fold(2u64, |n, &d| n.saturating_mul(d as u64));
+                weight_bytes = weight_bytes.saturating_add(size);
+            }
+            patches.push(i);
         }
         if by_weight.is_empty() {
             return Ok(None);
@@ -425,6 +433,7 @@ impl Loras {
         Ok(Some(Patches {
             loras: self.clone(),
             by_weight,
+            weight_bytes,
         }))
     }
 
@@ -483,6 +492,7 @@ impl Loras {
 pub struct Patches {
     loras: Arc<Loras>,
     by_weight: HashMap<String, Vec<usize>>,
+    pub(super) weight_bytes: u64,
 }
 
 impl Patches {

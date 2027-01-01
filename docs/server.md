@@ -281,8 +281,11 @@ ordered mix with its strengths. Save it with the seed to repeat an image.
   on the model. Fixed adapters apply first and stay active across requests.
 * The server keeps one recent mix per loaded model by default. Set
   `lora_cache=0` to release it after each request, or choose a count up to
-  16 for frequent switching. Check [memory and performance](stable-diffusion.md#switching-loras)
-  before increasing it. Reload the model after replacing a registered file.
+  16 for frequent switching. Add `lora_cache_mb=512` to also limit the cached
+  changed weight matrices to 512 MiB. A larger mix can run once and is then
+  released. Budget separately for device copies, scratch memory and the
+  active request. See [memory and performance](stable-diffusion.md#switching-loras).
+  Reload the model after replacing a registered file.
 * This works with SD 1.x, 2.x, SD-Turbo and SDXL. Other pipelines have
   their own adapter formats. In a cluster, one node must offer the whole
   mix under that model ID. Configure the same IDs consistently across nodes.
@@ -3367,7 +3370,7 @@ Model options: those of the engine for chat models (`quant`, `device`, `mmap`, `
 `draft`, `mtp`, `lookup`, `prompt_cache`, `max_context`, `prefill_chunk`, `prompt_reuse`, `prompt_cut_min`, `gpu_decode`, `gpu_chain`, ...; see
 [As a library](library.md#as-a-library)),
 of the loader for the other kinds (Whisper `encoder` / `decoder` precision, Orpheus `snac` and
-`quant`, FLUX `transformer` / `base`, Stable Diffusion [`lora`, `lora.ID`, `lora_cache`](#per-request-stable-diffusion-loras) and `gpu_pass`, ...), and:
+`quant`, FLUX `transformer` / `base`, Stable Diffusion [`lora`, `lora.ID`, `lora_cache`, `lora_cache_mb`](#per-request-stable-diffusion-loras) and `gpu_pass`, ...), and:
 
 | Key | Meaning |
 |---|---|

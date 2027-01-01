@@ -423,8 +423,12 @@ The server queues requests for one image model. Each sees only its own mix.
 For a single style, a fixed merge has the smallest memory footprint. The
 switchable path keeps the original checkpoint mapped and needs extra RAM
 and device memory for changed layers, even with caching disabled. A
-high-coverage adapter may change most of a UNet. Cache capacity counts
-mixes, so budget for their actual size. Neither mode adds a LoRA matrix
+high-coverage adapter may change most of a UNet. In Rust,
+`studio.set_cache_weight_limit(bytes)` adds a byte limit to the blend count.
+`studio.cached_blends()` and `studio.cached_weight_bytes()` report the current
+count and the size of changed bf16 matrices. Overlapping updates within a
+blend count once. Padding, accelerator copies, activations and the active
+request need separate headroom. Neither mode adds a LoRA matrix
 multiplication to each denoising step. Use `examples/sd_switch.rs` to time
 the first and subsequent uses on your hardware and compare the pixels.
 

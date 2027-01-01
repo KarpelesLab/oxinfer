@@ -83,6 +83,7 @@ impl Source {
 #[derive(Default)]
 struct Blend {
     specs: Vec<LoraSpec>,
+    weight_bytes: u64,
     unet: Option<Unet>,
     text: Option<ClipText>,
     text2: Option<ClipText>,
@@ -93,16 +94,26 @@ impl Blend {
         self.specs.len() == specs.len() && self.specs.iter().zip(specs).all(|(a, b)| a.path == b.path && a.scale == b.scale)
     }
 
-    fn build(sources: &[Source], specs: Vec<LoraSpec>, report: &mut dyn FnMut(&str)) -> Result<Self> {
+    fn build(sources: &[Source], specs: Vec<LoraSpec>, report: &mut dyn FnMut(&str), reserve: impl FnOnce(u64)) -> Result<Self> {
         let set = Arc::new(Loras::open(&specs)?);
         let mut blend = Self {
             specs,
             ..Default::default()
         };
+        let mut changes = Vec::new();
         for source in sources {
             let Some(patches) = set.resolve(source.part, &source.weights)? else {
                 continue;
             };
+            blend.weight_bytes = blend.weight_bytes.saturating_add(patches.weight_bytes);
+            changes.push((source, patches));
+        }
+        // Resolve shapes first. A missing file or incompatible layer should
+        // not push a usable blend out of the cache. Evict before allocating.
+        if !changes.is_empty() {
+            reserve(blend.weight_bytes);
+        }
+        for (source, patches) in changes {
             let t = source.weights.for_request(Some(patches));
             match source.part {
                 Part::Unet => blend.unet = Some(Unet::from_config(&source.config, t)?),
@@ -150,6 +161,7 @@ pub struct AdapterPipeline {
     sources: Vec<Source>,
     recent: VecDeque<Blend>,
     capacity: usize,
+    weight_limit: u64,
 }
 
 impl AdapterPipeline {
@@ -163,12 +175,35 @@ impl AdapterPipeline {
             sources,
             recent: VecDeque::new(),
             capacity,
+            weight_limit: u64::MAX,
         })
     }
 
     /// The base with its fixed merge. Generating directly on it skips the blend cache.
     pub fn base(&self) -> &Pipeline {
         &self.pipe
+    }
+
+    /// Additional blends kept warm, excluding the base.
+    pub fn cached_blends(&self) -> usize {
+        self.recent.len()
+    }
+
+    /// Bytes of changed bf16 matrices across cached blends. This counts a
+    /// matrix once per blend even when several adapters change it. It excludes
+    /// shared weights, accelerator copies, padding and session workspaces.
+    pub fn cached_weight_bytes(&self) -> u64 {
+        self.recent.iter().map(|b| b.weight_bytes).sum()
+    }
+
+    /// Limit the cache by changed matrix bytes as well as blend count.
+    /// Lowering the limit releases older blends immediately. A blend larger
+    /// than this limit can still run, but is discarded after the call.
+    pub fn set_cache_weight_limit(&mut self, bytes: u64) {
+        self.weight_limit = bytes;
+        while self.cached_weight_bytes() > bytes {
+            self.recent.pop_front();
+        }
     }
 
     /// Release cached weights and device sessions. Use before replacing an adapter file.
@@ -193,11 +228,12 @@ impl AdapterPipeline {
         let mut blend = if let Some(i) = self.recent.iter().position(|b| b.matches(&specs)) {
             self.recent.remove(i).unwrap()
         } else {
-            // Evict before allocating the next set of matrices and device plans.
-            if self.recent.len() == self.capacity {
-                self.recent.pop_front();
-            }
-            Blend::build(&self.sources, specs, report)?
+            let mut used = self.cached_weight_bytes();
+            Blend::build(&self.sources, specs, report, |bytes| {
+                while !self.recent.is_empty() && (self.recent.len() >= self.capacity || used > self.weight_limit.saturating_sub(bytes)) {
+                    used -= self.recent.pop_front().unwrap().weight_bytes;
+                }
+            })?
         };
         let result = {
             if let Some(u) = &blend.unet {
@@ -216,7 +252,7 @@ impl AdapterPipeline {
             };
             run(active.pipe)
         };
-        if self.capacity > 0 {
+        if self.capacity > 0 && blend.weight_bytes <= self.weight_limit {
             self.recent.push_back(blend);
         }
         result
@@ -288,6 +324,40 @@ mod tests {
             assert!(pipeline.recent[0].matches(&specs[1..]));
             pipeline.clear();
             assert!(pipeline.recent.is_empty());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn cache_budgets_count_distinct_changed_matrices() -> Result<()> {
+        crate::gpu::on_cpu(|| {
+            let dir = crate::testdir::TestDir::new("sd-blend-weight-limit");
+            tiny::write_pipeline(dir.path())?;
+            let file = dir.join("ink.safetensors");
+            tiny::write_lora(&file)?;
+            let mut p = AdapterPipeline::load(dir.path(), &[], 3, &mut |_| {})?;
+            let a = LoraSpec::new(&file, 0.25);
+            let b = LoraSpec::new(&file, 0.75);
+            let both = [a.clone(), b.clone()];
+            let bytes = 2 * (32 * 4 * 9 + tiny::CROSS * tiny::CROSS) as u64;
+            p.set_cache_weight_limit(bytes * 2);
+            for sel in [&both[..], std::slice::from_ref(&a), std::slice::from_ref(&b)] {
+                p.with_loras(sel, &mut |_| {}, |_| Ok(()))?;
+            }
+            assert_eq!(p.cached_blends(), 2);
+            assert_eq!(p.cached_weight_bytes(), bytes * 2);
+            assert!(p.recent[0].matches(std::slice::from_ref(&a)));
+            p.set_cache_weight_limit(bytes);
+            assert_eq!(p.cached_blends(), 1);
+            assert!(
+                p.with_loras(&[LoraSpec::new(dir.join("absent"), 1.)], &mut |_| {}, |_| Ok(()))
+                    .is_err()
+            );
+            p.with_loras(&[b], &mut |_| panic!("unexpected eviction"), |_| Ok(()))?;
+            p.set_cache_weight_limit(bytes - 1);
+            p.with_loras(&both, &mut |_| {}, |_| Ok(()))?;
+            assert_eq!(p.cached_weight_bytes(), 0);
+            assert_eq!(p.cached_blends(), 0);
             Ok(())
         })
     }
