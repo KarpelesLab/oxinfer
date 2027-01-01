@@ -1589,6 +1589,9 @@ mod tests {
         let mut quiet = |_: &crate::engine::Delta| Flow::Continue;
         let mut run = |split: bool| {
             let mut o = EngineOptions::default();
+            // Compare session reuse from the same cold start. Only the
+            // unsplit engine could restore a previous run's disk snapshot.
+            o.prompt_cache = None;
             o.set("device", "cpu").unwrap();
             // (The whole model decodes plainly too: the comparison is of the same decoding.)
             o.set("draft", "none").unwrap();
