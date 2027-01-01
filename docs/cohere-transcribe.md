@@ -282,6 +282,13 @@ their previous tokens on 20.63 and 123.79 seconds of English. On the longer
 input total time went from 1,274 to 984 ms for Q8 and 1,308 to 1,010 ms
 for Q4, each the median of two warm runs.
 
+The encoder's attention kernel now allocates threadgroup storage for each
+head width. For the released 160-wide heads, the queries and partial sums
+use 12.5 KiB per group, down from 20 KiB. Repeating the same BF16 comparison
+with only this change reduced encoder time from 135 to 132 ms for one chunk,
+441 to 427 ms for three, and 1,439 to 1,392 ms for nine. The full transcript
+JSON matched byte for byte on all three inputs.
+
 ### DGX Spark (GB10)
 
 One DGX Spark (GB10, sm_121, 20 Arm cores), December 9, the machine's cluster server idle; 321.3

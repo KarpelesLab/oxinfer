@@ -256,11 +256,14 @@ kernel void ca_qk(device float* q [[buffer(0)]], device float* k [[buffer(1)]], 
 #define CA_QPS 4
 struct CohAT { uint n; uint d; uint hd; uint _p; };
 // (ND = hd / 32 a compile-time constant: the per-lane accumulators indexed by runtime bounds
-// went to stack memory, 25x slower.)
+// went to stack memory, 25x slower.) Right-size the threadgroup arrays as well:
+// the released 160-wide heads need 12.5 KiB for qs and part together, versus
+// 20 KiB with padding to the widest supported head.
 template <uint ND>
 inline void ca_attn_body(device const float* q, device const float* k, device const float* v, device float* o,
                          constant CohAT& p, uint2 g, uint sg, uint lane, uint tid,
-                         threadgroup float4 (*qs)[64], threadgroup float (*ml)[CA_QPS][2], threadgroup float (*part)[CA_QPS][256]) {
+                         threadgroup float4 (*qs)[8 * ND],
+                         threadgroup float (*ml)[CA_QPS][2], threadgroup float (*part)[CA_QPS][32 * ND]) {
     uint row0 = g.x * CA_QPS, h = g.y;
     constexpr uint hd4 = ND * 8, nd = ND;
     for (uint t = tid; t < CA_QPS * hd4; t += 128) {
@@ -336,9 +339,9 @@ kernel void ca_attn_##ND(device const float* q [[buffer(0)]], device const float
                          device float* o [[buffer(3)]], constant CohAT& p [[buffer(4)]], \
                          uint2 g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], \
                          uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]) { \
-    threadgroup float4 qs[CA_QPS][64]; \
+    threadgroup float4 qs[CA_QPS][8 * ND]; \
     threadgroup float ml[4][CA_QPS][2]; \
-    threadgroup float part[4][CA_QPS][256]; \
+    threadgroup float part[4][CA_QPS][32 * ND]; \
     ca_attn_body<ND>(q, k, v, o, p, g, sg, lane, tid, qs, ml, part); }
 CA_ATTN(2) CA_ATTN(4) CA_ATTN(5) CA_ATTN(8)
 
