@@ -197,6 +197,45 @@ impl Case<'_> {
     }
 }
 
+// Dense Gemma's full-attention projections reach the DFloat11 size floor.
+// Find the smallest whole-model budget without depending on a particular
+// driver's cache layout. At that boundary the model must hold fewer bytes
+// than on a roomy card and still produce the exact native BF16 logits.
+fn compressed_boundary(dir: &Path) {
+    let model = tiny_gemma(dir, false, 32);
+    let case = Case {
+        name: "gemma4 dense",
+        dir: &model,
+        p: prompt(45, 3, GEMMA_VOCAB as u32),
+        head: 2 * GEMMA_VOCAB as u64 * 256,
+    };
+    let whole = case.whole_card::<Model>();
+    let trace = |mb| {
+        oxinfer::cuda::set_card(Some(mb * MB), 0);
+        let missed = oxinfer::gpu::decode::plan_no_room_count();
+        let m = <Model as Split>::load(&model);
+        let mut s = m.new_session();
+        let mut logits = m.forward(&mut s, &case.p);
+        logits.extend(m.forward(&mut s, &case.p[..1]));
+        logits.extend(m.forward(&mut s, &case.p[1..2]));
+        assert!(m.device_layers().is_none());
+        assert_eq!(missed, oxinfer::gpu::decode::plan_no_room_count());
+        assert!(logits.iter().all(|v| v.is_finite()));
+        let held = oxinfer::cuda::card_held();
+        assert!(held > case.head);
+        drop(s);
+        drop(m);
+        assert_eq!(oxinfer::cuda::card_held(), 0);
+        (held, logits.into_iter().map(f32::to_bits).collect::<Vec<_>>())
+    };
+    let (native, expected) = trace(whole + 2048);
+    let (compressed, actual) = trace(whole);
+    assert!(compressed < native, "{whole} MiB: {compressed} bytes vs {native} native");
+    assert_eq!(actual, expected);
+    assert!(matches!(case.run::<Model>(whole - 1), Ran::Split(_)));
+    oxinfer::cuda::set_card(None, 0);
+}
+
 #[test]
 fn whole_or_split_near_the_threshold() {
     // (A plan without room is counted, not waited for: no other process frees the test's card.)
@@ -238,5 +277,13 @@ fn whole_or_split_near_the_threshold() {
         head: 2 * GEMMA_VOCAB as u64 * 256,
     }
     .check::<Model>();
+    if !plat
+        .gpus
+        .iter()
+        .any(|g| g.kind == oxinfer::platform::GpuKind::Cuda && g.unified_memory)
+        && std::env::var("OXINFER_CUDA_DFLOAT11").map_or(true, |v| v == "auto")
+    {
+        compressed_boundary(&dir);
+    }
     std::fs::remove_dir_all(&dir).ok();
 }
