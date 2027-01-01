@@ -222,7 +222,7 @@ impl GgmlType {
     }
     /// Bytes per block.
     #[inline]
-    pub fn type_size(self) -> usize {
+    pub const fn type_size(self) -> usize {
         use GgmlType::*;
         match self {
             F32 => 4,

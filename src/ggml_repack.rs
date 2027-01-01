@@ -66,7 +66,7 @@ struct Layout {
     pieces: &'static [(usize, usize)],
 }
 
-fn layout(kind: GgmlType) -> Option<Layout> {
+const fn layout(kind: GgmlType) -> Option<Layout> {
     Some(match kind {
         GgmlType::Q8_0 => Layout {
             fields: &[(0, 2, false)],
@@ -90,41 +90,51 @@ fn layout(kind: GgmlType) -> Option<Layout> {
     })
 }
 
-/// Every byte of a plain block of row `i` and its offset in the interleaved block of four:
-/// `f(plain offset, interleaved offset)`.
-fn each_byte(kind: GgmlType, i: usize, mut f: impl FnMut(usize, usize)) {
-    let l = layout(kind).expect("an interleaved kind");
-    let mut o = 0;
-    for &(src, len, by_byte) in l.fields {
-        for j in 0..len {
-            f(src + j, o + if by_byte { 4 * j + i } else { len * i + j });
+/// Interleave whole four-byte pieces, from the four source rows in turn.
+/// Fixed block lengths keep the bounds checks outside the copy loops.
+#[inline(always)]
+fn interleave_blocks<const BS: usize>(layout: Layout, src: &[u8], dst: &mut [u8]) {
+    let rows = src.as_chunks::<BS>().0;
+    let n = rows.len() / 4;
+    debug_assert!(src.len() == n * 4 * BS && dst.len() == src.len());
+    for (b, out) in dst.chunks_exact_mut(4 * BS).enumerate() {
+        let row = [&rows[b], &rows[n + b], &rows[2 * n + b], &rows[3 * n + b]];
+        let mut o = 0;
+        for &(start, len, by_byte) in layout.fields {
+            if by_byte {
+                for j in start..start + len {
+                    for x in row {
+                        out[o] = x[j];
+                        o += 1;
+                    }
+                }
+            } else {
+                for x in row {
+                    out[o..o + len].copy_from_slice(&x[start..start + len]);
+                    o += len;
+                }
+            }
         }
-        o += 4 * len;
-    }
-    for &(src, len) in l.pieces {
-        for j in 0..len {
-            f(src + j, o + 16 * (j / 4) + 4 * i + j % 4);
+        for &(start, len) in layout.pieces {
+            for j in (start..start + len).step_by(4) {
+                for x in row {
+                    out[o..o + 4].copy_from_slice(&x[j..j + 4]);
+                    o += 4;
+                }
+            }
         }
-        o += 4 * len;
     }
 }
 
 /// One group of four plain rows (`src`, `4 * row_bytes`) interleaved into `dst` (as long).
 fn interleave_group(kind: GgmlType, src: &[u8], dst: &mut [u8]) {
-    let (rb, ts) = (src.len() / 4, kind.type_size());
-    // The block's byte map, once.
-    let mut map = [[0u16; 256]; 4];
-    for (i, m) in map.iter_mut().enumerate() {
-        each_byte(kind, i, |p, o| m[p] = o as u16);
-    }
-    for b in 0..rb / ts {
-        let o = &mut dst[4 * b * ts..4 * (b + 1) * ts];
-        for (i, m) in map.iter().enumerate() {
-            let s = &src[i * rb + b * ts..i * rb + (b + 1) * ts];
-            for (p, &v) in s.iter().enumerate() {
-                o[m[p] as usize] = v;
-            }
-        }
+    use GgmlType::*;
+    match kind {
+        Q8_0 => interleave_blocks::<{ Q8_0.type_size() }>(layout(Q8_0).unwrap(), src, dst),
+        Q4_0 => interleave_blocks::<{ Q4_0.type_size() }>(layout(Q4_0).unwrap(), src, dst),
+        Q4_K => interleave_blocks::<{ Q4_K.type_size() }>(layout(Q4_K).unwrap(), src, dst),
+        Q6_K => interleave_blocks::<{ Q6_K.type_size() }>(layout(Q6_K).unwrap(), src, dst),
+        _ => unreachable!("not an interleaved kind"),
     }
 }
 
@@ -193,6 +203,26 @@ pub(super) fn plain_blocks(kind: GgmlType, data: &[u8], rb: usize, r: usize, b0:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tensor can start at any byte after a GGUF header. Include the
+    /// partial last task of a 256 KiB split and verify the surrounding bytes.
+    #[test]
+    fn unaligned_groups_across_tasks() {
+        let n_in = 7 * 256;
+        for kind in [GgmlType::Q8_0, GgmlType::Q4_0, GgmlType::Q4_K, GgmlType::Q6_K] {
+            let rb = kind.row_bytes(n_in);
+            let n_out = 4 * (256 * 1024 / (4 * rb) + 1);
+            let mut data: Vec<u8> = (0..n_out * rb + 2).map(|i| (i ^ (i >> 8) ^ (i >> 16)) as u8).collect();
+            let original = data.clone();
+            interleave_in_place(kind, &mut data[1..=n_out * rb], n_in);
+            assert_eq!((data[0], data.last()), (original[0], original.last()));
+            let mut row = vec![0u8; rb];
+            for r in 0..n_out {
+                plain_blocks(kind, &data[1..], rb, r, 0, n_in / kind.block_size(), &mut row);
+                assert_eq!(row, original[1 + r * rb..1 + (r + 1) * rb], "{kind} row {r}");
+            }
+        }
+    }
 
     /// Interleaving moves every byte once, and `plain_blocks` reads every row back.
     #[test]
