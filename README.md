@@ -81,7 +81,7 @@ identical tokens.
    tokens, by reading the weights from storage as it goes (see
    [Streaming weights from flash](docs/streaming.md#streaming-weights-from-flash-models-larger-than-ram)), very slowly.
 2. **Then make it fast.** Anything that improves speed on a given machine is in scope: a GPU
-   when there is one (Metal, CUDA, WebGPU, detected at run time), the Neural Engine through Core
+   when there is one (Metal, CUDA, Vulkan, WebGPU, detected at run time), the Neural Engine through Core
    ML, quantization, SIMD kernels per CPU (NEON, SDOT / i8mm, AVX2, wasm simd128), speculative
    decoding (MTP, drafters, prompt lookup), prompt caches restored from disk, prefetching and
    caching for weights that do not fit in memory. When
@@ -117,7 +117,7 @@ optional.
 | [CellGemma](docs/cellgemma.md) | predicted gene expression responses to drugs, knockdowns and cytokines (`google/cellgemma-e4b` and its dataset decoders) |
 | [Runtime interventions](docs/interventions.md) | neuron edits, steering, abliteration, SAE features, GLP vectors ([weightless](https://weightle.ss/)) |
 | [Heretic](docs/heretic.md) | `oxinfer heretic`: an ablation with a weight per layer, found by search and kept as hooks or as a LoRA adapter (the method of Philipp Emanuel Weidmann's Heretic) |
-| [LoRA adapters](docs/lora.md) | PEFT and llama.cpp GGUF adapters and directional-edit files on language models, at run time or merged |
+| [LoRA adapters](docs/lora.md) | language model adapters in PEFT, MLX and llama.cpp GGUF formats, directional edits, runtime and merged weights |
 | [Learning from outcomes](docs/learning.md) | `MODEL@PROFILE`: logged episodes, reported outcomes, a per-profile adapter on the loaded model |
 
 **Text models**
@@ -126,6 +126,7 @@ optional.
 |---|---|
 | [Gemma 4 26B-A4B](docs/gemma-4-26b.md) | the mixture-of-experts Gemma 4 |
 | [Qwen3.5 / Qwen3.8](docs/qwen.md) | dense and MoE Qwen (Qwen3 MoE: Qwen3-30B-A3B, 235B-A22B, Coder-30B-A3B), MTP and DSpark speculative decoding |
+| [Ajax-9B](docs/qwen.md#ajax-9b) | PewDiePie’s Qwen3.5 agent model with automatic adapter loading, vision and tool calls in BF16, GGUF, MLX and GPTQ |
 | [Mistral Large 4](docs/mistral-large-4.md) | 1T parameters streamed from storage, FP8 on the GPU |
 | [Mistral 5 Nano and Flash](docs/mistral-5.md) | 95B and 422B MoE with recurrent blocks and a 1M context; the release's MXFP4 experts read in place, image input, its own MTP head |
 | [DeepSeek V4 Flash, V4.1 Flash](docs/deepseek-v4.md) | 284B MoE as GGUF; V4.1 (748B with its engram tables, image input) streamed from a 231 GB IQ1_M, long prompts at 66-87 tok/s |
@@ -157,7 +158,7 @@ optional.
 
 | | |
 |---|---|
-| [Stable Diffusion 1.x / 2.x / XL](docs/stable-diffusion.md) | text to image, image to image, inpainting, InstructPix2Pix |
+| [Stable Diffusion 1.x / 2.x / XL](docs/stable-diffusion.md) | image generation, editing, inpainting, InstructPix2Pix, fixed and [per-request LoRAs](docs/server.md#per-request-stable-diffusion-loras) |
 | [Stable Diffusion 3 / 3.5](docs/sd3.md) | text to image, image to image |
 | [FLUX.1](docs/flux.md) | Kontext editing, schnell / dev, Fill, Canny / Depth, Redux |
 | [HunyuanWorld-1.0](docs/hunyuan-world.md) | Text or photo to a 360° panorama, scene and sky inpainting ([image API](docs/hunyuan-world.md#image-api)), layered GLB and colored PLY export, offline 3D viewer (`oxinfer world --viewer scene.html`) |

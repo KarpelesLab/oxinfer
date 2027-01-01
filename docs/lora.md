@@ -1,11 +1,14 @@
 # LoRA adapters for language models
 
-oxinfer applies LoRA adapters to the language models at run time without merging them: the base
-weights stay as they were loaded (bf16, Q8 / Q4, MLX, any GGUF block format), and each adapted
-layer adds `strength * scale * B (A x)` to its output. The low-rank products run in f32 after the
-base matmul: on the CPU, or in the GPU decode and prefill plans (Metal, CUDA) as side paths of the
-matvecs (see [GPU plans](#gpu-plans)). On the CPU an adapter at strength 0 runs exactly the base
-model's code path. Three adapter formats work with the same families.
+For image generation, see [switching Stable Diffusion LoRAs](stable-diffusion.md#switching-loras).
+
+At run time oxinfer keeps the base language model weights as loaded
+(bf16, Q8 / Q4, MLX, any GGUF block format). Each adapted layer adds
+`strength * scale * B (A x)` to its output. The low-rank products run
+in f32 on the CPU, in Metal or CUDA prompt and decode plans, or in
+[Vulkan decode plans](#gpu-plans) for dense models. On the CPU a
+strength of 0 runs exactly the base model's code path. Three adapter
+formats work with the same families.
 
 - **PEFT**: a folder with `adapter_config.json` and `adapter_model.safetensors`, as `peft` saves it,
   or a Hugging Face repo id holding one;

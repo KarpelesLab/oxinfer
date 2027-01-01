@@ -277,6 +277,28 @@ The final build also reserves the name index to the known tensor count
 for other models. On Nano the process used 44 MiB of resident memory
 after opening the checkpoint, down from 53 MiB.
 
+## Compressed-tensors GPTQ
+
+Load [Ajax-9B GPTQ Int4](qwen.md#ajax-9b) directly from its repository
+or an intact local folder. Keep `config.json`, the weight index, both
+safetensors shards, the tokenizer and the `ajax-adapter/` folder together.
+
+```sh
+oxinfer --model pewdsiepie/Ajax-9B-GPTQ-Int4 --mmap --prompt 'Describe a lunar eclipse.'
+```
+
+The reader uses the checkpoint's `quantization_config`. It supports
+`compressed-tensors` with `pack-quantized` storage and static, symmetric
+four-bit integer weights. All quantized layers must use a common group
+size divisible by 32. It checks each I32 packed matrix against its I64
+shape and BF16 or FP16 scales. Explicit zero points, reordered columns,
+quantized activations and sparse recipes are unsupported.
+
+On Ajax, oxinfer repacks the compressed projections into native Q4 blocks
+in memory and keeps the other layers in BF16. There is no separate
+conversion step or `--save-quantized` export. See [load and prompt
+measurements on GB10](cuda-plans.md#runtime-lora-and-native-q4-on-gb10).
+
 ## GGUF files
 
 `--model` also takes llama.cpp GGUF files, as a path or as `org/repo:QUANT` (the one file of a

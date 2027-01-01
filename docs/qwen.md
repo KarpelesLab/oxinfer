@@ -48,6 +48,13 @@ Keep the original filenames when copying a release to an offline machine.
 | `pewdsiepie/Ajax-9B-MLX-8bit` | 11.28 GB | 8-bit affine layers, MLX adapter |
 | `pewdsiepie/Ajax-9B-GPTQ-Int4` | 12.26 GB | Symmetric groupwise Int4, selected BF16 layers, PEFT adapter |
 
+For the smallest download, start with GGUF Q4_K_M. For performance
+measurements, see [GGUF on an RTX 5080 with Vulkan](performance-vulkan.md#recurrent-state-transfers),
+[MLX on an M3 Ultra](weights.md#mlx-checkpoints) and
+[GPTQ on a DGX Spark with CUDA](cuda-plans.md#runtime-lora-and-native-q4-on-gb10).
+The tests use different prompts and hardware, so compare the two paths
+within each test.
+
 ```sh
 oxinfer --model pewdsiepie/Ajax-9B-GGUF:Q4_K_M --prompt 'What is the capital of Japan?'
 oxinfer --model pewdsiepie/Ajax-9B-MLX-4bit --mtp --prompt 'Count to ten.'
@@ -80,7 +87,8 @@ load [Ajax Router](decisions.md#ajax-router) as a decision model.
   projections to BF16. The M1–M3 Metal path keeps them packed by default.
   The advisor budgets about 10.85 and 13 GB for the packed 4-bit and
   8-bit editions, or 14.69 and 20.81 GB with expansion. Allow extra room
-  for vision inputs and the context. GPTQ stores 128 weights per scale. oxinfer
+  for vision inputs and the context. [Ajax GPTQ](weights.md#compressed-tensors-gptq)
+  stores 128 weights per scale. oxinfer
   repacks its 133 compressed matrices directly into native Q4 blocks,
   preserving the other layers at BF16 precision. Allow 15.5 GB for the
   original and repacked weights during a GPTQ load without memory mapping.
