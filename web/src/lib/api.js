@@ -215,8 +215,8 @@ export class HttpApi {
   }
   /// Where a load and a download of `model` would go: the members, best first, with why.
   /// `total`: the bytes of the download, when known.
-  clusterPlace(model, { id, options, total } = {}) {
-    return this.post('v1/cluster/models/place', { model, id, options, total });
+  clusterPlace(model, { id, options, total, signal } = {}) {
+    return this.post('v1/cluster/models/place', { model, id, options, total }, { signal });
   }
   /// Loads on the best member, or on `member` (a node id, a host name, `self`): answers with the
   /// member taken and why.

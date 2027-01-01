@@ -9,7 +9,7 @@ async function smoke(page, url) {
   page.on('pageerror', (e) => errors.push(e.message));
   let admin = false;
   let release;
-  let chat;
+  let chat, load;
   let gate;
   let failReply = false;
   let reply = 'A short reply.';
@@ -19,7 +19,7 @@ async function smoke(page, url) {
     const send = (json) => route.fulfill({ json });
     if (pathname === '/api/web/info') return send({ oxinfer: true });
     if (pathname === '/api/web/status') {
-      return send({ role: admin ? 'admin' : 'user', admin, models: [
+      return send({ role: admin ? 'admin' : 'user', admin, chat_defaults: { parallel: 4, max_batch: 8, prompt_share: 4 }, models: [
         { id: 'local', source: 'AtomicChat/MiniCPM-o-5_5-Uncensored-GGUF', kind: 'chat', loaded: true },
         { id: 'words', source: 'org/text', kind: 'chat', capabilities: ['text'], context_length: 65536, loaded: true },
         { id: 'studio', kind: 'speech', source: 'Zyphra/ZONOS3-Small:Q4_0', capabilities_source: 'catalog',
@@ -43,6 +43,11 @@ async function smoke(page, url) {
     }
     if (pathname === '/v1/audio/voices') return send({ data: [] });
     if (!admin) errors.push(pathname);
+    if (pathname === '/api/web/plan') return send({ missing: 0, files: [], total: 18000000000, free: 1e11, fits: true });
+    if (pathname === '/api/web/models/load') {
+      load = route.request().postDataJSON();
+      return send({ id: 'wide' });
+    }
     if (pathname === '/api/web/cache') return send({ entries: [] });
     if (pathname === '/api/web/catalog') return send({
       calibrated: true, hardware: { memory_gb: 16 },
@@ -57,7 +62,7 @@ async function smoke(page, url) {
       }, {
         model: 'org/large', family: 'mini', family_name: 'Mini', kind: 'chat', packaging: 'large',
         params_b: 8, download_gb: 18, servable: true, capabilities: ['text', 'image-input', 'thinking'],
-        variants: [{ runs_on: 'streamed', memory_gb: 19, accel: { prefill: 'cuda', decode: 'cpu' } }],
+        variants: [{ label: 'bf16', runs_on: 'streamed', memory_gb: 19, accel: { prefill: 'cuda', decode: 'cpu' } }],
       }, {
         model: 'inclusionAI/GroovaMusic', family: 'groovamusic', family_name: 'GroovaMusic',
         kind: 'music', params_b: 3.095, download_gb: 12.393, servable: false,
@@ -244,7 +249,35 @@ async function smoke(page, url) {
   await none.waitFor();
   await page.getByRole('button', { name: 'Clear filters' }).click();
   await page.getByLabel('Default execution').selectOption('mixed');
-  await page.getByRole('button', { name: 'Set up org/large' }).waitFor();
+  await page.getByRole('button', { name: 'Set up org/large' }).click();
+  const setup = page.getByRole('dialog');
+  await setup.getByText('Performance and memory', { exact: true }).click();
+  await setup.getByLabel('Concurrent sessions').fill('16');
+  await setup.getByText(/Up to 8 simultaneous decode rows/).waitFor();
+  await setup.getByLabel('Decode batch limit').fill('16');
+  await setup.getByText(/Up to 16 simultaneous decode rows/).waitFor();
+  await setup.getByLabel('KV cache').selectOption('f16');
+  await setup.getByLabel('Weight streaming').selectOption('on');
+  await setup.getByLabel('Expert cache').fill('512');
+  await setup.getByLabel('Shared prompts').fill('0.5');
+  const loadButton = setup.getByRole('button', { name: 'Load', exact: true });
+  await setup.getByLabel('Decode time share').fill('96');
+  await setup.getByText(/must be between 0 and 95/).waitFor();
+  assert.equal(await loadButton.isDisabled(), true);
+  await setup.getByLabel('Decode time share').fill('85');
+  await setup.getByText('Name and options').click();
+  await setup.getByLabel('Name clients use').fill('wide');
+  await setup.getByLabel('Model options').fill('parallel=2');
+  await setup.getByText(/Set parallel in one place/).waitFor();
+  await setup.getByLabel('Model options').fill('think=1');
+  await page.setViewportSize({ width: 320, height: 800 });
+  assert.equal(await setup.evaluate(el => el.scrollWidth - el.clientWidth), 0);
+  await Promise.all([page.waitForResponse('**/api/web/models/load'), loadButton.click()]);
+  assert.deepEqual(load, { model: 'org/large', id: 'wide', options: {
+    parallel: '16', max_batch: '16', kv_cache: 'f16', stream: 'on', expert_cache_mb: '512', prompt_share: '0.5', decode_share: '85', think: '1',
+  } });
+  await setup.getByRole('button', { name: 'Close' }).click();
+  await page.setViewportSize({ width: 1280, height: 800 });
   await page.getByLabel('Availability').selectOption('downloaded');
   await none.waitFor();
   await page.getByLabel('Default execution').selectOption('gpu');

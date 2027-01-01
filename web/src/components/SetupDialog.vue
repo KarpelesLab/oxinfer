@@ -7,6 +7,9 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { cacheJobFraction, cacheJobRunning, verificationLine, store, refresh, fmtBytes, fmtSecs, loadLine, loadModel, clusterModel } from '../lib/native.js';
 
+import ChatLoadSettings from './ChatLoadSettings.vue';
+import { buildLoadOptions } from '../lib/loadOptions.js';
+
 const props = defineProps({
   spec: { type: String, required: true },
   model: { type: Object, default: null }, // its catalog entry, when it has one
@@ -64,18 +67,15 @@ const variants = computed(() => props.model?.variants || []);
 // The variant picked below (the recommended one at first): where it runs on this machine.
 const chosen = computed(() => variants.value[variant.value]);
 const guessChat = computed(() => !props.model || props.model.kind === 'chat');
-const options = computed(() => {
-  const o = {};
-  const v = variants.value[variant.value];
-  const m = /--quant (\S+)/.exec(v?.args || '');
-  if (m) o.quant = m[1];
-  else if (!props.model && quant.value) o.quant = quant.value;
-  for (const kv of extra.value.split(',').map((s) => s.trim()).filter(Boolean)) {
-    const [k, ...rest] = kv.split('=');
-    if (k && rest.length) o[k.trim()] = rest.join('=').trim();
-  }
-  return o;
+const tuning = ref({});
+const parsed = computed(() => {
+  const selected = /--quant (\S+)/.exec(chosen.value?.args || '')?.[1] || (!props.model && quant.value);
+  return buildLoadOptions(selected, guessChat.value ? tuning.value : {}, extra.value);
 });
+const options = computed(() => parsed.value.options);
+const locating = ref(false);
+const submitting = ref(false);
+let placement, delay;
 const downloading = computed(() => cacheJobRunning(job.value));
 const verifying = computed(() => job.value?.operation === 'verify');
 const downloaded = computed(() => !verifying.value && job.value?.status === 'done');
@@ -150,12 +150,31 @@ async function check() {
 }
 
 // In a cluster: where the model is and where it would go.
+function cancelPlacement() {
+  clearTimeout(delay);
+  placement?.abort();
+  locating.value = false;
+}
+function schedulePlacement() {
+  cancelPlacement();
+  if (!store.cluster || picking.value || planning.value || parsed.value.error) return;
+  locating.value = true;
+  delay = setTimeout(locate, 250);
+}
+
 async function locate() {
-  if (!store.cluster) return;
+  cancelPlacement();
+  if (!store.cluster || parsed.value.error) return;
+  placement = new AbortController();
+  const { signal } = placement;
+  locating.value = true;
   try {
-    place.value = await store.api.clusterPlace(props.spec, { id: alias.value.trim() || undefined, options: options.value, total: plan.value?.total || undefined });
+    const next = await store.api.clusterPlace(props.spec, { id: alias.value.trim() || undefined, options: options.value, total: plan.value?.total || undefined, signal });
+    if (!signal.aborted) place.value = next;
   } catch {
-    place.value = null;
+    if (!signal.aborted) place.value = null;
+  } finally {
+    if (!signal.aborted) locating.value = false;
   }
 }
 
@@ -214,6 +233,8 @@ async function cancel() {
 }
 
 async function load() {
+  if (submitting.value || locating.value || parsed.value.error) return;
+  submitting.value = true;
   loadError.value = '';
   try {
     // (The member shown is the one asked for, whether it was picked or proposed.)
@@ -224,6 +245,8 @@ async function load() {
     await refresh();
   } catch (e) {
     loadError.value = e.message;
+  } finally {
+    submitting.value = false;
   }
 }
 
@@ -250,7 +273,7 @@ watch(
     if (j.status === 'done' && was !== 'done') check();
   },
 );
-watch([variant, quant], locate);
+watch([parsed, alias], schedulePlacement);
 
 onMounted(async () => {
   const rec = variants.value.findIndex((v) => v.recommended);
@@ -270,7 +293,7 @@ onMounted(async () => {
   }
   check();
 });
-onUnmounted(() => watching?.abort());
+onUnmounted(() => { watching?.abort(); cancelPlacement(); });
 </script>
 
 <template>
@@ -432,17 +455,20 @@ onUnmounted(() => watching?.abort());
             <option value="q4">4-bit (q4)</option>
           </select>
         </label>
+        <ChatLoadSettings v-if="guessChat" v-model="tuning" :defaults="remote ? undefined : store.status?.chat_defaults" />
         <details class="more">
           <summary>Name and options</summary>
           <label class="block">Name clients use (default: the spec) <input v-model="alias" class="field" type="text" :placeholder="spec" spellcheck="false" /></label>
           <label class="block">Model options (KEY=VALUE, comma separated)<input v-model="extra" class="field" type="text" placeholder="think=1, max_context=8192, device=cpu" spellcheck="false" /></label>
           <p class="hint">The options of <code>oxinfer serve --model</code>: <code>kind</code>, <code>system</code>, <code>think</code>, <code>max_tokens</code>, the engine’s (<code>device</code>, <code>mmap</code>, <code>mtp</code>, …) or the loader’s.</p>
         </details>
+        <p v-if="parsed.error" class="error" role="alert">{{ parsed.error }}</p>
+        <p v-else-if="locating" class="hint" role="status">Checking cluster placement…</p>
         <p v-if="entry" :class="['status', entry.state === 'ready' || entry.state === 'busy' ? 'ready' : entry.state === 'error' ? 'error' : '']" role="status">{{ loadLine(entry) }}</p>
         <p v-if="clustered && entry && store.placed[loadedId]" class="hint" role="status">{{ store.placed[loadedId] }}</p>
         <p v-if="loadError && entry?.state !== 'error'" class="error" role="alert">{{ loadError }}</p>
         <div class="actions">
-          <button v-if="!entry || entry.state === 'error' || entry.state === 'unloaded' || entry.state === 'cancelled'" type="button" class="primary" :disabled="downloading || (!plan && !planError)" @click="load">
+          <button v-if="!entry || entry.state === 'error' || entry.state === 'unloaded' || entry.state === 'cancelled'" type="button" class="primary" :disabled="submitting || locating || !!parsed.error || downloading || (!plan && !planError)" @click="load">
             {{ needsDownload ? 'Download and load' : 'Load' }}{{ remote ? ` on ${target.name}` : '' }}
           </button>
           <button v-if="entry && (entry.state === 'ready' || entry.state === 'busy') && entry.kind" type="button" class="primary" @click="emit('use', entry.kind, entry.id)">Use it</button>

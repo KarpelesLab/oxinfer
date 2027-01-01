@@ -184,6 +184,20 @@ dialog says which quants the repository has), one file of a repository, a path o
    the background and its state (downloading what is still missing, reading the weights, ready,
    the error) shows in the dialog and the views. *Use it* opens the view for its kind.
 
+Open **Performance and memory** during chat model setup to adjust the device,
+context limit, KV cache precision, prompt chunk size, concurrency, batching
+and streaming. Empty fields leave the decision to the selected server.
+The first engine in a process sets its device. Streaming and KV cache
+formats depend on the model. Memory and speed estimates in the catalog
+refer to its defaults.
+
+For example, with 16 concurrent sessions and a decode batch limit of 8,
+at most 8 requests share a decode step. Set both to 16 to allow a wider
+batch on a device with enough memory for the individual contexts. Check
+**Server → Status** for actual batch sizes and prompt sharing. See
+[session management](sessions.md) for the tradeoffs. If you already set
+a field here, leave that key out of the comma-separated options.
+
 A loaded model joins the API's model list (`GET /v1/models`) under its name: what the GUI loads,
 other clients can use, and the memory budget unloads the least recently used idle models as
 `serve` does. A model loaded again with other options replaces the earlier one of that name.
