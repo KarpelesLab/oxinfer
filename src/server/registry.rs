@@ -263,6 +263,7 @@ impl Loaded {
             loaded_at: super::now(),
             load_secs,
             group: None,
+            sessions: 0,
             streamer: None,
             cold: None,
             prompt_cache: None,
@@ -291,6 +292,7 @@ impl Loaded {
                 d.prompt_usage = Some(PromptUsage::default());
             }
             d.group = Some(Arc::downgrade(pool.group()));
+            d.sessions = pool.len();
             d.streamer = e.streamer().map(std::sync::Arc::downgrade);
             d.cold = e.files().lamq().and_then(crate::lamq::Pack::cold_handle);
             d.prompt_cache = e.prompt_cache_info().map(|(dir, _, _)| dir);
@@ -348,6 +350,8 @@ pub(crate) struct Details {
     pub load_secs: f64,
     /// The scheduler, accessible without reserving a session or delaying unload.
     pub group: Option<std::sync::Weak<crate::batch::Group>>,
+    /// Capacity of the loaded pool. The scheduler's active member count varies.
+    pub sessions: usize,
     /// The weight streamer of a model streamed from disk (not kept alive by this).
     pub streamer: Option<std::sync::Weak<crate::stream::Streamer>>,
     /// A split LookAtMyQuant pack shares one cold store across its sessions.

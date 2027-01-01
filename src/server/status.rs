@@ -298,11 +298,17 @@ fn stream_json(s: &crate::stream::Streamer) -> Value {
 }
 
 /// Prompt sharing and batching across the sessions of one chat model.
-fn batching_json(group: &crate::batch::Group) -> Value {
+fn batching_json(group: &crate::batch::Group, sessions: usize) -> Value {
     let s = group.stats();
     let share = group.share();
     let (published, restored) = share.counts();
+    let opts = group.options();
     json!({
+        "sessions": sessions,
+        "max_batch": opts.max_batch,
+        "prompt_row_limit": opts.prompt_rows,
+        "decode_share": opts.decode_share,
+        "decode_chunk": opts.decode_chunk,
         "decode_batches": s.batches,
         "decode_rows": s.rows,
         "decode_widest": s.widest,
@@ -310,7 +316,7 @@ fn batching_json(group: &crate::batch::Group) -> Value {
         "prompt_rows": s.prompt_runs,
         "prompt_widest": s.prompt_widest,
         "shared_bytes": share.bytes(),
-        "share_limit": group.options().prompt_share,
+        "share_limit": opts.prompt_share,
         "published": published,
         "restored": restored,
     })
@@ -352,7 +358,9 @@ fn add_cache_stats(m: &EntryStatus, row: &mut Value) {
     let cold = d.and_then(|d| d.cold.as_ref()).and_then(|w| w.upgrade());
     row["checkpoint_bytes"] = json!(d.and_then(|d| d.checkpoint_bytes));
     row["prompt_usage"] = json!(d.and_then(|d| d.prompt_usage));
-    row["batching"] = group.as_deref().map_or(Value::Null, batching_json);
+    row["batching"] = group
+        .as_deref()
+        .map_or(Value::Null, |g| batching_json(g, d.map_or(0, |d| d.sessions)));
     row["stream"] = stream.as_deref().map_or(Value::Null, stream_json);
     row["cold_experts"] = cold.as_deref().map_or(Value::Null, cold_experts_json);
 }
@@ -488,7 +496,7 @@ fn streaming_activity_tracks_a_loaded_model_without_retaining_it() {
     let dir = crate::testdir::path("activity-streams");
     crate::qwen::tiny::write_qwen3_moe(&dir).unwrap();
     let spec = format!(
-        "model=tiny={},device=cpu,stream=on,resident_mb=0,expert_cache_mb=1,lookup=0,mtp=0,prompt_cache=none",
+        "model=tiny={},device=cpu,stream=on,resident_mb=0,expert_cache_mb=1,lookup=0,mtp=0,prompt_cache=none,parallel=3,max_batch=2,prompt_rows=128",
         dir.display()
     );
     let api = Api::new(ServerOptions::from_pairs(&spec).unwrap()).unwrap();
@@ -499,6 +507,9 @@ fn streaming_activity_tracks_a_loaded_model_without_retaining_it() {
     assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
     let m = status();
     let b = &m["batching"];
+    assert_eq!(b["sessions"], 3);
+    assert_eq!(b["max_batch"], 2);
+    assert_eq!(b["prompt_row_limit"], 128);
     assert!(b["decode_rows"].is_u64() && b["prompt_batches"].is_u64());
     assert_eq!(b["shared_bytes"], 0);
     assert_eq!(b["restored"], 0);

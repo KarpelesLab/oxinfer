@@ -1249,6 +1249,7 @@ fn models(api: &Api) -> Value {
 
 fn status(api: &Api, w: &WebState) -> Value {
     let plat = w.platform();
+    let batch = crate::batch::BatchOptions::default();
     let cache_dir = api.models.cache_dir();
     let disk = crate::model_cache::disk_space(cache_dir);
     let downloads: Vec<Value> = lock(&api.work.jobs).iter().map(|j| j.to_json()).collect();
@@ -1256,6 +1257,10 @@ fn status(api: &Api, w: &WebState) -> Value {
         "version": env!("CARGO_PKG_VERSION"),
         "platform": plat.summary(),
         "cores": plat.cpu.cores,
+        "chat_defaults": {
+            "parallel": api.models.parallel, "max_batch": batch.max_batch, "prompt_rows": batch.prompt_rows,
+            "decode_share": batch.decode_share, "prompt_share": batch.prompt_share as f64 / (1u64 << 30) as f64,
+        },
         "memory": plat.cpu.memory_bytes,
         "memory_available": crate::platform::available_memory(),
         "memory_budget": api.models.budget(),
