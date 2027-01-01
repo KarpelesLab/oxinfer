@@ -360,5 +360,19 @@ pub(super) fn route(api: &Arc<Api>, req: &ApiRequest, path: &str) -> ApiResult<O
     route_id(api, req, who)
 }
 
+mod input;
+mod output;
+
+/// Resolve uploads once on the authenticated gateway. A worker needs only
+/// the ordinary inference request, never the caller's file credentials.
+pub(super) fn infer(api: &Arc<Api>, req: &ApiRequest, path: &str, run: impl FnOnce(&ApiRequest) -> ApiResult<Output>) -> ApiResult<Output> {
+    let (prepared, save) = input::prepare(api, req, path)?;
+    let out = run(prepared.as_ref().unwrap_or(req))?;
+    match save {
+        Some(who) => output::respond(api, path, who, out),
+        None => Ok(out),
+    }
+}
+
 #[cfg(test)]
 mod tests;

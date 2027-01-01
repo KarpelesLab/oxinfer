@@ -1,0 +1,289 @@
+//! Replace only engine-produced media, never user text or tool call payloads.
+//! Publish a batch together, or release its slots if any item fails.
+use super::*;
+use crate::server::{Producer, Sink};
+use std::io::Write;
+
+struct Batch<'a> {
+    api: &'a Api,
+    owner: Owner,
+    unpublished: Vec<String>,
+}
+
+impl Drop for Batch<'_> {
+    fn drop(&mut self) {
+        if !self.unpublished.is_empty() {
+            let mut entries = self.api.files.entries();
+            for id in &self.unpublished {
+                entries.items.remove(id);
+            }
+        }
+    }
+}
+
+fn malformed() -> ApiError {
+    ApiError::new(502, "invalid generated media response")
+}
+
+fn decode(value: &str) -> ApiResult<Vec<u8>> {
+    let base = value.strip_prefix("data:image/png;base64,").unwrap_or(value);
+    crate::b64::decode(base).ok_or_else(malformed)
+}
+
+fn audio_type(item: &Value) -> &'static str {
+    if matches!(item["format"].as_str(), Some("pcm" | "pcm16")) {
+        "audio/pcm"
+    } else {
+        "audio/wav"
+    }
+}
+
+impl<'a> Batch<'a> {
+    fn new(api: &'a Api, owner: Owner) -> Self {
+        Self {
+            api,
+            owner,
+            unpublished: Vec::new(),
+        }
+    }
+
+    fn save(&mut self, bytes: Vec<u8>, mime: &str) -> ApiResult<Value> {
+        if bytes.is_empty() {
+            return Err(malformed());
+        }
+        let ext = match mime {
+            "audio/pcm" => "pcm".to_string(),
+            "application/octet-stream" => "bin".to_string(),
+            _ => media::extension(&bytes, Some(mime), None),
+        };
+        let mut e = Entry::new(self.owner, &format!("output.{ext}"), mime, Some(bytes.len()))?;
+        e.data = Some(Arc::new(bytes));
+        let file = create(self.api, e)?;
+        self.unpublished.push(file["file_id"].as_str().unwrap().into());
+        Ok(file)
+    }
+
+    fn extend(&mut self, item: &mut Value, bytes: Vec<u8>, mime: &str) -> ApiResult<()> {
+        let Value::Object(mut fields) = self.save(bytes, mime)? else {
+            unreachable!()
+        };
+        // Chat's audio.id identifies the audio turn. Preserve it independently.
+        if item.get("id").is_some() {
+            fields.remove("id");
+        }
+        item.as_object_mut().ok_or_else(malformed)?.extend(fields);
+        Ok(())
+    }
+
+    fn replace(&mut self, item: &mut Value, key: &str, mime: &str, flatten: bool) -> ApiResult<()> {
+        let Some(raw) = item.get(key).and_then(Value::as_str) else {
+            return Ok(());
+        };
+        let bytes = decode(raw)?;
+        if flatten {
+            item.as_object_mut().unwrap().remove(key);
+            self.extend(item, bytes, mime)
+        } else {
+            item[key] = self.save(bytes, mime)?;
+            Ok(())
+        }
+    }
+
+    fn image(&mut self, item: &mut Value) -> ApiResult<()> {
+        self.replace(item, "b64_json", "image/png", true)?;
+        self.replace(item, "url", "image/png", true)
+    }
+
+    fn transform(&mut self, path: &str, v: &mut Value) -> ApiResult<()> {
+        match path {
+            "/v1/images/generations" | "/v1/images/edits" | "/v1/audio/speech" | "/v1/embeddings" => {
+                if let Some(items) = v.get_mut("data").and_then(Value::as_array_mut) {
+                    for item in items {
+                        match path {
+                            "/v1/embeddings" => self.replace(item, "embedding", "application/octet-stream", false)?,
+                            "/v1/audio/speech" => self.replace(item, "audio", audio_type(item), true)?,
+                            _ => self.image(item)?,
+                        }
+                    }
+                }
+            }
+            "/v1/chat/completions" => {
+                if let Some(choices) = v.get_mut("choices").and_then(Value::as_array_mut) {
+                    for choice in choices {
+                        if let Some(audio) = choice.pointer_mut("/message/audio") {
+                            self.replace(audio, "data", audio_type(audio), true)?;
+                        }
+                    }
+                }
+            }
+            "/v1/images/segment" => {
+                if let Some(items) = v.get_mut("instances").and_then(Value::as_array_mut) {
+                    for item in items {
+                        self.replace(item, "mask", "image/png", false)?;
+                    }
+                }
+            }
+            "/v1/images/depth" | "/v1/videos/depth" => {
+                self.replace(v, "png", "image/png", false)?;
+                self.replace(v, "png16", "image/png", false)?;
+                self.replace(v, "depth", "application/octet-stream", false)?;
+            }
+            "/v1/audio/isolations" => {
+                self.replace(v, "voice", "audio/wav", false)?;
+                self.replace(v, "background", "audio/wav", false)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+fn append(buf: &mut Vec<u8>, chunk: &[u8], limit: usize) -> ApiResult<()> {
+    if chunk.len() > limit - buf.len() {
+        return Err(too_large());
+    }
+    buf.extend_from_slice(chunk);
+    Ok(())
+}
+
+// Native SSE has one JSON data line per event. Reassemble lines even when
+// forwarded chunks split a UTF-8 codepoint or contain several events.
+fn event(batch: &mut Batch<'_>, path: &str, pcm: &mut Vec<u8>, frame: &[u8], sink: Sink) -> ApiResult<bool> {
+    let mut offset = 0;
+    for line in frame.split_inclusive(|b| *b == b'\n') {
+        if let Some(data) = line.strip_prefix(b"data:") {
+            let data = data.trim_ascii();
+            if data == b"[DONE]" || data.is_empty() {
+                break;
+            }
+            let mut item: Value = serde_json::from_slice(data).map_err(|_| malformed())?;
+            match path {
+                "/v1/audio/speech" => match item["type"].as_str() {
+                    Some("speech.audio.delta") => {
+                        append(pcm, &decode(item["audio"].as_str().ok_or_else(malformed)?)?, MAX_BYTES)?;
+                        return Ok(true);
+                    }
+                    Some("speech.audio.done") => batch.extend(&mut item, std::mem::take(pcm), "audio/pcm")?,
+                    _ => break,
+                },
+                "/v1/chat/completions" => {
+                    let Some(choice) = item.pointer_mut("/choices/0") else { break };
+                    let done = !choice["finish_reason"].is_null();
+                    let Some(audio) = choice.pointer_mut("/delta/audio") else { break };
+                    if let Some(raw) = audio["data"].as_str() {
+                        append(pcm, &decode(raw)?, MAX_BYTES)?;
+                        audio.as_object_mut().unwrap().remove("data");
+                    }
+                    if done && !pcm.is_empty() {
+                        batch.extend(audio, std::mem::take(pcm), "audio/pcm")?;
+                    } else if audio.get("transcript").is_none() {
+                        return Ok(true);
+                    }
+                }
+                _ if item["type"].as_str().is_some_and(|t| t.ends_with(".completed")) => batch.image(&mut item)?,
+                _ => break,
+            }
+            let mut bytes = frame[..offset].to_vec();
+            writeln!(bytes, "data: {item}").unwrap();
+            bytes.extend_from_slice(&frame[offset + line.len()..]);
+            return Ok(sink(&bytes));
+        }
+        offset += line.len();
+    }
+    Ok(sink(frame))
+}
+
+fn stream(api: &Api, who: Owner, path: &str, producer: Producer, sink: Sink) {
+    let mut frame = Vec::new();
+    let mut pcm = Vec::new();
+    let mut active = true;
+    let mut batch = Batch::new(api, who);
+    let fail = |sink: Sink, e: ApiError| {
+        let value = json!({"type":"error","error":e.to_json()["error"]});
+        sink(format!("event: error\ndata: {value}\n\n").as_bytes());
+    };
+    producer(&mut |chunk| {
+        if !active {
+            return false;
+        }
+        for line in chunk.split_inclusive(|b| *b == b'\n') {
+            let sent = append(&mut frame, line, MAX_BYTES * 2).and_then(|()| {
+                if !frame.ends_with(b"\n\n") && !frame.ends_with(b"\r\n\r\n") {
+                    return Ok(true);
+                }
+                let ok = event(&mut batch, path, &mut pcm, &frame, sink)?;
+                frame.clear();
+                if ok {
+                    batch.unpublished.clear();
+                }
+                Ok(ok)
+            });
+            active = match sent {
+                Ok(ok) => ok,
+                Err(e) => {
+                    fail(sink, e);
+                    false
+                }
+            };
+            if !active {
+                return false;
+            }
+        }
+        true
+    });
+    if active && (!frame.is_empty() || !pcm.is_empty()) {
+        fail(sink, malformed());
+    }
+}
+
+fn binary(ct: &str) -> bool {
+    ct.starts_with("audio/") || ct.starts_with("image/") || ct.starts_with("video/") || ct.starts_with("application/octet-stream")
+}
+
+pub(super) fn respond(api: &Arc<Api>, path: &str, who: Owner, out: Output) -> ApiResult<Output> {
+    let r = match out {
+        Output::Full(r) if (200..300).contains(&r.status) => r,
+        Output::Stream { content_type, producer }
+            if content_type.starts_with("text/event-stream")
+                && matches!(
+                    path,
+                    "/v1/images/generations" | "/v1/images/edits" | "/v1/chat/completions" | "/v1/audio/speech"
+                ) =>
+        {
+            let api = api.clone();
+            let path = path.to_string();
+            return Ok(Output::Stream {
+                content_type,
+                producer: Box::new(move |sink| stream(&api, who, &path, producer, sink)),
+            });
+        }
+        Output::Stream { content_type, producer } if binary(&content_type) => {
+            let mut bytes = Vec::new();
+            let mut result = Ok(());
+            producer(&mut |b| {
+                if result.is_ok() {
+                    result = append(&mut bytes, b, MAX_BYTES);
+                }
+                result.is_ok()
+            });
+            result?;
+            ApiResponse::new(200, content_type, bytes)
+        }
+        other => return Ok(other),
+    };
+    let mut batch = Batch::new(api, who);
+    let value = if binary(&r.content_type) {
+        batch.save(r.body, &r.content_type)?
+    } else if r.content_type.starts_with("application/json") {
+        let mut v = serde_json::from_slice(&r.body).map_err(|_| malformed())?;
+        batch.transform(path, &mut v)?;
+        if batch.unpublished.is_empty() {
+            return Ok(Output::Full(r));
+        }
+        v
+    } else {
+        return Ok(Output::Full(r));
+    };
+    batch.unpublished.clear();
+    Ok(Output::Full(ApiResponse::json(r.status, &value)))
+}

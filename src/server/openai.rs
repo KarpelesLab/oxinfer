@@ -327,7 +327,7 @@ fn file_part(p: &Value) -> Result<FilePart, String> {
     let name = s("filename").or_else(|| s("name")).unwrap_or_default();
     let Some(data) = s("file_data").or_else(|| s("file_url")).or_else(|| s("url")).or_else(|| s("data")) else {
         return Err(match s("file_id") {
-            Some(id) => format!("file part {id:?}: uploaded files (file_id) are not supported, send the file's data (file_data)"),
+            Some(_) => "invalid or unresolved file_id in a file part".to_string(),
             None => "file part without file_data".to_string(),
         });
     };
