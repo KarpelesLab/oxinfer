@@ -745,7 +745,7 @@ pub fn matmul_quant_grouped<M: QMat>(ms: &[&M], segs: &[(usize, usize)], x: &[f3
         }
         return;
     }
-    // x86-64 with AVX-512 VNNI, the int8 GEMMs: each segment's tokens in int8 groups of 16 of their own
+    // x86-64 with AVX-512 VNNI or AVX-VNNI, the int8 GEMMs: each segment's tokens in int8 groups of 16 of their own
     // (segments start on any row), jobs of the int8 GEMM's rows and tokens within a
     // segment; a segment's trailing zero rows (its padding) are skipped and get zeros.
     #[cfg(target_arch = "x86_64")]
@@ -2108,7 +2108,7 @@ pub trait QMat: Sync {
         false
     }
     /// How rows unpack for the int8 prefill GEMM, if they do (aarch64, and x86-64 with AVX-512
-    /// VNNI).
+    /// VNNI or AVX-VNNI).
     fn i8_layout(&self) -> Option<I8Layout> {
         None
     }
@@ -2838,7 +2838,7 @@ pub fn multi_token_kernels() -> MultiTokenKernels {
 #[non_exhaustive]
 pub enum PrefillGemm {
     /// The default: `Fast` (llama.cpp's int8 activation rounding on most rows, SME beside it
-    /// where present; `F32` on x86-64 without AVX-512 VNNI and elsewhere) in a language model's
+    /// where present; `F32` on x86-64 without AVX-512 VNNI or AVX-VNNI and elsewhere) in a language model's
     /// prompt processing (inside
     /// [`lm_prefill`]), `Exact` everywhere else (vision and audio towers, diffusion models,
     /// embeddings, text encoders). [`PrefillGemm::Exact`] opts out everywhere.
@@ -2857,9 +2857,9 @@ pub enum PrefillGemm {
     Hybrid,
     /// `Hybrid` with `Int8` on the NEON units (5/16 of the blocks on SME): the fastest, with
     /// llama.cpp's activation rounding on most rows (KL ~1e-4..1e-3 against `F32`). `Int8`
-    /// without SME, also on x86-64 with AVX-512 VNNI.
+    /// without SME, also on x86-64 with AVX-512 VNNI or AVX-VNNI.
     Fast,
-    /// The int8 GEMM (aarch64 `SDOT` or `SMMLA`, x86-64 with AVX-512 VNNI) with the activations as two
+    /// The int8 GEMM (aarch64 `SDOT` or `SMMLA`, x86-64 with AVX-512 VNNI or AVX-VNNI) with the activations as two
     /// int8 planes per block of 32 (a value and its rounding residual: about 16-bit precision);
     /// `F32` elsewhere.
     Int8x2,
@@ -2868,7 +2868,7 @@ pub enum PrefillGemm {
     Int8x3,
     /// The int8 GEMM with one int8 plane, the decode kernels' rounding: faster than `Int8x2`,
     /// less precise (KL ~1e-3 against `F32` after a 2.5k-token prompt). aarch64 (`SDOT` or `SMMLA`) and
-    /// x86-64 with AVX-512 VNNI (`vpdpbusd`); `F32` elsewhere.
+    /// x86-64 with AVX-512 VNNI or AVX-VNNI (`vpdpbusd`); `F32` elsewhere.
     Int8,
     /// Dequantized weights times f32 activations on the NEON / AVX2 FMA GEMM.
     F32,
@@ -3032,12 +3032,12 @@ fn prefill_effective() -> PrefillGemm {
 
 /// The CPU prefill GEMM that runs on this machine for the selected [`prefill_gemm`]: `Sme`
 /// (also for `Hybrid` and `Fast` with SME), `Int8x3`, `Int8x2` or `Int8` (aarch64, x86-64 with
-/// AVX-512 VNNI) or `F32`.
+/// AVX-512 VNNI or AVX-VNNI) or `F32`.
 pub fn prefill_kernel() -> PrefillGemm {
     let sme = sme_available();
-    // The int8 GEMMs (one to three planes): aarch64, and x86-64 with AVX-512 VNNI.
+    // The int8 GEMMs (one to three planes): aarch64, and x86-64 with AVX-512 VNNI or AVX-VNNI.
     #[cfg(target_arch = "x86_64")]
-    let int8 = i8gemm::available();
+    let int8 = i8gemm::enabled();
     #[cfg(not(target_arch = "x86_64"))]
     let int8 = cfg!(target_arch = "aarch64");
     match prefill_effective() {
@@ -5626,7 +5626,7 @@ mod tests {
     #[test]
     fn grouped_fast_applies_row_factors() {
         use crate::ggml::{GgmlType, GgufMatrix, random_blocks};
-        if !i8gemm::available() {
+        if !i8gemm::enabled() {
             return;
         }
         crate::pool::init(4);
@@ -5878,14 +5878,14 @@ mod tests {
         }
     }
 
-    /// The int8 prefill GEMM through the driver (x86-64 with AVX-512 VNNI): several pool jobs
+    /// The int8 prefill GEMM through the driver (x86-64 with AVX-512 VNNI or AVX-VNNI): several pool jobs
     /// and two token chunks, against the one-token decode kernels on the same int8 activations
     /// (only the order of the f32 sums differs).
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn int8_prefill_driver_matches_decode_kernels() {
-        if !i8gemm::available() {
-            eprintln!("skipped: no AVX-512 VNNI");
+        if !i8gemm::enabled() {
+            eprintln!("skipped: no VNNI prompt kernel");
             return;
         }
         use crate::ggml::{GgmlType, GgufMatrix, random_blocks};

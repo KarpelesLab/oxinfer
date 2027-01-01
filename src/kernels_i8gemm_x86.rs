@@ -1,4 +1,4 @@
-//! Int8 prefill GEMM (x86-64, AVX-512 VNNI).
+//! Int8 prefill GEMM (x86-64, AVX-512 VNNI and AVX-VNNI).
 //!
 //! The activations are rounded to int8 per block of 32 exactly as the decode kernels round them
 //! (`quant::quantize_act`: `amax / 127` steps, halves away from zero), then stored as unsigned
@@ -33,16 +33,31 @@ use crate::kernels::simd::{bias_for_rounding, reduce4, transpose16};
 use crate::quant::QBLOCK;
 use std::arch::x86_64::*;
 
+#[path = "kernels_i8gemm_avx256.rs"]
+mod avx256;
+
 /// Whether the CPU has what this GEMM needs (AVX-512 F / BW / VNNI next to AVX2, FMA and F16C),
 /// whatever `OXINFER_SIMD` says.
 pub fn cpu_has_vnni512() -> bool {
     crate::kernels::simd::cpu_has_avx512() && is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx512vnni")
 }
 
-/// Whether this GEMM is in use: the CPU has it and `OXINFER_SIMD` leaves the AVX-512 kernels on.
+/// Whether AVX-512 VNNI is enabled. This also gates unrelated AVX-512
+/// kernels, so keep this separate from [`enabled`].
 pub fn available() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     crate::kernels::simd::avx512() && *V.get_or_init(cpu_has_vnni512)
+}
+
+/// Prefer AVX-512 when it is enabled. AVX-VNNI has its own CPU feature bit.
+fn narrow() -> bool {
+    static USE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *USE.get_or_init(|| !available() && crate::kernels::simd::avx2() && is_x86_feature_detected!("avxvnni"))
+}
+
+/// Either VNNI prompt GEMM is enabled.
+pub(super) fn enabled() -> bool {
+    available() || narrow()
 }
 
 /// Rows per micro-kernel call (one int32 accumulator each: eight independent `vpdpbusd` chains).
@@ -147,7 +162,7 @@ impl I8Act {
         // Pack whole segments of one to four tokens into the short kernel's
         // layout. A short tail of a longer segment still belongs to a
         // full-panel job. The short kernel indexes row scales with i32.
-        let compact = n_in / 16 <= i32::MAX as usize / R && segs.iter().any(|&(_, n)| matches!(n, 1..=4));
+        let compact = !narrow() && n_in / 16 <= i32::MAX as usize / R && segs.iter().any(|&(_, n)| matches!(n, 1..=4));
         let mut slots = Vec::new();
         let mut next = 0;
         let mut groups = Vec::new();
@@ -231,17 +246,26 @@ impl I8Act {
             let (b0, b1) = (nb * c / chunks, nb * (c + 1) / chunks);
             let (r, n) = rows[g];
             let slot = a.slot(g);
-            let pack = match (np, a.slot(g + 1) - slot) {
-                (1, T) => quantize_group::<1, T>,
-                (2, T) => quantize_group::<2, T>,
-                (3, T) => quantize_group::<3, T>,
-                (1, 2) => quantize_group::<1, 2>,
-                (2, 2) => quantize_group::<2, 2>,
-                (3, 2) => quantize_group::<3, 2>,
-                (1, 4) => quantize_group::<1, 4>,
-                (2, 4) => quantize_group::<2, 4>,
-                (3, 4) => quantize_group::<3, 4>,
-                _ => unreachable!(),
+            let pack = if narrow() {
+                debug_assert_eq!(a.slot(g + 1) - slot, T);
+                match np {
+                    1 => avx256::quantize_group::<1>,
+                    2 => avx256::quantize_group::<2>,
+                    _ => avx256::quantize_group::<3>,
+                }
+            } else {
+                match (np, a.slot(g + 1) - slot) {
+                    (1, T) => quantize_group::<1, T>,
+                    (2, T) => quantize_group::<2, T>,
+                    (3, T) => quantize_group::<3, T>,
+                    (1, 2) => quantize_group::<1, 2>,
+                    (2, 2) => quantize_group::<2, 2>,
+                    (3, 2) => quantize_group::<3, 2>,
+                    (1, 4) => quantize_group::<1, 4>,
+                    (2, 4) => quantize_group::<2, 4>,
+                    (3, 4) => quantize_group::<3, 4>,
+                    _ => unreachable!(),
+                }
             };
             // SAFETY: the caller of the GEMM checked the CPU features; each group's blocks
             // `b0..b1` are written by one task, which reads rows inside `x`.
@@ -297,7 +321,7 @@ unsafe fn store_quads(quads: &[[u32; 8]; T], o: *mut u32) {
 /// Blocks `blocks` of one group of `tokens` (up to 16) tokens of `n_in` values each at `x` into
 /// its `q`, `s`, `f` and `h` (the lanes past `tokens` as zeros, null `f` or `h` skips that set
 /// of sums), in `NP` planes. Plane `p` begins at `q + (b * NP + p) * W * 32`
-/// and its scales at `s + (b * NP + p) * W`, with `W` either 2 or 16. The first plane's
+/// and its scales at `s + (b * NP + p) * W`, with `W` of 2, 4 or 16. The first plane's
 /// int8 values are `quant::quantize_act`'s: `(v * (127 / amax)).round()`; the others' are the
 /// aarch64 GEMM's (see [`I8Act`]; `kernels::i8_planes_ref` is their scalar form).
 #[target_feature(enable = "avx512f,avx512bw,avx2,fma")]
@@ -456,8 +480,16 @@ impl Tile {
     }
 
     /// Columns `k0..k0 + kn` of rows `r..r + R` of `m` (rows from `r1` on as zeros).
-    #[target_feature(enable = "avx512f,avx512bw,avx2,fma")]
-    unsafe fn fill<M: QMat + ?Sized>(&mut self, m: &M, r: usize, r1: usize, k0: usize, kn: usize, bias_group: Option<usize>) {
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn fill<M: QMat + ?Sized, const WIDE: bool>(
+        &mut self,
+        m: &M,
+        r: usize,
+        r1: usize,
+        k0: usize,
+        kn: usize,
+        bias_group: Option<usize>,
+    ) {
         let g16 = kn / 16;
         let groups = bias_group.map_or(0, |g| kn / g);
         for i in 0..R {
@@ -477,10 +509,11 @@ impl Tile {
             m.unpack_cols_i8(r + i, k0, k0 + kn, q, s, mn);
             let Some(width) = bias_group else { continue };
             let row = &self.q[i * kn..(i + 1) * kn];
-            if width == 16 {
-                weight_bias::<16>(row, bias);
-            } else {
-                weight_bias::<32>(row, bias);
+            match (WIDE, width) {
+                (true, 16) => weight_bias::<16>(row, bias),
+                (true, _) => weight_bias::<32>(row, bias),
+                (false, 16) => avx256::weight_bias::<16>(row, bias),
+                (false, _) => avx256::weight_bias::<32>(row, bias),
             }
         }
     }
@@ -519,14 +552,14 @@ unsafe fn weight_bias<const GROUP: usize>(row: &[i8], bias: &mut [i32]) {
             _mm256_storeu_si256(dst.as_mut_ptr().cast(), pairs);
         }
     }
+    weight_bias_tail::<GROUP>(tail, out.into_remainder());
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn weight_bias_tail<const GROUP: usize>(tail: &[i8], out: &mut [i32]) {
     // Narrow matrices and final partial tiles still have whole
     // 32-byte activation blocks. Sum each half as above with AVX2.
-    for (block, dst) in tail
-        .as_chunks::<32>()
-        .0
-        .iter()
-        .zip(out.into_remainder().chunks_exact_mut(32 / GROUP))
-    {
+    for (block, dst) in tail.as_chunks::<32>().0.iter().zip(out.chunks_exact_mut(32 / GROUP)) {
         let v = _mm256_loadu_si256(block.as_ptr().cast());
         let u = _mm256_xor_si256(v, _mm256_set1_epi8(-128));
         let sums = _mm256_sad_epu8(u, _mm256_setzero_si256());
@@ -810,8 +843,7 @@ pub(crate) fn tuning() -> (usize, usize, usize, usize) {
 /// must have an [`QMat::i8_layout`].
 ///
 /// # Safety
-/// [`cpu_has_vnni512`] is true; `y` covers the outputs named.
-#[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx2,fma")]
+/// [`enabled`] is true. `y` covers the outputs named.
 pub(crate) unsafe fn gemm_rows<M: QMat + ?Sized>(m: &M, xa: &I8Act, c0: usize, c1: usize, r0: usize, r1: usize, y: *mut f32) {
     gemm_rows_at(m, xa, c0, c1, r0, r1, y, c0)
 }
@@ -822,8 +854,26 @@ pub(crate) unsafe fn gemm_rows<M: QMat + ?Sized>(m: &M, xa: &I8Act, c0: usize, c
 /// # Safety
 /// As [`gemm_rows`]. For segmented inputs, `c0..c1` must stay inside one segment.
 #[allow(clippy::too_many_arguments)]
-#[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx2,fma")]
 pub(crate) unsafe fn gemm_rows_at<M: QMat + ?Sized>(
+    m: &M,
+    xa: &I8Act,
+    c0: usize,
+    c1: usize,
+    r0: usize,
+    r1: usize,
+    y: *mut f32,
+    yc0: usize,
+) {
+    if narrow() {
+        blocked::<M, false>(m, xa, c0, c1, r0, r1, y, yc0)
+    } else {
+        blocked::<M, true>(m, xa, c0, c1, r0, r1, y, yc0)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn blocked<M: QMat + ?Sized, const WIDE: bool>(
     m: &M,
     xa: &I8Act,
     c0: usize,
@@ -868,7 +918,7 @@ pub(crate) unsafe fn gemm_rows_at<M: QMat + ?Sized>(
         while k0 < n_in {
             let kn = (n_in - k0).min(kb);
             for rg in 0..nrg {
-                tl.fill(m, r0 + R * rg, r1, k0, kn, bias);
+                tl.fill::<M, WIDE>(m, r0 + R * rg, r1, k0, kn, bias);
                 for g in 0..ng {
                     let pos = (start + g * width) * nb + k0 / QBLOCK * width;
                     let xq = xa.q.as_ptr().add(xa.qo + pos * QBLOCK * np);
@@ -877,6 +927,26 @@ pub(crate) unsafe fn gemm_rows_at<M: QMat + ?Sized>(
                     let xf = xa.f.as_ptr().wrapping_add(pos);
                     let xh = xa.h.as_ptr().wrapping_add(2 * pos);
                     let f = acc.as_mut_ptr().add((rg * ng + g) * R * T);
+                    if !WIDE {
+                        debug_assert_eq!(width, T);
+                        let nt = (c1 - c0 - T * g).min(T);
+                        macro_rules! avx {
+                            ($n:literal) => {
+                                match (lay.sc16, lay.min32) {
+                                    (false, false) => avx256::kern::<$n, false, false>(&tl, kn, xq, xs, xf, f, np, nt),
+                                    (false, true) => avx256::kern::<$n, false, true>(&tl, kn, xq, xs, xf, f, np, nt),
+                                    (true, false) => avx256::kern::<$n, true, false>(&tl, kn, xq, xs, xh, f, np, nt),
+                                    (true, true) => avx256::kern::<$n, true, true>(&tl, kn, xq, xs, xh, f, np, nt),
+                                }
+                            };
+                        }
+                        if np == 1 {
+                            avx!(1)
+                        } else {
+                            avx!(0)
+                        }
+                        continue;
+                    }
                     if width != T {
                         macro_rules! short {
                             ($w:literal) => {
@@ -927,15 +997,18 @@ pub(crate) unsafe fn gemm_rows_at<M: QMat + ?Sized>(
         }
         if m.i8_row_factor(r0).is_some() {
             for r in r0..r1 {
-                let fr = _mm512_set1_ps(m.i8_row_factor(r).unwrap_or(1.0));
+                let fr = m.i8_row_factor(r).unwrap_or(1.0);
                 let (rg, i) = ((r - r0) / R, (r - r0) % R);
                 for g in 0..ng {
                     let a = acc.as_mut_ptr().add((rg * ng + g) * R * T + T * i);
-                    _mm512_storeu_ps(a, _mm512_mul_ps(_mm512_loadu_ps(a), fr));
+                    for k in 0..T {
+                        *a.add(k) *= fr;
+                    }
                 }
             }
         }
-        store_rows(&acc, y.add(yc0 * n_out + r0), n_out, r1 - r0, c1 - c0);
+        let store = if WIDE { store_rows } else { avx256::store_rows };
+        store(&acc, y.add(yc0 * n_out + r0), n_out, r1 - r0, c1 - c0);
         tl.acc = acc;
     });
 }
@@ -997,8 +1070,8 @@ mod tests {
     /// One to four tokens must have exactly the same bits as those
     /// lanes of a full panel. Cut both row tiles and column blocks.
     #[test]
-    fn short_kernel_matches_full_panel() {
-        if !available() {
+    fn short_segments_match_full_panel() {
+        if !enabled() {
             return;
         }
         let (n_out, t) = (19, 32);
@@ -1025,9 +1098,15 @@ mod tests {
                 unsafe { gemm_rows(&m, &xa, 0, t, 0, n_out, full.as_mut_ptr()) };
                 let (packed, base) = I8Act::segments(&x, n_in, &segs, np, sums);
                 assert_eq!(base, [0, 0, 16, 48, 64, 80, 96]);
-                assert_eq!(packed.slots, [0, 2, 18, 34, 36, 40, 44, 60]);
-                assert_eq!(packed.q.len() - packed.qo, 60 * n_in * np);
-                assert_eq!(packed.s.len(), 60 * (n_in / QBLOCK) * np);
+                let slots = if narrow() {
+                    assert!(packed.slots.is_empty());
+                    7 * T
+                } else {
+                    assert_eq!(packed.slots, [0, 2, 18, 34, 36, 40, 44, 60]);
+                    60
+                };
+                assert_eq!(packed.q.len() - packed.qo, slots * n_in * np);
+                assert_eq!(packed.s.len(), slots * (n_in / QBLOCK) * np);
                 let mut result = vec![f32::NAN; t * n_out];
                 for ((start, count), c0) in segs.into_iter().zip(base) {
                     unsafe { gemm_rows_at(&m, &packed, c0, c0 + count, 3, 18, result.as_mut_ptr(), start) };
@@ -1074,13 +1153,19 @@ mod tests {
 
     #[test]
     fn weight_bias_matches_signed_sums() {
-        if !cpu_has_vnni512() {
+        if !enabled() {
             return;
         }
         fn check<const GROUP: usize>(row: &[i8]) {
             let mut got = vec![i32::MIN; row.len() / GROUP];
             // SAFETY: CPU checked above, each group has one output.
-            unsafe { weight_bias::<GROUP>(row, &mut got) };
+            unsafe {
+                if narrow() {
+                    avx256::weight_bias::<GROUP>(row, &mut got);
+                } else {
+                    weight_bias::<GROUP>(row, &mut got);
+                }
+            }
             for (i, weights) in row.as_chunks::<GROUP>().0.iter().enumerate() {
                 let sum: i32 = weights.iter().map(|&q| i32::from(q)).sum();
                 assert_eq!(got[i], -128 * sum, "group {GROUP}, row width {}, index {i}", row.len());
@@ -1098,7 +1183,7 @@ mod tests {
     /// The activations are the decode kernels' int8 values and scales.
     #[test]
     fn activations_match_quantize_act() {
-        if !cpu_has_vnni512() {
+        if !enabled() {
             return;
         }
         // (1024 inputs: a group's blocks in several tasks.)
@@ -1126,7 +1211,7 @@ mod tests {
     #[test]
     fn segmented_inputs_keep_only_requested_sums() {
         use crate::kernels::I8Layout;
-        if !cpu_has_vnni512() {
+        if !enabled() {
             return;
         }
         let x = input(31, 128);
@@ -1155,7 +1240,7 @@ mod tests {
 
     #[test]
     fn activation_sums_and_padding() {
-        if !cpu_has_vnni512() {
+        if !enabled() {
             return;
         }
         fn sum(mut v: [f32; 16]) -> f32 {
@@ -1200,7 +1285,7 @@ mod tests {
     /// scale.
     #[test]
     fn planes_match_the_scalar_form() {
-        if !cpu_has_vnni512() {
+        if !enabled() {
             return;
         }
         let (t, n_in) = (19, 256);
@@ -1283,6 +1368,37 @@ mod tests {
         sum * m.i8_row_factor(r).unwrap_or(1.0)
     }
 
+    /// Run the 256-bit kernel even on a machine which prefers AVX-512.
+    /// Exercise both kinds of scale and both kinds of offset with
+    /// partial last tiles on each axis and a split column range.
+    #[test]
+    fn avx_vnni_matches_wide_panels() {
+        if !available() || !is_x86_feature_detected!("avxvnni") {
+            return;
+        }
+        let (n_out, n_in, t) = (13, 1280, 19);
+        let x = input(t, n_in);
+        for kind in [GgmlType::Q8_0, GgmlType::Q4_K, GgmlType::Q6_K, GgmlType::Q2_K] {
+            let bytes = random_blocks(kind, n_out * n_in / kind.block_size(), &mut 37);
+            let m = GgufMatrix::from_bytes(kind, &bytes, n_out, n_in).unwrap();
+            let sums = Sums::for_layouts(m.i8_layout().into_iter());
+            for np in 1..=MAX_PLANES {
+                let xa = I8Act::new(&x, t, n_in, np, sums);
+                let mut wide = vec![f32::NAN; n_out * t];
+                let mut narrow = wide.clone();
+                // SAFETY: both instruction sets were checked. Full input
+                // panels share their layout and both outputs cover t rows.
+                unsafe {
+                    blocked::<_, true>(&m, &xa, 0, t, 0, n_out, wide.as_mut_ptr(), 0);
+                    blocked::<_, false>(&m, &xa, 0, t, 0, n_out, narrow.as_mut_ptr(), 0);
+                }
+                for (i, (a, b)) in wide.iter().zip(narrow).enumerate() {
+                    assert_eq!(a.to_bits(), b.to_bits(), "{kind} {np} planes output {i}");
+                }
+            }
+        }
+    }
+
     /// The GEMM over row and token counts that leave partial tiles and several column blocks:
     /// with one plane against the one-token decode kernels (same int8 activations; only the f32
     /// summation order differs), with two and three against the dequantized weights times the
@@ -1332,7 +1448,7 @@ mod tests {
 
     #[test]
     fn gguf_matches_decode_kernels() {
-        if !cpu_has_vnni512() {
+        if !enabled() {
             return;
         }
         let (n_out, n_in) = (21, 1536);
@@ -1351,7 +1467,7 @@ mod tests {
 
     #[test]
     fn oxinfer_formats_match_decode_kernels() {
-        if !cpu_has_vnni512() {
+        if !enabled() {
             return;
         }
         let (n_out, n_in) = (13, 1280);
