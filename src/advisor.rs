@@ -603,7 +603,7 @@ pub const CATALOG: &[Model] = &[
     Model::new(crate::ajax::BASE, Kind::Chat, 9.0, 19.67, QWEN_VL)
         .family("Qwen3.5-9B")
         .speed(16.22, 32)
-        .note("Ajax-9B by PewDiePie. Automatically loads the bundled rank-32 agent adapter. Trained for Odysseus tools. No external tool router."),
+        .note("Ajax-9B by PewDiePie. Automatically loads the bundled rank-32 agent adapter. Trained for Odysseus tools. Ajax Router is available separately."),
     Model::new("pewdsiepie/Ajax-9B-GGUF:Q4_K_M", Kind::Chat, 9.0, 7.04, QWEN_VL)
         .family("Qwen3.5-9B")
         .fixed(Format::GgufQ4K, "GGUF Q4_K_M")
@@ -619,17 +619,17 @@ pub const CATALOG: &[Model] = &[
         .fixed(Format::Q4, "MLX 4-bit")
         .memory(14.69)
         .speed(9.71, 32)
-        .note("Ajax-9B by PewDiePie. Mixed 4/8-bit MLX with the bundled Odysseus agent adapter. The 8-bit projections expand to BF16."),
+        .note("Ajax-9B by PewDiePie. Mixed 4/8-bit MLX with the bundled Odysseus agent adapter. Uses packed 8-bit projections on M1–M3 by default, otherwise expands them to BF16."),
     Model::new(crate::ajax::MLX8, Kind::Chat, 9.0, 11.28, QWEN_VL)
         .family("Qwen3.5-9B")
         .fixed(Format::Q8, "MLX 8-bit")
         .memory(20.81)
         .speed(16.22, 32)
-        .note("Ajax-9B by PewDiePie. MLX with the bundled Odysseus agent adapter. The 8-bit projections expand to BF16."),
+        .note("Ajax-9B by PewDiePie. MLX with the bundled Odysseus agent adapter. Uses packed 8-bit projections on M1–M3 by default, otherwise expands them to BF16."),
     Model::new(crate::ajax::GPTQ, Kind::Chat, 9.0, 12.26, QWEN_VL)
         .family("Qwen3.5-9B")
         .fixed(Format::Q4, "GPTQ Int4")
-        .memory(12.50)
+        .memory(15.50)
         .speed(9.05, 32)
         .note("Ajax-9B by PewDiePie. The author's recommended NVIDIA release. Mixed GPTQ Int4 and BF16 with the bundled Odysseus agent adapter."),
     Model::new("HauhauCS/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive:Q4_K_M", Kind::Chat, 9.0, 6.55, QWEN_VL)
@@ -2495,6 +2495,12 @@ impl Row {
         let mut variants: Vec<Variant> = variants_of(m)
             .into_iter()
             .map(|(label, format, args, memory_gb, token_gb)| {
+                let (memory_gb, token_gb) = hw
+                    .gpu
+                    .as_ref()
+                    .filter(|g| g.kind == GpuKind::Metal)
+                    .and_then(|g| crate::ajax::packed_cost(m.repo, Some(&g.name)))
+                    .unwrap_or((memory_gb, token_gb));
                 let in_ram = hw.memory_budget_gb().is_none_or(|b| memory_gb <= b);
                 let needs_ram = m.repo == crate::glimmer::ora::REPO && !in_ram;
                 let Some(profile) = format.profile().filter(|_| !needs_ram) else {
@@ -3073,7 +3079,12 @@ pub fn gpu_tok_s_on(d: &Decode, source: &str, arch: Option<&str>, g: &GpuDevice)
         return None;
     }
     let (scale, basis) = gpu_basis_on(g);
-    let s = speed(d.token_gb, r.rate(d.format) * scale, d.layers, r.layer_ms)?;
+    let token_gb = if kind == GpuKind::Metal {
+        crate::ajax::packed_cost(source, Some(g.name)).map_or(d.token_gb, |(_, reads)| reads)
+    } else {
+        d.token_gb
+    };
+    let s = speed(token_gb, r.rate(d.format) * scale, d.layers, r.layer_ms)?;
     let gain = if d.mtp { mtp_gain(Some(kind), unified) } else { 1.0 };
     Some((s * gain, basis))
 }
@@ -4008,6 +4019,27 @@ mod tests {
                 .find(|m| m.repo == repo)
                 .unwrap_or_else(|| panic!("{repo} not in the catalog")),
         )
+    }
+
+    #[test]
+    fn ajax_capacity_tracks_the_projection_loader() {
+        for (repo, full, packed) in [
+            (crate::ajax::MLX4, (14.69, 9.71), (10.85, 6.56)),
+            (crate::ajax::MLX8, (20.81, 16.22), (13.0, 8.78)),
+        ] {
+            let m = lookup(repo).unwrap();
+            let cost = |gpu| {
+                let v = &Row::new(m, &hw(32., gpu, 80.)).variants[0];
+                (v.memory_gb, v.token_gb)
+            };
+            assert_eq!(cost(None), full);
+            assert_eq!(cost(Some((GpuKind::Cuda, "NVIDIA GB10", 32.))), full);
+            for name in ["Apple M3 Ultra", "Apple M5 Max"] {
+                let enabled = crate::qwen::metal_mlx8_enabled(Some(name));
+                assert_eq!(cost(Some((GpuKind::Metal, name, 32.))), if enabled { packed } else { full });
+            }
+        }
+        assert_eq!(memory_of(lookup(crate::ajax::GPTQ).unwrap(), None), 15.50);
     }
 
     /// A family groups the packagings of one model and nothing else: one kind, one parameter

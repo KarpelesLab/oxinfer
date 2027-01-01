@@ -2885,6 +2885,11 @@ fn estimate(spec: &ModelSpec, cache_dir: Option<&Path>) -> u64 {
                 .find(|repo| crate::ajax::ready(repo, path) == Some(true))
                 .and_then(crate::advisor::lookup)
         {
+            if spec.option("device").is_none_or(|d| !d.eq_ignore_ascii_case("cpu"))
+                && let Some((gb, _)) = crate::ajax::packed_cost(m.repo, None)
+            {
+                return (gb * 1e9) as u64;
+            }
             return (crate::advisor::memory_of(m, None) * 1e9) as u64;
         }
     }
@@ -3218,8 +3223,13 @@ mod tests {
             }
             let memory = crate::advisor::memory_of(crate::advisor::lookup(repo).unwrap(), None);
             for id in [repo, folder.to_str().unwrap()] {
+                let auto = crate::ajax::packed_cost(repo, None).map_or(memory, |(gb, _)| gb);
                 assert_eq!(
                     estimate(&ModelSpec::parse(&format!("agent={id}"))?, Some(&dir)),
+                    (auto * 1e9) as u64
+                );
+                assert_eq!(
+                    estimate(&ModelSpec::parse(&format!("agent={id},device=cpu"))?, Some(&dir)),
                     (memory * 1e9) as u64
                 );
             }

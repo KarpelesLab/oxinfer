@@ -62,7 +62,8 @@ IDs and which nodes have a copy. In the server example, use `Ajax` as
 the model in `/v1/chat/completions` or `oxinfer_chat`. Supply the tool
 definitions in the request. The caller chooses which returned calls to
 execute. Starting the model leaves your tool list intact and does not
-launch Odysseus or the separate [Ajax Router](https://huggingface.co/pewdsiepie/Ajax-Router).
+launch Odysseus. To rank tools or choose a thinking mode separately,
+load [Ajax Router](decisions.md#ajax-router) as a decision model.
 
 - For GGUF, keep `ajax-adapter-f32.gguf` next to `ajax-base-Q4_K_M.gguf`
   or `ajax-base-Q8_0.gguf`. Both can share the adapter and
@@ -76,10 +77,13 @@ launch Odysseus or the separate [Ajax Router](https://huggingface.co/pewdsiepie/
   use `mtp.safetensors`, GPTQ indexes `model_mtp.safetensors`, and
   both GGUFs contain the head. Use `--no-draft` for plain decoding.
 - The [MLX loader](weights.md#mlx-checkpoints) can expand 8-bit
-  projections to BF16. Allow extra memory for these weights, vision
-  inputs and the context. GPTQ stores 128 weights per scale. oxinfer
+  projections to BF16. The M1–M3 Metal path keeps them packed by default.
+  The advisor budgets about 10.85 and 13 GB for the packed 4-bit and
+  8-bit editions, or 14.69 and 20.81 GB with expansion. Allow extra room
+  for vision inputs and the context. GPTQ stores 128 weights per scale. oxinfer
   repacks its 133 compressed matrices directly into native Q4 blocks,
-  preserving the other layers at BF16 precision.
+  preserving the other layers at BF16 precision. Allow 15.5 GB for the
+  original and repacked weights during a GPTQ load without memory mapping.
 
 On six prompts with the two GGUF quantizations on CUDA, the bundled
 GGUF adapter gave identical next-token logits to the original PEFT

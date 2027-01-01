@@ -11,6 +11,20 @@ pub(crate) const MLX8: &str = "pewdsiepie/Ajax-9B-MLX-8bit";
 pub(crate) const GPTQ: &str = "pewdsiepie/Ajax-9B-GPTQ-Int4";
 pub(crate) const GGUF_ADAPTER: &str = "ajax-adapter-f32.gguf";
 
+/// Peak model memory and bytes read per token (decimal GB) when the
+/// Metal loader keeps 8-bit projections packed. Includes the adapter.
+/// A named device is an advisor estimate, None checks the active backend.
+pub(crate) fn packed_cost(repo: &str, metal: Option<&str>) -> Option<(f64, f64)> {
+    let sizes = if repo.eq_ignore_ascii_case(MLX4) {
+        (10.85, 6.56)
+    } else if repo.eq_ignore_ascii_case(MLX8) {
+        (13.0, 8.78)
+    } else {
+        return None;
+    };
+    crate::qwen::metal_mlx8_enabled(metal).then_some(sizes)
+}
+
 pub(crate) fn gguf_quant(name: &str) -> Option<&'static str> {
     ["Q4_K_M", "Q8_0"].into_iter().find(|q| {
         name.strip_prefix("ajax-base-")
