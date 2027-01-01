@@ -156,7 +156,7 @@ impl VaeDecoder {
         x = self.mid2.forward(&x, h, w, None);
         for b in &self.ups {
             for r in &b.resnets {
-                x = r.forward(&x, h, w, None);
+                x = r.forward_owned(x, h, w, None);
             }
             if let Some(u) = &b.up {
                 x = u.forward_upsampled(&x, h, w);

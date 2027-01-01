@@ -77,17 +77,37 @@ impl Resnet {
     pub fn forward(&self, x: &[f32], h: usize, w: usize, temb: Option<&[f32]>) -> Vec<f32> {
         let n = h * w;
         // Each norm + SiLU is fused into the convolution that follows it (on the device).
-        let (mut y, _, _) = self.c1.forward_pre(x, h, w, 1, Pre::Group(&self.n1, true));
-        if let (Some(l), Some(te)) = (&self.temb, temb) {
-            let add = l.forward(te, 1);
-            for_chunks(&mut y, self.cout, true, |_, r| add_inplace(r, &add));
-        }
-        let mut y = self.c2.forward_group_silu(y, h, w, &self.n2);
+        let (y, _, _) = self.c1.forward_pre(x, h, w, 1, Pre::Group(&self.n1, true));
+        let mut y = self.second(y, h, w, temb);
         match &self.short {
             Some(s) => add_inplace(&mut y, &s.forward(x, n)),
             None => add_inplace(&mut y, x),
         }
         y
+    }
+
+    /// The up path can give up its input. Project a narrower shortcut first
+    /// so that both convolutions can reuse the input to their normalization.
+    pub(super) fn forward_owned(&self, x: Vec<f32>, h: usize, w: usize, temb: Option<&[f32]>) -> Vec<f32> {
+        if let Some(s) = &self.short
+            && s.n_out < s.n_in
+            && crate::gpu::active().is_none()
+        {
+            let short = s.forward(&x, h * w);
+            let y = self.c1.forward_group_silu(x, h, w, &self.n1);
+            let mut y = self.second(y, h, w, temb);
+            add_inplace(&mut y, &short);
+            return y;
+        }
+        self.forward(&x, h, w, temb)
+    }
+
+    fn second(&self, mut y: Vec<f32>, h: usize, w: usize, temb: Option<&[f32]>) -> Vec<f32> {
+        if let (Some(l), Some(te)) = (&self.temb, temb) {
+            let add = l.forward(te, 1);
+            for_chunks(&mut y, self.cout, true, |_, r| add_inplace(r, &add));
+        }
+        self.c2.forward_group_silu(y, h, w, &self.n2)
     }
 
     /// The layers of a ResNet without a time embedding (a VAE's): norm1, conv1, norm2, conv2 and
@@ -640,8 +660,7 @@ impl Unet {
                 let (s, cs) = skips.pop().expect("skip connections exhausted");
                 let cat = concat_channels(&x, c, &s, cs, h * w);
                 drop((x, s));
-                x = r.forward(&cat, h, w, temb);
-                drop(cat);
+                x = r.forward_owned(cat, h, w, temb);
                 c = r.cout;
                 if let Some(a) = b.attns.get(j) {
                     x = a.forward(&x, h * w, &mut ctx);
@@ -959,6 +978,24 @@ impl SpatialTransformer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrower_shortcut_preserves_outputs_with_and_without_time_embedding() -> Result<()> {
+        crate::gpu::on_cpu(|| {
+            let dir = crate::testdir::TestDir::new("sd-resnet-owned");
+            crate::sd::tiny::write_unet(&dir)?;
+            let t = Tensors::open(&dir.join("diffusion_pytorch_model.safetensors"))?;
+            let r = Resnet::load(&t, "up_blocks.0.resnets.0", 1e-5)?;
+            let mut rng = crate::sd::ops::Rng::new(725);
+            let (h, w) = (7, 9);
+            let x = rng.normals(h * w * r.c1.cin);
+            let te = rng.normals(r.temb.as_ref().unwrap().n_in);
+            for time in [None, Some(te.as_slice())] {
+                assert_eq!(r.forward_owned(x.clone(), h, w, time), r.forward(&x, h, w, time));
+            }
+            Ok(())
+        })
+    }
 
     #[test]
     fn in_flight_text_slots_survive_clear_and_eviction() -> Result<()> {
