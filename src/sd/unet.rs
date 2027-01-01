@@ -6,7 +6,7 @@
 //! conditioning of `xl.rs`).
 
 use super::ops::{
-    Conv, GroupNorm, LayerNorm, Linear, Pre, Tensors, attention, concat_channels, gelu_erf, silu_inplace, timestep_embedding, upsample2x,
+    Conv, GroupNorm, LayerNorm, Linear, Pre, Tensors, attention, concat_channels, gelu_slice, silu_inplace, timestep_embedding, upsample2x,
 };
 use crate::kernels::{add_inplace, for_chunks};
 use anyhow::{Context, Result, bail};
@@ -287,8 +287,11 @@ impl SpatialTransformer {
             let mut gated = vec![0f32; n * inner];
             for_chunks(&mut gated, inner, true, |i, r| {
                 let row = &g[i * 2 * inner..(i + 1) * 2 * inner];
-                for j in 0..inner {
-                    r[j] = row[j] * gelu_erf(row[inner + j]);
+                let (value, gate) = row.split_at(inner);
+                r.copy_from_slice(gate);
+                gelu_slice(r);
+                for (y, &v) in r.iter_mut().zip(value) {
+                    *y *= v;
                 }
             });
             add_inplace(&mut h, &b.ff2.forward(&gated, n));

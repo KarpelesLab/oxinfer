@@ -6,7 +6,7 @@
 
 mod memo;
 
-use super::ops::{LayerNorm, Linear, Tensors, attention, attention_key_bias, gelu_erf, quick_gelu};
+use super::ops::{LayerNorm, Linear, Tensors, attention, attention_key_bias, gelu_slice, quick_gelu};
 use crate::kernels::{add_inplace, for_chunks};
 use anyhow::{Context, Result, bail};
 use regex::Regex;
@@ -185,10 +185,10 @@ enum Act {
 
 impl Act {
     /// OpenCLIP ViT-H applies GELU to 77 x 4096 values in every block.
-    /// Use the pool for long slices and keep the same scalar functions.
+    /// Distribute long activations over the pool.
     fn apply(&self, x: &mut [f32]) {
         for_chunks(x, 1024, x.len() >= 4096, |_, chunk| match self {
-            Self::Gelu => chunk.iter_mut().for_each(|v| *v = gelu_erf(*v)),
+            Self::Gelu => gelu_slice(chunk),
             Self::QuickGelu => chunk.iter_mut().for_each(|v| *v = quick_gelu(*v)),
         });
     }
@@ -545,6 +545,7 @@ impl ClipText {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sd::ops::gelu_erf;
 
     #[test]
     fn activations_match_scalar_for_short_and_partial_chunks() {

@@ -1481,17 +1481,52 @@ pub fn quick_gelu(x: f32) -> f32 {
 /// erf from the Numerical Recipes Chebyshev fit of erfc (fractional error below 1.2e-7),
 /// evaluated in f64.
 pub fn erf(x: f32) -> f32 {
+    let (t, p) = erf_terms(x);
+    erf_value(x, t * p.exp())
+}
+
+#[inline(always)]
+fn erf_terms(x: f32) -> (f64, f64) {
     let x = x as f64;
     let t = 1.0 / (1.0 + 0.5 * x.abs());
-    let y = t
-        * (-x * x - 1.26551223
-            + t * (1.00002368
-                + t * (0.37409196
-                    + t * (0.09678418
-                        + t * (-0.18628806
-                            + t * (0.27886807 + t * (-1.13520398 + t * (1.48851587 + t * (-0.82215223 + t * 0.17087277)))))))))
-            .exp();
+    let p = -x * x - 1.26551223
+        + t * (1.00002368
+            + t * (0.37409196
+                + t * (0.09678418
+                    + t * (-0.18628806 + t * (0.27886807 + t * (-1.13520398 + t * (1.48851587 + t * (-0.82215223 + t * 0.17087277))))))));
+    (t, p)
+}
+
+#[inline(always)]
+fn erf_value(x: f32, y: f64) -> f32 {
     (if x >= 0.0 { 1.0 - y } else { y - 1.0 }) as f32
+}
+
+crate::kernels::wide_fn!(pub(super) fn gelu_slice(x: &mut [f32]) = gelu_slice_body);
+
+/// Separate the scalar f64 exponentials so the Chebyshev polynomial and
+/// final multiply can run across lanes, with the same rounding as gelu_erf.
+#[inline(always)]
+fn gelu_slice_body(x: &mut [f32]) {
+    const N: usize = if cfg!(target_arch = "aarch64") { 64 } else { 32 };
+    let (blocks, tail) = x.as_chunks_mut::<N>();
+    for v in blocks {
+        let mut t = [0.; N];
+        let mut p = [0.; N];
+        for i in 0..N {
+            (t[i], p[i]) = erf_terms(v[i] * std::f32::consts::FRAC_1_SQRT_2);
+        }
+        for e in &mut p {
+            *e = e.exp();
+        }
+        for i in 0..N {
+            let erf = erf_value(v[i], t[i] * p[i]);
+            v[i] = 0.5 * v[i] * (1.0 + erf);
+        }
+    }
+    for v in tail {
+        *v = gelu_erf(*v);
+    }
 }
 
 pub fn silu_inplace(x: &mut [f32]) {
@@ -2229,6 +2264,22 @@ mod tests {
             read_f16(src, &mut out);
             for (&v, &b) in out.iter().zip(src.as_chunks::<2>().0) {
                 assert_eq!(v.to_bits(), half::f16::from_le_bytes(b).to_f32().to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn gelu_blocks_preserve_scalar_rounding_and_special_values() {
+        let mut x: Vec<_> = (0..=u16::MAX).map(|b| half::f16::from_bits(b).to_f32()).collect();
+        x.extend([f32::MIN_POSITIVE, f32::MAX, f32::MIN, f32::from_bits(1), -f32::from_bits(1)]);
+        let mut out = x.clone();
+        gelu_slice(&mut out);
+        for (got, v) in out.into_iter().zip(x) {
+            let expected = gelu_erf(v);
+            if expected.is_nan() {
+                assert!(got.is_nan());
+            } else {
+                assert_eq!(got.to_bits(), expected.to_bits(), "input {v}");
             }
         }
     }
