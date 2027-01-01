@@ -2911,6 +2911,28 @@ fn three(tidy: &mut Tidy) -> (Node, Node, Node) {
     (a, b, s)
 }
 
+#[test]
+fn windows_state_replace_retries_only_transient_errors() {
+    use std::io::Error;
+    let mut codes = [5, 32, 33].into_iter();
+    super::retry_windows_replace(|| codes.next().map_or(Ok(()), |code| Err(Error::from_raw_os_error(code)))).unwrap();
+    assert!(codes.next().is_none());
+    let mut calls = 0;
+    let err = super::retry_windows_replace(|| {
+        calls += 1;
+        Err(Error::from_raw_os_error(3))
+    })
+    .unwrap_err();
+    assert_eq!((calls, err.raw_os_error()), (1, Some(3)));
+    let mut calls = 0;
+    let err = super::retry_windows_replace(|| {
+        calls += 1;
+        Err(Error::from_raw_os_error(32))
+    })
+    .unwrap_err();
+    assert_eq!((calls, err.raw_os_error()), (7, Some(32)));
+}
+
 /// A member's cluster port is taken when it starts again, so it listens on another: it finds
 /// the others by itself, they use its new port within a few polls, and they drop what they
 /// held of it on the old one, which does not come back through another member.

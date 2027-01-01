@@ -687,6 +687,21 @@ fn state_file(dir: &std::path::Path) -> PathBuf {
     dir.join("state.json")
 }
 
+/// A reader can briefly block replacement on Windows. The last change to
+/// membership may be the final save until shutdown. Keep the current file
+/// intact and retry the rename, with a short bound while holding the state lock.
+#[cfg(any(windows, test))]
+fn retry_windows_replace(mut replace: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+    for ms in [1, 2, 4, 8, 16, 32] {
+        match replace() {
+            // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
+            Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) => std::thread::sleep(Duration::from_millis(ms)),
+            result => return result,
+        }
+    }
+    replace()
+}
+
 fn load(dir: &std::path::Path) -> Result<Option<Saved>> {
     let path = state_file(dir);
     let text = match std::fs::read_to_string(&path) {
@@ -1202,6 +1217,9 @@ impl Cluster {
             f.write_all(serde_json::to_string_pretty(&v)?.as_bytes())?;
             f.sync_all().ok();
             drop(f);
+            #[cfg(windows)]
+            retry_windows_replace(|| std::fs::rename(&tmp, &path))?;
+            #[cfg(not(windows))]
             std::fs::rename(&tmp, &path)?;
             Ok(())
         });
