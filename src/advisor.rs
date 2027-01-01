@@ -46,6 +46,8 @@ pub enum Kind {
     Ocr,
     /// Style prompt and lyrics to a song.
     Music,
+    /// Predict GUI actions from a screenshot and a task.
+    ComputerUse,
 }
 
 impl Kind {
@@ -62,6 +64,7 @@ impl Kind {
             Kind::Segmentation => "segmentation",
             Kind::Ocr => "ocr",
             Kind::Music => "music",
+            Kind::ComputerUse => "computer-use",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
@@ -77,6 +80,7 @@ impl Kind {
             "segmentation" | "segment" => Kind::Segmentation,
             "ocr" => Kind::Ocr,
             "music" | "text-to-music" => Kind::Music,
+            "computer-use" => Kind::ComputerUse,
             _ => return None,
         })
     }
@@ -108,6 +112,8 @@ pub enum Format {
     Fermion,
     /// GroovaMusic Producer and the MSVAE decoder (external research runtime).
     GroovaMusic,
+    /// SkyCUA's vision-language backbone and fast policy, served by the local SkyCUA runtime.
+    SkyCua,
 }
 
 impl Format {
@@ -140,6 +146,7 @@ impl Format {
             Format::W3A8 => "w3a8",
             Format::Fermion => "fermion",
             Format::GroovaMusic => "groovamusic",
+            Format::SkyCua => "skycua",
         }
     }
     /// The GGUF block type timed for this format.
@@ -158,7 +165,7 @@ impl Format {
             Format::Bf16 => 4,
             Format::Q8 | Format::GgufQ8 => 3,
             Format::Q4 | Format::GgufQ4K | Format::GgufQ4 => 2,
-            Format::GgufLow | Format::W3A8 | Format::W4A8 | Format::Fermion | Format::GroovaMusic => 1,
+            Format::GgufLow | Format::W3A8 | Format::W4A8 | Format::Fermion | Format::GroovaMusic | Format::SkyCua => 1,
         }
     }
 }
@@ -232,10 +239,12 @@ pub enum Cap {
     LayerDecomposition,
     /// Generate a song from a style prompt and lyrics.
     TextToMusic,
+    /// Propose GUI actions from a task and a screenshot.
+    ComputerUse,
 }
 
 impl Cap {
-    pub const ALL: [Cap; 29] = [
+    pub const ALL: [Cap; 30] = [
         Cap::Text,
         Cap::ImageInput,
         Cap::VideoInput,
@@ -265,6 +274,7 @@ impl Cap {
         Cap::EmotionRecognition,
         Cap::LayerDecomposition,
         Cap::TextToMusic,
+        Cap::ComputerUse,
     ];
     pub fn as_str(self) -> &'static str {
         match self {
@@ -297,6 +307,7 @@ impl Cap {
             Cap::EmotionRecognition => "emotion-recognition",
             Cap::LayerDecomposition => "layer-decomposition",
             Cap::TextToMusic => "text-to-music",
+            Cap::ComputerUse => "computer-use",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
@@ -1638,6 +1649,13 @@ pub const CATALOG: &[Model] = &[
          time on an M5 Max with Metal), --mode streaming the realtime one (58M, 233 MB; 63 ms latency, about real time \
          in 20 ms pieces on the CPU); f32 like the reference (126-132 dB SNR against it)",
     ),
+    // The v1 manifest includes the Qwen3.8-27B backbone and a 1.40 GB FP32 policy.
+    Model::new(crate::skycua::REPO, Kind::ComputerUse, 28.1, 56.989_404_492, &[ImageInput, ComputerUse])
+        .fixed(Format::SkyCua, "BF16 backbone + FP32 policy")
+        .note(
+            "Proposes GUI actions from a task and screenshot. Requires the complete Qwen3.8-27B and SkyCUA policy bundle \
+             served by the local SkyCUA CUDA runtime (--skycua-port). No desktop control. Apache-2.0. See docs/skycua.md.",
+        ),
     Model::new("facebook/sam3", Kind::Segmentation, 0.86, 3.445, &[ImageInput, Segmentation])
         .note("SAM 3 on CPU. A short text phrase selects objects in a still image. Returns per-instance masks, boxes and scores. Requires approved access on Hugging Face. Tested on synthetic weights. No video tracking."),
     Model::new("apple/DepthPro2-S", Kind::Depth, 0.048, 0.19, &[ImageInput, DepthEstimation])
@@ -2411,7 +2429,7 @@ impl Row {
         let mut checkpoint_bytes = None;
         let on_disk = if m.repo == crate::groova::REPO {
             crate::groova::complete(&dir)
-        } else if matches!(m.repo, crate::neutrino::REPO | crate::joi::REPO) || !dir.is_dir() {
+        } else if matches!(m.repo, crate::neutrino::REPO | crate::joi::REPO | crate::skycua::REPO) || !dir.is_dir() {
             false
         } else if m.repo == crate::longcat_avatar::AVATAR_REPO {
             crate::longcat_avatar::cached(m.repo, None, true, Some(&hw.cache_dir)).is_some()
@@ -2793,6 +2811,10 @@ pub fn lookup(source: &str) -> Option<&'static Model> {
 pub fn lookup_path(source: &str) -> Option<&'static Model> {
     let lower = source.replace('\\', "/").to_ascii_lowercase();
     let parts: Vec<&str> = lower.split('/').filter(|p| !p.is_empty()).collect();
+    // Loading only SkyCUA's backbone uses the native Qwen path.
+    if matches!(parts.as_slice(), [.., "skycua-27b" | "accio-lab--skycua-27b", "backbone"]) {
+        return lookup("Qwen/Qwen3.8-27B");
+    }
     let file = parts.last()?;
     let stem = file.strip_suffix(".gguf").unwrap_or(file);
     // (`-00001-of-00002`: one part of a GGUF in several.)
@@ -3165,7 +3187,7 @@ fn path_of(m: &Model) -> EnginePath {
         Kind::Speech => EnginePath::Matmuls,
         Kind::Tts if has(&["orpheus"]) => EnginePath::Graph,
         Kind::Video if has(&["ltx-2"]) => EnginePath::Pipeline,
-        Kind::Tts | Kind::Video | Kind::Audio | Kind::Music | Kind::Ocr | Kind::Segmentation => EnginePath::Cpu,
+        Kind::Tts | Kind::Video | Kind::Audio | Kind::Music | Kind::ComputerUse | Kind::Ocr | Kind::Segmentation => EnginePath::Cpu,
         Kind::Image | Kind::Embedding | Kind::Depth => EnginePath::Pipeline,
     }
 }
@@ -4103,6 +4125,7 @@ mod tests {
         assert_eq!(picks.remove("neutrino-2"), Some(0));
         assert_eq!(picks.remove("joi-c1-avatar"), Some(0));
         assert_eq!(picks.remove("groovamusic"), Some(0));
+        assert_eq!(picks.remove("skycua-27b"), Some(0));
         assert!(picks.values().all(|&n| n == 1), "{picks:?}");
         // The two Llama GGUFs both decode on the card: the more precise one.
         assert_eq!(get("bartowski/Llama-3.2-1B-Instruct-GGUF:Q8_0")["family_pick"], true);
@@ -4318,6 +4341,25 @@ mod tests {
     }
 
     #[test]
+    fn skycua_is_an_external_action_policy() {
+        let h = hw(128.0, Some((GpuKind::Cuda, "GB10", 128.0)), 50.0);
+        let m = lookup(crate::skycua::REPO).unwrap();
+        assert_eq!(m.kind, Kind::ComputerUse);
+        assert_eq!(lookup_path("/models/SkyCUA-27B").unwrap().repo, m.repo);
+        assert_eq!(lookup_path("/models/SkyCUA-27B/backbone").unwrap().repo, "Qwen/Qwen3.8-27B");
+        assert_eq!(Kind::parse("computer-use"), Some(m.kind));
+        assert_eq!(Cap::parse("computer-use"), Some(Cap::ComputerUse));
+        assert_eq!(m.caps, &[Cap::ImageInput, Cap::ComputerUse]);
+        let row = Row::new(m, &h);
+        assert_eq!(row.variants.len(), 1);
+        assert_eq!(row.variants[0].format, Format::SkyCua);
+        assert_eq!(row.variants[0].runs, Runs::CatalogOnly);
+        assert!(!row.variants[0].recommended && !row.on_disk);
+        assert!(row.disk_short_gb.is_some_and(|g| (g - 6.99).abs() < 0.01));
+        assert!(cpu_tok_s(&decode_of(m.repo, None, m.download_gb), &h.cpu_rates).is_none());
+    }
+
+    #[test]
     fn catalog_is_consistent() {
         for m in CATALOG {
             assert!(
@@ -4339,6 +4381,7 @@ mod tests {
                     Kind::Video => has(Cap::TextToVideo) || has(Cap::ImageToVideo),
                     Kind::Audio => has(Cap::VoiceIsolation),
                     Kind::Music => has(Cap::TextToMusic),
+                    Kind::ComputerUse => has(Cap::ComputerUse) && has(Cap::ImageInput),
                     Kind::Depth => has(Cap::DepthEstimation),
                     Kind::Segmentation => has(Cap::Segmentation),
                     Kind::Ocr => has(Cap::Ocr),

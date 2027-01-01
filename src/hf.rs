@@ -149,6 +149,9 @@ pub fn resolve_for(spec: &str, cache_dir: Option<&Path>, mmproj: &crate::pixtral
     if crate::joi::is_repo(spec) {
         bail!("{}", crate::joi::STATUS);
     }
+    if crate::skycua::is_repo(spec) {
+        bail!("{}", crate::skycua::STATUS);
+    }
     if crate::neutrino::is_repo(spec) || crate::neutrino::is_file(p) {
         bail!("{}", crate::neutrino::STATUS);
     }
@@ -1051,6 +1054,9 @@ fn with_planned<T>(spec: &str, cache_dir: Option<&Path>, choose: Option<fn(Vec<G
     }
     if crate::joi::is_repo(spec) {
         bail!("{}", crate::joi::STATUS);
+    }
+    if crate::skycua::is_repo(spec) {
+        bail!("{}", crate::skycua::STATUS);
     }
     if crate::neutrino::is_repo(spec) {
         bail!("{}", crate::neutrino::STATUS);
@@ -2083,6 +2089,9 @@ fn repo_files(repo: &str, list: &Listing, meta: &mut Meta, dir: Option<&Path>) -
     }
     if crate::joi::is_repo(repo) {
         bail!("{}", crate::joi::STATUS);
+    }
+    if crate::skycua::is_repo(repo) {
+        bail!("{}", crate::skycua::STATUS);
     }
     if crate::neutrino::is_repo(repo) {
         bail!("{}", crate::neutrino::STATUS);

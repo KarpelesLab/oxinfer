@@ -811,7 +811,7 @@ fn usage() -> ! {
          \x20 --models             list the model catalog and local run estimates, including download size against\n\
          \x20                      the free disk space, memory against RAM and GPU memory, where each decodes\n\
          \x20                      and an estimated tokens/s (CPU kernels are timed for about a second);\n\
-         \x20                      --all lists every precision; --kind chat|embedding|image|video|music|speech|tts|segmentation,\n\
+         \x20                      --all lists every precision; --kind chat|embedding|image|video|music|speech|tts|segmentation|computer-use,\n\
          \x20                      --can CAP[,CAP] (image-input, tools, image-edit, speech-to-text, ...: the\n\
          \x20                      CAN column) and --model TEXT filter; --device cpu ignores the GPU; --json\n\
          \x20 --device D           auto (default) | cpu | cuda | metal | vulkan\n\
@@ -1421,7 +1421,7 @@ fn parse_args() -> Result<Args> {
             "--kind" => {
                 let v = val()?;
                 a.models_kind = Some(oxinfer::advisor::Kind::parse(&v).with_context(|| {
-                    format!("unknown kind {v} (chat|embedding|image|video|speech|tts|audio|music|depth|segmentation|ocr)")
+                    format!("unknown kind {v} (chat|embedding|image|video|speech|tts|audio|music|depth|segmentation|ocr|computer-use)")
                 })?);
             }
             "--output" | "-o" => a.output = Some(PathBuf::from(val()?)),
@@ -2396,6 +2396,9 @@ fn cli() -> Result<()> {
     if oxinfer::groova::is_repo(&spec) || oxinfer::groova::is_checkpoint(&args.model) {
         bail!("{}", oxinfer::groova::STATUS);
     }
+    if oxinfer::skycua::is_repo(&spec) || oxinfer::skycua::is_checkpoint(&args.model) {
+        bail!("{}", oxinfer::skycua::STATUS);
+    }
     if oxinfer::joi::is_repo(&spec) || oxinfer::joi::is_checkpoint(&args.model) {
         bail!("{}", oxinfer::joi::STATUS);
     }
@@ -3344,6 +3347,7 @@ fn run(mut args: Args) -> Result<()> {
         "raon1_nano" => generate(args, run_raon),
         "groovamusic" => bail!("{}", oxinfer::groova::STATUS),
         oxinfer::neutrino::MODEL_TYPE => bail!("{}", oxinfer::neutrino::STATUS),
+        oxinfer::skycua::MODEL_TYPE => bail!("{}", oxinfer::skycua::STATUS),
         other => bail!("unsupported model_type {other}"),
     }
 }

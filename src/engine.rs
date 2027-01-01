@@ -3070,6 +3070,7 @@ impl Engine {
             "ricursive" => Family::Ripple,
             "raon1_nano" => Family::Raon,
             "groovamusic" => bail!("{}", crate::groova::STATUS),
+            crate::skycua::MODEL_TYPE => bail!("{}", crate::skycua::STATUS),
             crate::neutrino::MODEL_TYPE => bail!("{}", crate::neutrino::STATUS),
             other => bail!("unsupported model_type {other}"),
         };

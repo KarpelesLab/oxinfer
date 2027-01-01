@@ -193,6 +193,7 @@ pub mod sd;
 pub mod sd3;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub mod server;
+pub mod skycua;
 pub mod snac;
 pub mod snapshot;
 pub mod spec_cost;

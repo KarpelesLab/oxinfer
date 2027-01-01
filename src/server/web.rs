@@ -1279,7 +1279,7 @@ pub(super) fn catalog_kind(m: &crate::advisor::Model) -> Option<&'static str> {
     use crate::advisor::{Cap, Kind};
     if (!cfg!(feature = "media") && m.repo == crate::longcat_avatar::AVATAR_REPO)
         || (crate::magi2::is_repo(m.repo) && !(cfg!(feature = "media") && m.repo == crate::magi2::PREVIEW_REPO))
-        || matches!(m.repo, crate::neutrino::REPO | crate::joi::REPO)
+        || matches!(m.repo, crate::neutrino::REPO | crate::joi::REPO | crate::skycua::REPO)
     {
         return None;
     }
@@ -1292,7 +1292,7 @@ pub(super) fn catalog_kind(m: &crate::advisor::Model) -> Option<&'static str> {
         Kind::Tts => "speech",
         Kind::Video => "video",
         Kind::Audio => "isolation",
-        Kind::Music => return None,
+        Kind::Music | Kind::ComputerUse => return None,
         Kind::Depth => "depth",
         Kind::Segmentation => "segmentation",
         Kind::Ocr => "ocr",
@@ -1341,7 +1341,11 @@ pub(super) fn catalog_for(
                     || crate::model_cache::mixed_repo(base)
                     || matches!(
                         base,
-                        crate::neutrino::REPO | crate::joi::REPO | crate::groova::REPO | crate::longcat_avatar::AVATAR_REPO
+                        crate::neutrino::REPO
+                            | crate::joi::REPO
+                            | crate::skycua::REPO
+                            | crate::groova::REPO
+                            | crate::longcat_avatar::AVATAR_REPO
                     )
                 {
                     row.on_disk
