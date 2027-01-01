@@ -63,6 +63,34 @@ family, with f32 caches. The Qwen3.5 measurements include the parallel
 state copy. It reads mapped recurrent state directly on the GB10.
 The Gemma measurements precede the sliding-window memory changes below.
 
+## Runtime LoRA
+
+A dense model with an active adapter can keep a whole-token plan. On a
+shared RTX 5080 these were two pairs of fresh processes per format,
+with the same 85-token input and 19 decoded tokens. All replies were
+identical. The ranges are decode throughput in tokens per second.
+Startup and prompt times varied with host load.
+
+| Ajax-9B with its rank-32 adapter | Individual products | Whole steps |
+|---|---:|---:|
+| GGUF Q4_K_M | 7.5–8.3 | 19.4–30.8 |
+| GGUF Q8_0 | 7.7–8.6 | 20.1–24.7 |
+
+```sh
+for plan in 0 1; do
+  OXINFER_VULKAN_PLAN=$plan oxinfer --device vulkan --threads 12 --mmap \
+    --model pewdsiepie/Ajax-9B-GGUF:Q4_K_M --temp 0 --no-draft \
+    --prompt-cache none --max-tokens 36 --profile \
+    --prompt 'List the first ten numbers spelled out, in order.'
+done
+```
+
+For each quantization, a second test ran 32 fixed tokens at strengths
+1, 0, 0.5, −0.75 and 1 again. The first and last logit arrays matched
+bit for bit on each of Vulkan and CUDA. Across backends, at strength 1
+the top token agreed at 30 of 32 positions on Q4_K_M and 32 of 32 on
+Q8_0. Mean KL divergence from CUDA was 0.00070 and 0.00072 respectively.
+
 ## Reproduce a comparison
 
 Run in Bash. Use `--quant q4` or `--quant q8` for the corresponding

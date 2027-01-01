@@ -3294,7 +3294,6 @@ pub fn family_decodes(kind: GpuKind, arch: Option<&str>, source: &str) -> Option
         let s = source.to_ascii_lowercase();
         // Some mixtures use the dense model_type too (Gemma 4 26B-A4B).
         if s.contains("moe")
-            || s.contains("pewdsiepie/ajax-9b") // Vulkan currently lacks runtime LoRA ops
             || s.contains("lookatmyquant")
             || s.contains("flash-next")
             || s.split(['-', '_'])
@@ -3312,6 +3311,7 @@ pub fn family_decodes(kind: GpuKind, arch: Option<&str>, source: &str) -> Option
                 "llama3",
                 "qwen3-",
                 "qwen3.5",
+                "pewdsiepie/ajax-9b",
                 "gemma-3",
                 "gemma3",
                 "gemma-4-e2b",
@@ -4201,7 +4201,7 @@ mod tests {
             assert_eq!(ajax["derivative"], "Ajax by PewDiePie");
             assert_eq!(ajax["capabilities"], qwen9["capabilities"]);
             assert_eq!(ajax["variants"].as_array().unwrap().len(), variants);
-            for gpu in [GpuKind::Cuda, GpuKind::Metal] {
+            for gpu in [GpuKind::Cuda, GpuKind::Metal, GpuKind::Vulkan] {
                 assert_eq!(family_decodes(gpu, None, repo), Some(true));
             }
         }

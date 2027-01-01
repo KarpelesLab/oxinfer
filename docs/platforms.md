@@ -2747,6 +2747,8 @@ memory first within a type); `OXINFER_VULKAN_DEVICE=N` picks the device listed a
   use the individual matrix kernels where possible. The same fallback applies
   if a decode shader fails to compile or a device allocation cannot fit. The
   Gated DeltaNet shader is needed only on models using that layer.
+  Dense [runtime LoRA](lora.md#gpu-plans) uses a separate optional shader.
+  Its f32 matrices stay on the device while their strengths can change per step.
   See [prompt and generation
   measurements](performance-vulkan.md) for the effect on throughput.
 - **Cache space.** A whole step needs a second copy of the keys and values on

@@ -131,6 +131,12 @@ pairs with an update run as two matvecs and an activation instead of one paired 
 adapters are concatenated along the rank (up to 256 per layer on the device; more falls back to
 the CPU path).
 
+Vulkan keeps **single-token** decode plans on supported dense models
+with runtime adapters. It uploads the f32 factors in buffers of up to 64 MiB
+and reads each adapter's strength again at every step. Switching the gain
+does not re-upload the weights. The limit is 256 combined rank components
+per layer. See [Vulkan measurements](performance-vulkan.md#runtime-lora).
+
 Routed experts get per-expert side paths (`gpu::decode::Experts::lora`, every expert's `A` and
 `B^T` stacked and zero-padded to one rank): with a gate / up update the expert pair kernels write
 the raw gate and up outputs, the updates of each routed slot are added and the activation taken
