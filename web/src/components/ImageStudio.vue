@@ -701,7 +701,7 @@ onMounted(async () => {
           <input v-model="negative" class="field" type="text" placeholder="blurry, text" aria-label="Negative prompt" />
         </label>
         <p class="hint">Leaving things out needs {{ world ? 'a true CFG scale' : 'guidance' }} above 1.</p>
-        <ImageOptions v-if="native && !world && !layered" :key="nativeModel" v-model="options" />
+        <ImageOptions v-if="native && !world && !layered" :editing="editing" :key="nativeModel" v-model="options" />
       </section>
     </aside>
 
@@ -744,6 +744,11 @@ onMounted(async () => {
           <span>{{ result.width }} × {{ result.height }}</span>
           <span v-if="result.node || result.nodeId" :title="result.nodeId">On {{ result.node || result.nodeId }}</span>
           <span v-if="result.steps != null">{{ stepLabel(result) }}<template v-if="result.requestedSteps != null && result.requestedSteps !== result.steps"> ({{ result.requestedSteps }} requested)</template></span>
+          <span v-if="result.sampler">Sampler {{ result.sampler }}</span>
+          <span v-if="result.promptSyntax && result.promptSyntax !== 'plain'">{{ result.promptSyntax }}</span>
+          <span v-if="result.guidance != null">Guidance {{ result.guidance }}</span>
+          <span v-if="result.imageGuidance != null">Image guidance {{ result.imageGuidance }}</span>
+          <span v-if="result.strength != null">Strength {{ result.strength }}</span>
           <span v-if="result.generation != null">{{ result.generation.toFixed(2) }} s generating</span>
           <span v-if="result.elapsed != null">{{ result.elapsed.toFixed(2) }} s on server</span>
           <span v-else>{{ result.secs.toFixed(1) }} s</span>

@@ -2,7 +2,7 @@
 // Only send nonempty settings. Local model names and cluster aliases may
 // conceal the pipeline family, so let the user choose the advanced controls.
 import { ref } from 'vue';
-const props = defineProps({ upscale: Boolean });
+const props = defineProps({ upscale: Boolean, editing: Boolean });
 const options = defineModel();
 const family = ref('');
 const moss = [
@@ -18,7 +18,10 @@ const nemo = [
 ];
 const sr = [['creativity', 'Creativity (0–8)'], ['one_step_t', 'Timestep'], ['overlap', 'Tile overlap']];
 const groups = {
-  'Stable Diffusion': [['prompt_syntax', 'Prompt syntax', ['plain', 'compel', 'compel-truncate']]],
+  'Stable Diffusion': [
+    ['sampler', 'Sampler', ['euler', 'euler_a', 'euler_trailing', 'euler_a_trailing']],
+    ['prompt_syntax', 'Prompt syntax', ['plain', 'compel', 'compel-truncate']],
+  ],
   'Qwen Image': [['background', 'Background', ['auto', 'transparent', 'opaque']], ['true_cfg_scale', 'True CFG scale']],
   'MOSS-Image': moss,
   'Nemotron': nemo,
@@ -42,5 +45,14 @@ const groups = {
       <input v-else-if="type === 'text'" type="text" class="field" v-model.trim="options[key]" />
       <input v-else type="number" step="any" class="field" v-model="options[key]" />
     </label>
+    <template v-if="family === 'Stable Diffusion'">
+      <p class="hint">Euler ancestral (euler_a) adds fresh noise each step. Use trailing timesteps for distillations such as SDXL-Lightning. Compel supports weighted prompts such as (red fox)1.3.</p>
+      <template v-if="props.editing">
+        <label class="block">Image guidance (InstructPix2Pix only)
+          <input type="number" min="0" step="any" class="field" placeholder="1.5" v-model="options.image_guidance" />
+        </label>
+        <p class="hint">Controls how closely an instruction edit follows its source. Requires guidance above 1 and image guidance of at least 1. Leave blank for other models.</p>
+      </template>
+    </template>
   </details>
 </template>

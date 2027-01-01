@@ -76,7 +76,8 @@ function details(item, fallbackSeed) {
   return {
     seed, node: item.node, nodeId: item.node_id, steps: item.steps, stepUnit: item.step_unit,
     requestedSteps: item.requested_steps, elapsed: item.elapsed_seconds, generation: item.generation_seconds,
-    caption: item.caption, loras: item.loras,
+    caption: item.caption, loras: item.loras, sampler: item.sampler, promptSyntax: item.prompt_syntax,
+    guidance: item.guidance, imageGuidance: item.image_guidance, strength: item.strength,
   };
 }
 
@@ -117,7 +118,10 @@ export class HttpImage {
     if (p.loras?.length) settings.loras = p.image ? JSON.stringify(p.loras) : p.loras;
     if (this.api.files?.reference()) settings.file_mode = 'reference';
     if (p.control) Object.assign(settings, opt('control_scale', p.controlScale), opt('control_start', p.controlStart), opt('control_end', p.controlEnd));
-    for (const [key, value] of Object.entries(p.options || {})) Object.assign(settings, opt(key, value));
+    for (const [key, value] of Object.entries(p.options || {})) {
+      if (key === 'image_guidance' && !p.image) continue;
+      Object.assign(settings, opt(key, value));
+    }
     let r;
     if (p.image) {
       const f = new FormData();

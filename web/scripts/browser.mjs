@@ -256,10 +256,14 @@ for (const stop of [true, false]) {
   try {
     const complete = {
       type: 'image_edit.completed', seed: Number(exact), seed_str: exact, node: 'worker', node_id: 'w1', b64_json: 'YQ==',
+      sampler: 'euler_trailing', prompt_syntax: 'compel', guidance: 7.5, image_guidance: 1.75,
       steps: 8, requested_steps: 10, step_unit: 'denoising', elapsed_seconds: 1.8, generation_seconds: 1.1,
     };
     events = [complete];
-    const edited = await session.generate({ image, prompt: 'update', seed: exact });
+    const params = { sampler: 'euler_trailing', prompt_syntax: 'compel', image_guidance: 1.75 };
+    const edited = await session.generate({ image, prompt: 'update', seed: exact, options: params });
+    assert.deepEqual([request.body.sampler, request.body.prompt_syntax, request.body.image_guidance], ['euler_trailing', 'compel', '1.75']);
+    assert.deepEqual([edited.sampler, edited.promptSyntax, edited.imageGuidance, edited.guidance], ['euler_trailing', 'compel', 1.75, 7.5]);
     assert.equal(request.body.seed, exact);
     assert.equal(edited.url, 'data:image/png;base64,YQ==');
     assert.deepEqual([edited.seed, edited.node, edited.steps, edited.requestedSteps, edited.elapsed, edited.generation], [exact, 'worker', 8, 10, 1.8, 1.1]);
