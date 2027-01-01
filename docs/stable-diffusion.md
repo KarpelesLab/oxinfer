@@ -599,6 +599,15 @@ Diffusion → SDXL framing**. Rust callers can set `original_size`,
 on `sd::Params` for each request. See `examples/sd_xl.rs`. The
 [HTTP API](server.md#reproducing-stable-diffusion-images) accepts these names as JSON arrays.
 
+A CPU comparison with diffusers used all six hints on SDXL base 1.0. The
+positive pairs (original, crop, target) were `768,1152`, `4,27`, `640,800`
+and the negative pairs were `256,512`, `9,0`, `192,320`. For “green pines”
+with negative prompt “snow”, 256 × 256, two Euler steps, guidance 5 and the
+same seed-42 noise, the relative L2 errors were 1.27e−5 for the first UNet
+output and 1.63e−5 for the final latents. The 8-bit image PSNR was 75.6 dB.
+`tools/ref_sdxl.py --bf16-weights` rounded the fp16 checkpoint's matrix and
+convolution weights to match oxinfer's storage.
+
 The SDXL implementation in `src/sd/xl.rs` shares the SD 1.x pipeline.
 
 - **Two text encoders**, CLIP ViT-L and OpenCLIP bigG with its text projection. The penultimate
