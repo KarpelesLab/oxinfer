@@ -5,13 +5,15 @@
 
 use super::{Conv, timing};
 use crate::gpu::ConvGeom;
-use crate::kernels::{for_chunks, simd};
+use crate::kernels::{bf16_to_f32, for_chunks, simd, wide_fn};
 use crate::model::Weight;
 
 #[cfg(target_arch = "x86_64")]
 mod x86;
 
 enum Kernel<'a> {
+    // RGB or latent inputs use the exact eight-lane dot reduction.
+    Input(Vec<f32>),
     // Fewer than eight outputs: the shared matmul uses SIMD dots here too.
     Dots(&'a [u16]),
     #[cfg(target_arch = "x86_64")]
@@ -25,13 +27,14 @@ pub(super) fn forward(c: &Conv, x: &[f32], g: ConvGeom, chunk: usize, out: &mut 
     let (h, w, cin, cout) = (g.h, g.w, g.cin, c.cout);
     let Weight::Bf16(weights, _) = &c.lin.w.w else { return false };
     let bias = c.lin.b.as_deref();
+    let small_input = matches!(cin, 3 | 4) && cout.is_multiple_of(16);
     // Keep unsupported output widths and alternate reduction orders on the shared path.
     #[cfg(target_arch = "x86_64")]
     if !simd::avx2() || (cout >= 8 && !cout.is_multiple_of(16)) {
         return false;
     }
     #[cfg(not(target_arch = "x86_64"))]
-    if cout >= 8 {
+    if !small_input && cout >= 8 {
         return false;
     }
     #[cfg(target_arch = "aarch64")]
@@ -51,7 +54,7 @@ pub(super) fn forward(c: &Conv, x: &[f32], g: ConvGeom, chunk: usize, out: &mut 
         || g.ow < 16
         || cin == 0
         || cout == 0
-        || !cin.is_multiple_of(32)
+        || (!small_input && !cin.is_multiple_of(32))
         || c.lin.lo.is_some()
         || c.lin.w.fold.is_some()
         || c.lin.w.active_lora().is_some()
@@ -76,13 +79,14 @@ pub(super) fn forward(c: &Conv, x: &[f32], g: ConvGeom, chunk: usize, out: &mut 
     }
     let t = timing::start(timing::CONV);
     let kernel = match cout {
+        _ if small_input => Kernel::Input(pack(weights, 9 * cin, 16)),
         1..=7 => Kernel::Dots(weights),
         #[cfg(target_arch = "x86_64")]
         _ => {
             // Two vectors of output channels per pixel in the register tile.
             let block = if simd::avx512() && cout.is_multiple_of(32) { 32 } else { 16 };
             Kernel::Packed {
-                weights: x86::pack(weights, 9 * cin, block),
+                weights: pack(weights, 9 * cin, block),
                 block,
             }
         }
@@ -106,6 +110,7 @@ pub(super) fn forward(c: &Conv, x: &[f32], g: ConvGeom, chunk: usize, out: &mut 
         // Packed blocks require AVX2 + FMA (also AVX-512F for block=32).
         unsafe {
             match &kernel {
+                Kernel::Input(w) => small(&input, w, bias, g, cout, row),
                 Kernel::Dots(w) => dots(&input, w, bias, g, cout, row),
                 #[cfg(target_arch = "x86_64")]
                 Kernel::Packed { weights, block } => x86::stripe(&input, weights, bias, g, cout, *block, row),
@@ -116,10 +121,81 @@ pub(super) fn forward(c: &Conv, x: &[f32], g: ConvGeom, chunk: usize, out: &mut 
     // A tiny final unfold chunk uses the decode dot products, with a different
     // summation order. Recompute just those pixels to keep exactly the same bits.
     let tail = pixels % chunk;
-    if cout >= 8 && tail != 0 && tail <= decode_max {
+    if !small_input && cout >= 8 && tail != 0 && tail <= decode_max {
         c.unfold_into(x, g, tail, pixels - tail, out);
     }
     true
+}
+
+/// [out, 9*cin] bf16 to [out/OC, 9*cin, OC] f32. Transpose in small
+/// blocks so the writes stay hot while reading each weight row in order.
+fn pack(w: &[u16], k: usize, oc: usize) -> Vec<f32> {
+    let mut packed = vec![0f32; w.len()];
+    for_chunks(&mut packed, oc * k, w.len() >= 1 << 16, |block, p| {
+        let src = &w[block * oc * k..];
+        for k0 in (0..k).step_by(32) {
+            for i in 0..oc {
+                for j in k0..(k0 + 32).min(k) {
+                    p[j * oc + i] = bf16_to_f32(src[i * k + j]);
+                }
+            }
+        }
+    });
+    packed
+}
+
+wide_fn!(fn small(x: &[f32], w: &[f32], bias: Option<&[f32]>, g: ConvGeom, cout: usize, out: &mut [f32]) = small_inner);
+
+#[inline(always)]
+fn small_inner(x: &[f32], w: &[f32], bias: Option<&[f32]>, g: ConvGeom, cout: usize, out: &mut [f32]) {
+    if g.cin == 3 {
+        small_row::<3>(x, w, bias, g, cout, out);
+    } else {
+        small_row::<4>(x, w, bias, g, cout, out);
+    }
+}
+
+/// For RGB and latent inputs, a 3x3 window has 27 or 36 values. Their
+/// matmul uses `kernels::dot`. Keep its eight partial sums and scalar tail,
+/// vectorizing over 16 output channels at a time.
+#[inline(always)]
+fn small_row<const C: usize>(x: &[f32], w: &[f32], bias: Option<&[f32]>, g: ConvGeom, cout: usize, out: &mut [f32]) {
+    let stride = (g.w + 2) * C;
+    let n = 9 * C;
+    for (pixel, dst) in out.chunks_exact_mut(cout).enumerate() {
+        let mut input = [0f32; 36];
+        for ky in 0..3 {
+            let start = ky * stride + pixel * g.stride * C;
+            input[ky * 3 * C..][..3 * C].copy_from_slice(&x[start..][..3 * C]);
+        }
+        for oc in (0..cout).step_by(16) {
+            let weights = &w[oc * n..][..16 * n];
+            let mut sums = [-0f32; 16];
+            for j in 0..8 {
+                let mut acc = [0f32; 16];
+                for k in 0..n / 8 {
+                    let i = k * 8 + j;
+                    for lane in 0..16 {
+                        acc[lane] += weights[i * 16 + lane] * input[i];
+                    }
+                }
+                for lane in 0..16 {
+                    sums[lane] += acc[lane];
+                }
+            }
+            for i in n / 8 * 8..n {
+                for lane in 0..16 {
+                    sums[lane] += weights[i * 16 + lane] * input[i];
+                }
+            }
+            if let Some(b) = bias {
+                for lane in 0..16 {
+                    sums[lane] += b[oc + lane];
+                }
+            }
+            dst[oc..][..16].copy_from_slice(&sums);
+        }
+    }
 }
 
 /// RGB and other projections with fewer than eight outputs. Unfold only
@@ -163,7 +239,7 @@ mod tests {
             return;
         }
         #[cfg(not(target_arch = "x86_64"))]
-        if cout >= 8 {
+        if cout >= 8 && !matches!(cin, 3 | 4) {
             return;
         }
         #[cfg(target_arch = "aarch64")]
@@ -194,6 +270,8 @@ mod tests {
     fn direct_matches_unfold_including_pixel_and_decode_tails() {
         // Odd widths exercise partial pixel tiles.
         for (h, w, cin, cout, bias, tail) in [
+            (32, 35, 3, 48, true, 7),
+            (35, 31, 4, 32, false, 0),
             (32, 33, 64, 3, true, 7),
             (37, 29, 32, 1, false, 0),
             (32, 35, 96, 7, true, 13),
@@ -211,6 +289,8 @@ mod tests {
 
     #[test]
     fn downsample_matches_unfold_for_both_padding_conventions() {
+        compare(65, 65, 3, 32, false, 1, (2, 0));
+        compare(67, 65, 4, 32, true, 7, (2, 1));
         for (h, w, cout, pad) in [(64, 64, 3, 0), (65, 67, 3, 1), (64, 66, 32, 0), (65, 69, 16, 1), (65, 69, 32, 0)] {
             compare(h, w, 32, cout, true, 5, (2, pad));
         }

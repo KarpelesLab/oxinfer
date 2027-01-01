@@ -1,25 +1,7 @@
 //! Direct x86 tiles for 16 or 32 output channels.
 
 use crate::gpu::ConvGeom;
-use crate::kernels::{bf16_to_f32, for_chunks};
 use std::arch::x86_64::*;
-
-/// [out, 9*cin] bf16 to [out/OC, 9*cin, OC] f32. Transpose in small
-/// blocks so the writes stay hot while reading each weight row in order.
-pub(super) fn pack(w: &[u16], k: usize, oc: usize) -> Vec<f32> {
-    let mut packed = vec![0f32; w.len()];
-    for_chunks(&mut packed, oc * k, true, |block, p| {
-        let src = &w[block * oc * k..];
-        for k0 in (0..k).step_by(32) {
-            for i in 0..oc {
-                for j in k0..k0 + 32 {
-                    p[j * oc + i] = bf16_to_f32(src[i * k + j]);
-                }
-            }
-        }
-    });
-    packed
-}
 
 /// Requires AVX2 + FMA, and AVX-512F for block=32. Input covers three
 /// (g.w + 2) x cin rows, weights are packed into 16 or 32 output channels,
