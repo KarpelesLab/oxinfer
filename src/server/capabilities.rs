@@ -323,6 +323,40 @@ fn write_caps(row: &mut Value, caps: &[Cap]) {
     }
 }
 
+/// Before the first load, an exact catalog match is useful for picking
+/// a tool. Keep the estimate distinct from the engine's observed features.
+/// In particular, an explicit empty set of operations is authoritative.
+fn catalog_preview(row: &mut Value, kind: Option<Kind>, entry: &super::registry::Entry) {
+    let Some(model) = entry.catalog else { return };
+    if !matches!(kind, Some(Kind::Chat | Kind::Image)) || super::web::catalog_kind(model) != kind.map(Kind::as_str) {
+        return;
+    }
+    let mut caps = model.caps.to_vec();
+    if kind == Some(Kind::Chat) {
+        let no_projector = entry
+            .spec
+            .option("mmproj")
+            .is_some_and(|s| crate::pixtral::Mmproj::parse(s) == crate::pixtral::Mmproj::None);
+        if no_projector || !cfg!(feature = "media") {
+            caps.retain(|c| !matches!(c, ImageInput | VideoInput | AudioInput));
+        }
+    } else if caps.contains(&Control) {
+        if model.repo.contains("FLUX") {
+            if matches!(entry.spec.option("vae_encoder"), Some("0" | "false" | "no")) {
+                caps.retain(|c| *c == TextToImage);
+            } else {
+                row["control_type"] = json!("flux");
+            }
+        } else if entry.spec.option("controlnet").is_some_and(|s| !s.is_empty()) {
+            row["control_type"] = json!("controlnet");
+        } else {
+            caps.retain(|c| *c != Control);
+        }
+    }
+    write_caps(row, &caps);
+    row["capabilities_source"] = json!("catalog");
+}
+
 fn video(row: &mut Value, pipeline: &str, path: Option<&Path>) {
     row["video_pipeline"] = json!(pipeline);
     match pipeline {
@@ -375,6 +409,8 @@ impl Api {
                 if caps.contains(&Control) {
                     row["control_type"] = json!(if self.models.is_flux(id) { "flux" } else { "controlnet" });
                 }
+            } else if let Some(entry) = self.models.lookup(id) {
+                catalog_preview(row, kind, entry);
             }
         } else if kind == Some(Kind::Video) {
             if let Some(pipeline) = self.video_pipeline(id) {
@@ -394,7 +430,8 @@ impl Api {
             write_caps(row, &[Text, Thinking, Tools]);
             row["modalities"] = json!({"input":["text"],"output":["text"]});
         } else {
-            let tasks = self.models.lookup(id).and_then(|e| e.tasks());
+            let entry = self.models.lookup(id);
+            let tasks = entry.and_then(|e| e.tasks());
             if let Some(tasks) = tasks {
                 tasks.describe(row);
                 if tasks.caps.contains(&Choice)
@@ -406,7 +443,14 @@ impl Api {
                     return;
                 }
             }
-            let Some(caps) = observed else { return };
+            let Some(caps) = observed else {
+                if tasks.is_none()
+                    && let Some(entry) = entry
+                {
+                    catalog_preview(row, kind, entry);
+                }
+                return;
+            };
             let mut labels = tasks.map_or(&[Text][..], |t| t.caps).to_vec();
             for (enabled, label) in [(caps.vision, ImageInput), (caps.tools, Tools), (caps.thinking, Thinking)] {
                 if enabled && !labels.contains(&label) {

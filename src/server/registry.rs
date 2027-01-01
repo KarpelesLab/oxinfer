@@ -369,6 +369,9 @@ impl Details {
 /// One model of the whitelist.
 pub(crate) struct Entry {
     pub spec: ModelSpec,
+    /// Exact source match for discovery while awaiting the first probe. A
+    /// catalog entry never bypasses file detection or authorizes a request.
+    pub(super) catalog: Option<&'static crate::advisor::Model>,
     /// Held for the whole of a request (but chat requests, see `inuse`): requests to one model
     /// wait their turn.
     slot: Mutex<Option<Loaded>>,
@@ -436,11 +439,12 @@ impl Entry {
         // Models on disk already: their kind for the listing, without fetching anything.
         let path = local_path(&spec.source, cache_dir);
         let given = spec.option("kind").and_then(Kind::parse);
+        let catalog = crate::advisor::lookup(&spec.source);
         let detected = path
             .as_deref()
             .map(|p| detect_path(p, &spec.source))
             .or_else(|| {
-                let m = crate::advisor::lookup(&spec.source)?;
+                let m = catalog?;
                 match m.kind {
                     crate::advisor::Kind::Embedding => Some((Kind::Embedding, None)),
                     crate::advisor::Kind::Image if m.repo == "ByteDance-Seed/BAGEL-7B-MoT" => Some((Kind::Image, Some(ImageKind::Bagel))),
@@ -483,6 +487,7 @@ impl Entry {
         let tasks = spec_tasks(spec, detected.map(|d| d.0).or(given), path.as_deref());
         Entry {
             spec: spec.clone(),
+            catalog,
             slot: Mutex::new(None),
             inuse: std::sync::atomic::AtomicUsize::new(0),
             detected: Mutex::new(detected),
@@ -516,6 +521,13 @@ impl Entry {
             .map(|d| d.0)
             .or_else(|| self.spec.option("kind").and_then(Kind::parse))
             .or_else(|| self.tasks().map(|t| t.kind))
+    }
+
+    // A catalog image pipeline still needs probing to select its loader.
+    // Keep this fallback out of kind(), detect() and the inference paths.
+    fn listed_kind(&self) -> Option<Kind> {
+        self.kind()
+            .or_else(|| self.catalog.and_then(super::web::catalog_kind).and_then(Kind::parse))
     }
 
     pub(super) fn tasks(&self) -> Option<Tasks> {
@@ -1213,7 +1225,7 @@ impl Registry {
             .into_iter()
             .map(|e| EntryStatus {
                 spec: e.spec.clone(),
-                kind: e.kind(),
+                kind: e.listed_kind(),
                 loaded: e.bytes.load(Ordering::Relaxed) > 0,
                 busy: e.busy(),
                 bytes: e.bytes.load(Ordering::Relaxed),
@@ -1574,15 +1586,20 @@ impl Registry {
     pub fn list(&self) -> Vec<(String, Option<Kind>, bool)> {
         self.active()
             .into_iter()
-            .map(|e| (e.spec.id.clone(), e.kind(), e.bytes.load(Ordering::Relaxed) > 0))
+            .map(|e| (e.spec.id.clone(), e.listed_kind(), e.bytes.load(Ordering::Relaxed) > 0))
             .collect()
     }
 
-    /// Advertise only what the chat engine observed on its most recent load.
+    /// The listed kind and, separately, what the chat engine observed on its most recent load.
     pub(super) fn list_capabilities(&self) -> impl Iterator<Item = (String, Option<Kind>, bool, Option<crate::engine::Capabilities>)> {
-        self.active()
-            .into_iter()
-            .map(|e| (e.spec.id.clone(), e.kind(), e.bytes.load(Ordering::Relaxed) > 0, *lock(&e.caps)))
+        self.active().into_iter().map(|e| {
+            (
+                e.spec.id.clone(),
+                e.listed_kind(),
+                e.bytes.load(Ordering::Relaxed) > 0,
+                *lock(&e.caps),
+            )
+        })
     }
 
     /// Why chat model `id` takes no images, as its engine said when it was loaded (None: it

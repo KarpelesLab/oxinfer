@@ -825,6 +825,47 @@ fn served_and_cached_operations_follow_the_checkpoint() {
 }
 
 #[test]
+fn catalog_previews_follow_the_source_and_yield_to_detected_capabilities() {
+    let dir = TestDir::new("catalog-previews");
+    let api = server(
+        &dir,
+        "api_key=boot;model=draw=stabilityai/sd-turbo;model=layers=Qwen/Qwen-Image-Layered;model=plain=Qwen/Qwen3.5-0.8B,mmproj=off;model=see=Qwen/Qwen3.5-0.8B;model=other=org/unknown;model=forced=stabilityai/sd-turbo,kind=chat",
+    );
+    let rows = api.models_local_json();
+    let row = |id: &str| rows.iter().find(|m| m["id"] == id).unwrap();
+    assert_eq!(row("draw")["kind"], "image");
+    assert_eq!(row("draw")["capabilities"], json!(["text-to-image", "image-to-image"]));
+    assert_eq!(row("layers")["capabilities"], json!(["layer-decomposition"]));
+    assert_eq!(row("plain")["kind"], "chat");
+    assert_eq!(row("plain")["capabilities_source"], "catalog");
+    assert_eq!(row("plain")["capabilities"], json!(["text", "thinking", "tools"]));
+    assert_eq!(row("forced")["kind"], "chat");
+    assert!(row("forced")["capabilities"].is_null());
+    assert!(row("other")["kind"].is_null());
+    let mut observed = json!({});
+    api.describe_model(
+        &mut observed,
+        "see",
+        Some(crate::server::Kind::Chat),
+        Some(crate::engine::Capabilities::default()),
+    );
+    assert_eq!(observed["capabilities"], json!(["text"]));
+    assert!(observed["capabilities_source"].is_null());
+    let listed = rpc(
+        &api,
+        "tools/call",
+        json!({"name":"oxinfer_models","arguments":{"capability":"layer-decomposition"}}),
+        "boot",
+    );
+    let data = &listed["result"]["structuredContent"];
+    assert_eq!(data["total"], 1);
+    assert_eq!(data["models"][0]["id"], "layers");
+    assert_eq!(data["models"][0]["capabilities_source"], "catalog");
+    assert!(!data.to_string().contains("Qwen-Image"));
+    assert!(rows.iter().all(|r| r["loaded"] == false));
+}
+
+#[test]
 fn uncached_alias_operations_need_no_load_or_download() {
     let dir = TestDir::new("mcp-advertised-tasks");
     let api = server(

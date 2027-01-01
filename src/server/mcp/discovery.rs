@@ -44,7 +44,7 @@ pub(super) fn tools(ctx: &Context<'_>) -> Vec<Value> {
     let mut out = vec![
         tool(
             "oxinfer_models",
-            "Find inference IDs by action and advertised capabilities. Chat tools, thinking, media inputs and context may only be known after loading. Check usable for routing.",
+            "Find inference IDs by action and advertised capabilities. capabilities_source=catalog marks a preview, refined when loaded. Check usable for routing.",
             models,
             &[],
             true,
@@ -239,6 +239,7 @@ fn inventory(served: &Value, cluster: &Value, admin: bool) -> BTreeMap<String, V
             "voice_reference_text",
             "video_pipeline",
             "capabilities",
+            "capabilities_source",
             "modalities",
             "runtime",
             "context_length",
