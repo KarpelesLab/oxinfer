@@ -223,6 +223,15 @@ fn peft_metadata(meta: &serde_json::Value, modules: &mut [Module], targets: &[(P
     }
 }
 
+/// Flatten every dimension after the first, including a LoCon's spatial axes.
+/// Check each tensor separately: a valid wide layer can overflow if multiplied
+/// by its adapter's rank, even when all three matrices fit in memory.
+fn matrix_shape(shape: &[usize]) -> Option<(usize, usize)> {
+    let (&rows, dims) = shape.split_first()?;
+    let len = dims.iter().try_fold(rows, |n, &d| n.checked_mul(d))?;
+    (len != 0).then(|| (rows, len / rows))
+}
+
 impl Loras {
     pub fn open(specs: &[LoraSpec]) -> Result<Self> {
         let mut files = Vec::new();
@@ -327,12 +336,11 @@ impl Loras {
             let f = &me.files[m.file];
             let ws = base.shape(&w)?;
             let (ds, us) = (f.t.shape(m.down.as_ref().unwrap())?, f.t.shape(m.up.as_ref().unwrap())?);
-            let (out, numel) = (ws[0], ws.iter().product::<usize>());
-            let rank = ds.first().copied().unwrap_or(0);
-            let ok = rank > 0
-                && us.first() == Some(&out)
-                && us.iter().product::<usize>() == out * rank
-                && ds.iter().product::<usize>() * out == numel * rank;
+            let ok = matches!(
+                (matrix_shape(&ws), matrix_shape(&ds), matrix_shape(&us)),
+                (Some((out, cols)), Some((rank, input)), Some((rows, inner)))
+                    if out == rows && cols == input && rank == inner
+            );
             if !ok {
                 bail!(
                     "LoRA {}: {} (down {ds:?}, up {us:?}) does not fit {w} {ws:?}; is it made for another base model?",
@@ -419,13 +427,25 @@ impl Patches {
         let Some(list) = self.by_weight.get(name) else {
             return Ok(());
         };
+        if out == 0 || w.is_empty() || !w.len().is_multiple_of(out) {
+            bail!("LoRA {name}: cannot split {} values into {out} nonempty rows", w.len());
+        }
         let rest = w.len() / out;
         for &i in list {
             let m = &self.loras.modules[i];
             let f = &self.loras.files[m.file];
-            let down = f.t.f32(m.down.as_ref().unwrap())?;
+            // A direct caller can supply a slice with a different shape from the
+            // resolved weight. Never infer a new rank from such a slice.
+            let down_name = m.down.as_ref().unwrap();
+            let (rank, cols) = matrix_shape(&f.t.shape(down_name)?).context("invalid LoRA down projection")?;
             let up = f.t.f32(m.up.as_ref().unwrap())?;
-            let rank = down.len() / rest;
+            if cols != rest || out.checked_mul(rank) != Some(up.len()) {
+                bail!(
+                    "LoRA {name}: expected {} rows of {cols} values, got {out} rows of {rest}",
+                    up.len() / rank
+                );
+            }
+            let down = f.t.f32(down_name)?;
             let alpha = match &m.alpha {
                 Some(a) => f.t.f32(a)?.first().copied(),
                 None => None,
@@ -447,7 +467,8 @@ fn add_update(w: &mut [f32], cols: usize, rank: usize, up: &[f32], down: &[f32],
     const ROWS: usize = 12;
     const COLS: usize = 1280;
     let scratch = w.len().min(ROWS * COLS);
-    for_chunks(w, ROWS * cols, w.len() >= 4096, |i, block| {
+    let block_size = ROWS.min(w.len() / cols) * cols;
+    for_chunks(w, block_size, w.len() >= 4096, |i, block| {
         let n = block.len() / cols;
         let u = &up[i * ROWS * rank..][..n * rank];
         let mut buf = scratch_local(scratch);
@@ -466,6 +487,47 @@ fn add_update(w: &mut [f32], cols: usize, rank: usize, up: &[f32], down: &[f32],
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_lora_shapes_are_errors() -> Result<()> {
+        assert_eq!(matrix_shape(&[usize::MAX, 2]), None);
+        assert_eq!(matrix_shape(&[2, usize::MAX, usize::MAX]), None);
+        assert_eq!(matrix_shape(&[4, 2, 3, 3]), Some((4, 18)));
+        let resolve = |ws: &[usize], ds: &[usize], us: &[usize]| -> Result<Patches> {
+            let file = crate::testdir::path("sd-lora-shapes.safetensors");
+            let mut t = crate::flux::tiny::Tensors::new(1);
+            t.add("layer.weight", ws, 0.0, 0.0);
+            t.add("unet.layer.lora_A.weight", ds, 0.0, 1.0);
+            t.add("unet.layer.lora_B.weight", us, 0.0, 1.0);
+            t.write(&file)?;
+            let base = Tensors::open(&file)?;
+            let set = Arc::new(Loras::open(&[LoraSpec::new(file, 1.0)])?);
+            set.resolve(Part::Unet, &base)?.context("missing patch")
+        };
+        for (ws, ds, us) in [
+            (&[][..], &[2, 8][..], &[4, 2][..]),
+            (&[0, 8], &[2, 8], &[0, 2]),
+            (&[4, 0], &[2, 0], &[4, 2]),
+            (&[4, 8], &[], &[4, 2]),
+            (&[4, 8], &[0, 8], &[4, 0]),
+            (&[4, 8], &[2, 8], &[]),
+            (&[4, 8], &[2, 7], &[4, 2]),
+            (&[4, 8], &[2, 8], &[4, 3]),
+            (&[4, 8], &[2, 8], &[2, 4]),
+        ] {
+            let err = resolve(ws, ds, us).err().context("malformed LoRA accepted")?;
+            assert!(err.to_string().contains("does not fit layer.weight"), "{err}");
+        }
+        let p = resolve(&[4, 8, 1, 1], &[2, 8], &[4, 2, 1, 1])?;
+        let mut w = [0.0; 32];
+        for (rows, len) in [(0, 32), (4, 0), (4, 31), (2, 8), (2, 16), (4, 16)] {
+            assert!(p.apply("layer.weight", rows, &mut w[..len]).is_err());
+            assert_eq!(w, [0.0; 32]);
+        }
+        p.apply("layer.weight", 4, &mut w)?;
+        assert_eq!(w, [2.0; 32]);
+        Ok(())
+    }
 
     #[test]
     fn tiled_updates_keep_the_scalar_merge_bits() {
