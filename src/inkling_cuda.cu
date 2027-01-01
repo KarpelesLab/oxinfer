@@ -2989,6 +2989,30 @@ __device__ __forceinline__ GhSmem<BM, BN>& gh_smem() {
         return sm;
     }
 }
+// The int8 matvecs below already unpack a whole 32-value block of
+// grid codes and signs. For these formats the integer magnitude times
+// the local scale is at most 62 * 31 = 1922, exact in f16. Apply the
+// power-of-two divisor there, too. Multiplying by the stored f16 scale
+// last gives exactly the single rounding of dq followed by pack_h2.
+template <int K> struct MQ;
+template <int K>
+__device__ __forceinline__ void iq32h(const u8* row, u32 b, u32* out) {
+    MQ<K> x;
+    x.load(row, b);
+    constexpr float den = K == K_IQ3_S ? 1.f : K == K_IQ3_XXS ? 4.f : 8.f;
+    constexpr bool two = K == K_IQ2_XS || K == K_IQ2_S || K == K_IQ1_M;
+    u32 d = pack_h2(x.d * den, x.d * den);
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+        float sc = (float)(two && i >= 4 ? x.s1 : x.s0) / den;
+        u32 ls = pack_h2(sc, sc), lo, hi;
+        // Turn signed bytes into unsigned values biased by 128.
+        bytes_h2((u32)x.w[i] ^ 0x80808080u, 0x64806480u, lo, hi);
+        out[2 * i] = h2mul(h2mul(lo, ls), d);
+        out[2 * i + 1] = h2mul(h2mul(hi, ls), d);
+    }
+}
+
 // MAP (`gemmhx_K`): tile row i reads activation row map[i] / adiv and writes output row map[i].
 // EPI 1 (`gemmhxa_K`, with MAP): a gate / up pair fused with its clamped SwiGLU (`swiglu7`):
 // the matrix holds de gate rows then de up rows (p.n_out = 2 de), the tile's 16-column groups
@@ -3019,7 +3043,14 @@ __device__ __forceinline__ void gemmh_seg(const W& w, const GemmH& p, u32 m0, u3
         aok[i] = m0 + ar + RP * i < p.rows;
     }
     // Weights: TPR threads per row, VPT values of the step's block of 32 each.
-    constexpr u32 TPR = NTH / BN >= 4 ? 4 : 2, VPT = 32 / TPR;
+#if __CUDA_ARCH__ == 1210
+    constexpr bool IQ_PAIR = MAP && BM == 64 && BN == 128 && NTH == 256 &&
+                             (K == K_IQ1_S || K == K_IQ1_M || K == K_IQ2_XXS || K == K_IQ2_XS || K == K_IQ2_S ||
+                              K == K_IQ3_XXS || K == K_IQ3_S);
+#else
+    constexpr bool IQ_PAIR = false;
+#endif
+    constexpr u32 TPR = NTH / BN >= 4 ? 4 : 2, VPT = IQ_PAIR ? 32 : 32 / TPR;
     u32 br = tid / TPR, bh = tid % TPR;
     bool bthr = br < BN;
     u32 wr = n0 + br;
@@ -3061,6 +3092,8 @@ __device__ __forceinline__ void gemmh_seg(const W& w, const GemmH& p, u32 m0, u3
             }
         } else if constexpr (SPLIT) {
             dq8h_unpack<K, TPR == 4 ? 2 : 4>(b, raw, bq);
+        } else if constexpr (IQ_PAIR) {
+            iq32h<K>(wrow, b, bq);
         } else if constexpr (TPR == 2) {
             dq16h<K>(wrow, b, bh, bq);
         } else {
@@ -3083,7 +3116,7 @@ __device__ __forceinline__ void gemmh_seg(const W& w, const GemmH& p, u32 m0, u3
     };
     auto store_b = [&](u32 st) {
         if (!bthr) return;
-        uint4* d = (uint4*)&Bs[st][br * HLD + VPT * bh];
+        uint4* d = (uint4*)&Bs[st][br * HLD + (IQ_PAIR ? 0 : VPT * bh)];
 #pragma unroll
         for (int i = 0; i < VPT / 8; i++) d[i] = make_uint4(bq[4 * i], bq[4 * i + 1], bq[4 * i + 2], bq[4 * i + 3]);
     };
@@ -3095,19 +3128,7 @@ __device__ __forceinline__ void gemmh_seg(const W& w, const GemmH& p, u32 m0, u3
 #pragma unroll
             for (int c = 0; c < 4; c++) acc[a][b][c] = 0.f;
     u32 wm = (warp / WNW) * RPW, wn = (warp % WNW) * (BN / WNW);
-    load_a(kb0, kb0 & 1);
-    raw_b(kb0);
-    load_b(kb0);
-    store_b(kb0 & 1);
-    asm volatile("cp.async.wait_group 0;");
-    __syncthreads();
-    for (u32 b = kb0; b < kb1; b++) {
-        u32 st = b & 1;
-        bool more = b + 1 < kb1;
-        if (more) {
-            prefetch_b(b + 1);
-            load_a(b + 1, st ^ 1);
-        }
+    auto multiply = [&](u32 st) {
 #pragma unroll
         for (int kk = 0; kk < 2; kk++) {
             u32 af[MT][4], bf[NT][2];
@@ -3131,12 +3152,46 @@ __device__ __forceinline__ void gemmh_seg(const W& w, const GemmH& p, u32 m0, u3
 #pragma unroll
                 for (int nt = 0; nt < NT; nt++) mma16816(acc[mt][nt], af[mt], bf[nt]);
         }
-        if (more) {
-            load_b(b + 1);
-            store_b(st ^ 1);
+    };
+    if constexpr (IQ_PAIR) {
+        // Grouped IQ matrices span whole 256-value superblocks. Each
+        // pair of threads stages two successive 32-value blocks of its
+        // row into the two shared tiles before either is consumed.
+        prefetch_b(kb0);
+        for (u32 b = kb0; b < kb1; b += 2) {
+            if (b + 2 < kb1) prefetch_b(b + 2);
+            load_a(b, 0);
+            load_a(b + 1, 1);
+            load_b(b + bh);
+            store_b(bh);
+            asm volatile("cp.async.wait_group 0;");
+            __syncthreads();
+            multiply(0);
+            multiply(1);
+            __syncthreads();
         }
+    } else {
+        load_a(kb0, kb0 & 1);
+        raw_b(kb0);
+        load_b(kb0);
+        store_b(kb0 & 1);
         asm volatile("cp.async.wait_group 0;");
         __syncthreads();
+        for (u32 b = kb0; b < kb1; b++) {
+            u32 st = b & 1;
+            bool more = b + 1 < kb1;
+            if (more) {
+                prefetch_b(b + 1);
+                load_a(b + 1, st ^ 1);
+            }
+            multiply(st);
+            if (more) {
+                load_b(b + 1);
+                store_b(st ^ 1);
+            }
+            asm volatile("cp.async.wait_group 0;");
+            __syncthreads();
+        }
     }
     u32 g = lane >> 2, c4 = lane & 3;
     if constexpr (EPI == 1) {

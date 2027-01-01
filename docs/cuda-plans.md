@@ -1054,6 +1054,28 @@ separate three-pass profile the 764 Q8_0 launches at 2,048 tokens took
 532 ms in place of 576 ms. The row, logit and greedy checks still
 matched byte for byte.
 
+## Grouped IQ experts on GB10
+
+For the 64 × 128 mapped half-precision GEMM tile, two threads per
+output row unpack two consecutive 32-value IQ blocks into shared
+memory together. The matvec decoder supplies signed grid entries and
+local scales. The integer product fits exactly in FP16, so the final
+multiply by the stored scale keeps the single rounding of the original
+FP32 unpack. The identity and sum projections agree exactly for IQ1_S,
+IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S.
+
+Qwen4-35B-A3B GSQ-RCO IQ2_S prompt tokens/s, medians of five warm
+passes per round in opposite orders.
+
+| Prompt tokens | Single blocks | Paired blocks |
+|---:|---:|---:|
+| 160 | 890.4 / 866.8 | 1125.1 / 1123.6 |
+| 512 | 1739.4 / 1694.6 | 2088.5 / 2096.8 |
+| 2048 | 2438.0 / 2404.5 | 2765.6 / 2780.4 |
+
+The same 7,102-row comparison and both 48-token traces above matched
+byte for byte on this checkpoint.
+
 ## Shorter strips for Qwen4 routed pairs
 
 On GB10, groups of six to 32 sessions run gate and up projections in

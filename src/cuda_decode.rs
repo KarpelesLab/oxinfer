@@ -896,6 +896,77 @@ fn gb10_four_step_experts_match_eight_steps() {
     }
 }
 
+/// Compare each grouped IQ weight (identity rows), then a sum (last
+/// row), to the ordinary FP16 GEMM. Include subnormal block scales.
+#[test]
+fn gb10_iq_experts_match_half_gemm() {
+    use crate::ggml::{GgmlType::*, GgufMatrix, random_blocks};
+    let Some(be) = super::tests::backend() else { return };
+    if !be.integrated || be.sm != (12, 1) {
+        return;
+    }
+    let (ni, no, rows, ys) = (512u32, 129u32, 513u32, 144u32);
+    let x: Vec<u16> = (0..rows * ni)
+        .map(|i| if i / ni == ni || i % ni == i / ni { 0x3c00 } else { 0 })
+        .collect();
+    let xh = be.upload_bytes(x.as_ptr().cast(), x.len() * 2).unwrap();
+    let list: Vec<u32> = (0..rows).map(|i| (i * 73 + 41) % rows).collect();
+    let list = be.upload_bytes(list.as_ptr().cast(), list.len() * 4).unwrap();
+    let mut ts = vec![rows.div_ceil(64)];
+    for i in (0..rows).step_by(64) {
+        ts.extend([0, i, 64.min(rows - i)]);
+    }
+    let tiles = be.upload_bytes(ts.as_ptr().cast(), ts.len() * 4).unwrap();
+    let init = vec![7f32; (rows * ys) as usize];
+    let y = be.upload_bytes(init.as_ptr().cast(), init.len() * 4).unwrap();
+    let read = || {
+        let mut buf = init.clone();
+        assert!(be.dtoh(&mut buf, y));
+        assert!(be.htod(y, &init));
+        buf.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+    };
+    let mut seed = 71;
+    for kind in [IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S] {
+        let mut bytes = random_blocks(kind, (ni * no) as usize / kind.block_size(), &mut seed);
+        for (block, d) in bytes.chunks_exact_mut(kind.type_size()).zip([1u16, 0x8002, 0x0321, 0x83ff]) {
+            if kind == IQ1_M {
+                for j in 0..4 {
+                    let i = 49 + 2 * j;
+                    block[i] = (block[i] & 15) | ((d >> (4 * j)) as u8) << 4;
+                }
+            } else {
+                block[..2].copy_from_slice(&d.to_le_bytes());
+            }
+        }
+        let m = GgufMatrix::from_bytes(kind, &bytes, no as usize, ni as usize).unwrap();
+        let cw = be.upload_weight(&WeightRef::Gguf(&m)).unwrap();
+        let (k, w) = Wg::of(&cw).unwrap();
+        let tab = be.upload_bytes(std::ptr::from_ref(&w).cast(), std::mem::size_of_val(&w)).unwrap();
+        let grid = (no.div_ceil(128), rows.div_ceil(64));
+        for mode in [0, 1] {
+            let p = super::GemmH {
+                xh,
+                y,
+                n_in: ni,
+                n_out: no,
+                rows,
+                xs: ni,
+                ys,
+                mode,
+            };
+            assert!(be.launch(k.gemmhm, grid, 256, &mut args![w, p]));
+            let want = read();
+            assert!(be.launch(k.gemmhx, grid, 256, &mut args![tab, p, list, tiles, 1u32]));
+            assert!(want == read(), "{kind} mode {mode}");
+        }
+        super::mem_free(&be.cu, tab);
+        be.free_weight(&cw);
+    }
+    for ptr in [xh, list, tiles, y] {
+        super::mem_free(&be.cu, ptr);
+    }
+}
+
 /// Four-stream Qwen4 reads agree bit for bit with a Stream-K
 /// projection and dew_t. Include a short last tile and padded rows.
 #[test]
