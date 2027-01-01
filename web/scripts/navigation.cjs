@@ -34,6 +34,10 @@ async function smoke(page, url) {
     if (pathname === '/api/web/catalog') return send({
       calibrated: true,
       models: [{
+        model: 'Zyphra/ZONOS3-Small:Q4_0', family: 'zonos3-small', family_name: 'ZONOS3-Small',
+        kind: 'text-to-speech', params_b: 61, download_gb: 38.736, servable: true,
+        capabilities: ['text-to-speech', 'text-to-audio', 'speech-to-text', 'text'], variants: [{ runs_on: 'cpu' }],
+      }, {
         model: 'inclusionAI/GroovaMusic', family: 'groovamusic', family_name: 'GroovaMusic',
         kind: 'music', params_b: 3.095, download_gb: 12.393, servable: false,
         capabilities: ['text-to-music'], variants: [{ runs_on: 'catalog-only' }],
@@ -82,6 +86,13 @@ async function smoke(page, url) {
     assert.equal(overflow, 0, 'Keys page overflow at ' + width);
   }
   await page.goto(url + '?mode=models');
+  const groups = page.getByRole('group', { name: 'Kind of model' });
+  for (const category of ['Speech to text', 'Text to speech', 'Audio', 'Chat']) {
+    await groups.getByRole('button', { name: category + ' 1', exact: true }).click();
+    await page.getByText('ZONOS3-Small', { exact: true }).waitFor();
+    await page.locator('table.catalog').getByText('sound generation', { exact: true }).waitFor();
+  }
+  await groups.getByRole('button', { name: 'All 3', exact: true }).click();
   await page.getByRole('button', { name: 'Service setup' }).click();
   await page.getByText('oxinfer web --model sky=Accio-Lab/SkyCUA-27B --skycua-port 8000').waitFor();
   await page.getByRole('button', { name: 'Local CLI' }).click();

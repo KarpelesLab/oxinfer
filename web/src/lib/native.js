@@ -374,6 +374,18 @@ export function catalogGroup(m) {
   }
 }
 
+// Keep the model's primary service kind when loading it. A speech model with
+// several tasks can also be found in the catalog under each of those tasks.
+export function catalogGroups(m) {
+  const groups = [catalogGroup(m)];
+  if (m.kind === 'text-to-speech') {
+    if (m.capabilities.includes('speech-to-text')) groups.push('stt');
+    if (m.capabilities.includes('text-to-audio')) groups.push('audio');
+    if (m.capabilities.includes('text')) groups.push('chat');
+  }
+  return groups;
+}
+
 /// The catalog's entries by family (`family`, `family_name`: the server groups the packagings
 /// of one model, its quantizations, formats and derivatives such as uncensored builds), in
 /// catalog order. Each family: `{ id, name, members, packagings, derivatives, pick }`, `pick`
@@ -382,7 +394,7 @@ export function catalogGroup(m) {
 export function catalogFamilies(models, group = 'all') {
   const by = new Map();
   for (const m of models || []) {
-    if (group !== 'all' && catalogGroup(m) !== group) continue;
+    if (group !== 'all' && !catalogGroups(m).includes(group)) continue;
     const id = m.family || m.model;
     let f = by.get(id);
     if (!f) {

@@ -108,7 +108,10 @@ async function speak() {
     }
   }
   const files = store.api.files;
-  for (const [key, value] of Object.entries(sampling.value)) if (Number.isFinite(value)) body[key] = value;
+  for (const [key, value] of Object.entries(sampling.value)) {
+    if (sound.value && key.endsWith('_cfg')) continue;
+    if (Number.isFinite(value)) body[key] = value;
+  }
   if (speakerMode.value && !refs.length) body.speaker_mode = speakerMode.value;
   if (files.reference()) body.file_mode = 'reference';
   error.value = '';
@@ -251,6 +254,7 @@ onUnmounted(() => {
     <section class="pane" aria-label="Text to speech">
       <div class="stack">
         <h2>{{ sound ? 'Describe the sound' : 'Text' }}</h2>
+        <p v-if="small && !sound" class="hint">Start each dialogue turn with <code>[speaker:1]</code>, <code>[speaker:2]</code> and so on, in the order of the clips. Add cues such as <code>[laughs]</code> or <code>[pause:0.5]</code> in the text.</p>
         <label v-if="batchAvailable" class="inline"><input type="checkbox" v-model="batch" /> Generate one clip per line (up to 64)</label>
         <textarea v-model="text" class="field big" rows="5" :aria-label="sound ? 'Sound description' : 'Text to say'" @keydown="onKey"></textarea>
         <div>

@@ -4,7 +4,7 @@
 // expanded to pick a variant, read the note and set it up. The best variant for this machine is
 // preselected (one in use or downloaded, else the server's `family_pick`).
 import { computed, reactive, ref, watch } from 'vue';
-import { store, catalogGroup, catalogFamilies, catalogFit, catalogVersion, recommendedVariant, fmtParams, fmtGb, fmtWeights } from '../lib/native.js';
+import { store, catalogGroup, catalogGroups, catalogFamilies, catalogFit, catalogVersion, recommendedVariant, fmtParams, fmtGb, fmtWeights } from '../lib/native.js';
 
 const props = defineProps({
   catalog: { type: Object, default: null },
@@ -68,6 +68,7 @@ const CAP_LABEL = {
   'speech-to-text': 'transcribes',
   translation: 'translates',
   'text-to-speech': 'speaks',
+  'text-to-audio': 'sound generation',
   'voice-cloning': 'voice cloning',
   'text-to-video': 'text to video',
   'image-to-video': 'image to video',
@@ -151,7 +152,7 @@ const counts = computed(() => {
     const members = fitsOnly.value ? f.members.filter((m) => catalogFit(m, budget.value).rank <= 1) : f.members;
     if (!members.length) continue;
     c.all++;
-    for (const kind of new Set(members.map(catalogGroup))) c[kind] = (c[kind] || 0) + 1;
+    for (const kind of new Set(members.flatMap(catalogGroups))) c[kind] = (c[kind] || 0) + 1;
   }
   return c;
 });
