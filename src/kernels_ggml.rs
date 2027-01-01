@@ -218,11 +218,40 @@ unsafe fn sums16(w: &[int8x16_t; 16], sc: &[int32x4_t; 4], xq: *const i8) -> (in
     (vpaddq_s32(m[0], m[1]), vpaddq_s32(m[2], m[3]))
 }
 
+/// Split 16 packed bytes into low and high codes. In Q5_K, bits
+/// `2*j` and `2*j+1` of the high plane complete the two nibbles.
+#[inline(always)]
+unsafe fn q4k_codes(v: uint8x16_t, h: uint8x16_t, j: usize, five: bool) -> (int8x16_t, int8x16_t) {
+    let (lo, hi) = if five {
+        let bit = |k: i8| vshlq_u8(h, vdupq_n_s8(k - 2 * j as i8));
+        let mask = vdupq_n_u8(31);
+        (
+            vandq_u8(vsliq_n_u8::<4>(v, bit(0)), mask),
+            vandq_u8(vsriq_n_u8::<4>(bit(3), v), mask),
+        )
+    } else {
+        (vandq_u8(v, vdupq_n_u8(15)), vshrq_n_u8::<4>(v))
+    };
+    (vreinterpretq_s8_u8(lo), vreinterpretq_s8_u8(hi))
+}
+
+/// Two consecutive 32-value sub-blocks of a regular GGUF row.
+#[inline(always)]
+unsafe fn q4k_group<const FIVE: bool>(b: *const u8, j: usize) -> [int8x16_t; 4] {
+    let qs = b.add(if FIVE { 48 } else { 16 }).add(32 * j);
+    let piece = |p: usize| {
+        let h = if FIVE { vld1q_u8(b.add(16 + p)) } else { vdupq_n_u8(0) };
+        q4k_codes(vld1q_u8(qs.add(p)), h, j, FIVE)
+    };
+    let (l0, h0) = piece(0);
+    let (l1, h1) = piece(16);
+    [l0, l1, h0, h1]
+}
+
 /// Q4_K (and Q5_K with `FIVE`): 8 sub-blocks of 32 with 6-bit scales and mins.
 unsafe fn q4k<const TC: usize, const FIVE: bool>(row: *const u8, n_in: usize, x: &Act) -> [f32; TC] {
     let bpr = n_in / 32;
     let tsz = if FIVE { 176 } else { 144 };
-    let m4 = vdupq_n_u8(0x0F);
     let mut acc = [vdupq_n_f32(0.0); TC];
     for sb in 0..n_in / QK_K {
         let b = row.add(sb * tsz);
@@ -247,29 +276,10 @@ unsafe fn q4k<const TC: usize, const FIVE: bool>(row: *const u8, n_in: usize, x:
         let off = if FIVE { 16.0 } else { 8.0 };
         let dm0 = vsubq_f32(vmulq_n_f32(n0, dmin), vmulq_n_f32(ds0, off));
         let dm1 = vsubq_f32(vmulq_n_f32(n1, dmin), vmulq_n_f32(ds1, off));
-        let qs = b.add(if FIVE { 48 } else { 16 });
         let mut w = [vdupq_n_s8(0); 16];
-        let (h0, h1) = if FIVE {
-            (vld1q_u8(b.add(16)), vld1q_u8(b.add(32)))
-        } else {
-            (vdupq_n_u8(0), vdupq_n_u8(0))
-        };
-        let b16 = vdupq_n_u8(16);
-        for j in 0..4 {
-            let v0 = vld1q_u8(qs.add(32 * j));
-            let v1 = vld1q_u8(qs.add(32 * j + 16));
-            let mut q = [vandq_u8(v0, m4), vandq_u8(v1, m4), vshrq_n_u8::<4>(v0), vshrq_n_u8::<4>(v1)];
-            if FIVE {
-                let (u1, u2) = (vdupq_n_u8(1 << (2 * j)), vdupq_n_u8(2 << (2 * j)));
-                q[0] = vorrq_u8(q[0], vandq_u8(vtstq_u8(h0, u1), b16));
-                q[1] = vorrq_u8(q[1], vandq_u8(vtstq_u8(h1, u1), b16));
-                q[2] = vorrq_u8(q[2], vandq_u8(vtstq_u8(h0, u2), b16));
-                q[3] = vorrq_u8(q[3], vandq_u8(vtstq_u8(h1, u2), b16));
-            }
-            for i in 0..4 {
-                w[4 * j + i] = vreinterpretq_s8_u8(q[i]);
-            }
-        }
+        unroll4!(j, 0, {
+            w[4 * j..4 * j + 4].copy_from_slice(&q4k_group::<FIVE>(b, j));
+        });
         for c in 0..TC {
             let (a0, a1) = sums32(&w, x.q.add(c * n_in + sb * QK_K));
             let xi = x.i.add(c * bpr + sb * 8);
@@ -1861,20 +1871,8 @@ const Q5K: u8 = 251;
 unsafe fn q4k_x4_codes(b: *const u8, j: usize, p: usize, five: bool) -> (int8x16_t, int8x16_t) {
     let qs = b.add(if five { 192 } else { 64 });
     let v = vld1q_u8(qs.add(16 * (8 * j + p)));
-    let (lo, hi) = if five {
-        let h = vld1q_u8(b.add(64 + 16 * p));
-        // Insert the two high bits at bit 4 of their respective codes.
-        // Shift by bytes so no bits spill into a neighboring code.
-        let bit = |k: i8| vshlq_u8(h, vdupq_n_s8(k - 2 * j as i8));
-        let mask = vdupq_n_u8(31);
-        (
-            vandq_u8(vsliq_n_u8::<4>(v, bit(0)), mask),
-            vandq_u8(vsriq_n_u8::<4>(bit(3), v), mask),
-        )
-    } else {
-        (vandq_u8(v, vdupq_n_u8(15)), vshrq_n_u8::<4>(v))
-    };
-    (vreinterpretq_s8_u8(lo), vreinterpretq_s8_u8(hi))
+    let h = if five { vld1q_u8(b.add(64 + 16 * p)) } else { vdupq_n_u8(0) };
+    q4k_codes(v, h, j, five)
 }
 
 /// Q4_K or Q5_K interleaved four rows at a time ([`super::repack`]: per super-block the four `d`, the
@@ -2143,7 +2141,6 @@ unsafe fn kscale(x: &Act, c: usize, sb: usize) -> f32 {
 /// Q4_K (and Q5_K with `FIVE`) on [`crate::quant::Q8K`] activations.
 unsafe fn q4k_k<const TC: usize, const FIVE: bool>(row: *const u8, n_in: usize, x: &Act) -> [f32; TC] {
     let tsz = if FIVE { 176 } else { 144 };
-    let m4 = vdupq_n_u8(0x0F);
     let mut acc = [0f32; TC];
     for sb in 0..n_in / QK_K {
         let b = row.add(sb * tsz);
@@ -2162,29 +2159,10 @@ unsafe fn q4k_k<const TC: usize, const FIVE: bool>(row: *const u8, n_in: usize, 
             )
         };
         let ((sc0, sc1), (mn0, mn1)) = (wide(sc), wide(mn));
-        let qs = b.add(if FIVE { 48 } else { 16 });
         let mut w = [vdupq_n_s8(0); 16];
-        let (h0, h1) = if FIVE {
-            (vld1q_u8(b.add(16)), vld1q_u8(b.add(32)))
-        } else {
-            (vdupq_n_u8(0), vdupq_n_u8(0))
-        };
-        let b16 = vdupq_n_u8(16);
-        for j in 0..4 {
-            let v0 = vld1q_u8(qs.add(32 * j));
-            let v1 = vld1q_u8(qs.add(32 * j + 16));
-            let mut q = [vandq_u8(v0, m4), vandq_u8(v1, m4), vshrq_n_u8::<4>(v0), vshrq_n_u8::<4>(v1)];
-            if FIVE {
-                let (u1, u2) = (vdupq_n_u8(1 << (2 * j)), vdupq_n_u8(2 << (2 * j)));
-                q[0] = vorrq_u8(q[0], vandq_u8(vtstq_u8(h0, u1), b16));
-                q[1] = vorrq_u8(q[1], vandq_u8(vtstq_u8(h1, u1), b16));
-                q[2] = vorrq_u8(q[2], vandq_u8(vtstq_u8(h0, u2), b16));
-                q[3] = vorrq_u8(q[3], vandq_u8(vtstq_u8(h1, u2), b16));
-            }
-            for i in 0..4 {
-                w[4 * j + i] = vreinterpretq_s8_u8(q[i]);
-            }
-        }
+        unroll4!(j, 0, {
+            w[4 * j..4 * j + 4].copy_from_slice(&q4k_group::<FIVE>(b, j));
+        });
         for c in 0..TC {
             let (a0, a1) = sums32(&w, x.kq.add(c * n_in + sb * QK_K));
             let (s0, s1) = ksub(x, c, sb);
@@ -2943,29 +2921,11 @@ impl<const FIVE: bool> Multi for MQ4K<FIVE> {
     }
     #[inline(always)]
     unsafe fn half<const H: usize>(b: *const u8, w: &mut [int8x16_t; 8]) {
-        let m4 = vdupq_n_u8(0x0F);
-        let qs = b.add(if FIVE { 48 } else { 16 });
-        let (h0, h1) = if FIVE {
-            (vld1q_u8(b.add(16)), vld1q_u8(b.add(32)))
-        } else {
-            (vdupq_n_u8(0), vdupq_n_u8(0))
-        };
-        let b16 = vdupq_n_u8(16);
+        let off = vdupq_n_s8(if FIVE { 16 } else { 8 });
         for jj in 0..2 {
-            let j = 2 * H + jj;
-            let v0 = vld1q_u8(qs.add(32 * j));
-            let v1 = vld1q_u8(qs.add(32 * j + 16));
-            let mut q = [vandq_u8(v0, m4), vandq_u8(v1, m4), vshrq_n_u8::<4>(v0), vshrq_n_u8::<4>(v1)];
-            if FIVE {
-                let (u1, u2) = (vdupq_n_u8(1 << (2 * j)), vdupq_n_u8(2 << (2 * j)));
-                q[0] = vorrq_u8(q[0], vandq_u8(vtstq_u8(h0, u1), b16));
-                q[1] = vorrq_u8(q[1], vandq_u8(vtstq_u8(h1, u1), b16));
-                q[2] = vorrq_u8(q[2], vandq_u8(vtstq_u8(h0, u2), b16));
-                q[3] = vorrq_u8(q[3], vandq_u8(vtstq_u8(h1, u2), b16));
-            }
-            let off = vdupq_n_s8(if FIVE { 16 } else { 8 });
+            let q = q4k_group::<FIVE>(b, 2 * H + jj);
             for i in 0..4 {
-                w[4 * jj + i] = vsubq_s8(vreinterpretq_s8_u8(q[i]), off);
+                w[4 * jj + i] = vsubq_s8(q[i], off);
             }
         }
     }
@@ -3919,36 +3879,18 @@ unsafe fn deq_sb16<U: Sb16Exact>(row: *const u8, n: usize, out: *mut f32) {
 
 unsafe fn deq_q4k<const FIVE: bool>(row: *const u8, n: usize, out: *mut f32) {
     let tsz = if FIVE { 176 } else { 144 };
-    let m4 = vdupq_n_u8(0x0F);
-    let b16 = vdupq_n_u8(16);
     for sb in 0..n / QK_K {
         let b = row.add(sb * tsz);
         let (d, min) = (f16p(b), f16p(b.add(2)));
         let scales = std::slice::from_raw_parts(b.add(4), 12);
-        let qs = b.add(if FIVE { 48 } else { 16 });
-        let (h0, h1) = if FIVE {
-            (vld1q_u8(b.add(16)), vld1q_u8(b.add(32)))
-        } else {
-            (vdupq_n_u8(0), vdupq_n_u8(0))
-        };
         for j in 0..4 {
-            let v0 = vld1q_u8(qs.add(32 * j));
-            let v1 = vld1q_u8(qs.add(32 * j + 16));
+            let codes = q4k_group::<FIVE>(b, j);
             for h in 0..2 {
                 let (sc, mn) = super::scale_min_k4(2 * j + h, scales);
                 let (d1, m1) = (vdupq_n_f32(d * sc as f32), vdupq_n_f32(min * mn as f32));
-                let mut q = if h == 0 {
-                    [vandq_u8(v0, m4), vandq_u8(v1, m4)]
-                } else {
-                    [vshrq_n_u8::<4>(v0), vshrq_n_u8::<4>(v1)]
-                };
-                if FIVE {
-                    let u = vdupq_n_u8(1 << (2 * j + h));
-                    q[0] = vorrq_u8(q[0], vandq_u8(vtstq_u8(h0, u), b16));
-                    q[1] = vorrq_u8(q[1], vandq_u8(vtstq_u8(h1, u), b16));
-                }
                 let o = out.add(sb * QK_K + 64 * j + 32 * h);
-                for (k, qv) in q.into_iter().enumerate() {
+                for k in 0..2 {
+                    let qv = vreinterpretq_u8_s8(codes[2 * h + k]);
                     let lo = vmovl_u8(vget_low_u8(qv));
                     let hi = vmovl_high_u8(qv);
                     let f = [
