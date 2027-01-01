@@ -121,3 +121,233 @@ fn multipart_file_and_racing_writers() {
     statuses.sort();
     assert_eq!(statuses, [200, 409]);
 }
+
+fn upload(api: &Arc<Api>, mime: &str, data: &[u8]) -> String {
+    let pending = json(call(
+        api,
+        "POST",
+        "/v1/files",
+        "boot",
+        json!({"content_type":mime}).to_string().as_bytes(),
+        200,
+    ));
+    call(api, "PUT", pending["upload_url"].as_str().unwrap(), "", data, 200);
+    pending["file_id"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn typed_inputs_only_and_multipart_reassembly() {
+    let dir = TestDir::new("file-requests");
+    let api = server(&dir);
+    let id = upload(&api, "image/png", b"xyz");
+    let data = "data:image/png;base64,eHl6";
+    let prepare = |path: &str, body: Value| {
+        let req = ApiRequest::post_json(path, &body.to_string()).with_authorization("Bearer boot");
+        input::prepare(&api, &req, path).unwrap().0.unwrap()
+    };
+    let parse = |path: &str, body: Value| json_body(&prepare(path, body)).unwrap();
+    let part = json!({"type":"image_url","image_url":{"url":id}});
+    let chat = parse(
+        "/v1/chat/completions",
+        json!({"messages":[
+        {"role":"assistant","content":[part]},
+        {"role":"user","content":[part,{"type":"text","text":id},{"type":"file","file":{"file_id":id}}]}],
+        "audio":{"reference":{"file_id":id}},"metadata":{"file_id":id},"file_mode":"reference"}),
+    );
+    assert_eq!(chat["messages"][0]["content"][0], part);
+    assert_eq!(chat["messages"][1]["content"][0]["image_url"]["url"], data);
+    assert_eq!(chat["messages"][1]["content"][1]["text"], id);
+    assert_eq!(chat["messages"][1]["content"][2]["file"]["file_data"], data);
+    assert_eq!(chat["audio"]["reference"], data);
+    assert_eq!(chat["metadata"]["file_id"], id);
+    assert!(chat.get("file_mode").is_none());
+    let response = parse(
+        "/v1/responses",
+        json!({"input":[{"role":"user","content":[{"type":"input_image","file_id":id}]}]}),
+    );
+    assert_eq!(response["input"][0]["content"][0]["image_url"], data);
+    let decision = parse("/v1/decide", json!({"state":[{"image":id},part],"attachments":{"images":[id]}}));
+    assert_eq!(decision["state"][0]["image"], data);
+    assert_eq!(decision["state"][1]["image_url"]["url"], data);
+    assert_eq!(decision["attachments"]["images"][0], data);
+    let video = parse(
+        "/v1/videos",
+        json!({"video_conditioning":[{"file_id":id,"strength":0.2}],"input_reference":id}),
+    );
+    assert_eq!(video["input_reference"], data);
+    assert_eq!(video["video_conditioning"][0], json!({"url":data,"strength":0.2}));
+    let bytes = b"fLaC\r\n--x\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nbad\r\n--x--\r\n";
+    let clip = upload(&api, "audio/flac", bytes);
+    let embeddings = parse(
+        "/v1/embeddings",
+        json!({"input":{"type":"input_audio","input_audio":{"file_id":clip}}}),
+    );
+    assert_eq!(
+        embeddings["input"]["input_audio"],
+        json!({"data":crate::b64::encode(bytes),"format":"flac"})
+    );
+    let audio = prepare("/v1/audio/transcriptions", json!({"file_id":clip,"model":"a"}));
+    let parts = media::multipart(audio.content_type.as_deref(), &audio.body).unwrap();
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts.iter().find(|p| p.name == "file").unwrap().data.as_ref(), bytes);
+    let path = "/v1/audio/translations";
+    let req = ApiRequest::new(
+        "POST",
+        path,
+        Some("multipart/form-data; boundary=x"),
+        format!("--x\r\nContent-Disposition: form-data; name=\"file_id\"\r\n\r\n{clip}\r\n--x--\r\n").into_bytes(),
+    )
+    .with_authorization("Bearer boot");
+    let prepared = input::prepare(&api, &req, path).unwrap().0.unwrap();
+    let parts = media::multipart(prepared.content_type.as_deref(), &prepared.body).unwrap();
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0].data.as_ref(), bytes);
+    for v in [
+        json!({"file_mode":"wrong"}),
+        json!({"image":{"file_id":id,"url":data}}),
+        json!({"file_id":"file-1"}),
+    ] {
+        call(&api, "POST", "/v1/ocr", "boot", v.to_string().as_bytes(), 400);
+    }
+    let user = api.add_key(None, KeyRole::User).unwrap();
+    call(&api, "POST", "/v1/ocr", &user, json!({"file_id":id}).to_string().as_bytes(), 404);
+}
+
+#[test]
+fn save_media_and_release_failed_batch() {
+    let dir = TestDir::new("file-results");
+    let api = server(&dir);
+    let req =
+        ApiRequest::new("GET", "/v1/videos/job/content?file_mode=reference&variant=audio", None, vec![]).with_authorization("Bearer boot");
+    let who = owner(&api, &req).unwrap();
+    let audio = json(
+        infer(&api, &req, &req.path, |sub| {
+            assert_eq!(sub.query, "variant=audio");
+            Ok(Output::Full(ApiResponse::new(200, "audio/wav", b"hello".to_vec())))
+        })
+        .unwrap()
+        .collect(),
+    );
+    assert_eq!(
+        call(&api, "GET", audio["download_url"].as_str().unwrap(), "", b"", 200).body,
+        b"hello"
+    );
+    let result = |path: &str, v: Value| output::respond(&api, path, who, Output::Full(ApiResponse::json(200, &v)));
+    let cases = [
+        ("/v1/images/depth", json!({"png":"eA==","png16":"eA==","depth":"eA=="}), "/png16"),
+        (
+            "/v1/images/edits",
+            json!({"data":[{"url":"data:image/png;base64,eA==","seed":2}]}),
+            "/data/0",
+        ),
+        ("/v1/audio/speech", json!({"data":[{"audio":"eA==","format":"pcm"}]}), "/data/0"),
+        ("/v1/audio/isolations", json!({"voice":"eA==","background":"eA=="}), "/voice"),
+        (
+            "/v1/chat/completions",
+            json!({"choices":[{"message":{"audio":{"id":"reply","data":"eA=="}}}]}),
+            "/choices/0/message/audio",
+        ),
+    ];
+    for (path, body, pointer) in cases {
+        let v = json(result(path, body).unwrap().collect());
+        let item = v.pointer(pointer).unwrap();
+        if path.contains("chat") {
+            assert_eq!(item["id"], "reply");
+        }
+        if path.contains("edits") {
+            assert_eq!(item["seed"], 2);
+        }
+        assert!(item["file_id"].is_string());
+        assert!(!v.to_string().contains("eA=="));
+        assert_eq!(call(&api, "GET", item["download_url"].as_str().unwrap(), "", b"", 200).body, b"x");
+    }
+    let before = api.files.entries().items.len();
+    let err = result("/v1/images/generations", json!({"data":[{"b64_json":"eA=="},{"b64_json":"%"}]})).unwrap_err();
+    assert_eq!(err.status, 502);
+    assert_eq!(api.files.entries().items.len(), before);
+    for _ in before..MAX_FILES - 1 {
+        let mut e = Entry::new(who, "x", "image/png", None).unwrap();
+        e.data = Some(Arc::new(vec![0]));
+        create(&api, e).unwrap();
+    }
+    let err = result("/v1/images/generations", json!({"data":[{"b64_json":"eA=="},{"b64_json":"eA=="}]})).unwrap_err();
+    assert_eq!(err.status, 507);
+    assert_eq!(api.files.entries().items.len(), MAX_FILES - 1);
+}
+
+#[test]
+fn fragmented_events_publish_complete_results() {
+    let dir = TestDir::new("file-stream");
+    let api = server(&dir);
+    let req = ApiRequest::post_json("/v1/images/generations", "{}").with_authorization("Bearer boot");
+    let who = owner(&api, &req).unwrap();
+    let stream = |path: &str, data: &'static str| {
+        let out = Output::Stream {
+            content_type: "text/event-stream".into(),
+            producer: Box::new(move |sink| {
+                for b in data.as_bytes().chunks(3) {
+                    if !sink(b) {
+                        return;
+                    }
+                }
+            }),
+        };
+        let res = output::respond(&api, path, who, out).unwrap().collect();
+        String::from_utf8(res.body).unwrap()
+    };
+    let images = stream(
+        "/v1/images/generations",
+        "event: image_generation.progress\r\ndata: {\"type\":\"image_generation.progress\",\"step\":2}\r\n\r\nevent: image_generation.completed\ndata: {\"type\":\"image_generation.completed\",\"seed\":7,\"b64_json\":\"eHl6\"}\n\n",
+    );
+    assert!(images.contains("image_generation.progress"));
+    assert!(images.contains("\"seed\":7"));
+    assert!(!images.contains("b64_json"));
+    let audio = stream(
+        "/v1/audio/speech",
+        "data: {\"type\":\"speech.audio.delta\",\"audio\":\"eA==\"}\n\ndata: {\"type\":\"speech.audio.delta\",\"audio\":\"eXo=\"}\n\ndata: {\"type\":\"speech.audio.done\"}\n\n",
+    );
+    assert!(!audio.contains("delta"));
+    let chat = stream(
+        "/v1/chat/completions",
+        "data: {\"choices\":[{\"delta\":{\"audio\":{\"data\":\"eHl6\"}}}]}\n\ndata: {\"choices\":[{\"delta\":{\"audio\":{\"id\":\"a\"}},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+    );
+    assert!(chat.ends_with("[DONE]\n\n"));
+    for (s, pointer) in [(images, ""), (audio, ""), (chat, "/choices/0/delta/audio")] {
+        let v: Value = serde_json::from_str(
+            s.lines()
+                .find(|l| l.contains("download_url"))
+                .unwrap()
+                .strip_prefix("data: ")
+                .unwrap(),
+        )
+        .unwrap();
+        let item = v.pointer(pointer).unwrap();
+        assert_eq!(call(&api, "GET", item["download_url"].as_str().unwrap(), "", b"", 200).body, b"xyz");
+    }
+}
+
+#[cfg(feature = "media")]
+#[test]
+fn uploaded_sam_image_returns_downloadable_masks() {
+    let dir = TestDir::new("file-sam");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/sam3_tiny");
+    let mut opts = ServerOptions::from_pairs(&format!(
+        "keys_dir={}/keys;api_key=boot;threads=2;update_check=0;log=0",
+        dir.path().display()
+    ))
+    .unwrap();
+    opts.set("model", &format!("sam={}", path.display())).unwrap();
+    let api = Api::new(opts).unwrap();
+    let id = upload(&api, "image/png", &std::fs::read(path.join("input.png")).unwrap());
+    let mut input = json!({"model":"sam","file_id":id,"prompt":"Red cat","threshold":0.25});
+    let masks = |v: &Value| json(call(&api, "POST", "/v1/images/segment", "boot", v.to_string().as_bytes(), 200));
+    let inline = masks(&input);
+    input["file_mode"] = json!("reference");
+    let files = masks(&input);
+    assert_eq!(files["instances"].as_array().unwrap().len(), 2);
+    for i in 0..2 {
+        let mask = &files["instances"][i]["mask"];
+        let bytes = call(&api, "GET", mask["download_url"].as_str().unwrap(), "", b"", 200).body;
+        assert_eq!(crate::b64::encode(&bytes), inline["instances"][i]["mask"]);
+    }
+}
