@@ -2258,16 +2258,18 @@ mod tests {
             writer.add("m.weight", &[rows, cin, k, k], 0.1, 0.);
             writer.write(&path)?;
             let mut t = Tensors::open(&path)?;
-            let adapter = |seed, rank, scale| -> Result<_> {
-                let file = crate::testdir::path("sd-tiled-patch.safetensors");
+            // Both adapters stay mapped during the merge. Rewriting the first file
+            // would change its contents on Unix and fail on Windows.
+            let adapter = |role: &str, seed, rank, scale| -> Result<_> {
+                let file = crate::testdir::path(&format!("sd-tiled-{role}.safetensors"));
                 let mut writer = crate::flux::tiny::Tensors::new(seed);
                 writer.add("unet.m.lora_A.weight", &[rank, cin, k, k], 0.1, 0.);
                 writer.add("unet.m.lora_B.weight", &[rows, rank, 1, 1], 0.1, 0.);
                 writer.write(&file)?;
                 Ok(Arc::new(Loras::open(&[LoraSpec::new(file, scale)])?))
             };
-            let fixed = adapter(3, 4, 0.7)?;
-            let selected = adapter(5, 7, -0.4)?;
+            let fixed = adapter("fixed", 3, 4, 0.7)?;
+            let selected = adapter("selected", 5, 7, -0.4)?;
             t.set_lora(fixed.resolve(Part::Unet, &t)?);
             t.request = selected.resolve(Part::Unet, &t)?;
             let lin = t.direct_bf16("m.weight", rows, cin, k)?.unwrap();
