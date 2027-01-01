@@ -704,6 +704,22 @@ impl<'a> VLin<'a> {
         })
     }
 
+    /// Two BF16 projections around the image tower's GELU or QuickGELU. Both
+    /// matrices stay resident and the expanded rows stay on the device.
+    #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+    pub(crate) fn mlp_device(&self, down: &VLin, quick: bool, x: &[f32], t: usize, y: &mut [f32]) -> Option<()> {
+        if self.n_in != down.n_out || self.n_out != down.n_in {
+            return None;
+        }
+        let be = crate::gpu::active()?.as_any()?.downcast_ref::<crate::metal::MetalBackend>()?;
+        let _timer = crate::prof::start(crate::prof::Cat::Matmul);
+        let up = (&self.w.as_ref(), self.w.device_weight(self.n_out, self.n_in)?);
+        let dn = (&down.w.as_ref(), down.w.device_weight(down.n_out, down.n_in)?);
+        be.vision_mlp(up, dn, &self.b, quick, x, t, self.n_in, y)?;
+        for_chunks(y, self.n_in, true, |_, r| add_inplace(r, &down.b));
+        Some(())
+    }
+
     pub(crate) fn forward(&self, x: &[f32], t: usize, y: &mut [f32]) {
         linear(&self.w, self.n_out, self.n_in, x, t, y);
         for_chunks(y, self.n_out, true, |_, r| add_inplace(r, &self.b));

@@ -783,6 +783,11 @@ impl<'a> OcrTower<'a> {
         add_inplace(x, &y);
         hn.copy_from_slice(x);
         b.norm2.apply_rows(&mut hn, 1e-6);
+        #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+        if b.lin1.mlp_device(&b.lin2, false, &hn, n, &mut y).is_some() {
+            add_inplace(x, &y);
+            return;
+        }
         let mut mid = vec![0f32; n * 4 * SAM_DIM];
         b.lin1.forward(&hn, n, &mut mid);
         for_chunks(&mut mid, 4 * SAM_DIM, true, |_, r| r.iter_mut().for_each(|v| *v = gelu_erf(*v)));
@@ -827,6 +832,11 @@ impl<'a> OcrTower<'a> {
             add_inplace(&mut x, &y);
             hn.copy_from_slice(&x);
             b.norm2.apply_rows(&mut hn, 1e-5);
+            #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+            if b.fc1.mlp_device(&b.fc2, true, &hn, n, &mut y).is_some() {
+                add_inplace(&mut x, &y);
+                continue;
+            }
             b.fc1.forward(&hn, n, &mut mid);
             for_chunks(&mut mid, 4 * h, true, |_, r| r.iter_mut().for_each(|v| *v = quick_gelu(*v)));
             b.fc2.forward(&mid, n, &mut y);

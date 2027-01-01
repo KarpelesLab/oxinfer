@@ -2172,6 +2172,45 @@ inline float tg_max(float m, uint sg, uint lane, threadgroup float* red, uint nt
     }
     return max(max(max(red[0], red[1]), max(red[2], red[3])), max(max(red[4], red[5]), max(red[6], red[7])));
 }
+// SAM and CLIP vision MLPs. Bias and activate a row and keep up to
+// four float4s per lane until the shared row scale has been found.
+kernel void vision_mlp_half(device const float4* x [[buffer(0)]], device half4* y [[buffer(1)]],
+                           device float* rs [[buffer(2)]], device const float4* bias [[buffer(3)]],
+                           constant uint2& p [[buffer(4)]], uint r [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+#pragma clang fp contract(off)
+    threadgroup float red[8];
+    float4 v[4];
+    float m = 0.f;
+    uint base = r * p.x;
+    for (uint j = 0; j < 4; j++) {
+        uint i = j * 256 + tid;
+        if (i < p.x) {
+            float4 a = x[base + i] + bias[i];
+            if (p.y != 0) {
+                v[j] = a / (1.f + precise::exp(-1.702f * a));
+            } else {
+                float4 z = a * 0.7071067811865475f;
+                float4 b = abs(z);
+                float4 t = 1.f / (1.f + 0.3275911f * b);
+                float4 q = t * (0.2548296f + t * (-0.28449674f + t * (1.4214137f + t * (-1.4531521f + t * 1.0614054f))));
+                float4 erf = 1.f - q * precise::exp(-b * b);
+                v[j] = 0.5f * a * (1.f + copysign(erf, z));
+            }
+            float4 u = abs(v[j]);
+            m = max(m, max(max(u.x, u.y), max(u.z, u.w)));
+        }
+    }
+    m = tg_max(m, sg, lane, red);
+    float inv, s = row_scale(m, inv);
+    for (uint j = 0; j < 4; j++) {
+        uint i = j * 256 + tid;
+        if (i < p.x) y[base + i] = half4(v[j] * s);
+    }
+    if (tid == 0) rs[r] = inv;
+}
+
 kernel void x_half(device const float* x [[buffer(0)]], device half* xh [[buffer(1)]], device float* rs [[buffer(2)]],
                    constant XH& p [[buffer(3)]], device const uint* src [[buffer(4)]],
                    uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
@@ -4776,6 +4815,103 @@ impl MetalBackend {
         })
     }
 
+    /// SAM or CLIP FFN, BF16 projections around a scaled half activation.
+    /// Keep the wide intermediate on the device. The caller adds the final bias.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn vision_mlp(
+        &self,
+        up: (&WeightRef, &DeviceWeight),
+        down: (&WeightRef, &DeviceWeight),
+        bias: &[f32],
+        quick: bool,
+        x: &[f32],
+        t: usize,
+        d: usize,
+        out: &mut [f32],
+    ) -> Option<()> {
+        let f = bias.len();
+        if t < 256 || f > 4096 || f < d || d == 0 || x.len() != t * d || out.len() != t * d {
+            return None;
+        }
+        let (tile, tm) = if self.mma()?.units {
+            (Tile::Dense, MMA_TM)
+        } else {
+            (Tile::Mid, 2 * MMA_TM_S)
+        };
+        let rows = t.next_multiple_of(tm);
+        if f * rows > u32::MAX as usize
+            || !matches!(up.0, WeightRef::Bf16(w) if w.len() == f*d)
+            || !matches!(down.0, WeightRef::Bf16(w) if w.len() == f*d)
+        {
+            return None;
+        }
+        let (p1, n1) = self.mma_pipe(up.0, false, f, d, tile)?;
+        let (p2, n2) = self.mma_pipe(down.0, false, d, f, tile)?;
+        let act = self.named_pipeline("vision_mlp_half")?;
+        if self.guard.limit(act) < 256 {
+            return None;
+        }
+        let w1 = up.1.downcast_ref::<MetalWeight>()?;
+        let w2 = down.1.downcast_ref::<MetalWeight>()?;
+        let mut st = self.staging.lock().unwrap_or_else(|p| p.into_inner());
+        let st = &mut *st;
+        if !self.ensure_staging(st, rows * d * 4, rows * f * 4)
+            || !self.grow(&mut st.xh, rows * f * 2)
+            || !self.grow(&mut st.rs, rows * 4)
+            || !self.grow(&mut st.gb, f * 4)
+        {
+            return None;
+        }
+        let t0 = Instant::now();
+        // SAFETY: staging capacities above include padding to a full row tile.
+        unsafe {
+            let xp = self.contents(st.x) as *mut f32;
+            par_copy(xp, x.as_ptr(), x.len());
+            std::ptr::write_bytes(xp.add(x.len()), 0, (rows - t) * d);
+            std::ptr::copy_nonoverlapping(bias.as_ptr(), self.contents(st.gb.id) as *mut f32, f);
+        }
+        let encode = |e: &Enc, _: &()| {
+            let proj = |w: &MetalWeight, pipe: Id, tn: usize, n_out: usize, n_in: usize, dst: Id| {
+                e.pipe(pipe);
+                e.buf(w.data.id, 0, 0);
+                e.buf(w.data.id, 0, 1);
+                e.buf(st.xh.id, 0, 2);
+                e.buf(dst, 0, 3);
+                e.bytes(
+                    &MmaParams {
+                        n_out: n_out as u32,
+                        n_in: n_in as u32,
+                        w_off: (w.data.offset_bytes / 2) as u32,
+                        s_off: 0,
+                        rows: rows as u32,
+                        _p: [0; 3],
+                    },
+                    4,
+                );
+                e.buf(st.rs.id, 0, 5);
+                e.dispatch((n_out / tn, rows / tm), 128);
+            };
+            self.encode_x_half(e, st.x, st.xh.id, st.rs.id, d, rows, None);
+            proj(w1, p1, n1, f, d, st.y);
+            e.pipe(act);
+            e.buf(st.y, 0, 0);
+            e.buf(st.xh.id, 0, 1);
+            e.buf(st.rs.id, 0, 2);
+            e.buf(st.gb.id, 0, 3);
+            e.bytes(&[(f / 4) as u32, quick as u32], 4);
+            e.dispatch((rows, 1), 256);
+            proj(w2, p2, n2, d, f, st.x);
+        };
+        let read = |_: &mut ()| {
+            // SAFETY: the second projection wrote rows*d values to st.x.
+            unsafe { par_copy(out.as_mut_ptr(), self.contents(st.x) as *const f32, t * d) };
+        };
+        self.submit(t0, &mut (), encode, read).then_some(())?;
+        decode::pass_ran(&mut []);
+        decode::make_wrong(out);
+        Some(())
+    }
+
     /// `Backend::matmul` on the matrix units; None when some job has no such kernel.
     fn matmul_mma(&self, x: &[f32], t: usize, n_in: usize, jobs: &mut [Job]) -> Option<bool> {
         // Rows padded to whole token tiles (zero rows; partial tiles take a slower path).
@@ -6626,6 +6762,61 @@ mod tests {
             WeightRef::Gguf(m) => kernels::matmul_quant_multi(&mut [(*m, &mut y[..])], x, t),
         }
         y
+    }
+
+    #[test]
+    fn vision_mlp_matches_layerwise() {
+        let Some(be) = backend() else { return };
+        let mut seed = 1;
+        // Each real intermediate width, and padding in the final token tile.
+        for (d, f, t, quick) in [(128, 3072, 257, false), (192, 4096, 291, true)] {
+            let up = bf16(f * d, &mut seed);
+            let down = bf16(d * f, &mut seed);
+            let bias = (0..f).map(|_| rnd(&mut seed)).collect::<Vec<_>>();
+            let u = be.upload(&WeightRef::Bf16(&up), f, d).unwrap();
+            let v = be.upload(&WeightRef::Bf16(&down), d, f).unwrap();
+            let x = input(t, d, &mut seed);
+            let mut mid = vec![0.; t * f];
+            let mut want = vec![0.; t * d];
+            let mut got = vec![0.; t * d];
+            let mut jobs = [Job {
+                w: WeightRef::Bf16(&up),
+                dev: &u,
+                n_out: f,
+                y: &mut mid,
+            }];
+            assert_eq!(be.matmul_mma(&x, t, d, &mut jobs), Some(true));
+            for r in mid.chunks_mut(f) {
+                for (a, b) in r.iter_mut().zip(&bias) {
+                    *a = if quick {
+                        crate::sd::ops::quick_gelu(*a + b)
+                    } else {
+                        crate::bert::gelu_erf(*a + b)
+                    };
+                }
+            }
+            let mut jobs = [Job {
+                w: WeightRef::Bf16(&down),
+                dev: &v,
+                n_out: d,
+                y: &mut want,
+            }];
+            assert_eq!(be.matmul_mma(&mid, t, f, &mut jobs), Some(true));
+            be.vision_mlp(
+                (&WeightRef::Bf16(&up), &u),
+                (&WeightRef::Bf16(&down), &v),
+                &bias,
+                quick,
+                &x,
+                t,
+                d,
+                &mut got,
+            )
+            .unwrap();
+            assert!(got.iter().all(|v| v.is_finite()));
+            let err = row_err(&got, &want, d);
+            assert!(err < 5e-4, "width {f}, relative error {err}");
+        }
     }
 
     #[test]
