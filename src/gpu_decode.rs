@@ -3200,7 +3200,10 @@ pub(crate) fn hybrid_split(
     );
     if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
         if room.workspace != 0 {
-            eprintln!("[hybrid room: {} MiB of fixed plan workspaces included in the margin]", room.workspace >> 20);
+            eprintln!(
+                "[hybrid room: {} MiB of fixed plan workspaces included in the margin]",
+                room.workspace >> 20
+            );
         }
         // (What the fixed margin gave, for comparison.)
         let fixed = hybrid_from(layer, layer.len(), free.saturating_sub(HYBRID_MARGIN + head));

@@ -293,6 +293,20 @@ impl Model<'_> {
                 None => return Split::Whole,
             },
         };
+        // A measured native split can sometimes be replaced by a whole
+        // model with just a subset of its BF16 matrices compressed.
+        #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+        if forced.is_none()
+            && from > 0
+            && room.prompt_own != 0
+            && self.stream.is_none()
+            && self.layers.iter().all(|l| l.moe.is_none())
+            && crate::cuda::dfloat11::fits_whole(be, &room, &layer, &self.head, (0..nl).flat_map(|i| self.hybrid_lins(i)), || {
+                self.gpu_graph_mode(None, None, false, 0..nl, false)
+            })
+        {
+            return Split::Whole;
+        }
         // (The host layers' card plan and its slots, counted beside the plans; a split forced
         // by `OXINFER_GPU_SPLIT` counts nothing, and builds one.)
         // Host-side streamed weights can be evicted between layers. Do not

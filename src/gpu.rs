@@ -1792,7 +1792,7 @@ pub fn init(plat: &crate::platform::Platform, pref: crate::platform::DevicePref)
 }
 
 /// Like [`init`], with the CLI's output limit for a single reply. A reusable backend
-/// must not base its choice of Vulkan shaders on the length of its first request.
+/// must not choose its shaders or weight storage based on the first request.
 #[doc(hidden)]
 pub fn init_for_reply(
     plat: &crate::platform::Platform,
@@ -1807,7 +1807,7 @@ pub fn init_for_reply(
                 .map(|b| Box::new(b) as Box<dyn Backend>)
                 .map_err(|e| e.to_string()),
             #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
-            crate::platform::GpuKind::Cuda => crate::cuda::CudaBackend::new(g.index)
+            crate::platform::GpuKind::Cuda => crate::cuda::CudaBackend::new_for_reply(g.index, _max_tokens)
                 .map(|b| Box::new(b) as Box<dyn Backend>)
                 .map_err(|e| e.to_string()),
             #[cfg(all(feature = "gpu", target_pointer_width = "64", not(target_arch = "wasm32")))]

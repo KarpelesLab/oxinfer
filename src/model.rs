@@ -1277,6 +1277,12 @@ impl<'a> Lin<'a> {
             0
         }
     }
+    /// Install a precomputed upload just as the ordinary lazy upload would.
+    /// An existing copy always wins.
+    #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+    pub(crate) fn preload_device(&self, weight: crate::gpu::DeviceWeight) {
+        self.dev.get_or_init(Some(weight));
+    }
     /// Frees the device copy of this weight (a split between host and device whose layer
     /// went to the host, [`crate::gpu::decode::hybrid_build`]): the next ask sends it up
     /// again. Whether there was one.

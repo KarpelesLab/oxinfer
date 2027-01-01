@@ -26,7 +26,7 @@ use std::time::Instant;
 #[path = "cuda_decode.rs"]
 mod decode;
 #[path = "cuda_dfloat11.rs"]
-mod dfloat11;
+pub(crate) mod dfloat11;
 #[path = "cuda_flux.rs"]
 mod flux;
 #[path = "cuda_gdn.rs"]
@@ -2522,8 +2522,9 @@ pub struct CudaBackend {
     /// Multi-token Q4 products, symmetric and affine. The affine module
     /// also includes its int8 activation kernels.
     q4_sweeps: [std::sync::OnceLock<Option<usize>>; 2],
-    /// DFloat11 is opt-in. Compile the decoder once on the first eligible weight.
-    dfloat11: bool,
+    /// Some(true) compresses each eligible upload. Auto only acts when
+    /// a model can avoid a split, before its plans are built.
+    dfloat11: Option<bool>,
     dfloat11_kernel: std::sync::OnceLock<Option<usize>>,
     /// Device where the graph will run, captured before another backend can initialize.
     integrated: bool,
@@ -2602,6 +2603,10 @@ impl CudaBackend {
     }
 
     pub fn new(ordinal: usize) -> Result<Self> {
+        Self::new_for_reply(ordinal, None)
+    }
+
+    pub(crate) fn new_for_reply(ordinal: usize, limit: Option<usize>) -> Result<Self> {
         let cu = {
             use dlsym::Bindings;
             // SAFETY: libcuda's initialisers have no preconditions.
@@ -2715,7 +2720,7 @@ impl CudaBackend {
             ctx,
             decode_modules: Default::default(),
             q4_sweeps: Default::default(),
-            dfloat11: std::env::var("OXINFER_CUDA_DFLOAT11").is_ok_and(|v| v == "1"),
+            dfloat11: dfloat11::setting(std::env::var("OXINFER_CUDA_DFLOAT11").ok().as_deref(), limit),
             dfloat11_kernel: Default::default(),
             integrated: integrated != 0,
             host_rows: integrated != 0 && host_pages != 0 && std::env::var("OXINFER_CUDA_HOST_ROWS").map_or(true, |v| v != "0"),
@@ -2751,8 +2756,8 @@ impl CudaBackend {
         })
     }
 
-    /// Device copy of `bytes`, or None when VRAM is short (keeps a reserve for activations).
-    fn upload_bytes(&self, ptr: *const u8, bytes: usize) -> Option<u64> {
+    /// Device storage for a weight, keeping a reserve for activations.
+    fn alloc_weight(&self, bytes: usize) -> Option<u64> {
         let (mut free, mut total) = (0usize, 0usize);
         unsafe { self.cu.cuMemGetInfo_v2(&mut free, &mut total) };
         let room = usable_free(free, total);
@@ -2769,6 +2774,12 @@ impl CudaBackend {
             return None;
         }
         card_alloc(d, bytes);
+        Some(d)
+    }
+
+    /// Device copy of `bytes`, or None when VRAM is short.
+    fn upload_bytes(&self, ptr: *const u8, bytes: usize) -> Option<u64> {
+        let d = self.alloc_weight(bytes)?;
         if integrated() && bytes >= (1 << 20) {
             touch_pages(ptr, bytes);
         }
@@ -5832,7 +5843,7 @@ impl Backend for CudaBackend {
         {
             return Some(Box::new(CudaWeightBox(cw, self.cu.clone(), self.ctx, Some(ranges), owned)));
         }
-        if self.dfloat11
+        if self.dfloat11 == Some(true)
             && let WeightRef::Bf16(v) = w
             && let Some(p) = self.try_dfloat11(v, n_out, n_in)
         {

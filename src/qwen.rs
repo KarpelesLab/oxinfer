@@ -3438,6 +3438,19 @@ impl<'a> QwenModel<'a> {
                 None => return Split::Whole,
             },
         };
+        // A measured native split can sometimes be replaced by a whole
+        // model with just a subset of its BF16 matrices compressed.
+        #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+        if forced.is_none()
+            && from > 0
+            && room.prompt_own != 0
+            && self.layers.iter().all(|l| matches!(l.ffn, Ffn::Dense(_)))
+            && crate::cuda::dfloat11::fits_whole(be, &room, &layer, &self.lm_head, (0..nl).flat_map(|i| self.hybrid_lins(i)), || {
+                self.gpu_graph(None)
+            })
+        {
+            return Split::Whole;
+        }
         // (The host layers' card plan and its slots, counted beside the plans; a split forced
         // by `OXINFER_GPU_SPLIT` counts nothing, and builds one.)
         let (from, room) = match forced {

@@ -87,11 +87,156 @@ fn fast_root(lut: &[u8]) -> [u32; 256] {
     })
 }
 
+/// Encoding projections during upload can cost tens of decode steps.
+pub(super) fn setting(value: Option<&str>, limit: Option<usize>) -> Option<bool> {
+    match value {
+        None | Some("auto") => limit.filter(|&tokens| tokens <= 64).map(|_| false),
+        Some(v) => Some(v == "1"),
+    }
+}
+
+fn eligible(len: usize, n_out: usize, n_in: usize) -> bool {
+    (1 << 18..=1 << 25).contains(&len) && n_out < 65536 && n_in.is_multiple_of(32) && n_in.checked_mul(n_out) == Some(len)
+}
+
+/// Workspaces for the step, prompt and verification plans can be reused
+/// between matrices. Both members of a fused product must coexist.
+fn workspaces(bytes: usize, index: usize) -> u64 {
+    3 * (bytes.next_multiple_of(256) * (index + 1)) as u64
+}
+
+/// Try candidates in order. The callback owns each tentative upload until
+/// the whole selection is accepted. Declining drops them all. `need` already
+/// excludes resident weights and includes the probe's workspaces.
+fn select<T>(
+    sizes: &[(usize, usize)],
+    need: u64,
+    prepaid: u64,
+    forced: bool,
+    free: impl Fn() -> Option<u64>,
+    mut pack: impl FnMut(usize) -> Option<(T, usize)>,
+) -> Option<Vec<T>> {
+    let short = need.checked_sub(free()?).filter(|&n| n != 0)?;
+    // Real BF16 projections saved 29-32%. Avoid encoding a model when
+    // even one third off its eligible bytes cannot cover a full layout.
+    let mut potential = 0;
+    let mut reserve = 0;
+    let possible = sizes.iter().any(|&(bytes, index)| {
+        potential += bytes as u64;
+        reserve = reserve.max(workspaces(bytes, index));
+        potential / 3 >= short + reserve.saturating_sub(prepaid)
+    });
+    if !possible {
+        return None;
+    }
+    let mut trial = Vec::new();
+    let (mut raw, mut saved, mut workspace) = (0u64, 0u64, 0u64);
+    for (i, &(bytes, index)) in sizes.iter().enumerate() {
+        let (weight, stored) = pack(i)?;
+        raw += bytes as u64;
+        saved += bytes.checked_sub(stored)? as u64;
+        workspace = workspace.max(workspaces(bytes, index));
+        trial.push(weight);
+        let extra = workspace.saturating_sub(prepaid);
+        if saved >= short + extra && (!forced || trial.len() == sizes.len()) {
+            // Other processes can allocate while we encode. Compare the
+            // remaining native bytes with the live budget after the uploads.
+            if free()? < (need + extra).saturating_sub(raw) {
+                return None;
+            }
+            if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
+                eprintln!(
+                    "[DFloat11: saving {} MiB of weights for {} MiB of additional workspace]",
+                    saved >> 20,
+                    extra >> 20
+                );
+            }
+            return Some(trial);
+        }
+    }
+    None
+}
+
+/// Auto is deliberately local to one model. No process-wide switch as
+/// other loads, adapters and media encoders can be running concurrently.
+/// The caller holds the model's split build lock and has measured both a
+/// decode and a prefill plan. The normal uncompressed layout did not fit.
+pub(crate) fn fits_whole<'s, 'a: 's>(
+    backend: &dyn crate::gpu::Backend,
+    room: &crate::gpu::decode::HybridRoom,
+    layers: &[u64],
+    head: &crate::model::Lin,
+    weights: impl Iterator<Item = &'s crate::model::Lin<'a>>,
+    graph: impl FnOnce() -> Option<crate::gpu::decode::Graph<'s>>,
+) -> bool {
+    use crate::gpu::decode::{Op, card_scope};
+    let Some(be) = backend.as_any().and_then(|a| a.downcast_ref::<CudaBackend>()) else {
+        return false;
+    };
+    if be.dfloat11 == Some(false) || be.integrated || !be.bind() {
+        return false;
+    }
+    let mut held = head.resident_bytes() as u64;
+    let mut pending = std::collections::HashMap::new();
+    for lin in weights {
+        let WeightRef::Bf16(w) = lin.as_ref() else { return false };
+        let resident = lin.resident_bytes();
+        held += resident as u64;
+        if resident == 0 && pending.insert((w.as_ptr(), w.len()), lin).is_some() {
+            // Shared host spans do not identify a unique device slot.
+            return false;
+        }
+    }
+    if pending.is_empty() {
+        return false;
+    }
+    let need = room.with_layers(layers).iter().sum::<u64>() + room.margin + head.bytes() as u64;
+    // Collect exact projection shapes without uploading weights or
+    // reading the embedding table. Do not touch routed or streamed weights.
+    let Some(g) = card_scope(graph) else { return false };
+    let mut candidates = Vec::new();
+    for op in &g.ops {
+        let Op::Linear { w, w2, n_out, n_in, .. } = op else { continue };
+        for (index, wr) in std::iter::once(w).chain(w2.iter().map(|(w, _)| w)).enumerate() {
+            if let WeightRef::Bf16(v) = wr
+                && eligible(v.len(), *n_out, *n_in)
+                && let Some(lin) = pending.remove(&(v.as_ptr(), v.len()))
+            {
+                candidates.push((index, lin, *v));
+            }
+        }
+    }
+    // Start with the largest matrices, deferring the second matrix
+    // of each pair to keep the maximum simultaneous workspace small.
+    candidates.sort_by_key(|&(index, _, v)| (index, std::cmp::Reverse(v.len())));
+    let sizes: Vec<_> = candidates.iter().map(|&(index, _, v)| (std::mem::size_of_val(v), index)).collect();
+    let trial = select(
+        &sizes,
+        need.saturating_sub(held),
+        room.workspace,
+        be.dfloat11 == Some(true),
+        || backend.device_memory().map(|(f, _)| f),
+        |i| {
+            let (_, lin, v) = candidates[i];
+            let p = be.pack_dfloat11(v, true)?;
+            let stored = p.stored;
+            Some(((lin, p), stored))
+        },
+    );
+    let Some(trial) = trial else { return false };
+    let n = trial.len();
+    for (lin, p) in trial {
+        lin.preload_device(Box::new(p));
+    }
+    eprintln!("[device: DFloat11 on {n} additional BF16 projections keeps all layers on CUDA]");
+    true
+}
+
 impl CudaBackend {
     /// Keep small matrices and very large output heads in their original
     /// format. This bounds the per-plan workspace at 128 MiB for a pair.
     pub(super) fn try_dfloat11(&self, w: &[u16], n_out: usize, n_in: usize) -> Option<DeviceWeight> {
-        if !(1 << 18..=1 << 25).contains(&w.len()) || n_out >= 65536 || !n_in.is_multiple_of(32) || n_in.checked_mul(n_out)? != w.len() {
+        if !eligible(w.len(), n_out, n_in) {
             return None;
         }
         Some(Box::new(self.pack_dfloat11(w, true)?))
@@ -124,18 +269,27 @@ impl CudaBackend {
         // speculative symbols in the final 64-bit window and alignment.
         let max_block = s.output_positions.windows(2).map(|p| p[1] - p[0]).max()?;
         let shared = max_block + (BYTES_PER_THREAD * 8) as u32 + 4;
-        let mut blob = s.encoded_exponent;
-        blob.reserve_exact(stored - bytes);
-        blob.resize(positions, 0);
-        for n in s.output_positions.into_iter().chain(fast_root(&s.luts)) {
-            blob.extend_from_slice(&n.to_le_bytes());
+        // Copy the encoder's buffers straight into their final offsets.
+        // Reassembling a second copy of the entire matrix on one CPU
+        // thread cost more than the extra driver calls for large weights.
+        let ptr = self.alloc_weight(stored)?;
+        let storage = DevBlock {
+            cu: self.cu.clone(),
+            ctx: self.ctx,
+            ptr,
+        };
+        let mut index = s.output_positions;
+        index.extend(fast_root(&s.luts));
+        if !self.htod(ptr, &s.encoded_exponent)
+            || !self.htod(ptr + bytes as u64, &[0u8; 12][..positions - bytes])
+            || !self.htod(ptr + positions as u64, &index)
+            || !self.htod(ptr + lut as u64, &s.luts)
+            || !self.htod(ptr + sm as u64, &s.sign_mantissa)
+            || !self.htod(ptr + gaps as u64, &s.gaps)
+            || !self.htod(ptr + stored as u64 - 1, &[0u8])
+        {
+            return None;
         }
-        blob.extend_from_slice(&s.luts);
-        blob.extend_from_slice(&s.sign_mantissa);
-        blob.extend_from_slice(&s.gaps);
-        blob.push(0);
-        debug_assert_eq!(blob.len(), stored);
-        let ptr = self.upload_bytes(blob.as_ptr(), stored)?;
         let q = Descriptor {
             bits: ptr,
             positions: ptr + positions as u64,
@@ -147,16 +301,69 @@ impl CudaBackend {
             rows: s.luts.len() as u32 / 256 - 1,
         };
         Some(Packed {
-            _storage: DevBlock {
-                cu: self.cu.clone(),
-                ctx: self.ctx,
-                ptr,
-            },
+            _storage: storage,
             launch: Launch { kernel, q, shared },
             original,
             stored,
         })
     }
+}
+
+#[test]
+fn compression_is_scoped_to_eligible_projections() {
+    assert_eq!(setting(None, None), None);
+    assert_eq!(setting(Some("auto"), None), None);
+    assert_eq!(setting(Some("1"), None), Some(true));
+    assert_eq!(setting(Some("0"), None), Some(false));
+    assert_eq!(setting(Some("invalid"), None), Some(false));
+    assert_eq!(setting(None, Some(64)), Some(false));
+    assert_eq!(setting(None, Some(65)), None);
+    assert_eq!(setting(Some("1"), Some(1)), Some(true));
+    assert!(eligible(512 * 512, 512, 512));
+    assert!(!eligible(256 * 512, 256, 512));
+    assert!(!eligible(65536 * 512, 65536, 512));
+    assert!(!eligible(513 * 513, 513, 513));
+    assert!(!eligible(512 * 512, 1024, 512));
+}
+
+#[test]
+fn only_compress_when_it_buys_a_whole_plan() {
+    use std::cell::Cell;
+    const MB: usize = 1 << 20;
+    const UNIT: u64 = MB as u64;
+    let mut sizes = [(4 * MB, 0); 24];
+    sizes[16..].fill((4 * MB, 1));
+    let quota = Cell::new(0);
+    let run = |need: u64, prepaid: u64, forced: bool, shrink: u64| {
+        quota.set(128 * UNIT);
+        select(
+            &sizes,
+            need * UNIT,
+            prepaid * UNIT,
+            forced,
+            || Some(quota.get()),
+            |i| {
+                quota.set(quota.get() - 3 * UNIT - shrink);
+                Some((i, 3 * MB))
+            },
+        )
+    };
+    // No split, or even the optimistic saving cannot pay for the workspaces.
+    assert!(run(128, 0, false, 0).is_none());
+    assert_eq!(quota.get(), 128 * UNIT);
+    assert!(run(145, 0, false, 0).is_none());
+    assert_eq!(quota.get(), 128 * UNIT);
+    // Four MiB short. Sixteen saved, twelve used by the three plans.
+    assert_eq!(run(132, 0, false, 0).unwrap(), (0..16).collect::<Vec<_>>());
+    // The probe already reserved space for a pair. Forced mode takes all.
+    assert_eq!(run(132, 24, false, 0).unwrap().len(), 4);
+    assert_eq!(run(132, 24, true, 0).unwrap().len(), 24);
+    // A second member doubles the workspaces and erases the net benefit.
+    assert!(run(133, 0, false, 0).is_none());
+    // A competing allocation, unknown capacity, and an encoder failure.
+    assert!(run(132, 0, false, 1).is_none());
+    assert!(select::<()>(&sizes, 132 * UNIT, 0, false, || None, |_| unreachable!()).is_none());
+    assert!(select::<()>(&sizes, 132 * UNIT, 0, false, || Some(128 * UNIT), |_| None).is_none());
 }
 
 #[test]
@@ -198,7 +405,7 @@ fn compressed_bf16_graph_matches_the_same_graph_with_native_weights() {
     let Some(mut be) = super::tests::backend() else { return };
     const H: usize = 512;
     const N: usize = H * H;
-    be.dfloat11 = true;
+    be.dfloat11 = Some(true);
     // High entropy and small matrices stay native.
     let noise: Vec<u16> = (0..N).map(|i| (i as u16).wrapping_mul(47279)).collect();
     assert!(be.upload(&WeightRef::Bf16(&noise), H, H).unwrap().is::<CudaWeightBox>());
@@ -213,7 +420,7 @@ fn compressed_bf16_graph_matches_the_same_graph_with_native_weights() {
     let wr = |i: usize| WeightRef::Bf16(&ws[i]);
     let run = |be: &mut CudaBackend, packed: [bool; 3]| {
         let devs: [DeviceWeight; 3] = std::array::from_fn(|i| {
-            be.dfloat11 = packed[i];
+            be.dfloat11 = Some(packed[i]);
             let d = be.upload(&wr(i), H, H).unwrap();
             assert_eq!(packed[i], d.is::<Packed>());
             d
