@@ -69,7 +69,7 @@ pub struct VaeDecoder {
     pub shift_factor: f32,
     pub latent_channels: usize,
     /// The whole-pass device session ([`crate::gpu::unet`]), once made.
-    gpu: std::sync::Mutex<Option<Box<dyn crate::gpu::unet::Session>>>,
+    gpu: PlanSlot,
     /// Whether [`VaeDecoder::decode`] tries the device plan (default on, or
     /// `OXINFER_SD_GPU_PASS=0` for off).
     gpu_pass: std::sync::atomic::AtomicBool,
@@ -121,7 +121,7 @@ impl VaeDecoder {
             conv_out: Conv::load(t, &format!("{p}.conv_out"))?,
             scaling_factor,
             shift_factor,
-            gpu: std::sync::Mutex::new(None),
+            gpu: PlanSlot::default(),
             gpu_pass: std::sync::atomic::AtomicBool::new(std::env::var("OXINFER_SD_GPU_PASS").map_or(true, |v| v != "0")),
         })
     }
@@ -209,7 +209,8 @@ impl VaeDecoder {
         g.ops
             .push(conv_op(&self.conv_out, x, y, Some((self.norm_out.plan_norm(), true)), None, false)?);
         g.output = y;
-        let mut sess = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
+        let sess = self.gpu.session.get_or_init(|| std::sync::Mutex::new(None));
+        let mut sess = sess.lock().unwrap_or_else(|e| e.into_inner());
         if sess.is_none() {
             *sess = Some(be.unet_session()?);
         }
@@ -271,8 +272,15 @@ pub(crate) struct EncParts<'a> {
     pub conv_out: &'a Conv,
 }
 
-/// A plan session slot, made on first use.
-pub(crate) type PlanSlot = std::sync::OnceLock<std::sync::Mutex<Option<Box<dyn crate::gpu::unet::Session>>>>;
+/// The sessions created on first use of this encoder or decoder. On integrated CUDA
+/// devices the engine caches filters by layer address. Keep it with those layers so a
+/// new model at the same address can never inherit their weights.
+#[derive(Default)]
+pub(crate) struct PlanSlot {
+    session: std::sync::OnceLock<std::sync::Mutex<Option<Box<dyn crate::gpu::unet::Session>>>>,
+    #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+    cuda: std::sync::OnceLock<Option<Box<crate::cuda_vae::Engine>>>,
+}
 
 /// The encoder's output before any `quant_conv` (`[h w, conv_out channels]`) as one device plan,
 /// with its size; None when the device declines (the caller runs the ops one by one).
@@ -284,7 +292,7 @@ pub(crate) fn encode_on_device(e: &EncParts, slot: &PlanSlot, rgb: &[f32], h: us
     }
     // CUDA: the layers over device frames (`vae/dev.rs`).
     #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
-    if let Some(r) = dev::encode(e, rgb, h, w) {
+    if let Some(r) = dev::encode(e, slot, rgb, h, w) {
         return Some(r);
     }
     let be = crate::gpu::active()?;
@@ -333,7 +341,7 @@ pub(crate) fn encode_on_device(e: &EncParts, slot: &PlanSlot, rgb: &[f32], h: us
     g.ops
         .push(conv_op(e.conv_out, x, y, Some((e.norm_out.plan_norm(), true)), None, false)?);
     g.output = y;
-    let sess = slot.get_or_init(|| std::sync::Mutex::new(be.unet_session()));
+    let sess = slot.session.get_or_init(|| std::sync::Mutex::new(be.unet_session()));
     let mut sess = sess.lock().unwrap_or_else(|e| e.into_inner());
     let rgb = super::unet::pad_channels(rgb, e.conv_in.cin, e.conv_in.plan_cin());
     let item = Item {
@@ -452,7 +460,7 @@ impl VaeEncoder {
             } else {
                 None
             },
-            gpu: std::sync::OnceLock::new(),
+            gpu: PlanSlot::default(),
         }))
     }
 

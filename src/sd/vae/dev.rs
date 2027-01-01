@@ -8,21 +8,20 @@
 //! `OXINFER_SD_VAE_GPU=0` keeps the per-layer path; a pass that cannot run on the device (out of
 //! memory, a layer whose rows cannot be read) returns `None` and the host path runs.
 
-use super::{AttnParts, EncParts, VaeDecoder};
+use super::{AttnParts, EncParts, PlanSlot, VaeDecoder};
 use crate::cuda_vae::{DFrame, Engine, Out, Pass};
 use crate::sd::ops::timing;
 use crate::sd::unet::Resnet;
 use anyhow::Result;
 
-/// The engine on the active backend when that is CUDA (made once).
-fn engine() -> Option<&'static Engine> {
-    static E: std::sync::OnceLock<Option<Engine>> = std::sync::OnceLock::new();
+/// The model's engine on the active backend when that is CUDA (made once).
+fn engine(slot: &PlanSlot) -> Option<&Engine> {
     // Not while another backend, the per-operation check or exact products are asked for.
     crate::gpu::active()?.as_any()?.downcast_ref::<crate::cuda::CudaBackend>()?;
     if crate::sd::ops::gpu_check::on() || crate::gpu::exact() {
         return None;
     }
-    E.get_or_init(|| Engine::new("OXINFER_SD_VAE_GPU")).as_ref()
+    slot.cuda.get_or_init(|| Engine::new("OXINFER_SD_VAE_GPU").map(Box::new)).as_deref()
 }
 
 fn resnet<'p>(p: &mut Pass<'p, '_>, r: &Resnet, x: &DFrame<'p>, h: usize, w: usize) -> Result<DFrame<'p>> {
@@ -58,7 +57,7 @@ fn attention<'p>(p: &mut Pass<'p, '_>, a: AttnParts, x: &DFrame<'p>, h: usize, w
 
 /// [`VaeDecoder::decode`] after `post_quant_conv`: `z` (`[h w, latent_channels]`) to RGB.
 pub(super) fn decode(d: &VaeDecoder, z: &[f32], h: usize, w: usize) -> Option<(Vec<f32>, usize, usize)> {
-    decode_on(engine()?, d, z, h, w)
+    decode_on(engine(&d.gpu)?, d, z, h, w)
 }
 
 fn decode_on(e: &Engine, d: &VaeDecoder, z: &[f32], h: usize, w: usize) -> Option<(Vec<f32>, usize, usize)> {
@@ -86,8 +85,8 @@ fn decode_on(e: &Engine, d: &VaeDecoder, z: &[f32], h: usize, w: usize) -> Optio
 }
 
 /// The encoder's output before any `quant_conv` (`[h w, conv_out channels]`) with its size.
-pub(super) fn encode(e: &EncParts, rgb: &[f32], h: usize, w: usize) -> Option<(Vec<f32>, usize, usize)> {
-    encode_on(engine()?, e, rgb, h, w)
+pub(super) fn encode(e: &EncParts, slot: &PlanSlot, rgb: &[f32], h: usize, w: usize) -> Option<(Vec<f32>, usize, usize)> {
+    encode_on(engine(slot)?, e, rgb, h, w)
 }
 
 fn encode_on(eng: &Engine, e: &EncParts, rgb: &[f32], h: usize, w: usize) -> Option<(Vec<f32>, usize, usize)> {

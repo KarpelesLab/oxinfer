@@ -117,7 +117,7 @@ impl VaeEncoder {
             latent_channels: conv_out.cout / 2,
             conv_out,
             quant,
-            gpu: std::sync::OnceLock::new(),
+            gpu: crate::sd::vae::PlanSlot::default(),
         })
     }
 
