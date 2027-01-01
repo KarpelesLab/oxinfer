@@ -387,6 +387,15 @@ fn decodes_every_bf16_pattern_and_stream_tails() {
         check(&vec![0xff80; n]);
         check(&vec![0x3f80; n]);
     }
+    // The final root lookup can contain one, two or three symbols
+    // owned by this thread. Shift a mix of short codes through every
+    // bit offset, including the boundary between two whole blocks.
+    let short: Vec<u16> = (0..100_000u32)
+        .map(|i| ((120 + (i % 13).trailing_zeros().min(4) as u16) << 7) | (i as u16 & 0x807f))
+        .collect();
+    for skip in 0..8 {
+        check(&short[skip..]);
+    }
     let mut all: Vec<u16> = (0..=u16::MAX).map(|x| x.wrapping_mul(47279)).collect();
     check(&all);
     // Short and long codes interleaved, with restarts inside codes.
