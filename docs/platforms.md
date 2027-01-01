@@ -2731,6 +2731,11 @@ memory first within a type); `OXINFER_VULKAN_DEVICE=N` picks the device listed a
   device-local buffers through a host-visible staging buffer (a layer the first time it is used),
   and each submission transfers the inputs and results together. Short products with
   up to 64 KiB of activations and results use the mapped host buffers directly.
+  For a staged prompt, an input or output of at least 2 MiB uses existing host
+  workers to copy chunks of 256 KiB. The queue is available to other requests
+  during the copy. Only one prompt at a time can borrow staging buffers this
+  way. Smaller transfers, concurrent submissions and single-threaded runs
+  keep the serial copy.
   On integrated devices the shaders work in host-visible buffers throughout.
   `OXINFER_VULKAN_STAGED=0|1` forces either mode. A weight matrix larger than the device's
   `maxStorageBufferRange` or `maxMemoryAllocationSize` is split by rows over several buffers, and
@@ -2823,6 +2828,29 @@ equal byte for byte) and greedy decoding (up to 64 tokens) gives the same text, 
 
 On a DGX Spark's GB10 (an integrated device) the same holds for the first three, the quantized
 ones against the CPU's f32 prompt GEMM: [DGX Spark](#dgx-spark-aarch64-linux).
+
+On Linux with an RTX 5080 and ten host threads, the staged transfers gave
+the following warm Qwen3.5-0.8B prompt rates in tokens/s. Each cell shows
+the serial and parallel transfer builds, in that order. The two builds
+used the same GPU routing and shaders. All fifteen hidden-state hashes
+matched across builds.
+
+| Native quant | 32 tokens | 128 | 256 | 512 | 1024 |
+|---|---:|---:|---:|---:|---:|
+| BF16 | 579 / 578 | 1024 / 1143 | 1327 / 1698 | 1496 / 1918 | 1513 / 1935 |
+| Q8 | 776 / 729 | 1507 / 1541 | 1458 / 1730 | 1446 / 1938 | 1544 / 1902 |
+| Q4 | 836 / 825 | 1513 / 1633 | 1345 / 1580 | 1437 / 1863 | 1442 / 1902 |
+
+These are medians of ten passes per build on a shared host, in two
+five-pass blocks with the order reversed. The 32-token case uses the same
+serial path in both builds. The benchmark excludes model loading, the
+first pass at each length and generation. For example, to measure Q4:
+
+```sh
+PASS_PROMPT=1 PASS_DEVICE=vulkan PASS_QUANT=q4 cargo run --profile ci \
+  --no-default-features --features gpu --example pass_bench -- \
+  /path/to/Qwen3.5-0.8B 10 32,128,256,512,1024 5
+```
 
 `cargo test --lib vulkan::` runs the kernels in both memory modes against the exact (f64)
 product of the dequantized weights, the same product in the kernel's order of operations and the
