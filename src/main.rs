@@ -601,6 +601,7 @@ fn usage() -> ! {
          \x20 --size WxH           image size, multiples of 64 (32 for SDXL; default the model's)\n\
          \x20 --sampler NAME       euler or euler_a (default euler_a; SDXL: its scheduler's), or\n\
          \x20                      euler_trailing / euler_a_trailing (few-step LoRAs such as SDXL-Lightning)\n\
+         \x20                      lcm for LCM-LoRA (default 4 steps, guidance 1)\n\
          \x20 --seed N             noise seed (default 42)\n\
          \x20 --prompt-syntax S    plain (default), compel (compel's weighting: word++, (phrase)1.3,\n\
          \x20                      (\"a\", \"b\").blend(0.7, 0.3), .and(); long prompts in 77-token chunks)\n\
@@ -3561,8 +3562,9 @@ fn run_image(args: &Args) -> Result<()> {
         let mut v = pipe.params("");
         v.prompt = prompt;
         v.negative = args.negative.clone();
-        v.steps = args.steps.unwrap_or(oxinfer::sd::default_steps(pipe.turbo, kind, strength));
-        v.guidance = args.guidance.unwrap_or(pipe.default_guidance());
+        let (steps, guidance) = pipe.sampling_defaults(sampler, kind, strength);
+        v.steps = args.steps.unwrap_or(steps);
+        v.guidance = args.guidance.unwrap_or(guidance);
         v.seed = args.seed;
         v.width = width;
         v.height = height;

@@ -1069,8 +1069,8 @@ void oxi_sd_cancel(const OxiSd *s);
  *   {"negative": "", "steps": 25 (turbo 1; edits: InstructPix2Pix 20, turbo enough for one step),
  *    "guidance": 7.5 (turbo 0, SDXL 5), "seed": 42, "width": W, "height": H (multiples of 64; default
  *    the model's size, or for an edit the model's area at the image's aspect ratio),
- *    "sampler": "euler_a" | "euler" | "euler_trailing" | "euler_a_trailing" (default euler_a; SDXL:
- *    its scheduler's),
+ *    "sampler": "euler_a" | "euler" | "euler_trailing" | "euler_a_trailing" | "lcm" (default euler_a,
+ *    SDXL uses its scheduler. For LCM-LoRA use "lcm", default 4 steps and guidance 1),
  *    "n": 1 (1 to 10, each image uses seed + index, wrapping at 64 bits),
  *    "loras": [{"id":"ink","scale":0.8}] (up to 8 distinct registered IDs in order,
  *    scale -4 to 4, default 1. Omit for the base with just its permanent merges),

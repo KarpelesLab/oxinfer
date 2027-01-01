@@ -59,13 +59,15 @@ impl Settings {
             (_, Some(_)) => return Err(ApiError::bad("image_guidance requires an InstructPix2Pix edit").param("image_guidance")),
             _ => None,
         };
-        let guidance = job.guidance.unwrap_or(pipe.default_guidance());
+        let (steps, guidance) = pipe.sampling_defaults(sampler, kind, strength.unwrap_or(1.));
+        let guidance = job.guidance.unwrap_or(guidance);
         if !guidance.is_finite() {
             return Err(ApiError::bad("guidance must be finite").param("guidance"));
         }
-        let steps = job
-            .steps
-            .unwrap_or_else(|| sd::default_steps(pipe.turbo, kind, strength.unwrap_or(1.)));
+        let steps = job.steps.unwrap_or(steps);
+        if sampler == Sampler::Lcm && steps > pipe.schedule.lcm_steps() {
+            return Err(ApiError::bad(format!("LCM accepts at most {} steps", pipe.schedule.lcm_steps())).param("steps"));
+        }
         if steps == 0 {
             return Err(ApiError::bad("Stable Diffusion needs at least one step").param("steps"));
         }
@@ -165,6 +167,15 @@ mod tests {
             assert_eq!(status, 400, "{item}");
             assert_eq!(item["error"]["param"], key, "{item}");
         }
+        let mut lcm = v.clone();
+        lcm["sampler"] = json!("lcm");
+        lcm["steps"] = Value::Null;
+        let lcm_item = call(&lcm).1;
+        assert_eq!(lcm_item["steps"], 4);
+        assert_eq!(lcm_item["guidance"], 1.0);
+        assert_eq!(lcm_item["sampler"], "lcm");
+        lcm["steps"] = json!(51);
+        assert_eq!(call(&lcm).1["error"]["param"], "steps");
         v["stream"] = json!(true);
         v["sampler"] = json!("euler_ancestral");
         let alias = call(&v).1;

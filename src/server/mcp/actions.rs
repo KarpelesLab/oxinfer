@@ -152,7 +152,7 @@ pub(super) fn tools(has_files: bool) -> Vec<Value> {
     let mut image = json!({"prompt":text,"negative_prompt":text,"size":{"type":"string","description":"WIDTHxHEIGHT, e.g. 1024x512 for a panorama."},
         "background":{"enum":["auto","opaque","transparent"],"description":"Qwen-Image-2.1 only. Keep the PNG alpha channel with transparent."},
         "steps":{"type":"integer","minimum":1},"seed":{"type":["integer","string"],"description":"Unsigned 64-bit integer. Reuse seed_str for exact replay."},
-        "sampler":{"type":"string","description":"Stable Diffusion 1.x/2.x/XL takes euler, euler_a, euler_trailing or euler_a_trailing. MOSS-Image takes euler or er_sde. Omit to use the model default."},
+        "sampler":{"type":"string","description":"Stable Diffusion 1.x/2.x/XL takes euler, euler_a, euler_trailing, euler_a_trailing or lcm (for LCM-LoRA, defaults to 4 steps and guidance 1). MOSS-Image takes euler or er_sde. Omit to use the model default."},
         "prompt_syntax":{"enum":["plain","compel","compel-truncate"],"description":"Stable Diffusion only. Use compel for weighted or long prompts, compel-truncate for one text chunk."},
         "loras":{"type":"array","maxItems":8,"description":"Stable Diffusion only. Apply these adapters in order for this request. Use each ID once from this model's lora_ids in oxinfer_models. Omit for the configured default.",
             "items":{"type":"object","additionalProperties":false,"required":["id"],"properties":{

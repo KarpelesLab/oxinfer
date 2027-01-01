@@ -333,6 +333,17 @@ impl Pipeline {
         Ok((cond(pos)?, neg.map(cond).transpose()?))
     }
 
+    /// Step count and guidance for a selected sampler when the caller
+    /// omits them. An LCM-LoRA uses four steps without classifier-free
+    /// guidance. Very low edit strengths may require extra steps.
+    pub fn sampling_defaults(&self, sampler: Sampler, kind: Option<EditKind>, strength: f32) -> (usize, f32) {
+        if sampler == Sampler::Lcm {
+            (default_steps(true, kind, strength).max(4).min(self.schedule.lcm_steps()), 1.)
+        } else {
+            (default_steps(self.turbo, kind, strength), self.default_guidance())
+        }
+    }
+
     /// Default image side: the UNet's training sample size times the VAE factor of 8.
     pub fn default_size(&self) -> usize {
         self.unet.sample_size * 8
@@ -545,6 +556,9 @@ impl Pipeline {
         let lc = self.vae.latent_channels;
         let sf = self.vae.scaling_factor;
         let steps = p.steps.max(1);
+        if p.sampler == Sampler::Lcm && steps > self.schedule.lcm_steps() {
+            bail!("LCM accepts at most {} steps", self.schedule.lcm_steps());
+        }
         let strength = match kind {
             Some(EditKind::Img2Img) => e.and_then(|e| e.strength).unwrap_or(DEFAULT_STRENGTH),
             Some(EditKind::Inpaint | EditKind::InpaintBlend) => e.and_then(|e| e.strength).unwrap_or(1.0),

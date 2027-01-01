@@ -248,8 +248,9 @@ WAV or `pcm` once generated. On Haru it is refused (Haru speaks only in answer t
 ### Reproducing Stable Diffusion images
 
 For SD 1.x, 2.x and XL, both image endpoints accept `sampler` and
-`prompt_syntax`. Set `sampler` to `euler`, `euler_a`, `euler_trailing` or
-`euler_a_trailing`. Euler ancestral (`euler_a`) adds noise between steps.
+`prompt_syntax`. Set `sampler` to `euler`, `euler_a`, `euler_trailing`,
+`euler_a_trailing` or `lcm`. For a base with an LCM-LoRA, use `lcm`
+(default four steps and guidance 1). Euler ancestral (`euler_a`) adds noise between steps.
 The trailing variants override the model's timestep spacing for adapters
 such as SDXL-Lightning. Omitting the field uses the pipeline default.
 Choose `plain` (default), `compel` or `compel-truncate` for

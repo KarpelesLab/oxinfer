@@ -1,4 +1,4 @@
-//! Euler samplers (diffusers `EulerDiscreteScheduler` / `EulerAncestralDiscreteScheduler`) over the
+//! Euler, Euler ancestral and latent consistency (LCM) samplers over the
 //! model's training noise schedule from `scheduler/scheduler_config.json`.
 
 use super::ops::Rng;
@@ -15,12 +15,15 @@ pub enum Sampler {
     EulerTrailing,
     /// Euler ancestral over "trailing" timesteps.
     EulerAncestralTrailing,
+    /// Latent consistency model sampling, for a base pipeline with an LCM-LoRA.
+    Lcm,
 }
 
 impl Sampler {
-    /// `euler`, `euler_a` (or `euler_ancestral`), and either with `_trailing`.
+    /// `euler`, `euler_a` (or `euler_ancestral`), either with `_trailing`, or `lcm`.
     pub fn parse(name: &str) -> Option<Self> {
         Some(match name {
+            "lcm" => Self::Lcm,
             "euler" => Self::Euler,
             "euler_a" | "euler_ancestral" => Self::EulerAncestral,
             "euler_trailing" => Self::EulerTrailing,
@@ -30,11 +33,12 @@ impl Sampler {
     }
 
     /// The names [`Sampler::parse`] takes, for messages.
-    pub const NAMES: &'static str = "euler, euler_a, euler_trailing or euler_a_trailing";
+    pub const NAMES: &'static str = "euler, euler_a, euler_trailing, euler_a_trailing or lcm";
 
     /// Canonical spelling for recording a reproducible request.
     pub fn name(self) -> &'static str {
         match self {
+            Self::Lcm => "lcm",
             Self::Euler => "euler",
             Self::EulerAncestral => "euler_a",
             Self::EulerTrailing => "euler_trailing",
@@ -62,6 +66,9 @@ pub struct Schedule {
     /// sigma for each training timestep (index = timestep).
     train_sigmas: Vec<f64>,
     spacing: String,
+    // LCM-LoRA's original inference grid and discrete boundary scaling.
+    lcm_steps: usize,
+    lcm_scale: f64,
     steps_offset: usize,
     pub prediction: Prediction,
     /// The config names an ancestral scheduler (`EulerAncestralDiscreteScheduler`).
@@ -102,6 +109,8 @@ impl Schedule {
         };
         Ok(Self {
             train_sigmas,
+            lcm_steps: cfg["original_inference_steps"].as_u64().unwrap_or(50).clamp(1, n as u64) as usize,
+            lcm_scale: cfg["timestep_scaling"].as_f64().filter(|s| s.is_finite() && *s > 0.).unwrap_or(10.),
             // diffusers' Euler schedulers default to "linspace" when the config predates the key.
             spacing: cfg["timestep_spacing"].as_str().unwrap_or("linspace").to_string(),
             steps_offset: cfg["steps_offset"].as_u64().unwrap_or(0) as usize,
@@ -116,8 +125,35 @@ impl Schedule {
         self.plan_spaced(steps, &self.spacing)
     }
 
-    /// [`Schedule::plan`] for `sampler`: its timestep spacing when it names one, else the config's.
+    /// The size of the distillation grid for LCM-LoRA (normally 50).
+    pub fn lcm_steps(&self) -> usize {
+        self.lcm_steps
+    }
+
+    /// [`Schedule::plan`] using the requested sampling scheme. LCM uses at
+    /// most [`Self::lcm_steps`] distinct steps. The pipeline rejects larger requests.
     pub fn plan_for(&self, steps: usize, sampler: Sampler) -> (Vec<f64>, Vec<f64>, f64) {
+        if sampler == Sampler::Lcm {
+            // Select evenly spaced indices from the descending distillation
+            // grid. For 4 steps out of 50 at 1000 training steps this is
+            // [999, 759, 499, 259], different from Euler's trailing spacing.
+            let grid = self.lcm_steps;
+            let stride = self.train_sigmas.len() / grid;
+            let steps = steps.min(grid);
+            let mut timesteps = Vec::with_capacity(steps);
+            let mut sigmas = Vec::with_capacity(steps + 1);
+            for i in 0..steps {
+                let index = (i as u64 * grid as u64 / steps as u64) as usize;
+                let t = (grid - index) * stride - 1;
+                timesteps.push(t as f64);
+                sigmas.push(self.train_sigmas[t]);
+            }
+            sigmas.push(0.);
+            // We store x_t / sqrt(alpha_t) throughout. LCM starts with unit
+            // Gaussian x_t, so scale_input must recover that same noise.
+            let init = (1. + sigmas[0] * sigmas[0]).sqrt();
+            return (timesteps, sigmas, init);
+        }
         self.plan_spaced(steps, if sampler.trailing() { "trailing" } else { &self.spacing })
     }
 
@@ -162,8 +198,11 @@ impl Schedule {
         (1.0 / (sigma * sigma + 1.0).sqrt()) as f32
     }
 
-    /// One Euler step from `sigma` to `next`, given the model output for the scaled input.
+    /// One step from `sigma` to `next`, given the model output for the scaled input.
     pub fn step(&self, x: &mut [f32], model_out: &[f32], sigma: f64, next: f64, sampler: Sampler, rng: &mut Rng) {
+        if sampler == Sampler::Lcm {
+            return self.lcm_step(x, model_out, sigma, next, || rng.normal());
+        }
         let s2 = sigma * sigma;
         let (sigma_to, up) = if sampler.ancestral() {
             let up = (next * next * (s2 - next * next) / s2).max(0.0).sqrt();
@@ -186,6 +225,29 @@ impl Schedule {
             }
         }
     }
+    // diffusers LCMScheduler in our sigma coordinates. A fresh noise draw
+    // follows each denoised prediction except the final one. In particular
+    // the prediction is never mixed with a residual Euler derivative.
+    fn lcm_step(&self, x: &mut [f32], model_out: &[f32], sigma: f64, next: f64, mut noise: impl FnMut() -> f32) {
+        let timestep = self.train_sigmas.partition_point(|s| *s < sigma);
+        let t = timestep as f64 * self.lcm_scale;
+        let norm = t.hypot(0.5);
+        let skip = (0.5 / norm).powi(2);
+        let out = t / norm;
+        let a = 1.0 / (1.0 + sigma * sigma).sqrt();
+        // x0 = x - sigma * eps or alpha * x - sqrt(1-alpha) * v.
+        let (sample, model) = match self.prediction {
+            Prediction::Epsilon => (out, -out * sigma),
+            Prediction::V => (out * a * a, -out * sigma * a),
+        };
+        let sample = (sample + skip * a) as f32;
+        for (v, &m) in x.iter_mut().zip(model_out) {
+            *v = sample * *v + model as f32 * m;
+            if next > 0. {
+                *v += next as f32 * noise();
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -199,8 +261,57 @@ mod tests {
         assert_eq!(Sampler::parse("euler_trailing"), Some(Sampler::EulerTrailing));
         assert_eq!(Sampler::parse("euler_a_trailing"), Some(Sampler::EulerAncestralTrailing));
         assert_eq!(Sampler::parse("ddim"), None);
-        for name in ["euler", "euler_a", "euler_trailing", "euler_a_trailing"] {
+        for name in ["euler", "euler_a", "euler_trailing", "euler_a_trailing", "lcm"] {
             assert_eq!(Sampler::parse(name).unwrap().name(), name);
         }
+    }
+
+    #[test]
+    fn lcm_matches_diffusers_at_each_noise_level() -> Result<()> {
+        let dir = crate::testdir::TestDir::new("sd-sched-lcm");
+        let cfg = dir.join("scheduler_config.json");
+        std::fs::write(&cfg, r#"{"beta_schedule":"scaled_linear","beta_start":0.00085,"beta_end":0.012}"#)?;
+        let mut s = Schedule::load(&cfg)?;
+        let (times, sigmas, init) = s.plan_for(4, Sampler::Lcm);
+        assert_eq!(times, [999., 759., 499., 259.]);
+        assert_eq!(s.plan_for(1, Sampler::Lcm).0, [999.]);
+        assert_eq!(s.plan_for(50, Sampler::Lcm).0.last(), Some(&19.));
+        // diffusers 0.43.0 LCMScheduler with the same predictions and
+        // randn_tensor stub as below. Values are in diffusers' x_t units.
+        for (prediction, reference) in [
+            (
+                Prediction::Epsilon,
+                [
+                    [1.08069289, -2.81400561, -1.03141069],
+                    [2.63648486, -2.34798026, -4.81200409],
+                    [4.25407410, 0.03876048, -9.64117050],
+                    [5.06062794, 2.56557775, -13.02769089],
+                ],
+            ),
+            (
+                Prediction::V,
+                [
+                    [0.23401244, 0.29386768, -0.45314646],
+                    [0.38900170, 1.14561319, -1.10238945],
+                    [0.47501758, 2.52009201, -1.95643783],
+                    [0.23961312, 4.08964872, -2.52254057],
+                ],
+            ),
+        ] {
+            s.prediction = prediction;
+            let mut x = [0.3125, -1.75, 0.2].map(|v| v * init as f32);
+            for (i, expected) in reference.into_iter().enumerate() {
+                let k = (i + 1) as f32;
+                let prediction = [0.0625, -0.875, 0.4].map(|v| v * k);
+                let mut noise = [0.25, 0.125, -0.375].into_iter();
+                s.lcm_step(&mut x, &prediction, sigmas[i], sigmas[i + 1], || noise.next().unwrap() * k);
+                assert_eq!(noise.len(), if i == 3 { 3 } else { 0 });
+                for (sample, target) in x.iter().zip(expected) {
+                    let y = *sample * Schedule::scale_input(sigmas[i + 1]);
+                    assert!((y as f64 - target).abs() < 2e-5, "step {i}: {y} vs {target}");
+                }
+            }
+        }
+        Ok(())
     }
 }

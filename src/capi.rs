@@ -2237,22 +2237,24 @@ fn sd_run(
             Some(crate::sd::EditKind::Img2Img) => crate::sd::DEFAULT_STRENGTH,
             _ => 1.0,
         });
+        let sampler = match o.sampler.as_deref() {
+            None => pipe.default_sampler(),
+            Some(name) => match crate::sd::sched::Sampler::parse(name) {
+                Some(s) => s,
+                None => bail!("unknown sampler {name:?} ({})", crate::sd::sched::Sampler::NAMES),
+            },
+        };
+        let (steps, guidance) = pipe.sampling_defaults(sampler, kind, strength);
         let p = crate::sd::Params {
             prompt: prompt.to_string(),
             negative: o.negative.clone(),
-            steps: o.steps.unwrap_or(crate::sd::default_steps(pipe.turbo, kind, strength)),
-            guidance: o.guidance.unwrap_or(pipe.default_guidance()),
+            steps: o.steps.unwrap_or(steps),
+            guidance: o.guidance.unwrap_or(guidance),
             seed: o.seed.unwrap_or(42),
             // 0 x 0: an edit picks the size from the image.
             width: o.width.unwrap_or(if edit.is_some() { 0 } else { side }),
             height: o.height.unwrap_or(if edit.is_some() { 0 } else { side }),
-            sampler: match o.sampler.as_deref() {
-                None => pipe.default_sampler(),
-                Some(name) => match crate::sd::sched::Sampler::parse(name) {
-                    Some(s) => s,
-                    None => bail!("unknown sampler {name:?} ({})", crate::sd::sched::Sampler::NAMES),
-                },
-            },
+            sampler,
             prompt_syntax: match o.prompt_syntax.as_deref() {
                 None => crate::sd::compel::PromptSyntax::Plain,
                 Some(name) => crate::sd::compel::PromptSyntax::parse(name)

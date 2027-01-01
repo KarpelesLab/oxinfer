@@ -351,10 +351,19 @@ holds one safetensors file), fetched into the cache like models; or download it 
 curl -L -o lcm-lora.safetensors \
     https://huggingface.co/latent-consistency/lcm-lora-sdv1-5/resolve/main/pytorch_lora_weights.safetensors
 ./target/release/oxinfer --model models/sd-v1-5 --lora lcm-lora.safetensors \
-    --steps 4 --guidance 1 -p "a red fox in the snow" -o fox.png  # Euler ancestral (default)
+    --sampler lcm -p "a red fox in the snow" -o fox.png
 ./target/release/oxinfer --model models/sd-v1-5 --lora KoRo8888/ufotable_artstyle_locon_v1:0.8 \
     -p "a girl standing in a forest, anime screencap" -o forest.png
 ```
+
+Choose `--sampler lcm` for the latent consistency schedule. The CLI, C API
+and server default to four steps and guidance 1 with this sampler. The
+library exposes `Sampler::Lcm` and `Pipeline::sampling_defaults`.
+With a 1,000-step training schedule and the standard 50-step distillation
+grid, four evaluations run at 999, 759, 499 and 259. Each prediction
+receives fresh noise except the last. Generation rejects more steps than
+the distillation grid supports. Select the sampler explicitly for an LCM
+adapter. Other models retain their existing defaults.
 
 Against diffusers' `load_lora_weights` + `fuse_lora` (`tools/ref_sd.py --lora`, bf16 weights on
 both sides), on SD 1.5: LCM-LoRA (kohya keys, 278 UNet modules including convolutions), 4 Euler
