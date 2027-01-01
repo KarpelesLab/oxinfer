@@ -4541,11 +4541,7 @@ pub fn weighted_values<T: KvElem>(w: &[f32], values: &[T], stride: usize, hd: us
     for r in 0..rows {
         let o = &mut out[r * hd + done..(r + 1) * hd];
         o.fill(0.0);
-        for (j, &x) in w[r * n..(r + 1) * n].iter().enumerate() {
-            for (c, a) in o.iter_mut().enumerate() {
-                *a += x * values[j * stride + done + c].f32();
-            }
-        }
+        weighted_tail(&w[r * n..(r + 1) * n], &values[done..], stride, o);
     }
 }
 
@@ -4571,12 +4567,38 @@ pub fn weighted_values_add<T: KvElem>(w: &[f32], ws: usize, n: usize, values: &[
         // SAFETY: the lengths were checked above.
         done = unsafe { simd::weighted_values_neon(w.as_ptr(), ws, rows, n, values.as_ptr(), stride, hd, out.as_mut_ptr(), true) };
     }
+    if done == hd {
+        return;
+    }
     for r in 0..rows {
         let o = &mut out[r * hd + done..(r + 1) * hd];
-        for (j, &x) in w[r * ws..r * ws + n].iter().enumerate() {
-            for (c, a) in o.iter_mut().enumerate() {
-                *a += x * values[j * stride + done + c].f32();
-            }
+        weighted_tail(&w[r * ws..r * ws + n], &values[done..], stride, o);
+    }
+}
+
+/// One output row's remaining columns (all columns without a SIMD kernel). Walk four
+/// values together to load and store the accumulator once per four keys, preserving
+/// the multiply and add order of the original per-key loop.
+fn weighted_tail<T: KvElem>(w: &[f32], values: &[T], stride: usize, out: &mut [f32]) {
+    let width = out.len();
+    let (groups, tail) = w.as_chunks::<4>();
+    for (j, &[a, b, c, d]) in groups.iter().enumerate() {
+        let v = &values[4 * j * stride..];
+        let x = &v[..width];
+        let y = &v[stride..][..width];
+        let z = &v[2 * stride..][..width];
+        let t = &v[3 * stride..][..width];
+        for i in 0..width {
+            out[i] += a * x[i].f32();
+            out[i] += b * y[i].f32();
+            out[i] += c * z[i].f32();
+            out[i] += d * t[i].f32();
+        }
+    }
+    for (i, &x) in tail.iter().enumerate() {
+        let v = &values[(4 * groups.len() + i) * stride..][..width];
+        for (a, &y) in out.iter_mut().zip(v) {
+            *a += x * y.f32();
         }
     }
 }
@@ -5857,7 +5879,7 @@ mod tests {
     #[test]
     fn attention_kernels_match_dot_and_axpy_bitwise() {
         let mut seed = 31u64;
-        for hd in [1usize, 7, 8, 16, 24, 48, 64, 96, 100, 128, 192, 200, 256] {
+        for hd in [1usize, 7, 8, 16, 24, 48, 64, 96, 100, 127, 128, 129, 192, 200, 256] {
             for n in [0usize, 1, 3, 4, 5, 8, 13, 16, 21, 32] {
                 let stride = 3 * hd + 5;
                 let keys: Vec<f32> = (0..n.max(1) * stride).map(|_| lcg(&mut seed)).collect();
@@ -5903,19 +5925,27 @@ mod tests {
                     for (i, (a, b)) in got.iter().zip(&want_half).enumerate() {
                         assert_eq!(a.to_bits(), b.to_bits(), "half values hd {hd} n {n} rows {rows} at {i}");
                     }
-                    // The keys in chunks of 3 into zeroed rows, the weights' rows spaced apart.
+                    // Chunks of 7 exercise a full group of 4 keys and up to 3 more in scalar tails.
+                    // Space the weights' rows apart and accumulate into zeroed rows.
                     let ws = n + 2;
                     let mut wide = vec![f32::NAN; rows * ws];
                     for r in 0..rows {
                         wide[r * ws..r * ws + n].copy_from_slice(&w[r * n..(r + 1) * n]);
                     }
-                    let mut got = vec![0f32; rows * hd];
-                    for j0 in (0..n).step_by(3) {
-                        let m = (n - j0).min(3);
-                        weighted_values_add(&wide[j0..], ws, m, &keys[j0 * stride..], stride, hd, &mut got);
-                    }
-                    for (i, (a, b)) in got.iter().zip(&want).enumerate() {
-                        assert_eq!(a.to_bits(), b.to_bits(), "chunked values hd {hd} n {n} rows {rows} at {i}");
+                    for chunk in [3, 7] {
+                        let mut got = vec![0f32; rows * hd];
+                        let mut got_half = vec![0f32; rows * hd];
+                        for j0 in (0..n).step_by(chunk) {
+                            let m = (n - j0).min(chunk);
+                            weighted_values_add(&wide[j0..], ws, m, &keys[j0 * stride..], stride, hd, &mut got);
+                            weighted_values_add(&wide[j0..], ws, m, &half[j0 * stride..], stride, hd, &mut got_half);
+                        }
+                        for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+                            assert_eq!(a.to_bits(), b.to_bits(), "chunked values hd {hd} n {n} rows {rows} at {i}");
+                        }
+                        for (i, (a, b)) in got_half.iter().zip(&want_half).enumerate() {
+                            assert_eq!(a.to_bits(), b.to_bits(), "chunked half values hd {hd} n {n} rows {rows} at {i}");
+                        }
                     }
                 }
             }
