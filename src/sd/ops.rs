@@ -1,7 +1,7 @@
 //! Building blocks for the diffusion models. Activations are channels-last (`[pixels, channels]`,
-//! pixel = `y * width + x`), so a convolution unfolds into the shared matmul (`model::linear`),
-//! which brings the SIMD kernels, quantization and the GPU backends along. Weights come from
-//! fp16 / bf16 / f32 safetensors and are held as bf16; biases and norms stay f32.
+//! pixel = `y * width + x`). CPU convolutions read row panels directly or unfold bounded chunks
+//! for the shared matrix multiplication kernels. Weights come from fp16 / bf16 / f32
+//! safetensors and normally use bf16 storage. Biases and normalization parameters stay f32.
 
 use crate::kernels::{QMat, for_chunks};
 use crate::model::{Lin, linear};

@@ -18,10 +18,10 @@ With `--init-image FILE` the same models edit an image instead (image-to-image, 
 Turbo models (recognised by name) default to 1 step without guidance, others to 25 Euler-ancestral
 steps at guidance 7.5. The CLIP tokenizer and text encoder, the UNet (ResNets, spatial transformers
 with GEGLU, skip connections), the VAE decoder and the Euler samplers are implemented here.
-Activations are channels-last, so every convolution unfolds into the same matmul the language models
-use: the SIMD kernels apply on every CPU, and GPU backends run convolutions directly as an implicit
-GEMM (`Backend::conv2d`: the kernel gathers each pixel's neighbourhood itself; Metal and CUDA
-measured, WebGPU in the browser). Weights are converted from fp16 to bf16 at load.
+Activations are channels-last. Large convolutions can read pixels directly on
+the CPU and GPU. Other CPU convolutions unfold neighborhoods into bounded
+chunks for the same matrix multiplication kernels as the language models.
+The loader accepts fp16, bf16 and fp32 weights and normally stores them in bf16.
 
 `tools/ref_sd.py` runs diffusers on the same noise and compares every stage (`OXINFER_SD_DUMP=dir`).
 With the weights rounded to bf16 on both sides the outputs agree to about 1e-6 (79 dB PSNR on
@@ -37,6 +37,36 @@ reference is the bf16 weight storage (47 dB).
 | Metal, whole passes (default) | 0.07 s | 0.05 s (batch of 2: 0.10 s) | 0.10 s | 0.3 s | 2.8 s |
 | Metal, + CLIP as one device pass (default) | 0.01 s | | | | |
 | Browser (Chrome, WebGPU, one CPU thread) | 0.2 s | 1.1 s | 1.9 s | 3.2 s | |
+
+**SD-Turbo on CPU.** Large 3×3 convolutions on AVX2 with FMA, AVX-512 and
+NEON keep a few input rows per worker. They can also read the original
+pixels during 2× nearest-neighbor upsampling. A 512×512 frame with 256
+channels would otherwise require a separate 256 MiB buffer. Large 1×1
+projections with small weight matrices can read the input directly too.
+CLIP and the UNet share the input preparation for attention projections.
+
+These measurements used the float32 SD-Turbo checkpoint, the `ci` build
+profile, and `--no-default-features`. Times exclude model loading. The VAE
+rows compare the original unfold path with direct convolution and the
+updated group normalization. They give medians of three runs on a fixed
+latent (`sd::ops::Rng` seeded with 2027, normal samples scaled by 0.5).
+The encoder takes the decoder's RGB output. The Threadripper was shared
+with other jobs.
+
+| CPU | Workers | 256×256 operation | Before | After |
+|---|---:|---|---:|---:|
+| Threadripper 9970X | 16 | VAE decode | 1,997 ms | 426 ms |
+| Threadripper 9970X | 16 | VAE encode | 996 ms | 227 ms |
+| M3 Ultra | 8 | VAE decode | 1,153 ms | 781 ms |
+| M3 Ultra | 8 | VAE encode | 540 ms | 354 ms |
+
+On the M3 Ultra, a further change to read upsampled pixels on demand
+and reuse frames for normalization reduced peak resident memory from
+1.77 to 1.54 GB in a 512×512 decode followed by an encode. In a separate
+comparison, grouping projections and processing activations and layer
+normalization in parallel reduced median CLIP time from 106 to 71 ms
+over 15 different prompts of 77 tokens including padding. The float32
+output hashes matched before and after each change on the same machine.
 
 **Whole passes on Metal.** On a GPU with matrix units (M5, A19), the CLIP text encoders, every
 UNet pass and the VAE decode run as one device plan (`src/gpu_unet.rs`, `src/metal_unet.rs`): the model describes the

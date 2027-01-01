@@ -5,8 +5,8 @@
 //! inpainting UNets, or mask blending with a text-to-image one) and InstructPix2Pix instruction
 //! edits ([`Pipeline::generate_from`]).
 //!
-//! The UNet's convolutions run through the same matmul as the language models, so they use the
-//! SIMD kernels on every CPU and the GPU backends (Metal, CUDA, WebGPU) when one is active.
+//! Convolutions use direct CPU tiles, the shared matrix multiplication kernels or an
+//! accelerator backend (Metal, CUDA, WebGPU) according to the device and layer shape.
 
 pub mod adapters;
 pub mod clip;
