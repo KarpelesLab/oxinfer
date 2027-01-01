@@ -40,8 +40,10 @@ GGUF (`Q4` for unsloth UD-Q4_K_M and `IQ` for ISTA-DASLab GSQ-RCO
 IQ2_S), AtomicChat's `MiniCPM-o-5_5-Uncensored-Q4_K_M.gguf` (`AT`) and
 the [Muse Glimmer 1.5 30B](muse-glimmer.md) NVFP4 release directory
 (`GLIM`). In a temporary checkout of each revision, build a copy of
-the example with 64 repetitions of the tokenized corpus. Each
-session starts at its own offset in that corpus.
+the example with 64 repetitions of the tokenized corpus. Offsets in the repeated
+corpus can map back to the same original token. In particular, every session
+starts with the same prompt at 8, 16 and 32 sessions in this historical
+Qwen comparison. The first decode inputs differ by session.
 
 ```sh
 sed 's/get_ids().to_vec()/get_ids().repeat(64)/' examples/rows_bench.rs > examples/metal_rows.rs
@@ -63,3 +65,14 @@ separately from timing. Every checked session matched its own one-token
 Metal logits, including 18, 24, 25 and 33 sessions. These comparisons
 are backend-specific. CPU activation quantization and bulk prefill can
 change greedy choices between CPU and Metal.
+
+For new runs, use `rows_bench` directly.
+It spaces the prompt starts across the original corpus and wraps at the
+end when a prompt crosses the boundary. This keeps the inputs varied
+even when the total prompt length exceeds the corpus.
+
+```sh
+cargo build --locked --profile ci --all-features --example rows_bench
+export OXINFER_BATCH_FAST=0 OXINFER_ROWS_CTX=37 OXINFER_ROWS_CORPUS=tools/bench/corpus.txt
+sh tools/bench/with-lock.sh target/ci/examples/rows_bench "$Q4" 38 8,9,12,16,24,32
+```

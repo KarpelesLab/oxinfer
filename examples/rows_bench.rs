@@ -18,7 +18,7 @@
 //! `OXINFER_ROWS_EXPERT_MB=N`: set the streamed expert budget, or the
 //! host cold-expert cache of a split LookAtMyQuant pack, in MiB.
 //! `OXINFER_ROWS_CORPUS=FILE`: tokenize a UTF-8 file and take prompts
-//! from evenly spaced offsets instead of using synthetic token IDs.
+//! from evenly spaced offsets. Prompts wrap at the end of the corpus.
 //! `OXINFER_ROWS_CTX=N`: sessions of N tokens instead of 137. `OXINFER_ROWS_KV=f16`: half KV
 //! caches (`kv_cache=f16`), which Qwen-family models keep on the CPU only: with
 //! `OXINFER_ROWS_CPU=1` (on a device the run stops with a line that says so).
@@ -27,6 +27,22 @@ use oxinfer::platform::DevicePref;
 use oxinfer::safetensors::ModelFiles;
 use std::path::Path;
 use std::time::Instant;
+
+/// Keep offsets in the original corpus. Repeating the corpus before
+/// spacing the prompts can give every session the same starting token.
+fn corpus_prompt(ids: &[u32], slot: usize, width: usize, ctx: usize) -> Vec<u32> {
+    let offset = slot * ids.len() / width;
+    ids[offset..].iter().chain(ids.iter().cycle()).take(ctx).copied().collect()
+}
+
+#[test]
+fn prompts_start_at_distinct_offsets_and_wrap() {
+    let ids = [0, 1, 2, 3, 4, 5, 6, 7];
+    assert_eq!(corpus_prompt(&ids, 0, 4, 3), [0, 1, 2]);
+    assert_eq!(corpus_prompt(&ids, 2, 4, 3), [4, 5, 6]);
+    assert_eq!(corpus_prompt(&ids, 3, 4, 3), [6, 7, 0]);
+    assert_eq!(corpus_prompt(&ids[..2], 1, 2, 6), [1, 0, 1, 0, 1, 0]);
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -105,7 +121,10 @@ fn main() {
     let corpus = std::env::var_os("OXINFER_ROWS_CORPUS").map(|file| {
         let text = std::fs::read_to_string(file).expect("read prompt corpus");
         let tok = oxinfer::engine::load_tokenizer(path).expect("load tokenizer");
-        tok.encode(text.as_str(), false).expect("tokenize prompt corpus").get_ids().to_vec()
+        let tokens = tok.encode(text.as_str(), false).expect("tokenize prompt corpus");
+        let ids = tokens.get_ids();
+        assert!(!ids.is_empty(), "the prompt corpus has no tokens");
+        ids.to_vec()
     });
     assert!(
         ctx > 0 && steps > 0 && !counts.contains(&0),
@@ -116,9 +135,8 @@ fn main() {
             .map(|i| {
                 let mut s = model.new_session();
                 if let Some(ids) = &corpus {
-                    let offset = i * ids.len() / b;
-                    let prompt = ids.get(offset..offset + ctx as usize).expect("corpus too short for the prompts");
-                    model.forward(&mut s, prompt);
+                    let prompt = corpus_prompt(ids, i, b, ctx as usize);
+                    model.forward(&mut s, &prompt);
                 } else {
                     let p: Vec<u32> = (0..ctx).map(|j| (j * 97 + 13 * i as u32 + 5) % 30000).collect();
                     model.forward(&mut s, &p);
