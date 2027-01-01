@@ -83,6 +83,7 @@ struct Funcs {
     dec_cross: F,
     dec_qk: F,
     dec_attn: F,
+    dec_gate: Option<F>,
 }
 
 /// The session's device buffers.
@@ -219,6 +220,11 @@ impl CudaCohere {
             dec_cross: get("co_dec_cross")?,
             dec_qk: get("co_dec_qk")?,
             dec_attn: get("co_dec_attn")?,
+            dec_gate: if be.integrated && be.sm == (12, 1) {
+                get("co_dec_gate")
+            } else {
+                None
+            },
         };
         Some(Self {
             be,

@@ -315,6 +315,58 @@ extern "C" __global__ void __launch_bounds__(256) co_conv(const float* a, const 
 }
 
 // ---- Autoregressive decoder (cuda_cohere_dec.rs). One row per live recording.
+#if __CUDA_ARCH__ == 1210
+// In the BF16 decoder each warp handles a gate row and its corresponding
+// up row. Load adjacent 16-byte vectors, then transpose through shared
+// memory so each lane still sums 32 consecutive inputs, just like mvp_30.
+__device__ __forceinline__ float co_dot4(u32 a, u32 b, float4 x) {
+    return __uint_as_float(a << 16) * x.x + __uint_as_float(a & 0xffff0000u) * x.y +
+           __uint_as_float(b << 16) * x.z + __uint_as_float(b & 0xffff0000u) * x.w;
+}
+
+extern "C" __global__ void __launch_bounds__(128) co_dec_gate(
+    const uint4* gate, const uint4* up, const float4* x, float* y, u32 width, u32 nt) {
+    __shared__ uint4 weights[4][2][4][32];
+    __shared__ float4 input[8][8][32];
+    const u32 tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const u32 row = blockIdx.x * 4 + warp;
+    // XOR the low row bits with the vector index so the transpose
+    // writes to separate banks without padding the 48 KiB tile.
+#pragma unroll
+    for (u32 i = 0; i < 4; i++) {
+        const u32 p = 32 * i + lane, j = p & 3, r = (p >> 2) ^ (j << 1);
+        weights[warp][0][j][r] = gate[row * 128 + p];
+        weights[warp][1][j][r] = up[row * 128 + p];
+    }
+    for (u32 i = tid; i < 256 * nt; i += 128) input[i >> 8][i & 7][((i >> 3) & 31) ^ (i & 7)] = x[i];
+    __syncthreads();
+    float gs[8] = {}, us[8] = {};
+#pragma unroll
+    for (u32 i = 0; i < 4; i++) {
+        const uint4 g = weights[warp][0][i][lane ^ (i << 1)], u = weights[warp][1][i][lane ^ (i << 1)];
+#pragma unroll
+        for (u32 t = 0; t < 8; t++) {
+            if (t >= nt) break;
+            float4 a = input[t][i * 2][lane ^ (i * 2)], b = input[t][i * 2 + 1][lane ^ (i * 2 + 1)];
+            gs[t] += co_dot4(g.x, g.y, a);
+            gs[t] += co_dot4(g.z, g.w, b);
+            us[t] += co_dot4(u.x, u.y, a);
+            us[t] += co_dot4(u.z, u.w, b);
+        }
+    }
+#pragma unroll
+    for (u32 t = 0; t < 8; t++) {
+        if (t >= nt) break;
+        float g = gs[t], u = us[t];
+        for (int d = 16; d; d >>= 1) {
+            g += __shfl_xor_sync(0xffffffffu, g, d);
+            u += __shfl_xor_sync(0xffffffffu, u, d);
+        }
+        if (lane == 0) y[t * width + row] = co_silu(g) * u;
+    }
+}
+#endif
+
 // Decode cross-cache projections. Both the bridge and its result were
 // scaled into half precision. Undo their two scales in place and normalize
 // keys independently in each head.

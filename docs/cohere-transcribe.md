@@ -355,6 +355,28 @@ For the same 321 s clip, the BF16 decoder including setup took about 460 ms for 
 down from 697 ms. The three token sequences and all 56 reference transcripts and word times
 still matched. Sessions without this operation can use the original projection path.
 
+### BF16 decoder projections on GB10
+
+The 1,024-to-3,072 gate and up matrices now share a CUDA kernel
+that reads adjacent 16-byte vectors and transposes them through
+shared memory. This lets each warp keep the original reduction
+order for one to eight recordings. Larger groups use two sweeps.
+Quantized decoders keep their existing kernels.
+
+Warm medians in ABBA order, with eight samples for the short
+recording and six for each longer recording, include graph replay.
+Both columns compare the earlier and new BF16 paths on a DGX Spark.
+
+| Audio | Decoder | Whole request |
+|---:|---:|---:|
+| 24 s | 165 → 128 ms | 250 → 213 ms |
+| 150 s | 270 → 217 ms | 741 → 687 ms |
+| 321 s | 466 → 372 ms | 1,482 → 1,390 ms |
+
+The BF16 output matched all 56 reference transcripts and all 1,883
+word times. The CUDA test also compared the gate outputs bit for bit
+with the general kernel for group sizes one through 16.
+
 ### Subsampling on CUDA
 
 CUDA now accepts the valid mel frames directly for this model's three stages of stride-two

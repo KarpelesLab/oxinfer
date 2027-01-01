@@ -12,6 +12,7 @@ use std::ffi::c_void;
 struct Mat {
     w: Wg,
     up: Option<Wg>,
+    bf16_pair: bool,
     single: F,
     sweep: F,
     block: u32,
@@ -28,6 +29,8 @@ impl Mat {
             }
             weight_kernels(be, &a.w, a.dev, no, ni)
         };
+        let bf16 = |m: &Lin| matches!(m.w, crate::gpu::WeightRef::Bf16(_));
+        let bf16_pair = bf16(l) && up.is_some_and(bf16);
         let (k, w) = get(l)?;
         let (single, sweep, block, up) = if let Some(u) = up {
             let (ku, wu) = get(u)?;
@@ -44,6 +47,7 @@ impl Mat {
         Some(Self {
             w,
             up,
+            bf16_pair,
             single,
             sweep: if k.mvft_on { sweep } else { std::ptr::null_mut() },
             block,
@@ -70,6 +74,20 @@ impl Mat {
                 (None, None) => true,
                 _ => false,
             }
+    }
+
+    // Four output rows per block, each a complete reduction over the
+    // released decoder's 1024 inputs. The shared tile holds eight tokens.
+    fn shared_gate(&self, be: &CudaBackend, kernel: Option<F>, rows: usize, x: u64, y: u64) -> Option<bool> {
+        let (f, g, u) = (kernel?, self.w.q, self.up?.q);
+        if !self.bf16_pair || self.sweep.is_null() || self.ni != 1024 || self.no != 3072 || (x | g | u) & 15 != 0 {
+            return None;
+        }
+        Some((0..rows).step_by(8).all(|i| {
+            let (a, b) = (x + 4 * i as u64 * self.ni as u64, y + 4 * i as u64 * self.no as u64);
+            let n = (rows - i).min(8) as u32;
+            be.launch(f, (self.no / 4, 1), 128, &mut args![g, u, a, b, self.no, n])
+        }))
     }
 
     // The language models' f32 matvecs. A sweep shares the weights between
@@ -100,6 +118,58 @@ impl Mat {
             }
         }
         true
+    }
+}
+
+#[test]
+fn gb10_speech_gate_matches_single_and_batched_matvecs() {
+    use crate::gpu::{Backend, WeightRef};
+    let Some(be) = crate::cuda::tests::backend() else { return };
+    if be.sm != (12, 1) || !be.integrated || !crate::cuda::mvft_kind(crate::ggml::GgmlType::BF16, true) {
+        return;
+    }
+    let module = be
+        .cached_module(include_str!("cuda_cohere.cu"), "cohere-{sm}", "cohere.cu")
+        .unwrap();
+    let kernel = be.module_kernel(module, "co_dec_gate").unwrap();
+    let (ni, no) = (1024usize, 3072usize);
+    let value = |i: usize| ((i * 97 + i / 19) % 127) as f32 * 0.0027 - 0.17;
+    let weight = |offset| (0..ni * no).map(|i| (value(i + offset).to_bits() >> 16) as u16).collect::<Vec<_>>();
+    let (g, u) = (weight(13), weight(89));
+    let (gw, uw) = (WeightRef::Bf16(&g), WeightRef::Bf16(&u));
+    let (gd, ud) = (be.upload(&gw, no, ni).unwrap(), be.upload(&uw, no, ni).unwrap());
+    let gate = Lin {
+        w: gw,
+        dev: &gd,
+        n_out: no,
+        n_in: ni,
+        bias: None,
+    };
+    let up = Lin {
+        w: uw,
+        dev: &ud,
+        n_out: no,
+        n_in: ni,
+        bias: None,
+    };
+    let pair = Mat::new(&be, &gate, Some(&up), ni, no).unwrap();
+    let input: Vec<_> = (0..16 * ni).map(|i| value(31 * i)).collect();
+    let init = vec![-3.25f32; 16 * no];
+    let x = be.upload_bytes(input.as_ptr().cast(), input.len() * 4).unwrap();
+    let y = be.upload_bytes(init.as_ptr().cast(), init.len() * 4).unwrap();
+    for rows in 1..=16 {
+        let mut want = init.clone();
+        let mut got = init.clone();
+        assert!(be.htod(y, &init));
+        assert!(pair.run(&be, rows, x, y, false));
+        assert!(be.dtoh(&mut want, y));
+        assert!(be.htod(y, &init));
+        assert_eq!(pair.shared_gate(&be, Some(kernel), rows, x, y), Some(true));
+        assert!(be.dtoh(&mut got, y));
+        assert!(got.iter().zip(want).all(|(a, b)| a.to_bits() == b.to_bits()), "{rows} rows");
+    }
+    for p in [x, y] {
+        crate::cuda::mem_free(&be.cu, p);
     }
 }
 
@@ -470,7 +540,9 @@ impl Group {
                 && attend(ck, cv, nh, 1u32)
                 && l.co.run(be, rows, att, x, true)
                 && norm(f)
-                && l.gate_up.run(be, rows, h, g, false)
+                && l.gate_up
+                    .shared_gate(be, s.f.dec_gate, rows, h, g)
+                    .unwrap_or_else(|| l.gate_up.run(be, rows, h, g, false))
                 && l.down.run(be, rows, g, x, true))
             {
                 return false;
