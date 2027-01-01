@@ -596,18 +596,36 @@ pub const CATALOG: &[Model] = &[
     Model::new("Qwen/Qwen3.5-9B", Kind::Chat, 9.0, 19.3, QWEN_VL).speed(15.87, 32),
     Model::new(crate::ajax::BASE, Kind::Chat, 9.0, 19.67, QWEN_VL)
         .family("Qwen3.5-9B")
-        .speed(16.22,32)
+        .speed(16.22, 32)
         .note("Ajax-9B by PewDiePie. Automatically loads the bundled rank-32 agent adapter. Trained for Odysseus tools. No external tool router."),
     Model::new("pewdsiepie/Ajax-9B-GGUF:Q4_K_M", Kind::Chat, 9.0, 7.04, QWEN_VL)
         .family("Qwen3.5-9B")
         .fixed(Format::GgufQ4K, "GGUF Q4_K_M")
-        .speed(5.39,32)
+        .speed(5.39, 32)
         .note("Ajax-9B by PewDiePie. Includes the required F32 adapter and optional vision projector. Trained for Odysseus tools."),
     Model::new("pewdsiepie/Ajax-9B-GGUF:Q8_0", Kind::Chat, 9.0, 11.05, QWEN_VL)
         .family("Qwen3.5-9B")
         .fixed(Format::GgufQ8, "GGUF Q8_0")
-        .speed(8.78,32)
+        .speed(8.78, 32)
         .note("Ajax-9B by PewDiePie. Includes the required F32 adapter and optional vision projector. Trained for Odysseus tools."),
+    Model::new(crate::ajax::MLX4, Kind::Chat, 9.0, 8.40, QWEN_VL)
+        .family("Qwen3.5-9B")
+        .fixed(Format::Q4, "MLX 4-bit")
+        .memory(10.60)
+        .speed(8.55, 32)
+        .note("Ajax-9B by PewDiePie. Mixed 4/8-bit MLX with the bundled Odysseus agent adapter. The 8-bit projections expand to BF16."),
+    Model::new(crate::ajax::MLX8, Kind::Chat, 9.0, 11.28, QWEN_VL)
+        .family("Qwen3.5-9B")
+        .fixed(Format::Q8, "MLX 8-bit")
+        .memory(19.67)
+        .speed(16.22, 32)
+        .note("Ajax-9B by PewDiePie. MLX with the bundled Odysseus agent adapter. The 8-bit projections expand to BF16."),
+    Model::new(crate::ajax::GPTQ, Kind::Chat, 9.0, 12.26, QWEN_VL)
+        .family("Qwen3.5-9B")
+        .fixed(Format::Q4, "GPTQ Int4")
+        .memory(12.50)
+        .speed(9.05, 32)
+        .note("Ajax-9B by PewDiePie. The author's recommended NVIDIA release. Mixed GPTQ Int4 and BF16 with the bundled Odysseus agent adapter."),
     Model::new("HauhauCS/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive:Q4_K_M", Kind::Chat, 9.0, 6.55, QWEN_VL)
         .family("Qwen3.5-9B")
         .fixed(Format::GgufQ4K, "GGUF Q4_K_M")
@@ -4171,6 +4189,9 @@ mod tests {
         let qwen9 = get("Qwen/Qwen3.5-9B");
         for (repo, variants) in [
             (crate::ajax::BASE, 3),
+            (crate::ajax::MLX4, 1),
+            (crate::ajax::MLX8, 1),
+            (crate::ajax::GPTQ, 1),
             ("pewdsiepie/Ajax-9B-GGUF:Q4_K_M", 1),
             ("pewdsiepie/Ajax-9B-GGUF:Q8_0", 1),
         ] {
