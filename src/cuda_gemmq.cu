@@ -542,6 +542,15 @@ __device__ __forceinline__ void gq_finish(const W& w, const W& w2, const GemmQ& 
 // ---- `gemmq*_K` with a step at a time: steps [kb0, kb1) of the tile at rows m0 and outputs n0.
 // Two stages of shared memory: the next step's activations come in by cp.async and its weight
 // bytes are loaded into registers before the current step's MMAs, and unpacked after them.
+// On GB10 a pair of consecutive Q4_K or Q5_K steps shares a load.
+template <int K>
+__device__ __forceinline__ constexpr bool gq_packed_pair() {
+#if __CUDA_ARCH__ == 1210
+    return K == K_Q4_K || K == K_Q5_K;
+#else
+    return false;
+#endif
+}
 template <int K, int BM, int BN, int NTH, int WNW, bool PAIR>
 __device__ __forceinline__ void gemmq_seg(const W& w, const W& w2, const GemmQ& p, u32 m0, u32 n0, u32 kb0, u32 kb1, float* fix, u64 kend) {
     constexpr int WMW = NTH / 32 / WNW, RPW = BM / WMW;
@@ -638,7 +647,10 @@ __device__ __forceinline__ void gemmq_seg(const W& w, const W& w2, const GemmQ& 
         u32 st = b & 1;
         bool more = b + 1 < kb1;
         if (more) {
-            raw_b(b + 1);
+            // In Q4_K and Q5_K, two 32-column steps read the exact
+            // same bytes. The first step of each segment always loads
+            // its bytes above, even if Stream-K splits a pair.
+            if (!gq_packed_pair<K>() || st) raw_b(b + 1);
             load_a(b + 1, st ^ 1);
         }
         gq_step<K, MT, NT>(acc, Aq + st * BM * QLD, Ax + st * BM, Bq + st * BN * QLD, Bx + st * BN, QLD, wm, wn, lane);
@@ -843,9 +855,11 @@ GEMMQX4(14)
 
 // The tiles (`GEMMQ_TILES` in `cuda.rs`): rows x weight rows, threads, warps along the weight
 // rows (and steps a group); `gemmqp*_K` their gate / up pairs.
+// For Q4_K and Q5_K the 256-row single-matrix tile avoids register spills
+// with four warps along N. Pairs keep 64 columns per warp for gq_finish.
 #define GEMMQ1(K, SFX, BM, BN, NTH, PER, WNW)                                                                                    \
     extern "C" __global__ void __launch_bounds__(NTH, PER) gemmq##SFX##_##K(W w, GemmQ p, float* fix) {                          \
-        gemmq_body<K, BM, BN, NTH, WNW, false>(w, w, p, fix);                                                                    \
+        gemmq_body<K, BM, BN, NTH, (BM == 256 && gq_packed_pair<K>()) ? 4 : WNW, false>(w, w, p, fix);                           \
     }                                                                                                                             \
     extern "C" __global__ void __launch_bounds__(NTH, PER) gemmqp##SFX##_##K(W w, W w2, GemmQ p, float* fix) {                   \
         gemmq_body<K, BM, BN, NTH, WNW, true>(w, w2, p, fix);                                                                    \

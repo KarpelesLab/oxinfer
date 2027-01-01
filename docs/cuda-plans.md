@@ -977,6 +977,37 @@ For Qwen4, Nsight Systems recorded 1080 grouped launches in the 512- and
 of 1169 ms. The 160-token MiniCPM5 control varied widely. The hidden
 rows, logits and greedy traces above matched on all three models.
 
+## Reusing Q4_K and Q5_K codes during prefill
+
+On GB10, two consecutive 32-column steps of the prompt GEMM can use
+the same packed bytes. Each stream-K segment still loads its first
+step, including segments that start on an odd step. For single matrices
+the 256-row tile now places four warps across its 128 output columns.
+On this Spark the CUDA compiler's stack allocation for the Q4_K and
+Q5_K kernels dropped from 24 bytes per thread to zero. Paired gate and
+up matrices retain the 64 columns per warp needed for rounding.
+
+These are prompt tokens/s on one GB10. Each cell gives the earlier
+and current kernel, averaging two process medians in ABBA order.
+Each process ran five timed repetitions per length with the same
+corpus tokens. Times exclude initial compilation.
+
+| Checkpoint | 160 tokens | 512 tokens | 2,048 tokens |
+|---|---:|---:|---:|
+| Qwen3.8-27B UD-Q4_K_M | 517 → 525 | 796 → 807 | 856 → 870 |
+| Qwen3.8-27B UD-Q3_K_XL | 480 → 489 | 791 → 797 | 854 → 858 |
+| MiniCPM5-15B-A2.5B Q4_K_M | 2,493 → 2,535 | 4,521 → 4,549 | 5,752 → 5,819 |
+| Llama-3.2-1B-Instruct Q4_K_M | 9,942 → 10,483 | 17,061 → 17,092 | 18,791 → 19,133 |
+
+For each checkpoint the 7,102 prompt hidden rows, logits after seven
+chunks and logits for 12 forced steps matched byte for byte. The
+first chunk had 128 tokens, followed by 511, 2,048, 2,048, 319,
+2,047 and one token.
+
+```sh
+target/ci/examples/parity_bench "$MODEL" device=cuda lookup=0 draft=none mtp=0 pp=160,512,2048 tg=0 reps=5
+```
+
 ## Longer prompts with GGUF experts on GB10
 
 With 2,048 hidden channels, a 512-column expert intermediate and at
