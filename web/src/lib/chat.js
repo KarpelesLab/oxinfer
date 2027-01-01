@@ -150,9 +150,10 @@ export class HttpChat {
       for (const a of s.images || []) {
         if (!a.file) media.push(a);
         else {
-          if (!a.file.file_id) hooks.onStage?.(`Uploading ${a.name}…`);
-          const f = a.file.file_id ? a.file : await this.api.files.upload(a.file, this.ctl.signal);
-          media.push({ kind: a.kind, fileId: f.file_id });
+          const files = this.api.files;
+          if (!a.file.file_id) hooks.onStage?.(`${files.wants(a.file) ? 'Uploading' : 'Reading'} ${a.name}…`);
+          const value = await files.dataUrl(a.file, this.ctl.signal);
+          media.push(value.startsWith('file-') ? { kind: a.kind, fileId: value } : { kind: a.kind, url: value });
         }
       }
       turn.push(this.userMessage(text, media, s.detail));

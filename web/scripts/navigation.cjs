@@ -93,6 +93,38 @@ async function smoke(page, url) {
   }
   assert.deepEqual(errors, []);
 
+  // Pasting and dropping use the same media checks as the file picker.
+  // A prepared attachment cannot silently follow a draft to a text model.
+  const input = page.getByLabel('Message', { exact: true });
+  const model = page.getByRole('combobox', { name: 'Chat model' });
+  await page.getByRole('button', { name: 'Explain a concept' }).click();
+  assert.match(await input.inputValue(), /simple example/);
+  assert.equal(await input.evaluate(el => el === document.activeElement), true);
+  await input.fill('');
+  const transfer = (type, name) => input.evaluate((el, [event, filename]) => {
+    const data = new DataTransfer();
+    data.items.add(new File(['test'], filename, { type: 'image/png' }));
+    const opts = { bubbles: true, cancelable: true, dataTransfer: data, clipboardData: data };
+    const e = event === 'paste' ? new ClipboardEvent(event, opts) : new DragEvent(event, opts);
+    return !el.dispatchEvent(e);
+  }, [type, name]);
+  assert.ok(await transfer('paste', 'pasted.png'));
+  const preview = page.locator('.attached img');
+  assert.match(await preview.getAttribute('src'), /^blob:/);
+  await page.getByRole('button', { name: 'Read text', exact: true }).click();
+  assert.match(await input.inputValue(), /visible text/);
+  await model.selectOption('words');
+  await page.getByText(/Remove pasted.png or choose/).waitFor();
+  assert.equal(await page.getByRole('button', { name: 'Send', exact: true }).isEnabled(), false);
+  await page.getByRole('button', { name: 'Remove pasted.png' }).click();
+  assert.ok(await transfer('drop', 'bad.png'));
+  await page.getByText('bad.png is not supported by words.').waitFor();
+  assert.equal(await preview.count(), 0);
+  await model.selectOption('local');
+  await input.fill('');
+  assert.ok(await transfer('drop', 'dropped.png'));
+  await page.getByRole('button', { name: 'Remove dropped.png' }).click();
+
   // The source identifies a model listed under an alias. The detail
   // option belongs to the turn so replaying history keeps its crops.
   await page.locator('input[type=file]').setInputFiles({ name: 'test.png', mimeType: 'image/png', buffer: Buffer.from('test') });
@@ -102,6 +134,7 @@ async function smoke(page, url) {
   assert.equal(chat.model, 'local');
   assert.equal(chat.messages.at(-1).pan_and_scan, true);
   assert.equal(chat.messages.at(-1).content[0].type, 'image_url');
+  assert.equal(chat.messages.at(-1).content[0].image_url.url, 'data:image/png;base64,dGVzdA==');
 
   // A native conversation can continue in the background. Its user-visible
   // transcript, unsent draft and HTTP replay must all survive a page switch.

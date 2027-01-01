@@ -210,6 +210,16 @@ Depth Pro’s focal estimator and the LongCat video base carry a *component*
 badge. The row explains what uses the files. Choose *Set up* to open
 the parent model that runs inference.
 
+### Attaching media in Chat
+
+The selected model determines which files you can use. Drop files on the
+conversation, paste into the message box, or choose **Attach…**. Images
+have a thumbnail. The page reads local attachments for sending only when
+you submit the message. Choose **Attach temporary file** to reuse a server
+file by ID. When you change models, remove incompatible attachments before
+sending the draft. The suggestions on an empty conversation fill in the
+message box so you can edit the prompt before sending.
+
 ### Reading chat replies
 
 Replies stream as text. Completed replies up to 131,072 characters show

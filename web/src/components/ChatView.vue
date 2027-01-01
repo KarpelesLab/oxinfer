@@ -6,7 +6,7 @@ import { mediaUrl, releaseUrl } from '../lib/files.js';
 // chat session (lib/chat.js): the wasm engine of this tab or a model of the native backend. The
 // model section of the side column comes from the parent (slot "model"), and more sections can
 // follow (slot "after").
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onDeactivated, ref, watch } from 'vue';
 import Reply from './Reply.vue';
 import CopyText from './CopyText.vue';
 import { runTool } from '../lib/tools.js';
@@ -76,6 +76,9 @@ const mediaKinds = computed(() => {
   return ['image', 'audio', 'video'].filter(kind => !props.capabilities?.length || props.capabilities.includes(kind + '-input'));
 });
 const accepts = computed(() => mediaKinds.value.map(kind => kind + '/*').join(','));
+const mediaNames = computed(() => new Intl.ListFormat('en', { type: 'disjunction' }).format(
+  mediaKinds.value.map(kind => ({ image: 'an image', audio: 'a recording', video: 'a video' })[kind]),
+));
 const replyLimit = computed(() => context.value ? context.value - 1 : 32768);
 const editedSystem = ref(false);
 const stats = ref(null);
@@ -83,8 +86,34 @@ const generating = ref(false);
 const stage = ref('');
 const error = ref('');
 const transcript = ref(null);
-const attachments = ref([]); // { url, kind, name }
+const attachments = ref([]); // { file, url (preview only), kind, name }
 const fileInput = ref(null);
+const composer = ref(null);
+const dragDepth = ref(0);
+const attachmentError = ref('');
+const canAttach = computed(() => props.native && props.session?.supports?.images && mediaKinds.value.length);
+const mismatch = computed(() => {
+  const invalid = attachments.value.find(a => !mediaKinds.value.includes(a.kind));
+  if (invalid) return `Remove ${invalid.name} or choose a model that takes ${invalid.kind}.`;
+  if (props.audioChat && attachments.value.length > 1) return 'Attach at most one recording to the question.';
+  return '';
+});
+const starters = computed(() => {
+  if (props.audioChat && caption.value) return [];
+  if (!attachments.value.length) return [
+    ['Explain a concept', 'Explain this concept with a simple example: '],
+    ['Polish a draft', 'Rewrite this draft for clarity while keeping my tone:\n\n'],
+    ['Compare options', 'Compare the trade-offs between '],
+  ];
+  const kind = attachments.value[0].kind;
+  if (kind === 'audio') return [['Transcribe', 'Transcribe this recording.'], ['Summarize', 'Summarize the main points in this recording.']];
+  if (kind === 'video') return [['Describe scenes', 'Describe the main events in this video in chronological order.']];
+  return [['Describe', 'Describe what you see.'], ['Read text', 'Extract the visible text and preserve the line breaks.']];
+});
+function startWith(text) {
+  draft.value = text;
+  nextTick(() => composer.value?.focus());
+}
 const detail = ref(false);
 const caption = ref(false);
 const canCrop = computed(() => props.native && /minicpm[-_ ]?o|gemma[-_ ]?3[-_ ]/i.test([props.modelSource, props.modelName].join(' ')));
@@ -107,12 +136,14 @@ watch(
     systemText.value = props.system;
     detail.value = false;
     caption.value = false;
+    attachmentError.value = '';
+    dragDepth.value = 0;
     stats.value = null;
     error.value = '';
   },
 );
 
-const canSend = computed(() => props.ready && !generating.value &&
+const canSend = computed(() => props.ready && !generating.value && !mismatch.value &&
   (props.audioChat && caption.value ? attachments.value.length === 1 : draft.value.trim() || attachments.value.length));
 
 function toolLabel(m) {
@@ -294,15 +325,6 @@ function onKey(e) {
   }
 }
 
-function readUrl(file) {
-  return new Promise((resolve, reject) => {
-    const r = new FileReader();
-    r.onload = () => resolve(r.result);
-    r.onerror = () => reject(r.error);
-    r.readAsDataURL(file);
-  });
-}
-
 function releaseMedia(list) {
   for (const m of list) m.media?.forEach(a => releaseUrl(a.url));
 }
@@ -315,11 +337,16 @@ function releaseMessages() {
 }
 
 function removeAttachment(index) {
+  attachmentError.value = '';
   const [a] = attachments.value.splice(index, 1);
   releaseUrl(a.url);
 }
 
 let disposed = false;
+onDeactivated(() => {
+  dragDepth.value = 0;
+  transcript.value?.querySelectorAll('audio, video').forEach(el => el.pause());
+});
 onBeforeUnmount(() => {
   disposed = true;
   releaseMessages();
@@ -327,26 +354,36 @@ onBeforeUnmount(() => {
   if (generating.value) stop();
 });
 
-function reuse(file) {
-  const kind = file.type.split('/')[0];
-  if (!mediaKinds.value.includes(kind)) {
-    error.value = `${file.name} is not supported by ${props.modelName}.`;
-    return;
-  }
-  attachments.value.push({ file, kind, name: file.name, url: mediaUrl(file) });
-}
-
-async function attach(e) {
-  for (const f of e.target.files || []) {
-    const kind = f.type.startsWith('image/') ? 'image' : f.type.startsWith('audio/') ? 'audio' : f.type.startsWith('video/') ? 'video' : null;
-    if (!mediaKinds.value.includes(kind)) {
-      error.value = `${f.name} is not supported by ${props.modelName}.`;
-      continue;
+// Keep the original file and a cheap preview. Only read or upload bytes on
+// send, using the transport selected then, under that turn's abort signal.
+function attach(files) {
+  attachmentError.value = '';
+  for (const file of files) {
+    const kind = file.type.split('/')[0];
+    if (!canAttach.value || !mediaKinds.value.includes(kind)) {
+      attachmentError.value = `${file.name} is not supported by ${props.modelName || 'this model'}.`;
+    } else if (props.audioChat && attachments.value.length) {
+      attachmentError.value = 'Remove the current recording before adding another.';
+    } else {
+      attachments.value.push({ file, kind, name: file.name, url: mediaUrl(file) });
     }
-    if (props.session?.api?.files?.wants(f)) reuse(f);
-    else attachments.value.push({ url: await readUrl(f), kind, name: f.name });
   }
-  e.target.value = '';
+  composer.value?.focus();
+}
+function drag(e) {
+  if (!props.native || !e.dataTransfer?.types.includes('Files')) return;
+  e.preventDefault();
+  if (e.type === 'dragenter') dragDepth.value++;
+  if (e.type === 'dragleave') dragDepth.value = Math.max(0, dragDepth.value - 1);
+  if (e.type === 'drop') {
+    dragDepth.value = 0;
+    attach(e.dataTransfer.files);
+  }
+}
+function paste(e) {
+  if (!props.native || !e.clipboardData?.files.length) return;
+  e.preventDefault();
+  attach(e.clipboardData.files);
 }
 
 function resetSystem() {
@@ -435,9 +472,19 @@ defineExpose({ newConversation, send, draft, messages, useTools });
       <slot name="after" />
     </SettingsPanel>
 
-    <section class="chat" aria-label="Conversation">
+    <section class="chat" aria-label="Conversation" :class="{ dropping: dragDepth && canAttach }"
+      @dragenter="drag" @dragover="drag" @dragleave="drag" @drop="drag">
       <div ref="transcript" class="transcript" @scroll.passive="followScroll" aria-live="polite">
-        <p v-if="!messages.length" class="empty">
+        <div v-if="!messages.length && ready && native" class="welcome">
+          <h2>{{ modelName }}</h2>
+          <p v-if="audioChat && caption">Attach one recording to generate a caption.</p>
+          <p v-else-if="canAttach">Start with a message. You can also drop or paste {{ mediaNames }} here.</p>
+          <p v-else>Type a message or choose a starting point.</p>
+          <div v-if="!draft && !mismatch && starters.length" class="actions">
+            <button v-for="[label, text] of starters" :key="label" type="button" class="quiet" @click="startWith(text)">{{ label }}</button>
+          </div>
+        </div>
+        <p v-else-if="!messages.length" class="empty">
           {{ ready ? 'Ask it something.' : native ? 'Load a chat model, then ask it something.' : 'Load a model, then ask it something.' }}
         </p>
         <template v-for="(m, i) in messages" :key="i">
@@ -500,6 +547,7 @@ defineExpose({ newConversation, send, draft, messages, useTools });
         <button v-if="!follow && messages.length" type="button" class="jump quiet" @click="jumpToEnd">↓ Latest</button>
         <div v-if="attachments.length" class="attached" aria-label="Attachments">
           <span v-for="(a, i) in attachments" :key="i" class="chip">
+            <img v-if="a.kind === 'image'" :src="a.url" alt="" />
             {{ a.kind }}: {{ a.name }}
             <button type="button" class="link" :aria-label="`Remove ${a.name}`" @click="removeAttachment(i)">×</button>
           </span>
@@ -507,22 +555,25 @@ defineExpose({ newConversation, send, draft, messages, useTools });
             <input v-model="detail" type="checkbox" /> Include detail crops
           </label>
         </div>
+        <p v-if="mismatch || attachmentError" class="error" role="alert">{{ mismatch || attachmentError }}</p>
         <textarea
+          ref="composer"
           v-model="draft"
           rows="2"
           :placeholder="ready || generating ? 'Message' : 'Load a model first'"
           aria-label="Message"
           :disabled="!session"
           @keydown="onKey"
+          @paste="paste"
         ></textarea>
         <div class="actions">
           <button v-if="generating" type="button" class="primary" @click="stop">Stop</button>
           <button v-else type="submit" class="primary" :disabled="!canSend || !!edit">Send</button>
           <button type="button" class="quiet" :disabled="generating || !messages.length" @click="newConversation">New conversation</button>
-          <template v-if="native && session?.supports?.images && mediaKinds.length">
-            <input ref="fileInput" class="sr-only" type="file" :accept="accepts" :multiple="!audioChat" tabindex="-1" aria-hidden="true" @change="attach" />
+          <template v-if="canAttach">
+            <input ref="fileInput" class="sr-only" type="file" :accept="accepts" :multiple="!audioChat" tabindex="-1" aria-hidden="true" @change="attach($event.target.files); $event.target.value = ''" />
             <button type="button" class="quiet" :disabled="!session" :title="'Attach ' + mediaKinds.join(', ')" @click="fileInput.click()">Attach…</button>
-            <FileSource target="chat" :accept="mediaKinds.join(',')" label="Attach temporary file" @pick="reuse" />
+            <FileSource target="chat" :accept="mediaKinds.join(',')" label="Attach temporary file" @pick="attach([$event])" />
           </template>
         </div>
       </form>
@@ -531,6 +582,13 @@ defineExpose({ newConversation, send, draft, messages, useTools });
 </template>
 
 <style scoped>
+.welcome { margin: clamp(.75rem, 10vh, 6rem) 0; color: var(--muted); overflow-wrap: anywhere; }
+.welcome h2 { color: var(--ink); margin: 0; font: 600 1.5rem var(--display); }
+.welcome p { margin: .5rem 0 1rem; }
+.welcome .actions { flex-wrap: wrap; }
+.dropping { outline: 2px dashed var(--verdigris); outline-offset: -4px; }
+.chat .error { overflow-wrap: anywhere; }
+.media audio { max-width: 100%; }
 .turn-header, .metrics { display: flex; flex-wrap: wrap; align-items: baseline; gap: .2rem .8rem; }
 .turn-header { margin-bottom: .35rem; font-size: .82rem; }
 .turn-header .who { margin-right: auto; overflow-wrap: anywhere; }
@@ -569,12 +627,16 @@ defineExpose({ newConversation, send, draft, messages, useTools });
   overflow-wrap: anywhere;
 }
 .attached {
+  max-height: 20vh;
+  overflow-y: auto;
   display: flex;
   flex-wrap: wrap;
   gap: 0.4rem;
   margin-bottom: 0.4rem;
 }
 .chip {
+  max-width: 100%;
+  overflow-wrap: anywhere;
   display: inline-flex;
   gap: 0.4rem;
   align-items: center;
@@ -584,6 +646,7 @@ defineExpose({ newConversation, send, draft, messages, useTools });
   background: var(--paper);
   font-size: 0.85rem;
 }
+.chip img { width: 2rem; height: 2rem; object-fit: cover; border-radius: 50%; }
 .chat .error {
   max-width: 68ch;
 }
