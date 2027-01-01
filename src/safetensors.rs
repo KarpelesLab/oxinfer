@@ -1648,6 +1648,52 @@ impl ModelFiles {
         self.info(name).and_then(|i| i.mlx)
     }
 
+    /// Preserve MLX's affine uint8 codes, grouped with the original BF16
+    /// parameters for the Metal block readers. Unsupported layouts use
+    /// the ordinary BF16 expansion.
+    pub(crate) fn mlx8(&self, name: &str, n_out: usize, n_in: usize) -> Result<Option<crate::ggml::GgufMatrix>> {
+        let Some(info) = self.info(name) else { return Ok(None) };
+        let Some(m) = info.mlx else { return Ok(None) };
+        if m.bits != 8 || m.group != 64 || m.half != [false; 2] {
+            return Ok(None);
+        }
+        if info.shape != [n_out, n_in] {
+            bail!("tensor {name} has shape {:?}, expected [{n_out}, {n_in}]", info.shape);
+        }
+        let base = name.strip_suffix(".weight").unwrap_or(name);
+        let w = self.bytes_cow(name)?;
+        let s = self.bytes_cow(&format!("{base}.scales"))?;
+        let b = self.bytes_cow(&format!("{base}.biases"))?;
+        let groups = w.len() / 64;
+        if !w.len().is_multiple_of(64) || s.len() != groups * 2 || b.len() != s.len() {
+            bail!("tensor {name} has inconsistent MLX8 group lengths");
+        }
+        self.note_use(name, true, false);
+        self.touch(name);
+        let mut packed = PageVec::<u8>::zeroed(groups.checked_mul(68).context("MLX8 size overflow")?);
+        let ptr = packed.as_mut_ptr() as usize;
+        const GROUPS: usize = 4096;
+        pool::run(groups.div_ceil(GROUPS), &|job| {
+            let first = job * GROUPS;
+            let n = GROUPS.min(groups - first);
+            // SAFETY: each job fills disjoint complete groups in the checked
+            // allocation above. All jobs finish before the buffer moves.
+            let dst = unsafe { std::slice::from_raw_parts_mut((ptr as *mut u8).add(first * 68), n * 68) };
+            for (i, block) in dst.as_chunks_mut::<68>().0.iter_mut().enumerate() {
+                let g = first + i;
+                block[..2].copy_from_slice(&s[g * 2..g * 2 + 2]);
+                block[2..4].copy_from_slice(&b[g * 2..g * 2 + 2]);
+                block[4..].copy_from_slice(&w[g * 64..g * 64 + 64]);
+            }
+        });
+        Ok(Some(crate::ggml::GgufMatrix::new(
+            crate::ggml::GgmlType::MLX8,
+            packed.into(),
+            n_out,
+            n_in,
+        )?))
+    }
+
     /// An MLX 4-bit matrix `name` (`[n_out, n_in]`) repacked as Q4 with offsets; None when `name`
     /// is not stored that way.
     pub fn mlx_q4(&self, name: &str, n_out: usize, n_in: usize) -> Result<Option<Q4Matrix>> {
@@ -2767,6 +2813,48 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn mlx8_packed_rows_match_the_bf16_expansion() -> Result<()> {
+        let dir = crate::testdir::TestDir::new("mlx8-packed-rows");
+        let (rows, cols) = (97, 2752);
+        let n = rows * cols;
+        let groups = n / 64;
+        let mut bytes: Vec<u8> = (0..n).map(|i| (i * 127 + 5) as u8).collect();
+        for i in 0..groups {
+            let scale = (i % 31) as f32 * 0.002 - 0.029;
+            bytes.extend(half::bf16::from_f32(scale).to_le_bytes());
+        }
+        for i in 0..groups {
+            bytes.extend(half::bf16::from_f32((i % 13) as f32 * 0.017 - 1.71).to_le_bytes());
+        }
+        let h = serde_json::to_vec(&serde_json::json!({
+            "__metadata__": { "format": "mlx" },
+            "proj.weight": { "dtype":"U32", "shape":[rows, cols / 4], "data_offsets":[0, n] },
+            "proj.scales": { "dtype":"BF16", "shape":[rows, cols / 64], "data_offsets":[n, n + 2 * groups] },
+            "proj.biases": { "dtype":"BF16", "shape":[rows, cols / 64], "data_offsets":[n + 2 * groups, n + 4 * groups] }
+        }))?;
+        let mut file = (h.len() as u64).to_le_bytes().to_vec();
+        file.extend(h);
+        file.extend(bytes);
+        std::fs::write(dir.join("model.safetensors"), file)?;
+        std::fs::write(dir.join("config.json"), r#"{"quantization":{"bits":8,"group_size":64}}"#)?;
+        let files = ModelFiles::open(&dir, true)?;
+        let packed = files.mlx8("proj.weight", rows, cols)?.unwrap();
+        assert_eq!(packed.bytes(), groups * 68);
+        assert!(files.mlx8("proj.weight", rows, cols + 64).is_err());
+        let mut got = vec![0.0; n];
+        packed.dequantize_rows(0, rows, &mut got);
+        for (&v, &bits) in got.iter().zip(files.bf16("proj.weight")?) {
+            assert_eq!(v.to_bits(), (bits as u32) << 16);
+        }
+        let mut tile = vec![0.0; 2 * 128];
+        assert!(packed.dequantize_block(1, 3, 64, 192, &mut tile));
+        for (i, chunk) in tile.as_chunks::<128>().0.iter().enumerate() {
+            assert_eq!(chunk, &got[(i + 1) * cols + 64..][..128]);
+        }
+        Ok(())
     }
 
     #[test]

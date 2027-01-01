@@ -838,6 +838,34 @@ inline void load(MXFP4W w, uint row, uint b, thread float4* out) {
         out[i + 4] = kvm4(v >> uchar(4)) * d;
     }
 }
+// MLX's affine uint8 group, including the original BF16 scale and bias.
+// Round each expanded weight exactly as the CPU BF16 expansion does.
+struct MLX8W { GgW g; };
+inline void mlx8_16(GgW w, uint row, uint c, thread float4* out) {
+    device const uchar* B = gblk(w, row, c / 4, 68);
+    uint dm = *((device const uint*)B);
+    float d = as_type<float>(dm << 16);
+    float m = as_type<float>(dm & 0xffff0000u);
+    device const uchar* q = B + 4 + (c % 4) * 16;
+    for (uint i = 0; i < 4; ++i) {
+        float4 a = f4(ld4(q + 4 * i)) * d + m;
+#if defined(__HAVE_BFLOAT__) && __HAVE_BFLOAT__
+        out[i] = float4(bfloat4(a));
+#else
+        uint4 u = as_type<uint4>(a);
+        out[i] = as_type<float4>((u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u);
+#endif
+    }
+}
+inline void load(MLX8W w, uint row, uint b, thread float4* out) {
+    mlx8_16(w.g, row, 2 * b, out);
+    mlx8_16(w.g, row, 2 * b + 1, out + 4);
+}
+inline void load_half(MLX8W w, uint row, uint b, uint dhalf, threadgroup float4* wd) {
+    float4 v[4];
+    mlx8_16(w.g, row, 2 * b + dhalf, v);
+    for (uint i = 0; i < 4; ++i) wd[i] = v[i];
+}
 struct Q8_0W { GgW g; };
 inline void load(Q8_0W w, uint row, uint b, thread float4* out) {
     device const uchar* B = gblk(w.g, row, b, 34);
@@ -1253,7 +1281,7 @@ inline void load(NvfW w, uint row, uint b, thread float4* out) {
 }
 GEMM(gemm_NVFP4, NvfW, MK_NV)
 #define GG(T) GEMM(gemm_##T, T##W, MK_GG(T##W))
-GEMM(gemm_F32, F32W2, MK_GG(F32W2)) GG(F16) GG(Q4_1) GG(Q5_0) GG(Q5_1)
+GEMM(gemm_F32, F32W2, MK_GG(F32W2)) GG(F16) GG(Q4_1) GG(Q5_0) GG(Q5_1) GG(MLX8)
 GG(Q4_0) GG(IQ4_NL) GG(Q8_0) GG(Q4_K) GG(Q5_K) GG(Q6_K) GG(Q3_K) GG(Q2_K) GG(IQ4_XS)
 GG(IQ2_XXS) GG(IQ2_XS) GG(IQ2_S) GG(IQ3_XXS) GG(IQ3_S) GG(IQ1_S) GG(IQ1_M) GG(MXFP4)
 GG(Q2_0) GG(PQ2_0) GG(PTQ1_0)
@@ -1935,7 +1963,7 @@ kernel void NAME(device const EP* ep [[buffer(0)]], device const GT* tiles [[buf
 MMAG_BF(mmag_bf, GTM) MMAG_BF(mmag_bf_l, 128) MMAG_BF(mmag_bf_s, 16)
 #endif
 #define GGM(T) MMAD(mma_##T, T##W, MK_GG(T##W)) MMAG(mmag_##T, T##W, MK_GG(T##W))
-GGM(F16) GGM(Q4_1) GGM(Q5_0) GGM(Q5_1)
+GGM(F16) GGM(Q4_1) GGM(Q5_0) GGM(Q5_1) GGM(MLX8)
 GGM(Q4_0) GGM(IQ4_NL) GGM(Q8_0) GGM(Q4_K) GGM(Q5_K) GGM(Q6_K) GGM(Q3_K) GGM(Q2_K) GGM(IQ4_XS)
 GGM(IQ2_XXS) GGM(IQ2_XS) GGM(IQ2_S) GGM(IQ3_XXS) GGM(IQ3_S) GGM(IQ1_S) GGM(IQ1_M) GGM(MXFP4)
 GGM(Q2_0) GGM(PQ2_0) GGM(PTQ1_0)
@@ -2014,7 +2042,7 @@ inline WT NAME##_w(device const void* qb, device const void* sb, MP p) { return 
 MMAP_K(NAME, WT, 128, NAME##_w) MMAP_K(NAME##_s, WT, 32, NAME##_w) MMAP_K(NAME##_m, WT, 64, NAME##_w)
 MMAP(mmap_q8, Q8W, MK_Q8) MMAP(mmap_q4, Q4W, MK_Q4)
 #define GGP(T) MMAP(mmap_##T, T##W, MK_GG(T##W))
-GGP(Q4_0) GGP(Q4_1) GGP(Q5_0) GGP(Q5_1) GGP(Q8_0) GGP(IQ4_NL) GGP(IQ4_XS) GGP(MXFP4)
+GGP(Q4_0) GGP(Q4_1) GGP(Q5_0) GGP(Q5_1) GGP(MLX8) GGP(Q8_0) GGP(IQ4_NL) GGP(IQ4_XS) GGP(MXFP4)
 GGP(Q2_K) GGP(Q3_K) GGP(Q4_K) GGP(Q5_K) GGP(Q6_K)
 // Prefill plans' routed experts with gate and up in one tensor (gate rows, then up rows): the
 // grouped GEMM tile of `mmag_*` with 32 gate rows and their 32 up rows (`mmagp_*`, as `mmap_*`),
@@ -2089,7 +2117,7 @@ MMAGP_K(NAME, WT, GTM, NAME##_w) MMAGP_K(NAME##_l, WT, 128, NAME##_w) MMAGP_K(NA
 MMAGQ_K(NAMEQ, WT, GTM, NAME##_w) MMAGQ_K(NAMEQ##_l, WT, 128, NAME##_w) MMAGQ_K(NAMEQ##_s, WT, 16, NAME##_w)
 MMAGP(mmagp_q8, mmagq_q8, Q8W, MK_Q8) MMAGP(mmagp_q4, mmagq_q4, Q4W, MK_Q4)
 #define GGXP(T) MMAGP(mmagp_##T, mmagq_##T, T##W, MK_GG(T##W))
-GGXP(Q4_0) GGXP(Q4_1) GGXP(Q5_0) GGXP(Q5_1) GGXP(Q8_0) GGXP(IQ4_NL) GGXP(IQ4_XS) GGXP(MXFP4)
+GGXP(Q4_0) GGXP(Q4_1) GGXP(Q5_0) GGXP(Q5_1) GGXP(MLX8) GGXP(Q8_0) GGXP(IQ4_NL) GGXP(IQ4_XS) GGXP(MXFP4)
 GGXP(Q2_K) GGXP(Q3_K) GGXP(Q4_K) GGXP(Q5_K) GGXP(Q6_K)
 #else
 // Grouped gate and up tensors in the same GGUF format. The grid
@@ -2528,12 +2556,13 @@ kernel void tile_blocks(device const TSrc* src [[buffer(0)]], device uchar* dst 
 
 /// GGUF types with a Metal GEMM (`gemm_<TYPE>` in `GGUF_SHADER_SRC`) and a decode matvec
 /// (`metal_decode.rs`). FP8 E4M3 (128 x 128 block scales, [`fp8_ok`]) has the GEMMs only.
-const GGUF_GPU_TYPES: [GgmlType; 24] = [
+const GGUF_GPU_TYPES: [GgmlType; 25] = [
     GgmlType::F32,
     GgmlType::F16,
     GgmlType::Q4_1,
     GgmlType::Q5_0,
     GgmlType::Q5_1,
+    GgmlType::MLX8,
     GgmlType::Q4_0,
     GgmlType::IQ4_NL,
     GgmlType::Q8_0,
@@ -2583,7 +2612,7 @@ fn lamq_ok(m: &crate::ggml::GgufMatrix) -> bool {
 /// and are not in [`GGUF_GPU_TYPES`]: MXFP4 has no decode matvec, and NVFP4's, which take its
 /// tensor-wide factor, are the decode plans' own, `decode::MvFmt::of_dense`; NVFP4 has no
 /// pair GEMMs either).
-const GGUF_MMA_TYPES: [GgmlType; 26] = [
+const GGUF_MMA_TYPES: [GgmlType; 27] = [
     GgmlType::MXFP4,
     GgmlType::NVFP4,
     GgmlType::F8E4M3,
@@ -2591,6 +2620,7 @@ const GGUF_MMA_TYPES: [GgmlType; 26] = [
     GgmlType::Q4_1,
     GgmlType::Q5_0,
     GgmlType::Q5_1,
+    GgmlType::MLX8,
     GgmlType::Q4_0,
     GgmlType::IQ4_NL,
     GgmlType::Q8_0,
@@ -6600,7 +6630,7 @@ mod tests {
         let w = bf16(n_out * n_in, &mut seed);
         let q8 = quantize_bf16(&w, n_out, n_in);
         let q4 = quantize_q4(&w, n_out, n_in);
-        let gg: Vec<_> = [GgmlType::Q4_K, GgmlType::Q6_K, GgmlType::IQ4_XS, GgmlType::MXFP4]
+        let gg: Vec<_> = [GgmlType::Q4_K, GgmlType::Q6_K, GgmlType::IQ4_XS, GgmlType::MXFP4, GgmlType::MLX8]
             .into_iter()
             .map(|k| {
                 let raw = crate::ggml::random_blocks(k, n_out * n_in / k.block_size(), &mut seed);
@@ -6680,6 +6710,37 @@ mod tests {
             // Both narrow NVFP4 grids, with an odd number of blocks per row.
             let nv = nvfp4(2048, 2112, &mut seed);
             same(&WeightRef::Gguf(&nv), 2048, 2112, &mut seed);
+        }
+    }
+
+    /// Project the identity to isolate the shader's affine expansion and
+    /// BF16 rounding from the reduction order of matrix products.
+    #[test]
+    fn mlx8_matmul_expands_the_same_weights_as_the_host() {
+        let Some(be) = backend() else { return };
+        let (n_out, n_in) = (128, 192);
+        let kind = GgmlType::MLX8;
+        let raw = crate::ggml::random_blocks(kind, n_out * n_in / kind.block_size(), &mut 9);
+        let m = crate::ggml::GgufMatrix::from_bytes(kind, &raw, n_out, n_in).unwrap();
+        let dev = be.upload(&WeightRef::Gguf(&m), n_out, n_in).unwrap();
+        let mut x = vec![0f32; n_in * n_in];
+        for i in 0..n_in {
+            x[i * n_in + i] = 1.0;
+        }
+        let mut y = vec![0f32; n_in * n_out];
+        let mut jobs = [Job {
+            w: WeightRef::Gguf(&m),
+            dev: &dev,
+            n_out,
+            y: &mut y,
+        }];
+        assert!(crate::gpu::exact_here(|| be.matmul(&x, n_in, n_in, &mut jobs)));
+        let mut expected = vec![0f32; n_out * n_in];
+        m.dequantize_rows(0, n_out, &mut expected);
+        for r in 0..n_out {
+            for c in 0..n_in {
+                assert_eq!(y[c * n_out + r], expected[r * n_in + c], "weight [{r}, {c}]");
+            }
         }
     }
 

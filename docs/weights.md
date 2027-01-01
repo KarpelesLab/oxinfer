@@ -754,20 +754,31 @@ formats. The MLX names (`language_model.model.*`,
 `vision_tower.*`) map to the transformers ones, and channels-last
 convolution weights are permuted back.
 
-Qwen's 8-bit MLX linear layers, including the output head, expand to
-BF16 in memory to preserve their precision. Budget two bytes per
-expanded weight. Mixed-width checkpoints retain the 4-bit matrices
-in affine Q4. The Qwen3.5 loader uses MLX's already shifted RMSNorm
-weights on the backbone and applies the shift to zero-centered
-weights in a separate Hugging Face MTP file. [MLX LoRA adapters](lora.md#mlx-adapters)
-can be loaded directly on the same models.
+Dense Qwen3.5 models on Metal can retain MLX's 8-bit codes for the
+linear layers and output head. Each group of 64 values takes 68 bytes
+including the original BF16 scale and bias. Metal rounds each expanded
+weight to BF16 as it reads the group. Mixed-width checkpoints retain
+their 4-bit matrices in affine Q4. The CLI reports `packed 8-bit` when
+the model uses these groups.
+
+This is automatic with GPU decoding on the M1–M3 and A14–A17 Metal
+kernel class. Use `OXINFER_METAL_MLX8=0` to expand the groups at load,
+or `OXINFER_METAL_MLX8=1` to try the packed path on newer Metal GPUs.
+Other devices, group sizes and FP16 scale or bias tensors use the
+expanded form, at two bytes per weight. A merged LoRA update also
+expands each 8-bit layer it modifies. A runtime adapter leaves it packed.
+
+The Qwen3.5 loader uses MLX's already shifted RMSNorm weights on the
+backbone and applies the shift to zero-centered weights in a separate
+Hugging Face MTP file. [MLX LoRA adapters](lora.md#mlx-adapters) can be
+loaded directly on the same models.
 
 On an M3 Ultra with Metal, both Ajax-9B MLX releases with the bundled
 rank-32 adapter returned the same top ten token IDs as `mlx-vlm==0.8.6`
 for the raw prompt `The capital of France is`. Across the 248,320
-last-token logits the mean absolute differences were 0.0188 (4-bit)
-and 0.0152 (8-bit). The corresponding KL divergences from the MLX
-distributions were 0.000260 and 0.000128.
+last-token logits with `OXINFER_METAL_MLX8=0` the mean absolute
+differences were 0.0188 (4-bit) and 0.0152 (8-bit). The corresponding
+KL divergences from the MLX distributions were 0.000260 and 0.000128.
 
 ```sh
 ./target/release/oxinfer --model mlx-community/gemma-4-e2b-it-4bit -p "Hello"

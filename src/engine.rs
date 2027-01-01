@@ -3432,7 +3432,11 @@ impl Engine {
                 let model = arena.keep(model);
                 let c = &model.cfg;
                 let info = (
-                    model.quant,
+                    if model.quant == Quant::Bf16 && files.is_mlx() && model.has_packed_mlx8() {
+                        Quant::Q8
+                    } else {
+                        model.quant
+                    },
                     c.num_hidden_layers,
                     c.hidden_size,
                     c.vocab_size,

@@ -63,6 +63,17 @@ inline float mdot(MBf f, uint row, uint c, thread const X16& xr) {
     a = fma(bf4(p[3]), xr.v[3], a);
     return hsum(a);
 }
+// MLX8 uses the same lane assignments and accumulation order as MBf.
+struct MMLX8 { device const uchar* w; uint rb; };
+inline float mdot(MMLX8 f, uint row, uint c, thread const X16& xr) {
+    float4 w[4];
+    mlx8_16(GgW{ f.w, f.rb }, row, c, w);
+    float4 a = w[0] * xr.v[0];
+    a = fma(w[1], xr.v[1], a);
+    a = fma(w[2], xr.v[2], a);
+    a = fma(w[3], xr.v[3], a);
+    return hsum(a);
+}
 // ---- f16 (GGUF): chunk of 16.
 struct MF16 { device const uchar* w; ulong rb; };
 // Routed experts in the grouped GEMMs' tiled layout (`gblk` / `kpart` in GGUF_SHADER_SRC,
@@ -1222,6 +1233,10 @@ inline void wdec(MBf f, uint row, uint c, thread WF16& w) {
 #else
     for (int i = 0; i < 4; i++) w.w[i] = bf4(p[i]);
 #endif
+}
+template <int H> struct WDec<MMLX8, H> { typedef WF16 T; };
+inline void wdec(MMLX8 f, uint row, uint c, thread WF16& w) {
+    mlx8_16(GgW{ f.w, f.rb }, row, c, w.w);
 }
 template <int H> struct WDec<MF16, H> { typedef WF16 T; };
 inline void wdec(MF16 f, uint row, uint c, thread WF16& w) {

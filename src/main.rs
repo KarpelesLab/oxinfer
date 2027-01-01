@@ -4398,6 +4398,12 @@ fn run_qwen(mut args: Args) -> Result<()> {
         if args.mmap || gpu_maps_weights() { "mmap" } else { "in RAM" },
         if files.metadata("format") == Some("gguf") {
             "GGUF".to_string()
+        } else if files.is_mlx() {
+            match (model.quant, model.has_packed_mlx8()) {
+                (Quant::Bf16, true) => "MLX (packed 8-bit)".into(),
+                (q, true) => format!("MLX ({q:?} + packed 8-bit)"),
+                (q, false) => format!("MLX ({q:?})"),
+            }
         } else {
             format!("{:?}", model.quant)
         },

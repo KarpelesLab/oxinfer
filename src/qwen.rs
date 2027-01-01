@@ -1233,6 +1233,36 @@ fn norm_weight(w: Vec<f32>, zero_centered: bool) -> Vec<f32> {
     w.into_iter().map(|v| o + v).collect()
 }
 
+/// Use packed affine 8-bit projections for dense Qwen3.5 on Metal.
+/// The advisor has a device name before a backend is installed. With
+/// no name, use the actual Metal device active for this load.
+pub(crate) fn metal_mlx8_enabled(name: Option<&str>) -> bool {
+    if !crate::gpu::decode_enabled() {
+        return false;
+    }
+    let early = match name {
+        Some(name) => crate::gpu::metal_early_gpu(name),
+        None => {
+            if !crate::gpu::active().is_some_and(|b| b.name() == "metal" && b.decodes()) {
+                return false;
+            }
+            #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+            {
+                crate::metal::gpu_class() == crate::metal::GpuClass::M3
+            }
+            #[cfg(not(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64")))]
+            {
+                false
+            }
+        }
+    };
+    match std::env::var("OXINFER_METAL_MLX8").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => early,
+    }
+}
+
 /// Tensor loading shared by the main model and the MTP head (whose weights may come from a
 /// separate sidecar `ModelFiles`): shape checks, precision, zero-centered norms.
 pub(crate) struct Loader<'a, 'c> {
@@ -1288,6 +1318,14 @@ impl<'a> Loader<'a, '_> {
         // in eight bits, including the head. Preserve those values even
         // when the whole checkpoint defaults to Q4.
         let q = if self.files.mlx(full).is_some_and(|m| m.bits == 8) {
+            if self.cfg.attn_output_gate
+                && !self.cfg.is_exp()
+                && self.cfg.num_experts.is_none()
+                && metal_mlx8_enabled(None)
+                && let Some(m) = self.files.mlx8(full, n_out, n_in)?
+            {
+                return Ok(Lin::gguf(m));
+            }
             Quant::Bf16
         } else {
             self.quant
@@ -1990,6 +2028,14 @@ impl<'a> QwenModel<'a> {
     /// Brackets every layer and the LM head with `hook`'s units (None stops streaming).
     pub fn set_stream(&mut self, hook: Option<crate::stream::StreamHook>) {
         self.stream = hook;
+    }
+
+    /// Whether any projection, including the output head, keeps MLX
+    /// affine 8-bit groups at runtime. `quant` still describes the
+    /// precision for plain weights such as a separate draft layer.
+    pub fn has_packed_mlx8(&self) -> bool {
+        let packed = |lin: &Lin| matches!(&lin.w, crate::model::Weight::Gguf(m) if m.kind == crate::ggml::GgmlType::MLX8);
+        packed(&self.lm_head) || (self.cfg.num_experts.is_none() && (0..self.layers.len()).flat_map(|l| self.hybrid_lins(l)).any(packed))
     }
 
     pub fn streamed_bytes(&self) -> usize {

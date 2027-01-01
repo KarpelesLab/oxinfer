@@ -81,6 +81,9 @@ pub enum GgmlType {
     /// or one for the matrix): ComfyUI's `int8_tensorwise` safetensors weights, not a GGUF type.
     /// Runs through the f32 path, so activations are not rounded.
     I8 = 0x1001,
+    /// MLX affine uint8 groups. Each block holds a BF16 scale, a BF16
+    /// bias and 64 original codes. Internal storage only, outside GGUF.
+    MLX8 = 0x1002,
     /// NVFP4 in ggml's layout (type 40): blocks of 64 E2M1 values with an unsigned E4M3 scale per
     /// 16, here from compressed-tensors checkpoints (MiniMax M3.1's experts) with the tensor's
     /// global scale as a whole-matrix [`BlockScales`]. Runs through the f32 path; GGUF files of
@@ -186,6 +189,7 @@ impl GgmlType {
             MXFP4 => "MXFP4",
             F8E4M3 => "F8_E4M3",
             I8 => "I8",
+            MLX8 => "MLX8",
             NVFP4 => "NVFP4",
             TQ1_0 => "TQ1_0",
             TQ2_0 => "TQ2_0",
@@ -211,7 +215,7 @@ impl GgmlType {
             F32 | F16 | BF16 | F8E4M3 | I8 => 1,
             Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q8_0 | IQ4_NL | MXFP4 => 32,
             LM4 | LM5 | LM6 | LM8 | RTR1 | RTR2 | RTR3 | RTR4 => 32,
-            NVFP4 | Q2_0 => 64,
+            NVFP4 | Q2_0 | MLX8 => 64,
             Q1_0 | PQ2_0 | PTQ1_0 => 128,
             _ => QK_K,
         }
@@ -245,6 +249,7 @@ impl GgmlType {
             IQ1_M => 56,
             MXFP4 => 17,
             NVFP4 => 36,
+            MLX8 => 68,
             TQ1_0 => 54,
             TQ2_0 => 66,
             Q1_0 | Q2_0 => 18,
@@ -267,7 +272,7 @@ impl GgmlType {
     pub fn is_float(self) -> bool {
         matches!(
             self,
-            GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::F8E4M3 | GgmlType::I8
+            GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::F8E4M3 | GgmlType::I8 | GgmlType::MLX8
         ) || self.is_lamq()
     }
     /// A LookAtMyQuant table-code type ([`GgmlType::LM4`] to [`GgmlType::RTR4`]): its rows decode
@@ -929,6 +934,21 @@ pub fn dequantize_row(kind: GgmlType, src: &[u8], out: &mut [f32]) {
             }
             return;
         }
+        MLX8 => {
+            // Match the ordinary BF16 expansion. The fixed group length lets
+            // LLVM vectorize this hot path of the load-time device check.
+            for (b, y) in src.as_chunks::<68>().0.iter().zip(out.as_chunks_mut::<64>().0) {
+                let d = bf16_to_f32(u16::from_le_bytes([b[0], b[1]]));
+                let m = bf16_to_f32(u16::from_le_bytes([b[2], b[3]]));
+                for (v, &code) in y.iter_mut().zip(&b[4..]) {
+                    let bits = (d * code as f32 + m).to_bits();
+                    let rounded = bits.wrapping_add(0x7fff + ((bits >> 16) & 1));
+                    let nan = (bits & 0x7fff_ffff) > 0x7f80_0000;
+                    *v = f32::from_bits((if nan { bits | 0x40_0000 } else { rounded }) & 0xffff_0000);
+                }
+            }
+            return;
+        }
         // Unscaled, as F8E4M3 below.
         I8 => {
             for (o, &b) in out.iter_mut().zip(src) {
@@ -1241,7 +1261,7 @@ pub fn dequantize_row(kind: GgmlType, src: &[u8], out: &mut [f32]) {
                     }
                 }
             }
-            F32 | F16 | BF16 | F8E4M3 | I8 | LM4 | LM5 | LM6 | LM8 | RTR1 | RTR2 | RTR3 | RTR4 => unreachable!(),
+            F32 | F16 | BF16 | F8E4M3 | I8 | MLX8 | LM4 | LM5 | LM6 | LM8 | RTR1 | RTR2 | RTR3 | RTR4 => unreachable!(),
         }
     }
 }
@@ -1529,7 +1549,7 @@ pub fn decode_i8(kind: GgmlType, b: &[u8], q: &mut [i8], s: &mut [f32], m: &mut 
             }
             false
         }
-        F32 | F16 | BF16 | F8E4M3 | I8 | LM4 | LM5 | LM6 | LM8 | RTR1 | RTR2 | RTR3 | RTR4 => {
+        F32 | F16 | BF16 | F8E4M3 | I8 | MLX8 | LM4 | LM5 | LM6 | LM8 | RTR1 | RTR2 | RTR3 | RTR4 => {
             unreachable!("decode_i8 on f32-path type {kind}")
         }
     }
@@ -1975,6 +1995,12 @@ pub fn random_blocks(kind: GgmlType, nb: usize, seed: &mut u64) -> Vec<u8> {
             }
             F16 => put_f16(b, 0, rnd(seed, true) * 64.0),
             BF16 => b.copy_from_slice(&half::bf16::from_f32(rnd(seed, true) * 64.0).to_bits().to_le_bytes()),
+            MLX8 => {
+                let d = half::bf16::from_f32(rnd(seed, true));
+                let bias = half::bf16::from_f32(rnd(seed, true) * 128.0);
+                b[..2].copy_from_slice(&d.to_le_bytes());
+                b[2..4].copy_from_slice(&bias.to_le_bytes());
+            }
             Q4_1 | Q5_1 => {
                 put_f16(b, 0, rnd(seed, false));
                 put_f16(b, 2, rnd(seed, true) * 8.0);

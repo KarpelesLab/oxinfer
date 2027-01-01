@@ -542,7 +542,7 @@ fn mvk_pair_table(fmt: MvFmt, long: bool, ks: usize, tt: usize) -> (usize, MvkKi
     }
     (
         1,
-        if matches!(fmt, MvFmt::Bf16 | MvFmt::Gguf(GgmlType::F16)) {
+        if matches!(fmt, MvFmt::Bf16 | MvFmt::Gguf(GgmlType::F16 | GgmlType::MLX8)) {
             MvkKind::Float
         } else {
             MvkKind::Half
@@ -706,7 +706,7 @@ fn mvk_table(fmt: MvFmt, long: bool, tall: bool, ks: usize, tt: usize) -> (usize
         MvFmt::Gguf(Q8_0) if ks == 1 || tt <= 2 => (1, Half),
         MvFmt::Gguf(Q8_0) => (2, Float),
         MvFmt::Q8 => (2, Half),
-        MvFmt::Bf16 | MvFmt::Gguf(F16) => (if !long && tt <= 6 { 1 } else { 2 }, Float),
+        MvFmt::Bf16 | MvFmt::Gguf(F16 | MLX8) => (if !long && tt <= 6 { 1 } else { 2 }, Float),
         _ => (2, Float),
     }
 }
@@ -783,6 +783,7 @@ impl MvFmt {
             MvFmt::Q4 => format!("MV_Q4({n}, {nr}, {ks})"),
             MvFmt::Gguf(k) => match k {
                 GgmlType::F16 => format!("MV_RAW({n}, MF16, X16, 16, {nr}, {ks})"),
+                GgmlType::MLX8 => format!("MV_RAW({n}, MMLX8, X16, 16, {nr}, {ks})"),
                 GgmlType::Q4_0 => format!("MV_RAW({n}, MQ4_0, X32, 32, {nr}, {ks})"),
                 GgmlType::Q8_0 => format!("MV_RAW({n}, MQ8_0, X32, 32, {nr}, {ks})"),
                 GgmlType::Q4_K => format!("MV_RAW({n}, MQ4_K, XKQ, 32, {nr}, {ks})"),
@@ -866,6 +867,7 @@ impl MvFmt {
             ),
             MvFmt::Gguf(k) => match k {
                 GgmlType::F16 => raw("MF16", "X16", 16),
+                GgmlType::MLX8 => raw("MMLX8", "X16", 16),
                 GgmlType::Q4_0 => raw("MQ4_0", "X32", 32),
                 GgmlType::Q8_0 => raw("MQ8_0", "X32", 32),
                 GgmlType::Q4_K => raw("MQ4_K", "XKQ", 32),
@@ -910,7 +912,7 @@ impl MvFmt {
     /// Values per chunk (one lane's unit of work).
     fn chunk(self) -> usize {
         match self {
-            MvFmt::Bf16 | MvFmt::Q8 | MvFmt::Gguf(GgmlType::F16) => 16,
+            MvFmt::Bf16 | MvFmt::Q8 | MvFmt::Gguf(GgmlType::F16 | GgmlType::MLX8) => 16,
             _ => 32,
         }
     }
@@ -924,7 +926,7 @@ impl MvFmt {
         matches!(self, MvFmt::Q4 | MvFmt::Gguf(GgmlType::Q8_0 | GgmlType::Q4_K | GgmlType::NVFP4))
     }
     fn specialized(self) -> bool {
-        !matches!(self, MvFmt::Gguf(k) if !matches!(k, GgmlType::F16 | GgmlType::Q4_0 | GgmlType::Q8_0 | GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K | GgmlType::IQ4_XS | GgmlType::Q2_0 | GgmlType::PQ2_0 | GgmlType::PTQ1_0))
+        !matches!(self, MvFmt::Gguf(k) if !matches!(k, GgmlType::F16 | GgmlType::MLX8 | GgmlType::Q4_0 | GgmlType::Q8_0 | GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K | GgmlType::IQ4_XS | GgmlType::Q2_0 | GgmlType::PQ2_0 | GgmlType::PTQ1_0))
     }
 }
 
@@ -1060,6 +1062,7 @@ pub(crate) fn format_kernels_src(format: &str) -> Option<String> {
         let name = format!("mvt_{n}_1_{ks}");
         let _ = match f {
             MvFmt::Bf16 => writeln!(s, "MVT_RAW({name}, MBf, X16, 16, 1, {ks})"),
+            MvFmt::Gguf(GgmlType::MLX8) => writeln!(s, "MVT_RAW({name}, MMLX8, X16, 16, 1, {ks})"),
             MvFmt::Q8 => writeln!(s, "MVT_Q8({name}, 1, {ks})"),
             MvFmt::Q4 => writeln!(s, "MVT_Q4({name}, 1, {ks})"),
             MvFmt::Gguf(GgmlType::F32) => writeln!(s, "MVT_LOAD({name}, F32W2, 1, {ks})"),
@@ -3847,6 +3850,8 @@ pub(crate) fn mv_variant(fmt: MvFmt, n_in: usize) -> (usize, usize) {
 /// For Q8_0 with a hidden size of 2048, two rows also help the vocabulary
 /// head and the larger projections (M3 Ultra, 248168 x 2048: 695 to 675 us,
 /// 8192 x 2048: 27.7 to 27.0 us). Keep a single row for smaller projections.
+/// MLX8 (M3 Ultra): two rows lift 12288 x 4096 from 732 to 746 GB/s and
+/// the head (65536 x 4096) from 777 to 787 GB/s.
 /// `OXINFER_MV_ROWS=0`: one row everywhere.
 pub(crate) fn mv_rows(fmt: MvFmt, n_out: usize, n_in: usize, ks: usize, pair: bool) -> Option<usize> {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3868,7 +3873,7 @@ pub(crate) fn mv_rows(fmt: MvFmt, n_out: usize, n_in: usize, ks: usize, pair: bo
     let head = n_out >= 32768;
     match fmt {
         MvFmt::Gguf(Q4_K | Q5_K) => Some(if head { 4 } else { 2 }),
-        MvFmt::Q4 | MvFmt::Gguf(Q4_0 | Q8_0) => Some(2),
+        MvFmt::Q4 | MvFmt::Gguf(Q4_0 | Q8_0 | MLX8) => Some(2),
         MvFmt::Gguf(IQ4_XS) if n_out * n_in >= 48 << 20 => Some(4),
         _ => None,
     }
@@ -13491,6 +13496,7 @@ mod tests {
             MvFmt::Bf16,
             MvFmt::Q8,
             MvFmt::Q4,
+            MvFmt::Gguf(GgmlType::MLX8),
             MvFmt::Gguf(GgmlType::F16),
             MvFmt::Gguf(GgmlType::Q4_0),
             MvFmt::Gguf(GgmlType::Q8_0),
@@ -13734,6 +13740,7 @@ mod tests {
             GgmlType::F16,
             GgmlType::IQ4_XS,
             GgmlType::NVFP4,
+            GgmlType::MLX8,
         ];
         for kind in fmts {
             for (n_out, n_in) in [(37, 512), (70, 2048), (21, 4096), (9, 8192)] {
