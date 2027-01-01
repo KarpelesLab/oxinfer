@@ -1,0 +1,128 @@
+//! Temporary files through a different member's public HTTP listener.
+use super::super::{files as relay, lock, peer};
+use super::*;
+use crate::server::ApiRequest;
+
+#[track_caller]
+fn call(n: &Node, method: &str, url: &str, key: Option<&str>, data: &[u8], expected: u16) -> Vec<u8> {
+    let conn = peer::connect_plain(&n.addr().to_string()).unwrap();
+    let (status, body) = peer::call_with_key(conn, method, url, key, data, "localhost").unwrap();
+    // A failure must not print a signed URL or file contents.
+    assert_eq!(status, expected, "{method}");
+    body
+}
+
+fn reserve(n: &Node, who: &str, len: usize) -> Value {
+    let spec = json!({"filename":"photo.png","content_type":"image/png","bytes":len});
+    let body = call(n, "POST", "/v1/files", Some(who), spec.to_string().as_bytes(), 200);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    let id = v["id"].as_str().unwrap();
+    assert!(id.starts_with(&format!("file-{}_", n.id())));
+    assert_eq!(id, v["file_id"]);
+    assert!(v["upload_url"].as_str().unwrap().starts_with(&format!("/v1/files/{id}/content?")));
+    v
+}
+
+fn transfer(origin: &Node, gateway: &Node, alice: &str, bob: &str) {
+    // Cross both a TLS record and the HTTP reader's 64 KiB buffer.
+    let data: Vec<_> = (0..70_007).map(|i| i as u8).collect();
+    let v = reserve(origin, alice, data.len());
+    let id = v["id"].as_str().unwrap();
+    let put = v["upload_url"].as_str().unwrap();
+    let path = format!("/v1/files/{id}");
+    let content = format!("{path}/content");
+    call(gateway, "GET", &content, Some(alice), &[], 409);
+    call(gateway, "PUT", &content, Some(alice), &data, 403);
+    call(gateway, "PUT", &format!("{put}0"), None, &data, 403);
+    call(gateway, "PUT", put, None, b"short", 400);
+    call(gateway, "PUT", put, None, &data, 200);
+    call(gateway, "PUT", put, None, &data, 409);
+    call(gateway, "GET", put, None, &[], 403);
+    call(gateway, "GET", &path, Some(bob), &[], 404);
+    call(gateway, "GET", &content, Some(bob), &[], 404);
+    call(gateway, "DELETE", &path, Some(bob), &[], 404);
+    let meta = call(gateway, "GET", &format!("/files/{id}"), Some(alice), &[], 200);
+    let meta: Value = serde_json::from_slice(&meta).unwrap();
+    assert_eq!(meta["bytes"], data.len());
+    let get = meta["download_url"].as_str().unwrap();
+    assert!(get.starts_with(&format!("{content}?")));
+    call(gateway, "GET", &format!("{get}0"), Some(alice), &[], 403);
+    assert!(call(gateway, "GET", get, None, &[], 200) == data);
+    let req = ApiRequest::new("GET", &content, None, vec![]).with_authorization(&format!("Bearer {alice}"));
+    let download = gateway.api.handle(&req).collect();
+    assert_eq!(download.content_type, "image/png");
+    assert!(download.body == data);
+    call(gateway, "DELETE", &path, Some(alice), &[], 200);
+    call(origin, "GET", get, None, &[], 404);
+}
+
+#[test]
+fn signed_files_over_both_directions_of_a_reverse_link() {
+    let tmp = state_dir("files");
+    let a = keyed_in(&tmp, "a", |_| {});
+    let b = keyed_in(&tmp, "b", |o| o.cluster.deaf = true);
+    b.join(&a);
+    let alice = make_key(&a, "alice", "user", None);
+    let bob = make_key(&a, "bob", "user", None);
+    wait_for("b takes both keys and a has a reverse path to b", || {
+        role_on(&b, &alice) == Some("user")
+            && role_on(&b, &bob) == Some("user")
+            && reverse_row(&a, &b.id()).is_some_and(|l| l["preferred"] == true)
+    });
+    transfer(&b, &a, &alice, &bob);
+    transfer(&a, &b, &alice, &bob);
+}
+
+#[test]
+fn files_between_members_that_cannot_reach_each_other() {
+    let tmp = state_dir("files-via");
+    let hub = keyed_in(&tmp, "hub", |_| {});
+    let gateway = keyed_in(&tmp, "gateway", |o| o.cluster.deaf = true);
+    let origin = keyed_in(&tmp, "origin", |o| o.cluster.deaf = true);
+    let alice = make_key(&hub, "alice", "user", None);
+    let bob = make_key(&hub, "bob", "user", None);
+    origin.join(&hub);
+    gateway.join(&hub);
+    let id = origin.id();
+    let via = hub.id();
+    wait_for("the gateway learns the hub's reverse path to the origin and both keys", || {
+        let p = lock(&gateway.api.cluster.st).members.get(&via).map(|m| m.peer.clone());
+        p.is_some_and(|p| {
+            p.is_up()
+                && p.snapshot().is_some_and(|v| {
+                    v["links"]
+                        .as_array()
+                        .is_some_and(|l| l.iter().any(|x| x["id"] == id && x["reverse"] == true))
+                })
+        }) && role_on(&gateway, &alice) == Some("user")
+            && role_on(&gateway, &bob) == Some("user")
+            && role_on(&origin, &alice) == Some("user")
+    });
+    assert!(gateway.api.cluster.dial(&id, "http", &Value::Null).is_err());
+    transfer(&origin, &gateway, &alice, &bob);
+
+    // Reaching a member with credentials for its public admin API never
+    // grants access to the internal endpoint, even with the owner header.
+    let v = reserve(&origin, &alice, 1);
+    let target = format!("{}{}", relay::INTERNAL, v["id"].as_str().unwrap());
+    let owner = super::super::ident::hex(&crate::server::keys::hash_of(&alice));
+    let headers = format!("{}: {owner}\r\n{}: 1\r\n", relay::OWNER, peer::HOPS);
+    assert!(matches!(request_with(hub.addr(), "GET", &target, "", &headers).0, 403 | 404));
+
+    // A genuine member still needs a valid request and a hop left to
+    // reach the owner. A signed request cannot ask for metadata.
+    let member = |method: &str, path: &str, headers: &[(&str, &str)]| {
+        let link = gateway.api.cluster.dial(&via, "http", &Value::Null).unwrap();
+        peer::call_member(link, method, path, headers, &[], 4096).unwrap().status
+    };
+    let signed = [(peer::HOPS, "1"), (relay::OWNER, "signed")];
+    assert_eq!(member("GET", &target, &signed), 403);
+    assert_eq!(member("GET", &target, &[(peer::HOPS, "1")]), 400);
+    assert_eq!(member("GET", &target, &[(peer::HOPS, "1"), (relay::OWNER, "bad")]), 400);
+    for hops in [0, peer::MAX_HOPS, peer::MAX_HOPS + 1] {
+        let hops = hops.to_string();
+        assert_eq!(member("GET", &target, &[(peer::HOPS, &hops), (relay::OWNER, &owner)]), 400);
+    }
+    assert_eq!(member("GET", &format!("{target}/../ping"), &signed), 400);
+    assert_eq!(member("POST", &target, &signed), 405);
+}
