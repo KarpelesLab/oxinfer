@@ -269,7 +269,8 @@ fn inventory(served: &Value, cluster: &Value, admin: bool) -> BTreeMap<String, V
             row["max_options"] = json!(limit);
         }
         // Preserve explicit restrictions of a served alias over disk defaults.
-        if !row["capabilities"].is_array() && m["capabilities"].is_array() {
+        let refined = row["capabilities_source"] == "catalog" && m["capabilities_source"] != "catalog" && !array(m, "loaded").is_empty();
+        if (!row["capabilities"].is_array() || refined) && m["capabilities"].is_array() {
             for field in [
                 "capabilities",
                 "capabilities_source",
@@ -280,6 +281,8 @@ fn inventory(served: &Value, cluster: &Value, admin: bool) -> BTreeMap<String, V
             ] {
                 if !m[field].is_null() {
                     row[field] = m[field].clone();
+                } else if refined && let Some(object) = row.as_object_mut() {
+                    object.remove(field);
                 }
             }
         }
@@ -990,6 +993,23 @@ mod tests {
         assert_eq!(next["models"][0]["id"], "b");
         assert_eq!(array(&next, "action_sets").len(), 1);
         assert!(small.to_string().len() < full.to_string().len());
+    }
+
+    #[test]
+    fn loaded_capabilities_replace_only_previews_and_remove_stale_controls() {
+        let served = json!({"data":[
+            {"id":"preview","kind":"image","capabilities":["text-to-image","control"],"control_type":"flux","capabilities_source":"catalog"},
+            {"id":"fixed","kind":"image","capabilities":[]}
+        ]});
+        let cluster = json!({"models":[
+            {"id":"preview","kind":"image","capabilities":["text-to-image"],"loaded":[{"id":"lab"}]},
+            {"id":"fixed","kind":"image","capabilities":["text-to-image"],"loaded":[{"id":"lab"}]}
+        ]});
+        let rows = inventory(&served, &cluster, false);
+        assert_eq!(rows["preview"]["capabilities"], json!(["text-to-image"]));
+        assert!(rows["preview"].get("control_type").is_none());
+        assert!(rows["preview"].get("capabilities_source").is_none());
+        assert_eq!(rows["fixed"]["capabilities"], json!([]));
     }
 
     #[test]

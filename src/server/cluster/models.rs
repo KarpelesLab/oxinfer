@@ -752,7 +752,16 @@ fn model_rows(api: &Api, seats: &[Seat], view: View, user: Option<&ApiRequest>) 
             row.kind = row.kind.take().or_else(|| own(m, "kind"));
             row.audio_out = row.audio_out.take().or_else(|| own(m, "audio_out"));
             row.world_mode = row.world_mode.take().or_else(|| own(m, "world_mode"));
-            row.capabilities = row.capabilities.take().or_else(|| capabilities(m));
+            // A gateway may have only a catalog estimate while the worker is
+            // already serving this alias. Replace the whole input contract,
+            // including an explicit empty capability list. Disk metadata below
+            // must never broaden a listed alias.
+            let observed = flag(m, "loaded") && m["capabilities_source"] != "catalog" && text(m, "kind") == row.kind.as_deref();
+            if row.capabilities.as_ref().is_none_or(|ops| observed && ops.preview)
+                && let Some(ops) = capabilities(m)
+            {
+                row.capabilities = Some(ops);
+            }
             row.max_options = row.max_options.or_else(|| choice_limit(m));
             row.video_pipeline = row.video_pipeline.take().or_else(|| own(m, "video_pipeline"));
             if row.source.is_none() {
@@ -1479,6 +1488,40 @@ fn inventory_preserves_public_input_requirements_without_copying_private_options
     ] {
         assert!(rows[2].get(key).is_none(), "{key}");
     }
+}
+
+#[test]
+fn loaded_worker_refines_a_catalog_preview_for_the_same_alias() {
+    let opts = crate::server::ServerOptions::from_pairs("web=0;update_check=0;keys_dir=none;learn_dir=none;log=0").unwrap();
+    let api = Api::new(opts).unwrap();
+    let make = |id: &str, models: Value| {
+        let mut seat = seats_for(&api, View::Members).remove(0);
+        seat.id = id.into();
+        seat.raw = Some(Arc::new(json!({"models":models})));
+        seat
+    };
+    let gateway = make(
+        "gateway",
+        json!([
+            {"id":"alias","kind":"image","capabilities":["text-to-image","control"],"capabilities_source":"catalog","control_type":"flux"},
+            {"id":"fixed","kind":"chat","capabilities":["text"]},
+            {"id":"legacy","kind":"chat","capabilities":["text"],"capabilities_source":"catalog"}
+        ]),
+    );
+    let worker = make(
+        "worker",
+        json!([
+            {"id":"alias","kind":"image","loaded":true,"capabilities":[]},
+            {"id":"fixed","kind":"chat","loaded":true,"capabilities":["text","image-input"]},
+            {"id":"legacy","kind":"chat","loaded":true}
+        ]),
+    );
+    let rows = model_rows(&api, &[gateway, worker], View::Inventory, None);
+    assert_eq!(rows[0]["capabilities"], json!([]));
+    assert!(rows[0]["capabilities_source"].is_null());
+    assert!(rows[0]["control_type"].is_null());
+    assert_eq!(rows[1]["capabilities"], json!(["text"]));
+    assert_eq!(rows[2]["capabilities_source"], "catalog");
 }
 
 #[test]

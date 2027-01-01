@@ -215,7 +215,19 @@ const available = computed(() => {
   const local = store.status?.models || [];
   if (!store.cluster) return local;
   const ids = new Set(local.map((m) => m.id));
-  const out = local.map((m) => ({ ...m, cluster: clusterModel(m.id) }));
+  const out = local.map((m) => {
+    const cluster = clusterModel(m.id);
+    const model = { ...m, cluster };
+    // A worker may have already inspected the weights for a local catalog
+    // preview. Carry the input requirements of that same advertisement.
+    if (m.capabilities_source === 'catalog' && cluster?.loaded?.length &&
+        cluster.kind === m.kind && cluster.capabilities_source !== 'catalog' && Array.isArray(cluster.capabilities)) {
+      for (const field of ['capabilities', 'capabilities_source', 'voice_reference_text', 'control_type', 'context_length', 'runtime']) {
+        model[field] = cluster[field];
+      }
+    }
+    return model;
+  });
   for (const c of clusterIndex.value.values()) {
     if (c.usable && !ids.has(c.id)) out.push(remoteEntry(c));
   }

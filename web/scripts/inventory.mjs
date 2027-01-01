@@ -42,6 +42,15 @@ try {
   assert.deepEqual(modelsOf('chat').map(m => m.id), ['vision']);
   assert.equal(clusterModel('voice'), allModels()[0].cluster);
   assert.equal(allModels()[1].context_length, 4096);
+  store.status.models = [{ ...other, loaded: false, control_type: 'flux', capabilities_source: 'catalog' }, local];
+  store.cluster.models[0].capabilities = [];
+  assert.equal(allModels()[0].control_type, undefined);
+  assert.equal(allModels()[0].capabilities_source, undefined);
+  assert.deepEqual(allModels()[0].capabilities, []);
+  assert.deepEqual(modelsOf('chat'), []);
+  store.cluster.models[0].loaded = [];
+  assert.equal(allModels()[0].capabilities_source, 'catalog');
+  assert.equal(allModels()[0].control_type, 'flux');
   store.api.status = async () => { throw new ApiError(401, 'key required'); };
   await refresh();
   assert.equal(store.needKey, true);
