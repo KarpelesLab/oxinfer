@@ -63,6 +63,8 @@ fn name_of(raw: Option<&Value>, id: &str) -> String {
 #[derive(Clone, Copy, PartialEq)]
 enum View {
     Full,
+    /// Management controls without speculative placements for every checkpoint.
+    Picker,
     Inventory,
     Members,
     Downloads,
@@ -71,6 +73,7 @@ enum View {
 impl View {
     fn requested(req: &ApiRequest) -> Self {
         match req.query_param("view").as_deref() {
+            Some("picker") => Self::Picker,
             Some("inventory") => Self::Inventory,
             Some("members") => Self::Members,
             _ => Self::Full,
@@ -79,7 +82,7 @@ impl View {
 
     fn local(self, api: &Api) -> Value {
         let c = &api.cluster;
-        if self == Self::Full {
+        if matches!(self, Self::Full | Self::Picker) {
             return peer::node_json(api);
         }
         let mut me = json!({"node": {"name": c.name}});
@@ -673,7 +676,7 @@ fn model_rows(api: &Api, seats: &[Seat], view: View, user: Option<&ApiRequest>) 
                     index_source(&mut by_source, at, id, source);
                     row.source = Some(source.to_owned());
                 }
-                if view == View::Full {
+                if matches!(view, View::Full | View::Picker) {
                     row.options = m
                         .get("options")
                         .and_then(Value::as_object)
@@ -689,7 +692,7 @@ fn model_rows(api: &Api, seats: &[Seat], view: View, user: Option<&ApiRequest>) 
                 peer::merge_lora_ids(&mut v, m);
             }
             v["state"] = json!(text(m, "state").unwrap_or(if loaded { "ready" } else { "unloaded" }));
-            if view == View::Full {
+            if matches!(view, View::Full | View::Picker) {
                 v["load"] = m.get("load").cloned().unwrap_or(Value::Null);
                 v["memory"] = m.get("memory").cloned().unwrap_or(Value::Null);
                 v["device"] = m.get("device").cloned().unwrap_or(Value::Null);
@@ -849,6 +852,13 @@ fn model_rows(api: &Api, seats: &[Seat], view: View, user: Option<&ApiRequest>) 
                 return model;
             }
             let source = r.source.as_deref().unwrap_or(&r.id);
+            model["source"] = json!(source);
+            model["options"] = json!(r.options.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>());
+            model["size"] = json!(r.at.iter().filter_map(|(_, v)| v["disk"].as_u64()).max());
+            model["members"] = r.at.into_iter().map(|(_, v)| v).collect();
+            if view == View::Picker {
+                return model;
+            }
             let ranked = places(
                 seats,
                 &Query {
@@ -859,11 +869,7 @@ fn model_rows(api: &Api, seats: &[Seat], view: View, user: Option<&ApiRequest>) 
                     purpose: place::Purpose::Load,
                 },
             );
-            model["source"] = json!(source);
-            model["options"] = json!(r.options.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>());
-            model["size"] = json!(r.at.iter().filter_map(|(_, v)| v["disk"].as_u64()).max());
             model["need"] = json!(ranked.places.iter().filter_map(|p| p.need).max());
-            model["members"] = r.at.into_iter().map(|(_, v)| v).collect();
             model["place"] = ranked.places.first().map(|p| p.json(seats)).unwrap_or(Value::Null);
             model["placement"] = ranked.report;
             model
@@ -885,7 +891,7 @@ fn downloads(seats: &[Seat]) -> Vec<Value> {
 
 fn catalogue(api: &Api, view: View, user: Option<&ApiRequest>) -> Value {
     let view = match (view, user) {
-        (View::Full, Some(_)) => View::Inventory,
+        (View::Full | View::Picker, Some(_)) => View::Inventory,
         _ => view,
     };
     let seats = seats_for(api, view);
@@ -894,7 +900,11 @@ fn catalogue(api: &Api, view: View, user: Option<&ApiRequest>) -> Value {
     } else {
         model_rows(api, &seats, view, user)
     };
-    let downloads = if view == View::Full { downloads(&seats) } else { Vec::new() };
+    let downloads = if matches!(view, View::Full | View::Picker) {
+        downloads(&seats)
+    } else {
+        Vec::new()
+    };
     let members: Vec<Value> = seats
         .iter()
         .map(|s| {

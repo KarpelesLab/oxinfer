@@ -298,7 +298,7 @@ fn an_admin_key_and_a_user_key_on_every_endpoint() {
             "{m}"
         );
     }
-    for view in ["inventory", "members", "full", "unknown"] {
+    for view in ["inventory", "picker", "members", "full", "unknown"] {
         let (status, mut list) = call(&a, "GET", &format!("/v1/cluster/models?view={view}"), "", Some(&user));
         assert_eq!(status, 200, "{list}");
         if view == "members" {

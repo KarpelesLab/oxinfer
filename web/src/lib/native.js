@@ -308,6 +308,8 @@ export function modelLine(m) {
       return `Loaded on ${names(c.loaded)}`;
     case 'loading': {
       const at = c.members.find((x) => MOVING.includes(x.state));
+      // A user key sees the locations without per-member progress.
+      if (!at) return whereLine(c);
       return `${loadLine({ state: at.state, load: at.load })} (on ${at.self ? 'this computer' : at.name})`;
     }
     default:

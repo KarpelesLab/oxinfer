@@ -902,7 +902,7 @@ fn the_models_of_the_cluster_from_any_member() {
     assert_eq!(image["disk"][0]["id"], b.id());
     assert_eq!(model_of(&cat, "org/fake").unwrap()["capabilities"], json!(["embeddings", "rerank"]));
     // The picker and monitor views retain the same membership and model locations.
-    for view in ["members", "inventory"] {
+    for view in ["members", "inventory", "picker"] {
         let (status, body) = request(a.addr(), "GET", &format!("/v1/cluster/models?view={view}"), "");
         assert_eq!(status, 200, "{body}");
         let compact = json_of(&body);
@@ -940,8 +940,15 @@ fn the_models_of_the_cluster_from_any_member() {
             ] {
                 assert_eq!(quick[field], full[field], "{field}: {quick}");
             }
-            for omitted in ["members", "place", "placement", "source", "size", "need", "options"] {
+            for omitted in ["place", "placement", "need"] {
                 assert!(quick.get(omitted).is_none(), "{omitted}: {quick}");
+            }
+            for field in ["members", "source", "size", "options"] {
+                if view == "picker" {
+                    assert_eq!(quick.get(field), full.get(field), "{field}: {quick}");
+                } else {
+                    assert!(quick.get(field).is_none(), "{field}: {quick}");
+                }
             }
         }
     }

@@ -208,10 +208,10 @@ export class HttpApi {
   clusterPost(what, body) {
     return this.post(`v1/cluster/${what}`, body);
   }
-  /// Every model the cluster has, with where it is and where it would load; the members; the
-  /// downloads that run on any of them (GET /v1/cluster/models).
+  /// Locations, progress and controls. Ask for placement when setting up a
+  /// model. Older servers ignore this hint and return a superset.
   clusterModels() {
-    return this.get('v1/cluster/models');
+    return this.get('v1/cluster/models?view=picker');
   }
   /// Where a load and a download of `model` would go: the members, best first, with why.
   /// `total`: the bytes of the download, when known.

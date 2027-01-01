@@ -1326,6 +1326,13 @@ capabilities such as `world_mode` and `audio_out`, state, `listed`, `usable` and
 (`loaded`, `loading`, `disk`, `split`). It skips placement, file sizes, options and per-member
 model details. For a resource monitor use `?view=members` to skip models altogether.
 Both return an empty `downloads` array. Read `GET /v1/cluster/downloads` for jobs.
+
+The web GUI polls `?view=picker` for the management controls. With an admin key
+this retains sources, load options, per-member progress, sizes and downloads.
+It skips `place`, `placement` and `need` for each model. Opening the setup dialog
+requests a fresh placement for that model via `POST /v1/cluster/models/place`.
+With a user key the picker returns the same restricted result as `?view=inventory`.
+
 The same permissions apply in all views. A user key sees only models it can use, member
 names and IDs, the local flag and state. It gets no memory or disk figures.
 

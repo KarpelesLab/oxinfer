@@ -231,7 +231,7 @@ const chatModelInfo = computed(() => modelsOf('chat').find((m) => m.id === chatM
 // Keep one in-memory conversation for this tab. An authentication boundary
 // must discard both the visible transcript and the messages replayed over HTTP.
 const chatBusy = ref(false);
-const access = computed(() => store.needKey ? '' : store.status?.role || '');
+const access = computed(() => store.needKey || !store.status ? '' : store.status.role || 'local');
 const httpSession = computed(() => {
   if (!native.value || !access.value || !chatModel.value) return null;
   return new HttpChat(store.api, chatModel.value);
