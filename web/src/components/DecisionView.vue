@@ -7,10 +7,11 @@ import ModelPicker from './ModelPicker.vue';
 
 const emit = defineEmits(['manage']);
 const model = computed({ get: () => store.chosen.decision || '', set: (id) => (store.chosen.decision = id) });
-const selected = computed(() => modelsOf('decision').find((m) => m.id === model.value));
-const choiceOnly = computed(() => selected.value?.capabilities?.includes('choice'));
-const single = computed(() => choiceOnly.value || selected.value?.capabilities?.includes('text'));
-const limit = computed(() => choiceOnly.value ? selected.value.max_options || 255 : 256);
+const current = computed(() => modelsOf('decision').find((m) => m.id === model.value));
+const selected = computed(() => Boolean(current.value));
+const choiceOnly = computed(() => current.value?.capabilities?.includes('choice'));
+const single = computed(() => choiceOnly.value || current.value?.capabilities?.includes('text'));
+const limit = computed(() => choiceOnly.value ? current.value.max_options || 255 : 256);
 const decision = ref({
   kind: 'choice', question: 'Which team should handle the message?', options: 'Billing\nTechnical support', strategy: '',
 });
@@ -42,7 +43,8 @@ function reset() {
 }
 watch(single, () => { files.value = files.value.filter((f) => !f.type.startsWith('video/')); });
 watch(choiceOnly, (only) => { if (only) files.value = []; });
-watch([model, () => selected.value?.id, single, choiceOnly, decision, record, asJson, files, questions], reset, { deep: true });
+// Polling can replace every model object while a decision is in flight.
+watch([model, selected, single, choiceOnly, decision, record, asJson, files, questions], reset, { deep: true });
 onBeforeUnmount(reset);
 
 function buildRequest() {

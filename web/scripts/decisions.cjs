@@ -108,6 +108,8 @@ async function smoke(page, url) {
   await choices.fill('yes\nno');
   await run.click();
   await page.getByText('80% confidence', { exact: false }).waitFor();
+  await page.evaluate(() => window.refreshModels());
+  assert.equal(await page.locator('#answers-h').count(), 1);
   assert.equal(calls[3], '/v1/decide');
   assert.equal(requests[3].kind, 'choice');
   assert.deepEqual(requests[3].options, ['yes', 'no']);
@@ -139,6 +141,9 @@ async function main() {
           ] : [
             { id: 'clef', kind: 'chat', source: 'Cloudflare/clef-2', capabilities: ['decisions'], systemone: true, loaded: true, state: 'ready' }
           ] };
+          window.refreshModels = () => {
+            store.status = { ...store.status, models: store.status.models.map((m) => ({ ...m })) };
+          };
           createApp(location.search === '?report' ? PerturbationView : DecisionView).mount('#app');`;
       },
     }],
