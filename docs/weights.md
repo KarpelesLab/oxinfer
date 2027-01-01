@@ -776,9 +776,42 @@ loaded directly on the same models.
 On an M3 Ultra with Metal, both Ajax-9B MLX releases with the bundled
 rank-32 adapter returned the same top ten token IDs as `mlx-vlm==0.8.6`
 for the raw prompt `The capital of France is`. Across the 248,320
-last-token logits with `OXINFER_METAL_MLX8=0` the mean absolute
-differences were 0.0188 (4-bit) and 0.0152 (8-bit). The corresponding
-KL divergences from the MLX distributions were 0.000260 and 0.000128.
+last-token logits the mean absolute differences were 0.0188 (4-bit)
+and 0.0152 (8-bit). The corresponding KL divergences from the MLX
+distributions were 0.000260 and 0.000128.
+
+For that prompt the packed and expanded paths gave byte-identical
+logits. They also matched for 1, 5, 64 and 512 repetitions of ` a` on
+both releases, and 128, 2048 and 4096 on the 8-bit release. A 4096-token
+prefill took 3.68 s expanded and 3.61 s packed.
+
+Each pair below goes from expanded to packed 8-bit projections. The
+figures are medians of three interleaved runs per configuration with warm
+file caches and the runtime adapter. Given the same 38-token prompt,
+every run produced the same 128 tokens for each model. Wall time includes
+the device self-check. On the 8-bit model that check took longer with
+packed weights (0.93 → 1.17 s, including 0.55 → 0.86 s on the CPU).
+Peak footprint is the macOS `/usr/bin/time -l` figure in decimal GB.
+
+| Checkpoint | Load (s) | Decode (tok/s) | Peak footprint (GB) | Wall time (s) |
+| --- | ---: | ---: | ---: | ---: |
+| `pewdsiepie/Ajax-9B-MLX-8bit` | 1.72 → 1.05 | 42.0 → 67.8 | 19.77 → 12.36 | 6.03 → 4.40 |
+| `pewdsiepie/Ajax-9B-MLX-4bit` | 1.18 → 0.88 | 62.0 → 82.3 | 14.07 → 10.06 | 4.59 → 3.51 |
+
+Use a local 8-bit checkpoint to repeat the comparison.
+
+```sh
+model=Ajax-9B-MLX-8bit
+prompt='List the first forty elements in order of atomic number, then their symbols and atomic numbers. Write the result as a Markdown table.'
+for packed in 0 1; do
+  OXINFER_METAL_MLX8=$packed /usr/bin/time -l ./target/release/oxinfer \
+    --model "$model" --lora "$model/ajax-adapter" --device metal --threads 8 \
+    --mmap --prompt-cache none --no-system -p "$prompt" --max-tokens 128 \
+    --no-draft --no-lookup
+done
+```
+
+Other MLX examples
 
 ```sh
 ./target/release/oxinfer --model mlx-community/gemma-4-e2b-it-4bit -p "Hello"
