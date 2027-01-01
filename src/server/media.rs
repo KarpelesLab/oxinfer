@@ -2,6 +2,8 @@
 //! uploads), multipart bodies, and the image and audio endpoints.
 
 mod control;
+mod loras;
+pub(super) use loras::{SdModel, check_registrations, lora_ids, requested_loras, valid_lora_id};
 mod voice;
 
 use super::registry::{ImageModel, Kind, Loaded};
@@ -286,6 +288,7 @@ struct ImageJob {
     images: Vec<RgbImage>,
     mask: Option<RgbImage>,
     control: control::Controls,
+    loras: Vec<loras::Selection>,
     /// Pipeline-specific settings by name (MOSS-Image: `sampler`, `scheduler`,
     /// `uncond_skip_layers`, ...; see `crate::moss_image::Params::KEYS`).
     extra: Vec<(String, Value)>,
@@ -321,6 +324,9 @@ impl ImageJob {
             }
             Ok(Some(n as usize))
         };
+        if get("lora").is_some() {
+            return Err(ApiError::bad("lora is a model setting. Select registered adapters with loras.").param("lora"));
+        }
         if get("world_mode").is_some_and(|v| !v.is_null()) {
             return Err(ApiError::bad("world_mode is a model setting. Choose the configured panorama model by id.").param("world_mode"));
         }
@@ -381,6 +387,7 @@ impl ImageJob {
         Ok(Self {
             model,
             prompt_missing: prompt.is_none(),
+            loras: loras::parse(get("loras"))?,
             prompt: prompt.unwrap_or_default(),
             layers: integer("layers")?,
             resolution: integer("resolution")?,
@@ -641,7 +648,8 @@ pub(super) fn image_edits(api: &Arc<Api>, req: &ApiRequest) -> ApiResult<Output>
     }
     let parts = multipart(req.content_type.as_deref(), &req.body)?;
     let get = |k: &str| field(&parts, k).map(|p| Value::String(p.text()));
-    let mut job = ImageJob::parse(&get)?;
+    let loras = loras::form(&parts)?;
+    let mut job = ImageJob::parse(&|key| if key == "loras" { loras.clone() } else { get(key) })?;
     let images: Vec<&[u8]> = parts
         .iter()
         .filter(|p| p.name == "image" || p.name == "image[]" || p.name == "images[]" || p.name == "images")
@@ -771,6 +779,9 @@ impl ImageBatch {
             .seed
             .map(|base| if self.shared_seed { base } else { base.wrapping_add(i as u64) });
         item["model"] = json!(job.model);
+        if !job.loras.is_empty() {
+            item["loras"] = json!(job.loras);
+        }
         item["image_index"] = json!(i);
         item["n"] = json!(self.images.len());
         item["seed"] = json!(seed);
@@ -808,6 +819,7 @@ impl ImageBatch {
 /// ([`stream_images`]). `event` is OpenAI's event prefix (`image_generation`, `image_edit`).
 fn run_images(api: &Arc<Api>, job: ImageJob, event: &'static str) -> ApiResult<Output> {
     let panorama = api.models.check_image(&job.model)?;
+    job.check_loras(api)?;
     if !job.control.images.is_empty()
         && let Some(caps) = api.models.image_capabilities(&job.model)
     {
@@ -1012,6 +1024,61 @@ fn generate_images(
         );
     }
     let mut out = Vec::new();
+    if let ImageModel::Sd(sd) = m {
+        return sd.run(job, |pipe| {
+            let edit = first.map(|im| {
+                let mut e = crate::sd::EditInput::new(im.clone());
+                if let Some(mk) = &job.mask {
+                    e = e.with_mask(mk.clone());
+                }
+                e.strength = job.strength;
+                e
+            });
+            let kind = match &edit {
+                Some(e) => Some(pipe.edit_kind(e.mask.is_some())?),
+                None => None,
+            };
+            let strength = job.strength.unwrap_or(match kind {
+                Some(crate::sd::EditKind::Img2Img) => crate::sd::DEFAULT_STRENGTH,
+                _ => 1.0,
+            });
+            let side = pipe.default_size();
+            let mut p = crate::sd::Params {
+                prompt: job.prompt.clone(),
+                negative: job.negative.clone().unwrap_or_default(),
+                steps: job.steps.unwrap_or(crate::sd::default_steps(pipe.turbo, kind, strength)),
+                guidance: job.guidance.unwrap_or(pipe.default_guidance()),
+                seed,
+                // 0 x 0: an edit takes the image's size.
+                width: w.unwrap_or(if edit.is_some() { 0 } else { side }),
+                height: h.unwrap_or(if edit.is_some() { 0 } else { side }),
+                sampler: pipe.default_sampler(),
+                prompt_syntax,
+            };
+
+            let cancel = pipe.cancel_flag();
+            for i in 0..job.n {
+                if super::activity::cancelled() {
+                    bail!("cancelled");
+                }
+                p.seed = seed.wrapping_add(i as u64);
+                let mut step = |k, n| {
+                    if !on_step(i, k, n) {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                };
+                let (img, _) = match &edit {
+                    Some(e) => pipe.generate_from(&p, e, &mut step)?,
+                    None => pipe.generate(&p, &mut step)?,
+                };
+                out.push((img.width, img.height, img.rgb));
+            }
+            Ok(out)
+        });
+    }
+    if !job.loras.is_empty() {
+        bail!("loras requires Stable Diffusion 1.x, 2.x or XL");
+    }
     if let ImageModel::NemotronImage(nm) = m {
         // Source images (edits) go into the prompt; the size is the request's, else the first
         // source's, else 1024x1024.
@@ -1101,46 +1168,7 @@ fn generate_images(
         let seed = seed.wrapping_add(i as u64);
         let mut step = |k: usize, n: usize| on_step(i, k, n);
         let img = match m {
-            ImageModel::Sd(pipe) => {
-                let edit = first.map(|im| {
-                    let mut e = crate::sd::EditInput::new(im.clone());
-                    if let Some(mk) = &job.mask {
-                        e = e.with_mask(mk.clone());
-                    }
-                    e.strength = job.strength;
-                    e
-                });
-                let kind = match &edit {
-                    Some(e) => Some(pipe.edit_kind(e.mask.is_some())?),
-                    None => None,
-                };
-                let strength = job.strength.unwrap_or(match kind {
-                    Some(crate::sd::EditKind::Img2Img) => crate::sd::DEFAULT_STRENGTH,
-                    _ => 1.0,
-                });
-                let side = pipe.default_size();
-                let p = crate::sd::Params {
-                    prompt: job.prompt.clone(),
-                    negative: job.negative.clone().unwrap_or_default(),
-                    steps: job.steps.unwrap_or(crate::sd::default_steps(pipe.turbo, kind, strength)),
-                    guidance: job.guidance.unwrap_or(pipe.default_guidance()),
-                    seed,
-                    // 0 x 0: an edit takes the image's size.
-                    width: w.unwrap_or(if edit.is_some() { 0 } else { side }),
-                    height: h.unwrap_or(if edit.is_some() { 0 } else { side }),
-                    sampler: pipe.default_sampler(),
-                    prompt_syntax,
-                };
-                let (img, _) = match &edit {
-                    Some(e) => pipe.generate_from(&p, e, &mut |k, n| {
-                        step(k, n);
-                    })?,
-                    None => pipe.generate(&p, &mut |k, n| {
-                        step(k, n);
-                    })?,
-                };
-                (img.width, img.height, img.rgb)
-            }
+            ImageModel::Sd(_) => unreachable!("handled above"),
             ImageModel::Flux(pipe) => {
                 let o = crate::flux::Options {
                     steps: job.steps,

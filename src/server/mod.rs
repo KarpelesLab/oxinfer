@@ -290,6 +290,7 @@ impl ModelSpec {
     }
 
     fn check(&self) -> Result<()> {
+        media::check_registrations(self)?;
         if let Some(k) = self.option("kind") {
             Kind::parse(k).with_context(|| {
                 format!(
@@ -1323,6 +1324,7 @@ impl Api {
         let mut seen = std::collections::HashSet::new();
         for m in &opts.models {
             ModelSpec::check_source(&m.source)?;
+            media::check_registrations(m)?;
             if !seen.insert(m.id.as_str()) {
                 bail!("model id {:?} is listed twice (give one an alias: ID=SOURCE)", m.id);
             }

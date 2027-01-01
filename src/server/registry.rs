@@ -155,7 +155,7 @@ pub(crate) struct EmbedModel {
 // Boxed as a whole in `Loaded::Image`.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum ImageModel {
-    Sd(crate::sd::Pipeline),
+    Sd(super::media::SdModel),
     Flux(crate::flux::Pipeline),
     HunyuanWorld(crate::flux::Pipeline, WorldMode),
     QwenImage(crate::qwen_image::Pipeline),
@@ -213,6 +213,10 @@ impl Loaded {
             // (Per session: [`ChatLease::engine`].)
             Loaded::Language(..) => return None,
             Loaded::Image(m) => {
+                if let ImageModel::Sd(sd) = m.as_ref() {
+                    let h = sd.base().cancel_flag();
+                    return Some(Box::new(move || h.store(true, Ordering::Relaxed)));
+                }
                 if let ImageModel::Bagel(b) = m.as_ref() {
                     let h = b.cancel_handle();
                     return Some(Box::new(move || h.cancel()));
@@ -896,6 +900,7 @@ impl Registry {
     /// once it is idle (it is unloaded first; a 409 while a request uses it).
     pub fn add(&self, spec: ModelSpec) -> ApiResult<bool> {
         ModelSpec::check_source(&spec.source).map_err(|e| ApiError::bad(e.to_string()).param("model"))?;
+        super::media::check_registrations(&spec).map_err(|e| ApiError::bad(e.to_string()).param("options"))?;
         // Entry::new reads the model's configuration when it is on disk: before the lock.
         let fresh = Box::new(Entry::new(&spec, self.cache_dir.as_deref()));
         let mut entries = lock(&self.entries);
@@ -1249,6 +1254,14 @@ impl Registry {
             return Some(tasks.caps);
         }
         kind.capabilities(Some(&e.spec))
+    }
+
+    pub(super) fn sd_lora_ids(&self, id: &str) -> Vec<&str> {
+        let Some(e) = self.lookup(id) else { return vec![] };
+        if matches!(*lock(&e.detected), Some((_, Some(kind))) if !matches!(kind, ImageKind::Sd(_))) {
+            return vec![];
+        }
+        super::media::lora_ids(&e.spec)
     }
 
     pub(super) fn is_flux(&self, id: &str) -> bool {
@@ -2212,27 +2225,7 @@ fn load_image(ik: ImageKind, src: &str, opts: &[(&str, &str)], cache_dir: Option
         }};
     }
     Ok(match ik {
-        ImageKind::Sd(_) => {
-            let (mut device, mut loras, mut gpu_pass) = (crate::platform::DevicePref::Auto, Vec::new(), None);
-            for (k, v) in opts {
-                match *k {
-                    "device" => device = crate::platform::DevicePref::parse(v).with_context(|| format!("device: unknown device {v:?}"))?,
-                    "lora" => loras.push(crate::sd::lora::LoraSpec::parse(v)?),
-                    "gpu_pass" => gpu_pass = Some(crate::sd::parse_flag("gpu_pass", v)?),
-                    k => bail!("unknown Stable Diffusion option {k:?} (device, lora, gpu_pass)"),
-                }
-            }
-            for l in &mut loras {
-                l.path = crate::engine::resolve_file(&l.path.to_string_lossy(), cache_dir)?;
-            }
-            let dir = crate::engine::resolve_model(src, cache_dir)?;
-            crate::gpu::ensure(device)?;
-            let p = crate::sd::Pipeline::load_with_loras(&dir, &loras, &mut |_| {})?;
-            if let Some(on) = gpu_pass {
-                p.set_gpu_pass(on);
-            }
-            ImageModel::Sd(p)
-        }
+        ImageKind::Sd(_) => ImageModel::Sd(super::media::SdModel::load(src, opts, cache_dir)?),
         ImageKind::Flux => ImageModel::Flux(crate::flux::Pipeline::load(
             src,
             &options!(crate::flux::LoadOptions::default(), true),
