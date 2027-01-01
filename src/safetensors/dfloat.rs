@@ -217,7 +217,7 @@ fn expand(s: &SafeTensors, group: &str, outputs: Tensors, decode: bool) -> Resul
     let bytes = start;
     ensure!(bytes / 2 == data.sign_mantissa.len(), "DFloat11 tensor shape mismatch");
     if !decode {
-        data.validate()?;
+        data.read_checkpoint(None)?;
         return Ok(None);
     }
     ensure!(
@@ -227,7 +227,7 @@ fn expand(s: &SafeTensors, group: &str, outputs: Tensors, decode: bool) -> Resul
     let mut v = PageVec::<u64>::zeroed_state(bytes.div_ceil(8));
     // The page-aligned allocation covers all output bytes and every u16 is valid.
     let dst = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast::<u16>(), bytes / 2) };
-    data.decode_into(dst)?;
+    data.read_checkpoint(Some(dst))?;
     Ok(Some(SafeTensors {
         mmap: Storage::Heap(v, bytes, 0),
         tensors,

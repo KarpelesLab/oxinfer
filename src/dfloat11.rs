@@ -13,6 +13,7 @@ use crate::pool::Pool;
 use anyhow::{Result, ensure};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::ops::Range;
 use std::sync::{Mutex, OnceLock};
 
 /// Bytes assigned to one decoder thread.
@@ -514,6 +515,24 @@ fn short_runs(root: &[u16]) -> Vec<Run> {
     runs
 }
 
+// Keep several blocks per job to amortize scheduling, with one shared
+// prefix table for the entire tensor.
+const MIN_DECODE: usize = 32_768;
+
+#[inline]
+fn read_word(src: &mut &[u8]) -> u64 {
+    let word = if let Some((word, rest)) = src.split_first_chunk::<4>() {
+        *src = rest;
+        *word
+    } else {
+        let mut last = [0u8; 4];
+        last[..src.len()].copy_from_slice(src);
+        *src = &[];
+        last
+    };
+    u64::from(u32::from_be_bytes(word))
+}
+
 impl DFloat11Ref<'_> {
     /// Bytes occupied by all five buffers.
     pub fn encoded_bytes(&self) -> usize {
@@ -523,7 +542,7 @@ impl DFloat11Ref<'_> {
     /// Check the prefix tables, the exponent stream and both restart indexes.
     /// The format has no checksum and cannot detect all content changes.
     pub fn validate(&self) -> Result<()> {
-        self.walk(|_, _| {})
+        self.read(None, None)
     }
 
     /// Reconstruct the BF16 bit patterns.
@@ -536,27 +555,20 @@ impl DFloat11Ref<'_> {
     /// Reconstruct the BF16 bit patterns into a slice of exactly the original
     /// size. An invalid input can leave a partially written destination.
     pub fn decode_into(&self, out: &mut [u16]) -> Result<()> {
-        ensure!(out.len() == self.sign_mantissa.len(), "DFloat11 output length mismatch");
-        self.walk(|i, exp| {
-            // Store four lanes while there is room. A short run advances
-            // by its actual length so the next store replaces any extra
-            // lanes. The final three positions are decoded one at a time.
-            if i + 4 <= out.len() {
-                let sign = &self.sign_mantissa[i..i + 4];
-                let dst = &mut out[i..i + 4];
-                for j in 0..4 {
-                    let sm = u16::from(sign[j]);
-                    dst[j] = (sm & 128) << 8 | u16::from(exp[j]) << 7 | (sm & 127);
-                }
-            } else {
-                let sm = u16::from(self.sign_mantissa[i]);
-                out[i] = (sm & 128) << 8 | u16::from(exp[0]) << 7 | (sm & 127);
-            }
-        })
+        self.read(Some(out), None)
     }
 
-    fn walk(&self, mut put: impl FnMut(usize, [u8; 4])) -> Result<()> {
+    /// Checkpoint loading and verification share the CPU pool. Standalone
+    /// codec calls and small streams need no worker threads.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn read_checkpoint(&self, out: Option<&mut [u16]>) -> Result<()> {
+        let pool = (self.sign_mantissa.len() >= 2 * MIN_DECODE).then(crate::pool::get);
+        self.read(out, pool)
+    }
+
+    fn read(&self, mut out: Option<&mut [u16]>, pool: Option<&Pool>) -> Result<()> {
         let count = self.sign_mantissa.len();
+        ensure!(out.as_ref().is_none_or(|v| v.len() == count), "DFloat11 output length mismatch");
         let bytes = self.encoded_exponent.len();
         let blocks = bytes.div_ceil(BYTES_PER_BLOCK);
         let groups = bytes.div_ceil(BYTES_PER_THREAD);
@@ -570,31 +582,107 @@ impl DFloat11Ref<'_> {
         if blocks != 0 {
             ensure!(gap(self.gaps, 0) == 0, "invalid first DFloat11 gap");
         }
+        for i in groups..blocks * THREADS_PER_BLOCK {
+            ensure!(gap(self.gaps, i) == 0, "invalid DFloat11 gap padding");
+        }
         let table = decoder(self.luts)?;
-        let mut src = self.encoded_exponent;
-        let (mut buffer, mut pending, mut total) = (0u64, 0u8, 0usize);
         let fast = if count >= 32768 && bytes < count {
             short_runs(&table)
         } else {
             Vec::new()
         };
-        let mut i = 0;
-        while i < count {
-            if pending < 32 {
-                let word = if let Some((word, rest)) = src.split_first_chunk::<4>() {
-                    src = rest;
-                    *word
+        let run = |bits, values: Range<usize>, dst: Option<&mut [u16]>| {
+            let Some(dst) = dst else {
+                return self.walk(&table, &fast, bits, values, |_, _| {});
+            };
+            let sign = &self.sign_mantissa[values.clone()];
+            self.walk(&table, &fast, bits, values, |i, exp| {
+                // A short run advances only by its actual length. The next
+                // store replaces excess lanes, never across a worker boundary.
+                if i + 4 <= dst.len() {
+                    let sign = &sign[i..i + 4];
+                    let dst = &mut dst[i..i + 4];
+                    for j in 0..4 {
+                        let sm = u16::from(sign[j]);
+                        dst[j] = (sm & 128) << 8 | u16::from(exp[j]) << 7 | (sm & 127);
+                    }
                 } else {
-                    let mut last = [0u8; 4];
-                    last[..src.len()].copy_from_slice(src);
-                    src = &[];
-                    last
-                };
-                buffer |= u64::from(u32::from_be_bytes(word)) << (32 - pending);
+                    let sm = u16::from(sign[i]);
+                    dst[i] = (sm & 128) << 8 | u16::from(exp[0]) << 7 | (sm & 127);
+                }
+            })
+        };
+        let Some(pool) = pool.filter(|p| p.threads() > 1 && count >= 2 * MIN_DECODE) else {
+            return run(0..bytes * 8, 0..count, out);
+        };
+
+        // Split on indexed block starts. Bound every untrusted output
+        // position before splitting the destination into disjoint slices.
+        let jobs = (2 * pool.threads()).min(count / MIN_DECODE);
+        let step = blocks.div_ceil(jobs);
+        let mut work = Vec::with_capacity(jobs);
+        let (mut start, mut bit) = (0, 0);
+        for first in (0..blocks).step_by(step) {
+            let last = (first + step).min(blocks);
+            let end = if last == blocks { count } else { positions[last] as usize };
+            ensure!(start < end && end <= count, "invalid DFloat11 output range");
+            // Capture each restart once for both neighbours. The preceding
+            // worker must end at the exact bit where its successor starts.
+            let next = if end == count {
+                bytes * 8
+            } else {
+                let group = last * THREADS_PER_BLOCK;
+                let next = group * GROUP_BITS + gap(self.gaps, group);
+                ensure!(next < bytes * 8, "invalid DFloat11 bit range");
+                next
+            };
+            let dst = out.take().map(|rest| {
+                let (head, tail) = rest.split_at_mut(end - start);
+                out = Some(tail);
+                head
+            });
+            work.push((bit..next, start..end, Mutex::new(dst)));
+            (start, bit) = (end, next);
+            // The final code can spill into an otherwise empty block.
+            if end == count {
+                break;
+            }
+        }
+        let error = OnceLock::new();
+        pool.run(work.len(), &|i| {
+            let (bits, values, dst) = &work[i];
+            if let Err(e) = run(bits.clone(), values.clone(), dst.lock().unwrap().take()) {
+                error.get_or_init(|| e);
+            }
+        });
+        error.into_inner().map_or(Ok(()), Err)
+    }
+
+    fn walk(
+        &self,
+        table: &[u16],
+        fast: &[Run],
+        bits: Range<usize>,
+        values: Range<usize>,
+        mut put: impl FnMut(usize, [u8; 4]),
+    ) -> Result<()> {
+        let count = self.sign_mantissa.len();
+        let bytes = self.encoded_exponent.len();
+        let groups = bytes.div_ceil(BYTES_PER_THREAD);
+        let positions = self.output_positions;
+        let skip = bits.start % 8;
+        let mut src = &self.encoded_exponent[bits.start / 8..];
+        let mut buffer = read_word(&mut src) << (32 + skip);
+        let mut pending = 32 - skip as u8;
+        let mut total = bits.start;
+        let mut i = values.start;
+        while i < values.end {
+            if pending < 32 {
+                buffer |= read_word(&mut src) << (32 - pending);
                 pending += 32;
             }
             let mut run = fast.get((buffer >> (64 - LOOK)) as usize).copied().unwrap_or_default();
-            if run.count == 0 || i + 4 > count {
+            if run.count == 0 || i + 4 > values.end {
                 let mut entry = table[(buffer >> 56) as usize];
                 for shift in [48, 40, 32] {
                     if entry >= 256 {
@@ -635,15 +723,16 @@ impl DFloat11Ref<'_> {
                     );
                 }
             }
-            put(i, run.exp);
+            put(i - values.start, run.exp);
             i += usize::from(run.count);
             total = end;
             pending -= n;
             buffer <<= n;
         }
-        ensure!(total.div_ceil(8) == bytes, "trailing DFloat11 exponent bytes");
-        for i in groups..blocks * THREADS_PER_BLOCK {
-            ensure!(gap(self.gaps, i) == 0, "invalid DFloat11 gap padding");
+        if values.end == count {
+            ensure!(total.div_ceil(8) == bytes, "trailing DFloat11 exponent bytes");
+        } else {
+            ensure!(total == bits.end, "invalid DFloat11 restart at value {i}");
         }
         Ok(())
     }
@@ -683,6 +772,52 @@ mod tests {
         for input in [&[][..], &words[..13], &vec![0; 2 * 65_536], &words] {
             assert_eq!(encode_parallel(input, &pool).unwrap(), encode(input).unwrap());
         }
+    }
+
+    #[test]
+    fn parallel_read_checks_worker_boundaries() {
+        let pool = Pool::new(3);
+        let check = |data: &DFloat11, words: &[u16]| {
+            let mut dst = vec![0x5a5a; words.len() + 2];
+            data.as_ref().read(None, Some(&pool)).unwrap();
+            data.as_ref().read(Some(&mut dst[1..=words.len()]), Some(&pool)).unwrap();
+            assert_eq!(&dst[1..=words.len()], words);
+            assert_eq!([dst[0], dst[words.len() + 1]], [0x5a5a; 2]);
+        };
+        let words: Vec<_> = (0..=u16::MAX).cycle().take(7 * MIN_DECODE + 31).collect();
+        for n in [13, 2 * MIN_DECODE - 1, 2 * MIN_DECODE, 2 * MIN_DECODE + 1, words.len()] {
+            check(&encode(&words[..n]).unwrap(), &words[..n]);
+        }
+
+        // Split after the first bit of a 28-bit code. The worker ending
+        // here validates the restart used by the next worker.
+        let mut words = vec![0; 4 * 32768];
+        words[65535] = 0xffff;
+        let data = encode(&words).unwrap();
+        assert_eq!(gap(&data.gaps, 2 * THREADS_PER_BLOCK), 27);
+        check(&data, &words);
+        for change in [
+            (|d: &mut DFloat11| d.output_positions[2] -= 1) as fn(&mut DFloat11),
+            |d| d.output_positions[2] += 1,
+            |d| d.output_positions[2] = u32::MAX,
+            |d| d.output_positions[4] = 1,
+            |d| d.gaps[2 * GAP_BYTES] ^= 8,
+            |d| d.encoded_exponent.truncate(d.encoded_exponent.len() - 1),
+        ] {
+            let mut bad = data.clone();
+            change(&mut bad);
+            assert!(bad.as_ref().read(None, Some(&pool)).is_err());
+            assert!(bad.as_ref().read(Some(&mut words), Some(&pool)).is_err());
+        }
+
+        // The final code can cross into an empty block whose gap the
+        // upstream encoder leaves at zero when the end is byte-aligned.
+        let mut words = vec![0; 4 * 32768 - 3];
+        *words.last_mut().unwrap() = 0xffff;
+        let mut data = encode(&words).unwrap();
+        assert_eq!(gap(&data.gaps, 4 * THREADS_PER_BLOCK), 24);
+        data.gaps[4 * GAP_BYTES] = 0;
+        check(&data, &words);
     }
 
     #[test]
