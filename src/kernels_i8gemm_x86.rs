@@ -10,6 +10,10 @@
 //! instruction against 16 for an FMA. The `+ 128` is taken out again by starting each integer
 //! sum at `-128 * sum(w)`.
 //!
+//! For experts with at most four tokens, [`kern_short`] instead broadcasts 16 or 32
+//! weights at a time. It adds the unsigned bias to weights and leaves activations
+//! signed, so each activation vector needs only one shared correction.
+//!
 //! Columns go in blocks (`kb`), as in the f32 GEMM (`kernels::gemm_blocked`): a pool job's
 //! activations for one column block stay in L2 while its rows pass over them, 8 unpacked rows of
 //! a column block in L1, and the partial f32 sums are kept between blocks.
@@ -65,10 +69,11 @@ impl Sums {
     }
 }
 
-/// Activations `[t, n_in]` for the GEMM, by groups of 16 tokens (the last one padded with
-/// zeros): per group, block of 32 and plane, `q` holds 8 vectors of `[16 tokens][4]` bytes
-/// `x + 128` and `s` the tokens' scales; `f` holds the exact f32 sums per group and block, `h`
-/// per group and half block.
+/// Activations `[t, n_in]` in groups of 16 tokens. Each 32-input
+/// block and plane uses 8 vectors of `[16 tokens][4]` bytes `x + 128`.
+/// Short segments instead use signed `x` in one or two vectors, each
+/// lane holding 16 inputs of one token. `s` holds the token scales,
+/// `f` the exact f32 sums per block and `h` the sums per half block.
 ///
 /// The planes (`np`, 1 to [`MAX_PLANES`]) are those of the aarch64 GEMM: `q1` with the scale
 /// `s1 = amax / 127` (the decode kernels' rounding), then the rounding residual
@@ -137,12 +142,12 @@ impl I8Act {
 
     /// The row segments `(first row, rows)` of `x` (`[_, n_in]`), each in groups of 16 of its
     /// own (a grouped matmul's segments start anywhere). Return the logical
-    /// token index of each segment's first row, a multiple of 16 even for pairs.
+    /// token index of each segment's first row, a multiple of 16 even for short segments.
     pub(crate) fn segments(x: &[f32], n_in: usize, segs: &[(usize, usize)], np: usize, sums: Sums) -> (Self, Vec<usize>) {
-        // Pack a whole one- or two-token segment into the pair kernel's
+        // Pack whole segments of one to four tokens into the short kernel's
         // layout. A short tail of a longer segment still belongs to a
-        // full-panel job. The pair kernel indexes row scales with i32.
-        let compact = n_in / 16 <= i32::MAX as usize / R && segs.iter().any(|&(_, n)| matches!(n, 1 | 2));
+        // full-panel job. The short kernel indexes row scales with i32.
+        let compact = n_in / 16 <= i32::MAX as usize / R && segs.iter().any(|&(_, n)| matches!(n, 1..=4));
         let mut slots = Vec::new();
         let mut next = 0;
         let mut groups = Vec::new();
@@ -154,7 +159,11 @@ impl I8Act {
                 groups.push((s + T * g, (len - T * g).min(T)));
                 if compact {
                     slots.push(next);
-                    next += if len <= 2 { 2 } else { T };
+                    next += match len {
+                        1 | 2 => 2,
+                        3 | 4 => 4,
+                        _ => T,
+                    };
                 }
             }
         }
@@ -229,6 +238,9 @@ impl I8Act {
                 (1, 2) => quantize_group::<1, 2>,
                 (2, 2) => quantize_group::<2, 2>,
                 (3, 2) => quantize_group::<3, 2>,
+                (1, 4) => quantize_group::<1, 4>,
+                (2, 4) => quantize_group::<2, 4>,
+                (3, 4) => quantize_group::<3, 4>,
                 _ => unreachable!(),
             };
             // SAFETY: the caller of the GEMM checked the CPU features; each group's blocks
@@ -301,7 +313,7 @@ unsafe fn quantize_group<const NP: usize, const W: usize>(
     h: *mut f32,
 ) {
     // `[plane][token][8]` quads of one block, then stored as `[plane][8][token]`.
-    debug_assert!(tokens <= W && (W == 2 || W == T));
+    debug_assert!(tokens <= W && (W == 2 || W == 4 || W == T));
     let put = |p: *mut f32, v| {
         if W == 2 {
             _mm_storeu_si64(p.cast(), _mm_castps_si128(v));
@@ -373,7 +385,7 @@ unsafe fn quantize_group<const NP: usize, const W: usize>(
                         let i = _mm512_cvtepi32_epi8(_mm512_cvttps_epi32(r));
                         _mm_storeu_si128(
                             (quads[p][c].as_mut_ptr() as *mut __m128i).add(h),
-                            _mm_xor_si128(i, _mm_set1_epi8(-128)),
+                            if W == T { _mm_xor_si128(i, _mm_set1_epi8(-128)) } else { i },
                         );
                         if p + 1 < NP {
                             *eh = _mm512_fnmadd_ps(r, _mm512_set1_ps(sp), *eh);
@@ -399,6 +411,13 @@ unsafe fn quantize_group<const NP: usize, const W: usize>(
             if W == 2 {
                 // Two rows of 32 bytes are already in the kernel's order.
                 std::ptr::copy_nonoverlapping(quads.as_ptr().cast(), dst, 64);
+            } else if W == 4 {
+                // Group the four low halves in one vector and the four
+                // high halves in the next, one token per 128-bit lane.
+                let v0 = _mm512_loadu_si512(quads.as_ptr().cast());
+                let v1 = _mm512_loadu_si512(quads.as_ptr().add(2).cast());
+                _mm512_store_si512(dst.cast(), _mm512_shuffle_i32x4::<0x88>(v0, v1));
+                _mm512_store_si512(dst.add(64).cast(), _mm512_shuffle_i32x4::<0xdd>(v0, v1));
             } else {
                 store_quads(quads, dst.cast());
             }
@@ -529,11 +548,12 @@ unsafe fn bcast4(p: *const i8) -> __m512i {
     _mm512_set1_epi32(std::ptr::read_unaligned(p as *const i32))
 }
 
-/// Two tokens by eight rows. Splitting each activation into its positive
-/// and negative parts eliminates the +128 offset without computing weight
-/// sums. Keep `kern`'s order of f32 operations over blocks and planes.
+/// Padded to two or four tokens. Each 128-bit lane holds 16 activation
+/// bytes and four partial sums. VNNI takes unsigned weights and signed
+/// activations here, so subtract 128 times the sum of each activation
+/// group before scaling. Keep the full kernel's f32 operation order.
 #[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx2,fma")]
-unsafe fn kern_pair<const S16: bool, const MIN: bool>(
+unsafe fn kern_short<const W: usize, const S16: bool, const MIN: bool>(
     tile: &Tile,
     kn: usize,
     xq: *const u8,
@@ -542,75 +562,128 @@ unsafe fn kern_pair<const S16: bool, const MIN: bool>(
     f: *mut f32,
     np: usize,
 ) {
-    let pos = _mm512_setr_epi32(0, 16, 32, 48, 64, 80, 96, 112, 1, 17, 33, 49, 65, 81, 97, 113);
-    let tok = _mm512_setr_epi32(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1);
+    // Each accumulator holds [W tokens][16/W rows].
+    let (pos, tok) = if W == 2 {
+        (
+            _mm512_setr_epi32(0, 16, 32, 48, 64, 80, 96, 112, 1, 17, 33, 49, 65, 81, 97, 113),
+            _mm512_setr_epi32(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1),
+        )
+    } else {
+        (
+            _mm512_setr_epi32(0, 16, 32, 48, 1, 17, 33, 49, 2, 18, 34, 50, 3, 19, 35, 51),
+            _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3),
+        )
+    };
+    // Gather a scale (or two adjacent scales) for each of the eight rows.
     let ix = _mm256_mullo_epi32(_mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7), _mm256_set1_epi32((kn / 16) as i32));
-    let mut acc = _mm512_i32gather_ps::<4>(pos, f);
-    // The aligned activation base and every group's even slot count
-    // make each 64-byte pair an aligned vector.
-    let pair = std::slice::from_raw_parts(xq.cast::<__m512i>(), kn / QBLOCK * np);
-    for (b, planes) in pair.chunks_exact(np).enumerate() {
-        let scales = |p: *const f32| {
-            let p = p.add(2 * b);
-            if S16 {
-                // The two scales for each row form one 64-bit word.
-                let v = _mm512_castsi512_ps(_mm512_i32gather_epi64::<4>(ix, p.cast()));
-                let even = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 0, 2, 4, 6, 8, 10, 12, 14);
-                let odd = _mm512_add_epi32(even, _mm512_set1_epi32(1));
-                [_mm512_permutexvar_ps(even, v), _mm512_permutexvar_ps(odd, v)]
-            } else {
-                let v = _mm256_i32gather_ps::<4>(p, ix);
-                [
-                    _mm512_castsi512_ps(_mm512_broadcast_i64x4(_mm256_castps_si256(v))),
-                    _mm512_setzero_ps(),
-                ]
-            }
+    let mut acc = [_mm512_i32gather_ps::<4>(pos, f), _mm512_setzero_ps()];
+    if W == 4 {
+        acc[1] = _mm512_i32gather_ps::<4>(pos, f.add(4 * T));
+    }
+    // Add adjacent pairs twice to get one sum per row and 128-bit lane.
+    let pair = |a, b| {
+        let (a, b) = (_mm512_castsi512_ps(a), _mm512_castsi512_ps(b));
+        _mm512_add_epi32(
+            _mm512_castps_si512(_mm512_shuffle_ps::<0x88>(a, b)),
+            _mm512_castps_si512(_mm512_shuffle_ps::<0xdd>(a, b)),
+        )
+    };
+    let reduce = |v: [__m512i; 4]| pair(pair(v[0], v[1]), pair(v[2], v[3]));
+    let tokens = |p: *const f32, i: usize| {
+        let v = if W == 2 {
+            _mm_castsi128_ps(_mm_loadu_si64(p.add(2 * i).cast()))
+        } else {
+            _mm_loadu_ps(p.add(4 * i))
         };
-        let tokens = |p: *const f32, i: usize| {
-            _mm512_permutexvar_ps(tok, _mm512_castps128_ps512(_mm_castsi128_ps(_mm_loadu_si64(p.add(2 * i).cast()))))
+        _mm512_permutexvar_ps(tok, _mm512_castps128_ps512(v))
+    };
+    for b in 0..kn / QBLOCK {
+        let scales = |ptr: *const f32| {
+            let p = ptr.add(2 * b);
+            let v = if S16 {
+                _mm512_castsi512_ps(_mm512_i32gather_epi64::<4>(ix, p.cast()))
+            } else {
+                _mm512_castps256_ps512(_mm256_i32gather_ps::<4>(p, ix))
+            };
+            let splat = |j: usize, h: usize| {
+                let rows = if W == 2 {
+                    _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7)
+                } else {
+                    _mm512_setr_epi32(0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3)
+                };
+                let start = (4 * j * (1 + S16 as usize) + h) as i32;
+                let indices = if S16 { _mm512_slli_epi32::<1>(rows) } else { rows };
+                _mm512_permutexvar_ps(_mm512_add_epi32(indices, _mm512_set1_epi32(start)), v)
+            };
+            [[splat(0, 0), splat(0, 1)], [splat(1, 0), splat(1, 1)]]
         };
         let s = scales(tile.s.as_ptr());
-        for (plane, &x) in planes.iter().enumerate() {
-            let posx = _mm512_subs_epu8(x, _mm512_set1_epi8(-128));
-            let negx = _mm512_subs_epu8(_mm512_set1_epi8(-128), x);
-            let dot = |r: usize| {
-                let w = _mm512_broadcast_i64x4(_mm256_loadu_si256(tile.q.as_ptr().add(r * kn + QBLOCK * b).cast()));
-                let pos = _mm512_dpbusd_epi32(_mm512_setzero_si512(), posx, w);
-                let neg = _mm512_dpbusd_epi32(_mm512_setzero_si512(), negx, w);
-                _mm512_sub_epi32(pos, neg)
+        for plane in 0..np {
+            let i = b * np + plane;
+            // The activation base is aligned to 64 bytes, and the group
+            // starts are even multiples of 32-byte blocks.
+            let x = |h: usize| _mm512_load_si512(xq.add(i * W * QBLOCK + h * 64).cast());
+            let dot = |r: usize, h: usize| {
+                let addr = tile.q.as_ptr().add(r * kn + QBLOCK * b + h * 16);
+                let w = if W == 2 {
+                    _mm512_broadcast_i64x4(_mm256_loadu_si256(addr.cast()))
+                } else {
+                    _mm512_broadcast_i32x4(_mm_loadu_si128(addr.cast()))
+                };
+                let offset = _mm512_set1_epi8(-128);
+                let bias = _mm512_dpbusd_epi32(_mm512_setzero_si512(), offset, x(h));
+                _mm512_dpbusd_epi32(_mm512_sub_epi32(_mm512_setzero_si512(), bias), _mm512_xor_si512(w, offset), x(h))
             };
-            // Add adjacent partial sums within each 128-bit lane. Two
-            // rounds leave the four rows' sums over each group of 16.
-            let pair = |a, b| {
-                let (a, b) = (_mm512_castsi512_ps(a), _mm512_castsi512_ps(b));
-                _mm512_add_epi32(
-                    _mm512_castps_si512(_mm512_shuffle_ps::<0x88>(a, b)),
-                    _mm512_castps_si512(_mm512_shuffle_ps::<0xdd>(a, b)),
-                )
-            };
-            let lo = pair(pair(dot(0), dot(1)), pair(dot(2), dot(3)));
-            let hi = pair(pair(dot(4), dot(5)), pair(dot(6), dot(7)));
-            let halves = [_mm512_shuffle_i32x4::<0x88>(lo, hi), _mm512_shuffle_i32x4::<0xdd>(lo, hi)];
-            let rows = |v| _mm512_cvtepi32_ps(_mm512_shuffle_i32x4::<0xd8>(v, v));
-            let v = if S16 {
-                let a = _mm512_fmadd_ps(rows(halves[0]), s[0], _mm512_setzero_ps());
-                _mm512_fmadd_ps(rows(halves[1]), s[1], a)
-            } else {
-                _mm512_mul_ps(rows(_mm512_add_epi32(halves[0], halves[1])), s[0])
-            };
-            acc = _mm512_fmadd_ps(v, tokens(xs, b * np + plane), acc);
+            for j in 0..W / 2 {
+                let halves = if W == 2 {
+                    // The two halves of a block alternate within the same register.
+                    let four = |r: usize| reduce(std::array::from_fn(|k| dot(r + k, 0)));
+                    let (lo, hi) = (four(0), four(4));
+                    let rows = |v| _mm512_shuffle_i32x4::<0xd8>(v, v);
+                    [
+                        rows(_mm512_shuffle_i32x4::<0x88>(lo, hi)),
+                        rows(_mm512_shuffle_i32x4::<0xdd>(lo, hi)),
+                    ]
+                } else {
+                    // Each half fills a vector. With one scale per 32, add the
+                    // halves before the reduction and skip a second set of shuffles.
+                    let half = |h: usize| {
+                        reduce(std::array::from_fn(|r| {
+                            let row = 4 * j + r;
+                            if S16 {
+                                dot(row, h)
+                            } else {
+                                _mm512_add_epi32(dot(row, 0), dot(row, 1))
+                            }
+                        }))
+                    };
+                    [half(0), if S16 { half(1) } else { _mm512_setzero_si512() }]
+                };
+                let val = if S16 {
+                    let a = _mm512_fmadd_ps(_mm512_cvtepi32_ps(halves[0]), s[j][0], _mm512_setzero_ps());
+                    _mm512_fmadd_ps(_mm512_cvtepi32_ps(halves[1]), s[j][1], a)
+                } else {
+                    _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_add_epi32(halves[0], halves[1])), s[j][0])
+                };
+                acc[j] = _mm512_fmadd_ps(val, tokens(xs, i), acc[j]);
+            }
         }
         if MIN {
             let m = scales(tile.m.as_ptr());
-            if S16 {
-                acc = _mm512_fmadd_ps(m[0], tokens(sums, 2 * b), acc);
-                acc = _mm512_fmadd_ps(m[1], tokens(sums, 2 * b + 1), acc);
-            } else {
-                acc = _mm512_fmadd_ps(m[0], tokens(sums, b), acc);
+            for j in 0..W / 2 {
+                if S16 {
+                    acc[j] = _mm512_fmadd_ps(m[j][0], tokens(sums, 2 * b), acc[j]);
+                    acc[j] = _mm512_fmadd_ps(m[j][1], tokens(sums, 2 * b + 1), acc[j]);
+                } else {
+                    acc[j] = _mm512_fmadd_ps(m[j][0], tokens(sums, b), acc[j]);
+                }
             }
         }
     }
-    _mm512_i32scatter_ps::<4>(f, pos, acc);
+    _mm512_i32scatter_ps::<4>(f, pos, acc[0]);
+    if W == 4 {
+        _mm512_i32scatter_ps::<4>(f.add(4 * T), pos, acc[1]);
+    }
 }
 
 /// `f[r][c] +=` the products of `R` rows with one group of 16 tokens over `nb` blocks of 32
@@ -789,9 +862,8 @@ pub(crate) unsafe fn gemm_rows_at<M: QMat + ?Sized>(
         acc.resize(nrg * ng * R * T, 0.0);
         let start = xa.slot(g0);
         let width = xa.slot(g0 + 1) - start;
-        let pair = width == 2;
-        debug_assert!(xa.slot(g0 + ng) == start + ng * width && (!pair || c1 - c0 <= 2));
-        let bias = (!pair).then_some(if lay.sc16 { 16 } else { 32 });
+        debug_assert!(xa.slot(g0 + ng) == start + ng * width && (width == T || c1 - c0 <= width));
+        let bias = (width == T).then_some(if lay.sc16 { 16 } else { 32 });
         let mut k0 = 0;
         while k0 < n_in {
             let kn = (n_in - k0).min(kb);
@@ -805,12 +877,21 @@ pub(crate) unsafe fn gemm_rows_at<M: QMat + ?Sized>(
                     let xf = xa.f.as_ptr().wrapping_add(pos);
                     let xh = xa.h.as_ptr().wrapping_add(2 * pos);
                     let f = acc.as_mut_ptr().add((rg * ng + g) * R * T);
-                    if pair {
-                        match (lay.sc16, lay.min32) {
-                            (false, false) => kern_pair::<false, false>(&tl, kn, xq, xs, xf, f, np),
-                            (false, true) => kern_pair::<false, true>(&tl, kn, xq, xs, xf, f, np),
-                            (true, false) => kern_pair::<true, false>(&tl, kn, xq, xs, xh, f, np),
-                            (true, true) => kern_pair::<true, true>(&tl, kn, xq, xs, xh, f, np),
+                    if width != T {
+                        macro_rules! short {
+                            ($w:literal) => {
+                                match (lay.sc16, lay.min32) {
+                                    (false, false) => kern_short::<$w, false, false>(&tl, kn, xq, xs, xf, f, np),
+                                    (false, true) => kern_short::<$w, false, true>(&tl, kn, xq, xs, xf, f, np),
+                                    (true, false) => kern_short::<$w, true, false>(&tl, kn, xq, xs, xh, f, np),
+                                    (true, true) => kern_short::<$w, true, true>(&tl, kn, xq, xs, xh, f, np),
+                                }
+                            };
+                        }
+                        match width {
+                            2 => short!(2),
+                            4 => short!(4),
+                            _ => unreachable!(),
                         }
                         continue;
                     }
@@ -913,10 +994,10 @@ mod tests {
             .collect()
     }
 
-    /// One or two tokens must have exactly the same bits as those
+    /// One to four tokens must have exactly the same bits as those
     /// lanes of a full panel. Cut both row tiles and column blocks.
     #[test]
-    fn pair_kernel_matches_full_panel() {
+    fn short_kernel_matches_full_panel() {
         if !available() {
             return;
         }
@@ -935,25 +1016,25 @@ mod tests {
             let m = GgufMatrix::from_bytes(kind, &bytes, n_out, n_in).unwrap();
             let sums = Sums::for_layouts(m.i8_layout().into_iter());
             // A full segment's one-token tail must remain in its full
-            // panel. Include an empty segment and a full group after pairs.
-            let segs = [(0, 0), (0, 1), (1, 17), (18, 2), (20, 1), (21, 9)];
+            // panel. Include an empty segment and a full group after short groups.
+            let segs = [(0, 0), (0, 1), (1, 17), (18, 2), (20, 3), (23, 4), (27, 5)];
             let x = input(t, n_in);
             for np in 1..=MAX_PLANES {
                 let xa = I8Act::new(&x, t, n_in, np, sums);
                 let mut full = vec![0.0; t * n_out];
                 unsafe { gemm_rows(&m, &xa, 0, t, 0, n_out, full.as_mut_ptr()) };
                 let (packed, base) = I8Act::segments(&x, n_in, &segs, np, sums);
-                assert_eq!(base, [0, 0, 16, 48, 64, 80]);
-                assert_eq!(packed.slots, [0, 2, 18, 34, 36, 38, 54]);
-                assert_eq!(packed.q.len() - packed.qo, 54 * n_in * np);
-                assert_eq!(packed.s.len(), 54 * (n_in / QBLOCK) * np);
+                assert_eq!(base, [0, 0, 16, 48, 64, 80, 96]);
+                assert_eq!(packed.slots, [0, 2, 18, 34, 36, 40, 44, 60]);
+                assert_eq!(packed.q.len() - packed.qo, 60 * n_in * np);
+                assert_eq!(packed.s.len(), 60 * (n_in / QBLOCK) * np);
                 let mut result = vec![f32::NAN; t * n_out];
                 for ((start, count), c0) in segs.into_iter().zip(base) {
                     unsafe { gemm_rows_at(&m, &packed, c0, c0 + count, 3, 18, result.as_mut_ptr(), start) };
                 }
                 for (i, v) in result.iter().enumerate() {
                     let (c, r) = (i / n_out, i % n_out);
-                    if c < 30 && (3..18).contains(&r) {
+                    if (3..18).contains(&r) {
                         assert_eq!(v.to_bits(), full[i].to_bits(), "{kind} {np} planes ({r},{c})");
                     } else {
                         assert!(v.is_nan());
