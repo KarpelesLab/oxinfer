@@ -611,13 +611,13 @@ pub const CATALOG: &[Model] = &[
     Model::new(crate::ajax::MLX4, Kind::Chat, 9.0, 8.40, QWEN_VL)
         .family("Qwen3.5-9B")
         .fixed(Format::Q4, "MLX 4-bit")
-        .memory(10.60)
-        .speed(8.55, 32)
+        .memory(14.69)
+        .speed(9.71, 32)
         .note("Ajax-9B by PewDiePie. Mixed 4/8-bit MLX with the bundled Odysseus agent adapter. The 8-bit projections expand to BF16."),
     Model::new(crate::ajax::MLX8, Kind::Chat, 9.0, 11.28, QWEN_VL)
         .family("Qwen3.5-9B")
         .fixed(Format::Q8, "MLX 8-bit")
-        .memory(19.67)
+        .memory(20.81)
         .speed(16.22, 32)
         .note("Ajax-9B by PewDiePie. MLX with the bundled Odysseus agent adapter. The 8-bit projections expand to BF16."),
     Model::new(crate::ajax::GPTQ, Kind::Chat, 9.0, 12.26, QWEN_VL)
