@@ -138,7 +138,7 @@ does (`kind` option to override it).
 
 **Working across tools**. Chat, Image and Speak keep working while you visit
 another page in the native app. A dot marks a tool with a request in progress.
-The chat transcript, drafts, latest image result and speech clips stay in this
+The chat transcript, drafts, recent image results and speech clips stay in this
 tab. Leaving Speak pauses playback. Audio completed in the background waits
 for you to play it. Dismissing a result here keeps its server file available
 in Files until it expires. Changing the chat model starts a new conversation.
@@ -227,6 +227,23 @@ Markdown headings, lists, tables and code blocks. **Plain text** shows
 the original response. Links, image references and raw HTML remain text.
 **Copy reply** copies the original response in either view. **Copy code**
 copies a single block without its fences.
+
+### Comparing images
+
+In the native web app, **Recent results** keeps up to twelve runs in the
+current tab. A batch or set of layers counts as one run. Older runs are
+dropped when the encoded images and prompt history exceed 32 MiB. The
+latest result is always retained. Reloading or signing in again clears
+the history. **Dismiss result** and **Keep only this result** leave
+temporary server files in Files until deletion or expiry.
+
+Select a result and choose another of the same dimensions in **Compare
+with**. Move the slider to reveal the comparison on the left and the
+selected result on the right. The active model and draft stay unchanged.
+**Original prompt** lets you copy the prompt or reuse it. You can also
+reuse the selected seed, apply the LoRA mix when those adapters are
+available, or start a new edit with **Use as input**. A server file keeps
+its ID when its download link is renewed.
 
 ### Stable Diffusion LoRAs
 

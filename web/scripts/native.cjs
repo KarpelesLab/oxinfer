@@ -295,6 +295,21 @@ async function smoke(page, url) {
   assert.equal(controlled.control_scale, 0.75);
   assert.equal(controlled.control_end, 0.8);
   assert.equal(controlled.mask, 'file-image0');
+  await label('Image description').fill('unsent image prompt');
+  await select('Recent results', '1');
+  assert.equal(await label('Image description').inputValue(), 'unsent image prompt');
+  assert.match(await link('Save as PNG').getAttribute('href'), /file-image1/);
+  await page.getByText('Seed 6', { exact: true }).waitFor();
+  await page.getByText('Original prompt', { exact: true }).click();
+  await button('Reuse prompt').click();
+  assert.equal(await label('Image description').inputValue(), 'Lake');
+  await select('Compare with', '2');
+  await label('Image comparison').fill('35');
+  assert.match(await label('Image comparison').getAttribute('aria-valuetext'), /35% of result 2/);
+  await button('Dismiss result').click();
+  assert.equal(await label('Image comparison').count(), 0);
+  assert.equal(await label('Recent results').count(), 0);
+  assert.match(await link('Save as PNG').getAttribute('href'), /file-image0/);
   await select('Image model', 'flux');
   await select('Reuse control image', 'file-1');
   // A slow local image must not override a later selection or Clear.
@@ -357,6 +372,9 @@ async function smoke(page, url) {
   assert.deepEqual(requests['/v1/images/generations'].original_size, [768, 1024]);
   assert.deepEqual(requests['/v1/images/generations'].negative_target_size, [384, 512]);
   await page.getByText('LoRA ink × -0.25', { exact: true }).waitFor();
+  await button('Clear LoRAs').click();
+  await button('Reuse LoRAs').click();
+  assert.equal(await label('ink scale').inputValue(), '-0.25');
   await button('Remove light').click();
   await label('ink scale').fill('0');
   await button('Use as input').click();
@@ -365,6 +383,8 @@ async function smoke(page, url) {
   assert.deepEqual(JSON.parse(requests['/v1/images/edits'].get('loras')), [{ id: 'ink', scale: 0 }]);
   assert.equal(requests['/v1/images/edits'].get('crops_coords_top_left'), '0,10');
   await page.getByText('LoRA ink × 0', { exact: true }).waitFor();
+  await button('Keep only this result').click();
+  assert.equal(await label('Recent results').count(), 0);
   for (const id of sd.lora_ids.slice(1, 8)) await select('Add LoRA', id);
   assert.ok(await label('Add LoRA').isDisabled());
   await button('Clear LoRAs').click();

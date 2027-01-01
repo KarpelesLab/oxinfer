@@ -253,15 +253,19 @@ export class HttpImage {
     });
     if (failure) throw new Error(failure);
     if (images.size !== count) throw new Error(layered ? `Received ${images.size} of ${count} layers.` : 'The server returned no image.');
+    const files = [];
     const urls = Array.from({ length: count }, (_, i) => {
       const v = images.get(i);
-      return v.file_id ? this.api.files.png(v, `image-${i + 1}.png`) : 'data:image/png;base64,' + v.b64_json;
+      if (!v.file_id) return 'data:image/png;base64,' + v.b64_json;
+      const file = this.api.files.remember(v, { name: `image-${i + 1}.png`, type: 'image/png' });
+      files.push({ ...file });
+      return file.download_url;
     });
     const size = await imageSize(urls[0]);
     signal.throwIfAborted();
     const item = (url, i) => ({ ...size, ...details(images.get(i), p.seed), url });
-    if (layered) return { ...size, ...details(images.get(0), p.seed), layers: urls };
-    return { ...item(urls[0], 0), ...(count > 1 ? { batch: urls.map(item) } : {}) };
+    if (layered) return { ...size, ...details(images.get(0), p.seed), layers: urls, files };
+    return { ...item(urls[0], 0), files, ...(count > 1 ? { batch: urls.map(item) } : {}) };
   }
 
   stop() {

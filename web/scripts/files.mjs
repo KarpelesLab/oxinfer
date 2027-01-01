@@ -3,6 +3,34 @@
 import assert from 'node:assert/strict';
 import { HttpApi } from '../src/lib/api.js';
 import { LARGE_MEDIA, appendMedia, signedUrl } from '../src/lib/files.js';
+import { addImageResult, refreshImageLinks, resultFile } from '../src/lib/imageHistory.js';
+
+{
+  const old = { id: 1, description: '', url: 'old' };
+  const batch = { id: 2, description: '', url: 'raw', batch: [{ url: 'raw' }, { url: 'next' }] };
+  assert.deepEqual(addImageResult([old], batch, 10), [batch, old]);
+  assert.deepEqual(addImageResult([old], batch, 9), [batch]);
+  assert.deepEqual(addImageResult([batch], { ...old, layers: ['a', 'b', 'c'] }, 9).length, 1);
+  let entries = [];
+  for (let id = 1; id <= 20; id++) entries = addImageResult(entries, { ...old, id });
+  assert.equal(entries.length, 12);
+  assert.equal(entries.at(-1).id, 9);
+  const asset = { file_id: 'file-A', download_url: 'raw', url_expires_at: 1 };
+  batch.files = [asset];
+  const lookup = async id => ({ file_id: id, download_url: 'fresh', url_expires_at: 9e9 });
+  await refreshImageLinks(batch, { lookup });
+  assert.equal(batch.batch[0].url, 'fresh');
+  assert.equal(batch.url, 'fresh');
+  assert.equal(batch.batch[1].url, 'next');
+  assert.equal(resultFile(batch, 'fresh').file_id, 'file-A');
+  const layers = { layers: ['fresh', 'raw'], files: [{ ...asset, download_url: 'raw', url_expires_at: 1 }] };
+  await assert.rejects(refreshImageLinks(layers, { lookup: () => lookup('file-B') }), /ID changed/);
+  assert.equal(layers.layers[1], 'raw');
+  await refreshImageLinks(layers, { lookup });
+  assert.equal(layers.layers[1], 'fresh');
+  asset.expires_at = 1;
+  await assert.rejects(refreshImageLinks(batch, { lookup }), /expired/);
+}
 
 globalThis.document = { baseURI: 'https://local.example/ui/' };
 globalThis.location = { hash: '' };

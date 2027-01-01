@@ -5,11 +5,14 @@ import SettingsPanel from './SettingsPanel.vue';
 // LCM-LoRA, 4 steps), image-to-image and inpainting with a mask. With `native`, the image models
 // of the oxinfer server instead (Stable Diffusion, FLUX.1, Qwen-Image, OmniGen2, ...), through
 // /v1/images/generations and /v1/images/edits: the same page, another session (lib/image.js).
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import { computed, nextTick, onActivated, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { Oxinfer, WebGpuHost, hasJspi } from '../lib/oxinfer.js';
 import { cachedBytes, loadDiffusersFromFolder, loadDiffusersFromUrl, loadLoras, sourceBase, splitLoras } from '../lib/loader.js';
 import { HttpImage, WasmImage, imageFeatures, imageSize, sizeFields, validImageSeed, wasmImageOptions } from '../lib/image.js';
 import { store, modelsOf } from '../lib/native.js';
+import { expired, linkExpired } from '../lib/files.js';
+import { addImageResult, refreshImageLinks, resultFile } from '../lib/imageHistory.js';
+import CopyText from './CopyText.vue';
 import ImageOptions from './ImageOptions.vue';
 import SdxlSizeHints from './SdxlSizeHints.vue';
 import FileSource from './FileSource.vue';
@@ -83,6 +86,60 @@ const seed = ref(params.get('seed') ?? '42');
 const randomSeed = ref(params.get('seed') === null);
 const step = reactive({ i: 0, n: 0 });
 const result = ref(null);
+const recent = ref([]);
+const comparing = ref(null);
+const split = ref(50);
+const compareOptions = computed(() => result.value?.url ? recent.value.filter(item =>
+  item !== result.value && item.url && item.width === result.value.width && item.height === result.value.height) : []);
+const resultError = ref('');
+let serial = 0;
+const links = new AbortController();
+onBeforeUnmount(() => links.abort());
+onActivated(() => {
+  if (result.value) renew(result.value);
+  if (comparing.value) renew(comparing.value);
+});
+
+async function renew(entry) {
+  try {
+    await refreshImageLinks(entry, store.api.files, links.signal);
+    return !links.signal.aborted;
+  } catch (err) {
+    if (!links.signal.aborted && (result.value === entry || comparing.value === entry)) resultError.value = err.message;
+    return false;
+  }
+}
+
+function showResult(item) {
+  result.value = item;
+  comparing.value = null;
+  resultError.value = '';
+  visibleLayers.value = item?.layers?.map((_, i) => i) || [];
+  if (item) renew(item);
+}
+function dismissResult() {
+  recent.value = recent.value.filter(item => item !== result.value);
+  showResult(recent.value[0] || null);
+}
+function compareWith(e) {
+  resultError.value = '';
+  split.value = 50;
+  comparing.value = compareOptions.value.find(item => item.id === Number(e.target.value)) || null;
+  if (comparing.value) renew(comparing.value);
+}
+
+async function checkDownload(event, url) {
+  const entry = result.value;
+  const file = resultFile(entry, url);
+  if (!file || (!linkExpired(file) && !expired(file))) return;
+  event.preventDefault();
+  const name = event.currentTarget.download;
+  if (!await renew(entry) || result.value !== entry) return;
+  const a = document.createElement('a');
+  a.href = file.download_url;
+  a.download = name;
+  a.click();
+}
 const visibleLayers = ref([]);
 const layerCount = ref(4);
 const resolution = ref(640);
@@ -374,9 +431,20 @@ function clearInput() {
 
 // Keep the server's original PNG bytes for another edit or a download,
 // including transparent pixels that a canvas round trip could change.
-function useInput(url) {
+async function useInput(url) {
+  const entry = result.value;
+  const file = resultFile(entry, url);
+  if (file && (expired(file) || linkExpired(file))) {
+    const active = session.value;
+    const ticket = Symbol();
+    pending.image = ticket;
+    const ok = await renew(entry);
+    if (pending.image !== ticket) return;
+    pending.image = null;
+    if (!ok || active !== session.value || result.value !== entry || busy.value) return;
+    url = file.download_url;
+  }
   pending.image = pending.mask = null;
-  const file = store.api.files.items.find((f) => f.download_url === url);
   inputImg.value = { ...file, url, width: result.value.width, height: result.value.height };
   maskImg.value = null;
   error.value = '';
@@ -418,7 +486,7 @@ async function generate() {
   phase.value = 'generating';
   if (randomSeed.value) seed.value = String(Math.floor(Math.random() * 2 ** 31));
   const requestedSeed = props.native ? seed.value : Number(seed.value);
-  const description = promptText.value;
+  const description = features.value.upscale ? '' : promptText.value;
   Object.assign(step, { i: 0, n: props.native ? 0 : runSteps.value });
   nativeStage.value = null;
   if (!props.native) {
@@ -472,8 +540,8 @@ async function generate() {
     const secs = (performance.now() - t0) / 1e3;
     if (session.value !== active) return;
     if (props.native) {
-      visibleLayers.value = img.layers?.map((_, i) => i) || [];
-      result.value = { ...img, model: nativeModel.value, secs, description };
+      recent.value = addImageResult(recent.value, { ...img, id: ++serial, model: nativeModel.value, secs, description });
+      showResult(recent.value[0]);
     } else {
       draw(img);
       result.value = { width: img.width, height: img.height, secs, seed: requestedSeed, description, loras: img.loras, sizes: img.sizes };
@@ -762,8 +830,43 @@ onMounted(async () => {
 
     <section class="canvas-pane" aria-label="Image">
       <div class="stage">
+        <div v-if="native && recent.length > 1" class="history">
+          <label>Recent results
+            <select class="field" aria-label="Recent results" :disabled="busy" :value="result.id"
+              @change="showResult(recent.find(item => item.id === Number($event.target.value)))">
+              <option v-for="item in recent" :key="item.id" :value="item.id">
+                #{{ item.id }} · {{ item.model }} · {{ item.description.trim().slice(0, 48) || item.width + ' × ' + item.height }}
+              </option>
+            </select>
+          </label>
+          <label v-if="compareOptions.length">Compare with
+            <select class="field" aria-label="Compare with" :value="comparing?.id || ''" :disabled="busy" @change="compareWith">
+              <option value="">Off</option>
+              <option v-for="item in compareOptions" :key="item.id" :value="item.id">
+                #{{ item.id }} · {{ item.model }}<template v-if="item.seed != null"> · Seed {{ item.seed }}</template>
+              </option>
+            </select>
+          </label>
+          <button type="button" class="link" :disabled="busy" @click="comparing = null; recent = [result]">Keep only this result</button>
+        </div>
+        <p v-if="resultError" role="alert" class="error">{{ resultError }}</p>
         <canvas v-if="!native" v-show="result" ref="canvas" class="picture" :aria-label="result ? `Generated image: ${result.description}` : ''"></canvas>
-        <img v-else-if="result?.url" :src="result.url" class="picture" :alt="result.description || 'Generated image'" />
+        <template v-else-if="result?.url">
+          <div class="comparison" :style="{ maxWidth: Math.min(768, result.width) + 'px' }">
+            <img :src="result.url" class="picture" :alt="result.description || 'Generated image'" />
+            <template v-if="comparing">
+              <img :src="comparing.url" class="reference checker" :alt="comparing.description || 'Comparison image'"
+                :style="{ clipPath: 'inset(0 ' + (100 - split) + '% 0 0)' }" />
+              <span class="divider" :style="{ left: split + '%' }"></span>
+            </template>
+          </div>
+          <div v-if="comparing" class="wipe">
+            <span>#{{ comparing.id }}</span>
+            <input v-model.number="split" type="range" min="0" max="100" aria-label="Image comparison"
+              :aria-valuetext="`${split}% of result ${comparing.id}, ${100 - split}% of result ${result.id}`" />
+            <span>#{{ result.id }}</span>
+          </div>
+        </template>
         <template v-else-if="result?.layers">
           <h2>{{ result.layers.length }} {{ result.layers.length === 1 ? 'layer' : 'layers' }} · back to front</h2>
           <div class="layer-stack checker" :style="{ aspectRatio: result.width + ' / ' + result.height }">
@@ -776,7 +879,7 @@ onMounted(async () => {
               <label class="inline"><input v-model="visibleLayers" type="checkbox" :value="i" />
                 <img class="checker" :src="url" alt="" /> Layer {{ i }}
               </label>
-              <a class="link" :href="url" :download="`oxinfer-${result.seed ?? 'image'}-layer-${i}.png`">Save layer {{ i }} as PNG</a>
+              <a class="link" :href="url" @click="checkDownload($event, url)" :download="`oxinfer-${result.seed ?? 'image'}-layer-${i}.png`">Save layer {{ i }} as PNG</a>
               <button v-if="features.edit" type="button" class="link" :disabled="busy" @click="useInput(url)">Use as input</button>
             </li>
           </ol>
@@ -793,7 +896,7 @@ onMounted(async () => {
           {{ native ? nativeLine : step.i < step.n ? `Denoising, step ${step.i + 1} of ${step.n}…` : 'Decoding the image…' }}
         </p>
         <div v-if="result?.batch" class="row-actions wrap">
-          <button v-for="(item, i) in result.batch" :key="i" type="button" class="quiet" :aria-pressed="item.url === result.url" @click="Object.assign(result, item)">Image {{ i + 1 }}</button>
+          <button v-for="(item, i) in result.batch" :key="i" type="button" class="quiet" :disabled="busy || reading" :aria-pressed="item.url === result.url" @click="Object.assign(result, item)">Image {{ i + 1 }}</button>
         </div>
         <div v-if="result && phase !== 'generating'" class="meta">
           <span>{{ result.width }} × {{ result.height }}</span>
@@ -815,15 +918,25 @@ onMounted(async () => {
           <span v-else>{{ result.secs.toFixed(1) }} s</span>
           <span v-if="result.seed != null">Seed {{ result.seed }}</span>
           <span v-for="lora in result.loras" :key="lora.id">LoRA {{ lora.id }} × {{ lora.scale }}</span>
+          <button v-if="native && result.loras?.length && result.loras.every(l => features.loraIds.includes(l.id))"
+            type="button" class="link" :disabled="busy" @click="loras = result.loras.map(({ id, scale }) => ({ id, scale }))">Reuse LoRAs</button>
           <button v-if="native && result.seed != null && !features.upscale" type="button" class="link" @click="reuseSeed">Reuse seed</button>
           <button v-if="!native" class="link" type="button" @click="save">Save as PNG</button>
-          <template v-else-if="result.url">
+          <template v-else>
             <span v-if="result.model && result.model !== nativeModel" class="hint">Made with {{ result.model }}</span>
-            <button type="button" class="link" :disabled="busy" @click="result = null">Dismiss result</button>
-            <a class="link" :href="result.url" :download="`oxinfer-${result.seed ?? 'image'}.png`">Save as PNG</a>
-            <button v-if="features.edit" class="link" type="button" @click="useInput(result.url)">Use as input</button>
+            <button type="button" class="link" :disabled="busy" @click="dismissResult">Dismiss result</button>
+            <a v-if="result.url" class="link" :href="result.url" @click="checkDownload($event, result.url)" :download="`oxinfer-${result.seed ?? 'image'}.png`">Save as PNG</a>
+            <button v-if="result.url && features.edit" class="link" type="button" :disabled="busy" @click="useInput(result.url)">Use as input</button>
           </template>
         </div>
+        <details v-if="native && result?.description && !busy" class="more result-prompt">
+          <summary>Original prompt</summary>
+          <p>{{ result.description }}</p>
+          <div class="actions">
+            <CopyText label="Copy original prompt" :text="result.description" />
+            <button v-if="!features.upscale" type="button" class="link" @click="promptText = result.description">Reuse prompt</button>
+          </div>
+        </details>
       </div>
       <form class="composer" @submit.prevent="generate">
         <textarea
@@ -978,6 +1091,17 @@ button:disabled {
   overflow-wrap: anywhere;
   padding: 1.5rem clamp(1rem, 4vw, 3rem);
 }
+.history, .wipe { display: flex; gap: .6rem; font-size: .88rem; align-items: baseline; }
+.history { margin-bottom: 1rem; flex-wrap: wrap; align-items: end; }
+.history label { min-width: 0; flex: 1 1 12rem; max-width: 23rem; }
+.history select { margin-top: .25rem; text-overflow: ellipsis; }
+.comparison { position: relative; }
+.comparison .picture { width: 100%; }
+.reference { position: absolute; inset: 0; width: 100%; height: 100%; }
+.divider { position: absolute; top: 0; bottom: 0; border-left: 2px solid white; box-shadow: 0 0 3px #0009; }
+.wipe { max-width: 768px; align-items: center; margin: .75rem 0; }
+.wipe input { flex: 1; min-width: 0; accent-color: var(--verdigris); }
+.result-prompt p { white-space: pre-wrap; }
 .thumb {
   display: block;
   max-width: 100%;
