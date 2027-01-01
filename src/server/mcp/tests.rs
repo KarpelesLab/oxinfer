@@ -1049,13 +1049,39 @@ fn edit_a_generated_file_and_read_the_result_without_inline_media() {
     let dir = TestDir::new("mcp-reference-edit");
     let path = dir.join("tiny");
     crate::sd::tiny::write_pipeline(&path).unwrap();
-    let api = server(&dir, &format!("api_key=boot;threads=2;model=paint={},device=cpu", path.display()));
+    let adapter = dir.join("private-weights.safetensors");
+    crate::sd::tiny::write_lora(&adapter).unwrap();
+    let api = server(
+        &dir,
+        &format!(
+            "api_key=boot;threads=2;model=paint={},device=cpu,lora.ink={}",
+            path.display(),
+            adapter.display()
+        ),
+    );
     let user = api.add_key(None, crate::server::KeyRole::User).unwrap();
     let call = |name: &str, args: Value, key: &str| rpc(&api, "tools/call", json!({"name":name,"arguments":args}), key)["result"].clone();
+    let list = call(
+        "oxinfer_models",
+        json!({"compact":true,"lora_id":"ink","action":"oxinfer_edit_image"}),
+        &user,
+    );
+    let model = &list["structuredContent"]["models"][0];
+    assert_eq!(model["id"], "paint", "{list}");
+    assert_eq!(model["lora_ids"], json!(["ink"]));
+    assert!(!list.to_string().contains("private-weights"));
+    let invalid = call(
+        "oxinfer_generate_image",
+        json!({"model":"paint","prompt":"cat","size":"64x64","steps":2,"loras":[{"id":"other"}]}),
+        &user,
+    );
+    assert_eq!(invalid["isError"], true);
+    assert_eq!(invalid["structuredContent"]["http_status"], 400);
+    assert!(!invalid.to_string().contains("private-weights"));
     let generated = call(
         "oxinfer_generate_image",
         json!({"model":"paint","prompt":"cat","size":"64x64","steps":2,
-        "seed":42,"file_mode":"reference"}),
+        "seed":42,"file_mode":"reference","loras":[{"id":"ink","scale":0.75}]}),
         &user,
     );
     let check = |result: &Value| {
@@ -1074,17 +1100,26 @@ fn edit_a_generated_file_and_read_the_result_without_inline_media() {
         (item["file_id"].clone(), output.body)
     };
     let (first, _) = check(&generated);
+    assert_eq!(
+        generated["structuredContent"]["data"][0]["loras"],
+        json!([{"id":"ink","scale":0.75}])
+    );
     let mut args = json!({"model":"paint","prompt":"dog","size":"64x64","steps":2,"seed":47,"strength":1.0,
-        "image":first,"file_mode":"reference"});
+        "image":first,"file_mode":"reference","loras":[{"id":"ink","scale":-0.5}]});
     let denied = call("oxinfer_edit_image", args.clone(), "boot");
     assert_eq!(denied["structuredContent"]["http_status"], 404);
     let edited = call("oxinfer_edit_image", args.clone(), &user);
     let (second, png) = check(&edited);
+    assert_eq!(edited["structuredContent"]["data"][0]["loras"], args["loras"]);
     assert_ne!(first, second);
     args.as_object_mut().unwrap().remove("file_mode");
     let inline = call("oxinfer_edit_image", args, &user);
     assert_eq!(inline["content"][1]["type"], "image");
     assert_eq!(inline["content"][1]["data"], crate::b64::encode(&png));
+    assert_eq!(
+        inline["structuredContent"]["data"][0]["loras"],
+        edited["structuredContent"]["data"][0]["loras"]
+    );
     assert!(inline["structuredContent"]["data"][0]["image_id"].is_string());
 }
 
