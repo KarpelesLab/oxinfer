@@ -6,9 +6,13 @@
 
 use crate::Args;
 use anyhow::{Context, Result, bail};
+#[cfg(feature = "media")]
 use oxinfer::engine::Flow;
 use oxinfer::tts::{Audio, split_sentences};
-use oxinfer::zonos::{Zonos, ZonosOptions, ZonosSpeak};
+use oxinfer::zonos::ZonosOptions;
+use oxinfer::zonos::small::{Small, Speak, Text};
+#[cfg(feature = "media")]
+use oxinfer::zonos::{Zonos, ZonosSpeak};
 use std::io::Read;
 use std::time::Instant;
 
@@ -38,39 +42,12 @@ fn write_audio(out: &std::path::Path, dump_pcm: Option<&std::path::Path>, audio:
     Ok(())
 }
 
+#[cfg(feature = "media")]
 pub fn run(args: &Args) -> Result<()> {
     if args.decode_tokens.is_some() || args.snac_encode.is_some() || args.decode_codes.is_some() {
         bail!("--decode-tokens, --snac-encode and --decode-codes are for Orpheus and SNAC models");
     }
-    let stdin = || -> Result<String> {
-        let mut t = String::new();
-        std::io::stdin().read_to_string(&mut t)?;
-        Ok(t)
-    };
-    let mut texts: Vec<String> = Vec::new();
-    match args.speak.as_deref() {
-        Some("-") => texts.push(stdin()?),
-        Some(t) => texts.push(t.to_string()),
-        None => {}
-    }
-    texts.extend(args.speak_more.iter().cloned());
-    if let Some(f) = &args.speak_file {
-        let all = if f.as_os_str() == "-" {
-            stdin()?
-        } else {
-            std::fs::read_to_string(f).with_context(|| format!("read {}", f.display()))?
-        };
-        texts.extend(all.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string));
-    }
-    if texts.is_empty() {
-        bail!("--speak TEXT or --speak-file FILE: nothing to say");
-    }
-    let batch = texts.len() > 1 || args.speak_file.is_some() || args.speak_split;
-    let texts: Vec<String> = if args.speak_split {
-        texts.iter().flat_map(|t| split_sentences(t, 240)).collect()
-    } else {
-        texts.iter().map(|t| t.trim().to_string()).collect()
-    };
+    let (texts, batch) = utterances(args)?;
     let mut so = match &args.speak_json {
         Some(j) => ZonosSpeak::from_json(j)?,
         None => ZonosSpeak::default(),
@@ -178,6 +155,192 @@ pub fn run(args: &Args) -> Result<()> {
             sample_rate: info.sample_rate,
         };
         write_audio(&out, args.dump_pcm.as_deref(), &audio)?;
+    }
+    Ok(())
+}
+
+fn utterances(args: &Args) -> Result<(Vec<String>, bool)> {
+    let stdin = || -> Result<String> {
+        let mut t = String::new();
+        std::io::stdin().read_to_string(&mut t)?;
+        Ok(t)
+    };
+    let mut texts: Vec<String> = Vec::new();
+    match args.speak.as_deref() {
+        Some("-") => texts.push(stdin()?),
+        Some(t) => texts.push(t.to_string()),
+        None => {}
+    }
+    texts.extend(args.speak_more.iter().cloned());
+    if let Some(f) = &args.speak_file {
+        let all = if f.as_os_str() == "-" {
+            stdin()?
+        } else {
+            std::fs::read_to_string(f).with_context(|| format!("read {}", f.display()))?
+        };
+        texts.extend(all.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string));
+    }
+    if texts.is_empty() {
+        bail!("--speak TEXT or --speak-file FILE: nothing to say");
+    }
+    let batch = texts.len() > 1 || args.speak_file.is_some() || args.speak_split;
+    let texts: Vec<String> = if args.speak_split {
+        texts.iter().flat_map(|t| split_sentences(t, 240)).collect()
+    } else {
+        texts.iter().map(|t| t.trim().to_string()).collect()
+    };
+    if texts.is_empty() || texts.iter().any(String::is_empty) {
+        bail!("--speak needs non-empty text");
+    }
+    Ok((texts, batch))
+}
+
+pub fn small(args: &Args) -> Result<()> {
+    use oxinfer::voice_isolator::load_audio;
+
+    let speech = args.speak.is_some() || args.speak_file.is_some();
+    let transcribe = args.transcribe.is_some();
+    if args.chat || args.tools || args.think || !args.images.is_empty() || !args.videos.is_empty() {
+        bail!("ZONOS3-Small accepts one question with optional audio, speech synthesis or transcription");
+    }
+    if speech && (transcribe || args.prompt.is_some()) || (speech || transcribe) && !args.audios.is_empty() {
+        bail!("choose --speak, --transcribe or --audio FILE -p QUESTION");
+    }
+    if !speech && (!args.ref_audio.is_empty() || !args.ref_text.is_empty() || args.speak_json.is_some()) {
+        bail!("--ref-audio, --ref-text and --speak-json require --speak or --speak-file");
+    }
+    if args.voice.is_some() {
+        bail!("ZONOS3-Small has no stock voices. Describe one with --system or supply --ref-audio");
+    }
+    if args.translate && !transcribe || args.language.is_some() && !args.translate {
+        bail!("use --transcribe FILE --translate [--language TARGET]");
+    }
+    let mut lo = ZonosOptions::default();
+    lo.cache_dir = args.cache_dir.clone();
+    lo.decoder = args.snac.clone();
+    lo.threads = args.threads;
+    lo.exact = false;
+    let load = || -> Result<Small> {
+        let t = Instant::now();
+        let m = Small::load(&args.model.to_string_lossy(), &lo)?;
+        eprintln!(
+            "[ZONOS3-Small, {:.2} GB, CPU, loaded in {:.2}s]",
+            m.weight_bytes() as f64 / 1e9,
+            t.elapsed().as_secs_f64()
+        );
+        Ok(m)
+    };
+    if speech {
+        let (texts, batch) = utterances(args)?;
+        let mut o: Speak = args
+            .speak_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .context("--speak-json")?
+            .unwrap_or_default();
+        if args.speak_stream {
+            bail!("ZONOS3-Small decodes complete utterances. Use --speak-split for long passages");
+        }
+        o.instructions = args.system.clone().or(o.instructions);
+        o.seed = args.seed;
+        o.temperature = args.temperature_set.unwrap_or(o.temperature);
+        o.top_p = args.top_p_set.unwrap_or(o.top_p);
+        o.top_k = args.top_k_set.unwrap_or(o.top_k);
+        o.repetition_penalty = args.repetition_penalty.unwrap_or(o.repetition_penalty);
+        o.max_frames = args.max_tokens_set.unwrap_or(o.max_frames);
+        if !args.ref_text.is_empty() {
+            o.transcripts = args.ref_text.clone();
+        }
+        if args.ref_audio.len() > 16 || !o.transcripts.is_empty() && o.transcripts.len() != args.ref_audio.len() {
+            bail!("give up to 16 --ref-audio clips, optionally with one --ref-text each");
+        }
+        if o.generate && !args.ref_audio.is_empty() {
+            bail!("sound generation does not use voice references");
+        }
+        o.references = args.ref_audio.iter().map(|p| load_audio(p)).collect::<Result<_>>()?;
+        let z = load()?;
+        let out = args.output.clone().unwrap_or_else(|| "speech.wav".into());
+        let mut joined = Audio {
+            samples: Vec::new(),
+            sample_rate: 44100,
+        };
+        for (i, text) in texts.iter().enumerate() {
+            let speech = z.speak(text, &o)?;
+            eprintln!(
+                "[{} frames in {:.2}s, RTF {:.2}]",
+                speech.stats.frames,
+                speech.stats.total_secs,
+                speech.stats.rtf()
+            );
+            if args.show_tokens {
+                eprintln!("[tokens {:?}]", speech.tokens);
+            }
+            if args.speak_split {
+                joined.sample_rate = speech.audio.sample_rate;
+                joined.samples.extend(speech.audio.samples);
+            } else if batch {
+                write_audio(&numbered(&out, i + 1), None, &speech.audio)?;
+            } else {
+                write_audio(&out, args.dump_pcm.as_deref(), &speech.audio)?;
+            }
+        }
+        if args.speak_split {
+            write_audio(&out, args.dump_pcm.as_deref(), &joined)?;
+        }
+        return Ok(());
+    }
+    let mut o = Text::default();
+    o.temperature = args.temperature_set.unwrap_or(o.temperature);
+    o.top_p = args.top_p_set.unwrap_or(o.top_p);
+    o.top_k = args.top_k_set.unwrap_or(o.top_k);
+    o.seed = args.seed;
+    o.max_tokens = args.max_tokens_set.unwrap_or(o.max_tokens);
+    o.instructions = args.system.clone();
+    if let Some(first) = &args.transcribe {
+        if args.timestamps
+            || args.word_timestamps
+            || args.beam.is_some()
+            || args.transcript_mode.is_some()
+            || !matches!(args.format.as_deref(), None | Some("text" | "json"))
+        {
+            bail!("ZONOS3-Small supports --format text or json without timestamps, beam search or transcript modes");
+        }
+        o.instructions = o
+            .instructions
+            .or_else(|| args.initial_prompt.clone())
+            .or_else(|| args.prompt.clone());
+        o.language = args
+            .translate
+            .then(|| args.language.clone().unwrap_or_else(|| "English".to_string()));
+        let z = load()?;
+        let mut records = Vec::new();
+        for path in std::iter::once(first).chain(&args.transcribe_more) {
+            let (pcm, rate) = load_audio(path)?;
+            let text = z.transcribe(&pcm, rate, &o)?;
+            if args.format.as_deref() == Some("json") {
+                records.push(serde_json::json!({"file":path,"text":text}));
+            } else {
+                println!("{text}");
+            }
+        }
+        match records.as_slice() {
+            [] => (),
+            [one] => println!("{one}"),
+            _ => println!("{}", serde_json::Value::Array(records)),
+        }
+    } else {
+        let question = args
+            .prompt
+            .as_deref()
+            .filter(|q| !q.trim().is_empty())
+            .context("ZONOS3-Small needs --speak TEXT, --transcribe FILE, or -p QUESTION [--audio FILE]")?;
+        let (pcm, rate) = match args.audios.as_slice() {
+            [] => (Vec::new(), 44100),
+            [p] => load_audio(p)?,
+            _ => bail!("use at most one --audio FILE per question"),
+        };
+        println!("{}", load()?.chat(&pcm, rate, question, &o)?);
     }
     Ok(())
 }

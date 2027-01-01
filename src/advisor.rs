@@ -245,10 +245,12 @@ pub enum Cap {
     SizeConditioning,
     /// A choice-only classifier with per-option probabilities.
     Choice,
+    /// Generate a sound from a caption.
+    TextToAudio,
 }
 
 impl Cap {
-    pub const ALL: [Cap; 32] = [
+    pub const ALL: [Cap; 33] = [
         Cap::Text,
         Cap::ImageInput,
         Cap::VideoInput,
@@ -281,6 +283,7 @@ impl Cap {
         Cap::ComputerUse,
         Cap::SizeConditioning,
         Cap::Choice,
+        Cap::TextToAudio,
     ];
     pub fn as_str(self) -> &'static str {
         match self {
@@ -316,6 +319,7 @@ impl Cap {
             Cap::ComputerUse => "computer-use",
             Cap::SizeConditioning => "size-conditioning",
             Cap::Choice => "choice",
+            Cap::TextToAudio => "text-to-audio",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
@@ -467,6 +471,7 @@ const GEMMA_L: &[Cap] = &[Text, ImageInput, Thinking, Tools];
 const QWEN4: &[Cap] = &[Text, ImageInput, Thinking, Tools];
 const AGENT: &[Cap] = &[Text, Thinking, Tools];
 const EMBED: &[Cap] = &[Embeddings, Rerank];
+pub(crate) const ZONOS_SMALL: &[Cap] = &[TextToSpeech, VoiceCloning, AudioInput, SpeechToText, Translation, Text, TextToAudio];
 const STT: &[Cap] = &[AudioInput, SpeechToText, Translation];
 const GIGAAM_ASR: &[Cap] = gigaam_caps(crate::gigaam::Kind::Asr);
 
@@ -1418,6 +1423,16 @@ pub const CATALOG: &[Model] = &[
     Model::new("Zyphra/ZONOS3-Mini", Kind::Tts, 0.8, 1.2, &[TextToSpeech, VoiceCloning])
         .fixed(Format::GgufQ4, "GGUF Q4_0 / Q8_0")
         .note("44.1 kHz, 43 languages, 27 voices; cloning from a clip's speaker embedding; on the CPU"),
+    Model::new("Zyphra/ZONOS3-Small:Q4_0", Kind::Tts, 61.0, 38.736, ZONOS_SMALL)
+        .fixed(Format::GgufQ4, "GGUF Q4_0")
+        .moe()
+        .active(3.9)
+        .note("44.1 kHz speech from instructions or a reference clip, transcription, speech translation and audio questions on CPU. Default for Zyphra/ZONOS3-Small."),
+    Model::new("Zyphra/ZONOS3-Small:Q8_0", Kind::Tts, 61.0, 68.306, ZONOS_SMALL)
+        .fixed(Format::GgufQ8, "GGUF Q8_0")
+        .moe()
+        .active(3.9)
+        .note("44.1 kHz speech from instructions or a reference clip, transcription, speech translation and audio questions on CPU."),
     Model::new("fishaudio/drama-3", Kind::Tts, 35.9, 41.5, &[TextToSpeech, VoiceCloning])
         .fixed(Format::Q8, "FP8")
         .moe()
@@ -2850,6 +2865,11 @@ impl Format {
 
 /// The catalog entry a model source names (`org/name`, `org/name:QUANT`; not a path).
 pub fn lookup(source: &str) -> Option<&'static Model> {
+    let source = if source.eq_ignore_ascii_case(crate::zonos::small::REPO) {
+        "Zyphra/ZONOS3-Small:Q4_0"
+    } else {
+        source
+    };
     CATALOG.iter().find(|m| m.repo.eq_ignore_ascii_case(source))
 }
 
@@ -4458,6 +4478,19 @@ mod tests {
         assert!(!row.variants[0].recommended && !row.on_disk);
         assert!(row.disk_short_gb.is_some_and(|g| (g - 6.99).abs() < 0.01));
         assert!(cpu_tok_s(&decode_of(m.repo, None, m.download_gb), &h.cpu_rates).is_none());
+    }
+
+    #[test]
+    fn zonos_small_catalog_variants_are_multimodal() {
+        let default = lookup("Zyphra/ZONOS3-Small").unwrap();
+        assert_eq!(default.repo, "Zyphra/ZONOS3-Small:Q4_0");
+        let q8 = lookup("Zyphra/ZONOS3-Small:q8_0").unwrap();
+        assert_eq!(q8.caps, default.caps);
+        assert!(q8.can(Cap::AudioInput) && q8.can(Cap::TextToSpeech) && q8.can(Cap::Translation));
+        assert!(q8.can(Cap::Text) && q8.can(Cap::TextToAudio) && q8.can(Cap::SpeechToText));
+        assert_eq!(Cap::parse("text-to-audio"), Some(Cap::TextToAudio));
+        assert!(!q8.can(Cap::Tools));
+        assert!(!lookup("Zyphra/ZONOS3-Mini").unwrap().can(Cap::Text));
     }
 
     #[test]

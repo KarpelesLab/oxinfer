@@ -13,8 +13,8 @@ pub(super) fn tools(ctx: &Context<'_>) -> Vec<Value> {
         .map(|(name, _)| format!("oxinfer_{name}"))
         .collect();
     let page = json!({
-        "capability":{"enum":advisor::Cap::ALL.map(advisor::Cap::as_str)},
-        "capabilities":{"type":"array","minItems":1,"items":{"type":"string","enum":advisor::Cap::ALL.map(advisor::Cap::as_str)},"description":"Require every listed capability on one model."},
+        "capability":{"enum":advisor::Cap::ALL.map(advisor::Cap::as_str).as_slice()},
+        "capabilities":{"type":"array","minItems":1,"items":{"type":"string","enum":advisor::Cap::ALL.map(advisor::Cap::as_str).as_slice()},"description":"Require every listed capability on one model."},
         "action":{"type":"string","enum":names,"description":"An inference tool name. Only known routes match. Use tools/list for arguments."},
         "model":{"type":"string","description":"Exact model ID."},
         "query":{"type":"string","description":"Case-insensitive substring of the ID, kind, capability or catalog description."},

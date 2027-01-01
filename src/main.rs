@@ -92,7 +92,6 @@ mod voice_isolator_cli;
 mod web_cli;
 #[cfg(feature = "media")]
 mod whisper_cli;
-#[cfg(feature = "media")]
 mod zonos_cli;
 
 struct Args {
@@ -125,6 +124,7 @@ struct Args {
     max_tokens: usize,
     temperature: f32,
     top_k: usize,
+    top_k_set: Option<usize>,
     top_p: f32,
     seed: u64,
     threads: Option<usize>,
@@ -954,6 +954,13 @@ fn usage() -> ! {
          \x20 --snac-encode FILE   (--model a SNAC dir) audio to codes, a JSON array per codebook (-o FILE)\n\
          \x20 --decode-codes FILE  (--model a SNAC dir) such codes back to a WAV (-o FILE)\n\
          \n\
+         speech and audio chat (Zyphra/ZONOS3-Small, :Q4_0 by default or :Q8_0, CPU):\n\
+         \x20 --speak TEXT         use --system to describe the voice, or --ref-audio FILE [--ref-text TEXT]\n\
+         \x20                      for each speaker. --max-tokens counts frames (15/s). For sounds, use\n\
+         \x20                      --speak CAPTION --speak-json '{{\"generate\":true}}'\n\
+         \x20 --transcribe FILE    add --translate [--language TARGET] for translation (default English)\n\
+         \x20 -p QUESTION          ask a single question, optionally with --audio FILE\n\
+         \n\
          text to speech (ZONOS3-Mini: Zyphra/ZONOS3-Mini, 44.1 kHz; see docs/zonos.md):\n\
          \x20 --speak, --speak-file, --speak-split, --speak-json, --dump-pcm as above\n\
          \x20 --voice NAME         a default voice (Savannah, Imogen, Rupert, ...), a speaker embedding or\n\
@@ -1037,6 +1044,7 @@ fn parse_args() -> Result<Args> {
         max_tokens: 1024,
         temperature: 0.0,
         top_k: 64,
+        top_k_set: None,
         top_p: 0.95,
         seed: 42,
         threads: None,
@@ -1291,7 +1299,10 @@ fn parse_args() -> Result<Args> {
                 a.temp_given = true;
                 a.temperature_set = Some(a.temperature);
             }
-            "--top-k" => a.top_k = val()?.parse()?,
+            "--top-k" => {
+                a.top_k = val()?.parse()?;
+                a.top_k_set = Some(a.top_k);
+            }
             "--top-p" => {
                 a.top_p = val()?.parse()?;
                 a.top_p_set = Some(a.top_p);
@@ -2523,7 +2534,7 @@ fn cli() -> Result<()> {
         // LongCat-Video-Avatar: its loader fetches the parts it reads (one of two transformers,
         // one of Whisper's five weight files) and the base repository's.
         args.model.clone()
-    } else if !args.model.exists() && oxinfer::zonos::is_zonos(&args.model) {
+    } else if !args.model.exists() && (oxinfer::zonos::small::is_small(&args.model) || oxinfer::zonos::is_zonos(&args.model)) {
         // ZONOS3's repository: its loader fetches the few files it reads.
         args.model.clone()
     } else if !args.model.exists() && oxinfer::fish::is_drama(&args.model) {
@@ -2586,11 +2597,15 @@ fn cli() -> Result<()> {
         if moss_image_cli::wants(&args) {
             return moss_image_cli::run(&args);
         }
-        if oxinfer::zonos::is_zonos(&args.model) {
+        if oxinfer::zonos::small::is_small(&args.model) || oxinfer::zonos::is_zonos(&args.model) {
             let mut opts = oxinfer::zonos::ZonosOptions::default();
             opts.cache_dir = args.cache_dir.clone();
             opts.decoder = args.snac.clone();
-            let (model, decoder) = oxinfer::zonos::Zonos::resolve(&spec, &opts)?;
+            let (model, decoder) = if oxinfer::zonos::small::is_small(&args.model) {
+                oxinfer::zonos::small::Small::resolve(&spec, &opts)?
+            } else {
+                oxinfer::zonos::Zonos::resolve(&spec, &opts)?
+            };
             eprintln!("[model at {}, decoder at {}]", model.display(), decoder.display());
             return Ok(());
         }
@@ -2617,6 +2632,9 @@ fn cli() -> Result<()> {
         v.efficiency_threads = args.efficiency_threads;
         v
     });
+    if oxinfer::zonos::small::is_small(&args.model) {
+        return zonos_cli::small(&args);
+    }
     if world {
         return hunyuan_world_cli::run(&args);
     }
