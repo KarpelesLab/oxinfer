@@ -139,6 +139,50 @@ impl Tasks {
         })
     }
 
+    /// Additional input types accepted by the loaded chat model's media
+    /// processor. Only use this for ordinary chat models without specialized
+    /// tasks (MiniCPM-o, LFM3 Omni, decision heads).
+    pub fn chat_inputs(
+        family: crate::engine::Family,
+        path: &Path,
+        mmproj: &crate::pixtral::Mmproj,
+        observed: &mut crate::engine::Capabilities,
+    ) -> Option<Self> {
+        use crate::engine::Family;
+        if !cfg!(feature = "media") || !observed.vision {
+            return None;
+        }
+        // The engine accepts safetensors Gemma 4 models in general. A local
+        // text-only copy can lack one or both towers.
+        let caps: Caps = match family {
+            Family::Gemma4 => {
+                let config = crate::mm_config::MmConfig::load(path).ok();
+                let enabled = *mmproj != crate::pixtral::Mmproj::None;
+                observed.vision = enabled && config.as_ref().is_some_and(|c| c.vision.is_some());
+                match (observed.vision, enabled && config.is_some_and(|c| c.audio.is_some())) {
+                    (true, true) => &[Text, ImageInput, VideoInput, AudioInput],
+                    (true, false) => &[Text, ImageInput, VideoInput],
+                    (false, true) => &[Text, AudioInput],
+                    (false, false) => &[Text],
+                }
+            }
+            Family::Qwen => {
+                let q = crate::qwen_vision::QwenMmConfig::load_with(path, mmproj).ok()??;
+                if q.vision.minimax_m3 || q.vision.is_qwen25() {
+                    return None;
+                }
+                &[Text, ImageInput, VideoInput]
+            }
+            Family::Glm5 => &[Text, ImageInput, VideoInput],
+            _ => return None,
+        };
+        Some(Self {
+            kind: Kind::Chat,
+            caps,
+            voice_reference_text: None,
+        })
+    }
+
     /// A FLUX control LoRA can change the transformer's input width.
     /// Only the loaded pipeline tells us whether a control or mask is mandatory.
     pub fn flux(pipe: &crate::flux::Pipeline) -> Self {
@@ -233,11 +277,23 @@ fn video(row: &mut Value, pipeline: &str, path: Option<&Path>) {
             write_caps(row, &[TextToVideo]);
             row["modalities"] = json!({"input":["text"],"output":["video"]});
         }
+        "h3" if cfg!(feature = "media") && path.and_then(crate::minimax_h3::video::release_partition).as_deref() == Some("ref2va") => {
+            write_caps(row, &[ImageToVideo, ImageInput, AudioInput, VideoInput]);
+            row["modalities"] = json!({"input":["text","image","audio","video"],"output":["video"]});
+        }
+        "h3" | "ltx" if !cfg!(feature = "media") => {
+            write_caps(row, &[TextToVideo]);
+            row["modalities"] = json!({"input":["text"],"output":["video"]});
+        }
         "h3" | "magi2-preview" => {
             write_caps(row, &[TextToVideo, ImageToVideo, ImageInput]);
             row["modalities"] = json!({"input":["text","image"],"output":["video"]});
         }
-        crate::longcat_avatar::PIPELINE | "ltx" => {
+        "ltx" => {
+            write_caps(row, &[TextToVideo, ImageToVideo, ImageInput, AudioInput, VideoInput]);
+            row["modalities"] = json!({"input":["text","image","audio","video"],"output":["video"]});
+        }
+        crate::longcat_avatar::PIPELINE => {
             write_caps(row, &[TextToVideo, ImageToVideo, ImageInput, AudioInput]);
             row["modalities"] = json!({"input":["text","image","audio"],"output":["video"]});
         }
@@ -260,7 +316,7 @@ impl Api {
             }
         } else if kind == Some(Kind::Video) {
             if let Some(pipeline) = self.video_pipeline(id) {
-                let path = if pipeline == "magi2-preview" {
+                let path = if matches!(pipeline, "magi2-preview" | "h3") {
                     self.models.lookup(id).and_then(|e| self.models.path_of(&e.spec))
                 } else {
                     None
@@ -337,4 +393,63 @@ pub(super) fn describe_cache(row: &mut Value, e: &crate::model_cache::Entry) -> 
         tasks.describe(row);
     }
     Some(kind)
+}
+
+#[cfg(all(test, feature = "media"))]
+mod tests {
+    use super::*;
+    use crate::engine::{Capabilities, Family};
+    use crate::pixtral::Mmproj;
+    use crate::testdir::TestDir;
+
+    #[test]
+    fn chat_inputs_follow_the_towers_and_projector() {
+        let dir = TestDir::new("chat-inputs");
+        let inputs = |family, vision, mmproj, config: Value| {
+            std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+            let mut observed = Capabilities {
+                vision,
+                ..Default::default()
+            };
+            let tasks = Tasks::chat_inputs(family, dir.path(), &mmproj, &mut observed);
+            (observed.vision, tasks.map(|t| t.caps))
+        };
+        let gemma = json!({"vision_config":{"hidden_size":16,"intermediate_size":64,"num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1},"audio_config":{}});
+        assert_eq!(
+            inputs(Family::Gemma4, true, Mmproj::Auto, gemma.clone()),
+            (true, Some(&[Text, ImageInput, VideoInput, AudioInput][..]))
+        );
+        assert_eq!(inputs(Family::Gemma4, true, Mmproj::None, gemma), (false, Some(&[Text][..])));
+        assert_eq!(
+            inputs(Family::Gemma4, true, Mmproj::Auto, json!({"audio_config":{}})),
+            (false, Some(&[Text, AudioInput][..]))
+        );
+        let mut qwen = json!({"vision_config":{"hidden_size":16,"intermediate_size":64,"depth":1,"num_heads":1,"out_hidden_size":16,"spatial_merge_size":2}});
+        assert_eq!(
+            inputs(Family::Qwen, true, Mmproj::Auto, qwen.clone()),
+            (true, Some(&[Text, ImageInput, VideoInput][..]))
+        );
+        assert_eq!(inputs(Family::Qwen, false, Mmproj::Auto, qwen.clone()), (false, None));
+        qwen["vision_config"]["window_size"] = json!(112);
+        assert_eq!(inputs(Family::Qwen, true, Mmproj::Auto, qwen), (true, None));
+        assert_eq!(
+            inputs(Family::Glm5, true, Mmproj::Auto, json!({})),
+            (true, Some(&[Text, ImageInput, VideoInput][..]))
+        );
+    }
+
+    #[test]
+    fn h3_reference_and_keyframe_partitions_offer_different_tasks() {
+        let dir = TestDir::new("h3-inputs");
+        for (partition, expected) in [
+            ("fl2va", json!(["text-to-video", "image-to-video", "image-input"])),
+            ("ref2va", json!(["image-to-video", "image-input", "audio-input", "video-input"])),
+        ] {
+            let index = json!({"_class_name":"MiniMaxH3Pipeline","_minimax_h3":{"partition":partition}});
+            std::fs::write(dir.join("model_index.json"), index.to_string()).unwrap();
+            let mut row = json!({});
+            video(&mut row, "h3", Some(dir.path()));
+            assert_eq!(row["capabilities"], expected);
+        }
+    }
 }

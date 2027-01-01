@@ -2055,8 +2055,13 @@ impl Registry {
             let engine = pool.slot(0);
             *lock(&e.fingerprint) = Some(engine.prompt_cache_fingerprint().to_string());
             *lock(&e.no_images) = engine.image_input_error();
-            *lock(&e.caps) = Some(engine.capabilities());
-            *lock(&e.tasks) = Tasks::detect(Some(kind), src, Some(&engine.info().path), &spec_mmproj(&e.spec));
+            let info = engine.info();
+            let projector = spec_mmproj(&e.spec);
+            let mut observed = engine.capabilities();
+            let tasks = Tasks::detect(Some(kind), src, Some(&info.path), &projector)
+                .or_else(|| Tasks::chat_inputs(info.family, &info.path, &projector, &mut observed));
+            *lock(&e.caps) = Some(observed);
+            *lock(&e.tasks) = tasks;
         } else if let Loaded::Image(model) = &loaded
             && let ImageModel::Flux(pipe) = &**model
         {

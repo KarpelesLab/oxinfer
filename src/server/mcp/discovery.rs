@@ -41,7 +41,7 @@ pub(super) fn tools(ctx: &Context<'_>) -> Vec<Value> {
     let mut out = vec![
         tool(
             "oxinfer_models",
-            "Find inference IDs by action and advertised capabilities. Chat tools, thinking, image-input and context may only be known after loading. Check usable for routing.",
+            "Find inference IDs by action and advertised capabilities. Chat tools, thinking, media inputs and context may only be known after loading. Check usable for routing.",
             models,
             &[],
             true,
@@ -578,7 +578,12 @@ fn models(ctx: &Context<'_>, args: &Value) -> Result {
                 row["local"] = json!({
                     "loaded":s.loaded,"busy":s.busy,"memory":s.bytes,"vram":s.vram,
                     "device":s.details.as_ref().and_then(|d|d.device.as_deref()).map(crate::gpu::device_now),
-                    "capabilities":s.caps.filter(|_| s.kind == Some(registry::Kind::Chat) && row["systemone"] != true).map(|c|json!({"image-input":c.vision,"thinking":c.thinking,"tools":c.tools,"context":c.context}))
+                    "capabilities":s.caps.filter(|_| s.kind == Some(registry::Kind::Chat) && row["systemone"] != true).map(|c|json!({
+                        "image-input":c.vision,
+                        "video-input":array(row,"capabilities").iter().any(|v|v=="video-input"),
+                        "audio-input":array(row,"capabilities").iter().any(|v|v=="audio-input"),
+                        "thinking":c.thinking,"tools":c.tools,"context":c.context
+                    }))
                 });
             }
             if row["cached"].is_null() {

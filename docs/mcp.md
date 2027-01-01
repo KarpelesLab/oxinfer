@@ -131,10 +131,13 @@ To find a chat model for a tool-using agent, call `oxinfer_models` with
 
 - `capability` and `capabilities` use the same names as the curated catalog.
   All requested features must be advertised by the same ID. Pass a returned
-  list straight back as `capabilities`. Chat uses `text` and `image-input`
-  throughout discovery, including `/v1/models`.
-  Chat features come from the last load. Tool support describes the chat
-  format. It cannot guarantee a correct call for any given prompt.
+  list straight back as `capabilities`. For chat use `text`, `image-input`,
+  `video-input` and `audio-input` as needed. Check the loaded alias, since
+  these depend on the checkpoint and its projector. Gemma 4 can include
+  both vision and audio towers. Qwen3-VL can take video, while Qwen2.5-VL
+  accepts still images. Chat features come from the last load. Tool support
+  describes the chat format. It cannot guarantee a correct call for any
+  given prompt.
 - `min_context` requires a known `context_length` in tokens, including
   room for the reply. A model that has never loaded can be absent from a
   filtered result. Remove the capability and context filters to see it.
@@ -268,6 +271,11 @@ generation services for others.
 
 For video aliases, check `video_pipeline` in `oxinfer_models`. It identifies
 `joi`, `longcat-avatar`, `magi2-preview`, `ltx` or `h3` even when a user key cannot see the source.
+For LTX retakes, set `video_input` to a source clip and supply `retake_end`
+in seconds. Optional fields are `retake_start` (default zero),
+`regenerate_video` and `regenerate_audio` (both default true). An H3
+Ref2VA release takes `references` with a prompt, including image, audio
+and video clips. Use an FL2VA release for text or first and last frames.
 After generation check `variants` for separate downloads. A video with an
 embedded soundtrack can have `has_audio: true` and no WAV.
 

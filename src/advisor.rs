@@ -1528,7 +1528,7 @@ pub const CATALOG: &[Model] = &[
     )
     .fixed(Format::GgufQ4, "GGUF Q4_0 language model")
     .note(NEMO_IMAGE_GGUF),
-    Model::new("MiniMaxAI/MiniMax-H3", Kind::Video, 67.4, 140.1, &[TextToVideo, ImageToVideo])
+    Model::new("MiniMaxAI/MiniMax-H3", Kind::Video, 67.4, 140.1, &[TextToVideo, ImageToVideo, ImageInput])
         .note(
             "transformer/, text_encoder/, vae/ and audio_vae/ of the 498 GB repository; 24 fps, 5 to 15 s with a stereo \
              soundtrack; on the CPU (CUDA: the blocks and the VAE decoder); Comfy-Org/MiniMax-H3's single files, the turbo \
@@ -1537,14 +1537,14 @@ pub const CATALOG: &[Model] = &[
         ),
     // SulphurAI/Sulphur-3: a fine-tune of MiniMax-H3 as ComfyUI single files; the downloads
     // count the VAEs of Comfy-Org/MiniMax-H3 (5.8 GB) and the Q8_0 GGUF text encoder (34.8 GB).
-    Model::new("SulphurAI/Sulphur-3/s3.safetensors", Kind::Video, 53.5, 88.8, &[TextToVideo, ImageToVideo])
+    Model::new("SulphurAI/Sulphur-3/s3.safetensors", Kind::Video, 53.5, 88.8, &[TextToVideo, ImageToVideo, ImageInput])
         .note(
             "Sulphur-3 (a MiniMax-H3 fine-tune), the release's pruned bf16 file (40.2 GB) with its corrector \
              (--corrector SulphurAI/Sulphur-3/s3_corrector.safetensors, 8.0 GB); --vae / --audio-vae from \
              Comfy-Org/MiniMax-H3, --text-encoder unsloth/Qwen3-VL-32B-Instruct-GGUF (Q8_0); 20 Euler steps (--steps 21), \
              JSON captions; CPU: 448x256, 22 frames in 12 min (33 s a forward, corrector 1.7 s), 62 GB resident: docs/video.md#sulphur-3",
         ),
-    Model::new("SulphurAI/Sulphur-3/quantized/s3_w4a8.safetensors", Kind::Video, 53.5, 52.0, &[TextToVideo, ImageToVideo])
+    Model::new("SulphurAI/Sulphur-3/quantized/s3_w4a8.safetensors", Kind::Video, 53.5, 52.0, &[TextToVideo, ImageToVideo, ImageInput])
         .note(
             "Sulphur-3 in comfy_kitchen's W4A8 (4-bit codebook codes, 11.4 GB; decoded to int8 at load), same parts and \
              settings as s3.safetensors; CPU: 448x256, 22 frames in 11 min (31 s a forward), 34 GB resident: \
@@ -1555,7 +1555,7 @@ pub const CATALOG: &[Model] = &[
         Kind::Video,
         54.1,
         63.9,
-        &[TextToVideo, ImageToVideo],
+        &[TextToVideo, ImageToVideo, ImageInput],
     )
     .family("Sulphur-3 Ref2VA")
     .note(
@@ -1572,13 +1572,13 @@ pub const CATALOG: &[Model] = &[
              10.47 GB backbone and decoder, 44.53 GB including upload dependencies. Allow another 50.32 GB for the layer cache. \
              Optional 720p upscaler adds 10.84 GB. MiniMax H3 Community License with territory restrictions. See docs/joi.md.",
         ),
-    Model::new(crate::longcat_avatar::AVATAR_REPO, Kind::Video, 22.2, 47.3, &[TextToVideo, ImageToVideo, AudioInput])
+    Model::new(crate::longcat_avatar::AVATAR_REPO, Kind::Video, 22.2, 47.3, &[TextToVideo, ImageToVideo, ImageInput, AudioInput])
         .note(
             "audio-driven avatar video (--audio, --init-image), 25 fps, 93 frames a clip; the int8 transformer, the two LoRAs \
              and Whisper of the repository with umT5 and the VAE of meituan-longcat/LongCat-Video; presets \
              longcat-avatar-int8, longcat-avatar; CUDA or CPU. Video jobs take audio_input, prompt and optional first_frame. See docs/longcat-avatar.md",
         ),
-    Model::new("Lightricks/LTX-2.5", Kind::Video, 34.6, 39.7, &[TextToVideo, ImageToVideo])
+    Model::new("Lightricks/LTX-2.5", Kind::Video, 34.6, 39.7, &[TextToVideo, ImageToVideo, ImageInput, AudioInput, VideoInput])
         .fixed(Format::Q8, "ComfyUI int8 ConvRot transformer and text encoder")
         .note(
             "22B audio-video DiT + Gemma 4 12B text encoder, the distilled two-stage pipeline (8 + 3 forwards) with a 48 kHz \
@@ -1587,7 +1587,7 @@ pub const CATALOG: &[Model] = &[
              transformer in whole passes on Metal: 768x512, 121 frames (two stages) in 88 s on an M5 Max, \
              22 GB resident; 7.8 s a forward on the CPU at 384x256x25 (docs/ltx.md)",
         ),
-    Model::new("Lightricks/LTX-2.3", Kind::Video, 34.6, 71.5, &[TextToVideo, ImageToVideo])
+    Model::new("Lightricks/LTX-2.3", Kind::Video, 34.6, 71.5, &[TextToVideo, ImageToVideo, ImageInput, AudioInput, VideoInput])
         .fixed(Format::Bf16, "bf16 checkpoint (distilled 1.1) and Gemma 3 12B")
         .note(
             "LTX-2.5's predecessor: 22B audio-video DiT in one bf16 checkpoint (46.1 GB, VAEs included) + the Gemma 3 12B \
@@ -1597,7 +1597,7 @@ pub const CATALOG: &[Model] = &[
              files; 768x512, 121 frames (two stages) in 115 s on an M3 Ultra (the Metal session), 24 min on a GB10's \
              CPU (docs/ltx.md#ltx-23)",
         ),
-    Model::new("sand-ai/MAGI-2-preview", Kind::Video, 148.0, 302.0, &[TextToVideo, ImageToVideo])
+    Model::new("sand-ai/MAGI-2-preview", Kind::Video, 148.0, 302.0, &[TextToVideo, ImageToVideo, ImageInput])
         .memory(228.0)
         .quantizes(217.4)
         .note(

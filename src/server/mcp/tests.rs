@@ -728,7 +728,11 @@ fn served_and_cached_operations_follow_the_checkpoint() {
         ),
         (
             "film",
-            json!(["text-to-video", "image-to-video", "image-input", "audio-input"]),
+            if cfg!(feature = "media") {
+                json!(["text-to-video", "image-to-video", "image-input", "audio-input", "video-input"])
+            } else {
+                json!(["text-to-video"])
+            },
             json!(["oxinfer_generate_video"]),
         ),
         (
@@ -1075,4 +1079,30 @@ fn world_export_with_uploaded_depth_needs_no_checkpoint() {
         .handle(&ApiRequest::new("GET", desc["download_url"].as_str().unwrap(), None, vec![]))
         .collect();
     assert!(data.body.starts_with(b"glTF"));
+}
+
+#[cfg(feature = "media")]
+#[test]
+fn loaded_qwen25_alias_offers_images_without_video() {
+    let dir = TestDir::new("mcp-loaded-vl");
+    let checkpoint = dir.join("vision");
+    crate::qwen::tiny::write_dense_vl(&checkpoint).unwrap();
+    let api = server(
+        &dir,
+        &format!("api_key=boot;threads=2;model=look={},device=cpu", checkpoint.display()),
+    );
+    api.models.preload().unwrap();
+    let user = api.add_key(None, crate::server::KeyRole::User).unwrap();
+    for key in ["boot", user.as_str()] {
+        let models = |cap: &str| {
+            let args = json!({"name":"oxinfer_models","arguments":{"loaded":true,"kind":"chat","capability":cap}});
+            rpc(&api, "tools/call", args, key)["result"]["structuredContent"].clone()
+        };
+        let images = models("image-input");
+        let row = &images["models"][0];
+        assert_eq!(row["id"], "look", "{images}");
+        assert_eq!(row["modalities"]["input"], json!(["text", "image"]));
+        assert_eq!(models("video-input")["total"], 0);
+        assert_eq!(models("audio-input")["total"], 0);
+    }
 }
