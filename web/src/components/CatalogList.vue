@@ -1,11 +1,12 @@
 <script setup>
 import { writeClipboard } from '../lib/clipboard.js';
+import RuntimeSetup from './RuntimeSetup.vue';
 // The catalog of the Models view: one row per model (a family of catalog entries: its
 // quantizations, formats and derivatives), filtered by kind, ability, fit and text, sorted, and
 // expanded to pick a variant, read the note and set it up. The best variant for this machine is
 // preselected (one in use or downloaded, else the server's `family_pick`).
 import { computed, reactive, ref, watch } from 'vue';
-import { store, allModels, modelTools, catalogDevice, catalogGroup, catalogGroups, catalogFamilies, catalogFit, catalogVersion, recommendedVariant, fmtParams, fmtGb, fmtWeights } from '../lib/native.js';
+import { store, allModels, modelTools, runtimeName, catalogDevice, catalogGroup, catalogGroups, catalogFamilies, catalogFit, catalogVersion, recommendedVariant, fmtParams, fmtGb, fmtWeights } from '../lib/native.js';
 
 const props = defineProps({
   catalog: { type: Object, default: null },
@@ -128,6 +129,7 @@ const states = computed(() => {
     const loading = ['queued', 'waiting', 'downloading', 'loading'].includes(model?.state) || model?.cluster?.loading?.length;
     let badge;
     if (loaded) badge = { rank: 0, cls: 'good', text: 'In use' };
+    else if (runtimeName(model)) badge = { rank: 1, cls: 'good', text: runtimeName(model) + ' configured' };
     else if (loading || jobs.has(m.model)) badge = { rank: 1, cls: 'warn', text: loading ? 'Loading' : 'Downloading' };
     else if (m.cached) badge = { rank: 2, cls: 'good', text: 'Downloaded' };
     else if (remote.length) badge = { rank: 3, cls: '', text: 'On ' + remote.join(', ') };
@@ -180,7 +182,7 @@ function available(m) {
     case 'loaded': return stateOf(m).loaded;
     case 'downloaded': return m.cached;
     case 'remote': return stateOf(m).remote.length > 0;
-    case 'ready': return m.cached || stateOf(m).remote.length > 0 || stateOf(m).loaded;
+    case 'ready': return !!runtimeName(stateOf(m).model) || m.cached || stateOf(m).remote.length > 0 || stateOf(m).loaded;
     case 'servable': return m.servable !== false;
     default: return true;
   }
@@ -207,8 +209,9 @@ const shown = computed(() => {
   const list = catalogFamilies(fitting.value.map(v => v.m)).map(f => {
     const m = pick(f);
     const state = stateOf(m);
-    const tools = state.loaded && state.model ? modelTools(state.model) : [];
-    return { ...f, m, state, fit: catalogFit(m, budget.value), variant: recommendedVariant(m), tools };
+    const tools = state.model && (state.loaded || runtimeName(state.model)) ? modelTools(state.model) : [];
+    const runtime = m.kind === 'computer-use' ? 'skycua' : m.model === 'FermionResearch/Neutrino-2' ? 'fermion' : m.model === 'tencent/Joi-C1-Avatar' ? 'joi' : '';
+    return { ...f, m, state, fit: catalogFit(m, budget.value), variant: recommendedVariant(m), tools, runtime };
   });
   const size = f => f.m.download_gb;
   const speed = f => f.variant.decode_tok_s ?? -1;
@@ -425,9 +428,10 @@ function clearFilters() {
           <td class="num-col" data-label="Speed">{{ speedText(f.m) }}</td>
           <td class="act-cell">
             <button v-if="f.tools.length" type="button" class="quiet small" :aria-label="`Open ${f.state.model.id} in ${f.tools[0].label}`" @click="launch(f, f.tools[0])">Open</button>
-            <button v-else-if="f.m.kind === 'computer-use'" type="button" class="quiet small" :aria-expanded="!!open[f.id]" :aria-controls="`fam-${f.id}`" @click="toggle(f)">Service setup</button>
+            <button v-else-if="f.runtime" type="button" class="quiet small" :aria-expanded="!!open[f.id]" :aria-controls="`fam-${f.id}`" @click="toggle(f)">{{ { skycua: 'Service setup', fermion: 'Fermion setup', joi: 'Joi setup' }[f.runtime] }}</button>
             <button v-else-if="f.m.model === 'inclusionAI/GroovaMusic'" type="button" class="quiet small" :aria-expanded="!!open[f.id]" :aria-controls="`fam-${f.id}`" @click="toggle(f)">Local CLI</button>
-            <button v-else type="button" class="quiet small" :disabled="f.m.servable === false" :aria-label="`${setupLabel(f.m).replace('…', '')} ${f.m.model}`" @click="setup(f.m)">{{ setupLabel(f.m) }}</button>
+            <button v-else-if="f.m.servable === false" type="button" class="quiet small" :aria-expanded="!!open[f.id]" :aria-controls="`fam-${f.id}`" @click="toggle(f)">Details</button>
+            <button v-else type="button" class="quiet small" :aria-label="`${setupLabel(f.m).replace('…', '')} ${f.m.model}`" @click="setup(f.m)">{{ setupLabel(f.m) }}</button>
           </td>
         </tr>
         <tr v-if="open[f.id]" :id="`fam-${f.id}`" class="detail">
@@ -476,13 +480,7 @@ function clearFilters() {
                   Presets of this model:
                   <template v-for="(p, i) in presetsOf(f)" :key="p.id"><template v-if="i">, </template><button type="button" class="link" @click="emit('setup', p.id, null)">{{ p.id }}</button></template>
                 </p>
-                <div v-if="f.m.kind === 'computer-use'" class="stack">
-                  <p>Install the <a href="https://github.com/Accio-org/SkyCUA#quick-start-with-the-skycua-vllm-engine" target="_blank" rel="noreferrer">SkyCUA runtime</a> on the server. Set <code>MODEL</code> to a folder for the complete checkpoint, including the backbone and policy.</p>
-                  <code class="mono spec">hf download Accio-Lab/SkyCUA-27B --local-dir "$MODEL"</code>
-                  <code class="mono spec">skycua-serve --model "$MODEL" --backend vllm</code>
-                  <p>Once the service is ready, start oxinfer in another terminal. Open Tools → Computer use to review suggested actions on a screenshot.</p>
-                  <code class="mono spec">oxinfer web --model sky=Accio-Lab/SkyCUA-27B --skycua-port 8000</code>
-                </div>
+                <RuntimeSetup v-if="f.runtime" :key="f.runtime" :runtime="f.runtime" />
                 <div v-else-if="f.m.model === 'inclusionAI/GroovaMusic'" class="stack" data-testid="music-cli">
                   <p>Review the <a href="https://huggingface.co/inclusionAI/GroovaMusic/blob/main/LICENSE.txt" target="_blank" rel="noreferrer">research license</a>.
                     Install the <a href="https://github.com/inclusionAI/GroovaMusic" target="_blank" rel="noreferrer">CUDA runtime</a> on your own machine and set <code>OXINFER_GROOVA_RUNTIME</code> to its folder.</p>
@@ -493,7 +491,12 @@ function clearFilters() {
                     <span role="status">{{ copyStatus }}</span>
                   </div>
                 </div>
-                <button v-else type="button" class="primary" :disabled="f.m.servable === false" @click="setup(f.m)">{{ setupLabel(f.m) === 'Load…' ? 'Load' : 'Set up' }}{{ f.members.length > 1 ? ` ${f.m.packaging}` : '' }}…</button>
+                <div v-else-if="f.m.servable === false" class="stack">
+                  <p>Catalog only. This version cannot be loaded by the HTTP server.</p>
+                  <button v-if="f.m.family === 'magi-2' && catalog.models.some(m => m.model === 'sand-ai/MAGI-2-preview' && m.servable)"
+                    type="button" class="quiet" @click="clearFilters(); query = 'sand-ai/MAGI-2-preview'">Find MAGI-2 preview</button>
+                </div>
+                <button v-else type="button" class="primary" @click="setup(f.m)">{{ setupLabel(f.m) === 'Load…' ? 'Load' : 'Set up' }}{{ f.members.length > 1 ? ` ${f.m.packaging}` : '' }}…</button>
               </div>
             </div>
           </td>

@@ -24,6 +24,7 @@ async function smoke(page, url) {
         { id: 'words', source: 'org/text', kind: 'chat', capabilities: ['text'], context_length: 65536, loaded: true },
         { id: 'studio', kind: 'speech', source: 'Zyphra/ZONOS3-Small:Q4_0', capabilities_source: 'catalog',
           capabilities: ['text-to-speech', 'voice-cloning', 'audio-input', 'speech-to-text', 'translation', 'text', 'text-to-audio'] },
+        { id: 'fermi', source: 'local/fermi', kind: 'chat', runtime: 'fermion', loaded: false, capabilities: ['text', 'thinking', 'tools'] },
         { id: 'sky', source: 'Accio-Lab/SkyCUA-27B', kind: 'computer-use', runtime: 'skycua', loaded: false },
       ], downloads: [], cluster: admin ? 0 : 1 });
     }
@@ -67,6 +68,14 @@ async function smoke(page, url) {
         model: 'inclusionAI/GroovaMusic', family: 'groovamusic', family_name: 'GroovaMusic',
         kind: 'music', params_b: 3.095, download_gb: 12.393, servable: false,
         capabilities: ['text-to-music'], variants: [{ runs_on: 'catalog-only' }],
+      }, {
+        model: 'FermionResearch/Neutrino-2', family: 'neutrino', family_name: 'Neutrino-2',
+        kind: 'chat', params_b: 26.4, download_gb: 4.8, servable: false,
+        capabilities: ['text'], variants: [{ runs_on: 'catalog-only' }],
+      }, {
+        model: 'tencent/Joi-C1-Avatar', family: 'joi', family_name: 'Joi-C1-Avatar',
+        kind: 'video', params_b: 20, download_gb: 44.53, servable: false,
+        capabilities: ['image-input', 'image-to-video', 'audio-input'], variants: [{ runs_on: 'catalog-only' }],
       }, {
         model: 'Accio-Lab/SkyCUA-27B', family_name: 'SkyCUA-27B',
         kind: 'computer-use', params_b: 28.5, download_gb: 57, servable: false,
@@ -232,6 +241,26 @@ async function smoke(page, url) {
   await page.getByRole('button', { name: 'Copy reply' }).click();
   assert.equal(await page.evaluate(() => window.copied), reply);
   reply = 'A short reply.';
+  await page.getByText('Sampling and output', { exact: true }).click();
+  await page.getByLabel('Reply format').selectOption('json_object');
+  await page.getByLabel('Min-p').fill('0.05');
+  await chatModel.selectOption('fermi');
+  await page.getByText('Managed by the local Fermion service').waitFor();
+  assert.equal(await page.getByLabel('Reply format').count(), 0);
+  assert.equal(await page.getByLabel('Min-p').count(), 0);
+  assert.equal(await page.getByRole('button', { name: 'Attach…' }).count(), 0);
+  await page.getByLabel('Let the model think first').check();
+  await page.getByLabel('Reasoning effort').selectOption('high');
+  await page.getByLabel('Thinking tokens').fill('128');
+  await message.fill('try');
+  await send.click();
+  await stop.waitFor({ state: 'hidden' });
+  assert.equal(chat.response_format, undefined);
+  assert.equal(chat.min_p, undefined);
+  assert.equal(chat.enable_thinking, true);
+  assert.equal(chat.thinking_budget, 128);
+  assert.equal(chat.reasoning_effort, 'high');
+  assert.ok(chat.tools.length);
   await chatModel.selectOption('local');
 
   for (const width of [320, 375]) {
@@ -282,11 +311,11 @@ async function smoke(page, url) {
   await page.goto(url + '?mode=models');
   const groups = page.getByRole('group', { name: 'Kind of model' });
   for (const category of ['Speech to text', 'Text to speech', 'Audio', 'Chat']) {
-    await groups.getByRole('button', { name: category + ' 1', exact: true }).click();
+    await groups.getByRole('button', { name: category + (category === 'Chat' ? ' 2' : ' 1'), exact: true }).click();
     await page.getByText('ZONOS3-Small', { exact: true }).waitFor();
     await page.locator('table.catalog').getByText('sound generation', { exact: true }).waitFor();
   }
-  await groups.getByRole('button', { name: 'All 4', exact: true }).click();
+  await groups.getByRole('button', { name: 'All 6', exact: true }).click();
   const filters = page.getByRole('group', { name: 'Abilities (all of those picked)' });
   await page.getByRole('button', { name: 'Filters', exact: true }).click();
   await filters.getByRole('button', { name: 'thinking' }).click();
@@ -336,7 +365,8 @@ async function smoke(page, url) {
   await page.getByLabel('Default execution').selectOption('gpu');
   await page.getByRole('button', { name: 'Open local in Chat' }).waitFor();
   await page.getByRole('button', { name: 'Clear filters' }).click();
-  await page.getByRole('button', { name: 'Service setup' }).click();
+  await page.getByRole('button', { name: 'Open sky in Computer use' }).waitFor();
+  await page.getByRole('button', { name: 'SkyCUA-27B', exact: true }).click();
   await page.getByText('oxinfer web --model sky=Accio-Lab/SkyCUA-27B --skycua-port 8000').waitFor();
   await page.getByRole('button', { name: 'Local CLI' }).click();
   const music = page.getByTestId('music-cli');
@@ -344,7 +374,19 @@ async function smoke(page, url) {
   await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', { value: { writeText: text => { window.copied = text; } } }));
   await music.getByRole('button', { name: 'Copy command' }).click();
   assert.equal(await page.evaluate(() => window.copied), 'oxinfer music --model inclusionAI/GroovaMusic --input request.json -o song.wav');
+  await page.getByRole('button', { name: 'Fermion setup' }).click();
+  await page.getByRole('button', { name: 'Copy Fermion setup command' }).click();
+  assert.equal(await page.evaluate(() => window.copied), 'oxinfer web --model n=FermionResearch/Neutrino-2 --fermion-port 8000');
+  await page.getByRole('button', { name: 'Joi setup' }).click();
+  const port = page.getByLabel('Joi port');
+  await port.fill('65536');
+  assert.equal(await page.getByRole('button', { name: 'Copy Joi setup command' }).count(), 0);
+  await port.fill('9090');
+  await page.getByText('python run.py serve --port 9090').waitFor();
+  await page.getByRole('button', { name: 'Copy Joi setup command' }).click();
+  assert.equal(await page.evaluate(() => window.copied), 'oxinfer web --model avatar=tencent/Joi-C1-Avatar --joi-port 9090');
   await page.setViewportSize({ width: 320, height: 800 });
+  assert.equal(await page.evaluate(() => document.body.scrollWidth - innerWidth), 0);
   await page.getByRole('combobox', { name: 'Kind of model' }).selectOption('vision');
   await page.getByRole('button', { name: 'Open local in Chat' }).waitFor();
   await page.getByRole('button', { name: /Hardware and models/ }).click();

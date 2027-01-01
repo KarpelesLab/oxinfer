@@ -159,6 +159,15 @@ Device and speed estimates refer to the recommended precision on this server.
 **Open** goes straight to a model already in use. Expand the row to choose another
 task, compare matching versions or set up a different precision.
 
+For [Neutrino-2](neutrino.md), [Joi](joi.md) and [SkyCUA](skycua.md),
+expand the catalog row for installation instructions and a local service
+port. Copy the startup command to a terminal on the oxinfer host. The
+service manages its own weights. Once the route is configured, **Open**
+goes to Chat, Video or Computer use even when oxinfer has no weights
+loaded for that model. Neutrino chat offers three reasoning levels and
+an optional thinking-token limit. The full MAGI-2 checkpoints have a
+**Details** view with a shortcut to the separate runnable preview.
+
 **Setting a model up** (*Set up…* in the catalog, a spec typed by hand, or *Load…* on a
 downloaded model) is one dialog in three steps. A spec is a [model id](models.md#model-ids):
 `org/name`, `org/name:QUANT` for a file of a GGUF repository (named without its quant, the

@@ -2,7 +2,7 @@
 import { writeClipboard } from '../lib/clipboard.js';
 import { onBeforeUnmount, ref } from 'vue';
 
-const props = defineProps({ text: String, label: String });
+const props = defineProps({ text: String, label: String, caption: String });
 const status = ref('');
 let timer;
 async function copy() {
@@ -19,5 +19,5 @@ async function copy() {
 onBeforeUnmount(() => clearTimeout(timer));
 </script>
 <template>
-  <button type="button" class="link" :aria-label="label" @click="copy"><span aria-live="polite">{{ status || 'Copy' }}</span></button>
+  <button type="button" class="link" :aria-label="label" @click="copy"><span aria-live="polite">{{ status || caption || 'Copy' }}</span></button>
 </template>

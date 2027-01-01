@@ -310,10 +310,19 @@ export function placeText(p) {
   return p.how === 'split' && p.with ? `${where}, split with ${p.with.self ? 'this computer' : p.with.name}` : where;
 }
 
+// External runtimes own their weights and can serve an alias while
+// oxinfer itself has no checkpoint loaded.
+export function runtimeName(m) {
+  if (m?.runtime === 'fermion') return 'Fermion';
+  if (m?.runtime === 'skycua' || m?.kind === 'computer-use') return 'SkyCUA';
+  if (m?.runtime === 'joi' || m?.video_pipeline === 'joi') return 'Joi';
+  return '';
+}
+
 /// What a model's state reads as: `loadLine`, and in a cluster where the model is.
 export function modelLine(m) {
-  if (m.kind === 'computer-use') return 'Managed by the local SkyCUA service';
-  if (m.video_pipeline === 'joi') return 'Managed by the local Joi service';
+  const runtime = runtimeName(m);
+  if (runtime) return m.remote ? `Managed by ${runtime} on a cluster member` : `Managed by the local ${runtime} service`;
   const c = m.cluster;
   if (!c || (!m.remote && m.state !== 'unloaded')) return loadLine(m);
   const failed = c.members.find((x) => x.state === 'error');

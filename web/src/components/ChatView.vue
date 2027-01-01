@@ -24,6 +24,7 @@ const props = defineProps({
   native: { type: Boolean, default: false },
   imageChat: { type: String, default: '' },
   audioChat: { type: Boolean, default: false },
+  fermion: Boolean,
   capabilities: Array,
   contextLength: Number,
   toolsAvailable: { type: Boolean, default: true },
@@ -58,6 +59,8 @@ const noRepeatNgram = ref(0);
 const maxTokens = ref(props.initialMaxTokens);
 const think = ref(false);
 const effort = ref('medium');
+const fermionEffort = ref('medium');
+const thinkingBudget = ref('');
 const budget = ref(50);
 const history = ref('');
 const sampling = ref({});
@@ -67,10 +70,12 @@ const schema = ref('{"type":"object","properties":{"answer":{"type":"string"}},"
 const useTools = ref(props.initialTools);
 const systemText = ref(props.system);
 const restrictedChat = computed(() => props.audioChat || !!props.imageChat);
+const fullSampling = computed(() => !restrictedChat.value && !props.fermion);
 const context = computed(() => props.audioChat ? 16384 : props.imageChat ? (props.imageChat === 'bagel' ? 8192 : 4096) : props.contextLength || 0);
 const canThink = computed(() => !props.capabilities?.length || props.capabilities.includes('thinking'));
 const thinkingOn = computed(() => think.value && canThink.value);
 const mediaKinds = computed(() => {
+  if (props.fermion) return [];
   if (props.audioChat) return ['audio'];
   if (props.imageChat) return ['image'];
   return ['image', 'audio', 'video'].filter(kind => !props.capabilities?.length || props.capabilities.includes(kind + '-input'));
@@ -185,6 +190,18 @@ function nativeOptions(media, captioning) {
     if (media.some((item) => item.kind !== 'image')) throw new Error('This model accepts images and text.');
     return { top_k: options.top_k, seed: options.seed, stop: options.stop, reasoning_effort: props.imageChat === 'bagel' && think.value ? 'medium' : 'none' };
   }
+  if (props.fermion) {
+    const budget = thinkingBudget.value;
+    if (thinkingOn.value && budget !== '' && (!Number.isSafeInteger(budget) || budget < 1)) {
+      throw new Error('Choose a positive whole number of thinking tokens or leave the limit blank.');
+    }
+    return {
+      top_k: options.top_k, seed: options.seed, stop: options.stop,
+      reasoning_effort: thinkingOn.value ? fermionEffort.value : 'none',
+      enable_thinking: thinkingOn.value,
+      thinking_budget: thinkingOn.value && budget !== '' ? budget : undefined,
+    };
+  }
   if (format.value === 'json_object') options.response_format = { type: 'json_object' };
   if (format.value === 'json_schema') {
     let definition;
@@ -240,7 +257,7 @@ async function submit(text, index = null) {
       {
         options, from, images: media, detail: useDetail, system: options?.caption ? '' : systemText.value.trim(),
         think: thinkingOn.value, maxTokens: maxTokens.value, temperature: temperature.value, topP: topP.value,
-        textHistory: props.audioChat, noRepeatNgram: restrictedChat.value ? 0 : noRepeatNgram.value,
+        textHistory: props.audioChat, noRepeatNgram: fullSampling.value ? noRepeatNgram.value : 0,
         tools: props.toolsAvailable && !restrictedChat.value && useTools.value,
       },
       {
@@ -419,7 +436,7 @@ defineExpose({ newConversation, send, draft, messages, useTools });
         <summary>Settings</summary>
         <label class="inline">Temperature <input v-model.number="temperature" class="num" type="number" min="0" max="2" step="0.1" /></label>
         <label v-if="native" class="inline">Top-p <input v-model.number="topP" class="num" type="number" min="0.05" max="1" step="0.05" /></label>
-        <label v-if="!restrictedChat" class="inline" title="No run of this many tokens appears twice in the conversation (0: off)">No repeated runs of <input v-model.number="noRepeatNgram" class="num" type="number" min="0" max="64" step="1" /> tokens</label>
+        <label v-if="fullSampling" class="inline" title="No run of this many tokens appears twice in the conversation (0: off)">No repeated runs of <input v-model.number="noRepeatNgram" class="num" type="number" min="0" max="64" step="1" /> tokens</label>
         <label class="inline">Longest reply <input v-model.number="maxTokens" class="num" type="number" min="1" :max="replyLimit" step="1" /> tokens</label>
         <template v-if="audioChat">
           <label class="inline"><input type="checkbox" v-model="caption" /> Caption a recording</label>
@@ -433,13 +450,23 @@ defineExpose({ newConversation, send, draft, messages, useTools });
         </template>
         <template v-else>
           <label v-if="canThink" class="inline"><input v-model="think" type="checkbox" /> Let the model think first</label>
-          <label v-if="native && thinkingOn" class="inline">Reasoning effort
+          <template v-if="fermion && thinkingOn">
+            <label class="inline">Reasoning effort
+              <select v-model="fermionEffort">
+                <option v-for="level in ['low', 'medium', 'high']" :key="level">{{ level }}</option>
+              </select>
+            </label>
+            <label class="inline">Thinking tokens
+              <input type="number" class="num" min="1" step="1" placeholder="default" v-model="thinkingBudget" />
+            </label>
+          </template>
+          <label v-else-if="native && thinkingOn" class="inline">Reasoning effort
             <select v-model="effort">
               <option v-for="level in ['minimal', 'low', 'medium', 'high', 'xhigh', 'max']" :key="level">{{ level }}</option>
               <option value="budget">Custom</option>
             </select>
           </label>
-          <label v-if="native && thinkingOn && effort === 'budget'" class="inline">Budget (1–100) <input type="number" class="num" min="1" max="100" v-model="budget" /></label>
+          <label v-if="native && !fermion && thinkingOn && effort === 'budget'" class="inline">Budget (1–100) <input type="number" class="num" min="1" max="100" v-model="budget" /></label>
           <label v-if="toolsAvailable" class="inline"><input v-model="useTools" type="checkbox" @change="onToolsChange" /> Let the model use tools</label>
           <p v-if="toolsAvailable" class="hint">It can read the date and time, and run JavaScript in a sandboxed worker of this page with no network or storage access.</p>
         </template>
@@ -455,17 +482,17 @@ defineExpose({ newConversation, send, draft, messages, useTools });
       <details v-if="native" class="more">
         <summary>Sampling and output</summary>
         <label class="inline">Top-k <input v-model="sampling.top_k" class="num" type="number" min="0" placeholder="default" /></label>
-        <label v-if="!restrictedChat" class="inline">Min-p <input v-model="sampling.min_p" class="num" type="number" min="0" max="1" step="0.01" placeholder="default" /></label>
-        <label v-if="!restrictedChat" class="inline">Repetition penalty <input v-model="sampling.repetition_penalty" class="num" type="number" min="0.01" step="0.05" placeholder="default" /></label>
+        <label v-if="fullSampling" class="inline">Min-p <input v-model="sampling.min_p" class="num" type="number" min="0" max="1" step="0.01" placeholder="default" /></label>
+        <label v-if="fullSampling" class="inline">Repetition penalty <input v-model="sampling.repetition_penalty" class="num" type="number" min="0.01" step="0.05" placeholder="default" /></label>
         <label class="inline">Seed <input v-model="sampling.seed" class="num" type="number" placeholder="random" /></label>
         <label class="block">Stop sequences, one per line<textarea v-model="stops" class="field" rows="2"></textarea></label>
-        <label v-if="!restrictedChat && canThink" class="block">Previous reasoning
+        <label v-if="fullSampling && canThink" class="block">Previous reasoning
           <select class="field" v-model="history"><option value="">Model default</option><option value="keep">Keep</option><option value="drop">Drop</option></select>
         </label>
-        <label v-if="!restrictedChat" class="block">Reply format
+        <label v-if="fullSampling" class="block">Reply format
           <select class="field" v-model="format"><option value="">Text</option><option value="json_object">JSON object</option><option value="json_schema">JSON schema</option></select>
         </label>
-        <label v-if="!restrictedChat && format === 'json_schema'" class="block">Schema
+        <label v-if="fullSampling && format === 'json_schema'" class="block">Schema
           <textarea v-model="schema" class="field mono" rows="6" spellcheck="false"></textarea>
         </label>
       </details>

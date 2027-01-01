@@ -404,6 +404,7 @@ onMounted(async () => {
           @busy="store.running.chat = $event"
           :image-chat="imageChat"
           :audio-chat="audioChat"
+          :fermion="chatModelInfo?.runtime === 'fermion'"
           :model-name="chatModel"
           :model-source="chatModelInfo?.source"
           :ready="!!chatModelInfo"

@@ -4,7 +4,7 @@
 // downloads, the cache) is the Models view (`manage`). In a cluster the list is the cluster's:
 // each model says where it is, and a load goes to the member that suits it.
 import { computed, inject, ref, watch } from 'vue';
-import { store, modelsOf, modelTools, selectModelView, serves, cachedCheckpoints, modelLine, whereLine, loadModel, unloadModel, refresh, fmtBytes, fmtWeights } from '../lib/native.js';
+import { store, modelsOf, modelTools, selectModelView, serves, cachedCheckpoints, modelLine, runtimeName, whereLine, loadModel, unloadModel, refresh, fmtBytes, fmtWeights } from '../lib/native.js';
 
 const props = defineProps({
   kind: { type: String, required: true },
@@ -181,7 +181,7 @@ watch(() => !!store.status && !userKey.value, (allowed) => {
       </div>
       <p v-if="store.cluster && store.placed[current?.id]" class="hint" role="status">{{ store.placed[current.id] }}</p>
       <div v-if="moving && current.load?.total" class="bar" aria-hidden="true"><div class="fill" :style="{ width: `${(fraction * 100).toFixed(1)}%` }"></div></div>
-      <div v-if="!userKey && kind !== 'computer-use' && current?.video_pipeline !== 'joi'" class="actions">
+      <div v-if="!userKey && !runtimeName(current)" class="actions">
         <button v-if="current && !current.loaded && !moving" type="button" class="quiet" @click="loadCurrent">Load now</button>
         <button v-if="current && (current.loaded || moving)" type="button" class="quiet" :disabled="current.busy && !moving" @click="unload">{{ moving ? 'Cancel' : 'Unload' }}</button>
       </div>
