@@ -1,4 +1,93 @@
-# Text to speech (ZONOS3-Mini)
+# ZONOS3 audio models
+
+## ZONOS3-Small
+
+[Zyphra/ZONOS3-Small](https://huggingface.co/Zyphra/ZONOS3-Small) (Apache 2.0) uses
+one model for speech synthesis, sound generation, transcription, speech translation,
+audio captioning and text or audio questions. Its 48-layer mixture of experts has
+61 billion parameters, with 3.9 billion active per step. oxinfer runs the native GGUF
+release locally on CPU.
+
+| Model | Backbone | Total download including codecs |
+|---|---|---:|
+| `Zyphra/ZONOS3-Small` or `Zyphra/ZONOS3-Small:Q4_0` | `backbone-q4_0.gguf` | 38.74 GB |
+| `Zyphra/ZONOS3-Small:Q8_0` | `backbone-q8_0.gguf` | 68.31 GB |
+
+The two variants share `wave-encoder.gguf`, `refcomp.gguf` and `zac.gguf`. The
+downloader fetches these three files and one backbone from `gguf/`. The backbone
+contains the tokenizer. For offline use, point `--model` at the backbone file, its
+directory, or the parent of `gguf/`. Keep the four files together. The loader maps
+the backbone and opens each codec on first use. Allow extra RAM for activations and
+the codecs. Decoding can slow considerably when experts have to be read from disk
+at every step.
+
+### Run Small locally
+
+```sh
+model=Zyphra/ZONOS3-Small
+oxinfer --model "$model" --download-only
+oxinfer --model "$model" --speak "A blue bicycle stood beside the garden gate." --seed 31 -o bike.wav
+oxinfer --model "$model" --transcribe bike.wav
+oxinfer --model "$model" --transcribe bike.wav --translate --language French
+oxinfer --model "$model" --audio bike.wav -p "What color was the bicycle?"
+oxinfer --model "$model" --caption-audio bike.wav
+oxinfer --model "$model" --speak "Welcome aboard." --system "A calm, warm voice." -o welcome.wav
+oxinfer --model "$model" --speak "It is nice to meet you." --ref-audio bike.wav \
+  --ref-text "A blue bicycle stood beside the garden gate." -o reply.wav
+oxinfer --model "$model" --speak "Footsteps on gravel" --speak-json '{"generate":true}' --max-tokens 45 -o steps.wav
+```
+
+* **Speech** uses a description, a reference recording or the model's own choice
+  of voice. Small has no named voices. For dialogue, repeat `--ref-audio` in speaker
+  order and use `[speaker:1]Hello! [speaker:2]Hi!`. Supply up to 16 clips of at
+  least one second each, at most 240 seconds combined. If supplying transcripts,
+  give one per reference. Use only voices you have permission to use.
+* **Timing and expression** support bracket tags such as `[laughs]` and
+  `[pause:0.5]`. Pauses use trained buckets from 0.35 to 5 seconds. In
+  `--speak-json`, `pauses` defaults to true. The guidance scales `reference_cfg`,
+  `instruction_cfg` and `tag_cfg` default to 1.4, 2 and 1.5. Each active condition
+  with a scale above 1 adds a model pass. Set its scale to 1 to save that work.
+  Spell out numbers and abbreviations as you want them spoken.
+* **Length** for speech or sounds uses `--max-tokens` in frames at 15 frames per
+  second, default 1,800 and maximum 9,000. Output is mono 44.1 kHz. The decoder
+  renders whole utterances. Use `--speak-split` for long prose.
+* **Audio input** for questions, captions and transcription takes one recording
+  of up to five minutes per input. Speech translation detects the source language
+  automatically and defaults to English as its target. For text outputs
+  `--max-tokens` counts generated rows. The context limit is 16,384 rows including
+  prompts and audio. Timestamp and beam search options are unavailable.
+
+### HTTP, MCP and the web UI
+
+```sh
+oxinfer serve --model z=Zyphra/ZONOS3-Small
+```
+
+The same loaded model serves all the requests below. Use the usual bearer header
+on servers that require a key. Add `,threads=8` to the server model specification
+to select a worker count or `,exact=true` to keep float activations for the
+quantized backbone products.
+
+```sh
+curl -fsS http://127.0.0.1:8080/v1/audio/speech -H 'Content-Type: application/json' \
+  -d '{"model":"z","input":"A clear morning.","instructions":"A friendly guide.","seed":31}' -o morning.wav
+curl -fsS http://127.0.0.1:8080/v1/audio/transcriptions -F model=z -F file=@morning.wav
+curl -fsS http://127.0.0.1:8080/v1/audio/translations -F model=z -F file=@morning.wav -F target_language=Japanese
+```
+
+| Web view | MCP tool | HTTP route and request fields |
+|---|---|---|
+| Speak | `oxinfer_speech` | `/v1/audio/speech` with `input`, optional `instructions`, `voice_reference`, `voice_reference_text`, guidance scales, `seed` and `max_frames`. For sounds use `generate: true` and a description alone. |
+| Transcribe | `oxinfer_transcribe`, `oxinfer_translate` | `/v1/audio/transcriptions` or `/v1/audio/translations` with `file`, optional `instructions`, and `target_language` for translation. Choose `text`, `json` or `verbose_json`. |
+| Chat | `oxinfer_chat` | `/v1/chat/completions` with optional system text and previous text turns, then a user message containing text, one `input_audio` part or both. For captions send `caption: true` and the recording without a system message. Replies are plain text. |
+
+The [MCP server](mcp.md) accepts the same API keys. Filter `oxinfer_models` by
+`query` set to `ZONOS3-Small`. A `voice_reference_text` capability value of false
+means transcripts are optional. [Temporary files](files.md) let a client reuse a
+generated recording for another request without copying base64 into its conversation.
+Streaming responses deliver the generated utterance or reply once complete.
+
+## ZONOS3-Mini
 
 [ZONOS3-Mini](https://huggingface.co/Zyphra/ZONOS3-Mini) (Zyphra, Apache 2.0) speaks 43
 languages at 44.1 kHz: a language model of 800M parameters (about 100M active per step) writes

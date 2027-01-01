@@ -178,7 +178,8 @@ optional.
 | [Nemotron 3.5 Transcribe](docs/nemotron.md#speech-to-text-nemotron-35-transcribe) | speech to text and speech translation with a speech LM |
 | [Cohere Transcribe 2](docs/cohere-transcribe.md) | speech to text in 14 languages with word timestamps |
 | [Orpheus](docs/orpheus.md) | text to speech, batches, voice cloning, the SNAC codec |
-| [ZONOS3-Mini](docs/zonos.md) | text to speech at 44.1 kHz in 43 languages, default voices, cloning from a clip |
+| [ZONOS3-Small](docs/zonos.md#zonos3-small) | speech and sound generation, voice cloning, transcription, translation, captioning and audio chat on CPU |
+| [ZONOS3-Mini](docs/zonos.md#zonos3-mini) | text to speech at 44.1 kHz in 43 languages, default voices, cloning from a clip |
 | [Audio8 TTS](docs/audio8-tts.md) | text to speech at 44.1 kHz in 23 languages, cloning from a clip and its transcript, its codec |
 | [Haru-4B](docs/haru.md) | full-duplex speech to speech at 24 kHz: a recording of the user in, what the model says meanwhile out |
 | [Depth Pro 2](docs/depth.md) | metric depth of a photo or a video at full resolution, focal length estimation (`oxinfer depth`) |

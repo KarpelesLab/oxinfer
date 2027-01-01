@@ -434,8 +434,13 @@ For a model with `voice-cloning` and `oxinfer_speech`, supply
 `voice_reference` and omit `voice`. Include the exact transcript in
 `voice_reference_text` when the model reports `voice_reference_text: true`.
 Orpheus with a SNAC encoder and Drama 3 also take parallel arrays of
-clips and transcripts. Audio8 takes a single pair. ZONOS3 takes a
+clips and transcripts. Audio8 takes a single pair. ZONOS3-Mini takes a
 single clip without a transcript and needs its speaker encoder.
+[ZONOS3-Small](zonos.md#http-mcp-and-the-web-ui) takes up to 16 clips with optional
+transcripts, or `instructions` describing the voice. Use `generate: true` to turn
+a sound description into audio. The same model supports `oxinfer_transcribe`,
+`oxinfer_translate` with `target_language`, and `oxinfer_chat` with one recording
+on the final user turn. Set `caption: true` to describe that recording.
 A batch of input texts shares the same reference. For Haru use
 `oxinfer_chat` with a user recording, `"modalities":["text","audio"]`
 and the reference clip in `audio.voice_reference`.
