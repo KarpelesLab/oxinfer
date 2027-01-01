@@ -1794,6 +1794,11 @@ pub trait DecodePlan: Send + Sync {
     fn device_bytes(&self) -> Option<(usize, usize)> {
         None
     }
+    /// Workspace included in [`Self::device_bytes`] once per plan, independent
+    /// of the token count (e.g. lossless decompression of a matrix pair).
+    fn fixed_workspace(&self) -> usize {
+        0
+    }
     /// The device bytes a plan of a [`Graph::card`] graph keeps for the weights it sends to the
     /// card (its two slots; 0 for other plans), beside [`Self::device_bytes`].
     fn card_bytes(&self) -> usize {
@@ -2894,6 +2899,8 @@ const HYBRID_VERIFY_TOKENS: usize = 8;
 pub(crate) struct HybridRoom {
     /// The plans' buffers but the layers' keys and values, and the reserve.
     pub margin: u64,
+    /// Token-independent workspaces included in the measured margin.
+    pub workspace: u64,
     /// Per layer, its keys and values in the plans' buffers (0 without a cache).
     pub kv_out: Vec<u64>,
     /// The room counts a prompt plan of the host layers whose weights go to the card
@@ -2916,6 +2923,7 @@ impl HybridRoom {
     pub fn measure(step: Option<&dyn DecodePlan>, prompt: Option<&dyn DecodePlan>, rows: &[usize]) -> Self {
         let fixed = Self {
             margin: HYBRID_MARGIN,
+            workspace: 0,
             kv_out: vec![0; rows.len()],
             card: false,
             prompt_own: 0,
@@ -2934,8 +2942,14 @@ impl HybridRoom {
         // (Keys and values come down as f32 rows: 8 bytes a float of a layer's rows a token.)
         let tokens = pt + HYBRID_VERIFY_TOKENS;
         let own = |a: usize, k: usize| a.saturating_sub(k) as u64;
+        // A verification plan processes several rows per matrix unpack.
+        // It needs the same unpack buffer as the one-token plan, once.
+        let single = own(sa, sk);
+        let fixed = step.map_or(0, |p| p.fixed_workspace() as u64).min(single);
+        let verify = fixed + (single - fixed) * HYBRID_VERIFY_TOKENS as u64;
         Self {
-            margin: HYBRID_RESERVE + own(pa, pk) + own(sa, sk) * (1 + HYBRID_VERIFY_TOKENS as u64),
+            margin: HYBRID_RESERVE + own(pa, pk) + single + verify,
+            workspace: 2 * fixed + prompt.map_or(0, |p| p.fixed_workspace() as u64).min(own(pa, pk)),
             kv_out: rows.iter().map(|&r| (8 * r * tokens) as u64).collect(),
             card: false,
             prompt_own: own(pa, pk),
@@ -3185,6 +3199,9 @@ pub(crate) fn hybrid_split(
         (free + resident.1).saturating_sub(room.margin + head),
     );
     if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
+        if room.workspace != 0 {
+            eprintln!("[hybrid room: {} MiB of fixed plan workspaces included in the margin]", room.workspace >> 20);
+        }
         // (What the fixed margin gave, for comparison.)
         let fixed = hybrid_from(layer, layer.len(), free.saturating_sub(HYBRID_MARGIN + head));
         eprintln!(
@@ -4283,6 +4300,31 @@ mod hybrid_tests {
         let tight = gb + k3 + room.margin + room.card_extra(3, both) - 1;
         let (from, r) = hybrid_with_card((3, room.clone()), tight, &layer, 0, &none_held, both);
         assert_eq!((from, r.card), (3, false));
+    }
+
+    #[test]
+    fn decompression_workspaces_are_per_plan_not_per_token() {
+        struct PackedPlan(usize);
+        impl DecodePlan for PackedPlan {
+            fn step(&self, _: &mut Slot, _: Step) -> bool {
+                unreachable!()
+            }
+            fn tokens(&self) -> usize {
+                self.0
+            }
+            fn device_bytes(&self) -> Option<(usize, usize)> {
+                Some((1024 + 10 * self.0, 2 * self.0))
+            }
+            fn fixed_workspace(&self) -> usize {
+                1024
+            }
+        }
+        let room = HybridRoom::measure(Some(&PackedPlan(1)), Some(&PackedPlan(512)), &[1]);
+        let tokens = (1 + 512 + HYBRID_VERIFY_TOKENS) as u64;
+        assert_eq!(room.margin, HYBRID_RESERVE + 3 * 1024 + tokens * 8);
+        assert_eq!(room.prompt_own, 1024 + 512 * 8);
+        assert_eq!(room.workspace, 3 * 1024);
+        assert_eq!(room.kv_out, [8 * (tokens - 1)]);
     }
 
     #[test]

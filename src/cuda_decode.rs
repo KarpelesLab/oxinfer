@@ -1885,6 +1885,7 @@ pub(super) struct CudaPlan<'b> {
     kvout: (u64, usize),
     /// Bytes of the activation arena (the buffers above among them).
     arena_bytes: usize,
+    df_workspace: usize,
     part: u64,
     /// Bytes at `part`.
     part_bytes: usize,
@@ -7079,6 +7080,7 @@ impl CudaBackend {
             cs: arena + cs_off as u64,
             kvout: (arena + kvout_off as u64, kvout_len),
             arena_bytes: total,
+            df_workspace,
             part: arena + scratch as u64,
             part_bytes,
             copy_rows: self.func("dcopy_rows")?,
@@ -12387,6 +12389,10 @@ impl DecodePlan for CudaPlan<'_> {
 
     fn device_bytes(&self) -> Option<(usize, usize)> {
         Some((self.arena_bytes, self.kvout.1 * 4))
+    }
+
+    fn fixed_workspace(&self) -> usize {
+        self.df_workspace
     }
 
     fn card_bytes(&self) -> usize {
