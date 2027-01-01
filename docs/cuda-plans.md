@@ -1240,3 +1240,11 @@ median of three passes with `pp=160,512,2048 tg=64 reps=3`.
 | Qwen3-0.6B | 64 generated tokens | 168.8 / 168.8 | 115.7 / 114.8 |
 | Qwen3.5-0.8B | 2048-token prompt | 13652 / 13598 | 11866 / 11911 |
 | Qwen3.5-0.8B | 64 generated tokens | 134.6 / 133.9 | 90.3 / 91.1 |
+
+Repeating the comparison on a DGX Spark with the updated decoder showed
+why automatic compression skips integrated CUDA devices. On Qwen3.5-0.8B,
+the updated kernel raised generation from 90.6 / 90.7 to 99.8 / 100.1
+tokens/s with compression enabled, while native BF16 reached 134.6 / 135.9.
+Both compressed runs matched the native hidden rows, logits and greedy
+traces. See [DFloat11 under memory pressure](dfloat11.md#when-compression-avoids-a-split)
+for a comparison on a discrete GPU.

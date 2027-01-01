@@ -90,6 +90,12 @@ It excludes model initialization and device upload.
 Median peak resident memory for the 4B open stayed near 7,937 MiB. These
 speedups depend on available cores. Single-core tests showed no consistent gain.
 
+On an M3 Ultra, opening a local pack of the 56 BF16 vision tensors from
+Qwen3-VL-30B-A3B-Instruct-FP8 went from 185 ms to 29 ms with 24 workers
+and 186 ms to 36 ms with 32. With one worker it went from 182 ms to 179 ms.
+These are five-run medians for the 325 MB vision shard alone. All tensor
+names, shapes, types and payload bytes matched the original at each setting.
+
 ## Save CUDA memory
 
 ```sh
@@ -127,3 +133,42 @@ checkpoint choices and both CUDA storage settings.
 
 Decompression adds work on every token. Even with the faster decoder,
 forcing compression can be slower than native BF16 when both fit.
+
+### When compression avoids a split
+
+The table shows warm Qwen3-4B generation in tokens/s on a real RTX 5080
+with simulated memory budgets. Each result is the median of three 48-token
+passes with 12 host threads. The benchmark uses a reusable engine, so the
+one-shot CLI cutoff does not apply.
+
+| Budget (MiB) | CPU layers with compression off | Compressed projections in auto | Off | Auto |
+|---:|---:|---:|---:|---:|
+| 9,700 | 0 | 0 | 91.2 | 89.3 |
+| 9,200 | 3 | 40 | 50.5 | 74.4 |
+| 8,800 | 5 | 66 | 38.4 | 66.3 |
+| 8,350 | 7 | 129 | 28.5 | 68.1 |
+| 8,000 | 8 | 231 | 24.1 | 55.9 |
+
+At 8,800 MiB, forcing all 252 projections gave 49.9 tokens/s. At 9,700 MiB
+both settings ran native BF16. The machine was shared and timings vary.
+With 128- and 513-token prompts, the first 17 full logit vectors per
+prompt were byte-identical across native BF16, automatic compression at
+8,800 and 8,000 MiB, a local pack at 8,800 MiB and forced compression.
+
+The first reply can still take longer. In fresh processes at 8,800 MiB,
+the first 128-token prompt after model load took 0.615 s with a split
+and 0.993 s with automatic compression. The next 48 steps took 1.387 s
+and 0.727 s respectively (three-run medians). The estimated break-even
+point for 8,000 to 9,200 MiB was 27 to 47 steps on this system.
+
+To reproduce the warm benchmark, set `MODEL` to the local Qwen3-4B directory.
+The card budget is specific to the benchmark executable.
+
+```sh
+cargo build --profile ci --all-features --example parity_bench
+for mode in 0 auto 1; do
+  OXINFER_BENCH_CARD_MB=8800 OXINFER_CUDA_DFLOAT11="$mode" OXINFER_GPU_CHECK=0 \
+    target/ci/examples/parity_bench "$MODEL" pp=128 tg=48 reps=3 \
+      device=cuda quant=bf16 lookup=0 draft=none mtp=0 threads=12
+done
+```
