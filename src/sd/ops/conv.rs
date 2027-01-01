@@ -8,6 +8,8 @@ use crate::gpu::ConvGeom;
 use crate::kernels::{bf16_to_f32, for_chunks, simd, wide_fn};
 use crate::model::Weight;
 
+#[cfg(target_arch = "aarch64")]
+mod neon;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 
@@ -16,7 +18,7 @@ enum Kernel<'a> {
     Input(Vec<f32>),
     // Fewer than eight outputs: the shared matmul uses SIMD dots here too.
     Dots(&'a [u16]),
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     Packed {
         weights: Vec<f32>,
         block: usize,
@@ -30,10 +32,10 @@ pub(super) fn forward(c: &Conv, x: &[f32], g: ConvGeom, chunk: usize, out: &mut 
     let small_input = matches!(cin, 3 | 4) && cout.is_multiple_of(16);
     // Keep unsupported output widths and alternate reduction orders on the shared path.
     #[cfg(target_arch = "x86_64")]
-    if !simd::avx2() || (cout >= 8 && !cout.is_multiple_of(16)) {
+    if !simd::avx2() {
         return false;
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     if !small_input && cout >= 8 {
         return false;
     }
@@ -54,6 +56,7 @@ pub(super) fn forward(c: &Conv, x: &[f32], g: ConvGeom, chunk: usize, out: &mut 
         || g.ow < 16
         || cin == 0
         || cout == 0
+        || (cout >= 8 && !cout.is_multiple_of(16))
         || (!small_input && !cin.is_multiple_of(32))
         || c.lin.lo.is_some()
         || c.lin.w.fold.is_some()
@@ -81,16 +84,18 @@ pub(super) fn forward(c: &Conv, x: &[f32], g: ConvGeom, chunk: usize, out: &mut 
     let kernel = match cout {
         _ if small_input => Kernel::Input(pack(weights, 9 * cin, 16)),
         1..=7 => Kernel::Dots(weights),
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         _ => {
-            // Two vectors of output channels per pixel in the register tile.
+            #[cfg(target_arch = "aarch64")]
+            let block = 16;
+            #[cfg(target_arch = "x86_64")]
             let block = if simd::avx512() && cout.is_multiple_of(32) { 32 } else { 16 };
             Kernel::Packed {
                 weights: pack(weights, 9 * cin, block),
                 block,
             }
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         _ => unreachable!(),
     };
     let stride = (w + 2) * cin;
@@ -107,11 +112,13 @@ pub(super) fn forward(c: &Conv, x: &[f32], g: ConvGeom, chunk: usize, out: &mut 
         // SAFETY: each padded row covers all input windows, since
         // (ow-1)*stride+3 <= w+2. Output covers one complete row.
         // Weights and bias match cin and cout.
-        // Packed blocks require AVX2 + FMA (also AVX-512F for block=32).
+        // Packed blocks use NEON or AVX2 + FMA (AVX-512F for block=32).
         unsafe {
             match &kernel {
                 Kernel::Input(w) => small(&input, w, bias, g, cout, row),
                 Kernel::Dots(w) => dots(&input, w, bias, g, cout, row),
+                #[cfg(target_arch = "aarch64")]
+                Kernel::Packed { weights, block } => neon::stripe(&input, weights, bias, g, cout, *block, row),
                 #[cfg(target_arch = "x86_64")]
                 Kernel::Packed { weights, block } => x86::stripe(&input, weights, bias, g, cout, *block, row),
             }
@@ -238,7 +245,7 @@ mod tests {
         if !simd::avx2() {
             return;
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         if cout >= 8 && !matches!(cin, 3 | 4) {
             return;
         }
