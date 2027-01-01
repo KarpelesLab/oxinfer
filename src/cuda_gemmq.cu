@@ -855,6 +855,82 @@ GEMMQX4(14)
     }
 #ifdef HAS_8
 GEMMQ(8)
+#if __CUDA_ARCH__ == 1210
+// Qwen4-Exp on GB10. A block projects 64 tokens of 256 channels onto 16
+// gates of each of four streams and immediately mixes those streams. Each
+// warp owns all four gates of its 16 x 16 outputs. The projection alone
+// would write 8192 floats per token, all read by dew_one(kind 4).
+extern "C" __global__ void __launch_bounds__(128, 2) gemmq_hc_8(W w, GemmQ p, const float* xn, u32 xs, u32 tile_m, u32 blocks) {
+    constexpr u32 QS = 272;
+    __shared__ __align__(16) u8 A[64 * QS], B[64 * QS];
+    __shared__ __align__(16) float2 Ax[8 * 64], Bx[8 * 64];
+    u32 tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    u32 m0 = blockIdx.y * 64, n0 = blockIdx.x * 16;
+    u32 r = tid >> 1, h = tid & 1;
+    u32 row = min(m0 + r, p.rows - 1);
+    u32 pos = (r & ~15u) | ((r & 7) << 1) | ((r >> 3) & 1);
+#pragma unroll
+    for (u32 i = 0; i < 8; i += 2) {
+        u32 j = i + h;
+        cp16(A + r * QS + 32 * j, p.xq + row * 256 + 32 * j, true);
+        cp16(A + r * QS + 32 * j + 16, p.xq + row * 256 + 32 * j + 16, true);
+        gq_cp(Ax + j * 64 + pos, p.xd + row * 8 + j, true);
+    }
+    asm volatile("cp.async.commit_group;");
+    // Eight Q8_0 blocks of 34 bytes per row of the projection.
+    u32 col = n0 + r % 16 + r / 16 * 2048;
+    const u8* wr = w.q + col * 272;
+#pragma unroll
+    for (u32 j = 0; j < 8; j++) {
+        GqRaw raw;
+        uint4 q;
+        float2 s;
+        gq_load<K_Q8_0>(wr, j, h, raw);
+        gq_unpack<K_Q8_0>(j, h, raw, q, s);
+        *(uint4*)(B + r * QS + 32 * j + 16 * h) = q;
+        if (h == 0) Bx[j * 64 + r] = s;
+    }
+
+    // Preserve the Stream-K order of sums. A 128-column tile takes eight
+    // steps and can cross at most one block boundary. Find the first
+    // boundary strictly past its start (gq_range). With a multiple of four
+    // blocks the same cut repeats 2048 columns later in each stream.
+    u32 ntm = (p.rows + tile_m - 1) / tile_m;
+    u32 steps = 64 * ntm * 8, start = (n0 / 128 * ntm + m0 / tile_m) * 8;
+    u32 next = ((start + 1) * blocks + steps - 1) / steps;
+    u32 cut = min(8u, next * steps / blocks - start);
+    asm volatile("cp.async.wait_group 0;");
+    __syncthreads();
+    float acc[1][8][4] = {};
+    for (u32 j = 0; j < cut; j++) gq_step<K_Q8_0>(acc, A + 32 * j, Ax + j * 64, B + 32 * j, Bx + j * 64, QS, warp * 16, 0, lane);
+    if (cut < 8) {
+        float extra[1][8][4] = {};
+        for (u32 j = cut; j < 8; j++) gq_step<K_Q8_0>(extra, A + 32 * j, Ax + j * 64, B + 32 * j, Bx + j * 64, QS, warp * 16, 0, lane);
+#pragma unroll
+        for (int nt = 0; nt < 8; nt++)
+#pragma unroll
+            for (int i = 0; i < 4; i++) acc[0][nt][i] += extra[0][nt][i];
+    }
+#pragma unroll
+    for (int i = 0; i < 4; i += 2) {
+        u32 rr = m0 + warp * 16 + (lane >> 2) + 8 * (i >> 1);
+        if (rr >= p.rows) continue;
+#pragma unroll
+        for (int nt = 0; nt < 2; nt++) {
+            u32 cc = n0 + 8 * nt + 2 * (lane & 3);
+            float2 s = make_float2(0.f, 0.f);
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                float gx = acc[0][nt + 2 * j][i] * w.f, gy = acc[0][nt + 2 * j][i + 1] * w.f;
+                float2 z = *(const float2*)(xn + (u64)rr * xs + 2048 * j + cc);
+                s.x += (1.f / (1.f + expf(-gx))) * z.x;
+                s.y += (1.f / (1.f + expf(-gy))) * z.y;
+            }
+            *(float2*)(p.y + (u64)rr * p.ys + cc) = make_float2(s.x * 0.25f, s.y * 0.25f);
+        }
+    }
+}
+#endif
 #endif
 #ifdef HAS_11
 GEMMQ(11)

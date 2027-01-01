@@ -1625,6 +1625,8 @@ struct GgKernels {
     pub(crate) gemmq: [*mut c_void; GEMMQ_TILES.len()],
     /// `gemmqp*_K`: the same over a gate / up pair of one format, writing act(gate) * up.
     pub(crate) gemmqp: [*mut c_void; GEMMQ_TILES.len()],
+    /// GB10 Q8_0 projection followed by Qwen4's four-stream read.
+    pub(crate) gemmq_hc: *mut c_void,
     /// The format scales per 16 values (Q6_K, Q3_K, IQ2_XS, IQ2_S, IQ1_M).
     pub(crate) k16: bool,
     /// IQ1 and IQ2 prefill keeps f16 operands unless the plan requests int8 explicitly.
@@ -3228,6 +3230,7 @@ impl CudaBackend {
                     mvqps: q8.then(|| get(format!("mvqps_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
                     mvq3s: q8.then(|| get(format!("mvq3s_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
                     mvqst: q8.then(|| get(format!("mvqst_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
+                    gemmq_hc: gb10_q8("gemmq_hc_8"),
                     mvqs_short: gb10_q8("mvqs_short_8"),
                     mvq3s2: gb10_q8("mvq3s2_8"),
                     mvq3s4: gb10_q8("mvq3s4_8"),

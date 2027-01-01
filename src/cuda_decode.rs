@@ -896,6 +896,78 @@ fn gb10_four_step_experts_match_eight_steps() {
     }
 }
 
+/// Four-stream Qwen4 reads agree bit for bit with a Stream-K
+/// projection and dew_t. Include a short last tile and padded rows.
+#[test]
+fn gb10_hc_read_matches_split_tiles() {
+    use crate::ggml::{GgmlType, GgufMatrix, random_blocks};
+    let Some(be) = super::tests::backend() else { return };
+    if !be.integrated || be.sm != (12, 1) {
+        return;
+    }
+    let mut seed = 71;
+    let bytes = random_blocks(GgmlType::Q8_0, 8192 * 8, &mut seed);
+    let mut m = GgufMatrix::from_bytes(GgmlType::Q8_0, &bytes, 8192, 256).unwrap();
+    m.set_factor(0.03125).unwrap();
+    let cw = be.upload_weight(&WeightRef::Gguf(&m)).unwrap();
+    let (k, w) = Wg::of(&cw).unwrap();
+    assert!(!k.gemmq_hc.is_null());
+    let ew = be.func("dew_t").unwrap();
+    let upload = |v: &[f32]| be.upload_bytes(v.as_ptr().cast(), v.len() * 4).unwrap();
+    let (xs, ys) = (8200u32, 2050u32);
+    let max_t = 513;
+    let fix = upload(&vec![0.; super::gemmq_fix_floats()]);
+    let flag = upload(&[0.; 65]);
+    let src = |n: u32| upload(&(0..n).map(|i| ((i % 79) as f32 - 39.) / 53.).collect::<Vec<_>>());
+    let xn = src(xs * max_t);
+    let xq = src(max_t * 256 / 4);
+    let xd = upload(&(0..max_t * 16).map(|i| (i % 17) as f32 * 0.00013).collect::<Vec<_>>());
+    let gate = upload(&vec![0.; (max_t * 8192) as usize]);
+    let init = vec![1234.; (max_t * ys) as usize];
+    let y = upload(&init);
+    let read = || {
+        let mut buf = init.clone();
+        assert!(be.dtoh(&mut buf, y));
+        assert!(be.htod(y, &init));
+        buf.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+    };
+    // 48 blocks split some tiles when the number of token tiles
+    // is not a multiple of three. Check both cases at both heights.
+    for (tile, rows) in [(0, 511u32), (0, 513), (1, 383), (1, 511)] {
+        let (_, bm, _, threads, ks, _) = super::GEMMQ_TILES[tile];
+        let blocks = 48u32;
+        let shm = super::gemmq_shmem(bm, 128, ks);
+        let p = super::GemmQ {
+            xq,
+            xd,
+            y: gate,
+            st: flag + 4,
+            flag,
+            n_in: 256,
+            n_out: 8192,
+            rows,
+            ys: 8192,
+            seq: super::gemmq_seq(),
+            ..Default::default()
+        };
+        assert!(be.launch_shm(k.gemmq[tile], (blocks, 1, 1), threads, shm, &mut args![w, p, fix]));
+        assert!(be.launch(
+            ew,
+            (8, rows),
+            256,
+            &mut args![gate, xn, y, 2048u32, 4u32, 4f32, 0.25f32, 0f32, 8192u32, xs, ys]
+        ));
+        let want = read();
+        let p = super::GemmQ { y, ys, ..p };
+        assert!(be.launch(k.gemmq_hc, (128, rows.div_ceil(64)), 128, &mut args![w, p, xn, xs, bm, blocks]));
+        assert!(want == read(), "tile {bm}, {rows} rows");
+    }
+    for ptr in [fix, flag, xn, xq, xd, gate, y] {
+        super::mem_free(&be.cu, ptr);
+    }
+    be.free_weight(&cw);
+}
+
 /// The entries of each expert may arrive in any order, but the
 /// list must be a permutation grouped by expert and the tiles must
 /// cover each entry exactly once, including empty card pieces.
@@ -8840,6 +8912,84 @@ impl CudaPlan<'_> {
         Some(ok)
     }
 
+    // Qwen4's gate is temporary, consumed only by the following HcPre.
+    // Keep the separate path for other layouts, intervening LoRA updates,
+    // multiple activation planes, or a nonstandard Stream-K partition.
+    fn launch_hc_read(&self, op: &COp, next: &COp, t: usize) -> Option<bool> {
+        let COp::Gmv {
+            k,
+            w,
+            w2: None,
+            x,
+            y,
+            n_out: 8192,
+            n_in: 256,
+            mode: 0,
+        } = *op
+        else {
+            return None;
+        };
+        let COp::Ew {
+            a,
+            b: xn,
+            out,
+            n: 2048,
+            kind: 4,
+            p: [4.0, 0.25, _],
+            ..
+        } = *next
+        else {
+            return None;
+        };
+        let pf = self.pf.as_ref()?;
+        if k.gemmq_hc.is_null()
+            || !k.i8()
+            || !pf.epi_q8
+            || pf.qst == 0
+            || self.dense_planes() != 1
+            || t < gemm_min().max(256)
+            || t > 65535
+            || a != y
+            || w.rb != 272
+            || !w.q.is_multiple_of(4)
+            || x.ts < 256 * 4
+            || xn.ts < 8192 * 4
+            || out.ts < 2048 * 4
+            || !(xn.a | xn.ts | out.a | out.ts).is_multiple_of(8)
+            || (xn.a < out.at(t - 1) + 2048 * 4 && out.a < xn.at(t - 1) + 8192 * 4)
+        {
+            return None;
+        }
+        let tt = t as u32;
+        let tile = super::gemmq_tile_for(false, 8192, tt, 256);
+        let (_, bm, bn, _, ks, _) = super::GEMMQ_TILES[tile];
+        let (_, blocks, _, _) = super::gemmq_launch_on(&k, false, tile, 8192, tt, 256)?;
+        if ks != 0 || bn != 128 || !bm.is_multiple_of(64) || !blocks.is_multiple_of(4) || blocks > 64 {
+            return None;
+        }
+        let (xq, xd) = self.q8x;
+        let (xa, xs, flag) = (x.a, (x.ts / 4) as u32, pf.flag);
+        let (na, ns) = (xn.a, (xn.ts / 4) as u32);
+        let p = super::GemmQ {
+            xq,
+            xd,
+            y: out.a,
+            rows: tt,
+            ys: (out.ts / 4) as u32,
+            ..Default::default()
+        };
+        // The elementwise op ends any run of matvecs sharing input rows.
+        self.q8_last.set(Default::default());
+        self.q8_y.set(false);
+        self.xh_last.set(Default::default());
+        Some(
+            self.be.launch(k.dq8_t, (1, tt), 256, &mut args![xa, 256u32, xs, xq, xd, flag])
+                && self
+                    .be
+                    .launch(k.gemmq_hc, (128, tt.div_ceil(64)), 128, &mut args![w, p, na, ns, bm, blocks]),
+        )
+    }
+
     // A prompt's HcPost followed immediately by the grouped stream
     // norms. Only use this where the original launches also operate on
     // all tokens at once, with independent rows and no intervening load.
@@ -11898,13 +12048,13 @@ impl CudaPlan<'_> {
             r => r.flatten(),
         };
         let can_pair = units.is_none() && card.is_none() && self.pf.is_some() && !self.fast_mt && t > 1;
-        let mut norm_done = false;
+        let mut paired = false;
         for (i, op) in self.ops[..end].iter().enumerate() {
             if replayed {
                 break;
             }
-            if norm_done {
-                norm_done = false;
+            if paired {
+                paired = false;
                 continue;
             }
             if units.as_mut().is_some_and(|u| !u.at(i, t)) || card.as_mut().is_some_and(|c| !c.at(i)) {
@@ -11920,9 +12070,11 @@ impl CudaPlan<'_> {
             }
             let launched = if can_pair
                 && let Some(next) = self.ops[..end].get(i + 1)
-                && let Some(ok) = self.launch_hc_norm(op, next, self.ops[..end].get(i + 2), t)
+                && let Some(ok) = self
+                    .launch_hc_norm(op, next, self.ops[..end].get(i + 2), t)
+                    .or_else(|| self.launch_hc_read(op, next, t))
             {
-                norm_done = true;
+                paired = true;
                 ok
             } else {
                 self.launch_tokens(op, ms, t)

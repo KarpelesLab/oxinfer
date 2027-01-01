@@ -1022,6 +1022,30 @@ The Qwen4 hidden rows, logits and greedy traces above matched.
 All 1040 tokens after 137-token corpus prompts and 290 tokens
 starting at position 2046 matched the solo logits.
 
+## Mixing Qwen4's four streams on GB10
+
+On prompts of at least 256 tokens the single-plane integer plan can
+project 256 channels into 8,192 Q8_0 gates and immediately use them to
+mix the four streams. This saves writing and reading 32 KiB of gates
+per token per mixer. Each 64-token block preserves the order of the
+Stream-K partial sums of the original projection. The separate path
+handles intervening LoRA updates, incompatible tiles and
+`OXINFER_CUDA_EPI_Q8=0`.
+
+Qwen4-35B-A3B UD-Q4_K_M prompt tokens/s from `parity_bench`, medians of
+seven warm passes per round, with the two rounds in opposite orders.
+
+| Prompt tokens | Separate projection and mix | Fused |
+|---:|---:|---:|
+| 256 | 1522.7 / 1511.3 | 1560.8 / 1557.0 |
+| 512 | 2104.3 / 2102.9 | 2140.9 / 2134.2 |
+| 1024 | 2500.9 / 2496.5 | 2578.9 / 2570.1 |
+| 2048 | 2775.1 / 2771.0 | 2912.9 / 2901.8 |
+
+The 7,102 hidden rows, seven chunk-end logits and 12 forced steps above
+matched byte for byte. So did the 48-token greedy traces including the
+top 20 log probabilities after prompts of 512 and 2,100 tokens.
+
 ## Shorter strips for Qwen4 routed pairs
 
 On GB10, groups of six to 32 sessions run gate and up projections in
