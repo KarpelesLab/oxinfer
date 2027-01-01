@@ -32,6 +32,13 @@ pub(crate) fn mvk_variant(fmt: MvFmt, n_out: usize, n_in: usize, ks: usize, tt: 
 /// [`mvk_variant`], with SIMD-group matrix kernels (`mma`: [`mma_chains`] found them
 /// exact on this device) or without (the kernels a format's library always holds).
 fn mvk_variant_with(fmt: MvFmt, n_out: usize, n_in: usize, ks: usize, tt: usize, pair: bool, mma: bool) -> (usize, MvkKind, MvkGeo) {
+    // MLX8: keep verification on the four-token sweeps. The fixed-token
+    // kernel diverged from single-token products on the M3 Ultra at
+    // five tokens with two SIMD-groups on 512-wide rows. The sweep uses
+    // the same accumulation order at every length.
+    if fmt == MvFmt::Gguf(GgmlType::MLX8) {
+        return (1, MvkKind::Sweeps, MvkGeo::ONE);
+    }
     let long = n_in / fmt.chunk() > 32 * ks;
     if mma
         && MvkKind::Mma.ok(fmt)
@@ -542,7 +549,7 @@ fn mvk_pair_table(fmt: MvFmt, long: bool, ks: usize, tt: usize) -> (usize, MvkKi
     }
     (
         1,
-        if matches!(fmt, MvFmt::Bf16 | MvFmt::Gguf(GgmlType::F16 | GgmlType::MLX8)) {
+        if matches!(fmt, MvFmt::Bf16 | MvFmt::Gguf(GgmlType::F16)) {
             MvkKind::Float
         } else {
             MvkKind::Half
@@ -706,7 +713,7 @@ fn mvk_table(fmt: MvFmt, long: bool, tall: bool, ks: usize, tt: usize) -> (usize
         MvFmt::Gguf(Q8_0) if ks == 1 || tt <= 2 => (1, Half),
         MvFmt::Gguf(Q8_0) => (2, Float),
         MvFmt::Q8 => (2, Half),
-        MvFmt::Bf16 | MvFmt::Gguf(F16 | MLX8) => (if !long && tt <= 6 { 1 } else { 2 }, Float),
+        MvFmt::Bf16 | MvFmt::Gguf(F16) => (if !long && tt <= 6 { 1 } else { 2 }, Float),
         _ => (2, Float),
     }
 }
