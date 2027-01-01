@@ -245,6 +245,23 @@ LFM3-Omni's once its codec has decoded the reply), then a `finish_reason`, `usag
 female voice."; `seed`, `temperature`, `top_k`, `repetition_penalty`, `max_tokens`), answered as
 WAV or `pcm` once generated. On Haru it is refused (Haru speaks only in answer to a recording).
 
+### Reproducing Stable Diffusion images
+
+For SD 1.x, 2.x and XL, both image endpoints accept `sampler` and
+`prompt_syntax`. Set `sampler` to `euler`, `euler_a`, `euler_trailing` or
+`euler_a_trailing`. Euler ancestral (`euler_a`) adds noise between steps.
+The trailing variants override the model's timestep spacing for adapters
+such as SDXL-Lightning. Omitting the field uses the pipeline default.
+Choose `plain` (default), `compel` or `compel-truncate` for
+[prompt weighting](stable-diffusion.md#prompt-weighting-compel-syntax).
+
+Each result, including each completed streaming event, reports the resolved
+`sampler`, `guidance`, `prompt_syntax` and `requested_steps`. For an edit
+it also reports `strength` or, on InstructPix2Pix, `image_guidance`.
+The latter defaults to 1.5. Values below 1 or text guidance of 1 or lower
+disable guidance for instruction edits. Use `requested_steps` for replay
+because `steps` counts only the denoising steps that actually ran.
+
 ### Per-request Stable Diffusion LoRAs
 
 Register a name for each local adapter on the same model. For example, on

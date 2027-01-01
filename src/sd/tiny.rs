@@ -66,7 +66,7 @@ pub fn write_unet(dir: &Path) -> Result<()> {
 
 /// [`write_unet`] with a cross-attention width of `cross` and (`add`: the pooled embedding's
 /// width and a time id's) SDXL's added conditioning.
-fn write_unet_with(dir: &Path, cross: usize, add: Option<(usize, usize)>, input: usize) -> Result<()> {
+pub(crate) fn write_unet_with(dir: &Path, cross: usize, add: Option<(usize, usize)>, input: usize) -> Result<()> {
     let (c0, c1, temb) = (32, 64, 128);
     let mut cfg = json!({
         "_class_name": "UNet2DConditionModel", "sample_size": 8, "in_channels": input, "out_channels": 4,

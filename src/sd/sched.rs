@@ -32,6 +32,16 @@ impl Sampler {
     /// The names [`Sampler::parse`] takes, for messages.
     pub const NAMES: &'static str = "euler, euler_a, euler_trailing or euler_a_trailing";
 
+    /// Canonical spelling for recording a reproducible request.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Euler => "euler",
+            Self::EulerAncestral => "euler_a",
+            Self::EulerTrailing => "euler_trailing",
+            Self::EulerAncestralTrailing => "euler_a_trailing",
+        }
+    }
+
     fn ancestral(self) -> bool {
         matches!(self, Self::EulerAncestral | Self::EulerAncestralTrailing)
     }
@@ -189,5 +199,8 @@ mod tests {
         assert_eq!(Sampler::parse("euler_trailing"), Some(Sampler::EulerTrailing));
         assert_eq!(Sampler::parse("euler_a_trailing"), Some(Sampler::EulerAncestralTrailing));
         assert_eq!(Sampler::parse("ddim"), None);
+        for name in ["euler", "euler_a", "euler_trailing", "euler_a_trailing"] {
+            assert_eq!(Sampler::parse(name).unwrap().name(), name);
+        }
     }
 }

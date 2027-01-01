@@ -1081,7 +1081,7 @@ fn edit_a_generated_file_and_read_the_result_without_inline_media() {
     let generated = call(
         "oxinfer_generate_image",
         json!({"model":"paint","prompt":"cat","size":"64x64","steps":2,
-        "seed":42,"file_mode":"reference","loras":[{"id":"ink","scale":0.75}]}),
+        "seed":42,"sampler":"euler_trailing","prompt_syntax":"compel","file_mode":"reference","loras":[{"id":"ink","scale":0.75}]}),
         &user,
     );
     let check = |result: &Value| {
@@ -1100,16 +1100,21 @@ fn edit_a_generated_file_and_read_the_result_without_inline_media() {
         (item["file_id"].clone(), output.body)
     };
     let (first, _) = check(&generated);
+    let generated_item = &generated["structuredContent"]["data"][0];
+    assert_eq!(generated_item["sampler"], "euler_trailing");
+    assert_eq!(generated_item["prompt_syntax"], "compel");
     assert_eq!(
         generated["structuredContent"]["data"][0]["loras"],
         json!([{"id":"ink","scale":0.75}])
     );
     let mut args = json!({"model":"paint","prompt":"dog","size":"64x64","steps":2,"seed":47,"strength":1.0,
-        "image":first,"file_mode":"reference","loras":[{"id":"ink","scale":-0.5}]});
+        "image":first,"sampler":"euler_a","file_mode":"reference","loras":[{"id":"ink","scale":-0.5}]});
     let denied = call("oxinfer_edit_image", args.clone(), "boot");
     assert_eq!(denied["structuredContent"]["http_status"], 404);
     let edited = call("oxinfer_edit_image", args.clone(), &user);
     let (second, png) = check(&edited);
+    assert_eq!(edited["structuredContent"]["data"][0]["sampler"], "euler_a");
+    assert_eq!(edited["structuredContent"]["data"][0]["strength"], 1.0);
     assert_eq!(edited["structuredContent"]["data"][0]["loras"], args["loras"]);
     assert_ne!(first, second);
     args.as_object_mut().unwrap().remove("file_mode");

@@ -396,8 +396,12 @@ defaults to 1 and accepts values from −4 through 4. The operator registers
 adapters on the model using `lora.ID=FILE`. Only registered IDs work in
 tool calls. A fixed `lora=FILE` stays active for every request.
 
-For replay, save `structuredContent.data[i].loras` with `seed_str` and
-the other settings. Pass the array again for an edit to reuse the
+For replay, save `structuredContent.data[i].loras` with `seed_str`,
+`sampler`, `prompt_syntax`, `guidance`, `size` and `requested_steps`.
+Use `requested_steps` as the next request's `steps`. Keep the same
+prompt, negative prompt and model. Edits also need the original input,
+any mask and the returned `strength` or InstructPix2Pix `image_guidance`.
+Pass the adapter array again for an edit to reuse the
 selection. Omitting it uses the model's configured defaults, even when
 the input is an earlier `image_id` or `file_id`.
 

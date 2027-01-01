@@ -3,6 +3,7 @@
 
 mod control;
 mod loras;
+mod sd;
 pub(super) use loras::{SdModel, check_registrations, lora_ids, requested_loras, valid_lora_id};
 mod voice;
 
@@ -700,6 +701,7 @@ fn image_json(job: &ImageJob, (w, h, rgb): &(usize, usize, Vec<u8>)) -> Value {
 /// Values from the machine that actually ran the batch. Both transports
 /// report the same timing, up to completion of the images before PNG encoding.
 struct ImageBatch {
+    sd: Option<sd::Settings>,
     images: Vec<(usize, usize, Vec<u8>)>,
     seed: Option<u64>,
     shared_seed: bool,
@@ -720,7 +722,8 @@ impl ImageBatch {
         job: &ImageJob,
         started: std::time::Instant,
         on_step: &mut dyn FnMut(usize, usize, usize) -> bool,
-    ) -> anyhow::Result<Self> {
+    ) -> ApiResult<Self> {
+        job.validate_pipeline(m)?;
         let seed = match m {
             ImageModel::KandinskySr(_) => None,
             ImageModel::HunyuanWorld(_, mode) => Some(job.seed.unwrap_or_else(|| mode.options().seed)),
@@ -741,7 +744,8 @@ impl ImageBatch {
         let node_id = api.cluster.node_id();
         let node = super::web::hostname().unwrap_or_else(|| node_id.chars().take(8).collect());
         let t0 = std::time::Instant::now();
-        let images = generate_images(m, job, seed.unwrap_or_default(), &mut |i, step, total| {
+        let sd = sd::Settings::resolve(job, m, seed.unwrap_or_default())?;
+        let images = generate_images(m, job, sd.as_ref(), seed.unwrap_or_default(), &mut |i, step, total| {
             // One callback per completed step. Nemotron's free-form progress
             // saturates at the estimated grid size even if more tokens follow.
             steps[i] += 1;
@@ -759,6 +763,7 @@ impl ImageBatch {
         };
         Ok(Self {
             images,
+            sd,
             seed,
             shared_seed,
             layered,
@@ -805,6 +810,9 @@ impl ImageBatch {
         if let Some(requested) = job.steps {
             // An image-to-image scheduler can skip part of the schedule.
             item["requested_steps"] = json!(requested);
+        }
+        if let Some(sd) = &self.sd {
+            sd.annotate(&mut item);
         }
         item["size"] = json!(format!("{}x{}", image.0, image.1));
         item["node"] = json!(self.node);
@@ -858,8 +866,7 @@ fn run_images(api: &Arc<Api>, job: ImageJob, event: &'static str) -> ApiResult<O
     let started = std::time::Instant::now();
     let mut lease = api.models.acquire(&job.model, Kind::Image)?;
     let Loaded::Image(m) = lease.model() else { unreachable!() };
-    job.validate_pipeline(m)?;
-    let batch = ImageBatch::generate(api, m, &job, started, &mut |_, _, _| true).map_err(|e| ApiError::new(500, format!("{e:#}")))?;
+    let batch = ImageBatch::generate(api, m, &job, started, &mut |_, _, _| true)?;
     drop(lease);
     let mut body = json!({ "created": now(), "output_format": "png" });
     body["data"] = Value::Array((0..batch.images.len()).map(|i| batch.item(&job, i)).collect());
@@ -915,10 +922,6 @@ fn stream_images(api: &Arc<Api>, job: &ImageJob, event: &'static str, sink: Sink
         }
     };
     let Loaded::Image(m) = lease.model() else { unreachable!() };
-    if let Err(e) = job.validate_pipeline(m) {
-        sse_event(sink, &json!({ "type": "error", "error": e.to_json()["error"] }));
-        return;
-    }
     let n = job.n;
     let mut on_step = |i: usize, step: usize, steps: usize| {
         if gone {
@@ -950,10 +953,7 @@ fn stream_images(api: &Arc<Api>, job: &ImageJob, event: &'static str, sink: Sink
         }
         Err(_) if gone => {}
         Err(e) => {
-            sse_event(
-                sink,
-                &json!({ "type": "error", "error": ApiError::new(500, format!("{e:#}")).to_json()["error"] }),
-            );
+            sse_event(sink, &json!({ "type": "error", "error": e.to_json()["error"] }));
         }
     }
 }
@@ -989,6 +989,7 @@ fn qwen_pixels(img: crate::qwen_image::RgbaImage, transparent: Option<bool>) -> 
 fn generate_images(
     m: &mut ImageModel,
     job: &ImageJob,
+    settings: Option<&sd::Settings>,
     seed: u64,
     on_step: &mut dyn FnMut(usize, usize, usize) -> bool,
 ) -> anyhow::Result<Vec<(usize, usize, Vec<u8>)>> {
@@ -1008,58 +1009,23 @@ fn generate_images(
     {
         bail!("masks require Stable Diffusion, FLUX, Qwen-Image or HunyuanWorld");
     }
-    // compel's prompt syntax is Stable Diffusion's (1.x / 2.x / XL).
-    let prompt_syntax = match job.extra.iter().find(|(k, _)| k == "prompt_syntax") {
-        None => crate::sd::compel::PromptSyntax::Plain,
-        Some((_, v)) => {
-            let name = setting(v);
-            crate::sd::compel::PromptSyntax::parse(&name)
-                .ok_or_else(|| anyhow::anyhow!("prompt_syntax {name:?}: expected one of {}", crate::sd::compel::PromptSyntax::NAMES))?
-        }
-    };
-    if prompt_syntax.is_compel() && !matches!(m, ImageModel::Sd(_)) {
-        bail!(
-            "prompt_syntax {} is supported by Stable Diffusion (1.x, 2.x, XL) models only",
-            prompt_syntax.name()
-        );
-    }
     let mut out = Vec::new();
     if let ImageModel::Sd(sd) = m {
+        let settings = settings.expect("settings resolved for this SD pipeline");
         return sd.run(job, |pipe| {
             let edit = first.map(|im| {
                 let mut e = crate::sd::EditInput::new(im.clone());
                 if let Some(mk) = &job.mask {
                     e = e.with_mask(mk.clone());
                 }
-                e.strength = job.strength;
+                e.strength = settings.strength;
+                e.image_guidance = settings.image_guidance;
                 e
             });
-            let kind = match &edit {
-                Some(e) => Some(pipe.edit_kind(e.mask.is_some())?),
-                None => None,
-            };
-            let strength = job.strength.unwrap_or(match kind {
-                Some(crate::sd::EditKind::Img2Img) => crate::sd::DEFAULT_STRENGTH,
-                _ => 1.0,
-            });
-            let side = pipe.default_size();
-            let p = crate::sd::Params {
-                prompt: job.prompt.clone(),
-                negative: job.negative.clone().unwrap_or_default(),
-                steps: job.steps.unwrap_or(crate::sd::default_steps(pipe.turbo, kind, strength)),
-                guidance: job.guidance.unwrap_or(pipe.default_guidance()),
-                seed,
-                // 0 x 0: an edit takes the image's size.
-                width: w.unwrap_or(if edit.is_some() { 0 } else { side }),
-                height: h.unwrap_or(if edit.is_some() { 0 } else { side }),
-                sampler: pipe.default_sampler(),
-                prompt_syntax,
-            };
-
             if super::activity::cancelled() {
                 bail!("cancelled");
             }
-            let images = pipe.generate_batch(&p, edit.as_ref(), job.n, on_step)?;
+            let images = pipe.generate_batch(&settings.params, edit.as_ref(), job.n, on_step)?;
             Ok(images.into_iter().map(|(img, _)| (img.width, img.height, img.rgb)).collect())
         });
     }
@@ -2509,7 +2475,8 @@ mod tests {
             let batch = ImageBatch::generate(&api, &mut model, &job, std::time::Instant::now(), &mut |i, k, n| {
                 calls.push((i, k, n));
                 true
-            })?;
+            })
+            .unwrap();
             assert_eq!(calls, [(0, 1, 1)]);
             assert_eq!(batch.images.len(), 1);
             let (w, h, rgb) = &batch.images[0];
@@ -2535,7 +2502,7 @@ mod tests {
                 ..Default::default()
             };
             let mut model = ImageModel::Janus(crate::janus::Janus::load(dir.to_str().unwrap(), &opts)?);
-            let batch = ImageBatch::generate(&api, &mut model, &job, std::time::Instant::now(), &mut |_, _, _| true)?;
+            let batch = ImageBatch::generate(&api, &mut model, &job, std::time::Instant::now(), &mut |_, _, _| true).unwrap();
             assert_eq!(batch.images.len(), 2);
             for i in 0..2 {
                 let item = batch.item(&job, i);

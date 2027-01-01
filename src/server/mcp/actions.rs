@@ -152,6 +152,8 @@ pub(super) fn tools(has_files: bool) -> Vec<Value> {
     let mut image = json!({"prompt":text,"negative_prompt":text,"size":{"type":"string","description":"WIDTHxHEIGHT, e.g. 1024x512 for a panorama."},
         "background":{"enum":["auto","opaque","transparent"],"description":"Qwen-Image-2.1 only. Keep the PNG alpha channel with transparent."},
         "steps":{"type":"integer","minimum":1},"seed":{"type":["integer","string"],"description":"Unsigned 64-bit integer. Reuse seed_str for exact replay."},
+        "sampler":{"type":"string","description":"Stable Diffusion 1.x/2.x/XL takes euler, euler_a, euler_trailing or euler_a_trailing. MOSS-Image takes euler or er_sde. Omit to use the model default."},
+        "prompt_syntax":{"enum":["plain","compel","compel-truncate"],"description":"Stable Diffusion only. Use compel for weighted or long prompts, compel-truncate for one text chunk."},
         "loras":{"type":"array","maxItems":8,"description":"Stable Diffusion only. Apply these adapters in order for this request. Use each ID once from this model's lora_ids in oxinfer_models. Omit for the configured default.",
             "items":{"type":"object","additionalProperties":false,"required":["id"],"properties":{
                 "id":{"type":"string","minLength":1},"scale":{"type":"number","minimum":-4,"maximum":4,"default":1}}}},
@@ -171,6 +173,7 @@ pub(super) fn tools(has_files: bool) -> Vec<Value> {
     );
     image["image"] = json!({"oneOf":[picture,{"type":"array","items":picture,"minItems":1}]});
     image["strength"] = number.clone();
+    image["image_guidance"] = json!({"type":"number","minimum":0,"description":"InstructPix2Pix source adherence (default 1.5, active with guidance > 1 and image_guidance >= 1) or Nemotron Image edit guidance."});
     image["layers"] = json!({"type":"integer","minimum":1,"maximum":8,"default":4,"description":"Qwen-Image-Layered only. Return this many RGBA layers ordered back to front."});
     image["resolution"] = json!({"type":"integer","enum":[640,1024],"description":"Working resolution for layer decomposition."});
     inference(

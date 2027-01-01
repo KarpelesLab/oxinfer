@@ -375,6 +375,13 @@ wrapping at 64 bits. The first image's timings include the shared work.
 Return false from the progress callback to stop the batch. The server uses
 this path for `n` on both generation and edit requests.
 
+The [image API](server.md#reproducing-stable-diffusion-images), MCP and
+Image Studio also accept a sampler and prompt syntax per request. In the
+native studio, choose **Stable Diffusion** in **Pipeline settings**.
+For example, choose `euler_trailing`, four steps and guidance 0 for
+SDXL-Lightning's four-step LoRA. The sampler follows the request, so
+switching back to the base can restore its own schedule.
+
 ### Switching LoRAs
 
 Use [named adapters on the server](server.md#per-request-stable-diffusion-loras)
