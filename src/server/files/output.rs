@@ -263,11 +263,19 @@ impl Batch {
             return Ok(out);
         }
         // A worker or HTTP proxy can buffer events (Content-Length) or
-        // return one JSON image batch using chunked transfer. HTTP framing
+        // return one JSON batch using chunked transfer. HTTP framing
         // must not change the file_mode the gateway promised the caller.
-        let images = matches!(path, "/v1/images/generations" | "/v1/images/edits");
+        let events = matches!(
+            path,
+            "/v1/images/generations" | "/v1/images/edits" | "/v1/chat/completions" | "/v1/audio/speech"
+        );
+        let media_json = events
+            || matches!(
+                path,
+                "/v1/images/depth" | "/v1/images/segment" | "/v1/videos/depth" | "/v1/audio/isolations" | "/v1/embeddings"
+            );
         let out = match out {
-            Output::Full(r) if images && r.status == 200 && r.content_type.starts_with("text/event-stream") => Output::Stream {
+            Output::Full(r) if events && r.status == 200 && r.content_type.starts_with("text/event-stream") => Output::Stream {
                 content_type: r.content_type,
                 producer: Box::new(move |sink| {
                     sink(&r.body);
@@ -278,13 +286,7 @@ impl Batch {
         // Forwarded responses and other media still arrive in the wire format.
         let r = match out {
             Output::Full(r) if (200..300).contains(&r.status) => r,
-            Output::Stream { content_type, producer }
-                if content_type.starts_with("text/event-stream")
-                    && matches!(
-                        path,
-                        "/v1/images/generations" | "/v1/images/edits" | "/v1/chat/completions" | "/v1/audio/speech"
-                    ) =>
-            {
+            Output::Stream { content_type, producer } if events && content_type.starts_with("text/event-stream") => {
                 let path = path.to_string();
                 return Ok(Output::Stream {
                     content_type,
@@ -292,7 +294,7 @@ impl Batch {
                 });
             }
             Output::Stream { content_type, producer }
-                if binary(&content_type) || (images && content_type.starts_with("application/json")) =>
+                if binary(&content_type) || (media_json && content_type.starts_with("application/json")) =>
             {
                 let limit = if content_type.starts_with("application/json") {
                     super::super::peer::answer_cap(path, request).min(MAX_BYTES * 2)

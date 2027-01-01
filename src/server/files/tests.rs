@@ -346,6 +346,10 @@ fn image_reference_mode_survives_worker_transfer_framing() {
     let body = br#"{"data":[{"node":"worker","seed":17,"url":"data:image/png;base64,eHl6"}]}"#;
     check(&json(run(path, chunks(body)).unwrap())["data"][0]);
     assert_eq!(run(path, chunks(&body[..24])).unwrap_err().status, 502);
+    let depth = json(run("/v1/images/depth", chunks(br#"{"png16":"eHl6"}"#)).unwrap());
+    assert!(depth["png16"]["file_id"].is_string());
+    let mask = json(run("/v1/images/segment", chunks(br#"{"instances":[{"mask":"eHl6"}]}"#)).unwrap());
+    assert!(mask["instances"][0]["mask"]["file_id"].is_string());
 
     let event = concat!(
         "event: image_edit.completed\r\n",
@@ -356,6 +360,15 @@ fn image_reference_mode_survives_worker_transfer_framing() {
     let text = std::str::from_utf8(&res.body).unwrap();
     let data = text.lines().find_map(|l| l.strip_prefix("data: ")).unwrap();
     check(&serde_json::from_str(data).unwrap());
+
+    let speech = concat!(
+        "data: {\"type\":\"speech.audio.delta\",\"audio\":\"eHl6\"}\n\n",
+        "data: {\"type\":\"speech.audio.done\"}\n\n"
+    );
+    let buffered = Output::Full(ApiResponse::new(200, "text/event-stream", speech.as_bytes().to_vec()));
+    let speech = run("/v1/audio/speech", buffered).unwrap();
+    let text = std::str::from_utf8(&speech.body).unwrap();
+    assert!(text.contains("file_id") && !text.contains("delta"));
 }
 
 #[test]
