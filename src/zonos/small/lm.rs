@@ -10,6 +10,22 @@ use anyhow::{Result, ensure};
 #[cfg(test)]
 pub(crate) mod tiny;
 
+#[cfg(target_arch = "x86_64")]
+mod matvec;
+
+fn project(m: &Mat, x: &[f32], exact: bool) -> Vec<f32> {
+    let t = x.len() / m.n_in;
+    #[cfg(target_arch = "x86_64")]
+    if exact && t == 1 {
+        let mut y = vec![0.; m.n_out];
+        if !matvec::run(&[m.matrix()], x, &mut y) {
+            mul_multi(&mut [(m, &mut y)], x, t, exact);
+        }
+        return y;
+    }
+    m.mul(x, t, exact)
+}
+
 const TEXT: usize = 41088;
 const AUDIO: usize = 4098;
 const BOOKS: usize = 10;
@@ -219,7 +235,7 @@ impl Lm {
     }
 
     fn logits(&self, head: &Mat, x: &[f32]) -> Vec<f32> {
-        let mut y = head.mul(x, x.len() / self.dim(), self.exact);
+        let mut y = project(head, x, self.exact);
         for_chunks(&mut y, 4096, true, |_, row| {
             for v in row {
                 *v = self.cap * (*v / self.cap).tanh();
@@ -279,7 +295,7 @@ impl Lm {
                     Mixer::Global(m) => m.run(&a, t, st.pos, cache, (&cos, &sin), self.exact),
                     Mixer::Delta(m) => m.run(&a, t, cache, self.exact),
                 };
-                let y = l.output.mul(&o, t, self.exact);
+                let y = project(&l.output, &o, self.exact);
                 if i.is_multiple_of(self.block) {
                     bank.push(std::mem::replace(&mut x, y));
                 } else {
@@ -292,7 +308,7 @@ impl Lm {
                         let mut u = vec![0.; t * up.n_out];
                         mul_multi(&mut [(gate, &mut g), (up, &mut u)], &f, t, self.exact);
                         kernels::silu_mul(&mut g, &u);
-                        down.mul(&g, t, self.exact)
+                        project(down, &g, self.exact)
                     }
                     Ffn::Routed(m) => m.run(&f, t, self.eps, self.exact),
                 };
@@ -344,7 +360,7 @@ impl Gdn {
         let (state, tail) = cache;
         let (v, hd) = (self.bias.len(), self.norm.len());
         let (ch, width) = ((2 * self.keys + v) * hd, v * hd);
-        let mixed = self.inner.mul(x, t, exact);
+        let mixed = project(&self.inner, x, exact);
         let mut raw = Vec::with_capacity(t * ch);
         let mut z = Vec::with_capacity(t * width);
         let mut a = Vec::with_capacity(t * v);
@@ -382,7 +398,7 @@ impl Attention {
         let half = cos.len() / t;
         let hd = half * 2;
         let (nq, nk) = (h * hd, self.kv_heads * hd);
-        let mut proj = self.inner.mul(x, t, exact);
+        let mut proj = project(&self.inner, x, exact);
         for (i, row) in proj.chunks_mut(self.inner.n_out).enumerate() {
             let rotate = |r: &mut [f32], temp: f32| {
                 kernels::scale_inplace(r, inv_rms(r, self.eps) * temp);
@@ -423,7 +439,7 @@ impl Attention {
 impl Experts {
     fn run(&self, x: &[f32], t: usize, eps: f32, exact: bool) -> Vec<f32> {
         let (r, h, e) = (self.latent_down.n_out, self.gate[0].n_out, self.bias.len());
-        let hidden = self.latent_down.mul(x, t, exact);
+        let hidden = project(&self.latent_down, x, exact);
         // Router logits are normalized by the RMS of the input *after*
         // ffn_norm. Subtract the balancing bias for selection only.
         let mut logits = self.router.mul(x, t, true);
@@ -498,15 +514,22 @@ impl Experts {
         } else {
             let mut g = vec![0.; n * h];
             let mut u = vec![0.; n * h];
-            kernels::matmul_quant_grouped(&gate, &segs, &input, &mut g);
-            kernels::matmul_quant_grouped(&up, &segs, &input, &mut u);
+            let grouped = |ms: &[&crate::ggml::GgufMatrix], x: &[f32], y: &mut [f32]| {
+                #[cfg(target_arch = "x86_64")]
+                if exact && ms.len() == n && matvec::run(ms, x, y) {
+                    return;
+                }
+                kernels::matmul_quant_grouped(ms, &segs, x, y)
+            };
+            grouped(&gate, &input, &mut g);
+            grouped(&up, &input, &mut u);
             kernels::silu_mul(&mut g, &u);
-            kernels::matmul_quant_grouped(&down, &segs, &g, &mut result);
+            grouped(&down, &g, &mut result);
         }
         let mut combined = vec![0.; t * r];
         for (&(i, s), y) in rows.iter().flatten().zip(result.chunks_exact(r)) {
             axpy(&mut combined[i * r..(i + 1) * r], s, y);
         }
-        self.latent_up.mul(&combined, t, exact)
+        project(&self.latent_up, &combined, exact)
     }
 }
