@@ -1811,59 +1811,35 @@ fn linear_multi_cpu(jobs: &mut [(&Lin, usize, &mut [f32])], n_in: usize, x: &[f3
 /// Grouped matmuls on the CPU (see [`matmul_grouped`]): `ls[j]` over rows `segs[j]` of `x`.
 /// All weights must have the same shape and precision.
 pub(crate) fn linear_grouped(ls: &[&Lin], segs: &[(usize, usize)], n_out: usize, n_in: usize, x: &[f32], y: &mut [f32]) {
-    assert!(ls.iter().all(|l| l.fold.is_none()), "Hadamard-folded weights in a grouped matmul");
-    match &ls[0].w {
-        Weight::Bf16(..) => {
-            let ws: Vec<&[u16]> = ls
-                .iter()
-                .map(|l| match &l.w {
-                    Weight::Bf16(w, _) => &w[..],
-                    _ => panic!("mixed precision in grouped matmul"),
-                })
-                .collect();
-            matmul_grouped(&ws, segs, n_out, n_in, x, y);
-        }
-        Weight::Q8(_) => {
-            let ms: Vec<&QMatrix> = ls
-                .iter()
-                .map(|l| match &l.w {
-                    Weight::Q8(m) => m,
-                    _ => panic!("mixed precision in grouped matmul"),
-                })
-                .collect();
-            matmul_quant_grouped(&ms, segs, x, y);
-        }
-        Weight::Q4(_) => {
-            let ms: Vec<&Q4Matrix> = ls
-                .iter()
-                .map(|l| match &l.w {
-                    Weight::Q4(m) => m,
-                    _ => panic!("mixed precision in grouped matmul"),
-                })
-                .collect();
-            matmul_quant_grouped(&ms, segs, x, y);
-        }
-        Weight::Gguf(_) => {
-            let ms: Vec<&GgufMatrix> = ls
-                .iter()
-                .map(|l| match &l.w {
-                    Weight::Gguf(m) => m,
-                    _ => panic!("mixed precision in grouped matmul"),
-                })
-                .collect();
-            matmul_quant_grouped(&ms, segs, x, y);
-        }
-    }
+    linear_grouped_projections([ls], segs, n_out, n_in, &GroupedInput::Contiguous(x), [y]);
 }
 
-/// Gate and up projections of routed experts which share gathered input
-/// rows. Different weight types still use their individual kernels.
-pub(crate) fn linear_grouped_pair(ls: [&[&Lin]; 2], segs: &[(usize, usize)], n_out: usize, n_in: usize, x: &[f32], ys: [&mut [f32]; 2]) {
+/// Fused or separate expert projections over the same routed rows.
+/// Different weight types keep their own kernels.
+pub(crate) fn linear_grouped_projections<const N: usize>(
+    ls: [&[&Lin]; N],
+    segs: &[(usize, usize)],
+    n_out: usize,
+    n_in: usize,
+    x: &GroupedInput,
+    ys: [&mut [f32]; N],
+) {
     assert!(
         ls.iter().flat_map(|a| a.iter()).all(|l| l.fold.is_none()),
         "Hadamard-folded weights in a grouped matmul"
     );
-    macro_rules! pair {
+    let first = &ls[0][0].w;
+    if N > 1
+        && ls
+            .iter()
+            .any(|bank| std::mem::discriminant(&bank[0].w) != std::mem::discriminant(first))
+    {
+        for (bank, y) in ls.into_iter().zip(ys) {
+            linear_grouped_projections([bank], segs, n_out, n_in, x, [y]);
+        }
+        return;
+    }
+    macro_rules! quant {
         ($kind:ident) => {{
             let banks = ls.map(|layers| {
                 layers
@@ -1874,18 +1850,25 @@ pub(crate) fn linear_grouped_pair(ls: [&[&Lin]; 2], segs: &[(usize, usize)], n_o
                     })
                     .collect::<Vec<_>>()
             });
-            grouped_projections([&banks[0], &banks[1]], segs, x, ys);
+            grouped_projections(banks.each_ref().map(Vec::as_slice), segs, x, ys);
         }};
     }
-    match (&ls[0][0].w, &ls[1][0].w) {
-        (Weight::Q8(_), Weight::Q8(_)) => pair!(Q8),
-        (Weight::Q4(_), Weight::Q4(_)) => pair!(Q4),
-        (Weight::Gguf(_), Weight::Gguf(_)) => pair!(Gguf),
-        _ => {
+    match first {
+        Weight::Bf16(..) => {
             for (bank, y) in ls.into_iter().zip(ys) {
-                linear_grouped(bank, segs, n_out, n_in, x, y);
+                let ws: Vec<&[u16]> = bank
+                    .iter()
+                    .map(|l| match &l.w {
+                        Weight::Bf16(w, _) => &w[..],
+                        _ => panic!("mixed precision in grouped matmul"),
+                    })
+                    .collect();
+                matmul_grouped(&ws, segs, n_out, n_in, x.gathered(), y);
             }
         }
+        Weight::Q8(_) => quant!(Q8),
+        Weight::Q4(_) => quant!(Q4),
+        Weight::Gguf(_) => quant!(Gguf),
     }
 }
 

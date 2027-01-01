@@ -498,12 +498,12 @@ pub(crate) fn expert_segments(ne: usize, routed: impl Iterator<Item = usize>) ->
 }
 
 /// The active LoRA updates over the same segments as [`linear_grouped`]'s base weights.
-fn grouped_lora(ls: &[&Lin], segs: &[(usize, usize)], n_out: usize, n_in: usize, x: &[f32], y: &mut [f32]) {
+fn grouped_lora(ls: &[&Lin], segs: &[(usize, usize)], n_out: usize, n_in: usize, x: &GroupedInput, y: &mut [f32]) {
     for (l, &(s0, n)) in ls.iter().zip(segs) {
         if n > 0
             && let Some(d) = l.active_lora()
         {
-            d.apply(&x[s0 * n_in..(s0 + n) * n_in], n, &mut y[s0 * n_out..(s0 + n) * n_out]);
+            d.apply(&x.gathered()[s0 * n_in..(s0 + n) * n_in], n, &mut y[s0 * n_out..(s0 + n) * n_out]);
         }
     }
 }
@@ -1202,10 +1202,7 @@ impl<'a> Experts<'a> {
         // The megabytes of a chunk's gathered rows and outputs are buffers of the pass, reused
         // from one layer to the next (`kernels::Scratch`: each is written whole below).
         use crate::kernels::Scratch;
-        let mut xs = Scratch::new(rows * h);
-        for_chunks(&mut xs, h, true, |i, row| {
-            row.copy_from_slice(&x[src[i] * h..(src[i] + 1) * h]);
-        });
+        let xs = GroupedInput::routed(x, h, &src);
         let mut a = Scratch::new(rows * mi);
         match &self.gate_up[0] {
             GateUp::Fused(_) => {
@@ -1215,7 +1212,7 @@ impl<'a> Experts<'a> {
                     .map(|g| if let GateUp::Fused(l) = g { l } else { unreachable!() })
                     .collect();
                 let mut gu = Scratch::new(rows * 2 * mi);
-                linear_grouped(&ls, &segs, 2 * mi, h, &xs, &mut gu);
+                crate::model::linear_grouped_projections([&ls], &segs, 2 * mi, h, &xs, [&mut gu]);
                 grouped_lora(&ls, &segs, 2 * mi, h, &xs, &mut gu);
                 for_chunks(&mut a, mi, true, |i, ar| {
                     let r = &gu[i * 2 * mi..(i + 1) * 2 * mi];
@@ -1237,7 +1234,7 @@ impl<'a> Experts<'a> {
                     .map(|g| if let GateUp::Split(g, u) = g { (g, u) } else { unreachable!() })
                     .unzip();
                 let mut u = Scratch::new(rows * mi);
-                crate::model::linear_grouped_pair([&gs, &us], &segs, mi, h, &xs, [&mut a, &mut u]);
+                crate::model::linear_grouped_projections([&gs, &us], &segs, mi, h, &xs, [&mut a, &mut u]);
                 grouped_lora(&gs, &segs, mi, h, &xs, &mut a);
                 grouped_lora(&us, &segs, mi, h, &xs, &mut u);
                 act.apply(&mut a, &mut u);
@@ -1254,7 +1251,7 @@ impl<'a> Experts<'a> {
         drop(xs);
         let mut o = Scratch::new(rows * h);
         linear_grouped(&ds, &segs, h, mi, &a, &mut o);
-        grouped_lora(&ds, &segs, h, mi, &a, &mut o);
+        grouped_lora(&ds, &segs, h, mi, &GroupedInput::Contiguous(&a), &mut o);
         for_chunks(y, h, true, |ti, yr| {
             for &(i, w) in &slot[ti] {
                 axpy(yr, w, &o[i * h..(i + 1) * h]);

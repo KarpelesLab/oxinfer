@@ -103,7 +103,7 @@ impl ScratchScope {
 }
 
 /// Whether a [`ScratchScope`] is open.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) fn scratch_open() -> bool {
     SCRATCH_SCOPES.load(std::sync::atomic::Ordering::Relaxed) > 0
 }
@@ -112,7 +112,7 @@ impl Drop for ScratchScope {
     fn drop(&mut self) {
         if SCRATCH_SCOPES.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
             SCRATCH_POOL.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             i8gemm::drop_kept();
         }
     }
@@ -577,12 +577,68 @@ fn line_aligned_rows(y: *const f32, n_out: usize, rows: usize) -> Vec<usize> {
     v
 }
 
+/// Experts can share a token. Keep the original rows and the routing
+/// map until a kernel or adapter actually needs the expanded f32 input.
+pub(crate) enum GroupedInput<'a> {
+    Contiguous(&'a [f32]),
+    Routed {
+        tokens: &'a [f32],
+        width: usize,
+        map: &'a [usize],
+        expanded: std::cell::OnceCell<Scratch>,
+    },
+}
+
+impl<'a> GroupedInput<'a> {
+    pub(crate) fn routed(tokens: &'a [f32], width: usize, map: &'a [usize]) -> Self {
+        assert!(width > 0 && tokens.len().is_multiple_of(width), "invalid routed shape");
+        Self::Routed {
+            tokens,
+            width,
+            map,
+            expanded: Default::default(),
+        }
+    }
+
+    fn rows(&self, n_in: usize) -> usize {
+        match self {
+            Self::Contiguous(x) => {
+                assert!(n_in > 0 && x.len().is_multiple_of(n_in), "invalid grouped shape");
+                x.len() / n_in
+            }
+            Self::Routed { width, map, .. } => {
+                assert_eq!(*width, n_in, "routed width mismatch");
+                map.len()
+            }
+        }
+    }
+
+    pub(crate) fn gathered(&self) -> &[f32] {
+        match self {
+            Self::Contiguous(x) => x,
+            Self::Routed {
+                tokens,
+                width,
+                map,
+                expanded,
+            } => expanded.get_or_init(|| {
+                let width = *width;
+                let mut xs = Scratch::new(map.len().checked_mul(width).expect("grouped input too large"));
+                for_chunks(&mut xs, width, true, |i, row| {
+                    row.copy_from_slice(&tokens[map[i] * width..(map[i] + 1) * width]);
+                });
+                xs
+            }),
+        }
+    }
+}
+
 /// Every grouped kernel writes its segment through a shared raw output pointer.
 /// Check disjointness before dispatch. Routed experts are already in row order,
 /// so only a caller passing out-of-order segments needs a temporary and a sort.
-fn check_groups(segs: &[(usize, usize)], n_out: usize, n_in: usize, x: &[f32], y: &[f32]) -> usize {
-    assert!(n_out > 0 && n_in > 0 && x.len().is_multiple_of(n_in), "invalid grouped shape");
-    let rows = x.len() / n_in;
+fn check_groups(segs: &[(usize, usize)], n_out: usize, n_in: usize, x: &GroupedInput, y: &[f32]) -> usize {
+    assert!(n_out > 0, "invalid grouped shape");
+    let rows = x.rows(n_in);
     assert_eq!(rows.checked_mul(n_out), Some(y.len()), "grouped output shape mismatch");
     // The task list stores job indices and row and token endpoints as u32.
     assert!(
@@ -615,7 +671,7 @@ fn check_groups(segs: &[(usize, usize)], n_out: usize, n_in: usize, x: &[f32], y
 /// panels are padded, so an expert with one token does not need eight input or output rows.
 pub fn matmul_grouped(ws: &[&[u16]], segs: &[(usize, usize)], n_out: usize, n_in: usize, x: &[f32], y: &mut [f32]) {
     assert_eq!(ws.len(), segs.len());
-    let size = check_groups(segs, n_out, n_in, x, y);
+    let size = check_groups(segs, n_out, n_in, &GroupedInput::Contiguous(x), y);
     assert!(ws.iter().all(|w| w.len() >= size), "short grouped weight matrix");
     let _timer = prof::start(Cat::Matmul);
     prof::add_bytes(ws.iter().zip(segs).filter(|(_, s)| s.1 > 0).map(|(w, _)| w.len() * 2).sum());
@@ -643,7 +699,7 @@ pub fn matmul_grouped(ws: &[&[u16]], segs: &[(usize, usize)], n_out: usize, n_in
 
 /// [`matmul_grouped`] with quantized weights.
 pub fn matmul_quant_grouped<M: QMat>(ms: &[&M], segs: &[(usize, usize)], x: &[f32], y: &mut [f32]) {
-    grouped_projections([ms], segs, x, [y])
+    grouped_projections([ms], segs, &GroupedInput::Contiguous(x), [y])
 }
 
 /// One projection, or an expert's gate and up projections sharing the
@@ -652,7 +708,7 @@ pub fn matmul_quant_grouped<M: QMat>(ms: &[&M], segs: &[(usize, usize)], x: &[f3
 pub(crate) fn grouped_projections<M: QMat, const N: usize>(
     weights: [&[&M]; N],
     segs: &[(usize, usize)],
-    x: &[f32],
+    x: &GroupedInput,
     mut ys: [&mut [f32]; N],
 ) {
     let ms = weights[0];
@@ -673,7 +729,7 @@ pub(crate) fn grouped_projections<M: QMat, const N: usize>(
         let has_i8 = |bank: &[&M]| bank.iter().all(|m| m.i8_layout().is_some());
         if prefill_kernel() == PrefillGemm::Sme || (i8_planes().is_some() && weights.iter().any(|w| has_i8(w) != has_i8(ms))) {
             for (bank, y) in weights.into_iter().zip(ys) {
-                matmul_quant_grouped(bank, segs, x, y);
+                matmul_quant_grouped(bank, segs, x.gathered(), y);
             }
             return;
         }
@@ -683,9 +739,10 @@ pub(crate) fn grouped_projections<M: QMat, const N: usize>(
         prof::add_bytes(bank.iter().zip(segs).filter(|(_, s)| s.1 > 0).map(|(m, _)| m.bytes()).sum());
     }
     #[cfg(target_arch = "aarch64")]
-    let rows = x.len() / n_in;
+    let rows = x.rows(n_in);
     #[cfg(target_arch = "aarch64")]
     if N == 1 && prefill_kernel() == PrefillGemm::Sme && sme::fits(n_in) {
+        let x = x.gathered();
         let y = &mut *ys[0];
         // `Hybrid` / `Fast`: the int8 GEMM on the NEON units takes a share of the blocks (all
         // of them with `grouped_sme_share` 0), as in `matmul_quant_multi`.
@@ -783,6 +840,7 @@ pub(crate) fn grouped_projections<M: QMat, const N: usize>(
     // segment; a segment's trailing zero rows (its padding) are skipped and get zeros.
     #[cfg(target_arch = "x86_64")]
     if let Some(np) = i8_planes().filter(|_| n_in.is_multiple_of(crate::quant::QBLOCK) && ms.iter().all(|m| m.i8_layout().is_some())) {
+        let x = x.gathered();
         let live: Vec<(usize, usize)> = segs
             .iter()
             .map(|&(s, len)| {
@@ -848,6 +906,7 @@ pub(crate) fn grouped_projections<M: QMat, const N: usize>(
         });
         return;
     }
+    let x = x.gathered();
     let (xt, base) = pack_xt_grouped(x, segs, n_in);
     pool::run(blocks.len() * N, &|b| {
         let p = b % N;
@@ -5611,9 +5670,15 @@ mod tests {
         let (n_out, n_in, rows) = (39, 512, 95);
         let segs = [(8, 17), (0, 3), (25, 0), (3, 4), (26, 67)];
         let mut seed = 335u64;
-        let mut x = (0..rows * n_in).map(|_| lcg(&mut seed)).collect::<Vec<_>>();
-        x[24 * n_in..25 * n_in].fill(0.);
-        x[91 * n_in..93 * n_in].fill(0.);
+        let mut tokens = (0..47 * n_in).map(|_| lcg(&mut seed)).collect::<Vec<_>>();
+        tokens[24 * n_in..25 * n_in].fill(0.);
+        let mut map: Vec<_> = (0..rows).map(|i| i % 47).collect();
+        map[91..93].fill(24);
+        let x = map
+            .iter()
+            .flat_map(|&i| &tokens[i * n_in..(i + 1) * n_in])
+            .copied()
+            .collect::<Vec<_>>();
         let mut bank = |kind: GgmlType| {
             (0..segs.len())
                 .map(|_| {
@@ -5642,7 +5707,8 @@ mod tests {
                     let [mut gate, mut up, mut a, mut b] = std::array::from_fn(|_| vec![-123.5; rows * n_out]);
                     matmul_quant_grouped(&gs, &segs, &x, &mut gate);
                     matmul_quant_grouped(&us, &segs, &x, &mut up);
-                    grouped_projections([&gs, &us], &segs, &x, [&mut a, &mut b]);
+                    let input = GroupedInput::routed(&tokens, n_in, &map);
+                    grouped_projections([&gs, &us], &segs, &input, [&mut a, &mut b]);
                     for (i, (want, got)) in gate.iter().chain(&up).zip(a.iter().chain(&b)).enumerate() {
                         assert_eq!(want.to_bits(), got.to_bits(), "{kind} {mode:?} output {i}");
                     }

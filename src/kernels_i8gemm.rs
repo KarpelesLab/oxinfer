@@ -209,6 +209,32 @@ pub(crate) struct I8Act {
     pairs: bool,
 }
 
+/// Reuse a prompt's activation allocations across layers, including
+/// both the original tokens and the larger batches of routed rows.
+/// Keep at most eight sets, all released with the last ScratchScope.
+type Bufs = (Vec<i8>, Vec<f32>, Vec<f32>);
+static KEPT: std::sync::Mutex<Vec<Bufs>> = std::sync::Mutex::new(Vec::new());
+const KEEP_BYTES: usize = 1 << 18;
+
+pub(crate) fn drop_kept() {
+    KEPT.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+impl Drop for I8Act {
+    fn drop(&mut self) {
+        if self.q.len() >= KEEP_BYTES && crate::kernels::scratch_open() {
+            let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+            if kept.len() < 8 && crate::kernels::scratch_open() {
+                kept.push((
+                    std::mem::take(&mut self.q),
+                    std::mem::take(&mut self.s),
+                    std::mem::take(&mut self.f),
+                ));
+            }
+        }
+    }
+}
+
 impl I8Act {
     /// The activations in the layout of the GEMM that [`gemm_rows`] runs on this CPU.
     /// `np` planes: 1 to [`crate::kernels::I8_MAX_PLANES`].
@@ -218,7 +244,7 @@ impl I8Act {
 
     /// A pair straddling an expert boundary must be multiplied by both
     /// matrices. Keep SDOT for short or fragmented multi-plane segments.
-    pub(crate) fn grouped(x: &[f32], t: usize, n_in: usize, np: usize, segs: &[(usize, usize)]) -> Self {
+    pub(crate) fn grouped(x: &crate::kernels::GroupedInput, t: usize, n_in: usize, np: usize, segs: &[(usize, usize)]) -> Self {
         let pairs = mmla()
             && (np == 1 || {
                 let (mut count, mut rows, mut lanes) = (0, 0, 0);
@@ -231,24 +257,137 @@ impl I8Act {
                 }
                 rows >= count * 4 && lanes - rows <= rows / 4
             });
-        Self::with_layout(x, t, n_in, np, pairs)
+        if let crate::kernels::GroupedInput::Routed { tokens, map, .. } = x {
+            let n = tokens.len() / n_in;
+            if n < t {
+                // A token contributes to several experts. Round it once, then
+                // gather the packed bytes, scales and sums in expert order.
+                let a = Self::with_layout(tokens, n, n_in, np, false);
+                return a.gathered(map, pairs);
+            }
+        }
+        Self::with_layout(x.gathered(), t, n_in, np, pairs)
     }
 
-    fn with_layout(x: &[f32], t: usize, n_in: usize, planes: usize, pairs: bool) -> Self {
-        assert_eq!(x.len(), t * n_in);
-        assert!(n_in.is_multiple_of(QBLOCK) && (1..=crate::kernels::I8_MAX_PLANES).contains(&planes));
-        let nb = n_in / QBLOCK;
-        let two = planes > 1;
-        let np = t.div_ceil(2);
-        let mut a = Self {
-            q: vec![0; if pairs { np * 2 * n_in * planes } else { t * n_in * planes }],
-            s: vec![0.0; if pairs { np * nb * 4 } else { t * nb }],
-            f: vec![0.0; if pairs { np * nb * 4 } else { t * nb }],
+    fn empty(t: usize, n_in: usize, planes: usize, pairs: bool) -> Self {
+        let span = if pairs {
+            t.checked_next_multiple_of(2).expect("activation too large")
+        } else {
+            t
+        };
+        let nq = span
+            .checked_mul(n_in)
+            .and_then(|v| v.checked_mul(planes))
+            .expect("activation too large");
+        let ns = span * (n_in / QBLOCK) * if pairs { 2 } else { 1 };
+        let reused = if nq >= KEEP_BYTES && crate::kernels::scratch_open() {
+            let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+            kept.iter()
+                .position(|(q, s, _)| q.len() == nq && s.len() == ns)
+                .map(|i| kept.swap_remove(i))
+        } else {
+            None
+        };
+        let (q, s, f) = match reused {
+            None => (vec![0; nq], vec![0.; ns], vec![0.; ns]),
+            Some((mut q, mut s, mut f)) => {
+                // Only the second lane of the last pair can be unwritten.
+                // Clear the pair together before its first lane is stored.
+                if span != t {
+                    q[nq - 2 * n_in * planes..].fill(0);
+                    s[ns - 4 * (n_in / QBLOCK)..].fill(0.);
+                    f[ns - 4 * (n_in / QBLOCK)..].fill(0.);
+                }
+                (q, s, f)
+            }
+        };
+        Self {
+            q,
+            s,
+            f,
             t,
             n_in,
             np: planes,
             pairs,
-        };
+        }
+    }
+
+    /// Turn one row of SDOT activations per token into one row per
+    /// route. SMMLA interleaves 8 bytes from each row of a pair.
+    fn gathered(&self, map: &[usize], pairs: bool) -> Self {
+        assert!(!self.pairs && map.iter().all(|&i| i < self.t));
+        let (n_in, planes) = (self.n_in, self.np);
+        let nb = n_in / QBLOCK;
+        let mut a = Self::empty(map.len(), n_in, planes, pairs);
+        struct P(*mut i8, *mut f32, *mut f32);
+        // SAFETY: each task writes a unique row or row pair. The
+        // checked source indices refer to immutable, separate buffers.
+        unsafe impl Sync for P {}
+        let p = P(a.q.as_mut_ptr(), a.s.as_mut_ptr(), a.f.as_mut_ptr());
+        if !pairs {
+            crate::pool::run(map.len(), &|i| unsafe {
+                let p = &p;
+                let r = map[i];
+                let nq = n_in * planes;
+                std::ptr::copy_nonoverlapping(self.q.as_ptr().add(r * nq), p.0.add(i * nq), nq);
+                std::ptr::copy_nonoverlapping(self.s.as_ptr().add(r * nb), p.1.add(i * nb), nb);
+                std::ptr::copy_nonoverlapping(self.f.as_ptr().add(r * nb), p.2.add(i * nb), nb);
+            });
+            return a;
+        }
+        crate::pool::run(map.len().div_ceil(2), &|i| unsafe {
+            let p = &p;
+            let r = map[2 * i];
+            let other = map.get(2 * i + 1).copied();
+            let r1 = other.unwrap_or(r);
+            let x = self.q.as_ptr().add(r * n_in * planes);
+            let y = self.q.as_ptr().add(r1 * n_in * planes);
+            let dst = p.0.add(2 * i * n_in * planes);
+            for b in 0..nb {
+                for h in 0..2 {
+                    for plane in 0..planes {
+                        let k = (b * 32 + h * 16) * planes + plane * 16;
+                        let o = b * 64 * planes + h * 32 + plane * 64;
+                        let v = vreinterpretq_s64_s8(vld1q_s8(x.add(k)));
+                        let w = if other.is_some() {
+                            vreinterpretq_s64_s8(vld1q_s8(y.add(k)))
+                        } else {
+                            vdupq_n_s64(0)
+                        };
+                        vst2q_s64(dst.add(o).cast(), int64x2x2_t(v, w));
+                    }
+                }
+            }
+            let interleave = |dst: *mut f32, src: &[f32]| {
+                let a = src.as_ptr().add(r * nb);
+                let b = src.as_ptr().add(r1 * nb);
+                let out = dst.add(4 * i * nb);
+                let mut j = 0;
+                while j + 4 <= nb {
+                    let x = vld1q_f32(a.add(j));
+                    let y = if other.is_some() { vld1q_f32(b.add(j)) } else { vdupq_n_f32(0.) };
+                    vst4q_f32(out.add(4 * j), float32x4x4_t(x, y, x, y));
+                    j += 4;
+                }
+                while j < nb {
+                    let x = *a.add(j);
+                    let y = if other.is_some() { *b.add(j) } else { 0. };
+                    std::ptr::copy_nonoverlapping([x, y, x, y].as_ptr(), out.add(4 * j), 4);
+                    j += 1;
+                }
+            };
+            interleave(p.1, &self.s);
+            interleave(p.2, &self.f);
+        });
+        a
+    }
+
+    fn with_layout(x: &[f32], t: usize, n_in: usize, planes: usize, pairs: bool) -> Self {
+        assert_eq!(t.checked_mul(n_in), Some(x.len()));
+        assert!(n_in.is_multiple_of(QBLOCK) && (1..=crate::kernels::I8_MAX_PLANES).contains(&planes));
+        let nb = n_in / QBLOCK;
+        let two = planes > 1;
+        let mut a = Self::empty(t, n_in, planes, pairs);
         struct P(*mut i8, *mut f32, *mut f32);
         unsafe impl Sync for P {}
         let p = P(a.q.as_mut_ptr(), a.s.as_mut_ptr(), a.f.as_mut_ptr());
@@ -1168,6 +1307,49 @@ unsafe fn gemm_rows_whole<M: QMat + ?Sized>(m: &M, xa: &I8Act, c0: usize, c1: us
 mod tests {
     use super::*;
     use crate::ggml::{GgmlType, GgufMatrix, random_blocks};
+
+    #[test]
+    fn reused_odd_pair_has_zero_padding() {
+        crate::pool::init(4);
+        let _scope = crate::kernels::ScratchScope::open();
+        let (t, n_in) = (128, 2048);
+        let mut x = vec![0.25; t * n_in];
+        for planes in 1..=3 {
+            x[(t - 1) * n_in..].fill(0.25);
+            drop(I8Act::with_layout(&x, t, n_in, planes, true));
+            let got = I8Act::with_layout(&x[..(t - 1) * n_in], t - 1, n_in, planes, true);
+            x[(t - 1) * n_in..].fill(0.);
+            let want = I8Act::with_layout(&x, t, n_in, planes, true);
+            assert_eq!(got.q, want.q);
+            assert_eq!(got.s, want.s);
+            assert_eq!(got.f, want.f);
+        }
+    }
+
+    /// Repeated source rows and odd final pairs must give the same
+    /// bytes, scales and sums as gathering floats before quantization.
+    #[test]
+    fn gathered_activations_match_float_gather() {
+        crate::pool::init(4);
+        let map = [3, 0, 2, 1, 0, 2, 3, 3, 1];
+        for n_in in [32, 96, 128, 256, 416, 2048] {
+            let x: Vec<f32> = (0..4 * n_in).map(|i| ((i * 7919) % 2001) as f32 / 1000.0 - 1.0).collect();
+            for np in 1..=3 {
+                let packed = I8Act::with_layout(&x, 4, n_in, np, false);
+                for n in [8, 9] {
+                    let map = &map[..n];
+                    let input = crate::kernels::GroupedInput::routed(&x, n_in, map);
+                    for pairs in [false, true] {
+                        let got = packed.gathered(map, pairs);
+                        let want = I8Act::with_layout(input.gathered(), n, n_in, np, pairs);
+                        assert_eq!(got.q, want.q);
+                        assert_eq!(got.s, want.s);
+                        assert_eq!(got.f, want.f);
+                    }
+                }
+            }
+        }
+    }
 
     /// The GEMM over row and token counts that leave partial tiles: with one plane against the
     /// one-token decode kernels (same int8 activations; only the f32 summation order differs),
