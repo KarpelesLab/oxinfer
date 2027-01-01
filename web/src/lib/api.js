@@ -3,6 +3,8 @@
 // loading) and the OpenAI-compatible /v1 API for the models themselves. Hosted on its own (GitHub
 // Pages, `npm run dev`), /api/web/info does not answer and the app runs the wasm engine instead.
 
+import { TemporaryFiles } from './files.js';
+
 const KEY_STORE = 'oxinfer-api-key';
 
 function readKey() {
@@ -93,9 +95,11 @@ export class HttpApi {
     this.info = info;
     this.base = new URL('.', document.baseURI);
     this.key = keyFromHash() || readKey();
+    this.files = new TemporaryFiles(this);
   }
 
   setKey(key) {
+    if (key !== this.key) this.files.reset();
     this.key = key;
     try {
       if (key) localStorage.setItem(KEY_STORE, key);
@@ -121,7 +125,7 @@ export class HttpApi {
       opts.headers['Content-Type'] = 'application/json';
       opts.body = JSON.stringify(json);
     } else if (body !== undefined) {
-      opts.body = body;
+      opts.body = body instanceof FormData ? await this.files.form(body, signal) : body;
     } else if (method !== 'GET') {
       // The management API wants JSON for every change (no cross-site forms).
       opts.headers['Content-Type'] = 'application/json';

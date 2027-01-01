@@ -26,6 +26,7 @@ export const NAV = [
     id: 'tools',
     label: 'Tools',
     items: [
+      { mode: 'files', label: 'Files' },
       { mode: 'embed', label: 'Embed' },
       { mode: 'rerank', label: 'Rerank' },
       { mode: 'segment', label: 'Segment' },
