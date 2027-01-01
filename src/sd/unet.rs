@@ -318,7 +318,7 @@ pub struct Unet {
     /// SDXL's added conditioning (`addition_embed_type: "text_time"`).
     pub add: Option<super::xl::AddEmbed>,
     /// Whole passes on the accelerator ([`crate::gpu::unet`]): the device session, once made.
-    gpu: std::sync::Mutex<Option<Box<dyn crate::gpu::unet::Session>>>,
+    pub(super) gpu: std::sync::Mutex<Option<Box<dyn crate::gpu::unet::Session>>>,
     /// Whether [`Unet::forward_batch`] tries the whole-pass device plan (default on, or
     /// `OXINFER_SD_GPU_PASS=0` for off).
     gpu_pass: std::sync::atomic::AtomicBool,

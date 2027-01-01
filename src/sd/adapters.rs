@@ -127,17 +127,28 @@ impl Blend {
         Ok(blend)
     }
 
-    // An affected component gets its own device session and attention cache. Its
-    // immutable handles to untouched layers, the VAE and tokenizers stay shared.
-    fn swap(&mut self, pipe: &mut Pipeline) {
+    // Move model-specific state together, including each UNet's contexts and
+    // cross-attention cache. CUDA's sessions only hold kernels and scratch:
+    // leave them on the active pipeline so each blend need not retain another
+    // copy. Metal sessions cache model-specific data such as padded weights.
+    fn swap(&mut self, pipe: &mut Pipeline, keep_scratch: bool) {
         if let Some(u) = &mut self.unet {
             std::mem::swap(&mut pipe.unet, u);
+            if keep_scratch {
+                std::mem::swap(&mut pipe.unet.gpu, &mut u.gpu);
+            }
         }
         if let Some(te) = &mut self.text {
             std::mem::swap(&mut pipe.text, te);
+            if keep_scratch {
+                std::mem::swap(&mut pipe.text.gpu, &mut te.gpu);
+            }
         }
         if let (Some(te), Some(xl)) = (&mut self.text2, &mut pipe.xl) {
             std::mem::swap(&mut xl.text, te);
+            if keep_scratch {
+                std::mem::swap(&mut xl.text.gpu, &mut te.gpu);
+            }
         }
     }
 }
@@ -145,11 +156,19 @@ impl Blend {
 struct Active<'a> {
     pipe: &'a mut Pipeline,
     blend: &'a mut Blend,
+    keep_scratch: bool,
+}
+
+impl<'a> Active<'a> {
+    fn new(pipe: &'a mut Pipeline, blend: &'a mut Blend, keep_scratch: bool) -> Self {
+        blend.swap(pipe, keep_scratch);
+        Self { pipe, blend, keep_scratch }
+    }
 }
 
 impl Drop for Active<'_> {
     fn drop(&mut self) {
-        self.blend.swap(self.pipe);
+        self.blend.swap(self.pipe, self.keep_scratch);
     }
 }
 
@@ -245,11 +264,13 @@ impl AdapterPipeline {
             if let (Some(text), Some(xl)) = (&blend.text2, &self.pipe.xl) {
                 text.set_device_passes(xl.text.device_passes());
             }
-            blend.swap(&mut self.pipe);
-            let active = Active {
-                pipe: &mut self.pipe,
-                blend: &mut blend,
-            };
+            #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+            let keep_scratch = crate::gpu::active()
+                .and_then(|be| be.as_any())
+                .is_some_and(|be| be.is::<crate::cuda::CudaBackend>());
+            #[cfg(not(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))))]
+            let keep_scratch = false;
+            let active = Active::new(&mut self.pipe, &mut blend, keep_scratch);
             run(active.pipe)
         };
         if self.capacity > 0 && blend.weight_bytes <= self.weight_limit {
@@ -378,6 +399,47 @@ mod tests {
             p.with_loras(&both, &mut |_| {}, |_| Ok(()))?;
             assert_eq!(p.cached_weight_bytes(), 0);
             assert_eq!(p.cached_blends(), 0);
+            Ok(())
+        })
+    }
+
+    /// A session created during a request stays with the base when scratch
+    /// is reusable, or with the selected weights when it includes model data.
+    #[test]
+    fn session_ownership_survives_adapter_switches() -> Result<()> {
+        use crate::gpu::{dit, unet};
+
+        struct Scratch;
+        impl unet::Session for Scratch {
+            fn forward(&mut self, _: &unet::Graph, _: &[unet::Item], _: &mut [Vec<f32>]) -> bool {
+                unreachable!()
+            }
+        }
+        impl dit::ClipSession for Scratch {
+            fn forward(&mut self, _: &dit::ClipModel, _: &[f32], _: usize, _: Option<&mut Vec<f32>>, _: &mut Vec<f32>) -> bool {
+                unreachable!()
+            }
+        }
+
+        crate::gpu::on_cpu(|| {
+            let dir = crate::testdir::TestDir::new("sd-adapter-sessions");
+            tiny::write_pipeline(dir.path())?;
+            let file = dir.join("ink.safetensors");
+            tiny::write_lora(&file)?;
+            let mut p = AdapterPipeline::load(dir.path(), &[], 1, &mut |_| {})?;
+            let mut blend = Blend::build(&p.sources, vec![LoraSpec::new(&file, 1.)], &mut |_| {}, |_| {})?;
+            for keep in [false, true] {
+                {
+                    let active = Active::new(&mut p.pipe, &mut blend, keep);
+                    *active.pipe.unet.gpu.get_mut().unwrap() = Some(Box::new(Scratch));
+                    *active.pipe.text.gpu.get_mut().unwrap() = Some(Box::new(Scratch));
+                }
+                assert_eq!(p.pipe.unet.gpu.get_mut().unwrap().is_some(), keep);
+                assert_eq!(p.pipe.text.gpu.get_mut().unwrap().is_some(), keep);
+                let active = Active::new(&mut p.pipe, &mut blend, keep);
+                assert!(active.pipe.unet.gpu.get_mut().unwrap().take().is_some());
+                assert!(active.pipe.text.gpu.get_mut().unwrap().take().is_some());
+            }
             Ok(())
         })
     }

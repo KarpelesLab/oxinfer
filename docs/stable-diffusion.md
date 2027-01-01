@@ -422,8 +422,10 @@ if (studio) {
 The first use of a mix reads the selected adapters and builds the changed
 layers from the original checkpoint, applying fixed and selected deltas in
 order before rounding once. Each mix shares the tokenizers, VAE, unchanged
-weight buffers and their device weights. It has its own sessions for changed
-components. Reusing an identical ordered list of files and scales avoids
+weight buffers and their device weights. CUDA also reuses the pipeline's
+UNet and CLIP activation buffers across mixes. The attention caches and
+any device state tied to changed weights stay with each mix.
+Reusing an identical ordered list of files and scales avoids
 another merge. The least recently used mix goes first when the cache is full.
 The server queues requests for one image model. Each sees only its own mix.
 

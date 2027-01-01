@@ -210,7 +210,7 @@ pub struct ClipText {
     proj: Option<Arc<Linear>>,
     /// Whole encoder passes on the device (see [`ClipText::set_device_passes`]).
     device_passes: std::sync::atomic::AtomicBool,
-    gpu: std::sync::Mutex<Option<Box<dyn crate::gpu::dit::ClipSession>>>,
+    pub(super) gpu: std::sync::Mutex<Option<Box<dyn crate::gpu::dit::ClipSession>>>,
 }
 
 /// Whether CLIP text encoders run whole device passes unless told otherwise
