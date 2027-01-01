@@ -389,6 +389,21 @@ wrapping at 64 bits. The first image's timings include the shared work.
 Return false from the progress callback to stop the batch. The server uses
 this path for `n` on both generation and edit requests.
 
+### Several images from one prompt
+
+Use `--num-images` with 1 to 10 to share the prompt encoding, cross-attention
+keys and values and, for an edit, the VAE encoding of the source and mask.
+For example, this writes `lake-0.png` through `lake-3.png` with seeds 51
+through 54. For a single image the requested name stays unchanged.
+
+```sh
+oxinfer --model models/sd-v1-5 --lora lcm-lora.safetensors --sampler lcm \
+    --num-images 4 --seed 51 -p "A mountain lake with pine trees" -o lake.png
+```
+
+The same options work with `--init-image` and `--mask`. In HTTP and MCP
+requests use `"n": 4`. One batch uses the same adapter stack throughout.
+
 The [image API](server.md#reproducing-stable-diffusion-images), MCP and
 Image Studio also accept a sampler and prompt syntax per request. In the
 native studio, choose **Stable Diffusion** in **Pipeline settings**.

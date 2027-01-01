@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use oxinfer::generate::Flow;
 use oxinfer::nemotron_image::{GenerateOptions, LoadOptions, NemotronImage, Structure};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Instant;
 
 /// `--nemo-image KEY=VALUE` settings: any load option ([`LoadOptions::set`]) or generation option
@@ -35,19 +35,6 @@ impl NemoImageArgs {
 }
 
 const LOAD_KEYS: [&str; 7] = ["quant", "mmap", "device", "cache_dir", "tokenizer", "vit_precision", "encoder"];
-
-/// `out.png` for one image, `out-0.png`, `out-1.png`, ... for several.
-fn numbered(out: &Path, i: usize, n: usize) -> PathBuf {
-    if n == 1 {
-        return out.to_path_buf();
-    }
-    let stem = out.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-    let ext = out
-        .extension()
-        .map(|e| e.to_string_lossy().to_string())
-        .unwrap_or_else(|| "png".into());
-    out.with_file_name(format!("{stem}-{i}.{ext}"))
-}
 
 pub fn run(args: &Args) -> Result<()> {
     let mut lo = {
@@ -177,7 +164,7 @@ pub fn run(args: &Args) -> Result<()> {
     let out = args.output.clone().unwrap_or_else(|| PathBuf::from("image.png"));
     let mut written = Vec::new();
     for (i, g) in imgs.iter().enumerate() {
-        let p = numbered(&out, i, imgs.len());
+        let p = crate::numbered_image(&out, i, imgs.len());
         let img = &g.image;
         if o.structure == Structure::Free {
             let v = m.vocab;

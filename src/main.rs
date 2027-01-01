@@ -595,6 +595,7 @@ fn usage() -> ! {
          \n\
          image generation (a diffusers folder: Stable Diffusion 1.x / 2.x, SD-Turbo, SDXL):\n\
          \x20 -o, --output FILE     PNG to write (default image.png)\n\
+         \x20 --num-images N       1 to 10 images, seed + index (out-0.png, out-1.png, ... for a batch)\n\
          \x20 --steps N            denoising steps (default 1 for turbo models, else 25)\n\
          \x20 --guidance F         classifier-free guidance (default 0 for turbo, 5 for SDXL, else 7.5)\n\
          \x20 --negative TEXT      negative prompt (with guidance > 1)\n\
@@ -3507,9 +3508,25 @@ fn load_edit_image(path: &std::path::Path) -> Result<oxinfer::video::RgbImage> {
     bail!("reading {} needs the `media` feature (image decoding)", path.display())
 }
 
+/// Keep the requested name for one image. Add a zero-based index before the
+/// extension for a batch, preserving the directory and non-Unicode file names.
+fn numbered_image(path: &std::path::Path, index: usize, count: usize) -> PathBuf {
+    if count == 1 {
+        return path.to_path_buf();
+    }
+    let mut name = path.file_stem().unwrap_or_default().to_os_string();
+    name.push(format!("-{index}."));
+    name.push(path.extension().unwrap_or_else(|| std::ffi::OsStr::new("png")));
+    path.with_file_name(name)
+}
+
 /// Text-to-image and image editing with a diffusers Stable Diffusion folder.
 fn run_image(args: &Args) -> Result<()> {
     use oxinfer::sd::{EditInput, EditKind, Pipeline, sched::Sampler};
+    let count = args.num_images;
+    if !(1..=10).contains(&count) {
+        bail!("Stable Diffusion expects --num-images between 1 and 10");
+    }
     let t0 = Instant::now();
     let pipe = Pipeline::load_with_loras(&args.model, &args.loras, &mut |line| eprintln!("{line}"))?;
     eprintln!(
@@ -3600,28 +3617,37 @@ fn run_image(args: &Args) -> Result<()> {
             String::new()
         }
     );
-    let mut progress = |i, n| eprint!("\r[step {i}/{n}]");
-    let (img, tm) = match &edit {
-        Some(e) => pipe.generate_from(&params, e, &mut progress)?,
-        None => pipe.generate(&params, &mut progress)?,
-    };
-    eprintln!();
-    let out = args.output.clone().unwrap_or_else(|| PathBuf::from("image.png"));
-    std::fs::write(&out, oxinfer::png::encode_rgb(img.width, img.height, &img.rgb)).with_context(|| format!("write {}", out.display()))?;
-    eprintln!(
-        "[text {:.2}s |{} denoise {:.2}s ({} UNet passes, {:.2}s each) | decode {:.2}s | wrote {}]",
-        tm.text,
-        if edit.is_some() {
-            format!(" encode {:.2}s |", tm.encode)
+    let images = pipe.generate_batch(&params, edit.as_ref(), count, &mut |index, step, steps| {
+        if count == 1 {
+            eprint!("\r[step {step}/{steps}]");
         } else {
-            String::new()
-        },
-        tm.denoise,
-        tm.unet_calls,
-        tm.denoise / tm.unet_calls.max(1) as f64,
-        tm.decode,
-        out.display()
-    );
+            eprint!("\r[image {}/{count}, step {step}/{steps}]", index + 1);
+        }
+        true
+    })?;
+    eprintln!();
+    let output = args.output.clone().unwrap_or_else(|| PathBuf::from("image.png"));
+    for (i, (img, tm)) in images.into_iter().enumerate() {
+        let out = numbered_image(&output, i, count);
+        std::fs::write(&out, oxinfer::png::encode_rgb(img.width, img.height, &img.rgb))
+            .with_context(|| format!("write {}", out.display()))?;
+        let seed = params.seed.wrapping_add(i as u64);
+        let label = if count > 1 { format!("seed {seed} | ") } else { String::new() };
+        eprintln!(
+            "[{label}text {:.2}s |{} denoise {:.2}s ({} UNet passes, {:.2}s each) | decode {:.2}s | wrote {}]",
+            tm.text,
+            if edit.is_some() {
+                format!(" encode {:.2}s |", tm.encode)
+            } else {
+                String::new()
+            },
+            tm.denoise,
+            tm.unet_calls,
+            tm.denoise / tm.unet_calls.max(1) as f64,
+            tm.decode,
+            out.display()
+        );
+    }
     if args.profile {
         eprint!("[time by operation]\n{}", oxinfer::sd::ops::timing::report());
         if let Some(s) = oxinfer::gpu::active().and_then(|b| b.stats()) {

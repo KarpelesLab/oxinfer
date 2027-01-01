@@ -1620,3 +1620,52 @@ fn rerank_scores_local_documents_as_json() {
     assert!(value["usage"]["prompt_tokens"].as_u64().unwrap() > 100);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn stable_diffusion_batches_write_numbered_files_with_replayable_seeds() {
+    let dir = oxinfer::testdir::TestDir::new("cli-sd-batch");
+    oxinfer::sd::tiny::write_pipeline(&dir.join("sd")).unwrap();
+    oxinfer::sd::tiny::write_lora(&dir.join("ink.safetensors")).unwrap();
+    let render = |opts: &[&str], ok| {
+        let mut args = vec![
+            "--model",
+            "sd",
+            "--device",
+            "cpu",
+            "--threads",
+            "2",
+            "--lora",
+            "ink.safetensors:0.7",
+            "--sampler",
+            "lcm",
+            "--size",
+            "64x64",
+            "-p",
+            "pine trees",
+        ];
+        args.extend_from_slice(opts);
+        run(&dir, &args, ok)
+    };
+    let max = u64::MAX.to_string();
+    for n in ["0", "11"] {
+        assert!(render(&["--num-images", n], false).contains("--num-images"));
+    }
+    let log = render(&["--num-images", "2", "--seed", &max, "-o", "lake.v1.png"], true);
+    assert!(log.contains("4 steps, guidance 1, Lcm"), "{log}");
+    assert!(!dir.join("lake.v1.png").exists());
+    let read = |path: &str| fs::read(dir.join(path)).unwrap();
+    assert_ne!(read("lake.v1-0.png"), read("lake.v1-1.png"));
+    for (i, seed) in [max.as_str(), "0"].into_iter().enumerate() {
+        render(&["--seed", seed, "-o", "one.png"], true);
+        assert_eq!(read(&format!("lake.v1-{i}.png")), read("one.png"));
+    }
+    #[cfg(feature = "media")]
+    {
+        render(
+            &["--num-images", "2", "--init-image", "one.png", "--seed", "41", "-o", "edit"],
+            true,
+        );
+        render(&["--init-image", "one.png", "--seed", "42", "-o", "reference.png"], true);
+        assert_eq!(read("edit-1.png"), read("reference.png"));
+    }
+}
