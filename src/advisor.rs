@@ -1848,7 +1848,8 @@ pub struct GpuRef {
 ///   The M3 Ultra's figures brought to an M5 Max (614 of 819 GB/s) are 22% and 25% under its
 ///   478 and 347 tokens/s of Llama 3.2 1B Q4_K_M and Q8_0 in docs/performance.md, 3% over its
 ///   351 of Qwen3.5-0.8B q8.)
-/// - Vulkan offloads individual matmuls. The CPU orchestrates generation.
+/// - Vulkan can decode dense models. There is no calibrated cross-device speed fit
+///   for its shaders yet, so estimates still use the CPU rates.
 pub const GPU_REFS: &[GpuRef] = &[
     GpuRef {
         kind: GpuKind::Cuda,
@@ -2045,9 +2046,9 @@ const GPU_HEADROOM_GB: f64 = 1.0;
 /// Whether the device keeps its own copy of the weights in the memory it shares with the CPU: a
 /// CUDA device with unified memory (DGX Spark, Jetson), where `cuMemAlloc` takes system memory
 /// beside the host's copy (Qwen3.5-0.8B bf16 on a Spark: 1.76 GB resident and 1.67 GB on the
-/// device). Metal wraps the host's pages.
+/// device). Vulkan also copies weights into its own buffers. Metal wraps the host's pages.
 fn copies_in_shared_memory(kind: GpuKind, unified: bool) -> bool {
-    unified && kind == GpuKind::Cuda
+    unified && matches!(kind, GpuKind::Cuda | GpuKind::Vulkan)
 }
 
 /// Whether `memory_gb` of weights fit a device with `mem` GB for a decode plan: its own memory
@@ -3015,6 +3016,12 @@ pub fn gpu_tok_s_on(d: &Decode, source: &str, arch: Option<&str>, g: &GpuDevice)
 /// table does not know is taken to have one, as the models that have none are listed), the
 /// backend reads its weights' format, and a mixture of experts is decoded there.
 pub fn gpu_decodes(kind: GpuKind, d: &Decode, source: &str, arch: Option<&str>) -> bool {
+    if kind == GpuKind::Vulkan {
+        // Plan coverage is independent of whether this backend has a speed fit.
+        return !d.moe
+            && family_decodes(kind, arch, source) == Some(true)
+            && gpu_takes(kind, d.format, &source.to_ascii_uppercase(), source);
+    }
     let Some(r) = GPU_REFS.iter().find(|r| r.kind == kind) else {
         return false;
     };
@@ -3218,13 +3225,41 @@ fn ternary(lower: &str) -> bool {
 /// `inkling*.rs`, `deepseek41_gpu.rs`) and the backends' declines (`cuda_decode.rs`): Qwen2 /
 /// Qwen2.5-VL, LFM3, MiniMax, GLM-5.3, Kimi, LongCat, Mistral Large 4, Mistral 5, DeepSeek V4.0, ERNIE,
 /// Raon, Ripple build no plan; CUDA has no DeepSeek V4.1 plan, which Metal has (Nemotron-H's,
-/// with its Mamba-2 blocks and grouped norms, CUDA takes since December 2026); Ergo runs on the CPU alone; Vulkan has no decode plan.
+/// with its Mamba-2 blocks and grouped norms, CUDA takes since December 2026). Ergo runs on the CPU alone.
+/// Vulkan takes a subset of the dense graphs (`vulkan/decode.rs`).
 pub fn family_decodes(kind: GpuKind, arch: Option<&str>, source: &str) -> Option<bool> {
+    if kind == GpuKind::Vulkan {
+        let s = source.to_ascii_lowercase();
+        // Some mixtures use the dense model_type too (Gemma 4 26B-A4B).
+        if s.contains("moe")
+            || s.contains("lookatmyquant")
+            || s.contains("flash-next")
+            || s.split(['-', '_'])
+                .any(|part| part.starts_with('a') && part.as_bytes().get(1).is_some_and(u8::is_ascii_digit))
+        {
+            return Some(false);
+        }
+        return Some(match arch.filter(|a| !a.is_empty()) {
+            Some(a) => matches!(
+                a,
+                "llama" | "qwen3" | "qwen3_5" | "qwen3_5_text" | "qwen35" | "gemma3" | "gemma3_text" | "gemma4" | "gemma4_text"
+            ),
+            None => [
+                "llama-3",
+                "llama3",
+                "qwen3-",
+                "qwen3.5",
+                "gemma-3",
+                "gemma3",
+                "gemma-4-e2b",
+                "gemma4-e2b",
+            ]
+            .iter()
+            .any(|p| s.contains(p)),
+        });
+    }
     // LookAtMyQuant packs (Qwen4 by their model_type): plans of their own on Metal and CUDA
     // (`lamq_metal.rs`, `lamq_cuda.rs`).
-    if kind == GpuKind::Vulkan {
-        return Some(false);
-    }
     if source.to_ascii_lowercase().contains("lookatmyquant") {
         return Some(true);
     }
@@ -3333,7 +3368,11 @@ fn accel_of(m: &Model, label: &str, format: Format, memory_gb: f64, streamed: bo
             // decodes it.
             let on_gpu = gpu.filter(|g| {
                 graph
-                    && g.kind != GpuKind::Vulkan
+                    && (g.kind != GpuKind::Vulkan
+                        || (!streamed
+                            && !m.moe
+                            && family_decodes(g.kind, None, m.repo) == Some(true)
+                            && hw.accelerators.iter().any(|a| a.used && a.backend == "vulkan" && a.decode)))
                     && !(label.contains("FP8") && g.kind != GpuKind::Cuda)
                     && ((g.unified && !copies_in_shared_memory(g.kind, g.unified))
                         || g.memory_gb.is_some_and(|mem| fits_device(g.kind, g.unified, mem, memory_gb)))
@@ -3348,7 +3387,10 @@ fn accel_of(m: &Model, label: &str, format: Format, memory_gb: f64, streamed: bo
         (_, Unit::Cpu, Unit::Cpu) => "CPU".to_string(),
         (_, Unit::Gpu(GpuKind::Vulkan), _) if single => "GPU (Vulkan) matmuls, the rest on the CPU".to_string(),
         (EnginePath::Encoder, p, _) => format!("{} encoder, CPU decode", p.label()),
-        (_, Unit::Gpu(GpuKind::Vulkan), _) if !streamed => "GPU (Vulkan) prefill and decode matmuls, CPU generation".to_string(),
+        (_, Unit::Gpu(GpuKind::Vulkan), Unit::Cpu) if !crate::gpu::decode_enabled() => {
+            "GPU (Vulkan) prefill matmuls, CPU generation".to_string()
+        }
+        (_, Unit::Gpu(GpuKind::Vulkan), Unit::Cpu) if !streamed => "GPU (Vulkan) prefill and decode matmuls, CPU generation".to_string(),
         (_, p, _) if single => p.label().to_string(),
         (_, p, _) if measured => format!("{} prefill, GPU or CPU decode (the faster)", p.label()),
         (_, p, d) if p == d => format!("{} prefill + decode", p.label()),
@@ -3465,7 +3507,15 @@ pub fn accelerators(plat: &Platform, device: DevicePref) -> Vec<Accelerator> {
     for g in &plat.gpus {
         let is_used = used.is_some_and(|u| u.kind == g.kind && u.index == g.index);
         let mem = g.memory_bytes.map(|b| b as f64 / 1e9);
-        let decode = g.kind != GpuKind::Vulkan;
+        let decode = g.kind != GpuKind::Vulkan
+            || (crate::gpu::decode_enabled()
+                && crate::gpu::vulkan_plan(
+                    g.driver.ends_with("(discrete)"),
+                    g.unified_memory,
+                    &g.name,
+                    std::env::var("OXINFER_VULKAN_PLAN").ok().as_deref(),
+                    None,
+                ));
         let copies = copies_in_shared_memory(g.kind, g.unified_memory);
         let budget = if copies {
             mem.map(|m| ((GPU_FRACTION * m - GPU_HEADROOM_GB) / 2.0).max(0.0))
@@ -3474,12 +3524,17 @@ pub fn accelerators(plat: &Platform, device: DevicePref) -> Vec<Accelerator> {
         } else {
             mem.map(|m| (GPU_FRACTION * m - GPU_HEADROOM_GB).max(0.0))
         };
-        let does = if decode {
+        let does = if g.kind != GpuKind::Vulkan {
             "prefill + decode (Llama, Qwen3 / 3.5 / 3.8, Granite 4, Gemma 3 / 4; prompt matmuls for the others)"
+        } else if decode {
+            "whole decode steps on supported resident dense Llama 3, Qwen3 / 3.5 and Gemma 3 / 4 models"
+        } else if crate::gpu::decode_enabled() {
+            "large prefill and decode matmuls, CPU generation"
         } else {
-            "prompt matmuls only (bf16, Q8, Q4): decoding stays on the CPU"
+            "prefill matmuls, CPU generation"
         };
         let memory = match (g.unified_memory, budget, ram) {
+            _ if !decode => String::new(),
             (true, Some(b), _) if copies => format!(
                 "; shares the system's {} of RAM and keeps its own copy of the weights there: models up to {} decode on it",
                 gb(ram.or(mem).unwrap_or(0.0)),
@@ -4394,7 +4449,7 @@ mod tests {
         let rows = survey(&hw(128.0, Some((GpuKind::Cuda, "NVIDIA Some Future Card", 12.0)), 500.0));
         let v = &row(&rows, "Qwen/Qwen3.5-0.8B").variants[0];
         assert_eq!((v.runs, v.basis), (Runs::Gpu, Some(Basis::OtherDevice)));
-        // Vulkan has no decode plans.
+        // Vulkan has no cross-device speed fit.
         let rows = survey(&hw(128.0, Some((GpuKind::Vulkan, "Some GPU", 24.0)), 500.0));
         assert!(rows.iter().all(|r| r.variants.iter().all(|v| v.runs != Runs::Gpu)));
     }
@@ -4602,7 +4657,7 @@ mod tests {
         spark.gpu.as_mut().unwrap().unified = true;
         let rows = survey(&spark);
         assert_eq!(label(&rows, "Qwen/Qwen4-35B-A3B-FP8", 0), "GPU (CUDA) prefill, CPU decode");
-        // Vulkan offloads individual matmuls while the CPU runs the generation loop.
+        // Without a known whole-step device, advertise individual Vulkan products.
         let rows = survey(&hw(128.0, Some((GpuKind::Vulkan, "Some GPU", 24.0)), 500.0));
         assert_eq!(
             label(&rows, "Qwen/Qwen3.5-0.8B", 0),
@@ -4631,6 +4686,44 @@ mod tests {
             (a.prefill, a.decode, a.label.as_str()),
             (Unit::NeuralEngine, Unit::NeuralEngine, "Neural Engine (Core ML)")
         );
+    }
+
+    #[test]
+    fn vulkan_dense_plans() {
+        let vk = GpuKind::Vulkan;
+        for (arch, source, expected) in [
+            (Some("qwen3"), "", true),
+            (Some("qwen3_5_text"), "", true),
+            (None, "Qwen/Qwen3.5-0.8B", true),
+            (None, "google/gemma-4-E2B-it", true),
+            (Some("gemma4"), "google/gemma-4-26B-A4B-it", false),
+            (Some("qwen3_5_moe"), "", false),
+            (None, "Qwen/Qwen3.5-35B-A3B", false),
+            (Some("qwen4_moe"), "Qwen/Qwen3.8-Flash-Next", false),
+            (Some("unknown"), "unrecognized", false),
+        ] {
+            assert_eq!(family_decodes(vk, arch, source), Some(expected), "{arch:?} {source}");
+        }
+        for (suffix, expected) in [("Q4_K_M", true), ("IQ2_S", false)] {
+            let id = format!("bartowski/Llama-3.2-1B-Instruct-GGUF:{suffix}");
+            assert_eq!(gpu_decodes(vk, &decode_of(&id, None, 1.0), &id, None), expected);
+        }
+        assert!(fits_device(vk, false, 16.0, 9.0));
+        assert!(!fits_device(vk, true, 16.0, 9.0));
+        let mut machine = hw(128.0, Some((vk, "NVIDIA GeForce RTX 5080", 16.0)), 500.0);
+        machine.accelerators.push(Accelerator {
+            backend: "vulkan",
+            used: true,
+            decode: true,
+            ..Default::default()
+        });
+        let rows = survey(&machine);
+        assert_eq!(row(&rows, "Qwen/Qwen3.5-0.8B").variants[0].accel.decode, Unit::Gpu(vk));
+        assert_eq!(
+            row(&rows, "mlx-community/gemma-4-26b-a4b-it-4bit").variants[0].accel.decode,
+            Unit::Cpu
+        );
+        assert_eq!(row(&rows, "Qwen/Qwen3.5-9B").variants[0].accel.decode, Unit::Cpu);
     }
 
     #[test]

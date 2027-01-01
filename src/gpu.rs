@@ -1024,6 +1024,17 @@ pub fn decode_enabled() -> bool {
     switch(&DECODE, &ENV, "OXINFER_GPU_DECODE", |v| v != "0", true)
 }
 
+/// Compiling extra pipelines and populating a second KV cache may cost more than
+/// they save on a very short, one-shot job. GB10 is the integrated GPU on which
+/// whole steps have measured faster (docs/performance-vulkan.md).
+pub(crate) fn vulkan_plan(discrete: bool, integrated: bool, name: &str, mode: Option<&str>, limit: Option<usize>) -> bool {
+    match mode {
+        Some("1") => true,
+        Some("0") => false,
+        _ => (discrete || integrated && name == "NVIDIA GB10") && limit.is_none_or(|n| n > 8),
+    }
+}
+
 /// Chains greedy decoding on the device: where a model decodes whole tokens on the GPU, each
 /// pass ends with the argmax of its logits and the next pass starts from that token's embedding
 /// row, both computed on the device, so the next pass is queued while the host reads a token

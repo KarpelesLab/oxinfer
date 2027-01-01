@@ -1213,7 +1213,7 @@ fn a_family_without_a_cuda_plan_is_a_cpu_figure() {
     named.arch = Some("qwen3".into());
     let (opts, _) = pick(&named, &n, 0, Purpose::Request);
     assert_eq!(on(&opts, &n, "shiro").device, "cuda");
-    // Qwen4 decodes on CUDA since 7245034, Nemotron-H since its Mamba-2 kernel; Vulkan has no plan.
+    // Qwen4 decodes on CUDA since 7245034, Nemotron-H since its Mamba-2 kernel. Vulkan takes dense Qwen3.
     assert_eq!(advisor::family_decodes(GpuKind::Cuda, Some("qwen4_moe"), ""), Some(true));
     assert_eq!(advisor::family_decodes(GpuKind::Cuda, Some("nemotron_h"), ""), Some(true));
     assert_eq!(
@@ -1222,7 +1222,8 @@ fn a_family_without_a_cuda_plan_is_a_cpu_figure() {
     );
     assert_eq!(advisor::family_decodes(GpuKind::Cuda, Some("deepseek_v41"), ""), Some(false));
     assert_eq!(advisor::family_decodes(GpuKind::Metal, Some("nemotron_h"), ""), Some(true));
-    assert_eq!(advisor::family_decodes(GpuKind::Vulkan, Some("qwen3"), ""), Some(false));
+    assert_eq!(advisor::family_decodes(GpuKind::Vulkan, Some("qwen3"), ""), Some(true));
+    assert_eq!(advisor::family_decodes(GpuKind::Vulkan, Some("qwen3_5_moe"), ""), Some(false));
     assert_eq!(advisor::family_decodes(GpuKind::Cuda, None, "org/brand-new-arch"), None);
 }
 

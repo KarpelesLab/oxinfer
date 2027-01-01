@@ -53,7 +53,7 @@ Useful flags:
 | `--doctor` (also `oxinfer doctor --model M`) | load the model and compare the GPU with the CPU on it, position by position: a report to send when a model's text is wrong on a GPU (see [`oxinfer doctor`](platforms.md#oxinfer-doctor)); exits with an error when they disagree |
 | `--models` | list the tested models with what this machine can run and an estimated decoding speed (see [What runs on this machine](#what-runs-on-this-machine)) and exit |
 | `--device D` | `auto` (default: the first GPU backend that starts, Metal or CUDA before Vulkan, else the CPU), `cpu`, `metal`, `cuda`, `vulkan`; a device asked for by name that is missing or cannot start is an error, not a fallback |
-| `--gpu-decode on\|off` | enable whole-token submissions on Metal and CUDA or [large matrix products on Vulkan](platforms.md#vulkan) during generation (default `on` where supported). See [Decoding on the GPU](performance.md#decoding-on-the-gpu) and engine / speaker option `gpu_decode` |
+| `--gpu-decode on\|off` | enable whole-token submissions on Metal, CUDA and [Vulkan](platforms.md#vulkan) or large individual Vulkan matrix products during generation (default `on` where supported). See [Decoding on the GPU](performance.md#decoding-on-the-gpu) and engine / speaker option `gpu_decode` |
 | `--gpu-chain on\|off` | greedy decoding chained on the device where tokens decode whole on the GPU: the argmax and the next token's embedding on the GPU, the next pass queued before the host reads a token (default `on`; the same tokens; see [Greedy decoding chained on the device](performance.md#greedy-decoding-chained-on-the-device-november-2026)); engine option `gpu_chain`, `OXINFER_GPU_CHAIN=0` |
 | `--gpu-kv f16\|f32\|q8` | how the device holds its copies of the attention caches where whole-pass GPU plans run (Metal with matrix units, CUDA): half-precision rows (default; half the device memory and the attention's memory traffic at long contexts, as llama.cpp's f16 cache), f32 ones, or (opt-in) q8 rows: int8 codes with a half scale per 32 values, as llama.cpp's `q8_0` cache, 53% of the half rows' bytes (27% of f32 rows'), faster decoding at long contexts (Qwen3-8B at 32k: RTX 5080 74.7 -> 99.5 tok/s, DGX Spark 24.5 -> 32.0) for a KL of about 1e-3 against half rows (head sizes that are not a multiple of 32 keep half rows; on Metal every GPU takes q8 copies, also those without matrix units, whose default is f32 rows: see [8-bit KV caches on Metal](performance.md#metal-m3-ultra)); the host's caches follow (q8 unless `--kv-cache` says otherwise); QSA caches stay f32, and CUDA keeps f32 rows with the engine option `gpu_exact` (see [Long contexts](performance.md#long-contexts-november-2026), [Half KV copies on CUDA](performance.md#half-kv-copies-on-cuda-december-22), [8-bit KV caches](performance.md#8-bit-kv-caches-december-23)); engine / server / C API option `gpu_kv`, `OXINFER_GPU_KV=f32\|q8` |
 | `--kv-cache f32\|f16\|q8\|auto` | how the host's attention caches store keys and values: Inkling-2 its own (default f16 on Metal, else f32; see [Inkling-2](inkling.md)); Qwen / Llama / Gemma / Nemotron-H: f32, f16 or q8 (int8 with a half scale per 32 values; the CPU attention reads them widened, each row the bits of its one-token step); default `auto`: the device copies' format where the model decodes on a GPU, else f32; `q8` also asks the device for q8 copies unless `--gpu-kv` is given; snapshots record the precision and refuse caches of another one (see [8-bit KV caches](performance.md#8-bit-kv-caches-december-23)); engine / server option `kv_cache` |
@@ -208,7 +208,9 @@ or `neural-engine`) says which accelerator the engine uses with the defaults: `G
 of Ternary-Bonsai on Metal only), `GPU (CUDA)
 prefill, CPU decode` where the GPU takes only the prompt's matmuls (every other family, Qwen2.5,
 LFM3 and MiniMax included, and a graph model whose weights do not fit a discrete GPU),
-`GPU (Vulkan) prefill and decode matmuls, CPU generation` for eligible resident weights
+`GPU (Vulkan) prefill + decode` for eligible resident dense models on discrete GPUs
+and NVIDIA GB10, `GPU (Vulkan) prefill and decode matmuls, CPU generation` for
+other eligible resident weights
 (including [common GGUF formats](platforms.md#vulkan)), `CPU` where the backend cannot
 read the format or the pipeline is CPU-only (ZONOS, Fish, Audio8, Haru), `GPU
 (Metal) encoder, CPU decode` for Whisper, plain `GPU (Metal)` for image and embedding pipelines,
@@ -257,7 +259,9 @@ seconds per token = bytes per token / rate(weight format) + layers x cost per la
   and 0.06 ms on the 5080, and for Metal an M5 Max's 400 GB/s and 0.03 ms.) On another device of the
   backend the same rates are used and the estimate is marked `?` (`"basis":
   "gpu-reference-other-device"` in the JSON): it is the reference device's speed, not this
-  one's. Vulkan has no decode plans, so its models are estimated on the CPU.
+  one's. Vulkan speed estimates still use the CPU rates even where the accelerator
+  column reports whole-token decoding. See [Vulkan timings](performance-vulkan.md)
+  for measurements on two devices.
 - **What is not modelled:** speculative decoding (MTP, DSpark, prompt lookup; the cluster's
   placement counts the MTP draft of Qwen3.5-4B / 9B, [cluster.md](cluster.md#where-a-model-goes)), long contexts
   (attention grows with the context), prefill speed, thermal limits, and a GPU shared with other

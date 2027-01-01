@@ -889,7 +889,7 @@ cost = seconds until it can answer + work / speed
 
   **A bandwidth the member measured** comes first. Once, in the background (as its CPU rates),
   a member copies between two buffers of 256 MB on its GPU (CUDA: `cuMemcpyDtoD`; Metal: blit
-  passes timed on the GPU; Vulkan: not measured, it decodes nothing), 16 copies a round, the
+  passes timed on the GPU, Vulkan unmeasured), 16 copies a round, the
   best of three rounds after one to warm up, each byte read and written once: a fraction of a
   second. A server starts its GPU with the first model it loads there, so this is done once
   that has happened (looked at every 2 s; it was every 30 s) and at a moment no request runs
@@ -966,9 +966,11 @@ cost = seconds until it can answer + work / speed
   Qwen3 / 3.5 / 3.6 / 3.8, Qwen4 and Qwen4-Exp, Gemma 3 / 4, Granite 4, Inkling-2 and
   Nemotron-H; Metal alone DeepSeek V4.1; neither GLM-5.3, Kimi, LongCat, MiniMax, Mistral Large 4,
   DeepSeek V4.0, ERNIE, Qwen2 / 2.5-VL, LFM3, Raon, Ripple (Ergo runs on the CPU alone);
-  Vulkan decodes none. The family is the checkpoint's `model_type` when a member that has its
+  Vulkan has whole-token plans for supported dense Llama 3, Qwen3 / 3.5 and Gemma 3 / 4
+  models. Placement still uses CPU rates for Vulkan until its speed model is calibrated.
+  The family is the checkpoint's `model_type` when a member that has its
   files says it (`arch` of its listed models and of its cache's entries), else read from the
-  model's name; a family the table does not know is taken to decode on the GPU, as before.
+  model's name. For unknown families the table assumes device decoding on CUDA and Metal only.
   CUDA reads GGUF weights but the ternary types (Bonsai), no FP8 or NVFP4; it decodes mixtures
   of experts. A model larger than a discrete card's memory (or, on a DGX Spark, than half of
   it: the device keeps its own copy) and a model with `device=cpu` are estimated on the CPU.

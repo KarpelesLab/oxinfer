@@ -1,12 +1,33 @@
 # Vulkan generation on dense models
 
-With `--device vulkan`, oxinfer normally schedules each large matrix product on
-the GPU. Try `OXINFER_VULKAN_PLAN=1` for longer replies from resident dense
-models. This option submits the supported parts of a whole token together.
-The GPU keeps the attention cache between steps. The CPU still samples.
-A first prompt can take longer because the plan needs the weights on the
-device before decoding. See [Vulkan](platforms.md#vulkan) for eligibility,
-fallback and memory use.
+With `--device vulkan`, discrete GPUs and the NVIDIA GB10 automatically try
+whole-token decode steps on supported resident dense models. Each step
+submits the token's operations together and keeps the attention cache on the
+GPU. The CPU still samples. The first prompt can take longer while the plan
+uploads weights and builds the device cache.
+
+Set `OXINFER_VULKAN_PLAN=0` for individual matrix products or
+`OXINFER_VULKAN_PLAN=1` to try whole steps even on a short job or another
+device. See [Vulkan](platforms.md#vulkan) for eligibility, fallback and memory use.
+
+## Short replies
+
+For a single CLI reply capped at eight tokens or fewer, automatic selection
+keeps individual matrix products. A reusable engine or chat can amortize
+startup across replies. The cutoff is a heuristic. The savings for a short
+reply can be smaller than the run-to-run variation.
+
+The table gives median wall time in seconds for three fresh CLI processes
+per setting on a shared RTX 5080, including model load. The two values in
+each cell are individual products and whole steps, in that order. Use
+the recipe below with the prompt `Explain the history of physics in ten paragraphs.`
+and the indicated token limits. This produced 20–22 prompt tokens.
+
+| Model | 8 output tokens | 32 output tokens |
+|---|---:|---:|
+| Qwen3-0.6B BF16 | 1.06 / 1.09 | 1.29 / 1.21 |
+| Qwen3.5-0.8B BF16 | 1.27 / 1.30 | 1.48 / 1.61 |
+| Qwen3-4B-Instruct-2507 IQ4_XS | 1.62 / 1.51 | 2.07 / 1.91 |
 
 ## Single-session throughput
 
@@ -18,7 +39,7 @@ The prompt columns include work such as the initial weight upload within
 that phase. They exclude checkpoint loading. The decode columns measure
 generation after the prompt.
 
-| GPU | Model | Default prompt | Whole-step prompt | Default decode | Whole-step decode |
+| GPU | Model | Individual prompt | Whole-step prompt | Individual decode | Whole-step decode |
 |---|---|---:|---:|---:|---:|
 | RTX 5080 | Qwen3-0.6B BF16 | 724 | 663 | 77.1 | 253.3 |
 | RTX 5080 | Qwen3-0.6B Q8 | 885 | 755 | 87.2 | 284.0 |
@@ -60,7 +81,8 @@ for plan in 0 1; do
 done
 ```
 
-Check that the profile counts whole steps with the option enabled.
+Check that the profile counts whole steps with the option enabled. Unset
+`OXINFER_VULKAN_PLAN` to test automatic selection.
 For a separate accuracy check, set `OXINFER_GPU_CHECK=1` and
 `OXINFER_GPU_CHECK_TRACE=1`. Quantized CPU and Vulkan runs can choose
 different tokens because their activation precision and reduction order

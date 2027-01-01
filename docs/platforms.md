@@ -19,7 +19,7 @@ GPU (metal #0): Apple M5 Max, memory 115.4 GB (unified with CPU)
 | Linux / Windows + NVIDIA | CUDA driver API + NVRTC-compiled kernels (`cuda.rs`): prefill GEMMs (bf16, Q8, Q4, affine Q4, the GGUF block formats, FP8 E4M3 with its scales per tensor, row, block or MXFP8 run: [FP8](#fp8-e4m3-weights-december-27)), MoE experts (resident or streamed), convolutions, group / layer norms, attention; whole decode steps, single-token and multi-token (speculative verification), over the same formats; whole-pass prefill plans for GGUF weights ([below](#cuda)); whole FLUX.1 / Chroma transformer passes with the activations kept on the device ([FLUX.1](flux.md#whole-passes-on-cuda)); Inkling-2 / Mini whole prefill and decode passes on kernels of its own (every GGUF format but the ternary / 1-bit ones, NVFP4, MXFP8); loaded as a native binary, so a toolkit newer than the driver works | measured on Linux on one RTX 5080 (NVRTC 13.4, driver CUDA 13.2) and one RTX PRO 6000 Blackwell (Inkling-2), see [CUDA](#cuda), and on aarch64 on one DGX Spark (GB10, compute capability 12.1, NVRTC 13.0, unified memory), see [DGX Spark](#dgx-spark-aarch64-linux); Windows and other GPUs not run |
 | Linux on aarch64 (Arm's Cortex / Neoverse cores) | the NEON kernels, with the choices that measured faster on a DGX Spark: a language model's prompt takes the int8 prefill GEMM on `SMMLA` where the CPU has i8mm (`SDOT` without), cache-blocked by columns, with the SDOT GEMM's bits; the f32 prefill GEMM (`prefill_gemm=exact`, float-stored weights) is cache-blocked by columns too, bit-identical to the whole-row one; a Qwen-family prompt's attention is the per-head loop on NEON kernels over blocks of queries (the bits of one-token attention) in place of the score and value GEMMs. SVE / SVE2 are not used (128-bit vectors on these cores issue no faster than NEON) and the bf16 instructions neither. `--devices` prints the kernels chosen; `OXINFER_I8_MMLA=0`, `OXINFER_I8_KB=0`, `OXINFER_GEMM_KB=0` and `OXINFER_ATTN_NEON=0` give the previous ones back | measured on one DGX Spark (10 Cortex-X925 + 10 Cortex-A725, no SME), see [DGX Spark CPU](performance.md#dgx-spark-cpu-november-2026): each new kernel is tested against the one it replaces bit for bit, `prefill_gemm=exact` logits with the GEMM attention are byte-identical to the previous build's (Llama-3.2-1B Q4_K_M and Q8_0, Qwen3.5-9B q4, Qwen3.8-27B GGUF), and the per-head loop moves the last prompt position by a KL of 1e-12 to 4e-8; the test suite, Qwen3.5-0.8B against transformers float32 and the three devices against each other are under [DGX Spark](#dgx-spark-aarch64-linux); with an NVIDIA GPU, CUDA and Vulkan as on x86-64; other Arm servers and SME machines running Linux not run |
 | Android (aarch64) | NEON kernels | cross-compiles (`aarch64-linux-android`) |
-| Vulkan (any GPU with a Vulkan 1.0 driver) | compute shaders through the Vulkan loader (`vulkan.rs`, SPIR-V embedded in the binary): prefill GEMMs only (bf16, Q8, Q4, affine Q4); MoE experts, convolutions, norms, attention and decoding stay on the CPU | measured on Linux on one RTX 5080 (NVIDIA driver, Vulkan 1.4): logits bit-identical to the CPU path and the same greedy text for the four weight formats, see [Vulkan](#vulkan); the same on one integrated device, a DGX Spark's GB10 ([DGX Spark](#dgx-spark-aarch64-linux)); other vendors, Windows, Android and MoltenVK not run |
+| Vulkan (any GPU with a Vulkan 1.0 driver) | compute shaders through the Vulkan loader (`vulkan.rs`, SPIR-V embedded in the binary): prefill and decode matrix products (bf16, Q8, Q4, affine Q4 and selected GGUF formats), plus whole decode steps on supported resident dense models | measured on Linux on one RTX 5080 (NVIDIA driver, Vulkan 1.4): prefill-only logits bit-identical to the CPU path and the same greedy text for four weight formats, see [Vulkan](#vulkan); the same on one integrated device, a DGX Spark's GB10 ([DGX Spark](#dgx-spark-aarch64-linux)); other vendors, Windows, Android and MoltenVK not run |
 | wasm32 (WASI) | simd128 kernels (bf16, Q8, Q4), threads via wasi-threads | measured: Qwen3.5-0.8B Q8 at 123 tok/s decode with 16 threads under wasmtime 30, identical output to native; see below |
 | Browser (Chrome 137+) | simd128 kernels + WebGPU GEMM for prefill (WGSL, via JSPI) | measured in headless Chrome 155: Qwen3.5-0.8B Q8 prefill 34 -> 231 tok/s, identical output; Firefox/Safari run the CPU path (no JSPI) |
 
@@ -2727,8 +2727,16 @@ memory first within a type); `OXINFER_VULKAN_DEVICE=N` picks the device listed a
   this path. The first use includes uploading the weights, so very short replies can
   take longer. `--profile` reports GPU submissions, including a separate GEMV count.
   Time individual shapes with `T=1,4,64 membench gpu 4096 4096 --device vulkan`.
-- **Whole decode steps (opt in).** Try
-  `OXINFER_VULKAN_PLAN=1 oxinfer --device vulkan --model Qwen/Qwen3-0.6B --profile`.
+- **Whole decode steps.** Discrete GPUs and the NVIDIA GB10 try whole steps
+  automatically. One-shot CLI jobs that dump logits or request at most eight
+  output tokens keep the individual matrix kernels to limit startup time.
+  A chat, engine or server can reuse the plan across replies. Other integrated
+  GPUs, virtual GPUs and software drivers keep individual kernels by default.
+  Set `OXINFER_VULKAN_PLAN=0` to use individual kernels or `OXINFER_VULKAN_PLAN=1`
+  to try whole steps regardless of device type and reply limit. Neither setting
+  changes device selection. `--gpu-decode off` or `OXINFER_GPU_DECODE=0` disables
+  both decode paths. To see the automatic choice, run
+  `oxinfer --device vulkan --model Qwen/Qwen3-0.6B --profile`.
   On resident dense models including Qwen3, Qwen3.5, Llama 3, Gemma 3 and Gemma 4 E2B,
   a single submission can run
   the projections, normalization, rotary positions, attention, gated MLP and logits
@@ -2736,7 +2744,10 @@ memory first within a type); `OXINFER_VULKAN_DEVICE=N` picks the device listed a
   in the profile. Use `OXINFER_GPU_CHECK=1 OXINFER_GPU_CHECK_TRACE=1` to compare with
   CPU inference on load. Gated DeltaNet supports a four-tap convolution and
   128-wide key and value heads. Unsupported graphs, including routed experts, still
-  use the individual matrix kernels where possible. See [prompt and generation
+  use the individual matrix kernels where possible. The same fallback applies
+  if a decode shader fails to compile or a device allocation cannot fit. The
+  Gated DeltaNet shader is needed only on models using that layer.
+  See [prompt and generation
   measurements](performance-vulkan.md) for the effect on throughput.
 - **Cache space.** A whole step needs a second copy of the keys and values on
   the device, plus one f32 score per query head per position. The default is f32.

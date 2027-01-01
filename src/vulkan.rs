@@ -738,15 +738,8 @@ impl Drop for VulkanBackend {
     }
 }
 
-/// Compiling extra pipelines and populating a second KV cache may cost more than
-/// they save on a very short, one-shot job. GB10 is the integrated GPU on which
-/// whole steps have measured faster (docs/performance-vulkan.md).
 fn choose_steps(kind: u32, name: &str, mode: Option<&str>, limit: Option<usize>) -> bool {
-    match mode {
-        Some("1") => true,
-        Some("0") => false,
-        _ => (kind == DEVICE_TYPE_DISCRETE || kind == DEVICE_TYPE_INTEGRATED && name == "NVIDIA GB10") && limit.is_none_or(|n| n > 8),
-    }
+    crate::gpu::vulkan_plan(kind == DEVICE_TYPE_DISCRETE, kind == DEVICE_TYPE_INTEGRATED, name, mode, limit)
 }
 
 /// A driver that declines a decode shader can still run the matrix kernels.
