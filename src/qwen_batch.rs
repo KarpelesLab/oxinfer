@@ -181,7 +181,7 @@ impl QwenModel<'_> {
             && let Some(be) = crate::gpu::active()
         {
             let metal = be.name() == "metal";
-            let wide = b > 8 && be.wide_qwen4_rows() && !crate::batch::fast_for(b) && self.gpu_wide_rows(metal);
+            let wide = b > 8 && be.wide_qwen4_rows() && !crate::batch::fast_for(b) && self.gpu_wide_rows(be);
             let width = if !wide {
                 8
             } else if self.exp.is_none() || metal {
@@ -279,14 +279,26 @@ impl QwenModel<'_> {
     /// exact plan. GB10 takes 32 rows for Qwen4. Both it and M3 take 16 for
     /// Qwen3.5 MoE (Gated DeltaNet) and MiniCPM5 (sigmoid routing). On M3
     /// a plain attention stack like Qwen3 also saves a second plan launch.
-    fn gpu_wide_rows(&self, metal: bool) -> bool {
+    /// On GB10 mixed GGUFs, keep the wider plan when most dense gates
+    /// can share one read across all sixteen sessions.
+    fn gpu_wide_rows(&self, be: &dyn crate::gpu::Backend) -> bool {
         if self.stream.is_some() {
             return false;
         }
-        self.exp.is_some()
+        if self.exp.is_some()
             || (self.cfg.num_experts.is_some()
                 && (self.cfg.router_sigmoid() || self.layers.iter().any(|l| matches!(l.mixer, Mixer::Gdn(_)))))
-            || (metal && self.layers.iter().all(|l| matches!(l.mixer, Mixer::Attn(_))))
+        {
+            return true;
+        }
+        if be.name() == "metal" {
+            return self.layers.iter().all(|l| matches!(l.mixer, Mixer::Attn(_)));
+        }
+        let wide_gate = |l: &&QLayer| {
+            let Ffn::Dense(m) = &l.ffn else { return false };
+            matches!(&m.gate.w, crate::model::Weight::Gguf(w) if be.wide_ggml_rows(w.kind))
+        };
+        self.cfg.num_experts.is_none() && self.layers.iter().filter(wide_gate).count() > self.layers.len() / 2
     }
 
     /// The GPU side of [`Self::forward_batch`] (None, nothing changed, when it cannot;

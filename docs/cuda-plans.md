@@ -826,6 +826,51 @@ OXINFER_ROWS_CORPUS=tools/bench/corpus.txt target/ci/examples/rows_bench "$MODEL
 ROWS_CHECK=1 OXINFER_ROWS_CORPUS=tools/bench/corpus.txt target/ci/examples/rows_bench "$MODEL" 4 8,9,11,13,15,16,17,23,31,32,33
 ```
 
+## Sixteen-session decode with mixed GGUF weights
+
+For dense Qwen-family plans on GB10, including Llama, the scheduler
+takes up to 16 sessions together when more than half the feed-forward
+gate matrices have a 16-row kernel. Each kernel shares one weight read
+across 9 to 16 rows in the usual single-plane mode. Other formats can
+still use two shorter sweeps. This applies to resident models using
+exact batched steps. To serve 16 simultaneous requests, set both model
+options `parallel=16` and `max_batch=16`. The default `max_batch=8` still
+caps a server step at eight sessions.
+
+The additional formats are Q4_0, Q8_0, Q3_K, Q5_K, Q6_K, IQ2_XS, IQ2_S,
+IQ3_XXS, IQ3_S, IQ4_NL and IQ4_XS. For IQ3_S, targeting three resident
+blocks per SM helped single matrices. With 17,408 output rows and
+5,120 columns, a 16-row sweep took 372 µs instead of 660 µs. Two
+eight-row sweeps took 420 µs.
+
+These figures are aggregate tokens/s for the earlier and current
+settings on one Spark. Each pair of numbers averages two runs in
+ABBA order with separate 137-token corpus prompts. Each run used
+16 timed decode steps per width, or 64 on Llama. MiniCPM5 already
+used the wider plan and tests the change to the weight kernels alone.
+
+| Sessions | Qwen3.8-27B UD-Q4_K_M | Qwen3.8-27B UD-Q3_K_XL | Llama-3.2-1B-Instruct Q4_K_M | MiniCPM5-15B-A2.5B Q4_K_M |
+|---:|---:|---:|---:|---:|
+| 8 | 81.3 → 84.5 | 94.4 → 95.2 | 1556.1 → 1559.8 | 341.5 → 341.7 |
+| 9 | 52.2 → 91.3 | 61.5 → 100.1 | 1009.0 → 1733.7 | 347.8 → 362.2 |
+| 12 | 66.9 → 104.4 | 77.8 → 112.5 | 1273.5 → 2005.5 | 386.0 → 397.4 |
+| 16 | 83.9 → 113.3 | 95.0 → 119.7 | 1569.2 → 2171.1 | 455.0 → 467.1 |
+| 17 | 62.8 → 88.1 | 73.9 → 97.9 | 1218.7 → 1658.0 | 341.1 → 347.6 |
+| 24 | 79.6 → 104.7 | 95.3 → 112.2 | 1567.9 → 2015.2 | 391.9 → 405.9 |
+| 32 | 83.3 → 105.5 | 95.2 → 119.7 | 1564.8 → 2174.8 | 455.8 → 468.1 |
+
+Eight sessions use the earlier kernels in both builds. The timings
+there give an indication of run-to-run variation. Across the four
+models, all 864 tokens checked at widths 9, 12, 16 and 17 had exactly
+the logits of separate one-token steps. The device kernel tests
+also cover partial rows, strides, gate and up pairs and joined
+projections.
+
+```sh
+OXINFER_ROWS_CORPUS=tools/bench/corpus.txt target/ci/examples/rows_bench "$MODEL" 16 8,9,12,16,17,24,32
+ROWS_CHECK=1 OXINFER_ROWS_CORPUS=tools/bench/corpus.txt target/ci/examples/rows_bench "$MODEL" 2 9,12,16,17
+```
+
 ## MiniCPM-o 5.5 on GB10
 
 The [AtomicChat Q4_K_M checkpoint](https://huggingface.co/AtomicChat/MiniCPM-o-5_5-Uncensored-GGUF/tree/b71cc2aa44bbd5d12baf3802a4aa334f46ac7c2b)

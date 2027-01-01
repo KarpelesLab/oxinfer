@@ -5160,38 +5160,11 @@ extern "C" __global__ void __launch_bounds__(256) gemmhk_fix(GemmH p, const floa
 
 #endif
 
-#ifdef HAS_0
-KERNELS(0)
-#endif
-#ifdef HAS_1
-KERNELS(1)
-#endif
-#ifdef HAS_2
-KERNELS(2)
-#endif
-#ifdef HAS_3
-KERNELS(3)
-#endif
-#ifdef HAS_6
-KERNELS(6)
-#endif
-#ifdef HAS_7
-KERNELS(7)
-#endif
-#ifdef HAS_8
-KERNELS(8)
-#endif
-#ifdef HAS_10
-KERNELS(10)
-#endif
-#ifdef HAS_11
-KERNELS(11)
-#endif
 // GB10, one plane. Keep the format's normal rows per warp and
 // one-token reduction order while sharing each weight across 16 sessions.
-#if __CUDA_ARCH__ == 1210
-#define WIDE_SINGLE_PLANE(K) \
-extern "C" __global__ void __launch_bounds__(256) \
+#if __CUDA_ARCH__ == 1210 && defined(GGML_ONLY) && !defined(ROWS_ONLY)
+#define WIDE_SINGLE_BOUNDS(K, ...) \
+extern "C" __global__ void __launch_bounds__(__VA_ARGS__) \
     mvqt16_##K(W w, const u8* xq, const float2* xd, float* y, u32 n_in, u32 n_out, u32 ys, u32 mode, u32 nt) { \
     mvqt_body<K, false, false, 16>(w, w, xq, xd, y, n_in, n_out, ys, mode, blockIdx.x, nt); \
 } \
@@ -5205,7 +5178,39 @@ extern "C" __global__ void __launch_bounds__(256) \
     mvq3t_body<K, false, 16>(w0, w1, w2, xq, xd, y0, y1, y2, n_in, n0, n1, n2, ys0, ys1, ys2, nt); \
 }
 #else
-#define WIDE_SINGLE_PLANE(K)
+#define WIDE_SINGLE_BOUNDS(K, ...)
+#endif
+#define WIDE_SINGLE_PLANE(K) WIDE_SINGLE_BOUNDS(K, 256)
+
+#ifdef HAS_0
+KERNELS(0)
+#endif
+#ifdef HAS_1
+KERNELS(1)
+#endif
+#ifdef HAS_2
+KERNELS(2)
+WIDE_SINGLE_PLANE(2)
+#endif
+#ifdef HAS_3
+KERNELS(3)
+#endif
+#ifdef HAS_6
+KERNELS(6)
+#endif
+#ifdef HAS_7
+KERNELS(7)
+#endif
+#ifdef HAS_8
+KERNELS(8)
+WIDE_SINGLE_PLANE(8)
+#endif
+#ifdef HAS_10
+KERNELS(10)
+#endif
+#ifdef HAS_11
+KERNELS(11)
+WIDE_SINGLE_PLANE(11)
 #endif
 #ifdef HAS_12
 KERNELS(12)
@@ -5213,33 +5218,43 @@ WIDE_SINGLE_PLANE(12)
 #endif
 #ifdef HAS_13
 KERNELS(13)
+WIDE_SINGLE_PLANE(13)
 #endif
 #ifdef HAS_14
 KERNELS(14)
+WIDE_SINGLE_PLANE(14)
 #endif
 #ifdef HAS_16
 KERNELS(16)
 #endif
 #ifdef HAS_17
 KERNELS(17)
+WIDE_SINGLE_PLANE(17)
 #endif
 #ifdef HAS_18
 KERNELS(18)
+WIDE_SINGLE_PLANE(18)
 #endif
 #ifdef HAS_19
 KERNELS(19)
 #endif
 #ifdef HAS_20
 KERNELS(20)
+WIDE_SINGLE_PLANE(20)
 #endif
 #ifdef HAS_21
 KERNELS(21)
+// For IQ3_S the single-matrix kernel needs three resident blocks.
+// With two, reading the weights twice was still faster at 16 rows.
+WIDE_SINGLE_BOUNDS(21, 256, 3)
 #endif
 #ifdef HAS_22
 KERNELS(22)
+WIDE_SINGLE_PLANE(22)
 #endif
 #ifdef HAS_23
 KERNELS(23)
+WIDE_SINGLE_PLANE(23)
 #endif
 #ifdef HAS_29
 KERNELS(29)

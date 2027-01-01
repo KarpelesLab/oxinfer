@@ -768,6 +768,11 @@ pub trait Backend: Send + Sync {
     fn wide_glimmer_rows(&self, _kind: crate::ggml::GgmlType) -> bool {
         false
     }
+    /// Whether a dense GGUF projection in an exact Qwen plan can read
+    /// its weights once across up to sixteen independent rows.
+    fn wide_ggml_rows(&self, _kind: crate::ggml::GgmlType) -> bool {
+        false
+    }
     /// Use wider plans for independent rows of exact Qwen4 decoding
     /// and split Qwen4 logits across the host pool from four rows on.
     /// Also take up to 16 rows of resident Qwen3.5 MoE with Gated DeltaNet

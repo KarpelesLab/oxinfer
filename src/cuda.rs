@@ -1673,7 +1673,7 @@ struct GgKernels {
     pub(crate) mvqt: *mut c_void,
     pub(crate) mvqpt: *mut c_void,
     pub(crate) mvq3t: *mut c_void,
-    /// The same sweeps for 9 to 16 single-plane NVFP4 or Q4_K rows on GB10.
+    /// The same sweeps for 9 to 16 single-plane rows on GB10.
     pub(crate) mvqt16: *mut c_void,
     pub(crate) mvqpt16: *mut c_void,
     pub(crate) mvq3t16: *mut c_void,
@@ -3139,8 +3139,10 @@ impl CudaBackend {
                     ],
                 );
                 let get = |name: String| self.module_kernel(module, &name);
+                let sweeps =
+                    q8 && crate::ggml::GgmlType::from_id(id).is_some_and(|kind| self.wide_ggml_rows(kind) || self.wide_glimmer_rows(kind));
                 let wide = |kernel: &str| {
-                    if q8 && crate::ggml::GgmlType::from_id(id).is_some_and(|kind| self.wide_glimmer_rows(kind)) {
+                    if sweeps {
                         get(format!("{kernel}_{id}")).unwrap_or(std::ptr::null_mut())
                     } else {
                         std::ptr::null_mut()
@@ -6874,6 +6876,20 @@ impl Backend for CudaBackend {
             && decode::effective_planes(1) == 1
             && decode::mvqt_on()
             && ((mvq_nvfp4(kind) && mvqt_rows(kind as u32) == 4) || (kind == crate::ggml::GgmlType::Q4_K && mvqt_rows(kind as u32) == 1))
+    }
+
+    fn wide_ggml_rows(&self, kind: crate::ggml::GgmlType) -> bool {
+        use crate::ggml::GgmlType::*;
+        self.wide_qwen4_rows()
+            && decode::effective_planes(1) == 1
+            && decode::mvqt_on()
+            && mvqt_rows(kind as u32) == 1
+            && match kind {
+                Q4_K | Q6_K | Q8_0 => true,
+                Q5_K | IQ4_XS => mvq_more() && mvqt_more(),
+                Q4_0 | Q3_K | IQ2_XS | IQ3_XXS | IQ4_NL | IQ3_S | IQ2_S => mvq_rest(kind),
+                _ => false,
+            }
     }
 
     fn wide_qwen4_rows(&self) -> bool {

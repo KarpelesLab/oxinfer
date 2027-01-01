@@ -458,21 +458,23 @@ fn gb10_router_tiles_match_single_steps() {
     }
 }
 
-/// The 9–16 row NVFP4 and Q4_K sweeps must give each session its own
+/// The 9–16 row sweeps must give each session its own
 /// single-row result. Check output padding, tails and fused gates too.
 #[test]
 fn gb10_wide_sweeps_match_rows() {
-    use crate::ggml::GgmlType;
-    check_glimmer_sweeps(GgmlType::NVFP4, 1088);
-    check_glimmer_sweeps(GgmlType::Q4_K, 1280);
+    use crate::ggml::GgmlType::*;
+    let Some(be) = super::tests::backend() else { return };
+    check_wide_sweeps(&be, NVFP4, 1088);
+    for kind in [Q4_0, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ2_XS, IQ3_XXS, IQ4_NL, IQ3_S, IQ2_S, IQ4_XS] {
+        check_wide_sweeps(&be, kind, 1280);
+    }
 }
 
 #[cfg(test)]
-fn check_glimmer_sweeps(kind: crate::ggml::GgmlType, short: u32) {
+fn check_wide_sweeps(be: &CudaBackend, kind: crate::ggml::GgmlType, short: u32) {
     use crate::ggml::{GgmlType, GgufMatrix, random_blocks};
     use crate::gpu::Backend;
-    let Some(be) = super::tests::backend() else { return };
-    if !be.wide_glimmer_rows(kind) {
+    if !(be.wide_glimmer_rows(kind) || be.wide_ggml_rows(kind)) {
         return;
     }
     assert!(be.bind());
@@ -531,7 +533,7 @@ fn check_glimmer_sweeps(kind: crate::ggml::GgmlType, short: u32) {
                     };
                     assert!(
                         run(false).iter().zip(run(true)).all(|(a, b)| a.to_bits() == b.to_bits()),
-                        "width {n}, rows {t}, mode {mode}, op {which}"
+                        "{kind}, width {n}, rows {t}, mode {mode}, op {which}"
                     );
                 }
             }
