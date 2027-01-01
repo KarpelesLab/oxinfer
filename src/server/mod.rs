@@ -1961,7 +1961,7 @@ impl Api {
             self.peers.plan(self, req, &path, user)?.map(Arc::new)
         };
         if plan.as_ref().is_none_or(|p| p.order.first() == Some(&0) && !p.auto) {
-            self.admit(req, user)?;
+            self.admit(req, &path, user)?;
         }
         let post = req.method.eq_ignore_ascii_case("POST");
         let kind = activity::kind_of(&path).filter(|_| post);
@@ -2125,7 +2125,7 @@ impl Api {
             };
             if at == 0 {
                 if plan.auto || n > 0 {
-                    match self.admit(req, plan.user) {
+                    match self.admit(req, path, plan.user) {
                         Err(e) if more && pass(e.status) => {
                             last = Some(e);
                             continue;
@@ -2505,7 +2505,7 @@ impl Api {
     /// Lists the model the request names when it is not listed and may be
     /// ([`ServerOptions::auto_models`], [`registry::Registry::admit`]). For a user key
     /// (`user`), only a model whose files are on this disk: nothing is planned or fetched.
-    fn admit(&self, req: &ApiRequest, user: bool) -> ApiResult<()> {
+    fn admit(&self, req: &ApiRequest, path: &str, user: bool) -> ApiResult<()> {
         if !self.may_admit(req) {
             return Ok(());
         }
@@ -2516,7 +2516,15 @@ impl Api {
         } else {
             &id
         };
-        if user && !(self.models.lookup(id).is_some() || ModelSpec::new(id).is_ok_and(|s| self.models.downloaded(&s))) {
+        if self.models.lookup(id).is_some() {
+            return Ok(());
+        }
+        // A bare repository cannot supply an operator's adapter registration. Reject the
+        // request before contacting a hub, including on a server with no peers.
+        if req.method.eq_ignore_ascii_case("POST") && !media::requested_loras(req, path)?.is_empty() {
+            return Err(ApiError::bad("LoRAs require a listed model with registered lora_ids.").param("loras"));
+        }
+        if user && !ModelSpec::new(id).is_ok_and(|s| self.models.downloaded(&s)) {
             return Ok(());
         }
         self.models.admit(id)

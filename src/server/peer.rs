@@ -4259,6 +4259,27 @@ mod tests {
     }
 
     #[test]
+    fn lora_requests_never_auto_admit_a_bare_checkpoint() {
+        let cache = crate::testdir::TestDir::new("unlisted-lora");
+        crate::sd::tiny::write_pipeline(&cache.join("org--tiny")).unwrap();
+        let opts = crate::server::ServerOptions::from_pairs(&format!(
+            "web=0;update_check=0;keys_dir=none;learn_dir=none;log=0;auto_models=1;cache_dir={}",
+            cache.path().display()
+        ))
+        .unwrap();
+        let api = Api::new(opts).unwrap();
+        let body = json!({"model":"org/tiny","prompt":"lake","size":"64x64","steps":1,"loras":[{"id":"ink"}]});
+        for path in ["/v1/images/generations", "/images/edits/"] {
+            let req = ApiRequest::new("POST", path, Some("application/json"), body.to_string().into_bytes());
+            assert!(api.may_admit(&req));
+            let response = api.handle(&req).collect();
+            assert_eq!(response.status, 400);
+            assert_eq!(serde_json::from_slice::<Value>(&response.body).unwrap()["error"]["param"], "loras");
+            assert!(api.models.lookup("org/tiny").is_none());
+        }
+    }
+
+    #[test]
     fn only_peers_advertising_the_whole_lora_selection_can_take_an_image_request() {
         let api =
             Api::new(crate::server::ServerOptions::from_pairs("web=0;update_check=0;keys_dir=none;learn_dir=none;log=0").unwrap()).unwrap();
