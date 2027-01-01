@@ -51,6 +51,49 @@ for (const loraCache of [0, 1]) {
   }
 }
 
+// Named settings must compose with a blend, remain local to one image and
+// preserve the original Euler / ancestral boolean and progress callback.
+{
+  const g = await create();
+  g.sdLoad('/model', fixed, { adapters });
+  const options = { ...params, steps: 2, prompt: 'cat++ green pine trees', guidance: 2, negative: 'snow--', loras: extra };
+  const run = (settings, progress) => g.sdGenerate({ ...options, ...settings }, progress);
+  const euler = await run({ ancestral: false });
+  const ancestral = await run({ ancestral: true });
+  assert.notDeepEqual(euler, ancestral);
+  assert.deepEqual(await run({ sampler: 'euler' }), euler);
+  assert.deepEqual(await run({ ancestral: false, sampler: 'euler_a' }), ancestral);
+  const steps = [];
+  const trailing = await run({ sampler: 'euler_trailing' }, (i, n) => steps.push([i, n]));
+  assert.deepEqual(steps, [[1, 2], [2, 2]]);
+  assert.notDeepEqual(trailing, euler);
+  assert.notDeepEqual(await run({ sampler: 'euler_a_trailing' }), trailing);
+  const weighted = await run({ promptSyntax: 'compel' });
+  assert.notDeepEqual(weighted, ancestral);
+  assert.notDeepEqual(await run({ promptSyntax: 'compel-truncate' }), weighted);
+  await assert.rejects(run({ imageGuidance: 0 }), /InstructPix2Pix/);
+  assert.deepEqual(await run({}), ancestral);
+
+  // Reuse the pipeline files with an eight-channel UNet for instruction edits.
+  g.putFile('/model/unet/config.json', await readFile(join(root, 'instruct/config.json')));
+  const weights = 'diffusion_pytorch_model.safetensors';
+  g.putHostFile('/model/unet/' + weights, await readFile(join(root, 'instruct', weights)));
+  g.sdLoad('/model');
+  assert.equal(g.sdDefaults().edit, 'instruct');
+  const edit = (settings) => g.sdGenerate({ ...params, guidance: 2, ...settings });
+  await assert.rejects(edit({ imageGuidance: 2 }), /InstructPix2Pix/);
+  g.sdSetInput(input, input);
+  await assert.rejects(edit({ imageGuidance: 2 }), /no mask/);
+  g.sdSetInput(input, null, { imageGuidance: 1.75 });
+  const previous = await edit({});
+  const off = await edit({ imageGuidance: 0 });
+  assert.notDeepEqual(off, previous);
+  assert.deepEqual(await edit({ imageGuidance: 0.75 }), off);
+  assert.deepEqual(await edit({ guidance: 1 }), off);
+  assert.notDeepEqual(await edit({ imageGuidance: 2 }), previous);
+  assert.deepEqual(await edit({}), previous);
+}
+
 // A fake GPU exercises JSPI, the real handle table and Rust's fallback math. Check
 // that evictions destroy only the selected convolution, never shared base layers.
 if (hasJspi) {

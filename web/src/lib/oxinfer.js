@@ -735,6 +735,8 @@ export class Oxinfer {
     g.sdGenerateRaw = jspi ? WebAssembly.promising(g.ex.web_sd_generate) : async (...a) => g.ex.web_sd_generate(...a);
     const generate = g.ex.web_sd_generate_with_loras;
     if (generate) g.sdGenerateWithLorasRaw = jspi ? WebAssembly.promising(generate) : async (...a) => generate(...a);
+    const request = g.ex.web_sd_generate_request;
+    if (request) g.sdGenerateRequestRaw = jspi ? WebAssembly.promising(request) : async (...a) => request(...a);
     g.toolResultsRaw = jspi ? WebAssembly.promising(g.ex.web_tool_results) : async (...a) => g.ex.web_tool_results(...a);
     return g;
   }
@@ -922,18 +924,36 @@ export class Oxinfer {
   }
 
   /// Generates an image with optional `loras` ([{ id, scale }]) for this call only.
+  /// A named sampler overrides `ancestral`. Prompt syntax applies to both prompts.
+  /// For InstructPix2Pix, imageGuidance overrides sdSetInput's value for this image.
   /// Resolves to { width, height, rgb: Uint8Array }.
-  async sdGenerate({ prompt, negative = '', steps = 1, guidance = 0, seed = 0, width = 512, height = 512, ancestral = true, loras = [] }, onProgress) {
+  async sdGenerate({
+    prompt, negative = '', steps = 1, guidance = 0, seed = 0, width = 512, height = 512, ancestral = true, loras = [],
+    sampler, promptSyntax = 'plain', imageGuidance,
+  }, onProgress) {
     if (!Array.isArray(loras)) throw new Error('loras must be an array');
-    if (loras.length && !this.sdGenerateWithLorasRaw) throw new Error('This wasm module does not support selectable LoRAs');
-    const selected = loras.length ? JSON.stringify(loras) : '';
-    const [pp, pn] = this.strArg(prompt);
-    const [np, nn] = negative ? this.strArg(negative) : [0, 0];
+    if (imageGuidance != null && (!Number.isFinite(imageGuidance) || imageGuidance < 0)) {
+      throw new Error('Image guidance must be finite and nonnegative');
+    }
+    const name = sampler ?? (ancestral ? 'euler_a' : 'euler');
+    const extended = promptSyntax !== 'plain' || imageGuidance != null || !['euler', 'euler_a', 'euler_ancestral'].includes(name);
+    if (extended && !this.sdGenerateRequestRaw) throw new Error('This wasm module does not support extended SD options');
+    if (!extended && loras.length && !this.sdGenerateWithLorasRaw) throw new Error('This wasm module does not support selectable LoRAs');
+    const request = extended ? JSON.stringify({
+      prompt, negative, steps, guidance, seed, width, height, sampler: name, prompt_syntax: promptSyntax, image_guidance: imageGuidance, loras,
+    }) : null;
+    const selected = !extended && loras.length ? JSON.stringify(loras) : '';
+    const [pp, pn] = this.strArg(request ?? prompt);
+    const [np, nn] = !extended && negative ? this.strArg(negative) : [0, 0];
     const [lp, ln] = selected ? this.strArg(selected) : [0, 0];
     this.onProgress = onProgress;
     try {
-      const args = [pp, pn, np, nn, steps, guidance, seed, width, height, ancestral ? 1 : 0];
-      const rc = ln ? await this.sdGenerateWithLorasRaw(...args, lp, ln) : await this.sdGenerateRaw(...args);
+      let rc;
+      if (extended) rc = await this.sdGenerateRequestRaw(pp, pn);
+      else {
+        const args = [pp, pn, np, nn, steps, guidance, seed, width, height, name === 'euler' ? 0 : 1];
+        rc = ln ? await this.sdGenerateWithLorasRaw(...args, lp, ln) : await this.sdGenerateRaw(...args);
+      }
       if (rc < 0) throw new Error(this.lastError());
     } finally {
       this.onProgress = null;

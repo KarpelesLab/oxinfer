@@ -786,38 +786,106 @@ pub unsafe extern "C" fn web_sd_generate_with_loras(
             Err(e) => return set_error(&e.into()),
         }
     };
-    if let Err(e) = named::validate(&selected) {
-        return set_error(&e);
-    }
     let prompt = unsafe { str_arg(prompt, prompt_len) }.to_string();
     let negative = if negative.is_null() {
         String::new()
     } else {
         unsafe { str_arg(negative, negative_len) }.to_string()
     };
+    sd_generate(SdRequest {
+        prompt,
+        negative,
+        steps,
+        guidance,
+        seed,
+        width,
+        height,
+        sampler: if sampler == 0 { "euler" } else { "euler_a" }.into(),
+        prompt_syntax: String::new(),
+        image_guidance: None,
+        loras: selected,
+    })
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SdRequest {
+    prompt: String,
+    #[serde(default)]
+    negative: String,
+    steps: u32,
+    guidance: f32,
+    seed: f64,
+    width: u32,
+    height: u32,
+    sampler: String,
+    #[serde(default)]
+    prompt_syntax: String,
+    image_guidance: Option<f32>,
+    #[serde(default)]
+    loras: Vec<named::Selection>,
+}
+
+/// As `web_sd_generate`, with one JSON object for the parameters. `sampler` and
+/// `prompt_syntax` use the CLI names. An explicit `image_guidance` (including 0)
+/// overrides the InstructPix2Pix input's default for just this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_sd_generate_request(json: *const u8, len: usize) -> i32 {
+    match serde_json::from_str(unsafe { str_arg(json, len) }) {
+        Ok(request) => sd_generate(request),
+        Err(e) => set_error(&e.into()),
+    }
+}
+
+fn sd_generate(r: SdRequest) -> i32 {
+    use crate::sd::{EditKind, compel::PromptSyntax, sched::Sampler};
+    if let Err(e) = named::validate(&r.loras) {
+        return set_error(&e);
+    }
+    let Some(sampler) = Sampler::parse(&r.sampler) else {
+        return set_error(&anyhow!("unknown sampler {:?} ({})", r.sampler, Sampler::NAMES));
+    };
+    let Some(prompt_syntax) = PromptSyntax::parse(&r.prompt_syntax) else {
+        return set_error(&anyhow!("unknown prompt_syntax {:?} ({})", r.prompt_syntax, PromptSyntax::NAMES));
+    };
+    if r.image_guidance.is_some_and(|v| !v.is_finite() || v < 0.) {
+        return set_error(&anyhow!("image_guidance must be finite and nonnegative"));
+    }
     SD.with(|s| {
         let mut s = s.borrow_mut();
         let Some(st) = s.as_mut() else {
             return set_error(&anyhow!("no image model loaded"));
         };
         let params = crate::sd::Params {
-            prompt,
-            negative,
-            steps: steps.max(1) as usize,
-            guidance,
-            seed: seed as u64,
-            width: width as usize,
-            height: height as usize,
-            sampler: if sampler == 0 {
-                crate::sd::sched::Sampler::Euler
-            } else {
-                crate::sd::sched::Sampler::EulerAncestral
-            },
-            prompt_syntax: Default::default(),
+            prompt: r.prompt,
+            negative: r.negative,
+            steps: r.steps.max(1) as usize,
+            guidance: r.guidance,
+            seed: r.seed as u64,
+            width: r.width as usize,
+            height: r.height as usize,
+            sampler,
+            prompt_syntax,
         };
+        if r.image_guidance.is_some()
+            && !st
+                .edit
+                .as_ref()
+                .is_some_and(|e| matches!(st.pipe.base().edit_kind(e.mask.is_some()), Ok(EditKind::Instruct)))
+        {
+            return set_error(&anyhow!(
+                "image_guidance requires an InstructPix2Pix edit with an image and no mask"
+            ));
+        }
         let mut progress = |i: usize, n: usize| unsafe { host_progress(i as u32, n as u32) };
-        let out = st.pipe.with_selection(&selected, |pipe| match &st.edit {
-            Some(e) => pipe.generate_from(&params, e, &mut progress),
+        let out = st.pipe.with_selection(&r.loras, |pipe| match &mut st.edit {
+            Some(e) => {
+                let previous = e.image_guidance;
+                e.image_guidance = r.image_guidance.or(previous);
+                let image = pipe.generate_from(&params, e, &mut progress);
+                e.image_guidance = previous;
+                image
+            }
             None => pipe.generate(&params, &mut progress),
         });
         match out.and_then(std::convert::identity) {

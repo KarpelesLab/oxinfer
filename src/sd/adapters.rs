@@ -307,6 +307,7 @@ mod tests {
     fn wasm_switchable_loras() -> Result<()> {
         let dir = crate::testdir::TestDir::new("sd-wasm-loras");
         tiny::write_pipeline(&dir.join("model"))?;
+        tiny::write_unet_with(&dir.join("instruct"), tiny::CROSS, None, 8)?;
         tiny::write_lora(&dir.join("ink.safetensors"))?;
         // Big enough to take the WebGPU path on the tiny UNet at 320 x 320.
         let mut t = crate::flux::tiny::Tensors::new(67);
