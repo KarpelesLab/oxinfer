@@ -600,3 +600,39 @@ fn activation_layout_handles_skips_and_growing_tensors() {
     g.ops.swap(0, 1);
     assert!(tensor_layout(&g, 1).is_none());
 }
+
+/// Exercise both matrix tails, padded row strides, residual writes, and small
+/// bf16 weights whose low halves in the three-product GEMM are nonzero.
+#[test]
+fn dense_bf16_matches_general_split_gemm() {
+    let Some(be) = cuda() else { return };
+    let mut sess = CudaUnet::new(be).unwrap();
+    let mut seed = 87;
+    for (rows, ni, no, scale) in [(1, 32, 13, 0.1), (77, 96, 81, 0.00001), (128, 320, 192, 0.02)] {
+        let w = W::new(be, no, ni, scale, &mut seed);
+        let (xs, ys) = (ni + 32, no + 12);
+        let x: Vec<f32> = (0..rows * xs).map(|_| rnd(&mut seed) * 3.0).collect();
+        let initial: Vec<f32> = (0..rows * ys).map(|_| rnd(&mut seed)).collect();
+        assert!(sess.ensure(S::Xc as usize, x.len() * 4));
+        assert!(sess.ensure(S::Yg as usize, initial.len() * 4));
+        let (xb, yb) = (sess.sc(S::Xc), sess.sc(S::Yg));
+        assert!(be.htod(xb, &x));
+        for add in [false, true] {
+            let mut expected = Vec::new();
+            for dense in [false, true] {
+                sess.dense_bf16 = dense;
+                let l = sess.wl(&w.lin()).unwrap();
+                assert_eq!(l.k.is_none(), dense);
+                assert!(be.htod(yb, &initial));
+                assert!(sess.gemm(&l, xb, xs, rows, yb, ys, add));
+                let mut y = vec![0.0; initial.len()];
+                assert!(be.dtoh(&mut y, yb));
+                if dense {
+                    assert!(y == expected, "{rows}x{ni}x{no} add={add}");
+                } else {
+                    expected = y;
+                }
+            }
+        }
+    }
+}

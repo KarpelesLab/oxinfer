@@ -5,9 +5,11 @@
 //! go up and the prediction comes down. Before, each convolution, linear layer and attention went
 //! to the device on its own, a round trip through host memory.
 //!
-//! The products are the split GEMM of `inkling_cuda.cu` (`gemmi_K`: the bf16 weights as stored,
-//! the float32 input rows as pairs of halves `hi + lo 2^-11`, float32 accumulation, as in the
-//! FLUX.1 plan); a convolution is that GEMM over rows of its taps
+//! Aligned bf16 matrices use `u_bf16`, a specialization of the split GEMM of
+//! `inkling_cuda.cu` (`gemmi_K`). Weights and float32 activations are split into
+//! halves `hi + lo 2^-11` and the three leading products accumulated in float32.
+//! Other layouts and `OXINFER_CUDA_SD_BF16=0` use the general kernel.
+//! A convolution is that GEMM over rows of its taps
 //! (`u_im2col`, which folds the group norm, the SiLU and the 2x nearest upsampling in front of it
 //! into the rows it writes). The attention is FLUX.1's flash kernel over pairs of halves, heads
 //! padded with zeros to 64, 80, 96 or 128 channels; its queries and keys as pairs of halves, its
@@ -107,6 +109,7 @@ fn note(why: &str) {
 
 #[derive(Clone, Copy)]
 pub(in crate::cuda) struct Funcs {
+    bf16: F,
     gn_stats: F,
     im2col: F,
     epi: F,
@@ -181,7 +184,8 @@ struct ColP {
 /// A layer as the GEMM takes it.
 #[derive(Clone, Copy)]
 struct WL {
-    k: GgKernels,
+    /// None for dense bf16, which needs only `w.q` and the UNet module.
+    k: Option<GgKernels>,
     w: Wg,
     n_out: usize,
     n_in: usize,
@@ -286,6 +290,7 @@ fn tensor_layout(g: &Graph, batch: usize) -> Option<(usize, Vec<u64>)> {
 pub(in crate::cuda) struct CudaUnet {
     be: &'static CudaBackend,
     f: Funcs,
+    dense_bf16: bool,
     scratch: [(u64, usize); S::N as usize],
     /// Heads of 65 to 80 padded to 96, not 80 (the tests' comparison).
     no80: bool,
@@ -317,6 +322,7 @@ impl CudaUnet {
         Some(Self {
             be,
             f,
+            dense_bf16: std::env::var("OXINFER_CUDA_SD_BF16").map_or(true, |v| v != "0"),
             scratch: [(0, 0); S::N as usize],
             no80: false,
         })
@@ -347,6 +353,7 @@ impl CudaUnet {
                 .unwrap_or(std::ptr::null_mut())
         };
         Some(Funcs {
+            bf16: get("u_bf16")?,
             gn_stats: get("u_gn_stats")?,
             im2col: get("u_im2col")?,
             epi: get("u_epi")?,
@@ -396,9 +403,27 @@ impl CudaUnet {
         if !l.n_in.is_multiple_of(32) || l.bias.is_some_and(|b| b.len() != l.n_out) {
             return None;
         }
+        // Skip loading the general BF16 module for dense SD layers. The
+        // specialized kernel reads the same bytes in aligned uint4 loads.
+        if self.dense_bf16
+            && let crate::gpu::WeightRef::Bf16(v) = l.w
+            && v.len() == l.n_out * l.n_in
+            && let Some(dev) = l.dev.downcast_ref::<crate::cuda::CudaWeightBox>()
+            && dev.0.data.is_multiple_of(16)
+        {
+            return Some(WL {
+                k: None,
+                w: Wg {
+                    q: dev.0.data,
+                    ..Wg::default()
+                },
+                n_out: l.n_out,
+                n_in: l.n_in,
+            });
+        }
         let (k, w) = weight_kernels(self.be, &l.w, l.dev, l.n_out, l.n_in)?;
         Some(WL {
-            k,
+            k: Some(k),
             w,
             n_out: l.n_out,
             n_in: l.n_in,
@@ -419,7 +444,15 @@ impl CudaUnet {
             mode: add as u32,
             ..GemmP::default()
         };
-        self.be.gemm_gg_p(l.k, l.w, p)
+        match l.k {
+            Some(k) => self.be.gemm_gg_p(k, l.w, p),
+            None => self.be.launch(
+                self.f.bf16,
+                (p.n_out.div_ceil(64), p.rows.div_ceil(64)),
+                128,
+                &mut args![p.x, l.w.q, p.y, p.n_in, p.n_out, p.rows, p.xs, p.ys, p.mode],
+            ),
+        }
     }
 
     fn run(&mut self, g: &Graph, items: &[Item], out: &mut [Vec<f32>]) -> Result<(), String> {

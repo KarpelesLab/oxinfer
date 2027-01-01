@@ -1,7 +1,7 @@
 // Stable Diffusion UNet passes on CUDA (`cuda_unet.rs`), compiled by NVRTC after
 // `minimax_h3/cuda.cu` (helpers, flash attention) and `cuda_flux.cu` with `FLASH_BIAS` defined.
 // Activations are f32 rows `[image][pixel][channel]` on the device; the products are the split
-// GEMM `gemmi_K` of `inkling_cuda.cu` (f32 input rows as pairs of halves, the weights as stored)
+// GEMM `u_bf16` below or `gemmi_K` of `inkling_cuda.cu` (inputs as pairs of halves)
 // and the flash attention over pairs of halves. The kernels here write the GEMMs' input rows
 // (with the group or layer norm, SiLU, 2x upsampling and the convolution's taps folded in), the
 // attention's planes, and finish outputs (biases, residuals).
@@ -242,4 +242,86 @@ extern "C" __global__ void __launch_bounds__(256) u_unpad(const float* a, u32 he
     u32 r = blockIdx.y, j = blockIdx.x * 256 + threadIdx.x;
     if (j >= heads * dh) return;
     out[(u64)r * heads * dh + j] = a[(u64)r * heads * hd + (j / dh) * hd + j % dh];
+}
+
+// Dense bf16 with the same three tensor-core products per step as
+// inkling_cuda.cu's gemm_body<K_BF16, true>. The rows here are contiguous:
+// no routing, per-expert scales or gate/up epilogue. Load the four planes
+// with ldmatrix, and keep the high and low sums separate across K steps.
+// A block handles 64 rows x 64 outputs, each warp 32 x 32. ni is a multiple of 32.
+extern "C" __global__ void __launch_bounds__(128, 3) u_bf16(
+    const float* x, const u32* w, float* y, u32 ni, u32 no, u32 rows, u32 xs, u32 ys, u32 add) {
+    __shared__ __align__(16) u32 ah[64 * GLD], al[64 * GLD], bh[64 * GLD], bl[64 * GLD];
+    const u32 t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const u32 m = blockIdx.y * 64, n = blockIdx.x * 64;
+    const u32 lr = t / 2, half = t % 2, at = lr * GLD + half * 8;
+    const u32 wm = (warp >> 1) * 32, wn = (warp & 1) * 32;
+    const u32 la = (wm + (lane & 15)) * GLD + 4 * (lane >> 4);
+    const u32 lb = (wn + (lane & 7) + 8 * (lane >> 4)) * GLD + 4 * ((lane >> 3) & 1);
+    float sum[2][4][4] = {}, error[2][4][4] = {};
+    for (u32 k = 0; k < ni; k += 32) {
+        const float4* xp = (const float4*)(x + (u64)(m + lr) * xs + k + half * 16);
+        const uint4* wp = (const uint4*)(w + ((u64)(n + lr) * ni + k) / 2 + half * 8);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float4 v = m + lr < rows ? xp[j] : make_float4(0.f, 0.f, 0.f, 0.f);
+            split_h2(v.x, v.y, ah[at + 2 * j], al[at + 2 * j]);
+            split_h2(v.z, v.w, ah[at + 2 * j + 1], al[at + 2 * j + 1]);
+        }
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            uint4 v = n + lr < no ? wp[j] : make_uint4(0, 0, 0, 0);
+            u32 bits[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                u32 pos = at + 4 * j + i;
+                split_h2(__uint_as_float(bits[i] << 16), __uint_as_float(bits[i] & 0xffff0000u), bh[pos], bl[pos]);
+            }
+        }
+        __syncthreads();
+        float hi[2][4][4] = {}, lo[2][4][4] = {};
+#pragma unroll
+        for (int kk = 0; kk < 2; kk++) {
+            u32 ax[2][4], axl[2][4], bw[2][4], bwl[2][4];
+#pragma unroll
+            for (int j = 0; j < 2; j++) {
+                ldmatrix4(ax[j], ah + la + 16 * j * GLD + 8 * kk);
+                ldmatrix4(axl[j], al + la + 16 * j * GLD + 8 * kk);
+                ldmatrix4(bw[j], bh + lb + 16 * j * GLD + 8 * kk);
+                ldmatrix4(bwl[j], bl + lb + 16 * j * GLD + 8 * kk);
+            }
+#pragma unroll
+            for (int r = 0; r < 2; ++r)
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    mma16816(hi[r][c], ax[r], bw[c / 2] + 2 * (c % 2));
+                    mma16816(lo[r][c], axl[r], bw[c / 2] + 2 * (c % 2));
+                    mma16816(lo[r][c], ax[r], bwl[c / 2] + 2 * (c % 2));
+                }
+        }
+#pragma unroll
+        for (int r = 0; r < 2; ++r)
+#pragma unroll
+            for (int c = 0; c < 4; ++c)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    sum[r][c][j] += hi[r][c][j];
+                    error[r][c][j] += lo[r][c][j];
+                }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int r = 0; r < 2; ++r)
+#pragma unroll
+        for (int c = 0; c < 4; ++c)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                u32 row = m + wm + 16 * r + (lane >> 2) + 8 * (j / 2);
+                u32 col = n + wn + 8 * c + 2 * (lane & 3) + (j % 2);
+                if (row >= rows || col >= no) continue;
+                float v = sum[r][c][j] + error[r][c][j] * (1.f / 2048.f);
+                float* o = y + (u64)row * ys + col;
+                if (add) v += *o;
+                *o = v;
+            }
 }
