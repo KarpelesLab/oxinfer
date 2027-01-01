@@ -1088,8 +1088,8 @@ components across eight prompt rows. The up projection reuses each
 coefficient across the same number of rows. Both keep the original order
 of sums, including the optional gate and per-adapter strengths. This
 applies to ranks divisible by eight, up to 256. Projections of width
-4,096 and above use tiles from 32 tokens, those of width 1,024 to
-4,095 from 128 tokens. The tiled down projection also requires a whole
+4,096 and above use tiles from 32 tokens. Widths of 1,024 to 4,095
+use them from 128 tokens. The tiled down projection also requires a whole
 number of 1,024-element chunks.
 
 The first table gives prompt tokens/s from `parity_bench` on Qwen3.5-9B BF16
@@ -1131,6 +1131,8 @@ with 12 CPU threads and warm files, down from 742–773 ms. Each worker
 checks and converts the scales while it repacks its share of the codes.
 The expanded weights matched an independent decoding of all 4,991,221,760
 codes and 38,993,920 group scales. Unquantized projections stay in BF16.
+With the adapter and CUDA enabled, warm `Engine::load` time for the
+whole checkpoint fell from 1.89 / 1.86 s to 0.86 / 0.86 s.
 
 ## Shorter strips for Qwen4 routed pairs
 

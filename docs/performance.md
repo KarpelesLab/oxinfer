@@ -80,6 +80,33 @@ jobs, so +-15%):
 | Qwen3-8B Q8_0, CPU (8 KV heads) | 855 | 20.1-20.3 | 19.3-20.3 |
 | | 4291 | 9.0-10.5 | 9.6-12.6 |
 
+## Loading Qwen3.5-9B on a DGX Spark
+
+On Linux, parallel checkpoint reads and Q4/Q8 quantization start with
+zero-filled pages on demand. Each worker writes its share of the buffer,
+which saves a serial pass over the whole allocation. The usual
+`OXINFER_HUGE_PAGES` setting applies. On AArch64 the weight quantizers
+also use NEON for both BF16 and FP32 inputs. They keep the sign of the
+first largest magnitude in each Q4 block and round halfway cases away
+from zero.
+
+These are warm `Engine::load` times in seconds for the 19.3 GB BF16
+safetensors checkpoint on 12 CPU threads with the `ci` profile, in two
+rounds run in opposite orders. The mapped runs read the weights from
+the file cache during conversion. The others also include the initial
+file copy.
+
+| Quantization | File access | Earlier | Parallel page allocation and NEON |
+|---|---|---:|---:|
+| Q4 | Copy | 8.22 / 8.47 | 1.23 / 1.32 |
+| Q8 | Copy | 9.28 / 9.30 | 1.69 / 1.53 |
+| Q4 | `--mmap` | 2.97 / 2.95 | 0.82 / 0.82 |
+| Q8 | `--mmap` | 4.40 / 4.27 | 0.80 / 0.83 |
+
+A separate check against scalar quantization covered the checkpoint's
+342 BF16 matrices with widths divisible by 32. All 9,515,972,608 codes
+and 297,374,144 scales matched bit for bit in each format.
+
 ## Decoding on the GPU
 
 With the Metal backend, single-token decode steps also run on the GPU, the whole forward pass in
