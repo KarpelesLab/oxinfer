@@ -261,6 +261,7 @@ export class WebGpuHost {
     this.device = device;
     this.adapter = adapter;
     this.weights = [];
+    this.freeWeightIds = [];
     this.pipelines = {};
     this.xBuf = null;
     this.yBufs = new Map();   // size -> buffer
@@ -502,16 +503,20 @@ export class WebGpuHost {
   storage(bytes, extra = 0) {
     const size = Math.max(16, Math.ceil(bytes.byteLength / 4) * 4);
     const buf = this.device.createBuffer({ size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | extra });
-    this.device.queue.writeBuffer(buf, 0, bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    return buf;
+    try {
+      this.device.queue.writeBuffer(buf, 0, bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      return buf;
+    } catch (e) {
+      buf.destroy();
+      throw e;
+    }
   }
 
   /// Returns a handle, or -1 if the matrix cannot live on this device.
   upload(kind, data, scales, nOut, nIn) {
     if (data.byteLength > this.maxBinding || (scales && scales.byteLength > this.maxBinding)) return -1;
+    let w, s;
     try {
-      const w = this.storage(data);
-      const s = scales ? this.storage(scales) : this.dummy;
       // Affine q4: the offsets follow the f16 scales; their count gives the group size.
       let gk = 0;
       if (kind === 4) {
@@ -520,12 +525,26 @@ export class WebGpuHost {
         gk = bpr / gpr;
         if (!Number.isInteger(gk) || gk < 1) return -1;
       }
-      this.weights.push({ kind, w, s, nOut, nIn, gk });
+      w = this.storage(data);
+      s = scales ? this.storage(scales) : this.dummy;
+      const id = this.freeWeightIds.pop() ?? this.weights.length;
+      this.weights[id] = { kind, w, s, nOut, nIn, gk };
       this.bytesUploaded += data.byteLength + (scales ? scales.byteLength : 0);
-      return this.weights.length - 1;
-    } catch (e) {
+      return id;
+    } catch {
+      w?.destroy();
+      if (s !== this.dummy) s?.destroy();
       return -1;
     }
+  }
+
+  releaseWeight(id) {
+    const wt = this.weights[id];
+    if (!wt) return;
+    wt.w.destroy();
+    if (wt.s !== this.dummy) wt.s.destroy();
+    this.weights[id] = null;
+    this.freeWeightIds.push(id);
   }
 
   paramsFor(nOut, nIn, tPad, gk = 0) {
@@ -638,6 +657,9 @@ export class Oxinfer {
       gpu_available: () => (g.gpu ? 1 : 0),
       gpu_upload: (kind, dp, dn, sp, sn, nOut, nIn) => {
         if (!g.gpu) return -1;
+        // An LRU eviction may have just freed a large blend. Recover its
+        // memory before allocating the first weight of its replacement.
+        g.releaseWeights();
         return g.gpu.upload(kind, g.u8(dp, dn), sn ? g.u8(sp, sn) : null, nOut, nIn);
       },
       host_progress: (step, total) => g.onProgress?.(step, total),
@@ -711,6 +733,8 @@ export class Oxinfer {
     g.chatTurnRaw = jspi ? WebAssembly.promising(g.ex.web_chat_turn) : async (...a) => g.ex.web_chat_turn(...a);
     g.nextRaw = jspi ? WebAssembly.promising(g.ex.web_next) : async () => g.ex.web_next();
     g.sdGenerateRaw = jspi ? WebAssembly.promising(g.ex.web_sd_generate) : async (...a) => g.ex.web_sd_generate(...a);
+    const generate = g.ex.web_sd_generate_with_loras;
+    if (generate) g.sdGenerateWithLorasRaw = jspi ? WebAssembly.promising(generate) : async (...a) => generate(...a);
     g.toolResultsRaw = jspi ? WebAssembly.promising(g.ex.web_tool_results) : async (...a) => g.ex.web_tool_results(...a);
     return g;
   }
@@ -819,16 +843,38 @@ export class Oxinfer {
 
   // ---- image generation ----
 
+  releaseWeights() {
+    if (!this.gpu?.releaseWeight || !this.ex.web_gpu_take_released) return;
+    for (;;) {
+      const id = this.ex.web_gpu_take_released();
+      if (id < 0) return;
+      this.gpu.releaseWeight(id);
+    }
+  }
+
   /// Loads a diffusers Stable Diffusion folder registered under `dir`, merging the LoRA files
-  /// `loras` ([{ path, scale }], paths in the module's filesystem) into its weights.
-  sdLoad(dir, loras = []) {
-    const [dp, dn] = this.strArg(dir);
+  /// `loras` ([{ path, scale }]) permanently. Optional `adapters` ([{ id, path }]) must be
+  /// registered with putHostFile and can be selected per call. Cache no extra blends by default.
+  sdLoad(dir, loras = [], { adapters = [], loraCache = 0 } = {}) {
+    if (!Array.isArray(adapters)) throw new Error('adapters must be an array');
+    if (!Number.isInteger(loraCache) || loraCache < 0 || loraCache > 16) throw new Error('loraCache must be an integer from 0 to 16');
+    if (adapters.length && !this.ex.web_sd_load_with_loras) throw new Error('This wasm module does not support selectable LoRAs');
     const spec = loras.map((l) => `${l.path}:${l.scale ?? 1}`).join('\n');
+    const registrations = adapters.length ? JSON.stringify(adapters) : '';
+    const [dp, dn] = this.strArg(dir);
     const [lp, ln] = spec ? this.strArg(spec) : [0, 0];
-    const rc = this.ex.web_sd_load(dp, dn, this.gpu ? 1 : 0, lp, ln);
-    this.ex.web_free(dp, dn);
-    if (ln) this.ex.web_free(lp, ln);
-    if (rc < 0) throw new Error(this.lastError());
+    const [ap, an] = registrations ? this.strArg(registrations) : [0, 0];
+    try {
+      const rc = an
+        ? this.ex.web_sd_load_with_loras(dp, dn, this.gpu ? 1 : 0, lp, ln, ap, an, loraCache)
+        : this.ex.web_sd_load(dp, dn, this.gpu ? 1 : 0, lp, ln);
+      if (rc < 0) throw new Error(this.lastError());
+    } finally {
+      this.ex.web_free(dp, dn);
+      if (ln) this.ex.web_free(lp, ln);
+      if (an) this.ex.web_free(ap, an);
+      this.releaseWeights();
+    }
   }
 
   /// Recompute every GPU op on the CPU as well (slow) and keep the worst error per kind.
@@ -875,18 +921,26 @@ export class Oxinfer {
     if (rc < 0) throw new Error(this.lastError());
   }
 
-  /// Generates an image; resolves to { width, height, rgb: Uint8Array }.
-  async sdGenerate({ prompt, negative = '', steps = 1, guidance = 0, seed = 0, width = 512, height = 512, ancestral = true }, onProgress) {
+  /// Generates an image with optional `loras` ([{ id, scale }]) for this call only.
+  /// Resolves to { width, height, rgb: Uint8Array }.
+  async sdGenerate({ prompt, negative = '', steps = 1, guidance = 0, seed = 0, width = 512, height = 512, ancestral = true, loras = [] }, onProgress) {
+    if (!Array.isArray(loras)) throw new Error('loras must be an array');
+    if (loras.length && !this.sdGenerateWithLorasRaw) throw new Error('This wasm module does not support selectable LoRAs');
+    const selected = loras.length ? JSON.stringify(loras) : '';
     const [pp, pn] = this.strArg(prompt);
     const [np, nn] = negative ? this.strArg(negative) : [0, 0];
+    const [lp, ln] = selected ? this.strArg(selected) : [0, 0];
     this.onProgress = onProgress;
     try {
-      const rc = await this.sdGenerateRaw(pp, pn, np, nn, steps, guidance, seed, width, height, ancestral ? 1 : 0);
+      const args = [pp, pn, np, nn, steps, guidance, seed, width, height, ancestral ? 1 : 0];
+      const rc = ln ? await this.sdGenerateWithLorasRaw(...args, lp, ln) : await this.sdGenerateRaw(...args);
       if (rc < 0) throw new Error(this.lastError());
     } finally {
       this.onProgress = null;
       this.ex.web_free(pp, pn);
       if (nn) this.ex.web_free(np, nn);
+      if (ln) this.ex.web_free(lp, ln);
+      this.releaseWeights();
     }
     const dims = this.ex.web_alloc(8) >>> 0;
     const ptr = this.ex.web_sd_image(dims, dims + 4) >>> 0;

@@ -2,6 +2,7 @@
 // public/oxinfer.wasm with the real glue, round-trips strings and files through module memory,
 // and confirms a load without model files fails with the module's own error message.
 import { readFile } from 'node:fs/promises';
+import assert from 'node:assert/strict';
 import { Oxinfer } from '../src/lib/oxinfer.js';
 
 const fail = (msg) => {
@@ -30,5 +31,19 @@ if (!/tokenizer\.json|config|not provided/i.test(err)) fail(`unexpected error: $
 
 // Nothing loaded: generation calls must be harmless.
 if ((await g.next()) !== -1) fail('web_next without a model should return -1');
+
+// Check the old SD exports as well as the opt-in per-request adapter exports.
+for (const name of ['web_sd_load', 'web_sd_generate', 'web_sd_load_with_loras', 'web_sd_generate_with_loras', 'web_gpu_take_released']) {
+  assert.equal(typeof g.ex[name], 'function', name);
+}
+assert.throws(() => g.sdLoad('/model'), /diffusers/);
+assert.throws(() => g.sdLoad('/model', [], { loraCache: 0.5 }), /loraCache/);
+const ink = { id: 'ink', path: '/model/ink.safetensors' };
+assert.throws(() => g.sdLoad('/model', [], { adapters: [ink, ink] }), /duplicate/);
+assert.throws(() => g.sdLoad('/model', [], { adapters: [ink] }), /putHostFile/);
+await assert.rejects(g.sdGenerate({ prompt: 'fox' }), /no image model/);
+for (const loras of [[{ id: '../ink' }], [{ id: 'ink', scale: 5 }], [{ id: 'ink' }, { id: 'ink' }]]) {
+  await assert.rejects(g.sdGenerate({ prompt: 'fox', loras }), /LoRA/);
+}
 
 console.log(`smoke: ok (${bytes.length} bytes; load error as expected: ${err.slice(0, 90)})`);

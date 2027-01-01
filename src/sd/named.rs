@@ -76,6 +76,7 @@ pub(crate) enum SdModel {
 }
 
 impl SdModel {
+    #[cfg(any(feature = "capi", all(feature = "server", not(target_arch = "wasm32"))))]
     pub(crate) fn load(
         src: &str,
         opts: &[(&str, &str)],
@@ -110,20 +111,32 @@ impl SdModel {
         }
         let dir = crate::engine::resolve_model(src, cache_dir)?;
         crate::gpu::ensure(device)?;
-        let m = if files.is_empty() {
-            Self::Fixed(Box::new(Pipeline::load_with_loras(&dir, &fixed, &mut |_| {})?))
-        } else {
-            let mut pipe = AdapterPipeline::load(&dir, &fixed, cache, &mut |_| {})?;
+        let mut m = Self::from_files(&dir, &fixed, files, cache, &mut |_| {})?;
+        if let Self::Selectable { pipe, .. } = &mut m {
             pipe.set_cache_weight_limit(limit);
-            Self::Selectable {
-                pipe: Box::new(pipe),
-                files,
-            }
-        };
+        }
         if let Some(on) = gpu_pass {
             m.base().set_gpu_pass(on);
         }
         Ok(m)
+    }
+
+    /// Load from resolved paths after checking the registrations and selecting a device.
+    pub(crate) fn from_files(
+        dir: &Path,
+        fixed: &[LoraSpec],
+        files: Vec<(String, PathBuf)>,
+        cache: usize,
+        report: &mut dyn FnMut(&str),
+    ) -> Result<Self> {
+        Ok(if files.is_empty() {
+            Self::Fixed(Box::new(Pipeline::load_with_loras(dir, fixed, report)?))
+        } else {
+            Self::Selectable {
+                pipe: Box::new(AdapterPipeline::load(dir, fixed, cache, report)?),
+                files,
+            }
+        })
     }
 
     pub(crate) fn base(&self) -> &Pipeline {

@@ -76,6 +76,24 @@ pub struct JobDesc {
 
 struct Handle(i32);
 
+// The host owns the buffers. Return their IDs when the last reference to a weight
+// disappears (including on blend eviction). A pull export keeps older hosts working
+// without a new required import.
+thread_local! {
+    static RELEASED: std::cell::RefCell<Vec<i32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        RELEASED.with(|ids| ids.borrow_mut().push(self.0));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn web_gpu_take_released() -> i32 {
+    RELEASED.with(|ids| ids.borrow_mut().pop().unwrap_or(-1))
+}
+
 pub struct WebGpuBackend {
     calls: AtomicU64,
     flops: AtomicU64,

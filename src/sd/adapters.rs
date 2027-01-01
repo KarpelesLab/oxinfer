@@ -282,6 +282,26 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs Node and web/public/oxinfer.wasm (cd web && npm run wasm)"]
+    fn wasm_switchable_loras() -> Result<()> {
+        let dir = crate::testdir::TestDir::new("sd-wasm-loras");
+        tiny::write_pipeline(&dir.join("model"))?;
+        tiny::write_lora(&dir.join("ink.safetensors"))?;
+        // Big enough to take the WebGPU path on the tiny UNet at 320 x 320.
+        let mut t = crate::flux::tiny::Tensors::new(67);
+        let layer = "unet.up_blocks.0.upsamplers.0.conv";
+        t.add(&format!("{layer}.lora_A.weight"), &[2, 64, 3, 3], 0.1, 0.);
+        t.add(&format!("{layer}.lora_B.weight"), &[64, 2, 1, 1], 0.1, 0.);
+        t.write(&dir.join("wide.safetensors"))?;
+        let status = std::process::Command::new("node")
+            .arg("web/scripts/sd-loras.mjs")
+            .arg(dir.path())
+            .status()?;
+        ensure!(status.success(), "wasm SD adapter test failed: {status}");
+        Ok(())
+    }
+
+    #[test]
     fn fixed_plus_selected_matches_a_single_merge() -> Result<()> {
         crate::gpu::on_cpu(|| {
             let dir = crate::testdir::path("sd-request-loRA-xl");

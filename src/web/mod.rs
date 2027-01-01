@@ -22,6 +22,7 @@ use crate::generate::TextStream;
 use crate::model::{Model, Quant, Session};
 use crate::qwen::{QwenModel, QwenSession};
 use crate::sampler::Sampler;
+use crate::sd::named::{self, SdModel};
 use crate::tokenizer::Tokenizer;
 use crate::{config, fsx, quant::PageVec, safetensors};
 use anyhow::{Result, anyhow, bail};
@@ -562,7 +563,7 @@ unsafe extern "C" {
 }
 
 struct SdState {
-    pipe: crate::sd::Pipeline,
+    pipe: SdModel,
     /// The image (and mask) the next generation edits (`web_sd_set_input`).
     edit: Option<crate::sd::EditInput>,
     image: Vec<u8>,
@@ -581,28 +582,66 @@ thread_local! {
 /// LoRA files to merge, one `PATH[:SCALE]` per line (empty for none).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_sd_load(dir: *const u8, dir_len: usize, gpu: u32, loras: *const u8, loras_len: usize) -> i32 {
+    unsafe { web_sd_load_with_loras(dir, dir_len, gpu, loras, loras_len, std::ptr::null(), 0, 0) }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Registration {
+    id: String,
+    path: String,
+}
+
+/// As `web_sd_load`, also registering selectable adapters. `adapters` is a JSON array of
+/// {id, path} pairs. Unlike the fixed merge, a cache miss reopens each adapter, so the host
+/// must register it with `web_put_host_file`. `cache` counts warm blends (0 releases each).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_sd_load_with_loras(
+    dir: *const u8,
+    dir_len: usize,
+    gpu: u32,
+    loras: *const u8,
+    loras_len: usize,
+    adapters: *const u8,
+    adapters_len: usize,
+    cache: usize,
+) -> i32 {
     install_panic_hook();
     let dir = unsafe { str_arg(dir, dir_len) }.to_string();
     let loras = if loras_len == 0 { "" } else { unsafe { str_arg(loras, loras_len) } };
-    let loras: Result<Vec<_>> = loras
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| crate::sd::lora::LoraSpec::parse(l.trim()))
-        .collect();
-    let loras = match loras {
-        Ok(l) => l,
-        Err(e) => return set_error(&e),
+    let adapters = if adapters_len == 0 {
+        "[]"
+    } else {
+        unsafe { str_arg(adapters, adapters_len) }
     };
-    if gpu != 0 {
-        webgpu::install();
-    }
     let t0 = crate::clock::Instant::now();
-    match crate::sd::Pipeline::load_with_loras(Path::new(&dir), &loras, &mut |line| log(&format!("[lora: {line}]"))) {
+    let load = || -> Result<SdModel> {
+        let fixed = loras
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| crate::sd::lora::LoraSpec::parse(l.trim()))
+            .collect::<Result<Vec<_>>>()?;
+        let files: Vec<Registration> = serde_json::from_str(adapters)?;
+        let keys: Vec<_> = files.iter().map(|f| format!("lora.{}", f.id)).collect();
+        let options = keys.iter().zip(&files).map(|(k, f)| (k.as_str(), f.path.as_str()));
+        named::check_registrations(options.chain([("lora_cache", cache.to_string().as_str())]))?;
+        for f in &files {
+            if fsx::host_file(Path::new(&f.path)).is_none() {
+                bail!("register LoRA {} with putHostFile so it can be read again", f.id)
+            }
+        }
+        if gpu != 0 {
+            webgpu::install();
+        }
+        let files = files.into_iter().map(|f| (f.id, f.path.into())).collect();
+        SdModel::from_files(Path::new(&dir), &fixed, files, cache, &mut |line| log(&format!("[lora: {line}]")))
+    };
+    match load() {
         Ok(pipe) => {
             log(&format!(
                 "[loaded diffusion pipeline in {:.1}s{}; device {}]",
                 t0.elapsed().as_secs_f64(),
-                if pipe.turbo { ", turbo" } else { "" },
+                if pipe.base().turbo { ", turbo" } else { "" },
                 crate::gpu::active().map(|b| b.name().to_string()).unwrap_or_else(|| "cpu".into())
             ));
             SD.with(|s| {
@@ -628,16 +667,17 @@ pub unsafe extern "C" fn web_sd_load(dir: *const u8, dir_len: usize, gpu: u32, l
 pub unsafe extern "C" fn web_sd_defaults(out: *mut f32) -> i32 {
     SD.with(|s| match s.borrow().as_ref() {
         Some(st) => {
-            let kind = match st.pipe.edit_kind(true).or_else(|_| st.pipe.edit_kind(false)) {
+            let pipe = st.pipe.base();
+            let kind = match pipe.edit_kind(true).or_else(|_| pipe.edit_kind(false)) {
                 Ok(crate::sd::EditKind::Inpaint) => 1.0,
                 Ok(crate::sd::EditKind::Instruct) => 2.0,
                 _ => 0.0,
             };
             let v = [
-                st.pipe.default_size() as f32,
-                if st.pipe.turbo { 1.0 } else { 25.0 },
-                if st.pipe.turbo { 0.0 } else { 7.5 },
-                st.pipe.turbo as u8 as f32,
+                pipe.default_size() as f32,
+                if pipe.turbo { 1.0 } else { 25.0 },
+                if pipe.turbo { 0.0 } else { 7.5 },
+                pipe.turbo as u8 as f32,
                 kind,
             ];
             unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), out, 5) };
@@ -703,6 +743,52 @@ pub unsafe extern "C" fn web_sd_generate(
     height: u32,
     sampler: u32,
 ) -> i32 {
+    unsafe {
+        web_sd_generate_with_loras(
+            prompt,
+            prompt_len,
+            negative,
+            negative_len,
+            steps,
+            guidance,
+            seed,
+            width,
+            height,
+            sampler,
+            std::ptr::null(),
+            0,
+        )
+    }
+}
+
+/// As `web_sd_generate` with an ordered JSON array of {id, scale} for this call only.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn web_sd_generate_with_loras(
+    prompt: *const u8,
+    prompt_len: usize,
+    negative: *const u8,
+    negative_len: usize,
+    steps: u32,
+    guidance: f32,
+    seed: f64,
+    width: u32,
+    height: u32,
+    sampler: u32,
+    loras: *const u8,
+    loras_len: usize,
+) -> i32 {
+    let selected: Vec<named::Selection> = if loras_len == 0 {
+        Vec::new()
+    } else {
+        match serde_json::from_str(unsafe { str_arg(loras, loras_len) }) {
+            Ok(list) => list,
+            Err(e) => return set_error(&e.into()),
+        }
+    };
+    if let Err(e) = named::validate(&selected) {
+        return set_error(&e);
+    }
     let prompt = unsafe { str_arg(prompt, prompt_len) }.to_string();
     let negative = if negative.is_null() {
         String::new()
@@ -730,11 +816,11 @@ pub unsafe extern "C" fn web_sd_generate(
             prompt_syntax: Default::default(),
         };
         let mut progress = |i: usize, n: usize| unsafe { host_progress(i as u32, n as u32) };
-        let out = match &st.edit {
-            Some(e) => st.pipe.generate_from(&params, e, &mut progress),
-            None => st.pipe.generate(&params, &mut progress),
-        };
-        match out {
+        let out = st.pipe.with_selection(&selected, |pipe| match &st.edit {
+            Some(e) => pipe.generate_from(&params, e, &mut progress),
+            None => pipe.generate(&params, &mut progress),
+        });
+        match out.and_then(std::convert::identity) {
             Ok((img, tm)) => {
                 log(&format!(
                     "[text {:.2}s | encode {:.2}s | denoise {:.2}s ({} UNet passes) | decode {:.2}s]",
