@@ -1395,17 +1395,50 @@ impl LayerNorm {
     pub fn forward(&self, x: &[f32], rows: usize) -> Vec<f32> {
         let _t = timing::start(timing::LN);
         let c = self.w.len();
-        let mut y = x.to_vec();
-        let (w, b, eps) = (&self.w, &self.b, self.eps);
-        for_chunks(&mut y, c, rows > 1, |_, r| {
-            let mean = r.iter().map(|&v| v as f64).sum::<f64>() / c as f64;
-            let var = r.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / c as f64;
-            let inv = 1.0 / (var + eps as f64).sqrt();
-            for (i, v) in r.iter_mut().enumerate() {
-                *v = ((*v as f64 - mean) * inv) as f32 * w[i] + b[i];
+        let mut y = crate::kernels::zeros(x.len());
+        let block = if rows >= 4 && rows >= 4 * pool::threads() { 4 * c } else { c };
+        for_chunks(&mut y, block, rows > 1, |i, r| {
+            let src = &x[i * block..][..r.len()];
+            if r.len() == 4 * c {
+                self.normalize_rows::<4>(src, r);
+            } else {
+                for (x, y) in src.chunks(c).zip(r.chunks_mut(c)) {
+                    self.normalize_rows::<1>(x, y);
+                }
             }
         });
         y
+    }
+
+    /// Interleave independent rows so the CPU can overlap the f64 sums.
+    /// Keep each row's addition order, including for the last short job.
+    #[inline]
+    fn normalize_rows<const N: usize>(&self, x: &[f32], y: &mut [f32]) {
+        let width = x.len() / N;
+        let c = self.w.len() as f64;
+        let mut mean = [0.; N];
+        let mut var = [0.; N];
+        for i in 0..width {
+            for j in 0..N {
+                mean[j] += x[j * width + i] as f64;
+            }
+        }
+        for m in &mut mean {
+            *m /= c;
+        }
+        for i in 0..width {
+            for j in 0..N {
+                var[j] += (x[j * width + i] as f64 - mean[j]).powi(2);
+            }
+        }
+        for j in 0..N {
+            let inv = 1.0 / (var[j] / c + self.eps as f64).sqrt();
+            let src = &x[j * width..][..width];
+            let dst = &mut y[j * width..][..width];
+            for (((o, &v), &w), &b) in dst.iter_mut().zip(src).zip(&self.w).zip(&self.b) {
+                *o = ((v as f64 - mean[j]) * inv) as f32 * w + b;
+            }
+        }
     }
 }
 
@@ -2196,6 +2229,30 @@ mod tests {
             read_f16(src, &mut out);
             for (&v, &b) in out.iter().zip(src.as_chunks::<2>().0) {
                 assert_eq!(v.to_bits(), half::f16::from_le_bytes(b).to_f32().to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn layer_norm_keeps_row_order_for_groups_and_tails() {
+        let mut rng = Rng::new(487);
+        for (n, c) in [(1, 511), (77, 1024), (1027, 320), (1025, 91)] {
+            let ln = LayerNorm {
+                w: rng.normals(c),
+                b: rng.normals(c),
+                eps: 1e-5,
+            };
+            let mut x = rng.normals(n * c);
+            x[..c].fill(-0.);
+            let y = ln.forward(&x, n);
+            for (r, got) in x.chunks_exact(c).zip(y.chunks_exact(c)) {
+                let mean = r.iter().map(|&v| v as f64).sum::<f64>() / c as f64;
+                let var = r.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / c as f64;
+                let inv = 1.0 / (var + ln.eps as f64).sqrt();
+                for (i, &v) in r.iter().enumerate() {
+                    let expected = ((v as f64 - mean) * inv) as f32 * ln.w[i] + ln.b[i];
+                    assert_eq!(got[i].to_bits(), expected.to_bits());
+                }
             }
         }
     }
