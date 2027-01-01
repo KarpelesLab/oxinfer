@@ -325,9 +325,25 @@ conversion, so generation runs at the base model's speed (`src/sd/lora.rs`). Con
 common layouts are read: kohya / A1111 (`lora_unet_down_blocks_0_..._to_q.lora_down.weight`,
 `.alpha`, `lora_te_text_model_...`) and diffusers / PEFT (`unet.<module>.lora_A.weight`, `.lora.down`,
 `text_encoder.`, with the alpha from the `lora_adapter_metadata` header). For PEFT
-rank-stabilized adapters (`use_rslora`), the divisor is `sqrt(rank)`. Keys that match no weight
-of the model, and LyCORIS kinds other than plain LoRA / LoCon (LoHa, LoKr, DoRA), are skipped and
-reported; a file that matches nothing, or whose shapes belong to another base model, is an error.
+rank-stabilized adapters (`use_rslora`), the divisor is `sqrt(rank)`.
+
+For a raw PEFT export, pass the directory containing `adapter_model.safetensors` and
+`adapter_config.json` so the loader can read the training alpha, alpha patterns and
+rank scaling. The same directory works as a local `lora.ID` registration. A wrapped
+`base_model.model.` file also reads its neighboring configuration when present.
+Use the repository ID to fetch both files together.
+
+**DoRA** adapters can supply a `lora_magnitude_vector` or `dora_scale` for each
+low-rank pair. At strength 1 each updated row takes its learned magnitude. The
+norm spans all input channels and kernel positions, including for convolutions.
+Other strengths interpolate the change from the incoming weight to this normalized
+row. Zero leaves the incoming weight unchanged, and negative values reverse the
+change. Stacking follows the supplied order. The same rules apply to fixed and
+per-request adapters.
+
+Keys without a matching layer and unsupported variants such as LoHa and LoKr
+are skipped and reported. A file with no matches, incompatible shapes or invalid
+DoRA magnitudes gives an error.
 `FILE` may also be a Hugging Face path, `org/name/file.safetensors` (or `org/name` when the repo
 holds one safetensors file), fetched into the cache like models; or download it yourself:
 

@@ -2527,7 +2527,7 @@ fn cli() -> Result<()> {
     if args.mtp && args.mtp_from.is_none() && !preset {
         args.mtp_from = oxinfer::engine::mtp_sidecar(&spec, &args.model, args.cache_dir.as_deref())?;
     }
-    // A file, or a PEFT adapter folder (language models) fetched as one.
+    // A file, or a PEFT adapter folder fetched as one.
     for l in &mut args.loras {
         l.path = oxinfer::lora::resolve(&l.path.to_string_lossy(), args.cache_dir.as_deref())?;
     }

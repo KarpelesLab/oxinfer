@@ -224,7 +224,7 @@ impl Tensors {
                 crate::kernels::recycle_local(tile);
             });
             for u in updates {
-                u.applied();
+                u.applied()?;
             }
             out
         } else if bytes_per_value == 2 {

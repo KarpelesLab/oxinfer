@@ -1,7 +1,8 @@
-//! LoRA files merged into the UNet and text-encoder weights at load. Every targeted weight becomes
+//! LoRA files merged into the UNet and text-encoder weights at load. A plain LoRA gives
 //! `W + scale * alpha / rank * up @ down` in f32 before it is converted to bf16, so a merged model
 //! runs exactly like the base one, on the CPU and on the GPU backends. Rank-stabilized PEFT
-//! adapters (`use_rslora`) divide by `sqrt(rank)` instead of `rank`.
+//! adapters (`use_rslora`) divide by `sqrt(rank)` instead of `rank`. DoRA normalizes each
+//! updated output row to its learned magnitude before blending at the requested strength.
 //!
 //! Two key layouts are read:
 //! - kohya / A1111: `lora_unet_<module path with _>.lora_down.weight`, `.lora_up.weight` and
@@ -87,10 +88,16 @@ enum Role {
     Down,
     Up,
     Alpha,
+    Magnitude,
 }
 
 /// Key suffixes, longest first where one ends another.
-const SUFFIXES: [(&str, Role); 13] = [
+const SUFFIXES: &[(&str, Role)] = &[
+    (".lora_magnitude_vector.default.weight", Role::Magnitude),
+    (".lora_magnitude_vector.weight", Role::Magnitude),
+    (".lora_magnitude_vector.default", Role::Magnitude),
+    (".lora_magnitude_vector", Role::Magnitude),
+    (".dora_scale", Role::Magnitude),
     (".lora_down.weight", Role::Down),
     (".lora_up.weight", Role::Up),
     (".lora_A.default.weight", Role::Down),
@@ -116,6 +123,7 @@ struct Module {
     down: Option<String>,
     up: Option<String>,
     alpha: Option<String>,
+    magnitude: Option<String>,
     /// The alpha from a PEFT `lora_adapter_metadata` header, for files without `.alpha` keys.
     meta_alpha: Option<f32>,
     rank_stabilized: bool,
@@ -144,7 +152,7 @@ pub struct Loras {
     modules: Vec<Module>,
     /// (part, module path, kohya underscore form) per module.
     targets: Vec<(Part, String, bool)>,
-    /// Keys that are not low-rank pairs (LoHa, LoKr, DoRA scales, full diffs, ...), per file.
+    /// Keys that are not low-rank pairs (LoHa, LoKr, full diffs, ...), per file.
     unsupported: Vec<Vec<String>>,
 }
 
@@ -161,15 +169,21 @@ fn target(prefix: &str) -> (Part, String, bool) {
             return (part, rest.to_string(), true);
         }
     }
+    // PEFT save_pretrained adds base_model.model., inside or outside
+    // the optional component prefix in repackaged diffusers adapters.
+    let prefix = prefix.strip_prefix("base_model.model.").unwrap_or(prefix);
     let (part, path) = if let Some(r) = prefix.strip_prefix("unet.") {
         (Part::Unet, r)
     } else if let Some(r) = prefix.strip_prefix("text_encoder.") {
         (Part::Text, r)
     } else if let Some(r) = prefix.strip_prefix("text_encoder_2.") {
         (Part::Text2, r)
+    } else if prefix.starts_with("text_model.") {
+        (Part::Text, prefix)
     } else {
         (Part::Unet, prefix)
     };
+    let path = path.strip_prefix("base_model.model.").unwrap_or(path);
     // `attn1.processor.to_out` -> `attn1.to_out.0`, `attn1.processor.to_q` -> `attn1.to_q`.
     let path = match path.split_once(".processor.") {
         Some((a, "to_out")) => format!("{a}.to_out.0"),
@@ -181,10 +195,15 @@ fn target(prefix: &str) -> (Part, String, bool) {
 
 /// Read PEFT settings for each component of one file. Diffusers headers use flattened
 /// keys (`unet.lora_alpha`) or nested objects (`{"unet":{"lora_alpha":...}}`).
+/// A stand-alone PEFT adapter keeps its settings at the root of adapter_config.json.
 fn peft_metadata(meta: &serde_json::Value, modules: &mut [Module], targets: &[(Part, String, bool)]) {
     for part in [Part::Unet, Part::Text, Part::Text2] {
         let section = part.section();
-        let get = |k: &str| meta.get(format!("{section}.{k}")).or_else(|| meta.get(section)?.get(k));
+        let get = |k: &str| {
+            meta.get(format!("{section}.{k}"))
+                .or_else(|| meta.get(section)?.get(k))
+                .or_else(|| meta.get(k))
+        };
         let alpha = get("lora_alpha").and_then(|v| v.as_f64()).map(|a| a as f32);
         let rs = get("use_rslora").and_then(|v| v.as_bool()).unwrap_or(false);
         let patterns = get("alpha_pattern").and_then(|v| v.as_object()).filter(|p| !p.is_empty());
@@ -239,7 +258,21 @@ impl Loras {
         let mut targets = Vec::new();
         let mut unsupported = Vec::new();
         for (fi, s) in specs.iter().enumerate() {
-            let t = Tensors::open(&s.path).with_context(|| format!("LoRA {}", s.path.display()))?;
+            if !s.scale.is_finite() {
+                bail!("LoRA strengths must be finite");
+            }
+            let path = if s.path.is_dir() {
+                if !crate::lora::is_adapter_dir(&s.path) {
+                    bail!(
+                        "LoRA {}: a PEFT directory needs adapter_config.json and adapter_model.safetensors",
+                        s.path.display()
+                    );
+                }
+                s.path.join("adapter_model.safetensors")
+            } else {
+                s.path.clone()
+            };
+            let t = Tensors::open(&path).with_context(|| format!("LoRA {}", path.display()))?;
             let meta: Option<serde_json::Value> = t.metadata("lora_adapter_metadata").and_then(|m| serde_json::from_str(m).ok());
             let mut by_prefix: BTreeMap<String, Module> = BTreeMap::new();
             let mut odd = Vec::new();
@@ -257,15 +290,41 @@ impl Loras {
                     Role::Down => &mut m.down,
                     Role::Up => &mut m.up,
                     Role::Alpha => &mut m.alpha,
+                    Role::Magnitude => &mut m.magnitude,
                 };
-                *slot = Some(k.clone());
+                if let Some(previous) = slot.replace(k.clone()) {
+                    bail!("LoRA {}: ambiguous keys {previous} and {k}", s.path.display());
+                }
             }
+            // Only PEFT wrappers opt in to a neighbouring configuration. A
+            // diffusers or kohya file can live beside an unrelated adapter.
+            let config = path.with_file_name("adapter_config.json");
+            let meta = if meta.is_none()
+                && by_prefix
+                    .keys()
+                    .any(|p| p.starts_with("base_model.model.") || p.contains(".base_model.model."))
+                && crate::fsx::exists(&config)
+            {
+                let opts = crate::config::read_config(&config)?;
+                if opts["fan_in_fan_out"] == true {
+                    bail!("LoRA {}: transposed PEFT weights are unsupported", s.path.display());
+                }
+                Some(opts)
+            } else {
+                meta
+            };
             let start = modules.len();
             for (prefix, m) in by_prefix {
                 if m.down.is_none() || m.up.is_none() {
                     // An alpha without its pair belongs to an unsupported module kind.
+                    if m.magnitude.is_some() {
+                        bail!("DoRA {prefix}: missing low-rank projection");
+                    }
                     odd.extend([m.down, m.up, m.alpha].into_iter().flatten());
                     continue;
+                }
+                if meta.as_ref().is_some_and(|v| v["use_dora"] == true) && m.magnitude.is_none() {
+                    bail!("DoRA {prefix}: missing magnitude vector");
                 }
                 targets.push(target(&prefix));
                 modules.push(m);
@@ -347,6 +406,15 @@ impl Loras {
                     f.name,
                     m.key
                 );
+            }
+            if let Some(mag) = &m.magnitude {
+                let shape = f.t.shape(mag)?;
+                if shape.first() != ws.first() || !shape.iter().skip(1).all(|&d| d == 1) {
+                    bail!(
+                        "DoRA {mag}: expected one magnitude for each of {} output rows, got {shape:?}",
+                        ws[0]
+                    );
+                }
             }
             m.state.store(2, Ordering::Relaxed);
             by_weight.entry(w).or_default().push(i);
@@ -435,7 +503,7 @@ impl Patches {
             for_chunks(w, ROWS.min(out) * cols, w.len() >= 4096, |i, block| {
                 update.add_rows(i * ROWS, block);
             });
-            update.applied();
+            update.applied()?;
         }
         Ok(())
     }
@@ -466,12 +534,26 @@ impl Patches {
                 Some(a) => f.t.f32(a)?.first().copied(),
                 None => None,
             };
+            let dora = if let Some(key) = &m.magnitude {
+                let magnitude = f.t.f32(key)?;
+                if magnitude.len() != out || !magnitude.iter().all(|v| v.is_finite()) {
+                    bail!("DoRA {key}: expected {out} finite magnitudes");
+                }
+                Some(Dora {
+                    magnitude,
+                    strength: f.scale,
+                    invalid: AtomicBool::new(false),
+                })
+            } else {
+                None
+            };
             updates.push(Update {
                 rank,
                 cols,
                 up,
                 down,
-                scale: m.strength(f.scale, rank, alpha),
+                scale: m.strength(if dora.is_some() { 1. } else { f.scale }, rank, alpha),
+                dora,
                 applied: &m.applied,
             });
         }
@@ -482,23 +564,70 @@ impl Patches {
 // Whole groups of 6 (AVX-512), 4 (NEON) or 2 (AVX2) rows.
 pub(super) const ROWS: usize = 12;
 
+struct Dora {
+    magnitude: Vec<f32>,
+    strength: f32,
+    invalid: AtomicBool,
+}
+
 pub(super) struct Update<'a> {
     rank: usize,
     cols: usize,
     up: Vec<f32>,
     down: Vec<f32>,
     scale: f32,
+    dora: Option<Dora>,
     applied: &'a AtomicBool,
 }
 
 impl Update<'_> {
-    pub(super) fn applied(&self) {
+    pub(super) fn applied(&self) -> Result<()> {
+        if self.dora.as_ref().is_some_and(|d| d.invalid.load(Ordering::Relaxed)) {
+            bail!("DoRA: cannot normalize an empty or non-finite weight direction");
+        }
         self.applied.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub(super) fn add_rows(&self, first: usize, block: &mut [f32]) {
+        let Some(dora) = &self.dora else {
+            self.add_direction(first, block);
+            return;
+        };
+        if dora.strength == 0. {
+            return;
+        }
+        // One magnitude per output channel. For a convolution the row
+        // spans every input channel and kernel tap, before reordering.
+        let mut direction = scratch_local(block.len());
+        direction.copy_from_slice(block);
+        self.add_direction(first, &mut direction);
+        for ((dst, src), &mag) in block
+            .chunks_exact_mut(self.cols)
+            .zip(direction.chunks_exact(self.cols))
+            .zip(&dora.magnitude[first..])
+        {
+            let norm = src.iter().map(|&v| (v as f64).powi(2)).sum::<f64>().sqrt();
+            if !norm.is_finite() || norm == 0. {
+                dora.invalid.store(true, Ordering::Relaxed);
+                break;
+            }
+            let gain = mag as f64 / norm;
+            for (w, &x) in dst.iter_mut().zip(src) {
+                let normalized = (gain * x as f64) as f32;
+                *w = if dora.strength == 1. {
+                    normalized
+                } else {
+                    *w + dora.strength * (normalized - *w)
+                };
+            }
+        }
+        recycle_local(direction);
     }
 
     /// Add `scale * (up @ down)` in row-major order. The attention kernel
     /// preserves the multiply then add per rank, and scales only completed sums.
-    pub(super) fn add_rows(&self, first: usize, block: &mut [f32]) {
+    fn add_direction(&self, first: usize, block: &mut [f32]) {
         const COLS: usize = 1280;
         let cols = self.cols;
         let n = block.len() / cols;
@@ -520,6 +649,84 @@ impl Update<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dora_uses_peft_settings_and_blends_the_normalized_delta() -> Result<()> {
+        let dir = crate::testdir::TestDir::new("sd-dora");
+        std::fs::write(dir.join("adapter_config.json"), r#"{"use_dora":true,"lora_alpha":2}"#)?;
+        let mut t = crate::flux::tiny::Tensors::new(3);
+        t.list.push(("layer.weight".into(), vec![2, 2], vec![1., 4., 1., 4.]));
+        let base = dir.join("base.safetensors");
+        t.write(&base)?;
+        for (i, (prefix, key, alpha)) in [
+            ("base_model.model.layer", "lora_magnitude_vector", false),
+            ("unet.base_model.model.layer", "lora_magnitude_vector.default.weight", false),
+            ("unet.layer", "lora_magnitude_vector.weight", true),
+            ("lora_unet_layer", "dora_scale", true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = dir.join(if i == 0 {
+                "adapter_model.safetensors".to_string()
+            } else {
+                format!("dora{i}.safetensors")
+            });
+            let mut t = crate::flux::tiny::Tensors::new(4);
+            t.list.push((format!("{prefix}.lora_A.weight"), vec![1, 2], vec![1., 0.]));
+            t.add(&format!("{prefix}.lora_B.weight"), &[2, 1], 0., 1.);
+            if alpha {
+                t.add(&format!("{prefix}.alpha"), &[1], 0., 2.);
+            }
+            t.list.push((format!("{prefix}.{key}"), vec![2], vec![10., 2.5]));
+            t.write(&path)?;
+            let path = if i == 0 { path.parent().unwrap() } else { path.as_path() };
+            for scale in [0., 1., 0.25, -0.5] {
+                let mut model = Tensors::open(&base)?;
+                let set = Arc::new(Loras::open(&[LoraSpec::new(path, scale)])?);
+                model.set_lora(set.resolve(Part::Unet, &model)?);
+                // Both directions are (3,4) with length 5. The learned
+                // magnitudes give (6,8) and (1.5,2) before interpolation.
+                assert_eq!(
+                    model.f32("layer.weight")?,
+                    [1. + 5. * scale, 4. + 4. * scale, 1. + 0.5 * scale, 4. - 2. * scale]
+                );
+                assert_eq!(set.report()?.len(), 1);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dora_convolution_uses_the_entire_row_and_rejects_invalid_norms() -> Result<()> {
+        let dir = crate::testdir::TestDir::new("sd-dora-conv");
+        let mut t = crate::flux::tiny::Tensors::new(3);
+        t.add("layer.weight", &[13, 161, 3, 3], 0., 1.);
+        let base = dir.join("base.safetensors");
+        t.write(&base)?;
+        let check = |n, offset, magnitude| -> Result<Vec<f32>> {
+            let file = crate::testdir::path("sd-dora.safetensors");
+            let mut t = crate::flux::tiny::Tensors::new(2);
+            t.add("lora_unet_layer.lora_down.weight", &[1, 161, 3, 3], 0., offset);
+            t.add("lora_unet_layer.lora_up.weight", &[13, 1, 1, 1], 0., 1.);
+            t.add("lora_unet_layer.dora_scale", &[n, 1, 1, 1], 0., magnitude);
+            t.write(&file)?;
+            let mut model = Tensors::open(&base)?;
+            let set = Arc::new(Loras::open(&[LoraSpec::new(file, 1.)])?);
+            model.set_lora(set.resolve(Part::Unet, &model)?);
+            let _ = crate::sd::ops::Conv::load(&model, "layer")?;
+            set.report()?;
+            model.f32("layer.weight")
+        };
+        for row in check(13, 0.5, 6.)?.as_chunks::<{ 161 * 9 }>().0 {
+            let norm = row.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
+            assert!((norm - 6.).abs() < 1e-6);
+        }
+        assert!(check(12, 1., 1.).is_err());
+        assert!(check(13, -1., 1.).is_err());
+        assert!(check(13, 1., f32::NAN).is_err());
+        Ok(())
+    }
 
     #[test]
     fn invalid_lora_shapes_are_errors() -> Result<()> {
@@ -580,6 +787,7 @@ mod tests {
                     up: up.clone(),
                     down: down.clone(),
                     scale,
+                    dora: None,
                     applied: &flag,
                 };
                 for (i, block) in got.chunks_mut(ROWS * cols).enumerate() {
