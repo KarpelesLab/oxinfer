@@ -305,7 +305,8 @@ conversion, so generation runs at the base model's speed (`src/sd/lora.rs`). Con
 (LoCon: a `[rank, in, 3, 3]` down and a `[out, rank, 1, 1]` up) are merged the same way. Both
 common layouts are read: kohya / A1111 (`lora_unet_down_blocks_0_..._to_q.lora_down.weight`,
 `.alpha`, `lora_te_text_model_...`) and diffusers / PEFT (`unet.<module>.lora_A.weight`, `.lora.down`,
-`text_encoder.`, with the alpha from the `lora_adapter_metadata` header). Keys that match no weight
+`text_encoder.`, with the alpha from the `lora_adapter_metadata` header). For PEFT
+rank-stabilized adapters (`use_rslora`), the divisor is `sqrt(rank)`. Keys that match no weight
 of the model, and LyCORIS kinds other than plain LoRA / LoCon (LoHa, LoKr, DoRA), are skipped and
 reported; a file that matches nothing, or whose shapes belong to another base model, is an error.
 `FILE` may also be a Hugging Face path, `org/name/file.safetensors` (or `org/name` when the repo
@@ -328,6 +329,43 @@ identical image; both together (LCM 1.0 + ufotable 0.6), 82.3 dB. Scale 0 reprod
 model bit for bit. In the library, `sd::Pipeline::load_with_loras(dir, &[LoraSpec { path, scale }],
 report)` does the same (`examples/sd_lora.rs`); in the browser build, `web_sd_load` takes the
 LoRA files (`sdLoad(dir, [{ path, scale }])` in `oxinfer.js`).
+
+### Switching LoRAs
+
+Use [named adapters on the server](server.md#per-request-stable-diffusion-loras)
+to try several styles on one SD 1.x, 2.x or XL checkpoint. The native web UI
+and MCP clients can choose the same IDs. In Rust, the equivalent is
+`sd::adapters::AdapterPipeline`. The second argument to `load` is the
+permanent adapter list. The third is the number of additional blends to keep.
+
+```rust
+use oxinfer::sd::{adapters::AdapterPipeline, lora::LoraSpec};
+use std::path::Path;
+
+let mut studio = AdapterPipeline::load(Path::new("/models/sdxl"), &[], 2, &mut |_| {})?;
+let params = studio.base().params("A mountain village at dawn");
+let ink = LoraSpec::new("/styles/ink.safetensors", 0.8);
+let (styled, _) = studio.with_loras(&[ink], &mut |_| {}, |pipe| {
+    pipe.generate(&params, &mut |_, _| {})
+})?;
+let (plain, _) = studio.base().generate(&params, &mut |_, _| {})?;
+```
+
+The first use of a mix reads the selected adapters and builds the changed
+layers from the original checkpoint, applying fixed and selected deltas in
+order before rounding once. Each mix shares the tokenizers, VAE, unchanged
+weight buffers and their device weights. It has its own sessions for changed
+components. Reusing an identical ordered list of files and scales avoids
+another merge. The least recently used mix goes first when the cache is full.
+The server queues requests for one image model. Each sees only its own mix.
+
+For a single style, a fixed merge has the smallest memory footprint. The
+switchable path keeps the original checkpoint mapped and needs extra RAM
+and device memory for changed layers, even with caching disabled. A
+high-coverage adapter may change most of a UNet. Cache capacity counts
+mixes, so budget for their actual size. Neither mode adds a LoRA matrix
+multiplication to each denoising step. Use `examples/sd_switch.rs` to time
+the first and subsequent uses on your hardware and compare the pixels.
 
 ### Stable Diffusion XL
 

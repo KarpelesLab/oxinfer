@@ -245,6 +245,48 @@ LFM3-Omni's once its codec has decoded the reply), then a `finish_reason`, `usag
 female voice."; `seed`, `temperature`, `top_k`, `repetition_penalty`, `max_tokens`), answered as
 WAV or `pcm` once generated. On Haru it is refused (Haru speaks only in answer to a recording).
 
+### Per-request Stable Diffusion LoRAs
+
+Register a name for each local adapter on the same model. For example, on
+the machine with the files, start the server with
+
+```sh
+oxinfer serve --model 'studio=/models/sdxl,lora.ink=/styles/ink.safetensors,lora.light=/styles/light.safetensors,lora_cache=2'
+```
+
+`GET /v1/models` lists the registered names in `lora_ids`. A client with
+access to the model can use those IDs in `POST /v1/images/generations`
+and `POST /v1/images/edits`. For example, send this JSON to generate an image.
+
+```json
+{
+  "model": "studio",
+  "prompt": "A mountain village at dawn",
+  "seed": 51,
+  "loras": [{"id": "ink", "scale": 0.8}, {"id": "light", "scale": 0.4}]
+}
+```
+
+For a multipart edit, use one text field such as
+`-F 'loras=[{"id":"ink","scale":0.6}]'`. The same mix applies to every
+image in a batch. Each result and completed streaming event echoes the
+ordered mix with its strengths. Save it with the seed to repeat an image.
+
+* Choose up to eight distinct IDs. Each starts with an ASCII letter or digit
+  and can contain letters, digits, dots, dashes and underscores, up to 64
+  characters in total. Callers cannot supply adapter paths or URLs.
+* A missing scale means 1. Scales from −4 to 4 are accepted. Zero skips
+  the adapter. Omit `loras` or send `[]` for the configured base.
+* To always apply a style, keep using `lora=/styles/fixed.safetensors:0.8`
+  on the model. Fixed adapters apply first and stay active across requests.
+* The server keeps one recent mix per loaded model by default. Set
+  `lora_cache=0` to release it after each request, or choose a count up to
+  16 for frequent switching. Check [memory and performance](stable-diffusion.md#switching-loras)
+  before increasing it. Reload the model after replacing a registered file.
+* This works with SD 1.x, 2.x, SD-Turbo and SDXL. Other pipelines have
+  their own adapter formats. In a cluster, one node must offer the whole
+  mix under that model ID. Configure the same IDs consistently across nodes.
+
 ### Inline image edits
 
 `POST /v1/images/edits` accepts JSON as well as multipart uploads. In
@@ -320,7 +362,7 @@ and a JSON `data` of the same `type`:
 
 No preview images are made (`partial_images` is accepted and none is sent: a preview would cost
 a VAE decode per step). Without `stream` the request and response are unchanged. The client going
-away stops FLUX.1, FLUX.2, HunyuanWorld, BAGEL, SD 3, Qwen-Image-2.1 and Janus between steps. The others finish the image first.
+away stops SD 1.x, 2.x, XL, FLUX.1, FLUX.2, HunyuanWorld, BAGEL, SD 3, Qwen-Image-2.1 and Janus between steps. The others finish the image first.
 
 Stable Diffusion 3 / 3.5 (a diffusers folder whose `model_index.json` names a
 `StableDiffusion3*` class, or an SD 3 GGUF transformer with the `base` option) and
@@ -3325,7 +3367,7 @@ Model options: those of the engine for chat models (`quant`, `device`, `mmap`, `
 `draft`, `mtp`, `lookup`, `prompt_cache`, `max_context`, `prefill_chunk`, `prompt_reuse`, `prompt_cut_min`, `gpu_decode`, `gpu_chain`, ...; see
 [As a library](library.md#as-a-library)),
 of the loader for the other kinds (Whisper `encoder` / `decoder` precision, Orpheus `snac` and
-`quant`, FLUX `transformer` / `base`, Stable Diffusion `lora` and `gpu_pass`, ...), and:
+`quant`, FLUX `transformer` / `base`, Stable Diffusion [`lora`, `lora.ID`, `lora_cache`](#per-request-stable-diffusion-loras) and `gpu_pass`, ...), and:
 
 | Key | Meaning |
 |---|---|
