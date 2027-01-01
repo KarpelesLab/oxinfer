@@ -904,3 +904,85 @@ fn cdn_ids_are_cache_only_and_require_their_actual_files() {
     api.models.admit("gigaam:v3_ssl").unwrap();
     assert_eq!(api.models.locally_available("gigaam:v3_ssl"), Some(true));
 }
+
+#[test]
+fn temporary_files_use_the_callers_api_credentials_and_signed_http_content() {
+    let dir = TestDir::new("mcp-signed-files");
+    let api = server(&dir, "api_key=boot");
+    let user = api.add_key(None, crate::server::KeyRole::User).unwrap();
+    let call = |name: &str, args: Value, key: &str| rpc(&api, "tools/call", json!({"name":name,"arguments":args}), key)["result"].clone();
+    let reserve = call(
+        "oxinfer_create_file",
+        json!({"filename":"clip.wav","content_type":"audio/wav","bytes":4}),
+        &user,
+    );
+    let pending = &reserve["structuredContent"];
+    assert_eq!(pending["status"], "pending");
+    let url = pending["upload_url"].as_str().unwrap();
+    assert!(url.starts_with("/v1/files/"));
+    let id = pending["file_id"].as_str().unwrap();
+    let args = json!({"file_id":id});
+    let check = call("oxinfer_get_file", args.clone(), &user);
+    assert_eq!(check["structuredContent"]["status"], "pending");
+    for tool in ["oxinfer_get_file", "oxinfer_delete_file"] {
+        let denied = call(tool, args.clone(), "boot");
+        assert_eq!(denied["isError"], true);
+        assert_eq!(denied["structuredContent"]["http_status"], 404);
+        for bad in [format!("{id}/content"), format!("{id}?x"), "file-invalid".to_owned()] {
+            assert_eq!(call(tool, json!({"file_id":bad}), &user)["isError"], true);
+        }
+    }
+    let put = ApiRequest::new("PUT", url, Some("audio/wav"), vec![1, 2, 3, 4]);
+    assert_eq!(api.handle(&put).collect().status, 200);
+    let lookup = call("oxinfer_get_file", args.clone(), &user);
+    let ready = &lookup["structuredContent"];
+    assert_eq!(ready["status"], "ready");
+    assert_eq!(ready["file_id"], id);
+    assert_eq!(ready["bytes"], 4);
+    assert_eq!(lookup["content"].as_array().unwrap().len(), 1);
+    let get = ApiRequest::new("GET", ready["download_url"].as_str().unwrap(), None, Vec::new());
+    assert_eq!(api.handle(&get).collect().body, vec![1, 2, 3, 4]);
+    assert_eq!(
+        call("oxinfer_delete_file", args.clone(), &user)["structuredContent"]["deleted"],
+        true
+    );
+    assert_eq!(api.handle(&get).collect().status, 404);
+    assert_eq!(call("oxinfer_get_file", args, &user)["isError"], true);
+}
+
+#[test]
+fn all_inference_routes_are_published_and_media_tools_offer_references() {
+    let dir = TestDir::new("mcp-reference-tools");
+    let api = server(&dir, "api_key=boot");
+    let user = api.add_key(None, crate::server::KeyRole::User).unwrap();
+    let listing = rpc(&api, "tools/list", json!({}), &user);
+    let list = listing["result"]["tools"].as_array().unwrap();
+    let find = |name: &str| list.iter().find(|t| t["name"] == format!("oxinfer_{name}")).unwrap();
+    for (name, _) in actions::INFERENCE_ROUTES {
+        assert!(find(name)["inputSchema"]["properties"]["model"].is_object(), "{name}");
+    }
+    for name in [
+        "generate_image",
+        "edit_image",
+        "chat",
+        "speech",
+        "isolate_audio",
+        "depth",
+        "segment",
+        "video_jobs",
+    ] {
+        let mode = &find(name)["inputSchema"]["properties"]["file_mode"];
+        assert_eq!(mode["enum"], json!(["inline", "reference"]), "{name}");
+        assert_eq!(mode["default"], "inline", "{name}");
+    }
+    assert_eq!(find("delete_file")["annotations"]["destructiveHint"], true);
+    assert_eq!(find("create_file")["annotations"]["readOnlyHint"], false);
+    assert_eq!(find("get_file")["annotations"]["readOnlyHint"], true);
+    let guide = rpc(&api, "resources/read", json!({"uri":GUIDE}), &user);
+    assert!(
+        guide["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("oxinfer_create_file")
+    );
+}

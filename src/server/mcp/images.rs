@@ -107,7 +107,26 @@ pub(super) fn resolve(ctx: &Context<'_>, name: &str, data: &mut Value) -> Result
         Ok(())
     };
     let fields: &[&str] = match name {
-        "edit_image" => &["image", "mask"],
+        "generate_image" => &["control_image", "mask"],
+        "edit_image" => &["image", "mask", "control_image"],
+        "systemone" => &["images"],
+        "decide" => {
+            if let Some(images) = data.pointer_mut("/attachments/images").and_then(Value::as_array_mut) {
+                for image in images {
+                    replace(image, true)?;
+                }
+            }
+            if let Some(parts) = data.get_mut("state").and_then(Value::as_array_mut) {
+                for part in parts {
+                    if let Some(image) = part.get_mut("image") {
+                        replace(image, true)?;
+                    } else if let Some(image) = image_part(part) {
+                        replace(image, true)?;
+                    }
+                }
+            }
+            return Ok(());
+        }
         "segment" => &["image"],
         "depth" if data["kind"] != "video" => &["file"],
         "ocr" => &["file"],
@@ -142,7 +161,7 @@ pub(super) fn resolve(ctx: &Context<'_>, name: &str, data: &mut Value) -> Result
             _ => std::slice::from_mut(value),
         };
         for input in inputs {
-            if name == "generate_video" {
+            if matches!(name, "generate_video" | "systemone") {
                 let value = if field != "references" && input.get("image_url").is_some() {
                     &mut input["image_url"]
                 } else {

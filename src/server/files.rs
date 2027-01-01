@@ -249,7 +249,7 @@ fn reserve(api: &Api, req: &ApiRequest, owner: Owner) -> ApiResult<Output> {
     Ok(Output::Full(ApiResponse::json(200, &v)))
 }
 
-fn node_of(id: &str) -> Option<&str> {
+pub(super) fn node_of(id: &str) -> Option<&str> {
     let (node, token) = id.strip_prefix("file-")?.split_once('_')?;
     let hex = |v: &str| v.len() == 32 && v.bytes().all(|c| c.is_ascii_hexdigit());
     (hex(node) && hex(token)).then_some(node)

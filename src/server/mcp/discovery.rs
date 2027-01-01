@@ -293,6 +293,9 @@ fn actions(kind: Option<&str>, caps: &[advisor::Cap], world: Option<&str>, fermi
                 "oxinfer_detokenize",
                 "oxinfer_count_tokens",
             ];
+            if can(Decisions) {
+                names.push("oxinfer_decide");
+            }
             if can(TextToSpeech) {
                 names.push("oxinfer_speech");
             }
@@ -303,6 +306,9 @@ fn actions(kind: Option<&str>, caps: &[advisor::Cap], world: Option<&str>, fermi
         Some("rerank") => json!(["oxinfer_rerank"]),
         Some("image") => {
             let mut names = Vec::new();
+            if can(Text) {
+                names.push("oxinfer_chat");
+            }
             if world == Some("text") || (world.is_none() && (can(TextToImage) || can(Control))) {
                 names.push("oxinfer_generate_image");
             }
@@ -553,6 +559,11 @@ fn models(ctx: &Context<'_>, args: &Value) -> Result {
             &advertised[..]
         } else {
             model.map_or(&[][..], |m| m.caps)
+        };
+        let caps = if row["systemone"] == true {
+            &[advisor::Cap::Decisions][..]
+        } else {
+            caps
         };
         row["actions"] = actions(kind, caps, row["world_mode"].as_str(), row["runtime"] == "fermion");
     }
@@ -809,6 +820,14 @@ mod tests {
         assert_eq!(find("Qwen/Qwen3-Reranker-0.6B"), json!(["oxinfer_rerank"]));
         assert_eq!(find("Cloudflare/clef-2"), json!(["oxinfer_systemone"]));
         assert!(!find("autotrust/JEV-9B").as_array().unwrap().contains(&json!("oxinfer_systemone")));
+        assert!(find("autotrust/JEV-9B").as_array().unwrap().contains(&json!("oxinfer_decide")));
+        assert!(
+            find("autotrust/GEV-26B-Decide")
+                .as_array()
+                .unwrap()
+                .contains(&json!("oxinfer_decide"))
+        );
+        assert_eq!(find("deepseek-ai/Janus-Pro-1B"), json!(["oxinfer_chat", "oxinfer_generate_image"]));
         assert_eq!(find("higurashi-ai/Haru-4B"), json!(["oxinfer_chat"]));
         assert_eq!(find("ai-sage/GigaAM-v4"), json!(["oxinfer_transcribe", "oxinfer_embeddings"]));
         assert!(find("LiquidAI/LFM3-Omni-2B").as_array().unwrap().contains(&json!("oxinfer_speech")));

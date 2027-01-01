@@ -173,7 +173,10 @@ checkpoint returns probabilities through `oxinfer_transcribe`. Require
 `speech-to-text` for a transcript or `translation` for translation.
 For spoken replies, find `speech-to-speech` with `oxinfer_chat` and
 request [audio output](server.md#spoken-replies-lfm3-omni-haru).
-For Clef-2, find `decisions` with `oxinfer_systemone`.
+Find `decisions` with `oxinfer_systemone` for Clef-2 or `oxinfer_decide`
+for [JEV and GEV](decisions.md). Janus image models with `text` and
+`image-input` can also answer a question with `oxinfer_chat`. Use plain
+text and user image parts for Janus.
 
 Administrators can also call `oxinfer_cache_list` with `component:true`
 to see dependencies such as SNAC, Depth Pro's focal estimator and
@@ -256,6 +259,11 @@ ID in `oxinfer_models`. Use that ID with `oxinfer_chat`. The separate local
 runtime manages the weights, so a user key can use this route even with
 `downloaded: false`.
 
+[GroovaMusic Producer](groovamusic.md) is discoverable in the catalog
+with `text-to-music` and remains CLI only. Its license limits use to
+noncommercial academic research and prohibits production deployment and
+generation services for others.
+
 ## Run inference
 
 For video aliases, check `video_pipeline` in `oxinfer_models`. It identifies
@@ -276,19 +284,96 @@ emitted by a chat model are for the caller to handle.
 | `oxinfer_count_tokens` | `input` for Responses, optionally with `previous_response_id` to include saved history, or `messages` for Anthropic |
 | `oxinfer_tokenize`, `oxinfer_detokenize` | Encode `prompt` or `messages`, decode `tokens` |
 | `oxinfer_embeddings`, `oxinfer_rerank` | Embed `input` or rank `documents` against a `query` with a cross-encoder or text embedding model. Use `include` for [extra vectors](embeddings.md#optional-embedding-outputs) or `weights` for [hybrid retrieval](embeddings.md#ranking-documents) with BGE-M3 |
+| `oxinfer_decide` | JEV or GEV `state`, `question` and `kind` (`noul`, `score` or `choice`). For `choice`, include `options` |
 | `oxinfer_systemone`, `oxinfer_perturbations` | Clef-2 `state` and `questions`, or CellGemma `decoder` and perturbation fields |
 | `oxinfer_generate_image`, `oxinfer_edit_image` | `prompt`, optional `size`, `steps`, `seed`. Edits require `image` and can take a `mask` |
 | `oxinfer_transcribe`, `oxinfer_translate` | `file` or array of files, optional `language` and `response_format` |
 | `oxinfer_voices`, `oxinfer_speech` | List voices with `model` alone. Synthesize `input` with an optional `voice` as WAV |
-| `oxinfer_segment` | [Find matching objects](sam3.md) with an inline `image` and `prompt`. Choose `response_format` of `json`, `boxes`, `png` or `cutout` |
+| `oxinfer_segment` | [Find matching objects](sam3.md) with an `image` and `prompt`. Choose `response_format` of `json`, `boxes`, `png` or `cutout` |
 | `oxinfer_isolate_audio`, `oxinfer_depth`, `oxinfer_ocr` | `file`. For video depth set `kind` to `video` |
 | `oxinfer_generate_video` | For [Joi](joi.md) supply `first_frame`, optional `audio_input` and an optional motion prompt. [LongCat avatar](longcat-avatar.md#serving-a-talking-avatar) needs `audio_input` plus `prompt`, with optional `first_frame`, `frames` and `segments`. Other pipelines require `prompt` and may take `first_frame`, `last_frame`, `references` or LTX `audio_input`. Keep the returned job ID |
 
-For uploads, send base64 bytes or a `data:` URL. Use image URL parts in chat
-messages for vision. JSON objects appear in `structuredContent` and text
-in `content`. Images and audio use native MCP content blocks. A
-`content_index` in metadata points to the corresponding block. Video and
-other binary results use an embedded resource with a base64 `blob`.
+### Transfer media without putting bytes in the conversation
+
+The host application can transfer the bytes directly over HTTP. The MCP
+client only needs the file IDs and metadata. Use a direct API key or
+trusted local connection. Keep the same credentials for later tool calls.
+
+1. Call `oxinfer_create_file` with the filename, media type and optionally
+   the exact byte length. For example, use
+   `{"filename":"teapot.png","content_type":"image/png"}`.
+2. Read `result.structuredContent`. It contains a pending `file_id`, a
+   signed `upload_url` and `max_bytes`. Have the host send a single HTTP
+   `PUT` of the **raw bytes** with the matching content type. The server
+   returns `status: "ready"` and a signed `download_url`.
+3. Pass the ready `file_id` as a string in a media argument. For example,
+   replace the sample ID here with the actual one.
+
+   ```json
+   {"model":"editor","image":"file-…","prompt":"Change the teapot to blue","file_mode":"reference"}
+   ```
+
+4. Read the output file ID and link from `structuredContent.data[0]` for
+   an image or directly from `structuredContent` for a binary result such
+   as a single WAV. The host can `GET` the signed link to display or save
+   the result. A follow-up call can reuse the ID without a download.
+5. Call `oxinfer_get_file` with `{"file_id":"file-…"}` to check status or
+   obtain a fresh link. Use `oxinfer_delete_file` with the same argument
+   to release the file and invalidate its links. This also works while an
+   upload is pending.
+
+Resolve root-relative links against the configured server origin. For
+example, an MCP URL ending in `/mcp` and a returned path beginning with
+`/v1/files/` share the scheme, host and port. The link authorizes the
+specified transfer. **Keep it private**, omit the API key on the signed
+request and avoid logging the URL. Check `url_expires_at` for the link
+and `expires_at` for the file. Refreshing the link leaves the file's
+lifetime unchanged. File IDs are temporary and can expire on restart.
+
+| Tool | Where to put a ready file ID |
+|---|---|
+| `oxinfer_chat` | `image_url.url`, `video_url.url` or `input_audio.data` on a user part |
+| `oxinfer_responses`, `oxinfer_messages`, `oxinfer_count_tokens` | The corresponding image part, for example `{"type":"input_image","file_id":"file-…"}` in Responses |
+| `oxinfer_embeddings` | `input_audio.data` for an audio encoder |
+| `oxinfer_systemone`, `oxinfer_decide` | Entries in `images` and `videos` for Clef-2, or `attachments.images` for a vision-capable JEV or GEV |
+| `oxinfer_edit_image`, `oxinfer_generate_image`, `oxinfer_segment` | `image`, `mask` or `control_image` as supported |
+| `oxinfer_transcribe`, `oxinfer_translate`, `oxinfer_isolate_audio`, `oxinfer_depth`, `oxinfer_ocr` | `file`. Batches of audio can mix IDs and inline clips |
+| `oxinfer_speech` | `voice_reference` |
+| `oxinfer_generate_video` | `first_frame`, `last_frame`, `references`, `audio_input` and LTX inputs such as `video_input`, `video_conditioning`, `conditioning_attention_mask` or `dubit` |
+
+Use `"file_mode":"reference"` for image generation and edits, speech,
+spoken chat, voice isolation, segmentation and depth. For video, set
+it when retrieving the completed content with `oxinfer_video_jobs`.
+For example, use `{"action":"content","id":"video_…","variant":"video","file_mode":"reference"}`.
+
+**Inline delivery remains the default.** You can still send base64 bytes
+or a `data:` URL in supported fields. JSON objects appear in
+`structuredContent` and text in `content`. Images and audio use native
+MCP content blocks. A `content_index` in metadata points to the
+corresponding block. Video and other binary results use an embedded
+resource with a base64 `blob`.
+
+### Use a control image or reference voice
+
+Filter `oxinfer_models` by `capability: "control"` and inspect `control_type`.
+For `controlnet`, use `oxinfer_generate_image` with `control_image` and
+a prompt. Qwen accepts one map or a list, a common `control_scale` or
+one per map, and optional `control_start` and `control_end` fractions of
+the schedule. Include a `mask` for the inpainting ControlNet. For `flux`,
+use a single edge or depth map. To start from another image, pass that
+image as `image` to `oxinfer_edit_image` along with `control_image`.
+The server operator configures the control weights. A FLUX control
+adapter may only be detected after load.
+
+For a model with `voice-cloning` and `oxinfer_speech`, supply
+`voice_reference` and omit `voice`. Include the exact transcript in
+`voice_reference_text` when the model reports `voice_reference_text: true`.
+Orpheus with a SNAC encoder and Drama 3 also take parallel arrays of
+clips and transcripts. Audio8 takes a single pair. ZONOS3 takes a
+single clip without a transcript and needs its speaker encoder.
+A batch of input texts shares the same reference. For Haru use
+`oxinfer_chat` with a user recording, `"modalities":["text","audio"]`
+and the reference clip in `audio.voice_reference`.
 
 ### Reuse a generated image
 
@@ -301,7 +386,7 @@ steps, tokens and tiles. A deterministic upscaler has no seed. For
 executing worker reports `node`, `node_id`, `elapsed_seconds` and
 `generation_seconds` for the batch.
 
-Pass the returned `image_id` directly to `oxinfer_edit_image` as `image`.
+In inline mode pass the returned `image_id` directly to `oxinfer_edit_image` as `image`.
 For example, replace the sample ID below with the value from the first call.
 
 ```json
