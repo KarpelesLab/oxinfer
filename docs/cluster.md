@@ -15,8 +15,8 @@ Machines running oxinfer can work together in three ways:
 What was measured on real machines was measured on two DGX Sparks (GB10, 121 GB unified
 memory, CUDA 13, Ubuntu 24.04, aarch64) joined by their two 200 Gb/s ports with a direct cable
 (`10.100.80.1` and `10.100.80.2` on the first port, `10.100.81.1` and `10.100.81.2` on the
-second), and by Wi-Fi (`192.168.0.50` and `.51`). Nothing else was tried: no other hardware, no
-more than two real machines, no switch in between. Clusters of three and more members ran only
+second), and by Wi-Fi (`192.168.0.50` and `.51`). These measurements used only those two
+machines. Clusters of three and more members ran only
 in the tests, as servers of one process on loopback ports.
 
 ## A cluster
@@ -262,6 +262,14 @@ The gateway resolves file IDs before routing ordinary inference and
 stores requested output references when it receives the result. Static
 `--peer` servers can run that inference, but do not share a file namespace.
 The file store is memory-only and disappears on restart.
+
+We tested this with separate Linux and Mac servers where only Linux
+could initiate a connection. Each served as the gateway in turn. We
+reserved files via MCP, uploaded and downloaded through the other member,
+and compared just over 3 MiB byte for byte. A panorama and radial depth
+map stored on one member produced a GLB on the other. Deleting it through
+the first member invalidated its signed URL on both. The three-member
+test also covers two members that can only communicate through a third.
 
 A video job stays on the worker that accepted it. If the requested video
 model is unavailable locally, a cluster gateway can choose a member that
