@@ -986,3 +986,48 @@ fn all_inference_routes_are_published_and_media_tools_offer_references() {
             .contains("oxinfer_create_file")
     );
 }
+
+#[cfg(feature = "media")]
+#[test]
+fn edit_a_generated_file_and_read_the_result_without_inline_media() {
+    let dir = TestDir::new("mcp-reference-edit");
+    let path = dir.join("tiny");
+    crate::sd::tiny::write_pipeline(&path).unwrap();
+    let api = server(&dir, &format!("api_key=boot;threads=2;model=paint={},device=cpu", path.display()));
+    let user = api.add_key(None, crate::server::KeyRole::User).unwrap();
+    let call = |name: &str, args: Value, key: &str| rpc(&api, "tools/call", json!({"name":name,"arguments":args}), key)["result"].clone();
+    let generated = call(
+        "oxinfer_generate_image",
+        json!({"model":"paint","prompt":"cat","size":"64x64","steps":2,
+        "seed":42,"file_mode":"reference"}),
+        &user,
+    );
+    let check = |result: &Value| {
+        assert_ne!(result["isError"], true, "{}", result["structuredContent"]["error"]);
+        assert_eq!(result["content"].as_array().unwrap().len(), 1);
+        let item = &result["structuredContent"]["data"][0];
+        assert_eq!(item["status"], "ready");
+        assert!(item.get("image_id").is_none() && item.get("b64_json").is_none() && item.get("url").is_none());
+        assert!(!result.to_string().contains("iVBOR"));
+        let fetch = ApiRequest::new("GET", item["download_url"].as_str().unwrap(), None, Vec::new());
+        let output = api.handle(&fetch).collect();
+        assert_eq!(output.status, 200);
+        assert_eq!(output.content_type, "image/png");
+        assert!(output.body.starts_with(b"\x89PNG"));
+        assert_eq!(item["bytes"], output.body.len());
+        (item["file_id"].clone(), output.body)
+    };
+    let (first, _) = check(&generated);
+    let mut args = json!({"model":"paint","prompt":"dog","size":"64x64","steps":2,"seed":47,"strength":1.0,
+        "image":first,"file_mode":"reference"});
+    let denied = call("oxinfer_edit_image", args.clone(), "boot");
+    assert_eq!(denied["structuredContent"]["http_status"], 404);
+    let edited = call("oxinfer_edit_image", args.clone(), &user);
+    let (second, png) = check(&edited);
+    assert_ne!(first, second);
+    args.as_object_mut().unwrap().remove("file_mode");
+    let inline = call("oxinfer_edit_image", args, &user);
+    assert_eq!(inline["content"][1]["type"], "image");
+    assert_eq!(inline["content"][1]["data"], crate::b64::encode(&png));
+    assert!(inline["structuredContent"]["data"][0]["image_id"].is_string());
+}
