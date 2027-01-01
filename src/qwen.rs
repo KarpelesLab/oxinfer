@@ -455,6 +455,41 @@ struct DeltaRule {
     dt_bias: Vec<f32>,
 }
 
+/// CPU gated delta rule for ZONOS3-Small, with equally wide keys and
+/// values and adjacent value heads sharing each query/key pair.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn grouped_delta(
+    state: &mut [f32],
+    c: &[f32],
+    a: &[f32],
+    b: &[f32],
+    decay: &[f32],
+    bias: &[f32],
+    nk: usize,
+    hd: usize,
+    out: &mut [f32],
+) {
+    let nv = decay.len();
+    let t = a.len() / nv;
+    assert!(nk > 0 && hd > 0 && nv.is_multiple_of(nk));
+    assert_eq!(nv, bias.len());
+    assert_eq!(t * nv, a.len());
+    assert_eq!(a.len(), b.len());
+    assert_eq!(t.strict_mul(2 * nk + nv).strict_mul(hd), c.len());
+    assert_eq!(nv.strict_mul(hd).strict_mul(hd), state.len());
+    assert_eq!(a.len().strict_mul(hd), out.len());
+    DeltaRule {
+        nk,
+        nv,
+        hdk: hd,
+        hdv: hd,
+        tiled: false,
+        decay_coef: decay.to_vec(),
+        dt_bias: bias.to_vec(),
+    }
+    .run(state, c, b, a, t, Some(out));
+}
+
 impl DeltaRule {
     /// Runs the gated delta rule over `t` tokens of conv outputs `c` (`[t, 2 * key_dim +
     /// value_dim]`) and gate inputs `b`, `a` (`[t, n_v]`), updating the state `s` in place and,
@@ -4943,7 +4978,7 @@ impl<'a> QwenModel<'a> {
 /// Gated DeltaNet's causal depthwise convolution over the tokens `qkv` (`[t, conv_dim]`, kernel
 /// `kc`, the left context from the state `st_conv`: the last `kc - 1` inputs before the pass),
 /// then SiLU, into `c`.
-fn gdn_conv(weights: &[f32], st_conv: &[f32], qkv: &[f32], c: &mut [f32], conv_dim: usize, kc: usize) {
+pub(crate) fn gdn_conv(weights: &[f32], st_conv: &[f32], qkv: &[f32], c: &mut [f32], conv_dim: usize, kc: usize) {
     let t = qkv.len() / conv_dim;
     // Input row `i` (negative: the rows kept from before the pass).
     let src = |i: isize| -> &[f32] {
@@ -4995,7 +5030,7 @@ fn gdn_conv(weights: &[f32], st_conv: &[f32], qkv: &[f32], c: &mut [f32], conv_d
 }
 
 /// The convolution's state after the tokens `qkv`: the last `kc - 1` raw inputs.
-fn gdn_conv_keep(st_conv: &mut [f32], qkv: &[f32]) {
+pub(crate) fn gdn_conv_keep(st_conv: &mut [f32], qkv: &[f32]) {
     let keep = st_conv.len();
     let new = keep.min(qkv.len());
     // Keep the suffix of the old history when a short pass only

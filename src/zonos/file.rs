@@ -14,6 +14,8 @@ pub(crate) struct Gg {
     header: Arc<Header>,
     file: Mutex<std::fs::File>,
     arch: String,
+    #[cfg(not(target_arch = "wasm32"))]
+    map: Option<Arc<memmap2::Mmap>>,
 }
 
 impl Gg {
@@ -24,7 +26,20 @@ impl Gg {
             bail!("{}: GGUF architecture {:?}, expected {arch:?}", path.display(), header.arch());
         }
         let file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+        // Small's expert bank alone occupies 33 or 63 GB. Keep all its matrices
+        // in one shared map and let the system page in the experts as needed.
+        #[cfg(not(target_arch = "wasm32"))]
+        let map = if arch == "zonos3_small" {
+            // SAFETY: like the other GGUF readers we require a stable checkpoint.
+            Some(Arc::new(
+                unsafe { memmap2::Mmap::map(&file) }.with_context(|| format!("map {}", path.display()))?,
+            ))
+        } else {
+            None
+        };
         Ok(Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            map,
             path: path.to_path_buf(),
             header,
             file: Mutex::new(file),
@@ -145,12 +160,26 @@ impl Gg {
     /// A `[n_out, n_in]` matrix in the file's own storage.
     pub fn mat(&self, name: &str, n_out: usize, n_in: usize) -> Result<Mat> {
         let (t, kind) = self.tensor(name, &[n_out, n_in])?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(map) = &self.map {
+            return Mat::mapped(kind, map, t.start..t.end, n_out, n_in);
+        }
         Mat::new(kind, &self.read(t)?, n_out, n_in)
     }
 
     /// The `n` matrices of a `[n, n_out, n_in]` tensor.
     pub fn mats(&self, name: &str, n: usize, n_out: usize, n_in: usize) -> Result<Vec<Mat>> {
         let (t, kind) = self.tensor(name, &[n, n_out, n_in])?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(map) = &self.map {
+            let size = n_out * kind.row_bytes(n_in);
+            return (0..n)
+                .map(|i| {
+                    let start = t.start + i * size;
+                    Mat::mapped(kind, map, start..start + size, n_out, n_in)
+                })
+                .collect();
+        }
         let bytes = self.read(t)?;
         bytes
             .chunks(n_out * kind.row_bytes(n_in))
@@ -165,6 +194,8 @@ impl Gg {
 /// the activations rounded to 8 bits per block of 32 (what ggml does with these files).
 pub(crate) struct Mat {
     m: GgufMatrix,
+    #[cfg(not(target_arch = "wasm32"))]
+    _map: Option<Arc<memmap2::Mmap>>,
     pub n_out: usize,
     pub n_in: usize,
 }
@@ -172,10 +203,30 @@ pub(crate) struct Mat {
 impl Mat {
     pub fn new(kind: GgmlType, bytes: &[u8], n_out: usize, n_in: usize) -> Result<Self> {
         Ok(Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            _map: None,
             m: GgufMatrix::from_bytes(kind, bytes, n_out, n_in)?,
             n_out,
             n_in,
         })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn mapped(kind: GgmlType, map: &Arc<memmap2::Mmap>, range: std::ops::Range<usize>, n_out: usize, n_in: usize) -> Result<Self> {
+        let bytes = map.get(range).context("GGUF matrix extends beyond the checkpoint")?;
+        // SAFETY: each Mat retains this read-only mapping. Its matrix is private
+        // and can only be borrowed for the lifetime of the owning Mat.
+        let data = unsafe { crate::quant::QBuf::borrowed(bytes) };
+        Ok(Self {
+            m: GgufMatrix::new(kind, data, n_out, n_in)?,
+            _map: Some(map.clone()),
+            n_out,
+            n_in,
+        })
+    }
+
+    pub(super) fn matrix(&self) -> &GgufMatrix {
+        &self.m
     }
 
     pub fn from_f32(w: &[f32], n_out: usize, n_in: usize) -> Result<Self> {
