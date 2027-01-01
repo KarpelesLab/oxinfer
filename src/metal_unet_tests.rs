@@ -555,17 +555,15 @@ fn rel64(y: &[f64], r: &[f64]) -> f64 {
 /// Flash attention kernel timings over UNet shapes, each kernel's output against the first's
 /// (`cargo test --release --lib un_flash_bench -- --ignored --nocapture`; UN_FLASH_KERNELS=a,b
 /// names kernels of one head width, `_m32` ones (and un_flash48 / 64) taking 128 queries a
-/// threadgroup, others 64;
+/// threadgroup, others 64 (SIMD-group kernels all use 32);
 /// UN_FLASH_SHAPES=images:queries:keys:heads:dh,...).
 #[test]
 #[ignore]
 fn un_flash_bench() {
     let Ok(b) = MetalBackend::new() else { return };
-    if b.mma().is_none_or(|m| !m.units) {
+    if b.mma().is_none() {
         return;
     }
-    let be: &'static MetalBackend = Box::leak(Box::new(b));
-    let f = Fns::new(be);
     let names = std::env::var("UN_FLASH_KERNELS").unwrap_or("un_flash48".into());
     let shapes: Vec<[usize; 5]> = match std::env::var("UN_FLASH_SHAPES") {
         Ok(v) => v
@@ -577,8 +575,24 @@ fn un_flash_bench() {
             .collect(),
         Err(_) => vec![[2, 4096, 4096, 8, 40], [2, 4096, 77, 8, 40]],
     };
+    flash_cases(&b, &shapes, Some(&names));
+}
+
+/// Partial query and key blocks, head padding, and the VAE's 512-wide head split over four groups.
+#[test]
+fn un_flash_matches_reference() {
+    let Ok(b) = MetalBackend::new() else { return };
+    if b.mma().is_none() {
+        return;
+    }
+    let shapes = [40, 64, 80, 96, 128, 160, 512].map(|d| [2, 37, 77, 2, d]);
+    flash_cases(&b, &shapes, None);
+}
+
+fn flash_cases(be: &MetalBackend, shapes: &[[usize; 5]], kernels: Option<&str>) {
+    let f = Fns::new(be);
     let mut seed = 7u64;
-    for &[nb, tq, tk, heads, dh] in &shapes {
+    for &[nb, tq, tk, heads, dh] in shapes {
         let d = head_pad(dh).unwrap();
         let ks = tk.next_multiple_of(64);
         let qrows = nb * tq + 512;
@@ -626,16 +640,19 @@ fn un_flash_bench() {
         let kr: Vec<f64> = (0..tk * dh).map(|i| get(&bk, i / dh, i % dh)).collect();
         let vr: Vec<f64> = (0..tk * dh).map(|i| get(&bv, i / dh, i % dh)).collect();
         let want = attn_ref(&qr, &kr, &vr, dh, 1.0 / (dh as f64).sqrt());
-        for name in names.split(',') {
+        let default = format!("un_flash{d}");
+        for name in kernels.unwrap_or(&default).split(',') {
             let pp = be.named_pipeline(name).unwrap();
-            let qtg = if name.contains("_m32") || name == "un_flash48" || name == "un_flash64" {
+            let qtg = if !be.mma().unwrap().units {
+                32
+            } else if name.contains("_m32") || name == "un_flash48" || name == "un_flash64" {
                 128
             } else {
                 64
             };
-            let reps = 20;
+            let (trials, reps) = if kernels.is_some() { (3, 20) } else { (1, 1) };
             let mut best = f64::MAX;
-            for _ in 0..3 {
+            for _ in 0..trials {
                 let t = std::time::Instant::now();
                 let parts = [std::ops::Range { start: 0, end: reps }];
                 let (ok, _) = run_concurrent(be, &f, &parts, |e, r| {
@@ -659,6 +676,9 @@ fn un_flash_bench() {
             let err = first.as_ref().map_or(0.0, |r| rel(&out, r));
             let got: Vec<f64> = (0..rq * dh).map(|i| out[(i / dh) * heads * dh + hh * dh + i % dh] as f64).collect();
             let eref = rel64(&got, &want);
+            if kernels.is_none() {
+                assert!(eref < 1e-3, "head width {dh}, relative L2 error {eref:.2e}");
+            }
             eprintln!(
                 "{nb} x {tq:5} q x {tk:5} k x {heads} heads of {dh:3}: {name:14} {:7.3} ms {:6.1} G scores/s, rel {err:.2e}, f64 {eref:.2e}",
                 best * 1e3,
@@ -667,6 +687,11 @@ fn un_flash_bench() {
             if first.is_none() {
                 first = Some(out);
             }
+        }
+        let release: MsgVoid = be.o.msg_send();
+        for buf in [bq, bk, bv, bo] {
+            // SAFETY: each buffer was created by ensure and the pass has completed.
+            unsafe { release(buf.id, be.sels.release) };
         }
     }
 }

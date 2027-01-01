@@ -89,6 +89,18 @@ relative-position bias while computing attention. On an M3 Ultra, SD-Turbo's
 layer by layer. The relative RMS difference in the text context was 0.00060–0.00077.
 Use `OXINFER_CLIP_DEVICE_PASS=0` or `OXINFER_T5_DEVICE_PASS=0` to disable one plan.
 
+The UNet and VAE also run whole passes on the SIMD-group kernels
+(`src/metal_unet_sg.metal`). Each threadgroup handles a 64 × 64 convolution tile
+or 32 attention queries. The projections, activation buffers and cached
+cross-attention keys and values use the same layouts as the matrix-unit path.
+The same `gpu_pass=0` and `OXINFER_SD_GPU_PASS=0` controls apply.
+
+With SD-Turbo VAE weights on an M3 Ultra, a warm 512 × 512 decode of a fixed
+synthetic latent took 212 ms, down from 702 ms op by op. The two outputs
+agreed to 77.5 dB PSNR before conversion to bytes. Encoding a synthetic
+512 × 512 RGB image took 107–108 ms, down from 465–478 ms, with a relative
+RMS difference of 0.00032 in the latent means.
+
 **Why FLUX.1's encoder is further off.** Against the encoder in float32 on the CPU (1024x1024,
 the same picture), stage by stage (both paths stopped after each down block and around the middle
 block in a debugging build; relative L2 of the activations):

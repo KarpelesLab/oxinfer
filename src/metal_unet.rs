@@ -4,14 +4,15 @@
 //! activations, nine taps accumulated into one tile; strided ones, narrow inputs and the small
 //! levels through an unfolded copy; tiles past the last full wave split, [`plan`]), attention as
 //! fused flash kernels over heads padded to 64 / 96 / 128 / 160, the norms and the GEGLU as row
-//! kernels writing the GEMMs' half inputs. Without matrix units there is no session (the per-op
-//! path runs instead).
+//! kernels writing the GEMMs' half inputs. Earlier Apple GPUs use the same graph with
+//! SIMD-group matrices (`metal_unet_sg.metal`), 64-row GEMM tiles and 32-query flash groups.
 
 use super::decode::{FastEnc, Fns, run_concurrent};
 use super::*;
 use crate::gpu::unet::{Attn, Graph, Item, Lin, Norm, Op, Session, Transformer};
 use std::collections::HashMap;
 
+pub(crate) const SIMD_SRC: &str = include_str!("metal_unet_sg.metal");
 pub(crate) const SRC: &str = include_str!("metal_unet.metal");
 
 /// Ops per command buffer (the GPU starts on the first while the rest is encoded).
@@ -53,6 +54,7 @@ impl DBuf {
 }
 
 struct Pipes {
+    simd: bool,
     stats: Id,
     fin: Id,
     prep: Id,
@@ -230,9 +232,22 @@ unsafe impl Send for MetalUnet {}
 impl MetalBackend {
     /// [`crate::gpu::Backend::unet_session`].
     pub(crate) fn unet_session_impl(&'static self) -> Option<Box<dyn Session>> {
-        self.mma().filter(|m| m.units)?;
-        let pipe = |n: &str| self.named_pipeline(n);
+        let simd = !self.mma()?.units;
+        let pipe = |n: &str| {
+            self.named_pipeline(if simd {
+                match n {
+                    "un_gemm" | "un_gemm_m64" => "un_sg_gemm",
+                    _ if n.starts_with("un_gemm_l") => "un_sg_lean",
+                    "un_flash48_m16" => "un_flash48",
+                    "un_flash64_m16" => "un_flash64",
+                    _ => n,
+                }
+            } else {
+                n
+            })
+        };
         let p = Pipes {
+            simd,
             stats: pipe("un_gn_stats")?,
             fin: pipe("un_gn_fin")?,
             prep: pipe("un_prep")?,
@@ -668,7 +683,9 @@ impl Session for MetalUnet {
                     need.at_least(S::Xh, li.rows * c * 2);
                     // A slot (16 bytes) per convolution for its input's largest magnitude.
                     need.at_least(S::Amax, 16 * g.ops.len());
-                    need.at_least(S::Sk, 4 * gpu_cores() * 128 * 64 * 4);
+                    if !self.p.simd {
+                        need.at_least(S::Sk, 4 * gpu_cores() * 128 * 64 * 4);
+                    }
                     if !shifted(*k, *stride, *pad, c, w.n_in, sh, sw) {
                         if w.n_in < k * k * c {
                             return false;
@@ -1095,8 +1112,21 @@ impl Cx<'_, '_> {
         let n_rows = rows.1 - rows.0;
         // Convolutions may split tiles (the scratch for their parts is sized by them), unless
         // independent GEMMs run beside this one (they would share it).
-        let split = split_ok() && matches!(kind, "conv3" | "conv1" | "unfold") && !self.nobar.get();
-        let pl = plan(n_rows, w.n_out, offs.len() * cin, 4 * gpu_cores(), split);
+        let pl = if self.p.simd {
+            // Four 32 x 32 products per group, with no split reduction.
+            let nct = w.n_out.div_ceil(64);
+            Plan {
+                tm: 64,
+                nct,
+                full: n_rows.div_ceil(64) * nct,
+                nrem: 0,
+                rs: 1,
+                kper: cin * offs.len(),
+            }
+        } else {
+            let split = split_ok() && matches!(kind, "conv3" | "conv1" | "unfold") && !self.nobar.get();
+            plan(n_rows, w.n_out, offs.len() * cin, 4 * gpu_cores(), split)
+        };
         let pipe = if pl.tm == 128 { self.p.gemm } else { self.p.gemm_m64 };
         let mut off = [0i32; 9];
         off[..offs.len()].copy_from_slice(offs);
@@ -1138,7 +1168,9 @@ impl Cx<'_, '_> {
         e.bytes(&p, 4);
         e.buf(add.unwrap_or(y), 0, 5);
         e.buf(self.sc(S::Amax), self.amax_off.get(), 6);
-        e.buf(self.sc(S::Sk), 0, 7);
+        if !self.p.simd {
+            e.buf(self.sc(S::Sk), 0, 7);
+        }
         e.dispatch((pl.threadgroups(), 1), 128);
         if pl.nrem > 0 {
             e.barrier();
@@ -1229,7 +1261,7 @@ impl Cx<'_, '_> {
         debug_assert!(ws.len() <= 3 && ws.iter().all(|w| w.0.n_out == w0.n_out && w.0.bias.is_some() == w0.bias.is_some()));
         let nct = w0.n_out.div_ceil(64);
         // 64-row tiles over the short products (measured faster up to 1280 inputs).
-        let tm = if cin <= 1280 || pad.is_some() {
+        let tm = if self.p.simd || cin <= 1280 || pad.is_some() {
             64
         } else {
             plan(rows, w0.n_out * ws.len(), cin, 4 * gpu_cores(), false).tm
@@ -1257,7 +1289,7 @@ impl Cx<'_, '_> {
             nct: nct as u32,
             tm: tm as u32,
             nrem: 0,
-            _p: 0,
+            _p: half as u32, // un_sg_lean serves both output formats.
         };
         e.pipe(match pad {
             Some(_) => {
@@ -1335,7 +1367,7 @@ impl Cx<'_, '_> {
         e.buf(self.sc(S::Gh), 0, 2);
         e.buf(self.cst(), bias.unwrap_or(0), 3);
         e.bytes(&p, 4);
-        e.dispatch((inner.div_ceil(64), rows.div_ceil(64)), 128);
+        e.dispatch((inner.div_ceil(if self.p.simd { 32 } else { 64 }), rows.div_ceil(64)), 128);
         e.barrier();
     }
 
@@ -1513,7 +1545,17 @@ impl Cx<'_, '_> {
             4,
         );
         e.dispatch3(
-            (tq.div_ceil(if wide { 128 } else { 64 }), a.heads * (d / value_chunk(d)), self.nb),
+            (
+                tq.div_ceil(if self.p.simd {
+                    32
+                } else if wide {
+                    128
+                } else {
+                    64
+                }),
+                a.heads * (d / value_chunk(d)),
+                self.nb,
+            ),
             128,
         );
         e.barrier();

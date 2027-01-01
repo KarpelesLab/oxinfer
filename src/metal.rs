@@ -3378,7 +3378,12 @@ impl MetalBackend {
             let mma = std::env::var_os("OXINFER_MMA_SG_SRC")
                 .and_then(|f| std::fs::read_to_string(f).ok())
                 .unwrap_or_else(|| MMA_SHADER_SRC.to_string());
-            format!("#define GTM {MMA_GTM}\n#define MMA_UNITS 0\n{base_src}{mma}{}", extra())
+            format!(
+                "#define GTM {MMA_GTM}\n#define MMA_UNITS 0\n{base_src}{mma}{}{}{}",
+                unet::SRC,
+                unet::SIMD_SRC,
+                extra()
+            )
         };
         let sg_lib = |e: Option<String>| -> Result<(Id, bool, bool, Option<String>)> {
             match compile(&sg_src(), false) {

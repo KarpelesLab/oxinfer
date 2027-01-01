@@ -462,7 +462,7 @@ impl Pipeline {
     }
 
     /// Runs every UNet pass of a step (its guidance branches in one batch) as one device plan
-    /// when the accelerator has one (Metal with matrix units: half-precision GEMM inputs, f32
+    /// when the accelerator has one (Metal uses half-precision GEMM inputs and f32
     /// accumulation), default on; off keeps the per-op path (`OXINFER_SD_GPU_PASS=0` sets the
     /// default off). The C API's and the server's load option `gpu_pass=0|1`. It covers the CLIP
     /// text encoders' whole passes too (`OXINFER_CLIP_DEVICE_PASS=0` turns only those off).

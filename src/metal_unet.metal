@@ -6,7 +6,7 @@
 // GEMMs over the same half rows, computed for every padded row (the border outputs are stored
 // as zeros). The GEMM inputs are half rows without scales (normalized, or activations whose
 // range half holds, as in diffusers' fp16 inference); every product accumulates in f32.
-#if MMA_UNITS
+
 struct UGEO { uint h; uint w; uint G; uint P; };
 inline uint un_prow(UGEO g, uint b, uint y, uint x) { return g.G + b * g.P + (y + 1) * (g.w + 2) + x + 1; }
 // Padded row r -> (image, y, x); false on a border or guard row.
@@ -189,6 +189,7 @@ inline void un_store(constant UG& p, uint o, uint r, float v, device float* y, d
     if (p.add != 0) v += addb[(ulong)dst * p.ldy + o];
     y[(ulong)dst * p.ldy + o] = v;
 }
+#if MMA_UNITS
 template <int TMR, int TN = 64>
 inline void un_gemm_body(device const bfloat* w, device const half* xh, device float* y, device const float* bias, device const float* addb,
                          device const uint* amax, device float* part, constant UG& p, uint g) {
@@ -280,6 +281,7 @@ kernel void NAME(device const bfloat* w [[buffer(0)]], device const half* xh [[b
                  device const uint* amax [[buffer(6)]], device float* part [[buffer(7)]], uint tg [[threadgroup_position_in_grid]]) { \
     un_gemm_body<TMR>(w, xh, y, bias, addb, amax, part, p, tg); }
 UN_GEMM(un_gemm, 128) UN_GEMM(un_gemm_m64, 64)
+#endif
 // The split tiles' parts (un_gemm_body) summed and stored. One thread per output of those tiles.
 kernel void un_gemm_red(device float* y [[buffer(2)]], device const float* bias [[buffer(3)]], constant UG& p [[buffer(4)]],
                         device const float* addb [[buffer(5)]], device const uint* amax [[buffer(6)]], device const float* part [[buffer(7)]],
@@ -295,6 +297,7 @@ kernel void un_gemm_red(device float* y [[buffer(2)]], device const float* bias 
     un_store(p, o, r, v * inv, y, bias, addb);
 }
 
+#if MMA_UNITS
 // The 1x1 GEMMs of the transformers and attention (one tap, whole tiles, no scaling, one bias
 // for all rows) with nothing else in their tiles: un_gemm_body's general epilogue (split parts,
 // per-image biases, the scale, a residual's registers kept whether or not it is read) costs
@@ -366,6 +369,7 @@ UN_GEMM_LEAN(un_gemm_lh, 128, true, false) UN_GEMM_LEAN(un_gemm_lh_m64, 64, true
 UN_GEMM_LEAN(un_gemm_lha, 128, true, true) UN_GEMM_LEAN(un_gemm_lha_m64, 64, true, true)
 UN_GEMM_LEAN(un_gemm_lpa_m64, 64, false, true, true)
 
+#endif
 // Layer norm of f32 rows of c (c % 4 == 0, c <= 2048) into half rows. One SIMD-group per row.
 struct ULN { uint c; uint rows; float eps; uint _p; };
 kernel void un_ln(device const float* x [[buffer(0)]], device half* out [[buffer(1)]], device const float* gb [[buffer(2)]],
@@ -405,6 +409,7 @@ inline float un_erf(float x) {
     float y = 1.0f - (((((1.061405429f * t - 1.453152027f) * t) + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t * exp(-x * x);
     return copysign(y, x);
 }
+#if MMA_UNITS
 // The feed-forward's first GEMM with its GEGLU (rows of `ldw` halves, weights of 2 n_out
 // outputs: values then gates, as un_gemm_body's): a tile's value outputs o and gate outputs
 // n_out + o accumulate side by side, and value * gelu(gate) goes out as half rows of n_out (ldy
@@ -447,6 +452,7 @@ kernel void un_gemm_geglu(device const bfloat* w [[buffer(0)]], device const hal
     ch.store(Y.slice(o0, t0));
 }
 
+#endif
 // Concatenation of the channels of two padded f32 tensors of one geometry.
 struct UCC { uint ca; uint cb; uint rows; uint _p; };
 kernel void un_concat(device const float* a [[buffer(0)]], device const float* b [[buffer(1)]], device float* out [[buffer(2)]],
@@ -479,6 +485,7 @@ kernel void un_concat(device const float* a [[buffer(0)]], device const float* b
 #define UN_LAZY 5.0f
 #define UN_PSCALE 1024.0f
 struct UFA { uint tq; uint tk; uint qs; uint ks; uint heads; uint dh; uint o_ld; float scale; };
+#if MMA_UNITS
 template <int D, int DV, int MQ, int KB>
 inline void un_flash_body(device const half* q, device const half* k, device const half* v, device half* o, constant UFA& p,
                           threadgroup float* T, uint3 tg, uint sg) {
@@ -576,9 +583,9 @@ UN_FLASH(un_flash48, 48, 48, 32, 64) UN_FLASH(un_flash48_m16, 48, 48, 16, 64) UN
 UN_FLASH(un_flash64_m16, 64, 64, 16, 64) UN_FLASH(un_flash80, 80, 80, 16, 64) UN_FLASH(un_flash96, 96, 96, 16, 64)
 UN_FLASH(un_flash128, 128, 128, 16, 64) UN_FLASH(un_flash160, 160, 160, 16, 64) UN_FLASH(un_flash512, 512, 128, 16, 32)
 
+#endif
 // f32 rows to half rows (n4 float4s each).
 kernel void un_half(device const float* x [[buffer(0)]], device half* out [[buffer(1)]], constant uint& n [[buffer(2)]],
                     uint i [[thread_position_in_grid]]) {
     if (i < n) ((device half4*)out)[i] = half4(((device const float4*)x)[i]);
 }
-#endif
