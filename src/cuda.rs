@@ -2539,6 +2539,8 @@ pub struct CudaBackend {
     /// format together. Independent formats can compile in parallel. The loaded modules live
     /// as long as the backend. A failed compile or load caches None.
     gg: GgCache,
+    /// Immutable UNet / ViT / CLIP kernels, shared by all models and their adapter variants.
+    unet: std::sync::OnceLock<Option<flux::unet::Funcs>>,
     /// Row-only modules for native matrices. Each has its own source and cache file.
     packed_rows: std::sync::OnceLock<Option<RowKernels>>,
     bf16_rows: std::sync::OnceLock<Option<RowKernels>>,
@@ -2726,6 +2728,7 @@ impl CudaBackend {
             host_rows: integrated != 0 && host_pages != 0 && std::env::var("OXINFER_CUDA_HOST_ROWS").map_or(true, |v| v != "0"),
             wcache: Default::default(),
             gg: gg_cache(),
+            unet: Default::default(),
             packed_rows: Default::default(),
             bf16_rows: Default::default(),
             quant_rows: Default::default(),
@@ -5745,7 +5748,17 @@ impl Backend for CudaBackend {
         flux::CudaFlux::new(self).map(|s| Box::new(s) as Box<dyn crate::gpu::dit::Sd3Session>)
     }
 
+    fn clip_session(&'static self) -> Option<Box<dyn crate::gpu::dit::ClipSession>> {
+        if crate::gpu::exact() || crate::sd::ops::gpu_check::on() {
+            return None;
+        }
+        flux::unet::CudaUnet::new(self).map(|s| Box::new(s) as Box<dyn crate::gpu::dit::ClipSession>)
+    }
+
     fn unet_session(&'static self) -> Option<Box<dyn crate::gpu::unet::Session>> {
+        if std::env::var("OXINFER_SD_UNET_GPU").is_ok_and(|v| v == "0") {
+            return None;
+        }
         flux::unet::CudaUnet::new(self).map(|s| Box::new(s) as Box<dyn crate::gpu::unet::Session>)
     }
 

@@ -388,8 +388,8 @@ impl ClipText {
         self.proj.as_ref().map_or(self.hidden, |p| p.n_out)
     }
 
-    /// Whether encodes run as one device pass where the device has a CLIP plan (Metal with
-    /// matrix units; the default unless `OXINFER_CLIP_DEVICE_PASS=0`), else layer by layer.
+    /// Run the encoder as a single pass on CUDA or Metal with matrix units when supported.
+    /// The default is on unless `OXINFER_CLIP_DEVICE_PASS=0`. Other cases run layer by layer.
     pub fn set_device_passes(&self, on: bool) {
         self.device_passes.store(on, std::sync::atomic::Ordering::Relaxed);
         if !on {

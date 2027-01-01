@@ -14,14 +14,19 @@
 //! values scaled per head into float16's range. What sits between (`cuda_unet.cu`): layer norms, GEGLU,
 //! biases and residuals, concatenations. Group-norm statistics are summed in float64.
 //!
+//! The same pre-LayerNorm transformer used for ViT also runs CLIP text encoders. Their
+//! 64-channel causal attention uses f32 scores over at most 128 tokens, and SDXL can
+//! request the residual stream before the last block alongside the normalized output.
+//!
 //! Declined (the caller runs its per-operation path): a layer without a device copy in a format
 //! the GEMM takes, a VAE attention op, heads wider than 128, an activation of 32768 or more (the halves'
 //! range), not enough device memory; `gpu::exact` and `OXINFER_GPU_CHECK`; and
-//! `OXINFER_SD_UNET_GPU=0`.
+//! `OXINFER_SD_UNET_GPU=0` for UNet / ViT or `OXINFER_CLIP_DEVICE_PASS=0` for CLIP.
 
 use super::{AttP, F, MAX_DYNAMIC_SHARED, flash_smem, weight_kernels};
 use crate::cuda::{CudaBackend, GemmP, GgKernels, Wg};
-use crate::gpu::unet::{Attn, Graph, Item, Lin, Norm, Op, Session, Vit};
+use crate::gpu::dit;
+use crate::gpu::unet::{Attn, Graph, Item, Lin, Norm, Op, Session, Vit, VitLayer};
 use std::collections::HashMap;
 use std::ffi::{CString, c_int, c_void};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -36,6 +41,8 @@ static PASS_NS: AtomicU64 = AtomicU64::new(0);
 /// The ViT encoder passes ([`Session::vit`]).
 static VIT_PASSES: AtomicU64 = AtomicU64::new(0);
 static VIT_NS: AtomicU64 = AtomicU64::new(0);
+static CLIP_PASSES: AtomicU64 = AtomicU64::new(0);
+static CLIP_NS: AtomicU64 = AtomicU64::new(0);
 
 /// The stages of a pass's profile.
 const STAGES: [&str; 5] = ["upload / download", "gemm", "attention", "norms / taps", "bias / residual / glu"];
@@ -45,7 +52,8 @@ static STAGE_NS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// [`crate::gpu::profiling`] the device time per stage (each stage then waits for the device).
 pub(in crate::cuda) fn report() -> Option<String> {
     let (n, nv) = (PASSES.load(Relaxed), VIT_PASSES.load(Relaxed));
-    if n + nv == 0 {
+    let nc = CLIP_PASSES.load(Relaxed);
+    if n + nv + nc == 0 {
         return None;
     }
     let ms = |a: &AtomicU64| a.load(Relaxed) as f64 / 1e6;
@@ -56,8 +64,11 @@ pub(in crate::cuda) fn report() -> Option<String> {
     if nv > 0 {
         lines.push(format!("vit encoder: {nv} whole passes, {:.1} ms each", ms(&VIT_NS) / nv as f64));
     }
+    if nc > 0 {
+        lines.push(format!("clip text: {nc} whole passes, {:.1} ms each", ms(&CLIP_NS) / nc as f64));
+    }
     let mut s = lines.join("\n");
-    let n = n + nv;
+    let n = n + nv + nc;
     if STAGE_NS.iter().any(|a| a.load(Relaxed) != 0) {
         for (name, a) in STAGES.iter().zip(&STAGE_NS) {
             s.push_str(&format!("\n    {name:22} {:9.1} ms a pass", ms(a) / n as f64));
@@ -95,14 +106,15 @@ fn note(why: &str) {
 }
 
 #[derive(Clone, Copy)]
-struct Funcs {
+pub(in crate::cuda) struct Funcs {
     gn_stats: F,
     im2col: F,
     epi: F,
     concat: F,
     ln: F,
     geglu: F,
-    gelu_tanh: F,
+    gelu: F,
+    clip_attn: F,
     qk: F,
     vscale: F,
     v: F,
@@ -242,9 +254,20 @@ impl Drop for CudaUnet {
 
 impl CudaUnet {
     pub(in crate::cuda) fn new(be: &'static CudaBackend) -> Option<Self> {
-        if std::env::var("OXINFER_SD_UNET_GPU").is_ok_and(|v| v == "0") || !be.bind() {
+        if !be.bind() {
             return None;
         }
+        let f = (*be.unet.get_or_init(|| Self::kernels(be)))?;
+        Some(Self {
+            be,
+            f,
+            scratch: [(0, 0); S::N as usize],
+            pool: Vec::new(),
+            no80: false,
+        })
+    }
+
+    fn kernels(be: &CudaBackend) -> Option<Funcs> {
         let src = format!(
             "#define FLASH_BIAS 1\n{}\n{}\n{}",
             include_str!("minimax_h3/cuda.cu"),
@@ -268,14 +291,15 @@ impl CudaUnet {
                 .filter(|&f| unsafe { be.cu.cuFuncSetAttribute(f, MAX_DYNAMIC_SHARED, flash_smem(hd, 64, 2) as c_int) } == 0)
                 .unwrap_or(std::ptr::null_mut())
         };
-        let f = Funcs {
+        Some(Funcs {
             gn_stats: get("u_gn_stats")?,
             im2col: get("u_im2col")?,
             epi: get("u_epi")?,
             concat: get("u_concat")?,
             ln: get("u_ln")?,
             geglu: get("u_geglu")?,
-            gelu_tanh: get("u_gelu_tanh")?,
+            gelu: get("u_gelu")?,
+            clip_attn: get("u_clip_attn")?,
             qk: get("u_qk")?,
             vscale: get("u_vscale")?,
             v: get("u_v")?,
@@ -286,13 +310,6 @@ impl CudaUnet {
                 attn("u_attn128", 128),
             ],
             unpad: get("u_unpad")?,
-        };
-        Some(Self {
-            be,
-            f,
-            scratch: [(0, 0); S::N as usize],
-            pool: Vec::new(),
-            no80: false,
         })
     }
 
@@ -913,10 +930,17 @@ impl CudaUnet {
         Ok(())
     }
 
-    /// [`Session::vit`]: the residual stream of every image in `S::H`, each layer's norms into
-    /// `S::Hn`, the attention as the transformers' self-attention (`Self::attend`), the MLP's
-    /// hidden rows in `S::G` / `S::Gi`, the last norm into `S::Hn`.
-    fn run_vit(&mut self, m: &Vit, xs: &[&[f32]], out: &mut [Vec<f32>]) -> Result<(), String> {
+    /// Pre-LN encoders use the same projections, residuals, norms and bias handling.
+    /// SigLIP attends over every patch of each image. CLIP attends only to tokens
+    /// up to and including the query, and can also return the penultimate layer.
+    fn run_encoder(
+        &mut self,
+        m: &Vit,
+        xs: &[&[f32]],
+        out: &mut [Vec<f32>],
+        clip_gelu: Option<bool>,
+        mut penultimate: Option<&mut Vec<f32>>,
+    ) -> Result<(), String> {
         let be = self.be;
         let (nb, ch) = (xs.len(), m.dim);
         if crate::gpu::exact() || crate::sd::ops::gpu_check::on() {
@@ -969,14 +993,16 @@ impl CudaUnet {
                 return Err(shape());
             }
             let inner = fc1.n_out;
-            let plane = nb * a.heads * n * hd / 2 * 4;
-            for s in [S::Qp, S::QpL, S::Kp, S::KpL] {
-                at_least(s, plane);
+            if clip_gelu.is_none() {
+                let plane = nb * a.heads * n * hd / 2 * 4;
+                for s in [S::Qp, S::QpL, S::Kp, S::KpL] {
+                    at_least(s, plane);
+                }
+                let nk = n.next_multiple_of(64);
+                at_least(S::Vp, nb * a.heads * hd * nk / 2 * 4);
+                at_least(S::VpL, nb * a.heads * hd * nk / 2 * 4);
+                at_least(S::Vs, nb * a.heads * 4);
             }
-            let nk = n.next_multiple_of(64);
-            at_least(S::Vp, nb * a.heads * hd * nk / 2 * 4);
-            at_least(S::VpL, nb * a.heads * hd * nk / 2 * 4);
-            at_least(S::Vs, nb * a.heads * 4);
             at_least(S::A, rows * a.heads * hd * 4);
             at_least(S::G, rows * inner * 4);
             at_least(S::Gi, rows * inner * 4);
@@ -1046,10 +1072,21 @@ impl CudaUnet {
             prof.mark(4);
             ok
         };
+        // u_gelu: tanh for SigLIP, QuickGELU or erf for CLIP.
+        let kind = clip_gelu.map_or(0u32, |gelu| if gelu { 2 } else { 1 });
         let mut ok = true;
-        for l in &layers {
+        for (i, l) in layers.iter().enumerate() {
             if !ok {
                 break;
+            }
+            if i + 1 == layers.len()
+                && let Some(p) = penultimate.take()
+            {
+                p.resize(rows * ch, 0.0);
+                if !be.dtoh(p, hb) {
+                    return Err(fail());
+                }
+                prof.mark(0);
             }
             let [q, k, v, o] = &l.w;
             ok &= ln(hb, &l.n[0], hn);
@@ -1064,7 +1101,16 @@ impl CudaUnet {
                 bv: cf(l.a.bv as usize),
                 ..l.a
             };
-            ok &= self.attend(&a, qb, kb, vb, nb, n, n, ch);
+            ok &= if clip_gelu.is_some() {
+                be.launch(
+                    f.clip_attn,
+                    (ru, a.heads as u32),
+                    256,
+                    &mut args![qb, kb, vb, a.bq, a.bk, a.bv, cu, self.sc(S::A), flag],
+                )
+            } else {
+                self.attend(&a, qb, kb, vb, nb, n, n, ch)
+            };
             prof.mark(2);
             let src = if a.dh != a.hd {
                 let (hu, du, hdu) = (a.heads as u32, a.dh as u32, a.hd as u32);
@@ -1083,7 +1129,7 @@ impl CudaUnet {
             ok &= self.gemm(&l.fc1, hn, ch, rows, gb, inner, false);
             prof.mark(1);
             let (iu, b1) = (inner as u32, l.fb[0].map_or(0, cf));
-            ok &= be.launch(f.gelu_tanh, (ew(inner), ru), 256, &mut args![gb, b1, iu, gi, flag]);
+            ok &= be.launch(f.gelu, (ew(inner), ru), 256, &mut args![gb, b1, iu, gi, flag, kind]);
             prof.mark(4);
             ok &= self.gemm(&l.fc2, gi, inner, rows, hb, ch, true);
             prof.mark(1);
@@ -1107,8 +1153,13 @@ impl CudaUnet {
             o.clear();
             o.extend_from_slice(chunk);
         }
-        VIT_PASSES.fetch_add(1, Relaxed);
-        VIT_NS.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+        let (passes, ns) = if clip_gelu.is_some() {
+            (&CLIP_PASSES, &CLIP_NS)
+        } else {
+            (&VIT_PASSES, &VIT_NS)
+        };
+        passes.fetch_add(1, Relaxed);
+        ns.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
         Ok(())
     }
 
@@ -1214,6 +1265,70 @@ struct At2 {
     bv: u64,
 }
 
+/// Borrow a CLIP pre-LN stack as a ViT. The SD loader supplies bf16 weights
+/// with any adapters already merged. Decline layers with extra transformations.
+fn clip_layers<'a>(m: &'a dit::ClipModel) -> Option<Vit<'a>> {
+    let norm = |[gamma, beta]: [&'a [f32]; 2]| Norm {
+        gamma,
+        beta,
+        eps: m.eps,
+        groups: 0,
+    };
+    fn lin<'a>(l: &'a dit::Lin) -> Option<Lin<'a>> {
+        let crate::gpu::WeightRef::Bf16(w) = l.w else { return None };
+        if l.side.is_some() || l.rot.is_some() {
+            return None;
+        }
+        Some(Lin {
+            w: crate::gpu::WeightRef::Bf16(w),
+            dev: l.dev,
+            n_out: l.n_out,
+            n_in: l.n_in,
+            bias: l.bias,
+        })
+    }
+    let mut layers = Vec::with_capacity(m.blocks.len());
+    for b in &m.blocks {
+        layers.push(VitLayer {
+            ln1: norm(b.ln1),
+            attn: Attn {
+                q: lin(&b.q)?,
+                k: lin(&b.k)?,
+                v: lin(&b.v)?,
+                o: lin(&b.o)?,
+                heads: m.heads,
+            },
+            ln2: norm(b.ln2),
+            fc1: lin(&b.fc1)?,
+            fc2: lin(&b.fc2)?,
+        });
+    }
+    Some(Vit {
+        dim: m.dim,
+        layers,
+        final_norm: norm(m.final_ln),
+    })
+}
+
+impl dit::ClipSession for CudaUnet {
+    fn forward(&mut self, m: &dit::ClipModel, x: &[f32], t: usize, penultimate: Option<&mut Vec<f32>>, out: &mut Vec<f32>) -> bool {
+        if !(1..=128).contains(&t) || m.heads.checked_mul(64) != Some(m.dim) || m.dim.checked_mul(t) != Some(x.len()) || m.blocks.is_empty()
+        {
+            return false;
+        }
+        let Some(layers) = clip_layers(m) else { return false };
+        match self.run_encoder(&layers, &[x], std::slice::from_mut(out), Some(m.gelu), penultimate) {
+            Ok(()) => true,
+            Err(why) => {
+                if !why.is_empty() {
+                    note(&format!("CLIP: {why}"));
+                }
+                false
+            }
+        }
+    }
+}
+
 impl Session for CudaUnet {
     fn forward(&mut self, g: &Graph, items: &[Item], out: &mut [Vec<f32>]) -> bool {
         match self.run(g, items, out) {
@@ -1228,7 +1343,7 @@ impl Session for CudaUnet {
     }
 
     fn vit(&mut self, m: &Vit, xs: &[&[f32]], out: &mut [Vec<f32>]) -> bool {
-        match self.run_vit(m, xs, out) {
+        match self.run_encoder(m, xs, out, None, None) {
             Ok(()) => true,
             Err(why) => {
                 if !why.is_empty() {

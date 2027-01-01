@@ -524,6 +524,20 @@ GEMMs, 86 ms in attention, 34 ms in norms and tap rows and 22 ms in the rest. Th
 every product twice (the split operands): single halves, as Metal's plan takes them, would
 roughly halve that but move the images; not done.
 
+**CLIP text encoding on CUDA** now keeps the activations on the device across layers.
+It handles causal attention with 64 channels per head, up to 128 tokens, QuickGELU or
+erf GELU, and SDXL's penultimate hidden state. Unsupported shapes, exact mode and
+`OXINFER_GPU_CHECK=1` use the per-operation path. Set `OXINFER_CLIP_DEVICE_PASS=0`
+to select it explicitly. The first use can compile the shared UNet and CLIP module
+with NVRTC, which took about 3 s on a DGX Spark with an empty kernel cache.
+
+On that Spark (GB10), SD-Turbo at 512x512 with one step, guidance 0 and seed 42 took
+**12.9 ms** for text encoding, down from **88.5 ms**. Median time for the entire image
+fell from 394 to 313 ms over 12 warm images per build, alternating the builds in ABBA
+order and excluding the first image of each run. The images differed by at most 1 in
+255 per channel (85.4 dB PSNR). Across three prompts the largest relative L2 error
+of the final hidden state was 2.54e-6 against the per-operation path.
+
 **Loading** the float32 checkpoints then took longer than the rest of a Turbo run. Reading a
 tensor (and faulting its pages in), turning it into float32, reordering a convolution's kernel
 into rows and rounding to bf16 now run over chunks of 256k values on the thread pool instead

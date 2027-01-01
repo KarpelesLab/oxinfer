@@ -135,16 +135,50 @@ extern "C" __global__ void __launch_bounds__(256) u_geglu(const float* g, const 
     out[(u64)r * n + j] = y;
 }
 
-// ---- out[r][j] = gelu(g[r][j] + b[j]) in its tanh form (`kernels::gelu_tanh`: x / (1 + e^(-2u)),
-// u = sqrt(2 / pi) (x + 0.044715 x^3)), rows of n. Grid (ceil(n / 256), rows).
-extern "C" __global__ void __launch_bounds__(256) u_gelu_tanh(const float* g, const float* bias, u32 n, float* out, u32* flag) {
+// ---- out[r][j] = gelu(g[r][j] + b[j]). SigLIP uses the tanh approximation (0),
+// CLIP uses QuickGELU (1) or erf (2). Grid (ceil(n / 256), rows).
+extern "C" __global__ void __launch_bounds__(256) u_gelu(const float* g, const float* bias, u32 n, float* out, u32* flag, u32 kind) {
     u32 r = blockIdx.y, j = blockIdx.x * 256 + threadIdx.x;
     if (j >= n) return;
     float x = g[(u64)r * n + j] + (bias ? bias[j] : 0.f);
-    float u = 2.f * 0.7978846f * (x + 0.044715f * x * x * x);
-    float y = x / (1.f + expf(-u));
+    float y;
+    if (kind == 2) {
+        y = 0.5f * x * (1.f + erff(x * 0.70710678118654752f));
+    } else {
+        float u = kind == 1 ? 1.702f * x : 2.f * 0.7978846f * (x + 0.044715f * x * x * x);
+        y = x / (1.f + expf(-u));
+    }
     u_check(y, flag);
     out[(u64)r * n + j] = y;
+}
+
+// CLIP text attention, up to 128 tokens with 64 channels per head. Each block handles
+// one query and one head. Keep the scores in shared memory and include the projection
+// biases here, avoiding the packing and padding of the longer image sequences.
+extern "C" __global__ void __launch_bounds__(256) u_clip_attn(const float* q, const float* k, const float* v,
+        const float* bq, const float* bk, const float* bv, u32 dim, float* out, u32* flag) {
+    __shared__ float scores[128], red[256];
+    u32 i = blockIdx.x, h = blockIdx.y * 64, tid = threadIdx.x, lane = tid & 31;
+    u32 d = h + lane;
+    float q0 = q[i * dim + d] + bq[d], q1 = q[i * dim + d + 32] + bq[d + 32];
+    for (u32 j = tid >> 5; j <= i; j += 8) {
+        float a = k[j * dim + d] + bk[d], b = k[j * dim + d + 32] + bk[d + 32];
+        float dot = warp_sum(q0 * a + q1 * b);
+        if (lane == 0) scores[j] = dot * 0.125f;
+    }
+    __syncthreads();
+    float s = tid <= i ? scores[tid] : -__int_as_float(0x7f800000);
+    float m = block_max256(s, red);
+    float p = expf(s - m);
+    float sum = block_sum256(p, red);
+    if (tid <= i) scores[tid] = p / sum;
+    __syncthreads();
+    if (tid < 64) {
+        float y = 0.f;
+        for (u32 j = 0; j <= i; j++) y += scores[j] * (v[j * dim + h + tid] + bv[h + tid]);
+        u_check(y, flag);
+        out[i * dim + h + tid] = y;
+    }
 }
 
 // ---- queries or keys as pairs of half planes: rows of src (xs floats apart, nr rows per image

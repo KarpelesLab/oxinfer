@@ -482,3 +482,88 @@ fn vit_matches_reference() {
     assert!(sess.vit(&m, &refs, &mut wide));
     assert!(wide == out, "heads padded to 96, not 80: other bits");
 }
+
+/// Encoder activations, causal masking and SDXL's unnormalized penultimate state.
+#[test]
+fn clip_matches_reference() {
+    use crate::gpu::dit::{ClipBlock, ClipModel};
+    let Some(be) = cuda() else { return };
+    let mut sess = be.clip_session().expect("CLIP text plan");
+    const C: usize = 128;
+    let mut seed = 27u64;
+    let norms = [0, 1, 2].map(|_| NormW::new(C, &mut seed));
+    let proj = [0, 1, 2, 3].map(|_| W::new(be, C, C, 0.1, &mut seed));
+    let fc1 = W::new(be, C * 2, C, 0.2, &mut seed);
+    let fc2 = W::new(be, C, C * 2, 0.15, &mut seed);
+    fn lin(w: &W) -> dit::Lin<'_> {
+        dit::Lin {
+            w: WeightRef::Bf16(&w.w),
+            dev: &w.dev,
+            n_out: w.n_out,
+            n_in: w.n_in,
+            bias: Some(&w.b),
+            side: None,
+            side_gains: Vec::new(),
+            rot: None,
+        }
+    }
+    let block = || ClipBlock {
+        ln1: [&norms[0].g, &norms[0].b],
+        q: lin(&proj[0]),
+        k: lin(&proj[1]),
+        v: lin(&proj[2]),
+        o: lin(&proj[3]),
+        ln2: [&norms[1].g, &norms[1].b],
+        fc1: lin(&fc1),
+        fc2: lin(&fc2),
+    };
+    let mut model = ClipModel {
+        dim: C,
+        heads: 2,
+        eps: 1e-5,
+        gelu: false,
+        blocks: vec![block(), block()],
+        final_ln: [&norms[2].g, &norms[2].b],
+    };
+    let (mut out, mut pen) = (Vec::new(), Vec::new());
+    for (n, gelu) in [(77, true), (128, false), (1, false)] {
+        model.gelu = gelu;
+        let mut x: Vec<f32> = (0..n * C).map(|_| rnd(&mut seed) * 2.0).collect();
+        assert!(sess.forward(&model, &x, n, Some(&mut pen), &mut out));
+        for i in 0..2 {
+            let norm = norms[0].apply(&x, C, 0, false);
+            let [q, k, v, o] = &proj;
+            let a = crate::sd::ops::attention(
+                &q.apply(&norm, true),
+                &k.apply(&norm, true),
+                &v.apply(&norm, true),
+                n,
+                n,
+                2,
+                64,
+                true,
+            );
+            add(&mut x, &o.apply(&a, true));
+            let mut f = fc1.apply(&norms[1].apply(&x, C, 0, false), true);
+            for y in &mut f {
+                *y = if gelu {
+                    crate::sd::ops::gelu_erf(*y)
+                } else {
+                    crate::sd::ops::quick_gelu(*y)
+                };
+            }
+            add(&mut x, &fc2.apply(&f, true));
+            if i == 0 {
+                assert_eq!(pen.len(), x.len());
+                assert!(rel(&pen, &x) < 2e-5);
+            }
+        }
+        let expected = norms[2].apply(&x, C, 0, false);
+        assert_eq!(out.len(), expected.len());
+        let error = rel(&out, &expected);
+        eprintln!("CLIP {n} tokens, GELU {gelu}: rel L2 {error:.2e}");
+        assert!(error < 2e-5);
+    }
+    // The causal attention kernel has space for 128 scores per query.
+    assert!(!sess.forward(&model, &vec![0.0; 129 * C], 129, None, &mut out));
+}
