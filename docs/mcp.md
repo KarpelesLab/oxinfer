@@ -147,6 +147,9 @@ To find a chat model for a tool-using agent, call `oxinfer_models` with
 - `video_pipeline` accepts `h3`, `ltx`, `magi2-preview`, `joi` and `longcat-avatar`. For
   example, `{"video_pipeline":"joi","loaded":true}` finds loaded Joi
   aliases without relying on their names.
+- `has_loras:true` finds [Stable Diffusion adapters](#choose-stable-diffusion-adapters)
+  available per request. Use `lora_id` for an exact match in `lora_ids`.
+  Both full and compact model rows include the registered IDs.
 - `listed` means configured. `usable` includes routable models that the
   server can admit [on request](server.md#models-on-request). A configured
   model can still need a download.
@@ -301,7 +304,7 @@ emitted by a chat model are for the caller to handle.
 | `oxinfer_embeddings`, `oxinfer_rerank` | Embed `input` or rank `documents` against a `query` with a cross-encoder or text embedding model. Use `include` for [extra vectors](embeddings.md#optional-embedding-outputs) or `weights` for [hybrid retrieval](embeddings.md#ranking-documents) with BGE-M3 |
 | `oxinfer_decide` | JEV or GEV `state`, `question` and `kind` (`noul`, `score` or `choice`). For `choice`, include `options` |
 | `oxinfer_systemone`, `oxinfer_perturbations` | Clef-2 `state` and `questions`, or CellGemma `decoder` and perturbation fields |
-| `oxinfer_generate_image`, `oxinfer_edit_image` | `prompt`, optional `size`, `steps`, `seed`. Edits require `image` and can take a `mask` |
+| `oxinfer_generate_image`, `oxinfer_edit_image` | `prompt`, optional `size`, `steps`, `seed`. Edits require `image` and can take a `mask`. Pass `loras` for models that advertise `lora_ids` |
 | `oxinfer_transcribe`, `oxinfer_translate` | `file` or array of files, optional `language` and `response_format` |
 | `oxinfer_voices`, `oxinfer_speech` | List voices with `model` alone. Synthesize `input` with an optional `voice` as WAV |
 | `oxinfer_world` | [Export a 3D scene](hunyuan-world.md#export-a-3d-scene-over-http) from a panorama in `image`. Supply a Depth Pro `model` or a `depth_map`, optionally `sky_mask` and `foreground_masks` |
@@ -374,6 +377,29 @@ or a `data:` URL in supported fields. JSON objects appear in
 MCP content blocks. A `content_index` in metadata points to the
 corresponding block. Video and other binary results use an embedded
 resource with a base64 `blob`.
+
+### Choose Stable Diffusion adapters
+
+Call `oxinfer_models` with `{"action":"oxinfer_generate_image","has_loras":true}`
+to find an alias that accepts LoRAs. Use the exact IDs in its `lora_ids`.
+For example, if `sdxl` lists `ink` and `lighting`, call `oxinfer_generate_image`
+with
+
+```json
+{"model":"sdxl","prompt":"A mountain village at dusk","seed":42,
+ "loras":[{"id":"ink","scale":0.8},{"id":"lighting","scale":0.4}]}
+```
+
+The same `loras` array works with `oxinfer_edit_image` on aliases that
+offer editing. Supply up to eight unique IDs in order. Each `scale`
+defaults to 1 and accepts values from −4 through 4. The operator registers
+adapters on the model using `lora.ID=FILE`. Only registered IDs work in
+tool calls. A fixed `lora=FILE` stays active for every request.
+
+For replay, save `structuredContent.data[i].loras` with `seed_str` and
+the other settings. Pass the array again for an edit to reuse the
+selection. Omitting it uses the model's configured defaults, even when
+the input is an earlier `image_id` or `file_id`.
 
 ### Use a control image or reference voice
 
@@ -509,7 +535,9 @@ into the planner to include projectors, draft models and other sidecars.
 4. Call `oxinfer_model_load` to register and load in the background. It may
    fetch files or evict idle models. For example, use
    `{"model":"Qwen/Qwen3.5-0.8B","id":"qwen","options":{"quant":"q8"},"member":"self"}`.
-   Recheck `oxinfer_models` for the alias and load state.
+   To register a Stable Diffusion adapter on the machine that holds both
+   files, use `{"model":"/models/sdxl","id":"paint","options":{"lora.ink":"/models/ink.safetensors"},"member":"self"}`.
+   Recheck `oxinfer_models` for the alias, load state and `lora_ids`.
 5. To free memory, call `oxinfer_model_unload` with `id` and `member`.
    **Omitting the member targets the whole cluster.** The listing and
    downloaded weights remain available.

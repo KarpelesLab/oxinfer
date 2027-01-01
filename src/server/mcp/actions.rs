@@ -152,6 +152,9 @@ pub(super) fn tools(has_files: bool) -> Vec<Value> {
     let mut image = json!({"prompt":text,"negative_prompt":text,"size":{"type":"string","description":"WIDTHxHEIGHT, e.g. 1024x512 for a panorama."},
         "background":{"enum":["auto","opaque","transparent"],"description":"Qwen-Image-2.1 only. Keep the PNG alpha channel with transparent."},
         "steps":{"type":"integer","minimum":1},"seed":{"type":["integer","string"],"description":"Unsigned 64-bit integer. Reuse seed_str for exact replay."},
+        "loras":{"type":"array","maxItems":8,"description":"Stable Diffusion only. Apply these adapters in order for this request. Use each ID once from this model's lora_ids in oxinfer_models. Omit for the configured default.",
+            "items":{"type":"object","additionalProperties":false,"required":["id"],"properties":{
+                "id":{"type":"string","minLength":1},"scale":{"type":"number","minimum":-4,"maximum":4,"default":1}}}},
         "control_image":{"oneOf":[picture,{"type":"array","items":picture,"minItems":1}],"description":"A control map for configured FLUX or Qwen ControlNet. Qwen generation can combine several maps."},
         "control_scale":{"type":["number","array"],"items":number,"description":"Qwen ControlNet scale for all maps or one per map."},
         "control_start":{"type":"number","minimum":0,"maximum":1},"control_end":{"type":"number","minimum":0,"maximum":1},
@@ -479,6 +482,8 @@ fn form(data: &Value, boundary: &str, edit: bool) -> Result<Vec<u8>, String> {
             } else {
                 match part {
                     Value::String(s) => s.as_bytes().to_vec(),
+                    // Preserve each adapter's ID, scale and position as one JSON form field.
+                    Value::Array(_) if edit && key == "loras" => part.to_string().into_bytes(),
                     Value::Array(items) => items
                         .iter()
                         .map(|v| v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string()))
@@ -781,6 +786,34 @@ mod tests {
             json!({"file":"AQ==","hello\"\r\n":"header"}),
         ] {
             assert!(form(&args, "B4", false).is_err());
+        }
+    }
+
+    #[test]
+    fn image_loras_keep_order_and_scales_in_json_and_multipart() {
+        for files in [false, true] {
+            let tools = tools(files);
+            for name in ["oxinfer_generate_image", "oxinfer_edit_image"] {
+                let schema = &tools.iter().find(|t| t["name"] == name).unwrap()["inputSchema"]["properties"]["loras"];
+                assert_eq!(schema["maxItems"], 8);
+                assert_eq!(schema["items"]["required"], json!(["id"]));
+                assert_eq!(schema["items"]["properties"]["scale"]["default"], 1);
+            }
+        }
+        let stack = json!([{"id":"ink","scale":0.75},{"id":"lighting","scale":-0.5},{"id":"wash"}]);
+        let mut input = json!({"model":"sd","prompt":"lake","loras":stack});
+        assert_eq!(body("generate_image", &input).unwrap()["loras"], stack);
+        input["image"] = json!("AQID");
+        input["control_scale"] = json!([0.5, 0.75]);
+        for selection in [stack, json!([])] {
+            input["loras"] = selection.clone();
+            let bytes = form(&body("edit_image", &input).unwrap(), "B4", true).unwrap();
+            let parts = multipart(Some("multipart/form-data; boundary=B4"), &bytes).unwrap();
+            let mut adapters = parts.iter().filter(|p| p.name == "loras");
+            let field = adapters.next().unwrap();
+            assert!(field.filename.is_none() && adapters.next().is_none());
+            assert_eq!(serde_json::from_slice::<Value>(&field.data).unwrap(), selection);
+            assert_eq!(parts.iter().find(|p| p.name == "control_scale").unwrap().text(), "0.5,0.75");
         }
     }
 

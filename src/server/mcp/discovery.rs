@@ -26,6 +26,9 @@ pub(super) fn tools(ctx: &Context<'_>) -> Vec<Value> {
     let cached = json!({"type":"boolean","description":"Files detected on this node, including the requested GGUF quant. Completeness is checked at load time."});
     let mut models = page.clone();
     models["loaded"] = flag.clone();
+    models["has_loras"] =
+        json!({"type":"boolean","description":"Whether the model advertises any per-request Stable Diffusion adapters in lora_ids."});
+    models["lora_id"] = json!({"type":"string","minLength":1,"description":"Require this exact ID in the model's lora_ids."});
     models["compact"] = json!({"type":"boolean","default":false,
         "description":"Omit cluster and local details. Resolve each model's action_set in the page's action_sets. Locations use unique member names or IDs."});
     models["min_context"] =
@@ -230,6 +233,7 @@ fn inventory(served: &Value, cluster: &Value, admin: bool) -> BTreeMap<String, V
         for field in [
             "world_mode",
             "control_type",
+            "lora_ids",
             "systemone",
             "audio_out",
             "voice_reference_text",
@@ -258,8 +262,10 @@ fn inventory(served: &Value, cluster: &Value, admin: bool) -> BTreeMap<String, V
             }
         }
         // Preserve explicit restrictions of a served alias over disk defaults.
-        if !row["capabilities"].is_array() && m["capabilities"].is_array() {
-            row["capabilities"] = m["capabilities"].clone();
+        for field in ["capabilities", "lora_ids"] {
+            if !row[field].is_array() && m[field].is_array() {
+                row[field] = m[field].clone();
+            }
         }
         row["loaded"] = json!(row["loaded"] == true || !array(m, "loaded").is_empty());
         for (field, key) in [("loaded", "loaded_on"), ("loading", "loading_on"), ("disk", "cached_on")] {
@@ -387,6 +393,10 @@ fn advertised(args: &Value, row: &Value) -> bool {
     let caps = array(row, "capabilities");
     args.get("capability").is_none_or(|v| caps.contains(v))
         && array(args, "capabilities").iter().all(|v| caps.contains(v))
+        && args["has_loras"]
+            .as_bool()
+            .is_none_or(|want| want != array(row, "lora_ids").is_empty())
+        && args.get("lora_id").is_none_or(|id| array(row, "lora_ids").contains(id))
         && matches(args, "video_pipeline", &row["video_pipeline"])
         && args["min_context"]
             .as_u64()
@@ -942,6 +952,30 @@ mod tests {
         assert_eq!(next["models"][0]["id"], "b");
         assert_eq!(array(&next, "action_sets").len(), 1);
         assert!(small.to_string().len() < full.to_string().len());
+    }
+
+    #[test]
+    fn image_adapter_discovery_uses_advertised_ids_only() {
+        let served = json!({"data":[
+            {"id":"a","kind":"image","options":{"lora":"/private/fixed.safetensors"}},
+            {"id":"b","kind":"image","lora_ids":["ink","wash"],"options":{"lora.ink":"/private/art.safetensors"}}
+        ]});
+        let cluster = json!({"models":[
+            {"id":"b","kind":"image","lora_ids":["other"]},
+            {"id":"c","kind":"image","lora_ids":["wash"]}
+        ]});
+        let rows = inventory(&served, &cluster, false);
+        let find = |args: Value| inventory_page(&args, &rows, &cluster, false).unwrap();
+        let full = find(json!({"has_loras":true,"limit":1}));
+        assert_eq!(full["total"], 2);
+        assert_eq!(full["models"][0]["lora_ids"], json!(["ink", "wash"]));
+        let compact = find(json!({"compact":true,"lora_id":"wash","offset":1}));
+        assert_eq!(compact["models"][0]["id"], "c");
+        assert_eq!(compact["models"][0]["lora_ids"], json!(["wash"]));
+        assert_eq!(find(json!({"has_loras":false}))["total"], 1);
+        assert_eq!(find(json!({"lora_id":"other"}))["total"], 0);
+        assert_eq!(find(json!({"lora_id":"INK"}))["total"], 0);
+        assert!(!find(json!({})).to_string().contains("/private/"));
     }
 
     #[test]
