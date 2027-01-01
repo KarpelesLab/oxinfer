@@ -136,17 +136,17 @@ const SUFFIXES: &[(&str, Role)] = &[
 /// Keys for one adapter module. A missing product can be an alpha
 /// belonging to an unsupported layout, reported with other skipped keys.
 enum Layout {
-    LoRa(Names),
-    LoHa([Names; 2]),
-    LoKr([Kron; 2]),
+    LowRank(Names),
+    Hadamard([Names; 2]),
+    Kronecker([Kron; 2]),
 }
 
 impl Layout {
     fn shape(&self, t: &Tensors) -> Result<Shape> {
         match self {
-            Self::LoRa(names) => names.shape(t, false),
-            Self::LoKr([a, b]) => a.combined(b, t),
-            Self::LoHa([a, b]) => {
+            Self::LowRank(names) => names.shape(t, false),
+            Self::Kronecker([a, b]) => a.combined(b, t),
+            Self::Hadamard([a, b]) => {
                 let first = a.shape(t, true)?;
                 anyhow::ensure!(b.shape(t, true)? == first, "mismatched LoHa factors");
                 Ok(first)
@@ -156,9 +156,9 @@ impl Layout {
 
     fn load(&self, t: &Tensors) -> Result<Delta> {
         Ok(match self {
-            Self::LoRa(names) => Delta::LowRank(names.load(t, false)?),
-            Self::LoKr([a, b]) => Delta::Kronecker(a.load(t)?, b.load(t)?),
-            Self::LoHa([a, b]) => Delta::Hadamard(a.load(t, true)?, b.load(t, true)?),
+            Self::LowRank(names) => Delta::LowRank(names.load(t, false)?),
+            Self::Kronecker([a, b]) => Delta::Kronecker(a.load(t)?, b.load(t)?),
+            Self::Hadamard([a, b]) => Delta::Hadamard(a.load(t, true)?, b.load(t, true)?),
         })
     }
 }
@@ -358,19 +358,19 @@ impl Loras {
                 });
                 let slot = match role {
                     Role::LoRa(piece) => {
-                        let Layout::LoRa(names) = m.layout.get_or_insert_with(|| Layout::LoRa(Names::default())) else {
+                        let Layout::LowRank(names) = m.layout.get_or_insert_with(|| Layout::LowRank(Names::default())) else {
                             bail!("mixed adapter layouts for {prefix}");
                         };
                         names.slot(piece)
                     }
                     Role::LoHa(i, piece) => {
-                        let Layout::LoHa(names) = m.layout.get_or_insert_with(|| Layout::LoHa(Default::default())) else {
+                        let Layout::Hadamard(names) = m.layout.get_or_insert_with(|| Layout::Hadamard(Default::default())) else {
                             bail!("mixed adapter layouts for {prefix}");
                         };
                         names[i].slot(piece)
                     }
                     Role::LoKr(i, piece) => {
-                        let Layout::LoKr(names) = m.layout.get_or_insert_with(|| Layout::LoKr(Default::default())) else {
+                        let Layout::Kronecker(names) = m.layout.get_or_insert_with(|| Layout::Kronecker(Default::default())) else {
                             bail!("mixed adapter layouts for {prefix}");
                         };
                         match piece {
@@ -410,15 +410,17 @@ impl Loras {
                         odd.extend(m.alpha);
                         continue;
                     }
-                    Some(Layout::LoRa(n)) if !n.complete() => {
+                    Some(Layout::LowRank(n)) if !n.complete() => {
                         if m.magnitude.is_some() || n.core.is_some() {
                             bail!("LoRA {prefix}: missing low-rank projection");
                         }
                         odd.extend([n.down.clone(), n.up.clone(), m.alpha].into_iter().flatten());
                         continue;
                     }
-                    Some(Layout::LoKr(n)) if !n.iter().all(Kron::complete) => bail!("LoKr {prefix}: incomplete or conflicting factors"),
-                    Some(Layout::LoHa(n)) if !n.iter().all(Names::complete) => bail!("LoHa {prefix}: incomplete factors"),
+                    Some(Layout::Kronecker(n)) if !n.iter().all(Kron::complete) => {
+                        bail!("LoKr {prefix}: incomplete or conflicting factors")
+                    }
+                    Some(Layout::Hadamard(n)) if !n.iter().all(Names::complete) => bail!("LoHa {prefix}: incomplete factors"),
                     _ => {}
                 }
                 if meta.as_ref().is_some_and(|v| v["use_dora"] == true) && m.magnitude.is_none() {
