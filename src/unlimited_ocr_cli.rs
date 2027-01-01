@@ -138,7 +138,9 @@ pub fn run(args: &Args) -> Result<()> {
         .unwrap_or(if svg { unlimited_svg::MAX_TOKENS } else { 8000 * pages });
     let mut sampler =
         Sampler::new(args.temperature, args.top_k, args.top_p, args.seed).with_repetition_penalty(args.repetition_penalty.unwrap_or(1.0));
-    sampler.set_guide(Some(Box::new(guard)), None);
+    if !svg || guard.expected_pages != 0 || guard.ngram != 0 {
+        sampler.set_guide(Some(Box::new(guard)), None);
+    }
     let stop = [c.eos_token_id];
     let mut printed = 0;
     let mut show = |out: &[u32], last: bool| {

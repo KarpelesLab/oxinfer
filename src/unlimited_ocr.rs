@@ -1852,6 +1852,28 @@ impl crate::generate::TextLm for OcrModel<'_> {
     fn prefill_chunk(&self, _chunk: usize) -> usize {
         usize::MAX
     }
+    fn decode_greedy(
+        &self,
+        sess: &mut OcrSession,
+        first: u32,
+        max: usize,
+        on: &mut dyn FnMut(u32) -> crate::generate::Chain,
+    ) -> Option<usize> {
+        self.svg_chain(sess, first, max, None, on)
+    }
+
+    fn decode_sampled(
+        &self,
+        sess: &mut OcrSession,
+        first: u32,
+        max: usize,
+        samp: &crate::sampler::DeviceSampling,
+        draw: &mut dyn FnMut(usize) -> f32,
+        on: &mut dyn FnMut(u32) -> crate::generate::Chain,
+    ) -> Option<usize> {
+        self.svg_chain(sess, first, max, Some((samp, draw)), on)
+    }
+
     fn forward(&self, sess: &mut OcrSession, tokens: &[u32]) -> Vec<f32> {
         OcrModel::forward(self, sess, tokens)
     }

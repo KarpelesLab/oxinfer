@@ -359,6 +359,52 @@ mod tests {
         (logits, out)
     }
 
+    /// A device may queue the next step before the callback stops the chain.
+    /// Neither its token nor its K/V may affect a subsequent ordinary step.
+    fn check_chains(m: &OcrModel, image: &[f32]) {
+        use crate::generate::{Chain, TextLm};
+        let cuda = crate::gpu::active().is_some_and(|b| b.name().starts_with("cuda"));
+        for sample in [false, true] {
+            if sample && !cuda {
+                continue;
+            }
+            let mut trial = m.new_session();
+            let mut reference = m.new_session();
+            for sess in [&mut reference, &mut trial] {
+                m.forward_hidden_mm(sess, &[42, 3, 7, 21], &[(1, image)]);
+            }
+            let mut draw = |i: usize| ((i * 7 + 3) % 19) as f32 / 19.;
+            let sampler = crate::sampler::Sampler::new(0.5, 12, 0.9, 3).device_sampling();
+            let mut got = Vec::new();
+            let mut on = |v| {
+                got.push(v);
+                if got.len() == 3 { Chain::Stop } else { Chain::Go }
+            };
+            let n = if sample {
+                let Some(ds) = sampler.as_ref() else { continue };
+                m.decode_sampled(&mut trial, 74, 7, ds, &mut draw, &mut on)
+            } else {
+                m.decode_greedy(&mut trial, 74, 7, &mut on)
+            };
+            assert_eq!(n, Some(3), "{:?} sample={sample}", m.quant);
+            assert_eq!(trial.pos, 7);
+            let mut id = 74;
+            for (i, v) in got.into_iter().enumerate() {
+                let logits = m.forward(&mut reference, &[id]);
+                id = if sample {
+                    sampler.as_ref().unwrap().pick(&logits, draw(i))
+                } else {
+                    argmax(&logits)
+                };
+                assert_eq!(v, id);
+            }
+            // Continue with a different token to catch a queued step being kept.
+            let next = [(id + 1) % 256];
+            let want = m.forward(&mut reference, &next);
+            assert_eq!(m.forward(&mut trial, &next), want);
+        }
+    }
+
     /// Alternate ordinary steps and hidden-state calls, which share their host KV.
     /// Run alone with OXINFER_SVG_DEVICE=1 to require a whole-step device plan.
     #[test]
@@ -386,6 +432,7 @@ mod tests {
             let m = OcrModel::load(c.clone(), &files, quant).unwrap();
             let mut trial = m.new_session();
             if device {
+                check_chains(&m, &image);
                 // A partial last chunk with OXINFER_PREFILL_TOKENS=32.
                 let ids = (0..67).map(|i| (i * 7 + 3) % 256).collect::<Vec<_>>();
                 let out = m.forward_hidden_mm(&mut trial, &ids, &[(1, &image), (63, &image)]);

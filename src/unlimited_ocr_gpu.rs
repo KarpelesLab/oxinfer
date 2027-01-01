@@ -160,6 +160,7 @@ impl OcrModel<'_> {
         if !head {
             return Some(g);
         }
+        g.embed = Some((&self.embed, 1.0));
         let logits = g.buf(c.vocab_size);
         g.logits = Some((logits, c.vocab_size));
         linear(&mut g, &self.lm_head, (c.vocab_size, h), hn, logits, LinMode::Store)?;
@@ -181,6 +182,45 @@ impl OcrModel<'_> {
                 be.decode_plan(&g)
             }
         })
+    }
+
+    /// With no per-token page state, the next embedding and sample can stay
+    /// on the device. A short chain leaves the session ready for single steps.
+    pub(super) fn svg_chain(
+        &self,
+        sess: &mut OcrSession,
+        first: u32,
+        max: usize,
+        samp: Option<(&crate::sampler::DeviceSampling, &mut dyn FnMut(usize) -> f32)>,
+        on: &mut dyn FnMut(u32) -> crate::generate::Chain,
+    ) -> Option<usize> {
+        if self.cfg.dash || sess.pos == 0 || sess.pages.two_d || !crate::gpu::decode_chain_enabled() || crate::gpu::decode::check() {
+            return None;
+        }
+        let plan = self.svg_plan(false)?;
+        let rope = |pos| {
+            let (mut cs, sin) = self.rope(&[Pos::Plain(pos)], &self.main_freq);
+            cs.extend_from_slice(&sin);
+            cs
+        };
+        let mut kv = sess.layers.iter_mut().map(|l| &mut l.kv).collect::<Vec<_>>();
+        let _timer = crate::prof::start(crate::prof::Cat::Matmul);
+        let g = crate::gpu::decode::Greedy {
+            pos: sess.pos,
+            first,
+            max,
+            rope_cs: &rope,
+            kv: &mut kv,
+            states: &mut [],
+            states_kept: false,
+            on,
+        };
+        let n = match samp {
+            Some((ds, draw)) => plan.sampled(&mut sess.gpu, g, ds, draw),
+            None => plan.greedy(&mut sess.gpu, g),
+        }?;
+        sess.pos += n;
+        Some(n)
     }
 
     pub(super) fn svg_gpu_step(&self, sess: &mut OcrSession, id: u32) -> Option<Vec<f32>> {

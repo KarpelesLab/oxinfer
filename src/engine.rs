@@ -2189,6 +2189,9 @@ impl Lm {
     /// count guard).
     fn reply_guard(&self, ids: &[u32]) -> Option<Box<dyn crate::sampler::TokenFilter>> {
         match self {
+            // An SVG without page markers has no page rules. Leave its sampler
+            // free to pick tokens directly on the device.
+            Lm::UnlimitedOcr { model, .. } if !model.cfg.dash && !ids.contains(&model.cfg.page_token_id) => None,
             Lm::UnlimitedOcr { model, .. } => Some(Box::new(crate::unlimited_ocr::OcrGuard::new(&model.cfg, ids))),
             _ => None,
         }
