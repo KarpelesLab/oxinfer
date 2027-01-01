@@ -770,7 +770,8 @@ pub trait Backend: Send + Sync {
     }
     /// Use wider plans for independent rows of exact Qwen4 decoding
     /// and split Qwen4 logits across the host pool from four rows on.
-    /// Also take up to 16 rows of resident Qwen3.5 MoE with Gated DeltaNet.
+    /// Also take up to 16 rows of resident Qwen3.5 MoE with Gated DeltaNet
+    /// and MiniCPM5 with sigmoid routing. Metal also takes plain attention stacks.
     fn wide_qwen4_rows(&self) -> bool {
         false
     }

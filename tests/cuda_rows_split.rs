@@ -1,13 +1,17 @@
-//! Exact CUDA sessions share a plan step up to its row limit. GB10 uses
-//! 16 rows for resident Qwen3.5 MoE, 32 for Qwen4 and eight otherwise.
-//! Check the plan step count at and beyond each limit, including a third group,
-//! and compare each row bit for bit with its own one-token step. This test has
-//! its own binary because the count of row steps belongs to the process.
+//! Exact CUDA and Metal sessions share a plan step up to its row limit.
+//! Check the step count at and beyond each limit and compare each row
+//! bit for bit with its own one-token step, including a third group.
+//! This test has its own binary because the count of row steps belongs
+//! to the process.
 //!
-//! `cargo test --profile ci --test cuda_rows_split` (skipped without a CUDA device).
-#![cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+//! `cargo test --profile ci --test cuda_rows_split` (skipped without a device).
+#![cfg(any(
+    all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 
 use oxinfer::model::Quant;
+use oxinfer::platform::{DevicePref, GpuKind};
 use oxinfer::qwen::QwenModel;
 use oxinfer::safetensors::ModelFiles;
 
@@ -20,22 +24,30 @@ fn argmax(v: &[f32]) -> u32 {
 #[test]
 fn batches_split_at_the_models_plan_limit() {
     let plat = oxinfer::platform::detect();
-    let pref = oxinfer::platform::DevicePref::Gpu(oxinfer::platform::GpuKind::Cuda);
+    let metal = cfg!(target_os = "macos");
+    let pref = DevicePref::Gpu(if metal { GpuKind::Metal } else { GpuKind::Cuda });
     let Ok(Some(be)) = oxinfer::gpu::init(&plat, pref) else {
-        eprintln!("no CUDA device: skipped");
+        eprintln!("no GPU device: skipped");
         return;
     };
     oxinfer::batch::set_fast(false);
     let dir = oxinfer::testdir::path("cuda-rows-split");
+    let limit = if be.wide_qwen4_rows() { 16 } else { 8 };
+    let dense = dir.join("qwen3");
+    oxinfer::qwen::tiny::write_dense_device(&dense, false).unwrap();
+    check(&dense, if metal { limit } else { 8 });
+    let mini = dir.join("minicpm5");
+    oxinfer::minicpm::tiny::write(&mini).unwrap();
+    check(&mini, limit);
     let plain = dir.join("qwen35");
     oxinfer::qwen::tiny::write(&plain, false, false).unwrap();
     check(&plain, 8);
     let moe = dir.join("qwen35-moe");
     oxinfer::qwen::tiny::write(&moe, true, false).unwrap();
-    check(&moe, if be.wide_qwen4_rows() { 16 } else { 8 });
+    check(&moe, limit);
     let exp = dir.join("qwen4");
     oxinfer::qwen::tiny::write_qwen4(&exp, false).unwrap();
-    check(&exp, if be.wide_qwen4_rows() { 32 } else { 8 });
+    check(&exp, if !metal && be.wide_qwen4_rows() { 32 } else { limit });
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -66,14 +78,14 @@ fn check(dir: &std::path::Path, limit: usize) {
             let got = m.forward_batch(&mut refs, &toks);
             assert_eq!(got.len(), n);
             for j in 0..n {
-                assert_eq!(bits(&got[j]), bits(&want[j]), "{n} rows, step {step}, session {j}");
+                assert_eq!(bits(&got[j]), bits(&want[j]), "{dir:?}, {n} rows, step {step}, session {j}");
                 toks[j] = argmax(&want[j]);
             }
         }
         assert_eq!(
             QwenModel::gpu_row_steps() - before,
             (steps * n.div_ceil(limit)) as u64,
-            "{n} rows with a {limit}-row plan"
+            "{dir:?}, {n} rows with a {limit}-row plan"
         );
     }
 }

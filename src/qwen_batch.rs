@@ -180,20 +180,11 @@ impl QwenModel<'_> {
         if self.gpu_decode_on()
             && let Some(be) = crate::gpu::active()
         {
-            // Metal and GB10 keep one Gated DeltaNet state per row in
-            // exact 16-token plans for resident Qwen3.5-style MoE. GB10
-            // can also keep Qwen4's expert and recurrent steps together when
-            // the dense projections take two 16-row sweeps.
-            let wide = b > 8
-                && be.wide_qwen4_rows()
-                && !crate::batch::fast_for(b)
-                && (self.exp.is_some()
-                    || (self.stream.is_none()
-                        && self.cfg.num_experts.is_some()
-                        && self.layers.iter().any(|l| matches!(l.mixer, Mixer::Gdn(_)))));
+            let metal = be.name() == "metal";
+            let wide = b > 8 && be.wide_qwen4_rows() && !crate::batch::fast_for(b) && self.gpu_wide_rows(metal);
             let width = if !wide {
                 8
-            } else if self.exp.is_none() || be.name() == "metal" {
+            } else if self.exp.is_none() || metal {
                 MULTI_TOKENS
             } else {
                 QWEN4_ROWS
@@ -214,7 +205,7 @@ impl QwenModel<'_> {
                 } else {
                     8
                 };
-                let per = crate::batch::rows_per_pass(b, limit, be.name() == "metal");
+                let per = crate::batch::rows_per_pass(b, limit, metal);
                 return sess
                     .chunks_mut(per)
                     .zip(tokens.chunks(per))
@@ -282,6 +273,20 @@ impl QwenModel<'_> {
             }
         }
         logits
+    }
+
+    /// Families measured faster with more than eight independent sessions per
+    /// exact plan. GB10 takes 32 rows for Qwen4. Both it and M3 take 16 for
+    /// Qwen3.5 MoE (Gated DeltaNet) and MiniCPM5 (sigmoid routing). On M3
+    /// a plain attention stack like Qwen3 also saves a second plan launch.
+    fn gpu_wide_rows(&self, metal: bool) -> bool {
+        if self.stream.is_some() {
+            return false;
+        }
+        self.exp.is_some()
+            || (self.cfg.num_experts.is_some()
+                && (self.cfg.router_sigmoid() || self.layers.iter().any(|l| matches!(l.mixer, Mixer::Gdn(_)))))
+            || (metal && self.layers.iter().all(|l| matches!(l.mixer, Mixer::Attn(_))))
     }
 
     /// The GPU side of [`Self::forward_batch`] (None, nothing changed, when it cannot;
