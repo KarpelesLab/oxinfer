@@ -1046,6 +1046,14 @@ The 7,102 hidden rows, seven chunk-end logits and 12 forced steps above
 matched byte for byte. So did the 48-token greedy traces including the
 top 20 log probabilities after prompts of 512 and 2,100 tokens.
 
+Prefetching activations and weights two blocks ahead on the wide Q8_0
+projections improved the 2,048-token medians again, from 2,915 / 2,887
+to 2,969 / 2,965 tokens/s in the same comparison. At 512 tokens the
+gain was smaller, from 2,137 / 2,131 to 2,149 / 2,143 tokens/s. In a
+separate three-pass profile the 764 Q8_0 launches at 2,048 tokens took
+532 ms in place of 576 ms. The row, logit and greedy checks still
+matched byte for byte.
+
 ## Shorter strips for Qwen4 routed pairs
 
 On GB10, groups of six to 32 sessions run gate and up projections in

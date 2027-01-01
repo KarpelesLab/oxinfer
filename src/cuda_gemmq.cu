@@ -594,6 +594,17 @@ __device__ __forceinline__ void gemmq_seg(const W& w, const W& w2, const GemmQ& 
         bok[i] = bok[i] && u < 2 * BN;
     }
     auto raw_b = [&](u32 b) {
+#if __CUDA_ARCH__ == 1210
+        // GB10: the wide Q8_0 matrices in Qwen4 benefit from both operands
+        // two steps ahead. Two threads touch the ends of a 34-byte block.
+        if constexpr (K == K_Q8_0 && !PAIR && BM == 256 && BN == 128 && NTH == 256) {
+            bool ahead = (p.n_in == 2048 && p.n_out >= 8192) || (p.n_in == 8192 && (p.n_out == 256 || p.n_out >= 2048));
+            if (ahead && b + 2 < kb1) {
+                if (bok[0]) prefetch_l1(wrow[0] + (b + 2) * 34 + 32 * (tid & 1));
+                if (m0 + tid < p.rows) prefetch_l1(p.xq + (u64)(m0 + tid) * p.n_in + 32 * (b + 2));
+            }
+        }
+#endif
 #pragma unroll
         for (int i = 0; i < BU; i++)
             if (bok[i]) gq_load<K>(wrow[i], b, (tid + NTH * i) & 1, raw[i]);
