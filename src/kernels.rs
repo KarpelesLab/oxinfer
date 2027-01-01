@@ -2133,6 +2133,26 @@ pub trait QMat: Sync {
     unsafe fn unpack_row_i8(&self, _r: usize, _q: *mut i8, _ds: *mut f32, _mn: *mut f32, _sc: *mut i32) {
         unreachable!("no int8 GEMM layout")
     }
+    /// AArch64 K-quant GEMM tiles with additional mins per 32 (`mn`) or
+    /// integer scales per 16 (`sc`). `None` requests the layout of [`Self::fill_tile4`],
+    /// `Some((p0, mrp))` that of [`Self::fill_pairs4`]. Metadata uses the layout of
+    /// `ds` at its own block size. False leaves all outputs untouched.
+    ///
+    /// # Safety
+    /// The output buffers must be writable and disjoint for the full tile
+    /// of this matrix's layout. For pairs, `p0 + 2 <= mrp`.
+    #[cfg(target_arch = "aarch64")]
+    unsafe fn fill_k_tile4(
+        &self,
+        _r: usize,
+        _q: *mut i8,
+        _ds: *mut f32,
+        _mn: *mut f32,
+        _sc: *mut i32,
+        _pairs: Option<(usize, usize)>,
+    ) -> bool {
+        false
+    }
     /// aarch64: rows `r..r + 4` unpacked as [`QMat::unpack_row_i8`] unpacks them, straight into
     /// the int8 GEMM's four-row tile (`q[b * 128 + 16 * g + 4 * i + e]` is value `32 b + 4 g + e`
     /// of row `r + i`, `ds[4 b + i]` its block scale), for a format without `min32` or `sc16`;

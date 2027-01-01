@@ -2406,6 +2406,122 @@ unsafe fn rows_x4<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usi
     }
 }
 
+/// Four rows of a K-quant matrix directly into an int8 GEMM tile. The
+/// interleave at load already has four bytes per row for SDOT. SMMLA
+/// wants eight, so zip adjacent pieces and duplicate the four scales.
+pub(super) unsafe fn fill_k_tile4(
+    m: &GgufMatrix,
+    r: usize,
+    q: *mut i8,
+    ds: *mut f32,
+    mn: *mut f32,
+    sc: *mut i32,
+    pairs: Option<(usize, usize)>,
+) {
+    match pairs {
+        Some(p) => k_tile4::<true>(m, r, q, ds, mn, sc, p),
+        None => k_tile4::<false>(m, r, q, ds, mn, sc, (0, 0)),
+    }
+}
+
+unsafe fn k_tile4<const PAIRS: bool>(
+    m: &GgufMatrix,
+    r: usize,
+    q: *mut i8,
+    ds: *mut f32,
+    mn: *mut f32,
+    sc: *mut i32,
+    (p0, mrp): (usize, usize),
+) {
+    // Values 8*i..8*i+8 of the four rows as two groups of four.
+    let store = |i: usize, v: [int8x16_t; 2]| {
+        if PAIRS {
+            let a = vreinterpretq_u32_s8(v[0]);
+            let b = vreinterpretq_u32_s8(v[1]);
+            let dst = q.add((i * mrp + p0) * 16).cast::<u32>();
+            vst1q_u32(dst, vzip1q_u32(a, b));
+            vst1q_u32(dst.add(4), vzip2q_u32(a, b));
+        } else {
+            vst1q_s8(q.add(i * 32), v[0]);
+            vst1q_s8(q.add(i * 32 + 16), v[1]);
+        }
+    };
+    let scales = |p: *mut f32, i: usize, x: float32x4_t| {
+        if PAIRS {
+            let dst = p.add((i * mrp + p0) * 4);
+            vst1q_f32(dst, vzip1q_f32(x, x));
+            vst1q_f32(dst.add(4), vzip2q_f32(x, x));
+        } else {
+            vst1q_f32(p.add(i * 4), x);
+        }
+    };
+    let g = m.data.as_ptr().add(r * m.row_bytes());
+    for sb in 0..m.n_in / QK_K {
+        if m.kind == GgmlType::Q4_K {
+            let b = g.add(sb * 576);
+            let d = f16x4_to_f32(b.cast());
+            let dmin = f16x4_to_f32(b.add(8).cast());
+            let raw = q4k_x4_scales(b);
+            for h in 0..2 {
+                let s = q4k_by_k_s32(raw[h]);
+                let n = q4k_by_k_s32(raw[2 + h]);
+                for k in 0..4 {
+                    let i = 8 * sb + 4 * h + k;
+                    let step = vmulq_f32(vcvtq_f32_s32(s[k]), d);
+                    scales(ds, i, step);
+                    scales(mn, i, vsubq_f32(vmulq_f32(vcvtq_f32_s32(n[k]), dmin), vmulq_n_f32(step, 8.0)));
+                }
+            }
+            let offset = vdupq_n_s8(8);
+            for j in 0..4 {
+                for k in 0..4 {
+                    let p = b.add(64 + 128 * j + 32 * k);
+                    let u = [vld1q_u8(p), vld1q_u8(p.add(16))];
+                    let lo = u.map(|v| vsubq_s8(vreinterpretq_s8_u8(vandq_u8(v, vdupq_n_u8(15))), offset));
+                    let hi = u.map(|v| vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<4>(v)), offset));
+                    let i = 32 * sb + 8 * j + k;
+                    store(i, lo);
+                    store(i + 4, hi);
+                }
+            }
+        } else {
+            debug_assert_eq!(m.kind, GgmlType::Q6_K);
+            let b = g.add(sb * 840);
+            let d = f16x4_to_f32(b.cast());
+            for j in 0..8 {
+                scales(ds, 8 * sb + j, d);
+            }
+            for j in 0..4 {
+                let s = s8x16_to_s32(vld1q_s8(b.add(8 + 16 * j).cast()));
+                for (k, v) in s.into_iter().enumerate() {
+                    scales(sc.cast(), 16 * sb + 4 * j + k, vreinterpretq_f32_s32(v));
+                }
+            }
+            // The same 2+4 bit layout as q6k_x4. Center on 32 before
+            // multiplying because the GEMM does not apply a correction.
+            for n in 0..2 {
+                for k in 0..4 {
+                    let mut w = [[vdupq_n_s8(0); 2]; 4];
+                    for j in 0..2 {
+                        let h = vld1q_u8(b.add(584 + 128 * n + 32 * k + 16 * j));
+                        let p = b.add(72 + 256 * n + 32 * k + 16 * j);
+                        for (i, high) in [h, vshrq_n_u8::<2>(h)].into_iter().enumerate() {
+                            let low = vld1q_u8(p.add(i * 128));
+                            let a = vsliq_n_u8::<4>(low, vandq_u8(high, vdupq_n_u8(3)));
+                            let b = vsraq_n_u8::<4>(vandq_u8(high, vdupq_n_u8(48)), low);
+                            w[i][j] = vsubq_s8(vreinterpretq_s8_u8(a), vdupq_n_s8(32));
+                            w[2 + i][j] = vsubq_s8(vreinterpretq_s8_u8(b), vdupq_n_s8(32));
+                        }
+                    }
+                    for (i, v) in w.into_iter().enumerate() {
+                        store(32 * sb + 16 * n + 4 * i + k, v);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Rows `r..r + 4` (one group) of an interleaved Q8_0 or Q4_0 matrix straight into the int8
 /// GEMM's four-row tile (`QMat::fill_tile4`): the tile's layout is the Q8_0 groups' values, so
 /// Q8_0 copies them and Q4_0 splits each piece's nibbles (less 8, as `b32_i8` centers them).

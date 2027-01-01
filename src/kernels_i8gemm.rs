@@ -85,7 +85,19 @@ impl Tile {
         let nb = n_in / QBLOCK;
         self.fit(n_in);
         // A matrix stored four rows at a time fills it directly (the same values).
-        if m.fill_tile4(r, self.q.as_mut_ptr(), self.ds.as_mut_ptr()) {
+        let filled = if lay.min32 || lay.sc16 {
+            m.fill_k_tile4(
+                r,
+                self.q.as_mut_ptr(),
+                self.ds.as_mut_ptr(),
+                self.mn.as_mut_ptr(),
+                self.sc.as_mut_ptr(),
+                None,
+            )
+        } else {
+            m.fill_tile4(r, self.q.as_mut_ptr(), self.ds.as_mut_ptr())
+        };
+        if filled {
             return;
         }
         for (i, u) in rows.iter_mut().enumerate() {
@@ -403,7 +415,22 @@ impl MTile {
         // Pairs filled straight from a matrix stored four rows at a time (two pairs a group).
         let mut direct = [false; MRP];
         for p in (0..MRP).step_by(2) {
-            if r + 2 * p + 4 <= r1 && m.fill_pairs4(r + 2 * p, q, self.ds.as_mut_ptr(), p, MRP) {
+            if r + 2 * p + 4 > r1 {
+                continue;
+            }
+            let filled = if lay.min32 || lay.sc16 {
+                m.fill_k_tile4(
+                    r + 2 * p,
+                    q,
+                    self.ds.as_mut_ptr(),
+                    self.mn.as_mut_ptr(),
+                    self.sc.as_mut_ptr(),
+                    Some((p, MRP)),
+                )
+            } else {
+                m.fill_pairs4(r + 2 * p, q, self.ds.as_mut_ptr(), p, MRP)
+            };
+            if filled {
                 direct[p] = true;
                 direct[p + 1] = true;
             }
@@ -1214,6 +1241,37 @@ mod tests {
             }
         }
         assert_eq!(n, 22, "formats");
+    }
+
+    /// Direct four-row packing must match the single-row path bit for bit.
+    /// Include the second pair group and ranges that end inside a group.
+    #[test]
+    fn interleaved_k_tiles_match_plain_rows() {
+        crate::pool::init(2);
+        let (n_out, n_in) = (12, 3 * 256);
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for kind in [GgmlType::Q4_K, GgmlType::Q6_K] {
+            let bytes = random_blocks(kind, n_out * n_in / kind.block_size(), &mut 17);
+            let plain = GgufMatrix::from_bytes(kind, &bytes, n_out, n_in).unwrap();
+            let x4 = plain.to_interleaved().unwrap();
+            let lay = plain.i8_layout().unwrap();
+            for (r, end) in [(0, 8), (4, 10), (8, 12)] {
+                let pack = |m: &GgufMatrix| {
+                    let mut rows = std::array::from_fn(|_| URow::new());
+                    let mut tile = Tile::new();
+                    let mut pairs = MTile::new();
+                    unsafe {
+                        tile.fill(m, lay, r, &mut rows);
+                        pairs.fill(m, lay, r, end, &mut rows);
+                    }
+                    (
+                        (tile.q, bits(&tile.ds), bits(&tile.mn), tile.sc),
+                        (pairs.q, bits(&pairs.ds), bits(&pairs.mn), pairs.sc),
+                    )
+                };
+                assert_eq!(pack(&x4), pack(&plain), "{kind} rows {r}..{end}");
+            }
+        }
     }
 
     /// Interleaved matrices (`ggml::repack`) through every GEMM path, tiles filled from the
