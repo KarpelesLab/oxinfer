@@ -12,6 +12,9 @@ use anyhow::{Context, Result, bail};
 use std::path::Path;
 use std::sync::Arc;
 
+#[cfg(target_arch = "x86_64")]
+mod conv_x86;
+
 // ---- profiling ---------------------------------------------------------------------------------
 
 /// Wall time per operation kind, reported by `--profile` in image mode.
@@ -687,19 +690,29 @@ impl Conv {
         self.forward(&xn, h, w, stride)
     }
 
-    /// Unfold on the CPU, then the shared matmul.
+    /// Direct 3x3 convolution where available, otherwise unfold into the shared matmul.
     fn forward_cpu(&self, x: &[f32], h: usize, w: usize, stride: usize) -> Vec<f32> {
-        let (k, cin, cout) = (self.k, self.cin, self.cout);
         let g = self.geom(h, w, stride);
-        let (pad, oh, ow) = (g.pad, g.oh, g.ow);
-        if k == 1 && stride == 1 && pad == 0 {
+        if g.k == 1 && stride == 1 && g.pad == 0 {
             return self.lin.forward_untimed(x, h * w);
         }
+        let row = g.k * g.k * g.cin;
+        let pixels = g.oh * g.ow;
+        let chunk = (UNFOLD_BYTES / (row * 4)).max(g.ow).min(pixels);
+        let mut out = vec![0f32; pixels * self.cout];
+        #[cfg(target_arch = "x86_64")]
+        if conv_x86::forward(self, x, g, chunk, &mut out) {
+            return out;
+        }
+        self.unfold_into(x, g, chunk, 0, &mut out);
+        out
+    }
+
+    fn unfold_into(&self, x: &[f32], g: crate::gpu::ConvGeom, chunk: usize, mut p0: usize, out: &mut [f32]) {
+        let (k, cin, cout) = (g.k, g.cin, self.cout);
+        let (h, w, stride, pad, oh, ow) = (g.h, g.w, g.stride, g.pad, g.oh, g.ow);
         let row = k * k * cin;
-        let chunk = (UNFOLD_BYTES / (row * 4)).max(ow).min(oh * ow);
-        let mut out = vec![0f32; oh * ow * cout];
         let mut cols = vec![0f32; chunk * row];
-        let mut p0 = 0;
         while p0 < oh * ow {
             let n = chunk.min(oh * ow - p0);
             let tu = timing::start(timing::UNFOLD);
@@ -726,7 +739,6 @@ impl Conv {
             out[p0 * cout..(p0 + n) * cout].copy_from_slice(&y);
             p0 += n;
         }
-        out
     }
 }
 
