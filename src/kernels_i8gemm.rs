@@ -1250,7 +1250,7 @@ mod tests {
         crate::pool::init(2);
         let (n_out, n_in) = (12, 3 * 256);
         let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-        for kind in [GgmlType::Q4_K, GgmlType::Q6_K] {
+        for kind in [GgmlType::Q4_K, GgmlType::Q5_K, GgmlType::Q6_K] {
             let bytes = random_blocks(kind, n_out * n_in / kind.block_size(), &mut 17);
             let plain = GgufMatrix::from_bytes(kind, &bytes, n_out, n_in).unwrap();
             let x4 = plain.to_interleaved().unwrap();
@@ -1280,7 +1280,7 @@ mod tests {
     fn interleaved_gguf_matches_decode_kernels() {
         crate::pool::init(2);
         let (n_out, n_in) = (16, 512);
-        for kind in [GgmlType::Q8_0, GgmlType::Q4_0, GgmlType::Q4_K, GgmlType::Q6_K] {
+        for kind in [GgmlType::Q8_0, GgmlType::Q4_0, GgmlType::Q4_K, GgmlType::Q5_K, GgmlType::Q6_K] {
             let mut seed = 5u64;
             let bytes = random_blocks(kind, n_out * n_in / kind.block_size(), &mut seed);
             let m = GgufMatrix::from_bytes(kind, &bytes, n_out, n_in).unwrap().to_interleaved().unwrap();

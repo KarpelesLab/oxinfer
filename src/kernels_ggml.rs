@@ -1850,24 +1850,47 @@ unsafe fn x4_kern<const TC: usize, const K: u8>(g: *const u8, n_in: usize, x: &A
 /// The `x4_kern` tag of Q8_0.
 const Q8: u8 = 255;
 
-/// The `x4_group` tag of Q4_K.
+/// The `x4_group` tags of Q4_K and Q5_K.
 const Q4K: u8 = 254;
+const Q5K: u8 = 251;
 
-/// Q4_K interleaved four rows at a time ([`super::repack`]: per super-block the four `d`, the
-/// four `dmin`, then the 12 scale bytes and the 128 value bytes of each row in 4-byte pieces):
+/// Piece `p` of sub-blocks `2*j` and `2*j+1` of four Q4_K or Q5_K rows.
+/// Q5_K keeps the fifth bits in the same four-byte interleave, in front
+/// of the nibbles. Each high byte contributes one bit to each sub-block.
+#[inline(always)]
+unsafe fn q4k_x4_codes(b: *const u8, j: usize, p: usize, five: bool) -> (int8x16_t, int8x16_t) {
+    let qs = b.add(if five { 192 } else { 64 });
+    let v = vld1q_u8(qs.add(16 * (8 * j + p)));
+    let (lo, hi) = if five {
+        let h = vld1q_u8(b.add(64 + 16 * p));
+        // Insert the two high bits at bit 4 of their respective codes.
+        // Shift by bytes so no bits spill into a neighboring code.
+        let bit = |k: i8| vshlq_u8(h, vdupq_n_s8(k - 2 * j as i8));
+        let mask = vdupq_n_u8(31);
+        (
+            vandq_u8(vsliq_n_u8::<4>(v, bit(0)), mask),
+            vandq_u8(vsriq_n_u8::<4>(bit(3), v), mask),
+        )
+    } else {
+        (vandq_u8(v, vdupq_n_u8(15)), vshrq_n_u8::<4>(v))
+    };
+    (vreinterpretq_s8_u8(lo), vreinterpretq_s8_u8(hi))
+}
+
+/// Q4_K or Q5_K interleaved four rows at a time ([`super::repack`]: per super-block the four `d`, the
+/// four `dmin`, then the scales and codes of each row in four-byte pieces):
 /// `q4k`'s operations for each row in its order, lane `i` of each result row `i`. `q4k`'s lane
 /// `l` (sub-blocks `l` and `l + 4` of every super-block) is accumulator `l` here; the scales of
 /// the four rows are unpacked together, to the same values (small integers, then the same f32
 /// products), one vector per sub-block.
 ///
-/// Fewer instructions for the same results: each sub-block's integer sum starts from `-8` times
+/// Fewer instructions for the same results: each sub-block's integer sum starts from `-8` or `-16` times
 /// the activations' sum ([`Act::n8`], loaded to every lane) instead of having it subtracted, the
 /// scale bytes become f32 lanes in one table lookup and one conversion each, and `dm` is one
-/// fused multiply-subtract (`ds * 8` is exact, so `n * dmin - ds * 8` rounds once either way).
+/// fused multiply-subtract (scaling by 8 or 16 is exact).
 #[inline(always)]
-unsafe fn q4k_x4<const TC: usize>(g: *const u8, n_in: usize, x: &Act) -> [float32x4_t; TC] {
+unsafe fn q4k_x4<const TC: usize, const FIVE: bool>(g: *const u8, n_in: usize, x: &Act) -> [float32x4_t; TC] {
     let bpr = n_in / 32;
-    let m4 = vdupq_n_u8(0x0F);
     let km1 = vdupq_n_u32(0x3f3f_3f3f);
     let (km2, km3) = (vdupq_n_u32(0x0f0f_0f0f), vdupq_n_u32(0x0303_0303));
     // Byte `k` of each 32-bit lane alone, in the lane's low byte (index 0xFF reads as 0).
@@ -1890,22 +1913,19 @@ unsafe fn q4k_x4<const TC: usize>(g: *const u8, n_in: usize, x: &Act) -> [float3
         vld1q_u8(BY_K[2].as_ptr()),
         vld1q_u8(BY_K[3].as_ptr()),
     ];
-    let eight = vdupq_n_f32(8.0);
+    let offset = vdupq_n_f32(if FIVE { 16.0 } else { 8.0 });
     let mut acc = [[vdupq_n_f32(0.0); 4]; TC];
     for sb in 0..n_in / QK_K {
-        let b = g.add(sb * 576);
-        // Integer sums of the eight sub-blocks (less 8 times the activations' sums) first, the
+        let b = g.add(sb * if FIVE { 704 } else { 576 });
+        // Integer sums of the eight sub-blocks (less 8 or 16 times the activations' sums) first, the
         // scales after (fewer vectors live at once).
         let mut isum = [[vdupq_n_s32(0); 8]; TC];
-        let qs = b.add(64);
         unroll4!(j, 0, {
             // Chunk `j`'s pieces: low nibbles are sub-block `2j`, high ones `2j + 1`.
             let mut lo = [vdupq_n_s8(0); 8];
             let mut hi = [vdupq_n_s8(0); 8];
             for p in 0..8 {
-                let v = vld1q_u8(qs.add(16 * (8 * j + p)));
-                lo[p] = vreinterpretq_s8_u8(vandq_u8(v, m4));
-                hi[p] = vreinterpretq_s8_u8(vshrq_n_u8::<4>(v));
+                (lo[p], hi[p]) = q4k_x4_codes(b, j, p, FIVE);
             }
             for c in 0..TC {
                 let xq = x.q.add(c * n_in + sb * QK_K + 64 * j);
@@ -1923,8 +1943,12 @@ unsafe fn q4k_x4<const TC: usize>(g: *const u8, n_in: usize, x: &Act) -> [float3
                         a1,
                     )
                 };
-                isum[c][2 * j] = dot(vld1q_dup_s32(n8), &lo, xq);
-                isum[c][2 * j + 1] = dot(vld1q_dup_s32(n8.add(1)), &hi, xq.add(32));
+                let initial = |p| {
+                    let n = vld1q_dup_s32(p);
+                    if FIVE { vaddq_s32(n, n) } else { n }
+                };
+                isum[c][2 * j] = dot(initial(n8), &lo, xq);
+                isum[c][2 * j + 1] = dot(initial(n8.add(1)), &hi, xq.add(32));
             }
         });
         let (d, dmin) = (f16x4_to_f32(b as *const u16), f16x4_to_f32(b.add(8) as *const u16));
@@ -1956,8 +1980,8 @@ unsafe fn q4k_x4<const TC: usize>(g: *const u8, n_in: usize, x: &Act) -> [float3
             ($l:literal) => {{
                 let ds_lo = vmulq_f32(by_k(raw[0], $l), d);
                 let ds_hi = vmulq_f32(by_k(raw[1], $l), d);
-                let dm_lo = vfmsq_f32(vmulq_f32(by_k(raw[2], $l), dmin), ds_lo, eight);
-                let dm_hi = vfmsq_f32(vmulq_f32(by_k(raw[3], $l), dmin), ds_hi, eight);
+                let dm_lo = vfmsq_f32(vmulq_f32(by_k(raw[2], $l), dmin), ds_lo, offset);
+                let dm_hi = vfmsq_f32(vmulq_f32(by_k(raw[3], $l), dmin), ds_hi, offset);
                 for c in 0..TC {
                     let mut v = vfmaq_f32(acc[c][$l], vcvtq_f32_s32(isum[c][$l]), vmulq_laneq_f32::<$l>(ds_lo, xs0[c]));
                     v = vfmaq_f32(v, vcvtq_f32_s32(isum[c][$l + 4]), vmulq_laneq_f32::<$l>(ds_hi, xs1[c]));
@@ -2243,7 +2267,7 @@ unsafe fn q4k_by_k_s32(v: uint32x4_t) -> [int32x4_t; 4] {
     ]
 }
 
-/// The interleaved Q4_K group's 6-bit scales and mins of the four rows (`get_scale_min_k4`):
+/// The interleaved Q4_K or Q5_K group's 6-bit scales and mins of the four rows (`get_scale_min_k4`):
 /// lane `i` of each vector holds row `i`'s bytes of sub-blocks 0..4 / 4..8 of the scales, then
 /// of the mins.
 #[inline(always)]
@@ -2282,30 +2306,26 @@ unsafe fn dot_x4(w: &[int8x16_t; 8], xq: *const i8) -> int32x4_t {
     )
 }
 
-/// Q4_K interleaved four rows at a time on [`crate::quant::Q8K`] activations: `q4k_k`'s
+/// Q4_K or Q5_K interleaved four rows at a time on [`crate::quant::Q8K`] activations: `q4k_k`'s
 /// integers and f32 operations for each row, lane `i` of each result row `i`.
 #[inline(always)]
-unsafe fn q4k_x4k<const TC: usize>(g: *const u8, n_in: usize, x: &Act) -> [float32x4_t; TC] {
+unsafe fn q4k_x4k<const TC: usize, const FIVE: bool>(g: *const u8, n_in: usize, x: &Act) -> [float32x4_t; TC] {
     let zero = vdupq_n_s32(0);
-    let m4 = vdupq_n_u8(0x0F);
     let mut acc = [vdupq_n_f32(0.0); TC];
     for sb in 0..n_in / QK_K {
-        let b = g.add(sb * 576);
+        let b = g.add(sb * if FIVE { 704 } else { 576 });
         let raw = q4k_x4_scales(b);
         // The scales and mins of sub-block `k` (four rows) as int32 lanes.
         let (s_lo, s_hi) = (q4k_by_k_s32(raw[0]), q4k_by_k_s32(raw[1]));
         let (n_lo, n_hi) = (q4k_by_k_s32(raw[2]), q4k_by_k_s32(raw[3]));
         let sc = [s_lo[0], s_lo[1], s_lo[2], s_lo[3], s_hi[0], s_hi[1], s_hi[2], s_hi[3]];
         let mut si = [[zero; 2]; TC];
-        let qs = b.add(64);
-        for j in 0..4 {
+        unroll4!(j, 0, {
             // Chunk `j`'s pieces: low nibbles are sub-block `2j`, high ones `2j + 1`.
             let mut lo = [vdupq_n_s8(0); 8];
             let mut hi = [vdupq_n_s8(0); 8];
             for p in 0..8 {
-                let v = vld1q_u8(qs.add(16 * (8 * j + p)));
-                lo[p] = vreinterpretq_s8_u8(vandq_u8(v, m4));
-                hi[p] = vreinterpretq_s8_u8(vshrq_n_u8::<4>(v));
+                (lo[p], hi[p]) = q4k_x4_codes(b, j, p, FIVE);
             }
             for c in 0..TC {
                 let xq = x.kq.add(c * n_in + sb * QK_K + 64 * j);
@@ -2313,7 +2333,7 @@ unsafe fn q4k_x4k<const TC: usize>(g: *const u8, n_in: usize, x: &Act) -> [float
                 si[c][0] = vmlaq_s32(si[c][0], dot_x4(&lo, xq), vmulq_n_s32(sc[2 * j], *ks));
                 si[c][1] = vmlaq_s32(si[c][1], dot_x4(&hi, xq.add(32)), vmulq_n_s32(sc[2 * j + 1], *ks.add(1)));
             }
-        }
+        });
         let (d, dmin) = (f16x4_to_f32(b as *const u16), f16x4_to_f32(b.add(8) as *const u16));
         for c in 0..TC {
             let (b0, b1) = kbs32(x, c, sb);
@@ -2333,30 +2353,40 @@ unsafe fn q4k_x4k<const TC: usize>(g: *const u8, n_in: usize, x: &Act) -> [float
     acc
 }
 
-/// The `x4_group` tag of the Q4_K kernel on [`crate::quant::Q8K`] activations.
+/// The `x4_group` tags of the Q4_K and Q5_K kernels on [`crate::quant::Q8K`] activations.
 const Q4KK: u8 = 252;
+const Q5KK: u8 = 250;
 
 /// The interleaved kernel of tag `K` for TC (1 or 2) tokens.
 #[inline(always)]
 unsafe fn x4_kernel<const TC: usize, const K: u8>(g: *const u8, n_in: usize, x: &Act) -> [float32x4_t; TC] {
     match K {
-        Q4K => q4k_x4::<TC>(g, n_in, x),
+        Q4K => q4k_x4::<TC, false>(g, n_in, x),
+        Q5K => q4k_x4::<TC, true>(g, n_in, x),
         Q6KX => q6k_x4::<TC>(g, n_in, x),
-        Q4KK => q4k_x4k::<TC>(g, n_in, x),
+        Q4KK => q4k_x4k::<TC, false>(g, n_in, x),
+        Q5KK => q4k_x4k::<TC, true>(g, n_in, x),
         _ => x4_kern::<TC, K>(g, n_in, x),
     }
 }
 
-/// [`x4_kern`], [`q4k_x4`] (`K == Q4K`) and the others for any TC (1..=8) in kernels of at most
-/// two tokens (more would keep too many accumulators for the registers; the group's weights stay
-/// in L1 between them).
+/// Up to eight tokens in groups of two to limit live accumulators.
+/// Q5_K shares the cost of unpacking the high bits over up to four tokens.
 #[inline(always)]
 unsafe fn x4_group<const TC: usize, const K: u8>(g: *const u8, n_in: usize, x: &Act) -> [float32x4_t; TC] {
     let mut out = [vdupq_n_f32(0.0); TC];
     let mut c = 0;
     while c < TC {
         let xc = act_at(x, c);
-        if TC - c >= 2 {
+        if matches!(K, Q5K | Q5KK) && TC - c >= 4 {
+            let o = x4_kernel::<4, K>(g, n_in, &xc);
+            out[c..c + 4].copy_from_slice(&o);
+            c += 4;
+        } else if matches!(K, Q5K | Q5KK) && TC - c == 3 {
+            let o = x4_kernel::<3, K>(g, n_in, &xc);
+            out[c..c + 3].copy_from_slice(&o);
+            c += 3;
+        } else if TC - c >= 2 {
             let o = x4_kernel::<2, K>(g, n_in, &xc);
             out[c] = o[0];
             out[c + 1] = o[1];
@@ -2380,6 +2410,8 @@ unsafe fn rows_x4<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usi
         GgmlType::Q4_0 => x4_group::<TC, Q4_0>,
         GgmlType::Q4_K if x.k => x4_group::<TC, Q4KK>,
         GgmlType::Q4_K => x4_group::<TC, Q4K>,
+        GgmlType::Q5_K if x.k => x4_group::<TC, Q5KK>,
+        GgmlType::Q5_K => x4_group::<TC, Q5K>,
         GgmlType::Q6_K => x4_group::<TC, Q6KX>,
         k => unreachable!("no interleaved kernel for {k}"),
     };
@@ -2417,14 +2449,21 @@ pub(super) unsafe fn fill_k_tile4(
     mn: *mut f32,
     sc: *mut i32,
     pairs: Option<(usize, usize)>,
-) {
-    match pairs {
-        Some(p) => k_tile4::<true>(m, r, q, ds, mn, sc, p),
-        None => k_tile4::<false>(m, r, q, ds, mn, sc, (0, 0)),
-    }
+) -> bool {
+    let fill = match (m.kind, pairs.is_some()) {
+        (GgmlType::Q4_K, false) => k_tile4::<Q4K, false>,
+        (GgmlType::Q4_K, true) => k_tile4::<Q4K, true>,
+        (GgmlType::Q5_K, false) => k_tile4::<Q5K, false>,
+        (GgmlType::Q5_K, true) => k_tile4::<Q5K, true>,
+        (GgmlType::Q6_K, false) => k_tile4::<Q6KX, false>,
+        (GgmlType::Q6_K, true) => k_tile4::<Q6KX, true>,
+        _ => return false,
+    };
+    fill(m, r, q, ds, mn, sc, pairs.unwrap_or_default());
+    true
 }
 
-unsafe fn k_tile4<const PAIRS: bool>(
+unsafe fn k_tile4<const K: u8, const PAIRS: bool>(
     m: &GgufMatrix,
     r: usize,
     q: *mut i8,
@@ -2457,8 +2496,10 @@ unsafe fn k_tile4<const PAIRS: bool>(
     };
     let g = m.data.as_ptr().add(r * m.row_bytes());
     for sb in 0..m.n_in / QK_K {
-        if m.kind == GgmlType::Q4_K {
-            let b = g.add(sb * 576);
+        if K == Q4K || K == Q5K {
+            let five = K == Q5K;
+            let offset = if five { 16 } else { 8 };
+            let b = g.add(sb * if five { 704 } else { 576 });
             let d = f16x4_to_f32(b.cast());
             let dmin = f16x4_to_f32(b.add(8).cast());
             let raw = q4k_x4_scales(b);
@@ -2469,16 +2510,19 @@ unsafe fn k_tile4<const PAIRS: bool>(
                     let i = 8 * sb + 4 * h + k;
                     let step = vmulq_f32(vcvtq_f32_s32(s[k]), d);
                     scales(ds, i, step);
-                    scales(mn, i, vsubq_f32(vmulq_f32(vcvtq_f32_s32(n[k]), dmin), vmulq_n_f32(step, 8.0)));
+                    scales(
+                        mn,
+                        i,
+                        vsubq_f32(vmulq_f32(vcvtq_f32_s32(n[k]), dmin), vmulq_n_f32(step, offset as f32)),
+                    );
                 }
             }
-            let offset = vdupq_n_s8(8);
+            let offset = vdupq_n_s8(offset);
             for j in 0..4 {
                 for k in 0..4 {
-                    let p = b.add(64 + 128 * j + 32 * k);
-                    let u = [vld1q_u8(p), vld1q_u8(p.add(16))];
-                    let lo = u.map(|v| vsubq_s8(vreinterpretq_s8_u8(vandq_u8(v, vdupq_n_u8(15))), offset));
-                    let hi = u.map(|v| vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<4>(v)), offset));
+                    let u = [2 * k, 2 * k + 1].map(|p| q4k_x4_codes(b, j, p, five));
+                    let lo = u.map(|(v, _)| vsubq_s8(v, offset));
+                    let hi = u.map(|(_, v)| vsubq_s8(v, offset));
                     let i = 32 * sb + 8 * j + k;
                     store(i, lo);
                     store(i + 4, hi);
@@ -3578,11 +3622,55 @@ unsafe fn deq_mlx8(row: *const u8, n: usize, out: *mut f32) {
     }
 }
 
-/// The four rows of the group at `g` of an interleaved Q8_0 or Q4_0 matrix ([`super::repack`])
-/// dequantized into `out` (`[4][n]`, rows `n` apart): `deq_b32`'s values (each row's pieces
-/// gathered by a de-interleaving load, then the same products).
+/// Expand interleaved K-quant codes in four-byte pieces, retaining the
+/// multiply then subtract order of `deq_q4k`. Each vector holds four values
+/// per row, so we can write straight to each of the four destination rows.
+unsafe fn deq_q4k_x4<const FIVE: bool>(g: *const u8, n: usize, out: *mut f32) {
+    for sb in 0..n / QK_K {
+        let b = g.add(sb * if FIVE { 704 } else { 576 });
+        let d = f16x4_to_f32(b.cast());
+        let min = f16x4_to_f32(b.add(8).cast());
+        let raw = q4k_x4_scales(b);
+        for h in 0..2 {
+            let s = q4k_by_k_s32(raw[h]).map(|v| vmulq_f32(d, vcvtq_f32_s32(v)));
+            let m = q4k_by_k_s32(raw[2 + h]).map(|v| vmulq_f32(min, vcvtq_f32_s32(v)));
+            for j in 0..2 {
+                let chunk = 2 * h + j;
+                for p in 0..8 {
+                    let (lo, hi) = q4k_x4_codes(b, chunk, p, FIVE);
+                    for (i, q) in [lo, hi].into_iter().enumerate() {
+                        let y = out.add(sb * QK_K + 64 * chunk + 32 * i + 4 * p);
+                        let k = 2 * j + i;
+                        let v = s8x16_to_s32(q);
+                        macro_rules! row {
+                            ($r:literal) => {{
+                                let x = vmulq_laneq_f32::<$r>(vcvtq_f32_s32(v[$r]), s[k]);
+                                vst1q_f32(y.add($r * n), vsubq_f32(x, vdupq_laneq_f32::<$r>(m[k])));
+                            }};
+                        }
+                        row!(0);
+                        row!(1);
+                        row!(2);
+                        row!(3);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Dequantize four interleaved rows into `out` (`[4][n]`, rows `n` apart).
+/// False leaves the destination untouched.
 pub(super) unsafe fn dequant_group_x4(kind: GgmlType, g: *const u8, n: usize, out: *mut f32) -> bool {
     let (bsz, eight) = match kind {
+        GgmlType::Q4_K => {
+            deq_q4k_x4::<false>(g, n, out);
+            return true;
+        }
+        GgmlType::Q5_K => {
+            deq_q4k_x4::<true>(g, n, out);
+            return true;
+        }
         GgmlType::Q8_0 => (136, None),
         GgmlType::Q4_0 => (72, Some((vdupq_n_u8(0x0F), vdupq_n_s8(8)))),
         _ => return false,
@@ -3955,7 +4043,7 @@ mod tests {
     }
 
     /// The Q2_K, Q4_K and Q5_K kernels on per-256 activations (plain rows of 1-3 tokens, the
-    /// interleaved Q4_K groups, the multi-token column groups) against the scalar definition in f64:
+    /// interleaved Q4_K / Q5_K groups, the multi-token column groups) against the scalar definition in f64:
     /// `sum(s * q * x) + m * sum(x)` per sub-block of 16 (`decode_i8`'s scales and offsets) with
     /// the activations' values `x = d * s32 * xq`, from activations that have only that form.
     #[test]

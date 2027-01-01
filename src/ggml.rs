@@ -584,26 +584,7 @@ impl GgufMatrix {
     pub fn dequantize_rows(&self, r0: usize, r1: usize, out: &mut [f32]) {
         let n = self.n_in;
         if self.x4 {
-            let rb = self.row_bytes();
-            let mut v = Vec::new();
-            let mut r = r0;
-            while r < r1 {
-                let o = &mut out[(r - r0) * n..];
-                #[cfg(target_arch = "aarch64")]
-                // SAFETY: rows `r..r + 4` are a whole group of the matrix and `o` has room for them.
-                if r.is_multiple_of(4)
-                    && r + 4 <= r1
-                    && unsafe { neon::dequant_group_x4(self.kind, self.data.as_ptr().add(r * rb), n, o.as_mut_ptr()) }
-                {
-                    r += 4;
-                    continue;
-                }
-                v.resize(rb, 0);
-                repack::plain_blocks(self.kind, &self.data, rb, r, 0, n / self.kind.block_size(), &mut v);
-                self.dequant_bytes(&v, &mut o[..n]);
-                r += 1;
-            }
-            return;
+            return self.dequantize_x4(r0, r1, 0, n, out);
         }
         if self.kind.is_lamq() {
             self.dequantize_lamq(r0, r1, 0, n, out);
@@ -696,6 +677,32 @@ impl GgufMatrix {
         dequantize_row(self.kind, src, o);
     }
 
+    /// Expand complete groups directly where supported, even within column
+    /// tiles. Read single rows for partial groups and other formats.
+    fn dequantize_x4(&self, r0: usize, r1: usize, k0: usize, k1: usize, out: &mut [f32]) {
+        let (bs, ts) = (self.kind.block_size(), self.kind.type_size());
+        let (n, rb) = (k1 - k0, self.row_bytes());
+        let mut v = Vec::new();
+        let mut r = r0;
+        while r < r1 {
+            let o = &mut out[(r - r0) * n..];
+            #[cfg(target_arch = "aarch64")]
+            if r.is_multiple_of(4) && r1 - r >= 4 {
+                let g = &self.data[rb * r + 4 * (k0 / bs) * ts..][..4 * (n / bs) * ts];
+                // SAFETY: g covers every block of the tile in four rows, and
+                // the destination slice holds their four complete expansions.
+                if unsafe { neon::dequant_group_x4(self.kind, g.as_ptr(), n, o[..4 * n].as_mut_ptr()) } {
+                    r += 4;
+                    continue;
+                }
+            }
+            v.resize(n / bs * ts, 0);
+            repack::plain_blocks(self.kind, &self.data, rb, r, k0 / bs, k1 / bs, &mut v);
+            self.dequant_bytes(&v, &mut o[..n]);
+            r += 1;
+        }
+    }
+
     /// Columns `k0..k1` of rows `r0..r1` into `out` (f32 row-major, `(r1 - r0) * (k1 - k0)`),
     /// the values [`Self::dequantize_rows`] gives there; false (nothing written) when the
     /// columns do not fall on block boundaries or the matrix has unsupported block scales.
@@ -723,11 +730,7 @@ impl GgufMatrix {
         }
         let n = k1 - k0;
         if self.x4 {
-            let mut v = vec![0u8; (k1 - k0) / bs * ts];
-            for (i, r) in (r0..r1).enumerate() {
-                repack::plain_blocks(self.kind, &self.data, self.row_bytes(), r, k0 / bs, k1 / bs, &mut v);
-                self.dequant_bytes(&v, &mut out[i * n..(i + 1) * n]);
-            }
+            self.dequantize_x4(r0, r1, k0, k1, out);
             return true;
         }
         for (i, r) in (r0..r1).enumerate() {
@@ -1812,11 +1815,7 @@ impl QMat for GgufMatrix {
     }
     #[cfg(target_arch = "aarch64")]
     unsafe fn fill_k_tile4(&self, r: usize, q: *mut i8, ds: *mut f32, mn: *mut f32, sc: *mut i32, pairs: Option<(usize, usize)>) -> bool {
-        if self.x4 && r.is_multiple_of(4) && r + 4 <= self.n_out && matches!(self.kind, GgmlType::Q4_K | GgmlType::Q6_K) {
-            unsafe { neon::fill_k_tile4(self, r, q, ds, mn, sc, pairs) };
-            return true;
-        }
-        false
+        self.x4 && r.is_multiple_of(4) && r + 4 <= self.n_out && unsafe { neon::fill_k_tile4(self, r, q, ds, mn, sc, pairs) }
     }
     #[cfg(target_arch = "aarch64")]
     unsafe fn fill_pairs4(&self, r: usize, q: *mut i8, ds: *mut f32, p0: usize, mrp: usize) -> bool {
@@ -2759,7 +2758,7 @@ mod tests {
     fn interleaved_rows_match_plain() {
         crate::pool::init(3);
         let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
-        for kind in [GgmlType::Q8_0, GgmlType::Q4_0, GgmlType::Q4_K, GgmlType::Q6_K] {
+        for kind in [GgmlType::Q8_0, GgmlType::Q4_0, GgmlType::Q4_K, GgmlType::Q5_K, GgmlType::Q6_K] {
             // Block counts with and without a tail of the steps of four.
             for (n_out, n_in) in [(24usize, 8 * 32), (40, 13 * 32), (8, 3 * 32)] {
                 let n_in = if kind.block_size() == QK_K {

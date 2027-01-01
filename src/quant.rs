@@ -632,7 +632,7 @@ pub struct QAct {
     /// Exact f32 sum of each half block of 16 (for the per-16 mins of GGUF Q2_K weights).
     pub hsums: Vec<f32>,
     /// `-8` times each block's integer sum (the offset of centered nibbles, ready to start an
-    /// integer dot product from: the interleaved Q4_0 and Q4_K kernels).
+    /// integer dot product from in the interleaved Q4_0 and Q4_K kernels, doubled in Q5_K).
     pub neg8: Vec<i32>,
     /// `-32` times the integer sum of each half block of 16 (Q6_K's offset, likewise).
     pub neg32h: Vec<i32>,

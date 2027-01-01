@@ -6,7 +6,7 @@
 //! row 0 bytes 4..8, ...]` (Q8_0: 136 bytes, Q4_0: 72, whose byte `j` holds values `j` and
 //! `j + 16`). One SDOT by element multiplies a 16-byte piece with four activations and leaves
 //! each row's sum in its own lane, so the kernel computes four rows with the instructions plain
-//! rows take for one or two (`kernels_ggml.rs`, `x4_kern`). Q4_K and Q6_K super-blocks are
+//! rows take for one or two (`kernels_ggml.rs`, `x4_kern`). Q4_K, Q5_K and Q6_K super-blocks are
 //! laid out the same way (see `layout`: scales first, then the values in pieces), as
 //! llama.cpp's `block_q4_Kx8` / `block_q6_Kx8` interleave eight rows.
 //!
@@ -81,6 +81,11 @@ const fn layout(kind: GgmlType) -> Option<Layout> {
             fields: &[(0, 2, false), (2, 2, false)],
             pieces: &[(4, 12), (16, 128)],
         },
+        // Q4_K with a high-bit plane before the nibbles.
+        GgmlType::Q5_K => Layout {
+            fields: &[(0, 2, false), (2, 2, false)],
+            pieces: &[(4, 12), (16, 32), (48, 128)],
+        },
         // d, the sixteen int8 scales by sub-block (each sub-block's four together); `ql`, `qh`.
         GgmlType::Q6_K => Layout {
             fields: &[(208, 2, false), (192, 16, true)],
@@ -133,6 +138,7 @@ fn interleave_group(kind: GgmlType, src: &[u8], dst: &mut [u8]) {
         Q8_0 => interleave_blocks::<{ Q8_0.type_size() }>(layout(Q8_0).unwrap(), src, dst),
         Q4_0 => interleave_blocks::<{ Q4_0.type_size() }>(layout(Q4_0).unwrap(), src, dst),
         Q4_K => interleave_blocks::<{ Q4_K.type_size() }>(layout(Q4_K).unwrap(), src, dst),
+        Q5_K => interleave_blocks::<{ Q5_K.type_size() }>(layout(Q5_K).unwrap(), src, dst),
         Q6_K => interleave_blocks::<{ Q6_K.type_size() }>(layout(Q6_K).unwrap(), src, dst),
         _ => unreachable!("not an interleaved kind"),
     }
@@ -209,7 +215,7 @@ mod tests {
     #[test]
     fn unaligned_groups_across_tasks() {
         let n_in = 7 * 256;
-        for kind in [GgmlType::Q8_0, GgmlType::Q4_0, GgmlType::Q4_K, GgmlType::Q6_K] {
+        for kind in [GgmlType::Q8_0, GgmlType::Q4_0, GgmlType::Q4_K, GgmlType::Q5_K, GgmlType::Q6_K] {
             let rb = kind.row_bytes(n_in);
             let n_out = 4 * (256 * 1024 / (4 * rb) + 1);
             let mut data: Vec<u8> = (0..n_out * rb + 2).map(|i| (i ^ (i >> 8) ^ (i >> 16)) as u8).collect();
@@ -229,7 +235,7 @@ mod tests {
     fn interleave_round_trip() {
         crate::pool::init(3);
         let (n_out, n_in) = (12usize, 5 * 256);
-        for kind in [GgmlType::Q8_0, GgmlType::Q4_0, GgmlType::Q4_K, GgmlType::Q6_K] {
+        for kind in [GgmlType::Q8_0, GgmlType::Q4_0, GgmlType::Q4_K, GgmlType::Q5_K, GgmlType::Q6_K] {
             let rb = kind.row_bytes(n_in);
             let mut seed = 5u64;
             let plain = crate::ggml::random_blocks(kind, n_out * n_in / kind.block_size(), &mut seed);
