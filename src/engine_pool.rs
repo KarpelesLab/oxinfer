@@ -54,7 +54,9 @@ impl Engine {
             conversation_time: None,
             cancel: Arc::new(AtomicBool::new(false)),
             stats: Stats::default(),
-            decision: None,
+            // All sessions use the same calibrated head. Engine::decide
+            // switches the optional decision adapter under the run lock.
+            decision: self.decision.clone(),
             iv: IvState {
                 cache_dir: self.iv.cache_dir.clone(),
                 ..Default::default()

@@ -2849,7 +2849,7 @@ pub struct Engine {
     cancel: Arc<AtomicBool>,
     stats: Stats,
     /// Decision assets ([`Engine::decide`]).
-    decision: Option<Box<DecisionAssets>>,
+    decision: Option<Arc<DecisionAssets>>,
     /// Runtime interventions ([`Engine::set_interventions`]).
     iv: IvState,
     /// Prompt lookup for plain decoding ([`EngineOptions::lookup`]; the DSpark and MTP decoders
@@ -7389,7 +7389,7 @@ fn load_decision(
     base: &BaseCheck,
     gemma: bool,
     attach: impl FnOnce(&mut crate::lora::LoraAdapter) -> Result<usize>,
-) -> Result<Option<Box<DecisionAssets>>> {
+) -> Result<Option<Arc<DecisionAssets>>> {
     let Some(dir) = dir else { return Ok(None) };
     let (mut assets, adapter) = DecisionAssets::load(dir, tok, base, gemma)?;
     if let Some(mut ad) = adapter {
@@ -7402,7 +7402,7 @@ fn load_decision(
             bytes: ad.bytes(),
         });
     }
-    Ok(Some(Box::new(assets)))
+    Ok(Some(Arc::new(assets)))
 }
 
 /// Resolves a file spec: a local path, or (with the `hf` feature) `org/repo/path/in/repo`.

@@ -52,8 +52,9 @@ impl Tasks {
         // also supports decisions, but generates text and has no Clef joint head.
         let known = || advisor::lookup(source);
         let clef = || source.eq_ignore_ascii_case("Cloudflare/clef-2") || path.is_some_and(crate::clef::has_head);
+        let decision = || path.is_some_and(crate::decide::has_assets) || known().is_some_and(|m| m.can(Decisions) && m.can(Text));
         let kind = kind.or_else(|| {
-            if clef() {
+            if clef() || decision() {
                 Some(Kind::Chat)
             } else if cdn_name(source).and_then(cdn_kind).is_some() {
                 Some(Kind::Transcription)
@@ -69,6 +70,13 @@ impl Tasks {
         let caps: Caps =
             match kind {
                 Kind::Chat if clef() => &[Decisions],
+                Kind::Chat if decision() => {
+                    if *mmproj != crate::pixtral::Mmproj::None && known().is_some_and(|m| m.can(ImageInput)) {
+                        &[Text, Decisions, ImageInput]
+                    } else {
+                        &[Text, Decisions]
+                    }
+                }
                 Kind::Chat if path.is_some_and(crate::minicpmo::is_model) => {
                     let p = path?;
                     let vision = crate::minicpmo::vision_path(p, mmproj).is_some();
@@ -147,6 +155,15 @@ impl Tasks {
         Self {
             kind: Kind::Image,
             caps,
+            voice_reference_text: None,
+        }
+    }
+
+    /// A server can attach the decision head to a compatible base under any alias.
+    pub fn decisions() -> Self {
+        Self {
+            kind: Kind::Chat,
+            caps: &[Text, Decisions],
             voice_reference_text: None,
         }
     }

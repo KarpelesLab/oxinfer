@@ -440,7 +440,11 @@ impl Entry {
     }
 
     pub(super) fn tasks(&self) -> Option<Tasks> {
-        *lock(&self.tasks)
+        let tasks = *lock(&self.tasks);
+        if tasks.is_none() && self.spec.option("decision_from").is_some_and(|s| !s.is_empty() && s != "none") {
+            return Some(Tasks::decisions());
+        }
+        tasks
     }
 
     fn busy(&self) -> bool {
