@@ -235,6 +235,8 @@ pub struct TurboVaed {
     ups: Vec<(Option<Res>, Option<Up>, Vec<Res>)>,
     norm_out: Norm,
     conv_out: TConv,
+    #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+    cuda: super::wan_vae::dev::EngineSlot,
 }
 
 /// The stored names to the loader's: the preview checkpoint's `ema_state_dict.module.` (or
@@ -385,6 +387,8 @@ impl TurboVaed {
             ups,
             conv_out,
             cfg,
+            #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+            cuda: Default::default(),
         })
     }
 
@@ -645,7 +649,7 @@ mod dev {
     use crate::cuda_vae::Engine;
 
     pub(super) fn decode(v: &TurboVaed, z: &Latents, sink: &mut FrameSink) -> Option<Result<()>> {
-        let e = engine()?;
+        let e = engine(&v.cuda)?;
         streamed(e, sink, "TurboVAED", |p, sink| v.decode_on(&mut Dev(p), z, sink))
     }
 

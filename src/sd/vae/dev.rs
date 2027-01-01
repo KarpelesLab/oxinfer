@@ -189,6 +189,27 @@ mod tests {
         }
     }
 
+    /// A model can move in memory between requests. Reusing the former address
+    /// of a different layer must not reuse that layer's uploaded bias or kernel.
+    #[test]
+    fn moving_layers_preserves_cuda_filters() {
+        let Some(be) = backend() else { return };
+        let e = Engine::build(be).unwrap();
+        let mut layers = [1.0, 2.0].map(|v| crate::sd::ops::Conv::from_kernel(&[v], 1, 1, 1, Some(vec![v])).unwrap());
+        let run = |layer: &crate::sd::ops::Conv| {
+            e.run(true, |p| {
+                let x = p.upload(&[3.0], 1)?;
+                let y = p.conv(layer, &[Some(&x)], 1, 1, 1, false, None, Out::Dense)?.0;
+                p.download(&y, 1, 1)
+            })
+            .unwrap()
+        };
+        assert_eq!(run(&layers[0]), [4.0]);
+        layers.swap(0, 1);
+        assert_eq!(run(&layers[0]), [8.0]);
+        assert_eq!(run(&layers[1]), [4.0]);
+    }
+
     /// The device's decoder and encoder against the host's on the tiny Stable Diffusion 3.5
     /// release's VAE (group norms, a mid-block attention, ResNets with and without a shortcut
     /// projection, the (0, 1)-padded downsamplers; skipped without an NVIDIA GPU).

@@ -1051,6 +1051,11 @@ impl Conv {
         self.pad
     }
 
+    #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+    pub(crate) fn cuda_weight_key(&self) -> usize {
+        self.lin.cuda_weight_key()
+    }
+
     /// The kernel as float32 rows `[cout][ky][kx][cin]` and the bias, for an engine that keeps
     /// its own copy on a device (None for split float32 layers and rows that cannot be read).
     #[cfg_attr(
@@ -1073,6 +1078,19 @@ impl Conv {
 }
 
 impl Linear {
+    /// Stable for this layer's lifetime, even when its enclosing model moves. Each
+    /// layer owns its weight allocation and the VAE drops its cache with the model.
+    #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+    pub(crate) fn cuda_weight_key(&self) -> usize {
+        use crate::gpu::WeightRef;
+        match self.w.as_ref() {
+            WeightRef::Bf16(w) => w.as_ptr().addr(),
+            WeightRef::Gguf(w) => w.data.as_ptr().addr(),
+            WeightRef::Q8(w) => w.q.as_ptr().addr(),
+            WeightRef::Q4(w) => w.q.as_ptr().addr(),
+        }
+    }
+
     /// The weights as float32 rows `[n_out][n_in]` and the bias, for an engine that keeps its
     /// own copy on a device (None for split float32 layers and rows that cannot be read).
     #[cfg_attr(

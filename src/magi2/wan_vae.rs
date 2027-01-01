@@ -1006,6 +1006,8 @@ pub struct WanVae {
     post_quant: Conv,
     /// Whether the decode tiles the frames in space.
     pub tiling: Tiling,
+    #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+    cuda: dev::EngineSlot,
 }
 
 /// The number of `{p}.{i}` prefixes present (`{p}.{i}.{probe}` exists).
@@ -1131,6 +1133,8 @@ impl WanVae {
             dec,
             post_quant,
             tiling: Tiling::from_env(),
+            #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+            cuda: Default::default(),
         };
         vae.check()?;
         Ok(vae)
@@ -1468,16 +1472,18 @@ pub(crate) mod dev {
     /// `OXINFER_MAGI2_VAE_GPU=0` keeps MAGI-2's video VAEs on the host.
     const OFF: &str = "OXINFER_MAGI2_VAE_GPU";
 
-    /// The engine both video VAEs share (None: no CUDA backend, or switched off).
-    pub(crate) fn engine() -> Option<&'static Engine> {
-        static ENGINE: std::sync::OnceLock<Option<Engine>> = std::sync::OnceLock::new();
-        // (Nothing active, or inside `gpu::on_cpu`: the host, without deciding the engine.)
-        crate::gpu::active()?;
-        ENGINE.get_or_init(|| Engine::new(OFF)).as_ref()
+    /// The engine caches filters by address on integrated CUDA. Tie those addresses
+    /// to one model's lifetime, including when a decoder is replaced in place.
+    pub(crate) type EngineSlot = std::sync::OnceLock<Option<Box<Engine>>>;
+
+    pub(crate) fn engine(slot: &EngineSlot) -> Option<&Engine> {
+        // CPU and other backends leave the slot undecided.
+        crate::gpu::active()?.as_any()?.downcast_ref::<crate::cuda::CudaBackend>()?;
+        slot.get_or_init(|| Engine::new(OFF).map(Box::new)).as_deref()
     }
 
     pub(super) fn encode(v: &WanVae, clip: &Clip) -> Option<Result<Latents>> {
-        let e = engine()?;
+        let e = engine(&v.cuda)?;
         e.pass(|p| {
             p.split_rows();
             v.encode_on(&mut Dev(p), clip)
@@ -1486,7 +1492,7 @@ pub(crate) mod dev {
     }
 
     pub(super) fn decode(v: &WanVae, z: &Latents, progress: &mut dyn FnMut(usize, usize), sink: &mut FrameSink) -> Option<Result<()>> {
-        let e = engine()?;
+        let e = engine(&v.cuda)?;
         streamed(e, sink, "the Wan2.2 decode", |p, sink| {
             p.split_rows();
             v.decode_on(&mut Dev(p), z, progress, sink)

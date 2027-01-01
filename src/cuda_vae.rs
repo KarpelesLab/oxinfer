@@ -248,7 +248,7 @@ impl DFrame<'_> {
 }
 
 /// A convolution as the engine reads it: its shape, the key its device copy is kept under (the
-/// layer's address) and its rows `[cout][ky][kx][cin]` with the bias.
+/// backing weight allocation's address) and its rows `[cout][ky][kx][cin]` with the bias.
 struct Kern<'a> {
     key: usize,
     k: usize,
@@ -693,7 +693,7 @@ impl<'p> Pass<'p, '_> {
     ) -> Result<(DFrame<'p>, usize, usize)> {
         let split = self.split_rows;
         let k = Kern {
-            key: c as *const Conv as usize,
+            key: c.cuda_weight_key(),
             k: c.k,
             cin: c.cin,
             cout: c.cout,
@@ -715,7 +715,7 @@ impl<'p> Pass<'p, '_> {
         out: Out,
     ) -> Result<DFrame<'p>> {
         let k = Kern {
-            key: l as *const crate::sd::ops::Linear as usize,
+            key: l.cuda_weight_key(),
             k: 1,
             cin: l.n_in,
             cout: l.n_out,
