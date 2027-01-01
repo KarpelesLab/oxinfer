@@ -23,6 +23,9 @@ const props = defineProps({
   native: { type: Boolean, default: false },
   imageChat: { type: String, default: '' },
   audioChat: { type: Boolean, default: false },
+  capabilities: Array,
+  contextLength: Number,
+  toolsAvailable: { type: Boolean, default: true },
   initialDraft: { type: String, default: '' },
   initialTemperature: { type: Number, default: 0.7 },
   initialMaxTokens: { type: Number, default: 512 },
@@ -47,7 +50,17 @@ const schema = ref('{"type":"object","properties":{"answer":{"type":"string"}},"
 const useTools = ref(props.initialTools);
 const systemText = ref(props.system);
 const restrictedChat = computed(() => props.audioChat || !!props.imageChat);
-const context = computed(() => props.audioChat ? 16384 : props.imageChat === 'bagel' ? 8192 : 4096);
+const context = computed(() => props.audioChat ? 16384 : props.imageChat ? (props.imageChat === 'bagel' ? 8192 : 4096) : props.contextLength || 0);
+const canThink = computed(() => !props.capabilities?.length || props.capabilities.includes('thinking'));
+const thinkingOn = computed(() => think.value && canThink.value);
+const mediaKinds = computed(() => {
+  if (props.audioChat) return ['audio'];
+  if (props.imageChat) return ['image'];
+  return ['image', 'audio', 'video'].filter(kind => !props.capabilities?.length || props.capabilities.includes(kind + '-input'));
+});
+const accepts = computed(() => mediaKinds.value.map(kind => kind + '/*').join(','));
+const replyLimit = computed(() => context.value ? context.value - 1 : 32768);
+const editedSystem = ref(false);
 const stats = ref(null);
 const generating = ref(false);
 const stage = ref('');
@@ -61,15 +74,20 @@ const canCrop = computed(() => props.native && /minicpm[-_ ]?o|gemma[-_ ]?3[-_ ]
 
 watch(
   () => props.system,
-  (s) => (systemText.value = s),
+  (s) => { if (!editedSystem.value) systemText.value = s; },
 );
 watch(generating, (g) => emit('busy', g));
 // Another model (or the same one loaded again): a new conversation.
 watch(
   () => props.session,
-  () => {
+  (_, old) => {
+    if (generating.value) old?.stop();
+    generating.value = false;
+    stage.value = '';
     releaseMessages();
     messages.value = [];
+    editedSystem.value = false;
+    systemText.value = props.system;
     detail.value = false;
     caption.value = false;
     stats.value = null;
@@ -102,18 +120,21 @@ function friendly(e) {
 }
 
 function nativeOptions() {
-  const options = { reasoning_effort: think.value ? (effort.value === 'budget' ? budget.value : effort.value) : 'none' };
-  if (history.value) options.drop_thinking = history.value === 'drop';
+  if (!Number.isInteger(maxTokens.value) || maxTokens.value < 1 || maxTokens.value > replyLimit.value) {
+    throw new Error(context.value ? `Leave room for the input within ${context.value} tokens.` : 'Choose a reply length between 1 and 32768 tokens.');
+  }
+  const invalid = attachments.value.find(a => !mediaKinds.value.includes(a.kind));
+  if (invalid) throw new Error(`Remove ${invalid.name} or choose a model that takes ${invalid.kind}.`);
+  const options = { reasoning_effort: thinkingOn.value ? (effort.value === 'budget' ? budget.value : effort.value) : 'none' };
+  if (canThink.value && history.value) options.drop_thinking = history.value === 'drop';
   for (const [key, value] of Object.entries(sampling.value)) if (Number.isFinite(value)) options[key] = value;
   if (stops.value) options.stop = stops.value.split('\n').filter(Boolean);
   if (props.audioChat) {
     if (attachments.value.length > 1 || attachments.value.some((item) => item.kind !== 'audio')) throw new Error('Attach at most one recording to the question.');
-    if (maxTokens.value >= context.value) throw new Error(`Leave room for the input within ${context.value} tokens.`);
     return { top_k: options.top_k, seed: options.seed, stop: options.stop, reasoning_effort: undefined, caption: caption.value || undefined };
   }
   if (props.imageChat) {
     if (attachments.value.some((item) => item.kind !== 'image')) throw new Error('This model accepts images and text.');
-    if (maxTokens.value >= context.value) throw new Error(`Leave room for the input within ${context.value} tokens.`);
     return { top_k: options.top_k, seed: options.seed, stop: options.stop, reasoning_effort: props.imageChat === 'bagel' && think.value ? 'medium' : 'none' };
   }
   if (format.value === 'json_object') options.response_format = { type: 'json_object' };
@@ -136,6 +157,8 @@ async function send() {
     error.value = e.message;
     return;
   }
+  const session = props.session;
+  const current = () => !disposed && props.session === session;
   draft.value = '';
   const media = attachments.value;
   const useDetail = canCrop.value && detail.value && media.some((m) => m.kind === 'image');
@@ -147,47 +170,55 @@ async function send() {
   messages.value.push({ role: 'model', text: '', thinking: '' });
   let reply = messages.value[messages.value.length - 1];
   await scrollDown();
+  if (!current()) return;
   let n = 0;
   try {
-    stats.value = await props.session.send(
+    const st = await session.send(
       text,
       {
         options, images: media, detail: useDetail, system: options?.caption ? '' : systemText.value.trim(),
-        think: think.value, maxTokens: maxTokens.value, temperature: temperature.value, topP: topP.value,
+        think: thinkingOn.value, maxTokens: maxTokens.value, temperature: temperature.value, topP: topP.value,
         textHistory: props.audioChat, noRepeatNgram: restrictedChat.value ? 0 : noRepeatNgram.value,
-        tools: !restrictedChat.value && useTools.value,
+        tools: props.toolsAvailable && !restrictedChat.value && useTools.value,
       },
       {
         onText(t, thinking) {
+          if (!current()) return;
           reply.text = t;
           reply.thinking = thinking;
           stage.value = '';
           if (++n % 8 === 0) scrollDown();
         },
         onStage(s) {
-          stage.value = s;
+          if (current()) stage.value = s;
         },
         async onTool(c) {
+          if (!current()) return 'Stopped';
           if (!reply.text.trim() && !reply.thinking) messages.value.splice(messages.value.indexOf(reply), 1);
           messages.value.push({ role: 'tool', name: c.name, args: c.arguments, result: '', running: true });
           const m = messages.value[messages.value.length - 1];
           await scrollDown();
+          if (!current()) return 'Stopped';
           m.result = await runTool(c);
+          if (!current()) return 'Stopped';
           m.running = false;
           props.log(`[tool ${c.name}(${JSON.stringify(c.arguments)}) -> ${m.result.replace(/\n/g, '\\n').slice(0, 300)}]`);
           return m.result;
         },
         onNextReply() {
+          if (!current()) return;
           messages.value.push({ role: 'model', text: '', thinking: '' });
           reply = messages.value[messages.value.length - 1];
           scrollDown();
         },
       },
     );
-    const st = stats.value;
+    if (!current()) return;
+    stats.value = st;
     props.log(`[prefill ${st.promptTokens} tok at ${st.prefill.toFixed(1)} tok/s | decode ${st.tokens} tok at ${st.decode.toFixed(1)} tok/s]`);
     if (props.auto) props.log(`[output] ${reply.text.replace(/\n/g, '\\n')}`);
   } catch (e) {
+    if (!current()) return;
     error.value = friendly(e);
     props.log(`[error] ${e.message || e}`);
     if (!reply.text && !reply.thinking) messages.value.splice(messages.value.indexOf(reply), 1);
@@ -236,21 +267,28 @@ function removeAttachment(index) {
   releaseUrl(a.url);
 }
 
+let disposed = false;
 onBeforeUnmount(() => {
+  disposed = true;
   releaseMessages();
   attachments.value.forEach((a) => releaseUrl(a.url));
   if (generating.value) stop();
 });
 
 function reuse(file) {
-  attachments.value.push({ file, kind: file.type.split('/')[0], name: file.name, url: mediaUrl(file) });
+  const kind = file.type.split('/')[0];
+  if (!mediaKinds.value.includes(kind)) {
+    error.value = `${file.name} is not supported by ${props.modelName}.`;
+    return;
+  }
+  attachments.value.push({ file, kind, name: file.name, url: mediaUrl(file) });
 }
 
 async function attach(e) {
   for (const f of e.target.files || []) {
     const kind = f.type.startsWith('image/') ? 'image' : f.type.startsWith('audio/') ? 'audio' : f.type.startsWith('video/') ? 'video' : null;
-    if (!kind) {
-      error.value = `${f.name}: attach images, audio or video.`;
+    if (!mediaKinds.value.includes(kind)) {
+      error.value = `${f.name} is not supported by ${props.modelName}.`;
       continue;
     }
     if (props.session?.api?.files?.wants(f)) reuse(f);
@@ -259,9 +297,14 @@ async function attach(e) {
   e.target.value = '';
 }
 
+function resetSystem() {
+  editedSystem.value = false;
+  systemText.value = props.system;
+  emit('reset-system');
+}
 function onToolsChange() {
   emit('tools', useTools.value);
-  newConversation();
+  if (!props.native) newConversation();
 }
 
 // The parent's "new conversation" (a model change).
@@ -288,7 +331,7 @@ defineExpose({ newConversation, send, draft, messages, useTools });
         <label class="inline">Temperature <input v-model.number="temperature" class="num" type="number" min="0" max="2" step="0.1" /></label>
         <label v-if="native" class="inline">Top-p <input v-model.number="topP" class="num" type="number" min="0.05" max="1" step="0.05" /></label>
         <label v-if="!restrictedChat" class="inline" title="No run of this many tokens appears twice in the conversation (0: off)">No repeated runs of <input v-model.number="noRepeatNgram" class="num" type="number" min="0" max="64" step="1" /> tokens</label>
-        <label class="inline">Longest reply <input v-model.number="maxTokens" class="num" type="number" min="1" :max="restrictedChat ? context - 1 : 32768" step="1" /> tokens</label>
+        <label class="inline">Longest reply <input v-model.number="maxTokens" class="num" type="number" min="1" :max="replyLimit" step="1" /> tokens</label>
         <template v-if="audioChat">
           <label class="inline"><input type="checkbox" v-model="caption" /> Caption a recording</label>
           <p v-if="caption" class="hint">Attach one recording of up to five minutes. Captions use only this turn.</p>
@@ -300,23 +343,23 @@ defineExpose({ newConversation, send, draft, messages, useTools });
           <label class="inline"><input v-model="think" type="checkbox" /> Let the model think first</label>
         </template>
         <template v-else>
-          <label class="inline"><input v-model="think" type="checkbox" /> Let the model think first</label>
-          <label v-if="native && think" class="inline">Reasoning effort
+          <label v-if="canThink" class="inline"><input v-model="think" type="checkbox" /> Let the model think first</label>
+          <label v-if="native && thinkingOn" class="inline">Reasoning effort
             <select v-model="effort">
               <option v-for="level in ['minimal', 'low', 'medium', 'high', 'xhigh', 'max']" :key="level">{{ level }}</option>
               <option value="budget">Custom</option>
             </select>
           </label>
-          <label v-if="native && think && effort === 'budget'" class="inline">Budget (1–100) <input type="number" class="num" min="1" max="100" v-model="budget" /></label>
-          <label class="inline"><input v-model="useTools" type="checkbox" @change="onToolsChange" /> Let the model use tools</label>
-          <p class="hint">It can read the date and time, and run JavaScript in a sandboxed worker of this page with no network or storage access.</p>
+          <label v-if="native && thinkingOn && effort === 'budget'" class="inline">Budget (1–100) <input type="number" class="num" min="1" max="100" v-model="budget" /></label>
+          <label v-if="toolsAvailable" class="inline"><input v-model="useTools" type="checkbox" @change="onToolsChange" /> Let the model use tools</label>
+          <p v-if="toolsAvailable" class="hint">It can read the date and time, and run JavaScript in a sandboxed worker of this page with no network or storage access.</p>
         </template>
         <label v-if="!audioChat || !caption" class="block">System prompt
-          <textarea v-model="systemText" class="sys" rows="7" spellcheck="false" aria-label="System prompt"></textarea>
+          <textarea v-model="systemText" @input="editedSystem = true" class="sys" rows="7" spellcheck="false" aria-label="System prompt"></textarea>
         </label>
         <p class="hint">
           {{ audioChat && caption ? 'Caption mode skips the system prompt.' : native ? 'Sent with every message.' : 'Applies from the next conversation.' }}
-          <button class="link" type="button" :disabled="!session" @click="emit('reset-system')">Reset</button>
+          <button class="link" type="button" :disabled="!session" @click="resetSystem">Reset</button>
         </p>
       </details>
 
@@ -327,7 +370,7 @@ defineExpose({ newConversation, send, draft, messages, useTools });
         <label v-if="!restrictedChat" class="inline">Repetition penalty <input v-model="sampling.repetition_penalty" class="num" type="number" min="0.01" step="0.05" placeholder="default" /></label>
         <label class="inline">Seed <input v-model="sampling.seed" class="num" type="number" placeholder="random" /></label>
         <label class="block">Stop sequences, one per line<textarea v-model="stops" class="field" rows="2"></textarea></label>
-        <label v-if="!restrictedChat" class="block">Previous reasoning
+        <label v-if="!restrictedChat && canThink" class="block">Previous reasoning
           <select class="field" v-model="history"><option value="">Model default</option><option value="keep">Keep</option><option value="drop">Drop</option></select>
         </label>
         <label v-if="!restrictedChat" class="block">Reply format
@@ -400,10 +443,10 @@ defineExpose({ newConversation, send, draft, messages, useTools });
           <button v-if="generating" type="button" class="primary" @click="stop">Stop</button>
           <button v-else type="submit" class="primary" :disabled="!canSend">Send</button>
           <button type="button" class="quiet" :disabled="generating || !messages.length" @click="newConversation">New conversation</button>
-          <template v-if="native && session?.supports?.images">
-            <input ref="fileInput" class="sr-only" type="file" :accept="audioChat ? 'audio/*' : imageChat ? 'image/*' : 'image/*,audio/*,video/*'" :multiple="!audioChat" tabindex="-1" aria-hidden="true" @change="attach" />
-            <button type="button" class="quiet" :disabled="!session" title="Images for vision models, audio or video for the models that take them" @click="fileInput.click()">Attach…</button>
-            <FileSource :accept="audioChat ? 'audio' : imageChat ? 'image' : 'image,audio,video'" label="Attach temporary file" @pick="reuse" />
+          <template v-if="native && session?.supports?.images && mediaKinds.length">
+            <input ref="fileInput" class="sr-only" type="file" :accept="accepts" :multiple="!audioChat" tabindex="-1" aria-hidden="true" @change="attach" />
+            <button type="button" class="quiet" :disabled="!session" :title="'Attach ' + mediaKinds.join(', ')" @click="fileInput.click()">Attach…</button>
+            <FileSource :accept="mediaKinds.join(',')" label="Attach temporary file" @pick="reuse" />
           </template>
         </div>
       </form>

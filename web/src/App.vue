@@ -228,7 +228,21 @@ const chatModel = computed({
   set: (v) => (store.chosen.chat = v),
 });
 const chatModelInfo = computed(() => modelsOf('chat').find((m) => m.id === chatModel.value));
-const httpSession = computed(() => (native.value && chatModel.value ? new HttpChat(store.api, chatModel.value) : null));
+// Keep one in-memory conversation for this tab. An authentication boundary
+// must discard both the visible transcript and the messages replayed over HTTP.
+const chatBusy = ref(false);
+const access = computed(() => store.needKey ? '' : store.status?.role || '');
+const httpSession = computed(() => {
+  if (!native.value || !access.value || !chatModel.value) return null;
+  return new HttpChat(store.api, chatModel.value);
+});
+watch(access, (_, old) => {
+  if (!old) return;
+  logs.value = [];
+  chatBusy.value = false;
+  store.chosen = {};
+  store.placed = {};
+});
 // Image pipelines with their own chat interface. Capabilities also work
 // for a remote model or an alias that hides the underlying checkpoint.
 const imageChat = computed(() => {
@@ -238,10 +252,14 @@ const imageChat = computed(() => {
 });
 const audioChat = computed(() => chatModelInfo.value?.kind === 'speech' && chatModelInfo.value?.capabilities?.includes('text'));
 const nativeSystem = ref('');
-watch([imageChat, audioChat], resetNativeSystem);
+const supportsTools = computed(() => {
+  const caps = chatModelInfo.value?.capabilities;
+  return !imageChat.value && !audioChat.value && (!caps?.length || caps.includes('tools'));
+});
+watch([chatModel, imageChat, audioChat, supportsTools], resetNativeSystem);
 
 function resetNativeSystem() {
-  nativeSystem.value = audioChat.value ? '' : systemPrompt({ tools: toolsOn.value && !imageChat.value, native: store.status?.platform || 'this computer', modelName: chatModelInfo.value?.id || '' });
+  nativeSystem.value = audioChat.value ? '' : systemPrompt({ tools: toolsOn.value && supportsTools.value, native: store.status?.platform || 'this computer', modelName: chatModelInfo.value?.id || '' });
 }
 
 // The unauthenticated probe can hide capabilities. Check again with the
@@ -311,7 +329,7 @@ onMounted(async () => {
 
 <template>
   <header class="masthead">
-    <NavBar v-if="backend && (!native || (store.status && !store.needKey))" :mode="mode" :available="modes" @select="setMode">
+    <NavBar v-if="backend && (!native || (store.status && !store.needKey))" :mode="mode" :available="modes" :chat-busy="chatBusy" @select="setMode">
       <template #brand>
         <div class="identity">
           <h1 class="wordmark">oxinfer</h1>
@@ -349,32 +367,38 @@ onMounted(async () => {
     </main>
     <template v-else>
       <p v-if="store.error" class="banner error" role="alert">{{ store.error }}</p>
+      <KeepAlive :key="access">
+        <ChatView
+          v-if="mode === 'chat'"
+          :session="httpSession"
+          :capabilities="chatModelInfo?.capabilities"
+          :context-length="chatModelInfo?.context_length"
+          :tools-available="supportsTools"
+          @busy="chatBusy = $event"
+          :image-chat="imageChat"
+          :audio-chat="audioChat"
+          :model-name="chatModel"
+          :model-source="chatModelInfo?.source"
+          :ready="!!chatModelInfo"
+          :log="log"
+          :system="nativeSystem"
+          :initial-tools="toolsOn"
+          native
+          @reset-system="resetNativeSystem"
+          @tools="onNativeTools"
+        >
+          <template #model>
+            <ModelPicker v-model="chatModel" kind="chat" title="Chat model" @manage="setMode('models')" />
+          </template>
+          <template #after>
+            <details class="more">
+              <summary>Log</summary>
+              <pre class="log">{{ logs.join('\n') || 'Nothing yet.' }}</pre>
+            </details>
+          </template>
+        </ChatView>
+      </KeepAlive>
       <ModelsView v-if="mode === 'models'" @use="setMode" @connect="setMode('connect', $event)" />
-      <ChatView
-        v-else-if="mode === 'chat'"
-        :session="httpSession"
-        :image-chat="imageChat"
-        :audio-chat="audioChat"
-        :model-name="chatModel"
-        :model-source="chatModelInfo?.source"
-        :ready="!!chatModelInfo"
-        :log="log"
-        :system="nativeSystem"
-        :initial-tools="toolsOn"
-        native
-        @reset-system="resetNativeSystem"
-        @tools="onNativeTools"
-      >
-        <template #model>
-          <ModelPicker v-model="chatModel" kind="chat" title="Chat model" @manage="setMode('models')" />
-        </template>
-        <template #after>
-          <details class="more">
-            <summary>Log</summary>
-            <pre class="log">{{ logs.join('\n') || 'Nothing yet.' }}</pre>
-          </details>
-        </template>
-      </ChatView>
       <ImageStudio v-else-if="mode === 'image'" :device="device" :log="log" native @manage="setMode('models')" />
       <TranscribeView v-else-if="mode === 'transcribe'" @manage="setMode('models')" />
       <SpeechView v-else-if="mode === 'speak'" @manage="setMode('models')" />

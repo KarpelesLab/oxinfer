@@ -10,6 +10,7 @@ async function smoke(page, url) {
   let admin = false;
   let release;
   let chat;
+  let gate;
   const cluster = new Promise((resolve) => { release = resolve; });
   await page.route(/\/(api|v1)\//, async (route) => {
     const pathname = new URL(route.request().url()).pathname;
@@ -18,6 +19,7 @@ async function smoke(page, url) {
     if (pathname === '/api/web/status') {
       return send({ role: admin ? 'admin' : 'user', admin, models: [
         { id: 'local', source: 'AtomicChat/MiniCPM-o-5_5-Uncensored-GGUF', kind: 'chat', loaded: true },
+        { id: 'words', source: 'org/text', kind: 'chat', capabilities: ['text'], context_length: 65536, loaded: true },
         { id: 'studio', kind: 'speech', source: 'Zyphra/ZONOS3-Small:Q4_0', capabilities_source: 'catalog',
           capabilities: ['text-to-speech', 'voice-cloning', 'audio-input', 'speech-to-text', 'translation', 'text', 'text-to-audio'] },
         { id: 'sky', source: 'Accio-Lab/SkyCUA-27B', kind: 'computer-use', runtime: 'skycua', loaded: false },
@@ -32,7 +34,9 @@ async function smoke(page, url) {
     }
     if (pathname === '/v1/chat/completions') {
       chat = route.request().postDataJSON();
-      return route.fulfill({ contentType: 'text/event-stream', body: 'data: [DONE]\n\n' });
+      await gate;
+      const body = 'data: {"choices":[{"delta":{"content":"A short reply."}}]}\n\ndata: [DONE]\n\n';
+      return route.fulfill({ contentType: 'text/event-stream', body });
     }
     if (pathname === '/v1/audio/voices') return send({ data: [] });
     if (!admin) errors.push(pathname);
@@ -90,6 +94,41 @@ async function smoke(page, url) {
   assert.equal(chat.model, 'local');
   assert.equal(chat.messages.at(-1).pan_and_scan, true);
   assert.equal(chat.messages.at(-1).content[0].type, 'image_url');
+
+  // A native conversation can continue in the background. Its user-visible
+  // transcript, unsent draft and HTTP replay must all survive a page switch.
+  const message = page.getByLabel('Message', { exact: true });
+  const send = page.getByRole('button', { name: 'Send', exact: true });
+  const stop = page.getByRole('button', { name: 'Stop', exact: true });
+  const chatModel = page.getByRole('combobox', { name: 'Chat model' });
+  let finish;
+  gate = new Promise(resolve => { finish = resolve; });
+  await message.fill('second');
+  await send.click();
+  await stop.waitFor();
+  await message.fill('still typing');
+  await page.locator('nav a[href*="mode=transcribe"]').first().click();
+  await page.locator('nav a[href*="mode=chat"]').getByText(/writing a reply/).waitFor({state: 'attached'});
+  finish();
+  await page.locator('nav a[href*="mode=chat"]').first().click();
+  await stop.waitFor({ state: 'hidden' });
+  assert.equal(await message.inputValue(), 'still typing');
+  assert.equal(await page.locator('.reply').count(), 2);
+  await send.click();
+  await stop.waitFor({ state: 'hidden' });
+  assert.deepEqual(chat.messages.filter(m => m.role === 'assistant').map(m => m.content), ['A short reply.', 'A short reply.']);
+  await chatModel.selectOption('words');
+  assert.equal(await page.locator('.reply').count(), 0);
+  assert.equal(await page.getByLabel('Let the model use tools').count(), 0);
+  assert.equal(await page.getByLabel('Let the model think first').count(), 0);
+  assert.equal(await page.getByRole('button', { name: 'Attach…' }).count(), 0);
+  assert.equal(await page.getByLabel(/Longest reply/).getAttribute('max'), '65535');
+  await message.fill('one');
+  await send.click();
+  await stop.waitFor({ state: 'hidden' });
+  assert.equal(chat.tools, undefined);
+  assert.equal(chat.messages.filter(m => m.role === 'user').length, 1);
+  await chatModel.selectOption('local');
 
   for (const width of [320, 375]) {
     await page.setViewportSize({ width, height: 800 });
