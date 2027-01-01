@@ -1,3 +1,8 @@
+//! Local audio generation and understanding with Zyphra’s ZONOS3 models.
+//! For Small, see [`small::Small`] for speech, sound, transcription, translation and audio chat.
+//!
+//! ## ZONOS3-Mini
+//!
 //! Text to speech with ZONOS3-Mini (Zyphra): a language model that writes ten codes per 15 Hz
 //! frame ([`lm`]) and the ZAC 1 codec decoder that renders them at 44.1 kHz ([`codec`]), from
 //! the GGUF files of `Zyphra/ZONOS3-Mini` (`gguf/backbone-ptq.gguf`, `gguf/zac-keep2.gguf` or
@@ -286,7 +291,7 @@ pub struct Zonos {
     last_clip: std::sync::Mutex<Option<(PathBuf, Vec<f32>)>>,
 }
 
-/// Whether `model` (a path or a repo id) is a ZONOS3 model: a GGUF backbone, a folder holding
+/// Whether `model` (a path or a repo id) is a ZONOS3-Mini model: a GGUF backbone, a folder holding
 /// one (`backbone-*.gguf`, in it or in its `gguf/`), or the repository's id.
 pub fn is_zonos(model: &Path) -> bool {
     if crate::gguf::is_gguf(model) {

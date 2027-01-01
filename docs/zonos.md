@@ -64,9 +64,9 @@ oxinfer serve --model z=Zyphra/ZONOS3-Small
 ```
 
 The same loaded model serves all the requests below. Use the usual bearer header
-on servers that require a key. Add `,threads=8` to the server model specification
-to select a worker count or `,exact=true` to keep float activations for the
-quantized backbone products.
+on servers that require a key. Set a server-wide worker count with `--threads 8`.
+To keep float activations in the quantized backbone products, use
+`--model z=Zyphra/ZONOS3-Small,exact=true`. The default uses int8 activations.
 
 ```sh
 curl -fsS http://127.0.0.1:8080/v1/audio/speech -H 'Content-Type: application/json' \

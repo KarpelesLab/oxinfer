@@ -2100,10 +2100,9 @@ impl Registry {
                 };
                 for (k, v) in &opts {
                     match *k {
-                        "threads" => o.threads = Some(v.parse().with_context(|| format!("threads: {v:?}"))?),
                         "exact" => o.exact = matches!(*v, "1" | "true" | "yes" | "on"),
                         "device" if matches!(*v, "cpu" | "auto") => {}
-                        _ => bail!("unknown ZONOS3-Small option {k}={v} (threads, exact, device=cpu or auto)"),
+                        _ => bail!("unknown ZONOS3-Small option {k}={v} (exact, device=cpu or auto)"),
                     }
                 }
                 #[cfg(not(feature = "hf"))]
