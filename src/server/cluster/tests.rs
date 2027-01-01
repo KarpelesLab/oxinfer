@@ -895,7 +895,10 @@ fn the_models_of_the_cluster_from_any_member() {
     assert!(small["loaded"].as_array().unwrap().is_empty(), "{small}");
     assert!(small["place"]["id"] == b.id() && small["place"]["how"] == "load", "{small}");
     let image = model_of(&cat, "org/sdxl").unwrap();
-    assert_eq!(image["capabilities"], json!(["text-to-image", "image-to-image", "inpainting"]));
+    assert_eq!(
+        image["capabilities"],
+        json!(["text-to-image", "image-to-image", "inpainting", "size-conditioning"])
+    );
     assert_eq!(image["disk"][0]["id"], b.id());
     assert_eq!(model_of(&cat, "org/fake").unwrap()["capabilities"], json!(["embeddings", "rerank"]));
     // The picker and monitor views retain the same membership and model locations.

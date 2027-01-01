@@ -1079,6 +1079,10 @@ void oxi_sd_cancel(const OxiSd *s);
  *    "init_image": "in.png" (PNG / JPEG / WebP / ...; needs the `media` feature),
  *    "mask": "mask.png" (white = repaint), "strength": 0.8 (image-to-image; inpainting 1),
  *    "image_guidance": 1.5 (InstructPix2Pix),
+ *    "original_size": [1536,2048], "target_size": [768,1024] (SDXL framing hints, height then width,
+ *    both default to output size), "crops_coords_top_left": [0,64] (top then left, default [0,0]),
+ *    "negative_original_size", "negative_target_size", "negative_crops_coords_top_left"
+ *    (same pairs for SDXL guidance above 1, each defaults to its positive counterpart),
  *    "prompt_syntax": "plain" (default) | "compel" (compel 2.5's weighting syntax for the prompt and
  *    the negative prompt: word++, (phrase)1.3, ("a", "b").blend(0.7, 0.3), .and(); long prompts in
  *    77-token chunks, as CompelForSD / CompelForSDXL) | "compel-truncate" (the same, 77 tokens)}

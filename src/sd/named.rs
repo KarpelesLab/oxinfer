@@ -205,6 +205,47 @@ mod tests {
     }
 
     #[test]
+    fn c_api_sdxl_size_hints() -> anyhow::Result<()> {
+        let dir = crate::testdir::TestDir::new("c-sdxl-size");
+        crate::sd::tiny::write_xl_pipeline(&dir)?;
+        let model = CString::new(dir.to_str().unwrap())?;
+        let s = unsafe { oxi_sd_load(model.as_ptr(), c"device=cpu".as_ptr(), None, null_mut()) };
+        assert!(!s.is_null());
+        let run = |extra: &str| {
+            let options = CString::new(format!(r#"{{"steps":2,"width":64,"height":64,"guidance":5{extra}}}"#)).unwrap();
+            let mut out = Output::default();
+            let n = unsafe {
+                oxi_sd_generate(
+                    s,
+                    c"forest".as_ptr(),
+                    options.as_ptr(),
+                    Some(collect),
+                    None,
+                    std::ptr::from_mut(&mut out).cast(),
+                )
+            };
+            (n, out.0)
+        };
+        let (n, base) = run("");
+        assert_eq!(n, 1);
+        let (n, custom) = run(r#","original_size":[1080,1440],"negative_target_size":[320,640],"crops_coords_top_left":[4,7]"#);
+        assert_eq!(n, 1);
+        assert!(base != custom);
+        assert!(run("").1 == base);
+        for bad in [
+            r#","original_size":[3,0]"#,
+            r#","negative_target_size":[1,2,3]"#,
+            r#","crops_coords_top_left":[-1,0]"#,
+        ] {
+            assert_eq!(run(bad).0, -1);
+        }
+        unsafe {
+            oxi_sd_free(s);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn c_api_adapters_batch_edit_and_cancel() -> anyhow::Result<()> {
         let dir = crate::testdir::TestDir::new("c-sd-loras");
         let base = dir.join("model");

@@ -241,10 +241,12 @@ pub enum Cap {
     TextToMusic,
     /// Propose GUI actions from a task and a screenshot.
     ComputerUse,
+    /// Guide image composition with SDXL original size, crop and target hints.
+    SizeConditioning,
 }
 
 impl Cap {
-    pub const ALL: [Cap; 30] = [
+    pub const ALL: [Cap; 31] = [
         Cap::Text,
         Cap::ImageInput,
         Cap::VideoInput,
@@ -275,6 +277,7 @@ impl Cap {
         Cap::LayerDecomposition,
         Cap::TextToMusic,
         Cap::ComputerUse,
+        Cap::SizeConditioning,
     ];
     pub fn as_str(self) -> &'static str {
         match self {
@@ -308,6 +311,7 @@ impl Cap {
             Cap::LayerDecomposition => "layer-decomposition",
             Cap::TextToMusic => "text-to-music",
             Cap::ComputerUse => "computer-use",
+            Cap::SizeConditioning => "size-conditioning",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
@@ -1417,13 +1421,13 @@ pub const CATALOG: &[Model] = &[
     Model::new("stabilityai/sd-turbo", Kind::Image, 1.3, 2.6, &[TextToImage, ImageToImage]).note("one step"),
     Model::new("deepseek-ai/JanusFlow-1.3B", Kind::Image, 2.0, 4.4, JANUS).note("384x384"),
     Model::new("deepseek-ai/Janus-Pro-1B", Kind::Image, 2.1, 4.2, JANUS).note("384x384"),
-    Model::new("stabilityai/sdxl-turbo", Kind::Image, 3.5, 7.0, &[TextToImage, ImageToImage]).note("fp16 files"),
+    Model::new("stabilityai/sdxl-turbo", Kind::Image, 3.5, 7.0, &[TextToImage, ImageToImage, Inpainting, SizeConditioning]).note("fp16 files"),
     Model::new(
         "stabilityai/stable-diffusion-xl-base-1.0",
         Kind::Image,
         3.5,
         7.0,
-        &[TextToImage, ImageToImage, Inpainting],
+        &[TextToImage, ImageToImage, Inpainting, SizeConditioning],
     )
     .note("fp16 files"),
     Model::new("deepseek-ai/Janus-Pro-7B", Kind::Image, 7.4, 14.8, JANUS).note("384x384"),

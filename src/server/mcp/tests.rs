@@ -484,6 +484,7 @@ fn cached_sdxl_and_edit_only_pipelines_advertise_their_operations() {
             query(json!({"cached":true,"action":"oxinfer_generate_image","capabilities":["text-to-image","image-to-image","inpainting"]}));
         assert_eq!(page["total"], 1, "{page}");
         assert_eq!(page["models"][0]["id"], sdxl);
+        assert_eq!(query(json!({"capability":"size-conditioning"}))["models"][0]["id"], sdxl);
         assert_eq!(page["models"][0]["listed"], false);
         assert_eq!(
             page["models"][0]["actions"],
@@ -1041,6 +1042,39 @@ fn all_inference_routes_are_published_and_media_tools_offer_references() {
             .unwrap()
             .contains("oxinfer_create_file")
     );
+}
+
+#[cfg(feature = "media")]
+#[test]
+fn sdxl_size_hints_survive_mcp_json_and_multipart_edits() {
+    let dir = TestDir::new("mcp-sdxl-size");
+    let path = dir.join("model");
+    crate::sd::tiny::write_xl_pipeline(&path).unwrap();
+    let api = server(&dir, &format!("api_key=boot;threads=2;model=paint={},device=cpu", path.display()));
+    let call = |tool: &str, args: &Value| {
+        let value = rpc(&api, "tools/call", json!({"name":tool,"arguments":args}), "boot");
+        let result = &value["result"];
+        assert_ne!(result["isError"], true, "{}", result["structuredContent"]["error"]);
+        result["structuredContent"]["data"][0].clone()
+    };
+    let mut args = json!({"model":"paint","prompt":"river","file_mode":"reference","seed":17,"guidance":4,"steps":2,
+        "original_size":[720,960],"crops_coords_top_left":[0,35],"negative_original_size":[512,512],"negative_crops_coords_top_left":[9,0]});
+    let first = call("oxinfer_generate_image", &args);
+    args["image"] = first["file_id"].clone();
+    args["strength"] = json!(1.);
+    let second = call("oxinfer_edit_image", &args);
+    for item in [first, second] {
+        for key in [
+            "original_size",
+            "crops_coords_top_left",
+            "negative_original_size",
+            "negative_crops_coords_top_left",
+        ] {
+            assert_eq!(item[key], args[key]);
+        }
+        assert_eq!(item["target_size"], json!([64, 64]));
+        assert_eq!(item["negative_target_size"], item["target_size"]);
+    }
 }
 
 #[cfg(feature = "media")]

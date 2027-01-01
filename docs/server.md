@@ -263,6 +263,21 @@ The latter defaults to 1.5. Values below 1 or text guidance of 1 or lower
 disable guidance for instruction edits. Use `requested_steps` for replay
 because `steps` counts only the denoising steps that actually ran.
 
+SDXL models list `size-conditioning` in `capabilities` on `GET /v1/models`.
+For [SDXL framing](stable-diffusion.md#stable-diffusion-xl), send
+`"original_size":[1536,2048]`, `"crops_coords_top_left":[0,64]` or
+`"target_size":[768,1024]`. Size hints take positive integer pixels in
+**height, width** order and default to the output size. Crop offsets use
+**top, left** order and default to zero. Use `size` (for example
+`"1024x768"`) for actual output dimensions. Multipart edits accept each
+pair in a single field such as `-F 'original_size=1536,2048'` or
+`-F 'original_size=[1536,2048]'`.
+
+With guidance above 1, `negative_original_size`, `negative_crops_coords_top_left`
+and `negative_target_size` each default to the corresponding positive pair.
+Each SDXL result reports the effective pairs, including the negative ones
+when guidance uses them. Copy those arrays unchanged for replay.
+
 ### Per-request Stable Diffusion LoRAs
 
 Register a name for each local adapter on the same model. For example, on

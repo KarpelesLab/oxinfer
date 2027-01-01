@@ -89,7 +89,8 @@ impl Kind {
 /// The image pipelines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ImageKind {
-    Sd(Option<crate::sd::EditKind>),
+    /// The SD loader also handles XL, with an extra input to guide framing.
+    Sd(Option<SdKind>),
     Flux,
     HunyuanWorld,
     QwenImage(crate::qwen_image::Kind),
@@ -108,6 +109,12 @@ pub(crate) enum ImageKind {
     H3Image,
     /// Kandinsky ImageSR (super-resolution of an uploaded image).
     KandinskySr,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SdKind {
+    edit: crate::sd::EditKind,
+    xl: bool,
 }
 
 impl ImageKind {
@@ -130,11 +137,14 @@ impl ImageKind {
             QwenImage(crate::qwen_image::Kind::TextToImage) if spec.and_then(|s| s.option("controlnet")).is_some_and(|s| !s.is_empty()) => {
                 &[TextToImage, ImageToImage, Inpainting, Control]
             }
-            QwenImage(crate::qwen_image::Kind::TextToImage) | Sd(Some(EditKind::Img2Img | EditKind::InpaintBlend)) => {
-                &[TextToImage, ImageToImage, Inpainting]
-            }
-            Sd(Some(EditKind::Inpaint)) => &[Inpainting],
-            Sd(Some(EditKind::Instruct)) => &[ImageEdit],
+            QwenImage(crate::qwen_image::Kind::TextToImage) => &[TextToImage, ImageToImage, Inpainting],
+            Sd(Some(sd)) => match (sd.edit, sd.xl) {
+                (EditKind::Img2Img | EditKind::InpaintBlend, true) => &[TextToImage, ImageToImage, Inpainting, SizeConditioning],
+                (EditKind::Img2Img | EditKind::InpaintBlend, false) => &[TextToImage, ImageToImage, Inpainting],
+                (EditKind::Inpaint, true) => &[Inpainting, SizeConditioning],
+                (EditKind::Inpaint, false) => &[Inpainting],
+                (EditKind::Instruct, _) => &[ImageEdit],
+            },
             Sd(None) => &[],
             QwenImage(crate::qwen_image::Kind::V21) => &[TextToImage, ImageEdit],
             QwenImage(_) => &[TextToImage, ImageEdit, Inpainting],
@@ -402,6 +412,13 @@ impl Entry {
                     crate::advisor::Kind::Embedding => Some((Kind::Embedding, None)),
                     crate::advisor::Kind::Image if m.repo == "ByteDance-Seed/BAGEL-7B-MoT" => Some((Kind::Image, Some(ImageKind::Bagel))),
                     crate::advisor::Kind::Image if m.repo.starts_with("deepseek-ai/Janus") => Some((Kind::Image, Some(ImageKind::Janus))),
+                    crate::advisor::Kind::Image if m.can(crate::advisor::Cap::SizeConditioning) => Some((
+                        Kind::Image,
+                        Some(ImageKind::Sd(Some(SdKind {
+                            edit: crate::sd::EditKind::Img2Img,
+                            xl: true,
+                        }))),
+                    )),
                     #[cfg(feature = "media")]
                     crate::advisor::Kind::Video if m.repo == crate::magi2::PREVIEW_REPO => Some((Kind::Video, None)),
                     crate::advisor::Kind::Video if !crate::magi2::is_repo(m.repo) => Some((Kind::Video, None)),
@@ -2533,7 +2550,7 @@ const PROBE: [&str; 8] = [
 /// The SD loader is the fallback for any diffusers index. Only advertise
 /// routes for recognized pipelines. Match `sd::Pipeline::edit_kind` when
 /// UNet metadata is present, or use the class during a config-only probe.
-fn sd_edit_kind(dir: &Path) -> Option<crate::sd::EditKind> {
+fn sd_kind(dir: &Path) -> Option<SdKind> {
     use crate::sd::EditKind::*;
     let read = |name| serde_json::from_slice::<serde_json::Value>(&crate::fsx::read(&dir.join(name)).ok()?).ok();
     let index = read("model_index.json")?;
@@ -2546,23 +2563,17 @@ fn sd_edit_kind(dir: &Path) -> Option<crate::sd::EditKind> {
         _ => return None,
     };
     // SDXL refiners omit one of the text encoders.
-    if xl
-        && ["text_encoder", "text_encoder_2"]
-            .iter()
-            .any(|key| index.get(*key).is_some_and(|v| !v[1].is_string()))
-    {
+    if xl && (!index["text_encoder"][1].is_string() || !index["text_encoder_2"][1].is_string()) {
         return None;
     }
-    let Some(unet) = read("unet/config.json") else {
-        return Some(default);
+    let edit = match read("unet/config.json").and_then(|unet| unet["in_channels"].as_u64()) {
+        Some(4) => Img2Img,
+        Some(8) if !xl => Instruct,
+        Some(9) => Inpaint,
+        None => default,
+        _ => return None,
     };
-    match unet["in_channels"].as_u64() {
-        Some(4) => Some(Img2Img),
-        Some(8) if !xl => Some(Instruct),
-        Some(9) => Some(Inpaint),
-        None => Some(default),
-        _ => None,
-    }
+    Some(SdKind { edit, xl })
 }
 
 /// The kind of the model at `path` (a directory or a GGUF file).
@@ -2642,7 +2653,7 @@ pub(crate) fn detect_path(path: &Path, source: &str) -> (Kind, Option<ImageKind>
     } else if crate::sd3::is_sd3_dir(path) {
         img(ImageKind::Sd3)
     } else if crate::sd::is_diffusers(path) {
-        img(ImageKind::Sd(sd_edit_kind(path)))
+        img(ImageKind::Sd(sd_kind(path)))
     } else if crate::janus::is_janus(path) {
         img(ImageKind::Janus)
     } else if crate::fsx::exists(&path.join("modules.json")) {
@@ -3184,8 +3195,29 @@ mod tests {
         let sd = sub("sd", "model_index.json", r#"{"_class_name": "StableDiffusionPipeline"}"#);
         assert_eq!(
             detect_path(&sd, "sd"),
-            (Kind::Image, Some(ImageKind::Sd(Some(crate::sd::EditKind::Img2Img))))
+            (
+                Kind::Image,
+                Some(ImageKind::Sd(Some(SdKind {
+                    edit: crate::sd::EditKind::Img2Img,
+                    xl: false
+                })))
+            )
         );
+        let xl = sub(
+            "xl",
+            "model_index.json",
+            r#"{"_class_name":"StableDiffusionXLInpaintPipeline","text_encoder":["transformers","CLIPTextModel"],"text_encoder_2":["transformers","CLIPTextModelWithProjection"]}"#,
+        );
+        let caps = |dir: &Path| detect_path(dir, "alias").1.unwrap().capabilities(None).unwrap();
+        use crate::advisor::Cap::{Inpainting, SizeConditioning};
+        assert_eq!(caps(&xl), &[Inpainting, SizeConditioning]);
+        assert!(!caps(&sd).contains(&SizeConditioning));
+        let refiner = sub(
+            "refiner",
+            "model_index.json",
+            r#"{"_class_name":"StableDiffusionXLPipeline","text_encoder":[null,null],"text_encoder_2":["transformers","CLIPTextModelWithProjection"]}"#,
+        );
+        assert!(caps(&refiner).is_empty());
         let fx = sub("fx", "model_index.json", r#"{"_class_name": "FluxKontextPipeline"}"#);
         assert_eq!(detect_path(&fx, "fx"), (Kind::Image, Some(ImageKind::Flux)));
         // Chroma runs through the FLUX pipeline.

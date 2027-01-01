@@ -3,15 +3,56 @@
 use super::{ApiError, ApiResult, ImageJob, ImageModel, Value, json};
 use crate::sd::{self, EditKind, compel::PromptSyntax, sched::Sampler};
 
+pub(in crate::server) const SIZE_KEYS: &[&str] = &[
+    "original_size",
+    "crops_coords_top_left",
+    "target_size",
+    "negative_original_size",
+    "negative_crops_coords_top_left",
+    "negative_target_size",
+];
+
+/// HTTP JSON arrays, or their serialized / comma-separated form in
+/// multipart fields. Treat pixel counts as integers, including offsets.
+fn pair(key: &'static str, v: &Value) -> ApiResult<(usize, usize)> {
+    let offset = key.ends_with("top_left");
+    let invalid = || {
+        ApiError::bad(if offset {
+            "expected [top,left] with two nonnegative integers"
+        } else {
+            "expected [height,width] with two positive integers"
+        })
+        .param(key)
+    };
+    let parsed = match v.as_str().map(str::trim) {
+        Some(s) if s.starts_with('[') => serde_json::from_str(s).map_err(|_| invalid())?,
+        Some(s) => {
+            let (a, b) = s.split_once(',').ok_or_else(invalid)?;
+            (a.trim().parse().map_err(|_| invalid())?, b.trim().parse().map_err(|_| invalid())?)
+        }
+        None => serde::Deserialize::deserialize(v).map_err(|_| invalid())?,
+    };
+    if !offset && (parsed.0 == 0 || parsed.1 == 0) {
+        return Err(invalid());
+    }
+    Ok(parsed)
+}
+
 pub(super) struct Settings {
     pub params: sd::Params,
     pub strength: Option<f32>,
     pub image_guidance: Option<f32>,
+    sizes: Option<(sd::xl::SizeCond, sd::xl::SizeCond)>,
 }
 
 impl Settings {
     pub fn resolve(job: &ImageJob, model: &ImageModel, seed: u64) -> ApiResult<Option<Self>> {
         let field = |key: &str| job.extra.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+        if let Some(&key) = SIZE_KEYS.iter().find(|key| field(key).is_some())
+            && !matches!(model, ImageModel::Sd(sd) if sd.base().is_xl())
+        {
+            return Err(ApiError::bad("size conditioning requires Stable Diffusion XL").param(key));
+        }
         let prompt_syntax = match field("prompt_syntax") {
             None => PromptSyntax::Plain,
             Some(v) => v
@@ -76,21 +117,34 @@ impl Settings {
         {
             return Err(ApiError::bad("strength must be in (0, 1] and leave at least one denoising step").param("strength"));
         }
-        // A zero edit size delegates rounding to the pipeline's input-size rules.
-        let side = if kind.is_some() { 0 } else { pipe.default_size() };
-        let (width, height) = job.size.unwrap_or((side, side));
+        let (width, height) = job.size.unwrap_or_else(|| match job.images.first() {
+            Some(image) => pipe.edit_size(image.width, image.height),
+            None => (pipe.default_size(), pipe.default_size()),
+        });
+        let size = |key: &'static str| field(key).map(|value| pair(key, value)).transpose();
+        let params = sd::Params {
+            prompt: job.prompt.clone(),
+            negative: job.negative.clone().unwrap_or_default(),
+            steps,
+            guidance,
+            seed,
+            width,
+            height,
+            sampler,
+            prompt_syntax,
+            original_size: size("original_size")?,
+            crops_coords_top_left: size("crops_coords_top_left")?,
+            target_size: size("target_size")?,
+            negative_original_size: size("negative_original_size")?,
+            negative_crops_coords_top_left: size("negative_crops_coords_top_left")?,
+            negative_target_size: size("negative_target_size")?,
+        };
+        let sizes = pipe
+            .size_conditions(&params, width, height)
+            .map_err(|e| ApiError::bad(e.to_string()))?;
         Ok(Some(Self {
-            params: sd::Params {
-                prompt: job.prompt.clone(),
-                negative: job.negative.clone().unwrap_or_default(),
-                steps,
-                guidance,
-                seed,
-                width,
-                height,
-                sampler,
-                prompt_syntax,
-            },
+            params,
+            sizes,
             strength,
             image_guidance,
         }))
@@ -101,6 +155,16 @@ impl Settings {
         item["prompt_syntax"] = json!(self.params.prompt_syntax.name());
         item["guidance"] = json!(self.params.guidance);
         item["requested_steps"] = json!(self.params.steps);
+        if let Some((positive, negative)) = self.sizes {
+            item["original_size"] = json!(positive.original);
+            item["crops_coords_top_left"] = json!(positive.crop);
+            item["target_size"] = json!(positive.target);
+            if self.params.guidance > 1. {
+                item["negative_original_size"] = json!(negative.original);
+                item["negative_crops_coords_top_left"] = json!(negative.crop);
+                item["negative_target_size"] = json!(negative.target);
+            }
+        }
         if let Some(v) = self.strength {
             item["strength"] = json!(v);
         }
@@ -114,6 +178,67 @@ impl Settings {
 mod tests {
     use super::*;
     use crate::server::{Api, ApiRequest, ServerOptions};
+
+    #[test]
+    fn sdxl_reports_effective_hints_for_generation_and_streams() -> anyhow::Result<()> {
+        let dir = crate::testdir::TestDir::new("server-sdxl-size");
+        sd::tiny::write_xl_pipeline(&dir)?;
+        let api = Api::new(ServerOptions::from_pairs(&format!(
+            "keys_dir=none;log=0;update_check=0;threads=2;model=paint={},device=cpu",
+            dir.display()
+        ))?)?;
+        let call = |v: &Value| {
+            api.handle(&ApiRequest::post_json("/v1/images/generations", &v.to_string()))
+                .collect()
+        };
+        let base = json!({"model":"paint","size":"128x64","seed":9,"steps":2,"prompt":"forest","guidance":5});
+        let normal: Value = serde_json::from_slice(&call(&base).body)?;
+        let image = &normal["data"][0];
+        assert_eq!(image["original_size"], json!([64, 128]));
+        assert_eq!(image["crops_coords_top_left"], json!([0, 0]));
+        for (key, value) in [
+            ("original_size", json!([0, 320])),
+            ("target_size", json!([1, 2, 3])),
+            ("negative_original_size", json!([4.5, 7])),
+            ("negative_target_size", json!("512x512")),
+            ("crops_coords_top_left", json!([-1, 0])),
+            ("negative_crops_coords_top_left", json!(false)),
+        ] {
+            let mut args = base.clone();
+            args[key] = value;
+            let res = call(&args);
+            assert_eq!(res.status, 400);
+            assert_eq!(serde_json::from_slice::<Value>(&res.body)?["error"]["param"], key);
+        }
+        let mut args = base.clone();
+        args["original_size"] = json!([768, 1152]);
+        args["crops_coords_top_left"] = json!([4, 27]);
+        args["negative_target_size"] = json!([512, 640]);
+        args["stream"] = json!(true);
+        let res = call(&args);
+        let completed = std::str::from_utf8(&res.body)?
+            .lines()
+            .filter_map(|s| s.strip_prefix("data: "))
+            .map(|s| serde_json::from_str::<Value>(s).unwrap())
+            .find(|v| v["type"] == "image_generation.completed")
+            .unwrap();
+        assert_eq!(completed["size"], "128x64");
+        assert_eq!(completed["target_size"], json!([64, 128]));
+        assert_eq!(completed["negative_crops_coords_top_left"], args["crops_coords_top_left"]);
+        assert_eq!(completed["negative_original_size"], args["original_size"]);
+        assert_eq!(completed["negative_target_size"], args["negative_target_size"]);
+        assert!(completed["b64_json"] != image["b64_json"]);
+        let mut replay = base.clone();
+        for &key in SIZE_KEYS {
+            replay[key] = completed[key].clone();
+        }
+        let repeated: Value = serde_json::from_slice(&call(&replay).body)?;
+        assert!(repeated["data"][0]["b64_json"] == completed["b64_json"]);
+        replay["guidance"] = json!(1);
+        let unguided: Value = serde_json::from_slice(&call(&replay).body)?;
+        assert!(unguided["data"][0].get("negative_target_size").is_none());
+        Ok(())
+    }
 
     #[test]
     fn sampler_changes_the_image_and_canonical_settings_survive_streaming() -> anyhow::Result<()> {
@@ -158,6 +283,7 @@ mod tests {
             ("sampler", json!("unknown")),
             ("sampler", json!(["euler"])),
             ("prompt_syntax", json!("invalid")),
+            ("target_size", json!([512, 512])),
             ("guidance", json!("NaN")),
             ("steps", json!(0)),
         ] {

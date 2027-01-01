@@ -1669,3 +1669,65 @@ fn stable_diffusion_batches_write_numbered_files_with_replayable_seeds() {
         assert_eq!(read("edit-1.png"), read("reference.png"));
     }
 }
+
+#[test]
+fn sdxl_size_hints_guide_without_resizing() {
+    let dir = oxinfer::testdir::TestDir::new("cli-sdxl-hints");
+    oxinfer::sd::tiny::write_xl_pipeline(&dir.join("xl")).unwrap();
+    let render = |options: &[&str], success| {
+        let mut args = vec![
+            "--model",
+            "xl",
+            "--device",
+            "cpu",
+            "--threads",
+            "2",
+            "-p",
+            "green lake",
+            "--steps",
+            "2",
+            "--size",
+            "128x64",
+            "--guidance",
+            "5",
+        ];
+        args.extend_from_slice(options);
+        run(&dir, &args, success)
+    };
+    let png = || fs::read(dir.join("image.png")).unwrap();
+    render(&[], true);
+    let base = png();
+    render(
+        &[
+            "--original-size",
+            "64,128",
+            "--target-size",
+            "64,128",
+            "--crops-coords-top-left",
+            "0,0",
+        ],
+        true,
+    );
+    assert!(png() == base);
+    render(
+        &[
+            "--negative-target-size",
+            "640,960",
+            "--negative-original-size",
+            "1200,1920",
+            "--negative-crops-coords-top-left",
+            "9,5",
+        ],
+        true,
+    );
+    let changed = png();
+    assert!(changed != base);
+    assert_eq!(&changed[16..24], &base[16..24]);
+    for (key, value) in [
+        ("--target-size", "0,8"),
+        ("--original-size", "5,6,7"),
+        ("--crops-coords-top-left", "-1,2"),
+    ] {
+        assert!(render(&[key, value], false).contains(key));
+    }
+}

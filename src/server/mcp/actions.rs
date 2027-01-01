@@ -162,6 +162,30 @@ pub(super) fn tools(has_files: bool) -> Vec<Value> {
         "control_start":{"type":"number","minimum":0,"maximum":1},"control_end":{"type":"number","minimum":0,"maximum":1},
         "mask":picture,
         "guidance":number,"n":{"type":"integer","minimum":1,"maximum":10}});
+    for (name, description, min) in [
+        (
+            "original_size",
+            "SDXL source [height,width] in pixels. Filter oxinfer_models by size-conditioning. Defaults to the output size.",
+            1,
+        ),
+        (
+            "target_size",
+            "SDXL target [height,width] hint. Use size for actual output dimensions.",
+            1,
+        ),
+        (
+            "crops_coords_top_left",
+            "SDXL crop offset [top,left] in pixels. Defaults to [0,0].",
+            0,
+        ),
+    ] {
+        let pair = json!({"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer","minimum":min}});
+        image[name] = pair.clone();
+        image[name]["description"] = json!(description);
+        let negative = format!("negative_{name}");
+        image[negative.as_str()] = pair;
+        image[negative.as_str()]["description"] = json!(format!("SDXL override of {name} for guidance > 1. Defaults to {name}."));
+    }
     if has_files {
         image["keep_image"] = json!({"type":"boolean","default":true,"description":"Inline mode only. Retain PNGs in bounded memory for up to 30 minutes for reuse by image_id."});
     }
@@ -485,8 +509,10 @@ fn form(data: &Value, boundary: &str, edit: bool) -> Result<Vec<u8>, String> {
             } else {
                 match part {
                     Value::String(s) => s.as_bytes().to_vec(),
-                    // Preserve each adapter's ID, scale and position as one JSON form field.
-                    Value::Array(_) if edit && key == "loras" => part.to_string().into_bytes(),
+                    // Preserve adapter arrays and SDXL integer pairs as one JSON field.
+                    Value::Array(_) if edit && (key == "loras" || super::super::media::SIZE_KEYS.contains(&key.as_str())) => {
+                        part.to_string().into_bytes()
+                    }
                     Value::Array(items) => items
                         .iter()
                         .map(|v| v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string()))

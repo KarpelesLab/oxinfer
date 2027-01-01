@@ -213,6 +213,12 @@ struct Args {
     sampler: Option<String>,
     /// Stable Diffusion: how the prompts are read (`--prompt-syntax`).
     prompt_syntax: Option<String>,
+    original_size: Option<(usize, usize)>,
+    crops_coords_top_left: Option<(usize, usize)>,
+    target_size: Option<(usize, usize)>,
+    negative_original_size: Option<(usize, usize)>,
+    negative_crops_coords_top_left: Option<(usize, usize)>,
+    negative_target_size: Option<(usize, usize)>,
     loras: Vec<oxinfer::sd::lora::LoraSpec>,
     /// Qwen4: a loop adapter (`--loop`, implied by the adapter repository's model reference),
     /// its depth and LoopCD-Hidden omega (see `oxinfer::qwen4_loop`).
@@ -600,6 +606,11 @@ fn usage() -> ! {
          \x20 --guidance F         classifier-free guidance (default 0 for turbo, 5 for SDXL, else 7.5)\n\
          \x20 --negative TEXT      negative prompt (with guidance > 1)\n\
          \x20 --size WxH           image size, multiples of 64 (32 for SDXL; default the model's)\n\
+         \x20 --original-size H,W  SDXL source size hint, height then width (default: output size)\n\
+         \x20 --target-size H,W    SDXL target size hint (default: output size)\n\
+         \x20 --crops-coords-top-left TOP,LEFT  SDXL crop offset hint (default: 0,0)\n\
+         \x20                      Use --negative-original-size, --negative-target-size or\n\
+         \x20                      --negative-crops-coords-top-left for the negative branch\n\
          \x20 --sampler NAME       euler or euler_a (default euler_a; SDXL: its scheduler's), or\n\
          \x20                      euler_trailing / euler_a_trailing (few-step LoRAs such as SDXL-Lightning)\n\
          \x20                      lcm for LCM-LoRA (default 4 steps, guidance 1)\n\
@@ -981,6 +992,22 @@ fn usage() -> ! {
     std::process::exit(2)
 }
 
+fn sd_pair(key: &str, value: &str) -> Result<(usize, usize)> {
+    let (first, second) = value
+        .split_once(',')
+        .with_context(|| format!("{key} expects two comma-separated pixel counts"))?;
+    let pixel = |s: &str| {
+        s.trim()
+            .parse::<usize>()
+            .with_context(|| format!("{key} expects nonnegative integer pixel counts"))
+    };
+    let pair = (pixel(first)?, pixel(second)?);
+    if key.ends_with("size") && (pair.0 == 0 || pair.1 == 0) {
+        bail!("{key} expects positive height,width");
+    }
+    Ok(pair)
+}
+
 fn parse_args() -> Result<Args> {
     let mut a = Args {
         model: PathBuf::new(),
@@ -1101,6 +1128,12 @@ fn parse_args() -> Result<Args> {
         size: None,
         sampler: None,
         prompt_syntax: None,
+        original_size: None,
+        crops_coords_top_left: None,
+        target_size: None,
+        negative_original_size: None,
+        negative_crops_coords_top_left: None,
+        negative_target_size: None,
         loras: Vec::new(),
         loop_adapter: None,
         loop_depth: None,
@@ -1441,6 +1474,12 @@ fn parse_args() -> Result<Args> {
             "--negative" => a.negative = val()?,
             "--sampler" => a.sampler = Some(val()?),
             "--prompt-syntax" => a.prompt_syntax = Some(val()?),
+            "--original-size" => a.original_size = Some(sd_pair(&k, &val()?)?),
+            "--crops-coords-top-left" => a.crops_coords_top_left = Some(sd_pair(&k, &val()?)?),
+            "--target-size" => a.target_size = Some(sd_pair(&k, &val()?)?),
+            "--negative-original-size" => a.negative_original_size = Some(sd_pair(&k, &val()?)?),
+            "--negative-crops-coords-top-left" => a.negative_crops_coords_top_left = Some(sd_pair(&k, &val()?)?),
+            "--negative-target-size" => a.negative_target_size = Some(sd_pair(&k, &val()?)?),
             "--lora" => a.loras.push(oxinfer::sd::lora::LoraSpec::parse(&val()?)?),
             "--loop" => a.loop_adapter = Some(val()?),
             "--loop-depth" => a.loop_depth = Some(val()?.parse().context("--loop-depth: a number of passes")?),
@@ -3587,6 +3626,12 @@ fn run_image(args: &Args) -> Result<()> {
         v.width = width;
         v.height = height;
         v.sampler = sampler;
+        v.original_size = args.original_size;
+        v.crops_coords_top_left = args.crops_coords_top_left;
+        v.target_size = args.target_size;
+        v.negative_original_size = args.negative_original_size;
+        v.negative_crops_coords_top_left = args.negative_crops_coords_top_left;
+        v.negative_target_size = args.negative_target_size;
         if let Some(s) = &args.prompt_syntax {
             v.prompt_syntax = oxinfer::sd::compel::PromptSyntax::parse(s)
                 .with_context(|| format!("unknown --prompt-syntax {s} (use {})", oxinfer::sd::compel::PromptSyntax::NAMES))?;

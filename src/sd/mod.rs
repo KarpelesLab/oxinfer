@@ -47,8 +47,8 @@ pub struct Pipeline {
     pub turbo: bool,
     /// Stable Diffusion XL: the second text encoder (None for SD 1.x / 2.x).
     pub xl: Option<xl::TextXl>,
-    /// SDXL's size conditioning; None (the default) uses the output size and no crop, as
-    /// diffusers does ([`xl::SizeCond::for_image`]).
+    /// Default SDXL size hints for pairs left unset in [`Params`].
+    /// `None` uses the output size and no crop, as in [`xl::SizeCond::for_image`].
     pub size_cond: Option<xl::SizeCond>,
 }
 
@@ -65,6 +65,20 @@ pub struct Params {
     pub sampler: Sampler,
     /// How `prompt` and `negative` are read: as is, or with compel's weighting syntax.
     pub prompt_syntax: compel::PromptSyntax,
+    /// SDXL's source picture (height, width) in pixels. These hints override
+    /// [`Pipeline::size_cond`] for one request without resizing the image.
+    pub original_size: Option<(usize, usize)>,
+    /// SDXL's training crop offset (top, left) in pixels.
+    pub crops_coords_top_left: Option<(usize, usize)>,
+    /// SDXL's target picture (height, width) in pixels.
+    pub target_size: Option<(usize, usize)>,
+    /// Original size on the negative branch of guidance, defaulting to
+    /// the resolved [`Self::original_size`].
+    pub negative_original_size: Option<(usize, usize)>,
+    /// Crop offset on the negative branch, defaulting to [`Self::crops_coords_top_left`].
+    pub negative_crops_coords_top_left: Option<(usize, usize)>,
+    /// Target size on the negative branch, defaulting to [`Self::target_size`].
+    pub negative_target_size: Option<(usize, usize)>,
 }
 
 /// A generated image: tightly packed RGB8.
@@ -313,12 +327,13 @@ impl Pipeline {
     /// [`Pipeline::text_conditioning`] as the UNet takes it: SDXL's pooled embeddings go into the
     /// added conditioning (with the size ids of a `width` x `height` image).
     fn conditions(&self, p: &Params, guided: bool, width: usize, height: usize) -> Result<(Cond, Option<Cond>)> {
+        let sizes = self.size_conditions(p, width, height)?;
         let (pos, neg) = self.text_conditioning(&p.prompt, guided.then_some(p.negative.as_str()), p.prompt_syntax)?;
-        let cond = |c: compel::Conditioning| -> Result<Cond> {
-            let added = match &self.xl {
+        let cond = |c: compel::Conditioning, negative: bool| -> Result<Cond> {
+            let added = match sizes {
                 None => None,
-                Some(_) => {
-                    let ids = self.size_cond.unwrap_or(xl::SizeCond::for_image(width, height)).ids();
+                Some((pos, neg)) => {
+                    let ids = if negative { neg } else { pos }.ids();
                     let add = self.unet.add.as_ref().context("SDXL UNet without added conditioning")?;
                     Some(add.forward(c.pooled.as_deref().unwrap_or(&[]), &ids)?)
                 }
@@ -330,7 +345,7 @@ impl Pipeline {
             dump_raw("text_uncond.bin", &n.ctx);
             dump_raw("text_uncond_pooled.bin", n.pooled.as_deref().unwrap_or(&[]));
         }
-        Ok((cond(pos)?, neg.map(cond).transpose()?))
+        Ok((cond(pos, false)?, neg.map(|n| cond(n, true)).transpose()?))
     }
 
     /// Step count and guidance for a selected sampler when the caller
@@ -363,6 +378,12 @@ impl Pipeline {
             height: self.default_size(),
             sampler: self.default_sampler(),
             prompt_syntax: compel::PromptSyntax::Plain,
+            original_size: None,
+            crops_coords_top_left: None,
+            target_size: None,
+            negative_original_size: None,
+            negative_crops_coords_top_left: None,
+            negative_target_size: None,
         }
     }
 

@@ -2148,6 +2148,12 @@ struct SdOptions {
     image_guidance: Option<f32>,
     /// `plain` (default), `compel` or `compel-truncate`.
     prompt_syntax: Option<String>,
+    original_size: Option<(usize, usize)>,
+    crops_coords_top_left: Option<(usize, usize)>,
+    target_size: Option<(usize, usize)>,
+    negative_original_size: Option<(usize, usize)>,
+    negative_crops_coords_top_left: Option<(usize, usize)>,
+    negative_target_size: Option<(usize, usize)>,
 }
 
 /// Loads a diffusers Stable Diffusion folder or repo id (`key=value` options: device,
@@ -2254,6 +2260,12 @@ fn sd_run(
             // 0 x 0: an edit picks the size from the image.
             width: o.width.unwrap_or(if edit.is_some() { 0 } else { side }),
             height: o.height.unwrap_or(if edit.is_some() { 0 } else { side }),
+            original_size: o.original_size,
+            crops_coords_top_left: o.crops_coords_top_left,
+            target_size: o.target_size,
+            negative_original_size: o.negative_original_size,
+            negative_crops_coords_top_left: o.negative_crops_coords_top_left,
+            negative_target_size: o.negative_target_size,
             sampler,
             prompt_syntax: match o.prompt_syntax.as_deref() {
                 None => crate::sd::compel::PromptSyntax::Plain,

@@ -405,6 +405,16 @@ Pass the adapter array again for an edit to reuse the
 selection. Omitting it uses the model's configured defaults, even when
 the input is an earlier `image_id` or `file_id`.
 
+Call `oxinfer_models` with `{"capability":"size-conditioning"}` to find
+SDXL models that accept [framing hints](stable-diffusion.md#stable-diffusion-xl)
+in generation and editing requests.
+Use `"size":"1024x768"` for the output, `"original_size":[1536,2048]` for a
+larger source, `"crops_coords_top_left":[0,64]` for top and left offsets,
+and `"target_size":[768,1024]` for the target hint. The two size arrays
+are height first. With guidance above 1 you can override any pair on the
+negative branch by adding `negative_` to its name. Each result reports
+the pairs used. Retain them for replay.
+
 ### Use a control image or reference voice
 
 Filter `oxinfer_models` by `capability: "control"` and inspect `control_type`.

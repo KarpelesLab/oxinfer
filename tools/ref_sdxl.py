@@ -20,6 +20,8 @@ instead of drawing its own.
 FILE[:SCALE] (repeatable) fuses LoRA files with diffusers' load_lora_weights (needs peft) before
 any bf16 rounding, as oxinfer merges them at load. --bf16-weights rounds the matmul / convolution
 weights to bf16 as oxinfer stores them, which isolates the implementation error.
+For framing tests give both commands the same --original-size H,W, --crops-coords-top-left
+TOP,LEFT, --target-size H,W and optional --negative-... arguments.
 """
 import argparse, os, sys
 import numpy as np
@@ -27,6 +29,13 @@ import numpy as np
 
 def save(path, t):
     np.asarray(t, dtype=np.float32).tofile(path)
+
+
+def pixels(text):
+    h, w = map(int, text.split(","))
+    if min(h, w) < 0:
+        raise argparse.ArgumentTypeError("expected two nonnegative integers")
+    return h, w
 
 
 def compare(out):
@@ -60,6 +69,10 @@ def main():
     ap.add_argument("--guidance", type=float, default=0.0)
     ap.add_argument("--negative", default="")
     ap.add_argument("--size", type=int, default=1024, help="image side (txt2img); edits run at the input image's size")
+    for prefix in ("", "negative-"):
+        ap.add_argument("--" + prefix + "original-size", type=pixels, metavar="H,W")
+        ap.add_argument("--" + prefix + "crops-coords-top-left", type=pixels, metavar="TOP,LEFT")
+        ap.add_argument("--" + prefix + "target-size", type=pixels, metavar="H,W")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--compare", metavar="DIR")
     ap.add_argument("--lora", action="append", default=[], metavar="FILE[:SCALE]", help="LoRA to fuse (repeatable)")
@@ -178,6 +191,15 @@ def main():
             kw["strength"] = 1.0 if a.strength is None else a.strength
             kw["height"], kw["width"] = image.height, image.width
             roles = None  # checked against what the pipeline drew, below
+    # Some diffusers versions only use negative hints if *both* sizes are
+    # supplied. Resolve any omitted pair before passing through the arguments.
+    output = (a.size, a.size) if a.mode == "txt2img" else (image.height, image.width)
+    for name in ("original_size", "crops_coords_top_left", "target_size"):
+        default = (0, 0) if name == "crops_coords_top_left" else output
+        kw[name] = getattr(a, name) or default
+        kw["negative_" + name] = getattr(a, "negative_" + name) or kw[name]
+    if a.mode != "txt2img" and kw["negative_crops_coords_top_left"] != kw["crops_coords_top_left"]:
+        print("Check diffusers' edit pipeline. Some versions ignore the negative crop offset.", file=sys.stderr)
     if a.compel:
         # The prompts through compel; diffusers gets the tensors (zeros for an empty negative).
         from compel import CompelForSDXL

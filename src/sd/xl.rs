@@ -56,6 +56,36 @@ impl SizeCond {
     }
 }
 
+impl super::Pipeline {
+    /// Resolve size hints after output dimensions are known, including
+    /// automatic image-to-image sizing. These are inputs to the UNet,
+    /// independent of the cached text embeddings and the latent shape.
+    pub(crate) fn size_conditions(&self, p: &super::Params, width: usize, height: usize) -> Result<Option<(SizeCond, SizeCond)>> {
+        let sizes = [p.original_size, p.target_size, p.negative_original_size, p.negative_target_size];
+        if !self.is_xl() {
+            if p.crops_coords_top_left.is_some() || p.negative_crops_coords_top_left.is_some() || sizes.iter().any(Option::is_some) {
+                bail!("size conditioning requires Stable Diffusion XL");
+            }
+            return Ok(None);
+        }
+        if sizes.into_iter().flatten().any(|(h, w)| h == 0 || w == 0) {
+            bail!("SDXL original and target sizes require positive height and width");
+        }
+        let base = self.size_cond.unwrap_or(SizeCond::for_image(width, height));
+        let positive = SizeCond {
+            original: p.original_size.unwrap_or(base.original),
+            crop: p.crops_coords_top_left.unwrap_or(base.crop),
+            target: p.target_size.unwrap_or(base.target),
+        };
+        let negative = SizeCond {
+            original: p.negative_original_size.unwrap_or(positive.original),
+            crop: p.negative_crops_coords_top_left.unwrap_or(positive.crop),
+            target: p.negative_target_size.unwrap_or(positive.target),
+        };
+        Ok(Some((positive, negative)))
+    }
+}
+
 /// The UNet's `add_embedding` (`addition_embed_type: "text_time"`): an MLP over the pooled text
 /// embedding followed by the sinusoidal embedding of each time id.
 pub struct AddEmbed {
@@ -270,6 +300,40 @@ mod tests {
     fn size_ids() {
         let s = SizeCond::for_image(1024, 768);
         assert_eq!(s.ids(), [768.0, 1024.0, 0.0, 0.0, 768.0, 1024.0]);
+    }
+
+    #[test]
+    fn request_size_hints_are_per_branch_and_leave_the_pipeline_unchanged() -> Result<()> {
+        crate::gpu::on_cpu(|| {
+            let dir = crate::testdir::TestDir::new("sdxl-size-hints");
+            crate::sd::tiny::write_xl_pipeline(&dir)?;
+            let mut pipe = crate::sd::Pipeline::load(&dir)?;
+            pipe.set_clip_cache(4);
+            let mut p = pipe.params("forest");
+            let defaults = SizeCond {
+                original: (500, 700),
+                crop: (15, 21),
+                target: (192, 256),
+            };
+            pipe.size_cond = Some(defaults);
+            let resolve = |p: &crate::sd::Params| pipe.size_conditions(p, 96, 64).unwrap().unwrap();
+            assert_eq!(resolve(&p), (defaults, defaults));
+            p.original_size = Some((960, 1280));
+            p.crops_coords_top_left = Some((0, 17));
+            let (positive, negative) = resolve(&p);
+            assert_eq!(positive.ids(), [960., 1280., 0., 17., 192., 256.]);
+            assert_eq!(negative, positive);
+            let (a, b) = pipe.conditions(&p, true, 96, 64)?;
+            p.negative_target_size = Some((640, 320));
+            let (a2, b2) = pipe.conditions(&p, true, 96, 64)?;
+            assert_eq!(a.added, a2.added);
+            assert_ne!(b.unwrap().added, b2.unwrap().added);
+            assert_eq!(resolve(&p).1.ids(), [960., 1280., 0., 17., 640., 320.]);
+            assert_eq!(resolve(&pipe.params("forest")), (defaults, defaults));
+            p.target_size = Some((64, 0));
+            assert!(pipe.conditions(&p, false, 96, 64).is_err());
+            Ok(())
+        })
     }
 
     #[test]

@@ -5,7 +5,6 @@
 //! `stabilityai/sdxl-turbo`). The pipeline is the Stable Diffusion one: the model type comes from
 //! `model_index.json`, and the defaults (sampler, guidance, steps) from the model.
 
-use oxinfer::sd::xl::SizeCond;
 use oxinfer::sd::{Pipeline, default_steps};
 
 fn main() -> anyhow::Result<()> {
@@ -17,19 +16,13 @@ fn main() -> anyhow::Result<()> {
     };
     // Convolutions, attention and norms on the GPU when there is one (Metal, CUDA).
     oxinfer::gpu::init(&oxinfer::platform::detect(), oxinfer::platform::DevicePref::Auto)?;
-    let mut pipe = Pipeline::load(&oxinfer::hf::resolve(model, None)?)?;
+    let pipe = Pipeline::load(&oxinfer::hf::resolve(model, None)?)?;
     anyhow::ensure!(pipe.is_xl(), "{model} is not an SDXL pipeline");
     let side = pipe.default_size();
     let (width, height) = match size {
         Some((w, h)) => (w.parse()?, h.parse()?),
         None => (side, side),
     };
-    // What the model is told about the picture: by default (None) the output size and no crop.
-    // Here: a source picture twice as large as the output.
-    pipe.size_cond = Some(SizeCond {
-        original: (2 * height, 2 * width),
-        ..SizeCond::for_image(width, height)
-    });
     let params = {
         let mut v = pipe.params("");
         v.prompt = prompt.clone();
@@ -39,6 +32,9 @@ fn main() -> anyhow::Result<()> {
         v.seed = 1;
         v.width = width;
         v.height = height;
+        // Suggest a source picture twice as large as the output for this
+        // generation only. SDXL expects height first in its size hints.
+        v.original_size = Some((2 * height, 2 * width));
         v.sampler = pipe.default_sampler();
         v
     };

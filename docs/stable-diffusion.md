@@ -575,8 +575,31 @@ the model type is read from the folder. SDXL base 1.0 and SDXL-Turbo were run:
     --sampler euler_trailing --steps 4 --guidance 0 -p "a red fox in a snowy forest" -o fox.png
 ```
 
-What SDXL adds is in `src/sd/xl.rs`; the rest is the SD 1.x code, which takes its structure from
-the weights and configs:
+**Framing an image.** SDXL learned to condition on the size of each training
+picture and where it was cropped. You can suggest a larger source or an
+off-center crop for one generation or edit. The following command produces a
+1024 × 768 image while suggesting a source 2048 pixels wide and 1536 high.
+
+```sh
+oxinfer --model stabilityai/stable-diffusion-xl-base-1.0 --size 1024x768 \
+    --original-size 1536,2048 --crops-coords-top-left 0,64 --target-size 768,1024 \
+    --negative-original-size 256,256 --guidance 5 -p "a lighthouse on a cliff" -o cliff.png
+```
+
+Only `--size` sets the output dimensions. The two size hints use positive
+integer pixels in **height,width** order and default to the output size.
+The crop uses nonnegative **top,left** offsets and defaults to `0,0`.
+With guidance above 1 you can also set `--negative-original-size`,
+`--negative-target-size` and `--negative-crops-coords-top-left`. Each omitted
+negative pair inherits its positive counterpart.
+
+The same settings appear in the web UI under **Pipeline settings → Stable
+Diffusion → SDXL framing**. Rust callers can set `original_size`,
+`crops_coords_top_left`, `target_size` and their `negative_` counterparts
+on `sd::Params` for each request. See `examples/sd_xl.rs`. The
+[HTTP API](server.md#reproducing-stable-diffusion-images) accepts these names as JSON arrays.
+
+The SDXL implementation in `src/sd/xl.rs` shares the SD 1.x pipeline.
 
 - **Two text encoders**, CLIP ViT-L and OpenCLIP bigG with its text projection. The penultimate
   hidden states of both, concatenated per token (768 + 1280), are the cross-attention context;
@@ -585,8 +608,8 @@ the weights and configs:
   not Turbo).
 - **Added conditioning.** The pooled embedding and six size ids (original size, crop offset,
   target size; each a 256-wide sinusoidal embedding) go through the UNet's `add_embedding` into
-  the time embedding. As in diffusers the ids default to the output size and no crop;
-  `Pipeline::size_cond` sets them in the library (`examples/sd_xl.rs`).
+  the time embedding. `Pipeline::size_cond` changes the default for any
+  positive pairs a request leaves unset.
 - **UNet.** Transformer depth per block (1, 2, 10), no attention at the top level, two
   downsamplings (so sizes are multiples of 32), linear projections: all read from the weights.
 - **VAE.** The scaling factor (0.13025) comes from the VAE config. Everything here is computed

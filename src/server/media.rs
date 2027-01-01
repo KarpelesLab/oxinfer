@@ -5,6 +5,7 @@ mod control;
 mod loras;
 mod sd;
 pub(super) use loras::{SdModel, check_registrations, lora_ids, requested_loras, valid_lora_id};
+pub(super) use sd::SIZE_KEYS;
 mod voice;
 
 use super::files::{Batch as FileBatch, ImageInputs, Inference};
@@ -410,6 +411,7 @@ impl ImageJob {
             },
             extra: EXTRA_KEYS
                 .iter()
+                .chain(SIZE_KEYS)
                 .filter_map(|k| get(k).filter(|v| !v.is_null()).map(|v| (k.to_string(), v)))
                 .collect(),
             stream,
