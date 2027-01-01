@@ -123,6 +123,22 @@ impl Layer {
     }
 }
 
+/// Preflight the whole cache before allocating any layer. Otherwise a session
+/// that is just too large could allocate and discard most of it on every token.
+/// The driver still checks each actual allocation, including alignment padding.
+fn session_fits(layers: &[Layer], state_len: usize, cap: usize, half: bool, max_buffer: u64, room: Option<u64>) -> bool {
+    let total = layers.iter().try_fold(state_len, |words, l| {
+        let n = l.size(cap, half)?;
+        if n > u32::MAX as usize || n as u64 * 4 > max_buffer {
+            return None;
+        }
+        words.checked_add(n)
+    });
+    total
+        .and_then(|n| n.checked_mul(4))
+        .is_some_and(|bytes| room.is_none_or(|r| r >= (bytes as u64).saturating_add(VRAM_RESERVE)))
+}
+
 pub(crate) struct Session {
     owner: Arc<()>,
     layers: Vec<Allocation>,
@@ -699,6 +715,21 @@ impl<'a> Plan<'a> {
             // Release the old copy first. The host holds all committed rows.
             slot.0 = None;
             let cap = len.max(64).checked_next_power_of_two()?;
+            // The arena and session buffers have the same usage and placement.
+            let core = &self.be.core;
+            let free = core.max_allocs.saturating_sub(core.allocs.load(Ordering::Relaxed));
+            if self.layers.len() + usize::from(self.state_len > 0) > free as usize
+                || !session_fits(
+                    &self.layers,
+                    self.state_len,
+                    cap,
+                    half,
+                    self.be.range_limit.min(self.be.alloc_limit),
+                    core.heap_room(self.arena.buf.memory_type),
+                )
+            {
+                return None;
+            }
             let layers = self
                 .layers
                 .iter()
@@ -1107,6 +1138,26 @@ mod tests {
     use super::super::tests::backends;
     use super::*;
     use crate::model::LayerCache;
+
+    #[test]
+    fn cache_preflight_counts_sliding_layers_scores_and_recurrent_state() {
+        let layer = Layer {
+            nkv: 1,
+            hd: 4,
+            heads: 2,
+            bound: usize::MAX,
+            written: true,
+        };
+        let layers = [layer, Layer { bound: 64, ..layer }];
+        // 128 global + 64 sliding positions, two f32 scores, four words of state.
+        let room = VRAM_RESERVE + ((128 + 64) * (4 * 2 + 2) + 4) * 4;
+        assert!(session_fits(&layers, 4, 128, false, 5120, Some(room)));
+        assert!(!session_fits(&layers, 4, 128, false, 5120, Some(room - 1)));
+        assert!(session_fits(&layers, 4, 128, true, 5120, Some(room - 1)));
+        assert!(!session_fits(&layers, 4, 128, false, 5119, None));
+        assert!(session_fits(&layers, 4, 128, false, 5120, None));
+        assert!(!session_fits(&layers, 4, usize::MAX, false, u64::MAX, None));
+    }
 
     #[test]
     fn delta_net_state_matches_a_one_hot_recurrence() {

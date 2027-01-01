@@ -447,6 +447,7 @@ fn rd32(b: &[u8], at: usize) -> u32 {
 struct Buf {
     buffer: H,
     memory: H,
+    memory_type: u32,
     size: u64,
     ptr: *mut u8,
 }
@@ -456,6 +457,7 @@ impl Default for Buf {
         Buf {
             buffer: 0,
             memory: 0,
+            memory_type: 0,
             size: 0,
             ptr: std::ptr::null_mut(),
         }
@@ -576,6 +578,7 @@ impl Core {
         unsafe { self.vk.vkGetBufferMemoryRequirements(self.dev, b.buffer, &mut req) };
         let ok = (|| {
             let ty = self.pick_type(req.memory_type_bits, place)?;
+            b.memory_type = ty;
             if let (Some(reserve), Some(room)) = (reserve, self.heap_room(ty))
                 && room < req.size.saturating_add(reserve)
             {

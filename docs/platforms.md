@@ -2758,6 +2758,10 @@ memory first within a type); `OXINFER_VULKAN_DEVICE=N` picks the device listed a
   powers of two from 64 positions. Sliding attention caps each layer at its largest
   window rounded up to a power of two, reusing those rows in a ring. A shared layer
   keeps the full prefix if any reader requires it. The host keeps every position.
+  Before allocating the cache, oxinfer checks the buffer limits and the combined
+  storage for keys, values, scores and recurrent state against the reported heap
+  budget, keeping 512 MiB free. Individual allocations still check the actual
+  memory requirements returned by the driver.
   After prompt processing, growth, cache release or a rewind past overwritten rows,
   oxinfer restores the required prefix or suffix from the host. Ordinary steps upload
   only changed rows and return new ones to the host for recovery. Set
