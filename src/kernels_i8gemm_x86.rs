@@ -10,7 +10,7 @@
 //! instruction against 16 for an FMA. The `+ 128` is taken out again by starting each integer
 //! sum at `-128 * sum(w)`.
 //!
-//! For experts with at most four tokens, [`kern_short`] instead broadcasts 16 or 32
+//! For experts with at most four tokens (two with AVX-VNNI), [`kern_short`] broadcasts 16 or 32
 //! weights at a time. It adds the unsigned bias to weights and leaves activations
 //! signed, so each activation vector needs only one shared correction.
 //!
@@ -159,10 +159,11 @@ impl I8Act {
     /// own (a grouped matmul's segments start anywhere). Return the logical
     /// token index of each segment's first row, a multiple of 16 even for short segments.
     pub(crate) fn segments(x: &[f32], n_in: usize, segs: &[(usize, usize)], np: usize, sums: Sums) -> (Self, Vec<usize>) {
-        // Pack whole segments of one to four tokens into the short kernel's
+        // Pack whole segments of one to four tokens (two for AVX-VNNI) into the short kernel's
         // layout. A short tail of a longer segment still belongs to a
         // full-panel job. The short kernel indexes row scales with i32.
-        let compact = !narrow() && n_in / 16 <= i32::MAX as usize / R && segs.iter().any(|&(_, n)| matches!(n, 1..=4));
+        let short = if narrow() { 2 } else { 4 };
+        let compact = n_in / 16 <= i32::MAX as usize / R && segs.iter().any(|&(_, n)| (1..=short).contains(&n));
         let mut slots = Vec::new();
         let mut next = 0;
         let mut groups = Vec::new();
@@ -176,7 +177,7 @@ impl I8Act {
                     slots.push(next);
                     next += match len {
                         1 | 2 => 2,
-                        3 | 4 => 4,
+                        3 | 4 if short == 4 => 4,
                         _ => T,
                     };
                 }
@@ -247,11 +248,14 @@ impl I8Act {
             let (r, n) = rows[g];
             let slot = a.slot(g);
             let pack = if narrow() {
-                debug_assert_eq!(a.slot(g + 1) - slot, T);
-                match np {
-                    1 => avx256::quantize_group::<1>,
-                    2 => avx256::quantize_group::<2>,
-                    _ => avx256::quantize_group::<3>,
+                match (np, a.slot(g + 1) - slot) {
+                    (1, T) => avx256::quantize_group::<1, T>,
+                    (2, T) => avx256::quantize_group::<2, T>,
+                    (3, T) => avx256::quantize_group::<3, T>,
+                    (1, 2) => avx256::quantize_group::<1, 2>,
+                    (2, 2) => avx256::quantize_group::<2, 2>,
+                    (3, 2) => avx256::quantize_group::<3, 2>,
+                    _ => unreachable!(),
                 }
             } else {
                 match (np, a.slot(g + 1) - slot) {
@@ -928,6 +932,15 @@ unsafe fn blocked<M: QMat + ?Sized, const WIDE: bool>(
                     let xh = xa.h.as_ptr().wrapping_add(2 * pos);
                     let f = acc.as_mut_ptr().add((rg * ng + g) * R * T);
                     if !WIDE {
+                        if width == 2 {
+                            match (lay.sc16, lay.min32) {
+                                (false, false) => avx256::kern_short::<false, false>(&tl, kn, xq, xs, xf, f, np),
+                                (false, true) => avx256::kern_short::<false, true>(&tl, kn, xq, xs, xf, f, np),
+                                (true, false) => avx256::kern_short::<true, false>(&tl, kn, xq, xs, xh, f, np),
+                                (true, true) => avx256::kern_short::<true, true>(&tl, kn, xq, xs, xh, f, np),
+                            }
+                            continue;
+                        }
                         debug_assert_eq!(width, T);
                         let nt = (c1 - c0 - T * g).min(T);
                         macro_rules! avx {
@@ -1099,8 +1112,8 @@ mod tests {
                 let (packed, base) = I8Act::segments(&x, n_in, &segs, np, sums);
                 assert_eq!(base, [0, 0, 16, 48, 64, 80, 96]);
                 let slots = if narrow() {
-                    assert!(packed.slots.is_empty());
-                    7 * T
+                    assert_eq!(packed.slots, [0, 2, 18, 34, 36, 52, 68, 84]);
+                    84
                 } else {
                     assert_eq!(packed.slots, [0, 2, 18, 34, 36, 40, 44, 60]);
                     60
