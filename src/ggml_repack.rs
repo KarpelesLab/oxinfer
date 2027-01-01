@@ -18,12 +18,13 @@
 use super::GgmlType;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-/// The explicit setting: 0 none (`OXINFER_REPACK`, else on), 1 off, 2 on.
+/// The explicit setting: 0 none (`OXINFER_REPACK`, else auto), 1 off, 2 on.
 static MODE: AtomicU8 = AtomicU8::new(0);
 
 /// Sets whether checkpoints read into memory have their matrices interleaved for the CPU decode
-/// kernels (process-wide; applies to models loaded afterwards). None: the default (on, unless
-/// `OXINFER_REPACK=0`).
+/// kernels (process-wide, applies to models loaded afterwards). None follows
+/// `OXINFER_REPACK`, then the automatic choice for each tensor. Explicit true
+/// includes Q5_K expert banks.
 pub fn set_repack(on: Option<bool>) {
     MODE.store(
         match on {
@@ -35,20 +36,42 @@ pub fn set_repack(on: Option<bool>) {
     );
 }
 
-/// The setting in effect: explicit, else `OXINFER_REPACK` (`0` / `off`), else on.
-pub fn repack_setting() -> bool {
+fn requested() -> Option<bool> {
     match MODE.load(Ordering::Relaxed) {
-        1 => false,
-        2 => true,
-        _ => !std::env::var("OXINFER_REPACK").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no")),
+        1 => Some(false),
+        2 => Some(true),
+        _ => match std::env::var("OXINFER_REPACK").ok()?.trim() {
+            "0" | "off" | "false" | "no" => Some(false),
+            "1" | "on" | "true" | "yes" => Some(true),
+            _ => None,
+        },
     }
 }
 
-/// Whether matrices loaded now are to be interleaved: the setting is on, this target has the
-/// interleaved kernels (aarch64), and no GPU backend is active (its kernels read the file's
-/// layout).
+/// Global setting, on by default. Automatic mode also considers the tensor layout.
+pub fn repack_setting() -> bool {
+    requested().unwrap_or(true)
+}
+
+fn supported() -> bool {
+    cfg!(target_arch = "aarch64") && crate::gpu::active().is_none()
+}
+
+/// Whether CPU repacking is enabled on this target. GPU kernels read the file layout.
 pub fn repack_wanted() -> bool {
-    cfg!(target_arch = "aarch64") && repack_setting() && crate::gpu::active().is_none()
+    supported() && repack_setting()
+}
+
+fn selected(kind: GgmlType, rank: usize, setting: Option<bool>) -> bool {
+    // Qwen4 35B Q4_K_M on a DGX Spark: interleaving ~9 GB of Q5_K
+    // expert weights added 136 ms at load for <1% change in 16–512 token
+    // prompts. Dense Q5_K helped Qwen3.8 27B prompts by 4–11%.
+    setting.unwrap_or(kind != GgmlType::Q5_K || rank <= 2)
+}
+
+/// Applies the automatic policy to the original tensor, before expert rows are flattened.
+pub(crate) fn wanted_for(kind: GgmlType, rank: usize) -> bool {
+    supported() && selected(kind, rank, requested())
 }
 
 /// Whether a `[n_out, n_in]` matrix of `kind` can be interleaved.
@@ -209,6 +232,16 @@ pub(super) fn plain_blocks(kind: GgmlType, data: &[u8], rb: usize, r: usize, b0:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_repacking_skips_q5_expert_banks() {
+        use GgmlType::{Q4_K, Q5_K};
+        assert!(!selected(Q5_K, 3, None));
+        assert!(selected(Q5_K, 2, None));
+        assert!(selected(Q4_K, 3, None));
+        assert!(selected(Q5_K, 3, Some(true)));
+        assert!(!selected(Q5_K, 2, Some(false)));
+    }
 
     /// A tensor can start at any byte after a GGUF header. Include the
     /// partial last task of a 256 KiB split and verify the surrounding bytes.

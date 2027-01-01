@@ -2131,14 +2131,16 @@ impl ModelFiles {
         self.shards[i].bytes(name)
     }
 
-    /// GGUF tensor `name` as a `[n_out, n_in]` matrix for the CPU kernels: `(kind, bytes,
-    /// interleaved)`. When [`crate::ggml::repack_wanted`] and its shard was read into memory, a
-    /// matrix that [`crate::ggml::can_interleave`] is interleaved in place on its first request
-    /// (every later one gets the same bytes, interleaved): the same memory, laid out for the
-    /// decode kernels. Mapped shards (models too big for memory, streaming, `mmap`) keep the
-    /// file's layout. None if `name` is not a GGUF tensor.
+    /// GGUF tensor `name` as a `[n_out, n_in]` CPU matrix. Returns its kind,
+    /// bytes and whether its rows are interleaved. None for other tensors.
+    ///
+    /// Eligible matrices in heap shards interleave in place on the first
+    /// request ([`crate::ggml::repack_wanted`], [`crate::ggml::can_interleave`]).
+    /// Automatic mode skips Q5_K expert banks. Later readers share the same
+    /// bytes. Mapped and streamed shards keep the file's layout.
     pub fn ggml_cpu(&self, name: &str, n_out: usize, n_in: usize) -> Option<Result<(crate::ggml::GgmlType, &[u8], bool)>> {
-        let t = self.info(name)?.ggml?;
+        let info = self.info(name)?;
+        let t = info.ggml?;
         Some((|| {
             let kind = crate::ggml::GgmlType::from_id(t).with_context(|| format!("tensor {name}: ggml type {t} is not supported"))?;
             let i = *self.index.get(name).with_context(|| format!("missing tensor {name}"))?;
@@ -2154,7 +2156,7 @@ impl ModelFiles {
                 && fresh
                 && crate::ggml::can_interleave(kind, n_out, n_in)
                 && bytes.len() == n_out * kind.row_bytes(n_in)
-                && crate::ggml::repack_wanted())
+                && crate::ggml::repack::wanted_for(kind, info.shape.len()))
             {
                 return Ok((kind, bytes, false));
             }
