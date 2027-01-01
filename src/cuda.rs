@@ -13245,6 +13245,76 @@ mod tests {
         assert!(decode::with_pf_exact(false, || be.build_plan_pf(&g, 2048)).is_some());
     }
 
+    /// A quantized prompt with a live LoRA must stay on the device.
+    /// The adapter copies the first 32 inputs across every output tile.
+    #[test]
+    fn quant_prefill_with_runtime_lora_tracks_strength() {
+        use crate::gpu::decode::{DecodePlan, Graph, LinMode, Op, Slot, Step};
+        use crate::lora::LoraAdapter;
+        use crate::model::Lin;
+        let Some(be) = backend() else { return };
+        let (h, rank, t) = (1024usize, 32usize, 131usize);
+        let zeros = vec![0u16; h * h];
+        let input: Vec<_> = (0..t * h).map(|i| ((i * 83 % 127) as f32 - 63.) / 64.).collect();
+        for mut lin in [Lin::q4(quantize_q4(&zeros, h, h)), Lin::q8(quantize_bf16(&zeros, h, h))] {
+            let mut a = vec![0.; h * rank];
+            let mut b = vec![0.; h * rank];
+            for i in 0..rank {
+                a[i * h + i] = 1.;
+            }
+            for i in 0..h {
+                b[i * rank + i % rank] = 1.;
+            }
+            let mut ad = LoraAdapter::for_test(rank, 1., vec![("m".into(), a, b, h)]);
+            ad.attach(&mut lin, "m", h, h, None, None).unwrap();
+            let dev = be.upload(&lin.as_ref(), h, h).unwrap();
+            let mut g = Graph::new();
+            let (x, y) = (g.buf(h), g.buf(h));
+            (g.input, g.hidden, g.n_hidden) = (x, y, h);
+            g.ops.push(Op::Linear {
+                w: lin.as_ref(),
+                dev: &dev,
+                w2: None,
+                n_out: h,
+                n_in: h,
+                x,
+                y,
+                mode: LinMode::Store,
+            });
+            let (down, up) = g.lora_ops(&lin, x, y, None).unwrap().unwrap();
+            g.ops.extend([down, up]);
+            g.head_from = g.ops.len();
+            let plan = decode::with_pf_exact(false, || be.build_plan_pf(&g, 256)).expect("quantized prompt with LoRA");
+            for factor in [0.5f32, 0., -1.] {
+                ad.set_strength(factor);
+                let mut hidden = vec![f32::NAN; t * h];
+                assert!(plan.step(
+                    &mut Slot(None),
+                    Step {
+                        pos: 0,
+                        t,
+                        rope_cs: &[],
+                        x: &input,
+                        x2: &[],
+                        kv: &mut [],
+                        states: &mut [],
+                        hidden: &mut hidden,
+                        logits: None,
+                        params: None,
+                        capture: None,
+                        scratch: false,
+                        states_kept: false,
+                    }
+                ));
+                for (row, src) in hidden.chunks_exact(h).zip(input.chunks_exact(h)) {
+                    for (i, &v) in row.iter().enumerate() {
+                        assert_eq!(v, factor * src[i % rank]);
+                    }
+                }
+            }
+        }
+    }
+
     /// A model's GGUF device weights, its decode and prefill plans and a session's device state
     /// are freed with it. Check the driver's allocation IDs. Concurrent tests can change the
     /// card's free memory by more than a model and can reuse an address as soon as it is freed.

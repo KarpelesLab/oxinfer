@@ -6915,9 +6915,12 @@ impl CudaBackend {
         }
         // Q8 and Q4 weights have an op-by-op prompt path with batched kernels for every op (their
         // experts' among them): their plan is taken only when each of its ops runs a step's
-        // tokens in one launch (`launch_pf`), not token by token.
+        // tokens together. LoRA handles all rows in `launch_tokens`
+        // even when its graph uses no other batched side paths.
         let batched = |op: &COp| match op {
             COp::Unpack { .. }
+            | COp::LoraDown { .. }
+            | COp::LoraUp { .. }
             | COp::Gmv { w2: None, .. }
             | COp::Norm { .. }
             | COp::Glu { .. }
