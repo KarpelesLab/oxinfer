@@ -192,6 +192,7 @@ struct Args {
     /// `-p` texts (`Some`) and `--image` files (`None`) in the order given.
     blocks: Vec<Option<String>>,
     audios: Vec<PathBuf>,
+    caption_audio: bool,
     videos: Vec<PathBuf>,
     video: oxinfer::video::VideoOptions,
     dump_mm: Option<PathBuf>,
@@ -959,6 +960,7 @@ fn usage() -> ! {
          \x20                      for each speaker. --max-tokens counts frames (15/s). For sounds, use\n\
          \x20                      --speak CAPTION --speak-json '{{\"generate\":true}}'\n\
          \x20 --transcribe FILE    add --translate [--language TARGET] for translation (default English)\n\
+         \x20 --caption-audio FILE describe a recording, optionally with -p QUESTION\n\
          \x20 -p QUESTION          ask a single question, optionally with --audio FILE\n\
          \n\
          text to speech (ZONOS3-Mini: Zyphra/ZONOS3-Mini, 44.1 kHz; see docs/zonos.md):\n\
@@ -1103,6 +1105,7 @@ fn parse_args() -> Result<Args> {
         cutout: false,
         blocks: Vec::new(),
         audios: Vec::new(),
+        caption_audio: false,
         videos: Vec::new(),
         video: Default::default(),
         dump_mm: None,
@@ -1439,6 +1442,10 @@ fn parse_args() -> Result<Args> {
                 a.blocks.push(None);
             }
             "--audio" => a.audios.push(PathBuf::from(val()?)),
+            "--caption-audio" => {
+                a.caption_audio = true;
+                a.audios.push(PathBuf::from(val()?));
+            }
             "--video" => a.videos.push(PathBuf::from(val()?)),
             "--video-fps" => a.video.fps = Some(val()?.parse()?),
             "--video-frames" => a.video.max_frames = Some(val()?.parse()?),
@@ -2634,6 +2641,9 @@ fn cli() -> Result<()> {
     });
     if oxinfer::zonos::small::is_small(&args.model) {
         return zonos_cli::small(&args);
+    }
+    if args.caption_audio {
+        bail!("--caption-audio requires a ZONOS3-Small model");
     }
     if world {
         return hunyuan_world_cli::run(&args);

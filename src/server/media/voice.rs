@@ -80,7 +80,7 @@ impl References {
             if body["speaker_mode"] == "reference" {
                 return Err(ApiError::bad("ZONOS3 uses speaker_mode embedding for a clip").param("speaker_mode"));
             }
-        } else if self.texts.is_empty() {
+        } else if self.texts.is_empty() && !matches!(model, Loaded::ZonosSmall(_)) {
             return Err(ApiError::bad("voice_reference_text is required for each clip").param("voice_reference_text"));
         }
         if let Loaded::Speech(sp) = model
@@ -110,6 +110,24 @@ impl References {
             .zip(&self.texts)
             .map(|(p, t)| crate::fish::Reference::new(p.clone(), t.clone()))
             .collect()
+    }
+
+    pub fn zonos_small(&self, o: &mut crate::zonos::small::Speak) -> ApiResult<()> {
+        o.transcripts = self.texts.clone();
+        let mut duration = 0.0;
+        for path in &self.files.0 {
+            let (pcm, rate) = crate::voice_isolator::load_audio(path)
+                .map_err(|e| ApiError::bad(format!("decode voice reference: {e:#}")).param("voice_reference"))?;
+            duration += pcm.len() as f64 / rate as f64;
+            if rate == 0 || pcm.len() < rate as usize || duration > 240.0 {
+                return Err(
+                    ApiError::bad("ZONOS3-Small needs at least 1 second per reference and up to 240 seconds total")
+                        .param("voice_reference"),
+                );
+            }
+            o.references.push((pcm, rate));
+        }
+        Ok(())
     }
 
     pub fn clip(&self) -> Option<String> {

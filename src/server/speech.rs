@@ -25,6 +25,7 @@ fn voices_of(m: &Loaded) -> Option<(Vec<Value>, Option<String>, bool, &'static s
             // A pretrained Orpheus checkpoint has no named voices: any name is a prompt.
             (named(&info.voices), default, info.voices.is_empty(), "orpheus")
         }
+        Loaded::ZonosSmall(_) => (Vec::new(), None, false, "zonos3_small"),
         Loaded::Zonos(z) => (
             z.voices()
                 .iter()
@@ -77,6 +78,9 @@ fn omni_voices() -> (Vec<Value>, Option<String>, bool, &'static str) {
 fn voices_json(id: &str, (data, default, any, family): (Vec<Value>, Option<String>, bool, &str)) -> Value {
     let note = match family {
         "haru" => Some("Haru uses audio.voice_reference in spoken chat. Supply a file ID or audio data URL."),
+        "zonos3_small" => Some(
+            "Describe the voice with instructions or provide voice_reference clips with optional transcripts. For sounds, use generate=true with a caption.",
+        ),
         "zonos" => Some("To clone a voice, omit voice and supply a clip in voice_reference. Requires the speaker encoder."),
         "drama" | "arktts" => Some("To clone a voice, supply voice_reference and the exact transcript as voice_reference_text."),
         "lfm3_omni" => Some("the voice of text to speech; a spoken chat reply's voice is the model's own"),
@@ -111,6 +115,7 @@ pub(super) fn voices(api: &Arc<Api>, req: &ApiRequest) -> ApiResult<Output> {
     let kind = api.models.kind_of(&id)?;
     let v = match kind {
         Kind::Chat if is_omni(api, &id) => omni_voices(),
+        Kind::Speech if api.models.zonos_small(&id) => (Vec::new(), None, false, "zonos3_small"),
         Kind::Speech => {
             let mut lease = api.models.acquire(&id, Kind::Speech)?;
             voices_of(lease.model()).ok_or_else(|| ApiError::bad(format!("{id} has no voices")))?

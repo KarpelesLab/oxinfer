@@ -1,5 +1,6 @@
 //! Chat completions, Responses, Anthropic Messages, legacy completions and embeddings.
 
+mod audio_chat;
 pub(super) mod embeddings;
 pub(super) mod rerank;
 pub(super) mod responses;
@@ -90,6 +91,8 @@ struct ChatRequest {
     /// knows (`super::peer::Plan::started`): [`Engine::set_conversation_time`].
     started: Option<i64>,
     messages: Vec<InMessage>,
+    /// Describe the recording with the dedicated audio captioning mode.
+    caption: bool,
     tools: Vec<ToolSpec>,
     tool_choice: ToolChoice,
     response_format: ResponseFormat,
@@ -708,6 +711,7 @@ impl ChatRequest {
             profile: None,
             session: None,
             started: None,
+            caption: boolean(v, "caption")?.unwrap_or(false),
             messages,
             tools,
             tool_choice,
@@ -1149,6 +1153,9 @@ impl<'a> Stages<'a> {
 /// has one, and each choice is logged as an episode: `id` for the first, `id.1`, `id.2`... for
 /// the others of `n`.
 fn run_chat(api: &Api, req: &ChatRequest, id: &str, emit: Emit, on: Option<OnStage<'_, '_>>) -> ApiResult<Vec<Choice>> {
+    if api.models.zonos_small(&req.model) {
+        return audio_chat::run(api, req, emit, on);
+    }
     if let Some(kind) = api.models.vision_chat(&req.model) {
         return vision_chat::run(api, req, kind, emit, on);
     }
@@ -1481,7 +1488,11 @@ pub(super) fn chat(api: &Arc<Api>, body: &Value, session: Option<&str>) -> ApiRe
         return super::speech::spoken_chat(api, body);
     }
     let req = ChatRequest::parse(body)?.resolved(api, session)?;
-    if let Some(kind) = api.models.vision_chat(&req.model) {
+    if api.models.zonos_small(&req.model) {
+        audio_chat::check(&req)?;
+    } else if req.caption {
+        return Err(ApiError::bad("caption requires a ZONOS3-Small audio chat model").param("caption"));
+    } else if let Some(kind) = api.models.vision_chat(&req.model) {
         vision_chat::check(&req, kind)?;
     } else {
         api.models.check_chat(&req.model)?;

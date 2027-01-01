@@ -53,6 +53,11 @@ impl Tasks {
         // also supports decisions, but generates text and has no Clef joint head.
         let known = || advisor::lookup(source);
         let clef = || source.eq_ignore_ascii_case("Cloudflare/clef-2") || path.is_some_and(crate::clef::has_head);
+        if kind.is_none_or(|k| k == Kind::Speech)
+            && (crate::zonos::small::is_small(Path::new(source)) || path.is_some_and(crate::zonos::small::is_small))
+        {
+            return Some(Self::zonos_small());
+        }
         if kind.is_none_or(|k| k == Kind::Chat) {
             if source == crate::decide::jeff::REPO || path.is_some_and(crate::decide::jeff::bundled) {
                 return Some(Self::choice(Some(crate::decide::jeff::ROUTER_LIMIT)));
@@ -243,6 +248,15 @@ impl Tasks {
         }
     }
 
+    pub fn zonos_small() -> Self {
+        Self {
+            kind: Kind::Speech,
+            caps: advisor::ZONOS_SMALL,
+            voice_reference_text: Some(false),
+            choice_max: None,
+        }
+    }
+
     pub fn speaker(voice_reference_text: Option<bool>) -> Self {
         let caps: Caps = if voice_reference_text.is_some() {
             &[TextToSpeech, AudioInput, VoiceCloning]
@@ -259,6 +273,10 @@ impl Tasks {
 
     fn describe(self, row: &mut Value) {
         write_caps(row, self.caps);
+        if self.kind == Kind::Speech && self.caps.contains(&SpeechToText) {
+            row["modalities"] = json!({"input":["audio","text"],"output":["audio","text"]});
+            row["context_length"] = json!(16384);
+        }
         if self.caps.contains(&Choice) {
             row["modalities"] = json!({"input":["text"],"output":["choice"]});
             row["context_length"] = json!(crate::decide::jeff::MAX_TOKENS);

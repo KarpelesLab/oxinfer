@@ -7,6 +7,7 @@ mod sd;
 pub(super) use loras::{SdModel, check_registrations, lora_ids, requested_loras, valid_lora_id};
 pub(super) use sd::SIZE_KEYS;
 mod voice;
+mod zonos_small;
 
 use super::files::{Batch as FileBatch, ImageInputs, Inference};
 use super::registry::{ImageModel, Kind, Loaded};
@@ -1417,6 +1418,9 @@ pub(super) fn transcriptions(api: &Arc<Api>, req: &ApiRequest, translate: bool) 
                 .param("response_format"),
         );
     }
+    if api.models.zonos_small(&model) {
+        return zonos_small::transcriptions(api, &parts, &files, model, format, translate);
+    }
     let number = |k: &'static str| -> ApiResult<Option<f32>> {
         text(k)
             .map(|v| {
@@ -2013,9 +2017,17 @@ fn speech_batch(
     };
     api.models.check(model, Kind::Speech)?;
     let refs = voice::References::parse(body)?;
+    let small = zonos_small::speech_options(api, model, body, &voices, o.seed, &refs)?;
     let mut lease = api.models.acquire(model, Kind::Speech)?;
     refs.check(lease.model(), body)?;
     let speeches = match lease.model() {
+        Loaded::ZonosSmall(z) => {
+            let options = small.as_ref().ok_or_else(|| ApiError::bad("expected ZONOS3-Small options"))?;
+            texts
+                .iter()
+                .map(|t| z.speak(t, options).map_err(|e| ApiError::new(500, format!("{e:#}"))))
+                .collect::<ApiResult<Vec<_>>>()?
+        }
         // ZONOS3: one utterance after the other.
         Loaded::Zonos(z) => texts
             .iter()
@@ -2144,6 +2156,7 @@ pub(super) fn speech(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
         return super::speech::omni_speech(api, body, &model, &input, &format);
     }
     api.models.check(&model, Kind::Speech)?;
+    let small = zonos_small::speech_options(api, &model, body, &[voice.as_deref()], o.seed, &refs)?;
     let api2 = api.clone();
     // Keep only inference settings in the streaming closure once clips are on disk.
     let body2 = Value::Object(
@@ -2160,7 +2173,7 @@ pub(super) fn speech(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
         refs.check(loaded, &body2)?;
         let zo = match loaded {
             Loaded::Zonos(z) => Some(zonos_options(z, &body2, voice.as_deref(), o.seed, &refs)?),
-            Loaded::Drama(_) => None,
+            Loaded::Drama(_) | Loaded::ZonosSmall(_) => None,
             Loaded::Arktts(_) => None,
             Loaded::Speech(sp) => {
                 o.references = refs.orpheus(sp)?;
@@ -2177,6 +2190,7 @@ pub(super) fn speech(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
         };
         // Either model, with the audio through `on` when streaming.
         let speak = |on: Option<&mut dyn FnMut(&crate::tts::AudioChunk) -> Flow>| match (&*loaded, &zo, on) {
+            (Loaded::ZonosSmall(z), _, on) => zonos_small::speak(z, &input, small.as_ref(), on),
             (Loaded::Zonos(z), Some(zo), Some(on)) => z.speak_stream(&input, zo, on),
             (Loaded::Zonos(z), Some(zo), None) => z.speak(&input, zo),
             (Loaded::Drama(d), _, Some(on)) => d.speak_stream(&input, &dro, on),

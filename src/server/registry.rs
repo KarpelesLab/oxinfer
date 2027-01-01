@@ -203,6 +203,8 @@ pub(crate) enum Loaded {
     Speech(Box<crate::tts::Speaker>),
     /// ZONOS3 (also `/v1/audio/speech`).
     Zonos(Box<crate::zonos::Zonos>),
+    /// One CPU model shared by speech, transcription, translation and audio chat.
+    ZonosSmall(Box<crate::zonos::small::Small>),
     /// Fish Audio Drama 3 (also `/v1/audio/speech`).
     Drama(Box<crate::fish::Drama>),
     /// Audio8 TTS (also `/v1/audio/speech`).
@@ -237,6 +239,7 @@ impl Loaded {
             }
             Loaded::Speech(s) => s.cancel_handle(),
             Loaded::Zonos(z) => z.cancel_handle(),
+            Loaded::ZonosSmall(z) => z.cancel_handle(),
             Loaded::Arktts(a) => a.cancel_handle(),
             Loaded::Isolation(i) => {
                 let h = i.cancel_handle();
@@ -265,6 +268,12 @@ impl Loaded {
             prompt_cache: None,
             plan_rooms: Vec::new(),
         };
+        if let Loaded::ZonosSmall(z) = self {
+            d.device = Some("cpu".into());
+            d.model_type = Some("zonos3_small".into());
+            d.format = Some("gguf");
+            d.checkpoint_bytes = Some(z.weight_bytes() as u64);
+        }
         if let Loaded::Segmentation(_) = self {
             d.device = Some("cpu".into());
             d.model_type = Some("sam3".into());
@@ -296,7 +305,9 @@ impl Loaded {
             Loaded::Embedding(_) => Kind::Embedding,
             Loaded::Image(_) => Kind::Image,
             Loaded::Transcription(_) => Kind::Transcription,
-            Loaded::Speech(_) | Loaded::Zonos(_) | Loaded::Drama(_) | Loaded::Arktts(_) | Loaded::Haru(_) => Kind::Speech,
+            Loaded::Speech(_) | Loaded::Zonos(_) | Loaded::ZonosSmall(_) | Loaded::Drama(_) | Loaded::Arktts(_) | Loaded::Haru(_) => {
+                Kind::Speech
+            }
             Loaded::Video(_) => Kind::Video,
             Loaded::Isolation(_) => Kind::Isolation,
             Loaded::Depth(_) => Kind::Depth,
@@ -454,7 +465,7 @@ impl Entry {
             // Told apart by their names (no config file to probe), as `detect` does.
             .or_else(|| {
                 let p = Path::new(&spec.source);
-                (crate::zonos::is_zonos(p) || crate::fish::is_drama(p))
+                (crate::zonos::small::is_small(p) || crate::zonos::is_zonos(p) || crate::fish::is_drama(p))
                     .then_some((Kind::Speech, None))
                     .or_else(|| crate::voice_isolator::is_repo_id(&spec.source).then_some((Kind::Isolation, None)))
                     .or_else(|| crate::ocria::is_repo_id(&spec.source).then_some((Kind::Ocr, None)))
@@ -1122,6 +1133,7 @@ impl Registry {
         local_path(&spec.source, cache).is_some()
             || (crate::model_cache::bundle(&spec.source).is_none()
                 && !spec.source.contains(':')
+                && !crate::zonos::small::bundle::is_repo(&spec.source)
                 && !crate::model_cache::mixed_repo(&spec.source)
                 && crate::model_cache::folder_of(&spec.source, cache).is_some_and(|f| f.is_dir()))
     }
@@ -1307,6 +1319,14 @@ impl Registry {
             Some(k) if k != want => Err(self.wrong_kind(e, k, want)),
             _ => Ok(e),
         }
+    }
+
+    /// A single ZONOS3-Small speech lease also serves audio input and text replies.
+    /// Use the detected tasks of the registered source, never the public alias.
+    pub(super) fn zonos_small(&self, id: &str) -> bool {
+        self.lookup(id)
+            .and_then(Entry::tasks)
+            .is_some_and(|t| t.kind == Kind::Speech && t.caps.contains(&crate::advisor::Cap::SpeechToText))
     }
 
     /// These checkpoints share a single load between chat and image generation.
@@ -1853,7 +1873,9 @@ impl Registry {
         let d = match given {
             Some(k) if k != Kind::Image => (k, None),
             // Told apart by its name: the repository has no config.json to probe.
-            _ if crate::zonos::is_zonos(Path::new(&e.spec.source)) => (Kind::Speech, None),
+            _ if crate::zonos::small::is_small(Path::new(&e.spec.source)) || crate::zonos::is_zonos(Path::new(&e.spec.source)) => {
+                (Kind::Speech, None)
+            }
             _ if crate::ltx::is_repo(&e.spec.source) => (Kind::Video, None),
             _ if crate::model_cache::qwen21_pipeline(&e.spec.source).is_some() => {
                 (Kind::Image, Some(ImageKind::QwenImage(crate::qwen_image::Kind::V21)))
@@ -2070,6 +2092,26 @@ impl Registry {
                 let src = cached.as_deref().and_then(Path::to_str).unwrap_or(src);
                 Loaded::Transcription(Box::new(crate::whisper::Transcriber::load(src, &o)?))
             }
+            Kind::Speech if crate::zonos::small::is_small(Path::new(src)) => {
+                let mut o = crate::zonos::ZonosOptions {
+                    cache_dir: self.cache_dir.clone(),
+                    exact: false,
+                    ..Default::default()
+                };
+                for (k, v) in &opts {
+                    match *k {
+                        "threads" => o.threads = Some(v.parse().with_context(|| format!("threads: {v:?}"))?),
+                        "exact" => o.exact = matches!(*v, "1" | "true" | "yes" | "on"),
+                        "device" if matches!(*v, "cpu" | "auto") => {}
+                        _ => bail!("unknown ZONOS3-Small option {k}={v} (threads, exact, device=cpu or auto)"),
+                    }
+                }
+                #[cfg(not(feature = "hf"))]
+                let cached = self.path_of(spec);
+                #[cfg(not(feature = "hf"))]
+                let src = cached.as_deref().and_then(Path::to_str).unwrap_or(src);
+                Loaded::ZonosSmall(Box::new(crate::zonos::small::Small::load(src, &o)?))
+            }
             Kind::Speech if crate::zonos::is_zonos(Path::new(src)) => {
                 let mut o = crate::zonos::ZonosOptions {
                     cache_dir: self.cache_dir.clone(),
@@ -2243,6 +2285,8 @@ impl Registry {
             *lock(&e.tasks) = Some(Tasks::transcriber(src, t));
         } else if let Loaded::Speech(sp) = &loaded {
             *lock(&e.tasks) = Some(Tasks::speaker(sp.info().snac_encoder.then_some(true)));
+        } else if let Loaded::ZonosSmall(_) = &loaded {
+            *lock(&e.tasks) = Some(Tasks::zonos_small());
         } else if let Loaded::Zonos(z) = &loaded {
             *lock(&e.tasks) = Some(Tasks::speaker(
                 super::capabilities::zonos_encoder(&z.info().backbone).then_some(false),
@@ -2663,7 +2707,7 @@ pub(crate) fn detect_path(path: &Path, source: &str) -> (Kind, Option<ImageKind>
         return (Kind::ComputerUse, None);
     }
     let img = |k| (Kind::Image, Some(k));
-    if crate::zonos::is_zonos(path) || crate::fish::is_drama(path) {
+    if crate::zonos::small::is_small(path) || crate::zonos::is_zonos(path) || crate::fish::is_drama(path) {
         return (Kind::Speech, None);
     }
     if hunyuan_world::is_world(path) {
@@ -2770,7 +2814,10 @@ fn is_orpheus(dir: &Path) -> bool {
 fn is_orpheus_source(source: &str, cache_dir: Option<&Path>) -> bool {
     local_path(source, cache_dir).is_some_and(|p| {
         if crate::gguf::is_gguf(&p) {
-            detect_path(&p, source).0 == Kind::Speech && !crate::zonos::is_zonos(&p) && !crate::fish::is_drama(&p)
+            detect_path(&p, source).0 == Kind::Speech
+                && !crate::zonos::small::is_small(&p)
+                && !crate::zonos::is_zonos(&p)
+                && !crate::fish::is_drama(&p)
         } else {
             is_orpheus(&p)
         }
@@ -2812,6 +2859,11 @@ fn cached_ggufs(source: &str, cache_dir: Option<&Path>) -> Option<Vec<String>> {
 /// configuration, or for `org/name:QUANT` the GGUF file).
 fn local_path(source: &str, cache_dir: Option<&Path>) -> Option<PathBuf> {
     let p = Path::new(source);
+    if !p.exists() && crate::zonos::small::is_small(p) {
+        let repo = source.split_once("/gguf/").map_or(source, |(repo, _)| repo);
+        let dir = crate::model_cache::folder_of(repo, cache_dir)?;
+        return crate::zonos::small::cached(&dir, source);
+    }
     if p.exists() {
         // The transformer GGUF can live beside HunyuanWorld's adapter folders.
         return Some(
@@ -2876,6 +2928,22 @@ fn local_path(source: &str, cache_dir: Option<&Path>) -> Option<PathBuf> {
 /// The memory a model takes, from the size of its weight files (a repo id not fetched yet: 0),
 /// scaled down when it is quantized at load.
 fn estimate(spec: &ModelSpec, cache_dir: Option<&Path>) -> u64 {
+    // A Small bundle holds one backbone and three shared codecs. The directory
+    // may also contain a second quantization which this request will never load.
+    let source = Path::new(&spec.source);
+    if let Some(model) = crate::advisor::lookup(&spec.source).filter(|m| m.repo.starts_with(crate::zonos::small::REPO)) {
+        if let Some(backbone) = local_path(&spec.source, cache_dir) {
+            return small_bytes(&backbone);
+        }
+        return (crate::advisor::memory_of(model, None) * 1e9) as u64;
+    }
+    if source.exists()
+        && (source.is_dir() || source.with_file_name("refcomp.gguf").is_file())
+        && crate::zonos::small::is_small(source)
+        && let Ok((backbone, _)) = crate::zonos::small::Small::resolve(&spec.source, &Default::default())
+    {
+        return small_bytes(&backbone);
+    }
     // (A repo without a config file oxinfer probes, such as ZONOS3: its cache folder.)
     let found =
         local_path(&spec.source, cache_dir).or_else(|| crate::model_cache::folder_of(&spec.source, cache_dir).filter(|f| f.is_dir()));
@@ -2958,6 +3026,15 @@ fn estimate(spec: &ModelSpec, cache_dir: Option<&Path>) -> u64 {
         return (crate::advisor::memory_of(m, spec.option("quant")) * 1e9) as u64;
     }
     found.map_or(0, |path| weight_bytes(&path, spec.option("quant")))
+}
+
+fn small_bytes(backbone: &Path) -> u64 {
+    crate::zonos::small::bundle::COMPANIONS
+        .iter()
+        .fold(disk_bytes(backbone, 0), |total, file| {
+            let name = Path::new(file).file_name().expect("companion filename");
+            total.saturating_add(disk_bytes(&backbone.with_file_name(name), 0))
+        })
 }
 
 fn ora_glimmer(dir: &Path) -> bool {
@@ -3287,6 +3364,34 @@ mod tests {
             entry.unloaded();
             assert!(!entry.may_hold_device_weights());
         }
+    }
+
+    #[test]
+    fn zonos_small_requires_all_companions_and_counts_only_one_quant() -> Result<()> {
+        use crate::zonos::small::{
+            REPO,
+            bundle::{BACKBONES, COMPANIONS},
+        };
+        let dir = crate::testdir::TestDir::new("server-zonos-small");
+        let folder = dir.join(REPO.replace('/', "--"));
+        std::fs::create_dir_all(folder.join("gguf"))?;
+        let reg = Registry::new(&[], None, Some(dir.path().to_path_buf()), false);
+        let default = ModelSpec::new(REPO)?;
+        let q8 = ModelSpec::new(&format!("{REPO}:Q8_0"))?;
+        std::fs::write(folder.join(BACKBONES[1].1), b"eight")?;
+        assert!(!reg.downloaded(&default) && !reg.downloaded(&q8));
+        for f in COMPANIONS {
+            std::fs::write(folder.join(f), b"xyz")?;
+        }
+        assert!(!reg.downloaded(&default) && reg.downloaded(&q8));
+        assert_eq!(reg.size_on_disk(&q8), Some(5 + 9));
+        std::fs::write(folder.join(BACKBONES[0].1), b"four")?;
+        assert_eq!(reg.size_on_disk(&default), Some(4 + 9));
+        let file_id = format!("{REPO}/{}", BACKBONES[0].1);
+        assert_eq!(local_path(&file_id, Some(&dir)), Some(folder.join(BACKBONES[0].1)));
+        assert_eq!(reg.size_on_disk(&q8), Some(5 + 9));
+        assert_eq!(estimate(&ModelSpec::new(&folder.to_string_lossy())?, None), 4 + 9);
+        Ok(())
     }
 
     #[test]

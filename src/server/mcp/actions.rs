@@ -54,8 +54,9 @@ pub(super) fn tools(has_files: bool) -> Vec<Value> {
     };
     inference(
         "chat",
-        "Generate a chat reply. Supply prompt for one turn or OpenAI messages for history, attachments and tool results. Match user parts to capabilities: image_url for image-input, video_url for video-input, input_audio with base64 data and format for audio-input. Use response_format for structured output. For a spoken reply supply a user input_audio part and modalities of [\"text\",\"audio\"].",
+        "Generate a chat reply. Supply prompt for one turn or OpenAI messages for history, attachments and tool results. Match user parts to capabilities: image_url for image-input, video_url for video-input, input_audio with base64 data and format for audio-input. ZONOS3-Small takes text history, accepts up to one recording in the last user message and returns text. Use response_format for structured output on supported chat models. For a spoken reply supply a user input_audio part and modalities of [\"text\",\"audio\"].",
         json!({"prompt":text,"system":text,"messages":messages,"tools":functions,"tool_choice":{"type":["string","object"]},
+            "caption":{"type":"boolean","description":"ZONOS3-Small. Describe the current recording without a system prompt."},
             "modalities":{"type":"array","items":{"enum":["text","audio"]}},
             "audio":{"type":"object","properties":{"voice":text,"format":{"enum":["wav","pcm16"]},"voice_reference":{"type":"string","description":media("Haru only. Use an audio data URL.", "Haru only. Upload a clip and supply its file_id or use an audio data URL.")}}},
             "response_format":{"type":"object","examples":[{"type":"json_object"},{"type":"json_schema","json_schema":{"name":"answer","schema":{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]}}}]},
@@ -206,24 +207,30 @@ pub(super) fn tools(has_files: bool) -> Vec<Value> {
         image,
         &["image"],
     );
-    let audio = json!({"file":files,"language":text,"prompt":text,"response_format":{"enum":["json","text","verbose_json","srt","vtt"]},
+    let mut audio = json!({"file":files,"language":text,"prompt":text,"instructions":text,"temperature":number,"max_tokens":int,"seed":int,"response_format":{"enum":["json","text","verbose_json","srt","vtt"]},
         "timestamp_granularities":{"type":"array","items":{"enum":["word","segment"]}}});
     inference(
         "transcribe",
-        "Transcribe audio. An emotion-recognition model returns emotion probabilities instead of a transcript. For timestamps choose verbose_json. Send several files with json or verbose_json to batch.",
+        "Transcribe audio. An emotion-recognition model returns emotion probabilities instead of a transcript. For timestamps choose verbose_json. ZONOS3-Small auto-detects language, accepts instructions and takes up to 300 seconds per file without timestamps. Send several files with json or verbose_json to batch.",
         audio.clone(),
         &["file"],
     );
+    audio["target_language"] =
+        json!({"type":"string","description":"ZONOS3-Small only. Desired language, e.g. Japanese. Defaults to English."});
     inference(
         "translate",
-        "Translate speech into English with a compatible transcription model. Accepts one or more audio files.",
+        "Translate speech to English, or set target_language on ZONOS3-Small. Accepts one or more audio files.",
         audio,
         &["file"],
     );
     inference(
         "speech",
-        "Synthesize text or a list of utterances as WAV audio. Use oxinfer_voices for available voices. For voice-cloning, use voice_reference with an exact transcript for each clip unless the model reports voice_reference_text=false.",
-        json!({"input":{"type":["string","array"]},"voice":{"type":["string","array"]},"voice_reference":files,"voice_reference_text":{"type":["string","array"],"items":text},"seed":int,"temperature":number}),
+        "Synthesize text or a list of utterances as WAV audio. Use oxinfer_voices for available voices. For voice-cloning, use voice_reference with an exact transcript for each clip unless the model reports voice_reference_text=false. For ZONOS3-Small omit voice and describe the desired voice with instructions, supply up to 16 reference clips, or set generate=true with a sound caption as input.",
+        json!({"input":{"type":["string","array"]},"voice":{"type":["string","array"]},"voice_reference":files,"voice_reference_text":{"type":["string","array"],"items":text},
+            "seed":int,"temperature":number,"top_k":int,"top_p":number,"repetition_penalty":number,"max_tokens":int,
+            "instructions":text,"generate":{"type":"boolean","description":"Generate a sound from a caption with a text-to-audio model."},
+            "max_frames":{"type":"integer","minimum":1,"description":"ZONOS3-Small uses 15 frames per second."},
+            "pauses":flag,"reference_cfg":number,"instruction_cfg":number,"tag_cfg":number}),
         &["input"],
     );
     inference(

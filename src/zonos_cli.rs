@@ -297,6 +297,10 @@ pub fn small(args: &Args) -> Result<()> {
     o.seed = args.seed;
     o.max_tokens = args.max_tokens_set.unwrap_or(o.max_tokens);
     o.instructions = args.system.clone();
+    if args.caption_audio && args.system.is_some() {
+        bail!("--caption-audio takes a recording without --system");
+    }
+    o.caption = args.caption_audio;
     if let Some(first) = &args.transcribe {
         if args.timestamps
             || args.word_timestamps
@@ -330,11 +334,10 @@ pub fn small(args: &Args) -> Result<()> {
             _ => println!("{}", serde_json::Value::Array(records)),
         }
     } else {
-        let question = args
-            .prompt
-            .as_deref()
-            .filter(|q| !q.trim().is_empty())
-            .context("ZONOS3-Small needs --speak TEXT, --transcribe FILE, or -p QUESTION [--audio FILE]")?;
+        let question = args.prompt.as_deref().unwrap_or_default();
+        if question.trim().is_empty() && args.audios.is_empty() {
+            bail!("ZONOS3-Small needs --speak TEXT, --transcribe FILE, -p QUESTION or --audio FILE");
+        }
         let (pcm, rate) = match args.audios.as_slice() {
             [] => (Vec::new(), 44100),
             [p] => load_audio(p)?,
