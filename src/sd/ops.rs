@@ -166,19 +166,7 @@ impl Tensors {
         let dtype = info.dtype.as_str();
         par_chunks(&mut v, LOAD_CHUNK, &|i, out| {
             let b = &b[i * LOAD_CHUNK * size..][..out.len() * size];
-            match dtype {
-                "F16" => read_f16(b, out),
-                "BF16" => {
-                    for (o, c) in out.iter_mut().zip(b.as_chunks::<2>().0) {
-                        *o = f32::from_bits((u16::from_le_bytes(*c) as u32) << 16);
-                    }
-                }
-                _ => {
-                    for (o, c) in out.iter_mut().zip(b.as_chunks::<4>().0) {
-                        *o = f32::from_le_bytes(*c);
-                    }
-                }
-            }
+            read_weights(dtype, b, out);
         });
         for p in self.lora.as_deref().into_iter().chain(&self.request) {
             p.apply(name, info.shape.first().copied().unwrap_or(1), &mut v)?;
@@ -190,16 +178,17 @@ impl Tensors {
         self.lora.as_ref().is_some_and(|p| p.targets(name)) || self.request.as_ref().is_some_and(|p| p.targets(name))
     }
 
-    /// Unmodified weights can go straight from the mapping to their final pages.
-    /// Keep split weights and LoRA arithmetic on the full-precision path.
+    /// Write weights straight into their final layout. Keep only a tile of
+    /// f32 values for half conversion and LoRA arithmetic. Split layers still
+    /// need a full matrix to calculate their rounding residual.
     fn direct_bf16(&self, name: &str, cout: usize, cin: usize, k: usize) -> Result<Option<Lin<'static>>> {
-        if self.patched(name) || self.split(name) {
+        if self.split(name) {
             return Ok(None);
         }
         let key = self.real(name);
         let info = self.st.info(key).with_context(|| format!("missing tensor {name}"))?;
         let bytes_per_value = match info.dtype.as_str() {
-            "BF16" => 2,
+            "BF16" | "F16" => 2,
             "F32" => 4,
             _ => return Ok(None),
         };
@@ -208,7 +197,34 @@ impl Tensors {
         if shape.into_iter().try_fold(1usize, usize::checked_mul) != Some(bytes.len()) || bytes.is_empty() {
             bail!("{name}: invalid weight size for {cout}x{cin}x{k}x{k}");
         }
-        let pages = if bytes_per_value == 2 {
+        let pages = if self.patched(name) || info.dtype == "F16" {
+            let row = cin * k * k;
+            let mut updates = Vec::new();
+            for p in self.lora.as_deref().into_iter().chain(&self.request) {
+                updates.extend(p.updates(name, cout, row)?);
+            }
+            let mut out = PageVec::<u16>::zeroed(cout * row);
+            let rows = if updates.is_empty() {
+                (16384 / row).max(1)
+            } else {
+                super::lora::ROWS
+            };
+            let chunk = rows.min(cout) * row;
+            par_chunks(&mut out, chunk, &|i, dst| {
+                let mut tile = crate::kernels::scratch_local(dst.len());
+                let b = &bytes[i * chunk * bytes_per_value..][..dst.len() * bytes_per_value];
+                read_weights(&info.dtype, b, &mut tile);
+                for u in &updates {
+                    u.add_rows(i * rows, &mut tile);
+                }
+                write_rows(dst, &tile, cin, k * k, f32_to_bf16);
+                crate::kernels::recycle_local(tile);
+            });
+            for u in updates {
+                u.applied();
+            }
+            out
+        } else if bytes_per_value == 2 {
             direct_rows(bytes.as_chunks::<2>().0, cin, k, |bits| {
                 // Quiet signaling NaNs just like the f32 round-trip.
                 let b = u16::from_le_bytes(bits);
@@ -235,6 +251,22 @@ impl Tensors {
                 .map(|c| u16::from_le_bytes(*c))
                 .collect(),
         ))
+    }
+}
+
+fn read_weights(dtype: &str, b: &[u8], out: &mut [f32]) {
+    match dtype {
+        "F16" => read_f16(b, out),
+        "BF16" => {
+            for (o, c) in out.iter_mut().zip(b.as_chunks::<2>().0) {
+                *o = f32::from_bits((u16::from_le_bytes(*c) as u32) << 16);
+            }
+        }
+        _ => {
+            for (o, c) in out.iter_mut().zip(b.as_chunks::<4>().0) {
+                *o = f32::from_le_bytes(*c);
+            }
+        }
     }
 }
 
@@ -305,21 +337,26 @@ fn direct_rows<const N: usize>(src: &[[u8; N]], cin: usize, k: usize, read: impl
     let chunk = if taps == 1 { LOAD_CHUNK } else { (LOAD_CHUNK / row).max(1) * row };
     par_chunks(&mut out, chunk, &|i, dst| {
         let src = &src[i * chunk..][..dst.len()];
-        if taps == 1 {
-            for (d, &x) in dst.iter_mut().zip(src) {
-                *d = read(x);
-            }
-        } else {
-            for (d, s) in dst.chunks_exact_mut(row).zip(src.chunks_exact(row)) {
-                for (tap, channel) in d.chunks_exact_mut(cin).enumerate() {
-                    for (v, c) in channel.iter_mut().zip(s.chunks_exact(taps)) {
-                        *v = read(c[tap]);
-                    }
+        write_rows(dst, src, cin, taps, &read);
+    });
+    out
+}
+
+fn write_rows<T: Copy>(dst: &mut [u16], src: &[T], cin: usize, taps: usize, read: impl Fn(T) -> u16) {
+    let row = cin * taps;
+    if taps == 1 {
+        for (d, &x) in dst.iter_mut().zip(src) {
+            *d = read(x);
+        }
+    } else {
+        for (d, s) in dst.chunks_exact_mut(row).zip(src.chunks_exact(row)) {
+            for (tap, channel) in d.chunks_exact_mut(cin).enumerate() {
+                for (v, c) in channel.iter_mut().zip(s.chunks_exact(taps)) {
+                    *v = read(c[tap]);
                 }
             }
         }
-    });
-    out
+    }
 }
 
 /// `y += x`.
@@ -1946,7 +1983,7 @@ mod tests {
         // NaNs, subnormals and both signed zeros, plus both f32 rounding ties.
         for (rows, channels, k) in [(257, 1025, 1), (79, 383, 3), (11, 31, 5)] {
             let count = rows * channels * k * k;
-            for (dtype, size) in [("BF16", 2), ("F32", 4)] {
+            for (dtype, size) in [("BF16", 2), ("F16", 2), ("F32", 4)] {
                 let path = crate::testdir::path(&format!("sd-direct-{dtype}-{k}"));
                 let header =
                     serde_json::json!({"m.weight":{"dtype":dtype, "shape":[rows,channels,k,k],"data_offsets":[0,count*size]}}).to_string();
@@ -1971,6 +2008,40 @@ mod tests {
                 t.set_split_f32(true);
                 assert_eq!(t.direct_bf16("m.weight", rows, channels, k)?.is_none(), size == 4);
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tiled_merges_round_after_both_stacks_and_transpose() -> Result<()> {
+        use crate::sd::lora::{LoraSpec, Loras, Part};
+        for (rows, cin, k) in [(25, 1281, 1), (23, 161, 3), (3, 5, 5)] {
+            let path = crate::testdir::path("sd-tiled-kernel.safetensors");
+            let mut writer = crate::flux::tiny::Tensors::new(21);
+            writer.add("m.weight", &[rows, cin, k, k], 0.1, 0.);
+            writer.write(&path)?;
+            let mut t = Tensors::open(&path)?;
+            let adapter = |seed, rank, scale| -> Result<_> {
+                let file = crate::testdir::path("sd-tiled-patch.safetensors");
+                let mut writer = crate::flux::tiny::Tensors::new(seed);
+                writer.add("unet.m.lora_A.weight", &[rank, cin, k, k], 0.1, 0.);
+                writer.add("unet.m.lora_B.weight", &[rows, rank, 1, 1], 0.1, 0.);
+                writer.write(&file)?;
+                Ok(Arc::new(Loras::open(&[LoraSpec::new(file, scale)])?))
+            };
+            let fixed = adapter(3, 4, 0.7)?;
+            let selected = adapter(5, 7, -0.4)?;
+            t.set_lora(fixed.resolve(Part::Unet, &t)?);
+            t.request = selected.resolve(Part::Unet, &t)?;
+            let lin = t.direct_bf16("m.weight", rows, cin, k)?.unwrap();
+            fixed.report()?;
+            selected.report()?;
+            let expected = kernel_rows(&t.f32("m.weight")?, rows, cin, k);
+            let crate::model::Weight::Bf16(b, _) = lin.w else {
+                panic!("expected bf16")
+            };
+            assert_eq!(b.len(), expected.len());
+            assert!(b.iter().zip(expected).all(|(&v, e)| v == f32_to_bf16(e)));
         }
         Ok(())
     }

@@ -424,13 +424,29 @@ impl Patches {
 
     /// Adds every update of `name` to `w` (PyTorch layout, `[out, ...]`).
     pub fn apply(&self, name: &str, out: usize, w: &mut [f32]) -> Result<()> {
-        let Some(list) = self.by_weight.get(name) else {
+        if !self.targets(name) {
             return Ok(());
-        };
+        }
         if out == 0 || w.is_empty() || !w.len().is_multiple_of(out) {
             bail!("LoRA {name}: cannot split {} values into {out} nonempty rows", w.len());
         }
-        let rest = w.len() / out;
+        let cols = w.len() / out;
+        for update in self.updates(name, out, cols)? {
+            for_chunks(w, ROWS.min(out) * cols, w.len() >= 4096, |i, block| {
+                update.add_rows(i * ROWS, block);
+            });
+            update.applied();
+        }
+        Ok(())
+    }
+
+    /// Materialise the two low-rank factors, never the full update matrix. A
+    /// direct bf16 loader can then merge one tile at a time in full precision.
+    pub(super) fn updates(&self, name: &str, out: usize, rest: usize) -> Result<Vec<Update<'_>>> {
+        let Some(list) = self.by_weight.get(name) else {
+            return Ok(Vec::new());
+        };
+        let mut updates = Vec::with_capacity(list.len());
         for &i in list {
             let m = &self.loras.modules[i];
             let f = &self.loras.files[m.file];
@@ -450,38 +466,55 @@ impl Patches {
                 Some(a) => f.t.f32(a)?.first().copied(),
                 None => None,
             };
-            let s = m.strength(f.scale, rank, alpha);
-            add_update(w, rest, rank, &up, &down, s);
-            m.applied.store(true, Ordering::Relaxed);
+            updates.push(Update {
+                rank,
+                cols,
+                up,
+                down,
+                scale: m.strength(f.scale, rank, alpha),
+                applied: &m.applied,
+            });
         }
-        Ok(())
+        Ok(updates)
     }
 }
 
-/// Add `scale * (up @ down)` to `w` in row-major order. The attention kernel computes
-/// several rows at once and keeps the same multiply then add per rank, in order. Scaling
-/// only the completed sums preserves the rounding of the original f32 merge.
-fn add_update(w: &mut [f32], cols: usize, rank: usize, up: &[f32], down: &[f32], scale: f32) {
-    // Whole groups of 6 (AVX-512), 4 (NEON) or 2 (AVX2) rows. Tile wide LoCon kernels
-    // too, so every worker can reuse the same 60 KiB scratch buffer across layers.
-    const ROWS: usize = 12;
-    const COLS: usize = 1280;
-    let scratch = w.len().min(ROWS * COLS);
-    let block_size = ROWS.min(w.len() / cols) * cols;
-    for_chunks(w, block_size, w.len() >= 4096, |i, block| {
+// Whole groups of 6 (AVX-512), 4 (NEON) or 2 (AVX2) rows.
+pub(super) const ROWS: usize = 12;
+
+pub(super) struct Update<'a> {
+    rank: usize,
+    cols: usize,
+    up: Vec<f32>,
+    down: Vec<f32>,
+    scale: f32,
+    applied: &'a AtomicBool,
+}
+
+impl Update<'_> {
+    pub(super) fn applied(&self) {
+        self.applied.store(true, Ordering::Relaxed);
+    }
+
+    /// Add `scale * (up @ down)` in row-major order. The attention kernel
+    /// preserves the multiply then add per rank, and scales only completed sums.
+    pub(super) fn add_rows(&self, first: usize, block: &mut [f32]) {
+        const COLS: usize = 1280;
+        let cols = self.cols;
         let n = block.len() / cols;
-        let u = &up[i * ROWS * rank..][..n * rank];
-        let mut buf = scratch_local(scratch);
+        debug_assert!(n <= ROWS && block.len().is_multiple_of(cols));
+        let u = &self.up[first * self.rank..][..n * self.rank];
+        let mut buf = scratch_local(n * cols.min(COLS));
         for start in (0..cols).step_by(COLS) {
             let width = COLS.min(cols - start);
             let delta = &mut buf[..n * width];
-            weighted_values(u, &down[start..], cols, width, delta);
+            weighted_values(u, &self.down[start..], cols, width, delta);
             for (row, d) in block.chunks_exact_mut(cols).zip(delta.chunks_exact(width)) {
-                axpy(&mut row[start..][..width], scale, d);
+                axpy(&mut row[start..][..width], self.scale, d);
             }
         }
         recycle_local(buf);
-    });
+    }
 }
 
 #[cfg(test)]
@@ -540,7 +573,18 @@ mod tests {
             let mut expected = got.clone();
             // A stack with unequal strengths also checks that recycled scratch is overwritten.
             for scale in [-0.7, 0.0, 1.25] {
-                add_update(&mut got, cols, rank, &up, &down, scale);
+                let flag = AtomicBool::new(false);
+                let u = Update {
+                    rank,
+                    cols,
+                    up: up.clone(),
+                    down: down.clone(),
+                    scale,
+                    applied: &flag,
+                };
+                for (i, block) in got.chunks_mut(ROWS * cols).enumerate() {
+                    u.add_rows(i * ROWS, block);
+                }
                 for (i, v) in expected.iter_mut().enumerate() {
                     let mut delta = 0.0;
                     for r in 0..rank {
