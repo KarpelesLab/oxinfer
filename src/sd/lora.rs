@@ -17,7 +17,7 @@
 //! `[out, rank] @ [rank, in * kh * kw]`.
 
 use super::ops::Tensors;
-use crate::kernels::for_chunks;
+use crate::kernels::{axpy, for_chunks, recycle_local, scratch_local, weighted_values};
 use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -395,27 +395,65 @@ impl Patches {
                 None => m.meta_alpha.unwrap_or(rank as f32),
             };
             let s = f.scale * alpha / rank as f32;
-            // Row o of the update is sum_r up[o][r] * down[r]; summed apart, then scaled and added.
-            for_chunks(w, rest, true, |o, row| {
-                let mut d = vec![0f32; rest];
-                for (r, &u) in up[o * rank..(o + 1) * rank].iter().enumerate() {
-                    for (dv, &x) in d.iter_mut().zip(&down[r * rest..(r + 1) * rest]) {
-                        *dv += u * x;
-                    }
-                }
-                for (wv, dv) in row.iter_mut().zip(d) {
-                    *wv += s * dv;
-                }
-            });
+            add_update(w, rest, rank, &up, &down, s);
             m.applied.store(true, Ordering::Relaxed);
         }
         Ok(())
     }
 }
 
+/// Add `scale * (up @ down)` to `w` in row-major order. The attention kernel computes
+/// several rows at once and keeps the same multiply then add per rank, in order. Scaling
+/// only the completed sums preserves the rounding of the original f32 merge.
+fn add_update(w: &mut [f32], cols: usize, rank: usize, up: &[f32], down: &[f32], scale: f32) {
+    // Whole groups of 6 (AVX-512), 4 (NEON) or 2 (AVX2) rows. Tile wide LoCon kernels
+    // too, so every worker can reuse the same 60 KiB scratch buffer across layers.
+    const ROWS: usize = 12;
+    const COLS: usize = 1280;
+    let scratch = w.len().min(ROWS * COLS);
+    for_chunks(w, ROWS * cols, w.len() >= 4096, |i, block| {
+        let n = block.len() / cols;
+        let u = &up[i * ROWS * rank..][..n * rank];
+        let mut buf = scratch_local(scratch);
+        for start in (0..cols).step_by(COLS) {
+            let width = COLS.min(cols - start);
+            let delta = &mut buf[..n * width];
+            weighted_values(u, &down[start..], cols, width, delta);
+            for (row, d) in block.chunks_exact_mut(cols).zip(delta.chunks_exact(width)) {
+                axpy(&mut row[start..][..width], scale, d);
+            }
+        }
+        recycle_local(buf);
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tiled_updates_keep_the_scalar_merge_bits() {
+        // Partial row groups, a projection, and a flattened 3x3 kernel crossing a column tile.
+        for (rows, cols, rank) in [(3, 7, 1), (13, 320, 4), (24, 1280, 16), (25, 9 * 161, 7)] {
+            let values = |n| (0..n).map(|i| (i * 137 % 251) as f32 / 121.0 - 1.0).collect::<Vec<_>>();
+            let up = values(rows * rank);
+            let down = values(rank * cols);
+            let mut got = values(rows * cols);
+            let mut expected = got.clone();
+            // A stack with unequal strengths also checks that recycled scratch is overwritten.
+            for scale in [-0.7, 0.0, 1.25] {
+                add_update(&mut got, cols, rank, &up, &down, scale);
+                for (i, v) in expected.iter_mut().enumerate() {
+                    let mut delta = 0.0;
+                    for r in 0..rank {
+                        delta += up[i / cols * rank + r] * down[r * cols + i % cols];
+                    }
+                    *v += scale * delta;
+                    assert_eq!(got[i].to_bits(), v.to_bits(), "{rows}x{cols} rank {rank} at {i}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn spec_and_targets() {
