@@ -1237,8 +1237,7 @@ impl<'a> Experts<'a> {
                     .map(|g| if let GateUp::Split(g, u) = g { (g, u) } else { unreachable!() })
                     .unzip();
                 let mut u = Scratch::new(rows * mi);
-                linear_grouped(&gs, &segs, mi, h, &xs, &mut a);
-                linear_grouped(&us, &segs, mi, h, &xs, &mut u);
+                crate::model::linear_grouped_pair([&gs, &us], &segs, mi, h, &xs, [&mut a, &mut u]);
                 grouped_lora(&gs, &segs, mi, h, &xs, &mut a);
                 grouped_lora(&us, &segs, mi, h, &xs, &mut u);
                 act.apply(&mut a, &mut u);

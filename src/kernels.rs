@@ -643,20 +643,50 @@ pub fn matmul_grouped(ws: &[&[u16]], segs: &[(usize, usize)], n_out: usize, n_in
 
 /// [`matmul_grouped`] with quantized weights.
 pub fn matmul_quant_grouped<M: QMat>(ms: &[&M], segs: &[(usize, usize)], x: &[f32], y: &mut [f32]) {
-    assert_eq!(ms.len(), segs.len());
+    grouped_projections([ms], segs, x, [y])
+}
+
+/// One projection, or an expert's gate and up projections sharing the
+/// same input. Pack the activations only once and let one pool region
+/// distribute both projections over the same disjoint row blocks.
+pub(crate) fn grouped_projections<M: QMat, const N: usize>(
+    weights: [&[&M]; N],
+    segs: &[(usize, usize)],
+    x: &[f32],
+    mut ys: [&mut [f32]; N],
+) {
+    let ms = weights[0];
     let first = ms.first().expect("grouped matmul requires at least one matrix");
     let (n_out, n_in) = (first.n_out(), first.n_in());
-    check_groups(segs, n_out, n_in, x, y);
+    check_groups(segs, n_out, n_in, x, ys[0]);
+    for (bank, y) in weights.iter().zip(&ys) {
+        assert_eq!(bank.len(), segs.len());
+        assert_eq!(y.len(), ys[0].len(), "grouped output shape mismatch");
+        assert!(
+            bank.iter().all(|m| m.n_in() == n_in && m.n_out() == n_out),
+            "mismatched grouped matrix dimensions"
+        );
+    }
+    // On SME the assignment of mixed kernels to blocks affects rounding.
+    // Also retain independent choices for banks with unlike int8 support.
+    if N > 1 {
+        let has_i8 = |bank: &[&M]| bank.iter().all(|m| m.i8_layout().is_some());
+        if prefill_kernel() == PrefillGemm::Sme || (i8_planes().is_some() && weights.iter().any(|w| has_i8(w) != has_i8(ms))) {
+            for (bank, y) in weights.into_iter().zip(ys) {
+                matmul_quant_grouped(bank, segs, x, y);
+            }
+            return;
+        }
+    }
+    let _timer = prof::start(Cat::Matmul);
+    for bank in weights {
+        prof::add_bytes(bank.iter().zip(segs).filter(|(_, s)| s.1 > 0).map(|(m, _)| m.bytes()).sum());
+    }
     #[cfg(target_arch = "aarch64")]
     let rows = x.len() / n_in;
-    assert!(
-        ms.iter().all(|m| m.n_in() == n_in && m.n_out() == n_out),
-        "mismatched grouped matrix dimensions"
-    );
-    let _timer = prof::start(Cat::Matmul);
-    prof::add_bytes(ms.iter().zip(segs).filter(|(_, s)| s.1 > 0).map(|(m, _)| m.bytes()).sum());
     #[cfg(target_arch = "aarch64")]
-    if prefill_kernel() == PrefillGemm::Sme && sme::fits(n_in) {
+    if N == 1 && prefill_kernel() == PrefillGemm::Sme && sme::fits(n_in) {
+        let y = &mut *ys[0];
         // `Hybrid` / `Fast`: the int8 GEMM on the NEON units takes a share of the blocks (all
         // of them with `grouped_sme_share` 0), as in `matmul_quant_multi`.
         let selected = prefill_effective();
@@ -745,6 +775,9 @@ pub fn matmul_quant_grouped<M: QMat>(ms: &[&M], segs: &[(usize, usize)], x: &[f3
         }
         return;
     }
+    // SAFETY: check_groups verified disjoint segments and all shapes
+    // match. Each job owns one projection and one block of that output.
+    let outputs = ys.each_mut().map(|y| SendPtr(y.as_mut_ptr()));
     // x86-64 with AVX-512 VNNI or AVX-VNNI, the int8 GEMMs: each segment's tokens in int8 groups of 16 of their own
     // (segments start on any row), jobs of the int8 GEMM's rows and tokens within a
     // segment; a segment's trailing zero rows (its padding) are skipped and get zeros.
@@ -760,29 +793,33 @@ pub fn matmul_quant_grouped<M: QMat>(ms: &[&M], segs: &[(usize, usize)], x: &[f3
                 (s, e - s)
             })
             .collect();
-        let sums = i8gemm::Sums::for_layouts(ms.iter().filter_map(|m| m.i8_layout()));
+        let sums = i8gemm::Sums::for_layouts(weights.iter().flat_map(|w| w.iter()).filter_map(|m| m.i8_layout()));
         let (xa, base) = i8gemm::I8Act::segments(x, n_in, &live, np, sums);
         let (jr, jt, _, _) = i8gemm::tuning();
-        let starts = line_aligned_rows(y.as_ptr(), n_out, jr);
-        let mut jobs: Vec<(u32, u32, u32, u32)> = Vec::new();
+        // Each allocation may start at a different cache line offset.
+        let starts = outputs.map(|y| line_aligned_rows(y.get(), n_out, jr));
+        let mut jobs = Vec::new();
         for (j, &(_, len)) in live.iter().enumerate() {
             for c in (0..len).step_by(jt) {
-                for r in starts.windows(2) {
-                    jobs.push((j as u32, r[0] as u32, r[1] as u32, c as u32));
+                for (p, bounds) in starts.iter().enumerate() {
+                    for r in bounds.windows(2) {
+                        jobs.push((p, j as u32, r[0] as u32, r[1] as u32, c as u32));
+                    }
                 }
             }
         }
-        let yp = SendPtr(y.as_mut_ptr());
         pool::run(jobs.len(), &|b| {
-            let (j, r0, r1, c) = jobs[b];
+            let (p, j, r0, r1, c) = jobs[b];
             let (j, r0, r1, c) = (j as usize, r0 as usize, r1 as usize, c as usize);
             let (s, len) = live[j];
             let c1 = (c + jt).min(len);
             // SAFETY: `i8_planes` checked the CPU; each job owns rows r0..r1 of its tokens.
-            unsafe { i8gemm::gemm_rows_at(ms[j], &xa, base[j] + c, base[j] + c1, r0, r1, yp.get(), s + c) }
+            unsafe { i8gemm::gemm_rows_at(weights[p][j], &xa, base[j] + c, base[j] + c1, r0, r1, outputs[p].get(), s + c) }
         });
         for (&(s, len), &(_, n)) in segs.iter().zip(&live) {
-            y[(s + n) * n_out..(s + len) * n_out].fill(0.0);
+            for y in &mut ys {
+                y[(s + n) * n_out..(s + len) * n_out].fill(0.0);
+            }
         }
         return;
     }
@@ -803,28 +840,28 @@ pub fn matmul_quant_grouped<M: QMat>(ms: &[&M], segs: &[(usize, usize)], x: &[f3
     #[cfg(target_arch = "aarch64")]
     if let Some(np) = planes {
         let xa = i8gemm::I8Act::grouped(x, rows, n_in, np, segs);
-        let yp = SendPtr(y.as_mut_ptr());
-        pool::run(blocks.len(), &|b| {
-            let (j, r0, r1, c0, c1) = blocks[b];
-            let m = ms[j as usize];
-            unsafe { i8gemm::gemm_rows(m, &xa, c0 as usize, c1 as usize, r0 as usize, r1 as usize, yp.get()) }
+        pool::run(blocks.len() * N, &|b| {
+            let p = b % N;
+            let (j, r0, r1, c0, c1) = blocks[b / N];
+            let m = weights[p][j as usize];
+            unsafe { i8gemm::gemm_rows(m, &xa, c0 as usize, c1 as usize, r0 as usize, r1 as usize, outputs[p].get()) }
         });
         return;
     }
     let (xt, base) = pack_xt_grouped(x, segs, n_in);
-    let yp = SendPtr(y.as_mut_ptr());
-    pool::run(blocks.len(), &|b| {
-        let (j, r0, r1, c0, c1) = blocks[b];
+    pool::run(blocks.len() * N, &|b| {
+        let p = b % N;
+        let (j, r0, r1, c0, c1) = blocks[b / N];
         let (c0, c1) = (c0 as usize, c1 as usize);
         unsafe {
             matmul_quant_block_prefill(
-                ms[j as usize],
+                weights[p][j as usize],
                 &x[c0 * n_in..c1 * n_in],
                 &xt[(base[j as usize] + c0 - segs[j as usize].0) * n_in..],
                 c1 - c0,
                 r0 as usize,
                 r1 as usize,
-                yp.get().add(c0 * n_out),
+                outputs[p].get().add(c0 * n_out),
             )
         }
     });
@@ -5562,6 +5599,55 @@ mod tests {
             .run(|| {
                 compare(&|s, x, y| matmul_quant_grouped(&ms, s, x, y));
             });
+        }
+    }
+
+    /// Gate and up projections may have different layouts. Cover both
+    /// offset sums, zero tails, noncontiguous segments and untouched gaps.
+    #[test]
+    fn grouped_projections_match_separate_calls() {
+        use crate::ggml::{GgmlType, GgufMatrix, random_blocks};
+        crate::pool::init(4);
+        let (n_out, n_in, rows) = (39, 512, 95);
+        let segs = [(8, 17), (0, 3), (25, 0), (3, 4), (26, 67)];
+        let mut seed = 335u64;
+        let mut x = (0..rows * n_in).map(|_| lcg(&mut seed)).collect::<Vec<_>>();
+        x[24 * n_in..25 * n_in].fill(0.);
+        x[91 * n_in..93 * n_in].fill(0.);
+        let mut bank = |kind: GgmlType| {
+            (0..segs.len())
+                .map(|_| {
+                    let bytes = random_blocks(kind, n_out * n_in / kind.block_size(), &mut seed);
+                    GgufMatrix::from_bytes(kind, &bytes, n_out, n_in).unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        let gates = bank(GgmlType::Q4_K);
+        let gs = gates.iter().collect::<Vec<_>>();
+        for kind in [GgmlType::Q8_0, GgmlType::Q2_K, GgmlType::Q6_K] {
+            let ups = bank(kind);
+            let us = ups.iter().collect::<Vec<_>>();
+            for mode in [
+                PrefillGemm::F32,
+                PrefillGemm::Int8,
+                PrefillGemm::Int8x2,
+                PrefillGemm::Int8x3,
+                PrefillGemm::Fast,
+            ] {
+                ThreadSettings {
+                    prefill_gemm: gemm_code(mode),
+                    ..ThreadSettings::current()
+                }
+                .run(|| {
+                    let [mut gate, mut up, mut a, mut b] = std::array::from_fn(|_| vec![-123.5; rows * n_out]);
+                    matmul_quant_grouped(&gs, &segs, &x, &mut gate);
+                    matmul_quant_grouped(&us, &segs, &x, &mut up);
+                    grouped_projections([&gs, &us], &segs, &x, [&mut a, &mut b]);
+                    for (i, (want, got)) in gate.iter().chain(&up).zip(a.iter().chain(&b)).enumerate() {
+                        assert_eq!(want.to_bits(), got.to_bits(), "{kind} {mode:?} output {i}");
+                    }
+                });
+            }
         }
     }
 

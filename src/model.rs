@@ -1856,6 +1856,39 @@ pub(crate) fn linear_grouped(ls: &[&Lin], segs: &[(usize, usize)], n_out: usize,
     }
 }
 
+/// Gate and up projections of routed experts which share gathered input
+/// rows. Different weight types still use their individual kernels.
+pub(crate) fn linear_grouped_pair(ls: [&[&Lin]; 2], segs: &[(usize, usize)], n_out: usize, n_in: usize, x: &[f32], ys: [&mut [f32]; 2]) {
+    assert!(
+        ls.iter().flat_map(|a| a.iter()).all(|l| l.fold.is_none()),
+        "Hadamard-folded weights in a grouped matmul"
+    );
+    macro_rules! pair {
+        ($kind:ident) => {{
+            let banks = ls.map(|layers| {
+                layers
+                    .iter()
+                    .map(|l| match &l.w {
+                        Weight::$kind(m) => m,
+                        _ => panic!("mixed precision in grouped matmul"),
+                    })
+                    .collect::<Vec<_>>()
+            });
+            grouped_projections([&banks[0], &banks[1]], segs, x, ys);
+        }};
+    }
+    match (&ls[0][0].w, &ls[1][0].w) {
+        (Weight::Q8(_), Weight::Q8(_)) => pair!(Q8),
+        (Weight::Q4(_), Weight::Q4(_)) => pair!(Q4),
+        (Weight::Gguf(_), Weight::Gguf(_)) => pair!(Gguf),
+        _ => {
+            for (bank, y) in ls.into_iter().zip(ys) {
+                linear_grouped(bank, segs, n_out, n_in, x, y);
+            }
+        }
+    }
+}
+
 /// Whether [`linear_multi`] runs an `n_out x n_in` matmul of `t` rows of `l` on the CPU decode
 /// kernels (so [`linear_batch_q`] can take it): not with an accelerator that wants the op, float
 /// storage, or more than [`decode_max_tokens`] rows (the f32 GEMM). This is about the base
