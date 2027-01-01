@@ -1,0 +1,44 @@
+#version 450
+// Runtime LoRA for one-token decoding. Keep the two factors in f32 and
+// read per-adapter gains from the same submission as the token embedding.
+layout(local_size_x=256) in;
+layout(set=0, binding=0) buffer Arena { float a[]; };
+layout(set=0, binding=1) readonly buffer Weights { float w[]; };
+layout(push_constant) uniform Push {
+    uint up, x, y, weight, n, rank, chunks, ids, strengths, gate;
+} p;
+shared float tmp[256];
+
+void main() {
+    uint i = gl_LocalInvocationIndex;
+    if (p.up == 0) {
+        // One workgroup per (chunk, rank component). LORA_CHUNK is
+        // 1024, including the possibly short last chunk.
+        uint c = gl_WorkGroupID.x, k = gl_WorkGroupID.y;
+        float v = 0.0;
+        for (uint j = 1024*c+i; j < min(1024*(c+1),p.n); j += 256)
+            v = fma(a[p.x+j], w[p.weight+k*p.n+j], v);
+        tmp[i] = v;
+        for (uint s=128; s>0; s>>=1) {
+            barrier();
+            if (i<s) tmp[i] += tmp[i+s];
+        }
+        if (i==0) a[p.y+c*p.rank+k] = tmp[0];
+    } else {
+        // B is stored transposed. Sum the chunks once for each tile of
+        // 256 outputs, with the right gain for each adapter in a stack.
+        if (i<p.rank) {
+            float v=0.0;
+            for (uint c=0; c<p.chunks; ++c) v += a[p.x+c*p.rank+i];
+            tmp[i] = v * a[p.strengths+uint(a[p.ids+i])];
+        }
+        barrier();
+        uint j = gl_GlobalInvocationID.x;
+        if (j>=p.n) return;
+        float delta=0.0;
+        for (uint k=0; k<p.rank; ++k)
+            delta=fma(tmp[k], w[p.weight+k*p.n+j], delta);
+        if (p.gate!=0xffffffffu) delta/=1.0+exp(-a[p.gate]);
+        a[p.y+j] += delta;
+    }
+}

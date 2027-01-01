@@ -13,3 +13,4 @@ done
 glslc -O --target-env=vulkan1.0 -fshader-stage=compute src/vulkan/decode.comp -o src/vulkan/decode.spv
 glslc -O --target-env=vulkan1.0 -fshader-stage=compute -DKV_HALF src/vulkan/decode.comp -o src/vulkan/decode_half.spv
 glslc -O --target-env=vulkan1.0 -fshader-stage=compute src/vulkan/gdn.comp -o src/vulkan/gdn.spv
+glslc -O --target-env=vulkan1.0 -fshader-stage=compute src/vulkan/lora.comp -o src/vulkan/lora.spv

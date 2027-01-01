@@ -61,11 +61,13 @@ macro_rules! shaders {
     ($($fmt:literal),+) => {
         &[$(include_bytes!(concat!("vulkan/gemm_", $fmt, ".spv")) as &[u8],
             include_bytes!(concat!("vulkan/gemv_", $fmt, ".spv")) as &[u8]),+,include_bytes!("vulkan/decode.spv") as &[u8],
-            include_bytes!("vulkan/decode_half.spv") as &[u8], include_bytes!("vulkan/gdn.spv") as &[u8]]
+            include_bytes!("vulkan/decode_half.spv") as &[u8], include_bytes!("vulkan/gdn.spv") as &[u8],
+            include_bytes!("vulkan/lora.spv") as &[u8]]
     };
 }
-const STEP_PIPELINE: usize = SPIRV.len() - 3;
+const STEP_PIPELINE: usize = SPIRV.len() - 4;
 const GDN_PIPELINE: usize = STEP_PIPELINE + 2;
+const LORA_PIPELINE: usize = STEP_PIPELINE + 3;
 const SPIRV: &[&[u8]] = shaders!("bf16", "q8", "q4", "q4a", "gguf", "f16");
 
 // Dispatchable handles are pointers; the others are 64-bit on every platform.
@@ -746,23 +748,25 @@ fn choose_steps(kind: u32, name: &str, mode: Option<&str>, limit: Option<usize>)
 }
 
 /// A driver that declines a decode shader can still run the matrix kernels.
-/// The final shader is used only by models with Gated DeltaNet layers.
-fn init_pipelines(steps: bool, mut create: impl FnMut(usize) -> Result<()>, warn: impl FnOnce(String)) -> Result<bool> {
+/// Gated DeltaNet and LoRA are independent optional shaders.
+fn init_pipelines(steps: bool, mut create: impl FnMut(usize) -> Result<()>, mut warn: impl FnMut(String)) -> Result<bool> {
     for i in 0..STEP_PIPELINE {
         create(i)?;
     }
     if steps {
         for i in STEP_PIPELINE..SPIRV.len() {
             if let Err(e) = create(i) {
-                let feature = if i == GDN_PIPELINE {
-                    "Gated DeltaNet steps"
-                } else {
-                    "whole decode steps"
+                let feature = match i {
+                    GDN_PIPELINE => "Gated DeltaNet steps",
+                    LORA_PIPELINE => "LoRA steps",
+                    _ => "whole decode steps",
                 };
                 warn(format!(
                     "Vulkan {feature} unavailable ({e}), using individual matrix kernels where needed"
                 ));
-                return Ok(i == GDN_PIPELINE);
+                if i < GDN_PIPELINE {
+                    return Ok(false);
+                }
             }
         }
     }
@@ -1720,7 +1724,7 @@ mod tests {
             if failure < STEP_PIPELINE {
                 assert!(steps.is_err());
             } else {
-                assert_eq!(steps.unwrap(), failure == GDN_PIPELINE);
+                assert_eq!(steps.unwrap(), failure >= GDN_PIPELINE);
             }
         }
         for enabled in [false, true] {

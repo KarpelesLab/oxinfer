@@ -3,6 +3,7 @@
 //! the arena as well as the command buffer. Each session has its own KV and recurrent state.
 //! A failed submission leaves the authoritative host state untouched.
 
+mod lora;
 use super::*;
 use crate::gpu::decode::{DecodePlan, Ew, Graph, LinMode, Op, Slot, Step, View};
 
@@ -158,6 +159,7 @@ impl Session {
 }
 
 enum Command {
+    Lora { p: lora::Lora, buffer: usize },
     Recurrent { p: Gdn, gx: u32, gy: u32 },
     Gemv { weight: Arc<VkWeight>, x: u32, y: u32 },
     Compute { p: Params, layer: Option<usize>, groups: u32 },
@@ -167,6 +169,9 @@ pub(super) struct Plan<'a> {
     be: &'a VulkanBackend,
     owner: Arc<()>,
     arena: Allocation,
+    factors: Vec<Allocation>,
+    strengths: Vec<crate::lora::Strength>,
+    strength_at: u32,
     layers: Vec<Layer>,
     states: Vec<Block>,
     ops: Vec<Command>,
@@ -190,6 +195,9 @@ struct Builder<'a> {
     views: Vec<(usize, usize)>,
     data: Vec<f32>,
     temp: [u32; 2],
+    factors: lora::Factors,
+    strengths: u32,
+    n_strengths: usize,
     layers: Vec<Layer>,
     states: Vec<Block>,
     ops: Vec<Command>,
@@ -331,6 +339,7 @@ impl Builder<'_> {
 
     fn op(&mut self, op: &Op, ropes: &[(u32, usize)]) -> Option<()> {
         match *op {
+            Op::LoraDown { .. } | Op::LoraUp { .. } => self.lora(op),
             Op::GdnConv {
                 x,
                 out,
@@ -589,7 +598,6 @@ impl<'a> Plan<'a> {
             || g.params.is_some()
             || g.capture.is_some()
             || !g.states.is_empty() && be.pipelines[GDN_PIPELINE] == 0
-            || !g.strengths.is_empty()
             || g.head_from == 0
             || g.head_from > g.ops.len()
             || be.pipelines[STEP_PIPELINE..GDN_PIPELINE].contains(&0)
@@ -601,6 +609,9 @@ impl<'a> Plan<'a> {
             views: Vec::new(),
             data: Vec::new(),
             temp: [0; 2],
+            factors: Default::default(),
+            strengths: 0,
+            n_strengths: g.strengths.len(),
             layers: Vec::new(),
             states: Vec::new(),
             ops: Vec::new(),
@@ -659,6 +670,7 @@ impl<'a> Plan<'a> {
             ropes.push((b.add(half.checked_mul(2)?, None)?, half));
         }
         let rope_len = b.data.len() - rope as usize;
+        b.strengths = b.add(g.strengths.len(), None)?;
         let mut head_from = 0;
         for (i, op) in g.ops.iter().enumerate() {
             if i >= g.head_from && matches!(op, Op::QkRope { .. } | Op::Attend { .. } | Op::GdnConv { .. } | Op::GdnRule(_)) {
@@ -672,6 +684,7 @@ impl<'a> Plan<'a> {
         if b.layers.iter().any(|l| !l.written || l.heads == 0) || b.states.iter().any(|s| !s.assigned) {
             return None;
         }
+        b.factors.flush(be)?;
         let arena = Allocation::new(be, b.data.len())?;
         if !be.fill(&mut be.st.lock().unwrap(), &arena.buf, &[(0, bytes(&b.data))]) {
             return None;
@@ -688,6 +701,9 @@ impl<'a> Plan<'a> {
             be,
             owner: Arc::new(()),
             arena,
+            factors: b.factors.buffers,
+            strengths: g.strengths.clone(),
+            strength_at: b.strengths,
             layers: b.layers,
             states: b.states,
             state_len,
@@ -776,6 +792,11 @@ impl<'a> Plan<'a> {
                         infos.push(all(a));
                     }
                 }
+                Command::Lora { buffer, .. } => {
+                    infos.push(all(a));
+                    infos.push(all(&self.factors[*buffer].buf));
+                    infos.push(all(a));
+                }
                 Command::Recurrent { .. } => {
                     infos.push(all(a));
                     infos.push(all(&session.history.as_ref().unwrap().buf));
@@ -825,6 +846,13 @@ impl<'a> Plan<'a> {
                         };
                         launch((&raw const push).cast(), size_of::<Push>(), (c.rows / MV_ROWS) as u32, 1);
                     }
+                }
+                Command::Lora { p, .. } => {
+                    unsafe {
+                        vk.vkCmdBindPipeline(st.cmd, BIND_POINT_COMPUTE, be.pipelines[LORA_PIPELINE]);
+                    }
+                    let (gx, gy) = p.groups();
+                    launch((p as *const lora::Lora).cast(), size_of::<lora::Lora>(), gx, gy);
                 }
                 Command::Recurrent { p, gx, gy } => {
                     unsafe {
@@ -892,7 +920,8 @@ fn copy(vk: &Vk, cmd: Ptr, from: H, to: H, src: usize, dst: usize, n: usize) {
 
 impl DecodePlan for Plan<'_> {
     fn device_bytes(&self) -> Option<(usize, usize)> {
-        Some((self.arena.buf.size as usize, 0))
+        let factor_bytes: usize = self.factors.iter().map(|w| w.buf.size as usize).sum();
+        Some((self.arena.buf.size as usize + factor_bytes, 0))
     }
 
     fn step(&self, slot: &mut Slot, s: Step) -> bool {
@@ -929,7 +958,7 @@ impl DecodePlan for Plan<'_> {
         let Some(session) = self.session(slot, s.pos + 1, half) else {
             return false;
         };
-        let mut nx = self.n_input + s.x2.len() + self.rope_len;
+        let mut nx = self.n_input + s.x2.len() + self.rope_len + self.strengths.len();
         let mut ny = self.n_hidden + s.logits.as_ref().map_or(0, |v| v.len());
         // The session can skip the upload only after a contiguous step
         // and an explicit guarantee that no host access changed the state.
@@ -994,6 +1023,10 @@ impl DecodePlan for Plan<'_> {
             send(arena, at as usize, bytes(s.x2));
         }
         send(arena, self.rope as usize, bytes(s.rope_cs));
+        if !self.strengths.is_empty() {
+            let gains = self.strengths.iter().map(|s| s.get()).collect::<Vec<_>>();
+            send(arena, self.strength_at as usize, bytes(&gains));
+        }
         for ((cache, l), dev) in s.kv.iter().zip(&self.layers).zip(&session.layers) {
             let from = first(l, cache.kept);
             if from == s.pos {
