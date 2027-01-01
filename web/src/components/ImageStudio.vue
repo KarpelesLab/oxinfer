@@ -91,6 +91,9 @@ const caption = ref('');
 // Editing: the input image and mask ({ width, height, rgb, url }), what the model does with them.
 const inputImg = ref(null);
 const maskImg = ref(null);
+// An image and its mask may decode concurrently, in either order.
+const pending = reactive({ image: null, mask: null });
+const reading = computed(() => !!(pending.image || pending.mask));
 const references = ref([]);
 const control = ref(null);
 const controlScale = ref('');
@@ -159,7 +162,10 @@ const needsPrompt = computed(() => !layered.value && !features.value.upscale && 
 if (props.native) {
   watch(features, (f) => {
     if (!f.edit) clearInput();
-    else if (!f.mask) maskImg.value = null;
+    else if (!f.mask) {
+      pending.mask = null;
+      maskImg.value = null;
+    }
   });
   onBeforeUnmount(() => session.value?.stop());
   watch(world, (mode, prev) => {
@@ -177,6 +183,7 @@ if (props.native) {
     nativeModel,
     (m) => {
       session.value?.stop();
+      pending.image = pending.mask = null;
       count.value = 1;
       control.value = controlMask.value = null;
       controlStart.value = controlEnd.value = controlScale.value = '';
@@ -339,20 +346,27 @@ async function pick(e, isMask) {
 }
 
 async function selectImage(f, isMask) {
+  const key = isMask ? 'mask' : 'image';
+  const ticket = Symbol();
+  pending[key] = ticket;
+  const active = session.value;
+  const current = () => session.value === active && pending[key] === ticket;
   try {
     const target = isMask ? maskImg : inputImg;
-    const active = session.value;
     const img = await decodeImage(f);
-    if (session.value === active) {
+    if (current()) {
       target.value = img;
       error.value = '';
     }
   } catch (err) {
-    error.value = `That file could not be read as an image (${err.message || err}).`;
+    if (current()) error.value = `That file could not be read as an image (${err.message || err}).`;
+  } finally {
+    if (pending[key] === ticket) pending[key] = null;
   }
 }
 
 function clearInput() {
+  pending.image = pending.mask = null;
   references.value = [];
   inputImg.value = null;
   maskImg.value = null;
@@ -361,6 +375,7 @@ function clearInput() {
 // Keep the server's original PNG bytes for another edit or a download,
 // including transparent pixels that a canvas round trip could change.
 function useInput(url) {
+  pending.image = pending.mask = null;
   const file = store.api.files.items.find((f) => f.download_url === url);
   inputImg.value = { ...file, url, width: result.value.width, height: result.value.height };
   maskImg.value = null;
@@ -378,7 +393,7 @@ const usesStrength = computed(() => editKind.value !== 'instruct' && features.va
 const usesMask = computed(() => editKind.value !== 'instruct' && features.value.mask);
 const usesImageGuidance = computed(() => !props.native && editKind.value === 'instruct' && guidance.value > 1);
 const validImageGuidance = computed(() => !usesImageGuidance.value || (Number.isFinite(imageGuidance.value) && imageGuidance.value >= 0));
-const ready = computed(() => session.value && phase.value === 'ready' && validImageGuidance.value && (!needsPrompt.value || promptText.value.trim())
+const ready = computed(() => session.value && phase.value === 'ready' && !reading.value && validImageGuidance.value && (!needsPrompt.value || promptText.value.trim())
   && (!type.value || control.value) && validLayers.value && validSeed.value && validLoras.value && (!needsImage.value || inputImg.value) && (!inpaint.value || maskImg.value));
 // Image-to-image runs the last steps * strength steps of the schedule: at least one.
 const runSteps = computed(() =>
@@ -666,7 +681,8 @@ onMounted(async () => {
           <p v-if="!validImageGuidance" class="error" role="alert">Enter a nonnegative number for image guidance.</p>
           <p class="hint">Set Guidance above 1 to control how closely the edit follows the picture. Image guidance below 1 disables both guidance scales.</p>
         </template>
-        <button v-if="inputImg || maskImg" class="link" type="button" :disabled="busy" @click="clearInput">Clear the image</button>
+        <p v-if="reading" class="hint" role="status">Reading image…</p>
+        <button v-if="inputImg || maskImg || reading" class="link" type="button" :disabled="busy" @click="clearInput">Clear the image</button>
       </section>
 
       <section v-if="features.upscale" aria-labelledby="upscale-h">

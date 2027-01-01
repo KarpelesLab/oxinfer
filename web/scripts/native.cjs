@@ -297,6 +297,27 @@ async function smoke(page, url) {
   assert.equal(controlled.mask, 'file-image0');
   await select('Image model', 'flux');
   await select('Reuse control image', 'file-1');
+  // A slow local image must not override a later selection or Clear.
+  await page.evaluate(() => {
+    const decode = window.createImageBitmap;
+    window.createImageBitmap = (file, ...args) => file.name === 'slow.png'
+      ? new Promise((resolve, reject) => { window.finishDecode = () => decode(file).then(resolve, reject); })
+      : decode(file, ...args);
+  });
+  const slowInput = page.locator('label').filter({ hasText: /^Image\s*$/ }).locator('input[type=file]');
+  const slowFile = { name: 'slow.png', mimeType: 'image/png', buffer: png };
+  await slowInput.setInputFiles(slowFile);
+  await page.getByText('Reading image…', { exact: true }).waitFor();
+  assert.equal(await button('Generate').isEnabled(), false);
+  await select('Reuse input image', 'file-image1');
+  const thumb = page.getByAltText(/^Input image,/);
+  await thumb.waitFor();
+  await page.evaluate(() => window.finishDecode());
+  assert.match(await thumb.getAttribute('src'), /file-image1/);
+  await slowInput.setInputFiles(slowFile);
+  await button('Clear the image').click();
+  await page.evaluate(() => window.finishDecode());
+  assert.equal(await thumb.count(), 0);
   await select('Reuse input image', 'file-image1');
   await button('Edit').click();
   await page.locator('.picture[src*="file-edit0"]').waitFor();
