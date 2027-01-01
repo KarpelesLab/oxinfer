@@ -1076,6 +1076,62 @@ passes per round in opposite orders.
 The same 7,102-row comparison and both 48-token traces above matched
 byte for byte on this checkpoint.
 
+## Runtime LoRA and native Q4 on GB10
+
+A live adapter can now stay in the CUDA prompt plan with native Q4
+or Q8 weights. The plan checks that every operation can process all rows
+of a step together. That check used to miss the two LoRA operations
+and send the prompt through the host path.
+
+On a DGX Spark the down projection reuses each group of eight rank
+components across eight prompt rows. The up projection reuses each
+coefficient across the same number of rows. Both keep the original order
+of sums, including the optional gate and per-adapter strengths. This
+applies to ranks divisible by eight, up to 256. Projections of width
+4,096 and above use tiles from 32 tokens, those of width 1,024 to
+4,095 from 128 tokens. The tiled down projection also requires a whole
+number of 1,024-element chunks.
+
+The first table gives prompt tokens/s from `parity_bench` on Qwen3.5-9B BF16
+with the rank-32 Ajax adapter. Each entry gives the medians of five
+warm passes per round, run in opposite orders with
+`device=cuda lookup=0 draft=none mtp=0`.
+
+| Prompt tokens | Row kernels | Tiled LoRA |
+|---:|---:|---:|
+| 128 | 773 / 737 | 873 / 883 |
+| 511 | 1,248 / 1,157 | 1,609 / 1,605 |
+| 2,048 | 1,324 / 1,282 | 1,727 / 1,708 |
+
+The native Q4 GEMM also fetches the next block's half scale and codes
+before the current matrix multiply. Each signed nibble is exact in FP16,
+so multiplying pairs of them by the scale gives the same single rounding
+as multiplying in FP32 and converting to FP16. The next table uses
+`pewdsiepie/Ajax-9B-GPTQ-Int4` with its bundled adapter, again with
+five warm passes per round. Decode over 20 tokens stayed at 23.7 to
+24.2 tokens/s.
+
+| Prompt tokens | Former host fallback | CUDA plan with paired Q4 |
+|---:|---:|---:|
+| 128 | 315 / 298 | 1,068 / 1,052 |
+| 512 | 478 / 459 | 1,870 / 1,787 |
+| 2,048 | 497 / 472 | 2,016 / 1,974 |
+
+In a separate comparison on CUDA, changing only the Q4 unpack raised
+512-token throughput from 1,827 / 1,817 to 1,910 / 1,901 tokens/s and
+2,048-token throughput from 1,964 / 1,950 to 2,049 / 2,036 tokens/s.
+
+Both the BF16 LoRA tiling and the Q4 unpack change reproduced all 7,102
+hidden rows, seven chunk-end logit vectors and 12 forced steps byte for
+byte. Moving the GPTQ prompt from the host to the GPU changed rounding.
+All 19 greedy choices matched, with a maximum KL divergence of 1.11e-5.
+
+On the same model, unpacking the 133 GPTQ matrices took 141–154 ms
+with 12 CPU threads and warm files, down from 742–773 ms. Each worker
+checks and converts the scales while it repacks its share of the codes.
+The expanded weights matched an independent decoding of all 4,991,221,760
+codes and 38,993,920 group scales. Unquantized projections stay in BF16.
+
 ## Shorter strips for Qwen4 routed pairs
 
 On GB10, groups of six to 32 sessions run gate and up projections in
