@@ -317,11 +317,20 @@ ordered mix with its strengths. Save it with the seed to repeat an image.
   16 for frequent switching. Add `lora_cache_mb=512` to also limit the cached
   changed weight matrices to 512 MiB. A larger mix can run once and is then
   released. Budget separately for device copies, scratch memory and the
-  active request. After each request the server counts cached matrices in
-  the model’s memory estimate. When another load needs space, idle adapter
+  active request. The server counts cached matrices in the model’s
+  memory estimate at load and after each request. When another load needs space, idle adapter
   caches can be released before unloading a base model.
   See [memory and performance](stable-diffusion.md#switching-loras).
   Reload the model after replacing a registered file.
+* To prepare the example mix above when the model loads, append
+  `,lora_warm=ink:0.8+light:0.4` to the quoted model specification.
+  The first request for that exact ordered mix skips the CPU merge.
+  The base stays unchanged and GPU uploads still happen on demand.
+  Separate several mixes with `|`, as in `lora_warm=ink:0.8+light:0.4|ink`,
+  or repeat the option. All mixes must fit both cache limits. Unregistered
+  IDs, zero strengths, duplicate mixes or an incompatible file fail the
+  load. Warming follows normal cache eviction. It does not pin the weights.
+  Use `--preload` to move the work to server startup.
 * By default only the empty prompt can reuse CLIP embeddings across requests.
   Set `clip_cache=0` to disable this or `clip_cache=1` through `16` to retain
   token IDs and embeddings in RAM across callers of this model. The limit
@@ -3410,7 +3419,7 @@ Model options: those of the engine for chat models (`quant`, `device`, `mmap`, `
 `draft`, `mtp`, `lookup`, `prompt_cache`, `max_context`, `prefill_chunk`, `prompt_reuse`, `prompt_cut_min`, `gpu_decode`, `gpu_chain`, ...; see
 [As a library](library.md#as-a-library)),
 of the loader for the other kinds (Whisper `encoder` / `decoder` precision, Orpheus `snac` and
-`quant`, FLUX `transformer` / `base`, Stable Diffusion [`lora`, `lora.ID`, `lora_cache`, `lora_cache_mb`, `clip_cache`](#per-request-stable-diffusion-loras) and `gpu_pass`, ...), and:
+`quant`, FLUX `transformer` / `base`, Stable Diffusion [`lora`, `lora.ID`, `lora_warm`, `lora_cache`, `lora_cache_mb`, `clip_cache`](#per-request-stable-diffusion-loras) and `gpu_pass`, ...), and:
 
 | Key | Meaning |
 |---|---|

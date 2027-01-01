@@ -2157,7 +2157,7 @@ struct SdOptions {
 }
 
 /// Loads a diffusers Stable Diffusion folder or repo id (`key=value` options: device,
-/// cache_dir, `lora=FILE[:SCALE]` (repeatable), `lora.ID=FILE`, lora_cache, lora_cache_mb, clip_cache, gpu_pass=0|1).
+/// cache_dir, `lora=FILE[:SCALE]` (repeatable), `lora.ID=FILE`, `lora_warm=ID[:SCALE]+ID`, lora_cache, lora_cache_mb, clip_cache, gpu_pass=0|1).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn oxi_sd_load(
     model: *const c_char,
@@ -2178,7 +2178,7 @@ pub unsafe extern "C" fn oxi_sd_load(
             }
         }
         let pipe = with_progress(progress, user, || {
-            crate::sd::named::SdModel::load(model, &opts, cache_dir, |path| Ok(path.to_owned()))
+            crate::sd::named::SdModel::load(model, &opts, cache_dir, |path| Ok(path.to_owned()), |_| Ok(()))
         })?;
         Ok(Box::into_raw(Box::new(OxiSd {
             cancel: pipe.base().cancel_flag(),

@@ -14,7 +14,7 @@ pub(crate) fn lora_ids(spec: &ModelSpec) -> Vec<&str> {
 }
 
 pub(crate) fn check_registrations(spec: &ModelSpec) -> Result<()> {
-    crate::sd::named::check_registrations(spec.options.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+    crate::sd::named::check_registrations(spec.options.iter().map(|(k, v)| (k.as_str(), v.as_str()))).map(|_| ())
 }
 
 fn bad(s: impl Into<String>) -> ApiError {
@@ -108,6 +108,17 @@ mod tests {
             "lora.../test=bad",
             "lora.a=a,lora.a=b",
             "lora.a=",
+            "lora_warm=ink",
+            "lora.ink=x,lora_warm=",
+            "lora.ink=x,lora_warm=ink:0",
+            "lora.ink=x,lora_warm=ink:NaN",
+            "lora.ink=x,lora_warm=ink:-4.1",
+            "lora.ink=x,lora_warm=ink+ink",
+            "lora.ink=x,lora_warm=ink,lora_cache_mb=0",
+            "lora.ink=x,lora_warm=ink,lora_cache=0",
+            "lora.ink=x,lora_warm=ink:0.5|ink",
+            "lora.ink=x,lora_warm=ink|ink:1.0,lora_cache=2",
+            "lora.ink=x,lora_warm=ink,lora_warm=ink:1.0,lora_cache=2",
             "clip_cache=17",
             "clip_cache=-1",
             "lora_cache=17",
@@ -117,6 +128,8 @@ mod tests {
         ] {
             assert!(ModelSpec::parse(&format!("sd=org/repo,{s}")).is_err(), "{s}");
         }
+        let warm = ModelSpec::parse("sd=org/repo,lora_warm=ink:0.5+gold:-1|gold,lora.ink=x,lora.gold=y,lora_cache=2").unwrap();
+        assert_eq!(lora_ids(&warm), ["ink", "gold"]);
         let spec = ModelSpec::parse("sd=org/repo,lora=a:0.4,lora=b,lora.line-1=f,lora.Color_2=g,lora_cache=0,clip_cache=16").unwrap();
         assert_eq!(lora_ids(&spec), ["line-1", "Color_2"]);
         for selection in [

@@ -142,10 +142,15 @@ struct Blend {
 
 impl Blend {
     fn matches(&self, specs: &[LoraSpec]) -> bool {
-        self.specs.len() == specs.len() && self.specs.iter().zip(specs).all(|(a, b)| a.path == b.path && a.scale == b.scale)
+        self.specs == specs
     }
 
-    fn build(sources: &[Source], specs: Vec<LoraSpec>, report: &mut dyn FnMut(&str), reserve: impl FnOnce(u64)) -> Result<Self> {
+    fn build(
+        sources: &[Source],
+        specs: Vec<LoraSpec>,
+        report: &mut dyn FnMut(&str),
+        reserve: impl FnOnce(u64) -> Result<()>,
+    ) -> Result<Self> {
         let set = Arc::new(Loras::open(&specs)?);
         let mut blend = Self {
             specs,
@@ -162,7 +167,7 @@ impl Blend {
         // Resolve shapes first. A missing file or incompatible layer should
         // not push a usable blend out of the cache. Evict before allocating.
         if !changes.is_empty() {
-            reserve(blend.weight_bytes);
+            reserve(blend.weight_bytes)?;
         }
         for (source, patches) in changes {
             let t = source.weights.for_request(Some(patches));
@@ -370,6 +375,31 @@ impl AdapterPipeline {
         self.recent.clear();
     }
 
+    /// Merge one stack on the host without running inference. Existing blends
+    /// stay cached. Fails if there is no room under either cache limit. Device
+    /// uploads still happen on first use, and normal requests can evict a blend.
+    pub fn warm_loras(&mut self, specs: &[LoraSpec], report: &mut dyn FnMut(&str)) -> Result<()> {
+        self.warm(specs, report, |_| Ok(()))
+    }
+
+    pub(super) fn warm(&mut self, specs: &[LoraSpec], report: &mut dyn FnMut(&str), reserve: impl FnOnce(u64) -> Result<()>) -> Result<()> {
+        ensure!(
+            !specs.is_empty() && specs.iter().all(|s| s.scale.is_finite() && s.scale != 0.),
+            "warming requires a nonempty stack with finite, nonzero strengths"
+        );
+        if self.recent.iter().any(|b| b.matches(specs)) {
+            return Ok(());
+        }
+        ensure!(self.recent.len() < self.capacity, "increase lora_cache to fit the requested blends");
+        let remaining = self.weight_limit.saturating_sub(self.cached_weight_bytes());
+        let blend = Blend::build(&self.sources, specs.to_vec(), report, |bytes| {
+            ensure!(bytes <= remaining, "increase lora_cache_mb to fit the requested blends");
+            reserve(bytes)
+        })?;
+        self.recent.push_back(blend);
+        Ok(())
+    }
+
     /// Run a request with extra adapters in the given order. `report` receives merge
     /// summaries on a cache miss. An empty or all-zero selection runs on the base.
     /// After the call the base is restored, including on errors and unwinding.
@@ -392,6 +422,7 @@ impl AdapterPipeline {
                 while !self.recent.is_empty() && (self.recent.len() >= self.capacity || used > self.weight_limit.saturating_sub(bytes)) {
                     used -= self.recent.pop_front().unwrap().weight_bytes;
                 }
+                Ok(())
             })?
         };
         let result = {
@@ -515,6 +546,43 @@ mod tests {
     }
 
     #[test]
+    fn warming_does_not_evict_or_upload() -> Result<()> {
+        crate::gpu::on_cpu(|| {
+            let dir = crate::testdir::TestDir::new("sd-warm-loras");
+            tiny::write_pipeline(dir.path())?;
+            let file = dir.join("ink.safetensors");
+            tiny::write_lora(&file)?;
+            let mut pipe = AdapterPipeline::load(dir.path(), &[], 2, &mut |_| {})?;
+            let a = [LoraSpec::new(&file, 0.5)];
+            let b = [LoraSpec::new(&file, -1.)];
+            let plain = image(pipe.base(), false)?;
+            let mut reserved = 0;
+            pipe.warm(&a, &mut |_| {}, |bytes| {
+                reserved = bytes;
+                Ok(())
+            })?;
+            assert!(reserved > 0);
+            assert_eq!(pipe.cached_weight_bytes(), reserved);
+            pipe.warm_loras(&a, &mut |_| panic!("duplicate merge"))?;
+            pipe.set_cache_weight_limit(2 * reserved - 1);
+            assert!(pipe.warm_loras(&b, &mut |_| panic!("over budget")).is_err());
+            pipe.set_cache_weight_limit(2 * reserved);
+            assert!(pipe.warm(&b, &mut |_| panic!("no room"), |_| anyhow::bail!("no room")).is_err());
+            pipe.warm_loras(&b, &mut |_| {})?;
+            assert!(pipe.warm_loras(&[LoraSpec::new(&file, 1.)], &mut |_| panic!("full")).is_err());
+            assert_eq!(pipe.cached_blends(), 2);
+            assert_eq!(pipe.cached_weight_bytes(), 2 * reserved);
+            assert_eq!(plain, image(pipe.base(), false)?);
+            for specs in [a, b] {
+                let actual = pipe.with_loras(&specs, &mut |_| panic!("cache miss"), |p| image(p, false))?;
+                let fixed = Pipeline::load_with_loras(dir.path(), &specs, &mut |_| {})?;
+                assert_eq!(actual, image(&fixed, false)?);
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
     fn prompt_cache_follows_the_text_weights() -> Result<()> {
         crate::gpu::on_cpu(|| {
             let dir = crate::testdir::TestDir::new("sd-cache-text-loras");
@@ -605,7 +673,7 @@ mod tests {
             let file = dir.join("ink.safetensors");
             tiny::write_lora(&file)?;
             let mut p = AdapterPipeline::load(dir.path(), &[], 1, &mut |_| {})?;
-            let mut blend = Blend::build(&p.sources, vec![LoraSpec::new(&file, 1.)], &mut |_| {}, |_| {})?;
+            let mut blend = Blend::build(&p.sources, vec![LoraSpec::new(&file, 1.)], &mut |_| {}, |_| Ok(()))?;
             for keep in [false, true] {
                 {
                     let active = Active::new(&mut p.pipe, &mut blend, keep);

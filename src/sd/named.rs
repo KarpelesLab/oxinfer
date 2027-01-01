@@ -33,8 +33,13 @@ fn cache_bytes(s: &str) -> Result<u64> {
         .context("lora_cache_mb must be a nonnegative whole number of MiB")
 }
 
-pub(crate) fn check_registrations<'a>(opts: impl IntoIterator<Item = (&'a str, &'a str)>) -> Result<()> {
-    let mut seen = std::collections::HashSet::new();
+/// Collect registrations before resolving warm stacks so options can occur in
+/// any order (including in a JSON object). Compare the actual f32 cache keys.
+pub(crate) fn check_registrations<'a>(opts: impl IntoIterator<Item = (&'a str, &'a str)>) -> Result<Vec<Vec<LoraSpec>>> {
+    let mut files = std::collections::HashMap::new();
+    let mut warm = Vec::new();
+    let mut cache = 1;
+    let mut limit = u64::MAX;
     for (key, file) in opts {
         if let Some(id) = key.strip_prefix("lora.") {
             ensure!(
@@ -42,16 +47,46 @@ pub(crate) fn check_registrations<'a>(opts: impl IntoIterator<Item = (&'a str, &
                 "lora.ID needs 1 to 64 letters, digits, dots, underscores or dashes, starting with a letter or digit"
             );
             ensure!(!file.trim().is_empty(), "lora.{id} needs a local file");
-            ensure!(seen.insert(id), "duplicate LoRA ID {id}");
+            ensure!(files.insert(id, file).is_none(), "duplicate LoRA ID {id}");
+        } else if key == "lora_warm" {
+            for stack in file.split('|') {
+                ensure!(warm.len() < 16, "lora_warm accepts at most 16 blends");
+                warm.push(stack);
+            }
         } else if key == "lora_cache" {
-            capacity(file)?;
+            cache = capacity(file)?;
         } else if key == "clip_cache" {
             clip_cache_capacity(file)?;
         } else if key == "lora_cache_mb" {
-            cache_bytes(file)?;
+            limit = cache_bytes(file)?;
         }
     }
-    Ok(())
+    ensure!(
+        warm.len() <= cache && (warm.is_empty() || limit > 0),
+        "lora_warm blends must fit lora_cache and lora_cache_mb"
+    );
+    let mut result: Vec<Vec<LoraSpec>> = Vec::new();
+    for stack in warm {
+        let mut list = Vec::new();
+        for item in stack.split('+') {
+            ensure!(list.len() < 8, "lora_warm accepts at most eight adapters per blend");
+            let (id, scale) = item.split_once(':').unwrap_or((item, "1"));
+            let scale = scale.parse::<f64>().context("lora_warm expects ID[:SCALE]+ID[:SCALE]")?;
+            ensure!(scale as f32 != 0., "lora_warm requires nonzero strengths");
+            list.push(Selection { id: id.to_string(), scale });
+        }
+        validate(&list)?;
+        let mut specs = Vec::new();
+        for s in list {
+            let path = files
+                .get(s.id.as_str())
+                .with_context(|| format!("lora_warm needs a registration for {}", s.id))?;
+            specs.push(LoraSpec::new(*path, s.scale as f32));
+        }
+        ensure!(!result.contains(&specs), "duplicate lora_warm blend");
+        result.push(specs);
+    }
+    Ok(result)
 }
 
 #[derive(serde::Deserialize, serde::Serialize, Debug)]
@@ -76,6 +111,22 @@ pub(crate) fn validate(list: &[Selection]) -> Result<()> {
     Ok(())
 }
 
+/// Identify warm failures independently of the nested adapter file paths.
+#[cfg(any(feature = "capi", all(feature = "server", not(target_arch = "wasm32"))))]
+#[derive(Debug)]
+pub(crate) struct WarmError(usize);
+
+#[cfg(any(feature = "capi", all(feature = "server", not(target_arch = "wasm32"))))]
+impl std::fmt::Display for WarmError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "could not prepare lora_warm blend {}. Check the registered adapters and lora_cache_mb",
+            self.0
+        )
+    }
+}
+
 pub(crate) enum SdModel {
     Fixed(Box<Pipeline>),
     Selectable {
@@ -91,8 +142,9 @@ impl SdModel {
         opts: &[(&str, &str)],
         cache_dir: Option<&Path>,
         resolve_fixed: impl Fn(&Path) -> Result<PathBuf>,
+        mut reserve: impl FnMut(u64) -> Result<()>,
     ) -> Result<Self> {
-        check_registrations(opts.iter().copied())?;
+        let warm = check_registrations(opts.iter().copied())?;
         let (mut device, mut fixed, mut gpu_pass) = (crate::platform::DevicePref::Auto, Vec::new(), None);
         let mut files = Vec::new();
         let mut cache = 1;
@@ -105,6 +157,7 @@ impl SdModel {
                 }
                 "lora" => fixed.push(LoraSpec::parse(value)?),
                 "lora_cache" => cache = capacity(value)?,
+                "lora_warm" => {}
                 "clip_cache" => clip_cache = Some(clip_cache_capacity(value)?),
                 "lora_cache_mb" => limit = cache_bytes(value)?,
                 "gpu_pass" => gpu_pass = Some(crate::sd::parse_flag("gpu_pass", value)?),
@@ -113,7 +166,7 @@ impl SdModel {
                         files.push((id.to_owned(), PathBuf::from(value)));
                     } else {
                         bail!(
-                            "unknown Stable Diffusion option {k:?} (device, lora, lora.ID, lora_cache, lora_cache_mb, clip_cache, gpu_pass)"
+                            "unknown Stable Diffusion option {k:?} (device, lora, lora.ID, lora_warm, lora_cache, lora_cache_mb, clip_cache, gpu_pass)"
                         );
                     }
                 }
@@ -127,6 +180,9 @@ impl SdModel {
         let mut m = Self::from_files(&dir, &fixed, files, cache, &mut |_| {})?;
         if let Self::Selectable { pipe, .. } = &mut m {
             pipe.set_cache_weight_limit(limit);
+            for (i, specs) in warm.iter().enumerate() {
+                pipe.warm(specs, &mut |_| {}, &mut reserve).context(WarmError(i + 1))?;
+            }
         }
         if let Some(entries) = clip_cache {
             match &mut m {
@@ -256,7 +312,7 @@ mod tests {
         let load = |opts: String| unsafe { oxi_sd_load(model.as_ptr(), CString::new(opts).unwrap().as_ptr(), None, null_mut()) };
         assert!(load("device=cpu;lora.a=x;lora.a=y".into()).is_null());
         let fixed = load(format!("device=cpu;lora={}:0.75", lora.display()));
-        let selectable = load(format!("device=cpu;lora.ink={};lora_cache=1", lora.display()));
+        let selectable = load(format!("device=cpu;lora_warm=ink:0.75;lora.ink={};lora_cache=1", lora.display()));
         assert!(!fixed.is_null() && !selectable.is_null());
 
         let run = |s, edit: bool, params: &str, step: OxiStepFn| {

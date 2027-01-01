@@ -495,11 +495,20 @@ use std::path::Path;
 let mut studio = AdapterPipeline::load(Path::new("/models/sdxl"), &[], 2, &mut |_| {})?;
 let params = studio.base().params("A mountain village at dawn");
 let ink = LoraSpec::new("/styles/ink.safetensors", 0.8);
+// Optional at startup. The matching request can reuse the merge.
+studio.warm_loras(std::slice::from_ref(&ink), &mut |_| {})?;
 let (styled, _) = studio.with_loras(&[ink], &mut |_| {}, |pipe| {
     pipe.generate(&params, &mut |_, _| {})
 })?;
 let (plain, _) = studio.base().generate(&params, &mut |_, _| {})?;
 ```
+
+`warm_loras` does the CPU merge without generating an image. It returns
+an error if the stack would evict another cached stack or exceed the
+weight budget. For an ordinary request, `with_loras` handles eviction
+automatically and can run an oversized blend once. A warm blend uses the
+same cache as any other blend and may be evicted later. On the server
+and in C, use `lora_warm=ink:0.8` for the same effect.
 
 In C, register files on the handle and pass the IDs in JSON to either
 `oxi_sd_generate` or `oxi_sd_edit_rgb`. The image callback receives the
@@ -507,7 +516,7 @@ zero-based index after the batch succeeds. Omit `loras` on a subsequent
 call to return to the base with any permanent merges.
 
 ```c
-OxiSd *studio = oxi_sd_load("/models/sdxl", "lora.ink=/styles/ink.safetensors;lora_cache=2", NULL, NULL);
+OxiSd *studio = oxi_sd_load("/models/sdxl", "lora.ink=/styles/ink.safetensors;lora_cache=2;lora_warm=ink:0.8", NULL, NULL);
 if (studio) {
     int n = oxi_sd_generate(studio, "A mountain village at dawn",
         "{\"n\":2,\"loras\":[{\"id\":\"ink\",\"scale\":0.8}]}",

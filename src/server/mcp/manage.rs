@@ -22,7 +22,7 @@ pub(super) fn tools(ctx: &Context<'_>) -> Vec<Value> {
     let job = text("Job ID returned as job.id by oxinfer_download_start or oxinfer_cache_verify.");
     let options = json!({
         "type":"object", "additionalProperties":{"type":["string","number","boolean"]},
-        "description":"Per-model options, e.g. {\"device\":\"cpu\",\"quant\":\"q8\"}. For Stable Diffusion use lora.ID to register a per-request adapter file or lora for a fixed merge. clip_cache=1..16 retains prompt tokens and embeddings across callers per encoder (default empty only, 0 off). Omit to keep a listed model's options."
+        "description":"Per-model options, e.g. {\"device\":\"cpu\",\"quant\":\"q8\"}. For Stable Diffusion use lora.ID to register a per-request adapter file or lora for a fixed merge. Optional lora_warm=ink:0.8+flat|ink premerges two registered stacks at load. Use lora_cache=2 or more for two stacks and allow enough lora_cache_mb. clip_cache=1..16 retains prompt tokens and embeddings across callers per encoder (default empty only, 0 off). Omit to keep a listed model's options."
     });
     vec![
         tool(

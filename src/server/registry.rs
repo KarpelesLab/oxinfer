@@ -2129,7 +2129,28 @@ impl Registry {
             }
             Kind::Image => {
                 let ik = image.context("not an image pipeline oxinfer knows")?;
-                Loaded::Image(Box::new(load_image(ik, src, &opts, self.cache_dir.as_deref(), cache.as_deref())?))
+                // The exact extra weight bytes are known after matching the
+                // adapter to the checkpoint, before allocating each blend.
+                let reserve = |bytes: u64| {
+                    if self.loading_bytes.load(Ordering::Relaxed) == 0 && spec.option("memory_gb").is_none() {
+                        self.loading_bytes
+                            .store(estimate(spec, self.cache_dir.as_deref()), Ordering::Relaxed);
+                    }
+                    self.make_room_for(Some(e), bytes, false);
+                    if self.limit.is_some_and(|l| self.held().saturating_add(bytes) > l) {
+                        return Err(anyhow::Error::new(NoRoom(self.held_text(&spec.id, bytes))));
+                    }
+                    self.loading_bytes.fetch_add(bytes, Ordering::Relaxed);
+                    Ok(())
+                };
+                Loaded::Image(Box::new(load_image(
+                    ik,
+                    src,
+                    &opts,
+                    self.cache_dir.as_deref(),
+                    cache.as_deref(),
+                    reserve,
+                )?))
             }
             Kind::Video => Loaded::Video(load_video(spec, &opts, self.cache_dir.as_deref())?),
             Kind::Isolation => {
@@ -2179,6 +2200,11 @@ impl Registry {
             (None, None) => estimate(spec, self.cache_dir.as_deref()),
         };
         e.bytes.store(est.clamp(1, budget), Ordering::Relaxed);
+        if let Loaded::Image(image) = &loaded
+            && let ImageModel::Sd(super::media::SdModel::Selectable { pipe, .. }) = image.as_ref()
+        {
+            e.account_blends(pipe.cached_weight_bytes());
+        }
         let vram = match (vram_before, device_memory()) {
             (Some((before, _)), Some((after, _))) => before.saturating_sub(after),
             // The GPU started with this load.
@@ -2312,7 +2338,14 @@ pub(super) fn world_mode(value: &str) -> Result<WorldMode> {
     })
 }
 
-fn load_image(ik: ImageKind, src: &str, opts: &[(&str, &str)], cache_dir: Option<&Path>, cache: Option<&str>) -> Result<ImageModel> {
+fn load_image(
+    ik: ImageKind,
+    src: &str,
+    opts: &[(&str, &str)],
+    cache_dir: Option<&Path>,
+    cache: Option<&str>,
+    reserve: impl FnMut(u64) -> Result<()>,
+) -> Result<ImageModel> {
     // Applies the options to a loader's option struct (with the cache directory when it takes one).
     macro_rules! options {
         ($o:expr, $cache:expr) => {{
@@ -2327,9 +2360,23 @@ fn load_image(ik: ImageKind, src: &str, opts: &[(&str, &str)], cache_dir: Option
         }};
     }
     Ok(match ik {
-        ImageKind::Sd(_) => ImageModel::Sd(super::media::SdModel::load(src, opts, cache_dir, |path| {
-            crate::lora::resolve(&path.to_string_lossy(), cache_dir)
-        })?),
+        ImageKind::Sd(_) => ImageModel::Sd(
+            super::media::SdModel::load(
+                src,
+                opts,
+                cache_dir,
+                |path| crate::lora::resolve(&path.to_string_lossy(), cache_dir),
+                reserve,
+            )
+            .map_err(|err| {
+                if err.is::<crate::sd::named::WarmError>() && !err.is::<NoRoom>() {
+                    eprintln!("[SD warm failed: {err:#}]");
+                    anyhow::anyhow!(err.to_string())
+                } else {
+                    err
+                }
+            })?,
+        ),
         ImageKind::Flux => ImageModel::Flux(crate::flux::Pipeline::load(
             src,
             &options!(crate::flux::LoadOptions::default(), true),
@@ -3110,6 +3157,7 @@ mod tests {
             &[("text_encoder", "missing.gguf")],
             None,
             None,
+            |_| Ok(()),
         );
         assert!(result.err().unwrap().to_string().contains("text_encoder requires Qwen-Image-2.1"));
     }
@@ -3147,10 +3195,44 @@ mod tests {
             &[("world_mode", "scene"), ("device", "cpu"), ("quant", "q8")],
             None,
             None,
+            |_| Ok(()),
         )
         .err()
         .unwrap();
         assert!(err.to_string().contains(WorldMode::Scene.adapter()), "{err}");
+    }
+
+    #[test]
+    fn warm_blends_are_budgeted_before_the_first_request() {
+        let dir = crate::testdir::TestDir::new("server-warm-adapters");
+        let base = dir.join("sd");
+        let file = dir.join("private-style.safetensors");
+        crate::sd::tiny::write_pipeline(&base).unwrap();
+        let spec = ModelSpec::parse(&format!(
+            "studio={},device=cpu,lora.ink={},lora_warm=ink:0.5|ink,lora_cache=2",
+            base.display(),
+            file.display()
+        ))
+        .unwrap();
+        let plain = estimate(&spec, None);
+        let mut registry = Registry::new(&[spec], None, None, false);
+        let err = registry.acquire("studio", Kind::Image).err().unwrap();
+        assert!(err.message.contains("lora_warm"));
+        assert!(!err.message.contains("private-style"));
+        crate::sd::tiny::write_lora(&file).unwrap();
+        registry.limit = Some(plain);
+        assert!(registry.acquire("studio", Kind::Image).is_err());
+        assert_eq!(registry.held(), 0);
+        registry.limit = None;
+        let held = registry.acquire("studio", Kind::Image).unwrap();
+        let entry = held.entry;
+        let extra = entry.blend_bytes.load(Ordering::Relaxed);
+        assert!(extra > 0);
+        assert_eq!(entry.bytes.load(Ordering::Relaxed), plain + extra);
+        drop(held);
+        assert_eq!(entry.bytes.load(Ordering::Relaxed), plain + extra);
+        assert!(entry.discard_blends());
+        assert_eq!(entry.bytes.load(Ordering::Relaxed), plain);
     }
 
     #[test]

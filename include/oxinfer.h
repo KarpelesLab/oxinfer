@@ -1056,6 +1056,9 @@ typedef struct OxiSd OxiSd;
  *   lora.ID=FILE          register a local LoRA for use by ID on individual calls
  *                         (1 to 64 ASCII letters, digits, dots, dashes or underscores,
  *                         starting with a letter or digit). Keep files stable until free.
+ *   lora_warm=ID[:SCALE]+ID[:SCALE]  optionally merge a stack into the host cache
+ *                         at load. Use one or more IDs, e.g. ink:0.8 or ink+flat:0.2.
+ *                         Repeat or use | between stacks. Each must fit both limits.
  *   lora_cache=N          keep N extra blends warm (0 to 16, default 1). Each holds
  *                         its own changed layers. Zero frees them after each call.
  *   lora_cache_mb=N       optional additional limit in MiB for cached bf16 matrices.
