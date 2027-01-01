@@ -5,19 +5,20 @@ use super::{Context, failure, success, tool};
 use serde_json::{Value, json};
 use std::fmt::Write as _;
 
-pub(super) fn tools(_ctx: &Context<'_>) -> Vec<Value> {
+pub(super) fn tools(has_files: bool) -> Vec<Value> {
     let text = json!({"type":"string"});
     let number = json!({"type":"number"});
     let int = json!({"type":"integer"});
     let flag = json!({"type":"boolean"});
+    let media = |inline, stored| if has_files { stored } else { inline };
     let messages = json!({"type":"array","items":{"type":"object"},"minItems":1,
-        "description":"Conversation turns, e.g. [{\"role\":\"user\",\"content\":\"Hello\"}]. For vision use text and image_url parts. Set image_url.url to a file_id, an earlier image_id from this server and key or a data:image/png;base64,… URL. Audio and video inputs accept file IDs too. In Anthropic image blocks use source.type=url and source.url."});
+        "description":media("Conversation turns. Use text and image_url parts for vision. Supply inline data URLs for images or videos.", "Conversation turns, e.g. [{\"role\":\"user\",\"content\":\"Hello\"}]. For vision use text and image_url parts. Set image_url.url to a file_id, an earlier image_id from this server and key or a data:image/png;base64,… URL. Audio and video inputs accept file IDs too. In Anthropic image blocks use source.type=url and source.url.")});
     let functions = json!({"type":"array","items":{"type":"object"},"description":"Native tool definitions. The caller executes any returned calls and supplies their results on the next turn."});
     let inputs = json!({"type":["string","array"],"description":"Text or a list of native input items."});
-    let file = json!({"type":"string","description":"A ready file_id, base64 file contents or a data:MIME;base64,… URL."});
+    let file = json!({"type":"string","description":media("Base64 file contents or a data:MIME;base64,… URL.", "A ready file_id, base64 file contents or a data:MIME;base64,… URL.")});
     let files = json!({"oneOf":[file,{"type":"array","items":file,"minItems":1}]});
-    let picture = json!({"type":"string","description":"A ready file_id, an earlier image_id from the same server and API key, inline base64 or a data:image/... URL."});
-    let refs = json!({"type":"array","items":{"type":"string"},"description":"Media file IDs in order. Images may also be earlier image_id values. Use data: URLs for inline media."});
+    let picture = json!({"type":"string","description":media("Inline base64 or a data:image/... URL.", "A ready file_id, an earlier image_id from the same server and API key, inline base64 or a data:image/... URL.")});
+    let refs = json!({"type":"array","items":{"type":"string"},"description":media("Media data URLs in order.", "Media file IDs in order. Images may also be earlier image_id values. Use data: URLs for inline media.")});
     let file_mode = json!({"enum":["inline","reference"],"default":"inline","description":"Use reference for temporary file IDs and signed download URLs without inline media."});
     let mut out = Vec::new();
     let mut inference = |name: &str, desc: &str, mut props: Value, required: &[&str]| {
@@ -27,22 +28,36 @@ pub(super) fn tools(_ctx: &Context<'_>) -> Vec<Value> {
             props["pan_and_scan"] = json!({"type":"boolean","description":"Include detail crops for large MiniCPM-o images or elongated Gemma 3 images. Off by default. Chat and Responses also accept per-message settings."});
             props["max_soft_tokens"] = json!({"type":"integer","minimum":0,"maximum":65536,"description":"Image token budget per photo, model specific. Zero uses the model default."});
         }
-        if matches!(
-            name,
-            "chat" | "generate_image" | "edit_image" | "speech" | "isolate_audio" | "segment" | "depth" | "embeddings" | "world"
-        ) {
+        if has_files
+            && matches!(
+                name,
+                "chat" | "generate_image" | "edit_image" | "speech" | "isolate_audio" | "segment" | "depth" | "embeddings" | "world"
+            )
+        {
             props["file_mode"] = file_mode.clone();
         }
+        let hint = if has_files {
+            match name {
+                "chat" | "embeddings" => " Use a file_id in place of base64 audio.",
+                "responses" => " An input_image part accepts file_id or an earlier image_id as image_url.",
+                "messages" => " Images can use a file_id.",
+                "world" => " Prefer file_mode=reference.",
+                "generate_video" => " Media fields accept file IDs. Frames and image references can also use image_id.",
+                _ => "",
+            }
+        } else {
+            ""
+        };
         let mut keys = if name == "world" { Vec::new() } else { vec!["model"] };
         keys.extend_from_slice(required);
-        out.push(tool(&format!("oxinfer_{name}"), desc, props, &keys, false));
+        out.push(tool(&format!("oxinfer_{name}"), &format!("{desc}{hint}"), props, &keys, false));
     };
     inference(
         "chat",
-        "Generate a chat reply. Supply prompt for one turn or OpenAI messages for history, attachments and tool results. Match user parts to capabilities: image_url for image-input, video_url for video-input, input_audio with data (file ID or base64) and format for audio-input. Use response_format for structured output. For a spoken reply supply a user input_audio part and modalities of [\"text\",\"audio\"].",
+        "Generate a chat reply. Supply prompt for one turn or OpenAI messages for history, attachments and tool results. Match user parts to capabilities: image_url for image-input, video_url for video-input, input_audio with base64 data and format for audio-input. Use response_format for structured output. For a spoken reply supply a user input_audio part and modalities of [\"text\",\"audio\"].",
         json!({"prompt":text,"system":text,"messages":messages,"tools":functions,"tool_choice":{"type":["string","object"]},
             "modalities":{"type":"array","items":{"enum":["text","audio"]}},
-            "audio":{"type":"object","properties":{"voice":text,"format":{"enum":["wav","pcm16"]},"voice_reference":{"type":"string","description":"Haru only. Upload a clip and supply its file_id or use an audio data URL."}}},
+            "audio":{"type":"object","properties":{"voice":text,"format":{"enum":["wav","pcm16"]},"voice_reference":{"type":"string","description":media("Haru only. Use an audio data URL.", "Haru only. Upload a clip and supply its file_id or use an audio data URL.")}}},
             "response_format":{"type":"object","examples":[{"type":"json_object"},{"type":"json_schema","json_schema":{"name":"answer","schema":{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]}}}]},
             "temperature":number,"max_tokens":int,"max_completion_tokens":int,"seed":int,"reasoning_effort":{"type":["string","integer"]},"enable_thinking":flag,"thinking_budget":int}),
         &[],
@@ -55,14 +70,14 @@ pub(super) fn tools(_ctx: &Context<'_>) -> Vec<Value> {
     );
     inference(
         "responses",
-        "Create an OpenAI Response from text or input items. An input_image part accepts file_id or an earlier image_id as image_url. Use text.format for structured output, store for later retrieval and previous_response_id to continue. With response storage enabled, set background to poll with oxinfer_stored_response or cancel with oxinfer_cancel_response.",
+        "Create an OpenAI Response from text or input items. Use text.format for structured output, store for later retrieval and previous_response_id to continue. With response storage enabled, set background to poll with oxinfer_stored_response or cancel with oxinfer_cancel_response.",
         json!({"input":inputs,"instructions":text,"tools":functions,"text":{"type":"object","examples":[{"format":{"type":"json_object"}}]},"previous_response_id":text,"store":flag,"background":flag,
             "max_output_tokens":int,"temperature":number}),
         &["input"],
     );
     inference(
         "messages",
-        "Generate an Anthropic Messages reply. Use native image, tool_use and tool_result content blocks. Images can use a file_id.",
+        "Generate an Anthropic Messages reply. Use native image, tool_use and tool_result content blocks.",
         json!({"messages":{"type":"array","items":{"type":"object"}},"system":{"type":["string","array"]},"max_tokens":int,"tools":functions,"temperature":number}),
         &["messages"],
     );
@@ -86,7 +101,7 @@ pub(super) fn tools(_ctx: &Context<'_>) -> Vec<Value> {
     );
     inference(
         "embeddings",
-        "Embed text, token IDs, batches or GigaAM input_audio parts in input order. Use a file_id in place of BASE64. Models with audio-input and embeddings take {\"type\":\"input_audio\",\"input_audio\":{\"data\":\"BASE64\",\"format\":\"wav\"}}. Set params.pooling to none for per-frame vectors. For BGE-M3 include sparse for [token ID, weight] pairs or colbert for one vector per token after the first. Prefer short inputs for ColBERT.",
+        "Embed text, token IDs, batches or GigaAM input_audio parts in input order. Models with audio-input and embeddings take {\"type\":\"input_audio\",\"input_audio\":{\"data\":\"BASE64\",\"format\":\"wav\"}}. Set params.pooling to none for per-frame vectors. For BGE-M3 include sparse for [token ID, weight] pairs or colbert for one vector per token after the first. Prefer short inputs for ColBERT.",
         json!({"input":{"type":["string","array","object"]},"dimensions":int,"encoding_format":{"enum":["float","base64"]},"prompt_name":text,
                "include":{"type":"array","items":{"enum":["sparse","colbert"]},"uniqueItems":true}}),
         &["input"],
@@ -110,7 +125,7 @@ pub(super) fn tools(_ctx: &Context<'_>) -> Vec<Value> {
     );
     inference(
         "systemone",
-        "Answer Clef-2 typed questions about a state. Key questions by ID and supply optional image or video file IDs or data URLs.",
+        "Answer Clef-2 typed questions about a state. Key questions by ID and supply optional image or video references.",
         json!({"state":{"description":"Text or JSON record."},"questions":{"type":"object"},"images":refs,"videos":refs}),
         &["state", "questions"],
     );
@@ -128,7 +143,10 @@ pub(super) fn tools(_ctx: &Context<'_>) -> Vec<Value> {
         "control_scale":{"type":["number","array"],"items":number,"description":"Qwen ControlNet scale for all maps or one per map."},
         "control_start":{"type":"number","minimum":0,"maximum":1},"control_end":{"type":"number","minimum":0,"maximum":1},
         "mask":picture,
-        "keep_image":{"type":"boolean","default":true,"description":"Inline mode only. Retain PNGs in bounded memory for up to 30 minutes for reuse by image_id. Requires a direct authenticated or local client."},"guidance":number,"n":{"type":"integer","minimum":1,"maximum":10}});
+        "guidance":number,"n":{"type":"integer","minimum":1,"maximum":10}});
+    if has_files {
+        image["keep_image"] = json!({"type":"boolean","default":true,"description":"Inline mode only. Retain PNGs in bounded memory for up to 30 minutes for reuse by image_id."});
+    }
     inference(
         "generate_image",
         "Generate one or more PNG images from text. Choose the configured panorama model for a 2:1 HunyuanWorld scene.",
@@ -141,7 +159,7 @@ pub(super) fn tools(_ctx: &Context<'_>) -> Vec<Value> {
     image["resolution"] = json!({"type":"integer","enum":[640,1024],"description":"Working resolution for layer decomposition."});
     inference(
         "edit_image",
-        "Edit one or more images. Pass an image_id returned by generation or an earlier edit as image to reuse its pixels. Supply a prompt for an edit. Panorama inpainting needs a matching mask, white where repainting is desired. For layer-decomposition use one image, optional caption as prompt, and omit size, mask and n.",
+        "Edit one or more images. Supply a prompt for an edit. Panorama inpainting needs a matching mask, white where repainting is desired. For layer-decomposition use one image, optional caption as prompt, and omit size, mask and n.",
         image,
         &["image"],
     );
@@ -181,14 +199,14 @@ pub(super) fn tools(_ctx: &Context<'_>) -> Vec<Value> {
     );
     inference(
         "depth",
-        "Estimate metric depth from an image, earlier image_id or video. Use png or png16 for images, mp4 for video preview, json for measurements, or f32 for raw values.",
+        "Estimate metric depth from an image or video. Use png or png16 for images, mp4 for video preview, json for measurements, or f32 for raw values.",
         json!({"file":file,"kind":{"enum":["image","video"],"default":"image"},"response_format":{"enum":["png","png16","json","mp4","f32"]},"focal_px":number,"include_depth":flag}),
         &["file"],
     );
     #[cfg(feature = "media")]
     inference(
         "world",
-        "Turn a 2:1 panorama into a textured 3D scene. Use a Depth Pro model for twelve-view reconstruction, or omit model and supply a matching radial f32 depth_map. Prefer file_mode=reference. Download viewer as HTML and open locally.",
+        "Turn a 2:1 panorama into a textured 3D scene. Use a Depth Pro model for twelve-view reconstruction, or omit model and supply a matching radial f32 depth_map. Download viewer as HTML and open locally.",
         json!({"image":picture,"depth_map":file,"sky_mask":picture,"foreground_masks":{"type":"array","items":picture,"maxItems":8},
         "mesh_stride":{"type":"integer","minimum":1,"maximum":64,"default":2},"max_depth_jump":{"type":"number","minimum":0},"backdrop":flag,"response_format":{"enum":["glb","ply","viewer","f32"]}}),
         &["image"],
@@ -201,17 +219,17 @@ pub(super) fn tools(_ctx: &Context<'_>) -> Vec<Value> {
     );
     inference(
         "generate_video",
-        "Start a video job. Use file IDs or data URLs for media. Frames and image references also accept image_id from generation or editing. Joi requires first_frame (portrait), accepts audio_input (speech) or seconds (silent clip), and takes an optional motion prompt. Omit other settings for Joi. LongCat avatar requires prompt and audio_input, optionally first_frame. Use 4n+1 frames (5 to 93) and 8 steps. For MAGI-2-preview use prompt, optional first_frame or image references, seconds, size and optional refine size. Poll oxinfer_video_jobs with the returned id.",
+        "Start a video job. Use data URLs for inline media. Joi requires first_frame (portrait), accepts audio_input (speech) or seconds (silent clip), and takes an optional motion prompt. Omit other settings for Joi. LongCat avatar requires prompt and audio_input, optionally first_frame. Use 4n+1 frames (5 to 93) and 8 steps. For MAGI-2-preview use prompt, optional first_frame or image references, seconds, size and optional refine size. Poll oxinfer_video_jobs with the returned id.",
         json!({"prompt":text,"seconds":{"type":"number","minimum":0.1,"maximum":60},"frames":{"type":"integer","minimum":1,"maximum":1441},
             "size":{"type":"string","description":"WIDTHxHEIGHT in multiples of 32, e.g. 1024x576."},
             "steps":{"type":"integer","minimum":2,"maximum":200},"seed":int,"first_frame":text,"last_frame":text,"references":refs,
             "segments":{"type":"integer","minimum":1,"description":"LongCat avatar clips. Each additional clip adds frames minus 13."},
-            "audio_input":{"type":"string","description":"Audio file ID or data URL for Joi or LongCat speech or the LTX soundtrack."},
-            "video_input":{"type":"string","description":"LTX retake source video file ID or data URL. Requires retake_end."},
+            "audio_input":{"type":"string","description":media("Audio data URL for Joi or LongCat speech or the LTX soundtrack.", "Audio file ID or data URL for Joi or LongCat speech or the LTX soundtrack.")},
+            "video_input":{"type":"string","description":media("LTX retake source video data URL. Requires retake_end.", "LTX retake source video file ID or data URL. Requires retake_end.")},
             "retake_start":{"type":"number","minimum":0,"description":"LTX retake start in seconds. Defaults to 0."},
             "retake_end":{"type":"number","exclusiveMinimum":0,"description":"LTX retake end in seconds."},
             "regenerate_video":flag, "regenerate_audio":flag,
-            "video_conditioning":{"type":["string","object","array"],"description":"LTX IC-LoRA reference video IDs, data URLs or {url,strength} objects."},
+            "video_conditioning":{"type":["string","object","array"],"description":media("LTX IC-LoRA reference video data URLs or {url,strength} objects.", "LTX IC-LoRA reference video IDs, data URLs or {url,strength} objects.")},
             "conditioning_attention_mask":text,"dubit":text,
             "negative_prompt":text,"refine":{"type":"string","description":"MAGI-2-preview second-stage WIDTHxHEIGHT, e.g. 1920x1088."},
             "refiner_steps":{"type":"integer","minimum":1,"maximum":200},
@@ -231,10 +249,12 @@ pub(super) fn tools(_ctx: &Context<'_>) -> Vec<Value> {
     page["id"] = video_id.clone();
     page["action"] = json!({"enum":["list","get","content"]});
     page["variant"] = json!({"enum":["video","audio","thumbnail"]});
-    page["file_mode"] = file_mode;
+    if has_files {
+        page["file_mode"] = file_mode;
+    }
     out.push(tool(
         "oxinfer_video_jobs",
-        "List jobs, get a job by id, or fetch completed content by id and variant. Use file_mode=reference with action=content to fetch a signed link.",
+        media("List jobs, get a job by id, or fetch completed content by id and variant.", "List jobs, get a job by id, or fetch completed content by id and variant. Use file_mode=reference with action=content to fetch a signed link."),
         page.clone(),
         &["action"],
         true,

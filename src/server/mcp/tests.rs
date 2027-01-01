@@ -915,6 +915,45 @@ fn cdn_ids_are_cache_only_and_require_their_actual_files() {
 }
 
 #[test]
+fn file_discovery_tracks_the_callers_access_even_with_cached_schemas() {
+    let dir = TestDir::new("mcp-file-access");
+    let api = server(&dir, "web=1");
+    let methods = [
+        ("initialize", json!({})),
+        ("server/discover", json!({})),
+        ("resources/read", json!({"uri": GUIDE})),
+        ("tools/list", json!({})),
+    ];
+    for (method, args) in methods {
+        let result = rpc(&api, method, args, "");
+        assert!(result["result"].is_object(), "{result}");
+        let text = result["result"].to_string();
+        for token in [
+            "oxinfer_create_file",
+            "oxinfer_get_file",
+            "oxinfer_delete_file",
+            "file_mode",
+            "keep_image",
+            "image_id",
+            "file_id",
+        ] {
+            assert!(!text.contains(token), "{method} offered {token}");
+        }
+    }
+    // A forwarded request has the same role as a user key, but no
+    // credentials of its own for the file store.
+    let user = api.add_key(None, crate::server::KeyRole::User).unwrap();
+    let mut req = request("tools/list", json!({}), &user);
+    for forwarded in [false, true, false] {
+        req.forwarded = forwarded.then(|| "gateway".into());
+        let text = context(&api, &req, Access::User).tools();
+        let has = |name| text.iter().any(|t| t["name"] == name);
+        assert!(has("oxinfer_chat"));
+        assert_eq!(has("oxinfer_create_file"), !forwarded);
+    }
+}
+
+#[test]
 fn temporary_files_use_the_callers_api_credentials_and_signed_http_content() {
     let dir = TestDir::new("mcp-signed-files");
     let api = server(&dir, "api_key=boot");

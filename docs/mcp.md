@@ -307,6 +307,8 @@ emitted by a chat model are for the caller to handle.
 ### Transfer media without putting bytes in the conversation
 
 Read `oxinfer_system.temporary_files` for availability and limits.
+When `enabled` is false, discovery omits the file tools and reference
+options. Use inline media in that session.
 The host application can transfer the bytes directly over HTTP. The MCP
 client only needs the file IDs and metadata. Use a direct API key or
 trusted local connection. Keep the same credentials for later tool calls.
@@ -351,10 +353,12 @@ lifetime unchanged. File IDs are temporary and can expire on restart.
 | `oxinfer_edit_image`, `oxinfer_generate_image`, `oxinfer_segment` | `image`, `mask` or `control_image` as supported |
 | `oxinfer_transcribe`, `oxinfer_translate`, `oxinfer_isolate_audio`, `oxinfer_depth`, `oxinfer_ocr` | `file`. Batches of audio can mix IDs and inline clips |
 | `oxinfer_speech` | `voice_reference` |
+| `oxinfer_world` | `image`, `depth_map`, `foreground_masks` and `sky_mask` |
 | `oxinfer_generate_video` | `first_frame`, `last_frame`, `references`, `audio_input` and LTX inputs such as `video_input`, `video_conditioning`, `conditioning_attention_mask` or `dubit` |
 
 Use `"file_mode":"reference"` for image generation and edits, speech,
-spoken chat, voice isolation, segmentation and depth. For video, set
+spoken chat, voice isolation, segmentation, depth, 3D exports and
+base64 embeddings. For video, set
 it when retrieving the completed content with `oxinfer_video_jobs`.
 For example, use `{"action":"content","id":"video_…","variant":"video","file_mode":"reference"}`.
 
