@@ -126,6 +126,41 @@ mod tests {
         B.get_or_init(|| CudaBackend::new(0).ok()).as_ref()
     }
 
+    /// Two full groups of eight spatial tiles and a tail, two output tiles, and
+    /// an odd last group of pixels in the normalization kernel.
+    #[test]
+    fn norm_then_convolution_handles_tile_tails() {
+        let Some(be) = backend() else { return };
+        let e = Engine::build(be).unwrap();
+        let (h, w, cin, cout) = (17, 67, 32, 128);
+        let x: Vec<f32> = (0..h * w * cin).map(|i| (i % 397) as f32 - 173.0).collect();
+        let norm = crate::gpu::unet::Norm {
+            gamma: &[1.0; 32],
+            beta: &[0.0; 32],
+            eps: 1e-5,
+            groups: 8,
+        };
+        // Repeat the frame's channels using only the center tap.
+        let mut ker = vec![0.0; 9 * cin * cout];
+        for c in 0..cout {
+            ker[(c * cin + c % cin) * 9 + 4] = 1.0;
+        }
+        let conv = crate::sd::ops::Conv::from_kernel(&ker, cout, cin, 3, None).unwrap();
+        let (a, y) = e
+            .pass(|p| {
+                let x = p.upload(&x, cin)?;
+                let a = p.group_norm(&norm, &x, h * w, true)?;
+                let y = p.conv(&conv, &[Some(&a)], h, w, 1, false, None, Out::Frame)?.0;
+                Ok((p.download(&a, h * w, cin)?, p.download(&y, h * w, cout)?))
+            })
+            .unwrap();
+        for (x, y) in a.chunks_exact(cin).zip(y.chunks_exact(cout)) {
+            for (v, want) in y.iter().zip(x.iter().cycle()) {
+                assert!((v - want).abs() < 1e-3, "{v} vs {want}");
+            }
+        }
+    }
+
     /// The device's decoder and encoder against the host's on the tiny Stable Diffusion 3.5
     /// release's VAE (group norms, a mid-block attention, ResNets with and without a shortcut
     /// projection, the (0, 1)-padded downsamplers; skipped without an NVIDIA GPU).

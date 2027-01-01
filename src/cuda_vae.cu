@@ -125,12 +125,13 @@ extern "C" __global__ void __launch_bounds__(256) vrms(const float* x, const flo
 
 // ---- group norm (diffusers' AutoencoderKL): the statistics in float64, in two steps.
 // part[chunk][group] = (sum, sum of squares) over the chunk's `chunk` pixels of the group's `cpg`
-// channels of x (`stride` floats per pixel). Grid (chunks, groups).
+// channels of x (`stride` floats per pixel). Grid (groups, chunks) so adjacent blocks
+// visit neighboring channels of the same pixels and share their cache lines.
 extern "C" __global__ void __launch_bounds__(256) vgn_part(const float* x, u32 stride, u32 cpg, u32 npix, u32 chunk, double* part) {
     __shared__ double rs[256];
     __shared__ double rq[256];
-    u32 tid = threadIdx.x, g = blockIdx.y;
-    u64 p0 = (u64)blockIdx.x * chunk, p1 = p0 + chunk < npix ? p0 + chunk : npix;
+    u32 tid = threadIdx.x, g = blockIdx.x;
+    u64 p0 = (u64)blockIdx.y * chunk, p1 = p0 + chunk < npix ? p0 + chunk : npix;
     double s = 0., q = 0.;
     for (u64 px = p0 + tid; px < p1; px += 256) {
         const float* r = x + px * stride + (u64)g * cpg;
@@ -151,7 +152,7 @@ extern "C" __global__ void __launch_bounds__(256) vgn_part(const float* x, u32 s
         __syncthreads();
     }
     if (tid == 0) {
-        double* o = part + 2 * ((u64)blockIdx.x * gridDim.y + g);
+        double* o = part + 2 * ((u64)blockIdx.y * gridDim.x + g);
         o[0] = rs[0];
         o[1] = rq[0];
     }
@@ -173,11 +174,14 @@ extern "C" __global__ void __launch_bounds__(32) vgn_fin(const double* part, u32
 }
 // out[pixel][ch] = (x - mean) rstd gamma[ch] + beta[ch] (then SiLU) for the `c` channels, zeros
 // after them up to `stride`; `gb`: gamma[stride] then beta[stride]. One warp per pixel.
-extern "C" __global__ void __launch_bounds__(256) vgn(const float* x, const float* st, const float* gb, float* out, u32 stride, u32 c, u32 cpg, u32 npix, u32 silu) {
+// For tensor core convolutions also write the pixel's largest magnitude, so finding
+// the frame's scale does not read the entire normalized frame again.
+extern "C" __global__ void __launch_bounds__(256) vgn(const float* x, const float* st, const float* gb, float* out, u32 stride, u32 c, u32 cpg, u32 npix, u32 silu, float* peak) {
     u32 pix = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (pix >= npix) return;
     const float* row = x + (u64)pix * stride;
     float* o = out + (u64)pix * stride;
+    float m = 0.f;
     for (u32 i = lane; i < stride; i += 32) {
         float a = 0.f;
         if (i < c) {
@@ -186,6 +190,12 @@ extern "C" __global__ void __launch_bounds__(256) vgn(const float* x, const floa
             if (silu) a = a / (1.f + expf(-a));
         }
         o[i] = a;
+        m = fmaxf(m, fabsf(a));
+    }
+    if (peak) {
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        if (lane == 0) peak[pix] = m;
     }
 }
 
@@ -283,7 +293,16 @@ __device__ __forceinline__ void vconv_h_body(const VConvHP& p) {
     __shared__ __align__(16) u32 Bs[64 * HLD];
     __shared__ __align__(16) u32 Bl[WLO ? 64 * HLD : 4];
     const u32 tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    const u32 t0 = blockIdx.x * 64, o0 = blockIdx.y * 64;
+    // Sweep the output channels every eight spatial tiles on 2D 3x3 layers.
+    // Adjacent blocks then reuse input pixels while they are still in L2. The
+    // last incomplete group (and small frames) keep the original tile order.
+    u32 t0 = blockIdx.x * 64, o0 = blockIdx.y * 64;
+    const u32 groups = gridDim.x / 8;
+    if (p.kt == 1 && p.k == 3 && blockIdx.x / 8 < groups) {
+        const u32 group = blockIdx.y * groups + blockIdx.x / 8;
+        t0 = ((group / gridDim.y) * 8 + blockIdx.x % 8) * 64;
+        o0 = (group % gridDim.y) * 64;
+    }
     const u32 lr = tid >> 1, lh = tid & 1;
     const u32 tok = t0 + lr;
     const bool tok_ok = tok < p.npix;

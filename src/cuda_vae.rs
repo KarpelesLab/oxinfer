@@ -823,10 +823,16 @@ impl<'p> Pass<'p, '_> {
         if let Some(m) = f.buf.max.borrow().as_ref() {
             return Ok(m.p);
         }
+        let m = self.reduce_max(f.buf.p, f.buf.floats)?;
+        let addr = m.p;
+        *f.buf.max.borrow_mut() = Some(m);
+        Ok(addr)
+    }
+
+    /// Largest magnitude of the frame, or of the per-pixel maxima from group norm.
+    fn reduce_max(&self, x: u64, n: usize) -> Result<Rc<Buf<'p>>> {
         const CHUNK: usize = 1 << 16;
-        let n = f.buf.floats;
-        let nb = n.div_ceil(CHUNK).max(1);
-        let (part, out) = (self.alloc(nb, 1)?, self.alloc(1, 1)?);
+        let out = self.alloc(1, 1)?;
         let launch = |x: u64, n: usize, chunk: usize, to: u64, blocks: usize| {
             let (n, chunk) = (n as u64, chunk as u64);
             let mut args = [
@@ -837,10 +843,15 @@ impl<'p> Pass<'p, '_> {
             ];
             self.go(self.e.max, (blocks as u32, 1), 256, &mut args)
         };
-        launch(f.buf.p, n, CHUNK, part.buf.p, nb)?;
-        launch(part.buf.p, nb, nb, out.buf.p, 1)?;
-        *f.buf.max.borrow_mut() = Some(out.buf.clone());
-        Ok(out.buf.p)
+        if n <= CHUNK {
+            launch(x, n, n, out.buf.p, 1)?;
+        } else {
+            let nb = n.div_ceil(CHUNK);
+            let part = self.alloc(nb, 1)?;
+            launch(x, n, CHUNK, part.buf.p, nb)?;
+            launch(part.buf.p, nb, nb, out.buf.p, 1)?;
+        }
+        Ok(out.buf)
     }
 
     /// Group norm of `x` over its `npix` pixels (`groups` groups of the `gamma.len()` channels,
@@ -872,7 +883,7 @@ impl<'p> Pass<'p, '_> {
         let (nc, gr, count, eps, sl) = (nchunk as u32, n.groups as u32, (npix * (c / n.groups)) as f64, n.eps, silu as u32);
         self.go(
             self.e.gn_part,
-            (nc, gr),
+            (gr, nc),
             256,
             &mut [
                 &x.buf.p as *const _ as *mut c_void,
@@ -896,6 +907,10 @@ impl<'p> Pass<'p, '_> {
                 &st.buf.p as *const _ as *mut c_void,
             ],
         )?;
+        // Every normalized SD frame feeds one or more convolutions. Have the norm
+        // record a maximum per pixel while its output is still in registers.
+        let peak = (!self.e.f32_only).then(|| self.alloc(npix, 1)).transpose()?;
+        let peak_addr = peak.as_ref().map_or(0, |p| p.buf.p);
         self.go(
             self.e.gn,
             (npix.div_ceil(8) as u32, 1),
@@ -910,8 +925,12 @@ impl<'p> Pass<'p, '_> {
                 &cpg as *const _ as *mut c_void,
                 &nu as *const _ as *mut c_void,
                 &sl as *const _ as *mut c_void,
+                &peak_addr as *const _ as *mut c_void,
             ],
         )?;
+        if let Some(peak) = peak {
+            *y.buf.max.borrow_mut() = Some(self.reduce_max(peak.buf.p, npix)?);
+        }
         Ok(y)
     }
 
