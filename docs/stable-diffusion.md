@@ -378,6 +378,21 @@ the input and output projections) or LoHa (`hada_w1_a`, `hada_w1_b`,
 element, then applies the strength once. Both paths support the original
 SDXL UNet names. Fixed and selectable adapters use the same merge code.
 
+**LoKr** uses a Kronecker product. The loader accepts full factors
+(`lokr_w1`, `lokr_w2`), factored matrices (the corresponding `_a` and `_b`
+keys), and a `lokr_t2` convolution core. For a LyCORIS pair of full
+matrices the file already carries the trained scale. For a decomposed
+factor the multiplier includes alpha divided by its rank. The merge
+expands only the two factors and applies the product directly to each
+output row.
+
+A check on SDXL Base 1.0 sampled seven rows per changed matrix at
+strength −0.625, including the last row and boundaries of merge tiles.
+The NumPy and Rust f32 results matched exactly for 722 LoHa matrices,
+700 full LoKr matrices, and an 876-matrix LoKr with factored layers
+and changes to both text encoders. Fixed and selectable loading gave
+the same pixels in the 512×512 single-step switching check on CUDA.
+
 Keys without a matching layer and unsupported variants such as full weight
 diffs are skipped and reported. A file with no matches, incompatible shapes or invalid
 DoRA magnitudes gives an error.

@@ -24,7 +24,7 @@ mod variants;
 use super::ops::Tensors;
 use crate::kernels::{for_chunks, recycle_local, scratch_local};
 use anyhow::{Context, Result, bail};
-use factors::{Delta, Names, Piece, Shape};
+use factors::{Delta, Kron, Names, Piece, Shape};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -91,6 +91,7 @@ impl Part {
 enum Role {
     LoRa(Piece),
     LoHa(usize, Piece),
+    LoKr(usize, Option<Piece>),
     Alpha,
     Magnitude,
 }
@@ -122,6 +123,13 @@ const SUFFIXES: &[(&str, Role)] = &[
     (".hada_w2_a", Role::LoHa(1, Piece::Up)),
     (".hada_w2_b", Role::LoHa(1, Piece::Down)),
     (".hada_t2", Role::LoHa(1, Piece::Core)),
+    (".lokr_w1", Role::LoKr(0, None)),
+    (".lokr_w2", Role::LoKr(1, None)),
+    (".lokr_w1_a", Role::LoKr(0, Some(Piece::Up))),
+    (".lokr_w1_b", Role::LoKr(0, Some(Piece::Down))),
+    (".lokr_w2_a", Role::LoKr(1, Some(Piece::Up))),
+    (".lokr_w2_b", Role::LoKr(1, Some(Piece::Down))),
+    (".lokr_t2", Role::LoKr(1, Some(Piece::Core))),
     (".alpha", Role::Alpha),
 ];
 
@@ -130,12 +138,14 @@ const SUFFIXES: &[(&str, Role)] = &[
 enum Layout {
     LoRa(Names),
     LoHa([Names; 2]),
+    LoKr([Kron; 2]),
 }
 
 impl Layout {
     fn shape(&self, t: &Tensors) -> Result<Shape> {
         match self {
             Self::LoRa(names) => names.shape(t, false),
+            Self::LoKr([a, b]) => a.combined(b, t),
             Self::LoHa([a, b]) => {
                 let first = a.shape(t, true)?;
                 anyhow::ensure!(b.shape(t, true)? == first, "mismatched LoHa factors");
@@ -147,6 +157,7 @@ impl Layout {
     fn load(&self, t: &Tensors) -> Result<Delta> {
         Ok(match self {
             Self::LoRa(names) => Delta::LowRank(names.load(t, false)?),
+            Self::LoKr([a, b]) => Delta::Kronecker(a.load(t)?, b.load(t)?),
             Self::LoHa([a, b]) => Delta::Hadamard(a.load(t, true)?, b.load(t, true)?),
         })
     }
@@ -163,6 +174,8 @@ struct Module {
     magnitude: Option<String>,
     /// The alpha from a PEFT `lora_adapter_metadata` header, for files without `.alpha` keys.
     meta_alpha: Option<f32>,
+    /// PEFT's explicit rank for LoKr when neither factor has a low-rank pair.
+    meta_rank: Option<usize>,
     rank_stabilized: bool,
     /// 0 not looked up yet, 1 matches nothing, 2 tied to a base weight.
     state: AtomicU8,
@@ -171,7 +184,17 @@ struct Module {
 
 impl Module {
     fn strength(&self, scale: f32, rank: usize, alpha: Option<f32>) -> f32 {
-        let rank = rank as f32;
+        // LyCORIS encodes a pair of full LoKr matrices with unit gain.
+        // Its stored alpha can be the original training dimension. PEFT
+        // directories instead carry both alpha and r in the config.
+        let rank = if rank == 0 {
+            let Some(r) = self.meta_rank.filter(|_| alpha.is_none()) else {
+                return scale;
+            };
+            r
+        } else {
+            rank
+        } as f32;
         let alpha = alpha.or(self.meta_alpha).unwrap_or(rank);
         scale * alpha / if self.rank_stabilized { rank.sqrt() } else { rank }
     }
@@ -246,6 +269,10 @@ fn peft_metadata(meta: &serde_json::Value, modules: &mut [Module], targets: &[(P
             .or_else(|| get("alpha"))
             .and_then(|v| v.as_f64())
             .map(|a| a as f32);
+        let rank = get("r")
+            .and_then(|v| v.as_u64())
+            .and_then(|r| usize::try_from(r).ok())
+            .filter(|&r| r > 0);
         let rs = get("use_rslora").and_then(|v| v.as_bool()).unwrap_or(false);
         let patterns = get("alpha_pattern").and_then(|v| v.as_object()).filter(|p| !p.is_empty());
         let mut pending = Vec::new();
@@ -254,6 +281,7 @@ fn peft_metadata(meta: &serde_json::Value, modules: &mut [Module], targets: &[(P
                 continue;
             }
             m.rank_stabilized = rs;
+            m.meta_rank = rank;
             if m.alpha.is_none() {
                 m.meta_alpha = alpha;
                 if patterns.is_some() {
@@ -341,6 +369,15 @@ impl Loras {
                         };
                         names[i].slot(piece)
                     }
+                    Role::LoKr(i, piece) => {
+                        let Layout::LoKr(names) = m.layout.get_or_insert_with(|| Layout::LoKr(Default::default())) else {
+                            bail!("mixed adapter layouts for {prefix}");
+                        };
+                        match piece {
+                            Some(part) => names[i].pair.slot(part),
+                            None => &mut names[i].full,
+                        }
+                    }
                     Role::Alpha => &mut m.alpha,
                     Role::Magnitude => &mut m.magnitude,
                 };
@@ -380,6 +417,7 @@ impl Loras {
                         odd.extend([n.down.clone(), n.up.clone(), m.alpha].into_iter().flatten());
                         continue;
                     }
+                    Some(Layout::LoKr(n)) if !n.iter().all(Kron::complete) => bail!("LoKr {prefix}: incomplete or conflicting factors"),
                     Some(Layout::LoHa(n)) if !n.iter().all(Names::complete) => bail!("LoHa {prefix}: incomplete factors"),
                     _ => {}
                 }

@@ -129,6 +129,7 @@ impl Product {
 pub(super) enum Delta {
     LowRank(Product),
     Hadamard(Product, Product),
+    Kronecker(Matrix, Matrix),
 }
 
 impl Delta {
@@ -140,6 +141,20 @@ impl Delta {
         let n = block.len() / cols;
         debug_assert!(n <= ROWS && block.len().is_multiple_of(cols));
         let (a, b) = match self {
+            Self::Kronecker(a, b) => {
+                // Each output row is one row of B repeated for each
+                // column of A, multiplied by that entry of A.
+                for (i, row) in block.chunks_exact_mut(cols).enumerate() {
+                    let r = first + i;
+                    let y = b.row(r % b.rows);
+                    for (&x, dst) in a.row(r / b.rows).iter().zip(row.chunks_exact_mut(y.len())) {
+                        for (w, &v) in dst.iter_mut().zip(y) {
+                            *w += scale * (x * v);
+                        }
+                    }
+                }
+                return;
+            }
             Self::LowRank(a) => (a, None),
             Self::Hadamard(a, b) => (a, Some(b)),
         };
@@ -161,5 +176,93 @@ impl Delta {
             }
         }
         recycle_local(buf);
+    }
+}
+
+/// Either half of a Kronecker product may have been factored in turn.
+/// The second half carries the convolution axes, when present.
+#[derive(Default)]
+pub(super) struct Kron {
+    pub full: Option<String>,
+    pub pair: Names,
+}
+
+impl Kron {
+    pub fn complete(&self) -> bool {
+        if self.full.is_some() {
+            self.pair.down.is_none() && self.pair.up.is_none() && self.pair.core.is_none()
+        } else {
+            self.pair.complete()
+        }
+    }
+
+    fn shape(&self, t: &Tensors) -> Result<Shape> {
+        let Some(name) = &self.full else { return self.pair.shape(t, true) };
+        let dims = t.shape(name)?;
+        let (out, cols) = matrix_shape(&dims).context("invalid LoKr matrix")?;
+        let spatial = match dims.as_slice() {
+            [_, _] => None,
+            [_, _, h, w] => Some((*h, *w)),
+            _ => anyhow::bail!("invalid LoKr matrix {dims:?}"),
+        };
+        Ok(Shape {
+            out,
+            cols,
+            spatial,
+            rank: 0,
+        })
+    }
+
+    pub fn combined(&self, other: &Self, t: &Tensors) -> Result<Shape> {
+        let a = self.shape(t)?;
+        let b = other.shape(t)?;
+        ensure!(a.spatial.is_none(), "unexpected LoKr spatial axes on the first factor");
+        ensure!(a.rank == 0 || b.rank == 0 || a.rank == b.rank, "inconsistent LoKr ranks");
+        let out = a.out.checked_mul(b.out).context("LoKr height overflow")?;
+        let cols = a.cols.checked_mul(b.cols).context("LoKr width overflow")?;
+        ensure!(
+            out.checked_mul(cols).is_some_and(|n| n <= isize::MAX as usize / 4),
+            "LoKr matrix too large"
+        );
+        Ok(Shape {
+            out,
+            cols,
+            rank: a.rank.max(b.rank),
+            spatial: b.spatial,
+        })
+    }
+
+    pub fn load(&self, t: &Tensors) -> Result<Matrix> {
+        let s = self.shape(t)?;
+        let data = if let Some(name) = &self.full {
+            t.f32(name)?
+        } else {
+            // Materialize the small factor once, never its Kronecker product.
+            let product = self.pair.load(t, true)?;
+            let mut data = vec![0.; s.out * s.cols];
+            let batch = ROWS.min(s.out);
+            let parallel = data.len() >= 16384;
+            crate::kernels::for_chunks(&mut data, batch * s.cols, parallel, |j, tile| {
+                product.tile(j * batch, s.cols, 0, s.cols, tile);
+            });
+            data
+        };
+        Ok(Matrix {
+            rows: s.out,
+            cols: s.cols,
+            data,
+        })
+    }
+}
+
+pub(super) struct Matrix {
+    rows: usize,
+    cols: usize,
+    data: Vec<f32>,
+}
+
+impl Matrix {
+    fn row(&self, i: usize) -> &[f32] {
+        &self.data[i * self.cols..][..self.cols]
     }
 }

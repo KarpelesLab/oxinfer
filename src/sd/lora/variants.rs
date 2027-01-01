@@ -97,3 +97,58 @@ fn loha_multiplies_both_products_before_scaling() -> Result<()> {
     assert!(patched(&[rows, cols], &t, 1.).is_err());
     Ok(())
 }
+
+#[test]
+fn lokr_full_and_factored_leave_the_same_kronecker_product() -> Result<()> {
+    for left in [false, true] {
+        for right in [false, true] {
+            let mut t = Writer::new(6);
+            for (k, factored, rows, cols) in [(1, left, 3, 2), (2, right, 5, 4)] {
+                let a = (0..rows).map(|x| x as f32 + 1.).collect::<Vec<_>>();
+                let b = (0..cols).map(|i| i as f32 - 1.).collect::<Vec<_>>();
+                let name = format!("lycoris_layer.lokr_w{k}");
+                if factored {
+                    t.list.push((format!("{name}_a"), vec![rows, 1], a));
+                    t.list.push((format!("{name}_b"), vec![1, cols], b));
+                } else {
+                    let w = (0..rows * cols).map(|i| a[i / cols] * b[i % cols]).collect();
+                    t.list.push((name, vec![rows, cols], w));
+                }
+            }
+            t.add("lycoris_layer.alpha", &[1], 0., 2.);
+            let weights = patched(&[15, 8], &t, -0.5)?;
+            let scale = if left || right { -1. } else { -0.5 };
+            for (i, &v) in weights.iter().enumerate() {
+                let (r, c) = (i / 8, i % 8);
+                let a = (r / 5 + 1) as f32 * ((c / 4) as f32 - 1.);
+                let b = (r % 5 + 1) as f32 * ((c % 4) as f32 - 1.);
+                assert_eq!(v, 0.25 + scale * a * b);
+            }
+            assert!(patched(&[5, 24], &t, 1.).is_err());
+            // A full factor and its decomposition are mutually exclusive.
+            // Adding a duplicate key would only overwrite the original tensor.
+            if left {
+                t.add("lycoris_layer.lokr_w1", &[3, 2], 0., 1.);
+            } else {
+                t.add("lycoris_layer.lokr_w1_b", &[1, 2], 0., 1.);
+            }
+            assert!(patched(&[15, 8], &t, 1.).is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn lokr_spatial_core_uses_the_right_factor() -> Result<()> {
+    let mut t = Writer::new(6);
+    t.list.push(("unet.layer.lokr_w1".into(), vec![1, 2], vec![1., -1.]));
+    t.list.push(("unet.layer.lokr_w2_a".into(), vec![1, 2], vec![1., 3.]));
+    t.list.push(("unet.layer.lokr_w2_b".into(), vec![1, 1], vec![2.]));
+    t.list.push(("unet.layer.lokr_t2".into(), vec![1, 1, 1, 2], vec![-1., 1.]));
+    assert_eq!(
+        patched(&[2, 2, 1, 2], &t, 0.5)?,
+        [-0.75, 1.25, 1.25, -0.75, -2.75, 3.25, 3.25, -2.75]
+    );
+    assert!(patched(&[2, 2, 2, 1], &t, 0.5).is_err());
+    Ok(())
+}
