@@ -1873,6 +1873,48 @@ fn affine_q4<'a, const MLX: bool>(
     }
 }
 
+/// Symmetric compressed-tensors INT4 already uses Q4_0's offset of eight.
+/// Rearrange the nibbles and repeat each group's scale for its 32-value blocks.
+pub(crate) fn from_symmetric_q4(packed: &[u8], scales: &[u16], n_out: usize, n_in: usize, group: usize) -> Q4Matrix {
+    let n = n_out.checked_mul(n_in).expect("Q4 dimensions overflow");
+    assert!(group != 0 && group.is_multiple_of(QBLOCK) && n_in.is_multiple_of(group));
+    assert_eq!(packed.len(), n / 2);
+    assert_eq!(scales.len(), n / group);
+    let mut q = PageVec::<u8>::zeroed(n / 2);
+    let mut sc = PageVec::<u16>::zeroed(n / QBLOCK);
+    let (qp, sp) = (SendPtr(q.as_mut_ptr()), SendPtr(sc.as_mut_ptr()));
+    let per = (256 * 1024 / group).max(1);
+    let repeat = group / QBLOCK;
+    pool::run(scales.len().div_ceil(per), &|task| {
+        let start = task * per;
+        let size = (scales.len() - start).min(per);
+        let src = &packed[start * group / 2..][..size * group / 2];
+        // SAFETY: disjoint ranges of complete groups in each destination.
+        let (dst, out) = unsafe {
+            (
+                std::slice::from_raw_parts_mut(qp.get().add(start * group / 2), src.len()),
+                std::slice::from_raw_parts_mut(sp.get().add(start * repeat), size * repeat),
+            )
+        };
+        for (block, &scale) in out.chunks_exact_mut(repeat).zip(&scales[start..]) {
+            block.fill(scale);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if crate::kernels::simd::avx2() {
+            // SAFETY: feature checked, equal lengths in whole blocks.
+            return unsafe { x86::repack(src, dst) };
+        }
+        repack(src, dst);
+    });
+    Q4Matrix {
+        q: q.into(),
+        scales: sc.into(),
+        n_out,
+        n_in,
+        offsets: None,
+    }
+}
+
 fn repack(src: &[u8], dst: &mut [u8]) {
     for (p, q) in src.as_chunks::<16>().0.iter().zip(dst.as_chunks_mut::<16>().0) {
         for j in 0..8 {

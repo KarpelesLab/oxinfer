@@ -50,12 +50,12 @@ impl Quant {
         }
     }
     /// The precision a pre-quantized checkpoint was written with (overrides `--quant`).
-    /// MLX checkpoints count as Q4 (their 4-bit matrices load as affine Q4).
+    /// MLX and compressed-tensors GPTQ checkpoints count as Q4.
     pub fn stored(files: &ModelFiles) -> Option<Quant> {
         files
             .metadata("oxinfer_quant")
             .and_then(Quant::parse)
-            .or_else(|| files.is_mlx().then_some(Quant::Q4))
+            .or_else(|| (files.is_mlx() || files.is_gptq()).then_some(Quant::Q4))
             // (Muse Glimmer's INT4 release: packed 4-bit codes, loaded as affine Q4.)
             .or_else(|| files.has("lm_head.weight_packed").then_some(Quant::Q4))
     }
@@ -408,6 +408,9 @@ impl<'a> Table<'a> {
         if let Some(t) = crate::comfy_quant::table(files, full, rows, cols)? {
             return Ok(t);
         }
+        if let Some(m) = files.gptq_q4(full, rows, cols)? {
+            return Ok(Table::Q4(m));
+        }
         if let Some(m) = crate::glimmer::packed_q4(files, full, rows, cols)? {
             return Ok(Table::Q4(m));
         }
@@ -427,6 +430,7 @@ impl<'a> Table<'a> {
         if info.shape.iter().product::<usize>() != rows * cols {
             bail!("tensor {full} has shape {:?}, expected [{rows}, {cols}]", info.shape);
         }
+        let store_as = if files.is_gptq() { Quant::Bf16 } else { store_as };
         if let Some((kind, bytes)) = planned_float(files, full, store_as)? {
             return Table::from_gguf(kind, bytes, rows, cols);
         }
@@ -494,6 +498,9 @@ fn load_lin_stored<'a>(files: &'a ModelFiles, full: &str, n_out: usize, n_in: us
     if let Some(l) = crate::comfy_quant::lin(files, full, n_out, n_in)? {
         return Ok(l);
     }
+    if let Some(m) = files.gptq_q4(full, n_out, n_in)? {
+        return Ok(Lin::q4(m));
+    }
     // Muse Glimmer's INT4 release: packed codes with a fractional zero point, as affine Q4.
     if let Some(m) = crate::glimmer::packed_q4(files, full, n_out, n_in)? {
         return Ok(Lin::q4(m));
@@ -540,6 +547,8 @@ fn load_lin_stored<'a>(files: &'a ModelFiles, full: &str, n_out: usize, n_in: us
         }
         return Ok(Lin::gguf(fp8_matrix(files, full, n_out, n_in)?));
     }
+    // The GPTQ recipe intentionally leaves sensitive layers in floating point.
+    let q = if files.is_gptq() { Quant::Bf16 } else { q };
     if let Some((kind, bytes)) = planned_float(files, full, q)? {
         return Lin::from_gguf(kind, bytes, n_out, n_in);
     }
@@ -1059,6 +1068,8 @@ pub fn load_lin_experts<'a>(files: &'a ModelFiles, full: &str, n_exp: usize, n_o
     if info.shape != [n_exp, n_out, n_in] && info.shape != [n_exp * n_out, n_in] {
         bail!("tensor {full} has shape {:?}, expected [{n_exp}, {n_out}, {n_in}]", info.shape);
     }
+    // The GPTQ recipe intentionally leaves sensitive layers in floating point.
+    let q = if files.is_gptq() { Quant::Bf16 } else { q };
     if let Some((kind, bytes)) = planned_float(files, full, q)? {
         if n_exp == 0 || bytes.is_empty() || !bytes.len().is_multiple_of(n_exp) {
             bail!("{full}: invalid float expert stack");

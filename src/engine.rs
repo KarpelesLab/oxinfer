@@ -1560,7 +1560,7 @@ pub struct ModelInfo {
     pub vocab_size: usize,
     /// Precision of the streamed weights (Core ML models: `Bf16`, meaningless there).
     pub quant: Quant,
-    /// Checkpoint format: "gguf", "mlx", "oxinfer" (pre-quantized), "safetensors", "coreml" or
+    /// Checkpoint format: "gguf", "mlx", "compressed-tensors", "oxinfer" (pre-quantized), "safetensors", "coreml" or
     /// "lookatmyquant" (a packed split or whole checkpoint, [`crate::lamq`]).
     pub format: &'static str,
     pub checkpoint_bytes: u64,
@@ -4075,6 +4075,8 @@ impl Engine {
             "lookatmyquant"
         } else if files.is_mlx() {
             "mlx"
+        } else if files.is_gptq() {
+            "compressed-tensors"
         } else if Quant::stored(files).is_some() {
             "oxinfer"
         } else {

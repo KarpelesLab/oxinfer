@@ -2,6 +2,7 @@
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub mod dfloat;
+mod gptq;
 
 use crate::pool;
 use crate::quant::PageVec;
@@ -1007,6 +1008,8 @@ pub struct ModelFiles {
     /// A LookAtMyQuant pack ([`crate::lamq`]): its packed weights, beside the steering file's
     /// tensors (this checkpoint's own).
     lamq: Option<Box<crate::lamq::Pack>>,
+    /// Symmetric W4A16, with one scale per group of input channels.
+    gptq_group: Option<usize>,
 }
 
 /// Maximum shard size written by `write_quantized`.
@@ -1280,6 +1283,7 @@ impl ModelFiles {
             discarded: Mutex::new(Default::default()),
             interleaved: Mutex::new(Default::default()),
             lamq: None,
+            gptq_group: None,
         }
     }
 
@@ -1288,11 +1292,13 @@ impl ModelFiles {
     pub fn open_file(path: &Path, in_memory: bool) -> Result<Self> {
         let shard = SafeTensors::open(path, in_memory)?;
         let index = shard.names().map(|n| (n.clone(), 0)).collect();
-        Ok(Self {
+        let mut files = Self {
             shards: vec![shard],
             index,
             ..Self::empty()
-        })
+        };
+        files.detect_gptq(path)?;
+        Ok(files)
     }
 
     /// Opens the checkpoint in directory `dir` (safetensors, sharded or not, or
@@ -1367,6 +1373,7 @@ impl ModelFiles {
                 discarded: Mutex::new(Default::default()),
                 interleaved: Mutex::new(Default::default()),
                 lamq: None,
+                gptq_group: None,
             });
         }
         // A `.safetensors` file given directly (a sidecar such as MiniMax-H3-Image's PDD heads).
@@ -1457,7 +1464,9 @@ impl ModelFiles {
             discarded: Mutex::new(Default::default()),
             interleaved: Mutex::new(Default::default()),
             lamq: None,
+            gptq_group: None,
         };
+        files.detect_gptq(dir)?;
         if files.has(crate::glimmer::ora::SIGNS) {
             let cfg = serde_json::from_slice(&crate::fsx::read(&dir.join("config.json"))?)?;
             crate::glimmer::ora::validate(&cfg)?;
@@ -2398,6 +2407,9 @@ impl ModelFiles {
         }
         if self.is_mlx() {
             bail!("--save-quantized does not convert MLX checkpoints; load them directly instead");
+        }
+        if self.is_gptq() {
+            bail!("--save-quantized does not convert compressed-tensors GPTQ checkpoints, load them directly");
         }
         let touched = self.touched.lock().unwrap().clone();
         let uses = self.uses.lock().unwrap().clone();
