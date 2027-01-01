@@ -17,7 +17,7 @@ pub(super) mod skycua;
 use super::cluster::{Cluster, link::Link, place};
 use super::tls_client::{self, Https, Known, Scheme, Target};
 use super::watch::{self, WatchOptions};
-use super::{Api, ApiError, ApiRequest, ApiResponse, Kind, Output, activity, learn};
+use super::{Api, ApiError, ApiRequest, ApiResponse, ApiResult, Kind, Output, activity, learn};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
@@ -261,6 +261,15 @@ impl PeerModel {
 
     fn downloaded(&self) -> bool {
         self.loaded || self.entry["on_disk"] == true
+    }
+
+    /// Earlier servers ignore unknown image parameters. Only an explicit list for this
+    /// exact alias establishes adapter support, including on a standby machine.
+    fn offers_loras(&self, ids: &[String]) -> bool {
+        ids.is_empty()
+            || self.entry["lora_ids"]
+                .as_array()
+                .is_some_and(|offered| self.entry["kind"] == "image" && ids.iter().all(|id| offered.iter().any(|v| v == id.as_str())))
     }
 
     /// The requests it had, when it last said, that server `me` (this one) did not send it.
@@ -2699,7 +2708,7 @@ impl Peers {
 
     /// Where a request runs (None: here, as if there were no other machine). `user`: the
     /// request is a user key's, and goes only where the model is loaded or on disk.
-    pub fn plan(self: &Arc<Self>, api: &Api, req: &ApiRequest, path: &str, user: bool) -> Option<Plan> {
+    pub fn plan(self: &Arc<Self>, api: &Api, req: &ApiRequest, path: &str, user: bool) -> ApiResult<Option<Plan>> {
         let list = self.peers();
         if !list.iter().any(|p| !p.is_gone())
             || !req.method.eq_ignore_ascii_case("POST")
@@ -2707,30 +2716,46 @@ impl Peers {
             || path.starts_with("/v1/videos")
             || path.starts_with("/v1/cluster/")
         {
-            return None;
+            return Ok(None);
         }
         if req.forwarded.is_some() {
-            return self.plan_forwarded(api, req, path, user);
+            return Ok(self.plan_forwarded(api, req, path, user));
         }
-        let name = super::requested_model(req)?;
+        let Some(name) = super::requested_model(req) else { return Ok(None) };
+        let loras = super::media::requested_loras(req, path)?;
         // What the members said a while ago is asked again first.
         self.freshen(api);
         // (`MODEL@PROFILE`, unless a machine lists that very name.)
         let listed = |id: &str| api.models.lookup(id).is_some() || list.iter().any(|p| p.model(id).is_some());
         let (model, profile) = match learn::base_model(&name) {
-            base if base != name && !listed(&name) => (base.to_string(), Some(name[base.len() + 1..].to_string())),
+            base if loras.is_empty() && base != name && !listed(&name) => (base.to_string(), Some(name[base.len() + 1..].to_string())),
             _ => (name.clone(), None),
         };
-        let local = api.models.status().into_iter().find(|m| m.spec.id == model);
+        let local = api.models.status().into_iter().find(|m| m.spec.id == model).filter(|m| {
+            if loras.is_empty() {
+                return true;
+            }
+            let ids = api.models.sd_lora_ids(&m.spec.id);
+            loras.iter().all(|id| ids.contains(&id.as_str())) && (!user || m.loaded || api.models.downloaded(&m.spec))
+        });
         // Send screenshots only to peers that advertised the policy for this ID.
         let remote: Vec<Option<PeerModel>> = list
             .iter()
-            .map(|p| p.model(&model).filter(|m| path != "/v1/cua/act" || m.entry["runtime"] == "skycua"))
+            .map(|p| {
+                p.model(&model)
+                    .filter(|m| loras.is_empty() || !user || m.downloaded())
+                    .filter(|m| (path != "/v1/cua/act" || m.entry["runtime"] == "skycua") && m.offers_loras(&loras))
+            })
             .collect();
         if local.is_none() && remote.iter().all(Option::is_none) {
+            // Never fall back to auto-listing a bare checkpoint or forwarding to an
+            // older release that would silently generate without the adapters.
+            if !loras.is_empty() {
+                return Err(ApiError::bad("No available server has this model with every requested LoRA. Choose IDs from lora_ids registered together on one server.").param("loras"));
+            }
             // Only a peer that does not answer now has it: an error that says so, not a 404.
             if list.iter().any(|p| p.had(&model)) {
-                return Some(Plan {
+                return Ok(Some(Plan {
                     order: Vec::new(),
                     model,
                     key: None,
@@ -2739,15 +2764,15 @@ impl Peers {
                     hops: 0,
                     started: None,
                     first: Default::default(),
-                });
+                }));
             }
-            return self.plan_auto(api, req, path, &model, user);
+            return Ok(self.plan_auto(api, req, path, &model, user));
         }
         // Listed here alone: here, as without peers; in a cluster, a plan of this machine all
         // the same, so that a request that waits here may still go to a copy of the model
         // another member loads meanwhile ([`Peers::offload`]).
         if remote.iter().all(Option::is_none) && (api.cluster.others() == 0 || profile.is_some()) {
-            return None;
+            return Ok(None);
         }
         // A profile lives in one machine's learn directory: always the same machine, the first
         // that has the profile, else the first that lists the model.
@@ -2758,8 +2783,10 @@ impl Peers {
             };
             let lists = |i: usize| if i == 0 { local.is_some() } else { remote[i - 1].is_some() };
             let all = 0..=list.len();
-            let at = all.clone().find(|&i| has(i)).or_else(|| all.clone().find(|&i| lists(i)))?;
-            return Some(Plan {
+            let Some(at) = all.clone().find(|&i| has(i)).or_else(|| all.clone().find(|&i| lists(i))) else {
+                return Ok(None);
+            };
+            return Ok(Some(Plan {
                 order: vec![at],
                 model,
                 key: None,
@@ -2768,7 +2795,7 @@ impl Peers {
                 hops: 0,
                 started: None,
                 first: Default::default(),
-            });
+            }));
         }
         let (key, started) = self.route_conversation(req, path, &model, api.opts.prompt_clock.now());
         // One request at a time from here to its count on the machine chosen.
@@ -2900,7 +2927,7 @@ impl Peers {
         let order: Vec<usize> = cands.into_iter().map(|c| c.at).collect();
         let key = key.filter(|_| !counting(path));
         let first = order.first().map(|&at| self.guard(key, at, &model));
-        Some(Plan {
+        Ok(Some(Plan {
             order,
             model,
             key,
@@ -2909,7 +2936,7 @@ impl Peers {
             hops: 0,
             started,
             first: Mutex::new(first),
-        })
+        }))
     }
 
     /// A request another server forwarded here: it runs here, as always. As a plan of this
@@ -3243,7 +3270,8 @@ impl Peers {
     /// soon. From this machine's own queue and what the others last said of theirs.
     pub(crate) fn offload(&self, api: &Api, model: &str, task: &activity::Task) -> Option<(usize, String)> {
         let me = task.snapshot();
-        if me.stage != activity::Stage::Queued || me.cancelling {
+        // Image plans have already selected the machines with all the named adapters.
+        if me.stage != activity::Stage::Queued || me.cancelling || me.kind == "image" {
             return None;
         }
         let reqs = api.activity.requests();
@@ -4207,23 +4235,66 @@ mod tests {
         assert!(decide(speed_here(&[], None, &[100.0], o)).is_none(), "{:?}", decide(100.0));
     }
 
-    #[test]
-    fn peer_adapters_are_public_ids_from_eligible_copies_only() {
+    fn image_peers(rows: [Value; 3]) -> Arc<Peers> {
         let peers = Peers::new(
             &crate::server::ServerOptions::from_pairs("peer=127.0.0.1:1,key=a;peer=127.0.0.1:2,key=b;peer=127.0.0.1:3,key=c").unwrap(),
         )
         .unwrap();
-        let rows = [
-            json!({"id":"paint","kind":"image","lora_ids":["ink","/private/file",42],"on_disk":false}),
-            json!({"id":"paint","kind":"image","lora_ids":["wash","ink"],"loaded":true}),
-            json!({"id":"paint","kind":"image","lora_ids":["extra"],"on_disk":false}),
-        ];
         for (p, row) in peers.peers().iter().zip(rows) {
             assert!(p.pushed(&json!({"object":"cluster.node","models":[row]})));
             lock(&p.st).up = true;
         }
+        peers
+    }
+
+    #[test]
+    fn peer_adapters_are_public_ids_from_eligible_copies_only() {
+        let peers = image_peers([
+            json!({"id":"paint","kind":"image","lora_ids":["ink","/private/file",42],"on_disk":false}),
+            json!({"id":"paint","kind":"image","lora_ids":["wash","ink"],"loaded":true}),
+            json!({"id":"paint","kind":"image","lora_ids":["extra"],"on_disk":false}),
+        ]);
         assert_eq!(peers.models(false)[0].1["lora_ids"], json!(["extra", "ink", "wash"]));
         assert_eq!(peers.models(true)[0].1["lora_ids"], json!(["ink", "wash"]));
+    }
+
+    #[test]
+    fn only_peers_advertising_the_whole_lora_selection_can_take_an_image_request() {
+        let api =
+            Api::new(crate::server::ServerOptions::from_pairs("web=0;update_check=0;keys_dir=none;learn_dir=none;log=0").unwrap()).unwrap();
+        let peers = image_peers([
+            // An old server, even with a load option that looks like a registration.
+            json!({"id":"paint","kind":"image","loaded":true,"options":{"lora.ink":"local","lora.wash":"local"}}),
+            json!({"id":"paint","kind":"image","loaded":true,"lora_ids":["ink","blue"]}),
+            json!({"id":"paint","kind":"image","on_disk":true,"lora_ids":["wash","ink"]}),
+        ]);
+        let order = |req: ApiRequest| peers.plan(&api, &req, &req.path, true).map(|p| p.unwrap().order);
+        let ask = |loras: Value| {
+            let body = json!({"model":"paint","prompt":"a lake","loras":loras});
+            order(ApiRequest::new(
+                "POST",
+                "/v1/images/generations",
+                Some("application/json"),
+                body.to_string().into_bytes(),
+            ))
+        };
+        let pair = json!([{"id":"ink"},{"id":"wash","scale":-0.5}]);
+        assert_eq!(ask(pair.clone()).unwrap(), [3]);
+        let form = format!(
+            "--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\npaint\r\n--B\r\nContent-Disposition: form-data; name=\"loras\"\r\n\r\n{pair}\r\n--B--\r\n"
+        );
+        let req = ApiRequest::new(
+            "POST",
+            "/v1/images/edits",
+            Some("multipart/form-data; boundary=B"),
+            form.into_bytes(),
+        );
+        assert_eq!(order(req).unwrap(), [3]);
+        for ids in [json!([{"id":"blue"},{"id":"wash"}]), json!([{"id":"unknown"}])] {
+            let err = ask(ids).unwrap_err();
+            assert_eq!((err.status, err.param), (400, Some("loras")));
+        }
+        assert!(ask(json!([])).unwrap().contains(&1));
     }
 
     #[test]

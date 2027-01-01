@@ -176,6 +176,79 @@ fn janus_chat_resolves_a_signed_upload_on_another_member() {
     assert_eq!(stored["choices"], inline["choices"]);
 }
 
+/// The same model ID has different adapter files on two machines. Generate
+/// on the one that offers the requested pair, then use the signed result from
+/// the other endpoint in an MCP edit that switches both adapter and worker.
+#[cfg(feature = "media")]
+#[test]
+fn image_loras_across_members_and_signed_file_edits() {
+    let tmp = state_dir("files-loras");
+    let model = tmp.join("tiny");
+    let adapter = tmp.join("private-adapter.safetensors");
+    let common = tmp.join("private-common.safetensors");
+    crate::sd::tiny::write_pipeline(&model).unwrap();
+    crate::sd::tiny::write_lora(&adapter).unwrap();
+    crate::sd::tiny::write_lora(&common).unwrap();
+    let member = |name: &str| {
+        keyed_in(&tmp, name, |o| {
+            o.set("threads", "2").unwrap();
+            o.set(
+                "model",
+                &format!(
+                    "paint={},device=cpu,lora.{name}={},lora.common={}",
+                    model.display(),
+                    adapter.display(),
+                    common.display()
+                ),
+            )
+            .unwrap();
+        })
+    };
+    let ink = member("ink");
+    let glow = member("glow");
+    glow.join(&ink);
+    let user = make_key(&ink, "artist", "user", None);
+    wait_for("both members advertise their copies and accept the user key", || {
+        ink.api.peers.has_downloaded("paint") && glow.api.peers.has_downloaded("paint") && role_on(&glow, &user) == Some("user")
+    });
+    for n in [&ink, &glow] {
+        for path in ["/v1/models", "/v1/cluster/models", "/v1/cluster/models?view=inventory"] {
+            let (status, list) = request_as(n.addr(), "GET", path, "", Some(&user));
+            assert_eq!(status, 200);
+            let rows = list.get("data").unwrap_or(&list["models"]);
+            let paint = rows.as_array().unwrap().iter().find(|m| m["id"] == "paint").unwrap();
+            assert_eq!(paint["lora_ids"], json!(["common", "glow", "ink"]));
+            assert!(paint.get("options").is_none() && !paint.to_string().contains("private-"));
+        }
+    }
+    let details = model_of(&catalogue(&ink), "paint").unwrap();
+    assert_eq!(details["lora_ids"], json!(["common", "glow", "ink"]));
+    assert_eq!(details["members"][0]["lora_ids"], json!(["common", "ink"]));
+    let generate = |ids: Value| {
+        let body = json!({"model":"paint","prompt":"lake","steps":2,"size":"64x64","seed":11,"loras":ids,"file_mode":"reference"});
+        request_as(ink.addr(), "POST", "/v1/images/generations", &body.to_string(), Some(&user))
+    };
+    let (status, denied) = generate(json!([{"id":"ink"},{"id":"glow"}]));
+    assert_eq!((status, denied["error"]["param"].as_str()), (400, Some("loras")));
+    assert!(!loaded(&ink, "paint") && !loaded(&glow, "paint"));
+    let pair = json!([{"id":"common","scale":0.25},{"id":"glow","scale":0.5}]);
+    let (status, generated) = generate(pair.clone());
+    assert_eq!(status, 200, "{}", generated["error"]);
+    let image = &generated["data"][0];
+    assert_eq!(image["node_id"], glow.id());
+    assert_eq!(image["loras"], pair);
+    let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"oxinfer_edit_image","arguments":{
+        "model":"paint","image":image["file_id"],"prompt":"hills","size":"64x64","steps":2,"strength":1.0,"seed":22,
+        "file_mode":"reference","loras":[{"id":"ink","scale":-0.5}]
+    }}});
+    let (status, response) = request_as(glow.addr(), "POST", "/mcp", &request.to_string(), Some(&user));
+    let result = &response["result"]["structuredContent"];
+    assert_eq!(status, 200, "{}", result["error"]);
+    assert_ne!(response["result"]["isError"], true, "{}", result["error"]);
+    assert_eq!(result["data"][0]["node_id"], ink.id());
+    assert_eq!(result["data"][0]["loras"], json!([{"id":"ink","scale":-0.5}]));
+}
+
 /// The node doing the work is reachable only through its reverse links.
 /// The user's key owns the job on both listeners and the signed exports.
 #[cfg(feature = "media")]

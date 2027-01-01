@@ -1958,7 +1958,7 @@ impl Api {
         let plan = if local.is_some() {
             None
         } else {
-            self.peers.plan(self, req, &path, user).map(Arc::new)
+            self.peers.plan(self, req, &path, user)?.map(Arc::new)
         };
         if plan.as_ref().is_none_or(|p| p.order.first() == Some(&0) && !p.auto) {
             self.admit(req, user)?;

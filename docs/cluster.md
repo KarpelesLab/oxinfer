@@ -1377,7 +1377,31 @@ names and IDs, the local flag and state. It gets no memory or disk figures.
 - `downloads[]`: the downloads of every member, the running ones and those that ended in the
   last ten minutes, as `GET /api/web/downloads/{id}` without the file list, with the member.
 
-`/v1/models` is unchanged: the listed models, with the members that list each.
+`/v1/models` shows the listed models and which members list each one.
+
+#### Stable Diffusion adapters
+
+Register each optional LoRA on the machine that holds the file using
+`lora.ID=FILE` in its model options. For a shared alias, use the same ID
+for the same adapter across machines. `GET /v1/models` and both full and
+inventory views of `GET /v1/cluster/models` include the union of `lora_ids`
+for each alias. A user key sees IDs from copies that are loaded or on
+disk. The full administrator view also lists the IDs on each
+`models[].members[]` entry.
+
+Generate or edit with an ordered `loras` array. For example, if only one
+worker has both `ink` and `lighting`, this request goes to that worker
+even if a different machine already has the base model loaded.
+
+```json
+{"model":"paint","prompt":"A mountain village","loras":[{"id":"ink","scale":0.7},{"id":"lighting"}]}
+```
+
+Every candidate must advertise all selected IDs for the requested alias.
+This also applies to static peers and fallback workers. Older workers
+without a list can still serve requests that omit `loras`. If no eligible
+machine offers the full selection, the server returns HTTP 400 with
+`param` set to `loras`. The request carries only the IDs and scales.
 
 #### Loading, unloading
 
