@@ -1242,6 +1242,20 @@ pub(crate) struct Loader<'a, 'c> {
 }
 
 impl<'a> Loader<'a, '_> {
+    /// The precision used for plain matrices and reported by the model.
+    /// All-eight-bit MLX projections expand to BF16. Keep the Q4 default
+    /// for mixed checkpoints and honor explicit oxinfer metadata.
+    fn precision(files: &ModelFiles, requested: Quant) -> Quant {
+        if files.is_mlx()
+            && files.metadata("oxinfer_quant").is_none()
+            && files.names().filter_map(|name| files.mlx(name)).map(|q| q.bits).min() == Some(8)
+        {
+            Quant::Bf16
+        } else {
+            Quant::stored(files).unwrap_or(requested)
+        }
+    }
+
     pub fn has(&self, n: &str) -> bool {
         let f = self.files;
         f.has(n)
@@ -1473,7 +1487,7 @@ impl<'a> QwenModel<'a> {
         }
         // Some layer of the whole model keeps a recurrent state.
         let recurrent = (0..total).any(|l| !cfg.is_full(l));
-        let quant = Quant::stored(files).unwrap_or(quant);
+        let quant = Loader::precision(files, quant);
         let ld = Loader { files, cfg: &cfg, quant };
         let prefix = if ld.has("model.language_model.embed_tokens.weight") {
             "model.language_model."

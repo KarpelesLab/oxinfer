@@ -1089,6 +1089,8 @@ mod tests {
             .to_string(),
         )?;
         let mlx = ModelFiles::open(&mlx_dir, true)?;
+        assert_eq!(Loader::precision(&mlx, Quant::Q4), Quant::Bf16);
+        // Also exercise a mixed checkpoint's fallback precision.
         let ld = Loader {
             cfg: &cfg,
             files: &mlx,
