@@ -288,10 +288,64 @@ struct Ranked {
     report: Value,
 }
 
+/// Immutable facts for ranking a whole catalogue against one member. In
+/// particular Node::of sums that member's active, evictable and reserved
+/// memory across *all* its models. Compute those totals once per response.
+/// A single explicit placement skips the index entirely.
+struct PlacementIndex<'a> {
+    node: place::Node,
+    models: HashMap<&'a str, Vec<&'a Value>>,
+    disk: HashMap<&'a str, Vec<(usize, &'a Value)>>,
+    partial: HashMap<&'a str, &'a Value>,
+}
+
+impl<'a> PlacementIndex<'a> {
+    fn new(s: &'a Seat) -> Option<Self> {
+        let raw = s.raw()?;
+        let mut index = Self {
+            node: place::Node::of(&s.id, raw, true),
+            models: HashMap::new(),
+            disk: HashMap::new(),
+            partial: HashMap::new(),
+        };
+        for m in array(raw, "models") {
+            if let Some(id) = text(m, "id") {
+                index.models.entry(id).or_default().push(m);
+            }
+        }
+        for (i, d) in array(raw, "disk").iter().enumerate() {
+            if let Some(name) = text(d, "model") {
+                index.disk.entry(name).or_default().push((i, d));
+            }
+        }
+        for p in array(raw, "partial") {
+            if let Some(name) = text(p, "name") {
+                index.partial.entry(name).or_insert(p);
+            }
+        }
+        Some(index)
+    }
+
+    /// Match arch_in and layer_work_in: the first usable listed value,
+    /// then the first disk value matching either the alias or the source,
+    /// in the order the member reported them. A preset tries its base first.
+    fn fact<T>(&self, id: &str, base: &str, source: &str, read: impl Fn(&Value) -> Option<T>) -> Option<T> {
+        let disk = |key: &str| self.disk.get(key).into_iter().flatten().find_map(|(i, d)| Some((*i, read(d)?)));
+        self.models.get(id).into_iter().flatten().find_map(|m| read(m)).or_else(|| {
+            disk(id)
+                .into_iter()
+                .chain(disk(base))
+                .min_by_key(|(i, _)| *i)
+                .or_else(|| (source != base).then(|| disk(source)).flatten())
+                .map(|(_, x)| x)
+        })
+    }
+}
+
 /// The members a load of the model may go to, best first, by the placement's cost model
 /// ([`place::rank`]) over what each member last said. A row per member that answers: its best
 /// placement (the model whole there, or split with it in front).
-fn places(seats: &[Seat], q: &Query) -> Ranked {
+fn places(seats: &[Seat], index: Option<&[Option<PlacementIndex<'_>>]>, q: &Query) -> Ranked {
     // A preset is its base model's files.
     let files_of = web::base_of(q.source);
     let mut kind = q.option("kind").map(str::to_string);
@@ -306,10 +360,21 @@ fn places(seats: &[Seat], q: &Query) -> Ranked {
             continue;
         };
         // The same model: listed under this name from this source.
-        let entry = array(raw, "models")
-            .iter()
-            .find(|m| text(m, "id") == Some(q.id) && text(m, "source").is_none_or(|x| x == q.source));
-        let cached = on_disk(raw, files_of).or_else(|| on_disk(raw, q.source));
+        let facts = index.and_then(|v| v[n].as_ref());
+        let matches = |m: &&Value| text(m, "id") == Some(q.id) && text(m, "source").is_none_or(|x| x == q.source);
+        let entry = match facts {
+            Some(f) => f.models.get(q.id).into_iter().flatten().copied().find(matches),
+            None => array(raw, "models").iter().find(matches),
+        };
+        let cached = match facts {
+            Some(f) => f
+                .disk
+                .get(files_of)
+                .or_else(|| f.disk.get(q.source))
+                .and_then(|v| v.first())
+                .map(|(_, d)| *d),
+            None => on_disk(raw, files_of).or_else(|| on_disk(raw, q.source)),
+        };
         if kind.is_none() {
             kind = entry
                 .and_then(|m| text(m, "kind"))
@@ -335,15 +400,19 @@ fn places(seats: &[Seat], q: &Query) -> Ranked {
             .map(|g| (g * 1e9) as u64)
             .or_else(|| listed_files.and_then(|m| m.get("need").and_then(Value::as_u64)))
             .or(files.map(|f| (f as f64 * factor) as u64));
-        let mut node = place::Node::of(&s.id, raw, true).with_entry(entry, raw, q.id);
+        let base = facts.map_or_else(|| place::Node::of(&s.id, raw, true), |f| f.node.clone());
+        let mut node = base.with_entry(entry, raw, q.id);
         node.name = s.name.clone();
         // (A load by hand may be asked of any member.)
         node.hosts = true;
         node.files = files;
         node.need = need;
-        node.partial = array(raw, "partial")
-            .iter()
-            .find(|p| folder.as_deref().is_some_and(|f| text(p, "name") == Some(f)))
+        node.partial = folder
+            .as_deref()
+            .and_then(|name| match facts {
+                Some(f) => f.partial.get(name).copied(),
+                None => array(raw, "partial").iter().find(|p| text(p, "name") == Some(name)),
+            })
             .and_then(|p| p.get("bytes").and_then(Value::as_u64))
             .unwrap_or(0);
         at.push(n);
@@ -353,21 +422,36 @@ fn places(seats: &[Seat], q: &Query) -> Ranked {
     let known = nodes.iter().filter_map(|x| x.need).max().unwrap_or(0);
     let size = nodes.iter().filter_map(|x| x.files).max().unwrap_or(0);
     let mut model = place::Model::new(q.source, kind.as_deref(), q.options, size, known, fetched);
-    model.arch = seats
-        .iter()
-        .filter_map(|s| s.raw())
-        .find_map(|raw| place::arch_in(raw, q.id, files_of).or_else(|| place::arch_in(raw, q.id, q.source)));
+    model.arch = match index {
+        Some(members) => members.iter().flatten().find_map(|f| {
+            f.fact(q.id, files_of, q.source, |v| {
+                text(v, "arch").filter(|a| !a.is_empty()).map(str::to_owned)
+            })
+        }),
+        None => seats
+            .iter()
+            .filter_map(Seat::raw)
+            .find_map(|raw| place::arch_in(raw, q.id, files_of).or_else(|| place::arch_in(raw, q.id, q.source))),
+    };
     // (What a split's token sends: from its configuration, when it is a path here.)
     let path = std::path::Path::new(q.source);
     model.link_bytes = path.is_absolute().then(|| super::auto::split_token_bytes(path)).flatten();
     // (GLM-5.4's looped layers once per cycle: from its configuration and headers, when it is
     // a path here, else as a member that has its files says it.)
-    let work = path.is_absolute().then(|| place::layer_work_cached(path)).flatten().or_else(|| {
-        seats
-            .iter()
-            .filter_map(|s| s.raw())
-            .find_map(|raw| place::layer_work_in(raw, q.id, files_of).or_else(|| place::layer_work_in(raw, q.id, q.source)))
-    });
+    let work = path
+        .is_absolute()
+        .then(|| place::layer_work_cached(path))
+        .flatten()
+        .or_else(|| match index {
+            Some(members) => members
+                .iter()
+                .flatten()
+                .find_map(|f| f.fact(q.id, files_of, q.source, |v| v.get("layer_work").and_then(place::layer_work_from))),
+            None => seats
+                .iter()
+                .filter_map(Seat::raw)
+                .find_map(|raw| place::layer_work_in(raw, q.id, files_of).or_else(|| place::layer_work_in(raw, q.id, q.source))),
+        });
     let model = model.with_layer_work(work);
     // (This member is the first seat, and always answers.)
     let opts = place::rank(&model, &nodes, 0, q.purpose, &place::POLICY);
@@ -770,6 +854,7 @@ fn model_rows(api: &Api, seats: &[Seat], view: View, user: Option<&ApiRequest>) 
     }
     // A request for a model nobody lists runs when this member and one that has the files take
     // models on request ([`peer::Peers::plan`]).
+    let index = (view == View::Full && rows.len() > 1).then(|| seats.iter().map(PlacementIndex::new).collect::<Vec<_>>());
     let takes = |s: &Seat| s.raw().is_some_and(|r| flag(r, "auto_models"));
     rows.into_iter()
         .filter(|r| user.is_none_or(|req| api.user_can_use(req, &r.id)))
@@ -861,6 +946,7 @@ fn model_rows(api: &Api, seats: &[Seat], view: View, user: Option<&ApiRequest>) 
             }
             let ranked = places(
                 seats,
+                index.as_deref(),
                 &Query {
                     id: &r.id,
                     source,
@@ -1013,6 +1099,7 @@ fn query_places(api: &Api, seats: &[Seat], b: &Value) -> ApiResult<Ranked> {
     };
     Ok(places(
         seats,
+        None,
         &Query {
             id: &spec.id,
             source: &spec.source,
@@ -1391,5 +1478,64 @@ fn inventory_preserves_public_input_requirements_without_copying_private_options
         "voice_reference_text",
     ] {
         assert!(rows[2].get(key).is_none(), "{key}");
+    }
+}
+
+#[test]
+fn indexed_placements_match_individual_load_queries() {
+    let opts = crate::server::ServerOptions::from_pairs("web=0;update_check=0;keys_dir=none;learn_dir=none;log=0").unwrap();
+    let api = Api::new(opts).unwrap();
+    let mut local = seats_for(&api, View::Members).remove(0);
+    local.raw = Some(Arc::new(json!({
+        "memory":{"budget":9000,"free":4100},
+        "cache":{"free":5000},
+        "models":[
+            {"id":"chat","source":"other/model","loaded":false},
+            {"id":"chat","source":"org/model","loaded":true,"size":3200,"memory":3500,"idle_secs":2},
+            {"id":"active","source":"org/next","state":"loading","need":900}
+        ],
+        "disk":[
+            {"model":"org/model","bytes":3200,"arch":"qwen3"},
+            {"model":"chat","bytes":2200,"arch":"mistral"},
+            {"model":"org/model","bytes":3200,"layer_work":{"front":5,"tail":7,"held":[20,40],"work":[10,50]}},
+            {"model":"lodestones/Kromoss","bytes":3700,"arch":"sdxl"},
+            {"model":"kromoss-dmd2","bytes":3900}
+        ]
+    })));
+    let mut offline = seats_for(&api, View::Members).remove(0);
+    offline.id = "offline".into();
+    offline.me = false;
+    offline.standing = None;
+    let mut other = seats_for(&api, View::Members).remove(0);
+    other.id = "other".into();
+    other.me = false;
+    other.raw = Some(Arc::new(json!({
+        "memory":{"budget":10000,"free":9000}, "cache":{"free":7000},
+        "device":{"backend":"cuda","vram_total":9000,"vram_free":8000},
+        "disk":[{"model":"org/next","bytes":1500}],
+        "partial":[{"name":crate::model_cache::folder_name("org/model").unwrap(),"bytes":123}]
+    })));
+    let seats = [local, offline, other];
+    let index = seats.iter().map(PlacementIndex::new).collect::<Vec<_>>();
+    for (id, source) in [
+        ("chat", "org/model"),
+        ("chat", "other/model"),
+        ("active", "org/next"),
+        ("alias", "kromoss-dmd2"),
+        ("unknown", "other/absent"),
+        ("org/model", "org/model"),
+    ] {
+        let q = Query {
+            id,
+            source,
+            options: &[],
+            local: None,
+            purpose: place::Purpose::Load,
+        };
+        let serial = places(&seats, None, &q);
+        let batch = places(&seats, Some(&index), &q);
+        let rows = |r: &Ranked| r.places.iter().map(|p| p.json(&seats)).collect::<Vec<_>>();
+        assert_eq!(batch.report, serial.report, "{id} from {source}");
+        assert_eq!(rows(&batch), rows(&serial), "{id} from {source}");
     }
 }
