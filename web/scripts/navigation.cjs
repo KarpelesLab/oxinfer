@@ -38,11 +38,19 @@ async function smoke(page, url) {
     if (!admin) errors.push(pathname);
     if (pathname === '/api/web/cache') return send({ entries: [] });
     if (pathname === '/api/web/catalog') return send({
-      calibrated: true,
+      calibrated: true, hardware: { memory_gb: 16 },
       models: [{
         model: 'Zyphra/ZONOS3-Small:Q4_0', family: 'zonos3-small', family_name: 'ZONOS3-Small',
         kind: 'text-to-speech', params_b: 61, download_gb: 38.736, servable: true,
         capabilities: ['text-to-speech', 'text-to-audio', 'speech-to-text', 'text'], variants: [{ runs_on: 'cpu' }],
+      }, {
+        model: 'AtomicChat/MiniCPM-o-5_5-Uncensored-GGUF', family: 'mini', family_name: 'Mini', family_pick: true,
+        kind: 'chat', packaging: 'GGUF', params_b: 8, download_gb: 5, servable: true, cached: true,
+        capabilities: ['text', 'image-input', 'tools'], variants: [{ runs_on: 'gpu', memory_gb: 6, accel: { prefill: 'cuda', decode: 'cuda' } }],
+      }, {
+        model: 'org/large', family: 'mini', family_name: 'Mini', kind: 'chat', packaging: 'large',
+        params_b: 8, download_gb: 18, servable: true, capabilities: ['text', 'image-input', 'thinking'],
+        variants: [{ runs_on: 'streamed', memory_gb: 19, accel: { prefill: 'cuda', decode: 'cpu' } }],
       }, {
         model: 'inclusionAI/GroovaMusic', family: 'groovamusic', family_name: 'GroovaMusic',
         kind: 'music', params_b: 3.095, download_gb: 12.393, servable: false,
@@ -124,7 +132,28 @@ async function smoke(page, url) {
     await page.getByText('ZONOS3-Small', { exact: true }).waitFor();
     await page.locator('table.catalog').getByText('sound generation', { exact: true }).waitFor();
   }
-  await groups.getByRole('button', { name: 'All 3', exact: true }).click();
+  await groups.getByRole('button', { name: 'All 4', exact: true }).click();
+  const filters = page.getByRole('group', { name: 'Abilities (all of those picked)' });
+  await page.getByRole('button', { name: 'Filters', exact: true }).click();
+  await filters.getByRole('button', { name: 'thinking' }).click();
+  await page.getByRole('button', { name: 'Set up org/large' }).waitFor();
+  const none = page.getByText('No single version matches all the selected filters.');
+  await filters.getByRole('button', { name: 'tools' }).click();
+  await none.waitFor();
+  await filters.getByRole('button', { name: 'tools' }).click();
+  await page.getByLabel('Search the catalog').fill('GGUF');
+  await none.waitFor();
+  await page.getByLabel('Search the catalog').fill('');
+  await page.getByLabel('Fits this computer').check();
+  await none.waitFor();
+  await page.getByRole('button', { name: 'Clear filters' }).click();
+  await page.getByLabel('Default execution').selectOption('mixed');
+  await page.getByRole('button', { name: 'Set up org/large' }).waitFor();
+  await page.getByLabel('Availability').selectOption('downloaded');
+  await none.waitFor();
+  await page.getByLabel('Default execution').selectOption('gpu');
+  await page.getByRole('button', { name: 'Open local in Chat' }).waitFor();
+  await page.getByRole('button', { name: 'Clear filters' }).click();
   await page.getByRole('button', { name: 'Service setup' }).click();
   await page.getByText('oxinfer web --model sky=Accio-Lab/SkyCUA-27B --skycua-port 8000').waitFor();
   await page.getByRole('button', { name: 'Local CLI' }).click();

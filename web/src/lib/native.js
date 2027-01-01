@@ -460,13 +460,28 @@ export function catalogGroup(m) {
 // Keep the model's primary service kind when loading it. A speech model with
 // several tasks can also be found in the catalog under each of those tasks.
 export function catalogGroups(m) {
-  const groups = [catalogGroup(m)];
-  if (m.kind === 'text-to-speech') {
-    if (m.capabilities.includes('speech-to-text')) groups.push('stt');
-    if (m.capabilities.includes('text-to-audio')) groups.push('audio');
-    if (m.capabilities.includes('text')) groups.push('chat');
+  const groups = new Set([catalogGroup(m)]);
+  const tasks = {
+    decisions: 'decision', 'speech-to-text': 'stt', 'text-to-speech': 'tts',
+    'text-to-audio': 'audio', 'speech-to-speech': 'audio', 'text-to-image': 'image',
+    'emotion-recognition': 'audio', 'voice-isolation': 'audio', embeddings: 'embedding',
+  };
+  for (const c of m.capabilities || []) {
+    if (tasks[c]) groups.add(tasks[c]);
+    // Some image and speech checkpoints serve chat as a secondary task.
+    if (c === 'text' && (m.kind === 'text-to-speech' || m.kind === 'image')) groups.add('chat');
   }
-  return groups;
+  return [...groups];
+}
+
+export function catalogDevice(m) {
+  const v = recommendedVariant(m);
+  if (m.servable === false || v.runs_on === 'catalog-only') return 'external';
+  if (v.runs_on === 'over-budget') return 'over-budget';
+  const gpu = name => ['cuda', 'metal', 'vulkan', 'gpu'].includes(name);
+  if (gpu(v.accel?.decode) || (!v.accel && v.runs_on === 'gpu')) return 'gpu';
+  if (gpu(v.accel?.prefill)) return 'mixed';
+  return 'cpu';
 }
 
 /// The catalog's entries by family (`family`, `family_name`: the server groups the packagings

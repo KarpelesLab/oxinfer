@@ -4,7 +4,7 @@
 // expanded to pick a variant, read the note and set it up. The best variant for this machine is
 // preselected (one in use or downloaded, else the server's `family_pick`).
 import { computed, reactive, ref, watch } from 'vue';
-import { store, catalogGroup, catalogGroups, catalogFamilies, catalogFit, catalogVersion, recommendedVariant, fmtParams, fmtGb, fmtWeights } from '../lib/native.js';
+import { store, allModels, modelTools, catalogDevice, catalogGroup, catalogGroups, catalogFamilies, catalogFit, catalogVersion, recommendedVariant, fmtParams, fmtGb, fmtWeights } from '../lib/native.js';
 
 const props = defineProps({
   catalog: { type: Object, default: null },
@@ -12,7 +12,7 @@ const props = defineProps({
   // In a cluster: the other members whose disks have a spec (names).
   membersWith: { type: Function, default: () => [] },
 });
-const emit = defineEmits(['setup']);
+const emit = defineEmits(['setup', 'use']);
 
 const GROUPS = [
   ['all', 'All'],
@@ -53,6 +53,9 @@ const KIND_LABEL = {
 // What a capability reads as on a chip ("text" goes without saying).
 const CAP_LABEL = {
   'image-input': 'vision',
+  'size-conditioning': 'size conditioning',
+  'computer-use': 'computer use',
+  choice: 'choice',
   'video-input': 'video in',
   'audio-input': 'audio in',
   thinking: 'thinking',
@@ -85,7 +88,8 @@ const CAP_LABEL = {
 const SORTS = [
   ['recommended', 'Recommended'],
   ['name', 'Name'],
-  ['size', 'Size'],
+  ['size', 'Download size'],
+  ['memory', 'Memory'],
   ['speed', 'Speed'],
 ];
 
@@ -93,107 +97,120 @@ const group = ref('all');
 const query = ref('');
 const caps = ref([]); // capability filters, all of which a model has
 const sort = ref('recommended');
-// "Fits this computer": on by default once the catalog knows this computer's memory.
-const fitsOnly = ref(null);
+// Show all families at first, including the ones that need a companion service.
+const fitsOnly = ref(false);
+const availability = ref('all');
+const device = ref('all');
+const extra = ref(false);
+const filtered = computed(() => query.value || group.value !== 'all' || caps.value.length || fitsOnly.value || availability.value !== 'all' || device.value !== 'all');
 const open = reactive({}); // family id -> expanded
 const chosen = reactive({}); // family id -> the entry picked (its `model`)
 
 const budget = computed(() => props.catalog?.hardware?.memory_budget_gb || props.catalog?.hardware?.memory_gb || null);
 const fitKnown = computed(() => !!props.catalog?.hardware?.memory_gb);
-watch(
-  fitKnown,
-  (k) => {
-    if (fitsOnly.value === null && k) fitsOnly.value = true;
-  },
-  { immediate: true },
-);
+const sources = computed(() => {
+  const bySource = new Map();
+  for (const m of allModels()) {
+    const source = m.source || m.id;
+    if (m.loaded || !bySource.has(source)) bySource.set(source, m);
+  }
+  return bySource;
+});
 
-const loadedSources = computed(() => new Set((store.status?.models || []).filter((m) => m.loaded || ['queued', 'waiting', 'downloading', 'loading'].includes(m.state)).map((m) => m.source)));
-const downloadingSpecs = computed(() => new Set((store.status?.downloads || []).filter((d) => d.operation !== 'verify' && (d.status === 'planning' || d.status === 'downloading')).map((d) => d.model)));
+const states = computed(() => {
+  const jobs = new Set((store.status?.downloads || []).filter((d) => d.operation !== 'verify' && (d.status === 'planning' || d.status === 'downloading')).map(d => d.model));
+  const index = new Map();
+  for (const m of props.catalog?.models || []) {
+    const model = sources.value.get(m.model);
+    const remote = props.membersWith(m.model);
+    const loaded = !!(model?.loaded || model?.cluster?.loaded?.length);
+    const loading = ['queued', 'waiting', 'downloading', 'loading'].includes(model?.state) || model?.cluster?.loading?.length;
+    let badge;
+    if (loaded) badge = { rank: 0, cls: 'good', text: 'In use' };
+    else if (loading || jobs.has(m.model)) badge = { rank: 1, cls: 'warn', text: loading ? 'Loading' : 'Downloading' };
+    else if (m.cached) badge = { rank: 2, cls: 'good', text: 'Downloaded' };
+    else if (remote.length) badge = { rank: 3, cls: '', text: 'On ' + remote.join(', ') };
+    else badge = { rank: 9, cls: '', text: '' };
+    index.set(m.model, { ...badge, loaded, remote, model });
+  }
+  return index;
+});
+function stateOf(m) { return states.value.get(m.model); }
 
-// Where an entry is: in use, downloading, downloaded, on another member, or nowhere yet.
-function stateOf(m) {
-  if (loadedSources.value.has(m.model)) return { rank: 0, cls: 'good', text: 'In use' };
-  if (downloadingSpecs.value.has(m.model)) return { rank: 1, cls: 'warn', text: 'Downloading' };
-  if (m.cached) return { rank: 2, cls: 'good', text: 'Downloaded' };
-  const on = props.membersWith(m.model);
-  if (on.length) return { rank: 3, cls: '', text: `On ${on.join(', ')}` };
-  return { rank: 9, cls: '', text: '' };
-}
-
-const families = computed(() =>
-  catalogFamilies(props.catalog?.models, group.value).map((f) => {
-    const caps = new Set(f.members.flatMap((m) => m.capabilities));
-    const fits = f.members.map((m) => catalogFit(m, budget.value));
-    const hay = [f.name, ...f.members.flatMap((m) => [m.model, m.packaging || '', m.derivative || '', m.note, ...m.capabilities])].join('\n').toLowerCase();
-    return {
-      ...f,
-      caps,
-      hay,
-      // Fits when one of its variants fits (on the GPU or in memory).
-      fits: fits.some((x) => x.rank <= 1),
-    };
-  }),
-);
-
-// Manual choices take precedence over search matches, local copies and the server's proposal.
-function current(f) {
-  const picked = f.members.find((m) => m.model === chosen[f.id]);
-  if (picked) return picked;
-  if (f.match) return f.match;
-  const here = f.members.filter((m) => m.servable !== false && stateOf(m).rank <= 2).sort((a, b) => stateOf(a).rank - stateOf(b).rank);
-  return here[0] || f.pick;
-}
-
+// Index the static part once. A search can combine a task and a filename,
+// but they must describe the very same version, including its memory fit.
+const versions = computed(() => (props.catalog?.models || []).map(m => ({
+  m,
+  fit: catalogFit(m, budget.value),
+  device: catalogDevice(m),
+  groups: catalogGroups(m),
+  text: [m.family_name, m.model, m.publisher, m.packaging, m.derivative, m.note,
+    ...m.capabilities.flatMap(c => [c, CAP_LABEL[c]])].join(' ').toLowerCase(),
+})));
+const forKind = computed(() => versions.value.filter(v => group.value === 'all' || v.groups.includes(group.value)));
 const counts = computed(() => {
-  const c = { all: 0 };
-  // A family with both text and vision editions appears under both kinds.
-  for (const f of catalogFamilies(props.catalog?.models)) {
-    const members = fitsOnly.value ? f.members.filter((m) => catalogFit(m, budget.value).rank <= 1) : f.members;
-    if (!members.length) continue;
-    c.all++;
-    for (const kind of new Set(members.flatMap(catalogGroups))) c[kind] = (c[kind] || 0) + 1;
+  const byGroup = new Map();
+  for (const v of versions.value) {
+    if (fitsOnly.value && v.fit.rank > 1) continue;
+    for (const g of ['all', ...v.groups]) {
+      if (!byGroup.has(g)) byGroup.set(g, new Set());
+      byGroup.get(g).add(v.m.family || v.m.model);
+    }
   }
-  return c;
+  return Object.fromEntries([...byGroup].map(([g, ids]) => [g, ids.size]));
 });
 
-// Abilities that make a kind (all its models have them; the kind tabs filter by those).
-const KIND_CAPS = ['embeddings', 'rerank', 'text-to-image', 'speech-to-text', 'text-to-speech', 'text-to-video', 'depth-estimation', 'segmentation', 'ocr', 'voice-isolation', 'text-to-music'];
-// The abilities to filter by: those of the models of the kind shown that some of them lack.
-const capChoices = computed(() => {
-  const seen = new Map();
-  let n = 0;
-  for (const f of families.value) {
-    n++;
-    for (const c of f.caps) if (CAP_LABEL[c]) seen.set(c, (seen.get(c) || 0) + 1);
-  }
-  return Object.keys(CAP_LABEL).filter((c) => caps.value.includes(c) || (seen.get(c) < n && !(group.value === 'all' && KIND_CAPS.includes(c))));
+const capCounts = computed(() => {
+  const counts = new Map();
+  for (const {m} of forKind.value) for (const c of m.capabilities) counts.set(c, (counts.get(c) || 0) + 1);
+  return counts;
 });
-// (A kind without an ability picked drops it.)
+const capChoices = computed(() => Object.keys(CAP_LABEL).filter(c => caps.value.includes(c) || (capCounts.value.get(c) < forKind.value.length)));
 watch(group, () => {
-  const keep = caps.value.filter((c) => families.value.some((f) => f.caps.has(c)));
-  if (keep.length !== caps.value.length) caps.value = keep;
+  caps.value = caps.value.filter(c => capCounts.value.has(c));
 });
 
 function toggleCap(c) {
   caps.value = caps.value.includes(c) ? caps.value.filter((x) => x !== c) : [...caps.value, c];
 }
 
-// Everything but the fit filter, then the fit filter (its hidden count).
+function available(m) {
+  switch (availability.value) {
+    case 'loaded': return stateOf(m).loaded;
+    case 'downloaded': return m.cached;
+    case 'remote': return stateOf(m).remote.length > 0;
+    case 'ready': return m.cached || stateOf(m).remote.length > 0 || stateOf(m).loaded;
+    case 'servable': return m.servable !== false;
+    default: return true;
+  }
+}
 const matching = computed(() => {
-  const q = query.value.trim().toLowerCase();
-  const words = q ? q.split(/\s+/) : [];
-  return families.value
-    .filter((f) => caps.value.every((c) => f.caps.has(c)) && words.every((w) => f.hay.includes(w)))
-    .map((f) => (q ? { ...f, match: catalogVersion(f, q) } : f));
+  const words = query.value.trim().toLowerCase().split(/\s+/);
+  return forKind.value.filter(v => (device.value === 'all' || device.value === v.device)
+    && caps.value.every(c => v.m.capabilities.includes(c))
+    && words.every(w => v.text.includes(w)) && available(v.m));
 });
-const hidden = computed(() => (fitsOnly.value ? matching.value.filter((f) => !f.fits).length : 0));
+const fitting = computed(() => fitsOnly.value ? matching.value.filter(v => v.fit.rank <= 1) : matching.value);
+const hidden = computed(() => matching.value.length - fitting.value.length);
+
+function pick(f) {
+  const picked = f.members.find(m => m.model === chosen[f.id]);
+  if (picked) return picked;
+  const match = catalogVersion(f, query.value);
+  if (match) return match;
+  const here = f.members.filter(m => m.servable !== false && stateOf(m).rank <= 3);
+  return here.sort((a, b) => stateOf(a).rank - stateOf(b).rank)[0] || f.pick;
+}
 
 const shown = computed(() => {
-  const list = fitsOnly.value ? matching.value.filter((f) => f.fits) : [...matching.value];
-  const size = (f) => current(f).download_gb;
-  const speed = (f) => recommendedVariant(current(f)).decode_tok_s ?? -1;
-  const fitRank = (f) => catalogFit(current(f), budget.value).rank;
+  const list = catalogFamilies(fitting.value.map(v => v.m)).map(f => {
+    const m = pick(f);
+    const state = stateOf(m);
+    const tools = state.loaded && state.model ? modelTools(state.model) : [];
+    return { ...f, m, state, fit: catalogFit(m, budget.value), variant: recommendedVariant(m), tools };
+  });
+  const size = f => f.m.download_gb;
+  const speed = f => f.variant.decode_tok_s ?? -1;
   switch (sort.value) {
     case 'name':
       return list.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true }));
@@ -201,10 +218,16 @@ const shown = computed(() => {
       return list.sort((a, b) => size(a) - size(b));
     case 'speed':
       return list.sort((a, b) => speed(b) - speed(a) || size(a) - size(b));
+    case 'memory':
+      return list.sort((a, b) => (a.variant.memory_gb ?? Infinity) - (b.variant.memory_gb ?? Infinity) || size(a) - size(b));
     default:
-      return list.sort((a, b) => fitRank(a) - fitRank(b) || size(a) - size(b));
+      return list.sort((a, b) => a.fit.rank - b.fit.rank || size(a) - size(b));
   }
 });
+function launch(f, tool) {
+  const m = f.state.model;
+  emit('use', m.kind, m.id, tool.kind);
+}
 
 function toggle(f) {
   open[f.id] = !open[f.id];
@@ -213,7 +236,7 @@ function toggle(f) {
 // The abilities a row lists: not the one its kind is named for.
 const KIND_CAP = { embedding: 'embeddings', image: 'text-to-image', 'speech-to-text': 'speech-to-text', 'text-to-speech': 'text-to-speech', video: 'text-to-video', depth: 'depth-estimation', segmentation: 'segmentation', ocr: 'ocr', audio: 'voice-isolation', music: 'text-to-music' };
 function rowCaps(f) {
-  const m = current(f);
+  const m = f.m;
   const kind = catalogGroup(m);
   return m.capabilities.filter((c) => CAP_LABEL[c] && c !== kind && c !== KIND_CAP[m.kind] && !(c === 'image-input' && kind === 'vision'));
 }
@@ -286,44 +309,69 @@ function clearFilters() {
   caps.value = [];
   group.value = 'all';
   fitsOnly.value = false;
+  availability.value = device.value = 'all';
 }
 </script>
 
 <template>
   <section class="catalog-section" aria-labelledby="cat-h">
-    <h2 id="cat-h">Catalog</h2>
-    <p class="hint">Search by model, publisher or format. Open a row to compare versions and check which ones can run on this computer.</p>
+    <h2 id="cat-h" class="sr-only">Catalog</h2>
     <div class="filters">
       <div class="modes tabs" role="group" aria-label="Kind of model">
         <button v-for="[g, label] in GROUPS.filter(([g]) => counts[g] || g === 'all' || g === group)" :key="g" type="button" :aria-pressed="group === g" @click="group = g">
           {{ label }} <span class="count">{{ counts[g] || 0 }}</span>
         </button>
       </div>
-      <div v-if="capChoices.length" class="chips" role="group" aria-label="Abilities (all of those picked)">
-        <button v-for="c in capChoices" :key="c" type="button" class="chip" :aria-pressed="caps.includes(c)" @click="toggleCap(c)">{{ CAP_LABEL[c] }}</button>
-      </div>
       <div class="filter-row">
-        <input v-model="query" class="field search" type="search" placeholder="Name, version or ability" aria-label="Search the catalog" />
-        <label class="toggle">
-          <input v-model="fitsOnly" type="checkbox" :disabled="!fitKnown" />
+        <input v-model="query" class="field search" type="search" placeholder="Search models, publishers or abilities" aria-label="Search the catalog" />
+        <button type="button" class="quiet" :aria-expanded="extra" aria-controls="model-filters" @click="extra = !extra">Filters{{ caps.length || device !== 'all' || availability !== 'all' ? ' · ' + (caps.length + Number(device !== 'all') + Number(availability !== 'all')) : '' }}</button>
+        <label v-if="fitKnown" class="toggle">
+          <input v-model="fitsOnly" type="checkbox" />
           Fits this computer
         </label>
-        <label class="inline sort">
-          Sort
+        <label class="inline sort">Sort
           <select v-model="sort" aria-label="Sort by">
             <option v-for="[k, label] in SORTS" :key="k" :value="k">{{ label }}</option>
           </select>
         </label>
       </div>
+      <div id="model-filters" v-show="extra" class="advanced">
+        <div class="filter-row">
+          <label class="inline">Availability
+            <select v-model="availability">
+              <option value="all">Any</option>
+              <option value="loaded">In use</option>
+              <option value="downloaded">Downloaded here</option>
+              <option v-if="store.cluster || availability === 'remote'" value="remote">On other members</option>
+              <option value="ready">In use or downloaded anywhere</option>
+              <option value="servable">Supported by server</option>
+            </select>
+          </label>
+          <label class="inline">Default execution
+            <select v-model="device">
+              <option value="all">Any</option>
+              <option value="gpu">GPU</option>
+              <option value="mixed">GPU prompt, CPU decode</option>
+              <option value="cpu">CPU</option>
+              <option value="external">CLI, local service or catalog only</option>
+            </select>
+          </label>
+        </div>
+        <div v-if="capChoices.length" class="chips" role="group" aria-label="Abilities (all of those picked)">
+          <button v-for="c in capChoices" :key="c" type="button" class="chip" :aria-pressed="caps.includes(c)" @click="toggleCap(c)">{{ CAP_LABEL[c] }}</button>
+        </div>
+      </div>
       <p class="hint result-count" role="status" aria-live="polite">
         <template v-if="catalog">
-          {{ shown.length }} model{{ shown.length === 1 ? '' : 's' }}<template v-if="hidden">, {{ hidden }} hidden by “Fits this computer” <button type="button" class="link" @click="fitsOnly = false">Show them</button></template>
+          {{ shown.length }} model{{ shown.length === 1 ? '' : 's' }} · {{ fitting.length }} version{{ fitting.length === 1 ? '' : 's' }}
+          <template v-if="hidden"> · {{ hidden }} hidden by fit <button type="button" class="link" @click="fitsOnly = false">Show them</button></template>
+          <button v-if="filtered" type="button" class="link" @click="clearFilters">Clear filters</button>
         </template>
       </p>
     </div>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
     <p v-else-if="!catalog" class="hint" role="status">Checking this computer…</p>
-    <p v-else-if="!shown.length" class="hint">No model matches. <button type="button" class="link" @click="clearFilters">Clear the filters</button></p>
+    <p v-else-if="!shown.length" class="hint">No single version matches all the selected filters.</p>
     <table v-if="shown.length" class="catalog">
       <caption class="sr-only">Catalog models</caption>
       <colgroup>
@@ -353,39 +401,40 @@ function clearFilters() {
               <span class="chev" aria-hidden="true"></span>
               <span class="fam-name">{{ f.name }}</span>
             </button>
-            <span v-if="stateOf(current(f)).text" :class="['badge', 'state', stateOf(current(f)).cls]">{{ stateOf(current(f)).text }}</span>
+            <span v-if="f.state.text" :class="['badge', 'state', f.state.cls]">{{ f.state.text }}</span>
             <span class="sub">
-              <template v-if="f.members.length > 1">{{ f.members.length }} versions · </template>{{ current(f).packaging }}<template v-if="current(f).derivative"> · {{ current(f).derivative }}</template>
-              <template v-if="summary(current(f).note)"> · <span :title="current(f).note">{{ summary(current(f).note) }}</span></template>
+              <template v-if="f.members.length > 1">{{ f.members.length }} versions · </template>{{ f.m.packaging }}<template v-if="f.m.derivative"> · {{ f.m.derivative }}</template>
+              <template v-if="summary(f.m.note)"> · <span :title="f.m.note">{{ summary(f.m.note) }}</span></template>
             </span>
           </th>
           <td class="kind-cell" data-label="Kind">
-            <span class="kind">{{ KIND_LABEL[catalogGroup(current(f))] || KIND_LABEL[current(f).kind] || current(f).kind }}</span>
+            <span class="kind">{{ KIND_LABEL[catalogGroup(f.m)] || KIND_LABEL[f.m.kind] || f.m.kind }}</span>
             <span v-for="c in rowCaps(f)" :key="c" class="cap">{{ CAP_LABEL[c] }}</span>
           </td>
           <td class="num-col" data-label="Parameters">
-            {{ fmtParams(current(f).params_b) }}<small v-if="current(f).active_params_b" class="active">{{ fmtParams(current(f).active_params_b) }} active</small>
+            {{ fmtParams(f.m.params_b) }}<small v-if="f.m.active_params_b" class="active">{{ fmtParams(f.m.active_params_b) }} active</small>
           </td>
-          <td class="num-col" data-label="Size">{{ fmtGb(current(f).download_gb) }}</td>
-          <td data-label="Fit"><span :class="['badge', 'fit-badge', catalogFit(current(f), budget).cls]">{{ catalogFit(current(f), budget).text }}</span></td>
-          <td class="num-col" data-label="Speed">{{ speedText(current(f)) }}</td>
+          <td class="num-col" data-label="Size">{{ fmtGb(f.m.download_gb) }}</td>
+          <td data-label="Fit"><span :class="['badge', 'fit-badge', f.fit.cls]">{{ f.fit.text }}</span></td>
+          <td class="num-col" data-label="Speed">{{ speedText(f.m) }}</td>
           <td class="act-cell">
-            <button v-if="current(f).kind === 'computer-use'" type="button" class="quiet small" :aria-expanded="!!open[f.id]" :aria-controls="`fam-${f.id}`" @click="toggle(f)">Service setup</button>
-            <button v-else-if="current(f).model === 'inclusionAI/GroovaMusic'" type="button" class="quiet small" :aria-expanded="!!open[f.id]" :aria-controls="`fam-${f.id}`" @click="toggle(f)">Local CLI</button>
-            <button v-else type="button" class="quiet small" :disabled="current(f).servable === false" :aria-label="`${setupLabel(current(f)).replace('…', '')} ${current(f).model}`" @click="setup(current(f))">{{ setupLabel(current(f)) }}</button>
+            <button v-if="f.tools.length" type="button" class="quiet small" :aria-label="`Open ${f.state.model.id} in ${f.tools[0].label}`" @click="launch(f, f.tools[0])">Open</button>
+            <button v-else-if="f.m.kind === 'computer-use'" type="button" class="quiet small" :aria-expanded="!!open[f.id]" :aria-controls="`fam-${f.id}`" @click="toggle(f)">Service setup</button>
+            <button v-else-if="f.m.model === 'inclusionAI/GroovaMusic'" type="button" class="quiet small" :aria-expanded="!!open[f.id]" :aria-controls="`fam-${f.id}`" @click="toggle(f)">Local CLI</button>
+            <button v-else type="button" class="quiet small" :disabled="f.m.servable === false" :aria-label="`${setupLabel(f.m).replace('…', '')} ${f.m.model}`" @click="setup(f.m)">{{ setupLabel(f.m) }}</button>
           </td>
         </tr>
         <tr v-if="open[f.id]" :id="`fam-${f.id}`" class="detail">
           <td colspan="7">
             <div class="detail-grid">
               <div v-if="f.members.length > 1" class="versions">
-                <fieldset class="choices">
+                <fieldset v-if="f.packagings.length" class="choices">
                   <legend>Versions</legend>
                   <label v-for="m in f.packagings" :key="m.model" class="choice">
-                    <input type="radio" :name="`v-${f.id}`" :value="m.model" :checked="current(f).model === m.model" @change="chosen[f.id] = m.model" />
+                    <input type="radio" :name="`v-${f.id}`" :value="m.model" :checked="f.m.model === m.model" @change="chosen[f.id] = m.model" />
                     <span>
                       <strong>{{ m.packaging }}</strong> <span class="by">by {{ m.publisher }}</span>
-                      <span v-if="m === f.pick" class="badge good">best here</span>
+                      <span v-if="m.family_pick" class="badge good">best here</span>
                       <span :class="['badge', catalogFit(m, budget).cls]">{{ catalogFit(m, budget).text }}</span>
                       <span v-if="stateOf(m).text" :class="['badge', stateOf(m).cls]">{{ stateOf(m).text }}</span>
                       <small>{{ variantLine(m) }}</small>
@@ -396,10 +445,10 @@ function clearFilters() {
                 <fieldset v-if="f.derivatives.length" class="choices derivs">
                   <legend>Derivatives <span class="legend-note">(edited weights: uncensored, abliterated, looped)</span></legend>
                   <label v-for="m in f.derivatives" :key="m.model" class="choice">
-                    <input type="radio" :name="`v-${f.id}`" :value="m.model" :checked="current(f).model === m.model" @change="chosen[f.id] = m.model" />
+                    <input type="radio" :name="`v-${f.id}`" :value="m.model" :checked="f.m.model === m.model" @change="chosen[f.id] = m.model" />
                     <span>
                       <strong>{{ m.derivative }}, {{ m.packaging }}</strong> <span class="by">by {{ m.publisher }}</span>
-                      <span v-if="m === f.pick" class="badge good">best here</span>
+                      <span v-if="m.family_pick" class="badge good">best here</span>
                       <span :class="['badge', catalogFit(m, budget).cls]">{{ catalogFit(m, budget).text }}</span>
                       <span v-if="stateOf(m).text" :class="['badge', stateOf(m).cls]">{{ stateOf(m).text }}</span>
                       <small>{{ variantLine(m) }}</small>
@@ -409,23 +458,26 @@ function clearFilters() {
                 </fieldset>
               </div>
               <div class="about">
-                <p class="mono spec">{{ current(f).model }}</p>
-                <p class="facts">{{ variantLine(current(f)) }}</p>
-                <p v-if="accelText(current(f))" class="accel-line"><strong>Runs on:</strong> {{ accelText(current(f)) }}</p>
-                <p v-if="current(f).disk_short_gb && !current(f).cached" class="error">{{ current(f).disk_short_gb.toFixed(1) }} GB short on disk.</p>
-                <p v-if="current(f).note" class="note">{{ current(f).note }}</p>
+                <p class="mono spec">{{ f.m.model }}</p>
+                <p class="facts">{{ variantLine(f.m) }}</p>
+                <p v-if="accelText(f.m)" class="accel-line"><strong>Runs on:</strong> {{ accelText(f.m) }}</p>
+                <p v-if="f.m.disk_short_gb && !f.m.cached" class="error">{{ f.m.disk_short_gb.toFixed(1) }} GB short on disk.</p>
+                <div v-if="f.tools.length" class="chips">
+                  <button v-for="tool in f.tools" :key="tool.kind" type="button" class="link" @click="launch(f, tool)">Open {{ tool.label }}</button>
+                </div>
+                <p v-if="f.m.note" class="note">{{ f.m.note }}</p>
                 <p v-if="presetsOf(f).length" class="hint">
                   Presets of this model:
                   <template v-for="(p, i) in presetsOf(f)" :key="p.id"><template v-if="i">, </template><button type="button" class="link" @click="emit('setup', p.id, null)">{{ p.id }}</button></template>
                 </p>
-                <div v-if="current(f).kind === 'computer-use'" class="stack">
+                <div v-if="f.m.kind === 'computer-use'" class="stack">
                   <p>Install the <a href="https://github.com/Accio-org/SkyCUA#quick-start-with-the-skycua-vllm-engine" target="_blank" rel="noreferrer">SkyCUA runtime</a> on the server. Set <code>MODEL</code> to a folder for the complete checkpoint, including the backbone and policy.</p>
                   <code class="mono spec">hf download Accio-Lab/SkyCUA-27B --local-dir "$MODEL"</code>
                   <code class="mono spec">skycua-serve --model "$MODEL" --backend vllm</code>
                   <p>Once the service is ready, start oxinfer in another terminal. Open Tools → Computer use to review suggested actions on a screenshot.</p>
                   <code class="mono spec">oxinfer web --model sky=Accio-Lab/SkyCUA-27B --skycua-port 8000</code>
                 </div>
-                <div v-else-if="current(f).model === 'inclusionAI/GroovaMusic'" class="stack" data-testid="music-cli">
+                <div v-else-if="f.m.model === 'inclusionAI/GroovaMusic'" class="stack" data-testid="music-cli">
                   <p>Review the <a href="https://huggingface.co/inclusionAI/GroovaMusic/blob/main/LICENSE.txt" target="_blank" rel="noreferrer">research license</a>.
                     Install the <a href="https://github.com/inclusionAI/GroovaMusic" target="_blank" rel="noreferrer">CUDA runtime</a> on your own machine and set <code>OXINFER_GROOVA_RUNTIME</code> to its folder.</p>
                   <p>Save <code>style_prompt</code> and <code>lyrics</code> as strings in <code>request.json</code>. The first run downloads the checkpoint locally.</p>
@@ -435,7 +487,7 @@ function clearFilters() {
                     <span role="status">{{ copyStatus }}</span>
                   </div>
                 </div>
-                <button v-else type="button" class="primary" :disabled="current(f).servable === false" @click="setup(current(f))">{{ setupLabel(current(f)) === 'Load…' ? 'Load' : 'Set up' }}{{ f.members.length > 1 ? ` ${current(f).packaging}` : '' }}…</button>
+                <button v-else type="button" class="primary" :disabled="f.m.servable === false" @click="setup(f.m)">{{ setupLabel(f.m) === 'Load…' ? 'Load' : 'Set up' }}{{ f.members.length > 1 ? ` ${f.m.packaging}` : '' }}…</button>
               </div>
             </div>
           </td>
@@ -443,7 +495,7 @@ function clearFilters() {
       </tbody>
     </table>
 
-    <template v-if="visiblePresets.length && !query && !caps.length">
+    <template v-if="visiblePresets.length && !query && !caps.length && !fitsOnly && availability === 'all' && device === 'all'">
       <h3 class="presets-h">Presets</h3>
       <p class="hint">A catalog model with LoRAs and generation settings, set up under the preset's name (its LoRAs download with the first load).</p>
       <ul class="plain presets">
@@ -469,9 +521,11 @@ function clearFilters() {
 }
 .tabs {
   justify-self: start;
+  text-wrap: balance;
 }
 .tabs button {
   font-size: 0.9rem;
+  padding: .4rem clamp(.48rem, 1vw, .75rem);
 }
 .count {
   color: var(--muted);
@@ -488,7 +542,7 @@ function clearFilters() {
   gap: 0.35rem;
 }
 .chip {
-  padding: 0.1rem 0.65rem;
+  padding: .25rem .65rem;
   border: 1px solid var(--line);
   border-radius: 999px;
   background: transparent;
@@ -505,10 +559,15 @@ function clearFilters() {
   gap: 0.5rem 1.25rem;
   align-items: center;
 }
+.filter-row .quiet { margin: 0; }
 .search {
   flex: 1 1 14rem;
-  max-width: 22rem;
+  min-width: min(100%, 12rem);
 }
+.advanced { display: grid; gap: .7rem; padding: .75rem; background: var(--surface); border-radius: .55rem; border: 1px solid var(--line); }
+.advanced label, .advanced select, .filters { min-width: 0; max-width: 100%; margin: 0; }
+.advanced label { flex-wrap: wrap; }
+.result-count .link { margin-left: .55rem; }
 .toggle {
   display: inline-flex;
   align-items: center;

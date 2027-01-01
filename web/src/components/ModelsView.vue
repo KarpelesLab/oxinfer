@@ -35,7 +35,9 @@ const confirmDelete = ref(null); // a cache entry
 const deleteError = ref('');
 const deleting = ref(false);
 const dialog = ref(null);
-let timer = null;
+let calibration = null;
+let catalogRequest = 0;
+let cacheRequest = 0;
 
 const ACCEL_KIND = { cpu: 'CPU', metal: 'GPU · Metal', cuda: 'GPU · CUDA', vulkan: 'GPU · Vulkan', gpu: 'GPU', 'neural-engine': 'Neural Engine' };
 
@@ -47,22 +49,29 @@ function accelState(a) {
 }
 
 async function loadCatalog() {
+  clearTimeout(calibration);
+  const id = ++catalogRequest;
   try {
-    catalog.value = await store.api.catalog();
+    const snapshot = await store.api.catalog();
+    if (id !== catalogRequest) return;
+    catalog.value = snapshot;
     catalogError.value = '';
     // The CPU speed estimates come a few seconds later.
-    if (!catalog.value.calibrated) setTimeout(loadCatalog, 4000);
+    if (!catalog.value.calibrated) calibration = setTimeout(loadCatalog, 4000);
   } catch (e) {
-    catalogError.value = e.message;
+    if (id === catalogRequest) catalogError.value = e.message;
   }
 }
 
 async function loadCache() {
+  const id = ++cacheRequest;
   try {
-    cache.value = await store.api.cache();
+    const snapshot = await store.api.cache();
+    if (id !== cacheRequest) return;
+    cache.value = snapshot;
     cacheError.value = '';
   } catch (e) {
-    cacheError.value = e.message;
+    if (id === cacheRequest) cacheError.value = e.message;
   }
 }
 
@@ -139,9 +148,21 @@ const activeDownloads = computed(() => downloads.value.filter(running));
 const inUse = computed(() => allModels().filter((m) => !m.remote || m.cluster.listed));
 // In a cluster: the models in other members' caches that are not on this disk.
 const elsewhere = computed(() => (store.cluster?.models || []).filter((c) => c.disk.length && !c.disk.some((d) => d.self)));
+// Multiple aliases and replicas can point at the same checkpoint.
+const disks = computed(() => {
+  const index = new Map();
+  for (const c of store.cluster?.models || []) {
+    for (const member of c.disk) {
+      if (member.self) continue;
+      const spec = c.source || c.id;
+      if (!index.has(spec)) index.set(spec, new Set());
+      index.get(spec).add(member.name);
+    }
+  }
+  return index;
+});
 function membersWith(spec) {
-  const c = store.cluster?.models.find((x) => x.source === spec || x.id === spec);
-  return c ? c.disk.filter((d) => !d.self).map((d) => d.name) : [];
+  return [...(disks.value.get(spec) || [])];
 }
 const disk = computed(() => store.status?.cache);
 const usedFraction = computed(() => (disk.value?.total ? 1 - disk.value.free / disk.value.total : 0));
@@ -191,18 +212,18 @@ function setupFromCache(e) {
 onMounted(() => {
   loadCatalog();
   loadCache();
-  // Picks up downloads that finish while the page is open.
-  let seen = activeDownloads.value.length;
-  timer = setInterval(() => {
-    const n = activeDownloads.value.length;
-    if (n < seen) {
-      loadCache();
-      loadCatalog();
-    }
-    seen = n;
-  }, 1000);
 });
-onUnmounted(() => clearInterval(timer));
+watch(() => activeDownloads.value.map(d => `${d.member?.id || ""}/${d.id}`), (next, prev) => {
+  if (prev.some(id => !next.includes(id))) {
+    loadCache();
+    loadCatalog();
+  }
+});
+onUnmounted(() => {
+  ++catalogRequest;
+  ++cacheRequest;
+  clearTimeout(calibration);
+});
 </script>
 
 <template>
@@ -211,7 +232,7 @@ onUnmounted(() => clearInterval(timer));
       <section aria-labelledby="machine-h">
         <h2 id="machine-h">This computer</h2>
         <template v-if="store.status">
-          <p class="device">{{ store.status.platform }}</p>
+          <details class="hardware"><summary>System details</summary><p class="device">{{ store.status.platform }}</p></details>
           <dl class="speed">
             <dt>oxinfer</dt>
             <dd>{{ store.status.version }}</dd>
@@ -233,7 +254,7 @@ onUnmounted(() => clearInterval(timer));
                 <span :class="['badge', accelState(a).cls]">{{ accelState(a).text }}</span>
               </div>
               <span v-if="a.backend !== 'gpu' && a.backend !== 'neural-engine'" class="accel-name">{{ a.name }}<template v-if="a.memory_gb && a.backend !== 'cpu'"> · {{ a.memory_gb.toFixed(0) }} GB{{ a.unified_memory ? ' unified' : '' }}</template></span>
-              <span class="accel-status">{{ a.status }}</span>
+              <details v-if="a.status" class="hardware"><summary>{{ a.used ? 'How it runs' : 'Why it is idle' }}</summary><span class="accel-status">{{ a.status }}</span></details>
             </li>
           </ul>
         </template>
@@ -301,7 +322,7 @@ onUnmounted(() => clearInterval(timer));
       </div>
 
       <template v-if="view === 'catalog'">
-        <CatalogList :catalog="catalog" :error="catalogError" :members-with="membersWith" @setup="openSetup" />
+        <CatalogList :catalog="catalog" :error="catalogError" :members-with="membersWith" @setup="openSetup" @use="useKind" />
 
         <section class="block-section" aria-labelledby="any-h">
           <h2 id="any-h">Any other model</h2>
@@ -417,6 +438,8 @@ onUnmounted(() => clearInterval(timer));
 </template>
 
 <style scoped>
+.hardware { margin-top: .35rem; color: var(--muted); font-size: .9rem; overflow-wrap: anywhere; }
+.hardware summary { color: var(--verdigris-deep); cursor: pointer; }
 .manage {
   grid-template-columns: minmax(16rem, 21rem) 1fr;
 }

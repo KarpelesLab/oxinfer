@@ -136,6 +136,15 @@ with its progress, an error), *Load now* / *Unload*, and the downloaded models o
 loaded yet (with a precision for chat checkpoints). A kind is told from the files as the server
 does (`kind` option to override it).
 
+**Finding a model**. The catalog starts with all families, including entries that
+require the CLI or a separate local service. **Fits this computer** limits the list
+to versions that the server expects to fit in memory and on disk. Open **Filters**
+to narrow the list to a location, the recommended execution device or a combination
+of abilities. Each version must match every active filter, including your search terms.
+Device and speed estimates refer to the recommended precision on this server.
+**Open** goes straight to a model already in use. Expand the row to choose another
+task, compare matching versions or set up a different precision.
+
 **Setting a model up** (*Set up…* in the catalog, a spec typed by hand, or *Load…* on a
 downloaded model) is one dialog in three steps. A spec is a [model id](models.md#model-ids):
 `org/name`, `org/name:QUANT` for a file of a GGUF repository (named without its quant, the
