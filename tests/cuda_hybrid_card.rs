@@ -269,6 +269,16 @@ fn check_reuse<M: Split>(cases: &[Case], p1: &[u32], p2: &[u32], whole: &[(Vec<f
             "{name}: kept in their own room"
         );
         assert_eq!(bits(&counted.0), bits(&next), "{name}: copies of the counted positions");
+        if !kv {
+            // Qwen3.5's recurrent-only front gets a fresh device slot even
+            // for the second prompt. A clear racing its asynchronous state
+            // upload used to corrupt about one in a hundred second prompts.
+            let expected = bits(&want.0);
+            for trial in 0..256 {
+                let got = two(&m, p1, 0, p2);
+                assert_eq!(bits(&got), expected, "{name}: fresh recurrent state upload {trial}");
+            }
+        }
         assert_eq!(
             bits(&counted.1),
             bits(&after),

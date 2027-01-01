@@ -4433,8 +4433,8 @@ impl CudaBackend {
         crate::gpu::decode::alloc_failed_short(room >> 20, short as u64);
     }
 
-    /// Device allocation of `bytes` (zeroed), or None.
-    fn alloc_zeroed(&self, bytes: usize) -> Option<u64> {
+    /// Account for a plan allocation. The caller must write it before reading.
+    fn alloc_uninit(&self, bytes: usize) -> Option<u64> {
         let mut d = 0u64;
         let n = bytes.max(256);
         if super::plan_room_denied() || super::card_short(n) || unsafe { self.cu.cuMemAlloc_v2(&mut d, n) } != 0 {
@@ -4442,7 +4442,16 @@ impl CudaBackend {
             return None;
         }
         super::card_alloc(d, n);
-        unsafe { self.cu.cuMemsetD8_v2(d, 0, n) };
+        Some(d)
+    }
+
+    /// Device allocation of `bytes`, zeroed on the default stream.
+    fn alloc_zeroed(&self, bytes: usize) -> Option<u64> {
+        let d = self.alloc_uninit(bytes)?;
+        if unsafe { self.cu.cuMemsetD8_v2(d, 0, bytes.max(256)) } != 0 {
+            super::mem_free(&self.cu, d);
+            return None;
+        }
         Some(d)
     }
 
@@ -7736,7 +7745,11 @@ impl CudaPlan<'_> {
         let ms = slot.0.as_mut()?.downcast_mut::<CudaSlot>()?;
         if ms.states.len() != self.states.len() {
             let t0 = crate::clock::Instant::now();
-            ms.states = self.states.iter().map(|&n| (be.alloc_zeroed(n * 4).unwrap_or(0), n)).collect();
+            // A fresh slot uploads every state before use (or uses the host
+            // state in place). A memset on the default stream can finish
+            // after the upload on the nonblocking copy stream and erase it.
+            ms.states_valid = false;
+            ms.states = self.states.iter().map(|&n| (be.alloc_uninit(n * 4).unwrap_or(0), n)).collect();
             if trace() {
                 eprintln!(
                     "[cuda decode: a session's {} state buffers ({:.1} MB) made in {:.2} ms]",
