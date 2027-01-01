@@ -1,4 +1,5 @@
 <script setup>
+import { writeClipboard } from '../lib/clipboard.js';
 // The cluster this server is a member of (docs/cluster.md): with one member, the controls to
 // take part, show this machine's secret and join another; with two or more, the totals, the
 // members with what each advertises, and the links between them. A view of GET /v1/cluster,
@@ -115,7 +116,7 @@ function showSecret() {
 
 async function copySecret() {
   try {
-    await navigator.clipboard.writeText(secret.value);
+    await writeClipboard(secret.value);
     notice.value = 'Copied.';
   } catch {
     notice.value = 'Select the secret and copy it.';

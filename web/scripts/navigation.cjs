@@ -178,6 +178,26 @@ async function smoke(page, url) {
   await page.getByText('No worker', { exact: true }).waitFor();
   assert.equal(await page.locator('.reply').count(), 1);
   failReply = false;
+  // HTTP on the local network can lack navigator.clipboard. A temporary
+  // selection should preserve the reply, clean up and return focus.
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
+    document.execCommand = command => {
+      const el = document.activeElement;
+      window.copied = el.value.slice(el.selectionStart, el.selectionEnd);
+      return command === 'copy';
+    };
+  });
+  const copyReply = page.getByRole('button', { name: 'Copy reply' });
+  await copyReply.click();
+  assert.equal(await page.evaluate(() => window.copied), 'A short reply.');
+  assert.equal(await copyReply.evaluate(el => document.activeElement === el), true);
+  assert.equal(await page.locator('body > textarea').count(), 0);
+  await page.evaluate(() => { document.execCommand = () => false; });
+  await copyReply.click();
+  await copyReply.getByText(/Select the text/).waitFor();
+  assert.equal(await page.locator('body > textarea').count(), 0);
+  await page.evaluate(() => { delete document.execCommand; window.copied = null; });
   await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: text => { window.copied = text; } } }));
   await page.getByRole('button', { name: 'Copy reply' }).click();
   assert.equal(await page.evaluate(() => window.copied), 'A short reply.');

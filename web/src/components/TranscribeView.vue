@@ -1,4 +1,5 @@
 <script setup>
+import { writeClipboard } from '../lib/clipboard.js';
 import SettingsPanel from './SettingsPanel.vue';
 import FileSource from './FileSource.vue';
 import { appendMedia, mediaUrl, releaseUrl } from '../lib/files.js';
@@ -125,11 +126,15 @@ function ts(t) {
   return `${m}:${(t - m * 60).toFixed(1).padStart(4, '0')}`;
 }
 
+const copyStatus = ref('');
+watch(result, () => { copyStatus.value = ''; });
 async function copy() {
+  const source = result.value;
   try {
-    await navigator.clipboard.writeText(result.value.text);
+    await writeClipboard(source.text);
+    if (source === result.value) copyStatus.value = 'Copied.';
   } catch {
-    /* not allowed */
+    if (source === result.value) copyStatus.value = 'Select the text to copy it manually.';
   }
 }
 
@@ -222,6 +227,7 @@ onUnmounted(() => {
             <button type="button" class="link" @click="copy">{{ result.emotions ? 'Copy label' : 'Copy' }}</button> ·
             <button type="button" class="link" @click="download">{{ result.emotions ? 'Download scores (JSON)' : 'Download' }}</button>
           </p>
+          <p v-if="copyStatus" role="status" class="hint">{{ copyStatus }}</p>
           <ol v-if="result.emotions" class="scores plain" aria-label="Emotion probabilities">
             <li v-for="[label, probability] in scores" :key="label">
               <span>{{ label }}</span>

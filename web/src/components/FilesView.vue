@@ -1,4 +1,5 @@
 <script setup>
+import { writeClipboard } from '../lib/clipboard.js';
 import { computed, onBeforeUnmount, ref } from 'vue';
 import { store, fmtBytes, allModels } from '../lib/native.js';
 import { expired, linkExpired } from '../lib/files.js';
@@ -79,7 +80,7 @@ function lookup(value) {
 async function copy(file) {
   error.value = '';
   try {
-    await navigator.clipboard.writeText(file.file_id);
+    await writeClipboard(file.file_id);
     copied.value = file.file_id;
   } catch {
     error.value = 'Clipboard access is unavailable. Select the ID in the list to copy it.';

@@ -1,4 +1,5 @@
 <script setup>
+import { writeClipboard } from '../lib/clipboard.js';
 // The catalog of the Models view: one row per model (a family of catalog entries: its
 // quantizations, formats and derivatives), filtered by kind, ability, fit and text, sorted, and
 // expanded to pick a variant, read the note and set it up. The best variant for this machine is
@@ -288,7 +289,7 @@ const musicCmd = 'oxinfer music --model inclusionAI/GroovaMusic --input request.
 const copyStatus = ref('');
 async function copyMusic() {
   try {
-    await navigator.clipboard.writeText(musicCmd);
+    await writeClipboard(musicCmd);
     copyStatus.value = 'Command copied';
   } catch {
     copyStatus.value = 'Select and copy the command above.';

@@ -1,4 +1,5 @@
 <script setup>
+import { writeClipboard } from '../lib/clipboard.js';
 // Connecting other programs to this server: coding agents (opencode, Claude Code) and any
 // OpenAI-compatible client, with the server's address, API key and model ids filled in.
 import { computed, ref, watch } from 'vue';
@@ -104,21 +105,10 @@ const copyError = ref('');
 async function copy(name, text) {
   copyError.value = '';
   try {
-    await navigator.clipboard.writeText(text);
+    await writeClipboard(text);
   } catch {
-    // Not a secure page: the old way.
-    const t = document.createElement('textarea');
-    t.value = text;
-    document.body.appendChild(t);
-    t.select();
-    try {
-      if (!document.execCommand('copy')) throw new Error();
-    } catch {
-      copyError.value = 'Clipboard access was blocked. Select the text and copy it manually.';
-      return;
-    } finally {
-      t.remove();
-    }
+    copyError.value = 'Clipboard access was blocked. Select the text and copy it manually.';
+    return;
   }
   copied.value = name;
   setTimeout(() => copied.value === name && (copied.value = ''), 1500);

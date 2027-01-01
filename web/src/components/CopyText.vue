@@ -1,4 +1,5 @@
 <script setup>
+import { writeClipboard } from '../lib/clipboard.js';
 import { onBeforeUnmount, ref } from 'vue';
 
 const props = defineProps({ text: String, label: String });
@@ -6,7 +7,7 @@ const status = ref('');
 let timer;
 async function copy() {
   try {
-    await navigator.clipboard.writeText(props.text);
+    await writeClipboard(props.text);
     status.value = 'Copied';
   } catch {
     // Clipboard access often needs HTTPS on LAN addresses.

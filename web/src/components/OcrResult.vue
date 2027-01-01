@@ -1,4 +1,5 @@
 <script setup>
+import { writeClipboard } from '../lib/clipboard.js';
 import { computed, ref } from 'vue';
 import { saveBlob } from '../lib/native.js';
 
@@ -14,7 +15,7 @@ const feedback = ref('');
 async function copy() {
   const body = text.value;
   try {
-    await navigator.clipboard.writeText(body);
+    await writeClipboard(body);
     feedback.value = 'Copied.';
   } catch {
     output.value?.select();

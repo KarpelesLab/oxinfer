@@ -1,4 +1,5 @@
 <script setup>
+import { writeClipboard } from '../lib/clipboard.js';
 // The server's API keys (docs/server.md, "API keys"): making one, the list, revoking. A view of
 // GET /v1/keys, for an admin only. A key is shown once, when it is made: the server keeps its
 // SHA-256, so neither this page nor the server can show it again.
@@ -52,7 +53,7 @@ async function create() {
 
 async function copy() {
   try {
-    await navigator.clipboard.writeText(made.value.key);
+    await writeClipboard(made.value.key);
     notice.value = 'Copied.';
   } catch {
     notice.value = 'Select the key and copy it.';
