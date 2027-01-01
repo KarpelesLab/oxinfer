@@ -129,16 +129,29 @@ impl Tile {
                     vst1q_s8(q.add(b * 128 + 64 * h + 16 * g), vreinterpretq_s8_u64(*wg));
                 }
             }
-            for (i, u) in rows.iter().enumerate() {
-                self.ds[4 * b + i] = u.ds[b];
-                if lay.min32 {
-                    self.mn[4 * b + i] = u.mn[b];
-                }
-                if lay.sc16 {
-                    self.sc[8 * b + i] = u.sc[2 * b];
-                    self.sc[8 * b + 4 + i] = u.sc[2 * b + 1];
-                }
+        }
+        // The scale arrays already have the row order vst4 wants.
+        // Interleave four groups at a time for the SDOT lanes.
+        let pack = |dst: *mut u32, src: [*const u32; 4], len: usize| {
+            let mut i = 0;
+            while i + 4 <= len {
+                let [a, b, c, d] = src.map(|x| vld1q_u32(x.add(i)));
+                vst4q_u32(dst.add(4 * i), uint32x4x4_t(a, b, c, d));
+                i += 4;
             }
+            while i < len {
+                for (r, x) in src.iter().enumerate() {
+                    *dst.add(4 * i + r) = *x.add(i);
+                }
+                i += 1;
+            }
+        };
+        pack(self.ds.as_mut_ptr().cast(), rows.each_ref().map(|u| u.ds.as_ptr().cast()), nb);
+        if lay.min32 {
+            pack(self.mn.as_mut_ptr().cast(), rows.each_ref().map(|u| u.mn.as_ptr().cast()), nb);
+        }
+        if lay.sc16 {
+            pack(self.sc.as_mut_ptr().cast(), rows.each_ref().map(|u| u.sc.as_ptr().cast()), nb * 2);
         }
     }
 }
