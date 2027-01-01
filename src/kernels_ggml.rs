@@ -2416,9 +2416,9 @@ unsafe fn rows_x4<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usi
     }
 }
 
-/// Four rows of a K-quant matrix directly into an int8 GEMM tile. The
-/// interleave at load already has four bytes per row for SDOT. SMMLA
-/// wants eight, so zip adjacent pieces and duplicate the four scales.
+/// Four rows with minima or integer scales directly into an int8 GEMM
+/// tile. Interleaved weights already have four bytes per row for SDOT.
+/// SMMLA wants eight, so zip adjacent pieces or pairs of ordinary rows.
 pub(super) unsafe fn fill_k_tile4(
     m: &GgufMatrix,
     r: usize,
@@ -2428,6 +2428,29 @@ pub(super) unsafe fn fill_k_tile4(
     sc: *mut i32,
     pairs: Option<(usize, usize)>,
 ) -> bool {
+    if !m.x4 {
+        let Some(pairs) = pairs else { return false };
+        // For short Q4_K/Q5_K/Q6_K rows, a sequential read of each row
+        // keeps more cores fed. In particular Qwen4's 512-input Q6_K
+        // projection lost 15% at 20 threads when read by pairs.
+        if m.n_in <= 512 && matches!(m.kind, GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K) {
+            return false;
+        }
+        let fill = match m.kind {
+            GgmlType::Q4_K => plain_pairs::<MQ4K<false>>,
+            GgmlType::Q5_K => plain_pairs::<MQ4K<true>>,
+            GgmlType::Q6_K => plain_pairs::<MSb16<Q6K>>,
+            GgmlType::Q3_K => plain_pairs::<MSb16<Q3K>>,
+            GgmlType::IQ2_XXS => plain_pairs::<MSb16<Iq2Xxs>>,
+            GgmlType::IQ2_XS => plain_pairs::<MSb16<Iq2Xs>>,
+            GgmlType::IQ3_XXS => plain_pairs::<MSb16<Iq3Xxs>>,
+            GgmlType::IQ2_S => plain_pairs::<MSb16<Iq2S>>,
+            GgmlType::IQ3_S => plain_pairs::<MSb16<Iq3S>>,
+            _ => return false,
+        };
+        fill(m, r, q, ds, mn, sc, pairs);
+        return true;
+    }
     let fill = match (m.kind, pairs.is_some()) {
         (GgmlType::Q4_K, false) => k_tile4::<Q4K, false>,
         (GgmlType::Q4_K, true) => k_tile4::<Q4K, true>,
@@ -2579,10 +2602,74 @@ pub(super) unsafe fn fill_tile4_x4(m: &GgufMatrix, r: usize, q: *mut i8, ds: *mu
     true
 }
 
-/// Rows `r..r + 4` (one group) of an interleaved Q8_0 or Q4_0 matrix as pairs `p0`, `p0 + 1` of
-/// the SMMLA GEMM's tile (`QMat::fill_pairs4`): two 4-byte pieces of a row are its 8 values of
-/// an SMMLA operand, so zipping consecutive pieces gives rows 0 and 1, then 2 and 3.
-pub(super) unsafe fn fill_pairs4_x4(m: &GgufMatrix, r: usize, q: *mut i8, ds: *mut f32, p0: usize, mrp: usize) -> bool {
+/// Pack consecutive GGUF rows directly into an SMMLA tile. Unpack just a
+/// pair of half-superblocks at a time so that their 8-byte pieces can be
+/// zipped in registers, without writing two whole rows to scratch first.
+unsafe fn plain_pairs<F: Multi>(m: &GgufMatrix, r: usize, q: *mut i8, ds: *mut f32, mn: *mut f32, sc: *mut i32, (p0, mrp): (usize, usize)) {
+    let rb = m.row_bytes();
+    for j in 0..2 {
+        let row = m.data.as_ptr().add((r + 2 * j) * rb);
+        let p = p0 + j;
+        let pack = |dst: *mut u32, i: usize, a: uint32x4_t, b: uint32x4_t| {
+            let out = |k| dst.add(((i + k) * mrp + p) * 4);
+            let (x, y) = (vzip1q_u32(a, b), vzip2q_u32(a, b));
+            vst1q_u32(out(0), vzip1q_u32(x, x));
+            vst1q_u32(out(1), vzip2q_u32(x, x));
+            vst1q_u32(out(2), vzip1q_u32(y, y));
+            vst1q_u32(out(3), vzip2q_u32(y, y));
+        };
+        for s in 0..m.n_in / QK_K {
+            let a = row.add(s * F::TSZ);
+            let b = a.add(rb);
+            let (ma, mb) = (F::meta(a), F::meta(b));
+            for k in 0..2 {
+                let i = s * 8 + k * 4;
+                pack(ds.cast(), i, vreinterpretq_u32_f32(ma.ds[k]), vreinterpretq_u32_f32(mb.ds[k]));
+                if F::CORR == Corr::Min32 {
+                    pack(mn.cast(), i, vreinterpretq_u32_f32(ma.mn[k]), vreinterpretq_u32_f32(mb.mn[k]));
+                }
+            }
+            if F::SC16 {
+                for k in 0..4 {
+                    pack(
+                        sc.cast(),
+                        s * 16 + k * 4,
+                        vreinterpretq_u32_s32(ma.sc[k]),
+                        vreinterpretq_u32_s32(mb.sc[k]),
+                    );
+                }
+            }
+            let store = |h: usize, va: &[int8x16_t; 8], vb: &[int8x16_t; 8]| {
+                unroll8!(k, {
+                    let i = 32 * s + 16 * h + 2 * k;
+                    let dst = q.add((i * mrp + p) * 16);
+                    let (a, b) = (vreinterpretq_s64_s8(va[k]), vreinterpretq_s64_s8(vb[k]));
+                    vst1q_s8(dst, vreinterpretq_s8_s64(vzip1q_s64(a, b)));
+                    vst1q_s8(dst.add(16 * mrp), vreinterpretq_s8_s64(vzip2q_s64(a, b)));
+                });
+            };
+            let (mut va, mut vb) = ([vdupq_n_s8(0); 8], [vdupq_n_s8(0); 8]);
+            F::half::<0>(a, &mut va);
+            F::half::<0>(b, &mut vb);
+            store(0, &va, &vb);
+            F::half::<1>(a, &mut va);
+            F::half::<1>(b, &mut vb);
+            store(1, &va, &vb);
+        }
+    }
+}
+
+/// Two SMMLA pairs. For interleaved Q8_0 and Q4_0, zip consecutive
+/// 4-byte pieces of each row to form an 8-byte SMMLA operand.
+pub(super) unsafe fn fill_pairs4(m: &GgufMatrix, r: usize, q: *mut i8, ds: *mut f32, p0: usize, mrp: usize) -> bool {
+    if !m.x4 {
+        if m.kind != GgmlType::IQ4_XS {
+            return false;
+        }
+        // IQ4_XS has neither minima nor integer scales.
+        plain_pairs::<MIq4Xs>(m, r, q, ds, std::ptr::null_mut(), std::ptr::null_mut(), (p0, mrp));
+        return true;
+    }
     let g = m.data.as_ptr().add(r / 4 * 4 * m.row_bytes());
     let (bsz, nib) = match m.kind {
         GgmlType::Q8_0 => (136, false),

@@ -1815,11 +1815,14 @@ impl QMat for GgufMatrix {
     }
     #[cfg(target_arch = "aarch64")]
     unsafe fn fill_k_tile4(&self, r: usize, q: *mut i8, ds: *mut f32, mn: *mut f32, sc: *mut i32, pairs: Option<(usize, usize)>) -> bool {
-        self.x4 && r.is_multiple_of(4) && r + 4 <= self.n_out && unsafe { neon::fill_k_tile4(self, r, q, ds, mn, sc, pairs) }
+        self.block_scales.is_none()
+            && r.is_multiple_of(4)
+            && r + 4 <= self.n_out
+            && unsafe { neon::fill_k_tile4(self, r, q, ds, mn, sc, pairs) }
     }
     #[cfg(target_arch = "aarch64")]
     unsafe fn fill_pairs4(&self, r: usize, q: *mut i8, ds: *mut f32, p0: usize, mrp: usize) -> bool {
-        self.x4 && r.is_multiple_of(4) && r + 4 <= self.n_out && unsafe { neon::fill_pairs4_x4(self, r, q, ds, p0, mrp) }
+        self.block_scales.is_none() && r.is_multiple_of(4) && r + 4 <= self.n_out && unsafe { neon::fill_pairs4(self, r, q, ds, p0, mrp) }
     }
     #[cfg(target_arch = "aarch64")]
     unsafe fn fill_tile4(&self, r: usize, q: *mut i8, ds: *mut f32) -> bool {

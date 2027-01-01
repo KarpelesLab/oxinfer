@@ -425,7 +425,7 @@ impl MTile {
             self.sc.resize(nb * 8 * MRP, 0);
         }
         let q = self.q.as_mut_ptr();
-        // Pairs filled straight from a matrix stored four rows at a time (two pairs a group).
+        // Pack four rows (two pairs) directly where the format supports it.
         let mut direct = [false; MRP];
         for p in (0..MRP).step_by(2) {
             if r + 2 * p + 4 > r1 {
@@ -1301,17 +1301,21 @@ mod tests {
     /// Direct four-row packing must match the single-row path bit for bit.
     /// Include the second pair group and ranges that end inside a group.
     #[test]
-    fn interleaved_k_tiles_match_plain_rows() {
+    fn direct_tiles_match_row_unpacking() {
         crate::pool::init(2);
-        let (n_out, n_in) = (12, 3 * 256);
+        let (n_out, n_in) = (12, 5 * 256);
         let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-        for kind in [GgmlType::Q4_K, GgmlType::Q5_K, GgmlType::Q6_K] {
-            let bytes = random_blocks(kind, n_out * n_in / kind.block_size(), &mut 17);
-            let plain = GgufMatrix::from_bytes(kind, &bytes, n_out, n_in).unwrap();
-            let x4 = plain.to_interleaved().unwrap();
+        use GgmlType::*;
+        for kind in [Q4_K, Q5_K, Q6_K, Q3_K, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS] {
+            // An extra leading row makes the same data unaligned to the
+            // four-row packers, forcing the generic single-row path.
+            let bytes = random_blocks(kind, (n_out + 1) * n_in / kind.block_size(), &mut 17);
+            let shifted = GgufMatrix::from_bytes(kind, &bytes, n_out + 1, n_in).unwrap();
+            let plain = GgufMatrix::from_bytes(kind, &bytes[kind.row_bytes(n_in)..], n_out, n_in).unwrap();
+            let x4 = crate::ggml::can_interleave(kind, n_out, n_in).then(|| plain.to_interleaved().unwrap());
             let lay = plain.i8_layout().unwrap();
             for (r, end) in [(0, 8), (4, 10), (8, 12)] {
-                let pack = |m: &GgufMatrix| {
+                let pack = |m: &GgufMatrix, r: usize, end: usize| {
                     let mut rows = std::array::from_fn(|_| URow::new());
                     let mut tile = Tile::new();
                     let mut pairs = MTile::new();
@@ -1324,7 +1328,11 @@ mod tests {
                         (pairs.q, bits(&pairs.ds), bits(&pairs.mn), pairs.sc),
                     )
                 };
-                assert_eq!(pack(&x4), pack(&plain), "{kind} rows {r}..{end}");
+                let reference = pack(&shifted, r + 1, end + 1);
+                assert_eq!(pack(&plain, r, end), reference, "{kind} rows {r}..{end}");
+                if let Some(x4) = &x4 {
+                    assert_eq!(pack(x4, r, end), reference, "{kind} x4 rows {r}..{end}");
+                }
             }
         }
     }
