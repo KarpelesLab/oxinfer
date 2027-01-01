@@ -648,6 +648,28 @@ GEMMs, 86 ms in attention, 34 ms in norms and tap rows and 22 ms in the rest. Th
 every product twice (the split operands): single halves, as Metal's plan takes them, would
 roughly halve that but move the images; not done.
 
+**SD 1.5 on a DGX Spark** (GB10, fp16 checkpoint). With 160-channel heads now
+supported, the UNet runs both guidance branches together. This comparison
+used `OXINFER_SD_UNET_GPU=0` and the default, with the same CLIP and VAE
+paths, “mountain lake and pine trees”, 512x512, Euler ancestral, guidance
+7.5 and seed 42. Total time starts after model load and ends at RGB pixels.
+
+| Steps | Per-op denoise | Whole-pass denoise | Per-op total | Whole-pass total | RGB PSNR |
+|---|---:|---:|---:|---:|---:|
+| 1 | 1.739 s | 0.141 s | 1.900 s | 0.304 s | 84.6 dB |
+| 20 | 27.832 s | 2.949 s | 28.101 s | 3.262 s | 80.0 dB |
+
+The first row gives medians of six warm images per mode in ABBA order.
+The second row is one image per mode in a fresh process with cached
+kernels. The largest channel difference in either comparison was 1 in 255.
+
+**Switching adapters on CUDA** reuses the UNet and CLIP workspaces. On
+the same SD 1.5 setup, cycling between the base and three cached strengths
+(0.5, 0.75 and 1.0) of a 128-layer UNet DoRA adapter reduced peak CUDA
+allocations from 6,097 to 4,250 MiB. Nsight Systems measured nine one-step
+images with the original VAE allocator. Each strength gave the same bytes
+before and after the change, including when selected again after a switch.
+
 **CLIP text encoding on CUDA** now keeps the activations on the device across layers.
 It handles causal attention with 64 channels per head, up to 128 tokens, QuickGELU or
 erf GELU, and SDXL's penultimate hidden state. Unsupported shapes, exact mode and
@@ -719,6 +741,17 @@ In a separate ABBA comparison on the same Spark with CLIP already on the device,
 SD-Turbo's median VAE decode time fell from 210 to 165 ms at 512x512 (16 warm images
 per build) and from 1.11 s to 0.71 s at 1024x1024 (8 per build). The RGB output
 matched byte for byte at both sizes.
+
+**SD-Turbo end to end on GB10.** The earlier build already ran the UNet
+as a whole pass. These medians include CLIP, the UNet, the VAE and returning
+the RGB pixels, excluding model load. Both builds used one step, guidance 0,
+seed 42 and the same prompt as the SD 1.5 run. Runs alternated in ABBA order,
+excluding the first image in each run. The largest change was 1 in 255.
+
+| Image | Warm images per build | Earlier | After CUDA changes | RGB PSNR |
+|---|---:|---:|---:|---:|
+| 512x512 | 16 | 386 ms | 234 ms | 85.4 dB |
+| 1024x1024 | 8 | 1,659 ms | 1,073 ms | 84.6 dB |
 
 **Loading** the float32 checkpoints then took longer than the rest of a Turbo run. Reading a
 tensor (and faulting its pages in), turning it into float32, reordering a convolution's kernel
