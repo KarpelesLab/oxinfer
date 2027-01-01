@@ -38,12 +38,17 @@ pub(super) fn forward(c: &Conv, x: &[f32], g: ConvGeom, chunk: usize, out: &mut 
     if crate::kernels::prefill_kernel() == crate::kernels::PrefillGemm::Sme {
         return false;
     }
+    // Same padding, or the asymmetric trailing pad of a VAE downsampler.
+    let output_shape = match (g.stride, c.pad) {
+        (1, (1, 1)) => (h, w),
+        (2, (1, 1)) => (h.div_ceil(2), w.div_ceil(2)),
+        (2, (0, 1)) => (h / 2, w / 2),
+        _ => return false,
+    };
     if g.k != 3
-        || g.stride != 1
-        || c.pad != (1, 1)
-        || (g.oh, g.ow) != (h, w)
-        || h < 16
-        || w < 16
+        || (g.oh, g.ow) != output_shape
+        || g.oh < 16
+        || g.ow < 16
         || cin == 0
         || cout == 0
         || !cin.is_multiple_of(32)
@@ -54,14 +59,14 @@ pub(super) fn forward(c: &Conv, x: &[f32], g: ConvGeom, chunk: usize, out: &mut 
     {
         return false;
     }
-    let Some(pixels) = h.checked_mul(w) else { return false };
+    let Some(pixels) = g.oh.checked_mul(g.ow) else { return false };
     // Cap packed weights at 16 MiB per call and the three padded rows at
     // 2 MiB per worker. Validate the slices before passing them to a tile.
     let decode_max = crate::kernels::decode_max_tokens();
     if pixels < 1024
         || chunk <= decode_max
         || weights.len() > (16 << 20) / 4
-        || pixels.checked_mul(cin) != Some(x.len())
+        || h.checked_mul(w).and_then(|n| n.checked_mul(cin)) != Some(x.len())
         || pixels.checked_mul(cout) != Some(out.len())
         || cin.checked_mul(cout).and_then(|n| n.checked_mul(9)) != Some(weights.len())
         || bias.is_some_and(|b| b.len() != cout)
@@ -85,16 +90,19 @@ pub(super) fn forward(c: &Conv, x: &[f32], g: ConvGeom, chunk: usize, out: &mut 
         _ => unreachable!(),
     };
     let stride = (w + 2) * cin;
-    for_chunks(out, w * cout, true, |y, row| {
+    let pad = c.pad.0;
+    for_chunks(out, g.ow * cout, true, |y, row| {
         let mut input = vec![0f32; 3 * stride];
         for (j, r) in input.chunks_exact_mut(stride).enumerate() {
-            if (1..=h).contains(&(y + j)) {
-                let start = (y + j - 1) * w * cin;
-                r[cin..][..w * cin].copy_from_slice(&x[start..][..w * cin]);
+            let iy = y * g.stride + j;
+            if (pad..pad + h).contains(&iy) {
+                let start = (iy - pad) * w * cin;
+                r[pad * cin..][..w * cin].copy_from_slice(&x[start..][..w * cin]);
             }
         }
-        // SAFETY: input covers three rows with one halo pixel on either
-        // side, output one full row, and weights and bias match cin and cout.
+        // SAFETY: each padded row covers all input windows, since
+        // (ow-1)*stride+3 <= w+2. Output covers one complete row.
+        // Weights and bias match cin and cout.
         // Packed blocks require AVX2 + FMA (also AVX-512F for block=32).
         unsafe {
             match &kernel {
@@ -126,7 +134,7 @@ unsafe fn dots(x: &[f32], weights: &[u16], bias: Option<&[f32]>, g: ConvGeom, co
         let count = dst.len() / cout;
         for p in 0..count {
             for ky in 0..3 {
-                let start = ky * stride + (4 * i + p) * cin;
+                let start = ky * stride + (4 * i + p) * g.stride * cin;
                 pixels[p * n + ky * 3 * cin..][..3 * cin].copy_from_slice(&x[start..][..3 * cin]);
             }
         }
@@ -149,10 +157,13 @@ mod tests {
     use super::*;
     use crate::sd::ops::Rng;
 
-    #[test]
-    fn direct_matches_unfold_including_pixel_and_decode_tails() {
+    fn compare(h: usize, w: usize, cin: usize, cout: usize, bias: bool, tail: usize, (stride, pad): (usize, usize)) {
         #[cfg(target_arch = "x86_64")]
         if !simd::avx2() {
+            return;
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        if cout >= 8 {
             return;
         }
         #[cfg(target_arch = "aarch64")]
@@ -161,37 +172,48 @@ mod tests {
         }
         crate::gpu::on_cpu(|| {
             let mut rng = Rng::new(724);
-            // Odd widths exercise the 4- and 1-pixel tiles. Use small unfold chunks
-            // to reach the decode tail without allocating a full 64 MiB buffer.
-            for (h, w, cin, cout, bias, tail) in [
-                (32, 33, 64, 3, true, 7),
-                (37, 29, 32, 1, false, 0),
-                (32, 35, 96, 7, true, 13),
-                (32, 32, 32, 64, false, 0),
-                // A 16-channel block uses AVX2 even on AVX-512 hardware.
-                (37, 29, 32, 48, true, 7),
-                (32, 33, 64, 16, false, 11),
-                (29, 37, 96, 32, true, 7),
-                (47, 23, 32, 96, true, 1),
-                (17, 61, 64, 32, false, 23),
-            ] {
-                if !cfg!(target_arch = "x86_64") && cout >= 8 {
-                    continue;
-                }
-                let input = rng.normals(h * w * cin);
-                let weights = rng.normals(cout * 9 * cin);
-                let c = Conv::from_kernel(&weights, cout, cin, 3, bias.then(|| rng.normals(cout))).unwrap();
-                let g = c.geom(h, w, 1);
-                let chunk = h * w - tail;
-                let mut direct = vec![f32::NAN; h * w * cout];
-                assert!(forward(&c, &input, g, chunk, &mut direct));
-                let mut reference = vec![0.; direct.len()];
-                c.unfold_into(&input, g, chunk, 0, &mut reference);
-                for (i, (a, b)) in direct.iter().zip(reference).enumerate() {
-                    assert_eq!(a.to_bits(), b.to_bits(), "{h}x{w} {cin} -> {cout} at {i}: {a} vs {b}");
-                }
+            let input = rng.normals(h * w * cin);
+            let weights = rng.normals(cout * 9 * cin);
+            let c = Conv::from_kernel(&weights, cout, cin, 3, bias.then(|| rng.normals(cout)))
+                .unwrap()
+                .with_padding(pad, 1);
+            let g = c.geom(h, w, stride);
+            // Reach the decode tail without allocating a full 64 MiB buffer.
+            let chunk = g.oh * g.ow - tail;
+            let mut direct = vec![f32::NAN; g.oh * g.ow * cout];
+            assert!(forward(&c, &input, g, chunk, &mut direct));
+            let mut reference = vec![0.; direct.len()];
+            c.unfold_into(&input, g, chunk, 0, &mut reference);
+            for (i, (a, b)) in direct.iter().zip(reference).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "{g:?}, {cout} outputs, at {i}: {a} vs {b}");
             }
         })
+    }
+
+    #[test]
+    fn direct_matches_unfold_including_pixel_and_decode_tails() {
+        // Odd widths exercise partial pixel tiles.
+        for (h, w, cin, cout, bias, tail) in [
+            (32, 33, 64, 3, true, 7),
+            (37, 29, 32, 1, false, 0),
+            (32, 35, 96, 7, true, 13),
+            (32, 32, 32, 64, false, 0),
+            // A 16-channel block uses AVX2 even on AVX-512 hardware.
+            (37, 29, 32, 48, true, 7),
+            (32, 33, 64, 16, false, 11),
+            (29, 37, 96, 32, true, 7),
+            (47, 23, 32, 96, true, 1),
+            (17, 61, 64, 32, false, 23),
+        ] {
+            compare(h, w, cin, cout, bias, tail, (1, 1));
+        }
+    }
+
+    #[test]
+    fn downsample_matches_unfold_for_both_padding_conventions() {
+        for (h, w, cout, pad) in [(64, 64, 3, 0), (65, 67, 3, 1), (64, 66, 32, 0), (65, 69, 16, 1), (65, 69, 32, 0)] {
+            compare(h, w, 32, cout, true, 5, (2, pad));
+        }
     }
 
     #[test]
@@ -204,7 +226,7 @@ mod tests {
             let g = c.geom(32, 32, 1);
             assert!(!forward(&c, &x[1..], g, 1024, &mut out));
             assert!(!forward(&c, &x, g, 1024, &mut out[1..]));
-            assert!(!forward(&c, &x, c.geom(32, 32, 2), 1024, &mut out));
+            assert!(!forward(&c, &x, c.geom(32, 32, 3), 1024, &mut out));
             c.lin.b = Some(vec![0.; 31]);
             assert!(!forward(&c, &x, g, 1024, &mut out));
             c.lin.b = None;

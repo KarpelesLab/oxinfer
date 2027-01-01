@@ -22,12 +22,13 @@ pub(super) fn pack(w: &[u16], k: usize, oc: usize) -> Vec<f32> {
 }
 
 /// Requires AVX2 + FMA, and AVX-512F for block=32. Input covers three
-/// (width + 2) x cin rows, weights are packed into 16 or 32 output channels,
-/// bias is absent or has cout entries and out is a width x cout row.
+/// (g.w + 2) x cin rows, weights are packed into 16 or 32 output channels,
+/// bias is absent or has cout entries and out is a g.ow x cout row.
 #[target_feature(enable = "avx2,fma")]
 pub(super) unsafe fn stripe(x: &[f32], packed: &[f32], bias: Option<&[f32]>, g: ConvGeom, cout: usize, block: usize, out: &mut [f32]) {
-    let (cin, width) = (g.cin, g.w);
-    let stride = (width + 2) * cin;
+    let (cin, width) = (g.cin, g.ow);
+    let stride = (g.w + 2) * cin;
+    let step = g.stride * cin;
     for oc in (0..cout).step_by(block) {
         let w = &packed[oc * 9 * cin..];
         let b = bias.map(|b| &b[oc..]);
@@ -35,9 +36,9 @@ pub(super) unsafe fn stripe(x: &[f32], packed: &[f32], bias: Option<&[f32]>, g: 
         macro_rules! run {
             ($kernel:ident, $n:expr) => {
                 while width - i >= $n {
-                    // SAFETY: the entire output tile fits and the two extra
-                    // input pixels needed by the 3x3 windows are in the halo.
-                    unsafe { $kernel::<$n>(&x[i * cin..], w, b, cin, cout, stride, &mut out[i * cout + oc..]) };
+                    // SAFETY: the entire output tile fits and all its
+                    // 3x3 windows are covered by the padded input rows.
+                    unsafe { $kernel::<$n>(&x[i * step..], w, b, g, cout, stride, &mut out[i * cout + oc..]) };
                     i += $n;
                 }
             };
@@ -64,15 +65,17 @@ macro_rules! tile {
             x: &[f32],
             w: &[f32],
             bias: Option<&[f32]>,
-            cin: usize,
+            g: ConvGeom,
             cout: usize,
             stride: usize,
             out: &mut [f32],
         ) {
             const LANES: usize = $lanes;
             const OC: usize = 2 * LANES;
+            let cin = g.cin;
+            let step = g.stride * cin;
             let mut sums = [[$zero(); 2]; N];
-            // SAFETY: each input row covers (N+2)*cin, each packed weight row
+            // SAFETY: rows cover (N-1)*step+3*cin, each packed weight row
             // and bias block contains OC lanes, and each output pixel has OC
             // writable lanes starting at its current offset.
             unsafe {
@@ -83,7 +86,7 @@ macro_rules! tile {
                         let lo = $load(wp.add(k * OC));
                         let hi = $load(wp.add(k * OC + LANES));
                         for i in 0..N {
-                            let v = $splat(*xp.add(i * cin + k));
+                            let v = $splat(*xp.add(i * step + k));
                             sums[i][0] = $fma(lo, v, sums[i][0]);
                             sums[i][1] = $fma(hi, v, sums[i][1]);
                         }
