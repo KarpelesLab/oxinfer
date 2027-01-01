@@ -995,16 +995,16 @@ mod tests {
                         let idx = xa.qo + ((8 * plane + k / 4) * T + c % T) * 4 + k % 4;
                         dot += i32::from(q[32 * b + k]) * (i32::from(xa.q[idx]) - 128);
                     }
-                    scaled = (dot as f32).mul_add(s[2 * b + j / 16], scaled);
+                    scaled = crate::kernels::reference_fma(dot as f32, s[2 * b + j / 16], scaled);
                 }
-                sum = scaled.mul_add(xa.s[plane * T + c % T], sum);
+                sum = crate::kernels::reference_fma(scaled, xa.s[plane * T + c % T], sum);
             }
             if lay.min32 && lay.sc16 {
                 for j in 0..2 {
-                    sum = off[2 * b + j].mul_add(xa.h[(2 * block + j) * T + c % T], sum);
+                    sum = crate::kernels::reference_fma(off[2 * b + j], xa.h[(2 * block + j) * T + c % T], sum);
                 }
             } else if lay.min32 {
-                sum = off[2 * b].mul_add(xa.f[block * T + c % T], sum);
+                sum = crate::kernels::reference_fma(off[2 * b], xa.f[block * T + c % T], sum);
             }
         }
         sum * m.i8_row_factor(r).unwrap_or(1.0)

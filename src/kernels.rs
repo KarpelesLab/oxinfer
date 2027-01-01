@@ -3124,13 +3124,31 @@ pub(crate) fn i8_planes_ref(x: &[f32; 32], np: usize) -> Vec<(f32, [i8; 32])> {
     (0..np)
         .map(|p| {
             let (sp, ip) = i8_plane_step(s1, inv, p);
-            let q: [i8; 32] = std::array::from_fn(|i| (e[i] * ip).round().clamp(-128.0, 127.0) as i8);
+            let q: [i8; 32] = std::array::from_fn(|i| f64::from(e[i] * ip).round().clamp(-128.0, 127.0) as i8);
             for (e, &q) in e.iter_mut().zip(&q) {
-                *e = (-(q as f32)).mul_add(sp, *e);
+                *e = reference_fma(-(q as f32), sp, *e);
             }
             (sp, q)
         })
         .collect()
+}
+
+/// Use a single rounding in the scalar reference even on MinGW systems
+/// whose fmaf in the C runtime rounds the product first. The x86 tests
+/// comparing fused kernels already require an FMA-capable CPU.
+#[cfg_attr(not(test), allow(dead_code))]
+#[inline]
+pub(crate) fn reference_fma(a: f32, b: f32, c: f32) -> f32 {
+    #[cfg(all(target_arch = "x86_64", windows, target_env = "gnu"))]
+    if std::is_x86_feature_detected!("fma") {
+        #[target_feature(enable = "fma")]
+        unsafe fn fused(a: f32, b: f32, c: f32) -> f32 {
+            a.mul_add(b, c)
+        }
+        // SAFETY: checked above.
+        return unsafe { fused(a, b, c) };
+    }
+    a.mul_add(b, c)
 }
 
 static MOE_UNBATCHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

@@ -4553,6 +4553,14 @@ mod tests {
         }
     }
 
+    // Exercise the same target features as rows_k even when the test
+    // binary itself uses the baseline target (in particular MinGW fmaf).
+    #[target_feature(enable = "avx2,fma,f16c")]
+    unsafe fn check_k_rows_avx2(m: &GgufMatrix, act: &Act, got: &mut [f32; 8 * 13]) {
+        rows_k_inner::<1, false>(m, act, got.as_mut_ptr(), 13, 0, 13);
+        rows_k_inner::<7, false>(m, &act.at(1), got.as_mut_ptr().add(13), 13, 0, 13);
+    }
+
     /// Use the same Q8K activations in both kernels. Include the extremes of each
     /// weight field, activation blocks at full scale and a nonzero first row.
     #[test]
@@ -4600,16 +4608,15 @@ mod tests {
                             offset += a * i32::from(mn.to_le_bytes()[g]);
                         }
                         let dx = x.d[at / QK_K];
-                        *out = (sum as f32).mul_add(d * dx, *out);
-                        *out = (-(offset as f32)).mul_add(dm * dx, *out);
+                        *out = crate::kernels::reference_fma(sum as f32, d * dx, *out);
+                        *out = crate::kernels::reference_fma(-(offset as f32), dm * dx, *out);
                     }
                 }
                 // SAFETY: eight activation rows remain, and the output covers
                 // all 13 rows of each. The wide kernel has its own feature check.
                 unsafe {
                     let mut got = [0f32; 8 * 13];
-                    rows_k_inner::<1, false>(&m, &act, got.as_mut_ptr(), 13, 0, 13);
-                    rows_k_inner::<7, false>(&m, &act.at(1), got.as_mut_ptr().add(13), 13, 0, 13);
+                    check_k_rows_avx2(&m, &act, &mut got);
                     assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits), "{kind} width {n} AVX2");
                     if crate::kernels::i8gemm::cpu_has_vnni512() {
                         got.fill(f32::NAN);

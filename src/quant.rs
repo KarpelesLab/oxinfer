@@ -6,6 +6,34 @@ use std::ops::{Deref, DerefMut};
 
 pub const QBLOCK: usize = 32;
 
+/// Match SIMD rounding at the two sides of each half-integer. Some MinGW
+/// roundf implementations compare ceilf(x) - x with 0.5f, which loses the
+/// last bit immediately below 0.5. The f64 operation preserves that bit.
+#[inline]
+pub(crate) fn round_quant(x: f32) -> f32 {
+    #[cfg(all(windows, target_env = "gnu"))]
+    {
+        (x as f64).round() as f32
+    }
+    #[cfg(not(all(windows, target_env = "gnu")))]
+    x.round()
+}
+
+#[test]
+fn quantization_rounds_both_sides_of_a_tie() {
+    for sign in [1.0f32, -1.0] {
+        for i in 0..128 {
+            let half = i as f32 + 0.5;
+            for (value, expected) in [(half.next_down(), i), (half, i + 1), (half.next_up(), i + 1)] {
+                assert_eq!(
+                    round_quant(std::hint::black_box(value * sign)).to_bits(),
+                    (expected as f32 * sign).to_bits()
+                );
+            }
+        }
+    }
+}
+
 /// Page size assumed for GPU zero-copy wrapping (16 KiB covers Apple Silicon; a multiple of 4 KiB).
 pub const PAGE: usize = 16384;
 
@@ -383,7 +411,7 @@ fn quantize_q8_row<T: QSrc>(row: &[T], qrow: &mut [i8], srow: &mut [f32]) {
         let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
         srow[b] = scale;
         for (i, &v) in blk.iter().enumerate() {
-            qrow[b * QBLOCK + i] = (v.f32() * inv).round().clamp(-127.0, 127.0) as i8;
+            qrow[b * QBLOCK + i] = round_quant(v.f32() * inv).clamp(-127.0, 127.0) as i8;
         }
     }
 }
@@ -888,7 +916,7 @@ fn quantize_block_k(blk: &[f32], q: &mut [i8], s: &mut [i32], bs: &mut [i32]) ->
         s[i / 2] = sj;
         let mut sum = 0i32;
         for (q, &v) in o16.iter_mut().zip(v16) {
-            *q = (v * inv).round() as i8;
+            *q = round_quant(v * inv) as i8;
             sum += *q as i32;
         }
         bs[i] = sum * sj;
@@ -934,7 +962,7 @@ fn quantize_block(blk: &[f32], q: &mut [i8]) -> (f32, [i32; 2]) {
         let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
         let mut s = [0i32; 2];
         for (i, (o, &v)) in q.iter_mut().zip(blk).enumerate() {
-            *o = (v * inv).round() as i8;
+            *o = round_quant(v * inv) as i8;
             s[i / 16] += *o as i32;
         }
         (amax, s)
@@ -1756,8 +1784,8 @@ fn quantize_q4_row<T: QSrc>(row: &[T], qrow: &mut [u8], srow: &mut [u16]) {
         let id = if d != 0.0 { 1.0 / d } else { 0.0 };
         let out = &mut qrow[b * 16..(b + 1) * 16];
         for j in 0..16 {
-            let lo = ((blk[j] * id).round().clamp(-8.0, 7.0) as i32 + 8) as u8;
-            let hi = ((blk[j + 16] * id).round().clamp(-8.0, 7.0) as i32 + 8) as u8;
+            let lo = (round_quant(blk[j] * id).clamp(-8.0, 7.0) as i32 + 8) as u8;
+            let hi = (round_quant(blk[j + 16] * id).clamp(-8.0, 7.0) as i32 + 8) as u8;
             out[j] = lo | (hi << 4);
         }
     }
@@ -2318,7 +2346,7 @@ mod tests {
             for (bi, blk) in x[..tt * n].chunks(QBLOCK).enumerate() {
                 let amax = blk.iter().fold(0f32, |m, v| m.max(v.abs()));
                 let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
-                let q: Vec<i8> = blk.iter().map(|&v| (v * inv).round() as i8).collect();
+                let q: Vec<i8> = blk.iter().map(|&v| round_quant(v * inv) as i8).collect();
                 assert_eq!(&xa.q[bi * QBLOCK..(bi + 1) * QBLOCK], &q[..], "block {bi}");
                 assert_eq!(xa.scales[bi].to_bits(), (amax / 127.0).to_bits());
                 assert_eq!(xa.sums[bi], q.iter().map(|&v| v as i32).sum::<i32>());
@@ -2435,7 +2463,7 @@ mod q8k_tests {
                     };
                     assert_eq!(k.s[bi * 8 + j], s, "block {bi} sub-block {j}");
                     let inv = if amax > 0.0 { 127.0 * 31.0 / amax / s as f32 } else { 0.0 };
-                    let q: Vec<i8> = b32.iter().map(|&v| (v * inv).round() as i8).collect();
+                    let q: Vec<i8> = b32.iter().map(|&v| round_quant(v * inv) as i8).collect();
                     let e = bi * QK8K + 32 * j;
                     assert_eq!(&k.q[e..e + 32], &q[..], "block {bi} sub-block {j}");
                     for h in 0..2 {

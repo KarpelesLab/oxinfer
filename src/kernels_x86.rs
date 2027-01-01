@@ -2428,7 +2428,9 @@ mod tests {
                     if written {
                         // The short transposed products must keep
                         // the original fused chain in column order.
-                        let exact = (0..n_in).fold(0f32, |sum, k| w[(r - rb) * n_in + k].to_f32().mul_add(xt[k * 8 + c - c0], sum));
+                        let exact = (0..n_in).fold(0f32, |sum, k| {
+                            crate::kernels::reference_fma(w[(r - rb) * n_in + k].to_f32(), xt[k * 8 + c - c0], sum)
+                        });
                         assert_eq!(
                             a.to_bits(),
                             exact.to_bits(),

@@ -210,12 +210,13 @@ impl QBlock {
 #[cfg_attr(not(test), allow(dead_code))]
 #[inline]
 fn exp_fma(x: f32) -> f32 {
+    use crate::kernels::reference_fma as fma;
     let x = x.clamp(-87.0, 88.0);
     let fx = (x * std::f32::consts::LOG2_E).round_ties_even();
-    let r = (-fx).mul_add(-2.121_944_4e-4, (-fx).mul_add(0.693_359_4, x));
-    let mut p = r.mul_add(0.001_388_888_9, 0.008_333_334);
+    let r = fma(-fx, -2.121_944_4e-4, fma(-fx, 0.693_359_4, x));
+    let mut p = fma(r, 0.001_388_888_9, 0.008_333_334);
     for c in [0.041_666_668, 0.166_666_67, 0.5, 1.0, 1.0] {
-        p = r.mul_add(p, c);
+        p = fma(r, p, c);
     }
     f32::from_bits(((fx as i32 + 127) << 23) as u32) * p
 }
@@ -833,7 +834,7 @@ mod tests {
                 for i in 0..QB {
                     let mut want = 0f32;
                     for c in 0..dh {
-                        want = kb[r * dh + c].mul_add(qs[c * QB + i], want);
+                        want = crate::kernels::reference_fma(kb[r * dh + c], qs[c * QB + i], want);
                     }
                     assert_eq!(st[r * QB + i].to_bits(), want.to_bits(), "scores dh {dh} [{r}][{i}]");
                 }
@@ -842,7 +843,7 @@ mod tests {
                 for i in 0..QB {
                     let mut want = acc0[c * QB + i];
                     for j in 0..rows {
-                        want = kb[j * dh + c].mul_add(p[j * QB + i], want);
+                        want = crate::kernels::reference_fma(kb[j * dh + c], p[j * QB + i], want);
                     }
                     assert_eq!(acc[c * QB + i].to_bits(), want.to_bits(), "sums dh {dh} [{c}][{i}]");
                 }

@@ -705,7 +705,7 @@ mod tests {
             for (b, blk) in x.as_chunks::<QBLOCK>().0.iter().enumerate() {
                 let peak = blk.iter().fold(0f32, |m, v| m.max(v.abs()));
                 let inv = if peak > 0.0 { 127.0 / peak } else { 0.0 };
-                let q = blk.map(|v| (v * inv).round() as i8);
+                let q = blk.map(|v| f64::from(v * inv).round() as i8);
                 let sum = q.iter().map(|&x| x as i32).sum::<i32>();
                 assert_eq!(&xa.q[b * QBLOCK..][..QBLOCK], &q);
                 assert_eq!(xa.scales[b].to_bits(), (peak / 127.0).to_bits());
@@ -731,7 +731,7 @@ mod tests {
             for (j, x) in blk[1..].iter_mut().enumerate() {
                 let v = f32::from_bits((k as f32 + 0.5).to_bits() + (j / 2) as u32 - 8);
                 *x = if j % 2 == 0 { v } else { -v };
-                assert_eq!((*x + ROUND_BIAS.copysign(*x)).trunc(), x.round());
+                assert_eq!((*x + ROUND_BIAS.copysign(*x)).trunc(), f64::from(*x).round() as f32);
             }
             w.extend(blk);
         }
@@ -811,7 +811,7 @@ mod tests {
             assert_eq!(&xa.q[b * QBLOCK..][..QBLOCK], &q);
             assert_eq!(xa.scales[b].to_bits(), (amax / 127.0).to_bits());
             assert_eq!(xa.sums[b], sums[0] + sums[1]);
-            assert!(blk.iter().zip(q).all(|(x, y)| (*x * inv).round() as i8 == y));
+            assert!(blk.iter().zip(q).all(|(x, y)| f64::from(*x * inv).round() as i8 == y));
             for (v, s) in q.as_chunks::<16>().0.iter().zip(sums) {
                 assert_eq!(v.iter().map(|&x| x as i32).sum::<i32>(), s);
             }
