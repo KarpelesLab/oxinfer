@@ -133,8 +133,19 @@ fn chunked_prefill_keeps_attention_and_delta_state() -> Result<()> {
     chunked.extend_from_slice(&last);
     assert!(full.iter().zip(chunked).all(|(a, b)| (a - b).abs() < 1e-4));
     assert_eq!(s.pos, 7);
-    assert_eq!(m.audio(&last).len(), 40980);
-    assert_eq!(m.text(&last).len(), 41088);
+    let (audio, text) = (m.audio(&last), m.text(&last));
+    assert_eq!(audio.len(), 40980);
+    assert_eq!(text.len(), 41088);
+    // Zyphra's zonos3.reference.forward on this dequantized GGUF, the
+    // same token rows and reference override, in one f32 CPU pass.
+    for (logits, expected) in [
+        (&audio, [-0.05717214, 0.08730539, -0.17969887]),
+        (&text, [0.05213162, 0.2544147, 0.17861378]),
+    ] {
+        for (i, want) in [0, 4096, logits.len() - 1].into_iter().zip(expected) {
+            assert!((logits[i] - want).abs() < 1e-4, "logit {i}: {} vs {want}", logits[i]);
+        }
+    }
     assert!(m.forward(&mut s, &tokens[..1], &[(1, &row)]).is_err());
     assert!(m.forward(&mut s, &[[4098; 11]], &[]).is_err());
     assert_eq!(s.pos, 7);
