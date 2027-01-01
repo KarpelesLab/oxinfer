@@ -30,7 +30,8 @@ async function loadVoices() {
     voices.value = v;
     if (voice.value && !v.data.some((x) => x.id === voice.value) && !v.accepts_any) voice.value = '';
   } catch (e) {
-    if (voicesFor === m) voicesError.value = e.message;
+    if (voicesFor !== m) return;
+    voicesError.value = e.message;
     voicesFor = '';
   }
   voicesLoading.value = false;
@@ -46,8 +47,17 @@ const selected = computed(() => modelsOf('speech').find((m) => m.id === model.va
 const clone = computed(() => selected.value?.capabilities?.includes('voice-cloning'));
 const transcriptRequired = computed(() => selected.value?.voice_reference_text ?? voices.value?.family !== 'zonos');
 const batchAvailable = computed(() => selected.value?.audio_out !== 'lfm3_omni' && voices.value?.family !== 'lfm3_omni');
-const reference = ref(null);
-const transcript = ref('');
+const samples = ref([]);
+const multiReference = computed(() => ['drama', 'orpheus'].includes(voices.value?.family));
+const references = computed({
+  get: () => multiReference.value ? samples.value.map((item) => item.file) : samples.value[0]?.file,
+  set(value) {
+    const files = Array.isArray(value) ? value : value ? [value] : [];
+    // Keep each transcript paired with its recording when one is removed.
+    samples.value = files.map((file) => samples.value.find((s) => s.file === file) || { file, text: '' });
+  },
+});
+const namedVoice = computed(() => !clone.value || !samples.value.length || voices.value?.family === 'drama');
 const batch = ref(false);
 const perLine = ref('');
 const sampling = ref({});
@@ -62,8 +72,8 @@ let controller;
 
 watch(model, () => {
   controller?.abort();
-  reference.value = null;
-  transcript.value = perLine.value = speakerMode.value = '';
+  samples.value = [];
+  perLine.value = speakerMode.value = '';
   sampling.value = {};
   batch.value = false;
 });
@@ -77,12 +87,12 @@ async function speak() {
   const multiple = batch.value && batchAvailable.value;
   const inputs = multiple ? inputLines(text.value) : [text.value.trim()];
   const body = { model: model.value, input: multiple ? inputs : inputs[0], response_format: 'wav' };
-  const names = multiple && perLine.value.trim() ? inputLines(perLine.value) : [];
-  const useReference = clone.value && reference.value;
+  const names = namedVoice.value && multiple && perLine.value.trim() ? inputLines(perLine.value) : [];
+  const refs = clone.value ? [...samples.value] : [];
   let speaker = voice.value.trim() || 'default';
   const files = store.api.files;
   for (const [key, value] of Object.entries(sampling.value)) if (Number.isFinite(value)) body[key] = value;
-  if (speakerMode.value) body.speaker_mode = speakerMode.value;
+  if (speakerMode.value && !refs.length) body.speaker_mode = speakerMode.value;
   if (files.reference()) body.file_mode = 'reference';
   error.value = '';
   working.value = true;
@@ -91,17 +101,22 @@ async function speak() {
   const t0 = performance.now();
   try {
     if (inputs.length > 64) throw new Error('Use at most 64 lines per batch.');
-    if (useReference) {
-      if (transcriptRequired.value) {
-        if (!transcript.value.trim()) throw new Error('Enter the words spoken in the reference.');
-        body.voice_reference_text = transcript.value.trim();
-      }
-      speaker = useReference.name;
-      body.voice_reference = await files.dataUrl(useReference, signal);
-    } else if (names.length) {
+    if (names.length) {
       if (names.length !== inputs.length) throw new Error('Enter one voice per line of speech.');
       body.voice = names;
-    } else if (voice.value.trim()) body.voice = voice.value.trim();
+    } else if (namedVoice.value && voice.value.trim()) body.voice = voice.value.trim();
+    if (refs.length) {
+      if (refs.length > 16) throw new Error('Use at most 16 voice references.');
+      if (transcriptRequired.value) {
+        const texts = refs.map((s) => s.text.trim());
+        if (texts.some((t) => !t)) throw new Error('Enter the words spoken in each reference.');
+        body.voice_reference_text = texts.length > 1 ? texts : texts[0];
+      }
+      speaker = refs.map((item) => item.file.name).join(', ');
+      const media = [];
+      for (const { file } of refs) media.push(await files.dataUrl(file, signal));
+      body.voice_reference = media.length > 1 ? media : media[0];
+    }
 
     const r = await store.api.raw('v1/audio/speech', { method: 'POST', json: body, signal });
     let results;
@@ -114,7 +129,7 @@ async function speak() {
     if (signal.aborted) return;
     const secs = (performance.now() - t0) / 1e3;
     clips.value.unshift(...results.map((audio, i) => ({
-      url: mediaUrl(audio), text: inputs[i], voice: !useReference && names[i] || speaker, secs, multiple,
+      url: mediaUrl(audio), text: inputs[i], voice: names[i] || speaker, secs, multiple,
     })));
   } catch (e) {
     if (!signal.aborted) error.value = e.message;
@@ -148,12 +163,16 @@ onUnmounted(() => {
       <section aria-labelledby="tts-set-h">
         <h2 id="tts-set-h">Voice and sampling</h2>
         <template v-if="clone">
-          <MediaInput label="Voice reference" accept="audio" v-model="reference" />
-          <label v-if="reference && transcriptRequired" class="block">Reference transcript
-            <textarea class="field" rows="2" v-model="transcript" placeholder="Exact words in the clip"></textarea>
-          </label>
+          <MediaInput label="Voice reference" accept="audio" :multiple="multiReference" v-model="references" />
+          <p v-if="multiReference" class="hint">Add up to 16 clips with one transcript per clip.</p>
+          <template v-if="transcriptRequired">
+            <label v-for="(sample, i) in samples" :key="i" class="block">
+              {{ samples.length > 1 ? `Reference transcript ${i + 1} · ${sample.file.name}` : 'Reference transcript' }}
+              <textarea class="field" rows="2" v-model="sample.text" placeholder="Exact words in the clip"></textarea>
+            </label>
+          </template>
         </template>
-        <template v-if="!clone || !reference">
+        <template v-if="namedVoice">
           <label v-if="voices && voices.data.length && !voices.accepts_any" class="block">Voice
             <select v-model="voice" class="field" data-testid="voice-picker">
               <option value="">Default{{ voices.default ? ` (${voices.default})` : '' }}</option>
@@ -180,7 +199,7 @@ onUnmounted(() => {
       </section>
       <section v-if="voices?.family === 'zonos'">
         <h2>ZONOS3 speaker</h2>
-        <label class="inline">Mode
+        <label v-if="!samples.length" class="inline">Mode
           <select v-model="speakerMode">
             <option value="">Model default</option>
             <option value="embedding">Embedding</option>
@@ -229,6 +248,7 @@ onUnmounted(() => {
   resize: vertical;
 }
 .clip {
+  overflow-wrap: anywhere;
   padding: 0.75rem 0;
   border-bottom: 1px solid var(--line);
   max-width: 68ch;

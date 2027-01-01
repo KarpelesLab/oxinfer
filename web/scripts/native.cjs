@@ -15,7 +15,10 @@ const models = [
   model('clone', 'speech', ['voice-cloning'], { voice_reference_text: true }),
   model('haru', 'speech', ['speech-to-speech'], { audio_out: 'haru' }),
   model('depth', 'depth'), model('segment', 'segmentation'),
-  ...['ltx', 'h3', 'magi2-preview'].map((id) => model(id, 'video', [], { video_pipeline: id })),
+  model('ltx', 'video', ['text-to-video', 'image-input', 'audio-input', 'video-input'], { video_pipeline: 'ltx' }),
+  model('h3', 'video', ['image-input', 'audio-input', 'video-input'], { video_pipeline: 'h3' }),
+  model('magi2-preview', 'video', ['text-to-video', 'image-input'], { video_pipeline: 'magi2-preview' }),
+  model('magi-text', 'video', ['text-to-video'], { video_pipeline: 'magi2-preview' }),
 ];
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64');
 const wav = Buffer.from('UklGRiYAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQIAAAAAAA==', 'base64');
@@ -29,6 +32,10 @@ const sse = (rows) => ({ contentType: 'text/event-stream', body: rows.map((v) =>
 async function smoke(page, url) {
   page.setDefaultTimeout(6000);
   const errors = [];
+  const remote = {
+    ...models.find((m) => m.id === 'control'), loaded: [{ name: 'worker' }], loading: [], members: [],
+    usable: true, listed: true, state: 'loaded', disk: [],
+  };
   const requests = {};
   const uploads = [];
   const downloads = [];
@@ -47,7 +54,8 @@ async function smoke(page, url) {
     if (!signed && pathname.startsWith('/v1/') && key !== 'Bearer user-key') errors.push('missing authorization on ' + pathname);
     if (pathname === '/api/web/info') return send({ oxinfer: true, features: { world: true, files: supported && key === 'Bearer user-key', file_max_bytes: 10000000 } });
     if (pathname === '/api/web/status' && login && !key) return route.fulfill({ status: 401, json: { error: { message: 'No key' } } });
-    if (pathname === '/api/web/status') return send({ role: 'user', models, downloads: [], cluster: 0 });
+    if (pathname === '/api/web/status') return send({ role: 'user', models: models.filter((m) => m.id !== 'control'), downloads: [], cluster: 1 });
+    if (pathname === '/v1/cluster/models') return send({ members: [{ name: 'edge' }, { name: 'worker' }], models: [remote], downloads: [] });
     if (pathname === '/v1/files') {
       const data = req.postDataJSON();
       const id = String(uploads.length + 1);
@@ -219,6 +227,11 @@ async function smoke(page, url) {
   assert.equal(speech.voice_reference, 'file-2');
   assert.equal(speech.voice, undefined);
   assert.match(await page.locator('.clips audio').first().getAttribute('src'), /file-clip1/);
+  await select('Reuse voice reference', 'file-clip1');
+  await page.getByLabel('Reference transcript 2').fill('First.');
+  await Promise.all([page.waitForResponse('**/v1/audio/speech'), button('Speak').click()]);
+  assert.deepEqual(requests['/v1/audio/speech'].voice_reference, ['file-2', 'file-clip1']);
+  assert.deepEqual(requests['/v1/audio/speech'].voice_reference_text, ['Hello.', 'First.']);
   await go('Audio', 'Voice chat');
   await select('Reuse recording', 'file-clip1');
   await select('Reuse voice reference', 'file-2');
@@ -286,21 +299,27 @@ async function smoke(page, url) {
   await page.getByTestId('video-player').waitFor();
   assert.equal(videos[0].get('audio_input'), 'file-2');
   await select('Video model', 'h3');
-  await page.getByText('Motion guidance').click();
+  await page.getByText('Frames and motion guidance').click();
+  await label('Frame count').fill('124');
   await label('Motion scale').fill('1.25');
   await select('Reuse references (ref2va)', 'file-1');
   await Promise.all([page.waitForRequest('**/v1/videos'), button('Generate video').click()]);
   await button('Generate video').waitFor();
   assert.equal(videos[1].get('motion_scale'), '1.25');
+  assert.equal(videos[1].get('frames'), '124');
+  assert.equal(videos[1].has('seconds'), false);
   assert.equal(videos[1].get('references[]'), 'file-1');
   await select('Video model', 'magi2-preview');
   await select('Reuse reference images', 'file-1');
-  await label('Refine to 1920 × 1088').check();
+  await label('Refinement size (optional)').fill('1920x1088');
   await Promise.all([page.waitForRequest('**/v1/videos'), button('Generate video').click()]);
   await button('Generate video').waitFor();
   assert.equal(videos[2].get('seconds'), '10');
   assert.equal(videos[2].get('refine'), '1920x1088');
   assert.equal(videos[2].has('first_frame'), false);
+  await select('Video model', 'magi-text');
+  assert.equal(await label('First frame').count(), 0);
+  assert.equal(await label('Reference images').count(), 0);
   assert.equal(uploads.length, 2, 'reused inputs should never trigger additional uploads');
 
   await go('Tools', 'Text tools');

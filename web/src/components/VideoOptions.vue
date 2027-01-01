@@ -5,7 +5,7 @@ import { reactive, ref } from 'vue';
 import { appendMedia } from '../lib/files.js';
 import MediaInput from './MediaInput.vue';
 
-const props = defineProps({ pipeline: String });
+const props = defineProps({ pipeline: String, media: Boolean });
 const fields = reactive({});
 const soundtrack = ref(null);
 const retake = ref(null);
@@ -64,40 +64,42 @@ defineExpose({ apply });
         <option value="">Model default</option><option value="silent">Silent video</option><option value="audio">Audio only (LTX-2.5)</option>
       </select>
     </label>
-    <MediaInput label="Soundtrack" accept="audio" v-model="soundtrack" />
-    <template v-if="soundtrack">
-      <label class="inline">Audio start (s) <input class="num" type="number" min="0" step="any" v-model="fields.audio_start" /></label>
-      <label class="inline">Audio duration (s) <input class="num" type="number" min="0" step="any" v-model="fields.audio_max_duration" /></label>
-    </template>
-    <details class="more">
-      <summary>Retake a section</summary>
-      <MediaInput label="Source video" accept="video" v-model="retake" />
-      <template v-if="retake">
-        <label class="inline">Start (s) <input class="num" type="number" min="0" step="any" placeholder="0" v-model="fields.retake_start" /></label>
-        <label class="inline">End (s) <input class="num" type="number" min="0" step="any" required v-model="fields.retake_end" /></label>
-        <label class="inline">Replace
-          <select v-model="regenerate"><option value="both">Both tracks</option><option value="video">Video</option><option value="audio">Audio</option></select>
-        </label>
+    <template v-if="media">
+      <MediaInput label="Soundtrack" accept="audio" v-model="soundtrack" />
+      <template v-if="soundtrack">
+        <label class="inline">Audio start (s) <input class="num" type="number" min="0" step="any" v-model="fields.audio_start" /></label>
+        <label class="inline">Audio duration (s) <input class="num" type="number" min="0" step="any" v-model="fields.audio_max_duration" /></label>
       </template>
-    </details>
-    <details class="more">
-      <summary>Reference video and dubbing</summary>
-      <p class="hint">Use the matching IC-LoRA or DubIt adapter on LTX-2.3.</p>
-      <MediaInput label="Conditioning videos" accept="video" multiple v-model="refs" />
-      <template v-if="refs.length">
-        <label class="block">Reference strengths<input class="field" placeholder="0 to 1, one or a comma list" v-model.trim="fields.video_conditioning_strength" /></label>
-        <MediaInput label="Attention mask" accept="video" v-model="mask" />
-        <label class="inline">Attention strength <input class="num" type="number" min="0" max="1" step="any" v-model="fields.conditioning_attention_strength" /></label>
-        <label class="inline"><input type="checkbox" v-model="fields.stage2_ic_lora" /> Use IC-LoRA in stage two</label>
-        <label class="inline"><input type="checkbox" v-model="fields.tile" /> Use spatial tiles</label>
-        <template v-if="fields.tile">
-          <label class="inline">Tile width <input class="num" type="number" min="1" v-model="fields.tile_width" /></label>
-          <label class="inline">Tile height <input class="num" type="number" min="1" v-model="fields.tile_height" /></label>
+      <details class="more">
+        <summary>Retake a section</summary>
+        <MediaInput label="Source video" accept="video" v-model="retake" />
+        <template v-if="retake">
+          <label class="inline">Start (s) <input class="num" type="number" min="0" step="any" placeholder="0" v-model="fields.retake_start" /></label>
+          <label class="inline">End (s) <input class="num" type="number" min="0" step="any" required v-model="fields.retake_end" /></label>
+          <label class="inline">Replace
+            <select v-model="regenerate"><option value="both">Both tracks</option><option value="video">Video</option><option value="audio">Audio</option></select>
+          </label>
         </template>
-      </template>
-      <MediaInput label="DubIt video" accept="video" v-model="dub" />
-      <label v-if="dub" class="inline">DubIt strength <input class="num" type="number" min="0" max="1" step="any" v-model="fields.dubit_strength" /></label>
-    </details>
+      </details>
+      <details class="more">
+        <summary>Reference video and dubbing</summary>
+        <p class="hint">Use the matching IC-LoRA or DubIt adapter on LTX-2.3.</p>
+        <MediaInput label="Conditioning videos" accept="video" multiple v-model="refs" />
+        <template v-if="refs.length">
+          <label class="block">Reference strengths<input class="field" placeholder="0 to 1, one or a comma list" v-model.trim="fields.video_conditioning_strength" /></label>
+          <MediaInput label="Attention mask" accept="video" v-model="mask" />
+          <label class="inline">Attention strength <input class="num" type="number" min="0" max="1" step="any" v-model="fields.conditioning_attention_strength" /></label>
+          <label class="inline"><input type="checkbox" v-model="fields.stage2_ic_lora" /> Use IC-LoRA in stage two</label>
+          <label class="inline"><input type="checkbox" v-model="fields.tile" /> Use spatial tiles</label>
+          <template v-if="fields.tile">
+            <label class="inline">Tile width <input class="num" type="number" min="1" v-model="fields.tile_width" /></label>
+            <label class="inline">Tile height <input class="num" type="number" min="1" v-model="fields.tile_height" /></label>
+          </template>
+        </template>
+        <MediaInput label="DubIt video" accept="video" v-model="dub" />
+        <label v-if="dub" class="inline">DubIt strength <input class="num" type="number" min="0" max="1" step="any" v-model="fields.dubit_strength" /></label>
+      </details>
+    </template>
     <details class="more">
       <summary>Frame rate and sampling</summary>
       <label class="inline">Frames per second <input class="num" type="number" min="1" step="any" v-model="fields.fps" /></label>
@@ -128,11 +130,13 @@ defineExpose({ apply });
   </template>
   <template v-else-if="pipeline === 'magi2-preview'">
     <label class="block">Negative prompt<textarea class="field" rows="2" v-model="fields.negative_prompt"></textarea></label>
-    <label class="inline"><input type="checkbox" true-value="1920x1088" false-value="" v-model="fields.refine" /> Refine to 1920 × 1088</label>
-    <label v-if="fields.refine" class="inline">Refiner steps <input class="num" type="number" min="1" v-model="fields.refiner_steps" placeholder="5" /></label>
+    <label class="block">Refinement size (optional)<input class="field" type="text" v-model.trim="fields.refine" placeholder="1920x1088" /></label>
+    <label v-if="fields.refine" class="inline">Refiner steps <input class="num" type="number" min="1" max="200" v-model="fields.refiner_steps" placeholder="5" /></label>
   </template>
   <details v-else-if="pipeline === 'h3'" class="more">
-    <summary>Motion guidance</summary>
+    <summary>Frames and motion guidance</summary>
+    <label class="inline">Frame count <input class="num" type="number" min="1" max="1441" placeholder="Auto" v-model="fields.frames" /></label>
+    <p class="hint">A frame count overrides the duration in seconds.</p>
     <label class="block">Still prompt<textarea class="field" rows="2" v-model="fields.still_prompt"></textarea></label>
     <label class="inline" v-for="[key, label, hint] in motion" :key="key">{{ label }}
       <input v-if="hint" class="field" type="text" :placeholder="hint" v-model.trim="fields[key]" />

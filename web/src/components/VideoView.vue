@@ -35,7 +35,13 @@ const watching = new Map(); // id -> AbortController
 
 const job = computed(() => jobs.value.find((j) => j.id === selected.value));
 
-const pipeline = computed(() => modelsOf('video').find((m) => m.id === model.value)?.video_pipeline || 'h3');
+const selectedModel = computed(() => modelsOf('video').find((m) => m.id === model.value));
+const pipeline = computed(() => selectedModel.value?.video_pipeline || 'h3');
+const caps = computed(() => selectedModel.value?.capabilities);
+const known = computed(() => Array.isArray(caps.value) && caps.value.length > 0);
+const images = computed(() => !known.value || caps.value.includes('image-input') || caps.value.includes('image-to-video'));
+const refsOnly = computed(() => pipeline.value === 'h3' && !!caps.value?.includes('video-input') && !caps.value.includes('text-to-video'));
+const media = computed(() => !known.value || images.value || caps.value.includes('video-input') || caps.value.includes('audio-input'));
 const magi = computed(() => pipeline.value === 'magi2-preview');
 const joi = computed(() => pipeline.value === 'joi');
 const longcat = computed(() => pipeline.value === 'longcat-avatar');
@@ -49,6 +55,7 @@ const validClips = computed(() =>
 const ready = computed(() => {
   if (!model.value || working.value) return false;
   if (joi.value) return !!first.value;
+  if (refsOnly.value && !refs.value.length) return false;
   return !!prompt.value.trim() && (!longcat.value || (audio.value && validClips.value));
 });
 watch([model, pipeline], () => {
@@ -122,7 +129,7 @@ function form() {
   const f = new FormData();
   f.append('model', model.value);
   if (prompt.value.trim()) f.append('prompt', prompt.value.trim());
-  if (first.value) appendMedia(f, 'first_frame', first.value);
+  if (first.value && !refsOnly.value && (avatar.value || images.value)) appendMedia(f, 'first_frame', first.value);
   if (pipeline.value !== 'h3' && audio.value) appendMedia(f, 'audio_input', audio.value);
   if (!longcat.value && !(joi.value && audio.value) && seconds.value) f.append('seconds', seconds.value);
   if (joi.value) return f;
@@ -134,8 +141,8 @@ function form() {
     f.append('segments', segments.value);
   } else {
     if (steps.value) f.append('steps', steps.value);
-    if (last.value) appendMedia(f, 'last_frame', last.value);
-    if (pipeline.value === 'h3' || magi.value) for (const r of refs.value) appendMedia(f, 'references[]', r);
+    if (last.value && images.value && !refsOnly.value) appendMedia(f, 'last_frame', last.value);
+    if (images.value && (pipeline.value === 'h3' || magi.value)) for (const r of refs.value) appendMedia(f, 'references[]', r);
     videoOptions.value?.apply(f);
   }
   return f;
@@ -287,14 +294,14 @@ onUnmounted(() => {
         <label v-if="!joi" class="inline">Seed <input v-model="seed" class="num" type="number" min="0" :placeholder="longcat ? '42' : 'random'" /></label>
         <template v-if="!avatar">
           <p v-if="pipeline === 'h3'" class="hint">MiniMax-H3 uses 24 fps, rounded up to 17 n + 5 frames, and sizes in multiples of 32. It works best at 5 to 15 seconds.</p>
-          <MediaInput v-if="!magi || !refs.length" v-model="first" accept="image" label="First frame" />
-          <MediaInput v-if="magi && !first" v-model="refs" accept="image" label="Reference images" multiple />
-          <MediaInput v-if="!magi" v-model="last" accept="image" label="Last frame" />
-          <template v-if="pipeline === 'h3'">
+          <MediaInput v-if="images && !refsOnly && !refs.length" v-model="first" accept="image" label="First frame" />
+          <MediaInput v-if="images && magi && !first" v-model="refs" accept="image" label="Reference images" multiple />
+          <MediaInput v-if="images && !refsOnly && !magi && !refs.length" v-model="last" accept="image" label="Last frame" />
+          <template v-if="pipeline === 'h3' && !first && !last && (!known || refsOnly || caps.includes('video-input'))">
             <MediaInput v-model="refs" accept="image,audio,video" label="References (Ref2VA)" multiple />
             <p class="hint">Use a model set up from the release's Ref2VA/ folder and list references in the order the prompt names them.</p>
           </template>
-          <VideoOptions :key="model + ':' + pipeline" ref="videoOptions" :pipeline="pipeline" />
+          <VideoOptions :key="model + ':' + pipeline" ref="videoOptions" :pipeline="pipeline" :media="media" />
         </template>
       </section>
     </aside>
