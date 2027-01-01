@@ -204,10 +204,18 @@ impl Tasks {
     }
 
     /// A server can attach the decision head to a compatible base under any alias.
-    pub fn decisions() -> Self {
+    pub fn decisions(inputs: Option<Self>) -> Self {
+        let basic = inputs.map_or(&[][..], |t| t.caps);
+        // Decision heads leave ordinary chat and its media towers intact.
+        let caps: Caps = match (basic.contains(&VideoInput), basic.contains(&AudioInput)) {
+            (true, true) => &[Text, Decisions, ImageInput, VideoInput, AudioInput],
+            (true, false) => &[Text, Decisions, ImageInput, VideoInput],
+            (false, true) => &[Text, Decisions, AudioInput],
+            _ => &[Text, Decisions],
+        };
         Self {
             kind: Kind::Chat,
-            caps: &[Text, Decisions],
+            caps,
             voice_reference_text: None,
         }
     }
@@ -418,6 +426,15 @@ mod tests {
         assert_eq!(
             inputs(Family::Gemma4, true, Mmproj::Auto, gemma.clone()),
             (true, Some(&[Text, ImageInput, VideoInput, AudioInput][..]))
+        );
+        let mut observed = Capabilities {
+            vision: true,
+            ..Default::default()
+        };
+        let towers = Tasks::chat_inputs(Family::Gemma4, dir.path(), &Mmproj::Auto, &mut observed);
+        assert_eq!(
+            Tasks::decisions(towers).caps,
+            &[Text, Decisions, ImageInput, VideoInput, AudioInput]
         );
         assert_eq!(inputs(Family::Gemma4, true, Mmproj::None, gemma), (false, Some(&[Text][..])));
         assert_eq!(

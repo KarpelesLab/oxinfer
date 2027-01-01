@@ -452,7 +452,7 @@ impl Entry {
     pub(super) fn tasks(&self) -> Option<Tasks> {
         let tasks = *lock(&self.tasks);
         if tasks.is_none() && self.spec.option("decision_from").is_some_and(|s| !s.is_empty() && s != "none") {
-            return Some(Tasks::decisions());
+            return Some(Tasks::decisions(None));
         }
         tasks
     }
@@ -2066,8 +2066,17 @@ impl Registry {
             let info = engine.info();
             let projector = spec_mmproj(&e.spec);
             let mut observed = engine.capabilities();
-            let tasks = Tasks::detect(Some(kind), src, Some(&info.path), &projector)
-                .or_else(|| Tasks::chat_inputs(info.family, &info.path, &projector, &mut observed));
+            let tasks = if engine.decision_assets().is_some() {
+                Some(Tasks::decisions(Tasks::chat_inputs(
+                    info.family,
+                    &info.path,
+                    &projector,
+                    &mut observed,
+                )))
+            } else {
+                Tasks::detect(Some(kind), src, Some(&info.path), &projector)
+                    .or_else(|| Tasks::chat_inputs(info.family, &info.path, &projector, &mut observed))
+            };
             *lock(&e.caps) = Some(observed);
             *lock(&e.tasks) = tasks;
         } else if let Loaded::Image(model) = &loaded
