@@ -7,6 +7,248 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2](https://github.com/KarpelesLab/oxinfer/compare/v0.2.1...v0.2.2) - 2027-01-01
+
+### Added
+
+- *(minicpmo)* encode whole images with the native 5.5 vision GGUF
+
+### Other
+
+- Ask Small to describe sounds and voices for captions without a question
+- Clarify Small server threads, exact mode and native audio sample rate
+- Exercise Small speech, sound, history and access through MCP and HTTP on a tiny bundle
+- Stop cancelled Small batches and validate sound, chat and translation options before loading
+- Refresh embedded catalog and voice controls
+- Document ZONOS3-Small hardware requirements, voices and multimodal requests
+- Plan and verify every Small component when selecting a backbone by filename
+- Check ZONOS3-Small CPU logits against the upstream PyTorch reference offline
+- Check for disconnected clients during ZONOS3-Small generation and audio encoding
+- Refresh embedded web UI for ZONOS3-Small
+- Serve speech, sound, transcription, translation and audio chat from one ZONOS3-Small lease
+- Fuse GGUF unpacking with ZONOS3-Small's f32 decode products on AVX-512
+- Quantize ZONOS3-Small's latent decode input once for all selected experts
+- Catalog ZONOS3-Small Q4 and Q8 and route local speech, sound and audio questions from the CLI
+- Generate speech and sound, transcribe, translate and answer audio questions with ZONOS3-Small
+- Encode ZONOS3-Small voice references and user audio as model rows
+- Run the ZONOS3-Small hybrid MoE backbone from memory-mapped GGUF on CPU
+- Resolve and inventory complete ZONOS3-Small GGUF bundles per quantization
+- Use distinct files for the two mapped SD LoRAs in the tiled merge test
+- Move the lockfile off yanked serde and pin-project-lite patches
+- Describe the CUDA and Metal image passes controlled by the C API
+- Help users choose an Ajax bundle and identify supported GPTQ checkpoints
+- Transfer staged Vulkan recurrent states directly to alternating host pages
+- Prefetch native Q8 blocks in the 512-row GB10 prompt tile
+- Warm selected Stable Diffusion blends at load within the host cache and server budgets
+- Handle proxy buffering uniformly for depth maps, masks and other signed media
+- Revert "Keep packed MLX8 opt-in during verification of narrow Metal prompt projections"
+- Preserve signed image references for chunked JSON and buffered worker events
+- Reject unsupported Ajax chat and media before loading and expose choice limits
+- Let Linux checkpoint readers and quantization workers fault their output pages in parallel
+- Use Arm BF16 narrowing in the host MLX8 reader
+- Prefetch native Q4 scales and unpack pairs as halves in GB10 CUDA prompt tiles
+- Keep Metal MLX8 verification on exact four-token sweeps
+- Quantize BF16 and F32 weights to Q4 and Q8 with AArch64 NEON
+- Keep packed MLX8 opt-in during verification of narrow Metal prompt projections
+- Match BF16 reductions for packed MLX8 CPU checks and Metal prompts
+- Keep quantized CUDA prompts on device with live LoRA adapters
+- Budget Ajax MLX for the selected Metal path and include the GPTQ repack at peak
+- Refresh the embedded decisions view with polling fix
+- Convert GPTQ scales in the parallel repack and fault output pages on demand
+- Keep Qwen3.5 MLX 8-bit projections packed on early Metal GPUs
+- Bundle Ajax Router controls in the native web interface
+- Guide Ajax tool and thinking decisions in the web UI and API docs
+- Score choices with Ajax Router and the pinned Jeff v1.3 backbone
+- Reuse Vulkan descriptor sets across decode steps in the same session
+- Recommend Vulkan plans for dense Ajax and record paired adapter measurements
+- Name adapter layouts consistently with their low-rank, Hadamard and Kronecker updates
+- Apply stacked runtime LoRA in whole Vulkan decode steps with live per-adapter strengths
+- Reuse LoRA factors across eight GB10 prompt rows at a time
+- Document Ajax model IDs, offline layouts and adapter checks
+- Account for Ajax expansions and companion weights when admitting a model to the server
+- Report BF16 for Qwen models expanded from all-eight-bit MLX projections
+- Budget Ajax MLX for measured M3 peak memory and expanded projections
+- List the two MLX and mixed GPTQ editions alongside both Ajax GGUF sizes
+- Respect folded RMSNorm, mixed-width projections and vision in MLX Qwen3.5
+- Resolve standalone safetensors draft heads in CLI, server and library
+- Rebuild the embedded Image Studio with SDXL conditioning controls
+- Offer SDXL framing controls in Image Studio and load both encoders in wasm
+- Condition SDXL images and edits on per-request original, crop and target pairs
+- Load MLX language LoRAs with native scale, dense, embedding and switch factors
+- Load symmetric groupwise compressed-tensors GPTQ as native Q4 and retain uncompressed layers
+- Project narrowing SD shortcuts before reusing CPU activation buffers
+- Load Ajax-9B with its required agent adapter and share complete download plans across CLI and server
+- Apply dense, factored and convolutional LoKr adapters without expanding the Kronecker product
+- Unpack pairs of IQ expert blocks into GB10 half GEMM tiles
+- Prefetch wide Qwen4 Q8_0 projection operands on GB10
+- Merge LyCORIS LoHa and Tucker LoCon adapters in tiles for fixed and selectable SD
+- Decode authenticated image file IDs in place and inline only for remote workers
+- Describe CPU Stable Diffusion paths and record SD-Turbo timing and memory checks
+- Reuse consumed VAE and UNet frames for CPU GroupNorm and SiLU
+- Read upsampled UNet and VAE pixels inside convolution panels
+- Evaluate SD GELU polynomials in batches while retaining the f64 exponential
+- Fuse the Q8_0 projection and four-stream read in Qwen4 CUDA prompts on GB10
+- Reuse empty SD conditioning and offer opt-in bounded prompt caching per CLIP encoder
+- Save generated PNGs directly for local image file references
+- Move UNet activations onto the skip stack after their final down-path use
+- Normalize SD layers in groups of independent rows directly into the output
+- Share CPU inputs for UNet and VAE attention projections
+- Honor --num-images for Stable Diffusion batches and number CLI images consistently
+- Use stream-ordered CUDA frame allocations for convolutional VAEs
+- Keep UNet cross-attention projections bound to their prompt across cache eviction
+- Write PNG scanlines directly into one exactly sized IDAT buffer
+- Make room for SDXL adapter switches by evicting inactive CUDA copies under memory pressure
+- Share CPU CLIP projections and apply their biases in the matmul jobs
+- Parallelize exact CLIP GELU and QuickGELU on long activations
+- Skip zero residual weight products in CUDA diffusion GEMMs after an exact fit check
+- Skip unused SD graph uploads when a backend has no whole-pass session
+- Use the four-step LCM sampler for browser LCM-LoRA presets and offer it per request
+- Support latent consistency sampling for LCM-LoRA in SD, CLI, C, HTTP and MCP
+- Bound SD convolution row scratch on wide images
+- Rebuild the native bundle with shared Image Studio changes
+- Expose named Euler samplers, Compel and per-call instruction guidance in wasm
+- Reuse CUDA UNet and CLIP workspaces across selectable SD adapter blends
+- Read large SD 1x1 projection inputs without a frame-sized pack
+- Expose sampler controls and resolved image settings in native Image Studio
+- Apply per-request SD samplers and instruction guidance and report replay settings in HTTP and MCP
+- Run SD 1.5 as a whole CUDA pass with 160-channel flash attention
+- Use four-pixel NEON tiles for large SD convolutions
+- Tile RGB and latent input convolutions over output channels
+- Count cached SD matrices against the model budget and reclaim idle blends before unloading
+- Size the Metal LAMQ test arena from its padded offsets and bind unused strengths safely
+- Apply direct SD convolutions to stride-two downsamplers
+- Rebuild embedded Image Studio for adapter controls
+- Support per-image SD LoRAs in wasm and reclaim evicted WebGPU weights
+- Specialize the split bf16 GEMM for CUDA UNet and encoder passes
+- Keep RGB convolution scratch local on SIMD CPUs
+- Bound the selectable SD cache by changed matrix bytes as well as blend count
+- Use direct 3x3 SD convolution on AVX2 with FMA
+- Normalize SD activations directly into the next frame
+- Bound CUDA UNet activation storage across resolutions by planning tensor lifetimes
+- Merge DoRA magnitudes and load standalone PEFT adapter folders for Stable Diffusion
+- Keep MAGI CUDA filters model-local and VAE cache keys stable across moves
+- Run Stable Diffusion UNet and VAE passes on SIMD-group Metal devices
+- Run large SD 3x3 convolutions directly on AVX-512
+- Keep aligned SD VAE attention on CUDA with bounded score storage
+- Merge SD adapters and convert FP16 checkpoints a tile at a time
+- Keep CLIP and T5 text passes on SIMD-group Metal devices
+- Improve input reuse in CUDA VAE convolutions and group normalization
+- Select registered SD adapters and generate or edit batches through the C API
+- Index cluster and peer inventories by model, alias and preset source
+- Encode prompts, source images and masks once per Stable Diffusion batch
+- Validate SD LoRA matrix sizes before resolving and applying patches
+- Run SD CLIP text encoders in a single CUDA pass
+- Widen SD half weights by slice on aligned and unaligned input
+- Load unpatched f32 and bf16 diffusion weights directly into the final layout
+- Accumulate four keys per scalar attention pass without changing rounding
+- Document fixed and selectable adapters and add a repeatable SD switching benchmark
+- Reject LoRA requests before automatic repository admission
+- Route image requests only to nodes advertising every selected LoRA
+- List registered image adapters across peers and cluster members
+- Test adapter selection across MCP generation and signed-file edits
+- Discover and select Stable Diffusion LoRAs through MCP
+- Keep CUDA VAE filters with their SD or FLUX model
+- Select and scale registered LoRAs for each web image request
+- Register SD adapters and apply ordered per-request blends across image, edit and stream responses
+- Read rank-stabilized SD LoRAs and match PEFT patterns once per file
+- Select and cache SD LoRA blends while sharing unchanged layers and device weights
+- Tile SD LoRA merges across SIMD rows and reuse worker scratch
+- Hide empty SkyCUA action fields while preserving zero-valued arguments
+- Document SkyCUA setup, signed screenshots and reviewed multi-step proposals
+- Review SkyCUA action proposals on screenshots in the web UI
+- Serve SkyCUA action proposals via a local policy from the CLI, API, peers and MCP
+- Catalog SkyCUA-27B as a screenshot action policy with a separate Qwen backbone
+- Fix a CUDA race between recurrent state initialization and prompt uploads
+- Advertise MCP file tools and media references only when the caller can use them
+- Gate panorama export on media decoding and keep depth fixtures on CPU
+- Direct OmniGen2 visual questions to the separate cached mllm chat alias
+- Rebuild native bundle with multi-clip references and video capability controls
+- Preserve the loaded chat modalities when a decision head is attached
+- Serve BAGEL interleaved text and image chat with streaming and native token accounting
+- Refresh embedded native web UI for signed files and model controls
+- Report loaded audio and video inputs by checkpoint and expose LTX retakes to MCP
+- Export HunyuanWorld meshes, viewers and radial distances from uploaded panoramas over HTTP and MCP
+- Serve MAGI-2-preview as cancellable audio-video jobs and discover its actual cached components
+- Include owner-scoped forwarded jobs in paginated video listings
+- Route video jobs, event streams and owner-only controls over cluster links
+- Document signed media handoff, cluster behavior and model-specific endpoints
+- Advertise file limits to agents and restrict active download types on the web origin
+- Serve JEV and GEV decisions and share the calibrated head across pooled sessions
+- Check owner-scoped Janus image references across a reverse cluster link
+- Run MCP generation and multipart editing through signed outputs on a local tiny CPU fixture
+- Pass Nemotron image guidance, layout and source prompts through the media adapter
+- Check typed file inputs, signed masks, streamed audio and rollback on a full store
+- Serve native Janus multi-turn vision and text chat on the image model load
+- Expose signed file transfers, reference media results and native model actions through MCP
+- Resolve temporary media before dispatch and return signed references for generated files and streams
+- Wire configured Qwen ControlNet and FLUX control, img2img and mask inputs into media routes
+- Accept uploaded voice references for native speech synthesis, batches and streams
+- Exercise owner checks and signed file transfers on direct, reverse and two-hop links
+- Reserve, sign and relay temporary uploads and downloads over cluster links
+- Explain when CUDA uses DFloat11 and document CPU and decoder measurements
+- Cache boundary-aware DFloat11 lookups and prefetch CUDA BF16 fractions
+- Check Vulkan cache size and heap budget before allocating a whole session
+- Use lossless BF16 compression selectively to avoid CUDA layer splits
+- Decode and verify DFloat11 checkpoints across CPU workers
+- Describe supported Vulkan decode plans in the advisor, placement and documentation
+- Choose Vulkan whole-token decode automatically and isolate optional pipeline failures
+- Count the CUDA decompression workspace once per plan across verification rows
+- Bound competing key-store test writes so Windows cannot starve the CLI writer
+- *(minicpmo)* pack audio attention keys and values once per CPU layer
+- Count MiniCPM-o media without loading encoders and preserve image budgets in Responses history
+- Reuse GB10 expert weights across MiniCPM-o decode sessions
+- Reject duplicate source tensors before DFloat11 packing renames them
+- Reuse MCP image IDs in vision conversations, token counts and video frame inputs
+- Support f16 KV in Vulkan whole steps with paired storage and f32 attention
+- Honor --kv-cache in Gemma and Glimmer CLI runs without prompt caching
+- Batch up to 16 exact resident Qwen3.5 MoE rows on GB10
+- Align DFloat11 encoder jobs at 64 bytes and look up two pairs at a time
+- Bound sliding KV and score buffers by each Vulkan layer's attention window
+- Scope the MiniCPM-o hub constant and avoid a Windows-only unused mut in music
+- Reduce Qwen3.5 Vulkan recurrent state readback with direct mapping and parallel copies
+- *(metal)* share Q8_0 input loads on M3 for 2048-wide models
+- *(metal)* keep partial Qwen batches on as few matrix tiles as possible
+- Run dense Qwen3.5 Gated DeltaNet on Vulkan with recoverable session state
+- Expose per-image detail settings through chat, MCP and the native web UI
+- Encode optional MiniCPM-o detail slices on a shared M-RoPE canvas
+- Reduce four 256-wide Q8_0 rows together for single-column VNNI decode
+- Support Gemma 4 per-layer inputs and shared KV layers in Vulkan whole steps
+- Accelerate partial F16 tiles on Vulkan including MiniCPM-o vision projections
+- Fuse GB10 Q4_K expert gates and round directly into grouped int8 prompts
+- *(metal)* batch up to sixteen Qwen3.5 MoE sessions on exact plans
+- Run eligible Vulkan decoder graphs in one submission with session KV reuse
+- *(metal)* save a Glimmer matrix tile on partial multi-pass batches
+- Share the ordered VNNI reduction across split Q3_K, Q6_K and IQ4_XS rows
+- Prefetch wide Q4_K and Q5_K rows in multi-column VNNI products
+- run AtomicChat 5.5 GGUF with local image, audio and frame inputs
+- Retain MiniCPM-o convolution context in trailing chunks and check audio embeddings
+- *(minicpmo)* check the released vision sidecar against reference projections
+- load published groups and pack, verify or restore native safetensors
+- Load MiniCPM-o 5.5 Whisper GGUF and encode audio into text embeddings
+- Use the CPU pool to encode CUDA DFloat11 uploads
+- Encode large DFloat11 tensors in parallel on a supplied CPU pool
+- *(metal)* fuse paired GGUF expert projections during prefill
+- Pair sequential Q4_K and Q5_K row streams for one-column VNNI decode
+- Cache DFloat11 code lookups and reconstruct aligned CUDA words
+- *(metal)* split Qwen4 logits on the host pool from five sessions
+- Use wider CUDA GEMM tiles for long GB10 BF16 expert prompts
+- Write two DFloat11 codes at once and count common exponents independently
+- Store BF16 projections as DFloat11 on CUDA with an opt-in lossless decoder
+- Accept unused DFloat11 EOF slots inherited from the preceding LUT
+- Decode common DFloat11 exponents four at a time
+- *(metal)* tune exact Qwen4 Q8_0 projections above eight rows
+- Encode and validate lossless DFloat11 BF16 streams on the host
+- *(metal)* reuse short exact Q5_K matvecs for wide Qwen4 steps
+- Reduce Q4_K and Q5_K activation columns in pairs on AVX-512 VNNI
+- connect GroovaMusic Producer to a local CUDA research runtime
+- Reuse native BF16 expert rows across CUDA sessions on GB10
+- *(metal)* run Glimmer NVFP4 batches of nine to sixteen in one pass
+- read packed GGUF matrices for prefill and generation
+- *(metal)* batch up to sixteen Qwen4 sessions on exact plans
+- Decode partial groups of 32-weight GGUF blocks with AVX-512 VNNI
+- accelerate resident decode matmuls with a packed-weight GEMV shader
+- select the accelerator explicitly and skip unsupported uploads
+
 ## [0.2.1](https://github.com/KarpelesLab/oxinfer/compare/v0.2.0...v0.2.1) - 2026-12-31
 
 ### Added
