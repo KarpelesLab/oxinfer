@@ -10,6 +10,38 @@
 import { appendMedia } from './files.js';
 import { readSse } from './api.js';
 
+export const sizeFields = [
+  ['original_size', 'Original size', 'height, width'],
+  ['crops_coords_top_left', 'Crop', 'top, left'],
+  ['target_size', 'Target size', 'height, width'],
+];
+const sizeKeys = sizeFields.flatMap(([key]) => [key, 'negative_' + key]);
+
+// Keep diffusers' height-first order, even when the output size is given as WxH.
+function sizeHints(values = {}) {
+  const hints = {};
+  for (const key of sizeKeys) {
+    const v = values[key];
+    if (v == null || v === '') continue;
+    const pair = typeof v === 'string' ? v.split(',').map((s) => /^\d+$/.test(s.trim()) ? Number(s) : NaN) : v;
+    const crop = key.endsWith('top_left');
+    if (!Array.isArray(pair) || pair.length !== 2 || !pair.every((n) => Number.isInteger(n) && n >= (crop ? 0 : 1) && n <= 0xffffffff)) {
+      throw new Error(`For ${key}, enter ${crop ? 'nonnegative top, left offsets' : 'positive height, width'} in whole pixels.`);
+    }
+    hints[key] = pair;
+  }
+  return hints;
+}
+
+function resolvedSizeHints(hints, image, guidance) {
+  const values = {};
+  for (const [key] of sizeFields) {
+    values[key] = hints[key] ?? (key.endsWith('top_left') ? [0, 0] : [image.height, image.width]);
+    if (guidance > 1) values['negative_' + key] = hints['negative_' + key] ?? values[key];
+  }
+  return values;
+}
+
 // Parse standalone links before downloading the model. Canonicalize the aliases
 // accepted by the SD pipeline so the corresponding picker entry stays selected.
 export function wasmImageOptions(params, ancestral = true, fallback) {
@@ -27,7 +59,8 @@ export function wasmImageOptions(params, ancestral = true, fallback) {
   if (raw !== null && (!raw.trim() || !Number.isFinite(imageGuidance) || imageGuidance < 0)) {
     throw new Error('Image guidance must be finite and nonnegative.');
   }
-  return { sampler, promptSyntax, imageGuidance };
+  const hints = sizeHints(Object.fromEntries(params));
+  return { sampler, promptSyntax, imageGuidance, ...(Object.keys(hints).length ? { options: hints } : {}) };
 }
 
 export class WasmImage {
@@ -42,6 +75,8 @@ export class WasmImage {
   async generate(p, onStep) {
     // Keep the result independent of subsequent changes to the scale controls.
     const loras = p.loras?.map(({ id, scale }) => ({ id, scale }));
+    const hints = sizeHints(p.options);
+    const pairs = Object.fromEntries(Object.entries(hints).map(([key, pair]) => [key.replace(/_([a-z])/g, (_, c) => c.toUpperCase()), pair]));
     // The original input ABI treats zero as "use default". An explicit zero
     // needs the per-request option even if the host lacks the new export.
     const legacy = !this.engine.sdGenerateRequestRaw && p.imageGuidance > 0;
@@ -49,10 +84,11 @@ export class WasmImage {
     const image = await this.engine.sdGenerate(
       {
         prompt: p.prompt, negative: p.negative, steps: p.steps, guidance: p.guidance, seed: p.seed, width: p.width, height: p.height, loras,
-        ancestral: p.ancestral, sampler: p.sampler, promptSyntax: p.promptSyntax, imageGuidance: legacy ? undefined : p.imageGuidance,
+        ancestral: p.ancestral, sampler: p.sampler, promptSyntax: p.promptSyntax, imageGuidance: legacy ? undefined : p.imageGuidance, ...pairs,
       },
       onStep,
     );
+    if (this.engine.sdDefaults?.().xl) image.sizes = resolvedSizeHints(hints, image, p.guidance);
     return loras?.length ? { ...image, loras } : image;
   }
 }
@@ -82,13 +118,14 @@ export function imageFeatures(model) {
   const layered = has('layer-decomposition');
   const upscale = has('upscaling');
   const control = model?.control_type === 'controlnet';
+  const xl = has('size-conditioning') || (!known && !!model?.cluster?.capabilities?.includes('size-conditioning'));
   const edit = control ? false : world ? world !== 'text' : !known || layered || upscale || has('image-to-image') || has('image-edit') || has('inpainting');
   const requiresImage = model?.control_type === 'flux' ? false : world ? world !== 'text' : edit && known && !has('text-to-image');
   const mask = world ? world !== 'text' : !known || has('inpainting');
   const requiresMask = world ? world === 'scene' || world === 'sky' : requiresImage && mask && !has('image-edit') && !has('image-to-image');
   // A local model and its cluster peers can advertise different adapter IDs.
   const loraIds = [...new Set([...(model?.lora_ids || []), ...(model?.cluster?.lora_ids || [])])];
-  return { edit, requiresImage, mask, requiresMask, layered, upscale, loraIds, strength: !known || has('image-to-image') };
+  return { edit, requiresImage, mask, requiresMask, layered, upscale, xl, loraIds, strength: !known || has('image-to-image') };
 }
 
 export function validImageSeed(seed) {
@@ -104,6 +141,7 @@ function details(item, fallbackSeed) {
     requestedSteps: item.requested_steps, elapsed: item.elapsed_seconds, generation: item.generation_seconds,
     caption: item.caption, loras: item.loras, sampler: item.sampler, promptSyntax: item.prompt_syntax,
     guidance: item.guidance, imageGuidance: item.image_guidance, strength: item.strength,
+    sizes: item.original_size ? sizeHints(item) : undefined,
   };
 }
 
@@ -144,7 +182,9 @@ export class HttpImage {
     if (p.loras?.length) settings.loras = p.image ? JSON.stringify(p.loras) : p.loras;
     if (this.api.files?.reference()) settings.file_mode = 'reference';
     if (p.control) Object.assign(settings, opt('control_scale', p.controlScale), opt('control_start', p.controlStart), opt('control_end', p.controlEnd));
+    Object.assign(settings, sizeHints(p.options));
     for (const [key, value] of Object.entries(p.options || {})) {
+      if (sizeKeys.includes(key)) continue;
       if (key === 'image_guidance' && !p.image) continue;
       Object.assign(settings, opt(key, value));
     }

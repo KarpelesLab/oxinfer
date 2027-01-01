@@ -12,7 +12,7 @@ const models = [
   model('control', 'image', ['text-to-image', 'inpainting', 'control'], { control_type: 'controlnet' }),
   model('flux', 'image', ['image-to-image', 'inpainting', 'control'], { control_type: 'flux' }),
   model('editor', 'image', ['text-to-image', 'image-edit']),
-  model('sd', 'image', ['text-to-image', 'image-to-image', 'inpainting'], { lora_ids: ['ink'] }),
+  model('sd', 'image', ['text-to-image', 'image-to-image', 'inpainting', 'size-conditioning'], { lora_ids: ['ink'] }),
   model('clone', 'speech', ['voice-cloning'], { voice_reference_text: true }),
   model('haru', 'speech', ['speech-to-speech'], { audio_out: 'haru' }),
   model('sky', 'computer-use', ['image-input', 'computer-use'], { source: 'Accio-Lab/SkyCUA-27B', runtime: 'skycua' }),
@@ -239,11 +239,20 @@ async function smoke(page, url) {
   await label('ink scale').fill('4.1');
   assert.ok(await button('Generate').isDisabled());
   await label('ink scale').fill('-0.25');
+  await page.getByText('Pipeline settings', { exact: true }).click();
+  await page.getByLabel('Options for').selectOption('Stable Diffusion');
+  await page.getByText('SDXL framing', { exact: true }).click();
+  await label('Original size (height, width)').fill('768, 1024');
+  await label('Crop (top, left)').fill('0,10');
+  await page.getByText('Negative prompt framing', { exact: true }).click();
+  await label('Negative target size (height, width)').fill('384,512');
   await label('Image count').fill('2');
   await button('Generate').click();
   await button('Image 2').click();
   const mix = [{ id: 'light', scale: 1 }, { id: 'ink', scale: -0.25 }];
   assert.deepEqual(requests['/v1/images/generations'].loras, mix);
+  assert.deepEqual(requests['/v1/images/generations'].original_size, [768, 1024]);
+  assert.deepEqual(requests['/v1/images/generations'].negative_target_size, [384, 512]);
   await page.getByText('LoRA ink × -0.25', { exact: true }).waitFor();
   await button('Remove light').click();
   await label('ink scale').fill('0');
@@ -251,15 +260,20 @@ async function smoke(page, url) {
   await label('Image count').fill('1');
   await Promise.all([page.waitForResponse('**/v1/images/edits'), button('Edit').click()]);
   assert.deepEqual(JSON.parse(requests['/v1/images/edits'].get('loras')), [{ id: 'ink', scale: 0 }]);
+  assert.equal(requests['/v1/images/edits'].get('crops_coords_top_left'), '0,10');
   await page.getByText('LoRA ink × 0', { exact: true }).waitFor();
   for (const id of sd.lora_ids.slice(1, 8)) await select('Add LoRA', id);
   assert.ok(await label('Add LoRA').isDisabled());
   await button('Clear LoRAs').click();
+  await button('Reset framing').click();
   await Promise.all([page.waitForResponse('**/v1/images/edits'), button('Edit').click()]);
   assert.ok(!requests['/v1/images/edits'].has('loras'));
+  assert.ok(!requests['/v1/images/edits'].has('original_size'));
+  assert.ok(!requests['/v1/images/edits'].has('negative_target_size'));
   await select('Add LoRA', 'light');
   await select('Image model', 'janus');
   assert.equal(await label('Add LoRA').count(), 0);
+  assert.equal(await page.getByText('SDXL framing', { exact: true }).count(), 0);
   await Promise.all([page.waitForResponse('**/v1/images/generations'), button('Generate').click()]);
   assert.equal(requests['/v1/images/generations'].loras, undefined);
 

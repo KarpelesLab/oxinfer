@@ -177,6 +177,7 @@ async function readInto(g, name, size, stream, onBytes, host = isHostShard(name)
   const reader = stream.getReader();
   let writer;
   try {
+    if (host && size > 0xffffffff) throw new Error(`${name} exceeds the wasm32 file limit. Use the native oxinfer server.`);
     const bytes = host ? new Uint8Array(size) : null;
     if (!host) writer = g.putFileStream(path, size);
     let off = 0;
@@ -452,15 +453,28 @@ export async function isDiffusers(base) {
 /// Downloads (or reuses) a Stable Diffusion pipeline. Weights stay in JavaScript memory (the
 /// module converts them tensor by tensor), configs and the tokenizer go into module memory.
 export async function loadDiffusersFromUrl(g, base, progress) {
-  const count = DIFFUSERS_SMALL.length + DIFFUSERS_WEIGHTS.length;
+  const small = [...DIFFUSERS_SMALL];
+  const weights = [...DIFFUSERS_WEIGHTS];
+  let count = small.length + weights.length;
   let index = 0;
-  for (const name of DIFFUSERS_SMALL) {
+  for (const name of small) {
     const { response } = await cachedResponse(`${base}/${name}`, () => {});
     const bytes = new Uint8Array(await response.arrayBuffer());
+    if (name === 'model_index.json') {
+      const config = JSON.parse(new TextDecoder().decode(bytes));
+      if (config._class_name?.includes('XL')) {
+        if (![config.text_encoder, config.text_encoder_2].every((spec) => Array.isArray(spec) && typeof spec[1] === 'string')) {
+          throw new Error('SDXL needs a base pipeline with both text encoders.');
+        }
+        small.push('text_encoder_2/config.json', 'tokenizer_2/vocab.json', 'tokenizer_2/merges.txt', 'tokenizer_2/tokenizer_config.json');
+        weights.push(['text_encoder_2/model.fp16.safetensors', 'text_encoder_2/model.safetensors']);
+        count = small.length + weights.length;
+      }
+    }
     g.putFile(`${ROOT}/${name}`, bytes);
     progress({ file: name, index: index++, count, got: bytes.byteLength, size: bytes.byteLength, phase: 'read' });
   }
-  for (const choices of DIFFUSERS_WEIGHTS) {
+  for (const choices of weights) {
     let done = false;
     for (const name of choices) {
       let response, decoded;
@@ -531,7 +545,7 @@ export async function loadDiffusersFromFolder(g, fileList, progress) {
   const files = [...fileList];
   const rel = (f) => (f.webkitRelativePath || f.name).split('/').slice(1).join('/');
   if (!files.some((f) => rel(f) === 'model_index.json')) throw new Error('That folder has no model_index.json, so it is not a diffusers pipeline.');
-  const wanted = files.filter((f) => /^(model_index\.json|scheduler\/.*\.json|tokenizer\/.*|(text_encoder|unet|vae)\/.*\.(json|safetensors))$/.test(rel(f)));
+  const wanted = files.filter((f) => /^(model_index\.json|scheduler\/.*\.json|tokenizer(?:_2)?\/.*|(text_encoder(?:_2)?|unet|vae)\/.*\.(json|safetensors))$/.test(rel(f)));
   for (const [index, f] of wanted.entries()) {
     const name = rel(f);
     if (name.endsWith('.safetensors')) {

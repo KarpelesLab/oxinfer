@@ -33,7 +33,7 @@ if (!/tokenizer\.json|config|not provided/i.test(err)) fail(`unexpected error: $
 if ((await g.next()) !== -1) fail('web_next without a model should return -1');
 
 // Check the old SD exports as well as the opt-in per-request adapter exports.
-for (const name of ['web_sd_load', 'web_sd_generate', 'web_sd_load_with_loras', 'web_sd_generate_with_loras', 'web_sd_generate_request', 'web_gpu_take_released']) {
+for (const name of ['web_sd_load', 'web_sd_generate', 'web_sd_load_with_loras', 'web_sd_generate_with_loras', 'web_sd_generate_request', 'web_sd_is_xl', 'web_gpu_take_released']) {
   assert.equal(typeof g.ex[name], 'function', name);
 }
 assert.throws(() => g.sdLoad('/model'), /diffusers/);

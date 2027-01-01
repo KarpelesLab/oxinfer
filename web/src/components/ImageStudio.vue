@@ -7,9 +7,10 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { Oxinfer, WebGpuHost, hasJspi } from '../lib/oxinfer.js';
 import { cachedBytes, loadDiffusersFromFolder, loadDiffusersFromUrl, loadLoras, sourceBase, splitLoras } from '../lib/loader.js';
-import { HttpImage, WasmImage, imageFeatures, imageSize, validImageSeed, wasmImageOptions } from '../lib/image.js';
+import { HttpImage, WasmImage, imageFeatures, imageSize, sizeFields, validImageSeed, wasmImageOptions } from '../lib/image.js';
 import { store, modelsOf } from '../lib/native.js';
 import ImageOptions from './ImageOptions.vue';
+import SdxlSizeHints from './SdxlSizeHints.vue';
 import FileSource from './FileSource.vue';
 import MediaInput from './MediaInput.vue';
 import ModelPicker from './ModelPicker.vue';
@@ -75,6 +76,8 @@ const guidance = ref(1);
 const sampler = ref('euler_a');
 const promptSyntax = ref('plain');
 const size = ref(512);
+const xl = ref(false);
+const sizes = ref([256, 384, 512, 768, 1024]);
 const seed = ref(params.get('seed') ?? '42');
 const randomSeed = ref(params.get('seed') === null);
 const step = reactive({ i: 0, n: 0 });
@@ -248,12 +251,16 @@ async function load() {
     engine.sdLoad('/model', fixed, { adapters, loraCache: warmBlend.value ? 1 : 0 });
     if (params.get('check') === '1') engine.gpuCheckEnable();
     session.value = new WasmImage(engine);
-    const d = settings.sampler === 'lcm' ? { steps: 4, guidance: 1 } : preset || engine.sdDefaults();
+    const info = engine.sdDefaults();
+    const d = settings.sampler === 'lcm' ? { steps: 4, guidance: 1 } : preset || info;
     steps.value = Number(params.get('steps') || d.steps);
     guidance.value = Number(params.get('guidance') ?? d.guidance);
     sampler.value = settings.sampler;
     promptSyntax.value = settings.promptSyntax;
-    const info = engine.sdDefaults();
+    if (settings.options && !info.xl) throw new Error('Framing hints require Stable Diffusion XL.');
+    xl.value = info.xl;
+    options.value = settings.options || {};
+    sizes.value = [...new Set([256, 384, 512, 768, 1024, info.size])].sort((a, b) => a - b);
     size.value = info.size;
     editKind.value = info.edit;
     if (settings.imageGuidance != null && info.edit !== 'instruct') throw new Error('Image guidance requires an InstructPix2Pix model.');
@@ -452,7 +459,7 @@ async function generate() {
       result.value = { ...img, secs, description };
     } else {
       draw(img);
-      result.value = { width: img.width, height: img.height, secs, seed: requestedSeed, description, loras: img.loras };
+      result.value = { width: img.width, height: img.height, secs, seed: requestedSeed, description, loras: img.loras, sizes: img.sizes };
     }
     props.log(`[image ${img.width}x${img.height} in ${secs.toFixed(1)}s]`);
   } catch (e) {
@@ -702,6 +709,7 @@ onMounted(async () => {
           <p v-if="promptSyntax !== 'plain'" class="hint">Weight either prompt with fox++ or (green pines)1.3.
             {{ promptSyntax === 'compel' ? 'Long prompts use several chunks.' : 'Long prompts are cut to one chunk.' }}
           </p>
+          <SdxlSizeHints v-if="xl" v-model="options" />
         </template>
         <label v-if="world && !masked" class="inline">Panorama size
           <select v-model.number="worldHeight">
@@ -713,10 +721,7 @@ onMounted(async () => {
           <select v-model.number="size">
             <option v-if="native" :value="0">Model default</option>
             <option v-if="native" :value="-1">Custom</option>
-            <option :value="256">256 × 256</option>
-            <option :value="384">384 × 384</option>
-            <option :value="512">512 × 512</option>
-            <option :value="768">768 × 768</option>
+            <option v-for="side in sizes" :key="side" :value="side">{{ side }} × {{ side }}</option>
           </select>
         </label>
         <template v-if="native && !world && !editing && !needsImage && size === -1">
@@ -733,7 +738,7 @@ onMounted(async () => {
           <input v-model="negative" class="field" type="text" placeholder="blurry, text" aria-label="Negative prompt" />
         </label>
         <p class="hint">Leaving things out needs {{ world ? 'a true CFG scale' : 'guidance' }} above 1.</p>
-        <ImageOptions v-if="native && !world && !layered" :editing="editing" :key="nativeModel" v-model="options" />
+        <ImageOptions v-if="native && !world && !layered" :xl="features.xl" :editing="editing" :key="nativeModel" v-model="options" />
       </section>
     </aside>
 
@@ -781,6 +786,12 @@ onMounted(async () => {
           <span v-if="result.guidance != null">Guidance {{ result.guidance }}</span>
           <span v-if="result.imageGuidance != null">Image guidance {{ result.imageGuidance }}</span>
           <span v-if="result.strength != null">Strength {{ result.strength }}</span>
+          <template v-if="result.sizes">
+            <template v-for="[key, label, order] in sizeFields" :key="key">
+              <span v-if="result.sizes[key]" :title="order">{{ label }} {{ result.sizes[key].join(', ') }}</span>
+              <span v-if="result.sizes['negative_' + key] && String(result.sizes['negative_' + key]) !== String(result.sizes[key])" :title="order">Negative {{ label.toLowerCase() }} {{ result.sizes['negative_' + key].join(', ') }}</span>
+            </template>
+          </template>
           <span v-if="result.generation != null">{{ result.generation.toFixed(2) }} s generating</span>
           <span v-if="result.elapsed != null">{{ result.elapsed.toFixed(2) }} s on server</span>
           <span v-else>{{ result.secs.toFixed(1) }} s</span>

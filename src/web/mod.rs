@@ -660,6 +660,13 @@ pub unsafe extern "C" fn web_sd_load_with_loras(
     }
 }
 
+/// Whether the loaded pipeline accepts SDXL size conditioning. Keep the
+/// original five-float defaults buffer compatible with older clients.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_sd_is_xl() -> u32 {
+    SD.with(|s| u32::from(s.borrow().as_ref().is_some_and(|st| st.pipe.base().is_xl())))
+}
+
 /// Defaults for the loaded pipeline into `out[0..5]`: image side, steps, guidance, turbo (0/1),
 /// and what an input image does: 0 image-to-image (a mask: inpainting by blending), 1 inpainting
 /// (an inpainting UNet: needs an image and a mask), 2 instruction edits (InstructPix2Pix).
@@ -802,6 +809,12 @@ pub unsafe extern "C" fn web_sd_generate_with_loras(
         height,
         sampler: if sampler == 0 { "euler" } else { "euler_a" }.into(),
         prompt_syntax: String::new(),
+        original_size: None,
+        crops_coords_top_left: None,
+        target_size: None,
+        negative_original_size: None,
+        negative_crops_coords_top_left: None,
+        negative_target_size: None,
         image_guidance: None,
         loras: selected,
     })
@@ -821,6 +834,12 @@ struct SdRequest {
     sampler: String,
     #[serde(default)]
     prompt_syntax: String,
+    original_size: Option<(usize, usize)>,
+    crops_coords_top_left: Option<(usize, usize)>,
+    target_size: Option<(usize, usize)>,
+    negative_original_size: Option<(usize, usize)>,
+    negative_crops_coords_top_left: Option<(usize, usize)>,
+    negative_target_size: Option<(usize, usize)>,
     image_guidance: Option<f32>,
     #[serde(default)]
     loras: Vec<named::Selection>,
@@ -864,6 +883,12 @@ fn sd_generate(r: SdRequest) -> i32 {
             seed: r.seed as u64,
             width: r.width as usize,
             height: r.height as usize,
+            original_size: r.original_size,
+            crops_coords_top_left: r.crops_coords_top_left,
+            target_size: r.target_size,
+            negative_original_size: r.negative_original_size,
+            negative_crops_coords_top_left: r.negative_crops_coords_top_left,
+            negative_target_size: r.negative_target_size,
             sampler,
             prompt_syntax,
         };

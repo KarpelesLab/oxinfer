@@ -8,13 +8,17 @@ import { loadDiffusersFromFolder } from '../src/lib/loader.js';
 
 const root = process.argv[2];
 const bytes = await readFile(new URL('../public/oxinfer.wasm', import.meta.url));
-const files = [];
-for (const entry of await readdir(join(root, 'model'), { recursive: true, withFileTypes: true })) {
-  if (!entry.isFile()) continue;
-  const path = join(entry.parentPath, entry.name);
-  const webkitRelativePath = path.slice(root.length + 1).split(sep).join('/');
-  files.push(Object.assign(new File([await readFile(path)], entry.name), { webkitRelativePath }));
+async function modelFiles(name) {
+  const files = [];
+  for (const entry of await readdir(join(root, name), { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile()) continue;
+    const path = join(entry.parentPath, entry.name);
+    const webkitRelativePath = path.slice(root.length + 1).split(sep).join('/');
+    files.push(Object.assign(new File([await readFile(path)], entry.name), { webkitRelativePath }));
+  }
+  return files;
 }
+const files = await modelFiles('model');
 const adapters = ['ink', 'wide'].map((id) => ({ id, path: id + '.safetensors' }));
 async function create(gpu = null) {
   const g = await Oxinfer.create(bytes, { gpu, log() {} });
@@ -30,6 +34,27 @@ const input = { width: 64, height: 64, rgb: new Uint8Array(64 * 64 * 3).fill(123
 const ref = await create();
 ref.sdLoad('/model', [...fixed, ...extra.map(({ scale }, i) => ({ path: adapters[i].path, scale }))]);
 await assert.rejects(ref.sdGenerate({ ...params, loras: extra }), /no registered LoRAs/);
+assert.equal(ref.sdDefaults().xl, false);
+await assert.rejects(ref.sdGenerate({ ...params, originalSize: [256, 320] }), /Stable Diffusion XL/);
+{
+  const g = await Oxinfer.create(bytes, { log() {} });
+  await loadDiffusersFromFolder(g, await modelFiles('xl'), () => {});
+  g.sdLoad('/model');
+  assert.equal(g.sdDefaults().xl, true);
+  const run = (options) => g.sdGenerate({ ...params, steps: 2, guidance: 5, ...options });
+  await assert.rejects(run({ targetSize: [0, 2] }), /target_size/);
+  await assert.rejects(run({ negativeCropsCoordsTopLeft: [-1, 0] }), /negative_crops_coords_top_left/);
+  for (const image of [null, input]) {
+    g.sdSetInput(image, null, { strength: 1 });
+    const base = await run({});
+    const hints = { originalSize: [720, 960], cropsCoordsTopLeft: [0, 35], targetSize: [640, 800] };
+    const framed = await run(hints);
+    assert.deepEqual([framed.width, framed.height], [64, 64]);
+    assert.notDeepEqual(framed.rgb, base.rgb);
+    assert.notDeepEqual((await run({ ...hints, negativeTargetSize: [128, 128] })).rgb, framed.rgb);
+    assert.deepEqual(await run({}), base);
+  }
+}
 for (const loraCache of [0, 1]) {
   const g = await create();
   g.sdLoad('/model', fixed, { adapters, loraCache });

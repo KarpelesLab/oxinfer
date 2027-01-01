@@ -902,7 +902,10 @@ export class Oxinfer {
     const v = new Float32Array(this.memory.buffer, p, 5).slice();
     this.ex.web_free(p, 20);
     if (rc < 0) throw new Error(this.lastError());
-    return { size: v[0], steps: v[1], guidance: v[2], turbo: v[3] !== 0, edit: ['img2img', 'inpaint', 'instruct'][v[4]] || 'img2img' };
+    return {
+      size: v[0], steps: v[1], guidance: v[2], turbo: v[3] !== 0, edit: ['img2img', 'inpaint', 'instruct'][v[4]] || 'img2img',
+      xl: this.ex.web_sd_is_xl?.() === 1,
+    };
   }
 
   /// Sets the image the next generations edit ({ width, height, rgb: Uint8Array RGB8 }, null to
@@ -926,23 +929,40 @@ export class Oxinfer {
   /// Generates an image with optional `loras` ([{ id, scale }]) for this call only.
   /// A named sampler overrides `ancestral`. Prompt syntax applies to both prompts.
   /// For InstructPix2Pix, imageGuidance overrides sdSetInput's value for this image.
+  /// SDXL originalSize and targetSize are [height,width], cropsCoordsTopLeft is [top,left].
   /// Resolves to { width, height, rgb: Uint8Array }.
   async sdGenerate({
     prompt, negative = '', steps, guidance, seed = 0, width = 512, height = 512, ancestral = true, loras = [],
     sampler, promptSyntax = 'plain', imageGuidance,
+    originalSize, targetSize, cropsCoordsTopLeft, negativeOriginalSize, negativeTargetSize, negativeCropsCoordsTopLeft,
   }, onProgress) {
     if (!Array.isArray(loras)) throw new Error('loras must be an array');
     if (imageGuidance != null && (!Number.isFinite(imageGuidance) || imageGuidance < 0)) {
       throw new Error('Image guidance must be finite and nonnegative');
     }
     const name = sampler ?? (ancestral ? 'euler_a' : 'euler');
+    const sizes = {
+      original_size: originalSize, target_size: targetSize, crops_coords_top_left: cropsCoordsTopLeft,
+      negative_original_size: negativeOriginalSize, negative_target_size: negativeTargetSize, negative_crops_coords_top_left: negativeCropsCoordsTopLeft,
+    };
+    let hasSizes = false;
+    for (const [key, pair] of Object.entries(sizes)) {
+      if (pair == null) continue;
+      const min = key.endsWith('_size') ? 1 : 0;
+      if (!Array.isArray(pair) || pair.length !== 2 || !pair.every((n) => Number.isInteger(n) && n >= min && n <= 0xffffffff)) {
+        throw new Error(`${key} needs two integers of at least ${min}.`);
+      }
+      hasSizes = true;
+    }
     steps ??= name === 'lcm' ? 4 : 1;
     guidance ??= name === 'lcm' ? 1 : 0;
-    const extended = promptSyntax !== 'plain' || imageGuidance != null || !['euler', 'euler_a', 'euler_ancestral'].includes(name);
+    if (hasSizes && !this.ex.web_sd_is_xl) throw new Error('This wasm module does not support SDXL framing');
+    const extended = hasSizes || promptSyntax !== 'plain' || imageGuidance != null || !['euler', 'euler_a', 'euler_ancestral'].includes(name);
     if (extended && !this.sdGenerateRequestRaw) throw new Error('This wasm module does not support extended SD options');
     if (!extended && loras.length && !this.sdGenerateWithLorasRaw) throw new Error('This wasm module does not support selectable LoRAs');
     const request = extended ? JSON.stringify({
       prompt, negative, steps, guidance, seed, width, height, sampler: name, prompt_syntax: promptSyntax, image_guidance: imageGuidance, loras,
+      ...sizes,
     }) : null;
     const selected = !extended && loras.length ? JSON.stringify(loras) : '';
     const [pp, pn] = this.strArg(request ?? prompt);

@@ -6,7 +6,7 @@ import { cosine, documentLimit, embedAudio, validCount } from '../src/lib/embedd
 import { depthAt, inspect } from '../src/lib/vision.js';
 import { HttpImage, WasmImage, imageFeatures, validImageSeed, wasmImageOptions } from '../src/lib/image.js';
 import { HttpChat, WasmChat } from '../src/lib/chat.js';
-import { loadFromFolder, loadLoras, loadModel, splitLoras } from '../src/lib/loader.js';
+import { loadDiffusersFromUrl, loadFromFolder, loadLoras, loadModel, splitLoras } from '../src/lib/loader.js';
 import { serves, selectModelView, store, cachedCheckpoints, catalogFamilies, catalogFit, catalogVersion } from '../src/lib/native.js';
 
 // A model selected from Models must be usable in the view it opens.
@@ -92,6 +92,7 @@ const g = {
     };
   },
   putHostFile(path, bytes) { files.set(path, new TextDecoder().decode(bytes)); },
+  putFile(path, bytes) { files.set(path, new TextDecoder().decode(bytes)); },
 };
 const noop = () => {};
 const file = (path, text) => Object.assign(new File([text], path.split('/').pop()), { webkitRelativePath: path });
@@ -121,7 +122,10 @@ assert.deepEqual(imageOptions(''), { sampler: 'euler_a', promptSyntax: 'plain', 
 assert.deepEqual(imageOptions('sampler=euler_ancestral_trailing&prompt_syntax=compel_truncate&image_guidance=0'), {
   sampler: 'euler_a_trailing', promptSyntax: 'compel-truncate', imageGuidance: 0,
 });
-for (const query of ['sampler=bad', 'prompt_syntax=bad', 'image_guidance=-1', 'image_guidance=Infinity', 'image_guidance=']) {
+for (const query of [
+  'sampler=bad', 'prompt_syntax=bad', 'image_guidance=-1', 'image_guidance=Infinity', 'image_guidance=',
+  'original_size=512x640', 'target_size=20,0', 'crops_coords_top_left=,2', 'negative_crops_coords_top_left=-1,0', 'negative_target_size=1,2,3',
+]) {
   assert.throws(() => imageOptions(query));
 }
 const image = new WasmImage({
@@ -131,7 +135,33 @@ const image = new WasmImage({
 });
 const chosen = imageOptions('sampler=euler_trailing&prompt_syntax=compel&image_guidance=0');
 assert.deepEqual(await image.generate(chosen), chosen);
+const framing = imageOptions('original_size=768,1024&crops_coords_top_left=0,27&negative_target_size=512,512');
+assert.deepEqual(framing.options, { original_size: [768, 1024], crops_coords_top_left: [0, 27], negative_target_size: [512, 512] });
+const xl = new WasmImage({
+  sdSetInput: noop,
+  sdDefaults: () => ({ xl: true }),
+  sdGenerate: ({ originalSize, cropsCoordsTopLeft, negativeTargetSize }) => {
+    assert.deepEqual([originalSize, cropsCoordsTopLeft, negativeTargetSize], [[768, 1024], [0, 27], [512, 512]]);
+    return { width: 704, height: 576 };
+  },
+});
+const hints = (await xl.generate({ ...framing, guidance: 2 })).sizes;
+assert.deepEqual(hints, { ...framing.options, target_size: [576, 704], negative_original_size: [768, 1024], negative_crops_coords_top_left: [0, 27] });
+assert.equal((await xl.generate({ ...framing, guidance: 1 })).sizes.negative_target_size, undefined);
 try {
+  for (const xl of [false, true]) {
+    files.clear();
+    const model = xl ? { _class_name: 'StableDiffusionXLPipeline', text_encoder: ['transformers', 'clip'], text_encoder_2: ['transformers', 'clip2'] } : { _class_name: 'StableDiffusionPipeline' };
+    globalThis.fetch = async (url) => new Response(url.endsWith('model_index.json') ? JSON.stringify(model) : url);
+    await loadDiffusersFromUrl(g, './sd', noop);
+    assert.equal(files.has('/model/text_encoder_2/model.fp16.safetensors'), xl);
+    assert.equal(files.has('/model/tokenizer_2/vocab.json'), xl);
+    assert.ok(files.has('/model/text_encoder/model.fp16.safetensors'));
+  }
+  globalThis.fetch = async () => new Response(JSON.stringify({ _class_name: 'StableDiffusionXLPipeline', text_encoder: [null, null], text_encoder_2: ['transformers', 'clip'] }));
+  await assert.rejects(loadDiffusersFromUrl(g, './refiner', noop), /both text encoders/);
+  globalThis.fetch = async (url) => url.endsWith('.safetensors') ? new Response('huge', { headers: { 'Content-Length': 2 ** 32 } }) : new Response('{}');
+  await assert.rejects(loadDiffusersFromUrl(g, './huge', noop), /wasm32 file limit/);
   // A fixed preset plus selectable URLs and local files. Repeated filenames,
   // Unicode and long names must still produce unique IDs usable by the engine.
   globalThis.fetch = async (url) => new Response(url);
@@ -242,6 +272,8 @@ for (const stop of [true, false]) {
 // Older servers do not include them.
 {
   assert.equal(imageFeatures({}).edit, true);
+  assert.equal(imageFeatures({ capabilities: ['text-to-image'] }).xl, false);
+  assert.equal(imageFeatures({ cluster: { capabilities: ['size-conditioning'] } }).xl, true);
   assert.deepEqual(imageFeatures({}).loraIds, []);
   const cluster = { lora_ids: ['ink', 'light'] };
   assert.deepEqual(imageFeatures({ cluster }).loraIds, ['ink', 'light']);
@@ -285,6 +317,17 @@ for (const stop of [true, false]) {
     assert.equal(request.body.seed, exact);
     assert.equal(edited.url, 'data:image/png;base64,YQ==');
     assert.deepEqual([edited.seed, edited.node, edited.steps, edited.requestedSteps, edited.elapsed, edited.generation], [exact, 'worker', 8, 10, 1.8, 1.1]);
+    const framing = { original_size: '768, 1024', crops_coords_top_left: '0, 27', negative_target_size: [512, 512], target_size: '' };
+    events = [{ ...complete, ...hints }];
+    const composed = await session.generate({ options: framing });
+    assert.deepEqual(composed.sizes, hints);
+    assert.deepEqual(request.body.original_size, [768, 1024]);
+    assert.deepEqual(request.body.crops_coords_top_left, [0, 27]);
+    assert.equal(request.body.target_size, undefined);
+    await session.generate({ image, options: framing });
+    assert.equal(request.body.negative_target_size, '512,512');
+    assert.equal(request.body.crops_coords_top_left, '0,27');
+    await assert.rejects(session.generate({ options: { target_size: '0,64' } }), /target_size/);
     const options = { image, layers: 2, mask: image, strength: 1, width: 512, height: 512 };
     const layer = { ...complete, layers: 2, layer_index: 0, layer_order: 'back_to_front', caption: 'test' };
     events = [{ ...layer, layer_index: 1, b64_json: 'Yg==' }, layer];

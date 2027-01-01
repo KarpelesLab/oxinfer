@@ -1,10 +1,16 @@
 <script setup>
 // Only send nonempty settings. Local model names and cluster aliases may
 // conceal the pipeline family, so let the user choose the advanced controls.
-import { ref } from 'vue';
-const props = defineProps({ upscale: Boolean, editing: Boolean });
+import { ref, watch } from 'vue';
+import SdxlSizeHints from './SdxlSizeHints.vue';
+const props = defineProps({ upscale: Boolean, editing: Boolean, xl: Boolean });
 const options = defineModel();
-const family = ref('');
+const family = ref(props.xl ? 'Stable Diffusion' : '');
+watch(() => props.xl, (xl) => {
+  // A previously unknown model can report its pipeline after first load.
+  if (xl && !family.value) family.value = 'Stable Diffusion';
+  if (!xl && family.value === 'Stable Diffusion') options.value = {};
+});
 const moss = [
   ['uncond_skip_layers', 'Unconditional skip layers', 'text'], ['slg_layers', 'SLG layers', 'text'],
   ['slg_scale', 'SLG scale'], ['slg_start', 'SLG start'], ['slg_stop', 'SLG stop'], ['shift', 'Shift'],
@@ -46,6 +52,7 @@ const groups = {
       <input v-else type="number" step="any" class="field" v-model="options[key]" />
     </label>
     <template v-if="family === 'Stable Diffusion'">
+      <SdxlSizeHints v-if="props.xl" v-model="options" />
       <p class="hint">Euler ancestral (euler_a) adds fresh noise each step. Use trailing timesteps for distillations such as SDXL-Lightning. Choose lcm with an LCM-LoRA for four steps at guidance 1. Compel supports weighted prompts such as (red fox)1.3.</p>
       <template v-if="props.editing">
         <label class="block">Image guidance (InstructPix2Pix only)

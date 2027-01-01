@@ -60,6 +60,18 @@ to `sdGenerate`. The sampler name overrides the older `ancestral` boolean. Passi
 `imageGuidance: 0` to `sdGenerate` disables guidance for one image. The older
 `sdSetInput` call still treats zero as a request for the default.
 
+Small SDXL pipelines with both text encoders expose **SDXL framing**.
+Standalone links accept comma-separated pixel pairs, for example
+`?mode=image&original_size=1536,2048&crops_coords_top_left=0,64`.
+When `sdDefaults().xl` is true, `sdGenerate` also accepts
+`originalSize` and `targetSize` as `[height,width]`, `cropsCoordsTopLeft` as
+`[top,left]`, and `negativeOriginalSize`, `negativeTargetSize` and
+`negativeCropsCoordsTopLeft` for the negative prompt when guidance exceeds 1.
+See [SDXL framing](stable-diffusion.md#stable-diffusion-xl) for defaults.
+Use the native server for full-size SDXL checkpoints. A single weight file
+must be smaller than 4 GiB in wasm32, and converted weights and working
+memory must fit in the module together.
+
 In Image mode, open **Additional LoRAs** to pick local `.safetensors` files or enter URLs or
 Hugging Face paths. The default merges them once at load. To adjust strengths or change the
 selection between images and edits, enable **Choose LoRAs per image** before loading. The
