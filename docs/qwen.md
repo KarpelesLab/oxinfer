@@ -31,6 +31,64 @@ otherwise the generation prompt closes the think block.
 
 Text, images, video and audio are supported (E2B/E4B have both towers).
 
+## Ajax-9B
+
+[Ajax-9B](https://huggingface.co/pewdsiepie/Ajax-9B) by PewDiePie
+is a Qwen3.5-9B fine-tune for the tools in [Odysseus](https://github.com/odysseus-dev/odysseus).
+Each release packages the agent behavior as a **separate rank-32 LoRA**.
+oxinfer fetches the matching adapter and attaches it once at strength 1.
+Keep the original filenames when copying a release to an offline machine.
+
+| Model ID | Approximate download | What it contains |
+|---|---:|---|
+| `pewdsiepie/Ajax-9B` | 19.67 GB | BF16 backbone, PEFT adapter |
+| `pewdsiepie/Ajax-9B-GGUF:Q4_K_M` | 7.04 GB | Q4_K_M, F32 adapter and F16 vision projector |
+| `pewdsiepie/Ajax-9B-GGUF:Q8_0` | 11.05 GB | Q8_0, the same adapter and projector |
+| `pewdsiepie/Ajax-9B-MLX-4bit` | 8.40 GB | Mixed 4-bit and 8-bit affine layers, MLX adapter |
+| `pewdsiepie/Ajax-9B-MLX-8bit` | 11.28 GB | 8-bit affine layers, MLX adapter |
+| `pewdsiepie/Ajax-9B-GPTQ-Int4` | 12.26 GB | Symmetric groupwise Int4, selected BF16 layers, PEFT adapter |
+
+```sh
+oxinfer --model pewdsiepie/Ajax-9B-GGUF:Q4_K_M --prompt 'What is the capital of Japan?'
+oxinfer --model pewdsiepie/Ajax-9B-MLX-4bit --mtp --prompt 'Count to ten.'
+oxinfer --model pewdsiepie/Ajax-9B-GPTQ-Int4 --image photo.png --prompt 'Describe this picture.'
+oxinfer serve --model Ajax=pewdsiepie/Ajax-9B-GGUF:Q8_0
+```
+
+Search for `Ajax-9B` in the web catalog or call `oxinfer_catalog` with
+`{"query":"Ajax-9B","capabilities":["tools","image-input"]}`. Use
+`oxinfer_models` with `{"query":"Ajax","compact":true}` to see available
+IDs and which nodes have a copy. In the server example, use `Ajax` as
+the model in `/v1/chat/completions` or `oxinfer_chat`. Supply the tool
+definitions in the request. The caller chooses which returned calls to
+execute. Starting the model leaves your tool list intact and does not
+launch Odysseus or the separate [Ajax Router](https://huggingface.co/pewdsiepie/Ajax-Router).
+
+- For GGUF, keep `ajax-adapter-f32.gguf` next to `ajax-base-Q4_K_M.gguf`
+  or `ajax-base-Q8_0.gguf`. Both can share the adapter and
+  `mmproj-ajax-f16.gguf`. Use `--mmproj none` for text-only use.
+- Keep the `ajax-adapter/` folder with safetensors releases. A manual
+  `--lora` for the same path sets the strength instead of applying it
+  twice. Other adapters stack on top. Split inference doesn't support
+  runtime LoRA. A standalone renamed backbone can look like ordinary
+  Qwen, so check for **248 updates** in the LoRA load message.
+- `--mtp` selects the release's draft head. The BF16 and MLX releases
+  use `mtp.safetensors`, GPTQ indexes `model_mtp.safetensors`, and
+  both GGUFs contain the head. Use `--no-draft` for plain decoding.
+- The [MLX loader](weights.md#mlx-checkpoints) can expand 8-bit
+  projections to BF16. Allow extra memory for these weights, vision
+  inputs and the context. GPTQ stores 128 weights per scale. oxinfer
+  repacks its 133 compressed matrices directly into native Q4 blocks,
+  preserving the other layers at BF16 precision.
+
+On six prompts with the two GGUF quantizations on CUDA, the bundled
+GGUF adapter gave identical next-token logits to the original PEFT
+adapter. With the adapter enabled on CPU, the native GPTQ reader and
+a separate NumPy unpack to BF16 agreed on the top token for all six
+prompts (mean absolute difference 0.0334 across 248,320 logits per prompt).
+These checks measure agreement between loaders. Tool selection and
+answer quality can vary across applications and quantizations.
+
 ## HauhauCS Aggressive GGUFs
 
 Search for `HauhauCS` in the web catalog or call `oxinfer_catalog` with

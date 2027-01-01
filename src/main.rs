@@ -504,8 +504,8 @@ fn usage() -> ! {
          \x20                      decoding); a GGUF file without the layer takes its release's\n\
          \x20                      mtp-*.gguf sidecar\n\
          \x20 --mtp-fixed         with --mtp, always draft --draft-tokens (default: see --mtp-cost)\n\
-         \x20 --mtp-from DIR       implies --mtp, with the MTP weights from another checkpoint (e.g. the\n\
-         \x20                      original one when the model is a converted copy without them)\n\
+         \x20 --mtp-from PATH      implies --mtp, taking the draft head from a second checkpoint,\n\
+         \x20                      a GGUF sidecar or a standalone safetensors file\n\
          \x20 --mtp-cost           with --mtp, pick each round's draft length (0 to --draft-tokens) from\n\
          \x20                      measured round times and acceptance (default; --no-mtp-cost: grow\n\
          \x20                      after a fully accepted round, shrink after a fully rejected one)\n\
