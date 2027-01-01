@@ -60,11 +60,19 @@ async function mirrorFiles(repo) {
   });
 }
 
+// SkyCUA bundles have separate policy and backbone folders. They cannot
+// be loaded as ordinary web chat checkpoints.
+function checkConfig(config) {
+  if (config?.model_type === 'skycua') {
+    throw new Error('SkyCUA needs its local policy service. Use oxinfer web with --skycua-port and open Tools → Computer use.');
+  }
+}
+
 /// The files a model folder needs, discovered from its config and index.
 export async function listFiles(base) {
-  if (!(await fetchJson(base, 'config.json'))) {
-    throw new Error(`No config.json at ${base}. Check the repo id or URL.`);
-  }
+  const config = await fetchJson(base, 'config.json');
+  if (!config) throw new Error(`No config.json at ${base}. Check the repo id or URL.`);
+  checkConfig(config);
   const files = ['config.json', 'tokenizer.json'];
   if (await fetchJson(base, 'generation_config.json')) files.push('generation_config.json');
   // The chat template decides prompt details (Qwen's reasoning-effort line, for one).
@@ -383,12 +391,14 @@ export async function loadFromFolder(g, fileList, progress) {
   }
   const config = files.find((f) => f.name === 'config.json');
   if (!config) throw new Error('That folder has no config.json, so it is not a model folder.');
-  let mlx = false;
+  let parsed;
   try {
-    mlx = !!JSON.parse(await config.text()).quantization;
+    parsed = JSON.parse(await config.text());
   } catch {
     /* the loader reports a bad config */
   }
+  checkConfig(parsed);
+  const mlx = !!parsed?.quantization;
   let total = 0;
   const weightMap = Object.create(null);
   for (const [index, f] of files.entries()) {

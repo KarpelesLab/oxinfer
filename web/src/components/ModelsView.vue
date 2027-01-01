@@ -11,7 +11,7 @@ import OpencodeButtons from './OpencodeButtons.vue';
 
 const emit = defineEmits(['use', 'connect']);
 
-const KIND_LABEL = { decision: 'decisions', audio_embedding: 'audio embeddings', voice: 'voice chat', chat: 'chat', embedding: 'embeddings', rerank: 'reranking', image: 'images', isolation: 'voice isolation', depth: 'depth', ocr: 'OCR', transcription: 'speech to text', speech: 'text to speech' };
+const KIND_LABEL = { 'computer-use': 'computer use', decision: 'decisions', audio_embedding: 'audio embeddings', voice: 'voice chat', chat: 'chat', embedding: 'embeddings', rerank: 'reranking', image: 'images', isolation: 'voice isolation', depth: 'depth', ocr: 'OCR', transcription: 'speech to text', speech: 'text to speech' };
 
 const catalog = ref(null);
 const catalogError = ref('');
@@ -263,7 +263,7 @@ onUnmounted(() => clearInterval(timer));
             <span class="row-actions">
               <button v-if="m.kind" type="button" class="link" @click="useKind(m.kind, m.id)">Use for {{ KIND_LABEL[viewKind(m)] || m.kind }}</button>
               <button v-if="(m.kind || 'chat') === 'chat'" type="button" class="link" @click="emit('connect', m.id)">Connect apps</button>
-              <button v-if="m.loaded || ['queued', 'waiting', 'downloading', 'loading'].includes(m.state)" type="button" class="link" :disabled="m.busy && m.loaded" @click="unload(m.id)">Unload</button>
+              <button v-if="m.kind !== 'computer-use' && (m.loaded || ['queued', 'waiting', 'downloading', 'loading'].includes(m.state))" type="button" class="link" :disabled="m.busy && m.loaded" @click="unload(m.id)">Unload</button>
             </span>
             <OpencodeButtons v-if="serves(m, 'chat') && !m.remote" :id="m.id" />
           </li>

@@ -46,7 +46,7 @@ function note(m) {
 }
 
 async function loadCache() {
-  if (userKey.value) return;
+  if (userKey.value || props.kind === 'computer-use') return;
   try {
     cached.value = (await store.api.cache()).entries;
   } catch {
@@ -166,11 +166,12 @@ watch(() => !!store.status && !userKey.value, (allowed) => {
       </p>
       <p v-if="store.cluster && store.placed[current?.id]" class="hint" role="status">{{ store.placed[current.id] }}</p>
       <div v-if="moving && current.load?.total" class="bar" aria-hidden="true"><div class="fill" :style="{ width: `${(fraction * 100).toFixed(1)}%` }"></div></div>
-      <div v-if="!userKey && current?.video_pipeline !== 'joi'" class="actions">
+      <div v-if="!userKey && kind !== 'computer-use' && current?.video_pipeline !== 'joi'" class="actions">
         <button v-if="current && !current.loaded && !moving" type="button" class="quiet" @click="loadCurrent">Load now</button>
         <button v-if="current && (current.loaded || moving)" type="button" class="quiet" :disabled="current.busy && !moving" @click="unload">{{ moving ? 'Cancel' : 'Unload' }}</button>
       </div>
     </template>
+    <p v-else-if="kind === 'computer-use'" class="hint">This server needs a local SkyCUA service. An administrator can enable it with <code>--skycua-port</code>.</p>
     <p v-else-if="userKey" class="hint">No {{ word }} model is downloaded on this server. Setting one up takes an admin key.</p>
     <p v-else class="hint">No {{ word }} model is set up yet. Load one you have downloaded below, or pick one from the catalog.</p>
 

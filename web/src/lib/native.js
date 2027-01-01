@@ -91,6 +91,7 @@ export function serves(m, want) {
 const PAGES = {
   chat: 'chat', decision: 'decide', voice: 'voice', image: 'image', video: 'video',
   transcription: 'transcribe', speech: 'speak', isolation: 'isolate', embedding: 'embed',
+  'computer-use': 'computer-use',
   audio_embedding: 'embed', rerank: 'rerank', segmentation: 'segment', depth: 'depth', ocr: 'ocr',
 };
 
@@ -209,6 +210,7 @@ export function placeText(p) {
 
 /// What a model's state reads as: `loadLine`, and in a cluster where the model is.
 export function modelLine(m) {
+  if (m.kind === 'computer-use') return 'Managed by the local SkyCUA service';
   if (m.video_pipeline === 'joi') return 'Managed by the local Joi service';
   const c = m.cluster;
   if (!c || (!m.remote && m.state !== 'unloaded')) return loadLine(m);
@@ -359,6 +361,7 @@ export function catalogGroup(m) {
     case 'music':
     case 'depth':
     case 'ocr':
+    case 'computer-use':
     case 'segmentation':
     case 'embedding':
     case 'image':
@@ -428,6 +431,7 @@ export function recommendedVariant(m) {
 /// `hardware.memory_budget_gb`).
 export function catalogFit(m, budgetGb) {
   const v = recommendedVariant(m);
+  if (m.kind === 'computer-use') return { rank: 5, cls: 'warn', text: 'Local service' };
   if (m.model === 'inclusionAI/GroovaMusic') return { rank: 5, cls: 'warn', text: 'Command line only' };
   if (v.runs_on === 'catalog-only') return { rank: 5, cls: 'warn', text: 'Catalog only' };
   if (m.servable === false) return { rank: 5, cls: 'warn', text: 'Command line only' };

@@ -13,7 +13,7 @@ import { serves, selectModelView, store, cachedCheckpoints, catalogFamilies, cat
 for (const [kind, page] of Object.entries({
   chat: 'chat', image: 'image', transcription: 'transcribe', speech: 'speak',
   video: 'video', embedding: 'embed', rerank: 'rerank', segmentation: 'segment',
-  isolation: 'isolate', depth: 'depth', ocr: 'ocr',
+  isolation: 'isolate', depth: 'depth', ocr: 'ocr', 'computer-use': 'computer-use',
 })) {
   assert.equal(selectModelView({ id: 'alias', kind }), page);
   assert.equal(store.chosen[kind], 'alias');
@@ -40,6 +40,11 @@ assert.equal(catalogVersion(family, 'MAGI-2'), null);
 assert.equal(catalogVersion(family, ''), null);
 assert.equal(family.pick, baseModel);
 assert.equal(catalogFit(packed, 1024).text, 'Catalog only');
+
+const sky = { model: 'Accio-Lab/SkyCUA-27B', kind: 'computer-use', capabilities: ['image-input', 'computer-use'], variants: [{ runs_on: 'catalog-only' }] };
+assert.deepEqual(catalogFamilies([sky], 'computer-use')[0].members, [sky]);
+assert.equal(catalogFit(sky, 1024).text, 'Local service');
+assert.equal(serves(sky, 'chat'), false);
 
 const vision = { model: 'meta-models/Muse-Glimmer-1.5-30B', family: 'glimmer', kind: 'chat', capabilities: ['text', 'image-input'], family_pick: true };
 const ora = { ...vision, model: 'oracomputing/Muse-Glimmer-1.5-30B-Ora-1.9bpw-OR', capabilities: ['text'], family_pick: false };
@@ -101,12 +106,16 @@ for (const folder of [[...root, ...draft], [...draft, ...root]]) {
   assert.equal(files.get('/model/model.safetensors'), weights);
 }
 await assert.rejects(loadFromFolder(g, draft, noop), /no config/);
+const skyConfig = JSON.stringify({ model_type: 'skycua', format_version: 1 });
+await assert.rejects(loadFromFolder(g, [file('sky/config.json', skyConfig)], noop), /--skycua-port/);
 await assert.rejects(loadFromFolder(g, [...root, root[0]], noop), /Ambiguous/);
 await assert.rejects(loadFromFolder(g, [...root, file('other/tokenizer.json', '{}')], noop), /Ambiguous/);
 
 // Fetch exposes decoded bytes, even when headers carry the wire length.
 const originalFetch = globalThis.fetch;
 try {
+  globalThis.fetch = async () => new Response(skyConfig);
+  await assert.rejects(loadModel(g, './models/sky', noop), /--skycua-port/);
   for (const compressed of [true, false]) {
     globalThis.fetch = async (url) => {
       const data = { 'config.json': config, 'tokenizer.json': '{}', 'model.safetensors': weights }[url.split('/').pop()];

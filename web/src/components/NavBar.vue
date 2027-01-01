@@ -32,6 +32,7 @@ export const NAV = [
       { mode: 'segment', label: 'Segment' },
       { mode: 'depth', label: 'Depth' },
       { mode: 'ocr', label: 'OCR' },
+      { mode: 'computer-use', label: 'Computer use' },
       { mode: 'text', label: 'Text tools' },
       { mode: 'decide', label: 'Decisions' },
       { mode: 'perturb', label: 'Reports' },

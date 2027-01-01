@@ -16,7 +16,10 @@ async function smoke(page, url) {
     const send = (json) => route.fulfill({ json });
     if (pathname === '/api/web/info') return send({ oxinfer: true });
     if (pathname === '/api/web/status') {
-      return send({ role: admin ? 'admin' : 'user', admin, models: [{ id: 'local', source: 'AtomicChat/MiniCPM-o-5_5-Uncensored-GGUF', kind: 'chat', loaded: true }], downloads: [], cluster: admin ? 0 : 1 });
+      return send({ role: admin ? 'admin' : 'user', admin, models: [
+        { id: 'local', source: 'AtomicChat/MiniCPM-o-5_5-Uncensored-GGUF', kind: 'chat', loaded: true },
+        { id: 'sky', source: 'Accio-Lab/SkyCUA-27B', kind: 'computer-use', runtime: 'skycua', loaded: false },
+      ], downloads: [], cluster: admin ? 0 : 1 });
     }
     if (pathname === '/v1/cluster/models') {
       await cluster;
@@ -34,6 +37,10 @@ async function smoke(page, url) {
         model: 'inclusionAI/GroovaMusic', family: 'groovamusic', family_name: 'GroovaMusic',
         kind: 'music', params_b: 3.095, download_gb: 12.393, servable: false,
         capabilities: ['text-to-music'], variants: [{ runs_on: 'catalog-only' }],
+      }, {
+        model: 'Accio-Lab/SkyCUA-27B', family_name: 'SkyCUA-27B',
+        kind: 'computer-use', params_b: 28.5, download_gb: 57, servable: false,
+        capabilities: ['computer-use', 'image-input'], variants: [{ runs_on: 'catalog-only' }],
       }],
     });
     if (pathname === '/v1/keys') return send({ data: [{ name: 'sample', id: '0123456789ab', role: 'user' }] });
@@ -75,12 +82,18 @@ async function smoke(page, url) {
     assert.equal(overflow, 0, 'Keys page overflow at ' + width);
   }
   await page.goto(url + '?mode=models');
+  await page.getByRole('button', { name: 'Service setup' }).click();
+  await page.getByText('oxinfer web --model sky=Accio-Lab/SkyCUA-27B --skycua-port 8000').waitFor();
   await page.getByRole('button', { name: 'Local CLI' }).click();
   const music = page.getByTestId('music-cli');
   assert.match(await music.innerText(), /oxinfer music --model inclusionAI\/GroovaMusic/);
   await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', { value: { writeText: text => { window.copied = text; } } }));
   await music.getByRole('button', { name: 'Copy command' }).click();
   assert.equal(await page.evaluate(() => window.copied), 'oxinfer music --model inclusionAI/GroovaMusic --input request.json -o song.wav');
+  await page.getByRole('button', { name: 'Use for computer use' }).click();
+  await page.getByRole('heading', { name: 'Propose the next step' }).waitFor();
+  assert.equal(await page.getByRole('combobox', { name: 'Computer use model' }).inputValue(), 'sky');
+  assert.equal(await page.getByRole('button', { name: 'Load now' }).count(), 0);
   assert.deepEqual(errors, []);
 }
 

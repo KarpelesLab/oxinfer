@@ -14,6 +14,7 @@ const models = [
   model('editor', 'image', ['text-to-image', 'image-edit']),
   model('clone', 'speech', ['voice-cloning'], { voice_reference_text: true }),
   model('haru', 'speech', ['speech-to-speech'], { audio_out: 'haru' }),
+  model('sky', 'computer-use', ['image-input', 'computer-use'], { source: 'Accio-Lab/SkyCUA-27B', runtime: 'skycua' }),
   model('depth', 'depth'), model('segment', 'segmentation'),
   model('ltx', 'video', ['text-to-video', 'image-input', 'audio-input', 'video-input'], { video_pipeline: 'ltx' }),
   model('h3', 'video', ['image-input', 'audio-input', 'video-input'], { video_pipeline: 'h3' }),
@@ -94,6 +95,16 @@ async function smoke(page, url) {
         if (body.audio) return send({ choices: [{ message: { audio: { ...file('reply', 'audio/wav'), transcript: 'Welcome!' } } }] });
         return route.fulfill(sse([{ choices: [{ delta: { content: 'Answer.' }, finish_reason: 'stop' }] }]));
       case '/v1/audio/speech': return send({ data: [1, 0].map((i) => ({ ...file('clip' + (i + 1), 'audio/wav'), index: i })) });
+      case '/v1/cua/act':
+        if (body.task === 'Error') return send({ status: 'error', failure_kind: 'timeout' });
+        return send({
+          model: body.model, status: 'ok', route: { accepted: 'fast', reason: 'fast_default' }, timing_ms: { server_total: 123.4 },
+          plan: body.step ? { actions: [], terminal: 'finished', terminal_message: 'All done' } : {
+            coordinate_protocol: 'normalized_0_1', actions: [
+              { kind: 'click', point: [0.25, 0.5] }, { kind: 'type', text: '<a href="/bad">Example</a>' },
+            ],
+          },
+        });
       case '/v1/decide': return send({ model: body.model, usage: { prompt_tokens: 4 }, choice_index: 1, choice: 'B', options: ['A', 'B'], probabilities: [0.1, 0.9] });
       case '/v1/images/world': return send(file('world', body.response_format === 'viewer' ? 'text/html' : 'model/gltf-binary'));
       case '/v1/images/depth': return send({ seconds: 1, width: 1, height: 1, png: file('preview'), png16: file('preview16'), depth: file('depth', 'application/octet-stream') });
@@ -250,6 +261,50 @@ async function smoke(page, url) {
   await page.getByText('90% confidence', { exact: false }).waitFor();
   assert.equal(requests['/v1/decide'].state[0].image, 'file-1');
   assert.equal(requests['/v1/decide'].strategy, 'tournament');
+  await go('Tools', 'Computer use');
+  await select('Reuse screenshot', 'file-1');
+  await label('Task').fill('Open the menu');
+  await page.getByRole('combobox', { name: 'Domain' }).selectOption('browser');
+  await page.getByRole('combobox', { name: 'Inference mode' }).selectOption('skycua_fast');
+  await label('Max new tokens').fill('128');
+  await button('Propose actions').click();
+  const actions = label('Proposed actions');
+  await actions.waitFor();
+  const first = requests['/v1/cua/act'];
+  assert.equal(first.model, 'sky');
+  assert.equal(first.image, 'file-1');
+  assert.equal(first.domain, 'browser');
+  assert.equal(first.mode, 'skycua_fast');
+  assert.equal(first.max_new_tokens, 128);
+  assert.equal(first.history, undefined);
+  assert.match(first.episode_id, /^[a-f0-9]{32}$/);
+  assert.match(await actions.innerText(), /<a href=/);
+  assert.equal(await actions.locator('a').count(), 0);
+  assert.equal(await page.locator('figure circle').getAttribute('cx'), '25%');
+  await label('Show action markers').uncheck();
+  assert.equal(await page.locator('figure circle').count(), 0);
+  await label('Feedback (optional)').fill('It opened');
+  await button('Record completed step').click();
+  assert.equal(await button('Propose actions').isDisabled(), true);
+  await select('Reuse screenshot', 'file-image0');
+  await button('Propose actions').click();
+  await page.getByText('finished All done', { exact: true }).waitFor();
+  const second = requests['/v1/cua/act'];
+  assert.equal(second.image, 'file-image0');
+  assert.equal(second.episode_id, first.episode_id);
+  assert.notEqual(second.request_id, first.request_id);
+  assert.equal(second.step, 1);
+  assert.deepEqual(second.history_frames, ['file-1']);
+  assert.equal(second.history[0].accepted_route, 'fast');
+  assert.equal(second.history[0].feedback, 'It opened');
+  assert.equal(second.history[0].plan.actions[1].kind, 'type');
+  assert.equal(await button('Record completed step').count(), 0);
+  await button('Clear history').click();
+  await label('Task').fill('Error');
+  await button('Propose actions').click();
+  await page.getByRole('alert').filter({ hasText: 'timeout' }).waitFor();
+  assert.equal(requests['/v1/cua/act'].history, undefined);
+  assert.notEqual(requests['/v1/cua/act'].episode_id, first.episode_id);
   await go('Tools', 'Depth');
   await select('Use temporary file', 'file-1');
   await label('Include per-pixel distances').check();
@@ -351,6 +406,19 @@ async function smoke(page, url) {
   await label('Message').waitFor();
   await go('Tools', 'Text tools');
   assert.equal(await link('Files').count(), 0);
+  await go('Tools', 'Computer use');
+  await label('Screenshot').setInputFiles({ name: 'screen.png', mimeType: 'image/png', buffer: png });
+  await label('Task').fill('Open the menu');
+  await button('Propose actions').click();
+  await actions.waitFor();
+  const inline = requests['/v1/cua/act'];
+  assert.equal(inline.image, 'data:image/png;base64,' + png.toString('base64'));
+  assert.equal(inline.domain, 'desktop');
+  assert.equal(inline.mode, 'skycua_dual');
+  assert.equal(inline.max_new_tokens, undefined);
+  await page.setViewportSize({ width: 320, height: 800 });
+  assert.equal(await page.locator('.pane').evaluate((e) => e.scrollWidth - e.clientWidth), 0);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
   assert.deepEqual(errors, []);
 }
 
@@ -364,7 +432,7 @@ async function main() {
     browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH });
     const page = await browser.newPage({ locale: 'en-US' });
     await smoke(page, vite.resolvedUrls.local[0]);
-    console.log('Native bundle checks passed for uploads, signed media, chat, decisions, images, video, speech, depth, 3D panoramas and text tools.');
+    console.log('Native bundle checks passed for uploads, signed media, chat, decisions, computer use, images, video, speech, depth, 3D panoramas and text tools.');
   } finally {
     await browser?.close();
     await vite.close();

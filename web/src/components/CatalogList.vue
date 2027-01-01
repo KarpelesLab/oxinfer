@@ -18,6 +18,7 @@ const GROUPS = [
   ['all', 'All'],
   ['chat', 'Chat'],
   ['vision', 'Vision'],
+  ['computer-use', 'Computer use'],
   ['decision', 'Decisions'],
   ['image', 'Images'],
   ['stt', 'Speech to text'],
@@ -35,6 +36,7 @@ const GROUPS = [
 const KIND_LABEL = {
   chat: 'Chat',
   vision: 'Vision',
+  'computer-use': 'Computer use',
   decision: 'Decisions',
   image: 'Image',
   stt: 'Speech to text',
@@ -228,6 +230,7 @@ function variantLine(m) {
   const size = m.cached && m.checkpoint_bytes != null
     ? `${fmtWeights(m.checkpoint_bytes)} on disk`
     : `${fmtGb(m.download_gb)} download`;
+  if (m.kind === 'computer-use') return `${size} · Local SkyCUA service`;
   if (m.model === 'inclusionAI/GroovaMusic') return `${size} · Local CUDA runtime`;
   if (v.runs_on === 'catalog-only') return `${size} · Catalog only`;
   const parts = [size, `${fmtGb(v.memory_gb)} in memory`];
@@ -366,7 +369,8 @@ function clearFilters() {
           <td data-label="Fit"><span :class="['badge', 'fit-badge', catalogFit(current(f), budget).cls]">{{ catalogFit(current(f), budget).text }}</span></td>
           <td class="num-col" data-label="Speed">{{ speedText(current(f)) }}</td>
           <td class="act-cell">
-            <button v-if="current(f).model === 'inclusionAI/GroovaMusic'" type="button" class="quiet small" :aria-expanded="!!open[f.id]" :aria-controls="`fam-${f.id}`" @click="toggle(f)">Local CLI</button>
+            <button v-if="current(f).kind === 'computer-use'" type="button" class="quiet small" :aria-expanded="!!open[f.id]" :aria-controls="`fam-${f.id}`" @click="toggle(f)">Service setup</button>
+            <button v-else-if="current(f).model === 'inclusionAI/GroovaMusic'" type="button" class="quiet small" :aria-expanded="!!open[f.id]" :aria-controls="`fam-${f.id}`" @click="toggle(f)">Local CLI</button>
             <button v-else type="button" class="quiet small" :disabled="current(f).servable === false" :aria-label="`${setupLabel(current(f)).replace('…', '')} ${current(f).model}`" @click="setup(current(f))">{{ setupLabel(current(f)) }}</button>
           </td>
         </tr>
@@ -413,7 +417,14 @@ function clearFilters() {
                   Presets of this model:
                   <template v-for="(p, i) in presetsOf(f)" :key="p.id"><template v-if="i">, </template><button type="button" class="link" @click="emit('setup', p.id, null)">{{ p.id }}</button></template>
                 </p>
-                <div v-if="current(f).model === 'inclusionAI/GroovaMusic'" class="stack" data-testid="music-cli">
+                <div v-if="current(f).kind === 'computer-use'" class="stack">
+                  <p>Install the <a href="https://github.com/Accio-org/SkyCUA#quick-start-with-the-skycua-vllm-engine" target="_blank" rel="noreferrer">SkyCUA runtime</a> on the server. Set <code>MODEL</code> to a folder for the complete checkpoint, including the backbone and policy.</p>
+                  <code class="mono spec">hf download Accio-Lab/SkyCUA-27B --local-dir "$MODEL"</code>
+                  <code class="mono spec">skycua-serve --model "$MODEL" --backend vllm</code>
+                  <p>Once the service is ready, start oxinfer in another terminal. Open Tools → Computer use to review suggested actions on a screenshot.</p>
+                  <code class="mono spec">oxinfer web --model sky=Accio-Lab/SkyCUA-27B --skycua-port 8000</code>
+                </div>
+                <div v-else-if="current(f).model === 'inclusionAI/GroovaMusic'" class="stack" data-testid="music-cli">
                   <p>Review the <a href="https://huggingface.co/inclusionAI/GroovaMusic/blob/main/LICENSE.txt" target="_blank" rel="noreferrer">research license</a>.
                     Install the <a href="https://github.com/inclusionAI/GroovaMusic" target="_blank" rel="noreferrer">CUDA runtime</a> on your own machine and set <code>OXINFER_GROOVA_RUNTIME</code> to its folder.</p>
                   <p>Save <code>style_prompt</code> and <code>lyrics</code> as strings in <code>request.json</code>. The first run downloads the checkpoint locally.</p>
