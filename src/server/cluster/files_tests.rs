@@ -175,3 +175,78 @@ fn janus_chat_resolves_a_signed_upload_on_another_member() {
     assert_eq!(stored["prompt_token_ids"], inline["prompt_token_ids"]);
     assert_eq!(stored["choices"], inline["choices"]);
 }
+
+/// The node doing the work is reachable only through its reverse links.
+/// The user's key owns the job on both listeners and the signed exports.
+#[cfg(feature = "media")]
+#[test]
+fn remote_video_jobs_cancel_and_download_each_variant() {
+    let tmp = state_dir("files-video");
+    let model = tmp.join("model");
+    crate::minimax_h3::tiny::write_tiny_video_release(&model).unwrap();
+    let gateway = keyed_in(&tmp, "gateway", |_| {});
+    let worker = keyed_in(&tmp, "worker", |o| {
+        o.cluster.deaf = true;
+        o.set("model", &format!("h3={},device=cpu", model.display())).unwrap();
+    });
+    worker.join(&gateway);
+    let alice = make_key(&gateway, "alice", "user", None);
+    let bob = make_key(&gateway, "bob", "user", None);
+    wait_for("the video model is known at the gateway and both keys work on the worker", || {
+        gateway.api.peers.has_downloaded("h3") && role_on(&worker, &alice) == Some("user") && role_on(&worker, &bob) == Some("user")
+    });
+    let spec = json!({"model":"h3","prompt":"a red fox","size":"64x64","frames":22,"steps":4,"seed":3}).to_string();
+    let submit = |url: &str| {
+        let bytes = call(&gateway, "POST", url, Some(&alice), spec.as_bytes(), 200);
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        let id = v["id"].as_str().unwrap();
+        assert!(id.starts_with(&format!("video_{}_", worker.id())));
+        format!("/v1/videos/{id}")
+    };
+    let events = |path: &str| {
+        let body = call(&gateway, "GET", &format!("{path}/events"), Some(&alice), &[], 200);
+        let last = std::str::from_utf8(&body)
+            .unwrap()
+            .lines()
+            .rev()
+            .find_map(|l| l.strip_prefix("data: "))
+            .unwrap();
+        serde_json::from_str::<Value>(last).unwrap()
+    };
+    // Hold the model until the cancellation has reached the actual job.
+    let lease = worker.api.models.acquire("h3", crate::server::registry::Kind::Video).unwrap();
+    let first = submit("/v1/videos/generations");
+    let cancel = format!("{first}/cancel");
+    call(&gateway, "GET", &format!("{first}/content"), Some(&alice), &[], 409);
+    call(&gateway, "POST", &cancel, Some(&bob), &[], 404);
+    call(&gateway, "POST", &cancel, Some(&alice), &[], 200);
+    drop(lease);
+    assert_eq!(events(&first)["status"], "cancelled");
+
+    let path = submit("/v1/videos");
+    assert_eq!(events(&path)["status"], "completed");
+    for n in [&gateway, &worker] {
+        call(n, "GET", &path, Some(&bob), &[], 404);
+        call(n, "DELETE", &path, Some(&bob), &[], 404);
+        call(n, "GET", &format!("{path}/events"), Some(&bob), &[], 404);
+        let list: Value = serde_json::from_slice(&call(n, "GET", "/v1/videos", Some(&bob), &[], 200)).unwrap();
+        assert_eq!(list["data"], json!([]));
+    }
+    for (variant, mime) in [("video", "video/mp4"), ("audio", "audio/wav"), ("thumbnail", "image/png")] {
+        let content = format!("{path}/content?variant={variant}");
+        let bytes = call(&gateway, "GET", &content, Some(&alice), &[], 200);
+        assert!(!bytes.is_empty());
+        assert!(call(&worker, "GET", &content, Some(&alice), &[], 200) == bytes);
+        let export = format!("{content}&file_mode=reference");
+        call(&gateway, "GET", &export, Some(&bob), &[], 404);
+        let file: Value = serde_json::from_slice(&call(&gateway, "GET", &export, Some(&alice), &[], 200)).unwrap();
+        assert_eq!(file["content_type"], mime);
+        assert!(call(&worker, "GET", file["download_url"].as_str().unwrap(), None, &[], 200) == bytes);
+        let id = file["file_id"].as_str().unwrap();
+        call(&worker, "GET", &format!("/v1/files/{id}"), Some(&bob), &[], 404);
+        assert!(call(&worker, "GET", &format!("/v1/files/{id}/content"), Some(&alice), &[], 200) == bytes);
+    }
+    call(&gateway, "GET", &format!("{path}/content?variant=bogus"), Some(&alice), &[], 400);
+    call(&gateway, "DELETE", &path, Some(&alice), &[], 200);
+    call(&worker, "GET", &path, Some(&alice), &[], 404);
+}

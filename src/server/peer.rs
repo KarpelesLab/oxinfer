@@ -1276,10 +1276,36 @@ pub(super) fn call_member(
     body: &[u8],
     cap: usize,
 ) -> std::io::Result<ApiResponse> {
-    link.tcp().set_read_timeout(Some(Duration::from_secs(120)))?;
-    let mut reply = request(Wire::Tls(Box::new(link)), method, target, headers, body, None)?;
+    let mut reply = member_request(link, method, target, headers, body)?;
     let bytes = reply.read_all(cap)?;
     Ok(ApiResponse::new(reply.status, reply.content_type, bytes))
+}
+
+fn member_request(link: Link, method: &str, target: &str, headers: &[(&str, &str)], body: &[u8]) -> std::io::Result<Reply> {
+    link.tcp().set_read_timeout(Some(Duration::from_secs(120)))?;
+    request(Wire::Tls(Box::new(link)), method, target, headers, body, None)
+}
+
+/// Relay a job's event stream without buffering its lifetime of progress
+/// events. Errors still reach the client as ordinary HTTP responses.
+pub(super) fn member_events(link: Link, target: &str, headers: &[(&str, &str)]) -> std::io::Result<Output> {
+    let mut reply = member_request(link, "GET", target, headers, &[])?;
+    if reply.status != 200 || !reply.content_type.starts_with("text/event-stream") {
+        let bytes = reply.read_all(1 << 20)?;
+        return Ok(Output::Full(ApiResponse::new(reply.status, reply.content_type, bytes)));
+    }
+    Ok(Output::Stream {
+        content_type: reply.content_type.clone(),
+        producer: Box::new(move |sink| {
+            let mut buf = Vec::new();
+            while let Ok(true) = reply.read(&mut buf) {
+                if !sink(&buf) {
+                    break;
+                }
+                buf.clear();
+            }
+        }),
+    })
 }
 
 /// One request to a server's HTTP listener, with its API key when it has one.

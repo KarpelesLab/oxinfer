@@ -31,6 +31,7 @@ pub(crate) mod place;
 mod pool;
 #[cfg(test)]
 mod tests;
+pub(super) mod videos;
 
 pub use ident::Secret;
 
@@ -2390,6 +2391,8 @@ impl Cluster {
                 // Only this parser knows the authenticated member. Public
                 // HTTP headers can never designate another file owner.
                 files::receive(&api, req, owner.as_deref()).unwrap_or_else(|e| Output::Full(e.response()))
+            } else if req.path.starts_with(videos::INTERNAL) {
+                videos::receive(&api, req, owner.as_deref()).unwrap_or_else(|e| Output::Full(e.response()))
             } else if req.path.starts_with("/v1/") {
                 api.handle(&req)
             } else {

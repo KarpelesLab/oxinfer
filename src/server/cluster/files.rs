@@ -21,7 +21,7 @@ fn invalid() -> ApiError {
 }
 
 fn unavailable() -> ApiError {
-    ApiError::new(502, "file member unavailable").code("peer_unavailable")
+    ApiError::new(502, "cluster member unavailable").code("peer_unavailable")
 }
 
 /// Return the node id and the suffix to send. Validate the entire request
@@ -58,7 +58,7 @@ fn address(req: &ApiRequest) -> ApiResult<(&str, &str)> {
 /// Two clients behind NAT may only reach one another through a third
 /// member. Use a member advertising an actual link to the destination.
 /// Select it before sending the body and never replay a PUT or DELETE.
-fn connect(api: &Api, to: &str, req: &ApiRequest) -> ApiResult<Link> {
+pub(super) fn connect(api: &Api, to: &str, req: &ApiRequest) -> ApiResult<Link> {
     let dial = |id: &str| api.cluster.dial(id, "http", &Value::Null);
     match dial(to) {
         Ok(link) => return Ok(link),

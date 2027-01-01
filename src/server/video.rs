@@ -30,7 +30,7 @@ use super::registry::{Kind, Loaded, Stage, VideoModel};
 
 #[cfg(feature = "media")]
 pub(super) mod avatar;
-use super::{Api, ApiError, ApiRequest, ApiResponse, ApiResult, Output, now};
+use super::{Api, ApiError, ApiRequest, ApiResponse, ApiResult, Output, cluster, keys, now};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -78,6 +78,7 @@ struct State {
 /// One video job.
 pub(crate) struct Job {
     pub id: String,
+    owner: [u8; 32],
     model: String,
     prompt: String,
     created_at: u64,
@@ -481,6 +482,13 @@ fn media_part(api: &Api, p: &super::media::Part, ext: &str, temp: &mut TempFiles
 
 /// `POST /v1/videos`: checks the request, starts the job and answers with it.
 pub(super) fn create(api: &Arc<Api>, req: &ApiRequest) -> ApiResult<Output> {
+    if let Some(to) = cluster::videos::worker(api, req) {
+        return cluster::videos::relay(api, req, &to, "");
+    }
+    create_local(api, req, keys::hash_of(req.bearer()))
+}
+
+pub(super) fn create_local(api: &Arc<Api>, req: &ApiRequest, owner: [u8; 32]) -> ApiResult<Output> {
     let r = Request::parse(api, req)?;
     api.models.check(&r.model, Kind::Video)?;
     let joi = api.joi(&r.model);
@@ -525,7 +533,8 @@ pub(super) fn create(api: &Arc<Api>, req: &ApiRequest) -> ApiResult<Output> {
     #[cfg(not(feature = "media"))]
     let avatar_frames = None::<usize>;
     let job = Arc::new(Job {
-        id: api.new_id("video_"),
+        id: cluster::videos::new_id(api),
+        owner,
         model: r.model.clone(),
         prompt: r.prompt.clone(),
         created_at: now(),
@@ -887,7 +896,8 @@ fn finish(j: &Job, video: crate::minimax_h3::video::Video, format: crate::minima
 /// `GET /v1/videos`: newest first (`limit`, `after`, `order=asc|desc`).
 pub(super) fn list(api: &Api, req: &ApiRequest) -> ApiResult<Output> {
     api.videos.prune();
-    let mut jobs: Vec<Arc<Job>> = lock(&api.videos.jobs).clone();
+    let owner = keys::hash_of(req.bearer());
+    let mut jobs: Vec<Arc<Job>> = lock(&api.videos.jobs).iter().filter(|j| j.owner == owner).cloned().collect();
     if req.query_param("order").as_deref() != Some("asc") {
         jobs.reverse();
     }
@@ -915,15 +925,31 @@ pub(super) fn list(api: &Api, req: &ApiRequest) -> ApiResult<Output> {
 
 /// `/v1/videos/{id}...`.
 pub(super) fn route(api: &Arc<Api>, req: &ApiRequest, rest: &str) -> ApiResult<Output> {
+    if let Some(to) = cluster::videos::origin(rest)
+        && cluster::files::node(api).is_some_and(|here| to != here)
+    {
+        return cluster::videos::relay(api, req, to, rest);
+    }
+    local(api, req, rest, keys::hash_of(req.bearer()))
+}
+
+pub(super) fn local(api: &Arc<Api>, req: &ApiRequest, rest: &str, owner: [u8; 32]) -> ApiResult<Output> {
+    let find = |id: &str| {
+        let job = api.videos.find(id)?;
+        if job.owner != owner {
+            return Err(ApiError::new(404, format!("no video {id:?}")).code("video_not_found"));
+        }
+        Ok(job)
+    };
     let get = req.method.eq_ignore_ascii_case("GET") || req.method.eq_ignore_ascii_case("HEAD");
     let post = req.method.eq_ignore_ascii_case("POST");
     let delete = req.method.eq_ignore_ascii_case("DELETE");
     let segs: Vec<&str> = rest.split('/').collect();
     let wrong = || ApiError::new(405, format!("{} is not allowed on {}", req.method, req.path));
     match segs.as_slice() {
-        [id] if get => Ok(Output::Full(ApiResponse::json(200, &api.videos.find(id)?.to_json()))),
+        [id] if get => Ok(Output::Full(ApiResponse::json(200, &find(id)?.to_json()))),
         [id] if delete => {
-            let j = api.videos.find(id)?;
+            let j = find(id)?;
             j.cancel.store(true, Ordering::Relaxed);
             lock(&api.videos.jobs).retain(|x| x.id != j.id);
             Ok(Output::Full(ApiResponse::json(
@@ -932,7 +958,7 @@ pub(super) fn route(api: &Arc<Api>, req: &ApiRequest, rest: &str) -> ApiResult<O
             )))
         }
         [id, "cancel"] if post => {
-            let j = api.videos.find(id)?;
+            let j = find(id)?;
             if j.running() {
                 j.cancel.store(true, Ordering::Relaxed);
                 // A job still waiting for the model stops at its next report; say so now.
@@ -945,7 +971,7 @@ pub(super) fn route(api: &Arc<Api>, req: &ApiRequest, rest: &str) -> ApiResult<O
             Ok(Output::Full(ApiResponse::json(200, &j.to_json())))
         }
         [id, "events"] if get => {
-            let j = api.videos.find(id)?;
+            let j = find(id)?;
             Ok(Output::Stream {
                 content_type: "text/event-stream".into(),
                 producer: Box::new(move |sink| {
@@ -970,7 +996,7 @@ pub(super) fn route(api: &Arc<Api>, req: &ApiRequest, rest: &str) -> ApiResult<O
             })
         }
         [id, "content"] if get => {
-            let j = api.videos.find(id)?;
+            let j = find(id)?;
             let variant = req.query_param("variant").unwrap_or_else(|| "video".into());
             let s = lock(&j.st);
             if s.status != "completed" {
