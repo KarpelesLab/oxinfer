@@ -115,3 +115,28 @@ to `history`, using the returned route and full plan. For a native turn also
 include `native_response` from `plan.raw_text`. Send a fresh `image` and keep
 the most recent nine previous screenshots in `history_frames`. The caller
 maintains this history.
+
+## DGX Spark check
+
+The Transformers backend ran the [verified 27B bundle](https://huggingface.co/Accio-Lab/SkyCUA-27B/tree/776b59b67a309a631ce18260904ab1b257b3dd58)
+on a DGX Spark with 128 GB unified memory, Linux aarch64, Python 3.12,
+PyTorch 2.15.0+cu132, Transformers 5.27.1 and
+[SkyCUA revision 41490cd3](https://github.com/Accio-org/SkyCUA/tree/41490cd327296e3fdfae4b166487cea679f2cfa6).
+Use `skycua-serve --model "$MODEL" --backend transformers` on this setup.
+Initial startup took about six minutes. Wait for `/readyz` to return HTTP 200.
+
+On a synthetic 960 × 640 dialog, the CLI, HTTP API, MCP and web UI all
+proposed a click at (690, 438) on a button centered at (692, 438). A second
+MCP request used a JPEG and the previous PNG file ID to locate a different
+button. Neither action was executed.
+
+| Mode | Accepted route | Service time on the first dialog |
+| --- | --- | ---: |
+| `skycua_fast` | fast | 2.20 s |
+| `skycua_dual` | fast | 3.11 s |
+| `native_no_think` | native | 13.39 s |
+| `native_think` | native | 33.78 s |
+
+These are individual `timing_ms.server_total` observations after startup.
+They exclude transfer to the inference host. The service used PyTorch's
+reference implementations for causal convolution and Gated DeltaNet.
