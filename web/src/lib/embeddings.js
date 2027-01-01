@@ -22,6 +22,11 @@ export const validCount = (n) => n === '' || (Number.isSafeInteger(n) && n > 0);
 export async function embedAudio(api, model, files, pooling, signal) {
   const input = [];
   for (const f of files) {
+    const file_id = await api.files?.input(f, signal);
+    if (file_id) {
+      input.push({ type: 'input_audio', file_id });
+      continue;
+    }
     const bytes = await f.arrayBuffer();
     signal.throwIfAborted();
     const format = f.name.match(/\.([a-z0-9]+)$/i)?.[1].toLowerCase();

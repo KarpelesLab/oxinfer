@@ -1,9 +1,11 @@
 <script setup>
+import FileSource from './FileSource.vue';
+import { mediaUrl, releaseUrl } from '../lib/files.js';
 // The conversation: transcript, composer, reply settings and the last reply's speed. It drives a
 // chat session (lib/chat.js): the wasm engine of this tab or a model of the native backend. The
 // model section of the side column comes from the parent (slot "model"), and more sections can
 // follow (slot "after").
-import { computed, nextTick, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import Reply from './Reply.vue';
 import { runTool } from '../lib/tools.js';
 
@@ -53,6 +55,7 @@ watch(generating, (g) => emit('busy', g));
 watch(
   () => props.session,
   () => {
+    releaseMessages();
     messages.value = [];
     detail.value = false;
     stats.value = null;
@@ -150,6 +153,7 @@ function stop() {
 function newConversation() {
   if (!props.session || generating.value) return;
   props.session.reset();
+  releaseMessages();
   messages.value = [];
   stats.value = null;
   error.value = '';
@@ -171,6 +175,25 @@ function readUrl(file) {
   });
 }
 
+function releaseMessages() {
+  for (const m of messages.value) m.media?.forEach((a) => releaseUrl(a.url));
+}
+
+function removeAttachment(index) {
+  const [a] = attachments.value.splice(index, 1);
+  releaseUrl(a.url);
+}
+
+onBeforeUnmount(() => {
+  releaseMessages();
+  attachments.value.forEach((a) => releaseUrl(a.url));
+  if (generating.value) stop();
+});
+
+function reuse(file) {
+  attachments.value.push({ file, kind: file.type.split('/')[0], name: file.name, url: mediaUrl(file) });
+}
+
 async function attach(e) {
   for (const f of e.target.files || []) {
     const kind = f.type.startsWith('image/') ? 'image' : f.type.startsWith('audio/') ? 'audio' : f.type.startsWith('video/') ? 'video' : null;
@@ -178,7 +201,8 @@ async function attach(e) {
       error.value = `${f.name}: attach images, audio or video.`;
       continue;
     }
-    attachments.value.push({ url: await readUrl(f), kind, name: f.name });
+    if (props.session?.api?.files?.wants(f)) reuse(f);
+    else attachments.value.push({ url: await readUrl(f), kind, name: f.name });
   }
   e.target.value = '';
 }
@@ -270,7 +294,7 @@ defineExpose({ newConversation, send, draft, messages, useTools });
         <div v-if="attachments.length" class="attached" aria-label="Attachments">
           <span v-for="(a, i) in attachments" :key="i" class="chip">
             {{ a.kind }}: {{ a.name }}
-            <button type="button" class="link" :aria-label="`Remove ${a.name}`" @click="attachments.splice(i, 1)">×</button>
+            <button type="button" class="link" :aria-label="`Remove ${a.name}`" @click="removeAttachment(i)">×</button>
           </span>
           <label v-if="canCrop && attachments.some((a) => a.kind === 'image')" title="Include detail crops for large MiniCPM-o images or elongated Gemma 3 images. This uses more tokens.">
             <input v-model="detail" type="checkbox" /> Include detail crops
@@ -291,6 +315,7 @@ defineExpose({ newConversation, send, draft, messages, useTools });
           <template v-if="native && session?.supports?.images">
             <input ref="fileInput" class="sr-only" type="file" accept="image/*,audio/*,video/*" multiple tabindex="-1" aria-hidden="true" @change="attach" />
             <button type="button" class="quiet" :disabled="!session" title="Images for vision models, audio or video for the models that take them" @click="fileInput.click()">Attach…</button>
+            <FileSource accept="image,audio,video" label="Attach temporary file" @pick="reuse" />
           </template>
         </div>
       </form>

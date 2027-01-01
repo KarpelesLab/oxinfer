@@ -1,4 +1,6 @@
 <script setup>
+import FileSource from './FileSource.vue';
+import { appendMedia, mediaUrl, releaseUrl } from '../lib/files.js';
 // Transcription, translation and GigaAM emotion classification share the audio upload.
 import { computed, onUnmounted, ref, shallowRef, watch } from 'vue';
 import { modelsOf, store } from '../lib/native.js';
@@ -50,8 +52,8 @@ function pickFile(e) {
 }
 
 function setAudio(blob, name) {
-  if (audio.value) URL.revokeObjectURL(audio.value.url);
-  audio.value = { blob, name, url: URL.createObjectURL(blob) };
+  if (audio.value) releaseUrl(audio.value.url);
+  audio.value = { blob, name, url: mediaUrl(blob) };
 }
 
 async function record() {
@@ -87,7 +89,7 @@ async function run() {
   try {
     const f = new FormData();
     f.append('model', model.value);
-    f.append('file', audio.value.blob, audio.value.name);
+    appendMedia(f, 'file', audio.value.blob, audio.value.name);
     f.append('response_format', output);
     if (!classify.value) {
       if (language.value.trim() && task.value === 'transcribe') f.append('language', language.value.trim());
@@ -140,7 +142,7 @@ function download() {
 
 onUnmounted(() => {
   clear();
-  if (audio.value) URL.revokeObjectURL(audio.value.url);
+  if (audio.value) releaseUrl(audio.value.url);
   clearInterval(recTimer);
   recording.value?.cancel();
 });
@@ -188,6 +190,7 @@ onUnmounted(() => {
         <h2>Audio</h2>
         <div class="row-actions wrap">
           <label class="quiet as-button">Choose a file…<input class="sr-only" type="file" accept="audio/*,video/*" @change="pickFile" /></label>
+          <FileSource accept="audio,video" @pick="setAudio($event, $event.name)" />
           <button v-if="!recording" type="button" class="quiet" @click="record">Record</button>
           <button v-else type="button" class="primary rec" @click="stopRecording">Stop recording ({{ recSecs.toFixed(0) }} s)</button>
         </div>

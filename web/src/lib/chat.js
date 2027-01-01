@@ -104,7 +104,10 @@ export class HttpChat {
     if (!media?.length) return { role: 'user', content: text };
     const parts = [];
     for (const m of media) {
-      if (m.kind === 'image') parts.push({ type: 'image_url', image_url: { url: m.url } });
+      if (m.fileId) {
+        const type = { image: 'image_url', video: 'video_url', audio: 'input_audio' }[m.kind];
+        parts.push({ type, file_id: m.fileId });
+      } else if (m.kind === 'image') parts.push({ type: 'image_url', image_url: { url: m.url } });
       else if (m.kind === 'video') parts.push({ type: 'video_url', video_url: { url: m.url } });
       else if (m.kind === 'audio') {
         const [head, data] = m.url.split(',');
@@ -118,7 +121,7 @@ export class HttpChat {
 
   async send(text, s, hooks) {
     this.stopped = false;
-    const turn = [this.userMessage(text, s.images, s.detail)];
+    const turn = [];
     const tools = s.tools ? TOOL_SPECS.map((t) => ({ type: 'function', function: t })) : undefined;
     let promptTokens = 0;
     let tokens = 0;
@@ -132,6 +135,17 @@ export class HttpChat {
     const reply = () => ({ role: 'assistant', content, ...(reasoning ? { reasoning_content: reasoning } : {}) });
     const t0 = performance.now();
     try {
+      this.ctl = new AbortController();
+      const media = [];
+      for (const a of s.images || []) {
+        if (!a.file) media.push(a);
+        else {
+          if (!a.file.file_id) hooks.onStage?.(`Uploading ${a.name}…`);
+          const f = a.file.file_id ? a.file : await this.api.files.upload(a.file, this.ctl.signal);
+          media.push({ kind: a.kind, fileId: f.file_id });
+        }
+      }
+      turn.push(this.userMessage(text, media, s.detail));
       for (let round = 0; !this.stopped; round++) {
         const messages = [...(s.system ? [{ role: 'system', content: s.system }] : []), ...this.messages, ...turn];
         content = '';

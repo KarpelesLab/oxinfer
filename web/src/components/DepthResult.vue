@@ -1,22 +1,41 @@
 <script setup>
+import { mediaUrl, releaseUrl } from '../lib/files.js';
 import { computed, onBeforeUnmount, ref } from 'vue';
-import { depthAt } from '../lib/vision.js';
+import { depthAt, fetchDepth } from '../lib/vision.js';
 import { fmtBytes, saveBlob } from '../lib/native.js';
 
 const props = defineProps({ data: { type: Object, required: true }, format: { type: String, required: true } });
-const blob = props.data instanceof Blob ? URL.createObjectURL(props.data) : '';
-onBeforeUnmount(() => { if (blob) URL.revokeObjectURL(blob); });
+const controller = new AbortController();
+const measurable = !!(props.data.depth || props.data.depthFile);
+const loading = ref(false);
+const error = ref('');
+let depth = props.data.depth;
+const blob = props.data instanceof Blob || props.data.file_id ? mediaUrl(props.data) : '';
+onBeforeUnmount(() => { controller.abort(); if (blob) releaseUrl(blob); });
 const frame = ref(1);
 const stats = computed(() => props.data.per_frame?.[frame.value - 1] || props.data);
 const pixel = ref(null);
 
-function point(event) {
+async function point(event) {
+  if (!measurable || loading.value) return;
   const { width, height } = props.data;
   const box = event.currentTarget.getBoundingClientRect();
   const x = Math.floor((event.clientX - box.left) * width / box.width);
   const y = Math.floor((event.clientY - box.top) * height / box.height);
   if (x < 0 || x >= width || y < 0 || y >= height) return;
-  const meters = depthAt(props.data, x, y);
+  if (!depth) {
+    error.value = '';
+    loading.value = true;
+    try {
+      depth = await fetchDepth(props.data, controller.signal);
+    } catch (e) {
+      if (!controller.signal.aborted) error.value = e.message;
+      return;
+    } finally {
+      loading.value = false;
+    }
+  }
+  const meters = depthAt({ depth, width }, x, y);
   pixel.value = { x, y, distance: Number.isFinite(meters) ? meters.toFixed(3) + ' m' : 'infinite' };
 }
 
@@ -41,15 +60,18 @@ function saveDepth() {
       <template v-if="data.frames"> · {{ data.frames }} frames at {{ data.fps.toFixed(2) }} fps</template>
     </p>
     <template v-if="format === 'image'">
-      <img :src="'data:image/png;base64,' + data.png" alt="Depth preview" :class="{ measurable: data.depth }" @click="data.depth && point($event)" />
-      <p v-if="data.depth" role="status" class="hint">
-        <template v-if="pixel">Pixel ({{ pixel.x }}, {{ pixel.y }}) · {{ pixel.distance }}</template>
+      <img :src="data.png" alt="Depth preview" :class="{ measurable }" @click="point" />
+      <p v-if="error" class="error" role="alert">{{ error }}</p>
+      <p v-if="measurable" role="status" class="hint">
+        <template v-if="loading">Reading the depth map…</template>
+        <template v-else-if="pixel">Pixel ({{ pixel.x }}, {{ pixel.y }}) · {{ pixel.distance }}</template>
         <template v-else>Click the preview to measure a distance.</template>
       </p>
       <div class="row">
-        <a :href="'data:image/png;base64,' + data.png" download="depth.png" class="link">Save preview</a>
-        <a :href="'data:image/png;base64,' + data.png16" download="inverse-depth.png" class="link">Save 16-bit PNG</a>
-        <button v-if="data.depth" type="button" class="link" @click="saveDepth">Save float32 depth</button>
+        <a :href="data.png" download="depth.png" class="link">Save preview</a>
+        <a :href="data.png16" download="inverse-depth.png" class="link">Save 16-bit PNG</a>
+        <a v-if="data.depthFile" :href="data.depthFile.download_url" download="depth.f32" class="link">Save float32 depth</a>
+        <button v-else-if="data.depth" type="button" class="link" @click="saveDepth">Save float32 depth</button>
       </div>
       <p v-if="data.png16_meters_numerator != null" class="hint">For the 16-bit PNG, divide {{ data.png16_meters_numerator }} by each pixel value to get meters. Zero means infinitely far.</p>
     </template>

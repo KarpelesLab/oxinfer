@@ -4,6 +4,9 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { store, fmtBytes, fmtSecs, modelsOf } from '../lib/native.js';
 import { readSse } from '../lib/api.js';
+import { appendMedia, mediaUrl, releaseUrl } from '../lib/files.js';
+import MediaInput from './MediaInput.vue';
+import VideoOptions from './VideoOptions.vue';
 import ModelPicker from './ModelPicker.vue';
 
 const emit = defineEmits(['manage']);
@@ -21,6 +24,8 @@ const frames = ref(93);
 const segments = ref(1);
 const last = ref(null);
 const refs = ref([]);
+const videoOptions = ref(null);
+let submission;
 const working = ref(false);
 const error = ref('');
 const jobs = ref([]);
@@ -114,8 +119,8 @@ function form() {
   const f = new FormData();
   f.append('model', model.value);
   if (prompt.value.trim()) f.append('prompt', prompt.value.trim());
-  if (first.value) f.append('first_frame', first.value, first.value.name);
-  if (pipeline.value !== 'h3' && audio.value) f.append('audio_input', audio.value, audio.value.name);
+  if (first.value) appendMedia(f, 'first_frame', first.value);
+  if (pipeline.value !== 'h3' && audio.value) appendMedia(f, 'audio_input', audio.value);
   if (!longcat.value && !(joi.value && audio.value) && seconds.value) f.append('seconds', seconds.value);
   if (joi.value) return f;
   if (!(longcat.value && first.value) && size.value.trim()) f.append('size', size.value.trim());
@@ -126,8 +131,9 @@ function form() {
     f.append('segments', segments.value);
   } else {
     if (steps.value) f.append('steps', steps.value);
-    if (last.value) f.append('last_frame', last.value, last.value.name);
-    if (pipeline.value === 'h3') for (const r of refs.value) f.append('references[]', r, r.name);
+    if (last.value) appendMedia(f, 'last_frame', last.value);
+    if (pipeline.value === 'h3') for (const r of refs.value) appendMedia(f, 'references[]', r);
+    videoOptions.value?.apply(f);
   }
   return f;
 }
@@ -136,15 +142,17 @@ async function generate() {
   if (!ready.value) return;
   error.value = '';
   working.value = true;
+  submission = new AbortController();
   try {
-    const r = await (await store.api.raw('v1/videos', { method: 'POST', body: form() })).json();
+    const r = await (await store.api.raw('v1/videos', { method: 'POST', body: form(), signal: submission.signal })).json();
     jobs.value.unshift(r);
     selected.value = r.id;
     follow(r.id);
   } catch (e) {
-    error.value = e.message;
+    if (e.name !== 'AbortError') error.value = e.message;
   }
   working.value = false;
+  submission = null;
 }
 
 async function cancel(j) {
@@ -175,8 +183,9 @@ const EXT = { 'video/mp4': 'mp4', 'video/webm': 'webm', 'video/x-msvideo': 'avi'
 let playback;
 
 async function content(id, variant, signal) {
-  const r = await store.api.raw(`v1/videos/${encodeURIComponent(id)}/content?variant=${variant}`, { signal });
-  return r.blob();
+  const mode = store.api.files.reference(true) ? '&file_mode=reference' : '';
+  const r = await store.api.raw(`v1/videos/${encodeURIComponent(id)}/content?variant=${variant}${mode}`, { signal });
+  return store.api.files.media(r);
 }
 
 async function openPlayer(j) {
@@ -188,7 +197,7 @@ async function openPlayer(j) {
     const blob = await content(j.id, audioOnly ? 'audio' : 'video', signal);
     if (signal.aborted) return;
     const ext = audioOnly ? 'wav' : (EXT[blob.type] || 'mp4');
-    player.value = { id: j.id, url: URL.createObjectURL(blob), ext, audioOnly, bytes: blob.size, busy: false };
+    player.value = { id: j.id, url: mediaUrl(blob), ext, audioOnly, bytes: blob.size, busy: false };
   } catch (e) {
     if (!signal.aborted) error.value = `The video could not be opened (${e.message}).`;
   } finally {
@@ -205,7 +214,7 @@ async function downloadAudio() {
     if (!p.wavUrl) {
       const wav = await content(p.id, 'audio', signal);
       if (signal.aborted) return;
-      p.wavUrl = URL.createObjectURL(wav);
+      p.wavUrl = mediaUrl(wav);
     }
     const a = document.createElement('a');
     a.href = p.wavUrl;
@@ -222,8 +231,8 @@ function closePlayer() {
   playback?.abort();
   loadingPlayer.value = false;
   if (player.value) {
-    URL.revokeObjectURL(player.value.url);
-    if (player.value.wavUrl) URL.revokeObjectURL(player.value.wavUrl);
+    releaseUrl(player.value.url);
+    if (player.value.wavUrl) releaseUrl(player.value.wavUrl);
     player.value = null;
   }
 }
@@ -238,6 +247,7 @@ onMounted(() => {
   timer = setInterval(refreshJobs, 5000);
 });
 onUnmounted(() => {
+  submission?.abort();
   clearInterval(timer);
   for (const c of watching.values()) c.abort();
   closePlayer();
@@ -251,12 +261,8 @@ onUnmounted(() => {
       <section :key="model + ':' + pipeline" aria-labelledby="video-set-h">
         <h2 id="video-set-h">{{ avatar ? 'Talking avatar' : 'Settings' }}</h2>
         <template v-if="avatar">
-          <label class="block">Portrait {{ joi ? '(required)' : '(optional)' }}
-            <input type="file" accept="image/*" data-testid="portrait" @change="first = $event.target.files[0] || null" />
-          </label>
-          <label class="block">Speech {{ longcat ? '(required)' : '(optional)' }}
-            <input type="file" accept="audio/*" data-testid="speech" @change="audio = $event.target.files[0] || null" />
-          </label>
+          <MediaInput v-model="first" accept="image" testid="portrait" :label="joi ? 'Portrait (required)' : 'Portrait (optional)'" />
+          <MediaInput v-model="audio" accept="audio" testid="speech" :label="longcat ? 'Speech (required)' : 'Speech (optional)'" />
         </template>
         <template v-if="longcat">
           <label class="inline">Frames per clip <input v-model="frames" class="num" type="number" min="5" max="93" step="4" /></label>
@@ -278,13 +284,13 @@ onUnmounted(() => {
         <label v-if="!joi" class="inline">Seed <input v-model="seed" class="num" type="number" min="0" :placeholder="longcat ? '42' : 'random'" /></label>
         <template v-if="!avatar">
           <p v-if="pipeline === 'h3'" class="hint">MiniMax-H3 uses 24 fps, rounded up to 17 n + 5 frames, and sizes in multiples of 32. It works best at 5 to 15 seconds.</p>
-          <label class="block">First frame <input type="file" accept="image/*" @change="first = $event.target.files[0] || null" /></label>
-          <label class="block">Last frame <input type="file" accept="image/*" @change="last = $event.target.files[0] || null" /></label>
-          <label v-if="pipeline === 'ltx'" class="block">Soundtrack (optional) <input type="file" accept="audio/*" @change="audio = $event.target.files[0] || null" /></label>
-          <template v-else>
-            <label class="block">References (Ref2VA) <input type="file" accept="image/*,audio/*,video/*" multiple @change="refs = [...$event.target.files]" /></label>
+          <MediaInput v-model="first" accept="image" label="First frame" />
+          <MediaInput v-model="last" accept="image" label="Last frame" />
+          <template v-if="pipeline === 'h3'">
+            <MediaInput v-model="refs" accept="image,audio,video" label="References (Ref2VA)" multiple />
             <p class="hint">Use a model set up from the release's Ref2VA/ folder and list references in the order the prompt names them.</p>
           </template>
+          <VideoOptions :key="model + ':' + pipeline" ref="videoOptions" :pipeline="pipeline" />
         </template>
       </section>
     </aside>
@@ -297,6 +303,7 @@ onUnmounted(() => {
           <button type="button" class="primary" :disabled="!ready" data-testid="video-generate" @click="generate">{{ working ? 'Starting…' : 'Generate video' }}</button>
         </div>
         <p v-if="!model" class="hint">Select a video model or set one up in Models.</p>
+        <button v-if="working" type="button" class="link" @click="submission?.abort()">Cancel upload</button>
         <p v-if="error" class="error" role="alert">{{ error }}</p>
 
         <div v-if="job" class="job" data-testid="video-job">

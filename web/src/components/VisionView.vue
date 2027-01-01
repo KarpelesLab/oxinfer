@@ -1,4 +1,6 @@
 <script setup>
+import FileSource from './FileSource.vue';
+import { mediaUrl, releaseUrl } from '../lib/files.js';
 // Depth and OCR use the same file picker and authenticated upload. Changing
 // the input, model or settings detaches the previous request and its result.
 import { computed, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue';
@@ -46,9 +48,9 @@ function clear() {
 
 watch(video, () => { file.value = null; });
 watch(file, (f, _, cleanup) => {
-  const url = f && URL.createObjectURL(f);
+  const url = f && mediaUrl(f);
   preview.value = url || '';
-  if (url) cleanup(() => URL.revokeObjectURL(url));
+  if (url) cleanup(() => releaseUrl(url));
 });
 watch([model, file, options], clear);
 onBeforeUnmount(clear);
@@ -138,6 +140,8 @@ async function run() {
         <label class="block">{{ video ? 'Video file' : 'Image file' }}
           <input :key="video" type="file" :accept="video ? '.mp4,.m4v,.mov,.mkv,.webm,.avi' : 'image/png,image/jpeg,image/webp,image/gif,image/bmp'" @change="file = $event.target.files[0] || null" />
         </label>
+        <FileSource :accept="video ? 'video' : 'image'" @pick="file = $event" />
+        <p v-if="file?.file_id" class="hint">{{ file.name }}</p>
         <div class="row">
           <button class="primary" type="submit" form="vision-form" :disabled="!model || !file || busy || (focal !== '' && focal <= 0)">
             {{ busy ? 'Processing…' : ocr ? 'Read text' : 'Estimate depth' }}

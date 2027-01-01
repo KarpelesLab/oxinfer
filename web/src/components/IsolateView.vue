@@ -1,4 +1,6 @@
 <script setup>
+import FileSource from './FileSource.vue';
+import { mediaUrl, releaseUrl } from '../lib/files.js';
 import { computed, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue';
 import { store } from '../lib/native.js';
 import { isolate } from '../lib/audio.js';
@@ -31,9 +33,9 @@ const pane = ref(null);
 watch(file, (f, _, cleanup) => {
   input.value = '';
   if (f && !/\.f32$/i.test(f.name)) {
-    const url = URL.createObjectURL(f);
+    const url = mediaUrl(f);
     input.value = url;
-    cleanup(() => URL.revokeObjectURL(url));
+    cleanup(() => releaseUrl(url));
   }
 });
 watch(result, (r, _, cleanup) => {
@@ -41,10 +43,10 @@ watch(result, (r, _, cleanup) => {
   const clips = r ? ['voice', 'background'].map((key) => ({
     label: key === 'voice' ? 'Voice' : 'Background',
     name: base + '-' + key + '.wav',
-    url: URL.createObjectURL(r[key]),
+    url: mediaUrl(r[key]),
   })) : [];
   tracks.value = clips;
-  cleanup(() => clips.forEach((c) => URL.revokeObjectURL(c.url)));
+  cleanup(() => clips.forEach((c) => releaseUrl(c.url)));
 });
 
 function clear() {
@@ -131,6 +133,8 @@ function pauseOthers(event) {
         <label class="block">Audio file
           <input type="file" :accept="store.info?.features?.media ? 'audio/*,.f32' : 'audio/wav,.wav,.f32'" @change="file = $event.target.files[0] || null" />
         </label>
+        <FileSource accept="audio" @pick="file = $event" />
+        <p v-if="file?.file_id" class="hint">{{ file.name }}</p>
         <p class="hint">The server receives the original recording. Raw .f32 input must be mono at 48 kHz, little-endian.</p>
         <audio v-if="input" :src="input" aria-label="Original recording" controls @play="pauseOthers" />
         <div class="row">

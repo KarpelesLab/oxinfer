@@ -1,4 +1,6 @@
 <script setup>
+import FileSource from './FileSource.vue';
+import { appendMedia, mediaUrl, releaseUrl } from '../lib/files.js';
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { store } from '../lib/native.js';
 import ModelPicker from './ModelPicker.vue';
@@ -34,14 +36,14 @@ function clear() {
 watch([model, prompt, threshold, maskThreshold, limit], clear);
 onBeforeUnmount(() => {
   clear();
-  URL.revokeObjectURL(preview.value);
+  releaseUrl(preview.value);
 });
 
-function choose(event) {
+function choose(selected) {
   clear();
-  file.value = event.target.files[0] || null;
-  URL.revokeObjectURL(preview.value);
-  preview.value = file.value ? URL.createObjectURL(file.value) : '';
+  file.value = selected || null;
+  releaseUrl(preview.value);
+  preview.value = file.value ? mediaUrl(file.value) : '';
 }
 
 async function run() {
@@ -52,15 +54,17 @@ async function run() {
   const { signal } = controller;
   const body = new FormData();
   body.append('model', model.value);
-  body.append('image', file.value);
+  appendMedia(body, 'image', file.value);
   body.append('prompt', prompt.value.trim());
   body.append('threshold', threshold.value);
   body.append('mask_threshold', maskThreshold.value);
   body.append('max_masks', limit.value);
+  if (store.api.files.reference()) body.append('file_mode', 'reference');
   try {
     const r = await store.api.raw('v1/images/segment', { method: 'POST', body, signal });
     const data = await r.json();
     if (!signal.aborted) {
+      data.instances.forEach((item, i) => { item.mask = store.api.files.png(item.mask, `mask-${i + 1}.png`); });
       result.value = data;
       selected.value = data.instances.map((_, i) => i);
     }
@@ -93,7 +97,7 @@ async function render(view, data, indices) {
   ctx.globalCompositeOperation = 'lighten';
   for (const i of indices) {
     if (data !== result.value) return;
-    ctx.drawImage(await loadImage('data:image/png;base64,' + instances[i].mask), 0, 0);
+    ctx.drawImage(await loadImage(instances[i].mask), 0, 0);
   }
   if (view === 'Mask') return output;
   ctx.globalCompositeOperation = 'source-over';
@@ -158,7 +162,9 @@ async function save(view) {
     <section class="pane" aria-label="Image segmentation">
       <div class="stack">
         <h2>Segment an image</h2>
-        <label class="block">Image <input type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp" @change="choose" /></label>
+        <label class="block">Image <input type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp" @change="choose($event.target.files[0])" /></label>
+        <FileSource accept="image" @pick="choose" />
+        <p v-if="file?.file_id" class="hint">{{ file.name }}</p>
         <label class="block">Objects to find
           <input v-model="prompt" class="field" type="text" placeholder="e.g. red bicycle" @keydown.enter="run" />
         </label>
@@ -184,7 +190,7 @@ async function save(view) {
           </div>
           <label v-for="(obj, i) in result.instances" :key="i" class="match">
             <input v-model="selected" type="checkbox" :value="i" />
-            <img :src="'data:image/png;base64,' + obj.mask" alt="" />
+            <img :src="obj.mask" alt="" />
             <span>Object {{ i + 1 }} · {{ (obj.score * 100).toFixed(1) }}% confidence · {{ obj.area.toLocaleString() }} pixels</span>
           </label>
         </template>

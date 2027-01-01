@@ -1,3 +1,5 @@
+import { encodeBase64 } from './binary.js';
+
 // Native-only temporary files. Keep capabilities (signed URLs) in memory, scoped to
 // this API client. A request body contains the immutable ID, never a signed URL.
 export const LARGE_MEDIA = 1024 * 1024;
@@ -125,6 +127,18 @@ export class TemporaryFiles {
       return validId(file.file_id);
     }
     return this.wants(file) ? (await this.upload(file, signal, name)).file_id : null;
+  }
+
+  async dataUrl(file, signal, name) {
+    const id = await this.input(file, signal, name);
+    if (id) return id;
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    signal?.throwIfAborted();
+    return `data:${file.type || 'application/octet-stream'};base64,${encodeBase64(bytes)}`;
+  }
+
+  png(value, name) {
+    return typeof value === 'string' ? 'data:image/png;base64,' + value : this.remember(value, { name, type: 'image/png' }).download_url;
   }
 
   // Preserve repeated parts, including ordered image/video references.
