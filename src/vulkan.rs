@@ -41,6 +41,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 const TILE: usize = 64;
+/// Use existing CPU workers for staged transfers of at least 2 MiB.
+/// Each job copies 256 KiB (including a possible short final job).
+const COPY_CHUNK: usize = 64 * 1024;
+const COPY_MIN: usize = 8 * COPY_CHUNK;
 /// GEMM processes a 64 by 64 tile. For fewer than MIN_T tokens use GEMV
 /// (eight output rows and a single token per group), with no token padding.
 const MV_ROWS: usize = 8;
@@ -477,6 +481,37 @@ enum Place {
     Shared,
 }
 
+// One allocation from a device heap.
+struct Allocation {
+    core: Arc<Core>,
+    buf: Buf,
+}
+// GPU access is serialized under VulkanBackend::st. Host writes finish before
+// sharing an allocation. A completed submission's mapped data may be read
+// while holding the queue lock or owning the buffer or session exclusively.
+unsafe impl Send for Allocation {}
+unsafe impl Sync for Allocation {}
+impl Drop for Allocation {
+    fn drop(&mut self) {
+        self.core.destroy_buf(&mut self.buf);
+    }
+}
+
+impl Allocation {
+    fn write_prompt(&mut self, x: &[f32]) {
+        assert!(!self.buf.ptr.is_null() && std::mem::size_of_val(x) as u64 <= self.buf.size);
+        // Capture the allocation as a whole, keeping its mapping alive.
+        let mapped = |a: &Allocation| a.buf.ptr.cast::<f32>();
+        crate::pool::run(x.len().div_ceil(COPY_CHUNK), &|i| {
+            let start = i * COPY_CHUNK;
+            let count = COPY_CHUNK.min(x.len() - start);
+            // SAFETY: workers write disjoint ranges in the exclusively
+            // borrowed mapped buffer. All finish before queue submission.
+            unsafe { std::ptr::copy_nonoverlapping(x.as_ptr().add(start), mapped(self).add(start), count) };
+        });
+    }
+}
+
 /// The instance and device, shared with the weights (which free their buffers on drop).
 struct Core {
     vk: Vk,
@@ -697,6 +732,9 @@ struct Stats {
 pub struct VulkanBackend {
     core: Arc<Core>,
     st: Mutex<State>,
+    /// At most one prompt pass borrows staging buffers outside the queue.
+    /// Concurrent passes can still submit with the regular serial copies.
+    parallel_copy: Mutex<()>,
     set_layout: H,
     layout: H,
     modules: [H; SPIRV.len()],
@@ -991,6 +1029,7 @@ impl VulkanBackend {
         // Built up field by field so that a failure half-way frees what exists (Drop).
         let mut be = VulkanBackend {
             core: core.clone(),
+            parallel_copy: Mutex::new(()),
             st: Mutex::new(State {
                 cmd: std::ptr::null_mut(),
                 pools: Vec::new(),
@@ -1445,9 +1484,24 @@ impl VulkanBackend {
             && (!staged || (grow(&mut st.xd, x_bytes, Place::Device, false) && grow(&mut st.yd, y_bytes, Place::Device, false)))
     }
 
+    /// Keep the allocation live while letting another thread submit work.
+    fn detach(&self, buf: &mut Buf) -> Allocation {
+        Allocation {
+            core: self.core.clone(),
+            buf: std::mem::take(buf),
+        }
+    }
+
+    fn recycle_output(&self, mut output: Allocation) {
+        let mut st = self.st.lock().unwrap();
+        if st.yh.size < output.buf.size {
+            std::mem::swap(&mut st.yh, &mut output.buf);
+        }
+    }
+
     /// One submission: the jobs' matmuls over tokens `x` (`[t, n_in]`), results into the first
     /// `t` rows of each job's `y` from row `row` on.
-    fn pass(&self, st: &mut State, x: &[f32], n_in: usize, jobs: &mut [Job], row: usize, gemv: bool) -> bool {
+    fn pass(&self, x: &[f32], n_in: usize, jobs: &mut [Job], row: usize, gemv: bool) -> bool {
         let vk = &self.core.vk;
         let t = x.len() / n_in;
         let (rows, tokens) = if gemv { (MV_ROWS, 1) } else { (TILE, TILE) };
@@ -1463,13 +1517,38 @@ impl VulkanBackend {
         // A small product can read and write the coherent host buffers directly,
         // keeping just the weights in VRAM. Avoid two copies and two pipeline barriers.
         let staged = self.staged && (!gemv || x_bytes + y_bytes > 64 << 10);
+        let large_out = || jobs.iter().any(|j| t * j.n_out >= COPY_MIN);
+        let permit = if staged && !gemv && (x.len() >= COPY_MIN || large_out()) && crate::pool::current().is_some_and(|p| p.threads() > 1) {
+            self.parallel_copy.try_lock().ok()
+        } else {
+            None
+        };
+        let parallel_in = permit.is_some() && x.len() >= COPY_MIN;
+        let parallel_out = permit.is_some() && large_out();
+        let mut guard = self.st.lock().unwrap();
+        let t0 = Instant::now();
+        if parallel_in {
+            if !self.ensure_staging(&mut guard, x_bytes as u64, 0, false) {
+                return false;
+            }
+            // Never wait for CPU workers under the queue lock. A worker
+            // might itself be trying to submit to this device.
+            let mut input = self.detach(&mut guard.xh);
+            drop(guard);
+            input.write_prompt(x);
+            guard = self.st.lock().unwrap();
+            std::mem::swap(&mut guard.xh, &mut input.buf);
+        }
+        // Recheck every buffer and descriptor after reacquiring the queue.
+        let st = &mut *guard;
         if !self.ensure_staging(st, x_bytes as u64, y_bytes as u64, staged) || !self.ensure_sets(st, n_dispatch) {
             return false;
         }
-        let t0 = Instant::now();
-        // SAFETY: the staging buffers hold at least x_bytes / y_bytes and are mapped.
+        // SAFETY: xh holds x_bytes and is mapped. Pad only the incomplete tile.
         unsafe {
-            std::ptr::copy_nonoverlapping(x.as_ptr() as *const u8, st.xh.ptr, t * n_in * 4);
+            if !parallel_in {
+                std::ptr::copy_nonoverlapping(x.as_ptr(), st.xh.ptr.cast::<f32>(), x.len());
+            }
             std::ptr::write_bytes(st.xh.ptr.add(t * n_in * 4), 0, (t_pad - t) * n_in * 4);
         }
         let (xb, yb) = if staged {
@@ -1572,10 +1651,27 @@ impl VulkanBackend {
             return false;
         }
         let t2 = Instant::now();
+        let ptr = st.yh.ptr;
+        let output = parallel_out.then(|| self.detach(&mut st.yh));
+        if parallel_out {
+            drop(guard);
+        }
         for (j, r) in jobs.iter_mut().zip(&regions) {
             let dst = &mut j.y[row * j.n_out..(row + t) * j.n_out];
-            // SAFETY: the region lies within the mapped result buffer.
-            unsafe { std::ptr::copy_nonoverlapping(st.yh.ptr.add(r.src_offset as usize), dst.as_mut_ptr() as *mut u8, dst.len() * 4) };
+            // SAFETY: the completed submission wrote these floats at an
+            // aligned offset. The guard or detached allocation keeps them
+            // live and unchanged. Skip the padding between jobs.
+            let src = unsafe { std::slice::from_raw_parts(ptr.add(r.src_offset as usize).cast::<f32>(), dst.len()) };
+            if parallel_out && dst.len() >= COPY_MIN {
+                crate::kernels::for_chunks(dst, COPY_CHUNK, true, |i, block| {
+                    block.copy_from_slice(&src[i * COPY_CHUNK..][..block.len()]);
+                });
+            } else {
+                dst.copy_from_slice(src);
+            }
+        }
+        if let Some(output) = output {
+            self.recycle_output(output);
         }
         self.stats.calls.fetch_add(1, Ordering::Relaxed);
         if gemv {
@@ -1688,11 +1784,10 @@ impl Backend for VulkanBackend {
         if step == 0 {
             return false;
         }
-        let mut st = self.st.lock().unwrap();
         let mut row = 0;
         while row < t {
             let n = step.min(t - row);
-            if !self.pass(&mut st, &x[row * n_in..(row + n) * n_in], n_in, jobs, row, gemv) {
+            if !self.pass(&x[row * n_in..(row + n) * n_in], n_in, jobs, row, gemv) {
                 return false;
             }
             row += n;
@@ -2313,6 +2408,58 @@ mod tests {
             assert_eq!(be.core.allocs.load(Ordering::Relaxed), base + 50);
             drop(devs);
             assert_eq!(be.core.allocs.load(Ordering::Relaxed), base);
+        }
+    }
+
+    /// Both directions exceed the parallel copy threshold. The extra row
+    /// leaves a partial chunk and padding between the two output regions.
+    #[test]
+    fn concurrent_staged_prompts_keep_their_partial_tiles() {
+        for be in backends().into_iter().filter(|be| be.staged) {
+            if crate::pool::threads() == 1 {
+                crate::pool::configure(2);
+            }
+            let n = TILE;
+            let t = COPY_MIN / n + 1;
+            let diagonal = |scale: f32| {
+                let mut w = vec![0u16; n * n];
+                for i in 0..n {
+                    w[i * n + i] = (scale.to_bits() >> 16) as u16;
+                }
+                w
+            };
+            let (a, b) = (diagonal(1.), diagonal(-1.));
+            let da = be.upload(&WeightRef::Bf16(&a), n, n).unwrap();
+            let db = be.upload(&WeightRef::Bf16(&b), n, n).unwrap();
+            let run = |seed: u64| {
+                let x = input(t, n, &mut (seed + 1));
+                let (mut y, mut z) = (vec![0.; x.len()], vec![0.; x.len()]);
+                let mut jobs = [
+                    Job {
+                        w: WeightRef::Bf16(&a),
+                        dev: &da,
+                        n_out: n,
+                        y: &mut y,
+                    },
+                    Job {
+                        w: WeightRef::Bf16(&b),
+                        dev: &db,
+                        n_out: n,
+                        y: &mut z,
+                    },
+                ];
+                assert!(be.matmul(&x, t, n, &mut jobs));
+                assert!(x.iter().zip(y).zip(z).all(|((&x, y), z)| x == y && x == -z));
+            };
+            run(1);
+            let allocated = be.core.allocs.load(Ordering::Relaxed);
+            std::thread::scope(|s| {
+                for seed in 2..5 {
+                    let run = &run;
+                    s.spawn(move || run(seed));
+                }
+            });
+            assert_eq!(be.core.allocs.load(Ordering::Relaxed), allocated);
         }
     }
 

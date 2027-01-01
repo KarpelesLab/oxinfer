@@ -64,21 +64,6 @@ struct Block {
     assigned: bool,
 }
 
-// One allocation from a device heap. The arena also holds all small constants.
-struct Allocation {
-    core: Arc<Core>,
-    buf: Buf,
-}
-// GPU access is serialized under VulkanBackend::st. Host writes finish before
-// sharing an allocation. A completed submission's mapped data may be read
-// while holding the queue lock or owning the buffer or session exclusively.
-unsafe impl Send for Allocation {}
-unsafe impl Sync for Allocation {}
-impl Drop for Allocation {
-    fn drop(&mut self) {
-        self.core.destroy_buf(&mut self.buf);
-    }
-}
 impl Allocation {
     fn new(be: &VulkanBackend, floats: usize) -> Option<Self> {
         let size = floats.checked_mul(4)? as u64;
@@ -1238,10 +1223,7 @@ impl Plan<'_> {
             // mapped state directly on unified memory. For a staging
             // copy, take ownership until the host has finished reading.
             // Leave the queue unlocked before entering the worker pool.
-            let mut held = be.staged.then(|| Allocation {
-                core: be.core.clone(),
-                buf: std::mem::take(&mut st.yh),
-            });
+            let held = be.staged.then(|| be.detach(&mut st.yh));
             drop(st);
             let src = if be.staged {
                 output
@@ -1269,11 +1251,8 @@ impl Plan<'_> {
             } else {
                 read(s.states)
             }
-            if let Some(h) = &mut held {
-                let mut st = be.st.lock().unwrap();
-                if st.yh.size < h.buf.size {
-                    std::mem::swap(&mut st.yh, &mut h.buf);
-                }
+            if let Some(output) = held {
+                be.recycle_output(output);
             }
         }
         be.stats.calls.fetch_add(1, Ordering::Relaxed);
