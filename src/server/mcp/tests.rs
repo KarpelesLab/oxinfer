@@ -1291,3 +1291,99 @@ fn panorama_requires_media_decoding() {
     let req = ApiRequest::post_json("/v1/images/world", "{}").with_authorization("Bearer boot");
     assert_eq!(api.handle(&req).collect().status, 501);
 }
+
+#[test]
+fn zonos_small_shares_one_local_speech_model_across_mcp_and_http() {
+    let dir = TestDir::new("mcp-small");
+    let model = dir.join("bundle");
+    crate::zonos::small::write_test_bundle(&model).unwrap();
+    let api = server(&dir, &format!("api_key=boot;model=voice={},device=cpu", model.display()));
+    let key = api.add_key(None, crate::server::KeyRole::User).unwrap();
+    let call = |name: &str, args: Value| {
+        let r = rpc(&api, "tools/call", json!({"name":name,"arguments":args}), &key);
+        assert!(r["result"].is_object() && r["result"]["isError"] != true, "{r}");
+        r["result"].clone()
+    };
+    let tools = rpc(&api, "tools/list", json!({}), &key);
+    let properties = |name: &str| {
+        &tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap()["inputSchema"]["properties"]
+    };
+    for field in [
+        "generate",
+        "instructions",
+        "voice_reference",
+        "voice_reference_text",
+        "max_frames",
+        "reference_cfg",
+        "tag_cfg",
+        "instruction_cfg",
+    ] {
+        assert!(properties("oxinfer_speech")[field].is_object(), "{field}");
+    }
+    assert!(properties("oxinfer_translate")["target_language"].is_object());
+    assert!(properties("oxinfer_chat")["caption"].is_object());
+    let inspect = || {
+        let res = call("oxinfer_models", json!({"capabilities":["text-to-audio","translation","text"]}));
+        let models = res["structuredContent"]["models"].as_array().unwrap();
+        assert_eq!(models.len(), 1);
+        let z = &models[0];
+        assert_eq!(z["id"], "voice");
+        assert_eq!(z["voice_reference_text"], false);
+        assert_eq!(
+            z["actions"],
+            json!(["oxinfer_speech", "oxinfer_transcribe", "oxinfer_translate", "oxinfer_chat"])
+        );
+        z["loaded"].as_bool().unwrap()
+    };
+    let http = |path: &str, body: Value| {
+        api.handle(&ApiRequest::post_json(path, &body.to_string()).with_authorization(&format!("Bearer {key}")))
+            .collect()
+    };
+    assert!(!inspect());
+    let voices = call("oxinfer_voices", json!({"model":"voice"}));
+    assert_eq!(voices["structuredContent"]["family"], "zonos3_small");
+    let invalid = http(
+        "/v1/chat/completions",
+        json!({"model":"voice","modalities":["audio"],"messages":[{"role":"user","content":"hi"}]}),
+    );
+    assert_eq!(invalid.status, 400);
+    assert!(!inspect());
+    crate::gpu::on_cpu(|| {
+        let speech = call(
+            "oxinfer_speech",
+            json!({"model":"voice","input":"hello","instructions":"warm","max_frames":2,"seed":37}),
+        );
+        let block = &speech["content"][0];
+        assert_eq!(block["type"], "audio");
+        let audio = crate::tts::read_wav(&crate::b64::decode(block["data"].as_str().unwrap()).unwrap()).unwrap();
+        assert_eq!(audio.sample_rate, 44100);
+        assert!(!audio.samples.is_empty());
+        let chat = call("oxinfer_chat", json!({"model":"voice","prompt":"hi","max_tokens":2}));
+        assert_eq!(chat["structuredContent"]["usage"]["prompt_tokens"], 7);
+        let body = json!({"model":"voice","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"hi"},{"role":"user","content":"next"}],"max_tokens":2,"stream":true,"stream_options":{"include_usage":true}});
+        let stream = http("/v1/chat/completions", body);
+        assert_eq!(stream.status, 200);
+        let events = String::from_utf8(stream.body).unwrap();
+        assert!(events.contains("[DONE]") && events.contains("prompt_tokens"), "{events}");
+        let sound = http(
+            "/v1/audio/speech",
+            json!({"model":"voice","input":"footsteps","generate":true,"max_tokens":2,"stream_format":"sse"}),
+        );
+        let events = String::from_utf8(sound.body).unwrap();
+        assert!(
+            events.contains("speech.audio.delta") && events.contains("speech.audio.done"),
+            "{events}"
+        );
+        let body = json!({"model":"voice","input":["first","second"],"max_frames":2});
+        let batch = call("oxinfer_speech", body);
+        let data = batch["structuredContent"]["data"].as_array().unwrap();
+        assert_eq!(data.len(), 2);
+        assert!(data.iter().all(|row| row["sample_rate"] == 44100));
+        assert!(inspect());
+    });
+}
