@@ -533,6 +533,35 @@ impl Linear {
         self.forward_untimed(x, rows)
     }
 
+    /// CLIP projects the same normalized rows three times. Share the CPU
+    /// activation pack and let each matmul job apply its own slice of bias.
+    pub(super) fn qkv(q: &Self, k: &Self, v: &Self, x: &[f32], rows: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        let layers = [q, k, v];
+        if rows > 256
+            || crate::gpu::active().is_some()
+            || layers
+                .iter()
+                .any(|l| l.n_in != q.n_in || l.lo.is_some() || l.b.as_ref().is_some_and(|b| b.len() != l.n_out))
+        {
+            return (q.forward(x, rows), k.forward(x, rows), v.forward(x, rows));
+        }
+        let _t = timing::start(timing::LINEAR);
+        let [mut q_out, mut k_out, mut v_out] = layers.map(|l| vec![0.; rows * l.n_out]);
+        let mut jobs = [
+            (&q.w, q.n_out, q_out.as_mut_slice()),
+            (&k.w, k.n_out, k_out.as_mut_slice()),
+            (&v.w, v.n_out, v_out.as_mut_slice()),
+        ];
+        crate::model::linear_multi_post(&mut jobs, q.n_in, x, rows, &|j, _, start, values| {
+            if let Some(bias) = &layers[j].b {
+                for (o, &add) in values.iter_mut().zip(&bias[start..]) {
+                    *o += add;
+                }
+            }
+        });
+        (q_out, k_out, v_out)
+    }
+
     fn forward_untimed(&self, x: &[f32], rows: usize) -> Vec<f32> {
         let mut y = vec![0f32; rows * self.n_out];
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -2213,6 +2242,31 @@ mod tests {
         let a = attention_two_pass(&q, &k, &v, tq, tk, heads, dh, false, Some((&qb, &ones)));
         let b = attention_two_pass(&q, &k, &v, tq, tk, heads, dh, false, None);
         assert!(a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-5));
+    }
+
+    #[test]
+    fn clip_qkv_matches_separate_projections_with_bias_and_split_weights() {
+        crate::gpu::on_cpu(|| {
+            let mut rng = Rng::new(734);
+            let (cin, cout) = (128, 96);
+            let q = Linear::from_parts(&rng.normals(cin * cout), cout, cin, Some(rng.normals(cout))).unwrap();
+            let kw = rng.normals(cin * cout);
+            let k = Linear::from_parts(&kw, cout, cin, None).unwrap();
+            let v = Linear::from_parts(&rng.normals(cin * cout), cout, cin, Some(rng.normals(cout))).unwrap();
+            let x = rng.normals(77 * cin);
+            let check = |k: &Linear, t| {
+                let input = &x[..t * cin];
+                let (a, b, c) = Linear::qkv(&q, k, &v, input, t);
+                for (l, got) in [(&q, a), (k, b), (&v, c)] {
+                    for (actual, expected) in got.iter().zip(l.forward(input, t)) {
+                        assert_eq!(actual.to_bits(), expected.to_bits());
+                    }
+                }
+            };
+            check(&k, 1);
+            check(&k, 77);
+            check(&k.with_residual(&kw).unwrap(), 77);
+        });
     }
 
     /// f32 matmuls stay on the GEMM even when speculative decoding has raised the decode-kernel
