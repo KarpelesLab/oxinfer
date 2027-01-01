@@ -70,6 +70,13 @@ and weight SHA-256. For separate local folders, pass that exact Jeff checkpoint
 as `--model` and the adapter subfolder as `--decision-from`. Adapter verification
 requires the default `hf` feature and works offline.
 
+On five text and JSON requests (91–125 prompt tokens, both adapters),
+the selected options and prompt lengths matched
+[Jeff's Python engine](https://github.com/firelex/jeff/tree/59898ae9e12621bd8e0199b86c951d366f5026b7).
+The largest absolute probability differences from its CPU float32 results
+were 8.62e−8 on an x86-64 CPU and 6.01e−4 on an RTX 5080 with CUDA.
+The reference used the checkpoint's tokenizer and chat template for text.
+
 ## How decisions work
 
 The Jev models (`autotrust/JEV-9B`, `autotrust/JEV-27B`, ...) answer a typed question about a
