@@ -187,15 +187,16 @@ small) as in the matrices.
 ### Metal: whole encoder passes
 
 On Metal the encoder's 48 layers run as one device pass per chunk (`metal_cohere.rs`,
-`crate::gpu::cohere`): the subsampled positions go up once, the activations stay in device
+`crate::gpu::cohere`): the input goes up once, the activations stay in device
 buffers, and only the final states (and the two blocks the alignment heads read, with word
 timestamps) come back. The matrix products are the half GEMMs of the prefill plans (half input
 rows with a power-of-two scale, f32 sums; 64- or 32-row tiles, as the plans pick them for a few
 hundred rows), the rest f32 kernels: the residual steps fused with the next RMSNorm, the
 feed-forwards' SwiGLU, the heads' RMSNorm and RoPE, an unmasked attention for heads of 160
 (`ca_attn_*`: a threadgroup takes 4 queries, its SIMD-groups split the keys), and the convolution
-module's GLU, depthwise convolution, batch norm and SiLU in one kernel. The subsampling stays on
-the CPU (15-30 ms a chunk); exact mode (`OXINFER_METAL_MMA=0`) keeps the per-op path.
+module's GLU, depthwise convolution, batch norm and SiLU in one kernel. The December measurements
+below used host subsampling (15-30 ms a chunk). [Metal now subsamples on the device](#metal-subsampling-and-decoder-caches).
+Exact mode (`OXINFER_METAL_MMA=0`) keeps the per-op path.
 `OXINFER_COHERE_PROF=1` prints each chunk's time, `OXINFER_COHERE_SKIP=gemm,attn,conv` leaves
 those ops out (timing only).
 
@@ -232,7 +233,7 @@ chunk, and every matrix is read once for all the step's rows (the decode plans' 
 matvecs, bf16 weights, f32 sums); the per-head RMSNorm and RoPE of the queries and keys and the
 caches' stores (`cd_qk`), and both attentions per row over its own chunk's caches (`cd_attn`, f32)
 run in the same command buffer. The prompt is fed to every chunk at once, a token a step. The
-cross-attention keys and values are made on the host as before and uploaded once. A single chunk
+December build made the cross-attention keys and values on the host and uploaded them once. A single chunk
 decoded greedily takes the session too; sampling keeps the host path, and
 `OXINFER_COHERE_DEC_DEVICE=0` keeps it for everything. On the 28 clips: 28/28 verbatim and
 clean transcripts and 942/942 word times as before; the 285.6 s file gives the same transcript.
@@ -246,6 +247,40 @@ Of the decoder's 0.55 s (`OXINFER_COHERE_PROF=1`): the cross-attention keys on t
 the prompt 0.045 s, 93 steps 0.40 s (4.1 ms each with 9 rows, 3.1 ms with 4): about 13
 barrier-separated stages a layer, each mostly latency at these sizes, not the 266 MB of weights
 a step reads.
+
+### Metal subsampling and decoder caches
+
+Metal now starts the encoder from the valid mel frames. It combines the first two
+stride-two convolutions, avoiding a full intermediate feature map, and projects
+channel-major rows into the encoder’s own buffer. The greedy decoder packs the
+chunks together for one bridge projection and writes each layer’s cross-attention
+keys and values directly into the cache. On the M3 Ultra this reduced cache setup
+from 92 to 10 ms for nine chunks. Unsupported shapes can still use the host for
+either stage. The decoder also reads 16 successive value rows per loop, retaining
+the original summation order.
+
+The following medians compare the preceding Metal path with all three changes on
+an M3 Ultra, macOS 27.2.1, using the `ci` profile and `OXINFER_COHERE_PROF=1`.
+A local speech synthesizer produced 20.63 seconds of English. The longer inputs
+repeat the same PCM four or fourteen times. Each build ran twice per input in
+reverse order on the second pass, with one warm-up and three timed transcriptions
+per run. The model used BF16, greedy decoding and an explicit language. Times
+exclude loading.
+
+| Audio | Chunks | Tokens | Encoder before → after | Decoder before → after | Total before → after |
+|---|---:|---:|---:|---:|---:|
+| 20.63 s | 1 | 94 | 144 → 136 ms | 257 → 174 ms | 407 → 315 ms |
+| 82.53 s | 3 | 375 | 480 → 445 ms | 552 → 318 ms | 1,053 → 782 ms |
+| 288.85 s | 9 | 1,314 | 1,567 → 1,450 ms | 792 → 482 ms | 2,427 → 2,000 ms |
+
+All three transcripts retained their tokens and word times. A separate check
+on one synthetic utterance per supported language retained all 495 tokens
+and 258 word timings across 14 languages. Scaled half inputs change some
+log probabilities. These checks compare the two builds and make no estimate
+of word error rate. With a BF16 encoder, the Q8 and Q4 decoders also kept
+their previous tokens on 20.63 and 123.79 seconds of English. On the longer
+input total time went from 1,274 to 984 ms for Q8 and 1,308 to 1,010 ms
+for Q4, each the median of two warm runs.
 
 ### DGX Spark (GB10)
 
@@ -343,8 +378,7 @@ unset when measuring throughput.
 
 ## Remaining work
 
-- **Metal decoder**: fewer stages per step by fusing normalization with matrix products and
-  attention, and computing cross-attention keys and values on the device.
+- Fuse normalization with matrix products and attention in the Metal decoder.
 - **Chunks in one encoder pass**: more rows per GEMM (larger tiles, fewer weight reads) and
   fewer barriers.
 - **Batching**: several recordings are transcribed in turn, not in shared passes.
