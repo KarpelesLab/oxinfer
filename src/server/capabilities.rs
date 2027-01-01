@@ -131,6 +131,7 @@ impl Tasks {
                 Kind::Depth => &[ImageInput, DepthEstimation],
                 Kind::Segmentation => &[ImageInput, Segmentation],
                 Kind::Ocr => &[ImageInput, Ocr],
+                Kind::ComputerUse => return None, // Only an operator-configured runtime can serve it.
             };
         Some(Self {
             kind,
@@ -331,6 +332,10 @@ impl Api {
                 };
                 video(row, pipeline, path.as_deref());
             }
+        } else if self.skycua(id).is_some() {
+            row["runtime"] = json!("skycua");
+            write_caps(row, &[ImageInput, ComputerUse]);
+            row["modalities"] = json!({"input":["text","image"],"output":["actions"]});
         } else if self.fermion(id).is_some() {
             row["runtime"] = json!("fermion");
             write_caps(row, &[Text, Thinking, Tools]);

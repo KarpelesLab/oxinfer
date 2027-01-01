@@ -124,6 +124,19 @@ pub(super) fn tools(has_files: bool) -> Vec<Value> {
         &["kind", "state", "question"],
     );
     inference(
+        "cua_act",
+        "Propose the next GUI actions from a task and a PNG or JPEG screenshot. Nothing executes. Review status, plan.actions (normalized 0–1 coordinates) and plan.terminal before acting. For the next step supply a fresh screenshot and only confirmed history. Dual mode lets SkyCUA choose between fast prediction and reasoning.",
+        json!({"task":{"type":"string","minLength":1},"image":picture,
+            "domain":{"enum":["desktop","browser","mobile","grounding"],"default":"desktop"},
+            "mode":{"enum":["skycua_dual","skycua_fast","native_think","native_no_think"],"default":"skycua_dual"},
+            "max_new_tokens":{"type":"integer","minimum":1,"maximum":16384},
+            "episode_id":text,"request_id":text,"step":{"type":"integer","minimum":0},
+            "history":{"type":"array","items":{"type":"object"},"description":"Confirmed steps in order, each with step, accepted_route (route.accepted), plan and optional feedback."},
+            "history_frames":{"type":"array","items":picture,"maxItems":9,"description":"Pre-action screenshots aligned with the last history entries, oldest first."},
+            "routing":{"type":"object"},"context":{"type":"object"},"capabilities":{"type":"array","items":text}}),
+        &["task", "image"],
+    );
+    inference(
         "systemone",
         "Answer Clef-2 typed questions about a state. Key questions by ID and supply optional image or video references.",
         json!({"state":{"description":"Text or JSON record."},"questions":{"type":"object"},"images":refs,"videos":refs}),
@@ -306,6 +319,7 @@ pub(super) const INFERENCE_ROUTES: &[(&str, &str)] = &[
     ("embeddings", "/v1/embeddings"),
     ("rerank", "/v1/rerank"),
     ("decide", "/v1/decide"),
+    ("cua_act", "/v1/cua/act"),
     ("systemone", "/v1/systemone"),
     ("perturbations", "/v1/perturbations"),
     ("generate_image", "/v1/images/generations"),
@@ -663,6 +677,13 @@ fn result(ctx: &Context<'_>, name: &str, path: &str, response: ApiResponse, keep
         return ctx.result(response);
     }
     let ct = response.content_type.split(';').next().unwrap_or_default().trim();
+    if name == "cua_act" {
+        let mut result = ctx.result(response);
+        if result["structuredContent"]["status"] == "error" {
+            result["isError"] = json!(true);
+        }
+        return result;
+    }
     if reference {
         // File descriptors are already native JSON. In particular, leave
         // signed links as metadata and never turn them into base64 blocks.

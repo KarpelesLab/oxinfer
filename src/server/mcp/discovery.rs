@@ -338,6 +338,7 @@ fn actions(kind: Option<&str>, caps: &[advisor::Cap], world: Option<&str>, fermi
         Some("depth") => json!(["oxinfer_depth"]),
         Some("segmentation") => json!(["oxinfer_segment"]),
         Some("ocr") => json!(["oxinfer_ocr"]),
+        Some("computer-use") if can(ComputerUse) => json!(["oxinfer_cua_act"]),
         Some("video") => json!(["oxinfer_generate_video"]),
         _ => json!([]),
     }
@@ -841,6 +842,7 @@ mod tests {
         assert_eq!(find("openai/whisper-large-v3-turbo"), json!(["oxinfer_transcribe"]));
         assert_eq!(find(crate::neutrino::REPO), json!([]));
         assert_eq!(find(crate::joi::REPO), json!([]));
+        assert_eq!(find(crate::skycua::REPO), json!([]));
         assert_eq!(find(crate::groova::REPO), json!([]));
         assert_eq!(find(crate::magi2::FULL_REPO), json!([]));
         assert_eq!(find(crate::magi2::W3A8_REPO), json!([]));

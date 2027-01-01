@@ -11,6 +11,32 @@ use super::{Api, ApiError, ApiRequest, ApiResponse, ApiResult, Output};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+/// Propose a desktop action using an operator-started SkyCUA server on
+/// 127.0.0.1. The input is an encoded PNG or JPEG. No action is executed.
+pub fn propose_skycua(port: std::num::NonZeroU16, task: &str, image: &[u8]) -> anyhow::Result<Value> {
+    anyhow::ensure!(image.len() <= 72 << 20, "Screenshot too large for SkyCUA");
+    let mut body = json!({"task":task});
+    body["image"] = Value::String(crate::b64::encode(image));
+    super::peer::skycua::act(port.get(), body, Arc::new(|| false)).map_err(|e| anyhow::anyhow!("{}", e.message))
+}
+
+/// A task and screenshots in JSON. Only the explicitly registered alias can
+/// access this service. Preserve the full plan, including terminal states.
+pub(super) fn cua_act(api: &Api, mut body: Value) -> ApiResult<Output> {
+    let model = body.get_mut("model").map(Value::take).unwrap_or_default();
+    let id = model
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError::bad("model is required").param("model"))?;
+    let port = api.skycua(id).ok_or_else(|| ApiError::bad(crate::skycua::STATUS).param("model"))?;
+    if body.get("request_id").is_none() {
+        body["request_id"] = json!(api.new_id("cua_"));
+    }
+    let mut result = super::peer::skycua::act(port, body, Arc::new(super::activity::cancelled))?;
+    result["model"] = model;
+    Ok(Output::Full(ApiResponse::json(200, &result)))
+}
+
 /// The request's fields as text and its input file, from either body format.
 struct Fields<'a> {
     text: Vec<(String, String)>,

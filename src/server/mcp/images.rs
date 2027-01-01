@@ -131,6 +131,7 @@ pub(super) fn resolve(ctx: &Context<'_>, name: &str, data: &mut Value) -> Result
         "world" => &["image", "foreground_masks", "sky_mask"],
         "depth" if data["kind"] != "video" => &["file"],
         "ocr" => &["file"],
+        "cua_act" => &["image", "history_frames"],
         "generate_video" => &["first_frame", "input_reference", "last_frame", "references"],
         "chat" | "responses" | "messages" | "count_tokens" => {
             let responses = name == "responses" || (name == "count_tokens" && data.get("input").is_some());

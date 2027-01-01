@@ -13,6 +13,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+fn external_runtime(source: &str) -> bool {
+    [crate::neutrino::REPO, crate::joi::REPO, crate::skycua::REPO]
+        .iter()
+        .any(|repo| source.eq_ignore_ascii_case(repo))
+}
+
 /// What a model does (which endpoints take it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -40,6 +46,8 @@ pub enum Kind {
     Segmentation,
     /// OCR (OCRia-nano-1): `/v1/ocr`.
     Ocr,
+    /// Screenshot and task to a proposed action plan: `/v1/cua/act`.
+    ComputerUse,
 }
 
 impl Kind {
@@ -56,6 +64,7 @@ impl Kind {
             "depth" | "depth-estimation" => Kind::Depth,
             "segmentation" | "segment" => Kind::Segmentation,
             "ocr" => Kind::Ocr,
+            "computer-use" => Kind::ComputerUse,
             _ => return None,
         })
     }
@@ -72,6 +81,7 @@ impl Kind {
             Kind::Depth => "depth",
             Kind::Segmentation => "segmentation",
             Kind::Ocr => "ocr",
+            Kind::ComputerUse => "computer-use",
         }
     }
 }
@@ -391,6 +401,7 @@ impl Entry {
                     crate::advisor::Kind::Video if !crate::magi2::is_repo(m.repo) => Some((Kind::Video, None)),
                     crate::advisor::Kind::Chat if m.repo == crate::neutrino::REPO => Some((Kind::Chat, None)),
                     crate::advisor::Kind::Segmentation => Some((Kind::Segmentation, None)),
+                    crate::advisor::Kind::ComputerUse => Some((Kind::ComputerUse, None)),
                     crate::advisor::Kind::Chat if m.can(crate::advisor::Cap::Rerank) => Some((Kind::Rerank, None)),
                     _ => None,
                 }
@@ -994,6 +1005,9 @@ impl Registry {
     /// The bytes of the model's files on this machine's disk (None: not here). Every file of a
     /// GGUF model in several files is counted (the load's own estimate reads the first).
     pub fn size_on_disk(&self, spec: &ModelSpec) -> Option<u64> {
+        if external_runtime(&spec.source) {
+            return None;
+        }
         let path = local_path(&spec.source, self.cache_dir.as_deref())?;
         if spec.source.eq_ignore_ascii_case(crate::glimmer::ora::REPO) || ora_glimmer(&path) {
             return Some(disk_bytes(&path, 0));
@@ -1020,7 +1034,7 @@ impl Registry {
         if super::video::magi::is_source(&spec.source) {
             return super::video::magi::cached(&spec.source, self.cache_dir.as_deref()).is_some();
         }
-        if crate::neutrino::is_repo(&spec.source) || crate::joi::is_repo(&spec.source) {
+        if crate::neutrino::is_repo(&spec.source) || crate::joi::is_repo(&spec.source) || crate::skycua::is_repo(&spec.source) {
             return false;
         }
         let cache = self.cache_dir.as_deref();
@@ -1462,7 +1476,7 @@ impl Registry {
     /// Fetches every model (and detects its kind).
     pub fn download(&self) -> Result<()> {
         for e in self.active() {
-            if e.spec.source.eq_ignore_ascii_case(crate::neutrino::REPO) || e.spec.source.eq_ignore_ascii_case(crate::joi::REPO) {
+            if external_runtime(&e.spec.source) {
                 // Managed by a separately started local runtime.
                 continue;
             }
@@ -1491,7 +1505,7 @@ impl Registry {
     /// Loads every model (as far as the memory budget allows: later ones may unload earlier ones).
     pub fn preload(&self) -> Result<()> {
         for e in self.active() {
-            if e.spec.source.eq_ignore_ascii_case(crate::neutrino::REPO) || e.spec.source.eq_ignore_ascii_case(crate::joi::REPO) {
+            if external_runtime(&e.spec.source) {
                 // Managed by a separately started local runtime.
                 continue;
             }
@@ -2034,6 +2048,7 @@ impl Registry {
                 }
                 Loaded::Depth(Box::new(crate::depth_pro::DepthPro::load(src, &o)?))
             }
+            Kind::ComputerUse => bail!("{}", crate::skycua::STATUS),
             Kind::Ocr => {
                 let mut o = crate::ocria::OcrOptions {
                     cache_dir: self.cache_dir.clone(),
@@ -2506,6 +2521,9 @@ fn sd_edit_kind(dir: &Path) -> Option<crate::sd::EditKind> {
 
 /// The kind of the model at `path` (a directory or a GGUF file).
 pub(crate) fn detect_path(path: &Path, source: &str) -> (Kind, Option<ImageKind>) {
+    if crate::skycua::is_checkpoint(path) {
+        return (Kind::ComputerUse, None);
+    }
     let img = |k| (Kind::Image, Some(k));
     if crate::zonos::is_zonos(path) || crate::fish::is_drama(path) {
         return (Kind::Speech, None);
@@ -2861,6 +2879,7 @@ mod tests {
             Kind::Depth,
             Kind::Segmentation,
             Kind::Ocr,
+            Kind::ComputerUse,
         ] {
             assert_eq!(Kind::parse(k.as_str()), Some(k));
         }

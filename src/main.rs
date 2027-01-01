@@ -100,6 +100,8 @@ struct Args {
     fermion_port: Option<std::num::NonZeroU16>,
     #[cfg(feature = "server")]
     joi_port: Option<std::num::NonZeroU16>,
+    #[cfg(feature = "server")]
+    skycua_port: Option<std::num::NonZeroU16>,
     #[cfg(feature = "hf")]
     joi_cache: Option<PathBuf>,
     model: PathBuf,
@@ -379,6 +381,7 @@ fn usage() -> ! {
          \x20 --joi-cache DIR       build Tencent's local Qwen layer cache under JOI_MODEL_ROOT (hf feature)\n\
          \x20 dfloat11 --help      Pack, verify or unpack lossless BF16 checkpoints\n\
          \x20 music --help         GroovaMusic Producer with its local CUDA research runtime\n\
+         \x20 --skycua-port PORT    propose a desktop action via local SkyCUA with --image SCREEN -p TASK (server feature)\n\
          \x20 --joi-port PORT       tencent/Joi-C1-Avatar via Tencent's local service (server feature)\n\
          \x20                       --init-image PORTRAIT [--audio SPEECH | --seconds S] [-p MOTION] -o FILE.mp4\n\
          \x20 --fermion-port PORT   Neutrino-2 via local fermion serve (requires the server feature)\n\
@@ -983,6 +986,8 @@ fn parse_args() -> Result<Args> {
         fermion_port: None,
         #[cfg(feature = "server")]
         joi_port: None,
+        #[cfg(feature = "server")]
+        skycua_port: None,
         #[cfg(feature = "hf")]
         joi_cache: None,
         prompt: None,
@@ -1219,6 +1224,8 @@ fn parse_args() -> Result<Args> {
             }
             #[cfg(feature = "server")]
             "--joi-port" => a.joi_port = Some(val()?.parse().context("--joi-port needs a port from 1 to 65535")?),
+            #[cfg(feature = "server")]
+            "--skycua-port" => a.skycua_port = Some(val()?.parse().context("--skycua-port needs a port from 1 to 65535")?),
             #[cfg(feature = "server")]
             "--fermion-port" => a.fermion_port = Some(val()?.parse().context("--fermion-port needs a port from 1 to 65535")?),
             #[cfg(feature = "hf")]
@@ -2331,7 +2338,7 @@ fn cli() -> Result<()> {
         );
         #[cfg(feature = "server")]
         anyhow::ensure!(
-            args.joi_port.is_none() && args.fermion_port.is_none(),
+            args.joi_port.is_none() && args.fermion_port.is_none() && args.skycua_port.is_none(),
             "Do not specify a service port with --joi-cache"
         );
         if let Some(threads) = args.threads {
@@ -2342,6 +2349,41 @@ fn cli() -> Result<()> {
             let status = if cached { "verified" } else { "built" };
             eprintln!("[Joi {status} {name} at {:.1}s]", start.elapsed().as_secs_f64());
         });
+    }
+    #[cfg(feature = "server")]
+    if let Some(port) = args.skycua_port {
+        anyhow::ensure!(
+            spec.eq_ignore_ascii_case(oxinfer::skycua::REPO) && args.joi_port.is_none() && args.fermion_port.is_none(),
+            "--skycua-port requires --model {} and no other local service",
+            oxinfer::skycua::REPO
+        );
+        anyhow::ensure!(
+            !session
+                && !args.download_only
+                && !args.chat
+                && !args.raw
+                && !args.embed
+                && !args.tools
+                && !args.print_prompt
+                && args.rerank.is_none()
+                && args.loras.is_empty()
+                && !args.quant_given
+                && args.videos.is_empty()
+                && args.audios.is_empty()
+                && args.init_images.is_empty()
+                && args.images.len() == 1,
+            "SkyCUA takes one --image SCREEN and -p TASK. Use oxinfer serve --skycua-port {port} for multi-step requests."
+        );
+        let task = match args.prompt {
+            Some(text) => text,
+            None => std::io::read_to_string(std::io::stdin().lock())?,
+        };
+        let image = &args.images[0];
+        let bytes = std::fs::read(image).with_context(|| image.display().to_string())?;
+        let result = oxinfer::server::propose_skycua(port, &task, &bytes)?;
+        println!("{}", serde_json::to_string_pretty(&result)?);
+        anyhow::ensure!(result["status"] == "ok", "SkyCUA prediction failed");
+        return Ok(());
     }
     #[cfg(feature = "server")]
     if let Some(port) = args.joi_port {

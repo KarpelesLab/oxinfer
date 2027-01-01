@@ -12,6 +12,7 @@
 
 pub(super) mod fermion;
 pub(super) mod joi;
+pub(super) mod skycua;
 
 use super::cluster::{Cluster, link::Link, place};
 use super::tls_client::{self, Https, Known, Scheme, Target};
@@ -252,6 +253,16 @@ struct PeerModel {
 }
 
 impl PeerModel {
+    // A service starts outside oxinfer. It can answer inference requests
+    // without a native load or a download into the peer's model cache.
+    fn external_runtime(&self) -> bool {
+        matches!(self.entry["runtime"].as_str(), Some("skycua" | "joi" | "fermion"))
+    }
+
+    fn downloaded(&self) -> bool {
+        self.loaded || self.entry["on_disk"] == true
+    }
+
     /// The requests it had, when it last said, that server `me` (this one) did not send it.
     ///
     /// By what the peer says of whose they are (`forwarded`, by server): one answer, of one
@@ -2597,11 +2608,15 @@ impl Peers {
     /// user key may use there). A peer that does not say whether the files are on its disk (an
     /// older release) counts only while the model is loaded.
     pub fn has_downloaded(&self, id: &str) -> bool {
-        self.peers().iter().any(|p| {
-            !p.is_gone()
-                && p.model(id)
-                    .is_some_and(|m| m.loaded || m.entry.get("on_disk").and_then(Value::as_bool) == Some(true))
-        })
+        self.peers()
+            .iter()
+            .any(|p| !p.is_gone() && p.model(id).is_some_and(|m| m.downloaded()))
+    }
+
+    pub fn user_can_use(&self, id: &str) -> bool {
+        self.peers()
+            .iter()
+            .any(|p| !p.is_gone() && p.model(id).is_some_and(|m| m.downloaded() || m.external_runtime()))
     }
 
     /// Whether a machine that answers and takes the models requests name has model `id` in its
@@ -2681,7 +2696,11 @@ impl Peers {
             _ => (name.clone(), None),
         };
         let local = api.models.status().into_iter().find(|m| m.spec.id == model);
-        let remote: Vec<Option<PeerModel>> = list.iter().map(|p| p.model(&model)).collect();
+        // Send screenshots only to peers that advertised the policy for this ID.
+        let remote: Vec<Option<PeerModel>> = list
+            .iter()
+            .map(|p| p.model(&model).filter(|m| path != "/v1/cua/act" || m.entry["runtime"] == "skycua"))
+            .collect();
         if local.is_none() && remote.iter().all(Option::is_none) {
             // Only a peer that does not answer now has it: an error that says so, not a 404.
             if list.iter().any(|p| p.had(&model)) {
@@ -2795,7 +2814,7 @@ impl Peers {
             // member that would load it whole (the worker that holds its last layers, say, which
             // would refuse it for want of memory).
             let fronted = m.entry.get("split").is_some_and(|s| !s.is_null());
-            let class = class(m.loaded || fronted, n, m.parallel);
+            let class = class(m.loaded || fronted || m.external_runtime(), n, m.parallel);
             // (A peer that does not say, and nobody else does: as before, taken to have the
             // files and the room.)
             let size = said(m).or(known).unwrap_or(0);
@@ -2827,9 +2846,7 @@ impl Peers {
         if user {
             let downloaded = |c: &Cand| match c.at {
                 0 => local.as_ref().is_some_and(|m| m.loaded || api.models.downloaded(&m.spec)),
-                i => remote[i - 1]
-                    .as_ref()
-                    .is_some_and(|m| m.loaded || m.entry.get("on_disk").and_then(Value::as_bool) == Some(true)),
+                i => remote[i - 1].as_ref().is_some_and(|m| m.downloaded() || m.external_runtime()),
             };
             cands.retain(downloaded);
         }

@@ -567,6 +567,9 @@ fn stored_pngs_follow_the_callers_key_even_with_mixed_inline_files() {
     let mut ocr = json!({"file":first});
     images::resolve(&caller, "ocr", &mut ocr).unwrap();
     assert_eq!(ocr["file"], "YQ==");
+    let mut cua = json!({"image":first,"task":second,"history_frames":[second,first]});
+    images::resolve(&caller, "cua_act", &mut cua).unwrap();
+    assert_eq!(cua, json!({"image":"YQ==","task":second,"history_frames":["Yg==","YQ=="]}));
     let mut chat = json!({"messages":[{"role":"user","content":[
         {"type":"text","text":first},
         {"type":"image_url","image_url":{"url":first,"detail":"high"}},

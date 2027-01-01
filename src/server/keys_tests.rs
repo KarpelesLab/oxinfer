@@ -158,6 +158,7 @@ const INFERENCE: &[(&str, &str)] = &[
     ("POST", "/v1/images/world"),
     ("POST", "/v1/images/segment"),
     ("POST", "/v1/ocr"),
+    ("POST", "/v1/cua/act"),
     ("POST", "/v1/videos/depth"),
     ("POST", "/v1/videos"),
     ("POST", "/v1/videos/generations"),
@@ -1435,4 +1436,133 @@ fn longcat_avatar_runs_from_cached_components_for_user_keys() {
         }
     };
     assert_eq!(generate(), generate());
+}
+
+#[test]
+fn skycua_requires_operator_registration() {
+    let repo = crate::skycua::REPO;
+    for pair in ["skycua_port=0", "skycua_port=http://localhost:8000", "skycua_port=65536"] {
+        assert!(ServerOptions::from_pairs(pair).is_err());
+    }
+    for options in [
+        format!("model=sky={repo}"),
+        "listen=127.0.0.1:8000;skycua_port=8000".to_owned(),
+        "joi_port=8000;skycua_port=8000".to_owned(),
+        "fermion_port=8000;skycua_port=8000".to_owned(),
+        format!("model=sky={repo},device=cpu;skycua_port=8000"),
+    ] {
+        assert!(Api::new(ServerOptions::from_pairs(&options).unwrap()).is_err());
+    }
+    let a = api("api_key=boot;skycua_port=8000;auto_models=0");
+    assert_eq!(a.skycua(repo), Some(8000));
+    a.add_model(super::ModelSpec::parse(&format!("another={repo}")).unwrap()).unwrap();
+    assert_eq!(a.skycua("another"), None);
+    let path = "/v1/cua/act";
+    let args = json!({"model":"another","skycua_port":8000,"task":"Open","image":"abc"});
+    assert_eq!(call(&a, "POST", path, &args.to_string(), Some("boot")).0, 400);
+    let bad = json!({"model":repo,"task":"Open","image":"https://example.invalid/1.png"});
+    assert_eq!(call(&a, "POST", path, &bad.to_string(), Some("boot")).0, 400);
+    assert_eq!(call(&a, "POST", "/v1/chat/completions", &chat(repo), Some("boot")).0, 400);
+    assert_eq!(call(&a, "GET", path, "", Some("boot")).0, 405);
+    assert_eq!(call(&a, "POST", path, "{}", Some("boot")).0, 400);
+}
+
+#[test]
+fn skycua_user_can_propose_with_a_signed_upload_over_a_peer() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let worker = api(&format!(
+        "listen=127.0.0.1:0;api_key=peer;web=1;model=sky={};skycua_port={port};preload=1;download=1",
+        crate::skycua::REPO
+    ));
+    let local = make(&worker, "local", "user", Some("peer"));
+    let (_, web) = call(&worker, "GET", "/api/web/status", "", Some(&local));
+    assert_eq!(web["models"][0]["kind"], "computer-use", "{web}");
+    assert!(web["models"][0].get("source").is_none());
+    let service = super::http::start(worker).unwrap();
+    let gateway = api(&format!("peer={},key=peer;api_key=boot;auto_models=0", service.addr()));
+    gateway.refresh_peers();
+    let user = make(&gateway, "caller", "user", Some("boot"));
+    let key = Some(user.as_str());
+    let (_, list) = call(&gateway, "GET", "/v1/models", "", key);
+    let row = &list["data"][0];
+    assert_eq!(row["id"], "sky", "{list}");
+    assert_eq!(row["capabilities"], json!(["image-input", "computer-use"]));
+    assert_eq!(row["runtime"], "skycua");
+    assert_eq!(row["loaded"], false);
+    assert!(!gateway.peers.has_downloaded("sky"));
+    let tool = |name: &str, args: &Value| {
+        let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}});
+        let (status, mut reply) = call(&gateway, "POST", "/mcp", &body.to_string(), key);
+        assert_eq!(status, 200, "{reply}");
+        assert!(reply["result"]["isError"] != true && reply["error"].is_null(), "{reply}");
+        reply["result"]["structuredContent"].take()
+    };
+    let models = tool("oxinfer_models", &json!({"action":"oxinfer_cua_act","capability":"computer-use"}));
+    assert_eq!(models["models"][0]["id"], "sky", "{models}");
+    let png = crate::png::encode_rgb(2, 1, &[255, 0, 0, 0, 0, 255]);
+    let (status, file) = call(&gateway, "POST", "/v1/files", r#"{"content_type":"image/png"}"#, key);
+    assert_eq!(status, 200, "{file}");
+    let put = ApiRequest::new("PUT", file["upload_url"].as_str().unwrap(), None, png.clone());
+    assert_eq!(gateway.handle(&put).collect().status, 200);
+    let path = "/v1/cua/act";
+    let mut body = json!({"model":"sky","task":"Point at red","image":file["file_id"]});
+    assert_eq!(call(&gateway, "POST", path, &body.to_string(), Some("invalid")).0, 401);
+    assert_eq!(call(&gateway, "POST", path, &body.to_string(), Some("boot")).0, 404);
+    let service_thread = std::thread::spawn(move || {
+        for step in 0..2 {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+            let mut input = BufReader::new(&socket);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert!(input.read_line(&mut headers).unwrap() > 0);
+            }
+            assert!(headers.starts_with("POST /v1/cua/act HTTP/1.1\r\n"));
+            assert!(!headers.to_lowercase().contains("authorization"));
+            assert!(!headers.to_lowercase().contains("x-oxinfer"));
+            let n = headers
+                .lines()
+                .find_map(|l| l.strip_prefix("Content-Length: "))
+                .unwrap()
+                .parse()
+                .unwrap();
+            let mut buf = vec![0; n];
+            input.read_exact(&mut buf).unwrap();
+            let req: Value = serde_json::from_slice(&buf).unwrap();
+            assert!(req.get("model").is_none());
+            assert_eq!(req["step"], step);
+            assert_eq!(
+                req["observation"],
+                json!({"encoding":"png","width":2,"height":1,"data":crate::b64::encode(&png)})
+            );
+            if step == 1 {
+                assert_eq!(req["history_frames"][0], req["observation"]);
+                assert_eq!(req["history"][0]["plan"]["actions"][0]["point"], json!([0.25, 0.5]));
+            }
+            let plan = if step == 0 {
+                json!({"actions":[{"kind":"click","point":[0.25,0.5]}]})
+            } else {
+                json!({"actions":[],"terminal":"finished"})
+            };
+            let out = json!({"version":1,"status":"ok","request_id":req["request_id"],"plan":plan,"route":{"accepted":"fast"},"timing_ms":{"server_total":12.5}}).to_string();
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
+                out.len()
+            )
+            .unwrap();
+        }
+    });
+    let (status, first) = call(&gateway, "POST", path, &body.to_string(), key);
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(first["model"], "sky");
+    assert_eq!(first["timing_ms"]["server_total"], 12.5);
+    assert!(first["request_id"].as_str().unwrap().starts_with("cua_"));
+    body["history"] = json!([{"step":0,"accepted_route":first["route"]["accepted"],"plan":first["plan"]}]);
+    body["history_frames"] = json!([file["file_id"]]);
+    let second = tool("oxinfer_cua_act", &body);
+    assert_eq!(second["plan"]["terminal"], "finished");
+    service_thread.join().unwrap();
+    service.stop().unwrap();
 }

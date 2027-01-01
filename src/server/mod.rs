@@ -73,6 +73,7 @@ mod systemone;
 pub mod tls;
 pub mod tls_client;
 mod tools;
+pub use tools::propose_skycua;
 mod video;
 pub mod watch;
 pub mod web;
@@ -186,6 +187,11 @@ impl ModelSpec {
     }
 
     fn check_source(source: &str) -> Result<()> {
+        if !source.eq_ignore_ascii_case(crate::skycua::REPO)
+            && (crate::skycua::is_repo(source) || crate::skycua::is_checkpoint(std::path::Path::new(source)))
+        {
+            bail!("{}", crate::skycua::STATUS);
+        }
         if crate::groova::is_repo(source) || crate::groova::is_checkpoint(std::path::Path::new(source)) {
             bail!("{}", crate::groova::STATUS);
         }
@@ -287,7 +293,7 @@ impl ModelSpec {
         if let Some(k) = self.option("kind") {
             Kind::parse(k).with_context(|| {
                 format!(
-                    "{}: unknown kind {k:?} (chat, rerank, embedding, image, transcription, speech, video, isolation, depth, segmentation, ocr)",
+                    "{}: unknown kind {k:?} (chat, rerank, embedding, image, transcription, speech, video, isolation, depth, segmentation, ocr, computer-use)",
                     self.id
                 )
             })?;
@@ -337,6 +343,8 @@ pub struct ServerOptions {
     pub fermion_port: Option<std::num::NonZeroU16>,
     /// Opt in to Tencent's separately started Joi service on 127.0.0.1.
     pub joi_port: Option<std::num::NonZeroU16>,
+    /// Opt in to the SkyCUA action prediction service on 127.0.0.1.
+    pub skycua_port: Option<std::num::NonZeroU16>,
     /// Load every model at start instead of on first use (key `preload`).
     pub preload: bool,
     /// Fetch every model at start (key `download`); with neither, on first use.
@@ -548,6 +556,7 @@ impl Default for ServerOptions {
             response_store: 0,
             fermion_port: None,
             joi_port: None,
+            skycua_port: None,
             preload: false,
             download: false,
             memory_budget: None,
@@ -632,6 +641,7 @@ impl ServerOptions {
         "response_store_mb",
         "fermion_port",
         "joi_port",
+        "skycua_port",
         "preload",
         "download",
         "memory_gb",
@@ -708,6 +718,7 @@ impl ServerOptions {
             }
             "cors" => self.cors = opt_str(value),
             "joi_port" => self.joi_port = Some(value.parse().context("joi_port needs a port from 1 to 65535")?),
+            "skycua_port" => self.skycua_port = Some(value.parse().context("skycua_port needs a port from 1 to 65535")?),
             "fermion_port" => self.fermion_port = Some(value.parse().context("fermion_port needs a port from 1 to 65535")?),
             "response_store_mb" => {
                 self.response_store = value
@@ -1278,12 +1289,11 @@ impl Api {
     /// Checks the options, then fetches or loads the models when asked to
     /// ([`ServerOptions::download`], [`ServerOptions::preload`]).
     pub fn new(mut opts: ServerOptions) -> Result<Arc<Api>> {
-        if opts.joi_port.is_some() && opts.joi_port == opts.fermion_port {
-            bail!("Joi and Fermion need different local ports");
-        }
+        let mut runtime_ports = std::collections::HashSet::new();
         for (name, repo, port, status) in [
             ("Fermion", crate::neutrino::REPO, opts.fermion_port, crate::neutrino::STATUS),
             ("Joi", crate::joi::REPO, opts.joi_port, crate::joi::STATUS),
+            ("SkyCUA", crate::skycua::REPO, opts.skycua_port, crate::skycua::STATUS),
         ] {
             let mut installed = false;
             for spec in opts.models.iter().filter(|m| m.source.eq_ignore_ascii_case(repo)) {
@@ -1296,6 +1306,9 @@ impl Api {
                 installed = true;
             }
             if let Some(port) = port {
+                if !runtime_ports.insert(port) {
+                    bail!("Use different ports for each local runtime (duplicate port {port} for {name})");
+                }
                 if std::iter::once(opts.listen.as_str())
                     .chain(opts.listen_more.iter().map(|l| l.addr.as_str()))
                     .any(|addr| addr.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok()) == Some(port.get()))
@@ -1750,6 +1763,10 @@ impl Api {
         self.configured_runtime(id, crate::joi::REPO, self.opts.joi_port)
     }
 
+    fn skycua(&self, id: &str) -> Option<u16> {
+        self.configured_runtime(id, crate::skycua::REPO, self.opts.skycua_port)
+    }
+
     /// A public pipeline name for choosing inputs, including for a server alias.
     /// A user key must not need the model's source path or load options.
     fn video_pipeline(&self, id: &str) -> Option<&'static str> {
@@ -1804,6 +1821,7 @@ impl Api {
                 | "/v1/images/world"
                 | "/v1/images/segment"
                 | "/v1/ocr"
+                | "/v1/cua/act"
                 | "/v1/videos"
                 | "/v1/videos/depth"
                 | "/v1/videos/generations"
@@ -1876,7 +1894,12 @@ impl Api {
     /// a member that takes such requests.
     pub(crate) fn user_can_use(&self, req: &ApiRequest, id: &str) -> bool {
         let local = self.models.locally_available(id);
-        if local == Some(true) || self.fermion(id).is_some() || self.joi(id).is_some() || self.peers.has_downloaded(id) {
+        if local == Some(true)
+            || self.fermion(id).is_some()
+            || self.joi(id).is_some()
+            || self.skycua(id).is_some()
+            || self.peers.user_can_use(id)
+        {
             return true;
         }
         local.is_none()
@@ -1908,11 +1931,12 @@ impl Api {
     fn plan_and_run(self: &Arc<Self>, req: &ApiRequest, path: &str, user: bool) -> ApiResult<Output> {
         let path = path.to_string();
         // Explicitly bound local runtimes own their placement and caches.
-        let local = if self.opts.fermion_port.is_some() || self.opts.joi_port.is_some() {
+        let local = if self.opts.fermion_port.is_some() || self.opts.joi_port.is_some() || self.opts.skycua_port.is_some() {
             requested_model(req).and_then(|id| {
                 self.fermion(&id)
                     .map(|_| ("Fermion", "/v1/chat/completions"))
                     .or_else(|| self.joi(&id).map(|_| ("Joi", "/v1/videos")))
+                    .or_else(|| self.skycua(&id).map(|_| ("SkyCUA", "/v1/cua/act")))
             })
         } else {
             None
@@ -2438,6 +2462,7 @@ impl Api {
             "/v1/images/depth" if post => tools::depth(self, req),
             "/v1/images/segment" if post => tools::segment(self, req),
             "/v1/ocr" if post => tools::ocr(self, req),
+            "/v1/cua/act" if post => tools::cua_act(self, json_body(req)?),
             "/v1/videos/depth" if post => tools::depth_video(self, req),
             "/v1/videos" | "/v1/videos/generations" if post => video::create(self, req),
             "/v1/videos" if get => video::list(self, req),
@@ -2467,6 +2492,7 @@ impl Api {
             | "/v1/images/world"
             | "/v1/images/segment"
             | "/v1/ocr"
+            | "/v1/cua/act"
             | "/v1/videos"
             | "/v1/videos/depth"
             | "/v1/videos/generations" => Err(wrong_method()),
@@ -2496,6 +2522,11 @@ impl Api {
 
     /// Whether this request may list a model ([`ServerOptions::auto_models`]).
     fn may_admit(&self, req: &ApiRequest) -> bool {
+        // This endpoint can only use an operator-registered runtime. Never
+        // consult a hub or admit a new repository for a screenshot request.
+        if matches!(req.path.trim_end_matches('/'), "/v1/cua/act" | "/cua/act") {
+            return false;
+        }
         if !self.opts.auto_models || !(self.admin() || req.cluster.is_some()) {
             return false;
         }
