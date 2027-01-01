@@ -1065,8 +1065,9 @@ typedef struct OxiSd OxiSd;
  *                         Excludes the active request, device copies and workspaces.
  *   clip_cache=N          CLIP token sequences and embeddings retained per encoder
  *                         across calls (0 to 16, zero disables, default empty prompt only).
- *   gpu_pass=0|1          whole UNet passes on the GPU, guidance branches batched (default 1;
- *                         Metal with matrix units, else ignored); 0 runs op by op */
+ *   gpu_pass=0|1          use whole GPU passes where available (CUDA and Metal,
+ *                         default 1). Covers UNet, CLIP and VAE decoding.
+ *                         Set 0 to run these operations individually. */
 OxiSd *oxi_sd_load(const char *model, const char *options, oxi_progress_fn progress, void *user);
 
 /* Frees a pipeline (NULL is ignored); no other call on it may be running. */
