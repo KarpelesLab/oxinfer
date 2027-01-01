@@ -14,7 +14,8 @@
 //! ignores MODES. It warms each length once and reports throughput and a hash of
 //! every final hidden row. `PASS_DEVICE` selects cpu (default), auto, cuda, metal
 //! or vulkan. `PASS_QUANT` selects bf16 (default), q8 or q4 for dense weights.
-//! `PASS_MMAP=1` opens mapped weights, e.g. for Qwen4's n-gram table.
+//! Weights are memory-mapped by default. `PASS_HEAP=1` requests a copy
+//! in memory for CPU repacking, subject to the backend and memory limits.
 //! Example for a GGUF checkpoint:
 //! `PASS_PROMPT=1 cargo run --profile ci --no-default-features --example pass_bench -- MODEL 10 16,32,64,128 3`.
 
@@ -84,8 +85,6 @@ fn main() -> anyhow::Result<()> {
             eprintln!("  {k:<8} {n:>4} tensors {:>7.2} GB", b as f64 / 1e9);
         }
     }
-    let mapped = std::env::var("PASS_MMAP").is_ok_and(|s| s == "1");
-    let files = ModelFiles::open(&path, mapped)?;
     if prompt_pass {
         let device = std::env::var("PASS_DEVICE").unwrap_or_else(|_| "cpu".into());
         let pref = oxinfer::platform::DevicePref::parse(&device).ok_or_else(|| anyhow::anyhow!("unknown PASS_DEVICE {device:?}"))?;
@@ -96,14 +95,26 @@ fn main() -> anyhow::Result<()> {
         };
         let quant = std::env::var("PASS_QUANT").unwrap_or_else(|_| "bf16".into());
         let quant = Quant::parse(&quant).ok_or_else(|| anyhow::anyhow!("unknown PASS_QUANT {quant:?}"))?;
+        let heap = std::env::var("PASS_HEAP").as_deref() == Ok("1");
+        let files = ModelFiles::open(&path, heap)?;
         eprintln!(
-            "backend {} quant {} mmap {mapped}",
+            "backend {} quant {} heap requested {heap}",
             backend.map_or("cpu", |b| b.name()),
             quant.as_str()
         );
-        let model = QwenModel::load(QwenConfig::load(&path)?, &files, quant)?;
+        let cfg = QwenConfig::load(&path)?;
+        let start = Instant::now();
+        let model = QwenModel::load(cfg, &files, quant)?;
+        let elapsed = start.elapsed();
+        let (matrices, bytes) = files.interleaved();
+        eprintln!(
+            "model setup after open {:.3} s, interleaved {matrices} tensors ({:.3} GB)",
+            elapsed.as_secs_f64(),
+            bytes as f64 / 1e9
+        );
         return bench_prompts(&model, &spec, &counts, repeats);
     }
+    let files = ModelFiles::open(&path, false)?;
     files.preload();
     let model = QwenModel::load(QwenConfig::load(&path)?, &files, Quant::Q4)?;
     let mut sess = model.new_session();

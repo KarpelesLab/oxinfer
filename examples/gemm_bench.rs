@@ -22,6 +22,14 @@
 //! choose their interval. `EXPAND=1` also times single-threaded expansion
 //! of 8×512 weight tiles, independently of the prompt product.
 //! `GEMMS=f32,int8` selects those two products. `ROUNDS` sets the pass count.
+//!
+//! For grouped GGUF products, `EXPERTS=4` builds four independent matrices.
+//! TOKENS is then the count per expert. Each selected mode gets a warm-up,
+//! interleaved timed rounds, a median throughput and an output hash.
+//!
+//! ```text
+//! EXPERTS=4 GEMMS=f32,int8 ROUNDS=31 cargo run --profile ci --no-default-features --example gemm_bench -- Q4_K,Q6_K 1 512 2048 4
+//! ```
 
 #[path = "common/affine.rs"]
 mod affine;
@@ -43,6 +51,7 @@ fn main() -> anyhow::Result<()> {
         "dimensions, thread and pass counts must be positive"
     );
     let size = n_out.checked_mul(n_in).ok_or_else(|| anyhow::anyhow!("matrix size overflow"))?;
+    let experts = std::env::var("EXPERTS").ok().map(|v| v.parse::<usize>()).transpose()?;
     let expand = std::env::var("EXPAND").as_deref() == Ok("1");
     oxinfer::pool::init(threads);
     // As a prompt pass does: the int8 activations' buffers are kept from one call to the next.
@@ -58,6 +67,11 @@ fn main() -> anyhow::Result<()> {
     };
     for name in types.split(',') {
         let mut seed = 1u64;
+        if let Some(count) = experts {
+            anyhow::ensure!(count > 0 && !expand, "EXPERTS needs a positive count and EXPAND disabled");
+            grouped(gguf_kind(name)?, count, n_out, n_in, t, rounds)?;
+            continue;
+        }
         let (a, tile) = if name.eq_ignore_ascii_case("mlx4") {
             let sample = affine::Sample::new(n_out, n_in, affine::group(n_in)?, &mut seed);
             bench(&sample.repack(), t, rounds, expand)
@@ -75,11 +89,7 @@ fn main() -> anyhow::Result<()> {
         } else if let Some(m) = scaled_sample(name, n_out, n_in, &mut seed)? {
             bench(&m, t, rounds, expand)
         } else {
-            let kind = GgmlType::ALL
-                .into_iter()
-                .chain([GgmlType::NVFP4])
-                .find(|k| k.name().eq_ignore_ascii_case(name))
-                .ok_or_else(|| anyhow::anyhow!("unknown type {name}"))?;
+            let kind = gguf_kind(name)?;
             let m = GgufMatrix::from_bytes(kind, &random_blocks(kind, size / kind.block_size(), &mut seed), n_out, n_in)?;
             bench(&m, t, rounds, expand)
         };
@@ -129,31 +139,100 @@ fn expansion<M: QMat>(m: &M, rounds: usize) -> Option<f64> {
     Some(best)
 }
 
+fn gguf_kind(name: &str) -> anyhow::Result<GgmlType> {
+    GgmlType::ALL
+        .into_iter()
+        .chain([GgmlType::NVFP4])
+        .find(|k| k.name().eq_ignore_ascii_case(name))
+        .ok_or_else(|| anyhow::anyhow!("unknown GGUF type {name}"))
+}
+
+const MODES: [PrefillGemm; 7] = [
+    PrefillGemm::Sme,
+    PrefillGemm::Hybrid,
+    PrefillGemm::Int8x2,
+    PrefillGemm::F32,
+    PrefillGemm::Int8,
+    PrefillGemm::Fast,
+    PrefillGemm::Int8x3,
+];
+
+fn selected() -> Vec<(usize, PrefillGemm)> {
+    let only = std::env::var("GEMMS").ok();
+    MODES
+        .into_iter()
+        .enumerate()
+        .filter(|(_, g)| {
+            only.as_ref()
+                .is_none_or(|o| o.split(',').any(|o| o.eq_ignore_ascii_case(&format!("{g:?}"))))
+        })
+        .collect()
+}
+
+fn grouped(kind: GgmlType, count: usize, n_out: usize, n_in: usize, t: usize, rounds: usize) -> anyhow::Result<()> {
+    use oxinfer::kernels::{matmul_quant_grouped, prefill_kernel};
+    let rows = count.checked_mul(t).ok_or_else(|| anyhow::anyhow!("expert row count overflow"))?;
+    anyhow::ensure!(rows.checked_mul(n_in.max(n_out)).is_some(), "grouped matrix size overflow");
+    let mut seed = 1234;
+    let matrices = (0..count)
+        .map(|_| {
+            let bytes = random_blocks(kind, n_out * n_in / kind.block_size(), &mut seed);
+            GgufMatrix::from_bytes(kind, &bytes, n_out, n_in)
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let ms = matrices.iter().collect::<Vec<_>>();
+    let segments = (0..count).map(|i| (i * t, t)).collect::<Vec<_>>();
+    let x = (0..rows * n_in)
+        .map(|i| (i.wrapping_mul(79459) % 10001) as f32 * 0.0002 - 1.)
+        .collect::<Vec<_>>();
+    let mut y = vec![0.; rows * n_out];
+    let modes = selected();
+    anyhow::ensure!(!modes.is_empty(), "no known GEMMS selected");
+    let mut samples = MODES.map(|_| Vec::with_capacity(rounds));
+    let mut hashes = [0u64; MODES.len()];
+    for round in 0..=rounds {
+        for &(i, g) in &modes {
+            set_prefill_gemm(g);
+            let start = Instant::now();
+            matmul_quant_grouped(&ms, &segments, &x, &mut y);
+            let elapsed = start.elapsed().as_secs_f64();
+            let mut hash = 1u64;
+            for &v in &y {
+                anyhow::ensure!(v.is_finite(), "non-finite output for {kind} {g:?}");
+                hash = (hash ^ u64::from(v.to_bits())).wrapping_mul(0x100000001b3);
+            }
+            if round == 0 {
+                hashes[i] = hash;
+            } else {
+                anyhow::ensure!(hashes[i] == hash, "unstable output for {kind} {g:?} in round {round}");
+                samples[i].push(elapsed);
+            }
+        }
+    }
+    let ops = 2. * n_out as f64 * n_in as f64 * rows as f64 / 1e9;
+    for (i, g) in modes {
+        set_prefill_gemm(g);
+        samples[i].sort_by(f64::total_cmp);
+        let median = (samples[i][(rounds - 1) / 2] + samples[i][rounds / 2]) * 0.5;
+        println!(
+            "{kind} {n_out}x{n_in} experts {count} tokens {t} {g:?} kernel {:?} median {:.3} ms {:.1} GOP/s hash {:016x}",
+            prefill_kernel(),
+            1000. * median,
+            ops / median,
+            hashes[i]
+        );
+    }
+    Ok(())
+}
+
 fn bench<M: QMat>(m: &M, t: usize, rounds: usize, expand: bool) -> ([f64; 7], Option<f64>) {
     let n_in = m.n_in();
     let x: Vec<f32> = (0..t * n_in).map(|i| ((i * 7919) % 2001) as f32 / 1000.0 - 1.0).collect();
     let mut y = vec![0f32; t * m.n_out()];
     let mut best = [f64::MAX; 7];
-    let only = std::env::var("GEMMS").ok();
+    let modes = selected();
     for _ in 0..rounds {
-        for (i, g) in [
-            PrefillGemm::Sme,
-            PrefillGemm::Hybrid,
-            PrefillGemm::Int8x2,
-            PrefillGemm::F32,
-            PrefillGemm::Int8,
-            PrefillGemm::Fast,
-            PrefillGemm::Int8x3,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if only
-                .as_ref()
-                .is_some_and(|o| !o.split(',').any(|o| o.eq_ignore_ascii_case(&format!("{g:?}"))))
-            {
-                continue;
-            }
+        for &(i, g) in &modes {
             set_prefill_gemm(g);
             let t0 = Instant::now();
             matmul_quant_multi(&mut [(m, &mut y[..])], &x, t);
