@@ -1816,7 +1816,8 @@ impl CohereAsr {
     /// [`Self::generate_many`] with the decoder's steps on the device
     /// ([`crate::gpu::cohere::DecSession`]: the chunks' rows through every matrix together, each
     /// row's attention over its own chunk's caches; the prompt's tokens fed to every chunk at
-    /// once); None when the device declined (before anything was sampled).
+    /// once). Only plain greedy sampling can restart on the host after a failed device step
+    /// without advancing a generator or committing tokens to a guide.
     fn generate_many_device(
         &self,
         encs: &[&Encoded],
@@ -1827,7 +1828,7 @@ impl CohereAsr {
     ) -> Option<Vec<(Vec<u32>, f32, bool)>> {
         let k = encs.len();
         let dec = &self.decoder;
-        if k == 0 || k > 16 || prompt.is_empty() {
+        if k == 0 || k > 16 || prompt.is_empty() || !sampler.plain_greedy() {
             return None;
         }
         let be = crate::gpu::active()?;
@@ -1913,7 +1914,9 @@ impl CohereAsr {
             let ok = sess.step(&dd, &slots, &x, &cos, &sin, Some(&mut logits[..next.len() * v]));
             t_dev += ts.elapsed().as_secs_f64();
             n_steps += 1;
-            assert!(ok, "Metal: a Cohere decoder step failed");
+            if !ok {
+                return None;
+            }
             for (r, &(i, _)) in next.iter().enumerate() {
                 row[i] = r;
             }

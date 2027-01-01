@@ -108,9 +108,11 @@ language-detected transcript (checked with transformers main on the same clip).
 
 ## Speed
 
-On the CPU the encoder's matrix products run on the CPU's bf16 kernels; with a CUDA card or on
-Metal the encoder's 48 layers run as one device pass per chunk (below), the decoder steps on the
-CPU. On a shared 192-core x86 machine (load average around 50-80 from other jobs) with an RTX
+The CPU encoder uses BF16 matrix kernels. CUDA and Metal run all 48 encoder layers in one
+pass per chunk and can decode the chunks together on the device in greedy mode. For comparison,
+the original timings below used CPU decoder steps.
+
+On a shared 192-core x86 machine (load average around 50-80 from other jobs) with an RTX
 PRO 6000 Blackwell (otherwise idle), for 294 s of English (the two English clips repeated, 9
 chunks), before the CUDA encoder passes:
 
@@ -154,7 +156,7 @@ each, alternated:
 A chunk of ~400 positions takes ~30 ms on the GPU (`OXINFER_GPU_PROFILE`): the GEMMs 22 ms
 (1.6 TFLOP, ~72 TFLOP/s: a few hundred rows leave the tiles partly idle), attention 3.8 ms, the
 other kernels 4.9 ms. The rest of the encoder's 0.8 s is the first chunk's weight upload and the
-subsampling on the CPU (~30 ms a chunk); the decoder's steps on the CPU are now three quarters
+subsampling on the CPU (~30 ms a chunk). The decoder's steps on the CPU then took three quarters
 of the time.
 
 ### Chunks decoded together
@@ -275,11 +277,37 @@ out):
 A chunk's pass takes ~90 ms on the GB10 (GEMMs 69 ms, ~23 TFLOP/s; attention 8.6 ms; the
 other kernels 11.3 ms); the subsampling on the CPU ~50 ms a chunk. The transcript is the same.
 
-Not done:
+### Greedy CUDA decoding on GB10
 
-- **The decoder on CUDA**: its steps run on the CPU there (Metal: above). On Metal, fewer
-  stages a step (the norms into the matvecs after them, the query norms into the attention) and
-  the cross-attention keys and values made on the device.
+The CUDA decoder keeps each chunk's self-attention and cross-attention caches on the device.
+It processes up to 16 chunks together, using one row per unfinished chunk. Each step transfers
+only the embeddings, rotary tables and cache indices to CUDA and brings back the logits.
+The step reuses a CUDA graph until the number of active chunks changes. To compare with
+ordinary launches, set `OXINFER_CUDA_GRAPH=0`. To decode on the host with the same CUDA encoder,
+set `OXINFER_COHERE_DEC_DEVICE=0`. Non-greedy decoding stays on the host. If CUDA declines a
+group or fails during greedy decoding, the host can restart the group before any text is sent.
+
+On a DGX Spark (GB10, 20 CPU threads), January 2, with BF16 weights and the same repeated
+English clips as above, the token IDs matched at all three lengths. Times are warm medians
+from two runs of each setting in ABBA order (eight samples for 24 s, six for each
+longer input). Both settings used the same whole-pass CUDA encoder.
+
+| Audio | Chunks | Tokens | Host decoder | CUDA decoder | Total with host decoder | Total with CUDA decoder |
+|---|---|---|---|---|---|---|
+| 24 s | 1 | 79 | 258 ms | 176 ms | 384 ms | 298 ms |
+| 150 s | 5 | 421 | 681 ms | 368 ms | 1,276 ms | 1,048 ms |
+| 321 s | 11 | 882 | 1,315 ms | 697 ms | 2,738 ms | 2,144 ms |
+
+With a BF16 encoder and quantized decoder, the same comparison on the 321 s input gave
+1,260 to 646 ms of decoder time for Q8 and 1,268 to 629 ms for Q4. Tokens matched the host
+path at the same quantization. These medians exclude first use, when CUDA may have to compile
+the kernels. On BF16 the CUDA decoder matched all 56 reference transcripts (28 clips, both
+verbatim and clean) and the start and end times of all 1,883 words.
+
+## Remaining work
+
+- **Metal decoder**: fewer stages per step by fusing normalization with matrix products and
+  attention, and computing cross-attention keys and values on the device.
 - **Chunks in one encoder pass**: more rows per GEMM (larger tiles, fewer weight reads) and
   fewer barriers.
 - **Batching**: several recordings are transcribed in turn, not in shared passes.

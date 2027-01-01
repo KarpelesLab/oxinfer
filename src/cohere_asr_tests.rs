@@ -25,7 +25,13 @@ fn tiny_dir(name: &str) -> TinyDir {
 fn tiny(name: &str) -> (Transcriber, TinyDir) {
     let dir = tiny_dir(name);
     let lo = TranscriberOptions {
-        device: DevicePref::Cpu,
+        // Reuse the accelerator when these tests run together with
+        // OXINFER_COHERE_DEVICE=1. Device choice is process-wide.
+        device: if device_backend().is_some() {
+            DevicePref::Auto
+        } else {
+            DevicePref::Cpu
+        },
         ..Default::default()
     };
     (Transcriber::load_dir(&dir.0, &lo).unwrap(), dir)
@@ -294,17 +300,83 @@ fn device_decoder_matches_host() {
 }
 
 #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+fn cuda_backend() -> Option<&'static dyn crate::gpu::Backend> {
+    device_backend().filter(|be| !crate::gpu::exact() && be.as_any().is_some_and(|a| a.is::<crate::cuda::CudaBackend>()))
+}
+
+#[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+#[test]
+fn cuda_device_decoder_keeps_each_slots_history() {
+    let Some(be) = cuda_backend() else { return };
+    if std::env::var("OXINFER_COHERE_DEC_DEVICE").is_ok_and(|v| v == "0") {
+        return;
+    }
+    // Real width heads, uneven cross lengths, both sides of an eight-row
+    // weight sweep, and a wider head requiring two value reductions.
+    let dir = TinyDir(crate::testdir::path("cohere-tiny-cuda-dec"));
+    for hd in [128, 160] {
+        tiny::write_sized(&dir.0, (32, 2, 48, 3, 5), (hd * 2, 2, 1, hd, 384, 2)).unwrap();
+        let m = CohereAsr::load(&dir.0, Quant::Bf16, Quant::Bf16, true).unwrap();
+        let dec = &m.decoder;
+        let dd = dec.device().unwrap();
+        let mut sess = be.cohere_dec_session().expect("CUDA decoder session");
+        let ns = [1, 2, 17, 41, 3, 5, 32, 33, 9, 10, 12, 15, 16, 4, 11, 337];
+        let (cross, mut states): (Vec<_>, Vec<_>) = crate::gpu::on_cpu(|| {
+            ns.iter()
+                .enumerate()
+                .map(|(i, &n)| {
+                    let x: Vec<f32> = (0..n * 32).map(|j| ((i * 167 + j * 47) % 251) as f32 / 125. - 1.).collect();
+                    (dec.cross_kv(&x, n, 32), dec.start(&x, n, 32))
+                })
+                .unzip()
+        });
+        assert!(!sess.start(&dd, &cross, &ns, 0));
+        assert!(!sess.start(&dd, &cross, &ns[1..], 6));
+        assert!(sess.start(&dd, &cross, &ns, 6));
+        let all = (0..16).collect::<Vec<_>>();
+        let rev = (0..16).rev().collect::<Vec<_>>();
+        let batch: &[&[usize]] = &[&all, &all, &rev, &rev[..9], &[15, 7, 0], &[2, 9, 15], &[0]];
+        for (step, &slots) in batch.iter().enumerate() {
+            let ids: Vec<u32> = slots.iter().map(|i| ((i * 5 + step) % tiny::VOCAB) as u32).collect();
+            let x = dec.embed_rows(&ids);
+            let pos = slots.iter().map(|&i| states[i].pos).collect::<Vec<_>>();
+            let (cos, sin) = rope_tables(&pos, &dec.inv_freq);
+            let mut logits = vec![f32::NAN; slots.len() * tiny::VOCAB];
+            if step == 2 {
+                let mut other = dec.device().unwrap();
+                other.layers.swap(0, 1);
+                assert!(!sess.step(&other, slots, &x, &cos, &sin, Some(&mut logits)));
+            }
+            if step == 0 {
+                assert!(!sess.step(&dd, &[0; 16], &x, &cos, &sin, None));
+                assert!(!sess.step(&dd, slots, &x, &cos, &sin, Some(&mut logits[1..])));
+            }
+            assert!(sess.step(&dd, slots, &x, &cos, &sin, (step > 0).then_some(&mut logits[..])));
+            for ((&slot, &id), out) in slots.iter().zip(&ids).zip(logits.as_chunks::<{ tiny::VOCAB }>().0) {
+                let host = crate::gpu::on_cpu(|| dec.step(&mut states[slot], &[id]));
+                if step > 0 {
+                    assert!(out.iter().all(|x| x.is_finite()));
+                    let err = host.iter().zip(out).fold(0f32, |e, (a, b)| e.max((a - b).abs()));
+                    assert!(err < 2e-4, "hd={hd}, step={step}, slot={slot}: {err}");
+                }
+            }
+        }
+        // Slot 15 has reached the six-row limit. A fresh group clears it.
+        let row = dec.embed_rows(&[1]);
+        let (cos, sin) = rope_tables(&[0], &dec.inv_freq);
+        assert!(!sess.step(&dd, &[15], &row, &cos, &sin, None));
+        assert!(sess.start(&dd, &cross[..1], &ns[..1], 1));
+        assert!(sess.step(&dd, &[0], &row, &cos, &sin, Some(&mut [0.; tiny::VOCAB])));
+    }
+}
+
+#[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
 #[test]
 fn cuda_device_encoder_matches_host() {
     // CUDA's whole-pass encoder (f16 GEMM rows with a scale per row, f32 everything else) against
     // the host path on the same weights, taps included: the pass must be taken. Nothing to check
     // without a CUDA device.
-    let is_cuda = || {
-        crate::gpu::active()
-            .and_then(|b| b.as_any())
-            .is_some_and(|a| a.downcast_ref::<crate::cuda::CudaBackend>().is_some())
-    };
-    if device_backend().is_none() || crate::gpu::exact() || !is_cuda() {
+    if cuda_backend().is_none() {
         return;
     }
     let dir = crate::testdir::path("cohere-tiny-cuda");

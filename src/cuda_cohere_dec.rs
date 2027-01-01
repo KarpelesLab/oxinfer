@@ -1,0 +1,438 @@
+//! Cohere Transcribe 2 greedy decoder. A step takes one token per unfinished
+//! sequence. The caches and intermediate rows stay on the GPU. Only embeddings,
+//! rotary tables and a short index per active row travel up and logits come back.
+//! Each group owns its CUDA graph, so recording a new group can resize buffers
+//! and use different weights without replaying stale device pointers.
+
+use super::{B, CudaBackend, CudaCohere, F, Lin, Wg, weight_kernels};
+use crate::cuda::{CudaWeightBox, ROWS_MAX};
+use crate::gpu::cohere::{DecSession, Decoder};
+use std::ffi::c_void;
+
+struct Mat {
+    w: Wg,
+    up: Option<Wg>,
+    single: F,
+    sweep: F,
+    block: u32,
+    threads: u32,
+    ni: u32,
+    no: u32,
+}
+
+impl Mat {
+    fn new(be: &CudaBackend, l: &Lin, up: Option<&Lin>, ni: usize, no: usize) -> Option<Self> {
+        let get = |a: &Lin| {
+            if a.bias.is_some() || a.n_in != ni || a.n_out != no {
+                return None;
+            }
+            weight_kernels(be, &a.w, a.dev, no, ni)
+        };
+        let (k, w) = get(l)?;
+        let (single, sweep, block, up) = if let Some(u) = up {
+            let (ku, wu) = get(u)?;
+            if k.mvp != ku.mvp {
+                return None;
+            }
+            (k.mvp, k.mvpft, k.mvp_block, Some(wu))
+        } else {
+            (k.mv, k.mvft, k.mv_block, None)
+        };
+        if single.is_null() || block == 0 {
+            return None;
+        }
+        Some(Self {
+            w,
+            up,
+            single,
+            sweep: if k.mvft_on { sweep } else { std::ptr::null_mut() },
+            block,
+            threads: k.mv_threads,
+            ni: ni as u32,
+            no: no as u32,
+        })
+    }
+
+    // Recorded kernels hold device pointers. Check them against this step's
+    // borrowed weights before replay, even if the caller reused the session
+    // with a different decoder without calling start.
+    fn live(&self, l: &Lin, up: Option<&Lin>) -> bool {
+        let same = |w: &Wg, l: &Lin| {
+            l.n_in == self.ni as usize
+                && l.n_out == self.no as usize
+                && l.dev
+                    .downcast_ref::<CudaWeightBox>()
+                    .is_some_and(|c| c.0.data == w.q && c.0.scales == w.s)
+        };
+        same(&self.w, l)
+            && match (&self.up, up) {
+                (Some(w), Some(l)) => same(w, l),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+
+    // The language models' f32 matvecs. A sweep shares the weights between
+    // up to ROWS_MAX tokens, in the same reduction order as one token.
+    fn run(&self, be: &CudaBackend, rows: usize, x: u64, y: u64, add: bool) -> bool {
+        let (ni, no, mode) = (self.ni, self.no, add as u32);
+        let blocks = no.div_ceil(self.block);
+        let step = if self.sweep.is_null() { rows } else { ROWS_MAX };
+        for i in (0..rows).step_by(step) {
+            let x = x + (i * ni as usize * 4) as u64;
+            let y = y + (i * no as usize * 4) as u64;
+            let t = (rows - i).min(step) as u32;
+            let sweep = t > 1 && !self.sweep.is_null();
+            let (f, grid) = if sweep {
+                (self.sweep, (blocks, 1))
+            } else {
+                (self.single, (blocks, t))
+            };
+            let ok = if let Some(up) = self.up {
+                let mut p = args![self.w, up, x, y, ni, no, ni, no, mode, t];
+                be.launch(f, grid, self.threads, &mut p[..9 + sweep as usize])
+            } else {
+                let mut p = args![self.w, x, y, ni, no, ni, no, mode, t];
+                be.launch(f, grid, self.threads, &mut p[..8 + sweep as usize])
+            };
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+struct Layer {
+    q: Mat,
+    k: Mat,
+    v: Mat,
+    o: Mat,
+    cq: Mat,
+    co: Mat,
+    gate_up: Mat,
+    down: Mat,
+    norms: [usize; 6],
+}
+
+struct Group {
+    layers: Vec<Layer>,
+    head: Mat,
+    norm: usize,
+    /// Per slot: self cache offset, length, cross cache offset, length (rows).
+    slots: Vec<[u32; 4]>,
+    max_len: usize,
+    cross_stride: u64,
+    self_stride: u64,
+    kv_heads: usize,
+    hd: usize,
+    eps: f32,
+    /// The head and layer weights stay live in the parent decoder during the group.
+    key: usize,
+}
+
+pub(in crate::cuda) struct CudaCohereDec {
+    session: CudaCohere,
+    group: Option<Group>,
+    input: Vec<f32>,
+    graph: Option<(usize, F)>,
+    capture: bool,
+}
+
+// SAFETY: the raw pointers are driver handles. The decoder holds its session
+// lock throughout a group and every use binds the CUDA context.
+unsafe impl Send for CudaCohereDec {}
+
+impl Drop for CudaCohereDec {
+    fn drop(&mut self) {
+        if self.session.be.bind() {
+            self.clear_graph();
+        }
+    }
+}
+
+impl CudaCohereDec {
+    pub(in crate::cuda) fn new(be: &'static CudaBackend) -> Option<Self> {
+        Some(Self {
+            session: CudaCohere::new(be)?,
+            group: None,
+            input: Vec::new(),
+            graph: None,
+            capture: std::env::var("OXINFER_CUDA_GRAPH").map_or(true, |v| v != "0"),
+        })
+    }
+
+    fn clear_graph(&mut self) {
+        if let Some((_, exec)) = self.graph.take() {
+            self.session.be.graph_free(exec);
+        }
+    }
+
+    fn run(&mut self, rows: usize, want: bool) -> bool {
+        let be = self.session.be;
+        if let Some((t, exec)) = self.graph
+            && t == rows
+            && want
+        {
+            return be.graph_launch(exec);
+        }
+        let Some(group) = &self.group else { return false };
+        // The prompt consumes only a handful of steps without logits. Capture
+        // only the recurring steps, replacing the graph as the batch shrinks.
+        if self.capture && want && be.graph_begin() {
+            let ok = group.encode(&self.session, rows, true);
+            if let Some(exec) = be.graph_end() {
+                if ok {
+                    self.clear_graph();
+                    self.graph = Some((rows, exec));
+                    return be.graph_launch(exec);
+                }
+                be.graph_free(exec);
+            }
+            self.capture = false;
+        }
+        group.encode(&self.session, rows, want)
+    }
+}
+
+impl Group {
+    fn prepare(s: &mut CudaCohere, m: &Decoder, cross: &[Vec<(Vec<f32>, Vec<f32>)>], ns: &[usize], max_len: usize) -> Option<Self> {
+        let be = s.be;
+        let (d, hd, nkv, nl, count) = (m.d, m.head_dim, m.kv_heads, m.layers.len(), ns.len());
+        // Bound all scratch sizes and offsets and the attention scores array.
+        if usize::BITS < 64
+            || !(1..=16).contains(&count)
+            || count != cross.len()
+            || !(1..=4096).contains(&max_len)
+            || !(1..=128).contains(&nl)
+            || !(32..=256).contains(&hd)
+            || !hd.is_multiple_of(32)
+            || !(1..=8192).contains(&d)
+            || m.heads.checked_mul(hd) != Some(d)
+            || nkv == 0
+            || !m.heads.is_multiple_of(nkv)
+            || !(32..=32768).contains(&m.inter)
+            || !m.inter.is_multiple_of(32)
+            || !(1..=1048576).contains(&m.vocab)
+            || m.norm.len() != d
+            || ns
+                .iter()
+                .zip(cross)
+                .any(|(&n, c)| !(1..=4096).contains(&n) || c.len() != nl || c.iter().any(|(k, v)| k.len() != n * d || v.len() != n * d))
+        {
+            return None;
+        }
+        let kd = nkv * hd;
+        let mut weights = Vec::<f32>::new();
+        let mut put = |a: &[f32], width: usize| {
+            if a.len() != width {
+                return None;
+            }
+            let offset = weights.len();
+            weights.extend_from_slice(a);
+            Some(offset)
+        };
+        let mut layers = Vec::with_capacity(nl);
+        for l in &m.layers {
+            layers.push(Layer {
+                q: Mat::new(be, &l.q, None, d, d)?,
+                k: Mat::new(be, &l.k, None, d, kd)?,
+                v: Mat::new(be, &l.v, None, d, kd)?,
+                o: Mat::new(be, &l.o, None, d, d)?,
+                cq: Mat::new(be, &l.cq, None, d, d)?,
+                co: Mat::new(be, &l.co, None, d, d)?,
+                gate_up: Mat::new(be, &l.ffn.gate, Some(&l.ffn.up), d, m.inter)?,
+                down: Mat::new(be, &l.ffn.down, None, m.inter, d)?,
+                norms: [
+                    put(l.self_norm, d)?,
+                    put(l.q_norm, hd)?,
+                    put(l.k_norm, hd)?,
+                    put(l.cross_norm, d)?,
+                    put(l.cq_norm, hd)?,
+                    put(l.ffn_norm, d)?,
+                ],
+            });
+        }
+        let norm = put(m.norm, d)?;
+        let head = Mat::new(be, &m.head, None, d, m.vocab)?;
+        let self_stride = count * max_len * kd * 4;
+        let cross_stride = ns.iter().sum::<usize>() * d * 4;
+        for (b, bytes) in [
+            (B::X, count * (d + hd + 4) * 4),
+            (B::Y, count * d * 4),
+            (B::Q, count * d * 4),
+            (B::K, count * kd * 4),
+            (B::V, count * kd * 4),
+            (B::Att, count * d * 4),
+            (B::G, count * m.inter * 4),
+            (B::Out, count * m.vocab * 4),
+            (B::SelfK, nl * self_stride),
+            (B::SelfV, nl * self_stride),
+            (B::CrossK, nl * cross_stride),
+            (B::CrossV, nl * cross_stride),
+            (B::Const, weights.len() * 4),
+        ] {
+            if !s.ensure(b, bytes) {
+                return None;
+            }
+        }
+        if !be.htod(s.at(B::Const), &weights) {
+            return None;
+        }
+        let mut slots = Vec::with_capacity(count);
+        let mut row = 0;
+        for (i, (&n, c)) in ns.iter().zip(cross).enumerate() {
+            for (li, (k, v)) in c.iter().enumerate() {
+                let o = (li * cross_stride + row * d * 4) as u64;
+                if !be.htod(s.at(B::CrossK) + o, k) || !be.htod(s.at(B::CrossV) + o, v) {
+                    return None;
+                }
+            }
+            slots.push([(i * max_len) as u32, 0, row as u32, n as u32]);
+            row += n;
+        }
+        Some(Self {
+            layers,
+            head,
+            norm,
+            slots,
+            max_len,
+            cross_stride: cross_stride as u64,
+            self_stride: self_stride as u64,
+            kv_heads: nkv,
+            hd,
+            eps: m.eps,
+            key: m.norm.as_ptr() as usize,
+        })
+    }
+
+    fn live(&self, m: &Decoder) -> bool {
+        m.norm.as_ptr() as usize == self.key
+            && m.layers.len() == self.layers.len()
+            && self.head.live(&m.head, None)
+            && self.layers.iter().zip(&m.layers).all(|(a, b)| {
+                a.q.live(&b.q, None)
+                    && a.k.live(&b.k, None)
+                    && a.v.live(&b.v, None)
+                    && a.o.live(&b.o, None)
+                    && a.cq.live(&b.cq, None)
+                    && a.co.live(&b.co, None)
+                    && a.gate_up.live(&b.ffn.gate, Some(&b.ffn.up))
+                    && a.down.live(&b.ffn.down, None)
+            })
+    }
+
+    fn encode(&self, s: &CudaCohere, rows: usize, want: bool) -> bool {
+        let be = s.be;
+        let (d, hd, nkv) = (self.head.ni, self.hd as u32, self.kv_heads as u32);
+        let nh = d / hd;
+        let (x, h, q, k, v, att, g) = (s.at(B::X), s.at(B::Y), s.at(B::Q), s.at(B::K), s.at(B::V), s.at(B::Att), s.at(B::G));
+        let t = rows as u32;
+        let cs = x + 4 * (t * d) as u64;
+        let sn = cs + 2 * (t * hd) as u64;
+        let meta = sn + 2 * (t * hd) as u64;
+        let scale = (hd as f32).powf(-0.5);
+        let offset = |i: usize| s.at(B::Const) + i as u64 * 4;
+        let null = 0u64;
+        let norm = |i| {
+            be.launch(
+                s.f.res_norm,
+                (t, 1),
+                256,
+                &mut args![x, null, null, null, offset(i), null, null, h, null, d, 1f32, self.eps, 6u32],
+            )
+        };
+        for (li, l) in self.layers.iter().enumerate() {
+            let [a, qn, kn, b, cq, f] = l.norms;
+            let self_at = self.self_stride * li as u64;
+            let cross_at = self.cross_stride * li as u64;
+            let (sk, sv) = (s.at(B::SelfK) + self_at, s.at(B::SelfV) + self_at);
+            let (ck, cv) = (s.at(B::CrossK) + cross_at, s.at(B::CrossV) + cross_at);
+            let qk = |n, qi| {
+                be.launch(
+                    s.f.dec_qk,
+                    (nh + n, t),
+                    hd,
+                    &mut args![q, k, v, sk, sv, offset(qi), offset(kn), cs, sn, meta, nh, n, self.eps, scale],
+                )
+            };
+            let attend = |ka, va, n, cross| be.launch(s.f.dec_attn, (nh, t), 256, &mut args![q, ka, va, att, meta, nh, n, hd, cross]);
+            if !(norm(a)
+                && l.q.run(be, rows, h, q, false)
+                && l.k.run(be, rows, h, k, false)
+                && l.v.run(be, rows, h, v, false)
+                && qk(nkv, qn)
+                && attend(sk, sv, nkv, 0u32)
+                && l.o.run(be, rows, att, x, true)
+                && norm(b)
+                && l.cq.run(be, rows, h, q, false)
+                && qk(0, cq)
+                && attend(ck, cv, nh, 1u32)
+                && l.co.run(be, rows, att, x, true)
+                && norm(f)
+                && l.gate_up.run(be, rows, h, g, false)
+                && l.down.run(be, rows, g, x, true))
+            {
+                return false;
+            }
+        }
+        !want || (norm(self.norm) && self.head.run(be, rows, h, s.at(B::Out), false))
+    }
+}
+
+impl DecSession for CudaCohereDec {
+    fn start(&mut self, m: &Decoder, cross: &[Vec<(Vec<f32>, Vec<f32>)>], ns: &[usize], max_len: usize) -> bool {
+        self.group = None;
+        if crate::gpu::exact() || !self.session.be.bind() {
+            return false;
+        }
+        self.clear_graph();
+        self.group = Group::prepare(&mut self.session, m, cross, ns, max_len);
+        self.group.is_some()
+    }
+
+    fn step(&mut self, m: &Decoder, slots: &[usize], x: &[f32], cos: &[f32], sin: &[f32], logits: Option<&mut [f32]>) -> bool {
+        let Some(p) = &self.group else { return false };
+        let rows = slots.len();
+        let be = self.session.be;
+        let d = p.head.ni as usize;
+        if !p.live(m)
+            || rows == 0
+            || rows > p.slots.len()
+            || x.len() != rows * d
+            || cos.len() != rows * p.hd / 2
+            || sin.len() != cos.len()
+            || logits.as_ref().is_some_and(|l| l.len() != rows * p.head.no as usize)
+            || !be.bind()
+        {
+            return false;
+        }
+        self.input.clear();
+        self.input.extend_from_slice(x);
+        self.input.extend_from_slice(cos);
+        self.input.extend_from_slice(sin);
+        let mut seen = 0u32;
+        for &slot in slots {
+            let Some(mut meta) = p.slots.get(slot).copied() else { return false };
+            if seen & (1 << slot) != 0 || meta[1] as usize >= p.max_len {
+                return false;
+            }
+            seen |= 1 << slot;
+            meta[1] += 1;
+            self.input.extend(meta.map(f32::from_bits));
+        }
+        if !be.htod(self.session.at(B::X), &self.input) || !self.run(rows, logits.is_some()) {
+            return false;
+        }
+        if let Some(dst) = logits
+            && !be.dtoh(dst, self.session.at(B::Out))
+        {
+            return false;
+        }
+        let p = self.group.as_mut().unwrap();
+        for &slot in slots {
+            p.slots[slot][1] += 1;
+        }
+        true
+    }
+}

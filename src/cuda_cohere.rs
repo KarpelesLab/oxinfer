@@ -27,6 +27,10 @@ macro_rules! args {
     ($($v:expr),* $(,)?) => { [$( &$v as *const _ as *mut c_void ),*] };
 }
 
+#[path = "cuda_cohere_dec.rs"]
+mod dec;
+pub(in crate::cuda) use dec::CudaCohereDec;
+
 static PASSES: AtomicU64 = AtomicU64::new(0);
 static PASS_NS: AtomicU64 = AtomicU64::new(0);
 
@@ -69,6 +73,8 @@ struct Funcs {
     /// `co_attn_<hd / 32>` for heads of 64, 128 and 160.
     attn: [F; 3],
     conv: F,
+    dec_qk: F,
+    dec_attn: F,
 }
 
 /// The session's device buffers.
@@ -93,6 +99,10 @@ enum B {
     Taps,
     Rope,
     Fix,
+    SelfK,
+    SelfV,
+    CrossK,
+    CrossV,
     N,
 }
 
@@ -180,6 +190,8 @@ impl CudaCohere {
             qk: get("co_qk")?,
             attn: [get("co_attn_2")?, get("co_attn_4")?, get("co_attn_5")?],
             conv: get("co_conv")?,
+            dec_qk: get("co_dec_qk")?,
+            dec_attn: get("co_dec_attn")?,
         };
         Some(Self {
             be,

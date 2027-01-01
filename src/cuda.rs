@@ -5802,6 +5802,10 @@ impl Backend for CudaBackend {
         flux::cohere::CudaCohere::new(self).map(|s| Box::new(s) as Box<dyn crate::gpu::cohere::Session>)
     }
 
+    fn cohere_dec_session(&'static self) -> Option<Box<dyn crate::gpu::cohere::DecSession>> {
+        Some(Box::new(flux::cohere::CudaCohereDec::new(self)?))
+    }
+
     fn wants(&self, n_out: usize, n_in: usize, t: usize) -> bool {
         let (min_t, min_flops) = matmul_floor();
         t >= min_t && n_out.is_multiple_of(TILE) && n_in.is_multiple_of(32) && 2.0 * (t * n_out * n_in) as f64 >= min_flops

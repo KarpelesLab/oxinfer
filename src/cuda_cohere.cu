@@ -313,3 +313,96 @@ extern "C" __global__ void __launch_bounds__(256) co_conv(const float* a, const 
     for (u32 c = tid; 2 * c < d; c += 256) o[c] = co_h2(row[2 * c] * sc, row[2 * c + 1] * sc);
     if (tid == 0) rs2[r] = inv;
 }
+
+// ---- Autoregressive decoder (cuda_cohere_dec.rs). One row per live recording.
+// meta[t] holds its self-cache offset in rows, number of self keys including this
+// token, offset in the concatenated cross rows and number of cross keys.
+extern "C" __global__ void co_dec_qk(float* q, const float* k, const float* v, float* kc, float* vc,
+                                     const float* qn, const float* kn, const float* cs, const float* sn,
+                                     const uint4* meta, u32 nh, u32 nkv, float eps, float scale) {
+    __shared__ float red[8], rotated[256];
+    const u32 t = blockIdx.y, i = threadIdx.x, hd = blockDim.x, h = blockIdx.x;
+    const bool query = h < nh;
+    const u32 at = (query ? t * nh + h : t * nkv + h - nh) * hd + i;
+    float x = query ? q[at] : k[at];
+    x *= rsqrtf(co_sum(x * x, red) / (float)hd + eps) * (query ? qn[i] : kn[i]);
+    if (nkv != 0) { // The cross-attention queries are normalized but not rotated.
+        rotated[i] = x;
+        __syncthreads();
+        const u32 mid = hd / 2, j = t * mid + i % mid;
+        x = i < mid ? x * cs[j] - rotated[i + mid] * sn[j] : x * cs[j] + rotated[i - mid] * sn[j];
+    }
+    if (query) {
+        q[at] = x * scale;
+    } else {
+        const uint4 m = meta[t];
+        const u64 dst = (((u64)m.x + m.y - 1) * nkv + h - nh) * hd + i;
+        kc[dst] = x;
+        vc[dst] = v[at];
+    }
+}
+
+// One block per query head. Eight consecutive lanes score a key, reusing the
+// query across the sequence. Each warp sums an eighth of the values, then the
+// first warp merges those sums. 32 <= hd <= 256, a multiple of 32.
+extern "C" __global__ void __launch_bounds__(256) co_dec_attn(
+    const float* q, const float* kc, const float* vc, float* out, const uint4* meta,
+    u32 nh, u32 nkv, u32 hd, u32 cross) {
+    __shared__ float scores[4096], red[8];
+    __shared__ float4 query[64], part[256];
+    const u32 tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const u32 h = blockIdx.x, t = blockIdx.y, kh = h / (nh / nkv);
+    const uint4 m = meta[t];
+    const u32 len = cross ? m.w : m.y, step = nkv * (hd / 4), span = hd / 4;
+    const u64 base = (u64)(cross ? m.z : m.x) * step + kh * span;
+    const float4* keys = (const float4*)kc + base;
+    const float4* vals = (const float4*)vc + base;
+    const u32 off = (t * nh + h) * span;
+    if (tid < span) query[tid] = ((const float4*)q)[off + tid];
+    __syncthreads();
+    float mx = -1.e30f;
+    for (u32 j = tid / 8; j < len; j += 32) {
+        float a = 0.f;
+        for (u32 c = tid % 8; c < span; c += 8) {
+            float4 k = keys[j * step + c], x = query[c];
+            a += x.x * k.x + x.y * k.y + x.z * k.z + x.w * k.w;
+        }
+        const u32 mask = 255u << (lane & 24);
+        for (u32 o = 4; o; o >>= 1) a += __shfl_xor_sync(mask, a, o, 8);
+        if (!(tid % 8)) scores[j] = a;
+        mx = fmaxf(a, mx);
+    }
+    for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    if (lane == 0) red[warp] = mx;
+    __syncthreads();
+    for (int i = 0; i < 8; i++) mx = fmaxf(mx, red[i]);
+    float sum = 0.f;
+    for (u32 j = tid; j < len; j += 256) {
+        float p = __expf(scores[j] - mx);
+        scores[j] = p;
+        sum += p;
+    }
+    const float inv = 1.f / co_sum(sum, red);
+    for (u32 b = 0; b < span; b += 32) {
+        const u32 c = b + lane;
+        float4 s = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (c < span) {
+            for (u32 j = warp; j < len; j += 8) {
+                float4 v = vals[j * step + c];
+                float a = scores[j];
+                s.x += a * v.x; s.y += a * v.y; s.z += a * v.z; s.w += a * v.w;
+            }
+        }
+        part[tid] = s;
+        __syncthreads();
+        if (warp == 0 && c < span) {
+#pragma unroll
+            for (int w = 1; w < 8; w++) {
+                float4 v = part[w * 32 + lane];
+                s.x += v.x; s.y += v.y; s.z += v.z; s.w += v.w;
+            }
+            ((float4*)out)[off + c] = make_float4(s.x * inv, s.y * inv, s.z * inv, s.w * inv);
+        }
+        __syncthreads();
+    }
+}
