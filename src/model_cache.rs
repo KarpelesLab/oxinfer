@@ -410,6 +410,8 @@ pub fn entry_at(path: &Path) -> Result<Entry> {
             false
         } else if let Some(n) = cdn {
             crate::gigaam::config::cdn_ready(path, n)
+        } else if repo.as_deref().is_some_and(crate::magi2::is_repo) || crate::magi2::is_preview_dir(path) {
+            cfg!(feature = "media") && crate::magi2::preview_ready(path)
         } else if let Some(pipeline) = repo.as_deref().and_then(qwen21_pipeline) {
             pipeline.ready(path)
         } else {

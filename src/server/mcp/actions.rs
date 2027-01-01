@@ -193,7 +193,7 @@ pub(super) fn tools(_ctx: &Context<'_>) -> Vec<Value> {
     );
     inference(
         "generate_video",
-        "Start a video job. Use file IDs or data URLs for media. Frames and image references also accept image_id from generation or editing. Joi requires first_frame (portrait), accepts audio_input (speech) or seconds (silent clip), and takes an optional motion prompt. Omit other settings for Joi. LongCat avatar requires prompt and audio_input, optionally first_frame. Use 4n+1 frames (5 to 93) and 8 steps. Poll oxinfer_video_jobs with the returned id.",
+        "Start a video job. Use file IDs or data URLs for media. Frames and image references also accept image_id from generation or editing. Joi requires first_frame (portrait), accepts audio_input (speech) or seconds (silent clip), and takes an optional motion prompt. Omit other settings for Joi. LongCat avatar requires prompt and audio_input, optionally first_frame. Use 4n+1 frames (5 to 93) and 8 steps. For MAGI-2-preview use prompt, optional first_frame or image references, seconds, size and optional refine size. Poll oxinfer_video_jobs with the returned id.",
         json!({"prompt":text,"seconds":{"type":"number","minimum":0.1,"maximum":60},"frames":{"type":"integer","minimum":1,"maximum":1441},
             "size":{"type":"string","description":"WIDTHxHEIGHT in multiples of 32, e.g. 1024x576."},
             "steps":{"type":"integer","minimum":2,"maximum":200},"seed":int,"first_frame":text,"last_frame":text,"references":refs,
@@ -202,6 +202,8 @@ pub(super) fn tools(_ctx: &Context<'_>) -> Vec<Value> {
             "video_input":{"type":"string","description":"LTX input video file ID or data URL."},
             "video_conditioning":{"type":["string","object","array"],"description":"LTX IC-LoRA reference video IDs, data URLs or {url,strength} objects."},
             "conditioning_attention_mask":text,"dubit":text,
+            "negative_prompt":text,"refine":{"type":"string","description":"MAGI-2-preview second-stage WIDTHxHEIGHT, e.g. 1920x1088."},
+            "refiner_steps":{"type":"integer","minimum":1,"maximum":200},
             "response_format":{"enum":["mp4","webm","avi"]}}),
         &[],
     );

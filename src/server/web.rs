@@ -1278,7 +1278,7 @@ fn status(api: &Api, w: &WebState) -> Value {
 pub(super) fn catalog_kind(m: &crate::advisor::Model) -> Option<&'static str> {
     use crate::advisor::{Cap, Kind};
     if (!cfg!(feature = "media") && m.repo == crate::longcat_avatar::AVATAR_REPO)
-        || crate::magi2::is_repo(m.repo)
+        || (crate::magi2::is_repo(m.repo) && !(cfg!(feature = "media") && m.repo == crate::magi2::PREVIEW_REPO))
         || matches!(m.repo, crate::neutrino::REPO | crate::joi::REPO)
     {
         return None;

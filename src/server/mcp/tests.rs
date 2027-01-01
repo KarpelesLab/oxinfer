@@ -1037,3 +1037,25 @@ fn edit_a_generated_file_and_read_the_result_without_inline_media() {
     assert_eq!(inline["content"][1]["data"], crate::b64::encode(&png));
     assert!(inline["structuredContent"]["data"][0]["image_id"].is_string());
 }
+
+#[test]
+#[cfg(feature = "media")]
+fn magi_preview_is_a_video_job_and_rejects_incompatible_inputs_before_loading() {
+    let dir = TestDir::new("mcp-magi-preview");
+    let api = server(&dir, "api_key=boot;model=preview=sand-ai/MAGI-2-preview");
+    let list = rpc(
+        &api,
+        "tools/call",
+        json!({"name":"oxinfer_models","arguments":{"video_pipeline":"magi2-preview"}}),
+        "boot",
+    );
+    let row = &list["result"]["structuredContent"]["models"][0];
+    assert_eq!(row["id"], "preview", "{list}");
+    assert_eq!(row["video_pipeline"], "magi2-preview");
+    assert_eq!(row["actions"], json!(["oxinfer_generate_video"]));
+    let mut request = ApiRequest::post_json("/v1/videos", r#"{"model":"preview","prompt":"a tree","frames":5}"#);
+    request.authorization = Some("Bearer boot".into());
+    let err = send(&api, &request, 400);
+    assert!(err["error"]["message"].as_str().unwrap().contains("MAGI-2-preview"));
+    assert!(!dir.path().join("cache/sand-ai--MAGI-2-preview").exists());
+}

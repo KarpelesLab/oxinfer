@@ -31,6 +31,8 @@ use super::registry::{Kind, Loaded, Stage, VideoModel};
 #[cfg(feature = "media")]
 pub(super) mod avatar;
 use super::{Api, ApiError, ApiRequest, ApiResponse, ApiResult, Output, cluster, keys, now};
+#[cfg(feature = "media")]
+pub(super) mod magi;
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -536,8 +538,17 @@ pub(super) fn create_local(api: &Arc<Api>, req: &ApiRequest, owner: [u8; 32]) ->
     } else if crate::joi::is_repo(&api.models.find(&r.model)?.spec.source) {
         return Err(ApiError::bad(crate::joi::STATUS).param("model"));
     }
+    #[cfg(feature = "media")]
+    let magi_seconds = if magi::is_source(&api.models.find(&r.model)?.spec.source) {
+        Some(f64::from(magi::params(&r)?.seconds))
+    } else {
+        None
+    };
+    #[cfg(not(feature = "media"))]
+    let magi_seconds = None;
     let seconds = r
         .seconds
+        .or(magi_seconds)
         .or(r.frames.map(|f| f as f64 / crate::minimax_h3::video::FPS as f64))
         .unwrap_or(if joi.is_some() { 5.0 } else { 124.0 / 24.0 });
     #[cfg(feature = "media")]
@@ -697,6 +708,8 @@ fn run(api: &Api, j: &Job, r: Request) -> ApiResult<()> {
         VideoModel::Ltx(l) => run_ltx(j, &r, l)?,
         #[cfg(feature = "media")]
         VideoModel::Avatar(model) => avatar::run(j, &r, model)?,
+        #[cfg(feature = "media")]
+        VideoModel::Magi(model) => magi::run(j, &r, model)?,
     };
     let format = r.format;
     drop(lease);

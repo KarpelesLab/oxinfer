@@ -15,6 +15,48 @@ Apache-2.0, Copyright 2026 SandAI): `inference/model/magi2_preview.py`, `magi2_r
 `inference/pipeline/{inference_engine,sampler,preview_data_proxy,refiner_data_proxy}.py`,
 `inference/model/qwen35.py`. Code: `src/magi2/` (`oxinfer::magi2`), CLI `src/magi2_cli.rs`.
 
+## Serving the preview
+
+A server built with `media` can run `sand-ai/MAGI-2-preview` as an asynchronous
+video job. Review [memory requirements](#memory-and---quant) and allow about
+302 GB of disk space for the complete release. A server download includes
+the image encoder and refiner. You can also give a local release folder.
+
+```sh
+oxinfer serve --listen 127.0.0.1:8080 --model film=sand-ai/MAGI-2-preview,quant=q4
+```
+
+In another terminal, start a small job and keep the returned `id`.
+
+```sh
+curl -s localhost:8080/v1/videos -H 'Content-Type: application/json' -d '{
+  "model":"film","prompt":"Rain falls on a pond, with the sound of raindrops.",
+  "size":"448x256","seconds":2,"steps":20,"seed":42
+}'
+```
+
+The defaults are 896×512, 10 seconds, 100 steps and seed 42. Set `seconds`
+for the duration and use multiples of 32 for each side. Supply an optional
+`negative_prompt`. For image guidance use either `first_frame` or an array
+of images in `references`. For the second stage set `refine` to a size such
+as `1920x1088`. It doubles the frame rate and adds `refiner_steps` (default
+5) to the progress total. Local releases need `vae/Wan2.2_VAE.pth` for
+images and `refiner/` for refinement.
+
+Poll `GET /v1/videos/{id}`. Once complete, `GET /v1/videos/{id}/content`
+returns the video with sound. Add `?variant=audio` for WAV or
+`?variant=thumbnail` for PNG. `POST /v1/videos/{id}/cancel` stops the
+job between stages or transformer passes. [MCP](mcp.md) exposes the
+same fields through `oxinfer_generate_video` and the job through
+`oxinfer_video_jobs`. The pipeline name is `magi2-preview`.
+
+A loaded preview reserves its estimated memory and keeps the release
+location and settings. Each job loads the weights in stages, freeing the
+text encoder before the transformer runs. Model options include `device`,
+`steps`, `quant` for the routed experts (default `q4`) and `text_quant` for
+the text encoder (default `bf16`). Full MAGI-2 and W3A8 have no server
+pipeline.
+
 ## The math (preview)
 
 ### Sizes

@@ -207,6 +207,12 @@ impl ModelSpec {
         {
             bail!("{source}: LongCat-Video-Avatar requires the media feature (docs/longcat-avatar.md)");
         }
+        #[cfg(not(feature = "media"))]
+        if source.trim_end_matches('/').eq_ignore_ascii_case(crate::magi2::PREVIEW_REPO)
+            || crate::magi2::is_preview_dir(std::path::Path::new(source))
+        {
+            bail!("{source}: MAGI-2-preview video jobs require the media feature (docs/magi2.md)");
+        }
         // A preset of the catalog (`kromoss-famegrid`): its base model with `preset=ID`, which the
         // pipeline expands into its LoRAs and generation defaults.
         if let Some(p) = crate::advisor::preset(source)
@@ -1754,6 +1760,10 @@ impl Api {
         #[cfg(feature = "media")]
         if video::avatar::is_source(source) {
             return Some(crate::longcat_avatar::PIPELINE);
+        }
+        #[cfg(feature = "media")]
+        if video::magi::is_source(source) {
+            return Some(video::magi::PIPELINE);
         }
         if crate::ltx::is_repo(source) || self.models.path_of(&entry.spec).is_some_and(|p| crate::ltx::is_ltx(&p)) {
             return Some("ltx");

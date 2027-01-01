@@ -2063,6 +2063,7 @@ const LAYOUTS: &[Layout] = &[
     crate::zonos::repo_files,
     crate::ltx::repo_files,
     crate::longcat_avatar::repo_files,
+    crate::magi2::repo_files,
 ];
 
 /// Parts of a model that its family's loader reads from the same repository beside the

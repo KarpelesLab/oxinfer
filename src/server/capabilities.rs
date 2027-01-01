@@ -221,7 +221,7 @@ fn write_caps(row: &mut Value, caps: &[Cap]) {
     }
 }
 
-fn video(row: &mut Value, pipeline: &str) {
+fn video(row: &mut Value, pipeline: &str, path: Option<&Path>) {
     row["video_pipeline"] = json!(pipeline);
     match pipeline {
         "joi" => {
@@ -229,7 +229,11 @@ fn video(row: &mut Value, pipeline: &str) {
             write_caps(row, &[ImageToVideo, ImageInput, AudioInput]);
             row["modalities"] = json!({"input":["image","audio","text"],"output":["video"]});
         }
-        "h3" => {
+        "magi2-preview" if path.is_some_and(|dir| !crate::magi2::has_image_encoder(dir)) => {
+            write_caps(row, &[TextToVideo]);
+            row["modalities"] = json!({"input":["text"],"output":["video"]});
+        }
+        "h3" | "magi2-preview" => {
             write_caps(row, &[TextToVideo, ImageToVideo, ImageInput]);
             row["modalities"] = json!({"input":["text","image"],"output":["video"]});
         }
@@ -256,7 +260,12 @@ impl Api {
             }
         } else if kind == Some(Kind::Video) {
             if let Some(pipeline) = self.video_pipeline(id) {
-                video(row, pipeline);
+                let path = if pipeline == "magi2-preview" {
+                    self.models.lookup(id).and_then(|e| self.models.path_of(&e.spec))
+                } else {
+                    None
+                };
+                video(row, pipeline, path.as_deref());
             }
         } else if self.fermion(id).is_some() {
             row["runtime"] = json!("fermion");
@@ -311,12 +320,14 @@ pub(super) fn describe_cache(row: &mut Value, e: &crate::model_cache::Entry) -> 
     } else if kind == Kind::Video {
         let pipeline = if crate::ltx::is_ltx(&path) {
             "ltx"
+        } else if crate::magi2::is_preview_dir(&path) {
+            "magi2-preview"
         } else if crate::longcat_avatar::is_avatar(&path) {
             crate::longcat_avatar::PIPELINE
         } else {
             "h3"
         };
-        video(row, pipeline);
+        video(row, pipeline, Some(&path));
     } else if let Some(tasks) = Tasks::detect(
         Some(kind),
         e.repo.as_deref().unwrap_or(&e.name),

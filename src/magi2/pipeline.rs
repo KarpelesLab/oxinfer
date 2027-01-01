@@ -383,9 +383,24 @@ impl Release {
 
     /// The whole run (see the module docs). `progress(stage, step, steps)`.
     pub fn generate(&self, p: &Params, progress: &mut dyn FnMut(&str, usize, usize)) -> Result<Generated> {
+        self.generate_cancellable(p, progress, &|| false)
+    }
+
+    /// Stop between stages and before each transformer pass.
+    pub(crate) fn generate_cancellable(
+        &self,
+        p: &Params,
+        progress: &mut dyn FnMut(&str, usize, usize),
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Generated> {
         use super::config::{DitConfig, RefinerConfig};
         use crate::safetensors::ModelFiles;
         use anyhow::{Context, bail};
+        let check = || -> Result<()> {
+            anyhow::ensure!(!cancelled(), "cancelled");
+            Ok(())
+        };
+        check()?;
         let mut s = SampleConfig::preview();
         if let Some(n) = p.steps {
             s.steps = n;
@@ -417,6 +432,7 @@ impl Release {
             bail!("MAGI-2: empty prompt");
         }
         progress("text", 1, 1);
+        check()?;
         // 2. The first stage.
         let files = ModelFiles::open(&self.dir.join("preview"), false)?;
         let cfg = DitConfig::from_files(&files, DitConfig::preview())?;
@@ -444,8 +460,12 @@ impl Release {
         let a0 = noise.gauss(at * d.audio_c);
         let cout = cfg.video_in.max(cfg.audio_in);
         let (video, audio) = {
+            check()?;
             let dit = super::dit::Dit::load_with(cfg, &files, p.quant, p.expert_quant, None).context("MAGI-2 transformer")?;
-            let f = |x: &Packed| dit.forward(x);
+            let f = |x: &Packed| {
+                check()?;
+                dit.forward(x)
+            };
             let cond = Cond {
                 text: text.clone(),
                 null: null.clone(),
@@ -457,6 +477,7 @@ impl Release {
         let mut shape = [d.c, d.t, d.h, d.w];
         let mut video = video;
         let mut fps = s.fps;
+        check()?;
         // 3. The refiner.
         if let Some((rw, rh)) = p.refine {
             let (rh, rw) = (rh / s.refiner_spatial_stride, rw / s.refiner_spatial_stride);
@@ -464,13 +485,17 @@ impl Release {
             let rc = RefinerConfig::from_files(&files, RefinerConfig::release())?;
             let rf = super::refiner::Refiner::load(rc, &files, p.quant).context("MAGI-2 refiner")?;
             let grid = [2 * d.t - 1, rh, rw];
-            let f = |x: &Packed| rf.forward(x, grid);
+            let f = |x: &Packed| {
+                check()?;
+                rf.forward(x, grid)
+            };
             video = refine(&f, cout, &text, &null, &video, &d, (rh, rw), &s, &mut noise, &mut |i, n| {
                 progress("refiner", i, n)
             })?;
             shape = [d.c, grid[0], rh, rw];
             fps *= 2.0;
         }
+        check()?;
         // 4. Decoding.
         let mut out = Generated {
             video_latent: video,
@@ -487,6 +512,7 @@ impl Release {
             Ok(f) => out.frames = Some(f),
             Err(e) => out.decode_error = Some(format!("{e:#}")),
         }
+        check()?;
         if !out.audio_latent.is_empty() {
             match super::load_audio_decoder(&self.dir.join("stable-audio-open-1.0"), super::AudioDecoderKind::StableAudio)
                 .and_then(|dec| dec.decode(&out.audio_latent, out.audio_latent.len() / d.audio_c))

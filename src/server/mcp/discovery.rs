@@ -30,7 +30,7 @@ pub(super) fn tools(ctx: &Context<'_>) -> Vec<Value> {
         "description":"Omit cluster and local details. Resolve each model's action_set in the page's action_sets. Locations use unique member names or IDs."});
     models["min_context"] =
         json!({"type":"integer","minimum":1,"description":"Minimum advertised conversation length in tokens. Excludes unknown limits."});
-    models["video_pipeline"] = json!({"enum":["h3","ltx","joi",crate::longcat_avatar::PIPELINE],"description":"Video pipeline behind a served ID, including aliases."});
+    models["video_pipeline"] = json!({"enum":["h3","ltx","joi","magi2-preview",crate::longcat_avatar::PIPELINE],"description":"Video pipeline behind a served ID, including aliases."});
     models["sort"] = json!({"enum":["id","availability"],"default":"id","description":"Availability prefers usable models, then loaded, then downloaded. Ties use ID order."});
     if ctx.admin || ctx.user {
         models["cached"] = cached.clone();
@@ -836,6 +836,16 @@ mod tests {
         assert_eq!(find(crate::neutrino::REPO), json!([]));
         assert_eq!(find(crate::joi::REPO), json!([]));
         assert_eq!(find(crate::groova::REPO), json!([]));
+        assert_eq!(find(crate::magi2::FULL_REPO), json!([]));
+        assert_eq!(find(crate::magi2::W3A8_REPO), json!([]));
+        assert_eq!(
+            find(crate::magi2::PREVIEW_REPO),
+            if cfg!(feature = "media") {
+                json!(["oxinfer_generate_video"])
+            } else {
+                json!([])
+            }
+        );
         assert_eq!(actions(Some("chat"), &[], None, true), json!(["oxinfer_chat"]));
         for mode in ["image", "sky", "scene"] {
             assert_eq!(actions(Some("image"), &[], Some(mode), false), json!(["oxinfer_edit_image"]));

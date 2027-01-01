@@ -169,6 +169,8 @@ pub(crate) enum VideoModel {
     Ltx(Box<crate::ltx::Pipeline>),
     #[cfg(feature = "media")]
     Avatar(Box<super::video::avatar::Model>),
+    #[cfg(feature = "media")]
+    Magi(super::video::magi::Model),
 }
 /// A loaded model.
 pub(crate) enum Loaded {
@@ -378,6 +380,8 @@ impl Entry {
                 match m.kind {
                     crate::advisor::Kind::Embedding => Some((Kind::Embedding, None)),
                     crate::advisor::Kind::Image if m.repo.starts_with("deepseek-ai/Janus") => Some((Kind::Image, Some(ImageKind::Janus))),
+                    #[cfg(feature = "media")]
+                    crate::advisor::Kind::Video if m.repo == crate::magi2::PREVIEW_REPO => Some((Kind::Video, None)),
                     crate::advisor::Kind::Video if !crate::magi2::is_repo(m.repo) => Some((Kind::Video, None)),
                     crate::advisor::Kind::Chat if m.repo == crate::neutrino::REPO => Some((Kind::Chat, None)),
                     crate::advisor::Kind::Segmentation => Some((Kind::Segmentation, None)),
@@ -1005,6 +1009,10 @@ impl Registry {
         #[cfg(feature = "media")]
         if super::video::avatar::is_source(&spec.source) {
             return super::video::avatar::cached(spec, self.cache_dir.as_deref()).is_some();
+        }
+        #[cfg(feature = "media")]
+        if super::video::magi::is_source(&spec.source) {
+            return super::video::magi::cached(&spec.source, self.cache_dir.as_deref()).is_some();
         }
         if crate::neutrino::is_repo(&spec.source) || crate::joi::is_repo(&spec.source) {
             return false;
@@ -1696,11 +1704,15 @@ impl Registry {
         if let Some(d) = *lock(&e.detected) {
             return Ok(d);
         }
+        #[cfg(feature = "media")]
+        if super::video::magi::is_source(&e.spec.source) {
+            return Ok((Kind::Video, None));
+        }
         if crate::magi2::is_repo(&e.spec.source) {
             if crate::magi2::is_w3a8(Path::new(&e.spec.source)) {
                 bail!("{}", crate::magi2::W3A8_STATUS);
             }
-            bail!("MAGI-2 has no video server route. Run sand-ai/MAGI-2-preview with the CLI (docs/magi2.md).");
+            bail!("only MAGI-2-preview can serve video jobs. Use sand-ai/MAGI-2-preview with the media feature (docs/magi2.md)");
         }
         let given = e.spec.option("kind").and_then(Kind::parse);
         let d = match given {
@@ -2317,6 +2329,10 @@ fn load_image(ik: ImageKind, src: &str, opts: &[(&str, &str)], cache_dir: Option
 fn load_video(spec: &ModelSpec, opts: &[(&str, &str)], cache_dir: Option<&Path>) -> Result<VideoModel> {
     let src = spec.source.as_str();
     #[cfg(feature = "media")]
+    if super::video::magi::is_source(src) {
+        return Ok(VideoModel::Magi(super::video::magi::Model::load(src, opts, cache_dir)?));
+    }
+    #[cfg(feature = "media")]
     if super::video::avatar::is_source(src) {
         return Ok(VideoModel::Avatar(Box::new(super::video::avatar::Model::load(spec, cache_dir)?)));
     }
@@ -2512,6 +2528,10 @@ pub(crate) fn detect_path(path: &Path, source: &str) -> (Kind, Option<ImageKind>
             (Kind::Chat, None)
         };
     }
+    #[cfg(feature = "media")]
+    if crate::magi2::is_preview_dir(path) {
+        return (Kind::Video, None);
+    }
     if crate::minimax_h3::video::is_h3_video(path) || crate::ltx::is_ltx(path) || crate::longcat_avatar::is_avatar(path) {
         return (Kind::Video, None);
     }
@@ -2626,6 +2646,10 @@ fn local_path(source: &str, cache_dir: Option<&Path>) -> Option<PathBuf> {
             .join(hunyuan_world::REPO.replace('/', "--"));
         return hunyuan_world::is_world(&dir).then_some(dir);
     }
+    #[cfg(feature = "media")]
+    if super::video::magi::is_source(source) {
+        return super::video::magi::cached(source, cache_dir);
+    }
     if let Some(name) = cdn_name(source) {
         let dir = crate::model_cache::root(cache_dir).join(format!("gigaam--{name}"));
         return crate::gigaam::config::cdn_ready(&dir, name).then_some(dir);
@@ -2698,6 +2722,12 @@ fn estimate(spec: &ModelSpec, cache_dir: Option<&Path>) -> u64 {
             + disk_bytes(&src.base.join("vae"), 0)
             + weight_bytes(&src.base.join("text_encoder"), spec.option("text_quant").or(spec.option("quant")))
                 .max(disk_bytes(&src.avatar.join("whisper-large-v3"), 0));
+    }
+    #[cfg(feature = "media")]
+    if super::video::magi::is_source(&spec.source)
+        && let Some(m) = crate::advisor::lookup(crate::magi2::PREVIEW_REPO)
+    {
+        return (crate::advisor::memory_of(m, spec.option("quant").or(Some("q4"))) * 1e9) as u64;
     }
     // Ora's file size measures the trellises. Admission must budget for
     // the reconstructed projections, including for a renamed directory.

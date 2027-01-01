@@ -141,7 +141,7 @@ To find a chat model for a tool-using agent, call `oxinfer_models` with
 - `sort` defaults to `id`. With `availability`, usable models come first,
   then residency and download status break ties, followed by ID. With
   `member`, residency refers to that member. Sorting happens before paging.
-- `video_pipeline` accepts `h3`, `ltx`, `joi` and `longcat-avatar`. For
+- `video_pipeline` accepts `h3`, `ltx`, `magi2-preview`, `joi` and `longcat-avatar`. For
   example, `{"video_pipeline":"joi","loaded":true}` finds loaded Joi
   aliases without relying on their names.
 - `listed` means configured. `usable` includes routable models that the
@@ -267,7 +267,7 @@ generation services for others.
 ## Run inference
 
 For video aliases, check `video_pipeline` in `oxinfer_models`. It identifies
-`joi`, `longcat-avatar`, `ltx` or `h3` even when a user key cannot see the source.
+`joi`, `longcat-avatar`, `magi2-preview`, `ltx` or `h3` even when a user key cannot see the source.
 After generation check `variants` for separate downloads. A video with an
 embedded soundtrack can have `has_audio: true` and no WAV.
 
@@ -291,7 +291,7 @@ emitted by a chat model are for the caller to handle.
 | `oxinfer_voices`, `oxinfer_speech` | List voices with `model` alone. Synthesize `input` with an optional `voice` as WAV |
 | `oxinfer_segment` | [Find matching objects](sam3.md) with an `image` and `prompt`. Choose `response_format` of `json`, `boxes`, `png` or `cutout` |
 | `oxinfer_isolate_audio`, `oxinfer_depth`, `oxinfer_ocr` | `file`. For video depth set `kind` to `video` |
-| `oxinfer_generate_video` | For [Joi](joi.md) supply `first_frame`, optional `audio_input` and an optional motion prompt. [LongCat avatar](longcat-avatar.md#serving-a-talking-avatar) needs `audio_input` plus `prompt`, with optional `first_frame`, `frames` and `segments`. Other pipelines require `prompt` and may take `first_frame`, `last_frame`, `references` or LTX `audio_input`. Keep the returned job ID |
+| `oxinfer_generate_video` | For [Joi](joi.md) supply `first_frame`, optional `audio_input` and an optional motion prompt. [LongCat avatar](longcat-avatar.md#serving-a-talking-avatar) needs `audio_input` plus `prompt`, with optional `first_frame`, `frames` and `segments`. [MAGI-2-preview](magi2.md#serving-the-preview) takes `prompt`, optional `first_frame` or image `references`, `seconds`, `size`, `negative_prompt` and optional `refine` size with `refiner_steps`. Other pipelines require `prompt` and may take `first_frame`, `last_frame`, `references` or LTX `audio_input`. Keep the returned job ID |
 
 ### Transfer media without putting bytes in the conversation
 

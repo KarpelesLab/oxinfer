@@ -50,6 +50,52 @@ pub const FULL_TEXT_REPO: &str = "Qwen/Qwen3.5-27B";
 pub const FULL_DECODER_REPO: &str = "sand-ai/MAGI-2-TurboVAED";
 pub const FULL_AUDIO_REPO: &str = "earlab/EAR_VAE";
 
+/// A server download includes the optional refiner and image encoder.
+#[cfg(feature = "hf")]
+pub(crate) fn repo_files(names: &[&str]) -> Option<Vec<String>> {
+    if !names.contains(&"preview/model.safetensors.index.json") || !names.contains(&"text_encoder/tokenizer.json") {
+        return None;
+    }
+    Some(
+        names
+            .iter()
+            .filter(|n| {
+                n.split_once('/').is_some_and(|(part, _)| {
+                    matches!(
+                        part,
+                        "preview" | "text_encoder" | "turbo_vae" | "stable-audio-open-1.0" | "refiner" | "vae"
+                    )
+                })
+            })
+            .map(|n| n.to_string())
+            .collect(),
+    )
+}
+
+pub(crate) fn is_preview_dir(dir: &Path) -> bool {
+    dir.join("preview/model.safetensors.index.json").is_file()
+}
+
+#[cfg(feature = "server")]
+pub(crate) fn has_image_encoder(dir: &Path) -> bool {
+    dir.join("vae/Wan2.2_VAE.pth").is_file()
+}
+
+/// The separately downloaded CLI components can also form a complete
+/// text-to-video release. Image encoding and refinement are optional.
+pub(crate) fn preview_ready(dir: &Path) -> bool {
+    let preview = dir.join("preview");
+    let index = preview.join("model.safetensors.index.json");
+    index.metadata().is_ok_and(|m| m.is_file() && m.len() <= 16 << 20)
+        && crate::safetensors::indexed_shards(&preview, &index).is_ok_and(|v| !v.is_empty() && v.iter().all(|p| p.is_file()))
+        && crate::model_cache::has_base(&dir.join("text_encoder"))
+        && dir.join("text_encoder/tokenizer.json").is_file()
+        && dir.join("stable-audio-open-1.0/model_config.json").is_file()
+        && dir.join("stable-audio-open-1.0/model.safetensors").is_file()
+        && ((dir.join("turbo_vae/TurboV3-Wan22-TinyShallow_7_7.json").is_file() && dir.join("turbo_vae/checkpoint.ckpt").is_file())
+            || (dir.join("turbo_vae/config.json").is_file() && dir.join("turbo_vae/model.safetensors").is_file()))
+}
+
 /// Whether `spec` names one of MAGI-2's repositories.
 pub fn is_repo(spec: &str) -> bool {
     [PREVIEW_REPO, FULL_REPO, W3A8_REPO]
@@ -79,7 +125,7 @@ pub fn is_w3a8(path: &Path) -> bool {
 /// `text_encoder/`), or MAGI-2's (`model.safetensors.index.json` with `block.layers` names and
 /// `pre_adapter` tensors at the top).
 pub fn is_release_dir(dir: &Path) -> bool {
-    dir.join("preview").join("model.safetensors.index.json").is_file()
+    is_preview_dir(dir)
         || (dir.join("model.safetensors.index.json").is_file()
             && std::fs::read_to_string(dir.join("model.safetensors.index.json")).is_ok_and(|s| s.contains("pre_adapter.video_embedder")))
 }
