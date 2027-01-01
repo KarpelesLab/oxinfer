@@ -114,6 +114,9 @@ await assert.rejects(loadFromFolder(g, [...root, file('other/tokenizer.json', '{
 // Fetch exposes decoded bytes, even when headers carry the wire length.
 const originalFetch = globalThis.fetch;
 const imageOptions = (query) => wasmImageOptions(new URLSearchParams(query));
+assert.equal(imageOptions('sampler=lcm').sampler, 'lcm');
+assert.equal(wasmImageOptions(new URLSearchParams(), true, 'lcm').sampler, 'lcm');
+assert.equal(wasmImageOptions(new URLSearchParams('sampler=euler'), true, 'lcm').sampler, 'euler');
 assert.deepEqual(imageOptions(''), { sampler: 'euler_a', promptSyntax: 'plain', imageGuidance: undefined });
 assert.deepEqual(imageOptions('sampler=euler_ancestral_trailing&prompt_syntax=compel_truncate&image_guidance=0'), {
   sampler: 'euler_a_trailing', promptSyntax: 'compel-truncate', imageGuidance: 0,

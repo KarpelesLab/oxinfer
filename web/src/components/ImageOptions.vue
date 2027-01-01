@@ -19,7 +19,7 @@ const nemo = [
 const sr = [['creativity', 'Creativity (0–8)'], ['one_step_t', 'Timestep'], ['overlap', 'Tile overlap']];
 const groups = {
   'Stable Diffusion': [
-    ['sampler', 'Sampler', ['euler', 'euler_a', 'euler_trailing', 'euler_a_trailing']],
+    ['sampler', 'Sampler', ['euler', 'euler_a', 'euler_trailing', 'euler_a_trailing', 'lcm']],
     ['prompt_syntax', 'Prompt syntax', ['plain', 'compel', 'compel-truncate']],
   ],
   'Qwen Image': [['background', 'Background', ['auto', 'transparent', 'opaque']], ['true_cfg_scale', 'True CFG scale']],
@@ -46,7 +46,7 @@ const groups = {
       <input v-else type="number" step="any" class="field" v-model="options[key]" />
     </label>
     <template v-if="family === 'Stable Diffusion'">
-      <p class="hint">Euler ancestral (euler_a) adds fresh noise each step. Use trailing timesteps for distillations such as SDXL-Lightning. Compel supports weighted prompts such as (red fox)1.3.</p>
+      <p class="hint">Euler ancestral (euler_a) adds fresh noise each step. Use trailing timesteps for distillations such as SDXL-Lightning. Choose lcm with an LCM-LoRA for four steps at guidance 1. Compel supports weighted prompts such as (red fox)1.3.</p>
       <template v-if="props.editing">
         <label class="block">Image guidance (InstructPix2Pix only)
           <input type="number" min="0" step="any" class="field" placeholder="1.5" v-model="options.image_guidance" />

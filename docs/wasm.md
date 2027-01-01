@@ -34,20 +34,20 @@ always read into memory.
 server has: see [The web GUI on this machine](web.md).)
 
 The site has a Chat mode and an Image mode. Image mode loads SD 1.5 with the LCM-LoRA by default
-(2.1 GB of fp16 weights plus 135 MB from Hugging Face; 4 Euler ancestral steps without guidance,
-about 8 s per 512x512 image in Chrome on the M5 Max with the machine busy, 63 dB from the native
-Metal image); SD-Turbo (2.6 GB, one step) is the other preset, and a custom model can take LoRA
-files too (`?lora=org/name/file.safetensors:0.8`, comma separated). With the LCM-LoRA, plain Euler
-leaves speckle noise in the image: LCM is trained to be re-noised between steps, as the ancestral
-sampler does. A third preset, InstructPix2Pix (with the same LCM-LoRA, 4 steps), edits an
+(2.1 GB of fp16 weights plus 135 MB from Hugging Face). It uses four LCM steps without
+classifier-free guidance. To reproduce the earlier preset, pass `?mode=image&sampler=euler_a`
+(four Euler ancestral steps, about 8 s per 512x512 image on a busy M5 Max in Chrome).
+SD-Turbo (2.6 GB) uses one step. A custom model can take LoRA files too
+(`?lora=org/name/file.safetensors:0.8`, comma separated). A third preset, InstructPix2Pix (with the same LCM-LoRA, 4 steps), edits an
 uploaded picture by instruction, and every model takes an input image and a mask (image-to-image,
 inpainting; see [Editing images](stable-diffusion.md#editing-images)); headless Chrome produced the same edit as the
 native build. Diffusion weights stay in JavaScript memory and the module converts
 them tensor by tensor, so only the bf16 copy counts against the 4 GiB of wasm memory.
 
 In **Settings**, choose the sampler and prompt syntax for each image or edit. Standalone links
-accept `?mode=image&sampler=euler_a_trailing&prompt_syntax=compel`. The four samplers are
-`euler`, `euler_a` (default), `euler_trailing` and `euler_a_trailing`. Trailing spacing
+accept `?mode=image&sampler=euler_a_trailing&prompt_syntax=compel`. Samplers include
+`euler`, `euler_a` (default for custom models), `euler_trailing`, `euler_a_trailing`
+and `lcm` (default on the two LCM-LoRA presets). Trailing spacing
 starts at the final training timestep. Prompt syntax defaults to `plain`. Use `compel`
 for weights like `fox++` or `(green pines)1.3` and multi-chunk prompts, or
 `compel-truncate` for the same syntax with one chunk. This applies to both prompts.

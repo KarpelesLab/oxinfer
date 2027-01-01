@@ -24,8 +24,7 @@ const emit = defineEmits(['storage', 'manage']);
 
 const WASM_URL = `${import.meta.env.BASE_URL}oxinfer.wasm`;
 // Presets carry their own sampling defaults: the LCM-LoRA makes SD 1.5 a 4-step model without
-// guidance (with Euler ancestral: plain Euler leaves speckle noise, since LCM is trained to be
-// re-noised between steps), SD-Turbo is a 1-step one.
+// guidance. SD-Turbo uses a single Euler ancestral step.
 const PRESETS = {
   sd15: {
     repo: 'stable-diffusion-v1-5/stable-diffusion-v1-5',
@@ -33,7 +32,7 @@ const PRESETS = {
     loras: ['latent-consistency/lcm-lora-sdv1-5/pytorch_lora_weights.safetensors'],
     steps: 4,
     guidance: 1,
-    ancestral: true,
+    sampler: 'lcm',
   },
   turbo: { repo: 'stabilityai/sd-turbo', name: 'SD-Turbo', loras: [], steps: 1, guidance: 0, ancestral: true },
   // InstructPix2Pix is a fine-tuned SD 1.5, so the SD 1.5 LCM-LoRA applies too: 4 steps instead
@@ -44,7 +43,7 @@ const PRESETS = {
     loras: ['latent-consistency/lcm-lora-sdv1-5/pytorch_lora_weights.safetensors'],
     steps: 4,
     guidance: 1,
-    ancestral: true,
+    sampler: 'lcm',
   },
 };
 const params = new URLSearchParams(location.search);
@@ -227,7 +226,7 @@ async function load() {
   try {
     if (gpuHost) gpuHost.device.destroy();
     const preset = PRESETS[source.value];
-    const settings = wasmImageOptions(params, preset?.ancestral);
+    const settings = wasmImageOptions(params, preset?.ancestral, preset?.sampler);
     // Ask for an adapter directly: the page's own probe may still be running.
     gpuHost = useGpu.value && hasJspi ? await WebGpuHost.create(props.log) : null;
     engine = await Oxinfer.create(WASM_URL, { gpu: gpuHost, log: props.log });
@@ -249,7 +248,7 @@ async function load() {
     engine.sdLoad('/model', fixed, { adapters, loraCache: warmBlend.value ? 1 : 0 });
     if (params.get('check') === '1') engine.gpuCheckEnable();
     session.value = new WasmImage(engine);
-    const d = preset || engine.sdDefaults();
+    const d = settings.sampler === 'lcm' ? { steps: 4, guidance: 1 } : preset || engine.sdDefaults();
     steps.value = Number(params.get('steps') || d.steps);
     guidance.value = Number(params.get('guidance') ?? d.guidance);
     sampler.value = settings.sampler;
@@ -685,6 +684,7 @@ onMounted(async () => {
         <template v-if="!native">
           <label class="inline">Sampler
             <select v-model="sampler" :disabled="busy">
+              <option value="lcm">LCM (LCM-LoRA)</option>
               <option value="euler">Euler</option>
               <option value="euler_a">Euler ancestral</option>
               <option value="euler_trailing">Euler (trailing)</option>

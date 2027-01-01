@@ -928,7 +928,7 @@ export class Oxinfer {
   /// For InstructPix2Pix, imageGuidance overrides sdSetInput's value for this image.
   /// Resolves to { width, height, rgb: Uint8Array }.
   async sdGenerate({
-    prompt, negative = '', steps = 1, guidance = 0, seed = 0, width = 512, height = 512, ancestral = true, loras = [],
+    prompt, negative = '', steps, guidance, seed = 0, width = 512, height = 512, ancestral = true, loras = [],
     sampler, promptSyntax = 'plain', imageGuidance,
   }, onProgress) {
     if (!Array.isArray(loras)) throw new Error('loras must be an array');
@@ -936,6 +936,8 @@ export class Oxinfer {
       throw new Error('Image guidance must be finite and nonnegative');
     }
     const name = sampler ?? (ancestral ? 'euler_a' : 'euler');
+    steps ??= name === 'lcm' ? 4 : 1;
+    guidance ??= name === 'lcm' ? 1 : 0;
     const extended = promptSyntax !== 'plain' || imageGuidance != null || !['euler', 'euler_a', 'euler_ancestral'].includes(name);
     if (extended && !this.sdGenerateRequestRaw) throw new Error('This wasm module does not support extended SD options');
     if (!extended && loras.length && !this.sdGenerateWithLorasRaw) throw new Error('This wasm module does not support selectable LoRAs');

@@ -12,10 +12,10 @@ import { readSse } from './api.js';
 
 // Parse standalone links before downloading the model. Canonicalize the aliases
 // accepted by the SD pipeline so the corresponding picker entry stays selected.
-export function wasmImageOptions(params, ancestral = true) {
-  const sampler = (params.get('sampler') ?? (ancestral ? 'euler_a' : 'euler')).replace(/^euler_ancestral(?=_trailing$|$)/, 'euler_a');
-  if (!['euler', 'euler_a', 'euler_trailing', 'euler_a_trailing'].includes(sampler)) {
-    throw new Error('Choose a sampler from euler, euler_a, euler_trailing or euler_a_trailing.');
+export function wasmImageOptions(params, ancestral = true, fallback) {
+  const sampler = (params.get('sampler') ?? fallback ?? (ancestral ? 'euler_a' : 'euler')).replace(/^euler_ancestral(?=_trailing$|$)/, 'euler_a');
+  if (!['euler', 'euler_a', 'euler_trailing', 'euler_a_trailing', 'lcm'].includes(sampler)) {
+    throw new Error('Choose a sampler from euler, euler_a, euler_trailing, euler_a_trailing or lcm.');
   }
   const syntax = params.get('prompt_syntax')?.trim().toLowerCase().replace('_', '-');
   const promptSyntax = !syntax || syntax === 'none' ? 'plain' : syntax;

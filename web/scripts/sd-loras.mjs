@@ -68,6 +68,10 @@ for (const loraCache of [0, 1]) {
   assert.deepEqual(steps, [[1, 2], [2, 2]]);
   assert.notDeepEqual(trailing, euler);
   assert.notDeepEqual(await run({ sampler: 'euler_a_trailing' }), trailing);
+  const lcm = await run({ sampler: 'lcm', steps: 4, guidance: 1 });
+  assert.deepEqual(await run({ sampler: 'lcm', steps: undefined, guidance: undefined }), lcm);
+  assert.notDeepEqual(await run({ sampler: 'euler_a', steps: 4, guidance: 1 }), lcm);
+  await assert.rejects(run({ sampler: 'lcm', steps: 51 }), /at most 50/);
   const weighted = await run({ promptSyntax: 'compel' });
   assert.notDeepEqual(weighted, ancestral);
   assert.notDeepEqual(await run({ promptSyntax: 'compel-truncate' }), weighted);
