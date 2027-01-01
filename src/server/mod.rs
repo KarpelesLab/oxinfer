@@ -79,6 +79,9 @@ pub mod watch;
 pub mod web;
 mod world;
 
+// Long-running local inference loops poll the current HTTP client's cancellation
+// state, including disconnects that only become visible when explicitly checked.
+pub(crate) use activity::cancelled as request_cancelled;
 pub use activity::{RequestInfo, Stage as RequestStage};
 pub use keys::Role as KeyRole;
 pub use peer::PeerSpec;

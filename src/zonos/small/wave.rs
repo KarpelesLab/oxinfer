@@ -13,7 +13,7 @@ use anyhow::{Result, ensure};
 use attention::Attention;
 use reference::Reference;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 const RATE: usize = 44100;
 const FRAME: usize = 2940;
@@ -33,7 +33,7 @@ pub struct Wave {
 }
 
 fn check(cancel: &AtomicBool) -> Result<()> {
-    ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+    ensure!(!super::cancelled(cancel), "cancelled");
     Ok(())
 }
 

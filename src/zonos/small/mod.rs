@@ -109,6 +109,16 @@ impl Default for Text {
     }
 }
 
+// Also probe the current HTTP connection at row and encoder tile boundaries.
+// Outside a server request the per-instance cancellation handle suffices.
+fn cancelled(flag: &AtomicBool) -> bool {
+    #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+    if crate::server::request_cancelled() {
+        return true;
+    }
+    flag.load(Ordering::Relaxed)
+}
+
 /// Memory-mapped Small backbone with independent, lazily opened input and output codecs.
 /// A plain chat request touches neither codec.
 pub struct Small {
@@ -199,7 +209,7 @@ impl Small {
         );
         let mut hidden = Vec::new();
         for (i, rows) in p.rows.chunks(CHUNK).enumerate() {
-            ensure!(!self.cancel.load(Ordering::Relaxed), "cancelled");
+            ensure!(!cancelled(&self.cancel), "cancelled");
             let start = i * CHUNK;
             let local: Vec<_> = p
                 .overrides
@@ -251,7 +261,7 @@ impl Small {
         let mut ids = Vec::new();
         let mut count = 0;
         loop {
-            ensure!(!self.cancel.load(Ordering::Relaxed), "cancelled");
+            ensure!(!cancelled(&self.cancel), "cancelled");
             let id = sampler.text(&self.lm.text(&h), question.is_none())?;
             count += 1;
             if id == prompt::END {
@@ -331,7 +341,7 @@ impl Small {
             let first = recent.len();
             let mut end = None;
             let n = loop {
-                if self.cancel.load(Ordering::Relaxed) {
+                if cancelled(&self.cancel) {
                     finish = StopReason::Cancelled;
                     break (recent.len() - first).saturating_sub(9).min(end.unwrap_or(limit));
                 }
@@ -403,18 +413,24 @@ impl Small {
 }
 
 #[cfg(test)]
+pub(crate) fn write_test_bundle(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let json = crate::inkling::tiny::byte_tokenizer(&["<|endoftext|>"], 256).to_string();
+    lm::tiny::write(&dir.join("backbone-q4_0.gguf"), &json)?;
+    super::tiny::write_codec_sized(&dir.join("zac.gguf"), 10, 4096, 44100)?;
+    for name in ["wave-encoder.gguf", "refcomp.gguf"] {
+        std::fs::write(dir.join(name), [0])?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn small_end_to_end_without_published_weights() -> Result<()> {
         let dir = crate::testdir::path("zonos-small-runtime");
-        std::fs::create_dir_all(&dir)?;
-        let json = crate::inkling::tiny::byte_tokenizer(&["<|endoftext|>"], 256).to_string();
-        lm::tiny::write(&dir.join("backbone-q4_0.gguf"), &json)?;
-        super::super::tiny::write_codec_sized(&dir.join("zac.gguf"), 10, 4096, 44100)?;
-        for name in ["wave-encoder.gguf", "refcomp.gguf"] {
-            std::fs::write(dir.join(name), [0])?;
-        }
+        write_test_bundle(&dir)?;
         crate::gpu::on_cpu(|| {
             let m = Small::load(&dir.to_string_lossy(), &ZonosOptions::default())?;
             let text = Text {
