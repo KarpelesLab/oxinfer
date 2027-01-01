@@ -141,6 +141,9 @@ impl Job {
 #[derive(Default)]
 pub(crate) struct Videos {
     jobs: Mutex<Vec<Arc<Job>>>,
+    // Recent submissions through this gateway. Keep only owner digests and
+    // IDs. The worker remains authoritative for progress, cancellation and expiry.
+    remote: Mutex<Vec<([u8; 32], String)>>,
 }
 
 impl Videos {
@@ -483,7 +486,20 @@ fn media_part(api: &Api, p: &super::media::Part, ext: &str, temp: &mut TempFiles
 /// `POST /v1/videos`: checks the request, starts the job and answers with it.
 pub(super) fn create(api: &Arc<Api>, req: &ApiRequest) -> ApiResult<Output> {
     if let Some(to) = cluster::videos::worker(api, req) {
-        return cluster::videos::relay(api, req, &to, "");
+        let output = cluster::videos::relay(api, req, &to, "")?;
+        if let Output::Full(r) = &output
+            && r.status == 200
+            && let Ok(job) = serde_json::from_slice::<Value>(&r.body)
+            && let Some(id) = job["id"].as_str()
+            && cluster::videos::origin(id) == Some(to.as_str())
+        {
+            let mut recent = lock(&api.videos.remote);
+            if recent.len() >= KEEP_JOBS {
+                recent.remove(0);
+            }
+            recent.push((keys::hash_of(req.bearer()), id.to_string()));
+        }
+        return Ok(output);
     }
     create_local(api, req, keys::hash_of(req.bearer()))
 }
@@ -893,16 +909,43 @@ fn finish(j: &Job, video: crate::minimax_h3::video::Video, format: crate::minima
     Ok(())
 }
 
+pub(super) fn local_jobs(api: &Api, owner: [u8; 32]) -> Vec<Value> {
+    api.videos.prune();
+    lock(&api.videos.jobs)
+        .iter()
+        .filter(|j| j.owner == owner)
+        .map(|j| j.to_json())
+        .collect()
+}
+
 /// `GET /v1/videos`: newest first (`limit`, `after`, `order=asc|desc`).
 pub(super) fn list(api: &Api, req: &ApiRequest) -> ApiResult<Output> {
-    api.videos.prune();
     let owner = keys::hash_of(req.bearer());
-    let mut jobs: Vec<Arc<Job>> = lock(&api.videos.jobs).iter().filter(|j| j.owner == owner).cloned().collect();
+    let mut jobs = local_jobs(api, owner);
+    // One lookup per worker, outside the lock. An unavailable worker does
+    // not prevent the client seeing its local jobs or another worker's jobs.
+    let mut workers = std::collections::BTreeMap::<String, Vec<String>>::new();
+    for (who, id) in lock(&api.videos.remote).iter() {
+        if *who == owner
+            && let Some(to) = cluster::videos::origin(id)
+        {
+            workers.entry(to.to_string()).or_default().push(id.clone());
+        }
+    }
+    for (to, ids) in workers {
+        if let Ok(Output::Full(r)) = cluster::videos::relay(api, req, &to, "")
+            && r.status == 200
+            && let Ok(rows) = serde_json::from_slice::<Vec<Value>>(&r.body)
+        {
+            jobs.extend(rows.into_iter().filter(|row| ids.iter().any(|id| row["id"] == *id)));
+        }
+    }
+    jobs.sort_by_key(|j| j["created_at"].as_u64());
     if req.query_param("order").as_deref() != Some("asc") {
         jobs.reverse();
     }
     if let Some(after) = req.query_param("after")
-        && let Some(i) = jobs.iter().position(|j| j.id == after)
+        && let Some(i) = jobs.iter().position(|j| j["id"] == after)
     {
         jobs.drain(..=i);
     }
@@ -913,12 +956,11 @@ pub(super) fn list(api: &Api, req: &ApiRequest) -> ApiResult<Output> {
         .clamp(1, 100);
     let more = jobs.len() > limit;
     jobs.truncate(limit);
-    let data: Vec<Value> = jobs.iter().map(|j| j.to_json()).collect();
     Ok(Output::Full(ApiResponse::json(
         200,
         &json!({
-            "object": "list", "data": data, "has_more": more,
-            "first_id": jobs.first().map(|j| j.id.clone()), "last_id": jobs.last().map(|j| j.id.clone()),
+            "object": "list", "data": jobs, "has_more": more,
+            "first_id": jobs.first().map(|j| &j["id"]), "last_id": jobs.last().map(|j| &j["id"]),
         }),
     )))
 }

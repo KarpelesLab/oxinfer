@@ -226,6 +226,10 @@ fn remote_video_jobs_cancel_and_download_each_variant() {
     let path = submit("/v1/videos");
     assert_eq!(events(&path)["status"], "completed");
     for n in [&gateway, &worker] {
+        let list: Value = serde_json::from_slice(&call(n, "GET", "/v1/videos?limit=1", Some(&alice), &[], 200)).unwrap();
+        assert_eq!(list["first_id"], path.trim_start_matches("/v1/videos/"));
+        assert_eq!(list["has_more"], true);
+        assert_eq!(list["data"][0]["status"], "completed");
         call(n, "GET", &path, Some(&bob), &[], 404);
         call(n, "DELETE", &path, Some(&bob), &[], 404);
         call(n, "GET", &format!("{path}/events"), Some(&bob), &[], 404);
@@ -249,4 +253,7 @@ fn remote_video_jobs_cancel_and_download_each_variant() {
     call(&gateway, "GET", &format!("{path}/content?variant=bogus"), Some(&alice), &[], 400);
     call(&gateway, "DELETE", &path, Some(&alice), &[], 200);
     call(&worker, "GET", &path, Some(&alice), &[], 404);
+    let list: Value = serde_json::from_slice(&call(&gateway, "GET", "/v1/videos", Some(&alice), &[], 200)).unwrap();
+    assert_eq!(list["data"].as_array().unwrap().len(), 1);
+    assert_eq!(list["data"][0]["status"], "cancelled");
 }

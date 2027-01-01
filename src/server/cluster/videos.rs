@@ -1,6 +1,6 @@
 //! A video job runs on one member for its whole lifetime. Only a verified
 //! cluster link can supply the owner's digest and the no-download policy.
-use super::{Api, ApiError, ApiRequest, ApiResult, Output, files, ident, lock, peer};
+use super::{Api, ApiError, ApiRequest, ApiResponse, ApiResult, Output, files, ident, lock, peer};
 use crate::server::{keys, openai::responses::store, requested_model, video};
 use std::sync::Arc;
 
@@ -74,7 +74,7 @@ fn check(req: &ApiRequest, to: &str, rest: &str) -> ApiResult<()> {
         return Err(invalid());
     }
     match op {
-        None if rest.is_empty() && post => Ok(()),
+        None if rest.is_empty() && (post || get) => Ok(()),
         None if !rest.is_empty() && (get || req.method.eq_ignore_ascii_case("DELETE")) => Ok(()),
         Some("content" | "events") if get => Ok(()),
         Some("cancel") if post => Ok(()),
@@ -158,6 +158,12 @@ pub(super) fn receive(api: &Arc<Api>, req: ApiRequest, auth: Option<&str>) -> Ap
     }
     check(&req, to, rest)?;
     if rest.is_empty() {
+        if req.method.eq_ignore_ascii_case("GET") || req.method.eq_ignore_ascii_case("HEAD") {
+            return Ok(Output::Full(ApiResponse::json(
+                200,
+                &serde_json::Value::Array(video::local_jobs(api, owner)),
+            )));
+        }
         if user {
             let model = requested_model(&req).ok_or_else(invalid)?;
             if api.joi(&model).is_none() && api.models.locally_available(&model) != Some(true) {
