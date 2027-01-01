@@ -655,11 +655,25 @@ step. The prompt kernels described below also cover the GDP scan and attention.
   was only 217,020 KiB. For further weight locks the device subtracts any
   bytes it has already locked beyond the system's `Unevictable` count.
   When that count already covers the locks there is no second deduction.
-  This adjusts the headroom check both before prelocking and during a
-  request. It does not change the general model loading estimate. In the
-  4,096-token Nano check, the adjusted headroom at the end of the prompt
-  was 63.3 GiB with 44.6 GiB of experts locked. Hidden rows, logits and
-  selected positions matched the previous build exactly.
+  In the 4,096-token Nano check, the adjusted headroom at the end of
+  the prompt was 63.3 GiB with 44.6 GiB of experts locked. Hidden rows,
+  logits and selected positions matched the previous build exactly.
+
+  Later model loads, CUDA allocations and KV growth now use the same
+  estimate. On a GB10 running Linux 6.17, locking a fresh 2 GiB file
+  mapping and reading every page left `MemAvailable` unchanged at
+  123,219,004 KiB. Touching the pages before locking instead raised
+  `Unevictable` by 2 GiB. On x86-64 Linux 6.18, the kernel accounted
+  for a 1 GiB mapping in both orders.
+
+  The CUDA backend also tested a 2 GiB slice of MiniCPM5 Q4_K_M in place
+  on GB10. With 1,234,224 KiB counted as unevictable, the previous general
+  estimate exceeded the lock-aware budget by 862,928 KiB. After the change
+  the estimates agreed both during the lock and after release. They cover
+  only locks oxinfer knows about in the current process. Each headroom
+  check now reads one snapshot of `/proc/meminfo` for both the available
+  memory and the reserve. On GB10 the median cost fell from 8.5 to 4.2 µs
+  across ten batches of 5,000 checks per build in ABBA order.
 - **A step's time on a DGX Spark**, as stored, once its experts' pages are locked: 53 ms, of which the recurrent blocks 20.0, the
   routed experts 10.7, the dense feed-forwards and shared experts 9.6, the vocabulary 6.4
   and the attention blocks 2.7 (`--profile`).

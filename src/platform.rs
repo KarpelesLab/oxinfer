@@ -158,20 +158,43 @@ pub fn cpu_features() -> Vec<&'static str> {
 /// Memory oxinfer always leaves to the rest of the system: 20% of the physical memory, at most
 /// 2 GB. Loading decisions keep [`available_memory`] above it (see [`memory_headroom`]).
 pub fn memory_reserve() -> u64 {
-    total_memory().map_or(2 << 30, |t| (t / 5).min(2 << 30))
+    reserve_for(total_memory())
 }
 
-/// Memory the system could give a process now without swapping: Linux's `MemAvailable` (free
-/// memory plus reclaimable page cache); elsewhere what the OS lets this app still use (iOS), else
-/// the physical memory.
+fn reserve_for(total: Option<u64>) -> u64 {
+    total.map_or(2 << 30, |t| (t / 5).min(2 << 30))
+}
+
+// Linux can still count CUDA's locked, file-backed experts as reclaimable.
+// Ask the installed backend even during a host-only pass. The mappings live
+// until the model releases them. Do not initialize a backend just to ask.
+fn installed_locks() -> u64 {
+    if cfg!(any(target_os = "linux", target_os = "fullrust")) {
+        crate::gpu::installed().map_or(0, |b| b.locked_inplace())
+    } else {
+        0
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "fullrust", test))]
+fn meminfo_bytes(s: &str, field: &str) -> Option<u64> {
+    s.lines()
+        .find(|l| l.starts_with(field))?
+        .split_whitespace()
+        .nth(1)?
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(1024)
+}
+
+/// Memory the system could give a process now without swapping. On Linux this
+/// is `MemAvailable` less device locks still counted as reclaimable. On iOS
+/// this is the app's remaining budget, elsewhere the physical memory.
 pub fn available_memory() -> Option<u64> {
-    available_with_locks(0)
-}
-
-fn available_with_locks(_held: u64) -> Option<u64> {
     #[cfg(any(target_os = "linux", target_os = "fullrust"))]
     {
-        return available_from_meminfo(&std::fs::read_to_string("/proc/meminfo").ok()?, _held);
+        let held = installed_locks();
+        return available_from_meminfo(&std::fs::read_to_string("/proc/meminfo").ok()?, held);
     }
     #[allow(unreachable_code)]
     process_available_memory().or_else(total_memory)
@@ -183,15 +206,11 @@ fn available_with_locks(_held: u64) -> Option<u64> {
 /// difference that cannot already be in the unevictable count.
 #[cfg(any(target_os = "linux", target_os = "fullrust", test))]
 fn available_from_meminfo(s: &str, held: u64) -> Option<u64> {
-    let bytes = |name: &str| -> Option<u64> {
-        let line = s.lines().find(|l| l.starts_with(name))?;
-        line.split_whitespace().nth(1)?.parse::<u64>().ok()?.checked_mul(1024)
-    };
-    let available = bytes("MemAvailable:")?;
+    let available = meminfo_bytes(s, "MemAvailable:")?;
     if held == 0 {
         return Some(available);
     }
-    let missing = bytes("Unevictable:").map_or(0, |accounted| held.saturating_sub(accounted));
+    let missing = meminfo_bytes(s, "Unevictable:").map_or(0, |accounted| held.saturating_sub(accounted));
     Some(available.saturating_sub(missing))
 }
 
@@ -215,13 +234,44 @@ fn available_memory_accounts_for_only_missing_locks() {
 /// What a load may still take for itself: [`available_memory`] minus [`memory_reserve`]. None
 /// when the platform reports neither.
 pub fn memory_headroom() -> Option<u64> {
-    memory_headroom_after_locks(0)
+    memory_headroom_after_locks(installed_locks())
 }
 
-/// Remaining room for in-place device weights, taking account of
-/// `held` bytes of known locked mappings.
-pub(crate) fn memory_headroom_after_locks(held: u64) -> Option<u64> {
-    available_with_locks(held).map(|a| a.saturating_sub(memory_reserve()))
+/// Remaining room accounting for `held` bytes of locked mappings. The CUDA
+/// lock path already owns the lock table and must pass its count directly.
+pub(crate) fn memory_headroom_after_locks(_held: u64) -> Option<u64> {
+    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+    {
+        // One snapshot per allocation, including the total for the reserve.
+        let s = std::fs::read_to_string("/proc/meminfo").ok()?;
+        return headroom_from_meminfo(&s, _held, emulated_memory());
+    }
+    #[allow(unreachable_code)]
+    available_memory().map(|a| a.saturating_sub(memory_reserve()))
+}
+
+#[cfg(any(target_os = "linux", target_os = "fullrust", test))]
+fn headroom_from_meminfo(s: &str, held: u64, emulated: Option<u64>) -> Option<u64> {
+    let reserve = reserve_for(emulated.or_else(|| meminfo_bytes(s, "MemTotal:")));
+    Some(available_from_meminfo(s, held)?.saturating_sub(reserve))
+}
+
+#[test]
+fn allocation_headroom_counts_each_locked_page_once() {
+    // Two GiB of in-place experts on a Spark. Only part of the lock
+    // appeared in Unevictable, even after every page had been touched.
+    let gb10 = "MemTotal: 127600588 kB\nMemAvailable: 121778120 kB\nUnevictable: 1234224 kB\n";
+    assert_eq!(headroom_from_meminfo(gb10, 2 << 30, None), Some(118_818_040 * 1024));
+    assert_eq!(headroom_from_meminfo(gb10, 0, None), Some(119_680_968 * 1024));
+    // All of a 1 GiB lock already counted on x86-64. A small emulated
+    // machine keeps its own reserve even though the kernel reports 128 GiB.
+    let whole = "MemTotal: 134217728 kB\nMemAvailable: 50720884 kB\nUnevictable: 1075340 kB\n";
+    assert_eq!(
+        headroom_from_meminfo(whole, 1 << 30, Some(5 << 30)),
+        Some(50_720_884 * 1024 - (1 << 30))
+    );
+    assert_eq!(headroom_from_meminfo("MemTotal: 4096 kB\nMemAvailable: 12 kB", 0, None), Some(0));
+    assert_eq!(headroom_from_meminfo("MemTotal: 4096 kB", 0, None), None);
 }
 
 /// Whether `bytes` more of process memory leaves the system its reserve.
@@ -230,11 +280,13 @@ pub fn fits_in_memory(bytes: u64) -> bool {
 }
 
 /// Memory the system has free now, counting what it can reclaim without swapping, where the
-/// platform tells: Linux's `MemAvailable`; on Apple systems `kern.memorystatus_level` (the
+/// platform tells. On Linux this is [`available_memory`], on Apple systems `kern.memorystatus_level` (the
 /// percentage of memory free) of [`total_memory`]. None elsewhere. Unlike [`available_memory`]
 /// it does not fall back to the physical memory.
 pub fn free_memory() -> Option<u64> {
-    #[cfg(any(target_os = "linux", target_os = "android", target_os = "fullrust"))]
+    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+    return available_memory();
+    #[cfg(target_os = "android")]
     {
         let s = std::fs::read_to_string("/proc/meminfo").ok()?;
         let line = s.lines().find(|l| l.starts_with("MemAvailable:"))?;
@@ -317,23 +369,22 @@ pub fn memory_pressure() -> Option<u32> {
 /// once) answers N GiB instead: the loading decisions of a smaller machine tried on a larger one
 /// (which weights are wrapped per pass, streamed, copied: see docs/platforms.md).
 pub fn total_memory() -> Option<u64> {
+    emulated_memory().or_else(physical_memory)
+}
+
+fn emulated_memory() -> Option<u64> {
     static EMULATED: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    if let Some(m) = *EMULATED.get_or_init(|| {
+    *EMULATED.get_or_init(|| {
         let gb = std::env::var("OXINFER_EMULATE_MEM_GB").ok()?.parse::<f64>().ok()?;
         (gb > 0.0).then_some((gb * (1u64 << 30) as f64) as u64)
-    }) {
-        return Some(m);
-    }
-    physical_memory()
+    })
 }
 
 pub fn physical_memory() -> Option<u64> {
     #[cfg(any(target_os = "linux", target_os = "fullrust"))]
     {
         let s = std::fs::read_to_string("/proc/meminfo").ok()?;
-        let line = s.lines().find(|l| l.starts_with("MemTotal:"))?;
-        let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
-        return Some(kb * 1024);
+        return meminfo_bytes(&s, "MemTotal:");
     }
     #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "gpu"))]
     {
