@@ -15,6 +15,7 @@ pub(super) struct Tasks {
     pub kind: Kind,
     pub caps: Caps,
     voice_reference_text: Option<bool>,
+    pub choice_max: Option<usize>,
 }
 
 fn whisper_translation(path: &Path) -> bool {
@@ -52,6 +53,14 @@ impl Tasks {
         // also supports decisions, but generates text and has no Clef joint head.
         let known = || advisor::lookup(source);
         let clef = || source.eq_ignore_ascii_case("Cloudflare/clef-2") || path.is_some_and(crate::clef::has_head);
+        if kind.is_none_or(|k| k == Kind::Chat) {
+            if source == crate::decide::jeff::REPO || path.is_some_and(crate::decide::jeff::bundled) {
+                return Some(Self::choice(Some(crate::decide::jeff::ROUTER_LIMIT)));
+            }
+            if path.is_some_and(crate::decide::jeff::has_assets) {
+                return Some(Self::choice(None));
+            }
+        }
         let decision = || path.is_some_and(crate::decide::has_assets) || known().is_some_and(|m| m.can(Decisions) && m.can(Text));
         let kind = kind.or_else(|| {
             if clef() || decision() {
@@ -137,6 +146,7 @@ impl Tasks {
             kind,
             caps,
             voice_reference_text: None,
+            choice_max: None,
         })
     }
 
@@ -181,6 +191,7 @@ impl Tasks {
             kind: Kind::Chat,
             caps,
             voice_reference_text: None,
+            choice_max: None,
         })
     }
 
@@ -201,6 +212,16 @@ impl Tasks {
             kind: Kind::Image,
             caps,
             voice_reference_text: None,
+            choice_max: None,
+        }
+    }
+
+    pub fn choice(choice_max: Option<usize>) -> Self {
+        Self {
+            kind: Kind::Chat,
+            caps: &[Decisions, Choice],
+            voice_reference_text: None,
+            choice_max,
         }
     }
 
@@ -218,6 +239,7 @@ impl Tasks {
             kind: Kind::Chat,
             caps,
             voice_reference_text: None,
+            choice_max: None,
         }
     }
 
@@ -231,11 +253,18 @@ impl Tasks {
             kind: Kind::Speech,
             caps,
             voice_reference_text,
+            choice_max: None,
         }
     }
 
     fn describe(self, row: &mut Value) {
         write_caps(row, self.caps);
+        if self.caps.contains(&Choice) {
+            row["modalities"] = json!({"input":["text"],"output":["choice"]});
+            if let Some(max) = self.choice_max {
+                row["max_options"] = json!(max);
+            }
+        }
         if let Some(required) = self.voice_reference_text {
             row["voice_reference_text"] = json!(required);
         }
@@ -256,6 +285,7 @@ impl Tasks {
             kind: Kind::Transcription,
             caps,
             voice_reference_text: None,
+            choice_max: None,
         }
     }
 }

@@ -398,6 +398,28 @@ pub(crate) struct Entry {
     split: Mutex<Option<(String, u64)>>,
 }
 
+fn spec_tasks(spec: &ModelSpec, kind: Option<Kind>, path: Option<&Path>) -> Option<Tasks> {
+    use crate::decide::jeff;
+    if kind.is_none_or(|k| k == Kind::Chat)
+        && let Some(adapter) = spec.option("decision_from")
+    {
+        if adapter == jeff::REPO {
+            return Some(Tasks::choice(Some(jeff::ROUTER_LIMIT)));
+        }
+        let name = adapter
+            .strip_prefix(jeff::REPO)
+            .and_then(|s| s.strip_prefix('/'))
+            .unwrap_or(adapter);
+        match name {
+            jeff::THINK => return Some(Tasks::choice(Some(jeff::THINK_LIMIT))),
+            jeff::ROUTER => return Some(Tasks::choice(Some(jeff::ROUTER_LIMIT))),
+            _ if jeff::has_assets(Path::new(adapter)) => return Some(Tasks::choice(None)),
+            _ => {}
+        }
+    }
+    Tasks::detect(kind, &spec.source, path, &spec_mmproj(spec))
+}
+
 impl Entry {
     fn new(spec: &ModelSpec, cache_dir: Option<&Path>) -> Self {
         // Models on disk already: their kind for the listing, without fetching anything.
@@ -447,7 +469,7 @@ impl Entry {
                 Some(k) if k != d.0 => None,
                 _ => Some(d),
             });
-        let tasks = Tasks::detect(detected.map(|d| d.0).or(given), &spec.source, path.as_deref(), &spec_mmproj(spec));
+        let tasks = spec_tasks(spec, detected.map(|d| d.0).or(given), path.as_deref());
         Entry {
             spec: spec.clone(),
             slot: Mutex::new(None),
@@ -1098,7 +1120,7 @@ impl Registry {
         }
         let cache = self.cache_dir.as_deref();
         local_path(&spec.source, cache).is_some()
-            || (crate::model_cache::qwen21_pipeline(&spec.source).is_none()
+            || (crate::model_cache::bundle(&spec.source).is_none()
                 && !spec.source.contains(':')
                 && !crate::model_cache::mixed_repo(&spec.source)
                 && crate::model_cache::folder_of(&spec.source, cache).is_some_and(|f| f.is_dir()))
@@ -1860,7 +1882,7 @@ impl Registry {
             }
         };
         let path = self.path_of(&e.spec);
-        *lock(&e.tasks) = Tasks::detect(Some(d.0), &e.spec.source, path.as_deref(), &spec_mmproj(&e.spec));
+        *lock(&e.tasks) = spec_tasks(&e.spec, Some(d.0), path.as_deref());
         *lock(&e.detected) = Some(d);
         Ok(d)
     }
@@ -2162,7 +2184,9 @@ impl Registry {
             let info = engine.info();
             let projector = spec_mmproj(&e.spec);
             let mut observed = engine.capabilities();
-            let tasks = if engine.decision_assets().is_some() {
+            let tasks = if let Some(assets) = engine.decision_assets().filter(|a| a.is_jeff()) {
+                Some(Tasks::choice(Some(assets.max_choice_options())))
+            } else if engine.decision_assets().is_some() {
                 Some(Tasks::decisions(Tasks::chat_inputs(
                     info.family,
                     &info.path,
@@ -2784,7 +2808,7 @@ fn local_path(source: &str, cache_dir: Option<&Path>) -> Option<PathBuf> {
         Some(q) => crate::model_cache::cached_quant(repo, q, cache_dir),
         None if let Some(ready) = crate::ajax::ready(repo, &dir) => ready.then_some(dir),
         None if crate::model_cache::mixed_repo(repo) => crate::model_cache::has_base(&dir).then_some(dir),
-        None if let Some(pipeline) = crate::model_cache::qwen21_pipeline(repo) => pipeline.ready(&dir).then_some(dir),
+        None if let Some(pipeline) = crate::model_cache::bundle(repo) => pipeline.ready(&dir).then_some(dir),
         None => ["config.json", "model_index.json", "modules.json", "meta.yaml", "params.json"]
             .iter()
             .any(|f| dir.join(f).is_file())

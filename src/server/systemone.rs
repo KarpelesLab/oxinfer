@@ -51,7 +51,7 @@ pub(super) fn systemone(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
     Ok(Output::Full(ApiResponse::json(200, &out)))
 }
 
-/// JEV and GEV use the base language model plus a calibrated decision
+/// JEV, GEV and Jeff use the base language model plus a calibrated decision
 /// head. The server configuration selects the head. A request may only
 /// choose a question and supply data, never load a different adapter.
 pub(super) fn decide(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
@@ -67,6 +67,15 @@ pub(super) fn decide(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
     }
     if body.get("decision_from").is_some() {
         return Err(ApiError::bad("decision_from is a model load option").param("decision_from"));
+    }
+    // Reject a choice-only model's invalid requests before fetching any image
+    // or loading weights. The engine checks again against the loaded head.
+    let tasks = api.models.lookup(model).and_then(|entry| entry.tasks());
+    if let Some(t) = tasks.filter(|t| t.caps.contains(&crate::advisor::Cap::Choice)) {
+        if !body["images"].is_null() && !body["images"].as_array().is_some_and(Vec::is_empty) {
+            return Err(ApiError::bad("Jeff choice takes text or JSON state only").param("images"));
+        }
+        crate::decide::jeff::validate(&request, t.choice_max.unwrap_or(255)).map_err(bad)?;
     }
     let mut temp = TempFiles::default();
     for image in &mut request.attachments.images {
@@ -112,7 +121,7 @@ pub(super) fn decide(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
     let mut engine = lease.engine(&[], None, None)?;
     let protocol = engine
         .decision_assets()
-        .ok_or_else(|| ApiError::bad("model has no JEV or GEV decision head").param("model"))?
+        .ok_or_else(|| ApiError::bad("model has no JEV, GEV or Jeff decision head").param("model"))?
         .protocol();
     let decision =
         crate::generate::with_prefill_progress(&mut |done, total| super::activity::prompt(done, total), || engine.decide(&request))
@@ -126,6 +135,30 @@ mod tests {
     use crate::server::{ApiRequest, ServerOptions};
     use crate::testdir::TestDir;
     use serde_json::json;
+
+    #[test]
+    fn jeff_aliases_only_offer_choices_and_reject_media_before_loading() {
+        let opts = ServerOptions::from_pairs(&format!(
+            "keys_dir=none;log=0;remote_media=0;local_media=0;update_check=0;threads=2;model=route={0};model=think={0},decision_from=ajax-think-router",
+            crate::decide::jeff::REPO
+        )).unwrap();
+        let api = Api::new(opts).unwrap();
+        let rows = api.models_local_json();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            let id = row["id"].as_str().unwrap();
+            let max = if id == "route" { 93 } else { 5 };
+            assert_eq!(row["capabilities"], json!(["decisions", "choice"]), "{row}");
+            assert_eq!(row["max_options"], max);
+            assert_ne!(row["systemone"], true);
+            for (state, n) in [(json!("s"), max + 1), (json!([{"image":"file:///not-read"}]), 2)] {
+                let v = json!({"model":id,"kind":"choice","question":"Which?","options":vec!["option";n],"state":state});
+                let r = api.handle(&ApiRequest::post_json("/v1/decide", &v.to_string())).collect();
+                assert_eq!(r.status, 400);
+                assert!(String::from_utf8_lossy(&r.body).contains("Jeff choice"));
+            }
+        }
+    }
 
     #[test]
     fn typed_decision_and_base_chat_share_an_alias() {

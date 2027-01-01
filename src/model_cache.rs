@@ -23,23 +23,47 @@ pub(crate) use component::component;
 
 // Keep exact paths from each source. Only a bare repository ID assembles
 // a pipeline. File and :QUANT requests still select individual components.
-pub(crate) struct Qwen21Pipeline {
+pub(crate) struct Bundle {
+    #[cfg(feature = "hf")]
+    pub base_repo: &'static str,
     pub repo: &'static str,
     pub weights: &'static [&'static str],
     pub base: &'static [&'static str],
 }
 
-pub(crate) fn qwen21_pipeline(repo: &str) -> Option<Qwen21Pipeline> {
+pub(crate) fn qwen21_pipeline(repo: &str) -> Option<Bundle> {
     use crate::qwen_image::{heretic, omni};
     let (repo, weights, base): (_, &[_], _) = match repo {
         omni::REPO => (omni::REPO, &[omni::TRANSFORMER], omni::BASE_FILES),
         heretic::REPO => (heretic::REPO, &[heretic::ENCODER, heretic::PROJECTOR], heretic::BASE_FILES),
         _ => return None,
     };
-    Some(Qwen21Pipeline { repo, weights, base })
+    Some(Bundle {
+        #[cfg(feature = "hf")]
+        base_repo: omni::BASE,
+        repo,
+        weights,
+        base,
+    })
 }
 
-impl Qwen21Pipeline {
+/// A repository assembled with specific files from a second, compatible checkpoint.
+pub(crate) fn bundle(repo: &str) -> Option<Bundle> {
+    use crate::decide::jeff;
+    if repo == jeff::REPO {
+        Some(Bundle {
+            #[cfg(feature = "hf")]
+            base_repo: jeff::BASE,
+            repo: jeff::REPO,
+            weights: jeff::ROUTER_FILES,
+            base: jeff::BASE_FILES,
+        })
+    } else {
+        qwen21_pipeline(repo)
+    }
+}
+
+impl Bundle {
     pub(crate) fn ready(&self, dir: &Path) -> bool {
         self.weights.iter().chain(self.base).all(|name| dir.join(name).is_file())
     }
@@ -95,7 +119,7 @@ impl Entry {
             return Vec::new();
         }
         let folder = |spec| (spec, self.bytes);
-        if let Some(pipeline) = self.repo.as_deref().and_then(qwen21_pipeline) {
+        if let Some(pipeline) = self.repo.as_deref().and_then(bundle) {
             return vec![folder(pipeline.repo.to_owned())];
         }
         if self.name == crate::demucs::CACHE_FOLDER {
@@ -421,7 +445,7 @@ pub fn entry_at(path: &Path) -> Result<Entry> {
             cfg!(feature = "media") && crate::magi2::preview_ready(path)
         } else if let Some(ready) = repo.as_deref().and_then(|r| crate::ajax::ready(r, path)) {
             ready
-        } else if let Some(pipeline) = repo.as_deref().and_then(qwen21_pipeline) {
+        } else if let Some(pipeline) = repo.as_deref().and_then(bundle) {
             pipeline.ready(path)
         } else {
             has_config(path) || !ggufs.is_empty() || (name == crate::demucs::CACHE_FOLDER && !crate::demucs::cached_models(path).is_empty())

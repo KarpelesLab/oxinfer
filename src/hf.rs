@@ -19,7 +19,7 @@
 //! one note and the cached files are used. Offline ([`set_offline`], `HF_HUB_OFFLINE=1`) nothing
 //! is asked at all. No step of a request waits without a bound (the `net` submodule).
 
-use crate::model_cache::{Qwen21Pipeline, qwen21_pipeline};
+use crate::model_cache::{Bundle, bundle, qwen21_pipeline};
 use anyhow::{Context, Result, anyhow, bail};
 use rsurl::DownloadOptions;
 use serde::Deserialize;
@@ -1078,7 +1078,7 @@ fn with_planned<T>(spec: &str, cache_dir: Option<&Path>, choose: Option<fn(Vec<G
     if Path::new(spec).exists() {
         bail!("{spec}: a local path, nothing to fetch");
     }
-    if let Some(pipeline) = qwen21_pipeline(spec) {
+    if let Some(pipeline) = bundle(spec) {
         return pipeline.with_files(&repo_dir(spec, cache_dir), f);
     }
     let file = crate::model_cache::file_spec(spec);
@@ -1599,6 +1599,17 @@ fn sha256_of_hex(hex: &str) -> Option<[u8; 32]> {
     integrity::unhex(hex)
 }
 
+/// Reuse the hub verification record for the same bytes, or hash a local
+/// checkpoint once when attaching an adapter pinned to a particular base.
+pub(crate) fn matches_sha256(dir: &Path, name: &str, hex: &str) -> Result<bool> {
+    let expected = Sum::Sha256(sha256_of_hex(hex).context("invalid SHA-256 digest")?);
+    if let Some(got @ Sum::Sha256(_)) = integrity::recorded(dir, name) {
+        return Ok(got == expected);
+    }
+    let size = std::fs::metadata(dir.join(name))?.len();
+    Ok(integrity::Checks::new(dir).check(name, size, &expected, &mut |_, _| {})? == expected)
+}
+
 impl Sibling {
     /// What the listing says of the file's content: the SHA-256 of a file kept in LFS, the git
     /// blob id of any other.
@@ -1995,14 +2006,13 @@ fn qwen21_shared(repo: &str, name: &str) -> bool {
     qwen21_pipeline(repo).is_some_and(|p| p.base.contains(&name))
 }
 
-impl Qwen21Pipeline {
+impl Bundle {
     fn with_files<T>(&self, dir: &Path, f: &Planned<T>) -> Result<T> {
-        use crate::qwen_image::omni::BASE;
         with_listing(self.repo, dir, &|weights| {
-            with_listing(BASE, dir, &|base| {
+            with_listing(self.base_repo, dir, &|base| {
                 let mut files = Vec::new();
                 let mut list = Listing::new();
-                for (repo, source, names) in [(self.repo, weights, self.weights), (BASE, base, self.base)] {
+                for (repo, source, names) in [(self.repo, weights, self.weights), (self.base_repo, base, self.base)] {
                     for &name in names {
                         let file = source.get(name).with_context(|| format!("{repo}: missing {name}"))?;
                         list.insert(name.to_string(), file.clone());
@@ -2016,7 +2026,7 @@ impl Qwen21Pipeline {
 }
 
 fn fetch_repo(repo: &str, dir: &Path) -> Result<()> {
-    if let Some(pipeline) = qwen21_pipeline(repo) {
+    if let Some(pipeline) = bundle(repo) {
         return pipeline.with_files(dir, &|repo, dir, list, files| fetch_listed(repo, dir, list, &files));
     }
     with_listing(repo, dir, &|list| {
@@ -2188,6 +2198,9 @@ fn repo_files(repo: &str, list: &Listing, meta: &mut Meta, dir: Option<&Path>) -
     // Jev decision bundles: the head, adapter and configs (`crate::decide`); the LM-head
     // readout's adapter only when there is no slot head.
     let mut decision: Vec<&str> = crate::decide::ASSET_FILES.to_vec();
+    if list.contains_key("decision_config.json") && list.contains_key("readout.safetensors") {
+        decision.extend(["decision_config.json", "readout.safetensors"]);
+    }
     if !list.contains_key("head.safetensors") {
         decision.extend(crate::decide::LM_ADAPTER_FILES);
     }

@@ -243,10 +243,12 @@ pub enum Cap {
     ComputerUse,
     /// Guide image composition with SDXL original size, crop and target hints.
     SizeConditioning,
+    /// A choice-only classifier with per-option probabilities.
+    Choice,
 }
 
 impl Cap {
-    pub const ALL: [Cap; 31] = [
+    pub const ALL: [Cap; 32] = [
         Cap::Text,
         Cap::ImageInput,
         Cap::VideoInput,
@@ -278,6 +280,7 @@ impl Cap {
         Cap::TextToMusic,
         Cap::ComputerUse,
         Cap::SizeConditioning,
+        Cap::Choice,
     ];
     pub fn as_str(self) -> &'static str {
         match self {
@@ -312,6 +315,7 @@ impl Cap {
             Cap::TextToMusic => "text-to-music",
             Cap::ComputerUse => "computer-use",
             Cap::SizeConditioning => "size-conditioning",
+            Cap::Choice => "choice",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
@@ -521,6 +525,8 @@ pub const CATALOG: &[Model] = &[
         .note("a small Qwen3 without a thinking block"),
     Model::new("Qwen/Qwen3-Reranker-0.6B", Kind::Chat, 0.6, 1.2, &[Rerank])
         .note("score documents with --rerank QUERY or POST /v1/rerank"),
+    Model::new(crate::decide::jeff::REPO, Kind::Chat, 0.85, 1.81, &[Decisions, Choice])
+        .note("Jeff v1.3 tool router. Use --decide choice with 1–93 options or --decision-from ajax-think-router with 1–5. The model scores options without calling tools."),
     Model::new("Qwen/Qwen3.5-0.8B", Kind::Chat, 0.8, 1.7, QWEN_VL).speed(1.50, 24),
     Model::new("bartowski/Llama-3.2-1B-Instruct-GGUF:Q4_K_M", Kind::Chat, 1.2, 0.8, &[Text])
         .fixed(Format::GgufQ4K, "GGUF Q4_K_M")
@@ -2471,7 +2477,7 @@ impl Row {
             crate::longcat_avatar::cached(m.repo, None, true, Some(&hw.cache_dir)).is_some()
         } else if let Some(ready) = crate::ajax::ready(m.repo, &dir) {
             ready
-        } else if let Some(pipeline) = crate::model_cache::qwen21_pipeline(m.repo) {
+        } else if let Some(pipeline) = crate::model_cache::bundle(m.repo) {
             pipeline.ready(&dir)
         } else if let Some((repo, quant)) = m.repo.split_once(':') {
             checkpoint_bytes = files.find(repo, quant, Some(&hw.cache_dir)).map(|(_, bytes)| bytes);
@@ -3201,6 +3207,7 @@ fn path_of(m: &Model) -> EnginePath {
             if has(&[
                 "qwen3.5",
                 "pewdsiepie/ajax-9b",
+                "pewdsiepie/ajax-router",
                 "qwen3.6",
                 "qwen3.8",
                 "qwen3-",
@@ -3384,6 +3391,7 @@ pub fn family_decodes(kind: GpuKind, arch: Option<&str>, source: &str) -> Option
     if has(&[
         "qwen3",
         "pewdsiepie/ajax-9b",
+        "pewdsiepie/ajax-router",
         "qwen4",
         "flash-next",
         "llama-3",

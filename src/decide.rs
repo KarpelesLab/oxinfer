@@ -50,6 +50,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+pub(crate) mod jeff;
+
 /// Most options a `choice` takes (wide labels).
 pub const MAX_OPTIONS: usize = 256;
 
@@ -69,7 +71,11 @@ pub const LM_ADAPTER_FILES: &[&str] = &["adapter_vllm/adapter_config.json", "ada
 
 /// Whether `dir` holds decision assets.
 pub fn has_assets(dir: &Path) -> bool {
-    dir.is_dir() && (dir.join("judge_config.json").is_file() || dir.join("adapter_vllm/decision_head.json").is_file())
+    dir.is_dir()
+        && (jeff::has_assets(dir)
+            || jeff::bundled(dir)
+            || dir.join("judge_config.json").is_file()
+            || dir.join("adapter_vllm/decision_head.json").is_file())
 }
 
 /// The question type.
@@ -498,7 +504,7 @@ impl Decision {
     /// The `/v1/decide` response body (`model` names the decision model).
     pub fn to_json(&self, model: &str, protocol: &str) -> Value {
         let n = self.stats.prompt_tokens;
-        json!({
+        let mut row = json!({
             "kind": self.kind.as_str(),
             "effective_kind": self.kind.as_str(),
             "options": self.options,
@@ -511,7 +517,19 @@ impl Decision {
             "usage": {"prompt_tokens": n, "completion_tokens": 0, "total_tokens": n},
             "num_model_requests": self.stats.passes.max(1),
             "elapsed_seconds": self.stats.total_secs,
-        })
+        });
+        if protocol == jeff::PROTOCOL
+            && let Some(&best) = self.probabilities.get(self.best_index)
+        {
+            let chance = 1.0 / self.probabilities.len() as f64;
+            let confidence = if chance == 1.0 {
+                1.0
+            } else {
+                ((best - chance) / (1.0 - chance)).clamp(0., 1.)
+            };
+            row["confidence"] = json!(confidence);
+        }
+        row
     }
 }
 
@@ -634,12 +652,80 @@ pub struct BaseCheck {
     pub hidden_size: usize,
     pub layers: usize,
     pub vocab_size: usize,
+    /// The checkpoint to verify against a Jeff adapter.
+    pub model_dir: Option<PathBuf>,
+}
+
+impl Slots {
+    fn check_tokens(&self, tok: &Tokenizer, base: &BaseCheck, dir: &Path) -> Result<()> {
+        for (v, &id) in self.verbalizers.iter().zip(&self.ids) {
+            let enc = tok.encode(v.as_str(), false).map_err(|e| anyhow::anyhow!("encode: {e}"))?;
+            if enc.get_ids() != [id] {
+                bail!(
+                    "decision assets in {}: verbalizer {v:?} is token {id} in the bundle but {:?} for this tokenizer (another base model?)",
+                    dir.display(),
+                    enc.get_ids()
+                );
+            }
+            if id as usize >= base.vocab_size {
+                bail!("verbalizer token {id} is outside the vocabulary ({})", base.vocab_size);
+            }
+        }
+
+        Ok(())
+    }
+}
+
+fn load_head(head_path: &Path, weight: &str, bias: Option<&str>, n: usize, hidden: usize) -> Result<(Vec<f32>, Vec<f32>)> {
+    let st = crate::safetensors::SafeTensors::open(head_path, true)?;
+    let get = |name: &str| -> Result<(Vec<f32>, Vec<usize>)> {
+        let info = st.info(name).with_context(|| format!("{}: missing {name}", head_path.display()))?;
+        let b = st.bytes(name)?;
+        let v: Vec<f32> = match info.dtype.as_str() {
+            "F32" => b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect(),
+            "BF16" => b
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| crate::kernels::bf16_to_f32(u16::from_le_bytes(*c)))
+                .collect(),
+            d => bail!("{}: {name} has dtype {d}", head_path.display()),
+        };
+        Ok((v, info.shape.clone()))
+    };
+
+    let (w, ws) = get(weight)?;
+    let (b, bs) = match bias.filter(|&name| st.info(name).is_some()) {
+        Some(name) => get(name)?,
+        None => (vec![0.; n], vec![n]),
+    };
+    if ws != [n, hidden] || bs != [n] || n.checked_mul(hidden) != Some(w.len()) || b.len() != n {
+        bail!(
+            "{}: head is {ws:?} + {bs:?}, expected [{n}, {hidden}] for {n} slots and the model's hidden size",
+            head_path.display()
+        );
+    }
+    if w.iter().chain(&b).any(|v| !v.is_finite()) {
+        bail!("{}: invalid non-finite decision head", head_path.display());
+    }
+    Ok((w, b))
 }
 
 impl DecisionAssets {
     /// Loads the assets in `dir` for a base model of `base` dimensions using `tok`; the adapter
     /// (if any) is returned for the caller to attach (`QwenModel::attach_lora`).
     pub fn load(dir: &Path, tok: &Tokenizer, base: &BaseCheck, gemma: bool) -> Result<(Self, Option<LoraAdapter>)> {
+        let bundled = jeff::bundled(dir);
+        if bundled || jeff::has_assets(dir) {
+            if gemma {
+                bail!("Jeff requires Qwen3.5");
+            }
+            return if bundled {
+                jeff::load(&dir.join(jeff::ROUTER), tok, base)
+            } else {
+                jeff::load(dir, tok, base)
+            };
+        }
         let read_json = |name: &str| -> Result<Option<Value>> {
             let p = dir.join(name);
             if !p.is_file() {
@@ -697,50 +783,9 @@ impl DecisionAssets {
                 );
             }
         }
-        for (v, &id) in slots.verbalizers.iter().zip(&slots.ids) {
-            let enc = tok.encode(v.as_str(), false).map_err(|e| anyhow::anyhow!("encode: {e}"))?;
-            if enc.get_ids() != [id] {
-                bail!(
-                    "decision assets in {}: verbalizer {v:?} is token {id} in the bundle but {:?} for this tokenizer (another base model?)",
-                    dir.display(),
-                    enc.get_ids()
-                );
-            }
-            if id as usize >= base.vocab_size {
-                bail!("verbalizer token {id} is outside the vocabulary ({})", base.vocab_size);
-            }
-        }
-
+        slots.check_tokens(tok, base, dir)?;
         let head = if readout == Readout::SlotHead {
-            let st = crate::safetensors::SafeTensors::open(&head_path, true)?;
-            let get = |name: &str| -> Result<(Vec<f32>, Vec<usize>)> {
-                let info = st.info(name).with_context(|| format!("{}: missing {name}", head_path.display()))?;
-                let b = st.bytes(name)?;
-                let v: Vec<f32> = match info.dtype.as_str() {
-                    "F32" => b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect(),
-                    "BF16" => b
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|c| crate::kernels::bf16_to_f32(u16::from_le_bytes(*c)))
-                        .collect(),
-                    d => bail!("{}: {name} has dtype {d}", head_path.display()),
-                };
-                Ok((v, info.shape.clone()))
-            };
-            let (w, ws) = get("proj.weight")?;
-            let (b, bs) = match get("proj.bias") {
-                Ok(x) => x,
-                Err(_) => (vec![0.0; n], vec![n]),
-            };
-            if ws != [n, base.hidden_size] || bs != [n] {
-                bail!(
-                    "{}: head is {ws:?} + {bs:?}, expected [{n}, {}] for {n} slots and the model's hidden size",
-                    head_path.display(),
-                    base.hidden_size
-                );
-            }
-            Some((w, b))
+            Some(load_head(&head_path, "proj.weight", Some("proj.bias"), n, base.hidden_size)?)
         } else {
             None
         };
@@ -862,9 +907,16 @@ impl DecisionAssets {
         ))
     }
 
+    /// Choice-only Jeff v1.3 readout.
+    pub fn is_jeff(&self) -> bool {
+        self.template == jeff::TEMPLATE
+    }
+
     /// The `protocol` field of responses.
     pub fn protocol(&self) -> String {
-        if self.template == "bare-v1" {
+        if self.is_jeff() {
+            jeff::PROTOCOL.into()
+        } else if self.template == "bare-v1" {
             "jev27-bare-v1".into()
         } else {
             format!("jev-{}", self.template)
@@ -897,7 +949,8 @@ impl DecisionAssets {
 
     /// Whether `req` is read as a tournament (a choice with more options than trained labels).
     pub fn is_tournament(&self, req: &DecisionRequest) -> bool {
-        req.kind == DecisionKind::Choice
+        !self.is_jeff()
+            && req.kind == DecisionKind::Choice
             && req.options.len() > self.native_choice_options()
             && self.strategy(req.strategy) == Strategy::Tournament
     }
@@ -909,6 +962,9 @@ impl DecisionAssets {
 
     /// Validates `req` and renders its prompt.
     pub fn plan(&self, req: &DecisionRequest) -> Result<Plan> {
+        if self.is_jeff() {
+            return jeff::plan(req, &self.slots.verbalizers, self.native_choice_options());
+        }
         let k = req.kind;
         let (lo, hi) = self.slots.ranges[k.index()];
         let native = hi - lo;
@@ -1049,7 +1105,7 @@ impl DecisionAssets {
 
     /// The `GET /v1/decide/info` body.
     pub fn info_json(&self) -> Value {
-        json!({
+        let mut info = json!({
             "protocol": self.protocol(),
             "model": self.model_name,
             "readout": match self.readout { Readout::SlotHead => "slot-head", Readout::LmHead => "lm-head" },
@@ -1058,7 +1114,13 @@ impl DecisionAssets {
             "native_choice_options": self.native_choice_options(),
             "temperatures": {"noul": self.temps[0], "score": self.temps[1], "choice": self.temps[2]},
             "source": self.source.display().to_string(),
-        })
+        });
+        if self.is_jeff() {
+            info["kinds"] = json!(["choice"]);
+            info["temperatures"] = json!({"choice":self.temps[2]});
+            info["max_prompt_tokens"] = json!(jeff::MAX_TOKENS);
+        }
+        info
     }
 }
 

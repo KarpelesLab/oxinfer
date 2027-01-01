@@ -893,7 +893,7 @@ fn usage() -> ! {
          \x20 --decide KIND        noul (yes/no), score (0-5) or choice; prints the distribution\n\
          \x20 --state TEXT         what the question is about (a JSON object is used as such)\n\
          \x20 --question TEXT      the question\n\
-         \x20 --option TEXT        a choice option (repeatable, 2-256)\n\
+         \x20 --option TEXT        a choice option (repeatable, Jev 2-256, Ajax-Router 1-93)\n\
          \x20 --image FILE         an image placed before the state text (repeatable; Qwen3.5-family\n\
          \x20                      bases with their vision tower; --max-soft-tokens caps its tokens)\n\
          \x20 --decide-json FILE   /v1/decide requests (an object, an array or one object per line;\n\
@@ -901,6 +901,7 @@ fn usage() -> ! {
          \x20 --decision-from S    the decision assets (adapter, head, configs) of bundle S, a directory\n\
          \x20                      or repo id (org/name/subdir for a subfolder, e.g. autotrust/JEV-9B/vl),\n\
          \x20                      on top of --model (fetches the small files only)\n\
+         \x20                      With pewdsiepie/Ajax-Router, use ajax-think-router for 1-5 choices.\n\
          \n\
          decision models (Clef-2: Cloudflare/clef-2):\n\
          \x20 --systemone FILE     SystemOne /v1/systemone requests (an object, an array or one object\n\
@@ -3051,7 +3052,7 @@ fn run_decide(args: &Args) -> Result<()> {
     let info = e.info().clone();
     let d = e
         .decision_assets()
-        .context("this model has no decision assets: use a Jev bundle or --decision-from")?;
+        .context("this model has no decision assets: use a Jev or Jeff bundle or --decision-from")?;
     eprintln!(
         "[{} {} ({}, {}) on {}, loaded in {:.1}s | decision: {} ({:?}{})]",
         info.model_type,

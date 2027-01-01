@@ -118,8 +118,8 @@ pub(super) fn tools(has_files: bool) -> Vec<Value> {
     );
     inference(
         "decide",
-        "Ask a JEV or GEV model one typed question about a state. Choose noul for yes/no, score for 0 to 5, or choice with an options list. A vision model can take images in state or attachments.images.",
-        json!({"kind":{"enum":["noul","score","choice"]},"state":{},"question":text,"options":{"type":"array","items":text,"minItems":2,"maxItems":256},
+        "Ask one typed question. Models tagged choice, including Ajax-Router, take kind=choice and text or JSON state. Put the latest field last. Supply 1 to max_options strings such as tool names with short descriptions. Ajax-Router scores up to 93 options, its thinking adapter up to 5. JEV and GEV take choice (2–256 options), noul (yes/no) or score (0–5). Only vision models take images.",
+        json!({"kind":{"enum":["noul","score","choice"]},"state":{},"question":text,"options":{"type":"array","items":text,"minItems":1,"maxItems":256},
             "attachments":{"type":"object","properties":{"images":refs,"max_soft_tokens":{"type":"integer","minimum":0}}},"strategy":text}),
         &["kind", "state", "question"],
     );

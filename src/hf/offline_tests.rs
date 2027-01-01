@@ -1004,6 +1004,67 @@ fn qwen_image_service_name_never_substitutes_a_different_model() {
 }
 
 #[test]
+fn jeff_router_pins_the_trained_base_and_downloads_both_adapters() {
+    use crate::decide::jeff::{BASE, BASE_FILES, REPO, ROUTER_FILES};
+    let (base, rev) = BASE.split_once('@').unwrap();
+    assert_eq!(rev, "398768e9104be9894b48244f87faca4e120186f2");
+    let (hub, hits) = serve(move |head, stream| {
+        let path = path_of(head);
+        if let Some(repo) = path.strip_prefix("/api/models/") {
+            let names = if repo == format!("{REPO}?blobs=true") {
+                ROUTER_FILES
+            } else {
+                assert_eq!(repo, format!("{base}/revision/{rev}?blobs=true"));
+                BASE_FILES
+            };
+            let files: Vec<_> = names
+                .iter()
+                .map(|name| {
+                    serde_json::json!({
+                        "rfilename":name,"size":name.len(),"lfs":{"size":name.len(),"sha256":sha256_hex(name.as_bytes())}
+                    })
+                })
+                .collect();
+            reply(stream, "200 OK", "", serde_json::json!({"siblings":files}).to_string().as_bytes());
+        } else {
+            let name = if let Some(name) = path.strip_prefix(&format!("/{REPO}/resolve/main/")) {
+                assert!(ROUTER_FILES.contains(&name), "{path}");
+                name
+            } else {
+                let name = path.strip_prefix(&format!("/{base}/resolve/{rev}/")).unwrap();
+                assert!(BASE_FILES.contains(&name), "{path}");
+                name
+            };
+            reply(stream, "200 OK", "", name.as_bytes());
+        }
+    });
+    let (root, dir) = cache("jeff", REPO);
+    net::with_cfg(cfg_of(hub), || {
+        let before = plan(REPO, Some(&root)).unwrap();
+        assert_eq!(before.files.len(), BASE_FILES.len() + ROUTER_FILES.len());
+        assert_eq!(resolve(REPO, Some(&root)).unwrap(), dir);
+        assert_eq!(plan(REPO, Some(&root)).unwrap().missing(), 0);
+        assert_eq!(crate::model_cache::entry_at(&dir).unwrap().specs(), [REPO]);
+        assert!(matches_sha256(&dir, "model.safetensors", &sha256_hex(b"model.safetensors")).unwrap());
+    });
+    let before = hits.load(Ordering::SeqCst);
+    let mut offline = cfg_of(hub);
+    offline.offline = true;
+    net::with_cfg(offline, || {
+        assert_eq!(resolve(REPO, Some(&root)).unwrap(), dir);
+        for sub in ["ajax-router", "ajax-think-router"] {
+            let spec = format!("{REPO}/{sub}");
+            assert_eq!(crate::engine::resolve_decision(&spec, Some(&root)).unwrap(), dir.join(sub));
+        }
+        std::fs::remove_file(dir.join("ajax-think-router/readout.safetensors")).unwrap();
+        assert!(crate::model_cache::entry_at(&dir).unwrap().specs().is_empty());
+        assert!(resolve(REPO, Some(&root)).is_err());
+    });
+    assert_eq!(hits.load(Ordering::SeqCst), before);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn omni_pipeline_uses_one_gguf_and_shared_qwen_components() {
     use crate::qwen_image::omni::{BASE, BASE_FILES, REPO, TRANSFORMER};
     let shared = "text_encoder/model-00001-of-00004.safetensors";

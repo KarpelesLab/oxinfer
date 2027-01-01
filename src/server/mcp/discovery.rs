@@ -242,6 +242,7 @@ fn inventory(served: &Value, cluster: &Value, admin: bool) -> BTreeMap<String, V
             "modalities",
             "runtime",
             "context_length",
+            "max_options",
         ] {
             if !m[field].is_null() {
                 row[field] = m[field].clone();
@@ -260,6 +261,11 @@ fn inventory(served: &Value, cluster: &Value, admin: bool) -> BTreeMap<String, V
             if !m[field].is_null() {
                 row[field] = m[field].clone();
             }
+        }
+        if row["max_options"].is_null()
+            && let Some(limit) = m["max_options"].as_u64()
+        {
+            row["max_options"] = json!(limit);
         }
         // Preserve explicit restrictions of a served alias over disk defaults.
         for field in ["capabilities", "lora_ids"] {
@@ -288,6 +294,7 @@ fn actions(kind: Option<&str>, caps: &[advisor::Cap], world: Option<&str>, fermi
     let can = |c| caps.contains(&c);
     match kind {
         Some("chat") if fermion => json!(["oxinfer_chat"]),
+        Some("chat") if can(Choice) && can(Decisions) => json!(["oxinfer_decide"]),
         Some("chat") if can(Decisions) && !can(Text) => json!(["oxinfer_systemone"]),
         Some("chat") => {
             let mut names = vec![
@@ -510,7 +517,7 @@ fn models(ctx: &Context<'_>, args: &Value) -> Result {
         models.retain_mut(|m| {
             let Some(id) = m["id"].as_str() else { return false };
             let source = local.get(id).map_or(id, |s| s.spec.source.as_str());
-            let pipeline = crate::model_cache::qwen21_pipeline(source);
+            let pipeline = crate::model_cache::bundle(source);
             if (pipeline.is_none() && !source.contains(':'))
                 || !array(m, "disk").iter().any(|n| n["self"] == true)
                 || !registry::auto_name(source)
@@ -836,6 +843,7 @@ mod tests {
         }
         assert_eq!(find("BAAI/bge-m3"), json!(["oxinfer_embeddings", "oxinfer_rerank"]));
         assert_eq!(find("Qwen/Qwen3-Reranker-0.6B"), json!(["oxinfer_rerank"]));
+        assert_eq!(find(crate::decide::jeff::REPO), json!(["oxinfer_decide"]));
         assert_eq!(find("Cloudflare/clef-2"), json!(["oxinfer_systemone"]));
         assert!(!find("autotrust/JEV-9B").as_array().unwrap().contains(&json!("oxinfer_systemone")));
         assert!(find("autotrust/JEV-9B").as_array().unwrap().contains(&json!("oxinfer_decide")));

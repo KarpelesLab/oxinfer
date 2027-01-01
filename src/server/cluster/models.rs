@@ -583,6 +583,10 @@ fn capabilities(model: &Value) -> Option<Vec<&'static str>> {
     Some(names)
 }
 
+fn choice_limit(model: &Value) -> Option<u64> {
+    model["max_options"].as_u64().filter(|n| (1..=255).contains(n))
+}
+
 /// `GET /v1/cluster/models`: every model the cluster has (listed, loaded, or in a member's
 /// cache) with where it is and where it would load, the members, and the downloads that run.
 fn model_rows(api: &Api, seats: &[Seat], view: View, user: Option<&ApiRequest>) -> Vec<Value> {
@@ -592,6 +596,7 @@ fn model_rows(api: &Api, seats: &[Seat], view: View, user: Option<&ApiRequest>) 
         audio_out: Option<String>,
         world_mode: Option<String>,
         capabilities: Option<Vec<&'static str>>,
+        max_options: Option<u64>,
         video_pipeline: Option<String>,
         source: Option<String>,
         options: Vec<(String, String)>,
@@ -628,6 +633,7 @@ fn model_rows(api: &Api, seats: &[Seat], view: View, user: Option<&ApiRequest>) 
                         audio_out: None,
                         world_mode: None,
                         capabilities: None,
+                        max_options: None,
                         video_pipeline: None,
                         source: None,
                         options: Vec::new(),
@@ -642,6 +648,7 @@ fn model_rows(api: &Api, seats: &[Seat], view: View, user: Option<&ApiRequest>) 
             row.audio_out = row.audio_out.take().or_else(|| own(m, "audio_out"));
             row.world_mode = row.world_mode.take().or_else(|| own(m, "world_mode"));
             row.capabilities = row.capabilities.take().or_else(|| capabilities(m));
+            row.max_options = row.max_options.or_else(|| choice_limit(m));
             row.video_pipeline = row.video_pipeline.take().or_else(|| own(m, "video_pipeline"));
             if row.source.is_none() {
                 if let Some(source) = text(m, "source") {
@@ -698,6 +705,7 @@ fn model_rows(api: &Api, seats: &[Seat], view: View, user: Option<&ApiRequest>) 
                 row.audio_out = row.audio_out.take().or_else(|| own(d, "audio_out"));
                 row.world_mode = row.world_mode.take().or_else(|| own(d, "world_mode"));
                 row.capabilities = row.capabilities.take().or_else(|| capabilities(d));
+                row.max_options = row.max_options.or_else(|| choice_limit(d));
                 row.video_pipeline = row.video_pipeline.take().or_else(|| own(d, "video_pipeline"));
                 match row.at.iter_mut().find(|(seat, _)| *seat == n) {
                     Some((_, v)) => {
@@ -729,6 +737,7 @@ fn model_rows(api: &Api, seats: &[Seat], view: View, user: Option<&ApiRequest>) 
                     audio_out: own(d, "audio_out"),
                     world_mode: own(d, "world_mode"),
                     capabilities: capabilities(d),
+                    max_options: choice_limit(d),
                     video_pipeline: own(d, "video_pipeline"),
                     source: Some(spec.to_string()),
                     options: Vec::new(),
@@ -785,6 +794,11 @@ fn model_rows(api: &Api, seats: &[Seat], view: View, user: Option<&ApiRequest>) 
             if let Some(caps) = r.capabilities {
                 if r.kind.as_deref() == Some("chat") && caps == ["decisions"] {
                     model["systemone"] = json!(true);
+                }
+                if caps.contains(&"choice")
+                    && let Some(max) = r.max_options
+                {
+                    model["max_options"] = json!(max);
                 }
                 model["capabilities"] = json!(caps);
             }

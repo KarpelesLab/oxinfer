@@ -51,7 +51,7 @@
 
 use crate::chat::{self, ChatFormat};
 use crate::clock::Instant;
-use crate::decide::{BaseCheck, Decision, DecisionAssets, DecisionRequest, DecisionStats};
+use crate::decide::{BaseCheck, Decision, DecisionAssets, DecisionRequest, DecisionStats, jeff};
 use crate::deepseek4::{DeepSeek4Model, DeepSeek4Session};
 use crate::drafter::Drafter;
 use crate::dspark::{Dspark, DsparkDecoder, DsparkOptions};
@@ -2965,7 +2965,8 @@ impl Engine {
             }
             return Self::load_coreml(dir, opts, t0);
         }
-        let decision_dir = match &opts.decision_from {
+        let decision_dir = match opts.decision_from.as_deref() {
+            Some(s) if jeff::is_router(s) && jeff::bundled(&dir) => Some(dir.join(s)),
             Some(s) => Some(resolve_decision(s, opts.cache_dir.as_deref())?),
             None => crate::decide::has_assets(&dir).then(|| dir.clone()),
         };
@@ -3283,6 +3284,7 @@ impl Engine {
                 }
                 let c = &model.cfg;
                 let base = BaseCheck {
+                    model_dir: Some(dir.clone()),
                     hidden_size: c.hidden_size,
                     layers: c.num_hidden_layers,
                     vocab_size: c.vocab_size,
@@ -3364,6 +3366,7 @@ impl Engine {
                 }
                 let c = &model.cfg;
                 let base = BaseCheck {
+                    model_dir: Some(dir.clone()),
                     hidden_size: c.hidden_size,
                     layers: c.num_hidden_layers,
                     vocab_size: c.vocab_size,
@@ -5701,6 +5704,14 @@ impl Engine {
     /// ([`Engine::accepts_images`]), a thinking block, tool calls (its chat format has them),
     /// and its context (the `max_context` option, else its trained context).
     pub fn capabilities(&self) -> Capabilities {
+        if self.decision_assets().is_some_and(DecisionAssets::is_jeff) {
+            return Capabilities {
+                vision: false,
+                thinking: false,
+                tools: false,
+                context: Some(self.max_context.unwrap_or(jeff::MAX_TOKENS).min(jeff::MAX_TOKENS)),
+            };
+        }
         let f = self.fmt;
         let tags = f.tag_tokens();
         let marks = f.text_marks();
@@ -5990,6 +6001,13 @@ impl Engine {
             && ids.len() > max
         {
             bail!("decision prompt of {} tokens exceeds max_context {max}", ids.len());
+        }
+        if d.is_jeff() && ids.len() > jeff::MAX_TOKENS {
+            bail!(
+                "Jeff prompt of {} tokens exceeds the limit of {} tokens",
+                ids.len(),
+                jeff::MAX_TOKENS
+            );
         }
         let need_logits = d.needs_logits(&plan);
         let chunk = self.prefill_chunk;
@@ -6308,6 +6326,9 @@ impl Engine {
 
     /// [`Engine::turn_ids`] with the soft tokens placed ([`TurnMedia`], positions in `ids`).
     fn turn_prepared(&mut self, ids: Vec<u32>, media: TurnMedia, think: bool) -> Result<PendingTurn> {
+        if self.decision_assets().is_some_and(DecisionAssets::is_jeff) {
+            bail!("Jeff scores choices only. Use --decide choice or /v1/decide");
+        }
         let pos = self.context_len();
         if let Some(max) = self.max_context
             && pos + ids.len() > max
@@ -7362,7 +7383,7 @@ pub fn mtp_sidecar(spec: &str, path: &Path, cache_dir: Option<&Path>) -> Result<
 pub fn resolve_decision(spec: &str, cache_dir: Option<&Path>) -> Result<PathBuf> {
     let p = Path::new(spec);
     if p.is_dir() {
-        return Ok(p.to_path_buf());
+        return Ok(if jeff::bundled(p) { p.join(jeff::ROUTER) } else { p.to_path_buf() });
     }
     #[cfg(feature = "hf")]
     {
@@ -7370,6 +7391,15 @@ pub fn resolve_decision(spec: &str, cache_dir: Option<&Path>) -> Result<PathBuf>
         let (repo, sub) = match parts[..] {
             [org, name, sub] if !spec.starts_with('/') => (format!("{org}/{name}"), Some(sub.trim_end_matches('/'))),
             _ => (spec.to_string(), None),
+        };
+        let sub = if repo == jeff::REPO {
+            let name = sub.unwrap_or(jeff::ROUTER);
+            if !jeff::is_router(name) {
+                bail!("{spec}: select ajax-router or ajax-think-router");
+            }
+            Some(name)
+        } else {
+            sub
         };
         if let Some(s) = sub
             && s.split('/').any(|c| c.is_empty() || c.starts_with('.'))
@@ -7385,6 +7415,13 @@ pub fn resolve_decision(spec: &str, cache_dir: Option<&Path>) -> Result<PathBuf>
             let dir = crate::hf::resolve_files(&repo, &names, cache_dir)?;
             Ok(sub.map_or_else(|| dir.clone(), |s| dir.join(s)))
         };
+        if repo == jeff::REPO {
+            let dir = fetch(jeff::ADAPTER_FILES)?;
+            if !jeff::has_assets(&dir) || !crate::lora::is_adapter_dir(&dir) {
+                bail!("{spec}: incomplete Jeff adapter");
+            }
+            return Ok(dir);
+        }
         let dir = fetch(crate::decide::ASSET_FILES)?;
         if !dir.join("head.safetensors").is_file() {
             fetch(crate::decide::LM_ADAPTER_FILES)?;
