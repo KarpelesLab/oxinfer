@@ -30,7 +30,6 @@ pub struct Wave {
     filter: resample::Filter,
     stages: Vec<Stage>,
     reference: Reference,
-    weight_bytes: usize,
 }
 
 fn check(cancel: &AtomicBool) -> Result<()> {
@@ -64,18 +63,11 @@ impl Wave {
             stages.push(stage);
         }
         let filter = resample::Filter::internal(&g.f32("resample.kernel", &resample::KERNEL_SHAPE)?)?;
-        let weight_bytes = (g.path.metadata()?.len() + r.path.metadata()?.len()) as usize;
         Ok(Self {
             filter,
             stages,
             reference: Reference::load(&r)?,
-            weight_bytes,
         })
-    }
-
-    /// Total bytes of the two weight files.
-    pub fn bytes(&self) -> usize {
-        self.weight_bytes
     }
 
     /// Mono PCM to rows of 2560 values, grouping 2 frames per voice reference

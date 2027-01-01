@@ -148,7 +148,11 @@ type Add<'a> = dyn FnMut(&str, &[usize], f32, f32) + 'a;
 /// block, inverse STFTs of 16 and 32 points every 4 samples mixed by 5 taps, and a resampler
 /// of 4 to 3 samples (6 samples a frame).
 pub fn write_codec(path: &Path) -> Result<()> {
-    let (ncb, cs, latent, sem, hidden) = (2usize, 16usize, 16usize, 12usize, 24usize);
+    write_codec_sized(path, 2, 16, 24000)
+}
+
+pub(super) fn write_codec_sized(path: &Path, ncb: usize, cs: usize, rate: usize) -> Result<()> {
+    let (latent, sem, hidden) = (16usize, 12usize, 24usize);
     let (d_model, in_dim, out_dim, n_ff, patch) = ([16usize, 8], [16usize, 8], [16usize, 0], [32usize, 16], [2usize, 1]);
     let (n_fft, head_hop, taps, rs) = ([16usize, 32], 4usize, 5usize, (4usize, 3usize, 2usize));
     let hop = patch.iter().product::<usize>() * head_hop * rs.1 / rs.0;
@@ -233,7 +237,7 @@ pub fn write_codec(path: &Path) -> Result<()> {
         ("resample.new".into(), u(rs.1)),
         ("resample.width".into(), u(rs.2)),
         ("hop".into(), u(hop)),
-        ("sample_rate".into(), u(24000)),
+        ("sample_rate".into(), u(rate)),
         ("headroom_db".into(), Meta::F32(1.0)),
         ("ln_eps".into(), Meta::F32(1e-5)),
         ("convnext_eps".into(), Meta::F32(1e-6)),

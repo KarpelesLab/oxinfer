@@ -1045,16 +1045,7 @@ impl Zonos {
     /// Frames (`[frames, n_codebooks]`) to audio, with the output gain and the soft limiter of
     /// the reference servers (samples above -1 dBFS bend into full scale).
     pub fn decode(&self, frames: &[u32], n: usize, o: &ZonosSpeak) -> Result<Audio> {
-        let mut samples = if n == 0 { Vec::new() } else { self.decoder.decode(frames, n)? };
-        let gain = 10f32.powf(-o.headroom_db.unwrap_or(self.decoder.headroom_db) / 20.0);
-        let knee = 10f32.powf(-1.0 / 20.0);
-        let width = 1.0 - knee;
-        for v in samples.iter_mut() {
-            *v *= gain;
-            if v.abs() > knee {
-                *v = v.signum() * (knee + width * ((v.abs() - knee) / width).tanh());
-            }
-        }
+        let mut samples = decode_samples(&self.decoder, frames, n, o.headroom_db)?;
         let fade = ((self.decoder.sample_rate as f32 * o.fade_out_ms.max(0.0) / 1000.0) as usize).min(samples.len());
         let ns = samples.len();
         for (i, v) in samples[ns - fade..].iter_mut().enumerate() {
@@ -1130,6 +1121,20 @@ impl Zonos {
             stats,
         })
     }
+}
+
+fn decode_samples(decoder: &Decoder, frames: &[u32], n: usize, headroom_db: Option<f32>) -> Result<Vec<f32>> {
+    let mut samples = if n == 0 { Vec::new() } else { decoder.decode(frames, n)? };
+    let gain = 10f32.powf(-headroom_db.unwrap_or(decoder.headroom_db) / 20.0);
+    let knee = 10f32.powf(-1.0 / 20.0);
+    let width = 1.0 - knee;
+    for v in samples.iter_mut() {
+        *v *= gain;
+        if v.abs() > knee {
+            *v = v.signum() * (knee + width * ((v.abs() - knee) / width).tanh());
+        }
+    }
+    Ok(samples)
 }
 
 /// The voices of a `voices/` folder: `<language>/<Name>_<tags>.embedding.npy` and `.codes.npy`.

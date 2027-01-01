@@ -60,7 +60,7 @@ impl TorchGenerator {
     }
 
     /// `at::uniform_real_distribution<float>(0, 1)`.
-    fn uniform(&mut self) -> f32 {
+    pub(crate) fn uniform(&mut self) -> f32 {
         ((self.random() & 0x00ff_ffff) as f64 * (1.0 / (1u64 << 24) as f64)) as f32
     }
 
