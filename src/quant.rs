@@ -8,12 +8,18 @@ pub const QBLOCK: usize = 32;
 
 /// Match SIMD rounding at the two sides of each half-integer. Some MinGW
 /// roundf implementations compare ceilf(x) - x with 0.5f, which loses the
-/// last bit immediately below 0.5. The f64 operation preserves that bit.
+/// last bit immediately below 0.5. Subtract the truncated part first,
+/// mirroring our SIMD kernels. LLVM can narrow a round through f64 back to roundf.
 #[inline]
 pub(crate) fn round_quant(x: f32) -> f32 {
     #[cfg(all(windows, target_env = "gnu"))]
     {
-        (x as f64).round() as f32
+        let base = x.trunc();
+        if (x - base).abs() >= 0.5 {
+            base + 1.0f32.copysign(x)
+        } else {
+            base
+        }
     }
     #[cfg(not(all(windows, target_env = "gnu")))]
     x.round()
