@@ -3,7 +3,7 @@
 // tab as WebAssembly with WebGPU (lib/oxinfer.js). Served by `oxinfer web`, /api/web/info answers
 // and the page drives that machine's engine over HTTP instead (lib/api.js), with views for every
 // kind of model it serves and for setting models up.
-import { computed, nextTick, onMounted, provide, reactive, ref, shallowRef, watch } from 'vue';
+import { computed, defineAsyncComponent, h, nextTick, onMounted, provide, reactive, ref, shallowRef, watch } from 'vue';
 import { Oxinfer, WebGpuHost, hasJspi } from './lib/oxinfer.js';
 import { cachedBytes, clearCache, loadFromFolder, loadModel } from './lib/loader.js';
 import { WasmChat, HttpChat } from './lib/chat.js';
@@ -12,29 +12,40 @@ import { store, setup, refresh, startPolling, modelsOf, selectModelView } from '
 import { systemPrompt } from './lib/tools.js';
 import ChatView from './components/ChatView.vue';
 import ImageStudio from './components/ImageStudio.vue';
-import TextTools from './components/TextTools.vue';
-import FilesView from './components/FilesView.vue';
 import ModelPicker from './components/ModelPicker.vue';
 import ModelsView from './components/ModelsView.vue';
-import TranscribeView from './components/TranscribeView.vue';
-import IsolateView from './components/IsolateView.vue';
-import SpeechView from './components/SpeechView.vue';
-import VoiceView from './components/VoiceView.vue';
-import VideoView from './components/VideoView.vue';
-import DecisionView from './components/DecisionView.vue';
-import PerturbationView from './components/PerturbationView.vue';
-import VisionView from './components/VisionView.vue';
-import ComputerUseView from './components/ComputerUseView.vue';
-import SegmentView from './components/SegmentView.vue';
-import EmbedView from './components/EmbedView.vue';
-import ConnectView from './components/ConnectView.vue';
-import StatusView from './components/StatusView.vue';
-import ClusterView from './components/ClusterView.vue';
-import KeysView from './components/KeysView.vue';
 import UpdateBanner from './components/UpdateBanner.vue';
 import ToolFinder from './components/ToolFinder.vue';
 import Appearance from './components/Appearance.vue';
 import NavBar, { ALL_MODES } from './components/NavBar.vue';
+
+// Native-only panels stay off the startup path in both editions. Hashed
+// chunks are immutable, so subsequent visits use the browser cache.
+function deferred(loader) {
+  return defineAsyncComponent({
+    loader,
+    loadingComponent: () => h('p', { class: 'empty pad', role: 'status' }, 'Opening tool…'),
+    errorComponent: () => h('p', { class: 'banner error', role: 'alert' },
+      'Could not open this tool. Check the connection or reload the page if the server was updated.'),
+  });
+}
+const TextTools = deferred(() => import('./components/TextTools.vue'));
+const FilesView = deferred(() => import('./components/FilesView.vue'));
+const TranscribeView = deferred(() => import('./components/TranscribeView.vue'));
+const IsolateView = deferred(() => import('./components/IsolateView.vue'));
+const SpeechView = deferred(() => import('./components/SpeechView.vue'));
+const VoiceView = deferred(() => import('./components/VoiceView.vue'));
+const VideoView = deferred(() => import('./components/VideoView.vue'));
+const DecisionView = deferred(() => import('./components/DecisionView.vue'));
+const PerturbationView = deferred(() => import('./components/PerturbationView.vue'));
+const VisionView = deferred(() => import('./components/VisionView.vue'));
+const ComputerUseView = deferred(() => import('./components/ComputerUseView.vue'));
+const SegmentView = deferred(() => import('./components/SegmentView.vue'));
+const EmbedView = deferred(() => import('./components/EmbedView.vue'));
+const ConnectView = deferred(() => import('./components/ConnectView.vue'));
+const StatusView = deferred(() => import('./components/StatusView.vue'));
+const ClusterView = deferred(() => import('./components/ClusterView.vue'));
+const KeysView = deferred(() => import('./components/KeysView.vue'));
 
 const WASM_URL = `${import.meta.env.BASE_URL}oxinfer.wasm`;
 const REPO = 'https://github.com/KarpelesLab/oxinfer';
@@ -66,6 +77,7 @@ const hostLine = computed(() => {
 });
 function setMode(m, id = '') {
   if (!modes.value.includes(m)) return;
+  openingFile.value = null;
   connectId.value = m === 'connect' ? id : '';
   mode.value = m;
   const u = new URL(location.href);
@@ -241,9 +253,10 @@ function openFile({ route, file }) {
     !window.confirm('Changing the chat model will clear the conversation. Continue?')) return;
   const page = selectModelView(route.model, route.kind);
   if (!modes.value.includes(page)) return;
-  openingFile.value = { target: route.target, file };
   setMode(page);
-  nextTick(() => { openingFile.value = null; });
+  // A lazy view can mount several ticks later. FileSource consumes this
+  // once, and any intervening navigation cancels it.
+  openingFile.value = { target: route.target, file };
 }
 const access = computed(() => store.needKey || !store.status ? '' : store.status.role || 'local');
 const httpSession = computed(() => {

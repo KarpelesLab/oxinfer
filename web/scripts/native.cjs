@@ -178,6 +178,21 @@ async function smoke(page, url) {
     assert.equal(page.url().includes(id), false);
     assert.equal(uploads.length, 2);
   };
+  // A slow lazy module can outlive the navigation that requested it.
+  let resume;
+  const delayed = new Promise(resolve => { resume = resolve; });
+  await page.route(/\/assets\/SpeechView-[^/]+\.js$/, async route => {
+    await delayed;
+    await route.continue();
+  });
+  await openWith('file-2', 'speech:clone');
+  await page.getByText('Opening tool…').waitFor();
+  await go('Tools', 'Files');
+  resume();
+  await go('Audio', 'Speak');
+  await label('Voice reference').first().waitFor();
+  assert.equal(await label('Reference transcript').count(), 0);
+  await go('Tools', 'Files');
   await page.setViewportSize({ width: 360, height: 800 });
   await openWith('file-2', 'speech:clone');
   await label('Reference transcript').waitFor();
