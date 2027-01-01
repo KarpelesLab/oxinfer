@@ -774,8 +774,8 @@ impl Pre<'_> {
     pub fn apply(&self, x: &[f32], rows: usize) -> Vec<f32> {
         match *self {
             Pre::Group(g, silu) => {
-                let mut y = x.to_vec();
-                g.apply(&mut y, rows, silu);
+                let mut y = vec![0f32; x.len()];
+                g.normalize(&mut y, Some(x), rows, silu);
                 y
             }
             Pre::Layer(l) => l.forward(x, rows),
@@ -1188,6 +1188,13 @@ impl GroupNorm {
     }
 
     pub fn apply(&self, x: &mut [f32], n: usize, silu_after: bool) {
+        self.normalize(x, None, n, silu_after);
+    }
+
+    /// Normalize in place or read from `src` when the caller needs a new frame.
+    /// In the latter case the first pass reads the original input and workers
+    /// write normalized pixels directly, avoiding a serial full-frame copy.
+    fn normalize(&self, x: &mut [f32], src: Option<&[f32]>, n: usize, silu_after: bool) {
         let _t = timing::start(timing::GN);
         let c = self.w.len();
         let g = self.groups;
@@ -1202,7 +1209,7 @@ impl GroupNorm {
         let per = n.div_ceil(chunks);
         let mut part = vec![0f64; chunks * g * 2];
         let pp = SyncPtr(part.as_mut_ptr());
-        let xs: &[f32] = x;
+        let xs = src.unwrap_or(x);
         pool::run(chunks, &|ci| {
             let (p0, p1) = (ci * per, ((ci + 1) * per).min(n));
             let mut acc = vec![0f64; g * 2];
@@ -1222,8 +1229,9 @@ impl GroupNorm {
             unsafe { std::ptr::copy_nonoverlapping(acc.as_ptr(), pp.get().add(ci * g * 2), g * 2) };
         });
         let cnt = (n * cpg) as f64;
-        let mut mean = vec![0f32; g];
-        let mut inv = vec![0f32; g];
+        // Expand once per channel to avoid a division by cpg per activation.
+        let mut mean = vec![0f32; c];
+        let mut inv = vec![0f32; c];
         for gi in 0..g {
             let (mut s, mut s2) = (0f64, 0f64);
             for ci in 0..chunks {
@@ -1232,15 +1240,20 @@ impl GroupNorm {
             }
             let m = s / cnt;
             let var = (s2 / cnt - m * m).max(0.0);
-            mean[gi] = m as f32;
-            inv[gi] = (1.0 / (var + self.eps as f64).sqrt()) as f32;
+            mean[gi * cpg..(gi + 1) * cpg].fill(m as f32);
+            inv[gi * cpg..(gi + 1) * cpg].fill((1.0 / (var + self.eps as f64).sqrt()) as f32);
         }
         let (w, b) = (&self.w, &self.b);
-        for_chunks(x, c, n > 1, |_, px| {
-            for ch in 0..c {
-                let gi = ch / cpg;
-                let v = (px[ch] - mean[gi]) * inv[gi] * w[ch] + b[ch];
-                px[ch] = if silu_after { silu(v) } else { v };
+        // Claim up to 32 KiB of whole pixels per job instead of one pixel.
+        let block = (8192 / c).min(n.div_ceil(pool::threads())).max(1) * c;
+        for_chunks(x, block, n > 1, |i, dst| {
+            for (p, px) in dst.chunks_exact_mut(c).enumerate() {
+                let input = src.map(|xs| &xs[i * block + p * c..][..c]);
+                for ch in 0..c {
+                    let a = input.map_or(px[ch], |r| r[ch]);
+                    let v = (a - mean[ch]) * inv[ch] * w[ch] + b[ch];
+                    px[ch] = if silu_after { silu(v) } else { v };
+                }
             }
         });
     }
@@ -2113,6 +2126,10 @@ mod tests {
             };
             pool::init(1);
             let want = [bits(false), bits(true)];
+            for (i, silu) in [false, true].into_iter().enumerate() {
+                let y = Pre::Group(&gn, silu).apply(&x, n);
+                assert_eq!(y.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want[i]);
+            }
             for threads in [1usize, 2, 3, 7, 16, 40] {
                 pool::init(threads);
                 assert_eq!(bits(false), want[0], "{n} pixels of {c} channels, {threads} threads");
