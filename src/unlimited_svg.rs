@@ -359,6 +359,70 @@ mod tests {
         (logits, out)
     }
 
+    /// Alternate ordinary steps and hidden-state calls, which share their host KV.
+    /// Run alone with OXINFER_SVG_DEVICE=1 to require a whole-step device plan.
+    #[test]
+    fn decoder_switch_and_clear() {
+        let device = std::env::var_os("OXINFER_SVG_DEVICE").is_some_and(|v| v == "1");
+        if device {
+            crate::gpu::ensure(crate::platform::DevicePref::Auto)
+                .unwrap()
+                .expect("OXINFER_SVG_DEVICE requires a GPU");
+        }
+        // Match the graph's float activation dots in host quantized matvecs.
+        let _planes = crate::quant::act_planes_scope(crate::quant::ActPlanes::all(3));
+        // A half-width device KV mirror rounds keys and values on every step.
+        let tolerance = if device && crate::gpu::kv_half_enabled() { 2e-2 } else { 2e-4 };
+        let mut raw = tiny_json();
+        raw["hidden_size"] = json!(256);
+        raw["intermediate_size"] = json!(512);
+        raw["moe_intermediate_size"] = json!(128);
+        raw["vocab_size"] = json!(256);
+        let c = OcrConfig::from_json(&raw).unwrap();
+        let h = c.hidden_size;
+        let files = tiny_files("switch", &c);
+        let image = (0..h).map(|i| (i as f32).cos()).collect::<Vec<_>>();
+        for quant in [Quant::Bf16, Quant::Q8, Quant::Q4] {
+            let m = OcrModel::load(c.clone(), &files, quant).unwrap();
+            let mut trial = m.new_session();
+            if device {
+                // A partial last chunk with OXINFER_PREFILL_TOKENS=32.
+                let ids = (0..67).map(|i| (i * 7 + 3) % 256).collect::<Vec<_>>();
+                let out = m.forward_hidden_mm(&mut trial, &ids, &[(1, &image), (63, &image)]);
+                assert!(trial.on_device(), "{quant:?} no prompt plan");
+                assert_eq!(out.len(), ids.len() * h);
+                assert_eq!(trial.pos, ids.len());
+                assert!(out.iter().all(|v| v.is_finite()));
+            }
+            for first in [42, 12] {
+                let mut reference = m.new_session();
+                trial.clear();
+                assert_eq!(trial.pos, 0);
+                assert!(!trial.on_device());
+                for sess in [&mut reference, &mut trial] {
+                    m.forward_hidden_mm(sess, &[first, 3, 7, 21], &[(1, &image)]);
+                }
+                for (i, token) in [74, 53, 239, 9, 11].iter().enumerate() {
+                    let ids = std::slice::from_ref(token);
+                    let want = m.logits(&m.forward_hidden_mm(&mut reference, ids, &[]), 1);
+                    let got = if i == 2 {
+                        m.logits(&m.forward_hidden_mm(&mut trial, ids, &[]), 1)
+                    } else {
+                        m.forward(&mut trial, ids)
+                    };
+                    if device {
+                        assert!(trial.on_device(), "{quant:?} no device plan");
+                    }
+                    assert_eq!(trial.pos, 5 + i);
+                    assert!(got.iter().all(|v| v.is_finite()));
+                    let diff = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                    assert!(diff < tolerance, "{quant:?} step {i} logits differ by {diff}");
+                    assert_eq!(argmax(&got), argmax(&want));
+                }
+            }
+        }
+    }
+
     /// The numbers of `tools/unlimited_svg_tiny.py` (the decoder of `tools/ref_unlimited_svg.py`
     /// in float32, PyTorch) on the tiny checkpoint: the logits after 12 tokens and 8 greedy
     /// tokens. The prompt in one pass, or in passes of any size, gives the same.

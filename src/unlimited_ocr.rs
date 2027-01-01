@@ -43,13 +43,16 @@
 use crate::bert::{LayerNorm, gelu_erf};
 use crate::config::YarnParams;
 use crate::kernels::*;
-use crate::model::{Lin, Quant, Table, linear, linear_multi, load_lin, table_quant};
+use crate::model::{LayerCache, Lin, Quant, Table, linear, linear_multi, load_lin, table_quant};
 use crate::moe::{Act, Experts, Shared};
 use crate::qwen_vision::VLin;
 use crate::safetensors::ModelFiles;
 use crate::sd::ops::{Conv, f32_to_bf16, matmul_f32, quick_gelu};
 use anyhow::{Context, Result, bail};
 use std::path::Path;
+
+#[path = "unlimited_ocr_gpu.rs"]
+mod gpu_decode;
 
 /// The instruction `infer()` uses when none is given.
 pub const DEFAULT_PROMPT: &str = "Multi page parsing.";
@@ -1153,12 +1156,21 @@ struct Layer<'a> {
 
 /// A layer's cache: rotated keys and values `[pos, heads * head]`, the router's rotated keys
 /// `[pos, index]` and the summary key of every full block `[blocks, index]`.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct LayerState {
-    k: Vec<f32>,
-    v: Vec<f32>,
+    kv: LayerCache,
     ik: Vec<f32>,
     kbar: Vec<f32>,
+}
+
+impl LayerState {
+    fn new(nh: usize, hd: usize) -> Self {
+        Self {
+            kv: LayerCache::new(nh, hd),
+            ik: Vec::new(),
+            kbar: Vec::new(),
+        }
+    }
 }
 
 /// Where the pages are, from the prompt (see `_build_page_rope_pos`, `_build_page_aware_ids` and
@@ -1198,18 +1210,28 @@ pub struct OcrSession {
     pub pos: usize,
     layers: Vec<LayerState>,
     pages: Pages,
+    gpu: crate::gpu::decode::Slot,
 }
 
 impl OcrSession {
+    #[cfg(test)]
+    pub(crate) fn on_device(&self) -> bool {
+        self.gpu.0.is_some()
+    }
+
     /// Drops the cache: the next pass is a prompt again.
     pub fn clear(&mut self) {
         self.pos = 0;
-        self.layers.iter_mut().for_each(|l| *l = LayerState::default());
+        for l in &mut self.layers {
+            *l = LayerState::new(l.kv.n_kv, l.kv.hd);
+        }
         self.pages = Pages::default();
+        self.gpu = Default::default();
     }
 }
 
 pub struct OcrModel<'a> {
+    gpu_plans: crate::gpu::decode::PlanCache,
     pub cfg: OcrConfig,
     pub quant: Quant,
     embed: Table<'a>,
@@ -1339,6 +1361,7 @@ impl<'a> OcrModel<'a> {
         let hd = cfg.head_dim();
         let (tt, pt, pp) = (cfg.rope_tok_theta, cfg.rope_page_theta, cfg.rope_page_pairs);
         Ok(Self {
+            gpu_plans: Default::default(),
             embed: Table::load(files, "model.embed_tokens.weight", v, h, table_quant(quant))?,
             lm_head: lin("lm_head.weight", v, h)?,
             final_norm: getf("model.norm.weight", h)?,
@@ -1354,7 +1377,8 @@ impl<'a> OcrModel<'a> {
     pub fn new_session(&self) -> OcrSession {
         OcrSession {
             pos: 0,
-            layers: vec![LayerState::default(); self.layers.len()],
+            layers: vec![LayerState::new(self.cfg.num_attention_heads, self.cfg.head_dim()); self.layers.len()],
+            gpu: Default::default(),
             pages: Pages::default(),
         }
     }
@@ -1369,6 +1393,14 @@ impl<'a> OcrModel<'a> {
 
     /// Runs `tokens` and returns the logits after the last one.
     pub fn forward(&self, sess: &mut OcrSession, tokens: &[u32]) -> Vec<f32> {
+        if let [id] = tokens
+            && sess.pos != 0
+            && !self.cfg.dash
+            && !sess.pages.two_d
+            && let Some(logits) = self.svg_gpu_step(sess, *id)
+        {
+            return logits;
+        }
         let h = self.cfg.hidden_size;
         let hs = self.forward_hidden_mm(sess, tokens, &[]);
         self.logits(&hs[hs.len() - h..], 1)
@@ -1533,6 +1565,13 @@ impl<'a> OcrModel<'a> {
             x[i * h..(i + 1) * h].copy_from_slice(emb);
         }
         let main = self.rope(pos, &self.main_freq);
+        if !c.dash
+            && sess.pos == 0
+            && crate::qwen::prefill_gpu(t, "plan")
+            && let Some(hs) = self.svg_gpu_prompt(sess, &x, &main)
+        {
+            return hs;
+        }
         let idx = if c.dash {
             self.rope(pos, &self.idx_freq)
         } else {
@@ -1675,8 +1714,7 @@ impl<'a> OcrModel<'a> {
         };
         rot(&mut q, hd, main);
         rot(&mut k, hd, main);
-        st.k.extend_from_slice(&k);
-        st.v.extend_from_slice(&v);
+        st.kv.push(&k, &v, t);
         let scale = 1.0 / (hd as f32).sqrt();
         let Some(router) = &layer.router else {
             // Dense attention (transformers' eager `LlamaAttention`): every key so far.
@@ -1684,13 +1722,11 @@ impl<'a> OcrModel<'a> {
             let head = |i: usize, hh: usize, oh: &mut [f32]| {
                 let n = start + i + 1;
                 let qh = &q[i * h + hh * hd..i * h + (hh + 1) * hd];
-                let mut s: Vec<f32> = (0..n)
-                    .map(|kp| dot(qh, &st.k[kp * h + hh * hd..kp * h + (hh + 1) * hd]) * scale)
-                    .collect();
+                let mut s: Vec<f32> = (0..n).map(|kp| dot(qh, st.kv.k_at(kp, hh)) * scale).collect();
                 softmax_inplace(&mut s);
                 oh.fill(0.0);
                 for (kp, &w) in s.iter().enumerate() {
-                    axpy(oh, w, &st.v[kp * h + hh * hd..kp * h + (hh + 1) * hd]);
+                    axpy(oh, w, st.kv.v_at(kp, hh));
                 }
             };
             if t == 1 {
@@ -1761,7 +1797,7 @@ impl<'a> OcrModel<'a> {
                 let mut j = 0;
                 for &(a, b, bias) in &ranges {
                     for kp in a..b {
-                        s[j] = dot(qh, &st.k[kp * h + hh * hd..kp * h + (hh + 1) * hd]) * scale + bias;
+                        s[j] = dot(qh, st.kv.k_at(kp, hh)) * scale + bias;
                         j += 1;
                     }
                 }
@@ -1771,7 +1807,7 @@ impl<'a> OcrModel<'a> {
                 let mut j = 0;
                 for &(a, b, _) in &ranges {
                     for kp in a..b {
-                        axpy(oh, s[j], &st.v[kp * h + hh * hd..kp * h + (hh + 1) * hd]);
+                        axpy(oh, s[j], st.kv.v_at(kp, hh));
                         j += 1;
                     }
                 }
