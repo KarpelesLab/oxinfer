@@ -7,6 +7,7 @@ const { chromium } = require('playwright');
 const model = (id, kind, capabilities, options) => ({ id, source: id, kind, capabilities, loaded: true, state: 'ready', ...options });
 const models = [
   model('janus', 'image', ['text', 'image-input', 'text-to-image']),
+  model('bagel', 'image', ['text', 'image-input', 'text-to-image', 'image-edit']),
   model('judge', 'chat', ['text', 'decisions', 'image-input']),
   model('control', 'image', ['text-to-image', 'inpainting', 'control'], { control_type: 'controlnet' }),
   model('flux', 'image', ['image-to-image', 'inpainting', 'control'], { control_type: 'flux' }),
@@ -34,6 +35,7 @@ async function smoke(page, url) {
   const deleted = [];
   const videos = [];
   let supported = true;
+  let login = false;
   page.on('pageerror', (e) => errors.push(e.message));
   await page.route(/\/(api|v1)\//, async (route) => {
     const req = route.request();
@@ -44,6 +46,7 @@ async function smoke(page, url) {
     if (signed && key) errors.push('signed request leaked authorization');
     if (!signed && pathname.startsWith('/v1/') && key !== 'Bearer user-key') errors.push('missing authorization on ' + pathname);
     if (pathname === '/api/web/info') return send({ oxinfer: true, features: { files: supported && key === 'Bearer user-key', file_max_bytes: 10000000 } });
+    if (pathname === '/api/web/status' && login && !key) return route.fulfill({ status: 401, json: { error: { message: 'No key' } } });
     if (pathname === '/api/web/status') return send({ role: 'user', models, downloads: [], cluster: 0 });
     if (pathname === '/v1/files') {
       const data = req.postDataJSON();
@@ -148,6 +151,16 @@ async function smoke(page, url) {
   assert.equal(chat.top_k, 7);
   assert.equal(chat.tools, undefined);
   assert.equal(chat.response_format, undefined);
+  await select('Chat model', 'bagel');
+  await label('Let the model think first').check();
+  await label('Message').fill('Describe.');
+  await select('Attach temporary file', 'file-1');
+  await button('Send').click();
+  await button('Stop').waitFor({ state: 'hidden' });
+  const bagel = requests['/v1/chat/completions'];
+  assert.equal(bagel.tools, undefined);
+  assert.equal(bagel.reasoning_effort, 'medium');
+  assert.equal(bagel.model, 'bagel');
   await select('Chat model', 'judge');
   await page.getByLabel('Reply format').selectOption('json_schema');
   await label('Message').fill('Classify.');
@@ -284,6 +297,13 @@ async function smoke(page, url) {
   assert.deepEqual(errors, []);
   const storage = await page.evaluate(() => JSON.stringify({ localStorage, sessionStorage }));
   assert.doesNotMatch(storage, /signature=|file-clip/);
+  login = true;
+  await page.evaluate(() => localStorage.clear());
+  await page.reload();
+  await label('API key').fill('user-key');
+  await button('Continue').click();
+  await go('Tools', 'Files');
+  await label('Choose files to upload').waitFor();
   supported = false;
   await page.goto(url + '?mode=files');
   await label('Message').waitFor();

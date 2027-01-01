@@ -27,7 +27,7 @@ async function pick(event) {
 <template>
   <select v-if="files.length" class="field reuse" :aria-label="label" @change="pick">
     <option value="">{{ label }}…</option>
-    <option v-for="f in files" :key="f.file_id" :value="f.file_id">{{ f.name }} · {{ fmtBytes(f.size) }}</option>
+    <option v-for="f in files" :key="f.file_id" :value="f.file_id">{{ f.name }} · {{ fmtBytes(f.size) }} · {{ f.file_id.slice(-8) }}</option>
   </select>
   <span v-if="error" role="alert" class="error">{{ error }}</span>
 </template>

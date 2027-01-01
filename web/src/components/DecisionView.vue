@@ -209,31 +209,31 @@ function probabilities(answer) {
           </template>
         </template>
         <template v-else>
-        <h2>Questions</h2>
-        <p class="hint">Clef-2 scores all questions against the same record in one pass.</p>
-        <fieldset v-for="(q, i) in questions" :key="q.key">
-          <legend>Question {{ i + 1 }}</legend>
-          <div class="row-actions wrap">
-            <label class="inline">Name <input v-model="q.id" class="field" placeholder="Name" /></label>
-            <label class="inline">Type
-              <select v-model="q.type">
-                <option value="choice">Choice</option>
-                <option value="score">Score</option>
-                <option value="noul">Yes or no</option>
-              </select>
+          <h2>Questions</h2>
+          <p class="hint">Clef-2 scores all questions against the same record in one pass.</p>
+          <fieldset v-for="(q, i) in questions" :key="q.key">
+            <legend>Question {{ i + 1 }}</legend>
+            <div class="row-actions wrap">
+              <label class="inline">Name <input v-model="q.id" class="field" placeholder="Name" /></label>
+              <label class="inline">Type
+                <select v-model="q.type">
+                  <option value="choice">Choice</option>
+                  <option value="score">Score</option>
+                  <option value="noul">Yes or no</option>
+                </select>
+              </label>
+              <button v-if="questions.length > 1" class="link" :aria-label="`Remove question ${i + 1}`" @click="questions.splice(i, 1)">Remove</button>
+            </div>
+            <label class="block">Question
+              <textarea v-model="q.instructions" class="field" rows="2" placeholder="Uses the name if left blank"></textarea>
             </label>
-            <button v-if="questions.length > 1" class="link" :aria-label="`Remove question ${i + 1}`" @click="questions.splice(i, 1)">Remove</button>
-          </div>
-          <label class="block">Question
-            <textarea v-model="q.instructions" class="field" rows="2" placeholder="Uses the name if left blank"></textarea>
-          </label>
-          <label v-if="q.type !== 'noul'" class="block">
-            {{ q.type === 'choice' ? 'Options, one per line' : 'Levels, one per line starting at 0' }}
-            <textarea v-model="q.criteria" class="field" rows="3" :placeholder="q.type === 'choice' ? 'name = description' : 'Lowest level first'"></textarea>
-            <span v-if="q.type === 'choice'" class="hint">Use a name alone or name = description.</span>
-          </label>
-        </fieldset>
-        <div class="row-actions wrap"><button class="quiet" @click="questions.push(question())">Add question</button></div>
+            <label v-if="q.type !== 'noul'" class="block">
+              {{ q.type === 'choice' ? 'Options, one per line' : 'Levels, one per line starting at 0' }}
+              <textarea v-model="q.criteria" class="field" rows="3" :placeholder="q.type === 'choice' ? 'name = description' : 'Lowest level first'"></textarea>
+              <span v-if="q.type === 'choice'" class="hint">Use a name alone or name = description.</span>
+            </label>
+          </fieldset>
+          <div class="row-actions wrap"><button class="quiet" @click="questions.push(question())">Add question</button></div>
         </template>
       </div>
     </section>

@@ -20,7 +20,7 @@ const props = defineProps({
   system: { type: String, default: '' },
   // Native models: attachments, top-p.
   native: { type: Boolean, default: false },
-  imageChat: Boolean,
+  imageChat: { type: String, default: '' },
   initialDraft: { type: String, default: '' },
   initialTemperature: { type: Number, default: 0.7 },
   initialMaxTokens: { type: Number, default: 512 },
@@ -44,6 +44,7 @@ const format = ref('');
 const schema = ref('{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]}');
 const useTools = ref(props.initialTools);
 const systemText = ref(props.system);
+const context = computed(() => props.imageChat === 'bagel' ? 8192 : 4096);
 const stats = ref(null);
 const generating = ref(false);
 const stage = ref('');
@@ -100,9 +101,9 @@ function nativeOptions() {
   for (const [key, value] of Object.entries(sampling.value)) if (Number.isFinite(value)) options[key] = value;
   if (stops.value) options.stop = stops.value.split('\n').filter(Boolean);
   if (props.imageChat) {
-    if (attachments.value.some((item) => item.kind !== 'image')) throw new Error('Janus accepts images and text.');
-    if (maxTokens.value >= 4096) throw new Error('Leave room for the input within 4096 tokens.');
-    return { top_k: options.top_k, seed: options.seed, stop: options.stop, reasoning_effort: 'none' };
+    if (attachments.value.some((item) => item.kind !== 'image')) throw new Error('This model accepts images and text.');
+    if (maxTokens.value >= context.value) throw new Error(`Leave room for the input within ${context.value} tokens.`);
+    return { top_k: options.top_k, seed: options.seed, stop: options.stop, reasoning_effort: props.imageChat === 'bagel' && think.value ? 'medium' : 'none' };
   }
   if (format.value === 'json_object') options.response_format = { type: 'json_object' };
   if (format.value === 'json_schema') {
@@ -271,19 +272,23 @@ defineExpose({ newConversation, send, draft, messages, useTools });
         <label class="inline">Temperature <input v-model.number="temperature" class="num" type="number" min="0" max="2" step="0.1" /></label>
         <label v-if="native" class="inline">Top-p <input v-model.number="topP" class="num" type="number" min="0.05" max="1" step="0.05" /></label>
         <label v-if="!imageChat" class="inline" title="No run of this many tokens appears twice in the conversation (0: off)">No repeated runs of <input v-model.number="noRepeatNgram" class="num" type="number" min="0" max="64" step="1" /> tokens</label>
-        <label class="inline">Longest reply <input v-model.number="maxTokens" class="num" type="number" min="1" :max="imageChat ? 4095 : 32768" step="1" /> tokens</label>
-        <p v-if="imageChat" class="hint">Janus accepts text and pictures. Each picture uses 578 of the 4096 tokens shared by the conversation and reply.</p>
+        <label class="inline">Longest reply <input v-model.number="maxTokens" class="num" type="number" min="1" :max="imageChat ? context - 1 : 32768" step="1" /> tokens</label>
+        <p v-if="imageChat === 'janus'" class="hint">Janus accepts text and pictures. Each picture uses 578 of the 4096 tokens shared by the conversation and reply.</p>
+        <template v-else-if="imageChat === 'bagel'">
+          <p class="hint">BAGEL accepts text and pictures. The conversation, pictures and reply share 8192 positions.</p>
+          <label class="inline"><input v-model="think" type="checkbox" /> Let the model think first</label>
+        </template>
         <template v-else>
-        <label class="inline"><input v-model="think" type="checkbox" /> Let the model think first</label>
-        <label v-if="native && think" class="inline">Reasoning effort
-          <select v-model="effort">
-            <option v-for="level in ['minimal', 'low', 'medium', 'high', 'xhigh', 'max']" :key="level">{{ level }}</option>
-            <option value="budget">Custom</option>
-          </select>
-        </label>
-        <label v-if="native && think && effort === 'budget'" class="inline">Budget (1–100) <input type="number" class="num" min="1" max="100" v-model="budget" /></label>
-        <label class="inline"><input v-model="useTools" type="checkbox" @change="onToolsChange" /> Let the model use tools</label>
-        <p class="hint">It can read the date and time, and run JavaScript in a sandboxed worker of this page with no network or storage access.</p>
+          <label class="inline"><input v-model="think" type="checkbox" /> Let the model think first</label>
+          <label v-if="native && think" class="inline">Reasoning effort
+            <select v-model="effort">
+              <option v-for="level in ['minimal', 'low', 'medium', 'high', 'xhigh', 'max']" :key="level">{{ level }}</option>
+              <option value="budget">Custom</option>
+            </select>
+          </label>
+          <label v-if="native && think && effort === 'budget'" class="inline">Budget (1–100) <input type="number" class="num" min="1" max="100" v-model="budget" /></label>
+          <label class="inline"><input v-model="useTools" type="checkbox" @change="onToolsChange" /> Let the model use tools</label>
+          <p class="hint">It can read the date and time, and run JavaScript in a sandboxed worker of this page with no network or storage access.</p>
         </template>
         <label class="block">System prompt
           <textarea v-model="systemText" class="sys" rows="7" spellcheck="false" aria-label="System prompt"></textarea>

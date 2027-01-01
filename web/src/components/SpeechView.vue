@@ -154,19 +154,19 @@ onUnmounted(() => {
           </label>
         </template>
         <template v-if="!clone || !reference">
-        <label v-if="voices && voices.data.length && !voices.accepts_any" class="block">Voice
-          <select v-model="voice" class="field" data-testid="voice-picker">
-            <option value="">Default{{ voices.default ? ` (${voices.default})` : '' }}</option>
-            <option v-for="v in voices.data" :key="v.id" :value="v.id">{{ voiceLabel(v) }}</option>
-          </select>
-        </label>
-        <label v-else class="block">Voice
-          <input v-model="voice" class="field" type="text" list="voices" placeholder="the model’s default" spellcheck="false" />
-        </label>
-        <datalist id="voices"><option v-for="v in voices?.data || []" :key="v.id" :value="v.id"></option></datalist>
-        <label v-if="batch && batchAvailable" class="block">Voices by line (optional)
-          <textarea class="field" v-model="perLine" rows="3" placeholder="One voice ID per line, or use the same voice throughout"></textarea>
-        </label>
+          <label v-if="voices && voices.data.length && !voices.accepts_any" class="block">Voice
+            <select v-model="voice" class="field" data-testid="voice-picker">
+              <option value="">Default{{ voices.default ? ` (${voices.default})` : '' }}</option>
+              <option v-for="v in voices.data" :key="v.id" :value="v.id">{{ voiceLabel(v) }}</option>
+            </select>
+          </label>
+          <label v-else class="block">Voice
+            <input v-model="voice" class="field" type="text" list="voices" placeholder="the model’s default" spellcheck="false" />
+          </label>
+          <datalist id="voices"><option v-for="v in voices?.data || []" :key="v.id" :value="v.id"></option></datalist>
+          <label v-if="batch && batchAvailable" class="block">Voices by line (optional)
+            <textarea class="field" v-model="perLine" rows="3" placeholder="One voice ID per line, or use the same voice throughout"></textarea>
+          </label>
         </template>
         <p v-if="voicesLoading" class="hint" role="status">Loading the model to list its voices…</p>
         <p v-else-if="voices" class="hint">{{ voices.data.length }} voice{{ voices.data.length === 1 ? '' : 's' }}<template v-if="voices.note">: {{ voices.note }}</template>.</p>

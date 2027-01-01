@@ -35,10 +35,8 @@ export async function inspect(api, kind, model, file, options, signal) {
   return data;
 }
 
-export async function fetchDepth(map, signal) {
-  const response = await fetch(map.depthFile.download_url, { signal, credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer' });
-  if (!response.ok) throw new Error('Could not download the depth map.');
-  const raw = await response.arrayBuffer();
+export async function fetchDepth(files, map, signal) {
+  const raw = await files.bytes(map.depthFile, signal);
   if (raw.byteLength !== map.width * map.height * 4) throw new Error('Incomplete depth map.');
   return new DataView(raw);
 }

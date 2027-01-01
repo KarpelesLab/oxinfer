@@ -2,7 +2,7 @@
 import { mediaUrl, releaseUrl } from '../lib/files.js';
 import { computed, onBeforeUnmount, ref } from 'vue';
 import { depthAt, fetchDepth } from '../lib/vision.js';
-import { fmtBytes, saveBlob } from '../lib/native.js';
+import { fmtBytes, saveBlob, store } from '../lib/native.js';
 
 const props = defineProps({ data: { type: Object, required: true }, format: { type: String, required: true } });
 const controller = new AbortController();
@@ -27,7 +27,7 @@ async function point(event) {
     error.value = '';
     loading.value = true;
     try {
-      depth = await fetchDepth(props.data, controller.signal);
+      depth = await fetchDepth(store.api.files, props.data, controller.signal);
     } catch (e) {
       if (!controller.signal.aborted) error.value = e.message;
       return;

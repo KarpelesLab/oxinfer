@@ -74,13 +74,22 @@ export class TemporaryFiles {
     const download_url = signedUrl(data.download_url, this.api.base);
     const item = {
       file_id: id, download_url, expires_at: data.expires_at, url_expires_at: data.url_expires_at,
-      name: data.filename || fallback.name || id,
+      name: fallback.name || data.filename || id,
       type: data.content_type || fallback.type || 'application/octet-stream',
       size: data.bytes ?? fallback.size,
     };
     if (expired(item)) throw new Error('This file has expired. Upload it again.');
     this.items = [item, ...this.items.filter((f) => f.file_id !== id && !expired(f))];
     return item;
+  }
+
+  async bytes(file, signal) {
+    const item = linkExpired(file) ? await this.lookup(file.file_id, signal) : file;
+    const response = await fetch(signedUrl(item.download_url, this.api.base), {
+      signal, credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer',
+    });
+    if (!response.ok) throw new Error(`Could not download ${item.name}.`);
+    return response.arrayBuffer();
   }
 
   async lookup(id, signal) {

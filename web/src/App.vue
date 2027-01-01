@@ -219,8 +219,13 @@ const chatModel = computed({
 });
 const chatModelInfo = computed(() => modelsOf('chat').find((m) => m.id === chatModel.value));
 const httpSession = computed(() => (native.value && chatModel.value ? new HttpChat(store.api, chatModel.value) : null));
-// Janus is an image pipeline with its own text-and-image chat interface.
-const imageChat = computed(() => chatModelInfo.value?.kind === 'image');
+// Image pipelines with their own chat interface. Capabilities also work
+// for a remote model or an alias that hides the underlying checkpoint.
+const imageChat = computed(() => {
+  const m = chatModelInfo.value;
+  if (m?.kind !== 'image') return '';
+  return m.capabilities?.includes('image-edit') ? 'bagel' : 'janus';
+});
 const nativeSystem = ref('');
 watch(imageChat, resetNativeSystem);
 
