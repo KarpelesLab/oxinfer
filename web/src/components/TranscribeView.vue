@@ -1,4 +1,5 @@
 <script setup>
+import SettingsPanel from './SettingsPanel.vue';
 import FileSource from './FileSource.vue';
 import { appendMedia, mediaUrl, releaseUrl } from '../lib/files.js';
 // Transcription, translation and GigaAM emotion classification share the audio upload.
@@ -153,7 +154,7 @@ onUnmounted(() => {
 
 <template>
   <main class="layout">
-    <aside class="side">
+    <SettingsPanel :summary="model" :required="!model">
       <ModelPicker v-model="model" kind="transcription" title="Speech or emotion model" @manage="emit('manage')" />
       <section v-if="classify" aria-labelledby="emo-set-h">
         <h2 id="emo-set-h">Emotion recognition</h2>
@@ -190,7 +191,7 @@ onUnmounted(() => {
           </label>
         </template>
       </section>
-    </aside>
+    </SettingsPanel>
 
     <section class="pane" :aria-label="classify ? 'Emotion recognition' : 'Speech to text'">
       <div class="stack">

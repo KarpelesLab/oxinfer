@@ -1,4 +1,5 @@
 <script setup>
+import SettingsPanel from './SettingsPanel.vue';
 import WorldView from './WorldView.vue';
 import FileSource from './FileSource.vue';
 import { mediaUrl, releaseUrl } from '../lib/files.js';
@@ -80,7 +81,7 @@ async function run() {
 
 <template>
   <main class="layout">
-    <aside class="side">
+    <SettingsPanel :summary="model" :required="!model" :key="kind">
       <ModelPicker v-model="model" :kind="kind" :title="ocr ? 'OCR model' : 'Depth model'" @manage="emit('manage')" />
       <section v-if="world">
         <h2>3D panorama</h2>
@@ -136,7 +137,7 @@ async function run() {
           </template>
         </form>
       </section>
-    </aside>
+    </SettingsPanel>
     <section class="pane" :aria-label="ocr ? 'Optical character recognition' : 'Depth estimation'">
       <div class="stack">
         <h2>{{ ocr ? 'Read text from an image' : world ? 'Export a 3D panorama' : 'Estimate depth' }}</h2>

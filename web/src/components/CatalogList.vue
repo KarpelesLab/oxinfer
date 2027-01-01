@@ -317,6 +317,11 @@ function clearFilters() {
   <section class="catalog-section" aria-labelledby="cat-h">
     <h2 id="cat-h" class="sr-only">Catalog</h2>
     <div class="filters">
+      <label class="mobile-kind">Kind
+        <select v-model="group" aria-label="Kind of model">
+          <option v-for="[g, label] in GROUPS.filter(([g]) => counts[g] || g === 'all' || g === group)" :key="g" :value="g">{{ label }} ({{ counts[g] || 0 }})</option>
+        </select>
+      </label>
       <div class="modes tabs" role="group" aria-label="Kind of model">
         <button v-for="[g, label] in GROUPS.filter(([g]) => counts[g] || g === 'all' || g === group)" :key="g" type="button" :aria-pressed="group === g" @click="group = g">
           {{ label }} <span class="count">{{ counts[g] || 0 }}</span>
@@ -862,5 +867,14 @@ legend {
   .detail-grid {
     grid-template-columns: 1fr;
   }
+}
+.mobile-kind { display: none; }
+@media (max-width: 760px) {
+  .tabs { display: none; }
+  .mobile-kind { display: flex; gap: .5rem; align-items: center; }
+  .mobile-kind select { flex: 1; }
+  .filter-row { gap: .4rem .75rem; }
+  .sort { flex-wrap: wrap; }
+  .search { flex: 1 1 10rem; min-width: 10rem; width: 0; }
 }
 </style>

@@ -91,6 +91,17 @@ async function smoke(page, url) {
   assert.equal(chat.messages.at(-1).pan_and_scan, true);
   assert.equal(chat.messages.at(-1).content[0].type, 'image_url');
 
+  for (const width of [320, 375]) {
+    await page.setViewportSize({ width, height: 800 });
+    const panel = page.getByRole('button', { name: /Model and settings/ });
+    assert.equal(await panel.getAttribute('aria-expanded'), 'false');
+    assert.equal(await page.evaluate(() => document.body.scrollWidth - innerWidth), 0);
+    assert.ok((await page.getByLabel('Message', { exact: true }).boundingBox()).y < 750);
+    await panel.click();
+    await page.getByRole('combobox', { name: 'Chat model' }).waitFor();
+    await panel.click();
+  }
+  await page.setViewportSize({ width: 1280, height: 800 });
   const find = page.getByRole('combobox', { name: 'Search tools and models' });
   const hits = page.getByRole('listbox', { name: 'Matches' });
   await page.keyboard.press('Control+k');
@@ -162,6 +173,12 @@ async function smoke(page, url) {
   await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', { value: { writeText: text => { window.copied = text; } } }));
   await music.getByRole('button', { name: 'Copy command' }).click();
   assert.equal(await page.evaluate(() => window.copied), 'oxinfer music --model inclusionAI/GroovaMusic --input request.json -o song.wav');
+  await page.setViewportSize({ width: 320, height: 800 });
+  await page.getByRole('combobox', { name: 'Kind of model' }).selectOption('vision');
+  await page.getByRole('button', { name: 'Open local in Chat' }).waitFor();
+  await page.getByRole('button', { name: /Hardware and models/ }).click();
+  assert.equal(await page.evaluate(() => document.body.scrollWidth - innerWidth), 0);
+  await page.setViewportSize({ width: 1280, height: 800 });
   await page.getByRole('button', { name: 'Use for computer use' }).click();
   await page.getByRole('heading', { name: 'Propose the next step' }).waitFor();
   assert.equal(await page.getByRole('combobox', { name: 'Computer use model' }).inputValue(), 'sky');

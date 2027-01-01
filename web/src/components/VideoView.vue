@@ -1,4 +1,5 @@
 <script setup>
+import SettingsPanel from './SettingsPanel.vue';
 // Video jobs on the native backend. Use the pipeline advertised for the
 // selected ID so aliases and remote models get the same controls.
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
@@ -266,7 +267,7 @@ onUnmounted(() => {
 
 <template>
   <main class="layout">
-    <aside class="side">
+    <SettingsPanel :summary="model" :required="!model">
       <ModelPicker v-model="model" kind="video" title="Video model" @manage="emit('manage')" />
       <section :key="model + ':' + pipeline" aria-labelledby="video-set-h">
         <h2 id="video-set-h">{{ avatar ? 'Talking avatar' : 'Settings' }}</h2>
@@ -304,7 +305,7 @@ onUnmounted(() => {
           <VideoOptions :key="model + ':' + pipeline" ref="videoOptions" :pipeline="pipeline" :media="media" />
         </template>
       </section>
-    </aside>
+    </SettingsPanel>
 
     <section class="pane" aria-label="Video">
       <div class="stack">

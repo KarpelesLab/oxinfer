@@ -1,4 +1,5 @@
 <script setup>
+import SettingsPanel from './SettingsPanel.vue';
 // Text to speech on the native backend (/v1/audio/speech): text in, a WAV file out, played here
 // and saved on demand. Each clip stays in the list until the page is closed.
 import { computed, onUnmounted, ref, watch } from 'vue';
@@ -178,7 +179,7 @@ onUnmounted(() => {
 
 <template>
   <main class="layout">
-    <aside class="side">
+    <SettingsPanel :summary="model" :required="!model" label="Model and voice">
       <ModelPicker v-model="model" kind="speech" title="Text-to-speech model" @manage="emit('manage')" />
       <section aria-labelledby="tts-set-h">
         <h2 id="tts-set-h">Voice and sampling</h2>
@@ -249,7 +250,7 @@ onUnmounted(() => {
           <input v-model="sampling[key]" class="num" type="number" step="any" placeholder="default" />
         </label>
       </section>
-    </aside>
+    </SettingsPanel>
 
     <section class="pane" aria-label="Text to speech">
       <div class="stack">

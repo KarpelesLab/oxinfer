@@ -1,4 +1,5 @@
 <script setup>
+import SettingsPanel from './SettingsPanel.vue';
 // Text-to-image with Stable Diffusion (SD 1.5 with the LCM-LoRA by default) in the same module as
 // the chat, and image editing: InstructPix2Pix instruction edits ("make it snowy"; with the same
 // LCM-LoRA, 4 steps), image-to-image and inpainting with a mask. With `native`, the image models
@@ -522,7 +523,7 @@ onMounted(async () => {
 
 <template>
   <main class="layout">
-    <aside class="side">
+    <SettingsPanel :summary="native ? nativeModel : modelName" :required="!native || !nativeModel" label="Model and image options">
       <ModelPicker v-if="native" v-model="nativeModel" kind="image" title="Image model" @manage="emit('manage')" />
       <section v-else aria-labelledby="img-model-h">
         <h2 id="img-model-h">Image model</h2>
@@ -740,7 +741,7 @@ onMounted(async () => {
         <p class="hint">Leaving things out needs {{ world ? 'a true CFG scale' : 'guidance' }} above 1.</p>
         <ImageOptions v-if="native && !world && !layered" :xl="features.xl" :editing="editing" :key="nativeModel" v-model="options" />
       </section>
-    </aside>
+    </SettingsPanel>
 
     <section class="canvas-pane" aria-label="Image">
       <div class="stage">
@@ -825,20 +826,6 @@ onMounted(async () => {
 </template>
 
 <style scoped>
-.layout {
-  flex: 1;
-  min-height: 0;
-  display: grid;
-  grid-template-columns: minmax(17rem, 23rem) 1fr;
-}
-.side {
-  overflow-y: auto;
-  padding: 1.25rem clamp(1rem, 3vw, 2rem) 2rem;
-  border-right: 1px solid var(--line);
-}
-.side section + section {
-  margin-top: 1.5rem;
-}
 h2 {
   margin: 0 0 0.6rem;
   font-family: var(--display);
@@ -1038,13 +1025,6 @@ button:disabled {
   clip: rect(0 0 0 0);
 }
 @media (max-width: 760px) {
-  .layout {
-    grid-template-columns: 1fr;
-  }
-  .side {
-    border-right: 0;
-    border-bottom: 1px solid var(--line);
-  }
   .canvas-pane {
     min-height: 70dvh;
   }

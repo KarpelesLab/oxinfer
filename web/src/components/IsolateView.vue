@@ -1,4 +1,5 @@
 <script setup>
+import SettingsPanel from './SettingsPanel.vue';
 import FileSource from './FileSource.vue';
 import { mediaUrl, releaseUrl } from '../lib/files.js';
 import { computed, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue';
@@ -84,7 +85,7 @@ function pauseOthers(event) {
 
 <template>
   <main class="layout">
-    <aside class="side">
+    <SettingsPanel :summary="model" :required="!model">
       <ModelPicker v-model="model" kind="isolation" title="Voice isolation model" @manage="emit('manage')" />
       <section aria-labelledby="iso-settings">
         <h2 id="iso-settings">Settings</h2>
@@ -125,7 +126,7 @@ function pauseOthers(event) {
           </template>
         </form>
       </section>
-    </aside>
+    </SettingsPanel>
 
     <section ref="pane" class="pane" aria-label="Voice isolation">
       <div class="stack">

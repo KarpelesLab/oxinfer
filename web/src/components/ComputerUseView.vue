@@ -1,4 +1,5 @@
 <script setup>
+import SettingsPanel from './SettingsPanel.vue';
 // SkyCUA proposes an ordered plan for the supplied screenshot. Keep all
 // output inert and only add a step to history when the user confirms it.
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue';
@@ -129,7 +130,7 @@ const points = computed(() => {
 
 <template>
   <main class="layout">
-    <aside class="side">
+    <SettingsPanel :summary="model" :required="!model">
       <ModelPicker v-model="model" kind="computer-use" title="Computer use model" @manage="emit('manage')" />
       <section aria-labelledby="cua-settings">
         <h2 id="cua-settings">Settings</h2>
@@ -151,7 +152,7 @@ const points = computed(() => {
         </label>
         <label class="inline">Max new tokens <input v-model="tokens" class="num" type="number" form="cua" min="1" max="16384" placeholder="auto" /></label>
       </section>
-    </aside>
+    </SettingsPanel>
     <section class="pane" aria-label="Computer use">
       <div class="stack">
         <form id="cua" class="stack" @submit.prevent="propose">

@@ -256,7 +256,9 @@ a {
   .sub ul { gap: 0 1rem; }
 }
 @media (max-width: 620px) {
-  .top.many { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .top.many { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: thin; }
+  .top.many a { font-size: clamp(.82rem, 3.7vw, 1rem); padding: .55rem .15rem; }
+  .top.many .mark { margin-left: .16rem; }
   .top a { padding: .4rem .15rem; font-size: .95rem; }
   .aside { gap: .3rem; }
   .sub ul { gap: 0 .85rem; }

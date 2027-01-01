@@ -1,4 +1,5 @@
 <script setup>
+import SettingsPanel from './SettingsPanel.vue';
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { store } from '../lib/native.js';
 import ModelPicker from './ModelPicker.vue';
@@ -92,7 +93,7 @@ async function run() {
 
 <template>
   <main class="layout">
-    <aside class="side">
+    <SettingsPanel :summary="model" :required="!model" label="Model and task">
       <ModelPicker v-model="model" kind="language" title="Language model" @manage="emit('manage')" />
       <section>
         <h2>Text tools</h2>
@@ -121,7 +122,7 @@ async function run() {
           <label class="block">Stop sequences, one per line<textarea class="field" rows="2" v-model="stop"></textarea></label>
         </template>
       </section>
-    </aside>
+    </SettingsPanel>
     <section class="pane" aria-label="Text tools">
       <div class="stack">
         <h2>{{ labels[action] }}</h2>

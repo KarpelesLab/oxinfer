@@ -1,4 +1,5 @@
 <script setup>
+import SettingsPanel from './SettingsPanel.vue';
 import FileSource from './FileSource.vue';
 import { appendMedia, mediaUrl, releaseUrl } from '../lib/files.js';
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
@@ -148,7 +149,7 @@ async function save(view) {
 
 <template>
   <main class="layout">
-    <aside class="side">
+    <SettingsPanel :summary="model" :required="!model">
       <ModelPicker v-model="model" kind="segmentation" title="Segmentation model" @manage="emit('manage')" />
       <section aria-labelledby="seg-settings">
         <h2 id="seg-settings">Settings</h2>
@@ -158,7 +159,7 @@ async function save(view) {
         <p class="hint">Higher values keep fewer pixels around the edges.</p>
         <label class="inline">Maximum objects <input v-model="limit" class="num" type="number" min="1" max="100" /></label>
       </section>
-    </aside>
+    </SettingsPanel>
     <section class="pane" aria-label="Image segmentation">
       <div class="stack">
         <h2>Segment an image</h2>

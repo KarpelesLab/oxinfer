@@ -1,4 +1,5 @@
 <script setup>
+import SettingsPanel from './SettingsPanel.vue';
 // Two native search tools share the same document input and score display.
 // Embeddings compare vectors. A reranker reads the query and each document together.
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue';
@@ -121,7 +122,7 @@ const hi = computed(() => Math.max(1, ...(result.value?.ranked.map((r) => r.scor
 
 <template>
   <main class="layout">
-    <aside class="side">
+    <SettingsPanel :summary="model" :required="!model">
       <div v-if="!rerank" class="modes" role="group" aria-label="Embed">
         <button type="button" :aria-pressed="!audio" @click="audio = false">Text</button>
         <button type="button" :aria-pressed="audio" @click="audio = true">Audio</button>
@@ -174,7 +175,7 @@ const hi = computed(() => Math.max(1, ...(result.value?.ranked.map((r) => r.scor
           <p v-else class="hint">Fewer dimensions for Matryoshka models (nomic, Qwen3-Embedding, …).</p>
         </template>
       </section>
-    </aside>
+    </SettingsPanel>
 
     <AudioEmbeddings v-if="audio" :model="model" />
     <section v-else class="pane" :aria-label="rerank ? 'Reranking' : 'Embeddings'">

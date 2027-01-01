@@ -1,4 +1,5 @@
 <script setup>
+import SettingsPanel from './SettingsPanel.vue';
 import FileSource from './FileSource.vue';
 import { mediaUrl, releaseUrl } from '../lib/files.js';
 // The conversation: transcript, composer, reply settings and the last reply's speed. It drives a
@@ -269,7 +270,7 @@ defineExpose({ newConversation, send, draft, messages, useTools });
 
 <template>
   <main class="layout">
-    <aside class="side">
+    <SettingsPanel :summary="modelName" :required="!modelName">
       <slot name="model" />
 
       <section v-if="stats" aria-labelledby="speed-h">
@@ -337,7 +338,7 @@ defineExpose({ newConversation, send, draft, messages, useTools });
         </label>
       </details>
       <slot name="after" />
-    </aside>
+    </SettingsPanel>
 
     <section class="chat" aria-label="Conversation">
       <div ref="transcript" class="transcript" aria-live="polite">

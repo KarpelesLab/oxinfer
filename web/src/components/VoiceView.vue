@@ -1,4 +1,5 @@
 <script setup>
+import SettingsPanel from './SettingsPanel.vue';
 // Voice chat on the native backend: a recording (or typed text, for LFM3-Omni) in, the model's
 // spoken answer out, through /v1/chat/completions with modalities ["text", "audio"]. LFM3-Omni
 // answers in text and speech; Haru listens to the recording as a live conversation and answers
@@ -136,7 +137,7 @@ onUnmounted(() => {
 
 <template>
   <main class="layout">
-    <aside class="side">
+    <SettingsPanel :summary="model" :required="!model">
       <ModelPicker v-model="model" kind="voice" title="Voice-chat model" @manage="emit('manage')" />
       <section aria-labelledby="voice-set-h">
         <h2 id="voice-set-h">Settings</h2>
@@ -154,7 +155,7 @@ onUnmounted(() => {
         </template>
         <label class="inline">Seed <input v-model="seed" class="num" type="number" min="0" placeholder="random" /></label>
       </section>
-    </aside>
+    </SettingsPanel>
 
     <section class="pane" aria-label="Voice chat">
       <div class="stack">

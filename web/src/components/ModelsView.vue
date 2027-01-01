@@ -1,4 +1,5 @@
 <script setup>
+import SettingsPanel from './SettingsPanel.vue';
 // Setting models up on the native backend: the tested models of the catalog (what fits this
 // machine, what is downloaded), any other model by its spec, downloads with live progress, the
 // models in use and the cache on disk. In a cluster: also the models loaded on the other
@@ -228,7 +229,7 @@ onUnmounted(() => {
 
 <template>
   <main class="layout manage">
-    <aside class="side">
+    <SettingsPanel label="Hardware and models" :summary="disk?.total ? fmtBytes(disk.free) + ' free' : ''">
       <section aria-labelledby="machine-h">
         <h2 id="machine-h">This computer</h2>
         <template v-if="store.status">
@@ -293,7 +294,7 @@ onUnmounted(() => {
         <p v-else-if="opencode.message" class="hint" role="status">{{ opencode.message }}</p>
       </section>
       <p v-if="readOnly" class="hint warn-text">This server listens beyond this computer without an API key, so downloads, deletions and loads are turned off.</p>
-    </aside>
+    </SettingsPanel>
 
     <section class="pane" aria-label="Models">
       <section v-if="downloads.length" class="block-section" aria-labelledby="dl-h">
@@ -532,6 +533,7 @@ onUnmounted(() => {
   margin-top: 0.5rem;
 }
 .inuse {
+  grid-template-columns: minmax(0, 1fr);
   display: grid;
   gap: 0.1rem;
   padding: 0.45rem 0;
@@ -595,6 +597,7 @@ onUnmounted(() => {
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
+.inuse .row-actions { flex-wrap: wrap; gap: .25rem .8rem; white-space: normal; }
 .row-actions {
   display: flex;
   gap: 0.9rem;
