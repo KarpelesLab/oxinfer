@@ -11,7 +11,7 @@ use super::ops::{
 use crate::kernels::{add_inplace, for_chunks};
 use anyhow::{Context, Result, bail};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub struct Resnet {
     n1: GroupNorm,
@@ -102,7 +102,26 @@ impl Resnet {
 }
 
 /// A cross-attention's keys and values of one text context.
-type TextKv = std::sync::Arc<(Vec<f32>, Vec<f32>)>;
+type TextKv = (Vec<f32>, Vec<f32>);
+
+/// Each entry owns its cross-attention projections, one per block in pass
+/// order. A running pass keeps its entry even when another caller clears or
+/// evicts it. Initializing a slot never locks out unrelated prompts.
+struct TextEntry {
+    x: Vec<f32>,
+    m: usize,
+    kv: Vec<OnceLock<TextKv>>,
+}
+
+impl TextEntry {
+    fn context(&self) -> TextCtx<'_> {
+        TextCtx {
+            x: &self.x,
+            m: self.m,
+            slots: self.kv.iter(),
+        }
+    }
+}
 
 struct Attn {
     q: Arc<Linear>,
@@ -110,9 +129,6 @@ struct Attn {
     v: Arc<Linear>,
     o: Arc<Linear>,
     heads: usize,
-    /// Cross-attention: the keys and values of the contexts this generation's passes saw, by
-    /// context id ([`Unet::text_id`]): the text never changes between steps.
-    kv: std::sync::Mutex<Vec<(usize, TextKv)>>,
 }
 
 impl Attn {
@@ -123,29 +139,18 @@ impl Attn {
             v: t.shared_linear(&format!("{p}.to_v"))?,
             o: t.shared_linear(&format!("{p}.to_out.0"))?,
             heads,
-            kv: std::sync::Mutex::new(Vec::new()),
         })
-    }
-
-    /// The keys and values of context `c` (`[m, ctx_dim]`, id `id`), computed on first use.
-    fn text_kv(&self, c: &[f32], m: usize, id: usize) -> TextKv {
-        let mut kv = self.kv.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, e)) = kv.iter().find(|e| e.0 == id) {
-            return e.clone();
-        }
-        let e = std::sync::Arc::new((self.k.forward(c, m), self.v.forward(c, m)));
-        kv.push((id, e.clone()));
-        e
     }
 
     /// Queries from `pre(x)` (`[n, dim]`), keys and values from `ctx` (`[m, ctx_dim]`; `pre(x)`
     /// itself for self-attention). On the device the norm is fused into each projection;
     /// otherwise `x` is normalized once.
-    fn forward(&self, x: &[f32], n: usize, pre: Pre, ctx: Option<TextCtx>) -> Vec<f32> {
+    fn forward(&self, x: &[f32], n: usize, pre: Pre, ctx: Option<&mut TextCtx>) -> Vec<f32> {
         let q;
         let (mut k, mut v) = (Vec::new(), Vec::new());
         // Cross-attention: the text's keys and values, the same for every step.
-        let text = ctx.map(|c| self.text_kv(c.x, c.m, c.id));
+        let m = ctx.as_ref().map_or(n, |c| c.m);
+        let text = ctx.map(|c| c.next_kv(self));
         if self.q.on_device(n) {
             q = self.q.forward_pre(x, n, pre);
             if text.is_none() {
@@ -158,11 +163,10 @@ impl Attn {
                 (k, v) = (self.k.forward(&xn, n), self.v.forward(&xn, n));
             }
         }
-        let (k, v) = match &text {
+        let (k, v) = match text {
             Some(t) => (&t.0, &t.1),
             None => (&k, &v),
         };
-        let m = ctx.map_or(n, |c| c.m);
         let d = self.q.n_out;
         let a = attention(&q, k, v, n, m, self.heads, d / self.heads, false);
         self.o.forward(&a, n)
@@ -179,12 +183,20 @@ struct Block {
     ff2: Arc<Linear>,
 }
 
-/// A text context of a pass: `[m, ctx_dim]` values and their id ([`Unet::text_id`]).
-#[derive(Clone, Copy)]
+/// A pass visits every cross-attention block once, in the same order.
 struct TextCtx<'a> {
     x: &'a [f32],
     m: usize,
-    id: usize,
+    slots: std::slice::Iter<'a, OnceLock<TextKv>>,
+}
+
+impl<'a> TextCtx<'a> {
+    fn next_kv(&mut self, a: &Attn) -> &'a TextKv {
+        self.slots
+            .next()
+            .expect("one text slot per block")
+            .get_or_init(|| (a.k.forward(self.x, self.m), a.v.forward(self.x, self.m)))
+    }
 }
 
 /// diffusers `Transformer2DModel` with one or more `BasicTransformerBlock`s.
@@ -261,7 +273,7 @@ impl SpatialTransformer {
         Ok(())
     }
 
-    fn forward(&self, x: &[f32], n: usize, ctx: TextCtx) -> Vec<f32> {
+    fn forward(&self, x: &[f32], n: usize, ctx: &mut TextCtx) -> Vec<f32> {
         let mut h = self.proj_in.forward_pre(x, n, Pre::Group(&self.norm, false));
         for b in &self.blocks {
             let a = b.a1.forward(&h, n, Pre::Layer(&b.n1), None);
@@ -322,13 +334,11 @@ pub struct Unet {
     /// Whether [`Unet::forward_batch`] tries the whole-pass device plan (default on, or
     /// `OXINFER_SD_GPU_PASS=0` for off).
     gpu_pass: std::sync::atomic::AtomicBool,
-    /// The text contexts the passes saw since [`Unet::clear_text_cache`] (index: their id), whose
-    /// cross-attention keys and values the transformer blocks keep.
-    texts: std::sync::Mutex<Vec<Vec<f32>>>,
+    /// The most recent text contexts and the projections cached for them.
+    texts: std::sync::Mutex<Vec<Arc<TextEntry>>>,
 }
 
-/// Text contexts whose keys and values a [`Unet`] keeps at most (the guidance branches of a
-/// generation take two; more clears them).
+/// Guidance normally needs two or three contexts. Retain the latest four.
 const TEXTS_KEPT: usize = 4;
 
 /// One image of a [`Unet::forward_batch`]: latents, text context and SDXL's added embedding.
@@ -532,34 +542,29 @@ impl Unet {
         downs.chain(std::iter::once(&self.mid_attn)).chain(ups)
     }
 
-    /// Drops the cross-attention keys and values kept for the text contexts seen so far (the
-    /// pipeline does at the end of a generation; they are recomputed from the contexts when
-    /// needed, so this only frees memory).
+    /// Drops cached text contexts and cross-attention keys and values (the
+    /// pipeline does this at the end of a generation). In-flight passes keep
+    /// their projections until they finish.
     pub fn clear_text_cache(&self) {
-        let mut texts = self.texts.lock().unwrap_or_else(|e| e.into_inner());
-        texts.clear();
-        for t in self.transformers() {
-            for b in &t.blocks {
-                b.a2.kv.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            }
-        }
+        self.texts.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
-    /// The id of text context `ctx` (the same values give the same id until
-    /// [`Unet::clear_text_cache`]): its cross-attention keys and values are computed by the first
-    /// pass over it and reused by the next ones.
-    fn text_id(&self, ctx: &[f32]) -> usize {
+    fn text_entry(&self, ctx: &[f32], m: usize) -> Arc<TextEntry> {
         let mut texts = self.texts.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(i) = texts.iter().position(|t| t[..] == *ctx) {
-            return i;
+        if let Some(t) = texts.iter().find(|t| t.m == m && t.x == ctx) {
+            return t.clone();
         }
         if texts.len() >= TEXTS_KEPT {
-            drop(texts);
-            self.clear_text_cache();
-            texts = self.texts.lock().unwrap_or_else(|e| e.into_inner());
+            texts.remove(0);
         }
-        texts.push(ctx.to_vec());
-        texts.len() - 1
+        let blocks = self.transformers().map(|t| t.blocks.len()).sum::<usize>();
+        let entry = Arc::new(TextEntry {
+            x: ctx.to_vec(),
+            m,
+            kv: (0..blocks).map(|_| OnceLock::new()).collect(),
+        });
+        texts.push(entry.clone());
+        entry
     }
 
     /// How much the down path shrinks each side (2 per downsampler): the latent's sides must
@@ -597,11 +602,8 @@ impl Unet {
         // Every ResNet applies SiLU to the embedding before its projection.
         silu_inplace(&mut temb);
         let temb = Some(&temb[..]);
-        let ctx = TextCtx {
-            x: ctx,
-            m,
-            id: self.text_id(ctx),
-        };
+        let text = self.text_entry(ctx, m);
+        let mut ctx = text.context();
 
         let (mut x, mut h, mut w) = self.conv_in.forward(latent, h, w, 1);
         let mut c = self.conv_in.cout;
@@ -611,7 +613,7 @@ impl Unet {
                 x = r.forward(&x, h, w, temb);
                 c = r.cout;
                 if let Some(a) = b.attns.get(j) {
-                    x = a.forward(&x, h * w, ctx);
+                    x = a.forward(&x, h * w, &mut ctx);
                 }
                 skips.push((x.clone(), c));
             }
@@ -622,7 +624,7 @@ impl Unet {
             }
         }
         x = self.mid1.forward(&x, h, w, temb);
-        x = self.mid_attn.forward(&x, h * w, ctx);
+        x = self.mid_attn.forward(&x, h * w, &mut ctx);
         x = self.mid2.forward(&x, h, w, temb);
         for b in &self.ups {
             for (j, r) in b.resnets.iter().enumerate() {
@@ -631,7 +633,7 @@ impl Unet {
                 x = r.forward(&cat, h, w, temb);
                 c = r.cout;
                 if let Some(a) = b.attns.get(j) {
-                    x = a.forward(&x, h * w, ctx);
+                    x = a.forward(&x, h * w, &mut ctx);
                 }
             }
             if let Some(u) = &b.up {
@@ -941,5 +943,44 @@ impl SpatialTransformer {
         let out = new_tensor(g, s);
         g.ops.push(crate::gpu::unet::Op::Transformer { x, out, t });
         Some(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn in_flight_text_slots_survive_clear_and_eviction() -> Result<()> {
+        crate::gpu::on_cpu(|| {
+            let dir = crate::testdir::TestDir::new("sd-unet-text-cache");
+            crate::sd::tiny::write_unet(&dir)?;
+            let t = Tensors::open(&dir.join("diffusion_pytorch_model.safetensors"))?;
+            let u = Unet::load(&dir, t)?;
+            let a = &u.downs[0].attns[0].blocks[0].a2;
+            let prompt = |value| vec![value; 3 * u.cross_dim];
+            let first = u.text_entry(&prompt(1.), 3);
+            assert!(Arc::ptr_eq(&first, &u.text_entry(&prompt(1.), 3)));
+
+            // Pause a first pass before its first projection. Another request
+            // clears the cache and fills the same slot with a different prompt.
+            let mut pass = first.context();
+            u.clear_text_cache();
+            let second = u.text_entry(&prompt(2.), 3);
+            let cached = second.context().next_kv(a);
+            let original = pass.next_kv(a);
+            assert_ne!(original, cached);
+            assert_eq!(original.0, a.k.forward(&prompt(1.), 3));
+            assert_eq!(cached.1, a.v.forward(&prompt(2.), 3));
+            assert!(std::ptr::eq(second.context().next_kv(a), cached));
+
+            for i in 0..TEXTS_KEPT {
+                u.text_entry(&prompt(i as f32 + 3.), 3);
+            }
+            assert_eq!(u.texts.lock().unwrap().len(), TEXTS_KEPT);
+            assert!(!Arc::ptr_eq(&second, &u.text_entry(&prompt(2.), 3)));
+            assert!(std::ptr::eq(second.context().next_kv(a), cached));
+            Ok(())
+        })
     }
 }
