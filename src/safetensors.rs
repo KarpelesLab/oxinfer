@@ -2854,6 +2854,16 @@ mod tests {
         for (i, chunk) in tile.as_chunks::<128>().0.iter().enumerate() {
             assert_eq!(chunk, &got[(i + 1) * cols + 64..][..128]);
         }
+        // One-token and verification products must retain the reduction
+        // order used for the same projection expanded at load.
+        for t in [1, 2, 3, 4, 7] {
+            let x: Vec<_> = (0..t * cols).map(|i| (i % 127) as f32 * 0.001 - 0.06).collect();
+            let mut plain = vec![0.0; t * rows];
+            let mut native = vec![0.0; t * rows];
+            crate::kernels::matmul(files.bf16("proj.weight")?, rows, cols, &x, t, &mut plain);
+            crate::kernels::matmul_quant_multi(&mut [(&packed, &mut native)], &x, t);
+            assert_eq!(plain, native, "{t} tokens");
+        }
         Ok(())
     }
 

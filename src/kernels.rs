@@ -2067,6 +2067,11 @@ pub trait QMat: Sync {
     fn dense(&self) -> bool {
         false
     }
+    /// A packed equivalent of BF16 weights. During decode, use BF16's
+    /// dot-product order on the expanded rows for identical rounding.
+    fn bf16_dots(&self) -> bool {
+        false
+    }
     /// Decode: rows `r0..r1` against quantized activation row `c` of `xa`, into `y[r]`.
     unsafe fn rows_t1(&self, xa: &QAct, c: usize, y: *mut f32, r0: usize, r1: usize);
     /// Decode: rows `r0..r1` against activation rows `c0..c0+tc` (tc in 2..=4), into `y[(c0+c)*n_out + r]`.
@@ -3344,7 +3349,13 @@ pub(crate) fn matmul_quant_multi_post_at<M: QMat>(
         let m = refs[blocks[b / tchunks].0 as usize].m;
         let int8 = planes.is_some() && m.i8_layout().is_some();
         if !gemm {
-            if m.dense() { Path::F32 } else { Path::Decode }
+            if !m.dense() {
+                Path::Decode
+            } else if m.bf16_dots() && n_in.is_multiple_of(32) {
+                Path::Bf16Dots
+            } else {
+                Path::F32
+            }
         } else if sme_on && !(int8 && hybrid && (b * share / 16 == (b + 1) * share / 16)) {
             Path::Sme
         } else if int8 {
@@ -3354,7 +3365,7 @@ pub(crate) fn matmul_quant_multi_post_at<M: QMat>(
         }
     };
     let n_jobs = blocks.len() * tchunks;
-    let mut uses = [false; 4];
+    let mut uses = [false; 5];
     for b in 0..n_jobs {
         uses[path(b) as usize] = true;
     }
@@ -3397,10 +3408,10 @@ pub(crate) fn matmul_quant_multi_post_at<M: QMat>(
             Path::Sme => unsafe { sme::gemm_rows(job.m, xs32.as_ref().unwrap(), c0, c1, r0, r1, job.y.get()) },
             #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             Path::I8 => unsafe { i8gemm::gemm_rows(job.m, xg.as_ref().unwrap(), c0, c1, r0, r1, job.y.get()) },
-            Path::F32 => {
+            path @ (Path::F32 | Path::Bf16Dots) => {
                 let xs = &x[c0 * n_in..c1 * n_in];
-                let xts = &xt.as_deref().unwrap()[c0 / TN * n_in * TN..];
-                unsafe { matmul_quant_block_prefill(job.m, xs, xts, c1 - c0, r0, r1, job.y.get().add(c0 * job.m.n_out())) }
+                let xts = (path == Path::F32).then(|| &xt.as_deref().unwrap()[c0 / TN * n_in * TN..]);
+                unsafe { matmul_quant_block(job.m, xs, xts, c1 - c0, r0, r1, job.y.get().add(c0 * job.m.n_out())) }
             }
             Path::Decode => unsafe { decode_rows(job.m, xa.as_ref().unwrap(), pairs.as_ref(), multi, job.y.get(), r0, r1) },
             #[allow(unreachable_patterns)]
@@ -3455,6 +3466,7 @@ enum Path {
     I8,
     F32,
     Decode,
+    Bf16Dots,
 }
 
 /// The hybrid prefill's SME share of the row blocks (in sixteenths; `fast`: against int8 rows)
@@ -4233,18 +4245,26 @@ unsafe fn gemm_blocked<M: QMat>(m: &M, xt: &[f32], t: usize, kb: usize, r0: usiz
 /// and run the f32 GEMM tiles over all tokens (x86-64 with AVX2 or AVX-512 and aarch64 Linux:
 /// [`gemm_blocked`]).
 unsafe fn matmul_quant_block_prefill<M: QMat>(m: &M, x: &[f32], xt: &[f32], t: usize, r0: usize, r1: usize, y: *mut f32) {
+    matmul_quant_block(m, x, Some(xt), t, r0, r1, y)
+}
+
+/// Without a packed activation tile use the BF16 decode kernels'
+/// dot-product order on each group of expanded rows.
+unsafe fn matmul_quant_block<M: QMat>(m: &M, x: &[f32], xt: Option<&[f32]>, t: usize, r0: usize, r1: usize, y: *mut f32) {
     let n_in = m.n_in();
     let n_out = m.n_out();
+    let dots = xt.is_none();
+    let xt = xt.unwrap_or_default();
     #[cfg(target_arch = "x86_64")]
-    let wide = simd::avx512();
+    let wide = simd::avx512() && !dots;
     #[cfg(target_arch = "x86_64")]
-    let r0 = if blocked_prefill(t) {
+    let r0 = if !dots && blocked_prefill(t) {
         gemm_blocked(m, xt, t, gemm_tuning().0, r0, r1, y)
     } else {
         r0
     };
     #[cfg(target_arch = "aarch64")]
-    let r0 = match gemm_tuning() {
+    let r0 = match gemm_tuning().filter(|_| !dots) {
         Some((kb, ..)) => gemm_blocked(m, xt, t, kb, r0, r1, y),
         None => r0,
     };
@@ -4272,7 +4292,7 @@ unsafe fn matmul_quant_block_prefill<M: QMat>(m: &M, x: &[f32], xt: &[f32], t: u
                     r += rows;
                     continue;
                 }
-                if rows == 8 {
+                if rows == 8 && !dots {
                     let tiles = t.div_ceil(TN);
                     for tile in 0..tiles {
                         let c0 = tile * TN;
@@ -4291,7 +4311,7 @@ unsafe fn matmul_quant_block_prefill<M: QMat>(m: &M, x: &[f32], xt: &[f32], t: u
             }
             #[cfg(not(has_simd))]
             {
-                let _ = xt;
+                let _ = (xt, dots);
                 scalar_rows_f32(&s[..rows * n_in], n_in, x, t, y.add(r), n_out, rows);
             }
             r += rows;

@@ -1800,6 +1800,9 @@ impl QMat for GgufMatrix {
     fn dense(&self) -> bool {
         self.kind.is_float()
     }
+    fn bf16_dots(&self) -> bool {
+        self.kind == GgmlType::MLX8
+    }
     #[cfg(target_arch = "aarch64")]
     fn i8_layout(&self) -> Option<crate::kernels::I8Layout> {
         if self.block_scales.is_some() {

@@ -4645,6 +4645,10 @@ impl MetalBackend {
         let base = match w {
             WeightRef::Q8(_) => "mma_q8".to_string(),
             WeightRef::Q4(_) => "mma_q4".to_string(),
+            // Preserve the unsplit BF16 reduction order. On Ajax-9B,
+            // splitting the corresponding packed projections changed
+            // short-prompt logits by up to 1.6e-3 on M3 Ultra.
+            WeightRef::Gguf(g) if g.kind == GgmlType::MLX8 => return None,
             WeightRef::Gguf(g) if fp8_ok(g) => {
                 find_kind(&m.gguf, g.kind)?;
                 format!("mma_{}", g.kind.name())
