@@ -19,6 +19,13 @@ fn capacity(s: &str) -> Result<usize> {
         .context("lora_cache must be a number of blends from 0 to 16")
 }
 
+fn clip_cache_capacity(s: &str) -> Result<usize> {
+    s.parse::<usize>()
+        .ok()
+        .filter(|&v| v <= 16)
+        .context("clip_cache must be a number of entries from 0 to 16")
+}
+
 fn cache_bytes(s: &str) -> Result<u64> {
     s.parse::<u64>()
         .ok()
@@ -38,6 +45,8 @@ pub(crate) fn check_registrations<'a>(opts: impl IntoIterator<Item = (&'a str, &
             ensure!(seen.insert(id), "duplicate LoRA ID {id}");
         } else if key == "lora_cache" {
             capacity(file)?;
+        } else if key == "clip_cache" {
+            clip_cache_capacity(file)?;
         } else if key == "lora_cache_mb" {
             cache_bytes(file)?;
         }
@@ -88,6 +97,7 @@ impl SdModel {
         let mut files = Vec::new();
         let mut cache = 1;
         let mut limit = u64::MAX;
+        let mut clip_cache = None;
         for &(key, value) in opts {
             match key {
                 "device" => {
@@ -95,13 +105,16 @@ impl SdModel {
                 }
                 "lora" => fixed.push(LoraSpec::parse(value)?),
                 "lora_cache" => cache = capacity(value)?,
+                "clip_cache" => clip_cache = Some(clip_cache_capacity(value)?),
                 "lora_cache_mb" => limit = cache_bytes(value)?,
                 "gpu_pass" => gpu_pass = Some(crate::sd::parse_flag("gpu_pass", value)?),
                 k => {
                     if let Some(id) = k.strip_prefix("lora.") {
                         files.push((id.to_owned(), PathBuf::from(value)));
                     } else {
-                        bail!("unknown Stable Diffusion option {k:?} (device, lora, lora.ID, lora_cache, lora_cache_mb, gpu_pass)");
+                        bail!(
+                            "unknown Stable Diffusion option {k:?} (device, lora, lora.ID, lora_cache, lora_cache_mb, clip_cache, gpu_pass)"
+                        );
                     }
                 }
             }
@@ -114,6 +127,12 @@ impl SdModel {
         let mut m = Self::from_files(&dir, &fixed, files, cache, &mut |_| {})?;
         if let Self::Selectable { pipe, .. } = &mut m {
             pipe.set_cache_weight_limit(limit);
+        }
+        if let Some(entries) = clip_cache {
+            match &mut m {
+                Self::Fixed(p) => p.set_clip_cache(entries),
+                Self::Selectable { pipe, .. } => pipe.set_clip_cache(entries),
+            }
         }
         if let Some(on) = gpu_pass {
             m.base().set_gpu_pass(on);

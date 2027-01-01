@@ -161,9 +161,9 @@ impl TextXl {
                 pooled: Some(vec![0.0; self.pooled_dim()]),
             };
         }
-        let (h1, _) = first.forward_penultimate(&first_tok.encode(text));
+        let (h1, _) = first.penultimate_prompt(&first_tok.encode(text), text.is_empty());
         // Both tokenizers frame and pad to the same length (77); they differ in the pad token.
-        let (h2, pooled) = self.text.forward_penultimate(&self.tokenizer.encode(text));
+        let (h2, pooled) = self.text.penultimate_prompt(&self.tokenizer.encode(text), text.is_empty());
         let mut ctx = Vec::with_capacity(m * (d1 + d2));
         for i in 0..m {
             ctx.extend_from_slice(&h1[i * d1..(i + 1) * d1]);

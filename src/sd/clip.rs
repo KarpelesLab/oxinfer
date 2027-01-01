@@ -4,6 +4,8 @@
 //! CLIP ViT-L/14 (768 wide, quick_gelu); SD 2.x and SD-Turbo use OpenCLIP ViT-H (1024, gelu); SDXL
 //! uses both ViT-L and OpenCLIP bigG (1280, gelu, with its text projection: see `xl.rs`).
 
+mod memo;
+
 use super::ops::{LayerNorm, Linear, Tensors, attention, attention_key_bias, gelu_erf, quick_gelu};
 use crate::kernels::{add_inplace, for_chunks};
 use anyhow::{Context, Result, bail};
@@ -210,6 +212,7 @@ pub(super) enum Table {
 }
 
 pub struct ClipText {
+    memo: memo::Memo,
     tok: Arc<Table>,
     pos: Vec<f32>,
     layers: Vec<Layer>,
@@ -303,6 +306,7 @@ impl ClipText {
             p.expect("text_projection", hidden, p.n_out)?;
         }
         Ok(Self {
+            memo: Default::default(),
             tok,
             pos,
             layers,
@@ -328,15 +332,31 @@ impl ClipText {
 
     /// Last hidden state (after the final layer norm) for `ids`: `[ids.len(), hidden]`.
     pub fn forward(&self, ids: &[u32]) -> Vec<f32> {
-        let t = ids.len();
-        let mut x = self.embed(ids);
-        if let Some((y, _)) = self.forward_device(&x, t, false) {
-            return y;
-        }
-        for l in &self.layers {
-            self.layer(l, &mut x, t);
-        }
-        self.final_ln.forward(&x, t)
+        self.forward_prompt(ids, false)
+    }
+
+    pub(super) fn forward_prompt(&self, ids: &[u32], empty: bool) -> Vec<f32> {
+        self.memo
+            .encode(ids, empty, false, self.device_passes(), || {
+                let t = ids.len();
+                let mut x = self.embed(ids);
+                if let Some(states) = self.forward_device(&x, t, false) {
+                    return (states, true);
+                }
+                for l in &self.layers {
+                    self.layer(l, &mut x, t);
+                }
+                ((self.final_ln.forward(&x, t), Vec::new()), false)
+            })
+            .0
+    }
+
+    pub(super) fn set_cache(&mut self, capacity: Option<usize>) {
+        self.memo.configure(capacity);
+    }
+
+    pub(super) fn cache_capacity(&self) -> Option<usize> {
+        self.memo.capacity()
     }
 
     /// What SDXL conditions on: the penultimate hidden state (`hidden_states[-2]`, before the
@@ -344,12 +364,20 @@ impl ClipText {
     /// final hidden state at the end-of-text token, through `text_projection` when the model
     /// has one, as `CLIPTextModelWithProjection.text_embeds`).
     pub fn forward_penultimate(&self, ids: &[u32]) -> (Vec<f32>, Vec<f32>) {
+        self.penultimate_prompt(ids, false)
+    }
+
+    pub(super) fn penultimate_prompt(&self, ids: &[u32], empty: bool) -> (Vec<f32>, Vec<f32>) {
+        self.memo.encode(ids, empty, true, self.device_passes(), || self.penultimate(ids))
+    }
+
+    fn penultimate(&self, ids: &[u32]) -> ((Vec<f32>, Vec<f32>), bool) {
         let (t, h) = (ids.len(), self.hidden);
         let mut x = self.embed(ids);
         // The end-of-text token has the highest id: its first position (transformers' argmax).
         let eos = (0..t).rev().max_by_key(|&i| ids[i]).unwrap_or(0);
-        let (penultimate, pooled) = match self.forward_device(&x, t, true) {
-            Some((y, pen)) => (pen, y[eos * h..(eos + 1) * h].to_vec()),
+        let (penultimate, pooled, device) = match self.forward_device(&x, t, true) {
+            Some((y, pen)) => (pen, y[eos * h..(eos + 1) * h].to_vec(), true),
             None => {
                 let n = self.layers.len();
                 for l in &self.layers[..n.saturating_sub(1)] {
@@ -359,14 +387,14 @@ impl ClipText {
                 if let Some(l) = self.layers.last() {
                     self.layer(l, &mut x, t);
                 }
-                (penultimate, self.final_ln.forward(&x[eos * h..(eos + 1) * h], 1))
+                (penultimate, self.final_ln.forward(&x[eos * h..(eos + 1) * h], 1), false)
             }
         };
         let pooled = match &self.proj {
             Some(p) => p.forward(&pooled, 1),
             None => pooled,
         };
-        (penultimate, pooled)
+        ((penultimate, pooled), device)
     }
 
     /// The last hidden state (after the final layer norm) or, with `penultimate`, the

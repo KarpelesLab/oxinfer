@@ -1055,6 +1055,8 @@ typedef struct OxiSd OxiSd;
  *                         its own changed layers. Zero frees them after each call.
  *   lora_cache_mb=N       optional additional limit in MiB for cached bf16 matrices.
  *                         Excludes the active request, device copies and workspaces.
+ *   clip_cache=N          CLIP token sequences and embeddings retained per encoder
+ *                         across calls (0 to 16, zero disables, default empty prompt only).
  *   gpu_pass=0|1          whole UNet passes on the GPU, guidance branches batched (default 1;
  *                         Metal with matrix units, else ignored); 0 runs op by op */
 OxiSd *oxi_sd_load(const char *model, const char *options, oxi_progress_fn progress, void *user);

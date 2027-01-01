@@ -332,6 +332,17 @@ impl AdapterPipeline {
             .sum()
     }
 
+    /// Set [`Pipeline::set_clip_cache`] for the base and all current and
+    /// future text adapters. UNet-only adapters reuse the base encodings.
+    pub fn set_clip_cache(&mut self, entries: usize) {
+        self.pipe.set_clip_cache(entries);
+        for b in &mut self.recent {
+            for t in [&mut b.text, &mut b.text2].into_iter().flatten() {
+                t.set_cache(Some(entries));
+            }
+        }
+    }
+
     /// Additional blends kept warm, excluding the base.
     pub fn cached_blends(&self) -> usize {
         self.recent.len()
@@ -387,10 +398,12 @@ impl AdapterPipeline {
             if let Some(u) = &blend.unet {
                 u.set_gpu_pass(self.pipe.unet.gpu_pass());
             }
-            if let Some(text) = &blend.text {
+            if let Some(text) = &mut blend.text {
+                text.set_cache(self.pipe.text.cache_capacity());
                 text.set_device_passes(self.pipe.text.device_passes());
             }
-            if let (Some(text), Some(xl)) = (&blend.text2, &self.pipe.xl) {
+            if let (Some(text), Some(xl)) = (&mut blend.text2, &self.pipe.xl) {
+                text.set_cache(xl.text.cache_capacity());
                 text.set_device_passes(xl.text.device_passes());
             }
             let keep_scratch = cuda_active();
@@ -466,6 +479,7 @@ mod tests {
             t.write(&second)?;
             let specs = [LoraSpec::new(&first, 0.3), LoraSpec::new(&first, -1.), LoraSpec::new(&second, 0.5)];
             let mut pipeline = AdapterPipeline::load(&dir, &specs[..1], 2, &mut |_| {})?;
+            pipeline.set_clip_cache(2);
             pipeline.base().set_gpu_pass(false);
             let fixed = image(pipeline.base(), false)?;
             let merged = Pipeline::load_with_loras(&dir, &specs, &mut |_| {})?;
@@ -474,6 +488,8 @@ mod tests {
             let mut merges = 0;
             let actual = pipeline.with_loras(&specs[1..], &mut |_| merges += 1, |p| {
                 assert!(!p.unet.gpu_pass() && !p.text.device_passes() && !p.xl.as_ref().unwrap().text.device_passes());
+                assert_eq!(p.text.cache_capacity(), Some(2));
+                assert_eq!(p.xl.as_ref().unwrap().text.cache_capacity(), Some(2));
                 image(p, false)
             })?;
             assert_eq!(merges, 2);
@@ -493,6 +509,39 @@ mod tests {
             assert!(pipeline.recent[0].matches(&specs[1..]));
             pipeline.clear();
             assert!(pipeline.recent.is_empty());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn prompt_cache_follows_the_text_weights() -> Result<()> {
+        crate::gpu::on_cpu(|| {
+            let dir = crate::testdir::TestDir::new("sd-cache-text-loras");
+            tiny::write_pipeline(dir.path())?;
+            let file = dir.join("ink.safetensors");
+            tiny::write_lora(&file)?;
+            let mut pipe = AdapterPipeline::load(dir.path(), &[], 1, &mut |_| {})?;
+            let encode = |p: &Pipeline| -> Result<Vec<f32>> { Ok(p.encode_prompt("a cat")) };
+            let a = [LoraSpec::new(&file, 0.5)];
+            let b = [LoraSpec::new(&file, -1.)];
+            let base = encode(pipe.base())?;
+            let first = pipe.with_loras(&a, &mut |_| {}, encode)?;
+            let second = pipe.with_loras(&b, &mut |_| {}, encode)?;
+            assert!(first != second && first != base && second != base);
+            pipe.set_clip_cache(2);
+            for (specs, want) in [(&b, &second), (&a, &first), (&b, &second)] {
+                for _ in 0..2 {
+                    let got = pipe.with_loras(specs, &mut |_| {}, |p| {
+                        assert_eq!(p.text.cache_capacity(), Some(2));
+                        encode(p)
+                    })?;
+                    assert_eq!(got, *want);
+                    assert_eq!(encode(pipe.base())?, base);
+                }
+            }
+            pipe.set_clip_cache(0);
+            assert_eq!(pipe.base().text.cache_capacity(), Some(0));
+            assert_eq!(pipe.recent[0].text.as_ref().unwrap().cache_capacity(), Some(0));
             Ok(())
         })
     }

@@ -108,6 +108,8 @@ mod tests {
             "lora.../test=bad",
             "lora.a=a,lora.a=b",
             "lora.a=",
+            "clip_cache=17",
+            "clip_cache=-1",
             "lora_cache=17",
             "lora_cache=-1",
             "lora_cache_mb=-1",
@@ -115,7 +117,7 @@ mod tests {
         ] {
             assert!(ModelSpec::parse(&format!("sd=org/repo,{s}")).is_err(), "{s}");
         }
-        let spec = ModelSpec::parse("sd=org/repo,lora=a:0.4,lora=b,lora.line-1=f,lora.Color_2=g,lora_cache=0").unwrap();
+        let spec = ModelSpec::parse("sd=org/repo,lora=a:0.4,lora=b,lora.line-1=f,lora.Color_2=g,lora_cache=0,clip_cache=16").unwrap();
         assert_eq!(lora_ids(&spec), ["line-1", "Color_2"]);
         for selection in [
             Value::Null,

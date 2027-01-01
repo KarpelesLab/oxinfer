@@ -366,12 +366,22 @@ impl Pipeline {
         }
     }
 
+    /// Retain up to `entries` unmasked token sequences and their CLIP
+    /// embeddings per encoder in memory. A new pipeline only remembers
+    /// the empty conditioning. Zero disables caching and clears entries.
+    pub fn set_clip_cache(&mut self, entries: usize) {
+        self.text.set_cache(Some(entries));
+        if let Some(xl) = &mut self.xl {
+            xl.text.set_cache(Some(entries));
+        }
+    }
+
     pub fn encode_prompt(&self, text: &str) -> Vec<f32> {
         let ids = self.tokenizer.encode(text);
         if dump_dir().is_some() && !text.is_empty() {
             eprintln!("[ids {:?}]", &ids[..24.min(ids.len())]);
         }
-        self.text.forward(&ids)
+        self.text.forward_prompt(&ids, text.is_empty())
     }
 
     /// What an edit with this pipeline does, from the UNet's input channels: 4 (a text-to-image

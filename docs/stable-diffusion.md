@@ -411,6 +411,23 @@ For example, choose `euler_trailing`, four steps and guidance 0 for
 SDXL-Lightning's four-step LoRA. The sampler follows the request, so
 switching back to the base can restore its own schedule.
 
+### Repeating prompts
+
+For a series of requests using the same prompt, set `clip_cache=4` on the
+server model, or call `set_clip_cache(4)` on a Rust `Pipeline` or
+`AdapterPipeline`. Each CLIP encoder can then keep the last four unmasked
+token sequences and their embeddings. For example, a positive and a negative
+prompt use two entries. An SDXL pipeline has two encoders. Switching a
+UNet-only LoRA can reuse both encoders. A LoRA that changes text weights
+gets a separate cache for the changed encoder.
+
+The default only caches empty conditioning. Zero disables caching. A positive
+limit retains token IDs and embeddings in process memory across requests,
+including those from other users of that model. Each entry holds at most
+1 MiB of embeddings. Entries leave on eviction or unload. Changes to the
+cache limit clear existing entries. This cache is independent of the count
+and weight budget for LoRA blends.
+
 ### Switching LoRAs
 
 Use [named adapters on the server](server.md#per-request-stable-diffusion-loras)
