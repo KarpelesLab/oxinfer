@@ -5,7 +5,9 @@
 // in speech (in the voice of a reference clip, when one is given).
 import { computed, onUnmounted, ref } from 'vue';
 import { store, modelsOf } from '../lib/native.js';
-import { startRecording, toWav } from '../lib/audio.js';
+import FileSource from './FileSource.vue';
+import { mediaUrl, releaseUrl } from '../lib/files.js';
+import { startRecording, toWav, wavResult } from '../lib/audio.js';
 import ModelPicker from './ModelPicker.vue';
 
 const emit = defineEmits(['manage']);
@@ -49,8 +51,8 @@ async function stopRecording() {
 }
 
 function setPending(blob, name) {
-  if (pending.value) URL.revokeObjectURL(pending.value.url);
-  pending.value = { blob, name, url: URL.createObjectURL(blob) };
+  releaseUrl(pending.value?.url);
+  pending.value = blob ? { blob, name, url: mediaUrl(blob) } : null;
 }
 
 async function onFile(e) {
@@ -75,13 +77,7 @@ async function onReference(e) {
   }
 }
 
-const b64 = (blob) =>
-  new Promise((resolve, reject) => {
-    const r = new FileReader();
-    r.onload = () => resolve(String(r.result).split(',')[1]);
-    r.onerror = () => reject(r.error);
-    r.readAsDataURL(blob);
-  });
+let controller;
 
 const canSend = computed(() => model.value && !working.value && !recording.value && (pending.value || (family.value === 'lfm3_omni' && text.value.trim())));
 
@@ -90,43 +86,50 @@ async function send() {
   error.value = '';
   working.value = true;
   const t0 = performance.now();
-  const content = [];
-  if (pending.value) content.push({ type: 'input_audio', input_audio: { data: await b64(pending.value.blob), format: 'wav' } });
-  if (text.value.trim()) content.push({ type: 'text', text: text.value.trim() });
-  const messages = [];
-  if (system.value.trim()) messages.push({ role: 'system', content: system.value.trim() });
-  messages.push({ role: 'user', content });
-  const audio = { format: 'wav' };
-  if (family.value === 'haru' && reference.value) audio.voice_reference = `data:audio/wav;base64,${await b64(reference.value.blob)}`;
-  const num = (k, v) => (v === '' || v === null || Number.isNaN(Number(v)) ? {} : { [k]: Number(v) });
   const user = { text: text.value.trim(), url: pending.value?.url || '' };
+  const body = { model: model.value, modalities: ['text', 'audio'], audio: { format: 'wav' }, messages: [] };
+  const files = store.api.files;
+  if (files.reference()) body.file_mode = 'reference';
+  if (system.value.trim()) body.messages.push({ role: 'system', content: system.value.trim() });
+  if (Number.isFinite(seed.value)) body.seed = seed.value;
+  const haru = family.value === 'haru';
+  if (haru && Number.isFinite(maxReply.value)) body.max_reply_seconds = maxReply.value;
+  controller = new AbortController();
+  const { signal } = controller;
   try {
-    const r = await store.api.post('v1/chat/completions', {
-      model: model.value,
-      modalities: ['text', 'audio'],
-      audio,
-      messages,
-      ...num('seed', seed.value),
-      ...(family.value === 'haru' ? num('max_reply_seconds', maxReply.value) : {}),
-    });
-    const a = r.choices?.[0]?.message?.audio || {};
-    const bytes = Uint8Array.from(atob(a.data || ''), (c) => c.charCodeAt(0));
-    const url = URL.createObjectURL(new Blob([bytes], { type: 'audio/wav' }));
-    turns.value.unshift({ user, reply: { text: a.transcript || '', url, secs: (performance.now() - t0) / 1e3, duration: a.duration || 0 } });
+    const content = [];
+    if (pending.value) {
+      const value = await files.dataUrl(pending.value.blob, signal, 'recording.wav');
+      if (value.startsWith('file-')) content.push({ type: 'input_audio', file_id: value });
+      else content.push({ type: 'input_audio', input_audio: { data: value.split(',')[1], format: 'wav' } });
+    }
+    if (user.text && !haru) content.push({ type: 'text', text: user.text });
+    body.messages.push({ role: 'user', content });
+    if (haru && reference.value) body.audio.voice_reference = await files.dataUrl(reference.value.blob, signal, 'voice.wav');
+    const r = await store.api.post('v1/chat/completions', body, { signal });
+    if (signal.aborted) return;
+    const message = r.choices?.[0]?.message;
+    const a = message?.audio;
+    const url = mediaUrl(wavResult(files, a, 'reply.wav'));
+    turns.value.unshift({ model: body.model, user, reply: { text: a.transcript || message.content || '', url, secs: (performance.now() - t0) / 1e3, duration: a.duration || 0 } });
     pending.value = null; // its URL stays with the turn
     text.value = '';
   } catch (e) {
-    error.value = e.message;
+    if (!signal.aborted) error.value = e.message;
+  } finally {
+    working.value = false;
+    controller = null;
   }
-  working.value = false;
 }
 
 onUnmounted(() => {
+  controller?.abort();
+  releaseUrl(pending.value?.url);
   clearInterval(recTimer);
   recording.value?.cancel();
   for (const t of turns.value) {
-    if (t.user.url) URL.revokeObjectURL(t.user.url);
-    URL.revokeObjectURL(t.reply.url);
+    releaseUrl(t.user.url);
+    releaseUrl(t.reply.url);
   }
 });
 </script>
@@ -144,6 +147,7 @@ onUnmounted(() => {
           <label class="block">Voice reference
             <input type="file" accept="audio/*" @change="onReference" />
           </label>
+          <FileSource v-if="!working" accept="audio" label="Reuse voice reference" @pick="reference = { blob: $event, name: $event.name }" />
           <p class="hint">{{ reference ? `Speaking as ${reference.name}.` : 'A clip of the voice Haru should speak with (optional).' }}
             <button v-if="reference" type="button" class="link" @click="reference = null">Remove</button></p>
           <label class="inline">Longest answer (s) <input v-model="maxReply" class="num" type="number" min="1" max="60" placeholder="12" /></label>
@@ -158,14 +162,16 @@ onUnmounted(() => {
         <div class="row">
           <button v-if="!recording" type="button" class="quiet" :disabled="working" @click="record">Record</button>
           <button v-else type="button" class="primary rec" @click="stopRecording">Stop recording ({{ recSecs.toFixed(0) }} s)</button>
-          <label class="quiet file">Choose a file <input type="file" accept="audio/*,video/*" data-testid="voice-file" @change="onFile" /></label>
+          <label class="quiet file">Choose a file <input type="file" accept="audio/*,video/*" :disabled="working" data-testid="voice-file" @change="onFile" /></label>
         </div>
+        <FileSource v-if="!working" accept="audio" label="Reuse recording" @pick="setPending($event, $event.name)" />
         <div v-if="pending" class="pending">
           <audio :src="pending.url" controls class="player"></audio>
-          <span class="hint">{{ pending.name }} <button type="button" class="link" @click="pending = null">Remove</button></span>
+          <span class="hint">{{ pending.name }} <button type="button" class="link" :disabled="working" @click="setPending(null)">Remove</button></span>
         </div>
         <textarea
           v-if="family !== 'haru'"
+          :disabled="working"
           v-model="text"
           class="field big"
           rows="2"
@@ -174,6 +180,7 @@ onUnmounted(() => {
         ></textarea>
         <div>
           <button type="button" class="primary" :disabled="!canSend" data-testid="voice-send" @click="send">{{ working ? 'Answering…' : 'Send' }}</button>
+          <button v-if="working" type="button" class="quiet" @click="controller?.abort()">Cancel</button>
         </div>
         <p v-if="!model" class="hint">Set up a model that answers in speech first: LiquidAI/LFM3-Omni-2B or higurashi-ai/Haru-4B.</p>
         <p v-if="family === 'haru'" class="hint">Haru hears the recording as a live conversation, then answers in speech.</p>
@@ -189,7 +196,7 @@ onUnmounted(() => {
               <audio v-if="t.user.url" :src="t.user.url" controls class="player"></audio>
             </div>
             <div class="model">
-              <p class="who">{{ model }}</p>
+              <p class="who">{{ t.model }}</p>
               <p class="said" data-testid="voice-transcript">{{ t.reply.text || '(no text)' }}</p>
               <audio :src="t.reply.url" controls class="player" :autoplay="i === 0" data-testid="voice-reply"></audio>
               <p class="hint">{{ t.reply.duration.toFixed(1) }} s of audio · {{ t.reply.secs.toFixed(1) }} s to make · <a :href="t.reply.url" :download="`oxinfer-reply-${turns.length - i}.wav`">Download WAV</a></p>

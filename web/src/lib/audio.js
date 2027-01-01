@@ -77,6 +77,15 @@ export function encodeWav(samples, rate) {
   return new Blob([out], { type: 'audio/wav' });
 }
 
+// Inline audio may be a base64 string or an audio object. Batch results
+// keep their index and timing alongside the temporary file descriptor.
+export function wavResult(files, audio, name) {
+  if (audio?.file_id) return files.remember(audio, { name, type: 'audio/wav' });
+  const data = audio?.data ?? audio;
+  if (typeof data !== 'string' || !data) throw new Error('The server returned no audio.');
+  return new Blob([decodeBase64(data)], { type: 'audio/wav' });
+}
+
 // One isolation pass returns two float32 WAVs. Keep the original input
 // bytes and sample rate, even if the browser cannot play that format.
 export async function isolate(api, model, file, options, signal) {
@@ -90,9 +99,8 @@ export async function isolate(api, model, file, options, signal) {
   }
   const response = await api.raw('v1/audio/isolations', { method: 'POST', body, signal });
   const data = await response.json();
-  const wav = (s) => s?.file_id ? api.files.remember(s) : new Blob([decodeBase64(s)], { type: 'audio/wav' });
   return {
     duration: data.duration, rate: data.sample_rate, seconds: data.seconds,
-    voice: wav(data.voice), background: wav(data.background),
+    voice: wavResult(api.files, data.voice, 'voice.wav'), background: wavResult(api.files, data.background, 'background.wav'),
   };
 }

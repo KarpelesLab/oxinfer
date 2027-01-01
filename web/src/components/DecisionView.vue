@@ -1,12 +1,18 @@
 <script setup>
-// Clef-2 reads a record once and answers a set of typed questions together.
+// Clef-2 evaluates several questions per record. JEV and GEV return one distribution.
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import { modelsOf, store } from '../lib/native.js';
+import FileSource from './FileSource.vue';
 import ModelPicker from './ModelPicker.vue';
 
 const emit = defineEmits(['manage']);
 const model = computed({ get: () => store.chosen.decision || '', set: (id) => (store.chosen.decision = id) });
 const selected = computed(() => modelsOf('decision').some((m) => m.id === model.value));
+const single = computed(() => modelsOf('decision').find((m) => m.id === model.value)?.capabilities?.includes('text'));
+const decision = ref({
+  kind: 'choice', question: 'Which team should handle the message?', options: 'Billing\nTechnical support', strategy: '',
+});
+const options = computed(() => decision.value.options.split('\n').map((s) => s.trim()).filter(Boolean));
 const record = ref('Our checkout started returning errors and orders are blocked.');
 const asJson = ref(false);
 const files = ref([]);
@@ -32,7 +38,8 @@ function reset() {
   result.value = null;
   error.value = '';
 }
-watch([model, selected, record, asJson, files, questions], reset, { deep: true });
+watch(single, () => { files.value = files.value.filter((f) => !f.type.startsWith('video/')); });
+watch([model, selected, single, decision, record, asJson, files, questions], reset, { deep: true });
 onBeforeUnmount(reset);
 
 function buildRequest() {
@@ -45,6 +52,17 @@ function buildRequest() {
     }
   } else if (!state.trim() && !files.value.length) {
     throw new Error('Enter a record or attach an image or video.');
+  }
+  if (single.value) {
+    const { kind, question, strategy } = decision.value;
+    if (!question.trim()) throw new Error('Enter a question.');
+    const body = { model: model.value, state, kind, question: question.trim() };
+    if (kind === 'choice') {
+      if (options.value.length < 2 || options.value.length > 256) throw new Error('Enter 2 to 256 choices, one per line.');
+      body.options = options.value;
+      if (options.value.length > 16 && strategy) body.strategy = strategy;
+    }
+    return body;
   }
   const entries = new Map();
   for (const q of questions.value) {
@@ -76,20 +94,6 @@ function attach(event) {
   event.target.value = '';
 }
 
-function readFile(file, signal) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    const stop = () => reader.abort();
-    signal.addEventListener('abort', stop);
-    reader.onloadend = () => {
-      signal.removeEventListener('abort', stop);
-      if (reader.result) resolve(reader.result);
-      else reject(new Error(`Could not read ${file.name}.`));
-    };
-    reader.readAsDataURL(file);
-  });
-}
-
 async function run() {
   if (!selected.value || working.value) return;
   reset();
@@ -99,12 +103,17 @@ async function run() {
   working.value = true;
   try {
     const body = buildRequest();
+    const images = [];
     for (const file of files.value) {
       const kind = file.type.startsWith('video/') ? 'videos' : 'images';
-      (body[kind] ??= []).push(await readFile(file, signal));
+      if (single.value && kind === 'videos') throw new Error('This model accepts images only.');
+      const value = await store.api.files.dataUrl(file, signal);
+      if (single.value) images.push({ image: value });
+      else (body[kind] ??= []).push(value);
       if (signal.aborted) return;
     }
-    const response = await store.api.post('v1/systemone', body, { signal });
+    if (images.length) body.state = [...images, body.state];
+    const response = await store.api.post(single.value ? 'v1/decide' : 'v1/systemone', body, { signal });
     if (signal.aborted) return;
     result.value = response;
     await nextTick();
@@ -133,9 +142,10 @@ function probabilities(answer) {
         <h2 id="record-h">Record</h2>
         <label class="inline"><input v-model="asJson" type="checkbox" /> Interpret as JSON</label>
         <textarea v-model="record" class="field" rows="5" aria-label="Record" :spellcheck="!asJson"></textarea>
-        <label class="block">Attach images or videos
-          <input type="file" accept="image/*,video/*" multiple @change="attach" />
+        <label class="block">{{ single ? 'Attach images' : 'Attach images or videos' }}
+          <input type="file" :accept="single ? 'image/*' : 'image/*,video/*'" multiple @change="attach" />
         </label>
+        <FileSource :accept="single ? 'image' : 'image,video'" @pick="files.push($event)" />
         <ul class="plain">
           <li v-for="(file, i) in files" :key="i" class="inline">
             <span>{{ file.name }}</span>
@@ -144,7 +154,7 @@ function probabilities(answer) {
         </ul>
         <button v-if="working" class="quiet" @click="reset">Cancel</button>
         <button v-else class="primary" :disabled="!selected" @click="run">Run decisions</button>
-        <p v-if="working" class="status" role="status">Scoring all questions…</p>
+        <p v-if="working" class="status" role="status">Scoring…</p>
         <p v-if="error" class="error" role="alert">{{ error }}</p>
       </section>
     </aside>
@@ -152,7 +162,15 @@ function probabilities(answer) {
       <div class="stack">
         <section v-if="result" ref="answers" tabindex="-1" aria-labelledby="answers-h">
           <h2 id="answers-h">Answers</h2>
-          <p class="hint">{{ result.model }} · {{ result.usage.input_tokens }} input tokens</p>
+          <p class="hint">{{ result.model }} · {{ result.usage.input_tokens ?? result.usage.prompt_tokens }} input tokens<template v-if="result.adaptation"> · {{ result.adaptation }}</template></p>
+          <div v-if="single" class="answer">
+            <strong>{{ result.choice }}</strong>{{ percent.format(result.probabilities[result.choice_index]) }} confidence
+            <div v-for="(p, i) in result.probabilities" :key="i" class="probability">
+              <span>{{ result.options[i] }}</span>
+              <div class="bar" aria-hidden="true"><div class="fill" :style="{ width: `${100 * p}%` }"></div></div>
+              <span>{{ percent.format(p) }}</span>
+            </div>
+          </div>
           <div v-for="(a, id) in result.answers" :key="id" class="answer">
             <strong>{{ id }}</strong>
             <span v-if="a.type === 'choice'">{{ a.choice }} · {{ percent.format(a.confidence) }} confidence</span>
@@ -165,6 +183,32 @@ function probabilities(answer) {
             </div>
           </div>
         </section>
+        <template v-if="single">
+          <h2>Question</h2>
+          <label class="inline">Type
+            <select v-model="decision.kind">
+              <option value="choice">Choice</option>
+              <option value="score">Score (0 to 5)</option>
+              <option value="noul">Yes or no</option>
+            </select>
+          </label>
+          <label class="block">Question
+            <textarea v-model="decision.question" class="field" rows="2"></textarea>
+          </label>
+          <template v-if="decision.kind === 'choice'">
+            <label class="block">Options, one per line
+              <textarea v-model="decision.options" class="field" rows="5"></textarea>
+            </label>
+            <label v-if="options.length > 16" class="block">Strategy for more than 16 choices
+              <select v-model="decision.strategy" class="field">
+                <option value="">Model default</option>
+                <option value="tournament">Tournament</option>
+                <option value="single">Single pass (requires wide labels)</option>
+              </select>
+            </label>
+          </template>
+        </template>
+        <template v-else>
         <h2>Questions</h2>
         <p class="hint">Clef-2 scores all questions against the same record in one pass.</p>
         <fieldset v-for="(q, i) in questions" :key="q.key">
@@ -190,6 +234,7 @@ function probabilities(answer) {
           </label>
         </fieldset>
         <div class="row-actions wrap"><button class="quiet" @click="questions.push(question())">Add question</button></div>
+        </template>
       </div>
     </section>
   </main>

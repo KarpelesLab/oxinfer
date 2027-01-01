@@ -73,7 +73,9 @@ export function serves(m, want) {
   const kind = m.kind || 'chat';
   const has = (cap) => Array.isArray(m.capabilities) && m.capabilities.includes(cap);
   const decisions = m.systemone === true || (has('decisions') && !has('text'));
-  if (want === 'decision') return decisions;
+  if (want === 'decision') return decisions || has('decisions');
+  if (want === 'image' && has('text-to-image')) return true;
+  if (want === 'chat' && kind === 'image' && has('text')) return true;
   if (want === 'chat' && decisions) return false;
   // GigaAM SSL only produces audio vectors. Older servers and some
   // cluster members report just the kind, so allow selection there.
@@ -93,7 +95,7 @@ const PAGES = {
 
 export function viewKind(m) {
   if (m.component) return null;
-  if (serves(m, 'decision')) return 'decision';
+  if (serves(m, 'decision') && !serves(m, 'chat')) return 'decision';
   if (serves(m, 'voice') && !serves(m, 'speech') && m.kind === 'speech') return 'voice';
   if (m.kind === 'transcription' && !serves(m, 'transcription')) return 'audio_embedding';
   return m.kind;
@@ -159,6 +161,8 @@ function remoteEntry(c) {
     audio_out: c.audio_out,
     world_mode: c.world_mode,
     video_pipeline: c.video_pipeline,
+    control_type: c.control_type,
+    voice_reference_text: c.voice_reference_text,
     loaded: c.loaded.length > 0,
     busy: false,
     memory: at?.memory || 0,
@@ -341,7 +345,7 @@ export function loadLine(m) {
 // ---- the catalog (GET /api/web/catalog) ---------------------------------------------------------
 
 export function catalogGroup(m) {
-  if (serves(m, 'decision')) return 'decision';
+  if (serves(m, 'decision') && !serves(m, 'chat')) return 'decision';
   if (m.kind === 'chat' && m.capabilities.includes('rerank')) return 'rerank';
   switch (m.kind) {
     case 'chat':
