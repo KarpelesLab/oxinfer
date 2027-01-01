@@ -76,7 +76,9 @@ fn omni_voices() -> (Vec<Value>, Option<String>, bool, &'static str) {
 
 fn voices_json(id: &str, (data, default, any, family): (Vec<Value>, Option<String>, bool, &str)) -> Value {
     let note = match family {
-        "haru" => Some("Haru speaks in the voice of a reference clip (audio.voice_reference: a data: URL), not by name"),
+        "haru" => Some("Haru uses audio.voice_reference in spoken chat. Supply a file ID or audio data URL."),
+        "zonos" => Some("To clone a voice, omit voice and supply a clip in voice_reference. Requires the speaker encoder."),
+        "drama" | "arktts" => Some("To clone a voice, supply voice_reference and the exact transcript as voice_reference_text."),
         "lfm3_omni" => Some("the voice of text to speech; a spoken chat reply's voice is the model's own"),
         _ if any => Some("a pretrained checkpoint: any name is passed to the prompt"),
         _ => None,

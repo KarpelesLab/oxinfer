@@ -14,6 +14,7 @@ type Caps = &'static [Cap];
 pub(super) struct Tasks {
     pub kind: Kind,
     pub caps: Caps,
+    voice_reference_text: Option<bool>,
 }
 
 fn whisper_translation(path: &Path) -> bool {
@@ -98,22 +99,56 @@ impl Tasks {
                         }))
                     }
                 }
-                // Haru takes uploaded reference audio. The other speech routes accept
-                // named voices only, even if the CLI also supports cloning.
                 Kind::Speech
                     if path.is_some_and(crate::haru::is_haru)
                         || known().is_some_and(|m| m.kind == advisor::Kind::Tts && m.can(SpeechToSpeech)) =>
                 {
                     &[AudioInput, SpeechToSpeech, VoiceCloning]
                 }
-                Kind::Speech => &[TextToSpeech],
+                Kind::Speech => {
+                    // An optional speaker encoder is installed beside the ZONOS3 backbone.
+                    let reference = if let Some(p) = path.filter(|p| crate::zonos::is_zonos(p)) {
+                        zonos_encoder(p).then_some(false)
+                    } else if path.is_some_and(|p| crate::arktts::is_arktts(p) || crate::fish::is_drama(p)) {
+                        Some(true)
+                    } else {
+                        known()
+                            .filter(|m| m.kind == advisor::Kind::Tts && m.can(VoiceCloning))
+                            .map(|m| !crate::zonos::is_zonos(Path::new(m.repo)))
+                    };
+                    return Some(Self::speaker(reference));
+                }
                 Kind::Isolation => &[AudioInput, VoiceIsolation],
                 Kind::Depth if cfg!(feature = "media") => &[ImageInput, VideoInput, DepthEstimation],
                 Kind::Depth => &[ImageInput, DepthEstimation],
                 Kind::Segmentation => &[ImageInput, Segmentation],
                 Kind::Ocr => &[ImageInput, Ocr],
             };
-        Some(Self { kind, caps })
+        Some(Self {
+            kind,
+            caps,
+            voice_reference_text: None,
+        })
+    }
+
+    pub fn speaker(voice_reference_text: Option<bool>) -> Self {
+        let caps: Caps = if voice_reference_text.is_some() {
+            &[TextToSpeech, AudioInput, VoiceCloning]
+        } else {
+            &[TextToSpeech]
+        };
+        Self {
+            kind: Kind::Speech,
+            caps,
+            voice_reference_text,
+        }
+    }
+
+    fn describe(self, row: &mut Value) {
+        write_caps(row, self.caps);
+        if let Some(required) = self.voice_reference_text {
+            row["voice_reference_text"] = json!(required);
+        }
     }
 
     pub fn transcriber(source: &str, t: &crate::whisper::Transcriber) -> Self {
@@ -130,8 +165,14 @@ impl Tasks {
         Self {
             kind: Kind::Transcription,
             caps,
+            voice_reference_text: None,
         }
     }
+}
+
+pub(super) fn zonos_encoder(path: &Path) -> bool {
+    let dir = if path.is_file() { path.parent().unwrap_or(path) } else { path };
+    dir.join("spk-encoder.gguf").is_file() || dir.join("gguf/spk-encoder.gguf").is_file()
 }
 
 fn write_caps(row: &mut Value, caps: &[Cap]) {
@@ -184,7 +225,7 @@ impl Api {
         } else {
             let tasks = self.models.lookup(id).and_then(|e| e.tasks());
             if let Some(tasks) = tasks {
-                write_caps(row, tasks.caps);
+                tasks.describe(row);
                 if !tasks.caps.contains(&Text) {
                     return;
                 }
@@ -242,7 +283,7 @@ pub(super) fn describe_cache(row: &mut Value, e: &crate::model_cache::Entry) -> 
         Some(&path),
         &crate::pixtral::Mmproj::Auto,
     ) {
-        write_caps(row, tasks.caps);
+        tasks.describe(row);
     }
     Some(kind)
 }

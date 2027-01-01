@@ -698,7 +698,7 @@ fn served_and_cached_operations_follow_the_checkpoint() {
             json!(["oxinfer_chat"]),
         ),
         ("clean", json!(["audio-input", "voice-isolation"]), json!(["oxinfer_isolate_audio"])),
-        ("narrate", json!(["text-to-speech"]), json!(["oxinfer_speech"])),
+        ("narrate", json!(["text-to-speech","audio-input","voice-cloning"]), json!(["oxinfer_speech"])),
         (
             "vector-text",
             json!(["embeddings", "rerank"]),
@@ -819,7 +819,7 @@ fn uncached_alias_operations_need_no_load_or_download() {
     assert_eq!(row("chat")["actions"][0], "oxinfer_chat");
     assert_eq!(row("multi")["actions"], json!(["oxinfer_transcribe", "oxinfer_translate"]));
     assert_eq!(row("fast")["actions"], json!(["oxinfer_transcribe"]));
-    assert_eq!(row("voice")["capabilities"], json!(["text-to-speech"]));
+    assert_eq!(row("voice")["capabilities"], json!(["text-to-speech","audio-input","voice-cloning"]));
     assert!(models.iter().all(|m| m["cached"] == false && m["loaded"] == false));
 }
 

@@ -1,6 +1,8 @@
 //! Media in and out: image, audio and video references of requests (`data:` URLs, fetched URLs,
 //! uploads), multipart bodies, and the image and audio endpoints.
 
+mod voice;
+
 use super::registry::{ImageModel, Kind, Loaded};
 use super::{Api, ApiError, ApiRequest, ApiResponse, ApiResult, Output, Sink, now};
 use crate::engine::Flow;
@@ -1780,9 +1782,8 @@ fn speech_voice(info: &crate::tts::SpeakerInfo, voice: Option<&str>) -> ApiResul
 
 /// The options of a Drama 3 request: `voice` is a speaker tag (`0` to `15`; anything else, such
 /// as OpenAI's names, is speaker 0); `temperature`, `top_p`, `top_k` and `max_tokens` (frames per
-/// chunk of text) as in [`crate::fish::DramaSpeak`]. Voices are not cloned through the server (a
-/// request does not name files on it).
-fn drama_options(body: &Value, voice: Option<&str>, seed: u64) -> crate::fish::DramaSpeak {
+/// chunk of text) as in [`crate::fish::DramaSpeak`].
+fn drama_options(body: &Value, voice: Option<&str>, seed: u64, refs: &voice::References) -> crate::fish::DramaSpeak {
     let mut o = crate::fish::DramaSpeak::default();
     let num = |k: &str| body.get(k).and_then(Value::as_f64);
     if let Some(v) = num("temperature") {
@@ -1798,6 +1799,7 @@ fn drama_options(body: &Value, voice: Option<&str>, seed: u64) -> crate::fish::D
         o.max_tokens = v as usize;
     }
     o.seed = seed;
+    o.references = refs.drama();
     o.speaker = voice.and_then(|v| v.parse().ok()).filter(|n| *n <= 15).unwrap_or(0);
     o
 }
@@ -1806,7 +1808,13 @@ fn drama_options(body: &Value, voice: Option<&str>, seed: u64) -> crate::fish::D
 /// default voice, `none` no speaker); `temperature`, `top_p`, `top_k`, `repetition_penalty`,
 /// `max_tokens`, `speaker_mode`, `speaker_cfg_scale`, `loudness`, `fmax` and `speaking_rate` as
 /// in [`crate::zonos::ZonosSpeak`].
-fn zonos_options(z: &crate::zonos::Zonos, body: &Value, voice: Option<&str>, seed: u64) -> ApiResult<crate::zonos::ZonosSpeak> {
+fn zonos_options(
+    z: &crate::zonos::Zonos,
+    body: &Value,
+    voice: Option<&str>,
+    seed: u64,
+    refs: &voice::References,
+) -> ApiResult<crate::zonos::ZonosSpeak> {
     let mut o = crate::zonos::ZonosSpeak::default();
     let num = |k: &str| body.get(k).and_then(Value::as_f64);
     if let Some(v) = num("temperature") {
@@ -1834,7 +1842,10 @@ fn zonos_options(z: &crate::zonos::Zonos, body: &Value, voice: Option<&str>, see
         Some(m) => return Err(ApiError::bad(format!("speaker_mode {m:?}: expected embedding or reference")).param("speaker_mode")),
     }
     o.seed = seed;
-    // Only the model's own voices: a request does not name files on the server.
+    if !refs.is_empty() {
+        o.voice = refs.clip();
+        return Ok(o);
+    }
     o.voice = match voice {
         Some(v) if v == "none" => Some(v.to_string()),
         Some(v)
@@ -1856,7 +1867,13 @@ fn zonos_options(z: &crate::zonos::Zonos, body: &Value, voice: Option<&str>, see
 /// The options of an Audio8 TTS request: `voice` is one of the clips of the model's voices folder
 /// (OpenAI's names and `none`: no reference, the model picks a voice); `temperature`, `top_p`,
 /// `top_k` and `max_tokens` as in [`crate::arktts::ArkttsSpeak`].
-fn arktts_options(m: &crate::arktts::Arktts, body: &Value, voice: Option<&str>, seed: u64) -> ApiResult<crate::arktts::ArkttsSpeak> {
+fn arktts_options(
+    m: &crate::arktts::Arktts,
+    body: &Value,
+    voice: Option<&str>,
+    seed: u64,
+    refs: &voice::References,
+) -> ApiResult<crate::arktts::ArkttsSpeak> {
     let mut o = crate::arktts::ArkttsSpeak::default();
     let num = |k: &str| body.get(k).and_then(Value::as_f64);
     o.temperature = num("temperature").map(|v| v as f32);
@@ -1864,7 +1881,11 @@ fn arktts_options(m: &crate::arktts::Arktts, body: &Value, voice: Option<&str>, 
     o.top_k = num("top_k").map(|v| v as usize);
     o.max_tokens = num("max_tokens").map(|v| v as usize);
     o.seed = seed;
-    // Only the model's own voices: a request does not name files on the server.
+    if !refs.is_empty() {
+        o.voice = refs.clip();
+        o.voice_text = refs.transcript();
+        return Ok(o);
+    }
     o.voice = match voice {
         Some(v) if m.voices().iter().any(|x| x.name.eq_ignore_ascii_case(v)) => Some(v.to_string()),
         Some(v) if v != "none" && !OPENAI_VOICES.contains(&v) => {
@@ -1893,7 +1914,7 @@ fn speech_batch(
     model: &str,
     inputs: &[Value],
     format: &str,
-    o: crate::tts::SpeakOptions,
+    mut o: crate::tts::SpeakOptions,
 ) -> ApiResult<Output> {
     let texts: Vec<&str> = inputs
         .iter()
@@ -1912,14 +1933,16 @@ fn speech_batch(
         v => vec![v.and_then(Value::as_str); texts.len()],
     };
     api.models.check(model, Kind::Speech)?;
+    let refs = voice::References::parse(body)?;
     let mut lease = api.models.acquire(model, Kind::Speech)?;
+    refs.check(lease.model(), body)?;
     let speeches = match lease.model() {
         // ZONOS3: one utterance after the other.
         Loaded::Zonos(z) => texts
             .iter()
             .zip(&voices)
             .map(|(t, v)| {
-                let zo = zonos_options(z, body, *v, o.seed)?;
+                let zo = zonos_options(z, body, *v, o.seed, &refs)?;
                 z.speak(t, &zo).map_err(|e| ApiError::new(500, format!("{e:#}")))
             })
             .collect::<ApiResult<Vec<_>>>()?,
@@ -1927,7 +1950,7 @@ fn speech_batch(
             .iter()
             .zip(&voices)
             .map(|(t, v)| {
-                d.speak(t, &drama_options(body, *v, o.seed))
+                d.speak(t, &drama_options(body, *v, o.seed, &refs))
                     .map_err(|e| ApiError::new(500, format!("{e:#}")))
             })
             .collect::<ApiResult<Vec<_>>>()?,
@@ -1935,11 +1958,12 @@ fn speech_batch(
             .iter()
             .zip(&voices)
             .map(|(t, v)| {
-                m.speak(t, &arktts_options(m, body, *v, o.seed)?)
+                m.speak(t, &arktts_options(m, body, *v, o.seed, &refs)?)
                     .map_err(|e| ApiError::new(500, format!("{e:#}")))
             })
             .collect::<ApiResult<Vec<_>>>()?,
         Loaded::Speech(sp) => {
+            o.references = refs.orpheus(sp)?;
             let opts: Vec<crate::tts::SpeakOptions> = voices
                 .iter()
                 .map(|v| {
@@ -2030,7 +2054,11 @@ pub(super) fn speech(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
         return speech_batch(api, body, &model, inputs, &format, o);
     }
     let voice = s("voice");
+    let refs = voice::References::parse(body)?;
     if super::speech::speech_goes_to_omni(api, &model) {
+        if !refs.is_empty() {
+            return Err(ApiError::bad("LFM3-Omni uses named voices only").param("voice_reference"));
+        }
         if sse {
             return Err(ApiError::bad("stream_format: LFM3-Omni's speech is not streamed").param("stream_format"));
         }
@@ -2038,24 +2066,34 @@ pub(super) fn speech(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
     }
     api.models.check(&model, Kind::Speech)?;
     let api2 = api.clone();
-    let body2 = body.clone();
+    // Keep only inference settings in the streaming closure once clips are on disk.
+    let body2 = Value::Object(
+        body.as_object()
+            .unwrap()
+            .iter()
+            .filter(|(k, _)| !matches!(k.as_str(), "voice_reference" | "voice_reference_text"))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+    );
     let mut run = move |sink: Option<Sink>| -> ApiResult<Option<crate::tts::Speech>> {
         let mut lease = api2.models.acquire(&model, Kind::Speech)?;
         let loaded = lease.model();
+        refs.check(loaded, &body2)?;
         let zo = match loaded {
-            Loaded::Zonos(z) => Some(zonos_options(z, &body2, voice.as_deref(), o.seed)?),
+            Loaded::Zonos(z) => Some(zonos_options(z, &body2, voice.as_deref(), o.seed, &refs)?),
             Loaded::Drama(_) => None,
             Loaded::Arktts(_) => None,
             Loaded::Speech(sp) => {
+                o.references = refs.orpheus(sp)?;
                 o.voice = speech_voice(sp.info(), voice.as_deref())?;
                 None
             }
             Loaded::Haru(_) => return Err(haru_is_not_tts(&model)),
             _ => unreachable!(),
         };
-        let dro = drama_options(&body2, voice.as_deref(), o.seed);
+        let dro = drama_options(&body2, voice.as_deref(), o.seed, &refs);
         let ao = match loaded {
-            Loaded::Arktts(m) => Some(arktts_options(m, &body2, voice.as_deref(), o.seed)?),
+            Loaded::Arktts(m) => Some(arktts_options(m, &body2, voice.as_deref(), o.seed, &refs)?),
             _ => None,
         };
         // Either model, with the audio through `on` when streaming.

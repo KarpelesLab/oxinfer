@@ -231,6 +231,7 @@ fn inventory(served: &Value, cluster: &Value, admin: bool) -> BTreeMap<String, V
             "world_mode",
             "systemone",
             "audio_out",
+            "voice_reference_text",
             "video_pipeline",
             "capabilities",
             "modalities",

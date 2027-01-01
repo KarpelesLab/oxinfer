@@ -2019,6 +2019,14 @@ impl Registry {
             *lock(&e.tasks) = Tasks::detect(Some(kind), src, Some(&engine.info().path), &spec_mmproj(&e.spec));
         } else if let Loaded::Transcription(t) = &loaded {
             *lock(&e.tasks) = Some(Tasks::transcriber(src, t));
+        } else if let Loaded::Speech(sp) = &loaded {
+            *lock(&e.tasks) = Some(Tasks::speaker(sp.info().snac_encoder.then_some(true)));
+        } else if let Loaded::Zonos(z) = &loaded {
+            *lock(&e.tasks) = Some(Tasks::speaker(
+                super::capabilities::zonos_encoder(&z.info().backbone).then_some(false),
+            ));
+        } else if matches!(&loaded, Loaded::Drama(_) | Loaded::Arktts(_)) {
+            *lock(&e.tasks) = Some(Tasks::speaker(Some(true)));
         }
         crate::model_cache::touch(src, self.cache_dir.as_deref());
         let streamer = lock(&e.details)
