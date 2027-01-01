@@ -495,20 +495,35 @@ export function loraSource(spec) {
   return { url, scale, name: s.split('/').pop() };
 }
 
-/// Downloads (or reuses) LoRA files into the module's filesystem as host files; resolves to the
-/// [{ path, scale }] list `sdLoad` takes.
+/// Reads local File objects or downloads LoRA sources. Host files can be reopened on a
+/// blend cache miss. Returns the [{ path, scale }] list `sdLoad` takes for fixed adapters.
 export async function loadLoras(g, specs, progress) {
   const out = [];
   for (const [index, spec] of specs.entries()) {
-    const { url, scale, name } = loraSource(spec);
-    const file = `lora/${index}-${name}`;
-    const { response } = await cachedResponse(url, (got, size) => progress({ file: name, index, count: specs.length, got, size, phase: 'download' }));
-    const bytes = new Uint8Array(await response.arrayBuffer());
-    g.putHostFile(`${ROOT}/${file}`, bytes);
+    const local = typeof spec !== 'string';
+    const { url, scale, name } = local ? { scale: 1, name: spec.name } : loraSource(spec);
+    if (!/\.safetensors$/i.test(name)) throw new Error(`${name}: choose a .safetensors LoRA file`);
+    const file = `lora/${index}-${name.replace(/[\r\n]/g, '_')}`;
+    const onBytes = (got, size) => progress({ file: name, index, count: specs.length, got, size, phase: 'download' });
+    const source = local ? spec : (await cachedResponse(url, onBytes)).response;
+    const bytes = new Uint8Array(await source.arrayBuffer());
+    const path = `${ROOT}/${file}`;
+    g.putHostFile(path, bytes);
     progress({ file: name, index, count: specs.length, got: bytes.byteLength, size: bytes.byteLength, phase: 'read' });
-    out.push({ path: `${ROOT}/${file}`, scale });
+    out.push({ path, scale });
   }
   return out;
+}
+
+/// Keep preset adapters fixed. The index in each virtual filename disambiguates
+/// duplicate names even after converting to the ASCII IDs used by the native API.
+export function splitLoras(files, fixedCount) {
+  const extra = files.slice(fixedCount);
+  const adapters = extra.map(({ path }) => ({
+    path, id: path.split('/').pop().replace(/\.safetensors$/i, '').replace(/[^a-zA-Z0-9_.-]+/g, '-').slice(0, 64),
+  }));
+  const selected = adapters.slice(0, 8).map(({ id }, i) => ({ id, scale: extra[i].scale }));
+  return { fixed: files.slice(0, fixedCount), adapters, selected };
 }
 
 /// Reads a diffusers folder picked with <input webkitdirectory>, keeping its subfolders.

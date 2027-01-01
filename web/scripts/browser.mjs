@@ -4,9 +4,9 @@ import { gzipSync } from 'node:zlib';
 import { isolate } from '../src/lib/audio.js';
 import { cosine, documentLimit, embedAudio, validCount } from '../src/lib/embeddings.js';
 import { depthAt, inspect } from '../src/lib/vision.js';
-import { HttpImage, imageFeatures, validImageSeed } from '../src/lib/image.js';
+import { HttpImage, WasmImage, imageFeatures, validImageSeed } from '../src/lib/image.js';
 import { HttpChat, WasmChat } from '../src/lib/chat.js';
-import { loadFromFolder, loadModel } from '../src/lib/loader.js';
+import { loadFromFolder, loadLoras, loadModel, splitLoras } from '../src/lib/loader.js';
 import { serves, selectModelView, store, cachedCheckpoints, catalogFamilies, catalogFit, catalogVersion } from '../src/lib/native.js';
 
 // A model selected from Models must be usable in the view it opens.
@@ -114,6 +114,27 @@ await assert.rejects(loadFromFolder(g, [...root, file('other/tokenizer.json', '{
 // Fetch exposes decoded bytes, even when headers carry the wire length.
 const originalFetch = globalThis.fetch;
 try {
+  // A fixed preset plus selectable URLs and local files. Repeated filenames,
+  // Unicode and long names must still produce unique IDs usable by the engine.
+  globalThis.fetch = async (url) => new Response(url);
+  const local = new File(['bytes'], '画 ' + 'i'.repeat(80) + '.safetensors');
+  const specs = ['org/lcm/preset.safetensors', './ink.safetensors:-0.5', ...Array(8).fill(local)];
+  const loaded = await loadLoras(g, specs, noop);
+  const { fixed, adapters, selected } = splitLoras(loaded, 1);
+  assert.deepEqual(fixed, [loaded[0]]);
+  assert.equal(files.get(fixed[0].path), 'https://huggingface.co/org/lcm/resolve/main/preset.safetensors');
+  assert.equal(files.get(adapters[1].path), 'bytes');
+  assert.equal(new Set(adapters.map(({ id }) => id)).size, 9);
+  assert.ok(adapters.every(({ id }) => /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/.test(id)));
+  assert.equal(selected.length, 8);
+  assert.deepEqual(selected[0], { id: '1-ink', scale: -0.5 });
+  assert.deepEqual(splitLoras(loaded, loaded.length), { fixed: loaded, adapters: [], selected: [] });
+  const wasm = new WasmImage({ sdSetInput: noop, sdGenerate(p) { assert.deepEqual(p.loras, selected); return {}; } });
+  const generated = await wasm.generate({ loras: selected });
+  selected[0].scale = 2;
+  assert.equal(generated.loras[0].scale, -0.5);
+  await assert.rejects(loadLoras(g, [new File(['bytes'], 'unsupported.bin')], noop), /safetensors/);
+
   globalThis.fetch = async () => new Response(skyConfig);
   await assert.rejects(loadModel(g, './models/sky', noop), /--skycua-port/);
   for (const compressed of [true, false]) {

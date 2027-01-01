@@ -6,7 +6,7 @@
 // /v1/images/generations and /v1/images/edits: the same page, another session (lib/image.js).
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { Oxinfer, WebGpuHost, hasJspi } from '../lib/oxinfer.js';
-import { cachedBytes, loadDiffusersFromFolder, loadDiffusersFromUrl, loadLoras, sourceBase } from '../lib/loader.js';
+import { cachedBytes, loadDiffusersFromFolder, loadDiffusersFromUrl, loadLoras, sourceBase, splitLoras } from '../lib/loader.js';
 import { HttpImage, WasmImage, imageFeatures, imageSize, validImageSeed } from '../lib/image.js';
 import { store, modelsOf } from '../lib/native.js';
 import ImageOptions from './ImageOptions.vue';
@@ -52,6 +52,17 @@ const params = new URLSearchParams(location.search);
 const source = ref(params.get('model') ? 'custom' : PRESETS[params.get('preset')] ? params.get('preset') : 'sd15');
 const custom = ref(params.get('model') || '');
 const customLora = ref(params.get('lora') || '');
+// Keep a URL's ?lora= confined to the custom model as before.
+const presetLora = ref('');
+const loraSources = computed({
+  get: () => PRESETS[source.value] ? presetLora.value : customLora.value,
+  set: (v) => { if (PRESETS[source.value]) presetLora.value = v; else customLora.value = v; },
+});
+const loraFiles = ref([]);
+const extraLoras = computed(() => [...loraSources.value.split(/[\n,]/).map((l) => l.trim()).filter(Boolean), ...loraFiles.value]);
+const selectable = ref(false);
+const warmBlend = ref(false);
+const localLoraIds = ref([]);
 const folderFiles = ref(null);
 const useGpu = ref(params.get('gpu') !== '0');
 const phase = ref('idle'); // idle | loading | preparing | ready | generating
@@ -111,7 +122,7 @@ const nativeLine = computed(() => {
 });
 const nativeModel = computed({ get: () => store.chosen.image || '', set: (v) => (store.chosen.image = v) });
 const current = computed(() => props.native && modelsOf('image').find((m) => m.id === nativeModel.value));
-const features = computed(() => imageFeatures(current.value));
+const features = computed(() => imageFeatures(props.native ? current.value : { lora_ids: localLoraIds.value }));
 const loras = ref([]);
 const availableLoras = computed(() => features.value.loraIds.filter((id) => !loras.value.some((l) => l.id === id)));
 const validScale = (scale) => Number.isFinite(scale) && Math.abs(scale) <= 4;
@@ -207,6 +218,10 @@ async function load() {
   error.value = '';
   phase.value = 'loading';
   result.value = null;
+  session.value = null;
+  engine = null;
+  loras.value = [];
+  localLoraIds.value = [];
   Object.assign(progress, { file: '', index: 0, count: 0, got: 0, size: 0, phase: '' });
   try {
     if (gpuHost) gpuHost.device.destroy();
@@ -223,12 +238,13 @@ async function load() {
       modelName.value = preset ? preset.name : spec.split('/').filter(Boolean).pop();
       await loadDiffusersFromUrl(engine, sourceBase(spec), onProgress);
     }
-    const loraSpecs = preset ? preset.loras : customLora.value.split(/[\n,]/).map((l) => l.trim()).filter(Boolean);
-    const loras = await loadLoras(engine, loraSpecs, onProgress);
+    const presetLoras = preset?.loras || [];
+    const files = await loadLoras(engine, [...presetLoras, ...extraLoras.value], onProgress);
+    const { fixed, adapters, selected } = splitLoras(files, selectable.value ? presetLoras.length : files.length);
     phase.value = 'preparing';
     await nextTick();
     await pause();
-    engine.sdLoad('/model', loras);
+    engine.sdLoad('/model', fixed, { adapters, loraCache: warmBlend.value ? 1 : 0 });
     if (params.get('check') === '1') engine.gpuCheckEnable();
     session.value = new WasmImage(engine);
     const d = preset || engine.sdDefaults();
@@ -242,6 +258,8 @@ async function load() {
     if (params.get('image')) inputImg.value = await decodeImage(await (await fetch(params.get('image'))).blob());
     if (params.get('mask')) maskImg.value = await decodeImage(await (await fetch(params.get('mask'))).blob());
     if (params.get('strength')) strength.value = Number(params.get('strength'));
+    localLoraIds.value = adapters.map((a) => a.id);
+    loras.value = selected;
     phase.value = 'ready';
   } catch (e) {
     error.value = friendly(e);
@@ -249,6 +267,8 @@ async function load() {
     phase.value = 'idle';
     engine = null;
     session.value = null;
+    gpuHost?.device.destroy();
+    gpuHost = null;
   }
   emit('storage', await cachedBytes());
 }
@@ -419,7 +439,7 @@ async function generate() {
       result.value = { ...img, secs, description };
     } else {
       draw(img);
-      result.value = { width: img.width, height: img.height, secs, seed: requestedSeed, description };
+      result.value = { width: img.width, height: img.height, secs, seed: requestedSeed, description, loras: img.loras };
     }
     props.log(`[image ${img.width}x${img.height} in ${secs.toFixed(1)}s]`);
   } catch (e) {
@@ -516,10 +536,7 @@ onMounted(async () => {
               <small>A diffusers repo id or folder URL (SD 1.x or 2.x, inpainting models too).</small>
             </span>
           </label>
-          <template v-if="source === 'custom'">
-            <input v-model="custom" class="field" type="text" placeholder="org/name, https://… or ./folder" aria-label="Diffusers repo id or folder URL" spellcheck="false" />
-            <input v-model="customLora" class="field" type="text" placeholder="LoRA (optional): org/name/file.safetensors:0.8" aria-label="LoRA files, comma separated, each with an optional :scale" spellcheck="false" />
-          </template>
+          <input v-if="source === 'custom'" v-model="custom" class="field" type="text" placeholder="org/name, https://… or ./folder" aria-label="Diffusers repo id or folder URL" spellcheck="false" />
           <label class="choice">
             <input v-model="source" type="radio" value="folder" />
             <span>
@@ -528,6 +545,21 @@ onMounted(async () => {
             </span>
           </label>
           <input v-if="source === 'folder'" class="field" type="file" webkitdirectory directory multiple aria-label="Model folder" @change="(e) => (folderFiles = e.target.files)" />
+          <details :open="source === 'custom' || source === 'folder'">
+            <summary>Additional LoRAs ({{ extraLoras.length || 'optional' }})</summary>
+            <label class="block">LoRA files on this computer
+              <input class="field" type="file" accept=".safetensors" multiple @change="(e) => (loraFiles = Array.from(e.target.files))" />
+            </label>
+            <label class="block">LoRA URLs or Hugging Face files
+              <input v-model="loraSources" class="field" type="text" placeholder="org/name/file.safetensors:0.8" aria-label="LoRA files, comma separated, each with an optional :scale" spellcheck="false" />
+            </label>
+            <p class="hint">Separate files with commas. Add :scale to set a strength. Changes apply the next time you load the model.</p>
+            <label class="inline"><input v-model="selectable" type="checkbox" /> Choose LoRAs per image</label>
+            <p class="hint">By default, all adapters merge once at load. Choosing per image uses extra memory and lets you change up to eight adapters without reloading.</p>
+            <label v-if="selectable" class="inline"><input v-model="warmBlend" type="checkbox" /> Cache the last blend for faster reuse (uses more memory)</label>
+            <p v-if="selectable && extraLoras.length > 8" class="hint">The first eight start selected. You can swap them after loading.</p>
+            <p v-if="PRESETS[source]?.loras.length" class="hint">The preset’s LCM-LoRA stays active.</p>
+          </details>
         </fieldset>
         <label v-if="device.gpu && hasJspi" class="inline row"><input v-model="useGpu" type="checkbox" /> Use the GPU</label>
         <p v-else class="hint">Without WebGPU every step runs on one CPU thread: expect minutes per image.</p>

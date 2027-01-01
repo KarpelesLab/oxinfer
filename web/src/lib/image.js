@@ -20,11 +20,14 @@ export class WasmImage {
   }
 
   async generate(p, onStep) {
+    // Keep the result independent of subsequent changes to the scale controls.
+    const loras = p.loras?.map(({ id, scale }) => ({ id, scale }));
     this.engine.sdSetInput(p.image, p.mask, { strength: p.strength || 0, imageGuidance: p.imageGuidance || 0 });
-    return this.engine.sdGenerate(
-      { prompt: p.prompt, negative: p.negative, steps: p.steps, guidance: p.guidance, seed: p.seed, width: p.width, height: p.height, ancestral: p.ancestral },
+    const image = await this.engine.sdGenerate(
+      { prompt: p.prompt, negative: p.negative, steps: p.steps, guidance: p.guidance, seed: p.seed, width: p.width, height: p.height, ancestral: p.ancestral, loras },
       onStep,
     );
+    return loras?.length ? { ...image, loras } : image;
   }
 }
 

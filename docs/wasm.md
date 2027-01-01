@@ -45,6 +45,36 @@ inpainting; see [Editing images](stable-diffusion.md#editing-images)); headless 
 native build. Diffusion weights stay in JavaScript memory and the module converts
 them tensor by tensor, so only the bf16 copy counts against the 4 GiB of wasm memory.
 
+In Image mode, open **Additional LoRAs** to pick local `.safetensors` files or enter URLs or
+Hugging Face paths. The default merges them once at load. To adjust strengths or change the
+selection between images and edits, enable **Choose LoRAs per image** before loading. The
+preset's LCM-LoRA stays fixed. Selecting adapters uses extra memory for the changed layers.
+The browser releases each blend after use by default. Enable **Cache the last blend** to
+reuse it when making several images with the same selection and strengths.
+
+The JavaScript host supports both modes on one base. Register selectable files with
+`putHostFile` so the module can reread them. Use unique IDs of 1–64 ASCII letters, digits,
+dots, underscores or dashes, starting with a letter or digit. A request can select up to
+eight in order, each with a scale from −4 to 4 (default 1). Set `loraCache` to 0–16 to
+control how many blends stay warm. Leave it at 0 on memory-constrained devices.
+
+```js
+// With a diffusers folder already registered under /model.
+engine.putHostFile('/ink.safetensors', new Uint8Array(await file.arrayBuffer()));
+engine.sdLoad('/model', [], {
+  adapters: [{ id: 'ink', path: '/ink.safetensors' }],
+  loraCache: 0,
+});
+const params = { prompt: 'green pines', steps: 20, guidance: 7.5, seed: 42 };
+const ink = await engine.sdGenerate({ ...params, loras: [{ id: 'ink', scale: 0.7 }] });
+const base = await engine.sdGenerate(params);
+```
+
+The second argument of `sdLoad` still takes fixed `{ path, scale }` entries. Keep the files
+unchanged until the next load. For a local test with generated weights, run
+`cargo test --lib wasm_switchable_loras -- --ignored` from the repository root after
+`npm run wasm` in `web/`.
+
 The `web` feature (`src/web/`) turns the library into a plain C-ABI wasm module, no bindgen;
 `cargo build-web` builds it as a `cdylib` for `wasm32-unknown-unknown` (the crate type is given on
 the command line, so native builds never link a shared library). `web/` is the site deployed to
