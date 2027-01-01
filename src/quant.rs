@@ -315,9 +315,9 @@ mod x86;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use x86::mlx_lookup;
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 trait WeightInput: QSrc + crate::kernels::simd::Load8 {}
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 trait WeightInput: QSrc {}
 impl WeightInput for u16 {}
 impl WeightInput for f32 {}
@@ -377,6 +377,9 @@ fn quantize_q8_from<T: WeightInput>(w: &[T], n_out: usize, n_in: usize) -> QMatr
                 unsafe { x86::q8(row, qrow, srow) };
                 continue;
             }
+            #[cfg(target_arch = "aarch64")]
+            neon::q8(row, qrow, srow);
+            #[cfg(not(target_arch = "aarch64"))]
             quantize_q8_row(row, qrow, srow);
         }
     });
@@ -1748,6 +1751,9 @@ fn quantize_q4_from<T: WeightInput>(w: &[T], n_out: usize, n_in: usize) -> Q4Mat
                 unsafe { x86::q4(row, qrow, srow) };
                 continue;
             }
+            #[cfg(target_arch = "aarch64")]
+            neon::q4(row, qrow, srow);
+            #[cfg(not(target_arch = "aarch64"))]
             quantize_q4_row(row, qrow, srow);
         }
     });
