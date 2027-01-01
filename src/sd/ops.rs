@@ -190,13 +190,44 @@ impl Tensors {
         Ok(v)
     }
 
+    fn patched(&self, name: &str) -> bool {
+        self.lora.as_ref().is_some_and(|p| p.targets(name)) || self.request.as_ref().is_some_and(|p| p.targets(name))
+    }
+
+    /// Unmodified weights can go straight from the mapping to their final pages.
+    /// Keep split weights and LoRA arithmetic on the full-precision path.
+    fn direct_bf16(&self, name: &str, cout: usize, cin: usize, k: usize) -> Result<Option<Lin<'static>>> {
+        if self.patched(name) || self.split(name) {
+            return Ok(None);
+        }
+        let key = self.real(name);
+        let info = self.st.info(key).with_context(|| format!("missing tensor {name}"))?;
+        let bytes_per_value = match info.dtype.as_str() {
+            "BF16" => 2,
+            "F32" => 4,
+            _ => return Ok(None),
+        };
+        let bytes = self.st.bytes_cow(key)?;
+        let shape = [cout, cin, k, k, bytes_per_value];
+        if shape.into_iter().try_fold(1usize, usize::checked_mul) != Some(bytes.len()) || bytes.is_empty() {
+            bail!("{name}: invalid weight size for {cout}x{cin}x{k}x{k}");
+        }
+        let pages = if bytes_per_value == 2 {
+            direct_rows(bytes.as_chunks::<2>().0, cin, k, |bits| {
+                // Quiet signaling NaNs just like the f32 round-trip.
+                let b = u16::from_le_bytes(bits);
+                if b & 0x7fff > 0x7f80 { b | 0x40 } else { b }
+            })
+        } else {
+            direct_rows(bytes.as_chunks::<4>().0, cin, k, |bits| f32_to_bf16(f32::from_le_bytes(bits)))
+        };
+        Ok(Some(Lin::bf16_owned(pages)))
+    }
+
     /// Raw fp16 bits when the tensor is stored as F16 (lookup tables keep them exact).
     pub fn f16_bits(&self, name: &str) -> Result<Option<Vec<u16>>> {
         let info = self.st.info(self.real(name)).with_context(|| format!("missing tensor {name}"))?;
-        if info.dtype != "F16"
-            || self.lora.as_ref().is_some_and(|p| p.targets(name))
-            || self.request.as_ref().is_some_and(|p| p.targets(name))
-        {
+        if info.dtype != "F16" || self.patched(name) {
             return Ok(None);
         }
         Ok(Some(
@@ -240,6 +271,33 @@ pub(crate) fn par_chunks<T: Send>(out: &mut [T], size: usize, f: &(dyn Fn(usize,
         let c = unsafe { std::slice::from_raw_parts_mut(p.at(start), size.min(n - start)) };
         f(i, c);
     });
+}
+
+/// Convert a [cout, cin, k, k] kernel while transposing each row to channels last.
+/// A 1x1 kernel is also the layout of a linear projection. Byte arrays allow unaligned
+/// tensors and give the compiler a fixed input stride in both branches.
+fn direct_rows<const N: usize>(src: &[[u8; N]], cin: usize, k: usize, read: impl Fn([u8; N]) -> u16 + Sync) -> PageVec<u16> {
+    let mut out = PageVec::zeroed(src.len());
+    let taps = k * k;
+    let row = cin * taps;
+    let chunk = if taps == 1 { LOAD_CHUNK } else { (LOAD_CHUNK / row).max(1) * row };
+    par_chunks(&mut out, chunk, &|i, dst| {
+        let src = &src[i * chunk..][..dst.len()];
+        if taps == 1 {
+            for (d, &x) in dst.iter_mut().zip(src) {
+                *d = read(x);
+            }
+        } else {
+            for (d, s) in dst.chunks_exact_mut(row).zip(src.chunks_exact(row)) {
+                for (tap, channel) in d.chunks_exact_mut(cin).enumerate() {
+                    for (v, c) in channel.iter_mut().zip(s.chunks_exact(taps)) {
+                        *v = read(c[tap]);
+                    }
+                }
+            }
+        }
+    });
+    out
 }
 
 /// `y += x`.
@@ -348,8 +406,12 @@ impl Linear {
             [o, i] | [o, i, 1, 1] => (*o, *i),
             s => bail!("{wn}: expected a matrix or 1x1 kernel, got {s:?}"),
         };
+        let bias = Self::bias(t, prefix, n_out)?;
+        if let Some(w) = t.direct_bf16(&wn, n_out, n_in, 1)? {
+            return Ok(Self::new(w, n_out, n_in, bias));
+        }
         let w = t.f32(&wn)?;
-        let l = Self::from_parts(&w, n_out, n_in, Self::bias(t, prefix, n_out)?)?;
+        let l = Self::from_parts(&w, n_out, n_in, bias)?;
         Ok(if t.split(&wn) { l.with_residual(&w)? } else { l })
     }
 
@@ -454,8 +516,12 @@ impl Conv {
         if kh != kw || kh % 2 == 0 {
             bail!("{wn}: only square odd kernels are supported, got {kh}x{kw}");
         }
+        let bias = Linear::bias(t, prefix, cout)?;
+        if let Some(w) = t.direct_bf16(&wn, cout, cin, kh)? {
+            return Ok(Self::new(Linear::new(w, cout, kh * kw * cin, bias), cout, cin, kh));
+        }
         let w = t.f32(&wn)?;
-        let mut c = Self::from_kernel(&w, cout, cin, kh, Linear::bias(t, prefix, cout)?)?;
+        let mut c = Self::from_kernel(&w, cout, cin, kh, bias)?;
         if t.split(&wn) {
             c.lin = c.lin.with_residual(&kernel_rows(&w, cout, cin, kh))?;
         }
@@ -1851,6 +1917,41 @@ impl Rng {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_pages_match_full_precision_reordering() -> Result<()> {
+        // Odd channel counts and final partial chunks. All bf16 patterns, including
+        // NaNs, subnormals and both signed zeros, plus both f32 rounding ties.
+        for (rows, channels, k) in [(257, 1025, 1), (79, 383, 3), (11, 31, 5)] {
+            let count = rows * channels * k * k;
+            for (dtype, size) in [("BF16", 2), ("F32", 4)] {
+                let path = crate::testdir::path(&format!("sd-direct-{dtype}-{k}"));
+                let header =
+                    serde_json::json!({"m.weight":{"dtype":dtype, "shape":[rows,channels,k,k],"data_offsets":[0,count*size]}}).to_string();
+                let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+                bytes.extend(header.as_bytes());
+                for n in 0..count {
+                    let top = (n as u16).wrapping_mul(53);
+                    if size == 4 {
+                        bytes.extend([0x8000u16, 0x7fff, 0x8001][n % 3].to_le_bytes());
+                    }
+                    bytes.extend(top.to_le_bytes());
+                }
+                std::fs::write(&path, bytes)?;
+                let mut t = Tensors::open(&path)?;
+                let expected = kernel_rows(&t.f32("m.weight")?, rows, channels, k);
+                let lin = t.direct_bf16("m.weight", rows, channels, k)?.unwrap();
+                let crate::model::Weight::Bf16(b, _) = lin.w else {
+                    panic!("expected bf16")
+                };
+                assert_eq!(b.len(), expected.len());
+                assert!(b.iter().zip(expected).all(|(&v, e)| v == f32_to_bf16(e)));
+                t.set_split_f32(true);
+                assert_eq!(t.direct_bf16("m.weight", rows, channels, k)?.is_none(), size == 4);
+            }
+        }
+        Ok(())
+    }
 
     /// Group normalization: the same bits whatever the pool's threads (the sums are taken
     /// in chunks of `GN_CHUNK` pixels, then added in the chunks' order).
