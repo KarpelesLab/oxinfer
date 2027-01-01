@@ -181,6 +181,17 @@ enum Act {
     QuickGelu,
 }
 
+impl Act {
+    /// OpenCLIP ViT-H applies GELU to 77 x 4096 values in every block.
+    /// Use the pool for long slices and keep the same scalar functions.
+    fn apply(&self, x: &mut [f32]) {
+        for_chunks(x, 1024, x.len() >= 4096, |_, chunk| match self {
+            Self::Gelu => chunk.iter_mut().for_each(|v| *v = gelu_erf(*v)),
+            Self::QuickGelu => chunk.iter_mut().for_each(|v| *v = quick_gelu(*v)),
+        });
+    }
+}
+
 struct Layer {
     ln1: LayerNorm,
     q: Arc<Linear>,
@@ -498,10 +509,26 @@ impl ClipText {
         add_inplace(x, &l.o.forward(&a, t));
         let y = l.ln2.forward(x, t);
         let mut m = l.fc1.forward(&y, t);
-        match self.act {
-            Act::Gelu => m.iter_mut().for_each(|v| *v = gelu_erf(*v)),
-            Act::QuickGelu => m.iter_mut().for_each(|v| *v = quick_gelu(*v)),
-        }
+        self.act.apply(&mut m);
         add_inplace(x, &l.fc2.forward(&m, t));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn activations_match_scalar_for_short_and_partial_chunks() {
+        let x = crate::sd::ops::Rng::new(478).normals(8197);
+        for (act, f) in [(Act::Gelu, gelu_erf as fn(f32) -> f32), (Act::QuickGelu, quick_gelu)] {
+            for n in [17, 1025, 4096, x.len()] {
+                let mut y = x[..n].to_vec();
+                act.apply(&mut y);
+                for (got, &v) in y.iter().zip(&x) {
+                    assert_eq!(got.to_bits(), f(v).to_bits());
+                }
+            }
+        }
     }
 }
