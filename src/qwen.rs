@@ -2998,9 +2998,7 @@ impl<'a> QwenModel<'a> {
         // then change places (no copy).
         let aside = plan.steps_aside();
         let ok = if aside {
-            let sizes: Vec<usize> = step.states.iter().map(|s| s.len()).collect();
-            let mut spare = sess.states_spare.slices(&sizes);
-            plan.step_aside(&mut sess.gpu, step, &mut spare)
+            plan.step_with_spare(&mut sess.gpu, step, &mut sess.states_spare)
         } else {
             plan.step(&mut sess.gpu, step)
         };
@@ -4035,9 +4033,7 @@ impl<'a> QwenModel<'a> {
                 states_kept: kept && !again,
             };
             let ok = if aside {
-                let sizes: Vec<usize> = step.states.iter().map(|s| s.len()).collect();
-                let mut spare = sess.states_spare.slices(&sizes);
-                plan.step_aside(&mut sess.gpu, step, &mut spare)
+                plan.step_with_spare(&mut sess.gpu, step, &mut sess.states_spare)
             } else {
                 plan.step(&mut sess.gpu, step)
             };

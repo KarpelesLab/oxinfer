@@ -1876,7 +1876,7 @@ pub trait DecodePlan: Send + Sync {
     }
     /// Whether the plan runs a one-token step with the new recurrent states written beside
     /// the old ones ([`Self::step_aside`]): a one-token plan of a graph with recurrent states,
-    /// on a device whose buffers are the host's memory (Metal).
+    /// on a device that can write directly to host memory (Metal, staged Vulkan).
     fn steps_aside(&self) -> bool {
         false
     }
@@ -1890,6 +1890,13 @@ pub trait DecodePlan: Send + Sync {
     /// [`Self::steps_aside`].
     fn step_aside(&self, _slot: &mut Slot, _s: Step, _spare: &mut [&mut [f32]]) -> bool {
         false
+    }
+    /// Like [`Self::step_aside`], with access to the owning buffers. A
+    /// backend may replace the spare allocations with host-visible device
+    /// buffers and transfer directly to them. Swap them only after success.
+    fn step_with_spare(&self, slot: &mut Slot, s: Step, spare: &mut SpareStates) -> bool {
+        let sizes: Vec<usize> = s.states.iter().map(|s| s.len()).collect();
+        self.step_aside(slot, s, &mut spare.slices(&sizes))
     }
     /// [`Self::step_rows`] with each row's new recurrent states written to its `spares` entry
     /// (as [`Self::step_aside`]; the caller exchanges each row's sets after a step that
@@ -1929,7 +1936,7 @@ pub fn states_aside() -> bool {
 /// states: 19 MB a session for Qwen3.5-0.8B, 149 MB for Qwen3.8-27B); a session's copy starts
 /// without them.
 #[derive(Default)]
-pub struct SpareStates(Vec<crate::quant::PageVec<f32>>);
+pub struct SpareStates(pub(crate) Vec<crate::quant::PageVec<f32>>);
 
 impl Clone for SpareStates {
     fn clone(&self) -> Self {

@@ -28,6 +28,8 @@ enum PageOwner {
     Mapped {
         _map: Box<memmap2::MmapMut>,
     },
+    #[cfg(all(feature = "gpu", target_pointer_width = "64", not(target_arch = "wasm32")))]
+    Vulkan(std::sync::Arc<crate::vulkan::decode::Readback>),
 }
 
 /// Page-locked host memory from an accelerator backend: `alloc(bytes)` (null when it cannot)
@@ -154,6 +156,27 @@ impl<T: Copy> PageVec<T> {
         }
     }
 }
+#[cfg(all(feature = "gpu", target_pointer_width = "64", not(target_arch = "wasm32")))]
+impl PageVec<f32> {
+    /// # Safety
+    /// The whole page-aligned range, including padding, must lie in `owner`,
+    /// be initialized, and be exclusively assigned to the new buffer.
+    pub(crate) unsafe fn vulkan(ptr: *mut f32, len: usize, owner: std::sync::Arc<crate::vulkan::decode::Readback>) -> Self {
+        Self {
+            ptr,
+            len,
+            bytes: Self::allocation_size(len),
+            owner: PageOwner::Vulkan(owner),
+        }
+    }
+
+    pub(crate) fn readback(&self) -> Option<&std::sync::Arc<crate::vulkan::decode::Readback>> {
+        match &self.owner {
+            PageOwner::Vulkan(a) => Some(a),
+            _ => None,
+        }
+    }
+}
 impl<T: Copy> Clone for PageVec<T> {
     fn clone(&self) -> Self {
         let mut v = Self::zeroed(self.len);
@@ -176,6 +199,8 @@ impl<T: Copy> Drop for PageVec<T> {
             }
             #[cfg(not(target_arch = "wasm32"))]
             PageOwner::Mapped { .. } => {} // MmapMut owns the bytes.
+            #[cfg(all(feature = "gpu", target_pointer_width = "64", not(target_arch = "wasm32")))]
+            PageOwner::Vulkan(_) => {} // Shared allocation owns disjoint states.
         }
     }
 }

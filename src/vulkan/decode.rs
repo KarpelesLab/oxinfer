@@ -5,7 +5,7 @@
 
 mod lora;
 use super::*;
-use crate::gpu::decode::{DecodePlan, Ew, Graph, LinMode, Op, Slot, Step, View};
+use crate::gpu::decode::{DecodePlan, Ew, Graph, LinMode, Op, Slot, SpareStates, Step, View};
 
 // The push-constant block in decode.comp. All members are 32-bit scalars.
 #[derive(Clone, Copy, Default)]
@@ -921,6 +921,75 @@ fn copy(vk: &Vk, cmd: Ptr, from: H, to: H, src: usize, dst: usize, n: usize) {
     unsafe { vk.vkCmdCopyBuffer(cmd, from, to, 1, &region) }
 }
 
+/// Host-coherent mapped transfer destination. Each state owns a disjoint
+/// page-aligned range. Copies of the session clone the values into ordinary
+/// memory, so only the complete set of spare pages can be written by a step.
+pub(crate) struct Readback {
+    alloc: Allocation,
+    offsets: Vec<usize>,
+}
+
+impl Readback {
+    fn prepare(be: &VulkanBackend, states: &[Block], spare: &mut SpareStates) -> Option<Arc<Self>> {
+        let pages = &mut spare.0;
+        if let Some(prev) = pages.first().and_then(|p| p.readback())
+            && Arc::ptr_eq(&prev.alloc.core, &be.core)
+            && pages.len() == states.len()
+            && pages.len() == prev.offsets.len()
+            && pages.iter().zip(states).zip(&prev.offsets).all(|((p, b), &off)| {
+                p.readback().is_some_and(|r| Arc::ptr_eq(prev, r))
+                    && p.len() == b.n
+                    && p.as_ptr() == prev.alloc.buf.ptr.cast::<f32>().wrapping_add(off)
+            })
+        {
+            return Some(prev.clone());
+        }
+        use crate::quant::{PAGE, PageVec};
+        let mut bytes = PAGE;
+        let mut offsets = Vec::with_capacity(states.len());
+        for b in states {
+            if b.n == 0 {
+                return None;
+            }
+            offsets.push((bytes - PAGE) / 4);
+            bytes = bytes.checked_add(b.n.checked_mul(4)?.checked_next_multiple_of(PAGE)?)?;
+        }
+        if bytes as u64 > be.alloc_limit {
+            return None;
+        }
+        let buf = be.core.create_buf(bytes as u64, USAGE_TRANSFER_DST, Place::Host, true, None)?;
+        let base = buf.ptr.cast::<u8>();
+        let skip = base.align_offset(PAGE);
+        let alloc = Allocation {
+            core: be.core.clone(),
+            buf,
+        };
+        if skip >= PAGE || !skip.is_multiple_of(4) {
+            return None;
+        }
+        for off in &mut offsets {
+            *off += skip / 4;
+        }
+        // SAFETY: this new host mapping covers bytes, including a leading
+        // page for alignment. All f32 bit patterns are valid, even if a
+        // failed transfer leaves a partially overwritten spare.
+        unsafe {
+            std::ptr::write_bytes(base, 0, bytes);
+        }
+        let owner = Arc::new(Self { alloc, offsets });
+        *pages = states
+            .iter()
+            .zip(&owner.offsets)
+            .map(|(b, &off)| {
+                // SAFETY: each aligned, zeroed region is disjoint, including
+                // its padding. The page retains the allocation until drop.
+                unsafe { PageVec::vulkan(base.cast::<f32>().add(off), b.n, owner.clone()) }
+            })
+            .collect();
+        Some(owner)
+    }
+}
+
 impl DecodePlan for Plan<'_> {
     fn device_bytes(&self) -> Option<(usize, usize)> {
         let factor_bytes: usize = self.factors.iter().map(|w| w.buf.size as usize).sum();
@@ -928,6 +997,33 @@ impl DecodePlan for Plan<'_> {
     }
 
     fn step(&self, slot: &mut Slot, s: Step) -> bool {
+        self.run_step(slot, s, None, None)
+    }
+
+    fn steps_aside(&self) -> bool {
+        self.be.staged && !self.states.is_empty() && std::env::var("OXINFER_VULKAN_MAPPED_STATES").as_deref() != Ok("0")
+    }
+
+    fn step_with_spare(&self, slot: &mut Slot, s: Step, spare: &mut SpareStates) -> bool {
+        // The active host states stay intact until the submission completes.
+        // When memory is tight, keep the ordinary staging and copy path.
+        if let Some(readback) = Readback::prepare(self.be, &self.states, spare) {
+            return self.run_step(slot, s, Some(&readback), None);
+        }
+        let sizes: Vec<_> = self.states.iter().map(|b| b.n).collect();
+        self.step_aside(slot, s, &mut spare.slices(&sizes))
+    }
+
+    fn step_aside(&self, slot: &mut Slot, s: Step, spare: &mut [&mut [f32]]) -> bool {
+        if spare.len() != self.states.len() || spare.iter().zip(&self.states).any(|(p, b)| p.len() != b.n) {
+            return false;
+        }
+        self.run_step(slot, s, None, Some(spare))
+    }
+}
+
+impl Plan<'_> {
+    fn run_step(&self, slot: &mut Slot, s: Step, mapped: Option<&Readback>, spare: Option<&mut [&mut [f32]]>) -> bool {
         let be = self.be;
         let half = s.kv.first().is_some_and(|cache| cache.is_half());
         if s.t != 1
@@ -969,7 +1065,7 @@ impl DecodePlan for Plan<'_> {
         if upload_state {
             nx += self.state_len;
         }
-        if be.staged {
+        if be.staged && mapped.is_none() {
             ny += self.state_len;
         }
         let first = |l: &Layer, kept: usize| {
@@ -1092,7 +1188,11 @@ impl DecodePlan for Plan<'_> {
             }
         }
         if let Some(all) = &session.history {
-            if be.staged {
+            if let Some(r) = mapped {
+                for (b, &off) in self.states.iter().zip(&r.offsets) {
+                    copy(vk, st.cmd, all.buf.buffer, r.alloc.buf.buffer, b.at, off, b.n);
+                }
+            } else if be.staged {
                 get(all.buf.buffer, 0, self.state_len);
             } else {
                 be.barrier(
@@ -1131,7 +1231,9 @@ impl DecodePlan for Plan<'_> {
             }
             session.len += 1;
         }
-        if let Some(all) = &session.history {
+        if mapped.is_none()
+            && let Some(all) = &session.history
+        {
             // Qwen3.5-0.8B returns 19 MiB per token. Read the session's
             // mapped state directly on unified memory. For a staging
             // copy, take ownership until the host has finished reading.
@@ -1149,16 +1251,23 @@ impl DecodePlan for Plan<'_> {
                 // session is exclusively borrowed until the copy ends.
                 unsafe { std::slice::from_raw_parts(all.buf.ptr.cast::<f32>(), self.state_len) }
             };
-            if self.state_len >= 1 << 20 && self.states.len() > 1 {
-                let dst: Vec<_> = s.states.iter_mut().map(Mutex::new).collect();
-                crate::pool::run(dst.len(), &|i| {
-                    let b = &self.states[i];
-                    dst[i].lock().unwrap().copy_from_slice(&src[b.at..b.at + b.n]);
-                });
-            } else {
-                for (dst, b) in s.states.iter_mut().zip(&self.states) {
-                    dst.copy_from_slice(&src[b.at..b.at + b.n]);
+            let read = |states: &mut [&mut [f32]]| {
+                if self.state_len >= 1 << 20 && self.states.len() > 1 {
+                    let dst: Vec<_> = states.iter_mut().map(Mutex::new).collect();
+                    crate::pool::run(dst.len(), &|i| {
+                        let b = &self.states[i];
+                        dst[i].lock().unwrap().copy_from_slice(&src[b.at..b.at + b.n]);
+                    });
+                } else {
+                    for (dst, b) in states.iter_mut().zip(&self.states) {
+                        dst.copy_from_slice(&src[b.at..b.at + b.n]);
+                    }
                 }
+            };
+            if let Some(spare) = spare {
+                read(spare)
+            } else {
+                read(s.states)
             }
             if let Some(h) = &mut held {
                 let mut st = be.st.lock().unwrap();
@@ -1255,8 +1364,10 @@ mod tests {
                 g.head_from = 2;
                 let plan = Plan::new(&be, &g).unwrap();
                 let mut slot = Slot(None);
-                let mut state = vec![0.; value * hd];
-                let mut conv = vec![0.; dim * 3];
+                let mut state = crate::quant::PageVec::zeroed(value * hd);
+                let mut conv = crate::quant::PageVec::zeroed(dim * 3);
+                let mut spare = SpareStates::default();
+                let mut first = None;
                 let v = 1.0 / (1.0 + (-1f32).exp());
                 let u = v / (v * v + 1e-6).sqrt();
                 let mut weight = 0.;
@@ -1269,24 +1380,42 @@ mod tests {
                         weight = 0.;
                     }
                     let mut hidden = vec![0.; value];
-                    assert!(plan.step(
-                        &mut slot,
-                        Step {
-                            pos,
-                            t: 1,
-                            x: &input,
-                            x2: &[],
-                            kv: &mut [],
-                            states: &mut [&mut state, &mut conv],
-                            rope_cs: &[],
-                            hidden: &mut hidden,
-                            logits: None,
-                            capture: None,
-                            params: None,
-                            scratch: false,
-                            states_kept: pos != 4
+                    let before = state.clone();
+                    let step = Step {
+                        pos,
+                        t: 1,
+                        x: &input,
+                        x2: &[],
+                        kv: &mut [],
+                        states: &mut [&mut state, &mut conv],
+                        rope_cs: &[],
+                        hidden: &mut hidden,
+                        logits: None,
+                        capture: None,
+                        params: None,
+                        scratch: false,
+                        states_kept: pos != 4,
+                    };
+                    if plan.steps_aside() {
+                        assert!(plan.step_with_spare(&mut slot, step, &mut spare));
+                        assert_eq!(&*before, &*state);
+                        spare.swap(0, &mut state);
+                        spare.swap(1, &mut conv);
+                        assert!(state.readback().is_some());
+                        assert!(conv.readback().is_some());
+                        assert!(state.as_ptr().addr().is_multiple_of(crate::quant::PAGE));
+                        if pos == 0 {
+                            first = Some(state.as_ptr());
+                        } else if pos % 2 == 0 {
+                            // A KV release and reallocation does not affect host states.
+                            assert_eq!(first, Some(state.as_ptr()));
                         }
-                    ));
+                        let snapshot = state.clone();
+                        assert!(snapshot.readback().is_none());
+                        assert_eq!(&*snapshot, &*state);
+                    } else {
+                        assert!(plan.step(&mut slot, step));
+                    }
                     // alpha and beta projections are zero: half decay,
                     // half update. Only the row selected by the key changes.
                     weight = 0.5 * weight + 0.5 * u * (v - 0.5 * weight * u);
