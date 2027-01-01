@@ -189,7 +189,7 @@ optional.
 
 | | |
 |---|---|
-| [DFloat11](docs/dfloat11.md) | lossless BF16 checkpoints and optional CUDA weight compression |
+| [DFloat11](docs/dfloat11.md) | lossless BF16 checkpoints, parallel loading and automatic CUDA weight compression |
 | [Performance](docs/performance.md) | measurements, GPU decoding, comparison with llama.cpp, quantization |
 | [Extra tests](docs/extra-tests.md) | local checkpoints, generated media, CUDA rollback and the ignored test inventory |
 | [Speculative decoding](docs/speculative-decoding.md) | drafters, MTP, multi-token passes, prompt lookup |

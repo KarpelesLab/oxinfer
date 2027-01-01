@@ -1150,11 +1150,34 @@ matched the smaller tile, as did the 7,102-row comparison.
 
 ## Lossless BF16 weight compression
 
-Set `OXINFER_CUDA_DFLOAT11=1` before starting oxinfer to compress
-eligible native BF16 weights on upload. [DFloat11](https://arxiv.org/abs/2504.11651)
+[DFloat11](https://arxiv.org/abs/2504.11651)
 codes the exponent separately from the sign and fraction. Its name
 describes a typical average size. The original BF16 bits, including
 signed zeros and NaN payloads, survive the round trip.
+
+| `OXINFER_CUDA_DFLOAT11` | Device storage |
+|---|---|
+| `auto` or unset | Try selected BF16 projections to avoid a CPU/GPU split on discrete CUDA cards. |
+| `0` | Keep the original weights. |
+| `1` | Request compression for every eligible BF16 upload, even if the original fits. |
+
+Automatic selection uses the dense Qwen (including Llama) and Gemma split
+planners. It requires resident weights and measured step and prompt plans.
+It skips one-shot CLI replies capped at 64 tokens or fewer and logit dumps.
+The cutoff estimates the work needed to recover the initial encoding cost.
+It does not limit a reusable server, engine or chat. An explicit layer count
+overrides automatic selection. The normal split policy still uses total
+card capacity. For a shared GPU, [`OXINFER_GPU_SPLIT=free`](performance.md#using-the-available-memory-on-a-shared-cuda-card-december-30)
+bases the decision on available memory.
+
+The planner counts weights, KV cache, plan buffers and a reserve, crediting
+weights already on the device. It skips a trial if even a one-third saving
+would be insufficient. It tries large matrices first and defers the second
+member of each pair to reduce peak workspace. The planner checks the actual
+compressed byte counts and remaining free memory before committing the
+uploads. A failed trial releases its temporary allocations and leaves the
+original split available. Later allocations can still fail if other work
+takes the memory.
 
 The device holds one compressed copy of each eligible matrix. A CUDA
 kernel reconstructs it before each projection with integer operations.
@@ -1181,7 +1204,8 @@ OXINFER_GPU_PLAN_DEBUG=1 OXINFER_CUDA_DFLOAT11=1 target/ci/examples/parity_bench
 With plan debugging on, the `DFloat11` line reports the original and
 compressed sizes of the distinct matrices in each plan and the bytes
 of workspace in its arena. The model shares the compressed allocations
-between plans. Each plan has a separate workspace. Disable plan
+between plans. Step, prompt and verification plans each count one workspace,
+independent of how many rows they process. Disable plan
 debugging for throughput measurements, as it synchronizes each launch.
 
 On Qwen3-0.6B, 196 matrices occupied 572.1 MiB instead of 840 MiB.
@@ -1194,7 +1218,19 @@ Qwen3.5-0.8B passed the same checks. Its 150 eligible matrices took
 646.1 MiB, down from 948 MiB, with two 14 MiB workspaces for a net
 saving of 273.9 MiB.
 
-On a DGX Spark the extra reconstruction work reduced throughput.
+On an RTX 5080, caching prefix and boundary lookups in shared memory and
+prefetching sign and fraction bytes improved throughput with DFloat11
+forced on. These are tokens/s from two runs in opposite orders, each the
+median of five warm passes. Both builds used the same BF16 math kernels.
+
+| Model | Workload | Original decoder | Updated decoder |
+|---|---|---:|---:|
+| Qwen3-0.6B | 128-token prompt | 13224 / 13214 | 14644 / 14569 |
+| Qwen3-0.6B | 96 generated tokens | 259.1 / 259.2 | 319.1 / 325.6 |
+| Qwen3.5-0.8B | 128-token prompt | 10550 / 10219 | 11547 / 11399 |
+| Qwen3.5-0.8B | 96 generated tokens | 261.4 / 254.2 | 324.7 / 325.9 |
+
+On a DGX Spark the original decoder reduced throughput relative to BF16.
 These are tokens/s from two warm runs in opposite orders, each the
 median of three passes with `pp=160,512,2048 tg=64 reps=3`.
 

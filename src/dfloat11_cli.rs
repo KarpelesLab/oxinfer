@@ -13,7 +13,9 @@ shapes and restart indexes. It cannot detect all changes to the weights.
 unpack also reads upstream v0.2.0 dense Qwen3 and Llama groups.
 
 Use --model PACKED_DIR --quant bf16 for direct inference. This expands weights
-in host memory. For compressed CUDA storage set OXINFER_CUDA_DFLOAT11=1.
+in host memory. On discrete CUDA GPUs, auto can compress selected projections
+to keep a dense model on the GPU. Set OXINFER_CUDA_DFLOAT11=0 to disable it
+or 1 to compress all eligible projections, even when BF16 already fits.
 See docs/dfloat11.md for memory costs and compatibility.";
 
 pub fn run(args: &[String]) -> Result<()> {
