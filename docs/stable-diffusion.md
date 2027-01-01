@@ -526,7 +526,7 @@ if (studio) {
 }
 ```
 
-The first use of a mix reads the selected adapters and builds the changed
+Preparing a mix reads the selected adapters and builds the changed
 layers from the original checkpoint, applying fixed and selected deltas in
 order before rounding once. Each mix shares the tokenizers, VAE, unchanged
 weight buffers and their device weights. CUDA also reuses the pipeline's
@@ -552,6 +552,22 @@ GPU space and took 40.7 s through the fallback path took 1.45 s to
 generate after the merge. These are single-step switching checks with
 guidance 1. For four-step LCM at 1024×1024, the first selectable merge
 took 2.68 s, followed by under 1 ms per selection of the same blend.
+
+To precompute two strengths of LCM-LoRA for SD 1.5 on a server, use
+the same file and ID for both. The quotes protect the `|` from the shell.
+
+```sh
+oxinfer serve --preload --model 'studio=/models/sd15,lora.lcm=/styles/lcm.safetensors,lora_cache=2,lora_warm=lcm:0.75|lcm'
+```
+
+On an M3 Ultra, a cold SD 1.5 LCM-LoRA merge took 306 ms. With both
+strengths preloaded, the first HTTP request at 0.75 took 0.854 s.
+Switching to 1, then to the base, then back to 0.75 took 0.809, 0.810
+and 0.812 s. A fixed 0.75 merge took 0.828 s and returned the same PNG
+as both 0.75 requests. These single-request timings used 512×512,
+four LCM steps, guidance 1 and seed 51. They exclude server startup.
+Preloading moves the merge time to startup and retains two sets of
+changed matrices.
 
 For a single style, a fixed merge has the smallest memory footprint. The
 switchable path keeps the original checkpoint mapped and needs extra RAM
