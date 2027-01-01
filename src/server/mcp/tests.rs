@@ -1081,6 +1081,53 @@ fn world_export_with_uploaded_depth_needs_no_checkpoint() {
     assert!(data.body.starts_with(b"glTF"));
 }
 
+#[test]
+fn omnigen2_chat_uses_a_separate_cached_mllm_alias() {
+    let dir = TestDir::new("mcp-omnigen2");
+    let repo = dir.join("cache/OmniGen2--OmniGen2");
+    let mllm = repo.join("mllm");
+    crate::qwen::tiny::write_dense_vl(&mllm).unwrap();
+    std::fs::create_dir(repo.join("processor")).unwrap();
+    std::fs::rename(mllm.join("tokenizer.json"), repo.join("processor/tokenizer.json")).unwrap();
+    std::fs::write(repo.join("model_index.json"), r#"{"_class_name":"OmniGen2Pipeline"}"#).unwrap();
+    let api = server(
+        &dir,
+        &format!(
+            "api_key=boot;threads=2;model=omni=OmniGen2/OmniGen2;model=omni-chat={},mmap=1,device=cpu",
+            mllm.display()
+        ),
+    );
+    let user = api.add_key(None, crate::server::KeyRole::User).unwrap();
+    let call = |name: &str, args: Value| {
+        let reply = rpc(&api, "tools/call", json!({"name":name,"arguments":args}), &user);
+        assert_ne!(reply["result"]["isError"], true, "{reply}");
+        reply["result"]["structuredContent"].clone()
+    };
+    let catalog = call("oxinfer_catalog", json!({"model":"OmniGen2/OmniGen2"}));
+    let entry = &catalog["models"][0];
+    assert_eq!(entry["actions"], json!(["oxinfer_generate_image", "oxinfer_edit_image"]));
+    assert!(entry["note"].as_str().unwrap().contains("mllm/"));
+    let image = call("oxinfer_models", json!({"model":"omni"}));
+    assert_eq!(image["models"][0]["actions"], entry["actions"]);
+    let chat = call("oxinfer_models", json!({"action":"oxinfer_chat","cached":true}));
+    assert_eq!(chat["total"], 1, "{chat}");
+    assert_eq!(chat["models"][0]["id"], "omni-chat");
+
+    let mut parts = vec![json!({"type":"text","text":"What is here?"})];
+    if cfg!(feature = "media") {
+        let png = crate::png::encode_rgb(56, 56, &[123; 56 * 56 * 3]);
+        let url = format!("data:image/png;base64,{}", crate::b64::encode(&png));
+        parts.push(json!({"type":"image_url","image_url":{"url":url}}));
+    }
+    let reply = call(
+        "oxinfer_chat",
+        json!({
+            "model":"omni-chat","messages":[{"role":"user","content":parts}],"max_tokens":1,"temperature":0
+        }),
+    );
+    assert!(reply["choices"][0]["message"].is_object(), "{reply}");
+}
+
 #[cfg(feature = "media")]
 #[test]
 fn loaded_qwen25_alias_offers_images_without_video() {

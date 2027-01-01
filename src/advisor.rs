@@ -1448,9 +1448,9 @@ pub const CATALOG: &[Model] = &[
         Kind::Image,
         7.8,
         31.2,
-        &[ImageEdit, TextToImage, ImageInput, Text],
+        &[ImageEdit, TextToImage],
     )
-    .note("up to 5 input images"),
+    .note("Up to 5 input images. For visual questions, check oxinfer_models for a separate chat alias of the bundled mllm/ (Qwen2.5-VL)."),
     Model::new("unsloth/FLUX.1-Kontext-dev", Kind::Image, 17.0, 33.3, &[ImageEdit, TextToImage]),
     Model::new(
         crate::hunyuan_world::REPO,

@@ -32,6 +32,34 @@ diffusion transformer conditioned by Qwen2.5-VL-3B. `src/omnigen2/` follows the 
 | `--teacache F`, `--taylorseer` | a step cache (off by default; both skip transformer passes and change the image): TeaCache with relative-L1 threshold `F` (the official default is 0.05), or TaylorSeer |
 | `--sample-posterior` | sample the VAE posterior of the input images instead of taking its mean (off by default) |
 
+**Server and MCP aliases**
+
+The CLI switches to the bundled Qwen2.5-VL for visual questions. On the
+[server](server.md), register that model separately. Both aliases below use
+the same files on disk. If you used `--cache-dir`, set `cache` to that directory.
+
+```sh
+cache=${OXINFER_CACHE:-"$HOME/.cache/oxinfer/hub"}
+# Skip this download if the full pipeline is already cached (about 31 GB).
+oxinfer --cache-dir "$cache" --model OmniGen2/OmniGen2 --download-only
+oxinfer serve --cache-dir "$cache" \
+    --model omni=OmniGen2/OmniGen2 \
+    --model "omni-chat=$cache/OmniGen2--OmniGen2/mllm,mmap=1"
+```
+
+Keep `processor/` beside `mllm/` so the chat engine can find its tokenizer.
+For a local copy outside the cache, point `omni` at the pipeline directory and
+`omni-chat` at its `mllm/` subdirectory.
+
+* Use `omni` for `oxinfer_generate_image` and `oxinfer_edit_image`.
+* Use `omni-chat` for `oxinfer_chat` or `POST /v1/chat/completions`. Include
+  `image_url` and `text` parts in the user message for visual questions.
+
+On another server, call [`oxinfer_models`](mcp.md) with
+`{"action":"oxinfer_chat"}` to find the configured chat ID. The
+`image-input` capability may appear only after the first load. If the server
+only lists the image pipeline, ask its operator to add the chat alias.
+
 What runs: the instruction, in the pipeline's chat template (a system turn "You are a helpful
 assistant that generates high-quality images based on user instructions." and the user turn), goes
 through Qwen2.5-VL-3B as text only (the input images are not shown to it), and its final hidden
