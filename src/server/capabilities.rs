@@ -131,6 +131,26 @@ impl Tasks {
         })
     }
 
+    /// A FLUX control LoRA can change the transformer's input width.
+    /// Only the loaded pipeline tells us whether a control or mask is mandatory.
+    pub fn flux(pipe: &crate::flux::Pipeline) -> Self {
+        let packed = 4 * pipe.vae.latent_channels;
+        let caps: Caps = if pipe.is_chroma() || pipe.vae.encoder.is_none() {
+            &[TextToImage]
+        } else if pipe.transformer.cfg.in_channels == 2 * packed {
+            &[Control, ImageToImage, Inpainting]
+        } else if pipe.transformer.cfg.in_channels > packed {
+            &[Inpainting]
+        } else {
+            &[TextToImage, ImageEdit, ImageToImage, Inpainting]
+        };
+        Self {
+            kind: Kind::Image,
+            caps,
+            voice_reference_text: None,
+        }
+    }
+
     pub fn speaker(voice_reference_text: Option<bool>) -> Self {
         let caps: Caps = if voice_reference_text.is_some() {
             &[TextToSpeech, AudioInput, VoiceCloning]
@@ -213,6 +233,9 @@ impl Api {
             }
             if let Some(caps) = self.models.image_capabilities(id) {
                 write_caps(row, caps);
+                if caps.contains(&Control) {
+                    row["control_type"] = json!(if self.models.is_flux(id) { "flux" } else { "controlnet" });
+                }
             }
         } else if kind == Some(Kind::Video) {
             if let Some(pipeline) = self.video_pipeline(id) {

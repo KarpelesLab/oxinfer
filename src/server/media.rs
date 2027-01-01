@@ -1,6 +1,7 @@
 //! Media in and out: image, audio and video references of requests (`data:` URLs, fetched URLs,
 //! uploads), multipart bodies, and the image and audio endpoints.
 
+mod control;
 mod voice;
 
 use super::registry::{ImageModel, Kind, Loaded};
@@ -284,6 +285,7 @@ struct ImageJob {
     stream: bool,
     images: Vec<RgbImage>,
     mask: Option<RgbImage>,
+    control: control::Controls,
     /// Pipeline-specific settings by name (MOSS-Image: `sampler`, `scheduler`,
     /// `uncond_skip_layers`, ...; see `crate::moss_image::Params::KEYS`).
     extra: Vec<(String, Value)>,
@@ -568,7 +570,16 @@ fn setting(v: &Value) -> String {
 
 /// `POST /v1/images/generations`.
 pub(super) fn image_generations(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
-    let job = ImageJob::parse(&|k| body.get(k).cloned())?;
+    let mut job = ImageJob::parse(&|k| body.get(k).cloned())?;
+    job.control = control::Controls::json(body)?;
+    if !job.control.images.is_empty() {
+        if !body["image"].is_null() || !body["images"].is_null() {
+            return Err(ApiError::bad("send starting images to /v1/images/edits").param("image"));
+        }
+        if !body["mask"].is_null() {
+            job.mask = Some(inline_image(&body["mask"], "mask")?);
+        }
+    }
     if let Some(key) = ["image", "images", "mask"].into_iter().find(|k| !body[*k].is_null())
         && api.models.check_image(&job.model)?.is_some()
     {
@@ -602,6 +613,7 @@ fn inline_image(value: &Value, key: &'static str) -> ApiResult<RgbImage> {
 
 fn json_edit(body: &Value) -> ApiResult<ImageJob> {
     let mut job = ImageJob::parse(&|k| body.get(k).cloned())?;
+    job.control = control::Controls::json(body)?;
     let (key, input) = match (body["image"].is_null(), body["images"].is_null()) {
         (false, true) => ("image", &body["image"]),
         (true, false) => ("images", &body["images"]),
@@ -636,6 +648,17 @@ pub(super) fn image_edits(api: &Arc<Api>, req: &ApiRequest) -> ApiResult<Output>
         return Err(ApiError::bad("image is required").param("image"));
     }
     job.images = decode_images(&images)?;
+    let controls = parts
+        .iter()
+        .filter(|p| matches!(p.name.as_str(), "control_image" | "control_image[]"))
+        .map(|p| p.data.as_ref())
+        .collect::<Vec<_>>();
+    let controls = if controls.is_empty() {
+        Vec::new()
+    } else {
+        decode_images(&controls).map_err(|e| e.param("control_image"))?
+    };
+    job.control = control::Controls::parse(controls, &get)?;
     let mut masks = parts.iter().filter(|p| p.name == "mask");
     if let Some(m) = masks.next() {
         if masks.next().is_some() {
@@ -782,6 +805,20 @@ impl ImageBatch {
 /// ([`stream_images`]). `event` is OpenAI's event prefix (`image_generation`, `image_edit`).
 fn run_images(api: &Arc<Api>, job: ImageJob, event: &'static str) -> ApiResult<Output> {
     let panorama = api.models.check_image(&job.model)?;
+    if !job.control.images.is_empty()
+        && let Some(caps) = api.models.image_capabilities(&job.model)
+    {
+        use crate::advisor::Cap::Control;
+        // A FLUX control LoRA can widen the transformer at load. Until then
+        // its channel count is unknown. Validate again with the actual model.
+        if caps.contains(&Control) {
+            job.check_controls(api.models.is_flux(&job.model))?;
+        } else if !api.models.is_flux(&job.model) {
+            return Err(
+                ApiError::bad("control_image needs a model configured with ControlNet or FLUX control weights").param("control_image"),
+            );
+        }
+    }
     if api.models.is_layered(&job.model) {
         job.layered_options()?;
     } else {
@@ -806,6 +843,7 @@ fn run_images(api: &Arc<Api>, job: ImageJob, event: &'static str) -> ApiResult<O
     let started = std::time::Instant::now();
     let mut lease = api.models.acquire(&job.model, Kind::Image)?;
     let Loaded::Image(m) = lease.model() else { unreachable!() };
+    job.validate_pipeline(m)?;
     let batch = ImageBatch::generate(api, m, &job, started, &mut |_, _, _| true).map_err(|e| ApiError::new(500, format!("{e:#}")))?;
     drop(lease);
     let mut body = json!({ "created": now(), "output_format": "png" });
@@ -862,6 +900,10 @@ fn stream_images(api: &Arc<Api>, job: &ImageJob, event: &'static str, sink: Sink
         }
     };
     let Loaded::Image(m) = lease.model() else { unreachable!() };
+    if let Err(e) = job.validate_pipeline(m) {
+        sse_event(sink, &json!({ "type": "error", "error": e.to_json()["error"] }));
+        return;
+    }
     let n = job.n;
     let mut on_step = |i: usize, step: usize, steps: usize| {
         if gone {
@@ -943,8 +985,13 @@ fn generate_images(
     };
     let (w, h) = (job.size.map(|s| s.0), job.size.map(|s| s.1));
     let first = job.images.first();
-    if job.mask.is_some() && !matches!(m, ImageModel::Sd(_) | ImageModel::QwenImage(_) | ImageModel::HunyuanWorld(..)) {
-        bail!("masks are supported by Stable Diffusion, Qwen-Image and HunyuanWorld models only");
+    if job.mask.is_some()
+        && !matches!(
+            m,
+            ImageModel::Sd(_) | ImageModel::Flux(_) | ImageModel::QwenImage(_) | ImageModel::HunyuanWorld(..)
+        )
+    {
+        bail!("masks require Stable Diffusion, FLUX, Qwen-Image or HunyuanWorld");
     }
     // compel's prompt syntax is Stable Diffusion's (1.x / 2.x / XL).
     let prompt_syntax = match job.extra.iter().find(|(k, _)| k == "prompt_syntax") {
@@ -1036,6 +1083,9 @@ fn generate_images(
         let mut p = pipe.params(&r);
         p.strength = job.strength;
         p.mask = job.mask.clone();
+        p.control = job.control.images.clone();
+        p.control_start = job.control.start.unwrap_or(p.control_start);
+        p.control_end = job.control.end.unwrap_or(p.control_end);
         p
     };
     if let ImageModel::QwenImage(pipe) = m
@@ -1096,12 +1146,20 @@ fn generate_images(
                     height: h.or(first.map(|i| i.height)),
                     seed,
                     negative_prompt: job.negative.clone(),
+                    strength: job.strength,
                     ..Default::default()
                 };
-                let (img, _) = match first {
-                    Some(im) => pipe.edit(im, &job.prompt, &o, &mut step)?,
-                    None => pipe.generate(&job.prompt, &o, &mut step)?,
+                // With no strength or control fields, preserve Kontext edits.
+                let control = job.control.images.first().map(|c| &c.image);
+                let init = job.strength.is_some() || job.mask.is_some() || control.is_some();
+                let inputs = crate::flux::Inputs {
+                    references: if init { &[] } else { &job.images },
+                    init: if init { first } else { None },
+                    mask: job.mask.as_ref(),
+                    control,
+                    ..Default::default()
                 };
+                let (img, _) = pipe.render(&job.prompt, &inputs, &o, &mut step)?;
                 (img.width, img.height, img.rgb)
             }
             ImageModel::HunyuanWorld(pipe, mode) => {

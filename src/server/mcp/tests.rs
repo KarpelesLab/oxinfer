@@ -503,6 +503,7 @@ fn local_image_actions_follow_the_pipeline_even_before_loading() {
     let mut options = String::from("api_key=boot");
     for (id, class, extra) in [
         ("alias", "QwenImage21Pipeline", ""),
+        ("control", "QwenImagePipeline", ",controlnet=example"),
         ("layers", "QwenImageLayeredPipeline", ""),
         ("paint", "StableDiffusionPipeline", ""),
         ("plain", "FluxPipeline", ",vae_encoder=0"),
@@ -519,8 +520,12 @@ fn local_image_actions_follow_the_pipeline_even_before_loading() {
         let models = result["result"]["structuredContent"]["models"].as_array().unwrap();
         models.iter().map(|m| m["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
     };
-    assert_eq!(ids("oxinfer_generate_image"), ["alias", "paint", "plain"]);
-    assert_eq!(ids("oxinfer_edit_image"), ["alias", "layers", "paint"]);
+    assert_eq!(ids("oxinfer_generate_image"), ["alias", "control", "paint", "plain"]);
+    assert_eq!(ids("oxinfer_edit_image"), ["alias", "control", "layers", "paint"]);
+    let args = json!({"name":"oxinfer_models","arguments":{"capability":"control"}});
+    let controls = rpc(&api, "tools/call", args, "boot");
+    assert_eq!(controls["result"]["structuredContent"]["total"], 1);
+    assert_eq!(controls["result"]["structuredContent"]["models"][0]["control_type"], "controlnet");
     let args = json!({"name":"oxinfer_models","arguments":{"capabilities":["text-to-image","image-edit"],"loaded":false}});
     let page = rpc(&api, "tools/call", args, "boot");
     let filtered = &page["result"]["structuredContent"];
@@ -698,7 +703,11 @@ fn served_and_cached_operations_follow_the_checkpoint() {
             json!(["oxinfer_chat"]),
         ),
         ("clean", json!(["audio-input", "voice-isolation"]), json!(["oxinfer_isolate_audio"])),
-        ("narrate", json!(["text-to-speech","audio-input","voice-cloning"]), json!(["oxinfer_speech"])),
+        (
+            "narrate",
+            json!(["text-to-speech", "audio-input", "voice-cloning"]),
+            json!(["oxinfer_speech"]),
+        ),
         (
             "vector-text",
             json!(["embeddings", "rerank"]),
@@ -819,7 +828,10 @@ fn uncached_alias_operations_need_no_load_or_download() {
     assert_eq!(row("chat")["actions"][0], "oxinfer_chat");
     assert_eq!(row("multi")["actions"], json!(["oxinfer_transcribe", "oxinfer_translate"]));
     assert_eq!(row("fast")["actions"], json!(["oxinfer_transcribe"]));
-    assert_eq!(row("voice")["capabilities"], json!(["text-to-speech","audio-input","voice-cloning"]));
+    assert_eq!(
+        row("voice")["capabilities"],
+        json!(["text-to-speech", "audio-input", "voice-cloning"])
+    );
     assert!(models.iter().all(|m| m["cached"] == false && m["loaded"] == false));
 }
 

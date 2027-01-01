@@ -229,6 +229,7 @@ fn inventory(served: &Value, cluster: &Value, admin: bool) -> BTreeMap<String, V
         let mut row = json!({"id":id,"kind":m["kind"],"listed":true,"usable":true,"loaded":m["loaded"]==true});
         for field in [
             "world_mode",
+            "control_type",
             "systemone",
             "audio_out",
             "voice_reference_text",
@@ -302,7 +303,7 @@ fn actions(kind: Option<&str>, caps: &[advisor::Cap], world: Option<&str>, fermi
         Some("rerank") => json!(["oxinfer_rerank"]),
         Some("image") => {
             let mut names = Vec::new();
-            if world == Some("text") || (world.is_none() && can(TextToImage)) {
+            if world == Some("text") || (world.is_none() && (can(TextToImage) || can(Control))) {
                 names.push("oxinfer_generate_image");
             }
             if matches!(world, Some("image" | "scene" | "sky"))

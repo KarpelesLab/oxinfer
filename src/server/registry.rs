@@ -115,6 +115,9 @@ impl ImageKind {
             Janus | Moss | H3Image => &[TextToImage],
             KandinskySr => &[Upscaling],
             QwenImage(crate::qwen_image::Kind::Layered) => &[LayerDecomposition],
+            QwenImage(crate::qwen_image::Kind::TextToImage) if spec.and_then(|s| s.option("controlnet")).is_some_and(|s| !s.is_empty()) => {
+                &[TextToImage, ImageToImage, Inpainting, Control]
+            }
             QwenImage(crate::qwen_image::Kind::TextToImage) | Sd(Some(EditKind::Img2Img | EditKind::InpaintBlend)) => {
                 &[TextToImage, ImageToImage, Inpainting]
             }
@@ -1195,7 +1198,15 @@ impl Registry {
         let Some((Kind::Image, Some(kind))) = *lock(&e.detected) else {
             return None;
         };
+        if let Some(tasks) = e.tasks().filter(|t| t.kind == Kind::Image) {
+            return Some(tasks.caps);
+        }
         kind.capabilities(Some(&e.spec))
+    }
+
+    pub(super) fn is_flux(&self, id: &str) -> bool {
+        self.lookup(id)
+            .is_some_and(|e| matches!(*lock(&e.detected), Some((Kind::Image, Some(ImageKind::Flux)))))
     }
 
     pub(super) fn is_layered(&self, id: &str) -> bool {
@@ -2017,6 +2028,10 @@ impl Registry {
             *lock(&e.no_images) = engine.image_input_error();
             *lock(&e.caps) = Some(engine.capabilities());
             *lock(&e.tasks) = Tasks::detect(Some(kind), src, Some(&engine.info().path), &spec_mmproj(&e.spec));
+        } else if let Loaded::Image(model) = &loaded
+            && let ImageModel::Flux(pipe) = &**model
+        {
+            *lock(&e.tasks) = Some(Tasks::flux(pipe));
         } else if let Loaded::Transcription(t) = &loaded {
             *lock(&e.tasks) = Some(Tasks::transcriber(src, t));
         } else if let Loaded::Speech(sp) = &loaded {
