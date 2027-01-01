@@ -3124,6 +3124,9 @@ mod tests {
         for name in ["a.q8", "a.q8s", "b.q4", "b.q4s", "tab.q4"] {
             assert_eq!(back.raw(name).unwrap().as_ptr() as usize % 64, 0, "{name} alignment");
         }
+        // Windows cannot remove a shard while its file mapping is live.
+        drop(back);
+        drop(files);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
