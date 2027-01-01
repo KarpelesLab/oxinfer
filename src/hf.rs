@@ -168,7 +168,10 @@ pub fn resolve_for(spec: &str, cache_dir: Option<&Path>, mmproj: &crate::pixtral
         return resolve_gguf_for(repo, quant, cache_dir, mmproj, draft);
     }
     // One file of a repository (`org/name/path/file.safetensors`: a single-file checkpoint).
-    if crate::model_cache::file_spec(spec).is_some() {
+    if let Some((repo, file)) = crate::model_cache::file_spec(spec) {
+        if let Some(q) = crate::ajax::gguf_quant(&file) {
+            return resolve_gguf_for(&repo, q, cache_dir, mmproj, draft);
+        }
         return resolve_file(spec, cache_dir);
     }
     let parts: Vec<&str> = spec.split('/').collect();
@@ -298,7 +301,11 @@ fn gguf_models(list: &Listing) -> Vec<&String> {
     let mut v: Vec<&String> = list
         .keys()
         .filter(|k| {
-            k.ends_with(".gguf") && !crate::minicpmo::auxiliary(k) && !crate::gguf::is_mmproj_name(k) && !crate::gguf::is_ngram_name(k)
+            k.ends_with(".gguf")
+                && !k.eq_ignore_ascii_case(crate::ajax::GGUF_ADAPTER)
+                && !crate::minicpmo::auxiliary(k)
+                && !crate::gguf::is_mmproj_name(k)
+                && !crate::gguf::is_ngram_name(k)
         })
         .collect();
     v.sort();
@@ -755,6 +762,13 @@ fn gguf_parts(repo: &str, quant: &str, list: &Listing, dir: Option<&Path>) -> Re
 }
 
 fn gguf_shards(name: &str, list: &Listing, dir: Option<&Path>) -> Result<Vec<String>> {
+    if crate::ajax::gguf_quant(name).is_some() {
+        let adapter = crate::ajax::GGUF_ADAPTER;
+        if list.get(adapter).is_none_or(|info| info.0 == Some(0)) || list.get(name).is_some_and(|info| info.0 == Some(0)) {
+            bail!("{name}: Ajax-9B needs {adapter} beside the base GGUF");
+        }
+        return Ok(vec![name.into(), adapter.into()]);
+    }
     let mut parts: Vec<String> = match crate::gguf::split_name(name) {
         Some((_, _, 0, _)) => bail!("{name}: split GGUF with no parts"),
         Some((pre, _, count, digits)) if count > list.len() => {
@@ -1081,6 +1095,11 @@ fn with_planned<T>(spec: &str, cache_dir: Option<&Path>, choose: Option<fn(Vec<G
     let dir = repo_dir(repo, cache_dir);
     with_listing(repo, &dir, &|list| {
         let names = match &file {
+            Some((_, path)) if let Some(q) = crate::ajax::gguf_quant(path) => {
+                spec_files(repo, Some(q), &dir, list, crate::dspark::Fetch::Default, &mut |name| {
+                    peek_meta(repo, &dir, list, name)
+                })?
+            }
             Some((_, path)) if list.contains_key(path) => vec![path.clone()],
             Some((_, path)) => bail!("{repo}: no file {path}"),
             None => match spec_files(repo, quant, &dir, list, crate::dspark::Fetch::Default, &mut |name| {
@@ -2096,6 +2115,18 @@ fn repo_files(repo: &str, list: &Listing, meta: &mut Meta, dir: Option<&Path>) -
     if crate::neutrino::is_repo(repo) {
         bail!("{}", crate::neutrino::STATUS);
     }
+    if let Some(weights) = crate::ajax::tensors(repo) {
+        for &name in ["config.json", "tokenizer.json"].iter().chain(weights) {
+            list.get(name)
+                .with_context(|| format!("{repo}: missing required Ajax-9B file {name}"))?;
+        }
+        return Ok(SMALL_FILES
+            .iter()
+            .filter(|k| list.contains_key(**k))
+            .chain(weights)
+            .map(|s| s.to_string())
+            .collect());
+    }
     // The panorama auxiliaries have no transformers tokenizer.json. CLIPSeg
     // needs both original BPE files and MoGe reads a single PyTorch archive.
     let required: &[&str] = if repo.eq_ignore_ascii_case(crate::hunyuan_world::segment::REPO) {
@@ -2857,6 +2888,53 @@ mod tests {
         let mut pace = LogPace::default();
         let n = (1..=1000).filter(|&i| pace.due(i * 1000, None, i as f64 * 0.1)).count();
         assert_eq!(n, 3);
+    }
+
+    #[test]
+    fn ajax_plans_include_the_adapter_and_skip_tool_routers() -> Result<()> {
+        let root = crate::testdir::TestDir::new("ajax-plans");
+        let dir = root.path();
+        let repo = "pewdsiepie/Ajax-9B-GGUF";
+        let mut list = listing_of(&[
+            "ajax-base-Q4_K_M.gguf",
+            "ajax-base-Q8_0.gguf",
+            "ajax-adapter-f32.gguf",
+            "mmproj-ajax-f16.gguf",
+        ]);
+        let rows = list_ggufs(repo, dir, &list);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|g| g.parts == 2 && g.bytes == Some(2)));
+        let mut no_read = |n: &str| bail!("unexpected file read {n}");
+        for q in ["Q4_K_M", "Q8_0"] {
+            let names = spec_files(repo, Some(q), dir, &list, crate::dspark::Fetch::None, &mut no_read)?;
+            assert_eq!(
+                names,
+                [
+                    format!("ajax-base-{q}.gguf"),
+                    "ajax-adapter-f32.gguf".into(),
+                    "mmproj-ajax-f16.gguf".into()
+                ]
+            );
+        }
+        assert!(gguf_parts(repo, "F32", &list, None).is_err());
+        list.remove("ajax-adapter-f32.gguf");
+        assert!(gguf_parts(repo, "Q4_K_M", &list, None).is_err());
+        for r in [crate::ajax::BASE, crate::ajax::MLX4, crate::ajax::MLX8, crate::ajax::GPTQ] {
+            let mut names = vec![
+                "config.json",
+                "tokenizer.json",
+                "serve_ajax.py",
+                "router/ajax-router/adapter_model.safetensors",
+            ];
+            names.extend(crate::ajax::tensors(r).unwrap());
+            let mut list = listing_of(&names);
+            let files = repo_files(r, &list, &mut no_read, None)?;
+            assert!(files.iter().any(|n| n.starts_with("ajax-adapter/") && n.ends_with(".safetensors")));
+            assert!(!files.iter().any(|n| n.starts_with("router/") || n.ends_with(".py")));
+            list.remove("ajax-adapter/adapter_config.json");
+            assert!(repo_files(r, &list, &mut no_read, None).is_err());
+        }
+        Ok(())
     }
 
     fn listing_of(names: &[&str]) -> Listing {

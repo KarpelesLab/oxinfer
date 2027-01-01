@@ -2943,7 +2943,15 @@ impl Engine {
         let side_dir = opts
             .mtp_from
             .as_deref()
-            .map(|s| resolve_model_for(s, opts.cache_dir.as_deref(), &no_mmproj, no_draft))
+            .map(|s| {
+                // The CLI resolves the bundled MTP sidecar to a local file before
+                // handing it to the engine. ModelFiles can open that directly.
+                let path = Path::new(s);
+                if path.extension().is_some_and(|e| e == "safetensors") && path.is_file() {
+                    return Ok(path.to_owned());
+                }
+                resolve_model_for(s, opts.cache_dir.as_deref(), &no_mmproj, no_draft)
+            })
             .transpose()?;
         // MTP asked of a GGUF file without an MTP layer: the release's `mtp-*.gguf` sidecar.
         let side_dir = match side_dir {
@@ -3101,7 +3109,7 @@ impl Engine {
                 "LoRA adapters (lora) are supported for Qwen, Llama, Gemma, Muse Glimmer, Inkling-2 and DeepSeek V4 / V4.1 models, not {model_type}"
             );
         }
-        let lora_specs = opts
+        let mut lora_specs = opts
             .loras
             .iter()
             .map(|l| {
@@ -3111,6 +3119,10 @@ impl Engine {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        crate::ajax::include_adapter(&dir, &mut lora_specs)?;
+        if opts.split.is_some() && !lora_specs.is_empty() {
+            bail!("Ajax-9B requires its LoRA adapter and cannot run with split inference");
+        }
         let mut loras = Vec::new();
         // A loop adapter: given, or implied by the model reference (`crate::qwen4_loop::base_of`).
         let loop_path = match opts.loop_adapter.clone().or_else(|| crate::qwen4_loop::adapter_of(model)) {
@@ -7296,6 +7308,9 @@ pub fn resolve_model_for(
 /// repository's, fetched. None for other checkpoints and when there is none (the load then
 /// says the checkpoint has no MTP weights).
 pub fn mtp_sidecar(spec: &str, path: &Path, cache_dir: Option<&Path>) -> Result<Option<PathBuf>> {
+    if crate::ajax::tensor_bundle(path) && path.join("mtp.safetensors").is_file() {
+        return Ok(Some(path.join("mtp.safetensors")));
+    }
     if !crate::gguf::is_gguf(path) || !crate::gguf::header(path)?.lacks_qwen_mtp() {
         return Ok(None);
     }

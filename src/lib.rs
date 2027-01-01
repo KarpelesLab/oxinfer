@@ -14,6 +14,8 @@
 pub use oxideav_core;
 
 pub mod advisor;
+#[doc(hidden)]
+pub mod ajax;
 /// `sincos` / `sincosf` for the fullrust target (the static release binary), whose
 /// compiler-builtins has `sin` and `cos` but not these: LLVM merges a `sin` and a `cos` of one
 /// value into them. `black_box` keeps the two calls here from being merged back into themselves.

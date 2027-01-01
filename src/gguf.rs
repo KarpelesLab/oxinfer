@@ -2402,7 +2402,12 @@ pub fn model_in_dir(dir: &Path) -> Option<std::path::PathBuf> {
         .map(|e| e.path())
         .filter(|p| {
             let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            n.ends_with(".gguf") && !is_mmproj_name(n) && !is_ngram_name(n) && !is_dspark_name(n) && split_name(n).is_none_or(|s| s.1 == 1)
+            n.ends_with(".gguf")
+                && !n.eq_ignore_ascii_case(crate::ajax::GGUF_ADAPTER)
+                && !is_mmproj_name(n)
+                && !is_ngram_name(n)
+                && !is_dspark_name(n)
+                && split_name(n).is_none_or(|s| s.1 == 1)
         })
         .partition(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(is_mtp_name));
     ggufs.sort();

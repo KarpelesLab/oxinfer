@@ -2533,6 +2533,7 @@ fn cli() -> Result<()> {
     for l in &mut args.loras {
         l.path = oxinfer::lora::resolve(&l.path.to_string_lossy(), args.cache_dir.as_deref())?;
     }
+    oxinfer::ajax::include_adapter(&args.model, &mut args.loras)?;
     if args.download_only {
         if world {
             return hunyuan_world_cli::download(&args);

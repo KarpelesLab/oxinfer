@@ -590,6 +590,20 @@ pub const CATALOG: &[Model] = &[
         .speed(5.11, 40)
         .note("a Granite 4.2 8B fine-tune that reasons at length (--think)"),
     Model::new("Qwen/Qwen3.5-9B", Kind::Chat, 9.0, 19.3, QWEN_VL).speed(15.87, 32),
+    Model::new(crate::ajax::BASE, Kind::Chat, 9.0, 19.67, QWEN_VL)
+        .family("Qwen3.5-9B")
+        .speed(16.22,32)
+        .note("Ajax-9B by PewDiePie. Automatically loads the bundled rank-32 agent adapter. Trained for Odysseus tools. No external tool router."),
+    Model::new("pewdsiepie/Ajax-9B-GGUF:Q4_K_M", Kind::Chat, 9.0, 7.04, QWEN_VL)
+        .family("Qwen3.5-9B")
+        .fixed(Format::GgufQ4K, "GGUF Q4_K_M")
+        .speed(5.39,32)
+        .note("Ajax-9B by PewDiePie. Includes the required F32 adapter and optional vision projector. Trained for Odysseus tools."),
+    Model::new("pewdsiepie/Ajax-9B-GGUF:Q8_0", Kind::Chat, 9.0, 11.05, QWEN_VL)
+        .family("Qwen3.5-9B")
+        .fixed(Format::GgufQ8, "GGUF Q8_0")
+        .speed(8.78,32)
+        .note("Ajax-9B by PewDiePie. Includes the required F32 adapter and optional vision projector. Trained for Odysseus tools."),
     Model::new("HauhauCS/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive:Q4_K_M", Kind::Chat, 9.0, 6.55, QWEN_VL)
         .family("Qwen3.5-9B")
         .fixed(Format::GgufQ4K, "GGUF Q4_K_M")
@@ -2433,6 +2447,8 @@ impl Row {
             false
         } else if m.repo == crate::longcat_avatar::AVATAR_REPO {
             crate::longcat_avatar::cached(m.repo, None, true, Some(&hw.cache_dir)).is_some()
+        } else if let Some(ready) = crate::ajax::ready(m.repo, &dir) {
+            ready
         } else if let Some(pipeline) = crate::model_cache::qwen21_pipeline(m.repo) {
             pipeline.ready(&dir)
         } else if let Some((repo, quant)) = m.repo.split_once(':') {
@@ -2617,6 +2633,7 @@ pub fn family_id(m: &Model) -> String {
 pub fn derivative(m: &Model) -> Option<&'static str> {
     let lower = m.repo.to_ascii_lowercase();
     [
+        ("pewdsiepie/ajax-9b", "Ajax by PewDiePie"),
         ("-uncensored-hauhaucs-aggressive", "HauhauCS Aggressive (Uncensored)"),
         ("-chips-abliterated-v2", "CHiPS Abliterated V2"),
         ("-enpitsu-ja-uncensored", "Enpitsu JA (日本語, Uncensored)"),
@@ -3161,6 +3178,7 @@ fn path_of(m: &Model) -> EnginePath {
         Kind::Chat
             if has(&[
                 "qwen3.5",
+                "pewdsiepie/ajax-9b",
                 "qwen3.6",
                 "qwen3.8",
                 "qwen3-",
@@ -3254,6 +3272,7 @@ pub fn family_decodes(kind: GpuKind, arch: Option<&str>, source: &str) -> Option
         let s = source.to_ascii_lowercase();
         // Some mixtures use the dense model_type too (Gemma 4 26B-A4B).
         if s.contains("moe")
+            || s.contains("pewdsiepie/ajax-9b") // Vulkan currently lacks runtime LoRA ops
             || s.contains("lookatmyquant")
             || s.contains("flash-next")
             || s.split(['-', '_'])
@@ -3342,6 +3361,7 @@ pub fn family_decodes(kind: GpuKind, arch: Option<&str>, source: &str) -> Option
     }
     if has(&[
         "qwen3",
+        "pewdsiepie/ajax-9b",
         "qwen4",
         "flash-next",
         "llama-3",
@@ -4144,6 +4164,22 @@ mod tests {
         assert_eq!(unbound["derivative"], "Unbound");
         assert_eq!(unbound["family_pick"], false);
         assert_eq!(unbound["variants"].as_array().unwrap().len(), 3);
+        let qwen9 = get("Qwen/Qwen3.5-9B");
+        for (repo, variants) in [
+            (crate::ajax::BASE, 3),
+            ("pewdsiepie/Ajax-9B-GGUF:Q4_K_M", 1),
+            ("pewdsiepie/Ajax-9B-GGUF:Q8_0", 1),
+        ] {
+            let ajax = get(repo);
+            assert_eq!(ajax["family"], qwen9["family"]);
+            assert_eq!(ajax["family_pick"], false);
+            assert_eq!(ajax["derivative"], "Ajax by PewDiePie");
+            assert_eq!(ajax["capabilities"], qwen9["capabilities"]);
+            assert_eq!(ajax["variants"].as_array().unwrap().len(), variants);
+            for gpu in [GpuKind::Cuda, GpuKind::Metal] {
+                assert_eq!(family_decodes(gpu, None, repo), Some(true));
+            }
+        }
         for size in [2, 9] {
             let base = get(&format!("Qwen/Qwen3.5-{size}B"));
             assert_eq!(base["family_pick"], true);

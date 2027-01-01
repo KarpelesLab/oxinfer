@@ -2742,6 +2742,9 @@ fn local_path(source: &str, cache_dir: Option<&Path>) -> Option<PathBuf> {
     }
     // One file of a repository (`org/name/path/file`): where a fetch of it puts it.
     if let Some((repo, file)) = crate::model_cache::file_spec(source) {
+        if let Some(q) = crate::ajax::gguf_quant(&file) {
+            return crate::model_cache::cached_quant(&repo, q, cache_dir);
+        }
         let f = cache_dir
             .map(Path::to_path_buf)
             .or_else(cache_root)?
@@ -2761,6 +2764,7 @@ fn local_path(source: &str, cache_dir: Option<&Path>) -> Option<PathBuf> {
         // The file a load opens, as the fetch names it: one file, or the first part of a model
         // in several, at the top of the repository's folder or in a folder of it.
         Some(q) => crate::model_cache::cached_quant(repo, q, cache_dir),
+        None if let Some(ready) = crate::ajax::ready(repo, &dir) => ready.then_some(dir),
         None if crate::model_cache::mixed_repo(repo) => crate::model_cache::has_base(&dir).then_some(dir),
         None if let Some(pipeline) = crate::model_cache::qwen21_pipeline(repo) => pipeline.ready(&dir).then_some(dir),
         None => ["config.json", "model_index.json", "modules.json", "meta.yaml", "params.json"]

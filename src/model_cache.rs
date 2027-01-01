@@ -134,6 +134,9 @@ impl Entry {
 
     fn weight_bytes(&self, name: &str) -> Option<u64> {
         let first = self.gguf_bytes.get(name).copied().filter(|&n| n > 0)?;
+        if crate::ajax::gguf_quant(name).is_some() {
+            return Some(first.saturating_add(*self.gguf_bytes.get(crate::ajax::GGUF_ADAPTER).filter(|&&n| n > 0)?));
+        }
         let Some((pre, _, count, digits)) = crate::gguf::split_name(name) else {
             return Some(first);
         };
@@ -387,6 +390,10 @@ pub fn entry_at(path: &Path) -> Result<Entry> {
         .gguf_bytes
         .keys()
         .filter(|g| !matches!(crate::gguf::split_name(g), Some((_, i, _, _)) if i != 1))
+        .filter(|g| {
+            !g.eq_ignore_ascii_case(crate::ajax::GGUF_ADAPTER)
+                && (crate::ajax::gguf_quant(g).is_none() || acc.gguf_bytes.get(crate::ajax::GGUF_ADAPTER).is_some_and(|&n| n > 0))
+        })
         .cloned()
         .collect();
     let last_used = std::fs::read_to_string(path.join(LAST_USED_FILE))
@@ -412,6 +419,8 @@ pub fn entry_at(path: &Path) -> Result<Entry> {
             crate::gigaam::config::cdn_ready(path, n)
         } else if repo.as_deref().is_some_and(crate::magi2::is_repo) || crate::magi2::is_preview_dir(path) {
             cfg!(feature = "media") && crate::magi2::preview_ready(path)
+        } else if let Some(ready) = repo.as_deref().and_then(|r| crate::ajax::ready(r, path)) {
+            ready
         } else if let Some(pipeline) = repo.as_deref().and_then(qwen21_pipeline) {
             pipeline.ready(path)
         } else {
