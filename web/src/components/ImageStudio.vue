@@ -7,8 +7,11 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { Oxinfer, WebGpuHost, hasJspi } from '../lib/oxinfer.js';
 import { cachedBytes, loadDiffusersFromFolder, loadDiffusersFromUrl, loadLoras, sourceBase } from '../lib/loader.js';
-import { HttpImage, WasmImage, imageFeatures, validImageSeed } from '../lib/image.js';
+import { HttpImage, WasmImage, imageFeatures, imageSize, validImageSeed } from '../lib/image.js';
 import { store, modelsOf } from '../lib/native.js';
+import ImageOptions from './ImageOptions.vue';
+import FileSource from './FileSource.vue';
+import MediaInput from './MediaInput.vue';
 import ModelPicker from './ModelPicker.vue';
 
 const props = defineProps({
@@ -73,6 +76,14 @@ const caption = ref('');
 // Editing: the input image and mask ({ width, height, rgb, url }), what the model does with them.
 const inputImg = ref(null);
 const maskImg = ref(null);
+const references = ref([]);
+const control = ref(null);
+const controlScale = ref('');
+const controlMask = ref(null);
+const options = ref({});
+const count = ref(1);
+const customWidth = ref(1024);
+const customHeight = ref(768);
 const editKind = ref('img2img'); // img2img | inpaint | instruct
 const strength = ref(0.8);
 const imageGuidance = ref(1.5);
@@ -98,6 +109,8 @@ const nativeLine = computed(() => {
 const nativeModel = computed({ get: () => store.chosen.image || '', set: (v) => (store.chosen.image = v) });
 const current = computed(() => props.native && modelsOf('image').find((m) => m.id === nativeModel.value));
 const features = computed(() => imageFeatures(current.value));
+const type = computed(() => current.value?.control_type);
+const extraSources = computed(() => !world.value && current.value?.capabilities?.includes('image-edit') && current.value?.capabilities?.includes('text-to-image'));
 const world = computed(() => current.value?.world_mode);
 const layered = computed(() => features.value.layered);
 const promptText = computed({
@@ -133,6 +146,12 @@ if (props.native) {
     nativeModel,
     (m) => {
       session.value?.stop();
+      count.value = 1;
+      control.value = controlMask.value = null;
+      controlScale.value = '';
+      options.value = {};
+      references.value = [];
+      size.value = current.value?.capabilities?.includes('text') || type.value ? 0 : 512;
       error.value = '';
       session.value = m ? new HttpImage(store.api, m) : null;
       modelName.value = m;
@@ -226,6 +245,7 @@ function friendly(e) {
 // Keep a panorama and its mask on the original pixel grid. Other pipelines resize
 // the input. Only the in-browser engine needs a separate copy of the RGB bytes.
 async function decodeImage(file) {
+  if (file.file_id) return { ...file, url: file.download_url, ...await imageSize(file.download_url) };
   const bmp = await createImageBitmap(file);
   const retainSize = world.value || layered.value || features.value.upscale;
   if (retainSize && Math.max(bmp.width, bmp.height) > 4096) {
@@ -241,7 +261,11 @@ async function decodeImage(file) {
   const ctx = c.getContext('2d');
   ctx.drawImage(bmp, 0, 0, w, h);
   bmp.close();
-  if (props.native) return { width: w, height: h, url: c.toDataURL('image/png') };
+  if (props.native) {
+    const url = c.toDataURL('image/png');
+    // Preserve original PNG bytes (including transparent pixels) if no resize was necessary.
+    return { width: w, height: h, url, original: k === 1 && file.type === 'image/png' ? file : null };
+  }
   const rgba = ctx.getImageData(0, 0, w, h).data;
   const rgb = new Uint8Array(w * h * 3);
   for (let i = 0, j = 0; j < rgb.length; i += 4, j += 3) {
@@ -256,6 +280,10 @@ async function pick(e, isMask) {
   const f = e.target.files?.[0];
   if (!f) return;
   e.target.value = '';
+  return selectImage(f, isMask);
+}
+
+async function selectImage(f, isMask) {
   try {
     const target = isMask ? maskImg : inputImg;
     const active = session.value;
@@ -270,6 +298,7 @@ async function pick(e, isMask) {
 }
 
 function clearInput() {
+  references.value = [];
   inputImg.value = null;
   maskImg.value = null;
 }
@@ -277,7 +306,8 @@ function clearInput() {
 // Keep the server's original PNG bytes for another edit or a download,
 // including transparent pixels that a canvas round trip could change.
 function useInput(url) {
-  inputImg.value = { url, width: result.value.width, height: result.value.height };
+  const file = store.api.files.items.find((f) => f.download_url === url);
+  inputImg.value = { ...file, url, width: result.value.width, height: result.value.height };
   maskImg.value = null;
   error.value = '';
 }
@@ -292,7 +322,7 @@ const needsImage = computed(() => features.value.requiresImage || !!maskImg.valu
 const usesStrength = computed(() => editKind.value !== 'instruct' && features.value.strength);
 const usesMask = computed(() => editKind.value !== 'instruct' && features.value.mask);
 const ready = computed(() => session.value && phase.value === 'ready' && (!needsPrompt.value || promptText.value.trim())
-  && validLayers.value && validSeed.value && (!needsImage.value || inputImg.value) && (!inpaint.value || maskImg.value));
+  && (!type.value || control.value) && validLayers.value && validSeed.value && (!needsImage.value || inputImg.value) && (!inpaint.value || maskImg.value));
 // Image-to-image runs the last steps * strength steps of the schedule: at least one.
 const runSteps = computed(() =>
   props.native || !(editing.value && usesStrength.value && strength.value < 1) ? steps.value : Math.max(steps.value, Math.ceil(1 / strength.value - 1e-4)),
@@ -327,7 +357,8 @@ async function generate() {
   try {
     // Masked edits inherit their input size. A perspective photo needs an explicit
     // panorama size even though the request uses the image edits endpoint.
-    const height = world.value && !masked.value ? worldHeight.value : editing.value ? 0 : size.value;
+    const custom = props.native && !world.value && size.value === -1;
+    const height = world.value && !masked.value ? worldHeight.value : editing.value ? 0 : custom ? customHeight.value : size.value;
     const img = await active.generate(
       {
         prompt: description,
@@ -338,7 +369,13 @@ async function generate() {
         steps: props.native && steps.value === '' ? null : runSteps.value,
         guidance: props.native && guidance.value === '' ? null : guidance.value,
         seed: features.value.upscale ? null : requestedSeed,
-        width: world.value ? 2 * height : height,
+        n: layered.value || features.value.upscale ? 1 : count.value,
+        options: options.value,
+        control: type.value ? control.value : null,
+        controlScale: type.value === 'controlnet' ? controlScale.value : null,
+        controlMask: type.value === 'controlnet' ? controlMask.value : null,
+        references: extraSources.value ? references.value : [],
+        width: world.value ? 2 * height : custom ? customWidth.value : height,
         height,
         trueCfg: world.value ? trueCfg.value : null,
         ancestral: ancestral.value,
@@ -483,12 +520,20 @@ onMounted(async () => {
       </section>
 
       <p v-if="native && error" class="error" role="alert">{{ error }}</p>
+      <section v-if="type" aria-labelledby="control-h">
+        <h2 id="control-h">{{ type === 'controlnet' ? 'ControlNet' : 'Flux control' }}</h2>
+        <MediaInput label="Control image" accept="image" v-model="control" />
+        <template v-if="type === 'controlnet'">
+          <label class="inline">Control scale <input type="number" step="0.1" min="0" class="num" v-model="controlScale" placeholder="default" /></label>
+          <MediaInput label="Control mask (optional)" accept="image" v-model="controlMask" />
+        </template>
+      </section>
       <section v-if="world === 'text'" aria-labelledby="img-world-h">
         <h2 id="img-world-h">360° panorama</h2>
         <p class="hint">Describe the whole scene, including what should be behind you.</p>
       </section>
-      <p v-else-if="native && !features.edit" class="hint">This model creates images from text only. Choose a model with image editing to start from a picture.</p>
-      <section v-else-if="phase === 'ready' || phase === 'generating'" aria-labelledby="img-edit-h">
+      <p v-else-if="native && !features.edit && !type" class="hint">This model creates images from text only. Choose a model with image editing to start from a picture.</p>
+      <section v-else-if="features.edit && (phase === 'ready' || phase === 'generating')" aria-labelledby="img-edit-h">
         <h2 id="img-edit-h">{{ world ? '360° panorama' : layered ? 'Separate layers' : features.upscale ? 'Upscale an image' : needsImage ? 'Image to edit' : 'Start from an image' }}</h2>
         <p v-if="world === 'image'" class="hint">Choose a perspective photo to extend into a panorama, or a 2:1 panorama and a matching mask. White areas are repainted.</p>
         <p v-else-if="world" class="hint">Choose a 2:1 panorama and a matching mask. Paint the parts of the {{ world }} to complete in white.</p>
@@ -500,11 +545,14 @@ onMounted(async () => {
         <label class="block">Image
           <input class="field" type="file" accept="image/*" :disabled="busy" @change="pick($event, false)" />
         </label>
+        <FileSource v-if="native && !busy" accept="image" label="Reuse input image" @pick="selectImage($event, false)" />
+        <MediaInput v-if="extraSources && inputImg" label="Additional images (multi-image models)" accept="image" multiple v-model="references" />
         <img v-if="inputImg" class="thumb" :src="inputImg.url" :alt="`Input image, ${inputImg.width}×${inputImg.height}`" />
         <template v-if="usesMask">
           <label class="block">Mask ({{ inpaint ? 'required' : 'optional' }})
             <input class="field" type="file" accept="image/*" :disabled="busy" @change="pick($event, true)" />
           </label>
+          <FileSource v-if="native && !busy" accept="image" label="Reuse mask" @pick="selectImage($event, true)" />
           <img v-if="maskImg" class="thumb" :src="maskImg.url" alt="Mask" />
         </template>
         <template v-if="usesStrength && !world">
@@ -523,6 +571,7 @@ onMounted(async () => {
         <label class="inline">Scale
           <select v-model="scale"><option v-for="n in [1, 2, 4]" :key="n" :value="n">{{ n }}×</option></select>
         </label>
+        <ImageOptions :key="nativeModel" v-model="options" upscale />
       </section>
       <section v-else-if="phase === 'ready' || phase === 'generating'" aria-labelledby="img-set-h">
         <h2 id="img-set-h">Settings</h2>
@@ -533,6 +582,7 @@ onMounted(async () => {
             <select v-model="resolution"><option :value="640">640</option><option :value="1024">1024</option></select>
           </label>
         </template>
+        <label v-if="native && !layered" class="inline">Image count <input v-model="count" class="num" type="number" min="1" max="10" /></label>
         <label class="inline">Steps <input v-model.number="steps" class="num" type="number" min="1" :max="layered ? 200 : 100" :placeholder="native ? 'default' : ''" /></label>
         <label class="inline">Guidance <input v-model.number="guidance" class="num" type="number" min="0" :max="world ? 50 : 20" step="0.5" :placeholder="native ? 'default' : ''" /></label>
         <label v-if="world" class="inline">True CFG scale <input v-model.number="trueCfg" class="num" type="number" min="0" step="0.5" placeholder="default" /></label>
@@ -551,12 +601,18 @@ onMounted(async () => {
         <p v-else-if="masked && inputImg" class="hint">Output size matches the {{ inputImg.width }} × {{ inputImg.height }} input.</p>
         <label v-else-if="!world && !editing && !needsImage" class="inline">Size
           <select v-model.number="size">
+            <option v-if="native" :value="0">Model default</option>
+            <option v-if="native" :value="-1">Custom</option>
             <option :value="256">256 × 256</option>
             <option :value="384">384 × 384</option>
             <option :value="512">512 × 512</option>
             <option :value="768">768 × 768</option>
           </select>
         </label>
+        <template v-if="native && !world && !editing && !needsImage && size === -1">
+          <label class="inline">Width <input v-model="customWidth" type="number" min="64" max="4096" class="num" /></label>
+          <label class="inline">Height <input v-model="customHeight" type="number" min="64" max="4096" class="num" /></label>
+        </template>
         <label class="inline">Seed
           <input v-if="native" v-model.trim="seed" class="field seed" type="text" inputmode="numeric" :disabled="randomSeed" />
           <input v-else v-model.number="seed" class="num" type="number" min="0" :disabled="randomSeed" />
@@ -567,6 +623,7 @@ onMounted(async () => {
           <input v-model="negative" class="field" type="text" placeholder="blurry, text" aria-label="Negative prompt" />
         </label>
         <p class="hint">Leaving things out needs {{ world ? 'a true CFG scale' : 'guidance' }} above 1.</p>
+        <ImageOptions v-if="native && !world && !layered" :key="nativeModel" v-model="options" />
       </section>
     </aside>
 
@@ -602,6 +659,9 @@ onMounted(async () => {
         <p v-if="phase === 'generating'" class="working" role="status">
           {{ native ? nativeLine : step.i < step.n ? `Denoising, step ${step.i + 1} of ${step.n}…` : 'Decoding the image…' }}
         </p>
+        <div v-if="result?.batch" class="row-actions wrap">
+          <button v-for="(item, i) in result.batch" :key="i" type="button" class="quiet" :aria-pressed="item.url === result.url" @click="Object.assign(result, item)">Image {{ i + 1 }}</button>
+        </div>
         <div v-if="result && phase !== 'generating'" class="meta">
           <span>{{ result.width }} × {{ result.height }}</span>
           <span v-if="result.node || result.nodeId" :title="result.nodeId">On {{ result.node || result.nodeId }}</span>

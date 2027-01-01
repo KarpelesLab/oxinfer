@@ -36,6 +36,7 @@ const watching = new Map(); // id -> AbortController
 const job = computed(() => jobs.value.find((j) => j.id === selected.value));
 
 const pipeline = computed(() => modelsOf('video').find((m) => m.id === model.value)?.video_pipeline || 'h3');
+const magi = computed(() => pipeline.value === 'magi2-preview');
 const joi = computed(() => pipeline.value === 'joi');
 const longcat = computed(() => pipeline.value === 'longcat-avatar');
 const avatar = computed(() => longcat.value || joi.value);
@@ -53,6 +54,8 @@ const ready = computed(() => {
 watch([model, pipeline], () => {
   first.value = last.value = audio.value = null;
   refs.value = [];
+  seconds.value = magi.value ? '10' : '5';
+  size.value = steps.value = '';
   error.value = '';
 });
 
@@ -132,7 +135,7 @@ function form() {
   } else {
     if (steps.value) f.append('steps', steps.value);
     if (last.value) appendMedia(f, 'last_frame', last.value);
-    if (pipeline.value === 'h3') for (const r of refs.value) appendMedia(f, 'references[]', r);
+    if (pipeline.value === 'h3' || magi.value) for (const r of refs.value) appendMedia(f, 'references[]', r);
     videoOptions.value?.apply(f);
   }
   return f;
@@ -272,8 +275,8 @@ onUnmounted(() => {
         </template>
         <label v-else-if="!joi || !audio" class="inline">Seconds <input v-model="seconds" class="num" type="number" :min="joi ? 0.1 : 0.5" :max="joi ? 60 : 15" :step="joi ? 0.1 : 0.5" /></label>
         <p v-if="joi" class="hint">{{ audio ? 'Speech sets the clip length.' : 'Add speech or choose the length of a silent clip.' }} Joi returns an MP4.</p>
-        <label v-if="!joi && !(longcat && first)" class="inline">Size <input v-model="size" class="num wide" type="text" :placeholder="longcat ? '832x480' : 'auto'" spellcheck="false" /></label>
-        <label v-if="!avatar" class="inline">Steps <input v-model="steps" class="num" type="number" min="2" max="200" placeholder="auto" /></label>
+        <label v-if="!joi && !(longcat && first)" class="inline">Size <input v-model="size" class="num wide" type="text" :placeholder="longcat ? '832x480' : magi ? '896x512' : 'auto'" spellcheck="false" /></label>
+        <label v-if="!avatar" class="inline">Steps <input v-model="steps" class="num" type="number" min="2" max="200" :placeholder="magi ? '100' : 'auto'" /></label>
         <label v-if="!joi" class="inline">File
           <select v-model="format" aria-label="Video file format">
             <option value="mp4">MP4 (H.264 + AAC)</option>
@@ -284,8 +287,9 @@ onUnmounted(() => {
         <label v-if="!joi" class="inline">Seed <input v-model="seed" class="num" type="number" min="0" :placeholder="longcat ? '42' : 'random'" /></label>
         <template v-if="!avatar">
           <p v-if="pipeline === 'h3'" class="hint">MiniMax-H3 uses 24 fps, rounded up to 17 n + 5 frames, and sizes in multiples of 32. It works best at 5 to 15 seconds.</p>
-          <MediaInput v-model="first" accept="image" label="First frame" />
-          <MediaInput v-model="last" accept="image" label="Last frame" />
+          <MediaInput v-if="!magi || !refs.length" v-model="first" accept="image" label="First frame" />
+          <MediaInput v-if="magi && !first" v-model="refs" accept="image" label="Reference images" multiple />
+          <MediaInput v-if="!magi" v-model="last" accept="image" label="Last frame" />
           <template v-if="pipeline === 'h3'">
             <MediaInput v-model="refs" accept="image,audio,video" label="References (Ref2VA)" multiple />
             <p class="hint">Use a model set up from the release's Ref2VA/ folder and list references in the order the prompt names them.</p>

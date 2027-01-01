@@ -48,6 +48,7 @@ function apply(form) {
       for (const key of ['video_conditioning_strength', 'conditioning_attention_strength', 'stage2_ic_lora', 'tile', 'tile_width', 'tile_height']) delete options[key];
     }
   }
+  if (props.pipeline === 'magi2-preview' && !options.refine) delete options.refiner_steps;
   for (const [key, value] of Object.entries(options)) {
     if (value !== '' && value !== null && value !== false) form.append(key, String(value));
   }
@@ -125,7 +126,12 @@ defineExpose({ apply });
       </label>
     </details>
   </template>
-  <details v-else class="more">
+  <template v-else-if="pipeline === 'magi2-preview'">
+    <label class="block">Negative prompt<textarea class="field" rows="2" v-model="fields.negative_prompt"></textarea></label>
+    <label class="inline"><input type="checkbox" true-value="1920x1088" false-value="" v-model="fields.refine" /> Refine to 1920 × 1088</label>
+    <label v-if="fields.refine" class="inline">Refiner steps <input class="num" type="number" min="1" v-model="fields.refiner_steps" placeholder="5" /></label>
+  </template>
+  <details v-else-if="pipeline === 'h3'" class="more">
     <summary>Motion guidance</summary>
     <label class="block">Still prompt<textarea class="field" rows="2" v-model="fields.still_prompt"></textarea></label>
     <label class="inline" v-for="[key, label, hint] in motion" :key="key">{{ label }}
