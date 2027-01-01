@@ -126,3 +126,52 @@ fn files_between_members_that_cannot_reach_each_other() {
     assert_eq!(member("GET", &format!("{target}/../ping"), &signed), 400);
     assert_eq!(member("POST", &target, &signed), 405);
 }
+
+/// A user can attach an image created on another server to a Janus chat.
+/// Both the ID and inline forms reach the same prompt and vision encoder.
+#[cfg(feature = "media")]
+#[test]
+fn janus_chat_resolves_a_signed_upload_on_another_member() {
+    let tmp = state_dir("files-janus");
+    let model = tmp.join("model");
+    crate::janus::tiny::write_pro_und(&model).unwrap();
+    let gateway = keyed_in(&tmp, "chat", |o| {
+        o.set("model", &format!("j={},device=cpu", model.display())).unwrap()
+    });
+    let origin = keyed_in(&tmp, "files", |o| o.cluster.deaf = true);
+    origin.join(&gateway);
+    let alice = make_key(&gateway, "alice", "user", None);
+    let bob = make_key(&gateway, "bob", "user", None);
+    wait_for("the file server accepts Alice and the gateway has a reverse path", || {
+        role_on(&origin, &alice) == Some("user") && reverse_row(&gateway, &origin.id()).is_some_and(|l| l["preferred"] == true)
+    });
+    let png = crate::png::encode_rgb(4, 3, &[17; 36]);
+    let v = reserve(&origin, &alice, png.len());
+    call(&gateway, "PUT", v["upload_url"].as_str().unwrap(), None, &png, 200);
+    let mut body = json!({
+        "model":"j", "temperature":0, "max_tokens":5, "return_token_ids":true,
+        "messages":[{"role":"user","content":[
+            {"type":"image_url","file_id":v["id"]},
+            {"type":"text","text":"what?"}
+        ]}]
+    });
+    let ask = |key: &str, body: &Value, expected| -> Value {
+        let out = call(
+            &gateway,
+            "POST",
+            "/v1/chat/completions",
+            Some(key),
+            body.to_string().as_bytes(),
+            expected,
+        );
+        serde_json::from_slice(&out).unwrap()
+    };
+    ask(&bob, &body, 404);
+    let stored = ask(&alice, &body, 200);
+    body["messages"][0]["content"][0] =
+        json!({"type":"image_url","image_url":{"url":format!("data:image/png;base64,{}",crate::b64::encode(&png))}});
+    let inline = ask(&alice, &body, 200);
+    assert!(stored["prompt_token_ids"].is_array());
+    assert_eq!(stored["prompt_token_ids"], inline["prompt_token_ids"]);
+    assert_eq!(stored["choices"], inline["choices"]);
+}
