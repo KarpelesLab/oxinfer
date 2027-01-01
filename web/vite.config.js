@@ -59,6 +59,7 @@ export default defineConfig(({ mode }) => {
     plugins: [vue(), localModels(), ...(native ? [faviconOnly()] : [])],
     build: {
       target: 'es2022',
+      license: { fileName: 'licenses.txt' },
       // The .wasm lives in public/ and is fetched at run time, not bundled.
       assetsInlineLimit: 0,
       ...(native ? { outDir: '../src/server/webui', emptyOutDir: true, copyPublicDir: false } : {}),

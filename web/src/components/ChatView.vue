@@ -454,6 +454,8 @@ defineExpose({ newConversation, send, draft, messages, useTools });
                 <button v-if="i === lastUser" type="button" class="link" @click="submit(m.text, i)">Retry</button>
               </template>
               <CopyText v-if="m.text" :text="m.text" :label="m.role === 'user' ? 'Copy message' : 'Copy reply'" />
+              <button v-if="m.role === 'model' && m.text && m.text.length <= 131072 && (!generating || i !== messages.length - 1)"
+                type="button" class="link" @click="m.plain = !m.plain">{{ m.plain ? 'Formatted' : 'Plain text' }}</button>
             </div>
             <template v-if="m.role === 'user'">
               <div v-if="m.media?.length" class="media">
@@ -478,7 +480,7 @@ defineExpose({ newConversation, send, draft, messages, useTools });
                 <summary>{{ !m.text && generating && i === messages.length - 1 ? 'Thinking…' : 'Thought' }}</summary>
                 <p>{{ m.thinking }}</p>
               </details>
-              <Reply v-if="m.text" :text="m.text" />
+              <Reply v-if="m.text" :text="m.text" :plain="m.plain" :streaming="generating && i === messages.length - 1" />
               <p v-else-if="!m.thinking && !m.stats" class="thinking">
                 {{ i === messages.length - 1 && stage ? stage : i > 0 && messages[i - 1].role === 'tool' ? 'Reading the result…' : 'Reading your message…' }}
               </p>

@@ -193,6 +193,14 @@ Depth Pro’s focal estimator and the LongCat video base carry a *component*
 badge. The row explains what uses the files. Choose *Set up* to open
 the parent model that runs inference.
 
+### Reading chat replies
+
+Replies stream as text. Completed replies up to 131,072 characters show
+Markdown headings, lists, tables and code blocks. **Plain text** shows
+the original response. Links, image references and raw HTML remain text.
+**Copy reply** copies the original response in either view. **Copy code**
+copies a single block without its fences.
+
 ### Stable Diffusion LoRAs
 
 For [Stable Diffusion](stable-diffusion.md) 1.x, 2.x or XL, an administrator can register

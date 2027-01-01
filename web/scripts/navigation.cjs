@@ -12,6 +12,7 @@ async function smoke(page, url) {
   let chat;
   let gate;
   let failReply = false;
+  let reply = 'A short reply.';
   const cluster = new Promise((resolve) => { release = resolve; });
   await page.route(/\/(api|v1)\//, async (route) => {
     const pathname = new URL(route.request().url()).pathname;
@@ -37,7 +38,7 @@ async function smoke(page, url) {
       chat = route.request().postDataJSON();
       await gate;
       if (failReply) return route.fulfill({ status: 503, json: { error: { message: 'No worker' } } });
-      const body = 'data: {"choices":[{"delta":{"content":"A short reply."}}]}\n\ndata: [DONE]\n\n';
+      const body = 'data: ' + JSON.stringify({ choices: [{ delta: { content: reply } }] }) + '\n\ndata: [DONE]\n\n';
       return route.fulfill({ contentType: 'text/event-stream', body });
     }
     if (pathname === '/v1/audio/voices') return send({ data: [] });
@@ -148,11 +149,31 @@ async function smoke(page, url) {
   assert.equal(await page.getByLabel('Let the model think first').count(), 0);
   assert.equal(await page.getByRole('button', { name: 'Attach…' }).count(), 0);
   assert.equal(await page.getByLabel(/Longest reply/).getAttribute('max'), '65535');
+  const code = 'fn main() { println!("こんにちは"); }';
+  reply = ['# Output', '', '**Check** the `result`:', '', '```rust', code, '```', '',
+    '| Lang | Script |', '| ---- | ----- |', '| 日本語 | 漢字 |', '',
+    '![remote](https://example.invalid/p.png)', '<img src=x onerror=alert(1)>', '',
+    '[link](javascript:void(0))', '', '```text', 'unfinished'].join('\n');
   await message.fill('one');
   await send.click();
   await stop.waitFor({ state: 'hidden' });
   assert.equal(chat.tools, undefined);
   assert.equal(chat.messages.filter(m => m.role === 'user').length, 1);
+  const answer = page.locator('.reply');
+  await answer.locator('table').waitFor();
+  assert.equal(await answer.locator('td').last().innerText(), '漢字');
+  assert.equal(await answer.locator('strong').innerText(), 'Check');
+  assert.equal(await answer.locator('img, a, script').count(), 0);
+  assert.equal(await answer.locator('pre').last().innerText(), 'unfinished');
+  await page.getByRole('button', { name: 'Copy code' }).first().click();
+  assert.equal(await page.evaluate(() => window.copied), code);
+  await page.getByRole('button', { name: 'Plain text', exact: true }).click();
+  assert.equal(await answer.textContent(), reply);
+  await page.getByRole('button', { name: 'Formatted', exact: true }).click();
+  await answer.locator('table').waitFor();
+  await page.getByRole('button', { name: 'Copy reply' }).click();
+  assert.equal(await page.evaluate(() => window.copied), reply);
+  reply = 'A short reply.';
   await chatModel.selectOption('local');
 
   for (const width of [320, 375]) {
