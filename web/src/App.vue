@@ -12,6 +12,7 @@ import { store, setup, refresh, startPolling, modelsOf } from './lib/native.js';
 import { systemPrompt } from './lib/tools.js';
 import ChatView from './components/ChatView.vue';
 import ImageStudio from './components/ImageStudio.vue';
+import TextTools from './components/TextTools.vue';
 import FilesView from './components/FilesView.vue';
 import ModelPicker from './components/ModelPicker.vue';
 import ModelsView from './components/ModelsView.vue';
@@ -44,7 +45,7 @@ const auto = params.get('auto') === '1';
 const WASM_MODES = ['chat', 'image'];
 const NATIVE_MODES = ALL_MODES;
 // What a user key may do (the server refuses it the rest): the models that are downloaded.
-const USER_MODES = NATIVE_MODES.filter((m) => ['chat', 'image', 'transcribe', 'speak', 'voice', 'isolate', 'video', 'embed', 'rerank', 'segment', 'depth', 'ocr', 'decide', 'perturb', 'connect', 'files'].includes(m));
+const USER_MODES = NATIVE_MODES.filter((m) => ['chat', 'image', 'transcribe', 'speak', 'voice', 'isolate', 'video', 'embed', 'rerank', 'segment', 'depth', 'ocr', 'decide', 'perturb', 'connect', 'files', 'text'].includes(m));
 const mode = ref(params.get('mode') || 'chat');
 // null while the backend is being detected.
 const backend = ref(null);
@@ -341,6 +342,7 @@ onMounted(async () => {
       <VisionView v-else-if="mode === 'depth' || mode === 'ocr'" :key="mode" :kind="mode" @manage="setMode('models')" />
       <SegmentView v-else-if="mode === 'segment'" @manage="setMode('models')" />
       <EmbedView v-else-if="mode === 'embed' || mode === 'rerank'" :key="mode" :rerank="mode === 'rerank'" @manage="setMode('models')" />
+      <TextTools v-else-if="mode === 'text'" @manage="setMode('models')" />
       <FilesView v-else-if="mode === 'files'" />
       <ConnectView v-else-if="mode === 'connect'" :initial-model="connectId" @manage="setMode('models')" />
       <StatusView v-else-if="mode === 'status'" />

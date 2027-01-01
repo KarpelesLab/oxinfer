@@ -161,6 +161,7 @@ export class HttpChat {
             top_p: s.topP,
             ...(s.noRepeatNgram > 0 ? { no_repeat_ngram_size: s.noRepeatNgram } : {}),
             reasoning_effort: s.think ? 'medium' : 'none',
+            ...s.options,
             tools,
           },
           {

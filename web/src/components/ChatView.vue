@@ -34,6 +34,13 @@ const topP = ref(0.95);
 const noRepeatNgram = ref(0);
 const maxTokens = ref(props.initialMaxTokens);
 const think = ref(false);
+const effort = ref('medium');
+const budget = ref(50);
+const history = ref('');
+const sampling = ref({});
+const stops = ref('');
+const format = ref('');
+const schema = ref('{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]}');
 const useTools = ref(props.initialTools);
 const systemText = ref(props.system);
 const stats = ref(null);
@@ -86,9 +93,31 @@ function friendly(e) {
   return m;
 }
 
+function nativeOptions() {
+  const options = { reasoning_effort: think.value ? (effort.value === 'budget' ? budget.value : effort.value) : 'none' };
+  if (history.value) options.drop_thinking = history.value === 'drop';
+  for (const [key, value] of Object.entries(sampling.value)) if (Number.isFinite(value)) options[key] = value;
+  if (stops.value) options.stop = stops.value.split('\n').filter(Boolean);
+  if (format.value === 'json_object') options.response_format = { type: 'json_object' };
+  if (format.value === 'json_schema') {
+    let definition;
+    try { definition = JSON.parse(schema.value); } catch { throw new Error('Enter a valid JSON schema.'); }
+    if (!definition || typeof definition !== 'object' || Array.isArray(definition)) throw new Error('The schema must be a JSON object.');
+    options.response_format = { type: 'json_schema', json_schema: { name: 'reply', strict: true, schema: definition } };
+  }
+  return options;
+}
+
 async function send() {
   const text = draft.value.trim();
   if (!canSend.value || !props.session) return;
+  let options;
+  try {
+    if (props.native) options = nativeOptions();
+  } catch (e) {
+    error.value = e.message;
+    return;
+  }
   draft.value = '';
   const media = attachments.value;
   const useDetail = canCrop.value && detail.value && media.some((m) => m.kind === 'image');
@@ -104,7 +133,7 @@ async function send() {
   try {
     stats.value = await props.session.send(
       text,
-      { images: media, detail: useDetail, system: systemText.value.trim(), think: think.value, maxTokens: maxTokens.value, temperature: temperature.value, topP: topP.value, noRepeatNgram: noRepeatNgram.value, tools: useTools.value },
+      { options, images: media, detail: useDetail, system: systemText.value.trim(), think: think.value, maxTokens: maxTokens.value, temperature: temperature.value, topP: topP.value, noRepeatNgram: noRepeatNgram.value, tools: useTools.value },
       {
         onText(t, thinking) {
           reply.text = t;
@@ -238,6 +267,13 @@ defineExpose({ newConversation, send, draft, messages, useTools });
         <label class="inline" title="No run of this many tokens appears twice in the conversation (0: off)">No repeated runs of <input v-model.number="noRepeatNgram" class="num" type="number" min="0" max="64" step="1" /> tokens</label>
         <label class="inline">Longest reply <input v-model.number="maxTokens" class="num" type="number" min="1" max="32768" step="1" /> tokens</label>
         <label class="inline"><input v-model="think" type="checkbox" /> Let the model think first</label>
+        <label v-if="native && think" class="inline">Reasoning effort
+          <select v-model="effort">
+            <option v-for="level in ['minimal', 'low', 'medium', 'high', 'xhigh', 'max']" :key="level">{{ level }}</option>
+            <option value="budget">Custom</option>
+          </select>
+        </label>
+        <label v-if="native && think && effort === 'budget'" class="inline">Budget (1–100) <input type="number" class="num" min="1" max="100" v-model="budget" /></label>
         <label class="inline"><input v-model="useTools" type="checkbox" @change="onToolsChange" /> Let the model use tools</label>
         <p class="hint">It can read the date and time, and run JavaScript in a sandboxed worker of this page with no network or storage access.</p>
         <label class="block">System prompt
@@ -249,6 +285,23 @@ defineExpose({ newConversation, send, draft, messages, useTools });
         </p>
       </details>
 
+      <details v-if="native" class="more">
+        <summary>Sampling and output</summary>
+        <label class="inline">Top-k <input v-model="sampling.top_k" class="num" type="number" min="0" placeholder="default" /></label>
+        <label class="inline">Min-p <input v-model="sampling.min_p" class="num" type="number" min="0" max="1" step="0.01" placeholder="default" /></label>
+        <label class="inline">Repetition penalty <input v-model="sampling.repetition_penalty" class="num" type="number" min="0.01" step="0.05" placeholder="default" /></label>
+        <label class="inline">Seed <input v-model="sampling.seed" class="num" type="number" placeholder="random" /></label>
+        <label class="block">Stop sequences, one per line<textarea v-model="stops" class="field" rows="2"></textarea></label>
+        <label class="block">Previous reasoning
+          <select class="field" v-model="history"><option value="">Model default</option><option value="keep">Keep</option><option value="drop">Drop</option></select>
+        </label>
+        <label class="block">Reply format
+          <select class="field" v-model="format"><option value="">Text</option><option value="json_object">JSON object</option><option value="json_schema">JSON schema</option></select>
+        </label>
+        <label v-if="format === 'json_schema'" class="block">Schema
+          <textarea v-model="schema" class="field mono" rows="6" spellcheck="false"></textarea>
+        </label>
+      </details>
       <slot name="after" />
     </aside>
 
