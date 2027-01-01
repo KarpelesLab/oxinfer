@@ -258,6 +258,11 @@ same filters and set `offset` to `next_offset` until it is null. The default
 limit is 10 and the maximum is 50. A catalog match alone says nothing about
 availability. Pass the exact `id` from `oxinfer_models` to the inference tool.
 
+For [SkyCUA-27B](skycua.md), filter `oxinfer_models` by `{"action":"oxinfer_cua_act"}`.
+The operator starts the policy and registers its local port. The resulting
+ID is usable even when `loaded` and `downloaded` are false. The catalog alone
+cannot tell you whether a service is configured.
+
 For [Neutrino-2](neutrino.md), the catalog describes the external weights.
 A server started with `--fermion-port` also lists a `runtime: "fermion"` chat
 ID in `oxinfer_models`. Use that ID with `oxinfer_chat`. The separate local
@@ -302,6 +307,7 @@ emitted by a chat model are for the caller to handle.
 | `oxinfer_world` | [Export a 3D scene](hunyuan-world.md#export-a-3d-scene-over-http) from a panorama in `image`. Supply a Depth Pro `model` or a `depth_map`, optionally `sky_mask` and `foreground_masks` |
 | `oxinfer_segment` | [Find matching objects](sam3.md) with an `image` and `prompt`. Choose `response_format` of `json`, `boxes`, `png` or `cutout` |
 | `oxinfer_isolate_audio`, `oxinfer_depth`, `oxinfer_ocr` | `file`. For video depth set `kind` to `video` |
+| `oxinfer_cua_act` | A `task` and PNG or JPEG `image` for a [SkyCUA](skycua.md) proposal. Check `status`, `plan.terminal` and `plan.actions`. Review actions before proceeding. Only include confirmed steps in `history`. |
 | `oxinfer_generate_video` | For [Joi](joi.md) supply `first_frame`, optional `audio_input` and an optional motion prompt. [LongCat avatar](longcat-avatar.md#serving-a-talking-avatar) needs `audio_input` plus `prompt`, with optional `first_frame`, `frames` and `segments`. [MAGI-2-preview](magi2.md#serving-the-preview) takes `prompt`, optional `first_frame` or image `references`, `seconds`, `size`, `negative_prompt` and optional `refine` size with `refiner_steps`. Other pipelines require `prompt` and may take `first_frame`, `last_frame`, `references` or LTX `audio_input`. Keep the returned job ID |
 
 ### Transfer media without putting bytes in the conversation

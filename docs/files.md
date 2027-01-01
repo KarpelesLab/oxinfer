@@ -85,6 +85,7 @@ arguments and assistant history never trigger file retrieval.
 | Speech and voice chat | `voice_reference` or `audio.voice_reference` for a supported voice model |
 | Transcription, translation, isolation, segmentation, depth, OCR | `file` or a top-level `file_id`. Transcription and translation accept JSON with a file ID or multipart |
 | Video jobs | `first_frame`, `last_frame`, `input_reference`, `references`, `audio_input`, `video_input`, `video_conditioning`, `conditioning_attention_mask`, `dubit` according to pipeline |
+| [SkyCUA](skycua.md) | `image` and each entry in `history_frames` |
 | Decisions | `images`, Clef-2 `videos`, JEV/GEV `attachments.images` or image parts in the `state` array |
 
 To receive file references, set `file_mode` to `reference` in the JSON

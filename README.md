@@ -135,6 +135,7 @@ optional.
 | [Amazon Ergo](docs/ergo.md) | 1.1T MoE with local and global attention, its 575 GB of MXFP4 experts read in place from disk; on tiny checkpoints only |
 | [LongCat-2.5, LongCat-2.0, LongCat-Flash-Lite-Sparse](docs/longcat.md) | 1.6T MoE with sparse attention and a hashed n-gram embedding; the 69B sibling on its real weights, LongCat-2.5 on tiny checkpoints only |
 | [Nemotron 3.5 Lightning, Nemotron-Labs Cascade 3 and Transcribe](docs/nemotron.md) | Mamba-2 / attention / MoE hybrid. Cascade 3 supports CPU streaming, Metal and CUDA decoding, with checks against NumPy. Transcribe is a 34B speech model. |
+| [SkyCUA-27B](docs/skycua.md) | Review proposed GUI actions on a screenshot via the local SkyCUA runtime. Use the CLI, web UI, HTTP or MCP. |
 | [Neutrino-2](docs/neutrino.md) | text chat through an optional local Fermion server, via CLI, HTTP or MCP |
 | [Inkling-2 Small](docs/inkling.md) | 594B MoE with images (relative-bias attention, short convolutions, attention residual); the decoder on tiny checkpoints only |
 | [MiniCPM-o 5.5](docs/minicpmo.md) | AtomicChat GGUF chat with local images, video frames and audio input |

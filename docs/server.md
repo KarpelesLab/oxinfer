@@ -68,6 +68,7 @@ img = client.images.generate(model="sd", prompt="a lighthouse at dusk", size="51
 | `POST /v1/images/world` | Depth Pro or a supplied radial map (requires `media`) | [Export a panorama](hunyuan-world.md#export-a-3d-scene-over-http) as GLB, PLY, an offline viewer or a float32 radial map |
 | `POST /v1/images/depth` | depth (Depth Pro 2) | `file` or `image` (multipart, or base64 in a JSON body), `focal_px`, `exif`, `response_format` json (focal length, fields of view, depth range, base64 `png` / `png16`, `depth` with `include_depth`) / png / png16 / f32: see [Depth estimation](depth.md) |
 | `POST /v1/videos/depth` | depth (Depth Pro 2) | `file` or `video` (MP4, MOV, Matroska / WebM, AVI), `mode` (buffered / unbuffered), `window`, `overlap`, `focal_px`, `response_format` json (each frame's depth range, `depth` with `include_depth`) / mp4 (the color preview) / f32: see [Depth estimation](depth.md#video) |
+| `POST /v1/cua/act` | computer-use ([SkyCUA-27B](skycua.md)) | A JSON `model`, `task` and PNG or JPEG `image` return proposed actions with normalized coordinates, terminal state, route and timing. No actions are executed. |
 | `POST /v1/ocr` | ocr (OCRia-nano-1) | the image as `file` or `image` (multipart, or base64 in a JSON body), `response_format` json (the page: `lines` with `text`, `confidence`, `box`, `bbox`, `script`, `words`; `text`, `script`, `upside_down`, `sideways`; with LayoutNet loaded (`layoutnet=1` in the model's options) `layout`: blocks, tables with their cells, Markdown; the default) / text / markdown (LayoutNet's), `structure`, `dpi`, `plain`, `det_long_side`, `det_thresh`, `det_merge`, `adaptive`, `gutter`, `orient`, `rescue`, `junk`, `faint`, `clean`, `bidi`, `layout`, `exif` (photos upright per their EXIF orientation, default on; the page's `exif_orientation`): see [OCR with OCRia-nano-1](ocr-nano.md) |
 | `GET /v1/audio/voices?model=ID` | speech models, LFM3-Omni | the model's voices up front (it is loaded first when needed): `data` (`id`, `name`, and `label` / `language` for ZONOS3), `default`, `aliases` (OpenAI's names, which take the default), `accepts_any`; `/v1/models/{id}` also has `voices` once the model is loaded |
 | `POST /v1/videos` (also `/v1/videos/generations`), `GET /v1/videos`, `GET /v1/videos/{id}`, `GET /v1/videos/{id}/content`, `POST /v1/videos/{id}/cancel`, `DELETE /v1/videos/{id}` | video (MiniMax-H3, LTX, LongCat, Joi, [MAGI-2-preview](magi2.md#serving-the-preview)) | asynchronous jobs in the shape of OpenAI's videos API: see [below](#video-generation) |
@@ -2745,7 +2746,7 @@ from loopback addresses. Every user of the machine is local too.
   `/v1/responses/input_tokens`, `/v1/messages`,
   `/v1/messages/count_tokens`, `/v1/completions`, `/v1/embeddings`, `/v1/rerank`, `/v1/perturbations`, `/v1/systemone`, `/v1/decide`,
   `/v1/images/generations`, `/v1/images/edits`, `/v1/images/depth`, `/v1/images/world`, `/v1/images/segment`, `/v1/audio/transcriptions`,
-  `/v1/audio/translations`, `/v1/audio/speech`, `/v1/audio/isolations`, `/v1/ocr`, `/v1/videos`,
+  `/v1/audio/translations`, `/v1/audio/speech`, `/v1/audio/isolations`, `/v1/ocr`, `/v1/cua/act`, `/v1/videos`,
   `/v1/videos/generations`, `/v1/videos/depth`; `GET /v1/audio/voices`; the video jobs (`GET /v1/videos`, and `GET`,
   `POST`, `DELETE` under `/v1/videos/ID`).
 - Creation, retrieval and deletion of the key’s own [temporary files](files.md).
@@ -2763,7 +2764,7 @@ from loopback addresses. Every user of the machine is local too.
   opencode), and any path that is not in the list above. A request for `MODEL@PROFILE` is
   refused the same way (a profile is logged and trained from).
 
-**Which models.** A user key may use an operator-configured [local Neutrino-2 server](neutrino.md) for chat completions. Native models must be downloaded where the request can run.
+**Which models.** A user key may use operator-configured local services for [Neutrino-2 chat](neutrino.md), [Joi video](joi.md) and [SkyCUA proposals](skycua.md). Native models must be downloaded where the request can run.
 
 - a listed model that is loaded, or whose files are on this machine's disk (a path, or a
   repository in the cache);
@@ -3349,6 +3350,7 @@ reads `~/.cache/oxinfer/keys` too, `keys_dir=none` for none), `--cors ORIGIN`, `
 `--prompt-cache DIR|auto|none` and `--prompt-cache-gb F` (the chat models' prompt cache),
 `--learn-dir DIR|none` (the [profiles](#profiles-episodes-and-outcomes)' logs and adapters),
 `--opencode-context N|none` (the cap on the context written to [opencode](#opencode)'s entries),
+`--skycua-port PORT` ([SkyCUA on loopback](skycua.md), disabled by default),
 `--fermion-port PORT` ([Neutrino-2 on loopback](neutrino.md), disabled by default),
 `--response-store-mb N` ([stored responses](#stored-responses), default 0),
 `--thinking-key KEY` (the key of [thinking signatures](#anthropic-messages-api)),
