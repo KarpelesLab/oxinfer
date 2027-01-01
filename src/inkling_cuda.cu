@@ -3074,12 +3074,20 @@ __device__ __forceinline__ void gemmh_seg(const W& w, const GemmH& p, u32 m0, u3
 #else
     constexpr bool OQ4 = false;
 #endif
+#if __CUDA_ARCH__ == 1210 && !defined(SCALES_F16) && !PACKED_MXFP4
+    // Q8 needs the full float scale. Only the 512-row tile gained
+    // from keeping its bytes in registers across the multiply.
+    constexpr bool OQ8 = K == K_OQ8 && BM == 512;
+#else
+    constexpr bool OQ8 = false;
+#endif
     Dq8Raw raw;
     auto raw_b = [&](u32 b) {
-        if constexpr (OQ4) {
+        if constexpr (OQ4 || OQ8) {
             if (bok) {
-                raw.h.x = ((const u16*)w.s)[(u64)wr * w.ncb + b];
-                const u8* codes = wrow + 16 * b + ((bh * (VPT / 4)) & 3) * 4;
+                u64 si = (u64)wr * w.ncb + b;
+                raw.h.x = OQ4 ? ((const u16*)w.s)[si] : __float_as_uint(w.s[si]);
+                const u8* codes = wrow + (OQ4 ? 16 * b + ((bh * VPT) & 15) : 32 * b + bh * VPT);
 #pragma unroll
                 for (int i = 0; i < VPT / 4; i++) raw.lw[i] = rd32(codes + 4 * i);
             }
@@ -3107,6 +3115,14 @@ __device__ __forceinline__ void gemmh_seg(const W& w, const GemmH& p, u32 m0, u3
                 bq[2 * i] = h2mul(lo, d);
                 bq[2 * i + 1] = h2mul(hi, d);
             }
+        } else if constexpr (OQ8) {
+            float d = __uint_as_float(raw.h.x);
+#pragma unroll
+            for (int i = 0; i < VPT / 4; i++) {
+                u32 u = raw.lw[i];
+                bq[2 * i] = pack_h2(sbyte(u, 0) * d, sbyte(u, 1) * d);
+                bq[2 * i + 1] = pack_h2(sbyte(u, 2) * d, sbyte(u, 3) * d);
+            }
         } else if constexpr (BLOCK_SCALED(K)) {
             float sc = BSC(w.s, (wr / w.sr) * w.ncb + (32 * b) / w.sc);
 #pragma unroll
@@ -3128,7 +3144,7 @@ __device__ __forceinline__ void gemmh_seg(const W& w, const GemmH& p, u32 m0, u3
     // Otherwise the next step's weight bytes into L1 before the current step's MMAs, so that
     // its dequantization (after them) does not wait for memory.
     auto prefetch_b = [&](u32 b) {
-        if constexpr (SPLIT || OQ4) {
+        if constexpr (SPLIT || OQ4 || OQ8) {
             raw_b(b);
             return;
         }

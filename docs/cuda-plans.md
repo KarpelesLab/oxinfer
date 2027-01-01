@@ -1134,6 +1134,32 @@ codes and 38,993,920 group scales. Unquantized projections stay in BF16.
 With the adapter and CUDA enabled, warm `Engine::load` time for the
 whole checkpoint fell from 1.89 / 1.86 s to 0.86 / 0.86 s.
 
+## Prefetching native Q8 scales on GB10
+
+The 512 × 64 tile can also fetch the next block of signed Q8 codes
+and its FP32 scale before the matrix multiply. It keeps the scale and
+the product in FP32 until the tile is rounded to FP16. Smaller tiles
+keep their existing load order. Holding the extra bytes in registers
+on those tiles slowed 128-token prompts from 1,187 to 940 tokens/s
+and 256-token prompts from 1,784 to 1,594 tokens/s in a trial.
+
+The table compares the two prefetch changes separately on Qwen3.5-9B
+with no adapter. The original BF16 checkpoint was quantized at load
+with `quant=q4` or `quant=q8`. Each entry gives two medians of five
+warm prompt passes in tokens/s, with the run order reversed in the
+second round.
+
+| Quantization | Tokens | Original unpack | Prefetched codes and scales |
+|---|---:|---:|---:|
+| Q4 | 512 | 2,259 / 2,179 | 2,349 / 2,358 |
+| Q4 | 2,048 | 2,454 / 2,379 | 2,520 / 2,531 |
+| Q8 | 512 | 2,079 / 2,053 | 2,093 / 2,074 |
+| Q8 | 2,048 | 2,218 / 2,183 | 2,261 / 2,228 |
+
+For Q8, all 7,102 hidden rows and 19 logit vectors matched byte for
+byte. The identity test covers both Q4 and Q8 on the 512 × 64 tile
+and all three smaller tile shapes, including partial output tiles.
+
 ## Shorter strips for Qwen4 routed pairs
 
 On GB10, groups of six to 32 sessions run gate and up projections in

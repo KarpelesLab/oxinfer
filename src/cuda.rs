@@ -7722,7 +7722,7 @@ mod tests {
     /// and four-thread layouts. Include signed subnormal scales, products
     /// that need rounding, and a partial output tile.
     #[test]
-    fn gb10_native_q4_half_gemm_matches_rounding() {
+    fn gb10_native_quant_half_gemm_matches_rounding() {
         let Some(be) = backend() else { return };
         if be.sm != (12, 1) {
             return;
@@ -7740,13 +7740,22 @@ mod tests {
             n_in,
             offsets: None,
         };
-        let dense = dense_q4(&m);
-        let cw = be.upload_weight(&WeightRef::Q4(&m)).unwrap();
-        let (k, w) = be.quant_wg(&WeightRef::Q4(&m), &cw, n_in).unwrap();
+        let codes: Vec<_> = (0..n_in * n_out).map(|i| (i * 31) as i8).collect();
+        let scales: Vec<_> = [0., 1e-8, 0.003, -0.11, 0.25, 1., -9.3]
+            .into_iter()
+            .cycle()
+            .take(n_in * n_out / 32)
+            .collect();
+        let q8 = QMatrix {
+            q: qbuf(&codes),
+            scales: qbuf(&scales),
+            n_in,
+            n_out,
+        };
         let mut identity = vec![0u16; n_in * n_in];
         identity.iter_mut().step_by(n_in + 1).for_each(|v| *v = half::f16::ONE.to_bits());
         let xh = be.upload_bytes(identity.as_ptr().cast(), 2 * identity.len()).unwrap();
-        let init = vec![f32::NAN; dense.len()];
+        let init = vec![f32::NAN; n_in * n_out];
         let y = be.upload_bytes(init.as_ptr().cast(), 4 * init.len()).unwrap();
         let (ni, no) = (n_in as u32, n_out as u32);
         let p = GemmH {
@@ -7759,20 +7768,31 @@ mod tests {
             ys: no,
             mode: 0,
         };
-        let mut args = [&w as *const _ as *mut c_void, &p as *const _ as *mut c_void];
-        for (f, bm, bn) in [(k.gemmh, 128, 128), (k.gemmhm, 64, 128), (k.gemmhs, 64, 64)] {
-            let mut result = init.clone();
-            assert!(be.htod(y, &init));
-            assert!(be.launch(f, (no.div_ceil(bn), ni.div_ceil(bm)), 256, &mut args));
-            assert!(be.dtoh(&mut result, y));
-            for (r, row) in dense.chunks_exact(n_in).enumerate() {
-                for (i, &v) in row.iter().enumerate() {
-                    let want = half::f16::from_f32(v).to_f32();
-                    assert_eq!(result[i * n_out + r], want, "{bm} x {bn}, row {r}, column {i}");
+        for (weight, dense) in [(WeightRef::Q4(&m), dense_q4(&m)), (WeightRef::Q8(&q8), dense_q8(&q8))] {
+            let cw = be.upload_weight(&weight).unwrap();
+            let (k, w) = be.quant_wg(&weight, &cw, n_in).unwrap();
+            let mut args = [&w as *const _ as *mut c_void, &p as *const _ as *mut c_void];
+            for (f, bm, bn) in [(k.gemmh, 128, 128), (k.gemmhm, 64, 128), (k.gemmhs, 64, 64), (k.gemmhk5, 512, 64)] {
+                let mut result = init.clone();
+                assert!(be.htod(y, &init));
+                if bm == 512 {
+                    // One block per tile, no split partial sums.
+                    let fix = 0u64;
+                    let mut stream_args = [args[0], args[1], std::ptr::from_ref(&fix).cast_mut().cast()];
+                    assert!(be.launch_shm(f, (no.div_ceil(bn), 1, 1), 256, GEMMHK5_SHMEM, &mut stream_args));
+                } else {
+                    assert!(be.launch(f, (no.div_ceil(bn), ni.div_ceil(bm)), 256, &mut args));
+                }
+                assert!(be.dtoh(&mut result, y));
+                for (r, row) in dense.chunks_exact(n_in).enumerate() {
+                    for (i, &v) in row.iter().enumerate() {
+                        let want = half::f16::from_f32(v).to_f32();
+                        assert_eq!(result[i * n_out + r], want, "{bm} x {bn}, row {r}, column {i}");
+                    }
                 }
             }
+            be.free_weight(&cw);
         }
-        be.free_weight(&cw);
         mem_free(&be.cu, xh);
         mem_free(&be.cu, y);
     }
